@@ -1548,6 +1548,10 @@
           "description": "MaxWakesPerTick caps how many sessions the reconciler may start in a\nsingle tick. Fresh generic pool session-bead creation uses the same\nbudget so the controller does not materialize more ordinary pool sessions\nthan it can wake. Bounded dependency-floor prerequisites are exempt.\nNil (unset) defaults to 5. Values \u003c= 0 are treated as the default — set a\npositive integer to override.",
           "default": 5
         },
+        "max_concurrent_wisps": {
+          "type": "integer",
+          "description": "MaxConcurrentWisps caps the total number of live wisp molecules across\nthe workspace at any moment. When the cap is reached, the dispatcher\ndefers new wisp launches until a slot opens (backpressure). Nil or 0\nmeans unlimited. Set to a positive integer to bound resource use in\nlarge multi-agent deployments."
+        },
         "nudge_dispatcher": {
           "type": "string",
           "enum": [
