@@ -26,6 +26,7 @@ pages.
 | Page | Covers |
 |---|---|
 | [Gas Town → Gas City Command Map](/reference/gastown-command-map) | The closest `gc`/`bd` equivalent for each `gt` command |
+| [Provider Overrides](/reference/provider-overrides) | Cookbook patterns for provider presets, model flags, wrappers, and per-agent defaults |
 | [System Packs](/reference/system-packs) | Built-in packs bundled with `gc` |
 | [Command Execution Trust Boundaries](/reference/trust-boundaries) | Which component runs what, and with whose authority |
 | [Exec Session Provider](/reference/exec-session-provider) | The `exec` session runtime provider contract |

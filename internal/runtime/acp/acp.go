@@ -31,6 +31,8 @@ import (
 // and the socket round trip.
 const stopSocketReplyMargin = 2 * time.Second
 
+const socketPathLimit = 100
+
 // Config holds ACP provider settings.
 type Config struct {
 	HandshakeTimeout  time.Duration // default 30s
@@ -1200,33 +1202,41 @@ func (p *Provider) CopyTo(name, src, relDst string) error {
 // classified (see probeSessionSocket) leaves its name out, so the names come
 // back with a [runtime.PartialListError] rather than as a complete list.
 func (p *Provider) ListRunning(prefix string) ([]string, error) {
-	entries, err := os.ReadDir(p.dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
+	dirs := []string{p.dir}
+	if fallback := p.fallbackDir(); fallback != p.dir {
+		dirs = append(dirs, fallback)
 	}
+	seen := make(map[string]bool)
 	var (
 		names    []string
 		failures []error
 	)
-	for _, e := range entries {
-		n := e.Name()
-		if !strings.HasSuffix(n, ".sock") {
-			continue
-		}
-		sn := p.socketNameForEntry(strings.TrimSuffix(n, ".sock"))
-		if !strings.HasPrefix(sn, prefix) {
-			continue
-		}
-		present, err := p.probeSessionSocket(sn)
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
 		if err != nil {
-			failures = append(failures, err)
-			continue
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, err
 		}
-		if present {
-			names = append(names, sn)
+		for _, e := range entries {
+			n := e.Name()
+			if !strings.HasSuffix(n, ".sock") {
+				continue
+			}
+			sn := p.socketNameForEntry(dir, strings.TrimSuffix(n, ".sock"))
+			if !strings.HasPrefix(sn, prefix) || seen[sn] {
+				continue
+			}
+			seen[sn] = true
+			present, err := p.probeSessionSocket(sn)
+			if err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			if present {
+				names = append(names, sn)
+			}
 		}
 	}
 	if len(failures) > 0 {
@@ -1283,16 +1293,29 @@ func (p *Provider) sockKey(name string) string {
 	return "s" + hex.EncodeToString(sum[:4])
 }
 
+func (p *Provider) fallbackDir() string {
+	sum := sha256.Sum256([]byte(filepath.Clean(p.dir)))
+	return filepath.Join(os.TempDir(), "gascity-acp", hex.EncodeToString(sum[:8]))
+}
+
+func (p *Provider) socketDir() string {
+	candidate := filepath.Join(p.dir, p.sockKey("probe")+".sock")
+	if len(candidate) <= socketPathLimit {
+		return p.dir
+	}
+	return p.fallbackDir()
+}
+
 func (p *Provider) sockPath(name string) string {
-	return filepath.Join(p.dir, p.sockKey(name)+".sock")
+	return filepath.Join(p.socketDir(), p.sockKey(name)+".sock")
 }
 
 func (p *Provider) sockNamePath(name string) string {
-	return filepath.Join(p.dir, p.sockKey(name)+".name")
+	return filepath.Join(p.socketDir(), p.sockKey(name)+".name")
 }
 
-func (p *Provider) socketNameForEntry(key string) string {
-	data, err := os.ReadFile(filepath.Join(p.dir, key+".name"))
+func (p *Provider) socketNameForEntry(dir, key string) string {
+	data, err := os.ReadFile(filepath.Join(dir, key+".name"))
 	if err != nil {
 		return key
 	}
@@ -1321,6 +1344,9 @@ func (p *Provider) ownedInterrupt(name string, owned *atomic.Pointer[sessionConn
 func (p *Provider) startControlSocket(name string, cmd *exec.Cmd, pgid int, done <-chan struct{}, owner controlCommands) (net.Listener, error) {
 	sp := p.sockPath(name)
 	namePath := p.sockNamePath(name)
+	if err := os.MkdirAll(filepath.Dir(sp), 0o755); err != nil {
+		return nil, err
+	}
 	os.Remove(sp) //nolint:errcheck
 	_ = os.Remove(namePath)
 	if err := runtime.WritePrivateFile(namePath, []byte(name)); err != nil {
