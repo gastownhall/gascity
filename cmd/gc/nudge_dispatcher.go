@@ -13,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/platform/localsocket"
+	"github.com/gastownhall/gascity/internal/reconcilekey"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
@@ -222,6 +223,27 @@ func dispatchQueuedNudges(queue nudgeQueueHandle, cityPath string, cfg *config.C
 			continue
 		}
 		if !obs.Running {
+			// A dormant session (process gone) with a due queued nudge must be
+			// woken so the managed reconciler restarts it and the drain/dispatch
+			// path can then deliver; otherwise the item strands forever
+			// (issue #1543). Mirror the direct `gc session nudge` path
+			// (queueManagedSessionNudgeWake -> requestManagedNudgeWake): stamp an
+			// explicit wake request and poke the controller. We deliberately do
+			// NOT send-keys to the dead pane and do NOT increment delivered — a
+			// wake is not a live delivery, and the queued item stays Pending until
+			// the woken session drains it exactly once (atomic claim guards
+			// against double-delivery). A *session.WakeConflictError is
+			// swallowed so a closed/closing session is not resurrected and does
+			// not fail the whole tick.
+			if canRequestManagedNudgeWake(target, sessStore) {
+				if _, wErr := requestManagedNudgeWake(target, sessionFrontDoor(sessStore)); wErr != nil {
+					if _, conflict := sessionpkg.WakeConflictState(wErr); !conflict && firstErr == nil {
+						firstErr = wErr
+					}
+				} else if pErr := nudgePokeController(cityPath, reconcilekey.Session(target.sessionID)); pErr != nil && firstErr == nil {
+					firstErr = pErr
+				}
+			}
 			skipCounts["not-running"]++
 			logNudgeDispatchSkip(debugOut, "not-running", target.agentKey(), target.sessionName, "")
 			continue
