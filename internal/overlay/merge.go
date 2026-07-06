@@ -207,7 +207,7 @@ func mergeHooksMap(base, over map[string]any, wrapBareHooks bool) map[string]any
 		overArr, okOver := toSliceAny(v)
 		baseArr, okBase := toSliceAny(result[k])
 		if okOver && okBase {
-			result[k] = mergeHookArray(baseArr, overArr, wrapBareHooks)
+			result[k] = mergeHookArray(k, baseArr, overArr, wrapBareHooks)
 		} else {
 			result[k] = v
 		}
@@ -228,24 +228,35 @@ func mergeHooksMap(base, over map[string]any, wrapBareHooks bool) map[string]any
 // replaceable; an overlay entry with that identity replaces it and leaves the
 // earlier one untouched. Bare pack hooks are kept out of the matcher-"" slot
 // precisely so the fix does not add traffic to that ambiguity.
-func mergeHookArray(base, over []any, wrapBareHooks bool) []any {
+//
+// SessionStart entries carrying a managed prime command share one identity
+// (see managedSessionStartHookKey), and base entries holding that identity are
+// collapsed to a single slot, so stale managed variants left by older releases
+// do not survive alongside the current form.
+func mergeHookArray(category string, base, over []any, wrapBareHooks bool) []any {
 	// Build ordered result starting from base entries.
-	var result []any
+	var healed []any
 	if wrapBareHooks {
-		result = healBaseEntries(base)
+		healed = healBaseEntries(base)
 	} else {
-		result = make([]any, len(base))
-		copy(result, base)
+		healed = base
 	}
 
 	// Index base entries by identity for in-place replacement.
+	result := make([]any, 0, len(healed)+len(over))
 	baseIdx := make(map[string]int) // identity → index in result
-	for i, entry := range result {
+	for _, entry := range healed {
 		if m, ok := entry.(map[string]any); ok {
-			if key, hasKey := hookEntryKey(m); hasKey {
-				baseIdx[key] = i
+			if key, hasKey := categoryHookEntryKey(category, m); hasKey {
+				if idx, found := baseIdx[key]; found && key == managedSessionStartKey {
+					// A later managed variant replaces the earlier one in place.
+					result[idx] = entry
+					continue
+				}
+				baseIdx[key] = len(result)
 			}
 		}
+		result = append(result, entry)
 	}
 
 	for _, entry := range over {
@@ -254,7 +265,7 @@ func mergeHookArray(base, over []any, wrapBareHooks bool) []any {
 			result = append(result, entry)
 			continue
 		}
-		key, hasKey := hookEntryKey(m)
+		key, hasKey := categoryHookEntryKey(category, m)
 		if !hasKey {
 			// No identity → always append.
 			result = append(result, entry)
@@ -394,6 +405,48 @@ func emptyMatcherTwin(result []any, innerKey string) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+// managedSessionStartKey is the shared identity of every SessionStart entry
+// that carries a gc-managed Codex prime command, whatever shape it shipped in.
+const managedSessionStartKey = "managed-session-start-prime"
+
+// categoryHookEntryKey extracts the identity key of a hook entry within a hook
+// category. Managed SessionStart prime entries all key on
+// managedSessionStartKey; every other entry uses hookEntryKey.
+func categoryHookEntryKey(category string, entry map[string]any) (string, bool) {
+	if category == "SessionStart" && isManagedSessionStartEntry(entry) {
+		return managedSessionStartKey, true
+	}
+	return hookEntryKey(entry)
+}
+
+// isManagedSessionStartEntry reports whether a SessionStart entry, in bare or
+// wrapped shape, carries a gc-managed Codex prime command.
+func isManagedSessionStartEntry(entry map[string]any) bool {
+	if command, ok := entry["command"].(string); ok && isManagedSessionStartPrimeCommand(command) {
+		return true
+	}
+	inner, ok := entry["hooks"].([]any)
+	if !ok {
+		return false
+	}
+	for _, hook := range inner {
+		m, ok := hook.(map[string]any)
+		if !ok {
+			continue
+		}
+		if command, ok := m["command"].(string); ok && isManagedSessionStartPrimeCommand(command) {
+			return true
+		}
+	}
+	return false
+}
+
+func isManagedSessionStartPrimeCommand(command string) bool {
+	return strings.Contains(command, "gc prime --hook --hook-format codex") ||
+		(strings.Contains(command, "gc hook run") &&
+			strings.Contains(command, "-- prime --hook --hook-format codex"))
 }
 
 // hookEntryKey extracts the identity key from a hook entry.
