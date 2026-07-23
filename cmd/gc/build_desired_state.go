@@ -1419,9 +1419,11 @@ func buildDemandTargets(
 			continue
 		}
 		namedSessionMode := ""
+		namedIdentity := ""
 		for j := range cfg.NamedSessions {
 			if cfg.NamedSessions[j].TemplateQualifiedName() == cfg.Agents[i].QualifiedName() {
 				namedSessionMode = cfg.NamedSessions[j].ModeOrDefault()
+				namedIdentity = cfg.NamedSessions[j].QualifiedName()
 				break
 			}
 		}
@@ -1486,8 +1488,24 @@ func buildDemandTargets(
 				// singleton (namedWorkReady covers only direct Assignee beads, not
 				// gc.routed_to). Leave defaultNamedScaleTargets unchanged for both modes
 				// (partial-query retention).
+				//
+				// residentLive: the on_demand named session already has a LIVE
+				// canonical session. In that case pool demand for gc.routed_to work
+				// would spawn a {name}-N phantom BESIDE the resident (the
+				// crew-duplicate bug). Suppress pool demand when resident. Only when
+				// the singleton is asleep do we register the one pool slot that
+				// wakes it. Must be present AND actually live (not merely an open
+				// bead): poolSessionIsLiveInfo is the generic Info liveness check.
+				residentLive := false
+				if namedSessionMode != "always" && namedIdentity != "" {
+					if spec, ok := findNamedSessionSpec(cfg, cityName, namedIdentity); ok {
+						if info, has := session.FindCanonicalNamedSessionInfo(allOpenSessionInfos, spec); has && poolSessionIsLiveInfo(info) {
+							residentLive = true
+						}
+					}
+				}
 				own := ownTargets(ownTarget, storeScopedControlDispatcher)
-				if namedSessionMode != "always" {
+				if namedSessionMode != "always" && !residentLive {
 					defaultScaleTargets = append(defaultScaleTargets, own...)
 					namedOnDemandTemplates[template] = true
 				}
@@ -1507,7 +1525,7 @@ func buildDemandTargets(
 				// mirrors these probes only for partial-query retention bookkeeping.
 				if !storeScopedControlDispatcher && ownTarget.storeKey != "city" && ownTarget.store != nil && ownTarget.err == nil && ownTarget.store != store {
 					city := cityTargets(template)
-					if namedSessionMode != "always" {
+					if namedSessionMode != "always" && !residentLive {
 						defaultScaleTargets = append(defaultScaleTargets, city...)
 					}
 					defaultNamedScaleTargets = append(defaultNamedScaleTargets, city...)
