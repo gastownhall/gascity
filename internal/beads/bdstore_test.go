@@ -3490,6 +3490,9 @@ func TestBdStoreStatusMapping(t *testing.T) {
 			if b.SourceStatus != tt.bdStatus {
 				t.Errorf("SourceStatus = %q, want bd's %q", b.SourceStatus, tt.bdStatus)
 			}
+			if b.StatusDetail != tt.bdStatus {
+				t.Errorf("StatusDetail = %q, want exact backend status %q", b.StatusDetail, tt.bdStatus)
+			}
 		})
 	}
 }

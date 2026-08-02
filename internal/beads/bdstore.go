@@ -1288,6 +1288,7 @@ func (b *bdIssue) toBead() Bead {
 		CloseReason:          bdCloseReason(status, b.CloseReason),
 		IndefinitelyDeferred: indefinitelyDeferred,
 		SourceStatus:         b.Status,
+		StatusDetail:         b.Status,
 		Revision:             int64(b.Revision),
 	}
 }
@@ -1469,9 +1470,9 @@ func isBdClaimConflictMessage(msg string) bool {
 		strings.Contains(msg, strings.ToLower(issueops.ErrNotClaimable.Error()))
 }
 
-// mapBdStatus maps bd's statuses to Gas City's 3. bd uses: open,
-// in_progress, blocked, review, testing, closed. Gas City uses:
-// open, in_progress, closed.
+// mapBdStatus maps bd's statuses to Gas City's 3-state compatibility
+// lifecycle. Bead.StatusDetail separately preserves the exact bd status for
+// API consumers that need truthful workflow state.
 func mapBdStatus(s string) string {
 	switch s {
 	case "closed":
