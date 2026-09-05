@@ -34,6 +34,7 @@ var controllerTestExcludedHangDeadlineFuncs = map[string]string{
 	"TestWatchConfigDirs_CityRootDoesNotWatchUnrelatedNestedSubdir": "negative-assertion window (asserts no watcher poke arrives)",
 	"TestWatchConfigDirs_CityRootIgnoresRuntimeTraceWrites":         "negative-assertion window (asserts no watcher poke arrives, loop body)",
 	"TestResetSessionCircuitBreakerStateClearsRacingOpenPersist":    "bounded best-effort probe with no assertion on either branch",
+	"TestWatchConfigDirs_RecursiveRootIgnoresGitSubtree":            "negative-assertion window (asserts no watcher poke arrives for a .git write)",
 }
 
 func controllerTestPath(t *testing.T) string {
