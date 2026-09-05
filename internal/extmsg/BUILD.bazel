@@ -46,6 +46,7 @@ go_test(
         "http_adapter_test.go",
         "inbound_membership_repair_test.go",
         "outbound_test.go",
+        "publishable_test.go",
         "rebind_test.go",
         "session_directory_test.go",
         "session_model_phase0_spec_test.go",
