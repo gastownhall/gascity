@@ -2765,6 +2765,7 @@ go_test(
         "typedclass_edge_guard_test.go",
         "upstream_wiring_test.go",
         "usage_compute_class_routing_test.go",
+        "usage_compute_identity_test.go",
         "usage_compute_test.go",
         "usage_sink_test.go",
         "user_private_group_test.go",
