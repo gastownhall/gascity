@@ -3192,19 +3192,7 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 	if serverQuery.ParentID != "" {
 		args = append(args, "--parent", serverQuery.ParentID)
 	}
-	if len(serverQuery.Metadata) > 0 {
-		keys := make([]string, 0, len(serverQuery.Metadata))
-		for k := range serverQuery.Metadata {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			args = append(args, "--metadata-field", k+"="+serverQuery.Metadata[k])
-		}
-	}
-	if serverQuery.HasMetadataKey != "" {
-		args = append(args, "--has-metadata-key", serverQuery.HasMetadataKey)
-	}
+	args = appendBDMetadataArgs(args, serverQuery)
 	if query.SkipLabels && serverQuery.Label == "" && s.listSkipLabelsEnabled {
 		args = append(args, "--skip-labels")
 	}
@@ -3239,6 +3227,24 @@ func bdListSortArgs(serverQuery ListQuery, limit int) []string {
 		return []string{"--sort", "created"}
 	}
 	return nil
+}
+
+// appendBDMetadataArgs adds the bd list flags for the exact Metadata pairs
+// (sorted, so the argv is deterministic) and the HasMetadataKey existence
+// filter.
+func appendBDMetadataArgs(args []string, q ListQuery) []string {
+	keys := make([]string, 0, len(q.Metadata))
+	for k := range q.Metadata {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		args = append(args, "--metadata-field", k+"="+q.Metadata[k])
+	}
+	if q.HasMetadataKey != "" {
+		args = append(args, "--has-metadata-key", q.HasMetadataKey)
+	}
+	return args
 }
 
 func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssignees bool) bool {

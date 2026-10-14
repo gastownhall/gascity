@@ -1286,9 +1286,8 @@ func filterDoltliteMetadata(rows []Bead, filters map[string]string) []Bead {
 }
 
 // filterDoltliteHasMetadataKey keeps the rows whose metadata carries key with
-// any value, an empty one included. The doltlite read store has no SQL form for
-// key existence that works without JSON1, so the filter runs over the decoded
-// rows.
+// any value, an empty one included. Like filterDoltliteMetadata it runs over
+// the decoded rows rather than in SQL.
 func filterDoltliteHasMetadataKey(rows []Bead, key string) []Bead {
 	if len(rows) == 0 {
 		return rows

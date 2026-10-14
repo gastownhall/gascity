@@ -284,6 +284,20 @@ func (q ListQuery) matchesTier(b Bead) bool {
 	}
 }
 
+// matchesMetadataFilters applies the exact Metadata pairs and the HasMetadataKey
+// existence check together.
+func (q ListQuery) matchesMetadataFilters(b Bead) bool {
+	if len(q.Metadata) > 0 && !matchesMetadata(b, q.Metadata) {
+		return false
+	}
+	if q.HasMetadataKey != "" {
+		if _, ok := b.Metadata[q.HasMetadataKey]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // Matches reports whether the bead satisfies the query.
 func (q ListQuery) Matches(b Bead) bool {
 	if !q.matchesTier(b) {
@@ -332,13 +346,8 @@ func (q ListQuery) Matches(b Bead) bool {
 			return false
 		}
 	}
-	if len(q.Metadata) > 0 && !matchesMetadata(b, q.Metadata) {
+	if !q.matchesMetadataFilters(b) {
 		return false
-	}
-	if q.HasMetadataKey != "" {
-		if _, ok := b.Metadata[q.HasMetadataKey]; !ok {
-			return false
-		}
 	}
 	if !q.CreatedBefore.IsZero() && !b.CreatedAt.Before(q.CreatedBefore) {
 		return false
