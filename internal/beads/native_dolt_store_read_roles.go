@@ -829,10 +829,10 @@ func nativeListLimitPushdown(query ListQuery) int {
 	if query.Status != "" || !query.IncludeClosed || query.Type != "" || query.TierMode != TierBoth {
 		return 0
 	}
-	// SeekAfter, UpdatedBefore, plural Assignees and IDs are Go-side too
+	// SeekAfter, UpdatedBefore, plural Assignees, IDs and HasMetadataKey are Go-side too
 	// (ListQuery.Matches), and each is a residual filter for the same reason:
 	// an earlier nonmatching row would take a requested ID's place in the page.
-	if query.SeekAfter != nil || !query.UpdatedBefore.IsZero() || len(query.Assignees) > 0 || len(query.IDs) > 0 {
+	if query.SeekAfter != nil || !query.UpdatedBefore.IsZero() || len(query.Assignees) > 0 || len(query.IDs) > 0 || query.HasMetadataKey != "" {
 		return 0
 	}
 	switch query.Sort {

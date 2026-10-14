@@ -3202,6 +3202,9 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 			args = append(args, "--metadata-field", k+"="+serverQuery.Metadata[k])
 		}
 	}
+	if serverQuery.HasMetadataKey != "" {
+		args = append(args, "--has-metadata-key", serverQuery.HasMetadataKey)
+	}
 	if query.SkipLabels && serverQuery.Label == "" && s.listSkipLabelsEnabled {
 		args = append(args, "--skip-labels")
 	}
@@ -3250,7 +3253,7 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if serverQuery.Sort == SortCreatedAsc || clientFilteredAssignees {
 		return true
 	}
-	if len(serverQuery.Metadata) > 0 || !serverQuery.CreatedBefore.IsZero() || !serverQuery.UpdatedBefore.IsZero() {
+	if len(serverQuery.Metadata) > 0 || serverQuery.HasMetadataKey != "" || !serverQuery.CreatedBefore.IsZero() || !serverQuery.UpdatedBefore.IsZero() {
 		return true
 	}
 	// bd list exposes no compound (created_at, id) seek flag; the boundary is
@@ -3467,6 +3470,7 @@ func canApplyWispsServerLimit(query ListQuery) bool {
 		query.UpdatedBefore.IsZero() &&
 		len(query.Metadata) == 0 &&
 		len(query.IDs) == 0 &&
+		query.HasMetadataKey == "" &&
 		query.SeekAfter == nil
 }
 

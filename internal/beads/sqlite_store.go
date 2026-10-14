@@ -1652,7 +1652,7 @@ func sqliteListSQL(q ListQuery, projection string) (string, []any) {
 // filters over decoded Beads. Applying LIMIT before any of them can discard a
 // later matching row permanently.
 func sqliteListCanPushLimit(q ListQuery) bool {
-	return q.TierMode != TierWisps && q.SeekAfter == nil && !sqliteListLeavesOutDeferred(q)
+	return q.TierMode != TierWisps && q.SeekAfter == nil && q.HasMetadataKey == "" && !sqliteListLeavesOutDeferred(q)
 }
 
 // sqliteListLeavesOutDeferred reports whether a SQLite store answers q

@@ -259,6 +259,7 @@ func (q ListQuery) HasFilter() bool {
 		q.ParentID != "" ||
 		len(q.IDs) > 0 ||
 		len(q.Metadata) > 0 ||
+		q.HasMetadataKey != "" ||
 		!q.CreatedBefore.IsZero() ||
 		!q.UpdatedBefore.IsZero() ||
 		q.SeekAfter != nil
@@ -333,6 +334,11 @@ func (q ListQuery) Matches(b Bead) bool {
 	}
 	if len(q.Metadata) > 0 && !matchesMetadata(b, q.Metadata) {
 		return false
+	}
+	if q.HasMetadataKey != "" {
+		if _, ok := b.Metadata[q.HasMetadataKey]; !ok {
+			return false
+		}
 	}
 	if !q.CreatedBefore.IsZero() && !b.CreatedAt.Before(q.CreatedBefore) {
 		return false
