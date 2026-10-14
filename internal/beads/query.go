@@ -117,9 +117,13 @@ type ListQuery struct {
 	// into its backend returns a superset, which ApplyListQuery/Matches then cut
 	// exactly — so the RESULT is always exact and only the pushdown is
 	// best-effort. It counts as a filter, so an IDs query needs no AllowScan.
-	IDs           []string
-	Metadata      map[string]string
-	CreatedBefore time.Time
+	IDs      []string
+	Metadata map[string]string
+	// HasMetadataKey matches beads whose metadata carries this key with ANY
+	// value, an empty one included. It is an existence filter, where Metadata
+	// is an exact key=value filter; the two are conjunctive.
+	HasMetadataKey string
+	CreatedBefore  time.Time
 	// UpdatedBefore matches beads whose UpdatedAt is before this timestamp.
 	// Legacy beads with zero UpdatedAt fall back to CreatedAt. Purge callers
 	// using CachingStore must also set Live: true to avoid stale cached timestamps.
