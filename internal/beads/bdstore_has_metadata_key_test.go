@@ -22,6 +22,8 @@ func listArgsFor(t *testing.T, q beads.ListQuery) []string {
 	return gotArgs
 }
 
+// TestBdStoreListForwardsHasMetadataKey pins that a HasMetadataKey query reaches
+// bd list as --has-metadata-key KEY, two argv elements.
 func TestBdStoreListForwardsHasMetadataKey(t *testing.T) {
 	args := listArgsFor(t, beads.ListQuery{
 		Type:           "session",
@@ -41,6 +43,8 @@ func TestBdStoreListForwardsHasMetadataKey(t *testing.T) {
 	}
 }
 
+// TestBdStoreListOmitsHasMetadataKeyWhenUnset pins that a query without the
+// field passes no --has-metadata-key flag.
 func TestBdStoreListOmitsHasMetadataKeyWhenUnset(t *testing.T) {
 	args := listArgsFor(t, beads.ListQuery{Type: "session", IncludeClosed: true})
 	if slices.Contains(args, "--has-metadata-key") {
@@ -48,6 +52,8 @@ func TestBdStoreListOmitsHasMetadataKeyWhenUnset(t *testing.T) {
 	}
 }
 
+// TestBdStoreListKeepsExactMetadataBesideHasMetadataKey pins that the exact
+// metadata pair and the existence key are both forwarded when a query carries both.
 func TestBdStoreListKeepsExactMetadataBesideHasMetadataKey(t *testing.T) {
 	args := listArgsFor(t, beads.ListQuery{
 		Type:           "session",

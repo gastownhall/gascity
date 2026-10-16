@@ -18,6 +18,9 @@ type listRecorder struct {
 	queries              []beads.ListQuery
 }
 
+// List records the query, then delegates to the embedded store, dropping
+// HasMetadataKey first when ignoreHasMetadataKey simulates a store that cannot
+// push the field, and returns the configured error for that call index.
 func (r *listRecorder) List(q beads.ListQuery) ([]beads.Bead, error) {
 	call := len(r.queries)
 	r.queries = append(r.queries, q)
@@ -56,6 +59,9 @@ func closedIndexFixture(t *testing.T) *beads.MemStore {
 	return store
 }
 
+// TestBuildClosedNamedSessionBeadIndexPrefiltersBothLegsByIdentityKey pins the
+// two list queries the index build issues: the type leg and the label leg, each
+// with the identity-key prefilter.
 func TestBuildClosedNamedSessionBeadIndexPrefiltersBothLegsByIdentityKey(t *testing.T) {
 	rec := &listRecorder{Store: closedIndexFixture(t)}
 
@@ -118,6 +124,9 @@ func TestBuildClosedNamedSessionBeadIndexExcludesEmptyValuedIdentityRows(t *test
 	}
 }
 
+// TestBuildClosedNamedSessionBeadIndexPartialLegStillFoldsRows pins that rows
+// from a leg that returned a partial result are still folded into the index,
+// alongside the partial-result error.
 func TestBuildClosedNamedSessionBeadIndexPartialLegStillFoldsRows(t *testing.T) {
 	partial := &beads.PartialResultError{Op: "bd list", Err: errors.New("bad row")}
 	rec := &listRecorder{Store: closedIndexFixture(t), listErr: map[int]error{0: partial}}
@@ -131,6 +140,8 @@ func TestBuildClosedNamedSessionBeadIndexPartialLegStillFoldsRows(t *testing.T) 
 	}
 }
 
+// TestBuildClosedNamedSessionBeadIndexHardErrorReturnsZeroIndex pins that a
+// hard list failure returns the zero index and wraps the failure.
 func TestBuildClosedNamedSessionBeadIndexHardErrorReturnsZeroIndex(t *testing.T) {
 	boom := errors.New("store down")
 	rec := &listRecorder{Store: closedIndexFixture(t), listErr: map[int]error{1: boom}}

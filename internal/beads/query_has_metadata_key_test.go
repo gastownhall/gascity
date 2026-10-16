@@ -6,6 +6,8 @@ import "testing"
 // carries the key with ANY value, including an empty one. Metadata stays the
 // exact key=value filter.
 
+// TestListQueryHasMetadataKeyMatches pins ListQuery.Matches for the existence
+// filter: present with a value, present and empty, absent, and nil metadata.
 func TestListQueryHasMetadataKeyMatches(t *testing.T) {
 	q := ListQuery{HasMetadataKey: "configured_named_identity", IncludeClosed: true}
 	for _, tc := range []struct {
@@ -26,6 +28,8 @@ func TestListQueryHasMetadataKeyMatches(t *testing.T) {
 	}
 }
 
+// TestListQueryHasMetadataKeyIsConjunctiveWithMetadata pins that the existence
+// key and the exact metadata pair must both hold.
 func TestListQueryHasMetadataKeyIsConjunctiveWithMetadata(t *testing.T) {
 	q := ListQuery{
 		HasMetadataKey: "configured_named_identity",
@@ -43,6 +47,8 @@ func TestListQueryHasMetadataKeyIsConjunctiveWithMetadata(t *testing.T) {
 	}
 }
 
+// TestListQueryHasMetadataKeyIsAFilter pins that the field alone counts as a
+// filter, so such a query needs no AllowScan.
 func TestListQueryHasMetadataKeyIsAFilter(t *testing.T) {
 	if !(ListQuery{HasMetadataKey: "k"}).HasFilter() {
 		t.Fatal("HasMetadataKey alone must count as a filter, so the query needs no AllowScan")

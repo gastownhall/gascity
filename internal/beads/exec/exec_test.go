@@ -1628,6 +1628,91 @@ esac
 
 // A script that reports why a bead was closed (bd's close_reason field) has
 // that reason read onto the bead (gastownhall/gascity#2663).
+// TestListWithHasMetadataKeyDoesNotForwardLimitBeforeClientFilter pins that a
+// HasMetadataKey query keeps its Limit off the script argv: the key filter runs
+// Go-side after the script returns, so a script-side --limit would cut rows
+// before it.
+func TestListWithHasMetadataKeyDoesNotForwardLimitBeforeClientFilter(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "args.txt")
+	script := writeScript(t, dir, `
+op="$1"
+shift
+case "$op" in
+  list)
+    printf '%s
+' "$*" > "`+argsFile+`"
+    echo '[]'
+    ;;
+  *) exit 2 ;;
+esac
+`)
+	s := NewStore(script)
+
+	_, err := s.List(beads.ListQuery{
+		Type:           "task",
+		HasMetadataKey: "configured_named_identity",
+		Limit:          7,
+	})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	argsData, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("ReadFile(args): %v", err)
+	}
+	argsText := string(argsData)
+	if strings.Contains(argsText, "--limit=7") {
+		t.Fatalf("list args should not limit before has-metadata-key filtering: %s", argsText)
+	}
+	if !strings.Contains(argsText, "--type=task") {
+		t.Fatalf("list args missing type filter: %s", argsText)
+	}
+}
+
+// TestListWithHasMetadataKeyFindsMatchBeyondAScriptSideLimit is the behavioral
+// twin of the argv test above: a script that honors --limit by truncating its
+// output would hide the only row carrying the key if the limit were forwarded.
+func TestListWithHasMetadataKeyFindsMatchBeyondAScriptSideLimit(t *testing.T) {
+	dir := t.TempDir()
+	script := writeScript(t, dir, `
+op="$1"
+shift
+limit=0
+for a in "$@"; do
+  case "$a" in
+    --limit=*) limit="${a#--limit=}" ;;
+  esac
+done
+r1='{"id":"EX-1","title":"a","status":"open","type":"task","created_at":"2026-02-27T10:00:00Z"}'
+r2='{"id":"EX-2","title":"b","status":"open","type":"task","created_at":"2026-02-27T10:01:00Z","metadata":{"other":"v"}}'
+r3='{"id":"EX-3","title":"c","status":"open","type":"task","created_at":"2026-02-27T10:02:00Z","metadata":{"configured_named_identity":"x"}}'
+case "$op" in
+  list)
+    case "$limit" in
+      1) echo "[$r1]" ;;
+      2) echo "[$r1,$r2]" ;;
+      *) echo "[$r1,$r2,$r3]" ;;
+    esac
+    ;;
+  *) exit 2 ;;
+esac
+`)
+	s := NewStore(script)
+
+	got, err := s.List(beads.ListQuery{
+		Type:           "task",
+		HasMetadataKey: "configured_named_identity",
+		Limit:          1,
+	})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != "EX-3" {
+		t.Fatalf("List = %+v, want exactly EX-3 (the only row carrying the key)", got)
+	}
+}
+
 func TestGetReadsCloseReason(t *testing.T) {
 	dir := t.TempDir()
 	script := writeScript(t, dir, `
