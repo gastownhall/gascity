@@ -123,6 +123,23 @@ func confirmManagedDoltStillReady(cityPath, host, port, user string, pid int, ch
 	return true, nil
 }
 
+// managedDoltPortHeldByOtherError reports that the process listening on Port is
+// HolderPID, not the PID the caller started.
+type managedDoltPortHeldByOtherError struct {
+	Port      string
+	PID       int
+	HolderPID int
+}
+
+func (e *managedDoltPortHeldByOtherError) Error() string {
+	return fmt.Sprintf("port %s is held by pid %d, not the Dolt pid %d we started", e.Port, e.HolderPID, e.PID)
+}
+
+// checkManagedDoltPortOwner is a RED-step stub: it never refuses.
+func checkManagedDoltPortOwner(_ string, _ int) error {
+	return nil
+}
+
 func managedDoltWaitReadyFields(report managedDoltWaitReadyReport) []string {
 	return []string{
 		"ready\t" + strconv.FormatBool(report.Ready),

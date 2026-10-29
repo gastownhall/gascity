@@ -1,0 +1,127 @@
+package main
+
+import (
+	"errors"
+	"net"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// requireProcTCPTables skips a test that needs findPortHolderPID to resolve a
+// listener through /proc, as the other port-holder tests do.
+func requireProcTCPTables(t *testing.T) {
+	t.Helper()
+	if _, err4 := os.Stat("/proc/net/tcp"); err4 != nil {
+		if _, err6 := os.Stat("/proc/net/tcp6"); err6 != nil {
+			t.Skip("requires Linux /proc TCP tables")
+		}
+	}
+}
+
+// startLiveBystander starts a process that is alive but holds no socket, so a
+// test can name it as "the pid we started" while the test process itself holds
+// the port.
+func startLiveBystander(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start bystander: %v", err)
+	}
+	pid := cmd.Process.Pid
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	return pid
+}
+
+func listenerPort(l net.Listener) string {
+	return strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+}
+
+func TestWaitForManagedDoltReadyRefusesPortHeldByAnotherProcess(t *testing.T) {
+	requireProcTCPTables(t)
+	listener := listenOnRandomPort(t)
+	defer func() { _ = listener.Close() }()
+	port := listenerPort(listener)
+	ourPID := startLiveBystander(t)
+
+	const timeout = 20 * time.Second
+	start := time.Now()
+	report, err := waitForManagedDoltReady(t.TempDir(), "127.0.0.1", port, "root", ourPID, timeout, false)
+	elapsed := time.Since(start)
+
+	if report.Ready {
+		t.Fatalf("waitForManagedDoltReady() = %+v, want not ready: port %s is held by pid %d, not %d", report, port, os.Getpid(), ourPID)
+	}
+	var held *managedDoltPortHeldByOtherError
+	if !errors.As(err, &held) {
+		t.Fatalf("waitForManagedDoltReady() error = %v, want a *managedDoltPortHeldByOtherError, not a generic timeout", err)
+	}
+	if held.HolderPID != os.Getpid() || held.PID != ourPID {
+		t.Fatalf("error = %+v, want holder pid %d and started pid %d", held, os.Getpid(), ourPID)
+	}
+	for _, want := range []string{port, strconv.Itoa(os.Getpid()), strconv.Itoa(ourPID)} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not name %q", err, want)
+		}
+	}
+	if elapsed >= timeout {
+		t.Fatalf("waitForManagedDoltReady took %s, want an immediate refusal rather than polling to the %s timeout", elapsed, timeout)
+	}
+}
+
+func TestConfirmManagedDoltStillReadyFailsWhenPortHolderChanged(t *testing.T) {
+	requireProcTCPTables(t)
+	listener := listenOnRandomPort(t)
+	defer func() { _ = listener.Close() }()
+	port := listenerPort(listener)
+	ourPID := startLiveBystander(t)
+
+	stable, err := confirmManagedDoltStillReady(t.TempDir(), "127.0.0.1", port, "root", ourPID, false, 0)
+	if stable {
+		t.Fatal("confirmManagedDoltStillReady() = true, want false when another pid holds the port")
+	}
+	var held *managedDoltPortHeldByOtherError
+	if !errors.As(err, &held) || held.HolderPID != os.Getpid() {
+		t.Fatalf("confirmManagedDoltStillReady() error = %v, want held-by-other naming pid %d", err, os.Getpid())
+	}
+}
+
+func TestCheckManagedDoltPortOwner(t *testing.T) {
+	requireProcTCPTables(t)
+	listener := listenOnRandomPort(t)
+	port := listenerPort(listener)
+	defer func() { _ = listener.Close() }()
+	bystander := startLiveBystander(t)
+
+	t.Run("owner is the started pid", func(t *testing.T) {
+		if err := checkManagedDoltPortOwner(port, os.Getpid()); err != nil {
+			t.Fatalf("checkManagedDoltPortOwner() error = %v, want nil", err)
+		}
+	})
+	t.Run("another live pid holds the port", func(t *testing.T) {
+		err := checkManagedDoltPortOwner(port, bystander)
+		var held *managedDoltPortHeldByOtherError
+		if !errors.As(err, &held) || held.HolderPID != os.Getpid() || held.PID != bystander {
+			t.Fatalf("checkManagedDoltPortOwner() error = %v, want held-by-other naming pid %d", err, os.Getpid())
+		}
+	})
+	t.Run("nobody holds the port yet", func(t *testing.T) {
+		free := listenOnRandomPort(t)
+		freePort := listenerPort(free)
+		_ = free.Close()
+		err := checkManagedDoltPortOwner(freePort, os.Getpid())
+		if err == nil {
+			t.Fatal("checkManagedDoltPortOwner() error = nil, want not-yet-owned when no listener exists")
+		}
+		var held *managedDoltPortHeldByOtherError
+		if errors.As(err, &held) {
+			t.Fatalf("checkManagedDoltPortOwner() error = %v, want a retryable error, not held-by-other", err)
+		}
+	})
+}

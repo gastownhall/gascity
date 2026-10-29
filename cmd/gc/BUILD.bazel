@@ -1504,6 +1504,7 @@ go_test(
         "dolt_start_address_in_use_retry_window_test.go",
         "dolt_start_managed_test.go",
         "dolt_stop_managed_test.go",
+        "dolt_wait_ready_test.go",
         "dolt_wisp_query_index_test.go",
         "drain_ack_escalation_auto_test.go",
         "drain_ack_escalation_test.go",
