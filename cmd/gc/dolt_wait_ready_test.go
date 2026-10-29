@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,20 +21,16 @@ func requireProcTCPTables(t *testing.T) {
 	}
 }
 
-// startLiveBystander starts a process that is alive but holds no socket, so a
-// test can name it as "the pid we started" while the test process itself holds
-// the port.
+// startLiveBystander returns a live pid that holds no socket, so a test can
+// name it as "the pid we started" while the test process itself holds the port.
+// The test process's parent fits: it is alive for the whole test and spawns
+// nothing, which keeps the subprocess resource census flat.
 func startLiveBystander(t *testing.T) int {
 	t.Helper()
-	cmd := exec.Command("sleep", "60")
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start bystander: %v", err)
+	pid := os.Getppid()
+	if pid <= 1 || pid == os.Getpid() || !pidAlive(pid) {
+		t.Skipf("no live parent pid to stand in for the Dolt process (ppid %d)", pid)
 	}
-	pid := cmd.Process.Pid
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	})
 	return pid
 }
 
