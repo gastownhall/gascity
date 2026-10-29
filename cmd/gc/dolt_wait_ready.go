@@ -59,6 +59,12 @@ func waitForManagedDoltReady(cityPath, host, port, user string, pid int, timeout
 			report.Ready = true
 			return report, nil
 		}
+		// Polling cannot make another process give the port back, and a
+		// generic timeout would hide whose server this is.
+		var heldByOther *managedDoltPortHeldByOtherError
+		if errors.As(err, &heldByOther) {
+			return report, err
+		}
 		if managedDoltDialFailedLocally(err) {
 			localDialErr = err
 		} else {
@@ -75,12 +81,15 @@ func waitForManagedDoltReady(cityPath, host, port, user string, pid int, timeout
 	}
 }
 
-// managedDoltReadyAttempt runs one readiness probe. It returns nil when the
-// server answered a dial and a query, then answered both again after a grace
-// period; otherwise it returns the failure, so a dial that never left this
-// host can be told apart from a server that is down.
+// managedDoltReadyAttempt runs one readiness probe. It returns nil when pid
+// holds the port and the server answered a dial and a query, then answered
+// both again after a grace period; otherwise it returns the failure, so a dial
+// that never left this host can be told apart from a server that is down.
 func managedDoltReadyAttempt(cityPath, host, port, user string, pid int, checkDeleted bool) error {
 	if err := managedDoltTCPProbe(host, port); err != nil {
+		return err
+	}
+	if err := checkManagedDoltPortOwner(port, pid); err != nil {
 		return err
 	}
 	if err := managedDoltQueryProbe(host, port, user); err != nil {
@@ -117,6 +126,9 @@ func confirmManagedDoltStillReady(cityPath, host, port, user string, pid int, ch
 	if err := managedDoltTCPProbe(host, port); err != nil {
 		return false, err
 	}
+	if err := checkManagedDoltPortOwner(port, pid); err != nil {
+		return false, err
+	}
 	if err := managedDoltQueryProbe(host, port, user); err != nil {
 		return false, nil
 	}
@@ -135,9 +147,20 @@ func (e *managedDoltPortHeldByOtherError) Error() string {
 	return fmt.Sprintf("port %s is held by pid %d, not the Dolt pid %d we started", e.Port, e.HolderPID, e.PID)
 }
 
-// checkManagedDoltPortOwner is a RED-step stub: it never refuses.
-func checkManagedDoltPortOwner(_ string, _ int) error {
-	return nil
+// checkManagedDoltPortOwner returns nil when pid is the listener on port. A
+// listener that is some other pid yields a *managedDoltPortHeldByOtherError;
+// no listener at all (or one that cannot be identified) yields a plain error
+// the caller keeps polling through.
+func checkManagedDoltPortOwner(port string, pid int) error {
+	holder := findPortHolderPID(port, pid)
+	switch {
+	case holder == pid:
+		return nil
+	case holder > 0:
+		return &managedDoltPortHeldByOtherError{Port: port, PID: pid, HolderPID: holder}
+	default:
+		return fmt.Errorf("could not confirm pid %d is listening on port %s", pid, port)
+	}
 }
 
 func managedDoltWaitReadyFields(report managedDoltWaitReadyReport) []string {
