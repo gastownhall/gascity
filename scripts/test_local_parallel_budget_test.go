@@ -133,6 +133,51 @@ func TestLocalParallelWithholdsTimeoutFromIntegrationJobs(t *testing.T) {
 	}
 }
 
+// TestLocalParallelKeepsACallerSuppliedLogDir pins the runner's half of the
+// LOCAL_TEST_LOG_DIR retention contract (ga-8i637e). A directory the caller
+// names is the caller's to keep, so a passing run must leave its per-shard logs
+// in place; retaining them is the only reason to set the variable. Unset or
+// empty keeps the old behavior: a mktemp directory, removed once every job
+// passed. TestTestFastParallelForwardsCallerLogDir proves the Makefile delivers
+// the variable past `env -i`; this test proves the runner then keeps what it
+// was given. It reads the script instead of running it, like its neighbors: the
+// runner has no seam for a trivial job, so running the cleanup branch would
+// take a full fan-out.
+func TestLocalParallelKeepsACallerSuppliedLogDir(t *testing.T) {
+	script := localParallelScript(t)
+	logDirLines := regexp.MustCompile(`(?m)^.*(?:cleanup_log_dir|log_dir=|LOCAL_TEST_LOG_DIR).*$`)
+
+	allocation := regexp.MustCompile(`(?ms)^cleanup_log_dir=1\nif \[\[ -n "\$\{LOCAL_TEST_LOG_DIR:-\}" \]\]; then\n(.*?)^else\n(.*?)^fi\n`).FindStringSubmatch(script)
+	if allocation == nil {
+		t.Fatalf("the runner must default cleanup_log_dir=1 and branch on [[ -n \"${LOCAL_TEST_LOG_DIR:-}\" ]], so an unset or empty value is never taken for a caller's directory:\n%s",
+			strings.Join(logDirLines.FindAllString(script, -1), "\n"))
+	}
+	callerBranch, throwawayBranch := allocation[1], allocation[2]
+
+	if !strings.Contains(callerBranch, `log_dir="$LOCAL_TEST_LOG_DIR"`) {
+		t.Errorf("a caller-supplied LOCAL_TEST_LOG_DIR must become the log dir as given:\n%s", callerBranch)
+	}
+	if !regexp.MustCompile(`(?m)^\s*cleanup_log_dir=0$`).MatchString(callerBranch) {
+		t.Errorf("a caller-supplied LOCAL_TEST_LOG_DIR must set cleanup_log_dir=0, or a passing run deletes the logs the caller asked to keep:\n%s", callerBranch)
+	}
+	if !strings.Contains(throwawayBranch, "mktemp -d") {
+		t.Errorf("with no caller directory the runner must allocate its own with mktemp -d:\n%s", throwawayBranch)
+	}
+	if strings.Contains(throwawayBranch, "cleanup_log_dir=0") {
+		t.Errorf("the runner's own mktemp directory must stay cleanup_log_dir=1, or every passing run leaks a gc-local-tests.* directory:\n%s", throwawayBranch)
+	}
+
+	removals := regexp.MustCompile(`(?m)^[^#\n]*\brm\b[^\n]*(?:log_dir|LOCAL_TEST_LOG_DIR)[^\n]*$`).FindAllString(script, -1)
+	if len(removals) != 1 {
+		t.Errorf("want exactly one rm of the log dir, behind the success and cleanup_log_dir checks, got %d:\n%s", len(removals), strings.Join(removals, "\n"))
+	}
+	guardedRemoval := regexp.MustCompile(`(?m)^if \[\[ "\$status" -eq 0 \]\]; then\s+if \[\[ "\$cleanup_log_dir" -eq 1 \]\]; then\s+rm -rf "\$log_dir"\s+fi\n`)
+	if !guardedRemoval.MatchString(script) {
+		t.Errorf("the log dir may be removed only on a passing run and only while cleanup_log_dir is 1:\n%s",
+			strings.Join(logDirLines.FindAllString(script, -1), "\n"))
+	}
+}
+
 // perJobEnvAllowlist captures the variable allowlist the worker shell passes
 // through `env -i` before invoking each jobspec.
 var perJobEnvAllowlist = regexp.MustCompile(`(?s)env -i \\(.*?)bash -lc`)
