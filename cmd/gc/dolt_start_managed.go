@@ -252,6 +252,8 @@ func startManagedDoltProcessWithOptions(cityPath, host, port, user, logLevel str
 		_ = logFile.Close()
 
 		report.PID = started.PID
+		report.StartTimeTicks = started.StartTimeTicks
+		report.StartIdentity = started.StartIdentity
 		report.Port = currentPort
 		if err := os.MkdirAll(filepath.Dir(layout.PIDFile), 0o755); err != nil {
 			terminateManagedDoltStartedProcess(started)
@@ -1123,8 +1125,8 @@ func terminateManagedDoltPID(cityPath string, pid int) error {
 // pidAlive then reports the reused process as alive, the grace runs to its
 // deadline, and a bare-PID SIGKILL would land on the stranger. Re-verifying just
 // before the kill closes that window. A nil guard keeps the legacy unconditional
-// behavior for callers that never snapshotted an identity (recovery cleanup,
-// terminateManagedDoltTestPID, and runManagedDoltTestWatchdog's teardown of its
+// behavior for callers that never snapshotted an identity
+// (terminateManagedDoltTestPID, and runManagedDoltTestWatchdog's teardown of its
 // own dolt child).
 func terminateManagedDoltPIDGuarded(cityPath string, pid int, identityMatches func() bool) error {
 	if pid <= 0 {
