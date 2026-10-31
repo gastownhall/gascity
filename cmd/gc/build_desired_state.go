@@ -3915,20 +3915,6 @@ type poolRealizeStats struct {
 	plan, create, bind, resolve, sideEffects time.Duration
 }
 
-func (s *poolRealizeStats) add(o poolRealizeStats) {
-	s.requests += o.requests
-	s.creates += o.creates
-	s.createErrors += o.createErrors
-	s.bindAttempts += o.bindAttempts
-	s.bindErrors += o.bindErrors
-	s.realized += o.realized
-	s.plan += o.plan
-	s.create += o.create
-	s.bind += o.bind
-	s.resolve += o.resolve
-	s.sideEffects += o.sideEffects
-}
-
 // poolRealizeProbe is the clock and the counters realization shares with the
 // helpers it calls, which run on Phase B's workers as well as serially.
 type poolRealizeProbe struct {
@@ -5729,7 +5715,6 @@ func createPoolSessionBeadWithGuardedAlias(
 	template string,
 	qualifiedInstance string,
 	slot int,
-	metadata map[string]string,
 ) (session.Info, error) {
 	if bp != nil && bp.planOnly {
 		return session.Info{}, errPlanOnlyEffect
@@ -5743,7 +5728,7 @@ func createPoolSessionBeadWithGuardedAlias(
 		template,
 		qualifiedInstance,
 		slot,
-		metadata,
+		nil,
 		session.WithCitySessionIdentifierLocks,
 	)
 }
@@ -7281,7 +7266,7 @@ func selectOrCreateDependencyPoolSessionBeadWithSlot(
 	// Dependency floors are bounded prerequisites for already-realized roots,
 	// so they bypass the ordinary fresh pool create budget. The wake budget
 	// still caps when those floor sessions can actually start.
-	info, err = createPoolSessionBeadWithGuardedAlias(bp, cfgAgent, template, plan.qualifiedInstance, plan.poolSlot, nil)
+	info, err = createPoolSessionBeadWithGuardedAlias(bp, cfgAgent, template, plan.qualifiedInstance, plan.poolSlot)
 	return info, plan.slot, err
 }
 

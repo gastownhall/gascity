@@ -296,7 +296,7 @@ func TestPoolSessionCreate_CanonicalSingletonNameIsTemplateBeadID(t *testing.T) 
 	bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, io.Discard)
 	bp.sessionBeads = newSessionBeadSnapshot(nil)
 	_, qualifiedInstance, slot := poolDesiredRequestIdentity(&cfg.Agents[0], 1)
-	info, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], cfg.Agents[0].QualifiedName(), qualifiedInstance, slot, nil)
+	info, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], cfg.Agents[0].QualifiedName(), qualifiedInstance, slot)
 	if err != nil {
 		t.Fatalf("createPoolSessionBeadWithGuardedAlias: %v", err)
 	}

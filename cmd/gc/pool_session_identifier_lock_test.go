@@ -343,7 +343,7 @@ func TestCreatePoolSessionBeadWithGuardedAlias_AliasAvailabilityErrorNeverCreate
 	bp := newAgentBuildParams("test-city", t.TempDir(), cfg, runtime.NewFake(), time.Now().UTC(), store, io.Discard)
 	bp.sessionBeads = newSessionBeadSnapshot(nil)
 
-	info, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "worker", "worker-1", 1, nil)
+	info, err := createPoolSessionBeadWithGuardedAlias(bp, &cfg.Agents[0], "worker", "worker-1", 1)
 	if err == nil || !strings.Contains(err.Error(), "checking locked pool availability") || !strings.Contains(err.Error(), "session census leg") || !strings.Contains(err.Error(), "list failed") {
 		t.Fatalf("createPoolSessionBeadWithGuardedAlias error = %v, want wrapped complete-census availability failure", err)
 	}
@@ -410,7 +410,6 @@ func TestCreatePoolSessionBeadWithGuardedAlias_ProvenAliasCollisionDefersAlias(t
 		cfg.Agents[0].QualifiedName(),
 		qualifiedInstance,
 		slot,
-		nil,
 	)
 	if err != nil {
 		t.Fatalf("guarded create with proven public-alias collision: %v", err)
@@ -466,7 +465,6 @@ func TestCreatePoolSessionBeadWithGuardedAlias_ForeignAliasCollisionDefersAlias(
 		cfg.Agents[0].QualifiedName(),
 		qualifiedInstance,
 		slot,
-		nil,
 	)
 	if err != nil {
 		t.Fatalf("guarded create with foreign public-alias collision: %v", err)
@@ -600,7 +598,6 @@ func TestCreatePoolSessionBeadWithGuardedAlias_LiveRecensusBypassesStaleForeignC
 		cfg.Agents[0].QualifiedName(),
 		qualifiedInstance,
 		slot,
-		nil,
 	)
 	if !errors.Is(err, errPoolSessionNameUnavailable) {
 		t.Fatalf("guarded create error = %v, want Live lock-time recensus to refuse cached foreign exact-name collision", err)
@@ -642,7 +639,6 @@ func TestCreatePoolSessionBeadWithGuardedAlias_ForeignRecensusErrorNeverCreates(
 		cfg.Agents[0].QualifiedName(),
 		qualifiedInstance,
 		slot,
-		nil,
 	)
 	if err == nil || !strings.Contains(err.Error(), "checking locked pool availability") || !strings.Contains(err.Error(), "session census leg \"rig:rig\"") || !strings.Contains(err.Error(), "cross-store list failed") {
 		t.Fatalf("guarded create error = %v, want wrapped lock-time foreign recensus failure", err)
