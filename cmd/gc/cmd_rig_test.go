@@ -3421,3 +3421,235 @@ func TestRigAddRollbackRestoresThroughCityTomlSymlink(t *testing.T) {
 	}
 	assertCityTomlSymlinkRestored(t, link, target, symlinkedCityTomlOriginal)
 }
+
+// installAdoptPrefixFakeBd puts a fake `bd` first on PATH that records its
+// argv, working directory and BEADS_DIR (one per line) to the returned log and
+// answers `config get --json issue_prefix` with prefix "hv". exitCode != 0
+// makes it fail instead.
+func installAdoptPrefixFakeBd(t *testing.T, exitCode int) string {
+	t.Helper()
+	binDir := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "bd.log")
+	script := fmt.Sprintf(`#!/bin/sh
+{
+  echo "argv=$*"
+  echo "cwd=$(pwd -P)"
+  echo "beads_dir=$BEADS_DIR"
+} >> %q
+if [ %d -ne 0 ]; then
+  echo "bd: no beads database found" >&2
+  exit %d
+fi
+echo '{"key":"issue_prefix","schema_version":1,"value":"hv"}'
+`, logPath, exitCode, exitCode)
+	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BD_BIN", "")
+	return logPath
+}
+
+func readAdoptPrefixFakeBdLog(t *testing.T, logPath string) string {
+	t.Helper()
+	data, err := os.ReadFile(logPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// writeAdoptPrefixStore lays out a bd-init store at rigPath: metadata.json
+// with the given body and config.yaml as bd's commented template.
+func writeAdoptPrefixStore(t *testing.T, rigPath, metadata string) {
+	t.Helper()
+	beadsDir := filepath.Join(rigPath, ".beads")
+	if err := os.MkdirAll(beadsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(metadata), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(beadsDir, "config.yaml"), []byte("# Beads configuration\n# issue-prefix: \"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The tests below cover the v1.5.4 backport of #8601 (gastownhall/gascity#10101
+// items 3 and 4): only an http scope's --adopt asks bd for the store's prefix.
+
+const adoptHTTPMetadata = `{"database":"beads","backend":"http"}`
+
+func TestReadAdoptedStoreIssuePrefixAsksBdForAnHTTPStore(t *testing.T) {
+	cityPath := t.TempDir()
+	writeSchema2RigCity(t, cityPath, "test-city", "[workspace]\n", "")
+	rigPath := filepath.Join(t.TempDir(), "webapp")
+	writeAdoptPrefixStore(t, rigPath, adoptHTTPMetadata)
+	logPath := installAdoptPrefixFakeBd(t, 0)
+
+	prefix, err := readAdoptedStoreIssuePrefix(cityPath, rigPath)
+	if err != nil {
+		t.Fatalf("readAdoptedStoreIssuePrefix: %v", err)
+	}
+	if prefix != "hv" {
+		t.Fatalf("prefix = %q, want hv", prefix)
+	}
+	resolvedRig, err := filepath.EvalSymlinks(rigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := readAdoptPrefixFakeBdLog(t, logPath)
+	for _, want := range []string{
+		"argv=config get --json issue_prefix\n",
+		"cwd=" + resolvedRig + "\n",
+		"beads_dir=" + filepath.Join(rigPath, ".beads") + "\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("bd invocation log missing %q:\n%s", want, got)
+		}
+	}
+}
+
+// A Dolt store (embedded or proxied) is never asked: v1.5.4 keeps v1.5.3's
+// config.yaml-only adopt for every scope but http.
+func TestReadAdoptedStoreIssuePrefixNeverAsksADoltStore(t *testing.T) {
+	for _, metadata := range []string{
+		`{"backend":"dolt","dolt_mode":"embedded","dolt_database":"hv"}`,
+		`{"backend":"dolt","dolt_mode":"proxied-server","dolt_database":"hv"}`,
+		`{"database":"dolt","backend":"dolt","dolt_database":"hv"}`,
+		`{"name":"webapp"}`,
+	} {
+		cityPath := t.TempDir()
+		writeSchema2RigCity(t, cityPath, "test-city", "[workspace]\n", "")
+		rigPath := filepath.Join(t.TempDir(), "webapp")
+		writeAdoptPrefixStore(t, rigPath, metadata)
+		logPath := installAdoptPrefixFakeBd(t, 0)
+
+		prefix, err := readAdoptedStoreIssuePrefix(cityPath, rigPath)
+		if err != nil || prefix != "" {
+			t.Fatalf("metadata %s: readAdoptedStoreIssuePrefix = (%q, %v), want (\"\", nil)", metadata, prefix, err)
+		}
+		if got := readAdoptPrefixFakeBdLog(t, logPath); got != "" {
+			t.Errorf("metadata %s: bd ran:\n%s", metadata, got)
+		}
+		if _, statErr := os.Stat(filepath.Join(rigPath, ".beads", "dolt")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("metadata %s: a store appeared (stat err = %v)", metadata, statErr)
+		}
+	}
+}
+
+func TestReadAdoptedStoreIssuePrefixSurfacesBdFailure(t *testing.T) {
+	cityPath := t.TempDir()
+	writeSchema2RigCity(t, cityPath, "test-city", "[workspace]\n", "")
+	rigPath := filepath.Join(t.TempDir(), "webapp")
+	writeAdoptPrefixStore(t, rigPath, adoptHTTPMetadata)
+	installAdoptPrefixFakeBd(t, 1)
+
+	_, err := readAdoptedStoreIssuePrefix(cityPath, rigPath)
+	if err == nil || !strings.Contains(err.Error(), "issue_prefix") {
+		t.Fatalf("err = %v, want a wrapped bd failure naming issue_prefix", err)
+	}
+}
+
+// The gate cmd/gc wires into rig.Deps: http scopes only.
+func TestRigAdoptReadsStorePrefixOnlyForHTTPScopes(t *testing.T) {
+	for metadata, want := range map[string]bool{
+		adoptHTTPMetadata: true,
+		`{"backend":"dolt","dolt_mode":"embedded","dolt_database":"hv"}`:       false,
+		`{"backend":"dolt","dolt_mode":"proxied-server","dolt_database":"hv"}`: false,
+		`{"database":"doltlite","backend":"doltlite","dolt_database":"hv"}`:    false,
+	} {
+		rigPath := filepath.Join(t.TempDir(), "webapp")
+		writeAdoptPrefixStore(t, rigPath, metadata)
+		if got := rigAdoptReadsStorePrefix(rigPath); got != want {
+			t.Errorf("rigAdoptReadsStorePrefix(%s) = %v, want %v", metadata, got, want)
+		}
+	}
+}
+
+// A Dolt store bd init left with a template config.yaml is still refused with
+// v1.5.3's text, and the store is never asked.
+func TestDoRigAdd_AdoptDoltStoreWithoutConfigYamlPrefixUnchanged(t *testing.T) {
+	cityPath := t.TempDir()
+	writeSchema2RigCity(t, cityPath, "test-city", "[workspace]\n", "")
+	rigPath := filepath.Join(t.TempDir(), "webapp")
+	writeAdoptPrefixStore(t, rigPath, `{"backend":"dolt","dolt_mode":"embedded","dolt_database":"hv"}`)
+
+	orig := rigAdoptStorePrefix
+	t.Cleanup(func() { rigAdoptStorePrefix = orig })
+	asked := 0
+	rigAdoptStorePrefix = func(_, _ string) (string, error) {
+		asked++
+		return "hv", nil
+	}
+	t.Setenv("GC_DOLT", "skip")
+	t.Setenv("GC_BEADS", "file")
+
+	var stdout, stderr bytes.Buffer
+	code := doRigAdd(fsys.OSFS{}, cityPath, rigPath, nil, "", "", "", false, true, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("doRigAdd --adopt returned %d, want 1; stdout: %s", code, stdout.String())
+	}
+	if want := "--adopt requires a valid issue_prefix in .beads/config.yaml in " + rigPath; !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr = %q, want %q", stderr.String(), want)
+	}
+	if asked != 0 {
+		t.Errorf("store prefix asked %d times for a Dolt store, want 0", asked)
+	}
+}
+
+// An http store (bd connect leaves config.yaml without an issue_prefix) is
+// adopted under the store's own prefix with no --prefix, and city.toml pins it.
+func TestDoRigAdd_AdoptHTTPStoreTakesTheStoresPrefix(t *testing.T) {
+	cityPath := t.TempDir()
+	writeSchema2RigCity(t, cityPath, "test-city", "[workspace]\n", "")
+	rigPath := filepath.Join(t.TempDir(), "webapp")
+	writeAdoptPrefixStore(t, rigPath, adoptHTTPMetadata)
+
+	orig := rigAdoptStorePrefix
+	t.Cleanup(func() { rigAdoptStorePrefix = orig })
+	var asked []string
+	rigAdoptStorePrefix = func(_, p string) (string, error) {
+		asked = append(asked, p)
+		return "hv", nil
+	}
+	t.Setenv("GC_DOLT", "skip")
+	t.Setenv("GC_BEADS", "file")
+
+	var stdout, stderr bytes.Buffer
+	code := doRigAdd(fsys.OSFS{}, cityPath, rigPath, nil, "", "", "", false, true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("doRigAdd --adopt returned %d, stderr: %s", code, stderr.String())
+	}
+	if len(asked) != 1 {
+		t.Errorf("store prefix asked %d times, want once: %v", len(asked), asked)
+	}
+	if !strings.Contains(stdout.String(), "Prefix: hv") {
+		t.Errorf("output does not announce the store's prefix: %s", stdout.String())
+	}
+	data, err := os.ReadFile(filepath.Join(cityPath, "city.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `prefix = "hv"`) {
+		t.Errorf("city.toml does not pin the store's prefix:\n%s", data)
+	}
+
+	// An explicit, disagreeing --prefix is refused, and the remedy's "omit
+	// --prefix" now holds.
+	cityPath2 := t.TempDir()
+	writeSchema2RigCity(t, cityPath2, "test-city", "[workspace]\n", "")
+	rigPath2 := filepath.Join(t.TempDir(), "webapp")
+	writeAdoptPrefixStore(t, rigPath2, adoptHTTPMetadata)
+	stdout.Reset()
+	stderr.Reset()
+	if code := doRigAdd(fsys.OSFS{}, cityPath2, rigPath2, nil, "", "zz", "", false, true, &stdout, &stderr); code != 1 {
+		t.Fatalf("doRigAdd --adopt --prefix zz returned %d, want 1", code)
+	}
+	if want := `already has bead prefix "hv" (requested "zz"); use --prefix hv (or omit --prefix)`; !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr = %q, want it to contain %q", stderr.String(), want)
+	}
+}

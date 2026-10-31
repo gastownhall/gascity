@@ -90,6 +90,22 @@ type Deps struct {
 	// PrepareAdopt readies provider state for --adopt (cmd/gc
 	// prepareRigAdoptProviderState). nil = skip; only consulted when req.Adopt.
 	PrepareAdopt func(cityPath, rigPath string) error
+	// ReadStorePrefix returns the issue prefix the bd store at rigPath records
+	// in its own config table (cmd/gc readAdoptedStoreIssuePrefix). bd keeps a
+	// store's prefix there and leaves .beads/config.yaml a commented template,
+	// so --adopt asks the store when config.yaml records none. It is consulted
+	// only on --adopt, only when config.yaml has no prefix and
+	// .beads/metadata.json exists. ("", nil) means the store records none. nil =
+	// config.yaml is the only source.
+	ReadStorePrefix func(rigPath string) (string, error)
+	// AdoptReadsStorePrefix reports whether --adopt of the store at rigPath
+	// takes the store's own issue prefix (#8601): the prefix default, the
+	// stored prefix, the mixed-case refusal and ReadStorePrefix. On the v1.5.x
+	// hotfix line cmd/gc answers true only for an http scope
+	// (gastownhall/gascity#10101 items 3 and 4), so every other adopt keeps
+	// v1.5.3's config.yaml-only guards byte-identical. nil = every scope, as on
+	// main.
+	AdoptReadsStorePrefix func(rigPath string) bool
 	// StoreContract reports whether the city uses the bd store contract (cmd/gc
 	// cityUsesBdStoreContract). It is a func, not a bool, because InitStore can
 	// seed provider state mid-flow and the flow re-evaluates it after init. nil =
