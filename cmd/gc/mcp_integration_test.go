@@ -52,9 +52,14 @@ func TestAgentMayHaveSessionSpecificMCPTargets(t *testing.T) {
 			want:  true,
 		},
 		{
-			name:  "explicit min_active_sessions pool marker with unset max",
-			agent: config.Agent{Name: "drifter", Dir: "demo", MinActiveSessions: intPtr(0)},
+			name:  "explicit positive min_active_sessions pool marker with unset max",
+			agent: config.Agent{Name: "drifter", Dir: "demo", MinActiveSessions: intPtr(1)},
 			want:  true,
+		},
+		{
+			name:  "explicit zero min_active_sessions with unset max is not a pool signal",
+			agent: config.Agent{Name: "mayor", Dir: "demo", MinActiveSessions: intPtr(0)},
+			want:  false,
 		},
 	}
 

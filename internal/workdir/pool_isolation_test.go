@@ -123,14 +123,39 @@ func TestValidatePoolWorkDirIsolationRejectsUnlimitedMaxActiveSessionsWithShared
 		Name: "drifter",
 		Dir:  "demo",
 		// MaxActiveSessions left nil ("unlimited" per EffectiveMaxActiveSessions),
-		// but MinActiveSessions is an explicit pool-flavor marker, so this is
-		// an opted-in pool (not a bare default) and must still be checked.
-		MinActiveSessions: intPtr(0),
+		// but a positive MinActiveSessions is an explicit pool-flavor marker, so
+		// this is an opted-in pool (not a bare default) and must still be checked.
+		MinActiveSessions: intPtr(1),
 	}}
 
 	err := ValidatePoolWorkDirIsolation(cityPath, "gastown", agents, demoRigs(cityPath))
 	if err == nil {
 		t.Fatal("expected error for an explicitly-signaled unlimited pool with a shared work_dir, got nil")
+	}
+}
+
+// TestRequiresPoolWorkDirIsolationCheckMinActiveSessions pins that only the
+// effective (positive) min_active_sessions is a pool signal: an explicit zero
+// is the same as unset, not an opt-in to pooling.
+func TestRequiresPoolWorkDirIsolationCheckMinActiveSessions(t *testing.T) {
+	cases := []struct {
+		name  string
+		agent config.Agent
+		want  bool
+	}{
+		{"unset min, unset max", config.Agent{Name: "a", Dir: "demo"}, false},
+		{"explicit zero min, unset max", config.Agent{Name: "a", Dir: "demo", MinActiveSessions: intPtr(0)}, false},
+		{"explicit negative min, unset max", config.Agent{Name: "a", Dir: "demo", MinActiveSessions: intPtr(-1)}, false},
+		{"explicit positive min, unset max", config.Agent{Name: "a", Dir: "demo", MinActiveSessions: intPtr(1)}, true},
+		{"explicit zero min, explicit max", config.Agent{Name: "a", Dir: "demo", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(2)}, true},
+		{"explicit zero min, scale_check", config.Agent{Name: "a", Dir: "demo", MinActiveSessions: intPtr(0), ScaleCheck: "echo 1"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RequiresPoolWorkDirIsolationCheck(tc.agent); got != tc.want {
+				t.Fatalf("RequiresPoolWorkDirIsolationCheck(%+v) = %v, want %v", tc.agent, got, tc.want)
+			}
+		})
 	}
 }
 
