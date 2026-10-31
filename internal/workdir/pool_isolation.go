@@ -11,7 +11,7 @@ import (
 // ValidatePoolWorkDirIsolation rejects agent configurations that explicitly
 // signal they may run more than one concurrently active session instance —
 // via a namepool, an explicit max_active_sessions greater than 1 or
-// negative (unbounded), or an explicit min_active_sessions/scale_check
+// negative (unbounded), or a positive min_active_sessions/scale_check
 // pool-flavor marker — but whose work_dir resolves to the same on-disk
 // directory for every instance. Two concurrent sessions sharing a working
 // directory silently corrupt each other's checkout the moment both run at
@@ -76,7 +76,7 @@ func RequiresPoolWorkDirIsolationCheck(a config.Agent) bool {
 	if strings.TrimSpace(a.Namepool) != "" || len(a.NamepoolNames) > 0 {
 		return true
 	}
-	if a.MinActiveSessions != nil || strings.TrimSpace(a.ScaleCheck) != "" {
+	if a.EffectiveMinActiveSessions() > 0 || strings.TrimSpace(a.ScaleCheck) != "" {
 		return true
 	}
 	return a.MaxActiveSessions != nil
