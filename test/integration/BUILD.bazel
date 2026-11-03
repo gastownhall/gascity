@@ -97,6 +97,7 @@ go_test(
         "tool_home_test.go",
         "tutorial_path_test.go",
         "workflow_event_wait_test.go",
+        "workflow_mol_do_work_drain_test.go",
     ],
     data = glob(
         ["**"],
@@ -127,8 +128,10 @@ go_test(
     shard_count = 15,
     deps = [
         "//internal/beads",
+        "//internal/bootstrap/packs/core",
         "//internal/testenv",
         "//internal/worker/builtin",
+        "@com_github_burntsushi_toml//:toml",
         "@com_github_stretchr_testify//require",
     ] + select({
         "@rules_go//go/platform:aix": [
