@@ -45,6 +45,7 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/execenv",
+        "//internal/processgroup",
         "//internal/runtime",
         "//internal/runtime/proctable",
         "//internal/runtime/setupcmd",
