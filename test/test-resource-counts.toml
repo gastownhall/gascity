@@ -67,6 +67,11 @@ resource = "net_listen"
 calls = 1
 
 [[count]]
+path = "cmd/gc/beads_ephemeral_root_scrub_test.go"
+resource = "subprocess"
+calls = 2
+
+[[count]]
 path = "cmd/gc/beads_provider_lifecycle_initlock_unix_test.go"
 resource = "slow_process_gate"
 calls = 1
