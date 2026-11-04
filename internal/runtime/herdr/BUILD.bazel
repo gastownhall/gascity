@@ -120,6 +120,7 @@ go_test(
         "setupcommand_refusal_windows_test.go",
         "staleserver_test.go",
         "start_test.go",
+        "startserver_pgid_test.go",
         "startup_comment_wording_test.go",
         "startup_delivery_confirm_test.go",
         "startup_delivery_test.go",
