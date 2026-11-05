@@ -630,3 +630,116 @@ func TestOrphanReleaseLane_TickDeltaFiresOnSessionTransition(t *testing.T) {
 		t.Fatal("the in-tick delta released W1 or W2: a lost cure")
 	}
 }
+
+// The wake-protected set is the release loop's only retainer for work the same
+// tick's wake arm is about to act on, and the ruling (ga-57er0d) has the
+// off-tick backstop consult the set the tick published. The fixtures above cannot
+// tell whether it does: their snapshot's open session is the pool session
+// "worker-1", and an open pool session of the template retains the bare-template
+// W2 through liveEphemeralSessionForTemplate with or without the set. Dropping the
+// set at the call site, in publish, or in the backstop left every one of them
+// green.
+//
+// The tests below use a snapshot whose only open session of the template is a
+// MANUAL one. A manual session does not serve a bare-template claim
+// (liveEphemeralSessionForTemplate skips it), yet it still makes the bare
+// template reachable for the tick's wake-candidate filter, so the protected set
+// is the only thing between W2 and a release. A stale set can only over-retain
+// (gc-ft31x); each test names the failure it would catch.
+
+// orphanReleaseManualSnapshot is the pre-tick snapshot those tests use.
+func orphanReleaseManualSnapshot() *sessionBeadSnapshot {
+	return newSessionBeadSnapshot([]beads.Bead{{
+		ID:     "sc-snap-manual",
+		Title:  "open manual worker session in the pre-tick snapshot",
+		Type:   sessionBeadType,
+		Status: "open",
+		Labels: []string{sessionBeadLabel, "agent:worker"},
+		Metadata: map[string]string{
+			"session_name":   "worker-manual",
+			"session_origin": "manual",
+			"template":       "worker",
+			"agent_name":     "worker",
+			"state":          "active",
+		},
+	}})
+}
+
+// TestOrphanReleaseLane_BackstopDefersToPublishedSetWhenNoOtherGateRetains pins
+// ruling clause "the backstop must consult the published protected set before
+// every release write": with W2 retained by nothing else, only the published set
+// keeps the backstop from reopening it.
+func TestOrphanReleaseLane_BackstopDefersToPublishedSetWhenNoOtherGateRetains(t *testing.T) {
+	t.Run("control: with no protected set the backstop releases W2", func(t *testing.T) {
+		fx := newOrphanReleaseFixture(t)
+		fx.snapshot = orphanReleaseManualSnapshot()
+		lane := fx.cr.orphanReleaseLaneOf()
+		lane.publish(fx.inputs(nil))
+		report := lane.backstopPass(backstopReasonCadence, nil)
+		got := releasedIDs(report.released, fx.result().AssignedWorkBeads)
+		if !containsString(got, fx.w2.ID) {
+			t.Fatalf("backstop released %v with an empty protected set, want W2 (%s) among them: another gate still retains W2, so the protected-set assertions in this test prove nothing", got, fx.w2.ID)
+		}
+	})
+	t.Run("the published protected set retains W2", func(t *testing.T) {
+		fx := newOrphanReleaseFixture(t)
+		fx.snapshot = orphanReleaseManualSnapshot()
+		lane := fx.cr.orphanReleaseLaneOf()
+		lane.publish(fx.inputs(fx.protected()))
+		report := lane.backstopPass(backstopReasonCadence, nil)
+		got := releasedIDs(report.released, fx.result().AssignedWorkBeads)
+		if len(got) != 1 || got[0] != fx.w3.ID {
+			t.Fatalf("backstop released %v, want only the true orphan %s", got, fx.w3.ID)
+		}
+		if !fx.held(t, fx.w1) {
+			t.Fatal("backstop released W1: the liveness read missed the relocated sessions store")
+		}
+		if !fx.held(t, fx.w2) {
+			t.Fatal("backstop released W2, which the published wake-protected set covers")
+		}
+	})
+	t.Run("the lane keeps its own copy of the published set", func(t *testing.T) {
+		fx := newOrphanReleaseFixture(t)
+		fx.snapshot = orphanReleaseManualSnapshot()
+		lane := fx.cr.orphanReleaseLaneOf()
+		in := fx.inputs(fx.protected())
+		lane.publish(in)
+		// The caller's map is mutated after publish: the backstop must still read
+		// the set as it was published, not the caller's later state.
+		delete(in.protected, storeScopedBeadKey{ID: fx.w2.ID})
+		report := lane.backstopPass(backstopReasonCadence, nil)
+		got := releasedIDs(report.released, fx.result().AssignedWorkBeads)
+		if len(got) != 1 || got[0] != fx.w3.ID {
+			t.Fatalf("backstop released %v after the caller mutated its protected map, want only the true orphan %s: the lane aliases the caller's set", got, fx.w3.ID)
+		}
+	})
+}
+
+// TestOrphanReleaseLane_TickSetReachesDeltaPassAndPublishedBackstop drives the
+// REAL tick. The wake-protected set it computes from its own snapshot must reach
+// both the in-tick delta pass and the copy the backstop reads after the tick has
+// returned. W2's assignee is queued so the tick's delta pass considers W2; W3's is
+// not, so W3 is left for the backstop.
+func TestOrphanReleaseLane_TickSetReachesDeltaPassAndPublishedBackstop(t *testing.T) {
+	fx := newOrphanReleaseFixture(t)
+	fx.snapshot = orphanReleaseManualSnapshot()
+	lane := fx.cr.orphanReleaseLaneOf()
+	lane.queueAssignees("worker")
+
+	fx.cr.beadReconcileTick(context.Background(), newSeatWork(fx.cr.workLegs()), fx.result(), fx.snapshot, nil, false)
+	if !fx.held(t, fx.w2) {
+		t.Fatal("the tick's delta pass released W2, which its own wake-candidate set covers: the set did not reach the delta pass")
+	}
+	if !fx.held(t, fx.w3) {
+		t.Fatal("the tick released W3, whose assignee was never queued: the sweep is still on the tick")
+	}
+
+	report := lane.backstopPass(backstopReasonCadence, nil)
+	got := releasedIDs(report.released, fx.result().AssignedWorkBeads)
+	if len(got) != 1 || got[0] != fx.w3.ID {
+		t.Fatalf("backstop after the tick released %v, want only the true orphan %s: the set the tick published did not reach the backstop", got, fx.w3.ID)
+	}
+	if !fx.held(t, fx.w1) || !fx.held(t, fx.w2) {
+		t.Fatal("backstop after the tick released W1 or W2")
+	}
+}
