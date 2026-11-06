@@ -8708,6 +8708,43 @@ func TestSessionToResponse_AgentKindClassification(t *testing.T) {
 	}
 }
 
+// TestSessionToResponsePoolMembership distinguishes actual members from
+// named/manual sessions of a pool-capable template, including an unslotted
+// singleton whose config grouping is "role" instead of "pool".
+func TestSessionToResponsePoolMembership(t *testing.T) {
+	cfg := &config.City{Agents: []config.Agent{
+		{Name: "worker", MaxActiveSessions: intPtr(3)},
+		{Name: "single", MaxActiveSessions: intPtr(1)},
+	}, NamedSessions: []config.NamedSession{{Template: "single", Mode: "on_demand"}}}
+	for _, tc := range []struct {
+		name string
+		info session.Info
+		want bool
+	}{
+		{name: "pool member", info: session.Info{Template: "worker", PoolManaged: true, PoolSlot: "1", SessionOrigin: "ephemeral"}, want: true},
+		{name: "named same template", info: session.Info{Template: "worker", SessionOrigin: "named", ConfiguredNamedSession: true}},
+		{name: "manual same template", info: session.Info{Template: "worker", SessionOrigin: "manual"}},
+		{name: "unslotted singleton", info: session.Info{Template: "single", SessionName: "single", PoolManaged: true, SessionOrigin: "ephemeral"}, want: true},
+		{name: "collapsed singleton", info: session.Info{ID: "gc-single", Template: "single", SessionName: "single-gc-single", SessionNameMetadata: "single-gc-single", SessionOrigin: "named", ConfiguredNamedSession: true, ConfiguredNamedIdentity: "single"}, want: true},
+		{name: "named singleton peer", info: session.Info{ID: "gc-named", Template: "single", SessionName: "single", SessionNameMetadata: "single", SessionOrigin: "named", ConfiguredNamedSession: true, ConfiguredNamedIdentity: "single"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(sessionToResponse(tc.info, cfg))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var row map[string]any
+			if err := json.Unmarshal(data, &row); err != nil {
+				t.Fatal(err)
+			}
+			got, known := row["pool_managed"].(bool)
+			if !known || got != tc.want {
+				t.Errorf("pool_managed = %#v, want explicit %v; template grouping pool=%v agent_kind=%v", row["pool_managed"], tc.want, row["pool"], row["agent_kind"])
+			}
+		})
+	}
+}
+
 func TestSessionToResponse_ProjectsLastNudgeDeliveredAt(t *testing.T) {
 	stamp := time.Date(2026, 5, 13, 3, 45, 0, 0, time.UTC)
 	resp := sessionToResponse(session.Info{

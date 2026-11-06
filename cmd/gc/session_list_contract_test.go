@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"reflect"
 	"sort"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -81,6 +83,9 @@ func assertSessionListRendering(t *testing.T, payload map[string]any, want strin
 		t.Fatalf("summary.total = %v, want len(sessions) = %d", summary["total"], len(rows))
 	}
 	for i, row := range rows {
+		if _, ok := row["pool_managed"].(bool); !ok {
+			t.Fatalf("sessions[%d].pool_managed = %#v, want an explicit boolean from a current local/API source", i, row["pool_managed"])
+		}
 		if _, ok := row["closed"].(bool); !ok {
 			t.Fatalf("sessions[%d].closed = %#v, want a boolean", i, row["closed"])
 		}
@@ -213,6 +218,179 @@ func TestSessionListJSONRouteConformance(t *testing.T) {
 				t.Fatalf("stdout is not one JSON document: %v\n%s", err, stdout.String())
 			}
 			assertSessionListRendering(t, payload, tc.rendering, tc.empty)
+		})
+	}
+}
+
+// TestSessionListJSONPoolMembership pins per-session membership rather than
+// the template's capacity or an alias/name suffix. The canonical singleton
+// has no slot; older session rows may carry only one of the other markers.
+func TestSessionListJSONPoolMembership(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		info session.Info
+		want bool
+	}{
+		{name: "pool flag without slot", info: session.Info{PoolManaged: true}, want: true},
+		{name: "legacy slot only", info: session.Info{PoolSlot: "1"}, want: true},
+		{name: "ephemeral origin only", info: session.Info{SessionOrigin: "ephemeral"}, want: true},
+		{name: "named same template", info: session.Info{SessionOrigin: "named", ConfiguredNamedSession: true}},
+		{name: "manual same template", info: session.Info{SessionOrigin: "manual"}},
+		{name: "unmarked same template", info: session.Info{}},
+		{name: "closed pool history", info: session.Info{PoolManaged: true, Closed: true}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.info.ID, tc.info.Template, tc.info.SessionName = "gc-member", "worker", "worker"
+			data, err := json.Marshal(sessionListJSONRows([]session.Info{tc.info})[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var row map[string]any
+			if err := json.Unmarshal(data, &row); err != nil {
+				t.Fatal(err)
+			}
+			got, known := row["pool_managed"].(bool)
+			if !known || got != tc.want {
+				t.Errorf("pool_managed = %#v, want explicit %v for %s", row["pool_managed"], tc.want, tc.name)
+			}
+		})
+	}
+}
+
+// TestSessionListJSONCollapsedSingletonPoolMembership uses the persisted shape
+// left by named-session takeover: origin=named and no raw pool flag, while the
+// pool-born runtime identity remains. A genuinely named peer stays excluded.
+func TestSessionListJSONCollapsedSingletonPoolMembership(t *testing.T) {
+	clearGCEnv(t)
+	clearInheritedCityRoutingEnv(t)
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_NO_API", "1")
+	city := t.TempDir()
+	if err := bootstrapScopedFileProviderCityFS(fsys.OSFS{}, city); err != nil {
+		t.Fatal(err)
+	}
+	writeSchema2RigCity(t, city, "membership", `[workspace]
+
+[beads]
+provider = "file"
+
+[session]
+provider = "fake"
+
+[[agent]]
+name = "worker"
+start_command = "true"
+max_active_sessions = 1
+
+[[named_session]]
+template = "worker"
+mode = "on_demand"
+`, "")
+	store, err := openCityStoreAt(city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	front := session.NewStore(beads.SessionStore{Store: store})
+	want := map[string]bool{}
+	for _, pooled := range []bool{true, false} {
+		info, err := front.CreateSessionInfo(session.CreateSpec{AgentName: "worker", Metadata: map[string]string{
+			"template": "worker", "session_name": "worker", "state": "asleep", "session_origin": "named", "configured_named_session": "true", "configured_named_identity": "worker",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pooled {
+			if err := front.SetMarker(info.ID, "session_name", PoolSessionName("worker", info.ID)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want[info.ID] = pooled
+	}
+	var out, errOut bytes.Buffer
+	if code := run([]string{"--city", city, "session", "list", "--json"}, &out, &errOut); code != 0 {
+		t.Fatalf("session list = %d: %s", code, errOut.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	rows := sessionListRows(t, payload)
+	if len(rows) != len(want) {
+		t.Fatalf("sessions = %v, want both singleton records", rows)
+	}
+	for _, row := range rows {
+		id, _ := row["id"].(string)
+		member, exists := want[id]
+		got, known := row["pool_managed"].(bool)
+		if !exists || !known || got != member {
+			t.Errorf("session %q pool_managed = %#v, want %v (known record=%v)", id, row["pool_managed"], member, exists)
+		}
+	}
+}
+
+// TestSessionListJSONPoolMembershipFromAPI drives the command through normal
+// API routing and client decoding. Missing data from an older server stays
+// unknown even when its config-derived grouping says "pool".
+func TestSessionListJSONPoolMembershipFromAPI(t *testing.T) {
+	clearGCEnv(t)
+	clearInheritedCityRoutingEnv(t)
+	t.Setenv("GC_NO_API", "")
+	t.Setenv("GC_DEBUG", "1")
+	city := writeCityTOMLForRoute(t, t.TempDir(), "[workspace]\nname = \"membership\"\n")
+	origIdentity, origSup, origGrants := apiRouteControllerIdentityHook, apiRouteSupervisorClientHook, apiRouteSupervisorGrantsHook
+	t.Cleanup(func() {
+		apiRouteControllerIdentityHook, apiRouteSupervisorClientHook, apiRouteSupervisorGrantsHook = origIdentity, origSup, origGrants
+	})
+	apiRouteControllerIdentityHook = func(string) controllerIdentityReply {
+		return controllerIdentityReply{PID: 4242, HostingMode: controllerHostingSupervisor}
+	}
+	apiRouteSupervisorGrantsHook = func() bool { return false }
+	for _, tc := range []struct {
+		name   string
+		signal string
+		want   *bool
+	}{
+		{name: "pool member", signal: `,"pool_managed":true`, want: boolPtr(true)},
+		{name: "named member of pool template", signal: `,"pool_managed":false`, want: boolPtr(false)},
+		{name: "older server unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := 0
+			client := api.NewCityScopedClientWithHTTPClient("http://membership.invalid", "membership", &http.Client{
+				Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					requests++
+					if req.Method != http.MethodGet || req.URL.Path != "/v0/city/membership/sessions" {
+						t.Errorf("unexpected API request: %s %s", req.Method, req.URL)
+					}
+					// A server fixture intentionally includes the old grouping
+					// fields on all rows; neither establishes member origin.
+					body := `{"items":[{"id":"gc-member","template":"worker","state":"asleep","title":"member","provider":"fake","agent_name":"worker","session_name":"worker","created_at":"2026-11-06T00:00:00Z","attached":false,"running":false,"pool":"worker","agent_kind":"pool"` + tc.signal + `}],"total":1}`
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+				}),
+			})
+			apiRouteSupervisorClientHook = func(string) *api.Client { return client }
+			var out, errOut bytes.Buffer
+			if code := run([]string{"--city", city, "session", "list", "--json"}, &out, &errOut); code != 0 {
+				t.Fatalf("session list = %d: %s", code, errOut.String())
+			}
+			if requests != 1 || !strings.Contains(errOut.String(), "route=api") {
+				t.Fatalf("API route was bypassed: requests=%d stderr=%s", requests, errOut.String())
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+				t.Fatal(err)
+			}
+			rows := sessionListRows(t, payload)
+			if len(rows) != 1 {
+				t.Fatalf("sessions = %v, want server's one row", rows)
+			}
+			if tc.want == nil {
+				if got := rows[0]["pool_managed"]; got != nil {
+					t.Errorf("older server's unknown pool_managed = %#v, want absent/null", got)
+				}
+			} else if got, known := rows[0]["pool_managed"].(bool); !known || got != *tc.want {
+				t.Errorf("pool_managed = %#v, want server's explicit %v", rows[0]["pool_managed"], *tc.want)
+			}
 		})
 	}
 }
