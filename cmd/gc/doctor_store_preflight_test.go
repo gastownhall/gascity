@@ -478,3 +478,26 @@ func TestDefaultDoctorBeadStorePreflight_BdProviderStillForksBd(t *testing.T) {
 		t.Fatalf("preflight did not fork bd for a bd-backed city (err=%v); the #5064 outage probe must stay on", err)
 	}
 }
+
+// TestDefaultDoctorBeadStorePreflight_FileProviderReturnsNotApplicableSentinel
+// pins the answer a file-backed city gets, not only that bd is not forked: the
+// non-nil, non-outage sentinel, never nil. buildDoctorChecks sets
+// storePreflightPassed = (probeErr == nil) and registers gate-sandbox-reads
+// only when it is true (a stopped proxied city store is the other way in).
+// That check forks bd and its message asserts a bd read "succeeded for the
+// controller", which is false for a file-backed city: a nil answer would bring
+// it back, and an outage-shaped answer would block the run behind a
+// bead-store-preflight error (ga-qu3ef2).
+func TestDefaultDoctorBeadStorePreflight_FileProviderReturnsNotApplicableSentinel(t *testing.T) {
+	cityDir := fileBackedDoctorCity(t)
+	writeDoctorPreflightBdStub(t, `echo '[]'`)
+
+	err := defaultDoctorBeadStorePreflight(cityDir, noDoctorStoreFactory)
+
+	if !errors.Is(err, errDoctorStorePreflightNotApplicable) {
+		t.Fatalf("file-backed city preflight = %v; want errDoctorStorePreflightNotApplicable", err)
+	}
+	if isBeadStoreUnreachable(err) {
+		t.Fatalf("the not-applicable sentinel reads as an outage: %v", err)
+	}
+}
