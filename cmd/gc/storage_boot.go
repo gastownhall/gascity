@@ -387,6 +387,21 @@ type storageBootGateOpts struct {
 	// recheck itself, and every test that does not opt in explicitly —
 	// leaves it false and always runs the full check.
 	lease bool
+
+	// openSource opens the work store the gate's convergence and born-split
+	// checks read. Nil means openInfraMigrationSource, the recovering opener;
+	// a verify-only caller supplies one that never recovers a managed Dolt
+	// (observation_store.go, storageBootGateWithSource).
+	openSource workSourceOpener
+}
+
+// source returns the opener of the work store the gate reads: the supplied
+// verify-only opener, or openInfraMigrationSource.
+func (o storageBootGateOpts) source() workSourceOpener {
+	if o.openSource != nil {
+		return o.openSource
+	}
+	return openInfraMigrationSource
 }
 
 // storageBootGate decides how this process serves each coordination class, and
@@ -399,6 +414,14 @@ type storageBootGateOpts struct {
 // caller prints it and stops.
 func storageBootGate(cityPath string, cfg *config.City, logPrefix string, rec events.Recorder, stderr io.Writer) (*storageRoutes, error) {
 	return storageBootGateWith(cityPath, cfg, logPrefix, rec, stderr, storageBootGateOpts{})
+}
+
+// storageBootGateWithSource is storageBootGate over the opener of the work
+// store its born-split check reads. A verify-only caller supplies an opener
+// that never recovers a managed Dolt (observation_store.go); the boot gate
+// itself names no recovering opener.
+func storageBootGateWithSource(openSource workSourceOpener, cityPath string, cfg *config.City, logPrefix string, rec events.Recorder, stderr io.Writer) (*storageRoutes, error) {
+	return storageBootGateWith(cityPath, cfg, logPrefix, rec, stderr, storageBootGateOpts{openSource: openSource})
 }
 
 // storageBootGateWith is storageBootGate, threading opts down to
@@ -522,7 +545,7 @@ func storageBootGateWith(cityPath string, cfg *config.City, logPrefix string, re
 	var report infraMigrationReport
 	if ok {
 		// The lease is slice 2's own opt-in (design doc §4.4, §4.5): only
-		// the CLI funnel ever passes a non-zero opts here, so this one call
+		// the CLI funnel ever passes a non-zero lease here, so this one call
 		// covers every caller — there is no second, lease-less call to
 		// branch to, since opts's own zero value already means no lease.
 		report = checkInfraClassConvergenceWith(cityPath, cfg, logPrefix, stderr, opts)
@@ -554,7 +577,7 @@ func storageBootGateWith(cityPath string, cfg *config.City, logPrefix string, re
 			report = blocked
 			report.Target = target
 		} else {
-			report = checkBornSplitDiscipline(cityPath, logPrefix, stderr)
+			report = checkBornSplitDisciplineWithSource(opts.source(), cityPath, logPrefix, stderr)
 			report.Target = target
 		}
 	}
@@ -713,7 +736,7 @@ var writeServedBindingNote = writeBornSplitServedNote
 // say where it serves must not have a note written about it.
 //
 // One spelling remains outside this function: the built-in arm's own hold
-// check in inspectInfraConvergence passes the migration's resolved database
+// check in inspectInfraConvergenceWith passes the migration's resolved database
 // directly. The two agree by construction and are kept agreeing by
 // TestServedBindingLocationIsWhereTheProviderOpens; they are not merged here
 // because that call sites holds a resolved target and no plan.
@@ -868,7 +891,13 @@ func servedBindingNoteHold(cityPath, binding, provider, location string) (infraM
 // work store that cannot be opened or listed decides nothing, and the
 // uncheckable outcome withholds both serving and the revert instruction.
 func checkBornSplitDiscipline(cityPath string, logPrefix string, stderr io.Writer) infraMigrationReport {
-	source, err := openInfraMigrationSource(cityPath)
+	return checkBornSplitDisciplineWithSource(openInfraMigrationSource, cityPath, logPrefix, stderr)
+}
+
+// checkBornSplitDisciplineWithSource is checkBornSplitDiscipline over the
+// opener of the work store it reads.
+func checkBornSplitDisciplineWithSource(openSource func(cityPath string) (beads.Store, error), cityPath string, logPrefix string, stderr io.Writer) infraMigrationReport {
+	source, err := openSource(cityPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: born-split check: opening the work store: %v\n", logPrefix, err) //nolint:errcheck // best-effort stderr
 		return infraMigrationReport{Outcome: infraMigrationUncheckable, Fault: fmt.Errorf("born-split check: opening the work store: %w", err), Transient: isTransientStoreFault(err)}

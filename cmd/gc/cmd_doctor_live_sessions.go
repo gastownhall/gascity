@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
@@ -11,12 +13,16 @@ import (
 // session store. Doctor checks that scope themselves to live sessions share it
 // so they agree on what live means.
 func doctorLiveSessionInfos(cityPath string, cfg *config.City) ([]session.Info, error) {
-	store, err := openSessionProviderStore(cityPath)
+	// Verify-only and bounded: a stopped or stale store answers a typed error
+	// without being started or recovered, and the read dies with its deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), statusSessionSnapshotTimeout)
+	defer cancel()
+	store, err := openObservationStoreAt(ctx, cityPath, cityPath, cfg)
 	if err != nil {
 		return nil, err
 	}
 	defer closeBeadStoreHandle(store) //nolint:errcheck // best-effort close of a read-only handle
-	infos, err := session.NewStore(beads.SessionStore{Store: cliSessionStore(store, cfg, cityPath)}).ListLabeledSessionInfosUnfiltered()
+	infos, err := session.NewStore(beads.SessionStore{Store: observationSessionStore(store, cfg, cityPath)}).ListLabeledSessionInfosUnfiltered()
 	if err != nil {
 		return nil, err
 	}
@@ -63,12 +69,15 @@ func doctorLiveSessionNames(cityPath string, cfg *config.City) doctor.LiveSessio
 // instead of calling every bead-named session orphaned.
 func doctorSessionRegistry(cityPath string, cfg *config.City) doctor.SessionRegistry {
 	return func() (map[string]string, error) {
-		store, err := openSessionProviderStore(cityPath)
+		// Verify-only and bounded, as doctorLiveSessionInfos is.
+		ctx, cancel := context.WithTimeout(context.Background(), statusSessionSnapshotTimeout)
+		defer cancel()
+		store, err := openObservationStoreAt(ctx, cityPath, cityPath, cfg)
 		if err != nil {
 			return nil, err
 		}
 		defer closeBeadStoreHandle(store) //nolint:errcheck // best-effort close of a read-only handle
-		infos, err := cliSessionFrontDoor(store, cfg, cityPath).ListAll(session.ListAllOptions{})
+		infos, err := observationSessionFrontDoor(store, cfg, cityPath).ListAll(session.ListAllOptions{})
 		if err != nil {
 			return nil, err
 		}

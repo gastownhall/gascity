@@ -26,6 +26,7 @@ next to that code; read the matching file before changing it.
 |---|---|
 | Asked to run or try Gas City, not change it | README "Get it running" (no build) |
 | `internal/api/`, `internal/events/`, `internal/extmsg/`, CLI code that constructs events or calls the API client, the OpenAPI spec, or the dashboard | `internal/api/AGENTS.md` |
+| Read-only `cmd/gc` commands, store opens | `engdocs/architecture/beads.md` invariant 18 |
 | `internal/config/` (agent or rig config fields) | `internal/config/AGENTS.md` |
 | `internal/runtime/k8s/` | `internal/runtime/k8s/AGENTS.md` |
 | `internal/session/` | `internal/session/AGENTS.md` |

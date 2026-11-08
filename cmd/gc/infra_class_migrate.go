@@ -756,6 +756,11 @@ func infraMigrationClassList() string {
 	return strings.Join(names, "/")
 }
 
+// workSourceOpener opens the work store a convergence check reads. The boot
+// gate passes openInfraMigrationSource; a verify-only caller passes an opener
+// that never recovers a managed Dolt (observation_store.go).
+type workSourceOpener func(cityPath string) (beads.Store, error)
+
 // openInfraMigrationSource opens the work store the infrastructure beads are
 // copied out of. Overridden by tests. Inside a maintenance window
 // (storage_maintenance.go) it takes the window's configuration and native
@@ -1053,6 +1058,7 @@ func checkInfraClassConvergenceWith(cityPath string, cfg *config.City, logPrefix
 // convergence re-proved; a city without one is either a genesis (nothing to
 // move, so it is admitted and recorded) or a city whose infrastructure state is
 // still in the work store, which is the refusal that names the command.
+// The work store is read through opts.source().
 func inspectInfraConvergenceWith(cityPath string, target infraBindingTarget, logPrefix string, stderr io.Writer, opts storageBootGateOpts) infraMigrationReport {
 	say := func(err error) infraMigrationReport {
 		outcome := infraMigrationUncheckable
@@ -1105,7 +1111,7 @@ func inspectInfraConvergenceWith(cityPath string, target infraBindingTarget, log
 	// A census that could not run says nothing about whether this city
 	// migrated, so its failures are uncheckable — never "has not migrated
 	// onto it" — and transient when they are store I/O.
-	source, err := openInfraMigrationSource(cityPath)
+	source, err := opts.source()(cityPath)
 	if err != nil {
 		report := say(fmt.Errorf("opening the work store to census infrastructure beads: %w", err))
 		report.Transient = isTransientStoreFault(err)
@@ -1939,12 +1945,7 @@ func confirmInfraConvergenceWith(cityPath string, target infraBindingTarget, log
 	if hold != nil {
 		return *hold
 	}
-	if opts.lease && storeRecorded {
-		if leased, ok := leasedContainmentReport(cityPath, target); ok {
-			return leased
-		}
-	}
-	report := confirmInfraContainment(cityPath, target, logPrefix, stderr)
+	report := confirmInfraContainmentWithSource(opts.source(), cityPath, target, logPrefix, stderr)
 	if report.Outcome == infraMigrationConverged && !storeRecorded && !current.empty() {
 		// A legacy marker, back-filled once by the first boot that proved
 		// containment against this work store, under the migration guard so
@@ -2019,17 +2020,24 @@ func markerWorkStoreIdentityHold(cityPath string, target infraBindingTarget, log
 // rejects any Outcome but Converged, Genesis, Retained or Stranded outright,
 // so the basis an uncheckable report keeps is never published either way.
 func confirmInfraContainment(cityPath string, target infraBindingTarget, logPrefix string, stderr io.Writer) infraMigrationReport {
+	return confirmInfraContainmentWithSource(openInfraMigrationSource, cityPath, target, logPrefix, stderr)
+}
+
+// confirmInfraContainmentWithSource is confirmInfraContainment reading the
+// work store through openSource.
+func confirmInfraContainmentWithSource(openSource workSourceOpener, cityPath string, target infraBindingTarget, logPrefix string, stderr io.Writer) infraMigrationReport {
 	basis, basisErr := captureContainmentBasis(cityPath, target)
-	report := checkInfraContainment(cityPath, target, logPrefix, stderr)
+	report := checkInfraContainment(openSource, cityPath, target, logPrefix, stderr)
 	report.basis, report.basisErr = basis, basisErr
 	return report
 }
 
 // checkInfraContainment is the containment re-check itself: it reads the
-// copy manifest, classifies the work store's infrastructure rows against the
-// binding (classifyInfraContainmentGap) and reads the cleared note, and
-// reports what they show. confirmInfraContainment is its only caller.
-func checkInfraContainment(cityPath string, target infraBindingTarget, logPrefix string, stderr io.Writer) infraMigrationReport {
+// copy manifest, classifies the work store's infrastructure rows, read
+// through openSource, against the binding (classifyInfraContainmentGap) and
+// reads the cleared note, and reports what they show.
+// confirmInfraContainmentWithSource is its only caller.
+func checkInfraContainment(openSource workSourceOpener, cityPath string, target infraBindingTarget, logPrefix string, stderr io.Writer) infraMigrationReport {
 	manifest, recorded, err := readInfraCopyManifestRecord(target)
 	if err != nil {
 		return reportUncheckableConvergence(target, logPrefix, stderr, err)
@@ -2047,7 +2055,7 @@ func checkInfraContainment(cityPath string, target infraBindingTarget, logPrefix
 				target.Database, target.ManifestPath()),
 		}
 	}
-	gap, err := classifyInfraContainmentGap(cityPath, target, manifest)
+	gap, err := classifyInfraContainmentGapWithSource(openSource, cityPath, target, manifest, nil)
 	if err != nil {
 		return reportUncheckableConvergence(target, logPrefix, stderr, err)
 	}
@@ -2281,7 +2289,13 @@ func classifyInfraContainmentGap(cityPath string, target infraBindingTarget, man
 // by the binding's row under their id: a reverse leaves out the rows it
 // wrote itself, which would otherwise cost one binding read each.
 func classifyInfraContainmentGapLeaving(cityPath string, target infraBindingTarget, manifest infraCopyManifest, leave func(beads.Bead) bool) (infraContainmentGap, error) {
-	source, err := openInfraMigrationSource(cityPath)
+	return classifyInfraContainmentGapWithSource(openInfraMigrationSource, cityPath, target, manifest, leave)
+}
+
+// classifyInfraContainmentGapWithSource is classifyInfraContainmentGapLeaving
+// reading the work store through openSource.
+func classifyInfraContainmentGapWithSource(openSource workSourceOpener, cityPath string, target infraBindingTarget, manifest infraCopyManifest, leave func(beads.Bead) bool) (infraContainmentGap, error) {
+	source, err := openSource(cityPath)
 	if err != nil {
 		return infraContainmentGap{}, infraWorkStoreFault{fmt.Errorf("opening work store: %w", err)}
 	}
