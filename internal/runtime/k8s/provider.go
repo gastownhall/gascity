@@ -65,11 +65,14 @@ type Provider struct {
 	priorityClassName  string              // GC_K8S_PRIORITY_CLASS_NAME
 	secretEnv          []runtime.K8sSecretEnv
 	secretMounts       []runtime.K8sSecretMount
-	postStartSettle    time.Duration      // settle time before post-start liveness check
-	stderr             io.Writer          // warning output (default os.Stderr)
-	pokes              runtime.PokeLedger // gc's own input, discounted from GetLastActivity
-	now                func() time.Time   // the poke ledger's clock; nil is time.Now
-	informer           *podInformer       // shared pod cache; nil reads the API server directly
+	postStartSettle    time.Duration                                  // settle time before post-start liveness check
+	stderr             io.Writer                                      // warning output (default os.Stderr)
+	pokes              runtime.PokeLedger                             // gc's own input, discounted from GetLastActivity
+	now                func() time.Time                               // the poke ledger's clock; nil is time.Now
+	informer           *podInformer                                   // shared pod cache; nil reads the API server directly
+	requestBound       time.Duration                                  // per-verb deadline of the request-style verbs; zero is verbRequestBound
+	copyBound          time.Duration                                  // CopyTo's deadline; zero is verbCopyBound
+	run                func(ctx context.Context, args []string) error // runs kubectl for Attach; nil execs the real kubectl
 }
 
 // PodSecurityConfig supplies optional numeric identities for generated agent
@@ -79,6 +82,23 @@ type PodSecurityConfig struct {
 	RunAsUser  *int64
 	RunAsGroup *int64
 	FSGroup    *int64
+}
+
+// verbRequestBound is the default deadline over a whole request-style verb.
+const verbRequestBound = 15 * time.Second
+
+// verbCopyBound is the default deadline over CopyTo's lookup plus tar stream.
+const verbCopyBound = 120 * time.Second
+
+// requestTimeout resolves the request bound.
+func (p *Provider) requestTimeout() time.Duration { return p.requestBound }
+
+// copyTimeout resolves the copy bound.
+func (p *Provider) copyTimeout() time.Duration { return p.copyBound }
+
+// verbCtx returns a context for one verb.
+func (p *Provider) verbCtx(_ time.Duration) (context.Context, context.CancelFunc) {
+	return context.Background(), func() {}
 }
 
 type schedulingFields struct {
