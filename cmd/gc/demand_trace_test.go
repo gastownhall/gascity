@@ -703,7 +703,7 @@ func TestBuildDesiredStateRecordsDemandSubPhases(t *testing.T) {
 	// per item, a step each.
 	realize := fields("realize_pools", map[string]int{
 		"pools": 1, "requests": 2, "creates": 1, "create_errors": 0, "create_waves": 1,
-		"bind_attempts": 2, "bind_writes": 1, "bind_errors": 0, "worktree_verifies": 0, "realized": 2,
+		"bind_attempts": 2, "bind_writes": 1, "bind_errors": 0, "worktree_verifies": 0, "realized": 2, "lock_wait_ms": 0,
 		"plan_ms": 1, "create_ms": 1109, "bind_ms": 102, "resolve_ms": 2, "side_effects_ms": 2,
 		"create_pre_lock_ms": 1, "create_lock_wait_ms": 1, "create_census_ms": 1,
 		"create_alias_ms": 1, "create_availability_ms": 1, "create_write_ms": 1101,
