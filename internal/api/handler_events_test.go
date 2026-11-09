@@ -767,3 +767,163 @@ func TestEventListLimitWithTypeFilterReturnsTail(t *testing.T) {
 		t.Fatalf("subject = %v, want \"woke-new\" (newest matching); tail regressed", got)
 	}
 }
+
+// TestEventListAfterSeqRejectionIsTypedValidationProblem pins the 422 contract
+// of a malformed after_seq beyond the status code and the message text that
+// TestEventListRejectsInvalidAfterSeq and TestEventListRejectsNegativeAfterSeq
+// assert. API clients branch on the problem type and code and read
+// errors[].location to find the offending parameter, so a rejection that kept
+// the 422 and the message but lost the problem+json media type, the
+// validation-failed type or code, or the query.after_seq location would still
+// pass those tests. Every value below is one that a non-negative decimal uint64
+// parse must refuse: a word, a sign, a fraction, hex, an encoded plus sign, and
+// 2^64 (one past the largest uint64).
+func TestEventListAfterSeqRejectionIsTypedValidationProblem(t *testing.T) {
+	state := newFakeState(t)
+	h := newTestCityHandler(t, state)
+
+	for _, raw := range []string{"notanumber", "-1", "1.5", "0x10", "%2B1", "18446744073709551616"} {
+		t.Run(raw, func(t *testing.T) {
+			req := httptest.NewRequest("GET", cityURL(state, "/events?after_seq="+raw), nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusUnprocessableEntity, rec.Body.String())
+			}
+			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/problem+json") {
+				t.Fatalf("content-type = %q, want application/problem+json; body: %s", ct, rec.Body.String())
+			}
+			var problem struct {
+				Type   string `json:"type"`
+				Code   string `json:"code"`
+				Status int    `json:"status"`
+				Errors []struct {
+					Location string `json:"location"`
+					Message  string `json:"message"`
+				} `json:"errors"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &problem); err != nil {
+				t.Fatalf("decode problem body: %v; body: %s", err, rec.Body.String())
+			}
+			if problem.Type != "urn:gascity:error:validation-failed" {
+				t.Errorf("type = %q, want urn:gascity:error:validation-failed", problem.Type)
+			}
+			if problem.Code != "validation-failed" {
+				t.Errorf("code = %q, want validation-failed", problem.Code)
+			}
+			if problem.Status != http.StatusUnprocessableEntity {
+				t.Errorf("problem status = %d, want %d", problem.Status, http.StatusUnprocessableEntity)
+			}
+			located := false
+			for _, e := range problem.Errors {
+				if e.Location != "query.after_seq" {
+					continue
+				}
+				located = true
+				if e.Message != "after_seq must be a non-negative integer" {
+					t.Errorf("errors[query.after_seq].message = %q, want %q", e.Message, "after_seq must be a non-negative integer")
+				}
+			}
+			if !located {
+				t.Errorf("no errors[] entry with location query.after_seq; body: %s", rec.Body.String())
+			}
+		})
+	}
+}
+
+// TestEventListAfterSeqIsStrictLowerBoundByValue pins FR-01 (after_seq bounds
+// the result to Seq > after_seq) by value at the HTTP layer: the event whose
+// seq equals after_seq is excluded and the next one is included, 0 means no
+// filter, a value at or past the latest seq leaves nothing, and the whole
+// uint64 range is accepted (the largest uint64 is a valid bound that matches
+// nothing; 2^64 is covered by the rejection test above). The other after_seq
+// tests assert the parse and the archive skip, but none reads which events come
+// back for a given bound, so an off-by-one in the value handed to the filter
+// would pass them.
+func TestEventListAfterSeqIsStrictLowerBoundByValue(t *testing.T) {
+	state := newFakeState(t)
+	for _, subject := range []string{"s1", "s2", "s3", "s4", "s5"} {
+		state.eventProv.Record(events.Event{Type: events.SessionWoke, Actor: "gc", Subject: subject})
+	}
+	h := newTestCityHandler(t, state)
+
+	for _, tc := range []struct {
+		name  string
+		param string
+		want  []uint64
+	}{
+		{"omitted returns everything", "", []uint64{1, 2, 3, 4, 5}},
+		{"zero is no filter", "&after_seq=0", []uint64{1, 2, 3, 4, 5}},
+		{"one drops only seq 1", "&after_seq=1", []uint64{2, 3, 4, 5}},
+		{"two drops seq 1 and 2", "&after_seq=2", []uint64{3, 4, 5}},
+		{"four keeps only the newest", "&after_seq=4", []uint64{5}},
+		{"the latest seq leaves nothing", "&after_seq=5", nil},
+		{"past the latest seq leaves nothing", "&after_seq=6", nil},
+		{"the largest uint64 is accepted", "&after_seq=18446744073709551615", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := getList(t, h, cityURL(state, "/events?limit=100"+tc.param))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusOK, rec.Body.String())
+			}
+			items, _, _ := decodeEventList(t, rec)
+			got := make([]uint64, 0, len(items))
+			seen := make(map[uint64]bool, len(items))
+			for _, it := range items {
+				got = append(got, it.Seq)
+				seen[it.Seq] = true
+			}
+			if len(items) != len(tc.want) {
+				t.Fatalf("seqs = %v, want exactly %v", got, tc.want)
+			}
+			for _, seq := range tc.want {
+				if !seen[seq] {
+					t.Fatalf("seqs = %v, want exactly %v (missing %d)", got, tc.want, seq)
+				}
+			}
+		})
+	}
+}
+
+// TestEventListAfterSeqBoundsEveryPageOfAKeysetWalk pins that after_seq is a
+// lower bound on every page of a cursor walk, not only the first: with
+// after_seq=1 over seqs 1..6 and two rows per page, the walk is [6 5], [4 3],
+// [2] and ends with no cursor, so the walk stops at the bound instead of
+// running down to seq 1. The other after_seq tests never follow a cursor.
+func TestEventListAfterSeqBoundsEveryPageOfAKeysetWalk(t *testing.T) {
+	state := newFakeState(t)
+	for _, subject := range []string{"s1", "s2", "s3", "s4", "s5", "s6"} {
+		state.eventProv.Record(events.Event{Type: events.SessionWoke, Actor: "gc", Subject: subject})
+	}
+	h := newTestCityHandler(t, state)
+
+	want := [][]uint64{{6, 5}, {4, 3}, {2}}
+	cursor := ""
+	for page, wantSeqs := range want {
+		url := cityURL(state, "/events?limit=2&after_seq=1")
+		if cursor != "" {
+			url += "&cursor=" + cursor
+		}
+		rec := getList(t, h, url)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("page %d: status = %d, want %d; body: %s", page, rec.Code, http.StatusOK, rec.Body.String())
+		}
+		items, _, next := decodeEventList(t, rec)
+		got := make([]uint64, 0, len(items))
+		for _, it := range items {
+			got = append(got, it.Seq)
+		}
+		if !reflect.DeepEqual(got, wantSeqs) {
+			t.Fatalf("page %d: seqs = %v, want %v (after_seq=1 must bound every page)", page, got, wantSeqs)
+		}
+		last := page == len(want)-1
+		if last && next != "" {
+			t.Fatalf("page %d: next_cursor = %q, want none after the last page", page, next)
+		}
+		if !last && next == "" {
+			t.Fatalf("page %d: next_cursor is empty, want a cursor to the next page", page)
+		}
+		cursor = next
+	}
+}
