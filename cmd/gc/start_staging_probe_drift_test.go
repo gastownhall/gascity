@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/hooks"
 	"github.com/gastownhall/gascity/internal/overlay"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -60,11 +62,14 @@ const preGCBinCodexHooks = `{
 `
 
 // probedCoreFingerprint returns the CoreFingerprint contribution of the
-// content-probed workdir hook files, computed the way resolveTemplate does it
-// (stageHookFiles). Only CopyFiles varies in this test, so equal fingerprints
-// here mean equal started_config_hash / current-hash values in the reconciler.
+// workdir hook files, computed the way resolveTemplate does it
+// (stageHookFiles) for the production city: install_agent_hooks names claude
+// and codex, so hooks.Install owns .codex/hooks.json on the tick. Only
+// CopyFiles varies in this test, so equal fingerprints here mean equal
+// started_config_hash / current-hash values in the reconciler.
 func probedCoreFingerprint(cityDir, workDir string) (string, string) {
-	copyFiles := stageHookFiles(nil, cityDir, workDir, []string{"codex"})
+	owned := hooks.InstalledWorkDirPaths([]string{"claude", "codex"}, nil)
+	copyFiles := stageHookFiles(nil, cityDir, workDir, []string{"codex"}, owned)
 	hash := ""
 	for _, cf := range copyFiles {
 		if strings.HasSuffix(cf.RelDst, ".codex/hooks.json") {
@@ -250,5 +255,154 @@ func TestSessionStartTickCollapsesOldAndNewShapeToOne(t *testing.T) {
 	}
 	if string(gotCanon) != string(wantCanon) {
 		t.Errorf("collapsed SessionStart entry = %s, want current desired shape %s", gotCanon, wantCanon)
+	}
+}
+
+// TestInstallerOwnedHookFileContentIsNotInTheFingerprint is the installer-city
+// mirror of TestConfigDrift_RealHookContentChangeStillDrifts: where hooks.Install
+// owns the mergeable hook file, its content is not a stable input (session
+// start re-merges the overlay into it after the fingerprint), so an edit to it
+// must not move CoreFingerprint, while removing the file still does.
+func TestInstallerOwnedHookFileContentIsNotInTheFingerprint(t *testing.T) {
+	cityDir := t.TempDir()
+	workDir := t.TempDir()
+	installCodex(t, cityDir, workDir)
+	hookPath := filepath.Join(workDir, ".codex", "hooks.json")
+
+	before, _ := probedCoreFingerprint(cityDir, workDir)
+	edited := `{"hooks":{"SessionStart":[{"matcher":"","hooks":[{"type":"command","command":"operator-edited"}]}]}}`
+	if err := os.WriteFile(hookPath, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := probedCoreFingerprint(cityDir, workDir); after != before {
+		t.Errorf("content edit to the installer-owned .codex/hooks.json moved CoreFingerprint: %s -> %s", before, after)
+	}
+	if err := os.Remove(hookPath); err != nil {
+		t.Fatal(err)
+	}
+	if removed, _ := probedCoreFingerprint(cityDir, workDir); removed == before {
+		t.Errorf("removing the installer-owned .codex/hooks.json left CoreFingerprint unchanged: %s", removed)
+	}
+}
+
+// TestHookInstallToggleStillMovesTheFingerprint pins that presence still enters
+// the fingerprint: turning install_agent_hooks on or off for a provider adds or
+// removes the hook file's CopyFiles entry, a real config change that restarts
+// the session, for both an installer-owned and a staged (not owned) file.
+func TestHookInstallToggleStillMovesTheFingerprint(t *testing.T) {
+	cityDir := t.TempDir()
+	workDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workDir, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, ".codex", "hooks.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fp := func(hookProviders []string, owned map[string]bool) string {
+		return runtime.CoreFingerprint(runtime.Config{CopyFiles: stageHookFiles(nil, cityDir, workDir, hookProviders, owned)})
+	}
+	off := fp(nil, nil)
+	if on := fp([]string{"codex"}, hooks.InstalledWorkDirPaths([]string{"codex"}, nil)); on == off {
+		t.Error("enabling install_agent_hooks for codex (installer-owned file) did not move CoreFingerprint")
+	}
+	if on := fp([]string{"codex"}, nil); on == off {
+		t.Error("codex entering the hook providers (staged, not installer-owned file) did not move CoreFingerprint")
+	}
+}
+
+// TestStageHookFilesPathOnlyExactlyWhereTheInstallerOwnsTheFile pins the rule
+// the fix rests on: a mergeable hook file's content enters the fingerprint only
+// when the tick makes it what session start will leave, otherwise presence only.
+// "The tick stages it" and "the probe is content-hashed" must be one predicate:
+// for every gc-managed mergeable work-dir hook path, with the installer naming
+// the provider or not, the entry is path-only exactly when the tick-staging pass
+// skips the file (leaving it to hooks.Install).
+func TestStageHookFilesPathOnlyExactlyWhereTheInstallerOwnsTheFile(t *testing.T) {
+	checked := 0
+	for _, provider := range orderedWorkDirHookProviders {
+		for _, rel := range provider.relPaths {
+			if !overlay.IsMergeablePath(rel) {
+				continue
+			}
+			for _, installerNamesProvider := range []bool{true, false} {
+				name := provider.name + "/" + rel + "/installer=" + map[bool]string{true: "names", false: "omits"}[installerNamesProvider]
+				t.Run(name, func(t *testing.T) {
+					checked++
+					cityDir := t.TempDir()
+					workDir := t.TempDir()
+					var installNames []string
+					if installerNamesProvider {
+						installNames = []string{provider.name}
+					}
+					owned := installerOwnedHookPaths(installNames, nil)
+
+					// What stageHookFiles does with the file.
+					abs := filepath.Join(workDir, rel)
+					if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(abs, []byte("{}"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					var entry *runtime.CopyEntry
+					got := stageHookFiles(nil, cityDir, workDir, []string{provider.name}, owned)
+					for i := range got {
+						if got[i].Src == abs {
+							entry = &got[i]
+						}
+					}
+					if entry == nil {
+						t.Fatalf("stageHookFiles did not stage %s", rel)
+					}
+					if entry.Probed == installerNamesProvider {
+						t.Errorf("%s Probed = %v with installer naming provider = %v, want Probed == !owned",
+							rel, entry.Probed, installerNamesProvider)
+					}
+					if entry.Probed != (entry.ContentHash != "") {
+						t.Errorf("%s Probed = %v but ContentHash = %q", rel, entry.Probed, entry.ContentHash)
+					}
+
+					// What the tick-staging pass does with the same file: it
+					// stages every mergeable file except the installer-owned ones.
+					overlaySrc := t.TempDir()
+					srcFile := filepath.Join(overlaySrc, "per-provider", provider.name, rel)
+					if err := os.MkdirAll(filepath.Dir(srcFile), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(srcFile, []byte("{}"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					dst := t.TempDir()
+					err := runtime.StageProviderOverlayDirSkippingInstalledMergeable(
+						overlaySrc, dst, []string{provider.name}, func(relPath string) bool { return owned[relPath] }, nil)
+					if err != nil {
+						t.Fatalf("tick staging: %v", err)
+					}
+					_, statErr := os.Stat(filepath.Join(dst, rel))
+					tickStages := statErr == nil
+					if tickStages == !entry.Probed {
+						t.Errorf("%s: tick staging stages it = %v, fingerprint path-only = %v; the sets must be complements (staged <=> probed)",
+							rel, tickStages, !entry.Probed)
+					}
+				})
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no mergeable work-dir hook path found in orderedWorkDirHookProviders")
+	}
+}
+
+// TestInstallerOwnedHookPathsResolvesProviderFamily pins the one shared
+// resolver: a custom provider whose command is a built-in family is owned
+// through that family, the same way for the tick-staging skip and the probe.
+func TestInstallerOwnedHookPathsResolvesProviderFamily(t *testing.T) {
+	providers := map[string]config.ProviderSpec{"fast-codex": {Command: "codex"}}
+	owned := installerOwnedHookPaths([]string{"fast-codex"}, providers)
+	if !owned[".codex/hooks.json"] {
+		t.Errorf("installerOwnedHookPaths(fast-codex) = %v, want .codex/hooks.json owned via the codex family", owned)
+	}
+	if got := installerOwnedHookPaths(nil, providers); len(got) != 0 {
+		t.Errorf("installerOwnedHookPaths(nil) = %v, want empty", got)
 	}
 }
