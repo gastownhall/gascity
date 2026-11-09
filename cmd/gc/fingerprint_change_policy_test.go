@@ -744,7 +744,7 @@ func TestReconcilerV6RowConvergesInTwoTicks(t *testing.T) {
 	}
 }
 
-// Kills the v6 rule leaking to other versions: a future (v8) row is still
+// Kills the v6 rule leaking to other versions: a future (v9) row is still
 // a silent rebaseline of all six keys.
 func TestReconcilerFutureVersionRebaselinesAllSix(t *testing.T) {
 	env := newReconcilerTestEnv(t)
@@ -755,16 +755,16 @@ func TestReconcilerFutureVersionRebaselinesAllSix(t *testing.T) {
 	env.desiredState["worker"] = tp
 	session := env.createSessionBead("worker", "worker")
 	env.markSessionActive(&session)
-	env.setSessionMetadata(&session, sliceMap(v6Row("v8:aaaa", "v8:bbbb", "v8:cccc", "v8:dddd")))
+	env.setSessionMetadata(&session, sliceMap(v6Row("v9:aaaa", "v9:bbbb", "v9:cccc", "v9:dddd")))
 	cfg := sessionCoreConfigForHashInfo(tp, env.sessionInfo(session.ID))
 
 	env.reconcile([]beads.Bead{mustGetBead(t, env.store, session.ID)})
 
 	b := mustGetBead(t, env.store, session.ID)
 	if b.Metadata["started_config_hash"] != runtime.CoreFingerprint(cfg) || b.Metadata["started_live_hash"] != runtime.LiveFingerprint(cfg) {
-		t.Fatalf("v8 row: core=%q live=%q, want both rebaselined; stderr=%s", b.Metadata["started_config_hash"], b.Metadata["started_live_hash"], env.stderr.String())
+		t.Fatalf("v9 row: core=%q live=%q, want both rebaselined; stderr=%s", b.Metadata["started_config_hash"], b.Metadata["started_live_hash"], env.stderr.String())
 	}
 	if ds := env.dt.get(session.ID); ds != nil {
-		t.Fatalf("v8 row drained: %+v", ds)
+		t.Fatalf("v9 row drained: %+v", ds)
 	}
 }
