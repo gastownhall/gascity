@@ -2452,6 +2452,7 @@ go_test(
         "testdata/**",
         "*.go",
     ]) + [
+        "BUILD.bazel",
         "//:go.mod",
         "//:go_work_files",
         "//:repo_go_srcs",

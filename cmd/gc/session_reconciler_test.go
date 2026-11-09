@@ -7002,11 +7002,11 @@ func TestReconcilerSilentRebaselineOnVersionMismatch(t *testing.T) {
 // TestReconcilerSilentRebaselineOnFingerprintVersionBump is a regression test
 // for ga-d9y4nr, modeled on the ga-zfm/v4 precedent's own test shape directly
 // above (TestReconcilerSilentRebaselineOnVersionMismatch). This bead bumps
-// FingerprintVersion v6->v7, so a started_config_hash stamped with the now-
-// retired "v6:" prefix — what every session running before the fix has
+// FingerprintVersion v7->v8, so a started_config_hash stamped with the now-
+// retired "v7:" prefix — what every session running before the fix has
 // stored — must be treated as legacy/mismatched and silently rebaselined,
 // the same as any other version-prefix mismatch. On unpatched code
-// (FingerprintVersion still "v6") the stored "v6:" hash matches the current
+// (FingerprintVersion still "v7") the stored "v7:" hash matches the current
 // version, so IsLegacyOrMismatchedVersion does not flag it: the reconciler
 // compares it as same-version drift instead (TestReconcilerStillDrainsOnSameVersionRealDrift's
 // case) and drains the session. RED until the version bump lands.
@@ -7019,24 +7019,24 @@ func TestReconcilerSilentRebaselineOnFingerprintVersionBump(t *testing.T) {
 	session := env.createSessionBead("worker", "worker")
 	env.markSessionActive(&session)
 
-	// A hash stamped by a binary at the retired "v6" FingerprintVersion.
-	staleCore := "v6:" + strings.Repeat("a", 64)
-	staleLive := "v6:" + strings.Repeat("b", 64)
+	// A hash stamped by a binary at the retired "v7" FingerprintVersion.
+	staleCore := "v7:" + strings.Repeat("a", 64)
+	staleLive := "v7:" + strings.Repeat("b", 64)
 	env.setSessionMetadata(&session, map[string]string{
 		"started_config_hash": staleCore,
 		"started_live_hash":   staleLive,
 		"live_hash":           staleLive,
-		"core_hash_breakdown": `{"version":"v6","fields":{"Command":"old"}}`,
+		"core_hash_breakdown": `{"version":"v7","fields":{"Command":"old"}}`,
 	})
 
 	env.reconcile([]beads.Bead{session})
 
 	if ds := env.dt.get(session.ID); ds != nil {
-		t.Fatalf("expected no drain when rebaselining a v6-prefixed hash after the FingerprintVersion bump, got %+v; stderr=%s", ds, env.stderr.String())
+		t.Fatalf("expected no drain when rebaselining a v7-prefixed hash after the FingerprintVersion bump, got %+v; stderr=%s", ds, env.stderr.String())
 	}
 	for _, e := range rec.Events {
 		if e.Type == events.SessionDraining {
-			t.Errorf("unexpected SessionDraining event recorded for v6->v7 silent rebaseline: %+v", e)
+			t.Errorf("unexpected SessionDraining event recorded for v7->v8 silent rebaseline: %+v", e)
 		}
 	}
 
@@ -7055,7 +7055,7 @@ func TestReconcilerSilentRebaselineOnFingerprintVersionBump(t *testing.T) {
 	if got.Metadata["live_hash"] != expectedLive {
 		t.Errorf("live_hash = %q, want rebaseline to %q", got.Metadata["live_hash"], expectedLive)
 	}
-	if got.Metadata["core_hash_breakdown"] == `{"version":"v6","fields":{"Command":"old"}}` {
+	if got.Metadata["core_hash_breakdown"] == `{"version":"v7","fields":{"Command":"old"}}` {
 		t.Errorf("core_hash_breakdown was not rebaselined, still: %q", got.Metadata["core_hash_breakdown"])
 	}
 	if got.Metadata["core_hash_breakdown"] == "" {
