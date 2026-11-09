@@ -116,10 +116,11 @@ func (s *NativeDoltStore) readEventsJournalPage(ctx context.Context, since int64
 // writes at once while this handle, opened earlier, keeps journaling gc's
 // own. The store re-checks the scope's resolution at most every
 // nativeJournalActivationRecheck, so it stops answering "caught up" over
-// unrecorded writes within that interval. The re-check reads the ambient
-// environment without waiting for any native open's projection window. A
-// scope that turns the journal on after open does not make the handle
-// tailable: its own writes are not journaled until it reopens.
+// unrecorded writes within that interval — or, when a native open elsewhere in
+// the process holds the environment at the re-check, once that open ends: the
+// re-check keeps the last answer rather than wait for it while holding a
+// lease on the handle. A scope that turns the journal on after open does not make the
+// handle tailable: its own writes are not journaled until it reopens.
 //
 // The library exposes the activation switch but no getter, so the open-time
 // answer is recorded where the switch is thrown (nativeEventsJournalActivations).
@@ -193,10 +194,11 @@ func (a *nativeJournalActivationSet) record(storage beadslib.Storage, beadsDir s
 // interval. A handle that closes, or is recorded anew, while its scope
 // resolves reports false.
 //
-// Its callers hold the store's read lock, and the re-resolution reads the
-// ambient environment without waiting for any open's projection window, so the
-// store's close, and every reader queued behind that close, never wait on an
-// open elsewhere in the process.
+// Its callers hold a lease on the handle, so the re-resolution never waits
+// for nativeDoltOpenEnvMu: an open elsewhere in the process holds that for its
+// whole window, and the lease, and with it the close of a handle a reconnect
+// retired, would wait as long. While an open holds it, active keeps the last
+// answer and leaves checkedAt alone, so the next question resolves again.
 func (a *nativeJournalActivationSet) active(storage beadslib.Storage) bool {
 	if !nativeStorageComparable(storage) {
 		return false
