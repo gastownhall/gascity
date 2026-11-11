@@ -14,8 +14,10 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/session/sessiontest"
 	"github.com/gastownhall/gascity/internal/worker"
 )
 
@@ -712,5 +714,151 @@ func TestDependencyProbe_UsesTheCityPathKey(t *testing.T) {
 	}
 	if got := env.sp.callCount(dep); got != 0 {
 		t.Fatalf("provider received %d calls for a session with an outstanding observation, want 0", got)
+	}
+}
+
+// plannerCandidates gives each app an asleep session bead and a desired-state
+// entry, and returns the start candidates executePlannedStartsTraced takes, so a
+// dependent whose dependencies answer alive really starts.
+func (e *depProbeEnv) plannerCandidates(apps ...string) []startCandidate {
+	e.t.Helper()
+	out := make([]startCandidate, 0, len(apps))
+	for i, app := range apps {
+		tp := TemplateParams{Command: app, SessionName: app, TemplateName: app}
+		e.desired[app] = tp
+		created, err := e.store.Create(beads.Bead{
+			ID:     app + "-id",
+			Title:  app,
+			Type:   sessionBeadType,
+			Labels: []string{sessionBeadLabel},
+			Metadata: map[string]string{
+				"session_name":   app,
+				"template":       app,
+				"generation":     "1",
+				"instance_token": "tok-" + app,
+				"state":          "asleep",
+			},
+		})
+		if err != nil {
+			e.t.Fatalf("create session bead for %q: %v", app, err)
+		}
+		out = append(out, startCandidate{info: sessiontest.SeedBead(e.t, created), tp: tp, order: i})
+	}
+	return out
+}
+
+// runPlanner runs one executePlannedStartsTraced call over candidates in the
+// city the fixture describes, logging to log, and returns how many sessions it
+// woke.
+func (e *depProbeEnv) runPlanner(candidates []startCandidate, log *bytes.Buffer) int {
+	e.t.Helper()
+	maxWakes := 8
+	e.cfg.Daemon.MaxWakesPerTick = &maxWakes
+	clk := &clock.Fake{Time: time.Date(2026, 3, 18, 12, 0, 0, 0, time.UTC)}
+	return executePlannedStartsTraced(
+		context.Background(), candidates, e.cfg, e.desired, e.sp, e.store, "city",
+		e.cityPath,
+		clk, events.Discard, 5*time.Second, ioDiscard{}, log, nil,
+	)
+}
+
+// TestDependencyProbe_PlannerProbesASharedDependencyOncePerPass pins how the
+// planner wires the probe pass, which the stage-level tests above build by hand:
+// one pass for the wave order, one for the wave's first filter and one for each
+// recheck batch of three, never one per dependent. Three dependents of one live
+// dependency cost the provider what one dependent costs; on main every
+// dependent's check probed the dependency again.
+func TestDependencyProbe_PlannerProbesASharedDependencyOncePerPass(t *testing.T) {
+	observed := func(dependents int) int {
+		t.Helper()
+		env := newDepProbeEnv(t, dependents, 1)
+		var log bytes.Buffer
+		if woken := env.runPlanner(env.plannerCandidates(env.dependents...), &log); woken != dependents {
+			t.Fatalf("planner woke %d of %d dependents of a live dependency: %q", woken, dependents, log.String())
+		}
+		return env.sp.observationCount(env.deps[0])
+	}
+
+	one := observed(1)
+	if one == 0 {
+		t.Fatal("the planner never probed the dependency, so this test pins nothing")
+	}
+	const many = defaultStartDependencyRecheckBatchSize
+	if got := observed(many); got != one {
+		t.Fatalf("dependency observed %d times for %d dependents (%d for 1), want the same: one probe pass per planner stage, not one per dependent", got, many, one)
+	}
+}
+
+// TestDependencyProbe_PlannerWaitsOnAWedgedDependencyOnce pins the planner's side
+// of the wedge: dependents of a dependency whose liveness never answers are not
+// started and the planner returns within the probe bound; the wave order and the
+// first filter each read the open sessions once however many dependents share the
+// dependency; and the first filter finds the wave order's observation outstanding
+// under the same key, so the provider is called once.
+func TestDependencyProbe_PlannerWaitsOnAWedgedDependencyOnce(t *testing.T) {
+	const bound = 100 * time.Millisecond
+	shrinkDependencyProbeBound(t, bound)
+	env := newDepProbeEnv(t, 3, 1)
+	dep := env.deps[0]
+	env.sp.wedgeSession(dep)
+	candidates := env.plannerCandidates(env.dependents...)
+	shapes := openSessionListShapes(t, env.store)
+	listsPerRead := env.store.listsMatching(shapes)
+	env.store.reset()
+
+	var log bytes.Buffer
+	woken, returned, took := runWithin(10*time.Second, func() int { return env.runPlanner(candidates, &log) })
+	if !returned {
+		t.Fatal("the planner did not return within 10s of a wedged dependency: the dependency probe is unbounded")
+	}
+	if took > bound+2*time.Second {
+		t.Fatalf("the planner took %v, want about the %v bound", took, bound)
+	}
+	if woken != 0 {
+		t.Fatalf("planner woke %d dependents against a dependency that never answered, want 0", woken)
+	}
+	for _, app := range env.dependents {
+		if hasStartCall(env.sp.Calls, app) {
+			t.Errorf("dependent %s was started against an unverified dependency", app)
+		}
+	}
+	if got := env.sp.observationCount(dep); got != 1 {
+		t.Errorf("wedged dependency observed %d times in one planner call, want 1: the first filter must find the wave order's observation outstanding", got)
+	}
+	if got, want := env.store.listsMatching(shapes), 2*listsPerRead; got != want {
+		t.Errorf("planner made %d open-session list queries over 3 dependents, want %d (one list for the wave order, one for the first filter)", got, want)
+	}
+	for _, want := range []string{"no answer within", "an earlier observation of it has not returned"} {
+		if !strings.Contains(log.String(), want) {
+			t.Errorf("planner log = %q, want it to say %q", log.String(), want)
+		}
+	}
+}
+
+// TestDependencyProbe_PlannerKeysTheProbeByItsCityPath pins that the planner
+// hands its dependency passes its own city path: with an observation of the
+// dependency outstanding under postStartObservationKey(cityPath, dependency), the
+// planner answers not alive at once, calls no provider method for the dependency
+// and starts no dependent.
+func TestDependencyProbe_PlannerKeysTheProbeByItsCityPath(t *testing.T) {
+	shrinkDependencyProbeBound(t, time.Second)
+	env := newDepProbeEnv(t, 2, 1)
+	dep := env.deps[0]
+	holdObservationOutstanding(t, env.cityPath, dep)
+	candidates := env.plannerCandidates(env.dependents...)
+
+	var log bytes.Buffer
+	woken, returned, _ := runWithin(10*time.Second, func() int { return env.runPlanner(candidates, &log) })
+	if !returned {
+		t.Fatal("the planner did not return within 10s")
+	}
+	if woken != 0 {
+		t.Fatalf("planner woke %d dependents while an observation of their dependency was outstanding, want 0: %q", woken, log.String())
+	}
+	if got := env.sp.callCount(dep); got != 0 {
+		t.Fatalf("provider received %d calls for a dependency with an outstanding observation, want 0: the planner's passes must key the probe by its city path", got)
+	}
+	if want := "dependency " + dep + " unverifiable"; !strings.Contains(log.String(), want) {
+		t.Fatalf("planner log = %q, want it to say %q", log.String(), want)
 	}
 }
