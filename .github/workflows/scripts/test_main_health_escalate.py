@@ -416,5 +416,81 @@ class EventSuppressionTests(unittest.TestCase):
         self.assertEqual(len(calls_to(fake, "gh", "issue", "create")), 1)
 
 
+def job_permissions(job_block):
+    """The {scope: level} pairs under a job's own `permissions:` key, from a workflow_section()."""
+    lines = job_block.splitlines()
+    for i, line in enumerate(lines):
+        if re.match(r"^    permissions:\s*$", line):
+            scopes = {}
+            for rest in lines[i + 1 :]:
+                match = re.match(r"^      ([A-Za-z-]+): (\S+)\s*$", rest)
+                if not match:
+                    break
+                scopes[match.group(1)] = match.group(2)
+            return scopes
+    raise AssertionError("the job has no block-style `permissions:` key of its own")
+
+
+class WorkflowPermissionsTests(unittest.TestCase):
+    """Acceptance clause 3 of ga-d1ye5k (mayor disposition a9204b9c): permissions stay minimal --
+    top-level `permissions: {}`, a read-only build check, and `issues: write` on the escalate job
+    only, the one job a pull_request run can never reach."""
+
+    def test_top_level_permissions_grant_nothing(self):
+        self.assertEqual(workflow_section(r"^permissions:").strip(), "permissions: {}")
+
+    def test_build_check_job_is_read_only(self):
+        self.assertEqual(
+            job_permissions(workflow_section(r"^  build-check:")), {"contents": "read"}
+        )
+
+    def test_escalate_job_holds_issues_write_and_nothing_wider(self):
+        self.assertEqual(
+            job_permissions(workflow_section(r"^  escalate:")),
+            {"contents": "read", "issues": "write"},
+        )
+
+    def test_github_token_is_the_only_secret_and_feeds_the_escalate_step(self):
+        self.assertEqual(
+            re.findall(r"\$\{\{\s*secrets\.(\w+)\s*\}\}", MAIN_HEALTH_WORKFLOW.read_text()),
+            ["GITHUB_TOKEN"],
+        )
+        self.assertRegex(
+            workflow_section(r"^  escalate:"),
+            r"(?m)^\s+GH_TOKEN: \$\{\{ secrets\.GITHUB_TOKEN \}\}\s*$",
+        )
+
+
+class WorkflowEscalateWiringTests(unittest.TestCase):
+    """The escalate wiring reviewed in 7115f5fe5b survives the self-test rework: the job waits
+    on the build check, and two failing pushes cannot both miss each other's issue."""
+
+    def test_escalate_job_waits_on_the_build_check(self):
+        # failure() only sees the jobs this one needs: without the dependency it never runs,
+        # and a broken main escalates to nobody.
+        self.assertRegex(
+            workflow_section(r"^  escalate:"),
+            r"(?m)^    needs: (build-check|\[\s*build-check\s*\])\s*$",
+        )
+
+    def test_escalations_are_serialized_by_a_group_and_never_cancelled(self):
+        escalate = workflow_section(r"^  escalate:")
+        self.assertRegex(escalate, r"(?m)^    concurrency:\s*$")
+        self.assertRegex(escalate, r"(?m)^      group: \S+\s*$")
+        self.assertRegex(escalate, r"(?m)^      cancel-in-progress: false\s*$")
+
+
+class EscalateCreateFailureTests(unittest.TestCase):
+    def test_a_failed_issue_create_is_not_swallowed(self):
+        # The job must go red when no issue could be filed: a swallowed failure is a silent watchdog.
+        fake = FakeRun()
+        fake.queue(["git", "log", "-1", "--format=%an <%ae>"], stdout="Jane Dev <jane@example.com>")
+        fake.queue(["git", "log", "-1", "--format=%B"], stdout="fix: unrelated")
+        fake.queue(["gh", "issue", "list"], stdout="[]")
+        fake.queue(["gh", "issue", "create"], returncode=1)
+        with self.assertRaises(escalate_script.subprocess.CalledProcessError):
+            escalate_script.escalate(sha="a" * 40, run_url="https://example/runs/1", run=fake)
+
+
 if __name__ == "__main__":
     unittest.main()
