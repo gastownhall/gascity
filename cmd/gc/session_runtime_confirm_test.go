@@ -596,3 +596,108 @@ func TestRuntimeConfirm_BlockedFreshReadDefersWithinBound(t *testing.T) {
 		t.Fatal("closed a session whose fresh read never answered")
 	}
 }
+
+// Item 2 end to end, the clause the helper-level tests above cannot see: when
+// the fresh read cannot confirm a drifted named session's runtime stopped, the
+// sync pass keeps the old bead open and records its identity in
+// blockedReconfiguredNamedIdentities, so no replacement bead is minted at the
+// new session name. The desired entry carries no alias on purpose: with one,
+// the create arm's alias-availability guard also refuses a second bead while
+// the old bead holds the alias, and the blocked set would never be what decides
+// the outcome. A fresh absent read is the control: the same fixture closes the
+// old bead and mints the replacement, so the fixture cannot pass by never
+// reaching the close guard.
+func TestSyncSessionBeads_ReconfiguredNamedUnconfirmedRuntimeBlocksReplacement(t *testing.T) {
+	tests := []struct {
+		name       string
+		answer     freshAnswer
+		wantClosed bool
+	}{
+		{"fresh running", freshRunning, false},
+		{"unavailable", freshUnavailable, false},
+		{"outstanding", freshOutstanding, false},
+		{"fresh absent control", freshAbsent, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			city := t.TempDir()
+			store := beads.NewMemStore()
+			clk := &clock.Fake{Time: time.Date(2026, 3, 7, 12, 0, 0, 0, time.UTC)}
+			cfg := &config.City{
+				Workspace:     config.Workspace{Name: "test-city"},
+				Agents:        []config.Agent{{Name: "witness", Dir: "myrig", StartCommand: "true"}},
+				NamedSessions: []config.NamedSession{{Template: "witness", Dir: "myrig"}},
+			}
+			identity := "myrig/witness"
+			expectedName := config.NamedSessionRuntimeName(cfg.Workspace.Name, cfg.Workspace, identity)
+			oldName := confirmName(t, "s-gc-old")
+			sp := newConfirmProvider(t, tt.answer, oldName)
+			oldBead, err := store.Create(beads.Bead{
+				Title:  identity,
+				Type:   sessionBeadType,
+				Status: "open",
+				Labels: []string{sessionBeadLabel},
+				Metadata: map[string]string{
+					"session_name":               oldName,
+					"alias":                      identity,
+					"template":                   identity,
+					"state":                      "active",
+					namedSessionMetadataKey:      "true",
+					namedSessionIdentityMetadata: identity,
+					namedSessionModeMetadata:     "on_demand",
+				},
+			})
+			if err != nil {
+				t.Fatalf("create drifted canonical bead: %v", err)
+			}
+			ds := map[string]TemplateParams{
+				expectedName: {
+					TemplateName:            identity,
+					InstanceName:            identity,
+					Command:                 "true",
+					ConfiguredNamedIdentity: identity,
+					ConfiguredNamedMode:     "on_demand",
+				},
+			}
+
+			var stderr bytes.Buffer
+			syncSessionBeads(city, store, ds, sp, allConfiguredDS(ds), cfg, clk, &stderr, false)
+
+			if sp.fresh() < 1 {
+				t.Fatalf("fresh reads = 0, want the close guard to confirm the cached-false runtime with one\nstderr: %s", stderr.String())
+			}
+			if sp.stops(oldName) != 0 {
+				t.Fatalf("Stop called %d times on %q; the close guard must never stop a runtime", sp.stops(oldName), oldName)
+			}
+			gotOld, err := store.Get(oldBead.ID)
+			if err != nil {
+				t.Fatalf("get %s: %v", oldBead.ID, err)
+			}
+			replacements := 0
+			for _, b := range allSessionBeads(t, store) {
+				if b.ID != oldBead.ID && strings.TrimSpace(b.Metadata["session_name"]) == expectedName {
+					replacements++
+				}
+			}
+
+			if tt.wantClosed {
+				if gotOld.Status != "closed" {
+					t.Fatalf("old bead status = %q, want closed when the fresh read says the runtime is gone\nstderr: %s", gotOld.Status, stderr.String())
+				}
+				if replacements != 1 {
+					t.Fatalf("replacement beads at %q = %d, want 1 once the old bead is closed", expectedName, replacements)
+				}
+				return
+			}
+			if gotOld.Status != "open" || gotOld.Metadata["close_reason"] != "" {
+				t.Fatalf("old bead status=%q close_reason=%q, want open and unreasoned while the runtime is not confirmed stopped\nstderr: %s", gotOld.Status, gotOld.Metadata["close_reason"], stderr.String())
+			}
+			if replacements != 0 {
+				t.Fatalf("minted %d replacement bead(s) at %q while the old runtime %q is not confirmed stopped; the identity must stay in blockedReconfiguredNamedIdentities", replacements, expectedName, oldName)
+			}
+			if !strings.Contains(stderr.String(), oldBead.ID) {
+				t.Fatalf("stderr does not name %s:\n%s", oldBead.ID, stderr.String())
+			}
+		})
+	}
+}
