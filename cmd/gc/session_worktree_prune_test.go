@@ -1070,3 +1070,57 @@ func TestLookupRigRootForSession(t *testing.T) {
 		})
 	}
 }
+
+// TestWriteWorktreeStaleMarker_HeaderIsMachineReadable pins the marker's
+// machine-readable header itself (ga-owvytd: "Emit the full header set ...
+// blocking=no is right for all three of these", then a blank line and the
+// prose). assertWorktreeStaleMarker only looks for "blocking=no" anywhere in
+// the file, and every guidance branch also says "(blocking=no)" in its prose,
+// so a header that said blocking=yes, or had no blocking= line at all, would
+// still satisfy it. This test reads the header block alone: the lines before
+// the first blank line, split into key=value fields.
+func TestWriteWorktreeStaleMarker_HeaderIsMachineReadable(t *testing.T) {
+	for _, reason := range []string{
+		worktreeStaleReasonUncommittedWork,
+		worktreeStaleReasonUnpushedCommits,
+	} {
+		t.Run(reason, func(t *testing.T) {
+			dir := t.TempDir()
+			var stderr bytes.Buffer
+			writeWorktreeStaleMarker(&fakeGitProbe{isRepo: true, currentBranch: "builder/ga-abc123"}, dir, reason, &stderr)
+			data, err := os.ReadFile(filepath.Join(dir, worktreeStaleFileName))
+			if err != nil {
+				t.Fatalf("reading marker: %v", err)
+			}
+			header, prose, found := strings.Cut(string(data), "\n\n")
+			if !found {
+				t.Fatalf("marker = %q, want a blank line between the header and the prose", data)
+			}
+			if !strings.HasPrefix(prose, "WHAT HAPPENED\n") {
+				t.Errorf("text after the header = %q, want it to start with WHAT HAPPENED", prose)
+			}
+			fields := map[string]string{}
+			for _, line := range strings.Split(header, "\n") {
+				key, value, ok := strings.Cut(line, "=")
+				if !ok {
+					t.Fatalf("header line %q is not key=value (header = %q)", line, header)
+				}
+				fields[key] = value
+			}
+			for key, want := range map[string]string{
+				"branch":     "builder/ga-abc123",
+				"worktree":   dir,
+				"reason":     reason,
+				"blocking":   "no",
+				"written-by": "session-reconciler",
+			} {
+				if got := fields[key]; got != want {
+					t.Errorf("header %s = %q, want %q (header = %q)", key, got, want, header)
+				}
+			}
+			if _, err := time.Parse(time.RFC3339, fields["at"]); err != nil {
+				t.Errorf("header at = %q is not RFC3339: %v", fields["at"], err)
+			}
+		})
+	}
+}
