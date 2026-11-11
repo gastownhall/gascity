@@ -185,3 +185,92 @@ func TestScaleCheckWorkQueryCorrespondenceCheckCanFix(t *testing.T) {
 		t.Fatalf("Fix() = %v, want nil (no-op)", err)
 	}
 }
+
+// TestScaleCheckWorkQueryCorrespondenceCheckTreatsBlankOverridesAsUnset pins
+// the "both or neither, including whitespace, do not warn" clause: a field
+// that holds only whitespace is not an override, so it neither warns on its
+// own nor hides a real one-sided override next to it.
+func TestScaleCheckWorkQueryCorrespondenceCheckTreatsBlankOverridesAsUnset(t *testing.T) {
+	tests := []struct {
+		name     string
+		agent    config.Agent
+		wantWarn bool
+	}{
+		{
+			name:  "both blank",
+			agent: config.Agent{Name: "agent-a", WorkQuery: "  ", ScaleCheck: "\t\n"},
+		},
+		{
+			name:  "work_query blank, scale_check unset",
+			agent: config.Agent{Name: "agent-a", WorkQuery: " \t "},
+		},
+		{
+			name:  "scale_check blank, work_query unset",
+			agent: config.Agent{Name: "agent-a", ScaleCheck: "\n  "},
+		},
+		{
+			name:     "work_query set, scale_check blank",
+			agent:    config.Agent{Name: "agent-a", WorkQuery: "bd ready --custom", ScaleCheck: "   "},
+			wantWarn: true,
+		},
+		{
+			name:     "scale_check set, work_query blank",
+			agent:    config.Agent{Name: "agent-a", WorkQuery: "\t", ScaleCheck: "bd ready --custom --count"},
+			wantWarn: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.City{Agents: []config.Agent{tt.agent}}
+			r := NewScaleCheckWorkQueryCorrespondenceCheck(cfg).Run(&CheckContext{})
+			if !tt.wantWarn {
+				if r.Status != StatusOK {
+					t.Fatalf("Status = %v, want StatusOK (a blank value is not an override); details=%v", r.Status, r.Details)
+				}
+				return
+			}
+			if r.Status != StatusWarning {
+				t.Fatalf("Status = %v, want StatusWarning (exactly one real override); details=%v", r.Status, r.Details)
+			}
+			if len(r.Details) != 1 {
+				t.Fatalf("Details = %d, want 1: %v", len(r.Details), r.Details)
+			}
+		})
+	}
+}
+
+// TestScaleCheckWorkQueryCorrespondenceCheckNamesQualifiedAgent pins the
+// "name the qualified agent" clause: a rig-scoped agent is reported by its
+// canonical rig-qualified identity, not its bare name, so two rigs that share
+// an agent name stay distinguishable in the warning.
+func TestScaleCheckWorkQueryCorrespondenceCheckNamesQualifiedAgent(t *testing.T) {
+	cfg := &config.City{
+		Agents: []config.Agent{
+			{Name: "worker", Dir: "backend", WorkQuery: "bd ready --custom"},
+			{Name: "worker", Dir: "frontend", ScaleCheck: "bd ready --custom --count"},
+		},
+	}
+
+	r := NewScaleCheckWorkQueryCorrespondenceCheck(cfg).Run(&CheckContext{})
+	if r.Status != StatusWarning {
+		t.Fatalf("Status = %v, want StatusWarning; details=%v", r.Status, r.Details)
+	}
+	if len(r.Details) != 2 {
+		t.Fatalf("Details = %d, want 2: %v", len(r.Details), r.Details)
+	}
+	for i, want := range []string{`agent "backend/worker"`, `agent "frontend/worker"`} {
+		if !strings.Contains(r.Details[i], want) {
+			t.Fatalf("Details[%d] = %q, want to contain %q", i, r.Details[i], want)
+		}
+	}
+}
+
+// TestScaleCheckWorkQueryCorrespondenceCheckNotWarmupEligible pins the warm-up
+// policy: this advisory is a gc doctor check only and is not part of the
+// gc start warm-up scan.
+func TestScaleCheckWorkQueryCorrespondenceCheckNotWarmupEligible(t *testing.T) {
+	if NewScaleCheckWorkQueryCorrespondenceCheck(&config.City{}).WarmupEligible() {
+		t.Fatal("WarmupEligible() = true, want false: the check is not part of the gc start warm-up scan")
+	}
+}
