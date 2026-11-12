@@ -459,7 +459,19 @@ const (
 	// upgrade scenario's v1.5.0-rc1 half; no new job, trigger, permission or
 	// secret. Then Beads v1.3.4 -> v1.4.0 (PHASE3 P3-04, the beads v1.4.0
 	// link): the workflow BD_VERSION env value only.
-	expectedNightlyExecutionHash = "2d0aef164869595783c5d3baaed0017c58b44492a81564e7875aa1d0bc507912"
+	// Bumped again (ga-bzskl7f, the X6 steady perf lane): one new job,
+	// x6-steady-perf: ubuntu-latest, timeout-minutes 60, no env, no secret.
+	// Steps: checkout, setup-bazel (no secrets: the local mode), the LLVM
+	// archive cache, setup-go (`cache: false`), one step that links
+	// /usr/local/go and installs tmux, lsof and openssh-client, one
+	// `bazel test --config=ci --config=integration --strategy=TestRunner=local
+	// --local_test_jobs=1 --nocache_test_results --runs_per_test=5
+	// --test_env=GC_LANE_X6_PERF=1` step selecting `^TestX6FanIn$/^steady$` of
+	// //test/conversationlane:conversationlane_test, an `if: always()` step that
+	// writes one line per run to GITHUB_STEP_SUMMARY, and an `if: always()`
+	// pinned upload-artifact step. nightly-summary gains the job in its needs
+	// and its fail-closed results. No new trigger, permission or secret.
+	expectedNightlyExecutionHash = "c71a8626521af69f3db10aab0cb729a2b558e062a56982f7be4cf112bd9a4694"
 	// Setup action: reviewed delta (Go module fetch resilience) is setup-go
 	// `cache: false` and one step right after it,
 	// `uses: ./.github/actions/go-mod-download`. Then the claude-version
