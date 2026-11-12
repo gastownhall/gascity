@@ -266,3 +266,109 @@ func TestPinnedRuntimeMarkerHoldsNoCycle(t *testing.T) {
 		t.Fatalf("armRestartRequested = (%q, %q) %v, want the fresh cycle once the marker is gone", it.Kind, it.Reason, ok)
 	}
 }
+
+// TestSimFreshCycleClaimRefusalHoldsOnlyTheCycle (ga-pvjbx3 Q1; E1, F1): the
+// cycle refused over a held claim settles on the cycle's own backoff record
+// with the defer cause and puts it on no record of the row's, so no pass
+// re-proposes the cycle inside the window and nothing is stopped or written;
+// once the claim closes and the record releases, the row is cycled once onto
+// the new bead into a new incarnation, on a live runtime.
+func TestSimFreshCycleClaimRefusalHoldsOnlyTheCycle(t *testing.T) {
+	old := beads.Bead{ID: "gw-old", Title: "done", Type: "task", Status: "closed", Assignee: "gc-1", Metadata: map[string]string{"gc.routed_to": "worker", "closed_at": rowAt(-time.Hour)}}
+	held := beads.Bead{ID: "gw-held", Title: "claimed", Type: "task", Status: "in_progress", Assignee: "gc-1", Metadata: map[string]string{"gc.routed_to": "worker"}}
+	s := freshSim(t, old, held)
+	kills := func() int {
+		s.sp.mu.Lock()
+		defer s.sp.mu.Unlock()
+		return len(s.sp.kills)
+	}
+	count := func() (cycles, deferred int, key rowKey) {
+		for _, r := range s.round {
+			if r.it.Reason == decideFreshCycle {
+				cycles++
+				key = r.it.Key
+				if r.res.Outcome == settledRefused && r.res.Cause == causeFreshCycleDefer {
+					deferred++
+				}
+			}
+		}
+		return cycles, deferred, key
+	}
+	before, deferredBefore, key := count()
+	if before == 0 || deferredBefore != before {
+		t.Fatalf("cycles %d, deferred %d; want every proposed cycle refused over the held claim", before, deferredBefore)
+	}
+	now, records := s.clk.Now(), s.p.backoff.Snapshot()
+	if rec, ok := records[freshCycleBackoffKey(key)]; !ok || !rec.live(now) || rec.Cause != causeFreshCycleDefer {
+		t.Fatalf("the cycle's backoff record is %+v (present %t) at %v; want it live with cause %s", rec, ok, now, causeFreshCycleDefer)
+	}
+	if rec, ok := records[rowBackoffKey(key)]; ok && rec.Cause == causeFreshCycleDefer {
+		t.Fatalf("the row's backoff record %+v carries the cycle's defer; want it held on the cycle's own key alone", rec)
+	}
+	for range 4 { // inside the window: no pass re-proposes the cycle
+		s.settle()
+	}
+	if cycles, deferred, _ := count(); cycles != before || deferred != cycles || kills() != 0 || s.gc1()[session.CurrentBeadIDKey] != "gw-old" {
+		t.Fatalf("cycles %d then %d (deferred %d), kills %d, row %v; want none re-proposed in the window, nothing stopped or written", before, cycles, deferred, kills(), s.gc1())
+	}
+	if err := s.legs[0].backing.Close("gw-held"); err != nil {
+		t.Fatal(err)
+	}
+	for range 40 { // past the window (10s doubling to 5m)
+		s.settle()
+		s.advance(simPatrol)
+		if kills() > 0 {
+			break
+		}
+	}
+	for range 3 {
+		s.settle()
+	}
+	b, err := s.legs[0].backing.Get("gc-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := b.Metadata; kills() != 1 || m[session.CurrentBeadIDKey] != "gw-new" || m["instance_token"] == "tok-1" || !s.livePane(b) {
+		t.Fatalf("kills %d, row %v; want one cycle onto gw-new into a new incarnation once the claim closed", kills(), m)
+	}
+	s.noViolations(t)
+}
+
+// TestSimFreshCycleGoesOnOverAnotherIdentitysPreviousBead (ga-pvjbx3 Q3; F2):
+// a previous bead still open, or in progress, under another assignee is not
+// this session's work: the cycle is never deferred, the first pass that
+// proposes it lands it, and the row ends on the new bead in a new incarnation.
+func TestSimFreshCycleGoesOnOverAnotherIdentitysPreviousBead(t *testing.T) {
+	for _, status := range []string{"open", "in_progress"} {
+		t.Run(status, func(t *testing.T) {
+			old := beads.Bead{ID: "gw-old", Title: status, Type: "task", Status: status, Assignee: "gc-other", Metadata: map[string]string{"gc.routed_to": "worker"}}
+			s := freshSim(t, old)
+			for range 6 {
+				s.settle()
+				s.advance(simPatrol)
+			}
+			var first simResult
+			proposed, deferred := 0, false
+			for _, r := range s.round {
+				if r.it.Reason != decideFreshCycle {
+					continue
+				}
+				if proposed++; proposed == 1 {
+					first = r
+				}
+				deferred = deferred || r.res.Cause == causeFreshCycleDefer
+			}
+			b, err := s.legs[0].backing.Get("gc-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.sp.mu.Lock()
+			kills := len(s.sp.kills)
+			s.sp.mu.Unlock()
+			if m := b.Metadata; proposed == 0 || first.res.Outcome != settledLanded || deferred || kills != 1 || m[session.CurrentBeadIDKey] != "gw-new" || m["instance_token"] == "tok-1" || !s.livePane(b) {
+				t.Fatalf("cycles proposed %d, first settled %+v, deferred %t, kills %d, row %v; want the first cycle landed onto gw-new into a new incarnation", proposed, first.res, deferred, kills, m)
+			}
+			s.noViolations(t)
+		})
+	}
+}

@@ -579,3 +579,70 @@ func declaredRigsConfigWith(cfg *config.City, names ...string) *config.City {
 	c.Rigs = append(c.Rigs, declaredRigsConfig(names...).Rigs...)
 	return &c
 }
+
+// TestFreshCycleClaimTakenAfterThePass (Q1; A8, E2): the view and its reads
+// are built while the session holds nothing, the cycle goes on over them, and
+// a claim then appears in the store, as a bead flipped to in_progress or as one
+// created already in progress, after the tick's read and before the probe. The
+// same view refuses: the scan is a live read made when the probe runs, never
+// one the pass held, on a single-store and a split-store city. When that claim
+// ends the next probe over the same view lets the cycle go on.
+func TestFreshCycleClaimTakenAfterThePass(t *testing.T) {
+	for _, shape := range workShapes {
+		t.Run(shape, func(t *testing.T) {
+			f := newFreshWork(t)
+			if shape == "split" {
+				registerWorkShapeWith(t, f.c.w.CityPath, shape, f.c.store, f.work)
+			}
+			f.wire()
+			open := f.add("open", f.id())
+			v, reads := f.view()
+			probe := func(wantRefused bool, why string) {
+				t.Helper()
+				if got := decideFresh(v, reads); got.refused != wantRefused {
+					t.Fatalf("%s: refused %t (step %+v, probe err %v), want %t", why, got.refused, got.step, got.err, wantRefused)
+				}
+			}
+			probe(false, "the session holds nothing in progress")
+			f.set(open.ID, beads.UpdateOpts{Status: ptr("in_progress")})
+			probe(true, "a bead that became in_progress after the view was built")
+			f.set(open.ID, beads.UpdateOpts{Status: ptr("closed")})
+			probe(false, "the claim ended")
+			f.add("in_progress", f.id())
+			probe(true, "a bead created already in progress after the view was built")
+		})
+	}
+}
+
+// TestFreshCycleDecisionFailsClosedOnEachTerm (Q1, Q2; A1, A6, B2): the
+// decision defers on each of its own terms whatever else the probe filled in:
+// a read that failed or expired, a held claim, an anchor not proven live, and
+// an open previous bead the session owns. A cycle with every read proven safe
+// goes on, and so does one whose open previous bead another identity holds.
+func TestFreshCycleDecisionFailsClosedOnEachTerm(t *testing.T) {
+	row := session.Info{CurrentlyProcessingBeadID: "gw-old"}
+	proven := freshCyclePrev{none: true, anchorLive: true}
+	if freshCycleDefers(row, proven, nil) {
+		t.Fatalf("a cycle with no previous bead, no claim and a live anchor deferred: %+v", proven)
+	}
+	other := beads.Bead{ID: "gw-old", Status: "open", Assignee: "gc-other"}
+	if prev := (freshCyclePrev{found: true, bead: other, anchorLive: true}); freshCycleDefers(row, prev, nil) {
+		t.Fatalf("an open previous bead another identity holds deferred the cycle: %+v", prev)
+	}
+	own := beads.Bead{ID: "gw-old", Status: "open", Assignee: "s-heal"}
+	for _, tc := range []struct {
+		name string
+		prev freshCyclePrev
+		err  error
+	}{
+		{"a read that failed", proven, errors.New("leg unreachable")},
+		{"a read that expired", proven, errProbeExpired},
+		{"a held claim", freshCyclePrev{none: true, anchorLive: true, claimed: true}, nil},
+		{"an anchor not proven live", freshCyclePrev{none: true}, nil},
+		{"an open previous bead the session owns", freshCyclePrev{found: true, bead: own, owned: true, anchorLive: true}, nil},
+	} {
+		if !freshCycleDefers(row, tc.prev, tc.err) {
+			t.Errorf("%s: the cycle goes on over %+v, err %v; want it deferred", tc.name, tc.prev, tc.err)
+		}
+	}
+}
