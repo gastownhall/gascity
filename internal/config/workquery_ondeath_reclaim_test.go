@@ -349,3 +349,53 @@ esac
 		t.Fatalf("ParseRecoveryFailures(%q) = %+v, want the on_boot ga-boot failure", stdout, got)
 	}
 }
+
+// The route backfill is only for a bead that carries no route at all. A bead
+// whose gc.run_target or gc.routed_to is already set is reclaimed and left
+// otherwise alone: no write of any kind. The fake bd here logs `update`, so a
+// backfill that slips past the gate shows up in the log; the fake in
+// TestEffectiveOnDeathPoolAgentKeepsExistingRouteAfterReclaim has no update
+// arm, so it cannot see one.
+func TestEffectiveOnDeathPoolAgentNeverBackfillsABeadThatAlreadyHasARoute(t *testing.T) {
+	fakeBD := func(metadata string) string {
+		return `#!/bin/sh
+set -eu
+case "$1" in
+  list)
+    printf '%s\n' "$*" >> "$BD_LOG"
+    printf '[{"id":"ga-routed","type":"wisp","metadata":` + metadata + `}]'
+    ;;
+  reclaim)
+    printf '%s\n' "$*" >> "$BD_LOG"
+    printf '%s' '{"reclaimed":[{"id":"ga-routed","previous_owner":"x"}],"count":1}'
+    ;;
+  update)
+    printf '%s\n' "$*" >> "$BD_LOG"
+    ;;
+  query)
+    printf '[]'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`
+	}
+	for _, tc := range []struct{ name, metadata string }{
+		{"existing gc.run_target", `{"gc.run_target":"already/targeted"}`},
+		{"existing gc.routed_to", `{"gc.routed_to":"already/routed"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, log := runOnDeathScript(t, poolInstanceAgent().EffectiveOnDeath(), fakeBD(tc.metadata))
+			if !strings.Contains(log, "reclaim --id ga-routed --json") {
+				t.Fatalf("bd log = %q, want reclaim of ga-routed", log)
+			}
+			if strings.Contains(log, "update ") {
+				t.Fatalf("bd log = %q, a bead that already has a route is reclaimed without any write", log)
+			}
+			if strings.Contains(stdout, RecoveryHookMarker) {
+				t.Fatalf("stdout = %q, a clean release prints no recovery diagnostic", stdout)
+			}
+		})
+	}
+}
