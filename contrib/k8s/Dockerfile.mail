@@ -14,52 +14,42 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     TMPDIR=/tmp
 
-# The util-linux set carries CVE-2026-53615, fixed in 2.41.5-0+deb13u1. All nine
-# names are binary packages of one source, and Trivy reports each separately, so
-# they are upgraded together rather than through util-linux alone.
+# The --only-upgrade list is exactly the packages the digest-pinned base above has
+# pending upgrades for, and .github/scripts/mcp-mail-os-upgrade-drift.sh (run weekly
+# by container-scan.yml) fails when the two differ in either direction. Naming a
+# package the base has no upgrade for does nothing, so a name leaves this list when
+# the base digest catches up to it and returns when a later pending upgrade needs it.
+# When the digest moves, re-run the script and copy what it prints.
 #
-# gzip carries CVE-2026-41992 (fixed in 1.13-1+deb13u1), libpcre2-8-0 carries
-# CVE-2026-86145 and CVE-2026-89161 (10.46-1~deb13u2), and libsqlite3-0 carries
-# CVE-2026-11822 and CVE-2026-11824 (3.46.1-7+deb13u2). Each is the only
-# installed binary package of its source, so naming it alone is the whole fix.
-# These three landed in trixie/main as a point release rather than in
-# trixie-security, so they resolve off the base image's own apt source.
-#
-# apt and libapt-pkg7.0 carry CVE-2026-109518, fixed in 3.0.4; they are the two
-# binary packages of one source, so both are named.
-#
-# zlib1g carries CVE-2026-76844 and CVE-2026-85091, fixed in
-# 1:1.3.dfsg+really1.3.1-1+deb13u1 (trixie-security). It is the only installed
-# binary package of its source, so naming it alone is the whole fix.
-#
-# login.defs and passwd carry CVE-2026-150246 (shadow), fixed in
-# 1:4.17.5-0+deb13u1. They are the installed binary packages of the shadow
-# source, so both are named. login is built from util-linux on trixie, not
-# shadow, and is already listed for the util-linux set above.
+# Pending at python:3.12.16-slim@sha256:962f801b...:
+#   apt, libapt-pkg7.0  3.0.3 -> 3.0.4, CVE-2026-109518. The two binary packages of
+#                       one source, so both are named.
+#   base-files          13.8+deb13u7 -> 13.8+deb13u8, from the trixie point release
+#                       (not a CVE fix).
+#   libc6, libc-bin     2.41-12+deb13u4 -> 2.41-12+deb13u6, from trixie-security.
+#   libssl3t64, openssl, openssl-provider-legacy
+#                       3.5.7-1~deb13u3 -> 3.5.10-1~deb13u1, from trixie-security.
+#   libzstd1            1.5.7+dfsg-1 -> 1.5.7+dfsg-1+deb13u1, from trixie-security.
+#   login.defs, passwd  1:4.17.4-2 -> 1:4.17.5-0+deb13u1, CVE-2026-150246 (shadow).
+#                       login is built from util-linux on trixie, not shadow.
+#   tzdata              2026e-0+deb13u1 -> 2026f-0+deb13u1, from trixie's
+#                       stable-updates (a data release, not a CVE fix).
+#   zlib1g              1.3.1-1+b1 -> 1:1.3.dfsg+really1.3.1-1+deb13u1,
+#                       CVE-2026-76844 and CVE-2026-85091.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends --only-upgrade \
     apt \
-    bsdutils \
-    gzip \
+    base-files \
     libapt-pkg7.0 \
-    libblkid1 \
-    libcap2 \
-    liblastlog2-2 \
-    libmount1 \
-    libpcre2-8-0 \
-    libsmartcols1 \
-    libsqlite3-0 \
+    libc-bin \
+    libc6 \
     libssl3t64 \
-    libsystemd0 \
-    libudev1 \
-    libuuid1 \
-    login \
+    libzstd1 \
     login.defs \
-    mount \
     openssl \
     openssl-provider-legacy \
     passwd \
-    util-linux \
+    tzdata \
     zlib1g \
     && apt-get install -y --no-install-recommends \
     libnghttp2-14 \
