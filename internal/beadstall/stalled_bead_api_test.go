@@ -1,6 +1,7 @@
 package beadstall_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -249,6 +250,111 @@ func TestEpisodeStoreRefusesATrackerForAnotherBead(t *testing.T) {
 			}
 			if after.Status != stored.Status || after.Metadata["stalled_bead_alert_disposition"] != "sent" || after.Metadata["stalled_bead_id"] != "ga-other" {
 				t.Fatalf("the other bead's tracker was mutated: %+v", after)
+			}
+		})
+	}
+}
+
+// faultingStore fails the one operation named by op with err and passes every
+// other call to the store it wraps, as a backend does when its connection
+// drops mid-call.
+type faultingStore struct {
+	beads.Store
+	op  string // "list", "create", "update" or "close"
+	err error
+}
+
+func (s faultingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if s.op == "list" {
+		return nil, s.err
+	}
+	return s.Store.List(q)
+}
+
+func (s faultingStore) Create(b beads.Bead) (beads.Bead, error) {
+	if s.op == "create" {
+		return beads.Bead{}, s.err
+	}
+	return s.Store.Create(b)
+}
+
+func (s faultingStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	if s.op == "update" {
+		return s.err
+	}
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+func (s faultingStore) Close(id string) error {
+	if s.op == "close" {
+		return s.err
+	}
+	return s.Store.Close(id)
+}
+
+// TestEpisodeStorePropagatesStoreErrorsWithContext keeps a failing store from
+// reading as a missing or cleared episode: Load, Save and Clear each return the
+// store's error wrapped, and name the stalled bead and, once there is one, the
+// tracking bead the failed call was working on.
+func TestEpisodeStorePropagatesStoreErrorsWithContext(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.October, 22, 12, 0, 0, 0, time.UTC)
+	episode := beadstall.Episode{BeadID: "ga-target", LastKnownUpdatedAt: now, FirstStaleAt: now, AlertDisposition: beadstall.AlertPending}
+	saveEpisode := func(_ *testing.T, s *beadstall.EpisodeStore) error { return s.Save(episode) }
+	clearEpisode := func(_ *testing.T, s *beadstall.EpisodeStore) error { return s.Clear("ga-target") }
+	for _, tt := range []struct {
+		name   string
+		fail   string
+		seeded bool
+		run    func(*testing.T, *beadstall.EpisodeStore) error
+	}{
+		{name: "load listing", fail: "list", run: func(t *testing.T, s *beadstall.EpisodeStore) error {
+			got, ok, err := s.Load("ga-target")
+			if ok || got.BeadID != "" {
+				t.Errorf("Load beside its error = (%+v, %v), want no episode", got, ok)
+			}
+			return err
+		}},
+		{name: "save listing", fail: "list", run: saveEpisode},
+		{name: "clear listing", fail: "list", run: clearEpisode},
+		{name: "save creating", fail: "create", run: saveEpisode},
+		{name: "save updating", fail: "update", seeded: true, run: saveEpisode},
+		{name: "clear closing", fail: "close", seeded: true, run: clearEpisode},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			raw := beads.NewMemStore()
+			var tracker beads.Bead
+			if tt.seeded {
+				var err error
+				tracker, err = raw.Create(beads.Bead{Title: "seeded episode", Type: beadstall.EpisodeBeadType, Metadata: beads.StringMap{
+					"stalled_bead_id":                    "ga-target",
+					"stalled_bead_last_known_updated_at": now.Format(time.RFC3339Nano),
+					"stalled_bead_first_stale_at":        now.Format(time.RFC3339Nano),
+					"stalled_bead_priority":              "1",
+					"stalled_bead_alert_disposition":     "pending",
+				}})
+				if err != nil {
+					t.Fatalf("create tracker: %v", err)
+				}
+			}
+			cause := errors.New("backend unavailable")
+			err := tt.run(t, beadstall.NewEpisodeStore(beads.WorkStore{Store: faultingStore{Store: raw, op: tt.fail, err: cause}}))
+			if err == nil {
+				t.Fatal("a failing store reported success")
+			}
+			if !errors.Is(err, cause) {
+				t.Errorf("error %q does not wrap the store's failure", err)
+			}
+			parts := []string{"ga-target"}
+			if tt.seeded {
+				parts = append(parts, tracker.ID)
+			}
+			for _, part := range parts {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("error %q omits %q", err, part)
+				}
 			}
 		})
 	}
