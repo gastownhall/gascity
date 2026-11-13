@@ -247,3 +247,53 @@ func TestParseLsofCWDsKeepsPathWithNewline(t *testing.T) {
 		t.Fatalf("CWDs = %q, want the embedded-newline path intact", got.CWDs)
 	}
 }
+
+// symlinkedSpelling returns a second spelling of a fresh directory: the
+// directory itself and a symlink to it.
+func symlinkedSpelling(t *testing.T) (target, alias string) {
+	t.Helper()
+	target = t.TempDir()
+	alias = filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(target, alias); err != nil {
+		t.Fatalf("symlink %s -> %s: %v", alias, target, err)
+	}
+	return target, alias
+}
+
+// TestLiveCWDsFromCanonicalizesSymlinkedCwds: LiveState promises canonicalized
+// (symlink-resolved) directories, which is what lets the session guard compare
+// them with a start's own normalized directory. A cwd link that reaches a
+// directory through a symlink is recorded as the real directory, and the two
+// spellings of it count once.
+func TestLiveCWDsFromCanonicalizesSymlinkedCwds(t *testing.T) {
+	target, alias := symlinkedSpelling(t)
+	root := fakeProc(t, map[string]string{"300": alias, "301": target})
+
+	got := liveCWDsFrom(root, noFallback(t))
+
+	want := pathutil.NormalizePathForCompare(target)
+	if got.PIDCWDs[300] != want || got.PIDCWDs[301] != want {
+		t.Fatalf("PIDCWDs = %v, want 300 and 301 -> the resolved %s", got.PIDCWDs, want)
+	}
+	if !slices.Equal(got.CWDs, []string{want}) {
+		t.Fatalf("CWDs = %v, want the one resolved directory %s", got.CWDs, want)
+	}
+}
+
+// TestParseLsofCWDsCanonicalizesPaths: like the procfs walk, the lsof parse
+// records canonicalized directories, so a cwd lsof reports through an alias
+// (macOS reports /private/var for /var) still matches a start's own
+// normalized directory, and the two spellings count once.
+func TestParseLsofCWDsCanonicalizesPaths(t *testing.T) {
+	target, alias := symlinkedSpelling(t)
+
+	got := ParseLsofCWDs([]byte(lsofRecord(11, alias)+lsofRecord(12, target)), nil)
+
+	want := pathutil.NormalizePathForCompare(target)
+	if got.PIDCWDs[11] != want || got.PIDCWDs[12] != want {
+		t.Fatalf("PIDCWDs = %v, want 11 and 12 -> the resolved %s", got.PIDCWDs, want)
+	}
+	if !slices.Equal(got.CWDs, []string{want}) {
+		t.Fatalf("CWDs = %v, want the one resolved directory %s", got.CWDs, want)
+	}
+}

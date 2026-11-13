@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -633,4 +635,276 @@ func cwdGuardPrecedes(lines []string, before int) bool {
 		}
 	}
 	return false
+}
+
+// startupDeathWithOccupantProvider is a Fake whose first armed Start reports
+// the startup death that sends a resume down the fresh-retry recovery
+// (retryFreshStartAfterStaleKey) and, when occupantName is set, first brings
+// up that session's runtime: another session taking the directory in the
+// window between the resume's own guard check and the relaunch's. starts lists
+// every Start the Manager made, by session name; the occupant is started on
+// the Fake itself, so it is not among them. It records ACP route release as
+// routeRecordingFake does.
+type startupDeathWithOccupantProvider struct {
+	*routeRecordingFake
+	armed        bool
+	occupantName string
+	occupantDir  string
+	starts       []string
+}
+
+func (p *startupDeathWithOccupantProvider) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	p.starts = append(p.starts, name)
+	if p.armed {
+		p.armed = false
+		if p.occupantName != "" {
+			if err := p.Fake.Start(ctx, p.occupantName, runtime.Config{WorkDir: p.occupantDir}); err != nil {
+				return err
+			}
+		}
+		return fmt.Errorf("%w: session %q", runtime.ErrSessionDiedDuringStartup, name)
+	}
+	return p.Fake.Start(ctx, name, cfg)
+}
+
+// TestFreshRetryAfterStaleKeyChecksWorkDirCollision: a resume that dies during
+// startup is relaunched fresh by retryFreshStartAfterStaleKey, the fourth
+// runtime-start path the guard covers. The directory is free when the
+// resume's own guard check passes; when another session's runtime has come up
+// in it by the time the relaunch is about to sweep orphans and start, the
+// relaunch must refuse, name the occupant, leave it running, start no
+// replacement and, for an ACP session, release the route the resume reserved.
+// When the directory stays free the same recovery goes through.
+func TestFreshRetryAfterStaleKeyChecksWorkDirCollision(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		occupied bool
+		acp      bool
+	}{
+		{name: "occupant comes up during the failed start", occupied: true},
+		{name: "occupant comes up during the failed start of an ACP session", occupied: true, acp: true},
+		{name: "directory stays free"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			sp := &startupDeathWithOccupantProvider{routeRecordingFake: &routeRecordingFake{Fake: runtime.NewFake()}}
+			rec := &recordingRecorder{}
+			dir := t.TempDir()
+			mgr := newTestManager(t, store, sp, WithLivenessScanner(fixedLiveness(true)), WithEventRecorder(rec))
+
+			info, err := mgr.CreateSession(context.Background(), CreateOptions{Template: "worker", Title: "resumable", Command: "claude --dangerously", WorkDir: dir, Provider: "claude", Resume: ProviderResume{
+				ResumeFlag:    "--resume",
+				SessionIDFlag: "--session-id",
+			}, ExtraMeta: map[string]string{"session_origin": "ephemeral"}})
+			if err != nil {
+				t.Fatalf("create resumable session: %v", err)
+			}
+			created, err := store.Get(info.ID)
+			if err != nil {
+				t.Fatalf("get session bead: %v", err)
+			}
+			sessionKey := created.Metadata["session_key"]
+			if sessionKey == "" {
+				t.Fatal("expected a session_key after creating with a ResumeFlag")
+			}
+			if err := mgr.Suspend(context.Background(), testActor(mgr, ActorOperator), info.ID, false); err != nil {
+				t.Fatalf("suspend: %v", err)
+			}
+			if tc.acp {
+				if err := store.SetMetadata(info.ID, "transport", "acp"); err != nil {
+					t.Fatalf("marking the session ACP: %v", err)
+				}
+			}
+			occupant := suspendedBead(t, store, "test-city--occupant", dir)
+			if tc.occupied {
+				sp.occupantName, sp.occupantDir = "test-city--occupant", dir
+			}
+			sp.armed = true
+			sp.starts = nil
+			sp.unrouted = nil
+			scans := func() int {
+				n := 0
+				for _, c := range sp.Calls {
+					if c.Method == "FindRuntimesBySessionID" && c.Name == info.ID {
+						n++
+					}
+				}
+				return n
+			}
+			scansBefore := scans()
+
+			_, err = mgr.Send(context.Background(), testActor(mgr, ActorOperator), info.ID, "hello", "claude --dangerously --resume "+sessionKey, runtime.Config{WorkDir: dir})
+
+			if !tc.occupied {
+				if err != nil {
+					t.Fatalf("Send must recover through a fresh relaunch when the directory stays free: %v", err)
+				}
+				if !sp.IsRunning(info.SessionName) {
+					t.Fatal("the fresh relaunch did not start the session")
+				}
+				if len(sp.starts) != 2 {
+					t.Fatalf("Manager starts = %v, want the failed resume then the fresh relaunch", sp.starts)
+				}
+				if got := rec.refusals(); len(got) != 0 {
+					t.Fatalf("recorded %d refusals although nothing occupied the directory: %+v", len(got), got)
+				}
+				return
+			}
+			if !errors.Is(err, ErrWorkDirCollision) {
+				t.Fatalf("Send error = %v, want wrapping ErrWorkDirCollision from the fresh relaunch", err)
+			}
+			if !strings.Contains(err.Error(), occupant.ID) {
+				t.Fatalf("collision error %q does not name the occupant %q", err.Error(), occupant.ID)
+			}
+			if sp.IsRunning(info.SessionName) {
+				t.Fatal("the refused relaunch started a runtime")
+			}
+			if !sp.IsRunning("test-city--occupant") {
+				t.Fatal("the occupant was stopped by a refused relaunch")
+			}
+			if len(sp.starts) != 1 {
+				t.Fatalf("Manager starts = %v, want only the failed resume: the refused relaunch must not start", sp.starts)
+			}
+			if got := scans() - scansBefore; got != 1 {
+				t.Fatalf("orphan scans for the refused session = %d, want 1 (the resume's own): the relaunch's guard must come before its orphan cleanup", got)
+			}
+			if payload, subject := refusedCwdPayload(t, rec); payload.CollidingSessionID != occupant.ID || subject != info.ID {
+				t.Fatalf("refusal event = subject %q payload %+v, want subject %s colliding %s", subject, payload, info.ID, occupant.ID)
+			}
+			wantUnrouted := []string(nil)
+			if tc.acp {
+				wantUnrouted = []string{info.SessionName}
+			}
+			if !slices.Equal(sp.unrouted, wantUnrouted) {
+				t.Fatalf("released ACP routes = %v, want %v: a refused relaunch launched nothing, so the route the resume reserved must be given back", sp.unrouted, wantUnrouted)
+			}
+		})
+	}
+}
+
+// TestWorkDirRefusalReleasesACPRoute: an ACP session's start reserves the
+// route to its runtime before the guard runs. A start the guard refuses has
+// launched nothing, so the resume and the runtime-only respawn must give that
+// route back rather than leave it held for a runtime that never comes.
+func TestWorkDirRefusalReleasesACPRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		start func(t *testing.T, mgr *Manager, challenger Info) error
+	}{
+		{name: "resume", start: func(_ *testing.T, mgr *Manager, challenger Info) error {
+			return mgr.Start(context.Background(), testActor(mgr, ActorOperator), challenger.ID, BuildResumeCommand(challenger), runtime.Config{WorkDir: challenger.WorkDir})
+		}},
+		{name: "runtime-only respawn", start: func(t *testing.T, mgr *Manager, challenger Info) error {
+			return startRuntimeOnly(t, mgr, challenger.ID, BuildResumeCommand(challenger), runtime.Config{WorkDir: challenger.WorkDir})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			sp := &routeRecordingFake{Fake: runtime.NewFake()}
+			dir := t.TempDir()
+			mgr := newTestManager(t, store, sp, WithLivenessScanner(fixedLiveness(true)))
+
+			incumbent := createIncumbent(t, mgr, dir)
+			challenger, err := mgr.CreateSession(context.Background(), CreateOptions{BeadOnly: true, Template: "helper", Title: "challenger", Command: "claude", WorkDir: dir, Provider: "claude", Transport: "acp"})
+			if err != nil {
+				t.Fatalf("create bead-only ACP challenger: %v", err)
+			}
+
+			err = tc.start(t, mgr, challenger)
+			if !errors.Is(err, ErrWorkDirCollision) {
+				t.Fatalf("start of the ACP challenger in an occupied dir: error = %v, want wrapping ErrWorkDirCollision", err)
+			}
+			if !strings.Contains(err.Error(), incumbent.ID) {
+				t.Fatalf("collision error %q does not name the incumbent %q", err.Error(), incumbent.ID)
+			}
+			if sp.IsRunning(challenger.SessionName) {
+				t.Fatal("the refused start started a runtime")
+			}
+			if !slices.Equal(sp.unrouted, []string{challenger.SessionName}) {
+				t.Fatalf("released ACP routes = %v, want [%s]: the refused start must give back the route it reserved", sp.unrouted, challenger.SessionName)
+			}
+		})
+	}
+}
+
+// TestWorkDirGuardIgnoresOwnLivePIDWhenSiblingBeadSharesWorkDir: a session
+// being restarted in a directory a never-started sibling bead also records can
+// have a process of its own still live there (the orphan the start's cleanup
+// is about to terminate). That process is the session's, not another's:
+// neither the candidate loop nor the unattributed fallback may count it, or
+// the guard refuses the session's own restart ahead of the cleanup that would
+// clear it.
+func TestWorkDirGuardIgnoresOwnLivePIDWhenSiblingBeadSharesWorkDir(t *testing.T) {
+	store := beads.NewMemStore()
+	sp := runtime.NewFake()
+	rec := &recordingRecorder{}
+	dir := t.TempDir()
+	const ownPID = 6161
+	mgr := newTestManager(t, store, sp, WithEventRecorder(rec),
+		WithLivenessScanner(fixedLivenessWithPIDs(map[int]string{ownPID: pathutil.NormalizePathForCompare(dir)}, dir)))
+
+	if _, err := mgr.CreateSession(context.Background(), CreateOptions{BeadOnly: true, Template: "helper", Title: "sibling", Command: "claude", WorkDir: dir, Provider: "claude"}); err != nil {
+		t.Fatalf("create bead-only sibling: %v", err)
+	}
+	self, err := mgr.CreateSession(context.Background(), CreateOptions{BeadOnly: true, Template: "helper", Title: "respawn-me", Command: "claude", WorkDir: dir, Provider: "claude"})
+	if err != nil {
+		t.Fatalf("create bead-only session: %v", err)
+	}
+	selfBead, err := store.Get(self.ID)
+	if err != nil {
+		t.Fatalf("get session bead: %v", err)
+	}
+	sp.OrphanedRuntimes = map[string]runtime.LiveRuntime{self.ID: {SessionID: self.ID, PID: ownPID}}
+
+	if err := mgr.checkNoCWDCollision(context.Background(), self.ID, selfBead, dir); err != nil {
+		t.Fatalf("the guard refused the session's own restart because of its own live process: %v", err)
+	}
+	if got := rec.refusals(); len(got) != 0 {
+		t.Fatalf("recorded %d refusals for the session's own process: %+v", len(got), got)
+	}
+}
+
+// TestCreateSessionRefusesSpellingVariantsOfDirLiveByPID: a session another
+// Manager started is found live at a directory only by its PID (this provider
+// does not run it), so the PID cross-reference is what finds it. The scan
+// reports that process's directory in its normalized spelling, so the start's
+// own spelling of the directory (a trailing slash, a "." segment or a
+// symlink) must be normalized before the comparison, or a different spelling
+// of the occupied directory evades the guard.
+func TestCreateSessionRefusesSpellingVariantsOfDirLiveByPID(t *testing.T) {
+	target := t.TempDir()
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("creating the symlinked spelling of %s: %v", target, err)
+	}
+	sep := string(filepath.Separator)
+	const livePID = 4747
+	for _, tc := range []struct {
+		name       string
+		challenger string
+	}{
+		{name: "trailing slash", challenger: target + sep},
+		{name: "dot segment", challenger: filepath.Join(target, ".") + sep + "."},
+		{name: "symlink", challenger: link},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			sp := runtime.NewFake()
+			mgr := newTestManager(t, store, sp, WithLivenessScanner(fixedLivenessWithPIDs(map[int]string{livePID: pathutil.NormalizePathForCompare(target)}, target)))
+
+			known, err := mgr.CreateSession(context.Background(), CreateOptions{BeadOnly: true, Template: "helper", Title: "known", Command: "claude", WorkDir: target, Provider: "claude"})
+			if err != nil {
+				t.Fatalf("create bead-only known session: %v", err)
+			}
+			sp.OrphanedRuntimes = map[string]runtime.LiveRuntime{known.ID: {SessionID: known.ID, PID: livePID}}
+
+			_, err = mgr.CreateSession(context.Background(), CreateOptions{Template: "helper", Title: "challenger", Command: "claude", WorkDir: tc.challenger, Provider: "claude"})
+			if !errors.Is(err, ErrWorkDirCollision) {
+				t.Fatalf("CreateSession in %q while pid %d is live at %q: error = %v, want wrapping ErrWorkDirCollision", tc.challenger, livePID, target, err)
+			}
+			if !strings.Contains(err.Error(), known.ID) {
+				t.Fatalf("collision error %q does not name the PID-attributed session %q", err.Error(), known.ID)
+			}
+		})
+	}
 }
