@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -122,6 +123,65 @@ func TestProductMetricsControlPTYPeer(t *testing.T) {
 		defer func() { _ = terminal.Close() }()
 		assertProductMetricsControlPTYRoundTrip(t, output, terminal)
 	})
+
+	t.Run("peer ioctl answers from the master, not from the slave number", func(t *testing.T) {
+		master, _ := newProductMetricsControlPTYMaster(t)
+		if !productMetricsControlPTYPeerIoctlWorks(t, master) {
+			t.Skip("kernel has no TIOCGPTPEER, so the slave path is the only way to the slave")
+		}
+		_, otherNumber := newProductMetricsControlPTYMaster(t)
+		// otherNumber names the slave of a different pty. A helper that opened
+		// /dev/pts/<number> would hand back that slave, whose output never
+		// reaches master; one that asks master for its peer hands back its own.
+		terminal, err := openProductMetricsControlPTYPeer(master, otherNumber)
+		if err != nil {
+			t.Fatalf("open peer: %v", err)
+		}
+		defer func() { _ = terminal.Close() }()
+		assertProductMetricsControlPTYRoundTrip(t, master, terminal)
+	})
+
+	t.Run("falls back to the slave path when the master cannot answer TIOCGPTPEER", func(t *testing.T) {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("open pipe: %v", err)
+		}
+		defer func() { _ = reader.Close() }()
+		defer func() { _ = writer.Close() }()
+		// A pipe answers TIOCGPTPEER with ENOTTY, as a kernel without the
+		// ioctl does. No pty has this number, so the path open that follows
+		// ends in ENOENT, not in the ioctl's ENOTTY.
+		terminal, err := openProductMetricsControlPTYPeer(reader, ^uint32(0))
+		if err == nil {
+			_ = terminal.Close()
+			t.Fatal("open peer succeeded, want the slave path open to fail")
+		}
+		if !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("open peer error = %v, want the slave path open to fail with ENOENT", err)
+		}
+	})
+
+	t.Run("reports any other TIOCGPTPEER failure instead of opening the path", func(t *testing.T) {
+		_, number := newProductMetricsControlPTYMaster(t)
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("open pipe: %v", err)
+		}
+		_ = reader.Close()
+		_ = writer.Close()
+		// A closed file has no descriptor, so the ioctl fails with EBADF, which
+		// says nothing about the kernel. number is the live pty's slave: where
+		// /dev/pts is openable a helper that fell back would succeed, and where
+		// it is not it would fail with EACCES, neither of them EBADF.
+		terminal, err := openProductMetricsControlPTYPeer(reader, number)
+		if err == nil {
+			_ = terminal.Close()
+			t.Fatal("open peer succeeded, want the TIOCGPTPEER failure")
+		}
+		if !errors.Is(err, syscall.EBADF) {
+			t.Fatalf("open peer error = %v, want EBADF from TIOCGPTPEER", err)
+		}
+	})
 }
 
 // assertProductMetricsControlPTYRoundTrip writes a line to terminal and reads
@@ -152,5 +212,43 @@ func assertProductMetricsControlPTYRoundTrip(t *testing.T, output, terminal *os.
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatalf("timed out reading %q back from output", line)
+	}
+}
+
+// newProductMetricsControlPTYMaster opens a pty master, unlocks its slave and
+// returns the master with the slave's number. The master is closed when the
+// test ends.
+func newProductMetricsControlPTYMaster(t *testing.T) (*os.File, uint32) {
+	t.Helper()
+	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open PTY multiplexer: %v", err)
+	}
+	t.Cleanup(func() { _ = master.Close() })
+	var number uint32
+	if err := productMetricsControlPTYIoctl(master, "TIOCGPTN", syscall.TIOCGPTN, uintptr(unsafe.Pointer(&number))); err != nil {
+		t.Fatal(err)
+	}
+	var locked int
+	if err := productMetricsControlPTYIoctl(master, "TIOCSPTLCK", syscall.TIOCSPTLCK, uintptr(unsafe.Pointer(&locked))); err != nil {
+		t.Fatal(err)
+	}
+	return master, number
+}
+
+// productMetricsControlPTYPeerIoctlWorks reports whether the kernel answers
+// TIOCGPTPEER on master. Any other failure of the ioctl ends the test.
+func productMetricsControlPTYPeerIoctlWorks(t *testing.T, master *os.File) bool {
+	t.Helper()
+	fd, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), unix.TIOCGPTPEER, uintptr(syscall.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC))
+	switch {
+	case errno == 0:
+		_ = syscall.Close(int(fd))
+		return true
+	case productMetricsControlPTYPeerUnsupported(errno):
+		return false
+	default:
+		t.Fatalf("TIOCGPTPEER probe: %v", errno)
+		return false
 	}
 }
