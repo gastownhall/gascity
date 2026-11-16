@@ -143,3 +143,43 @@ func TestUnreachableRoutedWorkOmitsSkipSuffixWhenNothingWasSkipped(t *testing.T)
 		t.Fatalf("message = %q, want no skip suffix when no scope was skipped", result.Message)
 	}
 }
+
+// TestUnreachableRoutedWorkScansTheGraphBindingWispTier pins the tier of the
+// graph-binding read. A molecule's steps can live in the binding's wisp tier,
+// which a default-tier read never returns, so a routed step stranded there
+// stayed invisible to the check even on a city whose graph binding it scans.
+func TestUnreachableRoutedWorkScansTheGraphBindingWispTier(t *testing.T) {
+	cityDir := t.TempDir()
+	binding := sessionSplitRoutes(t, cityDir)
+	step, err := binding.Create(beads.Bead{
+		Title:     "stranded wisp step",
+		Type:      "step",
+		Ephemeral: true,
+		Metadata:  map[string]string{"gc.routed_to": "bd.dog", "gc.kind": "workflow"},
+	})
+	if err != nil {
+		t.Fatalf("seeding the routed wisp step in the graph binding: %v", err)
+	}
+	// The seed has to sit where a default-tier read cannot reach it; otherwise
+	// this test would pass without the check's both-tier read and pin nothing.
+	visible, err := binding.List(beads.ListQuery{AllowScan: true})
+	if err != nil {
+		t.Fatalf("reading the graph binding's default tier: %v", err)
+	}
+	if len(visible) != 0 {
+		t.Fatalf("the default tier holds %d bead(s); the seeded step %s is not in the wisp tier: %#v", len(visible), step.ID, visible)
+	}
+	result := newUnreachableRoutedWorkCheck(&config.City{}, cityDir, func(path string, _ beads.ListQuery) ([]beads.Bead, error) {
+		if path != cityDir {
+			return nil, fmt.Errorf("unexpected store path %q", path)
+		}
+		return nil, nil
+	}).Run(&doctor.CheckContext{})
+	if result.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want warning for a routed step in the graph binding's wisp tier: %#v", result.Status, result)
+	}
+	want := "graph binding bead " + step.ID + " (type step) is routed to \"bd.dog\""
+	if details := strings.Join(result.Details, "\n"); !strings.Contains(details, want) {
+		t.Fatalf("details missing %q:\n%s", want, details)
+	}
+}
