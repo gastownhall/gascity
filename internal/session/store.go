@@ -358,7 +358,25 @@ func (p RowPatch) empty() bool {
 // way nothing is written. A success means the deltas applied, not that the
 // label set equals the read set plus the deltas (a legacy label-only write on
 // native Dolt does not move the revision). It reports whether it wrote.
+//
+// The row is read through the store's own reads, so a caching store may answer
+// from its cache; a no-op decision never reaches the conditional write that
+// would catch a stale cached row. A decision that must hold against the
+// authoritative row, a no-op included, uses updateRowFencedLive.
 func (s *Store) UpdateRowFenced(id string, attempts int, decide func(Info, PersistedResponse) (RowPatch, bool)) (bool, error) {
+	return s.updateRowFenced(id, attempts, s.validatedBead, decide)
+}
+
+// updateRowFencedLive is UpdateRowFenced reading every attempt's row past any
+// cache (freshBead), so decide, its no-op included, and the revision the write
+// is conditioned on come from the authoritative row.
+func (s *Store) updateRowFencedLive(id string, attempts int, decide func(Info, PersistedResponse) (RowPatch, bool)) (bool, error) {
+	return s.updateRowFenced(id, attempts, s.freshBead, decide)
+}
+
+// updateRowFenced is the fenced-update loop shared by UpdateRowFenced and
+// updateRowFencedLive; read supplies each attempt's validated row.
+func (s *Store) updateRowFenced(id string, attempts int, read func(string) (beads.Bead, error), decide func(Info, PersistedResponse) (RowPatch, bool)) (bool, error) {
 	writer, _, err := beads.ResolveConditionalWriter(s.store)
 	if err != nil {
 		return false, fmt.Errorf("updating session %q: %w", id, err)
@@ -367,7 +385,7 @@ func (s *Store) UpdateRowFenced(id string, attempts int, decide func(Info, Persi
 		return false, fmt.Errorf("updating session %q: %w", id, beads.ErrConditionalWriteUnsupported)
 	}
 	for attempt := 0; attempt < attempts; attempt++ {
-		bead, err := s.validatedBead(id)
+		bead, err := read(id)
 		if err != nil {
 			return false, err
 		}
@@ -446,11 +464,13 @@ func validCopilotConversationID(id string) bool {
 // CaptureCopilotTranscript records the Copilot conversation a managed runtime
 // incarnation is running, for usage attribution only. It writes
 // copilot_transcript, never session_key, so launch flags and resume behavior
-// are unchanged. Every predicate is checked on the same fresh row that
-// UpdateRowFenced conditionally updates (a lost CAS rechecks them): an open
-// row, the exact raw session name, the Copilot provider family, a permitted
-// state, a positive generation equal to the row's, and the row's instance
-// token. The same conversation again is a no-op; a different conversation in
+// are unchanged. Every predicate is checked on the same authoritative row that
+// updateRowFencedLive conditionally updates (a lost CAS rechecks them), read
+// past any cache so that a no-op, the same conversation again, is judged
+// against the live incarnation and never a stale cached generation or token:
+// an open row, the exact raw session name, the Copilot provider family, a
+// permitted state, a positive generation equal to the row's, and the row's
+// instance token. The same conversation again is a no-op; a different conversation in
 // the same incarnation is refused; an identity left by an earlier incarnation
 // is replaced. Stale, conflicting, incomplete or unfenceable captures return an
 // error without writing. Errors never carry the token.
@@ -462,7 +482,7 @@ func (s *Store) CaptureCopilotTranscript(id, name, generation, instanceToken, co
 	want := CopilotTranscriptRef{Generation: epoch, ConversationID: conversationID}
 	var rejection error
 	matched := false
-	written, err := s.UpdateRowFenced(id, 5, func(info Info, row PersistedResponse) (RowPatch, bool) {
+	written, err := s.updateRowFencedLive(id, 5, func(info Info, row PersistedResponse) (RowPatch, bool) {
 		matched = false
 		rejection = fmt.Errorf("capturing Copilot transcript for session %q: hook identity is not current", id)
 		if info.Closed || info.SessionNameMetadata != name || ProviderFamilyFromInfo(info, "") != "copilot" || info.Generation != generation || info.InstanceToken != instanceToken {

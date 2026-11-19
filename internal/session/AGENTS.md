@@ -178,7 +178,9 @@ through the session-class front door and records `copilot_transcript`, the
 Copilot `sessionId` scoped to the runtime incarnation, for usage attribution.
 It is not `session_key`: that key drives launch and resume, so writing it for
 Copilot would change how Copilot starts. Keep the exact runtime incarnation
-checks inside `UpdateRowFenced`; never replace them with a marker write or a
-work-directory lookup, and never fall back to the newest transcript of a work
+checks inside the fenced row update (`updateRowFencedLive`, which reads the
+authoritative row past any cache, so a repeat that writes nothing is still
+judged against the live incarnation); never replace them with a marker write or
+a work-directory lookup, and never fall back to the newest transcript of a work
 directory. Read the identity only through `CopilotTranscriptID`, which refuses
 one a different generation captured. See `SESSION-ID-015`.
