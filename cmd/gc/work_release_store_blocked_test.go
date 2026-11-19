@@ -2,6 +2,7 @@ package main
 
 import (
 	"io"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -252,4 +253,52 @@ func TestWorkLadderAndStalledStopKeepStoreBlockedContinuation(t *testing.T) {
 			}
 		}
 	}
+}
+
+// AC-4: a blocked claim takes each enabled path's existing keeps: the killed
+// seat's started-work keep, the unserved-route keep, and the stranded
+// repair's detached hold, which keeps the repair from closing past it.
+func TestStoreBlockedReleaseKeepsProtectedClaims(t *testing.T) {
+	scope, seat := blockedScope()
+	t.Run("killed seat keeps everything beside started work", func(t *testing.T) {
+		store := fencedMemStore(t)
+		blocked := createWork(t, store, "blocked", blockedHolder, routedToWorker())
+		createWork(t, store, "in_progress", blockedHolder, routedToWorker())
+		out, err := ReleaseClaims(seatWorkFor(testWorkLegs("", servingCity("worker"), store, nil), scope), scope, seat, releaseKilledSeat, ReleaseOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Why[blocked.ID] != keptStarted || len(out.Released) != 0 {
+			t.Fatalf("why %v released %d, want the blocked claim kept with the started one", out.Why, len(out.Released))
+		}
+		assertWork(t, store, blocked.ID, "blocked", blockedHolder)
+	})
+	t.Run("unserved route", func(t *testing.T) {
+		store := fencedMemStore(t)
+		blocked := createWork(t, store, "blocked", blockedHolder, map[string]string{beadmeta.RoutedToMetadataKey: "nowhere/lane"})
+		out, err := ReleaseClaims(seatWorkFor(testWorkLegs("", servingCity("worker"), store, nil), scope), scope, seat, releaseRetired, ReleaseOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Why[blocked.ID] != keptUnservedRoute || len(out.Unserved()) != 1 {
+			t.Fatalf("why %v unserved %v, want the blocked claim kept as unserved", out.Why, out.Unserved())
+		}
+		assertWork(t, store, blocked.ID, "blocked", blockedHolder)
+	})
+	t.Run("stranded repair holds a detached claim", func(t *testing.T) {
+		resetDetachedProbeHoldLogForTest()
+		t.Cleanup(resetDetachedProbeHoldLogForTest)
+		store := fencedMemStore(t)
+		meta := routedToWorker()
+		meta[detachedProbeMetadataKey] = "tmux:" + filepath.Join(t.TempDir(), "gone") + ":soak-loop"
+		blocked := createWork(t, store, "blocked", blockedHolder, meta)
+		out, err := ReleaseClaims(seatWorkFor(testWorkLegs("", servingCity("worker"), store, nil), scope), scope, seat, releaseStrandedRepair, ReleaseOpts{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.HeldDetached() != 1 || len(out.Released) != 0 {
+			t.Fatalf("held %d released %d (why %v), want the detached blocked claim held", out.HeldDetached(), len(out.Released), out.Why)
+		}
+		assertWork(t, store, blocked.ID, "blocked", blockedHolder)
+	})
 }
