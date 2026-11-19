@@ -483,3 +483,118 @@ func TestFreshCycleV2CyclesWhatItCannotRead(t *testing.T) {
 		t.Fatalf("fresh cycles %d, kills %d; want the first proposed cycle to stop the session", cycles, simKills(s))
 	}
 }
+
+// freshTurnLeaf is the sim's runtime as a protocol backend: its turns are
+// read, not seen on a pane, and turn names every live session's turn in
+// progress ("" for none).
+type freshTurnLeaf struct {
+	*simProvider
+	turn atomic.Value
+}
+
+// ObserveTurn reads turn for a live session; a missing one errs.
+func (l *freshTurnLeaf) ObserveTurn(_ context.Context, name string) (runtime.TurnState, error) {
+	l.mu.Lock()
+	_, live := l.rts[name]
+	l.mu.Unlock()
+	if !live {
+		return runtime.TurnState{}, runtime.ErrSessionNotFound
+	}
+	id, _ := l.turn.Load().(string)
+	return runtime.TurnState{TurnID: id}, nil
+}
+
+// InterruptTurn interrupts nothing.
+func (l *freshTurnLeaf) InterruptTurn(context.Context, string, string) (runtime.TurnInterrupt, error) {
+	return runtime.TurnInterrupt{}, runtime.ErrInteractionUnsupported
+}
+
+// WaitTurnEnded waits for nothing.
+func (l *freshTurnLeaf) WaitTurnEnded(context.Context, string, string, time.Duration) (runtime.TurnState, error) {
+	return runtime.TurnState{}, runtime.ErrInteractionUnsupported
+}
+
+// t3Profile is f as a protocol backend with no pane, its turns read from
+// f's TurnScripts.
+func t3Profile(f *runtime.Fake) runtime.Provider {
+	return runtime.NewFakeProfile(runtime.ProfileT3Bridge, runtime.FullFake{Fake: f})
+}
+
+// TestFreshCycleTurnBoundaryHold (ga-3795tj AC-6): on a leaf that reports
+// its turn by protocol and has no pane, a turn in progress holds the cycle,
+// a read that cannot tell holds it as unreadable, and no turn in progress
+// lets it run.
+func TestFreshCycleTurnBoundaryHold(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		script []string
+		err    error
+		hold   string
+	}{
+		{"turn in progress", []string{"turn-1"}, nil, freshHoldTurnRunning},
+		{"no turn", []string{""}, nil, ""},
+		{"runtime cannot tell", nil, runtime.ErrRuntimeUnavailable, freshHoldUnreadable},
+		{"session gone", nil, runtime.ErrSessionNotFound, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := runtime.NewFake()
+			if err := f.Start(context.Background(), "s", runtime.Config{}); err != nil {
+				t.Fatal(err)
+			}
+			f.TurnScripts = map[string][]string{"s": tc.script}
+			f.TurnReadErrors = map[string][]error{"s": {tc.err}}
+			r := readFreshCycleBoundary(context.Background(), t3Profile(f), "s")
+			if got := freshCycleHold(r, false); got != tc.hold {
+				t.Fatalf("hold %q, want %q (reading %+v)", got, tc.hold, r)
+			}
+		})
+	}
+}
+
+// TestFreshCycleLegacyDefersWhileProtocolTurnRuns (ga-3795tj AC-6): under the
+// legacy reconciler a protocol-backed session with a turn in progress is not
+// cycled; the first tick that reads no turn in progress cycles it.
+func TestFreshCycleLegacyDefersWhileProtocolTurnRuns(t *testing.T) {
+	env, row, name, _ := freshLegacyEnv(t, false)
+	env.sp.TurnScripts = map[string][]string{name: {"turn-1"}}
+	sp := t3Profile(env.sp)
+	freshLegacyTick(t, env, sp, row, nil)
+	freshLegacyTick(t, env, sp, row, nil)
+	assertNotCycled(t, env, row, name, "the runtime reports a turn in progress")
+	if n := strings.Count(env.stdout.String(), "Deferred fresh-mode cycle for '"+name+"' (wb-A → wb-B): turn-running"); n != 1 {
+		t.Fatalf("deferral lines %d, want 1\nstdout: %s", n, env.stdout.String())
+	}
+	env.sp.TurnScripts[name] = []string{""}
+	freshLegacyTick(t, env, sp, row, nil)
+	assertCycled(t, env, row, "no turn is in progress")
+}
+
+// TestFreshCycleV2DefersWhileProtocolTurnRuns (ga-3795tj AC-6): under the v2
+// reconciler a row whose protocol leaf reports a turn in progress is not
+// stopped: every proposed cycle is refused with the turn-running hold. Once
+// no turn is in progress the first pass past the refusal's backoff cycles
+// it.
+func TestFreshCycleV2DefersWhileProtocolTurnRuns(t *testing.T) {
+	var leaf *freshTurnLeaf
+	s := freshSimWith(t, simOpts{leaf: func(sp *simProvider) runtime.Provider {
+		leaf = &freshTurnLeaf{simProvider: sp}
+		leaf.turn.Store("turn-1")
+		return leaf
+	}}, closedOldBead())
+	for range 10 {
+		s.settle()
+		s.advance(simPatrol)
+	}
+	cycles, busy := freshCycleRounds(s, causeFreshCycleBusy)
+	if kills := simKills(s); cycles == 0 || busy != cycles || kills != 0 {
+		t.Fatalf("fresh cycles %d (busy refusals %d), kills %d; want every proposed cycle held while the turn runs", cycles, busy, kills)
+	}
+	leaf.turn.Store("")
+	for i := time.Duration(0); i < backoffMax+simPatrol && simKills(s) == 0; i += simPatrol {
+		s.settle()
+		s.advance(simPatrol)
+	}
+	if simKills(s) != 1 {
+		t.Fatalf("kills %d; want one cycle once no turn is in progress", simKills(s))
+	}
+}
