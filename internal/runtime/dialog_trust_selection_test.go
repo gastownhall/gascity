@@ -253,6 +253,23 @@ func TestWorkspaceTrustConfirmKeysAnswersBottomMostTrustQuestion(t *testing.T) {
 			want:    []string{"Enter"},
 		},
 		{
+			name: "Copilot dialog in scrollback above live Gemini dialog",
+			content: copilotTrustDialog + "\n$ gemini\n" +
+				"Do you trust the files in this folder?\n  1. Trust folder (city)\n  2. Trust parent folder\n● 3. Don't trust",
+			want: []string{"Up", "Up", "Enter"},
+		},
+		{
+			name: "Gemini dialog in scrollback above live Copilot dialog",
+			content: "Do you trust the files in this folder?\n● 1. Trust folder (city)\n  2. Trust parent folder\n  3. Don't trust" +
+				"\n$ copilot\n" + copilotTrustDialogSelecting(3),
+			want: []string{"Up", "Up", "Enter"},
+		},
+		{
+			name:    "Codex 0.156 dialog in scrollback above live Copilot dialog",
+			content: codex0156TrustDialog + "\n$ copilot\n" + copilotTrustDialogSelecting(2),
+			want:    []string{"Up", "Enter"},
+		},
+		{
 			name:    "Claude dialog in scrollback above live Codex 0.156 dialog",
 			content: realTrustDialogNoExitSelected + "\n$ codex\n" + codex0156TrustDialogQuitSelected,
 			want:    []string{"Up", "Enter"},
