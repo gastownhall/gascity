@@ -134,3 +134,50 @@ func TestReleaseClaimsStoreBlockedPolicies(t *testing.T) {
 		}
 	}
 }
+
+// AC-2: the dead-assignee sweep releases a claim bd records blocked, which the
+// census reads folded to open: its live verification reads the owning store's
+// raw status, its write is guarded on it, and a repeated sweep over the same
+// stale census row writes nothing more.
+func TestOrphanSweepStoreBlockedUsesOwningLeg(t *testing.T) {
+	t.Run("bd folded", func(t *testing.T) {
+		ledger := blockedLedger(nil)
+		store := beads.NewBdStoreWithPrefix(t.TempDir(), ledger.run, "bd")
+		wb, err := store.Get(ledger.row().ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wb.Status != "open" || wb.SourceStatus != "blocked" {
+			t.Fatalf("census row status %q source %q, want bd's blocked folded to open", wb.Status, wb.SourceStatus)
+		}
+		if released := sweepOrphanedPoolRow(store, wb); len(released) != 1 {
+			t.Fatalf("released = %v, want the blocked claim of the dead holder; bd updates %v", released, ledger.updates)
+		}
+		assertBlockedReleaseWrite(t, ledger, nil)
+		if released := sweepOrphanedPoolRow(store, wb); len(released) != 0 {
+			t.Fatalf("repeat sweep released %v, want nothing once ownership is cleared", released)
+		}
+		if len(ledger.updates) != 1 {
+			t.Fatalf("bd updates = %v after the repeat sweep, want no further write", ledger.updates)
+		}
+	})
+	t.Run("verbatim", func(t *testing.T) {
+		store := fencedMemStore(t)
+		wb := createWork(t, store, "blocked", blockedHolder, routedToWorker())
+		if released := sweepOrphanedPoolRow(store, wb); len(released) != 1 {
+			t.Fatalf("released = %v, want the verbatim-blocked claim", released)
+		}
+		got, err := store.Get(wb.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != "blocked" || got.Assignee != "" {
+			t.Fatalf("row = status %q assignee %q, want blocked and unassigned", got.Status, got.Assignee)
+		}
+		if released := sweepOrphanedPoolRow(store, wb); len(released) != 0 {
+			t.Fatalf("repeat sweep released %v, want nothing once ownership is cleared", released)
+		}
+	})
+}
+
+// listRecordingStore records every List query it serves.
