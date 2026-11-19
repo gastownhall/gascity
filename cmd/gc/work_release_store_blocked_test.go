@@ -3,6 +3,7 @@ package main
 import (
 	"io"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -360,5 +361,53 @@ func TestStoreBlockedReleaseFenceLossIsNotReleased(t *testing.T) {
 			t.Fatalf("released %d failed %d (why %v), want the stale snapshot failed", len(out.Released), len(out.Failed), out.Why)
 		}
 		assertWork(t, store, claim.ID, "blocked", blockedHolder)
+	})
+}
+
+// AC-6: open and in_progress claims, and raw statuses other than blocked,
+// keep their established release and reassignment writes.
+func TestReleaseOrdinaryStatusCompatibility(t *testing.T) {
+	scope, seat := blockedScope()
+	cfg := servingCity("worker")
+	t.Run("open claim", func(t *testing.T) {
+		ledger := newBdGuardLedger("open", blockedHolder, nil)
+		store := beads.NewBdStoreWithPrefix(t.TempDir(), ledger.run, "bd")
+		out, err := ReleaseClaims(seatWorkFor(testWorkLegs("", cfg, store, nil), scope), scope, seat, releaseRetired, ReleaseOpts{})
+		if err != nil || len(out.Released) != 1 {
+			t.Fatalf("released %d err %v, want the open claim released", len(out.Released), err)
+		}
+		if len(ledger.updates) != 1 || testFlagValue(ledger.updates[0], "--if-status") != "open" || hasBdFlag(ledger.updates[0], "--status") {
+			t.Fatalf("bd updates = %v, want one write guarded on open with no status", ledger.updates)
+		}
+	})
+	t.Run("in_progress claim reopens", func(t *testing.T) {
+		store := fencedMemStore(t)
+		claim := createWork(t, store, "in_progress", blockedHolder, routedToWorker())
+		out, err := ReleaseClaims(seatWorkFor(testWorkLegs("", cfg, store, nil), scope), scope, seat, releaseRetired, ReleaseOpts{})
+		if err != nil || len(out.Released) != 1 {
+			t.Fatalf("released %d err %v, want the in_progress claim released", len(out.Released), err)
+		}
+		assertWork(t, store, claim.ID, "open", "")
+	})
+	t.Run("store-deferred claim stays", func(t *testing.T) {
+		ledger := newBdGuardLedger("deferred", blockedHolder, nil)
+		store := beads.NewBdStoreWithPrefix(t.TempDir(), ledger.run, "bd")
+		out, err := ReleaseClaims(seatWorkFor(testWorkLegs("", cfg, store, nil), scope), scope, seat, releaseRetired, ReleaseOpts{})
+		if err != nil || len(out.Released)+len(out.Kept)+len(out.Failed) != 0 {
+			t.Fatalf("outcome %+v err %v, want a deferred claim untouched", out, err)
+		}
+		if len(ledger.updates) != 0 {
+			t.Fatalf("bd updates = %v, want none", ledger.updates)
+		}
+	})
+	t.Run("reassignment fences on the snapshot status", func(t *testing.T) {
+		ledger := newBdGuardLedger("open", blockedHolder, nil)
+		store := beads.NewBdStoreWithPrefix(t.TempDir(), ledger.run, "bd")
+		if err := workAssignmentForStore(beads.WorkStore{Store: store}).ReassignWorkBead(ledger.row(), "worker-next"); err != nil {
+			t.Fatal(err)
+		}
+		if len(ledger.updates) != 1 || testFlagValue(ledger.updates[0], "--if-status") != "open" || !strings.Contains(strings.Join(ledger.updates[0], " "), "worker-next") {
+			t.Fatalf("bd updates = %v, want one reassign guarded on open", ledger.updates)
+		}
 	})
 }
