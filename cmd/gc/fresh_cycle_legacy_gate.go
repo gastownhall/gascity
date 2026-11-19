@@ -25,10 +25,11 @@ type freshCycleDeferral struct {
 }
 
 // freshCycleRun is how a fresh cycle that runs is reported: a note on its
-// log line and its trace reason.
+// log line, its trace reason, and the fields its trace adds.
 type freshCycleRun struct {
 	Note   string
 	Reason TraceReasonCode
+	Detail traceRecordPayload
 }
 
 // noteFreshDeferral records a hold of session id's cycle onto anchor at now,
@@ -93,8 +94,13 @@ func clearMissingFreshDeferrals(dt *drainTracker, infoByID map[string]sessionpkg
 // leaf within ctx and the fence bound, and reports whether it holds the
 // cycle from prevBead onto newBead. A hold records the deferral, logs a new
 // one once to stdout and traces every tick; no hold returns how the cycle
-// that runs is reported.
-func legacyFreshCycleHeld(ctx context.Context, dt *drainTracker, sp runtime.Provider, info sessionpkg.Info, tp TemplateParams, name, prevBead, newBead string, now time.Time, stdout io.Writer, trace *sessionReconcilerTraceCycle) (bool, freshCycleRun) {
+// that runs is reported. A cycle held on newBead for longer than bound
+// (freshCycleBound) is forced: it reads nothing and runs.
+func legacyFreshCycleHeld(ctx context.Context, dt *drainTracker, sp runtime.Provider, info sessionpkg.Info, tp TemplateParams, name, prevBead, newBead string, bound time.Duration, now time.Time, stdout io.Writer, trace *sessionReconcilerTraceCycle) (bool, freshCycleRun) {
+	if d, ok := dt.freshDeferral(info.ID); ok && d.anchor == newBead && now.Sub(d.since) > bound {
+		note, detail := freshCycleForced(now.Sub(d.since), bound, d.lastHold)
+		return false, freshCycleRun{Note: note, Reason: TraceReasonFreshCycleForced, Detail: detail}
+	}
 	leaf, _, _ := runtime.ResolveBackend(sp, name)
 	readCtx, cancel := context.WithTimeout(ctx, fenceProbeTimeout)
 	defer cancel()
@@ -108,7 +114,7 @@ func legacyFreshCycleHeld(ctx context.Context, dt *drainTracker, sp runtime.Prov
 	}
 	d, first := dt.noteFreshDeferral(info.ID, newBead, hold, now)
 	if first && stdout != nil {
-		fmt.Fprintf(stdout, "Deferred fresh-mode cycle for '%s' (%s → %s): %s\n", name, prevBead, newBead, hold) //nolint:errcheck
+		fmt.Fprintf(stdout, "Deferred fresh-mode cycle for '%s' (%s → %s): %s; forcing after %s\n", name, prevBead, newBead, hold, bound) //nolint:errcheck
 	}
 	if trace != nil {
 		outcome := TraceOutcomeDeferredActive

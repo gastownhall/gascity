@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
 // A fresh-mode cycle's turn boundary (ga-3795tj): before a live wake_mode=fresh
@@ -247,6 +250,26 @@ func freshCycleHold(r freshBoundaryReading, promptDeclared bool) string {
 		return freshHoldNoIdlePrompt
 	}
 	return ""
+}
+
+// freshCycleBound is how long a fresh cycle of info's session is held
+// before it is forced: its agent's drain_timeout, the time it is given to
+// finish current work before a kill (config.Agent.DrainTimeoutDuration's
+// default when no agent resolves).
+func freshCycleBound(cfg *config.City, info sessionpkg.Info) time.Duration {
+	agent := findAgentByTemplate(cfg, normalizedSessionTemplateInfo(info, cfg))
+	if agent == nil {
+		agent = &config.Agent{}
+	}
+	return agent.DrainTimeoutDuration()
+}
+
+// freshCycleForced is how a fresh cycle forced after held past bound,
+// last held by lastHold, is reported: the note its log line ends with and
+// the fields its fresh_cycle_forced trace adds.
+func freshCycleForced(held, bound time.Duration, lastHold string) (string, traceRecordPayload) {
+	note := fmt.Sprintf(" (forced: held %s, drain_timeout %s, last hold %s)", held, bound, lastHold)
+	return note, traceRecordPayload{"held_for": held.String(), "drain_timeout": bound.String(), "last_hold": lastHold}
 }
 
 // freshPromptDeclared is whether tp's provider declares a ready prompt.

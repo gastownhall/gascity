@@ -202,6 +202,7 @@ const (
 	TraceReasonPendingCreateLiveIncarnation  TraceReasonCode = "pending_create_live_incarnation"
 	TraceReasonAssignedWork                  TraceReasonCode = "assigned_work"
 	TraceReasonFreshCycle                    TraceReasonCode = "fresh_cycle"
+	TraceReasonFreshCycleForced              TraceReasonCode = "fresh_cycle_forced"
 	TraceReasonScaleCheck                    TraceReasonCode = "scale_check"
 	TraceReasonStart                         TraceReasonCode = "start"
 

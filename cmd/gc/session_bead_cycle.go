@@ -299,10 +299,14 @@ func cycleAliveSessionForFreshReassign(
 		if reason == "" {
 			reason = TraceReasonFreshCycle
 		}
-		trace.RecordDecision(TraceSiteReconcilerBeadReassignCycle, reason, TraceOutcomeRestart, tp.TemplateName, name, traceRecordPayload{
+		fields := traceRecordPayload{
 			"previous_bead_id": prevBeadID,
 			"new_bead_id":      newBeadID,
-		})
+		}
+		for k, v := range run.Detail {
+			fields[k] = v
+		}
+		trace.RecordDecision(TraceSiteReconcilerBeadReassignCycle, reason, TraceOutcomeRestart, tp.TemplateName, name, fields)
 	}
 	return true, fold
 }

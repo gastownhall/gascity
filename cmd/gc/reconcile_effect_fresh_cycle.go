@@ -112,7 +112,7 @@ func stopDecideAfterProbe(v txView, prev freshCyclePrev, err error) txStep {
 		if freshCycleDefers(v.Row, prev, err) {
 			return txStep{Refuse: causeFreshCycleDefer}
 		}
-		if hold := freshCycleBoundaryHold(v); hold != "" {
+		if hold := freshCycleBoundaryHold(v); hold != "" && !v.It.ForcedCycle {
 			return txStep{Refuse: causeFreshCycleBusy, Err: &freshCycleHeldError{Hold: hold}}
 		}
 	}

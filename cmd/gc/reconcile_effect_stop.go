@@ -67,7 +67,7 @@ func stopNeeds(w *World, it intent) needs {
 		n.Activity = !n.Content
 		n.IdleShadow = true
 	}
-	n.FreshBoundary = it.Reason == decideFreshCycle
+	n.FreshBoundary = it.Reason == decideFreshCycle && !it.ForcedCycle
 	return n
 }
 
