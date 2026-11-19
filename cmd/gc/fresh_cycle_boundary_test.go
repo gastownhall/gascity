@@ -723,3 +723,53 @@ func TestFreshCycleLegacyBeadGuardDropsDeferral(t *testing.T) {
 		t.Fatalf("fresh-cycle traces %v, want %v", got, want)
 	}
 }
+
+// TestFreshCycleLegacySelfClaimDropsDeferral (ga-3795tj AC-8): under the
+// legacy reconciler a deferred fresh cycle whose session then claims the
+// new bead itself is not cycled, then or past drain_timeout; its current
+// bead moves to the new bead and the deferral record is dropped.
+func TestFreshCycleLegacySelfClaimDropsDeferral(t *testing.T) {
+	env, row, name, sp := freshLegacyEnv(t, true)
+	env.cfg.Agents[0].DrainTimeout = "2m"
+	trace := idleTimeoutBackstopTrace(env.cfg.Agents[0].Name)
+	freshLegacyTick(t, env, sp, row, trace)
+	if _, ok := env.dt.freshDeferral(row.ID); !ok {
+		t.Fatalf("the busy session's cycle was not deferred\nstdout: %s", env.stdout.String())
+	}
+	env.setSessionMetadata(&row, map[string]string{"current_claim_bead_id": "wb-B"})
+	for range 2 {
+		env.clk.Time = env.clk.Time.Add(2 * time.Minute)
+		freshLegacyTick(t, env, sp, row, trace)
+	}
+	assertNotCycled(t, env, row, name, "the session claimed the new bead itself")
+	if got, _ := env.store.Get(row.ID); got.Metadata[session.CurrentBeadIDKey] != "wb-B" {
+		t.Fatalf("current bead %q, want wb-B after the self-claim", got.Metadata[session.CurrentBeadIDKey])
+	}
+	if d, ok := env.dt.freshDeferral(row.ID); ok {
+		t.Fatalf("deferral %+v kept after the self-claim", d)
+	}
+}
+
+// TestFreshCycleV2SelfClaimDropsHold (ga-3795tj AC-8): under the v2
+// reconciler a held fresh cycle whose row then claims the new bead itself
+// is not stopped, then or past drain_timeout; its current bead moves to the
+// new bead and the planner's hold record is dropped.
+func TestFreshCycleV2SelfClaimDropsHold(t *testing.T) {
+	s, _ := freshBoundarySim(t, closedOldBead(), true)
+	for range 3 {
+		s.settle()
+		s.advance(simPatrol)
+	}
+	if n := len(s.p.fresh.held); n != 1 {
+		t.Fatalf("held records %d, want the busy row's cycle held", n)
+	}
+	s.setMeta(s.legs[0], "gc-1", "current_claim_bead_id", "gw-new")
+	for range 40 {
+		s.settle()
+		s.advance(simPatrol)
+	}
+	if b, _ := s.legs[0].backing.Get("gc-1"); simKills(s) != 0 || b.Metadata[session.CurrentBeadIDKey] != "gw-new" || len(s.p.fresh.held) != 0 {
+		t.Fatalf("kills %d, row %v, held %v; want no cycle, the stamp on gw-new and no hold record", simKills(s), b.Metadata, s.p.fresh.held)
+	}
+	s.noViolations(t)
+}

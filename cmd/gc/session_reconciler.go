@@ -5050,7 +5050,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				// (gc hook --claim) before this tick caught up. No cycle and no
 				// separate stamp here — fall through to the
 				// recordCurrentBeadIDOnWake backstop below, which re-stamps
-				// currently_processing_bead_id to match.
+				// currently_processing_bead_id to match. A deferred cycle onto
+				// it is spent.
+				if selfClaimed {
+					dt.dropFreshDeferral(target.info.ID)
+				}
 			}
 			// Stamp currently_processing_bead_id so the next divergence check has
 			// a baseline. Backfills legacy sessions that were already alive before
