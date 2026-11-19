@@ -47,6 +47,7 @@ func (p Profile) String() string {
 type ProfileBackend interface {
 	Provider
 	AttachmentObserverWithError
+	BackgroundWorkObserver
 	BackgroundWorkStopper
 	DeadRuntimeSessionChecker
 	DialogProvider
@@ -101,6 +102,7 @@ func NewFakeProfile(p Profile, b ProfileBackend) Provider {
 		return tmuxProfile{
 			Provider:                      core,
 			AttachmentObserverWithError:   b,
+			BackgroundWorkObserver:        b,
 			BackgroundWorkStopper:         b,
 			DeadRuntimeSessionChecker:     b,
 			DialogProvider:                b,
@@ -244,6 +246,7 @@ type (
 	tmuxProfile struct {
 		Provider
 		AttachmentObserverWithError
+		BackgroundWorkObserver
 		BackgroundWorkStopper
 		DeadRuntimeSessionChecker
 		DialogProvider
@@ -664,6 +667,22 @@ func (f FullFake) SnapshotIdle(name string) (bool, error) {
 	defer f.mu.Unlock()
 	_, running := f.sessions[name]
 	return running && !f.ScreenTurnRunning[name], nil
+}
+
+// BackgroundWorkRunning implements [BackgroundWorkObserver]: a running
+// session reports [Fake.BackgroundWork], a read fails as
+// [Fake.BackgroundWorkErrors] says, and a session that is not running cannot
+// be read.
+func (f FullFake) BackgroundWorkRunning(name string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, running := f.sessions[name]; !running {
+		return false, fmt.Errorf("background work of %q: %w", name, ErrSessionNotFound)
+	}
+	if err := f.BackgroundWorkErrors[name]; err != nil {
+		return false, err
+	}
+	return f.BackgroundWork[name], nil
 }
 
 // TurnRunning implements [TurnRunningProvider]: a running session runs a turn

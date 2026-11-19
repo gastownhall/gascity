@@ -65,6 +65,7 @@ var (
 	_ runtime.InterruptedTurnResetProvider  = (*Provider)(nil)
 	_ runtime.InputClearProvider            = (*Provider)(nil)
 	_ runtime.BackgroundWorkStopper         = (*Provider)(nil)
+	_ runtime.BackgroundWorkObserver        = (*Provider)(nil)
 	_ runtime.ProcessTableScanner           = (*Provider)(nil)
 	_ runtime.ServerLifecycleProvider       = (*Provider)(nil)
 	_ runtime.UnattendedSessionStopper      = (*Provider)(nil)
@@ -795,6 +796,13 @@ func (p *Provider) WaitForInterruptBoundary(ctx context.Context, name string, si
 // [runtime.BackgroundWorkStopper]; see [Tmux.StopBackgroundWork].
 func (p *Provider) StopBackgroundWork(ctx context.Context, name string) error {
 	return p.tm.StopBackgroundWork(ctx, name)
+}
+
+// BackgroundWorkRunning reports whether a Codex or Claude session's pane
+// reports background work running. It implements
+// [runtime.BackgroundWorkObserver]; see [Tmux.BackgroundWorkRunning].
+func (p *Provider) BackgroundWorkRunning(name string) (bool, error) {
+	return p.tm.BackgroundWorkRunning(name)
 }
 
 // ResetInterruptedTurn discards the just-interrupted Gemini user turn without

@@ -22,6 +22,7 @@ const freshBoundaryConfirmGap = 200 * time.Millisecond
 const (
 	freshHoldTurnRunning        = "turn-running"
 	freshHoldPendingInteraction = "pending-interaction"
+	freshHoldBackgroundWork     = "background-work"
 	freshHoldUnreadable         = "unreadable"
 	freshHoldNoIdlePrompt       = "no-idle-prompt"
 )
@@ -44,6 +45,22 @@ type freshPaneLook struct {
 	PendingChoice bool
 }
 
+// freshBackgroundWork is what a boundary read's background-work report
+// (runtime.BackgroundWorkObserver) said.
+type freshBackgroundWork uint8
+
+const (
+	// freshBackgroundNone: no work reported, or the leaf (or its session's
+	// provider) reports none, or the report was not read.
+	freshBackgroundNone freshBackgroundWork = iota
+	// freshBackgroundRunning: the provider reports work running in the
+	// background of its prompt.
+	freshBackgroundRunning
+	// freshBackgroundUnreadable: the report could not be read, was not on
+	// screen, or did not answer within the bound.
+	freshBackgroundUnreadable
+)
+
 // freshBoundaryReading is one boundary read of a session on its routed leaf.
 type freshBoundaryReading struct {
 	Source freshBoundarySource
@@ -52,12 +69,16 @@ type freshBoundaryReading struct {
 	First, Second freshPaneLook
 	// Pending is the leaf's pending interaction, read beside the first look.
 	Pending pendingInteractionAnswer
+	// Background is the leaf's background-work report, read after a First
+	// that read idle.
+	Background freshBackgroundWork
 }
 
 // readFreshCycleBoundary reads name's boundary on leaf, each read bounded
 // within ctx: a pane snapshot and its pending interaction, then, when that
-// look reads idle, a second look after freshBoundaryConfirmGap. A leaf with
-// no pane snapshot is unobservable.
+// look reads idle, the background work its provider reports and a second
+// look after freshBoundaryConfirmGap. A leaf with no pane snapshot is
+// unobservable.
 func readFreshCycleBoundary(ctx context.Context, leaf runtime.Provider, name string) freshBoundaryReading {
 	snap, ok := leaf.(runtime.IdleSnapshotProvider)
 	if !ok {
@@ -69,6 +90,9 @@ func readFreshCycleBoundary(ctx context.Context, leaf runtime.Provider, name str
 	}
 	if r.First.State != contentIdle {
 		return r
+	}
+	if obs, ok := leaf.(runtime.BackgroundWorkObserver); ok {
+		r.Background = boundedBackgroundWork(ctx, obs, name)
 	}
 	t := time.NewTimer(freshBoundaryConfirmGap)
 	defer t.Stop()
@@ -105,6 +129,27 @@ func boundedPaneLook(ctx context.Context, snap runtime.IdleSnapshotProvider, nam
 	return look
 }
 
+// boundedBackgroundWork is obs's background-work report on name within ctx;
+// a report past the bound is unreadable.
+func boundedBackgroundWork(ctx context.Context, obs runtime.BackgroundWorkObserver, name string) freshBackgroundWork {
+	work, ok := boundedProbe(ctx, func() freshBackgroundWork {
+		running, err := obs.BackgroundWorkRunning(name)
+		switch {
+		case errors.Is(err, runtime.ErrInteractionUnsupported):
+			return freshBackgroundNone
+		case err != nil:
+			return freshBackgroundUnreadable
+		case running:
+			return freshBackgroundRunning
+		}
+		return freshBackgroundNone
+	})
+	if !ok {
+		return freshBackgroundUnreadable
+	}
+	return work
+}
+
 // freshCycleHold is the hold r gives a fresh cycle, or "" when it may run.
 // promptDeclared is whether the session's provider declares a ready prompt
 // (ready_prompt_prefix), so a pane showing none is not at its prompt. A
@@ -131,6 +176,9 @@ func freshCycleHold(r freshBoundaryReading, promptDeclared bool) string {
 	if r.Pending == pendingInteractionYes {
 		return freshHoldPendingInteraction
 	}
+	if r.Background == freshBackgroundRunning {
+		return freshHoldBackgroundWork
+	}
 	indeterminate := false
 	for _, l := range looks {
 		switch l.State {
@@ -140,7 +188,7 @@ func freshCycleHold(r freshBoundaryReading, promptDeclared bool) string {
 			indeterminate = true
 		}
 	}
-	if r.Pending == pendingInteractionUnknown {
+	if r.Pending == pendingInteractionUnknown || r.Background == freshBackgroundUnreadable {
 		return freshHoldUnreadable
 	}
 	if indeterminate && promptDeclared {

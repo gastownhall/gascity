@@ -1172,6 +1172,21 @@ type BackgroundWorkStopper interface {
 	StopBackgroundWork(ctx context.Context, name string) error
 }
 
+// BackgroundWorkObserver is an optional extension for runtimes that can tell
+// whether a session's provider reports work it keeps running in the
+// background of an idle prompt: the background shells Claude Code's footer
+// counts, or the background terminals Codex's status area reports. A turn
+// boundary read takes it beside the pane's idle snapshot, since killing the
+// session at that prompt would kill that work too. It only reads: no keys
+// reach the session.
+//
+// BackgroundWorkRunning returns an error wrapping [ErrIdleIndeterminate]
+// when the screen does not show where the provider reports such work, and
+// [ErrInteractionUnsupported] for a session whose provider reports none.
+type BackgroundWorkObserver interface {
+	BackgroundWorkRunning(name string) (bool, error)
+}
+
 // RelaunchProvider is an optional extension for runtimes that can re-launch the
 // agent inside an already-provisioned (warm) box WITHOUT re-provisioning it — the
 // runtime/transport un-weld payoff. The reconciler calls Relaunch on a launch-only

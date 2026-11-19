@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -16,10 +17,23 @@ import (
 )
 
 // freshBoundaryLeaf is the sim's runtime with a pane its tests script: busy
-// shows a turn on every live session's screen.
+// shows a turn on every live session's screen, and background reports work
+// running in the background of every live session's prompt.
 type freshBoundaryLeaf struct {
 	*simProvider
-	busy atomic.Bool
+	busy       atomic.Bool
+	background atomic.Bool
+}
+
+// BackgroundWorkRunning reports background unless the session is missing.
+func (l *freshBoundaryLeaf) BackgroundWorkRunning(name string) (bool, error) {
+	l.mu.Lock()
+	_, live := l.rts[name]
+	l.mu.Unlock()
+	if !live {
+		return false, runtime.ErrSessionNotFound
+	}
+	return l.background.Load(), nil
 }
 
 // SnapshotIdle reads a live session idle unless busy; a missing one errs.
@@ -278,6 +292,97 @@ func TestFreshCycleBoundaryNeedsIdleOnBothLooks(t *testing.T) {
 			}
 			if tc.looks[0] && time.Since(start) < freshBoundaryConfirmGap {
 				t.Fatalf("second look taken %s after the first, want at least %s", time.Since(start), freshBoundaryConfirmGap)
+			}
+		})
+	}
+}
+
+// TestFreshCycleV2DefersWhileBackgroundWorkRuns (ga-3795tj AC-4): under the
+// v2 reconciler a row whose pane reads idle but whose provider reports
+// background work running (a Claude footer's shells, a Codex background
+// terminal) is not stopped: the proposed cycle is refused with the
+// background-work hold. Once the work ends the first pass past the
+// refusal's backoff cycles it.
+func TestFreshCycleV2DefersWhileBackgroundWorkRuns(t *testing.T) {
+	var leaf *freshBoundaryLeaf
+	s := freshSimWith(t, simOpts{leaf: func(sp *simProvider) runtime.Provider {
+		leaf = &freshBoundaryLeaf{simProvider: sp}
+		leaf.background.Store(true)
+		return leaf
+	}}, closedOldBead())
+	for range 10 {
+		s.settle()
+		s.advance(simPatrol)
+	}
+	cycles, busy := freshCycleRounds(s, causeFreshCycleBusy)
+	var held *freshCycleHeldError
+	for _, r := range s.round {
+		if r.it.Reason == decideFreshCycle && (!errors.As(r.res.Err, &held) || held.Hold != freshHoldBackgroundWork) {
+			t.Fatalf("fresh cycle settled %+v, want it held for %q", r.res, freshHoldBackgroundWork)
+		}
+	}
+	if kills := simKills(s); cycles == 0 || busy != cycles || kills != 0 {
+		t.Fatalf("fresh cycles %d (busy refusals %d), kills %d; want every proposed cycle held while background work runs", cycles, busy, kills)
+	}
+	leaf.background.Store(false)
+	for i := time.Duration(0); i < backoffMax+simPatrol && simKills(s) == 0; i += simPatrol {
+		s.settle()
+		s.advance(simPatrol)
+	}
+	for range 4 {
+		s.settle()
+		s.advance(simPatrol)
+	}
+	if b, _ := s.legs[0].backing.Get("gc-1"); simKills(s) != 1 || b.Metadata[session.CurrentBeadIDKey] != "gw-new" {
+		t.Fatalf("kills %d, row %v; want one cycle onto gw-new once the background work ended", simKills(s), b.Metadata)
+	}
+}
+
+// TestFreshCycleLegacyDefersWhileBackgroundWorkRuns (ga-3795tj AC-4): under
+// the legacy reconciler an idle pane whose provider reports background work
+// running defers the cycle with the background-work hold; once the work
+// ends the next tick cycles it.
+func TestFreshCycleLegacyDefersWhileBackgroundWorkRuns(t *testing.T) {
+	env, row, name, sp := freshLegacyEnv(t, false)
+	env.sp.BackgroundWork = map[string]bool{name: true}
+	trace := idleTimeoutBackstopTrace(env.cfg.Agents[0].Name)
+	freshLegacyTick(t, env, sp, row, trace)
+	assertNotCycled(t, env, row, name, "the provider reports background work running")
+	if !strings.Contains(env.stdout.String(), "Deferred fresh-mode cycle for '"+name+"' (wb-A → wb-B): background-work") {
+		t.Fatalf("no background-work deferral logged\nstdout: %s", env.stdout.String())
+	}
+	env.sp.BackgroundWork[name] = false
+	freshLegacyTick(t, env, sp, row, trace)
+	assertCycled(t, env, row, "the background work ended")
+}
+
+// TestFreshCycleBackgroundWorkHold (ga-3795tj AC-4): the boundary's
+// background read on an idle pane holds the cycle while work runs, holds it
+// as unreadable when the report cannot be found, and does not hold it for
+// a provider that reports no background work or a pane that shows none.
+func TestFreshCycleBackgroundWorkHold(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		work bool
+		err  error
+		hold string
+	}{
+		{"work running", true, nil, freshHoldBackgroundWork},
+		{"no work", false, nil, ""},
+		{"report off screen", false, fmt.Errorf("no Claude footer on screen: %w", runtime.ErrIdleIndeterminate), freshHoldUnreadable},
+		{"read fails", false, errors.New("capture failed"), freshHoldUnreadable},
+		{"provider reports none", false, runtime.ErrInteractionUnsupported, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := runtime.NewFake()
+			if err := f.Start(context.Background(), "s", runtime.Config{}); err != nil {
+				t.Fatal(err)
+			}
+			f.BackgroundWork = map[string]bool{"s": tc.work}
+			f.BackgroundWorkErrors = map[string]error{"s": tc.err}
+			r := readFreshCycleBoundary(context.Background(), runtime.NewFakeProfile(runtime.ProfileTmux, runtime.FullFake{Fake: f}), "s")
+			if got := freshCycleHold(r, true); got != tc.hold {
+				t.Fatalf("hold %q, want %q (reading %+v)", got, tc.hold, r)
 			}
 		})
 	}
