@@ -17,12 +17,14 @@ import (
 )
 
 // freshBoundaryLeaf is the sim's runtime with a pane its tests script: busy
-// shows a turn on every live session's screen, and background reports work
-// running in the background of every live session's prompt.
+// shows a turn on every live session's screen, background reports work
+// running in the background of every live session's prompt, and
+// indeterminate shows neither a turn nor a prompt it recognizes.
 type freshBoundaryLeaf struct {
 	*simProvider
-	busy       atomic.Bool
-	background atomic.Bool
+	busy          atomic.Bool
+	background    atomic.Bool
+	indeterminate atomic.Bool
 }
 
 // HasBackgroundWork reports background unless the session is missing.
@@ -36,13 +38,17 @@ func (l *freshBoundaryLeaf) HasBackgroundWork(name string) (bool, error) {
 	return l.background.Load(), nil
 }
 
-// SnapshotIdle reads a live session idle unless busy; a missing one errs.
+// SnapshotIdle reads a live session idle unless busy or indeterminate; a
+// missing one errs.
 func (l *freshBoundaryLeaf) SnapshotIdle(name string) (bool, error) {
 	l.mu.Lock()
 	_, live := l.rts[name]
 	l.mu.Unlock()
-	if !live {
+	switch {
+	case !live:
 		return false, runtime.ErrSessionNotFound
+	case l.indeterminate.Load():
+		return false, runtime.ErrIdleIndeterminate
 	}
 	return !l.busy.Load(), nil
 }
@@ -385,5 +391,95 @@ func TestFreshCycleBackgroundWorkHold(t *testing.T) {
 				t.Fatalf("hold %q, want %q (reading %+v)", got, tc.hold, r)
 			}
 		})
+	}
+}
+
+// indeterminateLeaf is a runtime whose pane snapshots never classify: no
+// busy indicator and no idle prompt it recognizes.
+type indeterminateLeaf struct{ runtime.Provider }
+
+// SnapshotIdle reads indeterminate.
+func (indeterminateLeaf) SnapshotIdle(string) (bool, error) {
+	return false, runtime.ErrIdleIndeterminate
+}
+
+// TestFreshCycleBoundaryHoldsNothingItCannotRead (ga-3795tj AC-5): a leaf
+// with no pane snapshot and no turn read, one whose provider has no
+// interactions to report, and a pane that never classifies on a provider
+// declaring no ready prompt all give no hold, so the cycle runs; only a
+// declared prompt that is not on screen holds it.
+func TestFreshCycleBoundaryHoldsNothingItCannotRead(t *testing.T) {
+	started := func(t *testing.T) *runtime.Fake {
+		f := runtime.NewFake()
+		if err := f.Start(context.Background(), "s", runtime.Config{}); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	for _, tc := range []struct {
+		name     string
+		leaf     func(*testing.T) runtime.Provider
+		declared bool
+		hold     string
+	}{
+		{"unobservable leaf", func(t *testing.T) runtime.Provider { return started(t) }, true, ""},
+		{"interactions unsupported", func(t *testing.T) runtime.Provider {
+			f := started(t)
+			f.PendingErrors["s"] = runtime.ErrInteractionUnsupported
+			return runtime.NewFakeProfile(runtime.ProfileTmux, runtime.FullFake{Fake: f})
+		}, true, ""},
+		{"indeterminate, no ready prompt declared", func(t *testing.T) runtime.Provider { return indeterminateLeaf{started(t)} }, false, ""},
+		{"indeterminate, ready prompt declared", func(t *testing.T) runtime.Provider { return indeterminateLeaf{started(t)} }, true, freshHoldNoIdlePrompt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := readFreshCycleBoundary(context.Background(), tc.leaf(t), "s")
+			if got := freshCycleHold(r, tc.declared); got != tc.hold {
+				t.Fatalf("hold %q, want %q (reading %+v)", got, tc.hold, r)
+			}
+		})
+	}
+}
+
+// TestFreshCycleLegacyCyclesWhatItCannotRead (ga-3795tj AC-5): under the
+// legacy reconciler an unobservable runtime, and a pane that never
+// classifies on a provider declaring no ready prompt, cycle on the first
+// tick with no deferral.
+func TestFreshCycleLegacyCyclesWhatItCannotRead(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		leaf func(*runtime.Fake) runtime.Provider
+	}{
+		{"unobservable", func(f *runtime.Fake) runtime.Provider { return f }},
+		{"indeterminate without a ready prompt", func(f *runtime.Fake) runtime.Provider { return indeterminateLeaf{f} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, row, _, _ := freshLegacyEnv(t, false)
+			freshLegacyTick(t, env, tc.leaf(env.sp), row, nil)
+			assertCycled(t, env, row, "nothing on the runtime can prove a turn running")
+			if strings.Contains(env.stdout.String(), "Deferred fresh-mode cycle") {
+				t.Fatalf("the cycle was deferred\nstdout: %s", env.stdout.String())
+			}
+		})
+	}
+}
+
+// TestFreshCycleV2CyclesWhatItCannotRead (ga-3795tj AC-5): under the v2
+// reconciler a pane that never classifies on a provider declaring no ready
+// prompt is stopped on the pass that proposes its cycle.
+func TestFreshCycleV2CyclesWhatItCannotRead(t *testing.T) {
+	s := freshSimWith(t, simOpts{leaf: func(sp *simProvider) runtime.Provider {
+		leaf := &freshBoundaryLeaf{simProvider: sp}
+		leaf.indeterminate.Store(true)
+		return leaf
+	}}, closedOldBead())
+	for range 6 {
+		if cycles, _ := freshCycleRounds(s, ""); cycles > 0 {
+			break
+		}
+		s.settle()
+		s.advance(simPatrol)
+	}
+	if cycles, _ := freshCycleRounds(s, ""); cycles != 1 || simKills(s) != 1 {
+		t.Fatalf("fresh cycles %d, kills %d; want the first proposed cycle to stop the session", cycles, simKills(s))
 	}
 }
