@@ -36,6 +36,22 @@ const (
 	freshBoundaryUnobservable freshBoundarySource = iota
 	// freshBoundarySnapshot: pane looks (runtime.IdleSnapshotProvider).
 	freshBoundarySnapshot
+	// freshBoundaryTurn: the turn in progress, read by protocol
+	// (runtime.TurnFenceProvider), on a leaf with no pane snapshot.
+	freshBoundaryTurn
+)
+
+// freshTurnRead is what a protocol turn read said.
+type freshTurnRead uint8
+
+const (
+	// freshTurnNone: no turn in progress, or no session to run one.
+	freshTurnNone freshTurnRead = iota
+	// freshTurnActive: a turn is in progress.
+	freshTurnActive
+	// freshTurnUnreadable: the runtime could not tell, or did not answer
+	// within the bound.
+	freshTurnUnreadable
 )
 
 // freshPaneLook is one pane snapshot: its classification, and whether it
@@ -72,16 +88,21 @@ type freshBoundaryReading struct {
 	// Background is the leaf's background-work report, read after a First
 	// that read idle.
 	Background freshBackgroundWork
+	// Turn is the protocol turn read of a freshBoundaryTurn source.
+	Turn freshTurnRead
 }
 
 // readFreshCycleBoundary reads name's boundary on leaf, each read bounded
 // within ctx: a pane snapshot and its pending interaction, then, when that
 // look reads idle, the background work its provider reports and a second
-// look after freshBoundaryConfirmGap. A leaf with no pane snapshot is
-// unobservable.
+// look after freshBoundaryConfirmGap. A leaf with no pane snapshot is read
+// for its turn by protocol, and one with neither is unobservable.
 func readFreshCycleBoundary(ctx context.Context, leaf runtime.Provider, name string) freshBoundaryReading {
 	snap, ok := leaf.(runtime.IdleSnapshotProvider)
 	if !ok {
+		if tf, ok := leaf.(runtime.TurnFenceProvider); ok {
+			return freshBoundaryReading{Source: freshBoundaryTurn, Turn: boundedTurn(ctx, tf, name)}
+		}
 		return freshBoundaryReading{Source: freshBoundaryUnobservable}
 	}
 	r := freshBoundaryReading{Source: freshBoundarySnapshot, First: boundedPaneLook(ctx, snap, name)}
@@ -129,6 +150,28 @@ func boundedPaneLook(ctx context.Context, snap runtime.IdleSnapshotProvider, nam
 	return look
 }
 
+// boundedTurn is tf's turn read of name within ctx. A runtime whose backend
+// takes no turn reads (runtime.ErrInteractionUnsupported) or that hosts no
+// such session reads no turn; a read past the bound is unreadable.
+func boundedTurn(ctx context.Context, tf runtime.TurnFenceProvider, name string) freshTurnRead {
+	turn, ok := boundedProbeCtx(ctx, func(ctx context.Context) freshTurnRead {
+		st, err := tf.ObserveTurn(ctx, name)
+		switch {
+		case errors.Is(err, runtime.ErrInteractionUnsupported), errors.Is(err, runtime.ErrSessionNotFound):
+			return freshTurnNone
+		case err != nil:
+			return freshTurnUnreadable
+		case st.Active():
+			return freshTurnActive
+		}
+		return freshTurnNone
+	})
+	if !ok {
+		return freshTurnUnreadable
+	}
+	return turn
+}
+
 // boundedBackgroundWork is obs's background-work report on name within ctx;
 // a report past the bound is unreadable.
 func boundedBackgroundWork(ctx context.Context, obs runtime.BackgroundWorkObserver, name string) freshBackgroundWork {
@@ -156,7 +199,16 @@ func boundedBackgroundWork(ctx context.Context, obs runtime.BackgroundWorkObserv
 // reading that cannot prove a boundary holds; a leaf that reports no
 // boundary at all, or a pane with no declared prompt to find, does not.
 func freshCycleHold(r freshBoundaryReading, promptDeclared bool) string {
-	if r.Source == freshBoundaryUnobservable {
+	switch r.Source {
+	case freshBoundaryUnobservable:
+		return ""
+	case freshBoundaryTurn:
+		switch r.Turn {
+		case freshTurnActive:
+			return freshHoldTurnRunning
+		case freshTurnUnreadable:
+			return freshHoldUnreadable
+		}
 		return ""
 	}
 	looks := []freshPaneLook{r.First}
