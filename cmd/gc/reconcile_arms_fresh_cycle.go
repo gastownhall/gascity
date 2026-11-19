@@ -31,24 +31,28 @@ func (r *rowFacts) freshCycle() (intent, bool) {
 	if !r.freshCycleDue() {
 		return intent{}, false
 	}
+	// A cycle held on its new bead past the row's bound (freshCycleBound)
+	// is forced: no turn boundary holds it, so neither the lane's busy read
+	// nor a backoff from a boundary hold delays it.
+	forced := r.freshCycleForcedDue()
 	// A deferred or refused cycle backs off its own key (the #7879 review):
 	// while that record is live the row falls through to its later arms,
 	// and is decided again when it releases.
-	if rec, ok := r.w.Backoff[freshCycleBackoffKey(r.k)]; ok && rec.live(r.w.Now) {
+	if rec, ok := r.w.Backoff[freshCycleBackoffKey(r.k)]; ok && rec.live(r.w.Now) && (!forced || rec.Cause != causeFreshCycleBusy) {
 		r.after(rec.Until.Sub(r.w.Now))
 		return intent{}, false
 	}
 	// While the lane reads a turn on the row's pane the effect's boundary
 	// read would hold the cycle: nothing is proposed, so no refusal backs
 	// it off, and the first pass whose pane reads otherwise decides it.
-	if obs, _ := r.observation(); obs.Content == contentBusy {
+	if obs, _ := r.observation(); obs.Content == contentBusy && !forced {
 		return intent{}, false
 	}
 	if !r.freshOwnAlive() {
 		return intent{}, false
 	}
 	res, _ := r.w.Templates.lookup(info)
-	it := intent{Kind: intentStop, Reason: decideFreshCycle, Basis: rowBasis{Incarnation: r.row.Incarnation, InstanceToken: r.row.InstanceToken}, Finish: freshCycleClearKey}
+	it := intent{Kind: intentStop, Reason: decideFreshCycle, Basis: rowBasis{Incarnation: r.row.Incarnation, InstanceToken: r.row.InstanceToken}, Finish: freshCycleClearKey, ForcedCycle: forced}
 	if restartKeyMints(res.TP, info) {
 		it.Finish = freshCycleMintKey
 	}
@@ -64,20 +68,6 @@ func (r *rowFacts) freshCycleDue() bool {
 	}
 	bead := strings.TrimSpace(e.AssignedWork.BeadID)
 	return bead != "" && strings.TrimSpace(info.CurrentClaimBeadID) != bead && !operatorDormantStop(info, r.w.Now)
-}
-
-// freshCycleContentWants adds to want the session name of each row whose
-// fresh cycle is due, so the lane reads its pane each pass and the arm sees
-// a running turn without proposing the cycle.
-func freshCycleContentWants(w *World, a *allocDecision, want map[string]bool) {
-	for _, row := range w.Census.Canonical() {
-		r := &rowFacts{w: w, k: row.Key, entry: a.Snapshot.Entries[row.Key], row: row}
-		if r.freshCycleDue() {
-			if name := strings.TrimSpace(row.Info.SessionName); name != "" {
-				want[name] = true
-			}
-		}
-	}
 }
 
 // freshCycleMintKey is the fresh cycle's finalize for a provider that takes

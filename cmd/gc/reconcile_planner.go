@@ -160,6 +160,9 @@ type planner struct {
 	// idle is A15's memory (idleState), lost on restart as legacy's
 	// trackers are.
 	idle idleMemory
+	// fresh is the held fresh cycles' memory (freshCycleMemory), lost on
+	// restart as legacy's drain tracker is.
+	fresh freshCycleMemory
 	// idleProbes are the idle begins submitted to prove an agent idle, by
 	// row, which paceIdleProbes holds a patrol apart.
 	idleProbes map[rowKey]idleProbe
@@ -415,6 +418,7 @@ func (p *planner) drainSettlements(now time.Time) {
 	for _, s := range items {
 		if !s.Late {
 			p.backoffSettled(s)
+			p.fresh.settled(s)
 			p.observeSettlement(s)
 			p.softReload.Load().settle(s)
 			if s.Kind == intentRuntimeAlias && (s.Outcome == settledLanded || s.Outcome == settledNoop) {

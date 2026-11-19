@@ -164,6 +164,10 @@ type intent struct {
 	// S7): the rollback stops its own runtime and keeps the row, which A18
 	// relaunches on the same bead.
 	Relaunch bool
+	// ForcedCycle marks a fresh cycle held past its agent's drain_timeout
+	// (freshCycleBound): its stop reads no turn boundary and runs whatever
+	// the session is doing, as an idle-exhausted stop skips its idle proof.
+	ForcedCycle bool
 	// Occupant marks an A10 rollback that rests on another runtime under
 	// the row's name: Occupied (another row's) or S7's StaleSelf. The
 	// effect rolls back only while its fresh read still finds one (F1).

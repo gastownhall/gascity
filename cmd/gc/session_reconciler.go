@@ -4994,11 +4994,13 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					if prev := strings.TrimSpace(info.CurrentlyProcessingBeadID); prev != "" {
 						prevOpen, prevAssignee, prevClosedAt, err := prevAssignedBeadStatus(topo, prev)
 						if err == nil && prevOpen && slices.Contains(sessionAssignmentIdentifiersForConfigInfo(info, cfg), prevAssignee) {
+							dt.dropFreshDeferral(target.info.ID)
 							continue
 						}
 						if err == nil && !prevOpen {
 							if awakeStart, perr := time.Parse(time.RFC3339Nano, info.AwakeStartedAt); perr == nil &&
 								!prevClosedAt.IsZero() && awakeStart.After(prevClosedAt) {
+								dt.dropFreshDeferral(target.info.ID)
 								continue
 							}
 						}
@@ -5029,9 +5031,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					// to the cycle: Q1 just established a complete scan with no
 					// claim, so the cycle costs no in-flight work.
 					if terminal, err := freshAnchorBeadTerminal(topo, decision.AssignedWorkBeadID); err == nil && terminal {
+						dt.dropFreshDeferral(target.info.ID)
 						continue
 					}
-					held, run := legacyFreshCycleHeld(ctx, dt, sp, info, target.tp, name, strings.TrimSpace(info.CurrentlyProcessingBeadID), decision.AssignedWorkBeadID, clk.Now(), stdout, trace)
+					held, run := legacyFreshCycleHeld(ctx, dt, sp, info, target.tp, name, strings.TrimSpace(info.CurrentlyProcessingBeadID), decision.AssignedWorkBeadID, freshCycleBound(cfg, info), clk.Now(), stdout, trace)
 					if held {
 						continue
 					}

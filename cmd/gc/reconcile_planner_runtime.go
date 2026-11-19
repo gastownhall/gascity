@@ -284,7 +284,7 @@ func (rt *plannerRuntime) pass(now time.Time) passResult {
 	if rt.planner.boot.open() {
 		rt.readyOnce.Do(func() { close(rt.ready) })
 	}
-	rt.traceRows(append(slices.Clone(rec.Rows), rec.IdleTraces...))
+	rt.traceRows(slices.Concat(rec.Rows, rec.IdleTraces, rec.FreshCycleTraces))
 	return res
 }
 
@@ -295,9 +295,11 @@ func (rt *plannerRuntime) traceRows(rows []rowTrace) {
 	}
 	t := rt.host.beginTrace("v2-pass")
 	for _, r := range rows {
-		t.RecordDecision(cmp.Or(r.Site, TraceSiteV2SessionDecision), TraceReasonCode(r.Reason), TraceOutcomeCode(r.Outcome), r.Template, r.SessionName, map[string]any{
-			"key": r.Key.Leg + "/" + r.Key.ID,
-		})
+		fields := map[string]any{"key": r.Key.Leg + "/" + r.Key.ID}
+		for k, v := range r.Detail {
+			fields[k] = v
+		}
+		t.RecordDecision(cmp.Or(r.Site, TraceSiteV2SessionDecision), TraceReasonCode(r.Reason), TraceOutcomeCode(r.Outcome), r.Template, r.SessionName, fields)
 	}
 	t.end(TraceCompletionCompleted, traceRecordPayload{"phase": "pass"})
 }

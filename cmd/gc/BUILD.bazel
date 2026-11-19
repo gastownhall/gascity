@@ -596,6 +596,7 @@ go_library(
         "reconcile_enqueue.go",
         "reconcile_fenced_store.go",
         "reconcile_finalize.go",
+        "reconcile_fresh_cycle_memory.go",
         "reconcile_gather.go",
         "reconcile_gather_demand.go",
         "reconcile_identity.go",

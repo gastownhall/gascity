@@ -598,3 +598,128 @@ func TestFreshCycleV2DefersWhileProtocolTurnRuns(t *testing.T) {
 		t.Fatalf("kills %d; want one cycle once no turn is in progress", simKills(s))
 	}
 }
+
+// TestFreshCycleLegacyForcesPastDrainTimeout (ga-3795tj AC-7): under the
+// legacy reconciler a fresh cycle held on one new bead for longer than the
+// agent's drain_timeout is cycled on the next tick though its pane still
+// shows a turn, without the boundary hold, and is logged and traced as
+// forced with the time held and the last hold.
+func TestFreshCycleLegacyForcesPastDrainTimeout(t *testing.T) {
+	env, row, name, sp := freshLegacyEnv(t, true)
+	env.cfg.Agents[0].DrainTimeout = "2m"
+	trace := idleTimeoutBackstopTrace(env.cfg.Agents[0].Name)
+	for _, step := range []time.Duration{time.Minute, time.Minute + time.Second} {
+		freshLegacyTick(t, env, sp, row, trace)
+		env.clk.Time = env.clk.Time.Add(step)
+	}
+	assertNotCycled(t, env, row, name, "the hold is within drain_timeout")
+	if !strings.Contains(env.stdout.String(), "(wb-A → wb-B): turn-running; forcing after 2m0s") {
+		t.Fatalf("deferral line does not name the bound\nstdout: %s", env.stdout.String())
+	}
+	freshLegacyTick(t, env, sp, row, trace)
+	assertCycled(t, env, row, "the hold outlasted drain_timeout")
+	if got, _ := env.store.Get(row.ID); got.Metadata[session.CurrentBeadIDKey] != "wb-B" {
+		t.Fatalf("current bead %q, want wb-B after the forced cycle", got.Metadata[session.CurrentBeadIDKey])
+	}
+	if !strings.Contains(env.stdout.String(), "wb-A → wb-B (forced: held 2m1s, drain_timeout 2m0s, last hold turn-running)") {
+		t.Fatalf("cycle line is not marked forced\nstdout: %s", env.stdout.String())
+	}
+	want := []string{"fresh_cycle:deferred_active", "fresh_cycle:deferred_active", "fresh_cycle_forced:restart"}
+	if got := freshCycleTraces(trace); !slices.Equal(got, want) {
+		t.Fatalf("fresh-cycle traces %v, want %v", got, want)
+	}
+	for _, r := range trace.records {
+		if r.ReasonCode == TraceReasonFreshCycleForced && (r.Fields["held_for"] != "2m1s" || r.Fields["drain_timeout"] != "2m0s" || r.Fields["last_hold"] != freshHoldTurnRunning) {
+			t.Fatalf("forced trace fields %v, want held_for 2m1s, drain_timeout 2m0s, last_hold %s", r.Fields, freshHoldTurnRunning)
+		}
+	}
+}
+
+// TestFreshCycleV2ForcesPastDrainTimeout (ga-3795tj AC-7): under the v2
+// reconciler a fresh cycle held on one new bead for longer than the agent's
+// drain_timeout (5m by default) is stopped though the pane still reads a
+// turn running; its stop reads no boundary, and the planner logs and traces
+// it as forced with the time held and the last hold.
+func TestFreshCycleV2ForcesPastDrainTimeout(t *testing.T) {
+	s, leaf := freshBoundarySim(t, closedOldBead(), true)
+	var log strings.Builder
+	s.p.stderr = &log
+	start := s.clk.Now()
+	var forced []rowTrace
+	for i := 0; simKills(s) == 0 && i < 60; i++ {
+		s.settle()
+		for _, tr := range s.p.out.record.Load().FreshCycleTraces {
+			if tr.Reason == string(TraceReasonFreshCycleForced) {
+				forced = append(forced, tr)
+			}
+		}
+		s.advance(simPatrol)
+	}
+	held := s.clk.Now().Sub(start)
+	if kills := simKills(s); kills != 1 || !leaf.busy.Load() || held < 5*time.Minute {
+		t.Fatalf("kills %d after %s held (pane busy %v), want one forced cycle past the 5m drain_timeout", kills, held, leaf.busy.Load())
+	}
+	if len(forced) != 1 || forced[0].Outcome != string(TraceOutcomeRestart) || forced[0].Site != TraceSiteReconcilerBeadReassignCycle ||
+		forced[0].Detail["last_hold"] != freshHoldTurnRunning || forced[0].Detail["drain_timeout"] != "5m0s" || forced[0].Detail["held_for"] == "" {
+		t.Fatalf("forced traces %+v, want one fresh_cycle_forced restart naming the time held and the last hold", forced)
+	}
+	if !strings.Contains(log.String(), "(gw-old → gw-new) (forced: held "+forced[0].Detail["held_for"].(string)+", drain_timeout 5m0s, last hold turn-running)") {
+		t.Fatalf("forced line missing\nlog: %s", log.String())
+	}
+	for range 4 {
+		s.settle()
+		s.advance(simPatrol)
+	}
+	if b, _ := s.legs[0].backing.Get("gc-1"); simKills(s) != 1 || b.Metadata[session.CurrentBeadIDKey] != "gw-new" {
+		t.Fatalf("kills %d, row %v; want one cycle onto gw-new", simKills(s), b.Metadata)
+	}
+	if n := stopNeeds(&World{}, intent{Kind: intentStop, Reason: decideFreshCycle, ForcedCycle: true}); n.FreshBoundary {
+		t.Fatal("a forced cycle's stop reads its boundary")
+	}
+	s.noViolations(t)
+}
+
+// TestFreshCycleLegacyBeadGuardDropsDeferral (ga-3795tj AC-7): under the
+// legacy reconciler a bead guard that holds a deferred cycle (here the
+// previous bead open and still assigned to the session) drops its deferral
+// record, so once the guard releases, a busy pane opens a new episode
+// instead of forcing the cycle on the clock of the earlier hold.
+func TestFreshCycleLegacyBeadGuardDropsDeferral(t *testing.T) {
+	env, row, name, sp := freshLegacyEnv(t, true)
+	env.cfg.Agents[0].DrainTimeout = "2m"
+	trace := idleTimeoutBackstopTrace(env.cfg.Agents[0].Name)
+	freshLegacyTick(t, env, sp, row, trace)
+	if _, ok := env.dt.freshDeferral(row.ID); !ok {
+		t.Fatal("no deferral recorded for the busy hold")
+	}
+
+	mem, ok := env.store.(*beads.MemStore)
+	if !ok {
+		t.Fatalf("test env store is %T, want *beads.MemStore", env.store)
+	}
+	mem.HonorExplicitIDs = true
+	reproCreate(t, env.store, beads.Bead{ID: "wb-A", Title: "previous", Type: "task", Status: "in_progress", Assignee: "witness"})
+	env.clk.Time = env.clk.Time.Add(time.Minute)
+	freshLegacyTick(t, env, sp, row, trace)
+	if d, ok := env.dt.freshDeferral(row.ID); ok {
+		t.Fatalf("deferral %+v kept while the previous-bead guard holds the cycle", d)
+	}
+
+	other := "someone-else"
+	if err := env.store.Update("wb-A", beads.UpdateOpts{Assignee: &other}); err != nil {
+		t.Fatalf("reassigning wb-A: %v", err)
+	}
+	env.clk.Time = env.clk.Time.Add(time.Minute + time.Second)
+	freshLegacyTick(t, env, sp, row, trace)
+	assertNotCycled(t, env, row, name, "the busy hold after the guard released is a new episode within drain_timeout")
+	if strings.Contains(env.stdout.String(), "forced:") {
+		t.Fatalf("cycle forced on the earlier hold's clock\nstdout: %s", env.stdout.String())
+	}
+	if n := strings.Count(env.stdout.String(), "Deferred fresh-mode cycle for '"+name+"' (wb-A → wb-B): turn-running"); n != 2 {
+		t.Fatalf("deferral lines %d, want 2 (one per episode)\nstdout: %s", n, env.stdout.String())
+	}
+	want := []string{"fresh_cycle:deferred_active", "fresh_cycle:deferred_active"}
+	if got := freshCycleTraces(trace); !slices.Equal(got, want) {
+		t.Fatalf("fresh-cycle traces %v, want %v", got, want)
+	}
+}
