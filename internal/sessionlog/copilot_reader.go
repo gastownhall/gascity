@@ -823,10 +823,12 @@ func parseCopilotUsage(data []byte) ([]TailUsage, error) {
 		}
 		seen[id] = true
 		timestamp, _ := time.Parse(time.RFC3339Nano, record.Timestamp)
-		out = append(out, TailUsage{EntryUUID: id, MessageID: id, Model: model,
+		out = append(out, TailUsage{
+			EntryUUID: id, MessageID: id, Model: model,
 			InputTokens: input - u.CacheRead - u.CacheWrite, OutputTokens: output,
 			CacheReadTokens: u.CacheRead, CacheCreationTokens: u.CacheWrite,
-			ReasoningTokens: u.Reasoning, Timestamp: timestamp})
+			ReasoningTokens: u.Reasoning, Timestamp: timestamp,
+		})
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scanning Copilot usage: %w", err)

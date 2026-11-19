@@ -392,9 +392,12 @@ func TestCaptureCopilotTranscriptLifecycle(t *testing.T) {
 
 func TestCaptureCopilotTranscriptRejectsUnprovenIdentity(t *testing.T) {
 	for _, tc := range []struct{ name, key, value string }{
-		{"name", "session_name", "another-seat"}, {"provider", "provider_kind", "codex"},
-		{"state", "state", "suspended"}, {"closed", "__status", "closed"},
-		{"generation", "generation", "3"}, {"zero-generation", "generation", "0"},
+		{"name", "session_name", "another-seat"},
+		{"provider", "provider_kind", "codex"},
+		{"state", "state", "suspended"},
+		{"closed", "__status", "closed"},
+		{"generation", "generation", "3"},
+		{"zero-generation", "generation", "0"},
 		{"token", "instance_token", "other-token"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
