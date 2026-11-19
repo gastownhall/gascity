@@ -867,7 +867,7 @@ func releasePoolAssignmentWithRecheck(store beads.Store, wb beads.Bead, clearDet
 	if clearDetached {
 		opts.Metadata[detachedProbeMetadataKey] = ""
 	}
-	outcome, err := releaseAssignmentFenced(store, wb, opts)
+	outcome, err := releaseAssignmentFenced(store, wb, opts, beadStatus)
 	switch {
 	case err != nil:
 		log.Printf("releaseOrphanedPoolAssignments: releasing orphaned pool assignment %s: %v", wb.ID, err)
