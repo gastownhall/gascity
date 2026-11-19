@@ -220,6 +220,7 @@ func cycleAliveSessionForFreshReassign(
 	newBeadID string,
 	newWorkflowRoot string,
 	now time.Time,
+	run freshCycleRun,
 	stdout, stderr io.Writer,
 	trace *sessionReconcilerTraceCycle,
 ) (bool, sessionpkg.MetadataPatch) {
@@ -291,10 +292,14 @@ func cycleAliveSessionForFreshReassign(
 		})
 	}
 	if stdout != nil {
-		fmt.Fprintf(stdout, "Cycled fresh-mode session '%s' for bead reassign: %s → %s\n", name, prevBeadID, newBeadID) //nolint:errcheck
+		fmt.Fprintf(stdout, "Cycled fresh-mode session '%s' for bead reassign: %s → %s%s\n", name, prevBeadID, newBeadID, run.Note) //nolint:errcheck
 	}
 	if trace != nil {
-		trace.RecordDecision(TraceSiteReconcilerBeadReassignCycle, TraceReasonFreshCycle, TraceOutcomeRestart, tp.TemplateName, name, traceRecordPayload{
+		reason := run.Reason
+		if reason == "" {
+			reason = TraceReasonFreshCycle
+		}
+		trace.RecordDecision(TraceSiteReconcilerBeadReassignCycle, reason, TraceOutcomeRestart, tp.TemplateName, name, traceRecordPayload{
 			"previous_bead_id": prevBeadID,
 			"new_bead_id":      newBeadID,
 		})
