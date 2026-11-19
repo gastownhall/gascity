@@ -3,6 +3,7 @@ package main
 import (
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -410,4 +411,74 @@ func TestReleaseOrdinaryStatusCompatibility(t *testing.T) {
 			t.Fatalf("bd updates = %v, want one reassign guarded on open", ledger.updates)
 		}
 	})
+}
+
+// A blocked release clears the holder and the session ties and preserves
+// everything the claim waits on: its blocked status, dependency, deferral,
+// labels, notes and routing metadata. A routeless claim takes the seat's
+// fallback route under the ordinary path's rule, so the reopened hold stays
+// reachable.
+func TestReleaseBlockedWorkPreservesSchedulingState(t *testing.T) {
+	c := newStrandCity(t, "blocked", nil)
+	deferred := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	claim, err := c.store.Create(beads.Bead{
+		Title: "parked on a dependency", Type: "task", Status: "open", Assignee: c.seat.ID,
+		Description: "waiting on the rig gate", Labels: []string{"needs-review"}, DeferUntil: &deferred,
+		Metadata: map[string]string{
+			beadmeta.RoutedToMetadataKey: "repo/other", "gc.custom": "keep",
+			beadmeta.StrandedMetadataKey: "true", beadmeta.StrandedSessionMetadataKey: "gc-old", beadmeta.StrandedAssigneeMetadataKey: "gc-old",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := "blocked"
+	if err := c.store.Update(claim.ID, beads.UpdateOpts{Status: &blocked}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.store.DepAdd(claim.ID, c.claim["unserved route"].ID, "related"); err != nil {
+		t.Fatal(err)
+	}
+	routeless := createWork(t, c.store, "blocked", c.seat.ID, nil)
+
+	scope := releaseScopeOfBead(c.seat, c.cfg)
+	if _, err := ReleaseClaims(c.sw(), scope, releaseSeatOfBead(c.seat), releaseRetired, ReleaseOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.store.Get(claim.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Assignee != "" || got.Status != "blocked" {
+		t.Fatalf("blocked claim: status=%q assignee=%q; want the blocked hold kept and the holder cleared", got.Status, got.Assignee)
+	}
+	if got.Description != "waiting on the rig gate" || !slices.Equal(got.Labels, []string{"needs-review"}) {
+		t.Fatalf("description=%q labels=%v; want the claim's own fields kept", got.Description, got.Labels)
+	}
+	if got.DeferUntil == nil || !got.DeferUntil.Equal(deferred) {
+		t.Fatalf("defer_until=%v; want %v kept", got.DeferUntil, deferred)
+	}
+	if got.Metadata[beadmeta.RoutedToMetadataKey] != "repo/other" || got.Metadata["gc.custom"] != "keep" {
+		t.Fatalf("metadata=%v; want the claim's routing and its own keys kept", got.Metadata)
+	}
+	for _, key := range []string{beadmeta.StrandedMetadataKey, beadmeta.StrandedSessionMetadataKey, beadmeta.StrandedAssigneeMetadataKey} {
+		if got.Metadata[key] != "" {
+			t.Fatalf("stranded stamp %q=%q on a released claim, want cleared", key, got.Metadata[key])
+		}
+	}
+	deps, err := c.store.DepList(claim.ID, "down")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deps) != 1 || deps[0].DependsOnID != c.claim["unserved route"].ID {
+		t.Fatalf("deps=%v; want the dependency on %s kept", deps, c.claim["unserved route"].ID)
+	}
+	routed, err := c.store.Get(routeless.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if routed.Assignee != "" || routed.Status != "blocked" || routed.Metadata[beadmeta.RunTargetMetadataKey] != "repo/worker" {
+		t.Fatalf("routeless claim: status=%q assignee=%q run_target=%q; want released blocked into the seat's route repo/worker",
+			routed.Status, routed.Assignee, routed.Metadata[beadmeta.RunTargetMetadataKey])
+	}
 }
