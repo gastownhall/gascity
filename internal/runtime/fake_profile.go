@@ -722,8 +722,10 @@ func (f FullFake) FreshActivity(name string) (time.Time, error) {
 	return f.Activity[name], nil
 }
 
-// HasBackgroundWork implements [BackgroundWorkObserver]: a running session has no
-// background work, and a session that is not running cannot be looked at.
+// HasBackgroundWork implements [BackgroundWorkObserver]: a running session
+// reports [Fake.BackgroundWork] (none by default), a read fails as
+// [Fake.BackgroundWorkErrors] says, and a session that is not running cannot
+// be looked at.
 func (f FullFake) HasBackgroundWork(name string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -731,7 +733,10 @@ func (f FullFake) HasBackgroundWork(name string) (bool, error) {
 	if _, running := f.sessions[name]; !running {
 		return false, fmt.Errorf("background work of %q: %w", name, ErrSessionNotFound)
 	}
-	return false, nil
+	if err := f.BackgroundWorkErrors[name]; err != nil {
+		return false, err
+	}
+	return f.BackgroundWork[name], nil
 }
 
 // RuntimeInventory implements [InventoryProvider]: every running session,
