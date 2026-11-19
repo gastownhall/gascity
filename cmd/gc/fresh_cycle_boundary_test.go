@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -190,5 +191,94 @@ func TestFreshCycleLegacyDefersWhileBusy(t *testing.T) {
 	}
 	if !strings.Contains(env.stdout.String(), "wb-A → wb-B after 1m0s deferred (turn-running)") {
 		t.Fatalf("cycle line does not name the deferral\nstdout: %s", env.stdout.String())
+	}
+}
+
+// TestFreshCycleV2IdleCyclesOnSamePass (ga-3795tj AC-3): under the v2
+// reconciler a due fresh cycle whose routed leaf reads idle on both looks,
+// with nothing pending, is stopped on the pass that proposes it and lands
+// on the new bead.
+func TestFreshCycleV2IdleCyclesOnSamePass(t *testing.T) {
+	s, _ := freshBoundarySim(t, closedOldBead(), false)
+	for range 6 {
+		if cycles, _ := freshCycleRounds(s, ""); cycles > 0 {
+			break
+		}
+		s.settle()
+		s.advance(simPatrol)
+	}
+	cycles, _ := freshCycleRounds(s, "")
+	if kills := simKills(s); cycles != 1 || kills != 1 {
+		t.Fatalf("fresh cycles %d, kills %d; want the first proposed cycle to stop the session", cycles, kills)
+	}
+	for range 4 {
+		s.settle()
+		s.advance(simPatrol)
+	}
+	if b, _ := s.legs[0].backing.Get("gc-1"); simKills(s) != 1 || b.Metadata[session.CurrentBeadIDKey] != "gw-new" || !s.livePane(b) {
+		t.Fatalf("kills %d, row %v; want one cycle onto gw-new", simKills(s), b.Metadata)
+	}
+	s.noViolations(t)
+}
+
+// TestFreshCycleLegacyIdleCyclesOnSameTick (ga-3795tj AC-3): under the
+// legacy reconciler a due fresh cycle whose pane reads idle on both looks
+// cycles on that tick, with no deferral logged or traced.
+func TestFreshCycleLegacyIdleCyclesOnSameTick(t *testing.T) {
+	env, row, _, sp := freshLegacyEnv(t, false)
+	trace := idleTimeoutBackstopTrace(env.cfg.Agents[0].Name)
+	freshLegacyTick(t, env, sp, row, trace)
+	assertCycled(t, env, row, "the pane reads idle on both looks")
+	if strings.Contains(env.stdout.String(), "Deferred fresh-mode cycle") || strings.Contains(env.stdout.String(), "deferred (") {
+		t.Fatalf("an idle cycle logged a deferral\nstdout: %s", env.stdout.String())
+	}
+	if got := freshCycleTraces(trace); !slices.Equal(got, []string{"fresh_cycle:restart"}) {
+		t.Fatalf("fresh-cycle traces %v, want one restart", got)
+	}
+}
+
+// scriptedLooks is a runtime whose pane snapshots read looks in turn, the
+// last repeating.
+type scriptedLooks struct {
+	*runtime.Fake
+	mu    sync.Mutex
+	looks []bool
+}
+
+// SnapshotIdle reads the next scripted look.
+func (l *scriptedLooks) SnapshotIdle(string) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	idle := l.looks[0]
+	if len(l.looks) > 1 {
+		l.looks = l.looks[1:]
+	}
+	return idle, nil
+}
+
+// TestFreshCycleBoundaryNeedsIdleOnBothLooks (ga-3795tj AC-3): a pane is at
+// its boundary only when it reads idle on a first look and again on a
+// second look taken after the confirm gap; a turn seen on either holds.
+func TestFreshCycleBoundaryNeedsIdleOnBothLooks(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		looks []bool
+		hold  string
+	}{
+		{"idle on both", []bool{true, true}, ""},
+		{"busy on the second", []bool{true, false}, freshHoldTurnRunning},
+		{"busy on the first", []bool{false, true}, freshHoldTurnRunning},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			leaf := &scriptedLooks{Fake: runtime.NewFake(), looks: tc.looks}
+			start := time.Now()
+			r := readFreshCycleBoundary(context.Background(), leaf, "s")
+			if got := freshCycleHold(r, true); got != tc.hold {
+				t.Fatalf("hold %q, want %q (reading %+v)", got, tc.hold, r)
+			}
+			if tc.looks[0] && time.Since(start) < freshBoundaryConfirmGap {
+				t.Fatalf("second look taken %s after the first, want at least %s", time.Since(start), freshBoundaryConfirmGap)
+			}
+		})
 	}
 }
