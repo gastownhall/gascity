@@ -433,6 +433,7 @@ go_library(
         "formula_cook_attach_class.go",
         "formula_resolve.go",
         "fresh_cycle_boundary.go",
+        "fresh_cycle_legacy_gate.go",
         "fs_pressure.go",
         "fs_pressure_linux.go",
         "fs_pressure_other.go",

@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -114,5 +117,78 @@ func TestFreshCycleV2BusyBoundaryRefuses(t *testing.T) {
 	}
 	if n := stopNeeds(&World{}, intent{Kind: intentStop, Reason: decideFreshCycle}); !n.FreshBoundary {
 		t.Fatal("the fresh cycle's stop does not read its boundary")
+	}
+}
+
+// freshLegacyWork is the bead the legacy repro session is reassigned to.
+var freshLegacyWork = beads.Bead{ID: "wb-B", Title: "next", Type: "task", Status: "in_progress", Assignee: "witness"}
+
+// freshLegacyEnv is freshCycleReproEnv on wb-A, with its runtime behind a
+// tmux profile whose pane shows a turn while busy is set.
+func freshLegacyEnv(t *testing.T, busy bool) (*restartRequestTestEnv, beads.Bead, string, runtime.Provider) {
+	t.Helper()
+	env, row, name := freshCycleReproEnv(t, map[string]string{session.CurrentBeadIDKey: "wb-A"})
+	env.sp.ScreenTurnRunning = map[string]bool{name: busy}
+	return env, row, name, runtime.NewFakeProfile(runtime.ProfileTmux, runtime.FullFake{Fake: env.sp})
+}
+
+// freshLegacyTick runs one traced legacy tick over the session's stored
+// row on sp, its assigned work freshLegacyWork.
+func freshLegacyTick(t *testing.T, env *restartRequestTestEnv, sp runtime.Provider, row beads.Bead, trace *sessionReconcilerTraceCycle) {
+	t.Helper()
+	cur, err := env.store.Get(row.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgNames := configuredSessionNames(env.cfg, "", env.store)
+	reconcileSessionBeadsTraced(
+		context.Background(), env.city, []beads.Bead{cur}, env.desiredState, cfgNames, env.cfg, sp, env.store,
+		nil, []beads.Bead{freshLegacyWork}, nil, nil, env.dt, map[string]int{"witness": 1}, false, nil, "", nil,
+		env.clk, env.rec, 0, 0, &env.stdout, &env.stderr, trace,
+		withAsyncDrainAckStopTracker(env.stops),
+	)
+}
+
+// freshCycleTraces are trace's fresh-cycle decisions' outcomes.
+func freshCycleTraces(trace *sessionReconcilerTraceCycle) []string {
+	var out []string
+	for _, r := range trace.records {
+		if r.SiteCode == TraceSiteReconcilerBeadReassignCycle {
+			out = append(out, string(r.ReasonCode)+":"+string(r.OutcomeCode))
+		}
+	}
+	return out
+}
+
+// TestFreshCycleLegacyDefersWhileBusy (ga-3795tj AC-2): under the legacy
+// reconciler a busy fresh-mode session whose cycle is due is neither killed
+// nor stamped onto the new bead on any tick it reads busy; the deferral is
+// logged once and traced deferred_active each tick; the first tick its pane
+// reads idle on both looks cycles it, naming the deferral.
+func TestFreshCycleLegacyDefersWhileBusy(t *testing.T) {
+	env, row, name, sp := freshLegacyEnv(t, true)
+	trace := idleTimeoutBackstopTrace(env.cfg.Agents[0].Name)
+	for range 2 {
+		freshLegacyTick(t, env, sp, row, trace)
+		env.clk.Time = env.clk.Time.Add(30 * time.Second)
+	}
+	assertNotCycled(t, env, row, name, "the session's pane shows a turn running")
+	if got, _ := env.store.Get(row.ID); got.Metadata[session.CurrentBeadIDKey] != "wb-A" {
+		t.Fatalf("current bead %q, want wb-A kept while deferred", got.Metadata[session.CurrentBeadIDKey])
+	}
+	if n := strings.Count(env.stdout.String(), "Deferred fresh-mode cycle for '"+name+"' (wb-A → wb-B): turn-running"); n != 1 {
+		t.Fatalf("deferral lines %d, want 1\nstdout: %s", n, env.stdout.String())
+	}
+	if got := freshCycleTraces(trace); !slices.Equal(got, []string{"fresh_cycle:deferred_active", "fresh_cycle:deferred_active"}) {
+		t.Fatalf("fresh-cycle traces %v, want deferred_active on each tick", got)
+	}
+	env.sp.ScreenTurnRunning[name] = false
+	freshLegacyTick(t, env, sp, row, trace)
+	assertCycled(t, env, row, "the pane reads idle on both looks")
+	if got, _ := env.store.Get(row.ID); got.Metadata[session.CurrentBeadIDKey] != "wb-B" {
+		t.Fatalf("current bead %q, want wb-B after the cycle", got.Metadata[session.CurrentBeadIDKey])
+	}
+	if !strings.Contains(env.stdout.String(), "wb-A → wb-B after 1m0s deferred (turn-running)") {
+		t.Fatalf("cycle line does not name the deferral\nstdout: %s", env.stdout.String())
 	}
 }
