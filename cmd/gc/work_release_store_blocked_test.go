@@ -302,3 +302,63 @@ func TestStoreBlockedReleaseKeepsProtectedClaims(t *testing.T) {
 		assertWork(t, store, blocked.ID, "blocked", blockedHolder)
 	})
 }
+
+// AC-5: a blocked release that loses its fence, or meets a store without the
+// guarded operation, overwrites nothing and is reported Kept or Failed, never
+// Released.
+func TestStoreBlockedReleaseFenceLossIsNotReleased(t *testing.T) {
+	scope, seat := blockedScope()
+	cfg := servingCity("worker")
+	t.Run("bd guard lost to a claim", func(t *testing.T) {
+		ledger := blockedLedger(nil)
+		ledger.beforeUpdate = func(b *beads.Bead) { b.Assignee = "worker-live" }
+		store := beads.NewBdStoreWithPrefix(t.TempDir(), ledger.run, "bd")
+		out, _ := ReleaseClaims(seatWorkFor(testWorkLegs("", cfg, store, nil), scope), scope, seat, releaseRetired, ReleaseOpts{})
+		if len(out.Released) != 0 || out.Why[ledger.row().ID] != keptMoved {
+			t.Fatalf("released %d why %v, want the claim kept as moved", len(out.Released), out.Why)
+		}
+		if got := ledger.row(); got.Status != "blocked" || got.Assignee != "worker-live" {
+			t.Fatalf("row = status %q assignee %q, want the new claim untouched", got.Status, got.Assignee)
+		}
+	})
+	t.Run("folded snapshot over a lost bd guard", func(t *testing.T) {
+		ledger := blockedLedger(nil)
+		ledger.beforeUpdate = func(b *beads.Bead) { b.Assignee = "worker-live" }
+		store := beads.NewBdStoreWithPrefix(t.TempDir(), ledger.run, "bd")
+		hit, err := store.Get(ledger.row().ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := releaseListed([]seatWorkHit{{store: store, bead: hit}}, releaseCloseCascade, seat, cfg, ReleaseOpts{})
+		if len(out.Released) != 0 {
+			t.Fatalf("released %d (bd updates %v), want a lost fence never counted as released", len(out.Released), ledger.updates)
+		}
+		if got := ledger.row(); got.Assignee != "worker-live" {
+			t.Fatalf("assignee = %q, want the new claim untouched", got.Assignee)
+		}
+	})
+	t.Run("bd without guards", func(t *testing.T) {
+		ledger := blockedLedger(nil)
+		ledger.noGuards = true
+		store := beads.NewBdStoreWithPrefix(t.TempDir(), ledger.run, "bd")
+		out, _ := ReleaseClaims(seatWorkFor(testWorkLegs("", cfg, store, nil), scope), scope, seat, releaseRetired, ReleaseOpts{})
+		if len(out.Released) != 0 || len(out.Failed) != 1 {
+			t.Fatalf("released %d failed %d, want the claim failed", len(out.Released), len(out.Failed))
+		}
+		if got := ledger.row(); got.Status != "blocked" || got.Assignee != blockedHolder {
+			t.Fatalf("row = status %q assignee %q, want it left as it was", got.Status, got.Assignee)
+		}
+	})
+	t.Run("revision moved since the snapshot", func(t *testing.T) {
+		store := fencedMemStore(t)
+		claim := createWork(t, store, "blocked", blockedHolder, routedToWorker())
+		if err := store.SetMetadata(claim.ID, "gc.note", "written after the snapshot"); err != nil {
+			t.Fatal(err)
+		}
+		out := releaseListed([]seatWorkHit{{store: store, bead: claim}}, releaseRetired, seat, cfg, ReleaseOpts{})
+		if len(out.Released) != 0 || len(out.Failed) != 1 {
+			t.Fatalf("released %d failed %d (why %v), want the stale snapshot failed", len(out.Released), len(out.Failed), out.Why)
+		}
+		assertWork(t, store, claim.ID, "blocked", blockedHolder)
+	})
+}
