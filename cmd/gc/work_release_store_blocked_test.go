@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"testing"
 	"time"
 
@@ -181,3 +182,74 @@ func TestOrphanSweepStoreBlockedUsesOwningLeg(t *testing.T) {
 }
 
 // listRecordingStore records every List query it serves.
+type listRecordingStore struct {
+	*beads.MemStore
+	queries []beads.ListQuery
+}
+
+func (s *listRecordingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.queries = append(s.queries, q)
+	return s.MemStore.List(q)
+}
+
+// statusFreeLists counts the assignee lists with no status filter: the
+// blocked discovery's shape.
+func (s *listRecordingStore) statusFreeLists() int {
+	n := 0
+	for _, q := range s.queries {
+		if q.Assignee != "" && q.Status == "" {
+			n++
+		}
+	}
+	return n
+}
+
+// AC-3: drain-ack keeps a blocked continuation claim and issues no blocked
+// discovery list.
+func TestDrainAckKeepsStoreBlockedContinuation(t *testing.T) {
+	store := &listRecordingStore{MemStore: beads.NewMemStore()}
+	blocked := createWork(t, store.MemStore, "blocked", "worker-1", routedToWorker())
+	started := createWork(t, store.MemStore, "in_progress", "worker-1", routedToWorker())
+
+	releaseUnexecutedClaimsOnDrainAck(testWorkLegs("", servingCity("worker"), store, nil), drainAckSessionBead(), drainAckReleaseBudget, io.Discard)
+
+	if status, assignee := drainAckBeadStatus(t, store, blocked.ID); status != "blocked" || assignee != "worker-1" {
+		t.Fatalf("blocked continuation became status=%q assignee=%q, want it kept", status, assignee)
+	}
+	if status, assignee := drainAckBeadStatus(t, store, started.ID); status != "open" || assignee != "" {
+		t.Fatalf("unstarted in_progress claim status=%q assignee=%q, want it released", status, assignee)
+	}
+	if n := store.statusFreeLists(); n != 0 {
+		t.Fatalf("drain-ack issued %d blocked-discovery list(s): %+v", n, store.queries)
+	}
+}
+
+// AC-3: the work ladder and the stalled stop give back only the claim they
+// release; a blocked claim among their hits, in either representation, stays
+// with the seat.
+func TestWorkLadderAndStalledStopKeepStoreBlockedContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		why  releaseWhy
+	}{
+		{"work ladder", releaseLadder},
+		{"stalled stop", releaseStalled},
+	} {
+		for _, folded := range []bool{false, true} {
+			store := fencedMemStore(t)
+			claim := createWork(t, store, "blocked", "worker-1", routedToWorker())
+			hit := claim
+			if folded {
+				hit.Status, hit.SourceStatus = "open", "blocked"
+			}
+			out := releaseListed([]seatWorkHit{{store: store, bead: hit}}, tc.why, releaseSeat{id: "worker-1"}, servingCity("worker"), ReleaseOpts{})
+			got, err := store.Get(claim.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(out.Released) != 0 || got.Status != "blocked" || got.Assignee != "worker-1" {
+				t.Errorf("%s (folded %v): released %d, status %q assignee %q; want the blocked claim kept", tc.name, folded, len(out.Released), got.Status, got.Assignee)
+			}
+		}
+	}
+}
