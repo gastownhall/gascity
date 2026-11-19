@@ -241,23 +241,33 @@ func startLeaseName(c startCandidate) string {
 // last_woke_at) ranks by reset_committed_at, when its last incarnation stopped,
 // ahead of the slept_at and creation fallbacks. A long-lived named session that
 // cycles on every patrol then cannot outrank pool sessions created since that
-// reset by a stale slept_at or its CreatedAt.
+// reset by a stale slept_at or its CreatedAt. A start that failed in prepare or
+// pre_start clears last_woke_at, so the key is the later of that chain and
+// last_start_failed_at: the failed session ranks no earlier than its failure.
 func wakeFairnessTime(c startCandidate) time.Time {
-	if t, err := time.Parse(time.RFC3339, c.info.LastWokeAt); err == nil {
+	t := wakeFairnessChainTime(c.info)
+	if failed, err := time.Parse(time.RFC3339, c.info.LastStartFailedAt); err == nil && failed.After(t) {
+		return failed
+	}
+	return t
+}
+
+// wakeFairnessChainTime is last_woke_at, else reset_committed_at while a reset
+// is pending (continuation_reset_pending), else slept_at, else the creation
+// time, else zero.
+func wakeFairnessChainTime(info sessionpkg.Info) time.Time {
+	if t, err := time.Parse(time.RFC3339, info.LastWokeAt); err == nil {
 		return t
 	}
-	if strings.TrimSpace(c.info.ContinuationResetPending) == "true" {
-		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(c.info.ResetCommittedAt)); err == nil {
+	if strings.TrimSpace(info.ContinuationResetPending) == "true" {
+		if t, err := time.Parse(time.RFC3339, strings.TrimSpace(info.ResetCommittedAt)); err == nil {
 			return t
 		}
 	}
-	if t, err := time.Parse(time.RFC3339, c.info.SleptAt); err == nil {
+	if t, err := time.Parse(time.RFC3339, info.SleptAt); err == nil {
 		return t
 	}
-	if !c.info.CreatedAt.IsZero() {
-		return c.info.CreatedAt
-	}
-	return time.Time{}
+	return info.CreatedAt
 }
 
 // sortCandidatesByWakeFairness orders demand candidates before standing ones
@@ -3129,6 +3139,18 @@ func clearPendingStartInFlightLease(handle string, sessFront *sessionpkg.Store, 
 	setMeta(sessFront, handle, "last_woke_at", "", stderr) //nolint:errcheck
 }
 
+// endFailedStartInFlightLease is clearPendingStartInFlightLease for a start
+// that failed in prepare or pre_start: the clear and the failure's
+// last_start_failed_at stamp land in one write (sessionpkg.StartFailedPatch),
+// so the wake budget ranks the session no earlier than its failure. Like its
+// sibling it is fire-and-forget.
+func endFailedStartInFlightLease(handle string, sessFront *sessionpkg.Store, now time.Time, stderr io.Writer) {
+	if strings.TrimSpace(handle) == "" || sessFront == nil {
+		return
+	}
+	setMetaBatch(sessFront, handle, sessionpkg.StartFailedPatch(now), stderr) //nolint:errcheck
+}
+
 // stopStaleAsyncStartRuntime stops the runtime a discarded async start may have
 // left behind. It normally requires positive attribution (GC_SESSION_ID or the
 // instance token) so it never stops a box it cannot prove is this attempt's.
@@ -4136,6 +4158,14 @@ func restorePreWakeState(prepared preparedStart, sessFront *sessionpkg.Store, st
 	restorePreWakeStateWithIdentity(prepared, sessFront, stderr, false, false)
 }
 
+// restoreFailedStartPreWakeState is restorePreWakeStateWithIdentity for a
+// start that failed in pre_start: the restore also stamps
+// last_start_failed_at, in its one fenced write, so the wake budget ranks the
+// session no earlier than its failure.
+func restoreFailedStartPreWakeState(prepared preparedStart, sessFront *sessionpkg.Store, now time.Time, stderr io.Writer, restoreIdentity, requireFencedIdentity bool) {
+	restorePreWakeStateWith(prepared, sessFront, sessionpkg.StartFailedAtPatch(now), stderr, restoreIdentity, requireFencedIdentity)
+}
+
 // restorePreWakeStateWithIdentity restores lifecycle fields and, when
 // requested, the complete prior incarnation in one write. A full unmint is
 // required because runtime input fences include generation, token and
@@ -4145,6 +4175,13 @@ func restorePreWakeState(prepared preparedStart, sessFront *sessionpkg.Store, st
 // conditional writer is unavailable, the T1 path restores lifecycle fields
 // and clears the in-flight marker while retaining the attempted identity.
 func restorePreWakeStateWithIdentity(prepared preparedStart, sessFront *sessionpkg.Store, stderr io.Writer, restoreIdentity, requireFencedIdentity bool) {
+	restorePreWakeStateWith(prepared, sessFront, nil, stderr, restoreIdentity, requireFencedIdentity)
+}
+
+// restorePreWakeStateWith is restorePreWakeStateWithIdentity writing extra
+// with the restore, in its one fenced write: a row the restore declines gets
+// no extra either.
+func restorePreWakeStateWith(prepared preparedStart, sessFront *sessionpkg.Store, extra sessionpkg.MetadataPatch, stderr io.Writer, restoreIdentity, requireFencedIdentity bool) {
 	id := strings.TrimSpace(prepared.candidate.info.ID)
 	undo := prepared.preWakeUndo
 	if id == "" || sessFront == nil || undo.written == nil {
@@ -4183,7 +4220,7 @@ func restorePreWakeStateWithIdentity(prepared preparedStart, sessFront *sessionp
 					}
 				}
 			}
-			patch := make(sessionpkg.MetadataPatch, len(undo.restore))
+			patch := make(sessionpkg.MetadataPatch, len(undo.restore)+len(extra))
 			for key, value := range undo.restore {
 				if requireFencedIdentity && !identityWriteAllowed && key == "continuation_epoch" {
 					continue
@@ -4192,6 +4229,7 @@ func restorePreWakeStateWithIdentity(prepared preparedStart, sessFront *sessionp
 					patch[key] = value
 				}
 			}
+			maps.Copy(patch, extra)
 			patch = sessionpkg.UndoDisposition(undo.before, undo.class, persisted.Metadata).Into(id, patch)
 			if identityWriteAllowed {
 				for _, key := range []string{"generation", "instance_token", "continuation_epoch", "continuation_reset_pending", "last_woke_at"} {
@@ -4355,7 +4393,7 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 			// behind holds the retry as start_in_flight until
 			// startup_timeout+7s has passed (ga-vohht8). The startup-health
 			// episode recorded above still bounds a crash loop.
-			clearPendingStartInFlightLease(info.ID, sessFront, stderr)
+			endFailedStartInFlightLease(info.ID, sessFront, clk.Now(), stderr)
 		}
 		logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(result.outcome), result.started, result.finished, result.err, result.phases)
 		return
@@ -4364,16 +4402,21 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	// but retain its newly minted token/generation unless attribution proved the
 	// prior runtime is still alive. A relaunch of an abandoned creating row must
 	// keep its marker so the stale-creating reaper cannot close it before retry.
+	// Each arm stamps last_start_failed_at in its write.
 	undo := result.prepared.preWakeUndo
 	relaunched := sessionpkg.State(strings.TrimSpace(undo.restore["state"])) == sessionpkg.StateCreating
 	switch {
 	case startResultRestoresPreWakeIdentity(result):
-		restorePreWakeStateWithIdentity(result.prepared, sessFront, stderr, true, startResultRequiresFencedIdentityRestore(result))
+		restoreFailedStartPreWakeState(result.prepared, sessFront, clk.Now(), stderr, true, startResultRequiresFencedIdentityRestore(result))
 	case undo.written != nil && !relaunched:
-		restorePreWakeState(result.prepared, sessFront, stderr)
+		restoreFailedStartPreWakeState(result.prepared, sessFront, clk.Now(), stderr, false, false)
 	case undo.written == nil:
-		if err := sessFront.SetMarker(info.ID, "last_woke_at", ""); err != nil {
+		if err := sessFront.ApplyPatch(info.ID, sessionpkg.StartFailedPatch(clk.Now())); err != nil {
 			fmt.Fprintf(stderr, "session reconciler: clearing last_woke_at for %s: %v\n", name, err) //nolint:errcheck
+		}
+	default:
+		if err := sessFront.ApplyPatch(info.ID, sessionpkg.StartFailedAtPatch(clk.Now())); err != nil {
+			fmt.Fprintf(stderr, "session reconciler: stamping %s for %s: %v\n", sessionpkg.LastStartFailedAtKey, name, err) //nolint:errcheck
 		}
 	}
 	// tp.DisplayName() is the exact identity the start counter records, so a
@@ -5979,7 +6022,7 @@ func executePlannedStartsTraced(
 						// The marker may belong to the holder that superseded this
 						// attempt, including when breaker accounting was disabled.
 					} else {
-						clearPendingStartInFlightLease(candidate.info.ID, sessFront, stderr)
+						endFailedStartInFlightLease(candidate.info.ID, sessFront, clk.Now(), stderr)
 					}
 					fmt.Fprintf(stderr, "session reconciler: pre-wake %s: %s\n", candidate.name(), formatLifecycleError(err)) //nolint:errcheck
 					drop("failed", err)
