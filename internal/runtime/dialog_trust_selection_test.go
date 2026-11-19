@@ -309,3 +309,38 @@ func TestWorkspaceTrustConfirmKeysUpwardMovement(t *testing.T) {
 		t.Errorf("workspaceTrustConfirmKeys() = %v, want %v", keys, want)
 	}
 }
+
+// copilotTrustDialogBorderless is copilotTrustDialog without its box: the
+// frame lines dropped and the side borders and padding stripped.
+func copilotTrustDialogBorderless(content string) string {
+	var out []string
+	for _, line := range strings.Split(content, "\n") {
+		if strings.HasPrefix(line, "╭") || strings.HasPrefix(line, "╰") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "│ ")
+		out = append(out, strings.TrimRight(line, "│ "))
+	}
+	return strings.Join(out, "\n")
+}
+
+func TestWorkspaceTrustConfirmKeysCopilotTrustPreSelected(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		content string
+	}{
+		{name: "boxed", content: copilotTrustDialog},
+		{name: "borderless", content: copilotTrustDialogBorderless(copilotTrustDialog)},
+		{name: "heavy border", content: strings.ReplaceAll(copilotTrustDialog, "│", "┃")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			keys, ok := workspaceTrustConfirmKeys(tt.content)
+			if !ok {
+				t.Fatalf("workspaceTrustConfirmKeys() ok = false, want true")
+			}
+			if want := []string{"Enter"}; !reflect.DeepEqual(keys, want) {
+				t.Fatalf("workspaceTrustConfirmKeys() = %v, want %v", keys, want)
+			}
+		})
+	}
+}

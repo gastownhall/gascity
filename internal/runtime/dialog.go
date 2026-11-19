@@ -783,8 +783,8 @@ var errStartupDialogStreamInconclusive = errors.New("startup dialog needs a sele
 // acceptWorkspaceTrustDialog dismisses workspace trust dialogs for supported
 // agents. Claude shows "Quick safety check"; older Codex shows
 // "Do you trust the contents of this directory?"; Codex 0.156 shows
-// "Trust this folder?"; Gemini shows "Do you trust the files in this folder?";
-// pi (>= 0.79) shows "Trust project folder?". The safe option isn't reliably
+// "Trust this folder?"; Gemini and Copilot show "Do you trust the files in
+// this folder?"; pi (>= 0.79) shows "Trust project folder?". The safe option isn't reliably
 // pre-selected — a stale Claude Code build can default the cursor to
 // "No, exit" — so the handler locates the cursor and the trust option in the
 // rendered content and moves the selection before confirming; it never
@@ -942,6 +942,19 @@ var geminiTrustDialogLayout = trustDialogLayout{
 	},
 }
 
+// copilotTrustDialogLayout matches GitHub Copilot CLI's folder-trust dialog,
+// which asks Gemini's question inside a box with a "❯" cursor and numbered
+// rows. The safe row is the session-only "1. Yes", never "2. Yes, and
+// remember this folder for future sessions". The shared label extraction
+// strips only the left border, so the right border and its padding are
+// trimmed here before the exact match.
+var copilotTrustDialogLayout = trustDialogLayout{
+	markers: []string{"❯"},
+	isTrustRow: func(label string) bool {
+		return strings.TrimSpace(strings.TrimRight(label, "│┃ \t")) == "1. Yes"
+	},
+}
+
 var piTrustDialogLayout = trustDialogLayout{
 	markers: []string{"→"},
 	isTrustRow: func(label string) bool {
@@ -952,14 +965,16 @@ var piTrustDialogLayout = trustDialogLayout{
 // workspaceTrustConfirmKeys locates the cursor row and the safe trust
 // option in a rendered workspace-trust dialog and returns the keys that
 // move the selection onto that option and confirm it. Claude, Codex 0.156,
-// Gemini, and pi each render the confirmation as a cursor-navigable list, but
-// with their own marker glyph and label wording (Claude: "❯"/"trust this
-// folder"; Codex 0.156: "›"/"Trust and continue"; Gemini:
-// "●"/"trust folder"; pi: "→"/"Trust"), so which layout to scan with is
-// chosen by which question text matched. Codex 0.156's question is chosen
-// only when it is the last trust question in the capture
-// (codexTrustQuestionIsLast), so a stale copy in scrollback cannot pre-empt
-// another agent's live dialog. Older Codex's trust prompt has no rendered
+// Gemini, Copilot, and pi each render the confirmation as a cursor-navigable
+// list, but with their own marker glyph and label wording (Claude: "❯"/"trust
+// this folder"; Codex 0.156: "›"/"Trust and continue"; Gemini:
+// "●"/"trust folder"; Copilot: "❯"/"1. Yes"; pi: "→"/"Trust"), so which
+// layout to scan with is chosen by which question text matched. Gemini and
+// Copilot share a question, so that dialog is scanned with the Gemini layout
+// first and the Copilot layout only when Gemini's finds no answer. Codex
+// 0.156's question is chosen only when it is the last trust question in the
+// capture (codexTrustQuestionIsLast), so a stale copy in scrollback cannot
+// pre-empt another agent's live dialog. Older Codex's trust prompt has no rendered
 // option list at all, so it is answered unconditionally — there is no wrong
 // selection to guard against.
 //
@@ -983,7 +998,14 @@ func workspaceTrustConfirmKeys(content string) ([]string, bool) {
 		}
 		return deriveTrustDialogKeys(content, question, claudeTrustDialogLayout)
 	case strings.Contains(content, "Do you trust the files in this folder?"):
-		return deriveTrustDialogKeys(content, "Do you trust the files in this folder?", geminiTrustDialogLayout)
+		// Gemini and Copilot ask the same question; their cursor glyphs and
+		// row labels differ, so the Copilot layout answers only when the
+		// Gemini layout finds no cursor or trust row.
+		const question = "Do you trust the files in this folder?"
+		if keys, ok := deriveTrustDialogKeys(content, question, geminiTrustDialogLayout); ok {
+			return keys, true
+		}
+		return deriveTrustDialogKeys(content, question, copilotTrustDialogLayout)
 	case strings.Contains(content, "Trust project folder?"):
 		return deriveTrustDialogKeys(content, "Trust project folder?", piTrustDialogLayout)
 	case strings.Contains(content, "Do you trust the contents of this directory?"):

@@ -1377,6 +1377,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Copilot's folder-trust dialog was not answered, so the startup prompt
+  was lost (#8738).** GitHub Copilot CLI asks Gemini's "Do you trust the
+  files in this folder?" but marks its cursor with `❯` and labels the rows
+  `1. Yes`, `2. Yes, and remember this folder for future sessions` and
+  `3. No (Esc)`. The startup-dialog step read it only as Gemini's layout,
+  found no rows and sent no keys, so the startup prompt was typed into the
+  dialog. The step now falls back to Copilot's layout when Gemini's finds no
+  answer, and selects the session-only `1. Yes` through the same closed loop
+  as the other agents' trust dialogs.
+
 - **`gc convoy create` ignored an explicit `--rig` (#8696).** The convoy
   landed in the first issue's store, or in the city store when no issues
   were given, so an empty convoy created with `--rig <rig>` could never
