@@ -300,10 +300,11 @@ func (p *planner) paceIdleProbes(w *World, intents []intent, now time.Time) (kep
 }
 
 // idleWants advances A15's memory on the pass (setting its view on w),
-// asks the lane for the content clock's panes, and returns the ladder's
-// deferral traces.
+// asks the lane for the content clock's panes and those of the rows whose
+// fresh cycle is due, and returns the ladder's deferral traces.
 func (p *planner) idleWants(w *World, a *allocDecision) []rowTrace {
 	want, traces := p.idle.update(w, a, p.patrol(), p.stderr)
+	freshCycleContentWants(w, a, want)
 	if p.observations != nil {
 		p.observations().WantContent(want)
 	}

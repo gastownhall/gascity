@@ -17,6 +17,11 @@ import (
 // incarnation already woke after it closed.
 const causeFreshCycleDefer = "fresh-cycle-defer"
 
+// causeFreshCycleBusy: the routed leaf's boundary read holds the cycle
+// (freshCycleHold): a turn runs, an interaction is pending, background work
+// runs, or the read could not prove the session at its prompt.
+const causeFreshCycleBusy = "fresh-cycle-busy"
+
 // freshCyclePrev is the fresh cycle's live read of the row's previous bead.
 type freshCyclePrev struct {
 	none  bool // the row records no previous bead
@@ -39,13 +44,34 @@ func freshCycleProbe(_ context.Context, r effectReads, v txView) (freshCyclePrev
 	return freshCyclePrev{found: found, bead: b}, err
 }
 
-// stopDecideAfterProbe is stopDecide, after the fresh cycle's defer.
+// stopDecideAfterProbe is stopDecide, after the fresh cycle's defer and its
+// turn boundary's hold.
 func stopDecideAfterProbe(v txView, prev freshCyclePrev, err error) txStep {
-	if v.It.Reason == decideFreshCycle && freshCycleDefers(v.Row, prev, err) {
-		return txStep{Refuse: causeFreshCycleDefer}
+	if v.It.Reason == decideFreshCycle {
+		if freshCycleDefers(v.Row, prev, err) {
+			return txStep{Refuse: causeFreshCycleDefer}
+		}
+		if hold := freshCycleBoundaryHold(v); hold != "" {
+			return txStep{Refuse: causeFreshCycleBusy, Err: &freshCycleHeldError{Hold: hold}}
+		}
 	}
 	return stopDecide(v)
 }
+
+// freshCycleBoundaryHold is the hold the effect's boundary read gives the
+// cycle, against the row's declared ready prompt; "" with no read.
+func freshCycleBoundaryHold(v txView) string {
+	if v.Fence.FreshBoundary == nil {
+		return ""
+	}
+	res, _ := v.World.Templates.lookup(v.Row)
+	return freshCycleHold(*v.Fence.FreshBoundary, freshPromptDeclared(res.TP))
+}
+
+// freshCycleHeldError names the hold that refused a fresh cycle.
+type freshCycleHeldError struct{ Hold string }
+
+func (e *freshCycleHeldError) Error() string { return "fresh cycle held: " + e.Hold }
 
 // freshCycleDefers is legacy's defer, on the probe's answer: the previous
 // bead still open, or this incarnation awake since after it closed. A read

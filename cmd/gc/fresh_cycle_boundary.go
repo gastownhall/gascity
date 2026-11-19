@@ -1,0 +1,155 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/runtime"
+)
+
+// A fresh-mode cycle's turn boundary (ga-3795tj): before a live wake_mode=fresh
+// session is killed and restarted onto a reassigned bead, its routed leaf is
+// read for a boundary the kill would not cut through. Both reconcilers read
+// it with readFreshCycleBoundary and decide on it with freshCycleHold; a
+// hold defers the cycle, and no hold cycles it.
+
+// freshBoundaryConfirmGap is the pause between the two pane looks: a pane
+// that reads idle on both is at a prompt, not between two tool calls.
+const freshBoundaryConfirmGap = 200 * time.Millisecond
+
+// The holds a fresh cycle's boundary read can give, for logs and traces.
+const (
+	freshHoldTurnRunning        = "turn-running"
+	freshHoldPendingInteraction = "pending-interaction"
+	freshHoldUnreadable         = "unreadable"
+	freshHoldNoIdlePrompt       = "no-idle-prompt"
+)
+
+// freshBoundarySource is how the routed leaf reports a session's turn.
+type freshBoundarySource uint8
+
+const (
+	// freshBoundaryUnobservable: the leaf takes neither a pane snapshot nor a
+	// protocol turn read, so nothing can hold the cycle.
+	freshBoundaryUnobservable freshBoundarySource = iota
+	// freshBoundarySnapshot: pane looks (runtime.IdleSnapshotProvider).
+	freshBoundarySnapshot
+)
+
+// freshPaneLook is one pane snapshot: its classification, and whether it
+// saw a menu awaiting a choice (runtime.ErrIdlePendingChoice).
+type freshPaneLook struct {
+	State         contentState
+	PendingChoice bool
+}
+
+// freshBoundaryReading is one boundary read of a session on its routed leaf.
+type freshBoundaryReading struct {
+	Source freshBoundarySource
+	// First and Second are the pane looks; Second is taken only after a
+	// First that read idle, and stays contentUnread otherwise.
+	First, Second freshPaneLook
+	// Pending is the leaf's pending interaction, read beside the first look.
+	Pending pendingInteractionAnswer
+}
+
+// readFreshCycleBoundary reads name's boundary on leaf, each read bounded
+// within ctx: a pane snapshot and its pending interaction, then, when that
+// look reads idle, a second look after freshBoundaryConfirmGap. A leaf with
+// no pane snapshot is unobservable.
+func readFreshCycleBoundary(ctx context.Context, leaf runtime.Provider, name string) freshBoundaryReading {
+	snap, ok := leaf.(runtime.IdleSnapshotProvider)
+	if !ok {
+		return freshBoundaryReading{Source: freshBoundaryUnobservable}
+	}
+	r := freshBoundaryReading{Source: freshBoundarySnapshot, First: boundedPaneLook(ctx, snap, name)}
+	if _, ok := leaf.(runtime.InteractionProvider); ok {
+		r.Pending = boundedPending(ctx, leaf, name)
+	}
+	if r.First.State != contentIdle {
+		return r
+	}
+	t := time.NewTimer(freshBoundaryConfirmGap)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		r.Second = boundedPaneLook(ctx, snap, name)
+	case <-ctx.Done():
+	}
+	return r
+}
+
+// boundedPaneLook is one pane snapshot within ctx; a look past the bound
+// stays contentUnread.
+func boundedPaneLook(ctx context.Context, snap runtime.IdleSnapshotProvider, name string) freshPaneLook {
+	look, ok := boundedProbe(ctx, func() freshPaneLook {
+		look := freshPaneLook{State: contentError}
+		defer func() { _ = recover() }()
+		idle, err := snap.SnapshotIdle(name)
+		switch {
+		case errors.Is(err, runtime.ErrIdlePendingChoice):
+			return freshPaneLook{State: contentIndeterminate, PendingChoice: true}
+		case errors.Is(err, runtime.ErrIdleIndeterminate):
+			return freshPaneLook{State: contentIndeterminate}
+		case err != nil:
+			return look
+		case idle:
+			return freshPaneLook{State: contentIdle}
+		}
+		return freshPaneLook{State: contentBusy}
+	})
+	if !ok {
+		return freshPaneLook{State: contentUnread}
+	}
+	return look
+}
+
+// freshCycleHold is the hold r gives a fresh cycle, or "" when it may run.
+// promptDeclared is whether the session's provider declares a ready prompt
+// (ready_prompt_prefix), so a pane showing none is not at its prompt. A
+// reading that cannot prove a boundary holds; a leaf that reports no
+// boundary at all, or a pane with no declared prompt to find, does not.
+func freshCycleHold(r freshBoundaryReading, promptDeclared bool) string {
+	if r.Source == freshBoundaryUnobservable {
+		return ""
+	}
+	looks := []freshPaneLook{r.First}
+	if r.First.State == contentIdle {
+		looks = append(looks, r.Second)
+	}
+	for _, l := range looks {
+		if l.State == contentBusy {
+			return freshHoldTurnRunning
+		}
+	}
+	for _, l := range looks {
+		if l.PendingChoice {
+			return freshHoldPendingInteraction
+		}
+	}
+	if r.Pending == pendingInteractionYes {
+		return freshHoldPendingInteraction
+	}
+	indeterminate := false
+	for _, l := range looks {
+		switch l.State {
+		case contentUnread, contentError:
+			return freshHoldUnreadable
+		case contentIndeterminate:
+			indeterminate = true
+		}
+	}
+	if r.Pending == pendingInteractionUnknown {
+		return freshHoldUnreadable
+	}
+	if indeterminate && promptDeclared {
+		return freshHoldNoIdlePrompt
+	}
+	return ""
+}
+
+// freshPromptDeclared is whether tp's provider declares a ready prompt.
+func freshPromptDeclared(tp TemplateParams) bool {
+	return tp.Hints.ReadyPromptPrefix != ""
+}
