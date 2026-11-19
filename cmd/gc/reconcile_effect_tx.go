@@ -288,6 +288,9 @@ type needs struct {
 	// non-interactive idle begin, the idle-timeout stop), recorded under the
 	// program-status shadow switch beside the record (proved_idle).
 	IdleShadow bool
+	// FreshBoundary reads the fresh cycle's turn boundary on the routed leaf
+	// (readFreshCycleBoundary) into txFence.FreshBoundary.
+	FreshBoundary bool
 }
 
 func (s effectSpec) needsOf(w *World, it intent) needs {
@@ -478,6 +481,9 @@ type txFence struct {
 	// (needs.IdleShadow), begun before the legs are read; nil, recording
 	// nothing, unless the routed leaf is shadowing.
 	IdleShadow *runtime.ShadowIdleSample
+	// FreshBoundary is the fresh cycle's boundary read (needs.FreshBoundary);
+	// nil when not asked for.
+	FreshBoundary *freshBoundaryReading
 }
 
 // workHeld reports L5 holding: work read on the seat, or a read that failed
@@ -1007,7 +1013,7 @@ func (t *tx) read(ctx context.Context, sec section) (settlement, bool) {
 			t.fresh = notedRuntime{}
 		}
 	}
-	if t.needs.Legs != 0 || t.needs.Idle {
+	if t.needs.Legs != 0 || t.needs.Idle || t.needs.FreshBoundary {
 		if cause := t.readFence(ctx); cause != "" {
 			return refused(cause), false
 		}

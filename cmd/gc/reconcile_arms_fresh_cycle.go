@@ -31,12 +31,8 @@ const decideFreshCycle = "fresh-cycle"
 // claimed that work itself, gets the stop verb with the fresh-cycle
 // finalize (freshCycleMintKey, freshCycleClearKey).
 func (r *rowFacts) freshCycle() (intent, bool) {
-	e, info := r.entry, r.row.Info
-	if e == nil || e.Desired != desireWake || e.AssignedWork == nil || !e.AssignedWork.RequiresFreshCycle || info.WakeMode != "fresh" {
-		return intent{}, false
-	}
-	bead := strings.TrimSpace(e.AssignedWork.BeadID)
-	if bead == "" || strings.TrimSpace(info.CurrentClaimBeadID) == bead || operatorDormantStop(info, r.w.Now) {
+	info := r.row.Info
+	if !r.freshCycleDue() {
 		return intent{}, false
 	}
 	// A deferred or refused cycle backs off its own key (the #7879 review):
@@ -44,6 +40,12 @@ func (r *rowFacts) freshCycle() (intent, bool) {
 	// and is decided again when it releases.
 	if rec, ok := r.w.Backoff[freshCycleBackoffKey(r.k)]; ok && rec.live(r.w.Now) {
 		r.after(rec.Until.Sub(r.w.Now))
+		return intent{}, false
+	}
+	// While the lane reads a turn on the row's pane the effect's boundary
+	// read would hold the cycle: nothing is proposed, so no refusal backs
+	// it off, and the first pass whose pane reads otherwise decides it.
+	if obs, _ := r.observation(); obs.Content == contentBusy {
 		return intent{}, false
 	}
 	if !r.freshOwnAlive() {
@@ -55,6 +57,31 @@ func (r *rowFacts) freshCycle() (intent, bool) {
 		it.Finish = freshCycleMintKey
 	}
 	return it, true
+}
+
+// freshCycleDue reports whether the row's fresh cycle is due: a Wake row in fresh wake mode, not operator-dormant, whose assigned
+// work needs a fresh cycle and which has not claimed that work itself.
+func (r *rowFacts) freshCycleDue() bool {
+	e, info := r.entry, r.row.Info
+	if e == nil || e.Desired != desireWake || e.AssignedWork == nil || !e.AssignedWork.RequiresFreshCycle || info.WakeMode != "fresh" {
+		return false
+	}
+	bead := strings.TrimSpace(e.AssignedWork.BeadID)
+	return bead != "" && strings.TrimSpace(info.CurrentClaimBeadID) != bead && !operatorDormantStop(info, r.w.Now)
+}
+
+// freshCycleContentWants adds to want the session name of each row whose
+// fresh cycle is due, so the lane reads its pane each pass and the arm sees
+// a running turn without proposing the cycle.
+func freshCycleContentWants(w *World, a *allocDecision, want map[string]bool) {
+	for _, row := range w.Census.Canonical() {
+		r := &rowFacts{w: w, k: row.Key, entry: a.Snapshot.Entries[row.Key], row: row}
+		if r.freshCycleDue() {
+			if name := strings.TrimSpace(row.Info.SessionName); name != "" {
+				want[name] = true
+			}
+		}
+	}
 }
 
 // freshCycleMintKey is the fresh cycle's finalize for a provider that takes
