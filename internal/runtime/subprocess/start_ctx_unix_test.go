@@ -669,3 +669,41 @@ func TestStartCommitRechecksNameUnderMapGuard(t *testing.T) {
 	rec.requireAllReaped(t)
 	requireNothingLeaked(t, p, "late", fds)
 }
+
+// (b) A cancel before staging stages nothing: the first ctx check precedes
+// runtime.StageSessionWorkDir, so a file the config asks to copy never reaches the
+// work dir. A pre-canceled ctx with nothing to stage cannot tell that check from
+// the one before process creation.
+// Kills: a Start whose first ctx check sits after work-dir staging.
+func TestStartCanceledBeforeStagingStagesNothing(t *testing.T) {
+	p := newTestProvider(t)
+	rec := newRecordingStart(p)
+	rec.killAllAtCleanup(t)
+	src := filepath.Join(t.TempDir(), "overlay.txt")
+	if err := os.WriteFile(src, []byte("staged"), 0o600); err != nil {
+		t.Fatalf("writing the copy source: %v", err)
+	}
+	work := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := p.Start(ctx, "unstaged", runtime.Config{
+		Command:   "sleep 300",
+		WorkDir:   work,
+		Env:       identityEnv,
+		CopyFiles: []runtime.CopyEntry{{Src: src, RelDst: "overlay.txt"}},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start(canceled ctx) = %v, want an error wrapping context.Canceled", err)
+	}
+	entries, readErr := os.ReadDir(work)
+	if readErr != nil {
+		t.Fatalf("reading the work dir: %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Errorf("a Start canceled before staging left %d entr(ies) in the work dir (first: %s), want none", len(entries), entries[0].Name())
+	}
+	if n := len(rec.started()); n != 0 {
+		t.Errorf("Start created %d process(es) under an already-canceled ctx", n)
+	}
+}
