@@ -598,3 +598,63 @@ func TestReadTailWindowAtStopsAtSizeSnapshot(t *testing.T) {
 		})
 	}
 }
+
+// TestReadTailWindowAtShrunkBelowSnapshot pins the other half of the contract
+// the size snapshot sets: when the file lost bytes after the caller measured
+// size, the window is the bytes still inside [size-n, size), returned as they
+// are and without an error. Bounding the read to the snapshot must not turn a
+// shorter file into a failed read, so a window that reaches past the end of
+// the file is shorter, never an error.
+func TestReadTailWindowAtShrunkBelowSnapshot(t *testing.T) {
+	const body = "alpha\nbravo\ncharlie\n"
+
+	tests := []struct {
+		name          string
+		shrunkTo      int64
+		n             int64
+		want          string
+		startsMidLine bool
+		truncated     bool
+	}{
+		{name: "shrunk inside the window", shrunkTo: 15, n: 9, want: "\ncha", startsMidLine: true, truncated: true},
+		{name: "shrunk to the window start", shrunkTo: 11, n: 9, want: "", startsMidLine: true, truncated: true},
+		{name: "shrunk below the window start", shrunkTo: 4, n: 9, want: "", startsMidLine: false, truncated: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "session.jsonl")
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close() //nolint:errcheck // read-only handle
+
+			size, err := f.Seek(0, io.SeekEnd)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// The file loses its tail between the caller's snapshot and the read.
+			if err := os.Truncate(path, tt.shrunkTo); err != nil {
+				t.Fatal(err)
+			}
+
+			data, startsMidLine, truncated, err := readTailWindowAt(f, size, tt.n)
+			if err != nil {
+				t.Fatalf("readTailWindowAt: %v", err)
+			}
+			if string(data) != tt.want {
+				t.Errorf("window = %q, want %q: a file that shrank below the snapshot yields the bytes that remain", data, tt.want)
+			}
+			if startsMidLine != tt.startsMidLine {
+				t.Errorf("startsMidLine = %v, want %v", startsMidLine, tt.startsMidLine)
+			}
+			if truncated != tt.truncated {
+				t.Errorf("truncated = %v, want %v", truncated, tt.truncated)
+			}
+		})
+	}
+}
