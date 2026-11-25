@@ -464,3 +464,116 @@ func TestStartReapHandoverIsSingleOwner(t *testing.T) {
 		})
 	}
 }
+
+// The tests above inject every bound, so they prove the mechanism and none of the
+// values a production Provider runs with. The bead fixes those: a post-SIGKILL wait
+// in Start is one reap grace, and Stop's startup-cancel wait is stop grace plus reap
+// grace. An injected value must still win over the default.
+func TestReapBoundDefaultsAreTheGraceConstants(t *testing.T) {
+	p := &Provider{}
+	if got, want := p.reapWaitBound(), runtime.ManagedProcessReapGrace; got != want {
+		t.Errorf("default post-SIGKILL wait bound = %v, want ManagedProcessReapGrace %v", got, want)
+	}
+	if got, want := p.startupStopWaitBound(), runtime.ManagedProcessStopGrace+runtime.ManagedProcessReapGrace; got != want {
+		t.Errorf("default startup-cancel wait bound = %v, want stop grace + reap grace %v", got, want)
+	}
+	p.reapBound = 7 * time.Millisecond
+	p.startupStopBound = 11 * time.Millisecond
+	if got := p.reapWaitBound(); got != 7*time.Millisecond {
+		t.Errorf("injected post-SIGKILL wait bound ignored: got %v, want 7ms", got)
+	}
+	if got := p.startupStopWaitBound(); got != 11*time.Millisecond {
+		t.Errorf("injected startup-cancel wait bound ignored: got %v, want 11ms", got)
+	}
+}
+
+// (d, success half) Stop polls the lifecycle lock instead of failing on the first
+// contention: a holder that lets go inside the bound (another process's short Start
+// or Stop) costs Stop a short wait, not an unconfirmed-stop error. The poll interval
+// is the production default on purpose.
+func TestStopWaitsOutALifecycleLockReleasedWithinTheBound(t *testing.T) {
+	p := newTestProvider(t)
+	p.stopLockBound = reapWait
+	holder := NewProviderWithDir(p.dir, Config{})
+	name := testName()
+	lock, err := holder.lockLifecycle(name, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lock.Close() })
+	const hold = 100 * time.Millisecond
+	begin := time.Now()
+	time.AfterFunc(hold, func() { _ = lock.Close() })
+	result := make(chan error, 1)
+	go func() { result <- p.Stop(name) }()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("Stop = %v, want nil: the holder released the lock within the bound", err)
+		}
+	case <-time.After(reapWait):
+		t.Fatal("Stop never returned although the lock holder released it")
+	}
+	elapsed := time.Since(begin)
+	if elapsed < hold {
+		t.Errorf("Stop returned after %v, before the holder released the lock at %v", elapsed, hold)
+	}
+	if elapsed > reapWait/2 {
+		t.Errorf("Stop took %v to notice a lock released after %v; the poll interval is 50ms", elapsed, hold)
+	}
+}
+
+// The drain's order is the invariant the handover exists for: it clears the sentinel and the
+// metadata FIRST and only then releases the lifecycle lock and signals completion. The lock
+// fences, and the sentinel's done channel announces, a retry through another provider that
+// shares only the directory; a lock released before the cleanup lets that retry seed its state
+// and then meet this attempt's late cleanup. Holding p.mu stalls the drain at its first step,
+// so a drain that released the lock or closed the done channel first is caught while stalled.
+// The window is a negative assertion: a correct drain never trips it.
+func TestStartReapDrainClearsTheSentinelBeforeItReleasesTheLock(t *testing.T) {
+	p, name, hold, sentinel, _, err := expireStart(t, startReapCases()[1])
+	if !errors.Is(err, runtime.ErrProcessNotConfirmedDead) {
+		t.Fatalf("Start = %v, want ErrProcessNotConfirmedDead", err)
+	}
+	p.mu.Lock()
+	stalled := true
+	resume := func() {
+		if stalled {
+			stalled = false
+			p.mu.Unlock()
+		}
+	}
+	t.Cleanup(resume)
+	hold.let()
+	window := time.NewTimer(250 * time.Millisecond)
+	defer window.Stop()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for watching := true; watching; {
+		select {
+		case <-sentinel.done:
+			t.Fatal("the drain signaled completion before it cleared the sentinel")
+		default:
+		}
+		if lifecycleLockFree(p, name) {
+			t.Fatal("the drain released the lifecycle lock before it cleared the sentinel")
+		}
+		select {
+		case <-tick.C:
+		case <-window.C:
+			watching = false
+		}
+	}
+	resume()
+	select {
+	case <-sentinel.done:
+	case <-time.After(reapWait):
+		t.Fatal("the drain never finished once the provider lock was free")
+	}
+	if !lifecycleLockFree(p, name) {
+		t.Error("completion signaled while the lifecycle lock was still held")
+	}
+	if reapSentinel(p, name) != nil {
+		t.Error("sentinel survived the drain")
+	}
+}
