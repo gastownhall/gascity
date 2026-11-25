@@ -2741,7 +2741,7 @@ gc mail
 | [gc mail delete](#gc-mail-delete) | Delete one or more messages (closes the beads) |
 | [gc mail inbox](#gc-mail-inbox) | List unread messages (defaults to your inbox) |
 | [gc mail mark-read](#gc-mail-mark-read) | Mark one or more messages as read |
-| [gc mail mark-unread](#gc-mail-mark-unread) | Mark a message as unread |
+| [gc mail mark-unread](#gc-mail-mark-unread) | Mark one or more messages as unread |
 | [gc mail peek](#gc-mail-peek) | Show a message without marking it as read |
 | [gc mail read](#gc-mail-read) | Read a message and mark it as read |
 | [gc mail reply](#gc-mail-reply) | Reply to a message |
@@ -2863,10 +2863,10 @@ gc mail mark-read <id>... [flags]
 
 ## gc mail mark-unread
 
-Mark a message as unread. The message will appear again in inbox results.
+Mark one or more messages as unread, taking IDs like mark-read. They will appear again in inbox results.
 
 ```
-gc mail mark-unread <id> [flags]
+gc mail mark-unread <id>... [flags]
 ```
 
 | Flag | Type | Default | Description |
