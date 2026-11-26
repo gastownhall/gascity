@@ -304,7 +304,7 @@ if [ -n "${GC_BACKUP_DATABASES:-}" ]; then
 fi
 database_selected() {
     [ -z "$DATABASE_FILTER" ] && return 0
-    printf '%s\n' "$DATABASE_FILTER" | grep -qxF "$1"
+    grep -qxF -- "$1" <<<"$DATABASE_FILTER"
 }
 
 # norm_utc_rfc3339 reduces a UTC RFC3339 stamp to YYYY-MM-DDTHH:MM:SS so two
