@@ -147,6 +147,7 @@ func write(fs fsys.FS, cityPath string, st State) error {
 	if err := fs.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
+	st.Rigs = backfillLegacyRigSuspendedAt(st.Rigs, st.UpdatedAt)
 	st.UpdatedAt = time.Now().UTC()
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
@@ -154,6 +155,36 @@ func write(fs fsys.FS, cityPath string, st State) error {
 	}
 	data = append(data, '\n')
 	return fsys.WriteFileAtomic(fs, p, data, 0o644)
+}
+
+// backfillLegacyRigSuspendedAt pins a legacy explicit rig suspend (one with no
+// SuspendedAt) to the document's previous UpdatedAt before a write moves that
+// stamp forward, so [RigSuspendedAt] keeps reporting the same instant after
+// an unrelated write. It returns a copy when it changes anything and leaves
+// rigs untouched when prevUpdatedAt is zero.
+func backfillLegacyRigSuspendedAt(rigs map[string]Override, prevUpdatedAt time.Time) map[string]Override {
+	if prevUpdatedAt.IsZero() {
+		return rigs
+	}
+	var out map[string]Override
+	for name, ov := range rigs {
+		if ov.Suspended == nil || !*ov.Suspended || ov.SuspendedAt != nil {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]Override, len(rigs))
+			for k, v := range rigs {
+				out[k] = v
+			}
+		}
+		at := prevUpdatedAt.UTC()
+		ov.SuspendedAt = &at
+		out[name] = ov
+	}
+	if out == nil {
+		return rigs
+	}
+	return out
 }
 
 // ----- City helpers -----

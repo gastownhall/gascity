@@ -834,12 +834,17 @@ func renderRigListFromAPI(fs fsys.FS, cityPath string, cr api.CachedRead[[]api.R
 		if view, ok := loaded[rig.Name]; ok {
 			suspended, running = view.Suspended, view.RunningCount > 0
 		}
+		suspendedAt := ""
+		if suspended {
+			suspendedAt = rigListSuspendedAt(suspState, rig.Name)
+		}
 		result.Rigs = append(result.Rigs, RigListItem{
 			Name:                rig.Name,
 			Path:                rig.Path,
 			Prefix:              rig.EffectivePrefix(),
 			DefaultBranch:       rig.EffectiveDefaultBranch(),
 			Suspended:           suspended,
+			SuspendedAt:         suspendedAt,
 			Running:             running,
 			DefaultSlingTarget:  rig.DefaultSlingTarget,
 			DefaultSlingTargets: rig.DefaultSlingTargets,
@@ -854,6 +859,16 @@ func renderRigListFromAPI(fs fsys.FS, cityPath string, cr api.CachedRead[[]api.R
 	}
 	renderRigListText(loadedCityName(cfg, cityPath), result, stdout)
 	return 0
+}
+
+// rigListSuspendedAt formats the instant an explicitly suspended rig was
+// suspended as RFC3339Nano UTC, or "" when the rig has no explicit suspend.
+func rigListSuspendedAt(st suspensionstate.State, name string) string {
+	at, ok := suspensionstate.RigSuspendedAt(st, name)
+	if !ok {
+		return ""
+	}
+	return at.UTC().Format(time.RFC3339Nano)
 }
 
 // renderRigListJSON finalizes the summary counts and writes result as one JSON
@@ -939,7 +954,7 @@ type RigListItem struct {
 	HQ            bool   `json:"hq"`
 	Suspended     bool   `json:"suspended"`
 	// SuspendedAt is the UTC instant an explicitly suspended rig was
-	// suspended (RFC3339). Empty when the rig is not explicitly suspended,
+	// suspended (RFC3339, with fractional seconds). Empty when the rig is not explicitly suspended,
 	// including a rig that is cold only via suspended_on_start.
 	SuspendedAt         string   `json:"suspended_at,omitempty"`
 	Running             bool     `json:"running"`
@@ -1039,10 +1054,7 @@ func doRigList(fs fsys.FS, cityPath string, jsonOutput bool, stdout, stderr io.W
 			running = rigHasRunningAgent(cfg, cfg.Rigs[i].Name, sp)
 		}
 		federation, namespace := rigListFederation(&cfg.Rigs[i])
-		suspendedAt := ""
-		if at, ok := suspensionstate.RigSuspendedAt(suspState, cfg.Rigs[i].Name); ok {
-			suspendedAt = at.UTC().Format(time.RFC3339)
-		}
+		suspendedAt := rigListSuspendedAt(suspState, cfg.Rigs[i].Name)
 		result.Rigs = append(result.Rigs, RigListItem{
 			Name:                cfg.Rigs[i].Name,
 			Path:                cfg.Rigs[i].Path,

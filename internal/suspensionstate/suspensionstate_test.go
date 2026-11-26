@@ -432,6 +432,40 @@ func TestRigSuspendedAt(t *testing.T) {
 	}
 }
 
+// TestRigSuspendedAt_LegacySurvivesUnrelatedWrite guards the legacy fallback:
+// an unrelated write moves updated_at forward, so it must first pin a legacy
+// explicit rig suspend to the previous updated_at.
+func TestRigSuspendedAt_LegacySurvivesUnrelatedWrite(t *testing.T) {
+	cityDir := t.TempDir()
+	p := citylayout.SuspensionStateFile(cityDir)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacy := time.Date(2026, 10, 30, 22, 28, 14, 0, time.UTC)
+	body := `{"rigs": {"alpha": {"suspended": true}, "beta": {"suspended": false}}, "updated_at": "` + legacy.Format(time.RFC3339) + `"}`
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SetCitySuspended(fsys.OSFS{}, cityDir, boolPtr(true)); err != nil {
+		t.Fatalf("SetCitySuspended: %v", err)
+	}
+	st, err := Load(fsys.OSFS{}, cityDir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !st.UpdatedAt.After(legacy) {
+		t.Fatalf("updated_at = %v, want it moved past %v by the write", st.UpdatedAt, legacy)
+	}
+	got, ok := RigSuspendedAt(st, "alpha")
+	if !ok || !got.Equal(legacy) {
+		t.Fatalf("RigSuspendedAt(alpha) = %v ok=%v, want the original updated_at %v", got, ok, legacy)
+	}
+	if st.Rigs["beta"].SuspendedAt != nil {
+		t.Fatal("an explicit resume must not gain a suspended_at")
+	}
+}
+
 // TestSetRigSuspended_NoOpWhenAlreadyDesired guards the no-rewrite
 // optimization.
 func TestSetRigSuspended_NoOpWhenAlreadyDesired(t *testing.T) {

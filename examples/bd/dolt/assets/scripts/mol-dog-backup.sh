@@ -307,24 +307,51 @@ database_selected() {
     grep -qxF -- "$1" <<<"$DATABASE_FILTER"
 }
 
-# norm_utc_rfc3339 reduces a UTC RFC3339 stamp to YYYY-MM-DDTHH:MM:SS so two
-# stamps compare lexicographically. Fractional seconds are ignored. Non-UTC
-# offsets fail; bd writes Z and +00:00.
+# norm_utc_rfc3339 reduces a UTC RFC3339 stamp to YYYY-MM-DDTHH:MM:SS.NNNNNNNNN
+# so two stamps compare lexicographically at full precision. The fraction is
+# right-padded with zeros to nine digits (absent means .000000000). Non-UTC
+# offsets and non-digit fractions fail; bd writes Z and +00:00.
 norm_utc_rfc3339() {
-    local s="$1"
+    local s="$1" frac=""
     case "$s" in
         *Z) s="${s%Z}" ;;
         *+00:00) s="${s%+00:00}" ;;
         *-00:00) s="${s%-00:00}" ;;
         *) return 1 ;;
     esac
-    s="${s%%.*}"
+    case "$s" in
+        *.*)
+            frac="${s#*.}"
+            s="${s%%.*}"
+            case "$frac" in
+                ''|*[!0-9]*) return 1 ;;
+            esac
+            ;;
+    esac
+    frac="${frac}000000000"
+    frac="${frac:0:9}"
     case "$s" in
         [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9])
-            printf '%s' "$s"
+            printf '%s.%s' "$s" "$frac"
             ;;
         *) return 1 ;;
     esac
+}
+
+# rig_is_proxied_dolt is true when the rig's .beads/metadata.json selects bd's
+# proxied-server Dolt path (contract.IsProxiedDoltMode). bd refuses backup on
+# that path, so such a rig never gets a dolt-backup-state.json to compare.
+rig_is_proxied_dolt() {
+    local meta="$1/.beads/metadata.json"
+    local backend mode
+    [ -f "$meta" ] || return 1
+    backend=$(jq -r '.backend // empty' "$meta" 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]' || true)
+    case "$backend" in
+        ''|dolt|bd) ;;
+        *) return 1 ;;
+    esac
+    mode=$(jq -r '.dolt_mode // empty' "$meta" 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]' || true)
+    [ "$mode" = "proxied-server" ]
 }
 
 # suspended_backup_needs_sync is true when a suspended rig's on-disk last
@@ -332,13 +359,22 @@ norm_utc_rfc3339() {
 # comparison reads dolt-backup-state.json and does not call bd: a bd call
 # would restart the rig's retired proxy. A missing suspended_at means the
 # rig is cold without a known instant (suspended_on_start); leave it cold.
+# A proxied-server rig is left cold too: bd refuses backup there, so it never
+# writes the state file and every run would otherwise wake it. That branch
+# logs its own reason and sets SUSPENDED_COLD_LOGGED.
 suspended_backup_needs_sync() {
     local rig_path="$1"
     local suspended_at="$2"
+    local rig_name="$3"
     local state last_sync suspend_norm last_norm
     [ -n "$suspended_at" ] || return 1
     [ -n "$rig_path" ] || return 0
     state="$rig_path/.beads/dolt-backup-state.json"
+    if rig_is_proxied_dolt "$rig_path"; then
+        echo "backup: rig:$rig_name suspended; proxied scope has no bd backup; left cold" >&2
+        SUSPENDED_COLD_LOGGED=1
+        return 1
+    fi
     if [ ! -f "$state" ]; then
         return 0
     fi
@@ -367,10 +403,13 @@ rig $rig_name"
     # must not stay unbacked, and the next run sees the stamp bd writes.
     while IFS="$(printf '\t')" read -r rig_name rig_path suspended_at; do
         [ -n "$rig_name" ] || continue
-        if suspended_backup_needs_sync "$rig_path" "$suspended_at"; then
+        SUSPENDED_COLD_LOGGED=0
+        if suspended_backup_needs_sync "$rig_path" "$suspended_at" "$rig_name"; then
             echo "backup: rig:$rig_name suspended after its last sync; syncing once" >&2
             SCOPE_SPECS="$SCOPE_SPECS
 rig $rig_name"
+        elif [ "$SUSPENDED_COLD_LOGGED" = 1 ]; then
+            :
         elif [ -n "$suspended_at" ]; then
             echo "backup: rig:$rig_name suspended; last sync covers suspension; left cold" >&2
         else

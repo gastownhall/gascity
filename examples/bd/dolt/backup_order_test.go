@@ -1068,6 +1068,78 @@ func TestBackupOrderLeavesSuspendedRigColdWhenLastSyncCoversSuspension(t *testin
 	}
 }
 
+// A suspension inside the same second as the last sync is still a gap: the
+// order compares fractional seconds, so a sync at .100 before a suspend at .900
+// is caught up once.
+func TestBackupOrderSyncsSuspendedRigOnSubSecondGap(t *testing.T) {
+	cityPath := resolvedTempDir(t)
+	rigPath := filepath.Join(cityPath, "daytripper")
+	suspendedAt := time.Date(2026, 10, 30, 22, 28, 14, 900_000_000, time.UTC)
+	writeRigDoltLastSync(t, rigPath, "2026-10-30T22:28:14.100Z")
+	binDir := t.TempDir()
+	writeBackupFakeGC(t, binDir)
+	writeExecutable(t, filepath.Join(binDir, "dolt"), "#!/bin/sh\necho 'dolt must not be called' >&2\nexit 97\n")
+
+	payload, err := json.Marshal(map[string]any{
+		"rigs": []map[string]any{{
+			"name":         "daytripper",
+			"path":         rigPath,
+			"hq":           false,
+			"suspended":    true,
+			"suspended_at": suspendedAt.Format(time.RFC3339Nano),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal rig list: %v", err)
+	}
+	out := mustRunBackupOrder(t, binDir, cityPath,
+		"FAKE_RIG_LIST_JSON="+string(payload),
+		"FAKE_SCOPE_DBS=city=prod rig:daytripper=daydb",
+		"FAKE_CONFIGURED_DBS=prod daydb",
+	)
+	if !strings.Contains(out, "syncing once") {
+		t.Fatalf("sub-second gap should be synced once:\n%s", out)
+	}
+	if got := syncAttempts(t, binDir, "daydb"); got != 1 {
+		t.Fatalf("daydb syncs = %d, want 1\n%s", got, out)
+	}
+}
+
+// A suspended proxied-server rig is left cold even with no state file: bd
+// refuses backup on that path, so a missing state file is permanent and a
+// sync attempt would only restart the retired proxy every run.
+func TestBackupOrderLeavesSuspendedProxiedRigCold(t *testing.T) {
+	cityPath := resolvedTempDir(t)
+	rigPath := filepath.Join(cityPath, "daytripper")
+	beadsDir := filepath.Join(rigPath, ".beads")
+	if err := os.MkdirAll(beadsDir, 0o755); err != nil {
+		t.Fatalf("mkdir .beads: %v", err)
+	}
+	meta := `{"backend":"dolt","dolt_mode":"Proxied-Server","dolt_database":"daydb"}`
+	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(meta), 0o644); err != nil {
+		t.Fatalf("write metadata.json: %v", err)
+	}
+	suspendedAt := time.Date(2026, 10, 30, 22, 28, 14, 0, time.UTC)
+	binDir := t.TempDir()
+	gc := writeBackupFakeGC(t, binDir)
+	writeExecutable(t, filepath.Join(binDir, "dolt"), "#!/bin/sh\necho 'dolt must not be called' >&2\nexit 97\n")
+
+	out := mustRunBackupOrder(t, binDir, cityPath,
+		suspendedRigListEnv(t, rigPath, suspendedAt),
+		"FAKE_SCOPE_DBS=city=prod rig:daytripper=daydb",
+		"FAKE_CONFIGURED_DBS=prod daydb",
+	)
+	if got := syncAttempts(t, binDir, "daydb"); got != 0 {
+		t.Fatalf("proxied suspended rig syncs = %d, want 0:\n%s", got, out)
+	}
+	if strings.Contains(gc.log(t), "--rig daytripper") {
+		t.Fatalf("proxied suspended rig was touched through bd:\n%s", gc.log(t))
+	}
+	if !strings.Contains(out, "proxied scope has no bd backup; left cold") {
+		t.Fatalf("output should say the proxied rig was left cold:\n%s", out)
+	}
+}
+
 // resolvedTempDir returns a t.TempDir with symlinks resolved: the order
 // resolves the city path physically (pwd -P), and macOS temp dirs live under
 // the /var -> /private/var symlink.
