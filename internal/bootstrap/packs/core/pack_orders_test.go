@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -154,11 +155,15 @@ func TestNotifyOnHumanGateCreationOrder(t *testing.T) {
 // silently (failures are best-effort and swallowed at runtime), so they are
 // pinned here:
 //
-//   - The bead.created payload does NOT carry await_type, so a human gate is
-//     indistinguishable from a timer/gh gate at the event alone. The script
-//     must re-fetch the bead via `gc bd show` and gate on await_type == "human"
-//     AND status == "open" — otherwise it would notify on every gate creation
-//     (or none).
+//   - The bead.created payload does NOT carry the gate type, so a human gate
+//     is indistinguishable from a timer/gh gate at the event alone. The script
+//     must re-fetch the bead via `gc bd show` and gate on a human type AND
+//     status == "open" — otherwise it would notify on every gate creation (or
+//     none). The type is bd's await_type for bd's own gates, else the
+//     gc.gate_type stamp a formula [steps.gate] writes (gc stores have no
+//     await_type column). Gates typed neither way are never mailed.
+//   - The resolve hint names `gc bd close`, which every store serves; a split
+//     city refuses `gc bd gate resolve` for a gate its class binding holds.
 //   - Addressee resolution must consult gc.deferred_assignee: formula/molecule
 //     gates strip the assignee to that metadata key at create time, so a naive
 //     `.assignee`-only lookup finds an empty addressee and misroutes to the
@@ -189,8 +194,10 @@ func TestNotifyOnHumanGateCreationScriptContract(t *testing.T) {
 	for _, want := range []string{
 		"(.payload.bead // .payload)", // normalize API-envelope vs local-fallback event shape
 		`$b.issue_type == "gate"`,     // filter events to gate creations
-		"gc bd show",                  // re-fetch (event lacks await_type)
-		`"$AWAIT_TYPE" = "human"`,     // human gates only
+		"gc bd show",                  // re-fetch (event lacks the gate type)
+		`"$GATE_TYPE" = "human"`,      // human gates only
+		`gc.gate_type`,                // formula gates' declared type
+		"gc bd close",                 // resolve hint every store serves
 		`"$STATUS" = "open"`,          // skip already-resolved gates
 		`gc.deferred_assignee`,        // formula/molecule addressee
 		"--notify",                    // mail + nudge, human-safe primitive
@@ -265,9 +272,13 @@ func TestRenudgeStaleHumanGatesOrder(t *testing.T) {
 //   - Enumeration is over OPEN gates (`gc bd gate list`, open-only by default)
 //     with `--limit 0` so a rig past the default 50-gate page is not silently
 //     truncated — a truncated page would drop stale gates from the sweep.
-//   - It re-nudges ONLY open human gates: await_type == "human" AND
-//     status == "open". The live town carries dozens of legacy await_type=null
-//     workflow gates that must never be mailed about.
+//   - It re-nudges ONLY open human gates: await_type == "human" or, for a
+//     gate a formula synthesized, gc.gate_type == "human", AND
+//     status == "open". Legacy untyped workflow gates must never be mailed
+//     about.
+//   - Formula gates are enumerated by `gc ready --status open` filtered on
+//     gc.gate_type: on a split city they live in the class binding, which no
+//     per-scope `gc bd gate list` reads.
 //   - Both the staleness threshold and the repeat interval are configurable
 //     (GC_STALE_GATE_THRESHOLD / GC_STALE_GATE_RENUDGE_INTERVAL) — the order's
 //     purpose is "open past a configurable threshold, repeating on the
@@ -284,7 +295,7 @@ func TestRenudgeStaleHumanGatesOrder(t *testing.T) {
 //     matching the sibling scripts' cross-rig convention.
 //   - Timestamp parsing is portable: GNU-only `date -d` returns empty on
 //     BSD/macOS, skipping every gate and silently disabling the sweep, so the
-//     BSD `date -ju -f` fallback (matching wisp-compact.sh) is required.
+//     BSD `date -ju -f` fallback is required.
 //   - Loud-fail: an undeliverable send must surface and NOT be recorded. As
 //     with the creation notify, surfacing requires a NON-ZERO exit (the
 //     controller logs an exec order's output only on a non-zero exit), so the
@@ -299,7 +310,10 @@ func TestRenudgeStaleHumanGatesScriptContract(t *testing.T) {
 	for _, want := range []string{
 		"gc bd gate list",                // enumerate OPEN gates (not events)
 		"--limit 0",                      // no silent 50-gate truncation
-		`.await_type == "human"`,         // human gates only
+		`.await_type == "human"`,         // bd's human gates
+		"gc ready --status open",         // formula gates, incl. split binding
+		"gc.gate_type",                   // formula gates' declared type
+		"gc bd close",                    // resolve hint every store serves
 		`.status == "open"`,              // skip already-resolved gates
 		"GC_STALE_GATE_THRESHOLD",        // configurable staleness threshold
 		"GC_STALE_GATE_RENUDGE_INTERVAL", // configurable repeat interval
@@ -324,8 +338,7 @@ func TestRenudgeStaleHumanGatesScriptContract(t *testing.T) {
 	}
 	// Timestamp parsing must be portable: GNU-only `date -d` returns empty on
 	// BSD/macOS, which skips every gate at the age check and silently disables
-	// the whole sweep. The BSD `date -ju -f` fallback (matching wisp-compact.sh)
-	// is load-bearing.
+	// the whole sweep. The BSD `date -ju -f` fallback is load-bearing.
 	if !strings.Contains(body, "date -ju -f") {
 		t.Error("renudge-stale-human-gates.sh must parse timestamps portably via the BSD `date -ju -f` fallback; GNU-only `date -d` disables the sweep on macOS")
 	}
@@ -490,6 +503,72 @@ func TestCoreSQLOrdersDeclareRequiresBackendExceptHTTP(t *testing.T) {
 	}
 }
 
+// TestBindingSnapshotOrder pins the binding backup (S5 §5.3, S6): a
+// city-scoped cooldown exec every 6h of a live, read-only binding snapshot
+// into the pack's state directory, keeping 4. --if-bound is what makes it
+// inert on a city with no binding (the command exits 0 and writes nothing
+// there), and the state directory must be set rather than defaulting to a
+// path at the filesystem root.
+func TestBindingSnapshotOrder(t *testing.T) {
+	const file = "binding-snapshot.toml"
+	o := readOrder(t, file)
+	if err := orders.Validate(o); err != nil {
+		t.Fatalf("%s failed validation: %v", file, err)
+	}
+	if o.Trigger != "cooldown" || o.Interval != "6h" {
+		t.Errorf("trigger = %q interval = %q, want cooldown 6h", o.Trigger, o.Interval)
+	}
+	if !o.IsExec() || o.Pool != "" {
+		t.Errorf("want an exec order with no pool, got exec %q pool %q", o.Exec, o.Pool)
+	}
+	const want = `gc storage snapshot --binding --if-bound --to "${GC_PACK_STATE_DIR:?}/binding-archive" --keep 4`
+	if o.Exec != want {
+		t.Errorf("exec = %q, want %q", o.Exec, want)
+	}
+	if !o.IsCityScoped() {
+		t.Errorf("scope = %q, want city", o.Scope)
+	}
+	if !o.IsEnabled() {
+		t.Error("the order ships disabled")
+	}
+	interval, err := time.ParseDuration(o.Interval)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if timeout := o.TimeoutOrDefault(); timeout >= interval {
+		t.Errorf("timeout %s is not shorter than interval %s", timeout, interval)
+	}
+}
+
+// TestNudgeOnRouteReadsCreatedEventsSinceLastSeq guards two silent-drop paths
+// (#4382, sys-8war2): routing stamped in the CREATE payload only ever emits
+// bead.created, so the script must read that type too; and the controller
+// fires this order on its own dispatch cadence, so a fixed wall-clock lookback
+// drops every routing event between two runs — the script must cut on the
+// high-water event seq it persisted last run, and tolerate both the nested
+// ({"bead": …}) and flat bead payload shapes `gc events` emits (#5968).
+func TestNudgeOnRouteReadsCreatedEventsSinceLastSeq(t *testing.T) {
+	data, err := fs.ReadFile(PackFS, "assets/scripts/nudge-on-route.sh")
+	if err != nil {
+		t.Fatalf("reading nudge-on-route.sh: %v", err)
+	}
+	body := string(data)
+	for _, want := range []string{
+		`.type == "bead.created"`,
+		`.type == "bead.updated"`,
+		`(.seq // 0) > $last`,
+		`(.payload.bead // .payload)`,
+		"nudge-on-route-seq",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("nudge-on-route.sh must read created+updated events past the persisted seq; missing %q", want)
+		}
+	}
+	if strings.Contains(body, "--type bead.updated") {
+		t.Errorf("nudge-on-route.sh must not filter to bead.updated only")
+	}
+}
+
 // TestNotificationStatePersists runs each real notification script with jq and
 // an isolated gc fake. Empty state must become a usable delivery ledger even
 // on jq 1.6, whose -e accepts empty input.
@@ -510,14 +589,19 @@ func TestNotificationStatePersists(t *testing.T) {
 case "$1 $2 $3" in
   'rig list --json') printf '%s\n' '{"rigs":[]}' ;;
   'session list --json') printf '%s\n' '{"sessions":[]}' ;;
-  'events --type bead.updated')
-    [ "$NOTIFICATION_TEST_MODE" = no-input ] || printf '%s\n' '{"type":"bead.updated","payload":{"id":"ga-job","metadata":{"gc.routed_to":"worker-1"}}}' ;;
+  'events --since 1h')
+    [ "$NOTIFICATION_TEST_MODE" = no-input ] || printf '{"seq":%s,"type":"bead.updated","payload":{"id":"ga-job","metadata":{"gc.routed_to":"worker-1"}}}\n' "$NOTIFICATION_TEST_SEQ" ;;
   'events --type bead.closed')
     [ "$NOTIFICATION_TEST_MODE" = no-input ] || printf '%s\n' '{"type":"bead.closed","payload":{"bead":{"id":"ga-blk","status":"closed"}}}' ;;
   'events --type bead.created')
     [ "$NOTIFICATION_TEST_MODE" = no-input ] || printf '%s\n' '{"type":"bead.created","payload":{"bead":{"id":"ga-gate","issue_type":"gate"}}}' ;;
   'bd dep list')
-    printf '%s\n' '[{"id":"ga-dep","status":"open","assignee":"worker-1"}]' ;;
+    case "$4" in
+      ga-blk) printf '%s\n' '[{"id":"ga-dep","status":"open","assignee":"worker-1"}]' ;;
+      ga-dep) printf '%s\n' '[{"id":"ga-blk","status":"closed"}]' ;;
+      *) exit 97 ;;
+    esac ;;
+  'ready --status open') printf '%s\n' '[]' ;;
   'bd gate list')
     if [ "$NOTIFICATION_TEST_MODE" = no-input ]; then
       printf '%s\n' '[]'
@@ -532,7 +616,7 @@ case "$1 $2 $3" in
 esac
 `
 	// Drop inherited city, state and trace settings before using the fake gc.
-	skipEnv := map[string]struct{}{"NOTIFICATION_TEST_MODE": {}}
+	skipEnv := map[string]struct{}{"NOTIFICATION_TEST_MODE": {}, "NOTIFICATION_TEST_SEQ": {}}
 	for _, entry := range os.Environ() {
 		if key, _, ok := strings.Cut(entry, "="); ok && strings.HasPrefix(key, "GC_") {
 			skipEnv[key] = struct{}{}
@@ -572,7 +656,8 @@ esac
 					}
 					for run, mode := range modes {
 						out, err := runPackScript(t, "assets/scripts/"+script.name+".sh", binDir, skipEnv,
-							[]string{"GC_PACK_STATE_DIR=" + stateDir, "NOTIFICATION_TEST_MODE=" + mode})
+							[]string{"GC_PACK_STATE_DIR=" + stateDir, "NOTIFICATION_TEST_MODE=" + mode,
+								"NOTIFICATION_TEST_SEQ=" + strconv.Itoa(run+1)})
 						wantError := mode == "fail" && script.loudFailure
 						if (err != nil) != wantError {
 							t.Fatalf("run %d: error = %v, want error %v\n%s", run, err, wantError, out)
