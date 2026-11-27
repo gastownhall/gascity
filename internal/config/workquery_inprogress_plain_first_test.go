@@ -36,6 +36,8 @@ const (
 // reports for the row the serve gate asks about.
 type plainFirstRecovery struct {
 	plainOneRow     string
+	plainWindow     string
+	legacyList      bool
 	inclusiveOneRow string
 	inclusiveWindow string
 	ephemeral       string
@@ -45,6 +47,10 @@ type plainFirstRecovery struct {
 // script renders the fake bd. Every invocation is appended to $BD_LOG so a test
 // can assert which reads the generated command issued.
 func (r plainFirstRecovery) script() string {
+	help := "      --include-ephemeral   Include ephemeral rows"
+	if r.legacyList {
+		help = "Usage: bd list"
+	}
 	var show strings.Builder
 	for id, deps := range r.blockersByID {
 		show.WriteString("      " + id + ") printf '%s' '" + deps + "' ;;\n")
@@ -54,9 +60,11 @@ set -eu
 printf '%s\n' "$*" >> "$BD_LOG"
 case "$1" in
   list)
+    if [ "$*" = "list --help" ]; then printf '%s' '` + help + `'; exit 0; fi
     case "$*" in
       *--include-ephemeral*--limit=1) printf '%s' '` + r.inclusiveOneRow + `' ;;
       *--include-ephemeral*--limit=20) printf '%s' '` + r.inclusiveWindow + `' ;;
+      *--limit=20) printf '%s' '` + r.plainWindow + `' ;;
       *--limit=1) printf '%s' '` + r.plainOneRow + `' ;;
       *) printf '[]' ;;
     esac ;;
@@ -136,7 +144,7 @@ func TestRecoveryKeepsDurableStepBehindRejectedEphemeralRow(t *testing.T) {
 				if !ids["durable-step"] || ids["wisp"] || len(ids) != 1 {
 					t.Fatalf("recovery served %v, want only the durable step behind the rejected ephemeral row\nbd calls:\n%s", ids, calls)
 				}
-				if strings.Contains(calls, "--include-ephemeral") {
+				if strings.Contains(calls, "--include-ephemeral") || strings.Contains(calls, "list --help") {
 					t.Fatalf("a plain read that returned a row must not be followed by an inclusive read\nbd calls:\n%s", calls)
 				}
 			})
@@ -195,7 +203,7 @@ func TestRecoveryGraphAnchorCandidatesReadStaysInclusive(t *testing.T) {
 // Only a bd-1.0.5 city asks for the inclusive reads; the default tier and the
 // federated reader keep the bytes they had.
 func TestRecoveryInclusiveReadsAreBD105SingleStoreOnly(t *testing.T) {
-	const fallbackStart = `if [ -z "$r" ] || [ "$r" = "[]" ]; then r=$(bd list --status in_progress --include-ephemeral `
+	const fallbackStart = `if [ -z "$r" ] || [ "$r" = "[]" ]; then gc_list_help=$(bd list --help)`
 	for _, shellVar := range []string{"id", "cand"} {
 		modern := assignedInProgressTierCommand(shellVar, plainFirstBD105())
 		plain := strings.Index(modern, `r=$(bd list --status in_progress --assignee="$`+shellVar+`" --json --limit=1)`)
@@ -203,7 +211,7 @@ func TestRecoveryInclusiveReadsAreBD105SingleStoreOnly(t *testing.T) {
 		if plain < 0 || fallback < plain {
 			t.Errorf("%s: bd-1.0.5 tier must read plain first and fall back inclusively: %q", shellVar, modern)
 		}
-		if got := strings.Count(modern, "--include-ephemeral"); got != 1 {
+		if got := strings.Count(modern, "bd list --status in_progress --include-ephemeral"); got != 1 {
 			t.Errorf("%s: bd-1.0.5 tier has %d inclusive reads, want only the fallback: %q", shellVar, got, modern)
 		}
 		window := assignedInProgressCandidatesTierCommand(shellVar, plainFirstBD105())
@@ -217,6 +225,57 @@ func TestRecoveryInclusiveReadsAreBD105SingleStoreOnly(t *testing.T) {
 			if strings.Contains(command, "--include-ephemeral") {
 				t.Errorf("%s: %s must not ask for --include-ephemeral: %q", shellVar, name, command)
 			}
+		}
+	}
+}
+
+// A supported older binary must keep its list filtering and legacy recovery.
+// In particular, an empty plain read is not a reason to send an unknown flag.
+func TestRecoveryKeepsLegacyListBehaviorWhenNarrowFlagIsAbsent(t *testing.T) {
+	for composition, command := range plainFirstCompositions(plainFirstBD105()) {
+		t.Run(composition, func(t *testing.T) {
+			ids, calls := (plainFirstRecovery{
+				legacyList: true, plainOneRow: "[]", ephemeral: "[]",
+				inclusiveOneRow: "[" + plainFirstNoHistory + "]",
+			}).run(t, command)
+			if len(ids) != 0 || strings.Contains(calls, "list --status in_progress --include-ephemeral") || !strings.Contains(calls, "list --help") {
+				t.Fatalf("legacy recovery served %v with calls:\n%s", ids, calls)
+			}
+		})
+	}
+}
+
+func TestRecoveryLegacyGraphAnchorUsesPlainCandidates(t *testing.T) {
+	ids, calls := (plainFirstRecovery{
+		legacyList: true, plainOneRow: "[" + plainFirstAnchorRow + "]",
+		plainWindow: "[" + plainFirstAnchorRow + "," + plainFirstDurableRow + "]",
+		ephemeral:   "[]",
+	}).run(t, plainFirstCompositions(plainFirstBD105())["combined"])
+	if !ids["durable-step"] || len(ids) != 1 || strings.Contains(calls, "list --status in_progress --include-ephemeral") || !strings.Contains(calls, "--limit=20") {
+		t.Fatalf("legacy candidates served %v with calls:\n%s", ids, calls)
+	}
+}
+
+func TestRecoveryCapabilityAndInclusiveReadFailuresPropagate(t *testing.T) {
+	for _, tc := range []struct{ name, help, inclusive, diagnostic string }{
+		{"help", "echo help-unavailable >&2; exit 42", "printf '[]'", "bd list --help failed"},
+		{"inclusive", "printf '%s' --include-ephemeral", "echo store-unreadable >&2; exit 42", "bd list --status in_progress failed"},
+	} {
+		for composition, command := range plainFirstCompositions(plainFirstBD105()) {
+			t.Run(tc.name+"/"+composition, func(t *testing.T) {
+				bd := `#!/bin/sh
+case "$*" in
+  "list --help") ` + tc.help + ` ;;
+  *--include-ephemeral*) ` + tc.inclusive + ` ;;
+  *) printf '[]' ;;
+esac
+`
+				res := runGeneratedQueryWithBD(t, command, map[string]string{"GC_SESSION_ID": plainFirstSession}, fakeGCReadyFails, bd)
+				assertQueryFailedLoudly(t, res, tc.diagnostic)
+				if res.exit != 42 {
+					t.Errorf("exit = %d, want original exit 42", res.exit)
+				}
+			})
 		}
 	}
 }

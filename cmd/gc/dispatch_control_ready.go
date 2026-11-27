@@ -301,7 +301,7 @@ func beadsToHookBeads(items []beads.Bead) []hookBead {
 func controlReadyFallbackReady(dir, cityPath string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
 	binding, relocated := controlGraphBinding(cityPath, dir)
 	if !relocated {
-		return controlReadyScopeShellReady(dir, env, includeEphemeral)
+		return controlReadyScopeShellReady(dir, cityPath, env, includeEphemeral)
 	}
 	graphRows, err := controlReadyLegReady(dir, binding, includeEphemeral)
 	if err != nil {
@@ -310,7 +310,7 @@ func controlReadyFallbackReady(dir, cityPath string, env map[string]string, incl
 	if !controlGraphRelicLeg(cityPath, dir) {
 		return graphRows, nil
 	}
-	scoped, err := controlReadyScopeShellReady(dir, env, includeEphemeral)
+	scoped, err := controlReadyScopeShellReady(dir, cityPath, env, includeEphemeral)
 	if err != nil {
 		return nil, err
 	}
@@ -343,9 +343,19 @@ func mergeControlReadyLegs(legs ...[]beads.Bead) []beads.Bead {
 }
 
 // controlReadyScopeShellReady is the scope leg: the batched ready scan taken by
-// shelling `bd` in the scope directory, exactly as it always was.
-func controlReadyScopeShellReady(dir string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
-	query := fmt.Sprintf("bd --readonly --sandbox ready --json --exclude-type=%s --limit=%d", controlReadyExcludeType, controlReadyFallbackLimit)
+// shelling `bd` in the scope directory.
+//
+// The read runs `bd --readonly --sandbox` except on a scope the shared
+// classifier (scopeUsesProxiedDoltMode) puts on a Dolt proxied-server, where bd
+// refuses strict --readonly (proxy.readonly.unsupported) and the read runs with
+// --sandbox alone. Such a read may start the workspace proxy or run bd's
+// maintenance, as any ordinary proxied bd read can.
+func controlReadyScopeShellReady(dir, cityPath string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
+	globalFlags := "--readonly --sandbox"
+	if scopeUsesProxiedDoltMode(cityPath, resolveStoreScopeRoot(cityPath, dir)) {
+		globalFlags = "--sandbox"
+	}
+	query := fmt.Sprintf("bd %s ready --json --exclude-type=%s --limit=%d", globalFlags, controlReadyExcludeType, controlReadyFallbackLimit)
 	if includeEphemeral {
 		query += " --include-ephemeral"
 	}
@@ -430,11 +440,11 @@ func controlReadyLegReady(dir string, binding beads.Store, includeEphemeral bool
 // dispatches against -- controlReadyLegSources applies the routing rule
 // controlBeadLedger resolves against -- so the queue and the mutation are the
 // same set. They must not diverge. A queue drawn from the work store while the
-// dispatch closes the binding's copy re-offers the same id every tick --
-// ProcessControl no-ops on the already-closed copy, and drainWorkflowServeWork
-// counts a no-op as progress -- so the drain loop never returns; and the beads
-// the dispatch CREATES (fanout fragments, retry attempts, drain units) would
-// land in a ledger the scan never reads, stalling the workflow at its first hop.
+// dispatch closes the binding's copy re-offers the same id every sweep --
+// ProcessControl no-ops on the already-closed copy, so drainWorkflowServeWork
+// pays a full dispatch on every sweep to skip it; and the beads the dispatch
+// CREATES (fanout fragments, retry attempts, drain units) would land in a
+// ledger the scan never reads, stalling the workflow at its first hop.
 func controlReadyLegsReady(dir, cityPath string, cfg *config.City) (ready []beads.Bead, ok bool, err error) {
 	sources, owned, err := controlReadyLegSourcesFn(dir, cityPath, cfg)
 	if err != nil {
