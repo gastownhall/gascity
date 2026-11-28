@@ -1079,6 +1079,7 @@ go_test(
         "allocator_backoff_test.go",
         "allocator_backstop_lane_test.go",
         "allocator_bucket_test.go",
+        "allocator_canonical_citystop_test.go",
         "allocator_census_test.go",
         "allocator_claimed_demand_test.go",
         "allocator_create_named_prerefactor_test.go",

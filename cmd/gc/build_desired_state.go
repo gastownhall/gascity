@@ -5635,12 +5635,14 @@ func selectOrPlanPoolSessionBeadAvoiding(
 		}
 	}
 	// Reuse an existing active/creating session bead. Skip drained and
-	// closed. Asleep is skipped too, with two carve-outs, each only when the
-	// row holds no assigned work: a lifecycle=one_shot session whose sleep
-	// reason is freeable, and a restart handoff still waiting for its fresh
-	// start, are reused through the wake path — see reusablePoolSessionInfo.
-	// Nothing in the reconciler closes orphaned asleep beads; an earlier
-	// version of this comment claimed it did.
+	// closed. Asleep is skipped too, with three carve-outs, each only when
+	// the row holds no assigned work: a lifecycle=one_shot session whose
+	// sleep reason is freeable, a restart handoff still waiting for its
+	// fresh start, and the canonical singleton pool holder parked by a city
+	// stop (#8364) — no fresh create can ever take that row's name — are
+	// reused through the wake path; see reusablePoolSessionInfo. Nothing in
+	// the reconciler closes orphaned asleep beads; an earlier version of
+	// this comment claimed it did.
 	for _, candidate := range reusablePoolSessionInfosForRequest(bp, cfgAgent, template, request, decisionTime, used) {
 		if desiredName := strings.TrimSpace(candidate.SessionNameMetadata); desiredName != "" {
 			if at, runsElsewhere := elsewhere[candidate.ID]; runsElsewhere {
