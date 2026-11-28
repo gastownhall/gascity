@@ -3601,6 +3601,9 @@ type ExtmsgAdapterInfo struct {
 	// AccountId Adapter account ID.
 	AccountId string `json:"account_id"`
 
+	// CommandNamespace gc command namespace declared at registration: member notices for this adapter's conversations tell agents to run gc <command_namespace> reply-current. Omitted when undeclared, in which case the lowercased provider is advertised.
+	CommandNamespace *string `json:"command_namespace,omitempty"`
+
 	// Name Adapter display name.
 	Name string `json:"name"`
 

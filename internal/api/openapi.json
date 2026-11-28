@@ -4278,6 +4278,10 @@
             "description": "Adapter account ID.",
             "type": "string"
           },
+          "command_namespace": {
+            "description": "gc command namespace declared at registration: member notices for this adapter's conversations tell agents to run gc \u003ccommand_namespace\u003e reply-current. Omitted when undeclared, in which case the lowercased provider is advertised.",
+            "type": "string"
+          },
           "name": {
             "description": "Adapter display name.",
             "type": "string"

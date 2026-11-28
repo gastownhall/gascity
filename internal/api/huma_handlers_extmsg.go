@@ -498,9 +498,10 @@ func (s *Server) humaHandleExtMsgTranscriptAck(ctx context.Context, input *ExtMs
 
 // extmsgAdapterInfo is the response shape for each entry in GET /v0/extmsg/adapters.
 type extmsgAdapterInfo struct {
-	Provider  string `json:"provider" doc:"Adapter provider key."`
-	AccountID string `json:"account_id" doc:"Adapter account ID."`
-	Name      string `json:"name" doc:"Adapter display name."`
+	Provider         string `json:"provider" doc:"Adapter provider key."`
+	AccountID        string `json:"account_id" doc:"Adapter account ID."`
+	Name             string `json:"name" doc:"Adapter display name."`
+	CommandNamespace string `json:"command_namespace,omitempty" doc:"gc command namespace declared at registration: member notices for this adapter's conversations tell agents to run gc <command_namespace> reply-current. Omitted when undeclared, in which case the lowercased provider is advertised."`
 }
 
 // humaHandleExtMsgAdapterList is the Huma-typed handler for GET /v0/extmsg/adapters.
@@ -526,9 +527,10 @@ func (s *Server) humaHandleExtMsgAdapterList(_ context.Context, _ *ExtMsgAdapter
 			name = a.Name()
 		}
 		items = append(items, extmsgAdapterInfo{
-			Provider:  k.Provider,
-			AccountID: k.AccountID,
-			Name:      name,
+			Provider:         k.Provider,
+			AccountID:        k.AccountID,
+			Name:             name,
+			CommandNamespace: reg.CommandNamespace(k),
 		})
 	}
 	return &ListOutput[extmsgAdapterInfo]{
