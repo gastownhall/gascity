@@ -482,11 +482,12 @@ func namedSessionBacks(cfg *config.City, agent *config.Agent) bool {
 }
 
 // onlyStrandedWork reports that info holds claims, and that every one would
-// stay on its closed row under the cascade's rule (no lane serves it): a
+// stay on its closed row under the cascade's rule (no lane serves it, or its
+// formula pinned it to the seat and no live detached probe holds it): a
 // close may land over them, keep them and alert (O5, revised). sw's rows are
-// read first, so a served claim among them answers false with no live read;
-// only then is the seat read live, which must agree. A failed read, or no
-// claim at all, reports false.
+// read first, so a releasable claim among them answers false with no live
+// read; only then is the seat read live, which must agree. A failed read, or
+// no claim at all, reports false.
 func onlyStrandedWork(sw *SeatWork, info sessionpkg.Info) bool {
 	scope := releaseScope(info, sw.Legs().cfg)
 	q := seatWorkQuery{scope: scope, statuses: seatWorkStatuses}
@@ -496,8 +497,14 @@ func onlyStrandedWork(sw *SeatWork, info sessionpkg.Info) bool {
 			return false
 		}
 		return !slices.ContainsFunc(hits, func(h seatWorkHit) bool {
-			_, served := releaseRoute(sw.Legs().cfg, h.bead, seat.fallback, laneCarried)
-			return served
+			if _, served := releaseRoute(sw.Legs().cfg, h.bead, seat.fallback, laneCarried); !served {
+				return false
+			}
+			if !seatBound(h.bead) {
+				return true
+			}
+			allowed, _ := detachedProbeAllowsOrphanRelease(h.bead)
+			return !allowed // a live detached probe still holds the pin
 		})
 	}
 	return stranded(sw.snapshot(q, false)) && stranded(sw.fresh(scope).match(q, false))

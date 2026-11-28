@@ -86,8 +86,8 @@ func asClose(sec section) section {
 
 // strandedOnlyProbe reads, for an orphan whose L5 still finds work after
 // its release, whether every claim left is one no lane serves under the
-// cascade's rule: an orphaned orphan's close then lands over them (closeStep
-// decides which), and the cascade keeps, stamps and alerts on them (O5,
+// cascade's rule, or one its formula pinned to the seat: an orphaned
+// orphan's close then lands over them (closeStep decides which), and the cascade keeps, stamps and alerts on them (O5,
 // revised).
 func strandedOnlyProbe(_ context.Context, r effectReads, v txView) (bool, error) {
 	c := v.It.Closing
@@ -398,7 +398,10 @@ func closeAround(ctx context.Context, a aroundCaps, run func() settlement) settl
 // phantom skips L5; a killed seat runs while its release would give a claim
 // back; an orphaned orphan while a claim is releasable or every claim is
 // stranded; a pool slot while its marker is aged (the repair) or empty (the
-// stamp). With no legs to read L5 through it runs nothing; a failed read
+// stamp). A declared continuation pin is neither a claim the release would
+// give back nor, when its gc.detached probe names a runtime, stranded work:
+// a seat holding only pins makes no progress and does not run. With no legs
+// to read L5 through it runs nothing; a failed read
 // runs, and the effect decides.
 func closeWorthRunning(a aroundCaps) bool {
 	c := a.it.Closing
@@ -415,9 +418,15 @@ func closeWorthRunning(a aroundCaps) bool {
 		return true
 	}
 	seat := releaseSeatOfInfo(c.Row)
-	// direct is the release's own lane rule: the killed seat's release
-	// stamps the seat's route (seatRoute), the orphan's none.
+	// direct is the release's own lane rule, for a claim the release could
+	// actually give back: a declared continuation pin stays seat-bound on
+	// every path, so a seat whose releasable work is only pins makes no
+	// progress and is not worth the effect. The killed seat's release stamps
+	// the seat's route (seatRoute), the orphan's none.
 	direct := func(b beads.Bead, fallback string) bool {
+		if beadmeta.IsContinuationPinned(b.Metadata) {
+			return false
+		}
 		_, ok := releaseRoute(cfg, b, fallback, laneDirect)
 		return ok
 	}
