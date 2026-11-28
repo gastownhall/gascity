@@ -580,6 +580,22 @@ func TestProjectLifecycleRuntimeLivenessProjection(t *testing.T) {
 			wantReconciledState: StateAwake,
 		},
 		{
+			// A suspend that landed mid-start keeps the awake projection
+			// that recoverRunningPendingCreate rolls the start back through.
+			name: "alive suspended runtime mid-start under an active hold heals to awake",
+			input: LifecycleInput{
+				Status:             "open",
+				StoredState:        "suspended",
+				HeldUntil:          now.Add(time.Hour).Format(time.RFC3339),
+				PendingCreateClaim: true,
+				Runtime:            RuntimeFacts{Observed: true, Alive: true},
+				Now:                now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+			wantHeld:            true,
+		},
+		{
 			name: "alive asleep runtime under an active hold heals to awake",
 			input: LifecycleInput{
 				Status:      "open",
