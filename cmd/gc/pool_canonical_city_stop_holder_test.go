@@ -296,3 +296,85 @@ func TestLegacyPersistentCanonicalPoolCityStopSleeperWakesUnderPartialRead(t *te
 		t.Fatal("canonical city-stop wake suppressed by the interactive sleep policy")
 	}
 }
+
+// Covers AC-3: the canonical city-stop revival neither starts the holder on
+// an unknown runtime, nor drains it there, nor wakes it past a deliberate
+// hold (an operator suspend, a wait, or a live or unreadable hold or
+// quarantine timer), and mints no replacement beside it. Each guard runs
+// beside its positive control, the same row unguarded, which the revival
+// wakes as a start candidate, so the table pins what blocks, not the shape.
+func TestAllocator_CanonicalCityStopHolderRevivalHonorsRuntimeAndHoldGuards(t *testing.T) {
+	future := allocNow.Add(time.Hour).Format(time.RFC3339)
+	for _, tc := range []struct {
+		label   string
+		meta    []string
+		unknown bool
+		partial bool
+		control bool
+	}{
+		{label: "control: a complete pass observes it gone and may start", control: true},
+		{label: "control: the unheld row wakes under a partial read", partial: true, control: true},
+		{label: "unknown runtime", unknown: true},
+		{label: "operator suspend", meta: []string{"sleep_intent", "user-hold", "held_until", future}},
+		{label: "live hold timer", meta: []string{"held_until", future}},
+		{label: "unreadable hold timer", meta: []string{"held_until", "not-a-time"}},
+		{label: "live quarantine", meta: []string{"quarantined_until", future}},
+		{label: "unreadable quarantine", meta: []string{"quarantined_until", "not-a-time"}},
+		{label: "wait hold", meta: []string{"wait_hold", "true"}},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			cfg := &config.City{Agents: []config.Agent{allocPoolAgent("worker", 1)}}
+			name := singletonRuntimeName(t, cfg, "worker")
+			meta := append([]string{
+				"template", "worker", "state", "asleep", "sleep_reason", "city-stop",
+				"pool_managed", "true", "session_name", name, "agent_name", "worker", "generation", "1",
+			}, tc.meta...)
+			f := newAllocFixture(t, cfg).sessions(sessionRow("gc-1", meta...)).demand("worker", "w-1")
+			f.noInventory = tc.unknown
+			f.in.Demand.StorePartial = tc.partial
+			d := f.decide()
+			if len(d.Plans) != 0 {
+				t.Fatalf("plans = %+v, want none beside the holder", d.Plans)
+			}
+			e := entryOf(t, d, "gc-1")
+			if tc.control {
+				if e.Desired != desireWake || e.Reason != "scaled:city-stop" || e.Liveness != livenessGone || !e.Liveness.startCandidate() {
+					t.Fatalf("unguarded holder = %s/%s liveness=%s, want wake/scaled:city-stop and a start candidate (trace %v)", e.Desired, e.Reason, e.Liveness, d.Trace)
+				}
+				return
+			}
+			if tc.unknown {
+				if e.Liveness.startCandidate() || e.Desired == desireDrain {
+					t.Fatalf("holder on unknown liveness = %s/%s start-candidate=%v, want neither started nor drained", e.Desired, e.Reason, e.Liveness.startCandidate())
+				}
+				return
+			}
+			if e.Desired == desireWake {
+				t.Fatalf("held holder = %s/%s, want no wake past its hold", e.Desired, e.Reason)
+			}
+		})
+	}
+}
+
+// Covers AC-3: on v2, patrols never start or close a canonical city-stop
+// holder whose hold timer cannot be read: an unreadable timer is a
+// deliberate hold.
+func TestSimCanonicalCityStopHolderUnreadableHoldNeitherStartsNorCloses(t *testing.T) {
+	holder := sessionRow("gc-1",
+		"template", "worker", "state", "asleep", "pool_managed", "true",
+		"session_name", "s-gc-1", "agent_name", "worker", "alias", "worker",
+		"generation", "1", "sleep_reason", "city-stop", "slept_at", rowAt(-time.Minute),
+		"held_until", "not-a-time")
+	work := beads.Bead{ID: "gw-1", Title: "work", Type: "task", Status: "open", Metadata: map[string]string{"gc.routed_to": "worker"}}
+	s := scripted(t, nil, holder, work)
+	s.cfg.Agents[0].MaxActiveSessions = intPtr(1)
+	for range 6 {
+		s.tick()
+		if s.object("s-gc-1") != 0 {
+			t.Fatalf("held holder started; row %v", s.gc1())
+		}
+		if got, err := s.legs[0].backing.Get("gc-1"); err != nil || got.Status == "closed" {
+			t.Fatalf("held holder closed or unreadable (err %v)", err)
+		}
+	}
+}
