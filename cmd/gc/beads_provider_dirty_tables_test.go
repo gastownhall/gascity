@@ -74,6 +74,29 @@ func TestRecoverBdInitFromDirtyTablesReRunsUntilInitSucceeds(t *testing.T) {
 	}
 }
 
+// A database that keeps refusing stops after the bound with an error that
+// keeps the last refusal and points the operator at the working set.
+func TestRecoverBdInitFromDirtyTablesBoundsReRuns(t *testing.T) {
+	var reinits int
+	var last error
+	err := recoverBdInitFromDirtyTables("gsp", errors.New(bdDirtyTablesErrText), func() error {
+		reinits++
+		last = fmt.Errorf("re-run %d: %s", reinits, bdDirtyTablesErrText)
+		return last
+	})
+	if reinits != maxBdInitDirtyTableRounds {
+		t.Fatalf("re-init runs = %d, want %d", reinits, maxBdInitDirtyTableRounds)
+	}
+	if !errors.Is(err, last) {
+		t.Fatalf("error = %v, want it to wrap the last refusal %v", err, last)
+	}
+	for _, want := range []string{`"gsp"`, strconv.Itoa(maxBdInitDirtyTableRounds) + " re-runs", "dolt_status"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, want it to mention %q", err, want)
+		}
+	}
+}
+
 // End-to-end through the entry point `gc rig add` actually calls: a rig whose
 // first init beads refused over a dirty working set is re-run in-process
 // instead of handing the operator beads' circular "run 'bd dolt commit'"
@@ -209,6 +232,40 @@ func TestInitBeadsForDirWithExecutorDirtyTablesRecoveryCommitsNothing(t *testing
 	for _, write := range []string{"DOLT_COMMIT", "DOLT_ADD", "DOLT_RESET"} {
 		if strings.Contains(strings.ToUpper(log), write) {
 			t.Fatalf("recovery issued %s against the scope database:\n%s", write, log)
+		}
+	}
+}
+
+// A database that never stops refusing must not spin forever, and the error
+// it ends with has to tell the operator what to look at.
+func TestInitBeadsForDirWithExecutorDirtyTablesRecoveryIsBounded(t *testing.T) {
+	cityDir := writeDirectServerBdCity(t)
+	rigDir := filepath.Join(cityDir, "rigs", "gascity-packs")
+	if err := os.MkdirAll(rigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls int
+	var last error
+	execute := func(_ string, _ []string, _ ...string) error {
+		calls++
+		last = fmt.Errorf("run %d: %s", calls, bdDirtyTablesErrText)
+		return last
+	}
+
+	err := initBeadsForDirWithExecutor(cityDir, rigDir, "gsp", "gsp", execute)
+	if err == nil {
+		t.Fatal("initBeadsForDirWithExecutor() = nil, want the terminal refusal")
+	}
+	if calls != 1+maxBdInitDirtyTableRounds {
+		t.Fatalf("provider init runs = %d, want %d (initial + %d re-runs)", calls, 1+maxBdInitDirtyTableRounds, maxBdInitDirtyTableRounds)
+	}
+	if !errors.Is(err, last) {
+		t.Fatalf("error = %v, want it to wrap the last refusal %v", err, last)
+	}
+	for _, want := range []string{`"gsp"`, strconv.Itoa(maxBdInitDirtyTableRounds) + " re-runs", "dolt_status"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, want it to mention %q", err, want)
 		}
 	}
 }
