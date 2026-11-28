@@ -256,6 +256,18 @@ func startedClaimParked(c seatWorkHit) (bool, error) {
 	return parked, nil
 }
 
+// startedClaimParkRoute names the park route a refused drain-ack offers for
+// the started claims it holds: continue them, or, for one that waits on a
+// person, file a human gate onto it and ack again. Go names the option; the
+// agent decides which applies.
+func startedClaimParkRoute(ids []string) string {
+	target := "<id>"
+	if len(ids) == 1 {
+		target = ids[0]
+	}
+	return "continue it, or, if it waits on a person, park it: gc bd gate create --type=human --blocks " + target + " --reason <why>, then ack again"
+}
+
 // keepsNamedIdentity reports whether the drain-ack release keeps b because it
 // is assigned to the seat's configured named identity, on the same dispatch
 // hold exception as keepsStarted. It stays out of keepsStarted on purpose:

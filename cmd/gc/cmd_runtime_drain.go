@@ -1310,7 +1310,7 @@ func releaseUnexecutedClaimsForSessionStore(
 		return drainAckOwnOperator
 	}
 	if held := releaseDrainAckClaims(legs, sessionBead, !caller.operator, drainAckReleaseBudget, stderr); len(held) > 0 {
-		return fmt.Sprintf("this session holds %s, which it started and has not finished: continue it (an operator acks from outside this session with --operator); nothing acknowledged", strings.Join(held, ", "))
+		return fmt.Sprintf("this session holds %s, which it started and has not finished: %s (an operator acks from outside this session with --operator); nothing acknowledged", strings.Join(held, ", "), startedClaimParkRoute(held))
 	}
 	return ""
 }
