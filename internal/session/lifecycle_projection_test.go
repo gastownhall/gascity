@@ -340,6 +340,7 @@ func TestProjectLifecycleRuntimeLivenessProjection(t *testing.T) {
 		wantRuntime         RuntimeProjection
 		wantReconciledState State
 		wantReset           bool
+		wantHeld            *bool
 	}{
 		{
 			name: "alive runtime heals advisory state to awake",
@@ -351,6 +352,25 @@ func TestProjectLifecycleRuntimeLivenessProjection(t *testing.T) {
 			},
 			wantRuntime:         RuntimeProjectionAlive,
 			wantReconciledState: StateAwake,
+		},
+		{
+			// PR #9355: a managed suspend leaves the runtime up for its
+			// user-hold drain to stop, so the row can be alive while
+			// suspended under its hold. Projecting it awake healed
+			// state=awake over the suspend on every tick, re-arming the
+			// drain loop; while the hold is in force the runtime stays
+			// projected alive but reconciles to suspended.
+			name: "alive suspended row under an in-force hold reconciles to suspended",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: string(StateSuspended),
+				HeldUntil:   now.Add(time.Hour).UTC().Format(time.RFC3339),
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateSuspended,
+			wantHeld:            heldBlockerPtr(true),
 		},
 		{
 			name: "dead active runtime heals to asleep and resets stale resume identity",
@@ -529,9 +549,15 @@ func TestProjectLifecycleRuntimeLivenessProjection(t *testing.T) {
 			if view.ResetContinuation != tt.wantReset {
 				t.Fatalf("ResetContinuation = %v, want %v", view.ResetContinuation, tt.wantReset)
 			}
+			if tt.wantHeld != nil && view.HasBlocker(BlockerHeld) != *tt.wantHeld {
+				t.Fatalf("HasBlocker(%q) = %v, want %v", BlockerHeld, view.HasBlocker(BlockerHeld), *tt.wantHeld)
+			}
 		})
 	}
 }
+
+// heldBlockerPtr marks a table row whose BlockerHeld outcome is asserted.
+func heldBlockerPtr(held bool) *bool { return &held }
 
 func TestProjectLifecycleMissingConfigBlocksWake(t *testing.T) {
 	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)

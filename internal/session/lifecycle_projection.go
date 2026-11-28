@@ -574,7 +574,7 @@ func ProjectLifecycle(input LifecycleInput) LifecycleView {
 	identity := projectIdentity(input, namedIdentity, baseState, continuityEligible)
 
 	wakeCauses := projectWakeCauses(input)
-	runtimeProjection, reconciledState, resetContinuation := projectRuntimeProjection(input, baseState, compatState, sleepReason, wakeCauses)
+	runtimeProjection, reconciledState, resetContinuation := projectRuntimeProjection(input, now, baseState, compatState, sleepReason, wakeCauses)
 	blockers, heldUntil, quarantinedUntil := projectBlockers(input, now, baseState, identity)
 	desired := projectDesiredState(input, terminal, blockers, wakeCauses)
 
@@ -721,12 +721,9 @@ func projectBlockers(input LifecycleInput, now time.Time, base BaseState, identi
 		blockers = appendUniqueBlocker(blockers, BlockerDuplicateCanonical)
 	}
 
-	var heldUntil time.Time
-	if t, err := time.Parse(time.RFC3339, strings.TrimSpace(input.HeldUntil)); err == nil && !t.IsZero() {
-		heldUntil = t
-		if now.Before(t) {
-			blockers = appendUniqueBlocker(blockers, BlockerHeld)
-		}
+	heldUntil, held := heldUntilActive(input.HeldUntil, now)
+	if held {
+		blockers = appendUniqueBlocker(blockers, BlockerHeld)
 	}
 
 	var quarantinedUntil time.Time
@@ -755,7 +752,19 @@ func projectBlockers(input LifecycleInput, now time.Time, base BaseState, identi
 // future consumer that reads a projection built without runtime facts.
 const unobservedCreatingTimeout = 15 * time.Minute
 
-func projectRuntimeProjection(input LifecycleInput, base BaseState, compat State, sleepReason string, wakeCauses []WakeCause) (RuntimeProjection, State, bool) {
+// heldUntilActive parses raw held_until metadata and reports the parsed time
+// and whether the hold is in force at now: the window BlockerHeld reports. An
+// empty or unparseable value is no hold, with a zero parsed time; a parseable
+// value is returned even once the hold has lapsed.
+func heldUntilActive(raw string, now time.Time) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(raw))
+	if err != nil || t.IsZero() {
+		return time.Time{}, false
+	}
+	return t, now.Before(t)
+}
+
+func projectRuntimeProjection(input LifecycleInput, now time.Time, base BaseState, compat State, sleepReason string, wakeCauses []WakeCause) (RuntimeProjection, State, bool) {
 	if !input.Runtime.Observed {
 		if base == BaseStateCreating && creatingUnobservedExpired(input) {
 			return RuntimeProjectionStaleCreating, StateAsleep, shouldResetContinuation(base, input, sleepReason)
@@ -763,6 +772,14 @@ func projectRuntimeProjection(input LifecycleInput, base BaseState, compat State
 		return RuntimeProjectionUnknown, compat, false
 	}
 	if input.Runtime.Alive {
+		// An operator's suspend leaves the runtime up for its user-hold drain
+		// to stop. While the hold is in force the row stays suspended instead
+		// of healing awake over the suspend (PR #9355).
+		if base == BaseStateSuspended {
+			if _, held := heldUntilActive(input.HeldUntil, now); held {
+				return RuntimeProjectionAlive, StateSuspended, false
+			}
+		}
 		return RuntimeProjectionAlive, StateAwake, false
 	}
 	if base == BaseStateNone || base == BaseStateClosed || base == BaseStateClosing {
