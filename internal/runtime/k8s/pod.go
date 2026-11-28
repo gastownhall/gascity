@@ -38,6 +38,24 @@ const (
 	// agentLaunchFileWrite writes the decoded $CMD to a launcher script in the
 	// launching user's home directory and leaves its path in $f.
 	agentLaunchFileWrite = `f="${HOME:-/tmp}/.gc-agent-launch.sh" && printf 'exec %s\n' "$CMD" > "$f" && chmod 0700 "$f"`
+
+	// agentLaunchFileWriteTrusted is agentLaunchFileWrite with claudeTrustPrep
+	// written ahead of the exec, so the launcher marks its own working
+	// directory trusted immediately before it starts the provider.
+	agentLaunchFileWriteTrusted = `f="${HOME:-/tmp}/.gc-agent-launch.sh" && printf '%s\nexec %s\n' '` + claudeTrustPrep + `' "$CMD" > "$f" && chmod 0700 "$f"`
+
+	// claudeTrustPrep records the current directory as trusted in Claude's
+	// state file, so the first-run trust dialog (whose default answer exits the
+	// session) never appears for the pod work directory. It runs inside the
+	// launcher, so it sees the provider's own user, HOME, CLAUDE_CONFIG_DIR and
+	// working directory, and it also covers a respawn. Only the entry for the
+	// current directory is set; the rest of the file keeps its content and mode.
+	// The text holds no single quote, so it can sit inside a single-quoted
+	// printf argument. A failure warns and still launches the provider.
+	claudeTrustPrep = `d="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; s="$d/.claude.json"; ` +
+		`mkdir -p "$d" && { [ -s "$s" ] || (umask 077; echo "{}" > "$s"); } && t=$(mktemp "$d/.claude.json.XXXXXX") && ` +
+		`jq --arg p "$PWD" ".projects[\$p].hasTrustDialogAccepted = true" "$s" > "$t" && ` +
+		`{ chmod --reference="$s" "$t"; mv -f "$t" "$s"; } || { rm -f "$t"; echo "gc: could not pre-trust $PWD in $s" >&2; }`
 )
 
 func controllerCityPath(cfgEnv map[string]string) string {
@@ -135,6 +153,10 @@ func agentCommandShellArgs(script string, cfg runtime.Config) []string {
 // record it writes before respawn. tmuxCommand is a fixed command selected by
 // the caller.
 func buildAgentLaunchCommand(cfg runtime.Config, tmuxCommand string, keepAlive bool, suExports string) string {
+	launchFileWrite := agentLaunchFileWrite
+	if podPreTrustsClaude(cfg) {
+		launchFileWrite = agentLaunchFileWriteTrusted
+	}
 	keepAliveSuffix := ""
 	if keepAlive {
 		keepAliveSuffix = " && sleep infinity"
@@ -143,7 +165,7 @@ func buildAgentLaunchCommand(cfg runtime.Config, tmuxCommand string, keepAlive b
 	if user := cfg.Env["LINUX_USERNAME"]; user != "" {
 		userScript := fmt.Sprintf(
 			`%sCMD=$(base64 -d) && %s && cd %s && %s "sh $f"%s`,
-			suExports, agentLaunchFileWrite, shellquote.Quote(projectedPodWorkDir(cfg)), tmuxCommand, keepAliveSuffix,
+			suExports, launchFileWrite, shellquote.Quote(projectedPodWorkDir(cfg)), tmuxCommand, keepAliveSuffix,
 		)
 		return fmt.Sprintf(
 			`printf '%%s' "$@" | su - %s -c %s`,
@@ -153,8 +175,34 @@ func buildAgentLaunchCommand(cfg runtime.Config, tmuxCommand string, keepAlive b
 
 	return fmt.Sprintf(
 		`CMD=$(printf '%%s' "$@" | base64 -d) && %s && %s "sh $f"%s`,
-		agentLaunchFileWrite, tmuxCommand, keepAliveSuffix,
+		launchFileWrite, tmuxCommand, keepAliveSuffix,
 	)
+}
+
+// podPreTrustsClaude reports whether the launcher should pre-trust the pod
+// work directory in Claude's state file: the command is Claude (by resolved
+// provider or executable name) and startup dialog handling is not opted out.
+func podPreTrustsClaude(cfg runtime.Config) bool {
+	if !runtime.ShouldAcceptStartupDialogs(cfg) {
+		return false
+	}
+	if cfg.ProviderName == "claude" {
+		return true
+	}
+	args := shellquote.Split(cfg.Command)
+	return len(args) > 0 && filepath.Base(args[0]) == "claude"
+}
+
+// podCredCopy is the entrypoint step that seeds $HOME/.claude from the mounted
+// credentials. For a dynamic user the copy runs as root, so when the launcher
+// pre-trusts the work directory it also hands the directory to that user, who
+// must be able to write Claude's state file there.
+func podCredCopy(cfg runtime.Config) string {
+	script := `mkdir -p $HOME/.claude && cp -rL /tmp/claude-secret/. $HOME/.claude/ 2>/dev/null; git config --global --add safe.directory '*' 2>/dev/null; `
+	if user := cfg.Env["LINUX_USERNAME"]; user != "" && podPreTrustsClaude(cfg) {
+		script += fmt.Sprintf(`chown -R %s "$HOME/.claude"; `, shellquote.Quote(user))
+	}
+	return script
 }
 
 // buildRespawnCommand builds the in-pod shell argv that respawns the agent in
@@ -327,7 +375,7 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 			linuxUsername,
 		)
 	}
-	credCopy := `mkdir -p $HOME/.claude && cp -rL /tmp/claude-secret/. $HOME/.claude/ 2>/dev/null; git config --global --add safe.directory '*' 2>/dev/null; `
+	credCopy := podCredCopy(cfg)
 	wsWait := ""
 	if !p.prebaked {
 		wsWait = `while [ ! -f /workspace/.gc-workspace-ready ]; do sleep 0.5; done; `
@@ -583,11 +631,14 @@ func buildPodEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, manag
 
 	// CLAUDE_CONFIG_DIR: use dynamic username home if LINUX_USERNAME is set,
 	// otherwise fall back to the baked-in gcagent user.
-	linuxUser := cfgEnv["LINUX_USERNAME"]
-	if linuxUser != "" {
-		env = append(env, corev1.EnvVar{Name: "CLAUDE_CONFIG_DIR", Value: "/home/" + linuxUser + "/.claude"})
-	} else {
-		env = append(env, corev1.EnvVar{Name: "CLAUDE_CONFIG_DIR", Value: "/home/gcagent/.claude"})
+	// A caller-supplied CLAUDE_CONFIG_DIR (already copied above) wins.
+	if _, set := cfgEnv["CLAUDE_CONFIG_DIR"]; !set {
+		linuxUser := cfgEnv["LINUX_USERNAME"]
+		if linuxUser != "" {
+			env = append(env, corev1.EnvVar{Name: "CLAUDE_CONFIG_DIR", Value: "/home/" + linuxUser + "/.claude"})
+		} else {
+			env = append(env, corev1.EnvVar{Name: "CLAUDE_CONFIG_DIR", Value: "/home/gcagent/.claude"})
+		}
 	}
 
 	// Inject GITHUB_TOKEN from optional K8s secret for git push in pods.
