@@ -78,6 +78,25 @@ func TestSessionCreateRefusesNonClientMetadata(t *testing.T) {
 	}
 }
 
+// TestSessionCreateRefusesClientOriginExplicitMarker: session_origin_explicit
+// is server-stamped by the configured-agent create; a client cannot supply it
+// on either kind, so it cannot make a provider chat's origin durable.
+func TestSessionCreateRefusesClientOriginExplicitMarker(t *testing.T) {
+	for _, body := range []string{
+		`{"kind":"agent","name":"myrig/worker","metadata":{"session_origin_explicit":"true"}}`,
+		`{"kind":"provider","name":"test-agent","metadata":{"session_origin_explicit":"true"}}`,
+	} {
+		fs := newSessionFakeState(t)
+		h := newTestCityHandlerWith(t, fs, New(fs))
+		before, _ := fs.cityBeadStore.ListOpen()
+		rec := beadRequest(t, h, "POST", cityURL(fs, "/sessions"), body)
+		after, _ := fs.cityBeadStore.ListOpen()
+		if rec.Code != http.StatusUnprocessableEntity || strings.Join(problemLocations(t, rec), ",") != "body.metadata.session_origin_explicit" || len(after) != len(before) {
+			t.Fatalf("%s: status %d (%s), beads %d -> %d: want 422 at body.metadata.session_origin_explicit, nothing created", body, rec.Code, rec.Body.String(), len(before), len(after))
+		}
+	}
+}
+
 // TestSessionCreateWritesClientMetadata (the #7742 review): POST /sessions,
 // agent and provider, writes the client's real_world_app_* keys with the
 // create itself, so the row carries them before the controller can see it
