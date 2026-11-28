@@ -382,6 +382,11 @@ func Attach(ctx context.Context, store beads.MoleculeTarget, recipe *formula.Rec
 			recipe.Steps[i].Metadata[beadmeta.RootStoreRefMetadataKey] = rootStoreRef
 		}
 	}
+	// The sub-DAG joins the parent's workflow: attempt beads inherit the
+	// attach bead's claimant exclusions (the AGENTS.md layering invariant),
+	// unioning — never overwriting — so a step that authors its own members
+	// keeps them. A no-op when the attach bead carries no exclusion.
+	inheritExcludedClaimants(recipe.Steps, parentBead.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
 
 	// Stamp idempotency key on the root step.
 	if opts.IdempotencyKey != "" && len(recipe.Steps) > 0 {
@@ -1198,13 +1203,20 @@ func InstantiateFragment(ctx context.Context, store beads.MoleculeTarget, recipe
 	}
 	opts.nativeStepTopologyPrepared = true
 	priorityOverride := clonePriority(opts.PriorityOverride)
-	if priorityOverride == nil {
-		root, err := store.Get(opts.RootID)
-		if err != nil {
-			return nil, fmt.Errorf("loading root bead %s: %w", opts.RootID, err)
-		}
-		priorityOverride = clonePriority(root.Priority)
+	// The root bead is always loaded exactly once: for priority when the
+	// caller did not force one, and always for the claimant exclusions every
+	// fragment bead inherits — a fragment joins an existing workflow (the
+	// AGENTS.md layering invariant), so an identity excluded on the root
+	// cannot claim fragment work either. inheritExcludedClaimants runs before
+	// the graph-apply branch so both creation paths stamp it.
+	rootBead, err := store.Get(opts.RootID)
+	if err != nil {
+		return nil, fmt.Errorf("loading root bead %s: %w", opts.RootID, err)
 	}
+	if priorityOverride == nil {
+		priorityOverride = clonePriority(rootBead.Priority)
+	}
+	inheritExcludedClaimants(recipe.Steps, rootBead.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
 	if IsGraphApplyEnabled() {
 		if applier, ok := beads.As[beads.GraphApplyStore](store); ok {
 			opts.PriorityOverride = priorityOverride

@@ -85,6 +85,7 @@ go_test(
         "retry_artifact_iteration_test.go",
         "retry_attempt_key_test.go",
         "retry_clone_worktree_evidence_test.go",
+        "retry_exclude_claimants_test.go",
         "retry_test.go",
         "root_view_test.go",
         "runtime_ralph_finalize_test.go",

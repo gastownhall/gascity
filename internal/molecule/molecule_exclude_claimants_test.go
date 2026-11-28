@@ -170,3 +170,117 @@ func TestInstantiateWithoutExclusionsLeavesMetadataUntouched(t *testing.T) {
 		t.Fatalf("root gc.initiator = %q, want launcher (unrelated RootMetadata must still land)", got)
 	}
 }
+
+// Attach grafts a retry sub-DAG onto a control bead that already carries the
+// workflow's exclusion (control beads are recipe steps, so Instantiate put it
+// there): every attempt bead inherits it.
+func TestAttachInheritsAttachBeadExclusion(t *testing.T) {
+	store := beads.NewMemStore()
+	attachBead, err := store.Create(beads.Bead{
+		Title:    "retry control",
+		Type:     "task",
+		Status:   "open",
+		Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "alice"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recipe := exclusionRecipe()
+	delete(recipe.Steps[0].Metadata, beadmeta.ExcludeClaimantsMetadataKey)
+	result, err := Attach(context.Background(), beadstest.GraphMolecule(store), recipe, attachBead.ID, AttachOptions{})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	if len(result.IDMapping) == 0 {
+		t.Fatal("Attach created no beads")
+	}
+	for stepID, beadID := range result.IDMapping {
+		b, err := store.Get(beadID)
+		if err != nil {
+			t.Fatalf("Get(%s for step %s): %v", beadID, stepID, err)
+		}
+		requireExcludes(t, b.Metadata, stepID, "alice", true)
+		requireExcludes(t, b.Metadata, stepID, "bob", false)
+	}
+}
+
+// A fan-out fragment joins an existing workflow, so its beads inherit the
+// root's exclusion — on both creation paths, and even when the caller forces
+// a priority (the root load must not be tied to the optional priority
+// feature). A fragment step that authors its own members keeps them
+// alongside the inherited ones.
+func TestInstantiateFragmentInheritsRootExclusion(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		graphApply bool
+		priority   *int
+	}{
+		{name: "per-bead inherited priority", graphApply: false, priority: nil},
+		{name: "per-bead forced priority", graphApply: false, priority: priorityPtr(5)},
+		{name: "graph-apply", graphApply: true, priority: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := IsGraphApplyEnabled()
+			SetGraphApplyEnabled(tc.graphApply)
+			t.Cleanup(func() { SetGraphApplyEnabled(prev) })
+			store := &graphApplySpyStore{MemStore: beads.NewMemStore()}
+			root, err := store.Create(beads.Bead{
+				Title:    "Workflow",
+				Type:     "task",
+				Status:   "open",
+				Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "alice"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fragment := &formula.FragmentRecipe{
+				Name: "expand",
+				Steps: []formula.RecipeStep{
+					{ID: "expand.work", Title: "Work"},
+					{ID: "expand.extra", Title: "Extra", Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "bob"}},
+				},
+				Entries: []string{"expand.work"},
+				Sinks:   []string{"expand.work"},
+			}
+			result, err := InstantiateFragment(context.Background(), beadstest.GraphMolecule(store), fragment, FragmentOptions{
+				RootID:           root.ID,
+				PriorityOverride: tc.priority,
+			})
+			if err != nil {
+				t.Fatalf("InstantiateFragment: %v", err)
+			}
+			if tc.graphApply {
+				if store.plan == nil {
+					t.Fatal("graph apply was not used")
+				}
+				for _, node := range store.plan.Nodes {
+					want := "alice"
+					if node.Key == "expand.extra" {
+						want = "alice,bob"
+					}
+					if got := node.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != want {
+						t.Errorf("%s gc.exclude_claimants = %q, want %q", node.Key, got, want)
+					}
+				}
+				return
+			}
+			assertFragmentExclusion(t, store.MemStore, result.IDMapping, "expand.work", "alice")
+			assertFragmentExclusion(t, store.MemStore, result.IDMapping, "expand.extra", "alice,bob")
+		})
+	}
+}
+
+func assertFragmentExclusion(t *testing.T, store *beads.MemStore, idMapping map[string]string, stepID, want string) {
+	t.Helper()
+	beadID, ok := idMapping[stepID]
+	if !ok {
+		t.Fatalf("no bead created for fragment step %s (mapping %v)", stepID, idMapping)
+	}
+	b, err := store.Get(beadID)
+	if err != nil {
+		t.Fatalf("Get(%s for step %s): %v", beadID, stepID, err)
+	}
+	if got := b.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != want {
+		t.Errorf("%s gc.exclude_claimants = %q, want %q", stepID, got, want)
+	}
+}
