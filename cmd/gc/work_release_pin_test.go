@@ -77,3 +77,58 @@ func TestReleaseListedKeepsAContinuationPinnedClaimOnEveryPath(t *testing.T) {
 		})
 	}
 }
+
+// An unpinned claim and a claim in a router-generated shared-drain group
+// (replaceable bookkeeping, never a formula's pin) go back on every release
+// path as they always have: reopened and unassigned, the drain claim's group
+// and affinity cleared in the release's one write, never left on a claimable
+// bead. The kept detached probe is the detached-hold paths' own outcome.
+func TestReleaseListedReleasesUnpinnedAndSharedDrainClaimsOnEveryPath(t *testing.T) {
+	for _, path := range releasePaths {
+		for _, claim := range []struct {
+			name string
+			meta map[string]string
+		}{
+			{"unpinned", map[string]string{beadmeta.RoutedToMetadataKey: "worker", beadmeta.RootBeadIDMetadataKey: "gc-root"}},
+			{"shared-drain group", map[string]string{
+				beadmeta.RoutedToMetadataKey:          "worker",
+				beadmeta.RootBeadIDMetadataKey:        "gc-root",
+				beadmeta.ContinuationGroupMetadataKey: beadmeta.SharedDrainContinuationGroupPrefix + "gc-ctl",
+				beadmeta.SessionAffinityMetadataKey:   beadmeta.SessionAffinityRequire,
+			}},
+		} {
+			t.Run(path.name+"/"+claim.name, func(t *testing.T) {
+				// A grouped claim's release must land in one write: the store
+				// refuses a metadata-only second write.
+				oneWrite := &failSecondWriteStore{MemStore: beads.NewMemStore()}
+				var store beads.Store = oneWrite.MemStore
+				grouped := claim.meta[beadmeta.ContinuationGroupMetadataKey] != ""
+				if grouped {
+					store = oneWrite
+				}
+				status := "in_progress"
+				if releasePolicies[path.why].startedKeeps {
+					status = "open"
+				}
+				b := createWork(t, store, status, "worker-dead", claim.meta)
+				oneWrite.updateCalls = 0
+
+				out := releaseListed([]seatWorkHit{{store: store, bead: b}}, path.why, releaseSeat{}, testPoolReleaseConfig(), ReleaseOpts{})
+
+				got, err := store.Get(b.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(out.Released) != 1 || got.Status != "open" || got.Assignee != "" {
+					t.Fatalf("why=%q status=%q assignee=%q, want released", out.Why[b.ID], got.Status, got.Assignee)
+				}
+				if got.Metadata[beadmeta.ContinuationGroupMetadataKey] != "" || got.Metadata[beadmeta.SessionAffinityMetadataKey] != "" {
+					t.Fatalf("group=%q affinity=%q, want both cleared", got.Metadata[beadmeta.ContinuationGroupMetadataKey], got.Metadata[beadmeta.SessionAffinityMetadataKey])
+				}
+				if grouped && oneWrite.updateCalls != 1 {
+					t.Fatalf("released in %d writes, want the group cleared in the release's one write", oneWrite.updateCalls)
+				}
+			})
+		}
+	}
+}
