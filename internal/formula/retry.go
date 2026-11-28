@@ -74,6 +74,11 @@ func expandRetry(step *Step) ([]*Step, error) {
 		beadmeta.OnExhaustedMetadataKey:  onExhausted,
 		beadmeta.ControlEpochMetadataKey: "1",
 	})
+	// gc.on_hard_fail rides the control only when set, so a step compiled
+	// without it is byte-identical to a step compiled before the key existed.
+	if step.Retry.OnHardFail != "" {
+		control.Metadata[beadmeta.OnHardFailMetadataKey] = step.Retry.OnHardFail
+	}
 	if kind := step.Metadata[beadmeta.KindMetadataKey]; kind != "" {
 		control.Metadata[beadmeta.OriginalKindMetadataKey] = kind
 	}

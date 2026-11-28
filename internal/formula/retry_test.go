@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
 )
 
 func TestApplyRetriesBasic(t *testing.T) {
@@ -261,6 +263,55 @@ func TestApplyRetriesFrozenSpecRoundTrips(t *testing.T) {
 			t.Errorf("frozen retry = %+v, want max_attempts=3", frozen.Retry)
 		}
 	})
+}
+
+// TestApplyRetriesStampsOnHardFail pins the on_hard_fail stamping contract: the
+// key rides the control bead only, and only when the formula sets it, so a step
+// compiled without it is byte-identical to today's compilation.
+func TestApplyRetriesStampsOnHardFail(t *testing.T) {
+	t.Parallel()
+
+	withHold := []*Step{
+		{
+			ID:    "review",
+			Title: "Review change",
+			Type:  "task",
+			Retry: &RetrySpec{MaxAttempts: 2, OnHardFail: "hold"},
+		},
+	}
+	got, err := ApplyRetries(withHold)
+	if err != nil {
+		t.Fatalf("ApplyRetries failed: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len(got) = %d, want 3 (control + spec + attempt)", len(got))
+	}
+	control, spec, attempt := got[0], got[1], got[2]
+	if control.Metadata[beadmeta.OnHardFailMetadataKey] != beadmeta.OnHardFailHold {
+		t.Fatalf("control gc.on_hard_fail = %q, want %q", control.Metadata[beadmeta.OnHardFailMetadataKey], beadmeta.OnHardFailHold)
+	}
+	if v, ok := spec.Metadata[beadmeta.OnHardFailMetadataKey]; ok {
+		t.Fatalf("spec bead must not carry gc.on_hard_fail, got %q", v)
+	}
+	if v, ok := attempt.Metadata[beadmeta.OnHardFailMetadataKey]; ok {
+		t.Fatalf("attempt bead must not carry gc.on_hard_fail, got %q", v)
+	}
+
+	without := []*Step{
+		{
+			ID:    "review",
+			Title: "Review change",
+			Type:  "task",
+			Retry: &RetrySpec{MaxAttempts: 2},
+		},
+	}
+	gotPlain, err := ApplyRetries(without)
+	if err != nil {
+		t.Fatalf("ApplyRetries(plain) failed: %v", err)
+	}
+	if v, ok := gotPlain[0].Metadata[beadmeta.OnHardFailMetadataKey]; ok {
+		t.Fatalf("control without on_hard_fail must not carry the key, got %q", v)
+	}
 }
 
 func TestApplyRetriesStampsControlForOnAttemptRoot(t *testing.T) {

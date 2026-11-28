@@ -798,6 +798,11 @@ type RetrySpec struct {
 	// OnExhausted controls the terminal outcome when a transient failure
 	// exhausts the attempt budget. Supported values: "hard_fail", "soft_fail".
 	OnExhausted string `json:"on_exhausted,omitempty" toml:"on_exhausted,omitempty"`
+
+	// OnHardFail controls the disposition when an attempt is classified as a
+	// hard failure. Supported values: "fail" (the default — the control closes
+	// hard-failed), "hold" (the control stays open for an operator release).
+	OnHardFail string `json:"on_hard_fail,omitempty" toml:"on_hard_fail,omitempty"`
 }
 
 // LoopSpec defines iteration over a body of steps.

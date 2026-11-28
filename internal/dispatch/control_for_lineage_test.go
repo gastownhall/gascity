@@ -3,6 +3,7 @@ package dispatch
 import (
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/formula"
 )
@@ -64,6 +65,72 @@ func controlBead(id, stepRef, stepID string) beads.Bead {
 		"gc.step_ref": stepRef,
 		"gc.step_id":  stepID,
 	}}
+}
+
+// TestBuildAttemptRecipeChildInheritsOnHardFail covers the re-spawn copy site:
+// a ralph body child with its own [steps.retry] must carry gc.on_hard_fail onto
+// the nested control minted for every outer iteration, exactly as it carries
+// gc.on_exhausted — and must not mint the key when the child leaves it unset.
+func TestBuildAttemptRecipeChildInheritsOnHardFail(t *testing.T) {
+	t.Parallel()
+
+	findChild := func(recipe *formula.Recipe) *formula.RecipeStep {
+		for i := range recipe.Steps {
+			if recipe.Steps[i].ID == "mol.outer.iteration.2.inner" {
+				return &recipe.Steps[i]
+			}
+		}
+		return nil
+	}
+
+	outer := func(child *formula.Step) *formula.Step {
+		return &formula.Step{
+			ID:       "outer",
+			Type:     "task",
+			Ralph:    &formula.RalphSpec{MaxAttempts: 3},
+			Children: []*formula.Step{child},
+		}
+	}
+	control := beads.Bead{
+		ID: "gc-ctl",
+		Metadata: map[string]string{
+			"gc.kind":     "ralph",
+			"gc.step_id":  "outer",
+			"gc.step_ref": "mol.outer",
+		},
+	}
+
+	t.Run("hold rides the nested retry control", func(t *testing.T) {
+		t.Parallel()
+		child := &formula.Step{
+			ID:    "inner",
+			Type:  "task",
+			Retry: &formula.RetrySpec{MaxAttempts: 2, OnHardFail: "hold"},
+		}
+		nested := findChild(buildAttemptRecipe(outer(child), control, 2))
+		if nested == nil {
+			t.Fatal("nested child control missing from attempt recipe")
+		}
+		if got := nested.Metadata[beadmeta.OnHardFailMetadataKey]; got != beadmeta.OnHardFailHold {
+			t.Fatalf("nested control gc.on_hard_fail = %q, want %q", got, beadmeta.OnHardFailHold)
+		}
+	})
+
+	t.Run("unset stays unset", func(t *testing.T) {
+		t.Parallel()
+		child := &formula.Step{
+			ID:    "inner",
+			Type:  "task",
+			Retry: &formula.RetrySpec{MaxAttempts: 2},
+		}
+		nested := findChild(buildAttemptRecipe(outer(child), control, 2))
+		if nested == nil {
+			t.Fatal("nested child control missing from attempt recipe")
+		}
+		if v, ok := nested.Metadata[beadmeta.OnHardFailMetadataKey]; ok {
+			t.Fatalf("nested control without on_hard_fail must not carry the key, got %q", v)
+		}
+	})
 }
 
 // stampedAttempt builds an attempt-root candidate carrying gc.control_for.

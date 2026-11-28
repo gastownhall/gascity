@@ -268,6 +268,7 @@ const (
 	NativeStepDependenciesMetadataKey   = "gc.native_step_dependencies.v1"
 	NextAttemptMetadataKey              = "gc.next_attempt"
 	OnExhaustedMetadataKey              = "gc.on_exhausted"
+	OnHardFailMetadataKey               = "gc.on_hard_fail"
 	OnFailMetadataKey                   = "gc.on_fail"
 	OriginalKindMetadataKey             = "gc.original_kind"
 	OutcomeBeadIDMetadataKey            = "gc.outcome_bead_id"
@@ -726,6 +727,7 @@ var KnownMetadataKeys = []string{
 	NextAttemptMetadataKey,
 	OnExhaustedMetadataKey,
 	OnFailMetadataKey,
+	OnHardFailMetadataKey,
 	OriginalKindMetadataKey,
 	OutcomeBeadIDMetadataKey,
 	OutcomeMetadataKey,

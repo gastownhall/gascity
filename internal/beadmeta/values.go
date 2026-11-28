@@ -139,6 +139,16 @@ const (
 	DispositionControlQuarantine = "control_quarantined"
 )
 
+// Values of OnHardFailMetadataKey ("gc.on_hard_fail"), which selects the
+// disposition applied when an attempt fails hard. The empty string is the
+// default and behaves exactly like OnHardFailFail: the control closes
+// hard-failed. OnHardFailHold keeps the control open for an operator release
+// instead.
+const (
+	OnHardFailFail = "fail"
+	OnHardFailHold = "hold"
+)
+
 // Values of FanoutModeMetadataKey ("gc.fanout_mode").
 const (
 	FanoutModeParallel   = "parallel"
