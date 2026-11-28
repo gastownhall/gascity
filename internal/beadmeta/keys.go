@@ -233,21 +233,35 @@ const (
 	FanoutStateMetadataKey               = "gc.fanout_state"
 	FinalDispositionMetadataKey          = "gc.final_disposition"
 	FinalizerBeadIDMetadataKey           = "gc.finalizer_bead_id"
-	ForEachMetadataKey                   = "gc.for_each"
-	FormulaMetadataKey                   = "gc.formula"
-	FormulaContractMetadataKey           = "gc.formula_contract"
-	FormulaHashMetadataKey               = "gc.formula_hash"
-	FormulaNameMetadataKey               = "gc.formula_name"
-	FormulaSourceMetadataKey             = "gc.formula_source"
-	GateTypeMetadataKey                  = "gc.gate_type" // declared [steps.gate] type, stamped verbatim: gc stores have no gate-condition column
-	GCExemptMetadataKey                  = "gc.gc_exempt"
-	Graphv2RootKeyMetadataKey            = "gc.graphv2_root_key"
-	IdempotencyKeyMetadataKey            = "gc.idempotency_key"
-	InputConvoyIDMetadataKey             = "gc.input_convoy_id"
-	InstantiatingMetadataKey             = "gc.instantiating"
-	IterationMetadataKey                 = "gc.iteration"
-	ItemRootKeyMetadataKey               = "gc.item_root_key"
-	KindMetadataKey                      = "gc.kind"
+	// HeldAttemptMetadataKey records the attempt number a hold-configured
+	// retry control is held at: the latest attempt failed hard and the control
+	// waits for an operator release (gc.hold_release) instead of closing. A
+	// value equal to the latest attempt also marks the hold as already
+	// recorded, keeping repeat sweeps write-free.
+	HeldAttemptMetadataKey = "gc.held_attempt"
+	// HoldReleaseMetadataKey carries the operator's release decision
+	// ("retry" or "fail", see HoldRelease* values) for a held retry control;
+	// HoldReleaseAttemptMetadataKey binds that decision to the attempt it was
+	// made for, so a release left over from an earlier hold cannot act on a
+	// later one. Only ReleaseHeldControl writes them; the dispatcher consumes
+	// them on the sweep after the release.
+	HoldReleaseMetadataKey        = "gc.hold_release"
+	HoldReleaseAttemptMetadataKey = "gc.hold_release_attempt"
+	ForEachMetadataKey            = "gc.for_each"
+	FormulaMetadataKey            = "gc.formula"
+	FormulaContractMetadataKey    = "gc.formula_contract"
+	FormulaHashMetadataKey        = "gc.formula_hash"
+	FormulaNameMetadataKey        = "gc.formula_name"
+	FormulaSourceMetadataKey      = "gc.formula_source"
+	GateTypeMetadataKey           = "gc.gate_type" // declared [steps.gate] type, stamped verbatim: gc stores have no gate-condition column
+	GCExemptMetadataKey           = "gc.gc_exempt"
+	Graphv2RootKeyMetadataKey     = "gc.graphv2_root_key"
+	IdempotencyKeyMetadataKey     = "gc.idempotency_key"
+	InputConvoyIDMetadataKey      = "gc.input_convoy_id"
+	InstantiatingMetadataKey      = "gc.instantiating"
+	IterationMetadataKey          = "gc.iteration"
+	ItemRootKeyMetadataKey        = "gc.item_root_key"
+	KindMetadataKey               = "gc.kind"
 	// CompletionFactsConvergedMetadataKey stamps a graph.v2 workflow root whose
 	// completion facts the completions backstop has fully reconciled: the root
 	// is closed, every listed step is closed, and every emittable fact is in
@@ -699,6 +713,9 @@ var KnownMetadataKeys = []string{
 	FanoutStateMetadataKey,
 	FinalDispositionMetadataKey,
 	FinalizerBeadIDMetadataKey,
+	HeldAttemptMetadataKey,
+	HoldReleaseMetadataKey,
+	HoldReleaseAttemptMetadataKey,
 	ForEachMetadataKey,
 	FormulaMetadataKey,
 	FormulaContractMetadataKey,

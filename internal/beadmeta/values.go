@@ -149,6 +149,15 @@ const (
 	OnHardFailHold = "hold"
 )
 
+// Values of HoldReleaseMetadataKey ("gc.hold_release"): the operator's
+// decision on a held retry control. HoldReleaseRetry grants exactly one more
+// attempt; HoldReleaseFail settles the control through today's hard-fail
+// close.
+const (
+	HoldReleaseRetry = "retry"
+	HoldReleaseFail  = "fail"
+)
+
 // Values of FanoutModeMetadataKey ("gc.fanout_mode").
 const (
 	FanoutModeParallel   = "parallel"

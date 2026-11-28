@@ -181,6 +181,12 @@ func processAttemptControl(store beads.GraphStore, bead beads.Bead, opts Process
 		return ControlResult{Processed: true, Action: "pass", Skipped: scopeResult.Skipped}, nil
 
 	case attemptHardFail:
+		if strategy.kind == "retry" {
+			held, result, err := holdRetryControlOnHardFail(store, bead, attemptNum, eval, attemptLog, opts)
+			if held || err != nil {
+				return result, err
+			}
+		}
 		closeMetadata := map[string]string{
 			beadmeta.AttemptLogMetadataKey:       attemptLog,
 			beadmeta.OutcomeMetadataKey:          beadmeta.OutcomeFail,
