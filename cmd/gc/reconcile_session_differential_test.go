@@ -1529,6 +1529,25 @@ func parityFixtures() []parityFixture {
 			Rows: []parityRow{awake("last_woke_at", at(-time.Hour))}, Work: assigned, Runtimes: []simRuntime{live},
 		},
 		{
+			// A work-scoped adhoc row (issue #6794) idle an hour with no
+			// work, its orphan drain requested a minute before the fixture
+			// (the row's v2 stop request): both complete the reclaim — the
+			// runtime stops and the row closes — where the manual keep this
+			// row once wrongly earned never let it.
+			Name: "a work-scoped idle row with no work is reclaimed", Behaviors: []string{"SESSION-RECON-015"},
+			Rows: []parityRow{sessionRow("gc-w",
+				"template", "worker", "state", "awake", "session_name", "s-gc-w",
+				"agent_name", "worker-adhoc-1", "alias", "worker-adhoc-1",
+				"session_origin", "ephemeral", "work_scoped", "true",
+				"instance_token", "tok-gc-w",
+				"last_woke_at", at(-time.Hour), "detached_at", at(-time.Hour),
+				"drain_intent_reason", "orphaned", "drain_intent_at", at(-time.Minute), "drain_intent_incarnation", "1",
+				"generation", "1")},
+			City:     napping,
+			Runtimes: []simRuntime{{id: "gc-w", epoch: "1", token: "tok-gc-w"}}, Idle: []string{"gc-w"},
+			Explain: map[string]string{"provider:SetMeta s-gc-w": "drain-env-clears", "provider:RemoveMeta s-gc-w": "drain-env-clears"},
+		},
+		{
 			// An always named session idle past sleep_after_idle, its
 			// activity an hour old as the observation lane reads it (C6a2b):
 			// both begin its idle drain and write the latch, which is
@@ -2494,6 +2513,69 @@ func TestWorkScopedAsyncCreateStartsWithoutDemand(t *testing.T) {
 			out := world.run(t)
 			if out.actions["Start s-gc-w"] == 0 {
 				t.Fatalf("%s never started the work-scoped pending create at zero demand (actions: %v)", world.name, out.actions)
+			}
+		})
+	}
+}
+
+// TestSessionDifferential_WorkScopedIdleRowReclaimed pins issue #6794's
+// reclaim half in both reconcilers: a work-scoped adhoc row that is awake,
+// has been idle for an hour, and holds no work is reclaimed through the
+// ordinary orphan drain — its runtime is stopped and its row closes. At
+// base the row reclassifies as manual on the first tick and is then
+// desired-every-tick with no drain, which is the leak.
+func TestSessionDifferential_WorkScopedIdleRowReclaimed(t *testing.T) {
+	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
+	row := sessionRow("gc-w",
+		"template", "worker", "state", "awake", "session_name", "s-gc-w",
+		"agent_name", "worker-adhoc-1", "alias", "worker-adhoc-1",
+		"session_origin", "ephemeral", "work_scoped", "true",
+		"instance_token", "tok-gc-w",
+		"last_woke_at", at(-time.Hour), "detached_at", at(-time.Hour),
+		"generation", "1")
+	f := parityFixture{
+		Name:      "work-scoped idle row with no work is reclaimed",
+		Behaviors: []string{"SESSION-RECON-015"},
+		Rows:      []parityRow{row},
+		Runtimes:  []simRuntime{{id: "gc-w", epoch: "1", token: "tok-gc-w"}},
+		Idle:      []string{"gc-w"},
+		City: func() *config.City {
+			cfg := workerCity(3)
+			cfg.Agents[0].SleepAfterIdle = "5m"
+			return cfg
+		},
+	}
+	cityPath := t.TempDir()
+	rows := f.beads()
+	for _, world := range []struct {
+		name string
+		run  func(t *testing.T) parityOutcome
+	}{
+		{"legacy", func(t *testing.T) parityOutcome { return legacyParity(t, f, cityPath, rows) }},
+		{"v2", func(t *testing.T) parityOutcome {
+			// v2 spaces a drain by its signal grace (one patrol), so at the
+			// harness's frozen clock the first settle only begins it. Advance
+			// past the grace, as the controller's clock does, and let the
+			// drain complete.
+			w := newV2World(t, f, cityPath, rows, nil, "", nil)
+			if row, ok := w.settle(t, f.Name).rows["gc-w"]; !ok || row.Status != "closed" {
+				w.s.advance(2 * simPatrol)
+			}
+			return w.settle(t, f.Name)
+		}},
+	} {
+		t.Run(world.name, func(t *testing.T) {
+			out := world.run(t)
+			row, ok := out.rows["gc-w"]
+			if !ok || row.Status != "closed" {
+				status := "<absent>"
+				if ok {
+					status = row.Status
+				}
+				t.Fatalf("%s did not reclaim the idle work-scoped row (status %q, actions: %v)", world.name, status, out.actions)
+			}
+			if out.actions["Stop s-gc-w"] == 0 {
+				t.Fatalf("%s never stopped the idle work-scoped row's runtime (actions: %v)", world.name, out.actions)
 			}
 		})
 	}
