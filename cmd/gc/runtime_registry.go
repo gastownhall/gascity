@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -95,12 +96,14 @@ func buildRuntimeRegistry() *registry.Registry {
 	// tmux stays the default; select "herdr" per-agent/city to pilot it. See
 	// internal/runtime/herdr-provider-design.md. Agents run on the host, and
 	// runPreStart executes cfg.PreStart there before the agent is created.
+	// The herdr session is named after the city; with no city name there is
+	// none to use, and herdr's own "default" session is the user's, whose
+	// socket and `herdr session stop` this provider would then address.
 	must(r.Register("herdr", func(_ string, sc config.SessionConfig, cityName, cityPath string) (runtime.Provider, error) {
-		session := cityName
-		if session == "" {
-			session = "default"
+		if strings.TrimSpace(cityName) == "" {
+			return nil, errors.New(`herdr session provider needs a city name to name its herdr session; refusing to fall back to herdr's "default" session`)
 		}
-		return sessionherdr.New(session, providerStateDir("herdr", cityPath), cityPath, sc.SetupTimeoutDuration(), sc.SetupMaxTimeoutDuration()), nil
+		return sessionherdr.New(cityName, providerStateDir("herdr", cityPath), cityPath, sc.SetupTimeoutDuration(), sc.SetupMaxTimeoutDuration()), nil
 	}, hostFilesystemAndPreStart))
 	must(r.Register("hybrid", func(_ string, sc config.SessionConfig, cityName, cityPath string) (runtime.Provider, error) {
 		return newHybridProvider(sc, cityName, cityPath)

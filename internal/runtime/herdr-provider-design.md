@@ -129,6 +129,13 @@ exhaustion; bead az-405 has the full evidence trail). The adapter was rewritten 
 
 ### Operational gotchas (learned in production, 2026-07-26)
 
+- **Version floor:** herdr ≥0.7.5 needs gc ≥ v1.5.0. Earlier gc releases issue the
+  removed `agent start --no-focus --tab --cwd --env` grammar, so every Start fails
+  after placement (#4914).
+- The herdr session is named after the city. The `herdr` runtime refuses to construct
+  with an empty city name rather than address herdr's `default` session, which is the
+  user's own (`cmd/gc/runtime_registry.go`).
+
 - herdr **restores the saved layout** (`~/.config/herdr/sessions/<name>/session.json`)
   on server start — after a storm or provider era, archive/delete it or you boot into
   dozens of stale panes (the reaper cleans bound ones; foreign ones need `pane close`).
