@@ -955,9 +955,10 @@ retry control does not close when an attempt fails hard. It stays open, so
 the steps that need it stay blocked, the workflow root stays open, and
 `workflow-finalize` keeps waiting. The control records the attempt as
 `gc.held_attempt = N`, and the control dispatcher reports it as pending with
-a reason that names the attempt's `gc.failure_reason` and the command that
-releases it. That reason reaches `gc.control_pending_reason` and the
-`control.stalled` event.
+a reason that names the command that releases it, then the attempt's
+`gc.failure_reason`. That reason reaches `gc.control_pending_reason` and the
+`control.stalled` event, which both cut it at 512 bytes; a long
+`gc.failure_reason` is cut, the command is not.
 
 After fixing the cause, the operator records a decision:
 
@@ -966,17 +967,36 @@ gc convoy release <control-bead-id> --retry   # spawn attempt N+1
 gc convoy release <control-bead-id> --fail    # close the control as a hard failure
 ```
 
-- `--retry` grants exactly one more attempt, even past `max_attempts`; that
-  attempt is classified as usual and holds again if it fails hard.
+- `--retry` grants exactly one more attempt, even past `max_attempts`. That
+  attempt is classified as usual. If it fails hard, the control holds again.
+  If it fails transiently, the next attempt spawns only while the failed
+  attempt's number is below `max_attempts`; otherwise `on_exhausted` applies
+  as for any retry, and the control does not hold. With `max_attempts = 1`,
+  that is every released attempt.
 - `--fail` closes the control exactly as without the hold, and the run
   settles through the finalizer.
 
-The command only records the decision (`gc.hold_release`,
-`gc.hold_release_attempt`); the control dispatcher carries it out. It
-refuses, and writes nothing, when the control is not holding its latest
-attempt or its workflow root is canceled or settled. A held control under
-a canceled or closed root closes `canceled` or `skipped` like any other
-control. A control in the teardown tail never holds.
+The command only records the decision, as `gc.hold_release.<N>` for held
+attempt N, and prints N (`Released <control-bead-id> attempt <N>: retry`);
+the control dispatcher carries it out. A held attempt takes one decision.
+The command refuses, and writes nothing, when the control is not
+holding its latest attempt, when the held attempt was already released, or
+when its workflow root is canceled or settled. Each attempt's decision has a
+key of its own and stays on the control, and the dispatcher stops reading it
+once a later attempt exists. So a release decides only the attempt it
+checked, even when its write lands after a later attempt exists. A held
+control under a canceled or closed root closes `canceled` or `skipped` like
+any other control. A control in the teardown tail never holds.
+
+Whether two releases of one held attempt issued at the same moment can both
+be recorded depends on the bead store's conditional writes
+(`[beads] conditional_writes`):
+
+| Bead store | Two releases issued at once | How the decision is written |
+|---|---|---|
+| Makes conditional writes (`auto` or `require` on a capable store) | The second is refused | In one write that lands only if the control is unchanged since the checks; if it changed, the command checks again, and refuses if the control now holds a later attempt |
+| Cannot make them (`off`, an `exec:` store, or a bd without `--if-revision`) | Both can report success; only one is carried out | In one write that lands even if the control changed since the checks |
+| `require` on a store that cannot make them | Both are refused, like every release | Not at all |
 
 `retry` must not be combined with `check`, `loop`, `on_complete`, `gate`,
 `expand`, or `children`.

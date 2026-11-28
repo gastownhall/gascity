@@ -25,7 +25,13 @@ A retry step with on_hard_fail = "hold" keeps its control open when an
 attempt fails hard, so the run stays live instead of settling failed.
 After fixing the cause, record the decision: --retry grants one more
 attempt, --fail closes the control as a hard failure and lets the run
-settle. The control dispatcher carries the decision out on its next pass.`,
+settle. The control dispatcher carries the decision out on its next pass.
+The command prints the held attempt it recorded the decision for.
+A held attempt takes one decision: once a release of it is recorded, a
+second is refused. On a bead store without conditional writes
+([beads] conditional_writes = "off", an exec store, or a bd without
+--if-revision), two releases issued at the same moment can both report
+success, and only one of them is carried out.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			decision := beadmeta.HoldReleaseFail
@@ -68,15 +74,17 @@ func cmdConvoyRelease(beadID, decision string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// releaseHeldControlInGraph records decision on the held control beadID, then
-// pokes the control dispatcher to carry it out. A refused release writes
-// nothing and issues no poke. A failed poke leaves the recorded release for
-// the dispatcher's next pass and is reported as a warning.
+// releaseHeldControlInGraph records decision on the held control beadID,
+// prints the held attempt it was recorded for, then pokes the control
+// dispatcher to carry it out. A refused release writes nothing, prints
+// nothing to stdout and issues no poke. A failed poke leaves the recorded
+// release for the dispatcher's next pass and is reported as a warning.
 func releaseHeldControlInGraph(cityPath string, graph beads.GraphStore, beadID, decision string, stdout, stderr io.Writer) error {
-	if err := dispatch.ReleaseHeldControl(graph, beadID, decision); err != nil {
+	attempt, err := dispatch.ReleaseHeldControl(graph, beadID, decision)
+	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "Released %s: %s\n", beadID, decision) //nolint:errcheck // best-effort stdout
+	fmt.Fprintf(stdout, "Released %s attempt %d: %s\n", beadID, attempt, decision) //nolint:errcheck // best-effort stdout
 	if err := convoyReleasePoke(cityPath); err != nil && !noteWorkerSitePoke(stderr, "gc convoy release", err) {
 		fmt.Fprintf(stderr, "gc convoy release: warning: control dispatcher not poked (%v); the release applies on its next pass\n", err) //nolint:errcheck // best-effort stderr
 	}

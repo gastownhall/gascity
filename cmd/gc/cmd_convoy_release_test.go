@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"maps"
 	"strings"
 	"testing"
 
@@ -85,11 +86,8 @@ func TestConvoyReleaseRetryStampsAndPokes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get control: %v", err)
 	}
-	if got := control.Metadata[beadmeta.HoldReleaseMetadataKey]; got != beadmeta.HoldReleaseRetry {
-		t.Fatalf("%s = %q, want retry", beadmeta.HoldReleaseMetadataKey, got)
-	}
-	if got := control.Metadata[beadmeta.HoldReleaseAttemptMetadataKey]; got != "1" {
-		t.Fatalf("%s = %q, want 1", beadmeta.HoldReleaseAttemptMetadataKey, got)
+	if got := control.Metadata[beadmeta.HoldReleaseMetadataKey(1)]; got != beadmeta.HoldReleaseRetry {
+		t.Fatalf("%s = %q, want retry", beadmeta.HoldReleaseMetadataKey(1), got)
 	}
 	if control.Status != "open" {
 		t.Fatalf("control status = %q, want open: the dispatcher, not the CLI, carries the release out", control.Status)
@@ -97,8 +95,8 @@ func TestConvoyReleaseRetryStampsAndPokes(t *testing.T) {
 	if *pokes != 1 {
 		t.Fatalf("pokes = %d, want 1", *pokes)
 	}
-	if !strings.Contains(stdout.String(), controlID) {
-		t.Fatalf("stdout = %q, want it to name %s", stdout.String(), controlID)
+	if want := "Released " + controlID + " attempt 1: retry\n"; stdout.String() != want {
+		t.Fatalf("stdout = %q, want %q: the control and the held attempt the release decided", stdout.String(), want)
 	}
 }
 
@@ -119,11 +117,39 @@ func TestConvoyReleaseRefusesControlNotHeld(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get control: %v", err)
 	}
-	if len(after.Metadata) != len(before.Metadata) || after.Metadata[beadmeta.HoldReleaseMetadataKey] != "" {
+	if !maps.Equal(after.Metadata, before.Metadata) {
 		t.Fatalf("refused release changed the control metadata: %v -> %v", before.Metadata, after.Metadata)
 	}
 	if *pokes != 0 {
 		t.Fatalf("pokes = %d, want 0 for a refused release", *pokes)
+	}
+}
+
+func TestConvoyReleaseRefusesSecondDecision(t *testing.T) {
+	clearGCEnv(t)
+	pokes := stubConvoyReleasePoke(t)
+	store, controlID := newHeldControlStore(t, true)
+	if err := releaseHeldControlInGraph(t.TempDir(), beadstest.Graph(store), controlID, beadmeta.HoldReleaseRetry, io.Discard, io.Discard); err != nil {
+		t.Fatalf("first release: %v", err)
+	}
+
+	var stdout bytes.Buffer
+	err := releaseHeldControlInGraph(t.TempDir(), beadstest.Graph(store), controlID, beadmeta.HoldReleaseFail, &stdout, io.Discard)
+	if !errors.Is(err, dispatch.ErrControlNotHeld) {
+		t.Fatalf("second release err = %v, want ErrControlNotHeld", err)
+	}
+	control, err := store.Get(controlID)
+	if err != nil {
+		t.Fatalf("get control: %v", err)
+	}
+	if got := control.Metadata[beadmeta.HoldReleaseMetadataKey(1)]; got != beadmeta.HoldReleaseRetry {
+		t.Fatalf("%s = %q, want the first decision, retry", beadmeta.HoldReleaseMetadataKey(1), got)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("stdout = %q, want no release reported for the refused decision", stdout.String())
+	}
+	if *pokes != 1 {
+		t.Fatalf("pokes = %d, want 1: only the first release pokes", *pokes)
 	}
 }
 

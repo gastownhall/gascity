@@ -3,11 +3,14 @@ package dispatch
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -470,19 +473,6 @@ func TestHeldRetryControlKeepsRunLive(t *testing.T) {
 	}
 }
 
-// releaseClearFailingStore fails the post-spawn write that clears a carried-out
-// release, standing in for a crash between the spawn and the clear.
-type releaseClearFailingStore struct {
-	beads.Store
-}
-
-func (s releaseClearFailingStore) SetMetadataBatch(id string, kvs map[string]string) error {
-	if value, ok := kvs[beadmeta.HoldReleaseMetadataKey]; ok && value == "" {
-		return errors.New("injected store failure clearing the release")
-	}
-	return s.Store.SetMetadataBatch(id, kvs)
-}
-
 // countAttemptRefs counts the beads carrying stepRef.
 func countAttemptRefs(t *testing.T, store beads.Store, stepRef string) int {
 	t.Helper()
@@ -499,15 +489,37 @@ func countAttemptRefs(t *testing.T, store beads.Store, stepRef string) int {
 	return n
 }
 
-// heldControlKeys are the keys a carried-out retry release clears.
-var heldControlKeys = []string{
-	beadmeta.HeldAttemptMetadataKey,
-	beadmeta.HoldReleaseMetadataKey,
-	beadmeta.HoldReleaseAttemptMetadataKey,
+// pendingBookkeepingKeys are the cmd layer's pending-budget keys, which a
+// carried-out retry release clears.
+var pendingBookkeepingKeys = []string{
 	beadmeta.ControlPendingReasonMetadataKey,
 	beadmeta.ControlPendingCountMetadataKey,
 	beadmeta.ControlPendingFirstSeenMetadataKey,
 	beadmeta.ControlPendingStalledMetadataKey,
+}
+
+// requireHoldState asserts the control's gc.held_attempt and its release
+// decisions by attempt number: the control carries a gc.hold_release.<N> key
+// for exactly the attempts in releases, with those values.
+func requireHoldState(t *testing.T, store beads.Store, controlID, held string, releases map[int]string) {
+	t.Helper()
+	got := mustGet(t, store, controlID)
+	recorded := map[int]string{}
+	for key, value := range got.Metadata {
+		suffix, ok := strings.CutPrefix(key, beadmeta.HoldReleasePrefix)
+		if !ok {
+			continue
+		}
+		attempt, err := strconv.Atoi(suffix)
+		if err != nil {
+			t.Fatalf("control carries release key %q, which names no attempt number", key)
+		}
+		recorded[attempt] = value
+	}
+	if got.Metadata[beadmeta.HeldAttemptMetadataKey] != held || !maps.Equal(recorded, releases) {
+		t.Fatalf("control held=%q releases=%v, want held=%q releases=%v",
+			got.Metadata[beadmeta.HeldAttemptMetadataKey], recorded, held, releases)
+	}
 }
 
 func TestReleaseHeldRetryControlSpawnsNextAttempt(t *testing.T) {
@@ -526,16 +538,11 @@ func TestReleaseHeldRetryControlSpawnsNextAttempt(t *testing.T) {
 		t.Fatalf("stamping pending bookkeeping: %v", err)
 	}
 
-	if err := ReleaseHeldControl(beadstest.Graph(run.store), control.ID, beadmeta.HoldReleaseRetry); err != nil {
-		t.Fatalf("ReleaseHeldControl: %v", err)
+	if attempt, err := ReleaseHeldControl(beadstest.Graph(run.store), control.ID, beadmeta.HoldReleaseRetry); err != nil || attempt != 1 {
+		t.Fatalf("ReleaseHeldControl = attempt %d, %v; want held attempt 1 released", attempt, err)
 	}
+	requireHoldState(t, run.store, control.ID, "1", map[int]string{1: beadmeta.HoldReleaseRetry})
 	released := mustGetBead(t, run.store, control.ID)
-	if got := released.Metadata[beadmeta.HoldReleaseMetadataKey]; got != beadmeta.HoldReleaseRetry {
-		t.Fatalf("gc.hold_release = %q, want retry", got)
-	}
-	if got := released.Metadata[beadmeta.HoldReleaseAttemptMetadataKey]; got != "1" {
-		t.Fatalf("gc.hold_release_attempt = %q, want 1", got)
-	}
 	requireNoAttemptRef(t, run.store, control.Metadata[beadmeta.StepRefMetadataKey]+".attempt.2")
 
 	// The release at attempt 1 == max_attempts still grants one attempt.
@@ -550,14 +557,26 @@ func TestReleaseHeldRetryControlSpawnsNextAttempt(t *testing.T) {
 	if after.Status != "open" {
 		t.Fatalf("control status = %q, want open", after.Status)
 	}
-	for _, key := range heldControlKeys {
+	for _, key := range pendingBookkeepingKeys {
 		if got := after.Metadata[key]; got != "" {
 			t.Fatalf("control %s = %q after the release, want cleared", key, got)
 		}
 	}
+	// The carried-out decision stays recorded for attempt 1, which attempt 2
+	// supersedes.
+	requireHoldState(t, run.store, control.ID, "1", map[int]string{1: beadmeta.HoldReleaseRetry})
 	attempt2 := heldRunBead(t, run, ".approve.attempt.2")
 	if attempt2.Status != "open" {
 		t.Fatalf("attempt 2 status = %q, want open", attempt2.Status)
+	}
+	// A pass that stopped right after the spawn leaves the next sweep waiting
+	// on attempt 2: the release bound to attempt 1 spawns nothing more.
+	_, err = ProcessControl(beadstest.Graph(run.store), mustGetBead(t, run.store, control.ID), run.opts)
+	if !errors.Is(err, ErrControlPending) || errors.Is(err, ErrControlDriftPending) {
+		t.Fatalf("re-sweep err = %v, want plain ErrControlPending on the open attempt 2", err)
+	}
+	if got := countAttemptRefs(t, run.store, control.Metadata[beadmeta.StepRefMetadataKey]+".attempt.2"); got != 1 {
+		t.Fatalf("attempts 2 after the re-sweep = %d, want 1", got)
 	}
 
 	if pending := serveHeldRun(t, run); len(pending) != 0 {
@@ -571,37 +590,72 @@ func TestReleaseHeldRetryControlSpawnsNextAttempt(t *testing.T) {
 	}
 }
 
-func TestReleaseHeldRetryControlSpawnIsCrashSafe(t *testing.T) {
+// heldReleaseCrashScenario serves a retry control whose hard-failed attempt 1
+// an operator released with --retry, through the released attempt passing.
+//
+// The fault sweep stops at the attach's first activation write. From there on
+// the writes are spawnNextAttempt's own, shared by every retry spawn, and the
+// same fixture closed by a transient attempt 1 without the hold diverges at
+// them too, so they are no part of what this scenario pins.
+func heldReleaseCrashScenario() crashScenario {
+	var controlID string
+	return crashScenario{
+		name:                   "released attempt",
+		stopWritesBeforePrefix: "Update ",
+		build: func(t *testing.T, wrap func(beads.Store) beads.Store) crashFixture {
+			store := beads.NewMemStore()
+			controlID = heldReleasedFixture(t, store, "1").control.ID
+			dispatch := wrap(store)
+			return crashFixture{
+				ledger:   []*beads.MemStore{store},
+				dispatch: dispatch,
+				opts:     ProcessOptions{Work: beadstest.Work(dispatch)},
+				work: func(t *testing.T) bool {
+					open, err := store.ListOpen("open")
+					if err != nil {
+						t.Fatalf("listing open beads: %v", err)
+					}
+					for _, b := range open {
+						if b.Metadata[beadmeta.StepRefMetadataKey] != "mol-test.approve.attempt.2" {
+							continue
+						}
+						if err := updateMetadataAndClose(beadstest.Graph(store), b.ID, map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass}); err != nil {
+							t.Fatalf("worker close %s: %v", b.ID, err)
+						}
+						return true
+					}
+					return false
+				},
+			}
+		},
+		check: func(t *testing.T, ledger []ledgerBead) {
+			requireClosedWithOutcome(t, ledger, 0, controlID, beadmeta.OutcomePass)
+			released := 0
+			for _, b := range ledger {
+				switch b.Metadata[beadmeta.StepRefMetadataKey] {
+				case "mol-test.approve.attempt.2":
+					released++
+				case "mol-test.approve.attempt.3":
+					t.Fatalf("uninterrupted run spawned %s", b)
+				}
+			}
+			if released != 1 {
+				t.Fatalf("uninterrupted run spawned %d released attempts, want 1", released)
+			}
+			if got := ledgerBeadByID(t, ledger, 0, controlID).Metadata[beadmeta.HoldReleaseMetadataKey(1)]; got != beadmeta.HoldReleaseRetry {
+				t.Fatalf("control %s = %q, want attempt 1's --retry still recorded", beadmeta.HoldReleaseMetadataKey(1), got)
+			}
+		},
+	}
+}
+
+// TestCrashInjectionHeldRetryRelease pins that a crash or a transient fault at
+// any write of a pass carrying out a recorded release, before the released
+// attempt exists, leaves the release to the next pass: exactly one released
+// attempt, and the control settles on it.
+func TestCrashInjectionHeldRetryRelease(t *testing.T) {
 	t.Parallel()
-	store := beads.NewMemStore()
-	fx := newHeldRetryFixture(t, store, "1", hardFailMeta("approval_stale"))
-	_, err := ProcessControl(beadstest.Graph(store), fx.control, ProcessOptions{Work: beadstest.Work(store)})
-	requireHeldRefusal(t, err, fx.control.ID, "approval_stale")
-	if err := ReleaseHeldControl(beadstest.Graph(store), fx.control.ID, beadmeta.HoldReleaseRetry); err != nil {
-		t.Fatalf("ReleaseHeldControl: %v", err)
-	}
-
-	failing := releaseClearFailingStore{Store: store}
-	_, err = ProcessControl(beadstest.Graph(failing), mustGet(t, store, fx.control.ID), ProcessOptions{Work: beadstest.Work(failing)})
-	if !errors.Is(err, ErrControlPending) || !strings.Contains(err.Error(), "injected store failure") {
-		t.Fatalf("ProcessControl with the release clear failing: err = %v, want a pending error naming the store failure", err)
-	}
-	if got := mustGet(t, store, fx.control.ID); got.Status != "open" || got.Metadata[beadmeta.OutcomeMetadataKey] != "" {
-		t.Fatalf("control = %s outcome=%q after the failed clear, want open with no outcome", got.Status, got.Metadata[beadmeta.OutcomeMetadataKey])
-	}
-	const attempt2 = "mol-test.approve.attempt.2"
-	if got := countAttemptRefs(t, store, attempt2); got != 1 {
-		t.Fatalf("attempts carrying %s = %d, want 1", attempt2, got)
-	}
-
-	_, err = ProcessControl(beadstest.Graph(store), mustGet(t, store, fx.control.ID), ProcessOptions{Work: beadstest.Work(store)})
-	if !errors.Is(err, ErrControlPending) || errors.Is(err, ErrControlDriftPending) {
-		t.Fatalf("next sweep err = %v, want plain ErrControlPending on the open attempt 2", err)
-	}
-	if got := countAttemptRefs(t, store, attempt2); got != 1 {
-		t.Fatalf("attempts carrying %s after the next sweep = %d, want 1", attempt2, got)
-	}
-	requireNoAttemptRef(t, store, "mol-test.approve.attempt.3")
+	runCrashScenario(t, heldReleaseCrashScenario())
 }
 
 func TestReleaseHeldControlIgnoresStaleRelease(t *testing.T) {
@@ -618,9 +672,8 @@ func TestReleaseHeldControlIgnoresStaleRelease(t *testing.T) {
 	mustDep(t, store, fx.control.ID, attempt2.ID, "blocks")
 	// A release recorded for attempt 1 that attempt 2 already superseded.
 	if err := store.SetMetadataBatch(fx.control.ID, map[string]string{
-		beadmeta.HeldAttemptMetadataKey:        "1",
-		beadmeta.HoldReleaseMetadataKey:        beadmeta.HoldReleaseRetry,
-		beadmeta.HoldReleaseAttemptMetadataKey: "1",
+		beadmeta.HeldAttemptMetadataKey:    "1",
+		beadmeta.HoldReleaseMetadataKey(1): beadmeta.HoldReleaseRetry,
 	}); err != nil {
 		t.Fatalf("stamping stale release: %v", err)
 	}
@@ -699,6 +752,17 @@ func TestReleaseHeldControlRefusals(t *testing.T) {
 			want: ErrControlNotHeld,
 		},
 		{
+			name:     "held attempt already released",
+			decision: beadmeta.HoldReleaseFail,
+			mutate: func(t *testing.T, store beads.Store, fx heldRetryFixture) {
+				t.Helper()
+				if err := store.SetMetadata(fx.control.ID, beadmeta.HoldReleaseMetadataKey(1), beadmeta.HoldReleaseRetry); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: ErrControlNotHeld,
+		},
+		{
 			name:     "cancel requested on root",
 			decision: beadmeta.HoldReleaseRetry,
 			mutate: func(t *testing.T, store beads.Store, fx heldRetryFixture) {
@@ -730,7 +794,7 @@ func TestReleaseHeldControlRefusals(t *testing.T) {
 			tt.mutate(t, inner, fx)
 
 			counting := &callCountingStore{Store: inner}
-			err := ReleaseHeldControl(beadstest.Graph(counting), fx.control.ID, tt.decision)
+			_, err := ReleaseHeldControl(beadstest.Graph(counting), fx.control.ID, tt.decision)
 			if !errors.Is(err, tt.want) {
 				t.Fatalf("ReleaseHeldControl err = %v, want %v", err, tt.want)
 			}
@@ -749,7 +813,7 @@ func TestReleaseHeldControlRejectsUnknownDecision(t *testing.T) {
 		t.Fatal(err)
 	}
 	counting := &callCountingStore{Store: inner}
-	err := ReleaseHeldControl(beadstest.Graph(counting), fx.control.ID, "pause")
+	_, err := ReleaseHeldControl(beadstest.Graph(counting), fx.control.ID, "pause")
 	if err == nil || !strings.Contains(err.Error(), `"pause"`) {
 		t.Fatalf("ReleaseHeldControl(pause) err = %v, want an unsupported-decision error", err)
 	}
@@ -787,7 +851,7 @@ func TestReleaseHeldRetryControlFailSettlesAsToday(t *testing.T) {
 	held := newHeldRetryFixture(t, heldStore, "1", hardFailMeta("approval_stale"))
 	_, err := ProcessControl(beadstest.Graph(heldStore), held.control, ProcessOptions{Work: beadstest.Work(heldStore)})
 	requireHeldRefusal(t, err, held.control.ID, "approval_stale")
-	if err := ReleaseHeldControl(beadstest.Graph(heldStore), held.control.ID, beadmeta.HoldReleaseFail); err != nil {
+	if _, err := ReleaseHeldControl(beadstest.Graph(heldStore), held.control.ID, beadmeta.HoldReleaseFail); err != nil {
 		t.Fatalf("ReleaseHeldControl(fail): %v", err)
 	}
 	result, err := ProcessControl(beadstest.Graph(heldStore), mustGet(t, heldStore, held.control.ID), ProcessOptions{Work: beadstest.Work(heldStore)})
@@ -813,7 +877,7 @@ func TestReleaseHeldRetryControlFailSettlesAsToday(t *testing.T) {
 	run := cookHeldRunFormula(t, heldSinkRunFormula)
 	serveHeldRun(t, run)
 	control := heldRunBead(t, run, ".approve")
-	if err := ReleaseHeldControl(beadstest.Graph(run.store), control.ID, beadmeta.HoldReleaseFail); err != nil {
+	if _, err := ReleaseHeldControl(beadstest.Graph(run.store), control.ID, beadmeta.HoldReleaseFail); err != nil {
 		t.Fatalf("ReleaseHeldControl(fail) on the run: %v", err)
 	}
 	if pending := serveHeldRun(t, run); len(pending) != 0 {
@@ -874,7 +938,7 @@ func TestHeldRetryControlYieldsToCanceledOrSettledRoot(t *testing.T) {
 				_, err := ProcessControl(beadstest.Graph(store), fx.control, ProcessOptions{Work: beadstest.Work(store)})
 				requireHeldRefusal(t, err, fx.control.ID, "approval_stale")
 				if release != "" {
-					if err := ReleaseHeldControl(beadstest.Graph(store), fx.control.ID, release); err != nil {
+					if _, err := ReleaseHeldControl(beadstest.Graph(store), fx.control.ID, release); err != nil {
 						t.Fatalf("ReleaseHeldControl(%s): %v", release, err)
 					}
 				}
@@ -894,4 +958,713 @@ func TestHeldRetryControlYieldsToCanceledOrSettledRoot(t *testing.T) {
 			})
 		}
 	}
+}
+
+// isHoldKey reports whether key is a control key that holds an attempt or
+// records a release of one.
+func isHoldKey(key string) bool {
+	return key == beadmeta.HeldAttemptMetadataKey || strings.HasPrefix(key, beadmeta.HoldReleasePrefix)
+}
+
+// controlWriteHookStore runs hook once, just before the first metadata write
+// to the control for which fire reports true: another dispatcher pass, or an
+// operator, acting at that point of a pass still in flight.
+type controlWriteHookStore struct {
+	beads.Store
+	controlID string
+	fire      func(keys []string) bool
+	hook      func()
+}
+
+func (s *controlWriteHookStore) beforeControlWrite(id string, keys []string) {
+	if s.hook == nil || id != s.controlID || !s.fire(keys) {
+		return
+	}
+	hook := s.hook
+	s.hook = nil
+	hook()
+}
+
+func (s *controlWriteHookStore) SetMetadata(id, key, value string) error {
+	s.beforeControlWrite(id, []string{key})
+	return s.Store.SetMetadata(id, key, value)
+}
+
+func (s *controlWriteHookStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	s.beforeControlWrite(id, slices.Collect(maps.Keys(kvs)))
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+func (s *controlWriteHookStore) Update(id string, opts beads.UpdateOpts) error {
+	s.beforeControlWrite(id, slices.Collect(maps.Keys(opts.Metadata)))
+	return s.Store.Update(id, opts)
+}
+
+// latestAttemptNumber is the number of the control's latest attempt.
+func latestAttemptNumber(t *testing.T, store beads.Store, controlID string) int {
+	t.Helper()
+	latest, err := findLatestAttempt(beadstest.Graph(store), mustGet(t, store, controlID))
+	if err != nil {
+		t.Fatalf("finding the latest attempt of %s: %v", controlID, err)
+	}
+	return beadmeta.RetryAttemptNumber(latest.Metadata)
+}
+
+// heldReleasedFixture is a held retry control whose attempt 1 an operator
+// released with --retry, before any dispatcher pass carried the release out.
+func heldReleasedFixture(t *testing.T, store beads.Store, maxAttempts string) heldRetryFixture {
+	t.Helper()
+	fx := newHeldRetryFixture(t, store, maxAttempts, hardFailMeta("approval_stale"))
+	_, err := ProcessControl(beadstest.Graph(store), fx.control, ProcessOptions{Work: beadstest.Work(store)})
+	requireHeldRefusal(t, err, fx.control.ID, "approval_stale")
+	if _, err := ReleaseHeldControl(beadstest.Graph(store), fx.control.ID, beadmeta.HoldReleaseRetry); err != nil {
+		t.Fatalf("ReleaseHeldControl(retry): %v", err)
+	}
+	return fx
+}
+
+// TestHeldRetryControlOlderPassKeepsNewerDecision races a pass still carrying
+// out attempt 1's release against a newer pass that holds attempt 2 and an
+// operator who releases that hold. Any hold or release key the older pass
+// writes once attempt 2 exists lands after them; the operator's decision for
+// attempt 2 must survive it and be carried out.
+func TestHeldRetryControlOlderPassKeepsNewerDecision(t *testing.T) {
+	t.Parallel()
+	store := beads.NewMemStore()
+	fx := heldReleasedFixture(t, store, "1")
+	opts := ProcessOptions{Work: beadstest.Work(store)}
+
+	newerPassAndOperator := func() {
+		latest, err := findLatestAttempt(beadstest.Graph(store), mustGet(t, store, fx.control.ID))
+		if err != nil {
+			t.Fatalf("finding attempt 2: %v", err)
+		}
+		if beadmeta.RetryAttemptNumber(latest.Metadata) != 2 {
+			t.Fatalf("latest attempt = %s, want attempt 2", latest.ID)
+		}
+		if err := updateMetadataAndClose(beadstest.Graph(store), latest.ID, hardFailMeta("approval_stale_again")); err != nil {
+			t.Fatalf("worker close of attempt 2: %v", err)
+		}
+		_, err = ProcessControl(beadstest.Graph(store), mustGet(t, store, fx.control.ID), opts)
+		requireHeldRefusal(t, err, fx.control.ID, "approval_stale_again")
+		if attempt, err := ReleaseHeldControl(beadstest.Graph(store), fx.control.ID, beadmeta.HoldReleaseFail); err != nil || attempt != 2 {
+			t.Fatalf("ReleaseHeldControl(fail) over attempt 1's release = attempt %d, %v; want held attempt 2 released", attempt, err)
+		}
+	}
+	older := &controlWriteHookStore{
+		Store:     store,
+		controlID: fx.control.ID,
+		fire: func(keys []string) bool {
+			return slices.ContainsFunc(keys, isHoldKey) &&
+				latestAttemptNumber(t, store, fx.control.ID) >= 2
+		},
+		hook: newerPassAndOperator,
+	}
+	result, err := ProcessControl(beadstest.Graph(older), mustGet(t, store, fx.control.ID), ProcessOptions{Work: beadstest.Work(older)})
+	if err != nil {
+		t.Fatalf("older pass: %v", err)
+	}
+	if result.Action != "retry" || result.Created != 1 {
+		t.Fatalf("older pass result = %+v, want the retry that spawned attempt 2", result)
+	}
+	if older.hook != nil {
+		// The older pass wrote no hold or release key after the spawn, so the
+		// newer pass and the operator act once it has returned.
+		newerPassAndOperator()
+	}
+	requireHoldState(t, store, fx.control.ID, "2", map[int]string{1: beadmeta.HoldReleaseRetry, 2: beadmeta.HoldReleaseFail})
+
+	result, err = ProcessControl(beadstest.Graph(store), mustGet(t, store, fx.control.ID), opts)
+	if err != nil {
+		t.Fatalf("ProcessControl after the release of attempt 2: %v", err)
+	}
+	if result.Action != "hard-fail" {
+		t.Fatalf("result = %+v, want the hard-fail the operator chose for attempt 2", result)
+	}
+	got := mustGet(t, store, fx.control.ID)
+	if got.Status != "closed" || got.Metadata[beadmeta.FailedAttemptMetadataKey] != "2" {
+		t.Fatalf("control = %s failed_attempt=%q, want closed on attempt 2", got.Status, got.Metadata[beadmeta.FailedAttemptMetadataKey])
+	}
+	requireNoAttemptRef(t, store, "mol-test.approve.attempt.3")
+}
+
+// TestReleaseHeldControlRefusesSecondDecisionInSpawnWindow has an operator
+// change their mind while a dispatcher pass carries out their first release:
+// the pass has read the release, and attempt 2 does not exist yet. The second
+// release is refused and writes nothing, and the pass carries out exactly the
+// decision the first release reported.
+func TestReleaseHeldControlRefusesSecondDecisionInSpawnWindow(t *testing.T) {
+	t.Parallel()
+	store := beads.NewMemStore()
+	fx := heldReleasedFixture(t, store, "1")
+
+	var second error
+	secondWrites := -1
+	window := &controlWriteHookStore{
+		Store:     store,
+		controlID: fx.control.ID,
+		fire:      func([]string) bool { return latestAttemptNumber(t, store, fx.control.ID) < 2 },
+		hook: func() {
+			counting := &callCountingStore{Store: store}
+			_, second = ReleaseHeldControl(beadstest.Graph(counting), fx.control.ID, beadmeta.HoldReleaseFail)
+			secondWrites = counting.writes
+		},
+	}
+	result, err := ProcessControl(beadstest.Graph(window), mustGet(t, store, fx.control.ID), ProcessOptions{Work: beadstest.Work(window)})
+	if err != nil {
+		t.Fatalf("ProcessControl carrying out the release: %v", err)
+	}
+	if window.hook != nil {
+		t.Fatal("premise: the pass wrote nothing to the control before attempt 2 existed")
+	}
+	if !errors.Is(second, ErrControlNotHeld) || !strings.Contains(second.Error(), "already released with --retry") {
+		t.Fatalf("second release err = %v, want ErrControlNotHeld naming the recorded --retry", second)
+	}
+	if secondWrites != 0 {
+		t.Fatalf("refused second release made %d store writes, want 0", secondWrites)
+	}
+	if result.Action != "retry" || result.Created != 1 {
+		t.Fatalf("result = %+v, want the retry the first release recorded", result)
+	}
+	requireHoldState(t, store, fx.control.ID, "1", map[int]string{1: beadmeta.HoldReleaseRetry})
+	if got := countAttemptRefs(t, store, "mol-test.approve.attempt.2"); got != 1 {
+		t.Fatalf("released attempts = %d, want 1", got)
+	}
+}
+
+// TestReleasedAttemptTransientFailureSpendsMaxAttempts pins how a released
+// attempt that fails transiently is classified: as usual. max_attempts still
+// counts it, so the control spawns the next attempt only below max_attempts;
+// at or past it, on_exhausted applies and nothing holds the control.
+func TestReleasedAttemptTransientFailureSpendsMaxAttempts(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		maxAttempts string
+		wantAction  string
+	}{
+		{name: "past max_attempts exhausts", maxAttempts: "1", wantAction: "fail"},
+		{name: "below max_attempts retries", maxAttempts: "3", wantAction: "retry"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := beads.NewMemStore()
+			fx := heldReleasedFixture(t, store, tc.maxAttempts)
+			opts := ProcessOptions{Work: beadstest.Work(store)}
+			if _, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, fx.control.ID), opts); err != nil {
+				t.Fatalf("ProcessControl carrying out the release: %v", err)
+			}
+			attempt2, err := findLatestAttempt(beadstest.Graph(store), mustGet(t, store, fx.control.ID))
+			if err != nil {
+				t.Fatalf("finding attempt 2: %v", err)
+			}
+			if err := updateMetadataAndClose(beadstest.Graph(store), attempt2.ID, map[string]string{
+				beadmeta.OutcomeMetadataKey:       beadmeta.OutcomeFail,
+				beadmeta.FailureClassMetadataKey:  beadmeta.FailureClassTransient,
+				beadmeta.FailureReasonMetadataKey: "session_crashed",
+			}); err != nil {
+				t.Fatalf("worker close of attempt 2: %v", err)
+			}
+
+			result, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, fx.control.ID), opts)
+			if err != nil {
+				t.Fatalf("ProcessControl after the transient failure: %v", err)
+			}
+			if result.Action != tc.wantAction {
+				t.Fatalf("result = %+v, want action %q", result, tc.wantAction)
+			}
+			got := mustGet(t, store, fx.control.ID)
+			if got.Metadata[beadmeta.HeldAttemptMetadataKey] != "1" {
+				t.Fatalf("gc.held_attempt = %q, want attempt 2 never held", got.Metadata[beadmeta.HeldAttemptMetadataKey])
+			}
+			if tc.wantAction == "retry" {
+				if got.Status != "open" {
+					t.Fatalf("control status = %q, want open on attempt 3", got.Status)
+				}
+				if n := countAttemptRefs(t, store, "mol-test.approve.attempt.3"); n != 1 {
+					t.Fatalf("attempt 3 count = %d, want 1", n)
+				}
+				return
+			}
+			if got.Status != "closed" ||
+				got.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail ||
+				got.Metadata[beadmeta.FinalDispositionMetadataKey] != beadmeta.DispositionHardFail ||
+				got.Metadata[beadmeta.FailureClassMetadataKey] != beadmeta.FailureClassTransient ||
+				got.Metadata[beadmeta.FailedAttemptMetadataKey] != "2" {
+				t.Fatalf("control = %s %v, want closed by on_exhausted on attempt 2", got.Status, got.Metadata)
+			}
+			requireNoAttemptRef(t, store, "mol-test.approve.attempt.3")
+		})
+	}
+}
+
+// TestHeldControlRefusalKeepsReleaseCommandWithinPendingCap records the
+// refusal of an attempt with a failure reason longer than the 512-byte
+// pending cap and requires the persisted reason to still name the command.
+func TestHeldControlRefusalKeepsReleaseCommandWithinPendingCap(t *testing.T) {
+	t.Parallel()
+	store := beads.NewMemStore()
+	reason := "plan_sha_mismatch: " + strings.Repeat("approved plan 0123456789abcdef no longer matches the work; ", 10) + "see the review"
+	fx := newHeldRetryFixture(t, store, "1", hardFailMeta(reason))
+	_, refusal := ProcessControl(beadstest.Graph(store), fx.control, ProcessOptions{Work: beadstest.Work(store)})
+	requireHeldRefusal(t, refusal, fx.control.ID, reason)
+	if len(refusal.Error()) <= maxControllerRetryErrorMetadata {
+		t.Fatalf("premise: refusal is %d bytes, want more than the %d-byte cap", len(refusal.Error()), maxControllerRetryErrorMetadata)
+	}
+
+	if _, err := RecordPendingControlRetry(beadstest.Graph(store), fx.control.ID, refusal, time.Now(), DefaultSemanticRetryBudget); err != nil {
+		t.Fatalf("RecordPendingControlRetry: %v", err)
+	}
+	stored := mustGet(t, store, fx.control.ID).Metadata[beadmeta.ControlPendingReasonMetadataKey]
+	if len(stored) > maxControllerRetryErrorMetadata {
+		t.Fatalf("stored reason is %d bytes, want at most %d", len(stored), maxControllerRetryErrorMetadata)
+	}
+	for _, want := range []string{
+		`"gc convoy release ` + fx.control.ID + ` --retry" (or "--fail" to settle the run)`,
+		"gc.failure_reason: plan_sha_mismatch",
+	} {
+		if !strings.Contains(stored, want) {
+			t.Fatalf("stored reason %q, want it to contain %q", stored, want)
+		}
+	}
+}
+
+// delayedReleaseStore runs a release on a store without conditional writes:
+// it embeds the beads.Store interface, so no conditional writer resolves
+// through it. Before the release's first write to the control it runs stall,
+// if set: what other operators and dispatcher passes do while the release sits
+// between its checks and its write. With fail set the write then fails;
+// otherwise it lands, and pass, a dispatcher pass that reads the control right
+// then, runs after it. keys counts the keys the release's writes carry.
+type delayedReleaseStore struct {
+	beads.Store
+	controlID string
+	stall     func()
+	pass      func()
+	fail      bool
+	keys      int
+}
+
+// write applies one of the release's writes to id, carrying keys keys,
+// between stall and pass.
+func (s *delayedReleaseStore) write(id string, keys int, apply func() error) error {
+	if id != s.controlID {
+		return apply()
+	}
+	s.keys += keys
+	if s.stall != nil {
+		stall := s.stall
+		s.stall = nil
+		stall()
+	}
+	if s.fail {
+		return errors.New("injected failure writing the release")
+	}
+	if err := apply(); err != nil {
+		return err
+	}
+	s.pass()
+	return nil
+}
+
+func (s *delayedReleaseStore) SetMetadata(id, key, value string) error {
+	return s.write(id, 1, func() error { return s.Store.SetMetadata(id, key, value) })
+}
+
+func (s *delayedReleaseStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	return s.write(id, len(kvs), func() error { return s.Store.SetMetadataBatch(id, kvs) })
+}
+
+// controlPass returns a dispatcher pass over the control: it processes the
+// control unless it has closed, and accepts a pending result.
+func controlPass(t *testing.T, store beads.Store, controlID string, opts ProcessOptions) func() {
+	t.Helper()
+	return func() {
+		t.Helper()
+		control := mustGet(t, store, controlID)
+		if control.Status == "closed" {
+			return
+		}
+		if _, err := ProcessControl(beadstest.Graph(store), control, opts); err != nil && !errors.Is(err, ErrControlPending) {
+			t.Fatalf("dispatcher pass over %s: %v", controlID, err)
+		}
+	}
+}
+
+// secondHoldOfReleasedControl drives a hold-opted control through a hold of
+// attempt 1, a --retry release, attempt 2 failing hard, and a hold of attempt
+// 2, which leaves attempt 1's carried-out --retry on the control.
+func secondHoldOfReleasedControl(t *testing.T) (*beads.MemStore, heldRetryFixture, ProcessOptions) {
+	t.Helper()
+	store := beads.NewMemStore()
+	fx := newHeldRetryFixture(t, store, "1", hardFailMeta("approval_stale"))
+	opts := ProcessOptions{Work: beadstest.Work(store)}
+	_, err := ProcessControl(beadstest.Graph(store), fx.control, opts)
+	requireHeldRefusal(t, err, fx.control.ID, "approval_stale")
+	if _, err := ReleaseHeldControl(beadstest.Graph(store), fx.control.ID, beadmeta.HoldReleaseRetry); err != nil {
+		t.Fatalf("release --retry of attempt 1: %v", err)
+	}
+	if _, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, fx.control.ID), opts); err != nil {
+		t.Fatalf("carrying out --retry: %v", err)
+	}
+	latest, err := findLatestAttempt(beadstest.Graph(store), mustGet(t, store, fx.control.ID))
+	if err != nil || beadmeta.RetryAttemptNumber(latest.Metadata) != 2 {
+		t.Fatalf("latest attempt = %+v err=%v, want attempt 2", latest, err)
+	}
+	if err := updateMetadataAndClose(beadstest.Graph(store), latest.ID, hardFailMeta("approval_stale_again")); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ProcessControl(beadstest.Graph(store), mustGet(t, store, fx.control.ID), opts)
+	requireHeldRefusal(t, err, fx.control.ID, "approval_stale_again")
+	requireHoldState(t, store, fx.control.ID, "2", map[int]string{1: beadmeta.HoldReleaseRetry})
+	return store, fx, opts
+}
+
+// TestReleaseOfLaterHoldNeverRunsEarlierDecision pins that, on a store
+// without conditional writes, attempt 1's carried-out --retry never decides
+// held attempt 2 while an operator releases attempt 2 with --fail. The
+// release is one write of one key: a dispatcher pass right after it carries
+// out the --fail, and a write that fails leaves attempt 2 held. Neither spawns
+// attempt 3.
+func TestReleaseOfLaterHoldNeverRunsEarlierDecision(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		fail bool
+	}{
+		{name: "pass after the write"},
+		{name: "the write fails", fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, fx, opts := secondHoldOfReleasedControl(t)
+			pass := controlPass(t, store, fx.control.ID, opts)
+			release := &delayedReleaseStore{Store: store, controlID: fx.control.ID, pass: pass, fail: tc.fail}
+			_, err := ReleaseHeldControl(beadstest.Graph(release), fx.control.ID, beadmeta.HoldReleaseFail)
+			if release.keys != 1 {
+				t.Fatalf("the release wrote %d keys to the control, want the 1 key of attempt 2", release.keys)
+			}
+			if tc.fail != (err != nil) {
+				t.Fatalf("release --fail of attempt 2 err = %v, want failure only when the write fails", err)
+			}
+			pass()
+			requireNoAttemptRef(t, store, "mol-test.approve.attempt.3")
+			got := mustGet(t, store, fx.control.ID)
+			if tc.fail {
+				if got.Status != "open" {
+					t.Fatalf("control status = %q, want open: the failed release recorded nothing", got.Status)
+				}
+				requireHoldState(t, store, fx.control.ID, "2", map[int]string{1: beadmeta.HoldReleaseRetry})
+				return
+			}
+			if got.Status != "closed" || got.Metadata[beadmeta.FailedAttemptMetadataKey] != "2" {
+				t.Fatalf("control = %s failed_attempt=%q, want closed on attempt 2 by its --fail", got.Status, got.Metadata[beadmeta.FailedAttemptMetadataKey])
+			}
+		})
+	}
+}
+
+// TestDelayedReleaseNeverDecidesALaterHold stalls a release of held attempt 1
+// between its checks and its write. Meanwhile another release of attempt 1 is
+// carried out, attempt 2 fails hard and is held, and in some rows an operator
+// decides attempt 2. On a store without conditional writes the stalled release
+// then writes attempt 1's key, with a dispatcher pass after its write. On a
+// store with them its fenced write loses, and its re-check refuses it with
+// nothing written: attempt 2 is held now, and the release was not issued for
+// attempt 2's failure. A dispatcher pass follows. Either way the stalled
+// release never decides attempt 2: attempt 2's own decision is the one carried
+// out, and an undecided attempt 2 stays held.
+func TestDelayedReleaseNeverDecidesALaterHold(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		fenced  bool
+		stalled string
+		later   string // attempt 2's recorded decision; empty leaves attempt 2 undecided
+	}{
+		{name: "stalled fail over a later retry", stalled: beadmeta.HoldReleaseFail, later: beadmeta.HoldReleaseRetry},
+		{name: "stalled retry over a later fail", stalled: beadmeta.HoldReleaseRetry, later: beadmeta.HoldReleaseFail},
+		{name: "stalled retry over an undecided hold", stalled: beadmeta.HoldReleaseRetry},
+		{name: "stalled fail over an undecided hold", stalled: beadmeta.HoldReleaseFail},
+		{name: "fenced stalled fail over a later retry", fenced: true, stalled: beadmeta.HoldReleaseFail, later: beadmeta.HoldReleaseRetry},
+		{name: "fenced stalled retry over a later fail", fenced: true, stalled: beadmeta.HoldReleaseRetry, later: beadmeta.HoldReleaseFail},
+		{name: "fenced stalled retry over an undecided hold", fenced: true, stalled: beadmeta.HoldReleaseRetry},
+		{name: "fenced stalled fail over an undecided hold", fenced: true, stalled: beadmeta.HoldReleaseFail},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := beads.NewMemStore()
+			if tc.fenced {
+				requireConditionalWrites(t, store)
+			}
+			fx := newHeldRetryFixture(t, store, "1", hardFailMeta("approval_stale"))
+			opts := ProcessOptions{Work: beadstest.Work(store)}
+			_, err := ProcessControl(beadstest.Graph(store), fx.control, opts)
+			requireHeldRefusal(t, err, fx.control.ID, "approval_stale")
+			pass := controlPass(t, store, fx.control.ID, opts)
+			stalled := false
+			stall := func() {
+				stalled = true
+				if _, err := ReleaseHeldControl(beadstest.Graph(store), fx.control.ID, beadmeta.HoldReleaseRetry); err != nil {
+					t.Fatalf("release --retry of attempt 1: %v", err)
+				}
+				pass()
+				attempt2, err := findLatestAttempt(beadstest.Graph(store), mustGet(t, store, fx.control.ID))
+				if err != nil || beadmeta.RetryAttemptNumber(attempt2.Metadata) != 2 {
+					t.Fatalf("latest attempt = %+v err=%v, want attempt 2", attempt2, err)
+				}
+				if err := updateMetadataAndClose(beadstest.Graph(store), attempt2.ID, hardFailMeta("approval_stale_again")); err != nil {
+					t.Fatalf("worker close of attempt 2: %v", err)
+				}
+				_, err = ProcessControl(beadstest.Graph(store), mustGet(t, store, fx.control.ID), opts)
+				requireHeldRefusal(t, err, fx.control.ID, "approval_stale_again")
+				if tc.later == "" {
+					return
+				}
+				if _, err := ReleaseHeldControl(beadstest.Graph(store), fx.control.ID, tc.later); err != nil {
+					t.Fatalf("release --%s of attempt 2: %v", tc.later, err)
+				}
+			}
+
+			var release beads.Store = &delayedReleaseStore{Store: store, controlID: fx.control.ID, stall: stall, pass: pass}
+			if tc.fenced {
+				release = &releaseWriteHookStore{MemStore: store, controlID: fx.control.ID, hook: stall}
+			}
+			attempt, err := ReleaseHeldControl(beadstest.Graph(release), fx.control.ID, tc.stalled)
+			if !stalled {
+				t.Fatal("premise: the stalled release never reached its write")
+			}
+			if tc.fenced {
+				refusal := "the held attempt moved from 1 to 2"
+				releases := map[int]string{1: beadmeta.HoldReleaseRetry}
+				if tc.later != "" {
+					refusal = "held attempt 2 was already released with --" + tc.later
+					releases[2] = tc.later
+				}
+				if !errors.Is(err, ErrControlNotHeld) || !strings.Contains(err.Error(), refusal) {
+					t.Fatalf("stalled release --%s of attempt 1 = attempt %d, %v; want ErrControlNotHeld (%s)", tc.stalled, attempt, err, refusal)
+				}
+				requireHoldState(t, store, fx.control.ID, "2", releases)
+				pass()
+			} else if err != nil || attempt != 1 {
+				t.Fatalf("stalled release --%s = attempt %d, %v; want it recorded for attempt 1, the attempt its checks found held", tc.stalled, attempt, err)
+			}
+
+			got := mustGet(t, store, fx.control.ID)
+			if recorded := got.Metadata[beadmeta.HoldReleaseMetadataKey(2)]; recorded != tc.later {
+				t.Fatalf("attempt 2's release = %q, want %q, the decision its operator recorded", recorded, tc.later)
+			}
+			switch tc.later {
+			case beadmeta.HoldReleaseRetry:
+				if got.Status != "open" {
+					t.Fatalf("control = %s outcome=%q failed_attempt=%q, want open on the attempt 3 that attempt 2's --retry granted",
+						got.Status, got.Metadata[beadmeta.OutcomeMetadataKey], got.Metadata[beadmeta.FailedAttemptMetadataKey])
+				}
+				if n := countAttemptRefs(t, store, "mol-test.approve.attempt.3"); n != 1 {
+					t.Fatalf("attempt 3 count = %d, want the 1 that attempt 2's --retry granted", n)
+				}
+			case beadmeta.HoldReleaseFail:
+				if got.Status != "closed" || got.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail || got.Metadata[beadmeta.FailedAttemptMetadataKey] != "2" {
+					t.Fatalf("control = %s outcome=%q failed_attempt=%q, want closed fail on attempt 2, which was released with --fail",
+						got.Status, got.Metadata[beadmeta.OutcomeMetadataKey], got.Metadata[beadmeta.FailedAttemptMetadataKey])
+				}
+				requireNoAttemptRef(t, store, "mol-test.approve.attempt.3")
+			default:
+				if got.Status != "open" || got.Metadata[beadmeta.HeldAttemptMetadataKey] != "2" {
+					t.Fatalf("control = %s held=%q, want open and still holding undecided attempt 2", got.Status, got.Metadata[beadmeta.HeldAttemptMetadataKey])
+				}
+				requireNoAttemptRef(t, store, "mol-test.approve.attempt.3")
+				_, err := ProcessControl(beadstest.Graph(store), got, opts)
+				requireHeldRefusal(t, err, fx.control.ID, "approval_stale_again")
+			}
+		})
+	}
+}
+
+// releaseWriteHookStore runs hook once, just before the first write that
+// carries a release key to the control, fenced or not: what other actors do
+// between a release's checks and its write. It embeds the MemStore, so it
+// carries the store's conditional-writes stamp and a stamped store resolves
+// the hook store itself as the conditional writer.
+type releaseWriteHookStore struct {
+	*beads.MemStore
+	controlID string
+	hook      func()
+}
+
+func (s *releaseWriteHookStore) beforeReleaseWrite(id string, metadata map[string]string) {
+	decides := slices.ContainsFunc(slices.Collect(maps.Keys(metadata)), func(key string) bool {
+		return strings.HasPrefix(key, beadmeta.HoldReleasePrefix)
+	})
+	if !decides || id != s.controlID || s.hook == nil {
+		return
+	}
+	hook := s.hook
+	s.hook = nil
+	hook()
+}
+
+func (s *releaseWriteHookStore) SetMetadata(id, key, value string) error {
+	s.beforeReleaseWrite(id, map[string]string{key: value})
+	return s.MemStore.SetMetadata(id, key, value)
+}
+
+func (s *releaseWriteHookStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	s.beforeReleaseWrite(id, kvs)
+	return s.MemStore.SetMetadataBatch(id, kvs)
+}
+
+func (s *releaseWriteHookStore) UpdateIfMatch(id string, expectedRevision int64, opts beads.UpdateOpts) error {
+	s.beforeReleaseWrite(id, opts.Metadata)
+	return s.MemStore.UpdateIfMatch(id, expectedRevision, opts)
+}
+
+// TestOverlappingReleasesRefuseTheSecond overlaps two releases of held
+// attempt 1 on a store with conditional writes: a --fail release passes its
+// checks, and before it writes, another operator's --retry release is
+// recorded and, in one case, carried out. The --fail release is refused and
+// writes nothing, and the --retry stays the decision the dispatcher carries
+// out.
+func TestOverlappingReleasesRefuseTheSecond(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		carriedOut bool
+		refusal    string
+	}{
+		{name: "retry recorded", refusal: "already released with --retry"},
+		{name: "retry carried out", carriedOut: true, refusal: "a later attempt has superseded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := beads.NewMemStore()
+			requireConditionalWrites(t, store)
+			fx := newHeldRetryFixture(t, store, "1", hardFailMeta("approval_stale"))
+			opts := ProcessOptions{Work: beadstest.Work(store)}
+			_, err := ProcessControl(beadstest.Graph(store), fx.control, opts)
+			requireHeldRefusal(t, err, fx.control.ID, "approval_stale")
+
+			overlapped := &releaseWriteHookStore{MemStore: store, controlID: fx.control.ID}
+			overlapped.hook = func() {
+				if _, err := ReleaseHeldControl(beadstest.Graph(store), fx.control.ID, beadmeta.HoldReleaseRetry); err != nil {
+					t.Fatalf("overlapping --retry release: %v", err)
+				}
+				if !tc.carriedOut {
+					return
+				}
+				if result, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, fx.control.ID), opts); err != nil || result.Action != "retry" {
+					t.Fatalf("pass carrying out the --retry = %+v, %v, want the retry", result, err)
+				}
+			}
+			_, err = ReleaseHeldControl(beadstest.Graph(overlapped), fx.control.ID, beadmeta.HoldReleaseFail)
+			if overlapped.hook != nil {
+				t.Fatal("premise: the --fail release wrote no decision")
+			}
+			if !errors.Is(err, ErrControlNotHeld) || !strings.Contains(err.Error(), tc.refusal) {
+				t.Fatalf("overlapping --fail release err = %v, want ErrControlNotHeld (%s)", err, tc.refusal)
+			}
+			requireHoldState(t, store, fx.control.ID, "1", map[int]string{1: beadmeta.HoldReleaseRetry})
+
+			if !tc.carriedOut {
+				result, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, fx.control.ID), opts)
+				if err != nil || result.Action != "retry" {
+					t.Fatalf("pass after the refused --fail = %+v, %v, want the recorded retry", result, err)
+				}
+			}
+			if got := countAttemptRefs(t, store, "mol-test.approve.attempt.2"); got != 1 {
+				t.Fatalf("released attempts = %d, want the one --retry granted", got)
+			}
+		})
+	}
+}
+
+// pendingSweepStore records the held control's pending refusal, as every
+// dispatcher sweep of a held control does, right after a read of the control,
+// so a fenced write based on that read meets a moved revision. It does so
+// after each read until it has recorded sweeps of them.
+type pendingSweepStore struct {
+	*beads.MemStore
+	controlID string
+	refusal   error
+	sweeps    int
+}
+
+func (s *pendingSweepStore) Get(id string) (beads.Bead, error) {
+	b, err := s.MemStore.Get(id)
+	if err == nil && id == s.controlID && s.sweeps > 0 {
+		s.sweeps--
+		if _, recordErr := RecordPendingControlRetry(beadstest.Graph(s.MemStore), id, s.refusal, time.Now(), DefaultSemanticRetryBudget); recordErr != nil {
+			return beads.Bead{}, recordErr
+		}
+	}
+	return b, err
+}
+
+// TestReleaseHeldControlRechecksAfterALostFence pins the bound on a release
+// whose fenced write keeps losing to dispatcher sweeps of the held control:
+// one sweep in the window costs a re-read and the release lands; a sweep in
+// every window refuses the release with nothing written and the lost fence in
+// the error.
+func TestReleaseHeldControlRechecksAfterALostFence(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		sweeps   int
+		recorded bool
+	}{
+		{name: "one sweep in the window", sweeps: 1, recorded: true},
+		{name: "a sweep in every window", sweeps: releaseRecordAttempts},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := beads.NewMemStore()
+			requireConditionalWrites(t, store)
+			fx := newHeldRetryFixture(t, store, "1", hardFailMeta("approval_stale"))
+			_, refusal := ProcessControl(beadstest.Graph(store), fx.control, ProcessOptions{Work: beadstest.Work(store)})
+			requireHeldRefusal(t, refusal, fx.control.ID, "approval_stale")
+
+			swept := &pendingSweepStore{MemStore: store, controlID: fx.control.ID, refusal: refusal, sweeps: tc.sweeps}
+			attempt, err := ReleaseHeldControl(beadstest.Graph(swept), fx.control.ID, beadmeta.HoldReleaseRetry)
+			if swept.sweeps != 0 {
+				t.Fatalf("premise: %d sweeps never ran", swept.sweeps)
+			}
+			if got := mustGet(t, store, fx.control.ID).Metadata[beadmeta.ControlPendingCountMetadataKey]; got != strconv.Itoa(tc.sweeps) {
+				t.Fatalf("pending count = %q, want %d sweeps recorded", got, tc.sweeps)
+			}
+			if tc.recorded {
+				if err != nil || attempt != 1 {
+					t.Fatalf("release after one lost fence = attempt %d, %v; want held attempt 1 released", attempt, err)
+				}
+				requireHoldState(t, store, fx.control.ID, "1", map[int]string{1: beadmeta.HoldReleaseRetry})
+				return
+			}
+			if err == nil || !beads.IsPreconditionFailed(err) || !strings.Contains(err.Error(), "nothing was recorded") {
+				t.Fatalf("release err = %v, want the lost fence and nothing recorded", err)
+			}
+			requireHoldState(t, store, fx.control.ID, "1", nil)
+		})
+	}
+}
+
+// TestReleaseHeldControlRequiredConditionalWritesUnavailable pins that a
+// store whose conditional writes are required but unavailable refuses a
+// release and writes nothing, rather than recording it unfenced.
+func TestReleaseHeldControlRequiredConditionalWritesUnavailable(t *testing.T) {
+	t.Parallel()
+	store := beads.NewMemStore()
+	requireConditionalWrites(t, store)
+	fx := newHeldRetryFixture(t, store, "1", hardFailMeta("approval_stale"))
+	_, err := ProcessControl(beadstest.Graph(store), fx.control, ProcessOptions{Work: beadstest.Work(store)})
+	requireHeldRefusal(t, err, fx.control.ID, "approval_stale")
+	store.DisableConditionalWrites = true
+	before := mustGet(t, store, fx.control.ID).Revision
+
+	_, err = ReleaseHeldControl(beadstest.Graph(store), fx.control.ID, beadmeta.HoldReleaseRetry)
+	if !beads.IsConditionalWritesRequired(err) {
+		t.Fatalf("release err = %v, want the require-mode refusal", err)
+	}
+	if after := mustGet(t, store, fx.control.ID).Revision; after != before {
+		t.Fatalf("control revision moved %d -> %d: the refused release wrote", before, after)
+	}
+	requireHoldState(t, store, fx.control.ID, "1", nil)
 }

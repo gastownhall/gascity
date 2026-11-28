@@ -227,28 +227,36 @@ func processAttemptControl(store beads.GraphStore, bead beads.Bead, opts Process
 			return exhaustedResult, nil
 		}
 
-		// Spawn next attempt.
-		spawnMetadata := map[string]string{beadmeta.AttemptLogMetadataKey: attemptLog}
-		clearControllerSpawnErrorMetadata(spawnMetadata)
-		if err := store.SetMetadataBatch(bead.ID, spawnMetadata); err != nil {
-			if controllerSpawnBoundaryPending(store, bead.ID, err, opts) {
-				return ControlResult{}, ErrControlPending
-			}
-			return ControlResult{}, fmt.Errorf("%s: recording attempt log: %w", bead.ID, err)
-		}
-		nextAttempt := attemptNum + 1
-		if err := spawnNextAttempt(context.Background(), store, bead, nextAttempt, opts); err != nil {
-			if markControllerSpawnError(store, bead.ID, err, opts) {
-				return ControlResult{}, ErrControlPending
-			}
-			return ControlResult{}, fmt.Errorf("%s: spawning %s %d: %w", bead.ID, strategy.subjectNoun, nextAttempt, err)
-		}
-
-		return ControlResult{Processed: true, Action: "retry", Created: 1}, nil
+		return spawnFollowingAttempt(store, bead, attemptNum, attemptLog, strategy.subjectNoun, opts)
 
 	default:
 		return ControlResult{}, fmt.Errorf("%s: unsupported attempt disposition", bead.ID)
 	}
+}
+
+// spawnFollowingAttempt records the control's attempt log through attempt
+// attemptNum, clears its spawn-error and pending bookkeeping, then spawns
+// attempt attemptNum+1. Each store failure the controller spawn boundary
+// classifies as transient reports ErrControlPending, so the next pass repeats
+// the step; the spawn itself is idempotent. subjectNoun names the attempt in
+// the error text.
+func spawnFollowingAttempt(store beads.GraphStore, bead beads.Bead, attemptNum int, attemptLog, subjectNoun string, opts ProcessOptions) (ControlResult, error) {
+	spawnMetadata := map[string]string{beadmeta.AttemptLogMetadataKey: attemptLog}
+	clearControllerSpawnErrorMetadata(spawnMetadata)
+	if err := store.SetMetadataBatch(bead.ID, spawnMetadata); err != nil {
+		if controllerSpawnBoundaryPending(store, bead.ID, err, opts) {
+			return ControlResult{}, ErrControlPending
+		}
+		return ControlResult{}, fmt.Errorf("%s: recording attempt log: %w", bead.ID, err)
+	}
+	nextAttempt := attemptNum + 1
+	if err := spawnNextAttempt(context.Background(), store, bead, nextAttempt, opts); err != nil {
+		if markControllerSpawnError(store, bead.ID, err, opts) {
+			return ControlResult{}, ErrControlPending
+		}
+		return ControlResult{}, fmt.Errorf("%s: spawning %s %d: %w", bead.ID, subjectNoun, nextAttempt, err)
+	}
+	return ControlResult{Processed: true, Action: "retry", Created: 1}, nil
 }
 
 // ensurePendingAttemptConverges drives a not-yet-closed attempt toward

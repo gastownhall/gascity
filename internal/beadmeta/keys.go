@@ -33,6 +33,8 @@
 // engdocs/design/beads-dolt-contract-redesign.md for the storage contract.
 package beadmeta
 
+import "strconv"
+
 // Namespace is the reserved prefix for every engine-minted bead-metadata key.
 // Runtime guards that reserve the namespace (e.g. rejecting caller-supplied
 // "gc."-prefixed keys) compare against this single source of truth.
@@ -620,17 +622,28 @@ const (
 	// fails hard: OnHardFailFail closes it (the behavior when the key is
 	// absent), OnHardFailHold keeps it open for an operator decision.
 	OnHardFailMetadataKey = "gc.on_hard_fail"
-	// HeldAttemptMetadataKey records the attempt number whose hard failure a
-	// held retry control is waiting on an operator to release.
+	// HeldAttemptMetadataKey records the number of the latest attempt whose
+	// hard failure held the retry control for an operator. A hold of a later
+	// attempt rebinds it; nothing clears it, and once a later attempt exists
+	// it decides nothing.
 	HeldAttemptMetadataKey = "gc.held_attempt"
-	// HoldReleaseMetadataKey records an operator's decision on a held retry
-	// control: HoldReleaseRetry or HoldReleaseFail. The control dispatcher
-	// carries it out.
-	HoldReleaseMetadataKey = "gc.hold_release"
-	// HoldReleaseAttemptMetadataKey binds HoldReleaseMetadataKey to the held
-	// attempt number it decides; a release for any other attempt is inert.
-	HoldReleaseAttemptMetadataKey = "gc.hold_release_attempt"
+	// HoldReleasePrefix is the prefix of a held retry control's release keys,
+	// gc.hold_release.<N>, one for each attempt N an operator released
+	// (HoldReleaseMetadataKey).
+	HoldReleasePrefix = Namespace + "hold_release."
 )
+
+// HoldReleaseMetadataKey returns gc.hold_release.<attempt>, the key that
+// records an operator's decision on that held attempt of a retry control:
+// HoldReleaseRetry or HoldReleaseFail. The control dispatcher carries it out
+// when it evaluates that attempt. Each attempt has a key of its own, so a
+// release decides only the attempt it names: once a later attempt exists the
+// dispatcher never reads the key again, and a write that lands late changes
+// nothing. A held attempt takes one decision, and its key stays on the control
+// after the dispatcher carries it out.
+func HoldReleaseMetadataKey(attempt int) string {
+	return HoldReleasePrefix + strconv.Itoa(attempt)
+}
 
 // KnownMetadataKeys lists every engine-owned bead-metadata key this package
 // declares. The guard test asserts every gc.* metadata literal used in non-test
@@ -725,8 +738,6 @@ var KnownMetadataKeys = []string{
 	GateTypeMetadataKey,
 	GCExemptMetadataKey,
 	HeldAttemptMetadataKey,
-	HoldReleaseAttemptMetadataKey,
-	HoldReleaseMetadataKey,
 	Graphv2RootKeyMetadataKey,
 	IdempotencyKeyMetadataKey,
 	InitiatorMetadataKey,
@@ -839,6 +850,7 @@ var KnownMetadataKeys = []string{
 // not enumerable.
 var KnownMetadataPrefixes = []string{
 	FormulaVarPrefix,
+	HoldReleasePrefix,
 	IdemPrefix,
 }
 

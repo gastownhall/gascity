@@ -145,7 +145,7 @@ const (
 	OnHardFailHold = "hold"
 )
 
-// Values of HoldReleaseMetadataKey ("gc.hold_release").
+// Values of a HoldReleaseMetadataKey key ("gc.hold_release.<N>").
 const (
 	HoldReleaseRetry = "retry"
 	HoldReleaseFail  = "fail"
