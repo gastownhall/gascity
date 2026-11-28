@@ -143,20 +143,22 @@ path = "frontend"
 }
 
 func TestControllerScriptDeployBootstrapsAfterStartSignalAndLogProbe(t *testing.T) {
-	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{
-		LogOutputs: []string{"still starting", "City started."},
-	})
+	fixture := newControllerStateS1(t)
+	fixture.opts.LogOutputs = []string{"still starting", "City started."}
+	result := fixture.run(t)
 	if result.err != nil {
 		t.Fatalf("gc-controller-k8s deploy error = %v\noutput:\n%s", result.err, result.output)
 	}
-	startIdx := lineIndexContaining(result.callLog, "exec gc-controller -- touch /city/.gc-start")
-	logIdx := lineIndexContaining(result.callLog, "logs gc-controller --tail=50")
-	initIdx := lineIndexContaining(result.callLog, "exec gc-controller -- sh -c cd /city && gc bd init -p 'gc' --skip-hooks")
-	if startIdx == -1 || logIdx == -1 || initIdx == -1 {
-		t.Fatalf("missing expected startup calls in log:\n%s", result.callLog)
+	events := readControllerFixtureS1(t, filepath.Join(fixture.root, "events"))
+	fenceIdx := lineIndexContaining(events, "fence")
+	startIdx := lineIndexContaining(events, "start-signal")
+	logIdx := lineIndexContaining(events, "startup-log-probe")
+	initIdx := lineIndexContaining(events, "bootstrap")
+	if fenceIdx < 0 || logIdx < 0 || initIdx < 0 || !strings.HasPrefix(events, "stage-extracted\nfence\n") {
+		t.Fatalf("missing completed stage/fence/startup/bootstrap sequence:\n%s", events)
 	}
-	if startIdx >= logIdx || logIdx >= initIdx {
-		t.Fatalf("bootstrap ordering violated: touch=%d logs=%d init=%d\n%s", startIdx, logIdx, initIdx, result.callLog)
+	if fenceIdx >= logIdx || logIdx >= initIdx || (startIdx >= 0 && (startIdx <= fenceIdx || startIdx >= logIdx)) {
+		t.Fatalf("bootstrap ordering violated: fence=%d optional start=%d logs=%d init=%d\n%s", fenceIdx, startIdx, logIdx, initIdx, events)
 	}
 }
 
@@ -264,6 +266,11 @@ type controllerScriptDeployOptions struct {
 	LogOutputs        []string
 	FailExecSubstring string
 	FailExecCount     int
+	RootDir           string
+	Files             map[string]string
+	KubectlPrelude    string
+	ResolveError      bool
+	Actions           []string
 }
 
 // controllerVolumeMount is a rendered `containers[].volumeMounts` entry.
@@ -304,13 +311,25 @@ path = "frontend"
 		opts.LogOutputs = []string{"City started."}
 	}
 
-	tmpDir := t.TempDir()
+	tmpDir := opts.RootDir
+	if tmpDir == "" {
+		tmpDir = t.TempDir()
+	}
 	cityDir := filepath.Join(tmpDir, "city")
 	if err := os.MkdirAll(cityDir, 0o755); err != nil {
 		t.Fatalf("mkdir city dir: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(opts.CityToml), 0o644); err != nil {
 		t.Fatalf("write city.toml: %v", err)
+	}
+	for name, body := range opts.Files {
+		path := filepath.Join(cityDir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	manifestPath := filepath.Join(tmpDir, "manifest.json")
@@ -347,13 +366,15 @@ path = "frontend"
 	gcScript := fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 resolved_config=%q
+resolve_error=%t
 if [ "$#" -ge 3 ] && [ "$1" = "config" ] && [ "$2" = "show" ] && [ "$3" = "--city" ]; then
+  if "$resolve_error"; then echo 'S1 config resolution failed' >&2; exit 17; fi
   cat "$resolved_config"
   exit 0
 fi
 printf 'unexpected gc call: %%s\n' "$*" >&2
 exit 1
-`, resolvedConfigPath)
+`, resolvedConfigPath, opts.ResolveError)
 	if err := os.WriteFile(fakeGC, []byte(gcScript), 0o755); err != nil {
 		t.Fatalf("write fake gc: %v", err)
 	}
@@ -369,6 +390,7 @@ fail_exec_substring=%q
 fail_exec_count_file=%q
 printf '%%s\n' "$*" >> "$call_log"
 joined=" $* "
+%s
 if [[ "$joined" == *" delete pod gc-controller "* ]]; then
   exit 0
 fi
@@ -421,12 +443,17 @@ if [[ "$joined" == *" exec gc-controller -- sh -c "* ]]; then
 fi
 printf 'unexpected kubectl call: %%s\n' "$*" >&2
 exit 1
-`, manifestPath, callLogPath, logsPath, logsIndexPath, opts.FailExecSubstring, failExecCountPath)
+`, manifestPath, callLogPath, logsPath, logsIndexPath, opts.FailExecSubstring, failExecCountPath, opts.KubectlPrelude)
 	if err := os.WriteFile(fakeKubectl, []byte(kubectlScript), 0o755); err != nil {
 		t.Fatalf("write fake kubectl: %v", err)
 	}
 
-	cmd := exec.Command(controllerScriptPath(t), "deploy", cityDir)
+	command, args := controllerScriptPath(t), []string{"deploy", cityDir}
+	if len(opts.Actions) > 0 {
+		command = "bash"
+		args = append([]string{"-c", `set -e; script=$1; city=$2; shift 2; for action do "$script" "$action" "$city"; done`, "controller-sequence", controllerScriptPath(t), cityDir}, opts.Actions...)
+	}
+	cmd := exec.Command(command, args...)
 	cmd.Env = append(os.Environ(),
 		"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"CLAUDE_DIR="+claudeDir,
