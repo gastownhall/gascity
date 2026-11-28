@@ -1529,6 +1529,25 @@ func parityFixtures() []parityFixture {
 			Rows: []parityRow{awake("last_woke_at", at(-time.Hour))}, Work: assigned, Runtimes: []simRuntime{live},
 		},
 		{
+			// A work-scoped adhoc row (issue #6794) idle an hour with no
+			// work, its orphan drain requested a minute before the fixture
+			// (the row's v2 stop request): both complete the reclaim — the
+			// runtime stops and the row closes — where the manual keep this
+			// row once wrongly earned never let it.
+			Name: "a work-scoped idle row with no work is reclaimed", Behaviors: []string{"SESSION-RECON-015"},
+			Rows: []parityRow{sessionRow("gc-w",
+				"template", "worker", "state", "awake", "session_name", "s-gc-w",
+				"agent_name", "worker-adhoc-1", "alias", "worker-adhoc-1",
+				"session_origin", "ephemeral", "work_scoped", "true",
+				"instance_token", "tok-gc-w",
+				"last_woke_at", at(-time.Hour), "detached_at", at(-time.Hour),
+				"drain_intent_reason", "orphaned", "drain_intent_at", at(-time.Minute), "drain_intent_incarnation", "1",
+				"generation", "1")},
+			City:     napping,
+			Runtimes: []simRuntime{{id: "gc-w", epoch: "1", token: "tok-gc-w"}}, Idle: []string{"gc-w"},
+			Explain: map[string]string{"provider:SetMeta s-gc-w": "drain-env-clears", "provider:RemoveMeta s-gc-w": "drain-env-clears"},
+		},
+		{
 			// An always named session idle past sleep_after_idle, its
 			// activity an hour old as the observation lane reads it (C6a2b):
 			// both begin its idle drain and write the latch, which is
