@@ -1197,3 +1197,74 @@ func TestAwakeInputDefersLifecycleOnPendingUnknown(t *testing.T) {
 		t.Fatalf("observationErrors[s-worker] = %v, want an error wrapping ErrRuntimeUnavailable", err)
 	}
 }
+
+// TestBuildAwakeInputFromReconciler_GateBlockedInProgressWithoutProjectionDoesNotWake
+// (ga-k9lrit AC-4): an asleep seat's only work is an in_progress claim that a
+// plain blocks edge ties to an open human gate, read from a store that carries
+// no is_blocked projection (IsBlocked nil, as on native DoltLite snapshots and
+// bd before 1.0.5). The assigned-work read derives the gate from the claim's
+// dependencies, so the seat is not desired for assigned work while the person
+// decides; once the gate closes it is desired with reason assigned-work.
+func TestBuildAwakeInputFromReconciler_GateBlockedInProgressWithoutProjectionDoesNotWake(t *testing.T) {
+	now := time.Now().UTC()
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	store := beads.NewMemStore()
+	claim := mustCreateDrainAckBead(t, store, beads.Bead{Title: "step waiting on a person", Type: "task", Metadata: routedToWorker()}, "in_progress", "worker-1")
+	gate := mustCreateDrainAckBead(t, store, beads.Bead{Title: "human gate", Type: "gate"}, "", "")
+	if err := store.DepAdd(claim.ID, gate.ID, "blocks"); err != nil {
+		t.Fatalf("tying %s to gate %s: %v", claim.ID, gate.ID, err)
+	}
+	seat := sessiontest.SeedBead(t, beads.Bead{
+		ID: "mc-session-1", Status: "open", Type: "session",
+		Metadata: map[string]string{"state": "asleep", "session_name": "worker-1", "template": "worker"},
+	})
+	decide := func() AwakeDecision {
+		t.Helper()
+		work, _, refs, ready, partial := collectAssignedWorkBeadsWithStores("", cfg, store, nil, nil, nil)
+		if partial {
+			t.Fatal("assigned-work read reported partial")
+		}
+		input := buildAwakeInputFromReconciler(cfg, "", []session.Info{seat}, nil, nil, nil, nil, nil,
+			work, readyAssignedFlagsForBeads(ready, work, refs), nil, runtime.NewFake(), now)
+		return ComputeAwakeSet(input)["worker-1"]
+	}
+
+	if got := decide(); got.ShouldWake || got.HasAssignedWork {
+		t.Fatalf("gate-blocked in_progress claim with no projection woke its seat; decision = %+v", got)
+	}
+	if err := store.Close(gate.ID); err != nil {
+		t.Fatalf("closing gate %s: %v", gate.ID, err)
+	}
+	if got := decide(); !got.ShouldWake || got.Reason != "assigned-work" {
+		t.Fatalf("closed gate: decision = %+v; want the seat desired with reason assigned-work", got)
+	}
+}
+
+// gateReadFailingStore is a store whose dependency reads fail.
+type gateReadFailingStore struct{ beads.Store }
+
+func (gateReadFailingStore) DepList(string, string) ([]beads.Dep, error) {
+	return nil, errors.New("dependency read unavailable")
+}
+
+// TestCollectAssignedWorkGateCheckReadFailureIsPartial (ga-k9lrit AC-4): the
+// assigned-work read cannot read an in_progress claim's dependencies, so it
+// cannot tell whether a gate parks it. The claim stays unblocked wake demand,
+// as before, and the pass is partial so nothing downstream parks on it.
+func TestCollectAssignedWorkGateCheckReadFailureIsPartial(t *testing.T) {
+	mem := beads.NewMemStore()
+	claim := mustCreateDrainAckBead(t, mem, beads.Bead{Title: "started", Type: "task", Metadata: routedToWorker()}, "in_progress", "worker-1")
+	work, _, _, _, partial := collectAssignedWorkBeadsWithStores("", &config.City{}, gateReadFailingStore{Store: mem}, nil, nil, nil)
+	if !partial {
+		t.Fatal("a failed blocker read must mark the assigned-work pass partial")
+	}
+	for _, b := range work {
+		if b.ID == claim.ID {
+			if b.IsBlocked != nil {
+				t.Fatalf("claim %s IsBlocked = %v after a failed blocker read; want it left unset (unblocked)", b.ID, *b.IsBlocked)
+			}
+			return
+		}
+	}
+	t.Fatalf("claim %s missing from the assigned-work read %+v", claim.ID, work)
+}
