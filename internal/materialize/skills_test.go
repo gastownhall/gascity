@@ -34,7 +34,8 @@ func TestReadSkillFrontmatter(t *testing.T) {
 	t.Parallel()
 	// boundary builds a frontmatter whose line at index lineIdx (the
 	// opening delimiter is index 0) is `name: edge`, padded with
-	// unrelated keys so it straddles the 64-line scan cap.
+	// unrelated keys so it straddles the 64-line description scan cap,
+	// which does not bound the YAML name parse.
 	boundary := func(lineIdx int) string {
 		var b strings.Builder
 		b.WriteString("---\n")
@@ -74,13 +75,14 @@ func TestReadSkillFrontmatter(t *testing.T) {
 		{"first name wins", "---\nname: first\nname: second\n---\n", skillFrontmatter{Name: "first"}},
 		{"first description wins even when empty", "---\ndescription:\ndescription: second\n---\n", skillFrontmatter{}},
 		// The description match stays indentation-tolerant and keeps
-		// block-scalar indicators and inline comments literally.
-		{"indented description", "---\nname: x\n  description: indented\n---\n", skillFrontmatter{Name: "x", Description: "indented"}},
+		// block-scalar indicators and inline comments literally. This
+		// frontmatter is not valid YAML, so it declares no name.
+		{"indented description", "---\nname: x\n  description: indented\n---\n", skillFrontmatter{Description: "indented"}},
 		{"block scalar indicator", "---\ndescription: >\n  folded text\n---\n", skillFrontmatter{Description: ">"}},
 		{"inline comment kept", "---\ndescription: plan # note\n---\n", skillFrontmatter{Description: "plan # note"}},
-		{"unclosed frontmatter", "---\nname: x\ndescription: d\n", skillFrontmatter{Name: "x", Description: "d"}},
+		{"unclosed frontmatter", "---\nname: x\ndescription: d\n", skillFrontmatter{Description: "d"}},
 		{"name on last scanned line", boundary(63), skillFrontmatter{Name: "edge"}},
-		{"name past the scan cap", boundary(64), skillFrontmatter{}},
+		{"name past the description scan cap", boundary(64), skillFrontmatter{Name: "edge"}},
 	}
 	for _, c := range cases {
 		c := c
@@ -99,6 +101,91 @@ func TestReadSkillFrontmatter(t *testing.T) {
 	if got := readSkillFrontmatter(filepath.Join(t.TempDir(), "missing.md")); got != (skillFrontmatter{}) {
 		t.Errorf("missing file: got %+v", got)
 	}
+}
+
+// TestReadSkillDeclaredName pins that the declared skill name — the key a
+// frontmatter-keyed provider registers the skill under — follows YAML
+// semantics over the closed frontmatter block, that an unavailable name is
+// "" rather than a guess, that parse failures are logged with the file path,
+// and that description extraction is unaffected (#8501).
+func TestReadSkillDeclaredName(t *testing.T) {
+	cases := []struct {
+		name     string
+		body     string
+		wantName string
+		wantDesc string
+		wantLog  string
+	}{
+		{"plain", "---\nname: task-helper\ndescription: d\n---\n", "task-helper", "d", ""},
+		{"double quoted with comment", "---\nname: \"task-helper\" # authored name\n---\n", "task-helper", "", ""},
+		{"single quoted", "---\nname: 'task-helper'\n---\n", "task-helper", "", ""},
+		{"plain with comment", "---\nname: task-helper # note\n---\n", "task-helper", "", ""},
+		{"comment lines", "---\n# leading comment\nname: task-helper\n# trailing\n---\n", "task-helper", "", ""},
+		{"bom and crlf", "\ufeff---\r\nname: task-helper\r\ndescription: win\r\n---\r\n", "task-helper", "win", ""},
+		{"nested name only", "---\nmetadata:\n  name: inner\n---\n", "", "", ""},
+		{"body name only", "---\ndescription: d\n---\nname: body\n", "", "d", ""},
+		{"absent", "---\ndescription: d\n---\n", "", "d", ""},
+		{"empty", "---\nname:\n---\n", "", "", ""},
+		{"empty quoted", "---\nname: \"\"\n---\n", "", "", ""},
+		{"null", "---\nname: ~\n---\n", "", "", ""},
+		{"number", "---\nname: 42\n---\n", "", "", ""},
+		{"boolean", "---\nname: true\n---\n", "", "", ""},
+		{"list", "---\nname: [a, b]\n---\n", "", "", ""},
+		{"mapping", "---\nname:\n  first: a\n---\n", "", "", ""},
+		{"empty block", "---\n---\nbody\n", "", "", ""},
+		{"malformed yaml", "---\nname: [unclosed\ndescription: d\n---\n", "", "d", "parsing skill frontmatter"},
+		{"not a mapping", "---\n- name: task-helper\n---\n", "", "", "not a YAML mapping"},
+		{"unclosed", "---\nname: task-helper\ndescription: d\n", "", "d", "no closing --- delimiter"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+
+			path := filepath.Join(t.TempDir(), "SKILL.md")
+			if err := os.WriteFile(path, []byte(c.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			got := readSkillFrontmatter(path)
+			if got.Name != c.wantName {
+				t.Errorf("Name = %q, want %q", got.Name, c.wantName)
+			}
+			if got.Description != c.wantDesc {
+				t.Errorf("Description = %q, want %q", got.Description, c.wantDesc)
+			}
+			logged := buf.String()
+			if c.wantLog == "" {
+				if logged != "" {
+					t.Errorf("unexpected log output: %q", logged)
+				}
+				return
+			}
+			if !strings.Contains(logged, c.wantLog) || !strings.Contains(logged, path) {
+				t.Errorf("log = %q, want a line containing %q and the path %q", logged, c.wantLog, path)
+			}
+		})
+	}
+
+	t.Run("read error", func(t *testing.T) {
+		var buf bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+
+		// A directory named SKILL.md stats fine but cannot be read as a file.
+		path := filepath.Join(t.TempDir(), "SKILL.md")
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := readSkillFrontmatter(path); got != (skillFrontmatter{}) {
+			t.Errorf("got %+v, want zero frontmatter", got)
+		}
+		if logged := buf.String(); !strings.Contains(logged, "reading skill frontmatter") || !strings.Contains(logged, path) {
+			t.Errorf("log = %q, want a read failure naming %q", logged, path)
+		}
+	})
 }
 
 func TestReadSkillDirPopulatesDescription(t *testing.T) {
@@ -438,6 +525,104 @@ func TestLoadCityCatalogImportedSkillKeepsFrontmatterName(t *testing.T) {
 	}
 	if got := cat.Entries[0]; got != want {
 		t.Fatalf("entry = %+v, want %+v", got, want)
+	}
+}
+
+// TestLoadCityCatalogImportedSkillKeepsDeclaredName pins that binding
+// qualification and agent-local shadowing change only catalog identity: each
+// imported entry keeps the SKILL.md declared name, and materialization still
+// links the binding-qualified sink leaf to the unchanged authored source.
+func TestLoadCityCatalogImportedSkillKeepsDeclaredName(t *testing.T) {
+	t.Setenv("GC_HOME", "")
+	const authored = "---\nname: task-helper\ndescription: Help with tasks\n---\nbody\n"
+	writeAuthored := func(skillsDir string) string {
+		t.Helper()
+		dir := filepath.Join(skillsDir, "task-helper")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(authored), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return abs
+	}
+	corePack, extraPack := t.TempDir(), t.TempDir()
+	coreSource := writeAuthored(filepath.Join(corePack, "skills"))
+	writeAuthored(filepath.Join(extraPack, "skills"))
+
+	cat, err := LoadCityCatalog("",
+		config.DiscoveredSkillCatalog{SourceDir: filepath.Join(corePack, "skills"), PackDir: corePack, PackName: "core", BindingName: "core"},
+		config.DiscoveredSkillCatalog{SourceDir: filepath.Join(extraPack, "skills"), PackDir: extraPack, PackName: "extra", BindingName: "extra"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.Entries) != 2 {
+		t.Fatalf("entries = %+v, want 2", cat.Entries)
+	}
+	for _, e := range cat.Entries {
+		if e.FrontmatterName != "task-helper" {
+			t.Errorf("entry %q FrontmatterName = %q, want task-helper", e.Name, e.FrontmatterName)
+		}
+	}
+	if got := cat.Entries[0]; got.Name != "core.task-helper" || got.Origin != "core" || got.Source != coreSource {
+		t.Fatalf("entry[0] = %+v, want Name=core.task-helper Origin=core Source=%s", got, coreSource)
+	}
+	if got := cat.Entries[1]; got.Name != "extra.task-helper" || got.Origin != "extra" {
+		t.Fatalf("entry[1] = %+v, want Name=extra.task-helper Origin=extra", got)
+	}
+
+	// An agent-local skill shadows extra.task-helper by catalog name.
+	agentDir := filepath.Join(t.TempDir(), "skills")
+	localDir := filepath.Join(agentDir, "extra.task-helper")
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localDir, "SKILL.md"), []byte("---\nname: local-helper\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agentCat, err := LoadAgentCatalog(agentDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desired := EffectiveSet(cat, agentCat)
+	if len(desired) != 2 || desired[1].Name != "extra.task-helper" || desired[1].FrontmatterName != "local-helper" || desired[1].Origin != "agent" {
+		t.Fatalf("effective set = %+v, want core.task-helper plus the agent-local extra.task-helper", desired)
+	}
+
+	sink, ok := VendorSink("opencode")
+	if !ok {
+		t.Fatal("no opencode sink")
+	}
+	sinkDir := filepath.Join(t.TempDir(), sink)
+	if _, err := Run(Request{SinkDir: sinkDir, Desired: desired, OwnedRoots: append(append([]string(nil), cat.OwnedRoots...), agentCat.OwnedRoot)}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	link := filepath.Join(sinkDir, "core.task-helper")
+	info, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("%s mode = %v, want a symlink", link, info.Mode())
+	}
+	target, err := os.Readlink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target != coreSource {
+		t.Errorf("%s -> %q, want the authored source %q", link, target, coreSource)
+	}
+	got, err := os.ReadFile(filepath.Join(coreSource, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != authored {
+		t.Errorf("authored SKILL.md changed:\n%s", got)
 	}
 }
 
