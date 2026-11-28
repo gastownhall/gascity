@@ -3601,6 +3601,9 @@ type ExtmsgAdapterInfo struct {
 	// AccountId Adapter account ID.
 	AccountId string `json:"account_id"`
 
+	// CommandNamespace gc command namespace the adapter declared at registration. Absent when it declared none, in which case member notices use the lowercased provider.
+	CommandNamespace *string `json:"command_namespace,omitempty"`
+
 	// Name Adapter display name.
 	Name string `json:"name"`
 

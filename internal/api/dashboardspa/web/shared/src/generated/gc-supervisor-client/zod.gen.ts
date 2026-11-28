@@ -850,6 +850,7 @@ export const zExtMsgInboundInputBody = z.object({
 
 export const zExtmsgAdapterInfo = z.object({
     account_id: z.string(),
+    command_namespace: z.string().optional(),
     name: z.string(),
     provider: z.string()
 });
