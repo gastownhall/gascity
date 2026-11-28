@@ -541,6 +541,18 @@ func TestPhase0AgentCompatibility_CreateWritesEphemeralOrigin(t *testing.T) {
 	if got := bead.Metadata["session_origin"]; got != "ephemeral" {
 		t.Fatalf("session_origin = %q, want ephemeral", got)
 	}
+	// The configured-agent create chose this origin itself; the explicit
+	// marker keeps the controller's legacy-manual classifier from re-inferring
+	// it (issue #5009), while conferring no pool ownership.
+	if got := bead.Metadata["session_origin_explicit"]; got != "true" {
+		t.Fatalf("session_origin_explicit = %q, want true", got)
+	}
+	if got := bead.Metadata["pool_managed"]; got != "" {
+		t.Fatalf("pool_managed = %q, want empty", got)
+	}
+	if got := bead.Metadata["pool_slot"]; got != "" {
+		t.Fatalf("pool_slot = %q, want empty", got)
+	}
 }
 
 func TestPhase0NamedCompatibility_MaterializeWritesNamedOrigin(t *testing.T) {

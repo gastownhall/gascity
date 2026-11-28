@@ -2744,6 +2744,15 @@ func TestHumaHandleSessionCreateUsesACPTransportCommandForAgentTemplate(t *testi
 	if got := bead.Metadata["session_origin"]; got != "ephemeral" {
 		t.Fatalf("session_origin = %q, want ephemeral for Huma agent create", got)
 	}
+	if got := bead.Metadata["session_origin_explicit"]; got != "true" {
+		t.Fatalf("session_origin_explicit = %q, want true for Huma agent create", got)
+	}
+	if got := bead.Metadata["pool_managed"]; got != "" {
+		t.Fatalf("pool_managed = %q, want empty", got)
+	}
+	if got := bead.Metadata["pool_slot"]; got != "" {
+		t.Fatalf("pool_slot = %q, want empty", got)
+	}
 }
 
 func TestHandleSessionCreateRejectsACPAgentWithoutACPRouting(t *testing.T) {
@@ -3684,8 +3693,37 @@ func TestHumaCreateProviderSessionUsesACPTransportCommand(t *testing.T) {
 	if got, want := bead.Metadata["transport"], "acp"; got != want {
 		t.Fatalf("transport metadata = %q, want %q", got, want)
 	}
+	// A provider create is the client's chat, not a controller pool seat: it
+	// carries no explicit-origin marker (issue #5009).
+	if got := bead.Metadata["session_origin_explicit"]; got != "" {
+		t.Fatalf("session_origin_explicit = %q, want empty for provider create", got)
+	}
 	if defaultSP.IsRunning(sessionName) {
 		t.Fatalf("default backend should not own ACP session %q", sessionName)
+	}
+}
+
+// TestHumaSessionCreateRefusesClientSuppliedOriginExplicitMarker pins that the
+// explicit-origin marker is server-authored only: a client supplying
+// session_origin_explicit metadata is refused with 422 and nothing is written,
+// so no client can forge controller-pool eligibility for its own session
+// (issue #5009).
+func TestHumaSessionCreateRefusesClientSuppliedOriginExplicitMarker(t *testing.T) {
+	fs := newSessionFakeState(t)
+	srv := New(fs)
+
+	_, err := srv.acceptSessionCreate(context.Background(), &SessionCreateInput{
+		Body: sessionCreateBody{
+			Kind:     "agent",
+			Name:     "myrig/worker",
+			Metadata: map[string]string{"session_origin_explicit": "true"},
+		},
+	})
+	if err == nil {
+		t.Fatal("acceptSessionCreate() error = nil, want refusal of client-supplied session_origin_explicit")
+	}
+	if !strings.Contains(err.Error(), "session metadata") {
+		t.Fatalf("error = %v, want session metadata refusal", err)
 	}
 }
 

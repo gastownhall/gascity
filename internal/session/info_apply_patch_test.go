@@ -24,7 +24,7 @@ var allProjectedMetadataKeys = []string{
 	"transport", "command", "work_dir", "session_key", "resume_flag",
 	"resume_style", "resume_command", "continuation_epoch", "sleep_reason",
 	NamedSessionIdentityMetadata, NamedSessionMetadataKey, NamedSessionModeMetadata,
-	"common_name", "pool_slot", "pool_managed", "session_origin",
+	"common_name", "pool_slot", "pool_managed", "session_origin", SessionOriginExplicitMetadataKey,
 	"dependency_only", "manual_session", "resume_failures", "resume_launch",
 	"pool_alias_conflict", "pool_alias_conflict_count", "pool_alias_conflict_at",
 	MCPIdentityMetadataKey,

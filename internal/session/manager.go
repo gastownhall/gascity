@@ -87,6 +87,14 @@ const (
 	MetadataRuntimeProjectID = "runtime_project_id"
 )
 
+// SessionOriginExplicitMetadataKey marks a row whose session_origin its
+// creator chose and the controller must not re-infer. The configured-agent
+// API create stamps it server-side next to its session_origin=ephemeral, so
+// the legacy-manual classifier's origin rewrite cannot gate the seat out of
+// routed pool demand (issue #5009). It confers no pool ownership: rows marked
+// with it carry no pool_managed or pool_slot.
+const SessionOriginExplicitMetadataKey = "session_origin_explicit"
+
 // Info holds the user-facing details of a chat session.
 type Info struct {
 	ID string
@@ -146,6 +154,7 @@ type Info struct {
 	PoolSlot                string // pool_slot (raw; pool helpers parse it)
 	PoolManaged             bool   // pool_managed == "true"
 	SessionOrigin           string // session_origin (raw; resolved origin is a method)
+	SessionOriginExplicit   bool   // session_origin_explicit == "true"
 	DependencyOnly          bool   // dependency_only == "true"
 	// DependencyOnlyMetadata is the RAW dependency_only metadata, verbatim and
 	// UNTRIMMED. The pin-awake wake-reason display path (cmd/gc) compares it

@@ -46,6 +46,11 @@ func agentSessionCreateMetadata(metadata map[string]string, identity string) map
 	}
 	metadata["agent_name"] = identity
 	metadata["session_origin"] = "ephemeral"
+	// The origin above is this create's own choice, not a default the
+	// controller may re-infer: the marker keeps the legacy-manual classifier's
+	// rewrite from gating the seat out of routed pool demand (issue #5009).
+	// It confers no pool ownership.
+	metadata[session.SessionOriginExplicitMetadataKey] = "true"
 	return metadata
 }
 
