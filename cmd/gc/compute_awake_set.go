@@ -150,6 +150,14 @@ type AwakeSessionBead struct {
 	// controller starts the explicit wakes the wake verdict
 	// (wakeWillNotStart) does not refuse on agent or rig.
 	ExplicitWakeStartable bool
+	// CanonicalCityStopHolder is true for the canonical singleton pool
+	// holder itself, parked by a city stop — the row the selection reuses in
+	// place (persistentCanonicalCityStopHolderReusableInfo, #8364) because
+	// no fresh create can take its name while it is open. The scaled pass
+	// revives it as demand fill rather than leaving the pool stalled on its
+	// sleeping identity. Derived per pass from the row and config; never
+	// persisted, configured, or sent on a wire.
+	CanonicalCityStopHolder bool
 }
 
 // AwakeWorkBead represents a work bead with an assignee.
@@ -419,6 +427,33 @@ func computeAwakeSetKeyed(input AwakeInput, keyBy awakeKey) map[string]AwakeDeci
 			desired[key(bead)] = "scaled:creating"
 			filled++
 		}
+		// #8364: with the demand still unfilled and no live row to take it,
+		// the canonical singleton holder parked by a city stop is the fill.
+		// The holder IS the pool's identity — claimFreshPoolSlotInfo refuses
+		// a fresh create on any open canonical-identifying row — so leaving it
+		// asleep stalls the pool every tick; the selection's in-place reuse of
+		// it is what makes waking it correct. Gated on the holder flag the
+		// snapshot projects, so an ordinary city-stop sleeper of a multi-slot
+		// pool is not demand fill (the min-active pass is the revival path
+		// there, #2739), and on the same hard blockers that revival honors.
+		if filled < count {
+			for _, bead := range cityStopPoolBeads(input.SessionBeads, template) {
+				if filled >= count {
+					break
+				}
+				if _, already := desired[key(bead)]; already {
+					continue
+				}
+				if !bead.CanonicalCityStopHolder || minActiveHardBlocked(bead, input.Now) {
+					continue
+				}
+				if sessionHasAssignedWork(input.workIndex.candidates(input.WorkBeads, input.NamedSessions, bead), input.NamedSessions, bead) {
+					continue
+				}
+				desired[key(bead)] = "scaled:city-stop"
+				filled++
+			}
+		}
 	}
 
 	// WorkSet: defense-in-depth wake signal from work_query.
@@ -684,6 +719,10 @@ func computeAwakeSetKeyed(input AwakeInput, keyBy awakeKey) map[string]AwakeDeci
 			desired[name] != "reset-pending" &&
 			desired[name] != "named-demand" && desired[name] != "routed-demand" &&
 			desired[name] != "work-query" && desired[name] != "explicit-wake" &&
+			// The canonical city-stop holder's demand fill is a standing
+			// signal for the pool's only identity (#8364): an idle window
+			// that predates the stop must not put it back to sleep.
+			desired[name] != "scaled:city-stop" &&
 			!inManualGracePeriod(bead, input.ManualGracePeriod, input.Now) {
 			var idleTimeout time.Duration
 			switch {

@@ -254,6 +254,13 @@ func newAwakeInputFromSnapshot(
 		}
 		bead.ExplicitWakeStartable = bead.ExplicitWake &&
 			sessionAgentCanStart(findSessionAgentByTemplate(cfg, bead.Template), agentSuspended)
+		// The #8364 holder flag reads the same shape test the selection's
+		// in-place reuse admits (persistentCanonicalCityStopHolderReusableInfo),
+		// so the wake path and the selection agree on which row is the
+		// canonical identity.
+		if agent := findSessionAgentByTemplate(cfg, bead.Template); agent != nil {
+			bead.CanonicalCityStopHolder = persistentCanonicalCityStopHolderReusableInfo(agent, info, clk)
+		}
 		bead.HeldUntil = lifecycle.HeldUntil
 		bead.QuarantinedUntil = lifecycle.QuarantinedUntil
 		bead.CreatedAt = info.CreatedAt

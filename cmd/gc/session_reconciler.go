@@ -1894,6 +1894,13 @@ func wakeDemandOverridesSleepSuppression(
 	if decision.Reason == "routed-demand" {
 		return true
 	}
+	// The canonical singleton holder parked by a city stop wakes as scaled
+	// demand (#8364): no sibling and no fresh create can take its place while
+	// its row is open, so an idle window that predates the stop would wedge
+	// the pool forever. The same strength routed demand has above.
+	if decision.Reason == "scaled:city-stop" {
+		return true
+	}
 	if poolDesired[template] > 0 && policy.Class == config.SessionSleepNonInteractive {
 		return true
 	}
