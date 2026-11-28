@@ -239,3 +239,20 @@ func TestRecoverBdInitFromDirtyTablesBoundsRoundsTerminalError(t *testing.T) {
 		}
 	}
 }
+
+// A non-dirty-table failure on the retry is the real outcome and must surface
+// unchanged rather than being retried as if it were still the deadlock.
+func TestRecoverBdInitFromDirtyTablesSurfacesUnrelatedRetryFailure(t *testing.T) {
+	other := errors.New("bd init: connection refused")
+	var runs int
+	err := recoverBdInitFromDirtyTables("gsp", errors.New(bdDirtyTablesErrText), func() error {
+		runs++
+		return other
+	})
+	if !errors.Is(err, other) {
+		t.Fatalf("error = %v, want %v unchanged", err, other)
+	}
+	if runs != 1 {
+		t.Fatalf("re-init runs = %d, want 1", runs)
+	}
+}
