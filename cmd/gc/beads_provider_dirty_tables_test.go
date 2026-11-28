@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -204,6 +205,37 @@ provider = "bd"
 	for _, proc := range []string{"DOLT_COMMIT", "DOLT_ADD", "DOLT_RESET"} {
 		if strings.Contains(string(log), proc) {
 			t.Fatalf("gc ran %s against the scope's Dolt database; dolt invocations:\n%s", proc, log)
+		}
+	}
+}
+
+// A database that keeps refusing must not re-run forever: after
+// maxBdInitDirtyTableRounds rounds the recovery stops with a terminal error
+// that wraps the last refusal and hands the working set to the operator,
+// naming the database, the re-run count, and the dolt_status review.
+func TestRecoverBdInitFromDirtyTablesBoundsRoundsTerminalError(t *testing.T) {
+	refusal := errors.New(bdDirtyTablesErrText)
+	var runs int
+	err := recoverBdInitFromDirtyTables("gsp", refusal, func() error {
+		runs++
+		return refusal
+	})
+	if err == nil {
+		t.Fatal("recoverBdInitFromDirtyTables() = nil, want an error")
+	}
+	if runs != maxBdInitDirtyTableRounds {
+		t.Fatalf("re-init runs = %d, want %d", runs, maxBdInitDirtyTableRounds)
+	}
+	if !errors.Is(err, refusal) {
+		t.Fatalf("error = %v, want it to wrap the last refusal", err)
+	}
+	for _, want := range []string{
+		"gsp",
+		strconv.Itoa(maxBdInitDirtyTableRounds),
+		"dolt_status",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, want it to name %q", err, want)
 		}
 	}
 }
