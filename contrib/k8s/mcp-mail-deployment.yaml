@@ -30,6 +30,10 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
+        # The image's mcp-mail user is uid/gid 999 (Dockerfile.mail pins it);
+        # kubelet can only verify runAsNonRoot against a numeric id.
+        runAsUser: 999
+        runAsGroup: 999
         seccompProfile:
           type: RuntimeDefault
       containers:
