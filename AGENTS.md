@@ -127,6 +127,7 @@ six primitives, plus the progressive capability levels — is
 5. **Side effects (I/O, process spawning) are confined to Layer 0.**
 6. **The controller drives all SDK infrastructure operations.**
    No SDK mechanism may require a specific user-configured agent role.
+7. **Claimant exclusions never shrink.**
 
 ### Invariants enforced by CI
 

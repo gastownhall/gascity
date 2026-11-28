@@ -249,6 +249,10 @@ These hold across every layer of the substrate:
 5. **Side effects (I/O, process spawning) are confined to Layer 0.**
 6. **The controller drives all SDK infrastructure operations.**
    No SDK mechanism may require a specific user-configured agent role.
+7. **Claimant exclusions survive graph materialization.** Every bead
+   created under a workflow root carries at least the root's
+   `gc.exclude_claimants`, sling stamps the union of its input on the root,
+   and read edges reject a non-string value.
 
 ## Progressive Capability Model
 
