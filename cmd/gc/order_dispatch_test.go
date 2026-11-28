@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1668,6 +1669,115 @@ func TestOrderDispatchCooldownDispatchesWhenEventFallbackIsStale(t *testing.T) {
 
 	if all := trackingBeads(t, store, "order-run:test-order"); len(all) == 0 {
 		t.Fatal("expected dispatch (last order.fired is older than the interval), got no beads")
+	}
+}
+
+// rigCooldownEventFallbackOrders is the rig-scoped sibling of
+// cooldownEventFallbackOrders: ScopedName() is "db-health:rig:demo-repo", not
+// Name, so the event fallback only works if the dispatcher asks the event bus
+// for the scoped subject it recorded.
+func rigCooldownEventFallbackOrders() []orders.Order {
+	return []orders.Order{{
+		Name:         "db-health",
+		Trigger:      "cooldown",
+		Interval:     "24h",
+		Formula:      "mol-db-health",
+		Pool:         "polecat",
+		Rig:          "demo-repo",
+		FormulaLayer: sharedTestFormulaDir,
+	}}
+}
+
+// TestOrderDispatchRigCooldownHonoursEventFallbackAfterBeadPrune is the
+// rig-scoped half of the city-level fallback test above: the order.fired the
+// dispatcher records carries Subject: ScopedName(), and the fallback's exact
+// Subject match must hold the rig order's cooldown closed on it.
+func TestOrderDispatchRigCooldownHonoursEventFallbackAfterBeadPrune(t *testing.T) {
+	store := beads.NewMemStore() // no order-run:db-health:rig:demo-repo bead — pruned
+
+	ep := events.NewFake()
+	ep.Record(events.Event{
+		Type:    events.OrderFired,
+		Subject: "db-health:rig:demo-repo",
+		Ts:      time.Now().Add(-10 * time.Minute),
+	})
+
+	ad := buildOrderDispatcherFromList(rigCooldownEventFallbackOrders(), store, ep)
+	if ad == nil {
+		t.Fatal("expected non-nil dispatcher")
+	}
+
+	ad.dispatch(context.Background(), t.TempDir(), time.Now())
+	ad.drain(context.Background())
+
+	if all := trackingBeads(t, store, "order-run:db-health:rig:demo-repo"); len(all) != 0 {
+		t.Fatalf("expected no dispatch (event fallback should hold the rig order's cooldown), got %d bead(s)", len(all))
+	}
+}
+
+// TestOrderDispatchRigCooldownIgnoresOtherScopesEventFallback is the negative
+// half: a recent order.fired for the same order Name under a different scope —
+// the city-level "db-health" and another rig's "db-health:rig:other-repo" —
+// must not hold demo-repo's cooldown. Subject is an exact match, so only the
+// order's own scoped name can. It also keeps the held case above from passing
+// vacuously: the same pruned store and order dispatch when no matching event
+// exists.
+func TestOrderDispatchRigCooldownIgnoresOtherScopesEventFallback(t *testing.T) {
+	store := beads.NewMemStore() // no order-run:db-health:rig:demo-repo bead — pruned
+
+	ep := events.NewFake()
+	for _, subject := range []string{"db-health", "db-health:rig:other-repo"} {
+		ep.Record(events.Event{
+			Type:    events.OrderFired,
+			Subject: subject,
+			Ts:      time.Now().Add(-10 * time.Minute),
+		})
+	}
+
+	ad := buildOrderDispatcherFromList(rigCooldownEventFallbackOrders(), store, ep)
+	if ad == nil {
+		t.Fatal("expected non-nil dispatcher")
+	}
+
+	ad.dispatch(context.Background(), t.TempDir(), time.Now())
+	ad.drain(context.Background())
+
+	if all := trackingBeads(t, store, "order-run:db-health:rig:demo-repo"); len(all) == 0 {
+		t.Fatal("expected dispatch (the recent order.fired events belong to other scopes), got no beads")
+	}
+}
+
+// TestOrderDispatchCityCooldownIgnoresRigScopedEventFallback is the converse of
+// the rig-scoped negative test above: a city-level order has ScopedName() ==
+// Name, so an order.fired recorded for the same Name under a rig scope
+// ("db-health:rig:demo-repo") must not hold its cooldown closed. Subject is an
+// exact match, so the rig's event belongs to the rig's order alone. On a pruned
+// store a city order's own recent event holds its cooldown closed
+// (TestOrderDispatchCooldownHonoursEventFallbackAfterBeadPrune), so dispatching
+// here can only come from the Subject mismatch.
+func TestOrderDispatchCityCooldownIgnoresRigScopedEventFallback(t *testing.T) {
+	store := beads.NewMemStore() // no order-run:db-health bead — pruned
+
+	ep := events.NewFake()
+	ep.Record(events.Event{
+		Type:    events.OrderFired,
+		Subject: "db-health:rig:demo-repo",
+		Ts:      time.Now().Add(-10 * time.Minute),
+	})
+
+	cityOrders := rigCooldownEventFallbackOrders()
+	cityOrders[0].Rig = "" // the same order Name at city scope: ScopedName() == "db-health"
+
+	ad := buildOrderDispatcherFromList(cityOrders, store, ep)
+	if ad == nil {
+		t.Fatal("expected non-nil dispatcher")
+	}
+
+	ad.dispatch(context.Background(), t.TempDir(), time.Now())
+	ad.drain(context.Background())
+
+	if all := trackingBeads(t, store, "order-run:db-health"); len(all) == 0 {
+		t.Fatal("expected dispatch (the recent order.fired belongs to the rig-scoped order), got no beads")
 	}
 }
 
@@ -3785,10 +3895,14 @@ func TestShellExecRunnerKillsProcessGroupAfterWaitDelay(t *testing.T) {
 
 func TestShellExecRunnerReturnsPartialOutputOnTimeout(t *testing.T) {
 	workDir := t.TempDir()
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	timeout := 100 * time.Millisecond
+	if goruntime.GOOS == "windows" {
+		timeout = 5 * time.Second // PowerShell takes most of a second to start
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	output, err := shellExecRunner(ctx, "while :; do printf .; sleep 0.01; done", workDir, nil)
+	output, err := shellExecRunner(ctx, platformCommand("while :; do printf .; sleep 0.01; done", "while ($true) { [Console]::Out.Write('.'); Start-Sleep -Milliseconds 10 }"), workDir, nil)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("shellExecRunner() error = %v, want %v", err, context.DeadlineExceeded)
 	}
@@ -7228,7 +7342,7 @@ func successfulExec(context.Context, string, string, []string) ([]byte, error) {
 
 // buildOrderDispatcherFromList builds a dispatcher from pre-scanned orders,
 // bypassing the filesystem scan. Returns nil if no auto-dispatchable orders.
-func buildOrderDispatcherFromList(aa []orders.Order, store beads.Store, ep events.Provider) orderDispatcher { //nolint:unparam // ep is nil in current tests but needed for event-gate tests
+func buildOrderDispatcherFromList(aa []orders.Order, store beads.Store, ep events.Provider) orderDispatcher { //nolint:unparam // ep is nil in most tests; the event-gate and event-fallback tests pass a provider
 	return buildOrderDispatcherFromListExec(aa, store, ep, nil, nil)
 }
 
@@ -8020,11 +8134,19 @@ func TestOrderDispatchConditionUsesScopedEnv(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cityDir, "scoped-marker"), []byte("ok\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	check := fmt.Sprintf(
-		`test "$GC_CITY_PATH" = '%s' && test "$GC_STORE_ROOT" = '%s' && test "$GC_STORE_SCOPE" = city && test "$(pwd -P)" = "$(cd '%s' && pwd -P)" && test -f scoped-marker`,
-		cityDir,
-		cityDir,
-		cityDir,
+	check := platformCommand(
+		fmt.Sprintf(
+			`test "$GC_CITY_PATH" = '%s' && test "$GC_STORE_ROOT" = '%s' && test "$GC_STORE_SCOPE" = city && test "$(pwd -P)" = "$(cd '%s' && pwd -P)" && test -f scoped-marker`,
+			cityDir,
+			cityDir,
+			cityDir,
+		),
+		fmt.Sprintf(
+			`if ($env:GC_CITY_PATH -eq %s -and $env:GC_STORE_ROOT -eq %s -and $env:GC_STORE_SCOPE -eq 'city' -and (Get-Location).ProviderPath -eq (Resolve-Path -LiteralPath %s).ProviderPath -and (Test-Path -LiteralPath 'scoped-marker' -PathType Leaf)) { exit 0 }; exit 1`,
+			psLiteral(cityDir),
+			psLiteral(cityDir),
+			psLiteral(cityDir),
+		),
 	)
 	ran := make(chan struct{}, 1)
 	fakeExec := func(_ context.Context, _, _ string, _ []string) ([]byte, error) {
@@ -8180,7 +8302,7 @@ func TestBuildOrderDispatcherCityPackLayers(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(sysOrderDir, "beads-health.toml"), `[order]
-exec = "scripts/beads-health.sh"
+exec = "scripts/beads-health"
 trigger = "cooldown"
 interval = "30s"
 `)
@@ -8191,7 +8313,7 @@ interval = "30s"
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(topoOrderDir, "wasteland-poll.toml"), `[order]
-exec = "scripts/wasteland-poll.sh"
+exec = "scripts/wasteland-poll"
 trigger = "cooldown"
 interval = "2m"
 `)
@@ -8242,7 +8364,7 @@ func TestBuildOrderDispatcherCityPackWithOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(sysOrderDir, "beads-health.toml"), `[order]
-exec = "scripts/beads-health.sh"
+exec = "scripts/beads-health"
 trigger = "cooldown"
 interval = "30s"
 `)
@@ -8252,7 +8374,7 @@ interval = "30s"
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(topoOrderDir, "wasteland-poll.toml"), `[order]
-exec = "scripts/wasteland-poll.sh"
+exec = "scripts/wasteland-poll"
 trigger = "cooldown"
 interval = "2m"
 `)
@@ -8314,7 +8436,7 @@ func TestBuildOrderDispatcherOverrideDisablesDropsFromDispatcher(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, sysOrdersDir+"/beads-health.toml", `[order]
-exec = "scripts/beads-health.sh"
+exec = "scripts/beads-health"
 trigger = "cooldown"
 interval = "30s"
 `)
@@ -8328,7 +8450,7 @@ interval = "30s"
 		t.Fatal(err)
 	}
 	writeFile(t, topoOrdersDir+"/wasteland-poll.toml", `[order]
-exec = "scripts/wasteland-poll.sh"
+exec = "scripts/wasteland-poll"
 trigger = "cooldown"
 interval = "2m"
 `)
@@ -8382,7 +8504,7 @@ func TestBuildOrderDispatcherOverrideNotFoundNonFatal(t *testing.T) {
 		}
 	}
 	writeFile(t, filepath.Join(sysOrderDir, "beads-health.toml"), `[order]
-exec = "scripts/beads-health.sh"
+exec = "scripts/beads-health"
 trigger = "cooldown"
 interval = "30s"
 `)

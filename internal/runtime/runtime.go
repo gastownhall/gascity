@@ -93,6 +93,11 @@ const ExitCodeNoScreen = 66
 // token it is an ordinary failure.
 const ExitCodeInputOutcome = 80
 
+// ExitCodeFreshCollision is sysexits.h EX_CANTCREAT: a fresh_only `start`,
+// `provision` or `launch` refusing a name a box or an agent already holds,
+// live or dead, rather than recycling, killing or reusing it.
+const ExitCodeFreshCollision = 73
+
 // CapacitySourceExitStatus is the [CapacityError.Source] of a refusal observed
 // as the launched command's exit status.
 const CapacitySourceExitStatus = "exit_status"
@@ -1619,6 +1624,19 @@ type Config struct {
 	// fingerprint: capture is applied at the leaf, and arming or healing it
 	// never restarts the agent.
 	ProgramStatus ProgramStatusArm
+}
+
+// K8sSecretEnv projects a Kubernetes Secret key into a pod environment variable.
+type K8sSecretEnv struct {
+	Name   string
+	Secret string
+	Key    string
+}
+
+// K8sSecretMount projects a Kubernetes Secret into a pod filesystem path.
+type K8sSecretMount struct {
+	Secret    string
+	MountPath string
 }
 
 // OverlayProviderNames returns the effective provider overlay slots to stage for
