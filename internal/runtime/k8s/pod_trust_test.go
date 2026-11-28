@@ -82,6 +82,7 @@ func TestPodClaudeTrustBeforeLaunch(t *testing.T) {
 	t.Run("non-Claude preserves state", func(t *testing.T) { checkPodUnpreparedLaunch(t, run, "codex", false) })
 	t.Run("explicit Claude opt-out", func(t *testing.T) { checkPodUnpreparedLaunch(t, run, "claude", true) })
 	t.Run("wrong directory rejected", func(t *testing.T) { checkPodTrustWrongDirectory(t, run) })
+	t.Run("dynamic user login shell", func(t *testing.T) { checkPodTrustDynamicUser(t, run) })
 }
 
 type podTrustRunner func(podTrustFixture, []string, string, bool) (string, error)
@@ -117,6 +118,65 @@ func checkPodUnpreparedLaunch(t *testing.T, run podTrustRunner, command string, 
 		t.Fatalf("control launch changed Claude state (read error %v)", err)
 	}
 	fixture.assertPreserved(t)
+}
+
+// checkPodTrustDynamicUser launches through `su - <user> -c`, which clears the
+// container environment, so CLAUDE_CONFIG_DIR is unset where the launch script
+// runs. Claude then reads $HOME/.claude.json, and that is the file that must
+// carry the trust record; $HOME/.claude/.claude.json is not read.
+func checkPodTrustDynamicUser(t *testing.T, run podTrustRunner) {
+	t.Helper()
+	fixture := newPodTrustFixture(t, "rigs/team", false, true)
+	fixture.statePath = filepath.Join(fixture.home, ".claude.json")
+	if err := os.Remove(filepath.Join(fixture.home, ".claude", ".claude.json")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(fixture.original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for file, content := range map[string]string{
+		fixture.statePath: string(data),
+		filepath.Join(fixture.home, ".claude", ".credentials.json"): `{"fixtureCredential":"must-survive"}`,
+		// su - starts a login shell with a cleared environment: only HOME, PATH and
+		// the probe's control variables survive, CLAUDE_CONFIG_DIR does not.
+		filepath.Join(fixture.bin, "su"): `#!/bin/sh
+set -eu
+if [ "$1" != "-" ] || [ "$2" != "gcagent" ] || [ "$3" != "-c" ]; then
+	exit 90
+fi
+exec env -i HOME="$HOME" PATH="$PATH" K8S_TRUST_PROBE="$K8S_TRUST_PROBE" K8S_TRUST_BINARY="$K8S_TRUST_BINARY" \
+	K8S_EXPECTED_WORKDIR="$K8S_EXPECTED_WORKDIR" K8S_REQUIRE_TRUST="$K8S_REQUIRE_TRUST" K8S_SU_WORKDIR="$K8S_SU_WORKDIR" \
+	/bin/sh -c 'cd() { command cd "$K8S_SU_WORKDIR"; }; eval "$1"' sh "$4"
+`,
+	} {
+		mode := os.FileMode(0o600)
+		if filepath.Base(file) == "su" {
+			mode = 0o755
+		}
+		if err := os.WriteFile(file, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(fixture.workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := runtime.Config{Command: "claude", WorkDir: "/controller-city/rigs/team", Env: map[string]string{
+		"GC_CITY": "/controller-city", "LINUX_USERNAME": "gcagent",
+	}, ProcessNames: []string{"claude"}}
+	script := buildAgentLaunchCommand(cfg, "tmux new-session -d -s main", false, "")
+	// The container environment sets CLAUDE_CONFIG_DIR; su - must not carry it.
+	fixture.environment = append(fixture.environment, "K8S_SU_WORKDIR="+fixture.workDir)
+	for launch := 1; launch <= 2; launch++ {
+		out, err := run(fixture, agentCommandShellArgs(script, cfg), fixture.workspace, true)
+		if err != nil {
+			t.Fatalf("launch %d: provider did not find the trusted work directory %s: %v\n%s", launch, fixture.workDir, err, out)
+		}
+		if !strings.Contains(out, "provider ready") {
+			t.Fatalf("launch %d never reached the provider", launch)
+		}
+		fixture.assertPreserved(t)
+	}
 }
 
 // Trusting some other directory must not make the assigned workspace ready.
