@@ -156,3 +156,21 @@ func TestInstantiateExclusionInheritanceLeavesCallerRecipeUnchanged(t *testing.T
 		t.Fatalf("caller recipe step %s gained %s=%q", recipe.Steps[1].ID, beadmeta.ExcludeClaimantsMetadataKey, v)
 	}
 }
+
+// A caller's RootMetadata exclusion unites with the formula root's authored
+// members instead of overwriting them, on the root and on every step.
+func TestInstantiateRootMetadataExclusionUnionsAuthored(t *testing.T) {
+	for _, graphApply := range []bool{false, true} {
+		got := instantiatedExclusions(t, graphApply, exclusionRecipe("dave"), Options{
+			RootMetadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "alice"},
+		})
+		requireExclusions(t, got, map[string]string{
+			"wf":          "alice,dave",
+			"wf.work":     "alice,dave",
+			"wf.own":      "alice,bob,dave",
+			"wf.control":  "alice,dave",
+			"wf.scope":    "alice,dave",
+			"wf.finalize": "alice,dave",
+		})
+	}
+}

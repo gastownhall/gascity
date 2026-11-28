@@ -1631,6 +1631,8 @@ func stampFormulaVars(vars map[string]string, b *beads.Bead) {
 // withRootMetadata returns meta with every entry of rootMeta set on it,
 // allocating meta when it is nil. Both root-creation paths (per-bead create
 // and graph-apply) share it so Options.RootMetadata lands identically.
+// gc.exclude_claimants is united with the root's own members rather than
+// overwritten, so a caller's exclusion never drops a formula-authored one.
 func withRootMetadata(meta, rootMeta map[string]string) map[string]string {
 	if len(rootMeta) == 0 {
 		return meta
@@ -1639,6 +1641,12 @@ func withRootMetadata(meta, rootMeta map[string]string) map[string]string {
 		meta = make(map[string]string, len(rootMeta))
 	}
 	for k, v := range rootMeta {
+		if k == beadmeta.ExcludeClaimantsMetadataKey {
+			if union := beadmeta.UnionExcludedClaimants(meta[k], v); union != "" {
+				meta[k] = union
+			}
+			continue
+		}
 		meta[k] = v
 	}
 	return meta

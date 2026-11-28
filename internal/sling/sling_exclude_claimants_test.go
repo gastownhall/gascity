@@ -1,30 +1,29 @@
 package sling
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/formula"
+	"github.com/gastownhall/gascity/internal/graphv2"
+	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // writeExclusionGraphV2Formula writes a graph.v2 formula with a retried step,
-// so the compile synthesizes control beads around the authored work, and
-// optionally authors gc.exclude_claimants on the workflow root.
-func writeExclusionGraphV2Formula(t *testing.T, rootExclusion string) string {
+// so the compile synthesizes control beads around the authored work.
+func writeExclusionGraphV2Formula(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	rootMeta := ""
-	if rootExclusion != "" {
-		rootMeta = "\n[metadata]\n\"gc.exclude_claimants\" = \"" + rootExclusion + "\"\n"
-	}
 	if err := os.WriteFile(filepath.Join(dir, "excl-work.toml"), []byte(`
 formula = "excl-work"
 version = 2
 contract = "graph.v2"
-`+rootMeta+`
+
 [[steps]]
 id = "implement"
 title = "Implement"
@@ -73,7 +72,7 @@ func TestGraphV2SlingStampsTargetExclusionOnEveryBead(t *testing.T) {
 			name = "split"
 		}
 		t.Run(name, func(t *testing.T) {
-			cfg := graphV2SlingTestConfig(t, writeExclusionGraphV2Formula(t, ""))
+			cfg := graphV2SlingTestConfig(t, writeExclusionGraphV2Formula(t))
 			deps := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
 			graph := beads.Store(deps.GraphStore)
 			if split {
@@ -114,7 +113,7 @@ func TestGraphV2SlingStampsTargetExclusionOnEveryBead(t *testing.T) {
 // A tracks edge whose member bead no longer exists contributes nothing to the
 // root's exclusion set and does not fail the sling.
 func TestGraphV2SlingIgnoresDanglingMember(t *testing.T) {
-	cfg := graphV2SlingTestConfig(t, writeExclusionGraphV2Formula(t, ""))
+	cfg := graphV2SlingTestConfig(t, writeExclusionGraphV2Formula(t))
 	deps := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
 	deps.CityPath = t.TempDir()
 	convoy, err := deps.Store.Create(beads.Bead{
@@ -145,5 +144,75 @@ func TestGraphV2SlingIgnoresDanglingMember(t *testing.T) {
 	}
 	if got := root.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != "alice" {
 		t.Fatalf("root %s = %q, want alice", beadmeta.ExcludeClaimantsMetadataKey, got)
+	}
+}
+
+// newExclusionConvoy creates an input convoy with the given own exclusion and
+// one open tracked member per member exclusion.
+func newExclusionConvoy(t *testing.T, store beads.Store, convoyExclusion string, memberExclusions ...string) (convoyID string, memberIDs []string) {
+	t.Helper()
+	convoy, err := store.Create(beads.Bead{
+		Title: "convoy", Type: "convoy",
+		Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: convoyExclusion},
+	})
+	if err != nil {
+		t.Fatalf("create convoy: %v", err)
+	}
+	for _, exclusion := range memberExclusions {
+		member, err := store.Create(beads.Bead{
+			Title: "member", Type: "task", Status: "open",
+			Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: exclusion},
+		})
+		if err != nil {
+			t.Fatalf("create member: %v", err)
+		}
+		if err := store.DepAdd(convoy.ID, member.ID, "tracks"); err != nil {
+			t.Fatalf("track member: %v", err)
+		}
+		memberIDs = append(memberIDs, member.ID)
+	}
+	return convoy.ID, memberIDs
+}
+
+// instantiateExclusionFormula compiles excl-work for convoyID, lets author
+// edit the compiled root step, and instantiates it through sling's single
+// graph instantiation chokepoint.
+func instantiateExclusionFormula(t *testing.T, deps SlingDeps, formulaDir, convoyID string, author func(root *formula.RecipeStep)) (*molecule.Result, error) {
+	t.Helper()
+	vars := map[string]string{graphv2.ConvoyIDVar: convoyID}
+	recipe, err := formula.CompileWithoutRuntimeVarValidation(context.Background(), "excl-work", []string{formulaDir}, vars)
+	if err != nil {
+		t.Fatalf("compile excl-work: %v", err)
+	}
+	if author != nil {
+		author(&recipe.Steps[0])
+	}
+	return InstantiateCompiledSlingFormula(context.Background(), recipe, "excl-work", molecule.Options{Vars: vars}, "", "", "", slingWorker(), deps)
+}
+
+// The workflow root's exclusion is the sorted union of the formula root's
+// authored members, the input convoy's and every tracked member's.
+func TestGraphV2SlingUnionsConvoyAndMemberExclusions(t *testing.T) {
+	formulaDir := writeExclusionGraphV2Formula(t)
+	cfg := graphV2SlingTestConfig(t, formulaDir)
+	deps := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	deps.CityPath = t.TempDir()
+	convoyID, _ := newExclusionConvoy(t, deps.Store, "alice", "bob", "carol, alice")
+
+	res, err := instantiateExclusionFormula(t, deps, formulaDir, convoyID, func(root *formula.RecipeStep) {
+		if root.Metadata == nil {
+			root.Metadata = map[string]string{}
+		}
+		root.Metadata[beadmeta.ExcludeClaimantsMetadataKey] = "dave"
+	})
+	if err != nil {
+		t.Fatalf("instantiate excl-work: %v", err)
+	}
+	root, err := deps.GraphStore.Get(res.RootID)
+	if err != nil {
+		t.Fatalf("get root: %v", err)
+	}
+	if got, want := root.Metadata[beadmeta.ExcludeClaimantsMetadataKey], "alice,bob,carol,dave"; got != want {
+		t.Fatalf("root %s = %q, want %q", beadmeta.ExcludeClaimantsMetadataKey, got, want)
 	}
 }
