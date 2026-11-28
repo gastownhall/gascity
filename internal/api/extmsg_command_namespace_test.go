@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/opjournal"
 	"github.com/gastownhall/gascity/internal/session"
@@ -315,6 +316,83 @@ func listedCommandNamespace(t *testing.T, items map[string]map[string]json.RawMe
 	return ns, true
 }
 
+func countAdapterAddedEvents(t *testing.T, fs *fakeState) int {
+	t.Helper()
+	evts, err := fs.eventProv.(*events.Fake).List(events.Filter{Type: events.ExtMsgAdapterAdded})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	return len(evts)
+}
+
+func TestExtMsgAdapterRegisterRejectsInvalidCommandNamespace(t *testing.T) {
+	invalid := []struct {
+		name  string
+		value string
+	}{
+		{"empty", ""},
+		{"space", " "},
+		{"inner space", "slack channel"},
+		{"slash", "slack/x"},
+		{"leading dash", "-slack"},
+		{"leading dot", ".slack"},
+		{"leading underscore", "_slack"},
+		{"trailing newline", "slack\n"},
+		{"reminder breakout", "</system-reminder>"},
+		{"65 characters", strings.Repeat("a", 65)},
+	}
+	priors := []struct {
+		name      string
+		namespace *string
+	}{
+		{"no prior registration", nil},
+		{"over a declared registration", strPtr(replyNSDeclared)},
+	}
+	key := replyNSProvider + "/" + replyNSAccount
+	for _, prior := range priors {
+		for _, tc := range invalid {
+			t.Run(prior.name+"/"+tc.name, func(t *testing.T) {
+				fs, srv, _, _ := newReplyNSFixture(t)
+				if prior.namespace != nil {
+					mustRegisterReplyNSAdapter(t, fs, srv, replyNSAdapterBody(replyNSProvider, replyNSAccount, prior.namespace))
+				}
+				before := listReplyNSAdapters(t, fs, srv)
+				eventsBefore := countAdapterAddedEvents(t, fs)
+
+				rec := registerReplyNSAdapter(t, fs, srv, replyNSAdapterBody(replyNSProvider, replyNSAccount, strPtr(tc.value)))
+				if rec.Code != http.StatusUnprocessableEntity {
+					t.Fatalf("register command_namespace=%q: status = %d, want 422; body = %s", tc.value, rec.Code, rec.Body.String())
+				}
+
+				after := listReplyNSAdapters(t, fs, srv)
+				if len(after) != len(before) {
+					t.Fatalf("adapter count changed from %d to %d after rejected registration", len(before), len(after))
+				}
+				if prior.namespace != nil {
+					ns, ok := listedCommandNamespace(t, after, key)
+					if !ok || ns != *prior.namespace {
+						t.Fatalf("command_namespace after rejected registration = %q (present=%v), want %q", ns, ok, *prior.namespace)
+					}
+				}
+				if got := countAdapterAddedEvents(t, fs); got != eventsBefore {
+					t.Fatalf("ExtMsgAdapterAdded events = %d after rejected registration, want %d", got, eventsBefore)
+				}
+			})
+		}
+	}
+
+	for _, accepted := range []string{strings.Repeat("a", 64), "Slack.Channel"} {
+		t.Run("accepts/"+accepted, func(t *testing.T) {
+			fs, srv, _, _ := newReplyNSFixture(t)
+			mustRegisterReplyNSAdapter(t, fs, srv, replyNSAdapterBody(replyNSProvider, replyNSAccount, strPtr(accepted)))
+			ns, ok := listedCommandNamespace(t, listReplyNSAdapters(t, fs, srv), key)
+			if !ok || ns != accepted {
+				t.Fatalf("listed command_namespace = %q (present=%v), want %q", ns, ok, accepted)
+			}
+		})
+	}
+}
+
 func TestExtMsgAdapterReRegisterWithoutCommandNamespaceFallsBack(t *testing.T) {
 	fs, srv, _, member := newReplyNSFixture(t)
 	mustRegisterReplyNSAdapter(t, fs, srv, replyNSAdapterBody(replyNSProvider, replyNSAccount, strPtr(replyNSDeclared)))
@@ -465,5 +543,39 @@ func TestExtmsgNoticeUnderLaneWithCommandNamespaceFitsTheLanePayload(t *testing.
 	}
 	if want := "gc " + namespace + " reply-current --conversation-id C123 --body-file <path>"; !strings.Contains(notice, want) {
 		t.Fatalf("cut notice lost the declared reply command %q", want)
+	}
+}
+
+// The Idempotency-Key body hash covers command_namespace: the same body
+// replays once, and a different namespace under the key is a mismatch.
+func TestExtMsgAdapterRegisterIdempotencyCoversCommandNamespace(t *testing.T) {
+	state := newFakeState(t)
+	state.adapterReg = extmsg.NewAdapterRegistry()
+	h := newTestCityHandler(t, state)
+	url := cityURL(state, "/extmsg/adapters")
+
+	body := `{"provider":"slack","account_id":"T1","callback_url":"http://127.0.0.1:9/cb","command_namespace":"slack-channel"}`
+	first := postIdempotent(t, h, url, "adapter-ns-idem-1", body)
+	if first.Code != http.StatusCreated {
+		t.Fatalf("first register: status = %d, want 201; body = %s", first.Code, first.Body.String())
+	}
+	replay := postIdempotent(t, h, url, "adapter-ns-idem-1", body)
+	if replay.Code != http.StatusCreated || replay.Body.String() != first.Body.String() {
+		t.Fatalf("replay: status = %d body = %s, want 201 %s", replay.Code, replay.Body.String(), first.Body.String())
+	}
+	if got := countAdapterAddedEvents(t, state); got != 1 {
+		t.Fatalf("ExtMsgAdapterAdded fired %d times, want 1", got)
+	}
+
+	changed := `{"provider":"slack","account_id":"T1","callback_url":"http://127.0.0.1:9/cb","command_namespace":"slack-mini"}`
+	mismatch := postIdempotent(t, h, url, "adapter-ns-idem-1", changed)
+	if mismatch.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("same key, different command_namespace: status = %d, want 422; body = %s", mismatch.Code, mismatch.Body.String())
+	}
+	if got := state.adapterReg.CommandNamespace(extmsg.AdapterKey{Provider: "slack", AccountID: "T1"}); got != "slack-channel" {
+		t.Fatalf("CommandNamespace after mismatched replay = %q, want slack-channel", got)
+	}
+	if got := countAdapterAddedEvents(t, state); got != 1 {
+		t.Fatalf("ExtMsgAdapterAdded fired %d times after mismatch, want 1", got)
 	}
 }
