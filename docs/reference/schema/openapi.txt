@@ -4278,6 +4278,10 @@
             "description": "Adapter account ID.",
             "type": "string"
           },
+          "command_namespace": {
+            "description": "gc command namespace the adapter declared at registration. Absent when it declared none, in which case member notices use the lowercased provider.",
+            "type": "string"
+          },
           "name": {
             "description": "Adapter display name.",
             "type": "string"

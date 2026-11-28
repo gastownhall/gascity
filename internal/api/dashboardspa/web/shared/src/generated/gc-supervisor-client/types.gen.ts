@@ -1731,6 +1731,10 @@ export type ExtmsgAdapterInfo = {
      */
     account_id: string;
     /**
+     * gc command namespace the adapter declared at registration. Absent when it declared none, in which case member notices use the lowercased provider.
+     */
+    command_namespace?: string;
+    /**
      * Adapter display name.
      */
     name: string;

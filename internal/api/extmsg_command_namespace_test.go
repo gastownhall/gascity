@@ -264,6 +264,55 @@ func TestExtMsgInboundNotifyFallsBackToProviderWithoutCommandNamespace(t *testin
 	})
 }
 
+// listReplyNSAdapters returns GET /extmsg/adapters items as raw JSON objects,
+// keyed by provider + "/" + account_id.
+func listReplyNSAdapters(t *testing.T, fs *fakeState, srv *Server) map[string]map[string]json.RawMessage {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, cityURL(fs, "/extmsg/adapters"), nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list adapters: status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Items []map[string]json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode adapter list %s: %v", rec.Body.String(), err)
+	}
+	out := make(map[string]map[string]json.RawMessage, len(body.Items))
+	for _, item := range body.Items {
+		var provider, account string
+		if err := json.Unmarshal(item["provider"], &provider); err != nil {
+			t.Fatalf("decode provider in %v: %v", item, err)
+		}
+		if err := json.Unmarshal(item["account_id"], &account); err != nil {
+			t.Fatalf("decode account_id in %v: %v", item, err)
+		}
+		out[provider+"/"+account] = item
+	}
+	return out
+}
+
+// listedCommandNamespace returns the command_namespace of the listed adapter
+// and whether the property was present at all.
+func listedCommandNamespace(t *testing.T, items map[string]map[string]json.RawMessage, key string) (string, bool) {
+	t.Helper()
+	item, ok := items[key]
+	if !ok {
+		t.Fatalf("adapter %s not listed; items=%v", key, items)
+	}
+	raw, ok := item["command_namespace"]
+	if !ok {
+		return "", false
+	}
+	var ns string
+	if err := json.Unmarshal(raw, &ns); err != nil {
+		t.Fatalf("decode command_namespace %s: %v", raw, err)
+	}
+	return ns, true
+}
+
 func TestExtMsgAdapterReRegisterWithoutCommandNamespaceFallsBack(t *testing.T) {
 	fs, srv, _, member := newReplyNSFixture(t)
 	mustRegisterReplyNSAdapter(t, fs, srv, replyNSAdapterBody(replyNSProvider, replyNSAccount, strPtr(replyNSDeclared)))
@@ -284,6 +333,20 @@ func TestExtMsgAdapterReRegisterWithoutCommandNamespaceFallsBack(t *testing.T) {
 	notice = singleNudgeFor(t, fs, member.SessionName, "after second re-register")
 	if want := replyNSCommand("slack-mini"); !strings.Contains(notice, want) {
 		t.Fatalf("notice missing %q after re-registering with a new command_namespace:\n%s", want, notice)
+	}
+}
+
+func TestExtMsgAdapterListReportsCommandNamespace(t *testing.T) {
+	fs, srv, _, _ := newReplyNSFixture(t)
+	mustRegisterReplyNSAdapter(t, fs, srv, replyNSAdapterBody(replyNSProvider, replyNSAccount, strPtr(replyNSDeclared)))
+	mustRegisterReplyNSAdapter(t, fs, srv, replyNSAdapterBody("discord", "acct-2", nil))
+
+	items := listReplyNSAdapters(t, fs, srv)
+	if ns, ok := listedCommandNamespace(t, items, "slack/T1"); !ok || ns != replyNSDeclared {
+		t.Fatalf("slack/T1 command_namespace = %q (present=%v), want %q", ns, ok, replyNSDeclared)
+	}
+	if raw, ok := items["discord/acct-2"]["command_namespace"]; ok {
+		t.Fatalf("undeclared adapter discord/acct-2 lists command_namespace %s, want the property absent", raw)
 	}
 }
 
