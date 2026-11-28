@@ -15,6 +15,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite" // pure-Go SQLite driver, CGO_ENABLED=0 safe
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
 )
 
 // DoltliteReadStore serves hot read paths in-process for bd/doltlite stores.
@@ -252,15 +254,10 @@ func (s *DoltliteReadStore) GetSessionBead(id string) (Bead, error) {
 		IncludeClosed: true,
 		SkipLabels:    true,
 	}, "i.id = ?", []any{id}, 1)
-	if err != nil && !IsPartialResult(err) {
+	if err != nil {
 		return Bead{}, err
 	}
 	if len(beads) == 0 {
-		if IsPartialResult(err) {
-			// The row exists but its metadata was refused: a parse refusal,
-			// not an absent bead.
-			return Bead{}, fmt.Errorf("getting session bead %q: %w", id, err)
-		}
 		return Bead{}, fmt.Errorf("getting session bead %q: %w", id, ErrNotFound)
 	}
 	if beads[0].Type != "session" && beads[0].Type != "" {
@@ -288,12 +285,7 @@ func (s *DoltliteReadStore) ListSessionBeads() ([]Bead, error) {
 		SkipLabels: true,
 	}, "", nil, 0)
 	if err != nil {
-		// A refused row (a non-string gc.exclude_claimants) skips with a
-		// partial result; the cache keeps only complete reads.
-		if !IsPartialResult(err) {
-			return nil, err
-		}
-		return rows, err
+		return nil, err
 	}
 	s.sessionCache = cloneBeads(rows)
 	s.sessionHash = hash
@@ -403,17 +395,7 @@ func (s *DoltliteReadStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 	// follow-up ga-4ax9bj.
 	out, err := s.queryIssuesOrderedInTables(q, []doltliteTableSet{doltliteIssueTables}, readyWhere, readyArgs, q.Limit, "ORDER BY COALESCE(i.priority, 2) ASC, i.created_at ASC, i.id ASC")
 	if err != nil {
-		// A refused row (a non-string gc.exclude_claimants) skips: the
-		// surviving ready rows return with the partial result, and an empty
-		// frontier reports the refusal rather than a clean "no work".
-		// The ready cache stores only complete reads.
-		if !IsPartialResult(err) {
-			return nil, err
-		}
-		if len(out) == 0 {
-			return nil, fmt.Errorf("doltlite ready: %w", err)
-		}
-		return out, &PartialResultError{Op: "doltlite ready", Err: err}
+		return nil, err
 	}
 	s.readyMu.Lock()
 	if hash != "" {
@@ -952,7 +934,6 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 	}
 	merged := make([]Bead, 0)
 	seen := make(map[string]struct{})
-	var skipped error
 	for _, tables := range sets {
 		// A per-table SQL LIMIT is an exact prefix of the merged result only
 		// for a single table set. Across multiple tables the cross-table id
@@ -984,7 +965,7 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 			tableLimit = 0
 		}
 		rows, err := s.queryIssueTable(query, tables, extraWhere, extraArgs, tableLimit, orderBy)
-		if err := absorbDoltlitePartial(err, &skipped); err != nil {
+		if err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
@@ -1005,7 +986,7 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 	if limit > 0 && len(merged) > limit {
 		merged = merged[:limit]
 	}
-	return merged, doltlitePartialResult(skipped)
+	return merged, nil
 }
 
 // doltliteCanSelectBoundedTopN reports whether a bounded multi-table read can
@@ -1038,16 +1019,15 @@ func (s *DoltliteReadStore) queryBoundedTopN(query ListQuery, sets []doltliteTab
 	if len(ids) == 0 {
 		return []Bead{}, nil
 	}
-	var skipped error
 	merged, err := s.hydrateBeadsByID(query, sets, ids)
-	if err := absorbDoltlitePartial(err, &skipped); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	sortBeadsForQuery(merged, doltliteSortOrder(query.Sort))
 	if limit > 0 && len(merged) > limit {
 		merged = merged[:limit]
 	}
-	return merged, doltlitePartialResult(skipped)
+	return merged, nil
 }
 
 // selectBoundedTopNIDs returns the ids of the exact global top-N rows for a
@@ -1152,7 +1132,6 @@ func (s *DoltliteReadStore) hydrateBeadsByID(query ListQuery, sets []doltliteTab
 	}
 	merged := make([]Bead, 0, len(ids))
 	seen := make(map[string]struct{}, len(ids))
-	var skipped error
 	for _, tables := range sets {
 		for start := 0; start < len(ids); start += doltliteMaxHydrateIDsPerChunk {
 			end := start + doltliteMaxHydrateIDsPerChunk
@@ -1166,7 +1145,7 @@ func (s *DoltliteReadStore) hydrateBeadsByID(query ListQuery, sets []doltliteTab
 				args[i] = id
 			}
 			rows, err := s.queryIssueTable(query, tables, "i.id IN ("+placeholders+")", args, 0, "")
-			if err := absorbDoltlitePartial(err, &skipped); err != nil {
+			if err != nil {
 				return nil, err
 			}
 			for _, row := range rows {
@@ -1178,7 +1157,7 @@ func (s *DoltliteReadStore) hydrateBeadsByID(query ListQuery, sets []doltliteTab
 			}
 		}
 	}
-	return merged, doltlitePartialResult(skipped)
+	return merged, nil
 }
 
 func doltliteSortOrder(order SortOrder) SortOrder {
@@ -1438,13 +1417,8 @@ func (s *DoltliteReadStore) queryIssueTable(query ListQuery, tables doltliteTabl
 	}
 	defer rows.Close() //nolint:errcheck
 	var beads []Bead
-	var skipped error
 	for rows.Next() {
 		b, err := scanBead(rows)
-		if errors.Is(err, ErrMetadataParse) {
-			skipped = errors.Join(skipped, err)
-			continue
-		}
 		if err != nil {
 			return nil, err
 		}
@@ -1458,28 +1432,7 @@ func (s *DoltliteReadStore) queryIssueTable(query ListQuery, tables doltliteTabl
 			return nil, err
 		}
 	}
-	return beads, doltlitePartialResult(skipped)
-}
-
-// doltlitePartialResult reports the rows a DoltLite read skipped for a
-// metadata parse error as a PartialResultError, or nil when none were.
-func doltlitePartialResult(skipped error) error {
-	if skipped == nil {
-		return nil
-	}
-	return &PartialResultError{Op: "doltlite list", Err: skipped}
-}
-
-// absorbDoltlitePartial folds a PartialResultError from one table read into
-// skipped so the caller keeps that read's good rows; any other error is
-// returned for the caller to fail on.
-func absorbDoltlitePartial(err error, skipped *error) error {
-	var partial *PartialResultError
-	if errors.As(err, &partial) {
-		*skipped = errors.Join(*skipped, partial.Err)
-		return nil
-	}
-	return err
+	return beads, nil
 }
 
 // doltliteStorageFlagExprs holds SQL expressions yielding the per-row
@@ -1615,9 +1568,6 @@ func scanBead(rows interface{ Scan(...any) error }) (Bead, error) {
 	b.CloseReason = bdCloseReason(b.Status, closeReason)
 	b.CreatedAt = parseDBTime(createdRaw).Truncate(time.Second)
 	b.UpdatedAt = parseDBTime(updatedRaw).Truncate(time.Second)
-	if err := checkExcludeClaimantsMetadataJSON([]byte(metadataRaw)); err != nil {
-		return b, fmt.Errorf("parsing metadata for bead %q: %w", b.ID, err)
-	}
 	b.Metadata = parseMetadata(metadataRaw)
 	b.Ephemeral = ephemeral != 0
 	b.NoHistory = noHistory != 0
@@ -1667,6 +1617,12 @@ func parseMetadata(raw string) map[string]string {
 	}
 	out := make(map[string]string, len(decoded))
 	for k, v := range decoded {
+		if k == beadmeta.ExcludeClaimantsMetadataKey {
+			if text, ok := excludeClaimantsFromJSON(v); ok {
+				out[k] = text
+			}
+			continue
+		}
 		var s string
 		if err := json.Unmarshal(v, &s); err == nil {
 			out[k] = s

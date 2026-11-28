@@ -977,6 +977,9 @@ func mergeEnv(environ []string, overrides map[string]string) []string {
 // (booleans, numbers) by coercing them to their string representation.
 // This prevents bd CLI's type-inference from breaking metadata deserialization
 // (e.g., bd stores "true" as JSON boolean true, "42" as JSON number 42).
+// gc.exclude_claimants is the one key not coerced to its text: a value that is
+// not a string reads as beadmeta.ExcludeEveryClaimant and a null as no value
+// (excludeClaimantsFromJSON).
 type StringMap map[string]string
 
 // UnmarshalJSON implements json.Unmarshaler for StringMap.
@@ -985,42 +988,24 @@ func (m *StringMap) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	*m = stringMapFromRaw(raw)
-	return nil
-}
-
-// stringMapFromRaw coerces raw metadata values to strings: a JSON string is
-// its own text, and any other value is its JSON text (true → "true", 42 →
-// "42").
-func stringMapFromRaw(raw map[string]json.RawMessage) StringMap {
 	result := make(map[string]string, len(raw))
 	for k, v := range raw {
+		if k == beadmeta.ExcludeClaimantsMetadataKey {
+			if text, ok := excludeClaimantsFromJSON(v); ok {
+				result[k] = text
+			}
+			continue
+		}
 		var s string
 		if err := json.Unmarshal(v, &s); err == nil {
 			result[k] = s
 			continue
 		}
+		// Coerce non-string values to their JSON text representation
+		// (e.g., true → "true", 42 → "42").
 		result[k] = strings.TrimSpace(string(v))
 	}
-	return result
-}
-
-// bdIssueMetadata is bd's metadata object at the JSON edge. It decodes like
-// StringMap but first rejects a non-string gc.exclude_claimants with
-// ErrMetadataParse (CheckExcludeClaimantsMetadata), so bd Get fails on that
-// bead and the tolerant list decode skips it.
-type bdIssueMetadata StringMap
-
-// UnmarshalJSON implements json.Unmarshaler for bdIssueMetadata.
-func (m *bdIssueMetadata) UnmarshalJSON(data []byte) error {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	if err := CheckExcludeClaimantsMetadata(raw); err != nil {
-		return err
-	}
-	*m = bdIssueMetadata(stringMapFromRaw(raw))
+	*m = result
 	return nil
 }
 
@@ -1061,22 +1046,22 @@ func (r *bdRevision) UnmarshalJSON(data []byte) error {
 // bdIssue is the JSON shape returned by bd CLI commands. We decode only the
 // fields Gas City cares about; all others are silently ignored.
 type bdIssue struct {
-	ID           string          `json:"id"`
-	Title        string          `json:"title"`
-	Status       string          `json:"status"`
-	IssueType    string          `json:"issue_type"`
-	Priority     *int            `json:"priority,omitempty"`
-	CreatedAt    time.Time       `json:"created_at"`
-	UpdatedAt    time.Time       `json:"updated_at"`
-	Assignee     string          `json:"assignee"`
-	From         string          `json:"from"`
-	ParentID     string          `json:"parent"`
-	Ref          string          `json:"ref"`
-	Needs        []string        `json:"needs"`
-	Description  string          `json:"description"`
-	Labels       []string        `json:"labels"`
-	Metadata     bdIssueMetadata `json:"metadata,omitempty"`
-	Dependencies []bdIssueDep    `json:"dependencies,omitempty"`
+	ID           string       `json:"id"`
+	Title        string       `json:"title"`
+	Status       string       `json:"status"`
+	IssueType    string       `json:"issue_type"`
+	Priority     *int         `json:"priority,omitempty"`
+	CreatedAt    time.Time    `json:"created_at"`
+	UpdatedAt    time.Time    `json:"updated_at"`
+	Assignee     string       `json:"assignee"`
+	From         string       `json:"from"`
+	ParentID     string       `json:"parent"`
+	Ref          string       `json:"ref"`
+	Needs        []string     `json:"needs"`
+	Description  string       `json:"description"`
+	Labels       []string     `json:"labels"`
+	Metadata     StringMap    `json:"metadata,omitempty"`
+	Dependencies []bdIssueDep `json:"dependencies,omitempty"`
 	// DependencyCount is bd's own count of this row's BLOCKING edges,
 	// projected from the same dependency table and the same query as
 	// Dependencies. It is the control that turns "bd carried edges inline"
@@ -1303,7 +1288,7 @@ func (b *bdIssue) toBead() Bead {
 		Needs:                b.Needs,
 		Description:          b.Description,
 		Labels:               b.Labels,
-		Metadata:             StringMap(b.Metadata),
+		Metadata:             b.Metadata,
 		Dependencies:         deps,
 		Ephemeral:            b.Ephemeral,
 		NoHistory:            b.NoHistory,

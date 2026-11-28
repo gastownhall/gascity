@@ -220,8 +220,37 @@ func TestGraphV2SlingUnionsConvoyAndMemberExclusions(t *testing.T) {
 	}
 }
 
-// metadataParseStore is a store whose read of one bead fails the way a store
-// read edge rejects a non-string gc.exclude_claimants.
+// A closed member the input convoy still tracks keeps restricting its
+// claimants: its exclusion joins the root's union next to an open,
+// unrestricted member, and reaches every workflow bead.
+func TestGraphV2SlingUnionsClosedMemberExclusion(t *testing.T) {
+	formulaDir := writeExclusionGraphV2Formula(t)
+	cfg := graphV2SlingTestConfig(t, formulaDir)
+	deps := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	deps.CityPath = t.TempDir()
+	convoyID, memberIDs := newExclusionConvoy(t, deps.Store, "", "alice", "")
+	if err := deps.Store.Close(memberIDs[0]); err != nil {
+		t.Fatalf("close member %s: %v", memberIDs[0], err)
+	}
+
+	res, err := instantiateExclusionFormula(t, deps, formulaDir, convoyID, nil)
+	if err != nil {
+		t.Fatalf("instantiate excl-work: %v", err)
+	}
+	created := workflowBeads(t, deps.GraphStore, res.RootID)
+	if len(created) < 4 {
+		t.Fatalf("workflow materialized %d beads, want the root, authored steps and synthesized control beads", len(created))
+	}
+	for _, b := range created {
+		if got := b.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != "alice" {
+			t.Errorf("bead %s (kind %q, title %q) %s = %q, want alice from closed member %s",
+				b.ID, b.Metadata[beadmeta.KindMetadataKey], b.Title, beadmeta.ExcludeClaimantsMetadataKey, got, memberIDs[0])
+		}
+	}
+}
+
+// metadataParseStore is a store whose read of one bead fails the way the native
+// store refuses a metadata column that is not a JSON object.
 type metadataParseStore struct {
 	*beads.MemStore
 	malformed string
@@ -263,5 +292,135 @@ func TestGraphV2SlingRejectsMalformedMemberExclusion(t *testing.T) {
 	}
 	for _, b := range after[len(before):] {
 		t.Errorf("failed sling left bead %s (kind %q, title %q)", b.ID, b.Metadata[beadmeta.KindMetadataKey], b.Title)
+	}
+}
+
+// A tracked member whose exclusion excludes every claimant
+// (beadmeta.ExcludeEveryClaimant, how the store read edges render a stored
+// value that is not a string) fails the sling, naming the member and its
+// repair, before any workflow bead exists: every bead would inherit the member,
+// and no one could claim one.
+func TestGraphV2SlingRefusesMemberNoClaimantCanTake(t *testing.T) {
+	cfg := graphV2SlingTestConfig(t, writeExclusionGraphV2Formula(t))
+	store := beads.NewMemStore()
+	deps := withStore(testDeps(cfg, runtime.NewFake(), newFakeRunner().run), store)
+	deps.CityPath = t.TempDir()
+	convoyID, memberIDs := newExclusionConvoy(t, store, "alice", "bob", "carol, "+beadmeta.ExcludeEveryClaimant)
+	before, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("list beads: %v", err)
+	}
+
+	_, err = DoSling(SlingOpts{Target: slingWorker(), BeadOrFormula: convoyID, OnFormula: "excl-work"}, deps, deps.Store)
+	if err == nil {
+		t.Fatalf("DoSling succeeded over member %s, which excludes every claimant", memberIDs[1])
+	}
+	for _, want := range []string{memberIDs[1], "excludes every claimant", "bd update " + memberIDs[1] + " --set-metadata"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("DoSling error = %v, want it to contain %q", err, want)
+		}
+	}
+	after, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("list beads: %v", err)
+	}
+	for _, b := range after[len(before):] {
+		t.Errorf("refused sling left bead %s (kind %q, title %q)", b.ID, b.Metadata[beadmeta.KindMetadataKey], b.Title)
+	}
+}
+
+// spoiledMemberCases are the ways a tracked member can change after its
+// convoy's graph.v2 workflow launched so that reading the input again refuses
+// a launch: the member now excludes every claimant, or its read now fails.
+func spoiledMemberCases() []struct {
+	name  string
+	spoil func(t *testing.T, store *metadataParseStore, memberID string)
+} {
+	return []struct {
+		name  string
+		spoil func(t *testing.T, store *metadataParseStore, memberID string)
+	}{
+		{name: "member now excludes every claimant", spoil: func(t *testing.T, store *metadataParseStore, memberID string) {
+			if err := store.SetMetadata(memberID, beadmeta.ExcludeClaimantsMetadataKey, beadmeta.ExcludeEveryClaimant); err != nil {
+				t.Fatalf("set member %s exclusion: %v", memberID, err)
+			}
+		}},
+		{name: "member read now fails", spoil: func(_ *testing.T, store *metadataParseStore, memberID string) {
+			store.malformed = memberID
+		}},
+	}
+}
+
+// A same-formula re-sling of a convoy whose graph.v2 workflow is live returns
+// the live root without reading the input again: the live root already
+// carries the input's exclusions, so a member that has since come to exclude
+// every claimant, or whose read now fails, does not turn the idempotent
+// re-sling into a launch refusal.
+func TestGraphV2ReslingOfALiveConvoyWorkflowReturnsTheLiveRoot(t *testing.T) {
+	for _, tc := range spoiledMemberCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := graphV2SlingTestConfig(t, writeExclusionGraphV2Formula(t))
+			store := &metadataParseStore{MemStore: beads.NewMemStore()}
+			deps := withStore(testDeps(cfg, runtime.NewFake(), newFakeRunner().run), store)
+			deps.CityPath = t.TempDir()
+			convoyID, memberIDs := newExclusionConvoy(t, store.MemStore, "alice", "bob")
+			first, err := DoSling(SlingOpts{Target: slingWorker(), BeadOrFormula: convoyID, OnFormula: "excl-work"}, deps, deps.Store)
+			if err != nil {
+				t.Fatalf("first DoSling: %v", err)
+			}
+			if first.WorkflowID == "" {
+				t.Fatal("first DoSling WorkflowID empty, want a graph.v2 root")
+			}
+
+			tc.spoil(t, store, memberIDs[0])
+			second, err := DoSling(SlingOpts{Target: slingWorker(), BeadOrFormula: convoyID, OnFormula: "excl-work"}, deps, deps.Store)
+			if err != nil {
+				t.Fatalf("re-sling of convoy %s while workflow %s is live: %v", convoyID, first.WorkflowID, err)
+			}
+			if second.WorkflowID != first.WorkflowID {
+				t.Fatalf("re-sling returned workflow %q, want the live root %q", second.WorkflowID, first.WorkflowID)
+			}
+		})
+	}
+}
+
+// A forced re-sling of a convoy whose graph.v2 workflow is live reads the
+// input for the root it would create, and a refused read fails the sling
+// before the forced replace closes the live root: the live root stays open,
+// with no graphv2_force_replaced reason, so the refusal leaves the workflow
+// running rather than none.
+func TestGraphV2ForcedReslingRefusalKeepsTheLiveRoot(t *testing.T) {
+	for _, tc := range spoiledMemberCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := graphV2SlingTestConfig(t, writeExclusionGraphV2Formula(t))
+			store := &metadataParseStore{MemStore: beads.NewMemStore()}
+			deps := withStore(testDeps(cfg, runtime.NewFake(), newFakeRunner().run), store)
+			deps.CityPath = t.TempDir()
+			convoyID, memberIDs := newExclusionConvoy(t, store.MemStore, "alice", "bob")
+			first, err := DoSling(SlingOpts{Target: slingWorker(), BeadOrFormula: convoyID, OnFormula: "excl-work"}, deps, deps.Store)
+			if err != nil {
+				t.Fatalf("first DoSling: %v", err)
+			}
+			if first.WorkflowID == "" {
+				t.Fatal("first DoSling WorkflowID empty, want a graph.v2 root")
+			}
+
+			tc.spoil(t, store, memberIDs[0])
+			_, err = DoSling(SlingOpts{Target: slingWorker(), BeadOrFormula: convoyID, OnFormula: "excl-work", Force: true}, deps, deps.Store)
+			if err == nil {
+				t.Fatalf("forced re-sling of convoy %s succeeded over spoiled member %s", convoyID, memberIDs[0])
+			}
+			if !strings.Contains(err.Error(), memberIDs[0]) {
+				t.Fatalf("forced re-sling error = %v, want it to name member %s", err, memberIDs[0])
+			}
+			root, err := store.Get(first.WorkflowID)
+			if err != nil {
+				t.Fatalf("get live root %s: %v", first.WorkflowID, err)
+			}
+			if root.Status == "closed" || root.Metadata[beadmeta.FailureReasonMetadataKey] == "graphv2_force_replaced" {
+				t.Fatalf("refused forced re-sling left live root %s status=%s %s=%q, want it open and not replaced",
+					root.ID, root.Status, beadmeta.FailureReasonMetadataKey, root.Metadata[beadmeta.FailureReasonMetadataKey])
+			}
+		})
 	}
 }

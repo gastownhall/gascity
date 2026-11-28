@@ -64,7 +64,15 @@ func instantiatedExclusions(t *testing.T, graphApply bool, recipe *formula.Recip
 		}
 		return got
 	}
-	for stepID, beadID := range result.IDMapping {
+	return storedExclusions(t, store, result.IDMapping)
+}
+
+// storedExclusions returns the stored gc.exclude_claimants of each bead in
+// idMapping by recipe step ID, with presence.
+func storedExclusions(t *testing.T, store beads.Store, idMapping map[string]string) map[string]*string {
+	t.Helper()
+	got := make(map[string]*string, len(idMapping))
+	for stepID, beadID := range idMapping {
 		b, err := store.Get(beadID)
 		if err != nil {
 			t.Fatalf("get %s (%s): %v", stepID, beadID, err)
@@ -217,24 +225,159 @@ func TestAttachInheritsAttachBeadExclusion(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Attach: %v", err)
 			}
-			want := map[string]string{
+			requireExclusions(t, storedExclusions(t, store, result.IDMapping), map[string]string{
 				"attempt":       "alice",
 				"attempt.run":   "alice,bob",
 				"attempt.check": "alice",
-			}
-			if len(result.IDMapping) != len(want) {
-				t.Fatalf("IDMapping = %v, want steps %v", result.IDMapping, want)
-			}
-			for stepID, wantValue := range want {
-				b, err := store.Get(result.IDMapping[stepID])
-				if err != nil {
-					t.Fatalf("get %s: %v", stepID, err)
-				}
-				if got := b.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != wantValue {
-					t.Fatalf("attempt bead %s %s = %q, want %q", stepID, beadmeta.ExcludeClaimantsMetadataKey, got, wantValue)
-				}
-			}
+			})
 		})
+	}
+}
+
+// An attempt grafted under a live workflow root also inherits the root's
+// current exclusion set, which can have grown since the attach bead was
+// created (a repeat cook's --meta union does that): an identity added to the
+// root claims none of the attempt beads, and the attach bead's own members
+// stay the floor. A root that has since closed is a dead pointer Attach
+// self-roots past, so its set reaches no attempt bead. A duplicate Attach
+// rewrites no attempt bead it returns. Both create paths and the fenced
+// (epoch) path are covered.
+func TestAttachInheritsTheLiveRootsCurrentExclusion(t *testing.T) {
+	modes := []struct {
+		name       string
+		graphApply bool
+		epoch      int
+	}{
+		{"per-bead", false, 0},
+		{"graph-apply", true, 0},
+		{"fenced", false, 1},
+	}
+	for _, mode := range modes {
+		for _, tc := range []struct {
+			name      string
+			closeRoot bool
+			want      map[string]string
+		}{
+			{name: "live root", want: map[string]string{
+				"attempt":       "alice,carol,dave",
+				"attempt.run":   "alice,bob,carol,dave",
+				"attempt.check": "alice,carol,dave",
+			}},
+			{name: "closed root", closeRoot: true, want: map[string]string{
+				"attempt":       "alice,dave",
+				"attempt.run":   "alice,bob,dave",
+				"attempt.check": "alice,dave",
+			}},
+		} {
+			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
+				withGraphApply(t, mode.graphApply)
+				store := beads.NewMemStore()
+				root, err := store.Create(beads.Bead{Title: "Workflow", Type: "task", Metadata: map[string]string{
+					beadmeta.KindMetadataKey:             beadmeta.KindWorkflow,
+					beadmeta.ExcludeClaimantsMetadataKey: "alice",
+				}})
+				if err != nil {
+					t.Fatalf("create root: %v", err)
+				}
+				// The control inherited the root's set at creation, next to a
+				// member of its own.
+				controlMeta := map[string]string{
+					beadmeta.RootBeadIDMetadataKey:       root.ID,
+					beadmeta.ExcludeClaimantsMetadataKey: "alice,dave",
+				}
+				if mode.epoch > 0 {
+					controlMeta[beadmeta.ControlEpochMetadataKey] = "1"
+				}
+				control, err := store.Create(beads.Bead{Title: "Retry", Type: "task", ParentID: root.ID, Metadata: controlMeta})
+				if err != nil {
+					t.Fatalf("create control: %v", err)
+				}
+				if err := store.SetMetadata(root.ID, beadmeta.ExcludeClaimantsMetadataKey, "alice,carol"); err != nil {
+					t.Fatalf("widen root: %v", err)
+				}
+				wantWorkflowRoot := root.ID
+				if tc.closeRoot {
+					if err := store.Close(root.ID); err != nil {
+						t.Fatalf("close root: %v", err)
+					}
+					wantWorkflowRoot = control.ID
+				}
+				attach := func() *AttachResult {
+					t.Helper()
+					recipe := makeWorkflowRecipe("attempt", "run", "check")
+					recipe.Steps[1].Metadata = map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "bob"}
+					result, err := Attach(context.Background(), beadstest.GraphMolecule(store), recipe, control.ID, AttachOptions{
+						IdempotencyKey: control.ID + ":attempt:2",
+						ExpectedEpoch:  mode.epoch,
+					})
+					if err != nil {
+						t.Fatalf("Attach: %v", err)
+					}
+					return result
+				}
+
+				result := attach()
+				if result.WorkflowRootID != wantWorkflowRoot {
+					t.Fatalf("WorkflowRootID = %q, want %q", result.WorkflowRootID, wantWorkflowRoot)
+				}
+				requireExclusions(t, storedExclusions(t, store, result.IDMapping), tc.want)
+
+				if err := store.SetMetadata(root.ID, beadmeta.ExcludeClaimantsMetadataKey, "alice,carol,erin"); err != nil {
+					t.Fatalf("widen root again: %v", err)
+				}
+				duplicate := attach()
+				if !duplicate.Duplicate || duplicate.RootID != result.RootID {
+					t.Fatalf("repeat Attach = root %s duplicate=%v, want a duplicate of %s", duplicate.RootID, duplicate.Duplicate, result.RootID)
+				}
+				requireExclusions(t, storedExclusions(t, store, duplicate.IDMapping), tc.want)
+			})
+		}
+	}
+}
+
+// An AttachOptions.RootMetadata exclusion joins the attach bead's set on the
+// sub-DAG root instead of replacing it, and every sub-DAG bead inherits the
+// union next to its own authored members; the other RootMetadata entries land
+// on the root alone. Both create paths are covered.
+func TestAttachRootMetadataExclusionJoinsInheritedExclusions(t *testing.T) {
+	for _, graphApply := range []bool{false, true} {
+		withGraphApply(t, graphApply)
+		store := beads.NewMemStore()
+		control, err := store.Create(beads.Bead{Title: "Control", Type: "task", Metadata: map[string]string{
+			beadmeta.ExcludeClaimantsMetadataKey: "alice",
+		}})
+		if err != nil {
+			t.Fatalf("create attach bead: %v", err)
+		}
+		recipe := makeWorkflowRecipe("attempt", "run", "check")
+		recipe.Steps[1].Metadata = map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "bob"}
+
+		result, err := Attach(context.Background(), beadstest.GraphMolecule(store), recipe, control.ID, AttachOptions{
+			RootMetadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "carol", "handoff": "v"},
+		})
+		if err != nil {
+			t.Fatalf("graphApply=%v Attach: %v", graphApply, err)
+		}
+		for stepID, want := range map[string]string{
+			"attempt":       "alice,carol",
+			"attempt.run":   "alice,bob,carol",
+			"attempt.check": "alice,carol",
+		} {
+			b, err := store.Get(result.IDMapping[stepID])
+			if err != nil {
+				t.Fatalf("get %s: %v", stepID, err)
+			}
+			if got := b.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != want {
+				t.Errorf("graphApply=%v sub-DAG bead %s %s = %q, want %q", graphApply, stepID, beadmeta.ExcludeClaimantsMetadataKey, got, want)
+			}
+			wantHandoff := ""
+			if stepID == "attempt" {
+				wantHandoff = "v"
+			}
+			if got := b.Metadata["handoff"]; got != wantHandoff {
+				t.Errorf("graphApply=%v sub-DAG bead %s handoff = %q, want %q", graphApply, stepID, got, wantHandoff)
+			}
+		}
 	}
 }
 

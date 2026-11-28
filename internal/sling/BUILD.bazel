@@ -10,7 +10,6 @@ go_library(
         "sling_attachment.go",
         "sling_child_outcome.go",
         "sling_core.go",
-        "sling_exclude_claimants.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/sling",
     visibility = ["//:__subpackages__"],

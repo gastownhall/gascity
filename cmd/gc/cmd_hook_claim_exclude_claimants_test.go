@@ -383,99 +383,199 @@ func TestHookDrainAckFenceHoldsAnExcludedStartedClaim(t *testing.T) {
 	}
 }
 
-// A work-query row whose gc.exclude_claimants is not a JSON string names no
-// claimant once coerced to text, so the claim path skips it at decode instead
-// of failing open; the work behind it is still claimed.
-func TestHookClaimSkipsRowWithNonStringExcludeClaimants(t *testing.T) {
-	for _, value := range []string{`42`, `["` + excludeTestReviewer + `"]`, `true`, `null`} {
-		t.Run(value, func(t *testing.T) {
+// A work-query row whose gc.exclude_claimants is neither a JSON string nor
+// null names no claimant as text, so it decodes as excluding every claimant
+// (beadmeta.ExcludeEveryClaimant) and never reaches the claim CAS, whatever
+// seat asks; the work behind it is still claimed. A null names no one, so that
+// row is claimed like any other.
+func TestHookClaimPassesOverRowNoClaimantCanTake(t *testing.T) {
+	key := beadmeta.ExcludeClaimantsMetadataKey
+	escapedKey := strings.Replace(key, ".", "\\"+"u002e", 1)
+	for _, tc := range []struct {
+		name, key, value, want string
+	}{
+		{name: "number", key: key, value: `42`, want: "fresh-2"},
+		{name: "array", key: key, value: `["` + excludeTestReviewer + `"]`, want: "fresh-2"},
+		{name: "boolean", key: key, value: `true`, want: "fresh-2"},
+		{name: "escaped key array", key: escapedKey, value: `["` + excludeTestReviewer + `"]`, want: "fresh-2"},
+		{name: "every claimant", key: key, value: `"` + beadmeta.ExcludeEveryClaimant + `"`, want: "fresh-2"},
+		{name: "null names no one", key: key, value: `null`, want: "bad-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			bad := `{"id":"bad-1","status":"open","issue_type":"task","assignee":"","metadata":{"gc.routed_to":"` +
-				excludeTestPool + `","` + beadmeta.ExcludeClaimantsMetadataKey + `":` + value + `}}`
+				excludeTestPool + `","` + tc.key + `":` + tc.value + `}}`
 			output := `[` + bad + `,` + excludeTestRow("fresh-2", "open", "", "") + `]`
 			rec := &excludeTestRecorder{}
 			var stdout, stderr bytes.Buffer
 			doHookClaim("query", "/rig", excludeTestOptions(excludeTestOther), rec.ops(t, output), &stdout, &stderr)
-			if len(rec.claims) != 1 || rec.claims[0] != "fresh-2" {
-				t.Fatalf("claims = %v, want only [fresh-2]: bad-1 %s = %s must never reach the claim CAS (stderr %q)",
-					rec.claims, beadmeta.ExcludeClaimantsMetadataKey, value, stderr.String())
+			if len(rec.claims) != 1 || rec.claims[0] != tc.want {
+				t.Fatalf("claims = %v, want only [%s] for bad-1 %s = %s (stderr %q)",
+					rec.claims, tc.want, tc.key, tc.value, stderr.String())
 			}
-			if got := decodeExcludeTestResult(t, stdout.String()); got.Action != "work" || got.BeadID != "fresh-2" {
-				t.Fatalf("got action=%q bead=%q, want work fresh-2", got.Action, got.BeadID)
+			if got := decodeExcludeTestResult(t, stdout.String()); got.Action != "work" || got.BeadID != tc.want {
+				t.Fatalf("got action=%q bead=%q, want work %s", got.Action, got.BeadID, tc.want)
 			}
 		})
 	}
 }
 
-// A fresh claim whose canonical readback cannot parse gc.exclude_claimants is
-// released, not handed out and not left stranded, and the next candidate is
-// tried.
-func TestHookClaimReleasesOnMetadataParseReadback(t *testing.T) {
-	output := `[` + excludeTestRow("bad-1", "open", "", "") + `,` + excludeTestRow("fresh-2", "open", "", "") + `]`
-	rec := &excludeTestRecorder{}
-	ops := rec.ops(t, output)
-	claim := ops.Claim
-	ops.Claim = func(ctx context.Context, dir string, env []string, id, assignee string) (beads.Bead, bool, error) {
-		claimed, ok, err := claim(ctx, dir, env, id, assignee)
-		if id == "bad-1" {
-			return claimed, true, fmt.Errorf("reloading claimed bead %q: %w", id, beads.ErrMetadataParse)
+// excludeTestBd is a bd that holds rows for the claim path: `bd update <id>
+// --claim --json` takes a row for actor and prints it back (an array, or a bare
+// object when object is set), `bd show --json <id>` prints it, and the
+// conditional release gives it back. Metadata is printed verbatim, so a row can
+// carry a non-string gc.exclude_claimants for the store's read edge to render.
+type excludeTestBd struct {
+	t        *testing.T
+	actor    string
+	object   bool
+	rows     map[string]*excludeTestBdRow
+	released []string
+}
+
+// excludeTestBdRow is one bd row. claimMetadata, when set, is what the claim's
+// own response prints in place of metadata.
+type excludeTestBdRow struct {
+	status, assignee, metadata, claimMetadata string
+}
+
+func (b *excludeTestBd) render(id, metadata string) string {
+	r := b.rows[id]
+	return fmt.Sprintf(`{"id":%q,"title":%q,"status":%q,"issue_type":"task","assignee":%q,"created_at":"2025-01-15T10:30:00Z","metadata":%s}`,
+		id, id, r.status, r.assignee, metadata)
+}
+
+func (b *excludeTestBd) run(_, name string, args ...string) ([]byte, error) {
+	if name == "bd" {
+		switch {
+		case len(args) == 4 && args[0] == "update" && args[2] == "--claim" && args[3] == "--json":
+			if r, ok := b.rows[args[1]]; ok {
+				r.status, r.assignee = "in_progress", b.actor
+				metadata := r.metadata
+				if r.claimMetadata != "" {
+					metadata = r.claimMetadata
+				}
+				out := b.render(args[1], metadata)
+				if !b.object {
+					out = "[" + out + "]"
+				}
+				return []byte(out), nil
+			}
+		case len(args) == 3 && args[0] == "show" && args[1] == "--json":
+			if r, ok := b.rows[args[2]]; ok {
+				return []byte("[" + b.render(args[2], r.metadata) + "]"), nil
+			}
+		case len(args) == 10 && args[0] == "update" && args[2] == "--if-assignee" && args[4] == "--if-status":
+			if r, ok := b.rows[args[1]]; ok && r.assignee == args[3] && r.status == args[5] {
+				r.status, r.assignee = "open", ""
+				b.released = append(b.released, args[1]+"@"+args[3])
+				return nil, nil
+			}
 		}
-		return claimed, ok, err
 	}
-	started := map[string]bool{}
-	ops.EmitExecutionStepStarted = func(b beads.Bead, _ string, _ []string, _ string) { started[b.ID] = true }
-	var stdout, stderr bytes.Buffer
-	doHookClaim("query", "/rig", excludeTestOptions(excludeTestOther), ops, &stdout, &stderr)
-	if len(rec.releases) != 1 || rec.releases[0] != "bad-1" {
-		t.Fatalf("releases = %v, want [bad-1] (stderr %q)", rec.releases, stderr.String())
+	b.t.Errorf("unexpected command: %s %s", name, strings.Join(args, " "))
+	return nil, fmt.Errorf("unexpected command: %s %s", name, strings.Join(args, " "))
+}
+
+// ops is rec's stubbed seams with the claim and the release running against
+// this bd through the production BdStore and hookClaimThroughStore.
+func (b *excludeTestBd) ops(t *testing.T, rec *excludeTestRecorder, output string) hookClaimOps {
+	t.Helper()
+	ops := rec.ops(t, output)
+	store := beads.NewBdStore(t.TempDir(), b.run)
+	ops.Claim = func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
+		rec.claims = append(rec.claims, id)
+		return hookClaimThroughStore(id, assignee, func() (beads.Bead, bool, error) { return store.Claim(id) }, store.Get)
 	}
-	if started["bad-1"] {
-		t.Fatal("bad-1 got an execution.step_started receipt; a claim with unreadable exclusions must not be handed out")
+	ops.Release = func(_ context.Context, _ string, _ []string, id, assignee string) (bool, error) {
+		return store.ReleaseIfCurrent(id, assignee)
 	}
-	if got := decodeExcludeTestResult(t, stdout.String()); got.Action != "work" || got.BeadID != "fresh-2" {
-		t.Fatalf("got action=%q bead=%q, want work fresh-2 (stderr %q)", got.Action, got.BeadID, stderr.String())
+	return ops
+}
+
+var (
+	excludeTestRoutedMetadata    = `{"gc.routed_to":"` + excludeTestPool + `"}`
+	excludeTestMalformedMetadata = `{"gc.routed_to":"` + excludeTestPool + `","` + beadmeta.ExcludeClaimantsMetadataKey + `":["` + excludeTestReviewer + `"]}`
+)
+
+// A fresh claim bd committed on a row whose stored gc.exclude_claimants is not
+// a string (in bd's own claim response, printed as an array or a bare object,
+// or in the canonical readback after it) reads back as excluding every
+// claimant, so it is given back through bd's conditional release, never handed
+// out, and the next candidate is served.
+func TestHookClaimReleasesCommittedClaimWithNonStringExclusion(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		object bool
+		bad    excludeTestBdRow
+	}{
+		{name: "claim response", bad: excludeTestBdRow{status: "open", metadata: excludeTestMalformedMetadata}},
+		{name: "claim response object", object: true, bad: excludeTestBdRow{status: "open", metadata: excludeTestMalformedMetadata}},
+		{name: "canonical readback", bad: excludeTestBdRow{status: "open", metadata: excludeTestMalformedMetadata, claimMetadata: excludeTestRoutedMetadata}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := tc.bad
+			bd := &excludeTestBd{t: t, actor: excludeTestOther, object: tc.object, rows: map[string]*excludeTestBdRow{
+				"bad-1":   &bad,
+				"fresh-2": {status: "open", metadata: excludeTestRoutedMetadata},
+			}}
+			output := `[` + excludeTestRow("bad-1", "open", "", "") + `,` + excludeTestRow("fresh-2", "open", "", "") + `]`
+			rec := &excludeTestRecorder{}
+			ops := bd.ops(t, rec, output)
+			started := map[string]bool{}
+			ops.EmitExecutionStepStarted = func(b beads.Bead, _ string, _ []string, _ string) { started[b.ID] = true }
+			var stdout, stderr bytes.Buffer
+			doHookClaim("query", "/rig", excludeTestOptions(excludeTestOther), ops, &stdout, &stderr)
+
+			if want := "bad-1@" + excludeTestOther; len(bd.released) != 1 || bd.released[0] != want {
+				t.Fatalf("bd releases = %v, want [%s]: the claim bd committed on bad-1 must be given back (stderr %q)", bd.released, want, stderr.String())
+			}
+			if r := bd.rows["bad-1"]; r.status != "open" || r.assignee != "" {
+				t.Fatalf("bad-1 left status=%q assignee=%q, want it open and unassigned", r.status, r.assignee)
+			}
+			if started["bad-1"] {
+				t.Fatal("bad-1 got an execution.step_started receipt; a claim excluding every claimant must not be handed out")
+			}
+			if got := decodeExcludeTestResult(t, stdout.String()); got.Action != "work" || got.BeadID != "fresh-2" {
+				t.Fatalf("got action=%q bead=%q, want work fresh-2 (stderr %q)", got.Action, got.BeadID, stderr.String())
+			}
+		})
 	}
 }
 
-// The ready-assignment tier releases a promotion whose canonical readback
-// cannot parse gc.exclude_claimants, and serves the session's next assignment
-// behind it.
-func TestHookClaimReleasesReadyAssignmentWhenReadbackMetadataRefuses(t *testing.T) {
+// The ready-assignment tier gives back, as the claim actor, a promotion bd
+// committed on a row whose stored gc.exclude_claimants is not a string, and
+// serves the session's next assignment behind it.
+func TestHookClaimReleasesReadyAssignmentWithNonStringExclusion(t *testing.T) {
+	bd := &excludeTestBd{t: t, actor: excludeTestReviewer, rows: map[string]*excludeTestBdRow{
+		"pinned-1": {status: "open", assignee: excludeTestReviewer, metadata: excludeTestMalformedMetadata},
+		"pinned-2": {status: "open", assignee: excludeTestReviewer, metadata: excludeTestRoutedMetadata},
+	}}
 	output := `[` + excludeTestRow("pinned-1", "open", excludeTestReviewer, "") + `,` +
 		excludeTestRow("pinned-2", "open", excludeTestReviewer, "") + `]`
 	rec := &excludeTestRecorder{}
-	ops := rec.ops(t, output)
-	claim := ops.Claim
-	ops.Claim = func(ctx context.Context, dir string, env []string, id, assignee string) (beads.Bead, bool, error) {
-		claimed, ok, err := claim(ctx, dir, env, id, assignee)
-		if id == "pinned-1" {
-			return claimed, true, fmt.Errorf("reloading claimed bead %q: %w", id, beads.ErrMetadataParse)
-		}
-		return claimed, ok, err
-	}
-	var released []string
-	release := ops.Release
-	ops.Release = func(ctx context.Context, dir string, env []string, id, assignee string) (bool, error) {
-		released = append(released, id+"@"+assignee)
-		return release(ctx, dir, env, id, assignee)
-	}
 	var stdout, stderr bytes.Buffer
-	doHookClaim("query", "/rig", excludeTestOptions(excludeTestReviewer), ops, &stdout, &stderr)
+	doHookClaim("query", "/rig", excludeTestOptions(excludeTestReviewer), bd.ops(t, rec, output), &stdout, &stderr)
 
-	if want := "pinned-1@" + excludeTestReviewer; len(released) != 1 || released[0] != want {
-		t.Fatalf("releases = %v, want [%s] given back after its readback refused to decode (stderr %q)", released, want, stderr.String())
+	if want := "pinned-1@" + excludeTestReviewer; len(bd.released) != 1 || bd.released[0] != want {
+		t.Fatalf("bd releases = %v, want [%s] given back after its claim read back excluding every claimant (stderr %q)", bd.released, want, stderr.String())
 	}
 	if got := decodeExcludeTestResult(t, stdout.String()); got.Action != "work" || got.BeadID != "pinned-2" {
 		t.Fatalf("got action=%q bead=%q, want work pinned-2 after releasing pinned-1 (stderr %q)", got.Action, got.BeadID, stderr.String())
 	}
 }
 
-// An adoption whose canonical readback cannot parse gc.exclude_claimants is
-// refused: the store says the exclusion exists but not whom it names.
-func TestCertifyHookAdoptionRefusesMetadataParse(t *testing.T) {
+// An adoption whose canonical readback, through bd, carries a stored
+// gc.exclude_claimants that is not a string is refused: the value reads as
+// excluding every claimant, this session included.
+func TestCertifyHookAdoptionRefusesNonStringExclusion(t *testing.T) {
+	bd := &excludeTestBd{t: t, actor: excludeTestOther, rows: map[string]*excludeTestBdRow{
+		"held-1": {status: "in_progress", assignee: excludeTestOther, metadata: excludeTestMalformedMetadata},
+	}}
 	rec := &excludeTestRecorder{}
 	ops := rec.ops(t, `[]`)
+	store := beads.NewBdStore(t.TempDir(), bd.run)
 	ops.ReadWorkMeta = func(_ context.Context, _ string, _ []string, id, _ string) (beads.Bead, error) {
-		return beads.Bead{}, fmt.Errorf("reading %q: %w", id, beads.ErrMetadataParse)
+		return store.Get(id)
 	}
 	var stderr bytes.Buffer
 	bead := beads.Bead{ID: "held-1", Status: "in_progress", Assignee: excludeTestOther}

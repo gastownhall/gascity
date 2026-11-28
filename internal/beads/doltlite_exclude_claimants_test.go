@@ -4,7 +4,6 @@ package beads
 
 import (
 	"database/sql"
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,42 +12,66 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 )
 
-// A DoltLite row whose gc.exclude_claimants is not a JSON string fails Get
-// with ErrMetadataParse (never ErrNotFound or a coerced value), and a list
-// read omits it while returning the other rows as a partial result.
-func TestDoltliteRejectsNonStringExcludeClaimants(t *testing.T) {
-	for _, value := range []string{`42`, `["alice","bob"]`, `true`, `null`} {
-		t.Run(value, func(t *testing.T) {
-			store := newDoltliteStoreWithMalformedExclusion(t, value)
+// A DoltLite row whose stored gc.exclude_claimants is not a JSON string stays
+// readable and reads as excluding every claimant: Get returns it, and list and
+// ready reads return it beside the other rows as a complete result, so the
+// read cache and the controller's demand reads see no partial read. A stored
+// null reads as no value.
+func TestDoltliteReadsStoredExcludeClaimants(t *testing.T) {
+	for _, tc := range storedExclusionCases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newDoltliteStoreWithStoredExclusion(t, tc.metadata)
 
-			got, err := store.Get("gc-bad")
-			if !errors.Is(err, ErrMetadataParse) {
-				t.Fatalf("Get(gc-bad) = %+v, %v; want an error wrapping ErrMetadataParse", got.Metadata, err)
+			got, err := store.Get("gc-bead")
+			if err != nil {
+				t.Fatalf("Get(gc-bead): %v", err)
 			}
-			if errors.Is(err, ErrNotFound) {
-				t.Fatalf("Get(gc-bad) error %v reads as ErrNotFound; the bead exists", err)
-			}
+			checkStoredExclusion(t, "DoltLite Get", got.Metadata, tc.present, tc.want)
 
 			for _, query := range []ListQuery{
 				{AllowScan: true},
 				{AllowScan: true, TierMode: TierBoth, Limit: 5},
 			} {
 				list, err := store.List(query)
-				if len(list) != 1 || list[0].ID != "gc-good" || list[0].Metadata[beadmeta.ExcludeClaimantsMetadataKey] != "alice" {
-					t.Fatalf("List(%+v) = %+v, want only gc-good with its exclusion", query, list)
+				if err != nil {
+					t.Fatalf("List(%+v): %v", query, err)
 				}
-				if !IsPartialResult(err) || !errors.Is(err, ErrMetadataParse) {
-					t.Fatalf("List(%+v) error = %v, want a PartialResultError wrapping ErrMetadataParse", query, err)
-				}
+				checkDoltliteStoredExclusionRows(t, "List", list, tc.present, tc.want)
 			}
+			ready, err := store.Ready()
+			if err != nil {
+				t.Fatalf("Ready(): %v", err)
+			}
+			checkDoltliteStoredExclusionRows(t, "Ready", ready, tc.present, tc.want)
 		})
 	}
 }
 
-// newDoltliteStoreWithMalformedExclusion builds a DoltLite read store holding
-// gc-good, which excludes alice, and gc-bad, whose stored gc.exclude_claimants
-// is the raw JSON value.
-func newDoltliteStoreWithMalformedExclusion(t *testing.T, value string) *DoltliteReadStore {
+// checkDoltliteStoredExclusionRows fails t unless rows are gc-bead, rendered as
+// the stored case requires, and gc-good with its own exclusion.
+func checkDoltliteStoredExclusionRows(t *testing.T, read string, rows []Bead, present bool, want string) {
+	t.Helper()
+	if len(rows) != 2 {
+		t.Fatalf("%s = %+v, want gc-bead and gc-good", read, rows)
+	}
+	for _, b := range rows {
+		switch b.ID {
+		case "gc-bead":
+			checkStoredExclusion(t, "DoltLite "+read, b.Metadata, present, want)
+		case "gc-good":
+			if b.Metadata[beadmeta.ExcludeClaimantsMetadataKey] != "carol" {
+				t.Fatalf("%s gc-good %s = %q, want carol", read, beadmeta.ExcludeClaimantsMetadataKey, b.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+			}
+		default:
+			t.Fatalf("%s returned unexpected bead %s", read, b.ID)
+		}
+	}
+}
+
+// newDoltliteStoreWithStoredExclusion builds a DoltLite read store holding
+// gc-good, which excludes carol, and gc-bead, whose stored metadata column is
+// the raw JSON object metadata.
+func newDoltliteStoreWithStoredExclusion(t *testing.T, metadata string) *DoltliteReadStore {
 	t.Helper()
 	dir := t.TempDir()
 	beadsDir := filepath.Join(dir, ".beads")
@@ -68,15 +91,14 @@ func newDoltliteStoreWithMalformedExclusion(t *testing.T, value string) *Doltlit
 	createTestDoltliteSchema(t, db)
 	created := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	insertTestDoltliteIssue(t, db, "issues", "labels", "dependencies", testDoltliteIssue{
-		ID: "gc-bad", Title: "bad", Status: "open", IssueType: "task", Priority: 2, CreatedAt: created, UpdatedAt: created,
+		ID: "gc-bead", Title: "bead", Status: "open", IssueType: "task", Priority: 2, CreatedAt: created, UpdatedAt: created,
 	})
 	insertTestDoltliteIssue(t, db, "issues", "labels", "dependencies", testDoltliteIssue{
 		ID: "gc-good", Title: "good", Status: "open", IssueType: "task", Priority: 2, CreatedAt: created.Add(time.Minute), UpdatedAt: created,
-		Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "alice"},
+		Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "carol"},
 	})
-	raw := `{"` + beadmeta.ExcludeClaimantsMetadataKey + `":` + value + `}`
-	if _, err := db.Exec(`UPDATE issues SET metadata = ? WHERE id = ?`, raw, "gc-bad"); err != nil {
-		t.Fatalf("store malformed metadata: %v", err)
+	if _, err := db.Exec(`UPDATE issues SET metadata = ? WHERE id = ?`, metadata, "gc-bead"); err != nil {
+		t.Fatalf("store raw metadata: %v", err)
 	}
 	backing := NewBdStore(dir, func(string, string, ...string) ([]byte, error) {
 		t.Fatal("backing bd runner should not be called by DoltLite read tests")
@@ -88,33 +110,4 @@ func newDoltliteStoreWithMalformedExclusion(t *testing.T, value string) *Doltlit
 	}
 	t.Cleanup(func() { _ = store.CloseStore() })
 	return store
-}
-
-// A malformed gc.exclude_claimants on one ready bead does not blank the ready
-// frontier: Ready returns the other ready beads with a PartialResultError, and
-// a frontier holding only the malformed bead reports the refusal instead of a
-// clean "no work".
-func TestDoltliteReadyKeepsGoodBeadNextToMalformedExclusion(t *testing.T) {
-	store := newDoltliteStoreWithMalformedExclusion(t, `["alice","bob"]`)
-
-	ready, err := store.Ready()
-	if len(ready) != 1 || ready[0].ID != "gc-good" {
-		t.Fatalf("Ready() = %+v, want only gc-good", ready)
-	}
-	if !IsPartialResult(err) || !errors.Is(err, ErrMetadataParse) {
-		t.Fatalf("Ready() error = %v, want a PartialResultError wrapping ErrMetadataParse", err)
-	}
-
-	writer := openTestDoltliteWriter(t, store.db)
-	defer writer.Close() //nolint:errcheck // test cleanup
-	if _, err := writer.Exec(`UPDATE issues SET status = 'closed' WHERE id = ?`, "gc-good"); err != nil {
-		t.Fatalf("close gc-good: %v", err)
-	}
-	ready, err = store.Ready()
-	if len(ready) != 0 {
-		t.Fatalf("Ready() after closing gc-good = %+v, want no beads", ready)
-	}
-	if !errors.Is(err, ErrMetadataParse) {
-		t.Fatalf("Ready() with only the malformed bead error = %v, want ErrMetadataParse", err)
-	}
 }

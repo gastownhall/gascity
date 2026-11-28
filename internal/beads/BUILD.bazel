@@ -176,6 +176,7 @@ go_test(
         "doltlite_seek_test.go",
         "event_payload_contract_test.go",
         "event_payload_test.go",
+        "exclude_claimants_metadata_test.go",
         "exec_timeout_linux_test.go",
         "export_integration_test.go",
         "export_test.go",

@@ -1779,6 +1779,13 @@ func ensureDrainItemRoot(store beads.GraphStore, control, unit, member beads.Bea
 // the outer run root would otherwise lose them. The run root's gc.initiator is
 // inherited, and gc.exclude_claimants is the union of the run root's and the
 // member's; nothing is stamped for a fact neither carries.
+//
+// The run root's exclusions are the union a launch stamped over the input
+// convoy and every member it tracked (graphv2.StampInputExclusions), so an
+// item excludes every member's claimants, not only its own member's. The
+// member's current set adds an exclusion written, or a member tracked, after
+// the launch. engdocs/architecture/nine-concepts.md ("Claimant Exclusions")
+// states the liveness cost of that union.
 func drainItemRootMetadata(runRoot, member beads.Bead) map[string]string {
 	meta := map[string]string{}
 	if initiator := strings.TrimSpace(runRoot.Metadata[beadmeta.InitiatorMetadataKey]); initiator != "" {
