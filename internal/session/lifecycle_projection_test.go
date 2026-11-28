@@ -518,8 +518,8 @@ func TestProjectLifecycleRuntimeLivenessProjection(t *testing.T) {
 		},
 		{
 			// An operator suspend leaves the runtime up until the user-hold
-			// drain stops it; healing the row to awake in that window turns
-			// the suspend into a drain loop (PR #9355).
+			// drain stops it; healing the row to awake in that window would
+			// rewrite the suspend as awake until the drain lands (PR #9355).
 			name: "alive suspended runtime under an active hold stays suspended",
 			input: LifecycleInput{
 				Status:      "open",
