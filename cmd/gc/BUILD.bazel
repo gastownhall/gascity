@@ -2654,6 +2654,7 @@ go_test(
         "work_release_bound_step_repro_test.go",
         "work_release_pinned_test.go",
         "work_release_test.go",
+        "work_release_unpinned_test.go",
         "worker_boundary_import_test.go",
         "worker_handle_test.go",
         "worker_site_test.go",
