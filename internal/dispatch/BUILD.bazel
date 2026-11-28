@@ -4,6 +4,7 @@ go_library(
     name = "dispatch",
     srcs = [
         "control.go",
+        "control_hold.go",
         "control_retry.go",
         "cross_store_gate.go",
         "drain.go",

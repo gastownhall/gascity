@@ -65,6 +65,11 @@ type controlAttemptStrategy struct {
 	evaluate    func(store beads.GraphStore, bead, attempt beads.Bead, attemptNum int, opts ProcessOptions) (attemptEvaluation, error)
 	onPass      func(closeMetadata map[string]string, attempt beads.Bead)
 	exhaust     func(store beads.GraphStore, beadID string, attemptNum int, reason, attemptLog string) (ControlResult, error)
+	// hold, when set, runs before a hard-failed attempt closes the control.
+	// It reports handled=true when it disposed of the attempt itself (kept the
+	// control open for an operator, or spawned the attempt an operator
+	// released); handled=false falls through to the terminal hard-fail close.
+	hold func(store beads.GraphStore, bead beads.Bead, attemptNum int, eval attemptEvaluation, attemptLog string, opts ProcessOptions) (result ControlResult, handled bool, err error)
 }
 
 // processRetryControl handles a retry control bead when it becomes ready
@@ -85,6 +90,7 @@ func processRetryControl(store beads.GraphStore, bead beads.Bead, opts ProcessOp
 		exhaust: func(store beads.GraphStore, beadID string, attemptNum int, reason, attemptLog string) (ControlResult, error) {
 			return handleRetryExhaustion(store, beadID, attemptNum, reason, onExhausted, attemptLog)
 		},
+		hold: holdHardFailedRetryAttempt,
 	}
 	return processAttemptControl(store, bead, opts, strategy)
 }
@@ -181,6 +187,12 @@ func processAttemptControl(store beads.GraphStore, bead beads.Bead, opts Process
 		return ControlResult{Processed: true, Action: "pass", Skipped: scopeResult.Skipped}, nil
 
 	case attemptHardFail:
+		if strategy.hold != nil {
+			result, handled, err := strategy.hold(store, bead, attemptNum, eval, attemptLog, opts)
+			if handled || err != nil {
+				return result, err
+			}
+		}
 		closeMetadata := map[string]string{
 			beadmeta.AttemptLogMetadataKey:       attemptLog,
 			beadmeta.OutcomeMetadataKey:          beadmeta.OutcomeFail,

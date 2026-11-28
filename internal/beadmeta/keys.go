@@ -620,6 +620,9 @@ const (
 	// fails hard: OnHardFailFail closes it (the behavior when the key is
 	// absent), OnHardFailHold keeps it open for an operator decision.
 	OnHardFailMetadataKey = "gc.on_hard_fail"
+	// HeldAttemptMetadataKey records the attempt number whose hard failure a
+	// held retry control is waiting on an operator to release.
+	HeldAttemptMetadataKey = "gc.held_attempt"
 )
 
 // KnownMetadataKeys lists every engine-owned bead-metadata key this package
@@ -714,6 +717,7 @@ var KnownMetadataKeys = []string{
 	FormulaSourceMetadataKey,
 	GateTypeMetadataKey,
 	GCExemptMetadataKey,
+	HeldAttemptMetadataKey,
 	Graphv2RootKeyMetadataKey,
 	IdempotencyKeyMetadataKey,
 	InitiatorMetadataKey,
