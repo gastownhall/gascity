@@ -623,6 +623,13 @@ const (
 	// HeldAttemptMetadataKey records the attempt number whose hard failure a
 	// held retry control is waiting on an operator to release.
 	HeldAttemptMetadataKey = "gc.held_attempt"
+	// HoldReleaseMetadataKey records an operator's decision on a held retry
+	// control: HoldReleaseRetry or HoldReleaseFail. The control dispatcher
+	// carries it out.
+	HoldReleaseMetadataKey = "gc.hold_release"
+	// HoldReleaseAttemptMetadataKey binds HoldReleaseMetadataKey to the held
+	// attempt number it decides; a release for any other attempt is inert.
+	HoldReleaseAttemptMetadataKey = "gc.hold_release_attempt"
 )
 
 // KnownMetadataKeys lists every engine-owned bead-metadata key this package
@@ -718,6 +725,8 @@ var KnownMetadataKeys = []string{
 	GateTypeMetadataKey,
 	GCExemptMetadataKey,
 	HeldAttemptMetadataKey,
+	HoldReleaseAttemptMetadataKey,
+	HoldReleaseMetadataKey,
 	Graphv2RootKeyMetadataKey,
 	IdempotencyKeyMetadataKey,
 	InitiatorMetadataKey,
