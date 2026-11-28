@@ -129,6 +129,10 @@ if ! command -v flock >/dev/null 2>&1; then
     esac
 fi
 
+# EXPLICIT_DOLT_ENDPOINT is true for an init gc marked GC_DOLT_MANAGED_LOCAL=0
+# (set at the DOLT_PORT dispatch below): the endpoint is not the managed server.
+EXPLICIT_DOLT_ENDPOINT=false
+
 # Derived paths (set after GC_CITY_PATH validation).
 GC_DIR=""
 PACK_STATE_DIR=""
@@ -542,10 +546,12 @@ server_sql_retry() {
 # when exposing a directory as a SQL database, so compare normalized names.
 # Fails closed (reports "exists") when the server's disk is not ours to
 # inspect — a missing witness only re-arms bd's migration guard, while a
-# wrongly-written one bypasses it.
+# wrongly-written one bypasses it. That covers a remote host and an explicit
+# endpoint (GC_DOLT_MANAGED_LOCAL=0 init), even a loopback one: its data dir
+# is not DATA_DIR.
 managed_backing_store_exists() {
     local want="$1" d base
-    is_remote && return 0
+    { is_remote || [ "$EXPLICIT_DOLT_ENDPOINT" = true ]; } && return 0
     [ -n "$DATA_DIR" ] || return 0
     [ -d "$DATA_DIR" ] || return 1
     want=$(printf '%s' "$want" | tr '-' '_')
@@ -5886,7 +5892,6 @@ fi
 # Resolve DOLT_PORT now that STATE_FILE is set. An init that gc marked as
 # targeting an explicit endpoint uses the projected port verbatim: the managed
 # server's state describes a different server.
-EXPLICIT_DOLT_ENDPOINT=false
 if [ "$op" = init ] && [ "${GC_DOLT_MANAGED_LOCAL:-}" = 0 ]; then
     valid_tcp_port "${GC_DOLT_PORT:-}" || die "init ${1:-}: GC_DOLT_MANAGED_LOCAL=0 names an explicit Dolt endpoint but GC_DOLT_PORT='${GC_DOLT_PORT:-}' is not a TCP port (1-65535); refusing to fall back to the city's managed server"
     EXPLICIT_DOLT_ENDPOINT=true

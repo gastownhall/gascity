@@ -29,7 +29,8 @@ type pinnedRigScriptOptions struct {
 	op  string
 	env []string
 	// configTableMissing makes the fake dolt answer bd's config-table schema
-	// probe with "table not found: config", as an empty database does.
+	// probe with "table not found: config", as an empty database does, until
+	// the fake bd init has run.
 	configTableMissing bool
 }
 
@@ -61,6 +62,7 @@ func runPinnedRigGcBeadsBd(t *testing.T, opts pinnedRigScriptOptions) pinnedRigS
 	doltLog := filepath.Join(logDir, "dolt.log")
 	bdLog := filepath.Join(logDir, "bd.log")
 	helperLog := filepath.Join(logDir, "gc-helper.log")
+	bdInitDone := filepath.Join(logDir, "bd-init-done")
 
 	writeExec := func(path, body string) {
 		t.Helper()
@@ -72,12 +74,14 @@ func runPinnedRigGcBeadsBd(t *testing.T, opts pinnedRigScriptOptions) pinnedRigS
 printf '%s\n' "$*" >> '`+bdLog+`'
 case "${1:-}" in
   --version|version) echo "bd version 1.2.1 (test)" ;;
+  init) : > '`+bdInitDone+`' ;;
 esac
 exit 0
 `)
 	configProbe := ""
 	if opts.configTableMissing {
-		configProbe = `  *"SELECT 1 FROM config LIMIT 1"*) echo "table not found: config" >&2; exit 1 ;;
+		configProbe = `  *"SELECT 1 FROM config LIMIT 1"*)
+    [ -f '` + bdInitDone + `' ] || { echo "table not found: config" >&2; exit 1; } ;;
 `
 	}
 	writeExec(filepath.Join(binDir, "dolt"), `#!/bin/sh
@@ -273,6 +277,42 @@ func TestGcBeadsBdExplicitInitRejectsInvalidPort(t *testing.T) {
 			}
 			if strings.Contains(run.helperLog, "dolt-state allocate-port") {
 				t.Fatalf("refused init asked the gc helper for the managed port:\n%s", run.helperLog)
+			}
+		})
+	}
+}
+
+// TestGcBeadsBdExplicitInitDoesNotStampWitnessFromManagedDataDir pins that an
+// explicit loopback endpoint gets the remote host's fail-closed witness rule:
+// the city's DATA_DIR is not that server's disk, so a database answering "no
+// bd schema" is not proof this invocation created it, and the cross-era
+// version witness must not be stamped. Without the marker the same shape is a
+// fresh managed store and is stamped.
+func TestGcBeadsBdExplicitInitDoesNotStampWitnessFromManagedDataDir(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		marker    []string
+		wantStamp bool
+	}{
+		{name: "explicit endpoint", marker: []string{"GC_DOLT_MANAGED_LOCAL=0"}, wantStamp: false},
+		{name: "managed endpoint", wantStamp: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := append([]string{
+				"GC_DOLT_HOST=127.0.0.1",
+				"GC_DOLT_PORT=" + pinnedRigTestRigPort,
+			}, tc.marker...)
+			run := runPinnedRigGcBeadsBd(t, pinnedRigScriptOptions{env: env, configTableMissing: true})
+			if run.err != nil {
+				t.Fatalf("gc-beads-bd init failed: %v\n%s", run.err, run.out)
+			}
+			_, statErr := os.Stat(filepath.Join(run.rigPath, ".beads", ".local_version"))
+			stamped := statErr == nil
+			if statErr != nil && !os.IsNotExist(statErr) {
+				t.Fatalf("stat witness: %v", statErr)
+			}
+			if stamped != tc.wantStamp {
+				t.Fatalf("witness stamped = %v, want %v\nscript output:\n%s", stamped, tc.wantStamp, run.out)
 			}
 		})
 	}
