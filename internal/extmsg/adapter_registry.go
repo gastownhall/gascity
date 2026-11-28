@@ -20,6 +20,12 @@ type AdapterKey struct {
 // Each registration may carry the gc command namespace the city exposes the
 // adapter's pack commands under (see RegisterWithCommandNamespace). It lives
 // and dies with the registration that declared it.
+//
+// Every method takes its key in the form extmsg gives a conversation
+// reference: the provider lowercased and trimmed, the account trimmed (see
+// canonicalAdapterKey). Keys that differ only in provider case or
+// surrounding space name one registration, so the adapter registered for
+// slack/T1 serves a conversation whose provider is "Slack".
 type AdapterRegistry struct {
 	mu       sync.RWMutex
 	adapters map[AdapterKey]adapterEntry
@@ -30,6 +36,14 @@ type AdapterRegistry struct {
 type adapterEntry struct {
 	adapter          TransportAdapter
 	commandNamespace string
+}
+
+// canonicalAdapterKey returns key with its provider and account canonicalized
+// as normalizeConversationRef canonicalizes a conversation's, so a
+// registration and the conversations it serves share one key.
+func canonicalAdapterKey(key AdapterKey) AdapterKey {
+	ref := normalizeConversationRef(ConversationRef{Provider: key.Provider, AccountID: key.AccountID})
+	return AdapterKey{Provider: ref.Provider, AccountID: ref.AccountID}
 }
 
 // NewAdapterRegistry creates an empty adapter registry.
@@ -52,6 +66,7 @@ func (r *AdapterRegistry) Register(key AdapterKey, adapter TransportAdapter) {
 // notices tell agents to reply. An empty commandNamespace declares none. The
 // registry stores the value as given; the API edge validates it.
 func (r *AdapterRegistry) RegisterWithCommandNamespace(key AdapterKey, adapter TransportAdapter, commandNamespace string) {
+	key = canonicalAdapterKey(key)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.adapters[key] = adapterEntry{adapter: adapter, commandNamespace: commandNamespace}
@@ -60,6 +75,7 @@ func (r *AdapterRegistry) RegisterWithCommandNamespace(key AdapterKey, adapter T
 // CommandNamespace returns the gc command namespace the registration for
 // key declared, or "" when the key is not registered or declared none.
 func (r *AdapterRegistry) CommandNamespace(key AdapterKey) string {
+	key = canonicalAdapterKey(key)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.adapters[key].commandNamespace
@@ -67,6 +83,7 @@ func (r *AdapterRegistry) CommandNamespace(key AdapterKey) string {
 
 // Unregister removes an adapter by key.
 func (r *AdapterRegistry) Unregister(key AdapterKey) {
+	key = canonicalAdapterKey(key)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.adapters, key)
@@ -74,6 +91,7 @@ func (r *AdapterRegistry) Unregister(key AdapterKey) {
 
 // Lookup returns the adapter for the given key, or nil if not registered.
 func (r *AdapterRegistry) Lookup(key AdapterKey) TransportAdapter {
+	key = canonicalAdapterKey(key)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.adapters[key].adapter
@@ -85,7 +103,7 @@ func (r *AdapterRegistry) LookupByConversation(ref ConversationRef) TransportAda
 	return r.Lookup(AdapterKey{Provider: ref.Provider, AccountID: ref.AccountID})
 }
 
-// List returns all registered adapter keys.
+// List returns all registered adapter keys, in canonical form.
 func (r *AdapterRegistry) List() []AdapterKey {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

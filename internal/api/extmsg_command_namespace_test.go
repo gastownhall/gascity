@@ -98,10 +98,17 @@ func mustRegisterReplyNSAdapter(t *testing.T, fs *fakeState, srv *Server, body m
 // slack/T1/C123 and waits for the member fan-out to finish.
 func postReplyNSInbound(t *testing.T, fs *fakeState, srv *Server, providerMessageID, text string) {
 	t.Helper()
+	postReplyNSInboundFor(t, fs, srv, replyNSConversation(), providerMessageID, text)
+}
+
+// postReplyNSInboundFor posts a pre-normalized inbound message for conv and
+// waits for the member fan-out to finish.
+func postReplyNSInboundFor(t *testing.T, fs *fakeState, srv *Server, conv extmsg.ConversationRef, providerMessageID, text string) {
+	t.Helper()
 	rec := postExtMsg(t, fs, srv, "/extmsg/inbound", map[string]any{
 		"message": map[string]any{
 			"provider_message_id": providerMessageID,
-			"conversation":        conversationBody(replyNSConversation()),
+			"conversation":        conversationBody(conv),
 			"actor":               map[string]any{"id": "U1", "display_name": "Alice", "is_bot": false},
 			"text":                text,
 			"received_at":         time.Now().UTC().Format(time.RFC3339),
@@ -157,25 +164,48 @@ func TestExtMsgInboundNotifyUsesRegisteredCommandNamespace(t *testing.T) {
 	}
 }
 
+// The namespace lookup keys the conversation the way extmsg keys it, so an
+// inbound message whose provider differs from the registration only in case,
+// or whose account carries surrounding space, still names the declared
+// command.
+func TestExtMsgInboundNotifyUsesCommandNamespaceForNonCanonicalConversation(t *testing.T) {
+	cases := []struct {
+		name     string
+		provider string
+		account  string
+	}{
+		{"mixed-case provider", "Slack", replyNSAccount},
+		{"padded account", replyNSProvider, " " + replyNSAccount},
+		{"mixed-case provider and padded account", "Slack", " " + replyNSAccount},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, srv, _, member := newReplyNSFixture(t)
+			mustRegisterReplyNSAdapter(t, fs, srv, replyNSAdapterBody(replyNSProvider, replyNSAccount, strPtr(replyNSDeclared)))
+			conv := replyNSConversation()
+			conv.Provider, conv.AccountID = tc.provider, tc.account
+
+			postReplyNSInboundFor(t, fs, srv, conv, "msg-noncanonical-1", "non-canonical hello")
+
+			notice := singleNudgeFor(t, fs, member.SessionName, "non-canonical hello")
+			if want := replyNSCommand(replyNSDeclared); !strings.Contains(notice, want) {
+				t.Fatalf("notice missing %q:\n%s", want, notice)
+			}
+		})
+	}
+}
+
 func TestExtMsgOutboundPeerNotifyUsesRegisteredCommandNamespace(t *testing.T) {
 	fs, srv, services, peer := newReplyNSFixture(t)
-	callback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req extmsg.PublishRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"message_id":   "slack-msg-1",
-			"conversation": req.Conversation,
-			"delivered":    true,
-		})
-	}))
-	t.Cleanup(callback.Close)
-	body := replyNSAdapterBody(replyNSProvider, replyNSAccount, strPtr(replyNSDeclared))
-	body["callback_url"] = callback.URL
-	mustRegisterReplyNSAdapter(t, fs, srv, body)
+	mustRegisterReplyNSAdapter(t, fs, srv, replyNSAdapterBody(replyNSProvider, replyNSAccount, strPtr(replyNSDeclared)))
+	key := extmsg.AdapterKey{Provider: replyNSProvider, AccountID: replyNSAccount}
+	if got := fs.adapterReg.CommandNamespace(key); got != replyNSDeclared {
+		t.Fatalf("CommandNamespace after HTTP registration = %q, want %q", got, replyNSDeclared)
+	}
+	// Publish through the in-process fake instead of the registered callback
+	// URL, keeping the namespace the HTTP registration declared.
+	transport := &testExtMsgAdapter{}
+	fs.adapterReg.RegisterWithCommandNamespace(key, transport, fs.adapterReg.CommandNamespace(key))
 
 	publisher := createTestSession(t, fs.cityBeadStore, fs.sp, "Publisher")
 	if _, err := services.Bindings.Bind(context.Background(), extmsg.Caller{Kind: extmsg.CallerController, ID: "test"}, extmsg.BindInput{
@@ -196,6 +226,9 @@ func TestExtMsgOutboundPeerNotifyUsesRegisteredCommandNamespace(t *testing.T) {
 		t.Fatalf("outbound: status = %d, want 200; body = %s", rec.Code, rec.Body.String())
 	}
 	srv.waitForBackground()
+	if len(transport.publishCalls) != 1 {
+		t.Fatalf("publish calls = %d, want 1", len(transport.publishCalls))
+	}
 
 	notice := singleNudgeFor(t, fs, peer.SessionName, "status from publisher")
 	if want := replyNSCommand(replyNSDeclared); !strings.Contains(notice, want) {

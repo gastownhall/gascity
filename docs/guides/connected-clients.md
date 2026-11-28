@@ -45,8 +45,10 @@ for your client and a stable ID per conversation:
 When a turn arrives, the agent is told to answer by running
 `gc <namespace> reply-current --conversation-id <id> --body-file <path>`. That
 command comes from a pack, so add a small one to the city and import it. The
-import binding is the `<namespace>`, and your adapter declares it as
-`command_namespace` when it registers in step 3:
+import binding is the `<namespace>`. Import the pack under your provider name
+and agents find the command with no further setup; under any other binding,
+your adapter declares that binding as `command_namespace` when it registers in
+step 3:
 
 ```
 packs/voice/
@@ -117,10 +119,9 @@ printf '%s' "$resp" | jq -e '.Receipt.Delivered' >/dev/null || {
 ```
 
 Make it executable (`chmod +x`) and import the pack in the city's `pack.toml`.
-The import binding name — `voice` here — is the command namespace. Declare it
-as `command_namespace` when you register the adapter. If you omit the field,
-gc tells agents to run `gc <provider> reply-current`, which works only when
-the binding equals your provider name:
+The import binding name — `voice` here — is the command namespace. It equals
+the provider name, so the adapter needs no `command_namespace` (step 3), and
+gc tells agents to run `gc voice reply-current`:
 
 ```toml
 [imports.voice]
@@ -187,21 +188,30 @@ X-GC-Request: 1
   "provider": "voice",
   "account_id": "voice-frontend",
   "name": "voice front end",
-  "callback_url": "http://127.0.0.1:9180",
-  "command_namespace": "voice"
+  "callback_url": "http://127.0.0.1:9180"
 }
 ```
 
 `callback_url` is the base URL; omit the trailing slash, because gc appends
 `/publish`.
 
-`command_namespace` is the import binding of the pack that ships your
-`reply-current` command (step 1). Agents notified about this adapter's
-conversations are told to run `gc <command_namespace> reply-current`. It must
-start with a letter or digit, contain only letters, digits, `.`, `_`, and `-`,
-and be at most 64 characters; any other value is refused with `422` and
-nothing is registered. `GET /v0/city/my-city/extmsg/adapters` shows the
-namespace each adapter declared.
+Add `command_namespace` only when the city imports the pack that ships your
+`reply-current` command (step 1) under a binding other than your provider
+name, such as `"command_namespace": "voice-desk"` for `[imports.voice-desk]`.
+Agents notified about this adapter's conversations are then told to run
+`gc <command_namespace> reply-current` instead of
+`gc <provider> reply-current`. It must start with a letter or digit, contain
+only letters, digits, `.`, `_`, and `-`, and be at most 64 characters; any
+other value is refused with `422` and nothing is registered.
+`GET /v0/city/my-city/extmsg/adapters` shows the namespace each adapter
+declared.
+
+Gas City 1.6 and later accept `command_namespace`. An older gc refuses a
+registration that carries it with `422` (`unexpected property` at
+`body.command_namespace`) and registers nothing. A client that must also work
+with an older gc retries the registration without the field; that gc tells
+agents to run `gc <provider> reply-current`, so import the pack there under
+the provider name.
 
 The response is `201 Created`; registering the same `(provider, account_id)`
 again replaces the earlier entry. Registrations live only in the running
@@ -309,8 +319,7 @@ import (
 const (
 	apiBase     = "http://127.0.0.1:8372" // gc supervisor API
 	cityName    = "my-city"
-	provider    = "voice"
-	namespace   = "voice" // the city's import binding for the pack with reply-current
+	provider    = "voice" // also the pack's import binding, so no command_namespace
 	accountID   = "voice-frontend"
 	scopeID     = "voice"
 	listenAddr  = "127.0.0.1:9180"
@@ -446,11 +455,10 @@ func retryable(err error) bool {
 
 func register() error {
 	return post(cityAPI+"/adapters", map[string]any{
-		"provider":          provider,
-		"account_id":        accountID,
-		"name":              "voice front end",
-		"callback_url":      callbackURL,
-		"command_namespace": namespace,
+		"provider":     provider,
+		"account_id":   accountID,
+		"name":         "voice front end",
+		"callback_url": callbackURL,
 	}, nil)
 }
 
