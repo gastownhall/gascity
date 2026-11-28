@@ -799,6 +799,75 @@ func TestBuildAssignedSkillsPromptFragmentOpencodeNames(t *testing.T) {
 	}
 }
 
+// TestBuildAssignedSkillsPromptFragmentOpencodeCollisions pins that when
+// visible skills (after agent-local shadowing by catalog name) share a
+// declared name, every entry stays listed with its own file and origin, and
+// one note, sorted by name, points the agent at the files without naming a
+// registration winner.
+func TestBuildAssignedSkillsPromptFragmentOpencodeCollisions(t *testing.T) {
+	t.Parallel()
+	city := &materialize.CityCatalog{
+		Entries: []materialize.SkillEntry{
+			{Name: "core.review", Source: "/p/review", Origin: "core", FrontmatterName: "review"},
+			{Name: "core.task-helper", Source: "/p/task-helper", Origin: "core", Description: "Core helper", FrontmatterName: "task-helper"},
+			{Name: "extra.task-helper", Source: "/e/task-helper", Origin: "extra", Description: "Extra helper", FrontmatterName: "task-helper"},
+			// Shadowed by the agent-local plan below, so plan is no collision.
+			{Name: "plan", Source: "/c/plan", Origin: "city", FrontmatterName: "plan"},
+			{Name: "solo", Source: "/c/solo", Origin: "city", FrontmatterName: "solo"},
+		},
+	}
+	agentCat := materialize.AgentCatalog{
+		Entries: []materialize.SkillEntry{
+			{Name: "plan", Source: "/a/plan", Origin: "agent", FrontmatterName: "plan"},
+			// Same declared name as core.review, under its own directory.
+			{Name: "review", Source: "/a/review", Origin: "agent", FrontmatterName: "review"},
+		},
+	}
+	got := buildAssignedSkillsPromptFragment(&config.Agent{Name: "coder", Scope: "city"}, city, agentCat, "opencode")
+	for _, want := range []string{
+		"### Assigned to you\n\n" +
+			"- `plan`\n" +
+			"- `review` (file `.opencode/skills/review/SKILL.md`)\n\n",
+		"### Shared in this scope\n\n" +
+			"- `review` (directory ID `core.review`; file `.opencode/skills/core.review/SKILL.md`) *(core)*\n" +
+			"- `task-helper` (directory ID `core.task-helper`; file `.opencode/skills/core.task-helper/SKILL.md`) — Core helper *(core)*\n" +
+			"- `task-helper` (directory ID `extra.task-helper`; file `.opencode/skills/extra.task-helper/SKILL.md`) — Extra helper *(extra)*\n" +
+			"- `solo` *(city)*\n\n",
+		"Declared-name collisions: more than one skill here declares the same name, and the `skill` tool may register only one of them under it. Choose by file rather than by name: " +
+			"`review` is declared by `.opencode/skills/core.review/SKILL.md` and `.opencode/skills/review/SKILL.md`; " +
+			"`task-helper` is declared by `.opencode/skills/core.task-helper/SKILL.md` and `.opencode/skills/extra.task-helper/SKILL.md`.\n\n" +
+			"These are discovery-time hints",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("fragment missing %q:\n%s", want, got)
+		}
+	}
+	if n := strings.Count(got, "Declared-name collisions"); n != 1 {
+		t.Errorf("collision notes = %d, want 1:\n%s", n, got)
+	}
+	if strings.Contains(got, "`plan` is declared by") || strings.Contains(got, "/c/plan") {
+		t.Errorf("shadowed plan reported as a collision:\n%s", got)
+	}
+
+	// Three skills sharing one name are all listed in the one note.
+	three := buildAssignedSkillsPromptFragment(&config.Agent{Name: "coder", Scope: "city"},
+		&materialize.CityCatalog{Entries: []materialize.SkillEntry{
+			{Name: "a.x", Source: "/a", Origin: "a", FrontmatterName: "x"},
+			{Name: "b.x", Source: "/b", Origin: "b", FrontmatterName: "x"},
+			{Name: "c.x", Source: "/c", Origin: "c", FrontmatterName: "x"},
+		}}, materialize.AgentCatalog{}, "opencode")
+	if want := "`x` is declared by `.opencode/skills/a.x/SKILL.md`, `.opencode/skills/b.x/SKILL.md` and `.opencode/skills/c.x/SKILL.md`.\n"; !strings.Contains(three, want) {
+		t.Errorf("three-way collision missing %q:\n%s", want, three)
+	}
+
+	// Unique declared names produce no note.
+	unique := buildAssignedSkillsPromptFragment(&config.Agent{Name: "coder", Scope: "city"},
+		&materialize.CityCatalog{Entries: city.Entries[3:]}, materialize.AgentCatalog{}, "opencode")
+	if strings.Contains(unique, "collision") {
+		t.Errorf("unique names produced a collision note:\n%s", unique)
+	}
+}
+
 func TestAppendMaterializeSkillsPreStart(t *testing.T) {
 	t.Parallel()
 	existing := []string{"mkdir -p .cache", "./setup.sh"}
