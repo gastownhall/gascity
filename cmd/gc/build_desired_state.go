@@ -3802,7 +3802,7 @@ func resolveDiscoveredSessionTemplate(bp *agentBuildParams, cfg *config.City, cf
 		resolveAgent         *config.Agent
 		sessionQualifiedName string
 	)
-	if isManualSessionInfoForAgent(info, cfgAgent) {
+	if keepsOwnSessionIdentity(info, cfgAgent) {
 		sessionQualifiedName = sessionBeadQualifiedNameInfo(bp.cityPath, cfgAgent, bp.rigs, info)
 		resolveAgent = sessionBeadConfigAgent(cfgAgent, sessionQualifiedName)
 	} else {
@@ -3824,18 +3824,20 @@ func resolveDiscoveredSessionTemplate(bp *agentBuildParams, cfg *config.City, cf
 		return TemplateParams{}, err
 	}
 	tp.ManualSession = isManualSessionInfoForAgent(info, cfgAgent)
-	if tp.ManualSession {
-		if manualAlias := strings.TrimSpace(info.Alias); manualAlias != "" {
+	if keepsOwnSessionIdentity(info, cfgAgent) {
+		if ownAlias := strings.TrimSpace(info.Alias); ownAlias != "" {
 			// Explicit aliases from `gc session new --alias ...` are
-			// user-chosen command targets and must survive controller sync.
-			tp.Alias = manualAlias
+			// user-chosen command targets and must survive controller sync;
+			// a work-scoped row's adhoc alias is its identity the same way.
+			tp.Alias = ownAlias
 		}
 	}
 	if isEphemeralSessionInfoForAgent(info, cfgAgent) {
-		if !tp.ManualSession || strings.TrimSpace(info.Alias) == "" {
+		ownIdentity := keepsOwnSessionIdentity(info, cfgAgent)
+		if !ownIdentity || strings.TrimSpace(info.Alias) == "" {
 			tp.Alias = ""
 		}
-		if tp.ManualSession && sessionQualifiedName != "" {
+		if ownIdentity && sessionQualifiedName != "" {
 			tp.InstanceName = sessionQualifiedName
 		} else {
 			tp.InstanceName = info.SessionNameMetadata

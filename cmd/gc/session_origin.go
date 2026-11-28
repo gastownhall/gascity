@@ -185,6 +185,16 @@ func isManualSessionInfoForAgent(info sessionpkg.Info, cfgAgent *config.Agent) b
 	return isManualSessionInfo(info) || isLegacyManualSessionInfoForAgent(info, cfgAgent)
 }
 
+// keepsOwnSessionIdentity reports whether a discovered session row must
+// resolve under its own persisted identity instead of the template's
+// canonical base: a manual conversation, or a work-scoped row — an API
+// create of a multi-session template (#6794). Unlike the manual predicate
+// it confers only the identity resolution, never the manual-session keep
+// or a manual origin.
+func keepsOwnSessionIdentity(info sessionpkg.Info, cfgAgent *config.Agent) bool {
+	return isManualSessionInfoForAgent(info, cfgAgent) || info.WorkScoped
+}
+
 func templateParamsSessionOrigin(tp TemplateParams) string {
 	switch {
 	case strings.TrimSpace(tp.ConfiguredNamedIdentity) != "":
