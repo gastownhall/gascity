@@ -48,11 +48,15 @@ const (
 	// state file, so the first-run trust dialog (whose default answer exits the
 	// session) never appears for the pod work directory. It runs inside the
 	// launcher, so it sees the provider's own user, HOME, CLAUDE_CONFIG_DIR and
-	// working directory, and it also covers a respawn. Only the entry for the
-	// current directory is set; the rest of the file keeps its content and mode.
+	// working directory, and it also covers a respawn. Claude keeps its state
+	// in $CLAUDE_CONFIG_DIR/.claude.json, or in $HOME/.claude.json (beside the
+	// .claude directory, not inside it) when that variable is unset, as it is
+	// under su -, which clears the container environment. Only the entry for
+	// the current directory is set; the rest of the file keeps its content and
+	// mode.
 	// The text holds no single quote, so it can sit inside a single-quoted
 	// printf argument. A failure warns and still launches the provider.
-	claudeTrustPrep = `d="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; s="$d/.claude.json"; ` +
+	claudeTrustPrep = `d="${CLAUDE_CONFIG_DIR:-$HOME}"; s="$d/.claude.json"; ` +
 		`mkdir -p "$d" && { [ -s "$s" ] || (umask 077; echo "{}" > "$s"); } && t=$(mktemp "$d/.claude.json.XXXXXX") && ` +
 		`jq --arg p "$PWD" ".projects[\$p].hasTrustDialogAccepted = true" "$s" > "$t" && ` +
 		`{ chmod --reference="$s" "$t"; mv -f "$t" "$s"; } || { rm -f "$t"; echo "gc: could not pre-trust $PWD in $s" >&2; }`
