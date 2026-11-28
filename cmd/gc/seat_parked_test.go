@@ -357,6 +357,11 @@ func TestParkSeatsContinuesThroughTheWake(t *testing.T) {
 		b.DeferUntil = &later
 		return b
 	}
+	gated := func(b beads.Bead, blocked bool) beads.Bead {
+		b.Status, b.IsBlocked = "in_progress", &blocked
+		return b
+	}
+	startedW1 := func(i *session.Info) { i.ExecutionClaimStarted = "tok-7|w1" }
 	for _, tc := range []struct {
 		name          string
 		row           session.Info
@@ -365,6 +370,8 @@ func TestParkSeatsContinuesThroughTheWake(t *testing.T) {
 		wantParked    bool
 		wantContinues bool
 	}{
+		{name: "a started claim its gate blocks parks and continues", row: parkedRow("s1", startedW1), work: []beads.Bead{gated(pin("w1", "s1"), true)}, ready: []bool{true}, wantParked: true, wantContinues: true},
+		{name: "a started claim whose gate closed wakes the seat, which continues", row: parkedRow("s1", startedW1), work: []beads.Bead{gated(pin("w1", "s1"), false)}, ready: []bool{true}, wantContinues: true},
 		{name: "a blocked pin parks and continues", row: parkedRow("s1"), work: []beads.Bead{pin("w1", "s1")}, ready: []bool{false}, wantParked: true, wantContinues: true},
 		{name: "a ready pin wakes the seat, which continues", row: parkedRow("s1"), work: []beads.Bead{pin("w1", "s1")}, ready: []bool{true}, wantContinues: true},
 		{name: "a ready pin beside a blocked one continues", row: parkedRow("s1"), work: []beads.Bead{pin("w1", "s1"), pin("w2", "s1")}, ready: []bool{true, false}, wantContinues: true},
