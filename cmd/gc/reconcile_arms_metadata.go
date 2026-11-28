@@ -129,7 +129,9 @@ func desiredRowIdentity(cfg *config.City, tp TemplateParams, info session.Info, 
 		id.Meta["template"] = qualified
 	}
 	set(id.Meta, "session_origin", origin, info.SessionOrigin)
-	if managedPool && !info.PoolManaged {
+	// A work-scoped row keeps its own adhoc identity: it is pool capacity
+	// in origin only, never a controller-managed pool slot (#6794).
+	if managedPool && !info.PoolManaged && !info.WorkScoped {
 		id.Meta[poolManagedMetadataKey] = boolMetadata(true)
 	}
 	if named {

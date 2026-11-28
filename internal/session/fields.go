@@ -477,6 +477,10 @@ var registry = slices.Concat([]Field{
 	same(ClassLaunchConfig, false, sites(opCreate), "session_name_explicit"),
 	same(ClassLaunchConfig, false, sites(legacyCreate, opCreate), "command"),
 	same(ClassAssignmentIdentity, false, sites(legacyCreate), "session_origin", "dependency_only"),
+	// The work_scoped marker (issue #6794): stamped once at API agent-session
+	// create of a multi-session template, read by cmd/gc's manual predicates and
+	// pool classification, never rewritten or cleared.
+	[]Field{{Key: WorkScopedMetadataKey, Class: ClassAssignmentIdentity, Writers: sites(op("internal/api/session_create_agent.go", "agentSessionCreateMetadata"))}},
 	same(ClassLaunchConfig, false, sites(legacyCreate), "resume_flag", "resume_style", "resume_command", "session_id_flag", "wake_mode",
 		beadmeta.BoundStepIDMetadataKey),
 	same(ClassLaunchConfig, false, sites(legacy(srcBeads, "stampResolvedProviderSessionMetadata")), "provider", "provider_kind", "builtin_ancestor"),

@@ -82,6 +82,12 @@ evidence from tests, source, an issue, or a commit.
   exception.
 - Do not make ordinary config names or `template:<name>` values act like live
   session targets.
+- The `work_scoped` marker (`WorkScopedMetadataKey`,
+  `WorkScopedCreateMetadata`) is create-time only. The API's
+  agent-session create of a multi-session template stamps it (issue
+  #6794); no reconciler path may write, rewrite or clear it. cmd/gc's
+  manual-session predicates and pool backfills read it to leave such a
+  row on its own adhoc identity (SESSION-RECON-015).
 
 ## Startup Fencing Pitfalls
 

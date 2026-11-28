@@ -9119,3 +9119,69 @@ func TestHandleSessionListActiveBeadSkipsSuspendedRig(t *testing.T) {
 		t.Fatalf("session %s not listed in %+v", info.ID, resp.Items)
 	}
 }
+
+// TestAgentSessionCreateStampsWorkScopedMarker pins the #6794 create-time
+// marker: an agent-session create of a multi-session template stamps
+// work_scoped=true alongside the ephemeral origin, so the row stays
+// non-manual when the controller reconciles it; a single-session template's
+// create stays unmarked (it resolves to the template's own seat).
+func TestAgentSessionCreateStampsWorkScopedMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		maxSession *int
+		wantScoped bool
+	}{
+		{name: "multi-session template stamped", maxSession: intPtr(3), wantScoped: true},
+		{name: "single-session template unmarked", maxSession: intPtr(1), wantScoped: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			supportsACP := true
+			fs := newSessionFakeState(t)
+			fs.cfg.Agents[0].Provider = "opencode"
+			fs.cfg.Agents[0].Session = "acp"
+			fs.cfg.Agents[0].MaxActiveSessions = tc.maxSession
+			fs.cfg.Providers["opencode"] = config.ProviderSpec{
+				DisplayName: "OpenCode",
+				Command:     "/bin/echo",
+				PathCheck:   "true",
+				SupportsACP: &supportsACP,
+				ACPCommand:  "/bin/echo",
+				ACPArgs:     []string{"acp"},
+			}
+			state := &stateWithSessionProvider{
+				fakeState: fs,
+				provider:  &transportCapableProvider{Fake: runtime.NewFake()},
+			}
+			srv := New(state)
+
+			out, err := srv.humaHandleSessionCreate(context.Background(), &SessionCreateInput{
+				Body: sessionCreateBody{Kind: "agent", Name: "myrig/worker"},
+			})
+			if err != nil {
+				t.Fatalf("humaHandleSessionCreate: %v", err)
+			}
+			success, failure := waitForSessionCreateResult(t, state.eventProv, out.Body.RequestID)
+			if success == nil {
+				t.Fatalf("session create failed: %s: %s", failure.ErrorCode, failure.ErrorMessage)
+			}
+			bead, err := state.cityBeadStore.Get(success.Session.ID)
+			if err != nil {
+				t.Fatalf("Get(%s): %v", success.Session.ID, err)
+			}
+			if got := bead.Metadata["session_origin"]; got != "ephemeral" {
+				t.Fatalf("session_origin = %q, want ephemeral", got)
+			}
+			if got, want := bead.Metadata["work_scoped"], boolStr(tc.wantScoped); got != want {
+				t.Fatalf("work_scoped = %q, want %q (metadata %v)", got, want, bead.Metadata)
+			}
+		})
+	}
+}
+
+// boolStr renders b as the persisted marker spelling.
+func boolStr(b bool) string {
+	if b {
+		return "true"
+	}
+	return ""
+}

@@ -64,6 +64,7 @@ func infoFromPersistedBeadFrozen(b beads.Bead) Info {
 		PoolSlot:                b.Metadata["pool_slot"],
 		PoolManaged:             strings.TrimSpace(b.Metadata["pool_managed"]) == "true",
 		SessionOrigin:           b.Metadata["session_origin"],
+		WorkScoped:              strings.TrimSpace(b.Metadata[WorkScopedMetadataKey]) == "true",
 		DependencyOnly:          strings.TrimSpace(b.Metadata["dependency_only"]) == "true",
 		DependencyOnlyMetadata:  b.Metadata["dependency_only"],
 		ManualSession:           strings.TrimSpace(b.Metadata["manual_session"]) == "true",
@@ -319,7 +320,7 @@ func TestInfoCodecFieldsDisjoint(t *testing.T) {
 	sentinelFor := func(key string) string {
 		switch key {
 		case NamedSessionMetadataKey, "pool_managed", "dependency_only",
-			"manual_session", "session_drainable", "pending_create_claim":
+			"manual_session", "session_drainable", "pending_create_claim", WorkScopedMetadataKey:
 			return "true"
 		case MetadataLastNudgeDeliveredAt:
 			return "2025-06-01T00:00:00Z"

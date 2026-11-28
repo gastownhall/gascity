@@ -2316,7 +2316,9 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 		if b.Metadata["session_origin"] != origin {
 			queueMeta("session_origin", origin)
 		}
-		if isManagedPool && b.Metadata[poolManagedMetadataKey] != boolMetadata(true) {
+		// A work-scoped row keeps its own adhoc identity: never backfill the
+		// pool-managed marker onto it (#6794).
+		if isManagedPool && !isWorkScopedSessionBead(b) && b.Metadata[poolManagedMetadataKey] != boolMetadata(true) {
 			queueMeta(poolManagedMetadataKey, boolMetadata(true))
 		}
 		if isConfiguredNamed {

@@ -40,11 +40,19 @@ func (s *Server) agentTemplateLaunchCommand(agentCfg config.Agent, resolved *con
 	return launch.Command, nil
 }
 
-func agentSessionCreateMetadata(metadata map[string]string, identity string) map[string]string {
+// agentSessionCreateMetadata stamps the create-time identity of an API
+// agent-session create. A multi-session template's create is work capacity,
+// not an operator conversation, so it carries the work_scoped marker and the
+// controller's manual predicates leave it alone (#6794); a single-session
+// template's create stays plain ephemeral, indistinguishable from before.
+func agentSessionCreateMetadata(metadata map[string]string, agentCfg config.Agent, identity string) map[string]string {
 	if metadata == nil {
 		metadata = make(map[string]string)
 	}
 	metadata["agent_name"] = identity
+	if agentCfg.SupportsMultipleSessions() {
+		return session.WorkScopedCreateMetadata(metadata)
+	}
 	metadata["session_origin"] = "ephemeral"
 	return metadata
 }
