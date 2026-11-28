@@ -144,6 +144,16 @@ func (s *Server) extmsgNotifyMembers(
 	}
 	caller := extmsg.Caller{Kind: extmsg.CallerController, ID: "extmsg-notify"}
 	explicitTargetSessionID := extmsgNotifyExplicitTargetSessionID(ctx, svc, conv, explicitTarget)
+	// Resolve the reply instruction's command namespace once for the whole
+	// fan-out: the adapter registered for this conversation's key may have
+	// declared the gc command namespace its pack's reply-current ships under.
+	// An unknown key (including the window after a controller restart, before
+	// the adapter re-registers) or a nil registry leaves it undeclared, and
+	// formatExtmsgNotifyReminder falls back to the lowercased provider.
+	commandNamespace := ""
+	if reg := s.state.AdapterRegistry(); reg != nil {
+		commandNamespace = reg.CommandNamespace(extmsg.AdapterKey{Provider: conv.Provider, AccountID: conv.AccountID})
+	}
 	members, err := svc.Transcript.ListMemberships(ctx, caller, conv)
 	if err != nil {
 		log.Printf("extmsg: ListMemberships failed for %s/%s: %v", conv.Provider, conv.ConversationID, err)
@@ -174,6 +184,7 @@ func (s *Server) extmsgNotifyMembers(
 			Handle:                  handle,
 			ExplicitTarget:          explicitTarget,
 			ExplicitTargetSessionID: explicitTargetSessionID,
+			CommandNamespace:        commandNamespace,
 		})
 		if err := s.sendBackgroundMessageToSession(ctx, store, resolvedID, nudge); err != nil {
 			log.Printf("extmsg: notify %s failed: %v", sessionSelector, err)
@@ -277,6 +288,12 @@ type extmsgNotifyReminder struct {
 	Handle                  string
 	ExplicitTarget          string
 	ExplicitTargetSessionID string
+	// CommandNamespace is the gc command namespace the conversation's
+	// adapter declared at registration (the city's import binding for the
+	// pack that ships reply-current). Empty means undeclared; the reply
+	// instruction then names the lowercased provider, which is correct only
+	// when the binding equals the provider. See gastownhall/gascity#5166.
+	CommandNamespace string
 }
 
 // formatExtmsgNotifyReminder builds the inbound-message reminder body.
@@ -290,9 +307,17 @@ type extmsgNotifyReminder struct {
 // When ExplicitTarget is non-empty and does not target the receiving session,
 // a discriminator line is appended so peer sessions can self-silence on
 // messages addressed to a different agent. See gastownhall/gascity#2484.
+//
+// The reply instruction names r.CommandNamespace verbatim when the adapter
+// declared one; undeclared falls back to the lowercased provider. See
+// gastownhall/gascity#5166.
 func formatExtmsgNotifyReminder(r extmsgNotifyReminder) string {
 	providerCLI := strings.ToLower(r.Provider)
 	providerDisplay := titleCaseProvider(providerCLI)
+	namespace := r.CommandNamespace
+	if namespace == "" {
+		namespace = providerCLI
+	}
 	safeActor := extmsg.SanitizeForSystemReminder(r.ActorDisplay)
 	safeText := extmsg.SanitizeForSystemReminder(r.Text)
 
@@ -316,7 +341,7 @@ func formatExtmsgNotifyReminder(r extmsgNotifyReminder) string {
 			"Prefix your reply with your agent handle in bold (e.g., **%s:** your message).\n"+
 			"</system-reminder>",
 		providerDisplay,
-		providerCLI, r.ConversationID,
+		namespace, r.ConversationID,
 		r.Handle,
 	)
 	return b.String()

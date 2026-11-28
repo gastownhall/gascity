@@ -190,11 +190,12 @@ type ExtMsgAdapterRegisterInput struct {
 	CityScope
 	IdempotencyKey string `header:"Idempotency-Key" required:"false" doc:"Idempotency key for safe retries."`
 	Body           struct {
-		Provider     string                     `json:"provider" minLength:"1" doc:"Provider name."`
-		AccountID    string                     `json:"account_id" minLength:"1" doc:"Account ID."`
-		Name         string                     `json:"name,omitempty" doc:"Adapter display name."`
-		CallbackURL  string                     `json:"callback_url,omitempty" doc:"Callback URL for outbound messages."`
-		Capabilities extmsg.AdapterCapabilities `json:"capabilities,omitempty" doc:"Adapter capabilities."`
+		Provider         string                     `json:"provider" minLength:"1" doc:"Provider name."`
+		AccountID        string                     `json:"account_id" minLength:"1" doc:"Account ID."`
+		Name             string                     `json:"name,omitempty" doc:"Adapter display name."`
+		CallbackURL      string                     `json:"callback_url,omitempty" doc:"Callback URL for outbound messages."`
+		Capabilities     extmsg.AdapterCapabilities `json:"capabilities,omitempty" doc:"Adapter capabilities."`
+		CommandNamespace string                     `json:"command_namespace,omitempty" maxLength:"64" pattern:"^[A-Za-z0-9][A-Za-z0-9._-]*$" doc:"gc command namespace: the city's import binding for the pack that ships reply-current. Member notices for this adapter's conversations tell agents to run gc <command_namespace> reply-current. Omit to use the lowercased provider."`
 	}
 }
 
