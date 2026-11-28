@@ -508,3 +508,46 @@ func TestReleaseOrphanedPoolAssignments_KeepsAndStampsAContinuationPinnedClaim(t
 		})
 	}
 }
+
+// A stamped pinned claim an operator reassigns to a live seat keeps that
+// assignment and its pin: the dead-assignee sweep leaves it to its new
+// holder, and the detector clears the obsolete stamp without alerting (AC-7).
+func TestStrandedSeatBoundClaimReassignedByHandClearsItsStamp(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	c := newPinCity(t, "in_progress", nil)
+	if err := c.store.Close(c.seat.ID); err != nil {
+		t.Fatal(err)
+	}
+	sweep := func(open []beads.Bead) []releasedPoolAssignment {
+		return releaseOrphanedPoolAssignmentsFromBeads(c.store, c.cfg, "", open, []beads.Bead{c.get(t, c.pin.ID)}, []beads.Store{c.store}, nil, nil)
+	}
+	if released := sweep(nil); len(released) != 0 {
+		t.Fatalf("released = %v, want the pin kept", released)
+	}
+	if got := c.get(t, c.pin.ID); got.Metadata[beadmeta.StrandedSessionMetadataKey] != c.seat.ID {
+		t.Fatalf("stranded_session = %q, want the sweep's stamp for %s", got.Metadata[beadmeta.StrandedSessionMetadataKey], c.seat.ID)
+	}
+	live, err := c.store.Create(beads.Bead{Title: "live seat", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: map[string]string{"session_name": "repo--worker-2", "template": "repo/worker", "state": "awake"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.store.Update(c.pin.ID, beads.UpdateOpts{Assignee: stringPtr(live.ID)}); err != nil {
+		t.Fatal(err)
+	}
+	openRows := []beads.Bead{c.get(t, live.ID)}
+	if released := sweep(openRows); len(released) != 0 {
+		t.Fatalf("released = %v, want the reassigned pin left to its live seat", released)
+	}
+	alerts := &strandedClaimAlerts{rec: c.rec, scanned: now}
+	detectStrandedClaims(testWorkLegs("", c.cfg, c.store, nil), c.store, sessionInfosFromBeads(openRows), alerts, now.Add(strandedRealertEvery))
+	pin := c.get(t, c.pin.ID)
+	if pin.Status != "in_progress" || pin.Assignee != live.ID || !beadmeta.IsContinuationPinned(pin.Metadata) {
+		t.Fatalf("pin status=%q assignee=%q meta=%v, want kept on the live seat %s with its pin", pin.Status, pin.Assignee, pin.Metadata, live.ID)
+	}
+	if pin.Metadata[beadmeta.StrandedMetadataKey] != "" || pin.Metadata[beadmeta.StrandedSessionMetadataKey] != "" || pin.Metadata[beadmeta.StrandedAssigneeMetadataKey] != "" {
+		t.Fatalf("pin stamp = %q/%q/%q, want cleared", pin.Metadata[beadmeta.StrandedMetadataKey], pin.Metadata[beadmeta.StrandedSessionMetadataKey], pin.Metadata[beadmeta.StrandedAssigneeMetadataKey])
+	}
+	if got := strandedAlerts(t, c.rec); len(got) != 0 {
+		t.Fatalf("session.stranded_claims = %+v, want none for a reassigned claim", got)
+	}
+}
