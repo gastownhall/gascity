@@ -191,6 +191,10 @@ func (l *startedLog) ops(output string, row *startedRow, record hookRecordWorkSt
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee}, nil
 		},
 		StoreRef: func(string) string { return startedStoreRef },
+		// Hermetic park check: no bead is gate-parked unless a test says so
+		// (the fence reads ConfirmBlocked for held claims, and applyDefaults
+		// would otherwise shell out to a real bd).
+		ConfirmBlocked: func(context.Context, string, []string, string, string) (bool, error) { return false, nil },
 		EmitWorkStartedUnrecorded: func(_, _, beadID string, cause error) {
 			l.add("unrecorded:" + beadID)
 			l.unrecorded = append(l.unrecorded, beadID)
@@ -731,6 +735,35 @@ func TestHookDrainAckFenceFindsAHeldClaimBehindOthers(t *testing.T) {
 	}
 }
 
+// TestStartedGateParkedClaimAcksTheNudge (ga-k9lrit): a started claim a plain
+// blocks gate holds open does not hold the hook's drain-ack either. The park
+// check (ConfirmBlocked) sees the gate, the drain is acknowledged, and the
+// fence neither releases nor forgets the claim: it stays started on the seat,
+// to be resumed once the person resolves the gate. Kills the fence answering
+// started_claim_held for a claim that only waits on a person.
+func TestStartedGateParkedClaimAcksTheNudge(t *testing.T) {
+	l := &startedLog{}
+	ops := l.ops(`[]`, nil, nil)
+	ops.ReadWorkStarted = func(string) (string, error) {
+		return startedCell(session.WorkStartedEntry{Store: startedStoreRef, Bead: "p-1"}), nil
+	}
+	ops.ReadWorkMeta = func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, error) {
+		return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee}, nil
+	}
+	ops.ConfirmBlocked = func(context.Context, string, []string, string, string) (bool, error) { return true, nil }
+	stdout := &orderedWriter{l: l}
+	var stderr bytes.Buffer
+	doHookClaim("q", "/rig", startedOpts(startedEnv(startedToken, "7")), ops, stdout, &stderr)
+
+	got := decodeTurnBoundResult(t, stdout.buf.String())
+	if got.Action != "drain" || !got.DrainAcknowledged || !l.acked {
+		t.Fatalf("result %+v, acked %v, stderr %q; want the drain acknowledged past the gate-parked claim", got, l.acked, stderr.String())
+	}
+	if len(l.releases) != 0 || l.index("forget:") >= 0 {
+		t.Fatalf("fence released or forgot the gate-parked claim: log %v", l.log)
+	}
+}
+
 // TestHookClaimRecordsStartedBeforeTheStepStartedEvent (E3): a graph step
 // handed to a turn is recorded in work_started before its
 // execution.step_started is emitted, so a refused hand-over emits none.
@@ -940,7 +973,9 @@ func TestDrainAckPassRefusesBeforeReleasingAnything(t *testing.T) {
 // hook answers started_claim_held and acks nothing, a direct
 // `gc runtime drain-ack` of its own would be refused (releaseDrainAckClaims), and
 // had an ack happened anyway the drain-ack release keeps the claim. It stays
-// in_progress on the seat throughout.
+// in_progress on the seat throughout. Its gate is faked by the query serving
+// nothing — no blocks edge exists, so the park check (AC-2) finds nothing
+// parked, and the refusal is the unparked behavior it pins.
 func TestStartedGateBlockedClaimSurvivesTheNudge(t *testing.T) {
 	work := splittest.NewWorkStore(t, "gc")
 	claim := mustCreateDrainAckBead(t, work, beads.Bead{Title: "gate-blocked step", Type: "task", Metadata: routedToWorker()}, "", "")

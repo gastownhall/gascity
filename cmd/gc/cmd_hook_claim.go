@@ -308,9 +308,10 @@ type hookClaimOps struct {
 	ReadWorkMeta func(context.Context, string, []string, string, string) (beads.Bead, error)
 	// ConfirmBlocked re-derives whether a bead is really blocked, from its live
 	// dependencies rather than bd's denormalized is_blocked projection (which
-	// production reads do not carry). Diagnostics-only: the demand/claim
-	// divergence classifier calls it to settle a row it cannot classify from the
-	// bead alone. Nothing on the claim path reads it.
+	// production reads do not carry). The demand/claim divergence classifier
+	// calls it to settle a row it cannot classify from the bead alone, and the
+	// drain-ack fence calls it to skip a started claim a plain blocks gate
+	// parks (ga-k9lrit). Nothing on the claim path reads it.
 	ConfirmBlocked           func(context.Context, string, []string, string, string) (bool, error)
 	EmitExecutionStepStarted func(beads.Bead, string, []string, string)
 	// PublishRunMap writes best-effort session-to-run correlation without
@@ -2056,10 +2057,12 @@ func writeHookClaimDrainPending(label, sessionID string, opts hookClaimOptions, 
 // not finished is how that work was lost (mc-ilr3b). For each claim this
 // session's work_started cell names, the work bead is read live; one still
 // in_progress under this seat's identity answers action=work,
-// reason=started_claim_held, and the ack is not made. A read that fails, of
-// the row, the cell or a bead, fails SAFE: the drain is answered without the
-// ack. fenced reports that the answer was written here; without --drain-ack,
-// or with no session row, the fence does nothing.
+// reason=started_claim_held, and the ack is not made — unless a plain blocks
+// gate parks it (ga-k9lrit): a claim waiting on a person does not hold the
+// ack. A read that fails, of the row, the cell or a bead, fails SAFE: the
+// drain is answered without the ack. fenced reports that the answer was
+// written here; without --drain-ack, or with no session row, the fence does
+// nothing.
 func fenceHookDrainAck(label, reason string, opts hookClaimOptions, ops hookClaimOps, dir string, stdout, stderr io.Writer) (int, bool) {
 	sessionID := hookClaimSessionID(opts.Env)
 	if !opts.DrainAck || sessionID == "" {
@@ -2069,6 +2072,9 @@ func fenceHookDrainAck(label, reason string, opts hookClaimOptions, ops hookClai
 	held, err := hookHeldStartedClaim(sessionID, opts, ops, dir)
 	switch {
 	case held.ID != "":
+		if err != nil {
+			fmt.Fprintf(stderr, "%s: holding %s: %v\n", label, held.ID, err) //nolint:errcheck
+		}
 		fmt.Fprintf(stderr, "%s: this session holds %s, which it started and has not finished; continue it (drain not acknowledged)\n", label, held.ID) //nolint:errcheck
 		result := hookClaimJSONResult{
 			SchemaVersion: "1",
@@ -2099,13 +2105,16 @@ func fenceHookDrainAck(label, reason string, opts hookClaimOptions, ops hookClai
 
 // hookHeldStartedClaim returns the first claim the session's work_started
 // cell names that is still in_progress under one of this seat's identities
-// and on no dispatch hold, read live through the hook's own bd context. A
-// held bead (hold:mayor, hold:external) is never work for the hook to serve
-// (gas-kg6), so it does not hold the ack either. err reports a read that
-// failed, when no held claim was found. Two reads are answers, not
-// failures: a bead the store no longer has (beads.ErrNotFound) holds
-// nothing, and an entry naming a store this context cannot read, which is
-// neither its work leg nor the class binding its route reads through, is
+// and on no dispatch hold, read live through the hook's own bd context,
+// unless a plain blocks gate parks it (ConfirmBlocked, ga-k9lrit): a claim
+// waiting on a person does not hold the ack. A held bead (hold:mayor,
+// hold:external) is never work for the hook to serve (gas-kg6), so it does
+// not hold the ack either. err reports a read that failed, when no held
+// claim was found, or a park check that failed alongside a held claim (the
+// claim keeps holding the ack; the fence reports the error). Two reads are
+// answers, not failures: a bead the store no longer has (beads.ErrNotFound)
+// holds nothing, and an entry naming a store this context cannot read, which
+// is neither its work leg nor the class binding its route reads through, is
 // skipped when its read fails.
 func hookHeldStartedClaim(sessionID string, opts hookClaimOptions, ops hookClaimOps, dir string) (beads.Bead, error) {
 	raw, err := ops.ReadWorkStarted(sessionID)
@@ -2144,7 +2153,18 @@ func hookHeldStartedClaim(sessionID string, opts hookClaimOptions, ops hookClaim
 		}
 		if strings.EqualFold(strings.TrimSpace(b.Status), "in_progress") && hookClaimHasIdentity(b.Assignee, identities) &&
 			!beadmeta.HasDispatchHold(b.Labels) {
-			return b, nil
+			// A started claim a plain blocks gate parks (ga-k9lrit) waits on
+			// a person: it does not hold the ack. A park check that fails
+			// counts as not parked — the claim keeps holding the ack — and
+			// its error travels with the bead for the fence to report.
+			parked, parkErr := ops.ConfirmBlocked(ctx, dir, opts.Env, b.ID, opts.Assignee)
+			if parkErr == nil && parked {
+				continue
+			}
+			if parkErr != nil {
+				readErr = errors.Join(readErr, fmt.Errorf("checking whether %s is gate-parked: %w", b.ID, parkErr))
+			}
+			return b, readErr
 		}
 	}
 	return beads.Bead{}, readErr
