@@ -196,3 +196,11 @@ clear, `session.conversation_reset{reason:stale-key}`). While it is kept, the
 resume backstop (a refusal, or the third resume-shaped failure in a row) is
 its only automatic reset, whatever the provider; `gc session reset` is the
 explicit one.
+
+## Session-first (completed `dd90ac0a` on Mar 8 2026)
+
+The former Agent Protocol primitive was removed; responsibilities moved to
+`internal/session/` (lifecycle) and `internal/runtime/` (providers).
+`internal/agent/` is now a helper package with session-name utilities and
+startup hints — not a primitive. Do not reconstruct the `Agent` / `Handle`
+interfaces.

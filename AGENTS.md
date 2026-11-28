@@ -127,6 +127,11 @@ six primitives, plus the progressive capability levels — is
 5. **Side effects (I/O, process spawning) are confined to Layer 0.**
 6. **The controller drives all SDK infrastructure operations.**
    No SDK mechanism may require a specific user-configured agent role.
+7. **Claimant exclusions survive graph materialization.** Every bead created
+   under a workflow root carries at least the root's `gc.exclude_claimants`,
+   sling stamps the union of its input (convoy and tracked members) on the
+   root, and read edges reject a non-string value for the key
+   (`internal/molecule/AGENTS.md`).
 
 ### Invariants enforced by CI
 
@@ -150,13 +155,6 @@ Violating any fails the build. Details live in the linked files.
 - **Agent config field sync.** A new `config.Agent` field is wired in every
   copy and merge site (`TestAgentFieldSync` and siblings;
   `internal/config/AGENTS.md`).
-
-**Session-first (completed `dd90ac0a` on Mar 8 2026).** The former Agent
-Protocol primitive was removed; responsibilities moved to
-`internal/session/` (lifecycle) and `internal/runtime/` (providers).
-`internal/agent/` is now a helper package with session-name utilities and
-startup hints — not a primitive. Do not reconstruct the `Agent` / `Handle`
-interfaces.
 
 ## Design decisions (settled)
 

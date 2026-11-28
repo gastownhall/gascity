@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	convoycore "github.com/gastownhall/gascity/internal/convoy"
 	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
@@ -1499,6 +1500,10 @@ func InstantiateCompiledSlingFormula(ctx context.Context, recipe *formula.Recipe
 	rootKey := ""
 	if graphWorkflow {
 		stampGraphV2RootMetadata(recipe, formulaName, opts.Vars, scopeKind, scopeRef)
+		if err := stampGraphV2InputExclusions(recipe, opts.Vars, deps); err != nil {
+			SlingTracef("instantiate exclusion-stamp-error formula=%s err=%v", formulaName, err)
+			return nil, err
+		}
 		sourceBeadID = ""
 		rootKey = strings.TrimSpace(recipe.Steps[0].Metadata[beadmeta.Graphv2RootKeyMetadataKey])
 	}
@@ -1712,6 +1717,70 @@ func closeFailedGraphV2RootsByKey(store beads.MoleculeTarget, key string) error 
 			return fmt.Errorf("closing failed formulas v2 root %s: %w", root.ID, err)
 		}
 	}
+	return nil
+}
+
+// stampGraphV2InputExclusions unions the input's claimant exclusions — the
+// input convoy bead's own gc.exclude_claimants and every tracked member's —
+// with the recipe root's authored value onto the root step, before any bead is
+// created. Without this, a graph workflow drops the restriction an input bead
+// or convoy carried: nothing on the materialization path copied the key, so an
+// excluded identity could claim a step it could not claim on the input.
+//
+// The read is the drain's membership read (convoy.MembersIn), whose member
+// resolution collapses both a dangling tracks edge and an undecodable member
+// into an unresolved placeholder. A placeholder is therefore re-read directly:
+// a member that no longer exists (ErrNotFound) contributes nothing, while one
+// whose stored exclusion cannot be decoded (ErrMetadataParse) fails the sling
+// before any bead is created — a malformed exclusion must not silently narrow
+// into nothing. A convoy read failure also fails the sling; it never silently
+// stamps nothing.
+func stampGraphV2InputExclusions(recipe *formula.Recipe, vars map[string]string, deps SlingDeps) error {
+	if recipe == nil || len(recipe.Steps) == 0 {
+		return nil
+	}
+	inputConvoyID := strings.TrimSpace(vars[graphv2.ConvoyIDVar])
+	if inputConvoyID == "" || deps.Store == (beads.WorkStore{}) {
+		return nil
+	}
+	values := []string{recipe.Steps[0].Metadata[beadmeta.ExcludeClaimantsMetadataKey]}
+	convoyBead, err := deps.Store.Get(inputConvoyID)
+	if err != nil {
+		return fmt.Errorf("reading input convoy %s for claimant exclusions: %w", inputConvoyID, err)
+	}
+	values = append(values, convoyBead.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+	members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: deps.Store}, inputConvoyID, false)
+	if err != nil {
+		return fmt.Errorf("listing members of input convoy %s for claimant exclusions: %w", inputConvoyID, err)
+	}
+	for _, member := range members {
+		if value := member.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; value != "" {
+			values = append(values, value)
+			continue
+		}
+		if !convoycore.IsUnresolvedTrackedItem(member) {
+			continue
+		}
+		fresh, err := deps.Store.Get(member.ID)
+		switch {
+		case err == nil:
+			values = append(values, fresh.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+		case errors.Is(err, beads.ErrNotFound):
+			// A dangling tracks edge: drain expansion already rejects
+			// unresolved members, and an absent bead excludes nobody.
+		default:
+			return fmt.Errorf("reading tracked member %s of input convoy %s for claimant exclusions: %w", member.ID, inputConvoyID, err)
+		}
+	}
+	unioned := beadmeta.UnionExcludedClaimants(values...)
+	if unioned == "" {
+		return nil
+	}
+	root := &recipe.Steps[0]
+	if root.Metadata == nil {
+		root.Metadata = make(map[string]string, 1)
+	}
+	root.Metadata[beadmeta.ExcludeClaimantsMetadataKey] = unioned
 	return nil
 }
 

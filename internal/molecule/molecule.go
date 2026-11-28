@@ -876,6 +876,15 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 		recipe = recipeWithNativeStepDependencies(recipe)
 		opts.nativeStepTopologyPrepared = true
 	}
+	// Claimant exclusions survive graph materialization (the AGENTS.md
+	// layering invariant): every bead created under a workflow root carries at
+	// least the root's set. The root's effective set is the union of the
+	// formula-authored value and the caller's RootMetadata, so a caller cannot
+	// drop a formula-authored exclusion by leaving the key out.
+	inheritExcludedClaimants(recipe.Steps, beadmeta.UnionExcludedClaimants(
+		recipe.Steps[0].Metadata[beadmeta.ExcludeClaimantsMetadataKey],
+		opts.RootMetadata[beadmeta.ExcludeClaimantsMetadataKey],
+	))
 	if !opts.DeferAssignees && IsGraphApplyEnabled() {
 		if applier, ok := beads.As[beads.GraphApplyStore](store); ok {
 			result, err := instantiateViaGraphApply(ctx, applier, recipe, opts)
@@ -1624,6 +1633,27 @@ func stampFormulaVars(vars map[string]string, b *beads.Bead) {
 		if v != "" {
 			b.Metadata[formulaVarMetadataPrefix+k] = v
 		}
+	}
+}
+
+// inheritExcludedClaimants unions inherited into every step's
+// gc.exclude_claimants, in place. Exclusions only grow as work materializes —
+// union, never intersect, never overwrite — so a step that authors its own
+// members keeps them alongside the inherited ones (AGENTS.md layering
+// invariant). An empty inherited set leaves the steps byte-identical, so a
+// workflow with no exclusions is unchanged.
+func inheritExcludedClaimants(steps []formula.RecipeStep, inherited string) {
+	if inherited == "" {
+		return
+	}
+	for i := range steps {
+		if steps[i].Metadata == nil {
+			steps[i].Metadata = make(map[string]string, 1)
+		}
+		steps[i].Metadata[beadmeta.ExcludeClaimantsMetadataKey] = beadmeta.UnionExcludedClaimants(
+			steps[i].Metadata[beadmeta.ExcludeClaimantsMetadataKey],
+			inherited,
+		)
 	}
 }
 

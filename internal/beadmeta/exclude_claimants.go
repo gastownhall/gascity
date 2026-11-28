@@ -1,6 +1,9 @@
 package beadmeta
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 // ExcludeClaimantsMetadataKey (gc.exclude_claimants, declared in keys.go)
 // names, comma-separated, the fully qualified identities that must not claim,
@@ -18,6 +21,31 @@ func ExcludedClaimants(value string) []string {
 		}
 	}
 	return out
+}
+
+// UnionExcludedClaimants unions gc.exclude_claimants values into one value:
+// the members parsed from every input (comma-separated, each trimmed, empty
+// members dropped), deduped and sorted, comma-joined. Sorting makes the result
+// deterministic, so re-slinging the same input is idempotent. It returns ""
+// when the union is empty; callers write the key only when the result is
+// non-empty, so a workflow with no exclusions is byte-for-byte unchanged.
+func UnionExcludedClaimants(values ...string) string {
+	seen := make(map[string]bool)
+	var members []string
+	for _, value := range values {
+		for _, member := range ExcludedClaimants(value) {
+			if seen[member] {
+				continue
+			}
+			seen[member] = true
+			members = append(members, member)
+		}
+	}
+	if len(members) == 0 {
+		return ""
+	}
+	sort.Strings(members)
+	return strings.Join(members, ",")
 }
 
 // ExcludesClaimant reports whether metadata's gc.exclude_claimants names any
