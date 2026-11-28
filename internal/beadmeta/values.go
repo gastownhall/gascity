@@ -145,6 +145,12 @@ const (
 	OnHardFailHold = "hold"
 )
 
+// Values of HoldReleaseMetadataKey ("gc.hold_release").
+const (
+	HoldReleaseRetry = "retry"
+	HoldReleaseFail  = "fail"
+)
+
 // Values of FanoutModeMetadataKey ("gc.fanout_mode").
 const (
 	FanoutModeParallel   = "parallel"
