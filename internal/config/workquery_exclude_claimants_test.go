@@ -164,6 +164,42 @@ esac
 	}
 }
 
+// excludeQueryRawRow renders a work-query row whose gc.exclude_claimants value
+// is inserted VERBATIM, so a test can serve the non-string shapes the read
+// edges refuse (array, number, boolean, null).
+func excludeQueryRawRow(id, status, assignee, rawExclude string) string {
+	return `{"id":"` + id + `","status":"` + status + `","assignee":"` + assignee + `","metadata":{"` +
+		beadmeta.RoutedToMetadataKey + `":"` + excludeQueryPool + `","` +
+		beadmeta.ExcludeClaimantsMetadataKey + `":` + rawExclude + `}}`
+}
+
+// A present gc.exclude_claimants that is not a string excludes EVERY claimant,
+// mirroring the read edges' refusal (beads.ValidateRawMetadata): the value is
+// malformed, so no identity may treat it as naming someone else. A missing key
+// stays inert — those rows are served throughout the tests above.
+func TestEffectiveWorkQueryNonStringExclusionExcludesEveryClaimant(t *testing.T) {
+	requireJQ(t)
+	for name, raw := range map[string]string{
+		"array":   `["` + excludeQueryReviewer + `"]`,
+		"number":  `7`,
+		"boolean": `false`,
+		"null":    `null`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			rows := `[` + excludeQueryRawRow("recheck-1", "open", "", raw) + `,` +
+				excludeQueryRow("fresh-2", "open", "", "") + `]`
+			out := runEffectiveWorkQuery(t, excludeQueryAgent(), map[string]string{
+				"GC_SESSION_ORIGIN": "ephemeral",
+				"GC_ALIAS":          excludeQueryReviewer,
+			}, excludeQueryFakeBD(rows, rows))
+			ids := workQueryOutputIDOrder(t, strings.TrimSpace(out))
+			if len(ids) != 1 || ids[0] != "fresh-2" {
+				t.Fatalf("EffectiveWorkQuery() ids = %v, want [fresh-2]: a non-string %s excludes every claimant", ids, beadmeta.ExcludeClaimantsMetadataKey)
+			}
+		})
+	}
+}
+
 // A reader payload the filter cannot parse is served unchanged, like every
 // other jq gate in the query: the hook's decode decides what to do with it.
 func TestEffectiveWorkQueryExclusionFailsOpenOnUnparseableRows(t *testing.T) {

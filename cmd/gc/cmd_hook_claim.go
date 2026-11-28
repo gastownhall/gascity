@@ -1009,6 +1009,20 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 				claimsErrored = true
 				continue
 			}
+			if errors.Is(err, beads.ErrMetadataParse) {
+				// The claim's canonical readback was refused: the bead's
+				// gc.exclude_claimants is not a string, and a present
+				// non-string value excludes every identity — the read edges'
+				// refusal and the query's jq predicate agree. Release the
+				// claim this invocation just minted and fall through to the
+				// next candidate, exactly as a readable exclusion does below;
+				// failing terminal here would idle this seat behind a bead no
+				// seat may work.
+				if !releaseExcludedHookClaim(beads.Bead{ID: candidate.ID, Assignee: claimActor}, opts, ops, dir, stderr) {
+					return hookClaimResult{terminal: true, code: 1}
+				}
+				continue
+			}
 			if ok {
 				fmt.Fprintf(stderr, "gc hook --claim: claimed %s but loading canonical bead failed: %v\n", candidate.ID, err) //nolint:errcheck
 			} else {
@@ -1189,6 +1203,20 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		// workflow re-check below spends any more store time.
 		landedAt := ops.nowOrWallClock()
 		if err != nil {
+			if errors.Is(err, beads.ErrMetadataParse) {
+				// The canonical readback was refused — the claimed bead's
+				// gc.exclude_claimants is not a string, which excludes every
+				// identity — so release the claim this invocation just minted
+				// and move to the next candidate, the same recovery a readable
+				// exclusion gets below. It is deliberately NOT fed to
+				// emitClaimFailed: the bead is unclaimable by ANY seat until
+				// its metadata is repaired, and counting it as failed routed
+				// demand would spawn replacement seats that can never take it.
+				if !releaseExcludedHookClaim(beads.Bead{ID: candidate.ID, Assignee: opts.Assignee}, opts, ops, dir, stderr) {
+					return hookClaimResult{terminal: true, code: 1}
+				}
+				continue
+			}
 			if ok {
 				// The atomic mutation committed, but its canonical readback failed.
 				// Stop immediately: trying another candidate or draining would strand
@@ -1444,13 +1472,17 @@ const (
 // holds against the canonical store before an existing_assignment receipt
 // promises it.
 //
-// The two failure arms are deliberately different, and the difference is the
+// The failure arms are deliberately different, and the difference is the
 // whole design. A MISMATCH is positive evidence that someone else owns the bead
 // — the stale-cache shape that re-serves a re-slung step to the seat that lost
 // it — and it is refused. An unreadable readback is evidence of nothing; the
 // stamp path already treats that case as "proceed, but emit no durable
 // lifecycle record", and failing closed here would idle every seat behind one
-// store hiccup, the same trade the F-D probe makes for the same reason.
+// store hiccup, the same trade the F-D probe makes for the same reason. A
+// readback refused with beads.ErrMetadataParse is not a hiccup: the bead
+// exists and its gc.exclude_claimants is not a string, which excludes every
+// claimant, so that arm refuses like a mismatch instead of failing open like
+// the unreadable one.
 //
 // On hookAdoptionOwned it also returns the canonical assignee spelling, which
 // may differ from the work query's (cached) row.
@@ -1463,6 +1495,12 @@ func certifyHookAdoption(bead beads.Bead, opts hookClaimOptions, ops hookClaimOp
 	defer cancel()
 	canonical, err := ops.ReadWorkMeta(ctx, dir, opts.Env, beadID, opts.Assignee)
 	if err != nil {
+		if errors.Is(err, beads.ErrMetadataParse) {
+			_, _ = fmt.Fprintf(stderr,
+				"gc hook --claim: refusing to re-serve %s: its canonical %s is not a string and so excludes every claimant (%v)\n",
+				beadID, beadmeta.ExcludeClaimantsMetadataKey, err)
+			return hookAdoptionRefused, ""
+		}
 		fmt.Fprintf(stderr, "gc hook --claim: adopting %s without a canonical ownership readback: %v\n", beadID, err) //nolint:errcheck
 		return hookAdoptionUnverified, ""
 	}

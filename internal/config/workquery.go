@@ -243,9 +243,21 @@ func jqMeta(key string) string {
 // (GC_SESSION_ID, GC_SESSION_NAME, GC_ALIAS, GC_AGENT), so the predicate needs
 // no per-tier variable and is inert on the reconciler's identity-free runs: an
 // excluded bead is still demand for its pool, because another seat can claim it.
+//
+// A present value that is not a string excludes EVERY claimant, mirroring the
+// read edges' refusal (beads.ValidateRawMetadata). The type is probed before
+// any coercion because jq's `// ""` would silently turn false and null into
+// "excludes nobody", and tostring would stringify an array into members that
+// match no identity — both fail-open shapes for a value the store refuses to
+// decode. A missing key (or a null metadata object) keeps today's behavior:
+// nobody is excluded.
 func excludedClaimantJQPredicate() string {
-	return `((` + jqMeta(beadmeta.ExcludeClaimantsMetadataKey) + ` | tostring | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $gc_ex | ` +
-		`[$ENV.GC_SESSION_ID, $ENV.GC_SESSION_NAME, $ENV.GC_ALIAS, $ENV.GC_AGENT] | any(.[]; (. // "") as $gc_id | $gc_id != "" and any($gc_ex[]; . == $gc_id)))`
+	key := beadmeta.ExcludeClaimantsMetadataKey
+	return `((.metadata // {}) as $gc_md | ` +
+		`if ($gc_md | has("` + key + `")) and ($gc_md["` + key + `"] | type) != "string" then true ` +
+		`else [$ENV.GC_SESSION_ID, $ENV.GC_SESSION_NAME, $ENV.GC_ALIAS, $ENV.GC_AGENT] | any(.[]; (. // "") as $gc_id | ` +
+		`$gc_id != "" and any(($gc_md["` + key + `"] // "" | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != "")))[]; . == $gc_id)) ` +
+		`end)`
 }
 
 // excludeClaimantsJQClause returns a jq select(...) clause dropping rows that

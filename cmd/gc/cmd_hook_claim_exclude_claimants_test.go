@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -51,7 +52,14 @@ type excludeTestRecorder struct {
 	assigned []string
 	// canonical, when set, is the bead the claim's canonical readback returns
 	// for an id; otherwise the readback echoes the claim with no metadata.
-	canonical  map[string]beads.Bead
+	canonical map[string]beads.Bead
+	// claimErr, when set for an id, is the error the claim op returns after
+	// its mutation, the shape hookClaimThroughStore produces when the
+	// canonical reload is refused (beads.ErrMetadataParse on a malformed
+	// gc.exclude_claimants).
+	claimErr map[string]error
+	// readErr, when set for an id, is the error ReadWorkMeta returns.
+	readErr    map[string]error
 	releaseErr error
 }
 
@@ -61,6 +69,9 @@ func (r *excludeTestRecorder) ops(t *testing.T, output string) hookClaimOps {
 		Runner: func(string, string) (string, error) { return output, nil },
 		Claim: func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
 			r.claims = append(r.claims, id)
+			if err, ok := r.claimErr[id]; ok {
+				return beads.Bead{ID: id, Status: "in_progress", Assignee: assignee}, true, err
+			}
 			if b, ok := r.canonical[id]; ok {
 				b.Status = "in_progress"
 				b.Assignee = assignee
@@ -73,6 +84,9 @@ func (r *excludeTestRecorder) ops(t *testing.T, output string) hookClaimOps {
 			return r.releaseErr == nil, r.releaseErr
 		},
 		ReadWorkMeta: func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, error) {
+			if err, ok := r.readErr[id]; ok {
+				return beads.Bead{}, err
+			}
 			if b, ok := r.canonical[id]; ok {
 				return b, nil
 			}
@@ -422,5 +436,72 @@ func TestHookClaimEnforcesInheritedExclusionOnMaterializedStepRow(t *testing.T) 
 	if got.Action != "work" || got.BeadID != "step-1" || got.Assignee != excludeTestOther {
 		t.Fatalf("eligible identity got action=%q bead=%q assignee=%q, want work step-1 for %s (stderr %q)",
 			got.Action, got.BeadID, got.Assignee, excludeTestOther, stderr.String())
+	}
+}
+
+// A fresh claim whose canonical readback is REFUSED — the bead's
+// gc.exclude_claimants is not a string, so the read edge rejects the row — is
+// released and the hook moves on, exactly like a readable exclusion. The
+// malformed value excludes every identity, so keeping the claim (terminal
+// failure) or draining would both idle this seat behind a bead no seat may
+// work.
+func TestHookClaimReleasesFreshClaimWhenReadbackMetadataRefuses(t *testing.T) {
+	output := `[` + excludeTestRow("bad-1", "open", "", "") + `,` + excludeTestRow("fresh-2", "open", "", "") + `]`
+	rec := &excludeTestRecorder{claimErr: map[string]error{
+		"bad-1": fmt.Errorf("reloading claimed bead %q: %w", "bad-1", beads.ErrMetadataParse),
+	}}
+	var stdout, stderr bytes.Buffer
+	doHookClaim("query", "/rig", excludeTestOptions(excludeTestReviewer), rec.ops(t, output), &stdout, &stderr)
+
+	if len(rec.releases) != 1 || rec.releases[0] != "bad-1" {
+		t.Fatalf("releases = %v, want bad-1 given back after its readback refused to decode", rec.releases)
+	}
+	got := decodeExcludeTestResult(t, stdout.String())
+	if got.Action != "work" || got.BeadID != "fresh-2" {
+		t.Fatalf("got action=%q bead=%q, want work fresh-2 after releasing bad-1 (stderr %q)", got.Action, got.BeadID, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "bad-1") || !strings.Contains(stderr.String(), beadmeta.ExcludeClaimantsMetadataKey) {
+		t.Fatalf("stderr = %q, want the release named with its bead and the exclusion key", stderr.String())
+	}
+}
+
+// The ready tier releases a promotion whose canonical readback is refused for
+// the same reason, and serves the session's next assignment behind it.
+func TestHookClaimReleasesReadyAssignmentWhenReadbackMetadataRefuses(t *testing.T) {
+	output := `[` + excludeTestRow("pinned-1", "open", excludeTestReviewer, "") + `,` +
+		excludeTestRow("pinned-2", "open", excludeTestReviewer, "") + `]`
+	rec := &excludeTestRecorder{claimErr: map[string]error{
+		"pinned-1": fmt.Errorf("reloading claimed bead %q: %w", "pinned-1", beads.ErrMetadataParse),
+	}}
+	var stdout, stderr bytes.Buffer
+	doHookClaim("query", "/rig", excludeTestOptions(excludeTestReviewer), rec.ops(t, output), &stdout, &stderr)
+
+	if len(rec.releases) != 1 || rec.releases[0] != "pinned-1" {
+		t.Fatalf("releases = %v, want pinned-1 given back after its readback refused to decode", rec.releases)
+	}
+	got := decodeExcludeTestResult(t, stdout.String())
+	if got.Action != "work" || got.BeadID != "pinned-2" {
+		t.Fatalf("got action=%q bead=%q, want work pinned-2 after releasing pinned-1 (stderr %q)", got.Action, got.BeadID, stderr.String())
+	}
+}
+
+// Adoption certifies against the canonical store; a readback REFUSED because
+// the bead's gc.exclude_claimants is not a string must not degrade to
+// hookAdoptionUnverified, whose fail-open would hand the malformed bead to
+// this session. The malformed value excludes every claimant, so the adoption
+// is refused outright.
+func TestHookClaimAdoptionRefusedWhenReadbackMetadataRefuses(t *testing.T) {
+	output := `[` + excludeTestRow("held-1", "in_progress", excludeTestReviewer, "") + `]`
+	rec := &excludeTestRecorder{readErr: map[string]error{
+		"held-1": fmt.Errorf("reading work metadata: %w", beads.ErrMetadataParse),
+	}}
+	var stdout, stderr bytes.Buffer
+	doHookClaim("query", "/rig", excludeTestOptions(excludeTestReviewer), rec.ops(t, output), &stdout, &stderr)
+
+	if strings.Contains(stdout.String(), `"action":"work"`) || strings.Contains(stdout.String(), `"reason":"existing_assignment"`) {
+		t.Fatalf("stdout = %q, want no receipt for a bead whose readback refused to decode", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "held-1") || !strings.Contains(stderr.String(), beadmeta.ExcludeClaimantsMetadataKey) {
+		t.Fatalf("stderr = %q, want the refusal to name the bead and the exclusion key", stderr.String())
 	}
 }
