@@ -2124,6 +2124,11 @@ func initBeadsForDirWithExecutor(cityPath, dir, prefix, doltDatabase string, exe
 				}
 			}
 			env := overlayEnvEntries(baseEnv, overrides)
+			if strings.TrimSpace(cityPath) != "" {
+				if env, err = stampExplicitDoltEndpointMarker(env, cityPath, dir); err != nil {
+					return fmt.Errorf("init %s: %w", dir, err)
+				}
+			}
 			if err := execute(script, env, args...); err != nil {
 				if isBdAlreadyInitializedError(err) {
 					return finalizeCanonicalBdScopeInitForProvider(cityPath, dir, prefix, canonicalDoltDatabase)
