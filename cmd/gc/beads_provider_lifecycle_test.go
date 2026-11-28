@@ -13608,12 +13608,6 @@ provider = "bd"
 		t.Fatal(err)
 	}
 
-	var commits int
-	stubCommitDirtyScopeTables(t, func(string, string) (bool, error) {
-		commits++
-		return true, nil
-	})
-
 	alreadyErr := errors.New("bd init: already initialized")
 	var calls int
 	execute := func(_ string, _ []string, _ ...string) error {
@@ -13637,10 +13631,7 @@ provider = "bd"
 		t.Fatalf("initBeadsForDirWithExecutor error = %v, want the recovery to be treated as success", err)
 	}
 	if calls != 2 {
-		t.Fatalf("bd init attempts = %d, want 2 (initial + post-commit retry)", calls)
-	}
-	if commits != 1 {
-		t.Fatalf("commit rounds = %d, want 1", commits)
+		t.Fatalf("bd init attempts = %d, want 2 (initial + recovery re-run)", calls)
 	}
 	if finalizeCalls != 1 {
 		t.Fatalf("finalize calls = %d, want 1 after recovery", finalizeCalls)

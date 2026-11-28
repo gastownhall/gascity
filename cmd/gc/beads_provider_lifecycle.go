@@ -2143,11 +2143,14 @@ func initBeadsForDirWithExecutor(cityPath, dir, prefix, doltDatabase string, exe
 					}
 				}
 				// beads refuses to migrate tables with an uncommitted working
-				// set and prescribes a remedy that hits the same refusal. We
-				// created this database, so clear it here instead of handing
-				// the operator that circular advice.
+				// set, and the remedy it prescribes hits the same refusal.
+				// Re-running init is the remedy that can work: the init
+				// script heals an interrupted bootstrap it owns — a reset
+				// under the exclusive init lock — and then finishes the
+				// schema migrations, while gc itself commits nothing in the
+				// scope's working set.
 				if isBdInitDirtyTablesError(err) {
-					if recoverErr := recoverBdInitFromDirtyTables(cityPath, canonicalDoltDatabase, err, reinit); recoverErr != nil {
+					if recoverErr := recoverBdInitFromDirtyTables(canonicalDoltDatabase, err, reinit); recoverErr != nil {
 						// A re-init that reports the scope is already
 						// initialized succeeded, exactly as it does on the
 						// first attempt above.
