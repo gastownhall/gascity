@@ -278,13 +278,17 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 
 // persistentCanonicalCityStopHolderInfo reports whether info is a canonical
 // singleton pool's freeable city-stop sleeper that identifies as cfgAgent's
-// canonical identity: the row the canonical fresh claim
-// (claimFreshPoolSlotInfo) refuses every create on while it stays open.
+// canonical identity and holds no deliberate hold at now: the row the
+// canonical fresh claim (claimFreshPoolSlotInfo) refuses every create on
+// while it stays open. A deliberate hold (an operator suspend, a wait, or a
+// live or unreadable timer: Disposition.HoldsDeliberately) keeps the row out
+// until it lifts.
 func persistentCanonicalCityStopHolderInfo(cfgAgent *config.Agent, info session.Info, now time.Time) bool {
 	return cfgAgent.UsesCanonicalSingletonPoolIdentity() &&
 		strings.TrimSpace(info.SleepReason) == string(session.SleepReasonCityStop) &&
 		infoIdentifiesAsCanonical(info, cfgAgent.QualifiedName()) &&
-		isPoolSessionSlotFreeableInfo(info, now)
+		isPoolSessionSlotFreeableInfo(info, now) &&
+		!session.DispositionOfInfo(info).HoldsDeliberately(now)
 }
 
 // restartHandedOffInfo reports whether info is a restart handoff still
