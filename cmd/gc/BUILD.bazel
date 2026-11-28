@@ -2619,6 +2619,7 @@ go_test(
         "wait_lane_notice_test.go",
         "wake_reprojection_repro_test.go",
         "warm_bind_nudge_test.go",
+        "windows_seam_halves_test.go",
         "wisp_autoclose_owned_test.go",
         "wisp_autoclose_test.go",
         "wisp_gc_backing_calls_test.go",
