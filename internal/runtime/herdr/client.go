@@ -1474,10 +1474,20 @@ func (c *client) relativeSocketError(sock string) error {
 		c.session, sock, serverDir, gcDir)
 }
 
-// stopServer stops this session's server (best-effort; tolerates not-running).
-// `session stop` targets the session by name and must bypass run() (which
-// prepends --session).
+// stopServer stops this session's server. `session stop` targets the session
+// by name and must bypass run() (which prepends --session). A stop that fails
+// is an error naming the session and herdr's output, unless the server no
+// longer accepts connections: down is what the stop is for, however herdr
+// words its answer about a server that is not running.
 func (c *client) stopServer() error {
-	_ = exec.Command(c.bin, "session", "stop", c.session).Run()
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), stopServerTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, c.bin, "session", "stop", c.session).CombinedOutput()
+	if err == nil || !c.serverAlive() {
+		return nil
+	}
+	return fmt.Errorf("herdr session stop %q: %w: %s", c.session, err, strings.TrimSpace(string(out)))
 }
+
+// stopServerTimeout bounds one `herdr session stop`.
+const stopServerTimeout = 30 * time.Second
