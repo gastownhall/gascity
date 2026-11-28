@@ -66,9 +66,13 @@ exhaustion; bead az-405 has the full evidence trail). The adapter was rewritten 
   the survival check) closes the pane and then the tab it placed, by the ids placement
   returned (never by name, so a concurrent Start's pane is never touched), on a bounded
   ctx of its own (Start's may be what ended), then clears the sidecar so the session
-  reads absent. The original error comes back unchanged; if a close fails, the
-  sidecar binding is kept so a later Stop finds the pane, and the close failure is
-  joined to it. The reconciler re-Starts a
+  reads absent. The original error comes back unchanged. If a close fails, the close
+  failure is joined to it and the sidecar is cut back to its pane binding, marked as an
+  agent launch: a later Stop, or the exited-agent reap once the launch grace has
+  passed, still finds the pane, while a pane left at its bare shell reads not running
+  and none of the session's seeded identity is left to claim it, so neither a retry
+  (`ErrSessionExists`) nor the start path's attribution takes it for the session's
+  started runtime. The reconciler re-Starts a
   session whose Start failed and assumes the failed Start removed what it launched
   (tmux's `cleanupFailedStart`); without this every failed Start left one agentless
   shell pane per tick (#4914). An adopted live holder and a slow boot that Start

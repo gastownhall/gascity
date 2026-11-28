@@ -892,51 +892,76 @@ func assertNoPlacementClosed(t *testing.T, state string) {
 }
 
 // A failed Start whose own teardown cannot close its pane returns both
-// failures and keeps the sidecar binding, so a later Stop still finds and
-// closes the pane. A pane herdr answers is already gone is closed.
+// failures and cuts its sidecar back to the pane binding, marked as an agent
+// launch, so a later Stop still finds and closes the pane. Nothing else the
+// Start wrote survives: its seeded identity would have the start path take the
+// pane for the session's started runtime, and a raw session's bindModeShell
+// binding would read the pane's bare shell as the session running, so a retry
+// would get ErrSessionExists. A pane herdr answers is already gone is closed.
 func TestStartFailedCleanupKeepsBinding(t *testing.T) {
 	const name = "gastown__worker"
-	cfg := runtime.Config{Command: "claude", Nudge: "do work"}
-	t.Run("pane close fails", func(t *testing.T) {
-		p, state := newFakeHerdrProvider(t)
-		listenHerdrSocket(t, p)
-		setState(t, state, "start_not_ready_unregistered")
-		setState(t, state, "pane_close_fails")
+	identity := map[string]string{"GC_SESSION_ID": "gc-1", "GC_INSTANCE_TOKEN": "tok-1", "GC_RUNTIME_EPOCH": "3"}
+	for _, tc := range []struct {
+		name, flag, cmd, launchFailure string
+	}{
+		{"kind launch, pane close fails", "start_not_ready_unregistered", "claude", "agent_not_ready"},
+		{"raw launch, pane close fails", "pane_run_fails", "sleep 3600", "pane run failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, state := newFakeHerdrProvider(t)
+			listenHerdrSocket(t, p)
+			setState(t, state, tc.flag)
+			setState(t, state, "pane_close_fails")
 
-		err := p.Start(context.Background(), name, cfg)
-		if err == nil {
-			t.Fatal("test setup: Start succeeded, want the launch to fail")
-		}
-		for _, want := range []string{"agent_not_ready", "closing placement of failed start", "pane close failed"} {
-			if !strings.Contains(err.Error(), want) {
-				t.Errorf("Start error %q does not carry %q", err, want)
+			err := p.Start(context.Background(), name, runtime.Config{Command: tc.cmd, Nudge: "do work", Env: identity})
+			if err == nil {
+				t.Fatal("test setup: Start succeeded, want the launch to fail")
 			}
-		}
-		if pane, _ := p.GetMeta(name, metaBoundPane); pane != "%5" {
-			t.Fatalf("binding = %q after a teardown that could not close its pane, want %%5 kept for Stop", pane)
-		}
+			for _, want := range []string{tc.launchFailure, "closing placement of failed start", "pane close failed"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Start error %q does not carry %q", err, want)
+				}
+			}
+			if pane, _ := p.GetMeta(name, metaBoundPane); pane != "%5" {
+				t.Fatalf("binding = %q after a teardown that could not close its pane, want %%5 kept for Stop", pane)
+			}
+			if mode, _ := p.GetMeta(name, metaBoundMode); mode != bindModeAgent {
+				t.Errorf("binding mode = %q after the failed Start, want %q, under which the pane's bare shell is not the session", mode, bindModeAgent)
+			}
+			for key := range identity {
+				if v, _ := p.GetMeta(name, key); v != "" {
+					t.Errorf("sidecar keeps %s = %q after the failed Start; the start path would take the pane for the session's started runtime", key, v)
+				}
+			}
+			if p.IsRunning(name) {
+				t.Error("IsRunning = true after the failed Start; a retry would get ErrSessionExists")
+			}
+			if l := p.ObserveLiveness(name, nil); l.Running {
+				t.Errorf("ObserveLiveness = %+v after the failed Start, want not running", l)
+			}
 
-		if err := os.Remove(filepath.Join(state, "pane_close_fails")); err != nil {
-			t.Fatal(err)
-		}
-		before := strings.Count(fakeCalls(t, state), "pane close %5")
-		if err := p.Stop(name); err != nil {
-			t.Fatalf("Stop: %v", err)
-		}
-		if after := strings.Count(fakeCalls(t, state), "pane close %5"); after <= before {
-			t.Fatalf("Stop did not close the kept pane %%5:\n%s", fakeCalls(t, state))
-		}
-		if pane, _ := p.GetMeta(name, metaBoundPane); pane != "" {
-			t.Fatalf("binding = %q after Stop, want it cleared", pane)
-		}
-	})
+			if err := os.Remove(filepath.Join(state, "pane_close_fails")); err != nil {
+				t.Fatal(err)
+			}
+			before := strings.Count(fakeCalls(t, state), "pane close %5")
+			if err := p.Stop(name); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+			if after := strings.Count(fakeCalls(t, state), "pane close %5"); after <= before {
+				t.Fatalf("Stop did not close the kept pane %%5:\n%s", fakeCalls(t, state))
+			}
+			if pane, _ := p.GetMeta(name, metaBoundPane); pane != "" {
+				t.Fatalf("binding = %q after Stop, want it cleared", pane)
+			}
+		})
+	}
 	t.Run("pane already gone", func(t *testing.T) {
 		p, state := newFakeHerdrProvider(t)
 		listenHerdrSocket(t, p)
 		setState(t, state, "start_not_ready_unregistered")
 		setState(t, state, "pane_close_gone")
 
-		err := p.Start(context.Background(), name, cfg)
+		err := p.Start(context.Background(), name, runtime.Config{Command: "claude", Nudge: "do work"})
 		if herdrCodeAnyShape(err) != "agent_not_ready" || strings.Contains(fmt.Sprint(err), "closing placement") {
 			t.Fatalf("Start = %v, want only the agent_not_ready launch failure", err)
 		}

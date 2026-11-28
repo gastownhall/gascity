@@ -188,7 +188,8 @@ func (p *Provider) startPlaced(ctx context.Context, name string, cfg runtime.Con
 	// only by SetMeta. The seed also persists GC_SESSION_ID for ProcessAlive's
 	// session-scoped tree-walk widening (process env survives reparenting).
 	// Stop clears the whole meta dir; a Start that fails from here on closes
-	// its placement and clears it itself (abandonFailedStart).
+	// its placement and clears it itself, down to the pane binding when a
+	// close fails (abandonFailedStart).
 	if err := p.seedMetaFromEnv(name, cfg.Env); err != nil {
 		return false, fmt.Errorf("herdr: seed session metadata for %q: %w", name, err)
 	}
@@ -245,9 +246,12 @@ func (p *Provider) startPlaced(ctx context.Context, name string, cfg runtime.Con
 //
 // With both closes made, it clears the session's sidecar so the session
 // reads absent, and returns startErr unchanged, so errors.Is and herdr's
-// typed codes still match it. A close that fails keeps the sidecar binding,
-// as Stop does, so a later Stop still finds the pane, and joins the close
-// failure to startErr.
+// typed codes still match it. A close that fails is joined to startErr, and
+// the sidecar is cut back to its pane binding, marked bindModeAgent
+// (keepOnlyPaneBinding): a later Stop, or the reap of the pane once
+// bindingLaunchGrace has passed, still finds the pane, while a pane left at
+// its bare shell reads not running and nothing this Start seeded attributes
+// it to the session.
 func (p *Provider) abandonFailedStart(ctx context.Context, name string, placed agentInfo, startErr error) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.failedStartCleanupTimeout)
 	defer cancel()
@@ -263,7 +267,11 @@ func (p *Provider) abandonFailedStart(ctx context.Context, name string, placed a
 		}
 	}
 	if len(closeErrs) > 0 {
-		return errors.Join(startErr, fmt.Errorf("herdr: closing placement of failed start %q (pane %s, tab %s): %w", name, placed.PaneID, placed.TabID, errors.Join(closeErrs...)))
+		err := fmt.Errorf("herdr: closing placement of failed start %q (pane %s, tab %s): %w", name, placed.PaneID, placed.TabID, errors.Join(closeErrs...))
+		if kerr := p.keepOnlyPaneBinding(name); kerr != nil {
+			err = errors.Join(err, fmt.Errorf("herdr: cutting the metadata of failed start %q back to its pane binding: %w", name, kerr))
+		}
+		return errors.Join(startErr, err)
 	}
 	if err := p.clearMeta(name); err != nil {
 		return errors.Join(startErr, fmt.Errorf("herdr: clearing metadata of failed start %q: %w", name, err))

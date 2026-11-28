@@ -96,14 +96,12 @@ func buildRuntimeRegistry() *registry.Registry {
 	// tmux stays the default; select "herdr" per-agent/city to pilot it. See
 	// internal/runtime/herdr-provider-design.md. Agents run on the host, and
 	// runPreStart executes cfg.PreStart there before the agent is created.
-	// The herdr session is named after the city; with no city name there is
-	// none to use, and herdr's own "default" session is the user's, whose
-	// socket and `herdr session stop` this provider would then address.
 	must(r.Register("herdr", func(_ string, sc config.SessionConfig, cityName, cityPath string) (runtime.Provider, error) {
-		if strings.TrimSpace(cityName) == "" {
-			return nil, errors.New(`herdr session provider needs a city name to name its herdr session; refusing to fall back to herdr's "default" session`)
+		session, err := herdrSessionName(cityName)
+		if err != nil {
+			return nil, err
 		}
-		return sessionherdr.New(cityName, providerStateDir("herdr", cityPath), cityPath, sc.SetupTimeoutDuration(), sc.SetupMaxTimeoutDuration()), nil
+		return sessionherdr.New(session, providerStateDir("herdr", cityPath), cityPath, sc.SetupTimeoutDuration(), sc.SetupMaxTimeoutDuration()), nil
 	}, hostFilesystemAndPreStart))
 	must(r.Register("hybrid", func(_ string, sc config.SessionConfig, cityName, cityPath string) (runtime.Provider, error) {
 		return newHybridProvider(sc, cityName, cityPath)
@@ -143,6 +141,17 @@ func buildRuntimeRegistry() *registry.Registry {
 	must(r.Register("tmux", tmuxFactory, hostFilesystemAndPreStart))
 	r.SetFallback(tmuxFactory, hostFilesystemAndPreStart)
 	return r
+}
+
+// herdrSessionName names the herdr session a city's herdr provider uses: the
+// city's name. With no city name there is none to use, and herdr's own
+// "default" session is the user's, whose socket and `herdr session stop` the
+// provider would then address, so it refuses instead.
+func herdrSessionName(cityName string) (string, error) {
+	if strings.TrimSpace(cityName) == "" {
+		return "", errors.New(`herdr session provider needs a city name to name its herdr session; refusing to fall back to herdr's "default" session`)
+	}
+	return cityName, nil
 }
 
 // execSetupTimeouts hands an exec provider the [session] setup budget for
