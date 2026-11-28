@@ -246,3 +246,34 @@ func TestGcBeadsBdStateFirstPortOutsideExplicitInit(t *testing.T) {
 		})
 	}
 }
+
+// TestGcBeadsBdExplicitInitRejectsInvalidPort pins that an explicit-endpoint
+// init whose GC_DOLT_PORT is not a decimal TCP port fails before any dolt or
+// bd call, naming the scope and the rejected port, instead of falling back to
+// the city's managed server.
+func TestGcBeadsBdExplicitInitRejectsInvalidPort(t *testing.T) {
+	for _, port := range []string{"", "abc", "0", "070000", "65536", "12a"} {
+		t.Run("port="+port, func(t *testing.T) {
+			run := runPinnedRigGcBeadsBd(t, pinnedRigScriptOptions{env: []string{
+				"GC_DOLT_MANAGED_LOCAL=0",
+				"GC_DOLT_HOST=127.0.0.1",
+				"GC_DOLT_PORT=" + port,
+			}})
+			if run.err == nil {
+				t.Fatalf("init with explicit endpoint port %q succeeded, want refusal:\n%s", port, run.out)
+			}
+			if !strings.Contains(run.out, run.rigPath) || !strings.Contains(run.out, "GC_DOLT_PORT='"+port+"'") {
+				t.Fatalf("refusal does not name the scope %s and the rejected port %q:\n%s", run.rigPath, port, run.out)
+			}
+			if run.doltLog != "" {
+				t.Fatalf("refused init still called dolt:\n%s", run.doltLog)
+			}
+			if run.bdLog != "" {
+				t.Fatalf("refused init still called bd:\n%s", run.bdLog)
+			}
+			if strings.Contains(run.helperLog, "dolt-state allocate-port") {
+				t.Fatalf("refused init asked the gc helper for the managed port:\n%s", run.helperLog)
+			}
+		})
+	}
+}

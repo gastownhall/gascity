@@ -249,6 +249,15 @@ is_remote() {
     return 0
 }
 
+# valid_tcp_port reports whether $1 is a TCP port: a decimal integer from 1
+# to 65535 with no sign, leading zero or other characters.
+valid_tcp_port() {
+    case "${1:-}" in
+        ''|*[!0-9]*|0*) return 1 ;;
+    esac
+    [ "$1" -le 65535 ]
+}
+
 # connect_host returns the host to connect to (loopback IPv4 for local servers).
 # Using 127.0.0.1 avoids localhost -> ::1 resolution mismatches when the
 # managed Dolt server is only listening on IPv4.
@@ -2992,10 +3001,7 @@ allocate_port() {
     if [ -f "$STATE_FILE" ]; then
         local recorded_port
         recorded_port=$(load_state_field port)
-        case "$recorded_port" in
-            ''|*[!0-9]*|0*) recorded_port="" ;;
-        esac
-        if [ -n "$recorded_port" ] && [ "$recorded_port" -le 65535 ] &&
+        if valid_tcp_port "$recorded_port" &&
             ! run_lsof -nP -iTCP:"$recorded_port" -sTCP:LISTEN >/dev/null 2>&1; then
             echo "$recorded_port"
             return
@@ -5882,6 +5888,7 @@ fi
 # server's state describes a different server.
 EXPLICIT_DOLT_ENDPOINT=false
 if [ "$op" = init ] && [ "${GC_DOLT_MANAGED_LOCAL:-}" = 0 ]; then
+    valid_tcp_port "${GC_DOLT_PORT:-}" || die "init ${1:-}: GC_DOLT_MANAGED_LOCAL=0 names an explicit Dolt endpoint but GC_DOLT_PORT='${GC_DOLT_PORT:-}' is not a TCP port (1-65535); refusing to fall back to the city's managed server"
     EXPLICIT_DOLT_ENDPOINT=true
     DOLT_PORT="$GC_DOLT_PORT"
 else
