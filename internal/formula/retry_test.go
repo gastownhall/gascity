@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -311,6 +312,43 @@ func TestApplyRetriesStampsOnHardFail(t *testing.T) {
 	}
 	if v, ok := gotPlain[0].Metadata[beadmeta.OnHardFailMetadataKey]; ok {
 		t.Fatalf("control without on_hard_fail must not carry the key, got %q", v)
+	}
+}
+
+// TestValidateRetryOnHardFail pins the accepted vocabulary of
+// [steps.retry] on_hard_fail: empty and "fail" behave as today, "hold" opts
+// into the operator hold, and anything else is rejected with wording that
+// names the two legal values.
+func TestValidateRetryOnHardFail(t *testing.T) {
+	t.Parallel()
+
+	newFormula := func(onHardFail string) *Formula {
+		return &Formula{
+			Formula: "mol-retry-on-hard-fail",
+			Type:    TypeWorkflow,
+			Steps: []*Step{
+				{
+					ID:    "work",
+					Title: "Work",
+					Retry: &RetrySpec{MaxAttempts: 2, OnHardFail: onHardFail},
+				},
+			},
+		}
+	}
+
+	err := newFormula("pause").Validate()
+	if err == nil {
+		t.Fatal("Validate succeeded for on_hard_fail=\"pause\", want rejection")
+	}
+	want := `steps[0] (work).retry: unsupported on_hard_fail "pause" (want fail or hold)`
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("Validate error = %v, want it to contain %q", err, want)
+	}
+
+	for _, accepted := range []string{"", "fail", "hold"} {
+		if err := newFormula(accepted).Validate(); err != nil {
+			t.Fatalf("Validate(on_hard_fail=%q) = %v, want accepted", accepted, err)
+		}
 	}
 }
 

@@ -1758,6 +1758,11 @@ func validateRetry(spec *RetrySpec, errs *[]string, prefix string, step *Step) {
 	default:
 		*errs = append(*errs, fmt.Sprintf("%s.retry: unsupported on_exhausted %q (want hard_fail or soft_fail)", prefix, spec.OnExhausted))
 	}
+	switch spec.OnHardFail {
+	case "", beadmeta.OnHardFailFail, beadmeta.OnHardFailHold:
+	default:
+		*errs = append(*errs, fmt.Sprintf("%s.retry: unsupported on_hard_fail %q (want fail or hold)", prefix, spec.OnHardFail))
+	}
 
 	if step.Ralph != nil {
 		*errs = append(*errs, fmt.Sprintf("%s: retry cannot be combined with check", prefix))
