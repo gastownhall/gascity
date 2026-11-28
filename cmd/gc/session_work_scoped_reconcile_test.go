@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -102,13 +104,68 @@ func workFor(id, assignee, status string) beads.Bead {
 	return beads.Bead{ID: id, Title: id, Type: "task", Status: status, Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}
 }
 
+// workScopedSibling is what else of the worker template is desired beside
+// the work-scoped row gc-1: rows, work and runtimes added to a fixture, and
+// the city when it is not workerCity(3).
+type workScopedSibling struct {
+	name     string
+	rows     []parityRow
+	work     []parityRow
+	runtimes []simRuntime
+	city     func() *config.City
+}
+
+// workScopedSiblings are the shapes a work-scoped row's lifecycle must not
+// depend on: no other session of its template, a pool seat of it holding
+// work, and an always named session the config keeps desired.
+func workScopedSiblings() []workScopedSibling {
+	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
+	return []workScopedSibling{
+		{name: "no sibling"},
+		{
+			name: "working pool seat",
+			rows: []parityRow{poolRow("gc-2", "worker", 1, "awake", "instance_token", "tok-gc-2",
+				"last_woke_at", at(-time.Minute), "continuation_epoch", "1")},
+			work:     []parityRow{workFor("gw-seat", "gc-2", "in_progress")},
+			runtimes: []simRuntime{{id: "gc-2", epoch: "1", token: "tok-gc-2"}},
+		},
+		{
+			name: "always named session",
+			city: func() *config.City {
+				cfg := workerCity(3)
+				cfg.NamedSessions = []config.NamedSession{{Template: "worker", Mode: "always"}}
+				return cfg
+			},
+		},
+	}
+}
+
+// beside returns f with s added.
+func (s workScopedSibling) beside(f parityFixture) parityFixture {
+	f.Rows = append(slices.Clone(f.Rows), s.rows...)
+	f.Work = append(slices.Clone(f.Work), s.work...)
+	f.Runtimes = append(slices.Clone(f.Runtimes), s.runtimes...)
+	if s.city != nil {
+		f.City = s.city
+	}
+	return f
+}
+
 // Covers AC-2: a work-scoped row keeps its own identity through legacy's
-// overlay and v2's pool-row and overlay selection.
+// overlay and v2's pool-row and overlay selection, also when its identity is
+// a client alias with a numeric suffix, which is not a pool slot.
 func TestWorkScopedRowKeepsItsIdentity(t *testing.T) {
 	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
-	for _, alias := range []string{"", "helper"} {
-		t.Run("alias="+alias, func(t *testing.T) {
-			row := workScopedRow("awake", "last_woke_at", at(-time.Minute), "alias", alias)
+	for _, tc := range []struct {
+		name     string
+		identity []string
+	}{
+		{"alias=", []string{"alias", ""}},
+		{"alias=helper", []string{"alias", "helper"}},
+		{"numbered alias worker-7", []string{"alias", "worker-7", "agent_name", "worker-7"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := workScopedRow("awake", append([]string{"last_woke_at", at(-time.Minute)}, tc.identity...)...)
 			f := parityFixture{
 				Name:     "work-scoped identity",
 				Rows:     []parityRow{row},
@@ -143,44 +200,49 @@ func TestWorkScopedRowKeepsItsIdentity(t *testing.T) {
 const workScopedWakeGrace = 5 * time.Minute
 
 // Covers AC-3: a work-scoped pending create on a template with no scale
-// demand starts, and is not drained while within its wake grace.
+// demand for it starts, and is not drained while within its wake grace,
+// whatever else of its template is desired.
 func TestWorkScopedAsyncCreateStartsWithoutDemand(t *testing.T) {
 	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
-	f := parityFixture{
-		Name: "work-scoped pending create",
-		Rows: []parityRow{workScopedRow("creating", "pending_create_claim", "true", "pending_create_started_at", at(0))},
+	for _, sib := range workScopedSiblings() {
+		t.Run(sib.name, func(t *testing.T) {
+			f := sib.beside(parityFixture{
+				Name: "work-scoped pending create",
+				Rows: []parityRow{workScopedRow("creating", "pending_create_claim", "true", "pending_create_started_at", at(0))},
+			})
+			forEachReconcilerMode(t, f, func(t *testing.T, w workScopedWorld) {
+				for range 3 {
+					w.step(t)
+				}
+				got := w.row(t, "gc-1")
+				if !w.running(workScopedName) {
+					t.Fatalf("work-scoped create never started; row state %q", got.Metadata["state"])
+				}
+				woke, err := time.Parse(time.RFC3339, got.Metadata["last_woke_at"])
+				if err != nil {
+					t.Fatalf("last_woke_at %q: %v", got.Metadata["last_woke_at"], err)
+				}
+				for _, k := range []string{"pool_managed", "pool_slot"} {
+					if v := got.Metadata[k]; v != "" {
+						t.Errorf("%s = %q, want none", k, v)
+					}
+				}
+				if origin := got.Metadata["session_origin"]; origin != "ephemeral" {
+					t.Errorf("session_origin = %q, want ephemeral", origin)
+				}
+				for elapsed := time.Duration(0); elapsed+time.Minute < workScopedWakeGrace; {
+					w.advance(time.Minute)
+					elapsed += time.Minute
+					w.step(t)
+					got = w.row(t, "gc-1")
+					if !w.running(workScopedName) || got.Status == "closed" || w.draining(t, "gc-1") {
+						t.Fatalf("drained %s after last_woke_at %s: running=%t status=%s state=%q draining=%t",
+							elapsed, woke.Format(time.RFC3339), w.running(workScopedName), got.Status, got.Metadata["state"], w.draining(t, "gc-1"))
+					}
+				}
+			})
+		})
 	}
-	forEachReconcilerMode(t, f, func(t *testing.T, w workScopedWorld) {
-		for range 3 {
-			w.step(t)
-		}
-		got := w.row(t, "gc-1")
-		if !w.running(workScopedName) {
-			t.Fatalf("work-scoped create never started; row state %q", got.Metadata["state"])
-		}
-		woke, err := time.Parse(time.RFC3339, got.Metadata["last_woke_at"])
-		if err != nil {
-			t.Fatalf("last_woke_at %q: %v", got.Metadata["last_woke_at"], err)
-		}
-		for _, k := range []string{"pool_managed", "pool_slot"} {
-			if v := got.Metadata[k]; v != "" {
-				t.Errorf("%s = %q, want none", k, v)
-			}
-		}
-		if origin := got.Metadata["session_origin"]; origin != "ephemeral" {
-			t.Errorf("session_origin = %q, want ephemeral", origin)
-		}
-		for elapsed := time.Duration(0); elapsed+time.Minute < workScopedWakeGrace; {
-			w.advance(time.Minute)
-			elapsed += time.Minute
-			w.step(t)
-			got = w.row(t, "gc-1")
-			if !w.running(workScopedName) || got.Status == "closed" || w.draining(t, "gc-1") {
-				t.Fatalf("drained %s after last_woke_at %s: running=%t status=%s state=%q draining=%t",
-					elapsed, woke.Format(time.RFC3339), w.running(workScopedName), got.Status, got.Metadata["state"], w.draining(t, "gc-1"))
-			}
-		}
-	})
 }
 
 // reclaimWorkScoped runs w until its row gc-1 closes, at most ticks steps,
@@ -199,22 +261,108 @@ func reclaimWorkScoped(t *testing.T, w workScopedWorld, ticks int) bool {
 
 // Covers AC-4: a running work-scoped row past its create and wake-grace
 // windows, with no work under any of its identities and no hold, is drained,
-// stopped and closed by the controller alone, with no drain-ack.
+// stopped and closed by the controller alone, with no drain-ack, whatever
+// else of its template is desired.
 func TestSessionDifferential_WorkScopedIdleRowReclaimed(t *testing.T) {
 	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
-	for _, alias := range []string{"", "helper"} {
-		t.Run("alias="+alias, func(t *testing.T) {
-			f := parityFixture{
-				Name:     "work-scoped idle row",
-				Rows:     []parityRow{workScopedRow("awake", "alias", alias, "last_woke_at", at(-time.Hour))},
+	for _, sib := range workScopedSiblings() {
+		for _, alias := range []string{"", "helper"} {
+			t.Run(sib.name+"/alias="+alias, func(t *testing.T) {
+				f := sib.beside(parityFixture{
+					Name:     "work-scoped idle row",
+					Rows:     []parityRow{workScopedRow("awake", "alias", alias, "last_woke_at", at(-time.Hour))},
+					Work:     []parityRow{workFor("gw-done", workScopedName, "closed")},
+					Runtimes: []simRuntime{{id: "gc-1", epoch: "1", token: "tok-gc-1"}},
+				})
+				forEachReconcilerMode(t, f, func(t *testing.T, w workScopedWorld) {
+					if !reclaimWorkScoped(t, w, 12) {
+						got := w.row(t, "gc-1")
+						t.Fatalf("%s: idle work-scoped row not reclaimed: status=%s state=%q origin=%q running=%t draining=%t",
+							t.Name(), got.Status, got.Metadata["state"], got.Metadata["session_origin"], w.running(workScopedName), w.draining(t, "gc-1"))
+					}
+					if w.running(workScopedName) {
+						t.Errorf("row closed with its runtime still running")
+					}
+				})
+			})
+		}
+	}
+}
+
+// Covers AC-5: a work-scoped row past its windows that holds in_progress work,
+// or ready open work assigned to it, is neither drained nor closed; once that
+// work closes it is reclaimed as an idle one, whatever else of its template
+// is desired.
+func TestWorkScopedRowWithWorkIsKeptUntilTheWorkCloses(t *testing.T) {
+	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
+	for _, sib := range workScopedSiblings() {
+		for _, tc := range []struct{ name, status, assignee string }{
+			{"in_progress by session name", "in_progress", workScopedName},
+			{"ready open by session name", "open", workScopedName},
+			{"in_progress by bead id", "in_progress", "gc-1"},
+			{"ready open by alias", "open", "helper"},
+		} {
+			t.Run(sib.name+"/"+tc.name, func(t *testing.T) {
+				f := sib.beside(parityFixture{
+					Name:     "work-scoped row with work",
+					Rows:     []parityRow{workScopedRow("awake", "alias", "helper", "last_woke_at", at(-time.Hour))},
+					Work:     []parityRow{workFor("gw-1", tc.assignee, tc.status)},
+					Runtimes: []simRuntime{{id: "gc-1", epoch: "1", token: "tok-gc-1"}},
+				})
+				forEachReconcilerMode(t, f, func(t *testing.T, w workScopedWorld) {
+					for range 6 {
+						w.step(t)
+						got := w.row(t, "gc-1")
+						if got.Status == "closed" || !w.running(workScopedName) || w.draining(t, "gc-1") {
+							t.Fatalf("row holding %s work reclaimed: status=%s running=%t draining=%t",
+								tc.status, got.Status, w.running(workScopedName), w.draining(t, "gc-1"))
+						}
+						w.advance(time.Minute)
+					}
+					if err := w.store().Close("gw-1"); err != nil {
+						t.Fatalf("close work: %v", err)
+					}
+					if !reclaimWorkScoped(t, w, 12) {
+						got := w.row(t, "gc-1")
+						t.Fatalf("row not reclaimed after its work closed: status=%s running=%t draining=%t",
+							got.Status, w.running(workScopedName), w.draining(t, "gc-1"))
+					}
+				})
+			})
+		}
+	}
+}
+
+// A pin (gc session pin, POST /session/{id}/pin) keeps a work-scoped row past
+// its windows with no work: it stays running and undrained, whatever else of
+// its template is desired. Once unpinned it is reclaimed as an idle one.
+func TestWorkScopedPinnedRowIsKeptUntilUnpinned(t *testing.T) {
+	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
+	for _, sib := range workScopedSiblings() {
+		t.Run(sib.name, func(t *testing.T) {
+			f := sib.beside(parityFixture{
+				Name:     "pinned work-scoped row",
+				Rows:     []parityRow{workScopedRow("awake", "last_woke_at", at(-time.Hour), "pin_awake", "true")},
 				Work:     []parityRow{workFor("gw-done", workScopedName, "closed")},
 				Runtimes: []simRuntime{{id: "gc-1", epoch: "1", token: "tok-gc-1"}},
-			}
+			})
 			forEachReconcilerMode(t, f, func(t *testing.T, w workScopedWorld) {
+				for range 12 {
+					w.step(t)
+					got := w.row(t, "gc-1")
+					if got.Status == "closed" || !w.running(workScopedName) || w.draining(t, "gc-1") {
+						t.Fatalf("pinned row reclaimed: status=%s state=%q close_reason=%q running=%t draining=%t",
+							got.Status, got.Metadata["state"], got.Metadata["close_reason"], w.running(workScopedName), w.draining(t, "gc-1"))
+					}
+					w.advance(time.Minute)
+				}
+				if err := sessionFrontDoor(w.store()).SetPinAwake("gc-1", false); err != nil {
+					t.Fatalf("unpin: %v", err)
+				}
 				if !reclaimWorkScoped(t, w, 12) {
 					got := w.row(t, "gc-1")
-					t.Fatalf("%s: idle work-scoped row not reclaimed: status=%s state=%q origin=%q running=%t draining=%t",
-						t.Name(), got.Status, got.Metadata["state"], got.Metadata["session_origin"], w.running(workScopedName), w.draining(t, "gc-1"))
+					t.Fatalf("row not reclaimed after its unpin: status=%s state=%q running=%t draining=%t",
+						got.Status, got.Metadata["state"], w.running(workScopedName), w.draining(t, "gc-1"))
 				}
 				if w.running(workScopedName) {
 					t.Errorf("row closed with its runtime still running")
@@ -224,45 +372,80 @@ func TestSessionDifferential_WorkScopedIdleRowReclaimed(t *testing.T) {
 	}
 }
 
-// Covers AC-5: a work-scoped row past its windows that holds in_progress work,
-// or ready open work assigned to it, is neither drained nor closed; once that
-// work closes it is reclaimed as an idle one.
-func TestWorkScopedRowWithWorkIsKeptUntilTheWorkCloses(t *testing.T) {
+// A pin also wakes a work-scoped row that went to sleep past its windows with
+// no work (a max-session-age restart, an idle sleep) instead of letting the
+// controller reclaim it.
+func TestWorkScopedPinnedAsleepRowIsWoken(t *testing.T) {
 	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
-	for _, tc := range []struct{ name, status, assignee string }{
-		{"in_progress by session name", "in_progress", workScopedName},
-		{"ready open by session name", "open", workScopedName},
-		{"in_progress by bead id", "in_progress", "gc-1"},
-		{"ready open by alias", "open", "helper"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := parityFixture{
-				Name:     "work-scoped row with work",
-				Rows:     []parityRow{workScopedRow("awake", "alias", "helper", "last_woke_at", at(-time.Hour))},
-				Work:     []parityRow{workFor("gw-1", tc.assignee, tc.status)},
-				Runtimes: []simRuntime{{id: "gc-1", epoch: "1", token: "tok-gc-1"}},
-			}
-			forEachReconcilerMode(t, f, func(t *testing.T, w workScopedWorld) {
-				for range 6 {
-					w.step(t)
-					got := w.row(t, "gc-1")
-					if got.Status == "closed" || !w.running(workScopedName) || w.draining(t, "gc-1") {
-						t.Fatalf("row holding %s work reclaimed: status=%s running=%t draining=%t",
-							tc.status, got.Status, w.running(workScopedName), w.draining(t, "gc-1"))
+	for _, sib := range workScopedSiblings() {
+		for _, sleepReason := range []string{string(session.SleepReasonMaxSessionAge), string(session.SleepReasonIdle)} {
+			t.Run(sib.name+"/"+sleepReason, func(t *testing.T) {
+				f := sib.beside(parityFixture{
+					Name: "pinned asleep work-scoped row",
+					Rows: []parityRow{workScopedRow("asleep", "last_woke_at", at(-time.Hour), "slept_at", at(-30*time.Minute),
+						"sleep_reason", sleepReason, "pin_awake", "true")},
+				})
+				forEachReconcilerMode(t, f, func(t *testing.T, w workScopedWorld) {
+					for tick := range 6 {
+						w.step(t)
+						got := w.row(t, "gc-1")
+						if got.Status == "closed" || w.draining(t, "gc-1") || (tick >= 2 && !w.running(workScopedName)) {
+							t.Fatalf("tick %d: pinned asleep row not woken: status=%s state=%q sleep_reason=%q close_reason=%q running=%t draining=%t",
+								tick, got.Status, got.Metadata["state"], got.Metadata["sleep_reason"], got.Metadata["close_reason"], w.running(workScopedName), w.draining(t, "gc-1"))
+						}
+						w.advance(time.Minute)
 					}
-					w.advance(time.Minute)
-				}
-				if err := w.store().Close("gw-1"); err != nil {
-					t.Fatalf("close work: %v", err)
-				}
-				if !reclaimWorkScoped(t, w, 12) {
-					got := w.row(t, "gc-1")
-					t.Fatalf("row not reclaimed after its work closed: status=%s running=%t draining=%t",
-						got.Status, w.running(workScopedName), w.draining(t, "gc-1"))
-				}
+				})
 			})
-		})
+		}
 	}
+}
+
+// A pin keeps a work-scoped session, not its conversation: the row is not a
+// committed manual conversation (SESSION-LIFE-MANUAL-LOSS), so when its
+// process is lost the dead-runtime heal resets its conversation in both modes
+// and the pin starts it again in a new one (SESSION-RECON-025). Beside it, a
+// manual row holding the same conversation, the shape such an API create had
+// before the marker, keeps it through the heal; it is quarantined, so that the
+// heal, not its resume, is what it shows.
+func TestWorkScopedPinnedRowStartsANewConversationAfterItsProcessIsLost(t *testing.T) {
+	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
+	const manualName = "worker-adhoc-manual"
+	const conversation = "conversation-1"
+	committed := []string{
+		"last_woke_at", at(-time.Hour), "pin_awake", "true",
+		"session_key", conversation, "started_config_hash", "v6:abc",
+	}
+	f := parityFixture{
+		Name: "pinned work-scoped and manual rows whose process is lost",
+		Rows: []parityRow{
+			workScopedRow("awake", committed...),
+			sessionRow("gc-2", append([]string{
+				"template", "worker", "state", "awake", "session_name", manualName,
+				"agent_name", manualName, "session_origin", "manual", "generation", "1", "continuation_epoch", "1",
+				"instance_token", "tok-gc-2", "quarantined_until", at(time.Hour),
+			}, committed...)...),
+		},
+	}
+	forEachReconcilerMode(t, f, func(t *testing.T, w workScopedWorld) {
+		for range 3 {
+			w.step(t)
+			w.advance(time.Minute)
+		}
+		got := w.row(t, "gc-1")
+		if got.Status == "closed" || !w.running(workScopedName) {
+			t.Fatalf("pinned work-scoped row not started again after its process was lost: status=%s state=%q close_reason=%q running=%t",
+				got.Status, got.Metadata["state"], got.Metadata["close_reason"], w.running(workScopedName))
+		}
+		if got.Metadata["session_key"] == conversation {
+			t.Errorf("pinned work-scoped row resumed %q after its process was lost, want a new conversation", conversation)
+		}
+		manual := w.row(t, "gc-2")
+		if manual.Status == "closed" || manual.Metadata["session_key"] != conversation || manual.Metadata["started_config_hash"] == "" {
+			t.Errorf("manual control after the heal: status=%s state=%q session_key=%q started_config_hash=%q, want it open with %q and its hash kept",
+				manual.Status, manual.Metadata["state"], manual.Metadata["session_key"], manual.Metadata["started_config_hash"], conversation)
+		}
+	})
 }
 
 // poolDemandHookCity is a city whose worker template is multi-session and

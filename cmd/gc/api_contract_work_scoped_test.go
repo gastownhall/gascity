@@ -40,16 +40,22 @@ func (h *contractHarness) tickOnce(t *testing.T) {
 // TestContract_AgentSessionCreate_StaysWorkScopedAcrossTicks (AC-1): a
 // POST /sessions kind=agent row on a multi-session template stays
 // work-scoped across controller ticks: session_origin=ephemeral and
-// work_scoped=true kept, never pool_managed, not a manual session, and its
-// runtime started with GC_SESSION_ORIGIN=ephemeral.
+// work_scoped=true kept, never pool_managed, not a manual session, its
+// runtime started with GC_SESSION_ORIGIN=ephemeral, and still running after
+// the ticks, inside its wake grace.
 func TestContract_AgentSessionCreate_StaysWorkScopedAcrossTicks(t *testing.T) {
 	h := newContractHarness(t)
 	sess := h.createAgentSession(t, "work-scoped")
 	h.tickOnce(t)
 	h.tickOnce(t)
 
-	store := h.cs.CityBeadStore()
-	bead, err := store.Get(sess.Id)
+	if got := h.getSession(t, sess.Id); (got.State != "active" && got.State != "awake") || !got.Running || !h.sp.IsRunning(got.SessionName) {
+		t.Errorf("after two ticks session %s state = %q running = %v (runtime %v), want a commandable running state",
+			got.Id, got.State, got.Running, h.sp.IsRunning(got.SessionName))
+	}
+	// The sessions class store: under split storage it is not the city's
+	// work store.
+	bead, err := h.cs.Stores().Sessions().Get(sess.Id)
 	if err != nil {
 		t.Fatalf("Get(%s): %v", sess.Id, err)
 	}

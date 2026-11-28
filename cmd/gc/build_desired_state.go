@@ -3825,6 +3825,7 @@ func resolveDiscoveredSessionTemplate(bp *agentBuildParams, cfg *config.City, cf
 		return TemplateParams{}, err
 	}
 	tp.ManualSession = isManualSessionInfoForAgent(info, cfgAgent)
+	tp.WorkScoped = info.WorkScoped
 	if keepsOwn {
 		if ownAlias := strings.TrimSpace(info.Alias); ownAlias != "" {
 			// Explicit aliases from `gc session new --alias ...` or an API
@@ -3988,7 +3989,21 @@ func classifyOverlaySession(
 			!sessionAlreadyDesired && !templateDesired && !poolPartialAlive {
 			return v
 		}
-		if !manualSession && (!creating || isStaleCreatingInfoAt(info, now)) && !templateDesired && !pendingCreate && !scaleCheckPartial {
+		// A work-scoped row is not pool capacity, so neither the template's
+		// other desired sessions nor the pool's demand read decide it. Once
+		// its pending create has started it takes the orphan path, which keeps
+		// it while it holds work or was woken within the undesired-wake grace
+		// and reclaims it after (SESSION-RECON-025). Added here, it would be
+		// desired with no wake reason and drain at once, unless it is pinned:
+		// the pin (pin_awake) is its wake reason, so the row stays desired, as
+		// a manual row does, until an unpin hands it back to the orphan path.
+		// The pin keeps the session, not its conversation, which a lost
+		// process still ends (SESSION-RECON-025).
+		takesOrphanPath := !templateDesired && !scaleCheckPartial
+		if info.WorkScoped {
+			takesOrphanPath = strings.TrimSpace(info.PinAwake) != "true"
+		}
+		if !manualSession && (!creating || isStaleCreatingInfoAt(info, now)) && !pendingCreate && takesOrphanPath {
 			return v
 		}
 	}
@@ -4459,6 +4474,7 @@ func realizePoolDesiredSessionsAt(
 		}
 		if keepsOwn {
 			tp.ManualSession = manualSession
+			tp.WorkScoped = sbInfo.WorkScoped
 			if ownAlias := strings.TrimSpace(sbInfo.Alias); ownAlias != "" || !manualSession {
 				// A work-scoped row's alias is the one its create chose, or none.
 				tp.Alias = ownAlias

@@ -385,10 +385,21 @@ func (sm *SupervisorMux) registerCityRoutes() {
 
 	// Sessions (non-stream — stream is the SSE registration below).
 	cityRegister(sm, huma.Operation{
-		OperationID:   "create-session",
-		Method:        http.MethodPost,
-		Path:          "/sessions",
-		Summary:       "Create a session",
+		OperationID: "create-session",
+		Method:      http.MethodPost,
+		Path:        "/sessions",
+		Summary:     "Create a session",
+		Description: "A session's lifetime depends on its kind. A provider session is a manual chat: it runs until a client closes it. " +
+			"An agent session is work-scoped on every agent except a single-session one (max_active_sessions = 1 with no namepool); " +
+			"the legacy POST /v0/sessions creates agent sessions the same way. " +
+			"A work-scoped session can claim work routed to its agent. The controller keeps it while in_progress work, or ready open work, is assigned to it " +
+			"by session ID, session name or alias, and for five minutes after it last woke. After that the controller drains it, " +
+			"interrupting any turn in progress, then stops and closes it. Its initial message is not work. " +
+			"To keep it after its work is done, pin it (POST /v0/city/{cityName}/session/{id}/pin, or gc session pin): " +
+			"the controller keeps a pinned session, and wakes it when it sleeps, until it is unpinned, then reclaims it as above. " +
+			"Unlike a manual session, a work-scoped session, pinned or not, does not keep its conversation through a lost process: " +
+			"after a crash, a dead pane or a host reboot the controller closes it or starts it again in a new conversation. " +
+			"gc session new creates a manual agent session instead.",
 		DefaultStatus: http.StatusAccepted,
 		// 409: a same-key retry while the first create is still being accepted.
 		Errors: []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusServiceUnavailable},
@@ -470,9 +481,12 @@ func (sm *SupervisorMux) registerCityRoutes() {
 			"409 session-conflict refuses a session in a state the controller skips before anything is written; the detail names the raw state and `gc session close`, the command that releases the row. "+
 			"`gc session wake` applies the same rules."))
 	cityPost(sm, "/session/{id}/pin", (*Server).humaHandleSessionPin, errorStatuses(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusServiceUnavailable),
-		describes("Pins the session awake (pin_awake), as gc session pin does; a configured named session not yet materialized is. 409 on a closed session."))
+		describes("Pins the session awake (pin_awake), as gc session pin does; a configured named session not yet materialized is. "+
+			"A pinned work-scoped agent session (see create-session) is kept, and woken when it sleeps, until it is unpinned; "+
+			"the pin does not keep its conversation through a lost process (a crash, a dead pane, a host reboot). 409 on a closed session."))
 	cityPost(sm, "/session/{id}/unpin", (*Server).humaHandleSessionUnpin, errorStatuses(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusServiceUnavailable),
-		describes("Clears the session's pin (pin_awake), as gc session unpin does. 409 on a closed session."))
+		describes("Clears the session's pin (pin_awake), as gc session unpin does. "+
+			"An unpinned work-scoped agent session is reclaimed once it holds no work and was not woken within the last five minutes (see create-session). 409 on a closed session."))
 	cityPost(sm, "/session/{id}/rename", (*Server).humaHandleSessionRename, errorStatuses(http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusServiceUnavailable))
 	// The producer API over a session's conversation lane (DES-O1 §11). A
 	// replayed proposal answers 200 with the same body as a fresh one's 201,

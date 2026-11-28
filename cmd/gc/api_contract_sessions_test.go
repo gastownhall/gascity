@@ -187,7 +187,9 @@ func contractSessionsFamily(t *testing.T, h *contractHarness) {
 	expectStatus(t, "session permission mode", perm, err, http.StatusConflict, http.StatusNotImplemented)
 
 	// Bead assignment resolves a session id to the session's assignee
-	// identifier (its session name).
+	// identifier (session.AssigneeIdentifier). An unaliased agent session on
+	// a multi-session agent is work-scoped and stays ephemeral, so that is its
+	// session bead ID, the identity its claims record (#6324).
 	bead, err := c.CreateBeadWithResponse(ctx, city, &genclient.CreateBeadParams{XGCRequest: contractCSRF},
 		genclient.CreateBeadJSONRequestBody{Title: "contract assigned work"})
 	expectStatus(t, "create bead to assign", bead, err, http.StatusCreated)
@@ -198,8 +200,8 @@ func contractSessionsFamily(t *testing.T, h *contractHarness) {
 	expectStatus(t, "assign bead", assigned, err, http.StatusOK)
 	reread, err := c.GetV0CityByCityNameBeadByIdWithResponse(ctx, city, beadID)
 	expectStatus(t, "reread assigned bead", reread, err, http.StatusOK)
-	if b := mustJSON(t, "reread assigned bead", reread.JSON200, reread); b.Assignee == nil || *b.Assignee != sess.SessionName {
-		t.Fatalf("assignee = %s, want %s", contractBody(reread), sess.SessionName)
+	if b := mustJSON(t, "reread assigned bead", reread.JSON200, reread); b.Assignee == nil || *b.Assignee != sess.Id {
+		t.Fatalf("assignee = %s, want %s", contractBody(reread), sess.Id)
 	}
 
 	// Lifecycle verbs, each checked on the read path.

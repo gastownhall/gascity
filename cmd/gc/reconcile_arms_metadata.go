@@ -151,7 +151,9 @@ func desiredRowIdentity(cfg *config.City, tp TemplateParams, info session.Info, 
 	case id.ManagedPool:
 		id.Owner = alias
 	}
-	if info.PoolSlot == "" {
+	// A work-scoped row keeps no slot either: a client alias with a numeric
+	// suffix (worker-7) is not a pool seat (legacy's sync skips it alike).
+	if info.PoolSlot == "" && !info.WorkScoped {
 		slotKeys := id.Meta
 		if id.AliasWork && id.ManagedPool {
 			slotKeys = id.Guarded

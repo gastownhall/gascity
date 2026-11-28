@@ -2087,11 +2087,11 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 				openBeads = upsertOpenSessionBead(openBeads, indexBySessionName, recovered)
 			}
 		}
-		if !exists && tp.ManualSession {
-			// Manual entries retain sessions discovered during planning; they
-			// are not create requests. A close can win before this fresh store
-			// read. Never replace that terminal conversation with a new bead
-			// carrying its old alias and runtime name.
+		if !exists && (tp.ManualSession || tp.WorkScoped) {
+			// Manual and work-scoped entries retain sessions discovered during
+			// planning; they are not create requests. A close can win before
+			// this fresh store read. Never replace that terminal conversation
+			// with a new bead carrying its old alias and runtime name.
 			continue
 		}
 		if !exists && tp.NamedCanonicalOnly {
