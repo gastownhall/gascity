@@ -173,7 +173,9 @@ func buildRespawnCommand(cfg runtime.Config) []string {
 	return append(args, agentCommandShellArgs(script, cfg)...)
 }
 
-func projectedPodStoreRoot(cfg runtime.Config, podWorkDir string) string {
+// controllerStoreRoot is the controller-side directory holding the session's
+// .beads store.
+func controllerStoreRoot(cfg runtime.Config) string {
 	storeRoot := strings.TrimSpace(cfg.Env["GC_STORE_ROOT"])
 	if storeRoot == "" {
 		storeRoot = strings.TrimSpace(cfg.WorkDir)
@@ -181,7 +183,11 @@ func projectedPodStoreRoot(cfg runtime.Config, podWorkDir string) string {
 	if storeRoot == "" {
 		storeRoot = controllerCityPath(cfg.Env)
 	}
-	storeRoot = remapControllerPathToPod(storeRoot, controllerCityPath(cfg.Env))
+	return storeRoot
+}
+
+func projectedPodStoreRoot(cfg runtime.Config, podWorkDir string) string {
+	storeRoot := remapControllerPathToPod(controllerStoreRoot(cfg), controllerCityPath(cfg.Env))
 	if storeRoot == "" {
 		return podWorkDir
 	}

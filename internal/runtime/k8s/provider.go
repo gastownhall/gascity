@@ -210,6 +210,14 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		_ = waitForDeletion(ctx, p.ops, pod.Name, 30*time.Second)
 	}
 
+	// A staged pod bootstraps its city from the controller's canonical state,
+	// so refuse a ledger target that bootstrap cannot use before any pod exists.
+	if !p.prebaked && cfg.Env["GC_CITY"] != "" {
+		if err := validateStagedLedgerInput(cfg, p.managedServiceHost, p.managedServicePort); err != nil {
+			return fmt.Errorf("session %q has no usable ledger input: %w", name, err)
+		}
+	}
+
 	// Build and create pod.
 	pod, err := buildPod(name, cfg, p)
 	if err != nil {
@@ -255,7 +263,8 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		if ctrlCity != "" {
 			skipRel := cityTemplateSkipRel(workDirStaged, ctrlCity, cfg.WorkDir)
 			if err := initCityInPod(ctx, p.ops, podName, ctrlCity, skipRel); err != nil {
-				fmt.Fprintf(p.stderr, "gc: warning: initCityInPod for %s: %v\n", podName, err) //nolint:errcheck
+				cleanup("city bootstrap failed")
+				return fmt.Errorf("initializing city in pod for session %q: %w", name, err)
 			}
 		}
 	}
@@ -997,12 +1006,49 @@ func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel s
 		return err
 	}
 	// Run gc init --from with GC_DOLT=skip so gc init does not attempt to
-	// start a local Dolt server. Pod sessions consume the projected GC_DOLT_*
-	// connection target through env; they do not rewrite canonical .beads files.
-	_, err := ops.execInPod(ctx, podName, "agent",
-		[]string{"env", "GC_DOLT=skip", "gc", "init", "--from", "/tmp/city-src", "/workspace", "--no-start", "--skip-provider-readiness"}, nil)
-	if err != nil {
+	// start a local Dolt server. The pod's projected GC_DOLT_* connection
+	// target is for sessions, not for init: gc init reads those variables as an
+	// external target and would then demand a database and project id the pod
+	// does not project. The canonical identity travels in the staged .beads
+	// files, and initBeadsInPod points them at the projected endpoint.
+	_, err := ops.execInPod(ctx, podName, "agent", podCityInitCommand(), nil)
+	return err
+}
+
+// podInitExternalTargetEnv names the variables gc init reads as a request for
+// an external beads target (cmd/gc init_hosted_dolt.go).
+var podInitExternalTargetEnv = []string{
+	"GC_DOLT_HOST", "GC_DOLT_PORT", "GC_DOLT_USER", "GC_DOLT_DATABASE",
+	"GC_BEADS_PROJECT_ID", "GC_BEADS_TRANSPORT", "GC_BEADS_TARGET",
+}
+
+// podCityInitCommand is the pod-local gc init invocation, with the projected
+// external-target selectors removed from its environment.
+func podCityInitCommand() []string {
+	cmd := []string{"env"}
+	for _, name := range podInitExternalTargetEnv {
+		cmd = append(cmd, "-u", name)
+	}
+	return append(cmd, "GC_DOLT=skip", "gc", "init", "--from", "/tmp/city-src", podWorkspaceRoot, "--no-start", "--skip-provider-readiness")
+}
+
+// validateStagedLedgerInput rejects a projected Dolt target the pod cannot
+// bootstrap against: a non-numeric port, or no issue prefix when the staged
+// city carries no canonical .beads/metadata.json to take the pod's binding from.
+// Without a projected Dolt target there is nothing to validate.
+func validateStagedLedgerInput(cfg runtime.Config, managedHost, managedPort string) error {
+	projected, err := projectedPodDoltEnv(cfg.Env, managedHost, managedPort)
+	if err != nil || len(projected) == 0 {
 		return err
+	}
+	if port, err := strconv.Atoi(projected["GC_DOLT_PORT"]); err != nil || port <= 0 {
+		return fmt.Errorf("invalid projected GC_DOLT_PORT %q", projected["GC_DOLT_PORT"])
+	}
+	if strings.TrimSpace(cfg.Env["GC_BEADS_PREFIX"]) != "" {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(controllerStoreRoot(cfg), ".beads", "metadata.json")); err != nil {
+		return fmt.Errorf("missing projected GC_BEADS_PREFIX and no canonical .beads/metadata.json in %s: %w", controllerStoreRoot(cfg), err)
 	}
 	return nil
 }
@@ -1072,10 +1118,9 @@ func initBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime
 	doltHost := projected["GC_DOLT_HOST"]
 	doltPort := projected["GC_DOLT_PORT"]
 	storeRoot := projectedPodStoreRoot(cfg, workDir)
+	// The prefix is only needed to bootstrap a missing .beads; patching the
+	// canonical metadata gc init copied in keeps its own prefix.
 	prefix := strings.TrimSpace(cfg.Env["GC_BEADS_PREFIX"])
-	if prefix == "" {
-		return fmt.Errorf("missing projected GC_BEADS_PREFIX")
-	}
 
 	portNum, err := strconv.Atoi(doltPort)
 	if err != nil {
@@ -1104,6 +1149,7 @@ func initBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime
 			`p=json.loads(sys.stdin.read()); m.update(p); m.pop('project_id', None); `+
 			`json.dump(m,open('.beads/metadata.json','w'),indent=2)"; `+
 			`else PREFIX=$(echo '%s' | base64 -d) && `+
+			`if [ -z "$PREFIX" ]; then echo "missing GC_BEADS_PREFIX and no .beads/metadata.json" >&2; exit 1; fi && `+
 			`DOLT_HOST=$(echo '%s' | base64 -d) && `+
 			`DOLT_PORT=$(echo '%s' | base64 -d) && `+
 			`yes | BEADS_DIR="$WD/.beads" bd init --server --server-host "$DOLT_HOST" --server-port "$DOLT_PORT" -p "$PREFIX" --skip-hooks --skip-agents; fi`,
