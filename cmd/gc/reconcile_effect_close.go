@@ -86,8 +86,8 @@ func asClose(sec section) section {
 
 // strandedOnlyProbe reads, for an orphan whose L5 still finds work after
 // its release, whether every claim left is one no lane serves under the
-// cascade's rule: an orphaned orphan's close then lands over them (closeStep
-// decides which), and the cascade keeps, stamps and alerts on them (O5,
+// cascade's rule, or one its formula pinned to the seat: an orphaned
+// orphan's close then lands over them (closeStep decides which), and the cascade keeps, stamps and alerts on them (O5,
 // revised).
 func strandedOnlyProbe(_ context.Context, r effectReads, v txView) (bool, error) {
 	c := v.It.Closing
