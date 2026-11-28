@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1189,6 +1190,19 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		// workflow re-check below spends any more store time.
 		landedAt := ops.nowOrWallClock()
 		if err != nil {
+			if ok && errors.Is(err, beads.ErrMetadataParse) {
+				// The claim landed on a bead whose stored gc.exclude_claimants
+				// is not a string: no one can tell whom it excludes, so it
+				// excludes this session. Give it back and try the next one.
+				fmt.Fprintf(stderr, "gc hook --claim: claimed %s but its canonical bead is malformed: %v\n", candidate.ID, err) //nolint:errcheck
+				if strings.TrimSpace(claimed.ID) == "" {
+					claimed.ID = candidate.ID
+				}
+				if !releaseExcludedHookClaim(claimed, opts, ops, dir, stderr) {
+					return hookClaimResult{terminal: true, code: 1}
+				}
+				continue
+			}
 			if ok {
 				// The atomic mutation committed, but its canonical readback failed.
 				// Stop immediately: trying another candidate or draining would strand
@@ -1462,6 +1476,12 @@ func certifyHookAdoption(bead beads.Bead, opts hookClaimOptions, ops hookClaimOp
 	ctx, cancel := context.WithTimeout(context.Background(), hookClaimMutationTimeout)
 	defer cancel()
 	canonical, err := ops.ReadWorkMeta(ctx, dir, opts.Env, beadID, opts.Assignee)
+	if errors.Is(err, beads.ErrMetadataParse) {
+		// The readback was made and its gc.exclude_claimants names no one
+		// as text: positive evidence the bead is not safely this session's.
+		_, _ = fmt.Fprintf(stderr, "gc hook --claim: refusing to re-serve %s: its canonical bead is malformed: %v\n", beadID, err)
+		return hookAdoptionRefused, ""
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "gc hook --claim: adopting %s without a canonical ownership readback: %v\n", beadID, err) //nolint:errcheck
 		return hookAdoptionUnverified, ""
@@ -4382,10 +4402,12 @@ type hookClaimSkip struct {
 //
 // Non-string *metadata* values are already tolerated one layer down:
 // beads.Bead.Metadata is a StringMap that coerces them to their JSON text form,
-// so a nested-object or boolean metadata value decodes fine and is never
-// skipped. The per-element split guards the batch against type errors OUTSIDE
-// metadata (e.g. a numeric "status"), which that coercion does not repair and
-// which would otherwise fail the whole-slice unmarshal and drop every bead.
+// so a nested-object or boolean metadata value decodes fine. The one exception
+// is gc.exclude_claimants: coerced to text, a non-string value names no
+// claimant and the exclusion would fail open, so such a row is skipped. The
+// per-element split guards the batch against type errors OUTSIDE metadata
+// (e.g. a numeric "status"), which that coercion does not repair and which
+// would otherwise fail the whole-slice unmarshal and drop every bead.
 func decodeHookClaimBeads(output string) ([]beads.Bead, []hookClaimSkip, error) {
 	output = strings.TrimSpace(output)
 	if output == "" {
@@ -4415,9 +4437,29 @@ func decodeHookClaimBeads(output string) ([]beads.Bead, []hookClaimSkip, error) 
 			skipped = append(skipped, hookClaimSkip{ID: hookClaimBeadIDForLog(raw), Err: err})
 			continue
 		}
+		if err := checkHookClaimExcludeClaimants(raw); err != nil {
+			skipped = append(skipped, hookClaimSkip{ID: hookClaimBeadIDForLog(raw), Err: err})
+			continue
+		}
 		candidates = append(candidates, bead)
 	}
 	return candidates, skipped, nil
+}
+
+// checkHookClaimExcludeClaimants rejects a work_query element whose stored
+// gc.exclude_claimants is not a JSON string. The element already decoded as a
+// bead, so its metadata, when present, is a JSON object.
+func checkHookClaimExcludeClaimants(raw json.RawMessage) error {
+	if !bytes.Contains(raw, []byte(beadmeta.ExcludeClaimantsMetadataKey)) {
+		return nil
+	}
+	var probe struct {
+		Metadata map[string]json.RawMessage `json:"metadata"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return err
+	}
+	return beads.CheckExcludeClaimantsMetadata(probe.Metadata)
 }
 
 // hookClaimBeadIDForLog best-effort extracts a bead id from a raw work_query

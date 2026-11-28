@@ -243,9 +243,13 @@ func jqMeta(key string) string {
 // (GC_SESSION_ID, GC_SESSION_NAME, GC_ALIAS, GC_AGENT), so the predicate needs
 // no per-tier variable and is inert on the reconciler's identity-free runs: an
 // excluded bead is still demand for its pool, because another seat can claim it.
+// A present value that is not a JSON string names no claimant as text, so it
+// excludes every claimant rather than failing open.
 func excludedClaimantJQPredicate() string {
-	return `((` + jqMeta(beadmeta.ExcludeClaimantsMetadataKey) + ` | tostring | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $gc_ex | ` +
-		`[$ENV.GC_SESSION_ID, $ENV.GC_SESSION_NAME, $ENV.GC_ALIAS, $ENV.GC_AGENT] | any(.[]; (. // "") as $gc_id | $gc_id != "" and any($gc_ex[]; . == $gc_id)))`
+	key := beadmeta.ExcludeClaimantsMetadataKey
+	return `(((.metadata | objects | has("` + key + `") and ((.["` + key + `"] | type) != "string")) // false) or ` +
+		`((` + jqMeta(key) + ` | tostring | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $gc_ex | ` +
+		`[$ENV.GC_SESSION_ID, $ENV.GC_SESSION_NAME, $ENV.GC_ALIAS, $ENV.GC_AGENT] | any(.[]; (. // "") as $gc_id | $gc_id != "" and any($gc_ex[]; . == $gc_id))))`
 }
 
 // excludeClaimantsJQClause returns a jq select(...) clause dropping rows that
