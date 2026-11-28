@@ -823,3 +823,75 @@ func TestReleaseHeldRetryControlFailSettlesAsToday(t *testing.T) {
 		t.Fatalf("root = %s outcome=%q, want closed fail:\n%s", root.Status, root.Metadata[beadmeta.OutcomeMetadataKey], memberReport(t, run.store, run.rootID))
 	}
 }
+
+func TestHeldRetryControlYieldsToCanceledOrSettledRoot(t *testing.T) {
+	t.Parallel()
+	roots := []struct {
+		name        string
+		terminate   func(t *testing.T, store beads.Store, rootID string)
+		wantOutcome string
+	}{
+		{
+			name: "cancel requested",
+			terminate: func(t *testing.T, store beads.Store, rootID string) {
+				t.Helper()
+				if err := store.SetMetadata(rootID, beadmeta.CancelRequestedMetadataKey, "true"); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantOutcome: beadmeta.OutcomeCanceled,
+		},
+		{
+			name: "outcome canceled",
+			terminate: func(t *testing.T, store beads.Store, rootID string) {
+				t.Helper()
+				if err := store.SetMetadata(rootID, beadmeta.OutcomeMetadataKey, beadmeta.OutcomeCanceled); err != nil {
+					t.Fatal(err)
+				}
+				mustClose(t, store, rootID)
+			},
+			wantOutcome: beadmeta.OutcomeCanceled,
+		},
+		{
+			name: "closed by an operator",
+			terminate: func(t *testing.T, store beads.Store, rootID string) {
+				t.Helper()
+				mustClose(t, store, rootID)
+			},
+			wantOutcome: beadmeta.OutcomeSkipped,
+		},
+	}
+	for _, root := range roots {
+		for _, release := range []string{"", beadmeta.HoldReleaseRetry, beadmeta.HoldReleaseFail} {
+			name := root.name + "/no release"
+			if release != "" {
+				name = root.name + "/release " + release
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				store := beads.NewMemStore()
+				fx := newHeldRetryFixture(t, store, "1", hardFailMeta("approval_stale"))
+				_, err := ProcessControl(beadstest.Graph(store), fx.control, ProcessOptions{Work: beadstest.Work(store)})
+				requireHeldRefusal(t, err, fx.control.ID, "approval_stale")
+				if release != "" {
+					if err := ReleaseHeldControl(beadstest.Graph(store), fx.control.ID, release); err != nil {
+						t.Fatalf("ReleaseHeldControl(%s): %v", release, err)
+					}
+				}
+				root.terminate(t, store, fx.root.ID)
+
+				if _, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, fx.control.ID), ProcessOptions{Work: beadstest.Work(store)}); err != nil {
+					t.Fatalf("ProcessControl under a terminal root: %v", err)
+				}
+				got := mustGet(t, store, fx.control.ID)
+				if got.Status != "closed" || got.Metadata[beadmeta.OutcomeMetadataKey] != root.wantOutcome {
+					t.Fatalf("control = %s outcome=%q, want closed %s", got.Status, got.Metadata[beadmeta.OutcomeMetadataKey], root.wantOutcome)
+				}
+				if got := got.Metadata[beadmeta.FinalDispositionMetadataKey]; got == beadmeta.DispositionHardFail {
+					t.Fatalf("control final disposition = %q, want the root gate's close, not a hard fail", got)
+				}
+				requireNoAttemptRef(t, store, "mol-test.approve.attempt.2")
+			})
+		}
+	}
+}
