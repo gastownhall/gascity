@@ -203,6 +203,67 @@ func TestExtMsgOutboundPeerNotifyUsesRegisteredCommandNamespace(t *testing.T) {
 	}
 }
 
+// replyNSProviderReplyBlock is the provider-derived reply block gc rendered
+// before command namespaces existed, up to the per-recipient handle.
+const replyNSProviderReplyBlock = "To reply in Slack, write your response to a file and run:\n" +
+	"  gc slack reply-current --conversation-id C123 --body-file <path>\n" +
+	"Prefix your reply with your agent handle in bold"
+
+func TestExtMsgInboundNotifyFallsBackToProviderWithoutCommandNamespace(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, fs *fakeState, srv *Server)
+	}{
+		{
+			name: "registered without command_namespace",
+			setup: func(t *testing.T, fs *fakeState, srv *Server) {
+				mustRegisterReplyNSAdapter(t, fs, srv, replyNSAdapterBody(replyNSProvider, replyNSAccount, nil))
+			},
+		},
+		{
+			name:  "no adapter registered for the key",
+			setup: func(*testing.T, *fakeState, *Server) {},
+		},
+		{
+			name: "adapter registered for a different account",
+			setup: func(t *testing.T, fs *fakeState, srv *Server) {
+				mustRegisterReplyNSAdapter(t, fs, srv, replyNSAdapterBody(replyNSProvider, "T-other", strPtr(replyNSDeclared)))
+			},
+		},
+		{
+			name: "adapter registered for a different provider",
+			setup: func(t *testing.T, fs *fakeState, srv *Server) {
+				mustRegisterReplyNSAdapter(t, fs, srv, replyNSAdapterBody("discord", replyNSAccount, strPtr(replyNSDeclared)))
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, srv, _, member := newReplyNSFixture(t)
+			tc.setup(t, fs, srv)
+
+			postReplyNSInbound(t, fs, srv, "msg-fallback-1", "fallback hello")
+
+			notice := singleNudgeFor(t, fs, member.SessionName, "fallback hello")
+			if !strings.Contains(notice, replyNSProviderReplyBlock) {
+				t.Fatalf("notice reply block differs from the provider-derived block %q:\n%s", replyNSProviderReplyBlock, notice)
+			}
+		})
+	}
+
+	t.Run("nil adapter registry", func(t *testing.T) {
+		fs, srv, _, member := newReplyNSFixture(t)
+		fs.adapterReg = nil
+
+		srv.extmsgNotifyMembers(context.Background(), replyNSConversation(), "Alice", "human", "no registry hello", "", "")
+
+		notice := singleNudgeFor(t, fs, member.SessionName, "no registry hello")
+		if !strings.Contains(notice, replyNSProviderReplyBlock) {
+			t.Fatalf("notice reply block differs from the provider-derived block %q:\n%s", replyNSProviderReplyBlock, notice)
+		}
+	})
+}
+
 func TestFormatExtmsgNotifyReminderCommandNamespace(t *testing.T) {
 	cases := []struct {
 		name          string
