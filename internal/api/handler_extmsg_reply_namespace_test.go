@@ -176,3 +176,66 @@ func TestFormatExtmsgNotifyReminderCommandNamespace(t *testing.T) {
 		t.Fatalf("undeclared namespace must fall back to the lowercased provider:\n%s", got)
 	}
 }
+
+// TestExtMsgOutboundPeerNotifyUsesRegisteredCommandNamespace covers AC-2 of
+// gastownhall/gascity#5166: a reply published through POST /extmsg/outbound
+// notifies the conversation's other members on the same notify path the
+// inbound notice uses, so their notice must also carry the adapter's
+// declared command namespace rather than the provider-derived command.
+func TestExtMsgOutboundPeerNotifyUsesRegisteredCommandNamespace(t *testing.T) {
+	fs := newSessionFakeState(t)
+	srv := New(fs)
+	t.Cleanup(srv.waitForBackground)
+	services := extmsg.NewServices(beadstest.Mail(fs.cityBeadStore), beadstest.Sessions(fs.cityBeadStore))
+	fs.extmsgSvc = &services
+	registry := extmsg.NewAdapterRegistry()
+	registry.RegisterWithCommandNamespace(extmsg.AdapterKey{Provider: "slack", AccountID: "T1"}, &testExtMsgAdapter{}, "slack-channel")
+	fs.adapterReg = registry
+
+	source := createTestSession(t, fs.cityBeadStore, fs.sp, "Publisher")
+	member := createTestSession(t, fs.cityBeadStore, fs.sp, "Member")
+	ref := extmsg.ConversationRef{
+		ScopeID:        "T1",
+		Provider:       "slack",
+		AccountID:      "T1",
+		ConversationID: "C123",
+		Kind:           extmsg.ConversationDM,
+	}
+	caller := extmsg.Caller{Kind: extmsg.CallerController, ID: "test"}
+	now := time.Now().UTC()
+	if _, err := services.Bindings.Bind(context.Background(), caller, extmsg.BindInput{
+		Conversation: ref,
+		SessionID:    source.ID,
+		Now:          now,
+	}); err != nil {
+		t.Fatalf("Bind(source): %v", err)
+	}
+	if _, err := services.Transcript.EnsureMembership(context.Background(), extmsg.EnsureMembershipInput{
+		Caller:         caller,
+		Conversation:   ref,
+		SessionID:      member.ID,
+		BackfillPolicy: extmsg.MembershipBackfillSinceJoin,
+		Owner:          extmsg.MembershipOwnerManual,
+		Now:            now,
+	}); err != nil {
+		t.Fatalf("EnsureMembership(member): %v", err)
+	}
+
+	rec := postExtMsg(t, fs, srv, "/extmsg/outbound", map[string]any{
+		"session_id":   source.ID,
+		"conversation": conversationBody(ref),
+		"text":         "reply from the bound agent",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("outbound: status = %d, want 200; body: %s", rec.Code, rec.Body.String())
+	}
+	srv.waitForBackground()
+
+	nudge := nudgeForSession(t, fs, member.SessionName, "outbound peer notice")
+	if !strings.Contains(nudge, "gc slack-channel reply-current --conversation-id C123 --body-file <path>") {
+		t.Fatalf("peer notice missing declared-namespace reply command:\n%s", nudge)
+	}
+	if strings.Contains(nudge, "gc slack reply-current") {
+		t.Fatalf("peer notice names the provider-derived command that does not exist in a slack-channel city:\n%s", nudge)
+	}
+}
