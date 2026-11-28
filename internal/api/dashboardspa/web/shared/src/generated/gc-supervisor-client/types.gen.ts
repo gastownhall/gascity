@@ -6468,11 +6468,11 @@ export type StrandedClaim = {
      */
     bead_id: string;
     /**
-     * Why it was kept: unserved-route.
+     * Why it was kept: unserved-route (no lane serves its route), seat-bound (a declared continuation pin holds it to the seat), or budget (the release ran out of time to write it).
      */
     reason: string;
     /**
-     * The route the claim would be released into, when it has one: no configured agent serves it.
+     * The route the claim would be released into, when it has one and no lane serves it: a seat-bound claim carries none, its route is served.
      */
     route?: string;
 };

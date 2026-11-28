@@ -1,10 +1,16 @@
 package main
 
 import (
+	"encoding/json"
+	"io"
 	"testing"
+	"time"
 
+	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // everyReleasePath is the eight rows of releasePolicies, by name.
@@ -124,5 +130,102 @@ func TestReleaseListedKeepsAContinuationPinnedClaimOnEveryPath(t *testing.T) {
 				t.Fatalf("writes on the pinned claim = %d, want none: keeping it writes nothing", store.writes)
 			}
 		})
+	}
+}
+
+// assertPinStranded checks a pinned claim a stranding close kept: still
+// assigned to the closed seat with its status, stamped as the seat's
+// stranded claim.
+func assertPinStranded(t *testing.T, store *beads.MemStore, pin beads.Bead, status, seat string) {
+	t.Helper()
+	got, err := store.Get(pin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != status || got.Assignee != seat {
+		t.Fatalf("pin %s: status=%q assignee=%q, want kept %s on %s", pin.ID, got.Status, got.Assignee, status, seat)
+	}
+	if got.Metadata[beadmeta.StrandedMetadataKey] != "true" ||
+		got.Metadata[beadmeta.StrandedSessionMetadataKey] != seat ||
+		got.Metadata[beadmeta.StrandedAssigneeMetadataKey] != seat {
+		t.Fatalf("pin %s stamp = %v, want stranded on %s as its own assignee", pin.ID, got.Metadata, seat)
+	}
+}
+
+// pinnedAlertReason reads the one session.stranded_claims event rec recorded
+// and returns its entry naming pin.
+func pinnedAlertReason(t *testing.T, rec *events.Fake, pin string) api.StrandedClaim {
+	t.Helper()
+	evts, err := rec.List(events.Filter{Type: events.SessionStrandedClaims})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evts) != 1 {
+		t.Fatalf("session.stranded_claims events = %d, want 1", len(evts))
+	}
+	var p api.SessionStrandedClaimsPayload
+	if err := json.Unmarshal(evts[0].Payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	for _, cl := range p.Claims {
+		if cl.BeadID == pin {
+			return cl
+		}
+	}
+	t.Fatalf("alert claims = %+v, want %s named", p.Claims, pin)
+	return api.StrandedClaim{}
+}
+
+// A close cascade over a seat holding a continuation pin lands (O5: a close
+// never refuses over kept claims), keeps the pin on the closed seat, stamps
+// it as the seat's stranded claim, and names it in session.stranded_claims
+// with reason seat-bound and no route: its route is served; the pin is what
+// keeps it (ga-ll6s8s AC-3).
+func TestCloseCascadeStrandsAContinuationPinnedClaim(t *testing.T) {
+	now := time.Date(2026, 10, 10, 12, 0, 0, 0, time.UTC)
+	c := newStrandCity(t, "open", nil)
+	pin := createWork(t, c.store, "open", c.seat.ID, map[string]string{
+		beadmeta.RoutedToMetadataKey:          "repo/other",
+		beadmeta.ContinuationGroupMetadataKey: "main",
+		beadmeta.SessionAffinityMetadataKey:   "require",
+	})
+	if !closeBead(c.store, c.sw(), c.info(), "orphaned", now, io.Discard) {
+		t.Fatal("the close refused over a continuation pin")
+	}
+	assertPinStranded(t, c.store, pin, "open", c.seat.ID)
+	// The strand table itself is unchanged: the served control released,
+	// every claim no lane serves kept (TestReleasePathsKeepEveryStrand).
+	c.assertStrandTable(t, "open")
+	if cl := pinnedAlertReason(t, c.rec, pin.ID); cl.Reason != keptSeatBound || cl.Route != "" {
+		t.Fatalf("alert entry for the pin = %+v, want reason %q and no route", cl, keptSeatBound)
+	}
+}
+
+// Retiring a removed named session keeps its continuation pin on the retired
+// seat, stamps it, and names it with reason seat-bound (ga-ll6s8s AC-3).
+func TestRetiringASessionStrandsItsContinuationPinnedClaim(t *testing.T) {
+	store := beads.NewMemStore()
+	now := time.Date(2026, 10, 10, 12, 0, 0, 0, time.UTC)
+	b, err := store.Create(beads.Bead{Title: "retired reviewer", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: map[string]string{
+		"session_name": "reviewer-runtime", "template": "worker", "state": "asleep",
+		namedSessionMetadataKey: "true", namedSessionIdentityMetadata: "reviewer", namedSessionModeMetadata: "on_demand",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := createWork(t, store, "in_progress", b.ID, map[string]string{
+		beadmeta.RoutedToMetadataKey:          "worker",
+		beadmeta.ContinuationGroupMetadataKey: "main",
+		beadmeta.SessionAffinityMetadataKey:   "require",
+	})
+	rec := events.NewFake()
+	sw := testSeatWork(t.TempDir(), servingCity("worker"), store, nil)
+	sw.alerts = &strandedClaimAlerts{rec: rec}
+	if !retireRemovedConfiguredNamedSessionBead(t.TempDir(), store, sw, runtime.NewFake(), b, now, io.Discard) {
+		t.Fatal("retire failed")
+	}
+	assertPinStranded(t, store, pin, "in_progress", b.ID)
+	if cl := pinnedAlertReason(t, rec, pin.ID); cl.Reason != keptSeatBound || cl.Route != "" {
+		t.Fatalf("alert entry for the pin = %+v, want reason %q and no route", cl, keptSeatBound)
 	}
 }

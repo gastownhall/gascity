@@ -279,15 +279,22 @@ type ReleaseOutcome struct {
 	Refused                bool              // RefuseStarted refused the release: Kept are the started claims
 }
 
-// strandedClaim is one claim kept because no lane serves it.
+// strandedClaim is one claim kept on its seat: no lane serves it, or a
+// declared continuation pin holds it there.
 type strandedClaim struct{ id, route, reason string }
 
-// Unserved are the claims kept because no lane serves them, by ID.
-func (o ReleaseOutcome) Unserved() []strandedClaim {
+// Stranded are the claims the release kept stranded on the seat, by ID: a
+// claim no lane serves carries the route it would take; a claim a declared
+// continuation pin keeps there carries none — its route is served, the pin is
+// what keeps it.
+func (o ReleaseOutcome) Stranded() []strandedClaim {
 	var out []strandedClaim
 	for _, k := range o.Kept {
-		if id := k.bead.ID; o.Why[id] == keptUnservedRoute {
+		switch id := k.bead.ID; o.Why[id] {
+		case keptUnservedRoute:
 			out = append(out, strandedClaim{id: id, route: o.Route[id], reason: keptUnservedRoute})
+		case keptSeatBound:
+			out = append(out, strandedClaim{id: id, reason: keptSeatBound})
 		}
 	}
 	slices.SortFunc(out, func(a, b strandedClaim) int { return strings.Compare(a.id, b.id) })
@@ -491,13 +498,14 @@ func onlyStrandedWork(sw *SeatWork, info sessionpkg.Info) bool {
 	return stranded(sw.snapshot(q, false)) && stranded(sw.fresh(scope).match(q, false))
 }
 
-// strand marks each claim out kept because no lane serves it as stranded
-// on seat's closed row, as assigned when it was kept (stampStranded), which
-// the detector reads, and alerts on them for the close kind; a close that
-// kept none ends the seat's episode. A stamp that fails is logged: the claim
+// strand marks each claim out kept stranded — no lane serves it, or a
+// declared continuation pin holds it to the seat — as stranded on seat's
+// closed row, as assigned when it was kept (stampStranded), which the
+// detector reads, and alerts on them for the close kind; a close that kept
+// none ends the seat's episode. A stamp that fails is logged: the claim
 // still stays, and the close's own alert names it.
 func strand(alerts *strandedClaimAlerts, seat releaseSeat, kind string, out ReleaseOutcome, now time.Time, stderr io.Writer) {
-	claims := out.Unserved() // none ends the seat's episode
+	claims := out.Stranded() // none ends the seat's episode
 	left := make(map[string]seatWorkHit, len(out.Kept)+len(out.Failed))
 	for _, k := range out.Kept {
 		left[k.bead.ID] = k
@@ -521,7 +529,8 @@ func strand(alerts *strandedClaimAlerts, seat releaseSeat, kind string, out Rele
 }
 
 // strandedClaimAlerts raises session.stranded_claims for claims a seat
-// keeps because no lane serves them, once its row is closed (or retired):
+// keeps once its row is closed (or retired) — no lane serves them, or a
+// declared continuation pin holds them to the seat:
 // stranded work, which no sweep releases. It alerts when the operation that
 // closed the seat completes (observe), and the detector (detectStrandedClaims)
 // observes again on D6's cadence while the claims stay on the closed row: an
@@ -586,7 +595,7 @@ func (a *strandedClaimAlerts) observe(seat releaseSeat, kind string, claims []st
 		Type:      events.SessionStrandedClaims,
 		Actor:     "gc",
 		Subject:   seat.id,
-		Message:   fmt.Sprintf("%s session %s left %d claim(s) no lane serves assigned to it: %s", kind, seat.id, len(claims), set),
+		Message:   fmt.Sprintf("%s session %s left %d stranded claim(s) assigned to it: %s", kind, seat.id, len(claims), set),
 		SessionID: seat.id,
 		Payload:   api.SessionStrandedClaimsPayloadJSON(seat.id, seat.name, seat.template, kind, payload),
 	})

@@ -1367,7 +1367,8 @@ func releaseDrainAckClaims(legs WorkLegs, sessionBead beads.Bead, refuseStarted 
 }
 
 // logRelease reports what a release could not do: a failed read, a failed
-// write and a claim kept because no lane serves it.
+// write, a claim kept because no lane serves it, and a claim a continuation
+// pin keeps on the seat.
 func logRelease(stderr io.Writer, kind, sessionID string, out ReleaseOutcome, err error) {
 	if err != nil {
 		fmt.Fprintf(stderr, "session beads: releasing work held by %s session %s: %v\n", kind, sessionID, err) //nolint:errcheck
@@ -1375,7 +1376,11 @@ func logRelease(stderr io.Writer, kind, sessionID string, out ReleaseOutcome, er
 	for _, c := range out.Failed {
 		fmt.Fprintf(stderr, "session beads: releasing claim %s held by %s session %s: %s\n", c.bead.ID, kind, sessionID, out.Why[c.bead.ID]) //nolint:errcheck
 	}
-	for _, c := range out.Unserved() {
+	for _, c := range out.Stranded() {
+		if c.reason == keptSeatBound {
+			fmt.Fprintf(stderr, "session beads: %s session %s keeps claim %s: a declared continuation pin holds it to the seat\n", kind, sessionID, c.id) //nolint:errcheck
+			continue
+		}
 		fmt.Fprintf(stderr, "session beads: %s session %s keeps claim %s: no lane serves route %q\n", kind, sessionID, c.id, c.route) //nolint:errcheck
 	}
 }
