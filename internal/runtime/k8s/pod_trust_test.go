@@ -39,12 +39,14 @@ func TestPodClaudeTrustBeforeLaunch(t *testing.T) {
 		{"first city launch", "", false, false, false},
 		{"prebaked city existing config", "", true, false, true},
 		{"staged rig", "rigs/team", false, false, true},
-		{"staged per-bead custom config", "rigs/team/.gc/worktrees/qa-1", false, true, true},
+		{"staged per-bead host config dir ignored", "rigs/team/.gc/worktrees/qa-1", false, true, true},
 		{"prebaked per-bead", "rigs/team/.gc/worktrees/qa-1", true, false, true},
-		{"prebaked rig custom config", "rigs/team", true, true, true},
+		{"prebaked rig host config dir ignored", "rigs/team", true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fixture := newPodTrustFixture(t, tc.rel, tc.custom, tc.existing)
+			// Every row expects the pod default state path: a controller-host
+			// CLAUDE_CONFIG_DIR set below must not reach the pod.
+			fixture := newPodTrustFixture(t, tc.rel, tc.existing)
 			if !tc.prebaked {
 				if err := os.WriteFile(filepath.Join(fixture.workspace, ".gc-workspace-ready"), []byte("ready"), 0o644); err != nil {
 					t.Fatal(err)
@@ -56,7 +58,7 @@ func TestPodClaudeTrustBeforeLaunch(t *testing.T) {
 				"GC_CITY": "/controller-city", "GC_AGENT": "test-worker", "HOME": fixture.home,
 			}, ProcessNames: []string{"claude"}}
 			if tc.custom {
-				cfg.Env["CLAUDE_CONFIG_DIR"] = filepath.Dir(fixture.statePath)
+				cfg.Env["CLAUDE_CONFIG_DIR"] = "/controller-host/claude-account"
 			}
 			pod, err := buildPod("trust-test", cfg, p)
 			if err != nil {
@@ -89,7 +91,7 @@ type podTrustRunner func(podTrustFixture, []string, string, bool) (string, error
 
 func checkPodUnpreparedLaunch(t *testing.T, run podTrustRunner, command string, optOut bool) {
 	t.Helper()
-	fixture := newPodTrustFixture(t, "rigs/team", false, true)
+	fixture := newPodTrustFixture(t, "rigs/team", true)
 	before, err := os.ReadFile(fixture.statePath)
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +128,7 @@ func checkPodUnpreparedLaunch(t *testing.T, run podTrustRunner, command string, 
 // carry the trust record; $HOME/.claude/.claude.json is not read.
 func checkPodTrustDynamicUser(t *testing.T, run podTrustRunner) {
 	t.Helper()
-	fixture := newPodTrustFixture(t, "rigs/team", false, true)
+	fixture := newPodTrustFixture(t, "rigs/team", true)
 	fixture.statePath = filepath.Join(fixture.home, ".claude.json")
 	if err := os.Remove(filepath.Join(fixture.home, ".claude", ".claude.json")); err != nil {
 		t.Fatal(err)
@@ -182,7 +184,7 @@ exec env -i HOME="$HOME" PATH="$PATH" K8S_TRUST_PROBE="$K8S_TRUST_PROBE" K8S_TRU
 // Trusting some other directory must not make the assigned workspace ready.
 func checkPodTrustWrongDirectory(t *testing.T, run podTrustRunner) {
 	t.Helper()
-	fixture := newPodTrustFixture(t, "rigs/team", false, true)
+	fixture := newPodTrustFixture(t, "rigs/team", true)
 	if err := os.MkdirAll(fixture.workDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -226,24 +228,24 @@ func TestPodTrustProbe(_ *testing.T) {
 }
 
 type podTrustFixture struct {
-	existing, custom                                              bool
+	existing                                                      bool
 	workspace, workDir, home, secret, bin, statePath, credentials string
 	original                                                      map[string]any
 	environment                                                   []string
 }
 
-func newPodTrustFixture(t *testing.T, rel string, custom, existing bool) podTrustFixture {
+func newPodTrustFixture(t *testing.T, rel string, existing bool) podTrustFixture {
 	t.Helper()
 	base := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(base); err == nil {
+		base = resolved
+	}
 	f := podTrustFixture{
 		workspace: filepath.Join(base, "workspace"), home: filepath.Join(base, "home"),
-		secret: filepath.Join(base, "secret"), bin: filepath.Join(base, "bin"), existing: existing, custom: custom,
+		secret: filepath.Join(base, "secret"), bin: filepath.Join(base, "bin"), existing: existing,
 	}
 	f.workDir = filepath.Join(f.workspace, rel)
 	f.statePath = filepath.Join(f.home, ".claude", ".claude.json")
-	if custom {
-		f.statePath = filepath.Join(base, "custom-claude", ".claude.json")
-	}
 	for _, dir := range []string{f.workspace, f.home, f.secret, f.bin, filepath.Dir(f.statePath)} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
@@ -257,9 +259,6 @@ func newPodTrustFixture(t *testing.T, rel string, custom, existing bool) podTrus
 	}
 	f.credentials = filepath.Join(f.secret, ".credentials.json")
 	write(f.credentials, `{"fixtureCredential":"must-survive"}`, 0o600)
-	if custom {
-		write(filepath.Join(filepath.Dir(f.statePath), ".credentials.json"), `{"fixtureCredential":"custom-must-survive"}`, 0o600)
-	}
 	f.original = map[string]any{"theme": "keep", "projects": map[string]any{
 		"/outside/keep":    map[string]any{"hasTrustDialogAccepted": false, "customSetting": "keep"},
 		"/already/trusted": map[string]any{"hasTrustDialogAccepted": true, "customSetting": "keep"},
@@ -371,11 +370,13 @@ func (f podTrustFixture) assertPreserved(t *testing.T) {
 	if err != nil || string(credentials) != `{"fixtureCredential":"must-survive"}` {
 		t.Errorf("launch changed the mounted credential source (read error %v)", err)
 	}
-	if f.custom {
-		credentials, err = os.ReadFile(filepath.Join(filepath.Dir(f.statePath), ".credentials.json"))
-		if err != nil || string(credentials) != `{"fixtureCredential":"custom-must-survive"}` {
-			t.Errorf("launch changed user-supplied provider credentials (read error %v)", err)
-		}
+}
+
+// TestClaudeTrustPrepHasNoSingleQuote keeps claudeTrustPrep safe inside the
+// single-quoted printf argument of agentLaunchFileWriteTrusted.
+func TestClaudeTrustPrepHasNoSingleQuote(t *testing.T) {
+	if strings.Contains(claudeTrustPrep, "'") {
+		t.Fatal("claudeTrustPrep must not contain a single quote")
 	}
 }
 

@@ -609,6 +609,10 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 		"GC_DOLT_MANAGED_LOCAL":  true,
 		"BEADS_DOLT_SERVER_HOST": true,
 		"BEADS_DOLT_SERVER_PORT": true,
+		// cfgEnv carries the controller's own CLAUDE_CONFIG_DIR through
+		// ProviderProcessPassthroughEnv. That is a host path, so it must never
+		// reach the pod; the pod default is declared below.
+		"CLAUDE_CONFIG_DIR": true,
 	}
 
 	ctrlCity := controllerCityPath(cfgEnv)
@@ -655,14 +659,12 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 
 	// CLAUDE_CONFIG_DIR: use dynamic username home if LINUX_USERNAME is set,
 	// otherwise fall back to the baked-in gcagent user.
-	// A caller-supplied CLAUDE_CONFIG_DIR (already copied above) wins.
-	if _, set := cfgEnv["CLAUDE_CONFIG_DIR"]; !set {
-		linuxUser := cfgEnv["LINUX_USERNAME"]
-		if linuxUser != "" {
-			env = append(env, corev1.EnvVar{Name: "CLAUDE_CONFIG_DIR", Value: "/home/" + linuxUser + "/.claude"})
-		} else {
-			env = append(env, corev1.EnvVar{Name: "CLAUDE_CONFIG_DIR", Value: "/home/gcagent/.claude"})
-		}
+	// This is the pod's only declaration: the cfgEnv value is skipped above.
+	linuxUser := cfgEnv["LINUX_USERNAME"]
+	if linuxUser != "" {
+		env = append(env, corev1.EnvVar{Name: "CLAUDE_CONFIG_DIR", Value: "/home/" + linuxUser + "/.claude"})
+	} else {
+		env = append(env, corev1.EnvVar{Name: "CLAUDE_CONFIG_DIR", Value: "/home/gcagent/.claude"})
 	}
 
 	if len(secretEnv) == 0 {
