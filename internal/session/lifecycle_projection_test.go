@@ -373,6 +373,76 @@ func TestProjectLifecycleRuntimeLivenessProjection(t *testing.T) {
 			wantHeld:            heldBlockerPtr(true),
 		},
 		{
+			// The guard is scoped to the BlockerHeld window: once the hold
+			// has lapsed the row heals awake over a still-alive runtime.
+			name: "alive suspended row with a lapsed hold still heals to awake",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: string(StateSuspended),
+				HeldUntil:   now.Add(-time.Minute).UTC().Format(time.RFC3339),
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+			wantHeld:            heldBlockerPtr(false),
+		},
+		{
+			name: "alive suspended row with no hold (soft suspend) still heals to awake",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: string(StateSuspended),
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+			wantHeld:            heldBlockerPtr(false),
+		},
+		{
+			// now.Before(held_until) is false at the exact boundary, the
+			// same reading BlockerHeld gives.
+			name: "hold exactly at now is not in force",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: string(StateSuspended),
+				HeldUntil:   now.UTC().Format(time.RFC3339),
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+			wantHeld:            heldBlockerPtr(false),
+		},
+		{
+			name: "alive suspended row with an unparseable hold still heals to awake",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: string(StateSuspended),
+				HeldUntil:   "not-a-time",
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+			wantHeld:            heldBlockerPtr(false),
+		},
+		{
+			// The guard applies only to suspended rows: an alive asleep row
+			// still heals to awake, held or not.
+			name: "alive asleep row under an in-force hold still heals to awake",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: string(StateAsleep),
+				HeldUntil:   now.Add(time.Hour).UTC().Format(time.RFC3339),
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+			wantHeld:            heldBlockerPtr(true),
+		},
+		{
 			name: "dead active runtime heals to asleep and resets stale resume identity",
 			input: LifecycleInput{
 				Status:            "open",
