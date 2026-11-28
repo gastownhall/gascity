@@ -382,6 +382,7 @@ go_test(
         "handler_extmsg_default_route_test.go",
         "handler_extmsg_reply_namespace_fallback_test.go",
         "handler_extmsg_reply_namespace_register_test.go",
+        "handler_extmsg_reply_namespace_reregister_test.go",
         "handler_extmsg_reply_namespace_test.go",
         "handler_extmsg_test.go",
         "handler_formula_write_test.go",
