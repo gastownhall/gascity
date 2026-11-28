@@ -137,8 +137,9 @@ func spawnReleasedAttempt(store beads.GraphStore, bead beads.Bead, attemptNum in
 // that names the attempt's failure and the command an operator runs to decide
 // the outcome. Only the first sweep for an attempt writes (the attempt log and
 // gc.held_attempt); every later sweep is read-only and returns the same text.
-// A retry release recorded for the held attempt (ReleaseHeldControl) spawns
-// the next attempt instead.
+// A release recorded for the held attempt (ReleaseHeldControl) is carried out
+// instead: retry spawns the next attempt, fail reports handled=false so the
+// control closes as a hard failure exactly as it does without the opt-in.
 //
 // A control without the opt-in, and a teardown-tail control (which runs after
 // the root settles, when nobody is left to release it), report handled=false
@@ -152,10 +153,15 @@ func holdHardFailedRetryAttempt(store beads.GraphStore, bead beads.Bead, attempt
 		return ControlResult{}, false, nil
 	}
 	attempt := strconv.Itoa(attemptNum)
-	if bead.Metadata[beadmeta.HoldReleaseAttemptMetadataKey] == attempt &&
-		bead.Metadata[beadmeta.HoldReleaseMetadataKey] == beadmeta.HoldReleaseRetry {
-		result, err := spawnReleasedAttempt(store, bead, attemptNum, attemptLog, opts)
-		return result, true, err
+	if bead.Metadata[beadmeta.HoldReleaseAttemptMetadataKey] == attempt {
+		switch bead.Metadata[beadmeta.HoldReleaseMetadataKey] {
+		case beadmeta.HoldReleaseRetry:
+			result, err := spawnReleasedAttempt(store, bead, attemptNum, attemptLog, opts)
+			return result, true, err
+		case beadmeta.HoldReleaseFail:
+			opts.tracef("process-control bead=%s kind=retry release=fail attempt=%d", bead.ID, attemptNum)
+			return ControlResult{}, false, nil
+		}
 	}
 	if bead.Metadata[beadmeta.HeldAttemptMetadataKey] != attempt {
 		if err := store.SetMetadataBatch(bead.ID, map[string]string{
