@@ -58,6 +58,7 @@ go_test(
         "call_budget_test.go",
         "control_attempt_iteration_test.go",
         "control_for_lineage_test.go",
+        "control_hold_test.go",
         "control_integration_test.go",
         "control_kinds_lockstep_test.go",
         "control_retry_test.go",
