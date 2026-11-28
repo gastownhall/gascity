@@ -307,3 +307,65 @@ func TestScopeInitDoltEndpointIsExplicit(t *testing.T) {
 		}
 	})
 }
+
+// TestVerifyManagedDoltDatabaseExistsAfterInitSkipsExplicitRig pins that the
+// post-init managed-catalog verify skips a scope whose endpoint is explicit:
+// its database lives on its own server, so the managed catalog is not asked.
+// An inherited_city rig of the same managed city is still verified.
+func TestVerifyManagedDoltDatabaseExistsAfterInitSkipsExplicitRig(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cityToml  string
+		rigConfig string
+		wantSkip  bool
+	}{
+		{name: "explicit rig config", cityToml: scopeInitEndpointRigToml, rigConfig: scopeInitEndpointExplicitRigConfig, wantSkip: true},
+		{name: "legacy pinned rig", cityToml: scopeInitEndpointRigToml + "dolt_host = \"127.0.0.1\"\ndolt_port = \"4408\"\n", wantSkip: true},
+		{name: "inherited rig", cityToml: scopeInitEndpointRigToml, rigConfig: scopeInitEndpointInheritedManagedRigConfig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := verifyManagedDoltDatabaseExistsAfterInit
+			originalListDatabases := managedDoltListUserDatabasesAfterInit
+			t.Cleanup(func() { managedDoltListUserDatabasesAfterInit = originalListDatabases })
+
+			cityPath := setupBdContractCityForTest(t)
+			stop := publishRejectingManagedDoltRuntimeForTest(t, cityPath)
+			defer stop()
+			if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(tc.cityToml), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			rigDir := filepath.Join(cityPath, "rigs", "app")
+			if err := os.MkdirAll(filepath.Join(rigDir, ".beads"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if tc.rigConfig != "" {
+				if err := os.WriteFile(filepath.Join(rigDir, ".beads", "config.yaml"), []byte(tc.rigConfig), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			listed := false
+			managedDoltListUserDatabasesAfterInit = func(string) ([]string, error) {
+				listed = true
+				return []string{"archive", "other"}, nil
+			}
+
+			err := original(cityPath, rigDir, "ap")
+			if tc.wantSkip {
+				if err != nil {
+					t.Fatalf("verify for an explicit-endpoint rig = %v, want nil", err)
+				}
+				if listed {
+					t.Fatal("verify listed the managed catalog for an explicit-endpoint rig")
+				}
+				return
+			}
+			if !listed {
+				t.Fatal("verify did not list the managed catalog for an inherited rig")
+			}
+			if err == nil || !strings.Contains(err.Error(), "not found in managed Dolt server catalog") {
+				t.Fatalf("verify for an inherited rig = %v, want the catalog-miss error", err)
+			}
+		})
+	}
+}

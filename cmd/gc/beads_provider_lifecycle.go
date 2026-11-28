@@ -1311,6 +1311,16 @@ var verifyManagedDoltDatabaseExistsAfterInit = func(cityPath, dir, dbName string
 		// that DB is already proven by bd init's own connection.
 		return nil
 	}
+	explicit, err := scopeInitDoltEndpointIsExplicit(cityPath, dir)
+	if err != nil {
+		return err
+	}
+	if explicit {
+		// The scope's database lives on its own explicit endpoint, which bd
+		// init's own connection already proved reachable; the managed catalog
+		// is a different server's.
+		return nil
+	}
 	port := currentResolvableManagedDoltPort(cityPath)
 	if port == "" {
 		return nil
