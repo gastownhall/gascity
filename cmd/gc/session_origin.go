@@ -177,6 +177,15 @@ func isManualSessionInfoForAgent(info sessionpkg.Info, cfgAgent *config.Agent) b
 	return isManualSessionInfo(info) || isLegacyManualSessionInfoForAgent(info, cfgAgent)
 }
 
+// keepsOwnSessionIdentity reports whether a row of cfgAgent resolves to the
+// identity persisted on it (session name, alias, agent name) rather than a
+// canonical pool identity: a manual row, or a work-scoped row a client created
+// (SESSION-RECON-015). Only the first is a manual session; a work-scoped row
+// keeps its identity yet stays ephemeral, so the controller reclaims it.
+func keepsOwnSessionIdentity(info sessionpkg.Info, cfgAgent *config.Agent) bool {
+	return isManualSessionInfoForAgent(info, cfgAgent) || info.WorkScoped
+}
+
 func templateParamsSessionOrigin(tp TemplateParams) string {
 	switch {
 	case strings.TrimSpace(tp.ConfiguredNamedIdentity) != "":

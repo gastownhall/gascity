@@ -2449,6 +2449,7 @@ go_test(
         "session_wake_fairness_pin_test.go",
         "session_wake_refused_test.go",
         "session_wake_test.go",
+        "session_work_scoped_reconcile_test.go",
         "session_work_scoped_test.go",
         "session_worktree_prune_info_test.go",
         "session_worktree_prune_test.go",

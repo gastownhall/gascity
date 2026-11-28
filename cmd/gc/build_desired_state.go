@@ -3802,7 +3802,8 @@ func resolveDiscoveredSessionTemplate(bp *agentBuildParams, cfg *config.City, cf
 		resolveAgent         *config.Agent
 		sessionQualifiedName string
 	)
-	if isManualSessionInfoForAgent(info, cfgAgent) {
+	keepsOwn := keepsOwnSessionIdentity(info, cfgAgent)
+	if keepsOwn {
 		sessionQualifiedName = sessionBeadQualifiedNameInfo(bp.cityPath, cfgAgent, bp.rigs, info)
 		resolveAgent = sessionBeadConfigAgent(cfgAgent, sessionQualifiedName)
 	} else {
@@ -3824,18 +3825,19 @@ func resolveDiscoveredSessionTemplate(bp *agentBuildParams, cfg *config.City, cf
 		return TemplateParams{}, err
 	}
 	tp.ManualSession = isManualSessionInfoForAgent(info, cfgAgent)
-	if tp.ManualSession {
-		if manualAlias := strings.TrimSpace(info.Alias); manualAlias != "" {
-			// Explicit aliases from `gc session new --alias ...` are
-			// user-chosen command targets and must survive controller sync.
-			tp.Alias = manualAlias
+	if keepsOwn {
+		if ownAlias := strings.TrimSpace(info.Alias); ownAlias != "" {
+			// Explicit aliases from `gc session new --alias ...` or an API
+			// create are user-chosen command targets and must survive
+			// controller sync.
+			tp.Alias = ownAlias
 		}
 	}
 	if isEphemeralSessionInfoForAgent(info, cfgAgent) {
-		if !tp.ManualSession || strings.TrimSpace(info.Alias) == "" {
+		if !keepsOwn || strings.TrimSpace(info.Alias) == "" {
 			tp.Alias = ""
 		}
-		if tp.ManualSession && sessionQualifiedName != "" {
+		if keepsOwn && sessionQualifiedName != "" {
 			tp.InstanceName = sessionQualifiedName
 		} else {
 			tp.InstanceName = info.SessionNameMetadata
@@ -4400,12 +4402,13 @@ func realizePoolDesiredSessionsAt(
 		sbInfo := item.sessionInfo
 		slot := item.slot
 		manualSession := isManualSessionInfoForAgent(sbInfo, cfgAgent)
+		keepsOwn := keepsOwnSessionIdentity(sbInfo, cfgAgent)
 		var (
 			resolveAgent      *config.Agent
 			qualifiedInstance string
 			poolSlot          int
 		)
-		if manualSession {
+		if keepsOwn {
 			qualifiedInstance = sessionBeadQualifiedNameInfo(bp.cityPath, cfgAgent, bp.rigs, sbInfo)
 			resolveAgent = sessionBeadConfigAgent(cfgAgent, qualifiedInstance)
 		} else {
@@ -4454,18 +4457,20 @@ func realizePoolDesiredSessionsAt(
 			fmt.Fprintf(stderr, "buildDesiredState: pool %q session %s: %v (skipping)\n", qualifiedName, sbInfo.ID, err) //nolint:errcheck
 			continue
 		}
-		if manualSession {
-			tp.ManualSession = true
-			if manualAlias := strings.TrimSpace(sbInfo.Alias); manualAlias != "" {
-				tp.Alias = manualAlias
+		if keepsOwn {
+			tp.ManualSession = manualSession
+			if ownAlias := strings.TrimSpace(sbInfo.Alias); ownAlias != "" || !manualSession {
+				// A work-scoped row's alias is the one its create chose, or none.
+				tp.Alias = ownAlias
 			}
 			if qualifiedInstance != "" {
 				tp.InstanceName = qualifiedInstance
 			} else {
 				tp.InstanceName = tp.SessionName
 			}
-			// Manual sessions are user-owned, even when they still carry legacy
-			// pool_slot metadata from before singleton normalization.
+			// Manual and work-scoped sessions keep their own identity, even
+			// when they still carry legacy pool_slot metadata from before
+			// singleton normalization.
 			tp.PoolSlot = 0
 		} else {
 			applyPoolInstanceIdentity(&tp, cfgAgent, qualifiedInstance, poolSlot, sbInfo)
