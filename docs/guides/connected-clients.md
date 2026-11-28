@@ -34,7 +34,7 @@ for your client and a stable ID per conversation:
 
 | Field | Example | Meaning |
 |---|---|---|
-| `provider` | `voice` | Your client's provider name. Lowercase; must match the pack import binding in step 1. |
+| `provider` | `voice` | Your client's provider name. Lowercase. The platform identity that keys conversations, bindings and adapters; the reply command's namespace is declared separately, in step 3. |
 | `account_id` | `voice-frontend` | Which deployment of the client. The adapter registers per `(provider, account_id)`. |
 | `scope_id` | `voice` | Any stable string that namespaces your conversation IDs. |
 | `conversation_id` | `call-001` | One conversation — a call, a chat thread, a channel. |
@@ -43,9 +43,11 @@ for your client and a stable ID per conversation:
 ## 1. Give agents a reply command
 
 When a turn arrives, the agent is told to answer by running
-`gc <provider> reply-current --conversation-id <id> --body-file <path>`. That
+`gc <command_namespace> reply-current --conversation-id <id> --body-file <path>`,
+where the namespace is the import binding the adapter declared at registration
+(the provider name when it declared none). That
 command comes from a pack, so add a small one to the city and import it under
-your provider name:
+a binding of your choice:
 
 ```
 packs/voice/
@@ -116,8 +118,10 @@ printf '%s' "$resp" | jq -e '.Receipt.Delivered' >/dev/null || {
 ```
 
 Make it executable (`chmod +x`) and import the pack in the city's `pack.toml`.
-The import binding name — `voice` here — is the command namespace, so it must
-equal your provider name:
+The import binding name — `voice` here — is the command namespace agents are
+told to reply with, so declare it on the adapter in step 3
+(`command_namespace`). It must equal your provider name only when you leave
+that declaration out:
 
 ```toml
 [imports.voice]
@@ -184,12 +188,21 @@ X-GC-Request: 1
   "provider": "voice",
   "account_id": "voice-frontend",
   "name": "voice front end",
-  "callback_url": "http://127.0.0.1:9180"
+  "callback_url": "http://127.0.0.1:9180",
+  "command_namespace": "voice"
 }
 ```
 
 `callback_url` is the base URL; omit the trailing slash, because gc appends
 `/publish`.
+
+`command_namespace` is the import binding the reply command is exposed under:
+member notices tell agents to run `gc <command_namespace> reply-current`.
+Omit it only when that binding equals the provider name — the provider then
+doubles as the advertised namespace, which is why a pack imported under a
+different name (a `slack-channel` pack behind the `slack` provider, say) must
+declare the binding here or agents are told to run a command that does not
+exist.
 
 The response is `201 Created`; registering the same `(provider, account_id)`
 again replaces the earlier entry. Registrations live only in the running
@@ -297,7 +310,8 @@ import (
 const (
 	apiBase     = "http://127.0.0.1:8372" // gc supervisor API
 	cityName    = "my-city"
-	provider    = "voice" // must match the city's pack import binding
+	provider    = "voice"                  // platform identity keyed into conversations and bindings
+	commandNS   = "voice"                  // the city's import binding for the reply pack
 	accountID   = "voice-frontend"
 	scopeID     = "voice"
 	listenAddr  = "127.0.0.1:9180"
@@ -433,10 +447,11 @@ func retryable(err error) bool {
 
 func register() error {
 	return post(cityAPI+"/adapters", map[string]any{
-		"provider":     provider,
-		"account_id":   accountID,
-		"name":         "voice front end",
-		"callback_url": callbackURL,
+		"provider":          provider,
+		"account_id":        accountID,
+		"name":              "voice front end",
+		"callback_url":      callbackURL,
+		"command_namespace": commandNS,
 	}, nil)
 }
 

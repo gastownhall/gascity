@@ -467,6 +467,7 @@ go_test(
         "mutation_error_test.go",
         "nudge_queue_state_test.go",
         "openapi_response_validation_test.go",
+        "openapi_extmsg_namespace_test.go",
         "openapi_sync_test.go",
         "order_history_legs_equivalence_test.go",
         "order_history_legs_reference_test.go",
