@@ -1758,7 +1758,7 @@ func ensureDrainItemRoot(store beads.GraphStore, control, unit, member beads.Bea
 		Vars:             runtimeVars,
 		ExternalDeps:     drainWorkflowExternalDeps(recipe, blockerIDs),
 		PriorityOverride: member.Priority,
-		RootMetadata:     drainItemRootMetadata(runRoot),
+		RootMetadata:     drainItemRootMetadata(runRoot, member),
 	})
 	if err != nil {
 		if cleanupErr := closeFailedDrainItemRoots(store, control.ID, row.ItemRootKey); cleanupErr != nil {
@@ -1773,17 +1773,27 @@ func ensureDrainItemRoot(store beads.GraphStore, control, unit, member beads.Bea
 }
 
 // drainItemRootMetadata returns the launch facts an item workflow inherits
-// from runRoot, the run that owns the drain control. Each item formula is
-// instantiated as its own self-rooted workflow, so anything resolved through
-// the item root rather than the outer run root would otherwise lose them. Only
-// the run root's gc.initiator is inherited; nothing is stamped when the run
-// carries none.
-func drainItemRootMetadata(runRoot beads.Bead) map[string]string {
-	initiator := strings.TrimSpace(runRoot.Metadata[beadmeta.InitiatorMetadataKey])
-	if initiator == "" {
+// from runRoot, the run that owns the drain control, and from member, the
+// tracked item it drains. Each item formula is instantiated as its own
+// self-rooted workflow, so anything resolved through the item root rather than
+// the outer run root would otherwise lose them. The run root's gc.initiator is
+// inherited, and gc.exclude_claimants is the union of the run root's and the
+// member's; nothing is stamped for a fact neither carries.
+func drainItemRootMetadata(runRoot, member beads.Bead) map[string]string {
+	meta := map[string]string{}
+	if initiator := strings.TrimSpace(runRoot.Metadata[beadmeta.InitiatorMetadataKey]); initiator != "" {
+		meta[beadmeta.InitiatorMetadataKey] = initiator
+	}
+	if excluded := beadmeta.UnionExcludedClaimants(
+		runRoot.Metadata[beadmeta.ExcludeClaimantsMetadataKey],
+		member.Metadata[beadmeta.ExcludeClaimantsMetadataKey],
+	); excluded != "" {
+		meta[beadmeta.ExcludeClaimantsMetadataKey] = excluded
+	}
+	if len(meta) == 0 {
 		return nil
 	}
-	return map[string]string{beadmeta.InitiatorMetadataKey: initiator}
+	return meta
 }
 
 func drainWorkflowExternalDeps(recipe *formula.Recipe, blockerIDs []string) []molecule.ExternalDep {

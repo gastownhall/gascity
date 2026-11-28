@@ -8,6 +8,8 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	convoycore "github.com/gastownhall/gascity/internal/convoy"
+	"github.com/gastownhall/gascity/internal/formulatest"
 )
 
 // createdSince returns every bead in store whose ID is not in before.
@@ -202,4 +204,86 @@ retry = { max_attempts = 2 }
 	if got := review.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != "alice,bob" {
 		t.Fatalf("review fragment bead %s = %q, want alice,bob", beadmeta.ExcludeClaimantsMetadataKey, got)
 	}
+}
+
+// Every item workflow a drain instantiates excludes the union of the run
+// root's and its member's claimants, on the item root and on every bead
+// materialized under it, in both the separate and the shared drain contexts.
+func TestDrainItemWorkflowInheritsRunAndMemberExclusions(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		metadata map[string]string
+	}{
+		{name: "separate"},
+		{name: "shared", metadata: map[string]string{
+			"gc.drain_context":       "shared",
+			"gc.drain_member_access": "exclusive",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			formulatest.EnableV2ForTest(t)
+			dir := t.TempDir()
+			writeDrainItemFormula(t, dir)
+			store, drain := seedDrainWorkflow(t)
+			if err := store.SetMetadata(drain.Metadata[beadmeta.RootBeadIDMetadataKey], beadmeta.ExcludeClaimantsMetadataKey, "alice"); err != nil {
+				t.Fatalf("SetMetadata(root exclusion): %v", err)
+			}
+			if len(tc.metadata) > 0 {
+				if err := store.SetMetadataBatch(drain.ID, tc.metadata); err != nil {
+					t.Fatalf("SetMetadataBatch(drain): %v", err)
+				}
+			}
+			members := drainMemberIDs(t, store, drain)
+			if err := store.SetMetadata(members[0], beadmeta.ExcludeClaimantsMetadataKey, "bob"); err != nil {
+				t.Fatalf("SetMetadata(member exclusion): %v", err)
+			}
+			want := map[string]string{members[0]: "alice,bob", members[1]: "alice"}
+
+			if _, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, drain.ID), ProcessOptions{Work: beadstest.Work(store), FormulaSearchPaths: []string{dir}}); err != nil {
+				t.Fatalf("ProcessControl(drain expand): %v", err)
+			}
+			all, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true, TierMode: beads.TierBoth})
+			if err != nil {
+				t.Fatalf("list beads: %v", err)
+			}
+			created := 0
+			for _, row := range mustDrainManifest(t, mustGetBead(t, store, drain.ID)).Rows {
+				if row.ItemRootID == "" {
+					continue
+				}
+				created++
+				wantExclusion, ok := want[row.MemberID]
+				if !ok {
+					t.Fatalf("manifest row names unexpected member %q", row.MemberID)
+				}
+				for _, b := range all {
+					if b.ID != row.ItemRootID && b.Metadata[beadmeta.RootBeadIDMetadataKey] != row.ItemRootID {
+						continue
+					}
+					if got := b.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != wantExclusion {
+						t.Errorf("item bead %s (%q) for member %s %s = %q, want %q",
+							b.ID, b.Title, row.MemberID, beadmeta.ExcludeClaimantsMetadataKey, got, wantExclusion)
+					}
+				}
+			}
+			if created == 0 {
+				t.Fatalf("drain %s materialized no item roots", drain.ID)
+			}
+		})
+	}
+}
+
+// drainMemberIDs returns the tracked members of the drain's input convoy.
+func drainMemberIDs(t *testing.T, store *beads.MemStore, drain beads.Bead) []string {
+	t.Helper()
+	root := mustGetBead(t, store, drain.Metadata[beadmeta.RootBeadIDMetadataKey])
+	convoyID := root.Metadata["gc.input_convoy_id"]
+	members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: beadstest.Work(store)}, convoyID, false)
+	if err != nil {
+		t.Fatalf("convoy members: %v", err)
+	}
+	if len(members) != 2 {
+		t.Fatalf("convoy %s has %d members, want 2", convoyID, len(members))
+	}
+	return []string{members[0].ID, members[1].ID}
 }
