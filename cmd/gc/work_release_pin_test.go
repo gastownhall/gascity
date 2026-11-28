@@ -463,3 +463,48 @@ func TestDetectorHoldsASeatBoundClaimOnAServedRoute(t *testing.T) {
 		})
 	}
 }
+
+// The dead-assignee sweep keeps a pinned claim whose seat closed outside a
+// cascade, stamps it stranded on that seat (resolved from the assignee, by ID
+// or by name), and reopens only the unpinned twin; a second unchanged sweep
+// writes nothing to the pin (AC-6).
+func TestReleaseOrphanedPoolAssignments_KeepsAndStampsAContinuationPinnedClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		assignee func(c *pinCity) string
+	}{
+		{"assigned by seat ID", func(c *pinCity) string { return c.seat.ID }},
+		{"assigned by session name", func(*pinCity) string { return "repo--worker-1" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newPinCity(t, "in_progress", nil)
+			assignee := tc.assignee(c)
+			if err := c.store.Update(c.pin.ID, beads.UpdateOpts{Assignee: stringPtr(assignee)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.store.Close(c.seat.ID); err != nil {
+				t.Fatal(err)
+			}
+			sweep := func() []releasedPoolAssignment {
+				work := []beads.Bead{c.get(t, c.pin.ID), c.get(t, c.twin.ID)}
+				return releaseOrphanedPoolAssignmentsFromBeads(c.store, c.cfg, "", nil, work, []beads.Store{c.store, c.store}, nil, nil)
+			}
+			if released := sweep(); len(released) != 1 || released[0].ID != c.twin.ID {
+				t.Fatalf("released = %v, want only the twin %s", released, c.twin.ID)
+			}
+			pin := c.get(t, c.pin.ID)
+			if pin.Status != "in_progress" || pin.Assignee != assignee || !beadmeta.IsContinuationPinned(pin.Metadata) {
+				t.Fatalf("pin status=%q assignee=%q meta=%v, want kept on %s with its pin", pin.Status, pin.Assignee, pin.Metadata, assignee)
+			}
+			if pin.Metadata[beadmeta.StrandedMetadataKey] != "true" || pin.Metadata[beadmeta.StrandedSessionMetadataKey] != c.seat.ID || pin.Metadata[beadmeta.StrandedAssigneeMetadataKey] != assignee {
+				t.Fatalf("pin stamp = %q/%q/%q, want stranded on %s as assigned to %s", pin.Metadata[beadmeta.StrandedMetadataKey], pin.Metadata[beadmeta.StrandedSessionMetadataKey], pin.Metadata[beadmeta.StrandedAssigneeMetadataKey], c.seat.ID, assignee)
+			}
+			if released := sweep(); len(released) != 0 {
+				t.Fatalf("second sweep released %v, want nothing", released)
+			}
+			if again := c.get(t, c.pin.ID); again.Revision != pin.Revision {
+				t.Fatalf("second sweep wrote the pin: revision %d -> %d", pin.Revision, again.Revision)
+			}
+		})
+	}
+}

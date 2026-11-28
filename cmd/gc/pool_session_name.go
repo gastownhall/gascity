@@ -411,6 +411,22 @@ func releaseOrphanedPoolAssignments(
 		// an expanded workflow root's run_target is no lane (NEW-5).
 		if out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, releaseSeat{}, cfg, ReleaseOpts{}); len(out.Released) == 0 {
 			keepLog.log(wb.ID, assignee, out.Why[wb.ID])
+			// A claim its formula pinned to the dead seat stays; stamp it
+			// stranded on that seat (the session the assignee resolves to,
+			// closed ones included, else the assignee) so the detector alerts
+			// on it until it is reassigned. One already stamped so is not
+			// written again; a failed stamp is logged and retried next sweep.
+			if out.Why[wb.ID] == keptSeatBound && (wb.Metadata[beadmeta.StrandedMetadataKey] != "true" ||
+				strings.TrimSpace(wb.Metadata[beadmeta.StrandedAssigneeMetadataKey]) != assignee ||
+				strings.TrimSpace(wb.Metadata[beadmeta.StrandedSessionMetadataKey]) == "") {
+				seat := assignee
+				if id, err := session.ResolveSessionIDAllowClosed(sessionStore, assignee); err == nil {
+					seat = id
+				}
+				if err := stampStranded(ownerStore, wb.ID, seat, assignee); err != nil {
+					log.Printf("releaseOrphanedPoolAssignments: marking seat-bound claim %s stranded on session %s: %v", wb.ID, seat, err)
+				}
+			}
 			continue
 		}
 		released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i})
