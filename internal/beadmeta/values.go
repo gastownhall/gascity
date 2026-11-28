@@ -139,6 +139,12 @@ const (
 	DispositionControlQuarantine = "control_quarantined"
 )
 
+// Values of OnHardFailMetadataKey ("gc.on_hard_fail").
+const (
+	OnHardFailFail = "fail"
+	OnHardFailHold = "hold"
+)
+
 // Values of FanoutModeMetadataKey ("gc.fanout_mode").
 const (
 	FanoutModeParallel   = "parallel"

@@ -614,6 +614,14 @@ func IsKnownMergeStrategy(s string) bool {
 // key-shape rule only covers the gc. namespace.
 const OptionMetadataPrefix = "opt_"
 
+// Operator-hold keys of a retry control (formula-spec-v2 §3.2 on_hard_fail).
+const (
+	// OnHardFailMetadataKey selects what a retry control does when an attempt
+	// fails hard: OnHardFailFail closes it (the behavior when the key is
+	// absent), OnHardFailHold keeps it open for an operator decision.
+	OnHardFailMetadataKey = "gc.on_hard_fail"
+)
+
 // KnownMetadataKeys lists every engine-owned bead-metadata key this package
 // declares. The guard test asserts every gc.* metadata literal used in non-test
 // Go resolves to a member of this slice (or a KnownMetadataPrefixes entry).
@@ -726,6 +734,7 @@ var KnownMetadataKeys = []string{
 	NextAttemptMetadataKey,
 	OnExhaustedMetadataKey,
 	OnFailMetadataKey,
+	OnHardFailMetadataKey,
 	OriginalKindMetadataKey,
 	OutcomeBeadIDMetadataKey,
 	OutcomeMetadataKey,

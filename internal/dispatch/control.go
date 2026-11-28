@@ -1322,6 +1322,9 @@ func buildAttemptRecipe(step *formula.Step, control beads.Bead, attemptNum int) 
 				} else {
 					childMeta[beadmeta.OnExhaustedMetadataKey] = beadmeta.DispositionHardFail
 				}
+				if child.Retry.OnHardFail != "" {
+					childMeta[beadmeta.OnHardFailMetadataKey] = child.Retry.OnHardFail
+				}
 				// Emit a spec bead for the nested retry so it can spawn
 				// its own attempts without oversized metadata.
 				if step := newSpecRecipeStep(childID, child); step != nil {
