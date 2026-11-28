@@ -890,3 +890,58 @@ func assertNoPlacementClosed(t *testing.T, state string) {
 		t.Fatalf("a Start that placed nothing closed a pane or tab:\n%s", calls)
 	}
 }
+
+// A failed Start whose own teardown cannot close its pane returns both
+// failures and keeps the sidecar binding, so a later Stop still finds and
+// closes the pane. A pane herdr answers is already gone is closed.
+func TestStartFailedCleanupKeepsBinding(t *testing.T) {
+	const name = "gastown__worker"
+	cfg := runtime.Config{Command: "claude", Nudge: "do work"}
+	t.Run("pane close fails", func(t *testing.T) {
+		p, state := newFakeHerdrProvider(t)
+		listenHerdrSocket(t, p)
+		setState(t, state, "start_not_ready_unregistered")
+		setState(t, state, "pane_close_fails")
+
+		err := p.Start(context.Background(), name, cfg)
+		if err == nil {
+			t.Fatal("test setup: Start succeeded, want the launch to fail")
+		}
+		for _, want := range []string{"agent_not_ready", "closing placement of failed start", "pane close failed"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("Start error %q does not carry %q", err, want)
+			}
+		}
+		if pane, _ := p.GetMeta(name, metaBoundPane); pane != "%5" {
+			t.Fatalf("binding = %q after a teardown that could not close its pane, want %%5 kept for Stop", pane)
+		}
+
+		if err := os.Remove(filepath.Join(state, "pane_close_fails")); err != nil {
+			t.Fatal(err)
+		}
+		before := strings.Count(fakeCalls(t, state), "pane close %5")
+		if err := p.Stop(name); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if after := strings.Count(fakeCalls(t, state), "pane close %5"); after <= before {
+			t.Fatalf("Stop did not close the kept pane %%5:\n%s", fakeCalls(t, state))
+		}
+		if pane, _ := p.GetMeta(name, metaBoundPane); pane != "" {
+			t.Fatalf("binding = %q after Stop, want it cleared", pane)
+		}
+	})
+	t.Run("pane already gone", func(t *testing.T) {
+		p, state := newFakeHerdrProvider(t)
+		listenHerdrSocket(t, p)
+		setState(t, state, "start_not_ready_unregistered")
+		setState(t, state, "pane_close_gone")
+
+		err := p.Start(context.Background(), name, cfg)
+		if herdrCodeAnyShape(err) != "agent_not_ready" || strings.Contains(fmt.Sprint(err), "closing placement") {
+			t.Fatalf("Start = %v, want only the agent_not_ready launch failure", err)
+		}
+		if pane, _ := p.GetMeta(name, metaBoundPane); pane != "" {
+			t.Fatalf("binding = %q after a teardown whose pane was already gone, want it cleared", pane)
+		}
+	})
+}

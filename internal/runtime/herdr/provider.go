@@ -245,7 +245,9 @@ func (p *Provider) startPlaced(ctx context.Context, name string, cfg runtime.Con
 //
 // With both closes made, it clears the session's sidecar so the session
 // reads absent, and returns startErr unchanged, so errors.Is and herdr's
-// typed codes still match it.
+// typed codes still match it. A close that fails keeps the sidecar binding,
+// as Stop does, so a later Stop still finds the pane, and joins the close
+// failure to startErr.
 func (p *Provider) abandonFailedStart(ctx context.Context, name string, placed agentInfo, startErr error) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.failedStartCleanupTimeout)
 	defer cancel()
@@ -260,15 +262,11 @@ func (p *Provider) abandonFailedStart(ctx context.Context, name string, placed a
 			closeErrs = append(closeErrs, fmt.Errorf("closing tab %s: %w", placed.TabID, err))
 		}
 	}
-	var cleanupErr error
 	if len(closeErrs) > 0 {
-		cleanupErr = fmt.Errorf("herdr: closing placement of failed start %q (pane %s, tab %s): %w", name, placed.PaneID, placed.TabID, errors.Join(closeErrs...))
+		return errors.Join(startErr, fmt.Errorf("herdr: closing placement of failed start %q (pane %s, tab %s): %w", name, placed.PaneID, placed.TabID, errors.Join(closeErrs...)))
 	}
 	if err := p.clearMeta(name); err != nil {
-		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("herdr: clearing metadata of failed start %q: %w", name, err))
-	}
-	if cleanupErr != nil {
-		return errors.Join(startErr, cleanupErr)
+		return errors.Join(startErr, fmt.Errorf("herdr: clearing metadata of failed start %q: %w", name, err))
 	}
 	return startErr
 }
