@@ -19,6 +19,9 @@ Architect reply gcg-18898945 and S1 AMENDMENT 1 clarify that a run directory
 with committed or staged descendants is retained whole. Probe failures skip
 the affected sweep without failing the export. Those requirements are part
 of this finalized handoff, not an implementation discretion.
+S1 AMENDMENT 2 corrects the retained-directory fixture's history assertion:
+compare index membership and formerly untracked paths against the pre-run
+state, preserving the snapshot helper's existing whole-index commit behavior.
 
 ## Build and acceptance
 
@@ -96,24 +99,38 @@ exporter against this city's archive.
 | TestJsonlExportStaleTempSweepRemovesUntrackedLegacyTemps | All three genuine leftover patterns disappear before staging and never occur in archive commit history |
 | TestJsonlExportStaleTempSweepKeepsTrackedAndLookalikes | Real leftover removed, while every stated tracked/link/directory/depth/name/outside control survives byte-for-byte |
 | TestJsonlExportStaleTempRunDirSweepHonorsAge | Old real candidate removed, young candidate/link/target/regular-file lookalikes preserved; include the clarified tracked-descendant case |
-| TestJsonlExportStaleTempRunDirWithTrackedPathIsRetained | A genuine old untracked directory is removed while committed/staged descendant directories survive whole; a failed git probe preserves both sweep classes and export succeeds |
+| TestJsonlExportStaleTempRunDirWithTrackedPathIsRetained | A genuine old untracked directory is removed while committed/staged descendant directories survive whole, retain their pre-run index membership and add no formerly untracked path to new history; failed probes preserve both sweep classes and export succeeds |
 | TestJsonlExportStaleTempNoTempReachesAnySnapshot | A SIGKILL during bd output followed by a successful export never commits any temp |
 | TestJsonlExportStaleTempExitCleansRunDir | Recorded bd -o directory is the run directory; normal and export-failure exits remove it while preserving failure status |
 | TestJsonlExportStaleTempSignalsCleanRunDir | TERM/INT/HUP on the owned group produce the specified status, cleaned run dir and valid expected order outcome |
 | TestJsonlExportStaleTempKillLeavesDirAndNextRunRecovers | SIGKILL leaves residue; a young residue survives a successful next export, then becomes sweepable after aging |
 | TestJsonlExportStaleTempBdAtomicSiblingIsCleaned | bd-style atomic sibling is in the run dir and later cleaned; a legacy scope sibling is swept too |
 
-The existing snapshot helper commits the whole existing index. Compare the
-staged-path case against that baseline: an intentionally pre-staged path may
-be committed as before, while formerly untracked contents of those protected
-directories remain present and untracked. Cleanup must not change commit semantics
-to make a fixture's history assertion pass.
+For that retained-directory fixture, TRKDIR holds a committed file and an
+untracked file; STAGED holds a staged file and an untracked file. Record the
+pre-run HEAD, each directory's NUL-delimited index listing with a literal
+pathspec, and each directory's untracked listing without --exclude-standard.
+After export succeeds, both directories and all fixture files survive with
+their original bytes, each directory is named once on stderr, and each index
+listing equals its pre-run listing. No path from either pre-run untracked
+listing may appear in any commit of `<pre-run HEAD>..HEAD`.
+
+The existing snapshot helper commits the whole index, so the already-staged
+file may enter that snapshot even when exported data is unchanged. The test
+neither requires nor forbids that existing behavior. It must not assert that
+all history is empty of paths under these directories. Cleanup does not change
+commit, staging or no-change semantics. A directory made tracked by that
+snapshot remains protected on subsequent runs; removal remains a deliberate
+manual git rm outside this work.
 
 Observe named RED on current main before implementation. Kill the prescribed
 mutants by name: remove age protection, sweep tracked data, follow a link,
 remove EXIT cleanup, remove TERM handling, or put run temps inside a scope.
 Also kill mutations that sweep tracked run directories or delete after a
-failed probe. Preserve the exact amended test cases from the source body.
+failed probe. The index-listing assertion must also kill a mutation that
+unstages or removes an indexed path under a retained run directory. Preserve
+the exact amended test cases from the source body; the inventory remains nine
+named regressions.
 Keep existing exporter regressions, core maintenance asset checks and archive
 object-database contract unchanged and green; derive their inventory instead
 of freezing an old test count. Use the declared exact resource-census update
