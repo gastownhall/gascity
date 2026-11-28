@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -150,6 +151,55 @@ func TestExtMsgInboundNotifyUsesRegisteredCommandNamespace(t *testing.T) {
 	}
 	if strings.Contains(notice, "gc slack reply-current") {
 		t.Fatalf("notice still advertises the provider-derived command:\n%s", notice)
+	}
+}
+
+func TestExtMsgOutboundPeerNotifyUsesRegisteredCommandNamespace(t *testing.T) {
+	fs, srv, services, peer := newReplyNSFixture(t)
+	callback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req extmsg.PublishRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"message_id":   "slack-msg-1",
+			"conversation": req.Conversation,
+			"delivered":    true,
+		})
+	}))
+	t.Cleanup(callback.Close)
+	body := replyNSAdapterBody(replyNSProvider, replyNSAccount, strPtr(replyNSDeclared))
+	body["callback_url"] = callback.URL
+	mustRegisterReplyNSAdapter(t, fs, srv, body)
+
+	publisher := createTestSession(t, fs.cityBeadStore, fs.sp, "Publisher")
+	if _, err := services.Bindings.Bind(context.Background(), extmsg.Caller{Kind: extmsg.CallerController, ID: "test"}, extmsg.BindInput{
+		Conversation: replyNSConversation(),
+		SessionID:    publisher.ID,
+		Now:          time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("Bind(publisher): %v", err)
+	}
+	addReplyNSMember(t, services, publisher.ID)
+
+	rec := postExtMsg(t, fs, srv, "/extmsg/outbound", map[string]any{
+		"session_id":   publisher.ID,
+		"conversation": conversationBody(replyNSConversation()),
+		"text":         "status from publisher",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("outbound: status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+	srv.waitForBackground()
+
+	notice := singleNudgeFor(t, fs, peer.SessionName, "status from publisher")
+	if want := replyNSCommand(replyNSDeclared); !strings.Contains(notice, want) {
+		t.Fatalf("peer notice missing %q:\n%s", want, notice)
+	}
+	if got := nudgesFor(fs, publisher.SessionName, "status from publisher"); len(got) != 0 {
+		t.Fatalf("publisher received its own peer notice: %q", got)
 	}
 }
 
