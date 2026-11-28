@@ -586,7 +586,10 @@ managed_backing_store_exists() {
 # along can read as "absent, then created". Such a database holds bd's tables
 # or its migration history, and a new one holds neither. Only a definite
 # "empty" counts; an unanswered probe does not. It starts false here, so a
-# value in the environment never counts.
+# value in the environment never counts. An explicit endpoint
+# (EXPLICIT_DOLT_ENDPOINT) has no disk gc can sample, so the catalog miss is
+# its call's whole view: that view never sets GC_DATABASE_CREATED_BY_ENSURE,
+# and only this stricter fact says the init created the database.
 INIT_CREATED_DATABASE=false
 ensure_database_registered() {
     local db="$1"
@@ -604,9 +607,11 @@ ensure_database_registered() {
     fi
 
     # Capture disk state BEFORE CREATE: adoption and creation are
-    # indistinguishable from the catalog's point of view.
+    # indistinguishable from the catalog's point of view. An explicit
+    # endpoint's disk is not DATA_DIR (managed_backing_store_exists fails
+    # closed for it), so there the catalog miss above stands in for it.
     local backing_absent=false
-    if ! managed_backing_store_exists "$db"; then
+    if [ "$EXPLICIT_DOLT_ENDPOINT" = true ] || ! managed_backing_store_exists "$db"; then
         backing_absent=true
     fi
 
@@ -623,7 +628,9 @@ ensure_database_registered() {
     for attempt in 1 2 3 4 5; do
         if server_sql "USE \`$db\`" >/dev/null 2>&1; then
             if [ "$backing_absent" = true ]; then
-                GC_DATABASE_CREATED_BY_ENSURE=true
+                if [ "$EXPLICIT_DOLT_ENDPOINT" != true ]; then
+                    GC_DATABASE_CREATED_BY_ENSURE=true
+                fi
                 local holds_bd_tables=0
                 bd_runtime_store_holds_bd_tables "$db" || holds_bd_tables=$?
                 if [ "$holds_bd_tables" -eq 1 ]; then
@@ -4162,17 +4169,24 @@ ensure_current_era_version_witness() {
             # DATABASE IF NOT EXISTS ADOPTS an existing on-disk directory, and
             # an adopted store whose database carries no config table lands
             # here looking brand new. Stamping it would bypass bd's cross-era
-            # migration guard on exactly the workspace that needs it. Only the
-            # disk, sampled when this invocation STARTED (op_init, before the
-            # CREATE), answers whether this invocation created the store, so
-            # defer to that (upstream #5294's insight): refuse when the backing
-            # store already existed, which is the adoption case. A store this
-            # invocation created, or none at all (metadata-only re-seed), is a
-            # legitimate stamp. Fail closed: an unsampled flag counts as
-            # pre-existing, because a missing witness only re-arms bd's guard,
-            # while a wrongly-written one disarms it.
+            # migration guard on exactly the workspace that needs it. On a
+            # server whose disk gc samples, the disk, sampled when this
+            # invocation STARTED (op_init, before the CREATE), answers whether
+            # this invocation created the store, so defer to that (upstream
+            # #5294's insight): refuse when the backing store already existed,
+            # which is the adoption case. A store this invocation created, or
+            # none at all (metadata-only re-seed), is a legitimate stamp. An
+            # explicit endpoint's disk is not sampled (GC_STORE_PREEXISTED
+            # stays true there), so its only evidence is INIT_CREATED_DATABASE:
+            # the server did not list the database until this init's CREATE,
+            # and it then held nothing bd wrote. That fact outlives the
+            # registration that set it, which a forced re-seed repeats. Fail
+            # closed: an unsampled flag counts as pre-existing, because a
+            # missing witness only re-arms bd's guard, while a wrongly-written
+            # one disarms it.
             if [ "${GC_STORE_PREEXISTED:-true}" = true ] \
-                && [ "${GC_DATABASE_CREATED_BY_ENSURE:-false}" != true ]; then
+                && [ "${GC_DATABASE_CREATED_BY_ENSURE:-false}" != true ] \
+                && [ "$INIT_CREATED_DATABASE" != true ]; then
                 return 0
             fi
             ;;

@@ -317,3 +317,57 @@ func TestGcBeadsBdExplicitInitDoesNotStampWitnessFromManagedDataDir(t *testing.T
 		})
 	}
 }
+
+// TestGcBeadsBdExplicitInitStampsWitnessForADatabaseItCreated pins the
+// version witness for an explicit endpoint, whose disk gc cannot sample. bd
+// 1.3.0 refuses a server-mode workspace whose .beads/dolt root has no witness,
+// and a city scope always has that root, so a first init over a fresh
+// database on such an endpoint needs the stamp. The evidence is SQL: the
+// server did not list the database until this init's CREATE DATABASE, and it
+// then held nothing bd wrote. The metadata-present row registers the database
+// a second time before bd init (its forced re-seed finds it listed), so that
+// evidence has to outlive the registration that produced it. A database the
+// CREATE found holding bd's tables, or one listed before the CREATE, is no
+// proof this init created it and gets no stamp.
+func TestGcBeadsBdExplicitInitStampsWitnessForADatabaseItCreated(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		withMetadata bool
+		markers      []string
+		wantStamp    bool
+	}{
+		{name: "fresh scope, database created empty", markers: []string{"database-absent"}, wantStamp: true},
+		{name: "metadata present, database created empty", withMetadata: true, markers: []string{"database-absent"}, wantStamp: true},
+		{name: "database read as absent, holding bd tables", markers: []string{"database-absent", "tables-present"}},
+		{name: "database listed before the CREATE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.withMetadata {
+				// The forced re-seed takes the init lock, which needs flock.
+				requireFlockForTest(t)
+			}
+			h := newGcBeadsBdHealTest(t, tc.withMetadata, 0, append([]string{"reset-done"}, tc.markers...)...)
+			if err := os.WriteFile(filepath.Join(filepath.Dir(h.sqlLog), "bd-version"), []byte("bd version 1.3.0 (test)\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			out, err := h.runInit(t,
+				"GC_DOLT_MANAGED_LOCAL=0",
+				"GC_DOLT_HOST=127.0.0.1",
+				"GC_DOLT_PORT="+pinnedRigTestRigPort,
+			)
+			if err != nil {
+				t.Fatalf("gc-beads-bd init failed: %v\n%s", err, out)
+			}
+			witness, readErr := os.ReadFile(filepath.Join(h.cityPath, ".beads", ".local_version"))
+			if readErr != nil && !os.IsNotExist(readErr) {
+				t.Fatalf("read witness: %v", readErr)
+			}
+			if stamped := readErr == nil; stamped != tc.wantStamp {
+				t.Fatalf("witness stamped = %v, want %v\nscript output:\n%s", stamped, tc.wantStamp, out)
+			}
+			if tc.wantStamp && string(witness) != "1.3.0\n" {
+				t.Fatalf("witness = %q, want the version of the bd about to run (%q)", witness, "1.3.0\n")
+			}
+		})
+	}
+}
