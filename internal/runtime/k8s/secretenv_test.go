@@ -54,8 +54,160 @@ func TestBuildPodKeepsArgvUnsafeEnvOutOfPodSpec(t *testing.T) {
 			claudeHome := "/home/gcagent"
 			if mode.dynamicUser {
 				claudeHome = "/home/private-agent"
+				assertLiteralPodEnv4b(t, pod, "LINUX_USERNAME", "private-agent")
 			}
 			assertLiteralPodEnv4b(t, pod, "CLAUDE_CONFIG_DIR", claudeHome+"/.claude")
+		})
+	}
+}
+
+func linuxUsernameLookalikes4b() map[string]string {
+	// I8(d) is exact and local to this adapter. Keep these look-alikes separate
+	// from the private values shared with the cmd/gc minting-producer proof.
+	return map[string]string{
+		"LINUX_USERNAME_TOKEN": "PRIVATE_4B_USERNAME_TOKEN_x81",
+		"LINUX_USERNAME2":      "PRIVATE_4B_USERNAME2_x82",
+		"MY_LINUX_USERNAME":    "PRIVATE_4B_MY_USERNAME_x83",
+		"linux_username":       "PRIVATE_4B_LOWER_USERNAME_x84",
+	}
+}
+
+func TestLinuxUsernameStaysInPodSpecAndOutOfPrivatePayloads(t *testing.T) {
+	lookalikes := linuxUsernameLookalikes4b()
+	for _, prebaked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prebaked=%t", prebaked), func(t *testing.T) {
+			cfg := privateConfig4b(t)
+			cfg.Env["LINUX_USERNAME"] = "private-agent"
+			maps.Copy(cfg.Env, lookalikes)
+			cfg.SessionSetup = []string{"setup-contract-probe first", "setup-contract-probe second"}
+			cfg.SessionSetupScript = filepath.Join(t.TempDir(), "setup.sh")
+			if err := os.WriteFile(cfg.SessionSetupScript, []byte("#!/bin/sh\nsetup-contract-probe script\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ops := newPrivateOps4b()
+			provider := newProviderWithOps(ops)
+			provider.prebaked = prebaked
+			if err := provider.Start(privateContext4b(t), "private-session", cfg); err != nil {
+				t.Fatal(err)
+			}
+			assertLiteralPodEnv4b(t, ops.created, "LINUX_USERNAME", "private-agent")
+			body, err := json.Marshal(ops.created)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertNoPrivateValues4b(t, body, lookalikes, "whole Pod manifest")
+			seen := map[string]int{}
+			// Match environment entries, not references to the name or the
+			// public account value: an exec may use that value for su/ownership.
+			entry := regexp.MustCompile(`\bLINUX_USERNAME=|["']LINUX_USERNAME["']\s*:`)
+			for _, call := range ops.calls {
+				if call.method != "execInPod" {
+					continue
+				}
+				assertNoPrivateValues4b(t, []byte(strings.Join(call.cmd, "\n")), lookalikes, "exec argv")
+				if !hasPrivatePayload4b(call.stdin) {
+					continue
+				}
+				consumer := privateConsumer4b(call)
+				seen[consumer]++
+				copies := map[string]int{}
+				for _, view := range privatePayloadViews4b(call.stdin) {
+					if entry.MatchString(view) {
+						t.Errorf("%s private stdin contains a LINUX_USERNAME entry", consumer)
+					}
+					for key, value := range lookalikes {
+						copies[key] += strings.Count(view, value)
+					}
+				}
+				for key := range lookalikes {
+					if copies[key] != 1 {
+						t.Errorf("%s stdin copies of %s = %d, want one", consumer, key, copies[key])
+					}
+				}
+			}
+			want := map[string]int{"initial": 1, "bd-init": 1, "setup-first": 1, "setup-second": 1, "setup-script": 1}
+			if !maps.Equal(seen, want) {
+				t.Errorf("private consumers = %v, want %v", seen, want)
+			}
+		})
+	}
+}
+
+func TestLinuxUsernameAppearsOnlyAtDocumentedPodSites(t *testing.T) {
+	const account = "private-agent"
+	for _, prebaked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prebaked=%t", prebaked), func(t *testing.T) {
+			cfg := privateConfig4b(t)
+			maps.Copy(cfg.Env, linuxUsernameLookalikes4b())
+			provider := newProviderWithOps(newFakeK8sOps())
+			provider.prebaked = prebaked
+			without, err := buildPod("private-session", cfg, provider)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := json.Marshal(without)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(body), account) {
+				t.Fatal("account sentinel already occurs without LINUX_USERNAME")
+			}
+			cfg.Env["LINUX_USERNAME"] = account
+			pod, err := buildPod("private-session", cfg, provider)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertLiteralPodEnv4b(t, pod, "LINUX_USERNAME", account)
+			assertLiteralPodEnv4b(t, pod, "CLAUDE_CONFIG_DIR", "/home/"+account+"/.claude")
+			container := &pod.Spec.Containers[0]
+			if len(container.Args) == 0 {
+				t.Fatal("main container has no entrypoint script")
+			}
+			su := regexp.MustCompile(`\bsu\s+-\s+["']?` + account + `["']?(?:\s|$)`).FindStringIndex(container.Args[0])
+			if su == nil {
+				t.Fatal("entrypoint does not launch through su as the configured account")
+			}
+			setup := container.Args[0][:su[0]]
+			if !strings.Contains(setup, "useradd") || !strings.Contains(setup, account) {
+				t.Error("entrypoint does not set up the configured account before su")
+			}
+			for i := range container.Env {
+				if container.Env[i].Name == "LINUX_USERNAME" || container.Env[i].Name == "CLAUDE_CONFIG_DIR" {
+					container.Env[i].Value = ""
+				}
+			}
+			container.Args[0] = ""
+			body, err = json.Marshal(pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(body), account) {
+				t.Error("account escaped LINUX_USERNAME, CLAUDE_CONFIG_DIR and Args[0]")
+			}
+		})
+	}
+}
+
+func TestEmptyLinuxUsernamePreservesImageUserLaunch(t *testing.T) {
+	for _, prebaked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prebaked=%t", prebaked), func(t *testing.T) {
+			cfg := privateConfig4b(t)
+			cfg.Env["LINUX_USERNAME"] = ""
+			provider := newProviderWithOps(newFakeK8sOps())
+			provider.prebaked = prebaked
+			pod, err := buildPod("private-session", cfg, provider)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertLiteralPodEnv4b(t, pod, "LINUX_USERNAME", "")
+			container := pod.Spec.Containers[0]
+			if container.SecurityContext != nil {
+				t.Error("empty account must preserve the image user's security context")
+			}
+			entrypoint := strings.Join(container.Args, "\n")
+			if strings.Contains(entrypoint, "useradd") || regexp.MustCompile(`\bsu\s+-\s+`).MatchString(entrypoint) {
+				t.Error("empty account must not create a user or launch through su")
+			}
 		})
 	}
 }

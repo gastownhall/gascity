@@ -16,10 +16,11 @@ import (
 
 // integrationPackagesShards: //test:integration_packages' test targets and
 // each one's shard_count (1 when unsharded), i.e. the integration-packages
-// lane's test actions, one per target shard. aquery-verified (86 TestRunner
+// lane's test actions, one per target shard. aquery-verified (88 TestRunner
 // actions) with beads_test at 11 shards (gascity #8083), plus
 // //test/conversationlane's six targets (OJ-12x, split by its
-// INTEGRATION_SOLO_TESTS on 2026-10-24) and //test/dolttest:dolttest_test;
+// INTEGRATION_SOLO_TESTS on 2026-10-24), //test/dolttest:dolttest_test and
+// //internal/runtime/k8s:k8s_test;
 // recompute with
 //
 //	T=$(bazel query 'tests(//test:integration_packages)' | paste -sd+ | sed 's/+/ + /g')
@@ -47,6 +48,7 @@ var integrationPackagesShards = map[string]int{
 	"//internal/runtime/acp:acp_test":                            1,
 	"//internal/runtime/exec:exec_test":                          1,
 	"//internal/runtime/herdr:herdr_test":                        1,
+	"//internal/runtime/k8s:k8s_test":                            1,
 	"//internal/runtime/ssh:ssh_test":                            1,
 	"//internal/runtime/subprocess:subprocess_test":              1,
 	"//internal/runtime/tmux:tmux_test":                          3,
@@ -234,7 +236,7 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // first scheduling wave. Farm owner maintainer-city-c3's before/after found
 // no lane gain and a farm guard regression (OSS queue-wait p95 8.9s->22.9s),
 // so #7795 was reverted and the lane is back to running in two waves under
-// the inherited --jobs=64. 86 test actions (aquery-verified, see
+// the inherited --jobs=64. 88 test actions (aquery-verified, see
 // integrationPackagesShards above) is accepted as a known, pinned exception
 // so the budget check still catches further growth. If the count grows
 // above this pin, that is this lane asking for a bigger second-wave tail,
@@ -250,7 +252,13 @@ func TestIntegrationPackagesFitsTheJobsBudget(t *testing.T) {
 // Raised to 87 for //test/dolttest:dolttest_test (one
 // unsharded action that runs in about a second locally, 3 s under host load),
 // which adds a slot to the second wave but nothing to the lane's tail.
-const integrationPackagesTwoWaveExceptionPinned = 87
+// Raised to 88 for //internal/runtime/k8s:k8s_test (ga-cb5qmy9t), one
+// unsharded action for the whole package (3.3 s at the RED checkpoint).
+// The allocation adds a slot to the second wave; the tail argument is
+// conditional on GREEN staying below 30 s (architect ruling ga-4m1rvhog).
+// Later k8s integration tests join this action; shard_count above 1 needs
+// a new raise decision. --jobs stays at 64.
+const integrationPackagesTwoWaveExceptionPinned = 88
 
 // checkIntegrationPackagesJobsBudget reports whether total (the lane's test
 // action count) is acceptable against effective (its --jobs). total may
