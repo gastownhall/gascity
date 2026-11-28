@@ -166,6 +166,16 @@ see `SESSION-HISTORY-EXACT-KEY`. OpenCode and ZCode still prefer a keyed hit
 model-usage paths in `internal/worker` resolve OpenCode by key only and never
 take the fallback.
 
+## Work-Scoped Sessions
+
+`work_scoped=true` (`WorkScopedMetadataKey`) is written only at create time,
+by `WorkScopedCreateMetadata` for an API agent create on a multi-session
+template. Never write, backfill or clear it in reconciliation, sync or repair:
+the marker is what tells a client's ephemeral session apart from a row created
+before it, which is still read as manual (SESSION-RECON-015). A marked row
+keeps its own identity but is not a manual session; it is reclaimed through
+the ordinary orphan path once it holds no work (SESSION-RECON-025).
+
 ## Manual Close During Reconciliation
 
 A desired manual entry retains a previously discovered conversation; it is not

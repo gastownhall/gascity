@@ -176,3 +176,44 @@ func TestWorkScopedAsyncCreateStartsWithoutDemand(t *testing.T) {
 		}
 	})
 }
+
+// reclaimWorkScoped runs w until its row gc-1 closes, at most ticks steps,
+// each a minute apart, and reports whether it closed.
+func reclaimWorkScoped(t *testing.T, w workScopedWorld, ticks int) bool {
+	t.Helper()
+	for range ticks {
+		w.step(t)
+		if w.row(t, "gc-1").Status == "closed" {
+			return true
+		}
+		w.advance(time.Minute)
+	}
+	return false
+}
+
+// Covers AC-4: a running work-scoped row past its create and wake-grace
+// windows, with no work under any of its identities and no hold, is drained,
+// stopped and closed by the controller alone, with no drain-ack.
+func TestSessionDifferential_WorkScopedIdleRowReclaimed(t *testing.T) {
+	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
+	for _, alias := range []string{"", "helper"} {
+		t.Run("alias="+alias, func(t *testing.T) {
+			f := parityFixture{
+				Name:     "work-scoped idle row",
+				Rows:     []parityRow{workScopedRow("gc-1", "awake", "alias", alias, "last_woke_at", at(-time.Hour))},
+				Work:     []parityRow{workFor("gw-done", workScopedName, "closed")},
+				Runtimes: []simRuntime{{id: "gc-1", epoch: "1", token: "tok-gc-1"}},
+			}
+			forEachReconcilerMode(t, f, func(t *testing.T, w workScopedWorld) {
+				if !reclaimWorkScoped(t, w, 12) {
+					got := w.row(t, "gc-1")
+					t.Fatalf("%s: idle work-scoped row not reclaimed: status=%s state=%q origin=%q running=%t draining=%t",
+						t.Name(), got.Status, got.Metadata["state"], got.Metadata["session_origin"], w.running(workScopedName), w.draining(t, "gc-1"))
+				}
+				if w.running(workScopedName) {
+					t.Errorf("row closed with its runtime still running")
+				}
+			})
+		})
+	}
+}
