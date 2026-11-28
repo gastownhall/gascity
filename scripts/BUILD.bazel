@@ -148,6 +148,8 @@ go_test(
         "harness_reap_test.go",
         "integration_packages_shards_test.go",
         "integration_shards_test.go",
+        "k8s_kind_smoke_report_test.go",
+        "k8s_kind_smoke_workflow_test.go",
         "lint_readonly_contract_test.go",
         "mac_regression_required_test.go",
         "makefile_bazel_primary_test.go",
