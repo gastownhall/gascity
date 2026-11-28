@@ -1919,7 +1919,7 @@ func isSharedDrainExecutableStep(step *formula.RecipeStep) bool {
 }
 
 func sharedDrainContinuationGroup(control beads.Bead) string {
-	group := "drain:" + control.ID
+	group := beadmeta.DrainContinuationGroupPrefix + control.ID
 	if suffix := strings.TrimSpace(control.Metadata[beadmeta.DrainContinuationGroupMetadataKey]); suffix != "" {
 		group += ":" + suffix
 	}

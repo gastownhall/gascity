@@ -33,6 +33,8 @@
 // engdocs/design/beads-dolt-contract-redesign.md for the storage contract.
 package beadmeta
 
+import "strings"
+
 // Namespace is the reserved prefix for every engine-minted bead-metadata key.
 // Runtime guards that reserve the namespace (e.g. rejecting caller-supplied
 // "gc."-prefixed keys) compare against this single source of truth.
@@ -851,22 +853,48 @@ var ManagedWorktreeEvidenceKeys = append([]string{
 // SessionAffinityMetadataKeys are the metadata keys that pin a work bead to a
 // particular live session through continuation-group routing. They must be
 // cleared together whenever work is rerouted off its original session without a
-// preserved assignee (retry-to-pool, reopen-source, orphan/closed/retired-session
-// release); otherwise a later claim re-vacuums the bead onto an unrelated
-// session via the stale group. Both cmd/gc and internal/dispatch consume this
-// single list so a new affinity key cannot silently fix one clear path while
-// leaving another stale.
+// preserved assignee (retry-to-pool, reopen-source, an explicit reroute);
+// otherwise a later claim re-vacuums the bead onto an unrelated session via
+// the stale group. An automatic release does not clear them on a pinned claim:
+// it keeps the claim on its seat instead (IsContinuationPinned), so the pin
+// survives the seat's death for a supervisor's explicit recovery. Both cmd/gc
+// and internal/dispatch consume this single list so a new affinity key cannot
+// silently fix one clear path while leaving another stale.
 //
 // Of these keys, ContinuationGroupMetadataKey is the active routing vector: the
 // hook claim path reads it to vacuum open, unassigned sibling work onto the
-// claiming session. SessionAffinityMetadataKey is currently an advisory marker —
-// it is written (e.g. internal/dispatch/drain.go) but no Go routing path reads
-// it yet, so it is cleared alongside the group for hygiene and future-proofing
-// rather than because it gates routing today.
+// claiming session. SessionAffinityMetadataKey marks the pin's strength: a
+// claim carrying "require" is a declared pin (IsContinuationPinned) that
+// release paths preserve and the wake/continuation consumers read
+// (cmd/gc/build_desired_state.go, internal/dispatch/control.go); other values
+// stay advisory and are cleared alongside the group for hygiene.
 var SessionAffinityMetadataKeys = []string{
 	SessionAffinityMetadataKey,
 	ContinuationGroupMetadataKey,
 	StrandedMetadataKey,
 	StrandedSessionMetadataKey,
 	StrandedAssigneeMetadataKey,
+}
+
+// DrainContinuationGroupPrefix is the namespace the shared-drain router stamps
+// its generated continuation groups with ("drain:<control id>[:suffix]"). It
+// is bookkeeping the router owns and replaces, not a formula's declared pin:
+// IsContinuationPinned excludes it, so those groups keep their existing
+// release contract. internal/dispatch and any reader of the prefix consume
+// this constant so the namespace cannot drift between writer and reader.
+const DrainContinuationGroupPrefix = "drain:"
+
+// IsContinuationPinned reports whether meta carries a formula's declared
+// continuation pin: a non-empty gc.continuation_group outside the router's
+// shared-drain namespace (DrainContinuationGroupPrefix), with
+// gc.session_affinity=require. Such a claim is bound to the seat its group
+// pinned it to: an automatic release keeps it there rather than detaching it
+// to the shared pool, and only an explicit reroute (which clears the pin) or
+// a supervisor's reassignment moves it. Ancestry (gc.root_bead_id), kinds and
+// routes alone never pin work.
+func IsContinuationPinned(meta map[string]string) bool {
+	group := strings.TrimSpace(meta[ContinuationGroupMetadataKey])
+	return group != "" &&
+		!strings.HasPrefix(group, DrainContinuationGroupPrefix) &&
+		strings.TrimSpace(meta[SessionAffinityMetadataKey]) == "require"
 }

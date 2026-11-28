@@ -139,6 +139,7 @@ const (
 	keptStarted       = "started"
 	keptNamedIdentity = "named-identity" // held under the seat's configured named identity
 	keptUnservedRoute = "unserved-route"
+	keptSeatBound     = "seat-bound" // a declared continuation pin keeps the claim on its seat
 	keptMoved         = "moved"
 	keptDetachedHeld  = "detached-held" // its gc.detached probe did not attest the runtime dead
 	failedBudget      = "budget"
@@ -397,10 +398,15 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 // claim's work store (c.store) as the assignment façade, which a release
 // outside the pool writes through. A pool release re-reads the claim live
 // first. Under p.detached a claim carrying gc.detached goes back only when
-// its probe attests the runtime dead. Every release clears the claim's
-// gc.detached in its one write: a probe left on the reopened bead would ride
-// into the claim's next assignment, where once its socket is gone it holds
-// the work for good.
+// its probe attests the runtime dead. A claim carrying a declared
+// continuation pin (beadmeta.IsContinuationPinned) is kept on its seat
+// instead of released: released, it would be open, unassigned and claimable
+// by any session its route serves, separated from the siblings and execution
+// context its group pins together; the pin moves only by an explicit reroute
+// (which clears it) or a supervisor's reassignment. Every release clears the
+// claim's gc.detached in its one write: a probe left on the reopened bead
+// would ride into the claim's next assignment, where once its socket is gone
+// it holds the work for good.
 func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback string) (string, error) {
 	if p.pool && !liveWorkAssignmentStillReleasable(c.store, c.bead.ID, c.bead.Status, strings.TrimSpace(c.bead.Assignee)) {
 		return keptMoved, nil
@@ -409,6 +415,9 @@ func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback s
 		if allowed, _ := detachedProbeAllowsOrphanRelease(c.bead); !allowed {
 			return keptDetachedHeld, nil
 		}
+	}
+	if beadmeta.IsContinuationPinned(c.bead.Metadata) {
+		return keptSeatBound, nil
 	}
 	clearDetached := strings.TrimSpace(c.bead.Metadata[detachedProbeMetadataKey]) != ""
 	if p.pool {

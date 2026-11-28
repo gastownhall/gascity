@@ -2502,9 +2502,15 @@ func TestReleaseOrphanedPoolAssignments_ContinuationGroupBeadBypassesCASWindow(t
 	// fallback, which clears status, assignee, and the group in a single Update —
 	// so the group is never visible on a claimable bead. This is the regression
 	// pin for the CAS release-then-clear ordering window.
+	//
+	// The group is the router's shared-drain namespace, which stays releasable:
+	// a formula's authored pin (group + gc.session_affinity=require) is kept on
+	// its seat instead of released (TestReleaseOrphanedPoolAssignments_KeepsAndStampsAContinuationPinnedClaim),
+	// while the drain group still carries the routing vector the CAS window is
+	// about, whatever its spelling.
 	store, work := newConditionalReleaseProbeStoreWithMetadata(t, map[string]string{
 		"gc.root_bead_id":       "root-1",
-		"gc.continuation_group": "grp-1",
+		"gc.continuation_group": beadmeta.DrainContinuationGroupPrefix + "grp-1",
 	})
 
 	released := releaseProbeAssignments(store, work)

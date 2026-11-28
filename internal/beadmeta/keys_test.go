@@ -114,3 +114,35 @@ func TestValidLabel(t *testing.T) {
 		}
 	}
 }
+
+// TestIsContinuationPinned pins the release-binding predicate: a work bead is
+// pinned to its seat only by a formula's declared continuation pin — a
+// non-empty gc.continuation_group that is not the router's shared-drain
+// namespace, with gc.session_affinity=require. Ancestry, kinds and routes
+// alone never pin work, and the router-generated shared-drain groups stay
+// releasable bookkeeping.
+func TestIsContinuationPinned(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		meta map[string]string
+		want bool
+	}{
+		{"nil map", nil, false},
+		{"empty map", map[string]string{}, false},
+		{"group without affinity", map[string]string{ContinuationGroupMetadataKey: "main"}, false},
+		{"affinity without group", map[string]string{SessionAffinityMetadataKey: "require"}, false},
+		{"blank group", map[string]string{ContinuationGroupMetadataKey: "  ", SessionAffinityMetadataKey: "require"}, false},
+		{"prefer affinity", map[string]string{ContinuationGroupMetadataKey: "main", SessionAffinityMetadataKey: "prefer"}, false},
+		{"declared pin", map[string]string{ContinuationGroupMetadataKey: "main", SessionAffinityMetadataKey: "require"}, true},
+		{"padded values", map[string]string{ContinuationGroupMetadataKey: " main ", SessionAffinityMetadataKey: " require "}, true},
+		{"shared-drain group", map[string]string{ContinuationGroupMetadataKey: DrainContinuationGroupPrefix + "gc-1", SessionAffinityMetadataKey: "require"}, false},
+		{"shared-drain group with suffix", map[string]string{ContinuationGroupMetadataKey: DrainContinuationGroupPrefix + "gc-1:2", SessionAffinityMetadataKey: "require"}, false},
+		{"authored group spelled drain without the prefix", map[string]string{ContinuationGroupMetadataKey: "drain-chain", SessionAffinityMetadataKey: "require"}, true},
+		{"ancestry alone", map[string]string{RootBeadIDMetadataKey: "gc-root", StepRefMetadataKey: "mol-polecat-work.self-review"}, false},
+		{"kind alone", map[string]string{KindMetadataKey: KindTask}, false},
+	} {
+		if got := IsContinuationPinned(tc.meta); got != tc.want {
+			t.Errorf("%s: IsContinuationPinned = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
