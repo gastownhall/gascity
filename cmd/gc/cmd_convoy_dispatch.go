@@ -50,6 +50,7 @@ func convoyDispatchSubcommands(stdout, stderr io.Writer) []*cobra.Command {
 	return []*cobra.Command{
 		newConvoyControlCmd(stdout, stderr),
 		newConvoyPokeCmd(stdout, stderr),
+		newConvoyReleaseCmd(stdout, stderr),
 		newConvoyDeleteCmd(stdout, stderr),
 		newConvoyDeleteSourceCmd(stdout, stderr),
 		newConvoyReopenSourceCmd(stdout, stderr),

@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "control.go",
         "control_hold.go",
+        "control_release.go",
         "control_retry.go",
         "cross_store_gate.go",
         "drain.go",
@@ -62,6 +63,7 @@ go_test(
         "control_hold_test.go",
         "control_integration_test.go",
         "control_kinds_lockstep_test.go",
+        "control_release_test.go",
         "control_retry_test.go",
         "control_selfclose_test.go",
         "control_test.go",

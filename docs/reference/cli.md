@@ -1245,6 +1245,7 @@ gc convoy
 | [gc convoy delete-source](#gc-convoy-delete-source) | Close workflows sourced from a bead |
 | [gc convoy land](#gc-convoy-land) | Land an owned convoy (terminate + cleanup) |
 | [gc convoy list](#gc-convoy-list) | List open convoys with progress |
+| [gc convoy release](#gc-convoy-release) | Release a retry control held for an operator |
 | [gc convoy reopen-source](#gc-convoy-reopen-source) | Reopen a source bead after workflow cleanup |
 | [gc convoy status](#gc-convoy-status) | Show detailed convoy status |
 | [gc convoy stranded](#gc-convoy-stranded) | Find convoys with ready work but no workers |
@@ -1441,6 +1442,23 @@ gc convoy list [flags]
 |------|------|---------|-------------|
 | `--include-synthetic` | bool |  | also list synthetic convoys (gc.synthetic=true), minted for formula launches and drained work units |
 | `--json` | bool |  | emit JSONL result |
+
+## gc convoy release
+
+Release a retry control held open by [steps.retry]
+on_hard_fail = "hold" after a hard-classified attempt. --retry grants
+exactly one more attempt; --fail settles the run as failed, exactly as
+the hold never happened. The decision is recorded on the control and
+consumed by the next control dispatch.
+
+```
+gc convoy release <control-bead-id> [flags]
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--fail` | bool |  | Settle the run as failed, as the hold never happened |
+| `--retry` | bool |  | Grant exactly one more attempt of the held control |
 
 ## gc convoy reopen-source
 
