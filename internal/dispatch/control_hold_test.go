@@ -180,3 +180,68 @@ func TestRetryControlHardFailWithoutHoldUnchanged(t *testing.T) {
 		})
 	}
 }
+
+// TestHeldRetryControlKeepsRunLive covers AC-4: while a hold-configured
+// control is held, repeated sweeps leave the workflow root open, the blocked
+// next step unready, workflow-finalize pending, and no member swept skipped —
+// the run is recoverable instead of terminal. On the base behavior the control
+// closes hard-failed, the root settles fail and next is swept skipped.
+func TestHeldRetryControlKeepsRunLive(t *testing.T) {
+	t.Parallel()
+
+	store := beads.NewMemStore()
+	root, control := newHeldRetryFixture(t, store, nil)
+
+	next := mustCreate(t, store, beads.Bead{
+		Title: "next step",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.RootBeadIDMetadataKey: root.ID,
+			beadmeta.KindMetadataKey:       beadmeta.KindTask,
+		},
+	})
+	mustDep(t, store, next.ID, control.ID, "blocks")
+	finalizer := mustCreate(t, store, beads.Bead{
+		Title: "finalize",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.RootBeadIDMetadataKey: root.ID,
+			beadmeta.KindMetadataKey:       beadmeta.KindWorkflowFinalize,
+		},
+	})
+	mustDep(t, store, finalizer.ID, control.ID, "blocks")
+	mustDep(t, store, finalizer.ID, next.ID, "blocks")
+
+	for sweep := 1; sweep <= 3; sweep++ {
+		if err := sweepRetryControl(t, store, control.ID); !errors.Is(err, ErrControlDriftPending) {
+			t.Fatalf("sweep %d control error = %v, want ErrControlDriftPending", sweep, err)
+		}
+		_, finalizeErr := ProcessControl(beadstest.Graph(store), mustGet(t, store, finalizer.ID), ProcessOptions{Work: beadstest.Work(store)})
+		if !errors.Is(finalizeErr, ErrControlPending) {
+			t.Fatalf("sweep %d finalize error = %v, want ErrControlPending", sweep, finalizeErr)
+		}
+	}
+
+	if r, err := store.Get(root.ID); err != nil || r.Status != "open" {
+		t.Fatalf("root status = %q (err %v), want open", r.Status, err)
+	}
+	ready, err := store.Ready()
+	if err != nil {
+		t.Fatalf("Ready: %v", err)
+	}
+	for _, b := range ready {
+		if b.ID == next.ID {
+			t.Fatal("next step is ready while its blocker is held; dependents must stay blocked")
+		}
+	}
+	members := []string{control.ID, next.ID, finalizer.ID}
+	for _, id := range members {
+		b := mustGet(t, store, id)
+		if b.Status != "open" {
+			t.Fatalf("%s status = %q, want open", id, b.Status)
+		}
+		if got := b.Metadata[beadmeta.OutcomeMetadataKey]; got == beadmeta.OutcomeSkipped {
+			t.Fatalf("%s outcome = skipped, want no sweep while held", id)
+		}
+	}
+}
