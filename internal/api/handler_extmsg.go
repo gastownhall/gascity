@@ -161,10 +161,19 @@ func (s *Server) extmsgNotifyMembers(
 		}
 	}
 
+	// A nil registry or a key with no registration (as after a controller
+	// restart, before the adapter re-registers) declares no namespace, and
+	// formatExtmsgNotifyReminder falls back to the provider.
+	commandNamespace := ""
+	if reg := s.state.AdapterRegistry(); reg != nil {
+		commandNamespace = reg.CommandNamespace(extmsg.AdapterKey{Provider: conv.Provider, AccountID: conv.AccountID})
+	}
+
 	notifyResolved := func(sessionSelector, resolvedID string) {
 		handle := s.extmsgSessionHandleForResolvedID(resolvedID, sessionSelector)
 		nudge := s.extmsgNotice(extmsgNotifyReminder{
 			Provider:                conv.Provider,
+			CommandNamespace:        commandNamespace,
 			ConversationID:          conv.ConversationID,
 			ActorDisplay:            actorDisplayName,
 			ActorKind:               actorKind,
@@ -266,8 +275,14 @@ func titleCaseProvider(name string) string {
 // formatExtmsgNotifyReminder emits a "do not reply" discriminator line so
 // peer sessions can self-silence on off-target messages. See
 // gastownhall/gascity#2484.
+//
+// CommandNamespace is the gc command namespace the conversation's adapter
+// declared at registration (validated as an identifier at the API edge);
+// empty means none was declared and the reply command uses the lowercased
+// provider.
 type extmsgNotifyReminder struct {
 	Provider                string
+	CommandNamespace        string
 	ConversationID          string
 	ActorDisplay            string
 	ActorKind               string
@@ -293,6 +308,10 @@ type extmsgNotifyReminder struct {
 func formatExtmsgNotifyReminder(r extmsgNotifyReminder) string {
 	providerCLI := strings.ToLower(r.Provider)
 	providerDisplay := titleCaseProvider(providerCLI)
+	commandNamespace := r.CommandNamespace
+	if commandNamespace == "" {
+		commandNamespace = providerCLI
+	}
 	safeActor := extmsg.SanitizeForSystemReminder(r.ActorDisplay)
 	safeText := extmsg.SanitizeForSystemReminder(r.Text)
 
@@ -316,7 +335,7 @@ func formatExtmsgNotifyReminder(r extmsgNotifyReminder) string {
 			"Prefix your reply with your agent handle in bold (e.g., **%s:** your message).\n"+
 			"</system-reminder>",
 		providerDisplay,
-		providerCLI, r.ConversationID,
+		commandNamespace, r.ConversationID,
 		r.Handle,
 	)
 	return b.String()

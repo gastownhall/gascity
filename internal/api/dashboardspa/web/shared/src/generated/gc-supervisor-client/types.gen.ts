@@ -1497,6 +1497,10 @@ export type ExtMsgAdapterRegisterInputBody = {
      */
     capabilities?: AdapterCapabilities;
     /**
+     * gc command namespace: the city's import binding for the pack that ships reply-current. Member notices for this adapter's conversations tell agents to run gc <command_namespace> reply-current. Omit to use the lowercased provider.
+     */
+    command_namespace?: string;
+    /**
      * Adapter display name.
      */
     name?: string;

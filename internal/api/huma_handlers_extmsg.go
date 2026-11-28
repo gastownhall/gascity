@@ -558,7 +558,7 @@ func (s *Server) humaHandleExtMsgAdapterRegister(_ context.Context, input *ExtMs
 
 			adapter := extmsg.NewHTTPAdapter(resolved, input.Body.CallbackURL, input.Body.Capabilities)
 			key := extmsg.AdapterKey{Provider: input.Body.Provider, AccountID: input.Body.AccountID}
-			reg.Register(key, adapter)
+			reg.RegisterWithCommandNamespace(key, adapter, input.Body.CommandNamespace)
 
 			s.extmsgEmitEvent()(events.ExtMsgAdapterAdded, resolved, extmsg.AdapterEventPayload{
 				Provider:  input.Body.Provider,
