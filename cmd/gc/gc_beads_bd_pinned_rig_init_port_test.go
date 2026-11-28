@@ -1,0 +1,206 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const (
+	pinnedRigTestManagedPort = "3311"
+	pinnedRigTestRigPort     = "4511"
+)
+
+// pinnedRigScriptRun is the observable result of one gc-beads-bd.sh run
+// against fake bd, dolt and gc-helper binaries.
+type pinnedRigScriptRun struct {
+	out       string
+	err       error
+	rigPath   string
+	doltLog   string
+	bdLog     string
+	helperLog string
+}
+
+// pinnedRigScriptOptions configures runPinnedRigGcBeadsBd.
+type pinnedRigScriptOptions struct {
+	op  string
+	env []string
+	// configTableMissing makes the fake dolt answer bd's config-table schema
+	// probe with "table not found: config", as an empty database does.
+	configTableMissing bool
+}
+
+// runPinnedRigGcBeadsBd runs the real gc-beads-bd.sh for a rig scope
+// ("pinned", prefix "pin") under a city whose gc helper reports the managed
+// Dolt server on pinnedRigTestManagedPort. Every dolt, bd and gc-helper
+// invocation is logged so callers can assert which endpoint each targeted.
+func runPinnedRigGcBeadsBd(t *testing.T, opts pinnedRigScriptOptions) pinnedRigScriptRun {
+	t.Helper()
+	cityPath := t.TempDir()
+	for _, dir := range []string{filepath.Join(cityPath, ".gc"), filepath.Join(cityPath, ".beads")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rigPath := filepath.Join(cityPath, "rigs", "pinned")
+	if err := os.MkdirAll(filepath.Join(rigPath, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	materializeBuiltinPacksForTest(t, cityPath)
+	script := gcBeadsBdScriptPath(cityPath)
+
+	binDir := filepath.Join(t.TempDir(), "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logDir := t.TempDir()
+	doltLog := filepath.Join(logDir, "dolt.log")
+	bdLog := filepath.Join(logDir, "bd.log")
+	helperLog := filepath.Join(logDir, "gc-helper.log")
+
+	writeExec := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeExec(filepath.Join(binDir, "bd"), `#!/bin/sh
+printf '%s\n' "$*" >> '`+bdLog+`'
+case "${1:-}" in
+  --version|version) echo "bd version 1.2.1 (test)" ;;
+esac
+exit 0
+`)
+	configProbe := ""
+	if opts.configTableMissing {
+		configProbe = `  *"SELECT 1 FROM config LIMIT 1"*) echo "table not found: config" >&2; exit 1 ;;
+`
+	}
+	writeExec(filepath.Join(binDir, "dolt"), `#!/bin/sh
+printf '%s\n' "$*" >> '`+doltLog+`'
+case "$*" in
+`+configProbe+`esac
+exit 0
+`)
+	// The city's managed Dolt server is live on the managed port, so the real
+	// chooseManagedDoltPort answers with it ahead of GC_DOLT_PORT.
+	fakeGC := filepath.Join(binDir, "gc-helper")
+	writeExec(fakeGC, `#!/bin/sh
+printf '%s\n' "$*" >> '`+helperLog+`'
+case "$1 $2" in
+  "dolt-state allocate-port") printf '`+pinnedRigTestManagedPort+`\n'; exit 0 ;;
+  "dolt-config normalize-scope") exit 0 ;;
+esac
+exit 1
+`)
+
+	op := opts.op
+	if op == "" {
+		op = "init"
+	}
+	args := []string{op}
+	if op == "init" {
+		args = append(args, rigPath, "pin", "pinned")
+	}
+	cmd := exec.Command(script, args...)
+	env := append(gcBeadsBdTestHomeEnv(t),
+		"GC_CITY_PATH="+cityPath,
+		"GC_BIN="+fakeGC,
+		"GC_DOLT_INIT_LOCK_DIR="+t.TempDir(),
+		"PATH="+strings.Join([]string{binDir, os.Getenv("PATH")}, string(os.PathListSeparator)),
+	)
+	cmd.Env = sanitizedBaseEnv(append(env, opts.env...)...)
+	out, err := cmd.CombinedOutput()
+
+	readLog := func(path string) string {
+		data, readErr := os.ReadFile(path)
+		if readErr != nil && !os.IsNotExist(readErr) {
+			t.Fatalf("read %s: %v", path, readErr)
+		}
+		return string(data)
+	}
+	return pinnedRigScriptRun{
+		out:       string(out),
+		err:       err,
+		rigPath:   rigPath,
+		doltLog:   readLog(doltLog),
+		bdLog:     readLog(bdLog),
+		helperLog: readLog(helperLog),
+	}
+}
+
+// assertEveryDoltCallTargets fails unless the run made at least one dolt call
+// and every one of them names host and port.
+func assertEveryDoltCallTargets(t *testing.T, run pinnedRigScriptRun, host, port string) {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(run.doltLog), "\n")
+	if strings.TrimSpace(run.doltLog) == "" {
+		t.Fatalf("no dolt call made\nscript output:\n%s", run.out)
+	}
+	want := "--host " + host + " --port " + port + " "
+	for _, line := range lines {
+		if !strings.Contains(line, want) {
+			t.Fatalf("dolt call does not target %s:%s:\n%s\nfull dolt log:\n%s", host, port, line, run.doltLog)
+		}
+	}
+}
+
+// TestGcBeadsBdInitForPinnedRigUsesRigEndpointNotManagedPort reproduces
+// gastownhall/gascity#9122: gc projects a pinned rig's GC_DOLT_HOST and
+// GC_DOLT_PORT onto the provider init op and marks the endpoint explicit with
+// GC_DOLT_MANAGED_LOCAL=0, but the script replaced DOLT_PORT with
+// `gc dolt-state allocate-port`, which prefers the city's live managed server.
+// Every Dolt call the rig's init makes must target the rig's own endpoint, and
+// the managed port helper must not be consulted at all.
+func TestGcBeadsBdInitForPinnedRigUsesRigEndpointNotManagedPort(t *testing.T) {
+	run := runPinnedRigGcBeadsBd(t, pinnedRigScriptOptions{env: []string{
+		"GC_DOLT_MANAGED_LOCAL=0",
+		"GC_DOLT_HOST=127.0.0.1",
+		"GC_DOLT_PORT=" + pinnedRigTestRigPort,
+	}})
+	if run.err != nil {
+		t.Fatalf("gc-beads-bd init failed: %v\n%s", run.err, run.out)
+	}
+	if strings.Contains(run.doltLog, "--port "+pinnedRigTestManagedPort) {
+		t.Fatalf("pinned rig init talked to the city's managed Dolt port %s instead of the rig's port %s:\n%s", pinnedRigTestManagedPort, pinnedRigTestRigPort, run.doltLog)
+	}
+	assertEveryDoltCallTargets(t, run, "127.0.0.1", pinnedRigTestRigPort)
+	if strings.Contains(run.helperLog, "dolt-state allocate-port") {
+		t.Fatalf("explicit-endpoint init asked the gc helper for the managed port:\n%s", run.helperLog)
+	}
+}
+
+// TestGcBeadsBdExplicitInitEndpointHosts covers the host shapes an explicit
+// endpoint can take: a remote host is used verbatim, while an empty host and
+// the loopback spellings connect through 127.0.0.1.
+func TestGcBeadsBdExplicitInitEndpointHosts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		host     string
+		wantHost string
+	}{
+		{name: "remote host", host: "db.example.test", wantHost: "db.example.test"},
+		{name: "port only", host: "", wantHost: "127.0.0.1"},
+		{name: "localhost", host: "localhost", wantHost: "127.0.0.1"},
+		{name: "ipv6 loopback", host: "::1", wantHost: "127.0.0.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := runPinnedRigGcBeadsBd(t, pinnedRigScriptOptions{env: []string{
+				"GC_DOLT_MANAGED_LOCAL=0",
+				"GC_DOLT_HOST=" + tc.host,
+				"GC_DOLT_PORT=" + pinnedRigTestRigPort,
+			}})
+			if run.err != nil {
+				t.Fatalf("gc-beads-bd init failed: %v\n%s", run.err, run.out)
+			}
+			assertEveryDoltCallTargets(t, run, tc.wantHost, pinnedRigTestRigPort)
+			if strings.Contains(run.helperLog, "dolt-state allocate-port") {
+				t.Fatalf("explicit-endpoint init asked the gc helper for the managed port:\n%s", run.helperLog)
+			}
+		})
+	}
+}

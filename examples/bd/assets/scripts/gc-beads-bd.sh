@@ -17,6 +17,12 @@
 #                   127.0.0.1; 0.0.0.0 = managed local server exposed on all
 #                   interfaces; anything else = remote server GC won't manage)
 #   GC_DOLT_PORT  — dolt server port (default: ephemeral, hashed from city path)
+#   GC_DOLT_MANAGED_LOCAL — "0" on an init op marks GC_DOLT_HOST/GC_DOLT_PORT
+#                   as an explicit endpoint gc does not manage (a pinned rig,
+#                   an explicit or city_canonical scope): init then uses that
+#                   endpoint verbatim instead of allocate_port. Every other op,
+#                   and init without the marker, keep allocate_port's
+#                   state-first order.
 #   GC_DOLT_USER  — dolt user (default: root)
 #   GC_DOLT_PASSWORD — dolt password (default: empty)
 #   GC_BEADS_PROXY_EXTERNAL_HOST/PORT — adapter-only upstream endpoint for a
@@ -2941,7 +2947,10 @@ find_dolt_pid() {
     ps ax -o pid,args 2>/dev/null | grep "dolt sql-server" | grep -- "--data-dir.*$(basename "$DATA_DIR")" | grep -v grep | awk '{print $1}' | head -1
 }
 
-# allocate_port determines the dolt server port.
+# allocate_port determines the dolt server port. It is not consulted for an
+# init op that gc marked GC_DOLT_MANAGED_LOCAL=0: that scope's endpoint is not
+# the managed server, so its GC_DOLT_PORT is the authority (see the dispatch
+# below). Every other op and caller keeps this order.
 # Resolution order:
 #   1. State file has a reachable port + PID is alive → reuse it
 #   2. GC_DOLT_PORT env var (initial/operator override) → use it
@@ -4654,7 +4663,7 @@ op_init() {
         # so the caller's retry loop waits for the server to come up instead
         # of reinitializing live data.
         if ! server_reachable; then
-            die "managed Dolt server unreachable while inspecting existing store '$dolt_database'; refusing to force-reinitialize (data-safety). retry once the Dolt server is reachable."
+            die "Dolt server unreachable at $(connect_host):$DOLT_PORT while inspecting existing store '$dolt_database'; refusing to force-reinitialize (data-safety). retry once the Dolt server is reachable."
         fi
         if ensure_database_registered "$dolt_database"; then
             local schema_ready=false
@@ -5868,8 +5877,16 @@ else
     mkdir -p "$DATA_DIR" "$PACK_STATE_DIR"
 fi
 
-# Resolve DOLT_PORT now that STATE_FILE is set.
-DOLT_PORT=$(allocate_port)
+# Resolve DOLT_PORT now that STATE_FILE is set. An init that gc marked as
+# targeting an explicit endpoint uses the projected port verbatim: the managed
+# server's state describes a different server.
+EXPLICIT_DOLT_ENDPOINT=false
+if [ "$op" = init ] && [ "${GC_DOLT_MANAGED_LOCAL:-}" = 0 ]; then
+    EXPLICIT_DOLT_ENDPOINT=true
+    DOLT_PORT="$GC_DOLT_PORT"
+else
+    DOLT_PORT=$(allocate_port)
+fi
 
 case "$op" in
     start)        op_start ;;
