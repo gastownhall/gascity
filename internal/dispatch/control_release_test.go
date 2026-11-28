@@ -168,3 +168,46 @@ func TestReleaseHeldControlRefusals(t *testing.T) {
 		}
 	})
 }
+
+// TestReleaseHeldRetryControlFailSettlesAsToday covers AC-6: recording a
+// fail release and sweeping closes the control exactly as a hard failure
+// without any hold does — same outcome, disposition, failed attempt, and
+// reason metadata, no spawn.
+func TestReleaseHeldRetryControlFailSettlesAsToday(t *testing.T) {
+	t.Parallel()
+
+	store := beads.NewMemStore()
+	root, control := newHeldRetryFixture(t, store, nil)
+	if err := sweepRetryControl(t, store, control.ID); !errors.Is(err, ErrControlDriftPending) {
+		t.Fatalf("hold sweep error = %v, want ErrControlDriftPending", err)
+	}
+	if err := releaseHeldControl(t, store, control.ID, beadmeta.HoldReleaseFail); err != nil {
+		t.Fatalf("ReleaseHeldControl: %v", err)
+	}
+
+	result, err := processRetryControl(beadstest.Graph(store), mustGet(t, store, control.ID), ProcessOptions{Work: beadstest.Work(store)})
+	if err != nil {
+		t.Fatalf("sweep after fail release: %v", err)
+	}
+	if result.Action != "hard-fail" || !result.Processed {
+		t.Fatalf("result = %+v, want processed hard-fail", result)
+	}
+	after := mustGet(t, store, control.ID)
+	if after.Status != "closed" {
+		t.Fatalf("control status = %q, want closed", after.Status)
+	}
+	wantMeta := map[string]string{
+		beadmeta.OutcomeMetadataKey:          beadmeta.OutcomeFail,
+		beadmeta.FinalDispositionMetadataKey: beadmeta.DispositionHardFail,
+		beadmeta.FailedAttemptMetadataKey:    "1",
+		beadmeta.FailureReasonMetadataKey:    "approval_stale",
+	}
+	for k, want := range wantMeta {
+		if got := after.Metadata[k]; got != want {
+			t.Fatalf("%s = %q, want %q", k, got, want)
+		}
+	}
+	if attempt2 := findAttemptByRef(t, store, root.ID, "mol-test.review.attempt.2"); attempt2.ID != "" {
+		t.Fatalf("attempt 2 %s exists after a fail release, want no spawn", attempt2.ID)
+	}
+}
