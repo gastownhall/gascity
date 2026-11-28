@@ -830,3 +830,63 @@ func assertFailedStartClosedPlacement(t *testing.T, p *Provider, state, name str
 		t.Fatalf("sidecar still binds pane %q after a failed Start", pane)
 	}
 }
+
+// A Start that fails before it places anything has no placement to tear down:
+// a Start for a session already running returns ErrSessionExists, and a
+// pre_start or placement failure fails Start, each without closing a pane or
+// tab, and the running session's binding is left as it was.
+func TestStartExistingSessionLeavesItUntouched(t *testing.T) {
+	const name = "gastown__worker"
+	t.Run("session already running", func(t *testing.T) {
+		p, state := newFakeHerdrProvider(t)
+		listenHerdrSocket(t, p)
+		setState(t, state, "busy")
+		bindTestPane(t, p, name, bindModeAgent)
+
+		err := p.Start(context.Background(), name, runtime.Config{Command: "claude"})
+		if !errors.Is(err, runtime.ErrSessionExists) {
+			t.Fatalf("Start = %v, want runtime.ErrSessionExists", err)
+		}
+		assertNoPlacementClosed(t, state)
+		if pane, _ := p.GetMeta(name, metaBoundPane); pane != "%5" {
+			t.Fatalf("binding = %q after Start of a running session, want %%5", pane)
+		}
+	})
+	t.Run("pre_start fails", func(t *testing.T) {
+		if goruntime.GOOS == "windows" {
+			t.Skip("pre_start runs through /bin/sh")
+		}
+		p, state := newFakeHerdrProvider(t)
+		listenHerdrSocket(t, p)
+
+		err := p.Start(context.Background(), name, runtime.Config{Command: "claude", PreStart: []string{"exit 3"}})
+		if err == nil {
+			t.Fatal("Start succeeded, want the pre_start failure")
+		}
+		assertNoPlacementClosed(t, state)
+	})
+	t.Run("placement fails", func(t *testing.T) {
+		if goruntime.GOOS == "windows" {
+			t.Skip("the Go fake herdr has no failing workspace create")
+		}
+		p, state := newFakeHerdrProvider(t)
+		listenHerdrSocket(t, p)
+		rewriteFake(t, p,
+			"workspace_create)\n  printf '%s' '{\"result\":{\"workspace\":{\"workspace_id\":\"w1\"},\"tab\":{\"tab_id\":\"t1\"},\"root_pane\":{\"pane_id\":\"%5\"}}}' ;;",
+			"workspace_create)\n  echo '{\"error\":{\"code\":\"internal_error\",\"message\":\"workspace create failed\"}}' >&2\n  exit 1 ;;")
+
+		if err := p.Start(context.Background(), name, runtime.Config{Command: "claude"}); err == nil {
+			t.Fatal("Start succeeded, want the placement failure")
+		}
+		assertNoPlacementClosed(t, state)
+	})
+}
+
+// assertNoPlacementClosed fails if the fake recorded any pane or tab close.
+func assertNoPlacementClosed(t *testing.T, state string) {
+	t.Helper()
+	calls := fakeCalls(t, state)
+	if strings.Contains(calls, "pane close") || strings.Contains(calls, "tab close") {
+		t.Fatalf("a Start that placed nothing closed a pane or tab:\n%s", calls)
+	}
+}
