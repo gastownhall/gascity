@@ -3,9 +3,11 @@ package k8s
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -409,5 +411,90 @@ func TestPrebakedBeadsPatchNeedsNoPrefix(t *testing.T) {
 	}
 	if !patched {
 		t.Error("prebaked Start did not patch the workspace's .beads/metadata.json")
+	}
+}
+
+// podBeadsStoreRoots returns the store root every in-pod .beads init or repair
+// script in calls targets: the script's first step decodes it from base64 into
+// WD, then cd's there.
+func podBeadsStoreRoots(t *testing.T, calls []fakeCall) []string {
+	t.Helper()
+	re := regexp.MustCompile(`^WD=\$\(echo '([A-Za-z0-9+/=]*)' \| base64 -d\)`)
+	var roots []string
+	for _, call := range calls {
+		if call.method != "execInPod" || len(call.cmd) != 3 || call.cmd[0] != "sh" || call.cmd[1] != "-c" {
+			continue
+		}
+		m := re.FindStringSubmatch(call.cmd[2])
+		if m == nil {
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(m[1])
+		if err != nil {
+			t.Fatalf("decoding the in-pod store root %q: %v", m[1], err)
+		}
+		roots = append(roots, string(raw))
+	}
+	return roots
+}
+
+// TestProjectedPodStoreRootFollowsTheSessionsBeadsScope pins which directory
+// holds a session's store. cmd/gc sets GC_BEADS_SCOPE_ROOT on every session
+// (the city, or the rig root for a rig agent) and never sets GC_STORE_ROOT, so a
+// worker whose work dir sits below its scope has no .beads of its own: its store
+// is the scope's, and the work dir is not where to look for one.
+func TestProjectedPodStoreRootFollowsTheSessionsBeadsScope(t *testing.T) {
+	const city = "/host/city"
+	for _, tc := range []struct {
+		name    string
+		workDir string
+		env     map[string]string
+		want    string
+	}{
+		{"city worker below the city", city + "/workers/probe", map[string]string{"GC_BEADS_SCOPE_ROOT": city}, "/workspace"},
+		{"rig agent below its rig", city + "/rigs/frontend/src", map[string]string{"GC_BEADS_SCOPE_ROOT": city + "/rigs/frontend"}, "/workspace/rigs/frontend"},
+		{"an explicit store root wins over the scope", city + "/workers/probe", map[string]string{"GC_BEADS_SCOPE_ROOT": city, "GC_STORE_ROOT": city + "/custom"}, "/workspace/custom"},
+		{"no scope and no store root falls back to the work dir", city + "/workers/probe", nil, "/workspace/workers/probe"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := map[string]string{"GC_CITY": city}
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			cfg := runtime.Config{WorkDir: tc.workDir, Env: env}
+			if got := projectedPodStoreRoot(cfg, projectedPodWorkDir(cfg)); got != tc.want {
+				t.Fatalf("projectedPodStoreRoot = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestStagedStartRepairsTheCitysLedgerForABelowCityWorker is the gate's AC4
+// shape (ga-7cavhu1b): a city agent whose work_dir is workers/probe, a projected
+// ledger target, canonical metadata at the city root, and no GC_BEADS_PREFIX.
+// The workers/probe directory holds no .beads, so a repair aimed at it can only
+// bootstrap from a prefix there is none of ("missing GC_BEADS_PREFIX and no
+// .beads/metadata.json") and the pod is removed before the agent runs. The
+// repair has to patch the city's own metadata, the ledger the worker reads.
+func TestStagedStartRepairsTheCitysLedgerForABelowCityWorker(t *testing.T) {
+	const cityMeta = `{"backend":"dolt","dolt_mode":"server","dolt_database":"bd_prj_city","project_id":"prj_city"}`
+	city := t.TempDir()
+	writeCanonicalMeta(t, city, cityMeta)
+	work := filepath.Join(city, "workers", "probe")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := sessionEnv(city)
+	env["GC_BEADS_SCOPE_ROOT"] = city
+	fake, _, err := startStagedPod(t, runtime.Config{Command: "echo ready", WorkDir: work, Env: env})
+	if err != nil {
+		t.Fatalf("Start of a below-city worker = %v", err)
+	}
+	roots := podBeadsStoreRoots(t, fake.calls)
+	if len(roots) != 1 {
+		t.Fatalf("in-pod .beads repair ran %d time(s) (%v), want once", len(roots), roots)
+	}
+	if roots[0] != "/workspace" {
+		t.Errorf("in-pod .beads repair targets %q, want the city's /workspace: the below-city work dir has no .beads of its own", roots[0])
 	}
 }
