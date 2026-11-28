@@ -381,3 +381,46 @@ func TestHookDrainAckFenceHoldsAnExcludedStartedClaim(t *testing.T) {
 		t.Fatalf("result %+v, acked %v, stderr %q; want started_claim_held for p-1 and no ack", got, l.acked, stderr)
 	}
 }
+
+// excludeStepRow renders one work-query row shaped like a materialized
+// workflow step bead: the exclusion arrived by inheritance (sling stamped it
+// from the input convoy, molecule propagated it from the root), riding the
+// same graph keys every step under a workflow root carries.
+func excludeStepRow(id, exclude string) string {
+	return `{"id":"` + id + `","status":"open","issue_type":"task","assignee":"",` +
+		`"metadata":{"` + beadmeta.RoutedToMetadataKey + `":"` + excludeTestPool + `",` +
+		`"` + beadmeta.RootBeadIDMetadataKey + `":"wf-root-1",` +
+		`"` + beadmeta.ExcludeClaimantsMetadataKey + `":"` + exclude + `"}}`
+}
+
+// The carry-through meets its enforcement: a step bead whose exclusion
+// arrived by inheritance is refused for the excluded identity and served to
+// an eligible one, exactly like an authored exclusion. The hook cannot tell
+// an inherited value from an authored one — nothing about the materialized
+// row's shape (graph keys alongside the exclusion) may defuse the check. The
+// materialization that puts the key on such rows is pinned red→green at the
+// sling and molecule layers (internal/sling, internal/molecule); this pins
+// the composition at the claim boundary.
+func TestHookClaimEnforcesInheritedExclusionOnMaterializedStepRow(t *testing.T) {
+	output := `[` + excludeStepRow("step-1", excludeTestReviewer) + `]`
+
+	excluded := &excludeTestRecorder{}
+	var stdout, stderr bytes.Buffer
+	doHookClaim("query", "/rig", excludeTestOptions(excludeTestReviewer), excluded.ops(t, output), &stdout, &stderr)
+	if len(excluded.claims) != 0 {
+		t.Fatalf("excluded identity ran the claim CAS on %v; an inherited exclusion must gate like an authored one", excluded.claims)
+	}
+	if got := decodeExcludeTestResult(t, stdout.String()); got.Action != "drain" || got.Reason != hookClaimReasonNoWork {
+		t.Fatalf("excluded identity got action=%q reason=%q, want drain/%s", got.Action, got.Reason, hookClaimReasonNoWork)
+	}
+
+	eligible := &excludeTestRecorder{}
+	stdout.Reset()
+	stderr.Reset()
+	doHookClaim("query", "/rig", excludeTestOptions(excludeTestOther), eligible.ops(t, output), &stdout, &stderr)
+	got := decodeExcludeTestResult(t, stdout.String())
+	if got.Action != "work" || got.BeadID != "step-1" || got.Assignee != excludeTestOther {
+		t.Fatalf("eligible identity got action=%q bead=%q assignee=%q, want work step-1 for %s (stderr %q)",
+			got.Action, got.BeadID, got.Assignee, excludeTestOther, stderr.String())
+	}
+}
