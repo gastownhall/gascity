@@ -76,6 +76,9 @@ exhaustion; bead az-405 has the full evidence trail). The adapter was rewritten 
 - **Placement** (`ensurePlacement`): find-or-create workspace; close EVERY stale tab
   carrying the session's label; create the tab with cwd+env baked into its root shell
   pane — that root pane is the agent's pane (there is no stray pane to close anymore).
+  A stale tab herdr cannot close (any answer but `*_not_found`) fails placement and
+  creates no tab, so a retry never stacks a new tab beside it; the reconciler's
+  startup backoff paces the retries.
 - **Names** (`agentname.go`): `herdrAgentName` maps gc names deterministically
   (lowercase, charmap to `-`, 24-char head + fnv32 hash beyond 32). The sidecar's
   exact-name record is the reverse map; `ListRunning` enumerates bound sessions first

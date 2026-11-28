@@ -945,3 +945,45 @@ func TestStartFailedCleanupKeepsBinding(t *testing.T) {
 		}
 	})
 }
+
+// A stale same-label tab that herdr cannot close fails placement instead of
+// stacking a fresh tab beside it on every retry; a stale tab herdr answers is
+// already gone is recycled as usual.
+func TestStartRecycleCloseFailureFailsPlacement(t *testing.T) {
+	const name = "gastown__witness"
+	existingWorkspace := func(t *testing.T, p *Provider) {
+		t.Helper()
+		rewriteFake(t, p,
+			"workspace_list)\n  : > \"$STATE/placement_attempted\"\n  printf '%s' '{\"result\":{\"workspaces\":[]}}' ;;",
+			"workspace_list)\n  printf '%s' '{\"result\":{\"workspaces\":[{\"workspace_id\":\"w1\",\"label\":\"gastown\"}]}}' ;;")
+	}
+	t.Run("stale tab close fails", func(t *testing.T) {
+		p, state := newFakeHerdrProvider(t)
+		listenHerdrSocket(t, p)
+		setState(t, state, "stale_tabs")
+		setState(t, state, "tab_close_fails")
+		existingWorkspace(t, p)
+
+		err := p.Start(context.Background(), name, runtime.Config{Command: "claude"})
+		if err == nil || !strings.Contains(err.Error(), "t-old1") {
+			t.Fatalf("Start = %v, want a placement failure naming the stale tab t-old1", err)
+		}
+		if calls := fakeCalls(t, state); strings.Contains(calls, "tab create") {
+			t.Fatalf("Start created a tab beside the stale one it could not close:\n%s", calls)
+		}
+	})
+	t.Run("stale tab already gone", func(t *testing.T) {
+		p, state := newFakeHerdrProvider(t)
+		listenHerdrSocket(t, p)
+		setState(t, state, "stale_tabs")
+		setState(t, state, "tab_close_gone")
+		existingWorkspace(t, p)
+
+		if err := p.Start(context.Background(), name, runtime.Config{Command: "claude"}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if calls := fakeCalls(t, state); !strings.Contains(calls, "tab create") {
+			t.Fatalf("Start did not create its tab after the stale one was already gone:\n%s", calls)
+		}
+	})
+}
