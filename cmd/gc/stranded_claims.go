@@ -16,7 +16,8 @@ import (
 // on every work leg (beadmeta.StrandedMetadataKey, one cached query per
 // leg), keeps those still assigned as they were kept, to a seat not open
 // again, held by no other open session and released by
-// no sweep (the dead-assignee sweep's rule, laneDirect), and raises
+// no sweep (the dead-assignee sweep's rule, laneDirect, which keeps a claim
+// its formula pinned to the seat: seat-bound), and raises
 // session.stranded_claims for each seat; a seat it no longer finds (its
 // claims rerouted, released or closed: a release clears the stamp) ends its
 // episode. The stamp covers what a seat's identities cannot find: a claim
@@ -64,12 +65,16 @@ func detectStrandedClaims(legs WorkLegs, sessions beads.Store, open []session.In
 			case heldElsewhere(assignee, seat):
 				continue
 			}
-			if route, served := releaseRoute(legs.cfg, b, "", laneDirect); !served {
+			route, served := releaseRoute(legs.cfg, b, "", laneDirect)
+			switch {
+			case !served:
 				reason := keptUnservedRoute
 				if _, carried := releaseRoute(legs.cfg, b, "", laneCarried); carried {
 					reason = failedBudget // the close's own lane serves it: its release ran out of budget
 				}
 				held[seat] = append(held[seat], strandedClaim{id: b.ID, route: route, reason: reason})
+			case seatBound(b):
+				held[seat] = append(held[seat], strandedClaim{id: b.ID, reason: keptSeatBound})
 			}
 		}
 	})

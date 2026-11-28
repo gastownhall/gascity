@@ -400,3 +400,66 @@ func TestCloseWorthRunningKilledSeatExcludesPins(t *testing.T) {
 		t.Fatal("a killed seat with a releasable claim beside the pin is not worth the close effect")
 	}
 }
+
+// The detector keeps a stamped pinned claim on a served route stranded as
+// seat-bound and re-alerts on the cadence while it stays assigned as stamped
+// to its closed seat; reassignment, the seat reopening, or the claim closing
+// ends it (AC-5).
+func TestDetectorHoldsASeatBoundClaimOnAServedRoute(t *testing.T) {
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	// closed strands the pin on a closed seat and returns the city, its
+	// alerts and a detector run at the given number of cadence intervals.
+	closed := func(t *testing.T) (*pinCity, func(intervals int, open []session.Info)) {
+		t.Helper()
+		c := newPinCity(t, "in_progress", nil)
+		sw := testSeatWork("", c.cfg, c.store, nil)
+		sw.alerts = &strandedClaimAlerts{rec: c.rec}
+		if !closeBead(c.store, sw, decidedSessionInfo(c.store, c.seat.ID), "orphaned", now, io.Discard) {
+			t.Fatal("the close refused")
+		}
+		c.assertSeatBoundStranded(t, "in_progress", "orphaned", 1)
+		sw.alerts.scanned = now // a scan was due an interval ago
+		return c, func(intervals int, open []session.Info) {
+			detectStrandedClaims(testWorkLegs("", c.cfg, c.store, nil), c.store, open, sw.alerts, now.Add(time.Duration(intervals)*strandedRealertEvery))
+		}
+	}
+	t.Run("re-alerts while kept", func(t *testing.T) {
+		c, detect := closed(t)
+		detect(1, nil)
+		c.assertSeatBoundStranded(t, "in_progress", "orphaned", 2)
+		detect(2, nil)
+		c.assertSeatBoundStranded(t, "in_progress", "orphaned", 3)
+	})
+	for _, tc := range []struct {
+		name  string
+		end   func(t *testing.T, c *pinCity) []session.Info
+		stamp bool // the stamp survives the end
+	}{
+		{"reassigned", func(t *testing.T, c *pinCity) []session.Info {
+			if err := c.store.Update(c.pin.ID, beads.UpdateOpts{Assignee: stringPtr("gc-other")}); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}, false},
+		{"seat reopened", func(_ *testing.T, c *pinCity) []session.Info {
+			return []session.Info{{ID: c.seat.ID, SessionNameMetadata: "repo--worker-1", Template: "repo/worker", MetadataState: "asleep"}}
+		}, false},
+		{"claim closed", func(t *testing.T, c *pinCity) []session.Info {
+			if err := c.store.Close(c.pin.ID); err != nil {
+				t.Fatal(err)
+			}
+			return nil
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, detect := closed(t)
+			detect(1, tc.end(t, c))
+			if got := len(strandedAlerts(t, c.rec)); got != 1 {
+				t.Fatalf("session.stranded_claims = %d, want only the close's", got)
+			}
+			if stamped := c.get(t, c.pin.ID).Metadata[beadmeta.StrandedMetadataKey] == "true"; stamped != tc.stamp {
+				t.Fatalf("pin stamped = %t, want %t", stamped, tc.stamp)
+			}
+		})
+	}
+}
