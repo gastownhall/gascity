@@ -40,15 +40,26 @@ spec:
         - -c
         - |
           # Start a temporary dolt server, create root@% for remote access, then stop.
+          # Every client call authenticates through DOLT_CLI_PASSWORD (empty unless
+          # configured), so none can fall back to an interactive password prompt.
+          export DOLT_CLI_PASSWORD="${DOLT_CLI_PASSWORD-}"
           dolt sql-server --host=127.0.0.1 --port=3307 --data-dir=/var/lib/dolt &
           pid=$!
+          ready=
           for i in $(seq 1 30); do
-            dolt --host=127.0.0.1 --port=3307 --user=root --no-tls sql -q "SELECT 1" 2>/dev/null && break
+            if dolt --host=127.0.0.1 --port=3307 --user=root --no-tls sql -q "SELECT 1" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
             sleep 1
           done
-          DOLT_CLI_PASSWORD="" dolt --host=127.0.0.1 --port=3307 --user=root --no-tls sql -q \
-            "CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED BY ''; GRANT ALL PRIVILEGES ON *.* TO 'root'@'%'"
+          rc=1
+          if [ -n "$ready" ]; then
+            dolt --host=127.0.0.1 --port=3307 --user=root --no-tls sql -q \
+              "CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED BY ''; GRANT ALL PRIVILEGES ON *.* TO 'root'@'%'" && rc=0 || rc=$?
+          fi
           kill $pid 2>/dev/null; wait $pid 2>/dev/null || true
+          exit $rc
         volumeMounts:
         - name: dolt-data
           mountPath: /var/lib/dolt

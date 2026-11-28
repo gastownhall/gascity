@@ -37,7 +37,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: cleanup
-            image: bitnami/kubectl:1.36.0
+            image: alpine/k8s:1.36.0
             env:
             - name: HOME
               value: /tmp
@@ -50,8 +50,8 @@ spec:
             - sh
             - -c
             - |
-              cutoff=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null \
-                || date -u -v-24H +%Y-%m-%dT%H:%M:%SZ)
+              # Epoch arithmetic: the image's busybox date cannot parse "24 hours ago".
+              cutoff=$(date -u -d "@$(( $(date +%s) - 86400 ))" +%Y-%m-%dT%H:%M:%SZ)
               echo "Pruning event ConfigMaps created before $cutoff..."
               kubectl -n gc get configmaps -l gc/component=event \
                 -o json | jq -r --arg cutoff "$cutoff" \
