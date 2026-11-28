@@ -414,16 +414,18 @@ func TestReleaseClaimsStopsAtItsDeadline(t *testing.T) {
 	}
 }
 
-// Only a claim kept for want of a lane is stranded: started or moved claims
-// are not (M10).
-func TestUnservedIsOnlyTheUnservedRoute(t *testing.T) {
+// Only a claim kept for want of a lane or pinned to its seat is stranded:
+// started, moved or detached-held claims are not (M10). Only the unserved
+// claim carries a route.
+func TestStrandedIsOnlyTheUnservedRouteAndSeatBound(t *testing.T) {
 	out := ReleaseOutcome{
-		Kept:  []seatWorkHit{{bead: beads.Bead{ID: "a"}}, {bead: beads.Bead{ID: "b"}}, {bead: beads.Bead{ID: "c"}}},
-		Why:   map[string]string{"a": keptStarted, "b": keptMoved, "c": keptUnservedRoute},
+		Kept:  []seatWorkHit{{bead: beads.Bead{ID: "a"}}, {bead: beads.Bead{ID: "b"}}, {bead: beads.Bead{ID: "c"}}, {bead: beads.Bead{ID: "d"}}, {bead: beads.Bead{ID: "e"}}},
+		Why:   map[string]string{"a": keptStarted, "b": keptMoved, "c": keptUnservedRoute, "d": keptSeatBound, "e": keptDetachedHeld},
 		Route: map[string]string{"c": "nowhere/lane"},
 	}
-	if got := out.Unserved(); !reflect.DeepEqual(got, []strandedClaim{{id: "c", route: "nowhere/lane", reason: keptUnservedRoute}}) {
-		t.Fatalf("Unserved = %+v, want only c", got)
+	want := []strandedClaim{{id: "c", route: "nowhere/lane", reason: keptUnservedRoute}, {id: "d", reason: keptSeatBound}}
+	if got := out.Stranded(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Stranded = %+v, want %+v", got, want)
 	}
 }
 

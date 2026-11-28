@@ -6468,11 +6468,11 @@ export type StrandedClaim = {
      */
     bead_id: string;
     /**
-     * Why it was kept: unserved-route.
+     * Why it was kept: unserved-route (no configured agent serves its route) or seat-bound (its formula pinned it to the seat).
      */
     reason: string;
     /**
-     * The route the claim would be released into, when it has one: no configured agent serves it.
+     * The route no configured agent serves; set only for an unserved-route claim.
      */
     route?: string;
 };
