@@ -194,8 +194,7 @@ func TestRetireRemovedConfiguredNamedSessionBeadRecordsStoppedEvent(t *testing.T
 // killSiteAllowlist names the controllerKillSessionRow call sites that do not
 // record a stop in their own block, with why each is still honest.
 var killSiteAllowlist = map[string]string{
-	"session_bead_cycle.go":          "out of scope here: ga-uci1jl adds the session.draining event to this fresh-reassign cycle; when it lands this entry goes stale and the test fails until it is deleted",
-	"session_pool_drain_deadline.go": "the caller records the drain-deadline event before it calls the kill (session.draining at the deadline)",
+	"session_pool_drain_deadline.go":                                      "the caller records the drain-deadline event before it calls the kill (session.draining at the deadline)",
 	"session_reconciler.go:resetConfiguredNamedSessionForConfigDriftInfo": "the live-session caller records session.draining (config drift detected) right after the reset; the other caller passes alive=false and kills nothing",
 }
 

@@ -559,7 +559,7 @@ func TestRetireRemovedConfiguredNamedSessionReleasesIdentityAssignedWork(t *test
 	rec := events.NewFake()
 	sw := testSeatWork(t.TempDir(), servingCity("worker"), store, nil)
 	sw.alerts = &strandedClaimAlerts{rec: rec}
-	if !retireRemovedConfiguredNamedSessionBead(t.TempDir(), store, sw, runtime.NewFake(), b, now, io.Discard) {
+	if !retireRemovedConfiguredNamedSessionBead(t.TempDir(), store, sw, runtime.NewFake(), b, now, nil, io.Discard) {
 		t.Fatal("retire failed")
 	}
 	for _, w := range []beads.Bead{served, runtimeServed} {
