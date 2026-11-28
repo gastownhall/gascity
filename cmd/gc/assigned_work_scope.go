@@ -502,6 +502,26 @@ func readyAssignedFlagsForBeads(readyAssigned map[storeScopedBeadKey]bool, beadL
 	return flags
 }
 
+// blockedAssignedFlagsForBeads resolves the store-scoped gate-park verdict of
+// each assigned-work bead into a slice index-aligned with beadList, mirroring
+// readyAssignedFlagsForBeads. It backs the awake bridge's Blocked flag for
+// in-progress claims whose IsBlocked projection is absent (ga-k9lrit); a bead
+// whose store ref is unavailable resolves to not-blocked, the same fail-open
+// the nil-map default gave before the verdict was collected.
+func blockedAssignedFlagsForBeads(blockedAssigned map[storeScopedBeadKey]bool, beadList []beads.Bead, storeRefs []string) []bool {
+	if len(beadList) == 0 {
+		return nil
+	}
+	flags := make([]bool, len(beadList))
+	for i := range beadList {
+		if i >= len(storeRefs) {
+			continue
+		}
+		flags[i] = blockedAssigned[storeScopedBeadKey{StoreRef: storeRefs[i], ID: beadList[i].ID}]
+	}
+	return flags
+}
+
 // assignedOpenWorkHeld reports whether b is OPEN assigned work parked on a
 // canonical dispatch hold (beadmeta.HasDispatchHold). Such a row is never work
 // for its assignee — the hook's serve filter (isHeldHookCandidate) strips it

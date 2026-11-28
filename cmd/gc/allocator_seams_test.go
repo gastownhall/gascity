@@ -145,7 +145,7 @@ func TestPoolTriggerWorkDirPlanOnlySkipsStaleAncestorCheck(t *testing.T) {
 func TestNewAwakeInputFromSnapshotReadsSuspensionThroughCaller(t *testing.T) {
 	cfg := &config.City{Agents: []config.Agent{{Name: "a"}, {Name: "b"}}}
 	input := newAwakeInputFromSnapshot(cfg, func(a *config.Agent) bool { return a.Name == "b" },
-		nil, nil, nil, nil, nil, nil, nil, nil, time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC))
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC))
 	var suspended []string
 	for _, a := range input.Agents {
 		if a.Suspended {

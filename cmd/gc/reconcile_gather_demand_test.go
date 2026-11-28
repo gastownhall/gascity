@@ -23,7 +23,7 @@ func legacyCollectedDemandView(env demandGatherEnv) demandView {
 	targets := buildDemandTargets(env.CityName, env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths,
 		env.OpenSessions, controllerQueryRuntimeEnv, io.Discard)
 	var v demandView
-	v.AssignedWork, v.AssignedStores, v.AssignedStoreRefs, v.ReadyAssigned, v.StorePartial = collectAssignedWorkBeadsWithStores(
+	v.AssignedWork, v.AssignedStores, v.AssignedStoreRefs, v.ReadyAssigned, _, v.StorePartial = collectAssignedWorkBeadsWithStores(
 		env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, env.Sessions, newReadyDemandCache())
 	routed, _, routedRefs, routedPartial := collectOpenUnassignedRoutedWork(
 		env.CityPath, cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, io.Discard, nil, nil)

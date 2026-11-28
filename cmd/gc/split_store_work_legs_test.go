@@ -347,7 +347,7 @@ func TestSplitStoreWork_ACarriedParkedRowIsNoSeatWorkAndNoWakeDemand(t *testing.
 				registerWorkShapeWith(t, cityPath, "split", binding, work)
 				root := assignedParkedRoot(t, binding, "kill-town/worker-1", parked)
 
-				_, _, _, readyAssigned, partial := collectAssignedWorkBeadsWithStores(cityPath, cfg, work, nil, nil, nil)
+				_, _, _, readyAssigned, _, partial := collectAssignedWorkBeadsWithStores(cityPath, cfg, work, nil, nil, nil)
 
 				if partial {
 					t.Fatal("the assigned-work scan reported partial")
@@ -418,7 +418,7 @@ func TestSplitStoreWork_AClaimOfACarriedParkedRowIsRefused(t *testing.T) {
 					t.Errorf("the claimant's hook serves the root = %v, want %v (rows %+v)", served, !parked, rows)
 				}
 
-				_, _, _, readyAssigned, partial := collectAssignedWorkBeadsWithStores(cityPath, cfg, work, nil, nil, nil)
+				_, _, _, readyAssigned, _, partial := collectAssignedWorkBeadsWithStores(cityPath, cfg, work, nil, nil, nil)
 				if partial {
 					t.Fatal("the assigned-work scan reported partial")
 				}

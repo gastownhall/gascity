@@ -45,6 +45,13 @@ const Namespace = "gc."
 const (
 	AttemptLogMetadataKey = "gc.attempt_log"
 	AttemptMetadataKey    = "gc.attempt"
+	// AwaitTypeMetadataKey, on a gate bead, is bd's own await classification
+	// ("human" for a gate a person must resolve), projected into metadata by
+	// bd reads; it is bd's column name, not a gc. key, so it is not in
+	// KnownMetadataKeys. Gates a formula's [steps.gate] synthesized carry
+	// GateTypeMetadataKey instead, because gc stores have no await column;
+	// AwaitsHumanGate reads the pair.
+	AwaitTypeMetadataKey = "await_type"
 	// AwaitingHumanMetadataKey, on a claimed work bead, names the session
 	// (its ID) whose claim asked a person and is waiting on their decision:
 	// an approval asked by mail. While the key names the seat holding the

@@ -277,7 +277,7 @@ func TestCollectAssignedWorkBeadsExcludesBlockedFromDemandButReaperStillSeesIt(t
 	}
 	cfg := &config.City{Agents: []config.Agent{{Name: "worker", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(2)}}}
 
-	found, _, _, readyAssigned, partial := collectAssignedWorkBeadsWithStores("", cfg, store, nil, nil, nil)
+	found, _, _, readyAssigned, _, partial := collectAssignedWorkBeadsWithStores("", cfg, store, nil, nil, nil)
 	if partial {
 		t.Fatal("collectAssignedWorkBeadsWithStores reported partial results")
 	}
@@ -300,4 +300,73 @@ func ids(bs []beads.Bead) []string {
 		out[i] = b.ID
 	}
 	return out
+}
+
+// depListErrorStore fails DepList — the read the gate-park check resolves a
+// claim's plain blocks deps through — and delegates everything else, modeling a
+// transient backing-store outage under the demand pass.
+type depListErrorStore struct {
+	beads.Store
+}
+
+func (depListErrorStore) DepList(_, _ string) ([]beads.Dep, error) {
+	return nil, errors.New("dep read refused")
+}
+
+// TestCollectAssignedWorkBeadsMarksGateBlockedClaimsWithoutProjection covers the
+// collection half of the #5713 wake fix (ga-k9lrit): an in_progress claim whose
+// IsBlocked projection is absent is checked against its plain blocks deps
+// through the store handle that did the read, and a gate-blocked claim lands in
+// blockedAssigned so the wake side and the park pass see it blocked. A resolved
+// gate leaves it out; a dep read that fails leaves it unblocked and flags the
+// pass partial, so a transient outage parks nothing.
+func TestCollectAssignedWorkBeadsMarksGateBlockedClaimsWithoutProjection(t *testing.T) {
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	store := beads.NewMemStore()
+	gate, err := store.Create(beads.Bead{Title: "human gate", Type: "task", Status: "open", Metadata: map[string]string{beadmeta.GateTypeMetadataKey: "human"}})
+	if err != nil {
+		t.Fatalf("create gate: %v", err)
+	}
+	claim, err := store.Create(beads.Bead{Title: "gated step", Type: "task", Assignee: "s-worker"})
+	if err != nil {
+		t.Fatalf("create claim: %v", err)
+	}
+	inProgress := "in_progress"
+	if err := store.Update(claim.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
+		t.Fatalf("set claim in_progress: %v", err)
+	}
+	if err := store.DepAdd(claim.ID, gate.ID, "blocks"); err != nil {
+		t.Fatalf("dep add: %v", err)
+	}
+	key := storeScopedBeadKey{StoreRef: "", ID: claim.ID}
+
+	_, _, _, _, blockedAssigned, partial := collectAssignedWorkBeadsWithStores("", cfg, store, nil, nil, nil)
+	if partial {
+		t.Fatal("collectAssignedWorkBeadsWithStores reported partial on a healthy store")
+	}
+	if !blockedAssigned[key] {
+		t.Fatalf("gate-blocked claim %s not marked in blockedAssigned (got %v) — the wake side would still count it demand", claim.ID, blockedAssigned)
+	}
+
+	// The person resolved the gate: the claim is ordinary in-progress work again.
+	closed := "closed"
+	if err := store.Update(gate.ID, beads.UpdateOpts{Status: &closed}); err != nil {
+		t.Fatalf("close gate: %v", err)
+	}
+	_, _, _, _, blockedAssigned, partial = collectAssignedWorkBeadsWithStores("", cfg, store, nil, nil, nil)
+	if partial {
+		t.Fatal("collectAssignedWorkBeadsWithStores reported partial after closing the gate")
+	}
+	if blockedAssigned[key] {
+		t.Fatalf("claim %s still marked blocked after its gate closed (got %v)", claim.ID, blockedAssigned)
+	}
+
+	// A dep read that fails must not manufacture a park verdict.
+	_, _, _, _, blockedAssigned, partial = collectAssignedWorkBeadsWithStores("", cfg, depListErrorStore{Store: store}, nil, nil, nil)
+	if !partial {
+		t.Fatal("collectAssignedWorkBeadsWithStores did not report partial on a failing dep read")
+	}
+	if blockedAssigned[key] {
+		t.Fatalf("claim %s marked blocked off a failed dep read (got %v) — an unreadable store must not park anything", claim.ID, blockedAssigned)
+	}
 }

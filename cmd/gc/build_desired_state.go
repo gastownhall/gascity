@@ -131,6 +131,14 @@ type DesiredStateResult struct {
 	// per-bead readiness slice for buildAwakeInputFromReconciler's
 	// AwakeWorkBead.Ready flag.
 	ReadyAssigned map[storeScopedBeadKey]bool
+	// BlockedAssigned is the set of in-progress AssignedWorkBeads whose IsBlocked
+	// projection is absent and whose plain blocks deps the pass's own park
+	// predicate (beadHasUnmetPlainBlocksDep) found gate-blocked, keyed like
+	// ReadyAssigned (ga-k9lrit: a human-gate step pins its session live
+	// forever). The awake bridge resolves this into the per-bead
+	// AwakeWorkBead.Blocked flag, so a gated claim on a store without bd's
+	// IsBlocked projection is not wake demand either.
+	BlockedAssigned map[storeScopedBeadKey]bool
 	// ContinuationClaimCandidates is the fail-closed projection of
 	// ReadyAssigned used by the post-reconcile continuation-claim backstop.
 	// It is empty on any assigned-work partial read.
@@ -629,6 +637,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	var readyUnassignedRoutedWorkBeads []beads.Bead
 	var readyUnassignedRoutedWorkStoreRefs []string
 	var readyAssigned map[storeScopedBeadKey]bool
+	var blockedAssigned map[storeScopedBeadKey]bool
 	var storePartial bool
 	var scaleCheckCounts map[string]int
 	var scaleCheckDemandByTemplate map[string]scaleCheckDemand
@@ -647,7 +656,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	assignedReadyCache := newTracedReadyDemandCache(pass, demandReadPointAssigned).withCrossStoreGate(cityPath, cfg, store, rigStores, suspendedRigPaths)
 	if store != nil {
 		subPhaseStart = trace.demandNow()
-		assignedWorkBeads, assignedWorkStores, assignedWorkStoreRefs, readyAssigned, storePartial = collectAssignedWorkBeadsWithStores(cityPath, cfg, store, rigStores, suspendedRigPaths, sessionBeads, assignedReadyCache)
+		assignedWorkBeads, assignedWorkStores, assignedWorkStoreRefs, readyAssigned, blockedAssigned, storePartial = collectAssignedWorkBeadsWithStores(cityPath, cfg, store, rigStores, suspendedRigPaths, sessionBeads, assignedReadyCache)
 		recordDemandSubPhase(trace, "demand_snapshot.collect_assigned_work", subPhaseStart, map[string]any{
 			"beads":   len(assignedWorkBeads),
 			"partial": storePartial,
@@ -1005,6 +1014,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		ReadyUnassignedRoutedWorkBeads:     readyUnassignedRoutedWorkBeads,
 		ReadyUnassignedRoutedWorkStoreRefs: readyUnassignedRoutedWorkStoreRefs,
 		ReadyAssigned:                      readyAssigned,
+		BlockedAssigned:                    blockedAssigned,
 		ContinuationClaimCandidates:        continuationClaimCandidates,
 		ContinuationClaimQueryPartial:      continuationClaimQueryPartial,
 		NamedSessionDemand:                 named.workReady,
@@ -1879,19 +1889,21 @@ func collectAssignedWorkBeads(
 	cfg *config.City,
 	cityStore beads.Store,
 ) ([]beads.Bead, bool) {
-	result, _, _, _, partial := collectAssignedWorkBeadsWithStores("", cfg, cityStore, nil, nil, nil)
+	result, _, _, _, _, partial := collectAssignedWorkBeadsWithStores("", cfg, cityStore, nil, nil, nil)
 	return result, partial
 }
 
 // collectAssignedWorkBeadsWithStores returns the actionable assigned-work
 // snapshot plus index-aligned stores/storeRefs, the store-scoped set of beads
-// that carry real wake-demand readiness (readyAssigned), and a partial flag.
-// readyAssigned holds only beads admitted by the in-progress pass, the
-// assigned-molecule pass, and the store Ready()/deps pass — never the
-// open-routed orphan-release pass, whose beads have not passed a readiness
-// gate and must not, by status alone, hold a session awake. It is keyed by
-// store ref + bead ID so a ready bead in one store cannot mark a blocked open
-// bead with the same ID in another store as ready (storeScopedBeadKey).
+// that carry real wake-demand readiness (readyAssigned), the store-scoped set
+// of in-progress claims the pass's own park predicate found gate-blocked
+// (blockedAssigned, ga-k9lrit), and a partial flag. readyAssigned holds only
+// beads admitted by the in-progress pass, the assigned-molecule pass, and the
+// store Ready()/deps pass — never the open-routed orphan-release pass, whose
+// beads have not passed a readiness gate and must not, by status alone, hold a
+// session awake. Both maps are keyed by store ref + bead ID so a bead in one
+// store cannot be marked by a same-ID bead in another store
+// (storeScopedBeadKey).
 func collectAssignedWorkBeadsWithStores(
 	cityPath string,
 	cfg *config.City,
@@ -1900,7 +1912,7 @@ func collectAssignedWorkBeadsWithStores(
 	suspendedRigPaths map[string]bool,
 	sessionBeads *sessionBeadSnapshot,
 	caches ...*readyDemandCache,
-) ([]beads.Bead, []beads.Store, []string, map[storeScopedBeadKey]bool, bool) {
+) ([]beads.Bead, []beads.Store, []string, map[storeScopedBeadKey]bool, map[storeScopedBeadKey]bool, bool) {
 	cache := optionalReadyDemandCache(caches)
 	reads := cache.demandReads()
 	pass, point := cache.readTrace()
@@ -1917,16 +1929,17 @@ func collectAssignedWorkBeadsWithStores(
 		// A refused city has told this scan nothing, and an empty assigned-work
 		// snapshot presented as complete is the drain-a-live-holder shape. Report
 		// it partial so every consumer retains rather than reaps.
-		return nil, nil, nil, nil, true
+		return nil, nil, nil, nil, nil, true
 	}
 
 	type storeAssignedWorkResult struct {
-		ref       string // store ref these beads came from (empty = city store)
-		beads     []beads.Bead
-		stores    []beads.Store
-		storeRefs []string
-		readyIDs  map[string]bool
-		errs      []error
+		ref        string // store ref these beads came from (empty = city store)
+		beads      []beads.Bead
+		stores     []beads.Store
+		storeRefs  []string
+		readyIDs   map[string]bool
+		blockedIDs map[string]bool
+		errs       []error
 	}
 	results := make([]storeAssignedWorkResult, len(stores))
 	var wg sync.WaitGroup
@@ -1948,6 +1961,7 @@ func collectAssignedWorkBeadsWithStores(
 			var resultStoreRefs []string
 			var errs []error
 			readyIDs := make(map[string]bool)
+			blockedIDs := make(map[string]bool)
 			seen := make(map[string]struct{})
 			read := func(op, tier string) demandStoreRead {
 				return demandStoreRead{point: point, leg: label, op: op, tier: tier}
@@ -1959,12 +1973,29 @@ func collectAssignedWorkBeadsWithStores(
 			start := pass.now()
 			inProgress, err := reads.Cached(source.store, beads.ListQuery{Status: "in_progress"})
 			pass.read(read("list_in_progress", demandReadTierCached), start, len(inProgress), err)
-			if err == nil {
+			if err == nil || (beads.IsPartialResult(err) && len(inProgress) > 0) {
 				appendInProgressWorkUnique(cfg, &result, &resultStores, &resultStoreRefs, readyIDs, inProgress, seen, source.store, source.ref)
-			} else {
+			}
+			if err != nil {
 				errs = append(errs, fmt.Errorf("List(in_progress): %w", err))
-				if beads.IsPartialResult(err) && len(inProgress) > 0 {
-					appendInProgressWorkUnique(cfg, &result, &resultStores, &resultStoreRefs, readyIDs, inProgress, seen, source.store, source.ref)
+			}
+			// A claimed step whose IsBlocked projection is absent (native
+			// DoltLite snapshots, bd before 1.0.5) is checked against its
+			// plain blocks deps through the same store handle that did the
+			// read (ga-k9lrit): a gate-blocked claim is recorded so the wake
+			// side and the park pass see it blocked. A check that fails
+			// leaves the bead unblocked, and the partial flag parks nothing.
+			for _, b := range inProgress {
+				if b.Status != "in_progress" || b.IsBlocked != nil || strings.TrimSpace(b.Assignee) == "" {
+					continue
+				}
+				parked, parkErr := beadHasUnmetPlainBlocksDep(source.store, b.ID)
+				if parkErr != nil {
+					errs = append(errs, fmt.Errorf("gate-park check %s: %w", b.ID, parkErr))
+					continue
+				}
+				if parked {
+					blockedIDs[b.ID] = true
 				}
 			}
 			// Open assigned molecule roots that count as wake demand. Whether an
@@ -2018,7 +2049,7 @@ func collectAssignedWorkBeadsWithStores(
 					appendOpenRoutedWorkUnique(&result, &resultStores, &resultStoreRefs, openRouted, seen, source.store, source.ref)
 				}
 			}
-			results[idx] = storeAssignedWorkResult{ref: source.ref, beads: result, stores: resultStores, storeRefs: resultStoreRefs, readyIDs: readyIDs, errs: errs}
+			results[idx] = storeAssignedWorkResult{ref: source.ref, beads: result, stores: resultStores, storeRefs: resultStoreRefs, readyIDs: readyIDs, blockedIDs: blockedIDs, errs: errs}
 		}()
 	}
 	wg.Wait()
@@ -2029,8 +2060,11 @@ func collectAssignedWorkBeadsWithStores(
 	// readyAssigned is the store-scoped wake-demand verdict so neither the awake
 	// bridge nor the assignee-probe-skip set below can mistake a blocked open
 	// rig bead for a ready city bead with the same ID. It is keyed by store ref
-	// + bead ID (storeScopedBeadKey).
+	// + bead ID (storeScopedBeadKey). blockedAssigned is the same shape for the
+	// pass's gate-park verdict over in-progress claims without an IsBlocked
+	// projection.
 	readyAssigned := make(map[storeScopedBeadKey]bool)
+	blockedAssigned := make(map[storeScopedBeadKey]bool)
 	var partial bool
 	for _, r := range results {
 		result = append(result, r.beads...)
@@ -2038,6 +2072,9 @@ func collectAssignedWorkBeadsWithStores(
 		resultStoreRefs = append(resultStoreRefs, r.storeRefs...)
 		for id := range r.readyIDs {
 			readyAssigned[storeScopedBeadKey{StoreRef: r.ref, ID: id}] = true
+		}
+		for id := range r.blockedIDs {
+			blockedAssigned[storeScopedBeadKey{StoreRef: r.ref, ID: id}] = true
 		}
 		for _, err := range r.errs {
 			log.Printf("collectAssignedWorkBeads: %v", err)
@@ -2060,7 +2097,7 @@ func collectAssignedWorkBeadsWithStores(
 	}
 	assignees := readyAssignedWorkAssignees(cfg, closedNamedStore, sessionBeads, skipReadyAssignees, pass, point, reads)
 	if len(skipReadyAssignees) > 0 && len(assignees) == 0 {
-		return result, resultStores, resultStoreRefs, readyAssigned, partial
+		return result, resultStores, resultStoreRefs, readyAssigned, blockedAssigned, partial
 	}
 
 	readyResults := make([]storeAssignedWorkResult, len(stores))
@@ -2116,7 +2153,7 @@ func collectAssignedWorkBeadsWithStores(
 			partial = true
 		}
 	}
-	return result, resultStores, resultStoreRefs, readyAssigned, partial
+	return result, resultStores, resultStoreRefs, readyAssigned, blockedAssigned, partial
 }
 
 func assignedWorkReadyLimit(cfg *config.City) int {

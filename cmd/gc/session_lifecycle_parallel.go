@@ -454,6 +454,11 @@ type startExecutionOptions struct {
 	// Zero or negative leaves prepare unbounded.
 	prepareBudget      time.Duration
 	readyAssignedFlags []bool
+	// blockedAssignedFlags is the per-bead gate-park verdict slice,
+	// index-aligned with the same assignedWorkBeads and resolved from
+	// DesiredStateResult.BlockedAssigned. The awake bridge consults it only
+	// for an in_progress bead whose IsBlocked projection is nil.
+	blockedAssignedFlags []bool
 	// parkedSeats are the pass's park verdicts (withParkedSeats).
 	parkedSeats parkedSeats
 	// assignedWorkStores is index-aligned with the assignedWorkBeads passed to
@@ -635,6 +640,18 @@ func withDeferSessionClosesOnBoot() startExecutionOption {
 func withReadyAssignedFlags(readyAssignedFlags []bool) startExecutionOption {
 	return func(opts *startExecutionOptions) {
 		opts.readyAssignedFlags = readyAssignedFlags
+	}
+}
+
+// withBlockedAssignedFlags installs the per-bead gate-park verdict slice,
+// index-aligned with the assignedWorkBeads passed to the same reconcile pass
+// and resolved from DesiredStateResult.BlockedAssigned (ga-k9lrit). The awake
+// bridge consults it only for an in_progress bead whose IsBlocked projection
+// is nil, so a gate-blocked claim on such a store is not wake demand. Nil
+// leaves every projection-less in_progress bead unblocked.
+func withBlockedAssignedFlags(blockedAssignedFlags []bool) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		opts.blockedAssignedFlags = blockedAssignedFlags
 	}
 }
 

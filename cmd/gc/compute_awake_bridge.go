@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -33,7 +34,7 @@ func buildAwakeInputFromReconciler(
 ) AwakeInput {
 	input, _ := buildAwakeInputFromReconcilerWithObservationErrors(
 		cfg, cityPath, sessionInfos, poolDesired, namedSessionDemand, namedRoutedDemand,
-		workSet, readyWaitSet, assignedWorkBeads, readyAssignedFlags, wakeTargets, sp, clk,
+		workSet, readyWaitSet, assignedWorkBeads, readyAssignedFlags, nil, wakeTargets, sp, clk,
 	)
 	return input
 }
@@ -52,6 +53,7 @@ func buildAwakeInputFromReconcilerWithObservationErrors(
 	readyWaitSet map[string]bool,
 	assignedWorkBeads []beads.Bead,
 	readyAssignedFlags []bool,
+	blockedAssignedFlags []bool,
 	wakeTargets []wakeTarget,
 	sp runtime.Provider,
 	clk time.Time,
@@ -64,7 +66,7 @@ func buildAwakeInputFromReconcilerWithObservationErrors(
 		cfg,
 		func(a *config.Agent) bool { return isAgentEffectivelySuspendedWith(cfg, cityPath, a, suspState) },
 		sessionInfos, poolDesired, namedSessionDemand, namedRoutedDemand, workSet, readyWaitSet,
-		assignedWorkBeads, readyAssignedFlags, clk,
+		assignedWorkBeads, readyAssignedFlags, blockedAssignedFlags, clk,
 	)
 	observationErrors := make(map[string]error)
 
@@ -134,6 +136,7 @@ func newAwakeInputFromSnapshot(
 	readyWaitSet map[string]bool,
 	assignedWorkBeads []beads.Bead,
 	readyAssignedFlags []bool,
+	blockedAssignedFlags []bool,
 	clk time.Time,
 ) AwakeInput {
 	input := AwakeInput{
@@ -197,9 +200,19 @@ func newAwakeInputFromSnapshot(
 			// in_progress bead's IsBlocked projection (bd's denormalized
 			// ready-work verdict, which folds in open blocking dependencies
 			// and gates) tells WakeWork not to fire on a bead the hook would
-			// not dispatch. Only meaningful for in_progress -- open work's
-			// blocker state is already folded into `ready` above.
-			blocked := wb.Status == "in_progress" && wb.IsBlocked != nil && *wb.IsBlocked
+			// not dispatch, and so does the core pack's human-await marker
+			// (AwaitsHumanGate: a bead that is itself the gate waits on a
+			// person, whatever a stale projection says). A nil projection
+			// defers to blockedAssignedFlags — the pass's own park predicate
+			// over the bead's plain blocks deps (ga-k9lrit), index-aligned
+			// like readyAssignedFlags — so a gated claim on a store without
+			// the projection is not demand either. Only meaningful for
+			// in_progress -- open work's blocker state is already folded
+			// into `ready` above.
+			blocked := wb.Status == "in_progress" &&
+				(beadmeta.AwaitsHumanGate(wb.Metadata) ||
+					(wb.IsBlocked != nil && *wb.IsBlocked) ||
+					(wb.IsBlocked == nil && i < len(blockedAssignedFlags) && blockedAssignedFlags[i]))
 			input.WorkBeads = append(input.WorkBeads, AwakeWorkBead{
 				ID: wb.ID, Assignee: a, Status: wb.Status, Ready: ready, Blocked: blocked,
 			})

@@ -155,7 +155,7 @@ func (c *v2DemandMigrationsCheck) sweep(fix bool, stderr io.Writer) demandMigrat
 	// The sweep leads with the city WORK store, so it names the sessions store
 	// the closed named-session index reads: on a split city closed named
 	// sessions live only in the binding.
-	assigned, assignedStores, assignedRefs, _, assignedPartial := collectAssignedWorkBeadsWithStores(c.cityPath, c.cfg, city, rigs, suspended, sessions,
+	assigned, assignedStores, assignedRefs, _, _, assignedPartial := collectAssignedWorkBeadsWithStores(c.cityPath, c.cfg, city, rigs, suspended, sessions,
 		newReadyDemandCache().withSessionsStore(beads.SessionStore{Store: sessionsStore}))
 	s.assigned = assigned
 	if assignedPartial {

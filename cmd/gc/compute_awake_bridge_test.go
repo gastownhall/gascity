@@ -1155,7 +1155,7 @@ func TestAwakeInputSkipsPendingProbeForNonAliveTargets(t *testing.T) {
 		&config.City{Agents: []config.Agent{{Name: "worker"}}},
 		"",
 		[]session.Info{sessiontest.SeedBead(t, sessionBead)},
-		nil, nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, nil,
 		[]wakeTarget{{info: sessiontest.SeedBead(t, sessionBead), alive: false}},
 		sp,
 		time.Now().UTC(),
@@ -1184,7 +1184,7 @@ func TestAwakeInputDefersLifecycleOnPendingUnknown(t *testing.T) {
 		&config.City{Agents: []config.Agent{{Name: "worker"}}},
 		"",
 		[]session.Info{sessiontest.SeedBead(t, sessionBead)},
-		nil, nil, nil, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, nil,
 		[]wakeTarget{{info: sessiontest.SeedBead(t, sessionBead), alive: true}},
 		sp,
 		time.Now().UTC(),
@@ -1195,5 +1195,55 @@ func TestAwakeInputDefersLifecycleOnPendingUnknown(t *testing.T) {
 	}
 	if err := observationErrors["s-worker"]; !errors.Is(err, runtime.ErrRuntimeUnavailable) {
 		t.Fatalf("observationErrors[s-worker] = %v, want an error wrapping ErrRuntimeUnavailable", err)
+	}
+}
+
+// TestBuildAwakeInputFromReconciler_HumanGateInProgressBeadDoesNotWake is the
+// #5713 triage repro (ga-k9lrit): a gate-as-step bead that carries the core
+// pack's human-await marker (await_type=human) is in_progress and assigned, but
+// a stale IsBlocked projection says false. The bead waits on a person, so it
+// must not be wake demand: the marker outranks the projection, and the session
+// holding the claim is not kept awake by it.
+func TestBuildAwakeInputFromReconciler_HumanGateInProgressBeadDoesNotWake(t *testing.T) {
+	now := time.Now().UTC()
+	cfg := &config.City{Agents: []config.Agent{{Name: "gc.run-operator"}}}
+	sessionBead := beads.Bead{ID: "mc-session-1", Status: "open", Type: "session", Metadata: map[string]string{"state": "active", "session_name": "gc__run-operator-mc-1", "template": "gc.run-operator"}}
+	gate := beads.Bead{ID: "ga-gate", Status: "in_progress", Assignee: "gc__run-operator-mc-1", IsBlocked: boolPtr(false), Metadata: map[string]string{"gc.run_target": "gc.run-operator", "await_type": "human"}}
+	input := buildAwakeInputFromReconciler(cfg, "", []session.Info{sessiontest.SeedBead(t, sessionBead)}, nil, nil, nil, nil, nil, []beads.Bead{gate}, nil, nil, runtime.NewFake(), now)
+	got := ComputeAwakeSet(input)["gc__run-operator-mc-1"]
+	if got.ShouldWake || got.HasAssignedWork {
+		t.Fatalf("human-gate in_progress bead pinned its session awake; got decision = %+v", got)
+	}
+}
+
+// TestBuildAwakeInputFromReconciler_GateBlockedInProgressWithoutProjectionDoesNotWake
+// covers the projection-less half of the #5713 wake fix: on a store without
+// bd's IsBlocked column (native DoltLite snapshots, bd before 1.0.5), the gated
+// in_progress claim carries no marker and no projection, so only the demand
+// pass's own park verdict — blockedAssignedFlags, index-aligned like
+// readyAssignedFlags — can mark it blocked. With the verdict true the bead is
+// not wake demand; with it false (the gate resolved) the same claim is ordinary
+// desired assigned work again.
+func TestBuildAwakeInputFromReconciler_GateBlockedInProgressWithoutProjectionDoesNotWake(t *testing.T) {
+	now := time.Now().UTC()
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	sessionBead := beads.Bead{ID: "w-session-1", Status: "open", Type: "session", Metadata: map[string]string{"state": "active", "session_name": "s-worker", "template": "worker"}}
+	claim := beads.Bead{ID: "w-claim", Status: "in_progress", Assignee: "s-worker"}
+	build := func(blockedAssignedFlags []bool) AwakeDecision {
+		input, _ := buildAwakeInputFromReconcilerWithObservationErrors(
+			cfg, "",
+			[]session.Info{sessiontest.SeedBead(t, sessionBead)},
+			nil, nil, nil, nil, nil,
+			[]beads.Bead{claim},
+			nil, blockedAssignedFlags,
+			nil, runtime.NewFake(), now,
+		)
+		return ComputeAwakeSet(input)["s-worker"]
+	}
+	if got := build([]bool{true}); got.ShouldWake || got.HasAssignedWork {
+		t.Fatalf("gate-blocked projection-less in_progress bead pinned its session awake; got decision = %+v", got)
+	}
+	if got := build([]bool{false}); !got.HasAssignedWork {
+		t.Fatalf("ungated in_progress bead lost its assigned-work demand; got decision = %+v", got)
 	}
 }

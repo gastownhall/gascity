@@ -118,7 +118,7 @@ func TestDecideAndLegacyFreshWakeSkipBlockedAssignedStep(t *testing.T) {
 			f := newAllocFixture(t, cfg)
 			f.in.Now, f.in.CityPath = now, cityPath
 			f.legs = []classStoreCandidate{{ref: "city:city", store: store}}
-			assigned, _, refs, ready, partial := collectAssignedWorkBeadsWithStores(cityPath, cfg, store, nil, nil, snap, newReadyDemandCache())
+			assigned, _, refs, ready, _, partial := collectAssignedWorkBeadsWithStores(cityPath, cfg, store, nil, nil, snap, newReadyDemandCache())
 			routed, _, routedRefs, routedPartial := collectOpenUnassignedRoutedWork(cityPath, cfg, store, nil, nil, io.Discard, nil, nil)
 			targets := buildDemandTargets("city", cityPath, cfg, store, nil, nil, snap.OpenInfos(), controllerQueryRuntimeEnv, io.Discard)
 			counts, demand, partials, _ := defaultScaleCheckCountsAndDemand(cfg, targets.defaultScaleTargets, newReadyDemandCache())

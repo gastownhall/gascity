@@ -164,7 +164,7 @@ func TestClosedNamedIndexFromTheSessionsStoreProbesTheRuntimeName(t *testing.T) 
 			t.Fatal(err)
 		}
 		collected := func(cache *readyDemandCache) bool {
-			got, _, _, _, _ := collectAssignedWorkBeadsWithStores(e.cityPath, cfg, e.work, nil, nil, nil, cache)
+			got, _, _, _, _, _ := collectAssignedWorkBeadsWithStores(e.cityPath, cfg, e.work, nil, nil, nil, cache)
 			for _, b := range got {
 				if b.ID == work.ID {
 					return true

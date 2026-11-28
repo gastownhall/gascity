@@ -38,7 +38,7 @@ func resetConsumerAwake(t *testing.T, info sessionpkg.Info) (AwakeSessionBead, A
 	t.Helper()
 	const template, identity = "fixture/build-agent", "fixture/reset-target"
 	input := newAwakeInputFromSnapshot(&config.City{}, func(*config.Agent) bool { return false },
-		[]sessionpkg.Info{info}, nil, nil, nil, nil, nil, nil, nil, resetConsumersNow)
+		[]sessionpkg.Info{info}, nil, nil, nil, nil, nil, nil, nil, nil, resetConsumersNow)
 	if len(input.SessionBeads) != 1 {
 		t.Fatalf("awake input rows = %+v, want the one session row", input.SessionBeads)
 	}

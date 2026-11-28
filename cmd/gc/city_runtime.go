@@ -3617,6 +3617,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		withOnDeathGate(cr.onDeathGate()),
 		withPrepareBudget(defaultStartPrepareBudget),
 		withReadyAssignedFlags(readyAssignedFlagsForBeads(result.ReadyAssigned, awakeAssignedWorkBeads, awakeAssignedStoreRefs)),
+		withBlockedAssignedFlags(blockedAssignedFlagsForBeads(result.BlockedAssigned, awakeAssignedWorkBeads, awakeAssignedStoreRefs)),
 		// The park verdicts over the build's whole assigned-work read (not the
 		// wake-filtered view), as the pool counts above decide them.
 		withParkedSeats(parked),

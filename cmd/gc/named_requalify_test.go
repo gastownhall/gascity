@@ -775,7 +775,7 @@ func TestSessionAssignmentIdentifiersCarryTheRequalifiedPriorIdentity(t *testing
 				t.Errorf("identifiers %v contain %q = %v, want %v", raw, requalifyBare, got, tc.want)
 			}
 			// The awake set matches assignees against the same form.
-			awake := newAwakeInputFromSnapshot(tc.cfg, func(*config.Agent) bool { return false }, []session.Info{info}, nil, nil, nil, nil, nil, nil, nil, namedEffectNow)
+			awake := newAwakeInputFromSnapshot(tc.cfg, func(*config.Agent) bool { return false }, []session.Info{info}, nil, nil, nil, nil, nil, nil, nil, nil, namedEffectNow)
 			if len(awake.SessionBeads) != 1 {
 				t.Fatalf("awake input rows = %+v, want the one session row", awake.SessionBeads)
 			}
@@ -1215,7 +1215,7 @@ func TestSessionAssignmentIdentifiersCarryTheRequalifiedRuntimeName(t *testing.T
 			if tc.want != "" && !slices.Contains(raw, tc.want) {
 				t.Errorf("identifiers %v lack the named runtime name %q", raw, tc.want)
 			}
-			awake := newAwakeInputFromSnapshot(tc.cfg, func(*config.Agent) bool { return false }, []session.Info{info}, nil, nil, nil, nil, nil, nil, nil, namedEffectNow)
+			awake := newAwakeInputFromSnapshot(tc.cfg, func(*config.Agent) bool { return false }, []session.Info{info}, nil, nil, nil, nil, nil, nil, nil, nil, namedEffectNow)
 			if len(awake.SessionBeads) != 1 {
 				t.Fatalf("awake input rows = %+v, want the one session row", awake.SessionBeads)
 			}

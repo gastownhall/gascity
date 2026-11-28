@@ -211,7 +211,7 @@ type demandRun struct {
 // collectOpenUnassignedRoutedWork.
 func runDemandCollectors(cfg *config.City, store beads.Store, newCache func() *readyDemandCache, reads demandReads) demandRun {
 	var run demandRun
-	assigned, _, _, readyAssigned, partial := collectAssignedWorkBeadsWithStores("", cfg, store, nil, nil, nil, newCache())
+	assigned, _, _, readyAssigned, _, partial := collectAssignedWorkBeadsWithStores("", cfg, store, nil, nil, nil, newCache())
 	// Cached Lists come back in map order, so compare row sets.
 	run.Assigned, run.AssignedPartial = slices.Sorted(slices.Values(ids(assigned))), partial
 	run.ReadyAssignedSet = make(map[string]bool)
@@ -546,7 +546,7 @@ func TestV2DemandReadsNoReadyTruncation(t *testing.T) {
 		assignedDemandBead("gc-a3", "open"),
 	)
 	readyAssigned := func(c *readyDemandCache) []string {
-		_, _, _, ready, _ := collectAssignedWorkBeadsWithStores("", cfg, cache, nil, nil, nil, c)
+		_, _, _, ready, _, _ := collectAssignedWorkBeadsWithStores("", cfg, cache, nil, nil, nil, c)
 		var out []string
 		for k := range ready {
 			out = append(out, k.ID)

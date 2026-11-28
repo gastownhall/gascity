@@ -97,13 +97,16 @@ type allocInputs struct {
 type demandView struct {
 	// AssignedWork, AssignedStoreRefs and AssignedStores are
 	// collectAssignedWorkBeadsWithStores' index-aligned rows; ReadyAssigned
-	// their store-scoped readiness; StorePartial its partial flag (POOL-018).
+	// their store-scoped readiness; BlockedAssigned the pass's store-scoped
+	// gate-park verdict over in-progress claims without an IsBlocked
+	// projection (ga-k9lrit); StorePartial its partial flag (POOL-018).
 	// A suspended city reads them too: legacy's suspend drain spares a row
 	// with open assigned work.
 	AssignedWork      []beads.Bead
 	AssignedStores    []beads.Store
 	AssignedStoreRefs []string
 	ReadyAssigned     map[storeScopedBeadKey]bool
+	BlockedAssigned   map[storeScopedBeadKey]bool
 	StorePartial      bool
 	// Collected is the rest of the demand pass's collection. The pass fills
 	// its custom counts from ScaleCheck and projects its routed rows.
@@ -546,7 +549,8 @@ func (p *decidePass) awake() map[string]AwakeDecision {
 	work, workRefs, _ := filterAssignedWorkBeadsForSessionWakeOn(p.cfg, p.in.CityPath, p.in.Demand.WakeClaimRefs,
 		infos, p.in.Demand.AssignedWork, p.in.Demand.AssignedStoreRefs, nil)
 	input := newAwakeInputFromSnapshot(p.cfg, p.suspends, infos, p.poolDesired, p.named.workReady,
-		p.named.routedDemand, nil, p.in.ReadyWaits, work, readyAssignedFlagsForBeads(p.in.Demand.ReadyAssigned, work, workRefs), p.in.Now)
+		p.named.routedDemand, nil, p.in.ReadyWaits, work, readyAssignedFlagsForBeads(p.in.Demand.ReadyAssigned, work, workRefs),
+		blockedAssignedFlagsForBeads(p.in.Demand.BlockedAssigned, work, workRefs), p.in.Now)
 	if p.index != nil {
 		input.workIndex = newAwakeWorkIndex(input.WorkBeads)
 	}

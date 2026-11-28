@@ -291,7 +291,7 @@ func conformanceAssignedWorkCapture(t *testing.T, e splitEnv) {
 	dead := e.mintWispWith(t, wispOpts{title: "dead-held claimed wisp", routedTo: e.qualified, status: "in_progress", assignee: splitEnvDeadAssignee})
 	hqDead := splitEnvDeadClaimedWorkBead(t, e.work, e.qualified)
 
-	got, stores, refs, _, partial := collectAssignedWorkBeadsWithStores(e.cityPath, e.cfg, e.sessionsStore(), e.rigStores, nil, nil)
+	got, stores, refs, _, _, partial := collectAssignedWorkBeadsWithStores(e.cityPath, e.cfg, e.sessionsStore(), e.rigStores, nil, nil)
 	if partial {
 		t.Fatal("collectAssignedWorkBeadsWithStores reported partial results")
 	}
