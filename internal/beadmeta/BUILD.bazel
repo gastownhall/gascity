@@ -26,6 +26,7 @@ go_test(
         "attempt_test.go",
         "control_close_test.go",
         "exclude_claimants_test.go",
+        "exclude_claimants_union_test.go",
         "guard_test.go",
         "hold_labels_test.go",
         "human_wait_test.go",

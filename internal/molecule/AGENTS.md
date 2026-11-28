@@ -19,10 +19,12 @@ intersect, never overwrite:
   attempt bead; `InstantiateFragment` unions the `FragmentOptions.RootID`
   bead's set onto every fragment bead.
 - Sling stamps the union of its input — the input convoy bead's own value and
-  every tracked member's, plus the recipe root's authored value — on the
-  workflow root before any bead is created. A tracked member whose stored
-  exclusion cannot be decoded fails the sling; a dangling member contributes
-  nothing.
+  every tracked member's, plus whatever the recipe root already carries — on
+  the workflow root before any bead is created. A step-authored exclusion
+  stays scoped to its step (a compiled graph.v2 root is synthesized, so
+  authored values land on child steps, never the root). A tracked member
+  whose stored exclusion cannot be decoded fails the sling; a dangling member
+  contributes nothing.
 - Store read edges reject a non-string value for the key
   (`beads.ErrMetadataParse`): Get refuses the bead, list reads skip it.
 

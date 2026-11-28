@@ -1659,7 +1659,10 @@ func inheritExcludedClaimants(steps []formula.RecipeStep, inherited string) {
 
 // withRootMetadata returns meta with every entry of rootMeta set on it,
 // allocating meta when it is nil. Both root-creation paths (per-bead create
-// and graph-apply) share it so Options.RootMetadata lands identically.
+// and graph-apply) share it so Options.RootMetadata lands identically. The
+// one exception is gc.exclude_claimants: exclusions only grow as work
+// materializes, so a caller's RootMetadata unions with — cannot drop — the
+// value the formula authored.
 func withRootMetadata(meta, rootMeta map[string]string) map[string]string {
 	if len(rootMeta) == 0 {
 		return meta
@@ -1668,6 +1671,12 @@ func withRootMetadata(meta, rootMeta map[string]string) map[string]string {
 		meta = make(map[string]string, len(rootMeta))
 	}
 	for k, v := range rootMeta {
+		if k == beadmeta.ExcludeClaimantsMetadataKey {
+			if unioned := beadmeta.UnionExcludedClaimants(meta[k], v); unioned != "" {
+				meta[k] = unioned
+			}
+			continue
+		}
 		meta[k] = v
 	}
 	return meta
