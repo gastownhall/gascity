@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
@@ -154,5 +155,144 @@ func TestAllocator_CanonicalCityStopHolderSelectedNotReminted(t *testing.T) {
 	}
 	if e := entryOf(t, d, "gc-1"); !e.InDesired {
 		t.Fatalf("holder = %s/%s indesired=%v, want selected (entries %v, trace %v)", e.Desired, e.Reason, e.InDesired, entryIDs(d), d.Trace)
+	}
+}
+
+// Covers AC-2: demand wakes the selected canonical city-stop holder in place
+// (scaled:city-stop) on a clean read and under a global or template
+// partial-read retention, and a stale pre-stop idle timestamp does not
+// suppress that wake.
+func TestAllocator_CanonicalCityStopHolderWakesInPlace(t *testing.T) {
+	for _, tc := range []struct {
+		label string
+		setup func(*allocFixture)
+	}{
+		{"clean read", func(*allocFixture) {}},
+		{"global partial", func(f *allocFixture) { f.in.Demand.StorePartial = true }},
+		{"template partial retention", func(f *allocFixture) {
+			f.in.Demand.Collected.DefaultPartials = map[string]bool{"worker": true}
+		}},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			agent := allocPoolAgent("worker", 1)
+			agent.SleepAfterIdle = "30s"
+			cfg := &config.City{Agents: []config.Agent{agent}}
+			name := singletonRuntimeName(t, cfg, "worker")
+			holder := sessionRow("gc-1", "template", "worker", "state", "asleep", "sleep_reason", "city-stop",
+				"pool_managed", "true", "session_name", name, "agent_name", "worker", "generation", "1",
+				"detached_at", ago(time.Hour))
+			f := newAllocFixture(t, cfg).sessions(holder).demand("worker", "w-1")
+			tc.setup(f)
+			d := f.decide()
+			if len(d.Plans) != 0 {
+				t.Fatalf("plans = %+v, want none: the holder is woken, not reminted", d.Plans)
+			}
+			if e := entryOf(t, d, "gc-1"); e.Desired != desireWake || e.Reason != "scaled:city-stop" {
+				t.Fatalf("holder = %s/%s, want %s/scaled:city-stop (trace %v)", e.Desired, e.Reason, desireWake, d.Trace)
+			}
+		})
+	}
+}
+
+// partialHolderSim is the persistent canonical singleton's city-stop holder
+// with routed work, on a sim whose rig leg's reads fail every patrol, so
+// every pass reads the census partial and withholds destructive closes.
+func partialHolderSim(t *testing.T) *sim {
+	t.Helper()
+	holder := sessionRow("gc-1",
+		"template", "worker", "state", "asleep", "pool_managed", "true",
+		"session_name", "s-gc-1", "agent_name", "worker", "alias", "worker",
+		"generation", "1", "sleep_reason", "city-stop", "slept_at", rowAt(-time.Minute),
+		"detached_at", rowAt(-time.Hour))
+	work := beads.Bead{ID: "gw-1", Title: "work", Type: "task", Status: "open", Metadata: map[string]string{"gc.routed_to": "worker"}}
+	s := scripted(t, nil, holder, work)
+	s.cfg.Agents[0].MaxActiveSessions = intPtr(1)
+	s.cfg.Agents[0].SleepAfterIdle = "30s"
+	if !s.cfg.Agents[0].UsesCanonicalSingletonPoolIdentity() {
+		t.Fatal("setup: worker must use the canonical singleton pool identity")
+	}
+	dark := failingListStore{s.legs[1].cache}
+	s.env.RigStores = func() map[string]beads.Store { return map[string]beads.Store{simRigLeg: dark} }
+	return s
+}
+
+// Covers AC-2: on v2, repeated partial-read patrols start the existing
+// canonical city-stop holder; it is never closed and no replacement row is
+// minted.
+func TestSimPersistentCanonicalPoolCityStopSleeperWakesUnderPartialRead(t *testing.T) {
+	s := partialHolderSim(t)
+	started := func() bool { return s.object("s-gc-1") != 0 }
+	for range 8 {
+		if started() {
+			break
+		}
+		s.tick()
+		if got, err := s.legs[0].backing.Get("gc-1"); err != nil || got.Status == "closed" {
+			t.Fatalf("holder gc-1 closed or unreadable (err %v): the revival must not retire it", err)
+		}
+	}
+	if !started() {
+		t.Fatalf("holder never started in 8 partial patrols; row %v; violated %q", s.gc1(), s.failures)
+	}
+	rows, err := s.legs[0].backing.List(beads.ListQuery{Type: sessionBeadType, AllowScan: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.ID != "gc-1" && r.Metadata["template"] == "worker" {
+			t.Fatalf("replacement row %s minted beside the holder", r.ID)
+		}
+	}
+	if got, _ := s.legs[0].backing.Get("gc-1"); got.Status == "closed" {
+		t.Fatal("holder gc-1 closed")
+	}
+}
+
+// Covers AC-2: on legacy, repeated partial-read patrols start the existing
+// canonical city-stop holder, unsuppressed by its stale pre-stop idle
+// timestamp or the interactive sleep policy, and never close it.
+func TestLegacyPersistentCanonicalPoolCityStopSleeperWakesUnderPartialRead(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	env.cfg = &config.City{
+		SessionSleep: config.SessionSleepConfig{InteractiveResume: "60s"},
+		Agents: []config.Agent{{
+			Name:              "worker",
+			StartCommand:      "true",
+			MaxActiveSessions: intPtr(1),
+			SleepAfterIdle:    "30s",
+		}},
+	}
+	env.addDesired("worker", "worker", false)
+	holder := env.createSessionBead("worker", "worker")
+	stale := env.clk.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	env.setSessionMetadata(&holder, map[string]string{
+		"pool_managed": "true",
+		"sleep_reason": "city-stop",
+		"slept_at":     env.clk.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
+		"detached_at":  stale,
+		"last_woke_at": stale,
+	})
+	for range 2 {
+		got, err := env.store.Get(holder.ID)
+		if err != nil {
+			t.Fatalf("store.Get: %v", err)
+		}
+		if got.Status == "closed" {
+			t.Fatalf("holder closed (%v): the revival must not retire it; stderr=%s", got.Metadata, env.stderr.String())
+		}
+		env.reconcilePartial([]beads.Bead{got}, true)
+	}
+	if !env.sp.IsRunning("worker") {
+		t.Fatalf("holder not started under partial reads; stderr=%s", env.stderr.String())
+	}
+	got, err := env.store.Get(holder.ID)
+	if err != nil {
+		t.Fatalf("store.Get: %v", err)
+	}
+	if got.Status == "closed" {
+		t.Fatal("holder closed")
+	}
+	if got.Metadata["config_wake_suppressed"] == "true" {
+		t.Fatal("canonical city-stop wake suppressed by the interactive sleep policy")
 	}
 }

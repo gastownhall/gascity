@@ -298,9 +298,11 @@ func (r *rowFacts) startHealed(heal intent) intent {
 }
 
 // asleepStranded reports a persistent pool seat with no work assigned, which
-// AL1 never wakes asleep (reusablePoolSessionInfo); legacy's pool-slot close
-// replaces it. Until A21 does (C5c1), its death restarts it in place, and
-// the fallback that leaves it asleep for good is not its (staging J23).
+// AL1 wakes asleep only as a canonical singleton's city-stop holder under
+// demand (reusablePoolSessionInfo, scaled:city-stop); otherwise legacy's
+// pool-slot close replaces it. Until A21 does (C5c1), its death restarts it
+// in place, and the fallback that leaves it asleep for good is not its
+// (staging J23).
 func (r *rowFacts) asleepStranded() bool {
 	info := r.row.Info
 	if !info.PoolManaged || info.ConfiguredNamedSession || r.entry == nil || r.entry.AssignedWork != nil || r.w.Env == nil {
