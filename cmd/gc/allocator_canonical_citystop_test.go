@@ -124,3 +124,87 @@ func TestAllocator_CanonicalCityStopHolderWakesInPlace(t *testing.T) {
 		})
 	})
 }
+
+// TestAllocator_CanonicalCityStopHolderGuards pins #8364's guard rails: the
+// revival (the selection's in-place reuse, the scaled pass's demand fill)
+// must not bypass the observation or hold guards. An uncertain runtime
+// observation holds the launch — the wake stands as desire, but the entry is
+// no start candidate (rowLiveness.startCandidate, GUAR-053), so A18 proposes
+// no start — and an unexpired operator hold keeps the holder: no in-place
+// wake, no fresh create on the name it holds. Each guard runs beside its
+// positive control, the same row unheld, which the revival wakes — so the
+// guards pin what blocks, not the shape.
+func TestAllocator_CanonicalCityStopHolderGuards(t *testing.T) {
+	t.Parallel()
+
+	// heldHolder is the holder under an operator's unexpired user hold
+	// (sleep_intent=user-hold, held_until in the future): Disposition
+	// KeepsSlot, so the row is neither freeable nor deliberately closeable.
+	heldHolder := func() beads.Bead {
+		row := canonicalCityStopHolderRow()
+		row.Metadata["sleep_intent"] = string(session.SleepReasonUserHold)
+		row.Metadata["held_until"] = allocNow.Add(time.Hour).UTC().Format(time.RFC3339)
+		return row
+	}
+
+	t.Run("uncertain observation holds the launch", func(t *testing.T) {
+		t.Parallel()
+		f := newAllocFixture(t, canonicalCityStopCity()).sessions(canonicalCityStopHolderRow())
+		f.demand("worker", "w-1")
+		f.noInventory = true // the observation cache never primed: liveness unknown
+		d := f.decide()
+		e := entryOf(t, d, "gc-1")
+		if !e.InDesired || e.Desired != desireWake || e.Reason != "scaled:city-stop" {
+			t.Fatalf("holder = %s/%s in-desired=%v, want the wake to stand as desire; entries %v trace %v",
+				e.Desired, e.Reason, e.InDesired, entryIDs(d), d.Trace)
+		}
+		if e.Liveness != livenessUnknown || e.Liveness.startCandidate() {
+			t.Fatalf("holder liveness = %s, want unknown and no start candidate: GUAR-053 — an unread runtime is never launched", e.Liveness)
+		}
+		if len(d.Plans) != 0 {
+			t.Fatalf("plans = %v, want none", planWork(d))
+		}
+	})
+	t.Run("control: a complete pass observes it gone and may start", func(t *testing.T) {
+		t.Parallel()
+		f := newAllocFixture(t, canonicalCityStopCity()).sessions(canonicalCityStopHolderRow())
+		f.demand("worker", "w-1")
+		d := f.decide()
+		e := entryOf(t, d, "gc-1")
+		if e.Desired != desireWake || e.Reason != "scaled:city-stop" || e.Liveness != livenessGone || !e.Liveness.startCandidate() {
+			t.Fatalf("holder = %s/%s liveness=%s, want wake/scaled:city-stop and a start candidate", e.Desired, e.Reason, e.Liveness)
+		}
+	})
+	t.Run("unexpired operator hold keeps the holder", func(t *testing.T) {
+		t.Parallel()
+		f := newAllocFixture(t, canonicalCityStopCity()).sessions(heldHolder())
+		f.demand("worker", "w-1")
+		f.in.Demand.StorePartial = true
+		d := f.decide()
+		e := entryOf(t, d, "gc-1")
+		if e.Desired == desireWake || e.Reason == "scaled:city-stop" || e.InDesired {
+			t.Fatalf("holder = %s/%s in-desired=%v, want no revival under the hold; entries %v trace %v",
+				e.Desired, e.Reason, e.InDesired, entryIDs(d), d.Trace)
+		}
+		if e.Desired != desireKeep || e.Reason != reasonPartialRetain {
+			t.Fatalf("holder = %s/%s, want the report's stuck shape (keep/partial-retain), the hold outranking demand", e.Desired, e.Reason)
+		}
+		if len(d.Plans) != 0 {
+			t.Fatalf("plans = %v, want none: no remint may take the held name", planWork(d))
+		}
+		if !traceHas(d, gateNoSlot) {
+			t.Errorf("trace %v, want the canonical-name refusal: the open held row still fences its name", d.Trace)
+		}
+	})
+	t.Run("control: the same row without the hold wakes", func(t *testing.T) {
+		t.Parallel()
+		f := newAllocFixture(t, canonicalCityStopCity()).sessions(canonicalCityStopHolderRow())
+		f.demand("worker", "w-1")
+		f.in.Demand.StorePartial = true
+		d := f.decide()
+		e := entryOf(t, d, "gc-1")
+		if e.Desired != desireWake || e.Reason != "scaled:city-stop" {
+			t.Fatalf("holder = %s/%s, want wake/scaled:city-stop once no hold stands", e.Desired, e.Reason)
+		}
+	})
+}
