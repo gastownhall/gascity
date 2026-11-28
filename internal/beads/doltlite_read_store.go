@@ -227,10 +227,17 @@ func (s *DoltliteReadStore) readsBySubprocess() bool { return false }
 // Get returns the bead with the given ID, open or closed.
 func (s *DoltliteReadStore) Get(id string) (Bead, error) {
 	beads, err := s.queryIssues(ListQuery{AllowScan: true, IncludeClosed: true, TierMode: TierBoth}, "i.id = ?", []any{id}, 1)
-	if err != nil {
+	if err != nil && !IsPartialResult(err) {
 		return Bead{}, err
 	}
 	if len(beads) == 0 {
+		if IsPartialResult(err) {
+			// The row exists but its metadata was refused (a non-string
+			// gc.exclude_claimants): a parse refusal, not an absent bead —
+			// ErrNotFound would fail open (sling's dangling-member handling,
+			// for one, treats it as "excludes nobody").
+			return Bead{}, fmt.Errorf("getting bead %q: %w", id, err)
+		}
 		return Bead{}, fmt.Errorf("getting bead %q: %w", id, ErrNotFound)
 	}
 	return beads[0], nil
@@ -252,10 +259,15 @@ func (s *DoltliteReadStore) GetSessionBead(id string) (Bead, error) {
 		IncludeClosed: true,
 		SkipLabels:    true,
 	}, "i.id = ?", []any{id}, 1)
-	if err != nil {
+	if err != nil && !IsPartialResult(err) {
 		return Bead{}, err
 	}
 	if len(beads) == 0 {
+		if IsPartialResult(err) {
+			// The row exists but its metadata was refused: a parse refusal,
+			// not an absent bead.
+			return Bead{}, fmt.Errorf("getting session bead %q: %w", id, err)
+		}
 		return Bead{}, fmt.Errorf("getting session bead %q: %w", id, ErrNotFound)
 	}
 	if beads[0].Type != "session" && beads[0].Type != "" {
@@ -283,7 +295,12 @@ func (s *DoltliteReadStore) ListSessionBeads() ([]Bead, error) {
 		SkipLabels: true,
 	}, "", nil, 0)
 	if err != nil {
-		return nil, err
+		// A refused row (a non-string gc.exclude_claimants) skips with a
+		// partial result; the cache keeps only complete reads.
+		if !IsPartialResult(err) {
+			return nil, err
+		}
+		return rows, err
 	}
 	s.sessionCache = cloneBeads(rows)
 	s.sessionHash = hash
@@ -393,7 +410,18 @@ func (s *DoltliteReadStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 	// follow-up ga-4ax9bj.
 	out, err := s.queryIssuesOrderedInTables(q, []doltliteTableSet{doltliteIssueTables}, readyWhere, readyArgs, q.Limit, "ORDER BY COALESCE(i.priority, 2) ASC, i.created_at ASC, i.id ASC")
 	if err != nil {
-		return nil, err
+		// A refused row (a non-string gc.exclude_claimants) skips: the
+		// surviving ready rows return with the partial result, and an empty
+		// frontier reports the refusal rather than a clean "no work" — the
+		// corrupt bead must not quietly vanish from every claim surface.
+		// The ready cache stores only complete reads.
+		if !IsPartialResult(err) {
+			return nil, err
+		}
+		if len(out) == 0 {
+			return nil, fmt.Errorf("doltlite ready: %w", err)
+		}
+		return out, &PartialResultError{Op: "doltlite ready", Err: err}
 	}
 	s.readyMu.Lock()
 	if hash != "" {
@@ -932,6 +960,7 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 	}
 	merged := make([]Bead, 0)
 	seen := make(map[string]struct{})
+	var partial error
 	for _, tables := range sets {
 		// A per-table SQL LIMIT is an exact prefix of the merged result only
 		// for a single table set. Across multiple tables the cross-table id
@@ -964,7 +993,14 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 		}
 		rows, err := s.queryIssueTable(query, tables, extraWhere, extraArgs, tableLimit, orderBy)
 		if err != nil {
-			return nil, err
+			// A refused row (a non-string gc.exclude_claimants) skips with a
+			// partial result; the surviving rows still merge.
+			if !IsPartialResult(err) {
+				return nil, err
+			}
+			if partial == nil {
+				partial = err
+			}
 		}
 		for _, row := range rows {
 			if _, ok := seen[row.ID]; ok {
@@ -983,6 +1019,9 @@ func (s *DoltliteReadStore) queryIssuesOrderedInTables(query ListQuery, sets []d
 	}
 	if limit > 0 && len(merged) > limit {
 		merged = merged[:limit]
+	}
+	if partial != nil {
+		return merged, partial
 	}
 	return merged, nil
 }
@@ -1018,14 +1057,16 @@ func (s *DoltliteReadStore) queryBoundedTopN(query ListQuery, sets []doltliteTab
 		return []Bead{}, nil
 	}
 	merged, err := s.hydrateBeadsByID(query, sets, ids)
-	if err != nil {
+	// A refused row (a non-string gc.exclude_claimants) hydrates as a skip
+	// with a partial result; the surviving rows still form the bounded top-N.
+	if err != nil && !IsPartialResult(err) {
 		return nil, err
 	}
 	sortBeadsForQuery(merged, doltliteSortOrder(query.Sort))
 	if limit > 0 && len(merged) > limit {
 		merged = merged[:limit]
 	}
-	return merged, nil
+	return merged, err
 }
 
 // selectBoundedTopNIDs returns the ids of the exact global top-N rows for a
@@ -1130,6 +1171,7 @@ func (s *DoltliteReadStore) hydrateBeadsByID(query ListQuery, sets []doltliteTab
 	}
 	merged := make([]Bead, 0, len(ids))
 	seen := make(map[string]struct{}, len(ids))
+	var partial error
 	for _, tables := range sets {
 		for start := 0; start < len(ids); start += doltliteMaxHydrateIDsPerChunk {
 			end := start + doltliteMaxHydrateIDsPerChunk
@@ -1144,7 +1186,14 @@ func (s *DoltliteReadStore) hydrateBeadsByID(query ListQuery, sets []doltliteTab
 			}
 			rows, err := s.queryIssueTable(query, tables, "i.id IN ("+placeholders+")", args, 0, "")
 			if err != nil {
-				return nil, err
+				// A refused row (a non-string gc.exclude_claimants) hydrates
+				// as a skip with a partial result.
+				if !IsPartialResult(err) {
+					return nil, err
+				}
+				if partial == nil {
+					partial = err
+				}
 			}
 			for _, row := range rows {
 				if _, ok := seen[row.ID]; ok {
@@ -1155,7 +1204,7 @@ func (s *DoltliteReadStore) hydrateBeadsByID(query ListQuery, sets []doltliteTab
 			}
 		}
 	}
-	return merged, nil
+	return merged, partial
 }
 
 func doltliteSortOrder(order SortOrder) SortOrder {
@@ -1415,9 +1464,17 @@ func (s *DoltliteReadStore) queryIssueTable(query ListQuery, tables doltliteTabl
 	}
 	defer rows.Close() //nolint:errcheck
 	var beads []Bead
+	var refused error
 	for rows.Next() {
 		b, err := scanBead(rows)
 		if err != nil {
+			// A row whose metadata cannot be decoded (a non-string
+			// gc.exclude_claimants) is skipped, not fatal: the surviving rows
+			// are returned with a PartialResultError naming the refusals.
+			if errors.Is(err, ErrMetadataParse) {
+				refused = errors.Join(refused, err)
+				continue
+			}
 			return nil, err
 		}
 		beads = append(beads, b)
@@ -1429,6 +1486,9 @@ func (s *DoltliteReadStore) queryIssueTable(query ListQuery, tables doltliteTabl
 		if err := s.hydrateLabels(beads, tables.labels); err != nil {
 			return nil, err
 		}
+	}
+	if refused != nil {
+		return beads, &PartialResultError{Op: "doltlite list", Err: refused}
 	}
 	return beads, nil
 }
@@ -1566,7 +1626,14 @@ func scanBead(rows interface{ Scan(...any) error }) (Bead, error) {
 	b.CloseReason = bdCloseReason(b.Status, closeReason)
 	b.CreatedAt = parseDBTime(createdRaw).Truncate(time.Second)
 	b.UpdatedAt = parseDBTime(updatedRaw).Truncate(time.Second)
-	b.Metadata = parseMetadata(metadataRaw)
+	metadata, err := parseValidatedMetadata(metadataRaw)
+	if err != nil {
+		// A refused row is corruption, not a scan failure: callers treat
+		// ErrMetadataParse as skip-and-partial (queryIssueTable), and Get
+		// surfaces the refusal instead of a misleading ErrNotFound.
+		return b, err
+	}
+	b.Metadata = metadata
 	b.Ephemeral = ephemeral != 0
 	b.NoHistory = noHistory != 0
 	if b.From == "" {
@@ -1604,14 +1671,24 @@ func parseTimeString(s string) time.Time {
 	return time.Time{}
 }
 
-func parseMetadata(raw string) map[string]string {
+// parseValidatedMetadata decodes a metadata JSON column with the read-edge
+// type check applied: a present non-string gc.exclude_claimants
+// (ValidateRawMetadata) is refused — wrapping ErrMetadataParse — instead of
+// coerced, since coercion would silently change which identities the claim
+// exclusion names or empty it. Malformed metadata JSON reads as empty,
+// keeping the historical tolerant behavior: only the one key with a type
+// contract refuses.
+func parseValidatedMetadata(raw string) (map[string]string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || raw == "{}" {
-		return nil
+		return nil, nil
 	}
 	var decoded map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
-		return nil
+		return nil, nil
+	}
+	if err := ValidateRawMetadata(decoded); err != nil {
+		return nil, err
 	}
 	out := make(map[string]string, len(decoded))
 	for k, v := range decoded {
@@ -1622,7 +1699,7 @@ func parseMetadata(raw string) map[string]string {
 			out[k] = strings.TrimSpace(string(v))
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (s *DoltliteReadStore) tableExists(name string) bool {

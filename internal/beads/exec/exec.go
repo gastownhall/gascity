@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/execenv"
 )
@@ -302,17 +301,18 @@ func cloneTimePtr(v *time.Time) *time.Time {
 //
 // gc.exclude_claimants is a comma-separated identity list. A non-string JSON
 // value must not become its raw text: that text matches no claimant, so the
-// exclusion would fail open. It is reported as beads.ErrMetadataParse: Get and
-// Create reject the bead, and list reads skip it.
+// exclusion would fail open. ValidateRawMetadata (the shared read-edge
+// check) reports it as beads.ErrMetadataParse: Get and Create reject the
+// bead, and list reads skip it.
 func coerceMetadata(raw map[string]json.RawMessage) (map[string]string, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
+	if err := beads.ValidateRawMetadata(raw); err != nil {
+		return nil, err
+	}
 	m := make(map[string]string, len(raw))
 	for k, v := range raw {
-		if k == beadmeta.ExcludeClaimantsMetadataKey && (len(v) == 0 || v[0] != '"') {
-			return nil, fmt.Errorf("metadata %s must be a string: %w", k, beads.ErrMetadataParse)
-		}
 		var s string
 		if json.Unmarshal(v, &s) == nil {
 			m[k] = s

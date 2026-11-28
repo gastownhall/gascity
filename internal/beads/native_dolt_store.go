@@ -3400,6 +3400,18 @@ func beadFromNativeIssue(issue *beadslib.Issue) (Bead, error) {
 	if err != nil {
 		return Bead{}, fmt.Errorf("parsing metadata for bead %q: %w: %w", issue.ID, errNativeIssueMetadataParse, err)
 	}
+	// A present non-string gc.exclude_claimants is corruption whose coercion
+	// would silently change which identities the claim exclusion names, so
+	// the projection edge refuses the bead like every other read edge
+	// (ValidateRawMetadata). The type check runs here, on the raw JSON —
+	// metadataMapFromNative itself keeps coercing, because its other callers
+	// (CAS fencing, close-reason and readiness reads) operate on beads the
+	// store must still be able to read and repair. Native lists drop the
+	// refused row (the isNativeIssueMetadataParseError skip); native Get
+	// surfaces the refusal.
+	if err := validateNativeMetadataExclusion(issue.Metadata); err != nil {
+		return Bead{}, fmt.Errorf("parsing metadata for bead %q: %w: %w", issue.ID, errNativeIssueMetadataParse, err)
+	}
 	status, indefinitelyDeferred := normalizedBdReadState(string(issue.Status))
 	b := Bead{
 		ID:                   issue.ID,
@@ -3440,6 +3452,21 @@ func beadFromNativeIssue(issue *beadslib.Issue) (Bead, error) {
 
 func isNativeIssueMetadataParseError(err error) bool {
 	return errors.Is(err, errNativeIssueMetadataParse)
+}
+
+// validateNativeMetadataExclusion applies the shared read-edge type check to
+// the raw metadata JSON. A malformed map reads as fine here —
+// metadataMapFromNative has already reported it by the time this runs — so
+// the check only carries a verdict for a decodable map.
+func validateNativeMetadataExclusion(raw json.RawMessage) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	var values map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return nil
+	}
+	return ValidateRawMetadata(values)
 }
 
 func nativePriorityFromIssue(issue *beadslib.Issue) *int {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/rollout/gate"
 	sqlite "modernc.org/sqlite"
 )
@@ -444,6 +446,63 @@ func TestDoltliteReadStoreReadyOrdersPriorityBeforeCreated(t *testing.T) {
 	if len(rows) != 1 || rows[0].ID != "gc-priority-high-older" {
 		t.Fatalf("Ready priority order = %#v, want gc-priority-high-older first", rows)
 	}
+}
+
+// A present non-string gc.exclude_claimants is corruption (see
+// TestStringMapRejectsNonStringExcludeClaimants), so the DoltLite read edges
+// refuse the bead instead of coercing it: Get returns the parse error — never
+// ErrNotFound, which would fail open (sling's dangling-member handling, for
+// one, treats NotFound as "excludes nobody") — and list reads keep the
+// surviving rows and report the skip as a partial result.
+func TestDoltliteReadStoreRefusesNonStringExcludeClaimants(t *testing.T) {
+	store, closeStore := newTestDoltliteReadStore(t)
+	defer closeStore()
+	writer := openTestDoltliteWriter(t, store.db)
+	defer writer.Close() //nolint:errcheck // test cleanup
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, row := range []struct {
+		id       string
+		metadata string
+	}{
+		{id: "gc-exclusion-bad", metadata: `{"` + beadmeta.ExcludeClaimantsMetadataKey + `": ["alice"]}`},
+		{id: "gc-exclusion-good", metadata: `{"` + beadmeta.ExcludeClaimantsMetadataKey + `": "carol"}`},
+	} {
+		if _, err := writer.Exec(`INSERT INTO issues (
+			id, title, status, issue_type, priority, created_at, updated_at,
+			assignee, description, design, acceptance_criteria, notes, metadata
+		) VALUES (?, ?, 'open', 'task', 2, ?, ?, 'rig/exclusion', '', '', '', '', ?)`,
+			row.id, row.id, now, now, row.metadata); err != nil {
+			t.Fatalf("insert %s: %v", row.id, err)
+		}
+	}
+
+	if _, err := store.Get("gc-exclusion-bad"); !errors.Is(err, ErrMetadataParse) {
+		t.Fatalf("Get(bad row) = %v, want ErrMetadataParse (a refusal, not ErrNotFound)", err)
+	}
+	got, err := store.Get("gc-exclusion-good")
+	if err != nil {
+		t.Fatalf("Get(good row): %v", err)
+	}
+	if got.Metadata[beadmeta.ExcludeClaimantsMetadataKey] != "carol" {
+		t.Fatalf("good row exclusion = %q, want carol", got.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+	}
+
+	rows, err := store.List(ListQuery{Assignee: "rig/exclusion"})
+	if !IsPartialResult(err) {
+		t.Fatalf("List err = %v, want a partial result reporting the skipped row", err)
+	}
+	if len(rows) != 1 || rows[0].ID != "gc-exclusion-good" {
+		t.Fatalf("List rows = %v, want only gc-exclusion-good (the corrupt row is skipped)", doltliteBeadIDs(rows))
+	}
+}
+
+func doltliteBeadIDs(beads []Bead) []string {
+	ids := make([]string, len(beads))
+	for i, b := range beads {
+		ids[i] = b.ID
+	}
+	return ids
 }
 
 func TestDoltliteReadStoreHandlesNullDescription(t *testing.T) {
@@ -2347,8 +2406,8 @@ func TestDoltliteParseMetadataIsTheBdCLIReading(t *testing.T) {
 		if err != nil {
 			t.Fatalf("MetadataReadings(%s): %v", raw, err)
 		}
-		if got := parseMetadata(raw); !maps.Equal(got, readings[0]) {
-			t.Errorf("%s: DoltLite reads %q, want the bd CLI's reading %q", raw, got, readings[0])
+		if got, err := parseValidatedMetadata(raw); err != nil || !maps.Equal(got, readings[0]) {
+			t.Errorf("%s: DoltLite reads %q, %v; want the bd CLI's reading %q", raw, got, err, readings[0])
 		}
 	}
 }

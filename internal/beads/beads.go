@@ -198,7 +198,12 @@ type Bead struct {
 	// batch, blocking every worker in the rig from claiming. StringMap coerces
 	// bool/number values to their string form on decode and its underlying type
 	// is map[string]string, so every read/write call site is unaffected and the
-	// marshaled wire form is unchanged (still string-valued).
+	// marshaled wire form is unchanged (still string-valued). The one key that
+	// refuses coercion is gc.exclude_claimants: its value is a
+	// comma-separated identity list enforced on every claim path, so a
+	// non-string value is corruption whose coercion would silently change
+	// which identities it names, and read edges reject the bead instead
+	// (ValidateRawMetadata, ErrMetadataParse).
 	Metadata     StringMap `json:"metadata,omitempty"`
 	Dependencies []Dep     `json:"dependencies,omitempty"`
 	// Ephemeral routes the bead to the wisps tier on Create. Wisps live in
