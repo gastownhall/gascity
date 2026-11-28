@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -425,6 +427,62 @@ func TestExtMsgAdapterListReportsCommandNamespace(t *testing.T) {
 	}
 	if raw, ok := items["discord/acct-2"]["command_namespace"]; ok {
 		t.Fatalf("undeclared adapter discord/acct-2 lists command_namespace %s, want the property absent", raw)
+	}
+}
+
+func TestExtMsgAdapterCommandNamespaceSchema(t *testing.T) {
+	type property struct {
+		Type      json.RawMessage `json:"type"`
+		Pattern   string          `json:"pattern"`
+		MaxLength *int            `json:"maxLength"`
+	}
+	type schema struct {
+		Properties map[string]property `json:"properties"`
+		Required   []string            `json:"required"`
+	}
+	for _, specPath := range []string{
+		"openapi.json",
+		filepath.Join("..", "..", "docs", "reference", "schema", "openapi.json"),
+	} {
+		raw, err := os.ReadFile(specPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", specPath, err)
+		}
+		var spec struct {
+			Components struct {
+				Schemas map[string]schema `json:"schemas"`
+			} `json:"components"`
+		}
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			t.Fatalf("parse %s: %v", specPath, err)
+		}
+		for _, name := range []string{"ExtMsgAdapterRegisterInputBody", "ExtmsgAdapterInfo"} {
+			s, ok := spec.Components.Schemas[name]
+			if !ok {
+				t.Fatalf("%s has no %s schema", specPath, name)
+			}
+			prop, ok := s.Properties["command_namespace"]
+			if !ok {
+				t.Fatalf("%s %s has no command_namespace property", specPath, name)
+			}
+			if string(prop.Type) != `"string"` {
+				t.Fatalf("%s %s.command_namespace type = %s, want \"string\"", specPath, name, prop.Type)
+			}
+			for _, req := range s.Required {
+				if req == "command_namespace" {
+					t.Fatalf("%s %s lists command_namespace as required", specPath, name)
+				}
+			}
+			if name != "ExtMsgAdapterRegisterInputBody" {
+				continue
+			}
+			if prop.Pattern != "^[A-Za-z0-9][A-Za-z0-9._-]*$" {
+				t.Fatalf("%s %s.command_namespace pattern = %q", specPath, name, prop.Pattern)
+			}
+			if prop.MaxLength == nil || *prop.MaxLength != 64 {
+				t.Fatalf("%s %s.command_namespace maxLength = %v, want 64", specPath, name, prop.MaxLength)
+			}
+		}
 	}
 }
 
