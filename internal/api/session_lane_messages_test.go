@@ -1301,4 +1301,13 @@ func TestExtmsgNoticeUnderLaneFitsTheLanePayload(t *testing.T) {
 	if got := unlisted.server(t).extmsgNotice(r); got != formatExtmsgNotifyReminder(r) {
 		t.Fatalf("a long notice with message unlisted is %d bytes, want the reminder as formatted", len(got))
 	}
+
+	// A maximum-length declared namespace rides in the reminder's fixed
+	// cost, so the cut notice still fits the lane payload.
+	maxNS := r
+	maxNS.CommandNamespace = strings.Repeat("n", 64)
+	if got := s.extmsgNotice(maxNS); len(got) > opjournal.MaxInlinePayload || !utf8.ValidString(got) {
+		t.Fatalf("notice with a 64-byte namespace = %d bytes (valid UTF-8 %v), want at most %d",
+			len(got), utf8.ValidString(got), opjournal.MaxInlinePayload)
+	}
 }

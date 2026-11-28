@@ -310,6 +310,33 @@ func TestExtMsgAdapterRegisterIdempotentReplay(t *testing.T) {
 	if len(evts) != 1 {
 		t.Fatalf("ExtMsgAdapterAdded fired %d times, want 1 (replay re-ran the register)", len(evts))
 	}
+
+	// A body that declares command_namespace replays identically under the
+	// same key; the body hash covers the new field, so the same key with a
+	// different namespace is the existing IdempotencyMismatch 422.
+	nsBody := `{"provider":"slack","account_id":"T123","callback_url":"http://127.0.0.1:9/cb","command_namespace":"slack-channel"}`
+	nsFirst := postIdempotent(t, h, cityURL(state, "/extmsg/adapters"), "adapter-reg-ns", nsBody)
+	if nsFirst.Code != http.StatusCreated {
+		t.Fatalf("first register with namespace: status = %d, want 201; body = %s", nsFirst.Code, nsFirst.Body.String())
+	}
+	nsReplay := postIdempotent(t, h, cityURL(state, "/extmsg/adapters"), "adapter-reg-ns", nsBody)
+	if nsReplay.Code != http.StatusCreated || nsReplay.Body.String() != nsFirst.Body.String() {
+		t.Fatalf("replay with namespace: status = %d, want 201 with the first body; body = %s",
+			nsReplay.Code, nsReplay.Body.String())
+	}
+	nsMismatch := postIdempotent(t, h, cityURL(state, "/extmsg/adapters"), "adapter-reg-ns",
+		`{"provider":"slack","account_id":"T123","callback_url":"http://127.0.0.1:9/cb","command_namespace":"slack-mini"}`)
+	if nsMismatch.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("same key with a different namespace: status = %d, want 422; body = %s",
+			nsMismatch.Code, nsMismatch.Body.String())
+	}
+	evts, err = ep.List(events.Filter{Type: events.ExtMsgAdapterAdded})
+	if err != nil {
+		t.Fatalf("list events after namespace replay: %v", err)
+	}
+	if len(evts) != 2 {
+		t.Fatalf("ExtMsgAdapterAdded fired %d times, want 2 (replay and mismatch must not re-run the register)", len(evts))
+	}
 }
 
 // countingInitializer wraps fakeInitializer to count Scaffold invocations for
