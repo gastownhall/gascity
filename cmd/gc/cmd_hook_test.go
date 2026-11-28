@@ -2207,6 +2207,123 @@ esac
 	}
 }
 
+// TestCmdHookGenuineManualSessionStaysExcludedFromRoutedPoolDemand is the
+// counterpart pin of TestCmdHookAPICreatedAgentSeatClaimsRoutedWorkAfterSync:
+// a genuine manual seat (`gc session new` shape — session_origin=manual, no
+// marker, adhoc alias) goes through the same controller reconciliation and
+// hook run and must stay OUT of the routed-pool tier: no routed query ever
+// reaches bd, the hook exits with no work. The #5009 fix may not widen the
+// gate's population; this row passes before and after it by design.
+func TestCmdHookGenuineManualSessionStaysExcludedFromRoutedPoolDemand(t *testing.T) {
+	disableManagedDoltRecoveryForTest(t)
+	cityDir := t.TempDir()
+	fakeBin := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "bd.log")
+	if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cityToml := `[workspace]
+name = "test-city"
+
+[[agent]]
+name = "worker"
+max_active_sessions = 3
+
+[[named_session]]
+template = "worker"
+mode = "on_demand"
+`
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(cityToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$*" in
+  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"pool-work","title":"routed work"}]' ;;
+  *) printf '[]' ;;
+esac
+`, logPath)
+	if err := os.WriteFile(filepath.Join(fakeBin, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed the row the way `gc session new` persists it.
+	const sessionName = "test-city--worker-adhoc-manual"
+	store := beads.NewMemStore()
+	sp := runtime.NewFake()
+	if err := sp.Start(context.Background(), sessionName, runtime.Config{}); err != nil {
+		t.Fatalf("start fake session: %v", err)
+	}
+	clk := &clock.Fake{Time: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	bead, err := store.Create(beads.Bead{
+		Title:  "manual worker",
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel, "template:worker"},
+		Metadata: map[string]string{
+			"template":       "worker",
+			"session_name":   sessionName,
+			"agent_name":     "worker-adhoc-manual",
+			"state":          "active",
+			"session_origin": "manual",
+		},
+	})
+	if err != nil {
+		t.Fatalf("creating manual-shaped bead: %v", err)
+	}
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Agents: []config.Agent{{
+			Name:         "worker",
+			StartCommand: "true",
+			WorkQuery:    "printf ''",
+		}},
+	}
+
+	// One controller reconciliation pass over the row.
+	var buildErr, syncErr bytes.Buffer
+	ds := buildDesiredState("test-city", cityDir, clk.Now(), cfg, sp, store, &buildErr)
+	if _, ok := ds.State[sessionName]; !ok {
+		t.Fatalf("manual session missing from desired state; stderr=%s", buildErr.String())
+	}
+	syncSessionBeads(cityDir, store, ds.State, sp, allConfiguredDS(ds.State), cfg, clk, &syncErr, false)
+	got, err := store.Get(bead.ID)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", bead.ID, err)
+	}
+	if origin := got.Metadata["session_origin"]; origin != "manual" {
+		t.Fatalf("session_origin = %q after sync, want manual", origin)
+	}
+
+	env := session.RuntimeEnvWithSessionContext(sessionInfoFromBead(got), 1, 1, "tok")
+	clearGCEnv(t)
+	clearInheritedCityRoutingEnv(t)
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GC_BEADS", "exec:"+filepath.Join(fakeBin, "bd"))
+	t.Setenv("GC_CITY", cityDir)
+	for _, key := range []string{"GC_TEMPLATE", "GC_ALIAS", "GC_SESSION_ID", "GC_SESSION_NAME", "GC_SESSION_ORIGIN"} {
+		t.Setenv(key, env[key])
+	}
+	if err := os.WriteFile(logPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := cmdHook(nil, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("cmdHook() = %d, want 1 (no work for a manual seat); stdout=%q stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stdout.String(), `"pool-work"`) {
+		t.Fatalf("routed work leaked to a manual seat: %q", stdout.String())
+	}
+	logData, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(logData), "--metadata-field gc.routed_to=worker") {
+		t.Fatalf("routed query executed for a manual seat; bd log:\n%s", logData)
+	}
+}
+
 // TestCmdHookClaimSuffixedPoolWorkerDoesNotAdoptBareTemplateInProgressWork is
 // the ga-80pen8 end-to-end regression: "builder" is BOTH a [[named_session]]
 // holder's own identity AND a pool template shared by suffixed instances
