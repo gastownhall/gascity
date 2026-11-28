@@ -159,7 +159,10 @@ type AwakeWorkBead struct {
 	Status   string // "open", "in_progress"
 	Ready    bool   // true for open work only after readiness/blocker filtering
 	// Blocked is true when an in_progress bead carries an open
-	// ready-blocking dependency or gate (bd's IsBlocked projection). It is
+	// ready-blocking dependency or gate: bd's IsBlocked projection, or, on a
+	// store that gives none, the assigned-work read's derivation from the
+	// bead's plain blocks edges (deriveInProgressGateBlocks), which is how a
+	// claim parked behind a human gate reads as blocked. It is
 	// meaningless for open work, whose blocker state is already folded into
 	// Ready. Zero value is false, so every existing in_progress caller that
 	// does not populate it keeps today's unconditional-wake behavior.
