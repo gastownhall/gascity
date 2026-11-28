@@ -1059,10 +1059,12 @@ type podLedgerIdentity struct {
 }
 
 // canonicalLedgerIdentity reads the controller city's canonical ledger identity
-// from its .beads/metadata.json. A city without that file has no canonical
-// identity to carry; an unreadable or database-less file is an error.
+// from <city>/.beads/metadata.json. The pod city is the city, not the session's
+// own store: a rig session's work dir or GC_STORE_ROOT holds the rig's identity,
+// which must never name the city's database. A city without that file has no
+// canonical identity to carry; an unreadable or database-less file is an error.
 func canonicalLedgerIdentity(cfg runtime.Config) (podLedgerIdentity, error) {
-	path := filepath.Join(controllerStoreRoot(cfg), ".beads", "metadata.json")
+	path := filepath.Join(controllerCityPath(cfg.Env), ".beads", "metadata.json")
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return podLedgerIdentity{}, nil
@@ -1118,10 +1120,17 @@ func validateStagedLedgerInput(cfg runtime.Config, managedHost, managedPort stri
 		return err
 	}
 	if ledger.database == "" && strings.TrimSpace(cfg.Env["GC_BEADS_PREFIX"]) == "" {
-		return fmt.Errorf("missing projected GC_BEADS_PREFIX and no canonical .beads/metadata.json in %s", controllerStoreRoot(cfg))
+		return fmt.Errorf("missing projected GC_BEADS_PREFIX and no canonical .beads/metadata.json in %s", controllerCityPath(cfg.Env))
+	}
+	if ledger.database != "" && ledger.projectID == "" && (!strings.HasPrefix(ledger.database, derivedDatabasePrefix) || ledger.database == derivedDatabasePrefix) {
+		return fmt.Errorf("canonical .beads/metadata.json in %s names dolt_database %q without a project_id: gc init needs a project_id or a %s<id> database", controllerCityPath(cfg.Env), ledger.database, derivedDatabasePrefix)
 	}
 	return nil
 }
+
+// derivedDatabasePrefix starts a database name from which gc init derives the
+// beads project id when none is given.
+const derivedDatabasePrefix = "bd_"
 
 // remoteStageRecordPath is where a pod's remote-stage record lives: gc reads
 // <city>/.gc/remote-stage.toml, and the pod's city root is /workspace in
