@@ -627,7 +627,7 @@ func gatedStartedSeat(t *testing.T, work beads.Store, gate func(claim beads.Bead
 
 // addGate creates a gate bead in status and ties claim to it with an edge of
 // kind, claim depending on the gate.
-func addGate(t *testing.T, work beads.Store, claim beads.Bead, status, kind string) beads.Bead {
+func addGate(t *testing.T, work beads.Store, claim beads.Bead, status, kind string) {
 	t.Helper()
 	gate := mustCreateDrainAckBead(t, work, beads.Bead{Title: "human gate", Type: "gate"}, "", "")
 	if status != "" && status != "open" {
@@ -642,7 +642,6 @@ func addGate(t *testing.T, work beads.Store, claim beads.Bead, status, kind stri
 	if err := work.DepAdd(claim.ID, gate.ID, kind); err != nil {
 		t.Fatalf("tying %s to gate %s (%s): %v", claim.ID, gate.ID, kind, err)
 	}
-	return gate
 }
 
 // TestDrainAckParksAGateBlockedStartedClaim (ga-k9lrit AC-1): a seat holding
