@@ -235,7 +235,9 @@ func (s *releaseSeat) nameWorkStarted(raw string) {
 // keepsStarted reports whether the drain-ack release keeps b as the seat's
 // started work: its started records name it, or may, and it is on no
 // dispatch hold (hold:mayor, hold:external), whose claim goes back as it
-// always has (gas-kg6).
+// always has (gas-kg6). A started claim so kept still refuses a seat's own
+// drain-ack unless a plain blocks gate parks it (beadHasUnmetPlainBlocksDep,
+// ga-k9lrit): the RefuseStarted loop decides that, not this predicate.
 func (s releaseSeat) keepsStarted(b beads.Bead) bool {
 	return (s.recordedUnread || s.recorded[strings.TrimSpace(b.ID)]) && !beadmeta.HasDispatchHold(b.Labels)
 }
@@ -264,9 +266,12 @@ type ReleaseOpts struct {
 	Late     bool      // add the close-time re-read of the seat's legs (the cascade)
 	Deadline time.Time // zero: none; a write past it fails with failedBudget
 	// RefuseStarted refuses the whole release when the claims read include
-	// one the seat keeps as started (releaseSeat.keepsStarted): nothing is
-	// released, and the outcome is Refused with those claims Kept. A seat's
-	// own drain-ack uses it: it must finish such work before it acks.
+	// one the seat keeps as started (releaseSeat.keepsStarted) and that no
+	// plain blocks gate parks (ga-k9lrit): nothing is released, and the
+	// outcome is Refused with those claims Kept. A gate-parked started
+	// claim — one waiting on a person — does not refuse the ack. A seat's
+	// own drain-ack uses it: it must finish such work before it acks, or
+	// park it on a gate.
 	RefuseStarted bool
 }
 
@@ -318,11 +323,21 @@ func ReleaseClaims(sw *SeatWork, scope ReleaseScope, seat releaseSeat, why relea
 	}
 	// The refusal needs no config: it releases nothing, so a seat whose
 	// config did not load is still refused, not acked past its started work.
+	// A started claim a plain blocks gate holds open (a claim parked on a
+	// person) does not refuse the ack: it falls through to releaseListed,
+	// which keeps it in place. A park read that fails refuses as today, so
+	// the claim keeps holding the ack, and joins its error with the claim id.
 	if opts.RefuseStarted {
 		out := ReleaseOutcome{Why: map[string]string{}, Route: map[string]string{}}
 		for _, c := range claims {
 			if seat.keepsStarted(c.bead) {
-				out.Kept, out.Why[c.bead.ID], out.Refused = append(out.Kept, c), keptStarted, true
+				parked, parkErr := beadHasUnmetPlainBlocksDep(c.store, c.bead.ID)
+				if parkErr != nil {
+					err = errors.Join(err, fmt.Errorf("checking whether started claim %s is gate-parked: %w", c.bead.ID, parkErr))
+				}
+				if parkErr != nil || !parked {
+					out.Kept, out.Why[c.bead.ID], out.Refused = append(out.Kept, c), keptStarted, true
+				}
 			}
 		}
 		if out.Refused {

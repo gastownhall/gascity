@@ -553,6 +553,44 @@ func TestSelfDrainAckIsNotRefusedByNamedIdentityClaim(t *testing.T) {
 	}
 }
 
+// TestDrainAckParksAGateBlockedStartedClaim (ga-k9lrit): a started claim a
+// plain blocks gate ties to an open gate bead does not refuse the seat's own
+// drain-ack. The gate is the declaration that the claim waits on a person, so
+// the ack proceeds and releaseListed keeps the claim parked in place — still
+// in_progress, still assigned — until the person resolves the gate. Kills both
+// the refusal ignoring the gate and the fall-through releasing the parked
+// claim.
+func TestDrainAckParksAGateBlockedStartedClaim(t *testing.T) {
+	work := splittest.NewWorkStore(t, "gc")
+	claim := mustCreateDrainAckBead(t, work, beads.Bead{
+		Title: "started claim behind an open gate", Type: "task", Metadata: routedToWorker(),
+	}, "in_progress", "worker-1")
+	gate := mustCreateDrainAckBead(t, work, beads.Bead{
+		Title: "open gate bead", Type: "task", Metadata: map[string]string{"await_type": "human"},
+	}, "open", "")
+	if err := work.DepAdd(claim.ID, gate.ID, "blocks"); err != nil {
+		t.Fatalf("adding blocks edge %s<- %s: %v", claim.ID, gate.ID, err)
+	}
+
+	seat := drainAckSessionBead()
+	seat.Metadata[session.WorkStartedKey] = session.EncodeWorkStarted(session.WorkStarted{}.With(session.WorkStartedEntry{Store: "city", Bead: claim.ID, Via: session.WorkStartedViaClaim}))
+
+	var stderr bytes.Buffer
+	held := releaseDrainAckClaims(testWorkLegs("", servingCity("worker"), work, nil), seat, true, drainAckReleaseBudget, &stderr)
+	if len(held) != 0 {
+		t.Fatalf("self drain-ack refused, held=%v; want the gated started claim parked, not holding the ack; stderr=%s", held, stderr.String())
+	}
+
+	got, err := work.Get(claim.ID)
+	if err != nil {
+		t.Fatalf("reading %s back: %v", claim.ID, err)
+	}
+	if got.Status != "in_progress" || got.Assignee != "worker-1" {
+		t.Errorf("parked claim %s: status=%q assignee=%q after drain-ack, want in_progress and worker-1 unchanged; stderr=%s",
+			claim.ID, got.Status, got.Assignee, stderr.String())
+	}
+}
+
 // TestRefusedDrainAckNamesAFailedLegRead (F2): a seat's own drain-ack is
 // refused because it holds started work, and a second leg could not be read.
 // The refusal releases nothing, but the failed read is still reported. Kills
