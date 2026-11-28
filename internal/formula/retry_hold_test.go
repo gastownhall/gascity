@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -65,5 +66,39 @@ func TestApplyRetriesStampsOnHardFail(t *testing.T) {
 	}
 	if got, ok := plain.Metadata["gc.on_hard_fail"]; ok {
 		t.Fatalf("plain control carries gc.on_hard_fail = %q, want absent", got)
+	}
+}
+
+func TestValidateRetryOnHardFail(t *testing.T) {
+	for _, tc := range []struct {
+		value   string
+		wantErr string
+	}{
+		{value: ""},
+		{value: "fail"},
+		{value: "hold"},
+		{value: "pause", wantErr: `(gate).retry: unsupported on_hard_fail "pause" (want fail or hold)`},
+	} {
+		t.Run("value="+tc.value, func(t *testing.T) {
+			f := &Formula{
+				Formula: "mol-retry-hold",
+				Type:    TypeWorkflow,
+				Steps: []*Step{{
+					ID:    "gate",
+					Title: "Gate",
+					Retry: &RetrySpec{MaxAttempts: 1, OnHardFail: tc.value},
+				}},
+			}
+			err := f.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate(on_hard_fail=%q): %v", tc.value, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Validate(on_hard_fail=%q) error = %v, want it to contain %q", tc.value, err, tc.wantErr)
+			}
+		})
 	}
 }
