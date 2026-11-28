@@ -388,6 +388,68 @@ func TestDetectorHoldsASeatBoundClaimOnAServedRoute(t *testing.T) {
 	}
 }
 
+// The dead-assignee sweep keeps a continuation pinned claim on its dead
+// seat and stamps it as that seat's stranded claim — one fenced write a
+// later sweep does not replay — and only a release, never a keep, reports
+// bead.dead_assignee_reopened (ga-ll6s8s AC-6).
+func TestReleaseOrphanedPoolAssignments_KeepsAndStampsAContinuationPinnedClaim(t *testing.T) {
+	store := fencedMemStore(t)
+	seat, err := store.Create(beads.Bead{Title: "dead seat", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: map[string]string{"session_name": "s-1", "template": "repo/worker"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(seat.ID); err != nil {
+		t.Fatal(err)
+	}
+	watched := &watchedWriteStore{MemStore: store}
+	pin := createWork(t, watched, "in_progress", seat.ID, map[string]string{
+		beadmeta.RoutedToMetadataKey:          "repo/worker",
+		beadmeta.SessionIDMetadataKey:         seat.ID,
+		beadmeta.ContinuationGroupMetadataKey: "main",
+		beadmeta.SessionAffinityMetadataKey:   "require",
+	})
+	watched.watch = pin.ID
+	snapshot, err := watched.Get(pin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.City{Workspace: config.Workspace{Name: "sweep-town"}, Agents: []config.Agent{persistentWorker()}}
+	sweep := func() []releasedPoolAssignment {
+		return releaseOrphanedPoolAssignments(watched, beads.SessionStore{Store: watched}, cfg, "", nil, []beads.Bead{snapshot}, nil, nil, nil, nil, nil, nil)
+	}
+	if released := sweep(); len(released) != 0 {
+		t.Fatalf("released = %v, want the pin kept on its dead seat", released)
+	}
+	got, err := watched.Get(pin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Assignee != seat.ID || got.Status != "in_progress" {
+		t.Fatalf("pin assignee=%q status=%q, want kept in_progress on the dead seat", got.Assignee, got.Status)
+	}
+	if got.Metadata[beadmeta.StrandedMetadataKey] != "true" ||
+		got.Metadata[beadmeta.StrandedSessionMetadataKey] != seat.ID ||
+		got.Metadata[beadmeta.StrandedAssigneeMetadataKey] != seat.ID {
+		t.Fatalf("pin stamp = %v, want stranded on %s as its own assignee", got.Metadata, seat.ID)
+	}
+	if got.Metadata[beadmeta.ContinuationGroupMetadataKey] != "main" || got.Metadata[beadmeta.SessionAffinityMetadataKey] != "require" {
+		t.Fatalf("pin metadata = %v, want the declared pin preserved", got.Metadata)
+	}
+	if watched.writes != 1 {
+		t.Fatalf("writes on the pin = %d after the first sweep, want the one stamp", watched.writes)
+	}
+	// The second sweep replays nothing: the stamp already says exactly this.
+	if released := sweep(); len(released) != 0 || watched.writes != 1 {
+		t.Fatalf("second sweep released=%v writes=%d, want neither", released, watched.writes)
+	}
+	// Only a release reports bead.dead_assignee_reopened; a keep is silent.
+	rec := events.NewFake()
+	emitDeadAssigneeReopenedEvents(rec, []beads.Bead{got}, nil, time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC))
+	if evts, _ := rec.List(events.Filter{Type: events.BeadDeadAssigneeReopened}); len(evts) != 0 {
+		t.Fatalf("bead.dead_assignee_reopened = %d for a keep, want none", len(evts))
+	}
+}
+
 // The confirmed-orphan close lands over a continuation pin on a served
 // route: onlyStrandedWork counts it, the close's cascade keeps it seat-bound,
 // stamps it and alerts (ga-ll6s8s AC-4; the pin-carrying row of

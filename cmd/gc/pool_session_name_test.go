@@ -1552,12 +1552,16 @@ func TestReleaseOrphanedPoolAssignments_ReopensCrossStoreIDCollisions(t *testing
 }
 
 func TestReleaseOrphanedPoolAssignments_ClearsSessionAffinityOnRelease(t *testing.T) {
+	// The drain namespace, not a formula's authored pin: a group paired
+	// with gc.session_affinity=require is kept on its seat by every release
+	// path (ga-ll6s8s), while a drain group stays releasable — and still
+	// carries the affinity metadata this test clears.
 	store := beads.NewMemStore()
 	work, err := store.Create(beads.Bead{
 		Title:    "orphaned pool work",
 		Assignee: "worker-dead",
 		Metadata: map[string]string{
-			"gc.continuation_group": "main",
+			"gc.continuation_group": beadmeta.DrainContinuationGroupPrefix + "grp-1",
 			"gc.routed_to":          "worker",
 			"gc.session_affinity":   "require",
 		},
@@ -2603,7 +2607,11 @@ func TestReleaseOrphanedPoolAssignments_FallbackFencesAClaimAfterTheReRead(t *te
 		extra map[string]string
 	}{
 		{name: "conditional release unsupported"},
-		{name: "continuation group", extra: map[string]string{"gc.root_bead_id": "root-1", "gc.continuation_group": "grp-1"}},
+		// The drain namespace: an authored continuation pin (group plus the
+		// fixture's gc.session_affinity=require) is kept, never released
+		// (ga-ll6s8s), while a drain group still routes the CAS bypass and
+		// the fence this test exercises.
+		{name: "continuation group", extra: map[string]string{"gc.root_bead_id": "root-1", "gc.continuation_group": beadmeta.DrainContinuationGroupPrefix + "grp-1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, work := newConditionalReleaseProbeStoreWithMetadata(t, tc.extra)

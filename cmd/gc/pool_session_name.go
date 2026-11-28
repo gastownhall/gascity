@@ -410,7 +410,21 @@ func releaseOrphanedPoolAssignments(
 		// The verb's route guard is the one this sweep's pre-filter lacks:
 		// an expanded workflow root's run_target is no lane (NEW-5).
 		if out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, releaseSeat{}, cfg, ReleaseOpts{}); len(out.Released) == 0 {
-			keepLog.log(wb.ID, assignee, out.Why[wb.ID])
+			why := out.Why[wb.ID]
+			// A kept continuation pin is the dead seat's stranded claim, but
+			// no close stamped it — the sweep is what found the seat dead —
+			// so the stamp rides here, idempotently: the stranded detector
+			// then reports it and its rules clear it when it is taken over.
+			if why == keptSeatBound {
+				seat := strings.TrimSpace(wb.Metadata[beadmeta.SessionIDMetadataKey])
+				if seat == "" {
+					seat = assignee
+				}
+				if err := stampStranded(ownerStore, wb.ID, seat, assignee); err != nil {
+					log.Printf("releaseOrphanedPoolAssignments: stamping %q stranded on %q: %v", wb.ID, seat, err)
+				}
+			}
+			keepLog.log(wb.ID, assignee, why)
 			continue
 		}
 		released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i})

@@ -92,10 +92,17 @@ func detectStrandedClaims(legs WorkLegs, sessions beads.Store, open []session.In
 }
 
 // stampStranded marks claim id on store stranded on seat as assigned to
-// assignee, while the live row is still assigned so.
+// assignee, while the live row is still assigned so. A stamp already saying
+// exactly that writes nothing, so a pass that finds the claim again every
+// tick — a stranding close, the dead-assignee sweep — stamps it once.
 func stampStranded(store beads.Store, id, seat, assignee string) error {
 	return fencedClaimMeta(store, id, func(b beads.Bead) map[string]string {
 		if strings.TrimSpace(b.Assignee) != assignee || b.Status == "closed" {
+			return nil
+		}
+		if b.Metadata[beadmeta.StrandedMetadataKey] == "true" &&
+			strings.TrimSpace(b.Metadata[beadmeta.StrandedSessionMetadataKey]) == seat &&
+			strings.TrimSpace(b.Metadata[beadmeta.StrandedAssigneeMetadataKey]) == assignee {
 			return nil
 		}
 		return map[string]string{beadmeta.StrandedMetadataKey: "true", beadmeta.StrandedSessionMetadataKey: seat, beadmeta.StrandedAssigneeMetadataKey: assignee}
