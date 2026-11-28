@@ -264,6 +264,29 @@ func TestExtMsgInboundNotifyFallsBackToProviderWithoutCommandNamespace(t *testin
 	})
 }
 
+func TestExtMsgAdapterReRegisterWithoutCommandNamespaceFallsBack(t *testing.T) {
+	fs, srv, _, member := newReplyNSFixture(t)
+	mustRegisterReplyNSAdapter(t, fs, srv, replyNSAdapterBody(replyNSProvider, replyNSAccount, strPtr(replyNSDeclared)))
+	mustRegisterReplyNSAdapter(t, fs, srv, replyNSAdapterBody(replyNSProvider, replyNSAccount, nil))
+
+	postReplyNSInbound(t, fs, srv, "msg-rereg-1", "after re-register")
+
+	notice := singleNudgeFor(t, fs, member.SessionName, "after re-register")
+	if want := replyNSCommand(replyNSProvider); !strings.Contains(notice, want) {
+		t.Fatalf("notice missing %q after re-registering without command_namespace:\n%s", want, notice)
+	}
+	if strings.Contains(notice, "gc "+replyNSDeclared+" ") {
+		t.Fatalf("earlier command_namespace outlived its registration:\n%s", notice)
+	}
+
+	mustRegisterReplyNSAdapter(t, fs, srv, replyNSAdapterBody(replyNSProvider, replyNSAccount, strPtr("slack-mini")))
+	postReplyNSInbound(t, fs, srv, "msg-rereg-2", "after second re-register")
+	notice = singleNudgeFor(t, fs, member.SessionName, "after second re-register")
+	if want := replyNSCommand("slack-mini"); !strings.Contains(notice, want) {
+		t.Fatalf("notice missing %q after re-registering with a new command_namespace:\n%s", want, notice)
+	}
+}
+
 func TestFormatExtmsgNotifyReminderCommandNamespace(t *testing.T) {
 	cases := []struct {
 		name          string
