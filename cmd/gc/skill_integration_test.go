@@ -868,6 +868,51 @@ func TestBuildAssignedSkillsPromptFragmentOpencodeCollisions(t *testing.T) {
 	}
 }
 
+// TestBuildAssignedSkillsPromptFragmentOtherProvidersUnchanged pins that
+// only opencode gets the declared-name appendix: for every other provider
+// with a skill sink, mixed shared and agent-local catalogs render exactly
+// the generic fragment, byte for byte, including agent-local shadowing,
+// SKILL.md name annotations, descriptions, sections and trailer.
+func TestBuildAssignedSkillsPromptFragmentOtherProvidersUnchanged(t *testing.T) {
+	t.Parallel()
+	city := &materialize.CityCatalog{
+		Entries: []materialize.SkillEntry{
+			{Name: "core.task-helper", Source: "/p/task-helper", Origin: "core", Description: "Help with tasks", FrontmatterName: "task-helper"},
+			{Name: "extra.task-helper", Source: "/e/task-helper", Origin: "extra", FrontmatterName: "task-helper"},
+			{Name: "plan", Source: "/c/plan", Origin: "city", Description: "Shared plan", FrontmatterName: "plan"},
+			{Name: "core.legacy", Source: "/p/legacy", Origin: "core", Description: "No declared name"},
+		},
+	}
+	agentCat := materialize.AgentCatalog{
+		Entries: []materialize.SkillEntry{
+			{Name: "plan", Source: "/a/plan", Origin: "agent", Description: "My plan", FrontmatterName: "plan"},
+			{Name: "local-dir", Source: "/a/local-dir", Origin: "agent", FrontmatterName: "local-name"},
+		},
+	}
+	const want = "## Skills available to this session\n\n" +
+		"You are `worker`. The following skills are materialized in your provider's skill directory and load automatically — you don't need to invoke anything extra.\n\n" +
+		"### Assigned to you\n\n" +
+		"- `plan` — My plan\n" +
+		"- `local-dir` (SKILL.md name: `local-name`)\n" +
+		"\n" +
+		"### Shared in this scope\n\n" +
+		"- `core.task-helper` (SKILL.md name: `task-helper`) — Help with tasks *(core)*\n" +
+		"- `extra.task-helper` (SKILL.md name: `task-helper`) *(extra)*\n" +
+		"- `core.legacy` — No declared name *(core)*\n" +
+		"\n" +
+		"These are discovery-time hints, not execution gates — the vendor loads every skill from the sink directory regardless of what this appendix lists.\n"
+	providers := append([]string{""}, materialize.SupportedVendors()...)
+	for _, provider := range providers {
+		if provider == "opencode" {
+			continue
+		}
+		got := buildAssignedSkillsPromptFragment(&config.Agent{Name: "worker", Scope: "city"}, city, agentCat, provider)
+		if got != want {
+			t.Errorf("provider %q fragment:\n%s\nwant:\n%s", provider, got, want)
+		}
+	}
+}
+
 func TestAppendMaterializeSkillsPreStart(t *testing.T) {
 	t.Parallel()
 	existing := []string{"mkdir -p .cache", "./setup.sh"}
