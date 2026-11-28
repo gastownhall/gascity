@@ -37,6 +37,7 @@ go_test(
     srcs = [
         "beads_script_test.go",
         "controller_script_test.go",
+        "controller_state_test.go",
         "exec_provider_test.go",
         "name_test.go",
         "pod_prompt_test.go",
@@ -63,6 +64,7 @@ go_test(
         "//internal/runtime/runtimetest",
         "//internal/shellquote",
         "//internal/testenv",
+        "@in_gopkg_yaml_v3//:yaml_v3",
         "@io_k8s_api//core/v1:core",
         "@io_k8s_apimachinery//pkg/api/errors",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
