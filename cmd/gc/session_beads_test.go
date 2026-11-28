@@ -5693,7 +5693,7 @@ func TestCloseBeadClearsSessionAffinityOnRelease(t *testing.T) {
 		Assignee: "worker-gm-dead",
 		Metadata: map[string]string{
 			"gc.routed_to":          "worker",
-			"gc.continuation_group": "main",
+			"gc.continuation_group": "drain:gc-ctl",
 			"gc.session_affinity":   "require",
 		},
 	})
@@ -9559,8 +9559,9 @@ func TestUnclaimWorkAssignedToRetiredSessionBeadClearsSessionAffinity(t *testing
 		t.Fatalf("create session bead: %v", err)
 	}
 
-	// In-progress work pinned to the retired session via continuation-group
-	// affinity, with no existing route so the fallback run_target applies. The
+	// In-progress work bound to the retired session by a shared-drain
+	// continuation group (router bookkeeping, not a formula's pin), with no
+	// existing route so the fallback run_target applies. The
 	// detach must clear both affinity keys (or the next claim re-vacuums the
 	// reopened bead onto the dead session's group) while still seeding the
 	// fallback route: the affinity clears and the route merge must not clobber
@@ -9570,7 +9571,7 @@ func TestUnclaimWorkAssignedToRetiredSessionBeadClearsSessionAffinity(t *testing
 		Status:   "in_progress",
 		Assignee: sessionBead.ID,
 		Metadata: map[string]string{
-			"gc.continuation_group": "main",
+			"gc.continuation_group": "drain:gc-ctl",
 			"gc.session_affinity":   "require",
 		},
 	})
