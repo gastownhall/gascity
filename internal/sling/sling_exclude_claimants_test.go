@@ -2,8 +2,11 @@ package sling
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -214,5 +217,51 @@ func TestGraphV2SlingUnionsConvoyAndMemberExclusions(t *testing.T) {
 	}
 	if got, want := root.Metadata[beadmeta.ExcludeClaimantsMetadataKey], "alice,bob,carol,dave"; got != want {
 		t.Fatalf("root %s = %q, want %q", beadmeta.ExcludeClaimantsMetadataKey, got, want)
+	}
+}
+
+// metadataParseStore is a store whose read of one bead fails the way a store
+// read edge rejects a non-string gc.exclude_claimants.
+type metadataParseStore struct {
+	*beads.MemStore
+	malformed string
+}
+
+func (s *metadataParseStore) Get(id string) (beads.Bead, error) {
+	if id == s.malformed {
+		return beads.Bead{}, fmt.Errorf("parsing metadata for bead %q: %w", id, beads.ErrMetadataParse)
+	}
+	return s.MemStore.Get(id)
+}
+
+// A tracked member whose exclusion cannot be read fails the sling, naming the
+// member, before any workflow bead exists: an unreadable exclusion must not
+// silently drop out of the root's union.
+func TestGraphV2SlingRejectsMalformedMemberExclusion(t *testing.T) {
+	cfg := graphV2SlingTestConfig(t, writeExclusionGraphV2Formula(t))
+	mem := beads.NewMemStore()
+	store := &metadataParseStore{MemStore: mem}
+	deps := withStore(testDeps(cfg, runtime.NewFake(), newFakeRunner().run), store)
+	deps.CityPath = t.TempDir()
+	convoyID, memberIDs := newExclusionConvoy(t, mem, "alice", "bob", "carol")
+	store.malformed = memberIDs[1]
+	before, err := mem.List(beads.ListQuery{AllowScan: true, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("list beads: %v", err)
+	}
+
+	_, err = DoSling(SlingOpts{Target: slingWorker(), BeadOrFormula: convoyID, OnFormula: "excl-work"}, deps, deps.Store)
+	if err == nil {
+		t.Fatalf("DoSling succeeded with member %s's exclusion unreadable", store.malformed)
+	}
+	if !errors.Is(err, beads.ErrMetadataParse) || !strings.Contains(err.Error(), store.malformed) {
+		t.Fatalf("DoSling error = %v, want it to name member %s and wrap ErrMetadataParse", err, store.malformed)
+	}
+	after, err := mem.List(beads.ListQuery{AllowScan: true, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("list beads: %v", err)
+	}
+	for _, b := range after[len(before):] {
+		t.Errorf("failed sling left bead %s (kind %q, title %q)", b.ID, b.Metadata[beadmeta.KindMetadataKey], b.Title)
 	}
 }
