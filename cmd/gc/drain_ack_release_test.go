@@ -610,3 +610,55 @@ func TestKilledSeatReadsWorkStarted(t *testing.T) {
 		}
 	}
 }
+
+// gatedStartedSeat seeds a seat holding one in_progress claim it started
+// (named in its work_started cell) and returns the claim. gate, when not nil,
+// is called with the claim to tie it to its blockers.
+func gatedStartedSeat(t *testing.T, work beads.Store, gate func(claim beads.Bead)) (beads.Bead, beads.Bead) {
+	t.Helper()
+	claim := mustCreateDrainAckBead(t, work, beads.Bead{Title: "started", Type: "task", Metadata: routedToWorker()}, "in_progress", "worker-1")
+	if gate != nil {
+		gate(claim)
+	}
+	seat := drainAckSessionBead()
+	seat.Metadata[session.WorkStartedKey] = session.EncodeWorkStarted(session.WorkStarted{}.With(session.WorkStartedEntry{Store: "city", Bead: claim.ID, Via: session.WorkStartedViaClaim}))
+	return claim, seat
+}
+
+// addGate creates a gate bead in status and ties claim to it with an edge of
+// kind, claim depending on the gate.
+func addGate(t *testing.T, work beads.Store, claim beads.Bead, status, kind string) beads.Bead {
+	t.Helper()
+	gate := mustCreateDrainAckBead(t, work, beads.Bead{Title: "human gate", Type: "gate"}, "", "")
+	if status != "" && status != "open" {
+		if status == "closed" {
+			if err := work.Close(gate.ID); err != nil {
+				t.Fatalf("closing gate %s: %v", gate.ID, err)
+			}
+		} else if err := work.Update(gate.ID, beads.UpdateOpts{Status: &status}); err != nil {
+			t.Fatalf("setting gate %s to %s: %v", gate.ID, status, err)
+		}
+	}
+	if err := work.DepAdd(claim.ID, gate.ID, kind); err != nil {
+		t.Fatalf("tying %s to gate %s (%s): %v", claim.ID, gate.ID, kind, err)
+	}
+	return gate
+}
+
+// TestDrainAckParksAGateBlockedStartedClaim (ga-k9lrit AC-1): a seat holding
+// a started claim that a plain blocks edge ties to an open gate has parked it
+// on a person, so its own drain-ack is not refused: the ack proceeds and the
+// claim stays in_progress on the seat, for the gate's close to wake it.
+func TestDrainAckParksAGateBlockedStartedClaim(t *testing.T) {
+	work := splittest.NewWorkStore(t, "gc")
+	claim, seat := gatedStartedSeat(t, work, func(claim beads.Bead) { addGate(t, work, claim, "open", "blocks") })
+
+	var stderr bytes.Buffer
+	held := releaseDrainAckClaims(testWorkLegs("", servingCity("worker"), work, nil), seat, true, drainAckReleaseBudget, &stderr)
+	if len(held) != 0 {
+		t.Fatalf("self drain-ack refused, held=%v; want the gate-parked claim to let the ack proceed; stderr=%s", held, stderr.String())
+	}
+	if status, assignee := drainAckBeadStatus(t, work, claim.ID); status != "in_progress" || assignee != "worker-1" {
+		t.Fatalf("parked claim is %s/%q after the ack; want it kept in_progress on worker-1; stderr=%s", status, assignee, stderr.String())
+	}
+}
