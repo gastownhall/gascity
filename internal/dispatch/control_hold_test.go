@@ -1,13 +1,19 @@
 package dispatch
 
 import (
+	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/formula"
+	"github.com/gastownhall/gascity/internal/molecule"
 )
 
 // heldRetryFixture is a workflow root, a retry control opted into
@@ -209,7 +215,7 @@ func TestRetryControlHardFailWithoutHoldUnchanged(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			store := beads.NewMemStore()
-			fx := newHeldRetryFixture(t, store, "2", hardFailMeta("approval_stale"))
+			fx := newHeldRetryFixture(t, store, "2", hardFailMeta("auth_error"))
 			if err := store.SetMetadataBatch(fx.control.ID, tc.meta); err != nil {
 				t.Fatalf("setting control metadata: %v", err)
 			}
@@ -226,12 +232,218 @@ func TestRetryControlHardFailWithoutHoldUnchanged(t *testing.T) {
 				after.Metadata["gc.outcome"] != "fail" ||
 				after.Metadata["gc.final_disposition"] != "hard_fail" ||
 				after.Metadata["gc.failed_attempt"] != "1" ||
-				after.Metadata["gc.failure_reason"] != "approval_stale" {
+				after.Metadata["gc.failure_reason"] != "auth_error" {
 				t.Fatalf("control = %s %v, want closed hard_fail", after.Status, after.Metadata)
 			}
 			if got := after.Metadata["gc.held_attempt"]; got != "" {
 				t.Fatalf("gc.held_attempt = %q, want unset", got)
 			}
 		})
+	}
+}
+
+// heldRunFormula is a graph.v2 run whose first step holds a hard-failed
+// attempt for an operator and whose second step depends on it.
+const heldRunFormula = `
+formula = "held-run"
+version = 2
+contract = "graph.v2"
+
+[[steps]]
+id = "approve"
+title = "Approve"
+
+[steps.retry]
+max_attempts = 1
+on_hard_fail = "hold"
+
+[[steps]]
+id = "next"
+title = "Next"
+needs = ["approve"]
+`
+
+// heldRun is a cooked heldRunFormula and the options the dispatcher serves it
+// with.
+type heldRun struct {
+	store  *beads.MemStore
+	rootID string
+	opts   ProcessOptions
+}
+
+func cookHeldRun(t *testing.T) heldRun {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "held-run.toml"), []byte(heldRunFormula), 0o644); err != nil {
+		t.Fatalf("writing formula: %v", err)
+	}
+	store := beads.NewMemStore()
+	cooked, err := molecule.Cook(context.Background(), beadstest.GraphMolecule(store), "held-run", []string{dir}, molecule.Options{})
+	if err != nil {
+		t.Fatalf("Cook: %v", err)
+	}
+	// Production decorates every graph bead with its root's store ref, which
+	// arms ProcessControl's root gate; the cooked fixture has none.
+	members, err := molecule.ListSubtree(beadstest.GraphMolecule(store), cooked.RootID)
+	if err != nil {
+		t.Fatalf("listing cooked members: %v", err)
+	}
+	for _, member := range members {
+		if member.ID == cooked.RootID {
+			continue
+		}
+		if err := store.SetMetadata(member.ID, beadmeta.RootStoreRefMetadataKey, "city:test-city"); err != nil {
+			t.Fatalf("stamping root store ref: %v", err)
+		}
+	}
+	cityPath := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(`
+[workspace]
+name = "test-city"
+
+[daemon]
+formula_v2 = true
+
+[[agent]]
+name = "control-dispatcher"
+max_active_sessions = 1
+`), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	return heldRun{store: store, rootID: cooked.RootID, opts: ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath}}
+}
+
+// heldRunWorker closes a ready work bead: attempt 1 of approve fails hard on
+// the stale approval, every other work bead passes.
+func heldRunWorker(t *testing.T, store beads.Store, bead beads.Bead) {
+	t.Helper()
+	metadata := map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass}
+	if bead.Metadata[beadmeta.StepIDMetadataKey] == "approve" && beadmeta.RetryAttemptValue(bead.Metadata) == "1" {
+		metadata = hardFailMeta("plan_sha_mismatch")
+	}
+	if err := updateMetadataAndClose(beadstest.Graph(store), bead.ID, metadata); err != nil {
+		t.Fatalf("worker close %s: %v", bead.ID, err)
+	}
+}
+
+// serveHeldRun drives the run the way the dispatcher and its workers do until
+// nothing more progresses: it processes every ready control (a pending
+// refusal is not progress) and closes every ready work bead with
+// heldRunWorker. It returns the pending refusals of the last round.
+func serveHeldRun(t *testing.T, run heldRun) map[string]error {
+	t.Helper()
+	const maxRounds = 40
+	for round := 0; round < maxRounds; round++ {
+		members, err := molecule.ListSubtree(beadstest.GraphMolecule(run.store), run.rootID)
+		if err != nil {
+			t.Fatalf("listing members: %v", err)
+		}
+		slices.SortFunc(members, func(a, b beads.Bead) int { return strings.Compare(a.ID, b.ID) })
+		pending := map[string]error{}
+		progressed := false
+		for _, member := range members {
+			current := mustGetBead(t, run.store, member.ID)
+			if current.Status != "open" || current.ID == run.rootID {
+				continue
+			}
+			kind := current.Metadata[beadmeta.KindMetadataKey]
+			if kind == beadmeta.KindSpec || kind == beadmeta.KindScope {
+				continue
+			}
+			if !allBlockersClosed(t, run.store, current.ID) {
+				continue
+			}
+			if beadmeta.IsControlKind(kind) {
+				_, err := ProcessControl(beadstest.Graph(run.store), current, run.opts)
+				if errors.Is(err, ErrControlPending) {
+					pending[current.ID] = err
+					continue
+				}
+				if err != nil {
+					t.Fatalf("ProcessControl(%s kind=%s): %v", current.ID, kind, err)
+				}
+				progressed = true
+				continue
+			}
+			heldRunWorker(t, run.store, current)
+			progressed = true
+		}
+		if !progressed {
+			return pending
+		}
+	}
+	t.Fatalf("run %s never quiesced:\n%s", run.rootID, memberReport(t, run.store, run.rootID))
+	return nil
+}
+
+// heldRunBead returns the run member whose gc.step_ref ends with suffix.
+func heldRunBead(t *testing.T, run heldRun, suffix string) beads.Bead {
+	t.Helper()
+	members, err := molecule.ListSubtree(beadstest.GraphMolecule(run.store), run.rootID)
+	if err != nil {
+		t.Fatalf("listing members: %v", err)
+	}
+	for _, member := range members {
+		if strings.HasSuffix(member.Metadata[beadmeta.StepRefMetadataKey], suffix) {
+			return member
+		}
+	}
+	t.Fatalf("no member with step ref suffix %q:\n%s", suffix, memberReport(t, run.store, run.rootID))
+	return beads.Bead{}
+}
+
+// heldRunFinalizer returns the run's workflow-finalize control.
+func heldRunFinalizer(t *testing.T, run heldRun) beads.Bead {
+	t.Helper()
+	members, err := molecule.ListSubtree(beadstest.GraphMolecule(run.store), run.rootID)
+	if err != nil {
+		t.Fatalf("listing members: %v", err)
+	}
+	for _, member := range members {
+		if member.Metadata[beadmeta.KindMetadataKey] == beadmeta.KindWorkflowFinalize {
+			return member
+		}
+	}
+	t.Fatalf("no workflow-finalize member:\n%s", memberReport(t, run.store, run.rootID))
+	return beads.Bead{}
+}
+
+func TestHeldRetryControlKeepsRunLive(t *testing.T) {
+	t.Parallel()
+	run := cookHeldRun(t)
+
+	// Several sweeps: the first holds the control, the rest must not move it.
+	var pending map[string]error
+	for sweep := 0; sweep < 3; sweep++ {
+		pending = serveHeldRun(t, run)
+	}
+
+	control := heldRunBead(t, run, ".approve")
+	requireHeldRefusal(t, pending[control.ID], control.ID, "plan_sha_mismatch")
+	if got := mustGetBead(t, run.store, control.ID).Status; got != "open" {
+		t.Fatalf("held control status = %q, want open", got)
+	}
+	if root := mustGetBead(t, run.store, run.rootID); root.Status != "open" {
+		t.Fatalf("root = %s outcome=%q, want open:\n%s", root.Status, root.Metadata["gc.outcome"], memberReport(t, run.store, run.rootID))
+	}
+	next := heldRunBead(t, run, ".next")
+	if next.Status != "open" || allBlockersClosed(t, run.store, next.ID) {
+		t.Fatalf("next = %s, ready=%t; want open and blocked by the held step", next.Status, allBlockersClosed(t, run.store, next.ID))
+	}
+	finalizer := heldRunFinalizer(t, run)
+	if finalizer.Status != "open" {
+		t.Fatalf("workflow-finalize status = %q, want open", finalizer.Status)
+	}
+	if _, err := ProcessControl(beadstest.Graph(run.store), finalizer, run.opts); !errors.Is(err, ErrControlPending) {
+		t.Fatalf("workflow-finalize err = %v, want ErrControlPending", err)
+	}
+	members, err := molecule.ListSubtree(beadstest.GraphMolecule(run.store), run.rootID)
+	if err != nil {
+		t.Fatalf("listing members: %v", err)
+	}
+	for _, member := range members {
+		if member.Metadata[beadmeta.OutcomeMetadataKey] == beadmeta.OutcomeSkipped {
+			t.Fatalf("member %s closed skipped while the run is held:\n%s", member.ID, memberReport(t, run.store, run.rootID))
+		}
 	}
 }
