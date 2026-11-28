@@ -121,6 +121,8 @@ var (
 //     closed or archived: a claim they kept would stay assigned to a seat
 //     that is gone, and only the dead-assignee sweep would probe it again,
 //     on a pool route alone;
+//   - every path keeps an assigned claim its formula pinned to the seat
+//     (seatBound) after the checks above, and writes nothing to it;
 //   - every release clears the gc.detached of the claim it gives back, in
 //     the same write (releaseServed), so no reopened claim carries a probe.
 var releasePolicies = map[releaseWhy]releasePolicy{
@@ -141,6 +143,7 @@ const (
 	keptUnservedRoute = "unserved-route"
 	keptMoved         = "moved"
 	keptDetachedHeld  = "detached-held" // its gc.detached probe did not attest the runtime dead
+	keptSeatBound     = "seat-bound"    // its formula pinned it to the seat (beadmeta.IsContinuationPinned)
 	failedBudget      = "budget"
 )
 
@@ -400,7 +403,10 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 // its probe attests the runtime dead. Every release clears the claim's
 // gc.detached in its one write: a probe left on the reopened bead would ride
 // into the claim's next assignment, where once its socket is gone it holds
-// the work for good.
+// the work for good. An assigned claim its formula pinned to the seat
+// (beadmeta.IsContinuationPinned) is kept seat-bound on every path: released,
+// it would lose its group and affinity and move without its siblings or its
+// seat's context, so only an explicit reassignment moves it.
 func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback string) (string, error) {
 	if p.pool && !liveWorkAssignmentStillReleasable(c.store, c.bead.ID, c.bead.Status, strings.TrimSpace(c.bead.Assignee)) {
 		return keptMoved, nil
@@ -409,6 +415,9 @@ func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback s
 		if allowed, _ := detachedProbeAllowsOrphanRelease(c.bead); !allowed {
 			return keptDetachedHeld, nil
 		}
+	}
+	if seatBound(c.bead) {
+		return keptSeatBound, nil
 	}
 	clearDetached := strings.TrimSpace(c.bead.Metadata[detachedProbeMetadataKey]) != ""
 	if p.pool {
@@ -421,6 +430,11 @@ func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback s
 		return "", wa.ReleaseDetachedWorkBead(c.bead, fallback)
 	}
 	return "", wa.ReleaseWorkBead(c.bead, fallback)
+}
+
+// seatBound reports an assigned claim its formula pinned to its seat.
+func seatBound(b beads.Bead) bool {
+	return strings.TrimSpace(b.Assignee) != "" && beadmeta.IsContinuationPinned(b.Metadata)
 }
 
 // releaseRoute is the lane a released claim is demanded and claimed through,
