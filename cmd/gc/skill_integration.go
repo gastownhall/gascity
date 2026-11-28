@@ -320,10 +320,18 @@ func effectiveInjectAssignedSkills(agent *config.Agent) bool {
 // entry so agents see both the name and a one-line purpose. Origin
 // tags identify where a shared skill came from: the city pack, an
 // imported pack binding, or a legacy compatibility bootstrap pack.
+//
+// providerFamily is the agent's resolved built-in provider family: the
+// appendix is rendered per agent and varies by provider. opencode 1.x
+// registers skills by their SKILL.md frontmatter name, so its bullets
+// lead with that declared name and its guidance explains declared-name
+// versus directory-ID invocation (#8501); every other provider keeps
+// the catalog-name bullets byte for byte.
 func buildAssignedSkillsPromptFragment(
 	agent *config.Agent,
 	city *materialize.CityCatalog,
 	agentCat materialize.AgentCatalog,
+	providerFamily string,
 ) string {
 	if agent == nil {
 		return ""
@@ -331,8 +339,8 @@ func buildAssignedSkillsPromptFragment(
 	var shared []materialize.SkillEntry
 	if city != nil {
 		// Exclude entries that the agent-local catalog overrides —
-		// the agent's own entry wins precedence and will appear in
-		// the "assigned to you" section instead.
+		// the agent's own entry wins precedence and will appear in the
+		// "assigned to you" section instead.
 		byAgentName := make(map[string]struct{}, len(agentCat.Entries))
 		for _, e := range agentCat.Entries {
 			byAgentName[e.Name] = struct{}{}
@@ -348,25 +356,87 @@ func buildAssignedSkillsPromptFragment(
 		return ""
 	}
 
+	opencode := providerFamily == "opencode"
+
 	var b strings.Builder
 	b.WriteString("## Skills available to this session\n\n")
-	fmt.Fprintf(&b, "You are `%s`. The following skills are materialized in your provider's skill directory and load automatically — you don't need to invoke anything extra.\n\n", //nolint:errcheck // fmt.Fprintf into a strings.Builder never errors
-		agent.QualifiedName())
+	intro := "You are `%s`. The following skills are materialized in your provider's skill directory and load automatically — you don't need to invoke anything extra.\n\n"
+	if opencode {
+		intro = "You are `%s`. The following skills are materialized in your provider's skill directory. Each bullet leads with the name declared in the skill's SKILL.md — the name your skill tool registers it under — and labels the skill's directory ID and file when they differ.\n\n"
+	}
+	fmt.Fprintf(&b, intro, agent.QualifiedName()) //nolint:errcheck // fmt.Fprintf into a strings.Builder never errors
 
 	if len(agentCat.Entries) > 0 {
 		b.WriteString("### Assigned to you\n\n")
-		writeSkillBullets(&b, agentCat.Entries, "")
+		if opencode {
+			writeOpencodeSkillBullets(&b, agentCat.Entries, "")
+		} else {
+			writeSkillBullets(&b, agentCat.Entries, "")
+		}
 		b.WriteString("\n")
 	}
 
 	if len(shared) > 0 {
 		b.WriteString("### Shared in this scope\n\n")
-		writeSkillBullets(&b, shared, "origin")
+		if opencode {
+			writeOpencodeSkillBullets(&b, shared, "origin")
+		} else {
+			writeSkillBullets(&b, shared, "origin")
+		}
 		b.WriteString("\n")
 	}
 
-	b.WriteString("These are discovery-time hints, not execution gates — the vendor loads every skill from the sink directory regardless of what this appendix lists.\n")
+	trailer := "These are discovery-time hints, not execution gates — the vendor loads every skill from the sink directory regardless of what this appendix lists.\n"
+	if opencode {
+		trailer = "These are discovery-time hints, not execution gates. Invoke a skill by its declared name when your tool registers skills that way; when the tool lists directory IDs instead, use the labeled directory ID. When a declared name is missing or ambiguous, read the listed SKILL.md rather than retrying an unregistered name.\n"
+	}
+	b.WriteString(trailer)
 	return b.String()
+}
+
+// writeOpencodeSkillBullets renders the opencode variant of the skill
+// bullet list (#8501). opencode 1.x registers each skill under its
+// SKILL.md frontmatter name, so that declared name is the primary
+// token; the binding-qualified catalog name — the sink directory the
+// materializer writes — appears as a labeled directory ID for tools
+// that key skills by directory, alongside the materialized file. A
+// skill with no usable declared name is identified by its file only,
+// never by a directory token a frontmatter-keyed tool cannot load.
+// Descriptions and origin tags keep their placement from the shared
+// bullet shape.
+func writeOpencodeSkillBullets(b *strings.Builder, entries []materialize.SkillEntry, originTag string) {
+	sink, _ := materialize.VendorSink("opencode")
+	for _, e := range entries {
+		declared := strings.TrimSpace(e.FrontmatterName)
+		switch declared {
+		case "":
+			b.WriteString("- `")
+			b.WriteString(sink + "/" + e.Name + "/SKILL.md")
+			b.WriteString("` (no declared invocation name in its SKILL.md)")
+		case e.Name:
+			b.WriteString("- `")
+			b.WriteString(declared)
+			b.WriteString("`")
+		default:
+			b.WriteString("- `")
+			b.WriteString(declared)
+			b.WriteString("` (directory ID `")
+			b.WriteString(e.Name)
+			b.WriteString("`; file `")
+			b.WriteString(sink + "/" + e.Name + "/SKILL.md")
+			b.WriteString("`)")
+		}
+		if strings.TrimSpace(e.Description) != "" {
+			b.WriteString(" — ")
+			b.WriteString(strings.TrimSpace(e.Description))
+		}
+		if originTag != "" && strings.TrimSpace(e.Origin) != "" {
+			b.WriteString(" *(")
+			b.WriteString(e.Origin)
+			b.WriteString(")*")
+		}
+		b.WriteString("\n")
+	}
 }
 
 // writeSkillBullets renders a bullet list of skill entries. When

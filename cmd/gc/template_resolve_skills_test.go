@@ -690,6 +690,80 @@ func TestResolveTemplateAppendsAssignedSkillsPrompt(t *testing.T) {
 			t.Errorf("subprocess@scope-root should get the appendix:\n%s", tp.Prompt)
 		}
 	})
+
+	// #8501: an opencode 1.x session registers each skill under its
+	// SKILL.md frontmatter name, so the appendix's primary token must be
+	// the declared name — not the binding-prefixed catalog name the sink
+	// directory uses — with the directory ID and file labeled for tools
+	// that key skills by directory instead, and guidance that never
+	// claims automatic body loading.
+	t.Run("opencode lists the declared name", func(t *testing.T) {
+		cityPath := t.TempDir()
+		writeTemplateResolveCityConfig(t, cityPath, "file")
+		if err := os.WriteFile(filepath.Join(cityPath, "pack.toml"),
+			[]byte("[pack]\nname = \"s\"\nversion = \"0.1.0\"\nschema = 2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		packDir := t.TempDir()
+		skillsDir := filepath.Join(packDir, "skills")
+		skillDir := filepath.Join(skillsDir, "task-helper")
+		if err := os.MkdirAll(skillDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"),
+			[]byte("---\nname: task-helper\ndescription: Helps with tasks\n---\nbody\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sharedCat, err := materialize.LoadCityCatalog("", config.DiscoveredSkillCatalog{
+			SourceDir:   skillsDir,
+			PackDir:     packDir,
+			PackName:    "core",
+			BindingName: "core",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sharedCat.Entries) != 1 || sharedCat.Entries[0].Name != "core.task-helper" {
+			t.Fatalf("catalog entries = %+v, want one entry named core.task-helper", sharedCat.Entries)
+		}
+		params := &agentBuildParams{
+			cityName:  "city",
+			cityPath:  cityPath,
+			workspace: &config.Workspace{Provider: "opencode"},
+			providers: map[string]config.ProviderSpec{
+				"opencode": {Command: "echo", PromptMode: "none"},
+			},
+			lookPath:        func(string) (string, error) { return "/bin/echo", nil },
+			fs:              fsys.OSFS{},
+			rigs:            []config.Rig{},
+			beaconTime:      time.Unix(0, 0),
+			beadNames:       make(map[string]string),
+			stderr:          io.Discard,
+			skillCatalog:    &sharedCat,
+			sessionProvider: "tmux",
+		}
+		a := &config.Agent{Name: "worker", Scope: "city", Provider: "opencode"}
+		tp, err := resolveTemplate(params, a, a.QualifiedName(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, needle := range []string{
+			"- `task-helper` (directory ID `core.task-helper`; file `.opencode/skills/core.task-helper/SKILL.md`) — Helps with tasks *(core)*",
+			"name declared in the skill's SKILL.md",
+			"when the tool lists directory IDs instead, use the labeled directory ID",
+			"read the listed SKILL.md rather than retrying an unregistered name",
+		} {
+			if !strings.Contains(tp.Prompt, needle) {
+				t.Errorf("opencode prompt missing %q:\n%s", needle, tp.Prompt)
+			}
+		}
+		if strings.Contains(tp.Prompt, "load automatically") {
+			t.Errorf("opencode prompt must not claim automatic body loading:\n%s", tp.Prompt)
+		}
+		if strings.Contains(tp.Prompt, "(SKILL.md name: `task-helper`)") {
+			t.Errorf("opencode prompt keeps the non-opencode annotation shape:\n%s", tp.Prompt)
+		}
+	})
 }
 
 // TestResolveTemplatePoolInstanceMaterializeUsesTemplateName is the
