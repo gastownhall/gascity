@@ -1238,3 +1238,64 @@ func TestPreserveConversationOnRuntimeLoss(t *testing.T) {
 		})
 	}
 }
+
+// TestProjectLifecycleAliveSuspendedFollowsHeldBlocker pins the alive-runtime
+// hold guard to the same window projectBlockers reports as BlockerHeld: an
+// alive suspended row reconciles to suspended exactly while the hold is in
+// force, so the advisory heal can never disagree with the wake blocker.
+func TestProjectLifecycleAliveSuspendedFollowsHeldBlocker(t *testing.T) {
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name       string
+		heldUntil  string
+		wantHeld   bool
+		wantParsed time.Time
+	}{
+		{name: "no hold"},
+		{name: "unparseable hold", heldUntil: "not-a-time"},
+		{
+			name:       "lapsed hold",
+			heldUntil:  now.Add(-time.Minute).UTC().Format(time.RFC3339),
+			wantParsed: now.Add(-time.Minute),
+		},
+		{
+			name:       "hold exactly at now is not in force",
+			heldUntil:  now.UTC().Format(time.RFC3339),
+			wantParsed: now,
+		},
+		{
+			name:       "hold just after now",
+			heldUntil:  now.Add(time.Second).UTC().Format(time.RFC3339),
+			wantHeld:   true,
+			wantParsed: now.Add(time.Second),
+		},
+		{
+			name:       "far-future hold",
+			heldUntil:  now.Add(100 * 365 * 24 * time.Hour).UTC().Format(time.RFC3339),
+			wantHeld:   true,
+			wantParsed: now.Add(100 * 365 * 24 * time.Hour),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			view := ProjectLifecycle(LifecycleInput{
+				Status:      "open",
+				StoredState: string(StateSuspended),
+				HeldUntil:   tt.heldUntil,
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			})
+			if got := view.HasBlocker(BlockerHeld); got != tt.wantHeld {
+				t.Fatalf("HasBlocker(%q) = %v, want %v", BlockerHeld, got, tt.wantHeld)
+			}
+			if (view.ReconciledState == StateSuspended) != tt.wantHeld {
+				t.Fatalf("ReconciledState = %q, want suspended iff held = %v", view.ReconciledState, tt.wantHeld)
+			}
+			if !view.HeldUntil.Equal(tt.wantParsed) {
+				t.Fatalf("HeldUntil = %v, want %v", view.HeldUntil, tt.wantParsed)
+			}
+		})
+	}
+}
