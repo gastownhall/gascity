@@ -2013,7 +2013,7 @@ func TestStartSkipsStagingWhenPrebaked(t *testing.T) {
 				t.Error("prebaked Start should not touch .gc-workspace-ready")
 			}
 			// Should not see gc init
-			if len(c.cmd) >= 2 && c.cmd[0] == "gc" && c.cmd[1] == "init" {
+			if isPodCityInit(c.cmd) {
 				t.Error("prebaked Start should not run gc init")
 			}
 		}
