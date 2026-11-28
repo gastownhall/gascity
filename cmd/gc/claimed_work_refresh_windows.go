@@ -24,6 +24,9 @@ var errClaimedWorkRefreshTimeout = errors.New("claimed-work refresh timed out")
 
 var claimedWorkRefreshFlights sync.Map
 
+// claimedWorkRefreshObservations records each (session, trigger, claims)
+// observation once for the life of the process, including one whose read
+// failed or timed out, and never evicts it.
 var claimedWorkRefreshObservations = struct {
 	sync.Mutex
 	seen map[string]struct{}

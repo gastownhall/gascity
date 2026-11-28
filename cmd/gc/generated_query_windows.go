@@ -8,7 +8,6 @@ import (
 	"io"
 	"os/exec"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
@@ -86,9 +85,7 @@ func (s *generatedProcessSet) run(ctx context.Context, p genshell.Process) error
 	cmd.Stdout = p.Stdout
 	cmd.Stderr = p.Stderr
 	cmd.WaitDelay = generatedProcessWaitDelay
-	var canceled atomic.Bool
 	cmd.Cancel = func() error {
-		canceled.Store(true)
 		return processgroup.KillCommandGroup(cmd, 0, processgroup.Options{})
 	}
 	if _, err := processgroup.StartCommand(cmd, processgroup.SurviveRelease); err != nil {
@@ -97,11 +94,7 @@ func (s *generatedProcessSet) run(ctx context.Context, p genshell.Process) error
 	s.mu.Lock()
 	s.cmds = append(s.cmds, cmd)
 	s.mu.Unlock()
-	err = cmd.Wait()
-	if canceled.Load() {
-		return err
-	}
-	return err
+	return cmd.Wait()
 }
 
 func (s *generatedProcessSet) finish(canceled bool) {

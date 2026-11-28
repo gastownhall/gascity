@@ -26,7 +26,7 @@ merge_validation: clean pinned merge tested; the merge authority verifies the cu
 - This is not a clean Windows build: cmd/gc has six remaining errors, its test variant twenty, and four dependency packages still fail. They include unrelated Getpgrp, unix.Stat/Flock and missing Windows process/test support. The type-check is evidence for the missing-definition criteria only.
 - TestNotWindowsSeamsHaveWindowsHalves passed in both unit and integration-package output. The three Windows-only test files add helpers, not top-level tests. All nine changed Go files independently passed gofmt -l; BUILD regeneration produced no drift.
 - The reviewed green commit retains `Co-authored-by: trowsey <3449066+trowsey@users.noreply.github.com>`. The public PR must thank/credit trowsey for code from #8559 and link #8559, #9215 and #9296. The original contributor PR/branch is not a deploy target and was not touched by this gate.
-- Provider-owned Windows provisioning parity (project identity, fresh-directory anchoring, shared-server pinning and other script changes) is a known latent gap tracked by ga-3sj6rd1a, explicitly not a blocker for this bounded port. LiveReader semantics remain on ga-7pzy2dam.
+- Provider-owned Windows provisioning parity (project identity, fresh-directory anchoring, shared-server pinning, proxied idle-timeout projection (Windows pins 0) and other script changes) is a known latent gap tracked by ga-3sj6rd1a, explicitly not a blocker for this bounded port. LiveReader semantics remain on ga-7pzy2dam.
 - Post-merge landing-SHA criterion on ga-bib4redc is deferred to a separate observation minted after PR creation; it is not met or waived at this gate. Window: 24 hours after merge.
 
 ## Test evidence

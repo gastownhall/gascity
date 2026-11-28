@@ -23,9 +23,11 @@ import (
 // gc-beads-bd provider: examples/bd/assets/scripts/gc-beads-bd.sh from its
 // GC_BEADS_PROVIDER_OWNED=1 dispatch down. Windows cannot exec that POSIX
 // script, so on Windows this runs in its place. The script stays the
-// contract: each function names the one it mirrors, a change to either
-// belongs in both, and TestNativeBdProviderMirrorsTheScript fails when the
-// script's side changes.
+// contract: each function names the one it mirrors, and a change to either
+// belongs in both. Parity with gc-beads-bd.sh is kept by hand and is known to
+// be incomplete: provider-owned provisioning parity, including the proxied
+// idle timeout, project identity, fresh-directory anchoring and shared-server
+// pinning, is tracked by ga-3sj6rd1a.
 
 // builtinProviderOwnedOp returns gc's native form of the bundled gc-beads-bd
 // provider when script is this city's entrypoint for it, and nil for any
@@ -130,6 +132,10 @@ func (p *nativeBdProvider) init(args []string) error {
 			}
 		}
 	case "proxied:local", "proxied:external":
+		// The script requires GC_BEADS_PROXIED_IDLE_TIMEOUT
+		// (require_proxied_idle_timeout) and passes it through as
+		// --proxied-server-idle-timeout. This native port still pins 0 until
+		// ga-3sj6rd1a is done.
 		bdArgs = []string{"init", "--init-if-missing", "--quiet", "--proxied-server", "--proxied-server-idle-timeout", "0"}
 		if target == "external" {
 			if socket := p.env.get("GC_BEADS_PROXY_EXTERNAL_SOCKET"); socket != "" {
