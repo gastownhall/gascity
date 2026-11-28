@@ -1,13 +1,22 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // bdDirtyTablesErrText is the refusal beads emits (verbatim, modulo the table
@@ -254,5 +263,119 @@ func TestRecoverBdInitFromDirtyTablesSurfacesUnrelatedRetryFailure(t *testing.T)
 	}
 	if runs != 1 {
 		t.Fatalf("re-init runs = %d, want 1", runs)
+	}
+}
+
+// installDirtyTableRefusalProvider installs an exec provider that counts one
+// init run per rig under countDir and fails each rig's first init with the
+// beads dirty-table refusal, succeeding on every later run.
+func installDirtyTableRefusalProvider(t *testing.T, cityPath, countDir string) {
+	t.Helper()
+	provider := filepath.Join(cityPath, "gc-beads-bd")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = init ]; then\n" +
+		"  c='" + countDir + "/'\"$(basename \"$2\")\"'.count'\n" +
+		"  n=$(cat \"$c\" 2>/dev/null || echo 0)\n" +
+		"  n=$((n+1))\n" +
+		"  echo \"$n\" > \"$c\"\n" +
+		"  if [ \"$n\" -eq 1 ]; then\n" +
+		"    echo \"" + bdDirtyTablesErrText + "\" >&2\n" +
+		"    exit 1\n" +
+		"  fi\n" +
+		"fi\n" +
+		"exit 0\n"
+	if err := os.WriteFile(provider, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_BEADS", "exec:"+provider)
+	t.Setenv("GC_DOLT", "")
+}
+
+// readProviderInitCount reads one rig's provider init-run count.
+func readProviderInitCount(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read provider init count %s: %v", path, err)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatalf("provider init count %s = %q: %v", path, data, err)
+	}
+	return n
+}
+
+// Both rig-creation paths — the CLI's doRigAdd and the API's
+// controllerState.CreateRig — must ride the dirty-table recovery: on a
+// direct-server city whose provider fails each new rig's first init with the
+// refusal and succeeds on the next run, every add succeeds after exactly two
+// provider init runs per rig, with gc committing nothing anywhere.
+func TestRigCreationPathsRecoverDirtyTablesWithoutCommitting(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		api  bool
+	}{
+		{name: "cli"},
+		{name: "api", api: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			writeSchema2RigCity(t, cityPath, "test-city", "[workspace]\n\n[beads]\nprovider = \"bd\"\n", "")
+			// Direct-server city marker: a fresh scope stays on the
+			// direct-server init branch that owns this recovery.
+			if err := os.MkdirAll(filepath.Join(cityPath, ".beads"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(cityPath, ".beads", "metadata.json"), []byte(`{"backend":"dolt","dolt_mode":"server"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			countDir := t.TempDir()
+			if err := os.MkdirAll(countDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			installDirtyTableRefusalProvider(t, cityPath, countDir)
+
+			origEnsure := initDirIfReadyEnsureBeadsProvider
+			origWait := initDirIfReadyWaitForManagedDolt
+			origFinalize := finalizeCanonicalBdScopeInitForProvider
+			t.Cleanup(func() {
+				initDirIfReadyEnsureBeadsProvider = origEnsure
+				initDirIfReadyWaitForManagedDolt = origWait
+				finalizeCanonicalBdScopeInitForProvider = origFinalize
+			})
+			initDirIfReadyEnsureBeadsProvider = func(string) error { return nil }
+			initDirIfReadyWaitForManagedDolt = func(string, time.Duration) error { return nil }
+			finalizeCanonicalBdScopeInitForProvider = func(string, string, string, string) error { return nil }
+
+			rigs := []string{"alpha", "beta", "gamma"}
+			if tc.api {
+				cfg, err := loadCityConfig(cityPath, io.Discard)
+				if err != nil {
+					t.Fatalf("load city config: %v", err)
+				}
+				cs := newControllerState(context.Background(), cfg, runtime.NewFake(), events.NewFake(), "test-city", cityPath)
+				for _, name := range rigs {
+					if err := cs.CreateRig(config.Rig{Name: name, Path: filepath.Join("rigs", name), Prefix: name}); err != nil {
+						t.Fatalf("CreateRig(%s) error = %v", name, err)
+					}
+				}
+			} else {
+				for _, name := range rigs {
+					rigPath := filepath.Join(t.TempDir(), name)
+					if err := os.MkdirAll(rigPath, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					var stdout, stderr bytes.Buffer
+					if code := doRigAdd(fsys.OSFS{}, cityPath, rigPath, nil, "", name, "", false, false, &stdout, &stderr); code != 0 {
+						t.Fatalf("doRigAdd(%s) = %d, stderr=%s", name, code, stderr.String())
+					}
+				}
+			}
+			for _, name := range rigs {
+				if got := readProviderInitCount(t, filepath.Join(countDir, name+".count")); got != 2 {
+					t.Fatalf("rig %s provider init runs = %d, want 2 (refusal + recovery re-run)", name, got)
+				}
+			}
+		})
 	}
 }
