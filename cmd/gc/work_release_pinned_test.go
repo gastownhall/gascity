@@ -328,6 +328,66 @@ func TestCloseWorthRunningKilledSeatExcludesPins(t *testing.T) {
 	}
 }
 
+// The detector holds a stamped continuation pin even on a route a lane
+// serves — the pin, not the route, keeps it — reporting it seat-bound with
+// no route, re-alerting on D6's cadence while it stays, and ending its
+// episode when the claim is taken over by hand (ga-ll6s8s AC-5).
+func TestDetectorHoldsASeatBoundClaimOnAServedRoute(t *testing.T) {
+	now := time.Date(2026, 10, 12, 12, 0, 0, 0, time.UTC)
+	store := fencedMemStore(t)
+	seat, err := store.Create(beads.Bead{Title: "seat", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: map[string]string{"session_name": "s-1", "template": "repo/worker"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(seat.ID); err != nil {
+		t.Fatal(err)
+	}
+	pin := createWork(t, store, "in_progress", seat.ID, map[string]string{
+		beadmeta.RoutedToMetadataKey:          "repo/other",
+		beadmeta.ContinuationGroupMetadataKey: "main",
+		beadmeta.SessionAffinityMetadataKey:   "require",
+		beadmeta.StrandedMetadataKey:          "true",
+		beadmeta.StrandedSessionMetadataKey:   seat.ID,
+		beadmeta.StrandedAssigneeMetadataKey:  seat.ID,
+	})
+	rec := events.NewFake()
+	alerts := &strandedClaimAlerts{rec: rec, scanned: now.Add(-strandedRealertEvery)}
+	legs := testWorkLegs("", &config.City{Agents: []config.Agent{persistentWorker(), otherLane()}}, store, nil)
+	detectStrandedClaims(legs, store, nil, alerts, now)
+	if cl := pinnedAlertReason(t, rec, pin.ID); cl.Reason != keptSeatBound || cl.Route != "" {
+		t.Fatalf("alert entry for the pin = %+v, want reason %q and no route", cl, keptSeatBound)
+	}
+	// Before the cadence comes round the scan is skipped: no repeat.
+	detectStrandedClaims(legs, store, nil, alerts, now.Add(strandedRealertEvery/2))
+	if evts, _ := rec.List(events.Filter{Type: events.SessionStrandedClaims}); len(evts) != 1 {
+		t.Fatalf("session.stranded_claims = %d before the cadence, want only the first", len(evts))
+	}
+	// On the cadence the episode repeats while the pin stays.
+	detectStrandedClaims(legs, store, nil, alerts, now.Add(strandedRealertEvery))
+	if evts, _ := rec.List(events.Filter{Type: events.SessionStrandedClaims}); len(evts) != 2 {
+		t.Fatalf("session.stranded_claims = %d, want the episode's repeat", len(evts))
+	}
+	// Taken over by hand, the stamp is stale: cleared, the episode ends
+	// without another alert, and the claim keeps its pin for its new owner.
+	if err := store.Update(pin.ID, beads.UpdateOpts{Assignee: strPtr("gc-live")}); err != nil {
+		t.Fatal(err)
+	}
+	detectStrandedClaims(legs, store, nil, alerts, now.Add(2*strandedRealertEvery))
+	if evts, _ := rec.List(events.Filter{Type: events.SessionStrandedClaims}); len(evts) != 2 {
+		t.Fatalf("session.stranded_claims = %d after the takeover, want no new alert", len(evts))
+	}
+	got, err := store.Get(pin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Metadata[beadmeta.StrandedMetadataKey] == "true" || got.Metadata[beadmeta.StrandedSessionMetadataKey] != "" {
+		t.Fatalf("stamp after the takeover = %v, want cleared", got.Metadata)
+	}
+	if got.Metadata[beadmeta.ContinuationGroupMetadataKey] != "main" || got.Metadata[beadmeta.SessionAffinityMetadataKey] != "require" {
+		t.Fatalf("pin after the takeover = %v, want the declared pin preserved", got.Metadata)
+	}
+}
+
 // The confirmed-orphan close lands over a continuation pin on a served
 // route: onlyStrandedWork counts it, the close's cascade keeps it seat-bound,
 // stamps it and alerts (ga-ll6s8s AC-4; the pin-carrying row of

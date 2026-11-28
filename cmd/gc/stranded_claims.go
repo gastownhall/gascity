@@ -11,12 +11,14 @@ import (
 )
 
 // detectStrandedClaims is the stranded-work detector (owner ruling O5,
-// revised). A close that keeps a claim no lane serves stamps it with the
+// revised). A close that keeps a claim no lane serves — or a declared
+// continuation pin, whatever its route serves — stamps it with the
 // closed seat (strand); on D6's cadence the detector lists the stamped claims
 // on every work leg (beadmeta.StrandedMetadataKey, one cached query per
 // leg), keeps those still assigned as they were kept, to a seat not open
-// again, held by no other open session and released by
-// no sweep (the dead-assignee sweep's rule, laneDirect), and raises
+// again, held by no other open session, released by
+// no sweep (the dead-assignee sweep's rule, laneDirect) and not a
+// continuation pin (a pin is held for its seat, not its route), and raises
 // session.stranded_claims for each seat; a seat it no longer finds (its
 // claims rerouted, released or closed: a release clears the stamp) ends its
 // episode. The stamp covers what a seat's identities cannot find: a claim
@@ -62,6 +64,12 @@ func detectStrandedClaims(legs WorkLegs, sessions beads.Store, open []session.In
 				clearStrandedStamp(store, b.ID, seat, live[seat])
 				continue
 			case heldElsewhere(assignee, seat):
+				continue
+			}
+			if beadmeta.IsContinuationPinned(b.Metadata) {
+				// A declared continuation pin is held whatever its route
+				// serves: the release kept it for its seat, not its route.
+				held[seat] = append(held[seat], strandedClaim{id: b.ID, reason: keptSeatBound})
 				continue
 			}
 			if route, served := releaseRoute(legs.cfg, b, "", laneDirect); !served {
