@@ -1548,6 +1548,49 @@ func parityFixtures() []parityFixture {
 			Explain: map[string]string{"provider:SetMeta s-gc-w": "drain-env-clears", "provider:RemoveMeta s-gc-w": "drain-env-clears"},
 		},
 		{
+			// The same work-scoped row holding in-progress work: the
+			// reclaim never takes it (SESS-074's undesired-drain work keep,
+			// issue #6794's working half).
+			Name: "a work-scoped row with in-progress work is kept open", Behaviors: []string{"SESSION-RECON-015", "SESS-074"},
+			Rows: []parityRow{sessionRow("gc-w",
+				"template", "worker", "state", "awake", "session_name", "s-gc-w",
+				"agent_name", "worker-adhoc-1", "alias", "worker-adhoc-1",
+				"session_origin", "ephemeral", "work_scoped", "true",
+				"instance_token", "tok-gc-w",
+				"last_woke_at", at(-time.Hour), "detached_at", at(-time.Hour),
+				"generation", "1")},
+			Work:     []parityRow{{ID: "gw-1", Title: "gw-1", Type: "task", Status: "in_progress", Assignee: "gc-w", Metadata: map[string]string{"gc.routed_to": "worker"}}},
+			City:     napping,
+			Runtimes: []simRuntime{{id: "gc-w", epoch: "1", token: "tok-gc-w"}}, Idle: []string{"gc-w"},
+			Explain: map[string]string{
+				"provider:SetMeta s-gc-w": "drain-env-clears", "provider:RemoveMeta s-gc-w": "drain-env-clears",
+				"row:gc-w:*alias":  "§12.2#51 a7-lag",
+				"row:gc-w:*policy": "sleep-policy-keys",
+			},
+		},
+		{
+			// The same row claimed by in-progress work inside its orphan
+			// drain's signal grace: the claim cancels the requested drain
+			// (DRAIN-046's assigned-work cancel, A19) and the row stays.
+			Name: "a work-scoped row claimed during its drain's grace cancels the drain", Behaviors: []string{"SESSION-RECON-015", "DRAIN-046"},
+			Rows: []parityRow{sessionRow("gc-w",
+				"template", "worker", "state", "awake", "session_name", "s-gc-w",
+				"agent_name", "worker-adhoc-1", "alias", "worker-adhoc-1",
+				"session_origin", "ephemeral", "work_scoped", "true",
+				"instance_token", "tok-gc-w",
+				"last_woke_at", at(-time.Hour), "detached_at", at(-time.Hour),
+				"drain_intent_reason", "orphaned", "drain_intent_at", at(-5*time.Second), "drain_intent_incarnation", "1",
+				"generation", "1")},
+			Work:     []parityRow{{ID: "gw-1", Title: "gw-1", Type: "task", Status: "in_progress", Assignee: "gc-w", Metadata: map[string]string{"gc.routed_to": "worker"}}},
+			City:     napping,
+			Runtimes: []simRuntime{{id: "gc-w", epoch: "1", token: "tok-gc-w"}}, Idle: []string{"gc-w"},
+			Explain: map[string]string{
+				"provider:SetMeta s-gc-w": "drain-env-clears", "provider:RemoveMeta s-gc-w": "drain-env-clears",
+				"row:gc-w:*alias":  "§12.2#51 a7-lag",
+				"row:gc-w:*policy": "sleep-policy-keys",
+			},
+		},
+		{
 			// An always named session idle past sleep_after_idle, its
 			// activity an hour old as the observation lane reads it (C6a2b):
 			// both begin its idle drain and write the latch, which is
@@ -2576,6 +2619,65 @@ func TestSessionDifferential_WorkScopedIdleRowReclaimed(t *testing.T) {
 			}
 			if out.actions["Stop s-gc-w"] == 0 {
 				t.Fatalf("%s never stopped the idle work-scoped row's runtime (actions: %v)", world.name, out.actions)
+			}
+		})
+	}
+}
+
+// TestSessionDifferential_WorkScopedWorkingRowKept guards issue #6794's
+// working half in both reconcilers: a work-scoped adhoc row holding
+// in-progress work is never reclaimed — no drain completes, its runtime is
+// never stopped, and the row stays open — even idle past its sleep window
+// and past the drain signal grace. The parity fixtures for the same shape
+// would stay green if a regression closed the row in both worlds; this
+// asserts the absolute outcome.
+func TestSessionDifferential_WorkScopedWorkingRowKept(t *testing.T) {
+	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
+	row := sessionRow("gc-w",
+		"template", "worker", "state", "awake", "session_name", "s-gc-w",
+		"agent_name", "worker-adhoc-1", "alias", "worker-adhoc-1",
+		"session_origin", "ephemeral", "work_scoped", "true",
+		"instance_token", "tok-gc-w",
+		"last_woke_at", at(-time.Hour), "detached_at", at(-time.Hour),
+		"generation", "1")
+	f := parityFixture{
+		Name:      "work-scoped row with in-progress work is kept",
+		Behaviors: []string{"SESSION-RECON-015", "SESS-074"},
+		Rows:      []parityRow{row},
+		Work:      []parityRow{{ID: "gw-1", Title: "gw-1", Type: "task", Status: "in_progress", Assignee: "gc-w", Metadata: map[string]string{"gc.routed_to": "worker"}}},
+		Runtimes:  []simRuntime{{id: "gc-w", epoch: "1", token: "tok-gc-w"}},
+		Idle:      []string{"gc-w"},
+		City: func() *config.City {
+			cfg := workerCity(3)
+			cfg.Agents[0].SleepAfterIdle = "5m"
+			return cfg
+		},
+	}
+	cityPath := t.TempDir()
+	rows := f.beads()
+	for _, world := range []struct {
+		name string
+		run  func(t *testing.T) parityOutcome
+	}{
+		{"legacy", func(t *testing.T) parityOutcome { return legacyParity(t, f, cityPath, rows) }},
+		{"v2", func(t *testing.T) parityOutcome {
+			w := newV2World(t, f, cityPath, rows, nil, "", nil)
+			w.settle(t, f.Name)
+			w.s.advance(2 * simPatrol) // past the drain signal grace
+			return w.settle(t, f.Name)
+		}},
+	} {
+		t.Run(world.name, func(t *testing.T) {
+			out := world.run(t)
+			if row, ok := out.rows["gc-w"]; !ok || row.Status != "open" {
+				status := "<absent>"
+				if ok {
+					status = row.Status
+				}
+				t.Fatalf("%s reclaimed a work-scoped row holding in-progress work (status %q, actions: %v)", world.name, status, out.actions)
+			}
+			if out.actions["Stop s-gc-w"] > 0 {
+				t.Fatalf("%s stopped a work-scoped row holding in-progress work (actions: %v)", world.name, out.actions)
 			}
 		})
 	}
