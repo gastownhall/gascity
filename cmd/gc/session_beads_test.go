@@ -11226,3 +11226,38 @@ func TestSyncSessionBeads_APICreatedAgentSessionKeepsEphemeralOrigin(t *testing.
 		})
 	}
 }
+
+// TestSyncSessionBeads_UnmarkedAPIShapedRowIsRewrittenToManual pins the
+// legacy boundary of SESSION-RECON-015: a row of the API-created shape
+// (adhoc agent_name, session_origin=ephemeral, no pool markers, multi-session
+// template) without session_origin_explicit=true is a legacy user-created row,
+// and the controller still rewrites its origin to manual, as it did before
+// the marker existed. A marker other than "true" counts as no marker.
+func TestSyncSessionBeads_UnmarkedAPIShapedRowIsRewrittenToManual(t *testing.T) {
+	for _, rig := range []string{"", "background-agents"} {
+		for _, tc := range []struct {
+			name  string
+			extra map[string]string
+		}{
+			{name: "no marker"},
+			{name: "marker false", extra: map[string]string{"session_origin_explicit": "false"}},
+			{name: "marker empty", extra: map[string]string{"session_origin_explicit": ""}},
+		} {
+			t.Run("rig="+rig+"/"+tc.name, func(t *testing.T) {
+				fx := newAPICreatedAgentSessionFixture(t, rig)
+				store := beads.NewMemStore()
+				b := fx.seed(t, store, tc.extra)
+				_, desired, got := fx.tick(t, t.TempDir(), store, b.ID)
+				if !desired {
+					t.Fatalf("legacy row %q missing from desired state", fx.sessionName)
+				}
+				if origin := got.Metadata["session_origin"]; origin != "manual" {
+					t.Fatalf("session_origin=%s after sync tick, want manual (legacy rewrite)", origin)
+				}
+				if got.Metadata["pool_managed"] != "" || got.Metadata["pool_slot"] != "" {
+					t.Fatalf("legacy row gained pool markers pool_managed=%q pool_slot=%q", got.Metadata["pool_managed"], got.Metadata["pool_slot"])
+				}
+			})
+		}
+	}
+}
