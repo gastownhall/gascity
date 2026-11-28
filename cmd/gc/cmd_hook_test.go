@@ -17,8 +17,12 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/dispatch"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // setHookRunExecutableForTest stubs the re-exec target of `gc hook run` to the
@@ -2024,6 +2028,11 @@ esac
 	}{
 		// Ephemeral pool seat: the routed tier runs unconditionally (unchanged).
 		{name: "demand-created pool", origin: "ephemeral", alias: "worker-1", session: "test-city--worker-1", wantCode: 0, wantRouted: true},
+		// API-created adhoc seat (issue #5009): origin stays ephemeral once the
+		// controller honors session_origin_explicit, so the gate itself needs
+		// no change — this row pins that the admission is the origin's, not a
+		// pool-marker's (the seat carries none).
+		{name: "api adhoc seat", origin: "ephemeral", alias: "worker-adhoc-api", session: "test-city--worker-adhoc-api", wantCode: 0, wantRouted: true},
 		// Manual session whose probe target (poolDemandTarget() == "worker") is NOT
 		// its own alias: the origin gate keeps it out of another queue's generic
 		// routed demand. Self-target admit does not fire ("worker" != alias).
@@ -2075,6 +2084,126 @@ esac
 				t.Fatalf("routed query executed = %v, want %v; bd log:\n%s", got, tc.wantRouted, logData)
 			}
 		})
+	}
+}
+
+// TestCmdHookAPICreatedAgentSeatClaimsRoutedWorkAfterSync is the #5009
+// end-to-end proof: a configured-agent API create persists an adhoc
+// pool-marker-free row (session_origin=ephemeral, session_origin_explicit),
+// the controller reconciles it once (desired-state build plus sync — the
+// legacy-manual classifier's home turf), and a hook run whose env derives
+// from the re-read row still sees the routed-pool tier: the origin gate
+// admits the seat and it exits with the routed work. Before the fix the
+// reconciliation rewrote the origin to manual and the gate exited first.
+func TestCmdHookAPICreatedAgentSeatClaimsRoutedWorkAfterSync(t *testing.T) {
+	disableManagedDoltRecoveryForTest(t)
+	cityDir := t.TempDir()
+	fakeBin := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "bd.log")
+	if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cityToml := `[workspace]
+name = "test-city"
+
+[[agent]]
+name = "worker"
+max_active_sessions = 3
+
+[[named_session]]
+template = "worker"
+mode = "on_demand"
+`
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(cityToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$*" in
+  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"pool-work","title":"routed work"}]' ;;
+  *) printf '[]' ;;
+esac
+`, logPath)
+	if err := os.WriteFile(filepath.Join(fakeBin, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed the row exactly as the kind=agent API create persists it.
+	const sessionName = "test-city--worker-adhoc-api"
+	store := beads.NewMemStore()
+	sp := runtime.NewFake()
+	if err := sp.Start(context.Background(), sessionName, runtime.Config{}); err != nil {
+		t.Fatalf("start fake session: %v", err)
+	}
+	clk := &clock.Fake{Time: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	bead, err := store.Create(beads.Bead{
+		Title:  "adhoc worker",
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel, "template:worker"},
+		Metadata: map[string]string{
+			"template":                               "worker",
+			"session_name":                           sessionName,
+			"agent_name":                             "worker-adhoc-api",
+			"state":                                  "active",
+			"session_origin":                         "ephemeral",
+			session.SessionOriginExplicitMetadataKey: "true",
+		},
+	})
+	if err != nil {
+		t.Fatalf("creating api-shaped bead: %v", err)
+	}
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Agents: []config.Agent{{
+			Name:         "worker",
+			StartCommand: "true",
+			WorkQuery:    "printf ''",
+		}},
+	}
+
+	// One controller reconciliation pass over the row.
+	var buildErr, syncErr bytes.Buffer
+	ds := buildDesiredState("test-city", cityDir, clk.Now(), cfg, sp, store, &buildErr)
+	if _, ok := ds.State[sessionName]; !ok {
+		t.Fatalf("api-created agent session missing from desired state; stderr=%s", buildErr.String())
+	}
+	syncSessionBeads(cityDir, store, ds.State, sp, allConfiguredDS(ds.State), cfg, clk, &syncErr, false)
+	got, err := store.Get(bead.ID)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", bead.ID, err)
+	}
+	if origin := got.Metadata["session_origin"]; origin != "ephemeral" {
+		t.Fatalf("session_origin = %q after sync, want ephemeral", origin)
+	}
+
+	// The hook's env is what a start under this row would export.
+	env := session.RuntimeEnvWithSessionContext(sessionInfoFromBead(got), 1, 1, "tok")
+	clearGCEnv(t)
+	clearInheritedCityRoutingEnv(t)
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GC_BEADS", "exec:"+filepath.Join(fakeBin, "bd"))
+	t.Setenv("GC_CITY", cityDir)
+	for _, key := range []string{"GC_TEMPLATE", "GC_ALIAS", "GC_SESSION_ID", "GC_SESSION_NAME", "GC_SESSION_ORIGIN"} {
+		t.Setenv(key, env[key])
+	}
+	if err := os.WriteFile(logPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := cmdHook(nil, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("cmdHook() = %d, want 0 (routed work visible); stdout=%q stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"pool-work"`) {
+		t.Fatalf("routed work not visible in stdout: %q", stdout.String())
+	}
+	logData, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logData), "--metadata-field gc.routed_to=worker") {
+		t.Fatalf("routed query not executed; bd log:\n%s", logData)
 	}
 }
 
