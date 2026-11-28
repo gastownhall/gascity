@@ -191,3 +191,46 @@ func TestPoolDemandCountStillCountsExcludedBeads(t *testing.T) {
 		t.Fatalf("EffectivePoolDemandQuery() = %q, want 1: exclusion is a per-claimant filter, not a demand filter", out)
 	}
 }
+
+// A gc.exclude_claimants that is not a JSON string names no claimant once jq
+// renders it as text, so the exclusion would fail open. The claim filter drops
+// such a row for every identity; a missing key and string members behave as
+// before.
+func TestExcludeClaimantsJQClauseDropsNonStringValue(t *testing.T) {
+	requireJQ(t)
+	rawRow := func(id, exclude string) string {
+		md := `"gc.routed_to":"` + excludeQueryPool + `"`
+		if exclude != "" {
+			md += `,"` + beadmeta.ExcludeClaimantsMetadataKey + `":` + exclude
+		}
+		return `{"id":"` + id + `","status":"open","assignee":"","metadata":{` + md + `}}`
+	}
+	for _, tc := range []struct {
+		name    string
+		exclude string
+		alias   string
+		want    []string
+	}{
+		{name: "number", exclude: `42`, alias: excludeQueryOther, want: []string{"fresh-2"}},
+		{name: "array", exclude: `["` + excludeQueryOther + `"]`, alias: excludeQueryOther, want: []string{"fresh-2"}},
+		{name: "array names reviewer", exclude: `["` + excludeQueryReviewer + `"]`, alias: excludeQueryOther, want: []string{"fresh-2"}},
+		{name: "null", exclude: `null`, alias: excludeQueryOther, want: []string{"fresh-2"}},
+		{name: "boolean", exclude: `true`, alias: excludeQueryOther, want: []string{"fresh-2"}},
+		{name: "missing key", exclude: "", alias: excludeQueryOther, want: []string{"head-1", "fresh-2"}},
+		{name: "string excludes claimant", exclude: `"` + excludeQueryOther + `"`, alias: excludeQueryOther, want: []string{"fresh-2"}},
+		{name: "string names another", exclude: `"` + excludeQueryReviewer + `"`, alias: excludeQueryOther, want: []string{"head-1", "fresh-2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := `[` + rawRow("head-1", tc.exclude) + `,` + rawRow("fresh-2", "") + `]`
+			out := runEffectiveWorkQuery(t, excludeQueryAgent(), map[string]string{
+				"GC_SESSION_ORIGIN": "ephemeral",
+				"GC_ALIAS":          tc.alias,
+			}, excludeQueryFakeBD(rows, rows))
+			ids := workQueryOutputIDOrder(t, strings.TrimSpace(out))
+			if strings.Join(ids, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("EffectiveWorkQuery() ids = %v, want %v (head-1 %s = %s)",
+					ids, tc.want, beadmeta.ExcludeClaimantsMetadataKey, tc.exclude)
+			}
+		})
+	}
+}

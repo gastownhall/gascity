@@ -322,16 +322,9 @@ func Attach(ctx context.Context, store beads.MoleculeTarget, recipe *formula.Rec
 	// anything else (closed, or no longer resolvable) falls back to self-root,
 	// exactly like the no-chain case (ga-yov1rr). A live chain
 	// (gcg-wisp-y785sz) is unaffected: its root bead is never closed.
-	workflowRoot := parentBead
 	if rootBeadID != attachBeadID {
-		rootBead, err := store.Get(rootBeadID)
-		if err != nil && !errors.Is(err, beads.ErrNotFound) {
-			return nil, fmt.Errorf("loading workflow root %s for claimant exclusions: %w", rootBeadID, err)
-		}
-		if err != nil || rootBead.Status == "closed" {
+		if rootBead, err := store.Get(rootBeadID); err != nil || rootBead.Status == "closed" {
 			rootBeadID = attachBeadID
-		} else {
-			workflowRoot = rootBead
 		}
 	}
 
@@ -378,9 +371,6 @@ func Attach(ctx context.Context, store beads.MoleculeTarget, recipe *formula.Rec
 	if err := ValidateRecipeRuntimeVars(recipe, Options{Title: opts.Title, Vars: opts.Vars}); err != nil {
 		return nil, fmt.Errorf("validate runtime vars: %w", err)
 	}
-	inheritExcludedClaimants(recipe.Steps, beadmeta.MergeExcludedClaimants(
-		workflowRoot.Metadata[beadmeta.ExcludeClaimantsMetadataKey],
-		parentBead.Metadata[beadmeta.ExcludeClaimantsMetadataKey]))
 
 	// Stamp every step with the parent workflow's graph metadata.
 	for i := range recipe.Steps {
@@ -392,6 +382,9 @@ func Attach(ctx context.Context, store beads.MoleculeTarget, recipe *formula.Rec
 			recipe.Steps[i].Metadata[beadmeta.RootStoreRefMetadataKey] = rootStoreRef
 		}
 	}
+	// Every attempt bead, the executable attempt root included, inherits the
+	// attach bead's claimant exclusions.
+	inheritExclusions(recipe.Steps, parentBead.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
 
 	// Stamp idempotency key on the root step.
 	if opts.IdempotencyKey != "" && len(recipe.Steps) > 0 {
@@ -886,7 +879,7 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 		recipe = recipeWithNativeStepDependencies(recipe)
 		opts.nativeStepTopologyPrepared = true
 	}
-	inheritExcludedClaimants(recipe.Steps, recipe.Steps[0].Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+	inheritExclusions(recipe.Steps, rootExclusions(recipe, opts.RootMetadata))
 	if !opts.DeferAssignees && IsGraphApplyEnabled() {
 		if applier, ok := beads.As[beads.GraphApplyStore](store); ok {
 			result, err := instantiateViaGraphApply(ctx, applier, recipe, opts)
@@ -1203,7 +1196,8 @@ func InstantiateFragment(ctx context.Context, store beads.MoleculeTarget, recipe
 	if err != nil {
 		return nil, fmt.Errorf("loading root bead %s: %w", opts.RootID, err)
 	}
-	inheritExcludedClaimants(recipe.Steps, root.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+	// Every fragment bead inherits the workflow root's claimant exclusions.
+	inheritExclusions(recipe.Steps, root.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
 	priorityOverride := clonePriority(opts.PriorityOverride)
 	if priorityOverride == nil {
 		priorityOverride = clonePriority(root.Priority)
@@ -1380,22 +1374,6 @@ func InstantiateFragment(ctx context.Context, store beads.MoleculeTarget, recipe
 		IDMapping: idMapping,
 		Created:   len(createdIDs),
 	}, nil
-}
-
-// inheritExcludedClaimants decorates recipes before both sequential Create and
-// batch ApplyGraphPlan so no actionable bead is born without its exclusions.
-func inheritExcludedClaimants(steps []formula.RecipeStep, inherited string) {
-	if inherited == "" {
-		return
-	}
-	for i := range steps {
-		md := cloneMetadata(steps[i].Metadata)
-		if md == nil {
-			md = make(map[string]string)
-		}
-		md[beadmeta.ExcludeClaimantsMetadataKey] = beadmeta.MergeExcludedClaimants(inherited, md[beadmeta.ExcludeClaimantsMetadataKey])
-		steps[i].Metadata = md
-	}
 }
 
 func recipeParentDeps(deps []formula.RecipeDep) map[string]string {
@@ -1658,6 +1636,8 @@ func stampFormulaVars(vars map[string]string, b *beads.Bead) {
 // withRootMetadata returns meta with every entry of rootMeta set on it,
 // allocating meta when it is nil. Both root-creation paths (per-bead create
 // and graph-apply) share it so Options.RootMetadata lands identically.
+// gc.exclude_claimants is united with the root's own members rather than
+// overwritten, so a caller's exclusion never drops a formula-authored one.
 func withRootMetadata(meta, rootMeta map[string]string) map[string]string {
 	if len(rootMeta) == 0 {
 		return meta
@@ -1666,6 +1646,12 @@ func withRootMetadata(meta, rootMeta map[string]string) map[string]string {
 		meta = make(map[string]string, len(rootMeta))
 	}
 	for k, v := range rootMeta {
+		if k == beadmeta.ExcludeClaimantsMetadataKey {
+			if union := beadmeta.UnionExcludedClaimants(meta[k], v); union != "" {
+				meta[k] = union
+			}
+			continue
+		}
 		meta[k] = v
 	}
 	return meta

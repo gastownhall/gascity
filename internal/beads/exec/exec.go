@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/execenv"
 )
@@ -308,11 +307,11 @@ func coerceMetadata(raw map[string]json.RawMessage) (map[string]string, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
+	if err := beads.CheckExcludeClaimantsMetadata(raw); err != nil {
+		return nil, err
+	}
 	m := make(map[string]string, len(raw))
 	for k, v := range raw {
-		if k == beadmeta.ExcludeClaimantsMetadataKey && (len(v) == 0 || v[0] != '"') {
-			return nil, fmt.Errorf("metadata %s must be a string: %w", k, beads.ErrMetadataParse)
-		}
 		var s string
 		if json.Unmarshal(v, &s) == nil {
 			m[k] = s
