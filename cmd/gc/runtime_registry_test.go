@@ -475,6 +475,34 @@ func TestRuntimeRegistryACPConfigCarriesCancelTimeout(t *testing.T) {
 	}
 }
 
+func TestK8sSecretProjectionChanged(t *testing.T) {
+	city := func(env []config.K8sSecretEnv, mounts []config.K8sSecretMount) *config.City {
+		return &config.City{Session: config.SessionConfig{K8s: config.K8sConfig{SecretEnv: env, SecretMounts: mounts}}}
+	}
+	env := []config.K8sSecretEnv{{Name: "SERVICE_TOKEN", Secret: "service-auth", Key: "token"}}
+	otherEnv := []config.K8sSecretEnv{{Name: "SERVICE_TOKEN", Secret: "service-auth", Key: "rotated"}}
+	mounts := []config.K8sSecretMount{{Secret: "service-files", MountPath: "/run/service"}}
+	otherMounts := []config.K8sSecretMount{{Secret: "service-files", MountPath: "/run/other"}}
+	for _, tc := range []struct {
+		name           string
+		oldCfg, newCfg *config.City
+		provider       string
+		want           bool
+	}{
+		{name: "nil configs", oldCfg: nil, newCfg: nil, provider: "k8s", want: false},
+		{name: "same lists", oldCfg: city(env, mounts), newCfg: city(env, mounts), provider: "k8s", want: false},
+		{name: "env changed under k8s", oldCfg: city(env, mounts), newCfg: city(otherEnv, mounts), provider: "k8s", want: true},
+		{name: "mounts changed under hybrid", oldCfg: city(env, mounts), newCfg: city(env, otherMounts), provider: "hybrid", want: true},
+		{name: "lists changed under tmux", oldCfg: city(env, mounts), newCfg: city(otherEnv, otherMounts), provider: "tmux", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := k8sSecretProjectionChanged(tc.oldCfg, tc.newCfg, tc.provider); got != tc.want {
+				t.Errorf("k8sSecretProjectionChanged = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestK8sSecretProjectionReachesBuiltinAndHybridProviders(t *testing.T) {
 	oldConstructor := newSeamBackedK8sProvider
 	t.Cleanup(func() { newSeamBackedK8sProvider = oldConstructor })
