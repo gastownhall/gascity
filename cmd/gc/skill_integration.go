@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/config"
@@ -357,6 +358,10 @@ func buildAssignedSkillsPromptFragment(
 	}
 
 	opencode := providerFamily == "opencode"
+	var colliding map[string]struct{}
+	if opencode {
+		colliding = declaredNameCollisions(agentCat.Entries, shared)
+	}
 
 	var b strings.Builder
 	b.WriteString("## Skills available to this session\n\n")
@@ -369,7 +374,7 @@ func buildAssignedSkillsPromptFragment(
 	if len(agentCat.Entries) > 0 {
 		b.WriteString("### Assigned to you\n\n")
 		if opencode {
-			writeOpencodeSkillBullets(&b, agentCat.Entries, "")
+			writeOpencodeSkillBullets(&b, agentCat.Entries, "", colliding)
 		} else {
 			writeSkillBullets(&b, agentCat.Entries, "")
 		}
@@ -379,11 +384,15 @@ func buildAssignedSkillsPromptFragment(
 	if len(shared) > 0 {
 		b.WriteString("### Shared in this scope\n\n")
 		if opencode {
-			writeOpencodeSkillBullets(&b, shared, "origin")
+			writeOpencodeSkillBullets(&b, shared, "origin", colliding)
 		} else {
 			writeSkillBullets(&b, shared, "origin")
 		}
 		b.WriteString("\n")
+	}
+
+	if len(colliding) > 0 {
+		writeOpencodeCollisionNote(&b, colliding, agentCat.Entries, shared)
 	}
 
 	trailer := "These are discovery-time hints, not execution gates — the vendor loads every skill from the sink directory regardless of what this appendix lists.\n"
@@ -403,8 +412,10 @@ func buildAssignedSkillsPromptFragment(
 // skill with no usable declared name is identified by its file only,
 // never by a directory token a frontmatter-keyed tool cannot load.
 // Descriptions and origin tags keep their placement from the shared
-// bullet shape.
-func writeOpencodeSkillBullets(b *strings.Builder, entries []materialize.SkillEntry, originTag string) {
+// bullet shape. colliding holds declared names shared by more than one
+// visible entry; every colliding bullet carries its file path, even
+// when the declared name equals the directory name.
+func writeOpencodeSkillBullets(b *strings.Builder, entries []materialize.SkillEntry, originTag string, colliding map[string]struct{}) {
 	sink, _ := materialize.VendorSink("opencode")
 	for _, e := range entries {
 		declared := strings.TrimSpace(e.FrontmatterName)
@@ -417,6 +428,11 @@ func writeOpencodeSkillBullets(b *strings.Builder, entries []materialize.SkillEn
 			b.WriteString("- `")
 			b.WriteString(declared)
 			b.WriteString("`")
+			if _, dup := colliding[declared]; dup {
+				b.WriteString(" (file `")
+				b.WriteString(sink + "/" + e.Name + "/SKILL.md")
+				b.WriteString("`)")
+			}
 		default:
 			b.WriteString("- `")
 			b.WriteString(declared)
@@ -437,6 +453,76 @@ func writeOpencodeSkillBullets(b *strings.Builder, entries []materialize.SkillEn
 		}
 		b.WriteString("\n")
 	}
+}
+
+// declaredNameCollisions counts declared SKILL.md names across the
+// entries visible in one appendix — after catalog-name shadowing has
+// already removed overridden shared entries — and returns the names
+// declared by more than one entry. Only usable (nonempty) declared
+// names count: an entry with no declared name never collides.
+func declaredNameCollisions(groups ...[]materialize.SkillEntry) map[string]struct{} {
+	counts := make(map[string]int)
+	for _, group := range groups {
+		for _, e := range group {
+			if declared := strings.TrimSpace(e.FrontmatterName); declared != "" {
+				counts[declared]++
+			}
+		}
+	}
+	out := make(map[string]struct{}, len(counts))
+	for name, n := range counts {
+		if n > 1 {
+			out[name] = struct{}{}
+		}
+	}
+	return out
+}
+
+// writeOpencodeCollisionNote renders the single opencode collision note
+// (#8501 AC-3): one sorted list of every declared name shared by more
+// than one visible skill, each with its distinct materialized files, so
+// the agent can read the one it needs. The note does not guess which
+// file the provider registers.
+func writeOpencodeCollisionNote(b *strings.Builder, colliding map[string]struct{}, groups ...[]materialize.SkillEntry) {
+	sink, _ := materialize.VendorSink("opencode")
+	type ref struct{ path, origin string }
+	byName := make(map[string][]ref, len(colliding))
+	for _, group := range groups {
+		for _, e := range group {
+			declared := strings.TrimSpace(e.FrontmatterName)
+			if _, dup := colliding[declared]; !dup {
+				continue
+			}
+			byName[declared] = append(byName[declared], ref{
+				path:   sink + "/" + e.Name + "/SKILL.md",
+				origin: strings.TrimSpace(e.Origin),
+			})
+		}
+	}
+	names := make([]string, 0, len(byName))
+	for name := range byName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	b.WriteString("Note: more than one skill above declares the same SKILL.md name. This appendix does not decide which one your provider registers — read the listed files and invoke the one you need:\n\n")
+	for _, name := range names {
+		refs := byName[name]
+		sort.Slice(refs, func(i, j int) bool { return refs[i].path < refs[j].path })
+		items := make([]string, len(refs))
+		for i, r := range refs {
+			items[i] = "`" + r.path + "`"
+			if r.origin != "" {
+				items[i] += " *(" + r.origin + ")*"
+			}
+		}
+		b.WriteString("- `")
+		b.WriteString(name)
+		b.WriteString("`: ")
+		b.WriteString(strings.Join(items, ", "))
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
 }
 
 // writeSkillBullets renders a bullet list of skill entries. When
