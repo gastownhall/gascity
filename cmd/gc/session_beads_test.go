@@ -11107,3 +11107,122 @@ func findClosedNamedSessionBeadForSessionName(store beads.Store, identity, sessi
 	bead, ok, _ := session.FindClosedNamedSessionBeadForSessionName(beadstest.Sessions(store), identity, sessionName)
 	return bead, ok
 }
+
+// apiCreatedAgentSessionFixture is a multi-session configured agent and the
+// session row its configured-agent (kind=agent) API create persists: an adhoc
+// agent_name, session_origin=ephemeral and no pool markers (#5009). A rigName
+// scopes the agent to that rig.
+type apiCreatedAgentSessionFixture struct {
+	cfg         *config.City
+	template    string
+	agentName   string
+	sessionName string
+}
+
+func newAPICreatedAgentSessionFixture(t *testing.T, rigName string) apiCreatedAgentSessionFixture {
+	t.Helper()
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Agents: []config.Agent{{
+			Name:         "worker",
+			Dir:          rigName,
+			StartCommand: "true",
+			WorkQuery:    "printf ''",
+		}},
+	}
+	fx := apiCreatedAgentSessionFixture{
+		cfg:         cfg,
+		template:    "worker",
+		agentName:   "worker-adhoc-a9a54b3960",
+		sessionName: "test-city--worker-adhoc-a9a54b3960",
+	}
+	if rigName != "" {
+		cfg.Rigs = []config.Rig{{Name: rigName, Path: t.TempDir()}}
+		fx.template = rigName + "/worker"
+		fx.agentName = rigName + "/worker-adhoc-a9a54b3960"
+	}
+	return fx
+}
+
+// seed creates the API-shaped row; extra metadata overrides the defaults.
+func (fx apiCreatedAgentSessionFixture) seed(t *testing.T, store beads.Store, extra map[string]string) beads.Bead {
+	t.Helper()
+	meta := map[string]string{
+		"template":       fx.template,
+		"session_name":   fx.sessionName,
+		"agent_name":     fx.agentName,
+		"alias":          "",
+		"state":          "active",
+		"session_origin": "ephemeral",
+	}
+	maps.Copy(meta, extra)
+	b, err := store.Create(beads.Bead{
+		Title:    "api worker",
+		Type:     sessionBeadType,
+		Labels:   []string{sessionBeadLabel, "template:" + fx.template},
+		Metadata: meta,
+	})
+	if err != nil {
+		t.Fatalf("creating API-shaped session bead: %v", err)
+	}
+	return b
+}
+
+// tick runs one controller pass over the row: the desired-state build and the
+// session bead sync (the legacy identity refresh). It returns the desired
+// entry for the row's session name and the re-read row.
+func (fx apiCreatedAgentSessionFixture) tick(t *testing.T, cityPath string, store beads.Store, id string) (TemplateParams, bool, beads.Bead) {
+	t.Helper()
+	var stderr bytes.Buffer
+	ds := buildDesiredState("test-city", cityPath, time.Now().UTC(), fx.cfg, runtime.NewFake(), store, &stderr)
+	clk := &clock.Fake{Time: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	syncSessionBeads(cityPath, store, ds.State, runtime.NewFake(), configuredSessionNames(fx.cfg, "", store), fx.cfg, clk, &stderr, false)
+	got, err := store.Get(id)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", id, err)
+	}
+	tp, ok := ds.State[fx.sessionName]
+	return tp, ok, got
+}
+
+// TestSyncSessionBeads_APICreatedAgentSessionKeepsEphemeralOrigin is #5009's
+// reconciler seam: a configured-agent API create persists an adhoc row with
+// session_origin=ephemeral and session_origin_explicit=true. The controller
+// still owns it as a manual (non-pool) row, but it must not rewrite the
+// origin the creator chose, so the session starts with
+// GC_SESSION_ORIGIN=ephemeral and the work query's origin gate admits it to
+// routed pool demand. The fixed point holds over consecutive ticks, and the
+// row never gains the pool markers API creation must not confer
+// (SESSION-RECON-015).
+func TestSyncSessionBeads_APICreatedAgentSessionKeepsEphemeralOrigin(t *testing.T) {
+	for _, rig := range []string{"", "background-agents"} {
+		t.Run("rig="+rig, func(t *testing.T) {
+			fx := newAPICreatedAgentSessionFixture(t, rig)
+			cityPath := t.TempDir()
+			store := beads.NewMemStore()
+			b := fx.seed(t, store, map[string]string{"session_origin_explicit": "true"})
+			for pass := 1; pass <= 2; pass++ {
+				tp, desired, got := fx.tick(t, cityPath, store, b.ID)
+				if !desired {
+					t.Fatalf("pass %d: API-created session %q missing from desired state", pass, fx.sessionName)
+				}
+				if tp.InstanceName != fx.agentName && tp.InstanceName != "" {
+					t.Fatalf("pass %d: desired InstanceName = %q, want adhoc identity %q", pass, tp.InstanceName, fx.agentName)
+				}
+				if got.Metadata["agent_name"] != fx.agentName {
+					t.Fatalf("pass %d: agent_name = %q, want adhoc identity %q", pass, got.Metadata["agent_name"], fx.agentName)
+				}
+				if origin := got.Metadata["session_origin"]; origin != "ephemeral" {
+					t.Fatalf("pass %d: session_origin=%s after sync tick, want ephemeral", pass, origin)
+				}
+				if got.Metadata["pool_managed"] != "" || got.Metadata["pool_slot"] != "" {
+					t.Fatalf("pass %d: API row gained pool markers pool_managed=%q pool_slot=%q", pass, got.Metadata["pool_managed"], got.Metadata["pool_slot"])
+				}
+				env := session.RuntimeEnvWithSessionContext(sessionInfoFromBead(got), session.DefaultGeneration, session.DefaultContinuationEpoch, "")
+				if env["GC_SESSION_ORIGIN"] != "ephemeral" {
+					t.Fatalf("pass %d: start env GC_SESSION_ORIGIN = %q, want ephemeral", pass, env["GC_SESSION_ORIGIN"])
+				}
+			}
+		})
+	}
+}
