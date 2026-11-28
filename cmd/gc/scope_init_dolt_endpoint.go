@@ -55,3 +55,12 @@ func stampExplicitDoltEndpointMarker(env []string, cityPath, scopeRoot string) (
 	}
 	return env, nil
 }
+
+// explicitInitDoltHost is the host gc-beads-bd connects to for an explicit
+// endpoint: GC_DOLT_HOST, or loopback when the endpoint names only a port.
+func explicitInitDoltHost(host string) string {
+	if host = strings.TrimSpace(host); host != "" {
+		return host
+	}
+	return "127.0.0.1"
+}

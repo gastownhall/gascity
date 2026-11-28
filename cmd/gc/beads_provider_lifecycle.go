@@ -2162,6 +2162,14 @@ func initBeadsForDirWithExecutor(cityPath, dir, prefix, doltDatabase string, exe
 				// created this database, so clear it here instead of handing
 				// the operator that circular advice.
 				if isBdInitDirtyTablesError(err) {
+					// An explicit endpoint's working set lives on a server gc
+					// does not manage: committing through the managed server
+					// cannot clear it, so the operator gets bd's refusal with
+					// the endpoint and database it concerns.
+					if initDoltEnv := runtimeEnvEntriesToMap(env); initDoltEnv[explicitDoltEndpointEnvKey] == "0" {
+						return fmt.Errorf("init %s: Dolt endpoint %s:%s is not gc-managed; commit or discard the working set of database %q on that server, then retry: %w",
+							dir, explicitInitDoltHost(initDoltEnv["GC_DOLT_HOST"]), initDoltEnv["GC_DOLT_PORT"], canonicalDoltDatabase, err)
+					}
 					if recoverErr := recoverBdInitFromDirtyTables(cityPath, canonicalDoltDatabase, err, reinit); recoverErr != nil {
 						// A re-init that reports the scope is already
 						// initialized succeeded, exactly as it does on the
