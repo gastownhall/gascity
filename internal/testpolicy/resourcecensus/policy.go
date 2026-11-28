@@ -349,6 +349,17 @@ var bootstrapPolicy = Ledger{
 			Expires:         "2026-12-31",
 		},
 		{
+			PackageDir:      "internal/runtime/k8s",
+			PackageName:     "k8s",
+			Owner:           "TestPodClaudeTrustBeforeLaunch",
+			Resources:       []Resource{ResourceSubprocess},
+			OwnerBead:       "ga-61pa5gih.6",
+			Invariant:       "pod trust preparation is a checked Medium shell and provider-state composition owner",
+			ResourceOwner:   "only TestPodClaudeTrustBeforeLaunch starts shells; test-owned provider and tmux doubles observe actual work directories in private HOME, config and mount paths, with no real provider or Kubernetes process",
+			MigrationTarget: "retained shell/provider-state boundary",
+			Expires:         "2026-12-31",
+		},
+		{
 			PackageDir:      "internal/runtime/tmux",
 			PackageName:     "tmux",
 			Owner:           "TestMain",
