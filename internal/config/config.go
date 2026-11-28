@@ -1747,7 +1747,9 @@ type SessionConfig struct {
 	// Provider selects the session backend: "fake", "fail", "subprocess",
 	// "acp", "exec:<script>", "k8s", or "" (default: tmux).
 	Provider string `toml:"provider,omitempty"`
-	// K8s holds Kubernetes-specific settings for the native K8s provider.
+	// K8s holds Kubernetes-specific settings for the native K8s provider. Pods
+	// never inherit the controller's own HOME, PATH, USER, LOGNAME, XDG_*,
+	// GC_HOME or GC_BIN; set one for pods in [workspace.env] or [agent.env].
 	K8s K8sConfig `toml:"k8s,omitempty"`
 	// ACP holds settings for the ACP (Agent Client Protocol) session provider.
 	ACP ACPSessionConfig `toml:"acp,omitempty"`

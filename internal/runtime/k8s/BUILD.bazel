@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "cutover.go",
         "exec.go",
+        "hostenv.go",
         "name.go",
         "pod.go",
         "provider.go",

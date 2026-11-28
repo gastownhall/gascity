@@ -165,7 +165,7 @@ func TestForwardedPodEnvPreservesConfiguredValues(t *testing.T) {
 // literal values are observed, never Secret references as empty literals.
 func observeForwardedEnv4a(t *testing.T, cfg runtime.Config) map[string]string {
 	t.Helper()
-	return effectivePodEnv4a(mustBuildPodEnv(t, cfg.Env, "/workspace/rig", podManagedDoltHost, podManagedDoltPort))
+	return forwardedEnv(cfg.Env, cfg.OperatorEnv)
 }
 
 func TestHostContextCredentialProjectionsRemainReadOnly(t *testing.T) {
