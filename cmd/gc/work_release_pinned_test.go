@@ -450,6 +450,81 @@ func TestReleaseOrphanedPoolAssignments_KeepsAndStampsAContinuationPinnedClaim(t
 	}
 }
 
+// A stamped seat-bound pin taken over by hand for a live seat keeps its
+// new assignment and pin: the detector clears the obsolete stamp without
+// an alert, and the dead-assignee sweep — the same pass that stamped it —
+// preserves the claim its live owner now holds (ga-ll6s8s AC-7).
+func TestStrandedSeatBoundClaimReassignedByHandClearsItsStamp(t *testing.T) {
+	now := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
+	store := fencedMemStore(t)
+	deadSeat, err := store.Create(beads.Bead{Title: "dead seat", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: map[string]string{"session_name": "s-1", "template": "repo/worker"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(deadSeat.ID); err != nil {
+		t.Fatal(err)
+	}
+	liveSeat, err := store.Create(beads.Bead{Title: "live seat", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: map[string]string{"session_name": "s-2", "template": "repo/worker"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	watched := &watchedWriteStore{MemStore: store}
+	pin := createWork(t, watched, "in_progress", deadSeat.ID, map[string]string{
+		beadmeta.RoutedToMetadataKey:          "repo/worker",
+		beadmeta.SessionIDMetadataKey:         deadSeat.ID,
+		beadmeta.ContinuationGroupMetadataKey: "main",
+		beadmeta.SessionAffinityMetadataKey:   "require",
+	})
+	watched.watch = pin.ID
+	cfg := &config.City{Workspace: config.Workspace{Name: "takeover-town"}, Agents: []config.Agent{persistentWorker()}}
+	live := sessionInfosFromBeads([]beads.Bead{liveSeat})
+	snapshot := func() beads.Bead {
+		b, err := watched.Get(pin.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	// The sweep finds the dead seat and stamps the pin it keeps.
+	if released := releaseOrphanedPoolAssignments(watched, beads.SessionStore{Store: watched}, cfg, "", nil, []beads.Bead{snapshot()}, nil, nil, nil, nil, nil, nil); len(released) != 0 {
+		t.Fatalf("released = %v, want the pin kept on its dead seat", released)
+	}
+	if watched.writes != 1 || snapshot().Metadata[beadmeta.StrandedSessionMetadataKey] != deadSeat.ID {
+		t.Fatalf("writes = %d stamp = %v, want the pin stamped once", watched.writes, snapshot().Metadata)
+	}
+	// Taken over by hand for the live seat.
+	if err := watched.Update(pin.ID, beads.UpdateOpts{Assignee: strPtr(liveSeat.ID), Metadata: map[string]string{beadmeta.SessionIDMetadataKey: liveSeat.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	rec := events.NewFake()
+	alerts := &strandedClaimAlerts{rec: rec, scanned: now.Add(-strandedRealertEvery)}
+	detectStrandedClaims(testWorkLegs("", cfg, watched, nil), watched, live, alerts, now)
+	if evts, _ := rec.List(events.Filter{Type: events.SessionStrandedClaims}); len(evts) != 0 {
+		t.Fatalf("session.stranded_claims = %d, want none for a claim a live seat holds", len(evts))
+	}
+	got := snapshot()
+	if got.Assignee != liveSeat.ID || got.Status != "in_progress" {
+		t.Fatalf("claim assignee=%q status=%q, want the live seat's, in progress", got.Assignee, got.Status)
+	}
+	if got.Metadata[beadmeta.StrandedMetadataKey] == "true" || got.Metadata[beadmeta.StrandedSessionMetadataKey] != "" {
+		t.Fatalf("stamp after the takeover = %v, want cleared", got.Metadata)
+	}
+	if got.Metadata[beadmeta.ContinuationGroupMetadataKey] != "main" || got.Metadata[beadmeta.SessionAffinityMetadataKey] != "require" {
+		t.Fatalf("pin after the takeover = %v, want the declared pin preserved", got.Metadata)
+	}
+	if watched.writes != 3 {
+		t.Fatalf("writes = %d, want the stamp, the takeover and its clear and nothing else", watched.writes)
+	}
+	// The sweep over the live-assigned pin preserves it: no release, no
+	// new stamp.
+	if released := releaseOrphanedPoolAssignments(watched, beads.SessionStore{Store: watched}, cfg, "", live, []beads.Bead{snapshot()}, nil, nil, nil, nil, nil, nil); len(released) != 0 {
+		t.Fatalf("released = %v, want the live owner's claim preserved", released)
+	}
+	if watched.writes != 3 || snapshot().Metadata[beadmeta.StrandedMetadataKey] == "true" {
+		t.Fatalf("writes = %d stamp = %v, want the live-assigned pin untouched", watched.writes, snapshot().Metadata)
+	}
+}
+
 // The confirmed-orphan close lands over a continuation pin on a served
 // route: onlyStrandedWork counts it, the close's cascade keeps it seat-bound,
 // stamps it and alerts (ga-ll6s8s AC-4; the pin-carrying row of
