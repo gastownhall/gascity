@@ -1220,3 +1220,50 @@ func TestPreserveConversationOnRuntimeLoss(t *testing.T) {
 		})
 	}
 }
+
+// TestProjectLifecycleAliveSuspendedFollowsHeldBlocker pins the alive
+// suspended guard to the BlockerHeld window: across held_until values, an
+// alive, suspended, unclaimed row reconciles to suspended exactly when the
+// projection reports the held blocker.
+func TestProjectLifecycleAliveSuspendedFollowsHeldBlocker(t *testing.T) {
+	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name      string
+		heldUntil string
+		wantHeld  bool
+	}{
+		{name: "empty", heldUntil: ""},
+		{name: "unparseable", heldUntil: "not-a-time"},
+		{name: "past", heldUntil: now.Add(-time.Minute).Format(time.RFC3339)},
+		{name: "exactly now", heldUntil: now.Format(time.RFC3339)},
+		{name: "just after now", heldUntil: now.Add(time.Second).Format(time.RFC3339), wantHeld: true},
+		{name: "far future", heldUntil: now.AddDate(100, 0, 0).Format(time.RFC3339), wantHeld: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			view := ProjectLifecycle(LifecycleInput{
+				Status:      "open",
+				StoredState: "suspended",
+				HeldUntil:   tt.heldUntil,
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			})
+			held := view.HasBlocker(BlockerHeld)
+			if held != tt.wantHeld {
+				t.Fatalf("HasBlocker(held) = %v, want %v", held, tt.wantHeld)
+			}
+			if suspended := view.ReconciledState == StateSuspended; suspended != held {
+				t.Fatalf("ReconciledState = %q while HasBlocker(held) = %v; want suspended exactly when held", view.ReconciledState, held)
+			}
+			var wantHeldUntil time.Time
+			if parsed, err := time.Parse(time.RFC3339, tt.heldUntil); err == nil {
+				wantHeldUntil = parsed
+			}
+			if !view.HeldUntil.Equal(wantHeldUntil) {
+				t.Fatalf("HeldUntil = %v, want %v", view.HeldUntil, wantHeldUntil)
+			}
+		})
+	}
+}
