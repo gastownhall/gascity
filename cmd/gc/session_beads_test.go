@@ -2298,6 +2298,104 @@ func TestSyncSessionBeads_ActiveLegacyConcretePoolIdentityKeepsCurrentWorkDir(t 
 	}
 }
 
+// syncAgentSeatRowTwice seeds one adhoc agent-session row of a multi-session
+// worker template on an in-memory store and runs two consecutive
+// buildDesiredState + syncSessionBeads passes over it, returning the row as
+// re-read after each pass. markExplicit stamps the API create's
+// session_origin_explicit marker. It is the #5009 harness: what the row's
+// origin, pool markers and derived start env look like after the controller
+// has reconciled it.
+func syncAgentSeatRowTwice(t *testing.T, markExplicit bool) []beads.Bead {
+	t.Helper()
+	const (
+		sessionName = "test-city--worker-adhoc-api"
+		agentName   = "worker-adhoc-api"
+	)
+	cityPath := t.TempDir()
+	store := beads.NewMemStore()
+	sp := runtime.NewFake()
+	if err := sp.Start(context.Background(), sessionName, runtime.Config{}); err != nil {
+		t.Fatalf("start fake session: %v", err)
+	}
+	clk := &clock.Fake{Time: time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)}
+	meta := map[string]string{
+		"template":       "worker",
+		"session_name":   sessionName,
+		"agent_name":     agentName,
+		"state":          "active",
+		"session_origin": "ephemeral",
+	}
+	if markExplicit {
+		meta[session.SessionOriginExplicitMetadataKey] = "true"
+	}
+	bead, err := store.Create(beads.Bead{
+		Title:    "adhoc worker",
+		Type:     sessionBeadType,
+		Labels:   []string{sessionBeadLabel, "template:worker"},
+		Metadata: meta,
+	})
+	if err != nil {
+		t.Fatalf("creating api-shaped bead: %v", err)
+	}
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Agents: []config.Agent{{
+			Name:         "worker",
+			StartCommand: "true",
+			WorkQuery:    "printf ''",
+		}},
+	}
+
+	var rows []beads.Bead
+	for pass := 1; pass <= 2; pass++ {
+		var buildErr, syncErr bytes.Buffer
+		ds := buildDesiredState("test-city", cityPath, clk.Now(), cfg, sp, store, &buildErr)
+		if _, ok := ds.State[sessionName]; !ok {
+			t.Fatalf("pass %d: agent session %q missing from desired state; stderr=%s", pass, sessionName, buildErr.String())
+		}
+		syncSessionBeads(cityPath, store, ds.State, sp, allConfiguredDS(ds.State), cfg, clk, &syncErr, false)
+		got, err := store.Get(bead.ID)
+		if err != nil {
+			t.Fatalf("pass %d: Get(%s): %v", pass, bead.ID, err)
+		}
+		rows = append(rows, got)
+	}
+	return rows
+}
+
+// TestSyncSessionBeads_APICreatedAgentSessionKeepsEphemeralOrigin pins the
+// #5009 contract from the persistence side: a configured-agent API create
+// persists an adhoc, pool-marker-free bead with session_origin=ephemeral and
+// the server-authored session_origin_explicit marker, and the controller's
+// desired-state build, identity refresh and sync keep that origin — the bead
+// stays desired under its adhoc identity, gains no pool markers, and a start
+// env derived from the re-read row exports GC_SESSION_ORIGIN=ephemeral — so
+// the work query's pool-demand origin gate admits the seat.
+func TestSyncSessionBeads_APICreatedAgentSessionKeepsEphemeralOrigin(t *testing.T) {
+	const agentName = "worker-adhoc-api"
+	for pass, got := range syncAgentSeatRowTwice(t, true) {
+		if origin := got.Metadata["session_origin"]; origin != "ephemeral" {
+			t.Fatalf("pass %d: session_origin = %q after sync, want ephemeral", pass+1, origin)
+		}
+		if marked := got.Metadata[session.SessionOriginExplicitMetadataKey]; marked != "true" {
+			t.Fatalf("pass %d: session_origin_explicit = %q, want the marker to survive sync", pass+1, marked)
+		}
+		if v := got.Metadata["pool_managed"]; v != "" {
+			t.Fatalf("pass %d: pool_managed = %q, want empty (api creation confers no pool ownership)", pass+1, v)
+		}
+		if v := got.Metadata["pool_slot"]; v != "" {
+			t.Fatalf("pass %d: pool_slot = %q, want empty", pass+1, v)
+		}
+		if v := got.Metadata["agent_name"]; v != agentName {
+			t.Fatalf("pass %d: agent_name = %q, want the adhoc identity %q", pass+1, v, agentName)
+		}
+		env := session.RuntimeEnvWithSessionContext(sessionInfoFromBead(got), 1, 1, "tok")
+		if origin := env["GC_SESSION_ORIGIN"]; origin != "ephemeral" {
+			t.Fatalf("pass %d: RuntimeEnvWithSessionContext GC_SESSION_ORIGIN = %q, want ephemeral", pass+1, origin)
+		}
+	}
+}
+
 func TestSyncSessionBeads_UpdatesNamedModeForWizardMayor(t *testing.T) {
 	cityPath := t.TempDir()
 	store := beads.NewMemStore()

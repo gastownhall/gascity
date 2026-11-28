@@ -2023,7 +2023,7 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 		} else if tp.InstanceName != "" && tp.InstanceName != tp.TemplateName {
 			agentName = tp.InstanceName
 		}
-		isManagedPool := origin == "ephemeral"
+		isManagedPool := templateParamsManagedPool(tp)
 		isPoolInstance := poolSlot > 0
 		// A transient pool slot is the LOGICAL instance name (tp.InstanceName,
 		// b.Metadata["agent_name"]) and never an ownership identity, so the
@@ -2698,7 +2698,7 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 func syncCreateMetadata(tp TemplateParams, sn, agentName, liveHash, createState, instanceToken string, poolSlot int, now time.Time) map[string]string {
 	origin := templateParamsSessionOrigin(tp)
 	isConfiguredNamed := strings.TrimSpace(tp.ConfiguredNamedIdentity) != ""
-	isManagedPool := origin == "ephemeral"
+	isManagedPool := templateParamsManagedPool(tp)
 	isPoolInstance := poolSlot > 0
 	meta := desiredSessionIdentity(sessionIdentityInputs{
 		AgentName:         agentName,

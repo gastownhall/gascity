@@ -101,7 +101,7 @@ func desiredRowIdentity(cfg *config.City, tp TemplateParams, info session.Info, 
 	if poolSlot > 0 || tp.InstanceName != "" && tp.InstanceName != tp.TemplateName {
 		agentName = tp.InstanceName
 	}
-	managedPool, poolInstance := origin == "ephemeral", poolSlot > 0
+	managedPool, poolInstance := templateParamsManagedPool(tp), poolSlot > 0
 	transient := usesTransientPoolSlotIdentity(cfgAgent)
 	alias := strings.TrimSpace(tp.Alias)
 	if alias == "" && managedPool && poolInstance && !transient {

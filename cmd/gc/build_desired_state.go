@@ -3824,6 +3824,7 @@ func resolveDiscoveredSessionTemplate(bp *agentBuildParams, cfg *config.City, cf
 		return TemplateParams{}, err
 	}
 	tp.ManualSession = isManualSessionInfoForAgent(info, cfgAgent)
+	tp.ExplicitEphemeralOrigin = explicitEphemeralOriginInfo(info)
 	if tp.ManualSession {
 		if manualAlias := strings.TrimSpace(info.Alias); manualAlias != "" {
 			// Explicit aliases from `gc session new --alias ...` are
@@ -4454,6 +4455,7 @@ func realizePoolDesiredSessionsAt(
 		}
 		if manualSession {
 			tp.ManualSession = true
+			tp.ExplicitEphemeralOrigin = explicitEphemeralOriginInfo(sbInfo)
 			if manualAlias := strings.TrimSpace(sbInfo.Alias); manualAlias != "" {
 				tp.Alias = manualAlias
 			}

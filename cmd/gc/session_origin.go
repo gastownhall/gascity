@@ -173,11 +173,34 @@ func templateParamsSessionOrigin(tp TemplateParams) string {
 	switch {
 	case strings.TrimSpace(tp.ConfiguredNamedIdentity) != "":
 		return "named"
-	case tp.ManualSession:
+	case tp.ManualSession && !tp.ExplicitEphemeralOrigin:
+		// The legacy-manual classifier matches an adhoc API-created seat too
+		// (issue #5009); its creator's own ephemeral origin outranks the
+		// re-inferred manual.
 		return "manual"
 	default:
 		return "ephemeral"
 	}
+}
+
+// explicitEphemeralOriginInfo reports whether a session row still carries its
+// creator's own session_origin=ephemeral choice, stamped server-side as
+// session_origin_explicit (issue #5009: the kind=agent API create). The
+// controller must not re-infer that row's origin; the origin check keeps a
+// marker sitting on a row already rewritten to manual from resurrecting it.
+func explicitEphemeralOriginInfo(info sessionpkg.Info) bool {
+	return info.SessionOriginExplicit && strings.TrimSpace(info.SessionOrigin) == "ephemeral"
+}
+
+// templateParamsManagedPool reports whether tp's session is controller-managed
+// pool capacity: not a configured named seat, not a manual (operator) seat, and
+// not a seat whose origin its creator chose itself (issue #5009). It replaces
+// raw templateParamsSessionOrigin(tp) == "ephemeral" comparisons at the pool
+// ownership sites: for unmarked rows it is exactly that comparison, while an
+// explicitly-originated seat — origin ephemeral but never pool-owned — is
+// withheld.
+func templateParamsManagedPool(tp TemplateParams) bool {
+	return strings.TrimSpace(tp.ConfiguredNamedIdentity) == "" && !tp.ManualSession && !tp.ExplicitEphemeralOrigin
 }
 
 // isClientProviderChat reports whether a session of agent is a client's
