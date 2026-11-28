@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +11,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // bdDirtyTablesErrText is the refusal beads emits (verbatim, modulo the table
@@ -317,5 +324,105 @@ func TestInitBeadsForDirWithExecutorDirtyTablesRecoverySurfacesOtherFailure(t *t
 	}
 	if calls != 2 {
 		t.Fatalf("provider init runs = %d, want 2", calls)
+	}
+}
+
+// Fresh rigs added one after another to a direct-server city, through both the
+// CLI and the API, each recover from a first init that beads refused over a
+// dirty working set: the provider re-runs once and the add succeeds.
+func TestRigCreationPathsRecoverDirtyTablesWithoutCommitting(t *testing.T) {
+	const rigCount = 3
+	tests := []struct {
+		name string
+		add  func(t *testing.T, cityPath, rigPath, prefix string)
+	}{
+		{
+			name: "cli",
+			add: func(t *testing.T, cityPath, rigPath, prefix string) {
+				t.Helper()
+				var stdout, stderr bytes.Buffer
+				if code := doRigAdd(fsys.OSFS{}, cityPath, rigPath, nil, "", prefix, "", false, false, &stdout, &stderr); code != 0 {
+					t.Fatalf("doRigAdd(%s) = %d, stderr=%s", rigPath, code, stderr.String())
+				}
+			},
+		},
+		{
+			name: "api",
+			add: func(t *testing.T, cityPath, rigPath, prefix string) {
+				t.Helper()
+				cfg, err := config.Load(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"))
+				if err != nil {
+					t.Fatalf("loading city config: %v", err)
+				}
+				cs := newControllerState(context.Background(), cfg, runtime.NewFake(), events.NewFake(), "test-city", cityPath)
+				if err := cs.CreateRig(config.Rig{Name: filepath.Base(rigPath), Path: rigPath, Prefix: prefix}); err != nil {
+					t.Fatalf("CreateRig(%s) = %v", rigPath, err)
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			writeSchema2RigCity(t, cityPath, "test-city", "[workspace]\n", "")
+			writeDirectServerMarker(t, cityPath)
+
+			countDir := t.TempDir()
+			refusal := filepath.Join(t.TempDir(), "refusal.txt")
+			if err := os.WriteFile(refusal, []byte(bdDirtyTablesErrText+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			// Each rig's first init is refused over a dirty working set;
+			// every later init of that rig succeeds.
+			script := fmt.Sprintf(`#!/bin/sh
+[ "$1" = init ] || exit 0
+f=%q/$(basename "$2")
+n=$(cat "$f" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$f"
+if [ "$n" -eq 1 ]; then cat %q >&2; exit 1; fi
+exit 0
+`, countDir, refusal)
+			provider := filepath.Join(cityPath, "gc-beads-bd")
+			if err := os.WriteFile(provider, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GC_BEADS", "exec:"+provider)
+			t.Setenv("GC_DOLT", "")
+			doltInvocations := installRecordingDolt(t)
+
+			origEnsure := initDirIfReadyEnsureBeadsProvider
+			origWait := initDirIfReadyWaitForManagedDolt
+			origFinalize := finalizeCanonicalBdScopeInitForProvider
+			t.Cleanup(func() {
+				initDirIfReadyEnsureBeadsProvider = origEnsure
+				initDirIfReadyWaitForManagedDolt = origWait
+				finalizeCanonicalBdScopeInitForProvider = origFinalize
+			})
+			initDirIfReadyEnsureBeadsProvider = func(string) error { return nil }
+			initDirIfReadyWaitForManagedDolt = func(string, time.Duration) error { return nil }
+			finalizeCanonicalBdScopeInitForProvider = func(string, string, string, string) error { return nil }
+
+			for i := 1; i <= rigCount; i++ {
+				name := fmt.Sprintf("fresh-rig-%d", i)
+				rigPath := filepath.Join(cityPath, "rigs", name)
+				if err := os.MkdirAll(rigPath, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				tt.add(t, cityPath, rigPath, fmt.Sprintf("fr%d", i))
+
+				data, err := os.ReadFile(filepath.Join(countDir, name))
+				if err != nil {
+					t.Fatalf("reading init count for %s: %v", name, err)
+				}
+				if got := strings.TrimSpace(string(data)); got != "2" {
+					t.Fatalf("provider init runs for %s = %s, want 2", name, got)
+				}
+			}
+			if log := doltInvocations(); strings.Contains(strings.ToUpper(log), "DOLT_COMMIT") {
+				t.Fatalf("rig creation committed a scope working set:\n%s", log)
+			}
+		})
 	}
 }
