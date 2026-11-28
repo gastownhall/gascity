@@ -130,10 +130,13 @@ const (
 	// its own (the floor, the strand check), and the delete re-checks each
 	// chosen bead once more, so a run is bounded by time as well as by count:
 	// a run that judges candidates past this budget deletes what it has
-	// chosen and leaves the rest to the next run. It sits well inside the
-	// watchdog's stale-after (orderTrackingSweepWatchdogStaleAfter), so the
-	// selection and the delete together end before the watchdog would close
-	// the run's tracking bead.
+	// chosen and leaves the rest to the next run. The deadline is checked
+	// only between candidates and pages, and the delete's re-check is not
+	// bounded by it, so a run takes the budget plus one candidate's reads
+	// (each store judges at least one) plus one re-check per chosen bead:
+	// about twice the budget at a steady read cost, inside the watchdog's
+	// stale-after (orderTrackingSweepWatchdogStaleAfter). A store slow enough
+	// that single reads near their own retry budget can push a run past it.
 	orderTrackingRetentionSelectBudget = 40 * time.Second
 )
 
