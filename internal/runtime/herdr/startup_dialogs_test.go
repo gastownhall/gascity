@@ -366,6 +366,8 @@ func TestStartReturnsContextErrorWhenCanceledDuringStartupDialogs(t *testing.T) 
 	if warnings.Len() != 0 {
 		t.Fatalf("a cancellation must fail Start, not warn: %q", warnings.String())
 	}
+	// The teardown runs on a ctx of its own: Start's is already canceled.
+	assertFailedStartClosedPlacement(t, p, state, "gastown__worker")
 }
 
 // Start's deadline passing while its readiness wait holds on a boot that never
@@ -481,6 +483,7 @@ func TestStartFailsWhenAStartupDialogAnswerEndsTheAgent(t *testing.T) {
 					t.Fatalf("Start went on to the first turn (%s) after the dialog answer ended the agent:\n%s", verb, calls)
 				}
 			}
+			assertFailedStartClosedPlacement(t, p, state, "gastown__worker")
 		})
 	}
 }

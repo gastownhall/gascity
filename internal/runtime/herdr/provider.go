@@ -33,6 +33,10 @@ type Provider struct {
 	// plus this absolute ceiling.
 	setupMaxTimeout time.Duration
 	mu              sync.Mutex // serializes workspace/tab find-or-create across concurrent Starts
+	// failedStartCleanupTimeout bounds the teardown of a failed Start's
+	// placement (abandonFailedStart), which runs after Start's own ctx may
+	// have ended.
+	failedStartCleanupTimeout time.Duration
 	// act is the tracker-backed activity source behind GetLastActivity /
 	// CanReportActivity (#4217); started lazily on first GetLastActivity.
 	act activityTracker
@@ -41,6 +45,10 @@ type Provider struct {
 // defaultSetupTimeout mirrors the tmux provider's [session] setup_timeout
 // default for callers that don't supply one (city-less/standalone construction).
 const defaultSetupTimeout = 10 * time.Second
+
+// defaultFailedStartCleanupTimeout bounds closing the pane and tab a failed
+// Start placed.
+const defaultFailedStartCleanupTimeout = 10 * time.Second
 
 var (
 	_ runtime.Provider                = (*Provider)(nil)
@@ -70,7 +78,13 @@ func New(herdrSession, metaDir, cityRoot string, setupTimeout, setupMaxTimeout t
 	if setupTimeout <= 0 {
 		setupTimeout = defaultSetupTimeout
 	}
-	return &Provider{c: newClient(herdrSession, cityRoot), metaDir: metaDir, setupTimeout: setupTimeout, setupMaxTimeout: setupMaxTimeout}
+	return &Provider{
+		c:                         newClient(herdrSession, cityRoot),
+		metaDir:                   metaDir,
+		setupTimeout:              setupTimeout,
+		setupMaxTimeout:           setupMaxTimeout,
+		failedStartCleanupTimeout: defaultFailedStartCleanupTimeout,
+	}
 }
 
 // ── ServerLifecycleProvider: own the shared herdr session-server ─────────────
@@ -142,8 +156,21 @@ func (p *Provider) start(ctx context.Context, name string, cfg runtime.Config) e
 	if err != nil {
 		return fmt.Errorf("herdr: place %q: %w", name, err)
 	}
+	placed := agentInfo{PaneID: paneID, TabID: tabID}
+	adopted, err := p.startPlaced(ctx, name, cfg, workDir, placed)
+	if err != nil && !adopted {
+		return p.abandonFailedStart(ctx, name, placed, err)
+	}
+	return err
+}
+
+// startPlaced runs Start's steps after placement: it seeds the sidecar, binds
+// and launches the session in its placed pane, and runs the post-launch
+// orchestration. adopted reports that the launch adopted a live holder of the
+// name, whose pane is not this Start's to tear down.
+func (p *Provider) startPlaced(ctx context.Context, name string, cfg runtime.Config, workDir string, placed agentInfo) (adopted bool, err error) {
 	spec := launchSpecFor(cfg.Command)
-	info := agentInfo{PaneID: paneID, TabID: tabID}
+	info := placed
 	mode := bindModeShell
 	if spec.Kind != "" {
 		mode = bindModeAgent
@@ -160,13 +187,13 @@ func (p *Provider) start(ctx context.Context, name string, cfg runtime.Config) e
 	// new-session initializes from cfg.Env); herdr's sidecar is populated
 	// only by SetMeta. The seed also persists GC_SESSION_ID for ProcessAlive's
 	// session-scoped tree-walk widening (process env survives reparenting).
-	// Stop clears the whole meta dir, so teardown is covered, including a
-	// launch that fails below.
+	// Stop clears the whole meta dir; a Start that fails from here on closes
+	// its placement and clears it itself (abandonFailedStart).
 	if err := p.seedMetaFromEnv(name, cfg.Env); err != nil {
-		return fmt.Errorf("herdr: seed session metadata for %q: %w", name, err)
+		return false, fmt.Errorf("herdr: seed session metadata for %q: %w", name, err)
 	}
 	if err := p.bindPlacement(name, info, mode); err != nil {
-		return fmt.Errorf("herdr: persist pane binding for %q: %w", name, err)
+		return false, fmt.Errorf("herdr: persist pane binding for %q: %w", name, err)
 	}
 	// Clear any unconfirmed-delivery marker a prior life left behind, here
 	// rather than beside the delivery below: Stop wipes the whole sidecar but a
@@ -181,11 +208,11 @@ func (p *Provider) start(ctx context.Context, name string, cfg runtime.Config) e
 	}
 	startupText, err := p.prepareStartupTurn(name, &spec, startupDeliveryText(cfg))
 	if err != nil {
-		return err
+		return false, err
 	}
-	info, adopted, err := p.launchCommand(ctx, name, spec, info)
+	info, adopted, err = p.launchCommand(ctx, name, spec, info)
 	if err != nil {
-		return fmt.Errorf("herdr: start %q: %w", name, err)
+		return adopted, fmt.Errorf("herdr: start %q: %w", name, err)
 	}
 	// Re-persist the binding with the launch's final placement: adoption may
 	// have landed on the live holder's pane rather than the one placed above.
@@ -193,7 +220,7 @@ func (p *Provider) start(ctx context.Context, name string, cfg runtime.Config) e
 	// no registry name exists — herdr ≥0.7.4 clears names on occupant change,
 	// and raw/bare-shell sessions never register one (see panebinding.go).
 	if err := p.bindPlacement(name, info, mode); err != nil {
-		return fmt.Errorf("herdr: persist pane binding for %q: %w", name, err)
+		return adopted, fmt.Errorf("herdr: persist pane binding for %q: %w", name, err)
 	}
 	// Skip every post-launch step when we adopted an already-running holder:
 	// it is a live, already-primed agent whose winning Start already answered
@@ -201,9 +228,49 @@ func (p *Provider) start(ctx context.Context, name string, cfg runtime.Config) e
 	// here could answer an in-session dialog, would double session_setup, and
 	// would inject the startup prime into a working session.
 	if adopted || info.PaneID == "" {
-		return nil
+		return adopted, nil
 	}
-	return p.launchOrchestration(ctx, name, cfg, launchedPane{paneID: info.PaneID, workDir: workDir, mode: mode}, startupText)
+	return false, p.launchOrchestration(ctx, name, cfg, launchedPane{paneID: info.PaneID, workDir: workDir, mode: mode}, startupText)
+}
+
+// abandonFailedStart undoes the placement of a Start that failed after
+// ensurePlacement, so a failed Start leaves no agentless shell pane behind:
+// the reconciler re-Starts a session whose Start failed, and assumes the
+// failed Start removed what it launched, as tmux's cleanupFailedStart does.
+// It closes the placed pane and tab by the ids ensurePlacement returned, never
+// by resolving the name, so a concurrent Start's pane is never touched; a
+// close herdr answers with *_not_found is done. The teardown runs on a ctx of
+// its own, bounded by failedStartCleanupTimeout, because startErr may be
+// Start's own ctx ending.
+//
+// With both closes made, it clears the session's sidecar so the session
+// reads absent, and returns startErr unchanged, so errors.Is and herdr's
+// typed codes still match it.
+func (p *Provider) abandonFailedStart(ctx context.Context, name string, placed agentInfo, startErr error) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.failedStartCleanupTimeout)
+	defer cancel()
+	var closeErrs []error
+	if placed.PaneID != "" {
+		if err := p.closeBoundPane(cleanupCtx, name, placed.PaneID); err != nil && !paneGone(err) {
+			closeErrs = append(closeErrs, fmt.Errorf("closing pane %s: %w", placed.PaneID, err))
+		}
+	}
+	if placed.TabID != "" {
+		if err := p.c.tabClose(cleanupCtx, placed.TabID); err != nil && !paneGone(err) {
+			closeErrs = append(closeErrs, fmt.Errorf("closing tab %s: %w", placed.TabID, err))
+		}
+	}
+	var cleanupErr error
+	if len(closeErrs) > 0 {
+		cleanupErr = fmt.Errorf("herdr: closing placement of failed start %q (pane %s, tab %s): %w", name, placed.PaneID, placed.TabID, errors.Join(closeErrs...))
+	}
+	if err := p.clearMeta(name); err != nil {
+		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("herdr: clearing metadata of failed start %q: %w", name, err))
+	}
+	if cleanupErr != nil {
+		return errors.Join(startErr, cleanupErr)
+	}
+	return startErr
 }
 
 // launchCommand runs the session's command in its placed pane and returns

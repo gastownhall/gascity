@@ -28,7 +28,9 @@ import (
 // prompt_not_ready_always / prompt_not_ready_times and wait_times_out, and
 // enter_rejects_not_ready for a turn typed ahead of the TUI, and
 // marker_above_held_turn for a not-ready line drawn above a turn still in the
-// box; hang for a herdr that never answers; and the startup-dialog screens of
+// box; pane_run_fails for a raw launch herdr rejects; pane_close_fails /
+// pane_close_gone and tab_close_fails / tab_close_gone for a close herdr
+// cannot make or answers is already done; hang for a herdr that never answers; and the startup-dialog screens of
 // startup_dialogs_test.go), a "screen" file that `pane read` returns when no
 // startup-dialog screen applies, and
 // calls.log records every verb so
@@ -233,6 +235,10 @@ agent_prompt)
     printf '%s' '{"result":{"type":"agent_prompted"}}'
   fi ;;
 pane_run)
+  if [ -e "$STATE/pane_run_fails" ]; then
+    echo '{"error":{"code":"internal_error","message":"pane run failed"}}' >&2
+    exit 1
+  fi
   : > "$STATE/busy"
   printf '%s' "$4" | sed -e 's|^exec /bin/sh -c ||' -e "s/^'//" -e "s/'\$//" > "$STATE/rawcmd"
   exit 0 ;;
@@ -259,6 +265,29 @@ tab_list)
   fi ;;
 tab_create)
   printf '%s' '{"result":{"tab":{"tab_id":"t1"},"root_pane":{"pane_id":"%5"}}}' ;;
+pane_close)
+  # pane_close_fails: herdr cannot close the pane; pane_close_gone: the pane
+  # is already gone by the close.
+  if [ -e "$STATE/pane_close_fails" ]; then
+    echo '{"error":{"code":"internal_error","message":"pane close failed"}}' >&2
+    exit 1
+  elif [ -e "$STATE/pane_close_gone" ]; then
+    echo '{"error":{"code":"pane_not_found","message":"pane not found"}}' >&2
+    exit 1
+  fi
+  # The agent dies with its pane.
+  rm -f "$STATE/registered" "$STATE/busy"
+  exit 0 ;;
+tab_close)
+  # tab_close_fails / tab_close_gone: as pane_close, for the tab.
+  if [ -e "$STATE/tab_close_fails" ]; then
+    echo '{"error":{"code":"internal_error","message":"tab close failed"}}' >&2
+    exit 1
+  elif [ -e "$STATE/tab_close_gone" ]; then
+    echo '{"error":{"code":"tab_not_found","message":"tab not found"}}' >&2
+    exit 1
+  fi
+  exit 0 ;;
 pane_read)
   # Startup-dialog screens (startup_dialogs_test.go): the trust dialog holds
   # until an enter lands; trust_stuck pins the cursor on "No, exit" and
@@ -339,6 +368,8 @@ esac
 	// The not-ready retry delay waits for a real agent to finish loading;
 	// against a fake there is nothing to wait for.
 	p.c.rejectDelay = time.Millisecond
+	// Closing a failed Start's placement takes two fake verbs, not seconds.
+	p.failedStartCleanupTimeout = 5 * time.Second
 	return p, state
 }
 
@@ -742,5 +773,60 @@ func TestListRunningSkipsGonePanes(t *testing.T) {
 	got, err := p.ListRunning("gastown__")
 	if err != nil || len(got) != 0 {
 		t.Fatalf("ListRunning = %v, %v; want empty", got, err)
+	}
+}
+
+// A Start that fails after placing its tab closes the pane and the tab it
+// placed and leaves the session absent. Each reconcile tick re-Starts a session
+// whose Start failed, so a placement left behind is one more agentless shell
+// pane per tick (#4914, the unbounded pane spawn).
+func TestStartFailedLaunchClosesPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		flag     string
+		cmd      string
+		wantCode string // herdr's code on the returned error; "" checks only that Start failed
+	}{
+		{"kind launch rejected with no agent registered", "start_not_ready_unregistered", "claude", "agent_not_ready"},
+		{"raw launch rejected", "pane_run_fails", "sleep 3600", "internal_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, state := newFakeHerdrProvider(t)
+			listenHerdrSocket(t, p)
+			setState(t, state, tc.flag)
+			const name = "gastown__worker"
+
+			err := p.Start(context.Background(), name, runtime.Config{Command: tc.cmd, Nudge: "do work"})
+			if err == nil {
+				t.Fatal("test setup: Start succeeded, want the launch to fail")
+			}
+			if got := herdrCodeAnyShape(err); got != tc.wantCode {
+				t.Fatalf("Start = %v (code %q), want the launch failure %q unchanged", err, got, tc.wantCode)
+			}
+			assertFailedStartClosedPlacement(t, p, state, name)
+		})
+	}
+}
+
+// assertFailedStartClosedPlacement checks a failed Start's teardown: after the
+// launch, the fake recorded `pane close %5` and then `tab close t1`, the
+// session reads absent, and the sidecar holds no pane binding.
+func assertFailedStartClosedPlacement(t *testing.T, p *Provider, state, name string) {
+	t.Helper()
+	calls := fakeCalls(t, state)
+	launch := strings.LastIndex(calls, "agent start")
+	if raw := strings.LastIndex(calls, "pane run"); raw > launch {
+		launch = raw
+	}
+	paneClose := strings.Index(calls, "pane close %5")
+	tabClose := strings.Index(calls, "tab close t1")
+	if launch < 0 || paneClose < launch || tabClose < paneClose {
+		t.Fatalf("failed Start did not close its placed pane %%5 and then its tab t1 after the launch:\n%s", calls)
+	}
+	if p.IsRunning(name) {
+		t.Fatal("IsRunning = true after a failed Start; the reconciler reads it as a started session")
+	}
+	if pane, _ := p.GetMeta(name, metaBoundPane); pane != "" {
+		t.Fatalf("sidecar still binds pane %q after a failed Start", pane)
 	}
 }
