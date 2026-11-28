@@ -210,12 +210,8 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		_ = waitForDeletion(ctx, p.ops, pod.Name, 30*time.Second)
 	}
 
-	// A staged pod bootstraps its city from the controller's canonical state,
-	// so refuse a ledger target that bootstrap cannot use before any pod exists.
-	if !p.prebaked && cfg.Env["GC_CITY"] != "" {
-		if err := validateStagedLedgerInput(cfg, p.managedServiceHost, p.managedServicePort); err != nil {
-			return fmt.Errorf("session %q has no usable ledger input: %w", name, err)
-		}
+	if err := p.checkStagedLedgerInput(name, cfg); err != nil {
+		return err
 	}
 
 	// Build and create pod.
@@ -258,15 +254,9 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		return fmt.Errorf("waiting for pod %q: %w", podName, err)
 	}
 
-	if !p.prebaked {
-		// Initialize the city inside the pod.
-		if ctrlCity != "" {
-			skipRel := cityTemplateSkipRel(workDirStaged, ctrlCity, cfg.WorkDir)
-			if err := initCityInPod(ctx, p.ops, podName, ctrlCity, skipRel); err != nil {
-				cleanup("city bootstrap failed")
-				return fmt.Errorf("initializing city in pod for session %q: %w", name, err)
-			}
-		}
+	if err := p.bootstrapStagedCity(ctx, name, podName, cfg, workDirStaged); err != nil {
+		cleanup("city bootstrap failed")
+		return err
 	}
 
 	// Record the pod as a remote stage of the controller's city, staged and
@@ -1013,6 +1003,32 @@ func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel s
 	// files, and initBeadsInPod points them at the projected endpoint.
 	_, err := ops.execInPod(ctx, podName, "agent", podCityInitCommand(), nil)
 	return err
+}
+
+// checkStagedLedgerInput refuses, before any pod exists, a staged session whose
+// controller-side state gives the in-pod city bootstrap no usable ledger target.
+func (p *Provider) checkStagedLedgerInput(name string, cfg runtime.Config) error {
+	if p.prebaked || cfg.Env["GC_CITY"] == "" {
+		return nil
+	}
+	if err := validateStagedLedgerInput(cfg, p.managedServiceHost, p.managedServicePort); err != nil {
+		return fmt.Errorf("session %q has no usable ledger input: %w", name, err)
+	}
+	return nil
+}
+
+// bootstrapStagedCity initializes the city inside a staged pod. A failure is
+// returned, never logged away: a pod without its city is not a runnable session.
+func (p *Provider) bootstrapStagedCity(ctx context.Context, name, podName string, cfg runtime.Config, workDirStaged bool) error {
+	ctrlCity := cfg.Env["GC_CITY"]
+	if p.prebaked || ctrlCity == "" {
+		return nil
+	}
+	skipRel := cityTemplateSkipRel(workDirStaged, ctrlCity, cfg.WorkDir)
+	if err := initCityInPod(ctx, p.ops, podName, ctrlCity, skipRel); err != nil {
+		return fmt.Errorf("initializing city in pod for session %q: %w", name, err)
+	}
+	return nil
 }
 
 // podInitExternalTargetEnv names the variables gc init reads as a request for
