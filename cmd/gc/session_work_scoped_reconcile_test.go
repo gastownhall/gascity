@@ -79,9 +79,10 @@ func forEachReconcilerMode(t *testing.T, f parityFixture, check func(t *testing.
 	})
 }
 
-// workScopedRow is a work-scoped session row of the worker template, created
-// by an API agent create, in state, with meta.
-func workScopedRow(id, state string, meta ...string) beads.Bead {
+// workScopedRow is the work-scoped session row gc-1 of the worker template,
+// created by an API agent create, in state, with meta.
+func workScopedRow(state string, meta ...string) beads.Bead {
+	const id = "gc-1"
 	base := []string{
 		"template", "worker", "state", state, "session_name", workScopedName, "agent_name", workScopedName,
 		"session_origin", "ephemeral", session.WorkScopedMetadataKey, "true", "generation", "1",
@@ -102,7 +103,7 @@ func TestWorkScopedRowKeepsItsIdentity(t *testing.T) {
 	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
 	for _, alias := range []string{"", "helper"} {
 		t.Run("alias="+alias, func(t *testing.T) {
-			row := workScopedRow("gc-1", "awake", "last_woke_at", at(-time.Minute), "alias", alias)
+			row := workScopedRow("awake", "last_woke_at", at(-time.Minute), "alias", alias)
 			f := parityFixture{
 				Name:     "work-scoped identity",
 				Rows:     []parityRow{row},
@@ -142,7 +143,7 @@ func TestWorkScopedAsyncCreateStartsWithoutDemand(t *testing.T) {
 	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
 	f := parityFixture{
 		Name: "work-scoped pending create",
-		Rows: []parityRow{workScopedRow("gc-1", "creating", "pending_create_claim", "true", "pending_create_started_at", at(0))},
+		Rows: []parityRow{workScopedRow("creating", "pending_create_claim", "true", "pending_create_started_at", at(0))},
 	}
 	forEachReconcilerMode(t, f, func(t *testing.T, w workScopedWorld) {
 		for range 3 {
@@ -200,7 +201,7 @@ func TestSessionDifferential_WorkScopedIdleRowReclaimed(t *testing.T) {
 		t.Run("alias="+alias, func(t *testing.T) {
 			f := parityFixture{
 				Name:     "work-scoped idle row",
-				Rows:     []parityRow{workScopedRow("gc-1", "awake", "alias", alias, "last_woke_at", at(-time.Hour))},
+				Rows:     []parityRow{workScopedRow("awake", "alias", alias, "last_woke_at", at(-time.Hour))},
 				Work:     []parityRow{workFor("gw-done", workScopedName, "closed")},
 				Runtimes: []simRuntime{{id: "gc-1", epoch: "1", token: "tok-gc-1"}},
 			}
@@ -212,6 +213,47 @@ func TestSessionDifferential_WorkScopedIdleRowReclaimed(t *testing.T) {
 				}
 				if w.running(workScopedName) {
 					t.Errorf("row closed with its runtime still running")
+				}
+			})
+		})
+	}
+}
+
+// Covers AC-5: a work-scoped row past its windows that holds in_progress work,
+// or ready open work assigned to it, is neither drained nor closed; once that
+// work closes it is reclaimed as an idle one.
+func TestWorkScopedRowWithWorkIsKeptUntilTheWorkCloses(t *testing.T) {
+	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
+	for _, tc := range []struct{ name, status, assignee string }{
+		{"in_progress by session name", "in_progress", workScopedName},
+		{"ready open by session name", "open", workScopedName},
+		{"in_progress by bead id", "in_progress", "gc-1"},
+		{"ready open by alias", "open", "helper"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := parityFixture{
+				Name:     "work-scoped row with work",
+				Rows:     []parityRow{workScopedRow("awake", "alias", "helper", "last_woke_at", at(-time.Hour))},
+				Work:     []parityRow{workFor("gw-1", tc.assignee, tc.status)},
+				Runtimes: []simRuntime{{id: "gc-1", epoch: "1", token: "tok-gc-1"}},
+			}
+			forEachReconcilerMode(t, f, func(t *testing.T, w workScopedWorld) {
+				for range 6 {
+					w.step(t)
+					got := w.row(t, "gc-1")
+					if got.Status == "closed" || !w.running(workScopedName) || w.draining(t, "gc-1") {
+						t.Fatalf("row holding %s work reclaimed: status=%s running=%t draining=%t",
+							tc.status, got.Status, w.running(workScopedName), w.draining(t, "gc-1"))
+					}
+					w.advance(time.Minute)
+				}
+				if err := w.store().Close("gw-1"); err != nil {
+					t.Fatalf("close work: %v", err)
+				}
+				if !reclaimWorkScoped(t, w, 12) {
+					got := w.row(t, "gc-1")
+					t.Fatalf("row not reclaimed after its work closed: status=%s running=%t draining=%t",
+						got.Status, w.running(workScopedName), w.draining(t, "gc-1"))
 				}
 			})
 		})
