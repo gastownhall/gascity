@@ -499,7 +499,7 @@ validation error:
   `step.check.check: unsupported key "<key>" (expected mode, path, or
   timeout)`.
 - `retry`: `max_attempts` ≥ 1; `on_exhausted` must be `hard_fail` or
-  `soft_fail`.
+  `soft_fail`; `on_hard_fail` must be `fail` or `hold`.
 - `drain`: see section 3.3 for field constraints and incompatibilities.
 - `timeout` must be a positive Go duration and requires `check`.
 - Loops (validated during control-flow expansion): `body` non-empty;
@@ -904,6 +904,7 @@ orchestrator classifies as transient failures.
 |---|---|
 | `max_attempts` | Total attempts including the first (≥ 1) |
 | `on_exhausted` | Terminal outcome when the budget is exhausted: `hard_fail` (default) or `soft_fail` |
+| `on_hard_fail` | What a hard-classified failure does before the budget is spent: `fail` (default — close the control immediately) or `hold` (keep the control open for an operator) |
 
 ```toml
 formula = "retry-fetch"
@@ -936,13 +937,25 @@ The control bead keeps the original step ID (kind `retry`); attempts are
 - **pass** — the control closes `gc.outcome = pass`, copying the attempt's
   `gc.output_json` and non-`gc.*` metadata upward.
 - **hard** — the control closes `gc.outcome = fail` with
-  `gc.final_disposition = hard_fail`; no further attempts.
+  `gc.final_disposition = hard_fail`; no further attempts, unless
+  `on_hard_fail = "hold"` holds the control for an operator (below).
 - **transient** — with budget left, the orchestrator spawns the next
   attempt; at `max_attempts`, exhaustion applies `on_exhausted`:
   `hard_fail` closes the control `gc.outcome = fail` and
   `gc.final_disposition = hard_fail`; `soft_fail` closes it
   `gc.outcome = pass` with `gc.final_disposition = soft_fail` so
   downstream work continues with degraded coverage.
+
+With `on_hard_fail = "hold"`, a hard-classified failure does not close the
+control: the orchestrator records `gc.held_attempt` on it and answers every
+sweep with a drift-pending refusal naming the failure reason, keeping every
+dependent blocked and the run live until an operator decides. The decision
+verb is `gc convoy release <control-bead-id> --retry` — grant exactly one
+more attempt, regardless of `max_attempts`, classified as usual, so a later
+hard failure holds again — or `--fail`, which settles the run exactly as
+the hold never happened. A canceled or settled root still wins over both:
+the control closes as canceled/skipped, hold or recorded release
+notwithstanding.
 
 `retry` must not be combined with `check`, `loop`, `on_complete`, `gate`,
 `expand`, or `children`.
