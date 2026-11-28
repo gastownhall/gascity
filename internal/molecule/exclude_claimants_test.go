@@ -174,3 +174,107 @@ func TestInstantiateRootMetadataExclusionUnionsAuthored(t *testing.T) {
 		})
 	}
 }
+
+// Attach hands the attach bead's exclusion set to every attempt bead it
+// creates, the executable attempt root included, keeping each step's own
+// authored members. Both create paths and the fenced (epoch) path are covered.
+func TestAttachInheritsAttachBeadExclusion(t *testing.T) {
+	cases := []struct {
+		name       string
+		graphApply bool
+		epoch      int
+	}{
+		{"per-bead", false, 0},
+		{"graph-apply", true, 0},
+		{"fenced", false, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withGraphApply(t, tc.graphApply)
+			store := beads.NewMemStore()
+			root, err := store.Create(beads.Bead{Title: "Workflow", Type: "task", Metadata: map[string]string{
+				beadmeta.KindMetadataKey:             beadmeta.KindWorkflow,
+				beadmeta.ExcludeClaimantsMetadataKey: "alice",
+			}})
+			if err != nil {
+				t.Fatalf("create root: %v", err)
+			}
+			controlMeta := map[string]string{
+				beadmeta.RootBeadIDMetadataKey:       root.ID,
+				beadmeta.ExcludeClaimantsMetadataKey: "alice",
+			}
+			if tc.epoch > 0 {
+				controlMeta[beadmeta.ControlEpochMetadataKey] = "1"
+			}
+			control, err := store.Create(beads.Bead{Title: "Retry", Type: "task", ParentID: root.ID, Metadata: controlMeta})
+			if err != nil {
+				t.Fatalf("create control: %v", err)
+			}
+			recipe := makeWorkflowRecipe("attempt", "run", "check")
+			recipe.Steps[1].Metadata = map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "bob"}
+
+			result, err := Attach(context.Background(), beadstest.GraphMolecule(store), recipe, control.ID, AttachOptions{ExpectedEpoch: tc.epoch})
+			if err != nil {
+				t.Fatalf("Attach: %v", err)
+			}
+			want := map[string]string{
+				"attempt":       "alice",
+				"attempt.run":   "alice,bob",
+				"attempt.check": "alice",
+			}
+			if len(result.IDMapping) != len(want) {
+				t.Fatalf("IDMapping = %v, want steps %v", result.IDMapping, want)
+			}
+			for stepID, wantValue := range want {
+				b, err := store.Get(result.IDMapping[stepID])
+				if err != nil {
+					t.Fatalf("get %s: %v", stepID, err)
+				}
+				if got := b.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != wantValue {
+					t.Fatalf("attempt bead %s %s = %q, want %q", stepID, beadmeta.ExcludeClaimantsMetadataKey, got, wantValue)
+				}
+			}
+		})
+	}
+}
+
+// InstantiateFragment hands the workflow root's exclusion set to every
+// fragment bead, with or without a priority override, in both create paths.
+func TestInstantiateFragmentInheritsRootExclusion(t *testing.T) {
+	for _, graphApply := range []bool{false, true} {
+		for _, override := range []*int{nil, priorityPtr(3)} {
+			withGraphApply(t, graphApply)
+			store := beads.NewMemStore()
+			root, err := store.Create(beads.Bead{Title: "Workflow", Type: "task", Priority: priorityPtr(1), Metadata: map[string]string{
+				beadmeta.KindMetadataKey:             beadmeta.KindWorkflow,
+				beadmeta.ExcludeClaimantsMetadataKey: "alice",
+			}})
+			if err != nil {
+				t.Fatalf("create root: %v", err)
+			}
+			recipe := &formula.FragmentRecipe{
+				Steps: []formula.RecipeStep{
+					{ID: "frag.scope", Title: "Scope", Type: "task"},
+					{ID: "frag.work", Title: "Work", Type: "task", Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "bob"}},
+				},
+				Deps: []formula.RecipeDep{{StepID: "frag.work", DependsOnID: "frag.scope", Type: "blocks"}},
+			}
+			result, err := InstantiateFragment(context.Background(), beadstest.GraphMolecule(store), recipe, FragmentOptions{RootID: root.ID, PriorityOverride: override})
+			if err != nil {
+				t.Fatalf("graphApply=%v override=%v InstantiateFragment: %v", graphApply, override, err)
+			}
+			for stepID, wantValue := range map[string]string{"frag.scope": "alice", "frag.work": "alice,bob"} {
+				b, err := store.Get(result.IDMapping[stepID])
+				if err != nil {
+					t.Fatalf("get %s: %v", stepID, err)
+				}
+				if got := b.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != wantValue {
+					t.Fatalf("graphApply=%v override=%v fragment bead %s %s = %q, want %q", graphApply, override != nil, stepID, beadmeta.ExcludeClaimantsMetadataKey, got, wantValue)
+				}
+			}
+			if v, ok := recipe.Steps[0].Metadata[beadmeta.ExcludeClaimantsMetadataKey]; ok {
+				t.Fatalf("caller fragment recipe gained %s=%q", beadmeta.ExcludeClaimantsMetadataKey, v)
+			}
+		}
+	}
+}

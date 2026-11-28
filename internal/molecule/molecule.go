@@ -382,6 +382,9 @@ func Attach(ctx context.Context, store beads.MoleculeTarget, recipe *formula.Rec
 			recipe.Steps[i].Metadata[beadmeta.RootStoreRefMetadataKey] = rootStoreRef
 		}
 	}
+	// Every attempt bead, the executable attempt root included, inherits the
+	// attach bead's claimant exclusions.
+	inheritExclusions(recipe.Steps, parentBead.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
 
 	// Stamp idempotency key on the root step.
 	if opts.IdempotencyKey != "" && len(recipe.Steps) > 0 {
@@ -1189,12 +1192,14 @@ func InstantiateFragment(ctx context.Context, store beads.MoleculeTarget, recipe
 		return nil, err
 	}
 	opts.nativeStepTopologyPrepared = true
+	root, err := store.Get(opts.RootID)
+	if err != nil {
+		return nil, fmt.Errorf("loading root bead %s: %w", opts.RootID, err)
+	}
+	// Every fragment bead inherits the workflow root's claimant exclusions.
+	inheritExclusions(recipe.Steps, root.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
 	priorityOverride := clonePriority(opts.PriorityOverride)
 	if priorityOverride == nil {
-		root, err := store.Get(opts.RootID)
-		if err != nil {
-			return nil, fmt.Errorf("loading root bead %s: %w", opts.RootID, err)
-		}
 		priorityOverride = clonePriority(root.Priority)
 	}
 	if IsGraphApplyEnabled() {
