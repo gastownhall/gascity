@@ -113,6 +113,8 @@ exit 0
 		"BD_BIN=" + filepath.Join(binDir, "bd") + "\n" +
 		strings.Join([]string{
 			extractShellFunction(t, src, "valid_sql_name"),
+			extractShellFunction(t, src, "trace_bd_argv"),
+			extractShellFunction(t, src, "dolt_client"),
 			extractShellFunction(t, src, "server_sql"),
 			extractShellFunction(t, src, "bd_runtime_schema_ready"),
 			extractShellFunction(t, src, "bd_runtime_schema_cursor"),
