@@ -2396,6 +2396,34 @@ func TestSyncSessionBeads_APICreatedAgentSessionKeepsEphemeralOrigin(t *testing.
 	}
 }
 
+// TestSyncSessionBeads_UnmarkedLegacyAgentRowStillRewrittenToManual pins the
+// unchanged half of the classifier's contract: an adhoc agent-session row
+// WITHOUT the session_origin_explicit marker — any row created before the
+// marker existed — is still reclassified by the legacy-manual classifier, its
+// origin rewritten to manual and a start env derived from it exporting
+// GC_SESSION_ORIGIN=manual. The #5009 fix narrows to rows whose creator chose
+// the origin; this row passes before and after it by design.
+func TestSyncSessionBeads_UnmarkedLegacyAgentRowStillRewrittenToManual(t *testing.T) {
+	for pass, got := range syncAgentSeatRowTwice(t, false) {
+		if origin := got.Metadata["session_origin"]; origin != "manual" {
+			t.Fatalf("pass %d: session_origin = %q after sync, want manual (unmarked row)", pass+1, origin)
+		}
+		if marked := got.Metadata[session.SessionOriginExplicitMetadataKey]; marked != "" {
+			t.Fatalf("pass %d: sync stamped session_origin_explicit = %q, want none (sync never authors it)", pass+1, marked)
+		}
+		if v := got.Metadata["pool_managed"]; v != "" {
+			t.Fatalf("pass %d: pool_managed = %q, want empty", pass+1, v)
+		}
+		if v := got.Metadata["pool_slot"]; v != "" {
+			t.Fatalf("pass %d: pool_slot = %q, want empty", pass+1, v)
+		}
+		env := session.RuntimeEnvWithSessionContext(sessionInfoFromBead(got), 1, 1, "tok")
+		if origin := env["GC_SESSION_ORIGIN"]; origin != "manual" {
+			t.Fatalf("pass %d: RuntimeEnvWithSessionContext GC_SESSION_ORIGIN = %q, want manual", pass+1, origin)
+		}
+	}
+}
+
 func TestSyncSessionBeads_UpdatesNamedModeForWizardMayor(t *testing.T) {
 	cityPath := t.TempDir()
 	store := beads.NewMemStore()
