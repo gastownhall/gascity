@@ -525,6 +525,28 @@ migration_target = "P0.1"
 expires = "2026-12-31"
 
 [[medium]]
+package_dir = "scripts"
+package_name = "scripts_test"
+owner = "TestWindowsCompileJobDiscoversAllPackagesAndPropagatesFailures"
+resources = ["subprocess"]
+owner_bead = "ga-c6388sbg"
+invariant = "the checked-in Windows compile job selects complete module package sets and propagates compiler failures"
+resource_owner = "one lexical CommandContext runs the actual job shell in an owned module fixture with a private recording Go CLI double, synthetic inputs, bounded execution and no compiler/network/credential access"
+migration_target = "retain the real shell selection and exit-status boundary; real Windows Actions proof remains separate"
+expires = "2026-12-31"
+
+[[medium]]
+package_dir = "scripts"
+package_name = "scripts_test"
+owner = "TestWindowsRequiredAggregatesRejectNonSuccess"
+resources = ["subprocess"]
+owner_bead = "ga-c6388sbg"
+invariant = "the actual required aggregate scripts fail closed on every non-success Windows result"
+resource_owner = "one lexical CommandContext executes each checked-in aggregate script with owned summary paths, synthetic NEEDS_JSON, a private environment and a bounded deadline; no live Actions or repository setting is changed"
+migration_target = "retain execution of the exact source aggregate rather than duplicating its decision algorithm"
+expires = "2026-12-31"
+
+[[medium]]
 package_dir = "tools/nogo/nolinttest"
 package_name = "nolinttest_test"
 owner = "TestNolintNeverSuppressesStoreclass"
