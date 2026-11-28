@@ -2339,7 +2339,9 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 		// Configured named sessions never carry a pool slot (cleared above).
 		// Backfilling here would re-derive one from a numeric name suffix
 		// (deputy-2 -> 2) and flap the bead against that clear every tick.
-		if !isConfiguredNamed && b.Metadata["pool_slot"] == "" {
+		// A work-scoped row keeps no slot either: its adhoc identity is not
+		// a pool seat (#6794).
+		if !isConfiguredNamed && !isWorkScopedSessionBead(b) && b.Metadata["pool_slot"] == "" {
 			queuePoolSlotMeta := queueMeta
 			if needsAliasSync && isManagedPool && isPoolInstance {
 				queuePoolSlotMeta = queueAliasGuardedMeta
@@ -2847,6 +2849,11 @@ func syncDesiredPoolSlots(
 	desiredByTemplate := make(map[string][]string)
 	for sn, tp := range desiredState {
 		if tp.ManualSession {
+			continue
+		}
+		if idx, ok := indexBySessionName[sn]; ok && isWorkScopedSessionBead(openBeads[idx]) {
+			// A work-scoped row keeps its own adhoc identity: it takes no
+			// pool slot and no pool-managed stamp (#6794).
 			continue
 		}
 		if strings.TrimSpace(tp.ConfiguredNamedIdentity) != "" {

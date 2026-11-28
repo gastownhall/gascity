@@ -2462,3 +2462,39 @@ func TestIdlePaceHoldsOnlyIdleProbes(t *testing.T) {
 		t.Fatalf("a no-wake-reason begin after an idle probe: admitted %v; want the begin", admitted)
 	}
 }
+
+// TestWorkScopedAsyncCreateStartsWithoutDemand pins issue #6794's start
+// half in both reconcilers: an API agent-session create of a multi-session
+// template (work_scoped, live pending-create lease) launches with zero pool
+// demand. At base the pool-wants-0 guard drops the row from desired and the
+// create never completes.
+func TestWorkScopedAsyncCreateStartsWithoutDemand(t *testing.T) {
+	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
+	row := sessionRow("gc-w",
+		"template", "worker", "state", "creating", "session_name", "s-gc-w",
+		"agent_name", "worker-adhoc-1", "alias", "worker-adhoc-1",
+		"session_origin", "ephemeral", "work_scoped", "true",
+		"pending_create_claim", "true", "pending_create_started_at", at(-10*time.Second),
+		"generation", "1")
+	f := parityFixture{
+		Name: "work-scoped async create starts without demand",
+		Rows: []parityRow{row},
+		City: func() *config.City { return workerCity(3) },
+	}
+	cityPath := t.TempDir()
+	rows := f.beads()
+	for _, world := range []struct {
+		name string
+		run  func(t *testing.T) parityOutcome
+	}{
+		{"legacy", func(t *testing.T) parityOutcome { return legacyParity(t, f, cityPath, rows) }},
+		{"v2", func(t *testing.T) parityOutcome { return v2Parity(t, f, cityPath, rows) }},
+	} {
+		t.Run(world.name, func(t *testing.T) {
+			out := world.run(t)
+			if out.actions["Start s-gc-w"] == 0 {
+				t.Fatalf("%s never started the work-scoped pending create at zero demand (actions: %v)", world.name, out.actions)
+			}
+		})
+	}
+}

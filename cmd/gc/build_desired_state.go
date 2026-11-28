@@ -3965,8 +3965,11 @@ func classifyOverlaySession(
 		// Pool-managed beads are controller-created capacity. A pending
 		// or creating bead that the pool pass did not select is stale
 		// capacity, not a reason to spawn a worker with an empty hook.
+		// A work-scoped pending create is not controller capacity: an API
+		// create of a multi-session template (#6794), it must launch
+		// without scale demand.
 		controllerManagedPool := info.PoolManaged ||
-			strings.TrimSpace(info.PoolSlot) != "" || pendingCreate
+			strings.TrimSpace(info.PoolSlot) != "" || (pendingCreate && !info.WorkScoped)
 		if controllerManagedPool && isDrainedSessionInfo(info) {
 			return v
 		}

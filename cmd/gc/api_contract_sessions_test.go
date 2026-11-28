@@ -319,3 +319,52 @@ func derefSlice[T any](p *[]T) []T {
 	}
 	return *p
 }
+
+// TestContract_AgentSessionCreate_StaysWorkScopedAcrossTicks pins the
+// dispatch-lifecycle half of issue #6794: an API agent-session create of a
+// multi-session template is work-scoped ephemeral capacity, not a manual
+// conversation. Two creates each complete through a full controller
+// reconcile, so the rows are read after two or more ticks: at base the
+// first tick reclassifies such a row as manual (the leak this kills).
+func TestContract_AgentSessionCreate_StaysWorkScopedAcrossTicks(t *testing.T) {
+	h := newContractHarness(t)
+
+	first := h.createAgentSession(t, "work-scoped one")
+	// A second create completes through another full reconcile pass, so the
+	// assertions below run after two or more ticks, not just the create.
+	second := h.createAgentSession(t, "work-scoped two")
+
+	rows := h.cs.Stores().Sessions().Store
+	for _, created := range []genclient.SessionResponse{first, second} {
+		bead, err := rows.Get(created.Id)
+		if err != nil {
+			t.Fatalf("read session row %s: %v", created.Id, err)
+		}
+		if got := bead.Metadata["session_origin"]; got != "ephemeral" {
+			t.Fatalf("session %s session_origin = %q, want ephemeral: a work-scoped row never reclassifies as manual", created.Id, got)
+		}
+		if got := bead.Metadata["work_scoped"]; got != "true" {
+			t.Fatalf("session %s work_scoped = %q, want true: metadata %v", created.Id, got, bead.Metadata)
+		}
+		if got := bead.Metadata["pool_managed"]; got == "true" {
+			t.Fatalf("session %s pool_managed = true: API creation confers no pool ownership", created.Id)
+		}
+		if got := bead.Metadata["pool_slot"]; got != "" {
+			t.Fatalf("session %s pool_slot = %q, want unset", created.Id, got)
+		}
+	}
+
+	// The start environment carries the resolved origin, which the
+	// pool-demand hook gate reads (TestCmdHookPoolDemandOriginGate): at base
+	// the reclassified row starts manual and the gate refuses it work.
+	for _, call := range h.sp.SnapshotCalls() {
+		if call.Method != "Start" || call.Name != first.SessionName {
+			continue
+		}
+		if got := call.Config.Env["GC_SESSION_ORIGIN"]; got != "ephemeral" {
+			t.Fatalf("start env GC_SESSION_ORIGIN = %q, want ephemeral", got)
+		}
+		return
+	}
+	t.Fatalf("no recorded Start of %s", first.SessionName)
+}
