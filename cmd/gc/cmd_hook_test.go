@@ -2188,6 +2188,41 @@ func TestCmdHookAPICreatedAgentSeatClaimsRoutedWorkAfterSync(t *testing.T) {
 	}
 }
 
+// TestCmdHookManualSessionGetsNoRoutedWorkAfterSync pins the other side of
+// #5009's fix: a genuine manual session (`gc session new`, or a kind=provider
+// create: session_origin=manual, alias other than the probe target) keeps
+// origin=manual through a controller pass, so its default gc hook's origin
+// gate exits before the routed-pool tier and returns no work, even with
+// ready routed work available. The explicit-origin marker never makes a
+// manual row ephemeral.
+func TestCmdHookManualSessionGetsNoRoutedWorkAfterSync(t *testing.T) {
+	disableManagedDoltRecoveryForTest(t)
+	for _, tc := range []struct {
+		name string
+		meta map[string]string
+	}{
+		{name: "gc session new", meta: map[string]string{"session_origin": "manual", "alias": "worker-adhoc-manual"}},
+		{name: "manual with stray marker", meta: map[string]string{"session_origin": "manual", "alias": "worker-adhoc-manual", "session_origin_explicit": "true"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newSyncedSeatHookFixture(t)
+			got, code, stdout, routed := fx.syncRowThenHook(t, tc.meta)
+			if origin := got.Metadata["session_origin"]; origin != "manual" {
+				t.Errorf("session_origin after sync = %q, want manual", origin)
+			}
+			if code != 1 {
+				t.Errorf("cmdHook() = %d, want 1 (no work); stdout=%q", code, stdout)
+			}
+			if routed {
+				t.Errorf("routed-pool tier query (gc.routed_to=worker) ran for a manual session")
+			}
+			if strings.Contains(stdout, `"pool-work"`) {
+				t.Errorf("manual session was handed routed pool work; stdout=%q", stdout)
+			}
+		})
+	}
+}
+
 // TestCmdHookClaimSuffixedPoolWorkerDoesNotAdoptBareTemplateInProgressWork is
 // the ga-80pen8 end-to-end regression: "builder" is BOTH a [[named_session]]
 // holder's own identity AND a pool template shared by suffixed instances
