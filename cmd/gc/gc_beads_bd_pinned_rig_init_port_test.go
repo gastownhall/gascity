@@ -204,3 +204,45 @@ func TestGcBeadsBdExplicitInitEndpointHosts(t *testing.T) {
 		})
 	}
 }
+
+// TestGcBeadsBdStateFirstPortOutsideExplicitInit pins that the explicit
+// endpoint marker changes init alone: an init without it (or with "1") and a
+// health op with it still take allocate_port's managed answer over
+// GC_DOLT_PORT, so long-lived agents keep their stale-port protection.
+func TestGcBeadsBdStateFirstPortOutsideExplicitInit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		op     string
+		marker []string
+	}{
+		{name: "init without marker", op: "init"},
+		{name: "init with managed-local marker", op: "init", marker: []string{"GC_DOLT_MANAGED_LOCAL=1"}},
+		{name: "health with explicit marker", op: "health", marker: []string{"GC_DOLT_MANAGED_LOCAL=0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := append([]string{
+				"GC_DOLT_HOST=127.0.0.1",
+				"GC_DOLT_PORT=" + pinnedRigTestRigPort,
+			}, tc.marker...)
+			run := runPinnedRigGcBeadsBd(t, pinnedRigScriptOptions{op: tc.op, env: env})
+			if !strings.Contains(run.helperLog, "dolt-state allocate-port") {
+				t.Fatalf("%s did not ask the gc helper for the managed port:\nhelper log:\n%s\nscript output:\n%s", tc.op, run.helperLog, run.out)
+			}
+			if strings.Contains(run.doltLog, "--port "+pinnedRigTestRigPort) || strings.Contains(run.out, ":"+pinnedRigTestRigPort) {
+				t.Fatalf("%s used GC_DOLT_PORT %s instead of the managed port:\ndolt log:\n%s\nscript output:\n%s", tc.op, pinnedRigTestRigPort, run.doltLog, run.out)
+			}
+			if tc.op == "init" {
+				if run.err != nil {
+					t.Fatalf("gc-beads-bd init failed: %v\n%s", run.err, run.out)
+				}
+				assertEveryDoltCallTargets(t, run, "127.0.0.1", pinnedRigTestManagedPort)
+				return
+			}
+			// Nothing listens on the managed port, so health fails naming the
+			// endpoint it probed.
+			if !strings.Contains(run.out, "127.0.0.1:"+pinnedRigTestManagedPort) && !strings.Contains(run.doltLog, "--port "+pinnedRigTestManagedPort) {
+				t.Fatalf("health did not probe the managed port %s:\ndolt log:\n%s\nscript output:\n%s", pinnedRigTestManagedPort, run.doltLog, run.out)
+			}
+		})
+	}
+}
