@@ -629,6 +629,19 @@ step bead and compiles a `waits-for` dependency edge on the spawner step,
 treated as readiness-blocking. Other gate types and the `waits_for` mode
 distinction have no runtime consumer (section 4).
 
+**Parking on a gate at run time.** A step that learns while it runs that it
+must wait for a person declares the wait itself: it creates a human gate that
+blocks its own step bead (`gc bd gate create --type=human --blocks <step>
+--reason "<question>"`), then ends its turn and acks drain. The step stays
+`in_progress` and assigned to the session. A pool session parked this way
+sleeps keeping its claim and its work directory; when the gate closes, the
+orchestrator wakes it in that directory to continue the step, and the work
+ladder never nudges, recycles, or escalates it while it sleeps. A parked
+session holds its claim for at most 24 hours, and only while its pool has a
+free slot; past that, the claim goes back to its route and the step can run
+again in a fresh session. So a step's prompt must check for a gate on its step
+that is already closed, and read its answer, before it asks again.
+
 **Preview.** `gc formula show <name>` renders the compiled recipe. For the
 minimal formula of section 0 (five authored steps render as six):
 
