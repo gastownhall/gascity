@@ -245,3 +245,78 @@ func TestHeldRetryControlKeepsRunLive(t *testing.T) {
 		}
 	}
 }
+
+// TestHeldRetryControlYieldsToCanceledOrSettledRoot covers AC-7: a canceled or
+// settled root wins over the hold and over a recorded release.
+// closeOrphanedControl runs before the retry kind switch, so the control
+// closes as canceled/skipped with no spawn whether or not an operator had
+// already recorded a retry release.
+func TestHeldRetryControlYieldsToCanceledOrSettledRoot(t *testing.T) {
+	t.Parallel()
+
+	cancelRoot := func(t *testing.T, store beads.Store, root beads.Bead) {
+		t.Helper()
+		if err := store.SetMetadataBatch(root.ID, map[string]string{beadmeta.CancelRequestedMetadataKey: "stop"}); err != nil {
+			t.Fatalf("stamp cancel: %v", err)
+		}
+	}
+	settleRoot := func(t *testing.T, store beads.Store, root beads.Bead) {
+		t.Helper()
+		if err := store.SetMetadataBatch(root.ID, map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass}); err != nil {
+			t.Fatalf("stamp outcome: %v", err)
+		}
+		if err := store.Close(root.ID); err != nil {
+			t.Fatalf("close root: %v", err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		setRoot    func(*testing.T, beads.Store, beads.Bead)
+		wantMeta   string
+		wantAction string
+	}{
+		{name: "canceled root", setRoot: cancelRoot, wantMeta: beadmeta.OutcomeCanceled, wantAction: "canceled-workflow"},
+		{name: "settled root", setRoot: settleRoot, wantMeta: beadmeta.OutcomeSkipped, wantAction: "settled-workflow"},
+	} {
+		for _, release := range []string{"", beadmeta.HoldReleaseRetry} {
+			t.Run(tc.name+" release="+release, func(t *testing.T) {
+				t.Parallel()
+				store := beads.NewMemStore()
+				root, control := newHeldRetryFixture(t, store, map[string]string{
+					beadmeta.RootStoreRefMetadataKey: "city:test",
+				})
+				if err := sweepRetryControl(t, store, control.ID); !errors.Is(err, ErrControlDriftPending) {
+					t.Fatalf("hold sweep error = %v, want ErrControlDriftPending", err)
+				}
+				tc.setRoot(t, store, root)
+				if release != "" {
+					if err := store.SetMetadataBatch(control.ID, map[string]string{
+						beadmeta.HoldReleaseMetadataKey:        release,
+						beadmeta.HoldReleaseAttemptMetadataKey: "1",
+					}); err != nil {
+						t.Fatalf("stamp release: %v", err)
+					}
+				}
+
+				result, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, control.ID), ProcessOptions{Work: beadstest.Work(store)})
+				if err != nil {
+					t.Fatalf("ProcessControl under terminal root: %v", err)
+				}
+				if !result.Processed || result.Action != tc.wantAction {
+					t.Fatalf("result = %+v, want %s", result, tc.wantAction)
+				}
+				after := mustGet(t, store, control.ID)
+				if after.Status != "closed" {
+					t.Fatalf("control status = %q, want closed under a terminal root", after.Status)
+				}
+				if got := after.Metadata[beadmeta.OutcomeMetadataKey]; got != tc.wantMeta {
+					t.Fatalf("gc.outcome = %q, want %q", got, tc.wantMeta)
+				}
+				if attempt2 := findAttemptByRef(t, store, root.ID, "mol-test.review.attempt.2"); attempt2.ID != "" {
+					t.Fatalf("attempt 2 %s exists under a terminal root, want no spawn", attempt2.ID)
+				}
+			})
+		}
+	}
+}
