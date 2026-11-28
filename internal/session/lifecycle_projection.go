@@ -774,8 +774,10 @@ func projectRuntimeProjection(input LifecycleInput, now time.Time, base BaseStat
 	if input.Runtime.Alive {
 		// An operator's suspend leaves the runtime up for its user-hold drain
 		// to stop. While the hold is in force the row stays suspended instead
-		// of healing awake over the suspend (PR #9355).
-		if base == BaseStateSuspended {
+		// of healing awake over the suspend (PR #9355). A suspend that landed
+		// mid-start (pending_create_claim still set) keeps the awake
+		// projection recoverRunningPendingCreate rolls the start back through.
+		if base == BaseStateSuspended && !input.PendingCreateClaim {
 			if _, held := heldUntilActive(input.HeldUntil, now); held {
 				return RuntimeProjectionAlive, StateSuspended, false
 			}

@@ -443,6 +443,24 @@ func TestProjectLifecycleRuntimeLivenessProjection(t *testing.T) {
 			wantHeld:            heldBlockerPtr(true),
 		},
 		{
+			// A suspend that landed mid-start (pending_create_claim still
+			// set) keeps the awake projection recoverRunningPendingCreate
+			// rolls the start back through: the half-committed start must
+			// drain and clear its lease, not park suspended-but-alive.
+			name: "alive suspended row under an in-force hold with pending_create_claim still heals to awake",
+			input: LifecycleInput{
+				Status:             "open",
+				StoredState:        string(StateSuspended),
+				HeldUntil:          now.Add(time.Hour).UTC().Format(time.RFC3339),
+				PendingCreateClaim: true,
+				Runtime:            RuntimeFacts{Observed: true, Alive: true},
+				Now:                now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+			wantHeld:            heldBlockerPtr(true),
+		},
+		{
 			name: "dead active runtime heals to asleep and resets stale resume identity",
 			input: LifecycleInput{
 				Status:            "open",
