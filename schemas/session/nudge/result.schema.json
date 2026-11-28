@@ -4,15 +4,13 @@
   "required": ["schema_version", "ok", "target", "delivery", "queued", "outcome"],
   "properties": {
     "schema_version": { "const": "1" },
-    "ok": { "type": "boolean" },
+    "ok": { "const": true },
     "target": { "type": "string" },
     "session_id": { "type": "string" },
     "session_name": { "type": "string" },
     "delivery": { "type": "string", "enum": ["immediate", "wait-idle", "queue"] },
     "queued": { "type": "boolean" },
-    "outcome": { "type": "string", "enum": ["delivered", "queued", "undeliverable"] },
-    "reason": { "type": "string", "minLength": 1 },
-    "session_state": { "type": "string", "minLength": 1 },
+    "outcome": { "type": "string", "enum": ["delivered", "queued"] },
     "op_id": { "type": "string", "minLength": 1 },
     "key": { "type": "string", "minLength": 1 },
     "replayed": { "type": "boolean" }

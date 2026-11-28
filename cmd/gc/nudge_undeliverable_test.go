@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	gascity "github.com/gastownhall/gascity"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
@@ -57,16 +58,46 @@ func decodeSessionNudgeLine(t *testing.T, stdout string) sessionNudgeJSON {
 	return got
 }
 
-// wantUndeliverableLine fails unless stdout is one undeliverable JSON line
-// with reason and state.
-func wantUndeliverableLine(t *testing.T, stdout, reason, state string) sessionNudgeJSON {
+// wantUndeliverableLine fails unless stdout is exactly one undeliverable
+// line on the shared failure envelope (schemas/failure.schema.json, error
+// code undeliverable, exit_code 1) with reason and state, and not a line the
+// nudge's success schema would accept.
+func wantUndeliverableLine(t *testing.T, stdout, reason, state string) sessionNudgeUndeliverableFailure {
 	t.Helper()
-	got := decodeSessionNudgeLine(t, stdout)
-	if got.OK || got.Queued || got.Outcome != nudgeOutcomeUndeliverable || got.Reason != reason || got.SessionState != state {
-		t.Fatalf("JSON = %+v, want ok:false queued:false outcome:%s reason:%s session_state:%s", got, nudgeOutcomeUndeliverable, reason, state)
+	lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("stdout = %q, want exactly one JSON line", stdout)
 	}
-	contentOpValidate(t, "schemas/session/nudge/result.schema.json", stdout)
+	var got sessionNudgeUndeliverableFailure
+	if err := json.Unmarshal([]byte(lines[0]), &got); err != nil {
+		t.Fatalf("decoding %q: %v", lines[0], err)
+	}
+	if got.OK || got.Error.Code != nudgeOutcomeUndeliverable || got.Error.ExitCode != 1 || !strings.Contains(got.Error.Message, "undeliverable: session "+got.SessionID+" is "+state) {
+		t.Fatalf("JSON = %+v, want ok:false and error {code:%s exit_code:1} naming session %s as %s", got, nudgeOutcomeUndeliverable, got.SessionID, state)
+	}
+	if got.Queued || got.Outcome != nudgeOutcomeUndeliverable || got.Reason != reason || got.SessionState != state {
+		t.Fatalf("JSON = %+v, want queued:false outcome:%s reason:%s session_state:%s", got, nudgeOutcomeUndeliverable, reason, state)
+	}
+	contentOpValidate(t, "schemas/failure.schema.json", stdout)
+	wantSchemaRejects(t, "schemas/session/nudge/result.schema.json", stdout)
 	return got
+}
+
+// wantSchemaRejects fails unless out does not validate against the embedded
+// schema at path.
+func wantSchemaRejects(t *testing.T, path, out string) {
+	t.Helper()
+	raw, err := gascity.BuiltinSchemas.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading %s: %v", path, err)
+	}
+	var doc any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &doc); err != nil {
+		t.Fatalf("decoding JSON %q: %v", out, err)
+	}
+	if err := compileJSONSchema(t, "gc://"+path, raw).Validate(doc); err == nil {
+		t.Fatalf("%s matches %s, want it rejected", out, path)
+	}
 }
 
 // failingSessionGetStore fails every Get, as a degraded session store does.
@@ -132,6 +163,80 @@ func TestSessionNudgeToRetiredSessionIsUndeliverable(t *testing.T) {
 		wantUndeliverableLine(t, stdout, cliOpRefusedSessionClosed, "closed")
 		if after := readNudgeStateFile(t, c.dir); !bytes.Equal(before, after) {
 			t.Fatalf("state.json changed:\nbefore=%s\nafter=%s", before, after)
+		}
+	})
+
+	// A retired row's nudge is refused only as an orphan: the send-time check
+	// judges the queued item's key against the open-session census exactly
+	// as the retired-fence sweep later would.
+	for _, tc := range []struct {
+		name      string
+		successor bool
+	}{
+		{name: "closed row whose alias an open successor holds still queues", successor: true},
+		{name: "closed row whose alias no seat serves is refused"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newContentOpCity(t, "auto")
+			if err := c.store.SetMetadata(c.target.sessionID, "alias", "review"); err != nil {
+				t.Fatalf("SetMetadata(alias): %v", err)
+			}
+			c.target.alias = "review"
+			closeContentOpSession(t, c)
+			if tc.successor {
+				mgr := newSessionManagerWithConfig(c.dir, c.store, c.fake, nil)
+				if _, err := mgr.CreateSession(context.Background(), session.CreateOptions{
+					Template: "worker", Title: "Successor", Command: "codex", WorkDir: c.dir, Provider: "codex",
+					ExtraMeta: map[string]string{"session_origin": "manual", "alias": "review"},
+				}); err != nil {
+					t.Fatalf("CreateSession(successor): %v", err)
+				}
+			}
+			code, stdout, stderr := c.nudge(nudgeDeliveryQueue, "", true)
+			if !tc.successor {
+				if code != 1 {
+					t.Fatalf("nudge = %d, want 1; stdout=%s stderr=%s", code, stdout, stderr)
+				}
+				wantUndeliverableLine(t, stdout, cliOpRefusedSessionClosed, "closed")
+				return
+			}
+			if code != 0 {
+				t.Fatalf("nudge = %d, want 0 (queued for the successor); stdout=%s stderr=%s", code, stdout, stderr)
+			}
+			if got := decodeSessionNudgeLine(t, stdout); !got.OK || !got.Queued || got.Outcome != "queued" {
+				t.Fatalf("JSON = %+v, want ok:true queued:true outcome:queued", got)
+			}
+			pending, _, dead := sweepQueueBuckets(t, c.dir)
+			if len(pending) != 1 || pending[0].Agent != "review" || pending[0].SessionID != c.target.sessionID || len(dead) != 0 {
+				t.Fatalf("queue pending %+v dead %+v, want one item keyed review fenced to %s", pending, dead, c.target.sessionID)
+			}
+			moved, err := sweepRetiredSessionNudges(c.dir, c.target.cfg, beads.NudgesStore{Store: c.store}, beads.SessionStore{Store: c.store}, time.Now())
+			if err != nil || moved != 0 {
+				t.Fatalf("sweep = (%d, %v), want (0, nil): the sweep keeps what the send-time check let through", moved, err)
+			}
+		})
+	}
+
+	t.Run("same-key rerun answers on the same failure envelope", func(t *testing.T) {
+		c := newContentOpCity(t, "auto")
+		closeContentOpSession(t, c)
+		code, stdout, stderr := c.nudge(nudgeDeliveryQueue, "k-retired-1", true)
+		if code != 1 {
+			t.Fatalf("nudge = %d, want 1; stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		first := wantUndeliverableLine(t, stdout, cliOpRefusedSessionClosed, "closed")
+		if first.OpID == "" || first.Key != "k-retired-1" {
+			t.Fatalf("JSON = %+v, want the recorded op under key k-retired-1", first)
+		}
+		code, stdout, stderr = c.nudge(nudgeDeliveryQueue, "k-retired-1", true)
+		if code != 1 {
+			t.Fatalf("rerun = %d, want 1; stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		if got := cliOpFailureCode(t, []byte(stdout)); got != cliOpCodeAlreadyFailed {
+			t.Fatalf("rerun failure code = %q, want %q; stdout=%s", got, cliOpCodeAlreadyFailed, stdout)
+		}
+		if m := cliOpJSON(t, []byte(stdout)); m["op_id"] != first.OpID {
+			t.Fatalf("rerun op_id = %v, want the first run's %s", m["op_id"], first.OpID)
 		}
 	})
 
@@ -278,6 +383,33 @@ func TestSessionNudgeWakeConflictIsStructuredUndeliverable(t *testing.T) {
 		}
 	}
 
+	t.Run("a closed named row the reconciler may reopen keeps the raw wake failure", func(t *testing.T) {
+		f := newManagedNudgeRowFixture(t, true, map[string]string{session.NamedSessionIdentityMetadata: "lead"})
+		f.target.cfg = &config.City{
+			Agents:        []config.Agent{{Name: "worker", Provider: "claude"}},
+			NamedSessions: []config.NamedSession{{Name: "lead", Template: "worker"}},
+		}
+		mgr := newSessionManagerWithConfig(f.dir, f.store, f.fake, nil)
+		if err := mgr.Close(context.Background(), testActorIn(t, session.ActorOperator, f.dir), f.target.sessionID); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		code, stdout, stderr := f.nudge(nudgeDeliveryWaitIdle, false)
+		if code != 1 {
+			t.Fatalf("nudge = %d, want 1; stdout=%s stderr=%s", code, stdout, stderr)
+		}
+		wakeErr := "session " + f.target.sessionID + " is closed"
+		if strings.Contains(stderr, nudgeOutcomeUndeliverable) || !strings.Contains(stderr, wakeErr) {
+			t.Fatalf("stderr = %q, want the raw wake failure %q and no undeliverable report", stderr, wakeErr)
+		}
+		state, err := nudgequeue.LoadState(f.dir)
+		if err != nil {
+			t.Fatalf("LoadState: %v", err)
+		}
+		if len(state.Pending) != 0 || len(state.Dead) != 1 || state.Dead[0].LastError != "managed wake failed: "+wakeErr {
+			t.Fatalf("pending %+v dead %+v, want the item dead with the managed-wake-failed reason", state.Pending, state.Dead)
+		}
+	})
+
 	t.Run("a non-conflict wake error stays raw", func(t *testing.T) {
 		f := newManagedNudgeRowFixture(t, true, nil)
 		item := newQueuedNudgeWithOptions(f.target.agentKey(), testNudgeMessage, "session", time.Now(), queuedNudgeOptionsFromTarget(f.target))
@@ -323,9 +455,10 @@ func TestSessionNudgeToResumableSessionStillQueues(t *testing.T) {
 				t.Fatalf("nudge --json = %d, want 0; stdout=%s stderr=%s", code, stdout, stderr)
 			}
 			got := decodeSessionNudgeLine(t, stdout)
-			if !got.OK || !got.Queued || got.Outcome != "queued" || got.Reason != "" || got.SessionState != "" {
-				t.Fatalf("JSON = %+v, want ok:true queued:true outcome:queued and no reason or session_state", got)
+			if !got.OK || !got.Queued || got.Outcome != "queued" {
+				t.Fatalf("JSON = %+v, want ok:true queued:true outcome:queued", got)
 			}
+			contentOpValidate(t, "schemas/session/nudge/result.schema.json", stdout)
 			if strings.Contains(stderr, nudgeOutcomeUndeliverable) {
 				t.Fatalf("stderr = %q, a resumable session's nudge must not read as undeliverable", stderr)
 			}

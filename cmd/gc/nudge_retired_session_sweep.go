@@ -1,9 +1,12 @@
 package main
 
 import (
-	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -15,9 +18,14 @@ import (
 // nudgeRetiredSweepRowReadBudget caps how many session rows one retired-fence
 // sweep pass reads (#4534): the pass runs off the controller's watchdog and
 // the maintaining list path, so its reads must stay bounded by this constant
-// rather than the queue's size. Fences past the budget are judged by the next
-// pass; the queue's TTL remains the backstop.
+// rather than the queue's size. Fences past the budget are judged by a later
+// pass, which resumes where this one stopped (retiredSweepResume); the
+// queue's TTL remains the backstop.
 const nudgeRetiredSweepRowReadBudget = 200
+
+// nudgeRetiredSweepReadErrorsShown caps how many row-read failures one sweep
+// error spells out in full; the rest are counted.
+const nudgeRetiredSweepReadErrorsShown = 3
 
 // sweepRetiredSessionNudges dead-letters the pending nudges fenced to retired
 // sessions — rows closed for good that no session will ever run again
@@ -32,11 +40,12 @@ const nudgeRetiredSweepRowReadBudget = 200
 // or re-fenced between the snapshot and the locked run is left alone.
 // Errors never dead-letter anything: a census failure aborts the pass, and
 // a row that cannot be read (including not-found — the session may exist in
-// a store this reader cannot see) is left to the TTL and named in the
-// returned error. Row reads are capped per pass by
-// nudgeRetiredSweepRowReadBudget. Both handles must be the city's routed
-// class stores (storeref / cliStores), so a relocated sessions class
-// answers the reads; a zero session handle makes the pass a no-op.
+// a store this reader cannot see) is left to the TTL and summarized in the
+// returned error. An item a seat still serves costs no row read; the rest
+// are read once per fence, capped per pass by nudgeRetiredSweepRowReadBudget.
+// Both handles must be the city's routed class stores (storeref /
+// cliStores), so a relocated sessions class answers the reads; a zero
+// session handle makes the pass a no-op.
 func sweepRetiredSessionNudges(cityPath string, cfg *config.City, nudges beads.NudgesStore, sessStore beads.SessionStore, now time.Time) (int, error) {
 	if cfg == nil || strings.TrimSpace(cityPath) == "" || sessStore == (beads.SessionStore{}) {
 		return 0, nil
@@ -53,59 +62,24 @@ func sweepRetiredSessionNudges(cityPath string, cfg *config.City, nudges beads.N
 		return 0, nil
 	}
 	front := session.NewStore(sessStore)
-	// (b) Census of open sessions: an open row owns its fence, whatever its
-	// state, and an open target's queue keys may still answer another
-	// item's key.
-	openInfos, err := front.ListAll(session.ListAllOptions{})
+	// (b) Census of open sessions, and (c) the candidates it leaves without
+	// a seat: only those can be orphans.
+	census, err := readNudgeSeatCensus(cityPath, cfg, front)
 	if err != nil {
-		return 0, fmt.Errorf("reading the open-session census: %w", err)
+		return 0, err
 	}
-	openIDs := make(map[string]struct{}, len(openInfos))
-	openTargets := make([]nudgeTarget, 0, len(openInfos))
-	for _, info := range openInfos {
-		openIDs[info.ID] = struct{}{}
-		openTargets = append(openTargets, resolveNudgeTargetFromSessionInfo(cityPath, cfg, info))
-	}
-	// (c) Row reads for the fences the census did not list, capped by the
-	// per-pass budget. An unreadable row is never retired: it is named in
-	// the returned error and left to the TTL.
-	retiredFence := make(map[string]bool, len(candidates))
-	reads := 0
-	var readErrs []error
-	judged := make(map[string]struct{}, len(candidates))
-	for _, item := range candidates {
-		if _, done := judged[item.SessionID]; done {
-			continue
+	unseated := census.unseated(cfg, candidates)
+	// (d) Row reads for the unseated items' fences, and the plan: an unseated
+	// item whose fence is retired is an orphan.
+	retired, readErr := judgeRetiredFences(cityPath, cfg, front, unseated)
+	planned := make(map[string]queuedNudge, len(unseated))
+	for _, item := range unseated {
+		if retired[item.SessionID] {
+			planned[item.ID] = item
 		}
-		judged[item.SessionID] = struct{}{}
-		if _, live := openIDs[item.SessionID]; live {
-			continue
-		}
-		if reads >= nudgeRetiredSweepRowReadBudget {
-			break
-		}
-		reads++
-		_, persisted, err := front.GetPersistedResponse(item.SessionID)
-		if err != nil {
-			readErrs = append(readErrs, fmt.Errorf("reading session %q: %w", item.SessionID, err))
-			continue
-		}
-		retiredFence[item.SessionID] = nudgeFenceRetired(cfg, persisted)
-	}
-	// (d) Plan: a retired fence alone is not enough — some seat must still
-	// serve the item's key before it is an orphan.
-	planned := make(map[string]queuedNudge, len(candidates))
-	for _, item := range candidates {
-		if !retiredFence[item.SessionID] {
-			continue
-		}
-		if findNudgeKeySeat(cfg, openTargets, item.Agent) {
-			continue
-		}
-		planned[item.ID] = item
 	}
 	if len(planned) == 0 {
-		return 0, errors.Join(readErrs...)
+		return 0, readErr
 	}
 	// (e) Locked run, on the fence the snapshot planned from, through the
 	// queue seam — the same dead-letter pattern the other terminal paths
@@ -113,15 +87,177 @@ func sweepRetiredSessionNudges(cityPath string, cfg *config.City, nudges beads.N
 	retiredSweepBeforeLock()
 	moved, err := openNudgeQueue(cityPath, nudges).RetiredFence.DeadLetterRetiredFence(planned, now)
 	if err != nil {
-		return 0, errors.Join(append(readErrs, fmt.Errorf("moving retired-fence nudges to dead: %w", err))...)
+		moveErr := fmt.Errorf("moving retired-fence nudges to dead: %w", err)
+		if readErr != nil {
+			moveErr = fmt.Errorf("%w; %w", moveErr, readErr)
+		}
+		return 0, moveErr
 	}
-	return moved, errors.Join(readErrs...)
+	return moved, readErr
 }
 
 // retiredSweepBeforeLock runs between the retired-session sweep's unlocked
 // planning and its locked run. Tests replace it to change the queue in that
 // window.
 var retiredSweepBeforeLock = func() {}
+
+// nudgeSeatCensus is the open-session census a retired-fence verdict is
+// judged against: the open rows, each of which owns its fence whatever its
+// state, and the nudge targets they resolve to, whose queue keys may answer
+// another item's key.
+type nudgeSeatCensus struct {
+	openIDs     map[string]struct{}
+	openTargets []nudgeTarget
+}
+
+// readNudgeSeatCensus reads the open sessions through front at
+// beads.FederatedReadTier: the census must cover every open row, ephemeral
+// ones a relocated sessions binding serves only to a federated read included,
+// or a successor on that tier loses its seat and a deliverable nudge is
+// dead-lettered. A failed or partial read is an error, never a census.
+func readNudgeSeatCensus(cityPath string, cfg *config.City, front *session.Store) (nudgeSeatCensus, error) {
+	infos, err := front.ListAll(session.ListAllOptions{TierMode: beads.FederatedReadTier})
+	if err != nil {
+		return nudgeSeatCensus{}, fmt.Errorf("reading the open-session census: %w", err)
+	}
+	census := nudgeSeatCensus{
+		openIDs:     make(map[string]struct{}, len(infos)),
+		openTargets: make([]nudgeTarget, 0, len(infos)),
+	}
+	for _, info := range infos {
+		census.openIDs[info.ID] = struct{}{}
+		census.openTargets = append(census.openTargets, resolveNudgeTargetFromSessionInfo(cityPath, cfg, info))
+	}
+	return census, nil
+}
+
+// unseated returns the candidates that may be orphans: fenced to a row the
+// census does not list, with no seat serving their key (findNudgeKeySeat).
+// The others need no row read: an open fence owns its item, and a served key
+// keeps it however retired its fence is.
+func (c nudgeSeatCensus) unseated(cfg *config.City, candidates []nudgequeue.Item) []nudgequeue.Item {
+	var out []nudgequeue.Item
+	for _, item := range candidates {
+		if _, open := c.openIDs[item.SessionID]; open || findNudgeKeySeat(cfg, c.openTargets, item.Agent) {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// judgeRetiredFences reads the rows items are fenced to, once per fence, and
+// reports which are retired (nudgeFenceRetired). It reads at most
+// nudgeRetiredSweepRowReadBudget rows, in the order retiredSweepResume gives
+// for cityPath, and records the last one it reached there. A row it cannot
+// read is never retired: the failures are returned as one
+// retiredSweepReadErrors.
+func judgeRetiredFences(cityPath string, cfg *config.City, front *session.Store, items []nudgequeue.Item) (map[string]bool, error) {
+	fences := retiredSweepResume.order(cityPath, items)
+	if len(fences) > nudgeRetiredSweepRowReadBudget {
+		fences = fences[:nudgeRetiredSweepRowReadBudget]
+	}
+	retired := make(map[string]bool, len(fences))
+	var failures retiredSweepReadErrors
+	for _, id := range fences {
+		_, persisted, err := front.GetPersistedResponse(id)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("reading session %q: %w", id, err))
+			continue
+		}
+		retired[id] = nudgeFenceRetired(cfg, persisted)
+	}
+	if len(fences) > 0 {
+		retiredSweepResume.reached(cityPath, fences[len(fences)-1])
+	}
+	return retired, failures.orNil()
+}
+
+// retiredSweepResume orders each city's retired-fence row reads so a pass
+// resumes just after the last fence the previous pass read: fences past one
+// pass's budget are judged by the next pass instead of the same prefix being
+// re-read every time. It is process-local — the controller's watchdog
+// carries it from pass to pass; a short-lived list starts from the lowest
+// fence — and it only orders reads, so losing it changes no verdict.
+var retiredSweepResume = &fenceReadRotation{after: map[string]string{}}
+
+// fenceReadRotation is retiredSweepResume's per-city resume point.
+type fenceReadRotation struct {
+	mu    sync.Mutex
+	after map[string]string
+}
+
+// order returns the distinct fences of items, sorted by session ID and
+// rotated to start just after the last fence cityPath's previous pass read.
+func (r *fenceReadRotation) order(cityPath string, items []nudgequeue.Item) []string {
+	distinct := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		distinct[item.SessionID] = struct{}{}
+	}
+	fences := slices.Sorted(maps.Keys(distinct))
+	r.mu.Lock()
+	after := r.after[cityPath]
+	r.mu.Unlock()
+	start := sort.SearchStrings(fences, after)
+	if start < len(fences) && fences[start] == after {
+		start++
+	}
+	return slices.Concat(fences[start:], fences[:start])
+}
+
+// reached records fence as the last one cityPath's pass read.
+func (r *fenceReadRotation) reached(cityPath, fence string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.after[cityPath] = fence
+}
+
+// retiredSweepReadErrors are one sweep pass's row-read failures. Its text is
+// one line — the first nudgeRetiredSweepReadErrorsShown failures in full,
+// then how many more failed — so a degraded store does not print a whole
+// budget of errors per pass; every failure still unwraps (errors.Is/As).
+type retiredSweepReadErrors []error
+
+// Error is the one-line summary of the failures.
+func (e retiredSweepReadErrors) Error() string {
+	shown := e[:min(len(e), nudgeRetiredSweepReadErrorsShown)]
+	parts := make([]string, 0, len(shown))
+	for _, err := range shown {
+		parts = append(parts, err.Error())
+	}
+	text := strings.Join(parts, "; ")
+	if more := len(e) - len(shown); more > 0 {
+		text += fmt.Sprintf("; and %d more of %d session row reads failed", more, len(e))
+	}
+	return text
+}
+
+// Unwrap returns every failure.
+func (e retiredSweepReadErrors) Unwrap() []error { return e }
+
+// orNil is e as an error, nil when no read failed.
+func (e retiredSweepReadErrors) orNil() error {
+	if len(e) == 0 {
+		return nil
+	}
+	return e
+}
+
+// reportRetiredSessionSweep reports one retired-session sweep pass on the
+// controller's stderr: the dead-letter count when the pass moved anything,
+// and its error when it had one, each on its own line, so a partial pass that
+// dead-lettered some items and failed some reads reports both.
+func (cr *CityRuntime) reportRetiredSessionSweep(moved int, err error) {
+	if cr.stderr == nil {
+		return
+	}
+	if moved > 0 {
+		fmt.Fprintf(cr.stderr, "%s: nudge-mail-sweep watchdog: dead-lettered %d nudge(s) whose session terminated\n", cr.logPrefix, moved) //nolint:errcheck // best-effort stderr
+	}
+	if err != nil {
+		fmt.Fprintf(cr.stderr, "%s: nudge-mail-sweep watchdog: retired-session sweep: %v\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
+	}
+}
 
 // sweepRetiredSessionNudgesFromList is the maintaining list's best-effort
 // pass of the retired-fence sweep: the same convergence the controller's

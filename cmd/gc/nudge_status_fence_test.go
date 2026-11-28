@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -108,5 +109,43 @@ func TestNudgeStatusListsTheDeadLetterForATerminatedSessionByKeyMismatch(t *test
 	}
 	if !strings.Contains(textOut.String(), "reason=session-terminated") {
 		t.Fatalf("text stdout = %q, want the dead letter's reason", textOut.String())
+	}
+}
+
+// TestNudgeStatusListsAnItemMovedDuringTheReadOnce covers the status view's
+// one-snapshot partition: an item that answers both the session's key and
+// its fence, claimed between the maintaining list and the snapshot the status
+// reports, is listed once, in the bucket the snapshot shows, never once per
+// read.
+func TestNudgeStatusListsAnItemMovedDuringTheReadOnce(t *testing.T) {
+	clearGCEnv(t)
+	disableManagedDoltRecoveryForTest(t)
+	dir, _, _, info := retiredNudgeTestCity(t)
+	writeFenceStatusCityTOML(t, dir)
+	t.Setenv("GC_CITY", dir)
+	item := newQueuedNudgeWithOptions(info.ID, "moves while status reads", "human", time.Now().Add(-time.Minute), queuedNudgeOptions{SessionID: info.ID})
+	if err := enqueueQueuedNudge(dir, item); err != nil {
+		t.Fatalf("enqueueQueuedNudge: %v", err)
+	}
+	claimer := nudgeTarget{cityPath: dir, sessionID: info.ID, sessionName: info.SessionName}
+	prev := nudgeStatusBeforeSnapshot
+	t.Cleanup(func() { nudgeStatusBeforeSnapshot = prev })
+	nudgeStatusBeforeSnapshot = func() {
+		claimed, err := openNudgeQueue(dir, beads.NudgesStore{}).Queue.ClaimBatch(claimer.claimTarget(dir, nil), time.Now())
+		if err != nil || len(claimed) != 1 || claimed[0].ID != item.ID {
+			t.Errorf("ClaimBatch = (%v, %v), want the item", claimed, err)
+		}
+	}
+
+	var out, errOut bytes.Buffer
+	if code := cmdNudgeStatus([]string{info.ID}, true, &out, &errOut); code != 0 {
+		t.Fatalf("cmdNudgeStatus --json = %d, want 0; stderr=%s", code, errOut.String())
+	}
+	var result nudgeStatusJSON
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatalf("stdout is not JSON: %v\nraw: %s", err, out.String())
+	}
+	if result.Counts.Pending != 0 || result.Counts.InFlight != 1 || result.Counts.Dead != 0 || len(result.InFlight) != 1 || result.InFlight[0].ID != item.ID {
+		t.Fatalf("status = counts %+v pending %v in-flight %v, want only %q, in flight", result.Counts, result.Pending, result.InFlight, item.ID)
 	}
 }

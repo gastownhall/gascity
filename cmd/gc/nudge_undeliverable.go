@@ -81,10 +81,14 @@ func nudgeFenceRetired(cfg *config.City, persisted session.PersistedResponse) bo
 	return identity != "" && config.FindNamedSession(cfg, identity) == nil
 }
 
-// refuseNudgeToRetiredSession reads target's session row once through
-// sessions and refuses the nudge as undeliverable when that row is retired
-// (nudgeFenceRetired), before anything is queued or typed. A target without a
-// session row or a store is not judged. A read failure is returned as an
+// refuseNudgeToRetiredSession refuses the nudge as undeliverable, before
+// anything is queued or typed, when it would be an orphan: target's session
+// row, read once through sessions, is retired (nudgeFenceRetired) and no seat
+// serves its queue key, judged against the open-session census as the
+// retired-fence sweep judges a queued item (findNudgeKeySeat). A retired row
+// whose key a seat still serves (an open successor holding its alias, say)
+// is not refused: its queued item reaches that seat. A target without a
+// session row or a store is not judged. A failed read is returned as an
 // error, never read as retired.
 func refuseNudgeToRetiredSession(target nudgeTarget, sessions *session.Store) error {
 	if sessions == nil || target.sessionID == "" {
@@ -97,13 +101,41 @@ func refuseNudgeToRetiredSession(target nudgeTarget, sessions *session.Store) er
 	if !nudgeFenceRetired(target.cfg, persisted) {
 		return nil
 	}
+	census, err := readNudgeSeatCensus(target.cityPath, target.cfg, sessions)
+	if err != nil {
+		return fmt.Errorf("checking session %q before nudge: %w", target.sessionID, err)
+	}
+	if findNudgeKeySeat(target.cfg, census.openTargets, target.agentKey()) {
+		return nil
+	}
 	return &cliMessageRefusal{why: cliOpRefusedSessionClosed, err: &nudgeUndeliverableError{SessionID: target.sessionID, State: string(session.BaseStateClosed)}}
 }
 
+// sessionNudgeUndeliverableFailure is the --json answer of an undeliverable
+// session nudge. It is the shared failure envelope
+// (schemas/failure.schema.json), error.code "undeliverable", so ok:false
+// always arrives with its error object, the shape a same-key rerun's
+// op_already_failed refusal answers in too. What was refused and why rides
+// along under the schema's additionalProperties: the target and delivery
+// mode, queued:false and the undeliverable outcome, the op's refused reason,
+// the session's lifecycle state, and the op and key that back the run.
+type sessionNudgeUndeliverableFailure struct {
+	jsonSchemaErrorPayload
+	Target       string `json:"target"`
+	SessionID    string `json:"session_id,omitempty"`
+	SessionName  string `json:"session_name,omitempty"`
+	Delivery     string `json:"delivery"`
+	Queued       bool   `json:"queued"`
+	Outcome      string `json:"outcome"`
+	Reason       string `json:"reason"`
+	SessionState string `json:"session_state"`
+	OpID         string `json:"op_id,omitempty"`
+	Key          string `json:"key,omitempty"`
+}
+
 // writeUndeliverableSessionNudge reports an undeliverable nudge and exits 1:
-// under --json one sessionNudgeJSON line (ok:false, queued:false,
-// outcome:"undeliverable", the refusal's reason and the session's state),
-// which stands in for the op's failure envelope; otherwise one stderr line.
+// one stderr line, and under --json the sessionNudgeUndeliverableFailure
+// envelope, which the op's end does not repeat.
 func writeUndeliverableSessionNudge(target nudgeTarget, mode nudgeDeliveryMode, jsonOutput bool, err error, op *cliOp, stdout, stderr io.Writer) (int, bool) {
 	var undeliverable *nudgeUndeliverableError
 	if !errors.As(err, &undeliverable) {
@@ -118,25 +150,27 @@ func writeUndeliverableSessionNudge(target nudgeTarget, mode nudgeDeliveryMode, 
 	if undeliverable.deadLettered {
 		disposition = "the queued nudge was dead-lettered as " + nudgeDeadReasonSessionTerminated
 	}
-	fmt.Fprintf(stderr, "gc session nudge: %s: session %s is %s (%s); %s\n", nudgeOutcomeUndeliverable, undeliverable.SessionID, undeliverable.State, target.agentKey(), disposition) //nolint:errcheck // best-effort stderr
+	message := fmt.Sprintf("gc session nudge: %s: session %s is %s (%s); %s", nudgeOutcomeUndeliverable, undeliverable.SessionID, undeliverable.State, target.agentKey(), disposition)
+	fmt.Fprintln(stderr, message) //nolint:errcheck // best-effort stderr
 	if !jsonOutput {
 		return 1, true
 	}
 	op.markResultWritten()
-	result := sessionNudgeJSON{
-		SchemaVersion: "1",
-		OK:            false,
-		Target:        target.agentKey(),
-		SessionID:     target.sessionID,
-		SessionName:   target.sessionName,
-		Delivery:      string(mode),
-		Queued:        false,
-		Outcome:       nudgeOutcomeUndeliverable,
-		Reason:        reason,
-		SessionState:  undeliverable.State,
+	failure := sessionNudgeUndeliverableFailure{
+		jsonSchemaErrorPayload: jsonSchemaErrorPayload{
+			SchemaVersion: "1",
+			Error:         jsonSchemaErrorDetail{Code: nudgeOutcomeUndeliverable, Message: message, ExitCode: 1},
+		},
+		Target:       target.agentKey(),
+		SessionID:    target.sessionID,
+		SessionName:  target.sessionName,
+		Delivery:     string(mode),
+		Outcome:      nudgeOutcomeUndeliverable,
+		Reason:       reason,
+		SessionState: undeliverable.State,
 	}
-	result.OpID, result.Key, result.Replayed = op.jsonFields()
-	if writeErr := writeCLIJSONLine(stdout, result); writeErr != nil {
+	failure.OpID, failure.Key, _ = op.jsonFields()
+	if writeErr := writeCLIJSONLine(stdout, failure); writeErr != nil {
 		fmt.Fprintf(stderr, "gc session nudge: writing JSON result: %v\n", writeErr) //nolint:errcheck // best-effort stderr
 	}
 	return 1, true

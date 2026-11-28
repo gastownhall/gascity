@@ -475,7 +475,7 @@ func cmdNudgeStatus(args []string, jsonOutput bool, stdout, stderr io.Writer) in
 	}
 
 	now := time.Now()
-	pending, inFlight, dead, err := listQueuedNudgesForTarget(target.cityPath, target, now)
+	pending, inFlight, dead, err := listQueuedNudgesForStatus(target, now)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc nudge status: %v\n", err) //nolint:errcheck
 		return 1
@@ -494,31 +494,6 @@ func cmdNudgeStatus(args []string, jsonOutput bool, stdout, stderr io.Writer) in
 	pending = append(pending, lanePending...)
 	inFlight = append(inFlight, laneInFlight...)
 	dead = append(dead, laneDead...)
-
-	// Status answers by fence as well as by key (#4534): an item fenced to
-	// this session whose queue key the session no longer serves — a moved
-	// identity, a renamed alias — is still this session's nudge in the
-	// operator's view, so it is unioned in from a lock-free snapshot read
-	// instead of disappearing from the counts. A fence read that fails fails
-	// the command like a lane read does: stderr always, exit 1 under --json,
-	// where ok promises the whole view.
-	var fenceErr error
-	if target.sessionID != "" {
-		var fencePending, fenceInFlight, fenceDead []queuedNudge
-		fencePending, fenceInFlight, fenceDead, fenceErr = listQueuedNudgesSnapshotMatching(target.cityPath, func(item queuedNudge) bool {
-			return item.SessionID == target.sessionID
-		}, now)
-		if fenceErr == nil {
-			pending = unionQueuedNudges(pending, fencePending)
-			inFlight = unionQueuedNudges(inFlight, fenceInFlight)
-			dead = unionQueuedNudges(dead, fenceDead)
-		} else {
-			fmt.Fprintf(stderr, "gc nudge status: fenced items not read: %v\n", fenceErr) //nolint:errcheck
-			if jsonOutput {
-				return 1
-			}
-		}
-	}
 
 	// City-wide (not agent-scoped) skip-reason totals from the supervisor
 	// dispatch tick, read directly off the persisted queue state — a raw
@@ -588,7 +563,7 @@ func cmdNudgeStatus(args []string, jsonOutput bool, stdout, stderr io.Writer) in
 			_, _ = fmt.Fprintf(stdout, "  %s=%d\n", reason, dispatchSkips[reason])
 		}
 	}
-	if laneErr != nil || fenceErr != nil {
+	if laneErr != nil {
 		return 1
 	}
 	return 0
@@ -1490,11 +1465,14 @@ type sessionNudgeResult struct {
 // under key (empty mints one), as DES-O0API §8.4 has it, before its legacy
 // path (deliverSessionNudgeLegacy) runs, and closes the op from that path's
 // result before it reports: delivered, queued (succeeded{via:
-// legacy.queued}), or refused. A same-key rerun replays the first run's
-// outcome without delivering again. The delivered text is the message,
-// unchanged in every ops.content mode. When [ops] authoritative lists message
-// and a lane host can type into the session, the nudge is a conversation-lane
-// op instead (deliverSessionNudgeLane), which ops.content does not govern.
+// legacy.queued}), or refused. A nudge to a retired session that no seat
+// would serve is refused as undeliverable before the legacy path runs, in
+// every mode, so nothing is queued or typed (refuseNudgeToRetiredSession). A
+// same-key rerun replays the first run's outcome without delivering again.
+// The delivered text is the message, unchanged in every ops.content mode.
+// When [ops] authoritative lists message and a lane host can type into the
+// session, the nudge is a conversation-lane op instead
+// (deliverSessionNudgeLane), which ops.content does not govern.
 func deliverSessionNudgeKeyed(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, key string, jsonOutput bool, stdout, stderr io.Writer) int {
 	if handled, code := deliverSessionNudgeLane(target, store, sp, message, mode, key, jsonOutput, stdout, stderr); handled {
 		return code
@@ -1507,7 +1485,14 @@ func deliverSessionNudgeKeyed(target nudgeTarget, store beads.Store, sp runtime.
 		return writeSessionNudgeResult(target, mode, jsonOutput, sessionNudgeResult{queued: op.replayedQueued()}, op, stdout, stderr)
 	}
 	defer op.end()
-	res, err := deliverSessionNudgeLegacy(target, store, sp, message, mode, stderr)
+	var res sessionNudgeResult
+	var err error
+	if store != nil {
+		err = refuseNudgeToRetiredSession(target, cliSessionFrontDoor(store, target.cfg, target.cityPath))
+	}
+	if err == nil {
+		res, err = deliverSessionNudgeLegacy(target, store, sp, message, mode, stderr)
+	}
 	op.finishMessage(res.queued, err)
 	if err != nil {
 		if code, ok := writeUndeliverableSessionNudge(target, mode, jsonOutput, err, op, stdout, stderr); ok {
@@ -1557,15 +1542,8 @@ func sessionNudgeOpPolicy(mode nudgeDeliveryMode) opjournal.Policy {
 // deliverSessionNudgeLegacy delivers a session nudge live, or queues it when
 // the live leg cannot or must not deliver it. It reports nothing on stdout;
 // its notes and warnings go to stderr, and a refusal is a cliMessageRefusal.
-// A nudge to a retired session is refused in every mode before anything is
-// queued or typed (refuseNudgeToRetiredSession).
 func deliverSessionNudgeLegacy(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, stderr io.Writer) (sessionNudgeResult, error) {
 	programShadowDecideForTarget(target)
-	if store != nil {
-		if err := refuseNudgeToRetiredSession(target, cliSessionFrontDoor(store, target.cfg, target.cityPath)); err != nil {
-			return sessionNudgeResult{}, err
-		}
-	}
 	if mode == nudgeDeliveryQueue {
 		return queueSessionNudgeWithWorker(target, store, sp, message, "")
 	}
@@ -1889,18 +1867,23 @@ func enqueueManagedNudgeThenWake(target nudgeTarget, store beads.Store, item que
 	}
 	outcome, err := requestManagedNudgeWake(target, cliSessionFrontDoor(store, target.cfg, target.cityPath))
 	if err != nil {
-		// A wake conflict (closing, closed, archived without continuity) means
-		// the session will not run this nudge: it is dead-lettered as
-		// session-terminated and reported as nudgeSessionTerminatedError.
+		// A closing or archived-without-continuity conflict means the session
+		// will not run this nudge: it is dead-lettered as session-terminated
+		// and reported as nudgeSessionTerminatedError. A closed row's conflict
+		// stays the raw wake failure: a closed row is not always retired (a
+		// configured named row the reconciler may reopen), and gc session
+		// nudge refuses an orphaned one before it queues anything
+		// (refuseNudgeToRetiredSession).
 		var conflict *session.WakeConflictError
 		reason := "managed wake failed: " + err.Error()
-		if errors.As(err, &conflict) {
+		terminated := errors.As(err, &conflict) && conflict.State != string(session.BaseStateClosed)
+		if terminated {
 			reason = nudgeDeadReasonSessionTerminated
 		}
 		if rollbackErr := rollbackQueuedNudge(target.cityPath, nudges, item, reason); rollbackErr != nil {
 			return 0, managedWakeRollbackError(item.ID, err, rollbackErr)
 		}
-		if conflict != nil {
+		if terminated {
 			return 0, &nudgeSessionTerminatedError{conflict: conflict}
 		}
 		return 0, err
@@ -3935,10 +3918,10 @@ func listQueuedNudgesForTargetSnapshot(cityPath string, target nudgeTarget, now 
 }
 
 // listQueuedNudgesSnapshotMatching is the bucket walk behind
-// listQueuedNudgesForTargetSnapshot with the keep-rule as a predicate, so a
-// caller can select by fence (item.SessionID) as the status view does (#4534)
-// instead of by the target's queue keys. The same mirroring of the
-// recover/prune passes and the same lock-free read apply.
+// listQueuedNudgesForTargetSnapshot with the keep-rule as a predicate, so the
+// status view (listQueuedNudgesForStatus) can select by fence
+// (item.SessionID) as well as by the target's queue keys (#4534). The same
+// mirroring of the recover/prune passes and the same lock-free read apply.
 func listQueuedNudgesSnapshotMatching(cityPath string, match func(queuedNudge) bool, now time.Time) ([]queuedNudge, []queuedNudge, []queuedNudge, error) {
 	state, err := openNudgeQueue(cityPath, beads.NudgesStore{}).Queue.Snapshot()
 	if err != nil {
@@ -3990,26 +3973,28 @@ func listQueuedNudgesForTarget(cityPath string, target nudgeTarget, now time.Tim
 	return openNudgeQueue(cityPath, beads.NudgesStore{}).Queue.ListFor(target.claimTarget(cityPath, nil), now)
 }
 
-// unionQueuedNudges concatenates more onto items keeping the first occurrence
-// of each ID, so a fence-matched item a key-matched list already carries is
-// not doubled when the two views are unioned (#4534).
-func unionQueuedNudges(items, more []queuedNudge) []queuedNudge {
-	if len(more) == 0 {
-		return items
+// listQueuedNudgesForStatus is the queue view gc nudge status reports for
+// target. It runs the maintaining list first (maintenance and the
+// retired-session sweep), then selects from one lock-free snapshot the items
+// addressed to any of target's queue keys or fenced to its session (#4534):
+// an item fenced to the session whose key the session no longer serves (a
+// moved identity, a renamed alias) is still this session's nudge in the
+// operator's view. One snapshot partitioned once lists each item in exactly
+// one bucket, even one claimed or dead-lettered while status reads.
+func listQueuedNudgesForStatus(target nudgeTarget, now time.Time) ([]queuedNudge, []queuedNudge, []queuedNudge, error) {
+	if _, _, _, err := listQueuedNudgesForTarget(target.cityPath, target, now); err != nil {
+		return nil, nil, nil, err
 	}
-	seen := make(map[string]struct{}, len(items)+len(more))
-	for _, item := range items {
-		seen[item.ID] = struct{}{}
-	}
-	for _, item := range more {
-		if _, ok := seen[item.ID]; ok {
-			continue
-		}
-		seen[item.ID] = struct{}{}
-		items = append(items, item)
-	}
-	return items
+	nudgeStatusBeforeSnapshot()
+	return listQueuedNudgesSnapshotMatching(target.cityPath, func(item queuedNudge) bool {
+		return target.matchesQueueAgent(item.Agent) || (target.sessionID != "" && item.SessionID == target.sessionID)
+	}, now)
 }
+
+// nudgeStatusBeforeSnapshot runs between the status view's maintaining list
+// and the snapshot it reports. Tests replace it to move an item in that
+// window.
+var nudgeStatusBeforeSnapshot = func() {}
 
 func enqueueQueuedNudge(cityPath string, item queuedNudge) error {
 	return enqueueQueuedNudgeWithStore(cityPath, beads.NudgesStore{}, item)

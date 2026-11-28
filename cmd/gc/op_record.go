@@ -298,13 +298,14 @@ type cliOp struct {
 	restartedAs int64
 	// apiOp is the open legacy:api op a cliOpAcceptedByAPI start found.
 	apiOp opjournal.Op
-	// resultWritten records that the command already wrote its --json
-	// result line, which stands in for end's failure envelope.
+	// resultWritten records that the command already wrote the run's
+	// --json failure envelope itself, under its own error code, so end
+	// writes none.
 	resultWritten bool
 }
 
-// markResultWritten records that the command wrote its own --json result
-// for a run that did not succeed, so end writes no second line.
+// markResultWritten records that the command wrote its own --json failure
+// envelope for a run that did not succeed, so end writes no second line.
 func (o *cliOp) markResultWritten() {
 	if o != nil {
 		o.resultWritten = true

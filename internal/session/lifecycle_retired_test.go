@@ -29,6 +29,7 @@ func TestLifecycleRetired(t *testing.T) {
 		{name: "drained", status: "open", md: map[string]string{"state": "drained"}, want: false},
 		{name: "draining", status: "open", md: map[string]string{"state": string(StateDraining)}, want: false},
 		{name: "quarantined", status: "open", md: map[string]string{"state": string(StateQuarantined)}, want: false},
+		{name: "held", status: "open", md: map[string]string{"state": string(StateAsleep), "held_until": "2999-01-01T00:00:00Z"}, want: false},
 		{name: "archived", status: "open", md: map[string]string{"state": string(StateArchived)}, want: false},
 		{name: "archived without continuity", status: "open", md: map[string]string{"state": string(StateArchived), "continuity_eligible": "false"}, want: false},
 		{name: "closing", status: "open", md: map[string]string{"state": "closing"}, want: false},

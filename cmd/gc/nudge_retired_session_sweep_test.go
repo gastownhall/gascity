@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -509,4 +511,153 @@ func TestRetiredSessionNudgeSweepFailuresLeaveItemsAlone(t *testing.T) {
 			t.Fatalf("dead = %v, want n-same with session-terminated", state.Dead)
 		}
 	})
+}
+
+// sweepSessionRow is a session row for a MemStore sessions handle: open
+// unless closed, on the wisp (ephemeral) tier when wisp.
+func sweepSessionRow(id string, closed, wisp bool, meta map[string]string) beads.Bead {
+	status := "open"
+	if closed {
+		status = "closed"
+	}
+	return beads.Bead{ID: id, Title: id, Type: session.BeadType, Labels: []string{session.LabelSession}, Status: status, Ephemeral: wisp, Metadata: meta}
+}
+
+// seedSweepItems appends items to dir's pending queue in one locked write,
+// without shadow beads, for fixtures too large to enqueue one by one.
+func seedSweepItems(t *testing.T, dir string, items ...queuedNudge) {
+	t.Helper()
+	if err := updateNudgeQueueState(dir, "test-seed", func(state *nudgeQueueState) error {
+		state.Pending = append(state.Pending, items...)
+		return nil
+	}); err != nil {
+		t.Fatalf("seeding the nudge queue: %v", err)
+	}
+}
+
+// sweepItem is a pending item keyed to key and fenced to fence.
+func sweepItem(id, key, fence string) queuedNudge {
+	return newQueuedNudgeWithOptions(key, "sweep me", "session", time.Now(), queuedNudgeOptions{ID: id, SessionID: fence})
+}
+
+// TestRetiredSessionNudgeSweepCensusReadsTheWispTier covers the census half of
+// AC-5 on a relocated sessions binding: the open successor holding the item's
+// alias lives on the wisp (ephemeral) tier, which such a binding serves only
+// to a beads.FederatedReadTier read, so the item fenced to the retired
+// predecessor keeps its seat and stays pending. A census at the store's
+// default tier misses the successor and dead-letters a deliverable nudge.
+func TestRetiredSessionNudgeSweepCensusReadsTheWispTier(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker", Provider: "claude"}}}
+	sessions := beads.NewMemStoreFrom(0, []beads.Bead{
+		sweepSessionRow("gc-pred", true, false, map[string]string{"template": "worker", "alias": "review", "session_name": "s-pred"}),
+		sweepSessionRow("gc-succ", false, true, map[string]string{"template": "worker", "alias": "review", "session_name": "s-succ", "state": "active"}),
+	}, nil)
+	seedSweepItems(t, dir, sweepItem("n-wisp-successor", "review", "gc-pred"))
+
+	moved, err := sweepRetiredSessionNudges(dir, cfg, openNudgeBeadStore(dir), beads.SessionStore{Store: sessions}, time.Now())
+	if err != nil || moved != 0 {
+		t.Fatalf("sweep = (%d, %v), want (0, nil): the wisp-tier successor holds the item's alias", moved, err)
+	}
+	pending, _, dead := sweepQueueBuckets(t, dir)
+	if len(pending) != 1 || len(dead) != 0 {
+		t.Fatalf("queue pending/dead = %d/%d, want 1/0", len(pending), len(dead))
+	}
+}
+
+// TestRetiredSessionNudgeSweepSpendsNoReadOnSeatedItems covers the first half
+// of the per-pass read budget: an item a seat serves is kept without its
+// fence row being read, so more than a pass's budget of seated items ahead of
+// an orphan neither fail reads (their rows are gone) nor starve the orphan.
+func TestRetiredSessionNudgeSweepSpendsNoReadOnSeatedItems(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker", Provider: "claude"}}}
+	sessions := beads.NewMemStoreFrom(0, []beads.Bead{sweepSessionRow("gc-zz-orphan", true, false, nil)}, nil)
+	items := make([]queuedNudge, 0, nudgeRetiredSweepRowReadBudget+2)
+	for i := range nudgeRetiredSweepRowReadBudget + 1 {
+		fence := fmt.Sprintf("gc-seated-%03d", i)
+		items = append(items, sweepItem("n-"+fence, "worker", fence))
+	}
+	items = append(items, sweepItem("n-orphan", "gc-zz-orphan", "gc-zz-orphan"))
+	seedSweepItems(t, dir, items...)
+
+	moved, err := sweepRetiredSessionNudges(dir, cfg, openNudgeBeadStore(dir), beads.SessionStore{Store: sessions}, time.Now())
+	if err != nil || moved != 1 {
+		t.Fatalf("sweep = (%d, %v), want (1, nil): seated items cost no row read", moved, err)
+	}
+	pending, _, dead := sweepQueueBuckets(t, dir)
+	if len(pending) != nudgeRetiredSweepRowReadBudget+1 || len(dead) != 1 || dead[0].ID != "n-orphan" {
+		t.Fatalf("queue pending/dead = %d/%v, want %d/[n-orphan]", len(pending), dead, nudgeRetiredSweepRowReadBudget+1)
+	}
+}
+
+// TestRetiredSessionNudgeSweepResumesPastTheReadBudget covers the second half
+// of the per-pass read budget: when more unseated fences than one pass may
+// read precede an orphan, the next pass resumes after the last fence the
+// previous one read, so the orphan is judged then instead of at its TTL. A
+// pass's read failures are reported on one line that still unwraps to each.
+func TestRetiredSessionNudgeSweepResumesPastTheReadBudget(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker", Provider: "claude"}}}
+	sessions := beads.NewMemStoreFrom(0, []beads.Bead{sweepSessionRow("gc-zz-orphan", true, false, nil)}, nil)
+	items := make([]queuedNudge, 0, nudgeRetiredSweepRowReadBudget+1)
+	for i := range nudgeRetiredSweepRowReadBudget {
+		fence := fmt.Sprintf("gc-gone-%03d", i)
+		items = append(items, sweepItem("n-"+fence, fence, fence))
+	}
+	items = append(items, sweepItem("n-orphan", "gc-zz-orphan", "gc-zz-orphan"))
+	seedSweepItems(t, dir, items...)
+	nudges, sessStore := openNudgeBeadStore(dir), beads.SessionStore{Store: sessions}
+
+	moved, err := sweepRetiredSessionNudges(dir, cfg, nudges, sessStore, time.Now())
+	if moved != 0 || err == nil {
+		t.Fatalf("first sweep = (%d, %v), want (0, the budget's read failures)", moved, err)
+	}
+	more := fmt.Sprintf("; and %d more of %d session row reads failed", nudgeRetiredSweepRowReadBudget-nudgeRetiredSweepReadErrorsShown, nudgeRetiredSweepRowReadBudget)
+	if text := err.Error(); strings.Contains(text, "\n") || !strings.HasPrefix(text, `reading session "gc-gone-000"`) || !strings.HasSuffix(text, more) {
+		t.Fatalf("first sweep err = %q, want one line naming the first failures and ending %q", text, more)
+	}
+	if !errors.Is(err, beads.ErrNotFound) {
+		t.Fatalf("first sweep err = %v, want it to unwrap to beads.ErrNotFound", err)
+	}
+	if pending, _, dead := sweepQueueBuckets(t, dir); len(pending) != nudgeRetiredSweepRowReadBudget+1 || len(dead) != 0 {
+		t.Fatalf("after the first sweep pending/dead = %d/%d, want %d/0", len(pending), len(dead), nudgeRetiredSweepRowReadBudget+1)
+	}
+
+	moved, _ = sweepRetiredSessionNudges(dir, cfg, nudges, sessStore, time.Now())
+	if moved != 1 {
+		t.Fatalf("second sweep moved %d items, want the orphan the first pass's budget did not reach", moved)
+	}
+	if _, _, dead := sweepQueueBuckets(t, dir); len(dead) != 1 || dead[0].ID != "n-orphan" || dead[0].LastError != nudgeDeadReasonSessionTerminated {
+		t.Fatalf("dead = %v, want only n-orphan, session-terminated", dead)
+	}
+}
+
+// TestRetiredSessionSweepWatchdogReportsCountAndErrors covers the watchdog's
+// report of a partial pass: one that dead-letters an orphan and also fails a
+// row read prints the dead-letter count and the read failure, each on its
+// own line.
+func TestRetiredSessionSweepWatchdogReportsCountAndErrors(t *testing.T) {
+	dir, mgr, _, info := retiredNudgeTestCity(t)
+	store := openNudgeBeadStore(dir)
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker", Provider: "claude"}}}
+	closeSweepRow(t, mgr, dir, info.ID)
+	enqueueSweepItem(t, dir, store, info.ID, info.ID, "n-orphan")
+	enqueueSweepItem(t, dir, store, "gc-no-such-session", "gc-no-such-session", "n-unreadable")
+
+	var controllerStderr bytes.Buffer
+	cr := &CityRuntime{cityName: "test-city", cfg: cfg, cityPath: dir, standaloneCityStore: store, stdout: io.Discard, stderr: &controllerStderr, logPrefix: "gc test"}
+	cr.runNudgeMailSweepWatchdog(cfg, time.Now())
+	out := controllerStderr.String()
+	if !strings.Contains(out, "gc test: nudge-mail-sweep watchdog: dead-lettered 1 nudge(s) whose session terminated\n") ||
+		!strings.Contains(out, `gc test: nudge-mail-sweep watchdog: retired-session sweep: reading session "gc-no-such-session"`) {
+		t.Fatalf("controller stderr = %q, want both the dead-letter count and the read failure", out)
+	}
+	pending, _, dead := sweepQueueBuckets(t, dir)
+	if len(pending) != 1 || pending[0].ID != "n-unreadable" || len(dead) != 1 || dead[0].ID != "n-orphan" {
+		t.Fatalf("queue pending %v dead %v, want n-unreadable pending and n-orphan dead", pending, dead)
+	}
 }
