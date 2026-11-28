@@ -869,10 +869,12 @@ func TestBuildAssignedSkillsPromptFragmentOpencodeCollisions(t *testing.T) {
 }
 
 // TestBuildAssignedSkillsPromptFragmentOtherProvidersUnchanged pins that
-// only opencode gets the declared-name appendix: for every other provider
-// with a skill sink, mixed shared and agent-local catalogs render exactly
-// the generic fragment, byte for byte, including agent-local shadowing,
-// SKILL.md name annotations, descriptions, sections and trailer.
+// the declared-name appendix stays opencode's: for claude, codex, pi and an
+// empty provider, mixed shared and agent-local catalogs render exactly the
+// generic fragment, byte for byte, including agent-local shadowing,
+// SKILL.md name annotations, descriptions, sections and trailer. Gemini CLI
+// and MiMo Code are not pinned here: they, too, load a skill by its
+// declared name, so the generic fragment may not be the one they need.
 func TestBuildAssignedSkillsPromptFragmentOtherProvidersUnchanged(t *testing.T) {
 	t.Parallel()
 	city := &materialize.CityCatalog{
@@ -901,11 +903,7 @@ func TestBuildAssignedSkillsPromptFragmentOtherProvidersUnchanged(t *testing.T) 
 		"- `core.legacy` — No declared name *(core)*\n" +
 		"\n" +
 		"These are discovery-time hints, not execution gates — the vendor loads every skill from the sink directory regardless of what this appendix lists.\n"
-	providers := append([]string{""}, materialize.SupportedVendors()...)
-	for _, provider := range providers {
-		if provider == "opencode" {
-			continue
-		}
+	for _, provider := range []string{"", "claude", "codex", "pi"} {
 		got := buildAssignedSkillsPromptFragment(&config.Agent{Name: "worker", Scope: "city"}, city, agentCat, provider)
 		if got != want {
 			t.Errorf("provider %q fragment:\n%s\nwant:\n%s", provider, got, want)

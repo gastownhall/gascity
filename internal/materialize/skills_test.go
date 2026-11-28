@@ -122,6 +122,13 @@ func TestReadSkillDeclaredName(t *testing.T) {
 		{"plain with comment", "---\nname: task-helper # note\n---\n", "task-helper", "", ""},
 		{"comment lines", "---\n# leading comment\nname: task-helper\n# trailing\n---\n", "task-helper", "", ""},
 		{"bom and crlf", "\ufeff---\r\nname: task-helper\r\ndescription: win\r\n---\r\n", "task-helper", "win", ""},
+		// Strict YAML rejects an unquoted ": " inside a value. Other coding
+		// agents accept it and opencode parses such a block again with the
+		// value read as text, so the skill still declares its name.
+		{"unquoted colon in description", "---\nname: task-helper\ndescription: Use when: the user asks for help\n---\n", "task-helper", "Use when: the user asks for help", ""},
+		{"unquoted colon mid description", "---\nname: task-helper\ndescription: Plans work. Self-contained: no network needed\n---\n", "task-helper", "Plans work. Self-contained: no network needed", ""},
+		{"unquoted colon with crlf", "---\r\nname: task-helper\r\ndescription: Use when: asked\r\n---\r\n", "task-helper", "Use when: asked", ""},
+		{"unquoted colon in name", "---\nname: task: helper\n---\n", "task: helper", "", ""},
 		{"nested name only", "---\nmetadata:\n  name: inner\n---\n", "", "", ""},
 		{"body name only", "---\ndescription: d\n---\nname: body\n", "", "d", ""},
 		{"absent", "---\ndescription: d\n---\n", "", "d", ""},
@@ -134,6 +141,10 @@ func TestReadSkillDeclaredName(t *testing.T) {
 		{"mapping", "---\nname:\n  first: a\n---\n", "", "", ""},
 		{"empty block", "---\n---\nbody\n", "", "", ""},
 		{"malformed yaml", "---\nname: [unclosed\ndescription: d\n---\n", "", "d", "parsing skill frontmatter"},
+		// Reading colon values as text repairs nothing else, and like
+		// opencode it covers only identifier keys, not hyphenated ones.
+		{"unquoted colon beside malformed yaml", "---\nname: task-helper\ndescription: Use when: asked\nmetadata: [unclosed\n---\n", "", "Use when: asked", "parsing skill frontmatter"},
+		{"unquoted colon under hyphenated key", "---\nname: task-helper\nallowed-tools: Read, Grep: all\n---\n", "", "", "parsing skill frontmatter"},
 		{"not a mapping", "---\n- name: task-helper\n---\n", "", "", "not a YAML mapping"},
 		{"unclosed", "---\nname: task-helper\ndescription: d\n", "", "d", "no closing --- delimiter"},
 	}
@@ -186,6 +197,58 @@ func TestReadSkillDeclaredName(t *testing.T) {
 			t.Errorf("log = %q, want a read failure naming %q", logged, path)
 		}
 	})
+}
+
+// TestLoadAgentCatalogWarnsOncePerSkillFrontmatterContent pins that a
+// SKILL.md frontmatter problem is logged once per process for the same
+// file content, although catalogs are loaded again on every controller
+// pass and for every agent, and that an edit which leaves a problem is
+// logged again.
+func TestLoadAgentCatalogWarnsOncePerSkillFrontmatterContent(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	skillsDir := t.TempDir()
+	skillMD := filepath.Join(skillsDir, "broken", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(skillMD), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(skillMD, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load := func() {
+		t.Helper()
+		if _, err := LoadAgentCatalog(skillsDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	warnings := func() int {
+		n := 0
+		for _, line := range strings.Split(buf.String(), "\n") {
+			if strings.Contains(line, "parsing skill frontmatter") && strings.Contains(line, skillMD) {
+				n++
+			}
+		}
+		return n
+	}
+
+	write("---\nname: [unclosed\n---\n")
+	load()
+	load()
+	if got := warnings(); got != 1 {
+		t.Fatalf("two loads of one malformed SKILL.md logged %d warnings, want 1:\n%s", got, buf.String())
+	}
+	write("---\nname: [still unclosed\n---\n")
+	load()
+	load()
+	if got := warnings(); got != 2 {
+		t.Fatalf("two loads after an edit that left the problem logged %d warnings in all, want 2:\n%s", got, buf.String())
+	}
 }
 
 func TestReadSkillDirPopulatesDescription(t *testing.T) {

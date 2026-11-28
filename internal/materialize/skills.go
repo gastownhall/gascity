@@ -35,6 +35,7 @@ package materialize
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -42,8 +43,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/gastownhall/gascity/internal/bootstrap"
 	"github.com/gastownhall/gascity/internal/citylayout"
@@ -832,7 +835,7 @@ type skillFrontmatter struct {
 
 // readSkillFrontmatter reads the SKILL.md frontmatter and returns its
 // declared `name:` and its `description:`. Both are "" when:
-//   - the file is unreadable (logged)
+//   - the file is unreadable (logged, see warnSkillFrontmatter)
 //   - the file has no opening `---` delimiter on its first line
 //
 // The name is the invocation key a frontmatter-keyed provider registers
@@ -849,7 +852,7 @@ func readSkillFrontmatter(path string) skillFrontmatter {
 	var fm skillFrontmatter
 	data, err := os.ReadFile(path)
 	if err != nil {
-		slog.Warn("reading skill frontmatter; name and description unavailable", "path", path, "err", err)
+		warnSkillFrontmatter(path, err.Error(), "reading skill frontmatter; name and description unavailable", "err", err)
 		return fm
 	}
 	// Strip optional UTF-8 BOM before the frontmatter check. Editors
@@ -885,10 +888,11 @@ func readSkillFrontmatter(path string) skillFrontmatter {
 // declaredSkillName returns the top-level `name:` string of the YAML
 // frontmatter block that opens text (a `---` line, then content up to
 // the next `---` line). It returns "" — never a guessed name — when the
-// block is unclosed or not valid YAML (both logged with path), when the
-// block is not a mapping, or when its first top-level `name` key holds
-// anything other than a nonempty string (absent, null, number, list,
-// mapping, alias). Quoting, escapes and comments follow YAML, so
+// block is unclosed, is not valid YAML even with unquoted colons read as
+// text (see parseFrontmatterBlock), or is not a mapping, each logged with
+// path (see warnSkillFrontmatter), and when its first top-level `name`
+// key holds anything other than a nonempty string (absent, null, number,
+// list, mapping, alias). Quoting, escapes and comments follow YAML, so
 // `name: "task-helper" # note` declares task-helper; a `name:` nested
 // under another key or written in the body is not the skill's name.
 func declaredSkillName(path, text string) string {
@@ -903,12 +907,12 @@ func declaredSkillName(path, text string) string {
 		block.WriteString(line)
 	}
 	if !closed {
-		slog.Warn("skill frontmatter has no closing --- delimiter; declared name unavailable", "path", path)
+		warnSkillFrontmatter(path, text, "skill frontmatter has no closing --- delimiter; declared name unavailable")
 		return ""
 	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal([]byte(block.String()), &doc); err != nil {
-		slog.Warn("parsing skill frontmatter; declared name unavailable", "path", path, "err", err)
+	doc, err := parseFrontmatterBlock(block.String())
+	if err != nil {
+		warnSkillFrontmatter(path, text, "parsing skill frontmatter; declared name unavailable", "err", err)
 		return ""
 	}
 	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
@@ -916,7 +920,7 @@ func declaredSkillName(path, text string) string {
 	}
 	root := doc.Content[0]
 	if root.Kind != yaml.MappingNode {
-		slog.Warn("skill frontmatter is not a YAML mapping; declared name unavailable", "path", path)
+		warnSkillFrontmatter(path, text, "skill frontmatter is not a YAML mapping; declared name unavailable")
 		return ""
 	}
 	for i := 0; i+1 < len(root.Content); i += 2 {
@@ -930,6 +934,85 @@ func declaredSkillName(path, text string) string {
 		return value.Value
 	}
 	return ""
+}
+
+// parseFrontmatterBlock parses a SKILL.md frontmatter block as YAML. A
+// block strict YAML rejects is parsed once more as rewritten by
+// blockScalarColonValues, the second parse opencode makes before it drops
+// a skill: other coding agents accept an unquoted colon in a frontmatter
+// value (`description: Use when: …`), and opencode registers such a skill
+// under its declared name. When that parse fails too, the error returned
+// is the strict parse's, which describes the block as written.
+func parseFrontmatterBlock(block string) (*yaml.Node, error) {
+	var doc yaml.Node
+	err := yaml.Unmarshal([]byte(block), &doc)
+	if err == nil {
+		return &doc, nil
+	}
+	var colonTolerant yaml.Node
+	if yaml.Unmarshal([]byte(blockScalarColonValues(block)), &colonTolerant) != nil {
+		return nil, err
+	}
+	return &colonTolerant, nil
+}
+
+// frontmatterKeyValueLine matches a top-level `key: value` frontmatter
+// line the way opencode's sanitize does: an identifier key (letters,
+// digits and underscores, so no hyphen), the colon with optional
+// whitespace around it, and the rest of the line as the value.
+var frontmatterKeyValueLine = regexp.MustCompile(`^([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(.*)$`)
+
+// blockScalarColonValues rewrites a frontmatter block the way opencode's
+// sanitize does before its second parse: each top-level `key: value` line
+// whose trimmed value contains a colon and does not open with a quote
+// becomes `key: |-` followed by the value indented two spaces, so YAML
+// reads the value as literal text. Every other line (blank, comment,
+// indented, a hyphenated key, a quoted or colon-free value) is kept as
+// written, and the lines are rejoined with "\n".
+func blockScalarColonValues(block string) string {
+	lines := strings.Split(block, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
+		m := frontmatterKeyValueLine.FindStringSubmatch(line)
+		if m == nil {
+			out = append(out, line)
+			continue
+		}
+		value := strings.TrimSpace(m[2])
+		if !strings.Contains(value, ":") || strings.HasPrefix(value, `"`) || strings.HasPrefix(value, "'") {
+			out = append(out, line)
+			continue
+		}
+		out = append(out, m[1]+": |-", "  "+value)
+	}
+	return strings.Join(out, "\n")
+}
+
+// reportedSkillFrontmatterProblems holds the SKILL.md frontmatter problems
+// this process has logged. Catalogs are read again on every controller
+// pass and for every agent, so a problem is logged once per file content,
+// and an edit that leaves a problem is logged again. Only problem files
+// add entries, one per content they were read with.
+var reportedSkillFrontmatterProblems sync.Map
+
+// skillFrontmatterProblem keys reportedSkillFrontmatterProblems: the
+// SKILL.md path, the logged message, and a digest of what the problem was
+// found in (the file content, or the read error's text).
+type skillFrontmatterProblem struct {
+	path, msg string
+	found     [sha256.Size]byte
+}
+
+// warnSkillFrontmatter logs msg at Warn level with the SKILL.md path and
+// args, unless this process already logged msg for path and the same
+// found text.
+func warnSkillFrontmatter(path, found, msg string, args ...any) {
+	key := skillFrontmatterProblem{path: path, msg: msg, found: sha256.Sum256([]byte(found))}
+	if _, alreadyWarned := reportedSkillFrontmatterProblems.LoadOrStore(key, struct{}{}); alreadyWarned {
+		return
+	}
+	slog.Warn(msg, append([]any{"path", path}, args...)...)
 }
 
 // frontmatterValue trims a single-line frontmatter value and strips a
