@@ -136,6 +136,54 @@ func TestParkSeatsClassifiesOneSeat(t *testing.T) {
 	}
 }
 
+// A seat may park on an in_progress claim it started (its work_started cell
+// or execution_claim_started stamp names it) while a gate blocks it: the
+// pass reads the same blocked verdict the awake bridge reads (IsBlocked, the
+// projection or the assigned-work read's dependency verdict), whatever the
+// readiness flag says, since the read marks every in_progress row ready.
+func TestParkSeatsParksAStartedGatedClaim(t *testing.T) {
+	startedCell := func(ids ...string) func(*session.Info) {
+		return func(i *session.Info) {
+			w := session.WorkStarted{}
+			for _, id := range ids {
+				w = w.With(session.WorkStartedEntry{Bead: id, Via: session.WorkStartedViaClaim})
+			}
+			i.WorkStartedRaw = session.EncodeWorkStarted(w)
+		}
+	}
+	claim := func(id string, blocked *bool, labels ...string) beads.Bead {
+		b := pin(id, "s1")
+		b.Status, b.IsBlocked, b.Labels = "in_progress", blocked, labels
+		return b
+	}
+	yes, no := true, false
+	for _, tc := range []struct {
+		name          string
+		row           session.Info
+		work          []beads.Bead
+		ready         []bool
+		wantParked    bool
+		wantContinues bool
+	}{
+		{name: "a gated claim the cell names parks and continues", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{claim("w1", &yes)}, ready: []bool{true}, wantParked: true, wantContinues: true},
+		{name: "a gated claim the execution_claim_started stamp names parks", row: parkedRow("s1", func(i *session.Info) { i.ExecutionClaimStarted = "tok-7|w1" }), work: []beads.Bead{claim("w1", &yes)}, ready: []bool{true}, wantParked: true, wantContinues: true},
+		{name: "a gated claim beside a blocked pin parks", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{claim("w1", &yes), pin("w2", "s1")}, ready: []bool{true, false}, wantParked: true, wantContinues: true},
+		{name: "an ungated claim continues, it does not park", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{claim("w1", &no)}, ready: []bool{true}, wantContinues: true},
+		{name: "a claim with no blocked verdict reads ungated", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{claim("w1", nil)}, ready: []bool{true}, wantContinues: true},
+		{name: "a gated claim the seat only holds the claim stamp for strands", row: parkedRow("s1", func(i *session.Info) { i.CurrentClaimBeadID = "w1" }), work: []beads.Bead{claim("w1", &yes)}, ready: []bool{true}},
+		{name: "a gated claim under a dispatch hold strands", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{claim("w1", &yes, beadmeta.HoldExternalLabel)}, ready: []bool{true}},
+		{name: "a gated claim beside an unrecorded in_progress claim strands", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{claim("w1", &yes), claim("w2", &yes)}, ready: []bool{true, true}},
+		{name: "an unreadable cell parks nothing", row: parkedRow("s1", func(i *session.Info) { i.WorkStartedRaw = "{" }), work: []beads.Bead{claim("w1", &yes)}, ready: []bool{true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parkRows(parkCity(), []session.Info{tc.row}, tc.work, tc.ready, parkNow)[tc.row.ID]
+			if !got.Eligible || got.Parked != tc.wantParked || got.Continues != tc.wantContinues {
+				t.Fatalf("verdict %+v, want eligible, parked=%v continues=%v", got, tc.wantParked, tc.wantContinues)
+			}
+		})
+	}
+}
+
 // Readiness unknown (no readiness verdict read this pass) parks nothing: a
 // pass that cannot tell blocked from ready keeps today's path.
 func TestParkSeatsNeedsAReadinessVerdict(t *testing.T) {
