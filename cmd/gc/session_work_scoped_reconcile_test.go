@@ -1,6 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -258,4 +263,97 @@ func TestWorkScopedRowWithWorkIsKeptUntilTheWorkCloses(t *testing.T) {
 			})
 		})
 	}
+}
+
+// poolDemandHookCity is a city whose worker template is multi-session and
+// whose bd answers only the routed pool query, with routed work: it reports
+// the city directory and the bd log.
+func poolDemandHookCity(t *testing.T) (cityDir, fakeBin, logPath string) {
+	t.Helper()
+	cityDir, fakeBin = t.TempDir(), t.TempDir()
+	logPath = filepath.Join(t.TempDir(), "bd.log")
+	if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cityToml := "[workspace]\nname = \"test-city\"\n\n[[agent]]\nname = \"worker\"\nmax_active_sessions = 3\n"
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(cityToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$*" in
+  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"pool-work","title":"routed work"}]' ;;
+  *) printf '[]' ;;
+esac
+`, logPath)
+	if err := os.WriteFile(filepath.Join(fakeBin, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return cityDir, fakeBin, logPath
+}
+
+// Covers AC-7: after the controller has reconciled a running work-scoped row
+// and a running manual adhoc row of one template, the pool-demand hook run
+// under each row's runtime environment admits the work-scoped session to the
+// routed pool work and refuses the manual one.
+func TestWorkScopedSessionClaimsRoutedPoolWork(t *testing.T) {
+	disableManagedDoltRecoveryForTest(t)
+	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
+	const manualName = "worker-adhoc-manual"
+	f := parityFixture{
+		Name: "work-scoped and manual rows",
+		Rows: []parityRow{
+			workScopedRow("awake", "last_woke_at", at(-time.Minute)),
+			sessionRow("gc-2", "template", "worker", "state", "awake", "session_name", manualName, "agent_name", manualName,
+				"session_origin", "manual", "generation", "1", "continuation_epoch", "1", "instance_token", "tok-gc-2",
+				"last_woke_at", at(-time.Minute)),
+		},
+		Runtimes: []simRuntime{{id: "gc-1", epoch: "1", token: "tok-gc-1"}, {id: "gc-2", epoch: "1", token: "tok-gc-2"}},
+	}
+	forEachReconcilerMode(t, f, func(t *testing.T, w workScopedWorld) {
+		for range 3 {
+			w.step(t)
+		}
+		infos := map[string]session.Info{}
+		for _, info := range sessionRows(t, w.store()) {
+			infos[info.ID] = info
+		}
+		cityDir, fakeBin, logPath := poolDemandHookCity(t)
+		for _, tc := range []struct {
+			id        string
+			wantClaim bool
+		}{
+			{"gc-1", true},
+			{"gc-2", false},
+		} {
+			info, ok := infos[tc.id]
+			if !ok {
+				t.Fatalf("row %s not listed after reconciling", tc.id)
+			}
+			env := session.RuntimeEnvWithSessionContext(info, 1, 1, "tok-"+tc.id)
+			clearGCEnv(t)
+			clearInheritedCityRoutingEnv(t)
+			t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("GC_BEADS", "exec:"+filepath.Join(fakeBin, "bd"))
+			t.Setenv("GC_CITY", cityDir)
+			for _, k := range []string{"GC_TEMPLATE", "GC_ALIAS", "GC_SESSION_ID", "GC_SESSION_NAME", "GC_SESSION_ORIGIN"} {
+				t.Setenv(k, env[k])
+			}
+			if err := os.WriteFile(logPath, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var stdout, stderr bytes.Buffer
+			code := cmdHook(nil, &stdout, &stderr)
+			logData, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claimed := code == 0 && strings.Contains(stdout.String(), `"pool-work"`) &&
+				strings.Contains(string(logData), "--metadata-field gc.routed_to=worker")
+			if claimed != tc.wantClaim {
+				t.Errorf("%s (GC_SESSION_ORIGIN=%q GC_ALIAS=%q): admitted to routed pool work = %t, want %t; code=%d stdout=%q stderr=%s",
+					tc.id, env["GC_SESSION_ORIGIN"], env["GC_ALIAS"], claimed, tc.wantClaim, code, stdout.String(), stderr.String())
+			}
+		}
+	})
 }
