@@ -477,11 +477,14 @@ func namedSessionBacks(cfg *config.City, agent *config.Agent) bool {
 }
 
 // onlyStrandedWork reports that info holds claims, and that every one would
-// stay on its closed row under the cascade's rule (no lane serves it): a
-// close may land over them, keep them and alert (O5, revised). sw's rows are
-// read first, so a served claim among them answers false with no live read;
-// only then is the seat read live, which must agree. A failed read, or no
-// claim at all, reports false.
+// stay on its closed row under the cascade's rule — no lane serves it, or it
+// carries a declared continuation pin the cascade keeps seat-bound: a close
+// may land over them, keep them and alert (O5, revised). A pin whose
+// gc.detached probe names a runtime does not qualify: the runtime may still
+// be alive, and the release holds the claim instead of stranding it. sw's
+// rows are read first, so a served claim among them answers false with no
+// live read; only then is the seat read live, which must agree. A failed
+// read, or no claim at all, reports false.
 func onlyStrandedWork(sw *SeatWork, info sessionpkg.Info) bool {
 	scope := releaseScope(info, sw.Legs().cfg)
 	q := seatWorkQuery{scope: scope, statuses: seatWorkStatuses}
@@ -491,11 +494,22 @@ func onlyStrandedWork(sw *SeatWork, info sessionpkg.Info) bool {
 			return false
 		}
 		return !slices.ContainsFunc(hits, func(h seatWorkHit) bool {
-			_, served := releaseRoute(sw.Legs().cfg, h.bead, seat.fallback, laneCarried)
-			return served
+			return !claimStaysOnItsClosedSeat(sw.Legs().cfg, h.bead, seat.fallback)
 		})
 	}
 	return stranded(sw.snapshot(q, false)) && stranded(sw.fresh(scope).match(q, false))
+}
+
+// claimStaysOnItsClosedSeat reports whether one claim would stay on its
+// closed row: no lane serves it under the cascade's rule, or it carries a
+// declared continuation pin — unless its gc.detached probe names a runtime
+// that may still be alive, which the release holds rather than strands.
+func claimStaysOnItsClosedSeat(cfg *config.City, b beads.Bead, fallback string) bool {
+	if beadmeta.IsContinuationPinned(b.Metadata) {
+		return strings.TrimSpace(b.Metadata[detachedProbeMetadataKey]) == ""
+	}
+	_, served := releaseRoute(cfg, b, fallback, laneCarried)
+	return !served
 }
 
 // strand marks each claim out kept stranded — no lane serves it, or a

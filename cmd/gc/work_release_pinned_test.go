@@ -1,16 +1,21 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/rollout/gate"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // everyReleasePath is the eight rows of releasePolicies, by name.
@@ -227,5 +232,139 @@ func TestRetiringASessionStrandsItsContinuationPinnedClaim(t *testing.T) {
 	assertPinStranded(t, store, pin, "in_progress", b.ID)
 	if cl := pinnedAlertReason(t, rec, pin.ID); cl.Reason != keptSeatBound || cl.Route != "" {
 		t.Fatalf("alert entry for the pin = %+v, want reason %q and no route", cl, keptSeatBound)
+	}
+}
+
+// onlyStrandedWork counts a declared continuation pin as work a close may
+// land over — the cascade keeps it seat-bound — unless its gc.detached probe
+// names a runtime that may still be alive (ga-ll6s8s AC-4).
+func TestOnlyStrandedWorkCountsContinuationPins(t *testing.T) {
+	cfg := servingCity("repo/worker")
+	info := session.Info{ID: "gc-1", SessionNameMetadata: "s-1", Template: "repo/worker"}
+	pin := func(extra ...string) map[string]string {
+		meta := map[string]string{
+			beadmeta.RunTargetMetadataKey:         "repo/worker",
+			beadmeta.ContinuationGroupMetadataKey: "main",
+			beadmeta.SessionAffinityMetadataKey:   "require",
+		}
+		for i := 0; i+1 < len(extra); i += 2 {
+			meta[extra[i]] = extra[i+1]
+		}
+		return meta
+	}
+	store := beads.NewMemStore()
+	createWork(t, store, "in_progress", "gc-1", pin())
+	if !onlyStrandedWork(testSeatWork("", cfg, store, nil), info) {
+		t.Fatal("a pinned claim alone does not read stranded-only")
+	}
+	// A served unpinned claim beside the pin still refuses the close.
+	createWork(t, store, "in_progress", "gc-1", map[string]string{beadmeta.RunTargetMetadataKey: "repo/worker"})
+	if onlyStrandedWork(testSeatWork("", cfg, store, nil), info) {
+		t.Fatal("a served claim beside the pin reads stranded-only")
+	}
+	// A pin whose gc.detached probe names a runtime may still be running
+	// elsewhere: the release holds it, so a close may not land over it.
+	held := beads.NewMemStore()
+	createWork(t, held, "in_progress", "gc-1", pin(detachedProbeMetadataKey, strandedDetachedSpec))
+	if onlyStrandedWork(testSeatWork("", cfg, held, nil), info) {
+		t.Fatal("a pin carrying a gc.detached spec reads stranded-only")
+	}
+}
+
+// A killed singleton seat holding only a continuation pin closes like one
+// holding an unserved claim: the orphan close lands over it, the cascade
+// keeps it seat-bound, stamps it, and the pin rides intact for reassignment
+// (ga-ll6s8s AC-4; the pin-carrying row of
+// TestKilledSingletonSeatClosesOverAStrandedClaim).
+func TestKilledSingletonSeatClosesOverAContinuationPinnedClaim(t *testing.T) {
+	agent := persistentWorker()
+	agent.MaxActiveSessions = intPtr(1)
+	e := newKilledSeatEnv(t, agent)
+	if err := beads.StampOpenedStore(e.mem, "MemStore", gate.Auto, false, nil, nil); err != nil {
+		t.Fatal(err) // the stamp is a fenced write
+	}
+	work := e.addWork(t, "open", e.seat.ID, map[string]string{
+		beadmeta.RoutedToMetadataKey:          "repo/other",
+		beadmeta.ContinuationGroupMetadataKey: "main",
+		beadmeta.SessionAffinityMetadataKey:   "require",
+	})
+	e.tick(t, claims(e.reload(t, work.ID)))
+	seat, w := e.reload(t, e.seat.ID), e.reload(t, work.ID)
+	if seat.Status != "closed" {
+		t.Fatalf("seat status = %q, want closed over the pinned claim", seat.Status)
+	}
+	if w.Assignee != e.seat.ID || w.Metadata[beadmeta.StrandedSessionMetadataKey] != e.seat.ID {
+		t.Fatalf("claim assignee=%q stranded_session=%q, want kept on the closed seat and stamped", w.Assignee, w.Metadata[beadmeta.StrandedSessionMetadataKey])
+	}
+	if w.Metadata[beadmeta.ContinuationGroupMetadataKey] != "main" || w.Metadata[beadmeta.SessionAffinityMetadataKey] != "require" {
+		t.Fatalf("claim pin = %v, want the declared pin preserved", w.Metadata)
+	}
+}
+
+// The killed close's work precheck counts only claims its release would
+// actually give back: a continuation pin on a lane-direct route is kept
+// seat-bound, so a killed seat holding only pins is not worth the effect,
+// while one plain releasable claim beside the pin still is (ga-ll6s8s AC-4).
+func TestCloseWorthRunningKilledSeatExcludesPins(t *testing.T) {
+	cfg := &config.City{Workspace: config.Workspace{Name: "worth-town"}, Agents: []config.Agent{persistentWorker(), otherLane()}}
+	info := session.Info{ID: "gc-1", SessionNameMetadata: "s-1", Template: "repo/worker"}
+	store := beads.NewMemStore()
+	createWork(t, store, "open", "gc-1", map[string]string{
+		beadmeta.RoutedToMetadataKey:          "repo/other",
+		beadmeta.ContinuationGroupMetadataKey: "main",
+		beadmeta.SessionAffinityMetadataKey:   "require",
+	})
+	caps := aroundCaps{
+		it:      intent{Closing: closeSpec{Kind: closePoolSlot, Killed: true, Row: info}},
+		reads:   effectReads{legs: testWorkLegs(t.TempDir(), cfg, store, nil)},
+		release: &closeReleases{cfg: cfg},
+	}
+	if closeWorthRunning(caps) {
+		t.Fatal("a killed seat holding only a pin is worth the close effect")
+	}
+	createWork(t, store, "open", "gc-1", map[string]string{beadmeta.RoutedToMetadataKey: "repo/other"})
+	if !closeWorthRunning(caps) {
+		t.Fatal("a killed seat with a releasable claim beside the pin is not worth the close effect")
+	}
+}
+
+// The confirmed-orphan close lands over a continuation pin on a served
+// route: onlyStrandedWork counts it, the close's cascade keeps it seat-bound,
+// stamps it and alerts (ga-ll6s8s AC-4; the pin-carrying row of
+// TestOrphanCloseCompletesOverStrandedClaims).
+func TestOrphanCloseCompletesOverAContinuationPinnedClaim(t *testing.T) {
+	env := newCloseOrphanEnv(t)
+	if err := beads.StampOpenedStore(env.store, "MemStore", gate.Auto, false, nil, nil); err != nil {
+		t.Fatal(err) // the stamp is a fenced write
+	}
+	if err := env.store.SetMetadataBatch(env.work.ID, map[string]string{
+		beadmeta.ContinuationGroupMetadataKey: "main",
+		beadmeta.SessionAffinityMetadataKey:   "require",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.Update(env.work.ID, beads.UpdateOpts{Status: stringPtr("in_progress")}); err != nil {
+		t.Fatal(err)
+	}
+	rec := events.NewFake()
+	cr := &CityRuntime{
+		cityPath: env.cityDir, cityName: "trace-town", cfg: env.cfg, sp: env.sp, standaloneCityStore: env.store,
+		sessionDrains: newDrainTracker(), rec: rec, stdout: io.Discard, stderr: io.Discard,
+	}
+	cr.beadReconcileTick(context.Background(), cr.newSeatWork(), DesiredStateResult{State: map[string]TemplateParams{}, AssignedWorkBeads: []beads.Bead{env.get(t, env.work.ID)}},
+		newSessionBeadSnapshot([]beads.Bead{env.session}), nil, false)
+	if got := env.get(t, env.session.ID); got.Status != "closed" {
+		t.Fatalf("seat status = %q, want closed over the pinned claim", got.Status)
+	}
+	work := env.get(t, env.work.ID)
+	if work.Assignee != "polecat-1" || work.Metadata[beadmeta.StrandedSessionMetadataKey] != env.session.ID {
+		t.Fatalf("claim assignee=%q stranded_session=%q, want kept on the closed seat and stamped", work.Assignee, work.Metadata[beadmeta.StrandedSessionMetadataKey])
+	}
+	if work.Metadata[beadmeta.ContinuationGroupMetadataKey] != "main" || work.Metadata[beadmeta.SessionAffinityMetadataKey] != "require" {
+		t.Fatalf("claim pin = %v, want the declared pin preserved", work.Metadata)
+	}
+	evts, _ := rec.List(events.Filter{Type: events.SessionStrandedClaims})
+	if len(evts) != 1 || !strings.Contains(string(evts[0].Payload), `"reason":"`+keptSeatBound+`"`) {
+		t.Fatalf("session.stranded_claims = %+v, want one naming the pin seat-bound", evts)
 	}
 }
