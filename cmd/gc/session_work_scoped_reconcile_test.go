@@ -20,6 +20,9 @@ type workScopedWorld interface {
 	row(t *testing.T, id string) beads.Bead
 	store() beads.Store
 	running(name string) bool
+	// draining reports a drain the mode holds on row id: legacy's drain
+	// tracker, v2's stop request on the row.
+	draining(t *testing.T, id string) bool
 }
 
 type workScopedLegacy struct{ w *legacyWorld }
@@ -40,6 +43,8 @@ func (l workScopedLegacy) row(t *testing.T, id string) beads.Bead {
 	return b
 }
 
+func (l workScopedLegacy) draining(_ *testing.T, id string) bool { return l.w.dt.get(id) != nil }
+
 type workScopedV2 struct{ w *v2World }
 
 func (v workScopedV2) step(t *testing.T)       { v.w.once(t) }
@@ -47,6 +52,10 @@ func (v workScopedV2) advance(d time.Duration) { v.w.s.advance(d) }
 func (v workScopedV2) store() beads.Store      { return v.w.s.legs[0].cache }
 func (v workScopedV2) running(name string) bool {
 	return v.w.sp.IsRunning(name)
+}
+
+func (v workScopedV2) draining(t *testing.T, id string) bool {
+	return v.row(t, id).Metadata[session.DrainIntentReasonKey] != ""
 }
 
 func (v workScopedV2) row(t *testing.T, id string) beads.Bead {
@@ -121,4 +130,49 @@ func TestWorkScopedRowKeepsItsIdentity(t *testing.T) {
 			})
 		})
 	}
+}
+
+// workScopedWakeGrace is how long after its last wake a work-scoped row with
+// no work is kept (SESSION-RECON-015).
+const workScopedWakeGrace = 5 * time.Minute
+
+// Covers AC-3: a work-scoped pending create on a template with no scale
+// demand starts, and is not drained while within its wake grace.
+func TestWorkScopedAsyncCreateStartsWithoutDemand(t *testing.T) {
+	at := func(d time.Duration) string { return parityNow.Add(d).UTC().Format(time.RFC3339) }
+	f := parityFixture{
+		Name: "work-scoped pending create",
+		Rows: []parityRow{workScopedRow("gc-1", "creating", "pending_create_claim", "true", "pending_create_started_at", at(0))},
+	}
+	forEachReconcilerMode(t, f, func(t *testing.T, w workScopedWorld) {
+		for range 3 {
+			w.step(t)
+		}
+		got := w.row(t, "gc-1")
+		if !w.running(workScopedName) {
+			t.Fatalf("work-scoped create never started; row state %q", got.Metadata["state"])
+		}
+		woke, err := time.Parse(time.RFC3339, got.Metadata["last_woke_at"])
+		if err != nil {
+			t.Fatalf("last_woke_at %q: %v", got.Metadata["last_woke_at"], err)
+		}
+		for _, k := range []string{"pool_managed", "pool_slot"} {
+			if v := got.Metadata[k]; v != "" {
+				t.Errorf("%s = %q, want none", k, v)
+			}
+		}
+		if origin := got.Metadata["session_origin"]; origin != "ephemeral" {
+			t.Errorf("session_origin = %q, want ephemeral", origin)
+		}
+		for elapsed := time.Duration(0); elapsed+time.Minute < workScopedWakeGrace; {
+			w.advance(time.Minute)
+			elapsed += time.Minute
+			w.step(t)
+			got = w.row(t, "gc-1")
+			if !w.running(workScopedName) || got.Status == "closed" || w.draining(t, "gc-1") {
+				t.Fatalf("drained %s after last_woke_at %s: running=%t status=%s state=%q draining=%t",
+					elapsed, woke.Format(time.RFC3339), w.running(workScopedName), got.Status, got.Metadata["state"], w.draining(t, "gc-1"))
+			}
+		}
+	})
 }
