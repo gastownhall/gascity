@@ -516,6 +516,9 @@ func TestPhase0ProviderCompatibility_CreateWritesManualOrigin(t *testing.T) {
 	if got := bead.Metadata["session_origin"]; got != "manual" {
 		t.Fatalf("session_origin = %q, want manual", got)
 	}
+	if got, ok := bead.Metadata["session_origin_explicit"]; ok {
+		t.Fatalf("session_origin_explicit = %q on a kind=provider create, want unset", got)
+	}
 }
 
 func TestPhase0AgentCompatibility_CreateWritesEphemeralOrigin(t *testing.T) {
@@ -540,6 +543,22 @@ func TestPhase0AgentCompatibility_CreateWritesEphemeralOrigin(t *testing.T) {
 	}
 	if got := bead.Metadata["session_origin"]; got != "ephemeral" {
 		t.Fatalf("session_origin = %q, want ephemeral", got)
+	}
+	assertAgentCreateOriginIsExplicit(t, bead)
+}
+
+// assertAgentCreateOriginIsExplicit checks a configured-agent create's row:
+// the creator's session_origin is marked explicit so the controller keeps it
+// (#5009), and API creation confers no pool ownership (SESSION-RECON-015).
+func assertAgentCreateOriginIsExplicit(t *testing.T, bead beads.Bead) {
+	t.Helper()
+	if got := bead.Metadata["session_origin_explicit"]; got != "true" {
+		t.Fatalf("session_origin_explicit = %q, want true on a configured-agent create", got)
+	}
+	for _, k := range []string{"pool_managed", "pool_slot"} {
+		if got := bead.Metadata[k]; got != "" {
+			t.Fatalf("%s = %q, want unset: API creation confers no pool ownership", k, got)
+		}
 	}
 }
 

@@ -64,6 +64,7 @@ func infoFromPersistedBeadFrozen(b beads.Bead) Info {
 		PoolSlot:                b.Metadata["pool_slot"],
 		PoolManaged:             strings.TrimSpace(b.Metadata["pool_managed"]) == "true",
 		SessionOrigin:           b.Metadata["session_origin"],
+		SessionOriginExplicit:   strings.TrimSpace(b.Metadata[SessionOriginExplicitMetadataKey]) == "true",
 		DependencyOnly:          strings.TrimSpace(b.Metadata["dependency_only"]) == "true",
 		DependencyOnlyMetadata:  b.Metadata["dependency_only"],
 		ManualSession:           strings.TrimSpace(b.Metadata["manual_session"]) == "true",
@@ -204,6 +205,8 @@ func TestInfoCodecProjectionParity(t *testing.T) {
 		{aliasHistoryMetadataKey: " a , b ,a, c "},
 		{aliasHistoryMetadataKey: ""},
 		{"pool_managed": " true ", "dependency_only": " true ", "manual_session": "TRUE"},
+		{SessionOriginExplicitMetadataKey: " true "},
+		{SessionOriginExplicitMetadataKey: "false"},
 		{"state": "awake"},
 		{"state": "drained"},
 		{"provider": "acp"},                     // provider fallback -> transport "acp"
