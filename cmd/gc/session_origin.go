@@ -88,9 +88,14 @@ func isEphemeralSessionInfo(i sessionpkg.Info) bool {
 // persisted as session_origin="ephemeral" even though they were user-created.
 // Pool-managed controller beads always stamp pool_managed/pool_slot, so a
 // multi-session bead with ephemeral origin but without those markers is the
-// upgrade shape we need to preserve and migrate.
+// upgrade shape we need to preserve and migrate. A work-scoped row
+// (sessionpkg.WorkScopedMetadataKey, stamped at create) carries no pool markers
+// either, but is not that shape: it stays ephemeral.
 func isLegacyManualSessionBeadForAgent(bead beads.Bead, cfgAgent *config.Agent) bool {
 	if cfgAgent == nil || !cfgAgent.SupportsMultipleSessions() {
+		return false
+	}
+	if strings.TrimSpace(bead.Metadata[sessionpkg.WorkScopedMetadataKey]) == boolMetadata(true) {
 		return false
 	}
 	if strings.TrimSpace(bead.Metadata["session_origin"]) != "ephemeral" {
@@ -146,6 +151,9 @@ func isEphemeralSessionInfoForAgent(info sessionpkg.Info, cfgAgent *config.Agent
 // bead metadata. Equivalence-proven.
 func isLegacyManualSessionInfoForAgent(info sessionpkg.Info, cfgAgent *config.Agent) bool {
 	if cfgAgent == nil || !cfgAgent.SupportsMultipleSessions() {
+		return false
+	}
+	if info.WorkScoped {
 		return false
 	}
 	if strings.TrimSpace(info.SessionOrigin) != "ephemeral" {

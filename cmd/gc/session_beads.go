@@ -2316,7 +2316,9 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 		if b.Metadata["session_origin"] != origin {
 			queueMeta("session_origin", origin)
 		}
-		if isManagedPool && b.Metadata[poolManagedMetadataKey] != boolMetadata(true) {
+		// A work-scoped row is ephemeral but never a pool seat.
+		if isManagedPool && b.Metadata[poolManagedMetadataKey] != boolMetadata(true) &&
+			strings.TrimSpace(b.Metadata[session.WorkScopedMetadataKey]) != boolMetadata(true) {
 			queueMeta(poolManagedMetadataKey, boolMetadata(true))
 		}
 		if isConfiguredNamed {
@@ -2873,6 +2875,10 @@ func syncDesiredPoolSlots(
 			bead := openBeads[idx]
 			tp := desiredState[sn]
 			if tp.Alias != "" && bead.Metadata["alias"] != tp.Alias {
+				continue
+			}
+			// A work-scoped row is no pool seat: it takes no slot.
+			if strings.TrimSpace(bead.Metadata[session.WorkScopedMetadataKey]) == boolMetadata(true) {
 				continue
 			}
 			if tp.PoolSlot > 0 && usedSlots[tp.PoolSlot] == "" {
