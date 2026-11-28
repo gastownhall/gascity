@@ -97,6 +97,23 @@ func TestRecoverBdInitFromDirtyTablesBoundsReRuns(t *testing.T) {
 	}
 }
 
+// A re-run that fails for another reason is the real outcome: it surfaces
+// unchanged and stops the loop.
+func TestRecoverBdInitFromDirtyTablesSurfacesUnrelatedReRunFailure(t *testing.T) {
+	other := errors.New("bd init: connection refused")
+	var reinits int
+	err := recoverBdInitFromDirtyTables("gsp", errors.New(bdDirtyTablesErrText), func() error {
+		reinits++
+		return other
+	})
+	if err != other { //nolint:errorlint // the failure must surface unchanged, not wrapped
+		t.Fatalf("error = %v, want %v unchanged", err, other)
+	}
+	if reinits != 1 {
+		t.Fatalf("re-init runs = %d, want 1", reinits)
+	}
+}
+
 // End-to-end through the entry point `gc rig add` actually calls: a rig whose
 // first init beads refused over a dirty working set is re-run in-process
 // instead of handing the operator beads' circular "run 'bd dolt commit'"
@@ -267,5 +284,38 @@ func TestInitBeadsForDirWithExecutorDirtyTablesRecoveryIsBounded(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("error = %q, want it to mention %q", err, want)
 		}
+	}
+}
+
+// A re-run that fails for some other reason is the real outcome: it surfaces
+// unchanged and is not re-run as if it were still the refusal.
+func TestInitBeadsForDirWithExecutorDirtyTablesRecoverySurfacesOtherFailure(t *testing.T) {
+	cityDir := writeDirectServerBdCity(t)
+	rigDir := filepath.Join(cityDir, "rigs", "gascity-packs")
+	if err := os.MkdirAll(rigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	other := errors.New("bd init: connection refused")
+	var calls int
+	execute := func(_ string, _ []string, _ ...string) error {
+		calls++
+		switch calls {
+		case 1:
+			return errors.New(bdDirtyTablesErrText)
+		case 2:
+			return other
+		default:
+			t.Fatalf("provider init re-ran after an unrelated failure (run %d)", calls)
+			return nil
+		}
+	}
+
+	err := initBeadsForDirWithExecutor(cityDir, rigDir, "gsp", "gsp", execute)
+	if err != other { //nolint:errorlint // the failure must surface unchanged, not wrapped
+		t.Fatalf("initBeadsForDirWithExecutor error = %v, want %v unchanged", err, other)
+	}
+	if calls != 2 {
+		t.Fatalf("provider init runs = %d, want 2", calls)
 	}
 }
