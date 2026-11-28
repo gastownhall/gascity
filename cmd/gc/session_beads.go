@@ -1332,9 +1332,10 @@ func unclaimWorkAssignedToRetiredSessionBeadVia(
 // store.
 //
 // With refuseStarted (a seat acking its own drain), it refuses the whole pass
-// when the seat holds a claim the release keeps as started: it releases
-// nothing and returns those claims' IDs. The check is the pass's own read,
-// under its budget: one scan, one deadline.
+// when the seat holds a claim the release keeps as started and has not parked
+// behind an unmet blocks gate: it releases nothing and returns those claims'
+// IDs. A parked claim does not refuse; the release keeps it on the seat. The
+// check is the pass's own read, under its budget: one scan, one deadline.
 func releaseDrainAckClaims(legs WorkLegs, sessionBead beads.Bead, refuseStarted bool, budget time.Duration, stderr io.Writer) []string {
 	if stderr == nil {
 		stderr = io.Discard
