@@ -1499,6 +1499,10 @@ func InstantiateCompiledSlingFormula(ctx context.Context, recipe *formula.Recipe
 	rootKey := ""
 	if graphWorkflow {
 		stampGraphV2RootMetadata(recipe, formulaName, opts.Vars, scopeKind, scopeRef)
+		if err := stampInputExclusions(recipe, deps.Store, opts.Vars); err != nil {
+			SlingTracef("instantiate exclusions-error formula=%s err=%v", formulaName, err)
+			return nil, err
+		}
 		sourceBeadID = ""
 		rootKey = strings.TrimSpace(recipe.Steps[0].Metadata[beadmeta.Graphv2RootKeyMetadataKey])
 	}

@@ -61,3 +61,25 @@ func TestExcludesClaimant(t *testing.T) {
 		})
 	}
 }
+
+func TestUnionExcludedClaimants(t *testing.T) {
+	cases := []struct {
+		name   string
+		values []string
+		want   string
+	}{
+		{"no inputs", nil, ""},
+		{"all empty", []string{"", " , ", "\t"}, ""},
+		{"one value sorted", []string{"bob,alice"}, "alice,bob"},
+		{"dedupe across inputs", []string{"alice", "bob", "carol, alice", "dave"}, "alice,bob,carol,dave"},
+		{"whitespace trimmed and empties dropped", []string{" alice ,, ", "\tbob\n,"}, "alice,bob"},
+		{"order independent", []string{"dave", "carol, alice", "bob", "alice"}, "alice,bob,carol,dave"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := UnionExcludedClaimants(tc.values...); got != tc.want {
+				t.Fatalf("UnionExcludedClaimants(%q) = %q, want %q", tc.values, got, tc.want)
+			}
+		})
+	}
+}

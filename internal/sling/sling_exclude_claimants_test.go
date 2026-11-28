@@ -1,0 +1,149 @@
+package sling
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/runtime"
+)
+
+// writeExclusionGraphV2Formula writes a graph.v2 formula with a retried step,
+// so the compile synthesizes control beads around the authored work, and
+// optionally authors gc.exclude_claimants on the workflow root.
+func writeExclusionGraphV2Formula(t *testing.T, rootExclusion string) string {
+	t.Helper()
+	dir := t.TempDir()
+	rootMeta := ""
+	if rootExclusion != "" {
+		rootMeta = "\n[metadata]\n\"gc.exclude_claimants\" = \"" + rootExclusion + "\"\n"
+	}
+	if err := os.WriteFile(filepath.Join(dir, "excl-work.toml"), []byte(`
+formula = "excl-work"
+version = 2
+contract = "graph.v2"
+`+rootMeta+`
+[[steps]]
+id = "implement"
+title = "Implement"
+
+[steps.retry]
+max_attempts = 2
+on_exhausted = "hard_fail"
+
+[[steps]]
+id = "review"
+title = "Review"
+needs = ["implement"]
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// workflowBeads returns the workflow root and every bead whose gc.root_bead_id
+// names it.
+func workflowBeads(t *testing.T, store beads.Store, rootID string) []beads.Bead {
+	t.Helper()
+	root, err := store.Get(rootID)
+	if err != nil {
+		t.Fatalf("get workflow root %s: %v", rootID, err)
+	}
+	all, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("list beads: %v", err)
+	}
+	out := []beads.Bead{root}
+	for _, b := range all {
+		if b.ID != rootID && b.Metadata[beadmeta.RootBeadIDMetadataKey] == rootID {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// A bead slung through a graph.v2 formula hands its exclusion to the workflow
+// root and to every bead materialized under it, authored and synthesized.
+func TestGraphV2SlingStampsTargetExclusionOnEveryBead(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		name := "single-store"
+		if split {
+			name = "split"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg := graphV2SlingTestConfig(t, writeExclusionGraphV2Formula(t, ""))
+			deps := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+			graph := beads.Store(deps.GraphStore)
+			if split {
+				deps, _, graph = splitSlingDeps(t, cfg)
+			}
+			deps.CityPath = t.TempDir()
+			src, err := deps.Store.Create(beads.Bead{
+				Title: "work", Type: "task", Status: "open",
+				Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "alice"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			res, err := DoSling(SlingOpts{Target: slingWorker(), BeadOrFormula: src.ID, OnFormula: "excl-work"}, deps, deps.Store)
+			if err != nil {
+				t.Fatalf("DoSling --on graph.v2: %v", err)
+			}
+			if res.WorkflowID == "" {
+				t.Fatal("WorkflowID empty, want a graph.v2 root")
+			}
+			created := workflowBeads(t, graph, res.WorkflowID)
+			kinds := map[string]bool{}
+			for _, b := range created {
+				kinds[b.Metadata[beadmeta.KindMetadataKey]] = true
+				if !beadmeta.ExcludesClaimant(b.Metadata, "alice") {
+					t.Errorf("bead %s (kind %q, title %q) %s = %q, want it to exclude alice",
+						b.ID, b.Metadata[beadmeta.KindMetadataKey], b.Title, beadmeta.ExcludeClaimantsMetadataKey, b.Metadata[beadmeta.ExcludeClaimantsMetadataKey])
+				}
+			}
+			if len(created) < 4 || !kinds["retry"] {
+				t.Fatalf("workflow materialized %d beads with kinds %v; want the root, authored steps and synthesized control beads", len(created), kinds)
+			}
+		})
+	}
+}
+
+// A tracks edge whose member bead no longer exists contributes nothing to the
+// root's exclusion set and does not fail the sling.
+func TestGraphV2SlingIgnoresDanglingMember(t *testing.T) {
+	cfg := graphV2SlingTestConfig(t, writeExclusionGraphV2Formula(t, ""))
+	deps := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	deps.CityPath = t.TempDir()
+	convoy, err := deps.Store.Create(beads.Bead{
+		Title: "convoy", Type: "convoy",
+		Metadata: map[string]string{beadmeta.ExcludeClaimantsMetadataKey: "alice"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := deps.Store.Create(beads.Bead{Title: "member", Type: "task", Status: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.Store.DepAdd(convoy.ID, member.ID, "tracks"); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.Store.DepAdd(convoy.ID, "gc-missing-member", "tracks"); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := DoSling(SlingOpts{Target: slingWorker(), BeadOrFormula: convoy.ID, OnFormula: "excl-work"}, deps, deps.Store)
+	if err != nil {
+		t.Fatalf("DoSling convoy with a dangling member: %v", err)
+	}
+	root, err := deps.GraphStore.Get(res.WorkflowID)
+	if err != nil {
+		t.Fatalf("get root: %v", err)
+	}
+	if got := root.Metadata[beadmeta.ExcludeClaimantsMetadataKey]; got != "alice" {
+		t.Fatalf("root %s = %q, want alice", beadmeta.ExcludeClaimantsMetadataKey, got)
+	}
+}
