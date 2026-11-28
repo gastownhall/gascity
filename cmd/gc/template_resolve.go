@@ -135,6 +135,11 @@ type TemplateParams struct {
 	// (for example via `gc session new`). These sessions stay desired without
 	// inflating poolDesired for config-managed slots.
 	ManualSession bool
+	// ExplicitEphemeralOrigin marks a ManualSession row whose creator chose
+	// session_origin=ephemeral (session_origin_explicit=true, stamped by a
+	// configured-agent API create). Such a row keeps its ephemeral origin
+	// through sync but stays outside pool ownership (SESSION-RECON-015).
+	ExplicitEphemeralOrigin bool
 	// PoolSlot is the 1-based slot number within the pool. Set during
 	// buildDesiredState for pool instances so syncSessionBeads can stamp
 	// pool_slot metadata without reverse-engineering the slot from the name

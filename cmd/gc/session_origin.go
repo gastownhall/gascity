@@ -173,11 +173,25 @@ func templateParamsSessionOrigin(tp TemplateParams) string {
 	switch {
 	case strings.TrimSpace(tp.ConfiguredNamedIdentity) != "":
 		return "named"
-	case tp.ManualSession:
+	case tp.ManualSession && !tp.ExplicitEphemeralOrigin:
 		return "manual"
 	default:
 		return "ephemeral"
 	}
+}
+
+// explicitEphemeralOriginInfo reports whether info's session_origin is an
+// ephemeral origin its creator chose (session_origin_explicit=true).
+func explicitEphemeralOriginInfo(info sessionpkg.Info) bool {
+	return info.SessionOriginExplicit && strings.TrimSpace(info.SessionOrigin) == "ephemeral"
+}
+
+// templateParamsManagedPool reports whether tp is a controller-owned pool
+// session: neither a configured named session nor a session created outside
+// pool scale logic. An explicit ephemeral origin does not make a manual row
+// pool-owned.
+func templateParamsManagedPool(tp TemplateParams) bool {
+	return strings.TrimSpace(tp.ConfiguredNamedIdentity) == "" && !tp.ManualSession
 }
 
 // isClientProviderChat reports whether a session of agent is a client's
