@@ -892,6 +892,66 @@ func TestBuildAssignedSkillsPromptFragmentOpencodeCollisions(t *testing.T) {
 	}
 }
 
+// TestBuildAssignedSkillsPromptFragmentOtherProvidersUnchanged pins the
+// full fragment bytes for every non-opencode provider family (#8501
+// AC-4): the opencode-only rendering must not leak into the fragments
+// other providers serve. The golden literal is the pre-#8501 rendering —
+// header, automatic-loading intro, partitioned bullets (including the
+// frontmatter-name annotation, catalog-name shadowing, and the
+// no-description bullet shape), and the vendor-loads-everything trailer —
+// so any byte change to a non-opencode fragment fails here, and every
+// listed family must produce the identical bytes.
+func TestBuildAssignedSkillsPromptFragmentOtherProvidersUnchanged(t *testing.T) {
+	t.Parallel()
+	a := &config.Agent{Name: "worker", Scope: "city"}
+	city := &materialize.CityCatalog{
+		Entries: []materialize.SkillEntry{
+			{Name: "code-review", Source: "/x", Origin: "city", Description: "Review pull requests"},
+			{Name: "core.gc-work", Source: "/y", Origin: "core", Description: "Working with beads", FrontmatterName: "gc-work"},
+			// Shadowed by the agent-local "planning" below — must not render.
+			{Name: "planning", Source: "/z", Origin: "city", Description: "Shadowed shared planning"},
+			{Name: "ops.bare", Source: "/w", Origin: "ops"},
+		},
+	}
+	agentCat := materialize.AgentCatalog{
+		Entries: []materialize.SkillEntry{
+			{Name: "local-dir", Source: "/a", Origin: "agent", Description: "Local skill", FrontmatterName: "local-name"},
+			{Name: "planning", Source: "/b", Origin: "agent", Description: "Override"},
+		},
+	}
+	want := "## Skills available to this session\n\n" +
+		"You are `worker`. The following skills are materialized in your provider's skill directory and load automatically — you don't need to invoke anything extra.\n\n" +
+		"### Assigned to you\n\n" +
+		"- `local-dir` (SKILL.md name: `local-name`) — Local skill\n" +
+		"- `planning` — Override\n" +
+		"\n" +
+		"### Shared in this scope\n\n" +
+		"- `code-review` — Review pull requests *(city)*\n" +
+		"- `core.gc-work` (SKILL.md name: `gc-work`) — Working with beads *(core)*\n" +
+		"- `ops.bare` *(ops)*\n" +
+		"\n" +
+		"These are discovery-time hints, not execution gates — the vendor loads every skill from the sink directory regardless of what this appendix lists.\n"
+
+	for _, family := range []string{"claude", "codex", "gemini", "mimocode", "pi"} {
+		got := buildAssignedSkillsPromptFragment(a, city, agentCat, family)
+		if got != want {
+			t.Errorf("family %q fragment changed:\ngot:\n%s\nwant:\n%s", family, got, want)
+			continue
+		}
+		for _, banned := range []string{
+			"directory ID",
+			"declared name",
+			"no declared invocation name",
+			"more than one skill above declares",
+			".opencode/skills",
+		} {
+			if strings.Contains(got, banned) {
+				t.Errorf("family %q fragment leaked opencode-only text %q:\n%s", family, banned, got)
+			}
+		}
+	}
+}
+
 func TestAppendMaterializeSkillsPreStart(t *testing.T) {
 	t.Parallel()
 	existing := []string{"mkdir -p .cache", "./setup.sh"}
