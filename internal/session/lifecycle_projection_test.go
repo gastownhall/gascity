@@ -532,6 +532,66 @@ func TestProjectLifecycleRuntimeLivenessProjection(t *testing.T) {
 			wantReconciledState: StateSuspended,
 			wantHeld:            true,
 		},
+		{
+			name: "alive suspended runtime with a lapsed hold heals to awake",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: "suspended",
+				HeldUntil:   now.Add(-time.Minute).Format(time.RFC3339),
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+		},
+		{
+			name: "alive suspended runtime without a hold heals to awake",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: "suspended",
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+		},
+		{
+			name: "alive suspended runtime whose hold ends now heals to awake",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: "suspended",
+				HeldUntil:   now.Format(time.RFC3339),
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+		},
+		{
+			name: "alive suspended runtime with an unparseable hold heals to awake",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: "suspended",
+				HeldUntil:   "not-a-time",
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+		},
+		{
+			name: "alive asleep runtime under an active hold heals to awake",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: "asleep",
+				HeldUntil:   now.Add(time.Hour).Format(time.RFC3339),
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateAwake,
+			wantHeld:            true,
+		},
 	}
 
 	for _, tt := range tests {
