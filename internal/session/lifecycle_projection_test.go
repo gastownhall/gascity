@@ -340,6 +340,7 @@ func TestProjectLifecycleRuntimeLivenessProjection(t *testing.T) {
 		wantRuntime         RuntimeProjection
 		wantReconciledState State
 		wantReset           bool
+		wantHeld            bool
 	}{
 		{
 			name: "alive runtime heals advisory state to awake",
@@ -515,11 +516,30 @@ func TestProjectLifecycleRuntimeLivenessProjection(t *testing.T) {
 			wantRuntime:         RuntimeProjectionStartRequested,
 			wantReconciledState: StateStartPending,
 		},
+		{
+			// An operator suspend leaves the runtime up until the user-hold
+			// drain stops it; healing the row to awake in that window turns
+			// the suspend into a drain loop (PR #9355).
+			name: "alive suspended runtime under an active hold stays suspended",
+			input: LifecycleInput{
+				Status:      "open",
+				StoredState: "suspended",
+				HeldUntil:   now.Add(time.Hour).Format(time.RFC3339),
+				Runtime:     RuntimeFacts{Observed: true, Alive: true},
+				Now:         now,
+			},
+			wantRuntime:         RuntimeProjectionAlive,
+			wantReconciledState: StateSuspended,
+			wantHeld:            true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			view := ProjectLifecycle(tt.input)
+			if got := view.HasBlocker(BlockerHeld); got != tt.wantHeld {
+				t.Fatalf("HasBlocker(held) = %v, want %v (blockers %v)", got, tt.wantHeld, view.Blockers)
+			}
 			if view.RuntimeProjection != tt.wantRuntime {
 				t.Fatalf("RuntimeProjection = %q, want %q", view.RuntimeProjection, tt.wantRuntime)
 			}
