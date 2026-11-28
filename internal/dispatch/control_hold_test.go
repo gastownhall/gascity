@@ -273,8 +273,30 @@ type heldRun struct {
 
 func cookHeldRun(t *testing.T) heldRun {
 	t.Helper()
+	return cookHeldRunFormula(t, heldRunFormula)
+}
+
+// heldSinkRunFormula is a held-run whose held step is its only sink, so the
+// workflow finalizer blocks on the retry control itself.
+const heldSinkRunFormula = `
+formula = "held-run"
+version = 2
+contract = "graph.v2"
+
+[[steps]]
+id = "approve"
+title = "Approve"
+
+[steps.retry]
+max_attempts = 1
+on_hard_fail = "hold"
+`
+
+// cookHeldRunFormula cooks formulaText, a graph.v2 formula named held-run.
+func cookHeldRunFormula(t *testing.T, formulaText string) heldRun {
+	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "held-run.toml"), []byte(heldRunFormula), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "held-run.toml"), []byte(formulaText), 0o644); err != nil {
 		t.Fatalf("writing formula: %v", err)
 	}
 	store := beads.NewMemStore()
@@ -733,5 +755,71 @@ func TestReleaseHeldControlRejectsUnknownDecision(t *testing.T) {
 	}
 	if counting.writes != 0 {
 		t.Fatalf("refused release made %d store writes, want 0", counting.writes)
+	}
+}
+
+// hardFailCloseKeys are the keys today's hard-fail close writes on a retry
+// control.
+var hardFailCloseKeys = []string{
+	beadmeta.OutcomeMetadataKey,
+	beadmeta.FinalDispositionMetadataKey,
+	beadmeta.FailedAttemptMetadataKey,
+	beadmeta.FailureClassMetadataKey,
+	beadmeta.FailureReasonMetadataKey,
+	beadmeta.AttemptLogMetadataKey,
+}
+
+func TestReleaseHeldRetryControlFailSettlesAsToday(t *testing.T) {
+	t.Parallel()
+
+	// The close a control without the opt-in writes for the same attempt.
+	todayStore := beads.NewMemStore()
+	today := newHeldRetryFixture(t, todayStore, "1", hardFailMeta("approval_stale"))
+	if err := todayStore.SetMetadata(today.control.ID, beadmeta.OnHardFailMetadataKey, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProcessControl(beadstest.Graph(todayStore), mustGet(t, todayStore, today.control.ID), ProcessOptions{Work: beadstest.Work(todayStore)}); err != nil {
+		t.Fatalf("ProcessControl without hold: %v", err)
+	}
+	want := mustGet(t, todayStore, today.control.ID)
+
+	heldStore := beads.NewMemStore()
+	held := newHeldRetryFixture(t, heldStore, "1", hardFailMeta("approval_stale"))
+	_, err := ProcessControl(beadstest.Graph(heldStore), held.control, ProcessOptions{Work: beadstest.Work(heldStore)})
+	requireHeldRefusal(t, err, held.control.ID, "approval_stale")
+	if err := ReleaseHeldControl(beadstest.Graph(heldStore), held.control.ID, beadmeta.HoldReleaseFail); err != nil {
+		t.Fatalf("ReleaseHeldControl(fail): %v", err)
+	}
+	result, err := ProcessControl(beadstest.Graph(heldStore), mustGet(t, heldStore, held.control.ID), ProcessOptions{Work: beadstest.Work(heldStore)})
+	if err != nil {
+		t.Fatalf("ProcessControl after a fail release: %v", err)
+	}
+	if result.Action != "hard-fail" {
+		t.Fatalf("result = %+v, want today's hard-fail", result)
+	}
+	got := mustGet(t, heldStore, held.control.ID)
+	if got.Status != "closed" {
+		t.Fatalf("control status = %q, want closed", got.Status)
+	}
+	for _, key := range hardFailCloseKeys {
+		if got.Metadata[key] != want.Metadata[key] {
+			t.Fatalf("control %s = %q, want today's %q", key, got.Metadata[key], want.Metadata[key])
+		}
+	}
+	requireNoAttemptRef(t, heldStore, "mol-test.approve.attempt.2")
+
+	// Through a whole run whose finalizer blocks on the held step, the
+	// finalizer settles the root fail as today.
+	run := cookHeldRunFormula(t, heldSinkRunFormula)
+	serveHeldRun(t, run)
+	control := heldRunBead(t, run, ".approve")
+	if err := ReleaseHeldControl(beadstest.Graph(run.store), control.ID, beadmeta.HoldReleaseFail); err != nil {
+		t.Fatalf("ReleaseHeldControl(fail) on the run: %v", err)
+	}
+	if pending := serveHeldRun(t, run); len(pending) != 0 {
+		t.Fatalf("run still pending after the fail release: %v", pending)
+	}
+	if root := mustGetBead(t, run.store, run.rootID); root.Status != "closed" || root.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
+		t.Fatalf("root = %s outcome=%q, want closed fail:\n%s", root.Status, root.Metadata[beadmeta.OutcomeMetadataKey], memberReport(t, run.store, run.rootID))
 	}
 }
