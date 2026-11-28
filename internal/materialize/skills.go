@@ -50,6 +50,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/pathutil"
+	"gopkg.in/yaml.v3"
 )
 
 // vendorSinks maps an agent provider to the relative directory under the
@@ -834,59 +835,128 @@ type skillFrontmatter struct {
 //
 // and each is "" when the frontmatter lacks its key.
 //
-// Only the first 64 lines of the file are scanned — both keys live in
-// frontmatter near the top; this caps the I/O cost of reading every
-// skill alongside the catalog without pulling large skill bodies into
-// memory.
-//
-// This is a minimal YAML consumer rather than a real parser. It stops
-// at the closing `---` delimiter, keeps the first value seen for each
-// key, trims it and strips one matching pair of surrounding quotes.
-// `name:` matches only at column zero, so a nested `name:` under
-// another key is not the skill's name; `description:` also matches
-// when indented. Values are taken literally from their own line: a
-// block-scalar indicator (`description: >`) or an inline `# comment`
-// is returned as written.
+// The two fields are read differently because they serve different
+// consumers (#8501): `name` is an invocation key — the name a
+// frontmatter-keyed provider registers the skill under — so it is
+// parsed as real YAML from the closed frontmatter block (quoted
+// scalars, comments, nested metadata and null/non-string values are
+// handled by the parser; see declaredSkillName). `description` is
+// display text parsed by the frozen v0.15.1 line scanner
+// (scanSkillDescription), whose behavior existing packs and tests
+// rely on. Read failures are logged, never returned: a skill whose
+// SKILL.md cannot be read stays materializable with empty metadata.
 func readSkillFrontmatter(path string) skillFrontmatter {
-	var fm skillFrontmatter
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return fm
+		slog.Debug("skill SKILL.md unreadable; frontmatter unavailable",
+			slog.String("path", path),
+			slog.String("err", err.Error()))
+		return skillFrontmatter{}
 	}
 	// Strip optional UTF-8 BOM before the frontmatter check. Editors
 	// on Windows and some export pipelines prepend EF BB BF; without
 	// this the prefix check would silently fail and every exported
 	// SKILL.md would surface with blank frontmatter.
 	text := strings.TrimPrefix(string(data), "\ufeff")
+	return skillFrontmatter{
+		Name:        declaredSkillName(path, text),
+		Description: scanSkillDescription(text),
+	}
+}
+
+// declaredSkillName returns the top-level `name` scalar of a closed
+// frontmatter block, parsed as YAML. It returns "" — never an invented
+// name — when the block is missing or unclosed, is not a YAML mapping,
+// fails to parse, or when the first top-level `name` key's value is not
+// a nonempty string. The first `name` key wins, usable or not, matching
+// the description scanner's first-key-wins rule. Parse failures are
+// logged, not returned: a skill with malformed frontmatter stays
+// materializable with no declared name.
+func declaredSkillName(path, text string) string {
+	block, ok := frontmatterBlock(text)
+	if !ok {
+		return ""
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(strings.Join(block, "\n")), &doc); err != nil {
+		slog.Debug("skill SKILL.md frontmatter is not valid YAML; declared name unavailable",
+			slog.String("path", path),
+			slog.String("err", err.Error()))
+		return ""
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return ""
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return ""
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		key, value := root.Content[i], root.Content[i+1]
+		if key.Kind == yaml.ScalarNode && key.Value == "name" {
+			if value.Kind == yaml.ScalarNode && value.Tag == "!!str" && value.Value != "" {
+				return value.Value
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+// frontmatterBlock returns the lines between the opening and closing
+// `---` delimiters of a frontmatter block that opens on the first
+// line, with per-line CR trimmed so CRLF files parse. ok is false when
+// no closed block is present. Unlike the description scanner there is
+// no line cap: the block is bounded by its closing delimiter, and the
+// declared name is read from wherever in the block the author put it.
+func frontmatterBlock(text string) ([]string, bool) {
+	lines := strings.Split(text, "\n")
+	if len(lines) == 0 || strings.TrimRight(lines[0], "\r") != "---" {
+		return nil, false
+	}
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimRight(lines[i], "\r") != "---" {
+			continue
+		}
+		block := make([]string, 0, i-1)
+		for _, l := range lines[1:i] {
+			block = append(block, strings.TrimRight(l, "\r"))
+		}
+		return block, true
+	}
+	return nil, false
+}
+
+// scanSkillDescription is the frozen v0.15.1 description reader. Only
+// the first 64 lines of the file are scanned — descriptions live in
+// frontmatter near the top, capping the parse cost of reading every
+// skill alongside the catalog without pulling large skill bodies into
+// the scan. The first `description:` wins (including when its value is
+// empty); it matches at any indentation; a block-scalar indicator
+// (`description: >`) or an inline `# comment` is returned as written;
+// and an unclosed frontmatter block still yields its description.
+func scanSkillDescription(text string) string {
 	// Require frontmatter to begin on the first line.
 	if !strings.HasPrefix(text, "---\n") && !strings.HasPrefix(text, "---\r\n") {
-		return fm
+		return ""
 	}
-	// Find the closing `---` on a line by itself.
 	lines := strings.Split(text, "\n")
 	const maxScan = 64
 	end := len(lines)
 	if end > maxScan {
 		end = maxScan
 	}
-	var seenName, seenDescription bool
-	for i := 1; i < end && (!seenName || !seenDescription); i++ {
+	for i := 1; i < end; i++ {
 		line := strings.TrimRight(lines[i], "\r")
 		if line == "---" {
 			break
 		}
-		if !seenName && strings.HasPrefix(line, "name:") {
-			fm.Name = frontmatterValue(strings.TrimPrefix(line, "name:"))
-			seenName = true
-			continue
-		}
 		trimmed := strings.TrimLeft(line, " \t")
-		if !seenDescription && strings.HasPrefix(trimmed, "description:") {
-			fm.Description = frontmatterValue(strings.TrimPrefix(trimmed, "description:"))
-			seenDescription = true
+		if strings.HasPrefix(trimmed, "description:") {
+			return frontmatterValue(strings.TrimPrefix(trimmed, "description:"))
 		}
 	}
-	return fm
+	return ""
 }
 
 // frontmatterValue trims a single-line frontmatter value and strips a
