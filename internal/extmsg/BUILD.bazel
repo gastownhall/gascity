@@ -37,6 +37,7 @@ go_library(
 go_test(
     name = "extmsg_test",
     srcs = [
+        "adapter_registry_test.go",
         "agent_binding_test.go",
         "binding_lock_pool_test.go",
         "binding_survival_test.go",

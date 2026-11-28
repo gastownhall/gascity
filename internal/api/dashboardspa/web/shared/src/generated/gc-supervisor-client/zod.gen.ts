@@ -752,6 +752,7 @@ export const zExtMsgAdapterRegisterInputBody = z.object({
     account_id: z.string().min(1),
     callback_url: z.string().optional(),
     capabilities: zAdapterCapabilities.optional(),
+    command_namespace: z.string().max(64).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/).optional(),
     name: z.string().optional(),
     provider: z.string().min(1)
 });
