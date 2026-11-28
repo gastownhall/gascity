@@ -591,6 +591,80 @@ func TestDrainAckParksAGateBlockedStartedClaim(t *testing.T) {
 	}
 }
 
+// TestRefusedDrainAckNamesTheParkRoute (ga-k9lrit): a started claim with no
+// open plain blocks blocker — no dependency, a closed gate, or only tracks or
+// relates-to edges onto open beads — still refuses the seat's own drain-ack,
+// and the runtime door's refusal names the park route, so the agent holding
+// the claim knows how to park it on a person instead of finishing it.
+func TestRefusedDrainAckNamesTheParkRoute(t *testing.T) {
+	const runtimeName = "worker-1"
+	for _, c := range []struct {
+		name string
+		seed func(t *testing.T, work beads.Store, claim string)
+	}{
+		{"no dependency", nil},
+		{"closed gate", func(t *testing.T, work beads.Store, claim string) {
+			gate := mustCreateDrainAckBead(t, work, beads.Bead{Title: "resolved gate", Type: "task"}, "", "")
+			if err := work.Close(gate.ID); err != nil {
+				t.Fatalf("closing the gate: %v", err)
+			}
+			if err := work.DepAdd(claim, gate.ID, "blocks"); err != nil {
+				t.Fatalf("adding blocks edge: %v", err)
+			}
+		}},
+		{"tracks edge onto an open bead", func(t *testing.T, work beads.Store, claim string) {
+			other := mustCreateDrainAckBead(t, work, beads.Bead{Title: "tracked bead", Type: "task"}, "", "")
+			if err := work.DepAdd(claim, other.ID, "tracks"); err != nil {
+				t.Fatalf("adding tracks edge: %v", err)
+			}
+		}},
+		{"relates-to edge onto an open bead", func(t *testing.T, work beads.Store, claim string) {
+			other := mustCreateDrainAckBead(t, work, beads.Bead{Title: "related bead", Type: "task"}, "", "")
+			if err := work.DepAdd(claim, other.ID, "relates-to"); err != nil {
+				t.Fatalf("adding relates-to edge: %v", err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			// A plain MemStore, like the name-resolution tests above: the
+			// seat resolves by its session_name metadata, and the strict
+			// work store would police the shapes below.
+			work := beads.NewMemStore()
+			sess := mustCreateDrainAckBead(t, work, beads.Bead{
+				Title: "city/worker-1", Type: session.BeadType,
+				Metadata: map[string]string{"session_name": runtimeName, "template": "worker"},
+			}, "", "")
+			claim := mustCreateDrainAckBead(t, work, beads.Bead{
+				Title: "started claim nothing parks", Type: "task", Metadata: routedToWorker(),
+			}, "in_progress", runtimeName)
+			if c.seed != nil {
+				c.seed(t, work, claim.ID)
+			}
+			// The seat's own started record: the pass reads the session bead
+			// from the store, and the cell is CASOnly.
+			cell := session.EncodeWorkStarted(session.WorkStarted{}.With(session.WorkStartedEntry{Store: "city", Bead: claim.ID, Via: session.WorkStartedViaClaim}))
+			casSetRow(t, work, sess.ID, map[string]string{
+				"session_name": runtimeName, "template": "worker", session.WorkStartedKey: cell,
+			})
+
+			var stderr bytes.Buffer
+			refusal := releaseUnexecutedClaimsForSessionStore("", servingCity("worker"), work, nil, runtimeName, drainAckCaller{}, &stderr)
+			if refusal == "" {
+				t.Fatalf("the ack was not refused; stderr=%s", stderr.String())
+			}
+			if !strings.Contains(refusal, claim.ID) || !strings.Contains(refusal, "this session holds") {
+				t.Fatalf("refusal %q: want it to name the held claim %s", refusal, claim.ID)
+			}
+			if !strings.Contains(refusal, "gc bd gate create --type=human --blocks") {
+				t.Fatalf("refusal %q: want the park route named", refusal)
+			}
+			if status, assignee := drainAckBeadStatus(t, work, claim.ID); status != "in_progress" || assignee != runtimeName {
+				t.Fatalf("claim is %s/%q; want it kept started on the seat", status, assignee)
+			}
+		})
+	}
+}
+
 // TestRefusedDrainAckNamesAFailedLegRead (F2): a seat's own drain-ack is
 // refused because it holds started work, and a second leg could not be read.
 // The refusal releases nothing, but the failed read is still reported. Kills

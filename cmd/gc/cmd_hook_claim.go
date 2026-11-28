@@ -2075,7 +2075,7 @@ func fenceHookDrainAck(label, reason string, opts hookClaimOptions, ops hookClai
 		if err != nil {
 			fmt.Fprintf(stderr, "%s: holding %s: %v\n", label, held.ID, err) //nolint:errcheck
 		}
-		fmt.Fprintf(stderr, "%s: this session holds %s, which it started and has not finished; continue it (drain not acknowledged)\n", label, held.ID) //nolint:errcheck
+		fmt.Fprintf(stderr, "%s: this session holds %s, which it started and has not finished; continue it, or, if it waits on a person, park it: gc bd gate create --type=human --blocks %s --reason <why>, then ack again (drain not acknowledged)\n", label, held.ID, held.ID) //nolint:errcheck
 		result := hookClaimJSONResult{
 			SchemaVersion: "1",
 			OK:            true,

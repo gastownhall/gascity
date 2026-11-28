@@ -764,6 +764,22 @@ func TestStartedGateParkedClaimAcksTheNudge(t *testing.T) {
 	}
 }
 
+// TestStartedClaimRefusalNamesTheParkRoute (ga-k9lrit): the hook door's
+// refusal for a started claim nothing parks names the park route with the
+// claim's id, so the agent reading the nudge output knows how to park the
+// claim on a person instead of finishing it.
+func TestStartedClaimRefusalNamesTheParkRoute(t *testing.T) {
+	got, l, stderr := drainAckFenceRun(t, startedCell(session.WorkStartedEntry{Store: startedStoreRef, Bead: "held-1"}), func(id string) (beads.Bead, error) {
+		return beads.Bead{ID: id, Status: "in_progress", Assignee: "worker-1"}, nil
+	})
+	if got.Reason != hookClaimWorkReasonStartedClaimHeld || l.acked {
+		t.Fatalf("result %+v, acked %v; want started_claim_held and no ack", got, l.acked)
+	}
+	if !strings.Contains(stderr, "gc bd gate create --type=human --blocks held-1 --reason <why>, then ack again") {
+		t.Fatalf("stderr %q: want the park route naming held-1", stderr)
+	}
+}
+
 // TestHookClaimRecordsStartedBeforeTheStepStartedEvent (E3): a graph step
 // handed to a turn is recorded in work_started before its
 // execution.step_started is emitted, so a refused hand-over emits none.
