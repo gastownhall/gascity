@@ -138,3 +138,21 @@ This guards the write, not the decision that an owner is dead. A session absent
 from one city's local session store may still be alive in another city. Shared
 work stores need authoritative cross-city liveness before orphan release is
 safe.
+
+## A started claim parked on a gate does not hold the ack
+
+A seat's own drain-ack is refused while it holds an `in_progress` claim it
+started (`gc runtime drain-ack` refuses; `gc hook --claim --drain-ack`
+answers `action=work`, `reason=started_claim_held`). The exception is a
+started claim **parked** behind a gate: a plain `blocks` dependency ties it to
+a blocker not yet closed. A step that must stop for a person parks with
+
+```
+gc bd gate create --type=human --blocks <step-id> --reason "<what is needed>"
+```
+
+and then acks. Both doors let that ack through; the claim stays `in_progress`
+and assigned to the seat. When the gate closes, assigned-work demand wakes the
+seat to continue it. A blocker read that fails counts as not parked, so the ack
+stays refused and the error is written to stderr. Both refusals name this park
+route.

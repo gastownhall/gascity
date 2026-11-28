@@ -1081,3 +1081,65 @@ func TestStartedGateParkedClaimAcksTheNudge(t *testing.T) {
 		t.Fatalf("parked claim is %s/%q after the ack; want it kept in_progress on worker-1; stderr=%s", status, assignee, stderr.String())
 	}
 }
+
+// TestDrainAckRefusalNamesTheParkRoute (ga-k9lrit AC-3): a started claim with
+// no unmet plain blocks gate is still the seat's to continue, so its own
+// drain-ack is refused through either door, as before, and each refusal now
+// names the park route for a claim that waits on a person. Rows: no edge at
+// all, a closed gate on a blocks edge, and parent-child, tracks or related
+// edges onto open beads. Kills a park predicate that reads any edge or any
+// gate, and a refusal that drops the park route.
+func TestDrainAckRefusalNamesTheParkRoute(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		status string // the gate's status, "" for no gate at all
+		kind   string
+	}{
+		{"no dependency", "", ""},
+		{"closed blocks gate", "closed", "blocks"},
+		{"parent-child onto an open bead", "open", "parent-child"},
+		{"tracks onto an open bead", "open", "tracks"},
+		{"related onto an open bead", "open", "related"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			seatRow := mustCreateDrainAckBead(t, store, beads.Bead{
+				ID: "worker-1", Title: "city/worker-1", Type: session.BeadType,
+				Metadata: map[string]string{"session_name": "worker-1", "template": "worker", "instance_token": "tok-1"},
+			}, "", "")
+			claim := mustCreateDrainAckBead(t, store, beads.Bead{Title: "started", Type: "task", Metadata: routedToWorker()}, "in_progress", "worker-1")
+			if c.status != "" {
+				addGate(t, store, claim, c.status, c.kind)
+			}
+			cell := startedCell(session.WorkStartedEntry{Bead: claim.ID})
+			casSetMeta(t, store, seatRow.ID, session.WorkStartedKey, cell)
+			parkRoute := "gc bd gate create --type=human --blocks " + claim.ID
+
+			var stderr bytes.Buffer
+			refusal := releaseUnexecutedClaimsForSessionStore("", servingCity("worker"), store, nil, "worker-1", drainAckCaller{}, &stderr)
+			if !strings.Contains(refusal, "this session holds "+claim.ID+", which it started and has not finished") || !strings.Contains(refusal, parkRoute) {
+				t.Fatalf("runtime door refusal %q; want it refused naming %q", refusal, parkRoute)
+			}
+
+			l := &startedLog{}
+			ops := l.ops(`[]`, nil, nil)
+			ops.ReadWorkStarted = func(string) (string, error) { return cell, nil }
+			ops.ReadWorkMeta = func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
+				return store.Get(beadID)
+			}
+			ops.ConfirmBlocked = func(_ context.Context, _ string, _ []string, beadID, _ string) (bool, error) {
+				return beadHasUnmetPlainBlocksDep(store, beadID)
+			}
+			stdout := &orderedWriter{l: l}
+			stderr.Reset()
+			doHookClaim("q", "/rig", startedOpts(startedEnv(startedToken, "7")), ops, stdout, &stderr)
+			got := decodeTurnBoundResult(t, stdout.buf.String())
+			if got.Reason != hookClaimWorkReasonStartedClaimHeld || l.acked || !strings.Contains(stderr.String(), "this session holds "+claim.ID+", which it started and has not finished") || !strings.Contains(stderr.String(), parkRoute) {
+				t.Fatalf("hook door: result %+v, acked %v, stderr %q; want started_claim_held, no ack, and the park route %q", got, l.acked, stderr.String(), parkRoute)
+			}
+			if status, assignee := drainAckBeadStatus(t, store, claim.ID); status != "in_progress" || assignee != "worker-1" {
+				t.Fatalf("claim is %s/%q; want it kept in_progress on worker-1", status, assignee)
+			}
+		})
+	}
+}
