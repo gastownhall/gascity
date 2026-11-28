@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14797,6 +14798,58 @@ func TestRealizePoolDesiredSessionsSeatShellCarriesNoTriggerBeadID(t *testing.T)
 				if got, ok := tp.Env["GC_SPAWN_ORIGIN"]; !ok || got != c.wantOrigin {
 					t.Errorf("GC_SPAWN_ORIGIN = (%q, present=%v), want %q", got, ok, c.wantOrigin)
 				}
+			}
+		})
+	}
+}
+
+// TestClassifyOverlaySession_WorkScopedPendingCreate pins issue #6794's
+// classification half: a work-scoped pending create — an API agent-session
+// create of a multi-session template holding a live lease — is desired with
+// zero pool demand, so the async create completes. Its lease-cleared stale
+// shape stays excluded like any rolled-back create, and an unmarked
+// pool-managed pending create remains subject to the pool's scaling
+// decision.
+func TestClassifyOverlaySession_WorkScopedPendingCreate(t *testing.T) {
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) string { return now.Add(d).UTC().Format(time.RFC3339) }
+	markedFresh := []string{
+		"template", "worker", "state", "creating", "session_name", "s-gc-w",
+		"agent_name", "worker-adhoc-1", "alias", "worker-adhoc-1",
+		"session_origin", "ephemeral", "work_scoped", "true",
+		"pending_create_started_at", at(-10 * time.Second), "generation", "1",
+	}
+	markedStale := []string{
+		"template", "worker", "state", "creating", "session_name", "s-gc-w",
+		"agent_name", "worker-adhoc-1", "alias", "worker-adhoc-1",
+		"session_origin", "ephemeral", "work_scoped", "true",
+		"pending_create_started_at", at(-5 * time.Minute), "generation", "1",
+	}
+	unmarkedPool := []string{
+		"template", "worker", "state", "creating", "session_name", "s-gc-p",
+		"agent_name", "worker-1", "pool_managed", "true", "pool_slot", "1",
+		"session_origin", "ephemeral", "pending_create_claim", "true",
+		"pending_create_started_at", at(-time.Minute), "generation", "1",
+	}
+	cfg := workerCity(3)
+	nothing := map[string]bool{}
+	classify := func(meta ...string) overlayVerdict {
+		return classifyOverlaySession("test-city", cfg, map[string]TemplateParams{},
+			sessionInfoFromBead(sessionRow("gc-w", meta...)), map[string]bool{}, nothing, nothing, now)
+	}
+	cases := []struct {
+		name    string
+		meta    []string
+		include bool
+	}{
+		{"leased marked pending create is desired without demand", append(slices.Clone(markedFresh), "pending_create_claim", "true"), true},
+		{"lease-cleared marked stale create stays excluded", markedStale, false},
+		{"unmarked pool-managed pending create still excluded at zero demand", unmarkedPool, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classify(tc.meta...).include; got != tc.include {
+				t.Fatalf("classifyOverlaySession include = %v, want %v", got, tc.include)
 			}
 		})
 	}
