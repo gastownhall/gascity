@@ -2701,6 +2701,12 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/runtime/k8s/shipped_manifests_test.go"
+resource = "subprocess"
+calls = 1
+medium = 1
+
+[[count]]
 path = "internal/runtime/k8s/staging_test.go"
 resource = "fixed_sleep"
 calls = 1

@@ -349,6 +349,17 @@ var bootstrapPolicy = Ledger{
 			Expires:         "2026-12-31",
 		},
 		{
+			PackageDir:      "internal/runtime/k8s",
+			PackageName:     "k8s",
+			Owner:           "TestShippedDoltInitAuthenticatesAndPropagatesFailure",
+			Resources:       []Resource{ResourceSubprocess},
+			OwnerBead:       "ga-61pa5gih.7",
+			Invariant:       "shipped Dolt init authentication and bounded failure are a checked Medium subprocess proof",
+			ResourceOwner:   "one lexical CommandContext runs the shipped init shell with owned HOME/data, a private PATH containing fake dolt/sleep, and no server, socket, live Secret or inherited city environment",
+			MigrationTarget: "retain the real shell authentication and exit-status boundary",
+			Expires:         "2026-12-31",
+		},
+		{
 			PackageDir:      "internal/runtime/tmux",
 			PackageName:     "tmux",
 			Owner:           "TestMain",
