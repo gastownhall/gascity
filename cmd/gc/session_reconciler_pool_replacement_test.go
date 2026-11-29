@@ -598,3 +598,26 @@ func TestReusablePoolSessionInfo_CanonicalSingletonCleanParkIsReusable(t *testin
 		}
 	}
 }
+
+// TestSelectOrPlanPoolSessionBead_CanonicalSingletonParkedRowIsSelected is the
+// selection-level face of gastownhall/gascity#8364: with the singleton's
+// cleanly parked row the only open row of a complete snapshot, an anonymous
+// request selects that row in slot 0 instead of planning a fresh create that
+// fails closed on the row as the canonical holder.
+func TestSelectOrPlanPoolSessionBead_CanonicalSingletonParkedRowIsSelected(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(1)}}}
+	cfgAgent := &cfg.Agents[0]
+	template := cfgAgent.QualifiedName()
+	parked := canonicalSingletonParkedInfo(template, string(session.SleepReasonCityStop))
+	bp := freshSlotTestParams(cfg, parked)
+
+	got, slot, plan, err := selectOrPlanPoolSessionBead(bp, cfgAgent, template, nil, SessionRequest{}, time.Time{}, map[string]bool{}, map[int]bool{})
+	if err != nil {
+		t.Fatalf("selectOrPlanPoolSessionBead: %v; want the parked canonical row %s selected", err, parked.ID)
+	}
+	if got.ID != parked.ID || slot != 0 || plan != nil {
+		t.Fatalf("selectOrPlanPoolSessionBead = (%q, slot %d, plan %v); want (%q, slot 0, nil plan)", got.ID, slot, plan, parked.ID)
+	}
+}
