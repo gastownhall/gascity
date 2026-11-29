@@ -672,3 +672,23 @@ func TestControllerEntrypointDoesNotRepairPartialExistingState(t *testing.T) {
 		t.Error("failed start must preserve retained state for explicit recovery")
 	}
 }
+
+// stage_city runs on the operator's workstation, where tar is often bsdtar
+// (macOS). GNU-only long options make bsdtar exit 1 before streaming anything,
+// and every other test here runs the host's own tar, so a Linux-only run
+// cannot see the break.
+func TestControllerScriptStageCityUsesNoGNUOnlyTarOptions(t *testing.T) {
+	body, err := os.ReadFile(controllerScriptPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?ms)^stage_city\(\) \{\n(.*?)^\}\n`).FindStringSubmatch(string(body))
+	if m == nil {
+		t.Fatal("stage_city function not found in gc-controller-k8s")
+	}
+	for _, opt := range []string{"--anchored", "--no-anchored", "--wildcards", "--no-wildcards", "--wildcards-match-slash", "--no-wildcards-match-slash"} {
+		if strings.Contains(m[1], opt) {
+			t.Errorf("stage_city uses GNU-only tar option %s; bsdtar (macOS) rejects it", opt)
+		}
+	}
+}
