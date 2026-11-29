@@ -559,3 +559,42 @@ func setPoolSessionActive(t *testing.T, store beads.Store, id string) {
 		}
 	}
 }
+
+// canonicalSingletonParkedInfo is the only session row of a persistent
+// canonical singleton pool (max_active_sessions=1, no namepool), parked asleep
+// with the given sleep reason.
+func canonicalSingletonParkedInfo(template, reason string) session.Info {
+	return session.Info{
+		ID:                  "session-parked-" + reason,
+		Template:            template,
+		SessionNameMetadata: "fable-nomad--worker",
+		AgentName:           template,
+		PoolManaged:         true,
+		MetadataState:       "asleep",
+		SleepReason:         reason,
+		SleptAt:             "2026-11-29T03:00:00Z",
+	}
+}
+
+// TestReusablePoolSessionInfo_CanonicalSingletonCleanParkIsReusable covers
+// gastownhall/gascity#8364: a persistent canonical singleton has one identity,
+// and claimFreshPoolSlotInfo counts its parked row as the canonical holder, so
+// a cleanly parked row must be reusable or the pool stalls every tick.
+func TestReusablePoolSessionInfo_CanonicalSingletonCleanParkIsReusable(t *testing.T) {
+	t.Parallel()
+
+	cfgAgent := &config.Agent{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(1)}
+	template := "fable-nomad/worker"
+	for _, reason := range []session.SleepReason{
+		session.SleepReasonCityStop,
+		session.SleepReasonIdle,
+		session.SleepReasonIdleTimeout,
+		"", // ordinary sleep: empty reason with slept_at stamped
+	} {
+		info := canonicalSingletonParkedInfo(template, string(reason))
+		if got := reusablePoolSessionInfo(&agentBuildParams{}, cfgAgent, template, info, nil); !got {
+			t.Errorf("reusablePoolSessionInfo(canonical singleton, asleep sleep_reason=%q slept_at=%q) = false; want true",
+				reason, info.SleptAt)
+		}
+	}
+}
