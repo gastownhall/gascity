@@ -14,7 +14,7 @@ import (
 )
 
 func TestControllerScriptDeployProjectsOnlyExplicitCanonicalDoltTarget(t *testing.T) {
-	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{
+	result := runControllerScriptDeployWithState(t, controllerScriptDeployOptions{
 		Env: map[string]string{
 			"GC_DOLT_HOST":     "canonical-dolt.example.com",
 			"GC_DOLT_PORT":     "4406",
@@ -40,7 +40,7 @@ func TestControllerScriptDeployProjectsOnlyExplicitCanonicalDoltTarget(t *testin
 
 func TestControllerScriptDeployDoesNotProjectDeprecatedK8sDoltTarget(t *testing.T) {
 	clearDoltAndCityEnv(t)
-	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{
+	result := runControllerScriptDeployWithState(t, controllerScriptDeployOptions{
 		Env: map[string]string{
 			"GC_K8S_DOLT_HOST": "legacy-dolt.example.com",
 			"GC_K8S_DOLT_PORT": "3308",
@@ -64,7 +64,7 @@ func TestControllerScriptDeployDoesNotProjectDeprecatedK8sDoltTarget(t *testing.
 
 func TestControllerScriptDeployUsesResolvedConfigPrefixesForBootstrap(t *testing.T) {
 	clearDoltAndCityEnv(t)
-	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{
+	result := runControllerScriptDeployWithState(t, controllerScriptDeployOptions{
 		Env: map[string]string{
 			"GC_DOLT_HOST": "canonical-dolt.example.com",
 			"GC_DOLT_PORT": "4406",
@@ -98,7 +98,7 @@ path = "frontend"
 
 func TestControllerScriptDeployParsesWorkspaceSectionOnlyForBootstrapPrefix(t *testing.T) {
 	clearDoltAndCityEnv(t)
-	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{
+	result := runControllerScriptDeployWithState(t, controllerScriptDeployOptions{
 		CityToml: `[workspace]
 name = "sample-city"
 prefix = "gc"
@@ -163,7 +163,7 @@ func TestControllerScriptDeployBootstrapsAfterStartSignalAndLogProbe(t *testing.
 }
 
 func TestControllerScriptDeployBootstrapsWhenLogsNeverMatch(t *testing.T) {
-	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{
+	result := runControllerScriptDeployWithState(t, controllerScriptDeployOptions{
 		LogOutputs: []string{"still starting"},
 	})
 	if result.err != nil {
@@ -177,7 +177,7 @@ func TestControllerScriptDeployBootstrapsWhenLogsNeverMatch(t *testing.T) {
 }
 
 func TestControllerScriptDeployFailsWhenBootstrapFails(t *testing.T) {
-	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{
+	result := runControllerScriptDeployWithState(t, controllerScriptDeployOptions{
 		FailExecSubstring: "gc bd init -p 'gc' --skip-hooks",
 		FailExecCount:     -1,
 	})
@@ -221,7 +221,7 @@ func TestControllerScriptDeployRejectsPartialCanonicalDoltTarget(t *testing.T) {
 // cluster to discover.
 func TestControllerScriptDeployRunsAsBakedGcagentUIDWithWritableHome(t *testing.T) {
 	clearDoltAndCityEnv(t)
-	result := runControllerScriptDeploy(t, controllerScriptDeployOptions{})
+	result := runControllerScriptDeployWithState(t, controllerScriptDeployOptions{})
 	if result.err != nil {
 		t.Fatalf("gc-controller-k8s deploy error = %v\noutput:\n%s", result.err, result.output)
 	}
