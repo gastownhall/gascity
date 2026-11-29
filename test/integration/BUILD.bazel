@@ -116,6 +116,8 @@ go_test(
             "//cmd/gc:gc_drift_old",
             "//examples/bd",
             "//contrib:all_files",
+            # The kind smoke harness test stages deps.env and .github/scripts.
+            "//:repo_meta",
             "//test/integration/filebdshim",
             # Pinned prebuilt release binaries (see MODULE.bazel): hermetic bd
             # and dolt for the dolt-backed integration shapes, same versions the
