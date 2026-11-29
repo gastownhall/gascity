@@ -8,6 +8,7 @@ go_library(
         "cross_store_gate.go",
         "drain.go",
         "drain_residency.go",
+        "fail_halts.go",
         "fanout.go",
         "ralph.go",
         "retry.go",
