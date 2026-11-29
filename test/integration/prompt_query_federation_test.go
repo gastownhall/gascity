@@ -29,6 +29,27 @@ const (
 	promptQueryFederationTemplateStartName = "watcher"
 )
 
+// promptQuerySetupTimeout bounds each lifecycle command (gc init, gc rig add)
+// of setUpPromptQueryFederationCity.
+const promptQuerySetupTimeout = integrationGCDoltCommandTimeout
+
+// TestPromptQuerySetupTimeoutCoversProductWaits pins the setup deadline to the
+// product's own wait budget (ga-dqu2v4kt): gc init and gc rig add wait up to
+// config.DefaultStartReadyTimeout inside, and the rig-add reload queues behind
+// the default mayor session start, so a smaller deadline fails on a loaded
+// host whatever the diff. The upper bound keeps the deadline a real bound: a
+// setup that truly hangs must still fail the test.
+func TestPromptQuerySetupTimeoutCoversProductWaits(t *testing.T) {
+	if promptQuerySetupTimeout <= config.DefaultStartReadyTimeout {
+		t.Errorf("promptQuerySetupTimeout = %s, want more than the product's own wait budget %s",
+			promptQuerySetupTimeout, config.DefaultStartReadyTimeout)
+	}
+	if limit := 2 * config.DefaultStartReadyTimeout; promptQuerySetupTimeout > limit {
+		t.Errorf("promptQuerySetupTimeout = %s, want at most %s so a real hang still fails the test",
+			promptQuerySetupTimeout, limit)
+	}
+}
+
 // setUpPromptQueryFederationCity creates a real-dolt city with one rig and a
 // schema-2 (city-scoped) watcher agent whose prompt template prints the
 // WorkQuery and AssignedInProgressQuery placeholders between sentinels.
