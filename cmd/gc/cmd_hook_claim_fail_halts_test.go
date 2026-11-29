@@ -167,3 +167,61 @@ func TestHookClaimFailHaltsReadErrorFailsOpen(t *testing.T) {
 		t.Fatalf("step = status %q assignee %q, want the claim to stand", b.Status, b.Assignee)
 	}
 }
+
+// TestHookClaimHaltCascades: a halted step is itself a failed predecessor, so
+// in a chain A -> B -> C with A failed, B halts naming A and, at a later claim,
+// C halts naming B.
+func TestHookClaimHaltCascades(t *testing.T) {
+	f := newHookWorkflowStopFixture(t)
+	f.failHalts = true
+	root := f.root("do-work", "")
+	a := f.step("a", root.ID, nil)
+	b := f.step("b", root.ID, nil)
+	c := f.step("c", root.ID, nil)
+	f.needs(b.ID, a.ID)
+	f.needs(c.ID, b.ID)
+	f.closeAs(a.ID, "fail", nil)
+
+	f.served = []string{b.ID}
+	if got, stderr := f.run(); got != "" {
+		t.Fatalf("first claim handed out %q, want nothing; stderr=%s", got, stderr)
+	}
+	f.wantHalted(b.ID, a.ID)
+	if got := f.get(c.ID); got.Status != "open" {
+		t.Fatalf("c status = %q after the first claim, want open: halting walks one ready bead at a time", got.Status)
+	}
+
+	f.served = []string{c.ID}
+	if got, stderr := f.run(); got != "" {
+		t.Fatalf("second claim handed out %q, want nothing; stderr=%s", got, stderr)
+	}
+	f.wantHalted(c.ID, b.ID)
+	f.wantNeverClaimed(b.ID)
+	f.wantNeverClaimed(c.ID)
+}
+
+// TestHookClaimServesStepBehindNonFailedPredecessor: a predecessor that closed
+// pass, skipped or canceled releases its dependent as at base.
+func TestHookClaimServesStepBehindNonFailedPredecessor(t *testing.T) {
+	for _, outcome := range []string{"pass", "skipped", "canceled"} {
+		t.Run(outcome, func(t *testing.T) {
+			f := newHookWorkflowStopFixture(t)
+			f.failHalts = true
+			root := f.root("do-work", "")
+			a := f.step("a", root.ID, nil)
+			b := f.step("b", root.ID, nil)
+			f.needs(b.ID, a.ID)
+			f.closeAs(a.ID, outcome, nil)
+			f.served = []string{b.ID}
+
+			got, stderr := f.run()
+
+			if got != b.ID {
+				t.Fatalf("handed out %q, want %s behind a %s predecessor; stderr=%s", got, b.ID, outcome, stderr)
+			}
+			if claimed := f.get(b.ID); claimed.Status != "in_progress" || claimed.Assignee != "worker-1" {
+				t.Fatalf("b = status %q assignee %q, want in_progress worker-1", claimed.Status, claimed.Assignee)
+			}
+		})
+	}
+}
