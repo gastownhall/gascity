@@ -215,27 +215,33 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 		return false
 	}
 	if info.MetadataState == "asleep" {
+		// An asleep row is skipped, with three carve-outs. Skipping leaves
+		// the row open holding the identity's runtime session_name until a
+		// reconciler close retires it, and that close does not run on a
+		// partial pass or the boot pass, so the next tick's fresh create
+		// fails closed on that same name (derivePoolSessionName ->
+		// errPoolSessionNameUnavailable) while the row stays open.
+		//
 		// A one_shot pool's own exit is expected completion, not a crash to
-		// avoid resuming: nothing closes its bead (the reconciler does not
-		// actually implement the "closes orphaned asleep beads" behavior this
-		// file's callers assume), so blanket-excluding every asleep session
-		// leaves it open forever holding the identity's runtime session_name
-		// — the next tick's fresh create then fails closed on that same name
-		// (derivePoolSessionName -> errPoolSessionNameUnavailable) until an
-		// operator manually closes it. A freeable-asleep (idle/idle-timeout/
-		// city-stop/failed-create/runtime-missing/provider-terminal-error/
+		// avoid resuming. A freeable-asleep (idle/idle-timeout/city-stop/
+		// failed-create/runtime-missing/provider-terminal-error/
 		// max-session-age/killed without an honored kill fence — see
 		// isPoolSessionSlotFreeableInfo) one_shot exit carries no deliberate
-		// hold, so it is reused instead: the ordinary wake path retires the
-		// exit and remints the identity in place. Persistent pools keep
-		// today's behavior (a genuine crash gets a fresh identity rather than
-		// resuming a possibly-corrupt conversation); their freeable rows are
-		// closed by the reconciler's pool-slot close instead. A restart
-		// handoff (restartHandedOffInfo) is neither a crash nor a sleep: its
-		// reset-pending wake starts a fresh conversation, so reusing the row
-		// keeps the identity without resuming anything, and nothing else
-		// frees the runtime name it holds until the session sweep.
-		if !restartHandedOffInfo(info) &&
+		// hold, so it is reused: the ordinary wake path retires the exit and
+		// remints the identity in place.
+		//
+		// A persistent canonical singleton has no other identity to mint, so
+		// its parked row is reused (canonicalSingletonCleanParkInfo). Other
+		// persistent pools never reuse an asleep row: a genuine crash gets a
+		// fresh identity rather than resuming a possibly-corrupt
+		// conversation, and the reconciler's close retires the row.
+		//
+		// A restart handoff (restartHandedOffInfo) is neither a crash nor a
+		// sleep: its reset-pending wake starts a fresh conversation, so
+		// reusing the row keeps the identity without resuming anything, and
+		// nothing else frees the runtime name it holds until the session
+		// sweep.
+		if !restartHandedOffInfo(info) && !canonicalSingletonCleanParkInfo(bp, cfgAgent, info) &&
 			(cfgAgent.Lifecycle != config.AgentLifecycleOneShot || !isPoolSessionSlotFreeableInfo(info, bp.now())) {
 			return false
 		}
@@ -268,6 +274,18 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 		return false
 	}
 	return resolvedSessionTemplateInfo(info, reuseTemplateConfig(bp)) == template
+}
+
+// canonicalSingletonCleanParkInfo reports whether info is the parked row of a
+// persistent canonical singleton pool (max_active_sessions=1, no namepool)
+// that may be reused in place. A singleton has exactly one identity, and
+// claimFreshPoolSlotInfo counts any open row holding it as the canonical
+// holder, so refusing to reuse a freeable parked row stalls the pool on every
+// tick until something closes that row (gastownhall/gascity#8364).
+func canonicalSingletonCleanParkInfo(bp *agentBuildParams, cfgAgent *config.Agent, info session.Info) bool {
+	return cfgAgent.Lifecycle != config.AgentLifecycleOneShot &&
+		cfgAgent.UsesCanonicalSingletonPoolIdentity() &&
+		isPoolSessionSlotFreeableInfo(info, bp.now())
 }
 
 // restartHandedOffInfo reports whether info is a restart handoff still
