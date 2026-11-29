@@ -13,7 +13,6 @@
 [workspace]
 name = "hyperscale"
 provider = "claude"
-isolation = "none"
 
 [providers.claude]
 base = "builtin:claude"
