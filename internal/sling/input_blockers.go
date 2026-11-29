@@ -30,7 +30,8 @@ type inputBlockerPlan struct {
 // blocked outcome, external refs). On a split city a blocker the graph store
 // cannot hold is mirrored by a pending cross-store gate in the graph store
 // (dispatch.NewPendingCrossStoreGate), which the controller's release pass
-// closes when the blocker is satisfied.
+// closes when the blocker is satisfied; a blocker already satisfied gets no
+// edge.
 func planInputBlockers(deps SlingDeps, recipe *formula.Recipe, inputID string) (inputBlockerPlan, error) {
 	var plan inputBlockerPlan
 	if recipe == nil || len(recipe.Steps) < 2 {
@@ -92,8 +93,9 @@ type inputBlockerEdge struct {
 // splitInputBlockerEdge maps a blocker of the input onto an edge the graph
 // store can hold, as the drain classifies its members' blockers: an external
 // capability never blocks, a blocker the graph store holds is co-resident and
-// kept, and any other is mirrored by a pending cross-store gate. It returns a
-// zero edge when the step needs no edge.
+// kept, a blocker the work store holds satisfied needs nothing, and any other
+// (held open, closed blocked, or not found) is mirrored by a pending
+// cross-store gate. It returns a zero edge when the step needs no edge.
 func splitInputBlockerEdge(deps SlingDeps, edge inputBlockerEdge, plan *inputBlockerPlan) (inputBlockerEdge, error) {
 	target, capability := beads.ExternalBlockerTarget(edge.target)
 	if capability || target == "" {
@@ -103,6 +105,15 @@ func splitInputBlockerEdge(deps SlingDeps, edge inputBlockerEdge, plan *inputBlo
 		return inputBlockerEdge{target: target, depType: edge.depType}, nil
 	} else if !errors.Is(err, beads.ErrNotFound) {
 		return inputBlockerEdge{}, fmt.Errorf("reading blocker %s in the graph store: %w", target, err)
+	}
+	blocker, err := deps.Store.Get(target)
+	switch {
+	case err == nil:
+		if beads.DependencySatisfied(blocker.Status, beads.ReadinessWorkOutcome(blocker.Metadata)) {
+			return inputBlockerEdge{}, nil
+		}
+	case !errors.Is(err, beads.ErrNotFound):
+		return inputBlockerEdge{}, fmt.Errorf("reading blocker %s: %w", target, err)
 	}
 	gate, err := deps.GraphStore.Create(dispatch.NewPendingCrossStoreGate(target))
 	if err != nil {

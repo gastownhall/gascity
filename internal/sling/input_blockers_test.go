@@ -406,3 +406,20 @@ func TestSplitOnFormulaGraphV2GateReleasesWhenBlockerCloses(t *testing.T) {
 	}
 	readyEntryStep(t, graph, res.WorkflowID, "Do work")
 }
+
+// TestSplitOnFormulaGraphV2ReleasedBlockerMintsNoGate covers AC-7: a blocker
+// already closed (not closed blocked) needs no gate and holds nothing.
+func TestSplitOnFormulaGraphV2ReleasedBlockerMintsNoGate(t *testing.T) {
+	deps, work, graph := splitGraphDeps(t)
+	blocker := createBead(t, work, "finished upstream work", "task")
+	input := createBead(t, work, "input", "task")
+	addDep(t, work, input.ID, blocker.ID, "blocks")
+	closeBead(t, work, blocker.ID)
+
+	res := slingOnGraphWork(t, deps, input.ID)
+
+	if gates := crossStoreGatesFor(t, graph, blocker.ID); len(gates) != 0 {
+		t.Errorf("binding holds %d cross-store gate(s) for already-closed blocker %s, want none", len(gates), blocker.ID)
+	}
+	readyEntryStep(t, graph, res.WorkflowID, "Do work")
+}
