@@ -343,7 +343,17 @@ const (
 	// both join the needs of Check and CI / required, whose allow_skipped is
 	// unchanged. Reviewed delta: two jobs and four needs entries; no new
 	// trigger or permission.
-	expectedCIExecutionHash     = "2c0db5f4a5ba7390f63fccfcee565f6936801bee8f51f2f2ebae8c75688ed5f4"
+	//
+	// Bumped again (ga-c6388sbg, whole-module Windows compile): windows-lane's
+	// two Windows steps become GOOS=windows go build ./... and the same
+	// -vet=off -run '^$' -exec /bin/true test compile of ./..., so build.txt
+	// and test-build.txt are retired; the nogo and darwin steps and
+	// windows-lane-test are unchanged. Check and CI / required now also fail
+	// when windows-lane or windows-lane-test is absent from their needs
+	// snapshot. Reviewed delta: two step commands and one set-difference in
+	// each of two summary scripts; no new job, trigger, permission or needs
+	// entry.
+	expectedCIExecutionHash     = "fa0231fb12804adab0560713d204bd4b720b53a4f09011788c56995eb06378fd"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,
