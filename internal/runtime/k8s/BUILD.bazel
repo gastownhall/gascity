@@ -37,6 +37,7 @@ go_test(
     srcs = [
         "beads_script_test.go",
         "controller_script_test.go",
+        "credential_sync_test.go",
         "exec_provider_test.go",
         "name_test.go",
         "pod_prompt_test.go",
@@ -53,6 +54,7 @@ go_test(
         ["**"],
         exclude = ["BUILD.bazel"],
     ) + [
+        "//:Makefile",
         "//:go.mod",
         "//contrib:all_files",
     ],
