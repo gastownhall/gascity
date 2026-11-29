@@ -283,7 +283,7 @@ func TestResolveProviderOwnedProjectIdentityTarget(t *testing.T) {
 		writeProxyRecord(t, root, record)
 
 		report, err := ensureProviderOwnedProjectID(
-			metadataPath, scope, "hq", "", processTable(record, true, proxyArgv(root), record.Birth), events.Discard,
+			metadataPath, scope, "hq", "", processTable(record, true, proxyArgv(root), record.Birth), events.Discard, false,
 		)
 		if err != nil {
 			t.Fatalf("ensure on marked proxy: %v, want a non-fatal skip", err)

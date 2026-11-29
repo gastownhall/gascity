@@ -873,8 +873,12 @@ identity_toml_present() {
     [ -f "$dir/.beads/identity.toml" ]
 }
 
+# ensure_project_identity reconciles the scope's canonical project identity
+# with the database stamp. A second argument of "bootstrapped" says this init
+# just ran bd init over a verified-empty store, so bd's own freshly minted
+# _project_id is replaced by the canonical one instead of refused as foreign.
 ensure_project_identity() {
-    local dir="$1" meta_file gc_bin dolt_database host
+    local dir="$1" bootstrapped="${2:-}" meta_file gc_bin dolt_database host
     meta_file="$dir/.beads/metadata.json"
     gc_bin=$(resolve_gc_helper_bin)
     if [ -z "$gc_bin" ]; then
@@ -909,6 +913,9 @@ ensure_project_identity() {
         set -- "$@" --host "$host" --port "$DOLT_PORT"
     fi
     set -- "$@" --user "$DOLT_USER" --database "$dolt_database"
+    if [ "$bootstrapped" = "bootstrapped" ]; then
+        set -- "$@" --bootstrapped
+    fi
     "$gc_bin" dolt-state ensure-project-id "$@" >/dev/null \
         || die "failed to ensure project identity for $dir"
 }
@@ -4968,9 +4975,11 @@ op_init() {
                 # and bd-specific bootstrap only.
                 ensure_beads_dir_permissions "$dir"
                 normalize_scope_after_init "$dir" "$prefix" "$dolt_database"
+                # Identity first: a store that belongs to another project is
+                # refused before any runtime config row is rewritten.
+                ensure_project_identity "$dir"
                 ensure_bd_runtime_custom_types "$dolt_database" "$custom_types"
                 ensure_bd_runtime_issue_prefix "$dolt_database" "$prefix"
-                ensure_project_identity "$dir"
                 exit 0
             fi
             echo "warning: database '$dolt_database' missing bd schema; re-initializing" >&2
@@ -5021,9 +5030,9 @@ op_init() {
             finish_bd_schema_migrations "$dir" "$dolt_database"
             ensure_beads_dir_permissions "$dir"
             normalize_scope_after_init "$dir" "$prefix" "$dolt_database"
+            ensure_project_identity "$dir"
             ensure_bd_runtime_custom_types "$dolt_database" "$custom_types"
             ensure_bd_runtime_issue_prefix "$dolt_database" "$prefix"
-            ensure_project_identity "$dir"
             exit 0
         fi
         # We just wrote the metadata bd reads as "initialized"; the database
@@ -5148,7 +5157,11 @@ op_init() {
     # compatibility state for raw bd operations, not a second GC authority.
     ensure_bd_runtime_issue_prefix "$dolt_database" "$prefix"
 
-    ensure_project_identity "$dir"
+    if [ "$bd_init_over_verified_empty" = true ]; then
+        ensure_project_identity "$dir" bootstrapped
+    else
+        ensure_project_identity "$dir"
+    fi
 
     # Drop orphan database created by bd init (upstream gt-sv1h) only after
     # the pinned database schema is visible. Some bd builds appear to stage
