@@ -498,3 +498,96 @@ func TestStagedStartRepairsTheCitysLedgerForABelowCityWorker(t *testing.T) {
 		t.Errorf("in-pod .beads repair targets %q, want the city's /workspace: the below-city work dir has no .beads of its own", roots[0])
 	}
 }
+
+// TestStagedCityInitDropsAnInheritedProjectIDForADerivedDatabase pins that a
+// city whose canonical metadata names only a bd_<id> database is initialized
+// without the session's inherited project id, so gc init derives the city's
+// own id from the database instead of pairing it with another scope's.
+func TestStagedCityInitDropsAnInheritedProjectIDForADerivedDatabase(t *testing.T) {
+	city := t.TempDir()
+	writeCanonicalMeta(t, city, `{"dolt_database":"bd_prj_city"}`)
+	env := sessionEnv(city)
+	env["GC_BEADS_PROJECT_ID"] = "prj_rig"
+	_, effective, err := startStagedPod(t, runtime.Config{Command: "echo ready", WorkDir: city, Env: env})
+	if err != nil {
+		t.Fatalf("Start = %v", err)
+	}
+	if effective == nil {
+		t.Fatal("staged Start did not initialize the pod city")
+	}
+	if got := effective["GC_BEADS_PROJECT_ID"]; got != "" {
+		t.Errorf("city gc init inherited GC_BEADS_PROJECT_ID=%q, want it unset so gc init derives the city's id", got)
+	}
+	if got := effective["GC_DOLT_DATABASE"]; got != "bd_prj_city" {
+		t.Errorf("city gc init database = %q, want bd_prj_city", got)
+	}
+}
+
+func isWorkspaceReadyTouch(cmd []string) bool {
+	return len(cmd) == 2 && cmd[0] == "touch" && cmd[1] == "/workspace/.gc-workspace-ready"
+}
+
+// TestStagedStartRepairsBeadsBeforeReleasingTheEntrypoint pins that the
+// required .beads repair runs before .gc-workspace-ready releases the agent,
+// and that a failed repair removes the pod without ever releasing it.
+func TestStagedStartRepairsBeadsBeforeReleasingTheEntrypoint(t *testing.T) {
+	repairErr := errors.New("beads repair failed")
+	for _, tc := range []struct {
+		name string
+		fail bool
+	}{
+		{"repair succeeds", false},
+		{"repair fails", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			city := t.TempDir()
+			writeCanonicalMeta(t, city, `{"backend":"dolt","dolt_mode":"server","dolt_database":"bd_prj_city","project_id":"prj_city"}`)
+			fake := newFakeK8sOps()
+			fake.execFunc = func(_ string, cmd []string) (string, error) {
+				if len(cmd) == 6 && cmd[5] == archiveExtractAck {
+					return archiveExtractAck, nil
+				}
+				if tc.fail && isPodBeadsInit(cmd) {
+					return "", repairErr
+				}
+				return "", nil
+			}
+			p := newProviderWithOps(initRunningOps{fake})
+			p.postStartSettle = 0
+			err := p.Start(context.Background(), "gc-test-agent", runtime.Config{Command: "echo ready", WorkDir: city, Env: sessionEnv(city)})
+			repairAt, touchAt := -1, -1
+			for i, call := range fake.calls {
+				if call.method != "execInPod" {
+					continue
+				}
+				if repairAt < 0 && isPodBeadsInit(call.cmd) {
+					repairAt = i
+				}
+				if touchAt < 0 && isWorkspaceReadyTouch(call.cmd) {
+					touchAt = i
+				}
+			}
+			if tc.fail {
+				if !errors.Is(err, repairErr) {
+					t.Fatalf("Start = %v, want %v", err, repairErr)
+				}
+				if _, exists := fake.pods["gc-test-agent"]; exists {
+					t.Error("failed beads repair left the pod running")
+				}
+				if touchAt >= 0 {
+					t.Error("failed beads repair released .gc-workspace-ready")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Start = %v", err)
+			}
+			if repairAt < 0 || touchAt < 0 {
+				t.Fatalf("repair call at %d, release touch at %d; want both", repairAt, touchAt)
+			}
+			if repairAt > touchAt {
+				t.Errorf("beads repair (call %d) ran after .gc-workspace-ready was released (call %d)", repairAt, touchAt)
+			}
+		})
+	}
+}

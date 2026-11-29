@@ -285,18 +285,19 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		}
 	}
 
+	// Ensure .beads/ inside the pod before the entrypoint is released, so the
+	// agent never starts against unrepaired ledger metadata.
+	if err := p.ensurePodBeads(ctx, name, podName, cfg); err != nil {
+		cleanup("beads not initialized")
+		return err
+	}
+
 	if !p.prebaked {
 		// Signal entrypoint to proceed.
 		if _, err := p.ops.execInPod(ctx, podName, "agent",
 			[]string{"touch", "/workspace/.gc-workspace-ready"}, nil); err != nil {
 			fmt.Fprintf(p.stderr, "gc: warning: touch .gc-workspace-ready in %s: %v\n", podName, err) //nolint:errcheck
 		}
-	}
-
-	// Ensure .beads/ inside the pod.
-	if err := p.ensurePodBeads(ctx, name, podName, cfg); err != nil {
-		cleanup("beads not initialized")
-		return err
 	}
 
 	// Wait for tmux session.
@@ -1106,6 +1107,13 @@ func podCityInitCommand(ledger podLedgerIdentity) []string {
 			cmd = append(cmd, "-u", name)
 		}
 	} else {
+		if ledger.projectID == "" {
+			// gc init prefers an inherited project id over deriving one from
+			// the bd_<id> database; another scope's id must not pair with it.
+			// env stops reading options at the first NAME=value, so the
+			// unset precedes the assignments.
+			cmd = append(cmd, "-u", "GC_BEADS_PROJECT_ID")
+		}
 		cmd = append(cmd, "GC_DOLT_DATABASE="+ledger.database)
 		if ledger.projectID != "" {
 			cmd = append(cmd, "GC_BEADS_PROJECT_ID="+ledger.projectID)
