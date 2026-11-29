@@ -351,6 +351,17 @@ func checkMarkerWorkStoreIdentity(markerPath string, marker []byte, current work
 	return nil
 }
 
+// containmentFileStat carries the platform metadata used by a containment stamp.
+type containmentFileStat struct {
+	Dev, Ino               uint64
+	Size, MtimeNs, CtimeNs int64
+}
+
+// formatContainmentStamp is a compile-only scaffold for the test-first stamp contract.
+func formatContainmentStamp(_ containmentFileStat, _ bool) string {
+	return ""
+}
+
 // containmentBasisStamp fingerprints path's metadata: (dev, ino, size,
 // mtime_ns, ctime_ns) when changeSensitive; just (dev, ino) otherwise, for
 // the database file, which this exists to catch a RESTORE of, not an
