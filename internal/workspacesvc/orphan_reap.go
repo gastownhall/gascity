@@ -26,8 +26,7 @@ import (
 //  2. it has re-parented to a subreaper — init (ppid 1), or the subreaper
 //     ancestor observed adopting the sweeper's orphans, such as the
 //     `systemd --user` manager under a user@.service — so no live supervisor
-//     owns it (see
-//     orphanIdentity.parentIsSubreaper);
+//     owns it (see orphanIdentity.parentIsSubreaper);
 //  3. its command line is exactly the service's configured command; and
 //  4. its environment carries GC_SERVICE_NAME=<service> and
 //     GC_SERVICE_STATE_ROOT=<this instance's state root>, proving a gc
@@ -104,10 +103,11 @@ func (id orphanIdentity) matchesLive(pid int) bool {
 // parentIsSubreaper reports whether ppid is a subreaper that would own this
 // process only if the supervisor that spawned it has already exited: init
 // (pid 1), or the subreaper ancestor observed adopting the sweeper's orphans,
-// such as the `systemd --user` manager under a user@.service. The sweeper's own process is
-// never in that set, so a still-owned service child — whose ppid is its live
-// supervisor's pid — never matches, and neither does the sweeper's own supervisor process (it
-// fails the command/environ checks regardless). Rule 2 of the file header
+// such as the `systemd --user` manager under a user@.service. The sweeper's
+// own process is never in that set, so a still-owned service child — whose
+// ppid is its live supervisor's pid — never matches, and neither does the
+// sweeper's own supervisor process (it fails the command/environ checks
+// regardless). Rule 2 of the file header
 // ("no live supervisor owns it") thus holds under both the plain-init and
 // subreaper reparenting models.
 func (id orphanIdentity) parentIsSubreaper(ppid int) bool {

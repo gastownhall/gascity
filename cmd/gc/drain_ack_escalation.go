@@ -119,8 +119,8 @@ import (
 // re-read from the detached termination goroutine: that goroutine outlives its
 // tick, so reading a mutable package global from it races a test swapping it
 // (the same hazard the confirm-dead bounds and the poke seam already bind at
-// queue time). It also walks the parent chain, so once per escalation is the
-// right cost, not once per scan hit.
+// queue time). Detection orphans a probe process (cached per ancestry), so
+// once per escalation is the right cost, not once per scan hit.
 var drainAckDetectSubreapers = pidutil.DetectSubreapers
 
 // drainAckEscalationLabel prefixes this pass's journal lines so a terminal kill

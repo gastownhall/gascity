@@ -29,8 +29,11 @@ import (
 // live ancestor that never set the flag is the real parent of every child it
 // spawns. So the adopter is observed instead (DetectSubreapers): the caller
 // orphans a probe process of its own and reads whom the kernel reparented it
-// to. Every orphan whose dead parent descends from the caller goes to that
-// same process, the nearest subreaper ancestor of the caller, or to pid 1.
+// to. Every orphan of one of the caller's own children goes to that same
+// process, the nearest subreaper ancestor of the caller, or to pid 1. An
+// orphan whose dead parent sits below an intermediate subreaper goes to that
+// intermediate one instead and is not counted: the cost is a missed orphan,
+// never a wrongful one.
 //
 // That distinction is load-bearing wherever the answer gates a kill. A daemon
 // that inherited an agent's environment and then outlived its spawner (the
@@ -230,8 +233,11 @@ func adopterSet(self int, chain []int, probe func() (int, error)) (Subreapers, e
 // still-running supervisor, a shell that spawned the process itself, or the
 // tmux server that owns a pane's root process — never set
 // PR_SET_CHILD_SUBREAPER and so is never a member, and a genuinely owned
-// child never matches. A ppid of 0 means the parent could not be read, which
-// proves nothing, so it never matches either.
+// child never matches. The limit: Linux records only the current ppid, so a
+// process that a member subreaper spawned directly is indistinguishable from
+// one it adopted; callers rely on their own identity and row guards for that
+// case. A ppid of 0 means the parent could not be read, which proves nothing,
+// so it never matches either.
 func IsReparentedOrphan(ppid int, subreapers Subreapers) bool {
 	if ppid == 1 {
 		return true
