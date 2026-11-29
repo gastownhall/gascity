@@ -1392,7 +1392,7 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 				return last, err
 			}
 			cursorFn := orders.CursorAcross(frontDoors)
-			eventCursorUnavailable := false
+			eventCursorStale := false
 			if a.Trigger == "event" {
 				cursor, stale, err := bdCursorAcrossStores(a.ScopedName(), ep, rawOrderStores(typedStores)...)
 				if err != nil {
@@ -1400,20 +1400,15 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 					return 1
 				}
 				if stale {
-					eventCursorUnavailable = true
+					eventCursorStale = true
 				} else {
 					start, err := orders.CheckEventStart(ep, cursor)
 					if err != nil {
 						fmt.Fprintf(stderr, "gc order check: %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
 						return 1
 					}
-					bounded, ok := boundEventCursorToHead(a.ScopedName(), start, ep)
-					if !ok {
-						eventCursorUnavailable = true
-					} else {
-						cursorFn = func(string) uint64 {
-							return bounded
-						}
+					cursorFn = func(string) uint64 {
+						return start
 					}
 				}
 			}
@@ -1423,8 +1418,8 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 				return 1
 			}
 			var check orders.TriggerResult
-			if eventCursorUnavailable {
-				check = orders.TriggerResult{Due: false, Reason: "event: log head unavailable, skipping tick"}
+			if eventCursorStale {
+				check = orders.TriggerResult{Due: false, Reason: "event: every run-record seq is above the event log head (log reset?); holding"}
 			} else {
 				check = orders.CheckTriggerWithOptions(a, now, lastRunFn, ep, cursorFn, triggerOpts)
 			}
@@ -1503,7 +1498,7 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 			return last, err
 		}
 		cursorFn := orders.CursorAcross(frontDoors)
-		eventCursorUnavailable := false
+		eventCursorStale := false
 		if a.Trigger == "event" {
 			cursor, stale, err := bdCursorAcrossStores(a.ScopedName(), ep, rawOrderStores(typedStores)...)
 			if err != nil {
@@ -1511,20 +1506,15 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 				return 1
 			}
 			if stale {
-				eventCursorUnavailable = true
+				eventCursorStale = true
 			} else {
 				start, err := orders.CheckEventStart(ep, cursor)
 				if err != nil {
 					fmt.Fprintf(stderr, "gc order check: %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
 					return 1
 				}
-				bounded, ok := boundEventCursorToHead(a.ScopedName(), start, ep)
-				if !ok {
-					eventCursorUnavailable = true
-				} else {
-					cursorFn = func(string) uint64 {
-						return bounded
-					}
+				cursorFn = func(string) uint64 {
+					return start
 				}
 			}
 		}
@@ -1534,8 +1524,8 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 			return 1
 		}
 		var result orders.TriggerResult
-		if eventCursorUnavailable {
-			result = orders.TriggerResult{Due: false, Reason: "event: log head unavailable, skipping tick"}
+		if eventCursorStale {
+			result = orders.TriggerResult{Due: false, Reason: "event: every run-record seq is above the event log head (log reset?); holding"}
 		} else {
 			result = orders.CheckTriggerWithOptions(a, now, lastRunFn, ep, cursorFn, triggerOpts)
 		}
@@ -2287,36 +2277,6 @@ func bdCursorAcrossStores(orderName string, ep events.Provider, stores ...beads.
 		return 0, true, nil
 	}
 	return cursor, false, nil
-}
-
-// boundEventCursorToHead clamps a cursor computed from run-record seq:<N>
-// labels (bdCursor/bdCursorAcrossStores) to the event log's actual current
-// head, so a run record's seq label surviving a log reset or restore (#8567:
-// events.jsonl lost/replaced while the bead store survives, so FileRecorder
-// restarts its seq counter at 1 but old run records keep their old high seq)
-// never produces an AfterSeq above the log's real head. Left unbounded, that
-// stale cursor matches nothing until the new log's seq climbs back past it,
-// silently stalling the order. Clamping to 0 instead of the head would be
-// worse: it would re-match every record still inside the bdCursor scan
-// window on every tick, firing a repeat loop against already-consumed
-// events. Bounding to head instead skips exactly the gap and no more.
-//
-// When the log's head itself cannot be read, ok is false: the caller must
-// fail closed (treat the tick as "no new events yet") rather than guess.
-func boundEventCursorToHead(orderName string, cursor uint64, ep events.Provider) (bounded uint64, ok bool) {
-	if ep == nil {
-		return cursor, true
-	}
-	head, err := ep.LatestSeq()
-	if err != nil {
-		orderLogf("gc order: event cursor check for %s: reading event log head failed, skipping tick: %v", orderName, err)
-		return 0, false
-	}
-	if cursor > head {
-		orderLogf("gc order: event cursor for %s (seq:%d) exceeds event log head (seq:%d); dropping stale label and clamping to head", orderName, cursor, head)
-		return head, true
-	}
-	return cursor, true
 }
 
 // --- gc order sweep-nudge-mail ---
