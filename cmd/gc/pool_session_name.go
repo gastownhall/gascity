@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -275,7 +277,6 @@ func releaseOrphanedPoolAssignments(
 	fallbackProbeCount := 0
 
 	openIdentifiers := makeOpenSessionStoreRefIndex(cityPath, cfg, store, openSessionInfos, storeRefAware)
-	legacyAwakeCurrentBeads, awakeCurrentBeads := makeAwakeCurrentBeadIndex(cityPath, cfg, store, openSessionInfos, storeRefAware)
 	legacyOpenIdentifiers := make(map[string]struct{}, len(openSessionInfos)*5)
 	for _, info := range openSessionInfos {
 		if info.Closed {
@@ -285,6 +286,12 @@ func releaseOrphanedPoolAssignments(
 			legacyOpenIdentifiers[id] = struct{}{}
 		}
 	}
+
+	var currentBeadClaimRefs []string
+	if storeRefAware {
+		currentBeadClaimRefs = assignedWorkClaimRefs(cityPath, cfg, store)
+	}
+	currentBeads := makeOpenSessionCurrentBeadIndex(cityPath, cfg, currentBeadClaimRefs, openSessionInfos, storeRefAware)
 
 	var released []releasedPoolAssignment
 	claimGate := newForeignClaimGate(cfg, sessionStore)
@@ -345,11 +352,6 @@ func releaseOrphanedPoolAssignments(
 			if openSessionOwnsWork(legacyOpenIdentifiers, openIdentifiers, assignee, workStoreRef, storeRefAware) {
 				continue
 			}
-			// An awake session executing this bead owns it even when the
-			// claim still names a drained predecessor (gascity#6362).
-			if openSessionOwnsWork(legacyAwakeCurrentBeads, awakeCurrentBeads, wb.ID, workStoreRef, storeRefAware) {
-				continue
-			}
 			if assigneePreservesNamedSessionRoute(cfg, cityPath, template, assignee, workStoreRef, storeRefAware) {
 				continue
 			}
@@ -359,6 +361,17 @@ func releaseOrphanedPoolAssignments(
 			// openSessionInfos snapshot while that probe issues a live
 			// per-assignee store listing.
 			if liveEphemeralSessionForTemplate(openSessionInfos, cfg, cityPath, agentCfg, assignee, template, workStoreRef, storeRefAware) {
+				continue
+			}
+			// A replacement session can run work whose claim still names its
+			// drained predecessor: it continued the work without re-claiming,
+			// so no assignee spelling maps to it (#6362). Its own
+			// currently_processing_bead_id is the evidence that the work is
+			// alive. The gate only retains: it rewrites neither the claim nor
+			// the session row. The pointer is a bare bead ID, so it is matched
+			// under the same store-ref rules as assignee ownership.
+			if openSessionOwnsWork(currentBeads.legacy, currentBeads.scoped, wb.ID, workStoreRef, storeRefAware) {
+				keepLog.log(wb.ID, assignee, currentBeads.keepReason(wb.ID))
 				continue
 			}
 			// The liveness question, behind the foreign-claim gate:
@@ -636,44 +649,62 @@ func makeOpenSessionStoreRefIndex(cityPath string, cfg *config.City, leading bea
 	return index
 }
 
-// makeAwakeCurrentBeadIndex indexes the work an awake open session reports as
-// its currently_processing_bead_id, keyed by bead ID and scoped to the stores
-// that session reaches, in the two shapes openSessionOwnsWork reads.
-//
-// The reconciler stamps the pointer only on a session its wake decision
-// anchored to that bead, so an awake session naming it is live, first-party
-// evidence the work is being executed whatever the bead's assignee says. A
-// replacement session that continues a drained predecessor's work leaves the
-// claim naming the predecessor (gascity#6362). A session that is not awake
-// keeps its last pointer while it sleeps, so only awake sessions count.
-func makeAwakeCurrentBeadIndex(cityPath string, cfg *config.City, leading beads.Store, openSessionInfos []session.Info, storeRefAware bool) (map[string]struct{}, map[string]map[string]struct{}) {
-	legacy := make(map[string]struct{})
-	scoped := make(map[string]map[string]struct{})
-	var claimRefs []string
-	claimRefsResolved := false
+// openSessionCurrentBeads indexes the currently_processing_bead_id the awake
+// open session rows report. legacy and scoped are the two shapes
+// openSessionOwnsWork reads; reporters names the rows reporting each bead ID,
+// for the keep log.
+type openSessionCurrentBeads struct {
+	legacy    map[string]struct{}
+	scoped    map[string]map[string]struct{}
+	reporters map[string][]string
+}
+
+// makeOpenSessionCurrentBeadIndex builds openSessionCurrentBeads: a flat set
+// for a sweep that is not store-ref aware, and otherwise the bead ID under
+// every store ref the row can reach (the same resolution
+// makeOpenSessionStoreRefIndex applies to assignee identities). A row that is
+// asleep, drained, creating, suspended or quarantined keeps its last pointer
+// without running it, so its pointer is no evidence that the work is alive.
+// claimRefs is the city-level assignedWorkClaimRefs answer.
+func makeOpenSessionCurrentBeadIndex(cityPath string, cfg *config.City, claimRefs []string, openSessionInfos []session.Info, storeRefAware bool) openSessionCurrentBeads {
+	index := openSessionCurrentBeads{
+		legacy:    make(map[string]struct{}),
+		scoped:    make(map[string]map[string]struct{}),
+		reporters: make(map[string][]string),
+	}
 	for _, info := range openSessionInfos {
-		if info.Closed || (info.State != session.StateAwake && info.State != session.StateActive) {
+		if info.Closed || !openSessionInfoIsAwake(info) {
 			continue
 		}
-		beadID := strings.TrimSpace(info.CurrentlyProcessingBeadID)
-		if beadID == "" {
+		id := strings.TrimSpace(info.CurrentlyProcessingBeadID)
+		if id == "" {
 			continue
 		}
-		legacy[beadID] = struct{}{}
+		index.reporters[id] = append(index.reporters[id], info.ID)
 		if !storeRefAware {
+			index.legacy[id] = struct{}{}
 			continue
-		}
-		// A property of the city, resolved only when an awake session names
-		// a bead, so the common no-pointer sweep pays nothing for it.
-		if !claimRefsResolved {
-			claimRefs = assignedWorkClaimRefs(cityPath, cfg, leading)
-			claimRefsResolved = true
 		}
 		for _, storeRef := range openSessionReachableStoreRefInfo(cityPath, cfg, claimRefs, info) {
-			addOpenSessionStoreRef(scoped, beadID, storeRef)
+			addOpenSessionStoreRef(index.scoped, id, storeRef)
 		}
 	}
-	return legacy, scoped
+	return index
+}
+
+// keepReason is the keep-log reason for a bead the index kept. The reporting
+// row IDs are sorted so the reason stays stable across ticks and the
+// deduplicating keep log records a long pin once.
+func (idx openSessionCurrentBeads) keepReason(beadID string) string {
+	rows := slices.Sorted(slices.Values(idx.reporters[beadID]))
+	return fmt.Sprintf("awake session %s reports it as %s", strings.Join(rows, ", "), session.CurrentBeadIDKey)
+}
+
+// openSessionInfoIsAwake reports whether a session row is running. The codec
+// normalizes a stored "awake" to StateActive; StateAwake covers Info values
+// built without it.
+func openSessionInfoIsAwake(info session.Info) bool {
+	return info.State == session.StateActive || info.State == session.StateAwake
 }
 
 func addOpenSessionStoreRef(index map[string]map[string]struct{}, identifier, storeRef string) {
