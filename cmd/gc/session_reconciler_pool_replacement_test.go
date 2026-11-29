@@ -621,3 +621,63 @@ func TestSelectOrPlanPoolSessionBead_CanonicalSingletonParkedRowIsSelected(t *te
 		t.Fatalf("selectOrPlanPoolSessionBead = (%q, slot %d, plan %v); want (%q, slot 0, nil plan)", got.ID, slot, plan, parked.ID)
 	}
 }
+
+// TestReusablePoolSessionInfo_CanonicalSingletonUncleanParkNotReusable guards
+// the edges of the canonical singleton carve-out: only a clean park is
+// reused. A killed seat keeps the killed-seat contract (the orphan close
+// retires it and keeps its stranded claims), crash-like and capped rows keep
+// the persistent close-and-remint policy, deliberate holds keep their slot,
+// and the row-state guards that apply to every pool still refuse.
+func TestReusablePoolSessionInfo_CanonicalSingletonUncleanParkNotReusable(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 11, 29, 4, 0, 0, 0, time.UTC)
+	cfgAgent := &config.Agent{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(1)}
+	template := "fable-nomad/worker"
+	withReason := func(reason session.SleepReason) func(*session.Info) {
+		return func(i *session.Info) { i.SleepReason = string(reason) }
+	}
+	cases := []struct {
+		name   string
+		mutate func(*session.Info)
+		used   bool
+	}{
+		{name: "killed, kill fence lifted", mutate: withReason(session.SleepReasonKilled)},
+		{name: "killed, kill fence pending", mutate: func(i *session.Info) {
+			i.SleepReason = string(session.SleepReasonKilled)
+			i.StateReason = session.KillPendingReason
+			i.SleptAt = now.Add(-time.Minute).Format(time.RFC3339)
+		}},
+		{name: "runtime-missing", mutate: withReason(session.SleepReasonRuntimeMissing)},
+		{name: "provider-terminal-error", mutate: withReason(session.SleepReasonProviderTerminalError)},
+		{name: "max-session-age", mutate: withReason(session.SleepReasonMaxSessionAge)},
+		{name: "config-drift", mutate: withReason(session.SleepReasonConfigDrift)},
+		{name: "failed-create", mutate: withReason(session.SleepReasonFailedCreate)},
+		{name: "drained", mutate: withReason(session.SleepReasonDrained)},
+		{name: "user-hold", mutate: withReason(session.SleepReasonUserHold)},
+		{name: "wait-hold", mutate: withReason(session.SleepReasonWaitHold)},
+		{name: "quarantine", mutate: withReason(session.SleepReasonQuarantine)},
+		{name: "empty reason without slept_at", mutate: func(i *session.Info) { i.SleepReason, i.SleptAt = "", "" }},
+		{name: "city-stop under an operator suspend", mutate: func(i *session.Info) { i.SleepIntent = string(session.SleepReasonUserHold) }},
+		{name: "draining", mutate: func(i *session.Info) { i.MetadataState = string(session.StateDraining) }},
+		{name: "closed", mutate: func(i *session.Info) { i.Closed = true }},
+		{name: "already used", used: true},
+		{name: "template mismatch", mutate: func(i *session.Info) { i.Template, i.AgentName = "fable-nomad/other", "fable-nomad/other" }},
+		{name: "manual", mutate: func(i *session.Info) { i.SessionOrigin = "manual" }},
+		{name: "named", mutate: func(i *session.Info) { i.ConfiguredNamedSession = true }},
+	}
+	for _, tc := range cases {
+		info := canonicalSingletonParkedInfo(template, string(session.SleepReasonCityStop))
+		if tc.mutate != nil {
+			tc.mutate(&info)
+		}
+		var used map[string]bool
+		if tc.used {
+			used = map[string]bool{info.ID: true}
+		}
+		bp := &agentBuildParams{decisionTime: now}
+		if got := reusablePoolSessionInfo(bp, cfgAgent, template, info, used); got {
+			t.Errorf("%s: reusablePoolSessionInfo(canonical singleton) = true; want false", tc.name)
+		}
+	}
+}

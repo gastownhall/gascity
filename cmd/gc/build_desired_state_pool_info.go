@@ -231,10 +231,13 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 		// remints the identity in place.
 		//
 		// A persistent canonical singleton has no other identity to mint, so
-		// its parked row is reused (canonicalSingletonCleanParkInfo). Other
-		// persistent pools never reuse an asleep row: a genuine crash gets a
-		// fresh identity rather than resuming a possibly-corrupt
-		// conversation, and the reconciler's close retires the row.
+		// its cleanly parked (city-stop/idle/idle-timeout/ordinary sleep) row
+		// is reused (canonicalSingletonCleanParkInfo). Its killed, crash-like,
+		// capped and config-drift rows, and every asleep row of other
+		// persistent pools, are not: a genuine crash gets a fresh identity
+		// rather than resuming a possibly-corrupt conversation, a killed seat
+		// is retired by the orphan close, and the reconciler's close retires
+		// the row.
 		//
 		// A restart handoff (restartHandedOffInfo) is neither a crash nor a
 		// sleep: its reset-pending wake starts a fresh conversation, so
@@ -276,16 +279,22 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 	return resolvedSessionTemplateInfo(info, reuseTemplateConfig(bp)) == template
 }
 
-// canonicalSingletonCleanParkInfo reports whether info is the parked row of a
-// persistent canonical singleton pool (max_active_sessions=1, no namepool)
-// that may be reused in place. A singleton has exactly one identity, and
-// claimFreshPoolSlotInfo counts any open row holding it as the canonical
-// holder, so refusing to reuse a freeable parked row stalls the pool on every
-// tick until something closes that row (gastownhall/gascity#8364).
+// canonicalSingletonCleanParkInfo reports whether info is the cleanly parked
+// row of a persistent canonical singleton pool (max_active_sessions=1, no
+// namepool) that may be reused in place. A singleton has exactly one
+// identity, and claimFreshPoolSlotInfo counts any open row holding it as the
+// canonical holder, so refusing to reuse a parked row stalls the pool on
+// every tick until something closes that row (gastownhall/gascity#8364).
+//
+// Only a clean park (isCleanParkSleepInfo) with no deliberate hold qualifies.
+// A killed seat stays on the orphan close, which retires it and keeps its
+// stranded claims; crash-like, capped and config-drift sleeps keep the
+// persistent close-and-remint policy.
 func canonicalSingletonCleanParkInfo(bp *agentBuildParams, cfgAgent *config.Agent, info session.Info) bool {
 	return cfgAgent.Lifecycle != config.AgentLifecycleOneShot &&
 		cfgAgent.UsesCanonicalSingletonPoolIdentity() &&
-		isPoolSessionSlotFreeableInfo(info, bp.now())
+		isPoolSessionSlotFreeableInfo(info, bp.now()) &&
+		isCleanParkSleepInfo(info)
 }
 
 // restartHandedOffInfo reports whether info is a restart handoff still

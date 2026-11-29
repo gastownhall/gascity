@@ -127,6 +127,22 @@ func isPoolSessionSlotFreeable(session beads.Bead, now time.Time) bool {
 	return false
 }
 
+// isCleanParkSleepInfo reports whether info's sleep reason records a clean
+// park: a city stop, an idle stop, or an ordinary sleep (an empty reason
+// with slept_at stamped, as isPoolSessionSlotFreeableInfo admits). Killed,
+// crash-like (runtime-missing, provider-terminal-error, failed-create),
+// capped (max-session-age) and config-drift sleeps are not clean parks:
+// their conversation is not meant to resume in place.
+func isCleanParkSleepInfo(i sessionpkg.Info) bool {
+	switch sessionpkg.SleepReason(strings.TrimSpace(i.SleepReason)) {
+	case sessionpkg.SleepReasonCityStop, sessionpkg.SleepReasonIdle, sessionpkg.SleepReasonIdleTimeout:
+		return true
+	case "":
+		return strings.TrimSpace(i.SleptAt) != ""
+	}
+	return false
+}
+
 // isPoolSessionSlotFreeableInfo is the session.Info mirror of isPoolSessionSlotFreeable.
 func isPoolSessionSlotFreeableInfo(i sessionpkg.Info, now time.Time) bool {
 	if sessionpkg.DispositionOfInfo(i).KeepsSlot() {
