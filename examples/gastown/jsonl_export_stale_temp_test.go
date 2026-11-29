@@ -197,6 +197,29 @@ func (f staleTempFixture) assertNoTempHistory(t *testing.T) {
 	}
 }
 
+// runDirTempNames are the three temp names the exporter and bd create. They
+// match the legacy scope-temp globs even when they sit inside a run directory.
+func runDirTempNames(suffix string) []string {
+	return []string{"export.jsonl.tmp." + suffix, "issues.jsonl.tmp." + suffix, ".~export.jsonl.tmp." + suffix + ".12345"}
+}
+
+// macOS /bin/bash 3.2 cannot parse process substitution in POSIX mode, and
+// Linux (bash 5) accepts it there, so the Mac lane is the only one to notice.
+func TestJsonlExportScriptHasNoProcessSubstitution(t *testing.T) {
+	body, err := os.ReadFile(coreScriptPath("jsonl-export.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, line := range strings.Split(string(body), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		if strings.Contains(line, "<(") || strings.Contains(line, ">(") {
+			t.Errorf("jsonl-export.sh:%d uses process substitution, a syntax error under bash 3.2 in POSIX mode; read the list through a file instead: %s", i+1, strings.TrimSpace(line))
+		}
+	}
+}
+
 func TestJsonlExportStaleTempSweepRemovesUntrackedLegacyTemps(t *testing.T) {
 	f := newStaleTempFixture(t)
 	staleTempWrite(t, filepath.Join(f.archiveRepo, ".gitignore"), "beads/export.jsonl.tmp.IGNORED\n")
@@ -255,6 +278,11 @@ func TestJsonlExportStaleTempRunDirSweepHonorsAge(t *testing.T) {
 	f := newStaleTempFixture(t)
 	old := f.oldDirectory(t, ".jsonl-export.tmp.OLD000")
 	young := f.oldDirectory(t, ".jsonl-export.tmp.NEW000")
+	// A live run's temps carry the legacy names; the legacy sweep must not reach them.
+	liveTemps := runDirTempNames("LIVE00")
+	for _, name := range liveTemps {
+		staleTempWrite(t, filepath.Join(young, name), name+" live\n")
+	}
 	staleTempAge(t, young, 59*time.Minute)
 	outside := filepath.Join(t.TempDir(), "outside")
 	staleTempWrite(t, filepath.Join(outside, "child"), "outside directory preserved\n")
@@ -272,6 +300,9 @@ func TestJsonlExportStaleTempRunDirSweepHonorsAge(t *testing.T) {
 	f.successfulRun(t)
 	staleTempAbsent(t, old)
 	staleTempBytes(t, filepath.Join(young, "untracked"), ".jsonl-export.tmp.NEW000 preserved\n")
+	for _, name := range liveTemps {
+		staleTempBytes(t, filepath.Join(young, name), name+" live\n")
+	}
 	staleTempBytes(t, regular, "regular file preserved\n")
 	staleTempBytes(t, filepath.Join(outside, "child"), "outside directory preserved\n")
 	staleTempBytes(t, filepath.Join(nested, "child"), "nested directory preserved\n")
@@ -287,6 +318,9 @@ func TestJsonlExportStaleTempRunDirWithTrackedPathIsRetained(t *testing.T) {
 		for i, dir := range dirs {
 			staleTempWrite(t, filepath.Join(f.archiveRepo, dir, "indexed"), dir+" indexed\n")
 			runGit(t, f.archiveRepo, "add", "--", dir+"/indexed")
+			for _, name := range runDirTempNames("KEPT00") {
+				staleTempWrite(t, filepath.Join(f.archiveRepo, dir, name), dir+"/"+name+" preserved\n")
+			}
 			if i == 0 {
 				runGit(t, f.archiveRepo, "commit", "-qm", "protect committed run directory")
 			}
@@ -309,6 +343,9 @@ func TestJsonlExportStaleTempRunDirWithTrackedPathIsRetained(t *testing.T) {
 		for _, dir := range dirs {
 			staleTempBytes(t, filepath.Join(f.archiveRepo, dir, "indexed"), dir+" indexed\n")
 			staleTempBytes(t, filepath.Join(f.archiveRepo, dir, "untracked"), dir+" preserved\n")
+			for _, name := range runDirTempNames("KEPT00") {
+				staleTempBytes(t, filepath.Join(f.archiveRepo, dir, name), dir+"/"+name+" preserved\n")
+			}
 			if got := runGitOut(t, f.archiveRepo, "ls-files", "-z", "--", ":(literal)"+dir); got != index[dir] {
 				t.Errorf("retained directory %s changed index membership", dir)
 			}
