@@ -145,7 +145,8 @@ A seat's own drain-ack is refused while it holds an `in_progress` claim it
 started (`gc runtime drain-ack` refuses; `gc hook --claim --drain-ack`
 answers `action=work`, `reason=started_claim_held`). The exception is a
 started claim **parked** behind a gate: a plain `blocks` dependency ties it to
-a blocker not yet closed. A step that must stop for a person parks with
+a blocker its own store holds and has not closed. A step that must stop for a
+person parks with
 
 ```
 gc bd gate create --type=human --blocks <step-id> --reason "<what is needed>"
@@ -153,6 +154,21 @@ gc bd gate create --type=human --blocks <step-id> --reason "<what is needed>"
 
 and then acks. Both doors let that ack through; the claim stays `in_progress`
 and assigned to the seat. When the gate closes, assigned-work demand wakes the
-seat to continue it. A blocker read that fails counts as not parked, so the ack
-stays refused and the error is written to stderr. Both refusals name this park
-route.
+seat to continue it. Both refusals name this park route.
+
+One predicate decides "parked" for both doors, the controller's wake-side
+derivation and the close side's live read: `beadHasUnmetResidentBlocksDep`.
+It reads a blocks edge as bd does. An `external:` target, a target the
+claim's store does not hold (a cross-prefix id, a bead relocated to a class
+binding, a dangling edge) and a pinned blocker never park the claim and never
+fail the read. An open gate decides whatever the edge order. A blocker read
+that fails, when no edge proved the claim blocked, counts as not parked: the
+ack stays refused and the error is written to stderr. On the wake side such a
+failure leaves the claim unblocked and marks the pass partial, as any failed
+read of that pass does.
+
+The route serves a claim in a work store only. On a split city a formula step
+lives in the class binding, and `gc bd gate create --blocks` onto it is
+refused there (`judgeBdEdgeVerb`: a dependency edge across stores is never
+written). So such a step cannot park this way yet. The refusal text says so,
+and the seat keeps the claim as before.

@@ -242,14 +242,15 @@ func (s releaseSeat) keepsStarted(b beads.Bead) bool {
 }
 
 // startedClaimParked reports whether a started claim is parked: a plain
-// blocks edge ties it to a blocker not yet met, such as the human gate
-// `gc bd gate create --type=human --blocks <id>` files onto it. A parked
-// claim does not hold its seat's own drain-ack: the release keeps it
-// (keptStarted), and the gate's close wakes the seat to continue it. A read
-// that fails counts as not parked, so the ack stays refused, and the error
+// blocks edge ties it to a blocker its own store holds and has not met, such
+// as the human gate `gc bd gate create --type=human --blocks <id>` files onto
+// it (beadHasUnmetResidentBlocksDep). A parked claim does not hold its seat's
+// own drain-ack: the release keeps it (keptStarted), and the gate's close
+// wakes the seat to continue it. A read that fails, when no edge proved the
+// claim blocked, counts as not parked, so the ack stays refused, and the error
 // names the claim.
 func startedClaimParked(c seatWorkHit) (bool, error) {
-	parked, err := beadHasUnmetPlainBlocksDep(c.store, c.bead.ID)
+	parked, err := beadHasUnmetResidentBlocksDep(c.store, c.bead.ID)
 	if err != nil {
 		return false, fmt.Errorf("reading blockers of started claim %s: %w", c.bead.ID, err)
 	}
@@ -258,14 +259,18 @@ func startedClaimParked(c seatWorkHit) (bool, error) {
 
 // startedClaimParkRoute names the park route a refused drain-ack offers for
 // the started claims it holds: continue them, or, for one that waits on a
-// person, file a human gate onto it and ack again. Go names the option; the
-// agent decides which applies.
+// person, file a human gate onto it and ack again. The route serves a claim
+// in a work store only. On a split city a formula step lives in the class
+// binding, and gc bd refuses a gate edge onto it (a dependency edge across
+// stores is never written), so the route says so rather than send the agent
+// to a command that cannot succeed there. Go names the option; the agent
+// decides which applies.
 func startedClaimParkRoute(ids []string) string {
 	target := "<id>"
 	if len(ids) == 1 {
 		target = ids[0]
 	}
-	return "continue it, or, if it waits on a person, park it: gc bd gate create --type=human --blocks " + target + " --reason <why>, then ack again"
+	return "continue it, or, if it waits on a person, park it: gc bd gate create --type=human --blocks " + target + " --reason <why>, then ack again (work-store beads only: a split city refuses the gate for a formula step, which lives in its class binding)"
 }
 
 // keepsNamedIdentity reports whether the drain-ack release keeps b because it

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"slices"
 	"strings"
@@ -660,4 +661,118 @@ func TestDrainAckParksAGateBlockedStartedClaim(t *testing.T) {
 	if status, assignee := drainAckBeadStatus(t, work, claim.ID); status != "in_progress" || assignee != "worker-1" {
 		t.Fatalf("parked claim is %s/%q after the ack; want it kept in_progress on worker-1; stderr=%s", status, assignee, stderr.String())
 	}
+}
+
+// blockerGetFailingStore is a store whose read of one bead fails, as the read
+// of a blocker the store holds can. Its read of an "external:" ref fails too,
+// rather than answering ErrNotFound, so a predicate that reads such a ref at
+// all, instead of skipping it, is caught.
+type blockerGetFailingStore struct {
+	beads.Store
+	failing string
+}
+
+func (s blockerGetFailingStore) Get(id string) (beads.Bead, error) {
+	if id == s.failing || strings.HasPrefix(id, "external:") {
+		return beads.Bead{}, errors.New("blocker read unavailable")
+	}
+	return s.Store.Get(id)
+}
+
+// Placeholders for the blockers TestBeadHasUnmetResidentBlocksDep's store
+// holds; any other target is an edge onto a bead the store does not hold.
+const (
+	residentOpenGate   = "<open gate>"
+	residentClosedGate = "<closed gate>"
+	residentPinned     = "<pinned blocker>"
+	residentUnreadable = "<unreadable blocker>"
+)
+
+// TestBeadHasUnmetResidentBlocksDep: the gate verdict a started claim parks
+// on reads only the blockers its store holds, as bd does. An "external:" ref,
+// a cross-prefix or relocated id and a dangling edge are no blocker and no
+// failure; a pinned blocker is met; and an open gate decides the verdict in
+// either edge order, beside such a target or beside a blocker whose read
+// fails. A failed read is the answer only when nothing proved the claim
+// blocked. Kills a predicate that fails on a target its store does not hold
+// (one such edge made every assigned-work pass partial and refused the ack),
+// one whose verdict depends on edge order, and one that reads a pinned
+// blocker as blocking.
+func TestBeadHasUnmetResidentBlocksDep(t *testing.T) {
+	const capability = "external:other-rig:capability"
+	for _, c := range []struct {
+		name        string
+		targets     []string // the claim's blocks edges, in order
+		wantBlocked bool
+		wantErr     bool
+	}{
+		{name: "open gate", targets: []string{residentOpenGate}, wantBlocked: true},
+		{name: "closed gate", targets: []string{residentClosedGate}},
+		{name: "pinned open blocker", targets: []string{residentPinned}},
+		{name: "external capability ref", targets: []string{capability}},
+		{name: "external bead ref", targets: []string{"external:zz-1"}},
+		{name: "cross-prefix target", targets: []string{"zz-404"}},
+		{name: "relocated graph bead", targets: []string{"gcg-relocated-1"}},
+		{name: "dangling same-prefix target", targets: []string{"gc-404"}},
+		{name: "gate before an external ref", targets: []string{residentOpenGate, capability}, wantBlocked: true},
+		{name: "gate after an external ref", targets: []string{capability, residentOpenGate}, wantBlocked: true},
+		{name: "gate before a cross-prefix target", targets: []string{residentOpenGate, "zz-404"}, wantBlocked: true},
+		{name: "gate after a cross-prefix target", targets: []string{"zz-404", residentOpenGate}, wantBlocked: true},
+		{name: "unreadable blocker", targets: []string{residentUnreadable}, wantErr: true},
+		{name: "gate before an unreadable blocker", targets: []string{residentOpenGate, residentUnreadable}, wantBlocked: true},
+		{name: "gate after an unreadable blocker", targets: []string{residentUnreadable, residentOpenGate}, wantBlocked: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mem := beads.NewMemStore()
+			claim := mustCreateDrainAckBead(t, mem, beads.Bead{Title: "started", Type: "task"}, "in_progress", "worker-1")
+			store := blockerGetFailingStore{Store: mem}
+			var edges []string
+			for _, target := range c.targets {
+				id := residentBlocker(t, mem, target)
+				if target == residentUnreadable {
+					store.failing = id
+				}
+				if err := mem.DepAdd(claim.ID, id, "blocks"); err != nil {
+					t.Fatalf("tying %s to %s: %v", claim.ID, id, err)
+				}
+				edges = append(edges, id)
+			}
+			deps, err := mem.DepList(claim.ID, "down")
+			if err != nil {
+				t.Fatalf("listing %s's edges: %v", claim.ID, err)
+			}
+			var listed []string
+			for _, d := range deps {
+				listed = append(listed, d.DependsOnID)
+			}
+			if !slices.Equal(listed, edges) {
+				t.Fatalf("store lists edges %v; the case needs them in order %v", listed, edges)
+			}
+
+			blocked, err := beadHasUnmetResidentBlocksDep(store, claim.ID)
+			if blocked != c.wantBlocked || (err != nil) != c.wantErr {
+				t.Fatalf("beadHasUnmetResidentBlocksDep over edges %v = (%v, %v); want blocked %v, error %v", edges, blocked, err, c.wantBlocked, c.wantErr)
+			}
+		})
+	}
+}
+
+// residentBlocker creates in store the blocker a placeholder target names and
+// returns its id, or returns any other target as written.
+func residentBlocker(t *testing.T, store beads.Store, target string) string {
+	t.Helper()
+	switch target {
+	case residentOpenGate, residentUnreadable:
+		return mustCreateDrainAckBead(t, store, beads.Bead{Title: target, Type: "gate"}, "", "").ID
+	case residentClosedGate:
+		gate := mustCreateDrainAckBead(t, store, beads.Bead{Title: target, Type: "gate"}, "", "")
+		if err := store.Close(gate.ID); err != nil {
+			t.Fatalf("closing %s: %v", gate.ID, err)
+		}
+		return gate.ID
+	case residentPinned:
+		// bd folds its pinned status into open; the read keeps the raw status.
+		return mustCreateDrainAckBead(t, store, beads.Bead{Title: target, Type: "task", SourceStatus: "pinned"}, "", "").ID
+	}
+	return target
 }

@@ -190,8 +190,8 @@ func (l *startedLog) ops(output string, row *startedRow, record hookRecordWorkSt
 		ReadWorkMeta: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, error) {
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee}, nil
 		},
-		ConfirmBlocked: func(context.Context, string, []string, string, string) (bool, error) { return false, nil },
-		StoreRef:       func(string) string { return startedStoreRef },
+		ConfirmGated: func(context.Context, string, []string, string, string) (bool, error) { return false, nil },
+		StoreRef:     func(string) string { return startedStoreRef },
 		EmitWorkStartedUnrecorded: func(_, _, beadID string, cause error) {
 			l.add("unrecorded:" + beadID)
 			l.unrecorded = append(l.unrecorded, beadID)
@@ -1057,8 +1057,8 @@ func TestStartedGateParkedClaimAcksTheNudge(t *testing.T) {
 	ops.ReadWorkMeta = func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
 		return work.Get(beadID)
 	}
-	ops.ConfirmBlocked = func(_ context.Context, _ string, _ []string, beadID, _ string) (bool, error) {
-		return beadHasUnmetPlainBlocksDep(work, beadID)
+	ops.ConfirmGated = func(_ context.Context, _ string, _ []string, beadID, _ string) (bool, error) {
+		return beadHasUnmetResidentBlocksDep(work, beadID)
 	}
 	acks := 0
 	ops.DrainAck = func(w io.Writer) error {
@@ -1127,8 +1127,8 @@ func TestDrainAckRefusalNamesTheParkRoute(t *testing.T) {
 			ops.ReadWorkMeta = func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
 				return store.Get(beadID)
 			}
-			ops.ConfirmBlocked = func(_ context.Context, _ string, _ []string, beadID, _ string) (bool, error) {
-				return beadHasUnmetPlainBlocksDep(store, beadID)
+			ops.ConfirmGated = func(_ context.Context, _ string, _ []string, beadID, _ string) (bool, error) {
+				return beadHasUnmetResidentBlocksDep(store, beadID)
 			}
 			stdout := &orderedWriter{l: l}
 			stderr.Reset()
@@ -1138,6 +1138,77 @@ func TestDrainAckRefusalNamesTheParkRoute(t *testing.T) {
 				t.Fatalf("hook door: result %+v, acked %v, stderr %q; want started_claim_held, no ack, and the park route %q", got, l.acked, stderr.String(), parkRoute)
 			}
 			if status, assignee := drainAckBeadStatus(t, store, claim.ID); status != "in_progress" || assignee != "worker-1" {
+				t.Fatalf("claim is %s/%q; want it kept in_progress on worker-1", status, assignee)
+			}
+		})
+	}
+}
+
+// TestStartedClaimParkReadsOnlyBlockersItsStoreHolds: an "external:" ref on a
+// started claim is no blocker the claim's store holds, so it neither parks
+// the claim nor fails the park read, at either drain-ack door. Beside an open
+// gate, in either edge order, both doors let the ack through and keep the
+// claim on the seat; alone, both refuse the ack with the park route and no
+// read error, as for an ungated claim. Kills a park read that fails on the
+// ref, which refused the ack or let it through by edge order.
+func TestStartedClaimParkReadsOnlyBlockersItsStoreHolds(t *testing.T) {
+	const capability = "external:other-rig:capability"
+	for _, c := range []struct {
+		name    string
+		targets []string // the claim's blocks edges, in order (residentBlocker)
+		parked  bool
+	}{
+		{name: "gate before the ref", targets: []string{residentOpenGate, capability}, parked: true},
+		{name: "gate after the ref", targets: []string{capability, residentOpenGate}, parked: true},
+		{name: "the ref alone", targets: []string{capability}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			work := beads.NewMemStore()
+			claim, seat := gatedStartedSeat(t, work, func(claim beads.Bead) {
+				for _, target := range c.targets {
+					if err := work.DepAdd(claim.ID, residentBlocker(t, work, target), "blocks"); err != nil {
+						t.Fatalf("tying %s to %s: %v", claim.ID, target, err)
+					}
+				}
+			})
+			legs := testWorkLegs("", servingCity("worker"), work, nil)
+			parkRoute := "gc bd gate create --type=human --blocks " + claim.ID
+
+			var runtimeErr bytes.Buffer
+			if held := releaseDrainAckClaims(legs, seat, true, drainAckReleaseBudget, &runtimeErr); (len(held) == 0) != c.parked || strings.Contains(runtimeErr.String(), "reading blockers") {
+				t.Fatalf("runtime door held %v, stderr %q; want the ack let through = %v and no blocker read error", held, runtimeErr.String(), c.parked)
+			}
+
+			l := &startedLog{}
+			ops := l.ops(`[]`, nil, nil)
+			ops.ReadWorkStarted = func(string) (string, error) { return seat.Metadata[session.WorkStartedKey], nil }
+			ops.ReadWorkMeta = func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
+				return work.Get(beadID)
+			}
+			ops.ConfirmGated = func(_ context.Context, _ string, _ []string, beadID, _ string) (bool, error) {
+				return beadHasUnmetResidentBlocksDep(work, beadID)
+			}
+			ops.DrainAck = func(w io.Writer) error {
+				l.acked = true
+				if held := releaseDrainAckClaims(legs, seat, true, drainAckReleaseBudget, w); len(held) > 0 {
+					return fmt.Errorf("drain-ack refused: holds %v", held)
+				}
+				return nil
+			}
+			stdout := &orderedWriter{l: l}
+			var stderr bytes.Buffer
+			doHookClaim("q", "/rig", startedOpts(startedEnv(startedToken, "7")), ops, stdout, &stderr)
+			got := decodeTurnBoundResult(t, stdout.buf.String())
+			if strings.Contains(stderr.String(), "cannot tell whether") {
+				t.Fatalf("hook door stderr %q; want no blocker read error for the ref", stderr.String())
+			}
+			if c.parked && (got.Action != "drain" || !got.DrainAcknowledged) {
+				t.Fatalf("hook door: result %+v; want the drain acknowledged; stderr=%s", got, stderr.String())
+			}
+			if !c.parked && (got.Reason != hookClaimWorkReasonStartedClaimHeld || l.acked || !strings.Contains(stderr.String(), parkRoute)) {
+				t.Fatalf("hook door: result %+v, acked %v, stderr %q; want started_claim_held, no ack, and the park route %q", got, l.acked, stderr.String(), parkRoute)
+			}
+			if status, assignee := drainAckBeadStatus(t, work, claim.ID); status != "in_progress" || assignee != "worker-1" {
 				t.Fatalf("claim is %s/%q; want it kept in_progress on worker-1", status, assignee)
 			}
 		})

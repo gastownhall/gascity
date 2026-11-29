@@ -308,11 +308,16 @@ type hookClaimOps struct {
 	ReadWorkMeta func(context.Context, string, []string, string, string) (beads.Bead, error)
 	// ConfirmBlocked re-derives whether a bead is really blocked, from its live
 	// dependencies rather than bd's denormalized is_blocked projection (which
-	// production reads do not carry). The demand/claim divergence classifier
-	// calls it to settle a row it cannot classify from the bead alone, and the
-	// drain-ack fence calls it to tell a started claim parked on a gate from
-	// one still to continue. Nothing on the claim path reads it.
-	ConfirmBlocked           func(context.Context, string, []string, string, string) (bool, error)
+	// production reads do not carry). Diagnostics-only: the demand/claim
+	// divergence classifier calls it to settle a row it cannot classify from the
+	// bead alone. Nothing on the claim path reads it.
+	ConfirmBlocked func(context.Context, string, []string, string, string) (bool, error)
+	// ConfirmGated reports whether a started claim is parked on a gate: a
+	// plain blocks edge ties it to a blocker its store holds and has not met
+	// (beadHasUnmetResidentBlocksDep), the verdict the runtime drain-ack and
+	// the controller read. The drain-ack fence calls it to tell a started
+	// claim parked on a gate from one still to continue.
+	ConfirmGated             func(context.Context, string, []string, string, string) (bool, error)
 	EmitExecutionStepStarted func(beads.Bead, string, []string, string)
 	// PublishRunMap writes best-effort session-to-run correlation without
 	// mutating the session bead after a successful work claim.
@@ -728,6 +733,9 @@ func (ops *hookClaimOps) applyDefaults() {
 	}
 	if ops.ConfirmBlocked == nil {
 		ops.ConfirmBlocked = hookConfirmBeadBlockedWithBdStore
+	}
+	if ops.ConfirmGated == nil {
+		ops.ConfirmGated = hookConfirmBeadGatedWithBdStore
 	}
 	if ops.EmitExecutionStepStarted == nil {
 		ops.EmitExecutionStepStarted = hookEmitExecutionStepStarted
@@ -2106,7 +2114,7 @@ func fenceHookDrainAck(label, reason string, opts hookClaimOptions, ops hookClai
 // on no dispatch hold and not parked, read live through the hook's own bd
 // context. A held bead (hold:mayor, hold:external) is never work for the hook
 // to serve (gas-kg6), so it does not hold the ack either. A parked claim is
-// one a plain blocks edge ties to an unmet gate (ops.ConfirmBlocked), such as
+// one a plain blocks edge ties to an unmet gate (ops.ConfirmGated), such as
 // the human gate its agent filed before acking: it waits on a person, and the
 // runtime drain-ack keeps it on the seat for the gate's close to wake. A
 // blocker read that fails counts as not parked: the claim is returned with
@@ -2155,7 +2163,7 @@ func hookHeldStartedClaim(sessionID string, opts hookClaimOptions, ops hookClaim
 			beadmeta.HasDispatchHold(b.Labels) {
 			continue
 		}
-		parked, err := ops.ConfirmBlocked(ctx, dir, opts.Env, b.ID, opts.Assignee)
+		parked, err := ops.ConfirmGated(ctx, dir, opts.Env, b.ID, opts.Assignee)
 		if err != nil {
 			return b, fmt.Errorf("reading blockers of %s: %w", b.ID, err)
 		}
@@ -3436,6 +3444,12 @@ func hookReadClaimedBeadWithBdStore(_ context.Context, dir string, env []string,
 // caller set.
 func hookConfirmBeadBlockedWithBdStore(ctx context.Context, dir string, env []string, beadID, assignee string) (bool, error) {
 	return beadHasUnmetPlainBlocksDep(hookClaimBdStoreContext(ctx, dir, env, assignee), beadID)
+}
+
+// hookConfirmBeadGatedWithBdStore is the production ConfirmGated seam. Its bd
+// children are bound to ctx, the fence's own deadline.
+func hookConfirmBeadGatedWithBdStore(ctx context.Context, dir string, env []string, beadID, assignee string) (bool, error) {
+	return beadHasUnmetResidentBlocksDep(hookClaimBdStoreContext(ctx, dir, env, assignee), beadID)
 }
 
 func hookEmitExecutionStepStarted(step beads.Bead, dir string, env []string, assignee string) {

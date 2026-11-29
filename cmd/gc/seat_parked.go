@@ -24,9 +24,10 @@ package main
 //
 // A seat parks the same way on an in_progress claim it started (its
 // work_started cell or execution_claim_started stamp names it, under no
-// dispatch hold) while a plain blocks edge ties the claim to an open gate:
-// the turn filed `gc bd gate create --type=human --blocks <id>` and
-// drain-acked. Such a claim is not ready while it is blocked, as the awake
+// dispatch hold) while a plain blocks edge ties the claim to an open gate its
+// store holds (beadHasUnmetResidentBlocksDep): the turn filed
+// `gc bd gate create --type=human --blocks <id>` and drain-acked. Such a
+// claim is not ready while it is blocked, as the awake
 // bridge reads it (IsBlocked, bd's projection or the assigned-work read's
 // dependency verdict); the close side's live read checks the edge itself.
 // Once the gate closes, the seat continues: assigned-work wakes it in its
@@ -462,7 +463,7 @@ func workDirRigName(cfg *config.City, cityPath, dir string) (string, error) {
 // liveParkedWork is the work half of the verdict over a live read of the
 // seat's work (collectSessionAssignedWorkInfo, readErr its error), with
 // readiness read live: every item parkable (parkableItem), every started
-// claim tied by a plain blocks edge to a blocker not yet met, and no open item
+// claim parked on a gate its store holds (startedClaimParked), and no open item
 // ready to the store's ready query for its assignee on either tier (unheld
 // non-session work, as the wake reads it). A read that failed is no answer:
 // it returns the error, and the caller must neither park nor strand on it.
@@ -484,12 +485,8 @@ func liveParkedWork(work []strandedAssignedWork, readErr error, seat releaseSeat
 			return false, nil
 		}
 		if strings.TrimSpace(item.bead.Status) == "in_progress" {
-			gated, err := beadHasUnmetPlainBlocksDep(item.store, item.bead.ID)
-			if err != nil {
-				return false, fmt.Errorf("reading blockers of started claim %s: %w", item.bead.ID, err)
-			}
-			if !gated {
-				return false, nil
+			if parked, err := startedClaimParked(seatWorkHit{store: item.store, bead: item.bead}); !parked {
+				return false, err
 			}
 			continue
 		}

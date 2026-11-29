@@ -639,8 +639,24 @@ orchestrator wakes it in that directory to continue the step, and the work
 ladder never nudges, recycles, or escalates it while it sleeps. A parked
 session holds its claim for at most 24 hours, and only while its pool has a
 free slot; past that, the claim goes back to its route and the step can run
-again in a fresh session. So a step's prompt must check for a gate on its step
-that is already closed, and read its answer, before it asks again.
+again in a fresh session. A `wake_mode = "fresh"` pool keeps no conversation
+to resume, so its session does not park at all: the orchestrator reports it
+`session.stranded`, gives the claim back to its route about two minutes
+later, and the step runs again in a fresh session once the gate closes. So a
+step's prompt must check for a gate on its step that is already closed, and
+read its answer, before it asks again. Only an open blocker in the step
+bead's own store parks it. As bd reads a step's dependencies, an `external:`
+reference, a bead only another store holds, and a pinned bead do not park it.
+
+**Not yet on a split city.** A city that serves the graph coordination class
+from its own `[storage]` binding keeps a formula's step beads in that
+binding, and `gc bd` refuses the gate there: bd would mint the gate in the
+work ledger, and a dependency edge across stores is never written. Such a
+step cannot park on a run-time gate yet, and its session keeps its seat. The
+route works for a step bead in the work ledger, which holds every step on a
+city that keeps all its classes in one store. A step known in advance to
+need a person declares a `[steps.gate]` instead, whose gate bead the recipe
+creates beside the step.
 
 **Preview.** `gc formula show <name>` renders the compiled recipe. For the
 minimal formula of section 0 (five authored steps render as six):
