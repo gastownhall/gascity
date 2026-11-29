@@ -3,11 +3,13 @@ package sling
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/dispatch"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -63,6 +65,31 @@ func closeBead(t *testing.T, store beads.Store, id string) {
 	if err := store.Close(id); err != nil {
 		t.Fatalf("closing %s: %v", id, err)
 	}
+}
+
+// workflowSteps returns the non-root step beads of workflow rootID in store,
+// excluding the cross-store gates that carry its root.
+func workflowSteps(t *testing.T, store beads.Store, rootID string) []beads.Bead {
+	t.Helper()
+	all, err := store.List(beads.ListQuery{
+		Metadata:      map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
+		IncludeClosed: true,
+		TierMode:      beads.TierBoth,
+	})
+	if err != nil {
+		t.Fatalf("listing workflow %s: %v", rootID, err)
+	}
+	var steps []beads.Bead
+	for _, b := range all {
+		if b.ID == rootID || slices.Contains(b.Labels, dispatch.CrossStoreGateLabel) {
+			continue
+		}
+		steps = append(steps, b)
+	}
+	if len(steps) == 0 {
+		t.Fatalf("workflow %s has no step beads; the assertions would pass vacuously", rootID)
+	}
+	return steps
 }
 
 // readyWorkflowBeads returns the beads of workflow rootID in store's Ready().
@@ -211,5 +238,30 @@ func TestOnFormulaGraphV2StepsWaitForInputPlainBlocker(t *testing.T) {
 			closeBead(t, store, blocker.ID)
 			readyEntryStep(t, store, res.WorkflowID, tc.entry)
 		})
+	}
+}
+
+// TestOnFormulaGraphV2UnblockedInputStartsReady covers AC-4: non-blocking
+// dependencies of the input neither hold the workflow nor are copied onto it.
+func TestOnFormulaGraphV2UnblockedInputStartsReady(t *testing.T) {
+	deps := singleStoreGraphDeps(t)
+	store := beads.Store(deps.Store)
+	related := createBead(t, store, "related work", "task")
+	input := createBead(t, store, "input", "task")
+	addDep(t, store, input.ID, related.ID, "related")
+
+	res := slingOnGraphWork(t, deps, input.ID)
+
+	readyEntryStep(t, store, res.WorkflowID, "Do work")
+	for _, step := range workflowSteps(t, store, res.WorkflowID) {
+		edges, err := store.DepList(step.ID, "down")
+		if err != nil {
+			t.Fatalf("DepList(%s): %v", step.ID, err)
+		}
+		for _, e := range edges {
+			if e.DependsOnID == related.ID {
+				t.Errorf("step %s carries a %s edge to the input's non-blocking dependency %s", step.ID, e.Type, related.ID)
+			}
+		}
 	}
 }

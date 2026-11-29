@@ -90,6 +90,7 @@ go_test(
         "//internal/config",
         "//internal/convoy",
         "//internal/coordclass",
+        "//internal/dispatch",
         "//internal/events",
         "//internal/formula",
         "//internal/formulatest",
