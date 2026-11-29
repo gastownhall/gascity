@@ -97,14 +97,15 @@ func (p parkedSeats) continues(id string) bool { return p[strings.TrimSpace(id)]
 
 // parkSeats decides, for one pass, which pool seats park. rows are the
 // pass's open session rows, in one or more sets (a set may stand in for rows
-// the census does not show yet); work is its assigned work and ready the
-// store-scoped readiness verdict index-aligned with it (a missing flag reads
-// not ready, as the awake set reads it). With no readiness verdict, no
+// the census does not show yet); work is its assigned work, ready the
+// store-scoped readiness verdict and blocked the store-scoped gate verdict,
+// each index-aligned with it (a missing flag reads not ready, resp. not
+// blocked, as the awake set reads them). With no readiness verdict, no
 // decision time or no config it decides nothing: a pass that cannot tell
 // blocked from ready keeps today's path. It runs every pass over every row,
 // so it touches only asleep pool rows until a slot-bounded pool has a seat
 // to park, and only then counts that pool's open rows.
-func parkSeats(cfg *config.City, rows [][]sessionpkg.Info, work []beads.Bead, ready []bool, now time.Time) parkedSeats {
+func parkSeats(cfg *config.City, rows [][]sessionpkg.Info, work []beads.Bead, ready []bool, blocked []bool, now time.Time) parkedSeats {
 	if cfg == nil || ready == nil || now.IsZero() {
 		return nil
 	}
@@ -137,7 +138,7 @@ func parkSeats(cfg *config.City, rows [][]sessionpkg.Info, work []beads.Bead, re
 			if !ok {
 				continue
 			}
-			continues, shaped := parkedWorkShape(*info, work, ready, seatWorkIndexes(*info, byAssignee), now)
+			continues, shaped := parkedWorkShape(*info, work, ready, blocked, seatWorkIndexes(*info, byAssignee), now)
 			cands = append(cands, candidate{
 				info: info, until: until, slept: slept, pool: template, agent: agent,
 				marked:    strings.TrimSpace(info.StrandedEventEmittedAt) != "",
@@ -282,10 +283,13 @@ func seatWorkIndexes(info sessionpkg.Info, byAssignee map[string][]int) []int {
 // work and every item is open, not started by the seat (its claim and wake
 // stamps, its work_started cell, its execution_claim_started stamp; an
 // unreadable cell reads every claim started) and not deferred (continues),
-// and whether none of it is ready either (parked). A deferred bead is no pool
-// demand (filterAssignedWorkBeadsForPoolDemandAt), so no request would keep
-// the seat selected: it closes as today.
-func parkedWorkShape(info sessionpkg.Info, work []beads.Bead, ready []bool, idx []int, now time.Time) (continues, parked bool) {
+// and whether none of it is ready either (parked). A started claim the seat
+// keeps counts the same way once its gate holds it (ga-k9lrit): a claim
+// waiting on a person may park on — its gate, not its readiness, ends the
+// park — while one without a gate is work in flight, never parked shape. A
+// deferred bead is no pool demand (filterAssignedWorkBeadsForPoolDemandAt),
+// so no request would keep the seat selected: it closes as today.
+func parkedWorkShape(info sessionpkg.Info, work []beads.Bead, ready []bool, blocked []bool, idx []int, now time.Time) (continues, parked bool) {
 	if len(idx) == 0 {
 		return false, false
 	}
@@ -298,6 +302,12 @@ func parkedWorkShape(info sessionpkg.Info, work []beads.Bead, ready []bool, idx 
 		if !parkableItem(work[i], seat, now) {
 			return false, false
 		}
+		if strings.TrimSpace(work[i].Status) == "in_progress" {
+			if !assignedWorkBeadBlocked(work[i], i < len(blocked) && blocked[i]) {
+				return false, false
+			}
+			continue
+		}
 		if i < len(ready) && ready[i] {
 			parked = false
 		}
@@ -306,9 +316,19 @@ func parkedWorkShape(info sessionpkg.Info, work []beads.Bead, ready []bool, idx 
 }
 
 // parkableItem reports whether one of a seat's work beads may be parked on:
-// open, not started by the seat, not deferred.
+// open, not started by the seat, not deferred; or a started claim the seat
+// keeps as its own (keepsStarted: its started records name it, no dispatch
+// hold holds it). Whether a started claim is actually waiting on a gate is
+// not this predicate's to say — the callers resolve it against the blocked
+// verdict.
 func parkableItem(b beads.Bead, seat releaseSeat, now time.Time) bool {
-	return strings.TrimSpace(b.Status) == "open" && !seat.started[strings.TrimSpace(b.ID)] && !beads.IsDeferred(b, now)
+	switch strings.TrimSpace(b.Status) {
+	case "open":
+		return !seat.started[strings.TrimSpace(b.ID)] && !beads.IsDeferred(b, now)
+	case "in_progress":
+		return seat.keepsStarted(b)
+	}
+	return false
 }
 
 // parkCountsAsWork is the work a seat can hold: no session bead and no mail,
@@ -423,9 +443,33 @@ func workDirRigName(cfg *config.City, cityPath, dir string) (string, error) {
 	return rig.Name, nil
 }
 
+// liveAssignedWorkBeadBlocked is assignedWorkBeadBlocked over a live read:
+// for an in_progress bead, the marker, then the IsBlocked projection, then —
+// when the projection is absent — the plain blocks deps resolved through the
+// store that read the bead (the same rank the demand pass records). A dep
+// read that failed is no verdict: it returns the error, and the caller must
+// neither park nor strand on it.
+func liveAssignedWorkBeadBlocked(store beads.WorkStore, b beads.Bead) (bool, error) {
+	if strings.TrimSpace(b.Status) != "in_progress" {
+		return false, nil
+	}
+	if beadmeta.AwaitsHumanGate(b.Metadata) {
+		return true, nil
+	}
+	if b.IsBlocked != nil {
+		return *b.IsBlocked, nil
+	}
+	blocked, err := beadHasUnmetPlainBlocksDep(store, b.ID)
+	if err != nil {
+		return false, fmt.Errorf("resolving %s's plain blocks gate: %w", b.ID, err)
+	}
+	return blocked, nil
+}
+
 // liveParkedWork is the work half of the verdict over a live read of the
 // seat's work (collectSessionAssignedWorkInfo, readErr its error), with
-// readiness read live: every item open, unstarted and not deferred, and none
+// readiness read live: every item open, unstarted and not deferred, or a
+// started claim the seat keeps whose gate holds it (ga-k9lrit), and none
 // ready to the store's ready query for its assignee on either tier (unheld
 // non-session work, as the wake reads it). A read that failed is no answer:
 // it returns the error, and the caller must neither park nor strand on it.
@@ -442,18 +486,32 @@ func liveParkedWork(work []strandedAssignedWork, readErr error, seat releaseSeat
 	}
 	var probes []probe
 	seen := make(map[probe]bool)
+	// One typed work-store handle per probe, minted where the probes are.
+	typed := make(map[probe]workAssignment)
 	for _, item := range work {
 		if !parkableItem(item.bead, seat, now) {
 			return false, nil
 		}
 		p := probe{store: item.store, assignee: strings.TrimSpace(item.bead.Assignee)}
-		if !seen[p] {
+		wa, ok := typed[p]
+		if !ok {
+			wa = workAssignmentForStore(beads.WorkStore{Store: p.store})
+			typed[p] = wa
 			seen[p] = true
 			probes = append(probes, p)
 		}
+		if strings.TrimSpace(item.bead.Status) == "in_progress" {
+			blocked, err := liveAssignedWorkBeadBlocked(wa.store, item.bead)
+			if err != nil {
+				return false, err
+			}
+			if !blocked {
+				return false, nil
+			}
+		}
 	}
 	for _, p := range probes {
-		wa := workAssignmentForStore(beads.WorkStore{Store: p.store})
+		wa := typed[p]
 		for _, tier := range []beads.TierMode{beads.TierIssues, beads.TierWisps} {
 			ready, err := wa.ReadyAssignedTo(p.assignee, tier)
 			if err != nil {
@@ -495,9 +553,9 @@ func holdsParkedSeat(sw *SeatWork, info sessionpkg.Info, v parkVerdict, now time
 }
 
 // parkSeatsForDemand is parkSeats over a demand read: its assigned work, the
-// store refs index-aligned with it, and its store-scoped readiness. A partial
-// read parks nothing: it cannot tell blocked from ready.
-func parkSeatsForDemand(cfg *config.City, rows [][]sessionpkg.Info, work []beads.Bead, refs []string, ready map[storeScopedBeadKey]bool, partial bool, now time.Time) parkedSeats {
+// store refs index-aligned with it, and its store-scoped readiness and gate
+// verdicts. A partial read parks nothing: it cannot tell blocked from ready.
+func parkSeatsForDemand(cfg *config.City, rows [][]sessionpkg.Info, work []beads.Bead, refs []string, ready map[storeScopedBeadKey]bool, blocked map[storeScopedBeadKey]bool, partial bool, now time.Time) parkedSeats {
 	if partial {
 		return nil
 	}
@@ -505,11 +563,15 @@ func parkSeatsForDemand(cfg *config.City, rows [][]sessionpkg.Info, work []beads
 	if flags == nil {
 		flags = []bool{}
 	}
-	return parkSeats(cfg, rows, work, flags, now)
+	blockedFlags := blockedAssignedFlagsForBeads(blocked, work, refs)
+	if blockedFlags == nil {
+		blockedFlags = []bool{}
+	}
+	return parkSeats(cfg, rows, work, flags, blockedFlags, now)
 }
 
 // parkSeatsForResult is parkSeatsForDemand over a desired-state build's
 // assigned-work read.
 func parkSeatsForResult(cfg *config.City, rows []sessionpkg.Info, r DesiredStateResult, now time.Time) parkedSeats {
-	return parkSeatsForDemand(cfg, [][]sessionpkg.Info{rows}, r.AssignedWorkBeads, r.AssignedWorkStoreRefs, r.ReadyAssigned, r.snapshotQueryPartial(), now)
+	return parkSeatsForDemand(cfg, [][]sessionpkg.Info{rows}, r.AssignedWorkBeads, r.AssignedWorkStoreRefs, r.ReadyAssigned, r.BlockedAssigned, r.snapshotQueryPartial(), now)
 }

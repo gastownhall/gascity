@@ -62,9 +62,10 @@ func parkedSeatEnv(t *testing.T, sleptAgo time.Duration, meta map[string]string)
 }
 
 // runParkedTick runs one legacy tick with the controller's assigned-work view
-// of work and its readiness, and the park verdicts the controller decides over
-// that view (ready nil: no readiness verdict, so none).
-func runParkedTick(t *testing.T, env *reconcilerTestEnv, sessionID string, work []beads.Bead, ready []bool, others ...session.Info) {
+// of work, its readiness and its gate verdicts, and the park verdicts the
+// controller decides over that view (ready nil: no readiness verdict, so
+// none).
+func runParkedTick(t *testing.T, env *reconcilerTestEnv, sessionID string, work []beads.Bead, ready []bool, blocked []bool, others ...session.Info) {
 	t.Helper()
 	b, err := env.store.Get(sessionID)
 	if err != nil {
@@ -76,16 +77,16 @@ func runParkedTick(t *testing.T, env *reconcilerTestEnv, sessionID string, work 
 	}
 	// others are the pool's other open rows, which the verdict's slot
 	// headroom counts.
-	parked := parkRows(env.cfg, append([]session.Info{info}, others...), work, ready, env.clk.Now().UTC())
+	parked := parkSeats(env.cfg, [][]session.Info{append([]session.Info{info}, others...)}, work, ready, blocked, env.clk.Now().UTC())
 	reconcileSessionBeadsAtPath(context.Background(), env.city, []beads.Bead{b}, env.desiredState, map[string]bool{"worker": true},
 		env.cfg, env.sp, env.store, newFakeDrainOps(), work, nil, nil, env.dt, nil, false, nil, "", nil, env.clk, env.rec, 0, 0,
-		&env.stdout, &env.stderr, withAsyncDrainAckStopTracker(env.stops), withReadyAssignedFlags(ready), withParkedSeats(parked))
+		&env.stdout, &env.stderr, withAsyncDrainAckStopTracker(env.stops), withReadyAssignedFlags(ready), withBlockedAssignedFlags(blocked), withParkedSeats(parked))
 }
 
 func TestReconcileSessionBeads_ParkedSeatIsNotStranded(t *testing.T) {
 	env, session, pinned, rec := parkedSeatEnv(t, time.Hour, nil)
 	for tick := range 3 {
-		runParkedTick(t, env, session.ID, []beads.Bead{pinned}, []bool{false})
+		runParkedTick(t, env, session.ID, []beads.Bead{pinned}, []bool{false}, nil)
 		env.clk.Time = env.clk.Time.Add(strandedRepairConfirmGrace + time.Minute)
 		if got := len(rec.strandedEvents()); got != 0 {
 			t.Fatalf("tick %d: session.stranded events = %d, want none for a parked seat", tick, got)
@@ -105,7 +106,7 @@ func TestReconcileSessionBeads_ParkedSeatReadLiveWhenTheViewMissesItsPin(t *test
 	env, session, pinned, rec := parkedSeatEnv(t, time.Hour, nil)
 	other := beads.Bead{ID: "elsewhere", Status: "open", Assignee: "someone-else"}
 	for range 2 {
-		runParkedTick(t, env, session.ID, []beads.Bead{other}, []bool{false})
+		runParkedTick(t, env, session.ID, []beads.Bead{other}, []bool{false}, nil)
 		env.clk.Time = env.clk.Time.Add(strandedRepairConfirmGrace + time.Minute)
 	}
 	if got := len(rec.strandedEvents()); got != 0 {
@@ -127,7 +128,7 @@ func TestReconcileSessionBeads_ParkedSeatReadLiveClearsAnAgedMarker(t *testing.T
 		strandedEventEmittedKey: env.clk.Now().Add(-strandedRepairConfirmGrace - time.Minute).UTC().Format(time.RFC3339),
 	})
 	other := beads.Bead{ID: "elsewhere", Status: "open", Assignee: "someone-else"}
-	runParkedTick(t, env, session.ID, []beads.Bead{other}, []bool{false})
+	runParkedTick(t, env, session.ID, []beads.Bead{other}, []bool{false}, nil)
 	if got := len(rec.strandedEvents()); got != 0 {
 		t.Fatalf("session.stranded events = %d, want none: the live read finds only a blocked pin", got)
 	}
@@ -149,14 +150,14 @@ func TestReconcileSessionBeads_UnparkedSeatParksAgainWhenASlotFrees(t *testing.T
 	env, seat, pinned, rec := parkedSeatEnv(t, time.Hour, nil)
 	env.cfg.Agents[0].MaxActiveSessions = intPtr(2)
 	busy := session.Info{ID: "busy", Template: "worker", PoolManaged: true, PoolSlot: "2", MetadataState: "awake", State: session.StateActive}
-	runParkedTick(t, env, seat.ID, []beads.Bead{pinned}, []bool{false}, busy)
+	runParkedTick(t, env, seat.ID, []beads.Bead{pinned}, []bool{false}, nil, busy)
 	if got := len(rec.strandedEvents()); got != 1 {
 		t.Fatalf("session.stranded events = %d, want 1: a full pool unparks its oldest seat", got)
 	}
 	// The busy seat closes: the pool has a free slot again.
 	for range 2 {
 		env.clk.Time = env.clk.Time.Add(strandedRepairConfirmGrace + time.Minute)
-		runParkedTick(t, env, seat.ID, []beads.Bead{pinned}, []bool{false})
+		runParkedTick(t, env, seat.ID, []beads.Bead{pinned}, []bool{false}, nil)
 	}
 	if got, _ := env.store.Get(seat.ID); got.Status == "closed" || got.Metadata[strandedEventEmittedKey] != "" {
 		t.Fatalf("session %s %v, want parked again, unmarked: no repair", got.Status, got.Metadata)
@@ -168,7 +169,7 @@ func TestReconcileSessionBeads_UnparkedSeatParksAgainWhenASlotFrees(t *testing.T
 		t.Fatalf("session.stranded events = %d, want the one episode", got)
 	}
 	// The pool fills again, long past the first episode's grace.
-	runParkedTick(t, env, seat.ID, []beads.Bead{pinned}, []bool{false}, busy)
+	runParkedTick(t, env, seat.ID, []beads.Bead{pinned}, []bool{false}, nil, busy)
 	got, _ := env.store.Get(seat.ID)
 	if got.Status == "closed" || got.Metadata[strandedEventEmittedKey] != env.clk.Now().UTC().Format(time.RFC3339) {
 		t.Fatalf("session %s %v, want open with a fresh marker: a new episode", got.Status, got.Metadata)
@@ -235,10 +236,10 @@ func TestReconcileSessionBeads_StrandsWhatIsNotParked(t *testing.T) {
 		{name: "a pass with no readiness verdict", sleptAgo: time.Hour, noView: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			env, session, pinned, rec := parkedSeatEnv(t, tc.sleptAgo, tc.meta)
+			env, sess, pinned, rec := parkedSeatEnv(t, tc.sleptAgo, tc.meta)
 			work := []beads.Bead{pinned}
 			if tc.started {
-				claim, err := env.store.Create(beads.Bead{Title: "claimed", Type: "task", Status: "open", Assignee: session.ID})
+				claim, err := env.store.Create(beads.Bead{Title: "claimed", Type: "task", Status: "open", Assignee: sess.ID})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -248,7 +249,8 @@ func TestReconcileSessionBeads_StrandsWhatIsNotParked(t *testing.T) {
 				}
 				claim, _ = env.store.Get(claim.ID)
 				// Blocked, so it is no wake demand: the seat stays asleep
-				// holding a started claim, the stranding the event is for.
+				// holding a started claim it never recorded, the
+				// stranding the event is for.
 				blocked := true
 				claim.IsBlocked = &blocked
 				work = append(work, claim)
@@ -257,19 +259,66 @@ func TestReconcileSessionBeads_StrandsWhatIsNotParked(t *testing.T) {
 			if tc.noView {
 				ready = nil
 			}
-			runParkedTick(t, env, session.ID, work, ready)
+			runParkedTick(t, env, sess.ID, work, ready, nil)
 			if got := len(rec.strandedEvents()); got != 1 {
 				t.Fatalf("session.stranded events = %d, want 1", got)
 			}
 			env.clk.Time = env.clk.Time.Add(strandedRepairConfirmGrace + time.Minute)
-			runParkedTick(t, env, session.ID, work, ready)
-			if got, _ := env.store.Get(session.ID); got.Status != "closed" {
+			runParkedTick(t, env, sess.ID, work, ready, nil)
+			if got, _ := env.store.Get(sess.ID); got.Status != "closed" {
 				t.Fatalf("session %s, want closed by the stranded repair", got.Status)
 			}
 			if p, _ := env.store.Get(pinned.ID); p.Assignee != "" {
 				t.Fatalf("pin assignee %q, want released by the repair", p.Assignee)
 			}
 		})
+	}
+}
+
+// The park holds a seat on its own gated started claim (ga-k9lrit): a claim
+// the seat recorded starting, held by an unsatisfied plain blocks gate, parks
+// beside the blocked pin — no stranded marker, no session.stranded event, no
+// repair — and the close releases nothing: the claim stays in_progress on the
+// seat, so the wake that fires once the person resolves the gate resumes the
+// same conversation.
+func TestReconcileSessionBeads_ParksAStartedGatedClaim(t *testing.T) {
+	env, sess, pinned, rec := parkedSeatEnv(t, time.Hour, nil)
+	claim, err := env.store.Create(beads.Bead{Title: "gated step", Type: "task", Status: "open", Assignee: sess.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inProgress := "in_progress"
+	if err := env.store.Update(claim.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
+		t.Fatal(err)
+	}
+	claim, _ = env.store.Get(claim.ID)
+	gate, err := env.store.Create(beads.Bead{Title: "human gate", Type: "task", Status: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.DepAdd(claim.ID, gate.ID, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	// The seat recorded starting the claim: its work_started cell names it.
+	casSetRow(t, env.store.(*beads.MemStore), sess.ID, map[string]string{
+		"work_started": session.EncodeWorkStarted(session.WorkStarted{Claims: []session.WorkStartedEntry{{Bead: claim.ID, At: env.clk.Now().UTC()}}}),
+	})
+	for tick := range 3 {
+		runParkedTick(t, env, sess.ID, []beads.Bead{pinned, claim}, []bool{false, false}, []bool{false, true})
+		env.clk.Time = env.clk.Time.Add(strandedRepairConfirmGrace + time.Minute)
+		if got := len(rec.strandedEvents()); got != 0 {
+			t.Fatalf("tick %d: session.stranded events = %d, want none for a seat parked on its gated claim", tick, got)
+		}
+	}
+	got, _ := env.store.Get(sess.ID)
+	if got.Status == "closed" || got.Metadata[strandedEventEmittedKey] != "" {
+		t.Fatalf("session %s %v, want open and unmarked", got.Status, got.Metadata)
+	}
+	if c, _ := env.store.Get(claim.ID); c.Assignee != sess.ID || c.Status != "in_progress" {
+		t.Fatalf("claim %s/%q, want still in_progress and assigned to the seat — no release", c.Status, c.Assignee)
+	}
+	if p, _ := env.store.Get(pinned.ID); p.Assignee != sess.ID || p.Status != "open" {
+		t.Fatalf("pin %s/%q, want still open and assigned to the seat", p.Status, p.Assignee)
 	}
 }
 
@@ -583,5 +632,42 @@ max_active_sessions = 3
 			}
 			checkParkedSeatPass(t, store, seatID, pinID, stranded, tc.wantStranded)
 		})
+	}
+}
+
+// The gate-parked half of ga-k9lrit (#5713): a seat whose work includes the
+// in_progress claim its own work_started cell names, tied by a plain blocks
+// edge to an open gate, parks on the live read — the close holds it, with no
+// stranded marker, no session.stranded and no release, instead of stranding it
+// off its own started claim.
+func TestHoldsParkedSeatParksAStartedGatedClaim(t *testing.T) {
+	env, sess, _, _ := parkedSeatEnv(t, time.Hour, nil)
+	gate, err := env.store.Create(beads.Bead{Title: "human gate", Type: "task", Status: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := env.store.Create(beads.Bead{Title: "gated step", Type: "task", Assignee: sess.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inProgress := "in_progress"
+	if err := env.store.Update(claim.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.DepAdd(claim.ID, gate.ID, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	// work_started is CASOnly: stamp it by a CAS on the row.
+	casSetRow(t, env.store.(*beads.MemStore), sess.ID, map[string]string{
+		"work_started": session.EncodeWorkStarted(session.WorkStarted{Claims: []session.WorkStartedEntry{{Bead: claim.ID, At: env.clk.Now().UTC()}}}),
+	})
+	info, err := sessionFrontDoor(env.store).Get(sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw := newSeatWork(testWorkLegs(env.city, env.cfg, env.store, nil))
+	held, parked := holdsParkedSeat(sw, info, parkVerdict{Eligible: true}, env.clk.Now(), io.Discard)
+	if !held || !parked {
+		t.Fatalf("holdsParkedSeat = (held %t, parked %t), want the park accepted for a seat on its own gated started claim", held, parked)
 	}
 }

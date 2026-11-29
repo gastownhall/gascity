@@ -196,23 +196,7 @@ func newAwakeInputFromSnapshot(
 		a := strings.TrimSpace(wb.Assignee)
 		if a != "" && (wb.Status == "open" || wb.Status == "in_progress") {
 			ready := i < len(readyAssignedFlags) && readyAssignedFlags[i]
-			// Blocked mirrors #4726's hook-side fix on the wake side: an
-			// in_progress bead's IsBlocked projection (bd's denormalized
-			// ready-work verdict, which folds in open blocking dependencies
-			// and gates) tells WakeWork not to fire on a bead the hook would
-			// not dispatch, and so does the core pack's human-await marker
-			// (AwaitsHumanGate: a bead that is itself the gate waits on a
-			// person, whatever a stale projection says). A nil projection
-			// defers to blockedAssignedFlags — the pass's own park predicate
-			// over the bead's plain blocks deps (ga-k9lrit), index-aligned
-			// like readyAssignedFlags — so a gated claim on a store without
-			// the projection is not demand either. Only meaningful for
-			// in_progress -- open work's blocker state is already folded
-			// into `ready` above.
-			blocked := wb.Status == "in_progress" &&
-				(beadmeta.AwaitsHumanGate(wb.Metadata) ||
-					(wb.IsBlocked != nil && *wb.IsBlocked) ||
-					(wb.IsBlocked == nil && i < len(blockedAssignedFlags) && blockedAssignedFlags[i]))
+			blocked := assignedWorkBeadBlocked(wb, i < len(blockedAssignedFlags) && blockedAssignedFlags[i])
 			input.WorkBeads = append(input.WorkBeads, AwakeWorkBead{
 				ID: wb.ID, Assignee: a, Status: wb.Status, Ready: ready, Blocked: blocked,
 			})
@@ -294,6 +278,27 @@ func newAwakeInputFromSnapshot(
 	}
 
 	return input
+}
+
+// assignedWorkBeadBlocked reports whether an assigned work bead is blocked on
+// an unsatisfied gate — the shared verdict for the wake side and the park pass
+// (#5713). It is meaningful only for in_progress work: open work's blocker
+// state is already folded into the store's readiness verdict. Three sources,
+// in rank order: the core pack's human-await marker
+// (beadmeta.AwaitsHumanGate: a bead that is itself the gate waits on a
+// person, whatever a stale projection says), the IsBlocked projection (bd's
+// denormalized ready-work verdict, which folds in open blocking dependencies
+// and gates — the same source #4726's hook-side fix trusts), and — when the
+// projection is absent — blockedFlag, the caller's own park predicate over
+// the bead's plain blocks deps, index-aligned with the work slice like
+// readyAssignedFlags.
+func assignedWorkBeadBlocked(b beads.Bead, blockedFlag bool) bool {
+	if b.Status != "in_progress" {
+		return false
+	}
+	return beadmeta.AwaitsHumanGate(b.Metadata) ||
+		(b.IsBlocked != nil && *b.IsBlocked) ||
+		(b.IsBlocked == nil && blockedFlag)
 }
 
 // sessionAgentCanStart reports whether agent, the agent

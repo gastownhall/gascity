@@ -269,6 +269,7 @@ func (p *decidePass) computePoolDesired() {
 	p.poolWork, poolWorkRefs = filterAssignedWorkBeadsForPoolDemandAt(p.cfg, p.in.CityPath, p.in.Demand.RelocatedClaimRefs,
 		rows, p.in.Demand.AssignedWork, p.in.Demand.AssignedStoreRefs, p.in.Now.UTC())
 	poolWorkReady := readyAssignedFlagsForBeads(p.in.Demand.ReadyAssigned, p.poolWork, poolWorkRefs)
+	poolWorkBlocked := blockedAssignedFlagsForBeads(p.in.Demand.BlockedAssigned, p.poolWork, poolWorkRefs)
 	poolCfg := p.cfg
 	if len(p.in.SuspendedRigPaths) > 0 {
 		clone := *p.cfg
@@ -281,7 +282,7 @@ func (p *decidePass) computePoolDesired() {
 		poolCfg = &clone
 	}
 	p.parked = p.parkSeats(standIns)
-	p.poolStates = computePoolDesiredStatesParkedAt(poolCfg, p.poolWork, poolWorkReady, rows, p.merged.ScaleCheckCounts, p.merged.ScaleCheckDemand, p.in.Now, p.parked, nil)
+	p.poolStates = computePoolDesiredStatesParkedAt(poolCfg, p.poolWork, poolWorkReady, poolWorkBlocked, rows, p.merged.ScaleCheckCounts, p.merged.ScaleCheckDemand, p.in.Now, p.parked, nil)
 	p.poolDesired = retainScaleCheckPartialPoolDesired(p.cfg, PoolDesiredCounts(p.poolStates),
 		p.decidableSnapshot(), p.merged.PoolPartialRetention)
 	if p.poolDesired == nil {
@@ -293,11 +294,11 @@ func (p *decidePass) computePoolDesired() {
 
 // parkSeats is the pass's park verdicts (parkSeats) over the rows that hold
 // a slot: occupancy, and the in-flight creates' stand-ins, from the demand's
-// assigned work and its store-scoped readiness. A partial work read parks
-// nothing: it cannot tell blocked from ready.
+// assigned work and its store-scoped readiness and gate verdicts. A partial
+// work read parks nothing: it cannot tell blocked from ready.
 func (p *decidePass) parkSeats(standIns []session.Info) parkedSeats {
 	d := p.in.Demand
-	return parkSeatsForDemand(p.cfg, [][]session.Info{p.occupancy, standIns}, d.AssignedWork, d.AssignedStoreRefs, d.ReadyAssigned,
+	return parkSeatsForDemand(p.cfg, [][]session.Info{p.occupancy, standIns}, d.AssignedWork, d.AssignedStoreRefs, d.ReadyAssigned, d.BlockedAssigned,
 		d.StorePartial || len(p.snap.Partial.Global) > 0, p.in.Now)
 }
 

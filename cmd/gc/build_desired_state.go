@@ -844,11 +844,12 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		bp.providerHealthSnapshot = loadProviderHealthSnapshot(cityPath)
 		// A seat parked on pre-assigned blocked work stays desired but takes
 		// no cap headroom (ga-ylpbsy.16). A partial work read parks nothing.
-		parked := parkSeatsForDemand(cfg, [][]session.Info{sessionBeads.OpenInfos()}, assignedWorkBeads, assignedWorkStoreRefs, readyAssigned, storePartial, poolDecisionTime.UTC())
+		parked := parkSeatsForDemand(cfg, [][]session.Info{sessionBeads.OpenInfos()}, assignedWorkBeads, assignedWorkStoreRefs, readyAssigned, blockedAssigned, storePartial, poolDecisionTime.UTC())
 		poolDesiredStates := computePoolDesiredStatesParkedAt(
 			cfg,
 			poolWorkBeads,
 			readyAssignedFlagsForBeads(readyAssigned, poolWorkBeads, poolWorkRefs),
+			blockedAssignedFlagsForBeads(blockedAssigned, poolWorkBeads, poolWorkRefs),
 			sessionBeads.OpenInfos(),
 			scaleCheckCounts,
 			scaleCheckDemandByTemplate,

@@ -48,9 +48,10 @@ func parkedRow(id string, mutate ...func(*session.Info)) session.Info {
 	return info
 }
 
-// parkRows is parkSeats over one set of rows.
+// parkRows is parkSeats over one set of rows, with no gate verdicts: an
+// in_progress bead reads not blocked, as a pass without blocked flags does.
 func parkRows(cfg *config.City, rows []session.Info, work []beads.Bead, ready []bool, now time.Time) parkedSeats {
-	return parkSeats(cfg, [][]session.Info{rows}, work, ready, now)
+	return parkSeats(cfg, [][]session.Info{rows}, work, ready, nil, now)
 }
 
 // pin is an open bead pre-assigned to the seat id.
@@ -60,12 +61,27 @@ func pin(id, assignee string) beads.Bead {
 
 func TestParkSeatsClassifiesOneSeat(t *testing.T) {
 	inProgress := func(b beads.Bead) beads.Bead { b.Status = "in_progress"; return b }
+	// startedCell names one bead the seat recorded starting.
+	startedCell := func(bead string) func(*session.Info) {
+		return func(i *session.Info) {
+			i.WorkStartedRaw = `{"v":1,"claims":[{"store":"","bead":"` + bead + `","gen":2,"at":"2026-10-18T11:00:00Z","via":"claim"}]}`
+		}
+	}
+	// humanGate marks a bead as itself awaiting a person.
+	humanGate := func(b beads.Bead) beads.Bead {
+		if b.Metadata == nil {
+			b.Metadata = map[string]string{}
+		}
+		b.Metadata["await_type"] = "human"
+		return b
+	}
 	for _, tc := range []struct {
 		name         string
 		cfg          *config.City
 		row          session.Info
 		work         []beads.Bead
 		ready        []bool
+		blocked      []bool
 		wantEligible bool
 		wantParked   bool
 	}{
@@ -75,6 +91,22 @@ func TestParkSeatsClassifiesOneSeat(t *testing.T) {
 		{name: "a ready pin wakes the seat, it does not park", row: parkedRow("s1"), work: []beads.Bead{pin("w1", "s1")}, ready: []bool{true}, wantEligible: true},
 		{name: "a missing readiness flag reads not ready, as the awake set reads it", row: parkedRow("s1"), work: []beads.Bead{pin("w1", "s1")}, ready: []bool{}, wantEligible: true, wantParked: true},
 		{name: "an in-progress claim is a real stranding", row: parkedRow("s1"), work: []beads.Bead{inProgress(pin("w1", "s1"))}, ready: []bool{false}, wantEligible: true},
+		{name: "a claim the seat recorded starting, held by its gate, parks (ga-k9lrit)", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{inProgress(pin("w1", "s1"))}, ready: []bool{false}, blocked: []bool{true}, wantEligible: true, wantParked: true},
+		{name: "a recorded claim with no gate on it is work in flight, never park shape", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{inProgress(pin("w1", "s1"))}, ready: []bool{false}, blocked: []bool{false}, wantEligible: true},
+		{name: "a recorded claim with no gate verdict reads ungated", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{inProgress(pin("w1", "s1"))}, ready: []bool{false}, wantEligible: true},
+		{name: "a recorded claim the human-await marker gates parks without flags", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{inProgress(humanGate(pin("w1", "s1")))}, ready: []bool{false}, wantEligible: true, wantParked: true},
+		{name: "a recorded claim the IsBlocked projection gates parks without flags", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{func() beads.Bead {
+			b := inProgress(pin("w1", "s1"))
+			blocked := true
+			b.IsBlocked = &blocked
+			return b
+		}()}, ready: []bool{false}, wantEligible: true, wantParked: true},
+		{name: "a recorded claim on a dispatch hold goes back as it always has", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{func() beads.Bead {
+			b := inProgress(pin("w1", "s1"))
+			b.Labels = []string{"hold:external"}
+			return b
+		}()}, ready: []bool{false}, blocked: []bool{true}, wantEligible: true},
+		{name: "a ready pin beside a recorded gated claim wakes the seat", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{pin("w0", "s1"), inProgress(pin("w1", "s1"))}, ready: []bool{true, false}, blocked: []bool{false, true}, wantEligible: true},
 		{name: "a blocked pin beside an in-progress claim is a real stranding", row: parkedRow("s1"), work: []beads.Bead{pin("w1", "s1"), inProgress(pin("w2", "s1"))}, ready: []bool{false, false}, wantEligible: true},
 		{name: "a blocked pin beside a ready one wakes", row: parkedRow("s1"), work: []beads.Bead{pin("w1", "s1"), pin("w2", "s1")}, ready: []bool{false, true}, wantEligible: true},
 		{name: "an open bead the seat claimed is started", row: parkedRow("s1", func(i *session.Info) { i.CurrentClaimBeadID = "w1" }), work: []beads.Bead{pin("w1", "s1")}, ready: []bool{false}, wantEligible: true},
@@ -118,7 +150,7 @@ func TestParkSeatsClassifiesOneSeat(t *testing.T) {
 			if cfg == nil {
 				cfg = parkCity()
 			}
-			got := parkRows(cfg, []session.Info{tc.row}, tc.work, tc.ready, parkNow)[tc.row.ID]
+			got := parkSeats(cfg, [][]session.Info{{tc.row}}, tc.work, tc.ready, tc.blocked, parkNow)[tc.row.ID]
 			if got.Eligible != tc.wantEligible || got.Parked != tc.wantParked {
 				t.Fatalf("verdict %+v, want eligible=%v parked=%v", got, tc.wantEligible, tc.wantParked)
 			}
@@ -246,7 +278,7 @@ func TestParkSeatsSlotHeadroom(t *testing.T) {
 		standIn := parkedRow("in-flight", func(i *session.Info) {
 			i.MetadataState, i.State, i.SleepReason, i.SleptAt, i.PendingCreateClaim = "start-pending", session.StateStartPending, "", "", true
 		})
-		got := parkedSet(parkSeats(bounded(4), [][]session.Info{rows(), {standIn}}, work, ready, parkNow))
+		got := parkedSet(parkSeats(bounded(4), [][]session.Info{rows(), {standIn}}, work, ready, nil, parkNow))
 		if len(got) != 2 || got["old"] {
 			t.Fatalf("parked %v, want mid and new: the stand-in fills the fourth slot", got)
 		}

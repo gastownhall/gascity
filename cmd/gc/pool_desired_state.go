@@ -332,7 +332,7 @@ func computePoolDesiredStatesAt(
 	decisionTime time.Time,
 	trace *sessionReconcilerTraceCycle,
 ) []PoolDesiredState {
-	return computePoolDesiredStatesParkedAt(cfg, assignedWorkBeads, nil, sessionInfos, scaleCheckCounts, scaleCheckDemand, decisionTime, nil, trace)
+	return computePoolDesiredStatesParkedAt(cfg, assignedWorkBeads, nil, nil, sessionInfos, scaleCheckCounts, scaleCheckDemand, decisionTime, nil, trace)
 }
 
 // computePoolDesiredStatesParkedAt is computePoolDesiredStatesAt with the
@@ -346,10 +346,17 @@ func computePoolDesiredStatesAt(
 // already supplied actionable work. A non-nil slice is authoritative: an open
 // bead whose flag is false or missing is not proven ready, so it cannot plan a
 // clean session for a wake_mode="fresh" agent's asleep assignee.
+//
+// blocked is the store-scoped gate verdict of assignedWorkBeads, index-aligned
+// (blockedAssignedFlagsForBeads), read only for in_progress beads: a claim
+// held by an unsatisfied gate does not make its seat unparkable (ga-k9lrit) —
+// it parks like an open pin, and its wake resumes the seat once the person
+// resolves the gate.
 func computePoolDesiredStatesParkedAt(
 	cfg *config.City,
 	assignedWorkBeads []beads.Bead,
 	ready []bool,
+	blocked []bool,
 	sessionInfos []sessionpkg.Info,
 	scaleCheckCounts map[string]int,
 	scaleCheckDemand map[string]scaleCheckDemand,
@@ -403,8 +410,9 @@ func computePoolDesiredStatesParkedAt(
 	// routing does not depend on the agent, so it is resolved once and the
 	// beads bucketed by the template they route to, in order (A3).
 	routedWork := make(map[string][]int)
-	// unparkable are the seats holding work that is not an open pin: never
-	// parked, whatever the verdict says.
+	// unparkable are the seats holding work that is neither an open pin nor a
+	// claim held by an unsatisfied gate: never parked, whatever the verdict
+	// says.
 	unparkable := make(map[string]bool)
 	for i, wb := range assignedWorkBeads {
 		routedTo := routedToOrLegacyWorkflowTarget(wb)
@@ -430,7 +438,7 @@ func computePoolDesiredStatesParkedAt(
 			}
 		}
 		routedWork[routedTo] = append(routedWork[routedTo], i)
-		if wb.Status != "open" && sessionBeadID != "" {
+		if wb.Status != "open" && sessionBeadID != "" && !assignedWorkBeadBlocked(wb, i < len(blocked) && blocked[i]) {
 			unparkable[sessionBeadID] = true
 		}
 	}
