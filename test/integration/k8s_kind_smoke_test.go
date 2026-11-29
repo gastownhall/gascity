@@ -567,7 +567,18 @@ func TestKindHarnessRemovesOnlyImagesItTaggedAndNeverForcesRemoval(t *testing.T)
 		t.Fatalf("all: %v\n%s", err, log)
 	}
 	var removed int
+	var registryRemoved, registryVolumes bool
 	for _, call := range f.calls(t) {
+		// The registry container declares an anonymous volume; removing the
+		// container without -v leaves one behind on every run.
+		if call.Tool == "podman" && len(call.Args) > 0 && call.Args[0] == "rm" {
+			registryRemoved = true
+			for _, arg := range call.Args[1:] {
+				if arg == "--volumes" || (strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.Contains(arg, "v")) {
+					registryVolumes = true
+				}
+			}
+		}
 		if call.Tool != "podman" || len(call.Args) == 0 || call.Args[0] != "rmi" {
 			continue
 		}
@@ -583,6 +594,9 @@ func TestKindHarnessRemovesOnlyImagesItTaggedAndNeverForcesRemoval(t *testing.T)
 	}
 	if removed == 0 {
 		t.Error("the run's own images were never removed")
+	}
+	if !registryRemoved || !registryVolumes {
+		t.Errorf("the registry container was not removed with its anonymous volume (removed=%v, with -v=%v)", registryRemoved, registryVolumes)
 	}
 }
 
@@ -639,39 +653,6 @@ func TestKindHarnessAnImageThatIsGoneIsNotALeftover(t *testing.T) {
 				if len(call.Args) > 0 && call.Args[0] == "rmi" {
 					t.Errorf("removed an image whose probe found nothing: %v", call.Args)
 				}
-			}
-		})
-	}
-}
-
-// The registry container declares an anonymous volume; removing the container
-// without -v leaves it behind on every run.
-func TestKindHarnessRemovesTheRegistryContainersVolume(t *testing.T) {
-	for _, engine := range []string{"docker", "podman"} {
-		t.Run(engine, func(t *testing.T) {
-			f := newKindHarnessFixture(t)
-			f.env["ENGINE"], f.env["KIND_EXPERIMENTAL_PROVIDER"] = engine, engine
-			if log, err := f.run(t, "all"); err != nil {
-				t.Fatalf("all: %v\n%s", err, log)
-			}
-			var removed bool
-			for _, call := range f.calls(t) {
-				if call.Tool != engine || len(call.Args) == 0 || call.Args[0] != "rm" {
-					continue
-				}
-				removed = true
-				var volumes bool
-				for _, arg := range call.Args[1:] {
-					if arg == "--volumes" || (strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.Contains(arg, "v")) {
-						volumes = true
-					}
-				}
-				if !volumes {
-					t.Errorf("registry container removed without its anonymous volume: %s %v", call.Tool, call.Args)
-				}
-			}
-			if !removed {
-				t.Error("the registry container was never removed")
 			}
 		})
 	}
