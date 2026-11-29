@@ -21,6 +21,7 @@ go_library(
         "//internal/config",
         "//internal/convoy",
         "//internal/coordclass",
+        "//internal/dispatch",
         "//internal/events",
         "//internal/executionevent",
         "//internal/formula",

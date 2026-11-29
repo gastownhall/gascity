@@ -265,3 +265,69 @@ func TestOnFormulaGraphV2UnblockedInputStartsReady(t *testing.T) {
 		}
 	}
 }
+
+// splitGraphDeps is a split city: the input and its blockers live in the work
+// store, the workflow in the graph binding.
+func splitGraphDeps(t *testing.T) (SlingDeps, beads.Store, beads.Store) {
+	t.Helper()
+	deps, work, graph := splitSlingDeps(t, graphV2SlingTestConfig(t, writeInitiatorGraphV2Formula(t)))
+	deps.CityPath = t.TempDir()
+	return deps, work, graph
+}
+
+// TestSplitOnFormulaGraphV2MirrorsInputBlockerAsCrossStoreGate covers AC-5: a
+// work-store blocker is mirrored by exactly one open cross-store gate in the
+// binding, owned and rooted by the new workflow root; every non-root step has
+// a blocks edge to the gate, and no dependency row anywhere in the binding
+// names the work bead, which the binding cannot resolve.
+func TestSplitOnFormulaGraphV2MirrorsInputBlockerAsCrossStoreGate(t *testing.T) {
+	deps, work, graph := splitGraphDeps(t)
+	blocker := createBead(t, work, "upstream work", "task")
+	input := createBead(t, work, "input", "task")
+	addDep(t, work, input.ID, blocker.ID, "blocks")
+
+	res := slingOnGraphWork(t, deps, input.ID)
+
+	allOpen, err := graph.List(beads.ListQuery{Label: dispatch.CrossStoreGateLabel, Status: "open", TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("listing open cross-store gates: %v", err)
+	}
+	if len(allOpen) != 1 {
+		t.Fatalf("binding holds %d open cross-store gate(s), want exactly one for %s", len(allOpen), blocker.ID)
+	}
+	gate := allOpen[0]
+	if got := gate.Metadata[beadmeta.CrossStoreBlockerMetadataKey]; got != blocker.ID {
+		t.Errorf("gate %s names blocker %q, want %s", gate.ID, got, blocker.ID)
+	}
+	if got := gate.Metadata[beadmeta.CrossStoreGateOwnerMetadataKey]; got != res.WorkflowID {
+		t.Errorf("gate %s owner = %q, want workflow root %s", gate.ID, got, res.WorkflowID)
+	}
+	if got := gate.Metadata[beadmeta.RootBeadIDMetadataKey]; got != res.WorkflowID {
+		t.Errorf("gate %s %s = %q, want workflow root %s", gate.ID, beadmeta.RootBeadIDMetadataKey, got, res.WorkflowID)
+	}
+	for _, step := range workflowSteps(t, graph, res.WorkflowID) {
+		edges, err := graph.DepList(step.ID, "down")
+		if err != nil {
+			t.Fatalf("DepList(%s): %v", step.ID, err)
+		}
+		if !slices.ContainsFunc(edges, func(e beads.Dep) bool { return e.DependsOnID == gate.ID && e.Type == "blocks" }) {
+			t.Errorf("step %s (%q) has no blocks edge to cross-store gate %s; edges %+v", step.ID, step.Title, gate.ID, edges)
+		}
+	}
+	all, err := graph.List(beads.ListQuery{AllowScan: true, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("listing the binding: %v", err)
+	}
+	for _, b := range all {
+		edges, err := graph.DepList(b.ID, "down")
+		if err != nil {
+			t.Fatalf("DepList(%s): %v", b.ID, err)
+		}
+		for _, e := range edges {
+			if e.DependsOnID == blocker.ID || e.IssueID == blocker.ID {
+				t.Errorf("binding dep row %s(%s) -> %s names work-store blocker %s", e.IssueID, e.Type, e.DependsOnID, blocker.ID)
+			}
+		}
+	}
+	assertNoWorkflowBeadReady(t, graph, res.WorkflowID, "work-store blocker "+blocker.ID+" is open")
+}
