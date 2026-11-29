@@ -1,0 +1,23 @@
+[
+  {
+    "id": "sr-z",
+    "title": "last ID first",
+    "status": "in_progress",
+    "issue_type": "task",
+    "created_at": "2026-01-02T00:00:00Z",
+    "metadata": {
+      "flag": "true",
+      "gc.exclude_claimants": "agent-a"
+    }
+  },
+  {
+    "id": "sr-a",
+    "title": "first ID last",
+    "status": "open",
+    "issue_type": "task",
+    "created_at": "2026-01-01T00:00:00Z",
+    "metadata": {
+      "retries": "3"
+    }
+  }
+]
