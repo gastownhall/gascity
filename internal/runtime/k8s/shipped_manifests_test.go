@@ -242,6 +242,17 @@ func TestShippedDoltInitAuthenticatesAndPropagatesFailure(t *testing.T) {
 const shippedDoltClientDouble = `#!/bin/sh
 if [ "$1" = sql-server ]; then
   printf 'server\n' >> "$MANIFEST_TEST_LOG"
+  # Real dolthub/dolt 2.6.0 reads DOLT_CLI_PASSWORD (even when empty) as a
+  # client credential and refuses to start the server without a --user, so no
+  # server ever listens. Clients then see connection-refused.
+  if [ -n "${DOLT_CLI_PASSWORD+x}" ]; then
+    printf 'server-rejected\n' >> "$MANIFEST_TEST_LOG"
+    printf 'Failed to parse credentials: When a password is provided, a user must also be provided. Use the --user flag to provide a username\n' >&2
+    : > "$MANIFEST_TEST_LOG.rejected"
+    : > "$MANIFEST_TEST_LOG.started"
+    exit 1
+  fi
+  : > "$MANIFEST_TEST_LOG.started"
   exit 0
 fi
 host= port= user=root query=
@@ -272,6 +283,14 @@ case "$query" in
   *CREATE*USER*|*GRANT*) phase=grant ;;
   *) printf 'unexpected-query\n' >> "$MANIFEST_TEST_LOG"; exit 3 ;;
 esac
+# The server double runs in the background: wait (bounded, builtins only) until
+# it has decided whether it starts, then refuse every client of a rejected one.
+n=0
+while [ ! -e "$MANIFEST_TEST_LOG.started" ] && [ "$n" -lt 200000 ]; do n=$((n + 1)); done
+if [ -e "$MANIFEST_TEST_LOG.rejected" ] || [ ! -e "$MANIFEST_TEST_LOG.started" ]; then
+  printf '%s-refused\n' "$phase" >> "$MANIFEST_TEST_LOG"
+  exit 1
+fi
 if [ -z "$authenticated" ]; then
   printf '%s-interactive\n' "$phase" >> "$MANIFEST_TEST_LOG"
   printf 'Enter password: ' >&2
