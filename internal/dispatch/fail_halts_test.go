@@ -623,3 +623,28 @@ func TestRetryHaltedAttemptHardFailsSoftFailLoop(t *testing.T) {
 		t.Fatalf("logical = status %q outcome %q disposition %q, want closed/fail/hard_fail", got.Status, got.Metadata["gc.outcome"], got.Metadata["gc.final_disposition"])
 	}
 }
+
+// TestScopeAbortsOverHaltedMember: under fail_halts a scoped member halted
+// behind a failed predecessor carries the fail/hard verdict, so its
+// scope-check aborts the scope: the body closes fail and the members still
+// open are skipped.
+func TestScopeAbortsOverHaltedMember(t *testing.T) {
+	store := beads.NewMemStore()
+	halt := HaltCloseMetadata(beads.Bead{ID: "gc-upstream"})
+	delete(halt, "close_reason")
+	control, futureMember, _, body := scopeCheckAbortScopeFixture(t, store, halt)
+
+	result, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, control.ID), ProcessOptions{Work: beadstest.Work(store), FailHalts: true})
+	if err != nil {
+		t.Fatalf("ProcessControl(scope-check): %v", err)
+	}
+	if !result.Processed || result.Action != "scope-fail" {
+		t.Fatalf("result = %+v, want processed scope-fail", result)
+	}
+	if got := mustGet(t, store, body.ID); got.Status != "closed" || got.Metadata["gc.outcome"] != "fail" {
+		t.Fatalf("body = status %q outcome %q, want closed/fail", got.Status, got.Metadata["gc.outcome"])
+	}
+	if got := mustGet(t, store, futureMember.ID); got.Status != "closed" || got.Metadata["gc.outcome"] != "skipped" {
+		t.Fatalf("open member = status %q outcome %q, want closed/skipped", got.Status, got.Metadata["gc.outcome"])
+	}
+}

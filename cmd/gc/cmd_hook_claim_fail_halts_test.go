@@ -261,3 +261,24 @@ func TestHookClaimServesTeardownBehindFailedPredecessor(t *testing.T) {
 		})
 	}
 }
+
+// TestHookClaimHaltsStepAfterAbortedScope: a scope aborted over a halted
+// member closes its body fail, and a step that needs the body is halted
+// naming it.
+func TestHookClaimHaltsStepAfterAbortedScope(t *testing.T) {
+	f := newHookWorkflowStopFixture(t)
+	f.failHalts = true
+	root := f.root("do-work", "")
+	body := f.step("body", root.ID, map[string]string{"gc.kind": "scope", "gc.scope_role": "body", "gc.step_ref": "demo.body"})
+	after := f.step("after", root.ID, nil)
+	f.needs(after.ID, body.ID)
+	f.closeAs(body.ID, "fail", map[string]string{"gc.failure_class": "hard", "gc.failure_reason": "predecessor_failed"})
+	f.served = []string{after.ID}
+
+	got, stderr := f.run()
+
+	if got != "" {
+		t.Fatalf("handed out %q, want nothing: the scope it needs aborted; stderr=%s", got, stderr)
+	}
+	f.wantHalted(after.ID, body.ID)
+}
