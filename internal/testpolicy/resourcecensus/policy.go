@@ -340,6 +340,17 @@ var bootstrapPolicy = Ledger{
 		{
 			PackageDir:      "internal/runtime/k8s",
 			PackageName:     "k8s",
+			Owner:           "TestCredCopyAndClaudeConfigDirShareOneValue",
+			Resources:       []Resource{ResourceSubprocess},
+			OwnerBead:       "ga-dwj6o3el",
+			Invariant:       "credential copy and the adapter config pin share one destination through the emitted shell",
+			ResourceOwner:   "one lexical CommandContext executes the generated entrypoint with private fake tools and owned path remapping; cp only records its destination and base64/su stop before launcher writes, with no live Secret or inherited environment",
+			MigrationTarget: "retain the real shell expansion boundary across default, dynamic, explicit and numeric-user HOME shapes",
+			Expires:         "2026-12-31",
+		},
+		{
+			PackageDir:      "internal/runtime/k8s",
+			PackageName:     "k8s",
 			Owner:           "TestDynamicUserWrapperPreservesCommand",
 			Resources:       []Resource{ResourceSubprocess},
 			OwnerBead:       "ga-cp3hwi",
