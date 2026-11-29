@@ -1,6 +1,7 @@
 package sling
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/dispatch"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -330,4 +332,77 @@ func TestSplitOnFormulaGraphV2MirrorsInputBlockerAsCrossStoreGate(t *testing.T) 
 		}
 	}
 	assertNoWorkflowBeadReady(t, graph, res.WorkflowID, "work-store blocker "+blocker.ID+" is open")
+}
+
+func crossStoreGatesFor(t *testing.T, graph beads.Store, blockerID string) []beads.Bead {
+	t.Helper()
+	gates, err := graph.List(beads.ListQuery{
+		Label:         dispatch.CrossStoreGateLabel,
+		Metadata:      map[string]string{beadmeta.CrossStoreBlockerMetadataKey: blockerID},
+		IncludeClosed: true,
+		TierMode:      beads.TierBoth,
+	})
+	if err != nil {
+		t.Fatalf("listing cross-store gates for %s: %v", blockerID, err)
+	}
+	return gates
+}
+
+// workStoreResolver reads every blocker id from the work store, the leg a
+// controller's release pass over this two-store city would read.
+func workStoreResolver(work beads.Store) dispatch.CrossStoreBlockerResolver {
+	return func(ids []string) (dispatch.CrossStoreBlockerResolution, error) {
+		resolution := dispatch.CrossStoreBlockerResolution{Copies: make(map[string][]beads.Bead)}
+		for _, id := range ids {
+			b, err := work.Get(id)
+			if errors.Is(err, beads.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return dispatch.CrossStoreBlockerResolution{}, err
+			}
+			resolution.Copies[id] = append(resolution.Copies[id], b)
+		}
+		return resolution, nil
+	}
+}
+
+// TestSplitOnFormulaGraphV2GateReleasesWhenBlockerCloses covers AC-6: a
+// release pass while the work-store blocker is open releases nothing; once
+// the blocker closes, the controller's release pass closes the mirrored gate
+// in state released and the entry step enters the binding's Ready.
+func TestSplitOnFormulaGraphV2GateReleasesWhenBlockerCloses(t *testing.T) {
+	deps, work, graph := splitGraphDeps(t)
+	blocker := createBead(t, work, "upstream work", "task")
+	input := createBead(t, work, "input", "task")
+	addDep(t, work, input.ID, blocker.ID, "blocks")
+	res := slingOnGraphWork(t, deps, input.ID)
+	assertNoWorkflowBeadReady(t, graph, res.WorkflowID, "work-store blocker "+blocker.ID+" is open")
+
+	report, err := dispatch.ReleaseCrossStoreGates(beadstest.Graph(graph), workStoreResolver(work))
+	if err != nil {
+		t.Fatalf("release pass with the blocker open: %v", err)
+	}
+	if len(report.Released) != 0 {
+		t.Fatalf("release pass released %v while blocker %s is open", report.Released, blocker.ID)
+	}
+	assertNoWorkflowBeadReady(t, graph, res.WorkflowID, "work-store blocker "+blocker.ID+" is still open after a release pass")
+
+	closeBead(t, work, blocker.ID)
+	report, err = dispatch.ReleaseCrossStoreGates(beadstest.Graph(graph), workStoreResolver(work))
+	if err != nil {
+		t.Fatalf("release pass after the blocker closed: %v", err)
+	}
+	if len(report.Released) != 1 {
+		t.Fatalf("release pass released %v, want the one mirrored gate", report.Released)
+	}
+
+	gates := crossStoreGatesFor(t, graph, blocker.ID)
+	if len(gates) != 1 {
+		t.Fatalf("binding holds %d cross-store gate(s) for %s, want 1", len(gates), blocker.ID)
+	}
+	if gates[0].Status != "closed" || gates[0].Metadata[beadmeta.CrossStoreGateStateMetadataKey] != dispatch.CrossStoreGateStateReleased {
+		t.Errorf("gate %s status=%q state=%q after its blocker closed, want closed/%s", gates[0].ID, gates[0].Status, gates[0].Metadata[beadmeta.CrossStoreGateStateMetadataKey], dispatch.CrossStoreGateStateReleased)
+	}
+	readyEntryStep(t, graph, res.WorkflowID, "Do work")
 }
