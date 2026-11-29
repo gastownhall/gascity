@@ -1103,6 +1103,7 @@ func initBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime
 	prefixB64 := base64.StdEncoding.EncodeToString([]byte(prefix))
 	storeRootB64 := base64.StdEncoding.EncodeToString([]byte(storeRoot))
 
+	userGuard, userArgs := podInitServerUser(cfg)
 	patchCmd := fmt.Sprintf(
 		`WD=$(echo '%s' | base64 -d) && cd "$WD" && PATCH=$(echo '%s' | base64 -d) && `+
 			`if [ -f .beads/metadata.json ]; then `+
@@ -1116,14 +1117,37 @@ func initBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime
 			`json.dump(m,open('.beads/metadata.json','w'),indent=2)"; `+
 			`else PREFIX=$(echo '%s' | base64 -d) && `+
 			`DOLT_HOST=$(echo '%s' | base64 -d) && `+
-			`DOLT_PORT=$(echo '%s' | base64 -d) && `+
-			`yes | BEADS_DIR="$WD/.beads" bd init --server --server-host "$DOLT_HOST" --server-port "$DOLT_PORT" -p "$PREFIX" --skip-hooks --skip-agents; fi`,
+			`DOLT_PORT=$(echo '%s' | base64 -d) && %s`+
+			`yes | BEADS_DIR="$WD/.beads" bd init --server --server-host "$DOLT_HOST" --server-port "$DOLT_PORT" -p "$PREFIX" --skip-hooks --skip-agents%s; fi`,
 		storeRootB64, patchB64, prefixB64,
 		base64.StdEncoding.EncodeToString([]byte(doltHost)),
 		base64.StdEncoding.EncodeToString([]byte(doltPort)),
+		userGuard, userArgs,
 	)
 	_, err = ops.execInPod(ctx, podName, "agent", []string{"sh", "-c", patchCmd}, nil)
 	return err
+}
+
+// podInitServerUser returns the shell fragments that let `bd init` in the pod
+// authenticate as the pod's non-root Dolt account: a guard that runs before it
+// and the argument it appends. Both are empty unless the controller's own
+// GC_DOLT_USER, trimmed, is neither blank nor exactly root, which leaves the
+// command byte for byte what it was.
+//
+// The pod shell decides again from its own environment, so the controller's
+// and the pod's environments may differ. It sets --server-user to the pod's
+// GC_DOLT_USER only while BEADS_DOLT_CREDENTIAL_COMMAND is unset or empty (bd's
+// own untrimmed test: a gateway credential command stays in charge) and that
+// user, trimmed, is neither blank nor exactly root. The text names variables
+// only; no user, password or command value is ever written into it.
+func podInitServerUser(cfg runtime.Config) (guard, args string) {
+	if user := strings.TrimSpace(cfg.Env["GC_DOLT_USER"]); user == "" || user == "root" {
+		return "", ""
+	}
+	return `set -- && if [ -z "${BEADS_DOLT_CREDENTIAL_COMMAND-}" ]; then ` +
+			`u=${GC_DOLT_USER-}; u=${u#"${u%%[![:space:]]*}"}; u=${u%"${u##*[![:space:]]}"}; ` +
+			`if [ -n "$u" ] && [ "$u" != root ]; then set -- --server-user "$GC_DOLT_USER"; fi; fi && `,
+		` "$@"`
 }
 
 // verifyBeadsInPod confirms that canonical tracked .beads files are already
