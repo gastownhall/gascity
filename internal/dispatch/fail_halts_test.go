@@ -65,7 +65,8 @@ func failHaltsFixture(t *testing.T, preds []failHaltsPred) (*beads.MemStore, bea
 
 // TestFailedPredecessor pins which direct needs predecessors halt a step under
 // [workflows] fail_halts: a closed same-workflow predecessor with a failed
-// outcome, of any failure class, and nothing else.
+// outcome, of any failure class, other than the attempt, iteration and check
+// closes a convergence control grades, and nothing else.
 func TestFailedPredecessor(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -84,6 +85,14 @@ func TestFailedPredecessor(t *testing.T) {
 		{name: "fail in another workflow", preds: []failHaltsPred{{root: "other", status: "closed", meta: map[string]string{"gc.outcome": "fail"}}}, want: -1},
 		{name: "root itself", preds: []failHaltsPred{{root: "self"}}, want: -1},
 		{name: "not found", preds: []failHaltsPred{{root: "missing"}}, want: -1},
+		// A logical retry or ralph control grades these closes; a failed
+		// earlier attempt or iteration never halts what follows the loop.
+		{name: "retry attempt", preds: []failHaltsPred{closedPred(map[string]string{"gc.outcome": "fail", "gc.failure_class": "transient", "gc.logical_bead_id": "gc-logical", "gc.attempt": "1"})}, want: -1},
+		{name: "retry-run attempt", preds: []failHaltsPred{closedPred(map[string]string{"gc.outcome": "fail", "gc.kind": "retry-run", "gc.logical_bead_id": "gc-logical"})}, want: -1},
+		{name: "retry-eval", preds: []failHaltsPred{closedPred(map[string]string{"gc.outcome": "fail", "gc.kind": "retry-eval"})}, want: -1},
+		{name: "check", preds: []failHaltsPred{closedPred(map[string]string{"gc.outcome": "fail", "gc.kind": "check"})}, want: -1},
+		{name: "ralph body member", preds: []failHaltsPred{closedPred(map[string]string{"gc.outcome": "fail", "gc.ralph_step_id": "review-loop", "gc.attempt": "1"})}, want: -1},
+		{name: "logical retry control", preds: []failHaltsPred{closedPred(map[string]string{"gc.outcome": "fail", "gc.kind": "retry", "gc.final_disposition": "hard_fail"})}, want: 0},
 		{
 			name: "first failed in dependency order",
 			preds: []failHaltsPred{
@@ -523,4 +532,94 @@ func TestFinalizeFailHaltsStampNamesOriginNotHaltedSink(t *testing.T) {
 		t.Fatalf("root gc.outcome = %q, want fail", root.Metadata["gc.outcome"])
 	}
 	wantFailureStamp(t, "work item", source, "rate_limited", "transient", build.ID)
+}
+
+// TestFinalizeFailHaltsIgnoresSupersededAttemptsAndIterations: a retry-managed
+// step whose attempt 1 failed transiently (and whose eval 1 finalizeRetryEval
+// closed fail) before attempt 2 passed, and a ralph loop whose iteration 1
+// failed before iteration 2 passed, both settled pass. Under fail_halts the
+// step needing both is served, and the root closes pass.
+func TestFinalizeFailHaltsIgnoresSupersededAttemptsAndIterations(t *testing.T) {
+	store := beads.NewMemStore()
+	root := mustCreateWorkflowBead(t, store, beads.Bead{Title: "workflow", Type: "task", Metadata: map[string]string{
+		"gc.kind": "workflow", "gc.formula_contract": "graph.v2",
+	}})
+	member := func(title string, closed bool, meta map[string]string) beads.Bead {
+		m := map[string]string{"gc.root_bead_id": root.ID}
+		for k, v := range meta {
+			m[k] = v
+		}
+		b := beads.Bead{Title: title, Type: "task", Metadata: m}
+		if closed {
+			b.Status = "closed"
+		}
+		return mustCreateWorkflowBead(t, store, b)
+	}
+	logical := member("review", true, map[string]string{"gc.kind": "retry", "gc.step_ref": "demo.review", "gc.outcome": "pass", "gc.final_disposition": "pass"})
+	member("review attempt 1", true, map[string]string{"gc.step_ref": "demo.review.attempt.1", "gc.logical_bead_id": logical.ID, "gc.attempt": "1", "gc.outcome": "fail", "gc.failure_class": "transient", "gc.failure_reason": "rate_limited"})
+	member("review eval 1", true, map[string]string{"gc.kind": "retry-eval", "gc.step_ref": "demo.review.eval.1", "gc.logical_bead_id": logical.ID, "gc.attempt": "1", "gc.outcome": "fail"})
+	member("review attempt 2", true, map[string]string{"gc.step_ref": "demo.review.attempt.2", "gc.logical_bead_id": logical.ID, "gc.attempt": "2", "gc.outcome": "pass"})
+	loop := member("loop", true, map[string]string{"gc.kind": "ralph", "gc.step_ref": "demo.loop", "gc.step_id": "loop", "gc.outcome": "pass"})
+	member("loop iteration 1 work", true, map[string]string{"gc.step_ref": "demo.loop.iteration.1.work", "gc.ralph_step_id": "loop", "gc.attempt": "1", "gc.outcome": "fail", "gc.failure_class": "hard"})
+	member("loop check 1", true, map[string]string{"gc.kind": "check", "gc.step_ref": "demo.loop.check.1", "gc.ralph_step_id": "loop", "gc.attempt": "1", "gc.outcome": "fail"})
+	member("loop iteration 2 work", true, map[string]string{"gc.step_ref": "demo.loop.iteration.2.work", "gc.ralph_step_id": "loop", "gc.attempt": "2", "gc.outcome": "pass"})
+	after := member("ship", false, map[string]string{"gc.step_ref": "demo.ship"})
+	mustDepAdd(t, store, after.ID, logical.ID, "blocks")
+	mustDepAdd(t, store, after.ID, loop.ID, "blocks")
+	finalizer := member("Finalize workflow", false, map[string]string{"gc.kind": "workflow-finalize"})
+	mustDepAdd(t, store, finalizer.ID, after.ID, "blocks")
+	mustDepAdd(t, store, root.ID, finalizer.ID, "blocks")
+
+	if failed, found, err := FailedPredecessor(beadstest.Graph(store), mustGet(t, store, after.ID)); err != nil || found {
+		t.Fatalf("FailedPredecessor(ship) = %q, %v, %v; want none: the retry and the loop both passed", failed.ID, found, err)
+	}
+	if err := updateMetadataAndClose(beadstest.Graph(store), after.ID, map[string]string{"gc.outcome": "pass"}); err != nil {
+		t.Fatalf("close ship: %v", err)
+	}
+	if _, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, finalizer.ID), ProcessOptions{Work: beadstest.Work(store), FailHalts: true}); err != nil {
+		t.Fatalf("ProcessControl(workflow-finalize): %v", err)
+	}
+	if got := mustGet(t, store, root.ID); got.Status != "closed" || got.Metadata["gc.outcome"] != "pass" {
+		t.Fatalf("root = status %q outcome %q, want closed/pass: every superseded failure was graded by a control that passed", got.Status, got.Metadata["gc.outcome"])
+	}
+}
+
+// TestRetryHaltedAttemptHardFailsSoftFailLoop: a halted attempt carries the
+// hard class, so the retry stops instead of burning attempts, and
+// on_exhausted=soft_fail, which only releases transient exhaustion, does not
+// pass the logical step and release its dependents.
+func TestRetryHaltedAttemptHardFailsSoftFailLoop(t *testing.T) {
+	store := beads.NewMemStore()
+	root := mustCreate(t, store, beads.Bead{Title: "workflow", Metadata: map[string]string{"gc.kind": "workflow"}})
+	control := mustCreate(t, store, beads.Bead{Title: "review", Metadata: map[string]string{
+		"gc.kind":             "retry",
+		"gc.root_bead_id":     root.ID,
+		"gc.step_ref":         "mol-test.review",
+		"gc.step_id":          "review",
+		"gc.max_attempts":     "3",
+		"gc.on_exhausted":     "soft_fail",
+		"gc.source_step_spec": `{"id":"review","title":"Review","type":"task","retry":{"max_attempts":3,"on_exhausted":"soft_fail"}}`,
+		"gc.control_epoch":    "1",
+	}})
+	attempt := mustCreate(t, store, beads.Bead{Title: "review attempt 1", Metadata: map[string]string{
+		"gc.root_bead_id": root.ID,
+		"gc.step_ref":     "mol-test.review.attempt.1",
+		"gc.attempt":      "1",
+	}})
+	mustDep(t, store, control.ID, attempt.ID, "blocks")
+	if err := updateMetadataAndClose(beadstest.Graph(store), attempt.ID, HaltCloseMetadata(beads.Bead{ID: "gc-upstream"})); err != nil {
+		t.Fatalf("halt attempt: %v", err)
+	}
+
+	result, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, control.ID), ProcessOptions{Work: beadstest.Work(store), FailHalts: true})
+	if err != nil {
+		t.Fatalf("ProcessControl(retry): %v", err)
+	}
+	if result.Action != "hard-fail" {
+		t.Fatalf("action = %q, want hard-fail", result.Action)
+	}
+	got := mustGet(t, store, control.ID)
+	if got.Status != "closed" || got.Metadata["gc.outcome"] != "fail" || got.Metadata["gc.final_disposition"] != "hard_fail" {
+		t.Fatalf("logical = status %q outcome %q disposition %q, want closed/fail/hard_fail", got.Status, got.Metadata["gc.outcome"], got.Metadata["gc.final_disposition"])
+	}
 }

@@ -47,9 +47,21 @@ func failedBlockingPredecessor(store beads.GraphStore, bead beads.Bead, rootID s
 }
 
 // terminalPredecessorFailure reports whether pred's failure is a verdict that
-// halts the steps that need it under [workflows] fail_halts.
+// halts the steps that need it under [workflows] fail_halts. The closes a
+// logical retry or ralph control grades are bookkeeping, not verdicts: a retry
+// attempt, a check, a retry-eval and a ralph body member (gc.ralph_step_id +
+// gc.attempt). A failed earlier attempt or iteration never halts a later one;
+// the control's own close is the verdict.
 func terminalPredecessorFailure(pred beads.Bead) bool {
-	return beadOutcomeFailed(pred)
+	if !beadOutcomeFailed(pred) || isRetryAttemptSubject(pred) {
+		return false
+	}
+	switch pred.Metadata[beadmeta.KindMetadataKey] {
+	case beadmeta.KindCheck, beadmeta.KindRetryEval:
+		return false
+	}
+	return strings.TrimSpace(pred.Metadata[beadmeta.RalphStepIDMetadataKey]) == "" ||
+		strings.TrimSpace(pred.Metadata[beadmeta.AttemptMetadataKey]) == ""
 }
 
 // FailedPredecessor returns the direct needs predecessor of bead, in bead's
