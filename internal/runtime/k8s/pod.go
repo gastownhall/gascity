@@ -567,8 +567,8 @@ func (p *Provider) entrypointStages(in entrypointInputs) (prefix, suPrologue str
 		return in.credCopy + gate + importPrivate + enterWorkDir + in.preStartCmds, ""
 	}
 	// Run tmux as the dynamic user via su. userSetup already created and chowned
-	// podWorkDir as root; enterWorkDir stays here, idempotent, so the staging
-	// order is the historical one. su - clears the pod environment, so the
+	// podWorkDir as root; enterWorkDir stays here, idempotent, after the gate and
+	// the chown. su - clears the pod environment, so the
 	// login-shell command re-exports the remote-stage identity, reads the private
 	// payload (chowned to the user once the account exists), re-enters the
 	// working directory and runs pre_start there, as that user.

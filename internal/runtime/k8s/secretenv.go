@@ -238,9 +238,8 @@ func (p *Provider) openLaunchGate(ctx context.Context, podName string, cfg runti
 }
 
 // execWithPrivateEnv runs argv in the pod with the forwarded private set in its
-// environment, the way the whole forwarded set used to arrive through the Pod
-// spec. A `kubectl exec` process inherits the Pod-spec environment, so a
-// command that reads a credential gets it from its own stdin: the payload comes
+// environment. A `kubectl exec` process inherits only the Pod-spec environment,
+// so a command that reads a credential gets it from its own stdin: the payload comes
 // first and the command's own stdin follows it, untouched. Nothing is written to
 // disk and nothing goes into argv. With no private set the call is unchanged.
 func execWithPrivateEnv(ctx context.Context, ops k8sOps, podName string, cfgEnv map[string]string, argv []string, stdin io.Reader) error {
