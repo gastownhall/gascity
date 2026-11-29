@@ -43,6 +43,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/agentutil"
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
@@ -141,7 +142,7 @@ func (l *externalReadsLane) runWorkLadder(ctx context.Context, env externalReads
 		if ctx.Err() != nil {
 			return
 		}
-		if !ladderGoverns(p.cfg, row) {
+		if !ladderPaces(p.cfg, p.env.CityName, row) {
 			if ladderSeat(p.cfg, row) {
 				// Excluded only as one_shot: settle what an earlier governed
 				// pass left in its cell, so a pending release cannot keep the
@@ -165,6 +166,36 @@ func (l *externalReadsLane) runWorkLadder(ctx context.Context, env externalReads
 // from under a still-running script, or recycle it.
 func ladderGoverns(cfg *config.City, row beads.Bead) bool {
 	return ladderSeat(cfg, row) && !ladderOneShot(cfg, row)
+}
+
+// ladderPaces is every seat the ladder paces: the pool seats it governs
+// (ladderGoverns) and the configured named seats whose routed work it paces
+// (ladderNamedSeat).
+func ladderPaces(cfg *config.City, cityName string, row beads.Bead) bool {
+	if ladderGoverns(cfg, row) {
+		return true
+	}
+	_, named := ladderNamedSeat(cfg, cityName, row)
+	return named
+}
+
+// ladderNamedSeat is the routing identity of row's seat when the ladder paces
+// it as a configured named session's (gascity#8661): an open named session
+// row, not pool-managed, whose configured spec's identity is its agent's
+// routing identity (agentutil.RoutedToIdentity), so work routed to that
+// identity is the seat's to claim. Such a seat has no pool claim retry; the
+// ladder paces only its ready routed work (routedTargets), and only nudges
+// it.
+func ladderNamedSeat(cfg *config.City, cityName string, row beads.Bead) (string, bool) {
+	if cfg == nil || strings.EqualFold(strings.TrimSpace(row.Status), "closed") || !isSessionBead(row) || !isNamedSessionBead(row) ||
+		strings.TrimSpace(row.Metadata["pool_managed"]) == "true" {
+		return "", false
+	}
+	spec, ok := findNamedSessionSpec(cfg, cityName, namedSessionIdentity(row))
+	if !ok || spec.Identity == "" || spec.Identity != agentutil.RoutedToIdentity(spec.Agent) {
+		return "", false
+	}
+	return spec.Identity, true
 }
 
 // ladderSeat is the seats whose work_ladder cell the ladder owns: open
@@ -278,6 +309,11 @@ func (p *ladderPass) outstanding(s *allocSummary, raw []beads.Bead) map[string][
 	}
 	for _, row := range raw {
 		if !ladderGoverns(p.cfg, row) {
+			if identity, named := ladderNamedSeat(p.cfg, p.env.CityName, row); named {
+				if ts := p.routedTargets(s, identity); len(ts) > 0 {
+					out[row.ID] = ts
+				}
+			}
 			continue
 		}
 		var ts []ladderTarget
@@ -302,6 +338,34 @@ func (p *ladderPass) outstanding(s *allocSummary, raw []beads.Bead) map[string][
 		}
 	}
 	return out
+}
+
+// routedTargets is a named seat's work: each ready routed bead the planner's
+// snapshot lists open and routed to identity exactly, off any dispatch hold,
+// keyed by the store the snapshot found it in. A named seat's trigger stamp,
+// continuations and claims are not its ladder work.
+func (p *ladderPass) routedTargets(s *allocSummary, identity string) []ladderTarget {
+	var ts []ladderTarget
+	for i, b := range s.ReadyRouted {
+		if !isReadyRoutedTo(b, identity) {
+			continue
+		}
+		var ref string
+		if i < len(s.ReadyRoutedRefs) {
+			ref = s.ReadyRoutedRefs[i]
+		}
+		key := workladder.ClaimKey{Store: claimStoreRef(normalizeIdleClaimStoreRef(ref)), Bead: b.ID}
+		ts = append(ts, ladderTarget{work: workladder.Work{Key: key, Kind: workladder.KindRouted}})
+	}
+	return ts
+}
+
+// isReadyRoutedTo reports whether b is work waiting for identity's seat to
+// claim it: open, routed to identity exactly, and off any dispatch hold.
+func isReadyRoutedTo(b beads.Bead, identity string) bool {
+	return strings.EqualFold(strings.TrimSpace(b.Status), "open") &&
+		strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey]) == identity &&
+		!beadmeta.HasDispatchHold(b.Labels)
 }
 
 // claimTarget is claim c of seat (its session ID) as ladder work, waiting on

@@ -33,6 +33,7 @@ const (
 	KindTrigger      Kind = iota + 1 // an open, unclaimed trigger bead routed to the seat
 	KindContinuation                 // one ready graph.v2 successor pinned to the seat
 	KindClaim                        // an in_progress bead the seat holds
+	KindRouted                       // an open, unassigned bead routed to a configured named seat's identity
 )
 
 // Rung is how far an entry has come; it only rises while the entry lives.

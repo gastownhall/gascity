@@ -1,0 +1,179 @@
+package main
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/workladder"
+)
+
+// gascity#8661: an on_demand configured named session is not pool-managed,
+// so no claim retry reached the work routed to it. The ladder paces such a
+// seat's ready routed work (gc.routed_to its identity, open, unassigned):
+// nudged only, never released or recycled.
+
+// namedLadderIdentity is the named seat's identity, its agent's routing
+// identity (agentutil.RoutedToIdentity).
+const namedLadderIdentity = "worker"
+
+// namedLadderCfg is an on_demand configured named session over a non-pool
+// agent.
+func namedLadderCfg() *config.City {
+	return &config.City{
+		Workspace:     config.Workspace{Name: "c"},
+		Agents:        []config.Agent{{Name: "worker", StartCommand: "true", Nudge: "configured claim nudge"}},
+		NamedSessions: []config.NamedSession{{Template: "worker", Mode: "on_demand"}},
+	}
+}
+
+// namedLadderCity is a ladderCity whose seat is namedLadderCfg's named
+// session, running and quiet at generation 7, with the planner's snapshot of
+// the work routed to it (routed, keyed by the city store).
+type namedLadderCity struct {
+	*ladderCity
+	name   string
+	routed []beads.Bead
+}
+
+// newNamedLadderCity is a running, quiet on_demand named seat.
+func newNamedLadderCity(t *testing.T) *namedLadderCity {
+	t.Helper()
+	return newNamedLadderCityWith(t, namedLadderCfg(), nil)
+}
+
+// newNamedLadderCityWith is newNamedLadderCity over cfg, with the row's
+// metadata overridden by meta (an empty value deletes the key).
+func newNamedLadderCityWith(t *testing.T, cfg *config.City, meta map[string]string) *namedLadderCity {
+	t.Helper()
+	sessions := newLaneTestStore().MemStore
+	stampedMemStore(t, sessions)
+	name := config.NamedSessionRuntimeName("c", cfg.Workspace, namedLadderIdentity)
+	m := map[string]string{
+		"session_name": name, "template": "worker", "state": "active", "generation": "7", "instance_token": "tok-7",
+		"provider": "claude", "session_origin": "named", namedSessionMetadataKey: "true",
+		namedSessionIdentityMetadata: namedLadderIdentity, namedSessionModeMetadata: "on_demand",
+	}
+	for k, v := range meta {
+		if v == "" {
+			delete(m, k)
+		} else {
+			m[k] = v
+		}
+	}
+	row, err := sessions.Create(beads.Bead{Title: "worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	name = m["session_name"]
+	sp := runningIdleClaimFake(t, name)
+	sp.SetActivity(name, stepsTestNow.Add(-time.Hour))
+	cityPath := t.TempDir()
+	work := beads.NewMemStore()
+	c := &ladderCity{t: t, sessions: sessions, work: work, sp: sp, rec: events.NewFake(), now: stepsTestNow, start: stepsTestNow, seat: row.ID}
+	c.env = externalReadsEnv{
+		CityPath: cityPath, CityName: "c", Cfg: cfg, CityStore: blindWriteRefusingStore{inner: sessions}, SP: sp,
+		WorkLegs: testWorkLegs(cityPath, cfg, work, nil),
+	}
+	nc := &namedLadderCity{ladderCity: c, name: name}
+	c.lane, _ = newPoolStepsTestLane(c.env, nc.summary, func(r executionStalledRequest) { c.posted = append(c.posted, r) })
+	c.lane.now = func() time.Time { return c.now }
+	c.lane.events = c.rec
+	return nc
+}
+
+// summary is the planner's last allocation: the ladderCity's, with the
+// snapshot of the seat's routed work as ready routed work.
+func (nc *namedLadderCity) summary() *allocSummary {
+	s := nc.ladderCity.summary()
+	for _, b := range nc.routed {
+		s.ReadyRouted, s.ReadyRoutedRefs = append(s.ReadyRouted, b), append(s.ReadyRoutedRefs, "")
+	}
+	return s
+}
+
+// route adds an open, unassigned bead routed to to, as the planner's snapshot
+// lists it, returning its ID.
+func (nc *namedLadderCity) route(title, to string) string {
+	nc.t.Helper()
+	b, err := nc.work.Create(beads.Bead{Title: title, Type: "task", Metadata: map[string]string{beadmeta.RoutedToMetadataKey: to}})
+	if err != nil {
+		nc.t.Fatal(err)
+	}
+	nc.routed = append(nc.routed, b)
+	return b.ID
+}
+
+// routedStep adds an open, unassigned bead routed to the seat.
+func (nc *namedLadderCity) routedStep(title string) string {
+	return nc.route(title, namedLadderIdentity)
+}
+
+func (nc *namedLadderCity) nudges() int { return nc.sp.CountCalls("Nudge", nc.name) }
+
+// nudgeMessages are the texts the seat was nudged with, in order.
+func (nc *namedLadderCity) nudgeMessages() []string {
+	var out []string
+	for _, call := range nc.sp.Calls {
+		if call.Method == "Nudge" && call.Name == nc.name {
+			out = append(out, call.Message)
+		}
+	}
+	return out
+}
+
+// ladderPayloads are nc's events of typ, decoded.
+func (nc *namedLadderCity) ladderPayloads(typ string) []events.WorkLadderPayload {
+	nc.t.Helper()
+	var out []events.WorkLadderPayload
+	for _, e := range nc.events(typ) {
+		var p events.WorkLadderPayload
+		if err := json.Unmarshal(e.Payload, &p); err != nil {
+			nc.t.Fatal(err)
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// at passes the step once at d after the start.
+func (nc *namedLadderCity) at(d time.Duration) {
+	nc.now = nc.start.Add(d)
+	nc.pass()
+}
+
+// AC-1. A quiet, running named seat with work routed to it is nudged at
+// the grace deadline, with its agent's configured nudge or, with none, the
+// ladder's claim line, and the nudge is reported as routed work's.
+func TestWorkLadderNudgesANamedSeatsRoutedWork(t *testing.T) {
+	for _, tc := range []struct{ name, configured, want string }{
+		{"configured nudge", "configured claim nudge", "configured claim nudge"},
+		{"no configured nudge", "", ladderClaimedNudge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nc := newNamedLadderCity(t)
+			nc.env.Cfg.Agents[0].Nudge = tc.configured
+			id := nc.routedStep("the routed step")
+			nc.at(0)
+			nc.at(workladder.DefaultGrace - time.Second)
+			if got := nc.nudges(); got != 0 {
+				t.Fatalf("nudges before the grace = %d, want 0", got)
+			}
+			nc.at(workladder.DefaultGrace)
+			if got := nc.nudgeMessages(); len(got) != 1 || got[0] != tc.want {
+				t.Fatalf("nudges at the grace = %q, want one %q", got, tc.want)
+			}
+			nudged := nc.ladderPayloads(events.WorkNudged)
+			if len(nudged) != 1 || nudged[0].BeadID != id || nudged[0].Kind != "routed" || nudged[0].SessionID != nc.seat {
+				t.Fatalf("work.nudged %+v, want one about %s of kind routed", nudged, id)
+			}
+			if e := nc.entry(id); e.Kind.String() != "routed" || e.Attempts != 1 {
+				t.Fatalf("entry %+v, want routed work nudged once", e)
+			}
+		})
+	}
+}
