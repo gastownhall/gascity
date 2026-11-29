@@ -38,8 +38,16 @@ All three carry `source:actual-pm`, `plan:ga-70y4owm1` and a real
 and read back with both ids. The sequence serializes remote-build probes;
 cache state is recorded, never presented as a cold CI measurement.
 
-These are report-only tasks through the existing `mol-polecat-report`
-workflow. They produce bead notes and city artifact logs. No source, config,
+These are report-only tasks. The integration report uses the existing
+`mol-polecat-report` workflow, whose v2 executable steps carry the claim route;
+the original work bead carries `gc.execution_routed_to`. Acceptance and coverage
+are routed with `--no-formula` and follow their explicit report contracts
+directly, so their same-store prerequisites gate the actual claims. They do
+not create a default/TDD workflow or feature worktree when molecule_id is
+absent. The integration workflow is retained as launched, never recooked to
+make its original work bead appear claimable.
+
+The reports produce bead notes and city artifact logs. No source, config,
 BUILD file, test, baseline, commit or PR is produced by them. The routing
 label selects the builder requested by the architect; it does not authorize
 implementation. No new test stage or synthetic RED is needed for observation.
