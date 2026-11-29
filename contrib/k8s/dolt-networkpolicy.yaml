@@ -1,0 +1,32 @@
+# Admits only gc agent and controller pods to the in-cluster Dolt (TCP 3307).
+#
+# This narrows which pods the network lets reach Dolt; it does not isolate it.
+# It has no effect on a cluster whose CNI does not enforce NetworkPolicy, and
+# any pod creator in namespace gc can carry either label below.
+# Other pods, including the legacy gc-beads-k8s runner, lose access once it is
+# enforced.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dolt
+  namespace: gc
+  labels:
+    app: dolt
+    app.kubernetes.io/part-of: gas-city
+spec:
+  podSelector:
+    matchLabels:
+      app: dolt
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: gc-agent
+    - podSelector:
+        matchLabels:
+          app: gc-controller
+    ports:
+    - protocol: TCP
+      port: 3307
