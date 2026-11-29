@@ -1171,7 +1171,8 @@ directory older than 60 minutes. A directory that holds a path Git tracks is
 kept whole, and the run prints one line naming it. Older versions wrote their
 temp files inside each scope directory; the next run also deletes any
 untracked `*/export.jsonl.tmp.*`, `*/issues.jsonl.tmp.*` and
-`*/.~export.jsonl.tmp.*` it finds. If an old snapshot already committed such a
+`*/.~export.jsonl.tmp.*` it finds in a scope directory (never inside a
+`.jsonl-export.tmp.*` run directory). If an old snapshot already committed such a
 file, remove it by hand:
 
 ```bash
