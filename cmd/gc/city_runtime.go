@@ -1728,14 +1728,24 @@ func (cr *CityRuntime) tickLoadSessionSnapshot(p *tickPass) bool {
 // session is dead before loading demand so stale names cannot block
 // desired-state computation (#742).
 //
+// A cleanup that closed or reaped anything reloads the snapshot, as the stale
+// bead reap does: the demand build reads it, and a row closed here that is
+// still inside its post-create protection window would otherwise count as a
+// fresh session and mint a successor for a pool that has no demand.
+//
 // Session bead sync runs BEFORE reconciliation (one-tick state lag; see
 // run()). Post-reconcile sync was intentionally removed: the daemon's next
 // tick corrects bead state, and the pre-reconcile sync is sufficient for the
 // reconciler to read/write hashes during reconciliation.
 func (cr *CityRuntime) phaseCleanupDeadRuntimeSessionCorpses(p *tickPass) bool {
 	phaseStart := time.Now()
-	cleanupDeadRuntimeSessionCorpses(cr.cityPath, cr.sessionsBeadStore().Store, p.seatWork, p.sessionBeads, cr.sessionDrains, cr.sp, p.inv, clock.Real{}, cr.stderr)
+	cleaned := cleanupDeadRuntimeSessionCorpses(cr.cityPath, cr.sessionsBeadStore().Store, p.seatWork, p.sessionBeads, cr.sessionDrains, cr.sp, p.inv, clock.Real{}, cr.stderr)
 	p.recordPhase(TraceSiteControllerTickPhase, "cleanup_dead_runtime_session_corpses", phaseStart, p.inv.corpsePhaseFields())
+	if cleaned > 0 {
+		phaseStart = time.Now()
+		p.sessionBeads = cr.loadSessionBeadSnapshot()
+		p.recordPhase(TraceSiteSessionSnapshot, "load_session_snapshot.after_corpse_cleanup", phaseStart, traceSessionSnapshotFields(p.sessionBeads))
+	}
 	return false
 }
 
@@ -2902,7 +2912,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 		newProviderName = sessionProviderRuntimeDefault
 	}
 	compositionChanged := sessionTransportCompositionChanged(cr.cfg, nextCfg, newProviderName)
-	if newProviderName != *lastProviderName || packRuntimeDeclarationChanged(cr.cfg, nextCfg, newProviderName) || compositionChanged {
+	if sessionProviderRebuildNeeded(cr.cfg, nextCfg, *lastProviderName, newProviderName) || compositionChanged {
 		// Build through the transport resolver, not the bare registry, so a city
 		// that routes some sessions to ACP keeps its auto composition. Legs the
 		// swap leaves unchanged carry over, so their runtimes stay reachable
@@ -3045,13 +3055,7 @@ func (cr *CityRuntime) reloadConfigTraced(
 		if rErr != nil {
 			return swapFailed(fmt.Errorf("provider swap: %w", rErr))
 		}
-		providerSwapSummary = fmt.Sprintf("%s → %s", displayProviderName(*lastProviderName), displayProviderName(pendingProviderName))
-		if pendingProviderName == *lastProviderName {
-			providerSwapSummary = fmt.Sprintf("%s runtime declaration changed", displayProviderName(pendingProviderName))
-			if compositionChanged {
-				providerSwapSummary = fmt.Sprintf("%s ACP composition changed", displayProviderName(pendingProviderName))
-			}
-		}
+		providerSwapSummary = providerSwapSummaryFor(cr.cfg, nextCfg, *lastProviderName, pendingProviderName, compositionChanged)
 		// Stop only what the new provider cannot reach, and write no row
 		// (CONTRACT P7, F2): the next pass reads those rows' runtimes gone and
 		// restarts or frees them as after any other death. A failed stop

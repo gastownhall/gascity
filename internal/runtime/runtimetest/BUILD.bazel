@@ -44,13 +44,57 @@ go_test(
     ],
     embed = [":runtimetest"],
     deps = [
-        "//internal/execenv",
         "//internal/runtime",
         "//internal/runtime/exec",
-        "//internal/runtime/proctable",
         "//internal/runtime/runtimecontract/reference",
         "//internal/testenv",
-    ],
+    ] + select({
+        "@rules_go//go/platform:aix": [
+            "//internal/execenv",
+            "//internal/runtime/proctable",
+        ],
+        "@rules_go//go/platform:android": [
+            "//internal/execenv",
+            "//internal/runtime/proctable",
+        ],
+        "@rules_go//go/platform:darwin": [
+            "//internal/execenv",
+            "//internal/runtime/proctable",
+        ],
+        "@rules_go//go/platform:dragonfly": [
+            "//internal/execenv",
+            "//internal/runtime/proctable",
+        ],
+        "@rules_go//go/platform:freebsd": [
+            "//internal/execenv",
+            "//internal/runtime/proctable",
+        ],
+        "@rules_go//go/platform:illumos": [
+            "//internal/execenv",
+            "//internal/runtime/proctable",
+        ],
+        "@rules_go//go/platform:ios": [
+            "//internal/execenv",
+            "//internal/runtime/proctable",
+        ],
+        "@rules_go//go/platform:linux": [
+            "//internal/execenv",
+            "//internal/runtime/proctable",
+        ],
+        "@rules_go//go/platform:netbsd": [
+            "//internal/execenv",
+            "//internal/runtime/proctable",
+        ],
+        "@rules_go//go/platform:openbsd": [
+            "//internal/execenv",
+            "//internal/runtime/proctable",
+        ],
+        "@rules_go//go/platform:solaris": [
+            "//internal/execenv",
+            "//internal/runtime/proctable",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 # --- bazel_repo_srcs (managed by tools/bazel/repo_tree.py) ---
