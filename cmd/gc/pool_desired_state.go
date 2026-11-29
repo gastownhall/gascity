@@ -112,9 +112,12 @@ func beadPriorityRank(p int) int {
 var legacyWorkDirNoticeSeen sync.Map // work bead ID -> struct{}
 
 // worktreeSpecForBead reconstructs the exact single-owner verification input
-// from metadata published after gc worktree ensure succeeds. A work_dir with
-// incomplete or conflicting evidence is an error, never permission to launch
-// a session into an unverified directory.
+// from metadata published after gc worktree ensure succeeds. When the bead
+// carries ownership evidence, a work_dir with incomplete evidence or with
+// disagreeing gc.work_dir and work_dir spellings is an error, never permission
+// to launch a session into an unverified directory. A bead with no ownership
+// evidence, or only gc.work_branch, is treated as unmanaged (nil, nil) even
+// when its two work_dir spellings disagree.
 func worktreeSpecForBead(bead beads.Bead, storeRef string) (*worktree.Spec, error) {
 	canonicalPath := strings.TrimSpace(bead.Metadata[beadmeta.WorkDirMetadataKey])
 	legacyPath := strings.TrimSpace(bead.Metadata[beadmeta.LegacyWorkDirMetadataKey])
