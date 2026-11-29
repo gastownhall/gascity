@@ -293,6 +293,22 @@ func TestProvider_RelaunchRespawnsAgentInWarmSession(t *testing.T) {
 	}
 }
 
+// TestProvider_RelaunchEscapesWorkDirAndCommandEndingInSemicolon: respawn-pane
+// always goes out as argv, so a WorkDir or command ending in ";" gets the same
+// escape as new-session's, and tmux reads it back as given.
+func TestProvider_RelaunchEscapesWorkDirAndCommandEndingInSemicolon(t *testing.T) {
+	f := &fakeRunner{respond: answerStaging(nil)}
+	cfg := runtime.Config{Command: "agent --resumed;", WorkDir: "/w;"}
+	if err := providerWith(f).Relaunch(context.Background(), "s", cfg); err != nil {
+		t.Fatalf("Relaunch: %v", err)
+	}
+	got := firstCall(f, isTmux("respawn-pane"))
+	want := []string{"tmux", "respawn-pane", "-k", "-t", "=s:@1.%1", "-c", `/w\;`, `agent --resumed\;`}
+	if !slices.Equal(got, want) {
+		t.Errorf("respawn-pane argv =\n  %#v\nwant\n  %#v", got, want)
+	}
+}
+
 func TestProvider_RelaunchMissingSessionIsErrSessionNotFound(t *testing.T) {
 	// has-session → 1 (no session): relaunch must error, not silently new-session.
 	f := &fakeRunner{code: 1}
@@ -696,6 +712,62 @@ func TestProvider_StartStagedEnvValueEndingInSemicolonIsNotEscaped(t *testing.T)
 		"-e", "ANTHROPIC_AUTH_TOKEN=sk-test-not-a-real-credential",
 		"-e", "GC_PROVIDER=p;",
 		"agent",
+	})
+	if !strings.Contains(script, wantLine) {
+		t.Errorf("staged tmux command file missing the new-session line:\n%s\nwant:\n%s", script, wantLine)
+	}
+}
+
+// TestProvider_StartEscapesWorkDirAndCommandEndingInSemicolon covers the other
+// caller-supplied new-session arguments on the argv path: a WorkDir or command
+// ending in ";" would otherwise be read by tmux as a command separator and lose
+// its ";".
+func TestProvider_StartEscapesWorkDirAndCommandEndingInSemicolon(t *testing.T) {
+	f := &fakeRunner{respond: func(argv []string) ([]byte, int, error) {
+		if isTmux("has-session")(argv) {
+			return nil, 1, nil
+		}
+		return nil, 0, nil
+	}}
+	cfg := runtime.Config{Command: "agent; echo done;", WorkDir: "/w;"}
+	if err := providerWith(f).Start(context.Background(), "s", cfg); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	got := firstCall(f, isTmux("new-session"))
+	want := []string{
+		"tmux", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "s",
+		"-c", `/w\;`,
+		`agent; echo done\;`,
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("new-session argv =\n  %#v\nwant\n  %#v", got, want)
+	}
+}
+
+// TestProvider_StartStagedWorkDirAndCommandEndingInSemicolonAreNotEscaped is
+// the staged-file twin: the tmux command file single-quotes every argument, so
+// a WorkDir or command ending in ";" is written as given.
+func TestProvider_StartStagedWorkDirAndCommandEndingInSemicolonAreNotEscaped(t *testing.T) {
+	f := &fakeRunner{respond: answerStaging(func(argv []string) ([]byte, int, error) {
+		if isTmux("has-session")(argv) {
+			return nil, 1, nil
+		}
+		return nil, 0, nil
+	})}
+	cfg := runtime.Config{
+		Command: "agent;",
+		WorkDir: "/w;",
+		Env:     map[string]string{"ANTHROPIC_AUTH_TOKEN": "sk-test-not-a-real-credential"},
+	}
+	if err := providerWith(f).Start(context.Background(), "s", cfg); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	script := stdinFor(f, isStagingScript)
+	wantLine := tmuxCommandLine([]string{
+		"new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "s",
+		"-c", "/w;",
+		"-e", "ANTHROPIC_AUTH_TOKEN=sk-test-not-a-real-credential",
+		"agent;",
 	})
 	if !strings.Contains(script, wantLine) {
 		t.Errorf("staged tmux command file missing the new-session line:\n%s\nwant:\n%s", script, wantLine)
@@ -1233,6 +1305,35 @@ func TestProvider_SetMetaInertValueStaysOnArgv(t *testing.T) {
 	}
 	if firstCall(f, isStagingScript) != nil {
 		t.Error("an inert meta value must not stage a file on the box")
+	}
+}
+
+// TestProvider_SetMetaEscapesInertValueEndingInSemicolon: on the argv path a
+// value ending in ";" would be read by tmux as a command separator and stored
+// without it, so the final ";" goes out as "\;".
+func TestProvider_SetMetaEscapesInertValueEndingInSemicolon(t *testing.T) {
+	f := &fakeRunner{}
+	if err := providerWith(f).SetMeta("s", "GC_SESSION_ID", "gc-1;"); err != nil {
+		t.Fatalf("SetMeta: %v", err)
+	}
+	want := []string{"tmux", "set-environment", "-t", "=s", "GC_SESSION_ID", `gc-1\;`}
+	if got := firstCall(f, isTmux("set-environment")); !slices.Equal(got, want) {
+		t.Errorf("set-environment argv = %#v, want %#v", got, want)
+	}
+}
+
+// TestProvider_SetMetaStagedValueEndingInSemicolonIsNotEscaped is the staged
+// twin: the tmux command file single-quotes the value, so it is written as
+// given.
+func TestProvider_SetMetaStagedValueEndingInSemicolonIsNotEscaped(t *testing.T) {
+	const secret = "instance-token-not-a-real-credential;"
+	f := &fakeRunner{respond: answerStaging(nil)}
+	if err := providerWith(f).SetMeta("s", "GC_INSTANCE_TOKEN", secret); err != nil {
+		t.Fatalf("SetMeta: %v", err)
+	}
+	wantLine := tmuxCommandLine([]string{"set-environment", "-t", "=s", "GC_INSTANCE_TOKEN", secret})
+	if script := stdinFor(f, isStagingScript); !strings.Contains(script, wantLine) {
+		t.Errorf("staged tmux command file missing the set-environment line:\n%s\nwant:\n%s", script, wantLine)
 	}
 }
 
