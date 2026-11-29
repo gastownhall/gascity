@@ -285,6 +285,8 @@ func releaseOrphanedPoolAssignments(
 		}
 	}
 
+	currentBeads := makeOpenSessionCurrentBeadIndex(openSessionInfos)
+
 	var released []releasedPoolAssignment
 	claimGate := newForeignClaimGate(cfg, sessionStore)
 	defer claimGate.log()
@@ -353,6 +355,15 @@ func releaseOrphanedPoolAssignments(
 			// openSessionInfos snapshot while that probe issues a live
 			// per-assignee store listing.
 			if liveEphemeralSessionForTemplate(openSessionInfos, cfg, cityPath, agentCfg, assignee, template, workStoreRef, storeRefAware) {
+				continue
+			}
+			// A replacement session can run work whose claim still names its
+			// drained predecessor: it continued the work without re-claiming,
+			// so no assignee spelling maps to it (#6362). Its own
+			// currently_processing_bead_id is the evidence that the work is
+			// alive. The gate only retains: it rewrites neither the claim nor
+			// the session row.
+			if _, ok := currentBeads[wb.ID]; ok {
 				continue
 			}
 			// The liveness question, behind the foreign-claim gate:
@@ -625,6 +636,21 @@ func makeOpenSessionStoreRefIndex(cityPath string, cfg *config.City, leading bea
 			for _, storeRef := range storeRefs {
 				addOpenSessionStoreRef(index, id, storeRef)
 			}
+		}
+	}
+	return index
+}
+
+// makeOpenSessionCurrentBeadIndex indexes the currently_processing_bead_id
+// each open session row reports.
+func makeOpenSessionCurrentBeadIndex(openSessionInfos []session.Info) map[string]struct{} {
+	index := make(map[string]struct{}, len(openSessionInfos))
+	for _, info := range openSessionInfos {
+		if info.Closed {
+			continue
+		}
+		if id := strings.TrimSpace(info.CurrentlyProcessingBeadID); id != "" {
+			index[id] = struct{}{}
 		}
 	}
 	return index

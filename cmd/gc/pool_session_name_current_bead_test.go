@@ -1,0 +1,207 @@
+package main
+
+import (
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/session"
+)
+
+// currentBeadPredecessor is the drained predecessor row the claim still names
+// (#6362): closed, so no open session answers to the claim's assignee.
+func currentBeadPredecessor() session.Info {
+	return session.Info{
+		ID:            "sess-predecessor",
+		SessionName:   "worker-mc-gone",
+		Template:      "worker",
+		State:         session.StateAsleep,
+		Closed:        true,
+		SessionOrigin: "ephemeral",
+		PoolManaged:   true,
+		PoolSlot:      "1",
+	}
+}
+
+// currentBeadReplacement is a replacement row of the routed agent that reports
+// bead as its currently_processing_bead_id without ever re-claiming it.
+func currentBeadReplacement(id, template string, state session.State, bead string) session.Info {
+	return session.Info{
+		ID:                        id,
+		SessionName:               "worker-mc-" + id,
+		Template:                  template,
+		State:                     state,
+		SessionOrigin:             "ephemeral",
+		PoolManaged:               true,
+		PoolSlot:                  "2",
+		CurrentlyProcessingBeadID: bead,
+	}
+}
+
+// seedCurrentBeadWork creates an in_progress bead routed to route in store,
+// claimed by the drained predecessor.
+func seedCurrentBeadWork(t *testing.T, store beads.Store, route string) beads.Bead {
+	t.Helper()
+	work, err := store.Create(beads.Bead{
+		Title:    "work a replacement continued",
+		Assignee: "worker-mc-gone",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: route},
+	})
+	if err != nil {
+		t.Fatalf("create work: %v", err)
+	}
+	inProgress := "in_progress"
+	if err := store.Update(work.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
+		t.Fatalf("set in_progress: %v", err)
+	}
+	work, err = store.Get(work.ID)
+	if err != nil {
+		t.Fatalf("re-read work: %v", err)
+	}
+	return work
+}
+
+func requireCurrentBeadClaimKept(t *testing.T, store beads.Store, id string, released []releasedPoolAssignment) {
+	t.Helper()
+	if len(released) != 0 {
+		t.Fatalf("released %v, want the claim on %s kept", released, id)
+	}
+	got, err := store.Get(id)
+	if err != nil {
+		t.Fatalf("re-read work: %v", err)
+	}
+	if got.Status != "in_progress" || got.Assignee != "worker-mc-gone" {
+		t.Fatalf("work %s = status %q assignee %q, want in_progress/worker-mc-gone", id, got.Status, got.Assignee)
+	}
+}
+
+func requireCurrentBeadClaimReleased(t *testing.T, store beads.Store, id string, released []releasedPoolAssignment) {
+	t.Helper()
+	if len(released) != 1 || released[0].ID != id {
+		t.Fatalf("released = %v, want exactly %s", released, id)
+	}
+	got, err := store.Get(id)
+	if err != nil {
+		t.Fatalf("re-read work: %v", err)
+	}
+	if got.Status != "open" || got.Assignee != "" {
+		t.Fatalf("work %s = status %q assignee %q, want open/unassigned", id, got.Status, got.Assignee)
+	}
+}
+
+// currentBeadRigConfig is a city with one rig whose rig-scoped "worker" pool
+// serves repo/worker work; the city-level "worker" lets city-routed work
+// resolve too.
+func currentBeadRigConfig(t *testing.T) *config.City {
+	return &config.City{
+		Rigs: []config.Rig{
+			{Name: "repo", Path: t.TempDir()},
+			{Name: "other", Path: t.TempDir()},
+		},
+		Agents: []config.Agent{
+			{Name: "worker", Dir: "repo", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(2)},
+			{Name: "worker", Dir: "other", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(2)},
+		},
+	}
+}
+
+// AC-1: an awake replacement row that reports the claimed bead as its
+// currently_processing_bead_id is still executing it, so the dead-assignee
+// sweep keeps the claim although no open session answers to its assignee.
+func TestReleaseOrphanedPoolAssignments_KeepsAwakeSessionCurrentBead(t *testing.T) {
+	for _, state := range []session.State{session.StateActive, session.StateAwake} {
+		t.Run("city store/"+string(state), func(t *testing.T) {
+			store := beads.NewMemStore()
+			work := seedCurrentBeadWork(t, store, "worker")
+			infos := []session.Info{
+				currentBeadPredecessor(),
+				currentBeadReplacement("sess-replacement", "worker", state, work.ID),
+			}
+
+			released := releaseOrphanedPoolAssignments(
+				store, beads.SessionStore{Store: store}, testPoolReleaseConfig(), "", infos,
+				[]beads.Bead{work}, []beads.Store{store}, nil, nil,
+				nil, nil, nil,
+			)
+			requireCurrentBeadClaimKept(t, store, work.ID, released)
+		})
+		t.Run("reachable rig store/"+string(state), func(t *testing.T) {
+			cityStore := beads.NewMemStore()
+			rigStore := beads.NewMemStore()
+			work := seedCurrentBeadWork(t, rigStore, "repo/worker")
+			infos := []session.Info{
+				currentBeadReplacement("sess-rig-replacement", "repo/worker", state, work.ID),
+			}
+
+			released := releaseOrphanedPoolAssignments(
+				cityStore, beads.SessionStore{Store: cityStore}, currentBeadRigConfig(t), t.TempDir(), infos,
+				[]beads.Bead{work}, []beads.Store{rigStore}, []string{"repo"},
+				map[string]beads.Store{"repo": rigStore},
+				nil, nil, nil,
+			)
+			requireCurrentBeadClaimKept(t, rigStore, work.ID, released)
+		})
+	}
+}
+
+// A whitespace-padded pointer names the same bead.
+func TestReleaseOrphanedPoolAssignments_CurrentBeadPointerIsTrimmed(t *testing.T) {
+	store := beads.NewMemStore()
+	work := seedCurrentBeadWork(t, store, "worker")
+	infos := []session.Info{
+		currentBeadReplacement("sess-replacement", "worker", session.StateActive, "  "+work.ID+"\n"),
+	}
+
+	released := releaseOrphanedPoolAssignments(
+		store, beads.SessionStore{Store: store}, testPoolReleaseConfig(), "", infos,
+		[]beads.Bead{work}, []beads.Store{store}, nil, nil,
+		nil, nil, nil,
+	)
+	requireCurrentBeadClaimKept(t, store, work.ID, released)
+}
+
+// A closed row's pointer is history, not execution.
+func TestReleaseOrphanedPoolAssignments_ClosedRowCurrentBeadDoesNotKeep(t *testing.T) {
+	store := beads.NewMemStore()
+	work := seedCurrentBeadWork(t, store, "worker")
+	closed := currentBeadReplacement("sess-replacement", "worker", session.StateActive, work.ID)
+	closed.Closed = true
+
+	released := releaseOrphanedPoolAssignments(
+		store, beads.SessionStore{Store: store}, testPoolReleaseConfig(), "", []session.Info{closed},
+		[]beads.Bead{work}, []beads.Store{store}, nil, nil,
+		nil, nil, nil,
+	)
+	requireCurrentBeadClaimReleased(t, store, work.ID, released)
+}
+
+// The empty-assignee in_progress arm carries no claim identity and stays out
+// of scope: a reporting row does not stop it from reopening the bead.
+func TestReleaseOrphanedPoolAssignments_CurrentBeadLeavesEmptyAssigneeArm(t *testing.T) {
+	store := beads.NewMemStore()
+	work, err := store.Create(beads.Bead{
+		Title:    "unassigned in_progress work",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+	})
+	if err != nil {
+		t.Fatalf("create work: %v", err)
+	}
+	inProgress := "in_progress"
+	if err := store.Update(work.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
+		t.Fatalf("set in_progress: %v", err)
+	}
+	work, _ = store.Get(work.ID)
+	infos := []session.Info{
+		currentBeadReplacement("sess-replacement", "worker", session.StateActive, work.ID),
+	}
+
+	released := releaseOrphanedPoolAssignments(
+		store, beads.SessionStore{Store: store}, testPoolReleaseConfig(), "", infos,
+		[]beads.Bead{work}, []beads.Store{store}, nil, nil,
+		nil, nil, nil,
+	)
+	if len(released) != 1 || released[0].ID != work.ID {
+		t.Fatalf("released = %v, want the empty-assignee bead %s reopened", released, work.ID)
+	}
+}
