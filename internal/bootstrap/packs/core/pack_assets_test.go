@@ -125,6 +125,7 @@ func TestCoreMaintenanceExecAssets(t *testing.T) {
 	required := []string{
 		"assets/scripts/_bd_trace.sh",
 		"assets/scripts/escalate.sh",
+		"assets/scripts/jsonl-archive-retain.sh",
 		"assets/scripts/jsonl-export.sh",
 		"assets/scripts/order_outcome.sh",
 		"assets/scripts/reaper.sh",
