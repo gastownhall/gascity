@@ -47,18 +47,6 @@ while True:
 '`
 }
 
-const testStopGrace = 300 * time.Millisecond
-
-func newStopGraceProvider(t *testing.T, dir string) *Provider {
-	t.Helper()
-	return NewProviderWithDir(dir, Config{
-		HandshakeTimeout:  5 * time.Second,
-		NudgeBusyTimeout:  2 * time.Second,
-		OutputBufferLines: 100,
-		StopGrace:         testStopGrace,
-	})
-}
-
 // startSigtermIgnoringSession starts the SIGTERM-ignoring fake and returns
 // its tracked connection so the caller can observe process exit directly.
 func startSigtermIgnoringSession(t *testing.T, p *Provider, name string) *sessionConn {
