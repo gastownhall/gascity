@@ -1030,8 +1030,8 @@ calls = 62
 [[count]]
 path = "cmd/gc/main_test.go"
 resource = "environment"
-calls = 6
-medium = 5
+calls = 7
+medium = 6
 
 [[count]]
 path = "cmd/gc/main_test.go"
@@ -2703,6 +2703,12 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/runtime/k8s/hostenv_credentials_test.go"
+resource = "subprocess"
+calls = 1
+medium = 1
+
+[[count]]
 path = "internal/runtime/k8s/pod_prompt_test.go"
 resource = "subprocess"
 calls = 1
@@ -2791,9 +2797,14 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/runtime/runtimecapability/runner_onfirstop_unix_test.go"
+resource = "listener_helper"
+calls = 1
+
+[[count]]
 path = "internal/runtime/runtimecapability/runner_test.go"
 resource = "listener_helper"
-calls = 2
+calls = 1
 
 [[count]]
 path = "internal/runtime/runtimecontract/runner_test.go"
@@ -2893,6 +2904,11 @@ tagged = true
 
 [[count]]
 path = "internal/runtime/t3bridge/provider_test.go"
+resource = "http_test_server"
+calls = 1
+
+[[count]]
+path = "internal/runtime/t3bridge/write_deadline_test.go"
 resource = "http_test_server"
 calls = 1
 
