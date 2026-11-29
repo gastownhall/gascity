@@ -74,6 +74,13 @@ func fakeClaudeOnPath(t *testing.T) {
 // k-1's transcript under. The seat's last trigger is the step it finished,
 // gs-1; it holds its pre-assigned pin gp-1, which gb-1 still blocks.
 func newParkedResume(t *testing.T, place func(cityPath, rigPath string) string) *parkedResume {
+	return newParkedResumeMut(t, place, nil)
+}
+
+// newParkedResumeMut is newParkedResume with the fixture in hand before it
+// converges, so a case can reshape the work (a started gated claim for its
+// pin, say).
+func newParkedResumeMut(t *testing.T, place func(cityPath, rigPath string) string, mutate func(f *parityFixture)) *parkedResume {
 	t.Helper()
 	fakeClaudeOnPath(t)
 	cityPath := t.TempDir()
@@ -100,6 +107,9 @@ func newParkedResume(t *testing.T, place func(cityPath, rigPath string) string) 
 			{ID: "gp-1", Title: "finalize", Type: "task", Status: "open", Assignee: "gc-1", Metadata: map[string]string{"gc.routed_to": "worker", "gc.continuation_group": "main"}},
 		},
 		Deps: []beads.Dep{{IssueID: "gp-1", DependsOnID: "gb-1", Type: "blocks"}},
+	}
+	if mutate != nil {
+		mutate(&f)
 	}
 	rows := f.converged(t, cityPath)
 	r.lw = newLegacyWorld(t, f, cityPath, cloneDiffBeads(rows))
@@ -256,6 +266,45 @@ func TestParkedSeatResumesInItsRecordedWorkDirWhenItsPinTurnsReady(t *testing.T)
 			if got := c.seat.Metadata[key]; got != r.recorded {
 				t.Errorf("%s: woken seat's %s %q, want %s kept", c.name, key, got, r.recorded)
 			}
+		}
+	}
+}
+
+// The #5713 shape (ga-k9lrit): the seat's held work is not a pre-assigned
+// pin but the step it started and recorded — in_progress, its work_started
+// cell naming it — gated on a person's approval. It parks the same way, and
+// when the person resolves the gate, the same seat resumes its saved
+// conversation in the dir it ran in.
+func TestParkedSeatResumesInItsRecordedWorkDirWhenItsGateResolves(t *testing.T) {
+	r := newParkedResumeMut(t, func(cityPath, _ string) string {
+		return filepath.Join(cityPath, ".gc", "worktrees", "gs-1-rebase-check")
+	}, func(f *parityFixture) {
+		for i, w := range f.Work {
+			if w.ID == "gp-1" {
+				f.Work[i].Status = "in_progress"
+			}
+		}
+		f.Rows[0].Metadata["work_started"] = `{"v":1,"claims":[{"store":"","bead":"gp-1","gen":2,"at":"` +
+			parityNow.Add(-2*time.Hour).UTC().Format(time.RFC3339) + `","via":"claim"}]}`
+	})
+	if r.recorded == r.derived {
+		t.Fatalf("recorded %s is the derived dir: the case needs them apart", r.recorded)
+	}
+	r.settle(t, "parked")
+	r.checkParked(t)
+	r.closeBlocker(t)
+	r.settle(t, "woken")
+	starts := r.wake(t)
+	for _, c := range r.copies(t) {
+		start := starts[c.name]
+		if want := "--resume " + parkedResumeKey; !strings.Contains(start.Command, want) || strings.Contains(start.Command, "--session-id") {
+			t.Errorf("%s: launch %q, want the saved conversation resumed (%q), not a fresh one", c.name, start.Command, want)
+		}
+		if start.WorkDir != r.recorded {
+			t.Errorf("%s: launched in %q, want the recorded work dir %s, where its transcript is", c.name, start.WorkDir, r.recorded)
+		}
+		if got := c.seat.Metadata["session_key"]; got != parkedResumeKey {
+			t.Errorf("%s: session_key %q, want %q kept", c.name, got, parkedResumeKey)
 		}
 	}
 }

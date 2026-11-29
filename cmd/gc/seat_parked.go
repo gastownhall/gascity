@@ -284,11 +284,11 @@ func seatWorkIndexes(info sessionpkg.Info, byAssignee map[string][]int) []int {
 // stamps, its work_started cell, its execution_claim_started stamp; an
 // unreadable cell reads every claim started) and not deferred (continues),
 // and whether none of it is ready either (parked). A started claim the seat
-// keeps counts the same way once its gate holds it (ga-k9lrit): a claim
-// waiting on a person may park on — its gate, not its readiness, ends the
-// park — while one without a gate is work in flight, never parked shape. A
-// deferred bead is no pool demand (filterAssignedWorkBeadsForPoolDemandAt),
-// so no request would keep the seat selected: it closes as today.
+// keeps counts the same way, its gate in readiness's place (ga-k9lrit): a
+// claim waiting on a person parks on, and one whose gate resolved wakes the
+// seat like a ready pin. A deferred bead is no pool demand
+// (filterAssignedWorkBeadsForPoolDemandAt), so no request would keep the
+// seat selected: it closes as today.
 func parkedWorkShape(info sessionpkg.Info, work []beads.Bead, ready []bool, blocked []bool, idx []int, now time.Time) (continues, parked bool) {
 	if len(idx) == 0 {
 		return false, false
@@ -303,8 +303,11 @@ func parkedWorkShape(info sessionpkg.Info, work []beads.Bead, ready []bool, bloc
 			return false, false
 		}
 		if strings.TrimSpace(work[i].Status) == "in_progress" {
+			// A started claim the seat keeps: its gate, not the store's
+			// ready query, ends the park — parked while the gate holds
+			// it, a continuation waking to run it once it resolves.
 			if !assignedWorkBeadBlocked(work[i], i < len(blocked) && blocked[i]) {
-				return false, false
+				parked = false
 			}
 			continue
 		}

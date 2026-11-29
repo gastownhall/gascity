@@ -1247,3 +1247,36 @@ func TestBuildAwakeInputFromReconciler_GateBlockedInProgressWithoutProjectionDoe
 		t.Fatalf("ungated in_progress bead lost its assigned-work demand; got decision = %+v", got)
 	}
 }
+
+// TestBuildAwakeInputFromReconciler_ResolvedGateWakesTheSeatWithAssignedWork
+// is the resume half of #5713 on the wake side: the same projection-less
+// claim, its gate resolved, is ordinary assigned-work demand again — the
+// asleep seat wakes for it, on the assigned-work reason, bound to the claim.
+func TestBuildAwakeInputFromReconciler_ResolvedGateWakesTheSeatWithAssignedWork(t *testing.T) {
+	now := time.Now().UTC()
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	sessionBead := beads.Bead{ID: "w-session-1", Status: "open", Type: "session", Metadata: map[string]string{
+		"state": "asleep", "sleep_reason": "idle",
+		"slept_at":     now.Add(-time.Hour).UTC().Format(time.RFC3339),
+		"session_name": "s-worker", "template": "worker",
+	}}
+	claim := beads.Bead{ID: "w-claim", Status: "in_progress", Assignee: "s-worker"}
+	build := func(blockedAssignedFlags []bool) AwakeDecision {
+		input, _ := buildAwakeInputFromReconcilerWithObservationErrors(
+			cfg, "",
+			[]session.Info{sessiontest.SeedBead(t, sessionBead)},
+			nil, nil, nil, nil, nil,
+			[]beads.Bead{claim},
+			nil, blockedAssignedFlags,
+			nil, runtime.NewFake(), now,
+		)
+		return ComputeAwakeSet(input)["s-worker"]
+	}
+	if got := build([]bool{true}); got.ShouldWake || got.HasAssignedWork {
+		t.Fatalf("gate-blocked projection-less in_progress bead woke its parked seat; got decision = %+v", got)
+	}
+	got := build([]bool{false})
+	if !got.ShouldWake || got.Reason != "assigned-work" || got.AssignedWorkBeadID != "w-claim" {
+		t.Fatalf("resolved gate must wake the parked seat on assigned-work, bound to its claim; got decision = %+v", got)
+	}
+}

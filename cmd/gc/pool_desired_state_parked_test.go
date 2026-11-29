@@ -5,6 +5,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
 // The planner's half of a parked seat (ga-ylpbsy.16, owner decision D1): a
@@ -36,14 +37,14 @@ func TestComputePoolDesiredStatesParkedSeatTakesNoCap(t *testing.T) {
 	scale := map[string]int{"claude": 1}
 
 	t.Run("unparked, the blocked pin's resume fills the city cap", func(t *testing.T) {
-		states := computePoolDesiredStatesParkedAt(cfg, work, nil, nil, sessions, scale, nil, parkNow, nil, nil)
+		states := computePoolDesiredStatesParkedAt(cfg, work, nil, sessions, scale, nil, parkNow, nil, nil)
 		parked, counted := parkedRequests(states)
 		if len(parked) != 0 || len(counted) != 1 || counted[0].SessionBeadID != "sess-1" {
 			t.Fatalf("parked %+v counted %+v, want only sess-1's resume: the cap admits nothing new", parked, counted)
 		}
 	})
 	t.Run("parked, the seat is selected and new demand takes the cap", func(t *testing.T) {
-		states := computePoolDesiredStatesParkedAt(cfg, work, nil, nil, sessions, scale, nil, parkNow, parkedSeats{"sess-1": {Eligible: true, Parked: true}}, nil)
+		states := computePoolDesiredStatesParkedAt(cfg, work, nil, sessions, scale, nil, parkNow, parkedSeats{"sess-1": {Eligible: true, Parked: true}}, nil)
 		parked, counted := parkedRequests(states)
 		if len(parked) != 1 || parked[0].SessionBeadID != "sess-1" || parked[0].Tier != "resume" || parked[0].WorkBeadID != "pin-1" {
 			t.Fatalf("parked %+v, want sess-1 kept selected on its pin", parked)
@@ -57,7 +58,7 @@ func TestComputePoolDesiredStatesParkedSeatTakesNoCap(t *testing.T) {
 	})
 	t.Run("a pin turned ready is a counted resume again", func(t *testing.T) {
 		// The verdict is the pass's: a ready pin is not parked.
-		states := computePoolDesiredStatesParkedAt(cfg, work, nil, nil, sessions, scale, nil, parkNow, parkedSeats{"sess-1": {Eligible: true}}, nil)
+		states := computePoolDesiredStatesParkedAt(cfg, work, nil, sessions, scale, nil, parkNow, parkedSeats{"sess-1": {Eligible: true}}, nil)
 		parked, counted := parkedRequests(states)
 		if len(parked) != 0 || len(counted) != 1 || counted[0].SessionBeadID != "sess-1" {
 			t.Fatalf("parked %+v counted %+v, want sess-1's counted resume", parked, counted)
@@ -68,27 +69,35 @@ func TestComputePoolDesiredStatesParkedSeatTakesNoCap(t *testing.T) {
 // A parked seat's resume is a parked continuation, while its pin is blocked
 // and once the pin is ready, so its binding keeps the work dir its
 // conversation ran in. A seat that also holds work in progress is not, and
-// neither is a seat the pass did not judge.
+// neither is a seat the pass did not judge — except a claim the seat keeps
+// (ga-k9lrit), which continues like a pin.
 func TestComputePoolDesiredStatesMarksAParkedContinuation(t *testing.T) {
 	cfg := &config.City{Agents: []config.Agent{poolAgent("claude", "", nil, 0)}}
 	sessions := sessionInfosFromBeads([]beads.Bead{sessionBead("sess-1", "open")})
+	// startedSeat is sess-1 with its work_started cell naming claim-1.
+	startedSeat := sessionBead("sess-1", "open")
+	startedSeat.Metadata = map[string]string{
+		"work_started": `{"v":1,"claims":[{"store":"","bead":"claim-1","gen":2,"at":"2026-10-18T11:00:00Z","via":"claim"}]}`,
+	}
+	startedSessions := sessionInfosFromBeads([]beads.Bead{startedSeat})
 	pinOnly := []beads.Bead{workBead("pin-1", "claude", "sess-1", "open", 2)}
 	for _, tc := range []struct {
 		name                 string
 		work                 []beads.Bead
-		blocked              []bool
+		sessions             []sessionpkg.Info
 		verdict              parkedSeats
 		wantParked, wantCont bool
 	}{
-		{name: "parked on a blocked pin", work: pinOnly, verdict: parkedSeats{"sess-1": {Eligible: true, Parked: true, Continues: true}}, wantParked: true, wantCont: true},
-		{name: "waking for its ready pin", work: pinOnly, verdict: parkedSeats{"sess-1": {Eligible: true, Continues: true}}, wantCont: true},
-		{name: "unparked by its pool's slots, waking for its pin", work: pinOnly, verdict: parkedSeats{"sess-1": {Continues: true}}, wantCont: true},
-		{name: "holding work in progress too", work: append([]beads.Bead{workBead("claim-1", "claude", "sess-1", "in_progress", 2)}, pinOnly...), verdict: parkedSeats{"sess-1": {Eligible: true, Continues: true}}},
-		{name: "holding a gated started claim too (ga-k9lrit)", work: append([]beads.Bead{workBead("claim-1", "claude", "sess-1", "in_progress", 2)}, pinOnly...), blocked: []bool{true, false}, verdict: parkedSeats{"sess-1": {Eligible: true, Parked: true, Continues: true}}, wantParked: true, wantCont: true},
-		{name: "no verdict", work: pinOnly},
+		{name: "parked on a blocked pin", work: pinOnly, sessions: sessions, verdict: parkedSeats{"sess-1": {Eligible: true, Parked: true, Continues: true}}, wantParked: true, wantCont: true},
+		{name: "waking for its ready pin", work: pinOnly, sessions: sessions, verdict: parkedSeats{"sess-1": {Eligible: true, Continues: true}}, wantCont: true},
+		{name: "unparked by its pool's slots, waking for its pin", work: pinOnly, sessions: sessions, verdict: parkedSeats{"sess-1": {Continues: true}}, wantCont: true},
+		{name: "holding work in progress too", work: append([]beads.Bead{workBead("claim-1", "claude", "sess-1", "in_progress", 2)}, pinOnly...), sessions: sessions, verdict: parkedSeats{"sess-1": {Eligible: true, Continues: true}}},
+		{name: "holding a gated started claim it keeps (ga-k9lrit)", work: append([]beads.Bead{workBead("claim-1", "claude", "sess-1", "in_progress", 2)}, pinOnly...), sessions: startedSessions, verdict: parkedSeats{"sess-1": {Eligible: true, Parked: true, Continues: true}}, wantParked: true, wantCont: true},
+		{name: "holding a kept claim whose gate resolved wakes unparked (ga-k9lrit)", work: append([]beads.Bead{workBead("claim-1", "claude", "sess-1", "in_progress", 2)}, pinOnly...), sessions: startedSessions, verdict: parkedSeats{"sess-1": {Eligible: true, Continues: true}}, wantCont: true},
+		{name: "no verdict", work: pinOnly, sessions: sessions},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			states := computePoolDesiredStatesParkedAt(cfg, tc.work, nil, tc.blocked, sessions, nil, nil, parkNow, tc.verdict, nil)
+			states := computePoolDesiredStatesParkedAt(cfg, tc.work, nil, tc.sessions, nil, nil, parkNow, tc.verdict, nil)
 			var seat []SessionRequest
 			for _, s := range states {
 				for _, r := range s.Requests {
@@ -139,7 +148,7 @@ func TestComputePoolDesiredStatesReadyPinCompetesForAFullCap(t *testing.T) {
 			if tc.pinFirst {
 				work[0], work[1] = work[1], work[0]
 			}
-			states := computePoolDesiredStatesParkedAt(cfg, work, nil, nil, sessions, nil, nil, parkNow, unparked, nil)
+			states := computePoolDesiredStatesParkedAt(cfg, work, nil, sessions, nil, nil, parkNow, unparked, nil)
 			parked, counted := parkedRequests(states)
 			if len(parked) != 0 || len(counted) != 1 || counted[0].SessionBeadID != tc.want || counted[0].Tier != "resume" {
 				t.Fatalf("parked %+v counted %+v, want only %s's resume in the city's one slot", parked, counted, tc.want)
@@ -159,7 +168,7 @@ func TestComputePoolDesiredStatesParkedSeatsAreNotPoolDemand(t *testing.T) {
 		workBead("pin-3", "claude", "sess-2", "open", 2),
 	}
 	sessions := sessionInfosFromBeads([]beads.Bead{sessionBead("sess-1", "open"), sessionBead("sess-2", "open")})
-	states := computePoolDesiredStatesParkedAt(cfg, work, nil, nil, sessions, nil, nil, parkNow,
+	states := computePoolDesiredStatesParkedAt(cfg, work, nil, sessions, nil, nil, parkNow,
 		parkedSeats{"sess-1": {Eligible: true, Parked: true}, "sess-2": {Eligible: true, Parked: true}}, nil)
 	parked, counted := parkedRequests(states)
 	if len(counted) != 0 {
@@ -183,7 +192,7 @@ func TestComputePoolDesiredStatesParkedSeatDoesNotFillAFloor(t *testing.T) {
 	cfg := &config.City{Agents: []config.Agent{poolAgent("claude", "", nil, 1)}}
 	work := []beads.Bead{workBead("pin-1", "claude", "sess-1", "open", 2)}
 	sessions := sessionInfosFromBeads([]beads.Bead{sessionBead("sess-1", "open")})
-	states := computePoolDesiredStatesParkedAt(cfg, work, nil, nil, sessions, nil, nil, parkNow, parkedSeats{"sess-1": {Eligible: true, Parked: true}}, nil)
+	states := computePoolDesiredStatesParkedAt(cfg, work, nil, sessions, nil, nil, parkNow, parkedSeats{"sess-1": {Eligible: true, Parked: true}}, nil)
 	parked, counted := parkedRequests(states)
 	if len(parked) != 1 || len(counted) != 1 || !counted[0].FloorGuarantee {
 		t.Fatalf("parked %+v counted %+v, want the parked seat plus a floor request", parked, counted)
@@ -204,7 +213,7 @@ func TestComputePoolDesiredStatesInProgressStaysCounted(t *testing.T) {
 		workBead("w-1", "claude", "sess-1", "in_progress", 2),
 	}
 	sessions := sessionInfosFromBeads([]beads.Bead{sessionBead("sess-1", "open")})
-	states := computePoolDesiredStatesParkedAt(cfg, work, nil, nil, sessions, map[string]int{"claude": 1}, nil, parkNow, parkedSeats{"sess-1": {Eligible: true, Parked: true}}, nil)
+	states := computePoolDesiredStatesParkedAt(cfg, work, nil, sessions, map[string]int{"claude": 1}, nil, parkNow, parkedSeats{"sess-1": {Eligible: true, Parked: true}}, nil)
 	parked, counted := parkedRequests(states)
 	if len(parked) != 0 || len(counted) != 1 || counted[0].SessionBeadID != "sess-1" {
 		t.Fatalf("parked %+v counted %+v, want sess-1's counted resume and nothing new", parked, counted)

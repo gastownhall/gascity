@@ -849,7 +849,6 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			cfg,
 			poolWorkBeads,
 			readyAssignedFlagsForBeads(readyAssigned, poolWorkBeads, poolWorkRefs),
-			blockedAssignedFlagsForBeads(blockedAssigned, poolWorkBeads, poolWorkRefs),
 			sessionBeads.OpenInfos(),
 			scaleCheckCounts,
 			scaleCheckDemandByTemplate,

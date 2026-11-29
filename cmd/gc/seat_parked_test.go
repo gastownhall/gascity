@@ -92,7 +92,7 @@ func TestParkSeatsClassifiesOneSeat(t *testing.T) {
 		{name: "a missing readiness flag reads not ready, as the awake set reads it", row: parkedRow("s1"), work: []beads.Bead{pin("w1", "s1")}, ready: []bool{}, wantEligible: true, wantParked: true},
 		{name: "an in-progress claim is a real stranding", row: parkedRow("s1"), work: []beads.Bead{inProgress(pin("w1", "s1"))}, ready: []bool{false}, wantEligible: true},
 		{name: "a claim the seat recorded starting, held by its gate, parks (ga-k9lrit)", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{inProgress(pin("w1", "s1"))}, ready: []bool{false}, blocked: []bool{true}, wantEligible: true, wantParked: true},
-		{name: "a recorded claim with no gate on it is work in flight, never park shape", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{inProgress(pin("w1", "s1"))}, ready: []bool{false}, blocked: []bool{false}, wantEligible: true},
+		{name: "a recorded claim whose gate resolved wakes the seat, it does not park", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{inProgress(pin("w1", "s1"))}, ready: []bool{false}, blocked: []bool{false}, wantEligible: true},
 		{name: "a recorded claim with no gate verdict reads ungated", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{inProgress(pin("w1", "s1"))}, ready: []bool{false}, wantEligible: true},
 		{name: "a recorded claim the human-await marker gates parks without flags", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{inProgress(humanGate(pin("w1", "s1")))}, ready: []bool{false}, wantEligible: true, wantParked: true},
 		{name: "a recorded claim the IsBlocked projection gates parks without flags", row: parkedRow("s1", startedCell("w1")), work: []beads.Bead{func() beads.Bead {
@@ -346,6 +346,7 @@ func TestParkSeatsContinuesThroughTheWake(t *testing.T) {
 		row           session.Info
 		work          []beads.Bead
 		ready         []bool
+		blocked       []bool
 		wantParked    bool
 		wantContinues bool
 	}{
@@ -353,6 +354,15 @@ func TestParkSeatsContinuesThroughTheWake(t *testing.T) {
 		{name: "a ready pin wakes the seat, which continues", row: parkedRow("s1"), work: []beads.Bead{pin("w1", "s1")}, ready: []bool{true}, wantContinues: true},
 		{name: "a ready pin beside a blocked one continues", row: parkedRow("s1"), work: []beads.Bead{pin("w1", "s1"), pin("w2", "s1")}, ready: []bool{true, false}, wantContinues: true},
 		{name: "an in-progress claim does not", row: parkedRow("s1"), work: []beads.Bead{pin("w1", "s1"), inProgress(pin("w2", "s1"))}, ready: []bool{true, false}},
+		{name: "a gated claim the seat recorded starting parks and continues (ga-k9lrit)", row: parkedRow("s1", func(i *session.Info) {
+			i.WorkStartedRaw = `{"v":1,"claims":[{"store":"","bead":"w1","gen":2,"at":"2026-10-18T11:00:00Z","via":"claim"}]}`
+		}), work: []beads.Bead{inProgress(pin("w1", "s1"))}, ready: []bool{false}, blocked: []bool{true}, wantParked: true, wantContinues: true},
+		{name: "a claim whose gate resolved wakes the seat, which continues (ga-k9lrit)", row: parkedRow("s1", func(i *session.Info) {
+			i.WorkStartedRaw = `{"v":1,"claims":[{"store":"","bead":"w1","gen":2,"at":"2026-10-18T11:00:00Z","via":"claim"}]}`
+		}), work: []beads.Bead{inProgress(pin("w1", "s1"))}, ready: []bool{false}, blocked: []bool{false}, wantContinues: true},
+		{name: "a gated claim beside a blocked pin parks and continues", row: parkedRow("s1", func(i *session.Info) {
+			i.WorkStartedRaw = `{"v":1,"claims":[{"store":"","bead":"w2","gen":2,"at":"2026-10-18T11:00:00Z","via":"claim"}]}`
+		}), work: []beads.Bead{pin("w1", "s1"), inProgress(pin("w2", "s1"))}, ready: []bool{false, false}, blocked: []bool{false, true}, wantParked: true, wantContinues: true},
 		{name: "a started pin does not", row: parkedRow("s1", func(i *session.Info) { i.CurrentClaimBeadID = "w1" }), work: []beads.Bead{pin("w1", "s1")}, ready: []bool{true}},
 		{name: "a deferred pin does not", row: parkedRow("s1"), work: []beads.Bead{deferred(pin("w1", "s1"))}, ready: []bool{false}},
 		{name: "a workless seat does not", row: parkedRow("s1"), ready: []bool{}},
@@ -361,7 +371,7 @@ func TestParkSeatsContinuesThroughTheWake(t *testing.T) {
 		{name: "a seat past its bound does not", row: parkedRow("s1", func(i *session.Info) { i.SleptAt = parkRFC(-parkedWorkMaxHold - time.Minute) }), work: []beads.Bead{pin("w1", "s1")}, ready: []bool{true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := parkRows(parkCity(), []session.Info{tc.row}, tc.work, tc.ready, parkNow)[tc.row.ID]
+			got := parkSeats(parkCity(), [][]session.Info{{tc.row}}, tc.work, tc.ready, tc.blocked, parkNow)[tc.row.ID]
 			if got.Parked != tc.wantParked || got.Continues != tc.wantContinues {
 				t.Fatalf("verdict %+v, want parked=%v continues=%v", got, tc.wantParked, tc.wantContinues)
 			}
