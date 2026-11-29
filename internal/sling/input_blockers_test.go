@@ -58,6 +58,13 @@ func addDep(t *testing.T, store beads.Store, from, to, depType string) {
 	}
 }
 
+func closeBead(t *testing.T, store beads.Store, id string) {
+	t.Helper()
+	if err := store.Close(id); err != nil {
+		t.Fatalf("closing %s: %v", id, err)
+	}
+}
+
 // readyWorkflowBeads returns the beads of workflow rootID in store's Ready().
 func readyWorkflowBeads(t *testing.T, store beads.Store, rootID string) []beads.Bead {
 	t.Helper()
@@ -79,6 +86,18 @@ func assertNoWorkflowBeadReady(t *testing.T, store beads.Store, rootID, why stri
 	for _, b := range readyWorkflowBeads(t, store, rootID) {
 		t.Errorf("workflow %s bead %s (%q, step_ref=%q) is Ready while %s", rootID, b.ID, b.Title, b.Metadata["gc.step_ref"], why)
 	}
+}
+
+// readyEntryStep returns the one Ready bead of workflow rootID titled title.
+func readyEntryStep(t *testing.T, store beads.Store, rootID, title string) beads.Bead {
+	t.Helper()
+	for _, b := range readyWorkflowBeads(t, store, rootID) {
+		if b.Title == title {
+			return b
+		}
+	}
+	t.Fatalf("entry step %q of workflow %s is not Ready", title, rootID)
+	return beads.Bead{}
 }
 
 func slingOnGraphWork(t *testing.T, deps SlingDeps, inputID string) SlingResult {
@@ -129,4 +148,38 @@ func TestOnFormulaGraphV2EntryStepWaitsForInputGate(t *testing.T) {
 	res := slingOnGraphWork(t, deps, input.ID)
 
 	assertNoWorkflowBeadReady(t, store, res.WorkflowID, "gate "+gate.ID+" holding input "+input.ID+" is open")
+}
+
+// TestOnFormulaGraphV2EntryStepReadyWhenInputGateCloses covers AC-2: once the
+// input's gate closes, the entry step is Ready and routed exactly as an
+// ungated launch routes it.
+func TestOnFormulaGraphV2EntryStepReadyWhenInputGateCloses(t *testing.T) {
+	cfg := singleStoreGraphConfig(t)
+	control := singleStoreDepsFor(t, cfg)
+	ungated := createBead(t, control.Store, "ungated input", "task")
+	controlRes := slingOnGraphWork(t, control, ungated.ID)
+	want := readyEntryStep(t, control.Store, controlRes.WorkflowID, "Do work")
+
+	deps := singleStoreDepsFor(t, cfg)
+	store := beads.Store(deps.Store)
+	prereq := createBead(t, store, "prerequisite", "task")
+	gate := createBead(t, store, "await "+prereq.ID, "gate")
+	input := createBead(t, store, "input", "task")
+	addDep(t, store, input.ID, gate.ID, "blocks")
+	res := slingOnGraphWork(t, deps, input.ID)
+	assertNoWorkflowBeadReady(t, store, res.WorkflowID, "gate "+gate.ID+" is open")
+
+	closeBead(t, store, prereq.ID)
+	closeBead(t, store, gate.ID)
+
+	got := readyEntryStep(t, store, res.WorkflowID, "Do work")
+	if got.Metadata[beadmeta.RoutedToMetadataKey] != want.Metadata[beadmeta.RoutedToMetadataKey] {
+		t.Errorf("released entry step %s routed to %q, want %q (as the ungated launch routes it)", got.ID, got.Metadata[beadmeta.RoutedToMetadataKey], want.Metadata[beadmeta.RoutedToMetadataKey])
+	}
+	if got.Assignee != want.Assignee {
+		t.Errorf("released entry step %s assignee %q, want %q (as the ungated launch)", got.ID, got.Assignee, want.Assignee)
+	}
+	if got.Metadata[beadmeta.RoutedToMetadataKey] == "" {
+		t.Errorf("released entry step %s carries no %s", got.ID, beadmeta.RoutedToMetadataKey)
+	}
 }
