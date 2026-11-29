@@ -681,3 +681,23 @@ func TestReusablePoolSessionInfo_CanonicalSingletonUncleanParkNotReusable(t *tes
 		}
 	}
 }
+
+// TestReusablePoolSessionInfo_CanonicalSingletonCleanParkWithFilteredClaimNotReusable
+// covers a claim pool demand filters out (deferred, or routed to a lane no
+// agent serves): it is absent from bp.assignedWorkBeads but still held by the
+// parked row. Reusing the row would retire it through the desired-row close,
+// which reopens the claim; the row must stay on the orphan close, which keeps
+// the claim and stamps it stranded.
+func TestReusablePoolSessionInfo_CanonicalSingletonCleanParkWithFilteredClaimNotReusable(t *testing.T) {
+	t.Parallel()
+
+	cfgAgent := &config.Agent{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(1)}
+	template := "fable-nomad/worker"
+	info := canonicalSingletonParkedInfo(template, string(session.SleepReasonCityStop))
+	bp := &agentBuildParams{
+		rawAssignedWorkBeads: []beads.Bead{{ID: "work-unserved", Status: "open", Assignee: info.ID}},
+	}
+	if got := reusablePoolSessionInfo(bp, cfgAgent, template, info, nil); got {
+		t.Fatalf("reusablePoolSessionInfo(canonical singleton, city-stop, holding a claim pool demand filtered out) = true; want false")
+	}
+}
