@@ -8,9 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/testutil"
 )
@@ -295,12 +297,296 @@ finally:
 	f.assertScopedCleanup(t)
 }
 
+// A refused invocation owns nothing, so it must not tear down what an earlier
+// run left behind: not its cluster, not its controller, not its city.
+func TestKindHarnessRefusedInvocationLeavesAnEarlierRunAlone(t *testing.T) {
+	assertUntouched := func(t *testing.T, f *kindHarnessFixture, created string) {
+		t.Helper()
+		calls := f.calls(t)
+		for _, call := range calls {
+			text := strings.Join(call.Args, " ")
+			if call.Tool == "kind" && strings.Contains(text, "delete") {
+				t.Errorf("a refused invocation deleted a cluster it never created: kind %s", text)
+			}
+		}
+		if kindFixtureSaw(calls, "gc", "stop") {
+			t.Error("a refused invocation stopped an earlier run's controller")
+		}
+		got, err := os.ReadFile(filepath.Join(f.state, "created.list"))
+		if err != nil || string(got) != created {
+			t.Errorf("the earlier run's ownership record changed: %q (err %v), want %q", got, err, created)
+		}
+		resources, err := os.ReadFile(filepath.Join(f.root, "fake-resources.json"))
+		if err != nil || !strings.Contains(string(resources), "cluster") {
+			t.Errorf("the earlier run's cluster is gone: %q (err %v)", resources, err)
+		}
+		for _, rel := range []string{"run/city/city.toml", "run/gchome/marker", "run/home/marker"} {
+			if _, err := os.Stat(filepath.Join(f.state, rel)); err != nil {
+				t.Errorf("the earlier run's %s was removed: %v", rel, err)
+			}
+		}
+	}
+	t.Run("created.list still lists an earlier run", func(t *testing.T) {
+		f := newKindHarnessFixture(t)
+		f.env["HARNESS_NAME"] = "earlier-run-cluster"
+		city := filepath.Join(f.state, "run/city")
+		for rel, body := range map[string]string{"run/city/city.toml": "earlier\n", "run/gchome/marker": "earlier\n", "run/home/marker": "earlier\n"} {
+			path := filepath.Join(f.state, rel)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		created := "cluster earlier-run-cluster\ncity " + city + "\ncontroller " + city + "\n"
+		if err := os.WriteFile(filepath.Join(f.state, "created.list"), []byte(created), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(f.root, "fake-resources.json"), []byte(`{"cluster":"earlier-run-cluster"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.run(t, "all"); err == nil {
+			t.Fatal("harness started a run over an earlier run's unremoved resources")
+		}
+		if report := f.report(t); report.Outcome == "pass" {
+			t.Error("the refusal was not reported as a failure")
+		}
+		assertUntouched(t, f, created)
+	})
+	t.Run("a second up in the same state dir", func(t *testing.T) {
+		f := newKindHarnessFixture(t)
+		if log, err := f.run(t, "up"); err != nil {
+			t.Fatalf("first up: %v\n%s", err, log)
+		}
+		created, err := os.ReadFile(filepath.Join(f.state, "created.list"))
+		if err != nil || len(created) == 0 {
+			t.Fatalf("first up recorded no ownership: %q (err %v)", created, err)
+		}
+		if _, err := f.run(t, "up"); err == nil {
+			t.Fatal("a second up reused a cluster this invocation does not own")
+		}
+		for rel, body := range map[string]string{"run/city/city.toml": "x", "run/gchome/marker": "x", "run/home/marker": "x"} {
+			path := filepath.Join(f.state, rel)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		assertUntouched(t, f, string(created))
+	})
+}
+
+// Every long stage is bounded, and the harness has an overall deadline short of
+// the workflow step's, so a hung tool still ends with diagnostics, teardown and
+// a report instead of a killed step with none of them.
+func TestKindHarnessHungToolStillYieldsReportDiagnosticsAndTeardown(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		hang        string
+		smokeOpen   bool
+		failedStage string
+		diagnostics bool
+	}{
+		{name: "image build", hang: "podman build", failedStage: "build", diagnostics: true},
+		{name: "cluster create", hang: "kind create", failedStage: "up"},
+		{name: "diagnostics collection", hang: "kubectl events", smokeOpen: true, failedStage: "smoke", diagnostics: true},
+		{name: "cluster delete", hang: "kind delete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newKindHarnessFixture(t)
+			options := map[string]any{"hang": []string{tc.hang}}
+			if tc.smokeOpen {
+				options["bead_response"] = "open"
+			}
+			f.options(t, options)
+			f.env["HARNESS_DEADLINE"] = "6"
+			f.env["HARNESS_TEARDOWN_BUDGET"] = "10"
+			start := time.Now()
+			log, err := f.run(t, "all")
+			if err == nil {
+				t.Error("a hung stage ended in a passing run")
+			}
+			if err != nil && strings.Contains(err.Error(), "timed out") {
+				t.Fatalf("harness outlived its own bounds (%s) and left no report: %v\n%s", time.Since(start).Round(time.Second), err, log)
+			}
+			report := f.report(t)
+			if report.Outcome == "pass" {
+				t.Error("a hung stage was reported as a pass")
+			}
+			if tc.failedStage != "" && report.FailedStage != tc.failedStage {
+				t.Errorf("failed_stage = %q, want %q", report.FailedStage, tc.failedStage)
+			}
+			if tc.hang == "kind delete" {
+				if report.Cleanup.Result == "pass" {
+					t.Error("a cluster delete that never returned was reported as clean")
+				}
+			} else if !kindFixtureSawArg(f.calls(t), "kind", "delete") {
+				t.Error("teardown of the owned cluster was never attempted")
+			}
+			if tc.diagnostics {
+				entries, err := os.ReadDir(filepath.Join(f.reportDir, "diagnostics"))
+				if err != nil || len(entries) == 0 {
+					t.Errorf("no diagnostics were published: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestKindHarnessBoundsItsDownloads(t *testing.T) {
+	body, err := os.ReadFile(filepath.Join(repoRoot(t), "contrib/k8s/kind/harness.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for number, line := range strings.Split(string(body), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") || !strings.Contains(trimmed, "curl -") {
+			continue
+		}
+		if !strings.Contains(trimmed, "--max-time") {
+			t.Errorf("harness.sh:%d runs curl without --max-time, so a stalled download outlives the step: %s", number+1, trimmed)
+		}
+	}
+}
+
+func TestKindHarnessPinsTheRegistryImageByDigest(t *testing.T) {
+	for _, engine := range []string{"docker", "podman"} {
+		t.Run(engine, func(t *testing.T) {
+			f := newKindHarnessFixture(t)
+			f.env["ENGINE"], f.env["KIND_EXPERIMENTAL_PROVIDER"] = engine, engine
+			if log, err := f.run(t, "up"); err != nil {
+				t.Fatalf("up: %v\n%s", err, log)
+			}
+			pinned := regexp.MustCompile(`registry@sha256:[0-9a-f]{64}$`)
+			var started bool
+			for _, call := range f.calls(t) {
+				if call.Tool != engine || len(call.Args) == 0 || call.Args[0] != "run" {
+					continue
+				}
+				started = true
+				if !pinned.MatchString(call.Args[len(call.Args)-1]) {
+					t.Errorf("the local registry image is a mutable tag: %v", call.Args)
+				}
+			}
+			if !started {
+				t.Fatal("up never started the local registry")
+			}
+		})
+	}
+}
+
+func TestKindHarnessRefusesAnUnsafeStateDirectory(t *testing.T) {
+	t.Run("symlink", func(t *testing.T) {
+		f := newKindHarnessFixture(t)
+		link := filepath.Join(f.root, "state-link")
+		if err := os.Symlink(f.state, link); err != nil {
+			t.Fatal(err)
+		}
+		f.env["HARNESS_STATE"] = link
+		if _, err := f.run(t, "up"); err == nil {
+			t.Error("harness used a symlinked state directory")
+		}
+		if kindFixtureSawArg(f.calls(t), "kind", "create") {
+			t.Error("harness created a cluster with its state behind a symlink")
+		}
+	})
+	t.Run("writable by others", func(t *testing.T) {
+		f := newKindHarnessFixture(t)
+		if err := os.Chmod(f.state, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.run(t, "up"); err == nil {
+			t.Error("harness used a state directory other users can write")
+		}
+		if kindFixtureSawArg(f.calls(t), "kind", "create") {
+			t.Error("harness created a cluster with a state directory others can write")
+		}
+	})
+	t.Run("created private", func(t *testing.T) {
+		f := newKindHarnessFixture(t)
+		fresh := filepath.Join(f.root, "fresh", "state")
+		f.env["HARNESS_STATE"] = fresh
+		if log, err := f.run(t, "down"); err != nil {
+			t.Fatalf("down on an empty state dir: %v\n%s", err, log)
+		}
+		info, err := os.Stat(fresh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o700 {
+			t.Errorf("state directory mode = %v, want 0700", info.Mode().Perm())
+		}
+	})
+}
+
+func TestKindHarnessReusesBdAndDoltOnlyWithAVerifiedChecksum(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *kindHarnessFixture)
+	}{
+		{"bd checksum mismatch", func(t *testing.T, f *kindHarnessFixture) {
+			f.options(t, map[string]any{"sha_mismatch": []string{"bd"}})
+		}},
+		{"dolt checksum mismatch", func(t *testing.T, f *kindHarnessFixture) {
+			f.options(t, map[string]any{"sha_mismatch": []string{"dolt"}})
+		}},
+		{"bd without a checksum record", func(t *testing.T, f *kindHarnessFixture) {
+			if err := os.Remove(filepath.Join(f.state, "bin", "bd.sha256")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newKindHarnessFixture(t)
+			tc.setup(t, f)
+			if _, err := f.run(t, "up"); err == nil {
+				t.Error("harness ran with a bd or dolt it could not verify")
+			}
+			if kindFixtureSawArg(f.calls(t), "kind", "create") {
+				t.Error("harness created a cluster before verifying its tools")
+			}
+		})
+	}
+}
+
+// An image is removed by the run's own tag, never by an ID the harness only
+// inferred from a before/after listing, which also names an image a concurrent
+// process created, and never forced.
+func TestKindHarnessRemovesOnlyImagesItTaggedAndNeverForcesRemoval(t *testing.T) {
+	f := newKindHarnessFixture(t)
+	if log, err := f.run(t, "all"); err != nil {
+		t.Fatalf("all: %v\n%s", err, log)
+	}
+	var removed int
+	for _, call := range f.calls(t) {
+		if call.Tool != "podman" || len(call.Args) == 0 || call.Args[0] != "rmi" {
+			continue
+		}
+		removed++
+		for _, arg := range call.Args[1:] {
+			if arg == "-f" || arg == "--force" {
+				t.Errorf("image removal is forced: %v", call.Args)
+			}
+			if strings.HasPrefix(arg, "sha256:") || strings.Contains(arg, "other-user") || strings.Contains(arg, "unrelated-user") {
+				t.Errorf("image removed by an inferred ID instead of this run's tag: %v", call.Args)
+			}
+		}
+	}
+	if removed == 0 {
+		t.Error("the run's own images were never removed")
+	}
+}
+
 type kindHarnessReportFixture struct {
-	Schema  string `json:"schema"`
-	Outcome string `json:"outcome"`
-	Mode    string `json:"mode"`
-	Engine  string `json:"engine"`
-	Smoke   struct {
+	Schema      string `json:"schema"`
+	Outcome     string `json:"outcome"`
+	Mode        string `json:"mode"`
+	Engine      string `json:"engine"`
+	FailedStage string `json:"failed_stage"`
+	Smoke       struct {
 		BeadID     string `json:"bead_id"`
 		Closed     bool   `json:"closed"`
 		VerifiedBy string `json:"verified_by"`
@@ -369,6 +655,13 @@ func newKindHarnessFixture(t *testing.T) *kindHarnessFixture {
 			if err := os.WriteFile(filepath.Join(dir, tool), []byte(stub), 0o755); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+	// bd and dolt are reused from the state dir only with a checksum record the
+	// harness can verify, as kind and kubectl are; the sha256sum double answers.
+	for _, tool := range []string{"bd", "dolt"} {
+		if err := os.WriteFile(filepath.Join(f.state, "bin", tool+".sha256"), []byte(strings.Repeat("0", 64)+"  "+tool+"\n"), 0o600); err != nil {
+			t.Fatal(err)
 		}
 	}
 	python, err := exec.LookPath("python3")
@@ -453,6 +746,17 @@ func kindFixtureSaw(calls []kindToolCallFixture, want ...string) bool {
 	return false
 }
 
+// kindFixtureSawArg reports whether tool was called with arg anywhere in its
+// argument list, as the subcommand or a flag value.
+func kindFixtureSawArg(calls []kindToolCallFixture, tool, arg string) bool {
+	for _, call := range calls {
+		if call.Tool == tool && slices.Contains(call.Args, arg) {
+			return true
+		}
+	}
+	return false
+}
+
 func kindFixtureMutates(call kindToolCallFixture) bool {
 	for _, arg := range call.Args {
 		if slices.Contains([]string{"delete", "rm", "rmi", "prune", "kill", "apply", "patch", "exec", "connect"}, arg) {
@@ -491,6 +795,12 @@ with (root / "calls.jsonl").open("a") as output: output.write(json.dumps(call) +
 state = root / "fake-resources.json"
 resources = json.loads(state.read_text()) if state.exists() else {}
 def save(): state.write_text(json.dumps(resources))
+def hangs(entry):
+    words = entry.split()
+    if not words or words[0] != tool: return False
+    rest = iter(args)
+    return all(word in rest for word in words[1:])
+if any(hangs(entry) for entry in options.get("hang", [])): time.sleep(3600)
 def after(flag, default=""):
     return args[args.index(flag)+1] if flag in args and args.index(flag)+1 < len(args) else default
 def diagnostic():
@@ -509,7 +819,11 @@ if tool == "date":
     else: print("00:00:00")
     sys.exit(0)
 if tool == "sha256sum":
-    if "-c" in args or "--check" in args: sys.exit(0)
+    if "-c" in args or "--check" in args:
+        files = [a for a in args if not a.startswith("-")]
+        listing = pathlib.Path(files[0]).read_text() if files and pathlib.Path(files[0]).exists() else sys.stdin.read()
+        names = [pathlib.Path(line.split(None, 1)[1].strip()).name.removesuffix(".tmp") for line in listing.splitlines() if len(line.split(None, 1)) == 2]
+        sys.exit(1 if any(name in options.get("sha_mismatch", []) for name in names) else 0)
     os.execv("/usr/bin/sha256sum", ["sha256sum"] + args)
 if tool in ("sleep", "go", "make", "br", "dolt"): sys.exit(0)
 if tool == "git":
@@ -539,7 +853,11 @@ if tool == "kind":
     sys.exit(0)
 if tool in ("docker", "podman"):
     if "build" in args and options.get("build_failure"): sys.exit(21)
-    if args and args[0] == "images": print("sha256:unrelated-user-image")
+    if args and args[0] == "build": resources["built"] = True; save()
+    if args and args[0] == "images":
+        print("sha256:unrelated-user-image")
+        # an image another process on the host created while this run built
+        if resources.get("built"): print("sha256:concurrent-other-user-image")
     elif args and args[0] == "inspect":
         if options.get("existing_registry") or resources.get("registry"): print("{}")
         else: sys.exit(1)

@@ -249,7 +249,7 @@ func TestKindSmokeSummaryDistinguishesAllowedPRSkipFromMissingSmoke(t *testing.T
 		t.Run(tc.event+"/route="+tc.route+"/smoke="+tc.smoke+"/report="+strconv.FormatBool(tc.report), func(t *testing.T) {
 			dir := kindSmokeSandbox(t)
 			ctx := kindSmokeContext(tc.event)
-			ctx["runner.temp"] = dir
+			ctx["runner.temp"], ctx["github.workspace"] = dir, dir
 			ctx["needs.smoke.result"] = tc.smoke
 			for name := range wf.Jobs["route"].Outputs {
 				if !strings.HasPrefix(name, "runner_") {
@@ -261,9 +261,10 @@ func TestKindSmokeSummaryDistinguishesAllowedPRSkipFromMissingSmoke(t *testing.T
 				"GITHUB_RUN_ID": "41", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_SHA": strings.Repeat("a", 40),
 				"GITHUB_REF": ghString(ctx["github.ref"]), "GITHUB_REPOSITORY": "gastownhall/gascity",
 				"GITHUB_STEP_SUMMARY": filepath.Join(dir, "summary.md"), "GITHUB_OUTPUT": filepath.Join(dir, "output"),
-				"PYTHONDONTWRITEBYTECODE": "1",
+				"PYTHONDONTWRITEBYTECODE": "1", "GITHUB_ENV": filepath.Join(dir, "github_env"),
 			}
 			maps.Copy(env, kindSmokeEnvironment(t, ctx, wf.Env, wf.Jobs["summary"].Env))
+			maps.Copy(env, kindSmokeExported(t, wf.Jobs["summary"], ctx, dir, env))
 			if tc.report {
 				kindSmokeSeedDownloadedReport(t, wf, ctx, env, dir)
 			}
@@ -405,11 +406,15 @@ func TestKindSmokeBoundsConcurrencyAndArtifactRetention(t *testing.T) {
 			}
 			ctx := kindSmokeContext("pull_request")
 			ctx["runner.temp"], ctx["github.workspace"] = "/tmp/kind-workflow", "/tmp/kind-workspace"
-			kindSmokeEnvironment(t, ctx, wf.Env, job.Env)
+			layers := kindSmokeEnvironment(t, ctx, wf.Env, job.Env)
+			maps.Copy(layers, kindSmokeExported(t, job, ctx, t.TempDir(), layers))
 			reportDir := ghString(ctx["env.HARNESS_REPORT_DIR"])
 			if reportDir == "" {
 				t.Error("workflow must bind its sanitized HARNESS_REPORT_DIR to artifact selection")
 				continue
+			}
+			if !strings.HasPrefix(reportDir, "/tmp/kind-workflow/") {
+				t.Errorf("HARNESS_REPORT_DIR = %q, want a path under runner.temp (a missing runner context renders empty)", reportDir)
 			}
 			for _, path := range strings.Split(interpolateGHTyped(t, step.With["path"], ctx), "\n") {
 				path = strings.TrimSpace(path)
@@ -579,7 +584,12 @@ func kindSmokeEnvironment(t *testing.T, ctx map[string]any, layers ...map[string
 	t.Helper()
 	env := map[string]string{}
 	for _, layer := range layers {
+		// Workflow- and job-level env are evaluated before any runner exists:
+		// GitHub offers them no runner context, so an expression over one
+		// renders empty there. Model that, instead of handing every layer the
+		// step-level context.
 		before := maps.Clone(ctx)
+		maps.DeleteFunc(before, func(key string, _ any) bool { return strings.HasPrefix(key, "runner.") })
 		for key, expression := range layer {
 			value := interpolateGHTyped(t, expression, before)
 			env[key], ctx["env."+key] = value, value
@@ -642,4 +652,192 @@ PY
 		t.Fatal(fmt.Errorf("parse path match result: %w", err))
 	}
 	return matches
+}
+
+// kindSmokeExported runs a job's steps that append to GITHUB_ENV, in order and
+// as Actions does (the file is read after each step), and returns the
+// variables they export. Later steps see them in ctx as env.<NAME>.
+func kindSmokeExported(t *testing.T, job kindSmokeJob, ctx map[string]any, dir string, base map[string]string) map[string]string {
+	t.Helper()
+	exported := map[string]string{}
+	file := filepath.Join(dir, "github_env_export")
+	for _, step := range job.Steps {
+		if !strings.Contains(step.Run, "GITHUB_ENV") || !kindSmokeIf(t, step.If, ctx) {
+			continue
+		}
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env := maps.Clone(base)
+		maps.Copy(env, exported)
+		env["GITHUB_ENV"] = file
+		env["RUNNER_TEMP"] = ghString(ctx["runner.temp"])
+		env["GITHUB_WORKSPACE"] = ghString(ctx["github.workspace"])
+		for key, value := range step.Env {
+			env[key] = interpolateGHTyped(t, value, ctx)
+		}
+		if log, err := runWorkflowStepScript(t, dir, interpolateGHTyped(t, step.Run, ctx), env); err != nil {
+			t.Fatalf("step %q that exports to GITHUB_ENV failed: %v\n%s", step.Name, err, log)
+		}
+		body, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(body), "\n") {
+			if line == "" {
+				continue
+			}
+			key, value, ok := strings.Cut(line, "=")
+			if !ok || strings.Contains(key, "<<") {
+				t.Fatalf("step %q wrote %q to GITHUB_ENV; only NAME=value lines are modeled", step.Name, line)
+			}
+			exported[key], ctx["env."+key] = value, value
+		}
+	}
+	return exported
+}
+
+// kindSmokeContextAvailability is the documented table of which contexts each
+// workflow key may use (docs.github.com, "Contexts" > "Context availability").
+// actionlint enforces the same table; no gate here runs actionlint, so this
+// is the check that fails on a runner.temp in a workflow- or job-level env.
+func kindSmokeContextAvailability(path []string) (map[string]bool, bool) {
+	set := func(names ...string) map[string]bool {
+		m := map[string]bool{}
+		for _, name := range names {
+			m[name] = true
+		}
+		return m
+	}
+	switch {
+	case len(path) == 0 || path[0] == "on" || path[0] == "permissions" || path[0] == "defaults":
+		return nil, false
+	case path[0] == "name" || path[0] == "run-name":
+		return set("github", "inputs", "vars"), true
+	case path[0] == "concurrency":
+		return set("github", "inputs", "vars"), true
+	case path[0] == "env":
+		return set("github", "secrets", "inputs", "vars"), true
+	case path[0] != "jobs" || len(path) < 3:
+		return nil, false
+	}
+	switch key := path[2]; key {
+	case "if":
+		return set("github", "needs", "vars", "inputs"), true
+	case "env":
+		return set("github", "needs", "strategy", "matrix", "vars", "secrets", "inputs"), true
+	case "outputs":
+		return set("github", "needs", "strategy", "matrix", "job", "runner", "env", "vars", "secrets", "steps", "inputs"), true
+	case "steps":
+		if len(path) < 5 {
+			return nil, false
+		}
+		if path[4] == "if" {
+			return set("github", "needs", "strategy", "matrix", "job", "runner", "env", "vars", "steps", "inputs"), true
+		}
+		return set("github", "needs", "strategy", "matrix", "job", "runner", "env", "vars", "secrets", "steps", "inputs"), true
+	case "name", "runs-on", "timeout-minutes", "strategy", "continue-on-error", "concurrency", "uses", "with", "environment":
+		return set("github", "needs", "strategy", "matrix", "vars", "inputs"), true
+	}
+	return nil, false
+}
+
+var (
+	kindSmokeContextName = regexp.MustCompile(`(?:^|[^A-Za-z0-9_.\-])(github|runner|env|vars|secrets|inputs|needs|strategy|matrix|job|steps)(?:[.\[]|$|[^A-Za-z0-9_\-])`)
+	kindSmokeQuoted      = regexp.MustCompile(`'(?:[^']|'')*'`)
+)
+
+func TestKindSmokeWorkflowUsesOnlyContextsAvailableAtEachKey(t *testing.T) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(readFile(t, repoRoot(t), ".github/workflows/"+kindSmokeWorkflowFile)), &doc); err != nil {
+		t.Fatal(err)
+	}
+	var checked int
+	var walk func(node *yaml.Node, path []string)
+	walk = func(node *yaml.Node, path []string) {
+		switch node.Kind {
+		case yaml.DocumentNode:
+			for _, child := range node.Content {
+				walk(child, path)
+			}
+		case yaml.MappingNode:
+			for i := 0; i+1 < len(node.Content); i += 2 {
+				walk(node.Content[i+1], append(slices.Clone(path), node.Content[i].Value))
+			}
+		case yaml.SequenceNode:
+			for i, child := range node.Content {
+				walk(child, append(slices.Clone(path), strconv.Itoa(i)))
+			}
+		case yaml.ScalarNode:
+			allowed, ok := kindSmokeContextAvailability(path)
+			if !ok {
+				return
+			}
+			var expressions []string
+			for _, match := range ghInterpolation.FindAllStringSubmatch(node.Value, -1) {
+				expressions = append(expressions, match[1])
+			}
+			if last := path[len(path)-1]; last == "if" && !strings.Contains(node.Value, "${{") {
+				expressions = append(expressions, node.Value)
+			}
+			for _, expression := range expressions {
+				checked++
+				expression = kindSmokeQuoted.ReplaceAllString(expression, "''")
+				for _, match := range kindSmokeContextName.FindAllStringSubmatch(expression, -1) {
+					if !allowed[match[1]] {
+						t.Errorf("%s uses the %q context; GitHub does not provide it at this key (actionlint: context %q is not allowed here). Export the value from a step through GITHUB_ENV instead", strings.Join(path, "."), match[1], match[1])
+					}
+				}
+			}
+		}
+	}
+	walk(&doc, nil)
+	if checked == 0 {
+		t.Fatal("no workflow expression was checked; the context walk is broken")
+	}
+}
+
+// The report and state directories hold paths only the runner knows, so a step
+// exports them before anything uses them. Neither may sit in the workspace,
+// which is the docker build context.
+func TestKindSmokeExportsRunnerPathsFromAStepBeforeTheyAreUsed(t *testing.T) {
+	wf := readKindSmokeWorkflow(t)
+	for jobID, want := range map[string][]string{"smoke": {"HARNESS_REPORT_DIR", "HARNESS_STATE"}, "summary": {"HARNESS_REPORT_DIR"}} {
+		t.Run(jobID, func(t *testing.T) {
+			job := wf.Jobs[jobID]
+			ctx := kindSmokeContext("pull_request")
+			ctx["runner.temp"], ctx["github.workspace"] = "/runner/_temp", "/runner/work/gascity"
+			base := kindSmokeEnvironment(t, ctx, wf.Env, job.Env)
+			exported := kindSmokeExported(t, job, ctx, t.TempDir(), base)
+			for _, name := range want {
+				value := exported[name]
+				if value == "" {
+					t.Errorf("%s: no step exports %s through GITHUB_ENV", jobID, name)
+					continue
+				}
+				if !strings.HasPrefix(value, "/runner/_temp/") {
+					t.Errorf("%s: %s = %q, want a path under RUNNER_TEMP", jobID, name, value)
+				}
+				if strings.HasPrefix(value, "/runner/work/gascity") {
+					t.Errorf("%s: %s = %q is inside the workspace, the docker build context", jobID, name, value)
+				}
+			}
+			if jobID == "smoke" {
+				state, report := exported["HARNESS_STATE"], exported["HARNESS_REPORT_DIR"]
+				if state != "" && report != "" && (strings.HasPrefix(state+"/", report+"/") || strings.HasPrefix(report+"/", state+"/")) {
+					t.Errorf("HARNESS_STATE %q and HARNESS_REPORT_DIR %q nest; the uploaded report would carry the kubeconfig", state, report)
+				}
+			}
+			exporter := slices.IndexFunc(job.Steps, func(step kindSmokeStep) bool { return strings.Contains(step.Run, "GITHUB_ENV") })
+			if exporter < 0 {
+				t.Fatalf("%s has no step that exports to GITHUB_ENV", jobID)
+			}
+			for i, step := range job.Steps {
+				text := step.Run + strings.Join(slices.Collect(maps.Values(step.With)), "\n") + strings.Join(slices.Collect(maps.Values(step.Env)), "\n")
+				if i < exporter && strings.Contains(text, "HARNESS_") {
+					t.Errorf("%s step %d (%s) uses a HARNESS_ path before step %d exports it", jobID, i, step.Name, exporter)
+				}
+			}
+		})
+	}
 }

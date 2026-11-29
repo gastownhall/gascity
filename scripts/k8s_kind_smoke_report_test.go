@@ -240,6 +240,84 @@ func TestKindSmokeRemovalRequiresPassingRelevantPath(t *testing.T) {
 	}
 }
 
+// A removal experiment that fails at the stage an entry belongs to is the only
+// evidence that the workaround is still needed. Without any experiment the
+// report says "not measured" instead of printing a zero that reads as a result.
+func TestKindSmokeVerifiedNeededComesFromAFailedRemovalExperimentAtItsStage(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		stage       string
+		failedStage string
+		exercised   bool
+		result      string
+		verified    bool
+		measured    bool
+	}{
+		{"fails at the entry's stage", "deploy", "deploy", true, "fail", true, true},
+		{"fails at one stage of a multi-stage entry", "up (kind containerd registry patch + local registry), push", "push", true, "fail", true, true},
+		{"fails at another stage", "deploy", "city", true, "fail", false, true},
+		{"fails without reaching the path", "deploy", "deploy", false, "fail", false, true},
+		{"passes without the workaround", "deploy", "", true, "pass", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inventory := kindReportInventoryFixture()
+			inventory["entries"].([]any)[0].(map[string]any)["stage"] = tc.stage
+			run := kindReportRunFixture("probe")
+			run["failed_stage"] = tc.failedStage
+			if tc.result == "fail" {
+				run["outcome"] = "fail"
+			}
+			run["workaround_evidence"] = map[string]any{
+				"alpha": map[string]any{"applied": false, "without_workaround": true, "exercised": tc.exercised, "result": tc.result, "sha": strings.Repeat("a", 40), "mode": "probe"},
+			}
+			got := callKindReportFixture(t, "build_report", map[string]any{"inventory": inventory, "source": kindReportSourceFixture, "run": run})
+			if got.Error != "" {
+				t.Fatal(got.Error)
+			}
+			workarounds := kindReportMap(t, got.Value["workarounds"])
+			verified := kindReportIDs(t, workarounds["verified_needed"])
+			if (strings.Join(verified, ",") == "alpha") != tc.verified {
+				t.Errorf("verified_needed = %v, want alpha present = %t", verified, tc.verified)
+			}
+			counts := kindReportMap(t, workarounds["counts"])
+			if counts["verified_needed"] != float64(len(verified)) {
+				t.Errorf("verified_needed count = %v for ids %v", counts["verified_needed"], verified)
+			}
+			if workarounds["verified_needed_measured"] != tc.measured {
+				t.Errorf("verified_needed_measured = %v, want %t", workarounds["verified_needed_measured"], tc.measured)
+			}
+		})
+	}
+}
+
+func TestKindSmokeVerifiedNeededIsNotMeasuredWithoutARemovalExperiment(t *testing.T) {
+	got := callKindReportFixture(t, "build_report", map[string]any{"inventory": kindReportInventoryFixture(), "source": kindReportSourceFixture, "run": kindReportRunFixture("probe")})
+	if got.Error != "" {
+		t.Fatal(got.Error)
+	}
+	if kindReportMap(t, got.Value["workarounds"])["verified_needed_measured"] != false {
+		t.Error("a run with no removal experiment claims to have measured verified-needed")
+	}
+	summary := callKindReportFixture(t, "markdown", map[string]any{"report": got.Value})
+	if summary.Error != "" {
+		t.Fatal(summary.Error)
+	}
+	text, _ := summary.Value["text"].(string)
+	if strings.Contains(text, "verified needed: 0") {
+		t.Errorf("summary prints an unmeasured quantity as zero:\n%s", text)
+	}
+	if !strings.Contains(text, "verified needed: not measured") {
+		t.Errorf("summary does not say verified-needed was not measured:\n%s", text)
+	}
+	readme, err := os.ReadFile(filepath.Join(repoRoot(t), "contrib/k8s/kind/README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(readme), "not measured") {
+		t.Error("README does not tell a reader that verified-needed is unmeasured outside a removal experiment")
+	}
+}
+
 func TestKindSmokeReportRejectsMissingDuplicateAndMalformedInventoryIDs(t *testing.T) {
 	for _, tc := range []struct {
 		name, source string
@@ -320,6 +398,8 @@ spec.loader.exec_module(module)
 try:
     if case["operation"] == "derive":
         value = module.derive(case["source"])
+    elif case["operation"] == "markdown":
+        value = {"text": module.render_markdown(case["report"])}
     else:
         value = module.build_report(case["inventory"], case["source"], case["run"])
     print(json.dumps({"value": value, "error": ""}))
