@@ -1689,17 +1689,22 @@ func TestConfigWarnWriter(t *testing.T) {
 	}
 }
 
-// The suspend help must describe what the reconciler does to a live session of
-// a suspended template: it drains it unless the session still holds open
+// The suspend help must describe what happens to a live session of a suspended
+// template: the reconciler drains it unless the session still holds open
 // assigned work (TestAllocator_UndesiredSuspendedAgentDrainsAsSuspended,
-// session_reconciler.go's "suspended" drain). It used to say existing sessions
-// continue running.
+// session_reconciler.go's "suspended" drain), and "gc hook --claim" answers
+// with a drain instead of claiming work
+// (TestHookCommandClaimSuspendedAgentAcknowledgesDrainBeforeClaim). It used to
+// say existing sessions continue running.
 func TestAgentSuspendHelpSaysLiveSessionsDrain(t *testing.T) {
 	long := newAgentSuspendCmd(io.Discard, io.Discard).Long
 	if strings.Contains(long, "continue running") {
 		t.Fatalf("suspend help still says existing sessions continue running:\n%s", long)
 	}
-	if !strings.Contains(long, "drained unless it still holds") {
+	if !strings.Contains(long, "drains a live session unless it") {
 		t.Fatalf("suspend help does not say a live session is drained unless it holds open assigned work:\n%s", long)
+	}
+	if !strings.Contains(long, "gc hook --claim") {
+		t.Fatalf("suspend help does not say gc hook --claim refuses work while suspended:\n%s", long)
 	}
 }
