@@ -165,7 +165,11 @@ func TestDisableAndPurgeBoundsInitialAndPostUploaderStateLocks(t *testing.T) {
 
 	t.Run("post-uploader state lock", func(t *testing.T) {
 		home, service, _ := newRecordServiceFixture(t, testEventIDThree)
-		service.deps.disableStateWait = 100 * time.Millisecond
+		// The initial state lock is uncontended and must be acquired, so it gets a
+		// floor-sized bound (TESTING.md "Test deadline rule"); only the final wait,
+		// which this test holds the lock against, is the 100ms subject.
+		service.deps.disableStateWait = 2 * testutil.GoroutineRaceTimeout
+		service.deps.disableFinalStateWait = 100 * time.Millisecond
 		atUploader := make(chan struct{})
 		releaseUploaderAttempt := make(chan struct{})
 		service.deps.beforeDisableUploaderLock = func() {
@@ -188,7 +192,14 @@ func TestDisableAndPurgeBoundsInitialAndPostUploaderStateLocks(t *testing.T) {
 			t.Fatal(err)
 		}
 		close(releaseUploaderAttempt)
-		outcome := receivePurgeCall(t, call)
+		// Within the floor: only the 100ms final bound can end the wait this early;
+		// the initial bound (20s) and the default (12s) cannot.
+		var outcome purgeCallResult
+		select {
+		case outcome = <-call:
+		case <-time.After(testutil.GoroutineRaceTimeout):
+			t.Fatal("post-uploader state wait outlived its 100ms bound")
+		}
 		requirePurgeErrorClass(t, outcome.err, PurgeErrorStorage)
 		if outcome.result.Outcome != PurgeCleanupPending || !outcome.result.DisabledDurable {
 			t.Fatalf("post-uploader state timeout = %+v err=%v", outcome.result, outcome.err)
@@ -207,7 +218,8 @@ func TestDisableAndPurgeBoundsInitialAndPostUploaderStateLocks(t *testing.T) {
 
 	t.Run("post-uploader state lock after a slow initial lock", func(t *testing.T) {
 		home, service, _ := newRecordServiceFixture(t, testEventIDThree)
-		service.deps.disableStateWait = 100 * time.Millisecond
+		service.deps.disableStateWait = 2 * testutil.GoroutineRaceTimeout
+		service.deps.disableFinalStateWait = 100 * time.Millisecond
 		// One slow syscall on the uncontended initial state lock, standing in for a
 		// loaded host: the hook runs before the lock's deadline check.
 		var slowed atomic.Bool
@@ -245,7 +257,12 @@ func TestDisableAndPurgeBoundsInitialAndPostUploaderStateLocks(t *testing.T) {
 			t.Fatal(err)
 		}
 		close(releaseUploaderAttempt)
-		outcome := receivePurgeCall(t, call)
+		var outcome purgeCallResult
+		select {
+		case outcome = <-call:
+		case <-time.After(testutil.GoroutineRaceTimeout):
+			t.Fatal("post-uploader state wait outlived its 100ms bound")
+		}
 		requirePurgeErrorClass(t, outcome.err, PurgeErrorStorage)
 		if outcome.result.Outcome != PurgeCleanupPending || !outcome.result.DisabledDurable {
 			t.Fatalf("post-uploader state timeout = %+v err=%v", outcome.result, outcome.err)
