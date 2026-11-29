@@ -27,6 +27,7 @@ go_test(
         "idprefix_test.go",
         "import_test.go",
         "payload_blind_test.go",
+        "skipped_rows_test.go",
         "testenv_import_test.go",
     ],
     data = glob(
