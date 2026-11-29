@@ -188,7 +188,7 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 			for _, row := range page.Items {
 				bead, err := beadFromNativeIssueRow(row)
 				if err != nil {
-					if isNativeIssueMetadataParseError(err) {
+					if _, skip := nativeRowSkipToken(err); skip {
 						continue
 					}
 					return err

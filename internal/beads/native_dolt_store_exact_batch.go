@@ -120,7 +120,7 @@ func (s *NativeDoltStore) exactBatchChunk(ctx context.Context, storage beadslib.
 		}
 		bead, err := beadFromNativeIssueDetails(&issueops.IssueDetails{Issue: *row.Issue, Labels: row.Labels}, anchor)
 		if err != nil {
-			if isNativeIssueMetadataParseError(err) {
+			if _, skip := nativeRowSkipToken(err); skip {
 				continue
 			}
 			return nil, err

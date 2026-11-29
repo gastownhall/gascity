@@ -110,6 +110,7 @@ go_library(
         "bead_policy_store_cache_stats.go",
         "bead_policy_store_graph_ready.go",
         "bead_policy_store_guarded_batch.go",
+        "bead_policy_store_skipped_rows.go",
         "bead_worktree_liveness.go",
         "bead_worktree_liveness_fallback.go",
         "bead_worktree_reaper.go",

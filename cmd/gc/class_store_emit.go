@@ -912,6 +912,15 @@ func (s *emittingClassStore) Count(ctx context.Context, query beads.ListQuery, e
 	return counter.Count(ctx, query, excludeTypes...)
 }
 
+// SkippedRows forwards the inner store's skipped-row report. Emission has
+// nothing to say about which rows a read leaves out, so the answer passes
+// through; an inner store with no report answers beads.ErrSkippedRowsUnsupported
+// rather than an empty set, so the wrapper never turns "cannot say" into "none
+// skipped".
+func (s *emittingClassStore) SkippedRows(ctx context.Context) (map[string]string, error) {
+	return beads.SkippedRowsOf(ctx, s.Store)
+}
+
 // ReadOnly forwards the inner store's mutation fence.
 //
 // A store that has none answers false, which is the honest answer for every

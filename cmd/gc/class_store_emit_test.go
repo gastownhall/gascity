@@ -1772,6 +1772,10 @@ func TestEmittingClassStoreOverClaimsArePinnedPerEngine(t *testing.T) {
 			// which reads a store without the capability whole and reports
 			// ordered=false: the path a caller takes when the wrapper lacks it.
 			"ReadOnly", "ReadyOrdered", "SawRows",
+			// SkippedRows over a SQLite binding answers
+			// beads.ErrSkippedRowsUnsupported, never an empty report: SQLite
+			// skips no row List reads, but the emitter cannot say so for it.
+			"SkippedRows",
 			"SupportsEphemeralGraphApply", "TransferIfCurrent", "WaitForParentProjection",
 		},
 	}
@@ -1797,6 +1801,22 @@ func TestEmittingClassStoreOverClaimsArePinnedPerEngine(t *testing.T) {
 		if !slices.Equal(got, sorted) {
 			t.Errorf("the emitter claims %v that %s lacks, pinned %v: check each new claim answers over %s as its absence would, then update the pin", got, engine, sorted, engine)
 		}
+	}
+}
+
+// TestEmittingClassStoreSkippedRowsOverSQLiteIsUnsupportedNotEmpty pins the
+// over-claim's answer: a binding with no skipped-row report is reported as
+// unable to say, so a diagnostic never prints "none skipped" for a store that
+// was never asked.
+func TestEmittingClassStoreSkippedRowsOverSQLiteIsUnsupportedNotEmpty(t *testing.T) {
+	engine := splittest.NewClassStore(t, config.BeadClassGraph)
+	wrapped := splitClassRoutes(engine).withCLIEmission(t.TempDir()).stores[coordclass.ClassGraph]
+	rows, err := beads.SkippedRowsOf(context.Background(), wrapped)
+	if !errors.Is(err, beads.ErrSkippedRowsUnsupported) {
+		t.Fatalf("SkippedRows over a SQLite binding = (%v, %v), want beads.ErrSkippedRowsUnsupported", rows, err)
+	}
+	if rows != nil {
+		t.Errorf("the refusal carried rows %v; a store that cannot answer reports nothing", rows)
 	}
 }
 

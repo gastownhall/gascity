@@ -98,6 +98,7 @@ var nativeStoreMethodKinds = map[string]nativeStoreMethodKind{
 	"DepMetadata":                 nativeStoreRead,
 	"DepMetadataBatch":            nativeStoreRead,
 	"SawRows":                     nativeStoreRead,
+	"SkippedRows":                 nativeStoreRead,
 	"IDPrefix":                    nativeStoreLifecycle,
 	"AtomicTx":                    nativeStoreLifecycle,
 	"SupportsEphemeralGraphApply": nativeStoreLifecycle,

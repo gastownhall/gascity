@@ -111,7 +111,13 @@ func stripExecEnvKey(key string) bool {
 // called with contract flags, exit code 2 means the invocation was rejected and
 // must surface as an error instead of silently returning empty data.
 func (s *Store) run(stdinData []byte, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
+	return s.runContext(context.Background(), stdinData, args...)
+}
+
+// runContext is run bounded by parent as well as the store's timeout, so a
+// caller's cancellation kills the script instead of waiting out the timeout.
+func (s *Store) runContext(parent context.Context, stdinData []byte, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, s.timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, s.script, args...)
@@ -188,32 +194,82 @@ func parseBead(data string) (beads.Bead, error) {
 // parseBeadList parses a JSON array of beads. Returns empty slice for
 // empty input (not nil).
 func parseBeadList(data string) ([]beads.Bead, error) {
+	list, _, err := parseBeadRows(data)
+	return list, err
+}
+
+// execRowSkipToken is the one decision of which row errors a list read drops a
+// row for: a non-string gc.exclude_claimants (beads.ErrMetadataParse) makes
+// the row unreadable, so it is skipped rather than failing the list. List and
+// SkippedRows both ask it. The token is a closed reason, never the error's
+// text.
+func execRowSkipToken(err error) (string, bool) {
+	if errors.Is(err, beads.ErrMetadataParse) {
+		return beads.SkippedRowExcludeClaimantsNotString, true
+	}
+	return "", false
+}
+
+// parseBeadRows parses a JSON array of beads into the readable rows and the
+// non-closed unreadable ones, as ID to reason token. An unreadable row is
+// skipped (and cannot be claimed) rather than failing the whole list, matching
+// the native store; it is reported only while it is not closed.
+func parseBeadRows(data string) ([]beads.Bead, map[string]string, error) {
 	if data == "" {
-		return []beads.Bead{}, nil
+		return []beads.Bead{}, nil, nil
 	}
 	var ws []beadWire
 	if err := json.Unmarshal([]byte(data), &ws); err != nil {
-		return nil, fmt.Errorf("parsing JSON: %w", err)
+		return nil, nil, fmt.Errorf("parsing JSON: %w", err)
 	}
 	result := make([]beads.Bead, 0, len(ws))
+	var skipped map[string]string
 	for i := range ws {
 		b, err := ws[i].toBead()
 		if err != nil {
-			if errors.Is(err, beads.ErrMetadataParse) {
-				// Match the native store: a bead with unparseable metadata is
-				// unreadable, so it is skipped (and cannot be claimed) rather
-				// than failing the whole list.
+			if token, skip := execRowSkipToken(err); skip {
+				if ws[i].Status != "closed" {
+					if skipped == nil {
+						skipped = map[string]string{}
+					}
+					skipped[ws[i].ID] = token
+				}
 				continue
 			}
 			id := ws[i].ID
 			if id == "" {
 				id = fmt.Sprintf("#%d", i)
 			}
-			return nil, fmt.Errorf("parsing bead %s: %w", id, err)
+			return nil, nil, fmt.Errorf("parsing bead %s: %w", id, err)
 		}
 		result = append(result, b)
 	}
-	return result, nil
+	return result, skipped, nil
+}
+
+var _ beads.SkippedRowReporter = (*Store)(nil)
+
+// SkippedRows reports the non-closed rows List leaves out because their
+// gc.exclude_claimants value is not a string (beads.SkippedRowReporter). It
+// runs the script's read-only `list` operation, the one an unfiltered List
+// runs, and reads nothing else. A canceled or failed script is an error, never
+// an empty report.
+func (s *Store) SkippedRows(ctx context.Context) (map[string]string, error) {
+	out, err := s.runContext(ctx, nil, "list")
+	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, fmt.Errorf("exec beads skipped rows: %w", cerr)
+		}
+		return nil, fmt.Errorf("exec beads skipped rows: %w", err)
+	}
+	_, skipped, err := parseBeadRows(out)
+	if err != nil {
+		return nil, fmt.Errorf("exec beads skipped rows: %w", err)
+	}
+	if skipped == nil {
+		skipped = map[string]string{}
+	}
+	return skipped, nil
 }
 
 // decodeOptionalBead validates a script's echoed bead when stdout is JSON.

@@ -142,6 +142,7 @@ var capabilityProbes = []capabilityProbe{
 	readProbe[beads.CacheStatsReporter]("CacheStatsReporter"),
 	readProbe[beads.CacheLivenessReporter]("CacheLivenessReporter"),
 	readProbe[beads.CachedLister]("CachedLister"),
+	readProbe[beads.SkippedRowReporter]("SkippedRowReporter"),
 }
 
 // RunClassHandleReachConformance checks capability reach through typed handles

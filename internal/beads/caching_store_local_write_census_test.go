@@ -43,6 +43,7 @@ var localWriteCensusExempt = map[string]string{
 	"CachingStore.ReadyOrdered":                          "read",
 	"CachingStore.ReadyPreferCache":                      "read",
 	"CachingStore.SawRows":                               "read",
+	"CachingStore.SkippedRows":                           "read",
 	"CachingStore.Stats":                                 "read",
 	"CachingStore.Stopped":                               "read",
 	"CachingStore.StrandsAbsentTargets":                  "read",
