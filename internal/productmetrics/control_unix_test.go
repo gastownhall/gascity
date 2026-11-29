@@ -204,6 +204,59 @@ func TestDisableAndPurgeBoundsInitialAndPostUploaderStateLocks(t *testing.T) {
 			t.Fatal(closeErr)
 		}
 	})
+
+	t.Run("post-uploader state lock after a slow initial lock", func(t *testing.T) {
+		home, service, _ := newRecordServiceFixture(t, testEventIDThree)
+		service.deps.disableStateWait = 100 * time.Millisecond
+		// One slow syscall on the uncontended initial state lock, standing in for a
+		// loaded host: the hook runs before the lock's deadline check.
+		var slowed atomic.Bool
+		prior := service.deps.storageHooks.beforeMetadataAttempt
+		service.deps.storageHooks.beforeMetadataAttempt = func(path string) error {
+			if filepath.Base(path) == stateLockName && slowed.CompareAndSwap(false, true) {
+				time.Sleep(250 * time.Millisecond)
+			}
+			if prior != nil {
+				return prior(path)
+			}
+			return nil
+		}
+		atUploader := make(chan struct{})
+		releaseUploaderAttempt := make(chan struct{})
+		service.deps.beforeDisableUploaderLock = func() {
+			close(atUploader)
+			<-releaseUploaderAttempt
+		}
+		call := startDisableAndPurge(t, service)
+		select {
+		case <-atUploader:
+		case early := <-call:
+			t.Fatalf("DisableAndPurge returned before the uploader phase: %v", early.err)
+		case <-time.After(hangBudget):
+			t.Fatal("off did not reach uploader phase")
+		}
+		pending := readStateFixture(t, home)
+		if pending.Preference != preferenceDisabled || pending.CleanupKind != cleanupDisable {
+			t.Fatalf("post-uploader contention state = %#v", pending)
+		}
+		root := mustOpenMutableRoot(t, home)
+		locked, err := root.acquireLock(context.Background(), stateLockName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		close(releaseUploaderAttempt)
+		outcome := receivePurgeCall(t, call)
+		requirePurgeErrorClass(t, outcome.err, PurgeErrorStorage)
+		if outcome.result.Outcome != PurgeCleanupPending || !outcome.result.DisabledDurable {
+			t.Fatalf("post-uploader state timeout = %+v err=%v", outcome.result, outcome.err)
+		}
+		if after := readStateFixture(t, home); after != pending {
+			t.Fatalf("post-uploader timeout changed owner:\nbefore=%#v\nafter=%#v", pending, after)
+		}
+		if closeErr := errors.Join(locked.Release(), root.Close()); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+	})
 }
 
 func TestDisableAndPurgeBlockedUploaderConvergesAndCleanDisabledCrossesBarrier(t *testing.T) {
