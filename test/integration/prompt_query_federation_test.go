@@ -30,8 +30,9 @@ const (
 )
 
 // promptQuerySetupTimeout bounds each lifecycle command (gc init, gc rig add)
-// of setUpPromptQueryFederationCity.
-const promptQuerySetupTimeout = integrationGCDoltCommandTimeout
+// of setUpPromptQueryFederationCity: the product's own wait budget plus margin
+// for process start and teardown.
+const promptQuerySetupTimeout = config.DefaultStartReadyTimeout + 2*time.Minute
 
 // TestPromptQuerySetupTimeoutCoversProductWaits pins the setup deadline to the
 // product's own wait budget (ga-dqu2v4kt): gc init and gc rig add wait up to
@@ -62,7 +63,7 @@ func setUpPromptQueryFederationCity(t *testing.T) (cityDir, rigDir, qualifiedNam
 	registerIntegrationDoltSQLServerCleanup(t, cityDir)
 
 	out, err := retryOnDoltDirtyTableMigrationRace(func() (string, error) {
-		return runGCDoltWithEnv(env, "", "init",
+		return runCommand("", env, promptQuerySetupTimeout, gcBinary, "init",
 			"--skip-provider-readiness",
 			"--providers", "codex",
 			"--default-provider", "codex",
@@ -85,7 +86,7 @@ func setUpPromptQueryFederationCity(t *testing.T) (cityDir, rigDir, qualifiedNam
 		t.Fatalf("creating rig dir: %v", err)
 	}
 	out, err = retryOnDoltDirtyTableMigrationRace(func() (string, error) {
-		return gcDolt(cityDir, "rig", "add", rigDir)
+		return gcDoltWithTimeout(cityDir, promptQuerySetupTimeout, "rig", "add", rigDir)
 	})
 	if err != nil {
 		t.Fatalf("gc rig add failed: %v\noutput: %s", err, out)
