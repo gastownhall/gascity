@@ -1984,6 +1984,7 @@ go_test(
         "init_bd_version_range_test.go",
         "init_existing_store_test.go",
         "init_from_hosted_dolt_test.go",
+        "init_hosted_dolt_first_start_integration_test.go",
         "init_hosted_dolt_selector_test.go",
         "init_hosted_dolt_test.go",
         "init_identity_failure_test.go",
