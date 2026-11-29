@@ -1306,14 +1306,18 @@ func unclaimWorkAssignedToRetiredSessionBeadVia(
 
 // releaseDrainAckClaims gives back every in_progress WORK bead this session
 // still holds when it acknowledges drain, except the claims it keeps as the
-// seat's started work (releaseDrainAck's policy, PHASE1-2 §6.5).
+// seat's started work (releaseDrainAck's policy, PHASE1-2 §6.5) and the
+// claims a formula pinned to the seat, on no dispatch hold (seatBound), which
+// the seat resumes once the assigned-work wake restarts it; a close that ends
+// the seat gives them back (releasePolicies).
 //
 // Drain-ack means "I am done and I hold nothing." A session that reaches it
 // still holding an in_progress claim its started records do not name never
 // executed that claim — the correct worker contract orders drain-ack strictly
-// after `gc bd close` — so the claim is parked work no one will run. Releasing it here makes "a session ends its last
-// turn holding an unexecuted claim" structurally unrepresentable at the one place
-// every ephemeral worker already terminates.
+// after `gc bd close`. Unless its formula pinned it to the seat, the claim is
+// parked work no one will run, and releasing it here makes "a session ends its
+// last turn holding an unexecuted claim" structurally unrepresentable at the
+// one place every ephemeral worker already terminates.
 //
 // It differs from unclaimWorkAssignedToRetiredSessionBead in exactly one way,
 // and the difference is load-bearing: only in_progress is swept. Continuation
@@ -1367,8 +1371,7 @@ func releaseDrainAckClaims(legs WorkLegs, sessionBead beads.Bead, refuseStarted 
 }
 
 // logRelease reports what a release could not do: a failed read, a failed
-// write, and a claim kept because no lane serves it or its formula pinned it
-// to the seat.
+// write and a claim kept because no lane serves it.
 func logRelease(stderr io.Writer, kind, sessionID string, out ReleaseOutcome, err error) {
 	if err != nil {
 		fmt.Fprintf(stderr, "session beads: releasing work held by %s session %s: %v\n", kind, sessionID, err) //nolint:errcheck
@@ -1376,11 +1379,7 @@ func logRelease(stderr io.Writer, kind, sessionID string, out ReleaseOutcome, er
 	for _, c := range out.Failed {
 		fmt.Fprintf(stderr, "session beads: releasing claim %s held by %s session %s: %s\n", c.bead.ID, kind, sessionID, out.Why[c.bead.ID]) //nolint:errcheck
 	}
-	for _, c := range out.Stranded() {
-		if c.reason == keptSeatBound {
-			fmt.Fprintf(stderr, "session beads: %s session %s keeps claim %s: its continuation group pins it to the seat\n", kind, sessionID, c.id) //nolint:errcheck
-			continue
-		}
+	for _, c := range out.Unserved() {
 		fmt.Fprintf(stderr, "session beads: %s session %s keeps claim %s: no lane serves route %q\n", kind, sessionID, c.id, c.route) //nolint:errcheck
 	}
 }

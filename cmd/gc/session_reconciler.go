@@ -3018,11 +3018,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							emitDeadAssigneeReopenedEvents(rec, assignedWorkBeads, released, clk.Now().UTC())
 						}
 						closed = closeSeat(store, sw, infoByID[id], closeWhy{reason: reason, gate: gate}, clk.Now().UTC(), stderr)
-						// What the release kept for want of a lane, or because its
-						// formula pinned it to the seat, does not keep the seat (O5,
-						// revised): the claims stay on the closed row, and the cascade
-						// alerts. A claim a lane serves (one moved, or detached and
-						// alive) still blocks.
+						// What the release kept for want of a lane does not keep the
+						// seat (O5, revised): its agent is gone, the claims stay on the
+						// closed row, and the cascade alerts. A claim a lane serves (one
+						// moved, or detached and alive) still blocks.
 						if !closed && onlyStrandedWork(sw, infoByID[id]) {
 							closed = closeSeat(store, sw, infoByID[id], closeWhy{reason: reason, gate: closeReleasing}, clk.Now().UTC(), stderr)
 						}

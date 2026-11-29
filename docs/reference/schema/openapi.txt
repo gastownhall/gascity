@@ -14597,11 +14597,11 @@
             "type": "string"
           },
           "reason": {
-            "description": "Why it was kept: unserved-route (no lane serves its route), seat-bound (a declared continuation pin holds it to the seat), or budget (the release ran out of time to write it).",
+            "description": "Why it was kept: unserved-route.",
             "type": "string"
           },
           "route": {
-            "description": "The route the claim would be released into, when it has one and no lane serves it: a seat-bound claim carries none, its route is served.",
+            "description": "The route the claim would be released into, when it has one: no configured agent serves it.",
             "type": "string"
           }
         },

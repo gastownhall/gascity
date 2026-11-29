@@ -851,19 +851,20 @@ var ManagedWorktreeEvidenceKeys = append([]string{
 // SessionAffinityMetadataKeys are the metadata keys that pin a work bead to a
 // particular live session through continuation-group routing. They must be
 // cleared together whenever work is rerouted off its original session without a
-// preserved assignee (retry-to-pool, reopen-source, an automatic release of an
-// unpinned claim); otherwise a later claim re-vacuums the bead onto an
-// unrelated session via the stale group. An automatic release keeps an
-// assigned claim its formula pinned (IsContinuationPinned) on its seat with
-// these keys intact; only an explicit reroute clears them. Both cmd/gc and
-// internal/dispatch consume this single list so a new affinity key cannot
-// silently fix one clear path while leaving another stale.
+// preserved assignee (retry-to-pool, reopen-source, orphan/closed/retired-session
+// release); otherwise a later claim re-vacuums the bead onto an unrelated
+// session via the stale group. A release from a seat that stays open
+// (drain-ack, the work ladder) keeps an assigned claim IsContinuationPinned
+// reports on that seat, with these keys intact, unless the claim is on a
+// dispatch hold (HasDispatchHold). Both cmd/gc and internal/dispatch consume
+// this single list so a new affinity key cannot silently fix one clear path
+// while leaving another stale.
 //
 // Of these keys, ContinuationGroupMetadataKey is the active routing vector: the
 // hook claim path reads it to vacuum open, unassigned sibling work onto the
 // claiming session. SessionAffinityMetadataKey set to SessionAffinityRequire
-// beside a declared group is what IsContinuationPinned reads to keep a claim
-// on its seat through automatic release.
+// beside a group is what IsContinuationPinned reads to keep such a claim on
+// its seat.
 var SessionAffinityMetadataKeys = []string{
 	SessionAffinityMetadataKey,
 	ContinuationGroupMetadataKey,

@@ -606,9 +606,8 @@ func SessionPoolSlotRetiredAtDrainDeadlinePayloadJSON(sessionID, sessionName, te
 }
 
 // SessionStrandedClaimsPayload carries the machine-readable context for a
-// session.stranded_claims event: claims that stay assigned to a closed or
-// retired session rather than being released — those no lane serves, and
-// those a declared continuation pin holds to the seat.
+// session.stranded_claims event: claims no lane serves that stay assigned to
+// a closed or retired session rather than being released into no lane.
 type SessionStrandedClaimsPayload struct {
 	SessionID   string          `json:"session_id" doc:"Canonical session bead ID of the closed or retired seat holding the claims."`
 	SessionName string          `json:"session_name,omitempty" doc:"Runtime session name from the session bead metadata, when set."`
@@ -620,8 +619,8 @@ type SessionStrandedClaimsPayload struct {
 // StrandedClaim is one claim a session.stranded_claims event reports.
 type StrandedClaim struct {
 	BeadID string `json:"bead_id" doc:"The claim's work bead ID."`
-	Route  string `json:"route,omitempty" doc:"The route the claim would be released into, when it has one and no lane serves it: a seat-bound claim carries none, its route is served."`
-	Reason string `json:"reason" doc:"Why it was kept: unserved-route (no lane serves its route), seat-bound (a declared continuation pin holds it to the seat), or budget (the release ran out of time to write it)."`
+	Route  string `json:"route,omitempty" doc:"The route the claim would be released into, when it has one: no configured agent serves it."`
+	Reason string `json:"reason" doc:"Why it was kept: unserved-route."`
 }
 
 // IsEventPayload marks SessionStrandedClaimsPayload as an events.Payload variant.

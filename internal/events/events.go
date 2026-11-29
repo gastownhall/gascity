@@ -246,8 +246,7 @@ const (
 	// See ga-rxhu2.
 	SessionPoolSlotRetiredAtDrainDeadline = "session.pool_slot_retired_at_drain_deadline"
 	// SessionStrandedClaims fires when claims no lane serves (an unserved
-	// route, or an expanded workflow root with no route of its own) or claims
-	// their formula pinned to the seat (beadmeta.IsContinuationPinned) stay
+	// route, or an expanded workflow root with no route of its own) stay
 	// assigned to a closed or retired session: stranded work, which no sweep
 	// releases (owner ruling O5, revised). The close completed; the claims were
 	// kept rather than released into no lane. It fires when the operation

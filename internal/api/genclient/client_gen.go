@@ -7575,10 +7575,10 @@ type StrandedClaim struct {
 	// BeadId The claim's work bead ID.
 	BeadId string `json:"bead_id"`
 
-	// Reason Why it was kept: unserved-route (no lane serves its route), seat-bound (a declared continuation pin holds it to the seat), or budget (the release ran out of time to write it).
+	// Reason Why it was kept: unserved-route.
 	Reason string `json:"reason"`
 
-	// Route The route the claim would be released into, when it has one and no lane serves it: a seat-bound claim carries none, its route is served.
+	// Route The route the claim would be released into, when it has one: no configured agent serves it.
 	Route *string `json:"route,omitempty"`
 }
 
