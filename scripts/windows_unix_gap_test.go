@@ -47,8 +47,10 @@ var windowsGapPackages = []windowsGapPackage{
 
 // windowsUnixOnlySyscallNames are the syscall package members the Windows
 // syscall package does not define. A file that builds for Windows must not
-// name them. cmd/gc is exempt from this half of the check: its production
-// seams are tracked separately (ga-c6388sbg's prerequisites S1 and S2).
+// name them. Both halves of the check cover the cmd/gc files listed in
+// windowsGapPackages; cmd/gc's other production seams are outside this
+// inventory and are tracked separately (ga-c6388sbg's prerequisites S1 and
+// S2).
 var windowsUnixOnlySyscallNames = map[string]bool{
 	"Flock":   true,
 	"Getpgid": true,
