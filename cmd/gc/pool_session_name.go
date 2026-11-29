@@ -285,7 +285,11 @@ func releaseOrphanedPoolAssignments(
 		}
 	}
 
-	currentBeads := makeOpenSessionCurrentBeadIndex(openSessionInfos)
+	var currentBeadClaimRefs []string
+	if storeRefAware {
+		currentBeadClaimRefs = assignedWorkClaimRefs(cityPath, cfg, store)
+	}
+	legacyCurrentBeads, currentBeads := makeOpenSessionCurrentBeadIndex(cityPath, cfg, currentBeadClaimRefs, openSessionInfos, storeRefAware)
 
 	var released []releasedPoolAssignment
 	claimGate := newForeignClaimGate(cfg, sessionStore)
@@ -362,8 +366,9 @@ func releaseOrphanedPoolAssignments(
 			// so no assignee spelling maps to it (#6362). Its own
 			// currently_processing_bead_id is the evidence that the work is
 			// alive. The gate only retains: it rewrites neither the claim nor
-			// the session row.
-			if _, ok := currentBeads[wb.ID]; ok {
+			// the session row. The pointer is a bare bead ID, so it is matched
+			// under the same store-ref rules as assignee ownership.
+			if openSessionOwnsWork(legacyCurrentBeads, currentBeads, wb.ID, workStoreRef, storeRefAware) {
 				continue
 			}
 			// The liveness question, behind the foreign-claim gate:
@@ -642,20 +647,33 @@ func makeOpenSessionStoreRefIndex(cityPath string, cfg *config.City, leading bea
 }
 
 // makeOpenSessionCurrentBeadIndex indexes the currently_processing_bead_id
-// each awake open session row reports. A row that is asleep, drained,
-// creating, suspended or quarantined keeps its last pointer without running
-// it, so its pointer is no evidence that the work is alive.
-func makeOpenSessionCurrentBeadIndex(openSessionInfos []session.Info) map[string]struct{} {
-	index := make(map[string]struct{}, len(openSessionInfos))
+// each awake open session row reports, in the two shapes openSessionOwnsWork
+// reads: a flat set for a sweep that is not store-ref aware, and otherwise the
+// bead ID under every store ref the row can reach (the same resolution
+// makeOpenSessionStoreRefIndex applies to assignee identities). A row that is
+// asleep, drained, creating, suspended or quarantined keeps its last pointer
+// without running it, so its pointer is no evidence that the work is alive.
+// claimRefs is the city-level assignedWorkClaimRefs answer.
+func makeOpenSessionCurrentBeadIndex(cityPath string, cfg *config.City, claimRefs []string, openSessionInfos []session.Info, storeRefAware bool) (map[string]struct{}, map[string]map[string]struct{}) {
+	legacy := make(map[string]struct{})
+	scoped := make(map[string]map[string]struct{})
 	for _, info := range openSessionInfos {
 		if info.Closed || !openSessionInfoIsAwake(info) {
 			continue
 		}
-		if id := strings.TrimSpace(info.CurrentlyProcessingBeadID); id != "" {
-			index[id] = struct{}{}
+		id := strings.TrimSpace(info.CurrentlyProcessingBeadID)
+		if id == "" {
+			continue
+		}
+		if !storeRefAware {
+			legacy[id] = struct{}{}
+			continue
+		}
+		for _, storeRef := range openSessionReachableStoreRefInfo(cityPath, cfg, claimRefs, info) {
+			addOpenSessionStoreRef(scoped, id, storeRef)
 		}
 	}
-	return index
+	return legacy, scoped
 }
 
 // openSessionInfoIsAwake reports whether a session row is running. The codec

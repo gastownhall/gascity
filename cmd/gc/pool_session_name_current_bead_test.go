@@ -257,3 +257,99 @@ func TestReleaseOrphanedPoolAssignments_CurrentBeadOfOtherBeadDoesNotKeep(t *tes
 		})
 	}
 }
+
+// AC-4: a pointer is a bare bead ID. It protects the claim only in a store
+// its row can reach, never a same-ID bead in another rig's store.
+func TestReleaseOrphanedPoolAssignments_CurrentBeadDoesNotCrossStores(t *testing.T) {
+	t.Run("work outside the row's refs", func(t *testing.T) {
+		cityStore := beads.NewMemStore()
+		otherStore := beads.NewMemStore()
+		work := seedCurrentBeadWork(t, otherStore, "other/worker")
+		infos := []session.Info{
+			currentBeadReplacement("sess-repo", "repo/worker", session.StateActive, work.ID),
+		}
+
+		released := releaseOrphanedPoolAssignments(
+			cityStore, beads.SessionStore{Store: cityStore}, currentBeadRigConfig(t), t.TempDir(), infos,
+			[]beads.Bead{work}, []beads.Store{otherStore}, []string{"other"},
+			map[string]beads.Store{"other": otherStore},
+			nil, nil, nil,
+		)
+		requireCurrentBeadClaimReleased(t, otherStore, work.ID, released)
+	})
+	t.Run("same-ID collision keeps only the reachable claim", func(t *testing.T) {
+		cityStore := beads.NewMemStore()
+		repoStore := beads.NewMemStore()
+		otherStore := beads.NewMemStore()
+		repoWork := seedCurrentBeadWork(t, repoStore, "repo/worker")
+		otherWork := seedCurrentBeadWork(t, otherStore, "other/worker")
+		if repoWork.ID != otherWork.ID {
+			t.Fatalf("fixture: want colliding IDs, got %s and %s", repoWork.ID, otherWork.ID)
+		}
+		infos := []session.Info{
+			currentBeadReplacement("sess-repo", "repo/worker", session.StateActive, repoWork.ID),
+		}
+
+		released := releaseOrphanedPoolAssignments(
+			cityStore, beads.SessionStore{Store: cityStore}, currentBeadRigConfig(t), t.TempDir(), infos,
+			[]beads.Bead{repoWork, otherWork}, []beads.Store{repoStore, otherStore}, []string{"repo", "other"},
+			map[string]beads.Store{"repo": repoStore, "other": otherStore},
+			nil, nil, nil,
+		)
+		if len(released) != 1 || released[0].Index != 1 {
+			t.Fatalf("released = %v, want only the unreachable claim at index 1", released)
+		}
+		requireCurrentBeadClaimKept(t, repoStore, repoWork.ID, nil)
+		requireCurrentBeadClaimReleased(t, otherStore, otherWork.ID, released)
+	})
+}
+
+// A cross-store-eligible (city-scoped) row, or one whose agent cannot be
+// resolved, reaches every store, as it does for assignee ownership.
+func TestReleaseOrphanedPoolAssignments_WildcardRowCurrentBeadKeepsAnyStore(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		template string
+	}{
+		{name: "cross-store eligible", template: "worker"},
+		{name: "unresolved agent", template: "ghost"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityStore := beads.NewMemStore()
+			rigStore := beads.NewMemStore()
+			work := seedCurrentBeadWork(t, rigStore, "repo/worker")
+			cfg := currentBeadRigConfig(t)
+			cfg.Agents = append(cfg.Agents, config.Agent{Name: "worker", Scope: "city", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(2)})
+			infos := []session.Info{
+				currentBeadReplacement("sess-wildcard", tc.template, session.StateActive, work.ID),
+			}
+
+			released := releaseOrphanedPoolAssignments(
+				cityStore, beads.SessionStore{Store: cityStore}, cfg, t.TempDir(), infos,
+				[]beads.Bead{work}, []beads.Store{rigStore}, []string{"repo"},
+				map[string]beads.Store{"repo": rigStore},
+				nil, nil, nil,
+			)
+			requireCurrentBeadClaimKept(t, rigStore, work.ID, released)
+		})
+	}
+}
+
+// A sweep that is not store-ref aware matches the pointer unscoped, as it
+// matches assignee identities.
+func TestReleaseOrphanedPoolAssignments_CurrentBeadUnscopedWithoutStoreRefs(t *testing.T) {
+	cityStore := beads.NewMemStore()
+	otherStore := beads.NewMemStore()
+	work := seedCurrentBeadWork(t, otherStore, "other/worker")
+	infos := []session.Info{
+		currentBeadReplacement("sess-repo", "repo/worker", session.StateActive, work.ID),
+	}
+
+	released := releaseOrphanedPoolAssignments(
+		cityStore, beads.SessionStore{Store: cityStore}, currentBeadRigConfig(t), t.TempDir(), infos,
+		[]beads.Bead{work}, []beads.Store{otherStore}, nil,
+		map[string]beads.Store{"other": otherStore},
+		nil, nil, nil,
+	)
+	requireCurrentBeadClaimKept(t, otherStore, work.ID, released)
+}
