@@ -642,11 +642,13 @@ func makeOpenSessionStoreRefIndex(cityPath string, cfg *config.City, leading bea
 }
 
 // makeOpenSessionCurrentBeadIndex indexes the currently_processing_bead_id
-// each open session row reports.
+// each awake open session row reports. A row that is asleep, drained,
+// creating, suspended or quarantined keeps its last pointer without running
+// it, so its pointer is no evidence that the work is alive.
 func makeOpenSessionCurrentBeadIndex(openSessionInfos []session.Info) map[string]struct{} {
 	index := make(map[string]struct{}, len(openSessionInfos))
 	for _, info := range openSessionInfos {
-		if info.Closed {
+		if info.Closed || !openSessionInfoIsAwake(info) {
 			continue
 		}
 		if id := strings.TrimSpace(info.CurrentlyProcessingBeadID); id != "" {
@@ -654,6 +656,13 @@ func makeOpenSessionCurrentBeadIndex(openSessionInfos []session.Info) map[string
 		}
 	}
 	return index
+}
+
+// openSessionInfoIsAwake reports whether a session row is running. The codec
+// normalizes a stored "awake" to StateActive; StateAwake covers Info values
+// built without it.
+func openSessionInfoIsAwake(info session.Info) bool {
+	return info.State == session.StateActive || info.State == session.StateAwake
 }
 
 func addOpenSessionStoreRef(index map[string]map[string]struct{}, identifier, storeRef string) {

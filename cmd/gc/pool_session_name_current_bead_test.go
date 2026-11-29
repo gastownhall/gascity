@@ -205,3 +205,25 @@ func TestReleaseOrphanedPoolAssignments_CurrentBeadLeavesEmptyAssigneeArm(t *tes
 		t.Fatalf("released = %v, want the empty-assignee bead %s reopened", released, work.ID)
 	}
 }
+
+// AC-2: a row that is asleep, drained or still creating keeps its last
+// pointer, but it is not running anything, so that pointer protects nothing.
+func TestReleaseOrphanedPoolAssignments_DormantCurrentBeadDoesNotKeep(t *testing.T) {
+	for _, state := range []session.State{session.StateAsleep, session.StateDrained, session.StateCreating} {
+		t.Run(string(state), func(t *testing.T) {
+			store := beads.NewMemStore()
+			work := seedCurrentBeadWork(t, store, "worker")
+			infos := []session.Info{
+				currentBeadPredecessor(),
+				currentBeadReplacement("sess-dormant", "worker", state, work.ID),
+			}
+
+			released := releaseOrphanedPoolAssignments(
+				store, beads.SessionStore{Store: store}, testPoolReleaseConfig(), "", infos,
+				[]beads.Bead{work}, []beads.Store{store}, nil, nil,
+				nil, nil, nil,
+			)
+			requireCurrentBeadClaimReleased(t, store, work.ID, released)
+		})
+	}
+}
