@@ -74,7 +74,7 @@ CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
 # as a standalone operation.
 #
 # The Secret carries an access-only copy of .credentials.json: the host's
-# claudeAiOauth.refreshToken never leaves the host (see
+# refresh tokens (claudeAiOauth and every mcpOAuth entry) never leave the host (see
 # contrib/k8s/README-credentials.md). Unusable local credentials fail the sync
 # and leave the Secret as it was. The body is a subshell so its temp directory
 # is removed on every exit path.
@@ -90,7 +90,7 @@ sync_creds() (
   trap 'rm -rf "$tmp"' EXIT
 
   # Access-only copy; empty output (exit 4 under -e) means no usable access token.
-  if ! jq -e 'if (.claudeAiOauth.accessToken | type == "string" and length > 0) then del(.claudeAiOauth.refreshToken) else empty end' \
+  if ! jq -e 'if (.claudeAiOauth.accessToken | type == "string" and length > 0) then del(.. | .refreshToken?) else empty end' \
       "$cred_file" >"$tmp/.credentials.json" 2>/dev/null; then
     echo "sync-creds: $cred_file has no usable claudeAiOauth.accessToken; Secret left unchanged" >&2
     return 1

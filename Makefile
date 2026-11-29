@@ -1367,7 +1367,8 @@ k8s-secret:
 	command -v jq >/dev/null 2>&1 || { echo "Error: jq is required to prepare the credentials Secret." >&2; exit 1; }; \
 	tmp=$$(umask 077 && mktemp -d) || exit 1; \
 	trap 'rm -rf "$$tmp"' EXIT; \
-	if ! jq -e 'if (.claudeAiOauth.accessToken | type == "string" and length > 0) then del(.claudeAiOauth.refreshToken) else empty end' \
+	trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; \
+	if ! jq -e 'if (.claudeAiOauth.accessToken | type == "string" and length > 0) then del(.. | .refreshToken?) else empty end' \
 		"$$src/.credentials.json" >"$$tmp/.credentials.json" 2>/dev/null; then \
 		echo "Error: $$src/.credentials.json has no usable claudeAiOauth.accessToken; Secret left unchanged." >&2; \
 		exit 1; \

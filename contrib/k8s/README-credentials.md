@@ -10,12 +10,13 @@ how long it lasts, and how to renew it.
 
 ## What goes into the Secret
 
-Both ways of producing the Secret copy `.credentials.json` with
-`claudeAiOauth.refreshToken` removed and pass every other field through unchanged.
+Both ways of producing the Secret copy `.credentials.json` with every `refreshToken`
+field removed, wherever it sits (Claude's own under `claudeAiOauth` and each MCP
+server's under `mcpOAuth`), and pass every other field through unchanged.
 
 | Source file in `CLAUDE_CONFIG_SRC` / `CLAUDE_DIR` | Secret key | Handling |
 |---|---|---|
-| `.credentials.json` (required) | `.credentials.json` | Access-only copy: `refreshToken` removed |
+| `.credentials.json` (required) | `.credentials.json` | Access-only copy: every `refreshToken` removed |
 | `settings.json` (optional) | `settings.json` | Copied as is |
 | `.claude.json` (optional) | `.claude.json` | Copied as is |
 
@@ -45,6 +46,10 @@ A pod reads the Secret once, when it starts, and copies it into `~/.claude`.
 Updating the Secret reaches pods started afterwards; running pods keep the copy
 they started with.
 
+Removing the refresh token from the Secret cannot revoke one that was already
+copied: a pod started before this change keeps the refresh token it started with,
+and so does any older copy of the Secret.
+
 To renew:
 
 1. On the host, use Claude Code (or sign in again) so `~/.claude/.credentials.json`
@@ -66,8 +71,10 @@ refresh token; `false` is the expected answer:
 
 ```bash
 kubectl -n gc get secret claude-credentials -o jsonpath='{.data.\.credentials\.json}' \
-  | base64 -d | jq '.claudeAiOauth | has("refreshToken")'
+  | base64 -d | jq '[.. | objects | select(has("refreshToken"))] | length > 0'
 ```
 
 A Secret written by an older version of these commands may hold the refresh token.
-`sync-creds` replaces it with the access-only copy the next time it runs.
+`sync-creds` replaces it with the access-only copy the next time it runs, provided
+the host still has a local `.credentials.json`: without one, `sync-creds` does
+nothing and leaves the Secret as it was.
