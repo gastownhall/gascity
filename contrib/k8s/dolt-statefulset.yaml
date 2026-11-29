@@ -42,9 +42,12 @@ spec:
           # Start a temporary dolt server, create root@% for remote access, then stop.
           # Every client call authenticates through DOLT_CLI_PASSWORD (empty unless
           # configured), so none can fall back to an interactive password prompt.
-          export DOLT_CLI_PASSWORD="${DOLT_CLI_PASSWORD-}"
-          dolt sql-server --host=127.0.0.1 --port=3307 --data-dir=/var/lib/dolt &
+          # dolt sql-server itself refuses to start when that variable is set (it
+          # reads it as a client credential), so the server is launched without it
+          # and the variable is exported only afterwards, for the client calls.
+          (unset DOLT_CLI_PASSWORD; exec dolt sql-server --host=127.0.0.1 --port=3307 --data-dir=/var/lib/dolt) &
           pid=$!
+          export DOLT_CLI_PASSWORD="${DOLT_CLI_PASSWORD-}"
           ready=
           for i in $(seq 1 30); do
             if dolt --host=127.0.0.1 --port=3307 --user=root --no-tls sql -q "SELECT 1" >/dev/null 2>&1; then
@@ -54,6 +57,7 @@ spec:
             sleep 1
           done
           rc=1
+          [ -n "$ready" ] || echo "init-user: temporary dolt server never became ready" >&2
           if [ -n "$ready" ]; then
             dolt --host=127.0.0.1 --port=3307 --user=root --no-tls sql -q \
               "CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED BY ''; GRANT ALL PRIVILEGES ON *.* TO 'root'@'%'" && rc=0 || rc=$?
