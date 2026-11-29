@@ -701,3 +701,33 @@ func TestReusablePoolSessionInfo_CanonicalSingletonCleanParkWithFilteredClaimNot
 		t.Fatalf("reusablePoolSessionInfo(canonical singleton, city-stop, holding a claim pool demand filtered out) = true; want false")
 	}
 }
+
+// TestReusablePoolSessionInfo_CityStopParkOutsideCanonicalSingleton pins the
+// scope of the canonical singleton carve-out: a persistent pool that can mint
+// another identity (max >= 2, unlimited, or max 1 with a namepool) still never
+// reuses an asleep city-stop row, and a one_shot pool still always does.
+func TestReusablePoolSessionInfo_CityStopParkOutsideCanonicalSingleton(t *testing.T) {
+	t.Parallel()
+
+	template := "fable-nomad/worker"
+	cases := []struct {
+		name  string
+		agent config.Agent
+		want  bool
+	}{
+		{"persistent max 2", config.Agent{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(2)}, false},
+		{"persistent unlimited", config.Agent{Name: "worker", Dir: "fable-nomad"}, false},
+		{"persistent max 1 with namepool_names", config.Agent{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(1), NamepoolNames: []string{"ada"}}, false},
+		{"persistent max 1 with namepool", config.Agent{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(1), Namepool: "names.txt"}, false},
+		{"one_shot max 1", config.Agent{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(1), Lifecycle: config.AgentLifecycleOneShot}, true},
+		{"one_shot unlimited", config.Agent{Name: "worker", Dir: "fable-nomad", Lifecycle: config.AgentLifecycleOneShot}, true},
+	}
+	for _, tc := range cases {
+		info := canonicalSingletonParkedInfo(template, string(session.SleepReasonCityStop))
+		info.SessionNameMetadata = "fable-nomad--worker-1"
+		info.PoolSlot = "1"
+		if got := reusablePoolSessionInfo(&agentBuildParams{}, &tc.agent, template, info, nil); got != tc.want {
+			t.Errorf("%s: reusablePoolSessionInfo(asleep city-stop) = %v; want %v", tc.name, got, tc.want)
+		}
+	}
+}
