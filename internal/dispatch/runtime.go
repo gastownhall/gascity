@@ -2250,7 +2250,7 @@ func resolveFinalizeOutcome(store beads.GraphStore, finalizer beads.Bead, opts P
 	}
 	rootID := strings.TrimSpace(finalizer.Metadata[beadmeta.RootBeadIDMetadataKey])
 	if outcome == beadmeta.OutcomePass && rootID != "" {
-		_, failed, err := terminalAbortScopeFailureMember(store, rootID, finalizer.ID, opts)
+		_, failed, err := terminalFailureMember(store, rootID, finalizer.ID, opts, anyTerminalFailure)
 		if err != nil {
 			return "", err
 		}
@@ -2291,10 +2291,16 @@ func isControlQuarantined(b beads.Bead) bool {
 //
 //   - a failed direct blocker (resolveBlockedOutcome) — the root itself only
 //     carries gc.outcome=fail, the reason lives on the blocker;
-//   - a terminal abort-scope member (terminalAbortScopeFailureMember) — every
-//     blocker passed, and the failing member is elsewhere in the DAG;
+//   - a terminal failed member (terminalFailureMember: an abort-scope member,
+//     or under [workflows] fail_halts any failed step) — every blocker passed,
+//     and the failing member is elsewhere in the DAG;
 //   - a control-quarantined root (isControlQuarantined) — every blocker
 //     passed, and the root carries the dispatcher's own reason and class.
+//
+// Under [workflows] fail_halts a culprit that was only halted
+// (predecessor_failed) gives way to the first terminal failed member that
+// failed on its own, so the parent names the step where the run went wrong,
+// with its own reason and class.
 //
 // Best-effort: a read error, or a fail with no identifiable culprit, still
 // yields the generic workflow_failed reason so the parent always carries a
@@ -2303,12 +2309,25 @@ func isControlQuarantined(b beads.Bead) bool {
 // The returned map always carries all three failure-stamp keys — see
 // failureStamp for why.
 func resolveFinalizeFailureDiagnostics(store beads.GraphStore, finalizer beads.Bead, opts ProcessOptions) map[string]string {
+	stamp := resolveFinalizeCulpritStamp(store, finalizer, opts)
+	rootID := strings.TrimSpace(finalizer.Metadata[beadmeta.RootBeadIDMetadataKey])
+	if opts.FailHalts && rootID != "" && stamp[beadmeta.FailureReasonMetadataKey] == drainPredecessorFailedReason {
+		if origin, ok, err := terminalFailureMember(store, rootID, finalizer.ID, opts, notHalted); err == nil && ok {
+			return failureStampFor(origin)
+		}
+	}
+	return stamp
+}
+
+// resolveFinalizeCulpritStamp is resolveFinalizeFailureDiagnostics before the
+// fail_halts preference for the originating failure.
+func resolveFinalizeCulpritStamp(store beads.GraphStore, finalizer beads.Bead, opts ProcessOptions) map[string]string {
 	if blocker, ok := firstFailedFinalizeBlocker(store, finalizer); ok {
 		return failureStampFor(blocker)
 	}
 	rootID := strings.TrimSpace(finalizer.Metadata[beadmeta.RootBeadIDMetadataKey])
 	if rootID != "" {
-		if member, ok, err := terminalAbortScopeFailureMember(store, rootID, finalizer.ID, opts); err == nil && ok {
+		if member, ok, err := terminalFailureMember(store, rootID, finalizer.ID, opts, anyTerminalFailure); err == nil && ok {
 			return failureStampFor(member)
 		}
 		// A root the dispatcher quarantined is the culprit when no blocker
@@ -2413,23 +2432,62 @@ func resolveBlockedOutcome(store beads.GraphStore, beadID string) (string, error
 	return outcome, nil
 }
 
-// terminalAbortScopeFailureMember returns the direct member whose terminal
-// gc.on_fail=abort_scope failure fails the whole workflow, so callers can both
-// decide the outcome and name the culprit in the domain parent's failure stamp.
-func terminalAbortScopeFailureMember(store beads.GraphStore, rootID, finalizerID string, opts ProcessOptions) (beads.Bead, bool, error) {
+// terminalFailureMember returns the first direct member, in member order,
+// whose terminal failure fails the whole workflow and that accept admits, so
+// callers can both decide the outcome and name the culprit in the domain
+// parent's failure stamp. A terminal gc.on_fail=abort_scope failure always
+// counts; under [workflows] fail_halts so does any failHaltsTerminalFailure
+// outside the teardown tail.
+func terminalFailureMember(store beads.GraphStore, rootID, finalizerID string, opts ProcessOptions, accept func(beads.Bead) bool) (beads.Bead, bool, error) {
 	all, err := rootViewMembers(store, rootID, opts)
 	if err != nil {
 		return beads.Bead{}, false, err
 	}
+	var teardown func(beads.Bead) bool
 	for _, candidate := range all {
-		if candidate.ID == finalizerID {
+		if candidate.ID == finalizerID || !accept(candidate) || supersededRalphBodyMember(candidate, all) {
 			continue
 		}
-		if terminalAbortScopeFailure(candidate) && !supersededRalphBodyMember(candidate, all) {
+		if terminalAbortScopeFailure(candidate) {
+			return candidate, true, nil
+		}
+		if !opts.FailHalts || !failHaltsTerminalFailure(candidate) {
+			continue
+		}
+		if teardown == nil {
+			teardown = molecule.TeardownTailExclusionFromMembers(all)
+		}
+		if !teardown(candidate) {
 			return candidate, true, nil
 		}
 	}
 	return beads.Bead{}, false, nil
+}
+
+// anyTerminalFailure admits every member to terminalFailureMember.
+func anyTerminalFailure(beads.Bead) bool { return true }
+
+// notHalted admits to terminalFailureMember only a member that failed on its
+// own, not one halted behind a failed predecessor.
+func notHalted(member beads.Bead) bool {
+	return strings.TrimSpace(member.Metadata[beadmeta.FailureReasonMetadataKey]) != drainPredecessorFailedReason
+}
+
+// failHaltsTerminalFailure reports whether member is a closed failure that,
+// under [workflows] fail_halts, leaves the run unfinished: any failed close of
+// the class, transient included (a run halted behind a transient failure did
+// not finish), except a superseded retry attempt and the bookkeeping closes a
+// convergence or aggregation control grades: check, retry-eval (closed fail on
+// every transient retry), scope-check and workflow-finalize.
+func failHaltsTerminalFailure(member beads.Bead) bool {
+	if member.Status != "closed" || !beadOutcomeFailed(member) || isRetryAttemptSubject(member) {
+		return false
+	}
+	switch member.Metadata[beadmeta.KindMetadataKey] {
+	case beadmeta.KindCheck, beadmeta.KindRetryEval, beadmeta.KindScopeCheck, beadmeta.KindWorkflowFinalize:
+		return false
+	}
+	return true
 }
 
 // supersededRalphBodyMember reports whether bead is a ralph body member
@@ -2489,7 +2547,7 @@ func terminalAbortScopeFailure(bead beads.Bead) bool {
 	// authoritative signal. A genuinely terminal, non-superseded hard failure
 	// still returns true. A ralph body member carries no gc.logical_bead_id; it
 	// is superseded when its owning ralph control passed, which needs the
-	// workflow's other beads, so terminalAbortScopeFailureMember checks it
+	// workflow's other beads, so terminalFailureMember checks it
 	// (supersededRalphBodyMember).
 	return !isRetryAttemptSubject(bead)
 }

@@ -418,3 +418,109 @@ func TestFailHaltsLeavesConvergenceControlsUnchanged(t *testing.T) {
 		})
 	}
 }
+
+// finalizeChainFixture is a workflow root whose source is a work item, a chain
+// of steps each needing the one before, and a finalizer needing the last.
+type finalizeChainFixture struct {
+	store     *beads.MemStore
+	root      beads.Bead
+	source    beads.Bead
+	steps     []beads.Bead
+	finalizer beads.Bead
+}
+
+func newFinalizeChainFixture(t *testing.T, stepNames ...string) finalizeChainFixture {
+	t.Helper()
+	store := beads.NewMemStore()
+	source := mustCreateWorkflowBead(t, store, beads.Bead{Title: "work item", Type: "task"})
+	root := mustCreateWorkflowBead(t, store, beads.Bead{Title: "workflow", Type: "task", Metadata: map[string]string{
+		"gc.kind":             "workflow",
+		"gc.formula_contract": "graph.v2",
+		"gc.source_bead_id":   source.ID,
+	}})
+	var steps []beads.Bead
+	for _, name := range stepNames {
+		step := mustCreateWorkflowBead(t, store, beads.Bead{Title: name, Type: "task", Metadata: map[string]string{
+			"gc.root_bead_id": root.ID,
+			"gc.step_ref":     "demo." + name,
+		}})
+		if len(steps) > 0 {
+			mustDepAdd(t, store, step.ID, steps[len(steps)-1].ID, "blocks")
+		}
+		steps = append(steps, step)
+	}
+	finalizer := mustCreateWorkflowBead(t, store, beads.Bead{Title: "Finalize workflow", Type: "task", Metadata: map[string]string{
+		"gc.kind":         "workflow-finalize",
+		"gc.root_bead_id": root.ID,
+	}})
+	mustDepAdd(t, store, finalizer.ID, steps[len(steps)-1].ID, "blocks")
+	mustDepAdd(t, store, root.ID, finalizer.ID, "blocks")
+	return finalizeChainFixture{store: store, root: root, source: source, steps: steps, finalizer: finalizer}
+}
+
+func (f finalizeChainFixture) close(t *testing.T, id string, metadata map[string]string) {
+	t.Helper()
+	if err := updateMetadataAndClose(beadstest.Graph(f.store), id, metadata); err != nil {
+		t.Fatalf("close %s: %v", id, err)
+	}
+}
+
+func (f finalizeChainFixture) finalize(t *testing.T, failHalts bool) (beads.Bead, beads.Bead) {
+	t.Helper()
+	opts := ProcessOptions{Work: beadstest.Work(f.store), FailHalts: failHalts}
+	if _, err := ProcessControl(beadstest.Graph(f.store), mustGet(t, f.store, f.finalizer.ID), opts); err != nil {
+		t.Fatalf("ProcessControl(workflow-finalize, fail_halts=%t): %v", failHalts, err)
+	}
+	return mustGet(t, f.store, f.root.ID), mustGet(t, f.store, f.source.ID)
+}
+
+func wantFailureStamp(t *testing.T, label string, got beads.Bead, reason, class, subject string) {
+	t.Helper()
+	for key, want := range map[string]string{
+		"gc.failure_reason":  reason,
+		"gc.failure_class":   class,
+		"gc.failure_subject": subject,
+	} {
+		if got.Metadata[key] != want {
+			t.Errorf("%s %s = %q, want %q", label, key, got.Metadata[key], want)
+		}
+	}
+}
+
+// TestFinalizeFailsRootOverFailedNonSinkStepWhenFailHalts is the finalize half
+// of #6246: a step that failed outside every finalize blocker must fail the
+// run. A closed fail, and B, which needs A, closed pass (served before the halt
+// took effect); workflow-finalize needs B only. Under fail_halts the root
+// closes fail and the work item's failure stamp names A.
+func TestFinalizeFailsRootOverFailedNonSinkStepWhenFailHalts(t *testing.T) {
+	f := newFinalizeChainFixture(t, "self-review", "commit-and-push")
+	review, push := f.steps[0], f.steps[1]
+	f.close(t, review.ID, map[string]string{"gc.outcome": "fail", "gc.failure_class": "hard", "gc.failure_reason": "review_rejected"})
+	f.close(t, push.ID, map[string]string{"gc.outcome": "pass"})
+
+	root, source := f.finalize(t, true)
+
+	if root.Status != "closed" || root.Metadata["gc.outcome"] != "fail" {
+		t.Fatalf("root = status %q outcome %q, want closed/fail: step %s failed", root.Status, root.Metadata["gc.outcome"], review.ID)
+	}
+	wantFailureStamp(t, "work item", source, "review_rejected", "hard", review.ID)
+}
+
+// TestFinalizeFailHaltsStampNamesOriginNotHaltedSink: when the failed sink was
+// only halted, the work item's failure stamp names the step that originally
+// failed, with its own reason and class, not the halted sink's
+// predecessor_failed.
+func TestFinalizeFailHaltsStampNamesOriginNotHaltedSink(t *testing.T) {
+	f := newFinalizeChainFixture(t, "build", "test", "ship")
+	build, test, ship := f.steps[0], f.steps[1], f.steps[2]
+	f.close(t, build.ID, map[string]string{"gc.outcome": "fail", "gc.failure_class": "transient", "gc.failure_reason": "rate_limited"})
+	f.close(t, test.ID, HaltCloseMetadata(mustGet(t, f.store, build.ID)))
+	f.close(t, ship.ID, HaltCloseMetadata(mustGet(t, f.store, test.ID)))
+
+	root, source := f.finalize(t, true)
+
+	if root.Metadata["gc.outcome"] != "fail" {
+		t.Fatalf("root gc.outcome = %q, want fail", root.Metadata["gc.outcome"])
+	}
+	wantFailureStamp(t, "work item", source, "rate_limited", "transient", build.ID)
+}
