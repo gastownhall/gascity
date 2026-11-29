@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"maps"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -352,4 +355,105 @@ func TestReleaseOrphanedPoolAssignments_CurrentBeadUnscopedWithoutStoreRefs(t *t
 		nil, nil, nil,
 	)
 	requireCurrentBeadClaimKept(t, otherStore, work.ID, released)
+}
+
+// AC-5: the keep is read-only and observable. Two sweeps over unchanged state
+// leave the claim and the reporting row untouched, and the deduplicating keep
+// log records the keep once, naming the reporting row.
+func TestReleaseOrphanedPoolAssignments_CurrentBeadKeepIsReadOnlyAndLogged(t *testing.T) {
+	store := beads.NewMemStore()
+	work := seedCurrentBeadWork(t, store, "worker")
+	if err := store.SetMetadata(work.ID, beadmeta.SessionIDMetadataKey, "sess-predecessor"); err != nil {
+		t.Fatalf("stamp gc.session_id: %v", err)
+	}
+	work, _ = store.Get(work.ID)
+	row, err := store.Create(beads.Bead{
+		Title:  "replacement session",
+		Type:   sessionBeadType,
+		Status: "open",
+		Metadata: map[string]string{
+			"session_name":           "worker-mc-replacement",
+			"template":               "worker",
+			"state":                  string(session.StateActive),
+			session.CurrentBeadIDKey: work.ID,
+			poolManagedMetadataKey:   boolMetadata(true),
+		},
+	})
+	if err != nil {
+		t.Fatalf("create session row: %v", err)
+	}
+	rowBefore := maps.Clone(row.Metadata)
+	infos := []session.Info{
+		currentBeadPredecessor(),
+		currentBeadReplacement(row.ID, "worker", session.StateActive, work.ID),
+	}
+
+	var logs bytes.Buffer
+	restore := captureLogOutput(&logs)
+	defer restore()
+	keepLog := &deadAssigneeKeepLog{}
+	for tick := 0; tick < 2; tick++ {
+		current, err := store.Get(work.ID)
+		if err != nil {
+			t.Fatalf("tick %d: re-read work: %v", tick, err)
+		}
+		released := releaseOrphanedPoolAssignments(
+			store, beads.SessionStore{Store: store}, testPoolReleaseConfig(), "", infos,
+			[]beads.Bead{current}, []beads.Store{store}, nil, nil,
+			nil, nil, keepLog,
+		)
+		requireCurrentBeadClaimKept(t, store, work.ID, released)
+	}
+	restore()
+
+	got, err := store.Get(work.ID)
+	if err != nil {
+		t.Fatalf("re-read work: %v", err)
+	}
+	if sid := got.Metadata[beadmeta.SessionIDMetadataKey]; sid != "sess-predecessor" {
+		t.Fatalf("gc.session_id = %q, want sess-predecessor (the keep must not rebind the claim)", sid)
+	}
+	rowAfter, err := store.Get(row.ID)
+	if err != nil {
+		t.Fatalf("re-read session row: %v", err)
+	}
+	if !maps.Equal(rowBefore, rowAfter.Metadata) || rowAfter.Status != "open" {
+		t.Fatalf("session row changed: status=%q metadata=%v, want open %v", rowAfter.Status, rowAfter.Metadata, rowBefore)
+	}
+
+	var keeps []string
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, "kept "+`"`+work.ID+`"`) {
+			keeps = append(keeps, line)
+		}
+	}
+	if len(keeps) != 1 {
+		t.Fatalf("keep log lines for %s = %q, want exactly one across two ticks\nfull log:\n%s", work.ID, keeps, logs.String())
+	}
+	if !strings.Contains(keeps[0], row.ID) || !strings.Contains(keeps[0], session.CurrentBeadIDKey) {
+		t.Fatalf("keep log %q does not name reporting row %s and %s", keeps[0], row.ID, session.CurrentBeadIDKey)
+	}
+}
+
+// A claim an assignee-identity gate already keeps is not a pointer keep, so
+// it logs nothing.
+func TestReleaseOrphanedPoolAssignments_IdentityKeepLogsNoCurrentBeadKeep(t *testing.T) {
+	store := beads.NewMemStore()
+	work := seedCurrentBeadWork(t, store, "worker")
+	holder := currentBeadReplacement("sess-holder", "worker", session.StateActive, work.ID)
+	holder.SessionNameMetadata = "worker-mc-gone"
+
+	var logs bytes.Buffer
+	restore := captureLogOutput(&logs)
+	defer restore()
+	released := releaseOrphanedPoolAssignments(
+		store, beads.SessionStore{Store: store}, testPoolReleaseConfig(), "", []session.Info{holder},
+		[]beads.Bead{work}, []beads.Store{store}, nil, nil,
+		nil, nil, &deadAssigneeKeepLog{},
+	)
+	restore()
+	requireCurrentBeadClaimKept(t, store, work.ID, released)
+	if strings.Contains(logs.String(), session.CurrentBeadIDKey) {
+		t.Fatalf("identity-owned claim logged a pointer keep:\n%s", logs.String())
+	}
 }

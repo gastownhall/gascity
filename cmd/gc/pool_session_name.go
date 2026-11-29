@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"path"
 	"strings"
@@ -289,7 +290,7 @@ func releaseOrphanedPoolAssignments(
 	if storeRefAware {
 		currentBeadClaimRefs = assignedWorkClaimRefs(cityPath, cfg, store)
 	}
-	legacyCurrentBeads, currentBeads := makeOpenSessionCurrentBeadIndex(cityPath, cfg, currentBeadClaimRefs, openSessionInfos, storeRefAware)
+	currentBeads := makeOpenSessionCurrentBeadIndex(cityPath, cfg, currentBeadClaimRefs, openSessionInfos, storeRefAware)
 
 	var released []releasedPoolAssignment
 	claimGate := newForeignClaimGate(cfg, sessionStore)
@@ -368,7 +369,8 @@ func releaseOrphanedPoolAssignments(
 			// alive. The gate only retains: it rewrites neither the claim nor
 			// the session row. The pointer is a bare bead ID, so it is matched
 			// under the same store-ref rules as assignee ownership.
-			if openSessionOwnsWork(legacyCurrentBeads, currentBeads, wb.ID, workStoreRef, storeRefAware) {
+			if openSessionOwnsWork(currentBeads.legacy, currentBeads.scoped, wb.ID, workStoreRef, storeRefAware) {
+				keepLog.log(wb.ID, assignee, fmt.Sprintf("awake session %s reports it as %s", strings.Join(currentBeads.reporters[wb.ID], ", "), session.CurrentBeadIDKey))
 				continue
 			}
 			// The liveness question, behind the foreign-claim gate:
@@ -646,17 +648,29 @@ func makeOpenSessionStoreRefIndex(cityPath string, cfg *config.City, leading bea
 	return index
 }
 
-// makeOpenSessionCurrentBeadIndex indexes the currently_processing_bead_id
-// each awake open session row reports, in the two shapes openSessionOwnsWork
-// reads: a flat set for a sweep that is not store-ref aware, and otherwise the
-// bead ID under every store ref the row can reach (the same resolution
+// openSessionCurrentBeads indexes the currently_processing_bead_id the awake
+// open session rows report. legacy and scoped are the two shapes
+// openSessionOwnsWork reads; reporters names the rows reporting each bead ID,
+// for the keep log.
+type openSessionCurrentBeads struct {
+	legacy    map[string]struct{}
+	scoped    map[string]map[string]struct{}
+	reporters map[string][]string
+}
+
+// makeOpenSessionCurrentBeadIndex builds openSessionCurrentBeads: a flat set
+// for a sweep that is not store-ref aware, and otherwise the bead ID under
+// every store ref the row can reach (the same resolution
 // makeOpenSessionStoreRefIndex applies to assignee identities). A row that is
 // asleep, drained, creating, suspended or quarantined keeps its last pointer
 // without running it, so its pointer is no evidence that the work is alive.
 // claimRefs is the city-level assignedWorkClaimRefs answer.
-func makeOpenSessionCurrentBeadIndex(cityPath string, cfg *config.City, claimRefs []string, openSessionInfos []session.Info, storeRefAware bool) (map[string]struct{}, map[string]map[string]struct{}) {
-	legacy := make(map[string]struct{})
-	scoped := make(map[string]map[string]struct{})
+func makeOpenSessionCurrentBeadIndex(cityPath string, cfg *config.City, claimRefs []string, openSessionInfos []session.Info, storeRefAware bool) openSessionCurrentBeads {
+	index := openSessionCurrentBeads{
+		legacy:    make(map[string]struct{}),
+		scoped:    make(map[string]map[string]struct{}),
+		reporters: make(map[string][]string),
+	}
 	for _, info := range openSessionInfos {
 		if info.Closed || !openSessionInfoIsAwake(info) {
 			continue
@@ -665,15 +679,16 @@ func makeOpenSessionCurrentBeadIndex(cityPath string, cfg *config.City, claimRef
 		if id == "" {
 			continue
 		}
+		index.reporters[id] = append(index.reporters[id], info.ID)
 		if !storeRefAware {
-			legacy[id] = struct{}{}
+			index.legacy[id] = struct{}{}
 			continue
 		}
 		for _, storeRef := range openSessionReachableStoreRefInfo(cityPath, cfg, claimRefs, info) {
-			addOpenSessionStoreRef(scoped, id, storeRef)
+			addOpenSessionStoreRef(index.scoped, id, storeRef)
 		}
 	}
-	return legacy, scoped
+	return index
 }
 
 // openSessionInfoIsAwake reports whether a session row is running. The codec
