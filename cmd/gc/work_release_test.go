@@ -660,10 +660,12 @@ func TestKilledSingletonSeatClosesOverAStrandedClaim(t *testing.T) {
 	}
 }
 
-// A canonical singleton's city-stop park is reused in place only while it
-// holds no claim. Its claim routed to a lane no agent serves is not pool
-// demand, yet the seat still holds it, so the seat is not reused: the orphan
-// close retires it and keeps the claim, stamped stranded.
+// A canonical singleton's city-stop park is selected only while it holds no
+// claim. Its claim routed to a lane no agent serves is not pool demand, yet
+// the seat still holds it, so the floor's request does not select the seat:
+// the orphan close retires it and keeps the claim, stamped stranded. Selected,
+// the seat would be woken in place by the min_active revival still holding
+// the unserved claim.
 func TestCityStopSingletonSeatClosesOverAStrandedClaim(t *testing.T) {
 	agent := persistentWorker()
 	agent.MaxActiveSessions = intPtr(1)

@@ -10,8 +10,11 @@ import (
 // TestReproGaMtklxfPersistentSingletonAsleepFreeableIsReusable: a persistent
 // pool with max_active_sessions=1 has one canonical identity. When its only
 // session sleeps with a freeable reason, claimFreshPoolSlotInfo still counts
-// it as the canonical holder, so the asleep bead must be reusable or the pool
-// never starts a worker again (gastownhall/gascity#8364).
+// it as the canonical holder, so the asleep bead must be selectable, or every
+// request for the pool fails closed on it. A full pass retires the unselected
+// bead through the orphan close and starts a worker on the next pass, but a
+// pass that defers that close (a partial store read, or legacy's boot pass)
+// starts none for as long as such passes last (gastownhall/gascity#8364).
 func TestReproGaMtklxfPersistentSingletonAsleepFreeableIsReusable(t *testing.T) {
 	t.Parallel()
 
@@ -36,7 +39,7 @@ func TestReproGaMtklxfPersistentSingletonAsleepFreeableIsReusable(t *testing.T) 
 		if got := reusablePoolSessionInfo(bp, cfgAgent, template, info, nil); !got {
 			t.Errorf("reusablePoolSessionInfo(persistent singleton, asleep, sleep_reason=%s) = false; "+
 				"want true — claimFreshPoolSlotInfo still treats this bead as the canonical holder, "+
-				"so skipping reuse stalls the pool on every tick", reason)
+				"so skipping it fails every request for the pool closed on it", reason)
 		}
 	}
 }

@@ -1303,6 +1303,62 @@ func TestAllocator_SingletonReuseMarksNormalizeOnlyForAWrongIdentity(t *testing.
 	}
 }
 
+// singletonParkRow is the only row of the canonical singleton pool "worker"
+// (max_active_sessions=1, no namepool): its canonical identity, parked asleep
+// by a city stop, its runtime gone.
+func singletonParkRow(id string) beads.Bead {
+	return poolRow(id, "worker", 0, "asleep", "agent_name", "worker", "pool_slot", "",
+		"sleep_reason", string(session.SleepReasonCityStop), "slept_at", ago(time.Hour))
+}
+
+// gastownhall/gascity#8364: routed demand selects a persistent canonical
+// singleton's clean park instead of failing closed on it as the canonical
+// holder, and plans no fresh create. Nothing wakes an asleep row for scaled
+// demand, so with no min_active floor the selected park is an InDesired sleep
+// with no wake reason, which A21's close-pool-slot retires on a full pass;
+// the next pass plans a fresh row.
+func TestAllocator_CanonicalSingletonCleanParkSelectedAsleepForDemand(t *testing.T) {
+	cfg := &config.City{Agents: []config.Agent{allocPoolAgent("worker", 1)}}
+	d := newAllocFixture(t, cfg).sessions(singletonParkRow("gc-1")).demand("worker", "w-1").decide()
+	if e := entryOf(t, d, "gc-1"); !e.InDesired || e.Desired != desireSleep || e.Reason != reasonNoWake || len(d.Plans) != 0 {
+		t.Fatalf("park = indesired=%v %s/%s, plans %+v, trace %v; want an InDesired sleep (%s) and no plan",
+			e.InDesired, e.Desired, e.Reason, d.Plans, d.Trace, reasonNoWake)
+	}
+}
+
+// A canonical singleton with min_active_sessions=1 has its city-stop park
+// selected for the floor's request and woken in place by the min-active
+// revival (#2739), the only wake cause an asleep selected row has.
+func TestAllocator_CanonicalSingletonCityStopParkWokenInPlaceForFloor(t *testing.T) {
+	agent := allocPoolAgent("worker", 1)
+	agent.MinActiveSessions = intPtr(1)
+	d := newAllocFixture(t, &config.City{Agents: []config.Agent{agent}}).sessions(singletonParkRow("gc-1")).decide()
+	if e := entryOf(t, d, "gc-1"); !e.InDesired || e.Desired != desireWake || e.Reason != "min-active" || len(d.Plans) != 0 {
+		t.Fatalf("park = indesired=%v %s/%s, plans %+v, trace %v; want the min-active wake in place and no plan",
+			e.InDesired, e.Desired, e.Reason, d.Plans, d.Trace)
+	}
+}
+
+// The clean-park guard reads the raw assigned work, not the pool-demand view
+// (AC-4). A claim routed to a lane no agent serves drops out of pool demand,
+// yet the park still holds it, so the park is not selected for the routed
+// demand and drains as orphaned: the orphan close keeps the claim and stamps
+// it stranded.
+func TestAllocator_CanonicalSingletonParkHoldingUnservedClaimDrainsOrphaned(t *testing.T) {
+	cfg := &config.City{Agents: []config.Agent{allocPoolAgent("worker", 1)}}
+	f := newAllocFixture(t, cfg).sessions(singletonParkRow("gc-1")).demand("worker", "w-1")
+	f.in.Demand.AssignedWork = []beads.Bead{{
+		ID: "w-held", Type: "task", Status: "open", Assignee: "gc-1",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "nowhere/lane"},
+	}}
+	// Without store refs the pool-demand filter passes every claim through.
+	f.in.Demand.AssignedStoreRefs = []string{"city"}
+	if e := entryOf(t, f.decide(), "gc-1"); e.InDesired || e.Desired != desireDrain || e.DrainReason != drainOrphaned {
+		t.Fatalf("park holding an unserved claim = indesired=%v %s/%s drain %q; want an orphaned drain",
+			e.InDesired, e.Desired, e.Reason, e.DrainReason)
+	}
+}
+
 // POOL-059: the overlay includes a manual session without resolving its
 // template, with a manual config ref.
 func TestAllocator_OverlayIncludesManualSession(t *testing.T) {

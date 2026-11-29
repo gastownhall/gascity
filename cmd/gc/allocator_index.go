@@ -248,9 +248,10 @@ func (m *poolRealizeMemo) occupancyCandidates() []int {
 // requests with. Without an index it is the pass's own. With one it is a
 // copy that keeps the city's session snapshot, whose assigned work holds
 // only what the template's rows' identities or the requests' work IDs can
-// match (the only beads the reuse and resume checks read), and whose memo
-// answers the reuse scan over the template's rows and the fresh-slot
-// occupancy limited to the agent.
+// match (the only pool-demand beads the reuse and resume checks read; the
+// canonical singleton clean-park guard reads the copy's unnarrowed
+// rawAssignedWorkBeads), and whose memo answers the reuse scan over the
+// template's rows and the fresh-slot occupancy limited to the agent.
 func (p *decidePass) realizeParams(cfgAgent *config.Agent, requests []SessionRequest) *agentBuildParams {
 	x := p.index
 	if x == nil {

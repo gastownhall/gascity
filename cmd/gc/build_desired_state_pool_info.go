@@ -217,10 +217,10 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 	if info.MetadataState == "asleep" {
 		// An asleep row is skipped, with three carve-outs. Skipping leaves
 		// the row open holding the identity's runtime session_name until a
-		// reconciler close retires it, and that close does not run on a
-		// partial pass or the boot pass, so the next tick's fresh create
-		// fails closed on that same name (derivePoolSessionName ->
-		// errPoolSessionNameUnavailable) while the row stays open.
+		// reconciler close retires it, which a partial pass (and legacy's
+		// boot pass) defers, so a fresh create fails closed on that same
+		// name (derivePoolSessionName -> errPoolSessionNameUnavailable) while
+		// the row stays open.
 		//
 		// A one_shot pool's own exit is expected completion, not a crash to
 		// avoid resuming. A freeable-asleep (idle/idle-timeout/city-stop/
@@ -232,12 +232,14 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 		//
 		// A persistent canonical singleton has no other identity to mint, so
 		// its cleanly parked (city-stop/idle/idle-timeout/ordinary sleep) row
-		// is reused (canonicalSingletonCleanParkInfo). Its killed, crash-like,
-		// capped and config-drift rows, and every asleep row of other
-		// persistent pools, are not: a genuine crash gets a fresh identity
-		// rather than resuming a possibly-corrupt conversation, a killed seat
-		// is retired by the orphan close, and the reconciler's close retires
-		// the row.
+		// is selected rather than failed closed on. With no wake cause the
+		// reconciler retires it in the same pass, and only the min_active
+		// city-stop revival wakes it in place — see
+		// canonicalSingletonCleanParkInfo. Its killed, crash-like, capped and
+		// config-drift rows, and every asleep row of other persistent pools,
+		// are skipped: a genuine crash gets a fresh identity rather than
+		// resuming a possibly-corrupt conversation, a killed seat is retired
+		// by the orphan close, and the reconciler's close retires the row.
 		//
 		// A restart handoff (restartHandedOffInfo) is neither a crash nor a
 		// sleep: its reset-pending wake starts a fresh conversation, so
@@ -281,10 +283,19 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 
 // canonicalSingletonCleanParkInfo reports whether info is the cleanly parked
 // row of a persistent canonical singleton pool (max_active_sessions=1, no
-// namepool) that may be reused in place. A singleton has exactly one
-// identity, and claimFreshPoolSlotInfo counts any open row holding it as the
-// canonical holder, so refusing to reuse a parked row stalls the pool on
-// every tick until something closes that row (gastownhall/gascity#8364).
+// namepool) that a request may select. A singleton has exactly one identity,
+// and claimFreshPoolSlotInfo counts any open row holding it as the canonical
+// holder, so a request that skips the parked row fails closed on it, and the
+// pool starts no worker for as long as the row stays open, which lasts
+// through every pass that defers its close (gastownhall/gascity#8364).
+//
+// Selecting the park does not wake it. Nothing wakes an asleep row for scaled
+// demand, so a selected park with no wake cause is retired in the same pass:
+// in legacy by the desired-row pool-slot close, which also runs on partial
+// and boot passes; in v2 it is a desireSleep row that A21's close-pool-slot
+// closes on a full pass (a partial pass keeps it). The next pass mints a
+// fresh row. Only the min_active city-stop revival (#2739) wakes the park in
+// place, resuming its conversation.
 //
 // Only a clean park (isCleanParkSleepInfo) with no deliberate hold and no
 // claim of any kind qualifies. A killed seat stays on the orphan close, which

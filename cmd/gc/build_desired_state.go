@@ -5638,11 +5638,15 @@ func selectOrPlanPoolSessionBeadAvoiding(
 	// Reuse an existing active/creating session bead. Skip drained and
 	// closed. Asleep is skipped too, with three carve-outs, each only when
 	// the row holds no assigned work: a lifecycle=one_shot session whose
-	// sleep reason is freeable, a persistent canonical singleton's clean
-	// park, and a restart handoff still waiting for its fresh start, are
-	// reused through the wake path — see reusablePoolSessionInfo. A skipped
-	// asleep row stays open holding its identity until a reconciler close
-	// retires it, which does not happen on a partial or boot pass.
+	// sleep reason is freeable and a restart handoff still waiting for its
+	// fresh start are reused through the wake path, and a persistent
+	// canonical singleton's clean park is selected so the request does not
+	// fail closed on it. With no wake cause that park is retired in the
+	// same pass and the next pass mints a fresh row; only the min_active
+	// city-stop revival wakes it in place — see reusablePoolSessionInfo. A
+	// skipped asleep row stays open holding its identity until a reconciler
+	// close retires it, which a partial pass (and legacy's boot pass)
+	// defers.
 	for _, candidate := range reusablePoolSessionInfosForRequest(bp, cfgAgent, template, request, decisionTime, used) {
 		if desiredName := strings.TrimSpace(candidate.SessionNameMetadata); desiredName != "" {
 			if at, runsElsewhere := elsewhere[candidate.ID]; runsElsewhere {
@@ -6351,12 +6355,13 @@ func sessionBeadHasAssignedWorkInfo(workBeads []beads.Bead, info session.Info, c
 //
 // It exists as a separate function (not a change to the pinned
 // sessionBeadHasAssignedWorkInfo) so its wider match is opt-in for callers
-// that need it: the asleep wake-reuse guards in reusablePoolSessionInfo, and
-// the canonical singleton clean-park guard (canonicalSingletonCleanParkInfo),
-// which reads it over the unfiltered assigned-work snapshot. There,
-// under-detecting assigned work lets the ordinary wake path "reuse" an
-// identity that still holds an unfinished step, orphaning it a tick later
-// with the step pinned in_progress forever.
+// that need it. The asleep wake-reuse guards in reusablePoolSessionInfo read
+// it because under-detecting assigned work there lets the ordinary wake path
+// "reuse" an identity that still holds an unfinished step, orphaning it a
+// tick later with the step pinned in_progress forever. The canonical
+// singleton clean-park guard (canonicalSingletonCleanParkInfo) reads it over
+// the unfiltered assigned-work snapshot, so a park still holding any claim is
+// never selected and stays on the orphan close.
 func sessionBeadHasAssignedWorkByAnyIdentityInfo(workBeads []beads.Bead, info session.Info) bool {
 	identities := make(map[string]bool, 5)
 	for _, id := range sessionBeadAssigneeIdentitiesInfo(info) {
