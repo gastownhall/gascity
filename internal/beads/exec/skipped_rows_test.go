@@ -74,7 +74,7 @@ func TestExecSkippedRowsReport(t *testing.T) {
 func TestExecSkippedRowsClassHandleConformance(t *testing.T) {
 	store := skippedRowsExecFixture(t, 1, false)
 	beadstest.RequireSkippedRowReader(t, store)
-	beadstest.RunClassHandleCapabilityConformance(t, func(*testing.T) beads.Store { return store })
+	beadstest.RunClassHandleReachConformance(t, func(*testing.T) beads.Store { return store })
 }
 
 func TestExecSkippedRowsBackingFailure(t *testing.T) {

@@ -21,5 +21,5 @@ func TestNativeSkippedRowsReport(t *testing.T) {
 func TestNativeSkippedRowsClassHandleConformance(t *testing.T) {
 	store := beads.NewNativeSkippedRowsForConformance(t, 1, false)
 	beadstest.RequireSkippedRowReader(t, store)
-	beadstest.RunClassHandleCapabilityConformance(t, func(*testing.T) beads.Store { return store })
+	beadstest.RunClassHandleReachConformance(t, func(*testing.T) beads.Store { return store })
 }

@@ -442,6 +442,10 @@ func TestAsThroughAClassGate(t *testing.T) {
 	}
 }
 
+type skippedRowShape interface {
+	SkippedRows(context.Context) (map[string]string, error)
+}
+
 // TestClassGateAllowlist: the class-neutral capabilities are an allowlist,
 // and a gate vets every other T: the class writers, the whole store, a
 // concrete store, a full updater, a provider, and an unnamed interface.
@@ -485,6 +489,7 @@ func TestClassGateAllowlist(t *testing.T) {
 		"UpdateReporter":                  passesClassGate[UpdateReporter](),
 		"ConditionalWriterHandleProvider": passesClassGate[ConditionalWriterHandleProvider](),
 		"foreignIDShape":                  passesClassGate[foreignIDShape](),
+		"skippedRowShape":                 passesClassGate[skippedRowShape](),
 	} {
 		if got {
 			t.Errorf("%s passes a class gate unvetted", name)

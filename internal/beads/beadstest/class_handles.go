@@ -144,6 +144,13 @@ var capabilityProbes = []capabilityProbe{
 	readProbe[beads.CachedLister]("CachedLister"),
 }
 
+// RunClassHandleReachConformance checks capability reach through typed handles
+// and leg readers without seeding rows or writing to the store.
+func RunClassHandleReachConformance(t *testing.T, newStore func(t *testing.T) beads.Store) {
+	t.Helper()
+	checkClassHandleReach(t, newStore(t))
+}
+
 // RunClassHandleCapabilityConformance checks, for a store from newStore, that
 // every class handle over it reaches every optional capability exactly as the
 // store does: the same answer, the same dynamic type, and the same value where
@@ -157,6 +164,14 @@ var capabilityProbes = []capabilityProbe{
 func RunClassHandleCapabilityConformance(t *testing.T, newStore func(t *testing.T) beads.Store) {
 	t.Helper()
 	raw := newStore(t)
+	readers := checkClassHandleReach(t, raw)
+	checkLegReads(t, raw, readers)
+}
+
+// checkClassHandleReach shares the handle and reader construction between
+// reach-only conformance and conformance that also checks seeded leg reads.
+func checkClassHandleReach(t errorReporter, raw beads.Store) map[string]beads.FederatedReader {
+	t.Helper()
 	handles := SingleStore(raw).All()
 	handles["nested"] = Graph(Work(raw))
 	handles["graph molecule"] = GraphMolecule(raw)
@@ -168,7 +183,7 @@ func RunClassHandleCapabilityConformance(t *testing.T, newStore func(t *testing.
 	checkHandleCapabilities(t, raw, handles)
 	readers := map[string]beads.FederatedReader{"federated leg": FederatedLeg(raw), "relic leg": RelicLeg(raw), "strict leg": StrictLeg(raw)}
 	checkReaderCapabilities(t, raw, readers)
-	checkLegReads(t, raw, readers)
+	return readers
 }
 
 // errorReporter is the part of *testing.T the conformance reports through.

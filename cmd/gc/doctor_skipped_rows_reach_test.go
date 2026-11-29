@@ -11,7 +11,6 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/beads/contract"
-	"github.com/gastownhall/gascity/internal/beads/splittest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 )
@@ -116,19 +115,22 @@ func assertDoctorSkippedRowsReach(t *testing.T, store beads.Store) {
 	if _, err := reader.SkippedRows(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("doctor chain lost caller cancellation: %v", err)
 	}
-	beadstest.RunClassHandleCapabilityConformance(t, func(*testing.T) beads.Store { return store })
-	// Use the existing strict class gate as well as the policy chain. Lookup
-	// uses the registered production interface identity, so the exact reader
-	// allowlist entry is enough; anonymous lookalikes still fail closed.
-	guarded := beadstest.Work(splittest.ProjectionOf(store).WorkView())
-	beadstest.RequireSkippedRowReader(t, guarded)
-	if _, ok := beads.As[interface{ DeleteBatch([]string) error }](guarded); ok {
-		t.Fatal("unlisted writer leaked through the class gate")
-	}
-	if _, ok := beads.As[interface {
-		SkippedRows(context.Context) (map[string]string, error)
-	}](guarded); ok {
-		t.Fatal("unlisted reader lookalike leaked through the class gate")
+	beadstest.RunClassHandleReachConformance(t, func(*testing.T) beads.Store { return store })
+	// ReaderAs is the production fail-closed boundary. The canonical read
+	// probe above must reach every leg; writers and lookalike interfaces cannot.
+	for name, leg := range map[string]beads.FederatedReader{
+		"federated": beadstest.FederatedLeg(store),
+		"relic":     beadstest.RelicLeg(store),
+		"strict":    beadstest.StrictLeg(store),
+	} {
+		if _, ok := beads.ReaderAs[interface{ DeleteBatch([]string) error }](leg); ok {
+			t.Errorf("%s leg handed out an unlisted writer", name)
+		}
+		if _, ok := beads.ReaderAs[interface {
+			SkippedRows(context.Context) (map[string]string, error)
+		}](leg); ok {
+			t.Errorf("%s leg handed out an unlisted reader lookalike", name)
+		}
 	}
 }
 

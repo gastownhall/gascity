@@ -1,6 +1,7 @@
 package beadstest
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -10,6 +11,52 @@ import (
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/rollout/gate"
 )
+
+// reachOnlyStore exposes a read capability and records all Store mutations.
+// Transactions fail immediately because the delegate's Tx would bypass the
+// recording wrapper.
+type reachOnlyStore struct {
+	*RecordingStore
+	t *testing.T
+}
+
+func (*reachOnlyStore) Count(context.Context, beads.ListQuery, ...string) (int, error) {
+	return 0, nil
+}
+
+func (s *reachOnlyStore) Tx(string, func(beads.Tx) error) error {
+	s.t.Fatal("reach conformance opened a write transaction")
+	return nil
+}
+
+func TestClassHandleReachConformanceDoesNotWrite(t *testing.T) {
+	store := &reachOnlyStore{RecordingStore: NewRecordingStore(nil), t: t}
+	t.Cleanup(func() {
+		if calls := store.Calls(); len(calls) != 0 {
+			t.Errorf("reach conformance mutated its read-only fixture: %+v", calls)
+		}
+	})
+	if _, ok := beads.As[beads.Counter](store); !ok {
+		t.Fatal("fixture: read capability is absent")
+	}
+	RunClassHandleReachConformance(t, func(*testing.T) beads.Store { return store })
+}
+
+func TestClassHandleReachConformanceReportsHiddenCapability(t *testing.T) {
+	store := &reachOnlyStore{RecordingStore: NewRecordingStore(nil), t: t}
+	opaque := struct{ beads.Store }{store}
+	var got recordedErrors
+	checkHandleCapabilities(&got, store, map[string]beads.Store{"opaque": opaque})
+	checkReaderCapabilities(&got, store, map[string]beads.FederatedReader{"opaque": FederatedLeg(opaque)})
+	for _, want := range []string{
+		"opaque handle, Counter: found = false, the store's = true",
+		"opaque reader, Counter: found = false, the store's = true",
+	} {
+		if !slices.Contains(got, want) {
+			t.Errorf("reach conformance reported %q, want %q among them", got, want)
+		}
+	}
+}
 
 func TestClassHandleCapabilityConformanceMemStore(t *testing.T) {
 	RunClassHandleCapabilityConformance(t, func(*testing.T) beads.Store { return beads.NewMemStore() })
