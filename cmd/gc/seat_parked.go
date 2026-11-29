@@ -22,10 +22,21 @@ package main
 // ParkedContinuation request), as long as the dir can still host it
 // (parkedWorkDirUsable).
 //
+// The same park holds a seat whose started claim waits on a person
+// (ga-k9lrit): a gated step claimed and deliberately left in_progress is
+// otherwise unconditional wake demand, pinning its seat live forever. A claim
+// the seat keeps — its work_started cell names it, no dispatch hold — parks
+// instead: while the gate holds it the verdict is Parked, and once the gate
+// resolves it is Continues only, the assigned-work wake resuming the same
+// conversation. The gate is read by the shared blocked verdict
+// (assignedWorkBeadBlocked: the human-gate marker, bd's IsBlocked projection,
+// or the pass's blocked flags, in that order).
+//
 // Parked is derived each pass from persisted facts, never stored, so it
 // survives a controller restart unchanged and needs no marker of its own.
 // Anything that is not plainly parked keeps today's path: a seat holding
-// started work, a seat whose runtime died (runtime-missing), a seat past its
+// started work it does not keep (unrecorded, or under a dispatch hold), a
+// seat whose runtime died (runtime-missing), a seat past its
 // bound or whose slept_at sits ahead of the clock, a fresh-wake seat, and a
 // slot-bounded pool's oldest seats while its slots are full. A seat a pass
 // sent down the stranded path parks again once it is parked-shaped and

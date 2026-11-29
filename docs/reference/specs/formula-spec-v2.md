@@ -629,6 +629,17 @@ step bead and compiles a `waits-for` dependency edge on the spawner step,
 treated as readiness-blocking. Other gate types and the `waits_for` mode
 distinction have no runtime consumer (section 4).
 
+**Run-time park protocol.** A gated step whose seat has started it and now
+waits on the person parks that seat instead of pinning it live: the seat
+sleeps holding its claim, counts against no session cap, and the work
+ladder leaves it alone. When the gate bead closes, the same seat wakes in
+its recorded work directory and resumes the step. The park is bounded:
+past a hold limit (24h) or without a free pool slot, the seat takes the
+stranded path, which returns the still-gated claim to its route — so the
+step can be re-run in a fresh session. A step's prompt must therefore
+check whether the gate on its step is already resolved before asking
+again; re-asking a closed gate re-opens the wait the park just ended.
+
 **Preview.** `gc formula show <name>` renders the compiled recipe. For the
 minimal formula of section 0 (five authored steps render as six):
 

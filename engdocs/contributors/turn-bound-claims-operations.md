@@ -11,7 +11,16 @@ rather than a turn (F-A), or when the invocation has outlived its claim window
 (F-B). A claim that is won but cannot be delivered — the provider closed the
 tool pipe, or the compare-and-swap landed after the window closed — is released
 again and reported as `bead.claim_released` (F-C). A session that acknowledges
-drain gives back any `in_progress` claim it is still holding (F-D).
+drain gives back any `in_progress` claim it is still holding (F-D) — except a
+claim parked on a human gate, which does not hold the ack.
+
+A started claim waiting on a person — held `in_progress` by an open `blocks`
+gate the bead itself carries (`await_type=human`, or `gc.gate_type=human` from
+a `[steps.gate]`) — is **parked**, not held. The drain acknowledges, the claim
+stays `in_progress` on its seat, and the park holds the seat until the gate
+closes, when the same seat resumes it. A started claim with no such gate still
+holds the ack, and that refusal names the park route:
+`gc bd gate create --type=human --blocks <id>`.
 
 ## `GC_HOOK_CLAIM_WINDOW` — the one tuning knob
 

@@ -159,7 +159,14 @@ type AwakeWorkBead struct {
 	Status   string // "open", "in_progress"
 	Ready    bool   // true for open work only after readiness/blocker filtering
 	// Blocked is true when an in_progress bead carries an open
-	// ready-blocking dependency or gate (bd's IsBlocked projection). It is
+	// ready-blocking dependency or gate (bd's IsBlocked projection) — or the
+	// human-gate marker itself (beadmeta.AwaitsHumanGate: await_type=human,
+	// or gc.gate_type=human from a [steps.gate]): a step whose body is the
+	// gate has no open blocking dependency, so the projection alone reads it
+	// unblocked (ga-k9lrit). The bridge folds all three sources — marker,
+	// projection, pass predicate — into this flag
+	// (assignedWorkBeadBlocked), the pass's flags carrying the verdict when
+	// the projection is nil. It is
 	// meaningless for open work, whose blocker state is already folded into
 	// Ready. Zero value is false, so every existing in_progress caller that
 	// does not populate it keeps today's unconditional-wake behavior.
