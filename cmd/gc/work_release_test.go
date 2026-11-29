@@ -660,6 +660,28 @@ func TestKilledSingletonSeatClosesOverAStrandedClaim(t *testing.T) {
 	}
 }
 
+// A canonical singleton's city-stop park is reused in place only while it
+// holds no claim. Its claim routed to a lane no agent serves is not pool
+// demand, yet the seat still holds it, so the seat is not reused: the orphan
+// close retires it and keeps the claim, stamped stranded.
+func TestCityStopSingletonSeatClosesOverAStrandedClaim(t *testing.T) {
+	agent := persistentWorker()
+	agent.MaxActiveSessions = intPtr(1)
+	e := newKilledSeatEnv(t, agent)
+	if err := e.mem.SetMetadata(e.seat.ID, "sleep_reason", string(session.SleepReasonCityStop)); err != nil {
+		t.Fatalf("mark seat city-stop: %v", err)
+	}
+	if err := beads.StampOpenedStore(e.mem, "MemStore", gate.Auto, false, nil, nil); err != nil {
+		t.Fatal(err) // the stamp is a fenced write
+	}
+	work := e.addWork(t, "open", e.seat.ID, map[string]string{beadmeta.RoutedToMetadataKey: "nowhere/lane"})
+	e.tick(t, claims(e.reload(t, work.ID)))
+	seat, w := e.reload(t, e.seat.ID), e.reload(t, work.ID)
+	if seat.Status != "closed" || w.Assignee != e.seat.ID || w.Metadata[beadmeta.StrandedSessionMetadataKey] != e.seat.ID {
+		t.Fatalf("seat %q, claim assignee %q stranded_session %q; want the seat closed and the claim kept and stamped", seat.Status, w.Assignee, w.Metadata[beadmeta.StrandedSessionMetadataKey])
+	}
+}
+
 // detectorReadCounter counts a store's reads.
 type detectorReadCounter struct {
 	beads.Store

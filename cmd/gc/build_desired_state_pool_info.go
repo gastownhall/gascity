@@ -286,15 +286,19 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 // canonical holder, so refusing to reuse a parked row stalls the pool on
 // every tick until something closes that row (gastownhall/gascity#8364).
 //
-// Only a clean park (isCleanParkSleepInfo) with no deliberate hold qualifies.
-// A killed seat stays on the orphan close, which retires it and keeps its
-// stranded claims; crash-like, capped and config-drift sleeps keep the
-// persistent close-and-remint policy.
+// Only a clean park (isCleanParkSleepInfo) with no deliberate hold and no
+// claim of any kind qualifies. A killed seat stays on the orphan close, which
+// retires it and keeps its stranded claims; crash-like, capped and
+// config-drift sleeps keep the persistent close-and-remint policy. Claims are
+// read from the unfiltered bp.rawAssignedWorkBeads: a claim pool demand drops
+// (deferred, or routed to a lane no agent serves) is still held by the row,
+// and only the orphan close keeps such a claim and stamps it stranded.
 func canonicalSingletonCleanParkInfo(bp *agentBuildParams, cfgAgent *config.Agent, info session.Info) bool {
 	return cfgAgent.Lifecycle != config.AgentLifecycleOneShot &&
 		cfgAgent.UsesCanonicalSingletonPoolIdentity() &&
 		isPoolSessionSlotFreeableInfo(info, bp.now()) &&
-		isCleanParkSleepInfo(info)
+		isCleanParkSleepInfo(info) &&
+		!sessionBeadHasAssignedWorkByAnyIdentityInfo(bp.rawAssignedWorkBeads, info)
 }
 
 // restartHandedOffInfo reports whether info is a restart handoff still

@@ -387,6 +387,7 @@ func (p *decidePass) newPlanParams() {
 		sessionBeads:                   p.decidableSnapshot(),
 		sessionOccupancyInfos:          slices.Clip(p.occupancy), // reserve appends to a copy
 		assignedWorkBeads:              p.poolWork,
+		rawAssignedWorkBeads:           p.in.Demand.AssignedWork,
 		poolScaleCheckPartialTemplates: p.merged.PoolScaleCheckPartial,
 		providerHealthSnapshot:         health,
 		planOnly:                       true,
