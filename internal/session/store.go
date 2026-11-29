@@ -629,7 +629,7 @@ func (s *Store) RecordCurrentBead(id, beadID string, at time.Time) error {
 // The current value is compared first and an unchanged value writes nothing: the
 // claim path re-runs on every hook tick through its adoption branches, so an
 // unconditional write would emit one bead.updated per tick per in-progress bead.
-// It emits a single-key SetMetadata, not a batch, matching RecordCurrentBead.
+// It emits a single-key SetMetadata, not a batch.
 func (s *Store) SetCurrentClaim(id, beadID string) (bool, error) {
 	b, err := s.validatedBead(id)
 	if err != nil {

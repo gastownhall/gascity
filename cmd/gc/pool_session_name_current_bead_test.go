@@ -18,8 +18,8 @@ import (
 	"github.com/gastownhall/gascity/internal/session"
 )
 
-// currentBeadPredecessor is the drained predecessor row the claim still names
-// (#6362): closed, so no open session answers to the claim's assignee.
+// currentBeadPredecessor is the drained predecessor row the claim names:
+// closed, so no open session answers to the claim's assignee.
 func currentBeadPredecessor() session.Info {
 	return session.Info{
 		ID:            "sess-predecessor",
@@ -35,7 +35,10 @@ func currentBeadPredecessor() session.Info {
 }
 
 // currentBeadStampAfterWork is a pointer stamp time later than any work
-// bead a test creates, so a fixture row's pointer postdates the claim.
+// bead a test creates, so a fixture row's pointer postdates the claim. The
+// table fixtures use it to exercise holders' other filters with the
+// ordering satisfied; no controller writer stamps a future time (see
+// TestReleaseOrphanedPoolAssignments_HandedOffPointerReleasesThroughRealStamp).
 func currentBeadStampAfterWork() string {
 	return time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
 }
@@ -150,9 +153,11 @@ func currentBeadKeepLines(logs, id string) []string {
 }
 
 // AC-1: an awake replacement pool session of the routed agent that reports
-// the claimed bead as its currently_processing_bead_id is still executing it,
-// so the dead-assignee sweep keeps the claim although no open session answers
-// to its assignee. Covers the flat (not store-ref-aware) sweep, the
+// the claimed bead as its currently_processing_bead_id, stamped after the
+// work's last update, keeps the claim in the dead-assignee sweep although no
+// open session answers to its assignee. The fixture's stamp is synthetic
+// (currentBeadStampAfterWork); this pins holders' filters, not a path the
+// controller's writers reach. Covers the flat (not store-ref-aware) sweep, the
 // store-ref-aware city-store sweep, and a store-ref-aware sweep over
 // rig-store work the replacement can reach.
 func TestReleaseOrphanedPoolAssignments_KeepsAwakeSessionCurrentBead(t *testing.T) {
@@ -917,18 +922,24 @@ func TestReleaseOrphanedPoolAssignments_CurrentBeadOrderedAgainstClaim(t *testin
 }
 
 // The handed-off pointer, reached through the real wake stamp: the row runs
-// X under its own claim and the reconciler stamps X with the tick's time. X is
-// then handed to another session of the same agent, which dies holding it.
+// X under its own claim and the reconciler stamps X with the tick's time. X's
+// claim is then rewritten to name another, closed session of the same agent.
 // The row stays awake with no assigned work of its own, so nothing restamps
-// its pointer, and it keeps reporting X indefinitely. Because the hand-off
+// its pointer, and it keeps reporting X indefinitely. Because the rewrite
 // updated X after the stamp, the pointer cannot vouch for the dead claim, and
-// the sweep releases X at once. The positive control is the same real stamp
-// against a claim last written before it (#6362's shape, a replacement that
-// stamped after the claim): that claim is kept.
+// the sweep releases X at once.
 //
-// MemStore stamps UpdatedAt from the wall clock while the reconciler reads
-// the fake clock, so the sweep's snapshot carries the UpdatedAt that places
-// the claim's last write before or after the stamp.
+// The rewrite is both a hand-off to a peer that then died and #6362's
+// claim-rewrite shape, a claim rewritten to name the replacement's drained
+// predecessor: the store holds the same facts for both, so the gate releases
+// both and does not fix #6362.
+//
+// The keep is pinned only with the ordering forged: the sweep's snapshot
+// carries an UpdatedAt two seconds before the stamp, the ordering a real
+// claim reaches only through a hand-off that races the tick's snapshot or
+// through clock skew (see currentBeadReporters). MemStore stamps UpdatedAt
+// from the wall clock while the reconciler reads the fake clock, so every
+// ordering here is set through the snapshot.
 func TestReleaseOrphanedPoolAssignments_HandedOffPointerReleasesThroughRealStamp(t *testing.T) {
 	now := time.Date(2026, 3, 8, 12, 0, 0, 0, time.UTC)
 	cityDir := t.TempDir()
@@ -1024,7 +1035,7 @@ func TestReleaseOrphanedPoolAssignments_HandedOffPointerReleasesThroughRealStamp
 	}
 
 	if released := sweep(reload(work.ID), now.Add(-2*time.Second)); len(released) != 0 {
-		t.Fatalf("released %v, want a claim last written before the stamp kept", released)
+		t.Fatalf("released %v, want a claim the snapshot places before the stamp kept", released)
 	}
 	if got := reload(work.ID); got.Status != "in_progress" || got.Assignee != peer.ID {
 		t.Fatalf("work = status %q assignee %q, want in_progress/%s", got.Status, got.Assignee, peer.ID)

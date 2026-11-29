@@ -387,10 +387,10 @@ var registry = slices.Concat([]Field{
 	// D2's idle latch: A20's idle begin writes it in its CAS (C6a2); v2
 	// reads it through configWakeSuppressedInfo.
 	{Key: "sleep_policy_fingerprint", Class: ClassMarker, Writers: sites(sleepPolicy[0], v2("cmd/gc/reconcile_arms_drain.go", "armDrainBegin")), Readers: sites(v2(srcSleep, "configWakeSuppressedInfoWithError"))},
-	{Key: CurrentBeadIDKey, Class: ClassMarker, Writers: sites(legacy("cmd/gc/session_bead_cycle.go", "recordCurrentBeadIDOnWake"), v2(srcHeals, "armCurrentBead"))},
+	{Key: CurrentBeadIDKey, Class: ClassMarker, Writers: sites(legacy("cmd/gc/session_bead_cycle.go", "recordCurrentBeadIDOnWake"), legacy("cmd/gc/session_bead_cycle.go", "cycleAliveSessionForFreshReassign"), v2(srcHeals, "armCurrentBead"), v2("cmd/gc/reconcile_arms_fresh_cycle.go", "anchorFreshCycle"))},
 	// The pointer's stamp time: only the dead-assignee sweep reads it, so no
 	// fence compares it.
-	{Key: CurrentBeadStampedAtKey, Class: ClassAdvisory, Writers: sites(legacy("cmd/gc/session_bead_cycle.go", "recordCurrentBeadIDOnWake"), v2(srcHeals, "armCurrentBead")), Readers: sites(legacy("cmd/gc/pool_session_name.go", "makeCurrentBeadReporters"))},
+	{Key: CurrentBeadStampedAtKey, Class: ClassAdvisory, Writers: sites(legacy("cmd/gc/session_bead_cycle.go", "recordCurrentBeadIDOnWake"), legacy("cmd/gc/session_bead_cycle.go", "cycleAliveSessionForFreshReassign"), v2(srcHeals, "armCurrentBead"), v2("cmd/gc/reconcile_arms_fresh_cycle.go", "anchorFreshCycle")), Readers: sites(legacy("cmd/gc/pool_session_name.go", "makeCurrentBeadReporters"))},
 	{Key: beadmeta.CurrentClaimBeadIDMetadataKey, Class: ClassMarker, Writers: sites(op("internal/session/store.go", "Store.SetCurrentClaim"))},
 
 	// The work cells (PHASE1-2 §6.1): each written whole, by its one owner,

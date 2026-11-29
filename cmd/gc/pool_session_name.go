@@ -366,14 +366,14 @@ func releaseOrphanedPoolAssignments(
 			if liveEphemeralSessionForTemplate(openSessionInfos, cfg, cityPath, agentCfg, assignee, template, workStoreRef, storeRefAware) {
 				continue
 			}
-			// A replacement pool session can run work whose claim still names
-			// its drained predecessor: it continued the work without
-			// re-claiming, so no assignee spelling maps to it (#6362). Its own
-			// currently_processing_bead_id is then the only evidence that the
-			// work is alive, and holders accepts that evidence only from rows
-			// that can be running the work (see currentBeadReporters). The
-			// gate only retains: it rewrites neither the claim nor the session
-			// row.
+			// An awake pool row's currently_processing_bead_id can vouch for
+			// work whose claim no open session answers to, but only while no
+			// write has touched the work since the row stamped its pointer
+			// (see currentBeadReporters). That does not cover #6362: a claim
+			// rewritten to name the drained predecessor after the
+			// replacement's stamp is released here, as a dead hand-off is,
+			// and #6362 stays open. The gate only retains: it rewrites
+			// neither the claim nor the session row.
 			if holders := currentBeads.holders(wb, agentCfg, workStoreRef, storeRefAware); len(holders) > 0 {
 				currentBeadKeepCount++
 				keepLog.log(wb.ID, assignee, currentBeadKeepReason(holders))
@@ -669,14 +669,26 @@ func makeOpenSessionStoreRefIndex(cityPath string, cfg *config.City, claimRefs [
 // The pointer is weak evidence. Every writer stamps work whose assignee
 // matched the row on that tick, and nothing clears it: it changes only when
 // the row is anchored to other assigned work. So a row whose bead was handed
-// to another session keeps naming it, and once that session dies the claim
-// looks like #6362: an awake row names a bead claimed by a closed row. The
-// pointer is not cleared on hand-off, because wake_mode=fresh reads the old
-// pointer to see that a row was given new work (RequiresFreshCycle). Instead
-// the sweep orders it against the claim: a hand-off rewrites the work bead's
-// assignee, so a pointer stamped before the bead's last update
+// to another session keeps naming it, and once that session dies an awake row
+// names a bead claimed by a closed row. The pointer is not cleared on
+// hand-off, because wake_mode=fresh reads the old pointer to see that a row
+// was given new work (RequiresFreshCycle). Instead the sweep orders it
+// against the work bead: a pointer stamped before the bead's last update
 // (session.CurrentBeadStampedAtKey) cannot show that the row continued the
-// current claim. The filters admit the pointer only where #6362 can happen:
+// current claim.
+//
+// That ordering cannot tell a dead hand-off from #6362's claim-rewrite shape,
+// a claim rewritten to name the replacement's drained predecessor after the
+// replacement stamped the work. Both rewrite the claim after the stamp, so
+// both are released, and the gate does not fix #6362. Since the stamp
+// records only work the row's own identities matched, and the identity gates
+// above already keep that work while its claim is unchanged, a claim reaches
+// this gate unchanged since the stamp only through two gaps: a hand-off that
+// lands between the tick's assigned-work snapshot and the stamp write (the
+// legacy writers stamp write time, not the time the snapshot was read), and
+// skew between the controller clock and the store clock. The keep is
+// therefore rare, and every keep is logged. The filters below narrow it
+// further:
 //
 //   - awake rows only: a row in any other state (asleep, drained, draining,
 //     creating, suspended, quarantined) keeps its last pointer without
