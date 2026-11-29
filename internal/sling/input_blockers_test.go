@@ -11,9 +11,11 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/beads/splittest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/dispatch"
 	"github.com/gastownhall/gascity/internal/formula"
+	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -426,11 +428,188 @@ func TestSplitOnFormulaGraphV2ReleasedBlockerMintsNoGate(t *testing.T) {
 	readyEntryStep(t, graph, res.WorkflowID, "Do work")
 }
 
+// bdJoinWorkStore answers a one-row DepList the way bd's `bd dep list <id>`
+// does: it joins each edge onto the bead it names, so an edge whose target
+// this store holds no row for is left out. Its batched read returns the raw
+// edge records, as bd's records shape does (BdStore.DepListBatch). leaf is
+// the store below the strict checks, which the join reads so that probing a
+// target held elsewhere is not recorded as a wrong-store read.
+type bdJoinWorkStore struct {
+	beads.Store
+	leaf beads.Store
+}
+
+func (s *bdJoinWorkStore) DepList(id, direction string) ([]beads.Dep, error) {
+	edges, err := s.Store.DepList(id, direction)
+	if err != nil {
+		return nil, err
+	}
+	var joined []beads.Dep
+	for _, e := range edges {
+		named := e.DependsOnID
+		if direction == "up" {
+			named = e.IssueID
+		}
+		if _, err := s.leaf.Get(named); err == nil {
+			joined = append(joined, e)
+		} else if !errors.Is(err, beads.ErrNotFound) {
+			return nil, err
+		}
+	}
+	return joined, nil
+}
+
+func (s *bdJoinWorkStore) DepListBatch(ids []string) (map[string][]beads.Dep, error) {
+	batch, ok := beads.DepListBatchFor(s.Store)
+	if !ok {
+		return nil, errorString("wrapped store has no batched dep read")
+	}
+	return batch.DepListBatch(ids)
+}
+
+// TestSplitOnFormulaGraphV2SeesInputBlockersItsWorkStoreHoldsNoRowFor covers
+// the blockers a split city's input waits on that its own work store holds no
+// row for. On a work store bd serves, the one-row dep read drops exactly those
+// edges, so the plan reads the store's raw edge records: a blocker the graph
+// store holds is waited on through a blocks edge onto it (by status, as gc's
+// split ready judges the input, whatever the edge's type), and an
+// "external:<id>" blocker no store holds is mirrored by a cross-store gate.
+func TestSplitOnFormulaGraphV2SeesInputBlockersItsWorkStoreHoldsNoRowFor(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		depType string
+		// graphHeld blocks on a bead the graph store holds; otherwise on an
+		// "external:" ref to a bead no store holds.
+		graphHeld bool
+	}{
+		{name: "graph-store blocker", depType: "blocks", graphHeld: true},
+		{name: "graph-store waits-for spawner", depType: "waits-for", graphHeld: true},
+		{name: "external ref no store holds", depType: "blocks"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps, work, graph := splitGraphDeps(t)
+			leaf := work.(*splittest.StrictStore).Store
+			deps.Store = beadstest.Work(&bdJoinWorkStore{Store: work, leaf: leaf})
+			input := createBead(t, work, "input", "task")
+			blockerID, target := "gc-404404", "external:gc-404404"
+			if tc.graphHeld {
+				held, err := graph.Create(beads.Bead{
+					Title:    "upstream workflow step",
+					Type:     "task",
+					Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "gcg-upstream"},
+				})
+				if err != nil {
+					t.Fatalf("creating the graph-store blocker: %v", err)
+				}
+				blockerID, target = held.ID, held.ID
+			}
+			// Written below the strict checks: bd itself records an edge to
+			// a bead its database does not hold.
+			addDep(t, leaf, input.ID, target, tc.depType)
+			if seen, err := deps.Store.DepList(input.ID, "down"); err != nil || len(seen) != 0 {
+				t.Fatalf("fixture: one-row DepList(%s) = %+v, %v; want the edge dropped, as bd drops it", input.ID, seen, err)
+			}
+
+			res := slingOnGraphWork(t, deps, input.ID)
+
+			gates := crossStoreGatesFor(t, graph, blockerID)
+			waitOn := blockerID
+			if tc.graphHeld {
+				if len(gates) != 0 {
+					t.Errorf("binding holds %d cross-store gate(s) for %s, which it holds itself; want none", len(gates), blockerID)
+				}
+			} else {
+				if len(gates) != 1 {
+					t.Fatalf("binding holds %d cross-store gate(s) for %s, want exactly one", len(gates), blockerID)
+				}
+				waitOn = gates[0].ID
+			}
+			for _, step := range workflowSteps(t, graph, res.WorkflowID) {
+				edges, err := graph.DepList(step.ID, "down")
+				if err != nil {
+					t.Fatalf("DepList(%s): %v", step.ID, err)
+				}
+				if !slices.ContainsFunc(edges, func(e beads.Dep) bool { return e.DependsOnID == waitOn && e.Type == "blocks" }) {
+					t.Errorf("step %s (%q) has no blocks edge to %s; edges %+v", step.ID, step.Title, waitOn, edges)
+				}
+			}
+			assertNoWorkflowBeadReady(t, graph, res.WorkflowID, "input blocker "+target+" is open")
+		})
+	}
+}
+
+// TestSplitOnFormulaGraphV2RefusesInputWaitingForAWorkStoreSpawner covers a
+// waits-for edge onto a spawner the input's own work store holds. bd opens
+// that wait on the spawner's children, whatever the spawner's own status, and
+// a cross-store gate opens only on its blocker's status, so no gate can
+// mirror it: the sling is refused before it mints a gate or launches
+// anything, for an open spawner whose children closed (bd reads the wait as
+// open) and for a closed spawner with an open child (bd still holds it).
+func TestSplitOnFormulaGraphV2RefusesInputWaitingForAWorkStoreSpawner(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		closeSpawner  bool
+		closeChildren bool
+	}{
+		{name: "open spawner whose children closed", closeChildren: true},
+		{name: "closed spawner with an open child", closeSpawner: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps, work, graph := splitGraphDeps(t)
+			spawner := createBead(t, work, "spawner", "task")
+			child, err := work.Create(beads.Bead{Title: "spawned child", Type: "task", Status: "open", ParentID: spawner.ID})
+			if err != nil {
+				t.Fatalf("creating the spawned child: %v", err)
+			}
+			input := createBead(t, work, "input", "task")
+			addDep(t, work, input.ID, spawner.ID, "waits-for")
+			if tc.closeChildren {
+				closeBead(t, work, child.ID)
+			}
+			if tc.closeSpawner {
+				closeBead(t, work, spawner.ID)
+			}
+
+			_, err = DoSling(SlingOpts{Target: slingWorker(), BeadOrFormula: input.ID, OnFormula: "graph-work"}, deps, deps.Store)
+			if !errors.Is(err, errSplitInputWaitsFor) {
+				t.Fatalf("DoSling error = %v, want %v", err, errSplitInputWaitsFor)
+			}
+			if gates := crossStoreGatesFor(t, graph, spawner.ID); len(gates) != 0 {
+				t.Errorf("refused sling minted %d cross-store gate(s) for %s", len(gates), spawner.ID)
+			}
+			for _, r := range workflowRoots(t, graph) {
+				t.Errorf("refused sling launched workflow root %s (%s)", r.ID, r.Status)
+			}
+			assertNoOpenConvoy(t, work)
+		})
+	}
+}
+
 // launchFaultStore fails one stage of a graph.v2 launch in the binding.
 type launchFaultStore struct {
 	beads.Store
 	failInstantiate bool
 	failAdopt       bool
+	// failPromote refuses the root's promotion to in_progress, failing the
+	// workflow's start.
+	failPromote bool
+	// failCloseAll fails every CloseAll, so an abandoned launch's subtree
+	// stays open.
+	failCloseAll bool
+}
+
+func (s *launchFaultStore) Update(id string, opts beads.UpdateOpts) error {
+	if s.failPromote && opts.Status != nil && *opts.Status == "in_progress" {
+		return errInjectedLaunchFault
+	}
+	return s.Store.Update(id, opts)
+}
+
+func (s *launchFaultStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
+	if s.failCloseAll {
+		return 0, errInjectedLaunchFault
+	}
+	return s.Store.CloseAll(ids, metadata)
 }
 
 var errInjectedLaunchFault = errorString("injected launch fault")
@@ -529,6 +708,71 @@ func TestSplitOnFormulaGraphV2FailedLaunchLeavesNoOpenGate(t *testing.T) {
 	})
 }
 
+// TestSplitOnFormulaGraphV2AbandonedLaunchKeepsGatesWhileItsSubtreeStaysOpen
+// covers a failed split launch whose subtree does not close: its cross-store
+// gates are all that still holds its open steps, so they stay open, and the
+// sling reports the failure.
+func TestSplitOnFormulaGraphV2AbandonedLaunchKeepsGatesWhileItsSubtreeStaysOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fault launchFaultStore
+	}{
+		{name: "adoption error", fault: launchFaultStore{failAdopt: true, failCloseAll: true}},
+		{name: "start error", fault: launchFaultStore{failPromote: true, failCloseAll: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps, work, graph := splitGraphDeps(t)
+			blocker := createBead(t, work, "upstream work", "task")
+			input := createBead(t, work, "input", "task")
+			addDep(t, work, input.ID, blocker.ID, "blocks")
+			fault := tc.fault
+			fault.Store = graph
+			deps.GraphStore = beadstest.Graph(&fault)
+
+			_, err := DoSling(SlingOpts{Target: slingWorker(), BeadOrFormula: input.ID, OnFormula: "graph-work"}, deps, deps.Store)
+			if !errors.Is(err, errInjectedLaunchFault) {
+				t.Fatalf("DoSling error = %v, want the injected launch fault", err)
+			}
+
+			gates := crossStoreGatesFor(t, graph, blocker.ID)
+			if len(gates) != 1 {
+				t.Fatalf("binding holds %d cross-store gate(s) for %s, want the one minted", len(gates), blocker.ID)
+			}
+			if gates[0].Status == "closed" {
+				t.Errorf("gate %s was closed (state %q) although the failed launch's subtree stayed open behind it", gates[0].ID, gates[0].Metadata[beadmeta.CrossStoreGateStateMetadataKey])
+			}
+			roots := make(map[string]bool)
+			for _, r := range workflowRoots(t, graph) {
+				roots[r.ID] = true
+			}
+			if len(roots) == 0 {
+				t.Fatal("the binding holds no workflow root; the launch failed before the stage this case covers")
+			}
+			// The root carries no input-blocker edge by design; its steps are
+			// the claimable units the gates hold.
+			for _, b := range readyFromGraph(t, graph) {
+				if roots[b.Metadata[beadmeta.RootBeadIDMetadataKey]] && !roots[b.ID] {
+					t.Errorf("step %s (%q) of the failed launch is Ready", b.ID, b.Title)
+				}
+			}
+		})
+	}
+}
+
+// workflowRoots returns every workflow root in graph, open or closed.
+func workflowRoots(t *testing.T, graph beads.Store) []beads.Bead {
+	t.Helper()
+	roots, err := graph.List(beads.ListQuery{
+		Metadata:      map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow},
+		IncludeClosed: true,
+		TierMode:      beads.TierBoth,
+	})
+	if err != nil {
+		t.Fatalf("listing workflow roots: %v", err)
+	}
+	return roots
+}
+
 func readyFromGraph(t *testing.T, graph beads.Store) []beads.Bead {
 	t.Helper()
 	ready, err := graph.Ready()
@@ -580,9 +824,13 @@ func TestSettleMintedInputGatesReusedRootRetiresGate(t *testing.T) {
 		t.Fatalf("plan minted %d gates, want exactly one for the open blocker", len(plan.PendingGates))
 	}
 
-	// The reuse arm of attachFormulaToBead: the pour created nothing.
-	if err := discardPendingGates(deps, &plan); err != nil {
-		t.Fatalf("discardPendingGates: %v", err)
+	// The pour reused a live root and created nothing.
+	warnings, err := settleMintedInputGates(deps, &plan, &molecule.Result{RootID: "gcg-live-root", Created: 0}, graphV2ReplacementSnapshot{})
+	if err != nil {
+		t.Fatalf("settleMintedInputGates: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Errorf("settleMintedInputGates warned %q, want a clean retire", warnings)
 	}
 	if len(plan.PendingGates) != 0 {
 		t.Errorf("plan still tracks %d pending gate(s) after the discard", len(plan.PendingGates))

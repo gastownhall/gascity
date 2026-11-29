@@ -607,10 +607,10 @@ func newCrossStoreGateShape(blockerID string) beads.Bead {
 // owning bead does not exist yet when it mints the gate (a sling that mints
 // before instantiating the workflow the gate will hold) creates this bead and
 // the store mints the id; once the owner exists, AdoptCrossStoreGate stamps
-// it. Until adoption the gate is ownerless, which the release machinery
-// treats exactly as the drain's own gates treat a gone control: the gate is
-// released only when its blocker really releases, and a launch that fails
-// retires it (RetireCrossStoreGate).
+// it. Until adoption the gate is ownerless, and the release pass judges it by
+// its blocker alone: it is released only when its blocker really releases,
+// never retired the way a gone control's gates are, so a launch that fails
+// retires it itself (RetireCrossStoreGate).
 func NewPendingCrossStoreGate(blockerID string) beads.Bead {
 	return newCrossStoreGateShape(blockerID)
 }

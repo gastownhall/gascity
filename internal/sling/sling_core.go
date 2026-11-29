@@ -833,15 +833,9 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 			if err != nil {
 				return result, errors.Join(fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err), discardPendingGates(deps, &blockers))
 			}
-			var gateWarnings []string
-			if mResult.Created == 0 {
-				// An existing live root was reused: the gates minted for this
-				// call are wired to nothing.
-				if err := discardPendingGates(deps, &blockers); err != nil {
-					gateWarnings = append(gateWarnings, err.Error())
-				}
-			} else if err := adoptPendingGates(deps, blockers, mResult.RootID); err != nil {
-				return result, abandonGatedGraphV2Launch(deps, mResult.RootID, replacedSnapshot, &blockers, err)
+			gateWarnings, err := settleMintedInputGates(deps, &blockers, mResult, replacedSnapshot)
+			if err != nil {
+				return result, err
 			}
 			wfResult, wfErr := doStartGraphWorkflow(mResult.RootID, "", beadID, SlingMergeStrategy(opts.Merge, beadID, deps, a), a, method, deps)
 			wfResult.FormulaName = formulaName
