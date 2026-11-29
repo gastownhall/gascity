@@ -2020,6 +2020,7 @@ esac
 		origin     string
 		alias      string
 		session    string
+		claims     string // GC_CLAIMS_ROUTED_WORK
 		wantCode   int
 		wantRouted bool
 	}{
@@ -2044,10 +2045,14 @@ esac
 		// widened population as intent — a future tightening scoped to
 		// origin=named would redden here instead of silently regressing.
 		{name: "manual self-target", origin: "manual", alias: "worker", session: "worker", wantCode: 0, wantRouted: true},
-		// API adhoc seat: a configured-agent API create (#5009) keeps
-		// origin=ephemeral under an adhoc alias, so the routed tier runs as for a
-		// demand-created seat; the gate itself needs no API-specific rule.
-		{name: "API adhoc seat", origin: "ephemeral", alias: "worker-adhoc-api", session: "test-city--worker-adhoc-api", wantCode: 0, wantRouted: true},
+		// API adhoc seat: a configured-agent API create (#5009) runs as manual
+		// capacity (origin=manual) under an adhoc alias, so neither the
+		// ephemeral arm nor the self-target admit fires; its server-stamped
+		// claims_routed_work marker reaches the gate as GC_CLAIMS_ROUTED_WORK=true,
+		// which admits the routed tier.
+		{name: "API adhoc seat", origin: "manual", alias: "worker-adhoc-api", session: "test-city--worker-adhoc-api", claims: "true", wantCode: 0, wantRouted: true},
+		// Any value but "true" keeps the manual exclusion.
+		{name: "manual claims false", origin: "manual", alias: "worker-adhoc-api", session: "test-city--worker-adhoc-api", claims: "false", wantCode: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearGCEnv(t)
@@ -2060,6 +2065,7 @@ esac
 			t.Setenv("GC_SESSION_ID", "session-"+strings.ReplaceAll(tc.name, " ", "-"))
 			t.Setenv("GC_SESSION_NAME", tc.session)
 			t.Setenv("GC_SESSION_ORIGIN", tc.origin)
+			t.Setenv("GC_CLAIMS_ROUTED_WORK", tc.claims)
 			if err := os.WriteFile(logPath, nil, 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -2166,16 +2172,17 @@ func (fx syncedSeatHookFixture) syncRowThenHook(t *testing.T, meta map[string]st
 
 // TestCmdHookAPICreatedAgentSeatClaimsRoutedWorkAfterSync is #5009 end to
 // end: a session a client created through the configured-agent API
-// (session_origin=ephemeral, session_origin_explicit=true, adhoc identity, no
-// pool markers) survives a controller pass with its ephemeral origin, so its
-// default gc hook reaches the routed-pool tier and returns the ready bead
-// routed to its pool template (SESSION-RECON-015).
+// (session_origin=ephemeral, claims_routed_work=true, adhoc identity, no pool
+// markers) is reclassified to manual capacity by a controller pass, and its
+// start env carries GC_CLAIMS_ROUTED_WORK=true, so its default gc hook still
+// reaches the routed-pool tier and returns the ready bead routed to its pool
+// template (SESSION-RECON-015).
 func TestCmdHookAPICreatedAgentSeatClaimsRoutedWorkAfterSync(t *testing.T) {
 	disableManagedDoltRecoveryForTest(t)
 	fx := newSyncedSeatHookFixture(t)
-	got, code, stdout, routed := fx.syncRowThenHook(t, map[string]string{"session_origin_explicit": "true"})
-	if origin := got.Metadata["session_origin"]; origin != "ephemeral" {
-		t.Errorf("session_origin after sync = %q, want ephemeral", origin)
+	got, code, stdout, routed := fx.syncRowThenHook(t, map[string]string{session.ClaimsRoutedWorkMetadataKey: "true"})
+	if origin := got.Metadata["session_origin"]; origin != "manual" {
+		t.Errorf("session_origin after sync = %q, want manual", origin)
 	}
 	if code != 0 {
 		t.Errorf("cmdHook() = %d, want 0; stdout=%q", code, stdout)
@@ -2189,12 +2196,12 @@ func TestCmdHookAPICreatedAgentSeatClaimsRoutedWorkAfterSync(t *testing.T) {
 }
 
 // TestCmdHookManualSessionGetsNoRoutedWorkAfterSync pins the other side of
-// #5009's fix: a genuine manual session (`gc session new`, or a kind=provider
-// create: session_origin=manual, alias other than the probe target) keeps
-// origin=manual through a controller pass, so its default gc hook's origin
-// gate exits before the routed-pool tier and returns no work, even with
-// ready routed work available. The explicit-origin marker never makes a
-// manual row ephemeral.
+// #5009's fix: a session without claims_routed_work=true (`gc session new` or
+// a kind=provider create: session_origin=manual, alias other than the probe
+// target; or an unmarked legacy row of the API-created shape) is manual after
+// a controller pass and starts with GC_CLAIMS_ROUTED_WORK empty, so its
+// default gc hook's origin gate exits before the routed-pool tier and returns
+// no work, even with ready routed work available.
 func TestCmdHookManualSessionGetsNoRoutedWorkAfterSync(t *testing.T) {
 	disableManagedDoltRecoveryForTest(t)
 	for _, tc := range []struct {
@@ -2202,7 +2209,8 @@ func TestCmdHookManualSessionGetsNoRoutedWorkAfterSync(t *testing.T) {
 		meta map[string]string
 	}{
 		{name: "gc session new", meta: map[string]string{"session_origin": "manual", "alias": "worker-adhoc-manual"}},
-		{name: "manual with stray marker", meta: map[string]string{"session_origin": "manual", "alias": "worker-adhoc-manual", "session_origin_explicit": "true"}},
+		{name: "marker not true", meta: map[string]string{"session_origin": "manual", "alias": "worker-adhoc-manual", session.ClaimsRoutedWorkMetadataKey: "false"}},
+		{name: "unmarked API-shaped legacy row"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newSyncedSeatHookFixture(t)

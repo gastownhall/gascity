@@ -46,7 +46,7 @@ func agentSessionCreateMetadata(metadata map[string]string, identity string) map
 	}
 	metadata["agent_name"] = identity
 	metadata["session_origin"] = "ephemeral"
-	metadata[session.SessionOriginExplicitMetadataKey] = "true"
+	metadata[session.ClaimsRoutedWorkMetadataKey] = "true"
 	return metadata
 }
 

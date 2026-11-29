@@ -19,6 +19,21 @@ const (
 	DefaultContinuationEpoch = 1
 )
 
+// ClaimsRoutedWorkMetadataKey marks a session that claims the routed pool work
+// of its agent ("true"). The configured-agent API create stamps it on the
+// adhoc session it persists: that session is one of the agent's workers, so
+// RuntimeEnvWithSessionContext projects it into ClaimsRoutedWorkEnv at every
+// start and the default work query's origin gate admits the session to the
+// routed-pool tier (#5009). It is independent of session_origin: the
+// controller still reclassifies the row's origin to manual, so the session
+// stays manual capacity and gains no pool ownership (SESSION-RECON-015). Only
+// server code writes it; a client cannot.
+const ClaimsRoutedWorkMetadataKey = "claims_routed_work"
+
+// ClaimsRoutedWorkEnv is the runtime variable the work query's origin gate
+// reads for ClaimsRoutedWorkMetadataKey: "true" for a marked session.
+const ClaimsRoutedWorkEnv = "GC_CLAIMS_ROUTED_WORK"
+
 // NewInstanceToken returns a cryptographically random token for fencing
 // drain/stop and async delivery against stale session incarnations.
 func NewInstanceToken() string {
@@ -72,6 +87,13 @@ func RuntimeEnvWithSessionContext(info Info, generation, continuationEpoch int, 
 	}
 	if origin := strings.TrimSpace(info.SessionOrigin); origin != "" {
 		env["GC_SESSION_ORIGIN"] = origin
+	}
+	// Set for every session, empty when the row is unmarked, so a value
+	// inherited from the environment that started the runtime never admits an
+	// unmarked session to routed work.
+	env[ClaimsRoutedWorkEnv] = ""
+	if info.ClaimsRoutedWork {
+		env[ClaimsRoutedWorkEnv] = "true"
 	}
 	if identity := AssigneeIdentifier(info); identity != "" {
 		env["GC_AGENT"] = identity

@@ -43,11 +43,3 @@ func (o CreateOptions) defaultSessionOrigin() string {
 	}
 	return "manual"
 }
-
-// SessionOriginExplicitMetadataKey marks a row whose session_origin its
-// creator chose ("true"). The controller keeps a marked ephemeral origin
-// instead of re-inferring it from the row's shape: the configured-agent API
-// create stamps it so its adhoc worker keeps GC_SESSION_ORIGIN=ephemeral and
-// reaches routed pool demand (#5009), while the row still carries no pool
-// ownership (SESSION-RECON-015). Only server code writes it; clients cannot.
-const SessionOriginExplicitMetadataKey = "session_origin_explicit"
