@@ -183,3 +183,33 @@ func TestOnFormulaGraphV2EntryStepReadyWhenInputGateCloses(t *testing.T) {
 		t.Errorf("released entry step %s carries no %s", got.ID, beadmeta.RoutedToMetadataKey)
 	}
 }
+
+// TestOnFormulaGraphV2StepsWaitForInputPlainBlocker covers AC-3: a plain
+// blocks edge to an open work bead holds every non-root step, including both
+// entries of a parallel-entry formula, until the blocker closes.
+func TestOnFormulaGraphV2StepsWaitForInputPlainBlocker(t *testing.T) {
+	for _, tc := range []struct {
+		formula string
+		entry   string
+	}{
+		{formula: "graph-work", entry: "Do work"},
+		{formula: "graph-pair", entry: "Right entry"},
+	} {
+		t.Run(tc.formula, func(t *testing.T) {
+			deps := singleStoreGraphDeps(t)
+			store := beads.Store(deps.Store)
+			blocker := createBead(t, store, "upstream work", "task")
+			input := createBead(t, store, "input", "task")
+			addDep(t, store, input.ID, blocker.ID, "blocks")
+
+			res, err := DoSling(SlingOpts{Target: slingWorker(), BeadOrFormula: input.ID, OnFormula: tc.formula}, deps, deps.Store)
+			if err != nil {
+				t.Fatalf("DoSling --on %s: %v", tc.formula, err)
+			}
+			assertNoWorkflowBeadReady(t, store, res.WorkflowID, "blocker "+blocker.ID+" is open")
+
+			closeBead(t, store, blocker.ID)
+			readyEntryStep(t, store, res.WorkflowID, tc.entry)
+		})
+	}
+}
