@@ -520,9 +520,6 @@ func agentSecurityContext(linuxUsername string) *corev1.SecurityContext {
 	}
 }
 
-// buildPodEnv creates the env var list for the agent container.
-// Removes controller-only vars, strips deprecated K8s compatibility inputs,
-// and remaps pod-visible ones.
 // entrypointInputs are the already-rendered pieces entrypointStages orders.
 type entrypointInputs struct {
 	userSetup, credCopy, preStartCmds string
@@ -581,6 +578,9 @@ func (p *Provider) entrypointStages(in entrypointInputs) (prefix, suPrologue str
 	return prefix, suPrologue
 }
 
+// buildPodEnv creates the env var list for the agent container.
+// Removes controller-only vars, strips deprecated K8s compatibility inputs,
+// and remaps pod-visible ones.
 func buildPodEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, managedServicePort string) ([]corev1.EnvVar, error) {
 	return buildPodEnvWithSecretEnv(cfgEnv, podWorkDir, managedServiceHost, managedServicePort, nil)
 }
