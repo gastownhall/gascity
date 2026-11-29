@@ -125,3 +125,27 @@ func TestStartServerLaunchesServerAsSessionLeader(t *testing.T) {
 		t.Errorf("herdr server pid %d is in session %d; want it to lead its own session (sid == pid)", launch.pid, sid)
 	}
 }
+
+// TestStartServerLaunchesServerInCityRoot: starting the server in its own
+// session leaves the rest of the launch as it was. The server is invoked as
+// `<bin> --session <name> server` in the city root, and startServer returns
+// nil only once a probe has reached it.
+func TestStartServerLaunchesServerInCityRoot(t *testing.T) {
+	launch := launchFakeHerdrServer(t)
+	if launch.startErr != nil {
+		t.Fatalf("startServer = %v", launch.startErr)
+	}
+	if !launch.probedUp {
+		t.Error("startServer returned nil before any probe reached the server")
+	}
+	if want := "--session sidtest server"; launch.args != want {
+		t.Errorf("herdr invocations = %q; want exactly %q", launch.args, want)
+	}
+	wantCwd, err := filepath.EvalSymlinks(launch.cityRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if launch.cwd != wantCwd {
+		t.Errorf("herdr server cwd = %q; want the city root %q", launch.cwd, wantCwd)
+	}
+}
