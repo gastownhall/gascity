@@ -1,11 +1,12 @@
-# Kubernetes incarnation fencing: product decision packet
+# Kubernetes incarnation fencing: recorded product direction
 
 Decision task: ga-aqdbrcle, P2. Architecture: ga-0mlx4gtu.
 Pinned intake base: `aa76ef5838d3edbe77dbfd2bc88f378b56f119e4`.
 
-PM proposes **ENFORCE**, with the mayor's concurrence recorded before any
-implementation starts. This is a product direction and a gated work plan,
-not an implemented guarantee. Preserve the architect's full source contract
+PM and the mayor selected **ENFORCE**, with **E-read** as the route. Mayor
+concurrence is recorded on ga-aqdbrcle and in gcg-19237889. ACCEPT was not
+agreed. This records direction only; research and actual-main prerequisites
+still prevent code dispatch. Preserve the architect's full source contract
 and its unresolved questions on the original decision task.
 
 Provider.GetMeta currently reads the tmux session environment. The delivered
@@ -16,27 +17,32 @@ A generic statement that the fence is active would misdescribe that behavior.
 Read-side visibility is the smallest proposed repair, but enabling it before
 checking row-versus-pod identity could strand a warm-relaunched session.
 
-## Decision and alternatives
+## Decision and bounded reconsideration
 
 | Direction | Product result | Required disposition |
 | --- | --- | --- |
-| ENFORCE, PM proposal | Kubernetes participates in incarnation checks with deliberate match, mismatch, empty and error behavior | Trace identity first; reconcile any mismatch with the architect; use the smallest approved read route, separate error-policy work and owned synthetic proof |
-| ACCEPT | Kubernetes remains an explicit exception to the metadata-token convention | Mayor explicitly agrees; record each consumer's behavior and the missing guarantee in this decision, merged RUNTIME-CONTRACT-025 and slice ga-61pa5gih.4's acceptance record; preserve the test-double pin of empty GetMeta |
+| ENFORCE, concurred | Kubernetes participates in incarnation checks with deliberate match, mismatch, empty and error behavior | Trace identity first; reconcile any mismatch with the architect; use E-read, separate error-policy work and owned synthetic proof |
+| ACCEPT, not agreed | Kubernetes would remain an explicit exception to the metadata-token convention | Reconsider with the mayor only if the architect finds no route satisfying I1 without widening envArgvSafe; then record each consumer's behavior in this decision, merged RUNTIME-CONTRACT-025 and slice ga-61pa5gih.4's acceptance record |
 
-ENFORCE is preferred because absence currently allows kill-by-name and other
+ENFORCE was selected because absence currently allows kill-by-name and other
 checks to proceed, while other providers seed identity metadata for immediate
 read-back. The platform already treats this token as a capability distinct
-from argv-safe identifiers. The proposal restores the convention without
+from argv-safe identifiers. The direction restores the convention without
 placing the private value into a new argument vector. It does not select a
 new token owner, blanket error policy or unmeasured launcher mechanism.
 
-ACCEPT is a real alternative, requiring the mayor's agreement. Its exception
-must distinguish kill, dead-runtime attribution, nudge, adoption, Start-error
+ACCEPT is not authorized. If its sole reconsideration condition is met, the
+exception must distinguish kill, dead-runtime attribution, nudge, adoption, Start-error
 recovery and startup/input paths rather than calling them uniformly fenced
 or unfenced. The architecture's amended row, including its Not proven clause,
 is retained. No public page was found claiming this Kubernetes GetMeta
 guarantee; do not invent a support claim or edit generated public references.
 Any later user-facing caveat follows gascity-docs at its actual owning page.
+
+A row-versus-pod mismatch returns to the architect to decide comparison
+identity; the product direction remains ENFORCE. It does not by itself
+reopen ACCEPT. No operator question or approval of a Kubernetes v2 design
+is part of this decision.
 
 ## Evidence already available
 
@@ -62,7 +68,7 @@ collect, not permission for a general private-value read API.
 
 ## Executable work and start gates
 
-A. Existing new child ga-aqdbrcle.1 is the sole research scope. It has been
+A. Existing child ga-aqdbrcle.1 is the sole research scope. It has been
 created and read back with needs-investigation for the investigator. It
 traces Q2/Q3/Q5/Q6: every warm Relaunch caller; persisted row token versus
 pod/global/config/session-shadow identity; a per-key consumer matrix;
@@ -70,8 +76,8 @@ adoption reachability and its argv/respawn consequences; all startup-turn
 sources. Output names exact source SHA and locations, separates observed
 facts from assumptions and marks each question ANSWERED or UNKNOWN.
 
-This initial assignment is read-only. It starts independently of the product
-concurrence and of slice 4b landing. No cluster, live credential, private token,
+This initial assignment is read-only and independent of slice 4b landing.
+The recorded direction does not expand it. No cluster, live credential, private token,
 tmux experiment or production/test-code edit is authorized by that research
 assignment. Unknowns return the smallest proposed characterization to PM and
 architect; closure of a research bead is not evidence that the questions
@@ -86,9 +92,9 @@ work begins before the actual file lands. Then read the merged file and row;
 a fix-merge may change names or text. Do not build on provenance-only builder
 or deploy branches. Its answer does not depend on ENFORCE versus ACCEPT.
 
-B. E-read is a future single test-first scope, not a dispatched code task.
-It starts only after the mayor/PM direction is recorded, A settles the
-required identity/adoption/startup questions and key inventory, any
+B. E-read is the selected route and a future single test-first scope, not a
+dispatched code task. Product concurrence is recorded. It starts only after
+A settles the required identity/adoption/startup questions and key inventory, any
 architecture reopen is resolved, and F1's corrected double is actually on
 main. Revalidate findings against the merged 4b source. A closed bead or a
 reviewed branch does not substitute for those landed/source witnesses.
@@ -121,10 +127,16 @@ version. Report what ran on a real pod versus the double. No live token,
 operator login token or value in diagnostics, logs, errors, events or notes.
 This plan performs no cluster run and makes no runtime guarantee by itself.
 
-E. E-stamp is conditional, not the default route. Scope it only if A proves
-the session environment or respawn needs it. The architect's command-file
-and update-environment candidates need private-socket argv/inheritance/
-remove/shadowing evidence first. A launcher change requires repeating 4b's
+E. E-stamp requires a new PM and mayor review before any task is cut, even
+if A proves a consumer or respawn needs the session environment. E-read
+remains the selected route. The mayor notes a draft Kubernetes runtime v2
+direction, still pending the operator, that would move session metadata
+reads from pod exec to an in-pod agent channel. Weigh a launcher investment
+against that direction at the time; this decision approves no v2 work.
+
+Any later command-file or update-environment candidate still requires
+evidence on an owned tmux socket for argv exposure, inheritance, removal
+and shadowing. A launcher change requires repeating 4b's
 live proof. Existing SetMeta with a private value in exec argv is not an
 acceptable shortcut. Do not select or implement either candidate here.
 
@@ -155,13 +167,16 @@ edit the complexity baseline in these scopes.
 This document is PM prose only. Publish it on its own
 docs/ga-aqdbrcle-k8s-fence-decision branch after bazel-sync, active staged
 pre-commit, check-hooks and make check; verify exact remote SHA, tracked file
-and clean scope. Append the full proposal and work gates to the same decision
-task. Explicitly route the research child and verify its own ready query.
-Send the concrete published packet to the mayor for the product concurrence
-and the architect for scope verification, with verified mail receipts.
+and clean scope. Append the recorded direction and work gates to the same
+decision task. The research child was explicitly routed and independently verified
+held by the investigator. Notify the mayor, architect and investigator of
+the recorded direction and narrower E-stamp gate with verified receipts.
 
-Keep the product task open while its decision is awaiting the mayor. Release
-PM's claim when handing it over; do not close or resolve it as implemented.
-Record any concurrence as direction only: A's unresolved facts and F1's
-actual-main gate continue to prevent code dispatch. No status or metadata
-may turn an unknown identity relationship into a verified fence.
+Keep ga-aqdbrcle open, unassigned, labeled parent-record and unrouted while
+its research child and implementation prerequisites remain open. Remove
+needs-pm and the route/claim stamps atomically with releasing PM's own claim;
+do not close it as implemented or use a pending-decision hold for this
+settled direction. Investigator reports return through notified PM mail,
+not a sling of the tracking record. A's unresolved facts and F1's actual-main
+gate continue to prevent code dispatch. No status or metadata may turn an
+unknown identity relationship into a verified fence.
