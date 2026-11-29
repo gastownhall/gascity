@@ -241,17 +241,21 @@ ensure_city_claim() {
         + (if $class != "" then {storageClassName: $class} else {} end)
       )
     }' | "${KUBECTL[@]}" create -f - >/dev/null
+  echo "  created city claim $PVC_NAME ($PVC_SIZE); 'stop' does not delete it"
 }
 
 # stage_city streams the city definition into the pod's stage and writes the
 # completion fence last. Host runtime state (top-level .gc, any .beads) and
-# tests are left out; a nested .gc is definition and stays.
+# tests are left out; a nested .gc is definition and stays. find picks the
+# entries and tar archives exactly that list, because the exclusion flags that
+# do this (--anchored, --no-anchored) exist only in GNU tar and bsdtar (macOS)
+# rejects them. The NUL-separated -T list is read verbatim by bsdtar and by GNU
+# tar 1.30 or newer.
 stage_city() {
   local city_path="$1"
 
-  tar -C "$city_path" -cf - \
-    --no-anchored --exclude='.beads' --exclude='*_test.go' \
-    --anchored --exclude='./.gc' . |
+  (cd "$city_path" && find . \( -path ./.gc -o -name .beads \) -prune -o \( -type d -o ! -name '*_test.go' \) -print0) |
+    tar -C "$city_path" --null --no-recursion -T - -cf - |
     "${KUBECTL[@]}" exec -i "$POD_NAME" -- sh -c "mkdir -p '$STAGE_DIR' && tar -xf - -C '$STAGE_DIR'" || {
       echo "deploy: failed to stage city definition" >&2
       return 1
