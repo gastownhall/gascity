@@ -174,12 +174,14 @@ jobs:
         run: go test -tags=integration -count=1 ./internal/credentialprovider -run '^TestCredentialProviderWindowsJob' -timeout=45s
 
   # The Windows lane: rbe-west builds for Linux only, so these GOOS
-  # cross-compiles run here. Each list under .github/windows-lane/ is an
-  # allowlist of packages that pass; a package joins it in the PR that makes
-  # it pass, and from then on cannot regress. test-build.txt is shorter than
-  # build.txt because it also compiles test files; -exec /bin/true links the
-  # test binaries without running them. Vet stays nogo in the Bazel build.
-  # The darwin steps are the macOS compile proof for every package.
+  # cross-compiles run here. The Windows steps build the whole module
+  # (./...) and compile and link every package's tests, with no package
+  # list to maintain: a new package, or a Windows-only compile error in an
+  # existing one, fails this job and so Check and CI / required. -exec
+  # /bin/true links the test binaries without running them. Vet stays nogo
+  # in the Bazel build. The darwin steps are the macOS compile proof for
+  # every package. Only the native tests are selected by a list
+  # (.github/windows-lane/test.txt, below).
   windows-lane:
     name: Windows lane / cross-compile
     needs:
@@ -193,10 +195,10 @@ jobs:
           go-version-file: go.mod
           cache: false
       - uses: ./.github/actions/go-mod-download
-      - name: Build the Windows allowlist
-        run: GOOS=windows go build $(cat .github/windows-lane/build.txt)
-      - name: Compile the Windows allowlist's tests
-        run: GOOS=windows go test -count=1 -vet=off -run '^$' -exec /bin/true $(cat .github/windows-lane/test-build.txt)
+      - name: Build every package for Windows
+        run: GOOS=windows go build ./...
+      - name: Compile every package's tests for Windows
+        run: GOOS=windows go test -count=1 -vet=off -run '^$' -exec /bin/true ./...
       - name: Build the nogo analyzers and their tests for Windows
         working-directory: tools/nogo
         run: GOOS=windows go build ./analyzers/... && GOOS=windows go test -count=1 -vet=off -run '^$' -exec /bin/true ./analyzers/...
@@ -299,8 +301,11 @@ jobs:
           # credential-provider-windows and pack-gate are path-gated: a
           # skipped result means the change does not touch their paths.
           allow_skipped = {"credential-provider-windows", "pack-gate"}
+          # The Windows jobs must appear in the needs snapshot: a missing
+          # entry is a failure, not a pass.
+          required = {"windows-lane", "windows-lane-test"}
           needs = json.loads(os.environ["NEEDS_JSON"])
-          failed = {}
+          failed = {job: "missing" for job in sorted(required - needs.keys())}
           for job, meta in sorted(needs.items()):
               result = meta.get("result", "unknown")
               if result == "success":
@@ -349,8 +354,11 @@ jobs:
           # credential-provider-windows and pack-gate are path-gated: a
           # skipped result means the change does not touch their paths.
           allow_skipped = {"credential-provider-windows", "pack-gate"}
+          # The Windows jobs must appear in the needs snapshot: a missing
+          # entry is a failure, not a pass.
+          required = {"windows-lane", "windows-lane-test"}
           needs = json.loads(os.environ["NEEDS_JSON"])
-          failed = {}
+          failed = {job: "missing" for job in sorted(required - needs.keys())}
           for job, meta in sorted(needs.items()):
               result = meta.get("result", "unknown")
               if result == "success":
