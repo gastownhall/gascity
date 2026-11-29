@@ -3,6 +3,7 @@ package dispatch
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -243,5 +244,177 @@ func TestProcessFanoutHaltsBehindFailedNonSourcePredecessor(t *testing.T) {
 		if got.Metadata[k] != v {
 			t.Fatalf("fanout %s = %q, want %q (metadata %v)", k, got.Metadata[k], v, got.Metadata)
 		}
+	}
+}
+
+// controlWrites is what a control run left in its store: each bead's status,
+// close reason, metadata and dependencies, keyed by bead ID.
+type controlWrites map[string]struct {
+	Status      string
+	CloseReason string
+	Metadata    map[string]string
+	Deps        []beads.Dep
+}
+
+func snapshotControlWrites(t *testing.T, store *beads.MemStore) controlWrites {
+	t.Helper()
+	all, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
+	if err != nil {
+		t.Fatalf("list beads: %v", err)
+	}
+	writes := make(controlWrites, len(all))
+	for _, b := range all {
+		deps, err := store.DepList(b.ID, "down")
+		if err != nil {
+			t.Fatalf("deps of %s: %v", b.ID, err)
+		}
+		writes[b.ID] = struct {
+			Status      string
+			CloseReason string
+			Metadata    map[string]string
+			Deps        []beads.Dep
+		}{b.Status, b.CloseReason, b.Metadata, deps}
+	}
+	return writes
+}
+
+// TestFailHaltsLeavesConvergenceControlsUnchanged: fanout is the only control
+// kind fail_halts changes. Every other kind already grades a failed blocker
+// (retry, ralph, check, retry-eval), aborts over it (scope-check), has its own
+// always-on rule (drain) or grades the run (workflow-finalize), so each
+// returns the same result and writes the same store with the switch on as
+// with it off.
+func TestFailHaltsLeavesConvergenceControlsUnchanged(t *testing.T) {
+	formulatest.EnableV2ForTest(t)
+	cases := []struct {
+		name  string
+		build func(t *testing.T, cityPath string) (*beads.MemStore, beads.Bead, ProcessOptions)
+	}{
+		{name: "retry", build: func(t *testing.T, _ string) (*beads.MemStore, beads.Bead, ProcessOptions) {
+			store := beads.NewMemStore()
+			root := mustCreate(t, store, beads.Bead{Title: "workflow", Metadata: map[string]string{"gc.kind": "workflow"}})
+			control := mustCreate(t, store, beads.Bead{Title: "review", Metadata: map[string]string{
+				"gc.kind":             "retry",
+				"gc.root_bead_id":     root.ID,
+				"gc.step_ref":         "mol-test.review",
+				"gc.step_id":          "review",
+				"gc.max_attempts":     "3",
+				"gc.on_exhausted":     "hard_fail",
+				"gc.source_step_spec": `{"id":"review","title":"Review","type":"task","retry":{"max_attempts":3}}`,
+				"gc.control_epoch":    "1",
+			}})
+			attempt := mustCreate(t, store, beads.Bead{Title: "review attempt 1", Metadata: map[string]string{
+				"gc.root_bead_id":  root.ID,
+				"gc.step_ref":      "mol-test.review.attempt.1",
+				"gc.attempt":       "1",
+				"gc.outcome":       "fail",
+				"gc.failure_class": "hard",
+			}})
+			mustClose(t, store, attempt.ID)
+			mustDep(t, store, control.ID, attempt.ID, "blocks")
+			return store, control, ProcessOptions{Work: beadstest.Work(store)}
+		}},
+		{name: "retry-eval", build: func(t *testing.T, _ string) (*beads.MemStore, beads.Bead, ProcessOptions) {
+			store := beads.NewMemStore()
+			root := mustCreateWorkflowBead(t, store, beads.Bead{Title: "workflow", Type: "task", Metadata: map[string]string{"gc.kind": "workflow", "gc.formula_contract": "graph.v2"}})
+			logical := mustCreateWorkflowBead(t, store, beads.Bead{Title: "review", Type: "task", Metadata: map[string]string{
+				"gc.kind": "retry", "gc.root_bead_id": root.ID, "gc.step_ref": "demo.review", "gc.max_attempts": "3", "gc.on_exhausted": "hard_fail",
+			}})
+			run := mustCreateWorkflowBead(t, store, beads.Bead{Title: "review attempt 1", Type: "task", Status: "closed", Metadata: map[string]string{
+				"gc.kind": "retry-run", "gc.root_bead_id": root.ID, "gc.step_ref": "demo.review.run.1", "gc.logical_bead_id": logical.ID,
+				"gc.attempt": "1", "gc.max_attempts": "3", "gc.on_exhausted": "hard_fail", "gc.outcome": "fail", "gc.failure_class": "hard",
+			}})
+			eval := mustCreateWorkflowBead(t, store, beads.Bead{Title: "review eval 1", Type: "task", Metadata: map[string]string{
+				"gc.kind": "retry-eval", "gc.root_bead_id": root.ID, "gc.step_ref": "demo.review.eval.1", "gc.logical_bead_id": logical.ID,
+				"gc.attempt": "1", "gc.max_attempts": "3", "gc.on_exhausted": "hard_fail",
+			}})
+			mustDepAdd(t, store, logical.ID, eval.ID, "blocks")
+			mustDepAdd(t, store, eval.ID, run.ID, "blocks")
+			return store, eval, ProcessOptions{Work: beadstest.Work(store)}
+		}},
+		{name: "ralph", build: func(t *testing.T, _ string) (*beads.MemStore, beads.Bead, ProcessOptions) {
+			store := beads.NewMemStore()
+			root := mustCreate(t, store, beads.Bead{Title: "workflow", Metadata: map[string]string{"gc.kind": "workflow"}})
+			control := mustCreate(t, store, beads.Bead{Title: "review loop", Metadata: map[string]string{
+				"gc.kind": "ralph", "gc.root_bead_id": root.ID, "gc.step_ref": "mol-test.review-loop", "gc.step_id": "review-loop", "gc.max_attempts": "1",
+			}})
+			iteration := mustCreate(t, store, beads.Bead{Title: "review loop iteration 1", Metadata: map[string]string{
+				"gc.kind": "scope", "gc.root_bead_id": root.ID, "gc.step_ref": "mol-test.review-loop.iteration.1", "gc.scope_role": "body",
+				"gc.attempt": "1", "gc.outcome": "fail",
+			}})
+			mustClose(t, store, iteration.ID)
+			mustDep(t, store, control.ID, iteration.ID, "blocks")
+			return store, control, ProcessOptions{Work: beadstest.Work(store)}
+		}},
+		{name: "check", build: func(t *testing.T, cityPath string) (*beads.MemStore, beads.Bead, ProcessOptions) {
+			checkPath := writeCheckScript(t, cityPath, "fail-halts-check.sh", "#!/bin/bash\nexit 0\n")
+			store := beads.NewMemStore()
+			root := mustCreateWorkflowBead(t, store, beads.Bead{Title: "workflow", Type: "task", Metadata: map[string]string{"gc.kind": "workflow", "gc.formula_contract": "graph.v2"}})
+			logical := mustCreateWorkflowBead(t, store, beads.Bead{Title: "review-loop", Type: "task", Metadata: map[string]string{
+				"gc.kind": "ralph", "gc.step_id": "review-loop", "gc.max_attempts": "1", "gc.root_bead_id": root.ID,
+			}})
+			run := mustCreateWorkflowBead(t, store, beads.Bead{Title: "review-loop.run.1", Type: "task", Status: "closed", Metadata: map[string]string{
+				"gc.kind": "scope", "gc.scope_role": "body", "gc.step_ref": "review-loop.run.1", "gc.step_id": "review-loop",
+				"gc.ralph_step_id": "review-loop", "gc.attempt": "1", "gc.root_bead_id": root.ID, "gc.logical_bead_id": logical.ID,
+				"gc.outcome": "fail", "gc.failure_class": "hard",
+			}})
+			check := mustCreateWorkflowBead(t, store, beads.Bead{Title: "check 1", Type: "task", Metadata: map[string]string{
+				"gc.kind": "check", "gc.step_id": "review-loop", "gc.ralph_step_id": "review-loop", "gc.attempt": "1",
+				"gc.step_ref": "review-loop.check.1", "gc.check_mode": "exec", "gc.check_path": checkPath, "gc.check_timeout": "30s",
+				"gc.max_attempts": "1", "gc.root_bead_id": root.ID, "gc.logical_bead_id": logical.ID,
+			}})
+			mustDepAdd(t, store, check.ID, run.ID, "blocks")
+			mustDepAdd(t, store, logical.ID, check.ID, "blocks")
+			return store, check, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath}
+		}},
+		{name: "scope-check", build: func(t *testing.T, _ string) (*beads.MemStore, beads.Bead, ProcessOptions) {
+			store := beads.NewMemStore()
+			control, _, _, _ := scopeCheckAbortScopeFixture(t, store, map[string]string{"gc.outcome": "fail", "gc.failure_class": "hard"})
+			return store, control, ProcessOptions{Work: beadstest.Work(store)}
+		}},
+		{name: "drain", build: func(t *testing.T, cityPath string) (*beads.MemStore, beads.Bead, ProcessOptions) {
+			writeDrainItemFormula(t, cityPath)
+			fx := seedDrainBehindPredecessor(t, map[string]string{"gc.outcome": "fail", "gc.failure_class": "hard"})
+			return fx.store, fx.drain, ProcessOptions{Work: beadstest.Work(fx.store), FormulaSearchPaths: []string{cityPath}}
+		}},
+		{name: "workflow-finalize", build: func(t *testing.T, _ string) (*beads.MemStore, beads.Bead, ProcessOptions) {
+			store := beads.NewMemStore()
+			root := mustCreateWorkflowBead(t, store, beads.Bead{Title: "workflow", Type: "task", Metadata: map[string]string{"gc.kind": "workflow", "gc.formula_contract": "graph.v2"}})
+			step := mustCreateWorkflowBead(t, store, beads.Bead{Title: "work", Type: "task", Metadata: map[string]string{"gc.root_bead_id": root.ID, "gc.step_ref": "demo.work"}})
+			finalizer := mustCreateWorkflowBead(t, store, beads.Bead{Title: "Finalize workflow", Type: "task", Metadata: map[string]string{
+				"gc.kind": "workflow-finalize", "gc.root_bead_id": root.ID,
+			}})
+			mustDepAdd(t, store, finalizer.ID, step.ID, "blocks")
+			if err := updateMetadataAndClose(beadstest.Graph(store), step.ID, map[string]string{"gc.outcome": "fail", "gc.failure_class": "hard", "gc.failure_reason": "review_rejected"}); err != nil {
+				t.Fatalf("close step: %v", err)
+			}
+			return store, finalizer, ProcessOptions{Work: beadstest.Work(store)}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			run := func(failHalts bool) (ControlResult, controlWrites) {
+				store, control, opts := tc.build(t, cityPath)
+				opts.FailHalts = failHalts
+				result, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, control.ID), opts)
+				if err != nil {
+					t.Fatalf("ProcessControl(%s, fail_halts=%t): %v", tc.name, failHalts, err)
+				}
+				return result, snapshotControlWrites(t, store)
+			}
+			offResult, offWrites := run(false)
+			onResult, onWrites := run(true)
+
+			if !offResult.Processed {
+				t.Fatalf("fixture did not exercise %s: result %+v", tc.name, offResult)
+			}
+			if onResult != offResult {
+				t.Fatalf("result with fail_halts = %+v, want %+v as with it off", onResult, offResult)
+			}
+			if !reflect.DeepEqual(onWrites, offWrites) {
+				t.Fatalf("store with fail_halts = %+v\nwant as with it off: %+v", onWrites, offWrites)
+			}
+		})
 	}
 }

@@ -1407,12 +1407,21 @@ func hookClaimWorkflowStop(ctx context.Context, candidate beads.Bead, actor stri
 // closed with a terminal failed outcome (dispatch.FailedPredecessor), and
 // closes such a candidate with the drain's predecessor_failed verdict
 // (dispatch.HaltCloseMetadata) so it is never served and its own dependents
-// halt in turn when they reach a claim.
+// halt in turn when they reach a claim. The teardown tail is exempt, as it is
+// from the root-stop check: it runs after a failure by contract.
 //
 // A failed read fails open, as the root-stop check does: the claim stands, and
 // workflow-finalize still fails the root over the failed step. A failed close
 // still withholds the bead; the next poll re-runs this gate.
 func hookClaimHaltBehindFailedPredecessor(candidate beads.Bead, store beads.GraphStore, stderr io.Writer) bool {
+	teardown, err := molecule.IsTeardownTailMember(beads.GraphMolecule(store), candidate)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc hook --claim: teardown check unavailable for %s: %v; proceeding\n", candidate.ID, err) //nolint:errcheck
+		return false
+	}
+	if teardown {
+		return false
+	}
 	failed, found, err := dispatch.FailedPredecessor(store, candidate)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc hook --claim: failed-predecessor check unavailable for %s: %v; proceeding\n", candidate.ID, err) //nolint:errcheck

@@ -225,3 +225,39 @@ func TestHookClaimServesStepBehindNonFailedPredecessor(t *testing.T) {
 		})
 	}
 }
+
+// TestHookClaimServesTeardownBehindFailedPredecessor: the teardown tail is
+// exempt from fail_halts as it is from the root-stop check. It releases the
+// workflow's resources after a failure by contract, so a failed step it needs
+// must not halt it. An attempt linked to the teardown step only by gc.step_id
+// is exempt too.
+func TestHookClaimServesTeardownBehindFailedPredecessor(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		meta map[string]string
+	}{
+		{name: "teardown step", meta: map[string]string{"gc.scope_role": "teardown", "gc.step_id": "cleanup"}},
+		{name: "teardown attempt", meta: map[string]string{"gc.step_id": "cleanup", "gc.attempt": "1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHookWorkflowStopFixture(t)
+			f.failHalts = true
+			root := f.root("do-work", "")
+			work := f.step("work", root.ID, nil)
+			f.step("cleanup", root.ID, map[string]string{"gc.scope_role": "teardown", "gc.step_id": "cleanup", "gc.routed_to": "nobody"})
+			teardown := f.step("cleanup run", root.ID, tc.meta)
+			f.needs(teardown.ID, work.ID)
+			f.closeAs(work.ID, "fail", map[string]string{"gc.failure_class": "hard"})
+			f.served = []string{teardown.ID}
+
+			got, stderr := f.run()
+
+			if got != teardown.ID {
+				t.Fatalf("handed out %q, want teardown %s; stderr=%s", got, teardown.ID, stderr)
+			}
+			if outcome := f.get(teardown.ID).Metadata["gc.outcome"]; outcome != "" {
+				t.Fatalf("teardown %s gc.outcome = %q, want it unset: teardown is exempt from fail_halts", teardown.ID, outcome)
+			}
+		})
+	}
+}
