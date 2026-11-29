@@ -980,7 +980,9 @@ func (m *memoryOrderDispatcher) openWorkGateShut(ctx context.Context, cand *orde
 				payload.BlockerKind = blocker.Kind
 				payload.BlockerTitle = blocker.Title
 				if !blocker.CreatedAt.IsZero() {
-					payload.BlockerAgeMS = now.Sub(blocker.CreatedAt).Milliseconds()
+					if age := now.Sub(blocker.CreatedAt).Milliseconds(); age > 0 {
+						payload.BlockerAgeMS = age
+					}
 				}
 			}
 			m.rec.Record(events.Event{
