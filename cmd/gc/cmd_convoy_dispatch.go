@@ -294,6 +294,7 @@ func runControlDispatcherDeferringEmits(cityPath, storePath string, store beads.
 			return fmt.Errorf("loading city config for %s: unavailable after warning-only load", cityPath)
 		}
 		opts.ResolveStoreRef = makeStoreRefResolver(cityPath, cfg)
+		opts.FailHalts = cfg.Workflows.FailHalts
 		if bead.Metadata[beadmeta.KindMetadataKey] == beadmeta.KindWorkflowFinalize {
 			// No signal context: the serve loop runs this once per finalizer,
 			// and a handler installed here would catch a stop's SIGTERM, keep

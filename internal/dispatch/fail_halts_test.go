@@ -1,10 +1,13 @@
 package dispatch
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/formulatest"
 )
 
 // failHaltsPred describes one direct needs predecessor of the step under test.
@@ -143,6 +146,102 @@ func TestHaltCloseMetadata(t *testing.T) {
 	for k, v := range want {
 		if got[k] != v {
 			t.Fatalf("HaltCloseMetadata[%s] = %q, want %q", k, got[k], v)
+		}
+	}
+}
+
+// fanoutBehindFailedPredecessorFixture builds a fanout whose source passed
+// with two items while another of its direct needs predecessors closed fail.
+// It returns the store, the fanout, the failed predecessor and the formula
+// search path holding the fanout's expansion.
+func fanoutBehindFailedPredecessorFixture(t *testing.T) (*beads.MemStore, beads.Bead, beads.Bead, string) {
+	t.Helper()
+	formulatest.EnableV2ForTest(t)
+	dir := t.TempDir()
+	expansion := `
+formula = "expansion-review"
+type = "expansion"
+version = 2
+contract = "graph.v2"
+
+[vars.scope_ref]
+default = ""
+
+[[template]]
+id = "{target}.review"
+title = "Review {reviewer}"
+metadata = { "gc.scope_ref" = "{scope_ref}" }
+`
+	if err := os.WriteFile(filepath.Join(dir, "expansion-review.toml"), []byte(expansion), 0o644); err != nil {
+		t.Fatalf("write expansion formula: %v", err)
+	}
+	store := beads.NewMemStore()
+	workflow := mustCreateWorkflowBead(t, store, beads.Bead{Title: "workflow", Type: "task", Metadata: map[string]string{
+		"gc.kind": "workflow", "gc.formula_contract": "graph.v2",
+	}})
+	source := mustCreateWorkflowBead(t, store, beads.Bead{Title: "survey", Type: "task", Status: "closed", Metadata: map[string]string{
+		"gc.root_bead_id": workflow.ID,
+		"gc.step_ref":     "demo.survey",
+		"gc.outcome":      "pass",
+		"gc.output_json":  `{"items":[{"name":"claude"},{"name":"codex"}]}`,
+	}})
+	gate := mustCreateWorkflowBead(t, store, beads.Bead{Title: "approve", Type: "task", Status: "closed", Metadata: map[string]string{
+		"gc.root_bead_id":   workflow.ID,
+		"gc.step_ref":       "demo.approve",
+		"gc.outcome":        "fail",
+		"gc.failure_reason": "rejected",
+		"gc.failure_class":  "hard",
+	}})
+	fanout := mustCreateWorkflowBead(t, store, beads.Bead{Title: "Expand fanout for survey", Type: "task", Metadata: map[string]string{
+		"gc.kind":         "fanout",
+		"gc.root_bead_id": workflow.ID,
+		"gc.control_for":  "demo.survey",
+		"gc.for_each":     "output.items",
+		"gc.bond":         "expansion-review",
+		"gc.bond_vars":    `{"reviewer":"{item.name}"}`,
+		"gc.fanout_mode":  "parallel",
+	}})
+	mustDepAdd(t, store, fanout.ID, source.ID, "blocks")
+	mustDepAdd(t, store, fanout.ID, gate.ID, "blocks")
+	return store, mustGetBead(t, store, fanout.ID), mustGetBead(t, store, gate.ID), dir
+}
+
+func countBeads(t *testing.T, store *beads.MemStore) int {
+	t.Helper()
+	all, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
+	if err != nil {
+		t.Fatalf("list beads: %v", err)
+	}
+	return len(all)
+}
+
+// TestProcessFanoutHaltsBehindFailedNonSourcePredecessor: under fail_halts a
+// fanout whose source passed but another direct needs predecessor failed
+// spawns nothing and closes with the predecessor_failed verdict naming it.
+func TestProcessFanoutHaltsBehindFailedNonSourcePredecessor(t *testing.T) {
+	store, fanout, gate, dir := fanoutBehindFailedPredecessorFixture(t)
+	before := countBeads(t, store)
+
+	result, err := ProcessControl(beadstest.Graph(store), fanout, ProcessOptions{
+		Work: beadstest.Work(store), FormulaSearchPaths: []string{dir}, FailHalts: true,
+	})
+	if err != nil {
+		t.Fatalf("ProcessControl(fanout): %v", err)
+	}
+	if !result.Processed || result.Action != "fanout-predecessor-failed" || result.Created != 0 {
+		t.Fatalf("result = %+v, want processed fanout-predecessor-failed creating nothing", result)
+	}
+	if after := countBeads(t, store); after != before {
+		t.Fatalf("bead count %d -> %d, want no fragments behind a failed predecessor", before, after)
+	}
+	got := mustGetBead(t, store, fanout.ID)
+	want := HaltCloseMetadata(gate)
+	if got.Status != "closed" {
+		t.Fatalf("fanout status = %q, want closed", got.Status)
+	}
+	for k, v := range want {
+		if got.Metadata[k] != v {
+			t.Fatalf("fanout %s = %q, want %q (metadata %v)", k, got.Metadata[k], v, got.Metadata)
 		}
 	}
 }

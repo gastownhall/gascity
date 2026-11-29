@@ -95,6 +95,10 @@ type ProcessOptions struct {
 	// tests that route no session target may leave it zero.
 	Sessions beads.SessionStore
 	Tracef   func(format string, args ...any)
+	// FailHalts is the city's [workflows] fail_halts switch. On, a fanout
+	// whose direct needs predecessor failed closes with the predecessor_failed
+	// verdict instead of spawning.
+	FailHalts bool
 
 	// routeCfg lazily caches the city.toml used for attempt-time routing
 	// decisions so a single ProcessControl invocation parses it at most once
