@@ -351,6 +351,17 @@ expires = "2026-12-31"
 [[medium]]
 package_dir = "internal/runtime/k8s"
 package_name = "k8s"
+owner = "TestCredCopyAndClaudeConfigDirShareOneValue"
+resources = ["subprocess"]
+owner_bead = "ga-dwj6o3el"
+invariant = "credential copy and the adapter config pin share one destination through the emitted shell"
+resource_owner = "one lexical CommandContext executes the generated entrypoint with private fake tools and owned path remapping; cp only records its destination and base64/su stop before launcher writes, with no live Secret or inherited environment"
+migration_target = "retain the real shell expansion boundary across default, dynamic, explicit and numeric-user HOME shapes"
+expires = "2026-12-31"
+
+[[medium]]
+package_dir = "internal/runtime/k8s"
+package_name = "k8s"
 owner = "TestDynamicUserWrapperPreservesCommand"
 resources = ["subprocess"]
 owner_bead = "ga-cp3hwi"

@@ -3148,7 +3148,7 @@
         },
         "k8s": {
           "$ref": "#/$defs/K8sConfig",
-          "description": "K8s holds Kubernetes-specific settings for the native K8s provider."
+          "description": "K8s holds Kubernetes-specific settings for the native K8s provider. Pods\nnever inherit the controller's own HOME, PATH, USER, LOGNAME, XDG_*,\nGC_HOME or GC_BIN; set one for pods in [workspace.env] or [agent.env]."
         },
         "acp": {
           "$ref": "#/$defs/ACPSessionConfig",
