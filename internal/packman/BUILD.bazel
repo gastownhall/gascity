@@ -10,6 +10,8 @@ go_library(
         "networkgit_group_unix.go",
         "networkgit_group_windows.go",
         "prune.go",
+        "prune_owner_linux.go",
+        "prune_owner_other.go",
         "prune_process.go",
         "registry_release.go",
         "resolve.go",

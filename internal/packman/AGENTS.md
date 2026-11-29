@@ -7,10 +7,12 @@ closure; suspended cities remain reference sources. Rollback policy belongs to t
 caller, which supplies explicit protected lock files.
 
 Validate every protected lock before deleting anything. Missing or invalid
-protected locks refuse the pass. Immediately before each eligible removal, inspect
-live process cwd, file descriptors and mappings. Incomplete inspection retains the
-entry with a cause, including on platforms without a supported inspector. Process
-inspection is a snapshot, not a lease against subsequent unrelated process opens.
+protected locks refuse the pass. Take one process snapshot under the cache lock after classification and before
+removals. Inspect cwd, file descriptors and mappings for processes the caller can
+inspect. Permission-denied processes owned by another UID are counted by UID in
+the receipt; root has no exemption. Other incomplete inspection retains entries
+with a cause, including on unsupported platforms. Other mount namespaces are out
+of scope. The snapshot is not a lease against subsequent unrelated process opens.
 
 Receipts distinguish reference, protected-lock, age and process retention. A failed
 removal stays `would-prune` with `removal_error` and contributes no freed bytes;

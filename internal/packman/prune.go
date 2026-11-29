@@ -51,12 +51,13 @@ type PruneEntry struct {
 
 // PruneResult is the receipt for one lock-consistent cache prune pass.
 type PruneResult struct {
-	CacheRoot        string           `json:"cache_root"`
-	ReferenceSources []PruneReference `json:"reference_sources"`
-	KeepDays         int              `json:"keep_days"`
-	Mode             string           `json:"mode"`
-	Entries          []PruneEntry     `json:"entries"`
-	FreedBytes       int64            `json:"freed_bytes"`
+	CacheRoot            string               `json:"cache_root"`
+	ReferenceSources     []PruneReference     `json:"reference_sources"`
+	KeepDays             int                  `json:"keep_days"`
+	Mode                 string               `json:"mode"`
+	Entries              []PruneEntry         `json:"entries"`
+	FreedBytes           int64                `json:"freed_bytes"`
+	UninspectedProcesses UninspectedProcesses `json:"uninspected_processes"`
 	// Kept and Pruned are convenient views over Entries for text consumers.
 	Kept    []PruneEntry `json:"-"`
 	Pruned  []PruneEntry `json:"-"`
@@ -105,16 +106,22 @@ func classifyPruneEntries(cacheRoot string, referenced map[string]bool, keepDays
 }
 
 // Prune loads all reference sources and their pins under the cache lock, then
-// inspects each eligible clone immediately before deletion (or dry-run reporting).
+// takes one process snapshot before any deletion (or dry-run reporting).
 // The source callback must not acquire the cache lock itself. Apply holds the
 // exclusive lock; dry runs hold a shared lock. Incomplete process inspection,
 // including unsupported non-Linux platforms, retains the candidate with a cause.
 func Prune(cacheRoot string, references func() ([]PruneReference, error), keepDays int, apply bool) (PruneResult, error) {
-	return prune(cacheRoot, references, keepDays, apply, inspectCacheUse, os.RemoveAll)
+	return pruneWithSnapshot(cacheRoot, references, keepDays, apply, inspectCacheSnapshot, os.RemoveAll)
 }
 
 func prune(cacheRoot string, references func() ([]PruneReference, error), keepDays int, apply bool, inspect func(string) (bool, string, error), remove func(string) error) (PruneResult, error) {
-	result := PruneResult{KeepDays: keepDays, Mode: "dry-run", Applied: apply, Entries: []PruneEntry{}, ReferenceSources: []PruneReference{}}
+	return pruneWithSnapshot(cacheRoot, references, keepDays, apply, func(string) processSnapshot {
+		return processSnapshot{inspectOverride: inspect, uninspected: UninspectedProcesses{UIDs: []int{}}}
+	}, remove)
+}
+
+func pruneWithSnapshot(cacheRoot string, references func() ([]PruneReference, error), keepDays int, apply bool, scan func(string) processSnapshot, remove func(string) error) (PruneResult, error) {
+	result := PruneResult{UninspectedProcesses: UninspectedProcesses{UIDs: []int{}}, KeepDays: keepDays, Mode: "dry-run", Applied: apply, Entries: []PruneEntry{}, ReferenceSources: []PruneReference{}}
 	if apply {
 		result.Mode = "applied"
 	}
@@ -190,8 +197,13 @@ func prune(cacheRoot string, references func() ([]PruneReference, error), keepDa
 			result.Entries = append(result.Entries, entry)
 		}
 		var removalErrors []error
+		var snapshot processSnapshot
+		if len(candidates) > 0 {
+			snapshot = scan(result.CacheRoot)
+			result.UninspectedProcesses = snapshot.uninspected
+		}
 		for _, entry := range candidates {
-			used, cause, err := inspect(entry.Path)
+			used, cause, err := snapshot.inspect(entry.Path)
 			switch {
 			case used:
 				entry.Decision = PruneInUse

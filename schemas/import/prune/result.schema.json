@@ -12,7 +12,8 @@
     "keep_days",
     "mode",
     "entries",
-    "freed_bytes"
+    "freed_bytes",
+    "uninspected_processes"
   ],
   "properties": {
     "schema_version": {
@@ -116,6 +117,28 @@
     "freed_bytes": {
       "type": "integer",
       "minimum": 0
+    },
+    "uninspected_processes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "count",
+        "uids"
+      ],
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "uids": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "uniqueItems": true
+        }
+      }
     }
   }
 }

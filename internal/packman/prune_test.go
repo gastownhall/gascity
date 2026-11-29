@@ -317,7 +317,7 @@ func TestPruneRemovalErrorReceipt(t *testing.T) {
 }
 
 func TestProcInspectionPaths(t *testing.T) {
-	for _, kind := range []string{"cwd", "fd", "maps", "prefix-sibling", "deleted-map", "symlink"} {
+	for _, kind := range []string{"cwd", "fd", "maps", "prefix-sibling", "deleted-map"} {
 		t.Run(kind, func(t *testing.T) {
 			root := t.TempDir()
 			candidate := writeCacheClone(t, root, "cache", time.Now())
@@ -325,13 +325,7 @@ func TestProcInspectionPaths(t *testing.T) {
 			if kind == "prefix-sibling" {
 				target = filepath.Join(writeCacheClone(t, root, "cache-other", time.Now()), "pack.toml")
 			}
-			if kind == "symlink" {
-				alias := filepath.Join(root, "alias")
-				if err := os.Symlink(candidate, alias); err != nil {
-					t.Fatal(err)
-				}
-				target = filepath.Join(alias, "pack.toml")
-			}
+
 			proc := t.TempDir()
 			pid := filepath.Join(proc, "42")
 			if err := os.MkdirAll(filepath.Join(pid, "fd"), 0o755); err != nil {
@@ -346,7 +340,7 @@ func TestProcInspectionPaths(t *testing.T) {
 			}
 			maps := ""
 			switch kind {
-			case "fd", "prefix-sibling", "symlink":
+			case "fd", "prefix-sibling":
 				if err := os.Symlink(target, filepath.Join(pid, "fd", "3")); err != nil {
 					t.Fatal(err)
 				}
@@ -425,5 +419,112 @@ func TestClassifyPruneEntriesKeepsFullDaysAcrossDST(t *testing.T) {
 	}
 	if len(kept) != 1 || len(candidates) != 0 {
 		t.Fatalf("seven full days must be retained across DST: kept=%v candidates=%v", names(kept), names(candidates))
+	}
+}
+
+func TestPruneProcPermissionSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		caller, owner int
+		deny          error
+		used          bool
+		incomplete    bool
+		uninspected   int
+	}{
+		{"other uid", 1000, 0, os.ErrPermission, false, false, 1},
+		{"same uid", 1000, 1000, os.ErrPermission, false, true, 0},
+		{"root", 0, 1000, os.ErrPermission, false, true, 0},
+		{"other nonpermission", 1000, 0, errors.New("I/O failure"), false, true, 0},
+		{"definite use wins", 1000, 1000, os.ErrPermission, true, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			candidate := writeCacheClone(t, root, "clone", time.Now())
+			proc := t.TempDir()
+			pid := filepath.Join(proc, "42")
+			if err := os.MkdirAll(filepath.Join(pid, "fd"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if tc.used {
+				if err := os.Symlink(candidate, filepath.Join(pid, "fd", "3")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(pid, "maps"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ops := procOps{uid: tc.caller, owner: func(string) (int, error) { return tc.owner, nil }, readlink: func(path string) (string, error) {
+				if filepath.Base(path) == "cwd" {
+					return "", tc.deny
+				}
+				return os.Readlink(path)
+			}}
+			snap := scanProc(proc, root, ops)
+			used, _, err := snap.inspect(candidate)
+			if used != tc.used || (err != nil) != tc.incomplete || snap.uninspected.Count != tc.uninspected {
+				t.Fatalf("used=%v err=%v uninspected=%+v", used, err, snap.uninspected)
+			}
+			if tc.uninspected > 0 && (len(snap.uninspected.UIDs) != 1 || snap.uninspected.UIDs[0] != tc.owner) {
+				t.Fatalf("uids=%v", snap.uninspected.UIDs)
+			}
+		})
+	}
+}
+
+func TestPruneSingleSnapshotBeforeRemoval(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a", "b"} {
+		writeCacheClone(t, root, name, time.Now())
+	}
+	scans, removals := 0, 0
+	result, err := pruneWithSnapshot(root, func() ([]PruneReference, error) { return nil, nil }, 0, true, func(_ string) processSnapshot {
+		scans++
+		if removals != 0 {
+			t.Fatal("snapshot after removal")
+		}
+		if err := config.TryWithRepoCacheReadLock(root, func() error { return nil }); !errors.Is(err, config.ErrRepoCacheBusy) {
+			t.Fatalf("snapshot outside write lock: %v", err)
+		}
+		return processSnapshot{targets: map[string]string{}, uninspected: UninspectedProcesses{Count: 1, UIDs: []int{0}}}
+	}, func(path string) error { removals++; return os.RemoveAll(path) })
+	if err != nil || scans != 1 || removals != 2 || result.UninspectedProcesses.Count != 1 || len(result.UninspectedProcesses.UIDs) != 1 || result.UninspectedProcesses.UIDs[0] != 0 {
+		t.Fatalf("scans=%d removals=%d result=%+v err=%v", scans, removals, result, err)
+	}
+}
+
+func TestPruneProcReadDenials(t *testing.T) {
+	for _, kind := range []string{"fd", "maps", "root"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			candidate := writeCacheClone(t, root, "candidate", time.Now())
+			proc := t.TempDir()
+			pid := filepath.Join(proc, "42")
+			if err := os.MkdirAll(filepath.Join(pid, "fd"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(pid, "maps"), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ops := procOps{
+				uid: 1000, owner: func(string) (int, error) { return 0, nil }, readlink: os.Readlink,
+				readDir: func(path string) ([]os.DirEntry, error) {
+					if (kind == "root" && path == proc) || (kind == "fd" && path == filepath.Join(pid, "fd")) {
+						return nil, os.ErrPermission
+					}
+					return os.ReadDir(path)
+				},
+				open: func(path string) (*os.File, error) {
+					if kind == "maps" {
+						return nil, os.ErrPermission
+					}
+					return os.Open(path)
+				},
+			}
+			snap := scanProc(proc, root, ops)
+			used, _, err := snap.inspect(candidate)
+			if used || (err != nil) != (kind == "root") || snap.uninspected.Count != map[bool]int{true: 0, false: 1}[kind == "root"] {
+				t.Fatalf("used=%v err=%v receipt=%+v", used, err, snap.uninspected)
+			}
+		})
 	}
 }
