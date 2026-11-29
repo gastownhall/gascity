@@ -213,6 +213,10 @@ mkdirs() {
 # container engine keep the real HOME (rootless podman storage lives there).
 gcx() {
   local -a extra=()
+  # A spent window leaves no time, and timeout treats a duration of 0 as "no
+  # limit": start nothing, as bounded does.
+  local secs; secs=$(gcx_secs)
+  if [ "$secs" -le 0 ]; then log "time budget spent before: ${1:-} ${2:-}"; return 124; fi
   local image="$REG/gc-agent:$RUN_TAG"
   wa_quiet pullalways || image="gc-agent:$RUN_TAG"
   # WORKAROUND(session-k8s-env, cmd/gc/runtime_registry.go): [session.k8s] in
@@ -223,7 +227,7 @@ gcx() {
   env -i HOME="$GCUSERHOME" USER="${USER:-ci}" LANG=C.UTF-8 TERM=xterm-256color \
     PATH="$GASCITY_SRC:$BIN:/usr/local/bin:/usr/bin:/bin" \
     GC_HOME="$GCHOME" KUBECONFIG="$KUBECONFIG" GC_DISABLE_USAGE_METRICS=1 \
-    "${extra[@]}" timeout --foreground --kill-after=5 "$(gcx_secs)" "$@"
+    "${extra[@]}" timeout --foreground --kill-after=5 "$secs" "$@"
 }
 # GCX_CAP=<seconds> in front of a gcx call caps it (default T_GC); 0 leaves it
 # unbounded, for the long-lived controller that down stops.
@@ -678,10 +682,14 @@ collect_diagnostics() {
 scoped_pids() { command -v pgrep >/dev/null 2>&1 && pgrep -f -- "$1" 2>/dev/null || true; }
 
 # remove_image removes one image this run tagged, by that tag, without force.
-# A tag that is already gone is fine; a removal that fails is a leftover.
+# A tag that is already gone is fine; a removal that fails is a leftover, and so
+# is a lookup that did not answer: only a lookup that succeeds and lists nothing
+# says the tag is gone (`images -q` exits 0 with no output for an absent tag on
+# both engines, where `image inspect` fails the same way for absent and unknown).
 remove_image() {
-  local ref=$1
-  bounded "$T_QUERY" "$ENGINE" image inspect "$ref" >/dev/null 2>&1 || return 0
+  local ref=$1 found
+  found=$(bounded "$T_QUERY" "$ENGINE" images -q "$ref" 2>/dev/null) || { log "$ENGINE images -q $ref did not answer"; return 1; }
+  [ -n "$found" ] || return 0
   bounded "$T_CLEAN" "$ENGINE" rmi "$ref" >/dev/null 2>&1 && return 0
   log "$ENGINE rmi $ref failed"
   return 1
@@ -708,7 +716,7 @@ down() {
     bounded "$T_CLEAN" kind delete cluster --name "$HARNESS_NAME" >"$LOGS/kind-delete.log" 2>&1 || { failed=1; echo "cluster $HARNESS_NAME" >> "$RUN/cleanup.leftovers"; log "kind delete cluster $HARNESS_NAME failed"; }
   fi
   if was_made "registry $REGISTRY_NAME"; then
-    bounded "$T_CLEAN" "$ENGINE" rm -f "$REGISTRY_NAME" >/dev/null 2>&1 || { failed=1; echo "registry $REGISTRY_NAME" >> "$RUN/cleanup.leftovers"; log "$ENGINE rm $REGISTRY_NAME failed"; }
+    bounded "$T_CLEAN" "$ENGINE" rm -f -v "$REGISTRY_NAME" >/dev/null 2>&1 || { failed=1; echo "registry $REGISTRY_NAME" >> "$RUN/cleanup.leftovers"; log "$ENGINE rm $REGISTRY_NAME failed"; }
   fi
   # Images last-made first: a registry tag before the local tag it was made from,
   # the agent images before the base they were built on.
