@@ -1,6 +1,7 @@
 package sling
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/dispatch"
+	"github.com/gastownhall/gascity/internal/formula"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -422,4 +424,180 @@ func TestSplitOnFormulaGraphV2ReleasedBlockerMintsNoGate(t *testing.T) {
 		t.Errorf("binding holds %d cross-store gate(s) for already-closed blocker %s, want none", len(gates), blocker.ID)
 	}
 	readyEntryStep(t, graph, res.WorkflowID, "Do work")
+}
+
+// launchFaultStore fails one stage of a graph.v2 launch in the binding.
+type launchFaultStore struct {
+	beads.Store
+	failInstantiate bool
+	failAdopt       bool
+}
+
+var errInjectedLaunchFault = errorString("injected launch fault")
+
+func (s *launchFaultStore) Create(b beads.Bead) (beads.Bead, error) {
+	if s.failInstantiate && b.Metadata[beadmeta.KindMetadataKey] == beadmeta.KindWorkflow {
+		return beads.Bead{}, errInjectedLaunchFault
+	}
+	return s.Store.Create(b)
+}
+
+func (s *launchFaultStore) ApplyGraphPlan(ctx context.Context, plan *beads.GraphApplyPlan) (*beads.GraphApplyResult, error) {
+	if s.failInstantiate {
+		return nil, errInjectedLaunchFault
+	}
+	applier, ok := beads.As[beads.GraphApplyStore](s.Store)
+	if !ok {
+		return nil, errorString("wrapped store applies no graph plan")
+	}
+	return applier.ApplyGraphPlan(ctx, plan)
+}
+
+func (s *launchFaultStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	if _, adopting := kvs[beadmeta.CrossStoreGateOwnerMetadataKey]; s.failAdopt && adopting {
+		return errInjectedLaunchFault
+	}
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+// TestSplitOnFormulaGraphV2FailedLaunchLeavesNoOpenGate covers AC-8: a split
+// sling that mints a cross-store gate and then launches no new workflow leaves
+// no open gate of its own and no open synthetic input convoy behind.
+func TestSplitOnFormulaGraphV2FailedLaunchLeavesNoOpenGate(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, deps *SlingDeps, graph beads.Store)
+	}{
+		{name: "instantiate error", setup: func(_ *testing.T, deps *SlingDeps, graph beads.Store) {
+			deps.GraphStore = beadstest.Graph(&launchFaultStore{Store: graph, failInstantiate: true})
+		}},
+		{name: "adoption error", setup: func(_ *testing.T, deps *SlingDeps, graph beads.Store) {
+			deps.GraphStore = beadstest.Graph(&launchFaultStore{Store: graph, failAdopt: true})
+		}},
+		{name: "start error", setup: func(_ *testing.T, deps *SlingDeps, graph beads.Store) {
+			deps.GraphStore = beadstest.Graph(&promoteFailingStore{Store: graph, armed: true})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps, work, graph := splitGraphDeps(t)
+			blocker := createBead(t, work, "upstream work", "task")
+			input := createBead(t, work, "input", "task")
+			addDep(t, work, input.ID, blocker.ID, "blocks")
+			tc.setup(t, &deps, graph)
+
+			if _, err := DoSling(SlingOpts{Target: slingWorker(), BeadOrFormula: input.ID, OnFormula: "graph-work"}, deps, deps.Store); err == nil {
+				t.Fatal("DoSling succeeded; the fixture must fail the launch")
+			}
+
+			gates := crossStoreGatesFor(t, graph, blocker.ID)
+			if len(gates) == 0 {
+				t.Fatal("no cross-store gate was minted; the launch failed before the stage this case covers")
+			}
+			for _, g := range openGates(gates) {
+				t.Errorf("cross-store gate %s for %s is still open after the failed launch", g.ID, blocker.ID)
+			}
+			for _, g := range gates {
+				if !dispatch.IsControllerClosedCrossStoreGate(g) {
+					t.Errorf("gate %s closed with reason %q, which reads as an operator override", g.ID, g.Metadata["close_reason"])
+				}
+			}
+			assertNoOpenConvoy(t, work)
+			for _, b := range readyFromGraph(t, graph) {
+				if b.Metadata[beadmeta.RoutedToMetadataKey] != "" {
+					t.Errorf("bead %s (%q) of the failed launch is Ready", b.ID, b.Title)
+				}
+			}
+		})
+	}
+
+	t.Run("existing live root", func(t *testing.T) {
+		deps, work, graph := splitGraphDeps(t)
+		blocker := createBead(t, work, "upstream work", "task")
+		input := createBead(t, work, "input", "task")
+		addDep(t, work, input.ID, blocker.ID, "blocks")
+		first := slingOnGraphWork(t, deps, input.ID)
+
+		_, _ = DoSling(SlingOpts{Target: slingWorker(), BeadOrFormula: input.ID, OnFormula: "graph-work"}, deps, deps.Store)
+
+		gates := openGates(crossStoreGatesFor(t, graph, blocker.ID))
+		if len(gates) != 1 {
+			t.Fatalf("binding holds %d open cross-store gate(s) for %s after a second sling onto the live workflow, want only the first launch's", len(gates), blocker.ID)
+		}
+		if got := gates[0].Metadata[beadmeta.CrossStoreGateOwnerMetadataKey]; got != first.WorkflowID {
+			t.Errorf("open gate %s owner = %q, want the live workflow %s", gates[0].ID, got, first.WorkflowID)
+		}
+	})
+}
+
+func readyFromGraph(t *testing.T, graph beads.Store) []beads.Bead {
+	t.Helper()
+	ready, err := graph.Ready()
+	if err != nil {
+		t.Fatalf("Ready: %v", err)
+	}
+	return ready
+}
+
+func assertNoOpenConvoy(t *testing.T, work beads.Store) {
+	t.Helper()
+	convoys, err := work.List(beads.ListQuery{Type: "convoy", TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("listing convoys: %v", err)
+	}
+	for _, c := range convoys {
+		if c.Status != "closed" {
+			t.Errorf("synthetic input convoy %s is still %s after the failed launch", c.ID, c.Status)
+		}
+	}
+}
+
+// openGates returns the gates in gates that are not closed.
+func openGates(gates []beads.Bead) []beads.Bead {
+	return slices.DeleteFunc(slices.Clone(gates), func(g beads.Bead) bool { return g.Status == "closed" })
+}
+
+// TestSettleMintedInputGatesReusedRootRetiresGate covers AC-8's reused-root
+// arm at its seam: when the pour hands back an existing live root (Created ==
+// 0), the gates the plan minted for this call are retired as the controller's
+// own close. Pre-flight conflict checks keep this arm out of an end-to-end
+// re-sling, so it is driven directly.
+func TestSettleMintedInputGatesReusedRootRetiresGate(t *testing.T) {
+	deps, work, graph := splitGraphDeps(t)
+	blocker := createBead(t, work, "upstream work", "task")
+	input := createBead(t, work, "input", "task")
+	addDep(t, work, input.ID, blocker.ID, "blocks")
+
+	recipe, err := formula.CompileWithoutRuntimeVarValidation(context.Background(),
+		"graph-work", []string{writeInitiatorGraphV2Formula(t)}, nil)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	plan, err := planInputBlockers(deps, recipe, input.ID)
+	if err != nil {
+		t.Fatalf("planInputBlockers: %v", err)
+	}
+	if len(plan.PendingGates) != 1 {
+		t.Fatalf("plan minted %d gates, want exactly one for the open blocker", len(plan.PendingGates))
+	}
+
+	// The reuse arm of attachFormulaToBead: the pour created nothing.
+	if err := discardPendingGates(deps, &plan); err != nil {
+		t.Fatalf("discardPendingGates: %v", err)
+	}
+	if len(plan.PendingGates) != 0 {
+		t.Errorf("plan still tracks %d pending gate(s) after the discard", len(plan.PendingGates))
+	}
+	gates := crossStoreGatesFor(t, graph, blocker.ID)
+	if open := openGates(gates); len(open) != 0 {
+		t.Fatalf("discard for a reused root left %d open gate(s) behind", len(open))
+	}
+	if len(gates) != 1 {
+		t.Fatalf("binding holds %d cross-store gate(s) for %s, want exactly the one minted", len(gates), blocker.ID)
+	}
+	if got := gates[0].Metadata[beadmeta.CrossStoreGateStateMetadataKey]; got != dispatch.CrossStoreGateStateRetired {
+		t.Errorf("gate state = %q, want %q", got, dispatch.CrossStoreGateStateRetired)
+	}
+	if !dispatch.IsControllerClosedCrossStoreGate(gates[0]) {
+		t.Errorf("gate %s closed with reason %q, which reads as an operator override", gates[0].ID, gates[0].Metadata["close_reason"])
+	}
 }

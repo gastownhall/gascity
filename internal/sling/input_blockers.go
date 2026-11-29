@@ -9,12 +9,13 @@ import (
 	"github.com/gastownhall/gascity/internal/dispatch"
 	"github.com/gastownhall/gascity/internal/formula"
 	"github.com/gastownhall/gascity/internal/molecule"
+	"github.com/gastownhall/gascity/internal/sourceworkflow"
 )
 
 // inputBlockerPlan is how a graph.v2 workflow slung onto an input bead waits
 // for that input's open blockers: the create-time edges its steps carry, and
 // the cross-store gates minted for them that the caller must adopt once the
-// workflow root exists.
+// workflow root exists, or discard when no new workflow is launched.
 type inputBlockerPlan struct {
 	ExternalDeps []molecule.ExternalDep
 	PendingGates []string
@@ -31,7 +32,7 @@ type inputBlockerPlan struct {
 // cannot hold is mirrored by a pending cross-store gate in the graph store
 // (dispatch.NewPendingCrossStoreGate), which the controller's release pass
 // closes when the blocker is satisfied; a blocker already satisfied gets no
-// edge.
+// edge. On error, every gate minted so far is discarded.
 func planInputBlockers(deps SlingDeps, recipe *formula.Recipe, inputID string) (inputBlockerPlan, error) {
 	var plan inputBlockerPlan
 	if recipe == nil || len(recipe.Steps) < 2 {
@@ -56,7 +57,7 @@ func planInputBlockers(deps SlingDeps, recipe *formula.Recipe, inputID string) (
 		if split {
 			edge, err = splitInputBlockerEdge(deps, edge, &plan)
 			if err != nil {
-				return plan, err
+				return plan, errors.Join(err, discardPendingGates(deps, &plan))
 			}
 			if edge.target == "" {
 				continue
@@ -139,4 +140,40 @@ func adoptPendingGates(deps SlingDeps, plan inputBlockerPlan, rootID string) err
 		}
 	}
 	return nil
+}
+
+// mintedGateRetireReason is why a launch that never handed its minted gate to
+// a live workflow root closes it: an ownerless open gate would otherwise hold
+// the launched steps back forever, waiting on a launch that no longer exists.
+// The close reads as the controller's (a state marker, not a bare reason).
+const mintedGateRetireReason = "the workflow launch that minted this gate did not take it"
+
+// discardPendingGates retires every gate the plan minted, for a sling that
+// launched no new workflow, and forgets them.
+func discardPendingGates(deps SlingDeps, plan *inputBlockerPlan) error {
+	var errs []error
+	for _, gateID := range plan.PendingGates {
+		if err := dispatch.RetireCrossStoreGate(deps.GraphStore, gateID, mintedGateRetireReason); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	plan.PendingGates = nil
+	return errors.Join(errs...)
+}
+
+// abandonGatedGraphV2Launch undoes a launch that minted cross-store gates and
+// failed after its new workflow root rootID was created: it rolls back a
+// --force replacement, closes the new workflow's subtree so no step is left
+// claimable once its gates go, and only then discards the gates. It returns
+// launchErr joined with every cleanup failure.
+func abandonGatedGraphV2Launch(deps SlingDeps, rootID string, replaced graphV2ReplacementSnapshot, plan *inputBlockerPlan, launchErr error) error {
+	errs := []error{launchErr}
+	if err := rollbackGraphV2ReplacementLaunch(deps.GraphStore, rootID, replaced); err != nil {
+		errs = append(errs, err)
+	}
+	if _, err := sourceworkflow.CloseWorkflowSubtree(beads.GraphMolecule(deps.GraphStore), rootID); err != nil {
+		errs = append(errs, fmt.Errorf("closing abandoned workflow %s: %w", rootID, err))
+	}
+	errs = append(errs, discardPendingGates(deps, plan))
+	return errors.Join(errs...)
 }

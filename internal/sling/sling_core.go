@@ -831,16 +831,25 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 				ExternalDeps:     blockers.ExternalDeps,
 			}, "", opts.ScopeKind, opts.ScopeRef, a, deps, opts.Force)
 			if err != nil {
-				return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
+				return result, errors.Join(fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err), discardPendingGates(deps, &blockers))
 			}
-			if mResult.Created > 0 {
-				if err := adoptPendingGates(deps, blockers, mResult.RootID); err != nil {
-					return result, err
+			var gateWarnings []string
+			if mResult.Created == 0 {
+				// An existing live root was reused: the gates minted for this
+				// call are wired to nothing.
+				if err := discardPendingGates(deps, &blockers); err != nil {
+					gateWarnings = append(gateWarnings, err.Error())
 				}
+			} else if err := adoptPendingGates(deps, blockers, mResult.RootID); err != nil {
+				return result, abandonGatedGraphV2Launch(deps, mResult.RootID, replacedSnapshot, &blockers, err)
 			}
 			wfResult, wfErr := doStartGraphWorkflow(mResult.RootID, "", beadID, SlingMergeStrategy(opts.Merge, beadID, deps, a), a, method, deps)
 			wfResult.FormulaName = formulaName
+			wfResult.BeadWarnings = append(wfResult.BeadWarnings, gateWarnings...)
 			if wfErr != nil {
+				if mResult.Created > 0 && len(blockers.PendingGates) > 0 {
+					return wfResult, abandonGatedGraphV2Launch(deps, mResult.RootID, replacedSnapshot, &blockers, wfErr)
+				}
 				// Same store the snapshot was taken from and the replacement
 				// root was created in: a rollback that closed the replacement
 				// through a store that does not hold it would leave the failed
