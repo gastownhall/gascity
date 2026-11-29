@@ -586,6 +586,119 @@ func TestKindHarnessRemovesOnlyImagesItTaggedAndNeverForcesRemoval(t *testing.T)
 	}
 }
 
+// An image another process might have removed is fine to find gone; an
+// existence probe that timed out or failed says nothing about the image, so the
+// run's own tag stays a recorded leftover instead of reading as removed.
+func TestKindHarnessDoesNotReadAnUnansweredImageProbeAsGone(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		engine  string
+		options map[string]any
+	}{
+		{name: "podman probe hangs", engine: "podman", options: map[string]any{"hang": []string{"podman image inspect", "podman image exists", "podman images"}}},
+		{name: "podman probe fails", engine: "podman", options: map[string]any{"probe_error": 125}},
+		{name: "docker probe fails", engine: "docker", options: map[string]any{"probe_error": 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newKindHarnessFixture(t)
+			f.env["ENGINE"], f.env["KIND_EXPERIMENTAL_PROVIDER"] = tc.engine, tc.engine
+			f.env["HARNESS_TEARDOWN_BUDGET"] = "12"
+			f.options(t, tc.options)
+			if _, err := f.run(t, "all"); err == nil {
+				t.Error("a teardown that could not check its images ended in a passing run")
+			}
+			report := f.report(t)
+			if report.Outcome == "pass" || report.Cleanup.Result == "pass" {
+				t.Errorf("an image whose probe never answered was reported as removed: outcome=%q cleanup=%q", report.Outcome, report.Cleanup.Result)
+			}
+			leftovers, _ := os.ReadFile(filepath.Join(f.state, "run/cleanup.leftovers"))
+			if !strings.Contains(string(leftovers), "image ") {
+				t.Errorf("no image was recorded as a leftover: %q", leftovers)
+			}
+			owned, _ := os.ReadFile(filepath.Join(f.state, "created.list"))
+			if !strings.Contains(string(owned), "image ") {
+				t.Errorf("the ownership record forgot images that may still exist: %q", owned)
+			}
+		})
+	}
+}
+
+func TestKindHarnessAnImageThatIsGoneIsNotALeftover(t *testing.T) {
+	for _, engine := range []string{"docker", "podman"} {
+		t.Run(engine, func(t *testing.T) {
+			f := newKindHarnessFixture(t)
+			f.env["ENGINE"], f.env["KIND_EXPERIMENTAL_PROVIDER"] = engine, engine
+			f.options(t, map[string]any{"images_absent": true})
+			if log, err := f.run(t, "all"); err != nil {
+				t.Fatalf("an image already gone failed the run: %v\n%s", err, log)
+			}
+			if got := f.report(t).Cleanup.Result; got != "pass" {
+				t.Errorf("cleanup.result = %q, want pass for images that were already gone", got)
+			}
+			for _, call := range f.calls(t) {
+				if len(call.Args) > 0 && call.Args[0] == "rmi" {
+					t.Errorf("removed an image whose probe found nothing: %v", call.Args)
+				}
+			}
+		})
+	}
+}
+
+// The registry container declares an anonymous volume; removing the container
+// without -v leaves it behind on every run.
+func TestKindHarnessRemovesTheRegistryContainersVolume(t *testing.T) {
+	for _, engine := range []string{"docker", "podman"} {
+		t.Run(engine, func(t *testing.T) {
+			f := newKindHarnessFixture(t)
+			f.env["ENGINE"], f.env["KIND_EXPERIMENTAL_PROVIDER"] = engine, engine
+			if log, err := f.run(t, "all"); err != nil {
+				t.Fatalf("all: %v\n%s", err, log)
+			}
+			var removed bool
+			for _, call := range f.calls(t) {
+				if call.Tool != engine || len(call.Args) == 0 || call.Args[0] != "rm" {
+					continue
+				}
+				removed = true
+				var volumes bool
+				for _, arg := range call.Args[1:] {
+					if arg == "--volumes" || (strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.Contains(arg, "v")) {
+						volumes = true
+					}
+				}
+				if !volumes {
+					t.Errorf("registry container removed without its anonymous volume: %s %v", call.Tool, call.Args)
+				}
+			}
+			if !removed {
+				t.Error("the registry container was never removed")
+			}
+		})
+	}
+}
+
+// Once the run window is spent, no command may start without a cap: coreutils
+// timeout treats a duration of 0 as "never". The first hung `dolt config` in
+// the city stage uses up the whole window, so the next host-side call starts
+// with nothing left and must not run unbounded.
+func TestKindHarnessSpentWindowDoesNotUncapAHostCommand(t *testing.T) {
+	f := newKindHarnessFixture(t)
+	f.options(t, map[string]any{"hang": []string{"dolt config"}})
+	f.env["HARNESS_DEADLINE"] = "15"
+	f.env["HARNESS_TEARDOWN_BUDGET"] = "10"
+	start := time.Now()
+	log, err := f.run(t, "all")
+	if err == nil {
+		t.Error("a run whose window was spent ended in a passing run")
+	}
+	if err != nil && strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("a host command started after the window closed ran without a cap (%s) and left no report: %v\n%s", time.Since(start).Round(time.Second), err, log)
+	}
+	if report := f.report(t); report.Outcome == "pass" || report.FailedStage != "city" {
+		t.Errorf("outcome=%q failed_stage=%q, want a failed city stage", report.Outcome, report.FailedStage)
+	}
+}
+
 type kindHarnessReportFixture struct {
 	Schema      string `json:"schema"`
 	Outcome     string `json:"outcome"`
@@ -859,6 +972,13 @@ if tool == "kind":
     sys.exit(0)
 if tool in ("docker", "podman"):
     if "build" in args and options.get("build_failure"): sys.exit(21)
+    # An image existence probe: it fails (probe_error) or finds nothing (images_absent).
+    if args[:2] in (["image", "inspect"], ["image", "exists"]) or args[:1] == ["images"]:
+        if options.get("probe_error"): sys.exit(options["probe_error"])
+        if options.get("images_absent"):
+            if args[:2] == ["image", "exists"]: sys.exit(1)
+            if args[:2] == ["image", "inspect"]: sys.exit(125 if tool == "podman" else 1)
+            sys.exit(0)  # images -q lists nothing
     if args and args[0] == "build": resources["built"] = True; save()
     if args and args[0] == "images":
         print("sha256:unrelated-user-image")
