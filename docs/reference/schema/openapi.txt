@@ -9921,6 +9921,10 @@
           "pool": {
             "type": "string"
           },
+          "pool_managed": {
+            "description": "Whether the session is a member of its template's pool: it carries a pool marker, or it is a canonical-singleton pool seat that a configured named session took over. False for a named or manual session that shares the template, so unlike pool it separates pool members from named sessions. Sent on every session by Gas City 1.7 and later servers; older servers omit it, which means unknown and is never to be inferred from pool or agent_kind.",
+            "type": "boolean"
+          },
           "program_status": {
             "$ref": "#/components/schemas/SessionProgramStatus",
             "description": "The session program's own status report (OSC 7501), present while the city's program_status switch is shadow or on and the reading is valid. Absent means the status is unknown, never idle."

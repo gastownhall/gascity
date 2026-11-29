@@ -2379,6 +2379,7 @@ go_test(
         "session_pending_create_rollback_desired_test.go",
         "session_phantom_key_repro_test.go",
         "session_pool_drain_deadline_test.go",
+        "session_pool_membership_parity_test.go",
         "session_prepare_twin_coherence_test.go",
         "session_progress_test.go",
         "session_r3_info_equiv_test.go",

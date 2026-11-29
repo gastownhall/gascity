@@ -47,6 +47,13 @@ type sessionResponse struct {
 	Rig  string `json:"rig,omitempty"`
 	Pool string `json:"pool,omitempty"`
 
+	// PoolManaged is whether the session is a member of its template's pool,
+	// decided by session.PoolMemberInfo, the same predicate `gc session list
+	// --json` applies on a local read. Unlike Pool, which names the template's
+	// agent for every session sharing it, it is false for a named or manual
+	// session that merely shares the template.
+	PoolManaged *bool `json:"pool_managed,omitempty" required:"false" doc:"Whether the session is a member of its template's pool: it carries a pool marker, or it is a canonical-singleton pool seat that a configured named session took over. False for a named or manual session that shares the template, so unlike pool it separates pool members from named sessions. Sent on every session by Gas City 1.7 and later servers; older servers omit it, which means unknown and is never to be inferred from pool or agent_kind."`
+
 	// AgentKind classifies the agent backing the session so dashboards can
 	// route it to the right panel without re-deriving from template names.
 	// One of: "crew" (persistent named worker under a <rig>/crew dir),
@@ -170,6 +177,8 @@ func sessionToResponse(info session.Info, cfg *config.City) sessionResponse {
 		Attached:    info.Attached,
 		Rig:         rig,
 	}
+	member := session.PoolMemberInfo(info, cfg)
+	r.PoolManaged = &member
 	// Populate pool and agent_kind from config lookup. The pool field is
 	// the agent's base name (e.g., "polecat"), useful for dashboard type
 	// classification. AgentKind tells the dashboard which panel a session

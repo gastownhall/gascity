@@ -5857,27 +5857,30 @@ type SessionResponse struct {
 	AgentKind      *string                        `json:"agent_kind,omitempty"`
 
 	// AgentName The concrete agent identity the session runs as: the agent's qualified name or a pool slot such as rig/worker-1. Sent on every session by Gas City 1.6 and later servers, empty when the session records none; older servers omit it.
-	AgentName              *string               `json:"agent_name,omitempty"`
-	Alias                  *string               `json:"alias,omitempty"`
-	Attached               bool                  `json:"attached"`
-	ConfiguredNamedSession *bool                 `json:"configured_named_session,omitempty"`
-	ContextPct             *int64                `json:"context_pct,omitempty"`
-	ContextWindow          *int64                `json:"context_window,omitempty"`
-	CreatedAt              string                `json:"created_at"`
-	DisplayName            *string               `json:"display_name,omitempty"`
-	Id                     string                `json:"id"`
-	Kind                   *string               `json:"kind,omitempty"`
-	LastActive             *string               `json:"last_active,omitempty"`
-	LastNudgeDeliveredAt   *string               `json:"last_nudge_delivered_at,omitempty"`
-	LastOutput             *string               `json:"last_output,omitempty"`
-	Metadata               *map[string]string    `json:"metadata,omitempty"`
-	Model                  *string               `json:"model,omitempty"`
-	Options                *map[string]string    `json:"options,omitempty"`
-	Pool                   *string               `json:"pool,omitempty"`
-	ProgramStatus          *SessionProgramStatus `json:"program_status,omitempty"`
-	Provider               string                `json:"provider"`
-	Reason                 *string               `json:"reason,omitempty"`
-	Rig                    *string               `json:"rig,omitempty"`
+	AgentName              *string            `json:"agent_name,omitempty"`
+	Alias                  *string            `json:"alias,omitempty"`
+	Attached               bool               `json:"attached"`
+	ConfiguredNamedSession *bool              `json:"configured_named_session,omitempty"`
+	ContextPct             *int64             `json:"context_pct,omitempty"`
+	ContextWindow          *int64             `json:"context_window,omitempty"`
+	CreatedAt              string             `json:"created_at"`
+	DisplayName            *string            `json:"display_name,omitempty"`
+	Id                     string             `json:"id"`
+	Kind                   *string            `json:"kind,omitempty"`
+	LastActive             *string            `json:"last_active,omitempty"`
+	LastNudgeDeliveredAt   *string            `json:"last_nudge_delivered_at,omitempty"`
+	LastOutput             *string            `json:"last_output,omitempty"`
+	Metadata               *map[string]string `json:"metadata,omitempty"`
+	Model                  *string            `json:"model,omitempty"`
+	Options                *map[string]string `json:"options,omitempty"`
+	Pool                   *string            `json:"pool,omitempty"`
+
+	// PoolManaged Whether the session is a member of its template's pool: it carries a pool marker, or it is a canonical-singleton pool seat that a configured named session took over. False for a named or manual session that shares the template, so unlike pool it separates pool members from named sessions. Sent on every session by Gas City 1.7 and later servers; older servers omit it, which means unknown and is never to be inferred from pool or agent_kind.
+	PoolManaged   *bool                 `json:"pool_managed,omitempty"`
+	ProgramStatus *SessionProgramStatus `json:"program_status,omitempty"`
+	Provider      string                `json:"provider"`
+	Reason        *string               `json:"reason,omitempty"`
+	Rig           *string               `json:"rig,omitempty"`
 
 	// Running Whether the session's runtime was live when this response was built, in any open state. It observes the runtime, not the agent: on tmux it is true while the session has a pane whose process has not exited, so a pane still running a launch wrapper or shell before the agent starts reads true, and a pane kept by remain-on-exit after its process exited reads false. GET /session/{id} and GET /sessions read the same probe, which tmux serves from a fleet snapshot refreshed at most every 2 s. Point-in-time: a session in a transitional state (creating, start-pending, draining) can start or stop its process right after; a client confirming quiescence should re-read after its last transition settles.
 	Running                bool                    `json:"running"`

@@ -3786,6 +3786,7 @@ export const zSessionResponse = z.object({
     model: z.string().optional(),
     options: z.record(z.string(), z.string()).optional(),
     pool: z.string().optional(),
+    pool_managed: z.boolean().optional(),
     program_status: zSessionProgramStatus.optional(),
     provider: z.string(),
     reason: z.string().optional(),

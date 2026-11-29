@@ -96,6 +96,10 @@ type SessionListView struct {
 	LastActive           time.Time
 	LastNudgeDeliveredAt time.Time
 	Attached             bool
+	// PoolManaged is the server's pool-membership verdict for the session;
+	// nil means the server did not send it (an older server), which is
+	// unknown, never false.
+	PoolManaged *bool
 	// Running is the server's own observation of the session runtime.
 	Running    bool
 	LastOutput string
@@ -142,6 +146,7 @@ func sessionListViewFromGen(g genclient.SessionResponse) (SessionListView, error
 		WorkDir:       derefStr(g.WorkDir),
 		WorkerDir:     derefStr(g.WorkerDir),
 		Attached:      g.Attached,
+		PoolManaged:   g.PoolManaged,
 		Running:       g.Running,
 		LastOutput:    derefStr(g.LastOutput),
 		ProgramStatus: programStatusFromGen(g.ProgramStatus),

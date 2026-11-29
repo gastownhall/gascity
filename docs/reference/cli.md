@@ -4822,6 +4822,14 @@ attached and closed. A closed session has state "closed" and closed true.
 last_active is "" for a session that has not been active. Timestamps are
 RFC 3339 in UTC.
 
+Each row also carries pool_managed: true for a member of its template's pool
+(a singleton pool seat that a named session took over included), false for a
+named or manual session that shares the template. A closed session keeps its
+verdict. It is omitted, meaning unknown, when an older server's rows lack it;
+never infer it from the template. To select pool members:
+
+  gc session list --json | jq '.sessions[] | select(.pool_managed == true)'
+
 When the city's API serves the read (a supervisor-hosted city, a standalone
 controller's [api] port, or a remote target such as --city-url), the
 document also carries _cache_age_s, and each row carries running (the

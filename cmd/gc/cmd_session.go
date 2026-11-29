@@ -810,6 +810,14 @@ attached and closed. A closed session has state "closed" and closed true.
 last_active is "" for a session that has not been active. Timestamps are
 RFC 3339 in UTC.
 
+Each row also carries pool_managed: true for a member of its template's pool
+(a singleton pool seat that a named session took over included), false for a
+named or manual session that shares the template. A closed session keeps its
+verdict. It is omitted, meaning unknown, when an older server's rows lack it;
+never infer it from the template. To select pool members:
+
+  gc session list --json | jq '.sessions[] | select(.pool_managed == true)'
+
 When the city's API serves the read (a supervisor-hosted city, a standalone
 controller's [api] port, or a remote target such as --city-url), the
 document also carries _cache_age_s, and each row carries running (the
@@ -1134,7 +1142,7 @@ func doSessionListFallback(stateFilter, templateFilter string, jsonOutput bool, 
 	sortSessionsCreatedDesc(sessions)
 
 	if jsonOutput {
-		return writeSessionListJSON(sessionListJSONRows(sessions), stateFilter, templateFilter, nil, stdout, stderr)
+		return writeSessionListJSON(sessionListJSONRowsForConfig(sessions, providerCtx.cfg), stateFilter, templateFilter, nil, stdout, stderr)
 	}
 
 	// Build the per-session reason-projection index from the one snapshot (no
@@ -1241,6 +1249,16 @@ type sessionListJSONRow struct {
 	Attached             bool       `json:"attached"`
 	Closed               bool       `json:"closed"`
 
+	// PoolManaged is whether the session is a member of its template's pool,
+	// from session.PoolMemberInfo: true for a pool-managed session (a
+	// collapsed singleton pool seat included), false for a named or manual
+	// session that shares the template, so `jq '.sessions[] |
+	// select(.pool_managed == true)'` selects pool members. Closed history
+	// keeps its verdict. It is
+	// omitted, meaning unknown, when an API-served read came from a server
+	// that predates the field; the CLI never infers it from the template.
+	PoolManaged *bool `json:"pool_managed,omitempty"`
+
 	// Running, Reason, LastOutput and ProgramStatus are set only on an
 	// API-served read: they are the server's own observations, and the CLI
 	// never computes them.
@@ -1328,8 +1346,16 @@ func writeSessionNewJSON(stdout, stderr io.Writer, result sessionNewJSON) error 
 // API redacts (command, session_key, resume_*) and leaves the API-only
 // fields empty.
 func sessionListJSONRows(sessions []session.Info) []sessionListJSONRow {
+	return sessionListJSONRowsForConfig(sessions, nil)
+}
+
+// sessionListJSONRowsForConfig is sessionListJSONRows with the city config
+// that resolves a collapsed singleton pool seat's membership; with a nil cfg
+// the row's own pool markers and its bead-ID-scoped runtime name decide.
+func sessionListJSONRowsForConfig(sessions []session.Info, cfg *config.City) []sessionListJSONRow {
 	rows := make([]sessionListJSONRow, len(sessions))
 	for i, s := range sessions {
+		poolManaged := session.PoolMemberInfo(s, cfg)
 		rows[i] = sessionListJSONRow{
 			ID:                   s.ID,
 			Name:                 sessionListJSONName(s.Alias, s.SessionName, s.ID),
@@ -1354,6 +1380,7 @@ func sessionListJSONRows(sessions []session.Info) []sessionListJSONRow {
 			LastActive:           sessionListLastActive(s.LastActive),
 			LastNudgeDeliveredAt: sessionListNudge(s.LastNudgeDeliveredAt),
 			Attached:             s.Attached,
+			PoolManaged:          &poolManaged,
 		}
 	}
 	return rows
@@ -1386,6 +1413,7 @@ func sessionListJSONRowsFromAPI(views []api.SessionListView) []sessionListJSONRo
 			LastActive:           sessionListLastActive(v.LastActive),
 			LastNudgeDeliveredAt: sessionListNudge(v.LastNudgeDeliveredAt),
 			Attached:             v.Attached,
+			PoolManaged:          v.PoolManaged,
 			Running:              &running,
 			Reason:               v.Reason,
 			LastOutput:           v.LastOutput,

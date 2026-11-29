@@ -58,6 +58,7 @@ go_library(
         "pending_create_lease.go",
         "persisted_response.go",
         "poller_key.go",
+        "pool_membership.go",
         "program_status_shadow.go",
         "provider_resolution.go",
         "resolve.go",
