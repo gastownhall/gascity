@@ -65,29 +65,6 @@ func TestGenerateRoutesFor(t *testing.T) {
 			t.Errorf("routes[2].Path = %q, want %q", routes[2].Path, "../my-backend")
 		}
 	})
-
-	t.Run("prefix normalization avoids double hyphen", func(t *testing.T) {
-		got, err := generateRoutesFor(
-			rigRoute{Prefix: "hq", AbsDir: "/home/user/city"},
-			[]rigRoute{
-				{Prefix: "hq-", AbsDir: "/home/user/city"},
-				{Prefix: "fx", AbsDir: "/home/user/city/rigs/fx"},
-				{Prefix: "", AbsDir: "/home/user/city/rigs/empty"},
-			},
-		)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if got[0].Prefix != "hq-" {
-			t.Errorf("got[0].Prefix = %q, want %q", got[0].Prefix, "hq-")
-		}
-		if got[1].Prefix != "fx-" {
-			t.Errorf("got[1].Prefix = %q, want %q", got[1].Prefix, "fx-")
-		}
-		if got[2].Prefix != "" {
-			t.Errorf("got[2].Prefix = %q, want empty", got[2].Prefix)
-		}
-	})
 }
 
 func TestWriteAllRoutes(t *testing.T) {
@@ -222,5 +199,158 @@ func TestCollectRigRoutes_UsesEffectivePrefix(t *testing.T) {
 	// Backend — derived prefix.
 	if routes[2].Prefix != "ba" {
 		t.Errorf("backend prefix = %q, want %q", routes[2].Prefix, "ba")
+	}
+}
+
+func TestRoutePrefix(t *testing.T) {
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"fx", "fx-"},
+		{"fx-", "fx-"},
+		{"fx--", "fx-"},
+		{"pieces-annotator", "pieces-annotator-"},
+		{"", ""},
+		{"-", ""},
+	} {
+		if got := routePrefix(tc.in); got != tc.want {
+			t.Errorf("routePrefix(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// readRoutesFile parses <dir>/.beads/routes.jsonl into its entries.
+func readRoutesFile(t *testing.T, dir string) []routeEntry {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, ".beads", "routes.jsonl"))
+	if err != nil {
+		t.Fatalf("reading routes for %s: %v", dir, err)
+	}
+	var entries []routeEntry
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var entry routeEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("parsing route line %q: %v", line, err)
+		}
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
+// TestWriteAllRoutes_PrefixesMatchBeadIDPrefix pins that routes.jsonl spells
+// every prefix the way bd extracts it from a bead id ("fx-1" -> "fx-"): the
+// bare prefix plus exactly one "-", never doubled, with paths unchanged, while
+// the route model itself keeps bare prefixes.
+func TestWriteAllRoutes_PrefixesMatchBeadIDPrefix(t *testing.T) {
+	dir := t.TempDir()
+	hqDir := filepath.Join(dir, "city")
+	fxDir := filepath.Join(dir, "rigs", "fx")
+	abDir := filepath.Join(dir, "rigs", "ab")
+	for _, d := range []string{hqDir, fxDir, abDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "city", Prefix: "hq"},
+		Rigs: []config.Rig{
+			{Name: "fx", Path: fxDir, Prefix: "fx"},
+			{Name: "ab", Path: abDir, Prefix: "ab-"},
+		},
+	}
+	rigs := collectRigRoutes(hqDir, cfg)
+	var bare []string
+	for _, r := range rigs {
+		bare = append(bare, r.Prefix)
+	}
+	if got, want := strings.Join(bare, ","), "hq,fx,ab-"; got != want {
+		t.Fatalf("collectRigRoutes prefixes = %q, want %q (the route model stays bare)", got, want)
+	}
+
+	if err := writeAllRoutes(rigs); err != nil {
+		t.Fatalf("writeAllRoutes() error = %v", err)
+	}
+
+	wantPrefixes := []string{"hq-", "fx-", "ab-"}
+	wantPaths := map[string][]string{
+		hqDir: {".", "../rigs/fx", "../rigs/ab"},
+		fxDir: {"../../city", ".", "../ab"},
+		abDir: {"../../city", "../fx", "."},
+	}
+	for _, from := range []string{hqDir, fxDir, abDir} {
+		entries := readRoutesFile(t, from)
+		if len(entries) != len(wantPrefixes) {
+			t.Fatalf("routes for %s has %d entries, want %d: %+v", from, len(entries), len(wantPrefixes), entries)
+		}
+		for i, entry := range entries {
+			if entry.Prefix != wantPrefixes[i] {
+				t.Errorf("routes for %s [%d].Prefix = %q, want %q (bd matches the id prefix including its trailing hyphen)", from, i, entry.Prefix, wantPrefixes[i])
+			}
+			if entry.Path != wantPaths[from][i] {
+				t.Errorf("routes for %s [%d].Path = %q, want %q", from, i, entry.Path, wantPaths[from][i])
+			}
+		}
+	}
+}
+
+// bdMatchPrefixRoute mirrors bd's prefix-route selection (beads
+// cmd/bd/routed.go:184,251): the id's prefix is everything up to and
+// including its first "-", and a route is taken only when its prefix equals
+// that string exactly. The first matching line wins.
+func bdMatchPrefixRoute(entries []routeEntry, id string) (string, bool) {
+	idx := strings.Index(id, "-")
+	if idx < 0 {
+		return "", false
+	}
+	idPrefix := id[:idx+1]
+	for _, entry := range entries {
+		if entry.Prefix == idPrefix {
+			return entry.Path, true
+		}
+	}
+	return "", false
+}
+
+// TestWriteAllRoutes_SelectableByBdPrefixRoute pins that bd can follow the
+// routes gc writes: a bead id of a rig selects that rig from the city's file
+// and the self route from the rig's own file.
+func TestWriteAllRoutes_SelectableByBdPrefixRoute(t *testing.T) {
+	dir := t.TempDir()
+	cityDir := filepath.Join(dir, "city")
+	fxDir := filepath.Join(dir, "rigs", "fx")
+	for _, d := range []string{cityDir, fxDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeAllRoutes([]rigRoute{
+		{Prefix: "mc", AbsDir: cityDir},
+		{Prefix: "fx", AbsDir: fxDir},
+	}); err != nil {
+		t.Fatalf("writeAllRoutes() error = %v", err)
+	}
+	cityRoutes := readRoutesFile(t, cityDir)
+	fxRoutes := readRoutesFile(t, fxDir)
+
+	for _, tc := range []struct {
+		name     string
+		entries  []routeEntry
+		id       string
+		wantPath string
+		wantOK   bool
+	}{
+		{"city file selects the rig", cityRoutes, "fx-abc", "../rigs/fx", true},
+		{"rig file selects itself", fxRoutes, "fx-abc", ".", true},
+		{"city file selects itself", cityRoutes, "mc-1", ".", true},
+		{"rig file selects the city", fxRoutes, "mc-1", "../../city", true},
+		{"unknown prefix selects nothing", cityRoutes, "zz-1", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := bdMatchPrefixRoute(tc.entries, tc.id)
+			if ok != tc.wantOK || got != tc.wantPath {
+				t.Fatalf("bd route for %q = (%q, %v), want (%q, %v); entries %+v", tc.id, got, ok, tc.wantPath, tc.wantOK, tc.entries)
+			}
+		})
 	}
 }

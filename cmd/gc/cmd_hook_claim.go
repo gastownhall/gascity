@@ -1931,11 +1931,14 @@ func forgetHookWorkStarted(opts hookClaimOptions, ops hookClaimOps, key hookStar
 // memoizes (the case above). A city that relocates nothing has no other store
 // a bead its leg serves could live in. All of these are proven residences
 // (Resident). The claim and the readback are the leg's on the assumption that
-// bd resolves the bead in the leg's own store: on a local miss bd falls back
-// to the store a routes.jsonl prefix route names, a fallback the routes
-// gascity writes never select (writeAllRoutes spells a bare prefix; bd matches
-// an id's hyphenated one), and to its contributor auto-routing, which gc turns
-// off for every bd it runs (applyBdContributorRoutingOptOut).
+// bd resolves the bead in the leg's own store. The claim and the adoption act
+// on a bead from the leg's own work query, which bd resolves in the leg's own
+// store; bd consults routes.jsonl only on a local miss, and an id carrying the
+// leg's own prefix maps to the leg's self route ".", which bd skips, so a
+// local miss stays a miss. Contributor auto-routing stays off for every bd gc
+// runs (applyBdContributorRoutingOptOut). The remaining case is an id in the
+// leg's work query that carries another scope's prefix and misses locally: bd
+// then follows that scope's route out of the leg.
 //
 // An adoption on a city that relocates classes (a class route, or one that
 // degraded) whose readback found it in no store (hookAdoptionUnverified: the

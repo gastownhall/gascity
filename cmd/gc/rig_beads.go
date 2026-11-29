@@ -20,26 +20,17 @@ type rigRoute struct {
 }
 
 // routeEntry is a single line in routes.jsonl — maps a prefix to a relative path.
+// Prefix uses bd's spelling (see routePrefix), because bd selects a route by
+// exact equality with a bead id's prefix up to and including its first "-".
 type routeEntry struct {
 	Prefix string `json:"prefix"`
 	Path   string `json:"path"`
 }
 
-// routePrefix normalizes a bare store prefix to bd's trailing-hyphen format
-// (e.g. "fx" -> "fx-") so routes.jsonl entries match prefixes extracted by bd
-// during cross-store lookups.
-func routePrefix(prefix string) string {
-	prefix = strings.TrimSpace(prefix)
-	if prefix == "" || strings.HasSuffix(prefix, "-") {
-		return prefix
-	}
-	return prefix + "-"
-}
-
 // generateRoutesFor computes the route entries for a single rig, given all
 // known rigs. Each route is a relative path from `from` to every rig
-// (including itself as "."). Returns an error if any relative path cannot
-// be computed.
+// (including itself as ".") keyed by the rig's prefix in bd's spelling
+// (routePrefix). Returns an error if any relative path cannot be computed.
 func generateRoutesFor(from rigRoute, all []rigRoute) ([]routeEntry, error) {
 	routes := make([]routeEntry, 0, len(all))
 	for _, to := range all {
@@ -51,6 +42,16 @@ func generateRoutesFor(from rigRoute, all []rigRoute) ([]routeEntry, error) {
 		routes = append(routes, routeEntry{Prefix: routePrefix(to.Prefix), Path: rel})
 	}
 	return routes, nil
+}
+
+// routePrefix spells a bead prefix the way bd's routes.jsonl expects it:
+// the bare prefix followed by exactly one "-". An empty prefix stays empty.
+func routePrefix(prefix string) string {
+	bare := strings.TrimRight(prefix, "-")
+	if bare == "" {
+		return ""
+	}
+	return bare + "-"
 }
 
 // writeAllRoutes generates and writes routes.jsonl for every rig. Each rig

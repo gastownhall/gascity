@@ -373,24 +373,6 @@ func TestResolveStoreByPrefixKeepsRigRouteResolution(t *testing.T) {
 	}
 }
 
-func TestResolveStoreByPrefixSupportsHyphenatedRoutes(t *testing.T) {
-	state, alphaStore, betaStore := configureBeadRouteState(t)
-	alphaPath := filepath.Join(state.cityPath, "rigs", "alpha")
-	routes := `{"prefix":"ga-","path":"."}` + "\n" + `{"prefix":"gb-","path":"../beta"}` + "\n"
-	if err := os.WriteFile(filepath.Join(alphaPath, ".beads", "routes.jsonl"), []byte(routes), 0o644); err != nil {
-		t.Fatalf("WriteFile(routes.jsonl): %v", err)
-	}
-	s := New(state)
-
-	loaded := loadedWorkLegs(state.Stores())
-	if got, ok := s.resolveRefByPrefix("ga", loaded); !ok || got != storeref.RigRef("alpha") {
-		t.Errorf("resolveRefByPrefix(ga) = %q, %t, want alpha rig (store %p)", got, ok, alphaStore)
-	}
-	if got, ok := s.resolveRefByPrefix("gb", loaded); !ok || got != storeref.RigRef("beta") {
-		t.Errorf("resolveRefByPrefix(gb) = %q, %t, want beta rig (store %p)", got, ok, betaStore)
-	}
-}
-
 // TestResolveRefByPrefixStopsAtAnUnloadedOwner pins the rig arm's stop: a
 // prefix a configured rig owns belongs to that rig, so when its store is not
 // loaded there is no route, and a routes.jsonl entry naming another store for
@@ -2622,5 +2604,92 @@ func TestBeadPrefixAPI(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("beadPrefix(%q) = %q, want %q", tt.id, got, tt.want)
 		}
+	}
+}
+
+// writeAlphaRoutes replaces the alpha rig's routes.jsonl that
+// configureBeadRouteState wrote with the given lines.
+func writeAlphaRoutes(t *testing.T, state *fakeState, lines ...string) {
+	t.Helper()
+	alphaPath := filepath.Join(state.cityPath, "rigs", "alpha")
+	if err := os.WriteFile(filepath.Join(alphaPath, ".beads", "routes.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(routes.jsonl): %v", err)
+	}
+}
+
+// TestResolveRefByPrefixAcceptsBdSpelledRoutes pins that the routes gc writes
+// in bd's spelling ("ga-") resolve the bare prefixes the API looks up.
+func TestResolveRefByPrefixAcceptsBdSpelledRoutes(t *testing.T) {
+	state, alphaStore, betaStore := configureBeadRouteState(t)
+	writeAlphaRoutes(t, state, `{"prefix":"ga-","path":"."}`, `{"prefix":"gb-","path":"../beta"}`)
+	s := New(state)
+
+	loaded := loadedWorkLegs(state.Stores())
+	if got, ok := s.resolveRefByPrefix("ga", loaded); !ok || got != storeref.RigRef("alpha") {
+		t.Errorf("resolveRefByPrefix(ga) = %q, %t, want the alpha rig (store %p)", got, ok, alphaStore)
+	}
+	if got, ok := s.resolveRefByPrefix("gb", loaded); !ok || got != storeref.RigRef("beta") {
+		t.Errorf("resolveRefByPrefix(gb) = %q, %t, want the beta rig (store %p)", got, ok, betaStore)
+	}
+}
+
+// TestResolveRefByPrefixKeepsLegacyBareRoutes pins that a routes.jsonl older
+// gc wrote with bare prefixes ("ga") resolves exactly as before.
+func TestResolveRefByPrefixKeepsLegacyBareRoutes(t *testing.T) {
+	state, alphaStore, betaStore := configureBeadRouteState(t)
+	writeAlphaRoutes(t, state, `{"prefix":"ga","path":"."}`, `{"prefix":"gb","path":"../beta"}`)
+	s := New(state)
+
+	loaded := loadedWorkLegs(state.Stores())
+	if got, ok := s.resolveRefByPrefix("ga", loaded); !ok || got != storeref.RigRef("alpha") {
+		t.Errorf("resolveRefByPrefix(ga) = %q, %t, want the alpha rig (store %p)", got, ok, alphaStore)
+	}
+	if got, ok := s.resolveRefByPrefix("gb", loaded); !ok || got != storeref.RigRef("beta") {
+		t.Errorf("resolveRefByPrefix(gb) = %q, %t, want the beta rig (store %p)", got, ok, betaStore)
+	}
+}
+
+func TestResolveRoutePrefixTrailingHyphenEdges(t *testing.T) {
+	rigPath := t.TempDir()
+	absTarget := filepath.Join(t.TempDir(), "elsewhere")
+	for _, tc := range []struct {
+		name     string
+		routes   []string // nil means no routes.jsonl
+		prefix   string
+		wantPath string
+		wantOK   bool
+	}{
+		{"bd entry, bare query", []string{`{"prefix":"ga-","path":"."}`}, "ga", rigPath, true},
+		{"bd entry, bd query", []string{`{"prefix":"ga-","path":"."}`}, "ga-", rigPath, true},
+		{"bare entry, bare query", []string{`{"prefix":"ga","path":"."}`}, "ga", rigPath, true},
+		{"bare entry, bd query", []string{`{"prefix":"ga","path":"."}`}, "ga-", rigPath, true},
+		{"hand-edited double hyphen", []string{`{"prefix":"ga--","path":"."}`}, "ga", rigPath, true},
+		{"longer prefix does not match", []string{`{"prefix":"gab-","path":"."}`}, "ga", "", false},
+		{"empty query never matches", []string{`{"prefix":"","path":"."}`, `{"prefix":"-","path":"."}`}, "", "", false},
+		{"hyphen query never matches", []string{`{"prefix":"","path":"."}`, `{"prefix":"-","path":"."}`}, "-", "", false},
+		{"first matching line wins", []string{`{"prefix":"ga","path":"a"}`, `{"prefix":"ga-","path":"b"}`}, "ga", filepath.Join(rigPath, "a"), true},
+		{"relative path joins rigPath", []string{`{"prefix":"gb-","path":"../beta"}`}, "gb", filepath.Join(rigPath, "../beta"), true},
+		{"absolute path kept", []string{`{"prefix":"gz-","path":"` + absTarget + `"}`}, "gz", absTarget, true},
+		{"missing file", nil, "ga", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			beadsDir := filepath.Join(rigPath, ".beads")
+			routesPath := filepath.Join(beadsDir, "routes.jsonl")
+			if err := os.RemoveAll(beadsDir); err != nil {
+				t.Fatal(err)
+			}
+			if tc.routes != nil {
+				if err := os.MkdirAll(beadsDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(routesPath, []byte(strings.Join(tc.routes, "\n")+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, ok := resolveRoutePrefix(rigPath, tc.prefix)
+			if ok != tc.wantOK || got != tc.wantPath {
+				t.Fatalf("resolveRoutePrefix(%q) = (%q, %v), want (%q, %v)", tc.prefix, got, ok, tc.wantPath, tc.wantOK)
+			}
+		})
 	}
 }
