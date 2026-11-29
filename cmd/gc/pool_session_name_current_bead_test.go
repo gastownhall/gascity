@@ -227,3 +227,33 @@ func TestReleaseOrphanedPoolAssignments_DormantCurrentBeadDoesNotKeep(t *testing
 		})
 	}
 }
+
+// AC-3: awake rows that report another bead, or no bead at all, are no
+// evidence that this claim is alive.
+func TestReleaseOrphanedPoolAssignments_CurrentBeadOfOtherBeadDoesNotKeep(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pointer string
+	}{
+		{name: "different bead", pointer: "gc-elsewhere"},
+		{name: "empty pointer", pointer: ""},
+		{name: "blank pointer", pointer: "  "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			work := seedCurrentBeadWork(t, store, "worker")
+			infos := []session.Info{
+				currentBeadPredecessor(),
+				currentBeadReplacement("sess-active", "worker", session.StateActive, tc.pointer),
+				currentBeadReplacement("sess-awake", "worker", session.StateAwake, tc.pointer),
+			}
+
+			released := releaseOrphanedPoolAssignments(
+				store, beads.SessionStore{Store: store}, testPoolReleaseConfig(), "", infos,
+				[]beads.Bead{work}, []beads.Store{store}, nil, nil,
+				nil, nil, nil,
+			)
+			requireCurrentBeadClaimReleased(t, store, work.ID, released)
+		})
+	}
+}
