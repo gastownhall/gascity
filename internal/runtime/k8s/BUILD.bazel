@@ -38,6 +38,7 @@ go_test(
     srcs = [
         "beads_script_test.go",
         "controller_script_test.go",
+        "dolt_networkpolicy_test.go",
         "exec_provider_test.go",
         "hostenv_credentials_test.go",
         "hostenv_test.go",
@@ -67,10 +68,15 @@ go_test(
         "//internal/shellquote",
         "//internal/testenv",
         "//internal/testutil",
+        "@io_k8s_api//apps/v1:apps",
         "@io_k8s_api//core/v1:core",
+        "@io_k8s_api//networking/v1:networking",
         "@io_k8s_apimachinery//pkg/api/errors",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
+        "@io_k8s_apimachinery//pkg/labels",
         "@io_k8s_apimachinery//pkg/runtime/schema",
+        "@io_k8s_apimachinery//pkg/util/intstr",
+        "@io_k8s_apimachinery//pkg/util/yaml",
         "@io_k8s_client_go//util/exec",
     ],
 )
