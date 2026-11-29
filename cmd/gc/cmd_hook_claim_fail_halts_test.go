@@ -282,3 +282,39 @@ func TestHookClaimHaltsStepAfterAbortedScope(t *testing.T) {
 	}
 	f.wantHalted(after.ID, body.ID)
 }
+
+// TestHookClaimServesStepBehindFailedPredecessorWhenFailHaltsOff: with
+// [workflows] fail_halts absent the claim is unchanged, so a step whose
+// needed step failed, or whose needed scope aborted, is served as at base.
+func TestHookClaimServesStepBehindFailedPredecessorWhenFailHaltsOff(t *testing.T) {
+	for _, tier := range claimTiers {
+		for _, kind := range []string{"step", "scope body"} {
+			t.Run(tier.name+"/"+kind, func(t *testing.T) {
+				f := newHookWorkflowStopFixture(t)
+				root := f.root("do-work", "")
+				var needed beads.Bead
+				if kind == "step" {
+					needed = f.step("self-review", root.ID, nil)
+				} else {
+					needed = f.step("body", root.ID, map[string]string{"gc.kind": "scope", "gc.scope_role": "body", "gc.step_ref": "demo.body"})
+				}
+				push := f.step("commit-and-push", root.ID, nil)
+				f.needs(push.ID, needed.ID)
+				if tier.status != "open" || tier.assignee != "" {
+					f.assign(push.ID, tier.status, tier.assignee)
+				}
+				f.closeAs(needed.ID, "fail", map[string]string{"gc.failure_class": "hard"})
+				f.served = []string{push.ID}
+
+				got, stderr := f.run()
+
+				if got != push.ID {
+					t.Fatalf("handed out %q, want %s served as at base with fail_halts off; stderr=%s", got, push.ID, stderr)
+				}
+				if outcome := f.get(push.ID).Metadata["gc.outcome"]; outcome != "" {
+					t.Fatalf("%s gc.outcome = %q, want unset with fail_halts off", push.ID, outcome)
+				}
+			})
+		}
+	}
+}

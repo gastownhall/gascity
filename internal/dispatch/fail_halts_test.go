@@ -648,3 +648,50 @@ func TestScopeAbortsOverHaltedMember(t *testing.T) {
 		t.Fatalf("open member = status %q outcome %q, want closed/skipped", got.Status, got.Metadata["gc.outcome"])
 	}
 }
+
+// TestProcessFanoutExpandsBehindFailedNonSourcePredecessorWhenFailHaltsOff:
+// with fail_halts off a fanout reads only its source, as at base, so the AC-3
+// fixture expands.
+func TestProcessFanoutExpandsBehindFailedNonSourcePredecessorWhenFailHaltsOff(t *testing.T) {
+	store, fanout, _, dir := fanoutBehindFailedPredecessorFixture(t)
+
+	result, err := ProcessControl(beadstest.Graph(store), fanout, ProcessOptions{Work: beadstest.Work(store), FormulaSearchPaths: []string{dir}})
+	if err != nil {
+		t.Fatalf("ProcessControl(fanout): %v", err)
+	}
+	if !result.Processed || result.Action != "fanout-spawn" || result.Created != 2 {
+		t.Fatalf("result = %+v, want processed fanout-spawn creating 2 as at base", result)
+	}
+}
+
+// TestFinalizeWhenFailHaltsOffIsUnchanged: with fail_halts off finalize grades
+// only its blockers and abort-scope members, as at base. The AC-5 run whose
+// failed step is outside every blocker closes pass, and a run whose halted
+// sink failed names that sink.
+func TestFinalizeWhenFailHaltsOffIsUnchanged(t *testing.T) {
+	t.Run("failed non-sink step", func(t *testing.T) {
+		f := newFinalizeChainFixture(t, "self-review", "commit-and-push")
+		f.close(t, f.steps[0].ID, map[string]string{"gc.outcome": "fail", "gc.failure_class": "hard", "gc.failure_reason": "review_rejected"})
+		f.close(t, f.steps[1].ID, map[string]string{"gc.outcome": "pass"})
+
+		root, _ := f.finalize(t, false)
+
+		if root.Status != "closed" || root.Metadata["gc.outcome"] != "pass" {
+			t.Fatalf("root = status %q outcome %q, want closed/pass as at base", root.Status, root.Metadata["gc.outcome"])
+		}
+	})
+	t.Run("halted sink", func(t *testing.T) {
+		f := newFinalizeChainFixture(t, "build", "test", "ship")
+		build, test, ship := f.steps[0], f.steps[1], f.steps[2]
+		f.close(t, build.ID, map[string]string{"gc.outcome": "fail", "gc.failure_class": "transient", "gc.failure_reason": "rate_limited"})
+		f.close(t, test.ID, HaltCloseMetadata(mustGet(t, f.store, build.ID)))
+		f.close(t, ship.ID, HaltCloseMetadata(mustGet(t, f.store, test.ID)))
+
+		root, source := f.finalize(t, false)
+
+		if root.Metadata["gc.outcome"] != "fail" {
+			t.Fatalf("root gc.outcome = %q, want fail", root.Metadata["gc.outcome"])
+		}
+		wantFailureStamp(t, "work item", source, "predecessor_failed", "hard", ship.ID)
+	})
+}

@@ -982,10 +982,12 @@ blocking predecessor in the same workflow closed with a failed outcome: it
 reserves no members, creates no unit convoys or item roots, and closes with
 `gc.outcome = fail` and `gc.failure_reason = predecessor_failed`, naming the
 predecessor in `gc.failure_subject`. The steps that need it and
-`workflow-finalize` still run, and they see the failure: a drain chained
-behind it does not expand either, and the run finalizes `fail` with its
-source bead left open. A drain inside a scope aborts the scope, like any
-failed scope member.
+`workflow-finalize` still run (unless the city sets `[workflows] fail_halts`,
+which halts those steps instead; see
+[Halting on a failed step](#35-scopes-and-failure-policy)), and they see the
+failure: a drain chained behind it does not expand either, and the run
+finalizes `fail` with its source bead left open. A drain inside a scope aborts
+the scope, like any failed scope member.
 
 ```toml
 formula = "review-batch"
@@ -1105,6 +1107,43 @@ pass/fail, closes the workflow root with that outcome (root first, so a
 crash retries finalization), closes generated spec sidecars, and — on pass
 only — propagates closure across the `gc.source_bead_id` chain. Failures
 intentionally leave parent source beads open for investigation.
+
+**Halting on a failed step.** A `needs` edge orders steps; by default it
+does not gate on outcome, so a step whose predecessor closed
+`gc.outcome = fail` still runs. A city opts into halting with:
+
+```toml
+[workflows]
+fail_halts = true   # default false
+```
+
+With the switch on, a step whose direct `needs` predecessor in the same
+workflow closed with a failed outcome is not served. It closes with the
+drain's verdict instead: `gc.outcome = fail`, `gc.failure_class = hard`,
+`gc.failure_reason = predecessor_failed`, and `gc.failure_subject` naming
+the predecessor. The steps that need it halt in turn, one level per claim,
+and a `fanout` behind a failed predecessor, its source included, spawns
+nothing and closes with the same verdict. A halted scope member aborts its
+scope like any failed member.
+
+| Not halted | Why |
+|---|---|
+| The teardown tail | It runs after a failure by contract |
+| `retry`, `ralph`, `check`, `retry-eval` controls | They grade their failed subject |
+| `scope-check`, `drain`, `workflow-finalize` controls | They abort the scope, apply the drain rule above, or grade the run |
+
+A failed retry attempt, `check`, `retry-eval`, or ralph iteration member
+never halts anything: its logical control grades it, and the control's own
+close is the verdict, so a later attempt or iteration that passes releases
+the steps after the loop.
+
+`workflow-finalize` also fails the root over any member that closed with a
+failed outcome, not only over its blockers and `abort_scope` members. The
+teardown tail, superseded attempts and iterations, and `check`,
+`retry-eval`, `scope-check` and `workflow-finalize` closes do not count;
+transient failures do. The failure stamp on the source bead names the step
+that failed on its own, with its reason and class, rather than a halted
+step's `predecessor_failed`.
 
 **Teardown is post-settlement.** Teardown work
 (`gc.scope_role = "teardown"`) is the one part of a workflow that outlives
