@@ -1126,6 +1126,14 @@ and a `fanout` behind a failed predecessor, its source included, spawns
 nothing and closes with the same verdict. A halted scope member aborts its
 scope like any failed member.
 
+The halt reads the compiled graph, where a `needs` on a scope member names
+the member's `scope-check` instead (rule 3 under "Scope membership across
+`extends`" below). A `scope-check` closes `gc.outcome = pass` however its
+member ended, so a step outside the scope that needs a failed member is still
+served; the scope abort and `workflow-finalize` handle that failure. A step
+that needs the scope body halts once the aborted body closes
+`gc.outcome = fail`.
+
 | Not halted | Why |
 |---|---|
 | The teardown tail | It runs after a failure by contract |
@@ -1185,7 +1193,7 @@ metadata included. Three rules follow.
    `abort_scope`: a member's scope-check closes with `gc.outcome = pass`
    however the member ended, and a downstream step's dependency on that
    member is rewritten to the scope-check, so a step outside the scope still
-   runs after the scope aborts.
+   runs after the scope aborts, with `[workflows] fail_halts` on or off.
 
 The rules are authoring guidance, and the compiler checks only that every
 `gc.scope_ref` resolves. When a formula that uses `extends` is resolved, each

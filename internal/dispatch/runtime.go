@@ -2437,7 +2437,9 @@ func resolveBlockedOutcome(store beads.GraphStore, beadID string) (string, error
 // callers can both decide the outcome and name the culprit in the domain
 // parent's failure stamp. A terminal gc.on_fail=abort_scope failure always
 // counts; under [workflows] fail_halts so does any failHaltsTerminalFailure
-// outside the teardown tail.
+// outside the teardown tail. The root is never a candidate: the member list
+// starts with it, and once a finalize pass has closed it fail, a retry would
+// otherwise name the workflow itself as the culprit.
 func terminalFailureMember(store beads.GraphStore, rootID, finalizerID string, opts ProcessOptions, accept func(beads.Bead) bool) (beads.Bead, bool, error) {
 	all, err := rootViewMembers(store, rootID, opts)
 	if err != nil {
@@ -2445,7 +2447,7 @@ func terminalFailureMember(store beads.GraphStore, rootID, finalizerID string, o
 	}
 	var teardown func(beads.Bead) bool
 	for _, candidate := range all {
-		if candidate.ID == finalizerID || !accept(candidate) || supersededRalphBodyMember(candidate, all) {
+		if candidate.ID == rootID || candidate.ID == finalizerID || !accept(candidate) || supersededRalphBodyMember(candidate, all) {
 			continue
 		}
 		if terminalAbortScopeFailure(candidate) {

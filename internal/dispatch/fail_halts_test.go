@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -8,7 +9,6 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
-	"github.com/gastownhall/gascity/internal/formulatest"
 )
 
 // failHaltsPred describes one direct needs predecessor of the step under test.
@@ -166,7 +166,6 @@ func TestHaltCloseMetadata(t *testing.T) {
 // search path holding the fanout's expansion.
 func fanoutBehindFailedPredecessorFixture(t *testing.T) (*beads.MemStore, beads.Bead, beads.Bead, string) {
 	t.Helper()
-	formulatest.EnableV2ForTest(t)
 	dir := t.TempDir()
 	expansion := `
 formula = "expansion-review"
@@ -256,6 +255,48 @@ func TestProcessFanoutHaltsBehindFailedNonSourcePredecessor(t *testing.T) {
 	}
 }
 
+// TestProcessFanoutTeardownExpandsBehindFailedPredecessor: the teardown tail is
+// exempt from fail_halts at the fanout, as it is at the claim. A teardown
+// fanout, linked to its teardown step only by gc.step_id, runs once finalize
+// has settled the root fail; a failed predecessor other than its source must
+// not halt it, or the cleanup it spawns never runs. It expands with the switch
+// on as it does with it off.
+func TestProcessFanoutTeardownExpandsBehindFailedPredecessor(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failHalts bool
+	}{
+		{name: "fail_halts off", failHalts: false},
+		{name: "fail_halts on", failHalts: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, fanout, _, dir := fanoutBehindFailedPredecessorFixture(t)
+			rootID := fanout.Metadata["gc.root_bead_id"]
+			mustCreateWorkflowBead(t, store, beads.Bead{Title: "cleanup", Type: "task", Metadata: map[string]string{
+				"gc.root_bead_id": rootID, "gc.step_id": "cleanup", "gc.scope_role": "teardown",
+			}})
+			if err := store.SetMetadataBatch(fanout.ID, map[string]string{
+				"gc.step_id": "cleanup", "gc.scope_role": "control", "gc.root_store_ref": "rig:test",
+			}); err != nil {
+				t.Fatalf("link fanout to the teardown step: %v", err)
+			}
+			if err := updateMetadataAndClose(beadstest.Graph(store), rootID, map[string]string{"gc.outcome": "fail"}); err != nil {
+				t.Fatalf("settle root: %v", err)
+			}
+
+			result, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, fanout.ID), ProcessOptions{
+				Work: beadstest.Work(store), FormulaSearchPaths: []string{dir}, FailHalts: tc.failHalts,
+			})
+			if err != nil {
+				t.Fatalf("ProcessControl(fanout): %v", err)
+			}
+			if !result.Processed || result.Action != "fanout-spawn" || result.Created != 2 {
+				t.Fatalf("result = %+v, want processed fanout-spawn creating 2: the teardown tail is never halted", result)
+			}
+		})
+	}
+}
+
 // controlWrites is what a control run left in its store: each bead's status,
 // close reason, metadata and dependencies, keyed by bead ID.
 type controlWrites map[string]struct {
@@ -294,7 +335,6 @@ func snapshotControlWrites(t *testing.T, store *beads.MemStore) controlWrites {
 // returns the same result and writes the same store with the switch on as
 // with it off.
 func TestFailHaltsLeavesConvergenceControlsUnchanged(t *testing.T) {
-	formulatest.EnableV2ForTest(t)
 	cases := []struct {
 		name  string
 		build func(t *testing.T, cityPath string) (*beads.MemStore, beads.Bead, ProcessOptions)
@@ -521,17 +561,119 @@ func TestFinalizeFailsRootOverFailedNonSinkStepWhenFailHalts(t *testing.T) {
 // predecessor_failed.
 func TestFinalizeFailHaltsStampNamesOriginNotHaltedSink(t *testing.T) {
 	f := newFinalizeChainFixture(t, "build", "test", "ship")
-	build, test, ship := f.steps[0], f.steps[1], f.steps[2]
-	f.close(t, build.ID, map[string]string{"gc.outcome": "fail", "gc.failure_class": "transient", "gc.failure_reason": "rate_limited"})
-	f.close(t, test.ID, HaltCloseMetadata(mustGet(t, f.store, build.ID)))
-	f.close(t, ship.ID, HaltCloseMetadata(mustGet(t, f.store, test.ID)))
+	settleHaltedChain(t, f)
 
 	root, source := f.finalize(t, true)
 
 	if root.Metadata["gc.outcome"] != "fail" {
 		t.Fatalf("root gc.outcome = %q, want fail", root.Metadata["gc.outcome"])
 	}
-	wantFailureStamp(t, "work item", source, "rate_limited", "transient", build.ID)
+	wantFailureStamp(t, "work item", source, "rate_limited", "transient", f.steps[0].ID)
+}
+
+// settleHaltedChain closes a build -> test -> ship chain the way fail_halts
+// leaves it: build failed transiently on its own, and test and ship were each
+// halted behind the step before.
+func settleHaltedChain(t *testing.T, f finalizeChainFixture) {
+	t.Helper()
+	build, test, ship := f.steps[0], f.steps[1], f.steps[2]
+	f.close(t, build.ID, map[string]string{"gc.outcome": "fail", "gc.failure_class": "transient", "gc.failure_reason": "rate_limited"})
+	f.close(t, test.ID, HaltCloseMetadata(mustGet(t, f.store, build.ID)))
+	f.close(t, ship.ID, HaltCloseMetadata(mustGet(t, f.store, test.ID)))
+}
+
+// failOnceCloseAllStore fails the first CloseAll and then delegates. A
+// finalize pass issues CloseAll only for its member sweep, after it has stamped
+// the source and closed the root, so the first pass stops there with the root
+// already closed fail and the finalizer still open to retry.
+type failOnceCloseAllStore struct {
+	beads.Store
+	failed bool
+}
+
+func (s *failOnceCloseAllStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
+	if !s.failed {
+		s.failed = true
+		return 0, errors.New("injected member sweep failure")
+	}
+	return s.Store.CloseAll(ids, metadata)
+}
+
+// TestFinalizeRetryKeepsFailureStamp: a finalize pass that closes the root fail
+// and then loses its member sweep to a store error leaves the finalizer open,
+// and the retry stamps the work item exactly as the first pass did. The closed
+// root is the workflow its members make up, not one of them, so the retry
+// never names it the culprit with workflow_failed.
+func TestFinalizeRetryKeepsFailureStamp(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failHalts bool
+		steps     []string
+		settle    func(t *testing.T, f finalizeChainFixture)
+		culprit   int // index into the steps of the step the stamp names
+		reason    string
+		class     string
+	}{
+		{
+			name:      "failed non-sink step",
+			failHalts: true,
+			steps:     []string{"self-review", "commit-and-push"},
+			settle: func(t *testing.T, f finalizeChainFixture) {
+				f.close(t, f.steps[0].ID, map[string]string{"gc.outcome": "fail", "gc.failure_class": "hard", "gc.failure_reason": "review_rejected"})
+				f.close(t, f.steps[1].ID, map[string]string{"gc.outcome": "pass"})
+			},
+			culprit: 0, reason: "review_rejected", class: "hard",
+		},
+		{
+			name:      "halted sink",
+			failHalts: true,
+			steps:     []string{"build", "test", "ship"},
+			settle:    settleHaltedChain,
+			culprit:   0, reason: "rate_limited", class: "transient",
+		},
+		{
+			name:      "halted sink with fail_halts off",
+			failHalts: false,
+			steps:     []string{"build", "test", "ship"},
+			settle:    settleHaltedChain,
+			culprit:   2, reason: "predecessor_failed", class: "hard",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFinalizeChainFixture(t, tc.steps...)
+			tc.settle(t, f)
+			// A member the run never reached, so the sweep has a bead to close.
+			mustCreateWorkflowBead(t, f.store, beads.Bead{Title: "unreached", Type: "task", Metadata: map[string]string{
+				"gc.root_bead_id": f.root.ID, "gc.step_ref": "demo.unreached",
+			}})
+			store := &failOnceCloseAllStore{Store: f.store}
+			opts := ProcessOptions{Work: beadstest.Work(store), FailHalts: tc.failHalts}
+			culprit := f.steps[tc.culprit].ID
+
+			if _, err := ProcessControl(beadstest.Graph(store), mustGet(t, f.store, f.finalizer.ID), opts); err == nil {
+				t.Fatal("first finalize pass succeeded, want the injected member sweep failure")
+			}
+			if root := mustGet(t, f.store, f.root.ID); root.Status != "closed" || root.Metadata["gc.outcome"] != "fail" {
+				t.Fatalf("root after the first pass = status %q outcome %q, want closed/fail", root.Status, root.Metadata["gc.outcome"])
+			}
+			if finalizer := mustGet(t, f.store, f.finalizer.ID); finalizer.Status != "open" {
+				t.Fatalf("finalizer after the first pass = status %q, want open for the retry", finalizer.Status)
+			}
+			wantFailureStamp(t, "work item after the first pass", mustGet(t, f.store, f.source.ID), tc.reason, tc.class, culprit)
+
+			result, err := ProcessControl(beadstest.Graph(store), mustGet(t, f.store, f.finalizer.ID), opts)
+			if err != nil {
+				t.Fatalf("finalize retry: %v", err)
+			}
+			if !result.Processed {
+				t.Fatalf("finalize retry result = %+v, want processed", result)
+			}
+			if finalizer := mustGet(t, f.store, f.finalizer.ID); finalizer.Status != "closed" {
+				t.Fatalf("finalizer after the retry = status %q, want closed", finalizer.Status)
+			}
+			wantFailureStamp(t, "work item after the retry", mustGet(t, f.store, f.source.ID), tc.reason, tc.class, culprit)
+		})
+	}
 }
 
 // TestFinalizeFailHaltsIgnoresSupersededAttemptsAndIterations: a retry-managed
@@ -682,16 +824,13 @@ func TestFinalizeWhenFailHaltsOffIsUnchanged(t *testing.T) {
 	})
 	t.Run("halted sink", func(t *testing.T) {
 		f := newFinalizeChainFixture(t, "build", "test", "ship")
-		build, test, ship := f.steps[0], f.steps[1], f.steps[2]
-		f.close(t, build.ID, map[string]string{"gc.outcome": "fail", "gc.failure_class": "transient", "gc.failure_reason": "rate_limited"})
-		f.close(t, test.ID, HaltCloseMetadata(mustGet(t, f.store, build.ID)))
-		f.close(t, ship.ID, HaltCloseMetadata(mustGet(t, f.store, test.ID)))
+		settleHaltedChain(t, f)
 
 		root, source := f.finalize(t, false)
 
 		if root.Metadata["gc.outcome"] != "fail" {
 			t.Fatalf("root gc.outcome = %q, want fail", root.Metadata["gc.outcome"])
 		}
-		wantFailureStamp(t, "work item", source, "predecessor_failed", "hard", ship.ID)
+		wantFailureStamp(t, "work item", source, "predecessor_failed", "hard", f.steps[2].ID)
 	})
 }

@@ -53,9 +53,10 @@ func processFanout(store beads.GraphStore, bead beads.Bead, opts ProcessOptions)
 	if opts.FailHalts && strings.TrimSpace(bead.Metadata[beadmeta.FanoutStateMetadataKey]) == "" {
 		// Under [workflows] fail_halts a fanout serves new work over every
 		// direct needs predecessor, not only its source: one that failed halts
-		// it before it spawns. A fanout already spawning passed this check
+		// it before it spawns, unless the fanout belongs to the teardown tail
+		// (FailedPredecessor). A fanout already spawning passed this check
 		// before its first fragment, so it finishes what it started.
-		failed, found, err := failedBlockingPredecessor(store, bead, rootID, terminalPredecessorFailure)
+		failed, found, err := FailedPredecessor(store, bead)
 		if err != nil {
 			return ControlResult{}, err
 		}

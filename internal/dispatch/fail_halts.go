@@ -7,6 +7,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/molecule"
 )
 
 // haltedCloseReasonFormat is the close_reason of a step closed under
@@ -66,13 +67,28 @@ func terminalPredecessorFailure(pred beads.Bead) bool {
 
 // FailedPredecessor returns the direct needs predecessor of bead, in bead's
 // own workflow, whose terminal failed outcome halts bead under [workflows]
-// fail_halts. It reports false for a bead outside a workflow.
+// fail_halts. It reports false for a bead outside a workflow, and for a member
+// of the teardown tail (molecule.IsTeardownTailMember), which runs after a
+// failure by contract. The teardown check costs a subtree read for a bead
+// linked to its step by gc.step_id, so it runs only once a failed predecessor
+// is found.
 func FailedPredecessor(store beads.GraphStore, bead beads.Bead) (beads.Bead, bool, error) {
 	rootID := strings.TrimSpace(bead.Metadata[beadmeta.RootBeadIDMetadataKey])
 	if rootID == "" || rootID == bead.ID {
 		return beads.Bead{}, false, nil
 	}
-	return failedBlockingPredecessor(store, bead, rootID, terminalPredecessorFailure)
+	failed, found, err := failedBlockingPredecessor(store, bead, rootID, terminalPredecessorFailure)
+	if err != nil || !found {
+		return beads.Bead{}, false, err
+	}
+	teardown, err := molecule.IsTeardownTailMember(beads.GraphMolecule(store), bead)
+	if err != nil {
+		return beads.Bead{}, false, fmt.Errorf("%s: resolving teardown tail: %w", bead.ID, err)
+	}
+	if teardown {
+		return beads.Bead{}, false, nil
+	}
+	return failed, true, nil
 }
 
 // HaltCloseMetadata is the close metadata of a bead halted because failed, a

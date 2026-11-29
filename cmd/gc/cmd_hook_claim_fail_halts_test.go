@@ -2,11 +2,22 @@ package main
 
 import (
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
 )
+
+// graphStep is step with the gc.step_id every compiled graph.v2 step carries
+// (extra may override it), so the halt gate takes its production path: the
+// teardown check of a step behind a failed predecessor reads the workflow's
+// subtree instead of returning early for a bead with no step id.
+func (f *hookWorkflowStopFixture) graphStep(title, rootID string, extra map[string]string) beads.Bead {
+	meta := map[string]string{"gc.step_id": title}
+	maps.Copy(meta, extra)
+	return f.step(title, rootID, meta)
+}
 
 // needs records that step needs predecessor (a blocks edge).
 func (f *hookWorkflowStopFixture) needs(step, predecessor string) {
@@ -72,14 +83,14 @@ func TestHookClaimHaltsStepBehindFailedPredecessor(t *testing.T) {
 			f := newHookWorkflowStopFixture(t)
 			f.failHalts = true
 			root := f.root("do-work", "")
-			review := f.step("self-review", root.ID, nil)
-			push := f.step("commit-and-push", root.ID, nil)
+			review := f.graphStep("self-review", root.ID, nil)
+			push := f.graphStep("commit-and-push", root.ID, nil)
 			f.needs(push.ID, review.ID)
 			if tier.status != "open" || tier.assignee != "" {
 				f.assign(push.ID, tier.status, tier.assignee)
 			}
 			f.closeAs(review.ID, "fail", map[string]string{"gc.failure_reason": "review_rejected", "gc.failure_class": "hard"})
-			next := f.step("next", root.ID, nil)
+			next := f.graphStep("next", root.ID, nil)
 			f.served = []string{push.ID, next.ID}
 
 			got, stderr := f.run()
@@ -108,8 +119,8 @@ func TestHookClaimHaltsStepWhosePredecessorFailsUnderTheClaim(t *testing.T) {
 			f := newHookWorkflowStopFixture(t)
 			f.failHalts = true
 			root := f.root("do-work", "")
-			review := f.step("self-review", root.ID, nil)
-			push := f.step("commit-and-push", root.ID, nil)
+			review := f.graphStep("self-review", root.ID, nil)
+			push := f.graphStep("commit-and-push", root.ID, nil)
 			f.needs(push.ID, review.ID)
 			if tier.assignee != "" {
 				f.assign(push.ID, tier.status, tier.assignee)
@@ -149,8 +160,8 @@ func TestHookClaimFailHaltsReadErrorFailsOpen(t *testing.T) {
 	f.failHalts = true
 	f.workflowStore = func(s beads.Store) beads.Store { return haltDepReadFailingStore{Store: s} }
 	root := f.root("do-work", "")
-	review := f.step("self-review", root.ID, nil)
-	push := f.step("commit-and-push", root.ID, nil)
+	review := f.graphStep("self-review", root.ID, nil)
+	push := f.graphStep("commit-and-push", root.ID, nil)
 	f.needs(push.ID, review.ID)
 	f.closeAs(review.ID, "fail", nil)
 	f.served = []string{push.ID}
@@ -168,6 +179,62 @@ func TestHookClaimFailHaltsReadErrorFailsOpen(t *testing.T) {
 	}
 }
 
+// subtreeListingCountingStore counts the root-wide member listings the halt
+// gate makes: molecule.ListSubtree lists a workflow's members by metadata.
+type subtreeListingCountingStore struct {
+	beads.Store
+	listings *int
+}
+
+func (s subtreeListingCountingStore) ListByMetadata(filters map[string]string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	*s.listings++
+	return s.Store.ListByMetadata(filters, limit, opts...)
+}
+
+// TestHookClaimFailHaltsReadsSubtreeOnlyBehindFailedPredecessor: the halt gate
+// runs on every graph.v2 claim, so it asks the cheap question first. A step
+// whose predecessor passed costs the gate its dependency reads only; the
+// teardown check's root-wide subtree read runs only for a step with a failed
+// predecessor to halt behind.
+func TestHookClaimFailHaltsReadsSubtreeOnlyBehindFailedPredecessor(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		outcome      string
+		wantServed   bool
+		wantListings bool
+	}{
+		{name: "passed predecessor", outcome: "pass", wantServed: true, wantListings: false},
+		{name: "failed predecessor", outcome: "fail", wantServed: false, wantListings: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHookWorkflowStopFixture(t)
+			f.failHalts = true
+			listings := 0
+			f.workflowStore = func(s beads.Store) beads.Store {
+				return subtreeListingCountingStore{Store: s, listings: &listings}
+			}
+			root := f.root("do-work", "")
+			a := f.graphStep("a", root.ID, nil)
+			b := f.graphStep("b", root.ID, nil)
+			f.needs(b.ID, a.ID)
+			f.closeAs(a.ID, tc.outcome, nil)
+			f.served = []string{b.ID}
+
+			got, stderr := f.run()
+
+			if served := got == b.ID; served != tc.wantServed {
+				t.Fatalf("handed out %q, want served=%t behind a %s predecessor; stderr=%s", got, tc.wantServed, tc.outcome, stderr)
+			}
+			if !tc.wantServed {
+				f.wantHalted(b.ID, a.ID)
+			}
+			if gotListings := listings > 0; gotListings != tc.wantListings {
+				t.Fatalf("subtree member listings = %d behind a %s predecessor, want listings=%t", listings, tc.outcome, tc.wantListings)
+			}
+		})
+	}
+}
+
 // TestHookClaimHaltCascades: a halted step is itself a failed predecessor, so
 // in a chain A -> B -> C with A failed, B halts naming A and, at a later claim,
 // C halts naming B.
@@ -175,9 +242,9 @@ func TestHookClaimHaltCascades(t *testing.T) {
 	f := newHookWorkflowStopFixture(t)
 	f.failHalts = true
 	root := f.root("do-work", "")
-	a := f.step("a", root.ID, nil)
-	b := f.step("b", root.ID, nil)
-	c := f.step("c", root.ID, nil)
+	a := f.graphStep("a", root.ID, nil)
+	b := f.graphStep("b", root.ID, nil)
+	c := f.graphStep("c", root.ID, nil)
 	f.needs(b.ID, a.ID)
 	f.needs(c.ID, b.ID)
 	f.closeAs(a.ID, "fail", nil)
@@ -208,8 +275,8 @@ func TestHookClaimServesStepBehindNonFailedPredecessor(t *testing.T) {
 			f := newHookWorkflowStopFixture(t)
 			f.failHalts = true
 			root := f.root("do-work", "")
-			a := f.step("a", root.ID, nil)
-			b := f.step("b", root.ID, nil)
+			a := f.graphStep("a", root.ID, nil)
+			b := f.graphStep("b", root.ID, nil)
 			f.needs(b.ID, a.ID)
 			f.closeAs(a.ID, outcome, nil)
 			f.served = []string{b.ID}
@@ -243,9 +310,9 @@ func TestHookClaimServesTeardownBehindFailedPredecessor(t *testing.T) {
 			f := newHookWorkflowStopFixture(t)
 			f.failHalts = true
 			root := f.root("do-work", "")
-			work := f.step("work", root.ID, nil)
-			f.step("cleanup", root.ID, map[string]string{"gc.scope_role": "teardown", "gc.step_id": "cleanup", "gc.routed_to": "nobody"})
-			teardown := f.step("cleanup run", root.ID, tc.meta)
+			work := f.graphStep("work", root.ID, nil)
+			f.graphStep("cleanup", root.ID, map[string]string{"gc.scope_role": "teardown", "gc.step_id": "cleanup", "gc.routed_to": "nobody"})
+			teardown := f.graphStep("cleanup run", root.ID, tc.meta)
 			f.needs(teardown.ID, work.ID)
 			f.closeAs(work.ID, "fail", map[string]string{"gc.failure_class": "hard"})
 			f.served = []string{teardown.ID}
@@ -269,8 +336,8 @@ func TestHookClaimHaltsStepAfterAbortedScope(t *testing.T) {
 	f := newHookWorkflowStopFixture(t)
 	f.failHalts = true
 	root := f.root("do-work", "")
-	body := f.step("body", root.ID, map[string]string{"gc.kind": "scope", "gc.scope_role": "body", "gc.step_ref": "demo.body"})
-	after := f.step("after", root.ID, nil)
+	body := f.graphStep("body", root.ID, map[string]string{"gc.kind": "scope", "gc.scope_role": "body", "gc.step_ref": "demo.body"})
+	after := f.graphStep("after", root.ID, nil)
 	f.needs(after.ID, body.ID)
 	f.closeAs(body.ID, "fail", map[string]string{"gc.failure_class": "hard", "gc.failure_reason": "predecessor_failed"})
 	f.served = []string{after.ID}
@@ -294,11 +361,11 @@ func TestHookClaimServesStepBehindFailedPredecessorWhenFailHaltsOff(t *testing.T
 				root := f.root("do-work", "")
 				var needed beads.Bead
 				if kind == "step" {
-					needed = f.step("self-review", root.ID, nil)
+					needed = f.graphStep("self-review", root.ID, nil)
 				} else {
-					needed = f.step("body", root.ID, map[string]string{"gc.kind": "scope", "gc.scope_role": "body", "gc.step_ref": "demo.body"})
+					needed = f.graphStep("body", root.ID, map[string]string{"gc.kind": "scope", "gc.scope_role": "body", "gc.step_ref": "demo.body"})
 				}
-				push := f.step("commit-and-push", root.ID, nil)
+				push := f.graphStep("commit-and-push", root.ID, nil)
 				f.needs(push.ID, needed.ID)
 				if tier.status != "open" || tier.assignee != "" {
 					f.assign(push.ID, tier.status, tier.assignee)
