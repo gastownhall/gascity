@@ -75,6 +75,7 @@ func newEnsureProjectIDCmd(stdout, stderr io.Writer) *cobra.Command {
 		user         string
 		database     string
 		cityPath     string
+		bootstrapped bool
 	)
 	cmd := &cobra.Command{
 		Use:    "ensure-project-id",
@@ -97,7 +98,7 @@ func newEnsureProjectIDCmd(stdout, stderr io.Writer) *cobra.Command {
 					return errExit
 				}
 			}
-			report, err := ensureManagedDoltProjectIDAtTarget(metadataPath, target, cityPath, rec)
+			report, err := ensureManagedDoltProjectIDAtTarget(metadataPath, target, cityPath, rec, bootstrapped)
 			if err != nil {
 				fmt.Fprintf(stderr, "gc dolt-state ensure-project-id: %v\n", err) //nolint:errcheck
 				return errExit
@@ -117,6 +118,7 @@ func newEnsureProjectIDCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringVar(&user, "user", "", "Dolt user")
 	cmd.Flags().StringVar(&database, "database", "", "Dolt database")
 	cmd.Flags().StringVar(&cityPath, "city", "", "city root (required for event emission)")
+	cmd.Flags().BoolVar(&bootstrapped, "bootstrapped", false, "the caller just ran bd init over a verified-empty store: its _project_id is bd's own mint, so the canonical identity replaces it")
 	_ = cmd.MarkFlagRequired("city")
 	_ = cmd.MarkFlagRequired("metadata")
 	_ = cmd.MarkFlagRequired("database")
@@ -137,10 +139,10 @@ func openProjectIdentityEventRecorder(cityPath string, stderr io.Writer) (events
 func ensureManagedDoltProjectIDWithRecorder(metadataPath, host, port, user, database string, cityPath string, rec events.Recorder) (managedDoltProjectIDReport, error) {
 	return ensureManagedDoltProjectIDAtTarget(metadataPath, contract.DoltConnectionTarget{
 		Host: host, Port: port, User: user, Database: database,
-	}, cityPath, rec)
+	}, cityPath, rec, false)
 }
 
-func ensureManagedDoltProjectIDAtTarget(metadataPath string, target contract.DoltConnectionTarget, cityPath string, rec events.Recorder) (managedDoltProjectIDReport, error) {
+func ensureManagedDoltProjectIDAtTarget(metadataPath string, target contract.DoltConnectionTarget, cityPath string, rec events.Recorder, bootstrapped bool) (managedDoltProjectIDReport, error) {
 	metadataPath = strings.TrimSpace(metadataPath)
 	if metadataPath == "" {
 		return managedDoltProjectIDReport{}, fmt.Errorf("missing metadata path")
@@ -191,6 +193,14 @@ func ensureManagedDoltProjectIDAtTarget(metadataPath string, target contract.Dol
 	databaseProjectID, ok, err := readDatabaseProjectID(ctx, db)
 	if err != nil {
 		return managedDoltProjectIDReport{}, err
+	}
+
+	if bootstrapped && identityOK && ok && databaseProjectID != identityProjectID {
+		if err := restampBootstrappedDatabaseProjectID(ctx, db, identityProjectID); err != nil {
+			return managedDoltProjectIDReport{}, err
+		}
+		emitProjectIdentityStampedEvent(rec, cityPath, scopeRoot, "bootstrap_restamp", "L3", databaseProjectID, identityProjectID)
+		databaseProjectID = identityProjectID
 	}
 
 	decision := decideReconcile(identityProjectID, identityOK, metadataProjectID, metadataOK, databaseProjectID, ok)
@@ -671,6 +681,18 @@ func seedDatabaseProjectID(ctx context.Context, db *sql.DB, projectID string) (b
 		return false, fmt.Errorf("seed database _project_id: %w", err)
 	}
 	return true, nil
+}
+
+// restampBootstrappedDatabaseProjectID replaces the _project_id bd minted while
+// initializing a store the caller had just verified empty. That stamp carries
+// no operator intent, unlike one found on a store that already held a bd
+// schema, which decideReconcile still refuses when it differs from the
+// canonical identity.
+func restampBootstrappedDatabaseProjectID(ctx context.Context, db *sql.DB, projectID string) error {
+	if _, err := db.ExecContext(ctx, "UPDATE metadata SET value = ? WHERE `key` = '_project_id'", projectID); err != nil {
+		return fmt.Errorf("restamp bootstrapped database _project_id: %w", err)
+	}
+	return nil
 }
 
 func ensureDatabaseMetadataTable(ctx context.Context, db *sql.DB) error {
