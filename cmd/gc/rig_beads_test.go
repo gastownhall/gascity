@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -294,27 +295,9 @@ func TestWriteAllRoutes_PrefixesMatchBeadIDPrefix(t *testing.T) {
 	}
 }
 
-// bdMatchPrefixRoute mirrors bd's prefix-route selection (beads
-// cmd/bd/routed.go:184,251): the id's prefix is everything up to and
-// including its first "-", and a route is taken only when its prefix equals
-// that string exactly. The first matching line wins.
-func bdMatchPrefixRoute(entries []routeEntry, id string) (string, bool) {
-	idx := strings.Index(id, "-")
-	if idx < 0 {
-		return "", false
-	}
-	idPrefix := id[:idx+1]
-	for _, entry := range entries {
-		if entry.Prefix == idPrefix {
-			return entry.Path, true
-		}
-	}
-	return "", false
-}
-
 // TestWriteAllRoutes_SelectableByBdPrefixRoute pins that bd can follow the
 // routes gc writes: a bead id of a rig selects that rig from the city's file
-// and the self route from the rig's own file.
+// and the self route from the rig's own file (bdRouteFor, bd's selection).
 func TestWriteAllRoutes_SelectableByBdPrefixRoute(t *testing.T) {
 	dir := t.TempDir()
 	cityDir := filepath.Join(dir, "city")
@@ -345,11 +328,129 @@ func TestWriteAllRoutes_SelectableByBdPrefixRoute(t *testing.T) {
 		{"city file selects itself", cityRoutes, "mc-1", ".", true},
 		{"rig file selects the city", fxRoutes, "mc-1", "../../city", true},
 		{"unknown prefix selects nothing", cityRoutes, "zz-1", "", false},
+		// bd's extractBeadPrefix takes nothing from an id whose first "-" is
+		// its first character, or that has none.
+		{"leading hyphen selects nothing", cityRoutes, "-mc-1", "", false},
+		{"no hyphen selects nothing", cityRoutes, "mc1", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := bdMatchPrefixRoute(tc.entries, tc.id)
-			if ok != tc.wantOK || got != tc.wantPath {
-				t.Fatalf("bd route for %q = (%q, %v), want (%q, %v); entries %+v", tc.id, got, ok, tc.wantPath, tc.wantOK, tc.entries)
+			got, ok := bdRouteFor(tc.entries, tc.id)
+			if ok != tc.wantOK || got.Path != tc.wantPath {
+				t.Fatalf("bd route for %q = (%q, %v), want (%q, %v); entries %+v", tc.id, got.Path, ok, tc.wantPath, tc.wantOK, tc.entries)
+			}
+		})
+	}
+}
+
+// TestBdRouteFor pins bd's selection rule (beads cmd/bd/routed.go) on
+// hand-written lines, ones gc never writes included: an id's prefix is the
+// part up to and including its first "-", an id whose first character is "-"
+// has none (extractBeadPrefix's idx <= 0), and the first equal line wins.
+func TestBdRouteFor(t *testing.T) {
+	routes := []routeEntry{
+		{Prefix: "-", Path: "../dash"},
+		{Prefix: "mc-", Path: "../city"},
+		{Prefix: "mc-", Path: "../shadow"},
+		{Prefix: "agent-", Path: "../agent"},
+	}
+	for _, tc := range []struct {
+		id       string
+		wantPath string
+		wantOK   bool
+	}{
+		{"mc-1", "../city", true},
+		{"mc-1.2", "../city", true},
+		{"agent-diagnostics-hnn", "../agent", true},
+		{"-mc-1", "", false},
+		{"mc1", "", false},
+		{"", "", false},
+		{"zz-1", "", false},
+	} {
+		if got, ok := bdRouteFor(routes, tc.id); ok != tc.wantOK || got.Path != tc.wantPath {
+			t.Errorf("bdRouteFor(%q) = (%+v, %v), want (%q, %v)", tc.id, got, ok, tc.wantPath, tc.wantOK)
+		}
+	}
+}
+
+// TestWriteAllRoutes_HyphenatedPrefixIsNeverSelected records the limit of
+// bd's route selection: bd reads an id's prefix only up to its first "-", so
+// the route gc writes for a prefix that contains "-" is never selected. An id
+// of such a rig selects no route, or the route of the scope whose prefix is
+// the part before its first "-" when the city has one.
+func TestWriteAllRoutes_HyphenatedPrefixIsNeverSelected(t *testing.T) {
+	dir := t.TempDir()
+	cityDir := filepath.Join(dir, "city")
+	diagDir := filepath.Join(dir, "rigs", "agent-diagnostics")
+	agentDir := filepath.Join(dir, "rigs", "agent")
+	for _, d := range []string{cityDir, diagDir, agentDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	city := rigRoute{Prefix: "mc", AbsDir: cityDir}
+	diag := rigRoute{Prefix: "agent-diagnostics", AbsDir: diagDir}
+	agent := rigRoute{Prefix: "agent", AbsDir: agentDir}
+
+	if err := writeAllRoutes([]rigRoute{city, diag}); err != nil {
+		t.Fatalf("writeAllRoutes() error = %v", err)
+	}
+	cityRoutes := readRoutesFile(t, cityDir)
+	if got := cityRoutes[1].Prefix; got != "agent-diagnostics-" {
+		t.Fatalf("route prefix for the hyphenated rig = %q, want %q", got, "agent-diagnostics-")
+	}
+	if got, ok := bdRouteFor(cityRoutes, "agent-diagnostics-hnn"); ok {
+		t.Fatalf("bd route for agent-diagnostics-hnn = %+v; bd reads its prefix as %q, which no route names", got, "agent-")
+	}
+
+	if err := writeAllRoutes([]rigRoute{city, diag, agent}); err != nil {
+		t.Fatalf("writeAllRoutes() error = %v", err)
+	}
+	if got, ok := bdRouteFor(readRoutesFile(t, cityDir), "agent-diagnostics-hnn"); !ok || got.Path != "../rigs/agent" {
+		t.Fatalf("bd route for agent-diagnostics-hnn = (%+v, %v), want the agent rig's (../rigs/agent)", got, ok)
+	}
+}
+
+// TestRoutesOutOf pins when bd, run in a scope, can serve an id from another
+// scope's store through the routes gc writes for that scope: only when the
+// line bd selects for the id names another scope. The scope's own "." line,
+// which bd skips, and no line at all keep the id in the scope's store.
+func TestRoutesOutOf(t *testing.T) {
+	dir := t.TempDir()
+	cityDir := filepath.Join(dir, "city")
+	fxDir := filepath.Join(dir, "rigs", "fx")
+	diagDir := filepath.Join(dir, "rigs", "agent-diagnostics")
+	agentDir := filepath.Join(dir, "rigs", "agent")
+	for _, d := range []string{cityDir, fxDir, diagDir, agentDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scopes := []rigRoute{
+		{Prefix: "mc", AbsDir: cityDir},
+		{Prefix: "fx", AbsDir: fxDir},
+		{Prefix: "agent-diagnostics", AbsDir: diagDir},
+	}
+	withAgent := append(slices.Clone(scopes), rigRoute{Prefix: "agent", AbsDir: agentDir})
+	for _, tc := range []struct {
+		name string
+		all  []rigRoute
+		dir  string
+		id   string
+		want bool
+	}{
+		{"a rig's own id stays", scopes, fxDir, "fx-1", false},
+		{"the city's id leaves a rig", scopes, fxDir, "mc-1", true},
+		{"a rig's id leaves the city", scopes, cityDir, "fx-1", true},
+		{"the city's own id stays", scopes, cityDir, " mc-1 ", false},
+		{"an id no route names stays", scopes, fxDir, "zz-1", false},
+		{"an id with no prefix stays", scopes, fxDir, "mc1", false},
+		{"a dir that is no scope's root has no routes", scopes, filepath.Join(fxDir, "sub"), "mc-1", false},
+		{"a hyphenated rig's own id selects no route", scopes, diagDir, "agent-diagnostics-1", false},
+		{"a hyphenated rig's own id leaves for the scope of its first segment", withAgent, diagDir, "agent-diagnostics-1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := routesOutOf(tc.all, tc.dir, tc.id); got != tc.want {
+				t.Fatalf("routesOutOf(%s, %q) = %v, want %v", tc.dir, tc.id, got, tc.want)
 			}
 		})
 	}

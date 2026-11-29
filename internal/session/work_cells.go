@@ -44,14 +44,17 @@ const (
 // holds the bead), spelled as the census spells it, which is how every reader
 // keys the claim. A compare-and-swap's or a readback's store is the residence
 // only while bd resolves the bead in the store it ran against, not in one a
-// prefix route names (cmd/gc hookStartedKeyFor). An unmarked entry's Store is
-// the work LEG the hook ran in, which it could not prove the bead resides in:
-// every entry an older hook wrote, and this hook's for an adoption on a city
-// that relocates classes whose residence it could not prove. Leg and
+// prefix route names, so the hook never marks the entry of an id that its
+// leg's routes.jsonl routes to another scope (cmd/gc hookStartedKeyFor). An
+// unmarked entry's Store is the work LEG the hook ran in, which it could not
+// prove the bead resides in: every entry an older hook wrote, this hook's for
+// an adoption on a city that relocates classes whose residence it could not
+// prove, and this hook's for an id its leg routes to another scope. Leg and
 // residence agree except for a bead resident in a relocated class binding
 // reached through a rig seat's leg (a graph step: the leg says rig:<rig>, its
-// residence city), so an unmarked entry also names its bead under any store,
-// at its own generation only (NamesAt).
+// residence city) and a bead bd served through such a route (another scope's
+// id in a federated leg's work query), so an unmarked entry also names its
+// bead under any store, at its own generation only (NamesAt).
 type WorkStartedEntry struct {
 	Store    string    `json:"store"`
 	Bead     string    `json:"bead"`
