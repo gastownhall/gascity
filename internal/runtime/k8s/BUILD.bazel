@@ -37,6 +37,7 @@ go_test(
     srcs = [
         "beads_script_test.go",
         "controller_script_test.go",
+        "credential_sync_mcp_test.go",
         "credential_sync_test.go",
         "exec_provider_test.go",
         "name_test.go",
