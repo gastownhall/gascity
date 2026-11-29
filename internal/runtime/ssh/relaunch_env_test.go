@@ -31,6 +31,7 @@ type envBox struct {
 	respawnEnv map[string]string
 
 	showFails bool // show-environment exits 1
+	nonUTF8   bool // the box's locale is not UTF-8 (see showEnvironment)
 }
 
 func newEnvBox(global map[string]string) *envBox {
@@ -59,7 +60,12 @@ func (b *envBox) respond(argv []string) ([]byte, int, error) {
 		b.staged = stagedTmuxBody(string(b.f.stdins[len(b.f.stdins)-1]))
 		return []byte(stagedDir + "\n"), 0, nil
 	case len(argv) > 0 && argv[0] == "tmux":
-		out, code := b.tmux(argv[1:], false)
+		args := argv[1:]
+		utf8 := len(args) > 0 && args[0] == "-u"
+		if utf8 {
+			args = args[1:]
+		}
+		out, code := b.tmux(args, false, utf8)
 		return []byte(out), code, nil
 	}
 	return nil, 0, nil
@@ -82,8 +88,8 @@ func stagedTmuxBody(script string) string {
 // argv, an argument ending in an unescaped ";" also ends its command and a
 // trailing "\;" is a literal ";"; in a command file (fromFile) every argument
 // is quoted and taken literally. The sequence stops at the first failing
-// command.
-func (b *envBox) tmux(args []string, fromFile bool) (string, int) {
+// command. utf8 is the client's -u flag.
+func (b *envBox) tmux(args []string, fromFile, utf8 bool) (string, int) {
 	var cmds [][]string
 	var cur []string
 	for _, a := range args {
@@ -103,7 +109,7 @@ func (b *envBox) tmux(args []string, fromFile bool) (string, int) {
 	cmds = append(cmds, cur)
 	var out strings.Builder
 	for _, c := range cmds {
-		o, code := b.one(c)
+		o, code := b.one(c, utf8)
 		out.WriteString(o)
 		if code != 0 {
 			return out.String(), code
@@ -112,7 +118,7 @@ func (b *envBox) tmux(args []string, fromFile bool) (string, int) {
 	return out.String(), 0
 }
 
-func (b *envBox) one(c []string) (string, int) {
+func (b *envBox) one(c []string, utf8 bool) (string, int) {
 	if len(c) == 0 {
 		return "", 0
 	}
@@ -135,7 +141,7 @@ func (b *envBox) one(c []string) (string, int) {
 		if b.showFails {
 			return "", 1
 		}
-		return showEnvironment(b.session, b.removed, slices.Contains(c, "-s")), 0
+		return showEnvironment(b.session, b.removed, slices.Contains(c, "-s"), b.nonUTF8 && !utf8), 0
 	case "display-message":
 		return strings.ReplaceAll(c[len(c)-1], "#{"+runtime.TmuxLaunchEnvKeysOption+"}", b.record) + "\n", 0
 	case "set-option":
@@ -169,7 +175,7 @@ func (b *envBox) one(c []string) (string, int) {
 		}
 		return "", 0
 	case "source-file":
-		return b.tmux(shellquote.Split(b.staged), true)
+		return b.tmux(shellquote.Split(b.staged), true, utf8)
 	case "respawn-pane":
 		b.respawned = true
 		b.respawnEnv = maps.Clone(b.global)
@@ -197,15 +203,21 @@ func (b *envBox) envWriteCalls() [][]string {
 // showEnvironment prints a session environment as tmux's show-environment
 // does: raw KEY=value and -KEY lines, or with -s (shell) the double-quoted
 // form, which escapes $, `, \ and " and keeps a newline literal inside the
-// quotes. tmux sorts the entries by name.
-func showEnvironment(env map[string]string, removed map[string]bool, shell bool) string {
+// quotes. tmux sorts the entries by name. A client in a locale that is not
+// UTF-8 and run without -u (sanitize) prints each control or non-ASCII
+// character of a value as "_", a newline included.
+func showEnvironment(env map[string]string, removed map[string]bool, shell, sanitize bool) string {
 	var out strings.Builder
 	for _, k := range slices.Sorted(maps.Keys(env)) {
+		v := env[k]
+		if sanitize {
+			v = sanitizeNonUTF8(v)
+		}
 		if !shell {
-			out.WriteString(k + "=" + env[k] + "\n")
+			out.WriteString(k + "=" + v + "\n")
 			continue
 		}
-		v := strings.NewReplacer(`\`, `\\`, `$`, `\$`, "`", "\\`", `"`, `\"`).Replace(env[k])
+		v = strings.NewReplacer(`\`, `\\`, `$`, `\$`, "`", "\\`", `"`, `\"`).Replace(v)
 		out.WriteString(k + `="` + v + `"; export ` + k + ";\n")
 	}
 	for _, k := range slices.Sorted(maps.Keys(removed)) {
@@ -216,6 +228,17 @@ func showEnvironment(env map[string]string, removed map[string]bool, shell bool)
 		}
 	}
 	return out.String()
+}
+
+// sanitizeNonUTF8 replaces each control or non-ASCII character of s with "_",
+// as tmux prints a value to a client that is not in UTF-8 mode.
+func sanitizeNonUTF8(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r >= 0x7f {
+			return '_'
+		}
+		return r
+	}, s)
 }
 
 func relaunchCfg(env map[string]string) runtime.Config {
@@ -391,6 +414,30 @@ func TestProvider_RelaunchUnchangedMultiLineEnvWritesNothing(t *testing.T) {
 		if box.respawnEnv[k] != v {
 			t.Errorf("respawned agent %s = %q, want %q", k, box.respawnEnv[k], v)
 		}
+	}
+}
+
+// On a box whose locale is not UTF-8 (an ssh login with no LANG), a
+// multi-line or non-ASCII value still reads back as itself: the relaunch reads
+// the session environment with -u, so an unchanged relaunch writes nothing.
+func TestProvider_RelaunchUnchangedMultiLineEnvOnNonUTF8BoxWritesNothing(t *testing.T) {
+	box := newEnvBox(nil)
+	box.nonUTF8 = true
+	p := providerWith(box.f)
+	ctx := context.Background()
+	env := map[string]string{"GC_AGENT": "a", "GC_NOTE": "line1\nGC_RIG=spurious\n-GC_AGENT\tend é"}
+	if err := p.Start(ctx, "s", runtime.Config{Command: "agent", Env: env}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := p.Relaunch(ctx, "s", relaunchCfg(env)); err != nil {
+		t.Fatalf("first Relaunch: %v", err)
+	}
+	before := len(box.envWriteCalls())
+	if err := p.Relaunch(ctx, "s", relaunchCfg(env)); err != nil {
+		t.Fatalf("Relaunch: %v", err)
+	}
+	if writes := box.envWriteCalls()[before:]; len(writes) != 0 {
+		t.Errorf("unchanged relaunch wrote %q, want no env or record writes", writes)
 	}
 }
 

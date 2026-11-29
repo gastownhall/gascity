@@ -32,6 +32,7 @@ type podBox struct {
 	respawned  bool
 	respawnEnv map[string]string
 	showFails  bool
+	nonUTF8    bool // the pod's locale is not UTF-8 (see showEnvironment)
 }
 
 // newPodBox adds a running pod for session "s" whose agent container was
@@ -74,7 +75,7 @@ func (b *podBox) exec(_ string, cmd []string) (string, error) {
 		if len(args) == 0 || args[0] != "tmux" {
 			return "", errors.New("unexpected script")
 		}
-		return b.tmux(args[1:])
+		return b.tmux(args[1:], false)
 	case len(cmd) >= 3 && cmd[0] == "sh" && cmd[1] == "-c" && strings.Contains(cmd[2], "respawn-pane"):
 		b.respawned = true
 		b.respawnEnv = maps.Clone(b.podEnv)
@@ -84,12 +85,18 @@ func (b *podBox) exec(_ string, cmd []string) (string, error) {
 		}
 		return "", nil
 	case len(cmd) > 0 && cmd[0] == "tmux":
-		return b.tmux(cmd[1:])
+		args := cmd[1:]
+		utf8 := len(args) > 0 && args[0] == "-u"
+		if utf8 {
+			args = args[1:]
+		}
+		return b.tmux(args, utf8)
 	}
 	return "", nil
 }
 
-func (b *podBox) tmux(args []string) (string, error) {
+// tmux runs a tmux command sequence; utf8 is the client's -u flag.
+func (b *podBox) tmux(args []string, utf8 bool) (string, error) {
 	var cmds [][]string
 	var cur []string
 	for _, a := range args {
@@ -110,7 +117,7 @@ func (b *podBox) tmux(args []string) (string, error) {
 			if b.showFails {
 				return "", errors.New("command terminated with exit code 1")
 			}
-			out.WriteString(showEnvironment(b.session, b.removed, slices.Contains(c, "-s")))
+			out.WriteString(showEnvironment(b.session, b.removed, slices.Contains(c, "-s"), b.nonUTF8 && !utf8))
 		case "display-message":
 			out.WriteString(strings.ReplaceAll(c[len(c)-1], "#{"+runtime.TmuxLaunchEnvKeysOption+"}", b.record) + "\n")
 		case "set-option":
@@ -149,15 +156,21 @@ func (b *podBox) tmux(args []string) (string, error) {
 // showEnvironment prints a session environment as tmux's show-environment
 // does: raw KEY=value and -KEY lines, or with -s (shell) the double-quoted
 // form, which escapes $, `, \ and " and keeps a newline literal inside the
-// quotes. tmux sorts the entries by name.
-func showEnvironment(env map[string]string, removed map[string]bool, shell bool) string {
+// quotes. tmux sorts the entries by name. A client in a locale that is not
+// UTF-8 and run without -u (sanitize) prints each control or non-ASCII
+// character of a value as "_", a newline included.
+func showEnvironment(env map[string]string, removed map[string]bool, shell, sanitize bool) string {
 	var out strings.Builder
 	for _, k := range slices.Sorted(maps.Keys(env)) {
+		v := env[k]
+		if sanitize {
+			v = sanitizeNonUTF8(v)
+		}
 		if !shell {
-			out.WriteString(k + "=" + env[k] + "\n")
+			out.WriteString(k + "=" + v + "\n")
 			continue
 		}
-		v := strings.NewReplacer(`\`, `\\`, `$`, `\$`, "`", "\\`", `"`, `\"`).Replace(env[k])
+		v = strings.NewReplacer(`\`, `\\`, `$`, `\$`, "`", "\\`", `"`, `\"`).Replace(v)
 		out.WriteString(k + `="` + v + `"; export ` + k + ";\n")
 	}
 	for _, k := range slices.Sorted(maps.Keys(removed)) {
@@ -168,6 +181,17 @@ func showEnvironment(env map[string]string, removed map[string]bool, shell bool)
 		}
 	}
 	return out.String()
+}
+
+// sanitizeNonUTF8 replaces each control or non-ASCII character of s with "_",
+// as tmux prints a value to a client that is not in UTF-8 mode.
+func sanitizeNonUTF8(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r >= 0x7f {
+			return '_'
+		}
+		return r
+	}, s)
 }
 
 func (b *podBox) envScripts() []string {
@@ -323,6 +347,29 @@ func TestProvider_RelaunchUnchangedMultiLineEnvWritesNothing(t *testing.T) {
 		if box.respawnEnv[k] != box.podEnv[k] {
 			t.Errorf("respawned agent %s = %q, want the pod's %q", k, box.respawnEnv[k], box.podEnv[k])
 		}
+	}
+}
+
+// In a pod whose locale is not UTF-8 (no LANG in the image), a multi-line or
+// non-ASCII value still reads back as itself: the relaunch reads the session
+// environment with -u, so an unchanged relaunch writes nothing.
+func TestProvider_RelaunchUnchangedMultiLineEnvInNonUTF8PodWritesNothing(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	env := map[string]string{"GC_CITY": "/city", "GC_AGENT": "a", "GC_NOTE": "v1"}
+	box := newPodBox(t, p, fake, env)
+	box.nonUTF8 = true
+	next := maps.Clone(env)
+	next["GC_NOTE"] = "line1\nGC_CITY=spurious\n-GC_AGENT\tend é"
+	if err := p.Relaunch(context.Background(), "s", runtime.Config{Command: "agent", Env: next}); err != nil {
+		t.Fatalf("first Relaunch: %v", err)
+	}
+	before := len(box.envScripts())
+	if err := p.Relaunch(context.Background(), "s", runtime.Config{Command: "agent", Env: next}); err != nil {
+		t.Fatalf("second Relaunch: %v", err)
+	}
+	if got := box.envScripts()[before:]; len(got) != 0 {
+		t.Errorf("unchanged relaunch wrote %q, want nothing", got)
 	}
 }
 

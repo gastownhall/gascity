@@ -61,8 +61,18 @@ func TestParseTmuxLaunchEnvStateUnterminatedValue(t *testing.T) {
 
 func TestTmuxLaunchEnvStateArgsReadsQuotedValues(t *testing.T) {
 	args := TmuxLaunchEnvStateArgs("s", "p")
-	if want := []string{"show-environment", "-s", "-t", "s", ";"}; !slices.Equal(args[:len(want)], want) {
+	if want := []string{"-u", "show-environment", "-s", "-t", "s", ";"}; !slices.Equal(args[:len(want)], want) {
 		t.Errorf("state read = %q, want it to start %q", args, want)
+	}
+}
+
+// The state read runs its tmux client with -u. Without it a client in a
+// locale that is not UTF-8 (an ssh login or a pod with no LANG) prints each
+// control or non-ASCII character in a value as "_", newlines included, so a
+// multi-line or non-ASCII value would never read back as itself.
+func TestTmuxLaunchEnvStateArgsForcesUTF8(t *testing.T) {
+	if args := TmuxLaunchEnvStateArgs("s", "p"); len(args) == 0 || args[0] != "-u" {
+		t.Errorf("state read = %q, want it to start with the client flag -u", args)
 	}
 }
 
