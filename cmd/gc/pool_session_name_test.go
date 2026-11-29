@@ -2599,7 +2599,9 @@ func TestReleaseOrphanedPoolAssignments_FallbackFencesAClaimAfterTheReRead(t *te
 		extra map[string]string
 	}{
 		{name: "conditional release unsupported"},
-		{name: "continuation group", extra: map[string]string{"gc.root_bead_id": "root-1", "gc.continuation_group": "grp-1"}},
+		// A router-generated shared-drain group: the group shape an automatic
+		// release still gives back (a formula's declared pin stays on its seat).
+		{name: "continuation group", extra: map[string]string{"gc.root_bead_id": "root-1", "gc.continuation_group": beadmeta.SharedDrainContinuationGroupPrefix + "grp-1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, work := newConditionalReleaseProbeStoreWithMetadata(t, tc.extra)
