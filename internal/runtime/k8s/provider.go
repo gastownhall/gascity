@@ -286,12 +286,13 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		}
 	}
 
-	if !p.prebaked {
-		// Signal entrypoint to proceed.
-		if _, err := p.ops.execInPod(ctx, podName, "agent",
-			[]string{"touch", "/workspace/.gc-workspace-ready"}, nil); err != nil {
-			fmt.Fprintf(p.stderr, "gc: warning: touch .gc-workspace-ready in %s: %v\n", podName, err) //nolint:errcheck
-		}
+	// Deliver the private environment over stdin, then signal the entrypoint to
+	// proceed. Fails closed like the record above: a pod that cannot carry its
+	// credentials and its incarnation token is not handed work, and the launcher
+	// is never released without them.
+	if err := p.openLaunchGate(ctx, podName, cfg); err != nil {
+		cleanup("private environment delivery")
+		return fmt.Errorf("delivering the private environment to pod %q: %w; the pod was removed rather than run without it", podName, err)
 	}
 
 	// Ensure .beads/ inside the pod. This remains warning-only so older staged
@@ -366,8 +367,7 @@ func (p *Provider) runPodPostLaunchSetup(ctx context.Context, podName string, cf
 		if cmd == "" {
 			continue
 		}
-		_, _ = p.ops.execInPod(ctx, podName, "agent",
-			[]string{"sh", "-c", cmd}, nil)
+		_ = execWithPrivateEnv(ctx, p.ops, podName, cfg.Env, []string{"sh", "-c", cmd}, nil)
 	}
 
 	// Run session_setup_script.
@@ -376,8 +376,7 @@ func (p *Provider) runPodPostLaunchSetup(ctx context.Context, podName string, cf
 		if err != nil {
 			fmt.Fprintf(p.stderr, "gc: warning: reading session_setup_script %q for %s: %v\n", cfg.SessionSetupScript, podName, err) //nolint:errcheck
 		} else {
-			_, _ = p.ops.execInPod(ctx, podName, "agent",
-				[]string{"sh"}, strings.NewReader(string(script)))
+			_ = execWithPrivateEnv(ctx, p.ops, podName, cfg.Env, []string{"sh"}, strings.NewReader(string(script)))
 		}
 	}
 }
@@ -1122,8 +1121,9 @@ func initBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime
 		base64.StdEncoding.EncodeToString([]byte(doltHost)),
 		base64.StdEncoding.EncodeToString([]byte(doltPort)),
 	)
-	_, err = ops.execInPod(ctx, podName, "agent", []string{"sh", "-c", patchCmd}, nil)
-	return err
+	// bd init reads the Dolt credentials from its environment: they arrive over
+	// this exec's stdin, since an exec inherits only the Pod spec.
+	return execWithPrivateEnv(ctx, ops, podName, cfg.Env, []string{"sh", "-c", patchCmd}, nil)
 }
 
 // verifyBeadsInPod confirms that canonical tracked .beads files are already

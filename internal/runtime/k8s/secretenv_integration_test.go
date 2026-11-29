@@ -380,7 +380,20 @@ func (f *privateShell4b) runCapture(t *testing.T, argv []string, stdin string, e
 	for i, arg := range argv {
 		args[i] = f.mapText(arg, 0)
 	}
-	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	// exec resolves a bare name against the test process's PATH, not cmd.Env:
+	// find it on the fixture's PATH so a bare `tmux` (GetMeta, Relaunch) runs
+	// the fixture's double and never a host tmux.
+	name := args[0]
+	if !strings.Contains(name, "/") {
+		for _, dir := range filepath.SplitList(env["PATH"]) {
+			candidate := filepath.Join(dir, name)
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+				name = candidate
+				break
+			}
+		}
+	}
+	cmd := exec.CommandContext(ctx, name, args[1:]...)
 	cmd.Dir = filepath.Join(f.root, "pod/workspace")
 	for key, value := range env {
 		// Harness paths already name t.TempDir; Pod paths need projection.

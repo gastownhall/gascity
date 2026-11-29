@@ -9,6 +9,7 @@ go_library(
         "pod.go",
         "provider.go",
         "seams.go",
+        "secretenv.go",
         "staging.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/runtime/k8s",
