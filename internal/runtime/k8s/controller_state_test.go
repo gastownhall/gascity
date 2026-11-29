@@ -186,6 +186,23 @@ func (f *controllerStateS1) run(t *testing.T) controllerScriptDeployResult {
 	return runControllerScriptDeploy(t, f.opts)
 }
 
+// runControllerScriptDeployWithState runs a pre-existing deploy test's options
+// against the recording claim/stage collaborators, which deploy now needs for
+// the city claim lookup and definition stream. The test's own options win.
+func runControllerScriptDeployWithState(t *testing.T, opts controllerScriptDeployOptions) controllerScriptDeployResult {
+	t.Helper()
+	f := newControllerStateS1(t)
+	env := map[string]string{}
+	for key, value := range f.opts.Env {
+		env[key] = value
+	}
+	for key, value := range opts.Env {
+		env[key] = value
+	}
+	opts.Env, opts.RootDir, opts.Files, opts.KubectlPrelude = env, f.opts.RootDir, f.opts.Files, f.opts.KubectlPrelude
+	return runControllerScriptDeploy(t, opts)
+}
+
 func TestControllerScriptStagesOutsideCityAndExcludesRuntimeState(t *testing.T) {
 	f := newControllerStateS1(t)
 	r := f.run(t)

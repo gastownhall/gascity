@@ -60,16 +60,8 @@ USER gcagent
 RUN test -x /usr/bin/tini
 ENTRYPOINT ["/usr/bin/tini", "--"]
 
-# Wait for city directory to be copied in (via gc-controller-k8s deploy),
-# then init from it and wait for the deploy script to finish setup (bd init
-# for scale_check) before starting the controller.  Skip init if already
-# initialized (persistent PVC survives pod restarts).
-CMD ["sh", "-c", \
-  "while [ ! -f /city/city.toml ]; do sleep 1; done && \
-   if [ ! -d /city/.gc ]; then \
-     cp -r /city /tmp/city-src && \
-     gc init --from /tmp/city-src /city; \
-   fi && \
-   touch /city/.gc-init-done && \
-   while [ ! -f /city/.gc-start ]; do sleep 0.5; done && \
-   exec gc start --foreground /city"]
+# /city is a PVC. The entrypoint inits once from the definition that
+# gc-controller-k8s deploy stages outside /city, and restarts on retained
+# state without re-init. See the script for the two paths.
+COPY --chmod=0755 contrib/k8s/controller-entrypoint.sh /usr/local/bin/controller-entrypoint.sh
+CMD ["/usr/local/bin/controller-entrypoint.sh"]

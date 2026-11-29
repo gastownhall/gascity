@@ -6,14 +6,24 @@
 # session provider (GC_SESSION=k8s) using client-go.
 #
 # Operations:
-#   deploy <city-path>  — Create controller pod, copy city dir, verify start
+#   deploy <city-path>  — Create controller pod, stage city definition, verify start
 #   stop                — Delete controller pod (graceful shutdown)
 #   status              — Show pod phase and age
 #   logs [--follow]     — Tail controller output
 #
+# /city is a PersistentVolumeClaim, created once and never resized or deleted
+# here. The first deploy streams the definition (without host .gc, .beads or
+# *_test.go) to a stage outside /city and the controller inits from it once.
+# A later deploy that finds /city/.gc skips staging: definition changes are not
+# applied; delete the PVC to re-initialize. If a pod dies mid-init, the partial
+# /city/.gc counts as existing state; recovery is also deleting the PVC.
+#
 # Configuration via environment variables:
 #   GC_K8S_NAMESPACE          — K8s namespace (default: gc)
 #   GC_K8S_CONTROLLER_IMAGE   — Controller image (default: gc-controller:latest)
+#   GC_K8S_CONTROLLER_PVC_NAME          — City claim name (default: gc-controller-city)
+#   GC_K8S_CONTROLLER_PVC_SIZE          — City claim size on creation (default: 1Gi)
+#   GC_K8S_CONTROLLER_PVC_STORAGE_CLASS — City claim storage class (default: cluster default)
 #   GC_K8S_CONTEXT            — kubectl context (default: current)
 #   GC_K8S_IMAGE              — Agent image (passed to controller env)
 #   GC_DOLT_HOST              — Canonical explicit Dolt host override for controller bootstrap
@@ -44,6 +54,16 @@ EXPLICIT_DOLT_PORT="${GC_DOLT_PORT:-}"
 GC_BIN="${GC_BIN:-gc}"
 POD_NAME="gc-controller"
 SA_NAME="gc-controller"
+
+# City claim; the size and class apply only when the claim is created.
+PVC_NAME="${GC_K8S_CONTROLLER_PVC_NAME:-gc-controller-city}"
+PVC_SIZE="${GC_K8S_CONTROLLER_PVC_SIZE:-1Gi}"
+PVC_STORAGE_CLASS="${GC_K8S_CONTROLLER_PVC_STORAGE_CLASS:-}"
+
+# Stage and completion fence inside the pod, outside /city. These defaults must
+# match contrib/k8s/controller-entrypoint.sh.
+STAGE_DIR="/tmp/gc-controller-stage"
+STAGE_FENCE="/tmp/gc-controller-stage.ready"
 
 # Controller pod resource overrides (same pattern as gc-session-k8s).
 CTRL_CPU_REQ="${GC_K8S_CTRL_CPU_REQUEST:-100m}"
@@ -179,28 +199,75 @@ bootstrap_controller_scope() {
   return 1
 }
 
-# init_controller_beads initializes bd databases on the controller pod so
-# scale_check commands can query beads via the dolt server directly.
-# Local tmux/docker deploys don't need this — bd uses local .beads/ dirs.
-# Prefix resolution comes from host-side `gc config show`, so includes and
-# pack expansion are applied before this shell script parses the composed TOML.
-# Bootstrap runs through gc bd after the controller starts so scope-local
-# endpoint resolution stays inside GC rather than this shell script.
-init_controller_beads() {
+# resolve_city_config sets RESOLVED_CONFIG (host-side `gc config show`, so
+# includes and pack expansion are applied) and CITY_NAME (workspace name, or
+# the directory basename when the config names none). It runs before any
+# cluster object is created: the controller gets the name in its environment
+# and never parses TOML.
+resolve_city_config() {
   local city_path="$1"
-  local resolved_config
 
-  if ! resolved_config=$("$GC_BIN" config show --city "$city_path" 2>&1); then
-    echo "deploy: failed to resolve city config for controller bootstrap" >&2
-    echo "$resolved_config" >&2
+  if ! RESOLVED_CONFIG=$("$GC_BIN" config show --city "$city_path" 2>&1); then
+    echo "deploy: failed to resolve city config" >&2
+    echo "$RESOLVED_CONFIG" >&2
     return 1
   fi
 
-  local ws_name
-  ws_name=$(printf '%s\n' "$resolved_config" | extract_section_quoted_value "workspace" "name")
-  if [ -z "$ws_name" ]; then
-    ws_name=$(basename "$city_path")
+  CITY_NAME=$(printf '%s\n' "$RESOLVED_CONFIG" | extract_section_quoted_value "workspace" "name")
+  if [ -z "$CITY_NAME" ]; then
+    CITY_NAME=$(basename "$city_path")
   fi
+}
+
+# ensure_city_claim creates the city PVC only when it is absent. It never
+# applies, resizes or deletes: an existing claim is the city's retained state.
+ensure_city_claim() {
+  local found
+  found=$("${KUBECTL[@]}" get pvc "$PVC_NAME" --ignore-not-found -o name) || return 1
+  if [ -n "$found" ]; then
+    return 0
+  fi
+
+  jq -n \
+    --arg name "$PVC_NAME" \
+    --arg size "$PVC_SIZE" \
+    --arg class "$PVC_STORAGE_CLASS" \
+    '{
+      apiVersion: "v1",
+      kind: "PersistentVolumeClaim",
+      metadata: {name: $name},
+      spec: (
+        {accessModes: ["ReadWriteOnce"], resources: {requests: {storage: $size}}}
+        + (if $class != "" then {storageClassName: $class} else {} end)
+      )
+    }' | "${KUBECTL[@]}" create -f - >/dev/null
+}
+
+# stage_city streams the city definition into the pod's stage and writes the
+# completion fence last. Host runtime state (top-level .gc, any .beads) and
+# tests are left out; a nested .gc is definition and stays.
+stage_city() {
+  local city_path="$1"
+
+  tar -C "$city_path" -cf - \
+    --no-anchored --exclude='.beads' --exclude='*_test.go' \
+    --anchored --exclude='./.gc' . |
+    "${KUBECTL[@]}" exec -i "$POD_NAME" -- sh -c "mkdir -p '$STAGE_DIR' && tar -xf - -C '$STAGE_DIR'" || {
+      echo "deploy: failed to stage city definition" >&2
+      return 1
+    }
+  "${KUBECTL[@]}" exec "$POD_NAME" -- touch "$STAGE_FENCE"
+}
+
+# init_controller_beads initializes bd databases on the controller pod so
+# scale_check commands can query beads via the dolt server directly.
+# Local tmux/docker deploys don't need this — bd uses local .beads/ dirs.
+# Prefixes come from the RESOLVED_CONFIG and CITY_NAME that resolve_city_config
+# set. Bootstrap runs through gc bd after the controller starts so scope-local
+# endpoint resolution stays inside GC rather than this shell script.
+init_controller_beads() {
+  local resolved_config="$RESOLVED_CONFIG"
+  local ws_name="$CITY_NAME"
 
   local hq_prefix
   hq_prefix=$(printf '%s\n' "$resolved_config" | extract_section_quoted_value "workspace" "prefix")
@@ -260,8 +327,14 @@ case "$op" in
 
     validate_explicit_dolt_target
 
+    # Resolve the workspace name and make sure the city claim exists before
+    # touching the running controller or creating anything else.
+    resolve_city_config "$city_path"
+
     # Sync credentials before deploying.
     sync_creds
+
+    ensure_city_claim
 
     # Clean up any existing controller pod.
     "${KUBECTL[@]}" delete pod "$POD_NAME" --ignore-not-found >/dev/null 2>&1 || true
@@ -282,6 +355,8 @@ case "$op" in
       --arg dolt_port "$EXPLICIT_DOLT_PORT" \
       --arg prebaked "${GC_K8S_PREBAKED:-false}" \
       --arg agent_sa "${GC_K8S_SERVICE_ACCOUNT:-}" \
+      --arg city_name "$CITY_NAME" \
+      --arg pvc "$PVC_NAME" \
       '{
         apiVersion: "v1",
         kind: "Pod",
@@ -320,7 +395,8 @@ case "$op" in
                 {name: "GC_K8S_MCP_MAIL_PORT", value: "8765"},
                 {name: "GC_MAIL", value: "exec:gc-mail-mcp-agent-mail"},
                 {name: "GC_MCP_MAIL_URL", value: "http://mcp-mail.gc.svc.cluster.local:8765"},
-                {name: "GC_MCP_MAIL_PROJECT", value: "/workspace"}
+                {name: "GC_MCP_MAIL_PROJECT", value: "/workspace"},
+                {name: "GC_CONTROLLER_CITY_NAME", value: $city_name}
               ]
               + (if $dolt_host != "" then [{name: "GC_DOLT_HOST", value: $dolt_host}] else [] end)
               + (if $dolt_port != "" then [{name: "GC_DOLT_PORT", value: $dolt_port}] else [] end)
@@ -343,7 +419,7 @@ case "$op" in
           volumes: [
             {
               name: "city",
-              emptyDir: {}
+              persistentVolumeClaim: {claimName: $pvc}
             },
             {
               name: "tmp",
@@ -359,7 +435,8 @@ case "$op" in
 
     echo "$manifest" | "${KUBECTL[@]}" apply -f - >/dev/null
 
-    # Wait for container to be running (not yet Ready — it's waiting for city.toml).
+    # Wait for container to be running (not yet Ready — a first start waits
+    # for the stage fence).
     echo "Waiting for controller pod..."
     for i in $(seq 1 60); do
       phase=$("${KUBECTL[@]}" get pod "$POD_NAME" \
@@ -372,14 +449,18 @@ case "$op" in
       sleep 1
     done
 
-    # Copy city directory into the controller pod.
-    echo "Copying city directory..."
-    "${KUBECTL[@]}" cp "$city_path/." "$POD_NAME:/city/" || {
-      echo "deploy: failed to copy city directory" >&2
-      exit 1
-    }
+    # /city/.gc means the PVC holds an initialized city: the controller is
+    # already starting on it, so nothing is staged and nothing is waited for.
+    if "${KUBECTL[@]}" exec "$POD_NAME" -- test -d /city/.gc 2>/dev/null; then
+      echo "existing city state on /city; definition changes are not applied; delete the PVC to re-initialize"
+      echo "Controller deployed successfully."
+      exit 0
+    fi
 
-    # Wait for gc init to complete (sentinel written by Dockerfile CMD).
+    echo "Staging city definition..."
+    stage_city "$city_path"
+
+    # Wait for gc init to complete (sentinel written by the entrypoint).
     echo "Waiting for gc init..."
     for i in $(seq 1 60); do
       if "${KUBECTL[@]}" exec "$POD_NAME" -- test -f /city/.gc-init-done 2>/dev/null; then
