@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strings"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/convergence"
@@ -101,6 +102,29 @@ func cityAnchoredSessionEnv(cityPath string, workspaceEnv, providerEnv map[strin
 	return convergence.ScrubTokenEnv(out)
 }
 
+// withOperatorEnv sets hints.OperatorEnv to the operator-authored layers an API
+// start merges into its session env: workspace env, then provider env, expanded
+// like the baseline. Generated plumbing (city anchors, GC_BIN) and the
+// program-status forced env are not operator-authored and stay out. The API
+// baseline is launch-only, so this moves no stored or desired fingerprint.
+func withOperatorEnv(hints runtime.Config, workspaceEnv map[string]string, resolved *config.ResolvedProvider) runtime.Config {
+	var providerEnv map[string]string
+	if resolved != nil {
+		providerEnv = resolved.Env
+	}
+	if len(workspaceEnv)+len(providerEnv) == 0 {
+		return hints
+	}
+	operator := make(map[string]string, len(workspaceEnv)+len(providerEnv))
+	for _, layer := range []map[string]string{workspaceEnv, providerEnv} {
+		for k, v := range layer {
+			operator[k] = processenv.ExpandSessionEnvValue(v)
+		}
+	}
+	hints.OperatorEnv = operator
+	return hints
+}
+
 func configuredWorkspaceSessionEnv(cfg *config.City) map[string]string {
 	if cfg == nil {
 		return nil
@@ -131,13 +155,15 @@ func configuredProgramStatusMode(cfg *config.City) runtime.ProgramStatusMode {
 }
 
 // sessionProgramStatus derives a session's program-status capture arm and its
-// provider-authored env layer: the resolved provider env followed, when armed,
-// by the binding's forced env. The city anchors cityAnchoredSessionEnv writes
+// provider-authored env layer. The arm is the provider's switch-independent
+// declaration, which the leaf arms only under its live switch; the env is the
+// resolved provider env followed, under switch mode shadow or on, by the
+// binding's forced env (config.ProgramStatusBinding.Launch). The city anchors cityAnchoredSessionEnv writes
 // after this layer cannot collide with it, because config rejects binding env
 // keys in gc's own namespaces (GC_*, BEADS_*, BD_*, GT_ROOT). The resolved
 // provider is never mutated.
 func sessionProgramStatus(mode runtime.ProgramStatusMode, resolved *config.ResolvedProvider, transport string) (runtime.ProgramStatusArm, map[string]string) {
-	arm, env := resolved.ProgramStatus.Arm(mode, transport == config.SessionTransportACP)
+	arm, env := resolved.ProgramStatus.Launch(mode, transport == config.SessionTransportACP)
 	if len(env) == 0 {
 		return arm, resolved.Env
 	}
@@ -152,6 +178,7 @@ func sessionCreateHints(resolved *config.ResolvedProvider, sessionEnv map[string
 		Lifecycle:              runtime.Lifecycle(resolved.Lifecycle),
 		ReadyPromptPrefix:      resolved.ReadyPromptPrefix,
 		ReadyDelayMs:           resolved.ReadyDelayMs,
+		NotReadyMarkers:        resolved.NotReadyMarkers,
 		ProcessNames:           resolved.ProcessNames,
 		EmitsPermissionWarning: resolved.EmitsPermissionWarning,
 		AcceptStartupDialogs:   resolved.AcceptStartupDialogs,
@@ -197,6 +224,7 @@ func sessionResumeHints(resolved *config.ResolvedProvider, workDir string, sessi
 		Lifecycle:              runtime.Lifecycle(resolved.Lifecycle),
 		ReadyPromptPrefix:      resolved.ReadyPromptPrefix,
 		ReadyDelayMs:           resolved.ReadyDelayMs,
+		NotReadyMarkers:        resolved.NotReadyMarkers,
 		ProcessNames:           resolved.ProcessNames,
 		EmitsPermissionWarning: resolved.EmitsPermissionWarning,
 		AcceptStartupDialogs:   resolved.AcceptStartupDialogs,
@@ -297,8 +325,8 @@ func (s *Server) sessionMCPServers(template, providerName, identity, workDir, tr
 }
 
 func (s *Server) sessionMetadata(sessionID string) map[string]string {
-	store := s.state.SessionsBeadStore()
-	if store.Store == nil || strings.TrimSpace(sessionID) == "" {
+	store := s.state.Stores().Sessions()
+	if store == (beads.SessionStore{}) || strings.TrimSpace(sessionID) == "" {
 		return nil
 	}
 	bead, err := store.Get(sessionID)
@@ -436,7 +464,7 @@ func (s *Server) buildSessionResume(info session.Info) (string, runtime.Config, 
 	resolvedInfo.ResumeCommand = resumeCommand
 	programStatusArm, providerEnv := sessionProgramStatus(configuredProgramStatusMode(s.state.Config()), resolved, transport)
 	sessionEnv := cityAnchoredSessionEnv(s.state.CityPath(), configuredWorkspaceSessionEnv(s.state.Config()), providerEnv)
-	return session.BuildResumeCommand(resolvedInfo), sessionResumeHints(resolved, workDir, sessionEnv, mcpServers, sessionResumeInteractive(metadata), programStatusArm), nil
+	return session.BuildResumeCommand(resolvedInfo), withOperatorEnv(sessionResumeHints(resolved, workDir, sessionEnv, mcpServers, sessionResumeInteractive(metadata), programStatusArm), configuredWorkspaceSessionEnv(s.state.Config()), resolved), nil
 }
 
 func (s *Server) resolvedSessionRuntimeCommand(resolved *config.ResolvedProvider, transport, storedCommand string, metadata map[string]string) (string, error) {
@@ -560,7 +588,7 @@ func (s *Server) resolveWorkerSessionRuntimeWithMetadata(info session.Info, _ st
 	// marker, the SessionStart hook is the only carrier and the provider
 	// truncates a large prompt (ga-4k4zfk).
 	hints, err := s.state.ApplyStartupPrompt(info, resolved, transport,
-		sessionResumeHints(resolved, firstNonEmptyString(workDir, info.WorkDir), sessionEnv, mcpServers, sessionResumeInteractive(metadata), programStatusArm))
+		withOperatorEnv(sessionResumeHints(resolved, firstNonEmptyString(workDir, info.WorkDir), sessionEnv, mcpServers, sessionResumeInteractive(metadata), programStatusArm), configuredWorkspaceSessionEnv(s.state.Config()), resolved))
 	if err != nil {
 		return nil, err
 	}

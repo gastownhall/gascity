@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 // Command gc-osc7501 is gc's OSC 7501 (Program Status Protocol) companion. It
 // ships next to gc and is pure Go, so one is small enough to run per agent
 // pane.
@@ -24,7 +26,8 @@
 // status 127 when the program cannot be started.
 //
 // version prints "gc-osc7501 <version> codec=N relay=N"; gc arms a pane only
-// when the codec matches its own.
+// when the codec matches its own, and launches a program under the relay
+// only when the relay version does.
 package main
 
 import (
@@ -48,7 +51,7 @@ import (
 var version = "dev"
 
 // relayVersion is the relay protocol this build implements; 0: no relay.
-const relayVersion = 1
+const relayVersion = programstatus.RelayVersion
 
 // Exit codes.
 const (
