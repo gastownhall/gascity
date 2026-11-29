@@ -62,10 +62,13 @@ type TmuxLaunchEnvState struct {
 //
 // The environment is read in its shell form (-s), which double-quotes each
 // value: the raw form prints a value as is, so one holding a newline cannot be
-// told apart from the entries after it.
+// told apart from the entries after it. The arguments start with the client
+// flag -u: a client in a locale that is not UTF-8 (an ssh login or a pod with
+// no LANG) otherwise prints each control or non-ASCII character of a value as
+// "_", a newline included, and the value would never read back as itself.
 func TmuxLaunchEnvStateArgs(session, pane string) []string {
 	return []string{
-		"show-environment", "-s", "-t", session, ";",
+		"-u", "show-environment", "-s", "-t", session, ";",
 		"display-message", "-p", "-t", pane, tmuxLaunchEnvKeysLine + "#{" + TmuxLaunchEnvKeysOption + "}",
 	}
 }
