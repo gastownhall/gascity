@@ -402,7 +402,13 @@ func TestKindHarnessHungToolStillYieldsReportDiagnosticsAndTeardown(t *testing.T
 				options["bead_response"] = "open"
 			}
 			f.options(t, options)
+			// The run deadline is what ends a hung stage, so those cases keep it
+			// short; the cases that hang only the diagnostics or the teardown give
+			// the healthy stages ample time, so a slow host cannot fail them early.
 			f.env["HARNESS_DEADLINE"] = "6"
+			if tc.hang == "kubectl events" || tc.hang == "kind delete" {
+				f.env["HARNESS_DEADLINE"] = "120"
+			}
 			f.env["HARNESS_TEARDOWN_BUDGET"] = "10"
 			start := time.Now()
 			log, err := f.run(t, "all")

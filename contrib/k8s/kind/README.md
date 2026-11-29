@@ -29,7 +29,39 @@ and event logs. The kubeconfig and credentials are never published.
 Exit status is zero only when the slung bead is verified closed **and** every
 resource this run created was removed. `down` removes only what
 `created.list` records for this run; a cluster or registry that already
-existed is refused, never adopted.
+existed is refused, never adopted. An invocation that is refused (an earlier
+run's `created.list` is still non-empty, a bad setting) owns nothing and tears
+nothing down; `harness.sh down` is how an earlier run is cleaned up.
+
+## Bounds
+
+Every external command has its own cap, and a command never runs past the time
+that is left. `HARNESS_DEADLINE` (default 1500 s) is the budget for all stages;
+`HARNESS_TEARDOWN_BUDGET` (default 240 s, one third for diagnostics, the rest
+for teardown) is what a failed or hung run gets afterwards, so the report,
+diagnostics and cleanup still happen inside the workflow step's 30 minutes.
+A stage that would start after the deadline fails instead.
+
+## Host state
+
+`$HARNESS_STATE` (default `/var/tmp/gc-k8s-harness-$USER`) holds the kubeconfig
+and the city's runtime files, so it is created `0700` and refused when it is
+a symlink, owned by someone else, or writable by group or other. `bd` and `dolt`
+are installed by the repo's checksum-pinned installers and the hash of what was
+installed is recorded beside them; a copy whose record does not verify is
+replaced, never reused. That is trust on first install: the installer's own
+archive check is the root of trust, and the record only detects a later swap.
+
+## Images
+
+Every image this run builds or uses carries the run-unique tag `r<run id>`, and
+`down` removes exactly those tags with a plain `rmi` (never forced, never by an
+ID inferred from a listing). What it does not remove is listed in the report as
+"left in place on purpose": the pulled node and registry images, the `:latest`
+names `make docker-*` creates or that `SKIP_BUILD=1` reuses, and, with
+`KEEP_IMAGES=1`, the run's own tags. Intermediate build-stage layers are the
+engine's own cache; reclaim them with `docker image prune` or `podman image
+prune` if you want them gone.
 
 ## Workarounds
 
@@ -45,7 +77,13 @@ HARNESS_WORKAROUNDS_OFF=apply-order bash contrib/k8s/kind/harness.sh all
 ```
 
 A run that still passes with a block off, and that reached the block, is the
-removal proof the report records (`removed_with_proof`).
+removal proof the report records (`removed_with_proof`). A run that fails with
+a block off, after reaching it, at one of the stages the inventory entry names,
+is the evidence the report records as `verified_needed`; a failure at any other
+stage says nothing about that block. A run with no block off (every CI run)
+measured nothing about necessity, so its report and job summary print
+"verified needed: not measured" and `verified_needed_measured` is `false`; a
+zero there would read as "none needed".
 
 ## What the probe lane does not cover
 

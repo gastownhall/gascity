@@ -41,9 +41,6 @@ on:
 permissions:
   contents: read
 
-env:
-  HARNESS_REPORT_DIR: ${{ runner.temp }}/kind-smoke-report
-
 concurrency:
   group: k8s-kind-smoke-${{ github.event_name }}-${{ (github.event_name == 'pull_request' && github.event.pull_request.number) || github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -106,11 +103,17 @@ jobs:
     env:
       SMOKE_AGENT: probe
       INJECT_FAILURE: ${{ inputs.inject_failure || 'none' }}
-      HARNESS_STATE: ${{ runner.temp }}/kind-state
       ENGINE: docker
       KIND_EXPERIMENTAL_PROVIDER: docker
       SMOKE_TIMEOUT: '300'
     steps:
+      # The runner context is not available in workflow or job env, so the
+      # paths under RUNNER_TEMP (outside the workspace, which is the docker
+      # build context) are exported here, before any step uses them.
+      - name: Export the harness paths
+        run: |
+          echo "HARNESS_STATE=${RUNNER_TEMP}/kind-state" >> "$GITHUB_ENV"
+          echo "HARNESS_REPORT_DIR=${RUNNER_TEMP}/kind-smoke-report" >> "$GITHUB_ENV"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
@@ -147,6 +150,9 @@ jobs:
       HARNESS_MODE: probe
       HARNESS_ENGINE: docker
     steps:
+      - name: Export the report path
+        run: |
+          echo "HARNESS_REPORT_DIR=${RUNNER_TEMP}/kind-smoke-report" >> "$GITHUB_ENV"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - name: Download the smoke report
         continue-on-error: true

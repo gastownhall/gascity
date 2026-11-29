@@ -10,8 +10,13 @@ Workaround accounting is derived, never hand-counted:
                       run's mode, minus those removed with proof
   removed_with_proof  an id whose run evidence says applied=false,
                       without_workaround=true, exercised=true, result=pass
-  verified_needed     always empty here: only a removal experiment can prove a
-                      workaround is still needed, and this run is not one
+  verified_needed     an id whose removal experiment (applied=false,
+                      without_workaround=true) exercised its path and failed
+                      at one of the stages the entry names. A failure anywhere
+                      else proves nothing about this workaround. When no
+                      entry has a removal experiment the list is empty and
+                      verified_needed_measured is false, so "none verified"
+                      never reads as "none needed"
   not_exercised       entries whose mode status says this mode never reaches
                       the workaround's path
 
@@ -30,6 +35,7 @@ renders an existing report for a job summary.
 import importlib.util
 import json
 import os
+import re
 import sys
 
 SCHEMA = "gascity.k8s-kind-smoke.report/v1"
@@ -79,6 +85,12 @@ def _status(entry: dict, mode) -> str:
     return "applied" if "applied" in {str(v) for v in modes.values()} else "not-exercised"
 
 
+def _entry_stages(entry: dict) -> set:
+    """The harness stage names an inventory entry's free-text stage lists."""
+    text = re.sub(r"\([^)]*\)", "", str(entry.get("stage") or ""))
+    return {part.strip() for part in text.split(",") if part.strip()}
+
+
 def build_report(inventory: dict, source_text: str, run) -> dict:
     """Join a run record with the inventory into the durable report."""
     entries = _check_identity(inventory, source_text)
@@ -87,14 +99,21 @@ def build_report(inventory: dict, source_text: str, run) -> dict:
     mode = record.get("mode") or None
     evidence = record.get("workaround_evidence") or {}
 
-    applied, not_exercised, removed = [], [], []
+    failed_stage = record.get("failed_stage") or ""
+    applied, not_exercised, removed, needed = [], [], [], []
+    measured = False
     for entry in entries:
         ident = entry["id"]
         ev = evidence.get(ident) or {}
-        proven = (ev.get("applied") is False and ev.get("without_workaround") is True
-                  and ev.get("exercised") is True and ev.get("result") == "pass")
+        experiment = ev.get("applied") is False and ev.get("without_workaround") is True
+        measured = measured or experiment
+        proven = experiment and ev.get("exercised") is True and ev.get("result") == "pass"
+        needed_here = (experiment and ev.get("exercised") is True and ev.get("result") == "fail"
+                       and failed_stage in _entry_stages(entry))
         if proven:
             removed.append(ident)
+        elif needed_here:
+            needed.append(ident)
         elif _status(entry, mode) == "applied":
             applied.append(ident)
         else:
@@ -120,12 +139,13 @@ def build_report(inventory: dict, source_text: str, run) -> dict:
         "cleanup": cleanup,
         "workarounds": {
             "applied": applied,
-            "verified_needed": [],
+            "verified_needed": needed,
+            "verified_needed_measured": measured,
             "not_exercised": not_exercised,
             "removed_with_proof": removed,
             "counts": {
                 "applied": len(applied),
-                "verified_needed": 0,
+                "verified_needed": len(needed),
                 "not_exercised": len(not_exercised),
                 "removed_with_proof": len(removed),
             },
@@ -194,6 +214,9 @@ def collect(state_dir: str, environ: dict) -> dict:
             stages.append({"name": row[0], "result": row[1], "seconds": seconds})
     versions = {row[0]: row[1] for row in _read_tsv(os.path.join(state_dir, "versions.tsv")) if len(row) == 2}
     leftovers = [row[0] for row in _read_tsv(os.path.join(state_dir, "cleanup.leftovers"))]
+    # Images the run used but deliberately does not remove (pulled node and
+    # registry images, the caller's :latest names): not failures, but not gone.
+    retained = sorted({row[0] for row in _read_tsv(os.path.join(state_dir, "cleanup.retained"))})
     seconds_to_close = smoke_env.get("seconds_to_close", "")
     sha = environ.get("GITHUB_SHA", "")
     mode = environ.get("HARNESS_MODE") or environ.get("SMOKE_AGENT") or "unknown"
@@ -225,7 +248,7 @@ def collect(state_dir: str, environ: dict) -> dict:
             "seconds_to_close": int(seconds_to_close) if seconds_to_close.isdigit() else None,
             "verified_by": smoke_env.get("verified_by", ""),
         },
-        "cleanup": {"result": cleanup_env.get("result", "unknown"), "leftovers": leftovers},
+        "cleanup": {"result": cleanup_env.get("result", "unknown"), "leftovers": leftovers, "retained": retained},
         "injected_failure": environ.get("HARNESS_INJECT_FAILURE") or environ.get("INJECT_FAILURE") or "none",
         "workaround_evidence": evidence,
     }
@@ -252,10 +275,12 @@ def render_markdown(report: dict) -> str:
         "| slung bead | %s (closed: %s, verified by %s) |" % (
             smoke.get("bead_id") or "none", str(smoke.get("closed", False)).lower(), smoke.get("verified_by") or "nothing"),
         "| cleanup | %s |" % cleanup.get("result", "unknown"),
+        "| left in place on purpose | %s |" % (", ".join(cleanup.get("retained") or []) or "nothing"),
         "",
         "Workarounds applied in this mode: %s; removed with proof: %s; verified needed: %s; not exercised: %s."
         % (counts.get("applied", "?"), counts.get("removed_with_proof", "?"),
-           counts.get("verified_needed", "?"), counts.get("not_exercised", "?")),
+           counts.get("verified_needed", "?") if wa.get("verified_needed_measured") else "not measured",
+           counts.get("not_exercised", "?")),
         "",
     ]
     if wa.get("applied"):
