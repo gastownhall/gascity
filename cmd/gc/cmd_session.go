@@ -1254,9 +1254,9 @@ type sessionListJSONRow struct {
 	// collapsed singleton pool seat included), false for a named or manual
 	// session that shares the template, so `jq '.sessions[] |
 	// select(.pool_managed == true)'` selects pool members. Closed history
-	// keeps its verdict. It is
-	// omitted, meaning unknown, when an API-served read came from a server
-	// that predates the field; the CLI never infers it from the template.
+	// keeps its verdict. It is omitted, meaning unknown, when an API-served
+	// read came from a server that predates the field; the CLI never infers
+	// it from the template.
 	PoolManaged *bool `json:"pool_managed,omitempty"`
 
 	// Running, Reason, LastOutput and ProgramStatus are set only on an

@@ -52,7 +52,7 @@ type sessionResponse struct {
 	// --json` applies on a local read. Unlike Pool, which names the template's
 	// agent for every session sharing it, it is false for a named or manual
 	// session that merely shares the template.
-	PoolManaged *bool `json:"pool_managed,omitempty" required:"false" doc:"Whether the session is a member of its template's pool: it carries a pool marker, or it is a canonical-singleton pool seat that a configured named session took over. False for a named or manual session that shares the template, so unlike pool it separates pool members from named sessions. Sent on every session by Gas City 1.7 and later servers; older servers omit it, which means unknown and is never to be inferred from pool or agent_kind."`
+	PoolManaged *bool `json:"pool_managed,omitempty" required:"false" doc:"Whether the session is a member of its template's pool: it carries a pool marker, or it is a canonical-singleton pool seat that a configured named session took over. False for a named or manual session that shares the template, so unlike pool it separates pool members from named sessions. Sent on every session by servers that support it; a server that predates the field omits it, which means unknown and is never to be inferred from pool or agent_kind."`
 
 	// AgentKind classifies the agent backing the session so dashboards can
 	// route it to the right panel without re-deriving from template names.

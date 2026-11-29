@@ -4401,7 +4401,7 @@ export type SessionResponse = {
     };
     pool?: string;
     /**
-     * Whether the session is a member of its template's pool: it carries a pool marker, or it is a canonical-singleton pool seat that a configured named session took over. False for a named or manual session that shares the template, so unlike pool it separates pool members from named sessions. Sent on every session by Gas City 1.7 and later servers; older servers omit it, which means unknown and is never to be inferred from pool or agent_kind.
+     * Whether the session is a member of its template's pool: it carries a pool marker, or it is a canonical-singleton pool seat that a configured named session took over. False for a named or manual session that shares the template, so unlike pool it separates pool members from named sessions. Sent on every session by servers that support it; a server that predates the field omits it, which means unknown and is never to be inferred from pool or agent_kind.
      */
     pool_managed?: boolean;
     /**
