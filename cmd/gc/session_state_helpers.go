@@ -159,3 +159,23 @@ func isPoolSessionSlotFreeableInfo(i sessionpkg.Info, now time.Time) bool {
 	}
 	return false
 }
+
+// isCleanParkSleepInfo reports whether an asleep session.Info carries a clean
+// park: a stop the row can be woken from without resuming anything
+// unexpected — sleep_reason city-stop, idle or idle-timeout, or the empty
+// reason with a stamped slept_at that a re-projected suspended->asleep bead
+// carries (see isPoolSessionSlotFreeableInfo for that re-projection). It is
+// deliberately narrower than freeable: the killed-seat contract, persistent
+// pools' crash policy, the max-session-age cap and the config-drift
+// restart/reset path each own their row's retire-and-remint route, so killed,
+// runtime-missing, provider-terminal-error, max-session-age, config-drift and
+// failed-create parks are not clean parks.
+func isCleanParkSleepInfo(i sessionpkg.Info) bool {
+	reason := strings.TrimSpace(i.SleepReason)
+	switch reason {
+	case string(sessionpkg.SleepReasonCityStop), string(sessionpkg.SleepReasonIdle),
+		string(sessionpkg.SleepReasonIdleTimeout):
+		return true
+	}
+	return reason == "" && strings.TrimSpace(i.SleptAt) != ""
+}

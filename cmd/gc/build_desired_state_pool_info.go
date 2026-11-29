@@ -215,27 +215,48 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 		return false
 	}
 	if info.MetadataState == "asleep" {
+		// An asleep row is excluded from reuse except through one of three
+		// carve-outs, each also gated on the row's assigned-work hold-out
+		// below.
+		//
 		// A one_shot pool's own exit is expected completion, not a crash to
-		// avoid resuming: nothing closes its bead (the reconciler does not
-		// actually implement the "closes orphaned asleep beads" behavior this
-		// file's callers assume), so blanket-excluding every asleep session
-		// leaves it open forever holding the identity's runtime session_name
-		// — the next tick's fresh create then fails closed on that same name
-		// (derivePoolSessionName -> errPoolSessionNameUnavailable) until an
-		// operator manually closes it. A freeable-asleep (idle/idle-timeout/
-		// city-stop/failed-create/runtime-missing/provider-terminal-error/
-		// max-session-age/killed without an honored kill fence — see
-		// isPoolSessionSlotFreeableInfo) one_shot exit carries no deliberate
-		// hold, so it is reused instead: the ordinary wake path retires the
-		// exit and remints the identity in place. Persistent pools keep
-		// today's behavior (a genuine crash gets a fresh identity rather than
-		// resuming a possibly-corrupt conversation); their freeable rows are
-		// closed by the reconciler's pool-slot close instead. A restart
-		// handoff (restartHandedOffInfo) is neither a crash nor a sleep: its
-		// reset-pending wake starts a fresh conversation, so reusing the row
-		// keeps the identity without resuming anything, and nothing else
-		// frees the runtime name it holds until the session sweep.
-		if !restartHandedOffInfo(info) &&
+		// avoid resuming: nothing reliably closes its bead (the reconciler's
+		// close arms run only on a complete pass), so blanket-excluding
+		// every asleep session leaves it open forever holding the identity's
+		// runtime session_name — the next tick's fresh create then fails
+		// closed on that same name (derivePoolSessionName ->
+		// errPoolSessionNameUnavailable) until an operator manually closes
+		// it. A freeable-asleep (see isPoolSessionSlotFreeableInfo) one_shot
+		// exit carries no deliberate hold, so it is reused instead: the
+		// ordinary wake path retires the exit and remints the identity in
+		// place.
+		//
+		// A restart handoff (restartHandedOffInfo) is neither a crash nor a
+		// sleep: its reset-pending wake starts a fresh conversation, so
+		// reusing the row keeps the identity without resuming anything, and
+		// nothing else frees the runtime name it holds until the session
+		// sweep.
+		//
+		// A persistent canonical singleton's CLEAN park (cleanSingletonPark,
+		// #8364): a max_active_sessions=1 pool with no namepool has exactly
+		// one identity, and claimFreshPoolSlotInfo counts this very row as
+		// the canonical holder, so without reuse the fresh create fails
+		// closed on every tick and the pool stalls until an operator closes
+		// the row. Only clean parks qualify (isCleanParkSleepInfo): killed
+		// rows keep the killed-seat close, crash-like reasons keep the
+		// fresh-identity crash policy, max-session-age rows respect the age
+		// cap, and config-drift rows stay with the restart/reset path.
+		// Unlike the one_shot work guard below, the work check reads the
+		// UNFILTERED assigned-work snapshot: a claim the pool-demand filter
+		// drops (an unserved route, a deferred claim) must keep the close
+		// path, whose stranded repair keeps and stamps the claim, instead of
+		// being silently carried by a reused row.
+		cleanSingletonPark := cfgAgent.Lifecycle != config.AgentLifecycleOneShot &&
+			cfgAgent.UsesCanonicalSingletonPoolIdentity() &&
+			isPoolSessionSlotFreeableInfo(info, bp.now()) &&
+			isCleanParkSleepInfo(info) &&
+			!sessionBeadHasAssignedWorkByAnyIdentityInfo(bp.rawAssignedWorkBeads, info)
+		if !restartHandedOffInfo(info) && !cleanSingletonPark &&
 			(cfgAgent.Lifecycle != config.AgentLifecycleOneShot || !isPoolSessionSlotFreeableInfo(info, bp.now())) {
 			return false
 		}

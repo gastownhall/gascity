@@ -559,3 +559,49 @@ func setPoolSessionActive(t *testing.T, store beads.Store, id string) {
 		}
 	}
 }
+
+// TestReusablePoolSessionInfo_CanonicalSingletonCleanParkIsReusable is the
+// singleton-pool sibling of TestReusablePoolSessionInfo_OneShotAsleepFreeableIsReusable
+// and the table half of gastownhall/gascity#8364. A persistent canonical
+// singleton pool (max_active_sessions=1, no namepool) has exactly one session
+// identity, so its cleanly parked row — asleep after a city-stop, an idle
+// exit, or an ordinary sleep — must be reusable: the row still identifies as
+// the canonical holder in claimFreshPoolSlotInfo, and a singleton cannot mint
+// another name, so skipping reuse fails the fresh create closed on every tick
+// and the pool stalls until an operator closes the row by hand.
+func TestReusablePoolSessionInfo_CanonicalSingletonCleanParkIsReusable(t *testing.T) {
+	t.Parallel()
+
+	bp := &agentBuildParams{}
+	cfgAgent := &config.Agent{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(1)}
+	template := cfgAgent.QualifiedName()
+
+	for _, tc := range []struct {
+		name    string
+		reason  string
+		sleptAt string
+	}{
+		{name: "city-stop", reason: string(session.SleepReasonCityStop), sleptAt: "2026-11-29T00:00:00Z"},
+		{name: "idle", reason: string(session.SleepReasonIdle), sleptAt: "2026-11-29T00:00:00Z"},
+		{name: "idle-timeout", reason: string(session.SleepReasonIdleTimeout), sleptAt: "2026-11-29T00:00:00Z"},
+		// A suspended row re-projected to asleep by the wake path: an empty
+		// reason with a stamped slept_at is a genuine ordinary sleep.
+		{name: "reprojected ordinary sleep", reason: "", sleptAt: "2026-11-29T00:00:00Z"},
+	} {
+		info := session.Info{
+			ID:                  "session-asleep-" + tc.name,
+			Template:            template,
+			SessionNameMetadata: "fable-nomad--worker",
+			AgentName:           template,
+			PoolManaged:         true,
+			MetadataState:       "asleep",
+			SleepReason:         tc.reason,
+			SleptAt:             tc.sleptAt,
+		}
+		if got := reusablePoolSessionInfo(bp, cfgAgent, template, info, nil); !got {
+			t.Errorf("reusablePoolSessionInfo(singleton, asleep, %s) = false; want true — "+
+				"the parked row still holds the template's only identity, so skipping reuse "+
+				"stalls the pool on every tick (#8364)", tc.name)
+		}
+	}
+}

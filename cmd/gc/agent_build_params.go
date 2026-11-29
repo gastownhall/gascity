@@ -81,6 +81,17 @@ type agentBuildParams struct {
 	// that already own work as available generic capacity.
 	assignedWorkBeads []beads.Bead
 
+	// rawAssignedWorkBeads is the UNFILTERED assigned-work snapshot this
+	// build ran over, before filterAssignedWorkBeadsForPoolDemandAt dropped
+	// deferred and unserved-route claims. The singleton clean-park reuse
+	// guard in reusablePoolSessionInfo reads it: a parked singleton holding
+	// such a claim must keep the close path, whose stranded repair keeps and
+	// stamps the claim, rather than be reused carrying a claim the
+	// pool-demand filter hides. A superset is correct for that
+	// refuse-if-any-claim guard; focused unit fixtures that build
+	// &agentBuildParams{} directly leave it nil (no claims).
+	rawAssignedWorkBeads []beads.Bead
+
 	// poolSessionCreateBudget caps ordinary fresh pool session bead
 	// materialization in a single desired-state build. Existing session beads
 	// may still be reused, and dependency-floor prerequisites are exempt.
