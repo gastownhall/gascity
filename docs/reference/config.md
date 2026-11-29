@@ -305,6 +305,7 @@ BeadsConfig holds bead store settings.
 | `conditional_writes` | string |  | `auto` | ConditionalWrites selects the bead-write discipline: "off" (legacy, byte-identical), "auto" (compare-and-swap where the store is capable, loud degrade otherwise), or "require" (CAS or a typed refusal). Empty defaults to "auto", except that a store that cannot fence (an exec store, or a bd without --if-revision) runs as "off" without a warning. GC_BEADS_CONDITIONAL_WRITES overrides it. Any other value fails config load. Enum: `off`, `auto`, `require` |
 | `guarded_release` | string |  |  | GuardedRelease selects the ownership-release discipline for work beads: "off" (legacy, owner-blind bd update/unclaim), "auto" (fence-guarded release verbs where the bd binary is capable, loud degrade otherwise), or "require" (guarded release or a typed refusal). Empty defaults to "off". Any other value fails config load. Enum: `off`, `auto`, `require` |
 | `allow_schema_behind_migrate` | boolean |  | `false` | AllowSchemaBehindMigrate opts this city in to letting the linked beads library migrate its database forward when the database's own schema cursor trails the library's ceiling. Without it, the native-store preflight schema check FAILs a behind schema (stays on BdStore) instead of risking a native open that would migrate a possibly-shared database; the direct native-open path withholds BD_ALLOW_REMOTE_MIGRATE from the linked library the same way. Default: false (nil). A break-glass GC_BEADS_ALLOW_SCHEMA_BEHIND_MIGRATE env override is registered in internal/rollout (beads.allow_schema_behind_migrate); read the effective value through internal/rollout.Flags.AllowSchemaBehindMigrate, never this field directly. |
+| `migrate_command` | string |  |  | MigrateCommand is the command gc's notices name for migrating an existing bd database whose schema is behind the beads library linked into gc (gc start, gc reload and gc doctor's bd-schema check). gc never runs it: migrating an existing database is the operator's consent. It is a one-line Go text/template rendered per database with the fields &#123;&#123;.City&#125;&#125;, &#123;&#123;.Rig&#125;&#125;, &#123;&#123;.ScopeDir&#125;&#125;, &#123;&#123;.BeadsDir&#125;&#125;, &#123;&#123;.Database&#125;&#125;, &#123;&#123;.Host&#125;&#125;, &#123;&#123;.Port&#125;&#125;, &#123;&#123;.Socket&#125;&#125; and &#123;&#123;.Bd&#125;&#125;, and a shq function that quotes a value for a POSIX shell. Set it when the city's pinned bd is not the binary to migrate with, so the notice names the migrator the operator trusts. Its bd must migrate to the schema of the bd the city pins and no further: the pinned bd refuses a database migrated past its own schema. Empty uses gc's default: gc bd ... migrate schema, or the pinned bd with BEADS_DIR in a city whose gc bd refuses migrate. A template that does not parse, or that does not render a single line for sample databases, fails config load. |
 | `proxied_idle_timeout` | string |  | `30m` | ProxiedIdleTimeout is how long a bd-owned proxied scope's proxy and Dolt child stay up with no connections before bd retires them; the next bd command restarts them. Go duration; "0" means never. A finite value must be at least 1m. Empty uses the default, 30m. It applies to scopes gc initializes (gc init, gc rig add, gc beads city migrate-proxied); bd cannot change an existing scope's value, and gc doctor reports drift. Overridden per rig by beads_proxied_idle_timeout and by the GC_BEADS_PROXIED_IDLE_TIMEOUT environment variable. |
 | `native_transport` | string |  | `auto` | NativeTransport selects whether this city's bead stores may open the native Dolt store at all: "off" (this city's stores never open natively; always BdStore, the bd CLI subprocess — logged once at boot) or "auto" (default: native when preflight-eligible, today's behavior). Empty defaults to "auto". Any other value (including "require", which belongs to conditional_writes/guarded_release, not this switch) fails config load. A running city keeps the stores it holds open on the value it read at boot until it restarts; every other open, by a gc command or for a single tick, reads the current value. GC_BEADS_FORCE_FALLBACK remains a deprecated process-wide alias for "off" that overrides every city's value for one release. Enum: `auto`, `off` |
 | `ledger_feed` | string |  | `off` | LedgerFeed selects whether the controller tails each bead scope's durable mutation journal to bring writes made outside gc (agents running bd, humans) into its caches within about a second instead of at the next re-scan: "off" (default) or "auto" (tail the scopes whose native or proxied store has the journal active; gc never turns the journal on). Any other value fails config load. Scopes that cannot be tailed stay on the re-scan, and gc doctor reports which. The stores of a non-work [storage] binding, and rigs that share the city's legacy file store, are never tailed: they stay on the re-scan, and gc doctor does not list them. A reload that changes ledger_feed rebuilds the controller's stores. Enum: `off`, `auto` |
@@ -548,6 +549,27 @@ K8sConfig holds native K8s session provider settings.
 | `cpu_limit` | string |  | `2` | CPULimit is the pod CPU limit. Default: "2". |
 | `mem_limit` | string |  | `4Gi` | MemLimit is the pod memory limit. Default: "4Gi". |
 | `prebaked` | boolean |  |  | Prebaked skips init container staging and EmptyDir volumes when true. Use with images built by `gc build-image` that have city content baked in. |
+| `secret_env` | []K8sSecretEnv |  |  | SecretEnv projects Kubernetes Secret keys into named container env vars. A non-empty list replaces the default GITHUB_TOKEN projection. |
+| `secret_mounts` | []K8sSecretMount |  |  | SecretMounts mounts Kubernetes Secrets read-only into the agent container. A non-empty list replaces the default claude-credentials mount. |
+
+## K8sSecretEnv
+
+K8sSecretEnv describes a Secret key projected into a container environment variable.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `name` | string | **yes** |  |  |
+| `secret` | string | **yes** |  |  |
+| `key` | string | **yes** |  |  |
+
+## K8sSecretMount
+
+K8sSecretMount describes a Secret mounted read-only into an agent container.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `secret` | string | **yes** |  |  |
+| `mount_path` | string | **yes** |  |  |
 
 ## LocalDoctorCheck
 
@@ -773,6 +795,7 @@ ProviderSpec defines a named provider's startup parameters.
 | `prompt_flag` | string |  |  | PromptFlag is the CLI flag used when prompt_mode is "flag" (e.g. "--prompt"). |
 | `ready_delay_ms` | integer |  |  | ReadyDelayMs is milliseconds to wait after launch before the provider is considered ready. |
 | `ready_prompt_prefix` | string |  |  | ReadyPromptPrefix is the string prefix that indicates the provider is ready for input. |
+| `not_ready_markers` | []string |  |  | NotReadyMarkers lists text the provider prints when it discards a submitted prompt because it is not ready for input yet, although its input prompt is already showing (Copilot prints "Managed account policy is still loading" until its policy loads). A runtime that sees one appear after delivering the startup prompt delivers the prompt again. |
 | `process_names` | []string |  |  | ProcessNames lists process names to look for when checking if the provider is running. |
 | `emits_permission_warning` | boolean |  |  | EmitsPermissionWarning is tri-state: nil = inherit, &true = enable, &false = explicit disable. |
 | `accept_startup_dialogs` | boolean |  |  | AcceptStartupDialogs is tri-state: nil = default startup dialog handling, &true = force dialog acceptance, &false = suppress it for providers that handle permissions entirely through launch flags. |
@@ -889,7 +912,7 @@ SessionConfig holds session provider settings.
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `provider` | string |  |  | Provider selects the session backend: "fake", "fail", "subprocess", "acp", "exec:&lt;script&gt;", "k8s", or "" (default: tmux). |
-| `k8s` | K8sConfig |  |  | K8s holds Kubernetes-specific settings for the native K8s provider. |
+| `k8s` | K8sConfig |  |  | K8s holds Kubernetes-specific settings for the native K8s provider. Pods never inherit the controller's own HOME, PATH, USER, LOGNAME, XDG_*, GC_HOME or GC_BIN; set one for pods in [workspace.env] or [agent.env]. |
 | `acp` | ACPSessionConfig |  |  | ACP holds settings for the ACP (Agent Client Protocol) session provider. |
 | `setup_timeout` | string |  | `10s` | SetupTimeout is the per-command/script timeout for session setup and pre_start commands. Duration string (e.g., "10s", "30s"). Defaults to "10s". |
 | `setup_max_timeout` | string |  |  | SetupMaxTimeout enables an activity-aware budget for session setup and pre_start commands. When set (e.g. "10m"), a setup command is no longer killed after setup_timeout of wall clock; instead setup_timeout bounds how long it may run without producing output (idle budget) and setup_max_timeout bounds its total runtime regardless of output (the runaway ceiling). A slow but healthy command — a large worktree checkout streaming progress — survives, while a hung one still dies after setup_timeout of silence. Duration string. Empty (the default) keeps the fixed setup_timeout deadline. |
