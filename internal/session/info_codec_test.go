@@ -133,6 +133,7 @@ func infoFromPersistedBeadFrozen(b beads.Bead) Info {
 		InstanceToken:                  b.Metadata["instance_token"],
 		DetachedAt:                     b.Metadata["detached_at"],
 		CurrentlyProcessingBeadID:      b.Metadata[CurrentBeadIDKey],
+		CurrentlyProcessingBeadAt:      b.Metadata[CurrentBeadStampedAtKey],
 		CurrentClaimBeadID:             b.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey],
 		WorkStartedRaw:                 b.Metadata[WorkStartedKey],
 		WorkLadderRaw:                  b.Metadata[WorkLadderKey],

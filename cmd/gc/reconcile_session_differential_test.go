@@ -131,7 +131,7 @@ var parityAccepted = map[string]parityEntry{
 	},
 	"§12.2#37 current-bead-lag": {
 		"CONTRACT v5 §12.2 #37 (A6; mc-d4atw)", "v2 stamps currently_processing_bead_id one pass after legacy: A6 decides on the pass's read and stamps only rows AL1 wants awake, so a row whose quarantine just cleared is stamped a pass later",
-		[]string{session.CurrentBeadIDKey},
+		[]string{session.CurrentBeadIDKey, session.CurrentBeadStampedAtKey},
 	},
 	"§12.2#35 fenced-timer-heal": {
 		"CONTRACT v5 §12.2 #35 (A2 before A6; mc-uyclc)", "an expired quarantine is not cleared while a kill fence is live: v2 holds the row until the fence expires; legacy clears it (and zeroes wake_attempts and churn_count) under the live fence",
@@ -150,7 +150,7 @@ var parityAccepted = map[string]parityEntry{
 	},
 	"§12.2#19 screen-parks": {
 		"CONTRACT v5 §12.2 #19 (S5; C5a3)", "a wanted seat whose own dead runtime shows a terminal provider error is parked (no kill, no launch); legacy's start recycles and relaunches it in the same tick, recording a crash",
-		append([]string{"sleep_reason", "provider_terminal_error", "provider_terminal_error_at", "health_state", "health_reason", "drainable", "currently_processing_bead_id"}, parityStartKeys...),
+		append([]string{"sleep_reason", "provider_terminal_error", "provider_terminal_error_at", "health_state", "health_reason", "drainable", "currently_processing_bead_id", session.CurrentBeadStampedAtKey}, parityStartKeys...),
 	},
 	"§12.2#14 reset-stalled-not-emitted": {
 		"CONTRACT v5 §12.2 #14 (owner ruling 2, 2026-10-06)", "legacy evicts a reset-pending row's stalled runtime by name past its startup timeout and records session.reset_stalled; the ruling gives the eviction to the start recycle, and v2 does not emit session.reset_stalled", nil,
@@ -220,7 +220,7 @@ var parityFindings = map[string]parityEntry{
 		[]string{"drain_at", "state_reason"},
 	},
 
-	"drift-deferral-skips": {"C7b1 (A14 runs after A6's heals and the allocation's writes, CONTRACT v5 §4)", "legacy's config-drift deferral (SESS-553/558/559) continues past the row, so that tick it skips the row's later writes, its current-bead stamp (SESS-613) and sleep-policy keys among them; v2's A6 and the allocation write them before A14 decides", []string{"currently_processing_bead_id"}},
+	"drift-deferral-skips": {"C7b1 (A14 runs after A6's heals and the allocation's writes, CONTRACT v5 §4)", "legacy's config-drift deferral (SESS-553/558/559) continues past the row, so that tick it skips the row's later writes, its current-bead stamp (SESS-613) and sleep-policy keys among them; v2's A6 and the allocation write them before A14 decides", []string{"currently_processing_bead_id", session.CurrentBeadStampedAtKey}},
 	"idle-rewake-lag": {
 		"BEHAVIORS SESS-576/577 (A15 idle-timeout; C7a-1, §12.2 #60, v5.9s)", "legacy re-wakes an idle-killed row its demand still wants in the same tick (the kill falls through to the wake pass); v2's stop verb finalizes it asleep (SleepPatch(idle-timeout)) and A18 starts it the next pass, so the restart lands a pass later",
 		append([]string{"sleep_reason", "slept_at"}, parityStartKeys...),
@@ -438,9 +438,12 @@ type parityOutcome struct {
 	payloads map[string]int
 }
 
-// parityRandom are metadata keys whose values each side mints at random; only
-// whether they are set is compared.
-var parityRandom = map[string]bool{"instance_token": true}
+// parityRandom are metadata keys whose values each side mints at random, or
+// stamps with the pass that wrote them; only whether they are set is compared.
+// The current-bead stamp is the time of the pass that wrote the pointer: the
+// pointer key carries the parity, and v2's pointer lag (§12.2#37) moves only
+// the pass, never which bead the row reports.
+var parityRandom = map[string]bool{"instance_token": true, session.CurrentBeadStampedAtKey: true}
 
 func newParityOutcome(all []beads.Bead, sp twinProvider, rec *memRecorder) parityOutcome {
 	out := parityOutcome{rows: map[string]beads.Bead{}, work: map[string]beads.Bead{}, actions: sp.actions(), events: map[string]int{}, payloads: map[string]int{}}
@@ -1682,7 +1685,7 @@ func parityFixtures() []parityFixture {
 		{
 			Name: "a heartbeat-held seat whose runtime died respawns for its work", Behaviors: []string{"SESS-602"},
 			Rows: []parityRow{poolRow("gc-1", "worker", 1, "active", "instance_token", "tok-gc-1", "held_until", at(time.Hour), "last_woke_at", at(-time.Hour))}, Work: assigned,
-			Explain: started("gc-1", "s-gc-1", "worker-1", map[string]string{"row:gc-1:currently_processing_bead_id": "§12.2#37 current-bead-lag"}),
+			Explain: started("gc-1", "s-gc-1", "worker-1", map[string]string{"row:gc-1:currently_processing_bead_id": "§12.2#37 current-bead-lag", "row:gc-1:currently_processing_bead_at": "§12.2#37 current-bead-lag"}),
 		},
 		// The replay's mc-p2 (C5b-2) with the demand its export lacks: a seat
 		// whose user hold expired, its in-progress work assigned to it,
@@ -1733,7 +1736,7 @@ func parityFixtures() []parityFixture {
 		},
 		{
 			Name: "a drifted seat with assigned work waits", Behaviors: []string{"SESS-559"},
-			Rows: []parityRow{awake("started_config_hash", drifted)}, Work: assigned, Runtimes: []simRuntime{live}, Explain: map[string]string{"row:gc-1:currently_processing_bead_id": "drift-deferral-skips"},
+			Rows: []parityRow{awake("started_config_hash", drifted)}, Work: assigned, Runtimes: []simRuntime{live}, Explain: map[string]string{"row:gc-1:currently_processing_bead_id": "drift-deferral-skips", "row:gc-1:currently_processing_bead_at": "drift-deferral-skips"},
 		},
 		// A named row's drift: a pinned one is never restarted, only its
 		// deferral stamped (SESS-555); another restarts in place (SESS-557)

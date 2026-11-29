@@ -575,6 +575,11 @@ const timelineFingerprintV7 = "fix #8079 (mc-vg1pe): FingerprintVersion v7 moves
 // session.ClosePatch now writes beside closed_at on a close.
 const timelineUsageCloseMarker = "fix #6672 (ga-q8t65w): a close stamps the usage close marker the usage lane settles"
 
+// timelineCurrentBeadStamp admits the current-bead stamp in legacy's outcomes:
+// each section moved by currently_processing_bead_at alone, the time the pass
+// that wrote currently_processing_bead_id ran (session.CurrentBeadPatch).
+const timelineCurrentBeadStamp = "fix #7913 (ga-8vb92b): the current-bead pointer carries the time it was stamped, so the dead-assignee sweep orders it against the claim"
+
 // timelineRulingRefs are the rulings a later entry may name: the owner's
 // O-rulings (O7 itself admits no change), CONTRACT §12.2 rows in the form
 // "§12.2 row N" (timelineSection122), and a legacy behavior change a
@@ -645,6 +650,21 @@ var timelineGoldenRulings = []goldenRuling{
 	{"suspend, then wake", timelineGoldenBaseline, "14a789f280e4"},
 	{"suspend, then wake", "fix #7417 (mc-esqo7)", "ff88e0c7b075"},
 	{"suspend, then wake", timelineFingerprintV7, "fc327803a54e"},
+	{"a crash 29s after wake", timelineCurrentBeadStamp, "6e0608b524c9"},
+	{"a crash 31s after wake", timelineCurrentBeadStamp, "50913fe660d8"},
+	{"a crash 5m0s after wake", timelineCurrentBeadStamp, "41ea5151f723"},
+	{"a cutover finds v5 hashes on a live seat", timelineCurrentBeadStamp, "85cc1bb90117"},
+	{"a live drift on a seat", timelineCurrentBeadStamp, "c0c5ee91b738"},
+	{"a live quarantined row 29s after wake", timelineCurrentBeadStamp, "ed751737ba91"},
+	{"a live quarantined row 31s after wake", timelineCurrentBeadStamp, "51173cd4bc96"},
+	{"a managed suspend drains, then wake", timelineCurrentBeadStamp, "593d75f3f8df"},
+	{"a provider swap stops the runtime", timelineCurrentBeadStamp, "3f6de6ac810f"},
+	{"a quarantine, then a kill fence, expires", timelineCurrentBeadStamp, "4ca5fe6106f2"},
+	{"a waiter sleeps", timelineCurrentBeadStamp, "1a92e5c0deb4"},
+	{"an idle named session holding assigned work defers until its streak is exhausted", timelineCurrentBeadStamp, "66e7ff5abc9f"},
+	{"drift deferrals through time", timelineCurrentBeadStamp, "71e0f05ff113"},
+	{"kill a seat holding a ready claim", timelineCurrentBeadStamp, "03423567efde"},
+	{"suspend, then wake", timelineCurrentBeadStamp, "b1fd594dcbc5"},
 }
 
 func goldenDigest(section string) string {
@@ -979,7 +999,7 @@ func driftTimeline() []timelineFixture {
 		}
 	}
 	drifted := runtime.FingerprintVersion + ":drifted"
-	started := tlMerged(tlRestarted(), map[string]string{"row:gc-1:currently_processing_bead_id": "§12.2#37 current-bead-lag"})
+	started := tlMerged(tlRestarted(), map[string]string{"row:gc-1:currently_processing_bead_id": "§12.2#37 current-bead-lag", "row:gc-1:currently_processing_bead_at": "§12.2#37 current-bead-lag"})
 	standing := tlPol("gc-1")
 	deferrals := tlFixture("drift deferrals through time", one, []parityRow{row}, tlClaim("in_progress", "worker"), nil,
 		[]parityStep{
@@ -1054,7 +1074,7 @@ func stabilityTimeline() []timelineFixture {
 	// a tick and its follow-up; lagged, v2's current-bead stamp a pass after
 	// the stability clear.
 	drained := map[string]string{"provider:SetMeta s-gc-1": "drain-stop-lag", "provider:RemoveMeta s-gc-1": "drain-stop-lag"}
-	lagged := map[string]string{"row:gc-1:currently_processing_bead_id": "§12.2#37 current-bead-lag"}
+	lagged := map[string]string{"row:gc-1:currently_processing_bead_id": "§12.2#37 current-bead-lag", "row:gc-1:currently_processing_bead_at": "§12.2#37 current-bead-lag"}
 	return []timelineFixture{
 		crashAfter(29*time.Second, tlRestarted()),
 		crashAfter(31*time.Second, nil),
@@ -1400,7 +1420,7 @@ func operatorTimeline() []timelineFixture {
 		}, tlIdent(), map[string]map[string]string{
 			"the quarantine expires": {"row:gc-1:*fenced": "§12.2#35 fenced-timer-heal"},
 			"the kill fence expires": tlMerged(tlPol("gc-1"), restarted, map[string]string{
-				"row:gc-1:*fenced": "§12.2#35 fenced-timer-heal", "row:gc-1:currently_processing_bead_id": "§12.2#37 current-bead-lag",
+				"row:gc-1:*fenced": "§12.2#35 fenced-timer-heal", "row:gc-1:currently_processing_bead_id": "§12.2#37 current-bead-lag", "row:gc-1:currently_processing_bead_at": "§12.2#37 current-bead-lag",
 				"runtime:s-gc-1:meta:GC_AGENT": "§12.2#51 a7-lag", "runtime:s-gc-1:meta:BEADS_ACTOR": "§12.2#51 a7-lag", "provider:SetMeta s-gc-1": "§12.2#51 a7-lag",
 			}),
 		})

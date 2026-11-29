@@ -601,11 +601,10 @@ func (s *Store) SetPinAwake(id string, pinned bool) error {
 	return s.setMetadataValue(id, "pin_awake", value)
 }
 
-// RecordCurrentBead stamps the work bead a session is currently processing.
-// Replaces recordCurrentBeadIDOnWake (session_bead_cycle.go), which uses a
-// single-key SetMetadata write — so this emits SetMetadata, not a batch.
-func (s *Store) RecordCurrentBead(id, beadID string) error {
-	return s.setMetadataValue(id, CurrentBeadIDKey, beadID)
+// RecordCurrentBead stamps the work bead a session is currently processing
+// and the instant at which it was stamped (CurrentBeadPatch), in one batch.
+func (s *Store) RecordCurrentBead(id, beadID string, at time.Time) error {
+	return s.ApplyPatch(id, CurrentBeadPatch(beadID, at))
 }
 
 // SetCurrentClaim stamps the work bead this session claimed for itself through

@@ -359,7 +359,7 @@ func TestOpenSessionStoreRefIndexOwnsTheLeadingArmForARigBoundHolder(t *testing.
 	binding := beads.NewMemStore()
 	seedSplitRoutes(t, cityPath, binding)
 
-	index := makeOpenSessionStoreRefIndex(cityPath, cfg, binding, infos, true)
+	index := makeOpenSessionStoreRefIndex(cityPath, cfg, assignedWorkClaimRefs(cityPath, cfg, binding), infos, true)
 	identity := "test-city--worker-1"
 	if !openSessionOwnsWork(nil, index, identity, "riga", true) {
 		t.Error("the index dropped the holder's own rig leg")

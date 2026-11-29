@@ -1580,7 +1580,7 @@ func conformanceWakeOwnershipFastPath(t *testing.T, e splitEnv) {
 		e.cfg, e.cityPath, leading, infos,
 		[]beads.Bead{wisp, rigWork}, []string{"", e.rigName},
 	)
-	index := makeOpenSessionStoreRefIndex(e.cityPath, e.cfg, leading, infos, true)
+	index := makeOpenSessionStoreRefIndex(e.cityPath, e.cfg, assignedWorkClaimRefs(e.cityPath, e.cfg, leading), infos, true)
 
 	if len(kept) != 2 || kept[0].ID != wisp.ID || kept[1].ID != rigWork.ID ||
 		len(keptRefs) != 2 || keptRefs[0] != "" || keptRefs[1] != e.rigName {
