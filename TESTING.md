@@ -130,6 +130,29 @@ Bazel does not serve, such as the macOS jobs. Workflow jobs that still run a
 Go-native suite call these `-go` names explicitly, so each workflow says
 which engine it uses.
 
+`make check-affected` is the pre-flight sized to a branch. It diffs the
+working tree against the merge base with `AFFECTED_BASE` (default
+`origin/HEAD`), untracked files included, and runs:
+
+- `make check-go`'s shell guards, with formatting limited to the changed Go files;
+- nogo over the changed packages and every package that imports them (`make lint-targets`);
+- `go test` over the changed packages, test targets that list a changed file, importers while
+  there are at most `AFFECTED_MAX_RDEP_TESTS` (5), and test targets that read a changed file
+  through a filegroup, such as the repository-wide scanners, while there are at most
+  `AFFECTED_MAX_READER_TESTS` (5) (`make test-go-pkgs`); a selected test target that `go test`
+  cannot run goes to `make test-bazel-targets`.
+
+A diff that touches the Go module, Bazel's module or workspace configuration,
+a `.bzl` file, `tools/`, `third_party/`, the Makefile, the linter
+configuration, the root BUILD file, or a BUILD file outside a Go package runs
+the full `make check-go` instead. The same holds for a Go file outside every
+package and for any selection step that fails. A changed package without a
+BUILD file fails the run until `make bazel-sync` writes one.
+`make check-affected AFFECTED_ACTION=plan` prints the selection without
+running it. The selector is `scripts/affected-preflight`.
+`GO_TEST_BUDGET` (default `15m`) bounds the `go test` step, and a clone
+without an `origin/HEAD` symref should pass `AFFECTED_BASE=origin/main`.
+
 `//go:build integration` tests outside `test/integration` run in the
 `integration-packages` lane, the Bazel form of `go test -tags integration`
 with `GC_FAST_UNIT=0`:
@@ -2843,7 +2866,7 @@ This table is rendered from `internal/testutil/providerledger` and checked by `b
 | `runtime.builtin.fake` | production_provider, reusable_double | `internal/runtime.Fake` | `runtime.Provider` | `internal/runtime.NewFake` | runtime.builtin/exact:fake; reusable: internal/runtime/fake.go | `runtime.Provider` | proved by internal/runtime/fake_conformance_test.go#TestFakeConformance |
 | `runtime.builtin.herdr` | production_provider | — | `runtime.Provider` | `internal/runtime/herdr.New` | runtime.builtin/exact:herdr | `runtime.Provider` | waived by ga-80po0c.3 through 2026-12-31: the full conformance run is an opt-in live journey (make test-herdr-live, or GC_FAST_UNIT=0) and skips in the unit lane, in short mode, and when the herdr executable is absent |
 | `runtime.builtin.hybrid` | production_provider | — | `runtime.Provider` | `cmd/gc.newHybridProvider` | runtime.builtin/exact:hybrid | `runtime.Provider` | waived by ga-80po0c.3 through 2026-12-26: cmd/gc.newHybridProvider is the selected registry construction boundary. It builds the K8s backend before it consults its routing predicate, so the shared runtime contract cannot run against the wrapper without a Kubernetes client configuration. Its tmux and K8s constructors are not claimed here; internal/runtime/hybrid.New is proved separately by runtime.composition.hybrid, and the wrapper's own conditional construction stays ungated. Renewed by owner decision 2026-10-05 to unblock gc 1.5.1 validation, and again on 2026-11-07; the underlying test gap must be fixed separately. |
-| `runtime.builtin.k8s` | production_provider | — | `runtime.Provider` | `internal/runtime/k8s.NewSeamBacked` | runtime.builtin/exact:k8s | `runtime.Provider` | waived by ga-80po0c.3 through 2026-12-16: no runnable harness proves NewSeamBacked() against a live Kubernetes API plus pod exec lifecycle; every k8s package test drives newProviderWithOps(fake) instead of the real constructor, and no kind/integration-tagged harness exists in internal/runtime/k8s. Renewed by owner decision 2026-11-07; the underlying test gap must be fixed separately. |
+| `runtime.builtin.k8s` | production_provider | — | `runtime.Provider` | `cmd/gc.k8sProviderFromSession` | runtime.builtin/exact:k8s | `runtime.Provider` | waived by ga-80po0c.3 through 2026-12-16: no runnable harness proves k8sProviderFromSession() against a live Kubernetes API plus pod exec lifecycle; focused secret-projection tests use fake K8s ops, and no kind/integration-tagged harness exists in internal/runtime/k8s. Renewed by owner decision 2026-11-07; the underlying test gap must be fixed separately. |
 | `runtime.builtin.ssh` | production_provider | — | `runtime.Provider` | `internal/runtime/ssh.NewSeamBacked` | runtime.builtin/prefix:ssh: | `runtime.Provider` | proved by internal/runtime/ssh/conformance_integration_test.go#TestSSHConformance (hermetic ssh-client boundary; real-client transport behavior (exit-255 collapse, BatchMode/known_hosts, interactive attach) not covered) |
 | `runtime.builtin.subprocess` | production_provider | — | `runtime.Provider` | `internal/runtime/subprocess.NewSeamBacked` | runtime.builtin/exact:subprocess | `runtime.Provider` | proved by internal/runtime/subprocess/seam_conformance_test.go#TestSubprocessDefaultDirSeamConformance |
 | `runtime.builtin.subprocess` | production_provider | — | `runtime.Provider` | `internal/runtime/subprocess.NewSeamBackedWithDir` | runtime.builtin/exact:subprocess | `runtime.Provider` | proved by internal/runtime/subprocess/seam_conformance_test.go#TestSubprocessSeamConformance |
