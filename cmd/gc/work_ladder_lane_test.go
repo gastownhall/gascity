@@ -2146,3 +2146,38 @@ func TestWorkLadderNudgesACollapsedSingletonSeat(t *testing.T) {
 		}
 	}
 }
+
+// ga-k9lrit (#5713): the end state the park leaves — a seat asleep, holding
+// the started claim it keeps, the claim gated on a person (await_type=human)
+// — is beyond the ladder. This pins existing behavior, it does not fix a bug:
+// the ladder's Decide step and its rate limit both require a running runtime
+// (Runtime==TriTrue), and a slept seat reads TriFalse, so two hours of passes
+// nudge nothing, recycle nothing, escalate nothing, and leave the claim with
+// its agent, still waiting.
+func TestWorkLadderLeavesAParkedHumanGateClaimAlone(t *testing.T) {
+	c := newLadderCity(t)
+	id := c.claim("waiting on a person")
+	if err := c.work.Update(id, beads.UpdateOpts{Metadata: map[string]string{beadmeta.AwaitTypeMetadataKey: "human"}}); err != nil {
+		t.Fatal(err)
+	}
+	c.setRow(map[string]string{
+		"state": "asleep", "sleep_reason": "idle", "slept_at": c.now.Format(time.RFC3339),
+		session.WorkStartedKey: session.EncodeWorkStarted(session.WorkStarted{Claims: []session.WorkStartedEntry{{Bead: id, Gen: 7, At: c.now.Add(-time.Hour).UTC(), Via: "claim"}}}),
+	})
+	if err := c.sp.Stop(ladderSeatName); err != nil {
+		t.Fatal(err)
+	}
+	c.run(2*time.Hour, 30*time.Second, nil)
+	if len(c.nudgedAt) != 0 || len(c.posted) != 0 || len(escalations(c)) != 0 || len(c.events(events.WorkReleased)) != 0 {
+		t.Fatalf("nudges %v, recycles %+v, escalations %v, releases %d: a slept seat holding a gated claim burns nothing",
+			c.nudgedAt, c.posted, escalations(c), len(c.events(events.WorkReleased)))
+	}
+	b, err := c.work.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Status != "in_progress" || b.Assignee != c.seat || b.Metadata[beadmeta.AwaitTypeMetadataKey] != "human" {
+		t.Fatalf("the gated step is %q %q await_type=%q, want it left in_progress with its agent, still awaiting a person",
+			b.Status, b.Assignee, b.Metadata[beadmeta.AwaitTypeMetadataKey])
+	}
+}
