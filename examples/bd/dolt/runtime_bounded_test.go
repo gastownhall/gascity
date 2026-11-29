@@ -37,6 +37,16 @@ import (
 // how a real target like `dolt` receives and reacts to signals.
 func runRunBoundedUnderPython3Fallback(t *testing.T, childScript string, extraEnv ...string) (int, string) {
 	t.Helper()
+	return runRunBoundedUnderPython3FallbackWithBound(t, 1, childScript, extraEnv...)
+}
+
+// runRunBoundedUnderPython3FallbackWithBound is
+// runRunBoundedUnderPython3Fallback with the run_bounded timeout, in
+// seconds, chosen by the caller. The timeout-path tests keep the 1s
+// default through the wrapper above; a test that does not exercise the
+// timeout passes a generous bound so a starved host cannot fire it.
+func runRunBoundedUnderPython3FallbackWithBound(t *testing.T, boundSeconds int, childScript string, extraEnv ...string) (int, string) {
+	t.Helper()
 
 	python3Path, err := exec.LookPath("python3")
 	if err != nil {
@@ -57,7 +67,7 @@ func runRunBoundedUnderPython3Fallback(t *testing.T, childScript string, extraEn
 	root := repoRoot(t)
 	cityPath := t.TempDir()
 	cmd := exec.Command("sh", "-c",
-		`. "$GC_PACK_DIR/assets/scripts/runtime.sh"; run_bounded 1 python3 `+shellQuote(childScript))
+		`. "$GC_PACK_DIR/assets/scripts/runtime.sh"; run_bounded `+strconv.Itoa(boundSeconds)+` python3 `+shellQuote(childScript))
 	cmd.Env = append(filteredEnv("GC_CITY_PATH", "GC_PACK_DIR", "GC_DOLT_PORT", "PATH"),
 		"GC_CITY_PATH="+cityPath,
 		"GC_PACK_DIR="+root,
@@ -191,6 +201,11 @@ time.sleep(30)
 // fds, and on stock macOS this fallback is run_bounded's only
 // implementation, so a child that exits normally must still have its
 // output and exit status reach the caller.
+//
+// This test asserts no timing, so it runs the child under a generous
+// bound: with the timeout-path tests' 1s input, python3 startup on a
+// loaded host could fire run_bounded's own timeout and turn the
+// expected exit 3 into 124.
 func TestRunBoundedPython3FallbackPassesThroughOutputAndExitCode(t *testing.T) {
 	dir := t.TempDir()
 	child := filepath.Join(dir, "child.py")
@@ -201,7 +216,7 @@ sys.stderr.write("to-stderr\n")
 sys.exit(3)
 `)
 
-	exitCode, out := runRunBoundedUnderPython3Fallback(t, child)
+	exitCode, out := runRunBoundedUnderPython3FallbackWithBound(t, 30, child)
 
 	if exitCode != 3 {
 		t.Fatalf("run_bounded exit code = %d, want 3 (child's own status)\noutput:\n%s", exitCode, out)
