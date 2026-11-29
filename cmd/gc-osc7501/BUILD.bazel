@@ -5,11 +5,29 @@ go_library(
     srcs = ["main.go"],
     importpath = "github.com/gastownhall/gascity/cmd/gc-osc7501",
     visibility = ["//visibility:private"],
-    deps = [
-        "//internal/runtime/programstatus",
-        "//internal/runtime/programstatus/relay",
-        "//internal/runtime/programstatus/tap",
-    ],
+    deps = select({
+        "@rules_go//go/platform:android": [
+            "//internal/runtime/programstatus",
+            "//internal/runtime/programstatus/relay",
+            "//internal/runtime/programstatus/tap",
+        ],
+        "@rules_go//go/platform:darwin": [
+            "//internal/runtime/programstatus",
+            "//internal/runtime/programstatus/relay",
+            "//internal/runtime/programstatus/tap",
+        ],
+        "@rules_go//go/platform:ios": [
+            "//internal/runtime/programstatus",
+            "//internal/runtime/programstatus/relay",
+            "//internal/runtime/programstatus/tap",
+        ],
+        "@rules_go//go/platform:linux": [
+            "//internal/runtime/programstatus",
+            "//internal/runtime/programstatus/relay",
+            "//internal/runtime/programstatus/tap",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 # The OSC 7501 companion ships next to gc (.goreleaser.yml, the Homebrew
