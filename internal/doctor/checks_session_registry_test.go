@@ -2,6 +2,8 @@ package doctor
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/agent"
@@ -149,4 +151,63 @@ func TestOrphanSessionsCheck_FixRereadsRegistry(t *testing.T) {
 	if !sp.IsRunning("worker-gcg-7") {
 		t.Error("session registered after Run was stopped by Fix: Fix must re-read the registry")
 	}
+}
+
+// AC-3: a registry that is nil or unreadable leaves both session checks unable
+// to tell which sessions the city accounts for: they report an error carrying
+// the registry failure, with no Details.
+func TestSessionChecks_UnreadableRegistryIsAnError(t *testing.T) {
+	registryErr := errors.New("session store unavailable")
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	newAgent := func(reg SessionRegistry) *AgentSessionsCheck {
+		return NewAgentSessionsCheck(cfg, "test", "", runtime.NewFake(), reg)
+	}
+	newOrphan := func(reg SessionRegistry) *OrphanSessionsCheck {
+		return NewOrphanSessionsCheck(cfg, "test", "", runtime.NewFake(), reg)
+	}
+	for _, tc := range []struct {
+		check   string
+		kind    string
+		run     func() *CheckResult
+		wantMsg string
+	}{
+		{"agent-sessions", "nil registry", func() *CheckResult { return newAgent(nil).Run(&CheckContext{}) }, errSessionRegistryNotConfigured.Error()},
+		{"agent-sessions", "unreadable registry", func() *CheckResult {
+			return newAgent(func() (map[string]string, error) { return nil, registryErr }).Run(&CheckContext{})
+		}, registryErr.Error()},
+		{"orphan-sessions", "nil registry", func() *CheckResult { return newOrphan(nil).Run(&CheckContext{}) }, errSessionRegistryNotConfigured.Error()},
+		{"orphan-sessions", "unreadable registry", func() *CheckResult {
+			return newOrphan(func() (map[string]string, error) { return nil, registryErr }).Run(&CheckContext{})
+		}, registryErr.Error()},
+	} {
+		t.Run(tc.check+" "+tc.kind, func(t *testing.T) {
+			r := tc.run()
+			if r.Status != StatusError {
+				t.Fatalf("status = %d, want Error; msg = %s", r.Status, r.Message)
+			}
+			if !strings.Contains(r.Message, tc.wantMsg) {
+				t.Fatalf("message = %q, want it to carry the registry failure %q", r.Message, tc.wantMsg)
+			}
+			if len(r.Details) != 0 {
+				t.Fatalf("details = %v, want none: an unreadable registry names no session", r.Details)
+			}
+		})
+	}
+	t.Run("orphan-sessions partial list and registry error is still an error", func(t *testing.T) {
+		sp := &partialListDoctorProvider{
+			Fake:    runtime.NewFake(),
+			listErr: &runtime.PartialListError{Err: errors.New("remote backend down")},
+		}
+		c := NewOrphanSessionsCheck(cfg, "test", "", sp, func() (map[string]string, error) { return nil, registryErr })
+		r := c.Run(&CheckContext{})
+		if r.Status != StatusError {
+			t.Fatalf("status = %d, want Error: a registry failure is not downgraded by a partial listing; msg = %s", r.Status, r.Message)
+		}
+		if !strings.Contains(r.Message, registryErr.Error()) {
+			t.Fatalf("message = %q, want it to carry the registry failure %q", r.Message, registryErr.Error())
+		}
+		if len(r.Details) != 0 {
+			t.Fatalf("details = %v, want none", r.Details)
+		}
+	})
 }
