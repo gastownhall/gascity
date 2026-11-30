@@ -352,6 +352,14 @@ func TestNativeBdProviderMirrorsTheScript(t *testing.T) {
 			},
 			want: [][]string{{"gc-beads-bd.sh", "die"}, {"dolt-fsync-stall.sh", "recover"}, {"unknown.sh", "unlisted"}},
 		},
+		{
+			name: "unknown_marker_naming_a_real_script_part",
+			mutate: func(f *nativeBdMirrorFixture) {
+				f.scripts["gc-beads-bd.sh"] += "\nlisted_nowhere() {\n  body\n}\n"
+				f.source += "// mirrors: gc-beads-bd.sh listed_nowhere\n"
+			},
+			want: [][]string{{"gc-beads-bd.sh", "listed_nowhere"}},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
