@@ -94,3 +94,59 @@ func TestOrphanSessionsCheck_RegisteredSessionsAreExpected(t *testing.T) {
 		}
 	})
 }
+
+// AC-2: with no controller running, Fix stops only the one session nothing
+// accounts for — never the legacy name, the registered pool instance, or the
+// registered s-<id> session.
+func TestOrphanSessionsCheck_FixStopsOnlyUnaccounted(t *testing.T) {
+	sp := runtime.NewFake()
+	legacy := agent.SessionNameFor("test", "worker", "")
+	startRuntimeSessions(t, sp, legacy, "worker-gcg-7", "s-gcg-9", "stray-session")
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	registry := staticSessionRegistry(map[string]string{"worker-gcg-7": "worker", "s-gcg-9": "worker"})
+	c := NewOrphanSessionsCheck(cfg, "test", "", sp, registry)
+	if err := c.Fix(&CheckContext{CityPath: t.TempDir()}); err != nil {
+		t.Fatalf("Fix() error = %v, want nil", err)
+	}
+	if sp.IsRunning("stray-session") {
+		t.Error("unaccounted session still running after Fix")
+	}
+	for _, name := range []string{legacy, "worker-gcg-7", "s-gcg-9"} {
+		if n := sp.CountCalls("Stop", name); n != 0 {
+			t.Errorf("Stop(%q) called %d times, want 0: an accounted-for session must not be stopped", name, n)
+		}
+		if !sp.IsRunning(name) {
+			t.Errorf("accounted-for session %q stopped by Fix", name)
+		}
+	}
+	if n := sp.CountCalls("Stop", "stray-session"); n != 1 {
+		t.Errorf("Stop(stray-session) called %d times, want 1", n)
+	}
+}
+
+// Fix re-reads the registry: a session registered between Run and Fix (a
+// session row is written before its runtime starts) is not stopped by Fix even
+// though Run flagged it.
+func TestOrphanSessionsCheck_FixRereadsRegistry(t *testing.T) {
+	sp := runtime.NewFake()
+	startRuntimeSessions(t, sp, "worker-gcg-7")
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	calls := 0
+	registry := func() (map[string]string, error) {
+		calls++
+		if calls == 1 {
+			return map[string]string{}, nil // Run: nothing registered yet
+		}
+		return map[string]string{"worker-gcg-7": "worker"}, nil // Fix: the row landed
+	}
+	c := NewOrphanSessionsCheck(cfg, "test", "", sp, registry)
+	if r := c.Run(&CheckContext{}); r.Status != StatusWarning {
+		t.Fatalf("Run status = %d, want Warning naming the unregistered session; msg = %s", r.Status, r.Message)
+	}
+	if err := c.Fix(&CheckContext{CityPath: t.TempDir()}); err != nil {
+		t.Fatalf("Fix() error = %v, want nil", err)
+	}
+	if !sp.IsRunning("worker-gcg-7") {
+		t.Error("session registered after Run was stopped by Fix: Fix must re-read the registry")
+	}
+}
