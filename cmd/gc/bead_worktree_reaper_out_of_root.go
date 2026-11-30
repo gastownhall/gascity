@@ -17,8 +17,19 @@ import (
 // Why the reaper keeps a worktree outside the rig's .gc/worktrees/<rig>/ root
 // before any reap gate runs.
 const (
-	reapReasonUnattributed = "unattributed" // the worktree's name carries no bead ID
+	reapReasonUnattributed      = "unattributed"       // the worktree's name carries no bead ID
+	reapReasonLookupFailed      = "lookup failed"      // the rig's store did not return the named bead
+	reapReasonOwnershipUnproven = "ownership unproven" // the closed bead's work-dir metadata does not name the worktree
 )
+
+// outOfRootVerdict is what the reaper does with one worktree outside the
+// rig's .gc/worktrees/<rig>/ root.
+type outOfRootVerdict struct {
+	ignore bool   // leave the worktree alone without a report
+	beadID string // the bead the worktree's name points at, when known
+	reason string // non-empty: keep the worktree and report why
+	detail string // what produced reason, for the log line only
+}
 
 // outOfRootWorktrees classifies, for one rig's reap pass, the worktrees its
 // repository registers outside the rig's .gc/worktrees/<rig>/ root, such as
@@ -31,27 +42,28 @@ type outOfRootWorktrees struct {
 }
 
 // classify decides what the reaper does with path, looking beads up with get
-// in the rig's store. ok is false when the reaper leaves path alone without
-// a report; a non-empty reason means it keeps path and reports why;
-// otherwise beadID is the closed bead that owns path, a reap candidate.
-func (o outOfRootWorktrees) classify(path string, get func(id string) (beads.Bead, error)) (beadID, reason string, ok bool) {
+// in the rig's store. A verdict that neither ignores nor keeps path names
+// the closed bead that owns it: a reap candidate.
+func (o outOfRootWorktrees) classify(path string, get func(id string) (beads.Bead, error)) outOfRootVerdict {
 	if o.sharedCheckout(path) {
-		return "", "", false
+		return outOfRootVerdict{ignore: true}
 	}
 	// Attribution reads the leaf only: with no root to bound it, a parent
 	// climb could name a bead from any ancestor directory.
-	beadID = extractBeadIDFromWorktreeName(o.cfg, filepath.Base(path))
+	beadID := extractBeadIDFromWorktreeName(o.cfg, filepath.Base(path))
 	if beadID == "" {
-		return "", reapReasonUnattributed, true
+		return outOfRootVerdict{reason: reapReasonUnattributed}
 	}
 	b, err := get(beadID)
-	if err != nil || b.Status != "closed" {
-		return "", "", false
+	switch {
+	case err != nil:
+		return outOfRootVerdict{beadID: beadID, reason: reapReasonLookupFailed, detail: err.Error()}
+	case b.Status != "closed":
+		return outOfRootVerdict{ignore: true}
+	case !beadOwnsWorkDir(b, o.cityPath, path):
+		return outOfRootVerdict{beadID: beadID, reason: reapReasonOwnershipUnproven}
 	}
-	if !beadOwnsWorkDir(b, o.cityPath, path) {
-		return "", "", false
-	}
-	return beadID, "", true
+	return outOfRootVerdict{beadID: beadID}
 }
 
 // sharedCheckout reports whether path is the city, a configured rig checkout,
@@ -71,24 +83,25 @@ func (o outOfRootWorktrees) sharedCheckout(path string) bool {
 	return false
 }
 
-// reportProtected lists d in report as kept and, when the skip is news to
-// skips, logs it and emits bead.worktree.reap_skipped.
-func reportProtected(report *reapReport, skips *reapSkipTracker, rec events.Recorder, stderr io.Writer, d reapDecision) {
-	if skips.shouldSurface(d.Path, d.Reason) {
+// protectOutOfRoot lists path in report as kept for v.reason and, when the
+// skip is news to skips, logs it and emits bead.worktree.reap_skipped.
+func protectOutOfRoot(report *reapReport, skips *reapSkipTracker, rec events.Recorder, stderr io.Writer, v outOfRootVerdict, path, rigName string) {
+	if skips.shouldSurface(path, v.reason) {
 		owner := "no bead"
-		if d.BeadID != "" {
-			owner = "bead " + d.BeadID
+		if v.beadID != "" {
+			owner = "bead " + v.beadID
 		}
-		fmt.Fprintf(stderr, "reapClosedBeadWorktrees: protecting %s (%s: %s)\n", d.Path, owner, d.Reason) //nolint:errcheck
-		recordReapSkipped(rec, d.BeadID, d.Path, d.Rig, d.Reason)
+		why := v.reason
+		if v.detail != "" {
+			why += ": " + v.detail
+		}
+		fmt.Fprintf(stderr, "reapClosedBeadWorktrees: protecting %s (%s: %s)\n", path, owner, why) //nolint:errcheck
+		recordReapSkipped(rec, v.beadID, path, rigName, v.reason)
 	}
-	report.Protected = append(report.Protected, d)
-}
-
-// protectOutOfRoot keeps path for reason, recording the branch it holds.
-func protectOutOfRoot(report *reapReport, skips *reapSkipTracker, rec events.Recorder, stderr io.Writer, beadID, path, rigName, reason string) {
 	branch, _ := git.New(path).CurrentBranch()
-	reportProtected(report, skips, rec, stderr, reapDecision{BeadID: beadID, Path: path, Rig: rigName, Branch: branch, Reason: reason})
+	report.Protected = append(report.Protected, reapDecision{
+		BeadID: v.beadID, Path: path, Rig: rigName, Branch: branch, Reason: v.reason,
+	})
 }
 
 // beadOwnsWorkDir reports whether b's gc.work_dir, legacy work_dir or

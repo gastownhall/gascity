@@ -210,15 +210,15 @@ func reapClosedBeadWorktrees(
 					continue
 				}
 			} else {
-				id, reason, ok := outOfRoot.classify(worktreePath, store.Get)
-				if !ok {
+				verdict := outOfRoot.classify(worktreePath, store.Get)
+				if verdict.ignore {
 					continue
 				}
-				if reason != "" {
-					protectOutOfRoot(&report, skips, rec, stderr, id, worktreePath, rigName, reason)
+				if verdict.reason != "" {
+					protectOutOfRoot(&report, skips, rec, stderr, verdict, worktreePath, rigName)
 					continue
 				}
-				beadID = id
+				beadID = verdict.beadID
 			}
 
 			// Freshness quarantine (FR-5): a worktree younger than the

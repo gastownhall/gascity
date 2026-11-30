@@ -156,3 +156,90 @@ func TestReapClosedBeadWorktrees_ProtectsUnattributedOutOfRootWorktree(t *testin
 		}
 	}
 }
+
+// TestReapClosedBeadWorktrees_OutOfRootNeedsOwnershipProof: outside
+// .gc/worktrees/<rig>/, a leaf naming a closed bead never authorizes removal
+// by itself. The bead's gc.work_dir, work_dir or gc.salvage_work_dir must
+// name the path; otherwise the tree is kept as ownership unproven. A bead the
+// store cannot return is kept as lookup failed, and an open bead's tree is
+// left alone without a report, as in-root.
+func TestReapClosedBeadWorktrees_OutOfRootNeedsOwnershipProof(t *testing.T) {
+	const beadID = "ga-own001"
+	cases := []struct {
+		name       string
+		bead       func(wt string) *beads.Bead
+		wantReaped bool
+		wantReason string // "" with !wantReaped: neither reaped nor reported
+	}{
+		{
+			name:       "closed bead naming no work dir",
+			bead:       func(string) *beads.Bead { return &beads.Bead{ID: beadID, Status: "closed"} },
+			wantReason: "ownership unproven",
+		},
+		{
+			name: "closed bead naming another work dir",
+			bead: func(wt string) *beads.Bead {
+				return &beads.Bead{ID: beadID, Status: "closed", Metadata: map[string]string{
+					"gc.work_dir": filepath.Join(filepath.Dir(wt), "elsewhere"),
+				}}
+			},
+			wantReason: "ownership unproven",
+		},
+		{
+			name:       "bead missing from the store",
+			bead:       func(string) *beads.Bead { return nil },
+			wantReason: "lookup failed",
+		},
+		{
+			name: "closed bead whose salvage work dir names the tree",
+			bead: func(wt string) *beads.Bead {
+				return &beads.Bead{ID: beadID, Status: "closed", Metadata: map[string]string{"gc.salvage_work_dir": wt}}
+			},
+			wantReaped: true,
+		},
+		{
+			name: "open bead naming the tree",
+			bead: func(wt string) *beads.Bead {
+				return &beads.Bead{ID: beadID, Status: "open", Metadata: map[string]string{"work_dir": wt}}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath, rigRoot := initReapRig(t)
+			wt := addOutOfRootWorktree(t, rigRoot, filepath.Join(t.TempDir(), "agent", "worktrees", beadID))
+			var seed []beads.Bead
+			if b := tc.bead(wt); b != nil {
+				seed = append(seed, *b)
+			}
+			store := beads.NewMemStoreFrom(1, seed, nil)
+			injectLiveness(t, liveWorktreeState{scanned: true})
+			fake := events.NewFake()
+
+			var stderr bytes.Buffer
+			report := reapClosedBeadWorktrees(cityPath, reapTestConfig(rigRoot), map[string]beads.Store{reapTestRigName: store}, nil, false, fake, newReapSkipTracker(), &stderr)
+
+			switch {
+			case tc.wantReaped:
+				if len(report.Reaped) != 1 || report.Reaped[0].BeadID != beadID {
+					t.Fatalf("Reaped = %+v, want exactly %s\nProtected = %+v\nstderr:\n%s", report.Reaped, beadID, report.Protected, stderr.String())
+				}
+				if _, err := os.Stat(wt); !os.IsNotExist(err) {
+					t.Fatalf("worktree %s still present after reap (stat err=%v)", wt, err)
+				}
+			case tc.wantReason != "":
+				assertKeptAndProtected(t, report, fake, wt, reasonIs(tc.wantReason), 1, stderr.String())
+				if got := protectedFor(report, wt)[0].BeadID; got != beadID {
+					t.Fatalf("protected BeadID = %q, want %q", got, beadID)
+				}
+			default:
+				if len(report.Reaped) != 0 || len(report.Protected) != 0 || len(skipReasonsFor(t, fake, wt)) != 0 {
+					t.Fatalf("open bead's tree was acted on or reported: Reaped=%+v Protected=%+v", report.Reaped, report.Protected)
+				}
+				if _, err := os.Stat(wt); err != nil {
+					t.Fatalf("worktree %s removed or unstattable: %v", wt, err)
+				}
+			}
+		})
+	}
+}
