@@ -11,6 +11,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 )
 
 // The claim-time class routing unit rows. The split-topology conformance suite
@@ -834,5 +835,64 @@ func TestClaimRouteHoldsKeepsTheAuthorityLegOnACensusCleanBinding(t *testing.T) 
 	}
 	if counter.gets != 1 {
 		t.Errorf("the claim route read the class binding %d time(s) for an id only that binding can mint, want exactly 1: zero means a clean census retired the authority leg, which nothing may do, and more than one means the probe is being repeated", counter.gets)
+	}
+}
+
+// TestHookClaimRouteRecordsClaimGeneration reproduces #8960 on a split city: a
+// hook claim of a graph step resident in the class binding must record the next
+// gc.claim_generation, the claimant and the session identity in the one fenced
+// write it makes through the route's graph front door.
+func TestHookClaimRouteRecordsClaimGeneration(t *testing.T) {
+	sqlite := newClaimRouteClassStore(t)
+	mintClaimRouteBead(t, sqlite, "gcg-8960", map[string]string{
+		beadmeta.RootBeadIDMetadataKey: "gcg-root",
+		beadmeta.StepIDMetadataKey:     "build",
+	})
+	class := beadstest.NewOpRecordingStore(sqlite)
+	route := newClaimRouteFor(t, class)
+	observed, err := class.Get("gcg-8960")
+	if err != nil {
+		t.Fatalf("observing the minted step: %v", err)
+	}
+	class.Reset()
+
+	claimed, ok, err := route.claim(hookClaimRequest{
+		Observed: observed,
+		Actor:    "worker-1",
+		Identity: map[string]string{
+			beadmeta.SessionIDMetadataKey:   "mc-sess1",
+			beadmeta.SessionNameMetadataKey: "worker-1",
+		},
+	})
+	if err != nil || !ok {
+		t.Fatalf("route.claim = (ok=%v, err=%v), want a won claim", ok, err)
+	}
+	if claimed.Assignee != "worker-1" {
+		t.Fatalf("claimed assignee = %q, want worker-1", claimed.Assignee)
+	}
+	var writes []string
+	for _, op := range class.Ops() {
+		if op.Kind != beadstest.OpGet {
+			writes = append(writes, op.Kind)
+		}
+	}
+	if want := []string{beadstest.OpUpdateIfMatch}; !slices.Equal(writes, want) {
+		t.Fatalf("class binding writes = %q, want exactly %q", writes, want)
+	}
+	current, err := sqlite.Get("gcg-8960")
+	if err != nil {
+		t.Fatalf("re-reading the claimed step: %v", err)
+	}
+	if current.Status != "in_progress" || current.Assignee != "worker-1" {
+		t.Fatalf("claimed step status=%q assignee=%q, want in_progress/worker-1", current.Status, current.Assignee)
+	}
+	for key, want := range map[string]string{
+		beadmeta.ClaimGenerationMetadataKey: "1",
+		beadmeta.SessionIDMetadataKey:       "mc-sess1",
+		beadmeta.SessionNameMetadataKey:     "worker-1",
+	} {
+		if got := current.Metadata[key]; got != want {
+			t.Errorf("after a hook claim %s = %q, want %q", key, got, want)
+		}
 	}
 }
