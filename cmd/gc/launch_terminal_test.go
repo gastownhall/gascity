@@ -176,15 +176,20 @@ provider = "codex"
 }
 
 // resolveOnRuntimes resolves agent on sessionRuntime and on the default
-// runtime with the same providers, failing on any error.
-func resolveOnRuntimes(t *testing.T, sessionRuntime string, providers map[string]config.ProviderSpec, agent *config.Agent) (onRuntime, onDefault TemplateParams) {
+// runtime with the same workspace and providers, failing on any error.
+func resolveOnRuntimes(t *testing.T, sessionRuntime string, ws config.Workspace, providers map[string]config.ProviderSpec, agent *config.Agent) (onRuntime, onDefault TemplateParams) {
 	t.Helper()
+	resolve := func(sessionRuntime string) (TemplateParams, error) {
+		p := codexTerminalBuildParams(t, sessionRuntime, providers)
+		p.workspace = &ws
+		return resolveTemplate(p, agent, agent.QualifiedName(), nil)
+	}
 	var err error
-	onRuntime, err = resolveTemplate(codexTerminalBuildParams(t, sessionRuntime, providers), agent, agent.QualifiedName(), nil)
+	onRuntime, err = resolve(sessionRuntime)
 	if err != nil {
 		t.Fatalf("resolveTemplate on runtime %q: %v", sessionRuntime, err)
 	}
-	onDefault, err = resolveTemplate(codexTerminalBuildParams(t, "", providers), agent, agent.QualifiedName(), nil)
+	onDefault, err = resolve("")
 	if err != nil {
 		t.Fatalf("resolveTemplate on the default runtime: %v", err)
 	}
@@ -209,7 +214,7 @@ func TestResolveTemplate_ACPSessionOnSubprocessIsNotRefused(t *testing.T) {
 			agent := codexTerminalAgent(tc.provider)
 			agent.Session = config.SessionTransportACP
 
-			tp, onDefault := resolveOnRuntimes(t, "subprocess", tc.providers, agent)
+			tp, onDefault := resolveOnRuntimes(t, "subprocess", config.Workspace{}, tc.providers, agent)
 			if !tp.IsACP || tp.Command != onDefault.Command {
 				t.Fatalf("subprocess resolve = (acp %v, %q), want the default runtime's (acp %v, %q)", tp.IsACP, tp.Command, onDefault.IsACP, onDefault.Command)
 			}
@@ -218,6 +223,36 @@ func TestResolveTemplate_ACPSessionOnSubprocessIsNotRefused(t *testing.T) {
 			bp.sp = sessionauto.New(runtime.NewFake(), &transportCapableSessionProvider{Fake: runtime.NewFake()})
 			if err := validateAgentSessionTransportForBuild(bp, agent, agent.QualifiedName()); err != nil {
 				t.Fatalf("validateAgentSessionTransport = %v, want nil for an ACP session", err)
+			}
+		})
+	}
+}
+
+func TestResolveTemplate_CodexHeadlessLaunchOnSubprocessIsNotRefused(t *testing.T) {
+	headless := builtinProviderAliasesForTest("codex")
+	spec := headless["codex"]
+	spec.RequiresTerminal = boolPtr(false)
+	headless["codex"] = spec
+	for _, tc := range []struct {
+		name      string
+		ws        config.Workspace
+		providers map[string]config.ProviderSpec
+		agentCmd  string
+		want      string
+	}{
+		{name: "requires_terminal false", providers: headless},
+		{name: "workspace start_command", ws: config.Workspace{StartCommand: "codex exec --json"}, providers: builtinProviderAliasesForTest("codex"), want: "codex exec --json"},
+		{name: "agent start_command", providers: builtinProviderAliasesForTest("codex"), agentCmd: "codex exec --json", want: "codex exec --json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := codexTerminalAgent("codex")
+			agent.StartCommand = tc.agentCmd
+			tp, onDefault := resolveOnRuntimes(t, "subprocess", tc.ws, tc.providers, agent)
+			if tp.Command != onDefault.Command || tp.IsACP {
+				t.Fatalf("subprocess command = %q (acp %v), want the default runtime's %q", tp.Command, tp.IsACP, onDefault.Command)
+			}
+			if tc.want != "" && !strings.HasPrefix(tp.Command, tc.want) {
+				t.Fatalf("command = %q, want the start_command %q", tp.Command, tc.want)
 			}
 		})
 	}
