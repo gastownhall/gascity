@@ -233,3 +233,22 @@ func TestExecutePlannedStartsReprimesFreshIncarnationAfterDrain(t *testing.T) {
 		t.Fatalf("Env[%s] = %q, want %q", startupPromptDeliveredEnv, got, "1")
 	}
 }
+
+// TestExecutePlannedStartsReprimesFreshIncarnationAfterDrain_RestampsMarkers
+// pins that the fresh incarnation re-stamps its own priming markers at commit:
+// primed_at moves to this launch's commit time and prompt_hash to the current
+// template prompt, so neither carries over from the previous incarnation.
+func TestExecutePlannedStartsReprimesFreshIncarnationAfterDrain_RestampsMarkers(t *testing.T) {
+	wake := runDrainedPrimedWake(t, "")
+
+	updated, err := wake.store.Get(wake.sessionID)
+	if err != nil {
+		t.Fatalf("Get(session): %v", err)
+	}
+	if got, want := updated.Metadata["primed_at"], wake.commitTime.UTC().Format(time.RFC3339); got != want {
+		t.Fatalf("primed_at = %q, want this launch's commit time %q (previous incarnation stamped %q)", got, want, wake.oldPrimedAt)
+	}
+	if got, want := updated.Metadata["prompt_hash"], sessionpkg.PromptHash(drainedPrimedPrompt); got != want {
+		t.Fatalf("prompt_hash = %q, want hash of the current template prompt %q (previous incarnation stamped %q)", got, want, wake.oldHash)
+	}
+}
