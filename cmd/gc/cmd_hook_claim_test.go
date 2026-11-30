@@ -916,3 +916,51 @@ func TestHookClaimFreshTierRefusesMovedStep(t *testing.T) {
 		}
 	})
 }
+
+// claimRacingStore lets a rival session claim one bead between this session's
+// fencing read and its write.
+type claimRacingStore struct {
+	*beads.MemStore
+	id, rival string
+	raced     bool
+}
+
+func (s *claimRacingStore) Get(id string) (beads.Bead, error) {
+	b, err := s.MemStore.Get(id)
+	if err == nil && id == s.id && !s.raced {
+		s.raced = true
+		status := "in_progress"
+		if uerr := s.Update(id, beads.UpdateOpts{Status: &status, Assignee: &s.rival}); uerr != nil {
+			return beads.Bead{}, uerr
+		}
+	}
+	return b, err
+}
+
+// TestHookClaimFreshTierRefusesAssigneeTakenAfterRead pins AC-4: a candidate a
+// rival session claims after this session read it is left to the rival, and
+// the rejection names the rival as the holder.
+func TestHookClaimFreshTierRefusesAssigneeTakenAfterRead(t *testing.T) {
+	store := beads.NewMemStore()
+	racer := &claimRacingStore{MemStore: store, rival: "worker-2"}
+	f := newFencedHookClaim(store, func(*beads.MemStore) beads.Store { return racer })
+	work := f.seed(t, "build")
+	racer.id = work.ID
+
+	result, stderr := f.run(t, work)
+	if result.Action != "drain" || result.Reason != hookClaimReasonNoWork {
+		t.Fatalf("result = %+v, want drain/%s; stderr=%s", result, hookClaimReasonNoWork, stderr)
+	}
+	if !racer.raced {
+		t.Fatal("the rival never claimed: the claim did not read the bead before writing")
+	}
+	if writes := f.writesTo(work.ID); len(writes) != 0 {
+		t.Fatalf("this session wrote %q to the rival's bead", writes)
+	}
+	if got := f.mustGet(t, work.ID); got.Assignee != "worker-2" || got.Metadata[beadmeta.SessionIDMetadataKey] != "" {
+		t.Fatalf("bead assignee=%q session=%q, want worker-2 and no session stamp from this session", got.Assignee, got.Metadata[beadmeta.SessionIDMetadataKey])
+	}
+	if want := []fencedHookClaimRejection{{beadID: work.ID, holder: "worker-2"}}; !reflect.DeepEqual(f.rejected, want) {
+		t.Fatalf("claim rejections = %+v, want %+v", f.rejected, want)
+	}
+}
