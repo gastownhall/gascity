@@ -30,7 +30,7 @@ type LookPathFunc func(string) (string, error)
 //  4. Merge agent-level overrides: non-zero agent fields replace base spec fields
 //     (env merges additively — agent env adds to/overrides base env)
 //     4b. workspace.StartCommand overrides command (preserves provider settings,
-//     clears Args/OptionsSchema/EffectiveDefaults)
+//     clears Args/OptionsSchema/EffectiveDefaults/ProgramStatus/RequiresTerminal)
 //  5. Default prompt_mode to "arg" if still empty
 func ResolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]ProviderSpec, lookPath LookPathFunc) (*ResolvedProvider, error) {
 	// Step 1: agent.StartCommand is the escape hatch.
@@ -114,9 +114,10 @@ func ResolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]Provi
 		resolved.ACPOmittedArgs = nil
 		resolved.OptionsSchema = nil
 		resolved.EffectiveDefaults = nil
-		// The provider's program-status declaration describes the provider's
-		// program, not the operator's replacement command line.
+		// The provider's program-status and terminal declarations describe
+		// the provider's program, not the operator's replacement command line.
 		resolved.ProgramStatus = ProgramStatusBinding{}
+		resolved.RequiresTerminal = false
 	}
 
 	// Step 5: default prompt_mode.
