@@ -2875,6 +2875,21 @@ func TestBdStoreReadyExcludesDependentOfVerdictlessScopeBody(t *testing.T) {
 	}
 }
 
+// TestBdStoreReadyKeepsDependentOfSettledScopeBody is the paired negative: a
+// scope body the dispatcher settled carries gc.outcome, and its dependent
+// (teardown) is ready whatever that verdict is.
+func TestBdStoreReadyKeepsDependentOfSettledScopeBody(t *testing.T) {
+	runner, _ := bdStoreWorkOutcomeReadyRunner(`,"metadata":{"gc.kind":"scope","gc.scope_role":"body","gc.step_ref":"mol-scoped-work.body","gc.outcome":"fail"}`)
+	s := beads.NewBdStore("/city", runner)
+	got, err := s.Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != "bd-dependent" {
+		t.Fatalf("Ready() = %+v, want [bd-dependent]: a scope body closed with a verdict must satisfy its dependent", got)
+	}
+}
+
 func TestBdStoreReadyEmpty(t *testing.T) {
 	runner := fakeRunner(map[string]struct {
 		out []byte
