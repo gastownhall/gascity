@@ -1382,7 +1382,8 @@ type tickPass struct {
 	dirtyCleared          bool
 	// completed marks a pass that ran to its end, or that the FS-pressure
 	// gate ended early on purpose: its trace cycle closes completed.
-	completed bool
+	completed         bool
+	fsPressureSkipped bool
 
 	sessionBeads *sessionBeadSnapshot
 	inv          *runtimeInventoryView
@@ -1514,7 +1515,7 @@ func (cr *CityRuntime) tick(
 		}
 	}()
 	stopReadCounts := cr.traceTickBDReads(p.trace)
-	defer stopReadCounts()
+	defer func() { stopReadCounts(p.fsPressureSkipped) }()
 	// Under v2 every maintenance tick, however it ends, records the pass.
 	defer func() {
 		if cr.runsV2() {
@@ -1622,6 +1623,7 @@ func (cr *CityRuntime) tickConfigReload(p *tickPass) bool {
 func (cr *CityRuntime) tickFSPressureGate(p *tickPass) bool {
 	if !p.configChanged && cr.shouldSkipTickForFSPressure(p.trace, p.trigger) {
 		cr.processConvergenceRequests(p.ctx)
+		p.fsPressureSkipped = true
 		p.completed = true
 		return true
 	}
@@ -3679,9 +3681,17 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 	// healed-then-closed session under its post-heal/closed state) — MORE accurate
 	// than a store reload, which excludes closed history.
 	cr.recordReconcileTraceResults(trace, sessionBeads.OpenInfos(), recordPhase)
-	// Reconciliation folds its writes into this snapshot. Both nudge consumers
-	// can use that view; their authoritative delivery/claim checks remain live.
+	// Reconciliation folds its writes into this snapshot. On ordinary ticks both
+	// nudge consumers reuse it; delivery and claim checks remain live.
 	dispatchSessionBeads := sessionBeads.openSnapshotForDispatch()
+	if bootReconcile {
+		// Startup preserves its legacy post-reconcile store read.
+		var err error
+		dispatchSessionBeads, err = loadSessionBeadSnapshot(sessStore)
+		if err != nil {
+			fmt.Fprintf(cr.stderr, "%s: loading post-reconcile session snapshot: %v\n", cr.logPrefix, err) //nolint:errcheck
+		}
+	}
 	phaseStart = time.Now()
 	if dispatchSessionBeads != nil && dispatchSessionBeads.LoadError() == nil {
 		if nudgeErr := dispatchReadyWaitNudgesWithSnapshot(cr.cityPath, cr.cfg, sessionpkg.NewStore(sessStore), cr.nudgesBeadStore(), time.Now(), dispatchSessionBeads); nudgeErr != nil {

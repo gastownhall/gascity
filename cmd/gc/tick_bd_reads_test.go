@@ -64,7 +64,7 @@ func TestTickBDReadTraceCounts(t *testing.T) {
 		if i == 0 {
 			cr.loadSessionBeadSnapshot()
 		}
-		stop()
+		stop(false)
 		if err := cycle.End(TraceCompletionCompleted, nil); err != nil {
 			t.Fatal(err)
 		}

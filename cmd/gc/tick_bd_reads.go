@@ -10,11 +10,11 @@ import (
 // to the same stores, rather than attributing process-wide deltas to one city.
 // The caller on each count identifies where those read attempts originated.
 // It observes the runner boundary, so native/cache hits cost zero bd reads.
-func (cr *CityRuntime) traceTickBDReads(trace *sessionReconcilerTraceCycle) func() {
+func (cr *CityRuntime) traceTickBDReads(trace *sessionReconcilerTraceCycle) func(bool) {
 	if trace == nil {
-		return func() {}
+		return func(bool) {}
 	}
-	stores := []beads.Store{cr.cityBeadStore()}
+	stores := []beads.Store{cr.cityBeadStore()} // residency:allow — enumerates opened stores for trace counters, not ownership
 	// These are the opened physical stores, before class handles. Looking up
 	// runner directories here performs no class read and creates no scoped clone.
 	if cr.storageRoutes != nil {
@@ -22,7 +22,7 @@ func (cr *CityRuntime) traceTickBDReads(trace *sessionReconcilerTraceCycle) func
 			stores = append(stores, store)
 		}
 	}
-	for _, store := range cr.rigBeadStores() {
+	for _, store := range cr.rigBeadStores() { // residency:allow — enumerates opened stores for trace counters, not ownership
 		stores = append(stores, store)
 	}
 	var dirs []string
@@ -33,8 +33,11 @@ func (cr *CityRuntime) traceTickBDReads(trace *sessionReconcilerTraceCycle) func
 	}
 	counts := beads.BeginBDReadCounts(dirs)
 	start := time.Now()
-	return func() {
+	return func(skipped bool) {
 		rows := counts.Stop()
+		if skipped {
+			return
+		}
 		total := 0
 		for _, row := range rows {
 			total += row.Count
