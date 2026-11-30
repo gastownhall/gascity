@@ -1,3 +1,5 @@
+//go:build linux || darwin
+
 // Command osc7501emitter is a scripted fake agent program for OSC 7501
 // conformance tests: it writes Program Status Protocol sequences to its
 // terminal as a line script directs (see package emit for the steps).

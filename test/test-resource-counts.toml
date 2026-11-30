@@ -2685,6 +2685,12 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/runtime/k8s/hostenv_credentials_test.go"
+resource = "subprocess"
+calls = 1
+medium = 1
+
+[[count]]
 path = "internal/runtime/k8s/pod_prompt_test.go"
 resource = "subprocess"
 calls = 1
@@ -2773,9 +2779,14 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/runtime/runtimecapability/runner_onfirstop_unix_test.go"
+resource = "listener_helper"
+calls = 1
+
+[[count]]
 path = "internal/runtime/runtimecapability/runner_test.go"
 resource = "listener_helper"
-calls = 2
+calls = 1
 
 [[count]]
 path = "internal/runtime/runtimecontract/runner_test.go"
