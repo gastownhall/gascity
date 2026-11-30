@@ -249,3 +249,65 @@ func TestExecutePlannedStartsReprimesFreshIncarnationAfterDrain(t *testing.T) {
 		t.Errorf("stored prompt_hash = %q, want hash of the current prompt %q", got, want)
 	}
 }
+
+// TestExecutePlannedStartsResumedIncarnationNudgesPromptOnce is the #5238
+// companion: the same drained, previously primed bead woken with a live
+// session_key whose transcript is present resumes the continued conversation.
+// The startup prompt then rides only the post-start nudge — never argv, so
+// it is not submitted as a duplicate turn — and the commit leaves the
+// previous incarnation's priming confirmation pair untouched, because a
+// resume delivers no fresh priming. This test swaps the staleResumeKeyProbe
+// package var, so it must not run in parallel with other probe users.
+func TestExecutePlannedStartsResumedIncarnationNudgesPromptOnce(t *testing.T) {
+	stubTranscript(t, true)
+	store := beads.NewMemStore()
+	clk := &clock.Fake{Time: time.Date(2026, 4, 7, 12, 0, 0, 0, time.UTC)}
+	session, err := store.Create(beads.Bead{
+		Title:    "witness",
+		Type:     sessionBeadType,
+		Labels:   []string{sessionBeadLabel},
+		Metadata: drainedWitnessMetadata(clk, "thread-1"),
+	})
+	if err != nil {
+		t.Fatalf("Create(session): %v", err)
+	}
+	preWake, err := store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("Get(session) before wake: %v", err)
+	}
+
+	startCfg, woken, starts := runWitnessPlannedStart(t, store, witnessTemplateParams(t.TempDir()), session, clk)
+	if woken != 1 {
+		t.Fatalf("woken = %d, want 1", woken)
+	}
+	if starts != 1 || startCfg == nil {
+		t.Fatalf("Start calls for witness = %d, want exactly 1 (cfg=%v)", starts, startCfg)
+	}
+	if got, want := startCfg.Command, "codex resume thread-1"; got != want {
+		t.Fatalf("Start command = %q, want resumed %q", got, want)
+	}
+	if startCfg.PromptSuffix != "" || startCfg.PromptFlag != "" {
+		t.Fatalf("resume must not carry the prompt on argv, PromptSuffix = %q, PromptFlag = %q", startCfg.PromptSuffix, startCfg.PromptFlag)
+	}
+	if got := witnessPromptOccurrences(startCfg); got != 1 {
+		t.Fatalf("startup prompt occurrences across PromptSuffix/PromptFlag/Nudge = %d, want exactly 1", got)
+	}
+	if !strings.Contains(startCfg.Nudge, witnessStartupPrompt) {
+		t.Fatalf("prompt must ride the post-start nudge, Nudge = %q", startCfg.Nudge)
+	}
+	if !strings.Contains(startCfg.Nudge, witnessHintNudge) {
+		t.Fatalf("nudge must keep the hint after the prompt, Nudge = %q", startCfg.Nudge)
+	}
+	// A resume delivers no fresh priming, so the commit must leave the
+	// previous incarnation's confirmation pair byte-identical.
+	updated, err := store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("Get(session): %v", err)
+	}
+	if got, want := updated.Metadata["primed_at"], preWake.Metadata["primed_at"]; got != want {
+		t.Errorf("stored primed_at = %q, want pre-wake value %q unchanged by a resume", got, want)
+	}
+	if got, want := updated.Metadata["prompt_hash"], preWake.Metadata["prompt_hash"]; got != want {
+		t.Errorf("stored prompt_hash = %q, want pre-wake value %q unchanged by a resume", got, want)
+	}
+}
