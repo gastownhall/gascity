@@ -467,3 +467,47 @@ func TestReleaseCustody_ConfirmedOrphanCallerStampsSalvage(t *testing.T) {
 	}
 	assertReleasedWithSalvage(t, got, salvageEvents(t, rec), wt, "dirty")
 }
+
+// Covers AC-2: a worktree with nothing uncommitted whose HEAD a
+// remote-tracking ref reaches holds nothing to salvage, wherever that ref
+// lives and whether it sits at HEAD or at a descendant, so the claim goes back
+// with no stamp and no event.
+func TestReleaseCustody_CleanPublishedWorktreeReleasesWithoutStamp(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, clone, wt string)
+	}{
+		{"clean at origin/main", func(*testing.T, string, string) {}},
+		{"rebased head pushed under another branch", func(t *testing.T, clone, wt string) {
+			custodyCommit(t, wt, "bead work")
+			custodyCommit(t, clone, "main moves on")
+			mustGit(t, clone, "push", "-q", "origin", "main")
+			mustGit(t, wt, "fetch", "-q", "origin")
+			mustGit(t, wt, "-c", "commit.gpgsign=false", "rebase", "-q", "origin/main")
+			mustGit(t, wt, "push", "-q", "origin", "HEAD:refs/heads/review/ga-rebased")
+			mustGit(t, wt, "fetch", "-q", "origin")
+		}},
+		{"remote-tracking ref at a descendant of head", func(t *testing.T, _, wt string) {
+			custodyCommit(t, wt, "bead work")
+			custodyCommit(t, wt, "built on the pushed work")
+			mustGit(t, wt, "push", "-q", "origin", "HEAD:refs/heads/review/ga-descendant")
+			mustGit(t, wt, "fetch", "-q", "origin")
+			mustGit(t, wt, "reset", "-q", "--hard", "HEAD~1")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clone := custodyClone(t)
+			wt := custodyWorktree(t, clone, filepath.Join(t.TempDir(), "worktrees", "ga-clean"))
+			tc.setup(t, clone, wt)
+			store := beads.NewMemStore()
+			work := seedOrphanClaim(t, store, map[string]string{"gc.work_dir": wt})
+
+			got, evs := sweepOrphanClaim(t, store, testPoolReleaseConfig(), t.TempDir(), work)
+
+			assertReleasedClean(t, got, evs)
+			if got.Metadata["gc.work_dir"] != wt {
+				t.Fatalf("gc.work_dir = %q, want it kept as %q", got.Metadata["gc.work_dir"], wt)
+			}
+		})
+	}
+}
