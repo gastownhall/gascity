@@ -11989,10 +11989,11 @@ func TestCloseScopeAsPassedSharedConvergence(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		bodyStatus     string
+		bodyOutcome    string
 		wantCloseTrace bool
 	}{
 		{name: "open body closes pass", bodyStatus: "open", wantCloseTrace: true},
-		{name: "already closed body is not re-closed", bodyStatus: "closed", wantCloseTrace: false},
+		{name: "already settled body is not re-closed", bodyStatus: "closed", bodyOutcome: "pass", wantCloseTrace: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -12012,6 +12013,7 @@ func TestCloseScopeAsPassedSharedConvergence(t *testing.T) {
 					"gc.root_bead_id": workflow.ID,
 					"gc.scope_ref":    "body",
 					"gc.step_ref":     "demo.body",
+					"gc.outcome":      tc.bodyOutcome,
 				},
 			})
 			subject := mustCreateWorkflowBead(t, store, beads.Bead{
@@ -12063,7 +12065,7 @@ func TestCloseScopeAsPassedSharedConvergence(t *testing.T) {
 				t.Fatalf("trace missing %q:\n%s", "phase=resolve-output", traceText)
 			}
 			// An open body takes its metadata and its close in one write; an
-			// already closed body takes the metadata alone.
+			// already settled body takes the metadata alone.
 			gotClose := strings.Contains(traceText, "phase=close-body ")
 			if gotClose != tc.wantCloseTrace {
 				t.Fatalf("close-body trace present=%v, want %v:\n%s", gotClose, tc.wantCloseTrace, traceText)

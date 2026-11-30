@@ -1087,6 +1087,17 @@ needs = ["body"]
 metadata = { "gc.kind" = "cleanup", "gc.scope_ref" = "body", "gc.scope_role" = "teardown" }
 ```
 
+**A scope body settles on a verdict.** A scope body is *settled* only when
+it is closed **and** carries a `gc.outcome`: only the orchestrator closes a
+body, and it always writes one, so a body closed without a verdict — an
+out-of-band forced close — satisfies nothing (§3.3's exception). The scope's
+own convergence still owes that body a verdict: when its members settle
+(all passed, or the first failure aborting the scope), the orchestrator
+records the resulting `gc.outcome` on the already-closed body, and its
+dependents — teardown steps and `workflow-finalize` — proceed from there. An
+operator can settle a body by hand with
+`gc bd update <body> --set-metadata gc.outcome=pass|fail`.
+
 **Failure policy.** `gc.on_fail = "abort_scope"` is the only specified
 value of `gc.on_fail`. When a scoped member fails, the orchestrator skips
 all remaining open scope members, propagates non-`gc.*` member metadata

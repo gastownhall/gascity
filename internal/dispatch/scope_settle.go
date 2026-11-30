@@ -25,6 +25,14 @@ func forceCloseScopeBody(store beads.GraphStore, bodyID string, metadata map[str
 	return settleLogicalBead(store, bodyID, metadata)
 }
 
+// scopeBodySettled reports whether a scope body has settled: closed and
+// carrying a gc.outcome verdict. The dispatcher always records a verdict as it
+// closes a body, so a body closed without one was closed out of band and its
+// verdict is still to be recorded by convergence.
+func scopeBodySettled(body beads.Bead) bool {
+	return body.Status == "closed" && !beadmeta.ScopeBodyAwaitingVerdict(body.Metadata)
+}
+
 // scopeMemberState says whether the member driving a scope reconciliation is
 // already closed in the store or is a control still open that is about to
 // close with the terminal state the caller passes in.

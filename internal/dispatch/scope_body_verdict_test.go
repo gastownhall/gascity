@@ -1,0 +1,176 @@
+package dispatch
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/molecule"
+)
+
+// scopedWorkFixture is a cooked callBudgetFormula molecule (the
+// mol-scoped-work shape: two scope members, a scope body, a step after the
+// body, a teardown step and workflow-finalize) whose scope body was closed out
+// of band, as "gc bd close <body> --force" does: no gc.outcome, no
+// gc.work_outcome, members and scope-checks still open (#6223).
+type scopedWorkFixture struct {
+	store      bdClosePolicyStore
+	rootID     string
+	bodyID     string
+	finalizeID string
+	teardown   []string
+}
+
+func cookScopedWorkWithBareClosedBody(t *testing.T) scopedWorkFixture {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "call-budget.toml"), []byte(callBudgetFormula), 0o644); err != nil {
+		t.Fatalf("writing formula: %v", err)
+	}
+	store := newBdClosePolicyStore()
+	cooked, err := molecule.Cook(context.Background(), beadstest.GraphMolecule(store), "call-budget", []string{dir}, molecule.Options{})
+	if err != nil {
+		t.Fatalf("Cook: %v", err)
+	}
+	fx := scopedWorkFixture{store: store, rootID: cooked.RootID}
+	members, err := molecule.ListSubtree(beadstest.GraphMolecule(store), fx.rootID)
+	if err != nil {
+		t.Fatalf("listing cooked members: %v", err)
+	}
+	teardownSteps := teardownStepIDs(members)
+	for _, member := range members {
+		switch {
+		case member.Metadata[beadmeta.KindMetadataKey] == beadmeta.KindScope && member.Metadata[beadmeta.ScopeRoleMetadataKey] == beadmeta.ScopeRoleBody:
+			fx.bodyID = member.ID
+		case member.Metadata[beadmeta.KindMetadataKey] == beadmeta.KindWorkflowFinalize:
+			fx.finalizeID = member.ID
+		case isTeardownAttempt(member, teardownSteps):
+			fx.teardown = append(fx.teardown, member.ID)
+		}
+	}
+	if fx.bodyID == "" || fx.finalizeID == "" || len(fx.teardown) == 0 {
+		t.Fatalf("premise: want a scope body, workflow-finalize and a teardown attempt:\n%s", memberReport(t, store, fx.rootID))
+	}
+	if err := store.Close(fx.bodyID); err != nil {
+		t.Fatalf("force-closing body %s: %v", fx.bodyID, err)
+	}
+	return fx
+}
+
+// readyIDs is the set of bead IDs store.Ready() offers.
+func readyIDs(t *testing.T, store beads.Store) map[string]bool {
+	t.Helper()
+	ready, err := store.Ready()
+	if err != nil {
+		t.Fatalf("store.Ready: %v", err)
+	}
+	out := make(map[string]bool, len(ready))
+	for _, b := range ready {
+		out[b.ID] = true
+	}
+	return out
+}
+
+// workerCloseFunc returns the metadata a fake worker closes a ready work bead
+// with.
+type workerCloseFunc func(bead beads.Bead) map[string]string
+
+// runMoleculeByReadiness drives rootID to quiescence the way a city does,
+// offering only what store.Ready() returns: every ready control is served by
+// ProcessControl, then every ready work bead is closed by the worker. It
+// returns the IDs of every work bead the worker was handed.
+func runMoleculeByReadiness(t *testing.T, store beads.Store, rootID string, closeWork workerCloseFunc) map[string]bool {
+	t.Helper()
+	handed := make(map[string]bool)
+	const maxRounds = 60
+	for round := 0; round < maxRounds; round++ {
+		members, err := molecule.ListSubtree(beadstest.GraphMolecule(store), rootID)
+		if err != nil {
+			t.Fatalf("listing molecule members: %v", err)
+		}
+		slices.SortFunc(members, func(a, b beads.Bead) int { return strings.Compare(a.ID, b.ID) })
+		progressed := false
+		for _, servingControls := range []bool{true, false} {
+			ready := readyIDs(t, store)
+			for _, member := range members {
+				current := mustGetBead(t, store, member.ID)
+				if current.Status != "open" || current.ID == rootID || !ready[current.ID] {
+					continue
+				}
+				kind := current.Metadata[beadmeta.KindMetadataKey]
+				if kind == beadmeta.KindSpec || kind == beadmeta.KindScope {
+					continue
+				}
+				if beadmeta.IsControlKind(kind) != servingControls {
+					continue
+				}
+				if servingControls {
+					_, err := ProcessControl(beadstest.Graph(store), current, ProcessOptions{Work: beadstest.Work(store)})
+					if errors.Is(err, ErrControlPending) {
+						continue
+					}
+					if err != nil {
+						t.Fatalf("ProcessControl(%s kind=%s): %v", current.ID, kind, err)
+					}
+					progressed = true
+					continue
+				}
+				handed[current.ID] = true
+				if err := updateMetadataAndClose(beadstest.Graph(store), current.ID, closeWork(current)); err != nil {
+					t.Fatalf("worker close %s: %v", current.ID, err)
+				}
+				progressed = true
+			}
+			if progressed && servingControls {
+				break
+			}
+		}
+		if !progressed {
+			return handed
+		}
+	}
+	t.Fatalf("molecule %s never reached quiescence:\n%s", rootID, memberReport(t, store, rootID))
+	return handed
+}
+
+// passingWorker closes every work bead gc.outcome=pass.
+func passingWorker(beads.Bead) map[string]string {
+	return map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass}
+}
+
+func assertNotReady(t *testing.T, store beads.Store, rootID string, ids ...string) {
+	t.Helper()
+	ready := readyIDs(t, store)
+	for _, id := range ids {
+		if ready[id] {
+			t.Fatalf("%s is Ready while the scope body is closed without a verdict:\n%s", id, memberReport(t, store, rootID))
+		}
+	}
+}
+
+func TestScopeBodyBareCloseConvergesToPassWhenMembersPass(t *testing.T) {
+	fx := cookScopedWorkWithBareClosedBody(t)
+
+	assertNotReady(t, fx.store, fx.rootID, append([]string{fx.finalizeID}, fx.teardown...)...)
+
+	handed := runMoleculeByReadiness(t, fx.store, fx.rootID, passingWorker)
+
+	body := mustGetBead(t, fx.store, fx.bodyID)
+	if got := body.Metadata[beadmeta.OutcomeMetadataKey]; got != beadmeta.OutcomePass {
+		t.Fatalf("body %s gc.outcome = %q, want %q once every member passed:\n%s", fx.bodyID, got, beadmeta.OutcomePass, memberReport(t, fx.store, fx.rootID))
+	}
+	if !handed[fx.teardown[0]] {
+		t.Fatalf("teardown attempt %s never became Ready after the scope settled:\n%s", fx.teardown[0], memberReport(t, fx.store, fx.rootID))
+	}
+	root := mustGetBead(t, fx.store, fx.rootID)
+	if root.Status != "closed" || root.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomePass {
+		t.Fatalf("root %s = %s outcome=%q, want closed pass:\n%s", fx.rootID, root.Status, root.Metadata[beadmeta.OutcomeMetadataKey], memberReport(t, fx.store, fx.rootID))
+	}
+}
