@@ -143,6 +143,11 @@ type fakeClaudePane struct {
 	// straight to the terminal (see claudeRuntimeErrorPromptRows). No key
 	// changes it, and it is gone once Claude repaints the row for typed text.
 	stray string
+	// runtimeText is the runtime's red error text drawn on the prompt row
+	// after the draft's first row (or the placeholder). Under capture-pane
+	// -e its closing code lands at the start of the next row. Unlike stray,
+	// no key and no typed text removes it.
+	runtimeText string
 
 	// prompt is a full pane capture of a permission prompt. The pane shows
 	// it from the promptOnCapture'th capture-pane (1-based) on, or right
@@ -272,6 +277,9 @@ func (f *fakeClaudePane) render() []string {
 func (f *fakeClaudePane) renderStyled(escapes bool) []string {
 	lines := append([]string(nil), f.header...)
 	lines = append(lines, strings.Repeat("─", 80))
+	// closing is the SGR code that ends the runtime's red text, carried to
+	// the start of the row after the prompt row.
+	closing := ""
 	for i, row := range f.inputRows() {
 		if i == 0 {
 			if f.draft == "" && f.stray != "" {
@@ -287,12 +295,21 @@ func (f *fakeClaudePane) renderStyled(escapes bool) []string {
 					row = f.placeholder
 				}
 			}
+			if f.runtimeText != "" {
+				if escapes {
+					row += "\x1b[31m" + f.runtimeText
+					closing = "\x1b[39m"
+				} else {
+					row += f.runtimeText
+				}
+			}
 			lines = append(lines, "❯ "+row)
 			continue
 		}
-		lines = append(lines, "  "+row)
+		lines = append(lines, closing+"  "+row)
+		closing = ""
 	}
-	lines = append(lines, strings.Repeat("─", 80))
+	lines = append(lines, closing+strings.Repeat("─", 80))
 	footer := "  ⏵⏵ don't ask on (shift+tab to cycle)"
 	if f.busy {
 		footer += " · esc to interrupt"
@@ -802,6 +819,26 @@ func TestClaudeInputIgnoresRedRuntimeError(t *testing.T) {
 				t.Fatalf("input box = %q (found %v), want %q", in.rows, ok, tc.want)
 			}
 		})
+	}
+}
+
+// A nudge to a detached session whose empty input box shows the runtime's red
+// error, which no key removes, goes out with no Ctrl-U: the red text is not a
+// draft.
+func TestNudgeSessionIgnoresRedRuntimeErrorInClaudeInput(t *testing.T) {
+	pane := newFakeClaudePane("")
+	pane.runtimeText = "Decompression error: ZlibError"
+	tm := newFakeClaudeTmux(pane)
+	const msg = "Work slung. Check your hook."
+
+	if err := tm.NudgeSession(pane.sessionName, msg); err != nil {
+		t.Fatalf("NudgeSession: %v", err)
+	}
+	if !slices.Equal(pane.submitted, []string{msg}) {
+		t.Fatalf("Claude received %q, want only %q", pane.submitted, msg)
+	}
+	if n := pane.keyCount("C-u"); n != 0 {
+		t.Fatalf("sent %d Ctrl-U over the runtime's red text, want none (keys %q)", n, pane.keys)
 	}
 }
 
