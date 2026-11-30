@@ -767,6 +767,40 @@ func TestClaudeInputKeepsTypedTextClaudeColors(t *testing.T) {
 	}
 }
 
+// Only basic red (SGR 31) is the runtime's: any other foreground, in either the
+// ";" or the ":" parameter form, replaces it, and a parameter or sub-parameter
+// that merely equals 31 is not red.
+func TestStripDimTextRedForeground(t *testing.T) {
+	for _, raw := range []string{
+		"\x1b[31mx\x1b[39m",
+		"\x1b[1;31mx",
+		"\x1b[1m\x1b[31mx",
+		"\x1b[31m\x1b[2mx\x1b[22my",
+		"\x1b[0;2m\x1b[31mx\x1b[0m\x1b[31my",
+	} {
+		if got := stripDimText(raw); got != "" {
+			t.Errorf("stripDimText(%q) = %q, want \"\": the text is basic red", raw, got)
+		}
+	}
+	for _, code := range []string{
+		"\x1b[39m", "\x1b[m", "\x1b[0m", "\x1b[30m", "\x1b[32m", "\x1b[37m", "\x1b[90m", "\x1b[91m", "\x1b[97m",
+		"\x1b[38;5;196m", "\x1b[38;2;255;0;0m", "\x1b[38:5:196m", "\x1b[38:2::255:0:0m",
+	} {
+		if raw, got := "\x1b[31mred"+code+"ok", stripDimText("\x1b[31mred"+code+"ok"); got != "ok" {
+			t.Errorf("stripDimText(%q) = %q, want \"ok\": %q replaces the red foreground", raw, got, code)
+		}
+	}
+	for _, code := range []string{
+		"\x1b[39m", "\x1b[33m", "\x1b[91m", "\x1b[38;5;1m", "\x1b[38;5;31m", "\x1b[38:5:31m",
+		"\x1b[38;2;31;0;0m", "\x1b[38:2::31:0:0m", "\x1b[41m", "\x1b[48;5;31m", "\x1b[48:5:31m",
+		"\x1b[4:3m\x1b[58:5:31m", "\x1b[4:3m\x1b[58;5;31m",
+	} {
+		if raw, got := code+"x", stripDimText(code+"x"); got != "x" {
+			t.Errorf("stripDimText(%q) = %q, want \"x\": the text is not basic red", raw, got)
+		}
+	}
+}
+
 // A nudge to a session whose prompt row shows the runtime's error goes out:
 // nothing to clear, the message is pasted into the empty input box behind it.
 func TestNudgeSessionDeliversOverRuntimeErrorInPromptRow(t *testing.T) {

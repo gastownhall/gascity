@@ -211,13 +211,23 @@ type sgrAttrs struct {
 	red     bool // foreground SGR 31, cleared by 39 or any other foreground
 }
 
-// apply returns a after the SGR parameters params; an empty list resets.
+// apply returns a after the SGR parameters params; an empty list resets. A
+// part in the ITU colon form ("38:2::255:0:0", "4:3") carries its operands
+// inside it: it is classified by the number before its first colon, and its
+// sub-parameters are never read on their own. Only a colon-form foreground
+// (38:) changes the tracked attributes, clearing red.
 func (a sgrAttrs) apply(params string) sgrAttrs {
 	if params == "" {
 		return sgrAttrs{}
 	}
 	parts := strings.Split(params, ";")
 	for k := 0; k < len(parts); k++ {
+		if lead, _, colon := strings.Cut(parts[k], ":"); colon {
+			if lead == "38" {
+				a.red = false
+			}
+			continue
+		}
 		switch parts[k] {
 		case "", "0":
 			a = sgrAttrs{}
