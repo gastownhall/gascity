@@ -7847,17 +7847,23 @@ func validateAgentSessionTransportForBuild(bp *agentBuildParams, cfgAgent *confi
 	if bp == nil {
 		return nil
 	}
-	return validateAgentSessionTransport(bp.workspace, bp.providers, bp.lookPath, bp.sp, cfgAgent, qualifiedName)
+	return validateAgentSessionTransport(bp.workspace, bp.providers, bp.lookPath, bp.sp, bp.city, bp.cityName, bp.cityPath, bp.sessionProvider, cfgAgent, qualifiedName)
 }
 
 // validateAgentSessionTransport checks that sp can carry the session
 // transport cfgAgent's provider resolves to. It reads sp's transport
-// capabilities only; it never probes a runtime.
+// capabilities and the city runtime's registry-declared host capabilities
+// only; it never probes a runtime. runtimeName is the city's base session
+// selection name whose registration is consulted for the launch refusal.
 func validateAgentSessionTransport(
 	workspace *config.Workspace,
 	providers map[string]config.ProviderSpec,
 	lookPath config.LookPathFunc,
 	sp runtime.Provider,
+	city *config.City,
+	cityName string,
+	cityPath string,
+	runtimeName string,
 	cfgAgent *config.Agent,
 	qualifiedName string,
 ) error {
@@ -7878,6 +7884,9 @@ func validateAgentSessionTransport(
 		return fmt.Errorf("agent %q: %w", qualifiedName, err)
 	}
 	transport := config.ResolveSessionCreateTransport(cfgAgent.Session, resolved)
+	if err := refuseLaunchOnTerminallessRuntime(city, cityName, cityPath, runtimeName, resolved, transport); err != nil {
+		return fmt.Errorf("agent %q: %w", qualifiedName, err)
+	}
 	if err := validateResolvedSessionTransport(resolved, transport, sp); err != nil {
 		return fmt.Errorf("agent %q: %w", qualifiedName, err)
 	}

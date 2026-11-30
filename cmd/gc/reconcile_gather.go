@@ -611,7 +611,7 @@ func (m *gatherMemo) refresh(e gatherEnv, env *reconcileEnv, now time.Time, rows
 		m.transport = make(map[string]string)
 		for i := range env.Cfg.Agents {
 			a := &env.Cfg.Agents[i]
-			if err := validateAgentSessionTransport(&env.Cfg.Workspace, env.Cfg.Providers, e.LookPath, env.SP, a, a.QualifiedName()); err != nil {
+			if err := validateAgentSessionTransport(&env.Cfg.Workspace, env.Cfg.Providers, e.LookPath, env.SP, env.Cfg, e.CityName, e.CityPath, env.Cfg.Session.Provider, a, a.QualifiedName()); err != nil {
 				m.transport[a.QualifiedName()] = err.Error()
 			}
 		}
