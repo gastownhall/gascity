@@ -263,7 +263,6 @@ func (s *Server) acceptSessionCreate(ctx context.Context, input *SessionCreateIn
 		resp := sessionToResponse(info, s.state.Config())
 		resp.Kind = "agent"
 		s.emitSessionCreateSucceeded(reqID, resp)
-		s.persistSessionMeta(store, info.ID, body.ProjectID, nil)
 		if !waitForCommandable {
 			s.state.Enqueue(reconcilekey.Session(info.ID))
 		}
@@ -418,7 +417,6 @@ func (s *Server) humaCreateProviderSession(_ context.Context, store beads.Sessio
 		resp := sessionToResponse(info, s.state.Config())
 		asProviderSession(&resp)
 		s.emitSessionCreateSucceeded(reqID, resp)
-		s.persistSessionMeta(store, info.ID, body.ProjectID, optMeta)
 		titleProvider := s.resolveTitleProvider()
 		MaybeGenerateTitleAsync(store, info.ID, body.Title, body.Message, titleProvider, info.WorkDir, func(format string, args ...any) {
 			fmt.Fprintf(os.Stderr, "session %s: "+format+"\n", append([]any{info.ID}, args...)...)

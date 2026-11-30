@@ -3042,66 +3042,86 @@ func TestHandleSessionCreateAsyncResultIsCommandable(t *testing.T) {
 	}
 }
 
-func TestHandleSessionCreateAsyncEmitsBeforeOptionalMetadataPersistenceCompletes(t *testing.T) {
-	fs := newSessionFakeState(t)
-	blocking := &blockingSetMetadataBatchStore{
-		Store: fs.cityBeadStore,
-		shouldBlock: func(kvs map[string]string) bool {
-			return kvs["real_world_app_project_id"] == "myrig"
-		},
-		entered: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	fs.cityBeadStore = blocking
-	defer close(blocking.release)
-
-	srv := New(fs)
-	h := newTestCityHandlerWith(t, fs, srv)
-
-	body := `{"kind":"agent","name":"myrig/worker","alias":"sky","async":true,"project_id":"myrig"}`
-	req := newPostRequest(cityURL(fs, "/sessions"), strings.NewReader(body))
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-
-	if w.Code != http.StatusAccepted {
-		t.Fatalf("got status %d, want %d; body: %s", w.Code, http.StatusAccepted, w.Body.String())
-	}
-	accepted := decodeAsyncAccepted(t, w.Body)
-
-	select {
-	case <-blocking.entered:
-	case <-time.After(testEventTimeout):
-		t.Fatal("SetMetadataBatch was not reached")
-	}
-
-	deadline := time.Now().Add(250 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		successEvents, _ := fs.eventProv.List(events.Filter{Type: events.RequestResultSessionCreate})
-		for _, e := range successEvents {
-			var p SessionCreateSucceededPayload
-			if err := json.Unmarshal(e.Payload, &p); err == nil && requestIDMatches(p.RequestID, accepted.RequestID) {
-				return
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("session create result was not emitted while metadata persistence was blocked")
-}
-
 type blockingSetMetadataBatchStore struct {
 	beads.Store
 	shouldBlock func(map[string]string) bool
 	entered     chan struct{}
 	release     chan struct{}
-	once        sync.Once
+	// returned, when non-nil, is closed once a blocked batch has landed in
+	// the underlying store.
+	returned     chan struct{}
+	once         sync.Once
+	returnedOnce sync.Once
 }
 
 func (s *blockingSetMetadataBatchStore) SetMetadataBatch(id string, kvs map[string]string) error {
-	if s.shouldBlock != nil && s.shouldBlock(kvs) {
+	blocked := s.shouldBlock != nil && s.shouldBlock(kvs)
+	if blocked {
 		s.once.Do(func() { close(s.entered) })
 		<-s.release
 	}
-	return s.Store.SetMetadataBatch(id, kvs)
+	err := s.Store.SetMetadataBatch(id, kvs)
+	if blocked && s.returned != nil {
+		s.returnedOnce.Do(func() { close(s.returned) })
+	}
+	return err
+}
+
+// TestHandleSessionCreateProviderOptionsSurviveClientChangeAfterResult checks
+// that no create-time metadata write lands after the create result: a client
+// change made right after the result (here a permission-mode update) survives
+// the create's background work running to completion.
+func TestHandleSessionCreateProviderOptionsSurviveClientChangeAfterResult(t *testing.T) {
+	fs := newSessionFakeStateWithOptions(t)
+	blocking := &blockingSetMetadataBatchStore{
+		Store: fs.cityBeadStore,
+		shouldBlock: func(kvs map[string]string) bool {
+			return kvs["real_world_app_project_id"] != ""
+		},
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+		returned: make(chan struct{}),
+	}
+	fs.cityBeadStore = blocking
+	h := newTestCityHandlerWith(t, fs, New(fs))
+
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, newPostRequest(cityURL(fs, "/sessions"), strings.NewReader(`{"kind":"provider","name":"test-agent","project_id":"alpha","options":{"permission_mode":"plan"}}`)))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("create status = %d, want %d; body: %s", w.Code, http.StatusAccepted, w.Body.String())
+	}
+	accepted := decodeAsyncAccepted(t, w.Body)
+	success, failure := waitForSessionCreateResult(t, fs.eventProv, accepted.RequestID)
+	if success == nil {
+		t.Fatalf("session create failed: %s: %s", failure.ErrorCode, failure.ErrorMessage)
+	}
+
+	suspendSessionForPermissionModeTest(t, fs, success.Session.ID)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, newPostRequest(cityURL(fs, "/session/"+success.Session.ID+"/permission-mode"), strings.NewReader(`{"permission_mode":"auto-edit"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("permission-mode status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+
+	// Let the create's background work run to completion.
+	close(blocking.release)
+	select {
+	case <-blocking.entered:
+		select {
+		case <-blocking.returned:
+		case <-time.After(testEventTimeout):
+			t.Fatal("blocked metadata batch did not complete")
+		}
+	default:
+	}
+
+	bead, err := fs.cityBeadStore.Get(success.Session.ID)
+	if err != nil {
+		t.Fatalf("Get bead: %v", err)
+	}
+	if got := bead.Metadata["opt_permission_mode"]; got != "auto-edit" {
+		t.Fatalf("bead opt_permission_mode after the create's background work = %q, want %q", got, "auto-edit")
+	}
 }
 
 // TestHandleSessionCreateResultCarriesCreateMetadata checks that the create's

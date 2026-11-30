@@ -227,12 +227,6 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Persist kind, option metadata, and project_id on the bead.
-	// NOTE: template_overrides (options + initial_message) is already set via
-	// extraMeta on the deferred handle.Create (Manager.CreateSession) above.
-	// Do NOT overwrite it here — the old code clobbered initial_message by
-	// writing only the options portion.
-	s.persistSessionMeta(store, info.ID, body.ProjectID, optMeta)
 	s.state.Enqueue(reconcilekey.Session(info.ID)) // wake reconciler to start the agent
 
 	// Auto-generate a title from the user's message if no explicit title was provided.
@@ -409,8 +403,6 @@ func (s *Server) createProviderSession(w http.ResponseWriter, r *http.Request, s
 		return
 	}
 
-	// Persist kind, option metadata, and project_id on the bead.
-	s.persistSessionMeta(store, info.ID, body.ProjectID, optMeta)
 	if body.Async {
 		s.state.Enqueue(reconcilekey.Session(info.ID))
 	}
@@ -504,20 +496,4 @@ func withSessionCreateMetadata(meta map[string]string, projectID string, optMeta
 		out["real_world_app_project_id"] = projectID
 	}
 	return out
-}
-
-// persistSessionMeta writes option metadata and project_id to the session bead.
-func (s *Server) persistSessionMeta(store beads.SessionStore, sessionID, projectID string, optMeta map[string]string) {
-	batch := make(map[string]string)
-	for k, v := range optMeta {
-		batch[k] = v
-	}
-	if projectID != "" {
-		batch["real_world_app_project_id"] = projectID
-	}
-	if len(batch) > 0 {
-		if err := store.SetMetadataBatch(sessionID, batch); err != nil {
-			log.Printf("persistSessionMeta: session %s: %v", sessionID, err)
-		}
-	}
 }
