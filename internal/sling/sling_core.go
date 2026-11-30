@@ -798,6 +798,14 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 			if err := checkLegacySourceWorkflowConflict(deps, beadID, formulaName, opts.Force); err != nil {
 				return result, fmt.Errorf("%w", err)
 			}
+			// --force replaces a live same-formula convoy-first root only
+			// while no worker holds one of its steps (#8707).
+			var supersede []beads.Bead
+			if opts.Force {
+				if supersede, err = convoyFirstReplacementRoots(deps, beadID, formulaName); err != nil {
+					return result, err
+				}
+			}
 			// The replaced root is a graph.v2 workflow root, and every root
 			// this sling can find here was BORN through deps.GraphStore
 			// (InstantiateSlingFormula). Looking it up through deps.Store on a
@@ -819,8 +827,21 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 			if err != nil {
 				return result, fmt.Errorf("instantiating %s %q on %s: %w", errLabel, formulaName, beadID, err)
 			}
+			retired, err := retireSupersededWorkflows(deps.GraphStore, beadID, mResult.RootID, supersede)
+			if err != nil {
+				return result, err
+			}
 			wfResult, wfErr := doStartGraphWorkflow(mResult.RootID, "", beadID, SlingMergeStrategy(opts.Merge, beadID, deps, a), a, method, deps)
 			wfResult.FormulaName = formulaName
+			if wfErr != nil && len(retired) > 0 {
+				return wfResult, errors.Join(wfErr, abandonReplacement(deps.GraphStore, mResult.RootID, retired))
+			}
+			if err := retireSupersededInputConvoys(deps.Store, beadID, retired); err != nil {
+				// The replacement is live and owns the input; a convoy that
+				// would not close must not fail the launch that already
+				// succeeded, so it surfaces as a warning.
+				wfResult.BeadWarnings = append(wfResult.BeadWarnings, fmt.Sprintf("retiring superseded input convoys of %s on %s: %v", formulaName, beadID, err))
+			}
 			if wfErr != nil {
 				// Same store the snapshot was taken from and the replacement
 				// root was created in: a rollback that closed the replacement
