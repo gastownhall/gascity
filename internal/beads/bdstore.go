@@ -620,7 +620,7 @@ func NewBdStore(dir string, runner CommandRunner, opts ...BdStoreOption) *BdStor
 func NewBdStoreWithPrefix(dir string, runner CommandRunner, idPrefix string, opts ...BdStoreOption) *BdStore {
 	s := &BdStore{
 		dir:                  dir,
-		runner:               runner,
+		runner:               observeBDReadRunner(runner),
 		idPrefix:             normalizeIDPrefix(idPrefix),
 		unreadStore:          guardForScope(dir),
 		readyProjectionScope: readyProjectionGuardForScope(dir),
