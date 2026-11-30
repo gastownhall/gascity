@@ -37,6 +37,7 @@
 ./internal/modelwindow
 ./internal/pathdurability
 ./internal/pathutil
+./internal/platform/livefile
 ./internal/poolplan
 ./internal/pricing
 ./internal/processenv
