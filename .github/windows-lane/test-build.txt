@@ -51,6 +51,7 @@
 ./internal/reviewquorum
 ./internal/rollout/gate
 ./internal/runtime/herdr/herdrtest
+./internal/runtime/proctable
 ./internal/sdnotify
 ./internal/searchpath
 ./internal/shellquote
