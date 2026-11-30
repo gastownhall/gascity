@@ -263,3 +263,30 @@ func TestReleaseOrphanedPoolAssignmentsKeepsWorkHeldByLiveMoleculeStep(t *testin
 			work.ID, liveSession.Metadata["session_name"], step.ID, released, got.Status, got.Assignee)
 	}
 }
+
+func TestWorkflowHeldClaimReleasesAfterRootEnds(t *testing.T) {
+	store := beads.NewMemStore()
+	root := workflowHeldRoot(t, store, nil)
+	claim := workflowHeldClaim(t, store, map[string]string{"workflow_id": root.ID})
+	sweep := func() []releasedPoolAssignment {
+		t.Helper()
+		current, err := store.Get(claim.ID)
+		if err != nil {
+			t.Fatalf("Get claim: %v", err)
+		}
+		return releaseOrphanedPoolAssignmentsFromBeads(store, workflowHeldPoolCfg(), "", nil, []beads.Bead{current}, []beads.Store{store}, nil, nil)
+	}
+
+	if released := sweep(); len(released) != 0 {
+		t.Fatalf("first sweep released %v under live root %s, want the claim kept", released, root.ID)
+	}
+	requireClaimUnchanged(t, store, claim)
+
+	if err := store.Close(root.ID); err != nil {
+		t.Fatalf("Close root: %v", err)
+	}
+	if released := sweep(); len(released) != 1 || released[0].ID != claim.ID {
+		t.Fatalf("sweep after the root ended released %v, want %s", released, claim.ID)
+	}
+	requireReleasedClaim(t, store, claim.ID)
+}
