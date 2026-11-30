@@ -6,6 +6,7 @@ go_library(
         "beadid_other.go",
         "beadid_windows.go",
         "cycle.go",
+        "dispatch_hold.go",
         "sling.go",
         "sling_attachment.go",
         "sling_child_outcome.go",

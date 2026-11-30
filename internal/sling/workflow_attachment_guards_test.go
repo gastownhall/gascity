@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
@@ -451,4 +452,115 @@ func TestFormulaAttachmentForeignOwner(t *testing.T) {
 			t.Fatalf("children = %+v, want %s refused and %s attached", result.Children, owned.ID, free.ID)
 		}
 	})
+}
+
+// TestFormulaAttachmentDispatchHold covers AC-8 (#8707): a bead under a
+// canonical dispatch hold gets a typed refusal from a formula attachment
+// without --force, single or batch, live or dry-run, and nothing is poured
+// or routed for it.
+func TestFormulaAttachmentDispatchHold(t *testing.T) {
+	a := config.Agent{Name: "worker", MaxActiveSessions: intPtr(1), DefaultSlingFormula: stringPtr("code-review")}
+	requireHoldRefusal := func(t *testing.T, err error, beadID string) {
+		t.Helper()
+		var holdErr *DispatchHoldError
+		if !errors.As(err, &holdErr) || holdErr.BeadID != beadID {
+			t.Fatalf("error = %v, want DispatchHoldError for %s", err, beadID)
+		}
+		if !strings.Contains(err.Error(), beadmeta.HoldExternalLabel) || !strings.Contains(err.Error(), "--force") {
+			t.Fatalf("error %q, want it to name the hold and the --force override", err)
+		}
+	}
+	requireUntouched := func(t *testing.T, store beads.WorkStore, beadID string) {
+		t.Helper()
+		got, err := store.Get(beadID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Metadata["molecule_id"] != "" || got.Metadata["workflow_id"] != "" || got.Metadata[beadmeta.RoutedToMetadataKey] != "" {
+			t.Fatalf("held bead %s = %+v, want no attachment and no route", beadID, got)
+		}
+	}
+	held := func(t *testing.T, deps SlingDeps, parentID string) beads.Bead {
+		t.Helper()
+		b, err := deps.Store.Create(beads.Bead{Title: "held", Type: "task", ParentID: parentID, Labels: []string{beadmeta.HoldExternalLabel}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	for _, tc := range []struct {
+		name string
+		opts func(beadID string) SlingOpts
+	}{
+		{"--on", func(id string) SlingOpts { return SlingOpts{Target: a, BeadOrFormula: id, OnFormula: "code-review"} }},
+		{"default formula", func(id string) SlingOpts { return SlingOpts{Target: a, BeadOrFormula: id} }},
+		{"--on dry run", func(id string) SlingOpts {
+			return SlingOpts{Target: a, BeadOrFormula: id, OnFormula: "code-review", DryRun: true}
+		}},
+	} {
+		t.Run("single/"+tc.name, func(t *testing.T) {
+			runner := newFakeRunner()
+			deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
+			bead := held(t, deps, "")
+			result, err := DoSling(tc.opts(bead.ID), deps, deps.Store)
+			requireHoldRefusal(t, err, bead.ID)
+			if result.WispRootID != "" || result.WorkflowID != "" || len(runner.calls) != 0 {
+				t.Fatalf("result = %+v, runner calls = %v; want nothing poured or routed", result, runner.calls)
+			}
+			requireUntouched(t, deps.Store, bead.ID)
+		})
+	}
+
+	t.Run("single/--force overrides the hold", func(t *testing.T) {
+		runner := newFakeRunner()
+		deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
+		bead := held(t, deps, "")
+		result, err := DoSling(SlingOpts{Target: a, BeadOrFormula: bead.ID, OnFormula: "code-review", Force: true}, deps, deps.Store)
+		if err != nil || result.WispRootID == "" {
+			t.Fatalf("--force DoSling = %+v, %v; want the formula attached", result, err)
+		}
+	})
+
+	for _, dryRun := range []bool{false, true} {
+		name := "batch"
+		if dryRun {
+			name = "batch dry run"
+		}
+		t.Run(name, func(t *testing.T) {
+			runner := newFakeRunner()
+			deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
+			convoy, err := deps.Store.Create(beads.Bead{Title: "convoy", Type: "convoy"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			heldChild := held(t, deps, convoy.ID)
+			free, err := deps.Store.Create(beads.Bead{Title: "free", Type: "task", ParentID: convoy.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := DoSlingBatch(SlingOpts{Target: a, BeadOrFormula: convoy.ID, OnFormula: "code-review", DryRun: dryRun}, deps, deps.Store)
+			requireHoldRefusal(t, err, heldChild.ID)
+			var heldRefused bool
+			for _, c := range result.Children {
+				if c.BeadID == heldChild.ID {
+					heldRefused = c.Failed && c.WispRootID == "" && strings.Contains(c.FailReason, beadmeta.HoldExternalLabel)
+				}
+			}
+			if !heldRefused {
+				t.Fatalf("children = %+v, want %s refused for its hold", result.Children, heldChild.ID)
+			}
+			requireUntouched(t, deps.Store, heldChild.ID)
+			if dryRun {
+				return
+			}
+			got, err := deps.Store.Get(free.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Metadata["molecule_id"] == "" {
+				t.Fatalf("free child %s = %+v, want the formula attached beside the refused held child", free.ID, got)
+			}
+		})
+	}
 }

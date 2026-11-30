@@ -144,6 +144,9 @@ func preflight(opts SlingOpts, deps SlingDeps, querier BeadQuerier) (SlingResult
 		}
 	}
 
+	if err := refuseHeldFormulaAttach(opts, deps, querier, result); err != nil {
+		return result, err
+	}
 	if err := refuseForeignOwnerAttach(opts, deps, querier, result); err != nil {
 		return result, err
 	}
@@ -2333,6 +2336,10 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		return SlingResult{}, fmt.Errorf("%s %s has no open children", b.Type, b.ID)
 	}
 
+	// A held child is refused before any check or formula touches it: its
+	// next actor is not the target (#8707).
+	open, holdRefusals := splitHeldChildren(open, useFormula, opts.Force)
+
 	// Cross-rig guard on container.
 	if !opts.Force && !opts.DryRun {
 		if err := crossRigRefusal(opts, deps, b.ID, a); err != nil {
@@ -2362,8 +2369,9 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		batchResult.Total = len(children)
 		batchResult.Routed = len(open)
 		batchResult.Skipped = len(skipped)
-		batchResult.Failed = len(owned)
-		return batchResult, nil
+		batchResult.Failed = len(owned) + len(holdRefusals)
+		batchResult.Children = heldChildResults(holdRefusals)
+		return batchResult, errors.Join(holdRefusals...)
 	}
 
 	// Pre-check molecule attachments.
@@ -2416,6 +2424,9 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		childErrors = append(childErrors, err)
 		failed++
 	}
+	batchResult.Children = append(batchResult.Children, heldChildResults(holdRefusals)...)
+	childErrors = append(childErrors, holdRefusals...)
+	failed += len(holdRefusals)
 	for _, child := range open {
 		childResult := SlingChildResult{BeadID: child.ID}
 
@@ -2567,7 +2578,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 	}
 
 	if failed > 0 {
-		summary := fmt.Errorf("%d/%d children failed", failed, len(open))
+		summary := fmt.Errorf("%d/%d children failed", failed, len(open)+len(holdRefusals))
 		// errors.Join threads typed child errors through Unwrap() []error so
 		// errors.As at the CLI/API boundary can recover *ConflictError and map
 		// it to exit 3 + the cleanup hint; the summary stays first for the
