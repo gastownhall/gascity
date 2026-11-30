@@ -1,11 +1,16 @@
 package main
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"fmt"
+	"go/scanner"
+	"go/token"
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -54,10 +59,125 @@ var nativeBdMirrorPending = map[nativeBdMirrorPart]string{
 	{"gc-beads-bd.sh", "op_provider_owned_lifecycle"}: "fsync-stall handling awaits reconciliation",
 }
 
-// checkMirrorPins is compile-only scaffolding for the builder's pure checker.
-// It must report every marker/table/extraction/hash violation in its inputs.
-func checkMirrorPins(_ map[string]string, _ string, _, _ map[nativeBdMirrorPart]string) []string {
-	return nil
+// nativeBdMirrorMarker is a strict marker line: the whole comment, one space
+// after the colon, the script file, one space, then the part.
+var nativeBdMirrorMarker = regexp.MustCompile(`^// mirrors: ([^ ]+) ([^ ](?:.*[^ ])?)$`)
+
+const (
+	nativeBdMirrorDispatchPart  = "main dispatch"
+	nativeBdMirrorDispatchStart = "# --- Main ---\n"
+	nativeBdMirrorDispatchEnd   = "# Set derived paths.\n"
+)
+
+// nativeBdMirrorMarkers counts the markers in Go source. Only a line comment
+// that is alone on its line counts, so prose, a trailing comment and text in
+// a string literal do not.
+func nativeBdMirrorMarkers(source string) map[nativeBdMirrorPart]int {
+	fset := token.NewFileSet()
+	file := fset.AddFile("native.go", fset.Base(), len(source))
+	var s scanner.Scanner
+	s.Init(file, []byte(source), nil, scanner.ScanComments)
+	counts := make(map[nativeBdMirrorPart]int)
+	for {
+		pos, tok, lit := s.Scan()
+		if tok == token.EOF {
+			return counts
+		}
+		if tok != token.COMMENT {
+			continue
+		}
+		offset := file.Offset(pos)
+		lineStart := strings.LastIndexByte(source[:offset], '\n') + 1
+		if strings.TrimSpace(source[lineStart:offset]) != "" {
+			continue
+		}
+		if m := nativeBdMirrorMarker.FindStringSubmatch(lit); m != nil {
+			counts[nativeBdMirrorPart{m[1], m[2]}]++
+		}
+	}
+}
+
+// nativeBdMirrorExtract returns a part's text: a function runs from its name
+// through the closing brace line, the dispatch from its first line up to the
+// line that begins the next section.
+func nativeBdMirrorExtract(script string, part nativeBdMirrorPart) (string, bool) {
+	if part.name == nativeBdMirrorDispatchPart {
+		start := strings.Index(script, nativeBdMirrorDispatchStart)
+		if start < 0 {
+			return "", false
+		}
+		end := strings.Index(script[start:], nativeBdMirrorDispatchEnd)
+		if end < 0 {
+			return "", false
+		}
+		return script[start : start+end], true
+	}
+	header := "\n" + part.name + "() {\n"
+	start := strings.Index(script, header)
+	if start < 0 {
+		return "", false
+	}
+	start++ // the leading newline is not part of the function
+	end := strings.Index(script[start:], "\n}\n")
+	if end < 0 {
+		return "", false
+	}
+	return script[start : start+end+len("\n}")], true
+}
+
+// checkMirrorPins checks the scripts and the Go source against the pin and
+// pending tables and reports every violation: a marker that is missing,
+// duplicated or unknown, a part in both tables, a part the script no longer
+// has, and a pinned part whose text no longer hashes to its pin.
+func checkMirrorPins(scripts map[string]string, source string, pins, pending map[nativeBdMirrorPart]string) []string {
+	markers := nativeBdMirrorMarkers(source)
+	parts := make(map[nativeBdMirrorPart]bool)
+	for part := range pins {
+		parts[part] = true
+	}
+	for part := range pending {
+		parts[part] = true
+	}
+	for part := range markers {
+		parts[part] = true
+	}
+	sorted := slices.SortedFunc(maps.Keys(parts), func(a, b nativeBdMirrorPart) int {
+		return cmp.Or(cmp.Compare(a.script, b.script), cmp.Compare(a.name, b.name))
+	})
+
+	var problems []string
+	for _, part := range sorted {
+		label := part.script + " " + part.name
+		_, pinned := pins[part]
+		_, isPending := pending[part]
+		switch {
+		case !pinned && !isPending:
+			problems = append(problems, fmt.Sprintf("%s: marker names a part that is in neither table", label))
+			continue
+		case pinned && isPending:
+			problems = append(problems, fmt.Sprintf("%s: part is in both the pinned and the pending table", label))
+		}
+		if n := markers[part]; n != 1 {
+			problems = append(problems, fmt.Sprintf("%s: found %d %q markers, want exactly 1", label, n, "// mirrors: "+label))
+		}
+		script, ok := scripts[part.script]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("%s: script %s is not available", label, part.script))
+			continue
+		}
+		text, ok := nativeBdMirrorExtract(script, part)
+		if !ok {
+			problems = append(problems, fmt.Sprintf("%s: part not found in %s (function header, closing brace or dispatch boundary missing)", label, part.script))
+			continue
+		}
+		if !pinned {
+			continue
+		}
+		if got := nativeBdMirrorDigest(text); got != pins[part] {
+			problems = append(problems, fmt.Sprintf("%s: pinned text changed: pin %s, script now %s; make the twin follow the script, or add an %q line directly under the part's marker, then refresh the pin", label, pins[part], got, "Exempt on Windows:"))
+		}
+	}
+	return problems
 }
 
 // TestNativeBdProviderMirrorsTheScript guards the native provider on every
