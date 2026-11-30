@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -85,8 +86,9 @@ type workerCloseFunc func(bead beads.Bead) map[string]string
 // runMoleculeByReadiness drives rootID to quiescence the way a city does,
 // offering only what store.Ready() returns: every ready control is served by
 // ProcessControl, then every ready work bead is closed by the worker. It
-// returns the IDs of every work bead the worker was handed.
-func runMoleculeByReadiness(t *testing.T, store beads.Store, rootID string, closeWork workerCloseFunc) map[string]bool {
+// returns the IDs of every work bead the worker was handed. tracef, when
+// non-nil, receives the dispatcher's trace lines.
+func runMoleculeByReadiness(t *testing.T, store beads.Store, rootID string, closeWork workerCloseFunc, tracef func(string, ...any)) map[string]bool {
 	t.Helper()
 	handed := make(map[string]bool)
 	const maxRounds = 60
@@ -112,7 +114,7 @@ func runMoleculeByReadiness(t *testing.T, store beads.Store, rootID string, clos
 					continue
 				}
 				if servingControls {
-					_, err := ProcessControl(beadstest.Graph(store), current, ProcessOptions{Work: beadstest.Work(store)})
+					_, err := ProcessControl(beadstest.Graph(store), current, ProcessOptions{Work: beadstest.Work(store), Tracef: tracef})
 					if errors.Is(err, ErrControlPending) {
 						continue
 					}
@@ -160,7 +162,7 @@ func TestScopeBodyBareCloseConvergesToPassWhenMembersPass(t *testing.T) {
 
 	assertNotReady(t, fx.store, fx.rootID, append([]string{fx.finalizeID}, fx.teardown...)...)
 
-	handed := runMoleculeByReadiness(t, fx.store, fx.rootID, passingWorker)
+	handed := runMoleculeByReadiness(t, fx.store, fx.rootID, passingWorker, nil)
 
 	body := mustGetBead(t, fx.store, fx.bodyID)
 	if got := body.Metadata[beadmeta.OutcomeMetadataKey]; got != beadmeta.OutcomePass {
@@ -172,5 +174,61 @@ func TestScopeBodyBareCloseConvergesToPassWhenMembersPass(t *testing.T) {
 	root := mustGetBead(t, fx.store, fx.rootID)
 	if root.Status != "closed" || root.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomePass {
 		t.Fatalf("root %s = %s outcome=%q, want closed pass:\n%s", fx.rootID, root.Status, root.Metadata[beadmeta.OutcomeMetadataKey], memberReport(t, fx.store, fx.rootID))
+	}
+}
+
+func TestScopeBodyBareCloseConvergesToFailWhenAMemberFails(t *testing.T) {
+	fx := cookScopedWorkWithBareClosedBody(t)
+	source, err := fx.store.Create(beads.Bead{Title: "work item", Type: "task"})
+	if err != nil {
+		t.Fatalf("creating source bead: %v", err)
+	}
+	if err := fx.store.SetMetadata(fx.rootID, beadmeta.SourceBeadIDMetadataKey, source.ID); err != nil {
+		t.Fatalf("linking root to source bead: %v", err)
+	}
+
+	assertNotReady(t, fx.store, fx.rootID, append([]string{fx.finalizeID}, fx.teardown...)...)
+
+	failImplement := func(bead beads.Bead) map[string]string {
+		if strings.HasSuffix(bead.Metadata[beadmeta.StepRefMetadataKey], ".implement") || strings.Contains(bead.Metadata[beadmeta.StepRefMetadataKey], ".implement.") {
+			return map[string]string{
+				beadmeta.OutcomeMetadataKey:       beadmeta.OutcomeFail,
+				beadmeta.FailureClassMetadataKey:  beadmeta.FailureClassHard,
+				beadmeta.FailureReasonMetadataKey: "work_failed",
+			}
+		}
+		return passingWorker(bead)
+	}
+	var traces []string
+	handed := runMoleculeByReadiness(t, fx.store, fx.rootID, failImplement, func(format string, args ...any) {
+		traces = append(traces, fmt.Sprintf(format, args...))
+	})
+
+	body := mustGetBead(t, fx.store, fx.bodyID)
+	if got := body.Metadata[beadmeta.OutcomeMetadataKey]; got != beadmeta.OutcomeFail {
+		t.Fatalf("body %s gc.outcome = %q, want %q after a member failed:\n%s", fx.bodyID, got, beadmeta.OutcomeFail, memberReport(t, fx.store, fx.rootID))
+	}
+	announced := false
+	for _, line := range traces {
+		if strings.Contains(line, "body="+fx.bodyID) && strings.Contains(line, "closed without a verdict") {
+			announced = true
+		}
+	}
+	if !announced {
+		t.Fatalf("the dispatcher never announced that body %s was closed without a verdict; traces:\n%s", fx.bodyID, strings.Join(traces, "\n"))
+	}
+	if !handed[fx.teardown[0]] {
+		t.Fatalf("teardown attempt %s never became Ready after the scope aborted:\n%s", fx.teardown[0], memberReport(t, fx.store, fx.rootID))
+	}
+	root := mustGetBead(t, fx.store, fx.rootID)
+	if root.Status != "closed" || root.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
+		t.Fatalf("root %s = %s outcome=%q, want closed fail:\n%s", fx.rootID, root.Status, root.Metadata[beadmeta.OutcomeMetadataKey], memberReport(t, fx.store, fx.rootID))
+	}
+	source = mustGetBead(t, fx.store, source.ID)
+	if source.Status == "closed" {
+		t.Fatalf("source bead %s closed after a failed workflow, want it left open", source.ID)
+	}
+	if strings.TrimSpace(source.Metadata[beadmeta.FailureReasonMetadataKey]) == "" || strings.TrimSpace(source.Metadata[beadmeta.FailureSubjectMetadataKey]) == "" {
+		t.Fatalf("source bead %s failure stamp = reason %q subject %q, want both set", source.ID, source.Metadata[beadmeta.FailureReasonMetadataKey], source.Metadata[beadmeta.FailureSubjectMetadataKey])
 	}
 }
