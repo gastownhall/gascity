@@ -458,3 +458,92 @@ func TestFanoutRecordsTheVerdictOnABareClosedScopeBody(t *testing.T) {
 		t.Fatalf("teardown %s is not Ready after the scope body got its verdict", teardown.ID)
 	}
 }
+
+// outcomelessNonScopeBodies are beads other than a scope body closed with
+// neither gc.outcome nor gc.work_outcome. The fail-open these keep (ga-a7v0ex)
+// is untouched by the scope body verdict rule.
+func outcomelessNonScopeBodies(rootID string) []beads.Bead {
+	return []beads.Bead{
+		{Title: "plain step", Metadata: map[string]string{
+			beadmeta.RootBeadIDMetadataKey: rootID,
+			beadmeta.StepRefMetadataKey:    "demo.report",
+		}},
+		{Title: "retry attempt", Metadata: map[string]string{
+			beadmeta.RootBeadIDMetadataKey:    rootID,
+			beadmeta.StepRefMetadataKey:       "demo.implement.attempt.1",
+			beadmeta.AttemptMetadataKey:       "1",
+			beadmeta.LogicalBeadIDMetadataKey: "gc-99",
+		}},
+		{Title: "logical retry bead", Metadata: map[string]string{
+			beadmeta.RootBeadIDMetadataKey: rootID,
+			beadmeta.KindMetadataKey:       beadmeta.KindRetry,
+			beadmeta.StepRefMetadataKey:    "demo.implement",
+		}},
+		{Title: "scope-check control", Metadata: map[string]string{
+			beadmeta.RootBeadIDMetadataKey: rootID,
+			beadmeta.KindMetadataKey:       beadmeta.KindScopeCheck,
+			beadmeta.ScopeRefMetadataKey:   "body",
+			beadmeta.ScopeRoleMetadataKey:  beadmeta.ScopeRoleControl,
+		}},
+	}
+}
+
+func TestBeadOutcomeFailedKeepsOutcomelessNonScopeBodiesPassing(t *testing.T) {
+	t.Parallel()
+
+	for _, bead := range outcomelessNonScopeBodies("gc-1") {
+		bead.Status = "closed"
+		t.Run(bead.Title, func(t *testing.T) {
+			if beadOutcomeFailed(bead) {
+				t.Fatalf("beadOutcomeFailed(%s closed with no outcome) = true, want false", bead.Title)
+			}
+		})
+	}
+}
+
+func TestOutcomelessNonScopeBodiesReleaseDependentsAndFinalizePass(t *testing.T) {
+	t.Parallel()
+
+	store := beads.NewMemStore()
+	workflow := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "workflow",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey: beadmeta.KindWorkflow,
+			"gc.formula_contract":    "graph.v2",
+		},
+	})
+	finalizer := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "Finalize workflow",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:       beadmeta.KindWorkflowFinalize,
+			beadmeta.RootBeadIDMetadataKey: workflow.ID,
+		},
+	})
+	mustDepAdd(t, store, workflow.ID, finalizer.ID, "blocks")
+	var dependents []string
+	for _, blocker := range outcomelessNonScopeBodies(workflow.ID) {
+		blocker.Type = "task"
+		blocker.Status = "closed"
+		created := mustCreateWorkflowBead(t, store, blocker)
+		dependent := mustCreateWorkflowBead(t, store, beads.Bead{Title: "after " + blocker.Title, Type: "task"})
+		mustDepAdd(t, store, dependent.ID, created.ID, "blocks")
+		mustDepAdd(t, store, finalizer.ID, created.ID, "blocks")
+		dependents = append(dependents, dependent.ID)
+	}
+
+	ready := readyIDs(t, store)
+	for _, id := range dependents {
+		if !ready[id] {
+			t.Fatalf("%s is not Ready behind a non-scope bead closed with no outcome", id)
+		}
+	}
+	if _, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, finalizer.ID), ProcessOptions{Work: beadstest.Work(store)}); err != nil {
+		t.Fatalf("ProcessControl(workflow-finalize): %v", err)
+	}
+	root := mustGetBead(t, store, workflow.ID)
+	if root.Status != "closed" || root.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomePass {
+		t.Fatalf("workflow root %s = %s outcome=%q, want closed pass", workflow.ID, root.Status, root.Metadata[beadmeta.OutcomeMetadataKey])
+	}
+}

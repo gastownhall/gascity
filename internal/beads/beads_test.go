@@ -262,6 +262,32 @@ func TestReadinessWorkOutcomeWithholdsVerdictlessScopeBody(t *testing.T) {
 	}
 }
 
+func TestReadinessWorkOutcomeReleasesOutcomelessNonScopeBodies(t *testing.T) {
+	tests := []struct {
+		name     string
+		metadata map[string]string
+	}{
+		{"legacy bead without metadata", nil},
+		{"plain step", map[string]string{beadmeta.StepRefMetadataKey: "mol-scoped-work.report"}},
+		{"retry attempt", map[string]string{
+			beadmeta.StepRefMetadataKey:       "mol-scoped-work.implement.attempt.1",
+			beadmeta.AttemptMetadataKey:       "1",
+			beadmeta.LogicalBeadIDMetadataKey: "gc-7",
+		}},
+		{"logical retry bead", map[string]string{beadmeta.KindMetadataKey: beadmeta.KindRetry, beadmeta.StepRefMetadataKey: "mol-scoped-work.implement"}},
+		{"scope-check control", map[string]string{beadmeta.KindMetadataKey: beadmeta.KindScopeCheck, beadmeta.ScopeRoleMetadataKey: beadmeta.ScopeRoleControl}},
+		{"scope member", map[string]string{beadmeta.ScopeRefMetadataKey: "body", beadmeta.ScopeRoleMetadataKey: "member"}},
+		{"scope bead that is not the body", map[string]string{beadmeta.KindMetadataKey: beadmeta.KindScope, beadmeta.ScopeRoleMetadataKey: "member"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := DependencySatisfied("closed", ReadinessWorkOutcome(tt.metadata)); !got {
+				t.Fatalf("DependencySatisfied(closed, ReadinessWorkOutcome(%v)) = false, want true: only a scope body waits for a verdict", tt.metadata)
+			}
+		})
+	}
+}
+
 func TestDependencySatisfied(t *testing.T) {
 	tests := []struct {
 		name           string
