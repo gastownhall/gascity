@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -170,6 +171,9 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	// is appended to the prompt on first start only.
 	extraMeta := sessionTemplateOverridesMetadata(body.Options, body.Message)
 	extraMeta = agentSessionCreateMetadata(extraMeta, createCtx.Identity)
+	// The create's own keys (project id, resolved options) land with the
+	// create, before the controller can see the row.
+	extraMeta = withSessionCreateMetadata(extraMeta, body.ProjectID, optMeta)
 	if transport == "acp" {
 		extraMeta, err = session.WithStoredMCPMetadata(extraMeta, createCtx.Identity, mcpServers)
 		if err != nil {
@@ -366,6 +370,9 @@ func (s *Server) createProviderSession(w http.ResponseWriter, r *http.Request, s
 		extraMeta = make(map[string]string)
 	}
 	extraMeta["session_origin"] = "manual"
+	// The create's own keys (project id, resolved options) land with the
+	// create.
+	extraMeta = withSessionCreateMetadata(extraMeta, body.ProjectID, optMeta)
 	if transport == "acp" {
 		extraMeta, err = session.WithStoredMCPMetadata(extraMeta, mcpIdentity, mcpServers)
 		if err != nil {
@@ -475,6 +482,28 @@ func (s *Server) rollbackCreatedSession(store beads.SessionStore, sessionID stri
 		return fmt.Errorf("delete created session bead: %w", err)
 	}
 	return nil
+}
+
+// withSessionCreateMetadata is meta with the create's own keys added: the
+// resolved provider options (opt_*) and, when set, the real-world app
+// project id. The keys land in the single store write that creates the
+// session bead, before any observer can see the row. The project id is
+// applied last, so it wins over a client-supplied
+// real_world_app_project_id. It returns meta unchanged when there is
+// nothing to add, and never mutates its input.
+func withSessionCreateMetadata(meta map[string]string, projectID string, optMeta map[string]string) map[string]string {
+	if len(optMeta) == 0 && projectID == "" {
+		return meta
+	}
+	out := maps.Clone(meta)
+	if out == nil {
+		out = make(map[string]string, len(optMeta)+1)
+	}
+	maps.Copy(out, optMeta)
+	if projectID != "" {
+		out["real_world_app_project_id"] = projectID
+	}
+	return out
 }
 
 // persistSessionMeta writes option metadata and project_id to the session bead.

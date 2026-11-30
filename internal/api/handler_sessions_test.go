@@ -3104,6 +3104,135 @@ func (s *blockingSetMetadataBatchStore) SetMetadataBatch(id string, kvs map[stri
 	return s.Store.SetMetadataBatch(id, kvs)
 }
 
+// TestHandleSessionCreateResultCarriesCreateMetadata checks that the create's
+// own metadata — the real-world app project id, and on the provider path the
+// resolved opt_* options — reaches the bead in the same store write that
+// creates it. The create result must never race a trailing metadata batch:
+// with any such batch held blocked, the keys are already on the bead when
+// request.result.session.create is emitted.
+func TestHandleSessionCreateResultCarriesCreateMetadata(t *testing.T) {
+	blockOnProjectID := func(kvs map[string]string) bool {
+		return kvs["real_world_app_project_id"] != ""
+	}
+	// createAndWait issues the create body through the city route, waits for
+	// its result, and returns the bead as it stands at result time.
+	createAndWait := func(t *testing.T, h http.Handler, fs *fakeState, body string) beads.Bead {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, newPostRequest(cityURL(fs, "/sessions"), strings.NewReader(body)))
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("create status = %d, want %d; body: %s", w.Code, http.StatusAccepted, w.Body.String())
+		}
+		accepted := decodeAsyncAccepted(t, w.Body)
+		success, failure := waitForSessionCreateResult(t, fs.eventProv, accepted.RequestID)
+		if success == nil {
+			t.Fatalf("session create failed: %s: %s", failure.ErrorCode, failure.ErrorMessage)
+		}
+		bead, err := fs.cityBeadStore.Get(success.Session.ID)
+		if err != nil {
+			t.Fatalf("Get bead: %v", err)
+		}
+		return bead
+	}
+
+	t.Run("agent", func(t *testing.T) {
+		fs := newSessionFakeState(t)
+		blocking := &blockingSetMetadataBatchStore{
+			Store:       fs.cityBeadStore,
+			shouldBlock: blockOnProjectID,
+			entered:     make(chan struct{}),
+			release:     make(chan struct{}),
+		}
+		fs.cityBeadStore = blocking
+		defer close(blocking.release)
+		h := newTestCityHandlerWith(t, fs, New(fs))
+
+		bead := createAndWait(t, h, fs, `{"kind":"agent","name":"myrig/worker","alias":"sky","async":true,"project_id":"myrig"}`)
+		if got := bead.Metadata["real_world_app_project_id"]; got != "myrig" {
+			t.Fatalf("bead real_world_app_project_id at create result = %q, want %q", got, "myrig")
+		}
+	})
+
+	t.Run("provider", func(t *testing.T) {
+		fs := newSessionFakeStateWithOptions(t)
+		blocking := &blockingSetMetadataBatchStore{
+			Store:       fs.cityBeadStore,
+			shouldBlock: blockOnProjectID,
+			entered:     make(chan struct{}),
+			release:     make(chan struct{}),
+		}
+		fs.cityBeadStore = blocking
+		defer close(blocking.release)
+		h := newTestCityHandlerWith(t, fs, New(fs))
+
+		bead := createAndWait(t, h, fs, `{"kind":"provider","name":"test-agent","project_id":"alpha","options":{"permission_mode":"plan"}}`)
+		if got := bead.Metadata["real_world_app_project_id"]; got != "alpha" {
+			t.Fatalf("bead real_world_app_project_id at create result = %q, want %q", got, "alpha")
+		}
+		if got := bead.Metadata["opt_permission_mode"]; got != "plan" {
+			t.Fatalf("bead opt_permission_mode at create result = %q, want %q", got, "plan")
+		}
+	})
+}
+
+// TestWithSessionCreateMetadata pins the pure helper's contract: options and a
+// non-empty project id are added, the project id wins over a client-supplied
+// value, nothing is added when there is nothing to add, and the input is never
+// mutated.
+func TestWithSessionCreateMetadata(t *testing.T) {
+	cases := []struct {
+		name      string
+		meta      map[string]string
+		projectID string
+		optMeta   map[string]string
+		want      map[string]string
+	}{
+		{
+			name:      "project id added to nil meta",
+			projectID: "myrig",
+			want:      map[string]string{"real_world_app_project_id": "myrig"},
+		},
+		{
+			name:    "options added to nil meta",
+			optMeta: map[string]string{"opt_permission_mode": "plan"},
+			want:    map[string]string{"opt_permission_mode": "plan"},
+		},
+		{
+			name: "nothing to add returns meta unchanged",
+			meta: map[string]string{"template_overrides": `{"initial_message":"hi"}`},
+			want: map[string]string{"template_overrides": `{"initial_message":"hi"}`},
+		},
+		{
+			name:      "project id wins over client-supplied value",
+			meta:      map[string]string{"real_world_app_project_id": "client"},
+			projectID: "myrig",
+			want:      map[string]string{"real_world_app_project_id": "myrig"},
+		},
+		{
+			name: "empty project id adds no key",
+			meta: map[string]string{"session_origin": "manual"},
+			want: map[string]string{"session_origin": "manual"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := withSessionCreateMetadata(tc.meta, tc.projectID, tc.optMeta)
+			if !maps.Equal(got, tc.want) {
+				t.Fatalf("withSessionCreateMetadata(%v, %q, %v) = %v, want %v", tc.meta, tc.projectID, tc.optMeta, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("input never mutated", func(t *testing.T) {
+		meta := map[string]string{"real_world_app_project_id": "client", "session_origin": "manual"}
+		_ = withSessionCreateMetadata(meta, "myrig", map[string]string{"opt_permission_mode": "plan"})
+		want := map[string]string{"real_world_app_project_id": "client", "session_origin": "manual"}
+		if !maps.Equal(meta, want) {
+			t.Fatalf("input meta mutated to %v, want %v", meta, want)
+		}
+	})
+}
+
 func TestHandleSessionCreateAsyncAcceptsInlineMessage(t *testing.T) {
 	fs := newSessionFakeState(t)
 	srv := New(fs)
@@ -4770,6 +4899,14 @@ func TestLegacyHandleProviderSessionCreatePersistsOptionsInTemplateOverrides(t *
 	}
 	if got := overrides["effort"]; got != "high" {
 		t.Fatalf("template_overrides.effort = %q, want high", got)
+	}
+	// The resolved opt_* keys land in the same store write that creates the
+	// bead, not a trailing batch.
+	if got := bead.Metadata["opt_permission_mode"]; got != "plan" {
+		t.Fatalf("bead opt_permission_mode = %q, want plan", got)
+	}
+	if got := bead.Metadata["opt_effort"]; got != "high" {
+		t.Fatalf("bead opt_effort = %q, want high", got)
 	}
 }
 

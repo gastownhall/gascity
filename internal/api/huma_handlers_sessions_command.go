@@ -170,9 +170,10 @@ func (s *Server) acceptSessionCreate(ctx context.Context, input *SessionCreateIn
 	}
 	extraMeta := sessionTemplateOverridesMetadata(body.Options, body.Message)
 	extraMeta = agentSessionCreateMetadata(extraMeta, workDirQualifiedName)
-	// The client's keys land with the create, before the controller can see
-	// the row.
+	// The client's keys and the create's own (project id, resolved options)
+	// land with the create, before the controller can see the row.
 	extraMeta = withClientMetadata(extraMeta, body.Metadata)
+	extraMeta = withSessionCreateMetadata(extraMeta, body.ProjectID, nil)
 	mcpServers, err := s.sessionMCPServers(template, resolved.Name, workDirQualifiedName, workDir, transport, kind, nil)
 	if err != nil {
 		return nil, apierr.Internal.Msg(err.Error())
@@ -362,8 +363,10 @@ func (s *Server) humaCreateProviderSession(_ context.Context, store beads.Sessio
 		extraMeta = make(map[string]string)
 	}
 	extraMeta["session_origin"] = "manual"
-	// The client's keys land with the create.
+	// The client's keys and the create's own (project id, resolved options)
+	// land with the create.
 	extraMeta = withClientMetadata(extraMeta, body.Metadata)
+	extraMeta = withSessionCreateMetadata(extraMeta, body.ProjectID, optMeta)
 	if transport == "acp" {
 		extraMeta, err = session.WithStoredMCPMetadata(extraMeta, mcpIdentity, mcpServers)
 		if err != nil {
