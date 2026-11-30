@@ -1940,14 +1940,16 @@ func nudgeTargetRuntimeHandle(factory *worker.Factory, target nudgeTarget) (work
 
 func workerHandleForNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.Provider) (worker.Handle, error) {
 	programShadowDecideForTarget(target)
+	factory, err := workerFactoryWithConfig(target.cityPath, store, sp, target.cfg)
+	if err != nil {
+		return nil, err
+	}
 	if target.sessionName != "" {
 		if target.sessionID != "" || target.continuationEpoch != "" {
-			obs, err := workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
+			obs, matches, err := workerObserveNudgeTargetUnfenced(target, factory, store != nil, sp, func(name string) (worker.LiveObservation, error) {
+				return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, name)
+			})
 			if err == nil {
-				matches, matchErr := nudgeTargetLiveGenerationMatches(target, obs, sp)
-				if matchErr != nil {
-					return nil, matchErr
-				}
 				if !matches {
 					return nil, fmt.Errorf("%w: live runtime %q no longer matches session generation %q", runtime.ErrSessionNotFound, target.sessionName, target.pollerKey())
 				}
@@ -1959,11 +1961,7 @@ func workerHandleForNudgeTarget(target nudgeTarget, store beads.Store, sp runtim
 				return nil, err
 			}
 		}
-		factory, err := workerFactoryWithConfig(target.cityPath, store, sp, target.cfg)
-		var handle worker.Handle
-		if err == nil {
-			handle, err = nudgeTargetRuntimeHandle(factory, target)
-		}
+		handle, err := nudgeTargetRuntimeHandle(factory, target)
 		if err == nil {
 			return handle, nil
 		}
@@ -1987,29 +1985,68 @@ func workerHandleForNudgeTarget(target nudgeTarget, store beads.Store, sp runtim
 }
 
 func workerObserveNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.Provider) (worker.LiveObservation, error) {
+	factory, err := workerFactoryWithConfig(target.cityPath, store, sp, target.cfg)
+	if err != nil {
+		return worker.LiveObservation{}, err
+	}
+	obs, matches, err := workerObserveNudgeTargetUnfenced(target, factory, store != nil, sp, func(name string) (worker.LiveObservation, error) {
+		return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, name)
+	})
+	if err != nil {
+		return worker.LiveObservation{}, err
+	}
+	if !matches {
+		obs.Running = false
+		obs.Alive = false
+		obs.Attached = false
+		obs.AttachedErr = nil
+		obs.LastActivity = nil
+	}
+	return obs, nil
+}
+
+// workerObserveNudgeTargetUnfenced returns the current runtime's observation
+// before applying the target's generation fence. A delivery handle must see
+// mismatches as such, rather than treating their sanitized observation as a
+// stopped target that it may wake.
+func workerObserveNudgeTargetUnfenced(target nudgeTarget, factory *worker.Factory, backed bool, sp runtime.Provider, observeName func(string) (worker.LiveObservation, error)) (worker.LiveObservation, bool, error) {
 	programShadowDecideForTarget(target)
-	if target.sessionName != "" {
-		obs, err := workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
-		if err != nil {
-			return worker.LiveObservation{}, err
+	if target.sessionID != "" && backed {
+		// The poller resolved this identity at startup. The factory's
+		// observation reads the current row once, including its closure.
+		obs, err := factory.ObserveSessionByID(context.Background(), target.sessionID)
+		if err == nil && !obs.Closed && (target.sessionName == "" || obs.SessionName == target.sessionName) {
+			matches, matchErr := nudgeTargetLiveGenerationMatches(target, obs, sp)
+			if matchErr != nil {
+				return worker.LiveObservation{}, false, matchErr
+			}
+			if matches {
+				return obs, true, nil
+			}
 		}
-		matches, err := nudgeTargetLiveGenerationMatches(target, obs, sp)
-		if err != nil {
-			return worker.LiveObservation{}, err
+		if err != nil && !errors.Is(err, beads.ErrNotFound) && !errors.Is(err, session.ErrSessionNotFound) && !errors.Is(err, runtime.ErrSessionNotFound) {
+			return worker.LiveObservation{}, false, err
 		}
-		if !matches {
-			obs.Running = false
-			obs.Alive = false
-			obs.Attached = false
-			obs.AttachedErr = nil
-			obs.LastActivity = nil
+		// Only a retired/missing row or changed runtime identity needs the
+		// by-name resolver again. Keep the original generation fence below.
+		if target.sessionName == "" {
+			if err != nil {
+				return worker.LiveObservation{}, false, err
+			}
+			matches, err := nudgeTargetLiveGenerationMatches(target, obs, sp)
+			return obs, matches, err
 		}
-		return obs, nil
 	}
-	if target.sessionID != "" {
-		return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionID)
+	name := target.sessionName
+	if name == "" {
+		name = target.sessionID
 	}
-	return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
+	obs, err := observeName(name)
+	if err != nil {
+		return worker.LiveObservation{}, false, err
+	}
+	matches, err := nudgeTargetLiveGenerationMatches(target, obs, sp)
+	return obs, matches, err
 }
 
 func nudgeTargetLiveGenerationMatches(target nudgeTarget, obs worker.LiveObservation, sp runtime.Provider) (bool, error) {

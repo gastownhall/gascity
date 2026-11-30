@@ -20,6 +20,9 @@ type LiveObservation struct {
 	SessionID        string
 	SessionName      string
 
+	// Closed reports persisted closure, even if the runtime still exists.
+	Closed bool
+
 	// AttachedErr is set when the attachment probe could not tell (any error
 	// other than runtime.ErrSessionNotFound); Attached is false then. Running
 	// and Alive are unaffected. A caller gating a destructive action treats it
@@ -38,7 +41,7 @@ func ObserveHandle(ctx context.Context, h LiveObservationHandle) (LiveObservatio
 
 // LiveObservation reports runtime presence and attachment metadata for a
 // bead-backed session handle.
-func (h *SessionHandle) LiveObservation(_ context.Context) (LiveObservation, error) {
+func (h *SessionHandle) LiveObservation(ctx context.Context) (LiveObservation, error) {
 	id := h.currentSessionID()
 	if id == "" {
 		return LiveObservation{}, nil
@@ -47,6 +50,10 @@ func (h *SessionHandle) LiveObservation(_ context.Context) (LiveObservation, err
 	if err != nil {
 		return LiveObservation{}, err
 	}
+	return h.liveObservationForInfo(ctx, info)
+}
+
+func (h *SessionHandle) liveObservationForInfo(_ context.Context, info sessionpkg.Info) (LiveObservation, error) {
 	runtimeObs, err := h.manager.ObserveRuntimeForInfo(info, h.session.Hints.ProcessNames)
 	if err != nil {
 		return LiveObservation{}, err
@@ -54,6 +61,7 @@ func (h *SessionHandle) LiveObservation(_ context.Context) (LiveObservation, err
 	obs := LiveObservation{
 		Running:          runtimeObs.Running,
 		Alive:            runtimeObs.Alive,
+		Closed:           info.Closed,
 		Suspended:        info.State == sessionpkg.StateSuspended,
 		Attached:         runtimeObs.Attached,
 		AttachedErr:      runtimeObs.AttachedErr,
