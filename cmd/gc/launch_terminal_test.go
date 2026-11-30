@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -121,5 +123,53 @@ func TestValidateAgentSessionTransport_CodexOnSubprocessRefusedAndPlannerGatesIt
 	d := f.decide()
 	if got := planSlots(d, "worker"); len(got) != 0 || !traceHas(d, gateTransport) {
 		t.Fatalf("plans %v trace %v, want no create refused at %s", got, d.Trace, gateTransport)
+	}
+}
+
+func TestCmdSessionNew_CodexOnSubprocessRefusedBeforeBead(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_SESSION", "")
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("writing fake codex: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cityDir := t.TempDir()
+	t.Setenv("GC_CITY", cityDir)
+	if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(.gc): %v", err)
+	}
+	cityTOML := `[workspace]
+name = "codex-city"
+
+[beads]
+provider = "file"
+
+[session]
+provider = "subprocess"
+
+[providers.codex]
+base = "builtin:codex"
+
+[[agent]]
+name = "worker"
+provider = "codex"
+`
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(cityTOML), 0o644); err != nil {
+		t.Fatalf("writing city.toml: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdSessionNew([]string{"worker"}, "", "", "", true, false, 0, &stdout, &stderr); code == 0 {
+		t.Fatalf("cmdSessionNew = 0, want the terminal refusal; stdout=%s", stdout.String())
+	}
+	for _, want := range []string{`provider "codex" launches an interactive terminal UI`, `session runtime "subprocess"`} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr = %q, want it to contain %q", stderr.String(), want)
+		}
+	}
+	if all := sessionBeads(t, cityDir); len(all) != 0 {
+		t.Fatalf("session beads = %d, want none after the refusal", len(all))
 	}
 }
