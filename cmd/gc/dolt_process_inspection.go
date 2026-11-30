@@ -2,14 +2,17 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/pidutil"
@@ -19,6 +22,12 @@ import (
 const (
 	processArgsPSTimeout = 10 * time.Second
 	lsofCommandTimeout   = 2 * time.Second
+	// processCWDLsofTimeout bounds the darwin cwd read. It gets ps's budget,
+	// not lsof's usual one: a read that misses its deadline leaves ownership
+	// undecided, which fails the stop, probe and start paths that reach it,
+	// and gc-started servers are decided from their --config argument before
+	// the cwd is ever read.
+	processCWDLsofTimeout = processArgsPSTimeout
 )
 
 // errManagedDoltIdentityUnavailable reports that a managed Dolt process's
@@ -280,21 +289,125 @@ func normalizeLsofReportedPath(path string) string {
 	}
 }
 
-func processCWDFromLsof(pid int) (string, bool) {
+// lsofExitIsNoMatch reports whether err is lsof's "no files matched" exit —
+// the one non-zero exit that is a checked, EMPTY listing rather than a failed
+// probe.
+//
+// lsof exits 1 in both cases, so the exit status alone cannot tell them apart.
+// What does is stderr: "nothing matched" is exit 1 with EMPTY stderr, while a
+// real failure (bad option, permission problem, unreadable /dev/kmem) is exit 1
+// with a message on stderr. cmd.Output() captures that into ExitError.Stderr,
+// so it is available here without another subprocess. A deadline hit never
+// arrives as an ExitError from lsofOutputWithTimeout at all; it is wrapped as
+// context.DeadlineExceeded upstream of this call.
+func lsofExitIsNoMatch(err error) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return false
+	}
+	return lsofNoMatch(exitErr.ExitCode(), exitErr.Stderr)
+}
+
+// lsofNoMatch is the pure decision behind lsofExitIsNoMatch: only lsof's own
+// "no match" exit (status 1) with nothing on stderr is a checked empty
+// listing. Any other status with an empty stderr is not lsof reporting an
+// empty result but lsof failing to report at all: a process killed by a
+// signal outside our deadline (OOM killer, a sandbox reaping children) exits
+// with status -1 and an empty stderr, and an ExitError built without a
+// ProcessState reports -1 too. Those must read as unknown, not as "nobody
+// holds the port" or "no cwd", or an ownership check disowns a live process.
+func lsofNoMatch(exitCode int, stderr []byte) bool {
+	return exitCode == 1 && len(bytes.TrimSpace(stderr)) == 0
+}
+
+// processCWDFromLsof reads pid's working directory through lsof, for hosts
+// without /proc (darwin).
+//
+// It separates two answers lsof can give (see lsofExitIsNoMatch): lsof's
+// own "no match" exit (status 1, empty stderr) is a checked answer that it has
+// no cwd to report. That is what lsof gives for an exited pid and for another
+// user's process, and neither is this city's managed server, which runs as the
+// city's own user; lsofNoCWD returns found=false with a nil error for those.
+// Everything else is no answer and is returned as an error, so an ownership
+// check reports "cannot tell" instead of "not ours":
+//   - a missing lsof, a deadline hit, or any other lsof failure;
+//   - output with no cwd record, or a cwd record that is lsof's in-band report
+//     of a failed read rather than a path (see usableLsofCWD);
+//   - a "no match" for a live pid this user can signal. Such a process is the
+//     city user's own, so lsof can read its cwd, and its silence is a failure
+//     that -w kept off stderr (darwin lsof prints some per-process read
+//     errors only as warnings).
+func processCWDFromLsof(pid int) (string, bool, error) {
+	return processCWDFromLsofWithTimeout(processCWDLsofTimeout, pid)
+}
+
+// processCWDFromLsofWithTimeout is processCWDFromLsof with the lsof deadline
+// injectable, so the timeout path can be driven in a test.
+func processCWDFromLsofWithTimeout(timeout time.Duration, pid int) (string, bool, error) {
 	if _, err := exec.LookPath("lsof"); err != nil {
-		return "", false
+		return "", false, err
 	}
-	out, err := lsofOutput("-a", "-p", strconv.Itoa(pid), "-d", "cwd", "-Fn")
-	if err == nil {
+	out, err := lsofOutputWithTimeout(timeout, "-w", "-a", "-p", strconv.Itoa(pid), "-d", "cwd", "-Fn")
+	switch {
+	case err == nil:
 		if cwd, ok := cwdFromFormattedLsofOutput(string(out)); ok {
-			return cwd, true
+			return usableLsofCWD(cwd)
 		}
+	case errors.Is(err, context.DeadlineExceeded):
+		return "", false, err
+	case lsofExitIsNoMatch(err):
+		return lsofNoCWD(pid)
 	}
-	out, err = lsofOutput("-a", "-p", strconv.Itoa(pid), "-d", "cwd")
+	out, err = lsofOutputWithTimeout(timeout, "-w", "-a", "-p", strconv.Itoa(pid), "-d", "cwd")
 	if err != nil {
-		return "", false
+		if lsofExitIsNoMatch(err) {
+			return lsofNoCWD(pid)
+		}
+		return "", false, err
 	}
-	return cwdFromPlainLsofOutput(string(out))
+	if cwd, ok := cwdFromPlainLsofOutput(string(out)); ok {
+		return usableLsofCWD(cwd)
+	}
+	return "", false, errors.New("lsof listed no cwd record")
+}
+
+// usableLsofCWD accepts a cwd lsof reported only when it is a plain absolute
+// path. lsof reports a failed cwd read in band, in the NAME field with exit
+// status 0: darwin writes "cwd info error: <strerror>" and Linux writes
+// "/proc/<pid>/cwd (readlink: <strerror>)". Taking either for a path would
+// make a failed read look like a cwd that is not the data dir.
+func usableLsofCWD(cwd string) (string, bool, error) {
+	if !filepath.IsAbs(cwd) || strings.Contains(cwd, " info error:") || strings.Contains(cwd, " (readlink:") {
+		return "", false, fmt.Errorf("lsof reported an unreadable cwd: %q", cwd)
+	}
+	return cwd, true, nil
+}
+
+// lsofNoCWD interprets lsof's "no match" for pid. It is a checked answer for an
+// exited pid and for a process this user cannot signal (another user's), and
+// a failed read for a live process this user can signal.
+//
+// Signalable is a slightly wider set than readable: darwin lets a user signal
+// a setuid program they started, while lsof cannot read its cwd. Such a
+// process reads as undecided, which refuses rather than disowns.
+func lsofNoCWD(pid int) (string, bool, error) {
+	if pidAlive(pid) && pidSignalableBySelf(pid) {
+		return "", false, errors.New("lsof listed no cwd for a live process this user can signal")
+	}
+	return "", false, nil
+}
+
+// pidSignalableBySelf reports whether this process may signal pid: a signal-0
+// delivery that succeeds. It fails with a permission error for another user's
+// process and for an exited one, and on Windows, where managed Dolt is not
+// supported.
+func pidSignalableBySelf(pid int) bool {
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = process.Release() }()
+	return process.Signal(syscall.Signal(0)) == nil
 }
 
 func benignManagedDeletedInodeTarget(target string) bool {
@@ -490,15 +603,21 @@ func inspectManagedDoltOwnership(pid int, layout managedDoltRuntimeLayout) (bool
 		return false, processHasDeletedDataInodes(pid, layout.DataDir), nil
 	}
 
+	// An undecided read is retried within the window like a "not owned" one,
+	// so a fast transient failure gets another attempt; the error is returned
+	// only if the last attempt is still undecided.
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for {
 		owned, err := managedDoltProcessOwnedWithStateDir(pid, layout, stateDir)
 		deleted := processHasDeletedDataInodes(pid, layout.DataDir)
-		if err != nil {
-			return false, deleted, err
+		alive := pidAlive(pid)
+		if err != nil && !alive {
+			// The process exited between an undecided read and this check:
+			// it is gone, and gone is not ours.
+			return false, deleted, nil
 		}
-		if owned || deleted || !pidAlive(pid) || time.Now().After(deadline) {
-			return owned, deleted, nil
+		if owned || deleted || !alive || time.Now().After(deadline) {
+			return owned, deleted, err
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -507,10 +626,10 @@ func inspectManagedDoltOwnership(pid int, layout managedDoltRuntimeLayout) (bool
 // managedDoltProcessOwnedWithStateDir reports whether pid is this city's
 // managed Dolt server.
 //
-// A non-nil error means the process's arguments could not be read, so ownership
-// is undecided. It is returned rather than folded into a false so a caller
-// about to kill the process, or about to erase the record of it, can tell the
-// two apart.
+// A non-nil error means the process is alive and its arguments, or the cwd
+// its ownership came down to, could not be read, so ownership is undecided.
+// It is returned rather than folded into a false so a caller about to kill
+// the process, or about to erase the record of it, can tell the two apart.
 func managedDoltProcessOwnedWithStateDir(pid int, layout managedDoltRuntimeLayout, stateDir string) (bool, error) {
 	if pid <= 0 {
 		return false, nil
@@ -535,10 +654,8 @@ func managedDoltProcessOwnedWithStateDir(pid int, layout managedDoltRuntimeLayou
 		return false, nil
 	case processDataDirMatches(procArgs, layout.DataDir):
 		return true, nil
-	case processCWDMatches(pid, layout.DataDir):
-		return true, nil
 	default:
-		return false, nil
+		return processCWDMatchesForOwnership(pid, layout.DataDir)
 	}
 }
 
@@ -642,13 +759,70 @@ func extractFlagValue(args, flag string) string {
 	return ""
 }
 
-func processCWDMatches(pid int, dataDir string) bool {
-	cwd, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "cwd"))
-	if err == nil {
-		return samePath(cwd, dataDir)
+// processCWDFn reads a pid's working directory; tests replace it to make the
+// read fail at a chosen point. See processCWD.
+var processCWDFn = processCWD
+
+// processCWD reads pid's working directory from /proc, falling back to lsof
+// where /proc has no entry. found=false with a nil error is a checked answer
+// that there is no cwd to report; an error means the cwd could not be read.
+//
+// A permission error from /proc for a process this user cannot signal is that
+// checked answer: Linux refuses to read another user's cwd link, and another
+// user's process is not this city's managed server, which runs as the city's
+// own user. For a process this user can signal (one made non-dumpable, or
+// denied by a security module) it is a failed read.
+//
+// This process's own cwd is read directly: it needs no /proc or lsof read,
+// which on a loaded darwin host can take seconds or miss its deadline.
+func processCWD(pid int) (string, bool, error) {
+	if pid == os.Getpid() {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", false, err
+		}
+		return cwd, true, nil
 	}
-	cwd, ok := processCWDFromLsof(pid)
-	return ok && samePath(cwd, dataDir)
+	cwd, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "cwd"))
+	switch {
+	case err == nil:
+		return cwd, true, nil
+	case errors.Is(err, fs.ErrPermission):
+		if pidAlive(pid) && pidSignalableBySelf(pid) {
+			return "", false, err
+		}
+		return "", false, nil
+	}
+	return processCWDFromLsof(pid)
+}
+
+// processCWDMatchesForOwnership reports whether pid's working directory is
+// dataDir.
+//
+// A non-nil error wraps errManagedDoltIdentityUnavailable: the process is
+// alive and its cwd could not be read, so whether it is ours is undecided.
+// On darwin the cwd comes from lsof, which a loaded host can starve past its
+// deadline; reading that as "not ours" let stop clear the runtime state of a
+// live server. A process that exited before or during the read is simply
+// gone, and reporting it as not matching is correct.
+func processCWDMatchesForOwnership(pid int, dataDir string) (bool, error) {
+	cwd, found, err := processCWDFn(pid)
+	if err != nil {
+		if !pidAlive(pid) {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w: reading cwd of live pid %d: %w", errManagedDoltIdentityUnavailable, pid, err)
+	}
+	return found && samePath(cwd, dataDir), nil
+}
+
+// processCWDMatches is processCWDMatchesForOwnership with an unreadable cwd
+// read as no match. Its one caller, the standalone-conflict check, refuses a
+// start on a match, so an unreadable cwd there means "no conflict found" and
+// the start relies on Dolt's own store lock.
+func processCWDMatches(pid int, dataDir string) bool {
+	matched, err := processCWDMatchesForOwnership(pid, dataDir)
+	return err == nil && matched
 }
 
 func doltProcessInspectionFields(info managedDoltProcessInspection) []string {
