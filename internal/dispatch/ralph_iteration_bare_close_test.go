@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
 )
 
 // compiledScopedSimpleRalphFormula is the gastownhall/gascity#4862 shape: a
@@ -137,4 +138,29 @@ func requireExemptRalphIterationRoot(t *testing.T, fx compiledRalphFixture, ledg
 		t.Errorf("beadOutcomeFailed(bare-closed iteration %d) = true, want false", n)
 	}
 	ledgerBeadByRefSuffix(t, ledger, ref+"-scope-check")
+}
+
+// TestRalphBodyMemberWithoutLogicalIDStaysFailClosed pins the edge of the
+// #4862 exemption: a ralph body member carries gc.attempt and
+// gc.on_fail=abort_scope but no gc.logical_bead_id, so a bare close or an
+// explicit gc.outcome=fail is still a scope-aborting failure.
+func TestRalphBodyMemberWithoutLogicalIDStaysFailClosed(t *testing.T) {
+	t.Parallel()
+	for _, outcome := range []string{"", beadmeta.OutcomeFail} {
+		t.Run(fmt.Sprintf("outcome=%q", outcome), func(t *testing.T) {
+			t.Parallel()
+			meta := ralphBodyMemberMeta()
+			delete(meta, beadmeta.OutcomeMetadataKey)
+			if outcome != "" {
+				meta[beadmeta.OutcomeMetadataKey] = outcome
+			}
+			member := beads.Bead{ID: "ga-member-1", Status: "closed", Metadata: meta}
+			if isRetryAttemptSubject(member) {
+				t.Errorf("isRetryAttemptSubject(member without logical id) = true, want false")
+			}
+			if !beadOutcomeFailed(member) {
+				t.Errorf("beadOutcomeFailed(member without logical id) = false, want true")
+			}
+		})
+	}
 }
