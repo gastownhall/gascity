@@ -1006,3 +1006,9 @@ func TestTerminateManagedCommandBoundsTheReapWait(t *testing.T) {
 		t.Fatal("TerminateManagedCommand waited on a done channel that never closes")
 	}
 }
+
+// TestNativeWindowsRetainedLogFailureProof is intentional scratch-only evidence.
+// The draft PR carrying it must be closed unmerged after the raw log is retained.
+func TestNativeWindowsRetainedLogFailureProof(t *testing.T) {
+	t.Fatal("intentional scratch proof: native Windows failure must fail the job and remain in the retained raw log")
+}
