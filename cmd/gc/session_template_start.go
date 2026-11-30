@@ -124,7 +124,7 @@ func materializeSessionForTemplateWithOptions(
 		if err != nil {
 			return "", err
 		}
-		if err := validateSessionTransportAt(cityPath, resolved, sessionTransport, sp); err != nil {
+		if err := validateSessionTransportAt(cityPath, cfg, resolved, sessionTransport, sp); err != nil {
 			return "", err
 		}
 		sessionCommand, err := resolvedSessionCommand(cityPath, resolved, nil, sessionTransport)
@@ -294,7 +294,7 @@ func materializeSessionForAgentConfig(cityPath string, cfg *config.City, store b
 	if err != nil {
 		return "", err
 	}
-	if err := validateSessionTransportAt(cityPath, resolved, sessionTransport, sp); err != nil {
+	if err := validateSessionTransportAt(cityPath, cfg, resolved, sessionTransport, sp); err != nil {
 		return "", err
 	}
 	sessionCommand, err := resolvedSessionCommand(cityPath, resolved, nil, sessionTransport)

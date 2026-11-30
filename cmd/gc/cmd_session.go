@@ -249,7 +249,7 @@ func cmdSessionNew(args []string, alias, title, titleHint string, noAttach, json
 		fmt.Fprintf(stderr, "gc session new: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	if err := validateSessionTransportAt(cityPath, resolved, sessionTransport, sp); err != nil {
+	if err := validateSessionTransportAt(cityPath, cfg, resolved, sessionTransport, sp); err != nil {
 		fmt.Fprintf(stderr, "gc session new: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -602,12 +602,21 @@ type acpRouteRegistrar interface {
 // validateSessionTransportAt validates a create's transport for the city at
 // cityPath. On a worker site the remote controller's runtime starts the
 // session and the box's guard routes no transport, so only the
-// configuration is checked there.
-func validateSessionTransportAt(cityPath string, resolved *config.ResolvedProvider, transport string, sp runtime.Provider) error {
+// configuration is checked there (the controller's resolution refuses a
+// launch its runtime cannot carry). Off a worker site a provider launch
+// that needs an interactive terminal is refused for the city's base
+// runtime when that runtime declares it starts sessions with none.
+func validateSessionTransportAt(cityPath string, cfg *config.City, resolved *config.ResolvedProvider, transport string, sp runtime.Provider) error {
 	if onWorkerSite(cityPath) {
 		return validateResolvedSessionTransportConfig(resolved, transport)
 	}
-	return validateResolvedSessionTransport(resolved, transport, sp)
+	if err := validateResolvedSessionTransport(resolved, transport, sp); err != nil {
+		return err
+	}
+	if cfg == nil {
+		return nil
+	}
+	return refuseLaunchOnTerminallessRuntime(cfg, loadedCityName(cfg, cityPath), cityPath, cfg.Session.Provider, resolved, transport)
 }
 
 func validateResolvedSessionTransport(resolved *config.ResolvedProvider, transport string, sp runtime.Provider) error {

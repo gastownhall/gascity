@@ -846,7 +846,9 @@ func TestWorkerSiteSessionTransportChecksTheConfigOnly(t *testing.T) {
 		{name: "unknown", resolved: noACP, transport: "carrier-pigeon", wantErr: `unknown session transport "carrier-pigeon"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateSessionTransportAt(cityDir, tc.resolved, tc.transport, guard.New())
+			// nil cfg: a box routes no runtime and the launch gate is the
+			// controller's, not the box's.
+			err := validateSessionTransportAt(cityDir, nil, tc.resolved, tc.transport, guard.New())
 			switch {
 			case tc.wantErr == "" && err != nil:
 				t.Fatalf("validateSessionTransportAt = %v, want nil: the remote controller's runtime routes it", err)

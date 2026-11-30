@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -84,5 +86,60 @@ func TestGatherTransportRefusal_CodexOnSubprocessRefusesPlannedCreate(t *testing
 	}
 	if !traceHas(d, gateTransport) {
 		t.Fatalf("planner trace %v lacks the transport refusal", d.Trace)
+	}
+}
+
+// writeCodexSubprocessSessionCityTOML writes the on-disk city shape of
+// gastownhall/gascity#6073: an agent on builtin codex under a city whose
+// session runtime is subprocess.
+func writeCodexSubprocessSessionCityTOML(t *testing.T, dir string) {
+	t.Helper()
+	data := []byte(`[workspace]
+name = "codex-city"
+
+[beads]
+provider = "file"
+
+[session]
+provider = "subprocess"
+
+[providers.codex]
+base = "builtin:codex"
+
+[[agent]]
+name = "worker"
+provider = "codex"
+`)
+	if err := os.WriteFile(filepath.Join(dir, "city.toml"), data, 0o644); err != nil {
+		t.Fatalf("WriteFile(city.toml): %v", err)
+	}
+}
+
+// gc session new on a non-worker site exits non-zero with the terminal
+// refusal on stderr and creates no session bead.
+func TestCmdSessionNew_CodexOnSubprocessRefusedNoBead(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	cityDir := t.TempDir()
+	t.Setenv("GC_CITY", cityDir)
+	// Put a codex executable on PATH so provider resolution takes the
+	// production shape (exec.LookPath finds the provider's command).
+	binDir := t.TempDir()
+	stub := filepath.Join(binDir, "codex")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(codex stub): %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	writeCodexSubprocessSessionCityTOML(t, cityDir)
+
+	var stdout, stderr bytes.Buffer
+	code := cmdSessionNew([]string{"worker"}, "", "", "", true, false, 0, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("cmdSessionNew = 0, want non-zero; stderr=%s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "interactive terminal UI") {
+		t.Fatalf("stderr = %q, want the terminal refusal", stderr.String())
+	}
+	if n := len(sessionBeads(t, cityDir)); n != 0 {
+		t.Fatalf("session beads = %d, want none created", n)
 	}
 }
