@@ -10,6 +10,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // codexTerminalBuildParams is a city whose [session] provider is
@@ -81,5 +82,44 @@ func TestResolveTemplate_CodexOnSubprocessRefusesTerminalLaunch(t *testing.T) {
 				t.Fatalf("resolveTemplate produced TemplateParams %+v alongside the refusal", tp)
 			}
 		})
+	}
+}
+
+// codexSubprocessCity is a city whose [session] provider is subprocess and
+// whose pool agent "worker" runs builtin codex with no session override.
+func codexSubprocessCity() *config.City {
+	return &config.City{
+		Session:   config.SessionConfig{Provider: "subprocess"},
+		Providers: builtinProviderAliasesForTest("codex"),
+		Agents:    []config.Agent{{Name: "worker", Provider: "codex", MaxActiveSessions: intPtr(2)}},
+	}
+}
+
+func usrBinLookPath(name string) (string, error) { return filepath.Join("/usr/bin", name), nil }
+
+func TestValidateAgentSessionTransport_CodexOnSubprocessRefusedAndPlannerGatesIt(t *testing.T) {
+	cfg := codexSubprocessCity()
+	agent := &cfg.Agents[0]
+
+	// Legacy build path: production-shaped lookPath on the build params.
+	bp := codexTerminalBuildParams(t, "subprocess", cfg.Providers)
+	bp.sp = runtime.NewFake()
+	assertTerminalRefusal(t, validateAgentSessionTransportForBuild(bp, agent, agent.QualifiedName()))
+
+	// v2 gather: the transport memo records the refusal by qualified name.
+	m := &gatherMemo{}
+	env := &reconcileEnv{Gen: 1, Cfg: cfg, SP: runtime.NewFake()}
+	m.refresh(gatherEnv{CityPath: t.TempDir(), CityName: "codex-city", LookPath: usrBinLookPath}, env, time.Unix(0, 0), nil, nil)
+	why := m.transport[agent.QualifiedName()]
+	if !strings.Contains(why, `session runtime "subprocess" starts sessions with no terminal`) {
+		t.Fatalf("gather transport refusal = %q, want the launch-needs-terminal refusal", why)
+	}
+
+	// v2 planner: the refused template plans no create.
+	f := newAllocFixture(t, cfg).demand("worker", "w-1")
+	f.in.TransportRefused = m.transport
+	d := f.decide()
+	if got := planSlots(d, "worker"); len(got) != 0 || !traceHas(d, gateTransport) {
+		t.Fatalf("plans %v trace %v, want no create refused at %s", got, d.Trace, gateTransport)
 	}
 }
