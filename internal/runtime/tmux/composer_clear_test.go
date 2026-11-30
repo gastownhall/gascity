@@ -842,6 +842,21 @@ func TestNudgeSessionIgnoresRedRuntimeErrorInClaudeInput(t *testing.T) {
 	}
 }
 
+// The stop-time clear of a detached session whose empty input box shows the
+// runtime's red error has nothing to clear: it sends no keys.
+func TestClearInputIgnoresRedRuntimeErrorInClaudeInput(t *testing.T) {
+	pane := newFakeClaudePane("")
+	pane.runtimeText = "Decompression error: ZlibError"
+	tm := newFakeClaudeTmux(pane)
+
+	if err := tm.ClearInput(context.Background(), pane.sessionName, 300*time.Millisecond); err != nil {
+		t.Fatalf("ClearInput: %v", err)
+	}
+	if len(pane.keys) != 0 {
+		t.Fatalf("keys = %q, want none: the runtime's red text is not a draft", pane.keys)
+	}
+}
+
 // Before Claude's placeholder is the input box, the nudge must not mistake it
 // for a draft: no Ctrl-U at all, and the message goes out alone.
 func TestNudgeSessionSendsNoCtrlUOverClaudePlaceholder(t *testing.T) {
