@@ -2709,7 +2709,7 @@ func TestSendKeysLiteralWithRetryPastesMultilineTextForEveryFamily(t *testing.T)
 	}
 	brief.WriteString("final paragraph, no marker.")
 
-	families := []string{"claude"}
+	families := []string{"claude", "codex", "gemini", "opencode", "copilot", "my-custom-agent", ""}
 	familyName := func(f string) string {
 		if f == "" {
 			return "unset"
