@@ -10,6 +10,7 @@ go_library(
         "sling_attachment.go",
         "sling_child_outcome.go",
         "sling_core.go",
+        "workflow_holders.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/sling",
     visibility = ["//:__subpackages__"],
