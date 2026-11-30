@@ -207,6 +207,7 @@ const (
 	RestartHoldNone          RestartHold = iota
 	RestartHoldAttached                  // a person is attached to the seat
 	RestartHoldAwaitingHuman             // work of the seat awaits a person
+	RestartHoldNamedSession              // the seat is a configured named session's, whose conversation the ladder does not replace
 )
 
 // Policy is the ladder's pacing. DefaultPolicy is OD7's.

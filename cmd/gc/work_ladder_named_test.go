@@ -10,6 +10,8 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/workladder"
 )
 
@@ -382,5 +384,49 @@ func TestWorkLadderPacesOnlyAnEligibleNamedSeatsRoutedWork(t *testing.T) {
 				t.Fatalf("nudged %v, entry %v: want both %v", got, entered, tc.want)
 			}
 		})
+	}
+}
+
+// AC-5. A named seat whose rate-limit episode stands confirmed is never
+// restarted fresh: a fresh conversation is not the ladder's to impose on a
+// named session. The restart is held as named_session, with one held alert
+// and one held move, and the seat's routed work stays paced paused.
+func TestWorkLadderHoldsANamedSeatsFreshRestart(t *testing.T) {
+	nc := newNamedLadderCity(t)
+	id := nc.routedStep("routed during the episode")
+	nc.at(0)
+	nc.now = nc.start.Add(2 * time.Hour)
+	delivered, since := nc.now.Add(-5*time.Minute), nc.now.Add(-workladder.DefaultPausedCap-time.Minute)
+	r := nc.cell()
+	r.Delivered, r.LastNudge = delivered, delivered
+	r.RateLimit = workladder.RateLimit{Phase: workladder.RateLimitOpen, Since: since, Checked: since, Conv: rowConversation(nc.row().Metadata)}
+	for i := range r.Entries {
+		r.Entries[i].Attempts, r.Entries[i].Last = 2, delivered
+	}
+	nc.setRow(map[string]string{session.WorkLadderKey: workladder.EncodeLadder(r)})
+	turns := &fakeLadderTurns{}
+	turns.install(nc.ladderCity)
+	refused := func(id string, ago time.Duration) runtime.EndedTurn {
+		return runtime.EndedTurn{TurnID: id, EndedAt: nc.now.Add(-ago), Status: runtime.TurnStatusFailed, Failure: coolingRefusal}
+	}
+	turns.hist = runtime.TurnHistory{Recent: []runtime.EndedTurn{refused("t2", time.Minute), refused("t1", 2*time.Minute)}}
+	before := nc.nudges()
+	nc.run(time.Hour, 30*time.Second, nil)
+	row := nc.row()
+	if row.Metadata["restart_requested"] != "" || row.Metadata["continuation_reset_pending"] != "" {
+		t.Fatalf("restart_requested %q, continuation_reset_pending %q: a named seat is never restarted fresh, moves %v",
+			row.Metadata["restart_requested"], row.Metadata["continuation_reset_pending"], rateLimitedMoves(t, nc.ladderCity))
+	}
+	if got := rateLimitedMoves(t, nc.ladderCity); !slices.Equal(got, []string{"held(named_session)"}) {
+		t.Fatalf("moves %v, want one held(named_session)", got)
+	}
+	if got := escalations(nc.ladderCity); !slices.Equal(got, []string{workladder.AlertRateLimitedHeld}) {
+		t.Fatalf("escalations %v, want one held alert", got)
+	}
+	if rl := nc.cell().RateLimit; rl.Phase != workladder.RateLimitOpen || rl.Alerted != workladder.AlertRateLimitedHeld {
+		t.Fatalf("episode %+v, want it open and alerted held", rl)
+	}
+	if nc.nudges() == before || nc.entry(id).Kind != workladder.KindRouted {
+		t.Fatalf("nudges %d after %d, entry %+v: want the routed work still paced", nc.nudges(), before, nc.entry(id))
 	}
 }

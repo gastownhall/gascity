@@ -543,6 +543,7 @@ func (p *ladderPass) seat(row beads.Bead, targets []ladderTarget) {
 		// holds the restart: the pass's live re-read may find that work
 		// gone, and its hold with it.
 		live.restartDue, live.attached = true, p.probeAttached(row)
+		live.named = !ladderGoverns(p.cfg, row) // a paced seat not governed is a named seat
 	}
 	hold := map[workladder.ClaimKey]bool{}
 	var d workladder.Decision
@@ -664,6 +665,9 @@ type ladderRuntime struct {
 	// attached, a person attached to the seat (or a probe that could not
 	// tell).
 	restartDue, attached bool
+	// named: the seat is paced as a configured named session's
+	// (ladderNamedSeat), which holds any fresh restart.
+	named bool
 }
 
 // observeRuntime reads row's runtime: running, quiet (sessionQuietHold's

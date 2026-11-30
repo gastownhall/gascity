@@ -257,6 +257,7 @@ func rateLimitTable(b *strings.Builder, now time.Time) {
 		{"answered, degraded", with(answered, func(o *Observation) { o.Provider.Degraded = true })},
 		{"answered, a spent quota", with(answered, func(o *Observation) { o.Turns.Quota = true })},
 		{"answered, attached", with(answered, func(o *Observation) { o.RestartHold = RestartHoldAttached })},
+		{"answered, a named session", with(answered, func(o *Observation) { o.RestartHold = RestartHoldNamedSession })},
 		{"answered, another seat on the provider restarted 10m ago", with(answered, func(o *Observation) { o.ProviderFreshAt = now.Add(-10 * time.Minute) })},
 		{"answered, a claim unread", with(answered, func(o *Observation) { o.Hold = map[ClaimKey]bool{key("x"): true} })},
 		{"answered, the seat's work not all listed", with(answered, func(o *Observation) { o.Partial = true })},
