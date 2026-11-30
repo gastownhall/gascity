@@ -557,8 +557,9 @@ func processScopeCheck(store beads.GraphStore, bead beads.Bead, opts ProcessOpti
 	// Subject must be closed before scope-check can pass. If the subject
 	// is still open (e.g., a retry control waiting for its attempt), the
 	// scope-check is pending. This prevents passing when the attempt bead
-	// is missing or hasn't completed yet.
-	if subject.Status != "closed" {
+	// is missing or hasn't completed yet. A nested scope body closed without
+	// a verdict is pending too: its own scope's convergence records one.
+	if subject.Status != "closed" || beadmeta.ScopeBodyAwaitingVerdict(subject.Metadata) {
 		opts.tracef("scope-check bead=%s subject=%s pending status=%s", bead.ID, subject.ID, subject.Status)
 		return ControlResult{}, ErrControlPending
 	}
@@ -2415,6 +2416,9 @@ func resolveBlockedOutcome(store beads.GraphStore, beadID string) (string, error
 		}
 		if blocker.Status != "closed" {
 			return "", fmt.Errorf("%w: blocker %s is still open", errFinalizePending, blocker.ID)
+		}
+		if beadmeta.ScopeBodyAwaitingVerdict(blocker.Metadata) {
+			return "", fmt.Errorf("%w: blocker %s is a scope body closed without a verdict", errFinalizePending, blocker.ID)
 		}
 		if beadOutcomeFailed(blocker) {
 			outcome = beadmeta.OutcomeFail

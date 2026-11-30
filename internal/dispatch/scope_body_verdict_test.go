@@ -232,3 +232,114 @@ func TestScopeBodyBareCloseConvergesToFailWhenAMemberFails(t *testing.T) {
 		t.Fatalf("source bead %s failure stamp = reason %q subject %q, want both set", source.ID, source.Metadata[beadmeta.FailureReasonMetadataKey], source.Metadata[beadmeta.FailureSubjectMetadataKey])
 	}
 }
+
+func TestProcessWorkflowFinalizeWaitsForAScopeBodyVerdict(t *testing.T) {
+	t.Parallel()
+
+	store := beads.NewMemStore()
+	workflow := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "workflow",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey: beadmeta.KindWorkflow,
+			"gc.formula_contract":    "graph.v2",
+		},
+	})
+	step := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title:    "report",
+		Type:     "task",
+		Status:   "closed",
+		Metadata: map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass},
+	})
+	body := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title:  "body",
+		Type:   "task",
+		Status: "closed",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:       beadmeta.KindScope,
+			beadmeta.ScopeRoleMetadataKey:  beadmeta.ScopeRoleBody,
+			beadmeta.RootBeadIDMetadataKey: workflow.ID,
+		},
+	})
+	finalizer := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "Finalize workflow",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:       beadmeta.KindWorkflowFinalize,
+			beadmeta.RootBeadIDMetadataKey: workflow.ID,
+		},
+	})
+	mustDepAdd(t, store, finalizer.ID, step.ID, "blocks")
+	mustDepAdd(t, store, finalizer.ID, body.ID, "blocks")
+	mustDepAdd(t, store, workflow.ID, finalizer.ID, "blocks")
+
+	_, err := ProcessControl(beadstest.Graph(store), finalizer, ProcessOptions{Work: beadstest.Work(store)})
+	if !errors.Is(err, ErrControlPending) {
+		t.Fatalf("ProcessControl(workflow-finalize over a verdict-less scope body) = %v, want ErrControlPending", err)
+	}
+	if got := mustGetBead(t, store, workflow.ID); got.Status != "open" {
+		t.Fatalf("workflow root %s = %s outcome=%q, want it left open", workflow.ID, got.Status, got.Metadata[beadmeta.OutcomeMetadataKey])
+	}
+	if got := mustGetBead(t, store, finalizer.ID); got.Status != "open" {
+		t.Fatalf("finalizer %s = %s, want it left open", finalizer.ID, got.Status)
+	}
+}
+
+func TestProcessScopeCheckWaitsForANestedScopeBodyVerdict(t *testing.T) {
+	t.Parallel()
+
+	store := beads.NewMemStore()
+	workflow := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "workflow",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey: beadmeta.KindWorkflow,
+			"gc.formula_contract":    "graph.v2",
+		},
+	})
+	outer := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "outer body",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:       beadmeta.KindScope,
+			beadmeta.ScopeRoleMetadataKey:  beadmeta.ScopeRoleBody,
+			beadmeta.RootBeadIDMetadataKey: workflow.ID,
+			beadmeta.StepRefMetadataKey:    "demo.outer",
+		},
+	})
+	inner := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title:  "inner body",
+		Type:   "task",
+		Status: "closed",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:       beadmeta.KindScope,
+			beadmeta.ScopeRoleMetadataKey:  beadmeta.ScopeRoleBody,
+			beadmeta.RootBeadIDMetadataKey: workflow.ID,
+			beadmeta.ScopeRefMetadataKey:   "outer",
+			beadmeta.StepRefMetadataKey:    "demo.inner",
+		},
+	})
+	control := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "Finalize scope for inner",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:       beadmeta.KindScopeCheck,
+			beadmeta.RootBeadIDMetadataKey: workflow.ID,
+			beadmeta.ScopeRefMetadataKey:   "outer",
+			beadmeta.ScopeRoleMetadataKey:  "control",
+		},
+	})
+	mustDepAdd(t, store, control.ID, inner.ID, "blocks")
+	mustDepAdd(t, store, outer.ID, control.ID, "blocks")
+
+	_, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, control.ID), ProcessOptions{Work: beadstest.Work(store)})
+	if !errors.Is(err, ErrControlPending) {
+		t.Fatalf("ProcessControl(scope-check over a verdict-less inner body) = %v, want ErrControlPending", err)
+	}
+	if got := mustGetBead(t, store, outer.ID); got.Status != "open" {
+		t.Fatalf("outer body %s = %s outcome=%q, want it left open", outer.ID, got.Status, got.Metadata[beadmeta.OutcomeMetadataKey])
+	}
+	if got := mustGetBead(t, store, control.ID); got.Status != "open" {
+		t.Fatalf("scope-check %s = %s, want it left open", control.ID, got.Status)
+	}
+}
