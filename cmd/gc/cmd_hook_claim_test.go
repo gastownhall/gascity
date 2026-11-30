@@ -825,6 +825,14 @@ func (f *fencedHookClaim) writesTo(id string) []string {
 	return writes
 }
 
+// moveStep is another writer moving bead id to step after the work query read it.
+func (f *fencedHookClaim) moveStep(t *testing.T, id, step string) {
+	t.Helper()
+	if err := f.store.SetMetadata(id, beadmeta.StepIDMetadataKey, step); err != nil {
+		t.Fatalf("moving %s to step %q: %v", id, step, err)
+	}
+}
+
 func (f *fencedHookClaim) mustGet(t *testing.T, id string) beads.Bead {
 	t.Helper()
 	b, err := f.store.Get(id)
@@ -865,4 +873,46 @@ func TestHookClaimFreshTierWritesGenerationAndIdentityInOneWrite(t *testing.T) {
 	if claimed.Metadata[beadmeta.ClaimedAtMetadataKey] == "" {
 		t.Errorf("%s missing from the claim write", beadmeta.ClaimedAtMetadataKey)
 	}
+}
+
+// TestHookClaimFreshTierRefusesMovedStep pins AC-3: a candidate whose step moved
+// after the work query read it is refused unwritten as a lost claim, not a
+// failed one, and the hook goes on to the next candidate.
+func TestHookClaimFreshTierRefusesMovedStep(t *testing.T) {
+	t.Run("next candidate is claimed", func(t *testing.T) {
+		f := newFencedHookClaim(beads.NewMemStore(), nil)
+		moved := f.seed(t, "build")
+		next := f.seed(t, "review")
+		f.moveStep(t, moved.ID, "test")
+
+		result, stderr := f.run(t, moved, next)
+		if result.Action != "work" || result.BeadID != next.ID {
+			t.Fatalf("result = %+v, want work on %s; stderr=%s", result, next.ID, stderr)
+		}
+		if writes := f.writesTo(moved.ID); len(writes) != 0 {
+			t.Fatalf("moved step was written: %q", writes)
+		}
+		if got := f.mustGet(t, moved.ID); got.Metadata[beadmeta.StepIDMetadataKey] != "test" || got.Assignee != "" {
+			t.Fatalf("moved step = step %q assignee %q, want test and unassigned", got.Metadata[beadmeta.StepIDMetadataKey], got.Assignee)
+		}
+		if want := []fencedHookClaimRejection{{beadID: moved.ID}}; !reflect.DeepEqual(f.rejected, want) {
+			t.Fatalf("claim rejections = %+v, want %+v", f.rejected, want)
+		}
+		if len(f.failed) != 0 {
+			t.Fatalf("claim_failed recorded for %v; a moved step is a lost claim", f.failed)
+		}
+	})
+	t.Run("sole candidate drains no_work", func(t *testing.T) {
+		f := newFencedHookClaim(beads.NewMemStore(), nil)
+		moved := f.seed(t, "build")
+		f.moveStep(t, moved.ID, "test")
+
+		result, stderr := f.run(t, moved)
+		if result.Action != "drain" || result.Reason != hookClaimReasonNoWork {
+			t.Fatalf("result = %+v, want drain/%s (not %s); stderr=%s", result, hookClaimReasonNoWork, hookClaimReasonClaimsErrored, stderr)
+		}
+		if len(f.failed) != 0 {
+			t.Fatalf("claim_failed recorded for %v", f.failed)
+		}
+	})
 }
