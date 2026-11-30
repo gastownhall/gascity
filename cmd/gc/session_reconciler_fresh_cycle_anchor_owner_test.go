@@ -139,6 +139,39 @@ func TestFreshCycleRepro_LiveAnchorOwnershipControlsCycle(t *testing.T) {
 	}
 }
 
+// A stale city cache must not hide an anchor still present on the rig leg.
+func TestFreshCycleRepro_RigOnlyAnchorCyclesPastStaleCityCache(t *testing.T) {
+	env, session, _, rig, anchor := freshCycleAnchorOwnerEnv(t)
+	city := env.store.(*beads.MemStore)
+	city.HonorExplicitIDs = true
+	reproCreate(t, city, anchor)
+	cached := beads.NewCachingStore(city, nil)
+	if err := cached.PrimeActive(); err != nil {
+		t.Fatal(err)
+	}
+	if err := city.Delete(anchor.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := city.Get(anchor.ID); !errors.Is(err, beads.ErrNotFound) {
+		t.Fatalf("city anchor read = %v, want not found", err)
+	}
+	env.store = cached
+	rigs := map[string]beads.Store{"gascity": rig}
+	if stale, err := cached.Get(anchor.ID); err != nil || stale.ID != anchor.ID {
+		t.Fatalf("city cache = %+v, %v; want stale anchor", stale, err)
+	}
+	terminal, assignee, err := freshAnchorBeadTerminal(residencyTopologyForCity(env.city, env.cfg, cached, rigs), anchor.ID)
+	if err != nil || terminal || assignee != anchor.Assignee {
+		t.Fatalf("rig anchor = terminal %v, assignee %q, err %v; want live owned anchor", terminal, assignee, err)
+	}
+	sw := testSeatWork(env.city, env.cfg, env.store, rigs)
+	sw.once.Do(sw.load)
+
+	reconcileFreshCycleReproWithSeatWork(env, sw, []beads.Bead{session}, []beads.Bead{anchor}, rigs)
+
+	assertCycled(t, env, session, "a live rig anchor must survive a stale city cache miss")
+}
+
 // A cached owner probe may locate the anchor, but its row cannot authorize a
 // kill. Record only the explicit live reader's Get, not the resolver's owner
 // probe. Independent status and assignee reads would observe different rows.

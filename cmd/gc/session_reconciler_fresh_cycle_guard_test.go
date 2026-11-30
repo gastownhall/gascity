@@ -234,6 +234,9 @@ func TestFreshCycleRepro_IncarnationStartedBeforeRealCloseCycles(t *testing.T) {
 	})
 	reproCloseForReal(t, env.store, "wb-prev")
 	anchor := beads.Bead{ID: "wb-new", Title: "new", Type: "task", Status: "in_progress", Assignee: "witness"}
+	liveAnchor := anchor
+	liveAnchor.Status = "open"
+	reproCreate(t, env.store, liveAnchor)
 
 	reconcileFreshCycleRepro(env, []beads.Bead{session}, []beads.Bead{anchor}, nil)
 
@@ -253,6 +256,9 @@ func TestFreshCycleRepro_IncarnationStartedBeforeRealCloseInRigStoreCycles(t *te
 	})
 	reproCloseForReal(t, rig, "ga-prev")
 	anchor := beads.Bead{ID: "ga-new", Title: "new", Type: "task", Status: "in_progress", Assignee: "witness"}
+	liveAnchor := anchor
+	liveAnchor.Status = "open"
+	reproCreate(t, rig, liveAnchor)
 
 	reconcileFreshCycleRepro(env, []beads.Bead{session}, []beads.Bead{anchor}, map[string]beads.Store{"gascity": rig})
 
@@ -276,6 +282,9 @@ func TestFreshCycleRepro_SameSecondWakeBeforeCloseCycles(t *testing.T) {
 		"awake_started_at":          awake.Format(time.RFC3339Nano),
 	})
 	anchor := beads.Bead{ID: "wb-new", Title: "new", Type: "task", Status: "in_progress", Assignee: "witness"}
+	liveAnchor := anchor
+	liveAnchor.Status = "open"
+	reproCreate(t, env.store, liveAnchor)
 
 	reconcileFreshCycleRepro(env, []beads.Bead{session}, []beads.Bead{anchor}, nil)
 
