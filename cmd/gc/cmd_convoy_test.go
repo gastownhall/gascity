@@ -5073,3 +5073,98 @@ func TestConvoyStatusLocalReadDropsLateOutput(t *testing.T) {
 		t.Fatalf("late read leaked into the command's writers: stdout %q, stderr %q", stdout.String(), stderr.String())
 	}
 }
+
+// TestConvoyStatusLocalReadOnTimeMatchesUnbounded pins AC-2: a local read that
+// finishes within the bound prints exactly what the unbounded open +
+// doConvoyStatusWithJSON prints, in text and --json, for a convoy with
+// members, an unknown id, a non-convoy bead, a config-load failure and a
+// store-open failure with its gc doctor hint.
+func TestConvoyStatusLocalReadOnTimeMatchesUnbounded(t *testing.T) {
+	cityDir := convoyStatusLocalStallCity(t)
+	store, err := openCityStoreAt(cityDir)
+	if err != nil {
+		t.Fatalf("openCityStoreAt: %v", err)
+	}
+	rich, err := store.Create(beads.Bead{
+		Title:    "rich convoy",
+		Type:     "convoy",
+		Labels:   []string{"owned"},
+		Metadata: map[string]string{"target": "integration/rich", "owner": "someone", "notify": "ops", "merge": "direct"},
+	})
+	if err != nil {
+		t.Fatalf("create convoy: %v", err)
+	}
+	if _, err := store.Create(beads.Bead{Title: "open member", ParentID: rich.ID, Assignee: "worker-1"}); err != nil {
+		t.Fatalf("create member: %v", err)
+	}
+	closed, err := store.Create(beads.Bead{Title: "closed member", ParentID: rich.ID})
+	if err != nil {
+		t.Fatalf("create member: %v", err)
+	}
+	if err := store.Close(closed.ID); err != nil {
+		t.Fatalf("close member: %v", err)
+	}
+	task, err := store.Create(beads.Bead{Title: "plain task"})
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+	// A city whose city.toml does not parse, so the config load fails.
+	badConfigCity := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badConfigCity, "city.toml"), []byte("[workspace\n"), 0o644); err != nil {
+		t.Fatalf("write broken city.toml: %v", err)
+	}
+	// A city whose city.toml is valid but whose store cannot be opened:
+	// .beads is a plain file, so the by-id store open itself fails and
+	// prints its gc doctor hint.
+	brokenStoreCity := t.TempDir()
+	if err := os.WriteFile(filepath.Join(brokenStoreCity, "city.toml"), []byte("[workspace]\nname = \"broken-city\"\n"), 0o644); err != nil {
+		t.Fatalf("write broken-store city.toml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenStoreCity, ".beads"), []byte("not a directory"), 0o644); err != nil {
+		t.Fatalf("break broken-store city store: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		cityPath string
+		id       string
+		wantCode int
+	}{
+		{name: "convoy with members", cityPath: cityDir, id: "tc-1", wantCode: 0},
+		{name: "convoy with fields and closed member", cityPath: cityDir, id: rich.ID, wantCode: 0},
+		{name: "unknown id", cityPath: cityDir, id: "tc-999", wantCode: 1},
+		{name: "non-convoy bead", cityPath: cityDir, id: task.ID, wantCode: 1},
+		{name: "config-load failure", cityPath: badConfigCity, id: "tc-1", wantCode: 1},
+		{name: "store-open failure", cityPath: brokenStoreCity, id: "tc-1", wantCode: 1},
+	}
+	for _, tc := range cases {
+		for _, jsonOut := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s json=%v", tc.name, jsonOut), func(t *testing.T) {
+				var wantOut, wantErr bytes.Buffer
+				wantCode := func() int {
+					s, code := openConvoyStoreByIDAt(tc.id, tc.cityPath, &wantErr, "gc convoy status")
+					if s == nil {
+						return code
+					}
+					return doConvoyStatusWithJSON(s, []string{tc.id}, jsonOut, &wantOut, &wantErr)
+				}()
+				var gotOut, gotErr bytes.Buffer
+				gotCode := doConvoyStatusFallback(tc.cityPath, tc.id, jsonOut, &gotOut, &gotErr)
+
+				if wantCode != tc.wantCode {
+					t.Fatalf("unbounded exit = %d, want %d; stderr %q", wantCode, tc.wantCode, wantErr.String())
+				}
+				if gotCode != wantCode || gotOut.String() != wantOut.String() || gotErr.String() != wantErr.String() {
+					t.Fatalf("bounded = (%d, stdout %q, stderr %q)\nunbounded = (%d, stdout %q, stderr %q)",
+						gotCode, gotOut.String(), gotErr.String(), wantCode, wantOut.String(), wantErr.String())
+				}
+				if tc.wantCode == 0 && gotOut.Len() == 0 {
+					t.Fatal("stdout is empty, want the convoy status")
+				}
+				if (tc.name == "unknown id" || tc.name == "store-open failure") && !strings.Contains(gotErr.String(), `hint: run "gc doctor" for diagnostics`) {
+					t.Fatalf("stderr = %q, want the gc doctor hint", gotErr.String())
+				}
+			})
+		}
+	}
+}
