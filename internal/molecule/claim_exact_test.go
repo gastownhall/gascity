@@ -95,9 +95,11 @@ func TestClaimExact_PreconditionMismatchFailsClosedWithoutWrite(t *testing.T) {
 	}
 }
 
-// TestClaimExact_EachPreconditionFieldMismatchesIndependently covers the three
-// fields the original test suite left unexercised: a mismatch on any single
-// field must fail closed on its own, not just when RoutedTo is wrong.
+// TestClaimExact_EachPreconditionFieldMismatchesIndependently covers every
+// precondition field one at a time: a mismatch on any single field must fail
+// closed on its own, not just when RoutedTo is wrong. The minted bead carries
+// no gc.step_id and no assignee, so the step_id and assignee rows fence the
+// absence of exactly those facts.
 func TestClaimExact_EachPreconditionFieldMismatchesIndependently(t *testing.T) {
 	cases := []struct {
 		name string
@@ -107,6 +109,8 @@ func TestClaimExact_EachPreconditionFieldMismatchesIndependently(t *testing.T) {
 		{"routed_to", ClaimExactPreconditions{RoutedTo: strp("session-bravo")}},
 		{"root_bead_id", ClaimExactPreconditions{RootBeadID: strp("root-99")}},
 		{"continuation_group", ClaimExactPreconditions{ContinuationGroup: strp("cg-99")}},
+		{"step_id", ClaimExactPreconditions{StepID: strp("deploy")}},
+		{"assignee", ClaimExactPreconditions{Assignee: strp("interloper")}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -425,5 +429,127 @@ func TestClaimExact_MaxInt64GenerationFailsClosed(t *testing.T) {
 	}
 	if got.Metadata[beadmeta.ClaimGenerationMetadataKey] != strconv.FormatInt(math.MaxInt64, 10) {
 		t.Fatalf("generation mutated: got %q", got.Metadata[beadmeta.ClaimGenerationMetadataKey])
+	}
+}
+
+// TestClaimExact_MovedStepOrAssigneeIsRefused is the #8960 repro: a bead
+// observed at assignee old-worker and gc.step_id=build that moved to
+// new-worker / gc.step_id=test before the claim must be refused before any
+// write.
+func TestClaimExact_MovedStepOrAssigneeIsRefused(t *testing.T) {
+	store := beads.NewMemStore()
+	b, err := store.Create(beads.Bead{
+		Title: "step", Type: "task", Status: "open", Assignee: "old-worker",
+		Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "root-1", beadmeta.StepIDMetadataKey: "build"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed := b
+	if err := store.Update(b.ID, beads.UpdateOpts{Assignee: strp("new-worker"), Metadata: map[string]string{beadmeta.StepIDMetadataKey: "test"}}); err != nil {
+		t.Fatal(err)
+	}
+	want, fromGeneration := ObservedClaimPreconditions(observed)
+	if fromGeneration != "" {
+		t.Fatalf("observed generation = %q, want the empty generation the bead was created with", fromGeneration)
+	}
+	_, outcome, err := ClaimExact(beadstest.GraphMolecule(store), b.ID, want, fromGeneration,
+		beads.UpdateOpts{Status: strp("in_progress"), Assignee: strp("old-worker")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome != ClaimExactPreconditionFailed {
+		t.Fatalf("outcome = %q, want precondition_failed: the claim landed on a stale observation", outcome)
+	}
+	final, err := store.Get(b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.Assignee != "new-worker" || final.Metadata[beadmeta.StepIDMetadataKey] != "test" {
+		t.Fatalf("stale claim mutated the bead: assignee=%q step=%q", final.Assignee, final.Metadata[beadmeta.StepIDMetadataKey])
+	}
+	if final.Metadata[beadmeta.ClaimGenerationMetadataKey] != "" {
+		t.Fatalf("stale claim wrote a generation: %q", final.Metadata[beadmeta.ClaimGenerationMetadataKey])
+	}
+}
+
+// TestObservedClaimPreconditions_FencesObservedFields pins the derivation: the
+// fence covers status, assignee, step, root, route and continuation group of
+// exactly the observation (an absent key fences absence), and the observed
+// generation comes back as the claim's starting generation.
+func TestObservedClaimPreconditions_FencesObservedFields(t *testing.T) {
+	observed := beads.Bead{
+		Status:   "open",
+		Assignee: "worker-1",
+		Metadata: map[string]string{
+			beadmeta.RootBeadIDMetadataKey:        "root-9",
+			beadmeta.RoutedToMetadataKey:          "lane-2",
+			beadmeta.ContinuationGroupMetadataKey: "cg-3",
+			beadmeta.StepIDMetadataKey:            "build",
+			beadmeta.ClaimGenerationMetadataKey:   "4",
+		},
+	}
+	want, fromGeneration := ObservedClaimPreconditions(observed)
+	for name, field := range map[string]*string{
+		"status":             want.Status,
+		"assignee":           want.Assignee,
+		"root_bead_id":       want.RootBeadID,
+		"routed_to":          want.RoutedTo,
+		"continuation_group": want.ContinuationGroup,
+		"step_id":            want.StepID,
+	} {
+		if field == nil {
+			t.Fatalf("%s precondition = nil, want the observed value fenced", name)
+		}
+	}
+	if *want.Status != "open" || *want.Assignee != "worker-1" || *want.RootBeadID != "root-9" ||
+		*want.RoutedTo != "lane-2" || *want.ContinuationGroup != "cg-3" || *want.StepID != "build" {
+		t.Fatalf("fence = %+v, want the observed field values", want)
+	}
+	if fromGeneration != "4" {
+		t.Fatalf("fromGeneration = %q, want the observed generation", fromGeneration)
+	}
+
+	// An absent metadata key fences absence: a bead whose route moved in after
+	// a bare observation is refused, not claimed with the new route.
+	store := beads.NewMemStore()
+	b, err := store.Create(beads.Bead{
+		Title: "routed after the read", Type: "task", Status: "open",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "lane-2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	absentWant, _ := ObservedClaimPreconditions(beads.Bead{Status: "open"})
+	if absentWant.RoutedTo == nil || *absentWant.RoutedTo != "" {
+		t.Fatalf("absent routed_to fenced as %v, want an empty-string fence", absentWant.RoutedTo)
+	}
+	if _, outcome, err := ClaimExact(beadstest.GraphMolecule(store), b.ID, absentWant, "", beads.UpdateOpts{Assignee: strp("worker-9")}); err != nil || outcome != ClaimExactPreconditionFailed {
+		t.Fatalf("claim of a bead that gained a route after the observation = (%s, %v), want precondition_failed without error", outcome, err)
+	}
+}
+
+// TestClaimExact_NewPreconditionFieldsNilKeepDontCare pins the don't-care
+// contract the new fields inherit: nil StepID and nil Assignee keep today's
+// behavior over a bead whose step and assignee the caller never observed.
+func TestClaimExact_NewPreconditionFieldsNilKeepDontCare(t *testing.T) {
+	store := beads.NewMemStore()
+	b, err := store.Create(beads.Bead{
+		Title: "step", Type: "task", Status: "open", Assignee: "someone-else",
+		Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "root-1", beadmeta.StepIDMetadataKey: "build"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, outcome, err := ClaimExact(beadstest.GraphMolecule(store), b.ID, ClaimExactPreconditions{Status: strp("open"), RootBeadID: strp("root-1")}, "",
+		beads.UpdateOpts{Status: strp("in_progress"), Assignee: strp("worker-9")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome != ClaimExactClaimed {
+		t.Fatalf("outcome = %q, want claimed: nil step/assignee preconditions must keep the don't-care behavior", outcome)
+	}
+	if got.Assignee != "worker-9" {
+		t.Fatalf("claim did not apply its effects: assignee = %q", got.Assignee)
 	}
 }

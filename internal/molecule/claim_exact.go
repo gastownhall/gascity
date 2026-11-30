@@ -22,11 +22,48 @@ var ErrClaimGenerationReserved = errors.New("claim exact: onSuccess.Metadata mus
 // means "don't care"; a non-nil field (including a pointer to "") must equal
 // the bead's current value exactly.
 type ClaimExactPreconditions struct {
-	Status            *string
-	RoutedTo          *string
-	RootBeadID        *string
+	Status *string
+	// RoutedTo fences gc.routed_to; an absent key fences absence.
+	RoutedTo *string
+	// RootBeadID fences gc.root_bead_id; an absent key fences absence.
+	RootBeadID *string
+	// ContinuationGroup fences gc.continuation_group; an absent key fences
+	// absence.
 	ContinuationGroup *string
+	// StepID fences gc.step_id (#8960): a graph step that a replan moved to a
+	// different step id between the caller's read and the claim must not be
+	// claimed. An absent key fences absence.
+	StepID *string
+	// Assignee fences beads.Bead.Assignee byte for byte, where "" means the
+	// bead must be unassigned (#8960): a candidate another claimant took after
+	// the caller's read must not be overwritten with the stale actor. The
+	// comparison is raw, because the decision the caller fenced on — who holds
+	// the bead, and whether anyone does — is spelled exactly one way in the
+	// store.
+	Assignee *string
 }
+
+// ObservedClaimPreconditions derives the fence a claim needs from the bead the
+// caller itself observed: status, assignee, step, root, route and continuation
+// group are fenced to exactly the observed values (an absent metadata key
+// fences absence), and the observed beadmeta.ClaimGenerationMetadataKey is
+// returned as the generation the claim must still start from. This is the one
+// place that decides which observed facts fence a claim; a caller that wants
+// a looser fence (a don't-care field) nils the field out of the result.
+func ObservedClaimPreconditions(observed beads.Bead) (ClaimExactPreconditions, string) {
+	return ClaimExactPreconditions{
+		Status:            strCopy(observed.Status),
+		Assignee:          strCopy(observed.Assignee),
+		RoutedTo:          strCopy(observed.Metadata[beadmeta.RoutedToMetadataKey]),
+		RootBeadID:        strCopy(observed.Metadata[beadmeta.RootBeadIDMetadataKey]),
+		ContinuationGroup: strCopy(observed.Metadata[beadmeta.ContinuationGroupMetadataKey]),
+		StepID:            strCopy(observed.Metadata[beadmeta.StepIDMetadataKey]),
+	}, observed.Metadata[beadmeta.ClaimGenerationMetadataKey]
+}
+
+// strCopy returns a pointer to s, so a struct of observed facts can be built
+// without borrowing the bead's own strings.
+func strCopy(s string) *string { return &s }
 
 // ClaimExactOutcome classifies how ClaimExact resolved. It is always paired
 // with a nil error; a non-nil error means the call could not be confirmed as a
@@ -68,8 +105,9 @@ const (
 )
 
 // ClaimExact claims the single bead id only when want's fields match the
-// bead's current status/routing/root/group and the bead's current
-// beadmeta.ClaimGenerationMetadataKey equals fromGeneration. On a match it
+// bead's current status/assignee/step/routing/root/group and the bead's
+// current beadmeta.ClaimGenerationMetadataKey equals fromGeneration. On a
+// match it
 // atomically advances the generation key by one AND applies onSuccess
 // (typically execution identity: Assignee, DirectSessionID/SessionName
 // metadata, Status) in a single revision-fenced write.
@@ -176,6 +214,12 @@ func claimExactPreconditionsMatch(b beads.Bead, want ClaimExactPreconditions) bo
 		return false
 	}
 	if want.ContinuationGroup != nil && b.Metadata[beadmeta.ContinuationGroupMetadataKey] != *want.ContinuationGroup {
+		return false
+	}
+	if want.StepID != nil && b.Metadata[beadmeta.StepIDMetadataKey] != *want.StepID {
+		return false
+	}
+	if want.Assignee != nil && b.Assignee != *want.Assignee {
 		return false
 	}
 	return true
