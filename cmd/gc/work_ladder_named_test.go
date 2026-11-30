@@ -39,6 +39,8 @@ type namedLadderCity struct {
 	*ladderCity
 	name   string
 	routed []beads.Bead
+	// unreadable fails every live read of the work store.
+	unreadable bool
 }
 
 // newNamedLadderCity is a running, quiet on_demand named seat.
@@ -76,11 +78,11 @@ func newNamedLadderCityWith(t *testing.T, cfg *config.City, meta map[string]stri
 	cityPath := t.TempDir()
 	work := beads.NewMemStore()
 	c := &ladderCity{t: t, sessions: sessions, work: work, sp: sp, rec: events.NewFake(), now: stepsTestNow, start: stepsTestNow, seat: row.ID}
+	nc := &namedLadderCity{ladderCity: c, name: name}
 	c.env = externalReadsEnv{
 		CityPath: cityPath, CityName: "c", Cfg: cfg, CityStore: blindWriteRefusingStore{inner: sessions}, SP: sp,
-		WorkLegs: testWorkLegs(cityPath, cfg, work, nil),
+		WorkLegs: testWorkLegs(cityPath, cfg, getFailingStore{Store: work, fail: &nc.unreadable}, nil),
 	}
-	nc := &namedLadderCity{ladderCity: c, name: name}
 	c.lane, _ = newPoolStepsTestLane(c.env, nc.summary, func(r executionStalledRequest) { c.posted = append(c.posted, r) })
 	c.lane.now = func() time.Time { return c.now }
 	c.lane.events = c.rec
@@ -220,4 +222,68 @@ func TestWorkLadderPacesANamedSeatsUnansweredRoutedWork(t *testing.T) {
 	if e := nc.entry(id); e.Rung != workladder.RungAssigned || !e.Escalated || e.Recycles != 0 {
 		t.Fatalf("entry %+v, want assigned, alerted, never recycled", e)
 	}
+}
+
+// hasEntry reports whether the seat's ladder holds an entry for bead.
+func (nc *namedLadderCity) hasEntry(bead string) bool {
+	return slices.ContainsFunc(nc.cell().Entries, func(e workladder.Entry) bool { return e.Key.Bead == bead })
+}
+
+// AC-3. Before a nudge is sent the routed work is re-read live: work the
+// planner's snapshot still lists but that is gone, no longer open, claimed,
+// routed elsewhere or held is not nudged and leaves the ladder; work whose
+// read cannot tell is not nudged and keeps its count.
+func TestWorkLadderRereadsANamedSeatsRoutedWork(t *testing.T) {
+	held := []string{beadmeta.DispatchHoldLabels[0]}
+	for _, tc := range []struct {
+		name   string
+		change func(nc *namedLadderCity, id string) error
+	}{
+		{"deleted", func(nc *namedLadderCity, id string) error { return nc.work.Delete(id) }},
+		{"closed", func(nc *namedLadderCity, id string) error { return nc.work.Close(id) }},
+		{"claimed", func(nc *namedLadderCity, id string) error {
+			st, who := "in_progress", nc.seat
+			return nc.work.Update(id, beads.UpdateOpts{Status: &st, Assignee: &who})
+		}},
+		{"assigned while open", func(nc *namedLadderCity, id string) error {
+			who := "someone-else"
+			return nc.work.Update(id, beads.UpdateOpts{Assignee: &who})
+		}},
+		{"rerouted", func(nc *namedLadderCity, id string) error {
+			return nc.work.Update(id, beads.UpdateOpts{Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "elsewhere"}})
+		}},
+		{"held", func(nc *namedLadderCity, id string) error {
+			return nc.work.Update(id, beads.UpdateOpts{Labels: held})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nc := newNamedLadderCity(t)
+			id := nc.routedStep("changed after the snapshot")
+			nc.at(0)
+			if err := tc.change(nc, id); err != nil {
+				t.Fatal(err)
+			}
+			nc.at(workladder.DefaultGrace)
+			if got := nc.nudges(); got != 0 {
+				t.Fatalf("nudges = %d, want none: the live read disproves the work", got)
+			}
+			if nc.hasEntry(id) {
+				t.Fatalf("entry %+v kept, want it dropped", nc.entry(id))
+			}
+		})
+	}
+	t.Run("unreadable", func(t *testing.T) {
+		nc := newNamedLadderCity(t)
+		id := nc.routedStep("on a store that stops answering")
+		nc.at(0)
+		before := nc.entry(id)
+		nc.unreadable = true
+		nc.at(workladder.DefaultGrace)
+		if got := nc.nudges(); got != 0 {
+			t.Fatalf("nudges = %d, want none while the work cannot be read", got)
+		}
+		if e := nc.entry(id); e.Attempts != before.Attempts || e.Kind != workladder.KindRouted {
+			t.Fatalf("entry %+v, want %+v kept", e, before)
+		}
+	})
 }

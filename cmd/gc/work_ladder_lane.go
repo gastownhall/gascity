@@ -355,15 +355,34 @@ func (p *ladderPass) routedTargets(s *allocSummary, identity string) []ladderTar
 			ref = s.ReadyRoutedRefs[i]
 		}
 		key := workladder.ClaimKey{Store: claimStoreRef(normalizeIdleClaimStoreRef(ref)), Bead: b.ID}
-		ts = append(ts, ladderTarget{work: workladder.Work{Key: key, Kind: workladder.KindRouted}})
+		ts = append(ts, ladderTarget{work: workladder.Work{Key: key, Kind: workladder.KindRouted}, recheck: p.routedRecheck(identity, b.ID)})
 	}
 	return ts
 }
 
+// routedRecheck re-reads routed work id live before the ladder nudges about
+// it: clear when the read proves it is no longer ready routed work of
+// identity's seat (gone, not open, assigned, routed elsewhere or held), hold
+// when the read cannot tell.
+func (p *ladderPass) routedRecheck(identity, id string) func() backstopResolution {
+	return func() backstopResolution {
+		b, found, err := p.env.WorkLegs.readLive(id)
+		switch {
+		case err != nil:
+			return backstopResolutionHold
+		case !found || !isReadyRoutedTo(b, identity):
+			return backstopResolutionClear
+		}
+		return backstopResolutionOutstanding
+	}
+}
+
 // isReadyRoutedTo reports whether b is work waiting for identity's seat to
-// claim it: open, routed to identity exactly, and off any dispatch hold.
+// claim it: open, unassigned, routed to identity exactly, and off any
+// dispatch hold.
 func isReadyRoutedTo(b beads.Bead, identity string) bool {
 	return strings.EqualFold(strings.TrimSpace(b.Status), "open") &&
+		strings.TrimSpace(b.Assignee) == "" &&
 		strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey]) == identity &&
 		!beadmeta.HasDispatchHold(b.Labels)
 }
