@@ -3194,6 +3194,65 @@ func TestHandleSessionCreateProviderOptionsSurviveClientChangeAfterResult(t *tes
 	}
 }
 
+// projectIDWriteRejectingStore refuses every write that carries the given
+// real_world_app_project_id: a Create with it in Metadata and a batch with it.
+type projectIDWriteRejectingStore struct {
+	beads.Store
+	projectID string
+}
+
+var errProjectIDWriteRejected = errors.New("project_id write rejected")
+
+func (s *projectIDWriteRejectingStore) Create(b beads.Bead) (beads.Bead, error) {
+	if b.Metadata["real_world_app_project_id"] == s.projectID {
+		return beads.Bead{}, errProjectIDWriteRejected
+	}
+	return s.Store.Create(b)
+}
+
+func (s *projectIDWriteRejectingStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	if kvs["real_world_app_project_id"] == s.projectID {
+		return errProjectIDWriteRejected
+	}
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+// TestHandleSessionCreateMetadataWriteFailureFailsRequest: when the store
+// refuses the create's project_id, the request fails create_failed instead of
+// reporting success over a session that lacks it.
+func TestHandleSessionCreateMetadataWriteFailureFailsRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state func(*testing.T) *fakeState
+		body  string
+	}{
+		{
+			name:  "agent",
+			state: newSessionFakeState,
+			body:  `{"kind":"agent","name":"myrig/worker","alias":"sky","async":true,"project_id":"rejected"}`,
+		},
+		{
+			name:  "provider",
+			state: newSessionFakeStateWithOptions,
+			body:  `{"kind":"provider","name":"test-agent","project_id":"rejected","options":{"permission_mode":"plan"}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := tc.state(t)
+			fs.cityBeadStore = &projectIDWriteRejectingStore{Store: fs.cityBeadStore, projectID: "rejected"}
+			h := newTestCityHandlerWith(t, fs, New(fs))
+
+			success, failure := postAsyncSessionCreate(t, fs, h, tc.body)
+			if success != nil {
+				t.Fatalf("create result emitted for session %s, want request.failed create_failed", success.Session.ID)
+			}
+			if failure.ErrorCode != "create_failed" {
+				t.Fatalf("request.failed error_code = %q, want create_failed; message: %s", failure.ErrorCode, failure.ErrorMessage)
+			}
+		})
+	}
+}
+
 func TestHandleSessionCreateAsyncAcceptsInlineMessage(t *testing.T) {
 	fs := newSessionFakeState(t)
 	srv := New(fs)
