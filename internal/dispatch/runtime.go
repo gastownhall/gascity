@@ -636,7 +636,9 @@ func loadScopeSnapshotForControl(store beads.GraphStore, rootID, scopeRef string
 //
 // The body's status comes from the snapshot the caller read in this
 // invocation. Only the control dispatcher closes a scope body, one control at
-// a time per root (ProcessControl), so the body cannot have closed since.
+// a time per root (ProcessControl), so the body cannot have closed since. A
+// body closed out of band without a gc.outcome verdict has not settled: it
+// gets the pass verdict (and the propagated metadata) recorded in place.
 func closeScopeAsPassed(store beads.GraphStore, snapshot scopeSnapshot, subject beads.Bead, opts ProcessOptions, traceID string) error {
 	return closeScopeAsPassedWith(store, snapshot, subject, opts, traceID, updateMetadataAndClose)
 }
@@ -656,7 +658,7 @@ func closeScopeAsPassedWith(store beads.GraphStore, snapshot scopeSnapshot, subj
 	if outputJSON != "" {
 		metadata[beadmeta.OutputJSONMetadataKey] = outputJSON
 	}
-	if snapshot.body.Status == "closed" {
+	if scopeBodySettled(snapshot.body) {
 		if len(metadata) == 0 {
 			return nil
 		}
@@ -668,6 +670,15 @@ func closeScopeAsPassedWith(store beads.GraphStore, snapshot scopeSnapshot, subj
 		return nil
 	}
 	metadata[beadmeta.OutcomeMetadataKey] = beadmeta.OutcomePass
+	if snapshot.body.Status == "closed" {
+		opts.tracef("scope body=%s closed without a verdict; recording outcome=%s", bodyID, beadmeta.OutcomePass)
+		if err := tracePhaseErr(opts, traceID, "record-body-verdict", func() error {
+			return store.SetMetadataBatch(bodyID, metadata)
+		}); err != nil {
+			return fmt.Errorf("%s: recording scope body verdict: %w", bodyID, err)
+		}
+		return nil
+	}
 	if err := tracePhaseErr(opts, traceID, "close-body", func() error {
 		return closeBody(store, bodyID, metadata)
 	}); err != nil {
