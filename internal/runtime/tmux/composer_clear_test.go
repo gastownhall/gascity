@@ -769,6 +769,42 @@ func TestNudgeSessionDeliversOverRuntimeErrorInPromptRow(t *testing.T) {
 	}
 }
 
+// The runtime's basic-red error is not a draft wherever its closing code
+// falls, and the reverse-video cell Claude's cursor paints over its first
+// character goes with it. Typed text before the red run still reads.
+func TestClaudeInputIgnoresRedRuntimeError(t *testing.T) {
+	rule := "\x1b[38;5;244m" + strings.Repeat("─", 80) + "\x1b[39m"
+	for name, tc := range map[string]struct {
+		rows []string
+		want string
+	}{
+		"closed on the next row": {
+			rows: []string{rule, "\x1b[39m❯ \x1b[31mDecompression error: ZlibError", "\x1b[39m" + rule},
+		},
+		"closed on its own row": {
+			rows: []string{rule, "\x1b[39m❯ \x1b[31mDecompression error: ZlibError\x1b[39m", rule},
+		},
+		"cursor repainted over the first character": {
+			rows: []string{rule, "\x1b[39m❯ \x1b[7mT\x1b[0m\x1b[31mecompression error: ZlibError", "\x1b[39m" + rule},
+		},
+		"after a typed draft": {
+			rows: []string{rule, "\x1b[39m❯ hi\x1b[31mDecompression error: ZlibError", "\x1b[39m" + rule},
+			want: "hi",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lines := make([]string, len(tc.rows))
+			for i, row := range tc.rows {
+				lines[i] = stripDimText(row)
+			}
+			in, ok := readClaudeInput(lines)
+			if !ok || in.text() != tc.want {
+				t.Fatalf("input box = %q (found %v), want %q", in.rows, ok, tc.want)
+			}
+		})
+	}
+}
+
 // Before Claude's placeholder is the input box, the nudge must not mistake it
 // for a draft: no Ctrl-U at all, and the message goes out alone.
 func TestNudgeSessionSendsNoCtrlUOverClaudePlaceholder(t *testing.T) {

@@ -134,6 +134,10 @@ func readClaudeInput(lines []string) (claudeInput, bool) {
 // reverse-video run followed by anything else, or longer than one cell, is the
 // cursor on or after typed text, or highlighted text, and stays.
 //
+// Red text is dropped the same way, a single reverse-video cell directly
+// before it included: that cell is Claude's cursor repainted over the first
+// character of the stray text, and read alone it would be a one-letter draft.
+//
 // Basic red (SGR 31) is the color Bun, the runtime Claude Code ships on, writes
 // its own errors in, straight to the terminal: a response whose gzip body will
 // not decompress prints "Decompression error: ZlibError" at the cursor, which
@@ -159,10 +163,8 @@ func stripDimText(line string) string {
 	for i := 0; i < len(line); {
 		if line[i] != 0x1b {
 			switch {
-			case attrs.dim:
+			case attrs.dim || attrs.red:
 				settle(true)
-			case attrs.red:
-				settle(false)
 			case attrs.reverse:
 				cursor.WriteByte(line[i])
 			default:
