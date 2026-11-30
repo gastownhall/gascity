@@ -1014,6 +1014,12 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 			}
 			stampFormulaVars(vars, &b)
 			b.Metadata = withRootMetadata(b.Metadata, opts.RootMetadata)
+			if opts.instantiationID != "" {
+				if b.Metadata == nil {
+					b.Metadata = make(map[string]string, 1)
+				}
+				b.Metadata[beadmeta.InstantiationIDMetadataKey] = opts.instantiationID
+			}
 		} else {
 			// graph.v2 workflows and their retry/Ralph attempt sub-recipes
 			// use step beads as independently routable actionable work, not

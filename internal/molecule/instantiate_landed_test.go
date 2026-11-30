@@ -159,3 +159,94 @@ func TestInstantiateCanceledBeforeSequentialFallbackWritesNothing(t *testing.T) 
 		t.Fatalf("live workflow roots = %+v, want none: a canceled call must not fall back", roots)
 	}
 }
+
+func plannedInstantiationID(t *testing.T, plan *beads.GraphApplyPlan) string {
+	t.Helper()
+	for _, node := range plan.Nodes {
+		if id := node.Metadata[beadmeta.InstantiationIDMetadataKey]; id != "" {
+			return id
+		}
+	}
+	t.Fatalf("graph apply plan carries no %s", beadmeta.InstantiationIDMetadataKey)
+	return ""
+}
+
+func TestInstantiateFallsBackSequentiallyWhenNoGraphApplyLanded(t *testing.T) {
+	enableGraphApplyForTest(t)
+	store := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplyFail)
+
+	result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), landedTestRecipe(), Options{})
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	if got := store.Calls(); got != 2 {
+		t.Fatalf("ApplyGraphPlan calls = %d, want 2 before the sequential fallback", got)
+	}
+	roots := liveLandedRoots(t, store)
+	if len(roots) != 1 || roots[0].ID != result.RootID {
+		t.Fatalf("live workflow roots = %+v, want exactly the sequential root %q", roots, result.RootID)
+	}
+	plans := store.Plans()
+	token := plannedInstantiationID(t, plans[0])
+	if retry := plannedInstantiationID(t, plans[1]); retry != token {
+		t.Fatalf("retry plan %s = %q, want the first attempt's %q", beadmeta.InstantiationIDMetadataKey, retry, token)
+	}
+	if got := roots[0].Metadata[beadmeta.InstantiationIDMetadataKey]; got != token {
+		t.Fatalf("sequential root %s = %q, want the call's %q", beadmeta.InstantiationIDMetadataKey, got, token)
+	}
+	open, err := store.List(beads.ListQuery{Status: "open", TierMode: beads.TierBoth, AllowScan: true})
+	if err != nil {
+		t.Fatalf("listing open beads: %v", err)
+	}
+	if len(open) < 2 {
+		t.Fatalf("open beads = %d, want the sequential root and its steps", len(open))
+	}
+	for _, b := range open {
+		if b.ID == roots[0].ID {
+			continue
+		}
+		if got := b.Metadata[beadmeta.InstantiationIDMetadataKey]; got != "" {
+			t.Fatalf("non-root bead %s (%q) carries %s=%q; the token is root-only", b.ID, b.Title, beadmeta.InstantiationIDMetadataKey, got)
+		}
+	}
+}
+
+func TestInstantiateMintsNoInstantiationIDOffTheGraphApplyPath(t *testing.T) {
+	t.Run("graph apply disabled", func(t *testing.T) {
+		prev := IsGraphApplyEnabled()
+		SetGraphApplyEnabled(false)
+		t.Cleanup(func() { SetGraphApplyEnabled(prev) })
+		store := beadstest.NewLandingGraphApplyStore(t)
+		result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), landedTestRecipe(), Options{})
+		if err != nil {
+			t.Fatalf("Instantiate: %v", err)
+		}
+		assertNoInstantiationID(t, store, result.RootID)
+	})
+	t.Run("deferred assignees", func(t *testing.T) {
+		enableGraphApplyForTest(t)
+		store := beadstest.NewLandingGraphApplyStore(t)
+		result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), landedTestRecipe(), Options{DeferAssignees: true})
+		if err != nil {
+			t.Fatalf("Instantiate: %v", err)
+		}
+		assertNoInstantiationID(t, store, result.RootID)
+	})
+}
+
+func assertNoInstantiationID(t *testing.T, store *beadstest.LandingGraphApplyStore, rootID string) {
+	t.Helper()
+	if got := store.Calls(); got != 0 {
+		t.Fatalf("ApplyGraphPlan calls = %d, want 0 off the graph-apply path", got)
+	}
+	if got := landedLookups(store); got != 0 {
+		t.Fatalf("landed-attempt lookups = %d, want 0 off the graph-apply path", got)
+	}
+	root, err := store.Get(rootID)
+	if err != nil {
+		t.Fatalf("Get(root %s): %v", rootID, err)
+	}
+	if got, ok := root.Metadata[beadmeta.InstantiationIDMetadataKey]; ok {
+		t.Fatalf("root carries %s=%q off the graph-apply path", beadmeta.InstantiationIDMetadataKey, got)
+	}
+}
