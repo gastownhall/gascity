@@ -369,3 +369,40 @@ func TestInstantiateIgnoresFailedLandedRoot(t *testing.T) {
 		t.Fatalf("Instantiate returned the failed landed root %s", result.RootID)
 	}
 }
+
+func TestInstantiateMintsDistinctInstantiationIDPerCall(t *testing.T) {
+	enableGraphApplyForTest(t)
+	store := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplySucceed, beadstest.GraphApplyFail, beadstest.GraphApplySucceed)
+	target := beadstest.GraphMolecule(store)
+
+	first, err := Instantiate(context.Background(), target, landedTestRecipe(), Options{})
+	if err != nil {
+		t.Fatalf("first Instantiate: %v", err)
+	}
+	second, err := Instantiate(context.Background(), target, landedTestRecipe(), Options{})
+	if err != nil {
+		t.Fatalf("second Instantiate: %v", err)
+	}
+	if got := store.Calls(); got != 3 {
+		t.Fatalf("ApplyGraphPlan calls = %d, want 3 (one, then a failed attempt and its retry)", got)
+	}
+	if second.RootID == first.RootID {
+		t.Fatalf("second call adopted the first call's root %s, want its own new root", first.RootID)
+	}
+	firstRoot, err := store.Get(first.RootID)
+	if err != nil {
+		t.Fatalf("Get(first root): %v", err)
+	}
+	secondRoot, err := store.Get(second.RootID)
+	if err != nil {
+		t.Fatalf("Get(second root): %v", err)
+	}
+	firstID := firstRoot.Metadata[beadmeta.InstantiationIDMetadataKey]
+	secondID := secondRoot.Metadata[beadmeta.InstantiationIDMetadataKey]
+	if firstID == "" || secondID == "" {
+		t.Fatalf("roots carry %s %q and %q, want both stamped", beadmeta.InstantiationIDMetadataKey, firstID, secondID)
+	}
+	if firstID == secondID {
+		t.Fatalf("both calls stamped %s %q, want one value per call", beadmeta.InstantiationIDMetadataKey, firstID)
+	}
+}
