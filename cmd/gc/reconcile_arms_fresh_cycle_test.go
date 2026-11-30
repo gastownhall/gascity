@@ -36,6 +36,8 @@ func TestArmFreshCycle(t *testing.T) {
 		want bool
 	}{
 		{name: "reassigned", want: true},
+		{name: "drained state", meta: []string{"state", "drained"}},
+		{name: "drained reason", meta: []string{"state", "asleep", "sleep_reason", "drained"}},
 		{name: "not fresh mode", meta: []string{"wake_mode", "resume"}},
 		{name: "self-claimed", meta: []string{"current_claim_bead_id", "gw-new"}},
 		{name: "no fresh cycle needed", set: func(c *healCase) { c.a.Snapshot.Entries[c.k].AssignedWork.RequiresFreshCycle = false }},
@@ -253,4 +255,54 @@ func TestPinnedRuntimeMarkerHoldsNoCycle(t *testing.T) {
 	if it, ok := armRestartRequested(r); !ok || it.Reason != decideFreshCycle {
 		t.Fatalf("armRestartRequested = (%q, %q) %v, want the fresh cycle once the marker is gone", it.Kind, it.Reason, ok)
 	}
+}
+
+// TestFreshCycleAnchorProbe reads the allocation's anchor from live work,
+// including after a cache hit, before the stop can replace the drain state.
+func TestFreshCycleAnchorProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		remove      bool
+		fail        bool
+		wantMissing bool
+		wantErr     bool
+	}{
+		{name: "open anchor"}, {name: "deleted anchor", remove: true, wantMissing: true}, {name: "read error", fail: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := freshCase(t)
+			backing := reproMemStore()
+			reproCreate(t, backing, beads.Bead{ID: "gw-new", Type: "task", Title: "work", Status: "open", Assignee: "gc-1"})
+			cached := beads.NewCachingStore(backing, nil)
+			if err := cached.PrimeActive(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.remove {
+				if err := backing.Delete("gw-new"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var store beads.Store = cached
+			if tc.fail {
+				store = &freshCycleProbeFailStore{Store: cached}
+			}
+			legs := workLegsFromCensus(t.TempDir(), nil, cityWorkLeg{store: store}, nil)
+			v := txView{It: intent{Reason: decideFreshCycle, Key: c.k}, Alloc: c.a}
+			got, err := freshCycleProbe(context.Background(), effectReads{legs: legs}, v)
+			if got.anchorMissing != tc.wantMissing || (err != nil) != tc.wantErr {
+				t.Fatalf("probe = %+v, %v", got, err)
+			}
+			if tc.wantMissing || tc.wantErr {
+				if step := stopDecideAfterProbe(v, got, err); step.Refuse != causeFreshCycleDefer {
+					t.Fatalf("stop verdict = %+v", step)
+				}
+			}
+		})
+	}
+}
+
+type freshCycleProbeFailStore struct{ beads.Store }
+
+func (s *freshCycleProbeFailStore) Get(string) (beads.Bead, error) {
+	return beads.Bead{}, errors.New("unavailable")
 }

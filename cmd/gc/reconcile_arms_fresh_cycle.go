@@ -28,7 +28,7 @@ const decideFreshCycle = "fresh-cycle"
 // finalize (freshCycleMintKey, freshCycleClearKey).
 func (r *rowFacts) freshCycle() (intent, bool) {
 	e, info := r.entry, r.row.Info
-	if e == nil || e.Desired != desireWake || e.AssignedWork == nil || !e.AssignedWork.RequiresFreshCycle || info.WakeMode != "fresh" {
+	if freshCycleDrained(info) || e == nil || e.Desired != desireWake || e.AssignedWork == nil || !e.AssignedWork.RequiresFreshCycle || info.WakeMode != "fresh" {
 		return intent{}, false
 	}
 	bead := strings.TrimSpace(e.AssignedWork.BeadID)
@@ -75,4 +75,10 @@ func anchorFreshCycle(patch session.MetadataPatch, f finalizeFacts) {
 	if f.AssignedBead != "" {
 		patch[session.CurrentBeadIDKey] = f.AssignedBead
 	}
+}
+
+// A fresh reassignment must not replace an acknowledged drain with a restart.
+// Check both stored encodings even when the runtime is still alive.
+func freshCycleDrained(info session.Info) bool {
+	return strings.TrimSpace(info.MetadataState) == string(session.StateDrained) || strings.TrimSpace(info.SleepReason) == string(session.SleepReasonDrained)
 }

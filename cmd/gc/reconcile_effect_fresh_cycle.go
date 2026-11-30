@@ -19,9 +19,10 @@ const causeFreshCycleDefer = "fresh-cycle-defer"
 
 // freshCyclePrev is the fresh cycle's live read of the row's previous bead.
 type freshCyclePrev struct {
-	none  bool // the row records no previous bead
-	found bool
-	bead  beads.Bead
+	none          bool // the row records no previous bead
+	found         bool
+	bead          beads.Bead
+	anchorMissing bool
 }
 
 // freshCycleProbe reads the fresh cycle's previous bead live over the
@@ -30,6 +31,18 @@ type freshCyclePrev struct {
 func freshCycleProbe(_ context.Context, r effectReads, v txView) (freshCyclePrev, error) {
 	if v.It.Reason != decideFreshCycle {
 		return freshCyclePrev{}, nil
+	}
+	// Allocation is a snapshot; a burned anchor must not authorize a stop.
+	if v.Alloc != nil && v.Alloc.Snapshot != nil {
+		if e := v.Alloc.Snapshot.Entries[v.It.Key]; e != nil && e.AssignedWork != nil {
+			_, found, err := r.legs.readLive(e.AssignedWork.BeadID)
+			if err != nil {
+				return freshCyclePrev{}, err
+			}
+			if !found {
+				return freshCyclePrev{anchorMissing: true}, nil
+			}
+		}
 	}
 	prev := strings.TrimSpace(v.Row.CurrentlyProcessingBeadID)
 	if prev == "" {
@@ -41,7 +54,7 @@ func freshCycleProbe(_ context.Context, r effectReads, v txView) (freshCyclePrev
 
 // stopDecideAfterProbe is stopDecide, after the fresh cycle's defer.
 func stopDecideAfterProbe(v txView, prev freshCyclePrev, err error) txStep {
-	if v.It.Reason == decideFreshCycle && freshCycleDefers(v.Row, prev, err) {
+	if v.It.Reason == decideFreshCycle && (freshCycleDrained(v.Row) || prev.anchorMissing || freshCycleDefers(v.Row, prev, err)) {
 		return txStep{Refuse: causeFreshCycleDefer}
 	}
 	return stopDecide(v)

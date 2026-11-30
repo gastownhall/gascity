@@ -4977,6 +4977,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// See #1893 (controller: alive on_demand session ignores
 			// bd update --assignee).
 			if decision.RequiresFreshCycle && info.WakeMode == "fresh" {
+				// A cycle writes a restart handoff, which would erase a drain ack.
+				// Skip here so neither the cycle nor the wake-stamp below changes it.
+				if freshCycleDrained(infoByID[target.info.ID]) {
+					continue
+				}
 				claimed, claimErr := sessionFrontDoor(store).CurrentClaimBeadID(target.info.ID)
 				selfClaimed := claimErr == nil && claimed != "" && claimed == decision.AssignedWorkBeadID
 				if !selfClaimed {
@@ -5027,8 +5032,8 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					}
 					// ga-pvjbx3 Q2: the anchor itself may have closed since the
 					// stale tick-start snapshot was taken. Cycling onto an anchor
-					// that is already closed on a live read is pure loss, so
-					// re-check it before killing. Failing to read it falls through
+					// that is already closed or gone on a live read is pure loss, so
+					// re-check it before killing. Other read failures fall through
 					// to the cycle: Q1 just established a complete scan with no
 					// claim, so the cycle costs no in-flight work. The same live
 					// row also decides ownership: an anchor that is now unassigned

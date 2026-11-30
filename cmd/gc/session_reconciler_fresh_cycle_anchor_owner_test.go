@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -267,12 +268,78 @@ func TestFreshAnchorCycleSkippable(t *testing.T) {
 		{name: "foreign owner", assignee: "another-session", want: true},
 		{name: "own identity", assignee: "witness"},
 		{name: "own session ID", assignee: "gc-sess-1"},
+		{name: "deleted anchor", err: fmt.Errorf("lookup: %w", beads.ErrNotFound), want: true},
 		{name: "unreadable anchor", err: errors.New("no such bead")},
 		{name: "unreadable closed foreign anchor", terminal: true, assignee: "another-session", err: errors.New("no such bead")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := freshAnchorCycleSkippable(tc.terminal, tc.assignee, tc.err, ids); got != tc.want {
 				t.Errorf("freshAnchorCycleSkippable(%v, %q, %v) = %v, want %v", tc.terminal, tc.assignee, tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// The tick's assignment can outlive a burned bead in either the owner probe
+// or the owner's live reader. Neither miss may create a restart handoff.
+func TestFreshCycleRepro_DeletedAnchor(t *testing.T) {
+	for _, cachedOwner := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cached_owner_%t", cachedOwner), func(t *testing.T) {
+			env, session, name, backing, anchor := freshCycleAnchorOwnerEnv(t)
+			cached := beads.NewCachingStore(backing, nil)
+			if err := cached.PrimeActive(); err != nil {
+				t.Fatal(err)
+			}
+			var rig beads.Store = backing
+			if cachedOwner {
+				rig = cached
+			}
+			rigs := map[string]beads.Store{"gascity": rig}
+			sw := testSeatWork(env.city, env.cfg, env.store, rigs)
+			sw.once.Do(sw.load)
+			if err := backing.Delete(anchor.ID); err != nil {
+				t.Fatal(err)
+			}
+			before := mustGetBead(t, env.store, session.ID)
+			calls := len(env.sp.SnapshotCalls())
+			for range 2 {
+				reconcileFreshCycleReproWithSeatWork(env, sw, []beads.Bead{session}, []beads.Bead{anchor}, rigs)
+			}
+			assertFreshAnchorOwnerRetained(t, env, before, name, calls)
+		})
+	}
+}
+
+func TestFreshCycleRepro_DrainedNeverCycles(t *testing.T) {
+	for _, meta := range []map[string]string{{"state": "drained"}, {"state": "asleep", "sleep_reason": "drained"}} {
+		t.Run(fmt.Sprint(meta), func(t *testing.T) {
+			env, session, name, rig, anchor := freshCycleAnchorOwnerEnv(t)
+			// Keep the tick's session snapshot active while drain-ack lands in
+			// the backing store, as it can during the assignment scan.
+			env.setSessionMetadata(&session, meta)
+			stale := session
+			stale.Metadata = map[string]string{}
+			for k, v := range session.Metadata {
+				stale.Metadata[k] = v
+			}
+			stale.Metadata["state"] = "awake"
+			delete(stale.Metadata, "sleep_reason")
+			rigs := map[string]beads.Store{"gascity": rig}
+			sw := testSeatWork(env.city, env.cfg, env.store, rigs)
+			sw.once.Do(sw.load)
+			before := mustGetBead(t, env.store, session.ID)
+			calls := len(env.sp.SnapshotCalls())
+			for range 2 {
+				reconcileFreshCycleReproWithSeatWork(env, sw, []beads.Bead{stale}, []beads.Bead{anchor}, rigs)
+			}
+			after := mustGetBead(t, env.store, session.ID)
+			if after.Metadata["continuation_reset_pending"] != before.Metadata["continuation_reset_pending"] || after.Metadata["sleep_reason"] != before.Metadata["sleep_reason"] || after.Metadata["state"] != before.Metadata["state"] {
+				t.Errorf("drain changed: before %v after %v", before.Metadata, after.Metadata)
+			}
+			for _, call := range env.sp.SnapshotCalls()[calls:] {
+				if call.Method == "Start" || call.Method == "Relaunch" {
+					t.Errorf("unexpected %s for %s", call.Method, name)
+				}
 			}
 		})
 	}
