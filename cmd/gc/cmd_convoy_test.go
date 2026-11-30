@@ -32,6 +32,7 @@ import (
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/storeref"
 	"github.com/gastownhall/gascity/internal/suspensionstate"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // --- gc convoy create ---
@@ -5030,5 +5031,45 @@ func TestConvoyStatusLocalReadTimesOut(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestConvoyStatusLocalReadDropsLateOutput pins AC-3: once the bound has
+// expired, the abandoned read's late diagnostics and result never reach the
+// command's writers, and the timeout result stands.
+func TestConvoyStatusLocalReadDropsLateOutput(t *testing.T) {
+	const sentinel = "LATE-DIAGNOSTIC-SENTINEL"
+	release := make(chan struct{})
+	readDone := make(chan struct{})
+	prevRead, prevBound := convoyStatusLocalRead, convoyStatusLocalReadTimeout
+	t.Cleanup(func() { convoyStatusLocalRead, convoyStatusLocalReadTimeout = prevRead, prevBound })
+	convoyStatusLocalRead = func(_, convoyID string, diag io.Writer) convoyStatusLocalResult {
+		defer close(readDone)
+		<-release
+		fmt.Fprintln(diag, sentinel) //nolint:errcheck // test writer
+		return convoyStatusLocalResult{
+			convoy:   beads.Bead{ID: convoyID, Title: sentinel, Type: "convoy", Status: "open"},
+			children: []beads.Bead{{ID: "tc-2", Title: sentinel, Status: "open"}},
+		}
+	}
+	convoyStatusLocalReadTimeout = 20 * time.Millisecond
+
+	cityDir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := doConvoyStatusFallback(cityDir, "tc-1", false, &stdout, &stderr)
+	wantErr := fmt.Sprintf("gc convoy status: local store read of convoy tc-1 in %s did not finish within 20ms\n"+
+		"hint: run \"gc doctor\" for diagnostics\n", cityDir)
+	if code != 1 || stdout.Len() != 0 || stderr.String() != wantErr {
+		t.Fatalf("timeout = (%d, stdout %q, stderr %q), want (1, \"\", %q)", code, stdout.String(), stderr.String(), wantErr)
+	}
+
+	close(release)
+	select {
+	case <-readDone:
+	case <-time.After(testutil.GoroutineRaceTimeout):
+		t.Fatal("abandoned read did not finish after release")
+	}
+	if stdout.Len() != 0 || stderr.String() != wantErr || strings.Contains(stdout.String()+stderr.String(), sentinel) {
+		t.Fatalf("late read leaked into the command's writers: stdout %q, stderr %q", stdout.String(), stderr.String())
 	}
 }
