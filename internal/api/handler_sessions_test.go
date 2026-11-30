@@ -3148,6 +3148,52 @@ func TestHandleSessionCreateResultCarriesCreateMetadata(t *testing.T) {
 	}
 }
 
+// TestHandleSessionCreateProviderOptionsSurviveClientChangeAfterResult: a
+// permission-mode change the client makes after the create result is not
+// reverted by the create's own background work.
+func TestHandleSessionCreateProviderOptionsSurviveClientChangeAfterResult(t *testing.T) {
+	fs := newSessionFakeStateWithOptions(t)
+	blocking := projectIDBatchBlocker(fs.cityBeadStore)
+	fs.cityBeadStore = blocking
+	released := false
+	defer func() {
+		if !released {
+			close(blocking.release)
+		}
+	}()
+	h := newTestCityHandlerWith(t, fs, New(fs))
+
+	success, failure := postAsyncSessionCreate(t, fs, h, `{"kind":"provider","name":"test-agent","project_id":"alpha","options":{"permission_mode":"plan"}}`)
+	if success == nil {
+		t.Fatalf("session create failed: %s: %s", failure.ErrorCode, failure.ErrorMessage)
+	}
+	id := success.Session.ID
+	suspendSessionForPermissionModeTest(t, fs, id)
+
+	req := newPostRequest(cityURL(fs, "/session/"+id+"/permission-mode"), strings.NewReader(`{"permission_mode":"auto-edit"}`))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("permission-mode status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+
+	close(blocking.release)
+	released = true
+	select {
+	case <-blocking.entered:
+		<-blocking.returned
+	default:
+	}
+
+	bead, err := blocking.Get(id)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", id, err)
+	}
+	if got := bead.Metadata["opt_permission_mode"]; got != "auto-edit" {
+		t.Fatalf("opt_permission_mode = %q, want auto-edit (the client's change after the create result)", got)
+	}
+}
+
 func TestHandleSessionCreateAsyncAcceptsInlineMessage(t *testing.T) {
 	fs := newSessionFakeState(t)
 	srv := New(fs)
