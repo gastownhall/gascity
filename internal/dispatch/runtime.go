@@ -704,6 +704,9 @@ func abortScope(store beads.GraphStore, snapshot scopeSnapshot, opts ProcessOpti
 
 func abortScopeWith(store beads.GraphStore, snapshot scopeSnapshot, opts ProcessOptions, traceID string, closeBody scopeBodyCloser) (int, error) {
 	bodyID := snapshot.body.ID
+	if snapshot.body.Status == "closed" && beadmeta.ScopeBodyAwaitingVerdict(snapshot.body.Metadata) {
+		opts.tracef("scope body=%s closed without a verdict; recording outcome=%s", bodyID, beadmeta.OutcomeFail)
+	}
 	skipped, err := tracePhase(opts, traceID, "skip-open-members", func() (int, error) {
 		return snapshot.skipOpenScopeMembers(store, traceID)
 	})
