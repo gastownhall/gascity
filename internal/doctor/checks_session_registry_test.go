@@ -3,6 +3,7 @@ package doctor
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -244,6 +245,34 @@ func TestOrphanSessionsCheck_FixRefusesWithoutRegistry(t *testing.T) {
 				if !sp.IsRunning(name) {
 					t.Errorf("session %q stopped despite Fix refusal", name)
 				}
+			}
+		})
+	}
+}
+
+// AC-5: a running session the registry maps to a non-suspended agent gives
+// that agent a session — a pool instance, and a named session backed by that
+// agent's template — while an agent with nothing running is still reported.
+func TestAgentSessionsCheck_RegisteredPoolAndNamedSessionsCount(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		session   string
+		agentName string
+	}{
+		{"pool instance", "worker-gcg-7", "worker"},
+		{"named session backed by the agent", "solo-gcg-boss", "solo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := runtime.NewFake()
+			startRuntimeSessions(t, sp, tc.session)
+			cfg := &config.City{Agents: []config.Agent{{Name: tc.agentName}, {Name: "probe"}}}
+			registry := staticSessionRegistry(map[string]string{tc.session: tc.agentName})
+			r := NewAgentSessionsCheck(cfg, "test", "", sp, registry).Run(&CheckContext{})
+			if want := []string{"probe"}; !reflect.DeepEqual(r.Details, want) {
+				t.Fatalf("details = %v, want %v: the registered session's agent must not be missing; result = %d %q", r.Details, want, r.Status, r.Message)
+			}
+			if n := sp.CountCalls("IsRunning", tc.session); n != 1 {
+				t.Errorf("IsRunning(%q) called %d times, want 1 to confirm the running registered session", tc.session, n)
 			}
 		})
 	}
