@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -653,5 +654,93 @@ func TestReleaseCustody_ExhaustedBudgetSkipsLaterProbes(t *testing.T) {
 			}
 		}
 		assertReleasedWithSalvage(t, got, mine, path, "indeterminate")
+	}
+}
+
+// Covers AC-4: a claim reassigned while its custody probe runs loses the
+// release on every tier, and the new holder keeps its assignment and work
+// dir with no salvage key and no event: the stamp rides only a release that
+// landed.
+func TestReleaseCustody_LostReleaseLeavesTheNewHolderUntouched(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		revision   bool
+		releaseOff bool
+	}{
+		{"revision-guarded write", true, false},
+		{"conditional release", false, false},
+		{"fenced fallback", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldDir, newDir := t.TempDir(), t.TempDir()
+			store, work := newConditionalReleaseProbeStoreWithMetadata(t, map[string]string{"gc.work_dir": oldDir})
+			store.releaseUnsupported = tc.releaseOff
+			var swept beads.Store = store
+			if tc.revision {
+				if err := beads.StampOpenedStore(store.mem, "MemStore", gate.Require, false, nil, nil); err != nil {
+					t.Fatalf("stamp conditional writes: %v", err)
+				}
+				swept = revisionGuardedProbeStore{store}
+			}
+			stubCustodyProbe(t, func(_ context.Context, path string, _ custodyCheckouts) (salvageRecord, bool) {
+				if err := store.mem.Update(work.ID, beads.UpdateOpts{
+					Assignee: stringPtr("worker-live"),
+					Metadata: map[string]string{"gc.work_dir": newDir},
+				}); err != nil {
+					t.Errorf("reassign mid-probe: %v", err)
+				}
+				return salvageRecord{path: path, reason: salvageReasonDirty}, true
+			})
+
+			got, evs := sweepOrphanClaim(t, swept, testPoolReleaseConfig(), t.TempDir(), work)
+
+			if got.Assignee != "worker-live" || got.Status != "in_progress" {
+				t.Fatalf("claim = %s/%q, want the new holder's in_progress/worker-live kept", got.Status, got.Assignee)
+			}
+			if got.Metadata["gc.work_dir"] != newDir {
+				t.Fatalf("gc.work_dir = %q, want the new holder's %q", got.Metadata["gc.work_dir"], newDir)
+			}
+			for k, v := range got.Metadata {
+				if strings.HasPrefix(k, "gc.salvage_") {
+					t.Fatalf("new holder carries %s=%q, want no salvage key", k, v)
+				}
+			}
+			if len(evs) != 0 {
+				t.Fatalf("salvage events = %+v, want none for a release that did not land", evs)
+			}
+		})
+	}
+}
+
+// failingReleaseStore answers the conditional release with a backend error.
+type failingReleaseStore struct{ *beads.MemStore }
+
+// ReleaseIfCurrent fails as a store write would.
+func (failingReleaseStore) ReleaseIfCurrent(string, string) (bool, error) {
+	return false, errors.New("release write failed")
+}
+
+// Covers AC-4: a release whose write fails gives nothing back, so it stamps
+// nothing and records no salvage event.
+func TestReleaseCustody_FailedReleaseWriteEmitsNothing(t *testing.T) {
+	clone := custodyClone(t)
+	wt := custodyWorktree(t, clone, filepath.Join(t.TempDir(), "worktrees", "ga-fail"))
+	writeCustodyFile(t, wt, "wip.txt")
+	mem := beads.NewMemStore()
+	store := failingReleaseStore{mem}
+	work := seedOrphanClaim(t, mem, map[string]string{"gc.work_dir": wt})
+
+	got, evs := sweepOrphanClaim(t, store, testPoolReleaseConfig(), t.TempDir(), work)
+
+	if got.Assignee != "alice" || got.Status != "in_progress" {
+		t.Fatalf("claim = %s/%q, want it still held: the release write failed", got.Status, got.Assignee)
+	}
+	for k, v := range got.Metadata {
+		if strings.HasPrefix(k, "gc.salvage_") {
+			t.Fatalf("claim carries %s=%q, want no salvage key", k, v)
+		}
+	}
+	if len(evs) != 0 {
+		t.Fatalf("salvage events = %+v, want none", evs)
 	}
 }
