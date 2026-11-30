@@ -8,6 +8,7 @@ package molecule
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,6 +70,10 @@ type Options struct {
 
 	nativeStepTopologyPrepared bool
 	stampAttachRootID          bool
+	// instantiationID is minted once per Instantiate call that takes the
+	// graph-apply path and stamped on the root of every attempt, so a
+	// retry can find an earlier attempt that landed despite its error.
+	instantiationID string
 }
 
 const (
@@ -855,6 +860,19 @@ func attachStepRefs(step formula.RecipeStep) []string {
 	return refs
 }
 
+// waitGraphApplyTransientRetryDelay waits graphApplyTransientRetryDelay, or
+// returns ctx's error if ctx ends first.
+func waitGraphApplyTransientRetryDelay(ctx context.Context) error {
+	timer := time.NewTimer(graphApplyTransientRetryDelay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Instantiate creates beads from a pre-compiled Recipe. Use this when
 // you need to inspect or modify the Recipe before instantiation.
 //
@@ -878,7 +896,8 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 	}
 	if !opts.DeferAssignees && IsGraphApplyEnabled() {
 		if applier, ok := beads.As[beads.GraphApplyStore](store); ok {
-			result, err := instantiateViaGraphApply(ctx, applier, recipe, opts)
+			opts.instantiationID = rand.Text()
+			result, attempt, err := instantiateViaGraphApply(ctx, applier, recipe, opts)
 			if err == nil {
 				return result, nil
 			}
@@ -886,14 +905,13 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 				return nil, err
 			}
 			graphApplyTracef("graph-apply transient-error retry recipe=%s err=%v", recipe.Name, err)
-			timer := time.NewTimer(graphApplyTransientRetryDelay)
-			defer timer.Stop()
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				return nil, fmt.Errorf("retrying graph apply for recipe %q: %w", recipe.Name, ctx.Err())
+			if err := waitGraphApplyTransientRetryDelay(ctx); err != nil {
+				return nil, fmt.Errorf("retrying graph apply for recipe %q: %w", recipe.Name, err)
 			}
-			result, retryErr := instantiateViaGraphApply(ctx, applier, recipe, opts)
+			if landed, landedErr := adoptLandedGraphApplyAttempt(store, recipe, attempt, opts.instantiationID, err); landed != nil || landedErr != nil {
+				return landed, landedErr
+			}
+			result, _, retryErr := instantiateViaGraphApply(ctx, applier, recipe, opts)
 			if retryErr == nil {
 				return result, nil
 			}
