@@ -109,3 +109,37 @@ func TestDoctorSessionRegistryReadsOpenSessionRows(t *testing.T) {
 		}
 	}
 }
+
+// A registry the store cannot fully answer is an error, never a partial or
+// empty map: a session missing from it would look orphaned and be stopped.
+func TestDoctorSessionRegistryFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		openErr     error
+		listErr     error
+		wantPartial bool
+	}{
+		{name: "store open fails", openErr: errors.New("session store unavailable")},
+		{name: "list fails", listErr: errors.New("list leg failed")},
+		{name: "list is partial", listErr: &beads.PartialResultError{Op: "bd list", Err: errors.New("row 3: bad json")}, wantPartial: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath, cfg := doctorRegistryCity(t)
+			store := &registryListSpyStore{MemStore: beads.NewMemStore(), listErr: tc.listErr}
+			createRegistryRow(t, store, []string{session.LabelSession}, "worker-gc-named")
+			useDoctorRegistryStore(t, store, tc.openErr)
+
+			got, err := doctorSessionRegistry(cityPath, cfg)()
+			if err == nil {
+				t.Fatalf("doctorSessionRegistry() error = nil, registry = %v; want an error", got)
+			}
+			if got != nil {
+				t.Fatalf("doctorSessionRegistry() registry = %v, want nil with the error", got)
+			}
+			var partial *beads.PartialResultError
+			if tc.wantPartial && !errors.As(err, &partial) {
+				t.Fatalf("doctorSessionRegistry() error = %v, want it to carry the *beads.PartialResultError", err)
+			}
+		})
+	}
+}
