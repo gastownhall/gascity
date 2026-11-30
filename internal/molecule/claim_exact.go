@@ -17,15 +17,36 @@ import (
 // commits the generation bump and onSuccess's effects together.
 var ErrClaimGenerationReserved = errors.New("claim exact: onSuccess.Metadata must not set the reserved claim generation key")
 
-// ClaimExactPreconditions is the set of caller-observed facts a scheduler-bound
-// launch path expects to still hold on the one bead it names. A nil field
-// means "don't care"; a non-nil field (including a pointer to "") must equal
-// the bead's current value exactly.
+// ClaimExactPreconditions is the set of caller-observed facts a claim expects
+// to still hold on the one bead it names. A nil field means "don't care"; a
+// non-nil field (including a pointer to "") must equal the bead's current value
+// exactly. StepID is compared against beadmeta.StepIDMetadataKey and Assignee
+// against Bead.Assignee, where "" means unassigned.
 type ClaimExactPreconditions struct {
 	Status            *string
+	Assignee          *string
+	StepID            *string
 	RoutedTo          *string
 	RootBeadID        *string
 	ContinuationGroup *string
+}
+
+// ObservedClaimPreconditions fences a claim to exactly what the caller read:
+// the observed status, assignee, step, root, route and continuation group, an
+// absent metadata key fencing absence. It also returns the observed
+// beadmeta.ClaimGenerationMetadataKey as the fromGeneration ClaimExact checks.
+// It is the one place that decides which observed facts fence a claim, so a
+// step or owner that moved after the read refuses the claim before any write.
+func ObservedClaimPreconditions(observed beads.Bead) (ClaimExactPreconditions, string) {
+	fenced := func(v string) *string { return &v }
+	return ClaimExactPreconditions{
+		Status:            fenced(observed.Status),
+		Assignee:          fenced(observed.Assignee),
+		StepID:            fenced(observed.Metadata[beadmeta.StepIDMetadataKey]),
+		RoutedTo:          fenced(observed.Metadata[beadmeta.RoutedToMetadataKey]),
+		RootBeadID:        fenced(observed.Metadata[beadmeta.RootBeadIDMetadataKey]),
+		ContinuationGroup: fenced(observed.Metadata[beadmeta.ContinuationGroupMetadataKey]),
+	}, observed.Metadata[beadmeta.ClaimGenerationMetadataKey]
 }
 
 // ClaimExactOutcome classifies how ClaimExact resolved. It is always paired
@@ -44,8 +65,8 @@ const (
 	// transition and applied onSuccess together; no other write could have
 	// interleaved between the two.
 	ClaimExactClaimed ClaimExactOutcome = "claimed"
-	// ClaimExactPreconditionFailed means the bead's current status, routing,
-	// or workflow root/group identity did not match want. No write was
+	// ClaimExactPreconditionFailed means the bead's current status, assignee,
+	// step, routing, or workflow root/group identity did not match want. No write was
 	// attempted.
 	ClaimExactPreconditionFailed ClaimExactOutcome = "precondition_failed"
 	// ClaimExactStale means the bead's claim generation was not exactly
@@ -167,6 +188,12 @@ func bestEffortGet(store beads.MoleculeTarget, id string, fallback beads.Bead) b
 
 func claimExactPreconditionsMatch(b beads.Bead, want ClaimExactPreconditions) bool {
 	if want.Status != nil && b.Status != *want.Status {
+		return false
+	}
+	if want.Assignee != nil && b.Assignee != *want.Assignee {
+		return false
+	}
+	if want.StepID != nil && b.Metadata[beadmeta.StepIDMetadataKey] != *want.StepID {
 		return false
 	}
 	if want.RoutedTo != nil && b.Metadata[beadmeta.RoutedToMetadataKey] != *want.RoutedTo {
