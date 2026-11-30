@@ -346,10 +346,10 @@ func TestDoHookClaimReturnsExistingAssignment(t *testing.T) {
 	}
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
 			t.Fatal("claim must not run for existing assigned in-progress work")
 			return beads.Bead{}, false, nil
-		},
+		}),
 		ListContinuation: func(context.Context, string, []string, string, string) ([]beads.Bead, error) {
 			return nil, nil
 		},
@@ -385,7 +385,7 @@ func TestDoHookClaimPromotesReadyAssignment(t *testing.T) {
 	claimCalls := 0
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimCalls++
 			if beadID != "hw-ready" || assignee != "worker-alias" {
 				t.Fatalf("claim = (%q, %q), want (hw-ready, worker-alias)", beadID, assignee)
@@ -396,7 +396,7 @@ func TestDoHookClaimPromotesReadyAssignment(t *testing.T) {
 				Assignee: assignee,
 				Metadata: map[string]string{"gc.routed_to": "worker"},
 			}, true, nil
-		},
+		}),
 		ListContinuation: func(context.Context, string, []string, string, string) ([]beads.Bead, error) {
 			return nil, nil
 		},
@@ -451,9 +451,9 @@ func TestDoHookClaimRejectsInvalidReadyAssignmentReadback(t *testing.T) {
 			}
 			ops := hookClaimOps{
 				Runner: runner,
-				Claim: func(_ context.Context, _ string, _ []string, _, _ string) (beads.Bead, bool, error) {
+				Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, _, _ string) (beads.Bead, bool, error) {
 					return tc.claimed, true, nil
-				},
+				}),
 			}
 			opts := hookClaimOptions{
 				Assignee:           "worker-canonical",
@@ -487,10 +487,10 @@ func TestDoHookClaimReadyAssignmentErrorDoesNotClaimFreshWork(t *testing.T) {
 	var attempts []string
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
 			attempts = append(attempts, beadID)
 			return beads.Bead{}, false, errors.New("store unavailable")
-		},
+		}),
 	}
 	opts := hookClaimOptions{
 		Assignee:           "worker-1",
@@ -533,7 +533,7 @@ func TestDoHookClaimReadyAssignmentLostRaceFallsThrough(t *testing.T) {
 	var rejected [][3]string
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			attempts = append(attempts, beadID)
 			if beadID == "hw-ready" {
 				// Lost race: bd reports the bead is already claimed by someone else.
@@ -545,7 +545,7 @@ func TestDoHookClaimReadyAssignmentLostRaceFallsThrough(t *testing.T) {
 				Assignee: assignee,
 				Metadata: map[string]string{"gc.routed_to": "worker"},
 			}, true, nil
-		},
+		}),
 		EmitClaimRejected: func(beadID, existingClaimant, attemptedClaimant string) {
 			rejected = append(rejected, [3]string{beadID, existingClaimant, attemptedClaimant})
 		},
@@ -599,10 +599,10 @@ func TestReadyHookAssignmentDeadlineDoesNotFallThroughToFreshWork(t *testing.T) 
 		JSON:               true,
 	}
 	ops := hookClaimOps{
-		Claim: func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
 			t.Fatal("claim must not run after the assigned-work deadline is exhausted")
 			return beads.Bead{}, false, nil
-		},
+		}),
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -625,11 +625,11 @@ func TestDoHookClaimClaimsRoutedUnassignedWork(t *testing.T) {
 	}
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimedID = beadID
 			// bd update --claim may return only a partial metadata projection.
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		},
+		}),
 		ListContinuation: func(context.Context, string, []string, string, string) ([]beads.Bead, error) {
 			return nil, nil
 		},
@@ -671,13 +671,13 @@ func TestDoHookClaimRetriesAfterClaimConflict(t *testing.T) {
 	}
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			attempts = append(attempts, beadID)
 			if beadID == "hw-raced" {
 				return beads.Bead{}, false, nil
 			}
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		},
+		}),
 	}
 	opts := hookClaimOptions{
 		Assignee:           "worker-1",
@@ -717,13 +717,13 @@ func TestDoHookClaimEmitsRejectedOnLostClaim(t *testing.T) {
 	}
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			if beadID == "hw-lost" {
 				// Lost the race: the re-read shows the bead owned by worker-2.
 				return beads.Bead{ID: beadID, Status: "in_progress", Assignee: "worker-2", Metadata: map[string]string{"gc.routed_to": "worker"}}, false, nil
 			}
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		},
+		}),
 		EmitClaimRejected: func(beadID, existing, attempted string) {
 			rejected = append(rejected, rejection{beadID, existing, attempted})
 		},
@@ -765,14 +765,14 @@ func TestDoHookClaimStampsWorkBranch(t *testing.T) {
 	}
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			// gc.work_dir is what gc.work_branch is resolved from; the "/tmp/work"
 			// store dir this test passes to doHookClaim is deliberately not it (gc-j4sr).
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{
 				"gc.routed_to": "worker",
 				"gc.work_dir":  "/worktrees/hw-stamp",
 			}}, true, nil
-		},
+		}),
 		ResolveWorkBranch: func(hookClaimWorkTree) string { return "bd-hw-stamp" },
 		StampWorkMeta: func(_ context.Context, _ string, _ []string, beadID, assignee string, patch map[string]string) error {
 			stampedBead, stampedAssignee, stampedBranch = beadID, assignee, patch["gc.work_branch"]
@@ -808,9 +808,9 @@ func TestDoHookClaimSkipsStampWhenBranchUnchanged(t *testing.T) {
 	}
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker", "gc.work_branch": "bd-hw-idem", "gc.claimed_at": "2026-01-01T00:00:00Z"}}, true, nil
-		},
+		}),
 		ResolveWorkBranch: func(hookClaimWorkTree) string { return "bd-hw-idem" },
 		StampWorkMeta: func(_ context.Context, _ string, _ []string, _, _ string, _ map[string]string) error {
 			stampCalls++
@@ -840,7 +840,7 @@ func TestDoHookClaimClaimsLegacyRunTargetWorkflowRoot(t *testing.T) {
 	}
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimedID = beadID
 			return beads.Bead{
 				ID:       beadID,
@@ -848,7 +848,7 @@ func TestDoHookClaimClaimsLegacyRunTargetWorkflowRoot(t *testing.T) {
 				Assignee: assignee,
 				Metadata: map[string]string{"gc.kind": "workflow", "gc.run_target": "worker"},
 			}, true, nil
-		},
+		}),
 	}
 	opts := hookClaimOptions{
 		Assignee:           "worker-1",
@@ -916,10 +916,10 @@ func TestDoHookClaimToleratesMalformedMetadataBead(t *testing.T) {
 	}
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimedID = beadID
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		},
+		}),
 	}
 	opts := hookClaimOptions{
 		Assignee:           "worker-1",
@@ -1086,14 +1086,14 @@ func TestClaimHookWorkRetriesLaterStoreWhenSelectedStoreLosesClaimRace(t *testin
 	}
 	var claimDir string
 	ops := hookClaimOps{
-		Claim: func(_ context.Context, dir string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, dir string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			if beadID == "hw-city" {
 				// Lost the race: a different worker already owns the city row.
 				return beads.Bead{ID: beadID, Status: "in_progress", Assignee: "worker-2", Metadata: map[string]string{"gc.routed_to": "worker"}}, false, nil
 			}
 			claimDir = dir
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		},
+		}),
 		EmitClaimRejected: func(string, string, string) {},              // suppress event side effect
 		ResolveWorkBranch: func(hookClaimWorkTree) string { return "" }, // suppress stamp noise
 	}
@@ -1154,10 +1154,10 @@ func TestClaimHookWorkReportsFederatedStoreErrorAfterPrimaryLosesRace(t *testing
 		}
 	}
 	ops := hookClaimOps{
-		Claim: func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
 			// Lost the race: a different worker already owns the only city row.
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: "worker-2", Metadata: map[string]string{"gc.routed_to": "worker"}}, false, nil
-		},
+		}),
 		EmitClaimRejected: func(string, string, string) {},
 		ResolveWorkBranch: func(hookClaimWorkTree) string { return "" },
 		DrainAck:          func(io.Writer) error { return nil },
@@ -1219,10 +1219,10 @@ func TestClaimHookWorkUsesFallbackStoreDirEnvAndOutput(t *testing.T) {
 	var claimDir string
 	var claimEnv []string
 	ops := hookClaimOps{
-		Claim: func(_ context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimDir, claimEnv = dir, env
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		},
+		}),
 		ResolveWorkBranch: func(hookClaimWorkTree) string { return "" },
 	}
 	opts := hookClaimOptions{
@@ -1259,7 +1259,7 @@ func TestDoHookClaimPreassignsContinuationGroupSiblings(t *testing.T) {
 	}
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			return beads.Bead{
 				ID:       beadID,
 				Status:   "in_progress",
@@ -1270,7 +1270,7 @@ func TestDoHookClaimPreassignsContinuationGroupSiblings(t *testing.T) {
 					"gc.continuation_group": "body",
 				},
 			}, true, nil
-		},
+		}),
 		ListContinuation: func(context.Context, string, []string, string, string) ([]beads.Bead, error) {
 			return []beads.Bead{
 				{ID: "hw-3", Status: "open", Metadata: map[string]string{"gc.routed_to": "worker"}},
@@ -1702,14 +1702,25 @@ name = "worker"
 		t.Fatal(err)
 	}
 	fakeBD := filepath.Join(fakeBin, "bd")
+	claimedPath := filepath.Join(t.TempDir(), "claimed")
+	// The claim is generation-fenced: bd show serves the open step at revision
+	// 1, and the fenced update at that revision moves it to in_progress.
 	script := fmt.Sprintf(`#!/bin/sh
 printf 'actor=%%s args=%%s\n' "${BEADS_ACTOR:-}" "$*" >> %q
 case "$*" in
-  *"update hw-claim --claim --json"*)
-    printf '[{"id":"hw-claim","status":"in_progress","assignee":"%%s","metadata":{"gc.routed_to":"worker","gc.root_bead_id":"root-1","gc.continuation_group":"body"}}]' "${BEADS_ACTOR:-}"
+  *"--help"*)
+    printf 'Flags:\n      --if-revision int\n'
+    ;;
+  *"update --json hw-claim --status in_progress --assignee worker-1 "*"--if-revision 1"*)
+    : > %q
+    printf '[{"id":"hw-claim","status":"in_progress","assignee":"worker-1","revision":2,"metadata":{"gc.routed_to":"worker","gc.root_bead_id":"root-1","gc.continuation_group":"body"}}]'
     ;;
   *"show --json hw-claim"*)
-    printf '[{"id":"hw-claim","status":"in_progress","assignee":"%%s","metadata":{"gc.routed_to":"worker","gc.root_bead_id":"root-1","gc.continuation_group":"body"}}]' "${BEADS_ACTOR:-}"
+    if [ -f %q ]; then
+      printf '[{"id":"hw-claim","status":"in_progress","assignee":"worker-1","revision":2,"metadata":{"gc.routed_to":"worker","gc.root_bead_id":"root-1","gc.continuation_group":"body"}}]'
+    else
+      printf '[{"id":"hw-claim","status":"open","revision":1,"metadata":{"gc.routed_to":"worker","gc.root_bead_id":"root-1","gc.continuation_group":"body"}}]'
+    fi
     ;;
   *"list --json --status=open"*"gc.continuation_group=body"*"gc.root_bead_id=root-1"*)
     printf '[{"id":"hw-claim","status":"open","metadata":{"gc.routed_to":"worker","gc.root_bead_id":"root-1","gc.continuation_group":"body"}},{"id":"hw-next","status":"open","metadata":{"gc.routed_to":"worker","gc.root_bead_id":"root-1","gc.continuation_group":"body"}},{"id":"hw-other","status":"open","metadata":{"gc.routed_to":"other","gc.root_bead_id":"root-1","gc.continuation_group":"body"}}]'
@@ -1727,7 +1738,7 @@ case "$*" in
     printf '[]'
     ;;
 esac
-`, logPath)
+`, logPath, claimedPath, claimedPath)
 	if err := os.WriteFile(fakeBD, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1764,7 +1775,7 @@ esac
 		t.Fatalf("ReadFile(%s): %v", logPath, err)
 	}
 	logText := string(logData)
-	if !strings.Contains(logText, "actor=worker-1 args=update hw-claim --claim --json") {
+	if !strings.Contains(logText, "actor=worker-1 args=update --json hw-claim --status in_progress --assignee worker-1 ") {
 		t.Fatalf("bd claim did not use canonical BEADS_ACTOR=worker-1; log:\n%s", logText)
 	}
 	if !strings.Contains(logText, "actor=worker-1 args=show --json hw-claim") {
@@ -2235,10 +2246,10 @@ func TestPoolWorkerIdentityCandidatesExcludeBareTemplate(t *testing.T) {
 	}
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
 			t.Fatal("store.Claim ran: a foreign in_progress bead must never reach the CAS")
 			return beads.Bead{}, false, nil
-		},
+		}),
 	}
 	opts := hookClaimOptions{
 		Assignee:           workerReal,
@@ -2286,13 +2297,13 @@ func TestHookClaimSkipsMessageBeadsAheadOfRoutedWork(t *testing.T) {
 	claimed := false
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
 			if id != workID {
 				t.Fatalf("store.Claim called for %q, want the routed work bead %q (a mail bead must never reach the claim mutation)", id, workID)
 			}
 			claimed = true
 			return beads.Bead{ID: id, Status: "in_progress", Assignee: assignee, Type: "task"}, true, nil
-		},
+		}),
 	}
 	opts := hookClaimOptions{
 		Assignee:           identity,
@@ -3003,13 +3014,13 @@ func TestDoHookClaimSkipsUnclaimableCandidateError(t *testing.T) {
 	}
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			attempts = append(attempts, beadID)
 			if beadID == "hw-unresolvable" {
 				return beads.Bead{}, false, errors.New(`Error resolving hw-unresolvable: no issue found matching "hw-unresolvable"`)
 			}
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		},
+		}),
 	}
 	opts := hookClaimOptions{
 		Assignee:           "worker-1",
@@ -3054,13 +3065,13 @@ func TestDoHookClaimSkipsReadyAssignmentThatResolvesToAWisp(t *testing.T) {
 	claimCalls := 0
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimCalls++
 			if beadID != "hw-wisp" || assignee != "worker-alias" {
 				t.Fatalf("claim = (%q, %q), want (hw-wisp, worker-alias)", beadID, assignee)
 			}
 			return beads.Bead{}, false, fmt.Errorf("claiming bead %q: %w", beadID, beads.ErrWispNotClaimable)
-		},
+		}),
 		DrainAck: func(io.Writer) error { return nil },
 	}
 	opts := hookClaimOptions{
@@ -3102,10 +3113,10 @@ func TestDoHookClaimSkipsReadyAssignmentWhoseBindingCannotClaim(t *testing.T) {
 	claimCalls := 0
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
 			claimCalls++
 			return beads.Bead{}, false, fmt.Errorf("claiming bead %q: %w", beadID, beads.ErrClaimUnsupported)
-		},
+		}),
 		DrainAck: func(io.Writer) error { return nil },
 	}
 	opts := hookClaimOptions{
@@ -3154,10 +3165,10 @@ func TestDoHookClaimDrainsClaimsErroredWhenEveryCandidateErrors(t *testing.T) {
 	drained := false
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
 			attempts = append(attempts, beadID)
 			return beads.Bead{}, false, fmt.Errorf("claiming %s: store write timeout", beadID)
-		},
+		}),
 		DrainAck: func(io.Writer) error {
 			drained = true
 			return nil
@@ -3206,9 +3217,9 @@ func TestClaimHookWorkDrainsClaimsErroredWhenEveryCandidateErrors(t *testing.T) 
 		return `[{"id":"hw-city","status":"open","metadata":{"gc.routed_to":"worker"}}]`, nil
 	}
 	ops := hookClaimOps{
-		Claim: func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
 			return beads.Bead{}, false, fmt.Errorf("claiming %s: store write timeout", beadID)
-		},
+		}),
 		EmitClaimRejected: func(string, string, string) {},
 		ResolveWorkBranch: func(hookClaimWorkTree) string { return "" },
 		DrainAck:          func(io.Writer) error { return nil },

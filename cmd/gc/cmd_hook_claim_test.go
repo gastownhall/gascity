@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
@@ -12,32 +13,65 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/molecule"
 )
 
-func TestHookClaimWithBdStoreReloadsCanonicalBeadAfterPartialMutation(t *testing.T) {
-	originalRunner := hookClaimCommandRunnerWithEnvContext
-	t.Cleanup(func() { hookClaimCommandRunnerWithEnvContext = originalRunner })
+// claimBd is a bd holding one bead, answering what a hook claim runs against
+// it: `show`, the conditional-write probe (`<verb> --help`), and the fenced
+// `update`. before is the bead's show JSON until an update lands, after once one
+// has. revisionFence says whether the probe advertises --if-revision.
+type claimBd struct {
+	t             *testing.T
+	revisionFence bool
+	before, after string
+	calls         [][]string
+	updates       [][]string
+}
 
-	var calls [][]string
-	hookClaimCommandRunnerWithEnvContext = func(_ context.Context, _ map[string]string) beads.CommandRunner {
+func (f *claimBd) install() {
+	f.t.Helper()
+	original := hookClaimCommandRunnerWithEnvContext
+	f.t.Cleanup(func() { hookClaimCommandRunnerWithEnvContext = original })
+	hookClaimCommandRunnerWithEnvContext = func(context.Context, map[string]string) beads.CommandRunner {
 		return func(_ string, name string, args ...string) ([]byte, error) {
 			if name != "bd" {
-				t.Fatalf("command name = %q, want bd", name)
+				f.t.Fatalf("command name = %q, want bd", name)
 			}
-			calls = append(calls, append([]string(nil), args...))
+			f.calls = append(f.calls, append([]string(nil), args...))
 			switch {
-			case reflect.DeepEqual(args, []string{"update", "work-1", "--claim", "--json"}):
-				return []byte(`[{"id":"work-1","status":"in_progress","assignee":"worker-1","metadata":{"gc.routed_to":"rig/worker"}}]`), nil
-			case reflect.DeepEqual(args, []string{"show", "--json", "work-1"}):
-				return []byte(`[{"id":"work-1","status":"in_progress","assignee":"worker-1","metadata":{"gc.routed_to":"rig/worker","gc.root_bead_id":"root-1","gc.continuation_group":"review"}}]`), nil
+			case len(args) == 2 && args[1] == "--help":
+				if f.revisionFence {
+					return []byte("Flags:\n      --if-revision int   apply only at this revision\n"), nil
+				}
+				return []byte("Flags:\n      --claim   claim the issue\n"), nil
+			case len(args) >= 1 && args[0] == "show":
+				if len(f.updates) > 0 {
+					return []byte("[" + f.after + "]"), nil
+				}
+				return []byte("[" + f.before + "]"), nil
+			case len(args) >= 1 && args[0] == "update":
+				f.updates = append(f.updates, append([]string(nil), args...))
+				return []byte("[" + f.after + "]"), nil
 			default:
-				t.Fatalf("unexpected bd args: %#v", args)
+				f.t.Fatalf("unexpected bd args: %#v", args)
 				return nil, nil
 			}
 		}
 	}
+}
 
-	claimed, ok, err := hookClaimWithBdStore(context.Background(), "/rig", nil, "work-1", "worker-1")
+func TestHookClaimWithBdStoreReloadsCanonicalBeadAfterPartialMutation(t *testing.T) {
+	bd := &claimBd{
+		t:             t,
+		revisionFence: true,
+		before:        `{"id":"work-1","status":"open","revision":7,"metadata":{"gc.routed_to":"rig/worker"}}`,
+		after:         `{"id":"work-1","status":"in_progress","assignee":"worker-1","revision":8,"metadata":{"gc.routed_to":"rig/worker","gc.claim_generation":"1","gc.root_bead_id":"root-1","gc.continuation_group":"review"}}`,
+	}
+	bd.install()
+	observed := beads.Bead{ID: "work-1", Status: "open", Metadata: map[string]string{"gc.routed_to": "rig/worker"}}
+
+	claimed, ok, err := hookClaimWithBdStore(context.Background(), "/rig", nil, hookClaimRequest{Observed: observed, Actor: "worker-1"})
 	if err != nil {
 		t.Fatalf("hookClaimWithBdStore: %v", err)
 	}
@@ -47,8 +81,8 @@ func TestHookClaimWithBdStoreReloadsCanonicalBeadAfterPartialMutation(t *testing
 	if claimed.Metadata["gc.root_bead_id"] != "root-1" || claimed.Metadata["gc.continuation_group"] != "review" {
 		t.Fatalf("claimed metadata = %#v, want canonical root and continuation group", claimed.Metadata)
 	}
-	if len(calls) != 2 {
-		t.Fatalf("bd calls = %#v, want claim update followed by canonical show", calls)
+	if last := bd.calls[len(bd.calls)-1]; !reflect.DeepEqual(last, []string{"show", "--json", "work-1"}) {
+		t.Fatalf("last bd call = %#v, want the canonical show after the write; calls = %#v", last, bd.calls)
 	}
 }
 
@@ -63,10 +97,10 @@ func TestDoHookClaimStopsAfterCommittedClaimReadbackFailure(t *testing.T) {
 	drained := false
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			attempts = append(attempts, beadID)
 			return beads.Bead{ID: beadID, Assignee: assignee}, true, errors.New("canonical read failed")
-		},
+		}),
 		DrainAck: func(io.Writer) error {
 			drained = true
 			return nil
@@ -121,11 +155,11 @@ func TestDoHookClaimUsesSelectedStoreContextForMutationAndContinuation(t *testin
 
 	ops := hookClaimOps{
 		Runner: func(string, string) (string, error) { return string(output), nil },
-		Claim: func(_ context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimedDir = dir
 			claimedEnv = append([]string(nil), env...)
 			return beads.Bead{ID: beadID, Assignee: assignee, Status: "in_progress", Metadata: candidates[0].Metadata}, true, nil
-		},
+		}),
 		ListContinuation: func(_ context.Context, dir string, env []string, rootID, group string) ([]beads.Bead, error) {
 			listedDir = dir
 			listedEnv = append([]string(nil), env...)
@@ -244,10 +278,10 @@ func TestDoHookClaimSkipsBlockedRoutedHeadAndClaimsReadyBehindIt(t *testing.T) {
 	var claimedBead string
 	ops := hookClaimOps{
 		Runner: func(string, string) (string, error) { return string(output), nil },
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimedBead = beadID
 			return beads.Bead{ID: beadID, Assignee: assignee, Status: "in_progress"}, true, nil
-		},
+		}),
 		DrainAck: func(io.Writer) error { return nil },
 	}
 
@@ -342,10 +376,10 @@ func TestDoHookClaimReclaimsStaleAssigneeAndClaimsSameCycle(t *testing.T) {
 			reclaimCalls = append(reclaimCalls, beadID)
 			return true, "dead-worker", nil
 		},
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimCalls = append(claimCalls, beadID)
 			return beads.Bead{ID: beadID, Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		},
+		}),
 		DrainAck: func(io.Writer) error { return nil },
 	}
 
@@ -384,10 +418,10 @@ func TestDoHookClaimLeavesCandidateUntouchedWhenNothingReclaimed(t *testing.T) {
 			reclaimCalls = append(reclaimCalls, beadID)
 			return false, "", nil
 		},
-		Claim: func(_ context.Context, _ string, _ []string, _, _ string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, _, _ string) (beads.Bead, bool, error) {
 			claimCalled = true
 			return beads.Bead{}, false, nil
-		},
+		}),
 		DrainAck: func(io.Writer) error { return nil },
 	}
 
@@ -450,9 +484,9 @@ func TestDoHookClaimEmitsReclaimedStaleEventOnSuccess(t *testing.T) {
 		ReclaimStale: func(_ context.Context, _ string, _ []string, _ string) (bool, string, error) {
 			return true, "dead-worker", nil
 		},
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			return beads.Bead{ID: beadID, Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		},
+		}),
 		EmitHookClaimReclaimedStale: func(beadID, previousOwner, newAssignee string) {
 			emitted = append(emitted, beadID+"|"+previousOwner+"|"+newAssignee)
 		},
@@ -569,13 +603,13 @@ func TestPreassignHookContinuationGroupSkipsHeldSiblings(t *testing.T) {
 }
 
 // TestDoHookClaimTreatsBdNotClaimableRefusalAsALostClaim drives the production
-// bd claim op against bd's refusal for a candidate whose status changed after
-// the work query read it (here it was closed). The refusal wrote nothing and
-// nothing is left for this session to resolve, so it is a lost claim: the
-// routed tier must drain a healthy no_work without recording a claim failure,
-// and the assigned tier must not fail the whole hook. A candidate dropped
-// before its claim drains the same way, so the row also pins that the refused
-// claim and its one settling read ran.
+// bd claim op against a candidate whose status changed after the work query
+// read it (here it was closed). The claim's own read finds the bead moved, so
+// the fence refuses it before any write and nothing is left for this session to
+// resolve: it is a lost claim. The routed tier must drain a healthy no_work
+// without recording a claim failure, and the assigned tier must not fail the
+// whole hook. A candidate dropped before its claim drains the same way, so the
+// row also pins that the one fencing read ran and no write followed.
 func TestDoHookClaimTreatsBdNotClaimableRefusalAsALostClaim(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -593,9 +627,6 @@ func TestDoHookClaimTreatsBdNotClaimableRefusalAsALostClaim(t *testing.T) {
 				return func(_ string, name string, args ...string) ([]byte, error) {
 					ran = append(ran, name+" "+strings.Join(args, " "))
 					switch {
-					case name == "bd" && reflect.DeepEqual(args, []string{"update", "work-1", "--claim", "--json"}):
-						return nil, errors.New("exit status 1: Error updating work-1: issue not claimable: status closed\n" +
-							`{"error":"1 of 1 issues failed to update","failed":[{"id":"work-1","error":"updating issue: issue not claimable: status closed"}],"schema_version":1}`)
 					case name == "bd" && reflect.DeepEqual(args, []string{"show", "--json", "work-1"}):
 						return []byte(`[{"id":"work-1","title":"work","status":"closed","issue_type":"task","assignee":"` + tc.assignee + `","created_at":"2026-10-31T00:00:00Z","metadata":{"gc.routed_to":"worker"}}]`), nil
 					default:
@@ -643,9 +674,195 @@ func TestDoHookClaimTreatsBdNotClaimableRefusalAsALostClaim(t *testing.T) {
 			if strings.Contains(stderr.String(), "skipping") {
 				t.Fatalf("stderr reports a skipped claim for a lost one: %s", stderr.String())
 			}
-			if want := []string{"bd update work-1 --claim --json", "bd show --json work-1"}; !reflect.DeepEqual(ran, want) {
-				t.Fatalf("bd ran %q, want the refused claim, then one read naming the holder %q", ran, want)
+			if want := []string{"bd show --json work-1"}; !reflect.DeepEqual(ran, want) {
+				t.Fatalf("bd ran %q, want the one fencing read and no write %q", ran, want)
 			}
 		})
+	}
+}
+
+// hookClaimByID adapts a claim fake that only cares about the bead id and the
+// actor to the observation-carrying hookClaimFunc seam. It exists for tests
+// whose subject is not the claim fence; production has no claim path that
+// ignores the observation.
+func hookClaimByID(claim func(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error)) hookClaimFunc {
+	return func(ctx context.Context, dir string, env []string, req hookClaimRequest) (beads.Bead, bool, error) {
+		return claim(ctx, dir, env, req.Observed.ID, req.Actor)
+	}
+}
+
+// observedHookClaim builds the claim request a hook tick makes for id: the bead
+// as store holds it now, claimed by actor. A bead the store cannot read is
+// observed by ID alone, so the claim fails at its fence.
+func observedHookClaim(store interface {
+	Get(string) (beads.Bead, error)
+}, id, actor string,
+) hookClaimRequest {
+	observed, err := store.Get(id)
+	if err != nil {
+		observed = beads.Bead{ID: id}
+	}
+	return hookClaimRequest{Observed: observed, Actor: actor}
+}
+
+// storeHookClaim is the production claim (hookClaimExact over
+// molecule.ClaimExactOn) against an in-process store, for tests whose work
+// store is not a bd subprocess.
+func storeHookClaim(store beads.Store) hookClaimFunc {
+	return func(_ context.Context, _ string, _ []string, req hookClaimRequest) (beads.Bead, bool, error) {
+		target, ok := store.(molecule.ClaimTarget)
+		if !ok {
+			return beads.Bead{}, false, fmt.Errorf("claiming %q: %T has no fenced claim target", req.Observed.ID, store)
+		}
+		return hookClaimExact(req, func(id string, want molecule.ClaimExactPreconditions, from string, onSuccess beads.UpdateOpts) (beads.Bead, molecule.ClaimExactOutcome, error) {
+			return molecule.ClaimExactOn(target, id, want, from, onSuccess)
+		})
+	}
+}
+
+// fencedHookClaim drives doHookClaim against an in-process store through the
+// production claim (storeHookClaim), recording every store operation so a test
+// can count what the claim wrote. The work query answers with the observations
+// the test passes to run, which may be older than the store.
+type fencedHookClaim struct {
+	store    *beads.MemStore
+	rec      *beadstest.OpRecordingStore
+	rejected []fencedHookClaimRejection
+	failed   map[string]error
+}
+
+// fencedHookClaimRejection is one bead.claim_rejected the hook reported.
+type fencedHookClaimRejection struct {
+	beadID, holder string
+}
+
+const fencedClaimActor = "worker-1"
+
+func newFencedHookClaim(delegate *beads.MemStore, wrap func(*beads.MemStore) beads.Store) *fencedHookClaim {
+	var inner beads.Store = delegate
+	if wrap != nil {
+		inner = wrap(delegate)
+	}
+	return &fencedHookClaim{store: delegate, rec: beadstest.NewOpRecordingStore(inner), failed: map[string]error{}}
+}
+
+// seed creates an open, unassigned bead routed to the worker pool at step.
+func (f *fencedHookClaim) seed(t *testing.T, step string) beads.Bead {
+	t.Helper()
+	b, err := f.store.Create(beads.Bead{Title: "step " + step, Type: "task", Status: "open", Metadata: map[string]string{
+		beadmeta.RoutedToMetadataKey:   "worker",
+		beadmeta.RootBeadIDMetadataKey: "root-1",
+		beadmeta.StepIDMetadataKey:     step,
+	}})
+	if err != nil {
+		t.Fatalf("seeding step %q: %v", step, err)
+	}
+	return b
+}
+
+// run is one `gc hook --claim` tick whose work query served observed.
+func (f *fencedHookClaim) run(t *testing.T, observed ...beads.Bead) (hookClaimJSONResult, string) {
+	t.Helper()
+	rows, err := json.Marshal(observed)
+	if err != nil {
+		t.Fatalf("encoding work query rows: %v", err)
+	}
+	ops := hookClaimOps{
+		Runner: func(string, string) (string, error) { return string(rows), nil },
+		Claim:  storeHookClaim(f.rec),
+		ReadWorkMeta: func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
+			return f.rec.Get(beadID)
+		},
+		StampWorkMeta: func(_ context.Context, _ string, _ []string, beadID, _ string, patch map[string]string) error {
+			return f.rec.Update(beadID, beads.UpdateOpts{Metadata: patch})
+		},
+		EmitClaimRejected: func(beadID, holder, _ string) {
+			f.rejected = append(f.rejected, fencedHookClaimRejection{beadID: beadID, holder: holder})
+		},
+		EmitClaimFailed:          func(beadID string, _ hookClaimOptions, err error) { f.failed[beadID] = err },
+		EmitExecutionStepStarted: func(beads.Bead, string, []string, string) {},
+		ListContinuation: func(context.Context, string, []string, string, string) ([]beads.Bead, error) {
+			return nil, nil
+		},
+		ResolveWorkBranch: func(hookClaimWorkTree) string { return "" },
+		PublishRunMap:     noopPublishRunMap,
+		StampSessionClaim: noopStampSessionClaim,
+		DrainAck:          func(io.Writer) error { return nil },
+		ReadWorkStarted:   noStartedClaims,
+	}
+	var stdout, stderr bytes.Buffer
+	code := doHookClaim("work-query", t.TempDir(), hookClaimOptions{
+		Assignee:           fencedClaimActor,
+		IdentityCandidates: []string{fencedClaimActor},
+		RouteTargets:       []string{"worker"},
+		Env:                []string{"GC_SESSION_ID=mc-sess1", "GC_SESSION_NAME=" + fencedClaimActor},
+		DrainAck:           true,
+		JSON:               true,
+	}, ops, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("doHookClaim = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	var result hookClaimJSONResult
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("stdout is not one JSON result: %v\nraw: %s\nstderr: %s", err, stdout.String(), stderr.String())
+	}
+	return result, stderr.String()
+}
+
+// writesTo lists the store writes that landed on id, by op kind.
+func (f *fencedHookClaim) writesTo(id string) []string {
+	reads := map[string]bool{
+		beadstest.OpGet: true, beadstest.OpList: true, beadstest.OpReady: true,
+		beadstest.OpGetLocalString: true, beadstest.OpPing: true, beadstest.OpDepList: true,
+		beadstest.OpDepListBatch: true, beadstest.OpDepMetadata: true,
+	}
+	var writes []string
+	for _, op := range f.rec.Ops() {
+		if op.ID == id && !reads[op.Kind] && op.Err == nil {
+			writes = append(writes, op.Kind)
+		}
+	}
+	return writes
+}
+
+func (f *fencedHookClaim) mustGet(t *testing.T, id string) beads.Bead {
+	t.Helper()
+	b, err := f.store.Get(id)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", id, err)
+	}
+	return b
+}
+
+// TestHookClaimFreshTierWritesGenerationAndIdentityInOneWrite pins AC-2: a
+// fresh claim is one revision-fenced write carrying the status, the assignee,
+// the next claim generation and the session identity, with no identity write
+// after it.
+func TestHookClaimFreshTierWritesGenerationAndIdentityInOneWrite(t *testing.T) {
+	f := newFencedHookClaim(beads.NewMemStore(), nil)
+	work := f.seed(t, "build")
+
+	result, stderr := f.run(t, work)
+	if result.Action != "work" || result.BeadID != work.ID {
+		t.Fatalf("result = %+v, want work on %s; stderr=%s", result, work.ID, stderr)
+	}
+	if got, want := f.writesTo(work.ID), []string{beadstest.OpUpdateIfMatch}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("writes to %s = %q, want exactly %q", work.ID, got, want)
+	}
+	claimed := f.mustGet(t, work.ID)
+	if claimed.Status != "in_progress" || claimed.Assignee != fencedClaimActor {
+		t.Fatalf("claimed bead status=%q assignee=%q, want in_progress/%s", claimed.Status, claimed.Assignee, fencedClaimActor)
+	}
+	for key, want := range map[string]string{
+		beadmeta.ClaimGenerationMetadataKey: "1",
+		beadmeta.SessionIDMetadataKey:       "mc-sess1",
+		beadmeta.SessionNameMetadataKey:     fencedClaimActor,
+	} {
+		if got := claimed.Metadata[key]; got != want {
+			t.Errorf("%s = %q, want %q", key, got, want)
+		}
+	}
+	if claimed.Metadata[beadmeta.ClaimedAtMetadataKey] == "" {
+		t.Errorf("%s missing from the claim write", beadmeta.ClaimedAtMetadataKey)
 	}
 }
