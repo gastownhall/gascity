@@ -4759,6 +4759,74 @@ title = "Do work"
 	}
 }
 
+// TestDoSlingForceReplacesAWorkflowBehindThePolicyStore pins #8707's forced
+// replacement through the policy store every production store is wrapped in.
+// The wrapper embeds the store and only declares it as the conditional-writes
+// resolution target, so a fenced close that looks for the conditional writer
+// on the wrapper itself refuses every --force over a live formulas v2 root as
+// unfenced. --force has to retire the old root and leave the replacement as
+// the only live one.
+func TestDoSlingForceReplacesAWorkflowBehindThePolicyStore(t *testing.T) {
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	applyFeatureFlags(cfg)
+	t.Cleanup(func() { applyFeatureFlags(&config.City{}) })
+	cfg.FormulaLayers.City = []string{testFormulaDir(t)}
+	writeGraphV2FormulaForDryRunTest(t, cfg.FormulaLayers.City[0])
+	config.InjectImplicitAgents(cfg)
+	addTestControlDispatcherAgents(cfg, "")
+
+	deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	deps.CityPath = t.TempDir()
+	deps = slingDepsWithStore(deps, wrapStoreWithBeadPolicies(beads.NewMemStore(), cfg))
+	if _, _, wrapped := unwrapBeadPolicyStore(deps.Store.Raw()); !wrapped {
+		t.Fatalf("test premise: store %T is not policy-wrapped", deps.Store.Raw())
+	}
+	src, err := deps.Store.Create(beads.Bead{Title: "Work", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveRoots := func() []string {
+		t.Helper()
+		rows, err := deps.Store.List(beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth, Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var live []string
+		for _, r := range rows {
+			if r.Status != "closed" {
+				live = append(live, r.ID)
+			}
+		}
+		return live
+	}
+
+	opts := testOpts(config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}, src.ID)
+	opts.OnFormula = "graph-work"
+	if code := doSling(opts, deps, nil, stdout, stderr); code != 0 {
+		t.Fatalf("doSling --on returned %d; stderr: %s", code, stderr.String())
+	}
+	first := liveRoots()
+	if len(first) != 1 {
+		t.Fatalf("live workflow roots after the launch = %v, want one", first)
+	}
+
+	opts.Force = true
+	stderr.Reset()
+	if code := doSling(opts, deps, nil, stdout, stderr); code != 0 {
+		t.Fatalf("doSling --on --force returned %d; stderr: %s", code, stderr.String())
+	}
+	if live := liveRoots(); len(live) != 1 || live[0] == first[0] {
+		t.Fatalf("live workflow roots after --force = %v, want only a replacement of %s", live, first[0])
+	}
+	old, err := deps.Store.Get(first[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old.Status != "closed" || old.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped {
+		t.Fatalf("replaced root %s = %s outcome %q, want closed skipped", old.ID, old.Status, old.Metadata[beadmeta.OutcomeMetadataKey])
+	}
+}
+
 func TestBatchOnGraphWorkflowStartsWorkflowWithoutRoutingChild(t *testing.T) {
 	runner := newFakeRunner()
 	sp := runtime.NewFake()
@@ -6274,7 +6342,7 @@ func TestBatchSkipsClosedMolecules(t *testing.T) {
 	q := newFakeChildQuerier()
 	q.beadsByID["CVY-1"] = beads.Bead{ID: "CVY-1", Type: "convoy", Status: "open"}
 	q.childrenOf["CVY-1"] = []beads.Bead{
-		{ID: "BL-1", Status: "open", Assignee: "other-agent"},
+		{ID: "BL-1", Status: "open"},
 	}
 	// BL-1 has a closed molecule — should be skipped, not block dispatch.
 	q.childrenOf["BL-1"] = []beads.Bead{

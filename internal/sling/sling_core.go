@@ -1737,27 +1737,6 @@ func blockingWorkflowIDs(roots []sourceWorkflowRoot) []string {
 	return slices.Compact(ids)
 }
 
-func snapshotBlockingWorkflowState(roots []sourceWorkflowRoot, replacement pendingSourceWorkflowLaunch) ([]workflowRestoreState, error) {
-	states := make([]workflowRestoreState, 0, len(roots))
-	for _, root := range roots {
-		if root.root.ID == "" || sameWorkflowRoot(root, replacement.workflowID, replacement.storeRef) {
-			continue
-		}
-		// root.store may hold a graph or a v1 work molecule: a relabel until the T7 Molecule intent (typed-store T5a).
-		snapshots, err := sourceworkflow.SnapshotOpenWorkflowBeads(beads.GraphMolecule(beads.GraphStore{Store: root.store}), root.root.ID)
-		if err != nil {
-			return nil, err
-		}
-		states = append(states, workflowRestoreState{
-			rootID:    root.root.ID,
-			store:     root.store,
-			storeRef:  root.storeRef,
-			snapshots: snapshots,
-		})
-	}
-	return states, nil
-}
-
 func restoreBlockingWorkflowState(states []workflowRestoreState) error {
 	var restoreErr error
 	for _, state := range states {
@@ -1874,26 +1853,27 @@ func withSourceWorkflowLaunchLock(ctx context.Context, deps SlingDeps, sourceBea
 		if launch.workflowID == "" {
 			return fmt.Errorf("source workflow launch for %s returned empty workflow id", sourceBeadID)
 		}
-		restoreState, err := snapshotBlockingWorkflowState(blockingRoots, launch)
-		if err != nil {
-			if rollbackErr := rollbackSourceWorkflowReplacement(launch, deps.Store, sourceBeadID, previousWorkflowID, previousRouting, nil); rollbackErr != nil {
-				return errors.Join(err, rollbackErr)
+		// A non-forced launch over a blocking root was refused above, so the
+		// roots left here are forced out. Each is closed fenced: a worker that
+		// holds or claims one of its steps refuses the replacement (#8707).
+		// restoreState records only the members this launch closed, the
+		// rollback's to restore: restoring a member it never closed could undo
+		// a worker's claim.
+		var restoreState []workflowRestoreState
+		for _, root := range blockingRoots {
+			if root.root.ID == "" || sameWorkflowRoot(root, launch.workflowID, launch.storeRef) {
+				continue
 			}
-			return err
-		}
-		if force {
-			for _, root := range blockingRoots {
-				if root.root.ID == "" || sameWorkflowRoot(root, launch.workflowID, launch.storeRef) {
-					continue
+			// root.store may hold a graph or a v1 work molecule: a relabel until the T7 Molecule intent (typed-store T5a).
+			closed, err := closeWorkflowSubtreeFenced(beads.GraphMolecule(beads.GraphStore{Store: root.store}), sourceBeadID, root.root.ID)
+			if err != nil {
+				err = fmt.Errorf("close superseded workflow %s for %s: %w", root.root.ID, sourceBeadID, err)
+				if rollbackErr := rollbackSourceWorkflowReplacement(launch, deps.Store, sourceBeadID, previousWorkflowID, previousRouting, restoreState); rollbackErr != nil {
+					return errors.Join(err, rollbackErr)
 				}
-				// root.store may hold a graph or a v1 work molecule: a relabel until the T7 Molecule intent (typed-store T5a).
-				if _, err := sourceworkflow.CloseWorkflowSubtree(beads.GraphMolecule(beads.GraphStore{Store: root.store}), root.root.ID); err != nil {
-					if rollbackErr := rollbackSourceWorkflowReplacement(launch, deps.Store, sourceBeadID, previousWorkflowID, previousRouting, restoreState); rollbackErr != nil {
-						return errors.Join(fmt.Errorf("close superseded workflow %s for %s: %w", root.root.ID, sourceBeadID, err), rollbackErr)
-					}
-					return fmt.Errorf("close superseded workflow %s for %s: %w", root.root.ID, sourceBeadID, err)
-				}
+				return err
 			}
+			restoreState = append(restoreState, workflowRestoreState{rootID: root.root.ID, store: root.store, storeRef: root.storeRef, snapshots: closed})
 		}
 		result, err = launch.finalize()
 		if err != nil {

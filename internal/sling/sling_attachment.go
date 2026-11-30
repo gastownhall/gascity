@@ -488,8 +488,12 @@ func checkNoMoleculeChildren(q BeadQuerier, beadID string, scope attachmentScope
 		}
 		var held []string
 		var unreadable error
-		if parentUnassigned && located.Store != nil {
-			if held, unreadable = attachmentActiveWork(located); len(held) == 0 && unreadable == nil {
+		if located.Store != nil {
+			// The held and unreadable steps ride on every refusal, assigned
+			// parent or not: an implicit default formula reads them to decide
+			// whether it may plain-route instead (plainRouteSafe). Only an
+			// unassigned parent's attachment is burned.
+			if held, unreadable = attachmentActiveWork(located); parentUnassigned && len(held) == 0 && unreadable == nil {
 				if _, burnErr := CloseAttachedSubtree(located.Store, attached); burnErr == nil {
 					if clearErr := clearAttachmentMetadata(scope.work, parent, attached); clearErr != nil {
 						return clearErr
@@ -542,10 +546,12 @@ func subtreeProbeError(beadID, label, attachmentID string, unreadable error) *At
 	return &AttachmentProbeError{BeadID: beadID, Err: fmt.Errorf("reading the subtree of attached %s %s: %w", label, attachmentID, unreadable)}
 }
 
-// attachmentActiveWork reports why an unassigned source's stale attachment may
-// not be burned to make room for a new one: the beads of its subtree a worker
-// holds (in_progress, or hooked), or the error that kept the subtree from
-// being read. Fails closed: an unreadable subtree is never burned.
+// attachmentActiveWork reports the beads of a live attachment's subtree a
+// worker holds (in_progress, or hooked), or the error that kept the subtree
+// from being read. Either one keeps an unassigned source's stale attachment
+// from being burned to make room for a new one, and keeps an implicit default
+// formula from plain-routing past it (plainRouteSafe). Fails closed: an
+// unreadable subtree is never burned.
 func attachmentActiveWork(a AttachedBead) (held []string, unreadable error) {
 	if a.Store == nil {
 		return nil, errors.New("its store is unavailable")
@@ -576,11 +582,12 @@ type MoleculeAttachedError struct {
 	Label        string // AttachmentLabel(attached), e.g. "molecule" or "wisp"
 	AttachmentID string
 	// ActiveSteps are the attachment's beads a worker holds (in_progress or
-	// hooked), when that is why an unassigned source's attachment was not
-	// burned to make room.
+	// hooked), whether or not the source is assigned; on an unassigned
+	// source they are why the attachment was not burned to make room.
 	ActiveSteps []string
-	// Unreadable is why the attachment's subtree could not be read, when that
-	// is why it was not burned (the guard fails closed).
+	// Unreadable is why the attachment's subtree could not be read; on an
+	// unassigned source it is why the attachment was not burned (the guard
+	// fails closed).
 	Unreadable error
 }
 

@@ -313,7 +313,7 @@ func releaseStalledClaim(r *closeReleases, c stalledClaim) {
 		}
 		// The stranded repair's rules without its detached hold: the claim's
 		// route kept, its release fenced on its status and assignee.
-		out := releaseListed([]seatWorkHit{hit}, releaseStalled, releaseSeatOfInfo(c.row), r.cfg, ReleaseOpts{})
+		out := releaseListed([]seatWorkHit{hit}, releaseStalled, releaseSeatOfInfo(c.row), r.cfg, ReleaseOpts{Graph: r.legs.graphBinding})
 		logRelease(r.stderr, "execution-stalled", c.row.ID, out, nil)
 	}
 }

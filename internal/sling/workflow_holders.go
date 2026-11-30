@@ -16,13 +16,9 @@ import (
 // live: Work holds the work bead (its convoys, molecule_id / workflow_id
 // stamps and DB children) and Graph the graph binding a root may be poured
 // into. A zero Graph, or one that is Work's own store, searches Work alone.
-// SourceStoreRef, when set, is the work bead's store ref: it qualifies
-// gc.source_bead_id edges, so a root launched for a same-ID bead of another
-// store never holds this one.
 type WorkflowHolderScope struct {
-	Work           beads.WorkStore
-	Graph          beads.GraphStore
-	SourceStoreRef string
+	Work  beads.WorkStore
+	Graph beads.GraphStore
 }
 
 // LiveWorkflowHolders returns the live attached roots that hold work: the
@@ -30,8 +26,9 @@ type WorkflowHolderScope struct {
 // unassigned. It unions every durable attachment edge a launch leaves:
 //
 //   - molecule_id / workflow_id stamps and DB-child roots (CollectAttachments);
-//   - gc.source_bead_id edges of workflow roots, qualified by the work bead's
-//     store ref when the scope names one;
+//   - gc.source_bead_id edges of workflow roots, matched by the work bead's
+//     ID alone: a root launched for a same-ID bead of another store holds this
+//     one too, which keeps a claim rather than releasing one a root drives;
 //   - the synthetic input convoy a convoy-first launch mints for the bead
 //     alone, whose roots carry gc.input_convoy_id.
 //
@@ -101,20 +98,18 @@ func LiveWorkflowHolders(work beads.Bead, scope WorkflowHolderScope) ([]beads.Be
 		}
 	}
 
-	// Each root store, graph binding first, with the ref a legacy root
-	// carrying no gc.source_store_ref is read as belonging to.
+	// Each root store, graph binding first.
 	type rootStore struct {
 		molecule beads.MoleculeTarget
 		graph    bool
-		ref      string
 	}
-	rootStores := []rootStore{{molecule: beads.WorkMolecule(scope.Work), ref: scope.SourceStoreRef}}
+	rootStores := []rootStore{{molecule: beads.WorkMolecule(scope.Work)}}
 	if split {
 		rootStores = append([]rootStore{{molecule: beads.GraphMolecule(scope.Graph), graph: true}}, rootStores...)
 	}
 
 	for _, rs := range rootStores {
-		roots, err := sourceworkflow.ListLiveRoots(rs.molecule, workID, scope.SourceStoreRef, rs.ref)
+		roots, err := sourceworkflow.ListLiveRoots(rs.molecule, workID, "", "")
 		if err != nil {
 			errs = append(errs, fmt.Errorf("listing source workflows of %s: %w", workID, err))
 			continue

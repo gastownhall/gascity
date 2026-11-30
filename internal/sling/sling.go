@@ -1554,7 +1554,7 @@ func materializeCompiledSlingFormula(ctx context.Context, recipe *formula.Recipe
 	var replacedSnapshots []sourceworkflow.WorkflowBeadSnapshot
 	if replacedRootID != "" {
 		var err error
-		replacedSnapshots, err = closeReplacedGraphV2Root(graphStore, replacedRootID)
+		replacedSnapshots, err = closeReplacedGraphV2Root(graphStore, strings.TrimSpace(recipe.Steps[0].Metadata[beadmeta.InputConvoyIDMetadataKey]), replacedRootID)
 		if err != nil {
 			return nil, err
 		}
@@ -1597,7 +1597,12 @@ func emitCurrentExecutionFacts(deps SlingDeps, graphStore beads.GraphStore, root
 	}
 }
 
-func closeReplacedGraphV2Root(store beads.GraphStore, rootID string) ([]sourceworkflow.WorkflowBeadSnapshot, error) {
+// closeReplacedGraphV2Root retires rootID, the live root a forced launch on
+// inputID replaces, through the fenced close (closeWorkflowSubtreeFenced): a
+// worker that holds or claims one of its steps refuses the replacement, and
+// so does a store that cannot fence the close. It returns the snapshots of the
+// members it closed, which a failed replacement restores.
+func closeReplacedGraphV2Root(store beads.GraphStore, inputID, rootID string) ([]sourceworkflow.WorkflowBeadSnapshot, error) {
 	storeMolecule := beads.GraphMolecule(store)
 	root, err := store.Get(rootID)
 	if err != nil {
@@ -1606,16 +1611,9 @@ func closeReplacedGraphV2Root(store beads.GraphStore, rootID string) ([]sourcewo
 	if root.Status == "closed" {
 		return nil, nil
 	}
-	snapshots, err := sourceworkflow.SnapshotOpenWorkflowBeads(storeMolecule, rootID)
+	snapshots, err := closeWorkflowSubtreeFenced(storeMolecule, inputID, rootID)
 	if err != nil {
-		return nil, fmt.Errorf("snapshot replaced formulas v2 root %s: %w", rootID, err)
-	}
-	if _, err := sourceworkflow.CloseWorkflowSubtree(storeMolecule, rootID); err != nil {
-		restoreErr := sourceworkflow.RestoreWorkflowBeads(storeMolecule, snapshots)
-		return nil, errors.Join(
-			fmt.Errorf("closing replaced formulas v2 subtree %s: %w", rootID, err),
-			restoreErr,
-		)
+		return nil, fmt.Errorf("closing replaced formulas v2 subtree %s: %w", rootID, err)
 	}
 	if err := store.SetMetadata(rootID, beadmeta.FailureReasonMetadataKey, "graphv2_force_replaced"); err != nil {
 		if restoreErr := sourceworkflow.RestoreWorkflowBeads(storeMolecule, snapshots); restoreErr != nil {

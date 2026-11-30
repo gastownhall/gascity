@@ -60,10 +60,6 @@ func (l *bdGuardLedger) run(_, name string, args ...string) ([]byte, error) {
 	case args[0] == "query":
 		// The ephemeral-tier leg of a both-tier list: the row is durable.
 		return []byte(`[]`), nil
-	case args[0] == "dep":
-		// The dependents leg the release verb's attachment probe reads: the
-		// single row tracks nothing and is tracked by nothing.
-		return []byte(`[]`), nil
 	case args[0] == "update":
 		return l.update(args[1:])
 	}
@@ -464,19 +460,6 @@ func (s *nativeGuardStorage) EdgeReader() (issueops.EdgeReader, error) {
 
 func (s *nativeGuardStorage) BatchApplier() (issueops.BatchApplier, error) {
 	return nativeGuardApplier{s: s}, nil
-}
-
-// IssueRelations answers the relations role the release verb's attachment
-// probe reads (DepList's dependents leg): the one-row store reports the row
-// related to nothing.
-func (s *nativeGuardStorage) IssueRelations() (issueops.Relations, error) {
-	return nativeGuardRelations{}, nil
-}
-
-type nativeGuardRelations struct{ issueops.Relations }
-
-func (nativeGuardRelations) Related(_ context.Context, _ issueops.RelatedRequest) ([]*issueops.RelatedIssue, error) {
-	return []*issueops.RelatedIssue{}, nil
 }
 
 // wake is the store's own wake of the row, as bd's sweep or `bd undefer`

@@ -9,6 +9,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // workflowHeldPoolCfg is a city whose "worker" agent runs generic ephemeral
@@ -81,11 +82,29 @@ func requireReleasedClaim(t *testing.T, store beads.Store, id string) {
 	}
 }
 
+// graphOf resolves graph as a release's graph binding.
+func graphOf(graph beads.Store) func() beads.GraphStore {
+	return func() beads.GraphStore { return beads.GraphStore{Store: graph} }
+}
+
+// takeover is the takeover marker every graph launch stamps on the bead it
+// runs on (restampWorkBeadRouting): the launch stamp a probed claim carries
+// when no molecule_id or workflow_id points at its root.
+var takeover = map[string]string{beadmeta.ExecutionRoutedToMetadataKey: "worker"}
+
 // workflowHeldDepListFailStore fails every dependency read: a tracking-convoy probe
 // cannot complete.
 type workflowHeldDepListFailStore struct{ beads.Store }
 
 func (s workflowHeldDepListFailStore) DepList(string, string) ([]beads.Dep, error) {
+	return nil, errors.New("dep list unavailable")
+}
+
+// workflowHeldDepListFailMemStore is workflowHeldDepListFailStore keeping the
+// MemStore's conditional release, which a pool release needs to land.
+type workflowHeldDepListFailMemStore struct{ *beads.MemStore }
+
+func (s workflowHeldDepListFailMemStore) DepList(string, string) ([]beads.Dep, error) {
 	return nil, errors.New("dep list unavailable")
 }
 
@@ -104,9 +123,26 @@ func TestReleaseClaimsKeepsWorkflowHeld(t *testing.T) {
 			},
 		},
 		{
+			name: "molecule_id stamp, a held v1 step",
+			attach: func(t *testing.T, _, graph beads.Store, claim func(map[string]string) beads.Bead) (beads.Bead, string) {
+				mol, err := graph.Create(beads.Bead{Title: "mol-work", Type: "molecule"})
+				if err != nil {
+					t.Fatalf("Create molecule: %v", err)
+				}
+				step, err := graph.Create(beads.Bead{Title: "implement", ParentID: mol.ID, Assignee: "worker-live", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: mol.ID}})
+				if err != nil {
+					t.Fatalf("Create step: %v", err)
+				}
+				if err := graph.Update(step.ID, beads.UpdateOpts{Status: stringPtr("in_progress")}); err != nil {
+					t.Fatalf("Set step in_progress: %v", err)
+				}
+				return claim(map[string]string{beadmeta.MoleculeIDMetadataKey: mol.ID}), mol.ID
+			},
+		},
+		{
 			name: "source bead edge",
 			attach: func(t *testing.T, _, graph beads.Store, claim func(map[string]string) beads.Bead) (beads.Bead, string) {
-				w := claim(nil)
+				w := claim(takeover)
 				root := workflowHeldRoot(t, graph, map[string]string{beadmeta.SourceBeadIDMetadataKey: w.ID})
 				return w, root.ID
 			},
@@ -114,7 +150,7 @@ func TestReleaseClaimsKeepsWorkflowHeld(t *testing.T) {
 		{
 			name: "convoy-first synthetic input convoy",
 			attach: func(t *testing.T, work, graph beads.Store, claim func(map[string]string) beads.Bead) (beads.Bead, string) {
-				w := claim(nil)
+				w := claim(takeover)
 				convoy, err := work.Create(beads.Bead{Title: "input", Type: "convoy", Metadata: map[string]string{beadmeta.SyntheticMetadataKey: "true"}})
 				if err != nil {
 					t.Fatalf("Create convoy: %v", err)
@@ -140,7 +176,7 @@ func TestReleaseClaimsKeepsWorkflowHeld(t *testing.T) {
 					graph = beads.NewMemStoreFrom(1000, nil, nil) // ids apart from the work store's
 				}
 				claim, rootID := tc.attach(t, work, graph, func(m map[string]string) beads.Bead { return workflowHeldClaim(t, work, m) })
-				out := releaseListed([]seatWorkHit{{store: work, bead: claim}}, releaseOrphan, releaseSeat{}, workflowHeldPoolCfg(), ReleaseOpts{Graph: beads.GraphStore{Store: graph}})
+				out := releaseListed([]seatWorkHit{{store: work, bead: claim}}, releaseOrphan, releaseSeat{}, workflowHeldPoolCfg(), ReleaseOpts{Graph: graphOf(graph)})
 				if len(out.Released) != 0 || len(out.Kept) != 1 {
 					t.Fatalf("outcome released=%d kept=%d failed=%d (why %v), want the claim kept", len(out.Released), len(out.Kept), len(out.Failed), out.Why)
 				}
@@ -183,14 +219,14 @@ func TestReleaseClaimsWorkflowHeldEligibility(t *testing.T) {
 		store := beads.NewMemStore()
 		root := workflowHeldRoot(t, store, nil)
 		claim := workflowHeldClaim(t, store, map[string]string{"workflow_id": root.ID})
-		roots, err := workflowHeldRoots(claim, beads.WorkStore{Store: store}, &config.City{Agents: []config.Agent{{Name: "worker", MaxActiveSessions: intPtr(0)}}}, beads.GraphStore{})
+		roots, err := workflowHeldRoots(claim, beads.WorkStore{Store: store}, &config.City{Agents: []config.Agent{{Name: "worker", MaxActiveSessions: intPtr(0)}}}, onceGraph(nil))
 		if err != nil || len(roots) != 0 {
 			t.Fatalf("workflowHeldRoots = %v, %v; want none for a non-pool route", roots, err)
 		}
 	})
 	t.Run("unreadable probe fails the release", func(t *testing.T) {
 		mem := beads.NewMemStore()
-		claim := workflowHeldClaim(t, mem, nil)
+		claim := workflowHeldClaim(t, mem, takeover)
 		store := workflowHeldDepListFailStore{Store: mem}
 		out := releaseListed([]seatWorkHit{{store: store, bead: claim}}, releaseOrphan, releaseSeat{}, workflowHeldPoolCfg(), ReleaseOpts{})
 		if len(out.Released) != 0 || len(out.Failed) != 1 {
@@ -201,6 +237,88 @@ func TestReleaseClaimsWorkflowHeldEligibility(t *testing.T) {
 		}
 		requireClaimUnchanged(t, mem, claim)
 	})
+	t.Run("a claim no launch stamped is released unprobed", func(t *testing.T) {
+		mem := beads.NewMemStore()
+		claim := workflowHeldClaim(t, mem, nil)
+		root := workflowHeldRoot(t, mem, map[string]string{beadmeta.SourceBeadIDMetadataKey: claim.ID})
+		// The probe's dependency read fails: a release that probed this claim
+		// would fail it rather than release it.
+		store := workflowHeldDepListFailMemStore{MemStore: mem}
+		resolved := false
+		graph := func() beads.GraphStore { resolved = true; return beads.GraphStore{} }
+		out := releaseListed([]seatWorkHit{{store: store, bead: claim}}, releaseOrphan, releaseSeat{}, workflowHeldPoolCfg(), ReleaseOpts{Graph: graph})
+		if len(out.Released) != 1 {
+			t.Fatalf("released=%d failed=%d why=%v, want the unstamped claim released beside live root %s", len(out.Released), len(out.Failed), out.Why, root.ID)
+		}
+		if resolved {
+			t.Fatal("the release resolved the graph binding for a claim it never probes")
+		}
+		requireReleasedClaim(t, mem, claim.ID)
+	})
+}
+
+// workflowHeldSplitCity registers cityPath as a split city: graph (with every
+// infrastructure class) on its own binding, work in a separate city work
+// store. It returns the city's pool config, the leg set a production release
+// reads, and a claim in the work store stamped with a v1 molecule a live
+// worker drives in the binding.
+func workflowHeldSplitCity(t *testing.T) (*config.City, WorkLegs, beads.Store, beads.Bead) {
+	t.Helper()
+	cityPath := t.TempDir()
+	binding, work := beads.NewMemStoreFrom(1000, nil, nil), beads.NewMemStore()
+	registerWorkShapeWith(t, cityPath, "split", binding, work)
+	mol, err := binding.Create(beads.Bead{Title: "mol-work", Type: "molecule"})
+	if err != nil {
+		t.Fatalf("Create molecule: %v", err)
+	}
+	step, err := binding.Create(beads.Bead{Title: "implement", ParentID: mol.ID, Assignee: "worker-live", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: mol.ID}})
+	if err != nil {
+		t.Fatalf("Create step: %v", err)
+	}
+	if err := binding.Update(step.ID, beads.UpdateOpts{Status: stringPtr("in_progress")}); err != nil {
+		t.Fatalf("Set step in_progress: %v", err)
+	}
+	cfg := workflowHeldPoolCfg()
+	cfg.Workspace = config.Workspace{Name: "split-town"}
+	claim := workflowHeldClaim(t, work, map[string]string{beadmeta.MoleculeIDMetadataKey: mol.ID})
+	return cfg, testWorkLegs(cityPath, cfg, work, nil), work, claim
+}
+
+// On a city that relocates the graph class, the confirmed-orphan release
+// reads its legs' graph binding: the molecule a live worker drives there holds
+// the claim, which a release that searched the work store alone would recycle.
+func TestConfirmedOrphanReleaseKeepsAClaimHeldInTheGraphBinding(t *testing.T) {
+	info := session.Info{ID: "gc-dead", SessionNameMetadata: "worker-dead", Template: "worker", PoolManaged: true}
+
+	cfg, legs, work, claim := workflowHeldSplitCity(t)
+	if released := releaseConfirmedOrphanSessionWork(cfg, legs.workStore(), legs.rigs, []beads.Bead{claim}, nil, info, legs.graphBinding); len(released) != 0 {
+		t.Fatalf("released %v under the binding's live molecule, want the claim kept", released)
+	}
+	requireClaimUnchanged(t, work, claim)
+
+	// The control: without the binding the molecule_id dangles in the work
+	// store, which holds nothing, and the claim is recycled.
+	cfg, legs, work, claim = workflowHeldSplitCity(t)
+	if released := releaseConfirmedOrphanSessionWork(cfg, legs.workStore(), legs.rigs, []beads.Bead{claim}, nil, info, nil); len(released) != 1 {
+		t.Fatalf("released %v with no graph binding, want the claim recycled (the binding is what keeps it)", released)
+	}
+	requireReleasedClaim(t, work, claim.ID)
+}
+
+// Every SeatWork release path resolves the graph binding from its legs when
+// its caller names none (ReleaseClaims): the killed-seat release keeps a claim
+// a live molecule in the binding holds.
+func TestReleaseClaimsResolvesTheGraphBindingFromItsLegs(t *testing.T) {
+	_, legs, work, claim := workflowHeldSplitCity(t)
+	scope := ReleaseScope{ids: []string{"worker-dead"}}
+	out, err := ReleaseClaims(seatWorkFor(legs, scope), scope, releaseSeat{}, releaseCloseCascade, ReleaseOpts{})
+	if err != nil {
+		t.Fatalf("ReleaseClaims: %v", err)
+	}
+	if len(out.Released) != 0 || len(out.Kept) != 1 || !strings.HasPrefix(out.Why[claim.ID], keptWorkflowHeld) {
+		t.Fatalf("outcome released=%d kept=%d failed=%d why=%v, want the claim kept workflow-held", len(out.Released), len(out.Kept), len(out.Failed), out.Why)
+	}
+	requireClaimUnchanged(t, work, claim)
 }
 
 // Issue #8707 ask 1: the dead-assignee sweep must not recycle a work bead out

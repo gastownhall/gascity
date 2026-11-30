@@ -1114,7 +1114,7 @@ func (p *ladderPass) release(row beads.Bead, key workladder.ClaimKey, gen int64)
 		// snapshot: the guard for a claim the hook stamped after it was read.
 		outcome = ladderReleaseStarted
 	default:
-		out := releaseListed(hits, releaseLadder, releaseSeatOfInfo(info), p.cfg, ReleaseOpts{})
+		out := releaseListed(hits, releaseLadder, releaseSeatOfInfo(info), p.cfg, ReleaseOpts{Graph: p.env.WorkLegs.graphBinding})
 		logRelease(p.l.stderr, "work-ladder", row.ID, out, nil)
 		switch {
 		case len(out.Released) == 1:

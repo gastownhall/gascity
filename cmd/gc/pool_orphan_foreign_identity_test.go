@@ -1201,6 +1201,7 @@ func TestReleaseConfirmedOrphanSessionWork_ReleasesTrimmedSeatUnderItsStableAlia
 			PoolSlot:            "2",
 			PoolManaged:         true,
 		},
+		nil,
 	)
 	if len(released) != 1 || released[0].ID != seat.ID {
 		t.Fatalf("released = %v, want exactly [%s] (the orphaned seat's own alias claim)", released, seat.ID)

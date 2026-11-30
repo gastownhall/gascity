@@ -146,7 +146,8 @@ func (s *Server) humaHandleSling(ctx context.Context, input *SlingInput) (*Sling
 		if status == http.StatusConflict {
 			// The bead's state refuses the launch: a live molecule another
 			// formula poured, or a sling guard (a dispatch hold, an owner
-			// outside the target, a held workflow a --force would replace).
+			// outside the target, a held or unfenceable workflow a --force
+			// would replace).
 			return nil, apierr.ConflictWrongState.Msg(message)
 		}
 		if code == "missing_bead" {

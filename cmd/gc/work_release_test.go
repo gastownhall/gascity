@@ -264,7 +264,7 @@ func TestReleasePathsKeepEveryStrand(t *testing.T) {
 		for _, sc := range strandCases {
 			assigned = append(assigned, c.claim[sc.name])
 		}
-		releaseConfirmedOrphanSessionWork(c.cfg, c.store, nil, assigned, nil, c.info())
+		releaseConfirmedOrphanSessionWork(c.cfg, c.store, nil, assigned, nil, c.info(), nil)
 		c.assertStrandTable(t, "open")
 	})
 	t.Run("dead assignee", func(t *testing.T) {

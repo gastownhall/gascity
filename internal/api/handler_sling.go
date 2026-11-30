@@ -714,15 +714,19 @@ func (r apiBeadRouter) Route(_ context.Context, req sling.RouteRequest) error {
 
 // slingGuardConflict returns the 409 code of a sling guard refusal: the
 // bead's state (a dispatch hold, an owner outside the target, a worker holding
-// the workflow a --force would replace) refuses the launch, and the request
-// itself is well formed.
+// the workflow a --force would replace, or a live workflow whose store cannot
+// fence that replacement) refuses the launch, and the request itself is well
+// formed.
 func slingGuardConflict(err error) (string, bool) {
 	var heldErr *sling.WorkflowReplacementHeldError
+	var unfencedErr *sling.WorkflowReplacementUnfencedError
 	var ownerErr *sling.ForeignOwnerError
 	var holdErr *sling.DispatchHoldError
 	switch {
 	case errors.As(err, &heldErr):
 		return "workflow_held", true
+	case errors.As(err, &unfencedErr):
+		return "workflow_unfenced", true
 	case errors.As(err, &ownerErr):
 		return "foreign_owner", true
 	case errors.As(err, &holdErr):

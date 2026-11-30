@@ -273,11 +273,29 @@ type ReleaseOpts struct {
 	// released, and the outcome is Refused with those claims Kept. A seat's
 	// own drain-ack uses it: it must finish such work before it acks.
 	RefuseStarted bool
-	// Graph is the graph binding a root attached to a claim may be poured
-	// into; the workflow-held keep reads it, then the claim's own store. Zero
-	// reads the claim's own store alone, which is the graph store of a city
-	// that relocates nothing.
-	Graph beads.GraphStore
+	// Graph resolves the graph binding a root attached to a claim may be
+	// poured into; the workflow-held keep reads it, then the claim's own
+	// store. It runs once per release, and only when the keep probes a claim:
+	// resolving opens the city's class plane, which most releases never need.
+	// ReleaseClaims fills it from its legs (WorkLegs.graphBinding) when the
+	// caller leaves it nil; a nil or zero binding reads the claim's own store
+	// alone.
+	Graph func() beads.GraphStore
+}
+
+// onceGraph is resolve, run at most once; nil resolves the zero binding.
+func onceGraph(resolve func() beads.GraphStore) func() beads.GraphStore {
+	if resolve == nil {
+		return func() beads.GraphStore { return beads.GraphStore{} }
+	}
+	var (
+		once  sync.Once
+		graph beads.GraphStore
+	)
+	return func() beads.GraphStore {
+		once.Do(func() { graph = resolve() })
+		return graph
+	}
 }
 
 // ReleaseOutcome is what a release did with each claim.
@@ -346,6 +364,9 @@ func ReleaseClaims(sw *SeatWork, scope ReleaseScope, seat releaseSeat, why relea
 	if err != nil && p.startedKeeps {
 		return ReleaseOutcome{}, err
 	}
+	if opts.Graph == nil {
+		opts.Graph = sw.Legs().graphBinding
+	}
 	return releaseListed(claims, why, seat, sw.Legs().cfg, opts), err
 }
 
@@ -371,6 +392,7 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 	if p.seatRoute {
 		fallback = seat.fallback
 	}
+	graph := onceGraph(opts.Graph)
 	for _, c := range mine {
 		if p.startedNamedKeeps && seat.keepsStarted(c.bead) {
 			keep(c, keptStarted)
@@ -391,7 +413,7 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 			continue
 		}
 		wa := beads.WorkStore{Store: c.store}
-		if roots, err := workflowHeldRoots(c.bead, wa, cfg, opts.Graph); err != nil {
+		if roots, err := workflowHeldRoots(c.bead, wa, cfg, graph); err != nil {
 			out.Failed = append(out.Failed, c)
 			out.Why[c.bead.ID] = err.Error()
 			continue
@@ -425,21 +447,38 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 // (the dead-assignee sweep's, every tick) gives the claim back as before. A
 // workflow root or a workflow step (gc.root_bead_id) is never held, so a dead
 // holder's step and a routeless or named-session claim are released as they
-// were. A probe that cannot read the roots returns an error and the claim is
-// not released.
-func workflowHeldRoots(b beads.Bead, work beads.WorkStore, cfg *config.City, graph beads.GraphStore) ([]string, error) {
-	if work == (beads.WorkStore{}) || sling.IsAttachedRoot(b) || strings.TrimSpace(b.Metadata[beadmeta.RootBeadIDMetadataKey]) != "" {
+// were. Nor is a claim no launch stamped (carriesLaunchStamp): it is released
+// unprobed, so a release pays the probe's reads only for claims a launch
+// marked. graph resolves the binding the probe also reads. A probe that
+// cannot read the roots returns an error and the claim is not released.
+func workflowHeldRoots(b beads.Bead, work beads.WorkStore, cfg *config.City, graph func() beads.GraphStore) ([]string, error) {
+	if work == (beads.WorkStore{}) || sling.IsAttachedRoot(b) || strings.TrimSpace(b.Metadata[beadmeta.RootBeadIDMetadataKey]) != "" || !carriesLaunchStamp(b) {
 		return nil, nil
 	}
 	route := strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
 	if route == "" || !findAgentByTemplate(cfg, route).SupportsGenericEphemeralSessions() {
 		return nil, nil
 	}
-	holders, err := sling.LiveWorkflowHolders(b, sling.WorkflowHolderScope{Work: work, Graph: graph})
+	holders, err := sling.LiveWorkflowHolders(b, sling.WorkflowHolderScope{Work: work, Graph: graph()})
 	if err != nil {
 		return nil, fmt.Errorf("%s: probing attached workflows: %w", keptWorkflowHeld, err)
 	}
 	return sling.BeadIDs(holders), nil
+}
+
+// carriesLaunchStamp reports whether a launch marked b as the bead it runs
+// on: a v1 attach stamps molecule_id, a graph launch from b as its source
+// stamps workflow_id, and every graph launch stamps the takeover marker
+// gc.execution_routed_to (restampWorkBeadRouting). A plain re-sling clears the
+// takeover marker (clearGraphTakeoverRoute), so a convoy-first input re-slung
+// that way carries no stamp and is released unprobed, as before #8707.
+func carriesLaunchStamp(b beads.Bead) bool {
+	for _, key := range []string{beadmeta.MoleculeIDMetadataKey, "workflow_id", beadmeta.ExecutionRoutedToMetadataKey} {
+		if strings.TrimSpace(b.Metadata[key]) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // workflowHeldWhy is the keep reason of a claim roots hold.

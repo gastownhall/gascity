@@ -743,6 +743,15 @@ func closeRootWithMarker(store beads.MoleculeTarget, rootID string, rootMeta map
 	return 1, nil
 }
 
+// OrderedOpenWorkflowSubtree returns the IDs CloseWorkflowSubtree closes, in
+// the order it closes them: the open members of the workflow rooted at rootID,
+// deepest first and blockers before what they block, the root last. A caller
+// that closes them one at a time (a fenced close) keeps a strict store's
+// ordering this way.
+func OrderedOpenWorkflowSubtree(store beads.MoleculeTarget, rootID string) ([]string, error) {
+	return orderedOpenWorkflowSubtree(store, rootID, nil)
+}
+
 // orderedOpenWorkflowSubtree returns the open beads of the workflow rooted at
 // rootID (root included) ordered deepest-descendant-first and then blocker-first
 // via closeorder.Order, so a strict store accepts the close batch and the root

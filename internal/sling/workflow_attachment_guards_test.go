@@ -3,6 +3,8 @@ package sling
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -104,8 +106,8 @@ func TestWorkflowAttachmentBatchDedupe(t *testing.T) {
 		if err := convoycore.TrackItemIn(convoycore.MemberClasses{Convoy: beadstest.Work(deps.Store)}, synthetic.ID, child.ID); err != nil {
 			t.Fatal(err)
 		}
-		existing := trackedGraphV2Root(t, deps.Store, synthetic.ID, "graph-work", "open")
 		opts := SlingOpts{Target: a, BeadOrFormula: child.ID, OnFormula: "graph-work"}
+		existing := trackedGraphV2Root(t, deps.Store, synthetic.ID, opts.OnFormula, "open")
 		retry, err := attachBatchFormula(context.Background(), opts, deps, child, a, "graph-work", "formula", "batch-on", true)
 		requireRetryKeepsOneRoot(t, deps.Store, existing.ID, retry, err)
 	})
@@ -166,25 +168,218 @@ func requireStatus(t *testing.T, store beads.Store, id, want string) {
 	}
 }
 
+// requireRetired asserts each id was closed as a superseded workflow member:
+// skipped, with the subtree close reason.
+func requireRetired(t *testing.T, store beads.Store, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		got, err := store.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != "closed" || got.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped || got.Metadata["close_reason"] != sourceworkflow.WorkflowSubtreeClosedReason {
+			t.Fatalf("%s = %s outcome %q reason %q, want closed skipped with the subtree close reason", id, got.Status, got.Metadata[beadmeta.OutcomeMetadataKey], got.Metadata["close_reason"])
+		}
+	}
+}
+
+// workflowMembers returns the members of rootID's workflow, the root aside, as
+// store holds them now.
+func workflowMembers(t *testing.T, store beads.Store, rootID string) []beads.Bead {
+	t.Helper()
+	members, err := store.ListByMetadata(map[string]string{"gc.root_bead_id": rootID}, 0, beads.WithBothTiers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []beads.Bead
+	for _, m := range members {
+		if m.ID != rootID {
+			out = append(out, m)
+		}
+	}
+	if len(out) == 0 {
+		t.Fatalf("root %s has no members", rootID)
+	}
+	return out
+}
+
+// requireMembersAsBefore asserts each member in before, but skip, still has
+// the status, assignee and outcome it had then: a refused replacement leaves
+// no fence and no close behind.
+func requireMembersAsBefore(t *testing.T, store beads.Store, before []beads.Bead, skip string) {
+	t.Helper()
+	for _, b := range before {
+		if b.ID == skip {
+			continue
+		}
+		got, err := store.Get(b.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != b.Status || got.Assignee != b.Assignee || got.Metadata[beadmeta.OutcomeMetadataKey] != b.Metadata[beadmeta.OutcomeMetadataKey] {
+			t.Fatalf("%s = %s/%q outcome %q, want %s/%q outcome %q as before the replacement", b.ID, got.Status, got.Assignee, got.Metadata[beadmeta.OutcomeMetadataKey], b.Status, b.Assignee, b.Metadata[beadmeta.OutcomeMetadataKey])
+		}
+	}
+}
+
+// raceStore is a MemStore on which a worker races a forced replacement's
+// fenced writes: race runs ahead of each conditional update (a member's fence
+// and its release) as "update" and once one landed as "updated", ahead of each
+// conditional close as "close", and once one landed as "closed". With atomic
+// set it closes through the atomic CloseWithMetadataIfMatch, which
+// closeAtRevision prefers, as the NativeDolt, SQLite and FileStore stores do;
+// otherwise the replacement closes with CloseIfMatch and stamps the outcome
+// after.
+type raceStore struct {
+	*beads.MemStore
+	atomic bool
+	race   func(op, id string) error
+}
+
+func (s *raceStore) runRace(op, id string) error {
+	if s.race == nil {
+		return nil
+	}
+	return s.race(op, id)
+}
+
+func (s *raceStore) UpdateIfMatch(id string, expectedRevision int64, opts beads.UpdateOpts) error {
+	if err := s.runRace("update", id); err != nil {
+		return err
+	}
+	if err := s.MemStore.UpdateIfMatch(id, expectedRevision, opts); err != nil {
+		return err
+	}
+	return s.runRace("updated", id)
+}
+
+func (s *raceStore) CloseIfMatch(id string, expectedRevision int64) error {
+	if err := s.runRace("close", id); err != nil {
+		return err
+	}
+	if err := s.MemStore.CloseIfMatch(id, expectedRevision); err != nil {
+		return err
+	}
+	return s.runRace("closed", id)
+}
+
+// AtomicConditionalCloserHandle offers the atomic close when atomic is set.
+func (s *raceStore) AtomicConditionalCloserHandle() (beads.AtomicConditionalCloser, bool) {
+	if !s.atomic {
+		return nil, false
+	}
+	return raceAtomicCloser{s}, true
+}
+
+// raceAtomicCloser is a raceStore's atomic close.
+type raceAtomicCloser struct{ s *raceStore }
+
+func (c raceAtomicCloser) CloseWithMetadataIfMatch(id string, expectedRevision int64, metadata map[string]string) (beads.Bead, error) {
+	if err := c.s.runRace("close", id); err != nil {
+		return beads.Bead{}, err
+	}
+	closed, err := beads.AtomicCloserOver(c.s.MemStore).CloseWithMetadataIfMatch(id, expectedRevision, metadata)
+	if err != nil {
+		return closed, err
+	}
+	return closed, c.s.runRace("closed", id)
+}
+
+// claim claims id for worker the way a worker's claim does, a compare-and-set
+// on the assignee: it takes an open bead only while the bead is unassigned or
+// already the worker's. It reports whether the claim landed.
+func (s *raceStore) claim(id, worker string) (bool, error) {
+	b, err := s.Get(id)
+	if err != nil {
+		return false, err
+	}
+	if b.Status != "open" || (b.Assignee != "" && b.Assignee != worker) {
+		return false, nil
+	}
+	inProgress := "in_progress"
+	return true, s.Update(id, beads.UpdateOpts{Status: &inProgress, Assignee: &worker})
+}
+
+// readyMembers returns the ready members of rootID's workflow, the root aside.
+func (s *raceStore) readyMembers(rootID string) ([]string, error) {
+	rows, err := s.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
+	if err != nil {
+		return nil, err
+	}
+	var ready []string
+	for _, b := range rows {
+		if b.ID != rootID && b.Metadata["gc.root_bead_id"] == rootID {
+			ready = append(ready, b.ID)
+		}
+	}
+	return ready, nil
+}
+
+// policyShapedStore mirrors, as far as capability discovery goes, cmd/gc's
+// beadPolicyStore, which every production store sits behind: it embeds the
+// beads.Store interface, so no optional capability of the store it wraps is
+// promoted, and declares that store as its conditional-writes resolution
+// target.
+type policyShapedStore struct{ beads.Store }
+
+func (s *policyShapedStore) ConditionalWritesResolveTarget() beads.Store { return s.Store }
+
+// closeBranches names closeAtRevision's two branches, a raceStore's atomic
+// setting.
+var closeBranches = []struct {
+	name   string
+	atomic bool
+}{
+	{name: "close then stamp"},
+	{name: "atomic close", atomic: true},
+}
+
 // TestWorkflowForceReplacement pins #8707's forced replacement: --force on a
 // bead whose same-formula convoy-first root holds no step leaves exactly one
 // live root, the replacement, and retires the superseded subtree and the
-// synthetic input convoy its launch minted.
+// synthetic input convoy its launch minted. It holds on each of the fenced
+// close's branches, bare and behind the policy store every production store
+// sits behind, whose embedded store hides the conditional writer the close
+// needs from a plain capability lookup.
 func TestWorkflowForceReplacement(t *testing.T) {
-	deps := graphV2ConvoyFirstSlingTestConfig(t)
-	source, old, oldConvoy := launchConvoyFirst(t, deps)
-	step := firstStep(t, deps.Store, old.ID)
+	for _, branch := range closeBranches {
+		for _, policy := range []bool{false, true} {
+			name := branch.name
+			if policy {
+				name += " behind the policy store"
+			}
+			t.Run(name, func(t *testing.T) {
+				raw := &raceStore{MemStore: beads.NewMemStore(), atomic: branch.atomic}
+				var store beads.Store = raw
+				if policy {
+					store = &policyShapedStore{Store: raw}
+				}
+				deps := withStore(graphV2ConvoyFirstSlingTestConfig(t), store)
+				source, old, oldConvoy := launchConvoyFirst(t, deps)
+				members := workflowMembers(t, raw, old.ID)
 
-	replaced, err := forceRelaunch(deps, source)
-	if err != nil || replaced.WorkflowID == "" || replaced.WorkflowID == old.ID {
-		t.Fatalf("forced DoSling = %+v, %v; want a new root", replaced, err)
+				replaced, err := forceRelaunch(deps, source)
+				if err != nil || replaced.WorkflowID == "" || replaced.WorkflowID == old.ID {
+					t.Fatalf("forced DoSling = %+v, %v; want a new root", replaced, err)
+				}
+				if live := liveGraphV2Roots(t, raw); len(live) != 1 || live[0].ID != replaced.WorkflowID {
+					t.Fatalf("live graph roots = %+v, want only the replacement %s", live, replaced.WorkflowID)
+				}
+				requireRetired(t, raw, old.ID)
+				for _, m := range members {
+					requireRetired(t, raw, m.ID)
+					got, err := raw.Get(m.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if fence := workflowReplacementFence(old.ID); got.Assignee != fence {
+						t.Fatalf("retired %s assignee = %q, want the replacement fence %q", m.ID, got.Assignee, fence)
+					}
+				}
+				requireStatus(t, raw, oldConvoy, "closed")
+			})
+		}
 	}
-	if live := liveGraphV2Roots(t, deps.Store); len(live) != 1 || live[0].ID != replaced.WorkflowID {
-		t.Fatalf("live graph roots = %+v, want only the replacement %s", live, replaced.WorkflowID)
-	}
-	requireStatus(t, deps.Store, old.ID, "closed")
-	requireStatus(t, deps.Store, step.ID, "closed")
-	requireStatus(t, deps.Store, oldConvoy, "closed")
 }
 
 // interleavingClaimStore claims step the first time the subtree of rootID is
@@ -226,10 +421,31 @@ func (s subtreeReadFailStore) ListByMetadata(filters map[string]string, limit in
 	return s.Store.ListByMetadata(filters, limit, opts...)
 }
 
+// closeRaceWrite returns a race that, at the first conditional close of step,
+// writes step in_progress for worker with a plain update, the way only a
+// write that bypasses the claim's compare-and-set can take a fenced step: it
+// lands after the replacement's last read of the step, between that read and
+// its close.
+func closeRaceWrite(store *raceStore, step, worker string, raced *bool) func(op, id string) error {
+	return func(op, id string) error {
+		if op != "close" || id != step || *raced {
+			return nil
+		}
+		*raced = true
+		inProgress := "in_progress"
+		return store.Update(step, beads.UpdateOpts{Status: &inProgress, Assignee: &worker})
+	}
+}
+
 // TestWorkflowForceClaimInterleaving pins #8707's exclusion: --force never
 // closes a held step nor leaves a second live root, whether the step was held
-// before the relaunch or claimed while the replacement was minted, and an
-// unreadable superseded subtree refuses the replacement with an error.
+// before the relaunch, claimed while the replacement was minted, claimed as
+// the replacement fences it, or written over its fence as the replacement
+// closes it. A refusal reopens what it closed before it releases the fences
+// it set, so no step is ready to claim while its blocker is still closed. A
+// worker polling for the steps each close unblocks claims none of them, so the
+// replacement goes through. An unreadable superseded subtree, or a store that
+// cannot fence the close, refuses the replacement with an error.
 func TestWorkflowForceClaimInterleaving(t *testing.T) {
 	requireRefusedKeepingOld := func(t *testing.T, store beads.Store, oldID string, err error) {
 		t.Helper()
@@ -238,6 +454,20 @@ func TestWorkflowForceClaimInterleaving(t *testing.T) {
 		}
 		if live := liveGraphV2Roots(t, store); len(live) != 1 || live[0].ID != oldID {
 			t.Fatalf("live graph roots = %+v, want only the original %s", live, oldID)
+		}
+	}
+	requireHeldBy := func(t *testing.T, store beads.Store, err error, source, old beads.Bead, step, worker string) {
+		t.Helper()
+		var held *WorkflowReplacementHeldError
+		if !errors.As(err, &held) || held.WorkflowID != old.ID || !slices.Equal(held.HeldSteps, []string{step}) || held.BeadID != source.ID {
+			t.Fatalf("forced DoSling error = %v, want WorkflowReplacementHeldError naming %s/%s on %s", err, old.ID, step, source.ID)
+		}
+		got, err := store.Get(step)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != "in_progress" || got.Assignee != worker {
+			t.Fatalf("step %s = %s/%q, want %s's claim kept in_progress", step, got.Status, got.Assignee, worker)
 		}
 	}
 
@@ -274,6 +504,170 @@ func TestWorkflowForceClaimInterleaving(t *testing.T) {
 		requireStatus(t, raw, step.ID, "in_progress")
 	})
 
+	t.Run("claimed as it is fenced", func(t *testing.T) {
+		raw := &raceStore{MemStore: beads.NewMemStore()}
+		deps := withStore(graphV2ConvoyFirstSlingTestConfig(t), raw)
+		source, old, _ := launchConvoyFirst(t, deps)
+		members := workflowMembers(t, raw, old.ID)
+		if len(members) < 2 {
+			t.Fatalf("root %s members = %+v, want two: the claim has to land after a sibling's fence", old.ID, members)
+		}
+		// The worker claims the second member the replacement fences, between
+		// the replacement's read of it and its fence, so the first member's
+		// fence has landed and the refusal has to release it.
+		var fenced []string
+		claimed := ""
+		raw.race = func(op, id string) error {
+			isMember := slices.ContainsFunc(members, func(m beads.Bead) bool { return m.ID == id })
+			if op != "update" || claimed != "" || !isMember || slices.Contains(fenced, id) {
+				return nil
+			}
+			if fenced = append(fenced, id); len(fenced) < 2 {
+				return nil
+			}
+			claimed = id
+			ok, err := raw.claim(id, "worker-1")
+			if err == nil && !ok {
+				err = fmt.Errorf("the worker's claim of %s was refused; want it to land", id)
+			}
+			return err
+		}
+		_, err := forceRelaunch(deps, source)
+		if claimed == "" {
+			t.Fatalf("the replacement fenced %v: the claim never raced a second member's fence", fenced)
+		}
+		requireRefusedKeepingOld(t, raw, old.ID, err)
+		requireHeldBy(t, raw, err, source, old, claimed, "worker-1")
+		requireMembersAsBefore(t, raw, members, claimed)
+	})
+
+	for _, branch := range closeBranches {
+		t.Run("written over its fence as it is closed/"+branch.name, func(t *testing.T) {
+			raw := &raceStore{MemStore: beads.NewMemStore(), atomic: branch.atomic}
+			deps := withStore(graphV2ConvoyFirstSlingTestConfig(t), raw)
+			source, old, _ := launchConvoyFirst(t, deps)
+			members := workflowMembers(t, raw, old.ID)
+			step := firstStep(t, raw, old.ID)
+			raced := false
+			raw.race = closeRaceWrite(raw, step.ID, "worker-late", &raced)
+			_, err := forceRelaunch(deps, source)
+			if !raced {
+				t.Fatal("the replacement never closed the step: the write was not raced")
+			}
+			requireRefusedKeepingOld(t, raw, old.ID, err)
+			requireHeldBy(t, raw, err, source, old, step.ID, "worker-late")
+			requireMembersAsBefore(t, raw, members, step.ID)
+		})
+
+		t.Run("a worker claims what each close unblocks/"+branch.name, func(t *testing.T) {
+			raw := &raceStore{MemStore: beads.NewMemStore(), atomic: branch.atomic}
+			deps := withStore(graphV2ConvoyFirstSlingTestConfig(t), raw)
+			source, old, _ := launchConvoyFirst(t, deps)
+			members := workflowMembers(t, raw, old.ID)
+			readyBefore, err := raw.readyMembers(old.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// As each close lands, a worker polling for ready work tries to
+			// claim every member the closes have made ready: its blocker is
+			// closed, so a refusal would reopen the blocker under it.
+			var unblocked, claimed []string
+			raw.race = func(op, _ string) error {
+				if op != "closed" {
+					return nil
+				}
+				ready, err := raw.readyMembers(old.ID)
+				if err != nil {
+					return err
+				}
+				for _, id := range ready {
+					if slices.Contains(readyBefore, id) || slices.Contains(unblocked, id) {
+						continue
+					}
+					unblocked = append(unblocked, id)
+					ok, err := raw.claim(id, "worker-1")
+					if ok {
+						claimed = append(claimed, id)
+					}
+					if err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			replaced, err := forceRelaunch(deps, source)
+			if len(unblocked) == 0 {
+				t.Fatalf("no member of %s became ready as the replacement closed its blocker (ready before: %v): the race never ran", old.ID, readyBefore)
+			}
+			if err != nil || replaced.WorkflowID == "" || replaced.WorkflowID == old.ID || len(claimed) != 0 {
+				t.Fatalf("forced DoSling = %+v, %v with %v claimed of the unblocked %v; want a new root, every step a close unblocked left unclaimable", replaced, err, claimed, unblocked)
+			}
+			if live := liveGraphV2Roots(t, raw); len(live) != 1 || live[0].ID != replaced.WorkflowID {
+				t.Fatalf("live graph roots = %+v, want only the replacement %s", live, replaced.WorkflowID)
+			}
+			requireRetired(t, raw, old.ID)
+			for _, m := range members {
+				requireRetired(t, raw, m.ID)
+			}
+		})
+
+		t.Run("a close fails after its blocker closed/"+branch.name, func(t *testing.T) {
+			raw := &raceStore{MemStore: beads.NewMemStore(), atomic: branch.atomic}
+			deps := withStore(graphV2ConvoyFirstSlingTestConfig(t), raw)
+			source, old, _ := launchConvoyFirst(t, deps)
+			members := workflowMembers(t, raw, old.ID)
+			readyBefore, err := raw.readyMembers(old.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The second member's close fails once the first, its blocker, has
+			// closed; a worker polls for it as each fence lifts. The rollback
+			// reopens the blocker before it lifts the dependent's fence, so the
+			// dependent is never ready while the worker can claim it. The root
+			// closes last, so it is still open when a member's close fails.
+			var closing, landed []string
+			failed := ""
+			var claimed []string
+			raw.race = func(op, id string) error {
+				switch {
+				case op == "closed":
+					landed = append(landed, id)
+				case op == "close" && failed == "" && slices.ContainsFunc(members, func(m beads.Bead) bool { return m.ID == id }):
+					if closing = append(closing, id); len(closing) == 2 {
+						failed = id
+						return errors.New("injected close failure")
+					}
+				case op == "updated" && failed != "":
+					ready, err := raw.readyMembers(old.ID)
+					if err != nil || !slices.Contains(ready, failed) {
+						return err
+					}
+					ok, err := raw.claim(failed, "worker-1")
+					if ok {
+						claimed = append(claimed, failed)
+					}
+					return err
+				}
+				return nil
+			}
+			_, err = forceRelaunch(deps, source)
+			if failed == "" || slices.Contains(readyBefore, failed) {
+				t.Fatalf("closes %v, ready before %v: want the second close to fail on a step the first close's member blocks", closing, readyBefore)
+			}
+			requireRefusedKeepingOld(t, raw, old.ID, err)
+			if !strings.Contains(err.Error(), "injected close failure") {
+				t.Fatalf("forced DoSling error = %v, want the close failure", err)
+			}
+			if len(claimed) != 0 {
+				t.Fatalf("the worker claimed %v as the rollback lifted its fence: its blocker was still closed", claimed)
+			}
+			if slices.Contains(landed, old.ID) {
+				t.Fatalf("closes landed %v: the root %s closed before its members", landed, old.ID)
+			}
+			requireMembersAsBefore(t, raw, members, "")
+		})
+	}
+
 	t.Run("unreadable superseded subtree", func(t *testing.T) {
 		raw := beads.NewMemStore()
 		deps := withStore(graphV2ConvoyFirstSlingTestConfig(t), raw)
@@ -284,6 +678,201 @@ func TestWorkflowForceClaimInterleaving(t *testing.T) {
 		if !strings.Contains(err.Error(), "subtree read refused") {
 			t.Fatalf("forced DoSling error = %v, want the read failure reported", err)
 		}
+		var probe *AttachmentProbeError
+		if !errors.As(err, &probe) {
+			t.Fatalf("forced DoSling error = %v, want an AttachmentProbeError (a store fault, not a conflict)", err)
+		}
+	})
+
+	for _, policy := range []bool{false, true} {
+		name := "store that cannot fence the close"
+		if policy {
+			name += " behind the policy store"
+		}
+		t.Run(name, func(t *testing.T) {
+			raw := beads.NewMemStore()
+			var store beads.Store = raw
+			if policy {
+				store = &policyShapedStore{Store: raw}
+			}
+			deps := withStore(graphV2ConvoyFirstSlingTestConfig(t), store)
+			source, old, _ := launchConvoyFirst(t, deps)
+			members := workflowMembers(t, raw, old.ID)
+			raw.DisableConditionalWrites = true
+			_, err := forceRelaunch(deps, source)
+			requireRefusedKeepingOld(t, raw, old.ID, err)
+			var unfenced *WorkflowReplacementUnfencedError
+			if !errors.As(err, &unfenced) || unfenced.WorkflowID != old.ID || unfenced.BeadID != source.ID {
+				t.Fatalf("forced DoSling error = %v, want WorkflowReplacementUnfencedError naming %s on %s", err, old.ID, source.ID)
+			}
+			if !strings.Contains(err.Error(), "gc convoy delete "+old.ID+" --force") {
+				t.Fatalf("forced DoSling error %q, want the remedy naming the old root", err)
+			}
+			requireMembersAsBefore(t, raw, members, "")
+		})
+	}
+}
+
+// TestWorkflowForceOnConvoyTargetRefusesAHeldStep pins #8707's exclusion on
+// the root-key replacement: --force on a convoy target whose same-formula root
+// a worker holds a step of refuses, leaving that root and its held step live.
+func TestWorkflowForceOnConvoyTargetRefusesAHeldStep(t *testing.T) {
+	deps := graphV2ConvoyFirstSlingTestConfig(t)
+	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
+	convoy, err := deps.Store.Create(beads.Bead{Title: "convoy", Type: "convoy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := deps.Store.Create(beads.Bead{Title: "child", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := convoycore.TrackItemIn(convoycore.MemberClasses{Convoy: beadstest.Work(deps.Store)}, convoy.ID, child.ID); err != nil {
+		t.Fatal(err)
+	}
+	opts := SlingOpts{Target: a, BeadOrFormula: convoy.ID, OnFormula: "graph-work"}
+	first, err := DoSlingBatch(opts, deps, deps.Store)
+	if err != nil || first.WorkflowID == "" {
+		t.Fatalf("first DoSlingBatch = %+v, %v; want a launched root", first, err)
+	}
+	step := firstStep(t, deps.Store, first.WorkflowID)
+	inProgress, worker := "in_progress", "worker-1"
+	if err := deps.Store.Update(step.ID, beads.UpdateOpts{Status: &inProgress, Assignee: &worker}); err != nil {
+		t.Fatal(err)
+	}
+
+	opts.Force = true
+	_, err = DoSlingBatch(opts, deps, deps.Store)
+	var held *WorkflowReplacementHeldError
+	if !errors.As(err, &held) || held.WorkflowID != first.WorkflowID || !slices.Equal(held.HeldSteps, []string{step.ID}) {
+		t.Fatalf("forced DoSlingBatch error = %v, want WorkflowReplacementHeldError naming %s/%s", err, first.WorkflowID, step.ID)
+	}
+	if live := liveGraphV2Roots(t, deps.Store); len(live) != 1 || live[0].ID != first.WorkflowID {
+		t.Fatalf("live graph roots = %+v, want only the original %s", live, first.WorkflowID)
+	}
+	requireStatus(t, deps.Store, step.ID, "in_progress")
+}
+
+// TestWorkflowForceOnConvoyTargetReplacesBehindThePolicyStore pins the
+// root-key replacement (#8707) behind the policy store every production store
+// sits behind: --force on a convoy target whose same-formula root holds no
+// step retires that root, members included, and launches the replacement, on
+// each of the fenced close's branches.
+func TestWorkflowForceOnConvoyTargetReplacesBehindThePolicyStore(t *testing.T) {
+	for _, branch := range closeBranches {
+		t.Run(branch.name, func(t *testing.T) {
+			raw := &raceStore{MemStore: beads.NewMemStore(), atomic: branch.atomic}
+			deps := withStore(graphV2ConvoyFirstSlingTestConfig(t), &policyShapedStore{Store: raw})
+			convoy, err := raw.Create(beads.Bead{Title: "convoy", Type: "convoy"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			child, err := raw.Create(beads.Bead{Title: "child", Type: "task"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := convoycore.TrackItemIn(convoycore.MemberClasses{Convoy: beadstest.Work(raw)}, convoy.ID, child.ID); err != nil {
+				t.Fatal(err)
+			}
+			opts := SlingOpts{Target: config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}, BeadOrFormula: convoy.ID, OnFormula: "graph-work"}
+			first, err := DoSlingBatch(opts, deps, deps.Store)
+			if err != nil || first.WorkflowID == "" {
+				t.Fatalf("first DoSlingBatch = %+v, %v; want a launched root", first, err)
+			}
+			members := workflowMembers(t, raw, first.WorkflowID)
+
+			opts.Force = true
+			replaced, err := DoSlingBatch(opts, deps, deps.Store)
+			if err != nil || replaced.WorkflowID == "" || replaced.WorkflowID == first.WorkflowID {
+				t.Fatalf("forced DoSlingBatch = %+v, %v; want a new root", replaced, err)
+			}
+			if live := liveGraphV2Roots(t, raw); len(live) != 1 || live[0].ID != replaced.WorkflowID {
+				t.Fatalf("live graph roots = %+v, want only the replacement %s", live, replaced.WorkflowID)
+			}
+			requireRetired(t, raw, first.WorkflowID)
+			for _, m := range members {
+				requireRetired(t, raw, m.ID)
+			}
+		})
+	}
+}
+
+// promoteRefusingStore is a raceStore that refuses to promote any workflow
+// root but spare to in_progress: a replacement that fails to start. It keeps
+// the store's conditional writes, and its atomic close when atomic is set.
+type promoteRefusingStore struct {
+	*raceStore
+	spare string
+}
+
+func (s *promoteRefusingStore) Update(id string, opts beads.UpdateOpts) error {
+	if s.spare != "" && id != s.spare && opts.Status != nil && *opts.Status == "in_progress" {
+		if b, err := s.Get(id); err == nil && sourceworkflow.IsWorkflowRoot(b) {
+			return errors.New("refusing the workflow promotion")
+		}
+	}
+	return s.MemStore.Update(id, opts)
+}
+
+// TestWorkflowForceReplacementRollsBack pins #8707's rollback: a replacement
+// that fails after superseded roots were retired closes the replacement and
+// restores every root it retired, members included, with the status,
+// assignee and outcome they had, so the originals alone stay live; and a
+// refusal at the second of two roots restores the first.
+func TestWorkflowForceReplacementRollsBack(t *testing.T) {
+	for _, branch := range closeBranches {
+		t.Run("the replacement fails to start/"+branch.name, func(t *testing.T) {
+			raw := &promoteRefusingStore{raceStore: &raceStore{MemStore: beads.NewMemStore(), atomic: branch.atomic}}
+			deps := withStore(graphV2ConvoyFirstSlingTestConfig(t), raw)
+			source, old, oldConvoy := launchConvoyFirst(t, deps)
+			members := workflowMembers(t, raw, old.ID)
+			raw.spare = old.ID
+			if _, err := forceRelaunch(deps, source); err == nil || !strings.Contains(err.Error(), "refusing the workflow promotion") {
+				t.Fatalf("forced DoSling error = %v, want the start failure", err)
+			}
+			if live := liveGraphV2Roots(t, raw); len(live) != 1 || live[0].ID != old.ID {
+				t.Fatalf("live graph roots = %+v, want only the restored original %s", live, old.ID)
+			}
+			requireMembersAsBefore(t, raw, members, "")
+			requireStatus(t, raw, oldConvoy, "open")
+		})
+	}
+
+	t.Run("the second of two roots refuses", func(t *testing.T) {
+		store := beads.NewMemStore()
+		graph := beadstest.Graph(store)
+		newRoot := func(stepStatus string) (beads.Bead, beads.Bead) {
+			t.Helper()
+			root, err := store.Create(beads.Bead{Title: "workflow", Type: "task", Metadata: map[string]string{"gc.kind": "workflow", "gc.formula_contract": "graph.v2"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			step, err := store.Create(beads.Bead{Title: "step", Type: "task", ParentID: root.ID, Metadata: map[string]string{"gc.root_bead_id": root.ID}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stepStatus != "open" {
+				if err := store.Update(step.ID, beads.UpdateOpts{Status: &stepStatus}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return root, step
+		}
+		first, firstStep := newRoot("open")
+		second, heldStep := newRoot("in_progress")
+		replacement, replacementStep := newRoot("open")
+
+		_, err := retireSupersededWorkflows(graph, "BL-1", replacement.ID, []beads.Bead{first, second})
+		var held *WorkflowReplacementHeldError
+		if !errors.As(err, &held) || held.WorkflowID != second.ID || !slices.Equal(held.HeldSteps, []string{heldStep.ID}) {
+			t.Fatalf("retire error = %v, want WorkflowReplacementHeldError naming %s/%s", err, second.ID, heldStep.ID)
+		}
+		requireStatus(t, store, first.ID, "open")
+		requireStatus(t, store, firstStep.ID, "open")
+		requireStatus(t, store, second.ID, "open")
+		requireStatus(t, store, heldStep.ID, "in_progress")
+		requireStatus(t, store, replacement.ID, "closed")
+		requireStatus(t, store, replacementStep.ID, "closed")
 	})
 }
 
@@ -291,8 +880,17 @@ func TestWorkflowForceClaimInterleaving(t *testing.T) {
 // implicit default formula falls back to a plain route only past an ordinary
 // attached molecule. One whose step a worker holds, or whose subtree cannot
 // be read, fails the sling without routing the bead or clearing its takeover
-// marker, on the legacy and the graph.v2 branch alike.
+// marker, on the legacy and the graph.v2 branch alike, and whether or not the
+// bead is assigned: only an unassigned bead's attachment may be burned, but
+// every bead's refusal names what a worker holds.
 func TestDefaultFormulaPreservesHeldAttachment(t *testing.T) {
+	inputs := []struct {
+		name, status, assignee string
+	}{
+		{name: "unassigned", status: "open"},
+		{name: "assigned open", status: "open", assignee: "worker-1"},
+		{name: "assigned in_progress", status: "in_progress", assignee: "worker-1"},
+	}
 	for _, tc := range []struct {
 		name       string
 		formula    string
@@ -303,47 +901,60 @@ func TestDefaultFormulaPreservesHeldAttachment(t *testing.T) {
 		{name: "graph.v2 held step", formula: "graph-work"},
 		{name: "graph.v2 unreadable subtree", formula: "graph-work", unreadable: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			raw := beads.NewMemStoreFrom(0, []beads.Bead{
-				{ID: "BL-1", Type: "task", Status: "open", Metadata: map[string]string{"gc.execution_routed_to": "takeover"}},
-				{ID: "MOL-1", Type: "molecule", Status: "open", ParentID: "BL-1"},
-				{ID: "STEP-1", Type: "task", Status: "in_progress", ParentID: "MOL-1", Assignee: "worker-1", Metadata: map[string]string{"gc.root_bead_id": "MOL-1"}},
-			}, nil)
-			var store beads.Store = raw
-			if tc.unreadable {
-				store = subtreeReadFailStore{Store: raw, rootID: "MOL-1"}
-			}
-			runner := newFakeRunner()
-			var deps SlingDeps
-			if tc.formula == "graph-work" {
-				deps = graphV2ConvoyFirstSlingTestConfig(t)
-				deps.Runner = runner.run
-			} else {
-				deps = testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
-			}
-			deps = withStore(deps, store)
-			a := config.Agent{Name: "builder", MaxActiveSessions: intPtr(1), DefaultSlingFormula: stringPtr(tc.formula)}
+		for _, in := range inputs {
+			t.Run(tc.name+"/"+in.name, func(t *testing.T) {
+				raw := beads.NewMemStoreFrom(0, []beads.Bead{
+					{ID: "BL-1", Type: "task", Status: in.status, Assignee: in.assignee, Metadata: map[string]string{"gc.execution_routed_to": "takeover"}},
+					{ID: "MOL-1", Type: "molecule", Status: "open", ParentID: "BL-1"},
+					{ID: "STEP-1", Type: "task", Status: "in_progress", ParentID: "MOL-1", Assignee: "worker-1", Metadata: map[string]string{"gc.root_bead_id": "MOL-1"}},
+				}, nil)
+				var store beads.Store = raw
+				if tc.unreadable {
+					store = subtreeReadFailStore{Store: raw, rootID: "MOL-1"}
+				}
+				runner := newFakeRunner()
+				var deps SlingDeps
+				if tc.formula == "graph-work" {
+					deps = graphV2ConvoyFirstSlingTestConfig(t)
+					deps.Runner = runner.run
+				} else {
+					deps = testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
+				}
+				deps = withStore(deps, store)
+				a := config.Agent{Name: "builder", MaxActiveSessions: intPtr(1), DefaultSlingFormula: stringPtr(tc.formula)}
 
-			_, err := DoSling(SlingOpts{Target: a, BeadOrFormula: "BL-1", NoConvoy: true}, deps, deps.Store)
-			var molErr *MoleculeAttachedError
-			if !errors.As(err, &molErr) || molErr.AttachmentID != "MOL-1" {
-				t.Fatalf("DoSling error = %v, want a MoleculeAttachedError naming MOL-1", err)
-			}
-			if len(runner.calls) != 0 {
-				t.Fatalf("runner calls = %v, want none: the bead must not be plain-routed", runner.calls)
-			}
-			bead, err := raw.Get("BL-1")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := bead.Metadata["gc.routed_to"]; got != "" {
-				t.Fatalf("gc.routed_to = %q, want unset", got)
-			}
-			if got := bead.Metadata["gc.execution_routed_to"]; got != "takeover" {
-				t.Fatalf("gc.execution_routed_to = %q, want the takeover marker kept", got)
-			}
-			requireStatus(t, raw, "STEP-1", "in_progress")
-		})
+				_, err := DoSling(SlingOpts{Target: a, BeadOrFormula: "BL-1", NoConvoy: true}, deps, deps.Store)
+				var molErr *MoleculeAttachedError
+				if !errors.As(err, &molErr) || molErr.AttachmentID != "MOL-1" {
+					t.Fatalf("DoSling error = %v, want a MoleculeAttachedError naming MOL-1", err)
+				}
+				if tc.unreadable {
+					if molErr.Unreadable == nil {
+						t.Fatalf("Unreadable = nil, want the subtree read failure on the refusal")
+					}
+				} else if !slices.Equal(molErr.ActiveSteps, []string{"STEP-1"}) {
+					t.Fatalf("ActiveSteps = %v, want [STEP-1]", molErr.ActiveSteps)
+				}
+				if len(runner.calls) != 0 {
+					t.Fatalf("runner calls = %v, want none: the bead must not be plain-routed", runner.calls)
+				}
+				bead, err := raw.Get("BL-1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := bead.Metadata["gc.routed_to"]; got != "" {
+					t.Fatalf("gc.routed_to = %q, want unset", got)
+				}
+				if got := bead.Metadata["gc.execution_routed_to"]; got != "takeover" {
+					t.Fatalf("gc.execution_routed_to = %q, want the takeover marker kept", got)
+				}
+				if bead.Status != in.status || bead.Assignee != in.assignee {
+					t.Fatalf("BL-1 = %s/%q, want %s/%q untouched", bead.Status, bead.Assignee, in.status, in.assignee)
+				}
+				requireStatus(t, raw, "MOL-1", "open")
+				requireStatus(t, raw, "STEP-1", "in_progress")
+			})
+		}
 	}
 }
 
@@ -561,6 +1172,126 @@ func TestFormulaAttachmentDispatchHold(t *testing.T) {
 			if got.Metadata["molecule_id"] == "" {
 				t.Fatalf("free child %s = %+v, want the formula attached beside the refused held child", free.ID, got)
 			}
+		})
+	}
+}
+
+// TestSourceWorkflowForceRelaunchFencesTheSupersededRoot pins #8707's
+// exclusion on the source-bead force loop (withSourceWorkflowLaunchLock):
+// --force over a live source workflow closes its steps fenced, bare or behind
+// the policy store every production store sits behind, so a step a worker
+// holds, or writes over its fence as the replacement closes it, refuses the
+// replacement; the rollback restores only the steps the replacement closed,
+// never the worker's write, and closes the unstarted replacement.
+func TestSourceWorkflowForceRelaunchFencesTheSupersededRoot(t *testing.T) {
+	a := config.Agent{Name: "polecat", MaxActiveSessions: intPtr(5)}
+	type fixture struct {
+		deps                    SlingDeps
+		source, old, s1, s2, r2 beads.Bead
+	}
+	setup := func(t *testing.T, store beads.Store) fixture {
+		t.Helper()
+		var f fixture
+		f.deps = withStore(testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), newFakeRunner().run), store)
+		create := func(b beads.Bead) beads.Bead {
+			t.Helper()
+			created, err := store.Create(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return created
+		}
+		workflow := func(extra map[string]string) map[string]string {
+			m := map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow, beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2}
+			for k, v := range extra {
+				m[k] = v
+			}
+			return m
+		}
+		f.source = create(beads.Bead{Title: "work", Type: "task"})
+		f.old = create(beads.Bead{Title: "old workflow", Type: "task", Metadata: workflow(map[string]string{
+			beadmeta.SourceBeadIDMetadataKey:         f.source.ID,
+			sourceworkflow.SourceStoreRefMetadataKey: f.deps.StoreRef,
+		})})
+		f.s1 = create(beads.Bead{Title: "first step", Type: "task", ParentID: f.old.ID, Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: f.old.ID}})
+		f.s2 = create(beads.Bead{Title: "second step", Type: "task", ParentID: f.old.ID, Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: f.old.ID}})
+		f.r2 = create(beads.Bead{Title: "replacement", Type: "task", Metadata: workflow(nil)})
+		return f
+	}
+	relaunch := func(f fixture) error {
+		_, err := withSourceWorkflowLaunchLock(context.Background(), f.deps, f.source.ID, "graph-work", true, func() (pendingSourceWorkflowLaunch, error) {
+			return pendingGraphWorkflowLaunch(f.r2.ID, f.source.ID, f.source.ID, "", a, "batch", "graph-work", f.deps), nil
+		})
+		return err
+	}
+	requireHeld := func(t *testing.T, err error, f fixture, step string) {
+		t.Helper()
+		var held *WorkflowReplacementHeldError
+		if !errors.As(err, &held) || held.BeadID != f.source.ID || held.WorkflowID != f.old.ID || !slices.Equal(held.HeldSteps, []string{step}) {
+			t.Fatalf("forced relaunch error = %v, want WorkflowReplacementHeldError naming %s/%s on %s", err, f.old.ID, step, f.source.ID)
+		}
+	}
+
+	for _, branch := range closeBranches {
+		for _, policy := range []bool{false, true} {
+			name := "no step held: the old root is retired/" + branch.name
+			if policy {
+				name += " behind the policy store"
+			}
+			t.Run(name, func(t *testing.T) {
+				raw := &raceStore{MemStore: beads.NewMemStore(), atomic: branch.atomic}
+				var store beads.Store = raw
+				if policy {
+					store = &policyShapedStore{Store: raw}
+				}
+				f := setup(t, store)
+				if err := relaunch(f); err != nil {
+					t.Fatalf("forced relaunch: %v", err)
+				}
+				requireRetired(t, raw, f.old.ID, f.s1.ID, f.s2.ID)
+				requireStatus(t, raw, f.r2.ID, "in_progress")
+			})
+		}
+	}
+
+	t.Run("a step held before the relaunch", func(t *testing.T) {
+		store := beads.NewMemStore()
+		f := setup(t, store)
+		inProgress, worker := "in_progress", "worker-1"
+		if err := store.Update(f.s1.ID, beads.UpdateOpts{Status: &inProgress, Assignee: &worker}); err != nil {
+			t.Fatal(err)
+		}
+		requireHeld(t, relaunch(f), f, f.s1.ID)
+		requireStatus(t, store, f.old.ID, "open")
+		requireStatus(t, store, f.s1.ID, "in_progress")
+		requireStatus(t, store, f.s2.ID, "open")
+		requireStatus(t, store, f.r2.ID, "closed")
+	})
+
+	for _, branch := range closeBranches {
+		t.Run("a step written over its fence as it is closed/"+branch.name, func(t *testing.T) {
+			store := &raceStore{MemStore: beads.NewMemStore(), atomic: branch.atomic}
+			f := setup(t, store)
+			raced := false
+			store.race = closeRaceWrite(store, f.s2.ID, "worker-late", &raced)
+			requireHeld(t, relaunch(f), f, f.s2.ID)
+			if !raced {
+				t.Fatal("the replacement never closed the second step: the write was not raced")
+			}
+			requireStatus(t, store, f.old.ID, "open")
+			// The replacement closed the first step before the race, so the
+			// rollback reopens it as it was, unassigned and without the
+			// outcome; the second is the late worker's write, which the
+			// rollback must not touch.
+			requireMembersAsBefore(t, store, []beads.Bead{f.s1}, "")
+			got, err := store.Get(f.s2.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Status != "in_progress" || got.Assignee != "worker-late" {
+				t.Fatalf("second step = %s/%q, want the late worker's write kept", got.Status, got.Assignee)
+			}
+			requireStatus(t, store, f.r2.ID, "closed")
 		})
 	}
 }

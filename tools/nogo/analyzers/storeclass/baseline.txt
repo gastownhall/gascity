@@ -1786,7 +1786,6 @@ internal/sling/sling_core.go	reopenForReassignInStore	raw-param	1
 internal/sling/sling_core.go	restoreBlockingWorkflowState	mint	1
 internal/sling/sling_core.go	singleStoreSourceWorkflowRoots	mint	1
 internal/sling/sling_core.go	singleStoreSourceWorkflowRoots	raw-param	1
-internal/sling/sling_core.go	snapshotBlockingWorkflowState	mint	1
 internal/sling/sling_core.go	sourceWorkflowRoot	raw-field	1
 internal/sling/sling_core.go	sourceWorkflowRootByIDInStore	raw-param	1
 internal/sling/sling_core.go	sourceWorkflowRootCollector	raw-field	1
