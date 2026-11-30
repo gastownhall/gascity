@@ -547,3 +547,73 @@ func TestOutcomelessNonScopeBodiesReleaseDependentsAndFinalizePass(t *testing.T)
 		t.Fatalf("workflow root %s = %s outcome=%q, want closed pass", workflow.ID, root.Status, root.Metadata[beadmeta.OutcomeMetadataKey])
 	}
 }
+
+// TestScopedControlCloseRecordsVerdictOnBareClosedBody covers both
+// scope-check-exempt controls that settle their own scope: when a fanout or
+// drain is the last open member of a scope whose body was closed out of band
+// with no gc.outcome, closing that control pass must record gc.outcome=pass on
+// the body, not report scope-settled, and release the teardown step.
+func TestScopedControlCloseRecordsVerdictOnBareClosedBody(t *testing.T) {
+	for _, kind := range []string{beadmeta.KindFanout, beadmeta.KindDrain} {
+		t.Run(kind, func(t *testing.T) {
+			store := beads.NewMemStore()
+			workflow := mustCreateWorkflowBead(t, store, beads.Bead{
+				Title: "mol", Type: "task",
+				Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow, "gc.formula_contract": "graph.v2"},
+			})
+			body := mustCreateWorkflowBead(t, store, beads.Bead{
+				Title:  "body",
+				Type:   "task",
+				Status: "closed",
+				Metadata: map[string]string{
+					beadmeta.KindMetadataKey:       beadmeta.KindScope,
+					beadmeta.ScopeRoleMetadataKey:  beadmeta.ScopeRoleBody,
+					beadmeta.StepRefMetadataKey:    "mol-x.body",
+					beadmeta.RootBeadIDMetadataKey: workflow.ID,
+				},
+			})
+			control := mustCreateWorkflowBead(t, store, beads.Bead{
+				Title: kind + " control", Type: "task",
+				Metadata: map[string]string{
+					beadmeta.KindMetadataKey:       kind,
+					beadmeta.ScopeRefMetadataKey:   "body",
+					beadmeta.ScopeRoleMetadataKey:  beadmeta.ScopeRoleControl,
+					beadmeta.StepRefMetadataKey:    "mol-x." + kind,
+					beadmeta.RootBeadIDMetadataKey: workflow.ID,
+				},
+			})
+			teardown := mustCreateWorkflowBead(t, store, beads.Bead{
+				Title: "cleanup", Type: "task",
+				Metadata: map[string]string{
+					beadmeta.ScopeRefMetadataKey:   "body",
+					beadmeta.ScopeRoleMetadataKey:  beadmeta.ScopeRoleTeardown,
+					beadmeta.StepRefMetadataKey:    "mol-x.cleanup",
+					beadmeta.RootBeadIDMetadataKey: workflow.ID,
+				},
+			})
+			mustDepAdd(t, store, teardown.ID, body.ID, "blocks")
+			if readyIDs(t, store)[teardown.ID] {
+				t.Fatalf("premise: teardown %s is Ready while the body has no verdict", teardown.ID)
+			}
+
+			result, err := closeScopedControl(beadstest.Graph(store), control.ID,
+				map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass}, kind+"-pass",
+				ProcessOptions{Work: beadstest.Work(store)})
+			if err != nil {
+				t.Fatalf("closeScopedControl(%s): %v", kind, err)
+			}
+			if result.Action == scopeSettledAction {
+				t.Fatalf("closeScopedControl(%s) action = %q; the scope was never settled by an earlier close, so this close must do the settling", kind, result.Action)
+			}
+			if result.Action != kind+"-pass" {
+				t.Fatalf("closeScopedControl(%s) action = %q, want %q", kind, result.Action, kind+"-pass")
+			}
+			if got := mustGetBead(t, store, body.ID).Metadata[beadmeta.OutcomeMetadataKey]; got != beadmeta.OutcomePass {
+				t.Fatalf("body %s carries gc.outcome=%q after the %s control closed pass, want pass", body.ID, got, kind)
+			}
+			if !readyIDs(t, store)[teardown.ID] {
+				t.Fatalf("teardown %s is not Ready after the body's verdict was recorded", teardown.ID)
+			}
+		})
+	}
+}
