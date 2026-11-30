@@ -2765,6 +2765,49 @@ func TestSendKeysLiteralWithRetryPastesMultilineTextForEveryFamily(t *testing.T)
 			})
 		}
 	}
+	for _, family := range families {
+		for _, tc := range []struct{ name, text string }{
+			{"one line", "one line of text, no line break"},
+			{"empty", ""},
+		} {
+			t.Run("type/"+familyName(family)+"/"+tc.name, func(t *testing.T) {
+				exec := &loadBufferCaptureExecutor{fakeExecutor: fakeExecutor{out: "GC_PROVIDER=" + family}}
+				tm := NewTmuxWithConfig(DefaultConfig())
+				tm.exec = exec
+
+				if err := tm.sendKeysLiteralWithRetry(context.Background(), "%1", tc.text, time.Second); err != nil {
+					t.Fatalf("sendKeysLiteralWithRetry() = %v, want nil", err)
+				}
+				if len(exec.loaded) != 0 {
+					t.Errorf("load-buffer calls = %q, want none for one-line text", exec.loaded)
+				}
+				var typed [][]string
+				for _, c := range exec.calls {
+					switch tmuxSubcommand(c) {
+					case "paste-buffer":
+						t.Errorf("one-line message pasted with %q, want it typed", c)
+					case "send-keys":
+						typed = append(typed, c)
+					}
+				}
+				if len(typed) != 1 {
+					t.Fatalf("send-keys calls = %q, want exactly one (calls %q)", typed, exec.calls)
+				}
+				call := typed[0]
+				i := slices.Index(call, "-l")
+				if i < 0 {
+					t.Fatalf("send-keys %q lacks -l, want the text typed literally", call)
+				}
+				text, err := runtimepkg.TmuxLiteralText(call[i+1:])
+				if err != nil {
+					t.Fatalf("reading the typed text back: %v", err)
+				}
+				if text != tc.text {
+					t.Fatalf("typed text = %q, want %q", text, tc.text)
+				}
+			})
+		}
+	}
 }
 
 func TestSendStartupKeysLiteralWithRetryChunksLargeCopilotText(t *testing.T) {
