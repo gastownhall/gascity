@@ -749,7 +749,7 @@ func (c *OrphanSessionsCheck) Fix(ctx *CheckContext) error {
 	}
 	expected, err := c.expectedSessions()
 	if err != nil {
-		return fmt.Errorf("stopping no session: %w", err)
+		return fmt.Errorf("refusing to stop sessions: %w", err)
 	}
 	for _, s := range running {
 		if !expected[s] {

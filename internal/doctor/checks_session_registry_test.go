@@ -211,3 +211,40 @@ func TestSessionChecks_UnreadableRegistryIsAnError(t *testing.T) {
 		}
 	})
 }
+
+// AC-4: with no controller running, Fix refuses and stops nothing — not even a
+// session nothing accounts for — when the registry is nil or unreadable. Every
+// bead-named session would look orphaned against the legacy names alone.
+func TestOrphanSessionsCheck_FixRefusesWithoutRegistry(t *testing.T) {
+	registryErr := errors.New("session store unavailable")
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	legacy := agent.SessionNameFor("test", "worker", "")
+	for _, tc := range []struct {
+		name string
+		reg  SessionRegistry
+		err  error
+	}{
+		{"nil registry", nil, nil},
+		{"erroring registry", func() (map[string]string, error) { return nil, registryErr }, registryErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := runtime.NewFake()
+			startRuntimeSessions(t, sp, legacy, "worker-gcg-7", "stray-session")
+			err := NewOrphanSessionsCheck(cfg, "test", "", sp, tc.reg).Fix(&CheckContext{CityPath: t.TempDir()})
+			if err == nil {
+				t.Fatal("Fix() error = nil, want refusal")
+			}
+			if tc.err != nil && !errors.Is(err, tc.err) {
+				t.Fatalf("Fix() error = %v, want it to wrap %v", err, tc.err)
+			}
+			for _, name := range []string{legacy, "worker-gcg-7", "stray-session"} {
+				if n := sp.CountCalls("Stop", name); n != 0 {
+					t.Errorf("Stop(%q) called %d times, want 0: Fix must stop nothing when the registry cannot be read", name, n)
+				}
+				if !sp.IsRunning(name) {
+					t.Errorf("session %q stopped despite Fix refusal", name)
+				}
+			}
+		})
+	}
+}
