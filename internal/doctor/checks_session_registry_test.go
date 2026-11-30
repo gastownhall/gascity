@@ -277,3 +277,25 @@ func TestAgentSessionsCheck_RegisteredPoolAndNamedSessionsCount(t *testing.T) {
 		})
 	}
 }
+
+// AC-6: a registry entry only credits an agent whose runtime is actually
+// running; a registered-but-stopped session still leaves the agent missing,
+// with the existing warning and fix hint.
+func TestAgentSessionsCheck_RegisteredSessionMustBeRunning(t *testing.T) {
+	sp := runtime.NewFake()
+	cfg := &config.City{Agents: []config.Agent{{Name: "probe"}}}
+	registry := staticSessionRegistry(map[string]string{"s-gcg-9": "probe"})
+	r := NewAgentSessionsCheck(cfg, "test", "", sp, registry).Run(&CheckContext{})
+	if r.Status != StatusWarning {
+		t.Fatalf("status = %d, want Warning; msg = %s", r.Status, r.Message)
+	}
+	if want := []string{"probe"}; !reflect.DeepEqual(r.Details, want) {
+		t.Fatalf("details = %v, want %v", r.Details, want)
+	}
+	if want := "1 agent(s) without sessions"; r.Message != want {
+		t.Fatalf("message = %q, want %q", r.Message, want)
+	}
+	if want := "run gc start to reconcile sessions"; r.FixHint != want {
+		t.Fatalf("fix hint = %q, want %q", r.FixHint, want)
+	}
+}
