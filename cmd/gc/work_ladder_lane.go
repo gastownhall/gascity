@@ -222,7 +222,8 @@ func ladderOneShot(cfg *config.City, row beads.Bead) bool {
 	return agent != nil && agent.Lifecycle == config.AgentLifecycleOneShot
 }
 
-// standDownLadder hands every ladder seat (ladderSeat) back to the backstops when the
+// standDownLadder hands every ladder seat (ladderSeat, and each named seat
+// it paces, ladderNamedSeat) back to the backstops when the
 // ladder is turned off. By one CAS on each cell it drops the pending release
 // (nothing will finish it, and the hook refuses to hand out a claim a
 // release names) and folds in its notices' fates (W5). Each notice still
@@ -234,7 +235,7 @@ func (l *externalReadsLane) standDownLadder(env externalReadsEnv, raw []beads.Be
 	p := &ladderPass{l: l, env: env, cfg: env.Cfg, now: l.now(), front: sessionFrontDoor(env.CityStore)}
 	off := workladder.Gate{Held: true, Reason: "work_ladder_off"}
 	for _, row := range raw {
-		if ladderSeat(p.cfg, row) {
+		if _, named := ladderNamedSeat(p.cfg, env.CityName, row); ladderSeat(p.cfg, row) || named {
 			p.standDownSeat(row, off)
 		}
 	}

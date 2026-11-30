@@ -10,6 +10,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/opjournal"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/workladder"
@@ -41,6 +42,9 @@ type namedLadderCity struct {
 	*ladderCity
 	name   string
 	routed []beads.Bead
+	// store is the lane-capable sessions store the ladder reads the seat's
+	// row through, and a lane host serving the seat would too.
+	store laneTestStore
 	// unreadable fails every live read of the work store.
 	unreadable bool
 }
@@ -55,7 +59,8 @@ func newNamedLadderCity(t *testing.T) *namedLadderCity {
 // metadata overridden by meta (an empty value deletes the key).
 func newNamedLadderCityWith(t *testing.T, cfg *config.City, meta map[string]string) *namedLadderCity {
 	t.Helper()
-	sessions := newLaneTestStore().MemStore
+	lts := newLaneTestStore() // its ID prefix opens the ladder's op journal over it
+	sessions := lts.MemStore
 	stampedMemStore(t, sessions)
 	name := config.NamedSessionRuntimeName("c", cfg.Workspace, namedLadderIdentity)
 	m := map[string]string{
@@ -80,9 +85,9 @@ func newNamedLadderCityWith(t *testing.T, cfg *config.City, meta map[string]stri
 	cityPath := t.TempDir()
 	work := beads.NewMemStore()
 	c := &ladderCity{t: t, sessions: sessions, work: work, sp: sp, rec: events.NewFake(), now: stepsTestNow, start: stepsTestNow, seat: row.ID}
-	nc := &namedLadderCity{ladderCity: c, name: name}
+	nc := &namedLadderCity{ladderCity: c, name: name, store: lts}
 	c.env = externalReadsEnv{
-		CityPath: cityPath, CityName: "c", Cfg: cfg, CityStore: blindWriteRefusingStore{inner: sessions}, SP: sp,
+		CityPath: cityPath, CityName: "c", Cfg: cfg, CityStore: blindWriteRefusingStore{inner: lts}, SP: sp,
 		WorkLegs: testWorkLegs(cityPath, cfg, getFailingStore{Store: work, fail: &nc.unreadable}, nil),
 	}
 	c.lane, _ = newPoolStepsTestLane(c.env, nc.summary, func(r executionStalledRequest) { c.posted = append(c.posted, r) })
@@ -482,4 +487,105 @@ func TestWorkLadderCarriesANamedSeatsRoutedWorkPastAPartialSnapshot(t *testing.T
 			}
 		})
 	}
+}
+
+// laneCity is nc with a lane host serving its seat, so the ladder's nudges
+// to the named seat are conversation-lane notices, as a served seat's are
+// (W5): no keystroke is typed while the notice sits queued.
+func (nc *namedLadderCity) laneCity() *ladderLaneCity {
+	nc.t.Helper()
+	lc := &ladderLaneCity{ladderCity: nc.ladderCity, f: &laneFixture{
+		dir: nc.env.CityPath, cfg: nc.env.Cfg, store: nc.store, sp: nc.sp, clk: &laneTestClock{now: nc.now},
+		id: nc.seat, name: nc.name, token: "tok-7", started: true,
+	}}
+	lc.register("message")
+	return lc
+}
+
+// AC-7. A named seat's ladder notice does not outlive the ladder: turning
+// work_ladder off stands the seat down through the same fenced notice path
+// as a pool seat's. A notice still pending is canceled by the ladder and
+// folded out of the cell (re-counted paused, never counted refused); one
+// already in flight keeps the cancel as a request until the lane closes it,
+// then settles; and no further named claim retry is issued.
+func TestWorkLadderOffStandsDownANamedSeat(t *testing.T) {
+	// marked routes one step and runs past the grace: the nudge the ladder
+	// decides is one queued notice, not a typed keystroke.
+	marked := func(t *testing.T) (*namedLadderCity, *ladderLaneCity, string) {
+		t.Helper()
+		nc := newNamedLadderCity(t)
+		lc := nc.laneCity()
+		id := nc.routedStep("routed when the ladder went off")
+		nc.run(2*time.Minute, 30*time.Second, nil)
+		op := lc.onlyOp()
+		if got := nc.nudges(); got != 0 {
+			t.Fatalf("typed nudges = %d, want the grace nudge queued as a notice", got)
+		}
+		if e := nc.entry(id); e.Notice.Op != op.ID {
+			t.Fatalf("entry %+v, want its notice %s marked", e, op.ID)
+		}
+		return nc, lc, id
+	}
+	off := func(nc *namedLadderCity) {
+		nc.env.Cfg.Daemon.WorkLadder = "off"
+		nc.pass()
+	}
+	withdrawn := func(t *testing.T, nc *namedLadderCity, lc *ladderLaneCity, id, op string) {
+		t.Helper()
+		if got := lc.op(op); got.Status != opjournal.StatusClosed || got.Outcome.Arm != opjournal.ArmCanceled || got.Cancel.By != ladderNoticePrincipal {
+			t.Fatalf("op %s %s outcome %+v cancel %+v, want canceled by the ladder", op, got.Status, got.Outcome, got.Cancel)
+		}
+		if e := nc.entry(id); !e.Notice.IsZero() || e.Attempts != 0 || e.Paused != 1 || e.Refused != 0 {
+			t.Fatalf("entry %+v, want the mark withdrawn: re-counted paused, never counted refused", e)
+		}
+	}
+	t.Run("never proposed", func(t *testing.T) {
+		nc := newNamedLadderCity(t)
+		id := nc.routedStep("routed when the ladder went off")
+		nc.at(0)
+		e := nc.entry(id)
+		e.Attempts, e.Last = 1, nc.now
+		e.Notice = workladder.NoticeMark{Op: "gc-op-neverproposed", At: nc.now}
+		nc.setRow(map[string]string{session.WorkLadderKey: workladder.EncodeLadder(workladder.Record{V: 1, Gen: 7, Entries: []workladder.Entry{e}})})
+		nc.env.Cfg.Daemon.WorkLadder = "off"
+		nc.at(time.Minute)
+		if e := nc.entry(id); !e.Notice.IsZero() || e.Attempts != 0 || e.Paused != 1 || e.Refused != 0 {
+			t.Fatalf("entry %+v, want the notice withdrawn, not refused", e)
+		}
+		if got := nc.nudges(); got != 0 {
+			t.Fatalf("nudges = %d with the ladder off, want none", got)
+		}
+	})
+	t.Run("pending", func(t *testing.T) {
+		nc, lc, id := marked(t)
+		op := lc.onlyOp()
+		off(nc)
+		withdrawn(t, nc, lc, id, op.ID)
+		// Off means off: no further notice is proposed and nothing is typed.
+		nc.run(5*time.Minute, 30*time.Second, nil)
+		if got := nc.nudges(); got != 0 {
+			t.Fatalf("typed nudges = %d with the ladder off", got)
+		}
+		if ops := lc.ladderOps(); len(ops) != 0 {
+			t.Fatalf("open ladder notices %+v with the ladder off", ops)
+		}
+	})
+	t.Run("in flight", func(t *testing.T) {
+		nc, lc, id := marked(t)
+		op := lc.onlyOp()
+		lc.startOp(op.ID)
+		off(nc)
+		if got := lc.op(op.ID); got.Status != opjournal.StatusExecuting || got.Cancel.By != ladderNoticePrincipal {
+			t.Fatalf("op %s cancel %+v, want the cancel requested while the lane delivers", got.Status, got.Cancel)
+		}
+		if e := nc.entry(id); e.Notice.Op != op.ID {
+			t.Fatalf("entry %+v, want the mark kept while the lane decides", e)
+		}
+		lc.closeOp(op.ID, opjournal.Outcome{Arm: opjournal.ArmCanceled})
+		nc.run(30*time.Second, 30*time.Second, nil)
+		withdrawn(t, nc, lc, id, op.ID)
+		if ops := lc.ladderOps(); len(ops) != 0 || nc.nudges() != 0 {
+			t.Fatalf("open ladder notices %+v, typed nudges %d after the stand-down", ops, nc.nudges())
+		}
+	})
 }
