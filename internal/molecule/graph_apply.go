@@ -101,6 +101,9 @@ func adoptLandedGraphApplyAttempt(store beads.MoleculeTarget, recipe *formula.Re
 	found, err := store.List(beads.ListQuery{
 		Metadata: map[string]string{beadmeta.InstantiationIDMetadataKey: instantiationID},
 		TierMode: beads.TierBoth,
+		// A caching store never refreshes a batch whose apply returned an
+		// error, so only a read of the backing store can see it.
+		Live: true,
 	})
 	if err != nil {
 		return nil, errors.Join(applyErr, fmt.Errorf("checking whether graph apply for recipe %q landed: %w", recipe.Name, err))

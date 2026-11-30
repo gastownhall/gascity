@@ -250,3 +250,22 @@ func assertNoInstantiationID(t *testing.T, store *beadstest.LandingGraphApplySto
 		t.Fatalf("root carries %s=%q off the graph-apply path", beadmeta.InstantiationIDMetadataKey, got)
 	}
 }
+
+func TestInstantiateLandedLookupBypassesCache(t *testing.T) {
+	enableGraphApplyForTest(t)
+	backing := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplyLand)
+	cache := beads.NewCachingStoreForTest(backing, nil)
+	cache.ReconcileNowForTest()
+
+	result, err := Instantiate(context.Background(), beadstest.GraphMolecule(cache), landedTestRecipe(), Options{})
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	if got := backing.Calls(); got != 1 {
+		t.Fatalf("ApplyGraphPlan calls = %d, want 1: the landed batch the cache never saw must be found by a Live read", got)
+	}
+	roots := liveLandedRoots(t, backing)
+	if len(roots) != 1 || roots[0].ID != result.RootID {
+		t.Fatalf("live workflow roots in the backing store = %+v, want exactly the adopted root %q", roots, result.RootID)
+	}
+}
