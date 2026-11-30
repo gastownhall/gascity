@@ -977,7 +977,11 @@ passed on: an item formula that needs the value declares the same default and
 derives it from its unit convoy.
 
 A `blocks` edge is satisfied by its predecessor's close whatever
-`gc.outcome` that close carries, but a drain does not expand when a direct
+`gc.outcome` that close carries. The one exception is a **scope body**: its
+close satisfies dependents only once it carries a `gc.outcome`, because only
+the orchestrator closes a body and it always writes one (§3.5) — a body
+closed without a verdict is an out-of-band close, and its dependents wait
+until the scope's verdict is recorded. But a drain does not expand when a direct
 blocking predecessor in the same workflow closed with a failed outcome: it
 reserves no members, creates no unit convoys or item roots, and closes with
 `gc.outcome = fail` and `gc.failure_reason = predecessor_failed`, naming the

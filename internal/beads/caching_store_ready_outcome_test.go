@@ -33,6 +33,11 @@ func TestCachingStoreReadyDefersToAPassedStep(t *testing.T) {
 			map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass, beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeBlocked},
 			false,
 		},
+		{
+			"scope body closed with no verdict withholds the dependent",
+			map[string]string{beadmeta.KindMetadataKey: beadmeta.KindScope, beadmeta.ScopeRoleMetadataKey: beadmeta.ScopeRoleBody, beadmeta.StepRefMetadataKey: "mol-scoped-work.body"},
+			false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := NewCachingStoreForTest(NewMemStore(), nil)

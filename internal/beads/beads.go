@@ -866,7 +866,8 @@ func IsReadyBlockingDependencyType(t string) bool {
 // open rather than newly stalling dependents it doesn't understand.
 //
 // Callers pass ReadinessWorkOutcome(dep.Metadata), not the raw gc.work_outcome,
-// so a dependency whose control-plane step passed is never vetoed.
+// so a dependency whose control-plane step passed is never vetoed and a scope
+// body closed without a gc.outcome verdict always is.
 func DependencySatisfied(depStatus, depWorkOutcome string) bool {
 	if depStatus != "closed" {
 		return false
@@ -888,7 +889,17 @@ func DependencySatisfied(depStatus, depWorkOutcome string) bool {
 // mol-do-work formula stamps it on the work bead it closes, blocked or not —
 // and there gc.outcome is not a dispatch verdict, so its blocked work outcome
 // keeps withholding dependents.
+//
+// A scope body (gc.kind=scope, gc.scope_role=body) with no gc.outcome reads as
+// blocked whatever its gc.work_outcome. The empty-outcome fail-open above holds
+// for every other bead, but only the control dispatcher closes a scope body and
+// it always records a verdict, so a verdict-less body was closed out of band
+// while its scope was still running: its dependents (teardown,
+// workflow-finalize) wait until convergence records the verdict.
 func ReadinessWorkOutcome(metadata map[string]string) string {
+	if beadmeta.ScopeBodyAwaitingVerdict(metadata) {
+		return beadmeta.WorkOutcomeBlocked
+	}
 	if metadata[beadmeta.StepRefMetadataKey] != "" && metadata[beadmeta.OutcomeMetadataKey] == beadmeta.OutcomePass {
 		return ""
 	}
