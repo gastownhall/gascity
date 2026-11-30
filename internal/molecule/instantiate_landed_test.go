@@ -3,6 +3,7 @@ package molecule
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -267,5 +268,29 @@ func TestInstantiateLandedLookupBypassesCache(t *testing.T) {
 	roots := liveLandedRoots(t, backing)
 	if len(roots) != 1 || roots[0].ID != result.RootID {
 		t.Fatalf("live workflow roots in the backing store = %+v, want exactly the adopted root %q", roots, result.RootID)
+	}
+}
+
+func TestInstantiateFailsClosedWhenLandedLookupErrors(t *testing.T) {
+	enableGraphApplyForTest(t)
+	store := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplyLand)
+	lookupErr := errors.New("backing store unreachable")
+	store.FailLiveListsOnMetadataKey(beadmeta.InstantiationIDMetadataKey, lookupErr)
+
+	_, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), landedTestRecipe(), Options{})
+	if err == nil {
+		t.Fatal("Instantiate succeeded, want an error: without the lookup it cannot know whether the batch landed")
+	}
+	if !errors.Is(err, lookupErr) {
+		t.Fatalf("Instantiate error = %v, want it to wrap the lookup error", err)
+	}
+	if !strings.Contains(err.Error(), beadstest.GraphApplyTimeoutText) {
+		t.Fatalf("Instantiate error = %v, want it to carry the apply error %q", err, beadstest.GraphApplyTimeoutText)
+	}
+	if got := store.Calls(); got != 1 {
+		t.Fatalf("ApplyGraphPlan calls = %d, want 1 (no re-apply after a failed lookup)", got)
+	}
+	if roots := liveLandedRoots(t, store); len(roots) != 1 {
+		t.Fatalf("live workflow roots = %+v, want only the landed one: the sequential fallback must not run", roots)
 	}
 }
