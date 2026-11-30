@@ -249,3 +249,38 @@ func TestExecutePlannedStartsReprimesFreshIncarnationAfterDrain(t *testing.T) {
 		t.Fatalf("prompt_hash = %q, want hash of the current template prompt %q (previous incarnation stamped %q)", got, want, wake.oldHash)
 	}
 }
+
+// TestExecutePlannedStartsResumedIncarnationNudgesPromptOnce is the companion
+// to the fresh-activation pin: the same drained, previously primed bead with a
+// resumable continuation resumes that conversation, re-sends the prompt once
+// through the startup nudge only, and leaves the priming markers untouched.
+// It swaps the staleResumeKeyProbe package var, so it must not run in parallel.
+func TestExecutePlannedStartsResumedIncarnationNudgesPromptOnce(t *testing.T) {
+	stubTranscript(t, true)
+	wake := runDrainedPrimedWake(t, "thread-1")
+	start := wake.start
+
+	if want := "codex resume thread-1"; start.Command != want {
+		t.Fatalf("Start command = %q, want %q", start.Command, want)
+	}
+	if start.PromptSuffix != "" || start.PromptFlag != "" {
+		t.Fatalf("PromptSuffix = %q, PromptFlag = %q, want both empty on a resume", start.PromptSuffix, start.PromptFlag)
+	}
+	if got := promptOccurrences(start); got != 1 {
+		t.Fatalf("startup prompt occurrences across PromptSuffix/PromptFlag/Nudge = %d, want 1; cfg=%+v", got, start)
+	}
+	if !strings.Contains(start.Nudge, drainedPrimedPrompt) {
+		t.Fatalf("Nudge = %q, want the startup prompt re-sent in the resume nudge", start.Nudge)
+	}
+
+	updated, err := wake.store.Get(wake.sessionID)
+	if err != nil {
+		t.Fatalf("Get(session): %v", err)
+	}
+	if got := updated.Metadata["primed_at"]; got != wake.oldPrimedAt {
+		t.Fatalf("primed_at = %q, want the pre-wake value %q untouched on resume", got, wake.oldPrimedAt)
+	}
+	if got := updated.Metadata["prompt_hash"]; got != wake.oldHash {
+		t.Fatalf("prompt_hash = %q, want the pre-wake value %q untouched on resume", got, wake.oldHash)
+	}
+}
