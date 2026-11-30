@@ -9048,13 +9048,21 @@
             "description": "False on the first observation; true on the single emission after the episode outlives [daemon] drift_deferral_escalate_after.",
             "type": "boolean"
           },
+          "hold": {
+            "description": "What holds the restart back: work (open assigned work, named by work_bead_id) or pin (the operator's pin on a configured named session, which the reconciler never overrides).",
+            "enum": [
+              "work",
+              "pin"
+            ],
+            "type": "string"
+          },
           "pending_seconds": {
             "description": "Whole seconds the episode had been deferred when the event fired.",
             "format": "int64",
             "type": "integer"
           },
           "session_id": {
-            "description": "Canonical session bead ID of the deferred seat (also the envelope Subject).",
+            "description": "Canonical session bead ID of the deferred session (also the envelope Subject).",
             "type": "string"
           },
           "session_name": {
@@ -9062,11 +9070,11 @@
             "type": "string"
           },
           "template": {
-            "description": "Template of the seat.",
+            "description": "Template of the session.",
             "type": "string"
           },
           "work_bead_id": {
-            "description": "ID of the assigned work bead observed holding the restart back.",
+            "description": "ID of the assigned work bead observed holding the restart back; set only when hold is work.",
             "type": "string"
           }
         },
@@ -9074,7 +9082,7 @@
           "session_id",
           "template",
           "drifted_fields",
-          "work_bead_id",
+          "hold",
           "deferred_since",
           "pending_seconds",
           "escalated"

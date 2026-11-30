@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -53,6 +55,7 @@ func TestDecideRowConfigDrift(t *testing.T) {
 		alive, undesired bool
 		wantKind         string
 		wantReason       string
+		wantDue          time.Duration // a wait's requeue, from the pass
 	}{
 		{name: "a drift drains", meta: []string{"started_config_hash", stale}, alive: true, wantKind: intentDrainBegin, wantReason: decideDrainBegin + drainConfigDrift},
 		// The begin is idempotent (the A14 generator's shifted seed 296): a
@@ -70,7 +73,10 @@ func TestDecideRowConfigDrift(t *testing.T) {
 		{name: "recently attached-deferred waits", meta: []string{"started_config_hash", stale, "attached_config_drift_deferred_key", key, "attached_config_drift_deferred_at", rowAt(-3 * time.Minute)}, alive: true},
 		{name: "a stale attached deferral drains", meta: []string{"started_config_hash", stale, "attached_config_drift_deferred_key", key, "attached_config_drift_deferred_at", rowAt(-6 * time.Minute)}, alive: true, wantKind: intentDrainBegin, wantReason: decideDrainBegin + drainConfigDrift},
 		{name: "a pinned named row stamps", meta: append([]string{"started_config_hash", stale, "pin_awake", "true"}, named...), alive: true, wantKind: intentRowHeal, wantReason: decideDriftPinned},
-		{name: "a stamped pinned named row waits", meta: append([]string{"started_config_hash", stale, "pin_awake", "true", "config_drift_deferred_key", key, "config_drift_deferred_at", rowAt(-time.Hour)}, named...), alive: true},
+		{name: "a stamped pinned named row waits", meta: append([]string{"started_config_hash", stale, "pin_awake", "true", "config_drift_deferred_key", key, "config_drift_deferred_at", rowAt(-30 * time.Minute)}, named...), alive: true, wantDue: 30 * time.Minute},
+		{name: "a pinned named row past the horizon escalates", meta: append([]string{"started_config_hash", stale, "pin_awake", "true", "config_drift_deferred_key", key, "config_drift_deferred_at", rowAt(-61 * time.Minute)}, named...), alive: true, wantKind: intentRowHeal, wantReason: decideDriftEscalated},
+		{name: "a pinned named row under another drift key restarts its episode", meta: append([]string{"started_config_hash", stale, "pin_awake", "true", "config_drift_deferred_key", "v6:a:v6:b", "config_drift_deferred_at", rowAt(-2 * time.Hour), "config_drift_escalated_at", rowAt(-time.Hour)}, named...), alive: true, wantKind: intentRowHeal, wantReason: decideDriftPinned},
+		{name: "an escalated pinned named row waits", meta: append([]string{"started_config_hash", stale, "pin_awake", "true", "config_drift_deferred_key", key, "config_drift_deferred_at", rowAt(-2 * time.Hour), "config_drift_escalated_at", rowAt(-time.Hour)}, named...), alive: true},
 		{name: "a named row restarts in place", meta: append([]string{"started_config_hash", stale}, named...), alive: true, wantKind: intentDriftRestart, wantReason: decideDriftRestart},
 		{name: "a named row in use restarts, its effect deferring", meta: append([]string{"started_config_hash", stale}, named...), alive: true, pending: true, wantKind: intentDriftRestart, wantReason: decideDriftRestart},
 		{name: "a named launch-only drift relaunches", meta: slices.Concat([]string{"started_config_hash", stale}, launchOnly, named), alive: true, relaunch: true, wantKind: intentDriftRelaunch, wantReason: decideDriftRelaunch},
@@ -100,7 +106,7 @@ func TestDecideRowConfigDrift(t *testing.T) {
 		{name: "an undesired row", meta: []string{"started_config_hash", stale}, alive: true, undesired: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			it, _ := decideDrain(t, tc.meta, func(e *selectionEntry) {
+			it, next := decideDrain(t, tc.meta, func(e *selectionEntry) {
 				e.InDesired, e.Desired = !tc.undesired, desireKeep
 				if !tc.alive {
 					e.Liveness = livenessGone
@@ -125,6 +131,9 @@ func TestDecideRowConfigDrift(t *testing.T) {
 			if tc.wantKind == "" && drift || tc.wantKind != "" && (it.Kind != tc.wantKind || it.Reason != tc.wantReason) { // another arm may take a row A14 leaves
 				t.Fatalf("decideRow = (%q, %q) %v, want (%q, %q)", it.Kind, it.Reason, it.Patch, tc.wantKind, tc.wantReason)
 			}
+			if due := gatherNow.Add(tc.wantDue); tc.wantDue > 0 && !next.Equal(due) {
+				t.Fatalf("requeue at %v, want the horizon at %v", next, due)
+			}
 			switch tc.wantReason {
 			case decideDriftAttached:
 				if it.Patch["attached_config_drift_deferred_key"] != key || it.Patch["attached_config_drift_deferred_at"] != gatherNow.UTC().Format(time.RFC3339) {
@@ -133,6 +142,17 @@ func TestDecideRowConfigDrift(t *testing.T) {
 			case decideDriftPinned, decideDriftHeldWork:
 				if it.Patch["config_drift_deferred_key"] != key {
 					t.Fatalf("stamp %v, want key %q", it.Patch, key)
+				}
+				hold := api.ConfigDriftHoldWork
+				if tc.wantReason == decideDriftPinned {
+					hold = api.ConfigDriftHoldPin
+				}
+				if it.Event == nil || it.Event.Type != events.SessionConfigDriftDeferred || driftDeferredPayload(t, it.Event).Hold != hold {
+					t.Fatalf("stamp event %+v, want %s held by %s", it.Event, events.SessionConfigDriftDeferred, hold)
+				}
+			case decideDriftEscalated:
+				if p := driftDeferredPayload(t, it.Event); len(it.Patch) != 1 || it.Patch["config_drift_escalated_at"] == "" || !p.Escalated || p.Hold != api.ConfigDriftHoldPin {
+					t.Fatalf("escalation %v payload %+v, want the marker alone and an escalated pin hold", it.Patch, p)
 				}
 			case decideDriftResolved:
 				if _, ok := it.Patch["config_drift_escalated_at"]; len(it.Patch) != 5 || !ok {

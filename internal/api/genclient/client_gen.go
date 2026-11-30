@@ -828,6 +828,24 @@ func (e RunStepStatus) Valid() bool {
 	}
 }
 
+// Defines values for SessionConfigDriftDeferredPayloadHold.
+const (
+	Pin  SessionConfigDriftDeferredPayloadHold = "pin"
+	Work SessionConfigDriftDeferredPayloadHold = "work"
+)
+
+// Valid indicates whether the value is a known member of the SessionConfigDriftDeferredPayloadHold enum.
+func (e SessionConfigDriftDeferredPayloadHold) Valid() bool {
+	switch e {
+	case Pin:
+		return true
+	case Work:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SessionPendingClearedPayloadReason.
 const (
 	Replaced    SessionPendingClearedPayloadReason = "replaced"
@@ -5455,21 +5473,27 @@ type SessionConfigDriftDeferredPayload struct {
 	// Escalated False on the first observation; true on the single emission after the episode outlives [daemon] drift_deferral_escalate_after.
 	Escalated bool `json:"escalated"`
 
+	// Hold What holds the restart back: work (open assigned work, named by work_bead_id) or pin (the operator's pin on a configured named session, which the reconciler never overrides).
+	Hold SessionConfigDriftDeferredPayloadHold `json:"hold"`
+
 	// PendingSeconds Whole seconds the episode had been deferred when the event fired.
 	PendingSeconds int64 `json:"pending_seconds"`
 
-	// SessionId Canonical session bead ID of the deferred seat (also the envelope Subject).
+	// SessionId Canonical session bead ID of the deferred session (also the envelope Subject).
 	SessionId string `json:"session_id"`
 
 	// SessionName Runtime session name from the session bead metadata, when set.
 	SessionName *string `json:"session_name,omitempty"`
 
-	// Template Template of the seat.
+	// Template Template of the session.
 	Template string `json:"template"`
 
-	// WorkBeadId ID of the assigned work bead observed holding the restart back.
-	WorkBeadId string `json:"work_bead_id"`
+	// WorkBeadId ID of the assigned work bead observed holding the restart back; set only when hold is work.
+	WorkBeadId *string `json:"work_bead_id,omitempty"`
 }
+
+// SessionConfigDriftDeferredPayloadHold What holds the restart back: work (open assigned work, named by work_bead_id) or pin (the operator's pin on a configured named session, which the reconciler never overrides).
+type SessionConfigDriftDeferredPayloadHold string
 
 // SessionCreateBody defines model for SessionCreateBody.
 type SessionCreateBody struct {

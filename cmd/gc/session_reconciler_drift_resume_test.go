@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -612,24 +614,67 @@ func TestReconcileSessionBeads_ConfigDriftDefersPinnedNamedSession(t *testing.T)
 	if got.Metadata[namedSessionConfigDriftDeferredKeyMetadata] == "" {
 		t.Fatal("config_drift_deferred_key = empty, want pinned deferral recorded")
 	}
+
+	// PR #9378's scenario (AC-1): whatever the drift's breakdown, with or
+	// without launch-only sub-hashes on a provider that can relaunch, and with
+	// its activity 30 minutes stale on every pass, a pinned session's drift
+	// is never applied by the reconciler, however long it waits.
+	for _, bd := range []struct {
+		name string
+		old  func(*runtime.Config) // the stored breakdown's config; none when nil
+	}{
+		{name: "command-only", old: func(c *runtime.Config) { c.Command = "old-cmd" }},
+		{name: "mixed", old: func(c *runtime.Config) { c.Command, c.PreStart = "old-cmd", []string{"old-prestart"} }},
+		{name: "provision-only", old: func(c *runtime.Config) { c.PreStart = []string{"old-prestart"} }},
+		{name: "no breakdown"},
+	} {
+		for _, launchOnly := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s launch-only=%t", bd.name, launchOnly), func(t *testing.T) {
+				env, session, name, prior := pinnedConfigDriftEnv(t)
+				cur := templateParamsToConfig(env.desiredState[name])
+				meta := map[string]string{}
+				if bd.old != nil {
+					old := cur
+					bd.old(&old)
+					breakdown, err := json.Marshal(runtime.CoreFingerprintBreakdown(old))
+					if err != nil {
+						t.Fatalf("marshal breakdown: %v", err)
+					}
+					meta["core_hash_breakdown"] = string(breakdown)
+				}
+				if launchOnly {
+					meta["started_provision_hash"] = runtime.ProvisionFingerprint(cur)
+					meta["started_launch_hash"] = runtime.FingerprintVersion + ":old-launch"
+				}
+				env.setSessionMetadata(&session, meta)
+				for pass := range 8 {
+					env.sp.SetActivity(name, env.clk.Now().Add(-30*time.Minute))
+					got := env.reconcileFresh(t, session)
+					if !env.sp.IsRunning(name) || env.sp.CountCalls("Stop", name) != 0 || env.sp.CountCalls("Relaunch", name) != 0 || env.sp.CountCalls("Start", name) != 1 {
+						t.Fatalf("pass %d (%v in): running=%t stops=%d relaunches=%d starts=%d, want the one original start alone; stderr=%s", pass, time.Duration(pass)*30*time.Minute,
+							env.sp.IsRunning(name), env.sp.CountCalls("Stop", name), env.sp.CountCalls("Relaunch", name), env.sp.CountCalls("Start", name), env.stderr.String())
+					}
+					if ds := env.dt.get(session.ID); ds != nil {
+						t.Fatalf("pass %d: drain %+v of a pinned session", pass, ds)
+					}
+					if got.Metadata["started_config_hash"] != prior {
+						t.Fatalf("pass %d: started_config_hash = %q, want the pre-drift %q", pass, got.Metadata["started_config_hash"], prior)
+					}
+					if state := got.Metadata["state"]; state == string(sessionpkg.StateStartPending) || state == string(sessionpkg.StateCreating) {
+						t.Fatalf("pass %d: state = %q, want no config-drift reset while pinned", pass, state)
+					}
+					env.clk.Advance(30 * time.Minute)
+				}
+			})
+		}
+	}
 }
 
-// TestReconcileSessionBeads_PinnedCommandDriftAppliesAfterWindowQuiet proves the
-// end-to-end contract of issue #348 A on a PINNED named session:
-//
-//   - before the deferral window lapses the drift is NOT applied (the session
-//     keeps running and the deferral stamps are recorded), matching the existing
-//     pinned behavior;
-//   - after the window lapses AND the session is quiet, the Command drift is
-//     applied as a WARM relaunch: the launch-only path relaunches the agent in
-//     the existing box (Relaunch, not Stop+Start), the Core baseline
-//     (started_config_hash) is rebaselined toward the new Command, and the box
-//     stays alive.
-//
-// The quiet boundary is what keeps this safe: a pinned conversation is never
-// respawned mid-turn. The turn-boundary half is pinned by the unit test
-// TestShouldDeferPinnedNamedSessionConfigDriftBoundsCommandOnly.
-func TestReconcileSessionBeads_PinnedCommandDriftAppliesAfterWindowQuiet(t *testing.T) {
+// pinnedConfigDriftEnv is legacy's reconciler over a running pinned
+// configured named session whose Command drifted: the env, the session bead,
+// its runtime name and its pre-drift started_config_hash.
+func pinnedConfigDriftEnv(t *testing.T) (*reconcilerTestEnv, beads.Bead, string, string) {
+	t.Helper()
 	env := newReconcilerTestEnv(t)
 	env.cfg = &config.City{
 		Workspace: config.Workspace{Name: "test-city"},
@@ -649,24 +694,15 @@ func TestReconcileSessionBeads_PinnedCommandDriftAppliesAfterWindowQuiet(t *test
 		ResolvedProvider:        &config.ResolvedProvider{Name: "fake", Command: "new-cmd"},
 	}
 	env.desiredState[sessionName] = tp
-
-	session := env.createSessionBead(sessionName, "worker")
-	agentCfg := sessionCoreConfigForHashInfo(tp, env.sessionInfo(session.ID))
-	// Stored baseline = the running config with ONLY the launch half (Command)
-	// changed, so the provision hash matches and the launch hash differs —
-	// launch-only drift, which relaunches the agent in the warm box.
-	oldCfg := agentCfg
-	oldCfg.Command = "old-cmd"
-	if runtime.CoreFingerprint(oldCfg) == runtime.CoreFingerprint(agentCfg) {
-		t.Fatalf("test setup error: stored hash %q should differ from current %q", runtime.CoreFingerprint(oldCfg), runtime.CoreFingerprint(agentCfg))
+	oldRuntime := runtime.Config{Command: "old-cmd"}
+	prior := runtime.CoreFingerprint(oldRuntime)
+	if current := runtime.CoreFingerprint(templateParamsToConfig(tp)); prior == current {
+		t.Fatalf("test setup error: stored hash %q should differ from current %q", prior, current)
 	}
-	breakdownJSON, err := json.Marshal(runtime.CoreFingerprintBreakdown(oldCfg))
-	if err != nil {
-		t.Fatalf("marshal old breakdown: %v", err)
-	}
-	if err := env.sp.Start(context.Background(), sessionName, oldCfg); err != nil {
+	if err := env.sp.Start(context.Background(), sessionName, oldRuntime); err != nil {
 		t.Fatalf("Start(old runtime): %v", err)
 	}
+	session := env.createSessionBead(sessionName, "worker")
 	env.markSessionActive(&session)
 	env.setSessionMetadata(&session, map[string]string{
 		namedSessionMetadataKey:      "true",
@@ -674,80 +710,60 @@ func TestReconcileSessionBeads_PinnedCommandDriftAppliesAfterWindowQuiet(t *test
 		namedSessionModeMetadata:     "always",
 		"pin_awake":                  "true",
 		"session_key":                "prior-key",
-		"started_config_hash":        runtime.CoreFingerprint(oldCfg),
-		"started_provision_hash":     runtime.ProvisionFingerprint(oldCfg),
-		"started_launch_hash":        runtime.LaunchFingerprint(oldCfg),
-		"started_live_hash":          runtime.LiveFingerprint(oldCfg),
-		"core_hash_breakdown":        string(breakdownJSON),
+		"started_config_hash":        prior,
+		"started_live_hash":          runtime.LiveFingerprint(oldRuntime),
 	})
+	return env, session, sessionName, prior
+}
 
-	// Tick 1: the drift is observed and the bounded pinned-Command timer starts.
-	startsBefore := env.sp.CountCalls("Start", sessionName)
-	env.reconcile([]beads.Bead{session})
-	got, err := env.store.Get(session.ID)
-	if err != nil {
-		t.Fatalf("store.Get after tick 1: %v", err)
-	}
-	if got.Metadata[namedSessionConfigDriftDeferredKeyMetadata] == "" {
-		t.Fatal("tick 1: config_drift_deferred_key = empty, want the pinned-Command timer recorded")
-	}
-	if state := sessionpkg.State(got.Metadata["state"]); state != sessionpkg.StateActive && state != sessionpkg.StateAwake {
-		t.Fatalf("tick 1: state = %q, want active or awake (drift not applied before the window)", got.Metadata["state"])
-	}
-	if got.Metadata["started_config_hash"] != runtime.CoreFingerprint(oldCfg) {
-		t.Fatalf("tick 1: started_config_hash = %q, want preserved %q before the window", got.Metadata["started_config_hash"], runtime.CoreFingerprint(oldCfg))
-	}
-	if n := env.sp.CountCalls("Relaunch", sessionName); n != 0 {
-		t.Fatalf("tick 1: Relaunch calls = %d, want 0 before the window", n)
-	}
+// Kills legacy failing open on the pin (AC-1, AC-2): a pinned named
+// session's drift whose deferral write fails neither stops nor relaunches
+// nor resets the session, logs the error and records no
+// session.config_drift_deferred; the next pass over a healthy store writes
+// the stamp and records the episode's one first-observation event, its hold
+// the pin.
+func TestReconcileSessionBeads_PinnedConfigDriftStampWriteFailureNeverRecycles(t *testing.T) {
+	env, session, sessionName, prior := pinnedConfigDriftEnv(t)
+	rec := events.NewFake()
+	env.rec = rec
+	healthy := env.store
+	writeErr := errors.New("pinned deferral write failed")
+	env.store = driftEpisodeFailStore{Store: healthy, err: writeErr}
 
-	// Tick 2: past the window on a quiet session — the warm relaunch must run.
-	env.clk.Time = env.clk.Now().Add(namedSessionPinnedCommandDriftDeferralLimit + time.Minute)
-	session, err = env.store.Get(session.ID)
-	if err != nil {
-		t.Fatalf("reload session: %v", err)
-	}
-	env.reconcile([]beads.Bead{session})
-	got, err = env.store.Get(session.ID)
-	if err != nil {
-		t.Fatalf("store.Get after tick 2: %v", err)
-	}
-	if n := env.sp.CountCalls("Relaunch", sessionName); n != 1 {
-		t.Fatalf("tick 2: Relaunch calls = %d, want 1 (launch-only Command drift must relaunch in the warm box); stderr=%s", n, env.stderr.String())
-	}
-	if n := env.sp.CountCalls("Stop", sessionName); n != 0 {
-		t.Fatalf("tick 2: Stop calls = %d, want 0 (a launch-only drift must not destroy the box); stderr=%s", n, env.stderr.String())
-	}
-	if n := env.sp.CountCalls("Start", sessionName); n != startsBefore {
-		t.Fatalf("tick 2: Start calls = %d, want %d (relaunch must not re-Start)", n, startsBefore)
-	}
-	if rc := env.sp.LastRelaunchConfig(sessionName); rc == nil {
-		t.Fatal("tick 2: no Relaunch config recorded")
-	} else if rc.Command != agentCfg.Command {
-		t.Fatalf("tick 2: Relaunch config Command = %q, want %q", rc.Command, agentCfg.Command)
-	}
-	if got.Metadata["started_config_hash"] != runtime.CoreFingerprint(agentCfg) {
-		t.Fatalf("tick 2: started_config_hash = %q, want rebaselined %q", got.Metadata["started_config_hash"], runtime.CoreFingerprint(agentCfg))
-	}
+	got := env.reconcileFresh(t, session)
 	if !env.sp.IsRunning(sessionName) {
-		t.Fatalf("warm box %q is gone; a launch-only drift must relaunch in place, not destroy the box", sessionName)
+		t.Fatalf("pinned named session %q stopped after a failed deferral write; stderr=%s", sessionName, env.stderr.String())
+	}
+	if got.Metadata["started_config_hash"] != prior {
+		t.Fatalf("started_config_hash = %q, want the pre-drift %q", got.Metadata["started_config_hash"], prior)
+	}
+	if state := got.Metadata["state"]; state == string(sessionpkg.StateStartPending) || state == string(sessionpkg.StateCreating) {
+		t.Fatalf("state = %q, want no config-drift reset while pinned", state)
+	}
+	if got.Metadata[namedSessionConfigDriftDeferredAtMetadata] != "" {
+		t.Fatalf("config_drift_deferred_at = %q after a failed write, want unset", got.Metadata[namedSessionConfigDriftDeferredAtMetadata])
+	}
+	if !strings.Contains(env.stderr.String(), writeErr.Error()) {
+		t.Fatalf("stderr %q, want the failed write logged", env.stderr.String())
+	}
+	if evs := driftDeferredEvents(rec); len(evs) != 0 {
+		t.Fatalf("events %+v after a failed write, want none", evs)
 	}
 
-	// Tick 3: the rebaselined baseline matches, so the drift episode ends: the
-	// deferral stamps are cleared and no further relaunch is issued.
-	session, err = env.store.Get(session.ID)
-	if err != nil {
-		t.Fatalf("reload session before tick 3: %v", err)
+	env.store = healthy
+	env.clk.Advance(time.Minute)
+	got = env.reconcileFresh(t, session)
+	if !env.sp.IsRunning(sessionName) || got.Metadata["started_config_hash"] != prior {
+		t.Fatalf("after a healthy pass: running=%t started_config_hash=%q, want running on %q", env.sp.IsRunning(sessionName), got.Metadata["started_config_hash"], prior)
 	}
-	env.reconcile([]beads.Bead{session})
-	got, err = env.store.Get(session.ID)
-	if err != nil {
-		t.Fatalf("store.Get after tick 3: %v", err)
+	if got.Metadata[namedSessionConfigDriftDeferredAtMetadata] != env.clk.Now().UTC().Format(time.RFC3339) {
+		t.Fatalf("config_drift_deferred_at = %q, want the healthy pass", got.Metadata[namedSessionConfigDriftDeferredAtMetadata])
 	}
-	if got.Metadata[namedSessionConfigDriftDeferredKeyMetadata] != "" {
-		t.Fatalf("tick 3: config_drift_deferred_key = %q, want cleared once the baseline matches", got.Metadata[namedSessionConfigDriftDeferredKeyMetadata])
+	evs := driftDeferredEvents(rec)
+	if len(evs) != 1 {
+		t.Fatalf("events %+v after a healthy pass, want one first observation; stderr=%s", evs, env.stderr.String())
 	}
-	if n := env.sp.CountCalls("Relaunch", sessionName); n != 1 {
-		t.Fatalf("tick 3: Relaunch calls = %d, want still 1 (no re-relaunch once the baseline matches)", n)
+	if p := driftDeferredPayload(t, &evs[0]); p.Hold != driftHoldPin || p.WorkBeadID != "" || p.Escalated {
+		t.Fatalf("payload %+v, want a pin hold's first observation", p)
 	}
 }

@@ -44,14 +44,15 @@ const (
 //   - attached, or its attach unknown (SESS-552/553): the attached
 //     deferral stamp, throttled; A19 cancels a config-drift request;
 //   - attached-deferred under 5 minutes for this drift (SESS-554): defer;
-//   - a pinned named row (SESS-555): the deferral stamp, and never a
-//     restart; another named row is restarted in place (SESS-557), or
+//   - a pinned named row (SESS-555): never a restart, its hold signaled
+//     as a drift episode (driftHold) until an explicit reset, handoff or
+//     unpin applies the change; another named row is restarted in place (SESS-557), or
 //     relaunched for a launch-only drift its provider can relaunch
 //     (SESS-556), each effect deferring on the row's use (SESS-555);
 //   - a pending interaction (SESS-558): defer, A19's lenses canceling a
 //     cancelable drain;
 //   - open assigned work (SESS-559): defer the same way, the episode's
-//     first observation stamped and signaled (driftHeldWork, #8345);
+//     first observation stamped and signaled (driftHold, #8345);
 //   - a launch-only drift its provider can relaunch is relaunched (SESS-560),
 //     falling back to the drain;
 //   - otherwise the config-drift drain (SESS-561), unless a stop request is
@@ -97,16 +98,13 @@ func armConfigDrift(r *rowFacts) (intent, bool) {
 	case attachedConfigDriftDeferredAt(info, now, key):
 		return intent{}, false
 	case pinnedConfiguredNamedSessionKillProtected(info):
-		if info.ConfigDriftDeferredKey == key && info.ConfigDriftDeferredAt != "" {
-			return intent{}, false
-		}
-		return r.heal(intentRowHeal, decideDriftPinned, driftStamp(namedSessionConfigDriftDeferredAtMetadata, namedSessionConfigDriftDeferredKeyMetadata, key, now))
+		return r.driftHold(cfg, key, driftHold{Kind: driftHoldPin})
 	case isNamedSessionInfo(info):
 		return r.driftRestart(launchOnly)
 	case containsWakeReason(e.WakeReasons, WakePending) || active || driftRequestStands(r.row):
 		return intent{}, false
 	case e.AssignedWork != nil:
-		return r.driftHeldWork(cfg, key, e.AssignedWork.BeadID)
+		return r.driftHold(cfg, key, driftHold{Kind: driftHoldWork, WorkBeadID: e.AssignedWork.BeadID})
 	case launchOnly:
 		return r.driftRestart(true)
 	}
@@ -117,13 +115,13 @@ func armConfigDrift(r *rowFacts) (intent, bool) {
 	return r.drainBegin(drainConfigDrift, &events.Event{Type: events.SessionDraining, Actor: "gc", Subject: res.TP.DisplayName(), Message: "config drift detected", SessionID: info.ID})
 }
 
-// driftHeldWork is SESS-559's deferral over open work bead workBeadID,
-// signaled (#8345): the episode's first observation, and its one escalation
-// past the horizon, is a row heal carrying session.config_drift_deferred,
-// which the effect records only once the write lands; otherwise the episode
-// waits with no intent, so the arms after A14 still decide the row, and A14
-// requeued at the horizon.
-func (r *rowFacts) driftHeldWork(cfg runtime.Config, key, workBeadID string) (intent, bool) {
+// driftHold is a drift deferral under hold, signaled: SESS-559's open work
+// (#8345), or a pinned named row's pin (SESS-555). The episode's first
+// observation, and its one escalation past the horizon, is a row heal
+// carrying session.config_drift_deferred, which the effect records only once
+// the write lands; otherwise the episode waits with no intent, so the arms
+// after A14 still decide the row, and A14 requeued at the horizon.
+func (r *rowFacts) driftHold(cfg runtime.Config, key string, hold driftHold) (intent, bool) {
 	info, now := r.row.Info, r.w.Now
 	step := driftEpisode(info, key, now, driftDeferralHorizon(worldCfg(r.w)))
 	if step.Patch == nil {
@@ -133,11 +131,14 @@ func (r *rowFacts) driftHeldWork(cfg runtime.Config, key, workBeadID string) (in
 		return intent{}, false
 	}
 	reason := decideDriftHeldWork
-	if step.Escalated {
+	switch {
+	case step.Escalated:
 		reason = decideDriftEscalated
+	case hold.Kind == driftHoldPin:
+		reason = decideDriftPinned
 	}
 	it, ok := r.heal(intentRowHeal, reason, step.Patch)
-	ev := configDriftDeferredEvent(info, runtime.CoreFingerprintDriftFieldsFromJSON(info.CoreHashBreakdown, cfg), workBeadID, step.Since, now, step.Escalated)
+	ev := configDriftDeferredEvent(info, runtime.CoreFingerprintDriftFieldsFromJSON(info.CoreHashBreakdown, cfg), hold, step.Since, now, step.Escalated)
 	it.Event = &ev
 	return it, ok
 }

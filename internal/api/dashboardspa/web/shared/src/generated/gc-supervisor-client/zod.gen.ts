@@ -2037,11 +2037,12 @@ export const zSessionConfigDriftDeferredPayload = z.object({
     deferred_since: z.string(),
     drifted_fields: z.array(z.string()),
     escalated: z.boolean(),
+    hold: z.enum(['work', 'pin']),
     pending_seconds: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
     session_id: z.string(),
     session_name: z.string().optional(),
     template: z.string(),
-    work_bead_id: z.string()
+    work_bead_id: z.string().optional()
 });
 
 export const zSessionCreateBody = z.object({

@@ -28,8 +28,15 @@ type heldWorkDrift struct {
 
 func newHeldWorkDrift(t *testing.T) heldWorkDrift {
 	t.Helper()
+	return newDriftOver(t)
+}
+
+// newDriftOver is heldWorkDrift's drift key and breakdown for the row with
+// meta.
+func newDriftOver(t *testing.T, meta ...string) heldWorkDrift {
+	t.Helper()
 	tp := TemplateParams{TemplateName: "worker", Command: "run"}
-	cfg := sessionCoreConfigForHashInfo(tp, censusRowOf(t, drainRow()).Info)
+	cfg := sessionCoreConfigForHashInfo(tp, censusRowOf(t, drainRow(meta...)).Info)
 	old := cfg
 	old.Command = "old-run"
 	breakdown, err := json.Marshal(runtime.CoreFingerprintBreakdown(old))
@@ -146,9 +153,9 @@ func TestHeldWorkDriftFirstObservation(t *testing.T) {
 			}
 			ev := it.Event
 			p := driftDeferredPayload(t, ev)
-			want := api.SessionConfigDriftDeferredPayload{SessionID: "gc-1", SessionName: "s-gc-1", Template: "worker", DriftedFields: tc.wantFields, WorkBeadID: "gw-1", DeferredSince: now}
+			want := api.SessionConfigDriftDeferredPayload{SessionID: "gc-1", SessionName: "s-gc-1", Template: "worker", DriftedFields: tc.wantFields, Hold: api.ConfigDriftHoldWork, WorkBeadID: "gw-1", DeferredSince: now}
 			if p.SessionID != want.SessionID || p.SessionName != want.SessionName || p.Template != want.Template || !slices.Equal(p.DriftedFields, want.DriftedFields) ||
-				p.WorkBeadID != want.WorkBeadID || p.DeferredSince != want.DeferredSince || p.PendingSeconds != 0 || p.Escalated {
+				p.Hold != want.Hold || p.WorkBeadID != want.WorkBeadID || p.DeferredSince != want.DeferredSince || p.PendingSeconds != 0 || p.Escalated {
 				t.Fatalf("payload %+v, want %+v", p, want)
 			}
 			if ev.Subject != "gc-1" || ev.SessionID != "gc-1" || ev.Actor != "gc" || !ev.Ts.Equal(gatherNow) {
@@ -232,7 +239,7 @@ func TestSessionConfigDriftDeferredLegacyFirstObservation(t *testing.T) {
 		t.Fatalf("events %+v, want one first observation; stderr=%s", evs, env.stderr.String())
 	}
 	p := driftDeferredPayload(t, &evs[0])
-	if p.SessionID != sess.ID || p.Template != "worker" || p.WorkBeadID != work.ID || p.DeferredSince != start || p.PendingSeconds != 0 || p.Escalated {
+	if p.SessionID != sess.ID || p.Template != "worker" || p.Hold != api.ConfigDriftHoldWork || p.WorkBeadID != work.ID || p.DeferredSince != start || p.PendingSeconds != 0 || p.Escalated {
 		t.Fatalf("payload %+v, want session %s, template worker, work %s since %s", p, sess.ID, work.ID, start)
 	}
 	if evs[0].Subject != sess.ID || evs[0].SessionID != sess.ID || evs[0].Actor != "gc" || !evs[0].Ts.Equal(env.clk.Now()) {
@@ -472,6 +479,13 @@ func TestHeldWorkDriftKeepsItsSafety(t *testing.T) {
 // intent, and the settlement when it ran one.
 func (h heldWorkDrift) effect(t *testing.T, store *beads.MemStore, writer beads.Store) (intent, settlement) {
 	t.Helper()
+	return h.effectIn(t, store, writer, nil)
+}
+
+// effectIn is effect with entry's change to the row's allocation entry when
+// not nil.
+func (h heldWorkDrift) effectIn(t *testing.T, store *beads.MemStore, writer beads.Store, entry func(*selectionEntry)) (intent, settlement) {
+	t.Helper()
 	withoutA7(t)
 	k := rowKeyOf("gc-1")
 	w := &World{Now: gatherNow, Census: readCensus(t, gatherNow, censusLegs(rowLeg, store)), Mislabelled: map[rowKey]bool{}, CityPath: t.TempDir()}
@@ -480,6 +494,9 @@ func (h heldWorkDrift) effect(t *testing.T, store *beads.MemStore, writer beads.
 	w.LegStores = map[string]beads.Store{rowLeg: writer}
 	a := &allocDecision{Snapshot: &selectionSnapshot{Entries: map[rowKey]*selectionEntry{k: {Key: k, Liveness: livenessAlive}}}}
 	heldWorkEntry(a.Snapshot.Entries[k])
+	if entry != nil {
+		entry(a.Snapshot.Entries[k])
+	}
 	it, _ := decideRow(w, a, k)
 	if !effectSpecs[it.Kind].runs() {
 		return it, settlement{}
@@ -727,10 +744,10 @@ func TestSessionConfigDriftDeferredLegacyAndV2Agree(t *testing.T) {
 // driftDeferredShape is a session.config_drift_deferred event with its own
 // session, work bead and clock factored out.
 type driftDeferredShape struct {
-	Type, Actor, Message, Template, Fields string
-	SinceAgo                               time.Duration
-	PendingSeconds                         int64
-	Escalated                              bool
+	Type, Actor, Message, Template, Fields, Hold string
+	SinceAgo                                     time.Duration
+	PendingSeconds                               int64
+	Escalated                                    bool
 }
 
 // normalizeDriftDeferred is ev's shape, failing unless it names session id
@@ -745,9 +762,390 @@ func normalizeDriftDeferred(t *testing.T, ev events.Event, id, name, work string
 	if err != nil {
 		t.Fatalf("deferred_since %q: %v", p.DeferredSince, err)
 	}
-	msg := strings.ReplaceAll(strings.ReplaceAll(ev.Message, work, "<work>"), name, "<session>")
+	msg := strings.ReplaceAll(ev.Message, name, "<session>")
+	if work != "" {
+		msg = strings.ReplaceAll(msg, work, "<work>")
+	}
 	return driftDeferredShape{
-		Type: ev.Type, Actor: ev.Actor, Message: msg, Template: p.Template, Fields: strings.Join(p.DriftedFields, ","),
+		Type: ev.Type, Actor: ev.Actor, Message: msg, Template: p.Template, Fields: strings.Join(p.DriftedFields, ","), Hold: p.Hold,
 		SinceAgo: now.Sub(since), PendingSeconds: p.PendingSeconds, Escalated: p.Escalated,
+	}
+}
+
+// pinnedDriftMeta is a pinned configured named row's metadata (SESS-555).
+var pinnedDriftMeta = []string{"pin_awake", "true", "configured_named_session", "true", "configured_named_identity", "worker", "configured_named_mode", "always"}
+
+// pinnedDriftEntry takes the held-work row's open work away, leaving its pin
+// the drift's only hold.
+func pinnedDriftEntry(e *selectionEntry) { e.AssignedWork = nil }
+
+// newPinnedDrift is heldWorkDrift's world for a pinned configured named row
+// with no open work.
+func newPinnedDrift(t *testing.T) heldWorkDrift {
+	t.Helper()
+	return newDriftOver(t, pinnedDriftMeta...)
+}
+
+// pinnedDriftRow is the pinned row's metadata with its stored breakdown, then
+// meta.
+func (h heldWorkDrift) pinnedDriftRow(meta ...string) []string {
+	return slices.Concat(pinnedDriftMeta, []string{"core_hash_breakdown", h.breakdown}, meta)
+}
+
+// pinnedDriftLegacyEnv is pinnedConfigDriftEnv recording events, its
+// session's stored breakdown differing from the template's in Command alone:
+// the env, its recorder, the session bead, its runtime name and its
+// pre-drift started_config_hash.
+func pinnedDriftLegacyEnv(t *testing.T) (*reconcilerTestEnv, *events.Fake, beads.Bead, string, string) {
+	t.Helper()
+	env, sess, name, prior := pinnedConfigDriftEnv(t)
+	rec := events.NewFake()
+	env.rec = rec
+	old := templateParamsToConfig(env.desiredState[name])
+	old.Command = "old-cmd"
+	breakdown, err := json.Marshal(runtime.CoreFingerprintBreakdown(old))
+	if err != nil {
+		t.Fatalf("marshal breakdown: %v", err)
+	}
+	env.setSessionMetadata(&sess, map[string]string{"core_hash_breakdown": string(breakdown)})
+	return env, rec, sess, name, prior
+}
+
+// Kills a pinned named session's drift hold staying silent (AC-3): v2's A14
+// stamps the episode's key and start on its first observation, in a row heal
+// whose event holds by the pin, names the session, its template and the
+// drifted fields, names no work bead, and points at the explicit acts that
+// apply the change; legacy records the same event, up to its own session and
+// clock, and keeps the session running on its old config.
+func TestSessionConfigDriftDeferredPinnedFirstObservation(t *testing.T) {
+	h := newPinnedDrift(t)
+	now := gatherNow.UTC().Format(time.RFC3339)
+	it, _ := h.decideIn(t, nil, pinnedDriftEntry, nil, h.pinnedDriftRow()...)
+	if it.Kind != intentRowHeal || it.Reason != decideDriftPinned {
+		t.Fatalf("decideRow = (%q, %q) %v event %+v, want (%q, %q)", it.Kind, it.Reason, it.Patch, it.Event, intentRowHeal, decideDriftPinned)
+	}
+	if it.Patch["config_drift_deferred_key"] != h.key || it.Patch["config_drift_deferred_at"] != now {
+		t.Fatalf("stamp %v, want key %q at %s", it.Patch, h.key, now)
+	}
+	p := driftDeferredPayload(t, it.Event)
+	if p.SessionID != "gc-1" || p.SessionName != "s-gc-1" || p.Template != "worker" || !slices.Equal(p.DriftedFields, []string{"Command"}) ||
+		p.Hold != api.ConfigDriftHoldPin || p.WorkBeadID != "" || p.DeferredSince != now || p.PendingSeconds != 0 || p.Escalated {
+		t.Fatalf("payload %+v, want gc-1's first observation held by its pin over Command", p)
+	}
+	if strings.Contains(string(it.Event.Payload), "work_bead_id") {
+		t.Fatalf("payload %s names a work bead", it.Event.Payload)
+	}
+	for _, want := range []string{"s-gc-1", "Command", "pin", "gc session reset", "gc handoff", "gc session unpin"} {
+		if !strings.Contains(it.Event.Message, want) {
+			t.Fatalf("message %q, want %q", it.Event.Message, want)
+		}
+	}
+
+	env, rec, sess, name, prior := pinnedDriftLegacyEnv(t)
+	got := env.reconcileFresh(t, sess)
+	if !env.sp.IsRunning(name) || got.Metadata["started_config_hash"] != prior {
+		t.Fatalf("legacy: running=%t started_config_hash=%q, want running on %q", env.sp.IsRunning(name), got.Metadata["started_config_hash"], prior)
+	}
+	evs := driftDeferredEvents(rec)
+	if len(evs) != 1 {
+		t.Fatalf("legacy events %+v, want one first observation; stderr=%s", evs, env.stderr.String())
+	}
+	legacy := normalizeDriftDeferred(t, evs[0], sess.ID, name, "", env.clk.Now())
+	store := heldWorkStore(t, h.pinnedDriftRow()...)
+	_, s := h.effectIn(t, store, store, pinnedDriftEntry)
+	if len(s.Facts.Events) != 1 {
+		t.Fatalf("v2 settlement %v %q, events %+v; want one event", s.Outcome, s.Cause, s.Facts.Events)
+	}
+	v2 := normalizeDriftDeferred(t, s.Facts.Events[0], "gc-1", "s-gc-1", "", gatherNow)
+	if legacy != v2 || v2.Hold != api.ConfigDriftHoldPin || v2.Fields != "Command" {
+		t.Fatalf("legacy and v2 differ, or hold no pin over Command:\nlegacy %+v\nv2     %+v", legacy, v2)
+	}
+}
+
+// Kills a pinned episode that signals again, or escalates, under its horizon
+// (AC-4): v2's A14 writes nothing on an episode stamped under this drift key
+// and requeues the row at the horizon, default or configured; legacy's later
+// passes under the horizon write nothing and record nothing past the first
+// observation, the session running on its old config.
+func TestSessionConfigDriftDeferredPinnedWaitsUnderHorizon(t *testing.T) {
+	h := newPinnedDrift(t)
+	for _, tc := range []struct {
+		name    string
+		horizon string
+		age     time.Duration
+		wantDue time.Duration
+	}{
+		{name: "under the default horizon", age: 30 * time.Minute, wantDue: 30 * time.Minute},
+		{name: "a minute short of the default horizon", age: 59 * time.Minute, wantDue: time.Minute},
+		{name: "under a configured horizon", horizon: "15m", age: 10 * time.Minute, wantDue: 5 * time.Minute},
+	} {
+		t.Run("v2 "+tc.name, func(t *testing.T) {
+			city := &config.City{Daemon: config.DaemonConfig{DriftDeferralEscalateAfter: tc.horizon}}
+			it, next := h.decideIn(t, city, pinnedDriftEntry, nil, h.pinnedDriftRow("config_drift_deferred_key", h.key, "config_drift_deferred_at", rowAt(-tc.age))...)
+			if it.Kind != "" || it.Event != nil {
+				t.Fatalf("decideRow = (%q, %q) %v event %+v, want no intent", it.Kind, it.Reason, it.Patch, it.Event)
+			}
+			if due := gatherNow.Add(tc.wantDue); !next.Equal(due) {
+				t.Fatalf("requeue at %v, want the horizon at %v", next, due)
+			}
+		})
+	}
+	t.Run("legacy", func(t *testing.T) {
+		env, sess, name, prior := pinnedConfigDriftEnv(t)
+		rec := events.NewFake()
+		env.rec = rec
+		start := env.clk.Now().UTC().Format(time.RFC3339)
+		env.reconcileFresh(t, sess)
+		first, err := env.store.Get(sess.ID)
+		if err != nil {
+			t.Fatalf("Get(%s): %v", sess.ID, err)
+		}
+		for _, step := range []time.Duration{30 * time.Minute, 29 * time.Minute} {
+			env.clk.Advance(step)
+			got := env.reconcileFresh(t, sess)
+			if !env.sp.IsRunning(name) || got.Metadata["started_config_hash"] != prior {
+				t.Fatalf("running=%t started_config_hash=%q, want running on %q", env.sp.IsRunning(name), got.Metadata["started_config_hash"], prior)
+			}
+			for _, k := range []string{"config_drift_deferred_at", "config_drift_deferred_key", "config_drift_escalated_at"} {
+				if got.Metadata[k] != first.Metadata[k] {
+					t.Fatalf("%s = %q under the horizon, want %q unchanged", k, got.Metadata[k], first.Metadata[k])
+				}
+			}
+		}
+		evs := driftDeferredEvents(rec)
+		if len(evs) != 1 || first.Metadata["config_drift_deferred_at"] != start {
+			t.Fatalf("events %+v, stamp %q; want the first observation alone at %s", evs, first.Metadata["config_drift_deferred_at"], start)
+		}
+	})
+}
+
+// Kills a pinned episode that escalates never, more than once, or again
+// after a controller restart (AC-5): past the horizon v2's A14 writes the
+// escalation marker alone, its event escalated and held by the pin, and an
+// escalated episode waits; legacy escalates once past the horizon, keeping
+// its start, and neither a day of later passes nor a restarted controller
+// over the same store records anything more; a pre-upgrade stamp past the
+// horizon with no marker escalates once with no first observation; both
+// reconcilers record the same escalated event.
+func TestSessionConfigDriftDeferredPinnedEscalatesOnce(t *testing.T) {
+	h := newPinnedDrift(t)
+	now := gatherNow.UTC().Format(time.RFC3339)
+	stamped := func(age time.Duration, meta ...string) []string {
+		return h.pinnedDriftRow(append([]string{"config_drift_deferred_key", h.key, "config_drift_deferred_at", rowAt(-age)}, meta...)...)
+	}
+	for _, tc := range []struct {
+		name string
+		meta []string
+		age  time.Duration // an escalation's episode age; none when zero
+	}{
+		{name: "a minute past the horizon escalates", meta: stamped(61 * time.Minute), age: 61 * time.Minute},
+		{name: "a pre-upgrade stamp escalates", meta: stamped(3 * time.Hour), age: 3 * time.Hour},
+		{name: "an escalated episode waits", meta: stamped(2*time.Hour, "config_drift_escalated_at", rowAt(-time.Hour))},
+	} {
+		t.Run("v2 "+tc.name, func(t *testing.T) {
+			it, _ := h.decideIn(t, nil, pinnedDriftEntry, nil, tc.meta...)
+			if tc.age == 0 {
+				if it.Kind != "" || it.Event != nil {
+					t.Fatalf("decideRow = (%q, %q) %v event %+v, want no intent", it.Kind, it.Reason, it.Patch, it.Event)
+				}
+				return
+			}
+			if it.Kind != intentRowHeal || it.Reason != decideDriftEscalated {
+				t.Fatalf("decideRow = (%q, %q) %v, want (%q, %q)", it.Kind, it.Reason, it.Patch, intentRowHeal, decideDriftEscalated)
+			}
+			if len(it.Patch) != 1 || it.Patch["config_drift_escalated_at"] != now {
+				t.Fatalf("patch %v, want the escalation marker alone at %s", it.Patch, now)
+			}
+			p := driftDeferredPayload(t, it.Event)
+			if !p.Escalated || p.Hold != api.ConfigDriftHoldPin || p.WorkBeadID != "" || p.DeferredSince != gatherNow.Add(-tc.age).UTC().Format(time.RFC3339) || p.PendingSeconds != int64(tc.age/time.Second) {
+				t.Fatalf("payload %+v, want escalated by the pin since %v ago", p, tc.age)
+			}
+			for _, want := range []string{"s-gc-1", "gc session reset", "gc handoff", "gc session unpin"} {
+				if !strings.Contains(it.Event.Message, want) {
+					t.Fatalf("message %q, want %q", it.Event.Message, want)
+				}
+			}
+		})
+	}
+	t.Run("legacy", func(t *testing.T) {
+		env, rec, sess, name, prior := pinnedDriftLegacyEnv(t)
+		start := env.clk.Now()
+		env.reconcileFresh(t, sess)
+		env.clk.Advance(59 * time.Minute)
+		env.reconcileFresh(t, sess)
+		if n := len(driftDeferredEvents(rec)); n != 1 {
+			t.Fatalf("%d events under the horizon, want the first observation alone", n)
+		}
+		env.clk.Advance(2 * time.Minute)
+		got := env.reconcileFresh(t, sess)
+		evs := driftDeferredEvents(rec)
+		if len(evs) != 2 {
+			t.Fatalf("events %+v past the horizon, want one escalation; stderr=%s", evs, env.stderr.String())
+		}
+		p := driftDeferredPayload(t, &evs[1])
+		if !p.Escalated || p.Hold != api.ConfigDriftHoldPin || p.WorkBeadID != "" || p.DeferredSince != start.UTC().Format(time.RFC3339) || p.PendingSeconds != int64((61*time.Minute)/time.Second) {
+			t.Fatalf("escalation %+v, want escalated by the pin since %v", p, start)
+		}
+		if got.Metadata["config_drift_escalated_at"] != env.clk.Now().UTC().Format(time.RFC3339) || got.Metadata["config_drift_deferred_at"] != start.UTC().Format(time.RFC3339) {
+			t.Fatalf("metadata %v, want the marker at the pass and the start kept", got.Metadata)
+		}
+		legacy := normalizeDriftDeferred(t, evs[1], sess.ID, name, "", env.clk.Now())
+		store := heldWorkStore(t, stamped(61*time.Minute)...)
+		_, s := h.effectIn(t, store, store, pinnedDriftEntry)
+		if len(s.Facts.Events) != 1 {
+			t.Fatalf("v2 settlement %v %q, events %+v; want one event", s.Outcome, s.Cause, s.Facts.Events)
+		}
+		if v2 := normalizeDriftDeferred(t, s.Facts.Events[0], "gc-1", "s-gc-1", "", gatherNow); legacy != v2 {
+			t.Fatalf("legacy and v2 escalations differ:\nlegacy %+v\nv2     %+v", legacy, v2)
+		}
+
+		env.clk.Advance(24 * time.Hour)
+		env.reconcileFresh(t, sess)
+		env.dt = newDrainTracker() // a restarted controller: fresh in-memory state over the same store and runtime
+		env.clk.Advance(time.Hour)
+		got = env.reconcileFresh(t, sess)
+		if n := len(driftDeferredEvents(rec)); n != 2 {
+			t.Fatalf("%d events after a day and a restart, want no repeat", n)
+		}
+		if !env.sp.IsRunning(name) || got.Metadata["started_config_hash"] != prior {
+			t.Fatalf("running=%t started_config_hash=%q, want running on %q", env.sp.IsRunning(name), got.Metadata["started_config_hash"], prior)
+		}
+	})
+	t.Run("legacy pre-upgrade stamp", func(t *testing.T) {
+		probe, _, probeSess, _, _ := pinnedDriftLegacyEnv(t)
+		key := probe.reconcileFresh(t, probeSess).Metadata["config_drift_deferred_key"]
+		if key == "" {
+			t.Fatal("probe pass stamped no drift key")
+		}
+		env, rec, sess, name, prior := pinnedDriftLegacyEnv(t)
+		since := env.clk.Now().Add(-3 * time.Hour).UTC().Format(time.RFC3339)
+		env.setSessionMetadata(&sess, map[string]string{"config_drift_deferred_key": key, "config_drift_deferred_at": since})
+		got := env.reconcileFresh(t, sess)
+		evs := driftDeferredEvents(rec)
+		if len(evs) != 1 {
+			t.Fatalf("events %+v, want one escalation and no first observation; stderr=%s", evs, env.stderr.String())
+		}
+		if p := driftDeferredPayload(t, &evs[0]); !p.Escalated || p.Hold != api.ConfigDriftHoldPin || p.DeferredSince != since || p.PendingSeconds != int64((3*time.Hour)/time.Second) {
+			t.Fatalf("payload %+v, want escalated by the pin since %s", p, since)
+		}
+		if got.Metadata["config_drift_escalated_at"] != env.clk.Now().UTC().Format(time.RFC3339) || got.Metadata["config_drift_deferred_at"] != since {
+			t.Fatalf("metadata %v, want the marker at the pass and the pre-upgrade start kept", got.Metadata)
+		}
+		env.clk.Advance(time.Hour)
+		got = env.reconcileFresh(t, sess)
+		if n := len(driftDeferredEvents(rec)); n != 1 || !env.sp.IsRunning(name) || got.Metadata["started_config_hash"] != prior {
+			t.Fatalf("after a later pass: %d events, running=%t, hash=%q; want 1, running on %q", n, env.sp.IsRunning(name), got.Metadata["started_config_hash"], prior)
+		}
+	})
+}
+
+// Kills a pinned episode that outlives its drift key (AC-6), or a stamp that
+// is not this key's read as one (AC-3): v2's A14 restarts the episode at the
+// pass under another key's stamp, an unparseable one or a future one,
+// clearing the escalation marker, its event a first observation held by the
+// pin; legacy, whose config drifts again after an escalated episode,
+// restamps under the new key, clears the marker and records one new first
+// observation, the session still running on its pre-drift config.
+func TestSessionConfigDriftDeferredPinnedNewKeyRestartsEpisode(t *testing.T) {
+	h := newPinnedDrift(t)
+	now := gatherNow.UTC().Format(time.RFC3339)
+	for _, tc := range []struct {
+		name string
+		meta []string
+	}{
+		{name: "another drift key's escalated episode", meta: []string{"config_drift_deferred_key", "v6:a:v6:b", "config_drift_deferred_at", rowAt(-2 * time.Hour), "config_drift_escalated_at", rowAt(-time.Hour)}},
+		{name: "a stamp that does not parse", meta: []string{"config_drift_deferred_key", h.key, "config_drift_deferred_at", "yesterday", "config_drift_escalated_at", rowAt(-time.Hour)}},
+		{name: "a stamp in the future", meta: []string{"config_drift_deferred_key", h.key, "config_drift_deferred_at", rowAt(time.Hour)}},
+	} {
+		t.Run("v2 "+tc.name, func(t *testing.T) {
+			it, _ := h.decideIn(t, nil, pinnedDriftEntry, nil, h.pinnedDriftRow(tc.meta...)...)
+			if it.Kind != intentRowHeal || it.Reason != decideDriftPinned || it.Patch["config_drift_deferred_at"] != now || it.Patch["config_drift_deferred_key"] != h.key {
+				t.Fatalf("decideRow = (%q, %q) %v, want the episode restamped under %q at the pass", it.Kind, it.Reason, it.Patch, h.key)
+			}
+			if marker, ok := it.Patch["config_drift_escalated_at"]; !ok || marker != "" {
+				t.Fatalf("patch %v, want the escalation marker cleared", it.Patch)
+			}
+			if p := driftDeferredPayload(t, it.Event); p.Escalated || p.Hold != api.ConfigDriftHoldPin || p.DeferredSince != now || p.PendingSeconds != 0 {
+				t.Fatalf("payload %+v, want a first observation held by the pin", p)
+			}
+		})
+	}
+	t.Run("legacy", func(t *testing.T) {
+		env, rec, sess, name, prior := pinnedDriftLegacyEnv(t)
+		env.reconcileFresh(t, sess)
+		env.clk.Advance(2 * time.Hour)
+		escalated := env.reconcileFresh(t, sess)
+		if n := len(driftDeferredEvents(rec)); n != 2 || escalated.Metadata["config_drift_escalated_at"] == "" {
+			t.Fatalf("%d events, marker %q; want an escalated first episode", n, escalated.Metadata["config_drift_escalated_at"])
+		}
+		tp := env.desiredState[name]
+		tp.Command = "newer-cmd"
+		tp.ResolvedProvider = &config.ResolvedProvider{Name: "fake", Command: "newer-cmd"}
+		env.desiredState[name] = tp
+		env.cfg.Agents[0].StartCommand = "newer-cmd"
+		env.clk.Advance(time.Minute)
+		got := env.reconcileFresh(t, sess)
+		if !env.sp.IsRunning(name) || got.Metadata["started_config_hash"] != prior {
+			t.Fatalf("running=%t started_config_hash=%q, want running on %q", env.sp.IsRunning(name), got.Metadata["started_config_hash"], prior)
+		}
+		if key := got.Metadata["config_drift_deferred_key"]; key == escalated.Metadata["config_drift_deferred_key"] || !strings.HasPrefix(key, prior+":") {
+			t.Fatalf("key %q, want a new key under %s, not %q", key, prior, escalated.Metadata["config_drift_deferred_key"])
+		}
+		if got.Metadata["config_drift_deferred_at"] != env.clk.Now().UTC().Format(time.RFC3339) || got.Metadata["config_drift_escalated_at"] != "" {
+			t.Fatalf("metadata %v, want the episode restamped at the pass and its marker cleared", got.Metadata)
+		}
+		evs := driftDeferredEvents(rec)
+		if len(evs) != 3 {
+			t.Fatalf("events %+v, want one new first observation; stderr=%s", evs, env.stderr.String())
+		}
+		if p := driftDeferredPayload(t, &evs[2]); p.Escalated || p.Hold != api.ConfigDriftHoldPin || p.DeferredSince != env.clk.Now().UTC().Format(time.RFC3339) {
+			t.Fatalf("payload %+v, want the new episode's first observation held by the pin", p)
+		}
+	})
+}
+
+// Kills v2 applying a pinned session's drift on any path (AC-1): whatever its
+// episode's age or escalation, its breakdown, a pending interaction, or a
+// launch-only drift on a provider that can relaunch, A14 never restarts,
+// relaunches or drains a pinned named row.
+func TestPinnedConfigDriftNeverRecyclesInV2(t *testing.T) {
+	h := newPinnedDrift(t)
+	cfg := sessionCoreConfigForHashInfo(TemplateParams{TemplateName: "worker", Command: "run"}, censusRowOf(t, drainRow(pinnedDriftMeta...)).Info)
+	launchOnly := []string{"started_provision_hash", runtime.ProvisionFingerprint(cfg), "started_launch_hash", runtime.FingerprintVersion + ":old-launch"}
+	episodes := map[string][]string{
+		"unstamped":                nil,
+		"stamped 30m ago":          {"config_drift_deferred_key", h.key, "config_drift_deferred_at", rowAt(-30 * time.Minute)},
+		"stamped past the horizon": {"config_drift_deferred_key", h.key, "config_drift_deferred_at", rowAt(-61 * time.Minute)},
+		"escalated a day ago":      {"config_drift_deferred_key", h.key, "config_drift_deferred_at", rowAt(-36 * time.Hour), "config_drift_escalated_at", rowAt(-24 * time.Hour)},
+	}
+	for name, episode := range episodes {
+		for _, breakdown := range []bool{false, true} {
+			for _, relaunch := range []bool{false, true} {
+				for _, pending := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s breakdown=%t launch-only=%t pending=%t", name, breakdown, relaunch, pending), func(t *testing.T) {
+						meta := slices.Concat(pinnedDriftMeta, episode)
+						if breakdown {
+							meta = append(meta, "core_hash_breakdown", h.breakdown)
+						}
+						if relaunch {
+							meta = append(meta, launchOnly...)
+						}
+						it, _ := h.decideIn(t, nil, func(e *selectionEntry) {
+							pinnedDriftEntry(e)
+							if pending {
+								e.WakeReasons = []WakeReason{WakePending}
+							}
+						}, func(w *World) {
+							if relaunch {
+								w.Env.SP = runtime.NewFake() // a RelaunchProvider
+							}
+						}, meta...)
+						if it.Kind == intentDriftRestart || it.Kind == intentDriftRelaunch || it.Kind == intentDrainBegin {
+							t.Fatalf("decideRow = (%q, %q) %v, want a pinned row never recycled", it.Kind, it.Reason, it.Patch)
+						}
+					})
+				}
+			}
+		}
 	}
 }

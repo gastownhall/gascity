@@ -20,7 +20,13 @@ func newSessionPinCmd(stdout, stderr io.Writer) *cobra.Command {
 
 Pinning does not clear suspend holds or other hard blockers. If the target is
 a configured named session that has not been materialized yet, pin creates its
-canonical bead so the reconciler can start it when unblocked.`,
+canonical bead so the reconciler can start it when unblocked.
+
+A pinned configured named session is never restarted for config drift: it
+keeps running its old config, and the reconciler signals the hold once with a
+session.config_drift_deferred event, escalated once more if it outlives
+[daemon] drift_deferral_escalate_after. Apply the change with gc session reset,
+gc handoff from the session, or gc session unpin.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			if cmdSessionPin(args, stdout, stderr, jsonOutput) != 0 {
