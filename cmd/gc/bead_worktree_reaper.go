@@ -143,6 +143,7 @@ func reapClosedBeadWorktrees(
 	}
 
 	wtRoot := workdir.WorktreesRoot(cityPath)
+	repos := newRigRepos(cityPath)
 
 	for rigName, store := range rigStores {
 		if store == nil {
@@ -168,7 +169,7 @@ func reapClosedBeadWorktrees(
 			fmt.Fprintf(stderr, "reapClosedBeadWorktrees: listing worktrees for rig %s (%s): %v\n", rigName, rigRoot, err) //nolint:errcheck
 			continue
 		}
-		outOfRoot := outOfRootWorktrees{cfg: cfg, cityPath: cityPath}
+		outOfRoot := outOfRootWorktrees{cfg: cfg, cityPath: cityPath, wtRoot: wtRoot, rigName: rigName, repos: repos}
 		livenessByPath := make(map[string]worktreeLiveness, len(worktreeLivenessResults))
 		for _, wl := range worktreeLivenessResults {
 			livenessByPath[wl.Path] = wl

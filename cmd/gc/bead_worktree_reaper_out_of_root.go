@@ -12,6 +12,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/pathutil"
+	"github.com/gastownhall/gascity/internal/sling"
 )
 
 // Why the reaper keeps a worktree outside the rig's .gc/worktrees/<rig>/ root
@@ -20,6 +21,7 @@ const (
 	reapReasonUnattributed      = "unattributed"       // the worktree's name carries no bead ID
 	reapReasonLookupFailed      = "lookup failed"      // the rig's store did not return the named bead
 	reapReasonOwnershipUnproven = "ownership unproven" // the closed bead's work-dir metadata does not name the worktree
+	reapReasonForeignStore      = "foreign store"      // the bead belongs to a rig of another repository
 )
 
 // outOfRootVerdict is what the reaper does with one worktree outside the
@@ -39,13 +41,51 @@ type outOfRootVerdict struct {
 type outOfRootWorktrees struct {
 	cfg      *config.City
 	cityPath string
+	wtRoot   string // the city worktree root holding each rig's .gc/worktrees/<rig>/
+	rigName  string // the rig whose pass this is
+	repos    rigRepos
+}
+
+// rigRepos resolves, once per reap run, the repository identity (absolute
+// git common dir) of each rig checkout. Rigs whose checkouts share a common
+// dir list the same worktrees, and each judges its own.
+type rigRepos struct {
+	cityPath string
+	byRig    map[string]string // rig name -> normalized common dir; "" when unresolved
+}
+
+func newRigRepos(cityPath string) rigRepos {
+	return rigRepos{cityPath: cityPath, byRig: map[string]string{}}
+}
+
+// commonDir returns rig's normalized git common dir, or "" when it cannot be
+// resolved.
+func (r rigRepos) commonDir(rig *config.Rig) string {
+	if dir, ok := r.byRig[rig.Name]; ok {
+		return dir
+	}
+	dir := ""
+	if path := resolveCustodyPath(r.cityPath, rig.Path); path != "" {
+		if common, err := git.New(path).CommonDir(); err == nil {
+			dir = pathutil.NormalizePathForCompare(common)
+		}
+	}
+	r.byRig[rig.Name] = dir
+	return dir
+}
+
+// shareRepo reports whether rigs a and b are checkouts of one repository. An
+// unresolved identity never matches, so the tree is reported, not ignored.
+func (r rigRepos) shareRepo(a, b *config.Rig) bool {
+	dir := r.commonDir(a)
+	return dir != "" && dir == r.commonDir(b)
 }
 
 // classify decides what the reaper does with path, looking beads up with get
 // in the rig's store. A verdict that neither ignores nor keeps path names
 // the closed bead that owns it: a reap candidate.
 func (o outOfRootWorktrees) classify(path string, get func(id string) (beads.Bead, error)) outOfRootVerdict {
-	if o.sharedCheckout(path) {
+	if o.sharedCheckout(path) || o.inSiblingRoot(path) {
 		return outOfRootVerdict{ignore: true}
 	}
 	// Attribution reads the leaf only: with no root to bound it, a parent
@@ -53,6 +93,12 @@ func (o outOfRootWorktrees) classify(path string, get func(id string) (beads.Bea
 	beadID := extractBeadIDFromWorktreeName(o.cfg, filepath.Base(path))
 	if beadID == "" {
 		return outOfRootVerdict{reason: reapReasonUnattributed}
+	}
+	if owner := o.prefixRig(beadID); owner != nil {
+		if o.repos.shareRepo(o.rig(), owner) {
+			return outOfRootVerdict{ignore: true}
+		}
+		return outOfRootVerdict{beadID: beadID, reason: reapReasonForeignStore, detail: "bead belongs to rig " + owner.Name}
 	}
 	b, err := get(beadID)
 	switch {
@@ -64,6 +110,48 @@ func (o outOfRootWorktrees) classify(path string, get func(id string) (beads.Bea
 		return outOfRootVerdict{beadID: beadID, reason: reapReasonOwnershipUnproven}
 	}
 	return outOfRootVerdict{beadID: beadID}
+}
+
+// rig returns the configured rig whose pass this is.
+func (o outOfRootWorktrees) rig() *config.Rig {
+	for i := range o.cfg.Rigs {
+		if o.cfg.Rigs[i].Name == o.rigName {
+			return &o.cfg.Rigs[i]
+		}
+	}
+	return &config.Rig{Name: o.rigName}
+}
+
+// prefixRig returns the other rig whose store beadID's prefix routes to, or
+// nil when the prefix is this rig's own or no other rig's.
+func (o outOfRootWorktrees) prefixRig(beadID string) *config.Rig {
+	prefix := sling.BeadPrefixForCity(o.cfg, beadID)
+	if prefix == "" || strings.EqualFold(o.rig().EffectivePrefix(), prefix) {
+		return nil
+	}
+	for i := range o.cfg.Rigs {
+		rig := &o.cfg.Rigs[i]
+		if rig.Name != o.rigName && strings.EqualFold(rig.EffectivePrefix(), prefix) {
+			return rig
+		}
+	}
+	return nil
+}
+
+// inSiblingRoot reports whether path lies under another rig's
+// .gc/worktrees/<rig>/ root while that rig shares this rig's repository:
+// that rig's own pass judges it.
+func (o outOfRootWorktrees) inSiblingRoot(path string) bool {
+	for i := range o.cfg.Rigs {
+		rig := &o.cfg.Rigs[i]
+		if rig.Name == o.rigName || !pathutil.PathWithin(filepath.Join(o.wtRoot, rig.Name), path) {
+			continue
+		}
+		if o.repos.shareRepo(o.rig(), rig) {
+			return true
+		}
+	}
+	return false
 }
 
 // sharedCheckout reports whether path is the city, a configured rig checkout,

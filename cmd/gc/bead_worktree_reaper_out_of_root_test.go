@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 )
 
@@ -40,9 +41,9 @@ func protectedFor(report reapReport, path string) []reapDecision {
 }
 
 // assertKeptAndProtected fails unless path is still on disk, was protected
-// exactly once in report with a reason accepted by wantReason, and has the
-// wantEvents reap_skipped events recorded so far.
-func assertKeptAndProtected(t *testing.T, report reapReport, fake *events.Fake, path string, wantReason func(string) bool, wantEvents int, stderr string) {
+// exactly once in report with a reason accepted by wantReason, and has had
+// exactly one reap_skipped event recorded, carrying that reason.
+func assertKeptAndProtected(t *testing.T, report reapReport, fake *events.Fake, path string, wantReason func(string) bool, stderr string) {
 	t.Helper()
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("worktree %s removed or unstattable: %v\nstderr:\n%s", path, err, stderr)
@@ -57,8 +58,8 @@ func assertKeptAndProtected(t *testing.T, report reapReport, fake *events.Fake, 
 		t.Fatalf("Protected for %s = %+v, want one decision with the expected reason\nstderr:\n%s", path, got, stderr)
 	}
 	reasons := skipReasonsFor(t, fake, path)
-	if len(reasons) != wantEvents {
-		t.Fatalf("reap_skipped reasons for %s = %q, want %d event(s)", path, reasons, wantEvents)
+	if len(reasons) != 1 {
+		t.Fatalf("reap_skipped reasons for %s = %q, want exactly one event", path, reasons)
 	}
 	for _, r := range reasons {
 		if !wantReason(r) {
@@ -120,7 +121,7 @@ func TestReapClosedBeadWorktrees_ReapsLegacyWorkDirOutsideGcRoot(t *testing.T) {
 			report := reapClosedBeadWorktrees(cityPath, reapTestConfig(rigRoot), map[string]beads.Store{reapTestRigName: store}, nil, false, fake, newReapSkipTracker(), &stderr)
 
 			if !tc.wantReaped {
-				assertKeptAndProtected(t, report, fake, wt, tc.wantReason, 1, stderr.String())
+				assertKeptAndProtected(t, report, fake, wt, tc.wantReason, stderr.String())
 				return
 			}
 			if len(report.Reaped) != 1 || report.Reaped[0].BeadID != "ga-legacy1" {
@@ -150,7 +151,7 @@ func TestReapClosedBeadWorktrees_ProtectsUnattributedOutOfRootWorktree(t *testin
 	for pass := 1; pass <= 2; pass++ {
 		var stderr bytes.Buffer
 		report := reapClosedBeadWorktrees(cityPath, cfg, map[string]beads.Store{reapTestRigName: store}, nil, false, fake, skips, &stderr)
-		assertKeptAndProtected(t, report, fake, foreign, reasonIs("unattributed"), 1, stderr.String())
+		assertKeptAndProtected(t, report, fake, foreign, reasonIs("unattributed"), stderr.String())
 		if len(report.Protected) != 1 || report.Protected[0].BeadID != "" {
 			t.Fatalf("pass %d: Protected = %+v, want only the unattributed tree, with no bead", pass, report.Protected)
 		}
@@ -228,7 +229,7 @@ func TestReapClosedBeadWorktrees_OutOfRootNeedsOwnershipProof(t *testing.T) {
 					t.Fatalf("worktree %s still present after reap (stat err=%v)", wt, err)
 				}
 			case tc.wantReason != "":
-				assertKeptAndProtected(t, report, fake, wt, reasonIs(tc.wantReason), 1, stderr.String())
+				assertKeptAndProtected(t, report, fake, wt, reasonIs(tc.wantReason), stderr.String())
 				if got := protectedFor(report, wt)[0].BeadID; got != beadID {
 					t.Fatalf("protected BeadID = %q, want %q", got, beadID)
 				}
@@ -241,5 +242,78 @@ func TestReapClosedBeadWorktrees_OutOfRootNeedsOwnershipProof(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestReapClosedBeadWorktrees_ProtectsOutOfRootWorktreeOfForeignStore: a
+// worktree registered in this rig's repo whose leaf names a bead of another
+// rig, whose repository is a different one, cannot be judged from this rig's
+// store, so it is never removed, even when that rig's bead names it. It is
+// reported as foreign store, once across passes.
+func TestReapClosedBeadWorktrees_ProtectsOutOfRootWorktreeOfForeignStore(t *testing.T) {
+	cityPath, rigRoot := initReapRig(t)
+	otherRoot := filepath.Join(t.TempDir(), "other")
+	mustGit(t, "", "-c", "init.defaultBranch=main", "init", otherRoot)
+	wt := addOutOfRootWorktree(t, rigRoot, filepath.Join(t.TempDir(), "agent", "worktrees", "ob-frn001"))
+	cfg := reapTestConfig(rigRoot)
+	cfg.Rigs = append(cfg.Rigs, config.Rig{Name: "orig", Path: otherRoot, Prefix: "ob"})
+	stores := map[string]beads.Store{
+		reapTestRigName: beads.NewMemStoreFrom(1, nil, nil),
+		"orig": beads.NewMemStoreFrom(1, []beads.Bead{{
+			ID: "ob-frn001", Status: "closed", Metadata: map[string]string{"work_dir": wt},
+		}}, nil),
+	}
+	injectLiveness(t, liveWorktreeState{scanned: true})
+	fake := events.NewFake()
+	skips := newReapSkipTracker()
+
+	for pass := 1; pass <= 2; pass++ {
+		var stderr bytes.Buffer
+		report := reapClosedBeadWorktrees(cityPath, cfg, stores, nil, false, fake, skips, &stderr)
+		assertKeptAndProtected(t, report, fake, wt, reasonIs("foreign store"), stderr.String())
+		if len(report.Protected) != 1 || report.Protected[0].BeadID != "ob-frn001" || report.Protected[0].Rig != reapTestRigName {
+			t.Fatalf("pass %d: Protected = %+v, want only the foreign-store tree, in rig %s", pass, report.Protected, reapTestRigName)
+		}
+	}
+}
+
+// TestReapClosedBeadWorktrees_SiblingRigSharingTheRepoJudgesItsOwnTrees: a
+// rig whose checkout is a worktree of this rig's repository lists the same
+// worktrees. This rig's pass stays silent about that rig's trees, both those
+// whose leaf carries its prefix and those under its .gc/worktrees root, and
+// the sibling's own pass reaps them.
+func TestReapClosedBeadWorktrees_SiblingRigSharingTheRepoJudgesItsOwnTrees(t *testing.T) {
+	cityPath, rigRoot := initReapRig(t)
+	siblingRoot := addOutOfRootWorktree(t, rigRoot, filepath.Join(t.TempDir(), "sibling"))
+	outOfRoot := addOutOfRootWorktree(t, rigRoot, filepath.Join(t.TempDir(), "agent", "worktrees", "sr-shr001"))
+	inSiblingRoot := addOutOfRootWorktree(t, rigRoot, filepath.Join(cityPath, ".gc", "worktrees", "srig", "sr-shr002-fix", "worktree"))
+	cfg := reapTestConfig(rigRoot)
+	cfg.Rigs = append(cfg.Rigs, config.Rig{Name: "srig", Path: siblingRoot, Prefix: "sr"})
+	stores := map[string]beads.Store{
+		reapTestRigName: beads.NewMemStoreFrom(1, nil, nil),
+		"srig": beads.NewMemStoreFrom(1, []beads.Bead{
+			{ID: "sr-shr001", Status: "closed", Metadata: map[string]string{"work_dir": outOfRoot}},
+			{ID: "sr-shr002", Status: "closed"},
+		}, nil),
+	}
+	injectLiveness(t, liveWorktreeState{scanned: true})
+
+	var stderr bytes.Buffer
+	report := reapClosedBeadWorktrees(cityPath, cfg, stores, nil, false, events.Discard, nil, &stderr)
+
+	if len(report.Protected) != 0 {
+		t.Fatalf("Protected = %+v, want none\nstderr:\n%s", report.Protected, stderr.String())
+	}
+	got := map[string]string{}
+	for _, d := range report.Reaped {
+		got[d.BeadID] = d.Rig
+	}
+	if len(report.Reaped) != 2 || got["sr-shr001"] != "srig" || got["sr-shr002"] != "srig" {
+		t.Fatalf("Reaped = %+v, want sr-shr001 and sr-shr002, each by srig\nstderr:\n%s", report.Reaped, stderr.String())
+	}
+	for _, wt := range []string{outOfRoot, inSiblingRoot} {
+		if _, err := os.Stat(wt); !os.IsNotExist(err) {
+			t.Fatalf("worktree %s still present after reap (stat err=%v)", wt, err)
+		}
 	}
 }
