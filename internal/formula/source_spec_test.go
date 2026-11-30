@@ -223,10 +223,10 @@ path = "check.sh"
 	if converge.Metadata["gc.source_step_spec"] != "" {
 		t.Fatalf("ralph control still has inline source spec")
 	}
-	if hasRecipeDep(recipe.Deps, finalizer.ID, reviewSpec.ID, "blocks") {
+	if hasBlockingRecipeDep(recipe.Deps, finalizer.ID, reviewSpec.ID) {
 		t.Fatalf("workflow finalizer should not block on retry spec bead %s", reviewSpec.ID)
 	}
-	if hasRecipeDep(recipe.Deps, finalizer.ID, convergeSpec.ID, "blocks") {
+	if hasBlockingRecipeDep(recipe.Deps, finalizer.ID, convergeSpec.ID) {
 		t.Fatalf("workflow finalizer should not block on ralph spec bead %s", convergeSpec.ID)
 	}
 }
@@ -280,9 +280,9 @@ func findRecipeStepByID(steps []RecipeStep, id string) *RecipeStep {
 	return nil
 }
 
-func hasRecipeDep(deps []RecipeDep, stepID, dependsOnID, depType string) bool {
+func hasBlockingRecipeDep(deps []RecipeDep, stepID, dependsOnID string) bool {
 	for _, dep := range deps {
-		if dep.StepID == stepID && dep.DependsOnID == dependsOnID && dep.Type == depType {
+		if dep.StepID == stepID && dep.DependsOnID == dependsOnID && dep.Type == "blocks" {
 			return true
 		}
 	}
