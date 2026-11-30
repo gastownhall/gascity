@@ -3,6 +3,7 @@ package sling
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -182,4 +183,104 @@ func TestWorkflowForceReplacement(t *testing.T) {
 	requireStatus(t, deps.Store, old.ID, "closed")
 	requireStatus(t, deps.Store, step.ID, "closed")
 	requireStatus(t, deps.Store, oldConvoy, "closed")
+}
+
+// interleavingClaimStore claims step the first time the subtree of rootID is
+// read after a second workflow root exists: a worker claiming the superseded
+// root's step while the replacement is being minted.
+type interleavingClaimStore struct {
+	beads.Store
+	rootID, step string
+	claimed      bool
+}
+
+func (s *interleavingClaimStore) ListByMetadata(filters map[string]string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	if !s.claimed && filters["gc.root_bead_id"] == s.rootID {
+		roots, err := s.Store.ListByMetadata(map[string]string{"gc.kind": "workflow"}, 0, beads.WithBothTiers)
+		if err != nil {
+			return nil, err
+		}
+		if len(roots) > 1 {
+			s.claimed = true
+			inProgress := "in_progress"
+			if err := s.Update(s.step, beads.UpdateOpts{Status: &inProgress}); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return s.Store.ListByMetadata(filters, limit, opts...)
+}
+
+// subtreeReadFailStore fails every read of rootID's subtree.
+type subtreeReadFailStore struct {
+	beads.Store
+	rootID string
+}
+
+func (s subtreeReadFailStore) ListByMetadata(filters map[string]string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	if filters["gc.root_bead_id"] == s.rootID {
+		return nil, errors.New("subtree read refused")
+	}
+	return s.Store.ListByMetadata(filters, limit, opts...)
+}
+
+// TestWorkflowForceClaimInterleaving pins #8707's exclusion: --force never
+// closes a held step nor leaves a second live root, whether the step was held
+// before the relaunch or claimed while the replacement was minted, and an
+// unreadable superseded subtree refuses the replacement with an error.
+func TestWorkflowForceClaimInterleaving(t *testing.T) {
+	requireRefusedKeepingOld := func(t *testing.T, store beads.Store, oldID string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("forced DoSling error = nil, want the replacement refused")
+		}
+		if live := liveGraphV2Roots(t, store); len(live) != 1 || live[0].ID != oldID {
+			t.Fatalf("live graph roots = %+v, want only the original %s", live, oldID)
+		}
+	}
+
+	t.Run("held before force", func(t *testing.T) {
+		deps := graphV2ConvoyFirstSlingTestConfig(t)
+		source, old, _ := launchConvoyFirst(t, deps)
+		step := firstStep(t, deps.Store, old.ID)
+		inProgress := "in_progress"
+		if err := deps.Store.Update(step.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := forceRelaunch(deps, source)
+		requireRefusedKeepingOld(t, deps.Store, old.ID, err)
+		var held *WorkflowReplacementHeldError
+		if !errors.As(err, &held) || held.WorkflowID != old.ID || len(held.HeldSteps) != 1 || held.HeldSteps[0] != step.ID {
+			t.Fatalf("forced DoSling error = %v, want WorkflowReplacementHeldError naming %s/%s", err, old.ID, step.ID)
+		}
+		requireStatus(t, deps.Store, step.ID, "in_progress")
+	})
+
+	t.Run("claimed while the replacement is minted", func(t *testing.T) {
+		raw := beads.NewMemStore()
+		deps := withStore(graphV2ConvoyFirstSlingTestConfig(t), raw)
+		source, old, _ := launchConvoyFirst(t, deps)
+		step := firstStep(t, raw, old.ID)
+		wrapped := &interleavingClaimStore{Store: raw, rootID: old.ID, step: step.ID}
+		deps = withStore(deps, wrapped)
+		_, err := forceRelaunch(deps, source)
+		requireRefusedKeepingOld(t, raw, old.ID, err)
+		var held *WorkflowReplacementHeldError
+		if !errors.As(err, &held) {
+			t.Fatalf("forced DoSling error = %v, want WorkflowReplacementHeldError", err)
+		}
+		requireStatus(t, raw, step.ID, "in_progress")
+	})
+
+	t.Run("unreadable superseded subtree", func(t *testing.T) {
+		raw := beads.NewMemStore()
+		deps := withStore(graphV2ConvoyFirstSlingTestConfig(t), raw)
+		source, old, _ := launchConvoyFirst(t, deps)
+		deps = withStore(deps, subtreeReadFailStore{Store: raw, rootID: old.ID})
+		_, err := forceRelaunch(deps, source)
+		requireRefusedKeepingOld(t, raw, old.ID, err)
+		if !strings.Contains(err.Error(), "subtree read refused") {
+			t.Fatalf("forced DoSling error = %v, want the read failure reported", err)
+		}
+	})
 }
