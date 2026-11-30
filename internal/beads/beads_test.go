@@ -248,6 +248,10 @@ func TestReadinessWorkOutcomeWithholdsVerdictlessScopeBody(t *testing.T) {
 		{"verdict-less scope body", scopeBody(nil), false},
 		{"scope body with whitespace outcome", scopeBody(map[string]string{beadmeta.OutcomeMetadataKey: " "}), false},
 		{"scope body with work outcome but no verdict", scopeBody(map[string]string{beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeShipped}), false},
+		{"scope body passed", scopeBody(map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass}), true},
+		{"scope body failed", scopeBody(map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomeFail}), true},
+		{"scope body skipped", scopeBody(map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped}), true},
+		{"scope body canceled", scopeBody(map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomeCanceled}), true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

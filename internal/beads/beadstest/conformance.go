@@ -941,6 +941,25 @@ func RunStoreTestsWithOptions(t *testing.T, newStore func() beads.Store, opts Op
 		}
 	})
 
+	t.Run("ReadyIncludesDependentOfSettledScopeBody", func(t *testing.T) {
+		// Once the body carries any gc.outcome verdict its scope has settled,
+		// so teardown runs after a pass, an abort, a skip or a cancel.
+		for _, outcome := range []string{beadmeta.OutcomePass, beadmeta.OutcomeFail, beadmeta.OutcomeSkipped, beadmeta.OutcomeCanceled} {
+			t.Run(outcome, func(t *testing.T) {
+				s := newStore()
+				got := readyAfterClosingScopeBody(t, s, map[string]string{
+					beadmeta.KindMetadataKey:      beadmeta.KindScope,
+					beadmeta.ScopeRoleMetadataKey: beadmeta.ScopeRoleBody,
+					beadmeta.StepRefMetadataKey:   "mol-scoped-work.body",
+					beadmeta.OutcomeMetadataKey:   outcome,
+				})
+				if len(got) != 1 || got[0].Title != "dependent" {
+					t.Fatalf("Ready() = %v, want [dependent]: a scope body closed with gc.outcome=%s must satisfy its dependent", titlesOf(got), outcome)
+				}
+			})
+		}
+	})
+
 	t.Run("ReadyIncludesDependentWhenBlockerPassedDespiteWorkOutcomeBlocked", func(t *testing.T) {
 		s := newStore()
 		blocker, err := s.Create(beads.Bead{Title: "blocker", Type: "task"})
