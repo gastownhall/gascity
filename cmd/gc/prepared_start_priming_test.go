@@ -1,10 +1,17 @@
 package main
 
 import (
+	"context"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/gastownhall/gascity/internal/agent"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/session/sessiontest"
 )
@@ -85,5 +92,144 @@ func TestPreparedStartPromptDelivered(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+const (
+	drainedPrimedPrompt    = "You observe the rig. Patrol open work, then drain."
+	drainedPrimedHintNudge = "Check your hook, then act."
+	drainedPrimedOldPrompt = "An older observer prompt."
+)
+
+// drainedPrimedWake is one planned start of a drained session bead whose
+// previous incarnation was primed, run through executePlannedStartsTraced.
+type drainedPrimedWake struct {
+	store       beads.Store
+	sessionID   string
+	start       runtime.Config
+	commitTime  time.Time
+	oldPrimedAt string
+	oldHash     string
+}
+
+// runDrainedPrimedWake seeds an asleep, drained, previously primed session for
+// a Codex-shaped template (prompt by argv, resume by subcommand, no
+// session-id flag) and wakes it once. sessionKey "" is a fresh activation; a
+// non-empty key is a resumable continuation.
+func runDrainedPrimedWake(t *testing.T, sessionKey string) drainedPrimedWake {
+	t.Helper()
+	sp := runtime.NewFake()
+	store := beads.NewMemStore()
+	clk := &clock.Fake{Time: time.Date(2026, 8, 13, 4, 58, 47, 0, time.UTC)}
+	oldPrimedAt := clk.Time.Add(-time.Hour).Format(time.RFC3339)
+	oldHash := sessionpkg.PromptHash(drainedPrimedOldPrompt)
+	tp := TemplateParams{
+		Command:      "codex",
+		SessionName:  "observer",
+		TemplateName: "observer",
+		WorkDir:      t.TempDir(),
+		Prompt:       drainedPrimedPrompt,
+		Hints:        agent.StartupHints{Nudge: drainedPrimedHintNudge},
+		ResolvedProvider: &config.ResolvedProvider{
+			Name:        "codex",
+			Command:     "codex",
+			PromptMode:  "arg",
+			ResumeFlag:  "resume",
+			ResumeStyle: "subcommand",
+		},
+	}
+	meta := map[string]string{
+		"session_name":        "observer",
+		"template":            "observer",
+		"state":               "asleep",
+		"sleep_reason":        "drained",
+		"started_config_hash": "previous-start",
+		"primed_at":           oldPrimedAt,
+		"prompt_hash":         oldHash,
+		"generation":          "1",
+		"instance_token":      "previous-token",
+	}
+	if sessionKey != "" {
+		meta["session_key"] = sessionKey
+	}
+	session, err := store.Create(beads.Bead{
+		Title:    "observer",
+		Type:     sessionBeadType,
+		Labels:   []string{sessionBeadLabel},
+		Metadata: meta,
+	})
+	if err != nil {
+		t.Fatalf("Create(session): %v", err)
+	}
+
+	woken := executePlannedStartsTraced(
+		context.Background(),
+		[]startCandidate{{info: sessiontest.SeedBead(t, session), tp: tp, order: 0}},
+		&config.City{Agents: []config.Agent{{Name: "observer"}}},
+		map[string]TemplateParams{"observer": tp},
+		sp,
+		store,
+		"",
+		t.TempDir(),
+		clk,
+		events.Discard,
+		5*time.Second,
+		ioDiscard{},
+		ioDiscard{},
+		nil,
+		withStartStabilityWaiter(immediateStartStabilityWaiter),
+		withSessionStaleKeyDetectionWaiter(immediateSessionStaleKeyDetectionWaiter),
+	)
+	if woken != 1 {
+		t.Fatalf("woken = %d, want 1", woken)
+	}
+
+	var starts []runtime.Config
+	for _, call := range sp.Calls {
+		if call.Method == "Start" && call.Name == "observer" {
+			starts = append(starts, call.Config)
+		}
+	}
+	if len(starts) != 1 {
+		t.Fatalf("Start calls for observer = %d, want exactly 1; calls=%#v", len(starts), sp.Calls)
+	}
+	return drainedPrimedWake{
+		store:       store,
+		sessionID:   session.ID,
+		start:       starts[0],
+		commitTime:  clk.Now(),
+		oldPrimedAt: oldPrimedAt,
+		oldHash:     oldHash,
+	}
+}
+
+// promptOccurrences counts the startup prompt across every channel a launch
+// can carry it on, so a duplicate submission on any pair of channels shows.
+func promptOccurrences(cfg runtime.Config) int {
+	return strings.Count(cfg.PromptSuffix, drainedPrimedPrompt) +
+		strings.Count(cfg.PromptFlag, drainedPrimedPrompt) +
+		strings.Count(cfg.Nudge, drainedPrimedPrompt)
+}
+
+// TestExecutePlannedStartsReprimesFreshIncarnationAfterDrain pins #5238's
+// fresh-activation scenario: a drained bead that still carries the previous
+// incarnation's priming markers, woken with no continuation key, launches a
+// fresh provider conversation that carries the startup prompt exactly once.
+// The launch decides delivery from the resume key, never from primed_at.
+func TestExecutePlannedStartsReprimesFreshIncarnationAfterDrain(t *testing.T) {
+	wake := runDrainedPrimedWake(t, "")
+	start := wake.start
+
+	if strings.Contains(start.Command, "resume") {
+		t.Fatalf("Start command = %q, want a fresh launch with no resume subcommand", start.Command)
+	}
+	if got := promptOccurrences(start); got != 1 {
+		t.Fatalf("startup prompt occurrences across PromptSuffix/PromptFlag/Nudge = %d, want 1; cfg=%+v", got, start)
+	}
+	if !strings.Contains(start.PromptSuffix, drainedPrimedPrompt) {
+		t.Fatalf("PromptSuffix = %q, want the startup prompt on the fresh launch's argv", start.PromptSuffix)
+	}
+	if got := start.Env[startupPromptDeliveredEnv]; got != "1" {
+		t.Fatalf("Env[%s] = %q, want %q", startupPromptDeliveredEnv, got, "1")
 	}
 }
