@@ -932,7 +932,7 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 	if !isGraph {
 		return run()
 	}
-	return withSourceWorkflowLaunchLock(context.Background(), deps, beadID, opts.Force, runGraph)
+	return withSourceWorkflowLaunchLock(context.Background(), deps, beadID, formulaName, opts.Force, runGraph)
 }
 
 // slingPlainBead handles plain bead routing (no formula).
@@ -1775,7 +1775,13 @@ func rollbackSourceWorkflowReplacement(launch pendingSourceWorkflowLaunch, store
 	return rollbackErr
 }
 
-func withSourceWorkflowLaunchLock(ctx context.Context, deps SlingDeps, sourceBeadID string, force bool, fn func() (pendingSourceWorkflowLaunch, error)) (SlingResult, error) {
+// withSourceWorkflowLaunchLock launches a source workflow under the source
+// bead's launch lock. Without force it refuses while a live root of the
+// source holds it: a gc.source_bead_id root, the previous workflow_id, or a
+// convoy-first root of the same formulaName (its only edge is the synthetic
+// input convoy), so a batch launch sees the same root set a single launch
+// does (#8707).
+func withSourceWorkflowLaunchLock(ctx context.Context, deps SlingDeps, sourceBeadID, formulaName string, force bool, fn func() (pendingSourceWorkflowLaunch, error)) (SlingResult, error) {
 	sourceBeadID = sourceworkflow.NormalizeSourceBeadID(sourceBeadID)
 	if sourceBeadID == "" {
 		launch, err := fn()
@@ -1813,11 +1819,22 @@ func withSourceWorkflowLaunchLock(ctx context.Context, deps SlingDeps, sourceBea
 				depsTracef(deps, "source-workflow prelaunch-direct-skip source=%s workflow=%s reason=%s", sourceBeadID, previousWorkflowID, reason)
 			}
 		}
-		if len(blockingRoots) > 0 {
-			if !force {
+		if !force {
+			ids := blockingWorkflowIDs(blockingRoots)
+			convoyRoots, err := liveConvoyTrackedWorkflowRoots(deps.Store, deps.GraphStore, sourceBeadID, formulaName)
+			if err != nil {
+				return fmt.Errorf("list convoy-tracked live workflows for %s: %w", sourceBeadID, err)
+			}
+			for _, root := range convoyRoots {
+				if !slices.Contains(ids, root.ID) {
+					ids = append(ids, root.ID)
+				}
+			}
+			if len(blockingRoots) > 0 || len(convoyRoots) > 0 {
+				slices.Sort(ids)
 				return &sourceworkflow.ConflictError{
 					SourceBeadID: sourceBeadID,
-					WorkflowIDs:  blockingWorkflowIDs(blockingRoots),
+					WorkflowIDs:  ids,
 				}
 			}
 		}
@@ -2067,7 +2084,7 @@ func attachBatchFormula(ctx context.Context, opts SlingOpts, deps SlingDeps, chi
 	if !isGraph {
 		return run()
 	}
-	return withSourceWorkflowLaunchLock(ctx, deps, child.ID, opts.Force, runGraph)
+	return withSourceWorkflowLaunchLock(ctx, deps, child.ID, formulaName, opts.Force, runGraph)
 }
 
 func isGraphSlingFormula(ctx context.Context, formulaName string, searchPaths []string, vars map[string]string) (bool, error) {

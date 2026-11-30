@@ -3314,7 +3314,7 @@ func TestSourceWorkflowLaunchRollbackRestoresSourceRouting(t *testing.T) {
 	deps = withStore(deps, store)
 	a := config.Agent{Name: "polecat", MaxActiveSessions: intPtr(5)}
 
-	_, err = withSourceWorkflowLaunchLock(context.Background(), deps, source.ID, false, func() (pendingSourceWorkflowLaunch, error) {
+	_, err = withSourceWorkflowLaunchLock(context.Background(), deps, source.ID, "", false, func() (pendingSourceWorkflowLaunch, error) {
 		return pendingGraphWorkflowLaunch(root.ID, source.ID, source.ID, "", a, "batch", "graph-work", deps), nil
 	})
 	if err == nil || !strings.Contains(err.Error(), "not visible") {

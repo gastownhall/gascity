@@ -72,6 +72,7 @@ go_test(
         "source_workflow_supersede_test.go",
         "store_identity_guard_test.go",
         "testenv_import_test.go",
+        "workflow_attachment_guards_test.go",
         "zz_boolptr_test.go",
     ],
     data = glob(["*.go"]),
