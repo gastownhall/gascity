@@ -3253,6 +3253,68 @@ func TestWithSessionCreateMetadata(t *testing.T) {
 	})
 }
 
+// failingProjectIDWriteStore fails every write that would stamp the requested
+// real_world_app_project_id: the bead create and any metadata batch carrying
+// it.
+type failingProjectIDWriteStore struct {
+	beads.Store
+	projectID string
+}
+
+func (s *failingProjectIDWriteStore) Create(b beads.Bead) (beads.Bead, error) {
+	if b.Metadata["real_world_app_project_id"] == s.projectID {
+		return beads.Bead{}, fmt.Errorf("injected failure: create carries project id %q", s.projectID)
+	}
+	return s.Store.Create(b)
+}
+
+func (s *failingProjectIDWriteStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	if kvs["real_world_app_project_id"] == s.projectID {
+		return fmt.Errorf("injected failure: metadata batch carries project id %q", s.projectID)
+	}
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+// TestHandleSessionCreateMetadataWriteFailureFailsRequest checks that an
+// async create whose project id the store rejects fails closed: the request
+// ends in request.failed with error code create_failed, and no
+// request.result.session.create is emitted for it.
+func TestHandleSessionCreateMetadataWriteFailureFailsRequest(t *testing.T) {
+	assertCreateFailed := func(t *testing.T, h http.Handler, fs *fakeState, body string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, newPostRequest(cityURL(fs, "/sessions"), strings.NewReader(body)))
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("create status = %d, want %d; body: %s", w.Code, http.StatusAccepted, w.Body.String())
+		}
+		accepted := decodeAsyncAccepted(t, w.Body)
+		success, failure := waitForSessionCreateResult(t, fs.eventProv, accepted.RequestID)
+		if success != nil {
+			t.Fatalf("create result emitted for session %s, want request.failed", success.Session.ID)
+		}
+		if failure == nil {
+			t.Fatal("neither create result nor request.failed observed")
+		}
+		if failure.ErrorCode != "create_failed" {
+			t.Fatalf("request.failed error code = %q, want %q", failure.ErrorCode, "create_failed")
+		}
+	}
+
+	t.Run("agent", func(t *testing.T) {
+		fs := newSessionFakeState(t)
+		fs.cityBeadStore = &failingProjectIDWriteStore{Store: fs.cityBeadStore, projectID: "myrig"}
+		h := newTestCityHandlerWith(t, fs, New(fs))
+		assertCreateFailed(t, h, fs, `{"kind":"agent","name":"myrig/worker","alias":"sky","async":true,"project_id":"myrig"}`)
+	})
+
+	t.Run("provider", func(t *testing.T) {
+		fs := newSessionFakeStateWithOptions(t)
+		fs.cityBeadStore = &failingProjectIDWriteStore{Store: fs.cityBeadStore, projectID: "alpha"}
+		h := newTestCityHandlerWith(t, fs, New(fs))
+		assertCreateFailed(t, h, fs, `{"kind":"provider","name":"test-agent","project_id":"alpha","options":{"permission_mode":"plan"}}`)
+	})
+}
+
 func TestHandleSessionCreateAsyncAcceptsInlineMessage(t *testing.T) {
 	fs := newSessionFakeState(t)
 	srv := New(fs)
