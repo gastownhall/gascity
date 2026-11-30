@@ -1122,6 +1122,10 @@ only — propagates closure across the `gc.source_bead_id` chain. Failures
 intentionally leave parent source beads open for investigation. A scope
 body closed without a verdict is not an outcome to aggregate: the finalize
 stays pending and the root stays open until the body's verdict is recorded.
+A settled body is graded like an `abort_scope` member: `pass`, `skipped` and
+`canceled` are terminal non-failures, while `fail` — and any verdict no
+release writes — fails the workflow, naming the body in the source bead's
+`gc.failure_subject`.
 
 **Teardown is post-settlement.** Teardown work
 (`gc.scope_role = "teardown"`) is the one part of a workflow that outlives
