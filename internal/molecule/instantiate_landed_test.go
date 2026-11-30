@@ -3,6 +3,7 @@ package molecule
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -37,9 +38,17 @@ func enableGraphApplyForTest(t *testing.T) {
 // landedTestRecipe, across both tiers.
 func liveLandedRoots(t *testing.T, store beads.Store) []beads.Bead {
 	t.Helper()
+	roots, err := openWorkflowRoots(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return roots
+}
+
+func openWorkflowRoots(store beads.Store) ([]beads.Bead, error) {
 	all, err := store.List(beads.ListQuery{Status: "open", TierMode: beads.TierBoth, AllowScan: true})
 	if err != nil {
-		t.Fatalf("listing open beads: %v", err)
+		return nil, fmt.Errorf("listing open beads: %w", err)
 	}
 	var roots []beads.Bead
 	for _, b := range all {
@@ -47,7 +56,7 @@ func liveLandedRoots(t *testing.T, store beads.Store) []beads.Bead {
 			roots = append(roots, b)
 		}
 	}
-	return roots
+	return roots, nil
 }
 
 func TestInstantiateAdoptsLandedGraphApplyAfterTimeout(t *testing.T) {
@@ -292,5 +301,71 @@ func TestInstantiateFailsClosedWhenLandedLookupErrors(t *testing.T) {
 	}
 	if roots := liveLandedRoots(t, store); len(roots) != 1 {
 		t.Fatalf("live workflow roots = %+v, want only the landed one: the sequential fallback must not run", roots)
+	}
+}
+
+func TestInstantiateRefusesAmbiguousLandedAttempts(t *testing.T) {
+	enableGraphApplyForTest(t)
+	store := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplyLandTwice)
+
+	_, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), landedTestRecipe(), Options{})
+	if err == nil {
+		t.Fatal("Instantiate succeeded, want an error naming both landed roots")
+	}
+	roots := liveLandedRoots(t, store)
+	if len(roots) != 2 {
+		t.Fatalf("live workflow roots = %+v, want the two landed roots and nothing more", roots)
+	}
+	for _, root := range roots {
+		if !strings.Contains(err.Error(), root.ID) {
+			t.Fatalf("Instantiate error = %v, want it to name root %s", err, root.ID)
+		}
+	}
+	if got := store.Calls(); got != 1 {
+		t.Fatalf("ApplyGraphPlan calls = %d, want 1 (no re-apply over ambiguous landed roots)", got)
+	}
+}
+
+// failLandedRootsStore stamps molecule_failed on every root an
+// ApplyGraphPlan call lands, modeling a landed batch already marked failed.
+type failLandedRootsStore struct {
+	*beadstest.LandingGraphApplyStore
+}
+
+func (s *failLandedRootsStore) ApplyGraphPlan(ctx context.Context, plan *beads.GraphApplyPlan) (*beads.GraphApplyResult, error) {
+	result, err := s.LandingGraphApplyStore.ApplyGraphPlan(ctx, plan)
+	if err == nil {
+		return result, nil
+	}
+	roots, listErr := openWorkflowRoots(s.LandingGraphApplyStore)
+	if listErr != nil {
+		return nil, errors.Join(err, listErr)
+	}
+	for _, root := range roots {
+		if setErr := s.SetMetadata(root.ID, beadmeta.MoleculeFailedMetadataKey, "true"); setErr != nil {
+			return nil, errors.Join(err, setErr)
+		}
+	}
+	return nil, err
+}
+
+func TestInstantiateIgnoresFailedLandedRoot(t *testing.T) {
+	enableGraphApplyForTest(t)
+	landing := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplyLand, beadstest.GraphApplySucceed)
+	store := &failLandedRootsStore{LandingGraphApplyStore: landing}
+
+	result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), landedTestRecipe(), Options{})
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	if got := landing.Calls(); got != 2 {
+		t.Fatalf("ApplyGraphPlan calls = %d, want 2: a landed root marked molecule_failed must not be adopted", got)
+	}
+	root, err := landing.Get(result.RootID)
+	if err != nil {
+		t.Fatalf("Get(root %s): %v", result.RootID, err)
+	}
+	if root.Metadata[beadmeta.MoleculeFailedMetadataKey] == "true" {
+		t.Fatalf("Instantiate returned the failed landed root %s", result.RootID)
 	}
 }
