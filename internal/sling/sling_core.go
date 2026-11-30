@@ -748,7 +748,8 @@ func undeliverableHandoffWarning(querier BeadQuerier, deps SlingDeps, beadID str
 // (slingDefaultFormula) passes true, since the caller never actually asked
 // for a formula attach -- an unrelated live molecule/wisp should not block a
 // bare route, so that one specific error class falls back to plain bead
-// routing instead. Any other error (a live graph.v2 workflow conflict, or a
+// routing instead -- unless a worker holds one of the attachment's steps or
+// its subtree is unreadable (MoleculeAttachedError.plainRouteSafe). Any other error (a live graph.v2 workflow conflict, or a
 // metadata-clear failure) keeps hard-failing regardless of this flag.
 func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, beadID, formulaName, method, errLabel string, fallbackToPlainOnMoleculeConflict bool, result SlingResult) (SlingResult, error) {
 	a := opts.Target
@@ -772,7 +773,7 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 		lockedResult, lockedErr := withGraphV2SourceWorkflowLock(context.Background(), deps, beadID, func() (SlingResult, error) {
 			if err := checkNoMoleculeChildren(querier, beadID, deps.attachmentScope(), &result, true); err != nil {
 				var molErr *MoleculeAttachedError
-				if fallbackToPlainOnMoleculeConflict && errors.As(err, &molErr) {
+				if fallbackToPlainOnMoleculeConflict && errors.As(err, &molErr) && molErr.plainRouteSafe() {
 					// Mirrors the legacy branch's fallback below: the caller
 					// never asked for this formula attach -- it was only
 					// implied by the target's default_sling_formula config --
@@ -883,7 +884,7 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 	// with checkNoMoleculeChildren on this path.
 	if err := checkNoMoleculeChildren(querier, beadID, deps.attachmentScope(), &result, false); err != nil {
 		var molErr *MoleculeAttachedError
-		if fallbackToPlainOnMoleculeConflict && errors.As(err, &molErr) {
+		if fallbackToPlainOnMoleculeConflict && errors.As(err, &molErr) && molErr.plainRouteSafe() {
 			// The caller never asked for this formula attach -- it was only
 			// implied by the target's default_sling_formula config -- so an
 			// unrelated live molecule/wisp is not a reason to block the

@@ -10,6 +10,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/sourceworkflow"
 )
 
@@ -283,4 +284,64 @@ func TestWorkflowForceClaimInterleaving(t *testing.T) {
 			t.Fatalf("forced DoSling error = %v, want the read failure reported", err)
 		}
 	})
+}
+
+// TestDefaultFormulaPreservesHeldAttachment pins #8707's fallback limit: an
+// implicit default formula falls back to a plain route only past an ordinary
+// attached molecule. One whose step a worker holds, or whose subtree cannot
+// be read, fails the sling without routing the bead or clearing its takeover
+// marker, on the legacy and the graph.v2 branch alike.
+func TestDefaultFormulaPreservesHeldAttachment(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		formula    string
+		unreadable bool
+	}{
+		{name: "legacy held step", formula: "code-review"},
+		{name: "legacy unreadable subtree", formula: "code-review", unreadable: true},
+		{name: "graph.v2 held step", formula: "graph-work"},
+		{name: "graph.v2 unreadable subtree", formula: "graph-work", unreadable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := beads.NewMemStoreFrom(0, []beads.Bead{
+				{ID: "BL-1", Type: "task", Status: "open", Metadata: map[string]string{"gc.execution_routed_to": "takeover"}},
+				{ID: "MOL-1", Type: "molecule", Status: "open", ParentID: "BL-1"},
+				{ID: "STEP-1", Type: "task", Status: "in_progress", ParentID: "MOL-1", Assignee: "worker-1", Metadata: map[string]string{"gc.root_bead_id": "MOL-1"}},
+			}, nil)
+			var store beads.Store = raw
+			if tc.unreadable {
+				store = subtreeReadFailStore{Store: raw, rootID: "MOL-1"}
+			}
+			runner := newFakeRunner()
+			var deps SlingDeps
+			if tc.formula == "graph-work" {
+				deps = graphV2ConvoyFirstSlingTestConfig(t)
+				deps.Runner = runner.run
+			} else {
+				deps = testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
+			}
+			deps = withStore(deps, store)
+			a := config.Agent{Name: "builder", MaxActiveSessions: intPtr(1), DefaultSlingFormula: stringPtr(tc.formula)}
+
+			_, err := DoSling(SlingOpts{Target: a, BeadOrFormula: "BL-1", NoConvoy: true}, deps, deps.Store)
+			var molErr *MoleculeAttachedError
+			if !errors.As(err, &molErr) || molErr.AttachmentID != "MOL-1" {
+				t.Fatalf("DoSling error = %v, want a MoleculeAttachedError naming MOL-1", err)
+			}
+			if len(runner.calls) != 0 {
+				t.Fatalf("runner calls = %v, want none: the bead must not be plain-routed", runner.calls)
+			}
+			bead, err := raw.Get("BL-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := bead.Metadata["gc.routed_to"]; got != "" {
+				t.Fatalf("gc.routed_to = %q, want unset", got)
+			}
+			if got := bead.Metadata["gc.execution_routed_to"]; got != "takeover" {
+				t.Fatalf("gc.execution_routed_to = %q, want the takeover marker kept", got)
+			}
+			requireStatus(t, raw, "STEP-1", "in_progress")
+		})
+	}
 }
