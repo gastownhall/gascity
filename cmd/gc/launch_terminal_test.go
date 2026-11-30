@@ -309,3 +309,46 @@ func TestResolveTemplate_CodexOnTerminalRuntimesUnchanged(t *testing.T) {
 		})
 	}
 }
+
+// Providers that do not inherit the terminal declaration are unchanged on
+// the subprocess runtime: another builtin (claude) and a from-scratch
+// command provider resolve there exactly as on the default runtime.
+func TestResolveTemplate_NonTerminalProvidersOnSubprocessUnchanged(t *testing.T) {
+	base := config.BasePrefixBuiltin + "claude"
+	providers := map[string]config.ProviderSpec{
+		"claude":  {Base: &base},
+		"scratch": {Command: "echo", PromptMode: "arg"},
+	}
+	cityPath := t.TempDir()
+	resolve := func(provider, sessionProvider string) TemplateParams {
+		t.Helper()
+		params := &agentBuildParams{
+			cityName:        "plain-city",
+			cityPath:        cityPath,
+			workspace:       &config.Workspace{Provider: provider},
+			providers:       providers,
+			sessionProvider: sessionProvider,
+			lookPath:        launchTerminalTestLookPath,
+			fs:              fsys.OSFS{},
+			beaconTime:      time.Unix(0, 0),
+			beadNames:       make(map[string]string),
+			stderr:          io.Discard,
+		}
+		agentCfg := &config.Agent{
+			Name:     "worker",
+			Provider: provider,
+			WorkDir:  filepath.Join(".gc", "agents", provider+"-subprocess"),
+		}
+		tp, err := resolveTemplate(params, agentCfg, agentCfg.QualifiedName(), nil)
+		if err != nil {
+			t.Fatalf("resolveTemplate(%s on %q): %v", provider, sessionProvider, err)
+		}
+		return tp
+	}
+	for _, provider := range []string{"claude", "scratch"} {
+		subprocess, def := resolve(provider, "subprocess"), resolve(provider, "")
+		if subprocess.Command != def.Command {
+			t.Errorf("%s: subprocess city command %q != default city command %q", provider, subprocess.Command, def.Command)
+		}
+	}
+}

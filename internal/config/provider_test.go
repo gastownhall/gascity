@@ -1142,3 +1142,34 @@ func TestResolveProviderRequiresTerminal(t *testing.T) {
 		})
 	}
 }
+
+// Only builtin codex declares requires_terminal; every other builtin
+// claims nothing, so nothing else is refused on the subprocess runtime.
+// Each further terminal-UI builtin needs its own declaration and audit.
+func TestBuiltinRequiresTerminalOnlyCodex(t *testing.T) {
+	providers := BuiltinProviders()
+	for name, spec := range providers {
+		if want := name == "codex"; derefBool(spec.RequiresTerminal) != want {
+			t.Errorf("builtin %q RequiresTerminal = %v, want %v", name, spec.RequiresTerminal, want)
+		}
+	}
+}
+
+// A wrapper provider with base = "builtin:codex" and no override inherits
+// the terminal declaration.
+func TestResolveProviderWrapperInheritsRequiresTerminal(t *testing.T) {
+	base := BasePrefixBuiltin + "codex"
+	look := func(string) (string, error) { return "/usr/bin/codex", nil }
+	rp, err := ResolveProvider(
+		&Agent{Name: "worker", Provider: "codex-wrap"},
+		&Workspace{Provider: "codex-wrap"},
+		map[string]ProviderSpec{"codex-wrap": {Base: &base}},
+		look,
+	)
+	if err != nil {
+		t.Fatalf("ResolveProvider: %v", err)
+	}
+	if !rp.RequiresTerminal {
+		t.Fatalf("wrapper ResolvedProvider.RequiresTerminal = false, want true")
+	}
+}
