@@ -86,6 +86,102 @@ func (s *countingRouteStore) GetExactBatch(ids []string) (map[string]beads.Bead,
 
 func (s *countingRouteStore) reads() int { return s.lists + s.gets + s.batches }
 
+// Use the production bd decoder: blocked and deferred read as Status=open,
+// while SourceStatus still records the status that bd's open list filters.
+func TestLiveOpenCandidatesPreservesBackingStatus(t *testing.T) {
+	for _, status := range []string{"open", "blocked", "deferred", "review", "testing", "pinned", "hooked"} {
+		t.Run(status, func(t *testing.T) {
+			row := []byte(`[{"id":"work-1","status":"` + status + `","issue_type":"task"}]`)
+			runner := func(_, _ string, args ...string) ([]byte, error) {
+				switch args[0] {
+				case "show":
+					return row, nil
+				case "list":
+					if !slices.Contains(args, "--status=open") {
+						t.Errorf("list did not request raw open status: %v", args)
+					}
+					if status == "open" {
+						return row, nil
+					}
+					return []byte(`[]`), nil
+				default:
+					t.Errorf("unexpected bd command: %v", args)
+					return nil, errors.New("unexpected bd command")
+				}
+			}
+			store := beads.NewBdStore("/unused", runner)
+			decoded, err := store.Get("work-1")
+			if err != nil || decoded.Status != "open" || decoded.SourceStatus != status {
+				t.Fatalf("bd read = %+v, %v; want collapsed open and source %q", decoded, err, status)
+			}
+			for _, ids := range [][]string{{"work-1"}, {"work-1", "work-2"}} {
+				rows, reads, err := liveOpenCandidates(store, ids)
+				want := 0
+				if status == "open" {
+					want = 1
+				}
+				if err != nil || reads != 1 || len(rows) != want {
+					t.Errorf("%v: rows=%v reads=%d err=%v, want %d raw-open rows in one read", ids, rows, reads, err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestRecoveryLanesLeaveParkedWorkUnrouted(t *testing.T) {
+	for _, sourceStatus := range []string{"blocked", "deferred"} {
+		for _, count := range []int{1, 2} {
+			for _, kind := range []string{"carried", "detached"} {
+				for _, pass := range []string{"delta", "backstop"} {
+					t.Run(sourceStatus+"/"+string(rune('0'+count))+"/"+kind+"/"+pass, func(t *testing.T) {
+						seed := []beads.Bead{detachedOrphanSessionBead()}
+						var snapshots []beads.Bead
+						for i := range count {
+							id := "parked-" + string(rune('a'+i))
+							b := unroutedWorkBead(id)
+							if kind == "detached" {
+								b = detachedOrphanWorkBead(id)
+							}
+							snapshots = append(snapshots, b)
+							b.SourceStatus = sourceStatus
+							b.IndefinitelyDeferred = sourceStatus == "deferred"
+							seed = append(seed, b)
+						}
+						cr, store := routeRecoveryRuntime(t, seed...)
+						if kind == "carried" {
+							for _, b := range snapshots {
+								cr.routeRecoveryLaneOf().observe(beadCreatedEvent(t, b))
+							}
+							if pass == "delta" {
+								cr.recoverUnroutedWorkRoutesDelta()
+							} else {
+								cr.runRouteRecoveryBackstop(backstopReasonCadence)
+							}
+						} else {
+							for _, b := range snapshots {
+								cr.detachedOrphanLaneOf().observe(beadCreatedEvent(t, b))
+							}
+							if pass == "delta" {
+								cr.sweepDetachedHandoffOrphansDelta()
+							} else {
+								cr.runDetachedOrphanBackstop(backstopReasonCadence)
+							}
+						}
+						for _, b := range snapshots {
+							if got := mustRoutedTo(t, store, b.ID); got != "" {
+								t.Errorf("parked bead %s routed to %q", b.ID, got)
+							}
+						}
+						if store.writes != 0 {
+							t.Errorf("parked work caused %d writes", store.writes)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
 // unroutedWorkBead is the recoverable shape: open, unassigned, kind-less, a pool
 // route in gc.run_target and nothing in gc.routed_to.
 func unroutedWorkBead(id string) beads.Bead {

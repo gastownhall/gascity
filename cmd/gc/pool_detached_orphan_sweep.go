@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"log"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -11,20 +10,9 @@ import (
 	"github.com/gastownhall/gascity/internal/session"
 )
 
-// sweepDetachedHandoffOrphans restores gc.routed_to on work beads that were
-// fully detached by a failed done sequence. When a worker clears both the
-// assignee and gc.routed_to in a single atomic update (e.g. because
-// $REFINERY_TARGET resolved empty), the bead is left open+unassigned+unrouted
-// with a branch already on origin — invisible to both the pool demand probe
-// (which keys on gc.routed_to) and releaseOrphanedPoolAssignments (which only
-// processes assigned work). This sweep finds such beads via gc.session_name →
-// session bead → template and re-stamps gc.routed_to, returning each bead to
-// pool demand. Returns the count of restored beads.
-//
-// Recovery is judgment-free (ZFC): it reads the original pool route from the
-// session bead's own template metadata and re-stamps gc.routed_to. The bead
-// re-enters pool demand; the formula re-evaluates it from there. No role names
-// appear in this function.
+// sweepDetachedHandoffOrphans inspects detached work without choosing a route.
+// A failed handoff and a deliberate release have the same persisted shape.
+// Session templates describe historical ownership, not current routing authority.
 func sweepDetachedHandoffOrphans(store beads.Store) (int, error) {
 	result, err := sweepDetachedHandoffOrphansWithRouteStore(store, nil)
 	return result.restored, err
@@ -39,114 +27,56 @@ type detachedOrphanSweepResult struct {
 	reads      int
 }
 
-// sweepDetachedHandoffOrphansWithRouteStore is sweepDetachedHandoffOrphans that
-// additionally resolves pool routes from routeStore. Session beads (which carry
-// the template/route) are class-stored, while a detached orphan can live in a rig
-// store — so when sweeping a rig store, routeStore is the session-class store,
-// and a rig-stored orphan whose closing session bead lives there is recovered.
-// routeStore may be nil to resolve routes from store alone. Beads are only
-// re-stamped in store; routeStore is read-only.
-//
-// This is the CONVERGENCE form: it finds its own candidates with a full live
-// open-corpus scan. It is one leg of the off-tick backstop pass
-// (detachedOrphanLane.backstopPass), never the tick — that scan was 180.8s of a
-// 373s tick (ga-l7jdg). It reports what it found and what the answer cost, so a
-// pass that repaired nothing can be told from one that looked at nothing.
+// sweepDetachedHandoffOrphansWithRouteStore scans live open work and reads
+// session history from routeStore for diagnostics. routeStore may be nil to
+// inspect store's own sessions. Neither store is mutated. The background
+// backstop uses this scan; delta passes inspect only event-named candidates.
 func sweepDetachedHandoffOrphansWithRouteStore(store, routeStore beads.Store) (detachedOrphanSweepResult, error) {
 	return sweepDetachedHandoffOrphansOnLeg(store, routeStore, true)
 }
 
 // sweepDetachedHandoffOrphansOnLeg is sweepDetachedHandoffOrphansWithRouteStore
 // for one plan leg. ownSessions is false for a rig store proven relic-free
-// (S4b): it holds no session bead, so routes resolve from routeStore alone.
-func sweepDetachedHandoffOrphansOnLeg(store, routeStore beads.Store, ownSessions bool) (detachedOrphanSweepResult, error) {
+// (S4b): its historical session evidence comes from routeStore alone.
+func sweepDetachedHandoffOrphansOnLeg(store, routeStore beads.Store, ownSessions bool, note ...func(beads.Bead, string)) (detachedOrphanSweepResult, error) {
 	var result detachedOrphanSweepResult
 	if store == nil {
 		return result, nil
 	}
-	// Scan open beads for detached handoff orphans. Live is what makes
-	// Status:"open" mean open: mapBdStatus folds bd's blocked/deferred/review/
-	// testing into Gas City's three statuses, so such a bead decodes with Status
-	// "open", and a cached List (which filters the collapsed status via
-	// ListQuery.Matches) hands it back as if it were ready. Only the backing store
-	// filters on the raw status, so without Live a bead parked in bd review/
-	// testing with a pushed branch and a consumed gc.routed_to — an ordinary
-	// post-work state — is re-stamped every tick and respawns a worker that drains
-	// no-op (the sibling restoreCarriedWorkRoutes gates the same gc-4zb hazard with
-	// Live). In steady state there are no candidates, so the expensive session-
-	// index lookup is skipped entirely.
 	items, err := store.List(beads.ListQuery{Status: "open", AllowScan: true, Live: true})
 	result.reads++
 	if err != nil {
 		return result, fmt.Errorf("listing open beads: %w", err)
 	}
-
-	type candidate struct {
-		id, sessionID, sessionName string
-	}
-	var candidates []candidate
+	var candidates []string
 	for _, b := range items {
-		if !isDetachedHandoffOrphanCandidate(b) {
-			continue
+		if isDetachedHandoffOrphanCandidate(b) {
+			candidates = append(candidates, b.ID)
 		}
-		candidates = append(candidates, candidate{
-			id:          b.ID,
-			sessionID:   strings.TrimSpace(b.Metadata[beadmeta.SessionIDMetadataKey]),
-			sessionName: strings.TrimSpace(b.Metadata[beadmeta.SessionNameMetadataKey]),
-		})
 	}
 	result.candidates = len(candidates)
-	if len(candidates) == 0 {
-		return result, nil
+	resolver := &detachedOrphanRouteResolver{store: store, sessions: routeStore, sessionless: !ownSessions}
+	if len(note) != 0 {
+		resolver.note = note[0]
 	}
-
-	routeIndex, indexReads, indexErr := detachedOrphanRoutesForLeg(store, routeStore, ownSessions)
-	result.reads += indexReads
-	if indexErr != nil {
-		return result, indexErr
-	}
-
-	// Resolve the authoritative, cache-bypassing read handle once. Production
-	// stores are CachingStore-wrapped, so a plain store.Get can return a bead that
-	// predates a cross-process claim/close; handles.Live reads the backing store
-	// directly. For a plain store this degrades to store.Get.
-	handles := beads.HandlesFor(store)
 	var errs []error
-	for _, c := range candidates {
-		route := routeIndex.route(c.sessionID, c.sessionName)
-		if route == "" {
-			log.Printf("sweepDetachedHandoffOrphans: no recoverable route for bead %s (gc.session_id=%q / gc.session_name=%q not found in any session bead, the session carries no template, or the session name is ambiguous)", c.id, c.sessionID, c.sessionName)
+	for _, id := range candidates {
+		// The scan is a snapshot. Recheck raw status and assignment through the
+		// authoritative reader before reporting a bead as detached.
+		rows, reads, err := liveOpenCandidates(store, []string{id})
+		result.reads += reads
+		if err != nil {
+			errs = append(errs, fmt.Errorf("bead %s: re-reading detached work: %w", id, err))
 			continue
 		}
-		// Re-read the live bead immediately before writing, through the cache-
-		// bypassing handle. The open-bead List is a snapshot; a worker — often in
-		// another process — may have claimed, closed, or re-routed this bead in the
-		// window since. A claim atomically flips it open->in_progress and consumes
-		// gc.routed_to (ga-sa0), so a blind SetMetadata keyed on the stale snapshot
-		// would resurrect gc.routed_to on the now-claimed bead and hand the
-		// dispatcher a phantom pool-demand bead that flaps open<->in_progress
-		// (ga-bgu). Skip unless the live bead is still a detached-orphan candidate
-		// resolving to the same recovered route. (A block collapses to "open" on
-		// this Get too, so the Live candidate List above — not this re-read — is
-		// what excludes blocked/review/testing work; gc-4zb.)
-		live, getErr := handles.Live.Get(c.id)
-		result.reads++
-		if getErr != nil {
-			errs = append(errs, fmt.Errorf("bead %s: re-reading before route restore: %w", c.id, getErr))
+		if len(rows) == 0 || !isDetachedHandoffOrphanCandidate(rows[0]) {
 			continue
 		}
-		if !isDetachedHandoffOrphanCandidate(live) ||
-			routeIndex.route(strings.TrimSpace(live.Metadata[beadmeta.SessionIDMetadataKey]), strings.TrimSpace(live.Metadata[beadmeta.SessionNameMetadataKey])) != route {
-			continue // claimed, closed, or re-routed since the snapshot — don't clobber
+		if err := leaveDetachedOrphanUnrouted(rows[0], resolver); err != nil {
+			errs = append(errs, err)
 		}
-		result.reads++
-		if setErr := store.SetMetadata(c.id, beadmeta.RoutedToMetadataKey, route); setErr != nil {
-			errs = append(errs, fmt.Errorf("bead %s: restoring gc.routed_to=%q: %w", c.id, route, setErr))
-			continue
-		}
-		log.Printf("sweepDetachedHandoffOrphans: restored gc.routed_to=%q on detached handoff orphan %s", route, c.id)
-		result.restored++
 	}
+	result.reads += resolver.reads
 	return result, errors.Join(errs...)
 }
 
@@ -154,7 +84,7 @@ func sweepDetachedHandoffOrphansOnLeg(store, routeStore beads.Store, ownSessions
 // uses, from that leg's own session beads unioned with routeStore's.
 //
 // Both lanes resolve routes through here, so the tick's delta pass and the
-// off-tick scan can never disagree about which session bead answers for an
+// off-tick scan can never disagree about which session bead explains an
 // orphan — the reader-agreement rule that makes the delta pass a cheaper form of
 // the same question rather than a second, quieter one.
 //
@@ -162,7 +92,7 @@ func sweepDetachedHandoffOrphansOnLeg(store, routeStore beads.Store, ownSessions
 // union (by type, by label), so each store consulted costs two.
 //
 // ownSessions false skips store's own session listing, for a rig store proven
-// relic-free (S4b): routes then resolve from routeStore alone.
+// relic-free (S4b): historical routes then resolve from routeStore alone.
 func detachedOrphanRoutesForLeg(store, routeStore beads.Store, ownSessions bool) (detachedOrphanRouteIndex, int, error) {
 	if !ownSessions {
 		if routeStore == nil {
@@ -200,14 +130,14 @@ func detachedOrphanRoutesForLeg(store, routeStore beads.Store, ownSessions bool)
 // pool route (neither gc.routed_to nor a legacy gc.run_target), no gc.kind, not
 // taken over by a graph workflow, branch set (indicating work was done and
 // pushed), and a session back-reference — gc.session_id or gc.session_name —
-// from which the pool route can be recovered. This sweep's
-// novel domain is exactly work that carries *no* self-declared route: a bead
+// that can explain its historical ownership. This sweep's
+// domain is exactly work that carries *no* self-declared route: a bead
 // that still has gc.run_target is recovered earlier in the same tick by
 // restoreCarriedWorkRoutes from its own declared route, and any non-empty
 // gc.kind is a workflow-root/control/topology bead that carriedPoolRoute
 // deliberately keeps out of pool demand.
 func isDetachedHandoffOrphanCandidate(b beads.Bead) bool {
-	if b.Status != "open" {
+	if !rawOpenRecoveryCandidate(b) {
 		return false
 	}
 	if strings.TrimSpace(b.Assignee) != "" {
@@ -257,14 +187,14 @@ func isDetachedHandoffOrphanCandidate(b beads.Bead) bool {
 	return strings.TrimSpace(b.Metadata[beadmeta.SessionNameMetadataKey]) != ""
 }
 
-// detachedOrphanRouteIndex resolves a detached orphan's pool route from its
+// detachedOrphanRouteIndex resolves a detached orphan's historical route from its
 // session back-reference. It prefers an exact session-bead ID match — gc.session_id
 // is the unique bead ID of the claiming session, stamped next to gc.session_name at
 // claim time — and only falls back to gc.session_name when that name resolves
 // unambiguously: every session bead carrying it that has a route agrees on one
 // route. This mirrors internal/session/resolve.go's refusal to act on an ambiguous
-// session_name match, so a duplicated session name never restores work to the wrong
-// pool.
+// session_name match, so a duplicated name never reports an arbitrary
+// historical route. These entries never authorize routing work.
 type detachedOrphanRouteIndex struct {
 	byID   map[string]string // session-bead ID → pool route
 	byName map[string]string // session_name → pool route, only when unambiguous

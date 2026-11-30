@@ -177,11 +177,10 @@ These decisions are final. Do not revisit them.
 
 ## Key design principles
 
-- **Keep judgment out of Go.** Go handles transport, not reasoning. The
-  framework moves work; it doesn't reason about it. If a line of Go contains
-  a judgment call, it's a violation. **The test:** does any line of Go contain
-  a judgment call? An `if stuck then restart` is framework intelligence. Move
-  the decision to the prompt.
+- **Keep judgment out of Go.** Go transports work; prompts make decisions.
+  An `if stuck then restart` embeds judgment and belongs in a prompt. Route
+  recovery may copy a work bead's explicit route, never a session's historical
+  template. Without current routing authority, leave detached work unrouted.
 - **A primitive must become more useful as models improve.** Every primitive
   should grow MORE useful as models improve, not less. Don't build heuristics
   or decision trees.

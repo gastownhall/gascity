@@ -430,15 +430,15 @@ func TestOnFormulaGraphV2SourceSlungPlainAgainIsRecoveredWhenDetached(t *testing
 	}); err != nil {
 		t.Fatalf("detach source: %v", err)
 	}
-	if restored, err := sweepDetachedHandoffOrphans(store); err != nil || restored != 1 {
-		t.Fatalf("detached-orphan sweep restored %d route(s), err %v; want 1", restored, err)
+	if restored, err := sweepDetachedHandoffOrphans(store); err != nil || restored != 0 {
+		t.Fatalf("detached-orphan sweep restored %d route(s), err %v; want 0", restored, err)
 	}
 	source, err = store.Get("BL-42")
 	if err != nil {
 		t.Fatalf("get source after the sweep: %v", err)
 	}
-	if got := source.Metadata["gc.routed_to"]; got != "polecat" {
-		t.Fatalf("source gc.routed_to after the sweep = %q, want polecat", got)
+	if got := source.Metadata["gc.routed_to"]; got != "" {
+		t.Fatalf("source gc.routed_to after the sweep = %q, want empty", got)
 	}
 }
 
