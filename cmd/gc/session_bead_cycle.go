@@ -228,7 +228,13 @@ func cycleAliveSessionForFreshReassign(
 	// Re-read at the side-effect boundary: drain-ack may have arrived after
 	// the tick snapshot. An unreadable row cannot safely authorize a restart.
 	current, err := beads.LiveFor(store).Get(info.ID)
-	if err != nil || freshCycleDrained(sessionInfoFromBead(current)) {
+	if err != nil {
+		if stderr != nil {
+			fmt.Fprintf(stderr, "session reconciler: reading session for fresh-cycle %s: %v\n", name, err) //nolint:errcheck
+		}
+		return false, nil
+	}
+	if freshCycleDrained(sessionInfoFromBead(current)) {
 		return false, nil
 	}
 	newBeadID = strings.TrimSpace(newBeadID)

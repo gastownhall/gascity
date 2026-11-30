@@ -1015,6 +1015,19 @@ func TestCycleAliveSessionForFreshReassign_EarlyReturnsEmitNoEvent(t *testing.T)
 	}
 }
 
+func TestCycleAliveSessionForFreshReassign_ReportsSessionReadFailure(t *testing.T) {
+	var stderr strings.Builder
+	ran, fold := cycleAliveSessionForFreshReassign("", nil, sessionpkg.Info{ID: "missing-session"},
+		TemplateParams{}, runtime.NewFake(), beads.NewMemStore(), &config.City{}, nil,
+		"test-session", "work", time.Now(), nil, &stderr, nil)
+	if ran || fold != nil {
+		t.Fatalf("ran = %v, fold = %v, want false, nil", ran, fold)
+	}
+	if got := stderr.String(); !strings.Contains(got, "test-session") || !strings.Contains(got, "missing-session") {
+		t.Fatalf("stderr = %q, want session name and read error", got)
+	}
+}
+
 // freshCycleWriteFailStore fails every SetMetadataBatch whose patch carries
 // failKey and passes every other write through, so a test can fail exactly one
 // write of the fresh-cycle teardown after the kill has already succeeded.
