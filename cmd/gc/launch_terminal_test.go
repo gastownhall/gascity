@@ -233,3 +233,79 @@ func TestResolveTemplate_CodexHeadlessOverrideOnSubprocessUnchanged(t *testing.T
 		t.Fatalf("command %q lost the codex program", subprocess.Command)
 	}
 }
+
+// Only the subprocess registration declares NoTerminal: every other
+// builtin runtime and the unnamed tmux fallback claim nothing, so the
+// launch refusal never fires for them.
+func TestRuntimeRegistryNoTerminalOnlySubprocess(t *testing.T) {
+	for _, name := range runtimeRegistry.Names() {
+		got := runtimeRegistry.HostCapabilities(name, "city", t.TempDir()).NoTerminal
+		if want := name == "subprocess"; got != want {
+			t.Errorf("runtime %q NoTerminal = %v, want %v", name, got, want)
+		}
+	}
+	if runtimeRegistry.HostCapabilities("", "city", t.TempDir()).NoTerminal {
+		t.Error("the unnamed default runtime declares NoTerminal")
+	}
+}
+
+// A codex agent on a runtime whose registration does not declare NoTerminal
+// resolves with no refusal and the same command as on the default runtime.
+func TestResolveTemplate_CodexOnTerminalRuntimesUnchanged(t *testing.T) {
+	// Keep the exec-seam capability probe out of the test's filesystem.
+	saved := execRuntimeHostCapabilities
+	execRuntimeHostCapabilities = func(_, _, _ string) runtime.HostCapabilities {
+		return runtime.HostCapabilities{}
+	}
+	t.Cleanup(func() { execRuntimeHostCapabilities = saved })
+
+	resolve := func(sessionProvider string, city *config.City) TemplateParams {
+		t.Helper()
+		params := &agentBuildParams{
+			city:            city,
+			cityName:        "codex-city",
+			cityPath:        t.TempDir(),
+			workspace:       &config.Workspace{Provider: "codex"},
+			providers:       builtinProviderAliasesForTest("codex"),
+			sessionProvider: sessionProvider,
+			lookPath:        launchTerminalTestLookPath,
+			fs:              fsys.OSFS{},
+			beaconTime:      time.Unix(0, 0),
+			beadNames:       make(map[string]string),
+			stderr:          io.Discard,
+		}
+		agentCfg := &config.Agent{
+			Name:     "worker",
+			Provider: "codex",
+			WorkDir:  filepath.Join(".gc", "agents", "codex-terminals"),
+		}
+		tp, err := resolveTemplate(params, agentCfg, agentCfg.QualifiedName(), nil)
+		if err != nil {
+			t.Fatalf("resolveTemplate(codex on %q): %v", sessionProvider, err)
+		}
+		return tp
+	}
+	want := resolve("", nil)
+	packCity := &config.City{Runtimes: map[string]config.DiscoveredRuntime{
+		"packrt": {Name: "packrt", Command: "/bin/true", PackName: "test-pack"},
+	}}
+	for _, rt := range []struct{ name, provider string }{
+		{"default", ""},
+		{"tmux", "tmux"},
+		{"k8s", "k8s"},
+		{"herdr", "herdr"},
+		{"exec script", "exec:/nonexistent-handshake"},
+		{"pack runtime", "packrt"},
+	} {
+		t.Run(rt.name, func(t *testing.T) {
+			var city *config.City
+			if rt.provider == "packrt" {
+				city = packCity
+			}
+			tp := resolve(rt.provider, city)
+			if tp.Command != want.Command {
+				t.Fatalf("command on %q = %q, want the default runtime's %q", rt.provider, tp.Command, want.Command)
+			}
+		})
+	}
+}
