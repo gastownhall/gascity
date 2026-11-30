@@ -144,6 +144,10 @@ func preflight(opts SlingOpts, deps SlingDeps, querier BeadQuerier) (SlingResult
 		}
 	}
 
+	if err := refuseForeignOwnerAttach(opts, deps, querier, result); err != nil {
+		return result, err
+	}
+
 	// Reassign: make the bead claimable by the target pool/agent before
 	// routing — clear any existing assignee and reopen it if a prior actor
 	// left it in_progress. Without this, a bead claimed by `bd update --claim`
@@ -2430,6 +2434,17 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 
 		if shouldValidateBuiltInRouteStoreReachable(opts, deps) {
 			if err := validateBuiltInRouteStoreReachable(deps, child.ID, a); err != nil {
+				childResult.fail(err)
+				batchResult.Children = append(batchResult.Children, childResult)
+				childErrors = append(childErrors, err)
+				telemetry.RecordSling(context.Background(), a.QualifiedName(), TargetType(&a), batchMethod, err)
+				failed++
+				continue
+			}
+		}
+
+		if opts.OnFormula != "" && !routeOnly && !opts.Force && !opts.Reassign {
+			if err := foreignOwner(child, a, deps); err != nil {
 				childResult.fail(err)
 				batchResult.Children = append(batchResult.Children, childResult)
 				childErrors = append(childErrors, err)

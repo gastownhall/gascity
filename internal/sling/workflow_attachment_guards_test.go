@@ -345,3 +345,110 @@ func TestDefaultFormulaPreservesHeldAttachment(t *testing.T) {
 		})
 	}
 }
+
+// TestFormulaAttachmentForeignOwner pins #8707's ownership gate: attaching a
+// fresh formula to a bead claimed outside the target and its pool, without
+// --reassign or --force, is a typed conflict naming the owner and the
+// reassignment remedy, in a single sling and per batch child, while an
+// unowned batch sibling still launches.
+func TestFormulaAttachmentForeignOwner(t *testing.T) {
+	a := config.Agent{Name: "builder", MaxActiveSessions: intPtr(1)}
+	requireForeignOwner := func(t *testing.T, err error, beadID string) {
+		t.Helper()
+		var owned *ForeignOwnerError
+		if !errors.As(err, &owned) || owned.BeadID != beadID || owned.Owner != "someone-else" {
+			t.Fatalf("error = %v, want ForeignOwnerError naming %s owned by someone-else", err, beadID)
+		}
+		if !strings.Contains(err.Error(), "someone-else") || !strings.Contains(err.Error(), "--reassign") {
+			t.Fatalf("error %q, want it to name the owner and the --reassign remedy", err)
+		}
+	}
+
+	t.Run("single", func(t *testing.T) {
+		runner := newFakeRunner()
+		deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
+		bead, err := deps.Store.Create(beads.Bead{Title: "claimed", Type: "task", Status: "open", Assignee: "someone-else"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := DoSling(SlingOpts{Target: a, BeadOrFormula: bead.ID, OnFormula: "code-review"}, deps, deps.Store)
+		requireForeignOwner(t, err, bead.ID)
+		if result.WispRootID != "" || result.WorkflowID != "" || len(runner.calls) != 0 {
+			t.Fatalf("result = %+v, runner calls = %v; want no attachment and no route", result, runner.calls)
+		}
+		got, err := deps.Store.Get(bead.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Assignee != "someone-else" || got.Status != "open" || got.Metadata["molecule_id"] != "" {
+			t.Fatalf("bead = %+v, want it untouched", got)
+		}
+
+		reassigned, err := DoSling(SlingOpts{Target: a, BeadOrFormula: bead.ID, OnFormula: "code-review", Reassign: true}, deps, deps.Store)
+		if err != nil || reassigned.WispRootID == "" {
+			t.Fatalf("--reassign DoSling = %+v, %v; want the formula attached", reassigned, err)
+		}
+	})
+
+	t.Run("force attaches beside the owner", func(t *testing.T) {
+		runner := newFakeRunner()
+		deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
+		bead, err := deps.Store.Create(beads.Bead{Title: "claimed", Type: "task", Status: "open", Assignee: "someone-else"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := DoSling(SlingOpts{Target: a, BeadOrFormula: bead.ID, OnFormula: "code-review", Force: true}, deps, deps.Store)
+		var owned *ForeignOwnerError
+		if errors.As(err, &owned) {
+			t.Fatalf("--force DoSling error = %v, want no ForeignOwnerError: --force is the explicit attach-anyway decision", err)
+		}
+		if err != nil || result.WispRootID == "" {
+			t.Fatalf("--force DoSling = %+v, %v; want the formula attached", result, err)
+		}
+	})
+
+	t.Run("target's own claim is not foreign", func(t *testing.T) {
+		runner := newFakeRunner()
+		deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
+		bead, err := deps.Store.Create(beads.Bead{Title: "own", Type: "task", Status: "open", Assignee: a.QualifiedName()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = DoSling(SlingOpts{Target: a, BeadOrFormula: bead.ID, OnFormula: "code-review"}, deps, deps.Store)
+		var owned *ForeignOwnerError
+		if errors.As(err, &owned) {
+			t.Fatalf("DoSling on the target's own claim = %v, want no ForeignOwnerError", err)
+		}
+	})
+
+	t.Run("batch child", func(t *testing.T) {
+		runner := newFakeRunner()
+		deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
+		convoy, err := deps.Store.Create(beads.Bead{Title: "convoy", Type: "convoy"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		owned, err := deps.Store.Create(beads.Bead{Title: "claimed", Type: "task", ParentID: convoy.ID, Status: "open", Assignee: "someone-else"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		free, err := deps.Store.Create(beads.Bead{Title: "free", Type: "task", ParentID: convoy.ID, Status: "open"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := DoSlingBatch(SlingOpts{Target: a, BeadOrFormula: convoy.ID, OnFormula: "code-review"}, deps, deps.Store)
+		requireForeignOwner(t, err, owned.ID)
+		var ownedFailed, freeRouted bool
+		for _, c := range result.Children {
+			switch c.BeadID {
+			case owned.ID:
+				ownedFailed = c.Failed && c.WispRootID == ""
+			case free.ID:
+				freeRouted = c.Routed && c.WispRootID != ""
+			}
+		}
+		if !ownedFailed || !freeRouted {
+			t.Fatalf("children = %+v, want %s refused and %s attached", result.Children, owned.ID, free.ID)
+		}
+	})
+}
