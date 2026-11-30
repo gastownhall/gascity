@@ -233,8 +233,8 @@ func TestReapClosedBeadWorktrees_DryRunRemovesNothing(t *testing.T) {
 // the other half of ga-1xaqgo.1: now that discoverWorktreeLiveness (used by
 // this function) reports liveness for every worktree git knows about,
 // including ones outside .gc/worktrees, the reaper's own scope restriction
-// must still keep such a worktree completely untouched — not reaped, and not
-// even listed as protected, since it was never a candidate this rig owns.
+// must still keep such a worktree untouched. It names no bead, so it is
+// reported as protected (unattributed) rather than reaped.
 func TestReapClosedBeadWorktrees_NeverActsOnWorktreeOutsideGcOwnedRoot(t *testing.T) {
 	cityPath, rigRoot := initReapRig(t)
 	// Mirrors a worktree Claude Code's own EnterWorktree tool would create:
@@ -251,8 +251,11 @@ func TestReapClosedBeadWorktrees_NeverActsOnWorktreeOutsideGcOwnedRoot(t *testin
 	var stderr bytes.Buffer
 	report := reapClosedBeadWorktrees(cityPath, cfg, map[string]beads.Store{"mrig": store}, nil, false, events.Discard, nil, &stderr)
 
-	if len(report.Reaped) != 0 || len(report.Protected) != 0 {
-		t.Fatalf("reaper acted on or reported a worktree outside its owned root: Reaped=%+v Protected=%+v", report.Reaped, report.Protected)
+	if len(report.Reaped) != 0 {
+		t.Fatalf("reaper acted on a worktree outside its owned root: Reaped=%+v", report.Reaped)
+	}
+	if len(report.Protected) != 1 || report.Protected[0].Reason != "unattributed" {
+		t.Fatalf("Protected = %+v, want the foreign worktree reported once as unattributed", report.Protected)
 	}
 	if _, err := os.Stat(foreign); err != nil {
 		t.Fatalf("foreign worktree %s was removed or unstattable: %v", foreign, err)

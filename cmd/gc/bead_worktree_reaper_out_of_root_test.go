@@ -132,3 +132,27 @@ func TestReapClosedBeadWorktrees_ReapsLegacyWorkDirOutsideGcRoot(t *testing.T) {
 		})
 	}
 }
+
+// TestReapClosedBeadWorktrees_ProtectsUnattributedOutOfRootWorktree: a
+// registered worktree outside .gc/worktrees/<rig>/ whose name carries no bead
+// ID is never touched, is reported as protected on every pass, and surfaces a
+// single unattributed event rather than staying invisible. The rig's main
+// checkout, also a registered worktree, stays silent.
+func TestReapClosedBeadWorktrees_ProtectsUnattributedOutOfRootWorktree(t *testing.T) {
+	cityPath, rigRoot := initReapRig(t)
+	foreign := addOutOfRootWorktree(t, rigRoot, filepath.Join(t.TempDir(), ".claude", "worktrees", "some-session"))
+	store := beads.NewMemStoreFrom(1, nil, nil)
+	cfg := reapTestConfig(rigRoot)
+	injectLiveness(t, liveWorktreeState{scanned: true})
+	fake := events.NewFake()
+	skips := newReapSkipTracker()
+
+	for pass := 1; pass <= 2; pass++ {
+		var stderr bytes.Buffer
+		report := reapClosedBeadWorktrees(cityPath, cfg, map[string]beads.Store{reapTestRigName: store}, nil, false, fake, skips, &stderr)
+		assertKeptAndProtected(t, report, fake, foreign, reasonIs("unattributed"), 1, stderr.String())
+		if len(report.Protected) != 1 || report.Protected[0].BeadID != "" {
+			t.Fatalf("pass %d: Protected = %+v, want only the unattributed tree, with no bead", pass, report.Protected)
+		}
+	}
+}

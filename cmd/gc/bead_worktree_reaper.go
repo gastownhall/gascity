@@ -210,8 +210,12 @@ func reapClosedBeadWorktrees(
 					continue
 				}
 			} else {
-				id, ok := outOfRoot.classify(worktreePath, store.Get)
+				id, reason, ok := outOfRoot.classify(worktreePath, store.Get)
 				if !ok {
+					continue
+				}
+				if reason != "" {
+					protectOutOfRoot(&report, skips, rec, stderr, id, worktreePath, rigName, reason)
 					continue
 				}
 				beadID = id
