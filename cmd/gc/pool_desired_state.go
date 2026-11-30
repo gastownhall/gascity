@@ -115,6 +115,9 @@ var legacyWorkDirNoticeSeen sync.Map // work bead ID -> struct{}
 // from metadata published after gc worktree ensure succeeds. A work_dir with
 // incomplete or conflicting evidence is an error, never permission to launch
 // a session into an unverified directory.
+// Writers without ownership metadata may set either path key; planning treats
+// those paths as unmanaged. Writers publishing ownership metadata must keep
+// both path keys equal, or publish only gc.work_dir.
 func worktreeSpecForBead(bead beads.Bead, storeRef string) (*worktree.Spec, error) {
 	canonicalPath := strings.TrimSpace(bead.Metadata[beadmeta.WorkDirMetadataKey])
 	legacyPath := strings.TrimSpace(bead.Metadata[beadmeta.LegacyWorkDirMetadataKey])
