@@ -297,6 +297,8 @@ func releaseOrphanedPoolAssignments(
 	currentBeadKeepCount := 0
 
 	var released []releasedPoolAssignment
+	// One custody probe budget for the whole sweep (releaseCustodyBound).
+	custody := &custodyBudget{}
 	claimGate := newForeignClaimGate(cfg, sessionStore)
 	defer claimGate.log()
 	for i, wb := range assignedWorkBeads {
@@ -433,7 +435,7 @@ func releaseOrphanedPoolAssignments(
 		}
 		// The verb's route guard is the one this sweep's pre-filter lacks:
 		// an expanded workflow root's run_target is no lane (NEW-5).
-		out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, releaseSeat{}, cfg, ReleaseOpts{CityPath: cityPath})
+		out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, releaseSeat{}, cfg, ReleaseOpts{CityPath: cityPath, Custody: custody})
 		if len(out.Released) == 0 {
 			keepLog.log(wb.ID, assignee, out.Why[wb.ID])
 			continue
@@ -544,6 +546,7 @@ func releaseConfirmedOrphanSessionWork(
 
 	var released []releasedPoolAssignment
 	seat := releaseSeatOfInfo(info)
+	custody := &custodyBudget{}
 	for i, wb := range assignedWorkBeads {
 		if _, ok := identifiers[strings.TrimSpace(wb.Assignee)]; !ok {
 			continue
@@ -555,7 +558,7 @@ func releaseConfirmedOrphanSessionWork(
 			}
 			continue
 		}
-		if out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, seat, cfg, ReleaseOpts{CityPath: cityPath}); len(out.Released) > 0 {
+		if out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, seat, cfg, ReleaseOpts{CityPath: cityPath, Custody: custody}); len(out.Released) > 0 {
 			released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i, Salvage: out.Salvage[wb.ID]})
 		}
 	}

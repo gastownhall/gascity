@@ -26,8 +26,9 @@ const (
 	salvageReasonIndeterminate = "indeterminate" // the probe could not judge the work dir
 )
 
-// releaseCustodyBound bounds the custody probes of one release.
-const releaseCustodyBound = 5 * time.Second
+// releaseCustodyBound bounds the custody probes of one release; tests
+// shrink it.
+var releaseCustodyBound = 5 * time.Second
 
 // salvageRecord is one work dir an orphan release gave back at risk.
 type salvageRecord struct {
@@ -63,8 +64,45 @@ func custodyCheckoutsFor(cityPath string, cfg *config.City) custodyCheckouts {
 // path holds nothing a release must record.
 var releaseCustodyProbeFn = probeWorkDirCustody
 
+// Why an indeterminate record has no probe verdict.
+const (
+	custodyDetailBudgetSpent = "custody probe budget spent before this work dir"
+	custodyDetailPastBound   = "custody probe ran past its bound"
+)
+
+// custodyBudget is the custody probe time the releases of one sweep share.
+// Its first probe starts it; once spent, later work dirs are stamped
+// indeterminate without a probe. A nil budget gives each release its own.
+type custodyBudget struct {
+	until time.Time
+}
+
+// deadline starts the budget at now when it has not started, and returns
+// its end, capped by the release's own deadline when it has one.
+func (b *custodyBudget) deadline(now, releaseDeadline time.Time) time.Time {
+	until := now.Add(releaseCustodyBound)
+	if b != nil {
+		if b.until.IsZero() {
+			b.until = until
+		}
+		until = b.until
+	}
+	if !releaseDeadline.IsZero() && releaseDeadline.Before(until) {
+		until = releaseDeadline
+	}
+	return until
+}
+
+// releaseCustodyUntil runs releaseCustody under a deadline of until.
+func releaseCustodyUntil(until time.Time, b beads.Bead, cityPath string, checkouts custodyCheckouts) []salvageRecord {
+	ctx, cancel := context.WithDeadline(context.Background(), until)
+	defer cancel()
+	return releaseCustody(ctx, b, cityPath, checkouts)
+}
+
 // releaseCustody probes each distinct work dir b names, gc.work_dir first,
-// then the legacy work_dir, and returns the ones at risk in that order.
+// then the legacy work_dir, and returns the ones at risk in that order. A
+// work dir reached after ctx is done is stamped indeterminate unprobed.
 func releaseCustody(ctx context.Context, b beads.Bead, cityPath string, checkouts custodyCheckouts) []salvageRecord {
 	var out []salvageRecord
 	seen := map[string]bool{}
@@ -83,11 +121,43 @@ func releaseCustody(ctx context.Context, b beads.Bead, cityPath string, checkout
 			continue
 		}
 		seen[norm] = true
-		if rec, ok := releaseCustodyProbeFn(ctx, path, checkouts); ok {
+		if ctx.Err() != nil {
+			out = append(out, salvageRecord{path: path, reason: salvageReasonIndeterminate, detail: custodyDetailBudgetSpent})
+			continue
+		}
+		if rec, ok := probeWorkDirWithin(ctx, path, checkouts); ok {
 			out = append(out, rec)
 		}
 	}
 	return out
+}
+
+// probeWorkDirWithin runs the custody probe and stops waiting for it when
+// ctx is done: a probe that has not answered by then, or that answered
+// nothing at risk only because ctx ended, leaves the work dir
+// indeterminate. A probe that ignores ctx runs on in the background, but the
+// release no longer waits on it.
+func probeWorkDirWithin(ctx context.Context, path string, checkouts custodyCheckouts) (salvageRecord, bool) {
+	type verdict struct {
+		rec salvageRecord
+		ok  bool
+	}
+	done := make(chan verdict, 1)
+	probe := releaseCustodyProbeFn
+	go func() {
+		rec, ok := probe(ctx, path, checkouts)
+		done <- verdict{rec, ok}
+	}()
+	pastBound := salvageRecord{path: path, reason: salvageReasonIndeterminate, detail: custodyDetailPastBound}
+	select {
+	case v := <-done:
+		if !v.ok && ctx.Err() != nil {
+			return pastBound, true
+		}
+		return v.rec, v.ok
+	case <-ctx.Done():
+		return pastBound, true
+	}
 }
 
 // resolveCustodyPath resolves a work dir against cityPath: an absolute path

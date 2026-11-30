@@ -21,7 +21,6 @@ package main
 // cadence until it is rerouted or released.
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -279,6 +278,9 @@ type ReleaseOpts struct {
 	// CityPath resolves a city-relative work dir and names the city
 	// checkout for a custody probe (releasePolicy.custody).
 	CityPath string
+	// Custody is the custody probe budget this release shares with the rest
+	// of its sweep; nil gives the release its own.
+	Custody *custodyBudget
 }
 
 // ReleaseOutcome is what a release did with each claim.
@@ -397,7 +399,7 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 			out.Why[c.bead.ID] = failedBudget
 			continue
 		}
-		switch kept, salvage, err := releaseServed(c, workAssignmentForStore(beads.WorkStore{Store: c.store}), p, fallback, opts.CityPath, checkouts); {
+		switch kept, salvage, err := releaseServed(c, workAssignmentForStore(beads.WorkStore{Store: c.store}), p, fallback, opts, checkouts); {
 		case kept != "":
 			keep(c, kept)
 		case err != nil:
@@ -427,7 +429,7 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 // the work for good. Under p.custody the claim's work dirs are probed after
 // those gates and the salvage stamp rides the release; the records come
 // back only when the release landed.
-func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback, cityPath string, checkouts custodyCheckouts) (string, []salvageRecord, error) {
+func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback string, opts ReleaseOpts, checkouts custodyCheckouts) (string, []salvageRecord, error) {
 	if p.pool && !liveWorkAssignmentStillReleasable(c.store, c.bead.ID, c.bead.Status, strings.TrimSpace(c.bead.Assignee)) {
 		return keptMoved, nil, nil
 	}
@@ -438,9 +440,8 @@ func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback, 
 	}
 	var salvage []salvageRecord
 	if p.custody {
-		ctx, cancel := context.WithTimeout(context.Background(), releaseCustodyBound)
-		salvage = releaseCustody(ctx, c.bead, cityPath, checkouts)
-		cancel()
+		until := opts.Custody.deadline(time.Now(), opts.Deadline)
+		salvage = releaseCustodyUntil(until, c.bead, opts.CityPath, checkouts)
 	}
 	clearDetached := strings.TrimSpace(c.bead.Metadata[detachedProbeMetadataKey]) != ""
 	if p.pool {

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -509,5 +511,147 @@ func TestReleaseCustody_CleanPublishedWorktreeReleasesWithoutStamp(t *testing.T)
 				t.Fatalf("gc.work_dir = %q, want it kept as %q", got.Metadata["gc.work_dir"], wt)
 			}
 		})
+	}
+}
+
+// shrinkCustodyBound sets releaseCustodyBound to d for the test.
+func shrinkCustodyBound(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := releaseCustodyBound
+	releaseCustodyBound = d
+	t.Cleanup(func() { releaseCustodyBound = prev })
+}
+
+// stubCustodyProbe replaces the custody probe for the test.
+func stubCustodyProbe(t *testing.T, probe func(ctx context.Context, path string, checkouts custodyCheckouts) (salvageRecord, bool)) {
+	t.Helper()
+	prev := releaseCustodyProbeFn
+	releaseCustodyProbeFn = probe
+	t.Cleanup(func() { releaseCustodyProbeFn = prev })
+}
+
+// releaseLandsWithin is the AC-3 ceiling on one release: the custody bound,
+// the git wait delay a killed probe may still spend, and scheduling slack.
+func releaseLandsWithin() time.Duration {
+	return releaseCustodyBound + 2*time.Second + 2*time.Second
+}
+
+// Covers AC-3: the probe reads local state only. A remote that would hang
+// and leave a marker if contacted is never contacted, and the release lands
+// promptly with the unpublished commit stamped.
+func TestReleaseCustody_NeverContactsTheRemote(t *testing.T) {
+	clone := custodyClone(t)
+	wt := custodyWorktree(t, clone, filepath.Join(t.TempDir(), "worktrees", "ga-remote"))
+	custodyCommit(t, wt, "unpublished work")
+	marker := filepath.Join(t.TempDir(), "contacted")
+	ssh := filepath.Join(t.TempDir(), "hang-ssh")
+	if err := os.WriteFile(ssh, []byte("#!/bin/sh\ntouch '"+marker+"'\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatalf("write ssh stub: %v", err)
+	}
+	mustGit(t, clone, "remote", "set-url", "origin", "ssh://custody.invalid/repo.git")
+	mustGit(t, clone, "config", "core.sshCommand", ssh)
+	store := beads.NewMemStore()
+	work := seedOrphanClaim(t, store, map[string]string{"gc.work_dir": wt})
+
+	start := time.Now()
+	got, evs := sweepOrphanClaim(t, store, testPoolReleaseConfig(), t.TempDir(), work)
+	elapsed := time.Since(start)
+
+	assertReleasedWithSalvage(t, got, evs, wt, "unpublished")
+	if elapsed > releaseLandsWithin() {
+		t.Fatalf("release took %s, want under %s", elapsed, releaseLandsWithin())
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatalf("custody probe contacted the remote: marker %s exists", marker)
+	}
+}
+
+// Covers AC-3: a probe that runs past the bound, whether it honors its ctx
+// or not, cannot hold the release. The release lands within the bound and
+// stamps the work dir indeterminate, since nothing proved it safe.
+func TestReleaseCustody_ProbePastItsBoundReleasesIndeterminate(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		probe func(ctx context.Context, path string, checkouts custodyCheckouts) (salvageRecord, bool)
+	}{
+		{"blocks on its ctx", func(ctx context.Context, _ string, _ custodyCheckouts) (salvageRecord, bool) {
+			<-ctx.Done()
+			return salvageRecord{}, false
+		}},
+		{"ignores its ctx", func(context.Context, string, custodyCheckouts) (salvageRecord, bool) {
+			time.Sleep(3 * time.Second)
+			return salvageRecord{}, false
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shrinkCustodyBound(t, 200*time.Millisecond)
+			stubCustodyProbe(t, tc.probe)
+			wt := t.TempDir()
+			store := beads.NewMemStore()
+			work := seedOrphanClaim(t, store, map[string]string{"gc.work_dir": wt})
+
+			start := time.Now()
+			got, evs := sweepOrphanClaim(t, store, testPoolReleaseConfig(), t.TempDir(), work)
+			elapsed := time.Since(start)
+
+			assertReleasedWithSalvage(t, got, evs, wt, "indeterminate")
+			if ceiling := releaseCustodyBound + time.Second; elapsed > ceiling {
+				t.Fatalf("release took %s, want under %s", elapsed, ceiling)
+			}
+		})
+	}
+}
+
+// Covers AC-3: one sweep shares one custody budget. Once a probe spends it,
+// the next claim's work dir is not probed at all: it is stamped
+// indeterminate without spawning git, and the claim still goes back.
+func TestReleaseCustody_ExhaustedBudgetSkipsLaterProbes(t *testing.T) {
+	shrinkCustodyBound(t, 200*time.Millisecond)
+	var mu sync.Mutex
+	var probed []string
+	stubCustodyProbe(t, func(_ context.Context, path string, _ custodyCheckouts) (salvageRecord, bool) {
+		mu.Lock()
+		probed = append(probed, path)
+		mu.Unlock()
+		time.Sleep(400 * time.Millisecond)
+		return salvageRecord{}, false
+	})
+	store := beads.NewMemStore()
+	first, second := t.TempDir(), t.TempDir()
+	a := seedOrphanClaim(t, store, map[string]string{"gc.work_dir": first})
+	b := seedOrphanClaim(t, store, map[string]string{"gc.work_dir": second})
+	claims := []beads.Bead{a, b}
+
+	released := releaseOrphanedPoolAssignments(
+		store,
+		beads.SessionStore{Store: beads.NewMemStore()},
+		testPoolReleaseConfig(),
+		t.TempDir(),
+		nil,
+		claims,
+		[]beads.Store{store, store},
+		nil, nil, nil, nil, nil,
+	)
+	rec := events.NewFake()
+	emitDeadAssigneeReopenedEvents(rec, claims, released, time.Now())
+	evs := salvageEvents(t, rec)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(probed) != 1 || probed[0] != first {
+		t.Fatalf("probed %v, want only the first work dir %s", probed, first)
+	}
+	for i, path := range []string{first, second} {
+		got, err := store.Get(claims[i].ID)
+		if err != nil {
+			t.Fatalf("get %s: %v", claims[i].ID, err)
+		}
+		var mine []salvageEventPayload
+		for _, e := range evs {
+			if e.BeadID == got.ID {
+				mine = append(mine, e)
+			}
+		}
+		assertReleasedWithSalvage(t, got, mine, path, "indeterminate")
 	}
 }
