@@ -257,3 +257,58 @@ func TestResolveTemplate_CodexHeadlessLaunchOnSubprocessIsNotRefused(t *testing.
 		})
 	}
 }
+
+// terminalRuntimesForTest are the session runtimes a codex agent runs on
+// today: every selection whose registration does not declare NoTerminal,
+// including an exec: script and a pack-declared runtime.
+func terminalRuntimesForTest(t *testing.T) (*config.City, []string) {
+	t.Helper()
+	script, _ := writeFSHostScript(t, `{"version":0,"capabilities":["fs.host"],"locality":"local"}`)
+	city := &config.City{Runtimes: map[string]config.DiscoveredRuntime{"pack-rt": {Name: "pack-rt", Command: script}}}
+	return city, []string{"", "tmux", "k8s", "herdr", "hybrid", "exec:" + script, "pack-rt", "definitely-not-a-runtime"}
+}
+
+func TestRuntimeRegistryOnlySubprocessDeclaresNoTerminal(t *testing.T) {
+	city, names := terminalRuntimesForTest(t)
+	reg, err := runtimeRegistryForCity(city)
+	if err != nil {
+		t.Fatalf("runtimeRegistryForCity: %v", err)
+	}
+	for _, name := range append(append([]string{}, builtinRuntimeNames...), names...) {
+		if got, want := reg.HostCapabilities(name, "city", t.TempDir()).NoTerminal, name == "subprocess"; got != want {
+			t.Errorf("HostCapabilities(%q).NoTerminal = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestResolveTemplate_CodexOnTerminalRuntimesIsNotRefused(t *testing.T) {
+	city, names := terminalRuntimesForTest(t)
+	// Today's codex: the same provider with no terminal declaration.
+	today := builtinProviderAliasesForTest("codex")
+	spec := today["codex"]
+	spec.RequiresTerminal = boolPtr(false)
+	today["codex"] = spec
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			agent := codexTerminalAgent("codex")
+			resolve := func(providers map[string]config.ProviderSpec) TemplateParams {
+				t.Helper()
+				p := codexTerminalBuildParams(t, name, providers)
+				p.city = city
+				tp, err := resolveTemplate(p, agent, agent.QualifiedName(), nil)
+				if err != nil {
+					t.Fatalf("resolveTemplate on runtime %q: %v", name, err)
+				}
+				p.sp = runtime.NewFake()
+				if err := validateAgentSessionTransportForBuild(p, agent, agent.QualifiedName()); err != nil {
+					t.Fatalf("validateAgentSessionTransport on runtime %q: %v", name, err)
+				}
+				return tp
+			}
+			got, want := resolve(builtinProviderAliasesForTest("codex")), resolve(today)
+			if got.Command != want.Command || got.IsACP {
+				t.Fatalf("command on runtime %q = %q, want today's %q", name, got.Command, want.Command)
+			}
+		})
+	}
+}
