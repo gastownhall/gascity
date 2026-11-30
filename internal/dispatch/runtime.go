@@ -1139,7 +1139,9 @@ func preserveScopeCheckForSubject(candidate beads.Bead, deps []beads.Dep, subjec
 // unknown gc.outcome value, is treated as a failure rather than as success.
 // gc.outcome=canceled (a run canceled via POST /runs/{id}/cancel) is an
 // explicit terminal non-failure, so a canceled scope member does not drive the
-// abort-scope failure path.
+// abort-scope failure path. A scope body is fail-closed the same way: the
+// dispatcher only ever records pass, fail, skipped or canceled on one, so any
+// other verdict was written out of band and is not a pass.
 func beadOutcomeFailed(subject beads.Bead) bool {
 	onFailAbortScope := strings.TrimSpace(subject.Metadata[beadmeta.OnFailMetadataKey]) == "abort_scope"
 	if onFailAbortScope && isRetryAttemptSubject(subject) {
@@ -1149,7 +1151,9 @@ func beadOutcomeFailed(subject beads.Bead) bool {
 	if outcome == beadmeta.OutcomeFail {
 		return true
 	}
-	if !onFailAbortScope {
+	scopeBody := subject.Metadata[beadmeta.KindMetadataKey] == beadmeta.KindScope &&
+		subject.Metadata[beadmeta.ScopeRoleMetadataKey] == beadmeta.ScopeRoleBody
+	if !onFailAbortScope && !scopeBody {
 		return false
 	}
 	switch outcome {

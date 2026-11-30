@@ -343,3 +343,83 @@ func TestProcessScopeCheckWaitsForANestedScopeBodyVerdict(t *testing.T) {
 		t.Fatalf("scope-check %s = %s, want it left open", control.ID, got.Status)
 	}
 }
+
+func TestProcessWorkflowFinalizeFailsOnAnUnrecognizedScopeBodyVerdict(t *testing.T) {
+	t.Parallel()
+
+	store := beads.NewMemStore()
+	source := mustCreateWorkflowBead(t, store, beads.Bead{Title: "work item", Type: "task"})
+	workflow := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "workflow",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:         beadmeta.KindWorkflow,
+			beadmeta.SourceBeadIDMetadataKey: source.ID,
+			"gc.formula_contract":            "graph.v2",
+		},
+	})
+	body := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title:  "body",
+		Type:   "task",
+		Status: "closed",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:       beadmeta.KindScope,
+			beadmeta.ScopeRoleMetadataKey:  beadmeta.ScopeRoleBody,
+			beadmeta.RootBeadIDMetadataKey: workflow.ID,
+			beadmeta.OutcomeMetadataKey:    "passed",
+		},
+	})
+	finalizer := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "Finalize workflow",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:       beadmeta.KindWorkflowFinalize,
+			beadmeta.RootBeadIDMetadataKey: workflow.ID,
+		},
+	})
+	mustDepAdd(t, store, finalizer.ID, body.ID, "blocks")
+	mustDepAdd(t, store, workflow.ID, finalizer.ID, "blocks")
+
+	if _, err := ProcessControl(beadstest.Graph(store), finalizer, ProcessOptions{Work: beadstest.Work(store)}); err != nil {
+		t.Fatalf("ProcessControl(workflow-finalize): %v", err)
+	}
+	root := mustGetBead(t, store, workflow.ID)
+	if root.Status != "closed" || root.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
+		t.Fatalf("workflow root %s = %s outcome=%q, want closed fail for body outcome %q", workflow.ID, root.Status, root.Metadata[beadmeta.OutcomeMetadataKey], "passed")
+	}
+	if got := mustGetBead(t, store, source.ID).Metadata[beadmeta.FailureSubjectMetadataKey]; got != body.ID {
+		t.Fatalf("source bead gc.failure_subject = %q, want the scope body %s", got, body.ID)
+	}
+}
+
+func TestBeadOutcomeFailedFailsClosedForScopeBodies(t *testing.T) {
+	t.Parallel()
+
+	body := func(outcome string) beads.Bead {
+		return beads.Bead{ID: "body", Status: "closed", Metadata: map[string]string{
+			beadmeta.KindMetadataKey:      beadmeta.KindScope,
+			beadmeta.ScopeRoleMetadataKey: beadmeta.ScopeRoleBody,
+			beadmeta.OutcomeMetadataKey:   outcome,
+		}}
+	}
+	for _, tc := range []struct {
+		name    string
+		outcome string
+		want    bool
+	}{
+		{name: "pass", outcome: beadmeta.OutcomePass, want: false},
+		{name: "padded pass", outcome: " pass\n", want: false},
+		{name: "skipped", outcome: beadmeta.OutcomeSkipped, want: false},
+		{name: "canceled", outcome: beadmeta.OutcomeCanceled, want: false},
+		{name: "fail", outcome: beadmeta.OutcomeFail, want: true},
+		{name: "unrecognized passed", outcome: "passed", want: true},
+		{name: "unrecognized success", outcome: "success", want: true},
+		{name: "no verdict", outcome: "", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := beadOutcomeFailed(body(tc.outcome)); got != tc.want {
+				t.Fatalf("beadOutcomeFailed(scope body outcome=%q) = %v, want %v", tc.outcome, got, tc.want)
+			}
+		})
+	}
+}
