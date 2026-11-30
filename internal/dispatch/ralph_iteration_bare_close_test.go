@@ -1,6 +1,8 @@
 package dispatch
 
 import (
+	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -72,6 +74,9 @@ func TestCompiledScopedSimpleRalphBareCloseAfterRedThenGreenPasses(t *testing.T)
 			}
 			ralph := ledgerBeadByRefSuffix(t, ledger, ".ensure-ci-green")
 			body := ledgerBeadByRefSuffix(t, ledger, ".body")
+			for n := 2; n <= tc.greenAt; n++ {
+				requireExemptRalphIterationRoot(t, fx, ledger, ralph, n)
+			}
 			if tc.greenAt == 0 {
 				if ralph.Status != "closed" || ralph.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
 					t.Fatalf("ralph control status=%s outcome=%q, want closed/fail when the check never passes",
@@ -93,4 +98,43 @@ func TestCompiledScopedSimpleRalphBareCloseAfterRedThenGreenPasses(t *testing.T)
 			requireClosedWithOutcome(t, ledger, 0, fx.rootID, beadmeta.OutcomePass)
 		})
 	}
+}
+
+// requireExemptRalphIterationRoot asserts that the runtime-spawned iteration n
+// of a childless ralph is the attach-path attempt root (spawnNextAttempt ->
+// buildAttemptRecipe -> molecule.Attach): a bare-closed task carrying the
+// inherited gc.on_fail=abort_scope, stamped with gc.logical_bead_id and
+// gc.control_for naming its control, recognized by isRetryAttemptSubject, and
+// accompanied by its own iteration scope-check.
+func requireExemptRalphIterationRoot(t *testing.T, fx compiledRalphFixture, ledger []ledgerBead, control ledgerBead, n int) {
+	t.Helper()
+	ref := fmt.Sprintf(".ensure-ci-green.iteration.%d", n)
+	it := ledgerBeadByRefSuffix(t, ledger, ref)
+	want := map[string]string{
+		beadmeta.KindMetadataKey:          beadmeta.KindTask,
+		beadmeta.AttemptMetadataKey:       strconv.Itoa(n),
+		beadmeta.OnFailMetadataKey:        "abort_scope",
+		beadmeta.OutcomeMetadataKey:       "",
+		beadmeta.ControlForMetadataKey:    control.ID,
+		beadmeta.LogicalBeadIDMetadataKey: control.ID,
+	}
+	for key, value := range want {
+		if got := it.Metadata[key]; got != value {
+			t.Errorf("iteration %d %s = %q, want %q", n, key, got, value)
+		}
+	}
+	if it.Status != "closed" {
+		t.Errorf("iteration %d status = %s, want closed", n, it.Status)
+	}
+	raw, err := fx.store.Get(it.rawID)
+	if err != nil {
+		t.Fatalf("getting iteration %d bead %s: %v", n, it.rawID, err)
+	}
+	if !isRetryAttemptSubject(raw) {
+		t.Errorf("isRetryAttemptSubject(iteration %d) = false, want true", n)
+	}
+	if beadOutcomeFailed(raw) {
+		t.Errorf("beadOutcomeFailed(bare-closed iteration %d) = true, want false", n)
+	}
+	ledgerBeadByRefSuffix(t, ledger, ref+"-scope-check")
 }
