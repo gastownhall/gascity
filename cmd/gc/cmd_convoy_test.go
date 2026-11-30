@@ -17,7 +17,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -4865,5 +4867,168 @@ func TestConvoyCreateWithoutRigFlagKeepsDefaultPlacement(t *testing.T) {
 				requireConvoyTrack(t, convoyRigFlagStore(t, cityDir, tc.wantScope), convoyID, issueID)
 			}
 		})
+	}
+}
+
+// --- gc convoy status local read bound ---
+
+// convoyStatusLocalStallCity writes a file-store city with no API port (so
+// `gc convoy status` takes the local route) holding convoy tc-1 and one member.
+func convoyStatusLocalStallCity(t *testing.T) string {
+	t.Helper()
+	cityDir := t.TempDir()
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+	t.Setenv("GC_CITY", cityDir)
+	t.Setenv("GC_CITY_PATH", "")
+	t.Setenv("GC_CITY_ROOT", "")
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	store, err := openCityStoreAt(cityDir)
+	if err != nil {
+		t.Fatalf("openCityStoreAt: %v", err)
+	}
+	convoy, err := store.Create(beads.Bead{Title: "release train", Type: "convoy"})
+	if err != nil {
+		t.Fatalf("create convoy: %v", err)
+	}
+	if _, err := store.Create(beads.Bead{Title: "ship docs", ParentID: convoy.ID}); err != nil {
+		t.Fatalf("create member: %v", err)
+	}
+	if convoy.ID != "tc-1" {
+		t.Fatalf("convoy id = %q, want tc-1", convoy.ID)
+	}
+	return cityDir
+}
+
+// convoyStatusStall decides which store call blocks: shared by every store
+// the command opens, so "the nth Get of the convoy" counts across opens.
+type convoyStatusStall struct {
+	convoyID string
+	getN     int64 // block the getN-th Get(convoyID); 0 = never
+	list     bool  // block List with ParentID == convoyID
+	gets     atomic.Int64
+	once     sync.Once
+	entered  chan struct{}
+	release  chan struct{}
+}
+
+func (s *convoyStatusStall) block() {
+	s.once.Do(func() { close(s.entered) })
+	<-s.release
+}
+
+type convoyStatusStallStore struct {
+	beads.Store
+	stall *convoyStatusStall
+}
+
+func (s convoyStatusStallStore) Get(id string) (beads.Bead, error) {
+	if id == s.stall.convoyID && s.stall.gets.Add(1) == s.stall.getN {
+		s.stall.block()
+	}
+	return s.Store.Get(id)
+}
+
+func (s convoyStatusStallStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if s.stall.list && q.ParentID == s.stall.convoyID {
+		s.stall.block()
+	}
+	return s.Store.List(q)
+}
+
+// TestConvoyStatusLocalReadTimesOut pins AC-1: a local store read that never
+// returns, wherever it stalls, ends `gc convoy status` with exit 1 and a
+// stderr line naming the convoy, the city and the bound, plus the gc doctor
+// hint, in text and --json mode.
+func TestConvoyStatusLocalReadTimesOut(t *testing.T) {
+	cases := []struct {
+		name string
+		getN int64
+		list bool
+	}{
+		{name: "resolution probe Get", getN: 1},
+		{name: "status Get", getN: 2},
+		{name: "member listing", list: true},
+	}
+	for _, tc := range cases {
+		for _, jsonOut := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s json=%v", tc.name, jsonOut), func(t *testing.T) {
+				cityDir := convoyStatusLocalStallCity(t)
+				stall := &convoyStatusStall{
+					convoyID: "tc-1",
+					getN:     tc.getN,
+					list:     tc.list,
+					entered:  make(chan struct{}),
+					release:  make(chan struct{}),
+				}
+				var reads sync.WaitGroup
+				prevObserve, prevRead, prevBound, prevClient := observeOpenedStore, convoyStatusLocalRead, convoyStatusLocalReadTimeout, convoyStatusAPIClient
+				t.Cleanup(func() {
+					close(stall.release)
+					reads.Wait()
+					observeOpenedStore, convoyStatusLocalRead, convoyStatusLocalReadTimeout, convoyStatusAPIClient = prevObserve, prevRead, prevBound, prevClient
+				})
+				observeOpenedStore = func(_ string, s beads.Store) beads.Store {
+					return convoyStatusStallStore{Store: s, stall: stall}
+				}
+				convoyStatusLocalRead = func(cityPath, convoyID string, diag io.Writer) convoyStatusLocalResult {
+					reads.Add(1)
+					defer reads.Done()
+					return readConvoyStatusLocal(cityPath, convoyID, diag)
+				}
+				convoyStatusAPIClient = func(string) (*api.Client, string) { return nil, "test: local route" }
+				convoyStatusLocalReadTimeout = 50 * time.Millisecond
+
+				args := []string{"convoy", "status", "tc-1"}
+				if jsonOut {
+					args = append(args, "--json")
+				}
+				var stdout, stderr bytes.Buffer
+				done := make(chan int, 1)
+				go func() { done <- run(args, &stdout, &stderr) }()
+				var code int
+				select {
+				case code = <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("gc convoy status did not return within 10s on a stalled local read: unbounded hang")
+				}
+
+				if code != 1 {
+					t.Fatalf("exit = %d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+				}
+				select {
+				case <-stall.entered:
+				default:
+					t.Fatalf("the stalled call was never reached; stderr=%q", stderr.String())
+				}
+				if jsonOut {
+					var doc jsonSchemaErrorPayload
+					if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+						t.Fatalf("--json stdout is not the failure document: %v\n%s", err, stdout.String())
+					}
+					if doc.OK || doc.Error.Code != "command_failed" || doc.Error.ExitCode != 1 {
+						t.Fatalf("--json stdout = %+v, want ok:false command_failed exit_code 1", doc)
+					}
+				} else if stdout.Len() != 0 {
+					t.Fatalf("stdout = %q, want empty", stdout.String())
+				}
+				errText := stderr.String()
+				wantLine := regexp.MustCompile(`gc convoy status: local store read of convoy tc-1 in (\S+) did not finish within 50ms\n` +
+					regexp.QuoteMeta(`hint: run "gc doctor" for diagnostics`) + "\n")
+				m := wantLine.FindStringSubmatch(errText)
+				if m == nil {
+					t.Fatalf("stderr = %q, want the timeout line followed by the gc doctor hint", errText)
+				}
+				resolved, err := filepath.EvalSymlinks(cityDir)
+				if err != nil {
+					t.Fatalf("EvalSymlinks: %v", err)
+				}
+				if m[1] != cityDir && m[1] != resolved {
+					t.Fatalf("timeout line names city %q, want %q", m[1], cityDir)
+				}
+			})
+		}
 	}
 }
