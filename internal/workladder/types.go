@@ -316,6 +316,11 @@ const (
 	AlertReleaseRacedStart      = "release_raced_start"
 	AlertNudgeRefused           = "nudge_refused"
 
+	// AlertRoutedUnanswered: work routed to a configured named seat is still
+	// unclaimed past its threshold. Raised once per entry; the work is
+	// nudged hourly after it and never released or recycled.
+	AlertRoutedUnanswered = "routed_unanswered"
+
 	// AlertRateLimitedFreshRefused: the seat's fresh restart did not get it
 	// served (its new conversation was refused too, or the restart did not
 	// take).

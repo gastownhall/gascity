@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -175,5 +176,48 @@ func TestWorkLadderNudgesANamedSeatsRoutedWork(t *testing.T) {
 				t.Fatalf("entry %+v, want routed work nudged once", e)
 			}
 		})
+	}
+}
+
+// AC-2. Routed work its named seat never claims is nudged at a backoff that
+// reaches the hourly cap and never stops, with one routed_unanswered alert
+// past the threshold, and is never released, recycled or restarted fresh:
+// the seat holds no claim to give back, and a recycle of a named session is
+// not the ladder's to ask for.
+func TestWorkLadderPacesANamedSeatsUnansweredRoutedWork(t *testing.T) {
+	nc := newNamedLadderCity(t)
+	id := nc.routedStep("never claimed")
+	var at []time.Duration
+	nc.run(6*time.Hour, 30*time.Second, func() {
+		for len(at) < nc.nudges() {
+			at = append(at, nc.now.Sub(nc.start))
+		}
+	})
+	m := func(mins, secs int) time.Duration {
+		return time.Duration(mins)*time.Minute + time.Duration(secs)*time.Second
+	}
+	want := []time.Duration{m(1, 30), m(4, 30), m(10, 30), m(22, 30)}
+	for h := 1; h <= 5; h++ {
+		want = append(want, time.Duration(h)*time.Hour+m(22, 30))
+	}
+	if !slices.Equal(at, want) {
+		t.Fatalf("nudged at %v, want %v", at, want)
+	}
+	if got := escalations(nc.ladderCity); !slices.Equal(got, []string{"routed_unanswered"}) {
+		t.Fatalf("escalations %v, want one routed_unanswered", got)
+	}
+	if alerts := nc.ladderPayloads(events.WorkEscalated); alerts[0].BeadID != id {
+		t.Fatalf("alert %+v, want it about %s", alerts[0], id)
+	}
+	if len(nc.posted) != 0 || len(nc.events(events.WorkRecycleRequested)) != 0 || len(nc.events(events.WorkReleased)) != 0 {
+		t.Fatalf("recycles %+v (%d requested), releases %d: routed work is only nudged", nc.posted, len(nc.events(events.WorkRecycleRequested)), len(nc.events(events.WorkReleased)))
+	}
+	row := nc.row()
+	if row.Metadata["restart_requested"] != "" || row.Metadata["continuation_reset_pending"] != "" {
+		t.Fatalf("restart_requested %q, continuation_reset_pending %q: a named seat is never restarted fresh",
+			row.Metadata["restart_requested"], row.Metadata["continuation_reset_pending"])
+	}
+	if e := nc.entry(id); e.Rung != workladder.RungAssigned || !e.Escalated || e.Recycles != 0 {
+		t.Fatalf("entry %+v, want assigned, alerted, never recycled", e)
 	}
 }
