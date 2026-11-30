@@ -5168,3 +5168,16 @@ func TestConvoyStatusLocalReadOnTimeMatchesUnbounded(t *testing.T) {
 		}
 	}
 }
+
+// TestConvoyStatusLocalReadTimeoutDefault pins AC-4: the production bound is
+// 2m, above the native store's 90s read-retry budget (nativeReadRetryBudget in
+// internal/beads), so a read that rides out a managed Dolt restart completes.
+func TestConvoyStatusLocalReadTimeoutDefault(t *testing.T) {
+	const nativeReadRetryBudget = 90 * time.Second
+	if convoyStatusLocalReadTimeout != 2*time.Minute {
+		t.Fatalf("convoyStatusLocalReadTimeout = %s, want 2m", convoyStatusLocalReadTimeout)
+	}
+	if convoyStatusLocalReadTimeout <= nativeReadRetryBudget {
+		t.Fatalf("convoyStatusLocalReadTimeout = %s, want above the native read-retry budget %s", convoyStatusLocalReadTimeout, nativeReadRetryBudget)
+	}
+}
