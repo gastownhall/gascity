@@ -223,6 +223,40 @@ func TestReadinessWorkOutcomeDefersToAPassedStep(t *testing.T) {
 	}
 }
 
+// TestReadinessWorkOutcomeWithholdsVerdictlessScopeBody pins the one exception
+// to the empty-outcome fail-open: a closed scope body settles its dependents
+// only once it carries a gc.outcome verdict, because only the dispatcher closes
+// a body and it always writes one (#6223).
+func TestReadinessWorkOutcomeWithholdsVerdictlessScopeBody(t *testing.T) {
+	scopeBody := func(extra map[string]string) map[string]string {
+		meta := map[string]string{
+			beadmeta.KindMetadataKey:      beadmeta.KindScope,
+			beadmeta.ScopeRoleMetadataKey: beadmeta.ScopeRoleBody,
+			beadmeta.StepRefMetadataKey:   "mol-scoped-work.body",
+		}
+		for k, v := range extra {
+			meta[k] = v
+		}
+		return meta
+	}
+	tests := []struct {
+		name          string
+		metadata      map[string]string
+		wantSatisfied bool
+	}{
+		{"verdict-less scope body", scopeBody(nil), false},
+		{"scope body with whitespace outcome", scopeBody(map[string]string{beadmeta.OutcomeMetadataKey: " "}), false},
+		{"scope body with work outcome but no verdict", scopeBody(map[string]string{beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeShipped}), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := DependencySatisfied("closed", ReadinessWorkOutcome(tt.metadata)); got != tt.wantSatisfied {
+				t.Fatalf("DependencySatisfied(closed, ReadinessWorkOutcome(%v)) = %v, want %v", tt.metadata, got, tt.wantSatisfied)
+			}
+		})
+	}
+}
+
 func TestDependencySatisfied(t *testing.T) {
 	tests := []struct {
 		name           string
