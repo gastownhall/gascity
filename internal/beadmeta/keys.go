@@ -498,6 +498,21 @@ const FormulaVarPrefix = Namespace + "var."
 // so it is declared as a prefix here rather than re-enumerated in this file.
 const IdemPrefix = Namespace + "idem."
 
+// Salvage keys: the custody record an orphan release leaves on a claim whose
+// work dir may hold unpublished work (issue #5760). The release writes them in
+// the same write that gives the claim back and never clears them; whoever
+// salvages the worktree does.
+const (
+	// SalvageRequiredMetadataKey is "1" on a claim an orphan release gave
+	// back while its work dir was dirty, held commits no remote-tracking ref
+	// reaches, or could not be judged.
+	SalvageRequiredMetadataKey = "gc.salvage_required"
+	// SalvageWorkDirMetadataKey is the absolute path of the work dir that
+	// release probed. It stays when a later claimer overwrites the work-dir
+	// keys, so it is the durable locator of the worktree to salvage.
+	SalvageWorkDirMetadataKey = "gc.salvage_work_dir"
+)
+
 // Directory keys: a deliberate non-"gc."-prefixed sibling family on bead
 // metadata, declared here so the vocabulary has one home. Their read/write
 // fallback semantics (canonical-then-legacy) live with their owner in
@@ -795,6 +810,8 @@ var KnownMetadataKeys = []string{
 	MigratedParkedHoldMetadataKey,
 	TriggerBeadStoreRefMetadataKey,
 	TruncatedMetadataKey,
+	SalvageRequiredMetadataKey,
+	SalvageWorkDirMetadataKey,
 	WorkBranchMetadataKey,
 	WorkCommitMetadataKey,
 	WorkDirMetadataKey,

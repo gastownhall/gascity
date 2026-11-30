@@ -19,7 +19,7 @@ func TestWorkReleaseConditionalWritesPreservesNewIncarnation(t *testing.T) {
 			return workAssignmentForStore(beads.WorkStore{Store: store}).ReleaseWorkBead(snapshot, "")
 		},
 		"orphaned pool": func(store beads.Store, snapshot beads.Bead) error {
-			if releaseOrphanedPoolAssignment(store, snapshot, true) {
+			if releaseOrphanedPoolAssignment(store, snapshot, releaseExtras{clearDetached: true}) {
 				return errors.New("released a newer claim")
 			}
 			return nil
@@ -143,7 +143,7 @@ func TestWorkReleaseConditionalWritesAtomicCleanup(t *testing.T) {
 				}
 				store.legacyCalls = 0
 				if orphan {
-					if !releaseOrphanedPoolAssignment(store, snapshot, true) {
+					if !releaseOrphanedPoolAssignment(store, snapshot, releaseExtras{clearDetached: true}) {
 						t.Fatal("orphan release failed")
 					}
 				} else if err := workAssignmentForStore(beads.WorkStore{Store: store}).ReleaseWorkBead(snapshot, "worker"); err != nil {
@@ -189,7 +189,7 @@ func TestWorkReleaseConditionalWritesNeverFallsBackAfterFailure(t *testing.T) {
 			if !errors.Is(err, writeErr) {
 				t.Fatalf("error=%v, want %v", err, writeErr)
 			}
-			if releaseOrphanedPoolAssignment(store, snapshot, true) {
+			if releaseOrphanedPoolAssignment(store, snapshot, releaseExtras{clearDetached: true}) {
 				t.Fatal("reported a failed orphan release as successful")
 			}
 			if store.legacyCalls != 0 || store.conditionalCalls != 2 {
@@ -249,7 +249,7 @@ func TestWorkReleaseConditionalWritesRequireRefusesWithoutCapability(t *testing.
 		if !beads.IsConditionalWritesRequired(err) {
 			t.Fatalf("want required-capability refusal, got %v", err)
 		}
-		if releaseOrphanedPoolAssignment(store, snapshot, true) {
+		if releaseOrphanedPoolAssignment(store, snapshot, releaseExtras{clearDetached: true}) {
 			t.Fatal("orphan release reported success without the required capability")
 		}
 		if store.conditionalCalls != 0 || store.legacyCalls != 0 {
@@ -279,7 +279,7 @@ func TestWorkReleaseConditionalWritesRequireRefusesWithoutCapability(t *testing.
 		if err := work.ReleaseWorkBead(snapshots[0], ""); !beads.IsConditionalWritesRequired(err) {
 			t.Fatalf("ReleaseWorkBead err=%v, want required-capability refusal", err)
 		}
-		if releaseOrphanedPoolAssignment(store, snapshots[0], true) {
+		if releaseOrphanedPoolAssignment(store, snapshots[0], releaseExtras{clearDetached: true}) {
 			t.Fatal("orphan release reported success without the required capability")
 		}
 		got, err := store.Get(claimed.ID)
@@ -367,7 +367,7 @@ func TestWorkReleaseConditionalWritesReleasesRevisionlessSnapshots(t *testing.T)
 						s := shapes[snapshot.ID]
 						label := fmt.Sprintf("group=%t/reclaimed=%t", s.group, s.reclaimed)
 						if orphan {
-							if released := releaseOrphanedPoolAssignment(target, snapshot, true); released == s.reclaimed {
+							if released := releaseOrphanedPoolAssignment(target, snapshot, releaseExtras{clearDetached: true}); released == s.reclaimed {
 								t.Errorf("%s: orphan release reported released=%t", label, released)
 							}
 						} else if err := work.ReleaseWorkBead(snapshot, ""); err != nil {
@@ -1169,7 +1169,7 @@ func TestReleaseOrphanedPoolAssignment_ClearsTheProbeInTheReleaseWrite(t *testin
 	claimed.Metadata = map[string]string{beadmeta.DetachedMetadataKey: "tmux:gascity:soak-loop"}
 	store.updateCalls = 0
 
-	if !releaseOrphanedPoolAssignment(store, claimed, true) {
+	if !releaseOrphanedPoolAssignment(store, claimed, releaseExtras{clearDetached: true}) {
 		t.Fatal("releaseOrphanedPoolAssignment = false, want the dead claim released")
 	}
 	if store.updateCalls != 1 {

@@ -1190,7 +1190,7 @@ func TestReleaseConfirmedOrphanSessionWork_ReleasesTrimmedSeatUnderItsStableAlia
 	seat := seedForeignIdentityWork(t, rigStore, "claim left on a trimmed namepool seat", "repo/nux")
 	foreign := seedForeignIdentityWork(t, rigStore, "claim held by another city's crew", "repo/dalinar")
 
-	released := releaseConfirmedOrphanSessionWork(cfg, cityStore, rigStores,
+	released := releaseConfirmedOrphanSessionWork(cfg, "", cityStore, rigStores,
 		[]beads.Bead{seat, foreign},
 		[]beads.Store{rigStore, rigStore},
 		session.Info{

@@ -2561,6 +2561,14 @@ type BeadWorktreeReapedPayload struct {
 	Rig    string `json:"rig"`
 }
 
+// BeadWorktreeSalvageRequiredPayload defines model for BeadWorktreeSalvageRequiredPayload.
+type BeadWorktreeSalvageRequiredPayload struct {
+	BeadId string  `json:"bead_id"`
+	Detail *string `json:"detail,omitempty"`
+	Path   string  `json:"path"`
+	Reason string  `json:"reason"`
+}
+
 // BeadsDiagnostic defines model for BeadsDiagnostic.
 type BeadsDiagnostic struct {
 	BeadsStore          string             `json:"beads_store"`
@@ -7985,6 +7993,22 @@ type TypedEventStreamEnvelopeBeadWorktreeReaped struct {
 	Workflow         *WorkflowEventProjection  `json:"workflow,omitempty"`
 }
 
+// TypedEventStreamEnvelopeBeadWorktreeSalvageRequired defines model for TypedEventStreamEnvelopeBeadWorktreeSalvageRequired.
+type TypedEventStreamEnvelopeBeadWorktreeSalvageRequired struct {
+	Actor            string                             `json:"actor"`
+	DependsOnStepIds *[]string                          `json:"depends_on_step_ids,omitempty"`
+	Message          *string                            `json:"message,omitempty"`
+	Payload          BeadWorktreeSalvageRequiredPayload `json:"payload"`
+	RunId            *string                            `json:"run_id,omitempty"`
+	Seq              int64                              `json:"seq"`
+	SessionId        *string                            `json:"session_id,omitempty"`
+	StepId           *string                            `json:"step_id,omitempty"`
+	Subject          *string                            `json:"subject,omitempty"`
+	Ts               time.Time                          `json:"ts"`
+	Type             string                             `json:"type"`
+	Workflow         *WorkflowEventProjection           `json:"workflow,omitempty"`
+}
+
 // TypedEventStreamEnvelopeBeadsBlockedRecomputed defines model for TypedEventStreamEnvelopeBeadsBlockedRecomputed.
 type TypedEventStreamEnvelopeBeadsBlockedRecomputed struct {
 	Actor            string                   `json:"actor"`
@@ -10114,6 +10138,23 @@ type TypedTaggedEventStreamEnvelopeBeadWorktreeReaped struct {
 	Ts               time.Time                 `json:"ts"`
 	Type             string                    `json:"type"`
 	Workflow         *WorkflowEventProjection  `json:"workflow,omitempty"`
+}
+
+// TypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired defines model for TypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired.
+type TypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired struct {
+	Actor            string                             `json:"actor"`
+	City             string                             `json:"city"`
+	DependsOnStepIds *[]string                          `json:"depends_on_step_ids,omitempty"`
+	Message          *string                            `json:"message,omitempty"`
+	Payload          BeadWorktreeSalvageRequiredPayload `json:"payload"`
+	RunId            *string                            `json:"run_id,omitempty"`
+	Seq              int64                              `json:"seq"`
+	SessionId        *string                            `json:"session_id,omitempty"`
+	StepId           *string                            `json:"step_id,omitempty"`
+	Subject          *string                            `json:"subject,omitempty"`
+	Ts               time.Time                          `json:"ts"`
+	Type             string                             `json:"type"`
+	Workflow         *WorkflowEventProjection           `json:"workflow,omitempty"`
 }
 
 // TypedTaggedEventStreamEnvelopeBeadsBlockedRecomputed defines model for TypedTaggedEventStreamEnvelopeBeadsBlockedRecomputed.
@@ -14243,6 +14284,32 @@ func (t *EventPayload) MergeBeadWorktreeReapedPayload(v BeadWorktreeReapedPayloa
 	return err
 }
 
+// AsBeadWorktreeSalvageRequiredPayload returns the union data inside the EventPayload as a BeadWorktreeSalvageRequiredPayload
+func (t EventPayload) AsBeadWorktreeSalvageRequiredPayload() (BeadWorktreeSalvageRequiredPayload, error) {
+	var body BeadWorktreeSalvageRequiredPayload
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromBeadWorktreeSalvageRequiredPayload overwrites any union data inside the EventPayload as the provided BeadWorktreeSalvageRequiredPayload
+func (t *EventPayload) FromBeadWorktreeSalvageRequiredPayload(v BeadWorktreeSalvageRequiredPayload) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeBeadWorktreeSalvageRequiredPayload performs a merge with any union data inside the EventPayload, using the provided BeadWorktreeSalvageRequiredPayload
+func (t *EventPayload) MergeBeadWorktreeSalvageRequiredPayload(v BeadWorktreeSalvageRequiredPayload) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsBlockedRecomputedPayload returns the union data inside the EventPayload as a BlockedRecomputedPayload
 func (t EventPayload) AsBlockedRecomputedPayload() (BlockedRecomputedPayload, error) {
 	var body BlockedRecomputedPayload
@@ -18078,6 +18145,34 @@ func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeBeadWorktreeReap
 	return err
 }
 
+// AsTypedEventStreamEnvelopeBeadWorktreeSalvageRequired returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeBeadWorktreeSalvageRequired
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeBeadWorktreeSalvageRequired() (TypedEventStreamEnvelopeBeadWorktreeSalvageRequired, error) {
+	var body TypedEventStreamEnvelopeBeadWorktreeSalvageRequired
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeBeadWorktreeSalvageRequired overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeBeadWorktreeSalvageRequired
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeBeadWorktreeSalvageRequired(v TypedEventStreamEnvelopeBeadWorktreeSalvageRequired) error {
+	v.Type = "bead.worktree.salvage_required"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeBeadWorktreeSalvageRequired performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeBeadWorktreeSalvageRequired
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeBeadWorktreeSalvageRequired(v TypedEventStreamEnvelopeBeadWorktreeSalvageRequired) error {
+	v.Type = "bead.worktree.salvage_required"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedEventStreamEnvelopeBeadsBlockedRecomputed returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeBeadsBlockedRecomputed
 func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeBeadsBlockedRecomputed() (TypedEventStreamEnvelopeBeadsBlockedRecomputed, error) {
 	var body TypedEventStreamEnvelopeBeadsBlockedRecomputed
@@ -21426,6 +21521,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeBeadWorktreeReapSkipped()
 	case "bead.worktree.reaped":
 		return t.AsTypedEventStreamEnvelopeBeadWorktreeReaped()
+	case "bead.worktree.salvage_required":
+		return t.AsTypedEventStreamEnvelopeBeadWorktreeSalvageRequired()
 	case "beads.blocked.recomputed":
 		return t.AsTypedEventStreamEnvelopeBeadsBlockedRecomputed()
 	case "beads.conditional_writes.degraded":
@@ -22057,6 +22154,34 @@ func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeBeadW
 // MergeTypedTaggedEventStreamEnvelopeBeadWorktreeReaped performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeBeadWorktreeReaped
 func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeBeadWorktreeReaped(v TypedTaggedEventStreamEnvelopeBeadWorktreeReaped) error {
 	v.Type = "bead.worktree.reaped"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired() (TypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired, error) {
+	var body TypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired(v TypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired) error {
+	v.Type = "bead.worktree.salvage_required"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired(v TypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired) error {
+	v.Type = "bead.worktree.salvage_required"
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -25415,6 +25540,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeBeadWorktreeReapSkipped()
 	case "bead.worktree.reaped":
 		return t.AsTypedTaggedEventStreamEnvelopeBeadWorktreeReaped()
+	case "bead.worktree.salvage_required":
+		return t.AsTypedTaggedEventStreamEnvelopeBeadWorktreeSalvageRequired()
 	case "beads.blocked.recomputed":
 		return t.AsTypedTaggedEventStreamEnvelopeBeadsBlockedRecomputed()
 	case "beads.conditional_writes.degraded":

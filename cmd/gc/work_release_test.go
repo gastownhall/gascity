@@ -31,7 +31,7 @@ func TestReleasePoliciesTable(t *testing.T) {
 		releaseDrainAck:       {statuses: []string{"in_progress"}, startedNamedKeeps: true, lane: laneCarried, seatRoute: true},
 		releaseCloseCascade:   {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true},
 		releaseStrandedRepair: {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true, detached: true},
-		releaseOrphan:         {statuses: []string{"open", "in_progress"}, lane: laneDirect, pool: true, detached: true},
+		releaseOrphan:         {statuses: []string{"open", "in_progress"}, lane: laneDirect, pool: true, detached: true, custody: true},
 		releaseRetired:        {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true},
 		releaseLadder:         {statuses: []string{"in_progress"}, lane: laneCarried, seatRoute: true},
 		releaseStalled:        {statuses: []string{"open", "in_progress"}, lane: laneCarried, seatRoute: true},
@@ -264,7 +264,7 @@ func TestReleasePathsKeepEveryStrand(t *testing.T) {
 		for _, sc := range strandCases {
 			assigned = append(assigned, c.claim[sc.name])
 		}
-		releaseConfirmedOrphanSessionWork(c.cfg, c.store, nil, assigned, nil, c.info())
+		releaseConfirmedOrphanSessionWork(c.cfg, "", c.store, nil, assigned, nil, c.info())
 		c.assertStrandTable(t, "open")
 	})
 	t.Run("dead assignee", func(t *testing.T) {

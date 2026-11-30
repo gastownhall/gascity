@@ -21,7 +21,8 @@ import (
 // released carries the ID and the index into assignedWorkBeads (the pre-reopen
 // snapshot) so the dead assignee and routed_to can be read off the bead as it
 // looked when it was reopened. A stale/out-of-range index is skipped rather
-// than fabricating a payload.
+// than fabricating a payload. Each at-risk work dir the release stamped for
+// salvage also gets one bead.worktree.salvage_required event.
 func emitDeadAssigneeReopenedEvents(rec events.Recorder, assignedWorkBeads []beads.Bead, released []releasedPoolAssignment, now time.Time) {
 	if rec == nil || len(released) == 0 {
 		return
@@ -42,6 +43,7 @@ func emitDeadAssigneeReopenedEvents(rec events.Recorder, assignedWorkBeads []bea
 			Message: formatDeadAssigneeReopenedMessage(r.ID, deadAssignee, routedTo),
 			Payload: api.BeadDeadAssigneeReopenedPayloadJSON(r.ID, deadAssignee, routedTo),
 		})
+		recordSalvageRequired(rec, r.ID, r.Salvage, now)
 	}
 }
 

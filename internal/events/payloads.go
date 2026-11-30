@@ -68,6 +68,20 @@ type BeadWorktreeReapSkippedPayload struct {
 // IsEventPayload marks BeadWorktreeReapSkippedPayload as an events.Payload variant.
 func (BeadWorktreeReapSkippedPayload) IsEventPayload() {}
 
+// BeadWorktreeSalvageRequiredPayload is the typed payload for
+// bead.worktree.salvage_required events. Reason is "dirty", "unpublished" or
+// "indeterminate"; Detail says why an indeterminate probe could not judge
+// the path.
+type BeadWorktreeSalvageRequiredPayload struct {
+	BeadID string `json:"bead_id"`
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// IsEventPayload marks BeadWorktreeSalvageRequiredPayload as an events.Payload variant.
+func (BeadWorktreeSalvageRequiredPayload) IsEventPayload() {}
+
 // BeadClaimRejectedPayload is the typed payload for bead.claim_rejected events
 // (ADR-0009). Emitted when AttemptedClaimant tries to claim BeadID while it is
 // already live-claimed by ExistingClaimant; the second claim is rejected as an
@@ -147,6 +161,7 @@ func (HookClaimReclaimedStalePayload) IsEventPayload() {}
 func init() {
 	RegisterPayload(BeadWorktreeReaped, BeadWorktreeReapedPayload{})
 	RegisterPayload(BeadWorktreeReapSkipped, BeadWorktreeReapSkippedPayload{})
+	RegisterPayload(BeadWorktreeSalvageRequired, BeadWorktreeSalvageRequiredPayload{})
 	RegisterPayload(BeadClaimRejected, BeadClaimRejectedPayload{})
 	RegisterPayload(BeadClaimReleased, BeadClaimReleasedPayload{})
 	RegisterPayload(BeadClaimFailed, BeadClaimFailedPayload{})
