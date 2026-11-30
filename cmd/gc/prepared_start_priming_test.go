@@ -234,4 +234,18 @@ func TestExecutePlannedStartsReprimesFreshIncarnationAfterDrain(t *testing.T) {
 	if startCfg.Env[startupPromptDeliveredEnv] != "1" {
 		t.Fatalf("Start env %s = %q, want \"1\" for a fresh delivered incarnation", startupPromptDeliveredEnv, startCfg.Env[startupPromptDeliveredEnv])
 	}
+	// The commit re-stamps the priming confirmation pair for the fresh
+	// incarnation: the stale one-hour-old primed_at is replaced by this
+	// start's commit time, and the stale prompt_hash (of an older prompt)
+	// by the hash of the currently rendered template prompt.
+	updated, err := store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("Get(session): %v", err)
+	}
+	if got, want := updated.Metadata["primed_at"], clk.Time.UTC().Format(time.RFC3339); got != want {
+		t.Errorf("stored primed_at = %q, want fresh stamp %q from this start's commit", got, want)
+	}
+	if got, want := updated.Metadata["prompt_hash"], sessionpkg.PromptHash(witnessStartupPrompt); got != want {
+		t.Errorf("stored prompt_hash = %q, want hash of the current prompt %q", got, want)
+	}
 }
