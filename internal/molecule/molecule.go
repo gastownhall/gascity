@@ -911,7 +911,7 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 			if landed, landedErr := adoptLandedGraphApplyAttempt(store, recipe, attempt, opts.instantiationID, err); landed != nil || landedErr != nil {
 				return landed, landedErr
 			}
-			result, _, retryErr := instantiateViaGraphApply(ctx, applier, recipe, opts)
+			result, retryAttempt, retryErr := instantiateViaGraphApply(ctx, applier, recipe, opts)
 			if retryErr == nil {
 				return result, nil
 			}
@@ -919,6 +919,12 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 				return nil, retryErr
 			}
 			graphApplyTracef("graph-apply transient-error fallback recipe=%s first_err=%v retry_err=%v", recipe.Name, err, retryErr)
+			if err := waitGraphApplyTransientRetryDelay(ctx); err != nil {
+				return nil, fmt.Errorf("falling back to sequential instantiation for recipe %q: %w", recipe.Name, err)
+			}
+			if landed, landedErr := adoptLandedGraphApplyAttempt(store, recipe, retryAttempt, opts.instantiationID, retryErr); landed != nil || landedErr != nil {
+				return landed, landedErr
+			}
 		} else {
 			graphApplyTracef("graph-apply unavailable recipe=%s store=%s", recipe.Name, beads.PhysicalStoreKey(store))
 		}
