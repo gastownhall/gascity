@@ -176,11 +176,14 @@ provider = "codex"
 }
 
 // resolveOnRuntimes resolves agent on sessionRuntime and on the default
-// runtime with the same workspace and providers, failing on any error.
+// runtime with the same city path, workspace and providers, failing on any
+// error.
 func resolveOnRuntimes(t *testing.T, sessionRuntime string, ws config.Workspace, providers map[string]config.ProviderSpec, agent *config.Agent) (onRuntime, onDefault TemplateParams) {
 	t.Helper()
+	cityPath := t.TempDir()
 	resolve := func(sessionRuntime string) (TemplateParams, error) {
 		p := codexTerminalBuildParams(t, sessionRuntime, providers)
+		p.cityPath = cityPath
 		p.workspace = &ws
 		return resolveTemplate(p, agent, agent.QualifiedName(), nil)
 	}
@@ -308,6 +311,31 @@ func TestResolveTemplate_CodexOnTerminalRuntimesIsNotRefused(t *testing.T) {
 			got, want := resolve(builtinProviderAliasesForTest("codex")), resolve(today)
 			if got.Command != want.Command || got.IsACP {
 				t.Fatalf("command on runtime %q = %q, want today's %q", name, got.Command, want.Command)
+			}
+		})
+	}
+}
+
+func TestResolveTemplate_NonCodexProvidersOnSubprocessAreNotRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		provider  string
+		providers map[string]config.ProviderSpec
+	}{
+		{name: "from scratch", provider: "x", providers: map[string]config.ProviderSpec{"x": {Command: "x-agent"}}},
+		{name: "builtin claude", provider: "claude", providers: builtinProviderAliasesForTest("claude")},
+		{name: "legacy claude name", provider: "claude", providers: map[string]config.ProviderSpec{"claude": {Command: "echo"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := codexTerminalAgent(tc.provider)
+			tp, onDefault := resolveOnRuntimes(t, "subprocess", config.Workspace{}, tc.providers, agent)
+			if tp.Command != onDefault.Command {
+				t.Fatalf("subprocess command = %q, want the default runtime's %q", tp.Command, onDefault.Command)
+			}
+			bp := codexTerminalBuildParams(t, "subprocess", tc.providers)
+			bp.sp = runtime.NewFake()
+			if err := validateAgentSessionTransportForBuild(bp, agent, agent.QualifiedName()); err != nil {
+				t.Fatalf("validateAgentSessionTransport = %v, want nil", err)
 			}
 		})
 	}
