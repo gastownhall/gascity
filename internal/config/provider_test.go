@@ -1072,3 +1072,73 @@ func TestLaunchNeedsTerminalError(t *testing.T) {
 		}
 	}
 }
+
+// requires_terminal is tri-state like supports_acp: nil inherits a
+// builtin's declaration through base and legacy name auto-inheritance,
+// false clears it for a headless wrapper, and an agent or workspace
+// start_command replacing the program clears it, because the flag
+// describes the provider's own program.
+func TestResolveProviderRequiresTerminal(t *testing.T) {
+	base := BasePrefixBuiltin + "codex"
+	look := func(string) (string, error) { return "/usr/bin/codex", nil }
+	cases := []struct {
+		name     string
+		provider ProviderSpec
+		agent    *Agent
+		ws       *Workspace
+		want     bool
+		wantCmd  string
+	}{
+		{
+			name:     "inherits through base",
+			provider: ProviderSpec{Base: &base},
+			want:     true,
+		},
+		{
+			name:     "legacy name auto-inheritance",
+			provider: ProviderSpec{Command: "codex"},
+			want:     true,
+		},
+		{
+			name:     "explicit false clears",
+			provider: ProviderSpec{Base: &base, RequiresTerminal: boolPtr(false)},
+			want:     false,
+		},
+		{
+			name:     "workspace start_command replaces the program",
+			provider: ProviderSpec{Base: &base},
+			ws:       &Workspace{Provider: "codex", StartCommand: "codex exec --json"},
+			want:     false,
+			wantCmd:  "codex exec --json",
+		},
+		{
+			name:     "agent start_command replaces the program",
+			provider: ProviderSpec{Base: &base},
+			agent:    &Agent{Name: "worker", Provider: "codex", StartCommand: "codex exec"},
+			want:     false,
+			wantCmd:  "codex exec",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := tc.agent
+			if agent == nil {
+				agent = &Agent{Name: "worker", Provider: "codex"}
+			}
+			ws := tc.ws
+			if ws == nil {
+				ws = &Workspace{Provider: "codex"}
+			}
+			rp, err := ResolveProvider(agent, ws, map[string]ProviderSpec{"codex": tc.provider}, look)
+			if err != nil {
+				t.Fatalf("ResolveProvider: %v", err)
+			}
+			if rp.RequiresTerminal != tc.want {
+				t.Errorf("RequiresTerminal = %v, want %v", rp.RequiresTerminal, tc.want)
+			}
+			if tc.wantCmd != "" && rp.Command != tc.wantCmd {
+				t.Errorf("Command = %q, want %q", rp.Command, tc.wantCmd)
+			}
+		})
+	}
+}

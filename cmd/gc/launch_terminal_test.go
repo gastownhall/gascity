@@ -189,3 +189,47 @@ func TestResolveTemplate_ACPSessionOnSubprocessRuntimeUnchanged(t *testing.T) {
 		t.Fatalf("subprocess city session provider %q != tmux city %q", subprocess.EffectiveSessionProvider, tmux.EffectiveSessionProvider)
 	}
 }
+
+// A codex wrapper that clears requires_terminal (a headless launch form)
+// resolves on the subprocess runtime with no refusal and the same command
+// a tmux-runtime city resolves for it.
+func TestResolveTemplate_CodexHeadlessOverrideOnSubprocessUnchanged(t *testing.T) {
+	base := config.BasePrefixBuiltin + "codex"
+	headless := false
+	headlessProviders := map[string]config.ProviderSpec{
+		"codex": {Base: &base, RequiresTerminal: &headless},
+	}
+	resolve := func(providers map[string]config.ProviderSpec, sessionProvider string) TemplateParams {
+		t.Helper()
+		params := &agentBuildParams{
+			cityName:        "codex-city",
+			cityPath:        t.TempDir(),
+			workspace:       &config.Workspace{Provider: "codex"},
+			providers:       providers,
+			sessionProvider: sessionProvider,
+			lookPath:        launchTerminalTestLookPath,
+			fs:              fsys.OSFS{},
+			beaconTime:      time.Unix(0, 0),
+			beadNames:       make(map[string]string),
+			stderr:          io.Discard,
+		}
+		agentCfg := &config.Agent{
+			Name:     "worker",
+			Provider: "codex",
+			WorkDir:  filepath.Join(".gc", "agents", "codex-headless"),
+		}
+		tp, err := resolveTemplate(params, agentCfg, agentCfg.QualifiedName(), nil)
+		if err != nil {
+			t.Fatalf("resolveTemplate(codex headless on %q): %v", sessionProvider, err)
+		}
+		return tp
+	}
+	subprocess := resolve(headlessProviders, "subprocess")
+	tmux := resolve(headlessProviders, "")
+	if subprocess.Command != tmux.Command {
+		t.Fatalf("subprocess city command %q != tmux city command %q", subprocess.Command, tmux.Command)
+	}
+	if !strings.Contains(subprocess.Command, "codex") {
+		t.Fatalf("command %q lost the codex program", subprocess.Command)
+	}
+}
