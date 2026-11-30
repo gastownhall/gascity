@@ -2841,7 +2841,7 @@ func nextPasteBufferName() string {
 
 // sendLiteralText delivers text to target's pane: typed (send-keys -l) when
 // it is one line within the send-keys length limit, and as one bracketed
-// paste (pasteLiteralText: load-buffer + paste-buffer -p -d) when it is
+// paste (pasteLiteralText: load-buffer + paste-buffer -p -d -r) when it is
 // longer than that limit or contains a line break, because a typed line
 // break is a keypress a provider TUI may read as submit.
 func (t *Tmux) sendLiteralText(ctx context.Context, target, text string) error {
