@@ -2464,7 +2464,7 @@ tagged = true
 [[count]]
 path = "internal/productmetrics/control_unix_test.go"
 resource = "fixed_sleep"
-calls = 1
+calls = 2
 
 [[count]]
 path = "internal/productmetrics/marker_protocol_unix_test.go"
