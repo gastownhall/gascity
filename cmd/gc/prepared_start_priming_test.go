@@ -1,13 +1,115 @@
 package main
 
 import (
+	"context"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/gastownhall/gascity/internal/agent"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/session/sessiontest"
 )
+
+// witnessStartupPrompt and witnessHintNudge are the codex-shaped witness
+// fixture's rendered prompt and hint nudge for the #5238 regression pins.
+const (
+	witnessStartupPrompt = "You are the witness. Patrol the city and burn your hook."
+	witnessHintNudge     = "Check your mail and hook status, then act accordingly."
+)
+
+// witnessTemplateParams is the codex-shaped launch template the #5238
+// incident ran: argv prompt mode, subcommand-style resume, no session-id flag
+// (so a fresh activation cannot mint a session key and must start a fresh
+// provider conversation).
+func witnessTemplateParams(sessionKeyWorkDir string) TemplateParams {
+	return TemplateParams{
+		Command:      "codex",
+		SessionName:  "witness",
+		TemplateName: "witness",
+		Prompt:       witnessStartupPrompt,
+		Hints:        agent.StartupHints{Nudge: witnessHintNudge},
+		WorkDir:      sessionKeyWorkDir,
+		ResolvedProvider: &config.ResolvedProvider{
+			Name:        "codex",
+			Command:     "codex",
+			PromptMode:  "arg",
+			ResumeFlag:  "resume",
+			ResumeStyle: "subcommand",
+		},
+	}
+}
+
+// drainedWitnessMetadata is the post-drain bead shape from the #5238
+// incident: a named one-shot observer that completed a turn, acknowledged
+// drain, and still carries its previous incarnation's start hash and priming
+// confirmation pair.
+func drainedWitnessMetadata(clk *clock.Fake, sessionKey string) map[string]string {
+	meta := map[string]string{
+		"session_name":        "witness",
+		"template":            "witness",
+		"state":               "asleep",
+		"sleep_reason":        "drained",
+		"started_config_hash": "previous-start",
+		"primed_at":           clk.Time.Add(-time.Hour).UTC().Format(time.RFC3339),
+		"prompt_hash":         sessionpkg.PromptHash("an older prompt"),
+		"generation":          "1",
+		"instance_token":      "test-token",
+	}
+	if sessionKey != "" {
+		meta["session_key"] = sessionKey
+	}
+	return meta
+}
+
+// runWitnessPlannedStart drives one planned start of the seeded witness bead
+// through the real start-and-commit path with immediate stability and
+// stale-key waiters, and returns the single recorded Start config.
+func runWitnessPlannedStart(t *testing.T, store beads.Store, tp TemplateParams, session beads.Bead, clk *clock.Fake) (*runtime.Config, int, int) {
+	t.Helper()
+	sp := runtime.NewFake()
+	woken := executePlannedStartsTraced(
+		context.Background(),
+		[]startCandidate{{info: sessiontest.SeedBead(t, session), tp: tp, order: 0}},
+		&config.City{Agents: []config.Agent{{Name: "witness"}}},
+		map[string]TemplateParams{"witness": tp},
+		sp,
+		store,
+		"",
+		t.TempDir(),
+		clk,
+		events.Discard,
+		5*time.Second,
+		ioDiscard{},
+		ioDiscard{},
+		nil,
+		withStartStabilityWaiter(immediateStartStabilityWaiter),
+		withSessionStaleKeyDetectionWaiter(immediateSessionStaleKeyDetectionWaiter),
+	)
+	starts := 0
+	var startCfg *runtime.Config
+	for _, call := range sp.Calls {
+		if call.Method == "Start" && call.Name == "witness" {
+			starts++
+			cfgCopy := call.Config
+			startCfg = &cfgCopy
+		}
+	}
+	return startCfg, woken, starts
+}
+
+// witnessPromptOccurrences counts how many times the rendered startup prompt
+// text appears across the three argv/nudge carriers of a Start config.
+func witnessPromptOccurrences(startCfg *runtime.Config) int {
+	return strings.Count(startCfg.PromptSuffix, witnessStartupPrompt) +
+		strings.Count(startCfg.PromptFlag, witnessStartupPrompt) +
+		strings.Count(startCfg.Nudge, witnessStartupPrompt)
+}
 
 // TestPreparedStartPromptDelivered pins the S19 B0 trap: prepared.promptDelivered
 // is the pure delivery decision AND-ed with the fresh-launch condition, so a
@@ -85,5 +187,51 @@ func TestPreparedStartPromptDelivered(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestExecutePlannedStartsReprimesFreshIncarnationAfterDrain pins the #5238
+// fresh-incarnation acceptance scenario through the real start-and-commit
+// path: a drained session bead still carries its previous incarnation's
+// priming confirmation pair (started_config_hash, primed_at, prompt_hash),
+// then demand wakes it with no session_key, so the launch path starts a
+// fresh provider conversation. The priming markers are write-only
+// confirmation, never a delivery gate (S19 Stage 2), so the fresh
+// incarnation must receive the startup prompt exactly once, on the argv
+// suffix, with the delivered env marker set.
+func TestExecutePlannedStartsReprimesFreshIncarnationAfterDrain(t *testing.T) {
+	store := beads.NewMemStore()
+	clk := &clock.Fake{Time: time.Date(2026, 4, 7, 12, 0, 0, 0, time.UTC)}
+	session, err := store.Create(beads.Bead{
+		Title:    "witness",
+		Type:     sessionBeadType,
+		Labels:   []string{sessionBeadLabel},
+		Metadata: drainedWitnessMetadata(clk, ""),
+	})
+	if err != nil {
+		t.Fatalf("Create(session): %v", err)
+	}
+
+	startCfg, woken, starts := runWitnessPlannedStart(t, store, witnessTemplateParams(t.TempDir()), session, clk)
+	if woken != 1 {
+		t.Fatalf("woken = %d, want 1", woken)
+	}
+	if starts != 1 || startCfg == nil {
+		t.Fatalf("Start calls for witness = %d, want exactly 1 (cfg=%v)", starts, startCfg)
+	}
+	if startCfg.Command != "codex" {
+		t.Fatalf("Start command = %q, want plain %q with no resume subcommand", startCfg.Command, "codex")
+	}
+	if strings.Contains(startCfg.Command, "resume") {
+		t.Fatalf("Start command = %q, must not resume for a fresh incarnation", startCfg.Command)
+	}
+	if got := witnessPromptOccurrences(startCfg); got != 1 {
+		t.Fatalf("startup prompt occurrences across PromptSuffix/PromptFlag/Nudge = %d, want exactly 1", got)
+	}
+	if !strings.Contains(startCfg.PromptSuffix, witnessStartupPrompt) {
+		t.Fatalf("prompt must ride the argv suffix, PromptSuffix = %q", startCfg.PromptSuffix)
+	}
+	if startCfg.Env[startupPromptDeliveredEnv] != "1" {
+		t.Fatalf("Start env %s = %q, want \"1\" for a fresh delivered incarnation", startupPromptDeliveredEnv, startCfg.Env[startupPromptDeliveredEnv])
 	}
 }
