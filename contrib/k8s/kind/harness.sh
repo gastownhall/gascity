@@ -260,7 +260,7 @@ need_tool() { # name url sha256
   if [ -x "$BIN/$name" ] && echo "$sum  $BIN/$name" | sha256sum -c --status; then return; fi
   command -v curl >/dev/null || die "missing curl (needed to install $name)"
   log "installing $name from $url"
-  curl -fsSL --retry 3 --connect-timeout 20 --max-time 180 -o "$BIN/$name.tmp" "$url" || die "downloading $name failed"
+  bounded "$T_INSTALL" curl -fsSL --retry 3 --connect-timeout 20 --max-time 180 -o "$BIN/$name.tmp" "$url" || die "downloading $name failed"
   echo "$sum  $BIN/$name.tmp" | sha256sum -c --status || die "$name sha256 mismatch"
   chmod 0755 "$BIN/$name.tmp"; mv -f "$BIN/$name.tmp" "$BIN/$name"
 }

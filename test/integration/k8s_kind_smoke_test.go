@@ -455,6 +455,9 @@ func TestKindHarnessBoundsItsDownloads(t *testing.T) {
 		if !strings.Contains(trimmed, "--max-time") {
 			t.Errorf("harness.sh:%d runs curl without --max-time, so a stalled download outlives the step: %s", number+1, trimmed)
 		}
+		if bounded := strings.Index(trimmed, "bounded "); bounded < 0 || bounded > strings.Index(trimmed, "curl -") {
+			t.Errorf("harness.sh:%d runs curl outside bounded, so retries can outlive the run window: %s", number+1, trimmed)
+		}
 	}
 }
 

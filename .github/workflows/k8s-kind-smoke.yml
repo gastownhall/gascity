@@ -197,3 +197,11 @@ jobs:
             fail "smoke job passed but the report outcome is ${outcome:-missing}"
           fi
           echo "kind smoke: pass"
+      - name: Upload the summary's report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kind-smoke-summary-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.HARNESS_REPORT_DIR }}/report.json
+          retention-days: '14'
+          if-no-files-found: ignore

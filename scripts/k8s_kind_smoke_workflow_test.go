@@ -385,8 +385,9 @@ func TestKindSmokeBoundsConcurrencyAndArtifactRetention(t *testing.T) {
 	if interpolateGHTyped(t, wf.Concurrency["group"], dispatchContext) == firstDispatchGroup {
 		t.Error("targeted dispatch replays on different refs share a group")
 	}
+	wantArtifact := map[string]string{"smoke": "kind-smoke-report-41-2", "summary": "kind-smoke-summary-report-41-2"}
 	var uploads int
-	for _, job := range wf.Jobs {
+	for jobID, job := range wf.Jobs {
 		for _, step := range job.Steps {
 			if !strings.HasPrefix(step.Uses, "actions/upload-artifact@") {
 				continue
@@ -396,8 +397,8 @@ func TestKindSmokeBoundsConcurrencyAndArtifactRetention(t *testing.T) {
 				t.Error("diagnostic/report artifacts must be attempted after failure/cancellation and retained for 14 days")
 			}
 			name := interpolateGHTyped(t, step.With["name"], kindSmokeContext("pull_request"))
-			if name != "kind-smoke-report-41-2" {
-				t.Errorf("artifact identity = %q, want per-run/attempt kind-smoke-report-41-2", name)
+			if want, ok := wantArtifact[jobID]; !ok || name != want {
+				t.Errorf("%s artifact identity = %q, want per-run/attempt %q", jobID, name, want)
 			}
 			for _, forbidden := range []string{"~", "$HOME", "kubeconfig", ".credentials"} {
 				if strings.Contains(step.With["path"], forbidden) {
