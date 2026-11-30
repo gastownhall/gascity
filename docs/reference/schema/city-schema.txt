@@ -2784,6 +2784,10 @@
           "type": "boolean",
           "description": "SupportsACP indicates the binary speaks the Agent Client Protocol\n(JSON-RPC 2.0 over stdio). When an agent sets session = \"acp\",\nits resolved provider must have SupportsACP = true."
         },
+        "requires_terminal": {
+          "type": "boolean",
+          "description": "RequiresTerminal indicates the provider's default command-line\nlaunch (not its ACP form) is an interactive terminal UI. Launch\nvalidation refuses such a provider on a session runtime that starts\nsessions with no terminal and no input channel (subprocess). A\nworkspace or agent start_command replacing the program clears the\ninherited flag, because it describes the provider's own program."
+        },
         "supports_hooks": {
           "type": "boolean",
           "description": "SupportsHooks indicates the provider has an executable hook mechanism\n(settings.json, plugins, etc.) for lifecycle events."

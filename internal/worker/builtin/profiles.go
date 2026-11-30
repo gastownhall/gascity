@@ -52,12 +52,20 @@ type BuiltinProviderSpec struct {
 	Env                    map[string]string
 	PathCheck              string
 	SupportsACP            bool
-	SupportsHooks          bool
-	InstructionsFile       string
-	ResumeFlag             string
-	ResumeStyle            string
-	ResumeCommand          string
-	SessionIDFlag          string
+	// RequiresTerminal is true when the provider's default command-line
+	// launch (not its ACP form) is an interactive terminal UI, which can
+	// never make progress on a session runtime that starts sessions with
+	// no terminal and no input channel (subprocess); resolution refuses
+	// that pairing before any process exists. A workspace or agent
+	// start_command replacing the program clears the inherited flag at
+	// resolution, because it describes the provider's own program.
+	RequiresTerminal bool
+	SupportsHooks    bool
+	InstructionsFile string
+	ResumeFlag       string
+	ResumeStyle      string
+	ResumeCommand    string
+	SessionIDFlag    string
 	// ForkFlag is the CLI flag that forks a resumed conversation into a new
 	// branch. Combined with ResumeFlag + SessionIDFlag it yields the fork-launch
 	// form (resume a parent brain, fork off it, bind gc's own session id). Empty
@@ -375,6 +383,12 @@ var builtinProviderSpecs = map[string]BuiltinProviderSpec{
 		ProgramStatusApp:           "codex",
 		ProgramStatusHoldMidTurn:   true,
 		ProgramStatusDecideStartup: true,
+		// The bare `codex` launch is the interactive TUI, presupposing a
+		// terminal (it can never start a rollout headless; the process sits
+		// idle at 0% CPU, gastownhall/gascity#6073). The ACP form and the
+		// `exec` print mode do not, but they are separate launches: this
+		// flag describes the default command-line launch alone.
+		RequiresTerminal: true,
 		PermissionModes: map[string]string{
 			"suggest":      "--ask-for-approval on-request --sandbox read-only",
 			"auto-edit":    "--sandbox workspace-write --ask-for-approval never",

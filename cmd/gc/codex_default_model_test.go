@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"path/filepath"
 	"strings"
@@ -114,5 +115,49 @@ func TestBuildPreparedStart_CodexDispatchModelOptionPresent(t *testing.T) {
 	}
 	if !strings.Contains(prepared.cfg.Command, "--model gpt-6.1-sol") {
 		t.Fatalf("command %q should carry the dispatched --model gpt-6.1-sol", prepared.cfg.Command)
+	}
+}
+
+// A builtin:codex agent on the subprocess runtime must be refused at
+// resolution, before any session bead or process exists. The subprocess
+// runtime starts children with no terminal attached (stdin /dev/null, no
+// pty) and no argv prompt, so the interactive Codex TUI launch sits idle
+// at 0% CPU forever with no error (gastownhall/gascity#6073).
+func TestResolveTemplate_CodexBuiltinOnSubprocessRuntimeIsNotInteractiveTUI(t *testing.T) {
+	params := &agentBuildParams{
+		cityName:        "codex-city",
+		cityPath:        t.TempDir(),
+		workspace:       &config.Workspace{Provider: "codex"},
+		providers:       builtinProviderAliasesForTest("codex"),
+		sessionProvider: "subprocess",
+		lookPath:        func(name string) (string, error) { return filepath.Join("/usr/bin", name), nil },
+		fs:              fsys.OSFS{},
+		beaconTime:      time.Unix(0, 0),
+		beadNames:       make(map[string]string),
+		stderr:          io.Discard,
+	}
+	agentCfg := &config.Agent{
+		Name:     "worker",
+		Provider: "codex",
+		WorkDir:  filepath.Join(".gc", "agents", "codex-subprocess"),
+	}
+	tp, err := resolveTemplate(params, agentCfg, agentCfg.QualifiedName(), nil)
+	if !errors.Is(err, config.ErrLaunchNeedsTerminal) {
+		t.Fatalf("resolveTemplate(codex on subprocess) error = %v, want ErrLaunchNeedsTerminal", err)
+	}
+	if tp.Command != "" || tp.EffectiveSessionProvider != "" {
+		t.Fatalf("refused resolution produced template params: command %q, session provider %q", tp.Command, tp.EffectiveSessionProvider)
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		`agent "worker"`,
+		`provider "codex"`,
+		`session runtime "subprocess"`,
+		"tmux",
+		`session = "acp"`,
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("refusal %q does not mention %q", msg, want)
+		}
 	}
 }

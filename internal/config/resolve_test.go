@@ -2436,6 +2436,7 @@ func TestMergeProviderOverBuiltinFieldSync(t *testing.T) {
 		Env:                    map[string]string{"K": "V"},
 		PathCheck:              "custom-bin",
 		SupportsACP:            boolPtr(true),
+		RequiresTerminal:       boolPtr(true),
 		SupportsHooks:          boolPtr(true),
 		InstructionsFile:       "CUSTOM.md",
 		ResumeFlag:             "--resume",

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/shellquote"
@@ -121,6 +123,13 @@ type ProviderSpec struct {
 	// (JSON-RPC 2.0 over stdio). When an agent sets session = "acp",
 	// its resolved provider must have SupportsACP = true.
 	SupportsACP *bool `toml:"supports_acp,omitempty"`
+	// RequiresTerminal indicates the provider's default command-line
+	// launch (not its ACP form) is an interactive terminal UI. Launch
+	// validation refuses such a provider on a session runtime that starts
+	// sessions with no terminal and no input channel (subprocess). A
+	// workspace or agent start_command replacing the program clears the
+	// inherited flag, because it describes the provider's own program.
+	RequiresTerminal *bool `toml:"requires_terminal,omitempty"`
 	// SupportsHooks indicates the provider has an executable hook mechanism
 	// (settings.json, plugins, etc.) for lifecycle events.
 	SupportsHooks *bool `toml:"supports_hooks,omitempty"`
@@ -258,21 +267,27 @@ type ResolvedProvider struct {
 	AcceptStartupDialogs   *bool
 	Env                    map[string]string
 	SupportsACP            bool
-	SupportsHooks          bool
-	InstructionsFile       string
-	ResumeFlag             string
-	ResumeStyle            string
-	ResumeCommand          string
-	SessionIDFlag          string
-	ForkFlag               string
-	PermissionModes        map[string]string
-	OptionsSchema          []ProviderOption
-	UpstreamEnv            UpstreamEnvBinding
-	ProgramStatus          ProgramStatusBinding
-	PrintArgs              []string
-	TitleModel             string
-	ACPCommand             string
-	ACPArgs                []string
+	// RequiresTerminal reports that the provider's default command-line
+	// launch is an interactive terminal UI; see ProviderSpec's field of
+	// the same name. Step 1 and Step 4b of ResolveProvider (agent and
+	// workspace start_command) leave it false, because a replacement
+	// command line is not the provider's own program.
+	RequiresTerminal bool
+	SupportsHooks    bool
+	InstructionsFile string
+	ResumeFlag       string
+	ResumeStyle      string
+	ResumeCommand    string
+	SessionIDFlag    string
+	ForkFlag         string
+	PermissionModes  map[string]string
+	OptionsSchema    []ProviderOption
+	UpstreamEnv      UpstreamEnvBinding
+	ProgramStatus    ProgramStatusBinding
+	PrintArgs        []string
+	TitleModel       string
+	ACPCommand       string
+	ACPArgs          []string
 	// ACPOmittedArgs holds the args that provider layers more specific than
 	// the most specific layer that sets acp_args contribute to Args, as the
 	// merge applies them: args replaces, args_append extends. The ACP launch
@@ -391,6 +406,38 @@ func (rp *ResolvedProvider) ProviderSessionCreateTransport() string {
 		return SessionTransportACP
 	}
 	return ""
+}
+
+// ErrLaunchNeedsTerminal reports a refused launch: the provider's default
+// command-line launch is an interactive terminal UI, but the selected
+// session runtime starts sessions with no terminal and no input channel,
+// so the launch could never make progress. Resolution surfaces it before
+// any session bead or process exists.
+var ErrLaunchNeedsTerminal = errors.New("provider launch requires a terminal")
+
+// LaunchNeedsTerminal reports whether creating a session of the given
+// transport on this provider runs a launch that needs an interactive
+// terminal: the provider's default command-line launch is a terminal UI.
+// ACP sessions never do — they do not run the CLI launch at all.
+func (rp *ResolvedProvider) LaunchNeedsTerminal(transport string) bool {
+	return rp != nil && rp.RequiresTerminal && transport != SessionTransportACP
+}
+
+// LaunchNeedsTerminalError builds the refusal error for a launch whose
+// provider needs a terminal on the runtime named runtimeName, which starts
+// sessions with no terminal and no input. Callers prefix it with the
+// agent's identity.
+func LaunchNeedsTerminalError(rp *ResolvedProvider, runtimeName string) error {
+	provider := "<unset>"
+	if rp != nil && rp.Name != "" {
+		provider = rp.Name
+	}
+	runtime := runtimeName
+	if runtime == "" {
+		runtime = "<unset>"
+	}
+	return fmt.Errorf("%w: provider %q launches an interactive terminal UI, but session runtime %q starts sessions with no terminal or input; run this agent on a runtime with terminals (for the default tmux runtime, remove [session] provider = \"subprocess\") or use a provider that supports ACP with session = \"acp\"",
+		ErrLaunchNeedsTerminal, provider, runtime)
 }
 
 // ResolveSessionCreateTransport returns the transport to use when creating a
@@ -526,6 +573,7 @@ func providerSpecFromWorker(spec workerbuiltin.BuiltinProviderSpec) ProviderSpec
 		Env:                    cloneStringMap(spec.Env),
 		PathCheck:              spec.PathCheck,
 		SupportsACP:            boolPtr(spec.SupportsACP),
+		RequiresTerminal:       boolPtr(spec.RequiresTerminal),
 		SupportsHooks:          boolPtr(spec.SupportsHooks),
 		InstructionsFile:       spec.InstructionsFile,
 		ResumeFlag:             spec.ResumeFlag,

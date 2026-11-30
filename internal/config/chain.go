@@ -397,6 +397,7 @@ func recordScalarProvenance(spec ProviderSpec, layer string, into map[string]str
 	setSlice("process_names", spec.ProcessNames)
 	set("path_check", spec.PathCheck)
 	setBool("supports_acp", spec.SupportsACP)
+	setBool("requires_terminal", spec.RequiresTerminal)
 	setBool("supports_hooks", spec.SupportsHooks)
 	setBool("emits_permission_warning", spec.EmitsPermissionWarning)
 	setBool("accept_startup_dialogs", spec.AcceptStartupDialogs)

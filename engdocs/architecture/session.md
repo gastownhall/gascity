@@ -194,7 +194,10 @@ parked state to store or clear.
 - **tmux**: Primary interactive runtime in
   [`internal/runtime/tmux/`](https://github.com/gastownhall/gascity/tree/main/internal/runtime/tmux/)
 - **subprocess**: Local non-interactive runtime in
-  [`internal/runtime/subprocess/`](https://github.com/gastownhall/gascity/tree/main/internal/runtime/subprocess/)
+  [`internal/runtime/subprocess/`](https://github.com/gastownhall/gascity/tree/main/internal/runtime/subprocess/) —
+  headless commands only; it starts sessions with no terminal and no input
+  channel, so a provider whose launch is an interactive terminal UI is refused
+  at resolution (use tmux, or an ACP provider with `session = "acp"`)
 - **exec**: Script-backed runtime in
   [`internal/runtime/exec/`](https://github.com/gastownhall/gascity/tree/main/internal/runtime/exec/)
 - **k8s**: Kubernetes runtime in

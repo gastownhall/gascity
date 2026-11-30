@@ -1812,6 +1812,7 @@ func deepCopyProviderSpec(in ProviderSpec) ProviderSpec {
 	out.Base = copyStringPtr(in.Base)
 	out.EmitsPermissionWarning = copyBoolPtr(in.EmitsPermissionWarning)
 	out.SupportsACP = copyBoolPtr(in.SupportsACP)
+	out.RequiresTerminal = copyBoolPtr(in.RequiresTerminal)
 	out.SupportsHooks = copyBoolPtr(in.SupportsHooks)
 	out.ProgramStatus = in.ProgramStatus.clone()
 	return out

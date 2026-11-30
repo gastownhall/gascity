@@ -114,9 +114,10 @@ func ResolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]Provi
 		resolved.ACPOmittedArgs = nil
 		resolved.OptionsSchema = nil
 		resolved.EffectiveDefaults = nil
-		// The provider's program-status declaration describes the provider's
-		// program, not the operator's replacement command line.
+		// The provider's program-status and terminal declarations describe
+		// the provider's program, not the operator's replacement command line.
 		resolved.ProgramStatus = ProgramStatusBinding{}
+		resolved.RequiresTerminal = false
 	}
 
 	// Step 5: default prompt_mode.
@@ -244,9 +245,9 @@ func lookupProviderLayers(name string, cityProviders map[string]ProviderSpec, lo
 // when non-nil. Map fields (Env, PermissionModes) merge additively (city keys
 // override base keys).
 //
-// Capability bools (EmitsPermissionWarning, SupportsACP, SupportsHooks)
-// are tri-state *bool: nil = inherit base, &true = enable, &false =
-// explicit disable. A child that sets `supports_hooks = false` now
+// Capability bools (EmitsPermissionWarning, SupportsACP, SupportsHooks,
+// RequiresTerminal) are tri-state *bool: nil = inherit base, &true = enable,
+// &false = explicit disable. A child that sets `supports_hooks = false` now
 // suppresses the feature even when inherited from a built-in with &true.
 func MergeProviderOverBuiltin(base, city ProviderSpec) ProviderSpec {
 	result := base
@@ -295,6 +296,9 @@ func MergeProviderOverBuiltin(base, city ProviderSpec) ProviderSpec {
 	}
 	if city.SupportsACP != nil {
 		result.SupportsACP = city.SupportsACP
+	}
+	if city.RequiresTerminal != nil {
+		result.RequiresTerminal = city.RequiresTerminal
 	}
 	if city.SupportsHooks != nil {
 		result.SupportsHooks = city.SupportsHooks
@@ -645,6 +649,7 @@ func specToResolved(name string, spec *ProviderSpec) *ResolvedProvider {
 		EmitsPermissionWarning: derefBool(spec.EmitsPermissionWarning),
 		AcceptStartupDialogs:   cloneBoolPtr(spec.AcceptStartupDialogs),
 		SupportsACP:            derefBool(spec.SupportsACP),
+		RequiresTerminal:       derefBool(spec.RequiresTerminal),
 		SupportsHooks:          derefBool(spec.SupportsHooks),
 		InstructionsFile:       spec.InstructionsFile,
 		ResumeFlag:             spec.ResumeFlag,
@@ -918,6 +923,10 @@ func resolvedChainToSpec(r ResolvedProvider, leaf ProviderSpec) ProviderSpec {
 	if leaf.SupportsACP == nil && providerBoolFieldSet(r, "supports_acp") {
 		v := r.SupportsACP
 		out.SupportsACP = &v
+	}
+	if leaf.RequiresTerminal == nil && providerBoolFieldSet(r, "requires_terminal") {
+		v := r.RequiresTerminal
+		out.RequiresTerminal = &v
 	}
 	if leaf.SupportsHooks == nil && providerBoolFieldSet(r, "supports_hooks") {
 		v := r.SupportsHooks

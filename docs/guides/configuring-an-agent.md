@@ -302,6 +302,12 @@ or `GC_SESSION=exec:<runtime-pack>` selects one without editing `city.toml`.
 > An agent that never needs interactive attach can set `attach = false` to let gc
 > pick a lighter runtime (subprocess) where the city allows it.
 
+> `subprocess` is headless: it starts sessions with no terminal and no input
+> channel, so a provider whose launch is an interactive terminal UI (codex) is
+> refused there — run it on a runtime with terminals (for the default tmux
+> runtime, remove `[session] provider = "subprocess"`), or use a provider that
+> supports ACP with `session = "acp"`.
+
 ## Putting it together
 
 A fully-specified agent that runs Claude on Bedrock, in a Kubernetes pod, driven
