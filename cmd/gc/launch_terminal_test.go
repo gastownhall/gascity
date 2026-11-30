@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -141,5 +144,48 @@ func TestCmdSessionNew_CodexOnSubprocessRefusedNoBead(t *testing.T) {
 	}
 	if n := len(sessionBeads(t, cityDir)); n != 0 {
 		t.Fatalf("session beads = %d, want none created", n)
+	}
+}
+
+// An ACP-capable provider with session = "acp" is never refused on a
+// subprocess-runtime city: the ACP session does not run the CLI launch, so
+// the terminal refusal cannot apply, and its command and transport are
+// what they are on a tmux-runtime city.
+func TestResolveTemplate_ACPSessionOnSubprocessRuntimeUnchanged(t *testing.T) {
+	resolve := func(sessionProvider string) TemplateParams {
+		t.Helper()
+		params := &agentBuildParams{
+			cityName:        "acp-city",
+			cityPath:        t.TempDir(),
+			workspace:       &config.Workspace{Provider: "opencode"},
+			providers:       builtinProviderAliasesForTest("opencode"),
+			sessionProvider: sessionProvider,
+			lookPath:        launchTerminalTestLookPath,
+			fs:              fsys.OSFS{},
+			beaconTime:      time.Unix(0, 0),
+			beadNames:       make(map[string]string),
+			stderr:          io.Discard,
+		}
+		agentCfg := &config.Agent{
+			Name:     "worker",
+			Provider: "opencode",
+			Session:  "acp",
+			WorkDir:  filepath.Join(".gc", "agents", "acp-subprocess"),
+		}
+		tp, err := resolveTemplate(params, agentCfg, agentCfg.QualifiedName(), nil)
+		if err != nil {
+			t.Fatalf("resolveTemplate(opencode acp on %q): %v", sessionProvider, err)
+		}
+		if !tp.IsACP {
+			t.Fatalf("opencode session = \"acp\" resolved non-ACP transport (command %q)", tp.Command)
+		}
+		return tp
+	}
+	subprocess, tmux := resolve("subprocess"), resolve("")
+	if subprocess.Command != tmux.Command {
+		t.Fatalf("subprocess city command %q != tmux city command %q", subprocess.Command, tmux.Command)
+	}
+	if subprocess.EffectiveSessionProvider != tmux.EffectiveSessionProvider {
+		t.Fatalf("subprocess city session provider %q != tmux city %q", subprocess.EffectiveSessionProvider, tmux.EffectiveSessionProvider)
 	}
 }

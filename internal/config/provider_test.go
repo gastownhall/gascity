@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -1022,6 +1024,51 @@ func TestProviderSessionCreateTransportBuiltinGolden(t *testing.T) {
 		}
 		if launch != want.launch {
 			t.Errorf("%q: template launch = %q, want %q", name, launch, want.launch)
+		}
+	}
+}
+
+// LaunchNeedsTerminal is true only for a provider whose resolved default
+// launch is an interactive terminal UI, and never for an ACP session: an
+// ACP session does not run the CLI launch at all.
+func TestLaunchNeedsTerminal(t *testing.T) {
+	terminal := &ResolvedProvider{Name: "codex", RequiresTerminal: true}
+	headless := &ResolvedProvider{Name: "codex"}
+	cases := []struct {
+		name      string
+		rp        *ResolvedProvider
+		transport string
+		want      bool
+	}{
+		{name: "nil provider", rp: nil, transport: "", want: false},
+		{name: "nil provider acp", rp: nil, transport: SessionTransportACP, want: false},
+		{name: "headless default transport", rp: headless, transport: "", want: false},
+		{name: "headless tmux transport", rp: headless, transport: SessionTransportTmux, want: false},
+		{name: "terminal default transport", rp: terminal, transport: "", want: true},
+		{name: "terminal tmux transport", rp: terminal, transport: SessionTransportTmux, want: true},
+		{name: "terminal custom transport", rp: terminal, transport: "carrier-pigeon", want: true},
+		{name: "terminal acp transport", rp: terminal, transport: SessionTransportACP, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.rp.LaunchNeedsTerminal(tc.transport); got != tc.want {
+				t.Errorf("LaunchNeedsTerminal(%q) = %v, want %v", tc.transport, got, tc.want)
+			}
+		})
+	}
+}
+
+// The refusal error matches ErrLaunchNeedsTerminal and names the provider,
+// the runtime, and both remedies.
+func TestLaunchNeedsTerminalError(t *testing.T) {
+	err := LaunchNeedsTerminalError(&ResolvedProvider{Name: "codex"}, "subprocess")
+	if !errors.Is(err, ErrLaunchNeedsTerminal) {
+		t.Fatalf("LaunchNeedsTerminalError = %v, want ErrLaunchNeedsTerminal", err)
+	}
+	msg := err.Error()
+	for _, want := range []string{`provider "codex"`, `session runtime "subprocess"`, "tmux", `session = "acp"`} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("refusal %q does not mention %q", msg, want)
 		}
 	}
 }
