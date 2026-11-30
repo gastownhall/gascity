@@ -168,6 +168,7 @@ func reapClosedBeadWorktrees(
 			fmt.Fprintf(stderr, "reapClosedBeadWorktrees: listing worktrees for rig %s (%s): %v\n", rigName, rigRoot, err) //nolint:errcheck
 			continue
 		}
+		outOfRoot := outOfRootWorktrees{cfg: cfg, cityPath: cityPath}
 		livenessByPath := make(map[string]worktreeLiveness, len(worktreeLivenessResults))
 		for _, wl := range worktreeLivenessResults {
 			livenessByPath[wl.Path] = wl
@@ -181,37 +182,39 @@ func reapClosedBeadWorktrees(
 		var candidates []reapCandidate
 		for _, wt := range worktreeLivenessResults {
 			worktreePath := wt.Path
-
-			// Only per-bead worktrees under this rig's .gc/worktrees/<rig>/
-			// subtree are in scope. This excludes the rig's main working tree
-			// and any worktree checked out elsewhere.
-			if !pathutil.PathWithin(rigWorktreeDir, worktreePath) || pathutil.SamePath(rigWorktreeDir, worktreePath) {
+			if pathutil.SamePath(rigWorktreeDir, worktreePath) {
 				continue
 			}
-			// Defense in depth: never act on a path that is not strictly under
-			// the city worktree root.
-			if !isStrictlyUnderDir(wtRoot, worktreePath) {
-				continue
-			}
-
-			base := filepath.Base(worktreePath)
 
 			// Session home guard: never touch agent template directories.
-			if sessionHomes[base] {
+			if sessionHomes[filepath.Base(worktreePath)] {
 				continue
 			}
 
-			// Resolve which bead this worktree belongs to from its path.
-			beadID := extractBeadIDFromWorktreePath(cfg, rigWorktreeDir, worktreePath)
-			if beadID == "" {
-				continue
-			}
+			// Per-bead worktrees under this rig's .gc/worktrees/<rig>/ subtree
+			// (and strictly under the city worktree root) are the rig's own:
+			// the path names the bead. Every other registered worktree must
+			// prove the closed bead's ownership before it is a candidate.
+			var beadID string
+			if pathutil.PathWithin(rigWorktreeDir, worktreePath) && isStrictlyUnderDir(wtRoot, worktreePath) {
+				// Resolve which bead this worktree belongs to from its path.
+				beadID = extractBeadIDFromWorktreePath(cfg, rigWorktreeDir, worktreePath)
+				if beadID == "" {
+					continue
+				}
 
-			// Confirm the bead exists and is closed in this rig's store.
-			bead, err := store.Get(beadID)
-			if err != nil || bead.Status != "closed" {
-				// ErrNotFound, transient error, or bead not yet closed — skip.
-				continue
+				// Confirm the bead exists and is closed in this rig's store.
+				bead, err := store.Get(beadID)
+				if err != nil || bead.Status != "closed" {
+					// ErrNotFound, transient error, or bead not yet closed — skip.
+					continue
+				}
+			} else {
+				id, ok := outOfRoot.classify(worktreePath, store.Get)
+				if !ok {
+					continue
+				}
+				beadID = id
 			}
 
 			// Freshness quarantine (FR-5): a worktree younger than the

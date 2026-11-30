@@ -1,0 +1,134 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/events"
+)
+
+// addOutOfRootWorktree registers a detached worktree of rigRoot's repo at
+// path, checked out at origin/main (so it is clean and fully published) and
+// backdated past the freshness quarantine. path lies outside the city's
+// .gc/worktrees/<rig>/ root, the layout the core formulas use for
+// $AGENT_HOME/worktrees/<bead>.
+func addOutOfRootWorktree(t *testing.T, rigRoot, path string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir worktree parent: %v", err)
+	}
+	mustGit(t, rigRoot, "worktree", "add", "--detach", path, "origin/main")
+	backdateWorktreeGitFile(t, path, 24*time.Hour)
+	return path
+}
+
+// protectedFor returns the report's protections of path, matched canonically.
+func protectedFor(report reapReport, path string) []reapDecision {
+	want := canonicalTestPath(path)
+	var out []reapDecision
+	for _, d := range report.Protected {
+		if canonicalTestPath(d.Path) == want {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// assertKeptAndProtected fails unless path is still on disk, was protected
+// exactly once in report with a reason accepted by wantReason, and has the
+// wantEvents reap_skipped events recorded so far.
+func assertKeptAndProtected(t *testing.T, report reapReport, fake *events.Fake, path string, wantReason func(string) bool, wantEvents int, stderr string) {
+	t.Helper()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("worktree %s removed or unstattable: %v\nstderr:\n%s", path, err, stderr)
+	}
+	for _, d := range report.Reaped {
+		if canonicalTestPath(d.Path) == canonicalTestPath(path) {
+			t.Fatalf("Reaped lists %s: %+v", path, d)
+		}
+	}
+	got := protectedFor(report, path)
+	if len(got) != 1 || !wantReason(got[0].Reason) {
+		t.Fatalf("Protected for %s = %+v, want one decision with the expected reason\nstderr:\n%s", path, got, stderr)
+	}
+	reasons := skipReasonsFor(t, fake, path)
+	if len(reasons) != wantEvents {
+		t.Fatalf("reap_skipped reasons for %s = %q, want %d event(s)", path, reasons, wantEvents)
+	}
+	for _, r := range reasons {
+		if !wantReason(r) {
+			t.Fatalf("reap_skipped reason for %s = %q, want the protection reason", path, r)
+		}
+	}
+}
+
+func reasonIs(want string) func(string) bool {
+	return func(got string) bool { return got == want }
+}
+
+// TestReapClosedBeadWorktrees_ReapsLegacyWorkDirOutsideGcRoot covers the core
+// formulas' layout: a worktree at <rigRoot>/worktrees/<bead>, recorded in the
+// closed bead's legacy work_dir, is outside .gc/worktrees/<rig>/ and was never
+// a reap candidate. It is now reaped when clean and idle, and otherwise kept
+// with the existing gate's reason.
+func TestReapClosedBeadWorktrees_ReapsLegacyWorkDirOutsideGcRoot(t *testing.T) {
+	cases := []struct {
+		name       string
+		prepare    func(t *testing.T, wt string) liveWorktreeState
+		wantReaped bool
+		wantReason func(string) bool
+	}{
+		{
+			name:       "clean and idle is removed",
+			prepare:    func(*testing.T, string) liveWorktreeState { return liveWorktreeState{scanned: true} },
+			wantReaped: true,
+		},
+		{
+			name: "dirty is protected by the git gate",
+			prepare: func(t *testing.T, wt string) liveWorktreeState {
+				if err := os.WriteFile(filepath.Join(wt, "wip.txt"), []byte("unsaved\n"), 0o644); err != nil {
+					t.Fatalf("write wip: %v", err)
+				}
+				return liveWorktreeState{scanned: true}
+			},
+			wantReason: reasonIs("unsafe git state: uncommitted=true unreachable=false"),
+		},
+		{
+			name: "live is protected by the liveness gate",
+			prepare: func(_ *testing.T, wt string) liveWorktreeState {
+				return liveWorktreeState{scanned: true, cwds: []string{canonicalTestPath(wt)}}
+			},
+			wantReason: func(r string) bool { return strings.HasPrefix(r, "live: ") },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath, rigRoot := initReapRig(t)
+			wt := addOutOfRootWorktree(t, rigRoot, filepath.Join(rigRoot, "worktrees", "ga-legacy1"))
+			store := beads.NewMemStoreFrom(1, []beads.Bead{{
+				ID: "ga-legacy1", Status: "closed", Metadata: map[string]string{"work_dir": wt},
+			}}, nil)
+			injectLiveness(t, tc.prepare(t, wt))
+			fake := events.NewFake()
+
+			var stderr bytes.Buffer
+			report := reapClosedBeadWorktrees(cityPath, reapTestConfig(rigRoot), map[string]beads.Store{reapTestRigName: store}, nil, false, fake, newReapSkipTracker(), &stderr)
+
+			if !tc.wantReaped {
+				assertKeptAndProtected(t, report, fake, wt, tc.wantReason, 1, stderr.String())
+				return
+			}
+			if len(report.Reaped) != 1 || report.Reaped[0].BeadID != "ga-legacy1" {
+				t.Fatalf("Reaped = %+v, want exactly ga-legacy1\nProtected = %+v\nstderr:\n%s", report.Reaped, report.Protected, stderr.String())
+			}
+			if _, err := os.Stat(wt); !os.IsNotExist(err) {
+				t.Fatalf("worktree %s still present after reap (stat err=%v)", wt, err)
+			}
+		})
+	}
+}
