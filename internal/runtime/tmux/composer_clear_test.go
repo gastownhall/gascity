@@ -857,6 +857,29 @@ func TestClearInputIgnoresRedRuntimeErrorInClaudeInput(t *testing.T) {
 	}
 }
 
+// A typed draft beside the runtime's red error is cleared and replaced by the
+// nudge, though the red text stays on screen: once the draft is gone the input
+// box reads empty rather than stalling on text no key removes.
+func TestNudgeSessionClearsDraftBesideRedRuntimeError(t *testing.T) {
+	pane := newFakeClaudePane("hello world typed")
+	pane.runtimeText = "Decompression error: ZlibError"
+	tm := newFakeClaudeTmux(pane)
+	const msg = "Work slung. Check your hook."
+
+	if err := tm.NudgeSession(pane.sessionName, msg); err != nil {
+		t.Fatalf("NudgeSession: %v", err)
+	}
+	if !slices.Equal(pane.submitted, []string{msg}) {
+		t.Fatalf("Claude received %q, want only %q", pane.submitted, msg)
+	}
+	if pane.keyCount("C-u") == 0 {
+		t.Fatalf("keys = %q, want the draft cleared with Ctrl-U", pane.keys)
+	}
+	if pane.runtimeText == "" {
+		t.Fatal("the fake pane lost the runtime's red text; the test no longer covers it")
+	}
+}
+
 // Before Claude's placeholder is the input box, the nudge must not mistake it
 // for a draft: no Ctrl-U at all, and the message goes out alone.
 func TestNudgeSessionSendsNoCtrlUOverClaudePlaceholder(t *testing.T) {
