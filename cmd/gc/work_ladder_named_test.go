@@ -430,3 +430,56 @@ func TestWorkLadderHoldsANamedSeatsFreshRestart(t *testing.T) {
 		t.Fatalf("nudges %d after %d, entry %+v: want the routed work still paced", nc.nudges(), before, nc.entry(id))
 	}
 }
+
+// AC-6. A snapshot that did not list every store (partial) and omits the
+// routed work neither drops its entry nor resets its count: the ladder
+// carries it until a live re-read, when it falls due, proves it gone (the
+// entry leaves) or still the seat's ready routed work (it is nudged and
+// counted on); a read that cannot tell keeps it as it was.
+func TestWorkLadderCarriesANamedSeatsRoutedWorkPastAPartialSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(nc *namedLadderCity, id string)
+		nudged bool
+		kept   bool
+	}{
+		{name: "still routed to the seat", nudged: true, kept: true},
+		{name: "closed", change: func(nc *namedLadderCity, id string) {
+			if err := nc.work.Close(id); err != nil {
+				nc.t.Fatal(err)
+			}
+		}},
+		{name: "unreadable", change: func(nc *namedLadderCity, _ string) { nc.unreadable = true }, kept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nc := newNamedLadderCity(t)
+			id := nc.routedStep("on a store the snapshot missed")
+			nc.at(0)
+			nc.at(workladder.DefaultGrace)
+			before := nc.entry(id)
+			nc.partial, nc.routed = true, nil
+			nc.at(halfPast(2)) // not yet due: carried as it was
+			if e := nc.entry(id); e.Attempts != before.Attempts || e.Kind != workladder.KindRouted {
+				t.Fatalf("entry %+v under a partial snapshot, want %+v carried", e, before)
+			}
+			if tc.change != nil {
+				tc.change(nc, id)
+			}
+			nudges := nc.nudges()
+			nc.at(halfPast(4)) // due: re-read live
+			if got := nc.nudges() > nudges; got != tc.nudged {
+				t.Fatalf("nudged %v at the due pass, want %v", got, tc.nudged)
+			}
+			if got := nc.hasEntry(id); got != tc.kept {
+				t.Fatalf("entry kept %v, want %v", got, tc.kept)
+			}
+			want := before.Attempts
+			if tc.nudged {
+				want++
+			}
+			if tc.kept && nc.entry(id).Attempts != want {
+				t.Fatalf("entry %+v, want %d attempts", nc.entry(id), want)
+			}
+		})
+	}
+}

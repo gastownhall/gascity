@@ -484,10 +484,18 @@ func (p *ladderPass) unlessAsked(res backstopResolution, b beads.Bead, seat stri
 // carriedRecheck re-reads, live through the store that owns it, work the
 // seat's ladder carries under an incomplete snapshot: still what its kind
 // says (a trigger open and unclaimed; a continuation open and pinned to the
-// seat; a claim in_progress under the seat), or nothing is done about it.
+// seat; a claim in_progress under the seat; routed work still the named
+// seat's ready routed work, routedRecheck), or nothing is done about it.
 func (p *ladderPass) carriedRecheck(row beads.Bead, w workladder.Work) func() backstopResolution {
-	if w.Kind == workladder.KindTrigger {
+	switch w.Kind {
+	case workladder.KindTrigger:
 		return p.triggerRecheck(w.Key.Bead)
+	case workladder.KindRouted:
+		identity, named := ladderNamedSeat(p.cfg, p.env.CityName, row)
+		if !named {
+			return func() backstopResolution { return backstopResolutionClear }
+		}
+		return p.routedRecheck(identity, w.Key.Bead)
 	}
 	return func() backstopResolution {
 		b, found, err := p.env.WorkLegs.readLive(w.Key.Bead)
