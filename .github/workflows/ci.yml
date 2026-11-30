@@ -168,10 +168,36 @@ jobs:
           go-version-file: go.mod
           cache: false
       - uses: ./.github/actions/go-mod-download
+      # Both test steps print per-test results (-v) and keep the complete raw
+      # output in a workspace file, headed by the PR head SHA, GITHUB_SHA, the
+      # go version and GOFLAGS; the upload step below retains those files by
+      # head SHA. go test's own exit status decides each step: Tee-Object
+      # leaves $LASTEXITCODE alone and pwsh exits with it.
       - name: Test credential-provider unit contract
-        run: go test -count=1 ./internal/credentialprovider
+        shell: pwsh
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $log = 'credential-unit.log'
+          "head=$env:PR_HEAD_SHA merge=$env:GITHUB_SHA go=$(go version) GOFLAGS=$env:GOFLAGS" | Set-Content $log
+          go test -v -count=1 ./internal/credentialprovider 2>&1 | Tee-Object -FilePath $log -Append
       - name: Test Windows Job Object descendant cleanup
-        run: go test -tags=integration -count=1 ./internal/credentialprovider -run '^TestCredentialProviderWindowsJob' -timeout=45s
+        shell: pwsh
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $log = 'credential-integration.log'
+          "head=$env:PR_HEAD_SHA merge=$env:GITHUB_SHA go=$(go version) GOFLAGS=$env:GOFLAGS" | Set-Content $log
+          go test -v -tags=integration -count=1 ./internal/credentialprovider -run '^TestCredentialProviderWindowsJob' -timeout=45s 2>&1 | Tee-Object -FilePath $log -Append
+      - name: Retain the credential-provider Windows test logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: credential-provider-windows-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
+          path: |
+            credential-unit.log
+            credential-integration.log
+          if-no-files-found: error
 
   # The Windows lane: rbe-west builds for Linux only, so these GOOS
   # cross-compiles run here. Each list under .github/windows-lane/ is an
@@ -179,7 +205,10 @@ jobs:
   # it pass, and from then on cannot regress. test-build.txt is shorter than
   # build.txt because it also compiles test files; -exec /bin/true links the
   # test binaries without running them. Vet stays nogo in the Bazel build.
-  # The darwin steps are the macOS compile proof for every package.
+  # The darwin steps are the macOS compile proof for every package. The native
+  # Windows jobs (windows-lane-test and credential-provider-windows) keep their
+  # raw -v logs as artifacts named by PR head SHA: the deploy gate reads a
+  # Windows-only owned test's result by name from them.
   windows-lane:
     name: Windows lane / cross-compile
     needs:
@@ -204,7 +233,13 @@ jobs:
         run: GOOS=darwin go build ./... && GOOS=darwin go test -count=1 -vet=off -run '^$' -exec /bin/true ./...
 
   # Native Windows tests for the packages in .github/windows-lane/test.txt.
-  # A package joins the list once its tests pass on Windows.
+  # A package joins the list once its tests pass on Windows, and a test that
+  # only builds on Windows needs its package here. The run prints every test's
+  # result (-v) and keeps the complete raw text in windows-native.log, headed by
+  # the PR head SHA, GITHUB_SHA, the go version and GOFLAGS. The upload below
+  # retains that file under a name carrying the PR head SHA: the deploy gate
+  # accounts a Windows-only owned test by name from this log (ga-1gujgibq), and
+  # a package "ok" line is not that result.
   windows-lane-test:
     name: Windows lane / native tests
     needs:
@@ -220,7 +255,19 @@ jobs:
       - uses: ./.github/actions/go-mod-download
       - name: Test the Windows allowlist
         shell: pwsh
-        run: go test -count=1 @(Get-Content .github/windows-lane/test.txt)
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $log = 'windows-native.log'
+          "head=$env:PR_HEAD_SHA merge=$env:GITHUB_SHA go=$(go version) GOFLAGS=$env:GOFLAGS" | Set-Content $log
+          go test -v -count=1 @(Get-Content .github/windows-lane/test.txt) 2>&1 | Tee-Object -FilePath $log -Append
+      - name: Retain the native Windows test log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-lane-test-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
+          path: windows-native.log
+          if-no-files-found: error
 
   # Runs distinct live/provenance checks when pack-related files change.
   pack-gate:
