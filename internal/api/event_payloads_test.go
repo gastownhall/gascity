@@ -220,4 +220,63 @@ func TestSessionConfigDriftDeferredPayloadContract(t *testing.T) {
 	if author, ok := events.RegisteredAuthorship(events.SessionConfigDriftDeferred); !ok || author != events.AuthorController {
 		t.Errorf("authorship = %v, %v; want controller", author, ok)
 	}
+
+	// An event recorded before the payload carried hold names its work bead
+	// and no hold. Every wire projection replays it as the work hold it was,
+	// which the published schema accepts, not as an empty hold the enum
+	// refuses.
+	t.Run("an event recorded before hold existed replays as a work hold", func(t *testing.T) {
+		ev := events.Event{
+			Seq:     9,
+			Type:    events.SessionConfigDriftDeferred,
+			Ts:      since,
+			Actor:   "gc",
+			Subject: "gc-1",
+			Payload: json.RawMessage(`{"session_id":"gc-1","template":"worker","drifted_fields":["command"],"work_bead_id":"bd-9","deferred_since":"2026-03-04T04:06:07Z","pending_seconds":5400,"escalated":true}`),
+		}
+		tagged := events.TaggedEvent{Event: ev, City: "gascity"}
+		wire, ok := toWireEvent(ev)
+		if !ok {
+			t.Fatal("toWireEvent ok = false, want true")
+		}
+		taggedWire, ok := toWireTaggedEvent(tagged)
+		if !ok {
+			t.Fatal("toWireTaggedEvent ok = false, want true")
+		}
+		env, err := wireEventFrom(ev, nil)
+		if err != nil {
+			t.Fatalf("wireEventFrom: %v", err)
+		}
+		taggedEnv, err := wireTaggedEventFrom(tagged, nil)
+		if err != nil {
+			t.Fatalf("wireTaggedEventFrom: %v", err)
+		}
+		validator := huma.NewModelValidator()
+		for _, projection := range []struct {
+			name string
+			wire any
+		}{
+			{"toWireEvent", wire},
+			{"toWireTaggedEvent", taggedWire},
+			{"wireEventFrom", env},
+			{"wireTaggedEventFrom", taggedEnv},
+		} {
+			b, err := json.Marshal(projection.wire)
+			if err != nil {
+				t.Fatalf("%s: marshal: %v", projection.name, err)
+			}
+			var out struct {
+				Payload map[string]any `json:"payload"`
+			}
+			if err := json.Unmarshal(b, &out); err != nil {
+				t.Fatalf("%s: unmarshal %s: %v", projection.name, b, err)
+			}
+			if out.Payload["hold"] != ConfigDriftHoldWork || out.Payload["work_bead_id"] != "bd-9" {
+				t.Errorf("%s payload = %v, want hold %q naming work bead bd-9", projection.name, out.Payload, ConfigDriftHoldWork)
+			}
+			if errs := validator.Validate(reflect.TypeOf(SessionConfigDriftDeferredPayload{}), out.Payload); errs != nil {
+				t.Errorf("%s payload %v fails the published schema: %v", projection.name, out.Payload, errs)
+			}
+		}
+	})
 }

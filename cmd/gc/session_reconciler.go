@@ -4078,8 +4078,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							// deferral write lands. The hold is signaled as a
 							// drift episode (first observation, then one
 							// escalation past the horizon), and the change is
-							// applied only by an explicit act: gc session
-							// reset, gc handoff, or gc session unpin.
+							// applied only by an explicit reset
+							// (pinnedDriftRemedy names the commands that
+							// record one) or gc session unpin.
 							recordConfigDriftHoldEpisode(infoByID[id], sessFront, tick, rec, driftDeferralHorizon(cfg), driftKey, driftedFields, driftHold{Kind: driftHoldPin}, clk.Now(), stderr)
 							if trace != nil {
 								trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeDeferredActive, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{

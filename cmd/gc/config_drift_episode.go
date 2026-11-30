@@ -24,6 +24,13 @@ import (
 // escalation.
 const configDriftEscalatedAtMetadata = "config_drift_escalated_at"
 
+// pinnedDriftRemedy names the explicit acts that apply a pinned session's
+// held config drift. gc session reset and gc runtime request-restart record
+// the explicit reset the pin lets through in every mode; gc handoff records
+// it only for a named session in mode "always"
+// (sessionRestartableByController), so it is named for that mode alone.
+const pinnedDriftRemedy = `apply it with gc session reset, gc runtime request-restart from the session (or gc handoff, in mode "always"), or gc session unpin`
+
 // Kinds of driftHold, as session.config_drift_deferred's payload names them.
 const (
 	driftHoldWork = api.ConfigDriftHoldWork
@@ -104,9 +111,9 @@ func configDriftDeferredEvent(info session.Info, fields []string, hold driftHold
 	var msg string
 	switch {
 	case hold.Kind == driftHoldPin && escalated:
-		msg = fmt.Sprintf("config drift on session %q still held after %s by its pin (%s); it runs its old config until it is reset (gc session reset), hands off (gc handoff) or is unpinned (gc session unpin)", name, pending, detail)
+		msg = fmt.Sprintf("config drift on session %q still held after %s by its pin (%s); it still runs its old config: %s", name, pending, detail, pinnedDriftRemedy)
 	case hold.Kind == driftHoldPin:
-		msg = fmt.Sprintf("config drift on session %q held %s by its pin (%s); the reconciler never restarts a pinned session for config drift: apply it with gc session reset, gc handoff from the session, or gc session unpin", name, pending, detail)
+		msg = fmt.Sprintf("config drift on session %q held %s by its pin (%s); the reconciler never restarts a pinned session for config drift: %s", name, pending, detail, pinnedDriftRemedy)
 	case escalated:
 		msg = fmt.Sprintf("config drift on session %q still deferred after %s by open work %s (%s); it runs its old config until the work closes or an operator acts", name, pending, hold.WorkBeadID, detail)
 	default:

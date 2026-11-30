@@ -3013,12 +3013,13 @@ type DaemonConfig struct {
 	// DriftDeferralEscalateAfter is how long a config-drift restart may stay
 	// held, behind a session's assigned work or a named session's pin, before
 	// the controller emits one escalated session.config_drift_deferred event
-	// for the episode; the hold is signaled once when first recorded and
-	// escalated once. The escalation is a signal only: it never drains,
-	// restarts or kills the session. A pinned session is never restarted for
-	// config drift; apply the change with gc session reset, gc handoff or
-	// gc session unpin. Positive Go duration string (e.g., "30m", "4h").
-	// Defaults to "1h".
+	// for the episode; while the session is detached, the hold is signaled
+	// once when first recorded and escalated once. The escalation is a signal
+	// only: it never drains, restarts or kills the session. A pinned session
+	// is never restarted for config drift; apply the change with
+	// gc session reset, gc runtime request-restart from the session
+	// (or gc handoff, in mode "always"), or gc session unpin. Positive Go
+	// duration string (e.g., "30m", "4h"). Defaults to "1h".
 	DriftDeferralEscalateAfter string `toml:"drift_deferral_escalate_after,omitempty" jsonschema:"default=1h"`
 	// ObservePaths lists extra directories to search for Claude JSONL session
 	// files (e.g., aimux session paths). The default search path

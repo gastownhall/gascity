@@ -263,14 +263,16 @@ const (
 	// operators own recovery. See gastownhall/gascity#1497, #2085, #2389.
 	SessionUnknownState = "session.unknown_state"
 	// SessionConfigDriftDeferred fires when the reconciler holds a
-	// config-drift restart: hold=work when an ordinary session holds assigned
-	// work, hold=pin when a configured named session is pinned. It fires once
-	// when the deferral episode is first recorded and once more, with
-	// escalated=true, when the episode outlives [daemon]
-	// drift_deferral_escalate_after. It is a signal only: the controller never
-	// drains, restarts or kills the session for it. A pinned session is never
-	// restarted for config drift at all; the change applies only when an
-	// operator runs gc session reset, the session runs gc handoff, or
+	// config-drift restart of a detached session: hold=work when an ordinary
+	// session holds assigned work, hold=pin when a configured named session
+	// is pinned. While a terminal is attached, the attachment holds the drift
+	// and the event does not fire. It fires once when the deferral episode is
+	// first recorded and once more, with escalated=true, when the episode
+	// outlives [daemon] drift_deferral_escalate_after. It is a signal only:
+	// the controller never drains, restarts or kills the session for it. A
+	// pinned session is never restarted for config drift at all; the change
+	// applies only when an operator runs gc session reset, the session runs
+	// gc runtime request-restart (or gc handoff, in mode "always"), or
 	// gc session unpin lifts the pin. Delivery is best-effort; a write the
 	// reconciler loses emits nothing and a later pass retries. See
 	// gastownhall/gascity#8345.

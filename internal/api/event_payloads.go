@@ -737,6 +737,22 @@ type SessionConfigDriftDeferredPayload struct {
 // variant.
 func (SessionConfigDriftDeferredPayload) IsEventPayload() {}
 
+// UnmarshalJSON decodes a session.config_drift_deferred payload. An event
+// recorded before the payload carried hold has no hold key, and every such
+// event was a work hold (the only hold the reconciler signaled then), so an
+// absent hold decodes as ConfigDriftHoldWork and replayed history still meets
+// the hold enum. Only an absent hold is filled in: a payload that carries one
+// decodes as it was recorded.
+func (p *SessionConfigDriftDeferredPayload) UnmarshalJSON(data []byte) error {
+	type plain SessionConfigDriftDeferredPayload
+	decoded := plain{Hold: ConfigDriftHoldWork}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return fmt.Errorf("decode session config drift deferred payload: %w", err)
+	}
+	*p = SessionConfigDriftDeferredPayload(decoded)
+	return nil
+}
+
 // SessionConfigDriftDeferredPayloadJSON builds the JSON wire form for
 // attachment to an events.Event.Payload field. A nil driftedFields is sent as
 // an empty list; workBeadID is empty for a hold other than

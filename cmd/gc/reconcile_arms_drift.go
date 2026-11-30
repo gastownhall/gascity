@@ -45,8 +45,8 @@ const (
 //     deferral stamp, throttled; A19 cancels a config-drift request;
 //   - attached-deferred under 5 minutes for this drift (SESS-554): defer;
 //   - a pinned named row (SESS-555): never a restart, its hold signaled
-//     as a drift episode (driftHold) until an explicit reset, handoff or
-//     unpin applies the change; another named row is restarted in place (SESS-557), or
+//     as a drift episode (driftHold) until an explicit reset or an unpin
+//     applies the change; another named row is restarted in place (SESS-557), or
 //     relaunched for a launch-only drift its provider can relaunch
 //     (SESS-556), each effect deferring on the row's use (SESS-555);
 //   - a pending interaction (SESS-558): defer, A19's lenses canceling a

@@ -835,7 +835,7 @@ func TestSessionConfigDriftDeferredPinnedFirstObservation(t *testing.T) {
 	if strings.Contains(string(it.Event.Payload), "work_bead_id") {
 		t.Fatalf("payload %s names a work bead", it.Event.Payload)
 	}
-	for _, want := range []string{"s-gc-1", "Command", "pin", "gc session reset", "gc handoff", "gc session unpin"} {
+	for _, want := range []string{"s-gc-1", "Command", "pin", "gc session reset", "gc runtime request-restart", `gc handoff, in mode "always"`, "gc session unpin"} {
 		if !strings.Contains(it.Event.Message, want) {
 			t.Fatalf("message %q, want %q", it.Event.Message, want)
 		}
@@ -960,7 +960,7 @@ func TestSessionConfigDriftDeferredPinnedEscalatesOnce(t *testing.T) {
 			if !p.Escalated || p.Hold != api.ConfigDriftHoldPin || p.WorkBeadID != "" || p.DeferredSince != gatherNow.Add(-tc.age).UTC().Format(time.RFC3339) || p.PendingSeconds != int64(tc.age/time.Second) {
 				t.Fatalf("payload %+v, want escalated by the pin since %v ago", p, tc.age)
 			}
-			for _, want := range []string{"s-gc-1", "gc session reset", "gc handoff", "gc session unpin"} {
+			for _, want := range []string{"s-gc-1", "gc session reset", "gc runtime request-restart", `gc handoff, in mode "always"`, "gc session unpin"} {
 				if !strings.Contains(it.Event.Message, want) {
 					t.Fatalf("message %q, want %q", it.Event.Message, want)
 				}
