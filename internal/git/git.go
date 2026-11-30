@@ -380,10 +380,14 @@ func (g *Git) ToplevelCtx(ctx context.Context) (string, error) {
 }
 
 // HasUncommittedWorkCtx reports whether the work tree has staged, unstaged or
-// untracked changes. It reads without taking optional locks, so it never
-// rewrites the index of a work tree another process may be using.
+// untracked changes, a submodule's own changes included. The repository's
+// status display settings (status.showUntrackedFiles, submodule.<name>.ignore,
+// diff.ignoreSubmodules) hide none of them. It reads without taking optional
+// locks, so it never rewrites the index of a work tree another process may be
+// using.
 func (g *Git) HasUncommittedWorkCtx(ctx context.Context) (bool, error) {
-	out, err := g.runCtxExtraEnv(ctx, []string{"GIT_OPTIONAL_LOCKS=0"}, "status", "--porcelain")
+	out, err := g.runCtxExtraEnv(ctx, []string{"GIT_OPTIONAL_LOCKS=0"},
+		"status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
 	if err != nil {
 		return false, fmt.Errorf("getting status: %w", err)
 	}

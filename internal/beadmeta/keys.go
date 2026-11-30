@@ -508,8 +508,11 @@ const (
 	// reaches, or could not be judged.
 	SalvageRequiredMetadataKey = "gc.salvage_required"
 	// SalvageWorkDirMetadataKey is the absolute path of the work dir that
-	// release probed. It stays when a later claimer overwrites the work-dir
-	// keys, so it is the durable locator of the worktree to salvage.
+	// release found at risk. It stays when a later claimer overwrites the
+	// work-dir keys, and a later orphan release keeps it while that work dir
+	// is still at risk, so it is the durable locator of the oldest worktree
+	// still to salvage; each release's bead.worktree.salvage_required events
+	// name the work dirs it newly found at risk.
 	SalvageWorkDirMetadataKey = "gc.salvage_work_dir"
 )
 

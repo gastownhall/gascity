@@ -440,8 +440,7 @@ func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback s
 	}
 	var salvage []salvageRecord
 	if p.custody {
-		until := opts.Custody.deadline(time.Now(), opts.Deadline)
-		salvage = releaseCustodyUntil(until, c.bead, opts.CityPath, checkouts)
+		salvage = opts.Custody.probe(c.bead, opts.CityPath, checkouts, opts.Deadline)
 	}
 	clearDetached := strings.TrimSpace(c.bead.Metadata[detachedProbeMetadataKey]) != ""
 	if p.pool {

@@ -28,8 +28,9 @@ const (
 	BeadWorktreeReapSkipped = "bead.worktree.reap_skipped"
 	// BeadWorktreeSalvageRequired fires when an orphan release gives a claim
 	// back while its work dir is dirty, holds commits no remote-tracking ref
-	// reaches, or could not be judged. The claim carries
-	// gc.salvage_required=1 and gc.salvage_work_dir naming the same path.
+	// reaches, or could not be judged: once per such work dir it newly found
+	// at risk. The claim carries gc.salvage_required=1, and its
+	// gc.salvage_work_dir names the oldest of its work dirs still at risk.
 	BeadWorktreeSalvageRequired = "bead.worktree.salvage_required"
 	// BeadClaimRejected fires when a worker attempts to claim a work bead that
 	// is already live-claimed by a different worker — the claim is rejected as

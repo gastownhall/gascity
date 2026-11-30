@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -34,7 +35,8 @@ type reapDecision struct {
 
 // reapReport is the outcome of one reapClosedBeadWorktrees pass. Reaped holds
 // the worktrees removed (or, in dry-run, the ones that would be removed);
-// Protected holds worktrees left in place with the reason (too young/quarantined,
+// Protected holds worktrees left in place with the reason (an out-of-root tree
+// no closed bead of this rig is proven to own, too young/quarantined,
 // referenced by a non-terminal bead in another molecule, live process, active
 // session, unsafe git state, or an indeterminate age/liveness/borrow-veto scan).
 type reapReport struct {
@@ -43,11 +45,13 @@ type reapReport struct {
 	DryRun    bool
 }
 
-// reapClosedBeadWorktrees discovers per-bead git worktrees under
-// <worktrees root>/<rig>/, the configured worktrees root
-// (workdir.WorktreesRoot), and removes any whose associated bead is closed
-// and that pass every safety gate. It returns a reapReport describing what was
-// reaped and what was protected.
+// reapClosedBeadWorktrees discovers the per-bead git worktrees each rig's
+// repository registers, under <worktrees root>/<rig>/, the configured
+// worktrees root (workdir.WorktreesRoot), or outside it (such as the
+// $AGENT_HOME/worktrees/<bead> trees the core formulas record in the legacy
+// work_dir), and removes any whose associated bead is closed and that pass
+// every safety gate. It returns a reapReport describing what was reaped and
+// what was protected.
 //
 // Discovery is authoritative at any nesting depth: for each rig it runs
 // `git worktree list --porcelain` from the rig's own repository (the repo that
@@ -59,7 +63,14 @@ type reapReport struct {
 //
 // Safety gates, in order, all fail closed toward keeping the worktree:
 //  1. Named agent-home directories are never removed.
-//  2. The bead named by the worktree must exist and be closed.
+//  2. The bead named by the worktree must exist and be closed. A worktree
+//     outside <worktrees root>/<rig>/ must also be that bead's own: its
+//     gc.work_dir, legacy work_dir or gc.salvage_work_dir names the tree
+//     (outOfRootWorktrees.classify). An unattributed tree, a failed bead
+//     lookup, a tree its closed bead does not name, and a bead of another
+//     repository's rig are protected and reported; the city and rig
+//     checkouts, and trees a sibling rig of the same repository judges, are
+//     left alone.
 //  3. Freshness quarantine: a worktree younger than
 //     cfg.Daemon.AutoReapClosedBeadWorktreesMinAge is exempt, protecting
 //     against the race between worktree creation and its owning bead's
@@ -81,7 +92,9 @@ type reapReport struct {
 //     the reaper a no-op for exactly the worktrees it exists to collect,
 //     because a merge queue that deletes the merged branch from origin leaves
 //     every merged bead's HEAD permanently unreached by any remote ref
-//     (gastownhall/gascity ga-uh1m). A failed probe protects the tree.
+//     (gastownhall/gascity ga-uh1m). Uncommitted changes include untracked
+//     files and submodule changes the repository's status settings hide
+//     (git.HasUncommittedWorkCtx). A failed probe protects the tree.
 //
 // When dryRun is true the reaper performs all discovery and classification and
 // emits bead.worktree.reap_skipped events describing what it would reap and
@@ -312,12 +325,17 @@ func reapClosedBeadWorktrees(
 
 			// Git safety gates, only if not already protected. A probe error
 			// protects the tree: an errored probe proves nothing, and treating
-			// it as a clean answer would fail open.
+			// it as a clean answer would fail open. The dirty probe counts the
+			// untracked files and submodule changes a repository's status
+			// settings hide: the non-force `git worktree remove` below honors
+			// those settings, so it would delete what they hide.
 			if reason == "" {
 				wg := git.New(worktreePath)
-				hasUncommitted := wg.HasUncommittedWork()
+				hasUncommitted, uncommittedErr := wg.HasUncommittedWorkCtx(context.Background())
 				hasUnreachable, unreachableErr := wg.HasUnreachableCommitsResult()
 				switch {
+				case uncommittedErr != nil:
+					reason = fmt.Sprintf("git probe failed (failing closed): %v", uncommittedErr)
 				case unreachableErr != nil:
 					reason = fmt.Sprintf("git probe failed (failing closed): %v", unreachableErr)
 				case hasUncommitted || hasUnreachable:

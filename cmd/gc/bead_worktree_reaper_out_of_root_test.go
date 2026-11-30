@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/git"
 )
 
 // addOutOfRootWorktree registers a detached worktree of rigRoot's repo at
@@ -72,11 +74,55 @@ func reasonIs(want string) func(string) bool {
 	return func(got string) bool { return got == want }
 }
 
+// writeHiddenUntrackedWork writes an untracked file into wt and sets
+// status.showUntrackedFiles=no in the repository's shared config, which every
+// linked worktree reads, so a plain git status, and git's own clean check in a
+// non-force git worktree remove, see wt as clean.
+func writeHiddenUntrackedWork(t *testing.T, wt string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(wt, "wip.txt"), []byte("unsaved\n"), 0o644); err != nil {
+		t.Fatalf("write wip: %v", err)
+	}
+	mustGit(t, wt, "config", "status.showUntrackedFiles", "no")
+	if out, err := git.New(wt).StatusPorcelainCtx(context.Background()); err != nil || out != "" {
+		t.Fatalf("plain git status = %q, %v; want it empty: status.showUntrackedFiles=no must hide the file", out, err)
+	}
+}
+
+// corruptWorktreeIndex overwrites wt's index with bytes git cannot read, so git
+// status fails in wt while the reaper's reachability probe, which reads only
+// refs and objects, still succeeds.
+func corruptWorktreeIndex(t *testing.T, wt string) {
+	t.Helper()
+	pointer, err := os.ReadFile(filepath.Join(wt, ".git"))
+	if err != nil {
+		t.Fatalf("read worktree .git pointer: %v", err)
+	}
+	adminDir, ok := strings.CutPrefix(strings.TrimSpace(string(pointer)), "gitdir: ")
+	if !ok {
+		t.Fatalf("worktree .git pointer = %q, want a gitdir: line", pointer)
+	}
+	if !filepath.IsAbs(adminDir) {
+		adminDir = filepath.Join(wt, adminDir)
+	}
+	if err := os.WriteFile(filepath.Join(adminDir, "index"), []byte("not an index\n"), 0o644); err != nil {
+		t.Fatalf("corrupt worktree index: %v", err)
+	}
+	if _, err := git.New(wt).StatusPorcelainCtx(context.Background()); err == nil {
+		t.Fatal("git status succeeded on a corrupt index, want it to fail")
+	}
+	if _, err := git.New(wt).HasUnreachableCommitsResult(); err != nil {
+		t.Fatalf("reachability probe failed on a corrupt index: %v, want only git status to fail", err)
+	}
+}
+
 // TestReapClosedBeadWorktrees_ReapsLegacyWorkDirOutsideGcRoot covers the core
 // formulas' layout: a worktree at <rigRoot>/worktrees/<bead>, recorded in the
 // closed bead's legacy work_dir, is outside .gc/worktrees/<rig>/ and was never
 // a reap candidate. It is now reaped when clean and idle, and otherwise kept
-// with the existing gate's reason.
+// with the existing gate's reason, also when the repository's
+// status.showUntrackedFiles=no hides its untracked work from git status, or
+// when git status fails in it.
 func TestReapClosedBeadWorktrees_ReapsLegacyWorkDirOutsideGcRoot(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -98,6 +144,24 @@ func TestReapClosedBeadWorktrees_ReapsLegacyWorkDirOutsideGcRoot(t *testing.T) {
 				return liveWorktreeState{scanned: true}
 			},
 			wantReason: reasonIs("unsafe git state: uncommitted=true unreachable=false"),
+		},
+		{
+			name: "untracked work the repository hides from status is protected by the git gate",
+			prepare: func(t *testing.T, wt string) liveWorktreeState {
+				writeHiddenUntrackedWork(t, wt)
+				return liveWorktreeState{scanned: true}
+			},
+			wantReason: reasonIs("unsafe git state: uncommitted=true unreachable=false"),
+		},
+		{
+			name: "a failed status probe is protected by the git gate",
+			prepare: func(t *testing.T, wt string) liveWorktreeState {
+				corruptWorktreeIndex(t, wt)
+				return liveWorktreeState{scanned: true}
+			},
+			wantReason: func(r string) bool {
+				return strings.HasPrefix(r, "git probe failed (failing closed): getting status: ")
+			},
 		},
 		{
 			name: "live is protected by the liveness gate",
@@ -161,14 +225,17 @@ func TestReapClosedBeadWorktrees_ProtectsUnattributedOutOfRootWorktree(t *testin
 // TestReapClosedBeadWorktrees_OutOfRootNeedsOwnershipProof: outside
 // .gc/worktrees/<rig>/, a leaf naming a closed bead never authorizes removal
 // by itself. The bead's gc.work_dir, work_dir or gc.salvage_work_dir must
-// name the path; otherwise the tree is kept as ownership unproven. A bead the
-// store cannot return is kept as lookup failed, and an open bead's tree is
-// left alone without a report, as in-root.
+// name the path; otherwise the tree is kept as ownership unproven. Ownership
+// only admits the tree to the remaining gates: a tree only its salvage work dir
+// names is still kept when it holds untracked work the repository's status
+// settings hide. A bead the store cannot return is kept as lookup failed, and
+// an open bead's tree is left alone without a report, as in-root.
 func TestReapClosedBeadWorktrees_OutOfRootNeedsOwnershipProof(t *testing.T) {
 	const beadID = "ga-own001"
 	cases := []struct {
 		name       string
 		bead       func(wt string) *beads.Bead
+		prepare    func(t *testing.T, wt string) // nil: the tree stays clean
 		wantReaped bool
 		wantReason string // "" with !wantReaped: neither reaped nor reported
 	}{
@@ -199,6 +266,14 @@ func TestReapClosedBeadWorktrees_OutOfRootNeedsOwnershipProof(t *testing.T) {
 			wantReaped: true,
 		},
 		{
+			name: "closed bead whose salvage work dir names a tree holding hidden untracked work",
+			bead: func(wt string) *beads.Bead {
+				return &beads.Bead{ID: beadID, Status: "closed", Metadata: map[string]string{"gc.salvage_work_dir": wt}}
+			},
+			prepare:    writeHiddenUntrackedWork,
+			wantReason: "unsafe git state: uncommitted=true unreachable=false",
+		},
+		{
 			name: "open bead naming the tree",
 			bead: func(wt string) *beads.Bead {
 				return &beads.Bead{ID: beadID, Status: "open", Metadata: map[string]string{"work_dir": wt}}
@@ -209,6 +284,9 @@ func TestReapClosedBeadWorktrees_OutOfRootNeedsOwnershipProof(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cityPath, rigRoot := initReapRig(t)
 			wt := addOutOfRootWorktree(t, rigRoot, filepath.Join(t.TempDir(), "agent", "worktrees", beadID))
+			if tc.prepare != nil {
+				tc.prepare(t, wt)
+			}
 			var seed []beads.Bead
 			if b := tc.bead(wt); b != nil {
 				seed = append(seed, *b)

@@ -4,17 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/rollout/gate"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // salvageEventType is the wire name of the custody event an orphan release
@@ -92,8 +98,14 @@ func seedOrphanClaim(t *testing.T, store beads.Store, meta map[string]string) be
 // salvageEvents decodes every bead.worktree.salvage_required event rec holds.
 func salvageEvents(t *testing.T, rec *events.Fake) []salvageEventPayload {
 	t.Helper()
+	return salvageEventsIn(t, rec.Events)
+}
+
+// salvageEventsIn decodes every bead.worktree.salvage_required event of evs.
+func salvageEventsIn(t *testing.T, evs []events.Event) []salvageEventPayload {
+	t.Helper()
 	var out []salvageEventPayload
-	for _, e := range rec.Events {
+	for _, e := range evs {
 		if e.Type != salvageEventType {
 			continue
 		}
@@ -173,13 +185,23 @@ func assertReleasedClean(t *testing.T, got beads.Bead, evs []salvageEventPayload
 
 // Covers AC-1: an orphan release of a claim whose worktree holds uncommitted
 // work still releases it, stamps the salvage keys naming the worktree, keeps
-// the work-dir key, and records one dirty event.
+// the work-dir key, and records one dirty event, also when the repository's
+// status.showUntrackedFiles=no hides that work from a plain git status.
 func TestReleaseCustody_DirtyWorktreeStampsSalvage(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		dirty func(t *testing.T, wt string)
 	}{
 		{"untracked file", func(t *testing.T, wt string) { writeCustodyFile(t, wt, "untracked.txt") }},
+		{"untracked file the repository hides from status", func(t *testing.T, wt string) {
+			writeCustodyFile(t, wt, "untracked.txt")
+			// Set in the repository's shared config, so every linked worktree
+			// of the clone reads it.
+			mustGit(t, wt, "config", "status.showUntrackedFiles", "no")
+			if out, err := git.New(wt).StatusPorcelainCtx(context.Background()); err != nil || out != "" {
+				t.Fatalf("plain git status = %q, %v; want it empty: status.showUntrackedFiles=no must hide the file", out, err)
+			}
+		}},
 		{"staged change", func(t *testing.T, wt string) {
 			writeCustodyFile(t, wt, "staged.txt")
 			mustGit(t, wt, "add", "staged.txt")
@@ -345,6 +367,119 @@ func TestReleaseCustody_BothKeysAtRiskRecordOneEventPerPath(t *testing.T) {
 	if len(evs) != 1 {
 		t.Fatalf("salvage events = %+v, want one for a path both keys name", evs)
 	}
+
+	// So is one tree both keys reach, one of them through a symlink,
+	// whichever key names the link: the probe resolves it.
+	link := filepath.Join(dir, "link-to-ga-a")
+	if err := os.Symlink(a, link); err != nil {
+		t.Fatalf("symlink %s: %v", link, err)
+	}
+	for _, meta := range []map[string]string{
+		{"gc.work_dir": link, "work_dir": a},
+		{"gc.work_dir": a, "work_dir": link},
+	} {
+		store = beads.NewMemStore()
+		_, evs = sweepOrphanClaim(t, store, testPoolReleaseConfig(), "", seedOrphanClaim(t, store, meta))
+		if len(evs) != 1 || evs[0].Path != meta["gc.work_dir"] {
+			t.Fatalf("salvage events = %+v for %v, want one naming %s: a symlink to a tree is that tree", evs, meta, meta["gc.work_dir"])
+		}
+	}
+}
+
+// reclaimOrphanClaim hands claim to a next holder that dies too, working in
+// workDir: the claim is in_progress under a dead assignee again, gc.work_dir
+// names workDir, and the salvage keys stay as the last release left them.
+func reclaimOrphanClaim(t *testing.T, store beads.Store, claim beads.Bead, workDir string) beads.Bead {
+	t.Helper()
+	if err := store.Update(claim.ID, beads.UpdateOpts{
+		Assignee: stringPtr("bob"),
+		Status:   stringPtr("in_progress"),
+		Metadata: map[string]string{"gc.work_dir": workDir},
+	}); err != nil {
+		t.Fatalf("reclaim %s: %v", claim.ID, err)
+	}
+	got, err := store.Get(claim.ID)
+	if err != nil {
+		t.Fatalf("reload %s: %v", claim.ID, err)
+	}
+	return got
+}
+
+// Covers AC-1 across generations, the issue's crash loop: generation 1 dies
+// with tree A at risk, and generation 2 reclaims the bead in tree B. While
+// nobody has salvaged A, every later release keeps A as the locator and
+// announces only what it newly finds at risk: B, or nothing when B is A.
+func TestReleaseCustody_LaterReleaseKeepsAnUnsalvagedLocator(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		gen2    func(t *testing.T, a, b string) string // generation 2's work dir, left as it died
+		wantEvs func(a, b string) []salvageEventPayload
+	}{
+		{"generation 2 dies with its own tree at risk", func(t *testing.T, _, b string) string {
+			custodyCommit(t, b, "generation 2, never pushed")
+			return b
+		}, func(_, b string) []salvageEventPayload {
+			return []salvageEventPayload{{Path: b, Reason: "unpublished"}}
+		}},
+		{"generation 2 leaves its own tree clean", func(_ *testing.T, _, b string) string { return b }, func(string, string) []salvageEventPayload {
+			return nil
+		}},
+		{"generation 2 resumes in the stamped tree", func(t *testing.T, a, _ string) string {
+			custodyCommit(t, a, "generation 2 builds on it")
+			return a
+		}, func(string, string) []salvageEventPayload {
+			return nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clone := custodyClone(t)
+			dir := t.TempDir()
+			a := custodyWorktree(t, clone, filepath.Join(dir, "worktrees", "ga-gen1"))
+			b := custodyWorktree(t, clone, filepath.Join(dir, "worktrees", "ga-gen2"))
+			writeCustodyFile(t, a, "gen1-wip.txt")
+			store := beads.NewMemStore()
+			got, evs := sweepOrphanClaim(t, store, testPoolReleaseConfig(), "", seedOrphanClaim(t, store, map[string]string{"gc.work_dir": a}))
+			assertReleasedWithSalvage(t, got, evs, a, "dirty")
+
+			gen2 := reclaimOrphanClaim(t, store, got, tc.gen2(t, a, b))
+			got, evs = sweepOrphanClaim(t, store, testPoolReleaseConfig(), "", gen2)
+
+			if got.Status != "open" || got.Assignee != "" || got.Metadata["gc.salvage_required"] != "1" || got.Metadata["gc.salvage_work_dir"] != a {
+				t.Fatalf("claim = status %q assignee %q metadata %v, want released and still locating %s", got.Status, got.Assignee, got.Metadata, a)
+			}
+			want := tc.wantEvs(a, b)
+			if len(evs) != len(want) {
+				t.Fatalf("salvage events = %+v, want %+v: %s was announced by the release that stamped it", evs, want, a)
+			}
+			for i, w := range want {
+				if evs[i].BeadID != got.ID || evs[i].Path != w.Path || evs[i].Reason != w.Reason {
+					t.Fatalf("salvage event %d = %+v, want bead %s path %s reason %s", i, evs[i], got.ID, w.Path, w.Reason)
+				}
+			}
+		})
+	}
+}
+
+// Covers AC-1 across generations: once the locator's tree holds nothing at
+// risk any more (here its stray file was cleaned up), the next release that
+// finds a tree at risk moves the locator to that tree and announces it.
+func TestReleaseCustody_LaterReleaseMovesASalvagedLocator(t *testing.T) {
+	clone := custodyClone(t)
+	dir := t.TempDir()
+	a := custodyWorktree(t, clone, filepath.Join(dir, "worktrees", "ga-gen1"))
+	b := custodyWorktree(t, clone, filepath.Join(dir, "worktrees", "ga-gen2"))
+	writeCustodyFile(t, a, "gen1-wip.txt")
+	store := beads.NewMemStore()
+	got, evs := sweepOrphanClaim(t, store, testPoolReleaseConfig(), "", seedOrphanClaim(t, store, map[string]string{"gc.work_dir": a}))
+	assertReleasedWithSalvage(t, got, evs, a, "dirty")
+
+	if err := os.Remove(filepath.Join(a, "gen1-wip.txt")); err != nil {
+		t.Fatalf("salvage %s: %v", a, err)
+	}
+	writeCustodyFile(t, b, "gen2-wip.txt")
+	got, evs = sweepOrphanClaim(t, store, testPoolReleaseConfig(), "", reclaimOrphanClaim(t, store, got, b))
+
+	assertReleasedWithSalvage(t, got, evs, b, "dirty")
 }
 
 // Covers AC-1: an unborn HEAD cannot be judged, so the release stamps it
@@ -396,19 +531,19 @@ func TestReleaseCustody_NoCustodyReleasesWithoutStamp(t *testing.T) {
 	}
 }
 
-// Covers AC-1: the stamp rides whichever write releases the claim: the
-// revision-guarded write, the conditional release's follow-up metadata
-// write, or the fenced fallback.
+// Covers AC-1: the stamp rides the one write that releases the claim on
+// every tier: the revision-guarded write, or the fenced fallback, which a
+// stamped release takes even on a store that offers the conditional release,
+// since that release's metadata rides a second write.
 func TestReleaseCustody_StampRidesEveryReleaseTier(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		revision   bool
 		releaseOff bool
-		wantCalls  int
 	}{
-		{"revision-guarded write", true, false, 0},
-		{"conditional release", false, false, 1},
-		{"fenced fallback", false, true, 0},
+		{"revision-guarded write", true, false},
+		{"conditional release offered", false, false},
+		{"fenced fallback", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clone := custodyClone(t)
@@ -427,15 +562,46 @@ func TestReleaseCustody_StampRidesEveryReleaseTier(t *testing.T) {
 			got, evs := sweepOrphanClaim(t, swept, testPoolReleaseConfig(), "", work)
 
 			assertReleasedWithSalvage(t, got, evs, wt, "dirty")
-			if len(store.releaseCalls) != tc.wantCalls {
-				t.Fatalf("ReleaseIfCurrent calls = %v, want %d: the case did not take the %s", store.releaseCalls, tc.wantCalls, tc.name)
+			if len(store.releaseCalls) != 0 {
+				t.Fatalf("ReleaseIfCurrent calls = %v, want none: a stamped release takes one write", store.releaseCalls)
 			}
-			if tc.wantCalls == 0 {
-				if len(store.assignmentUpdates) != 1 || store.assignmentUpdates[0].Metadata["gc.salvage_required"] != "1" {
-					t.Fatalf("assignment writes = %+v, want one release write carrying the salvage stamp", store.assignmentUpdates)
-				}
+			if len(store.assignmentUpdates) != 1 || store.assignmentUpdates[0].Metadata["gc.salvage_required"] != "1" {
+				t.Fatalf("assignment writes = %+v, want one release write carrying the salvage stamp", store.assignmentUpdates)
 			}
 		})
+	}
+}
+
+// failingMetadataWriteStore is the probe store whose metadata-only writes
+// fail, as the write after a conditional release can.
+type failingMetadataWriteStore struct{ *conditionalReleaseProbeStore }
+
+// Update fails every write that sets no assignment.
+func (s failingMetadataWriteStore) Update(id string, opts beads.UpdateOpts) error {
+	if opts.Assignee == nil && opts.Status == nil {
+		return errors.New("metadata write failed")
+	}
+	return s.conditionalReleaseProbeStore.Update(id, opts)
+}
+
+// Covers AC-1: an at-risk claim never goes back claimable without its stamp.
+// On a store whose conditional release lands while the metadata write after
+// it fails, the stamped release takes the one fenced write instead, so the
+// claim reopens stamped and the event that says so is true.
+func TestReleaseCustody_StampNeverRidesASecondWrite(t *testing.T) {
+	clone := custodyClone(t)
+	wt := custodyWorktree(t, clone, filepath.Join(t.TempDir(), "worktrees", "ga-second-write"))
+	writeCustodyFile(t, wt, "wip.txt")
+	probe, work := newConditionalReleaseProbeStoreWithMetadata(t, map[string]string{"gc.work_dir": wt})
+
+	got, evs := sweepOrphanClaim(t, failingMetadataWriteStore{probe}, testPoolReleaseConfig(), "", work)
+
+	if got.Status == "open" && got.Assignee == "" && got.Metadata["gc.salvage_required"] != "1" {
+		t.Fatalf("claim went back claimable without its salvage stamp (metadata %v); events %+v", got.Metadata, evs)
+	}
+	assertReleasedWithSalvage(t, got, evs, wt, "dirty")
+	if len(probe.releaseCalls) != 0 {
+		t.Fatalf("ReleaseIfCurrent calls = %v, want none: its metadata rides a second write", probe.releaseCalls)
 	}
 }
 
@@ -460,7 +626,7 @@ func TestReleaseCustody_ConfirmedOrphanCallerStampsSalvage(t *testing.T) {
 	rigStores := map[string]beads.Store{"beads": beads.NewMemStore()}
 
 	released := releaseConfirmedOrphanSessionWork(
-		cfg, t.TempDir(), binding, rigStores, []beads.Bead{work}, []beads.Store{binding}, bindingOrphanSessionInfo(),
+		cfg, t.TempDir(), &custodyBudget{}, binding, rigStores, []beads.Bead{work}, []beads.Store{binding}, bindingOrphanSessionInfo(),
 	)
 	rec := events.NewFake()
 	emitDeadAssigneeReopenedEvents(rec, []beads.Bead{work}, released, time.Now())
@@ -531,6 +697,81 @@ func stubCustodyProbe(t *testing.T, probe func(ctx context.Context, path string,
 	t.Cleanup(func() { releaseCustodyProbeFn = prev })
 }
 
+// stubCustodyIdentity replaces the custody path resolver for the test.
+func stubCustodyIdentity(t *testing.T, identify func(path string) string) {
+	t.Helper()
+	prev := releaseCustodyIdentityFn
+	releaseCustodyIdentityFn = identify
+	t.Cleanup(func() { releaseCustodyIdentityFn = prev })
+}
+
+// hungProbe is a custody probe on a hung filesystem: it ignores its ctx and
+// answers nothing at risk only once it is let go, at the test's end at the
+// latest. Its identity resolves a path on the same hung filesystem. Each
+// path either is called on is recorded, in order.
+type hungProbe struct {
+	mu     sync.Mutex
+	paths  []string
+	unhang chan struct{}
+	once   sync.Once
+}
+
+// newHungProbe returns a hungProbe the test's end lets go.
+func newHungProbe(t *testing.T) *hungProbe {
+	t.Helper()
+	h := &hungProbe{unhang: make(chan struct{})}
+	t.Cleanup(h.letGo)
+	return h
+}
+
+// stubHungCustodyProbe installs a hungProbe for the test; the test's end
+// lets every probe it holds return.
+func stubHungCustodyProbe(t *testing.T) *hungProbe {
+	t.Helper()
+	h := newHungProbe(t)
+	stubCustodyProbe(t, h.probe)
+	return h
+}
+
+// stubHungCustodyIdentity installs a hungProbe's identity as the custody
+// path resolver for the test; the test's end lets every resolution it holds
+// return.
+func stubHungCustodyIdentity(t *testing.T) *hungProbe {
+	t.Helper()
+	h := newHungProbe(t)
+	stubCustodyIdentity(t, h.identity)
+	return h
+}
+
+// letGo lets every call h holds return, and every later call return at once.
+func (h *hungProbe) letGo() { h.once.Do(func() { close(h.unhang) }) }
+
+// hang records path and blocks until h is let go.
+func (h *hungProbe) hang(path string) {
+	h.mu.Lock()
+	h.paths = append(h.paths, path)
+	h.mu.Unlock()
+	<-h.unhang
+}
+
+func (h *hungProbe) probe(_ context.Context, path string, _ custodyCheckouts) (salvageRecord, bool) {
+	h.hang(path)
+	return salvageRecord{}, false
+}
+
+// identity resolves path to itself once h is let go.
+func (h *hungProbe) identity(path string) string {
+	h.hang(path)
+	return path
+}
+
+// probed is the paths probed or resolved so far.
+func (h *hungProbe) probed() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.paths...)
+}
+
 // releaseLandsWithin is the AC-3 ceiling on one release: the custody bound,
 // the git wait delay a killed probe may still spend, and scheduling slack.
 func releaseLandsWithin() time.Duration {
@@ -572,21 +813,20 @@ func TestReleaseCustody_NeverContactsTheRemote(t *testing.T) {
 // stamps the work dir indeterminate, since nothing proved it safe.
 func TestReleaseCustody_ProbePastItsBoundReleasesIndeterminate(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		probe func(ctx context.Context, path string, checkouts custodyCheckouts) (salvageRecord, bool)
+		name string
+		stub func(t *testing.T)
 	}{
-		{"blocks on its ctx", func(ctx context.Context, _ string, _ custodyCheckouts) (salvageRecord, bool) {
-			<-ctx.Done()
-			return salvageRecord{}, false
+		{"blocks on its ctx", func(t *testing.T) {
+			stubCustodyProbe(t, func(ctx context.Context, _ string, _ custodyCheckouts) (salvageRecord, bool) {
+				<-ctx.Done()
+				return salvageRecord{}, false
+			})
 		}},
-		{"ignores its ctx", func(context.Context, string, custodyCheckouts) (salvageRecord, bool) {
-			time.Sleep(3 * time.Second)
-			return salvageRecord{}, false
-		}},
+		{"ignores its ctx", func(t *testing.T) { stubHungCustodyProbe(t) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			shrinkCustodyBound(t, 200*time.Millisecond)
-			stubCustodyProbe(t, tc.probe)
+			tc.stub(t)
 			wt := t.TempDir()
 			store := beads.NewMemStore()
 			work := seedOrphanClaim(t, store, map[string]string{"gc.work_dir": wt})
@@ -608,15 +848,7 @@ func TestReleaseCustody_ProbePastItsBoundReleasesIndeterminate(t *testing.T) {
 // indeterminate without spawning git, and the claim still goes back.
 func TestReleaseCustody_ExhaustedBudgetSkipsLaterProbes(t *testing.T) {
 	shrinkCustodyBound(t, 200*time.Millisecond)
-	var mu sync.Mutex
-	var probed []string
-	stubCustodyProbe(t, func(_ context.Context, path string, _ custodyCheckouts) (salvageRecord, bool) {
-		mu.Lock()
-		probed = append(probed, path)
-		mu.Unlock()
-		time.Sleep(400 * time.Millisecond)
-		return salvageRecord{}, false
-	})
+	hung := stubHungCustodyProbe(t)
 	store := beads.NewMemStore()
 	first, second := t.TempDir(), t.TempDir()
 	a := seedOrphanClaim(t, store, map[string]string{"gc.work_dir": first})
@@ -637,9 +869,7 @@ func TestReleaseCustody_ExhaustedBudgetSkipsLaterProbes(t *testing.T) {
 	emitDeadAssigneeReopenedEvents(rec, claims, released, time.Now())
 	evs := salvageEvents(t, rec)
 
-	mu.Lock()
-	defer mu.Unlock()
-	if len(probed) != 1 || probed[0] != first {
+	if probed := hung.probed(); len(probed) != 1 || probed[0] != first {
 		t.Fatalf("probed %v, want only the first work dir %s", probed, first)
 	}
 	for i, path := range []string{first, second} {
@@ -654,6 +884,204 @@ func TestReleaseCustody_ExhaustedBudgetSkipsLaterProbes(t *testing.T) {
 			}
 		}
 		assertReleasedWithSalvage(t, got, mine, path, "indeterminate")
+	}
+}
+
+// Covers AC-3: resolving a work dir's symlinks reads the filesystem, which
+// on a hung mount blocks at the first lstat, so it runs inside the bounded
+// probe too. A sweep whose work dirs hang there still returns within the
+// bound with both claims stamped indeterminate, and the work dir reached
+// after the budget is spent is never resolved.
+func TestReleaseCustody_HungPathResolutionCannotHoldTheRelease(t *testing.T) {
+	shrinkCustodyBound(t, 200*time.Millisecond)
+	hung := stubHungCustodyIdentity(t)
+	stubCustodyProbe(t, func(context.Context, string, custodyCheckouts) (salvageRecord, bool) {
+		return salvageRecord{}, false
+	})
+	store := beads.NewMemStore()
+	first, second := t.TempDir(), t.TempDir()
+	claims := []beads.Bead{
+		seedOrphanClaim(t, store, map[string]string{"gc.work_dir": first}),
+		seedOrphanClaim(t, store, map[string]string{"gc.work_dir": second}),
+	}
+	cityPath := t.TempDir()
+
+	swept := make(chan []releasedPoolAssignment, 1)
+	go func() {
+		swept <- releaseOrphanedPoolAssignments(
+			store,
+			beads.SessionStore{Store: beads.NewMemStore()},
+			testPoolReleaseConfig(),
+			cityPath,
+			nil,
+			claims,
+			[]beads.Store{store, store},
+			nil, nil, nil, nil, nil,
+		)
+	}()
+	var released []releasedPoolAssignment
+	select {
+	case released = <-swept:
+	case <-time.After(releaseLandsWithin()):
+		hung.letGo()
+		<-swept
+		t.Fatalf("sweep still running after %s: resolving a work dir's path held the release", releaseLandsWithin())
+	}
+	rec := events.NewFake()
+	emitDeadAssigneeReopenedEvents(rec, claims, released, time.Now())
+	evs := salvageEvents(t, rec)
+
+	if resolved := hung.probed(); len(resolved) != 1 || resolved[0] != first {
+		t.Fatalf("resolved %v, want only the first work dir %s: a work dir reached after the budget is spent takes no filesystem call", resolved, first)
+	}
+	for i, want := range []struct{ path, detail string }{
+		{first, custodyDetailPastBound},
+		{second, custodyDetailBudgetSpent},
+	} {
+		got, err := store.Get(claims[i].ID)
+		if err != nil {
+			t.Fatalf("get %s: %v", claims[i].ID, err)
+		}
+		var mine []salvageEventPayload
+		for _, e := range evs {
+			if e.BeadID == got.ID {
+				mine = append(mine, e)
+			}
+		}
+		assertReleasedWithSalvage(t, got, mine, want.path, "indeterminate")
+		if mine[0].Detail != want.detail {
+			t.Fatalf("salvage event detail for %s = %q, want %q", want.path, mine[0].Detail, want.detail)
+		}
+	}
+}
+
+// slowSessionListStore answers its live session listing only after delay, as
+// a slow store's round trip does: sweep work between releases, not a probe.
+type slowSessionListStore struct {
+	*beads.MemStore
+	delay time.Duration
+}
+
+// List waits out delay before a session listing.
+func (s slowSessionListStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if q.Label == sessionBeadLabel {
+		<-time.After(s.delay)
+	}
+	return s.MemStore.List(q)
+}
+
+// Covers AC-3 (no false positives): only probe time spends the sweep's
+// budget. The sweep's own work between two releases (here each claim's live
+// session listing) outlasts the whole bound, and the second claim's work dir
+// is still probed and its clean claim goes back unstamped. The bubble's clock
+// is fake, so the slow listings take no wall time.
+func TestReleaseCustody_SweepWorkBetweenReleasesSpendsNoBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		shrinkCustodyBound(t, 300*time.Millisecond)
+		var mu sync.Mutex
+		var probed []string
+		stubCustodyProbe(t, func(_ context.Context, path string, _ custodyCheckouts) (salvageRecord, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			probed = append(probed, path)
+			return salvageRecord{}, false
+		})
+		mem := beads.NewMemStore()
+		first, second := t.TempDir(), t.TempDir()
+		claims := []beads.Bead{
+			seedOrphanClaim(t, mem, map[string]string{"gc.work_dir": first}),
+			seedOrphanClaim(t, mem, map[string]string{"gc.work_dir": second}),
+		}
+		store := slowSessionListStore{MemStore: mem, delay: 2 * releaseCustodyBound}
+
+		start := time.Now()
+		released := releaseOrphanedPoolAssignments(
+			store,
+			beads.SessionStore{Store: beads.NewMemStore()},
+			testPoolReleaseConfig(),
+			t.TempDir(),
+			nil,
+			claims,
+			[]beads.Store{store, store},
+			nil, nil, nil, nil, nil,
+		)
+		if took := time.Since(start); took < 2*store.delay {
+			t.Fatalf("sweep took %s, want at least %s: the slow listings did not run between the releases", took, 2*store.delay)
+		}
+		rec := events.NewFake()
+		emitDeadAssigneeReopenedEvents(rec, claims, released, time.Now())
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(probed) != 2 || probed[0] != first || probed[1] != second {
+			t.Fatalf("probed %v, want both work dirs %s and %s: sweep work spent the probe budget", probed, first, second)
+		}
+		for _, c := range claims {
+			got, err := mem.Get(c.ID)
+			if err != nil {
+				t.Fatalf("get %s: %v", c.ID, err)
+			}
+			assertReleasedClean(t, got, salvageEvents(t, rec))
+		}
+	})
+}
+
+// addOrphanSeat adds another seat of env's pool, sessionName, holding one
+// open claim routed to the pool with workMeta, and returns both beads.
+func addOrphanSeat(t *testing.T, env *closeOrphanEnv, sessionName string, workMeta map[string]string) (seat, claim beads.Bead) {
+	t.Helper()
+	meta := maps.Clone(env.session.Metadata)
+	meta["session_name"] = sessionName
+	seat, err := env.store.Create(beads.Bead{Title: "polecat", Type: session.BeadType, Labels: []string{session.LabelSession}, Metadata: meta})
+	if err != nil {
+		t.Fatalf("create seat %s: %v", sessionName, err)
+	}
+	claimMeta := map[string]string{beadmeta.RoutedToMetadataKey: "repo/polecat"}
+	maps.Copy(claimMeta, workMeta)
+	claim, err = env.store.Create(beads.Bead{Title: "assigned work", Status: "open", Assignee: sessionName, Metadata: claimMeta})
+	if err != nil {
+		t.Fatalf("create claim of %s: %v", sessionName, err)
+	}
+	return seat, claim
+}
+
+// Covers AC-3 on the legacy reconciler: the orphan-close tie-breaks of one
+// tick share one custody budget. A tick that closes two orphaned seats whose
+// work dirs hang probes once in all, not once per seat, and still gives both
+// claims back, stamped and announced indeterminate.
+func TestReleaseCustody_LegacyOrphanClosesShareOneTickBudget(t *testing.T) {
+	shrinkCustodyBound(t, 200*time.Millisecond)
+	hung := stubHungCustodyProbe(t)
+	env := newCloseOrphanEnv(t)
+	env.cfg.Agents[0].MaxActiveSessions = intPtr(2)
+	firstDir := t.TempDir()
+	if err := env.store.SetMetadata(env.work.ID, "gc.work_dir", firstDir); err != nil {
+		t.Fatalf("set work dir: %v", err)
+	}
+	seat, claim := addOrphanSeat(t, env, "polecat-2", map[string]string{"gc.work_dir": t.TempDir()})
+	dirs := map[string]string{env.work.ID: firstDir, claim.ID: claim.Metadata["gc.work_dir"]}
+	rec := events.NewFake()
+	cr := &CityRuntime{
+		cityPath: env.cityDir, cityName: "trace-town", cfg: env.cfg, sp: env.sp, standaloneCityStore: env.store,
+		sessionDrains: newDrainTracker(), rec: rec, stdout: io.Discard, stderr: io.Discard,
+	}
+
+	cr.beadReconcileTick(context.Background(), cr.newSeatWork(), DesiredStateResult{State: map[string]TemplateParams{}, AssignedWorkBeads: []beads.Bead{env.get(t, env.work.ID), claim}},
+		newSessionBeadSnapshot([]beads.Bead{env.session, seat}), nil, false)
+
+	if probed := hung.probed(); len(probed) != 1 {
+		t.Fatalf("probed %v, want one probe for the tick: each orphan close took its own budget", probed)
+	}
+	evs := salvageEvents(t, rec)
+	for id, dir := range dirs {
+		got := env.get(t, id)
+		var mine []salvageEventPayload
+		for _, e := range evs {
+			if e.BeadID == id {
+				mine = append(mine, e)
+			}
+		}
+		assertReleasedWithSalvage(t, got, mine, dir, "indeterminate")
 	}
 }
 
@@ -712,12 +1140,18 @@ func TestReleaseCustody_LostReleaseLeavesTheNewHolderUntouched(t *testing.T) {
 	}
 }
 
-// failingReleaseStore answers the conditional release with a backend error.
+// failingReleaseStore answers every release write with a backend error: the
+// conditional release, and the fenced write a stamped release takes.
 type failingReleaseStore struct{ *beads.MemStore }
 
 // ReleaseIfCurrent fails as a store write would.
 func (failingReleaseStore) ReleaseIfCurrent(string, string) (bool, error) {
 	return false, errors.New("release write failed")
+}
+
+// UpdateIfMatch fails as a store write would.
+func (failingReleaseStore) UpdateIfMatch(string, int64, beads.UpdateOpts) error {
+	return errors.New("release write failed")
 }
 
 // Covers AC-4: a release whose write fails gives nothing back, so it stamps

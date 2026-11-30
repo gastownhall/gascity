@@ -40,6 +40,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database gc reports as current, and its own message names the schema it
   needs.
 
+- **The closed-bead worktree reaper now also judges worktrees outside the
+  city's worktree root.** A worktree a rig's repository registers anywhere
+  else, such as an agent home's `worktrees/<bead>`, is removed once its bead
+  is closed, but only when that bead's `gc.work_dir`, `work_dir` or
+  `gc.salvage_work_dir` names the tree and the tree passes every existing
+  gate (the age quarantine, the borrow veto, no live process or session, and
+  a clean tree with nothing its removal would orphan). The clean check, in
+  the root too, now counts the untracked files and submodule changes that
+  the repository's `status.showUntrackedFiles`, `submodule.<name>.ignore` or
+  `diff.ignoreSubmodules` setting hides from `git status`, so a tree that
+  `git status` shows clean can be kept as `unsafe git state`. A tree whose
+  name carries no bead ID, whose bead lookup failed or belongs to another
+  repository's rig, or that its closed bead does not name is kept and
+  reported with a `bead.worktree.reap_skipped` event. A city that already runs
+  `auto_reap_closed_bead_worktrees = true` validated only the in-root
+  would-reap set: when you upgrade it, set that key to false and
+  `auto_reap_closed_bead_worktrees_dry_run = true` for one pass (dry-run is
+  ignored while real removal is on), review the out-of-root trees in the
+  would-reap set with `gc events`, then turn real removal back on.
+
 - **New cities are born split.** `gc init` now writes a `[storage]` section
   that keeps work in the work ledger and puts the five infrastructure classes
   (graph, sessions, messaging, orders, nudges) in one SQLite store under
