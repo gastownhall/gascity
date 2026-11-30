@@ -423,3 +423,38 @@ func TestBeadOutcomeFailedFailsClosedForScopeBodies(t *testing.T) {
 		})
 	}
 }
+
+// TestFanoutRecordsTheVerdictOnABareClosedScopeBody covers a scope whose last
+// open member is a fanout (no scope-check) while its body was closed out of
+// band: the fanout's close must record the body's verdict rather than adopt
+// the bare close as an earlier settle of its own.
+func TestFanoutRecordsTheVerdictOnABareClosedScopeBody(t *testing.T) {
+	f := newScopedFanoutFixture(t, emptyFanoutSource)
+	rootID := f.fanout.Metadata[beadmeta.RootBeadIDMetadataKey]
+	teardown := mustCreateWorkflowBead(t, f.store, beads.Bead{Title: "cleanup-worktree", Type: "task", Metadata: map[string]string{
+		beadmeta.RootBeadIDMetadataKey: rootID,
+		beadmeta.StepRefMetadataKey:    "demo.cleanup-worktree",
+	}})
+	mustDepAdd(t, f.store, teardown.ID, f.body.ID, "blocks")
+	if err := f.store.Close(f.body.ID); err != nil {
+		t.Fatalf("force-closing body %s: %v", f.body.ID, err)
+	}
+	assertNotReady(t, f.store, rootID, teardown.ID)
+
+	result, err := ProcessControl(beadstest.Graph(f.store), mustGetBead(t, f.store, f.fanout.ID), ProcessOptions{Work: beadstest.Work(f.store)})
+	if err != nil {
+		t.Fatalf("ProcessControl(fanout): %v", err)
+	}
+	if result.Action == scopeSettledAction {
+		t.Fatalf("Action = %q: the fanout adopted the bare close as its own settle", result.Action)
+	}
+	if got := mustGetBead(t, f.store, f.body.ID).Metadata[beadmeta.OutcomeMetadataKey]; got != beadmeta.OutcomePass {
+		t.Fatalf("body %s gc.outcome = %q, want %q", f.body.ID, got, beadmeta.OutcomePass)
+	}
+	if fanout := mustGetBead(t, f.store, f.fanout.ID); fanout.Status != "closed" {
+		t.Fatalf("fanout status = %s, want closed", fanout.Status)
+	}
+	if !readyIDs(t, f.store)[teardown.ID] {
+		t.Fatalf("teardown %s is not Ready after the scope body got its verdict", teardown.ID)
+	}
+}

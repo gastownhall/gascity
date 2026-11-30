@@ -50,9 +50,10 @@ const (
 // For a closing member (scopeMemberClosing) the member is still open in the
 // store, so it is ignored when counting open members and its terminal copy
 // stands in for it in the snapshot; the body is closed with a forced close;
-// and a body that is already closed means this member's own earlier settle
+// and a body that has already settled means this member's own earlier settle
 // completed, so the scope is left exactly as recorded and the result's action
-// is scopeSettledAction.
+// is scopeSettledAction. A body closed without a verdict has not settled: it
+// was closed out of band, and this reconciliation records its verdict.
 func reconcileScopeForTerminalMember(store beads.GraphStore, bead beads.Bead, opts ProcessOptions, state scopeMemberState) (ControlResult, error) {
 	scopeRef := bead.Metadata[beadmeta.ScopeRefMetadataKey]
 	if scopeRef == "" {
@@ -74,8 +75,8 @@ func reconcileScopeForTerminalMember(store beads.GraphStore, bead beads.Bead, op
 	var ignoreIDs []string
 	if state == scopeMemberClosing {
 		// body was read in this invocation, and only the dispatcher closes a
-		// scope body, one control per root at a time.
-		if body.Status == "closed" {
+		// scope body, one control per root at a time, always with a verdict.
+		if scopeBodySettled(body) {
 			return ControlResult{Action: scopeSettledAction}, nil
 		}
 		closeBody = forceCloseScopeBody
@@ -129,11 +130,11 @@ func reconcileScopeForTerminalMember(store beads.GraphStore, bead beads.Bead, op
 		if err != nil {
 			return ControlResult{}, fmt.Errorf("%s: reloading scope body: %w", body.ID, err)
 		}
-		if bodyAfter.Status == "closed" {
+		if scopeBodySettled(bodyAfter) {
 			return ControlResult{}, nil
 		}
 	}
-	if state == scopeMemberClosed && viewed && body.Status == "closed" {
+	if state == scopeMemberClosed && viewed && scopeBodySettled(body) {
 		return ControlResult{}, nil
 	}
 	snapshot, err := loadSnapshot(true)
