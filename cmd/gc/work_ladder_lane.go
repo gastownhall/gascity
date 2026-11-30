@@ -181,18 +181,23 @@ func ladderPaces(cfg *config.City, cityName string, row beads.Bead) bool {
 
 // ladderNamedSeat is the routing identity of row's seat when the ladder paces
 // it as a configured named session's (gascity#8661): an open named session
-// row, not pool-managed, whose configured spec's identity is its agent's
-// routing identity (agentutil.RoutedToIdentity), so work routed to that
-// identity is the seat's to claim. Such a seat has no pool claim retry; the
-// ladder paces only its ready routed work (routedTargets), and only nudges
-// it.
+// row, not pool-managed and not a one-shot agent's (ladderOneShot), of an
+// on_demand spec whose identity is its agent's routing identity
+// (agentutil.RoutedToIdentity), so work routed to that identity is the
+// seat's to claim, running under the spec's runtime name (or the bare one a
+// row renamed in place kept, keepsRequalifiedRuntimeName). Such a seat has no
+// pool claim retry; the ladder paces only its ready routed work
+// (routedTargets), and only nudges it.
 func ladderNamedSeat(cfg *config.City, cityName string, row beads.Bead) (string, bool) {
 	if cfg == nil || strings.EqualFold(strings.TrimSpace(row.Status), "closed") || !isSessionBead(row) || !isNamedSessionBead(row) ||
-		strings.TrimSpace(row.Metadata["pool_managed"]) == "true" {
+		strings.TrimSpace(row.Metadata["pool_managed"]) == "true" || ladderOneShot(cfg, row) {
 		return "", false
 	}
 	spec, ok := findNamedSessionSpec(cfg, cityName, namedSessionIdentity(row))
-	if !ok || spec.Identity == "" || spec.Identity != agentutil.RoutedToIdentity(spec.Agent) {
+	if !ok || spec.Mode != "on_demand" || spec.Identity == "" || spec.Identity != agentutil.RoutedToIdentity(spec.Agent) {
+		return "", false
+	}
+	if strings.TrimSpace(row.Metadata["session_name"]) != spec.SessionName && !keepsRequalifiedRuntimeName(row, cfg, cityName) {
 		return "", false
 	}
 	return spec.Identity, true

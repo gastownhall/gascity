@@ -287,3 +287,100 @@ func TestWorkLadderRereadsANamedSeatsRoutedWork(t *testing.T) {
 		}
 	})
 }
+
+// AC-4. A row a `gc rig add --adopt` requalification renamed in place keeps
+// the bare runtime name it was renamed under (keepsRequalifiedRuntimeName),
+// and the ladder keeps pacing its routed work: the rename moved identities,
+// never the runtime.
+func TestWorkLadderPacesARequalifiedNamedSeat(t *testing.T) {
+	cfg := namedLadderCfg()
+	cfg.Agents[0].BindingName = "support"
+	cfg.NamedSessions[0].BindingName = "support"
+	nc := newNamedLadderCityWith(t, cfg, map[string]string{
+		namedSessionIdentityMetadata: "support." + namedLadderIdentity,
+		"alias_history":              namedLadderIdentity,
+	})
+	if want := config.NamedSessionRuntimeName("c", cfg.Workspace, namedLadderIdentity); nc.name != want {
+		t.Fatalf("runtime name %q, want the bare identity's %q", nc.name, want)
+	}
+	id := nc.route("the routed step", "support."+namedLadderIdentity)
+	nc.at(0)
+	nc.at(workladder.DefaultGrace)
+	if got := nc.nudges(); got != 1 {
+		t.Fatalf("nudges = %d, want the grace nudge for the renamed seat", got)
+	}
+	if e := nc.entry(id); e.Kind != workladder.KindRouted || e.Attempts != 1 {
+		t.Fatalf("entry %+v, want routed pacing for the renamed seat", e)
+	}
+}
+
+// AC-4. Only an eligible named seat's ready routed work is paced: an
+// always-mode or pool-managed seat, one whose spec does not route under its
+// identity, one running under another runtime name, a one-shot agent's, one
+// whose spec the config removed or whose bare identity a binding requalified
+// away gets no routed entry and no nudge, and neither does an eligible seat
+// whose only work is assigned or only its trigger stamp.
+func TestWorkLadderPacesOnlyAnEligibleNamedSeatsRoutedWork(t *testing.T) {
+	withCfg := func(edit func(*config.City)) *config.City {
+		cfg := namedLadderCfg()
+		edit(cfg)
+		return cfg
+	}
+	for _, tc := range []struct {
+		name string
+		cfg  *config.City
+		meta map[string]string
+		work func(nc *namedLadderCity) string
+		want bool
+	}{
+		{name: "eligible", want: true},
+		{name: "always mode", cfg: withCfg(func(c *config.City) { c.NamedSessions[0].Mode = "always" }), meta: map[string]string{namedSessionModeMetadata: "always"}},
+		{name: "pool managed", meta: map[string]string{"pool_managed": "true"}},
+		{name: "routes under another identity", cfg: withCfg(func(c *config.City) { c.Agents[0].PoolName = "pool" })},
+		{name: "another runtime name", meta: map[string]string{"session_name": "worker-elsewhere"}},
+		{name: "one-shot agent", cfg: withCfg(func(c *config.City) { c.Agents[0].Lifecycle = config.AgentLifecycleOneShot })},
+		// the row keeps the runtime name its identity resolved to while the
+		// spec still existed
+		{name: "spec the config removed", cfg: withCfg(func(c *config.City) { c.NamedSessions = nil })},
+		// the row still carries its pre-adoption bare identity and the
+		// runtime name that identity resolved to; its demand now routes
+		// under the binding's qualified name, not this row's bare one
+		{name: "bare identity a binding requalified away", cfg: withCfg(func(c *config.City) {
+			c.Agents[0].BindingName = "support"
+			c.NamedSessions[0].BindingName = "support"
+		})},
+		{name: "only assigned work", work: func(nc *namedLadderCity) string {
+			id := nc.routedStep("assigned to the seat")
+			who := nc.name
+			if err := nc.work.Update(id, beads.UpdateOpts{Assignee: &who}); err != nil {
+				nc.t.Fatal(err)
+			}
+			nc.routed[len(nc.routed)-1].Assignee = who
+			return id
+		}},
+		{name: "only a trigger stamp", work: func(nc *namedLadderCity) string {
+			id := nc.route("the seat's trigger", "")
+			nc.setRow(map[string]string{beadmeta.TriggerBeadIDMetadataKey: id})
+			return id
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := tc.cfg
+			if cfg == nil {
+				cfg = namedLadderCfg()
+			}
+			nc := newNamedLadderCityWith(t, cfg, tc.meta)
+			work := tc.work
+			if work == nil {
+				work = func(nc *namedLadderCity) string { return nc.routedStep("routed to the seat") }
+			}
+			id := work(nc)
+			nc.at(0)
+			nc.at(workladder.DefaultGrace)
+			nc.at(3 * workladder.DefaultGrace)
+			if got, entered := nc.nudges() > 0, nc.hasEntry(id); got != tc.want || entered != tc.want {
+				t.Fatalf("nudged %v, entry %v: want both %v", got, entered, tc.want)
+			}
+		})
+	}
+}
