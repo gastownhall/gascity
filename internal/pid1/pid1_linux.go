@@ -34,8 +34,9 @@ type reapResult struct {
 // Run starts spec's worker as the only child of the calling process, reaps
 // every child the process adopts until the worker exits, forwards each
 // forwarded signal it receives to the worker once, and returns the worker's
-// exit code, or 128 plus the signal that killed it. It returns 1, after writing the cause to spec.Stderr, when the
-// worker cannot be started or reaping fails.
+// exit code, or 128 plus the signal that killed it. It returns 1, after
+// writing the cause to spec.Stderr, when the worker cannot be started or
+// reaping fails.
 func Run(spec Spec) int {
 	// Subscribe before the worker starts, so a signal that arrives meanwhile
 	// waits in the buffer and is forwarded once the worker exists.
@@ -54,7 +55,7 @@ func Run(spec Spec) int {
 		Sys:   &syscall.SysProcAttr{Setpgid: true, Foreground: tty, Ctty: 0},
 	})
 	if err != nil {
-		fmt.Fprintf(spec.Stderr, "gc: pid-1 init: starting %s: %v\n", spec.Path, err) //nolint:errcheck // best-effort diagnostic
+		ReportStartFailure(spec.Stderr, spec.Path, err)
 		return 1
 	}
 	defer worker.Release() //nolint:errcheck // the worker is reaped below; Release only frees its handle

@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -59,5 +61,20 @@ func TestMainExitCodeStaysInProcessWhenNotPID1(t *testing.T) {
 	}
 	if stdout.Len() == 0 {
 		t.Fatalf("version printed nothing: the command did not run in-process\nstderr:\n%s", stderr.String())
+	}
+}
+
+// When gc cannot resolve its own executable it cannot start a worker, so it
+// reports the cause and the external-init remedy and fails.
+func TestRunPID1InitReportsUnresolvableExecutable(t *testing.T) {
+	unresolvable := func() (string, error) { return "", errors.New("readlink /proc/self/exe: no such file") }
+	var stderr bytes.Buffer
+	if code := runPID1InitWith(unresolvable, []string{"gc", "supervisor", "run"}, &stderr); code == 0 {
+		t.Fatalf("runPID1InitWith(unresolvable executable) = 0, want non-zero")
+	}
+	for _, want := range []string{"readlink /proc/self/exe: no such file", "docker run --init", "tini"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr = %q, want it to contain %q", stderr.String(), want)
+		}
 	}
 }

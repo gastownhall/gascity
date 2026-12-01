@@ -15,7 +15,10 @@
 // already; Run works under a subreaper too, which is how its tests run it.
 package pid1
 
-import "io"
+import (
+	"fmt"
+	"io"
+)
 
 // Spec describes the worker that Run starts and supervises.
 type Spec struct {
@@ -27,4 +30,12 @@ type Spec struct {
 	Env []string
 	// Stderr receives the init's own diagnostics.
 	Stderr io.Writer
+}
+
+// ReportStartFailure writes to w why the init could not start the worker at
+// path and how to run gc without its built-in init. With no worker there is
+// nothing to supervise, and running in-process instead would leave the
+// namespace's orphans unreaped, so the caller exits non-zero.
+func ReportStartFailure(w io.Writer, path string, err error) {
+	fmt.Fprintf(w, "gc: pid-1 init: starting %s: %v; orphaned processes would not be reaped; run gc under an init (docker run --init, tini)\n", path, err) //nolint:errcheck // best-effort diagnostic
 }
