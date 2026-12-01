@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -15,12 +16,11 @@ import (
 	"github.com/gastownhall/gascity/internal/session"
 )
 
-// mailRecipientCity is a file-store city holding three sessions of template
-// loial: the holder of the bare address "loial", an asleep sibling and an
-// active sibling. holderState sets the holder's persisted state; "-" leaves
-// the state key off (a legacy row).
+// mailRecipientCity is the three sessions of template loial in the file-store
+// city newMailRecipientCity makes current (GC_CITY): the holder of the bare
+// address "loial", an asleep sibling and an active sibling. holderState sets
+// the holder's persisted state; "-" leaves the state key off (a legacy row).
 type mailRecipientCity struct {
-	path   string
 	holder beads.Bead
 	asleep beads.Bead
 	active beads.Bead
@@ -60,30 +60,55 @@ func newMailRecipientCity(t *testing.T, holderState string) mailRecipientCity {
 	if holderState != "-" {
 		holderMeta["state"] = holderState
 	}
-	city := mailRecipientCity{path: cityPath}
+	var city mailRecipientCity
 	city.holder = create(holderMeta)
 	city.asleep = create(map[string]string{"session_name": "loial-w1", "template": "loial", "state": string(session.StateAsleep)})
 	city.active = create(map[string]string{"session_name": "loial-w2", "template": "loial", "state": string(session.StateActive)})
 	return city
 }
 
+// mailRecipientSendResult is the part of a gc mail send --json result the
+// recipient tests read, decoded by its wire names.
+type mailRecipientSendResult struct {
+	ID      string `json:"id"`
+	Message struct {
+		ID string `json:"id"`
+		To string `json:"to"`
+	} `json:"message"`
+	Recipient *struct {
+		SessionID string `json:"session_id"`
+		Live      bool   `json:"live"`
+	} `json:"recipient"`
+}
+
+// sendMailToLoialJSON sends to the address loial with --json and returns the
+// decoded result and stderr, failing unless the result names one stored
+// message addressed to loial. It reads the message from the result, not from
+// the store: the split-strict gate's work view does not hold mail.
+func sendMailToLoialJSON(t *testing.T) (mailRecipientSendResult, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	code := cmdMailSendJSON([]string{"loial", "body"}, false, false, "human", "", "", "", "", true, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("cmdMailSendJSON() = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	var result mailRecipientSendResult
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		t.Fatalf("decoding %q: %v", stdout.String(), err)
+	}
+	if result.Message.To != "loial" {
+		t.Fatalf("message.to = %q, want the holder's mailbox address loial; stdout=%s", result.Message.To, stdout.String())
+	}
+	if result.Message.ID == "" || result.ID != result.Message.ID {
+		t.Fatalf("id = %q, message.id = %q, want the stored message's ID in both; stdout=%s", result.ID, result.Message.ID, stdout.String())
+	}
+	return result, stderr.String()
+}
+
 func TestCmdMailSendWarnsWhenRecipientSessionAsleep(t *testing.T) {
 	city := newMailRecipientCity(t, string(session.StateAsleep))
 
-	var stdout, stderr bytes.Buffer
-	code := cmdMailSend([]string{"loial", "body"}, false, false, "human", "", "", "", &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("cmdMailSend() = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
-	}
-
-	msg := mailSendTestFindMessage(t, city.path)
-	if msg.Assignee != "loial" {
-		t.Fatalf("stored assignee = %q, want the holder's mailbox address loial", msg.Assignee)
-	}
-	if want := "Sent message " + msg.ID + " to loial\n"; stdout.String() != want {
-		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
-	}
-	warn := stderr.String()
+	_, warn := sendMailToLoialJSON(t)
 	for _, want := range []string{city.holder.ID, "asleep", city.active.ID, "loial-w2"} {
 		if !strings.Contains(warn, want) {
 			t.Fatalf("stderr = %q, want it to name %q", warn, want)
@@ -105,17 +130,14 @@ func TestCmdMailSendNoRecipientWarningForLiveStates(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			city := newMailRecipientCity(t, state)
 
-			var stdout, stderr bytes.Buffer
-			code := cmdMailSend([]string{"loial", "body"}, false, false, "human", "", "", "", &stdout, &stderr)
-			if code != 0 {
-				t.Fatalf("cmdMailSend() = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+			sent, warn := sendMailToLoialJSON(t)
+			// The lookup ran and found the holder live, so the missing warning
+			// below is not a failed lookup's silence.
+			if sent.Recipient == nil || sent.Recipient.SessionID != city.holder.ID || !sent.Recipient.Live {
+				t.Fatalf("recipient = %+v, want live holder %s", sent.Recipient, city.holder.ID)
 			}
-			msg := mailSendTestFindMessage(t, city.path)
-			if want := "Sent message " + msg.ID + " to loial\n"; stdout.String() != want {
-				t.Fatalf("stdout = %q, want %q", stdout.String(), want)
-			}
-			if strings.Contains(stderr.String(), "gc mail send: warning: recipient") || strings.Contains(stderr.String(), city.holder.ID) {
-				t.Fatalf("stderr = %q, want no recipient warning for holder state %q", stderr.String(), state)
+			if strings.Contains(warn, "gc mail send: warning: recipient") || strings.Contains(warn, city.holder.ID) {
+				t.Fatalf("stderr = %q, want no recipient warning for holder state %q", warn, state)
 			}
 		})
 	}
@@ -128,6 +150,9 @@ func TestCmdMailSendAsleepRecipientWithoutNotifySuggestsNotify(t *testing.T) {
 	code := cmdMailSend([]string{"loial", "body"}, false, false, "human", "", "", "", &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdMailSend() = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if !regexp.MustCompile(`^Sent message \S+ to loial\n$`).MatchString(stdout.String()) {
+		t.Fatalf("stdout = %q, want only the sent confirmation to loial; the warning belongs on stderr", stdout.String())
 	}
 	for _, want := range []string{"Unread mail alone does not wake it", "pass --notify to request a wake"} {
 		if !strings.Contains(stderr.String(), want) {
