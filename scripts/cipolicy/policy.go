@@ -361,11 +361,11 @@ const (
 	// entry or permission (permissions stay contents: read), and the
 	// selectors, -count=1, filters and timeouts are unchanged.
 	//
-	// Bumped again (native lane release mode, ga-c9fooii1 ruling): one env var
-	// (CGO_ENABLED=0) and one header field (cgo=$(go env CGO_ENABLED)) on the
-	// windows-lane-test native step; no new job, trigger, needs entry or
-	// permission.
-	expectedCIExecutionHash     = "3a417c8208df1bdb389247cac8093840e4373a3703c52d419eb99b96d7859f84"
+	// Bumped again (native lane release mode, ga-c9fooii1 ruling): one job-level
+	// env var (CGO_ENABLED=0) on windows-lane-test, plus one header field
+	// (cgo=$(go env CGO_ENABLED)) in its allowlist step; no new job, trigger,
+	// needs entry or permission.
+	expectedCIExecutionHash     = "7a0fd9d82900314f3d44a11e61985692b728d7a34f4744a62a24d5565f7f36cc"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,
