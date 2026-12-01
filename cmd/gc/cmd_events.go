@@ -1667,9 +1667,11 @@ func streamCityEvents(ctx context.Context, client *genclient.ClientWithResponses
 		if !reconnect {
 			return exitCode
 		}
-		// Delivered a frame this session? Reset backoff so a long-lived
-		// connection that finally drops retries quickly, not at max.
-		if newSeq > resumeSeq {
+		// The position moved this session (delivered a frame, or a
+		// stream_reset rebased it downward)? Adopt it — a lowered cursor
+		// must survive the reconnect too — and reset backoff so a
+		// long-lived connection that finally drops retries quickly.
+		if newSeq != resumeSeq {
 			resumeSeq = newSeq
 			attempt = 0
 		}
@@ -1733,6 +1735,19 @@ func streamCityEventsOnce(ctx context.Context, client *genclient.ClientWithRespo
 			return 1, lastSeq, false
 		}
 		if frame.Event == "heartbeat" || strings.TrimSpace(frame.Data) == "" {
+			continue
+		}
+		if frame.Event == "stream_reset" {
+			var reset genclient.EventStreamResetEvent
+			if err := json.Unmarshal([]byte(frame.Data), &reset); err != nil {
+				fmt.Fprintf(stderr, "gc events: stream_reset decode: %v\n", err) //nolint:errcheck
+				return 1, lastSeq, false
+			}
+			// Replace, don't max: the log cannot serve the old position,
+			// so events after it would be dropped on every reconnect.
+			lastSeq = uint64(reset.ResumeSeq)
+			fmt.Fprintf(stderr, "gc events: stream reset (%s): resuming from seq %d instead of %d; state may be incomplete\n", //nolint:errcheck
+				reset.Reason, reset.ResumeSeq, reset.RequestedSeq)
 			continue
 		}
 		if frame.Event != "" && frame.Event != "event" {
@@ -1837,6 +1852,30 @@ func streamSupervisorEventsOnce(ctx context.Context, client *genclient.ClientWit
 				lastCursor = frame.ID
 				cursors = events.ParseCursor(lastCursor)
 			}
+			continue
+		}
+		if frame.Event == "stream_reset" {
+			var reset genclient.TaggedEventStreamResetEvent
+			if err := json.Unmarshal([]byte(frame.Data), &reset); err != nil {
+				fmt.Fprintf(stderr, "gc events: stream_reset decode: %v\n", err) //nolint:errcheck
+				return 1, lastCursor, false
+			}
+			// The frame id carries the rebased composite cursor; only the
+			// named city's position cannot be honored. Adopt the rebased
+			// component (replace, don't max) so that city's later events
+			// are not dropped on every reconnect.
+			if strings.TrimSpace(frame.ID) != "" {
+				lastCursor = frame.ID
+				cursors = events.ParseCursor(lastCursor)
+			} else if reset.City != "" {
+				if cursors == nil {
+					cursors = map[string]uint64{}
+				}
+				cursors[reset.City] = uint64(reset.ResumeSeq)
+				lastCursor = events.FormatCursor(cursors)
+			}
+			fmt.Fprintf(stderr, "gc events: stream reset for city %s (%s): resuming it from seq %d instead of %d; its state may be incomplete\n", //nolint:errcheck
+				reset.City, reset.Reason, reset.ResumeSeq, reset.RequestedSeq)
 			continue
 		}
 		if frame.Event != "" && frame.Event != "tagged_event" {

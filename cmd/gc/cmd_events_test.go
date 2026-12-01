@@ -2060,3 +2060,163 @@ func TestEventsTestServerIgnoresAForeignLoopbackProbe(t *testing.T) {
 		t.Fatalf("probe status = %d, want 404", resp.StatusCode)
 	}
 }
+
+// writeSSEFrames writes raw SSE frames to w and flushes them.
+func writeSSEFrames(t *testing.T, w http.ResponseWriter, frames ...string) {
+	t.Helper()
+	for _, frame := range frames {
+		if _, err := io.WriteString(w, frame); err != nil {
+			t.Fatalf("write SSE frame: %v", err)
+		}
+	}
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+// TestStreamCityEventsOnceAdoptsStreamReset pins the CLI half of the
+// #7649 contract: a stream_reset frame lowers the CLI's resume cursor to the
+// rebased resume_seq (a replace, not a max), the notice goes to stderr only,
+// and the events after the reset are delivered.
+func TestStreamCityEventsOnceAdoptsStreamReset(t *testing.T) {
+	server := newEventsTestServer(t, testEventRoutes{
+		cityStream: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSEFrames(t, w,
+				"id: 2\n"+
+					"event: stream_reset\n"+
+					"data: {\"reason\":\"cursor_ahead\",\"requested_seq\":50,\"resume_seq\":2,\"head_seq\":2}\n\n",
+				"event: event\n"+
+					"data: {\"seq\":3,\"type\":\"bead.created\",\"ts\":\"2026-01-01T00:00:00Z\",\"actor\":\"tester\"}\n\n",
+			)
+		},
+	})
+	defer server.Close()
+
+	client, err := genclient.NewClientWithResponses(server.URL)
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	code, newSeq, reconnect := streamCityEventsOnce(context.Background(), client, "mc-city", 50, "", nil, false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("streamCityEventsOnce = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if !reconnect {
+		t.Fatal("want reconnect=true after a clean EOF in follow mode")
+	}
+	// The reset rebases the cursor to 2; the delivered event advances it to 3.
+	// Without the adoption the stale 50 survives and seq 3 is the last thing
+	// the client ever sees.
+	if newSeq != 3 {
+		t.Fatalf("newSeq = %d, want 3 (reset resume_seq 2, then event seq 3)", newSeq)
+	}
+	if !strings.Contains(stdout.String(), `"seq":3`) {
+		t.Fatalf("stdout = %q, want the seq-3 event delivered after the reset", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "stream reset") {
+		t.Fatalf("stderr = %q, want a stream-reset notice", stderr.String())
+	}
+}
+
+// TestStreamCityEventsReconnectsAtRebasedSeq pins the reconnect half: a cursor
+// the server rebased downward must survive the reconnect loop, so the next
+// connection resumes at resume_seq, not at the stale higher cursor.
+func TestStreamCityEventsReconnectsAtRebasedSeq(t *testing.T) {
+	var connections int
+	server := newEventsTestServer(t, testEventRoutes{
+		cityStream: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			switch connections {
+			case 0:
+				connections++
+				if got := r.URL.Query().Get("after_seq"); got != "50" {
+					t.Errorf("first connection after_seq = %q, want 50", got)
+				}
+				// The log cannot honor 50; the reset rebases to 2.
+				writeSSEFrames(t, w,
+					"id: 2\n"+
+						"event: stream_reset\n"+
+						"data: {\"reason\":\"cursor_ahead\",\"requested_seq\":50,\"resume_seq\":2,\"head_seq\":2}\n\n")
+			default:
+				connections++
+				if got := r.URL.Query().Get("after_seq"); got != "2" {
+					t.Fatalf("reconnect after_seq = %q, want the rebased 2", got)
+				}
+				ticker := time.NewTicker(20 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-r.Context().Done():
+						return
+					case <-ticker.C:
+						writeSSEFrames(t, w,
+							"event: heartbeat\n"+
+								"data: {\"timestamp\":\"2026-01-01T00:00:00Z\"}\n\n")
+					}
+				}
+			}
+		},
+	})
+	defer server.Close()
+
+	client, err := genclient.NewClientWithResponses(server.URL)
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	code := streamCityEvents(ctx, client, "mc-city", 50, "", nil, false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("streamCityEvents = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if connections < 2 {
+		t.Fatalf("got %d connections, want the rebased cursor to drive a reconnect at after_seq=2", connections)
+	}
+}
+
+// TestStreamSupervisorEventsOnceAdoptsStreamResetForCity pins the supervisor
+// half: a city-scoped stream_reset re-anchors the composite cursor from the
+// frame id, names the city on stderr, and the city's later events advance the
+// rebased component instead of dying at the stale position.
+func TestStreamSupervisorEventsOnceAdoptsStreamResetForCity(t *testing.T) {
+	server := newEventsTestServer(t, testEventRoutes{
+		supervisorStream: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			writeSSEFrames(t, w,
+				"id: alpha:2\n"+
+					"event: stream_reset\n"+
+					"data: {\"city\":\"alpha\",\"reason\":\"cursor_ahead\",\"requested_seq\":50,\"resume_seq\":2,\"head_seq\":2}\n\n",
+				"event: tagged_event\n"+
+					"data: {\"city\":\"alpha\",\"seq\":3,\"type\":\"bead.created\",\"ts\":\"2026-01-01T00:00:00Z\",\"actor\":\"tester\"}\n\n",
+			)
+		},
+	})
+	defer server.Close()
+
+	client, err := genclient.NewClientWithResponses(server.URL)
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	code, cursor, reconnect := streamSupervisorEventsOnce(context.Background(), client, "alpha:50", "", nil, false, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("streamSupervisorEventsOnce = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if !reconnect {
+		t.Fatal("want reconnect=true after a clean EOF in follow mode")
+	}
+	// The reset re-anchors alpha at 2, and the delivered event advances it to
+	// 3. Without the adoption the stale alpha:50 survives and alpha's new
+	// events are dropped by the next reconnect.
+	if cursor != "alpha:3" {
+		t.Fatalf("cursor = %q, want alpha:3 (rebased to 2, then advanced by event seq 3)", cursor)
+	}
+	if !strings.Contains(stderr.String(), "alpha") {
+		t.Fatalf("stderr = %q, want the reset notice to name city alpha", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"seq":3`) {
+		t.Fatalf("stdout = %q, want the seq-3 event delivered after the reset", stdout.String())
+	}
+}
