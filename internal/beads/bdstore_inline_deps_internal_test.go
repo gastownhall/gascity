@@ -81,9 +81,11 @@ func (f *fakeBdLedger) run(_, name string, args ...string) ([]byte, error) {
 	case isBlockerLookup(append([]string{name}, args...)) && f.closedReadRefusal != "":
 		return nil, errors.New(f.closedReadRefusal)
 	case args[0] == "list":
+		// --include-infra lifts bd list's wisps-plane suppression.
 		ids := bdListIDFilter(args)
+		includeEphemeral := slices.Contains(args, "--include-infra")
 		return f.renderRows(func(r bdLedgerRow) bool {
-			return !r.ephemeral && (all || !r.closed) && !r.offscope && (len(ids) == 0 || ids[r.id])
+			return (includeEphemeral || !r.ephemeral) && (all || !r.closed) && !r.offscope && (len(ids) == 0 || ids[r.id])
 		})
 	case args[0] == "query" && len(args) > 2 && strings.HasPrefix(args[2], `ephemeral=true AND id="`):
 		// The wisp-tier exact-ID clause BdStore.blockerStatuses confirms a

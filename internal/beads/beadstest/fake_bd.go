@@ -262,7 +262,11 @@ func (f *FakeBd) list(flags map[string][]string) ([]byte, error) {
 	if v, ok := lastFlag(flags, "--id"); ok {
 		query.IDs = splitBdIDList(v)
 	}
-	// TierIssues: like bd list, never an ephemeral row.
+	// bd list hides wisps-plane (ephemeral) rows unless --include-infra
+	// lifts that suppression; BdStore always sends it.
+	if _, ok := flags["--include-infra"]; ok {
+		query.TierMode = beads.TierBoth
+	}
 	found, err := f.store.List(query)
 	if err != nil {
 		return nil, err
