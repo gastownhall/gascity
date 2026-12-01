@@ -912,6 +912,14 @@ func TestBeadsProxiedDefaultInit(t *testing.T) {
 		assertDoctorReportsBdOwnedProxiedStore(t, p.city, "a fresh proxied city")
 	})
 
+	t.Run("bd-front-door", func(t *testing.T) {
+		// The quickstart's own finish line (#5673): a fresh default init is
+		// only done when the ordinary bd front door works against the store
+		// it produced. createBead drives `gc bd create`, `list` and `show`
+		// and fails on the first one that does not round-trip.
+		p.createBead(t)
+	})
+
 	t.Run("bd-forks-are-counted", func(t *testing.T) {
 		// The instrument, proved on this city.
 		//
