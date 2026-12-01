@@ -1653,7 +1653,7 @@ func doConvoyStatusFallback(cityPath, convoyID, reason string, jsonOut bool, std
 		if store == nil {
 			return convoyStatusRead{}, code
 		}
-		return readConvoyStatus(convoyID, store.Get, func(id string) ([]beads.Bead, error) {
+		return readConvoyStatus(ctx, phase, convoyID, store.Get, func(id string) ([]beads.Bead, error) {
 			return listConvoyChildren(store, id, true)
 		}, stderr)
 	})
@@ -1673,7 +1673,7 @@ func doConvoyStatusWithJSON(store beads.Store, args []string, jsonOut bool, stdo
 		fmt.Fprintln(stderr, "gc convoy status: missing convoy ID") //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	read, code := readConvoyStatus(args[0], store.Get, func(id string) ([]beads.Bead, error) {
+	read, code := readConvoyStatus(context.Background(), nil, args[0], store.Get, func(id string) ([]beads.Bead, error) {
 		return listConvoyChildren(store, id, true)
 	}, stderr)
 	if !read.ok {
@@ -1691,8 +1691,14 @@ type convoyStatusRead struct {
 }
 
 // readConvoyStatus reads convoy id with get and its members with members,
-// reporting a failure on stderr.
-func readConvoyStatus(id string, get func(id string) (beads.Bead, error), members func(id string) ([]beads.Bead, error), stderr io.Writer) (convoyStatusRead, int) {
+// reporting a failure on stderr. It records each read in phase and starts no
+// read once ctx is done.
+func readConvoyStatus(ctx context.Context, phase *localReadPhase, id string, get func(id string) (beads.Bead, error), members func(id string) ([]beads.Bead, error), stderr io.Writer) (convoyStatusRead, int) {
+	if err := ctx.Err(); err != nil {
+		fmt.Fprintf(stderr, "gc convoy status: %v\n", err) //nolint:errcheck // best-effort stderr
+		return convoyStatusRead{}, 1
+	}
+	phase.set("reading convoy " + id)
 	convoy, err := get(id)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc convoy status: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -1702,6 +1708,11 @@ func readConvoyStatus(id string, get func(id string) (beads.Bead, error), member
 		fmt.Fprintf(stderr, "gc convoy status: bead %s is not a convoy\n", id) //nolint:errcheck // best-effort stderr
 		return convoyStatusRead{}, 1
 	}
+	if err := ctx.Err(); err != nil {
+		fmt.Fprintf(stderr, "gc convoy status: %v\n", err) //nolint:errcheck // best-effort stderr
+		return convoyStatusRead{}, 1
+	}
+	phase.set("listing members of " + id)
 	children, err := members(id)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc convoy status: %v\n", err) //nolint:errcheck // best-effort stderr

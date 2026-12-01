@@ -123,3 +123,59 @@ func TestConvoyStatusLocalLegTimesOutOnBlockedStoreOpen(t *testing.T) {
 		}
 	}
 }
+
+// memberListBlockingStore is a MemStore whose member listing (List by parent)
+// blocks until gate closes.
+type memberListBlockingStore struct {
+	*beads.MemStore
+	gate <-chan struct{}
+}
+
+func (s *memberListBlockingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if query.ParentID != "" {
+		<-s.gate
+	}
+	return s.MemStore.List(query)
+}
+
+// TestConvoyStatusLocalLegTimesOutOnBlockedMemberListing pins that the
+// deadline covers the reads after the store resolves, and that the diagnostic
+// names the read that stalled.
+func TestConvoyStatusLocalLegTimesOutOnBlockedMemberListing(t *testing.T) {
+	cityPath := writeConvoyTestCity(t)
+	t.Setenv("GC_DEBUG", "")
+	abandoned := stubLocalReadDeadline(t)
+
+	gate := make(chan struct{})
+	store := &memberListBlockingStore{MemStore: beads.NewMemStore(), gate: gate}
+	convoy, err := store.Create(beads.Bead{Title: "sprint", Type: "convoy"})
+	if err != nil {
+		t.Fatalf("seed convoy: %v", err)
+	}
+	restore := openStoreFactoryForCity
+	openStoreFactoryForCity = func(context.Context, beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
+		return beads.StoreOpenResult{Store: store}, nil
+	}
+	t.Cleanup(func() {
+		close(gate)
+		select {
+		case <-abandoned:
+		case <-time.After(convoyStatusReturnSlack):
+		}
+		openStoreFactoryForCity = restore
+	})
+
+	got := runConvoyStatusBounded(t, func(stdout, stderr io.Writer) int {
+		return routeConvoyStatus(cityPath, convoy.ID, nil, "controller-down", true, stdout, stderr)
+	})
+
+	if got.code != 1 {
+		t.Fatalf("exit = %d, want 1; stderr=%q", got.code, got.stderr)
+	}
+	if got.stdout != "" {
+		t.Errorf("stdout = %q, want nothing", got.stdout)
+	}
+	if want := "while listing members of " + convoy.ID; !strings.Contains(got.stderr, want) {
+		t.Errorf("stderr missing %q:\n%s", want, got.stderr)
+	}
+}
