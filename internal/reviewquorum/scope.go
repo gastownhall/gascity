@@ -150,8 +150,8 @@ func laneCoverageFailure(scope ReviewScope, result LaneResult) (string, string) 
 	default:
 		return FailureClassHard, "unknown_verdict_value"
 	}
-	if class, reason := ClassifyFailure(lane.FailureClass, lane.FailureReason); class != FailureClassNone {
-		return class, reason
+	if class, _ := ClassifyFailure(lane.FailureClass, lane.FailureReason); class != FailureClassNone {
+		return FailureClassHard, "completed_lane_failure_metadata_invalid"
 	}
 	if reason := pinnedReviewEvidenceFailure(scope, lane); reason != "" {
 		return FailureClassHard, reason

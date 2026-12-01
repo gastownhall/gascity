@@ -76,6 +76,7 @@ func TestReviewQuorumWorkflow(t *testing.T) {
 		{name: "unknown mutation field", verdict: "blocked", failureClass: "hard", failureReason: "lane_mutations_delta_invalid"},
 		{name: "reported mutation", verdict: "blocked", failureClass: "hard", failureReason: "read_only_mutation_detected"},
 		{name: "review rejected", verdict: "fail", failureClass: "hard", failureReason: "lane_failed"},
+		{name: "rejection with transient metadata", verdict: "blocked", failureClass: "hard", failureReason: "completed_lane_failure_metadata_invalid"},
 		{name: "shared session", verdict: "blocked", failureClass: "hard", failureReason: "reviewer_session_reused"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -195,6 +196,8 @@ func TestReviewQuorumWorkflow(t *testing.T) {
 						laneOutput.MutationsDelta.Changed = []reviewquorum.StatusEntry{{Path: "a.go", Status: "M"}}
 					case "review rejected":
 						laneOutput.Verdict = "fail"
+					case "rejection with transient metadata":
+						laneOutput.Verdict, laneOutput.FailureClass, laneOutput.FailureReason = "fail", "transient", "rate_limited"
 					case "blocked output":
 						laneOutput.Verdict, laneOutput.FailureClass, laneOutput.FailureReason = "blocked", "transient", "rate_limited"
 					case "blocked with mutation":
