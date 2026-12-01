@@ -304,3 +304,67 @@ func TestDoMailSendRecipientLookupErrorIsReportedNotFatal(t *testing.T) {
 		})
 	}
 }
+
+func TestCmdMailSendNoRecipientReportForHumanAllOrDedup(t *testing.T) {
+	calls := 0
+	original := mailRecipientDescriberFor
+	t.Cleanup(func() { mailRecipientDescriberFor = original })
+	mailRecipientDescriberFor = func(*session.Store) mailRecipientDescriber {
+		return func(address string) (session.MailboxRecipient, error) {
+			calls++
+			return asleepRecipient(address)
+		}
+	}
+	assertNoReport := func(t *testing.T, stdout, stderr string) {
+		t.Helper()
+		if calls != 0 {
+			t.Fatalf("recipient lookups = %d, want 0", calls)
+		}
+		if strings.Contains(stderr, "warning: recipient") || strings.Contains(stderr, "state of recipient") {
+			t.Fatalf("stderr = %q, want no recipient warning", stderr)
+		}
+		if strings.Contains(stdout, `"recipient"`) {
+			t.Fatalf("stdout = %q, want no recipient field", stdout)
+		}
+	}
+
+	t.Run("human", func(t *testing.T) {
+		calls = 0
+		newMailRecipientCity(t, string(session.StateAsleep))
+		var stdout, stderr bytes.Buffer
+		if code := cmdMailSendJSON([]string{"human", "body"}, false, false, "loial", "", "", "", "", true, &stdout, &stderr); code != 0 {
+			t.Fatalf("cmdMailSendJSON(human) = %d, want 0; stderr=%s", code, stderr.String())
+		}
+		assertNoReport(t, stdout.String(), stderr.String())
+	})
+
+	t.Run("all", func(t *testing.T) {
+		calls = 0
+		newMailRecipientCity(t, string(session.StateAsleep))
+		var stdout, stderr bytes.Buffer
+		if code := cmdMailSendJSON([]string{"broadcast"}, false, true, "human", "", "", "", "", true, &stdout, &stderr); code != 0 {
+			t.Fatalf("cmdMailSendJSON(--all) = %d, want 0; stderr=%s", code, stderr.String())
+		}
+		assertNoReport(t, stdout.String(), stderr.String())
+	})
+
+	t.Run("dedup suppressed", func(t *testing.T) {
+		newMailRecipientCity(t, string(session.StateAsleep))
+		var first, firstErr bytes.Buffer
+		if code := cmdMailSendJSON([]string{"loial", "body"}, false, false, "human", "", "", "", "disk-warn", true, &first, &firstErr); code != 0 {
+			t.Fatalf("first dedup send = %d, want 0; stderr=%s", code, firstErr.String())
+		}
+		if calls != 1 {
+			t.Fatalf("recipient lookups after the first dedup send = %d, want 1", calls)
+		}
+		calls = 0
+		var stdout, stderr bytes.Buffer
+		if code := cmdMailSendJSON([]string{"loial", "body"}, false, false, "human", "", "", "", "disk-warn", true, &stdout, &stderr); code != 0 {
+			t.Fatalf("suppressed dedup send = %d, want 0; stderr=%s", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), `"already_done":true`) {
+			t.Fatalf("stdout = %q, want the second send suppressed", stdout.String())
+		}
+		assertNoReport(t, stdout.String(), stderr.String())
+	})
+}
