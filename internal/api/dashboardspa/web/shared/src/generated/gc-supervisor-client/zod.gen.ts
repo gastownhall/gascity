@@ -735,6 +735,13 @@ export const zEventRotateResponse = z.object({
     rotated: z.boolean()
 });
 
+export const zEventStreamResetEvent = z.object({
+    head_seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    reason: z.enum(['cursor_ahead']),
+    requested_seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    resume_seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' })
+});
+
 export const zExecutionClaimWindowExpiredPayload = z.object({
     bead_id: z.string(),
     invocation_age_ms: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
@@ -10181,17 +10188,26 @@ export const zStreamEventsQuery = z.object({
  *
  * Each oneOf object represents one possible SSE message.
  */
-export const zStreamEventsResponse = z.array(z.union([z.object({
+export const zStreamEventsResponse = z.array(z.union([
+    z.object({
         data: zTypedEventStreamEnvelope,
         event: z.literal('event'),
         id: z.int().optional(),
         retry: z.int().optional()
-    }), z.object({
+    }),
+    z.object({
         data: zHeartbeatEvent,
         event: z.literal('heartbeat'),
         id: z.int().optional(),
         retry: z.int().optional()
-    })]));
+    }),
+    z.object({
+        data: zEventStreamResetEvent,
+        event: z.literal('stream_reset'),
+        id: z.int().optional(),
+        retry: z.int().optional()
+    })
+]));
 
 export const zDeleteV0CityByCityNameExtmsgAdaptersBody = zExtMsgAdapterUnregisterInputBody;
 

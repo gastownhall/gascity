@@ -3826,6 +3826,43 @@
         ],
         "type": "object"
       },
+      "EventStreamResetEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "head_seq": {
+            "description": "The city event log's head when the stream resumed.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "Why the cursor could not be honored. Clients must treat an unknown reason as a generic reset.",
+            "enum": [
+              "cursor_ahead"
+            ],
+            "type": "string"
+          },
+          "requested_seq": {
+            "description": "The resume cursor the client sent.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resume_seq": {
+            "description": "Delivery continues after this seq; adopt it as the resume cursor.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "reason",
+          "requested_seq",
+          "resume_seq",
+          "head_seq"
+        ],
+        "type": "object"
+      },
       "ExecutionClaimWindowExpiredPayload": {
         "additionalProperties": false,
         "properties": {
@@ -40171,6 +40208,32 @@
                           "event"
                         ],
                         "title": "Event heartbeat",
+                        "type": "object"
+                      },
+                      {
+                        "properties": {
+                          "data": {
+                            "$ref": "#/components/schemas/EventStreamResetEvent"
+                          },
+                          "event": {
+                            "const": "stream_reset",
+                            "description": "The event name.",
+                            "type": "string"
+                          },
+                          "id": {
+                            "description": "The event ID.",
+                            "type": "integer"
+                          },
+                          "retry": {
+                            "description": "The retry time in milliseconds.",
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "data",
+                          "event"
+                        ],
+                        "title": "Event stream_reset",
                         "type": "object"
                       }
                     ]
