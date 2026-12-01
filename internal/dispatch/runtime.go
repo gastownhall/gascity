@@ -290,6 +290,11 @@ const controlRootSettledCloseReason = "control closed: workflow root already set
 // BdStore.CloseAll forwards this value as --reason.
 const scopeAbortSkippedCloseReason = "scope member skipped: an earlier member of the same scope failed"
 
+// retryHardFailSkippedCloseReason is stamped on every downstream member an
+// unscoped retry control skips when it fails terminally (hard_fail). Prose for
+// the same bd close-reason length rule as scopeAbortSkippedCloseReason.
+const retryHardFailSkippedCloseReason = "skipped: an upstream retry step failed terminally (hard_fail)"
+
 // closeOrphanedControl is the root-state gate every control bead passes through
 // before its kind-specific processing: it reports handled=true when the bead's
 // workflow root is in a state that makes further work invalid. When it lets the
