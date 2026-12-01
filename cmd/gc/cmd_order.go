@@ -1392,16 +1392,12 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 			}
 			cursorFn := orders.CursorAcross(frontDoors)
 			if a.Trigger == "event" {
-				runCursor, err := bdCursorAcrossStores(a.ScopedName(), nil, rawOrderStores(typedStores)...)
+				runCursor, err := bdCursorAcrossStores(a.ScopedName(), ep, rawOrderStores(typedStores)...)
 				if err != nil {
 					fmt.Fprintf(stderr, "gc order check: reading event cursor for %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
 					return 1
 				}
-				start, err := orders.CheckEventStart(ep, runCursor.Cursor)
-				if err != nil {
-					fmt.Fprintf(stderr, "gc order check: %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
-					return 1
-				}
+				start := runCursor.checkStart()
 				cursorFn = func(string) uint64 {
 					return start
 				}
@@ -1488,16 +1484,12 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 		}
 		cursorFn := orders.CursorAcross(frontDoors)
 		if a.Trigger == "event" {
-			runCursor, err := bdCursorAcrossStores(a.ScopedName(), nil, rawOrderStores(typedStores)...)
+			runCursor, err := bdCursorAcrossStores(a.ScopedName(), ep, rawOrderStores(typedStores)...)
 			if err != nil {
 				fmt.Fprintf(stderr, "gc order check: reading event cursor for %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
 				return 1
 			}
-			start, err := orders.CheckEventStart(ep, runCursor.Cursor)
-			if err != nil {
-				fmt.Fprintf(stderr, "gc order check: %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
-				return 1
-			}
+			start := runCursor.checkStart()
 			cursorFn = func(string) uint64 {
 				return start
 			}
@@ -2217,6 +2209,18 @@ type eventOrderCursor struct {
 // event log restart discarded.
 func (c eventOrderCursor) hasRun() bool {
 	return c.Cursor > 0 || c.Discarded > 0
+}
+
+// checkStart returns the seq a standalone event check (gc order check) reads
+// past: the run cursor once the order has run, or the head for an order that
+// has never run, as orders.CheckEventStart decides. An order whose every run
+// cursor was discarded ran against an event log that has since restarted, so
+// it reads the restarted log from its start.
+func (c eventOrderCursor) checkStart() uint64 {
+	if c.hasRun() {
+		return c.Cursor
+	}
+	return c.Head
 }
 
 // bdCursorAcrossStores reads the run cursor of the event order orderName from

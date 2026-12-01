@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -119,5 +120,78 @@ func TestOrderDispatchEventCursorAboveLogHeadDoesNotRefire(t *testing.T) {
 	want := []string{"seq:1", "seq:2", fmt.Sprintf("seq:%d", staleRunSeq)}
 	if got := runSeqLabels(t, store, "release-exec"); !slices.Equal(got, want) {
 		t.Fatalf("run seq labels = %v, want %v", got, want)
+	}
+}
+
+// orderCheckDue runs gc order check over aa and reports whether its single
+// order is due, failing the test on an exit code or output that disagrees.
+func orderCheckDue(t *testing.T, aa []orders.Order, ep events.Provider, store beads.Store, jsonOutput bool) (due bool, stderr string) {
+	t.Helper()
+	resolver := func(orders.Order) ([]beads.OrdersStore, error) {
+		return []beads.OrdersStore{{Store: store}}, nil
+	}
+	var stdout, errOut bytes.Buffer
+	code := doOrderCheckWithStoresResolverScopedJSON("", nil, aa, time.Now(), ep, resolver, jsonOutput, &stdout, &errOut)
+	if jsonOutput {
+		var result orderCheckJSON
+		if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+			t.Fatalf("gc order check --json stdout is not JSON (%v): %q; stderr: %s", err, stdout.String(), errOut.String())
+		}
+		if len(result.Orders) != 1 {
+			t.Fatalf("gc order check --json rows = %d, want 1: %s", len(result.Orders), stdout.String())
+		}
+		due = result.Orders[0].Due
+	} else {
+		fields := strings.Fields(strings.TrimSpace(stdout.String()))
+		if len(fields) < 7 || fields[4] != aa[0].Name {
+			t.Fatalf("gc order check stdout = %q, want a header and one row for %s", stdout.String(), aa[0].Name)
+		}
+		due = fields[6] == "yes"
+	}
+	if wantCode := map[bool]int{true: 0, false: 1}[due]; code != wantCode {
+		t.Fatalf("gc order check exit = %d, want %d for due=%v; stdout: %s; stderr: %s", code, wantCode, due, stdout.String(), errOut.String())
+	}
+	return due, errOut.String()
+}
+
+// TestOrderCheckEventCursorAboveLogHead: gc order check, text and JSON, reads
+// an order whose only run cursor is above the restarted log's head as having
+// run before the restart: due on the restarted log's matching event, not due
+// once a run stamped the head, and due again on a new matching event. The
+// checks themselves create no run records.
+func TestOrderCheckEventCursorAboveLogHead(t *testing.T) {
+	for _, jsonOutput := range []bool{false, true} {
+		t.Run(fmt.Sprintf("json=%v", jsonOutput), func(t *testing.T) {
+			order := resetLogEventOrder()
+			aa := []orders.Order{order}
+			store := beads.NewMemStore()
+			seedClosedRunRecord(t, store, order.Name, staleRunSeq)
+			ep := events.NewFake()
+			ep.Record(events.Event{Type: events.BeadClosed, Actor: "test"})
+
+			if due, stderr := orderCheckDue(t, aa, ep, store, jsonOutput); !due {
+				t.Fatalf("before a post-reset run: due = false, want true; stderr: %s", stderr)
+			}
+			if got := len(runSeqLabels(t, store, order.Name)); got != 1 {
+				t.Fatalf("run records after check = %d, want 1 (checks create none)", got)
+			}
+
+			head, err := ep.LatestSeq()
+			if err != nil {
+				t.Fatal(err)
+			}
+			seedClosedRunRecord(t, store, order.Name, head)
+			if due, stderr := orderCheckDue(t, aa, ep, store, jsonOutput); due {
+				t.Fatalf("after a run stamped head %d: due = true, want false; stderr: %s", head, stderr)
+			}
+
+			ep.Record(events.Event{Type: events.BeadClosed, Actor: "test"})
+			if due, stderr := orderCheckDue(t, aa, ep, store, jsonOutput); !due {
+				t.Fatalf("after a new matching event: due = false, want true; stderr: %s", stderr)
+			}
+			if got := len(runSeqLabels(t, store, order.Name)); got != 2 {
+				t.Fatalf("run records after checks = %d, want 2 (checks create none)", got)
+			}
+		})
 	}
 }
