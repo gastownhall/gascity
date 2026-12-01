@@ -458,3 +458,19 @@ func TestRunPropagatesExitCodeAndSignal(t *testing.T) {
 		})
 	}
 }
+
+// A worker that cannot start leaves no reaper behind: Run reports the cause
+// and the external-init remedy and fails rather than carry on.
+func TestRunStartFailureReportsRemedy(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "no-such-gc")
+	var stderr bytes.Buffer
+	code := Run(Spec{Path: missing, Args: []string{missing, "supervisor", "run"}, Env: os.Environ(), Stderr: &stderr})
+	if code == 0 {
+		t.Fatalf("Run with a missing executable returned 0")
+	}
+	for _, want := range []string{missing, "no such file or directory", "docker run --init", "tini"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr = %q, want it to contain %q", stderr.String(), want)
+		}
+	}
+}

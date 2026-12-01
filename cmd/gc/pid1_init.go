@@ -16,9 +16,16 @@ var gcRunsAsPID1 = pid1.IsInit
 // command, argv, as its only child, reaps every orphan the namespace hands
 // it, and returns the child's exit code.
 var runPID1Init = func(argv []string, stderr io.Writer) int {
-	exe, err := os.Executable()
+	return runPID1InitWith(os.Executable, argv, stderr)
+}
+
+// runPID1InitWith is runPID1Init with the lookup of gc's own executable
+// injected. A gc that cannot find itself cannot start its worker, so it
+// reports why, with the external-init remedy, and fails.
+func runPID1InitWith(executable func() (string, error), argv []string, stderr io.Writer) int {
+	exe, err := executable()
 	if err != nil {
-		fmt.Fprintf(stderr, "gc: pid-1 init: resolving gc executable: %v\n", err) //nolint:errcheck // best-effort diagnostic
+		pid1.ReportStartFailure(stderr, argv[0], fmt.Errorf("resolving gc executable: %w", err))
 		return 1
 	}
 	return pid1.Run(pid1.Spec{Path: exe, Args: argv, Env: os.Environ(), Stderr: stderr})
