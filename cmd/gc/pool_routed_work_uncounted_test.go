@@ -437,3 +437,45 @@ func TestRoutedWorkUncountedGaps_MaxZeroPoolIsNotAGap(t *testing.T) {
 		t.Fatalf("gaps = %+v, want none for a workspace-inherited max of 0", got)
 	}
 }
+
+// buildUncountedEvents runs one fresh legacy build over e and returns the
+// build and the agent.routed_work_uncounted events it emits.
+func buildUncountedEvents(t *testing.T, e legAgreementEnv) (DesiredStateResult, []events.Event) {
+	t.Helper()
+	now := time.Now().UTC()
+	result := buildDesiredStateWithSessionBeads(e.cityName, e.cityPath, now, e.cfg, runtime.NewFake(), e.leading(),
+		e.rigs, newSessionBeadSnapshot(nil), nil, io.Discard)
+	rec := events.NewFake()
+	emitRoutedWorkUncountedEvents(rec, result.RoutedWorkUncountedGaps, now)
+	return result, uncountedEvents(rec)
+}
+
+// TestBuildDesiredState_BlockedTaskInProbedLegGivesNoRoutedWorkUncounted: a
+// task routed to a pool at zero that an open blocks dependency keeps from
+// being ready lives in a leg the probe reads; the blocker is why it waits,
+// not a blind spot, so no event names it.
+func TestBuildDesiredState_BlockedTaskInProbedLegGivesNoRoutedWorkUncounted(t *testing.T) {
+	e := newLegAgreementEnv(t, false)
+	e.cfg.Agents = uncountedTestConfig().Agents
+	blocker, err := e.work.Create(beads.Bead{Title: "unrouted blocker", Type: "task", Status: "open"})
+	if err != nil {
+		t.Fatalf("seed blocker: %v", err)
+	}
+	blocked, err := e.work.Create(beads.Bead{
+		Title: "routed task waiting on its blocker", Type: "task", Status: "open",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+	})
+	if err != nil {
+		t.Fatalf("seed blocked task: %v", err)
+	}
+	if err := e.work.DepAdd(blocked.ID, blocker.ID, "blocks"); err != nil {
+		t.Fatalf("add blocks dep: %v", err)
+	}
+	result, got := buildUncountedEvents(t, e)
+	if n := result.ScaleCheckCounts["worker"]; n != 0 {
+		t.Fatalf("worker scale-check count = %d, want 0 (the routed task is blocked)", n)
+	}
+	if len(got) != 0 {
+		t.Fatalf("%d routed_work_uncounted events (gaps %+v), want none", len(got), result.RoutedWorkUncountedGaps)
+	}
+}
