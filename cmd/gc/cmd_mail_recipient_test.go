@@ -89,3 +89,30 @@ func TestCmdMailSendWarnsWhenRecipientSessionAsleep(t *testing.T) {
 		t.Fatalf("stderr = %q, names asleep sibling %s as live", warn, city.asleep.ID)
 	}
 }
+
+func TestCmdMailSendNoRecipientWarningForLiveStates(t *testing.T) {
+	for _, state := range []string{
+		string(session.StateActive),
+		string(session.StateAwake),
+		string(session.StateCreating),
+		string(session.StateStartPending),
+		"-",
+	} {
+		t.Run(state, func(t *testing.T) {
+			city := newMailRecipientCity(t, state)
+
+			var stdout, stderr bytes.Buffer
+			code := cmdMailSend([]string{"loial", "body"}, false, false, "human", "", "", "", &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("cmdMailSend() = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+			}
+			msg := mailSendTestFindMessage(t, city.path)
+			if want := "Sent message " + msg.ID + " to loial\n"; stdout.String() != want {
+				t.Fatalf("stdout = %q, want %q", stdout.String(), want)
+			}
+			if strings.Contains(stderr.String(), "gc mail send: warning: recipient") || strings.Contains(stderr.String(), city.holder.ID) {
+				t.Fatalf("stderr = %q, want no recipient warning for holder state %q", stderr.String(), state)
+			}
+		})
+	}
+}
