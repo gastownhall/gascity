@@ -44,6 +44,12 @@ JQ_NORMALIZE_BEAD='
   | .labels = [.labels // [] | .[] | select(startswith("meta:") | not)]
 '
 
+# jq array of the control kinds (beadmeta.ControlKinds) whose dependents the
+# ready veto on a closed gc.work_outcome=blocked blocker does not hold back
+# (beads.WorkOutcomeGatesDependent). The conformance suite iterates the Go set,
+# so a kind missing here fails it.
+JQ_CONTROL_KINDS='["retry","ralph","check","retry-eval","fanout","drain","scope-check","workflow-finalize"]'
+
 # next_id atomically increments the counter and prints the new ID.
 next_id() {
 	local counter_file="$STATE_ROOT/.counter"
@@ -246,9 +252,11 @@ ready)
 	jq -s --argjson deps "$deps" "
 	  [.[] | $JQ_NORMALIZE_BEAD] as \$beads
 	  | (\$beads | map({key: .id, value: {status: .status, work_outcome: (if .metadata[\"gc.outcome\"] == \"pass\" and (.metadata[\"gc.step_ref\"] // \"\") != \"\" then \"\" else (.metadata[\"gc.work_outcome\"] // \"\") end)}}) | from_entries) as \$byid
-	  | [\$beads[] | select(.status == \"open\") | . as \$b | select(
+	  | [\$beads[] | select(.status == \"open\") | . as \$b
+	    | ((\$b.metadata[\"gc.kind\"] // \"\") as \$k | $JQ_CONTROL_KINDS | any(.[]; . == \$k)) as \$control
+	    | select(
 	      [\$deps[] | select(.issue_id == \$b.id and (.type == \"blocks\" or .type == \"waits-for\" or .type == \"conditional-blocks\"))]
-	      | all(\$byid[.depends_on_id].status == \"closed\" and \$byid[.depends_on_id].work_outcome != \"blocked\")
+	      | all(\$byid[.depends_on_id].status == \"closed\" and (\$control or \$byid[.depends_on_id].work_outcome != \"blocked\"))
 	    )]
 	" $bead_files
 	;;

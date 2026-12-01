@@ -866,12 +866,25 @@ func IsReadyBlockingDependencyType(t string) bool {
 // open rather than newly stalling dependents it doesn't understand.
 //
 // Callers pass ReadinessWorkOutcome(dep.Metadata), not the raw gc.work_outcome,
-// so a dependency whose control-plane step passed is never vetoed.
+// so a dependency whose control-plane step passed is never vetoed. The result
+// judges the blocker alone; whether its blocked veto applies to a given
+// dependent is WorkOutcomeGatesDependent.
 func DependencySatisfied(depStatus, depWorkOutcome string) bool {
 	if depStatus != "closed" {
 		return false
 	}
 	return depWorkOutcome != beadmeta.WorkOutcomeBlocked
+}
+
+// WorkOutcomeGatesDependent reports whether a closed blocker's
+// gc.work_outcome=blocked veto applies to the dependent whose metadata is
+// given. It does not apply to a control bead (beadmeta.IsControlKind on
+// gc.kind): controls exist to read a failed step and settle their workflow, so
+// withholding them behind that step's blocked close strands the workflow. The
+// veto is the only thing exempted: a blocker that has not closed still gates
+// every dependent (DependencySatisfied).
+func WorkOutcomeGatesDependent(metadata map[string]string) bool {
+	return !beadmeta.IsControlKind(metadata[beadmeta.KindMetadataKey])
 }
 
 // ReadinessWorkOutcome is the gc.work_outcome value readiness should judge a

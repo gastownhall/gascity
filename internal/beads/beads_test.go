@@ -224,6 +224,35 @@ func TestReadinessWorkOutcomeDefersToAPassedStep(t *testing.T) {
 	}
 }
 
+// TestWorkOutcomeGatesDependentExemptsControlBeads pins that the blocked
+// work-outcome veto applies to every dependent except a control bead: each
+// member of beadmeta.ControlKinds is exempt, matched exactly, and ordinary,
+// structural and unknown kinds stay gated.
+func TestWorkOutcomeGatesDependentExemptsControlBeads(t *testing.T) {
+	for _, kind := range beadmeta.ControlKinds {
+		if WorkOutcomeGatesDependent(map[string]string{beadmeta.KindMetadataKey: kind}) {
+			t.Errorf("WorkOutcomeGatesDependent(gc.kind=%q) = true, want false: a control bead settles a blocked step", kind)
+		}
+	}
+	gated := []map[string]string{
+		nil,
+		{},
+		{beadmeta.KindMetadataKey: ""},
+		{beadmeta.KindMetadataKey: beadmeta.KindTask},
+		{beadmeta.KindMetadataKey: beadmeta.KindScope},
+		{beadmeta.KindMetadataKey: beadmeta.KindWorkflow},
+		{beadmeta.KindMetadataKey: beadmeta.KindRetryRun},
+		{beadmeta.KindMetadataKey: "Retry"},
+		{beadmeta.KindMetadataKey: " retry"},
+		{beadmeta.StepRefMetadataKey: "wf.retry"},
+	}
+	for _, meta := range gated {
+		if !WorkOutcomeGatesDependent(meta) {
+			t.Errorf("WorkOutcomeGatesDependent(%v) = false, want true: only an exact control kind is exempt", meta)
+		}
+	}
+}
+
 func TestDependencySatisfied(t *testing.T) {
 	tests := []struct {
 		name           string

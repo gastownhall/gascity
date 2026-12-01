@@ -5,6 +5,7 @@ package beadstest
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -996,6 +997,80 @@ func RunStoreTestsWithOptions(t *testing.T, newStore func() beads.Store, opts Op
 		}
 		if len(got) != 0 {
 			t.Fatalf("Ready() = %v, want empty: a non-step work bead closed with gc.outcome=pass and gc.work_outcome=blocked must not satisfy its dependent", titlesOf(got))
+		}
+	})
+
+	t.Run("ReadyIncludesControlWhenBlockerStepFailedWithWorkOutcomeBlocked", func(t *testing.T) {
+		// A workflow step closed failed and blocked. Its control dependents
+		// exist to read that failure and settle the workflow, so the blocked
+		// veto must not hold them; ordinary work behind the same step (no
+		// kind, a non-control kind, a structural graph kind) stays held, and
+		// a control with a second, still-open blocker stays held too.
+		s := newStore()
+		step, err := s.Create(beads.Bead{Title: "step", Type: "task", Metadata: map[string]string{
+			beadmeta.StepRefMetadataKey: "wf.step",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		openBlocker, err := s.Create(beads.Bead{Title: "open blocker", Type: "task"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"open blocker"}
+		for _, kind := range beadmeta.ControlKinds {
+			control, err := s.Create(beads.Bead{Title: "control " + kind, Type: "task", Metadata: map[string]string{
+				beadmeta.KindMetadataKey: kind,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DepAdd(control.ID, step.ID, "blocks"); err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, control.Title)
+		}
+		heldControl, err := s.Create(beads.Bead{Title: "control behind open blocker", Type: "task", Metadata: map[string]string{
+			beadmeta.KindMetadataKey: beadmeta.KindWorkflowFinalize,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DepAdd(heldControl.ID, step.ID, "blocks"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DepAdd(heldControl.ID, openBlocker.ID, "blocks"); err != nil {
+			t.Fatal(err)
+		}
+		for i, meta := range []map[string]string{
+			nil,
+			{beadmeta.KindMetadataKey: beadmeta.KindTask},
+			{beadmeta.KindMetadataKey: beadmeta.KindScope},
+			{beadmeta.KindMetadataKey: "not-a-kind"},
+		} {
+			work, err := s.Create(beads.Bead{Title: fmt.Sprintf("work %d", i), Type: "task", Metadata: meta})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DepAdd(work.ID, step.ID, "blocks"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.Close(step.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetMetadataBatch(step.ID, map[string]string{
+			beadmeta.OutcomeMetadataKey:     beadmeta.OutcomeFail,
+			beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeBlocked,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Ready()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasExactly(titlesOf(got), want...) {
+			t.Fatalf("Ready() titles = %v, want exactly %v: every control kind behind a step closed gc.work_outcome=blocked is offered, ordinary work and a control behind an open blocker are not", titlesOf(got), want)
 		}
 	})
 
