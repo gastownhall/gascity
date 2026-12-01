@@ -2,6 +2,7 @@ package readywork
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -320,6 +321,90 @@ func TestInputAdmissionFollowsPrerequisitesAddedAfterPour(t *testing.T) {
 				t.Fatalf("%s changed from revision %d (%s) to %d (%s); admission must write nothing",
 					w.id, before[i].Revision, before[i].Status, after.Revision, after.Status)
 			}
+		}
+	})
+}
+
+// metadataParseStore fails every read of one id with beads.ErrMetadataParse,
+// as a store does for a row whose metadata it cannot project.
+type metadataParseStore struct {
+	beads.Store
+	bad string
+}
+
+func (s metadataParseStore) Get(id string) (beads.Bead, error) {
+	if id == s.bad {
+		return beads.Bead{}, fmt.Errorf("reading %s: %w", id, beads.ErrMetadataParse)
+	}
+	return s.Store.Get(id)
+}
+
+// TestInputAdmissionAdmitsAbsenceAndWithholdsAmbiguity pins AC-10: a root,
+// input convoy or tracked member no leg holds is no hold, and the step is
+// admitted; a chain that reaches a bead held by two stores
+// (convoy.ErrDuplicateResidence) or one whose metadata cannot be parsed
+// (beads.ErrMetadataParse) withholds it with reason ambiguous.
+func TestInputAdmissionAdmitsAbsenceAndWithholdsAmbiguity(t *testing.T) {
+	ctx := context.Background()
+	judge := func(t *testing.T, legs []Leg, row beads.Bead) InputVerdict {
+		t.Helper()
+		v, err := NewInputAdmission(legs, time.Now).Judge(ctx, row)
+		if err != nil {
+			t.Fatalf("Judge(%s): %v", row.ID, err)
+		}
+		return v
+	}
+
+	t.Run("absent root", func(t *testing.T) {
+		store := beads.NewMemStore()
+		step := mustCreate(t, store, beads.Bead{Title: "orphan step", Type: "task", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "gc-missing"}})
+		legs := []Leg{testLeg("city", store)}
+		if v := judge(t, legs, step); v.Withheld {
+			t.Fatalf("Judge(step of an absent root) = %+v; want admitted", v)
+		}
+		if got := readIDs(t, legs, Query{}); !slices.Contains(got, step.ID) {
+			t.Fatalf("ready = %v leaves out %s, whose root no store holds", got, step.ID)
+		}
+	})
+	t.Run("absent convoy", func(t *testing.T) {
+		store := beads.NewMemStore()
+		root := mustCreate(t, store, beads.Bead{Title: "root", Type: "task", Metadata: map[string]string{beadmeta.InputConvoyIDMetadataKey: "gc-missing"}})
+		step := mustCreate(t, store, beads.Bead{Title: "step", Type: "task", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: root.ID}})
+		if v := judge(t, []Leg{testLeg("city", store)}, step); v.Withheld {
+			t.Fatalf("Judge(step of an absent convoy) = %+v; want admitted", v)
+		}
+	})
+	t.Run("unresolved tracked member", func(t *testing.T) {
+		f, _ := newInputFixture(t, false)
+		if err := f.work.DepAdd(f.convoy.ID, "gc-purged", "tracks"); err != nil {
+			t.Fatalf("tracking an absent member: %v", err)
+		}
+		if v := judge(t, f.legs, f.step); v.Withheld {
+			t.Fatalf("Judge(step whose only member is a placeholder) = %+v; want admitted", v)
+		}
+	})
+	t.Run("duplicate residence", func(t *testing.T) {
+		f, members := newInputFixture(t, false, beads.Bead{Title: "input"})
+		other := beads.NewMemStore()
+		other.HonorExplicitIDs = true
+		if dup := mustCreate(t, other, beads.Bead{ID: members[0].ID, Title: "second copy", Type: "task"}); dup.ID != members[0].ID {
+			t.Fatalf("fixture: second copy minted %s, want %s", dup.ID, members[0].ID)
+		}
+		legs := []Leg{f.legs[0], testLeg("rig", other)}
+		v := judge(t, legs, f.step)
+		if !v.Withheld || v.Reason != InputHoldAmbiguous || v.MemberID != members[0].ID {
+			t.Fatalf("Judge(step whose member two stores hold) = %+v; want withheld ambiguous on %s", v, members[0].ID)
+		}
+		if got := readIDs(t, legs, Query{}); slices.Contains(got, f.step.ID) {
+			t.Fatalf("ready = %v serves %s although its input member %s is ambiguous", got, f.step.ID, members[0].ID)
+		}
+	})
+	t.Run("metadata parse", func(t *testing.T) {
+		f, members := newInputFixture(t, false, beads.Bead{Title: "input"})
+		legs := []Leg{testLeg("city", metadataParseStore{Store: f.work, bad: members[0].ID})}
+		v := judge(t, legs, f.step)
+		if !v.Withheld || v.Reason != InputHoldAmbiguous || v.MemberID != members[0].ID {
+			t.Fatalf("Judge(step whose member's metadata cannot be parsed) = %+v; want withheld ambiguous on %s", v, members[0].ID)
 		}
 	})
 }

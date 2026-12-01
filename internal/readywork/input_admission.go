@@ -2,7 +2,9 @@ package readywork
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,7 +30,23 @@ const (
 	// InputHoldPrerequisite: a member has a ready-blocking dependency whose
 	// target, judged from every copy the legs hold, is not released.
 	InputHoldPrerequisite InputHoldReason = "prerequisite"
+	// InputHoldAmbiguous: the chain reached a bead more than one store holds
+	// (convoy.ErrDuplicateResidence) or one whose metadata cannot be parsed
+	// (beads.ErrMetadataParse), so which input the workflow has is unknown.
+	InputHoldAmbiguous InputHoldReason = "ambiguous"
 )
+
+// inputAmbiguity is a chain read whose answer is ambiguous: a bead held by
+// more than one store, or one whose metadata cannot be parsed. It does not
+// unwrap, so convoy.MembersThrough cannot mistake it for an absent member.
+type inputAmbiguity struct {
+	id    string
+	cause error
+}
+
+func (e *inputAmbiguity) Error() string {
+	return fmt.Sprintf("bead %s is ambiguous: %v", e.id, e.cause)
+}
 
 // InputVerdict is InputAdmission's judgment of one row. The zero value admits.
 type InputVerdict struct {
@@ -149,9 +167,27 @@ func (a *InputAdmission) judgeRoot(ctx context.Context, rootID string, row beads
 // members.
 func (a *InputAdmission) readRoot(ctx context.Context, rootID string, row beads.Bead) (InputVerdict, error) {
 	admit := InputVerdict{RootID: rootID}
+	ambiguous := func(err error) (InputVerdict, bool) {
+		var amb *inputAmbiguity
+		if !errors.As(err, &amb) {
+			return InputVerdict{}, false
+		}
+		v := admit
+		v.Withheld, v.Reason = true, InputHoldAmbiguous
+		if amb.id != rootID && amb.id != v.ConvoyID {
+			v.MemberID = amb.id
+		}
+		return v, true
+	}
 	root := row
 	if rootID != row.ID {
 		held, err := a.locate(ctx, rootID)
+		if v, ok := ambiguous(err); ok {
+			return v, nil
+		}
+		if errors.Is(err, beads.ErrNotFound) {
+			return admit, nil
+		}
 		if err != nil {
 			return admit, fmt.Errorf("reading workflow root %s: %w", rootID, err)
 		}
@@ -163,6 +199,12 @@ func (a *InputAdmission) readRoot(ctx context.Context, rootID string, row beads.
 	}
 	admit.ConvoyID = convoyID
 	owner, err := a.locate(ctx, convoyID)
+	if v, ok := ambiguous(err); ok {
+		return v, nil
+	}
+	if errors.Is(err, beads.ErrNotFound) {
+		return admit, nil
+	}
 	if err != nil {
 		return admit, fmt.Errorf("reading input convoy %s of workflow %s: %w", convoyID, rootID, err)
 	}
@@ -174,6 +216,9 @@ func (a *InputAdmission) readRoot(ctx context.Context, rootID string, row beads.
 		}
 		return held.bead, err
 	})
+	if v, ok := ambiguous(err); ok {
+		return v, nil
+	}
 	if err != nil {
 		return admit, fmt.Errorf("reading input of workflow %s: %w", rootID, err)
 	}
@@ -264,15 +309,45 @@ func memberHold(m beads.Bead, now time.Time) InputHoldReason {
 	return ""
 }
 
-// locate reads id from every leg and returns the copy that holds it.
+// locate reads id from every leg and returns the copy that holds it. An id no
+// leg holds is beads.ErrNotFound. An id more than one store holds is
+// ambiguous, unless one of them is a class binding that reserves its
+// namespace, which owns it; so is an id whose metadata a leg cannot parse.
 func (a *InputAdmission) locate(ctx context.Context, id string) (heldCopy, error) {
 	copies, err := readCopies(ctx, a.legs, []string{id})
+	if errors.Is(err, beads.ErrMetadataParse) {
+		return heldCopy{}, &inputAmbiguity{id: id, cause: err}
+	}
 	if err != nil {
 		return heldCopy{}, err
 	}
-	held := copies[id]
-	if len(held) == 0 {
+	held := a.distinctCopies(copies[id])
+	switch {
+	case len(held) == 0:
 		return heldCopy{}, fmt.Errorf("bead %s: %w", id, beads.ErrNotFound)
+	case len(held) == 1:
+		return held[0], nil
 	}
-	return held[0], nil
+	for _, c := range held {
+		if leg := a.legs[c.leg]; leg.ClassBinding && inAnyNamespace(id, leg.ReservedPrefixes) {
+			return c, nil
+		}
+	}
+	labels := make([]string, 0, len(held))
+	for _, c := range held {
+		labels = append(labels, c.label)
+	}
+	return heldCopy{}, &inputAmbiguity{id: id, cause: &convoy.DuplicateResidenceError{ID: id, Classes: labels}}
+}
+
+// distinctCopies drops the copies a leg read from a store an earlier copy's
+// leg already reads: one store federated under two legs holds one copy.
+func (a *InputAdmission) distinctCopies(copies []heldCopy) []heldCopy {
+	out := copies[:0:0]
+	for _, c := range copies {
+		if !slices.ContainsFunc(out, func(o heldCopy) bool { return beads.SameStore(a.legs[o.leg].Store, a.legs[c.leg].Store) }) {
+			out = append(out, c)
+		}
+	}
+	return out
 }
