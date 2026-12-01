@@ -107,6 +107,8 @@ func TestClaimExact_EachPreconditionFieldMismatchesIndependently(t *testing.T) {
 		{"routed_to", ClaimExactPreconditions{RoutedTo: strp("session-bravo")}},
 		{"root_bead_id", ClaimExactPreconditions{RootBeadID: strp("root-99")}},
 		{"continuation_group", ClaimExactPreconditions{ContinuationGroup: strp("cg-99")}},
+		{"step_id", ClaimExactPreconditions{StepID: strp("test")}},
+		{"assignee", ClaimExactPreconditions{Assignee: strp("old-worker")}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -425,5 +427,107 @@ func TestClaimExact_MaxInt64GenerationFailsClosed(t *testing.T) {
 	}
 	if got.Metadata[beadmeta.ClaimGenerationMetadataKey] != strconv.FormatInt(math.MaxInt64, 10) {
 		t.Fatalf("generation mutated: got %q", got.Metadata[beadmeta.ClaimGenerationMetadataKey])
+	}
+}
+
+// TestClaimExact_MovedStepOrAssigneeIsRefused is the #8960 repro: a claim built
+// from an observation whose step and assignee have since moved must be refused
+// before any write, so the newer owner and step survive and no generation lands.
+func TestClaimExact_MovedStepOrAssigneeIsRefused(t *testing.T) {
+	store := beads.NewMemStore()
+	observed, err := store.Create(beads.Bead{
+		Title: "step", Type: "task", Status: "open", Assignee: "old-worker",
+		Metadata: map[string]string{
+			beadmeta.RootBeadIDMetadataKey: "root-1",
+			beadmeta.StepIDMetadataKey:     "build",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create bead: %v", err)
+	}
+	if err := store.Update(observed.ID, beads.UpdateOpts{
+		Assignee: strp("new-worker"),
+		Metadata: map[string]string{beadmeta.StepIDMetadataKey: "test"},
+	}); err != nil {
+		t.Fatalf("moving the step: %v", err)
+	}
+
+	want, from := ObservedClaimPreconditions(observed)
+	got, outcome, err := ClaimExact(beadstest.GraphMolecule(store), observed.ID, want, from,
+		beads.UpdateOpts{Status: strp("in_progress"), Assignee: strp("old-worker")})
+	if err != nil {
+		t.Fatalf("ClaimExact: %v", err)
+	}
+	if outcome != ClaimExactPreconditionFailed {
+		t.Fatalf("outcome = %q, want %q", outcome, ClaimExactPreconditionFailed)
+	}
+	current, err := store.Get(observed.ID)
+	if err != nil {
+		t.Fatalf("re-reading the bead: %v", err)
+	}
+	for _, b := range []beads.Bead{got, current} {
+		if b.Assignee != "new-worker" || b.Metadata[beadmeta.StepIDMetadataKey] != "test" || b.Status != "open" {
+			t.Fatalf("bead = status %q assignee %q step %q, want open new-worker test (unwritten)",
+				b.Status, b.Assignee, b.Metadata[beadmeta.StepIDMetadataKey])
+		}
+		if gen, ok := b.Metadata[beadmeta.ClaimGenerationMetadataKey]; ok {
+			t.Fatalf("claim generation %q written on a refused claim", gen)
+		}
+	}
+}
+
+// TestClaimExact_NilStepAndAssigneeAreDontCare keeps the nil-field contract for
+// the two new preconditions: callers that do not set them claim as before.
+func TestClaimExact_NilStepAndAssigneeAreDontCare(t *testing.T) {
+	store := beads.NewMemStore()
+	b := mustCreateExactClaimBead(t, store)
+	if err := store.Update(b.ID, beads.UpdateOpts{Assignee: strp("someone"), Metadata: map[string]string{beadmeta.StepIDMetadataKey: "x"}}); err != nil {
+		t.Fatalf("seeding: %v", err)
+	}
+	_, outcome, err := ClaimExact(beadstest.GraphMolecule(store), b.ID, ClaimExactPreconditions{Status: strp("open")}, "",
+		beads.UpdateOpts{Status: strp("in_progress"), Assignee: strp("worker-9")})
+	if err != nil || outcome != ClaimExactClaimed {
+		t.Fatalf("ClaimExact = (%q, %v), want claimed", outcome, err)
+	}
+}
+
+// TestObservedClaimPreconditions_FencesObservedFields pins which observed facts
+// fence a claim: absent keys fence absence and the generation comes back as
+// the from-generation.
+func TestObservedClaimPreconditions_FencesObservedFields(t *testing.T) {
+	observed := beads.Bead{
+		ID: "b-1", Status: "open", Assignee: "worker-1",
+		Metadata: map[string]string{
+			beadmeta.StepIDMetadataKey:          "build",
+			beadmeta.RootBeadIDMetadataKey:      "root-1",
+			beadmeta.ClaimGenerationMetadataKey: "4",
+		},
+	}
+	want, from := ObservedClaimPreconditions(observed)
+	if from != "4" {
+		t.Fatalf("fromGeneration = %q, want 4", from)
+	}
+	checks := []struct {
+		name string
+		got  *string
+		want string
+	}{
+		{"status", want.Status, "open"},
+		{"assignee", want.Assignee, "worker-1"},
+		{"step_id", want.StepID, "build"},
+		{"root_bead_id", want.RootBeadID, "root-1"},
+		{"routed_to", want.RoutedTo, ""},
+		{"continuation_group", want.ContinuationGroup, ""},
+	}
+	for _, c := range checks {
+		if c.got == nil {
+			t.Fatalf("%s precondition is nil; an observed claim must fence every field", c.name)
+		}
+		if *c.got != c.want {
+			t.Fatalf("%s precondition = %q, want %q", c.name, *c.got, c.want)
+		}
+	}
+	if _, from := ObservedClaimPreconditions(beads.Bead{ID: "b-2", Status: "open"}); from != "" {
+		t.Fatalf("fromGeneration for an unclaimed bead = %q, want empty", from)
 	}
 }
