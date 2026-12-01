@@ -18,10 +18,11 @@ import (
 // path was not the surface that produced it, but the only reason is these
 // checks, and nothing failed loudly if one were deleted. Now something does.
 
-// ownershipClaimResult is what a rigged Claim op hands back: a "successful"
-// mutation whose readback disagrees about who owns the bead. Production ops
-// cannot produce this — hookClaimThroughStore collapses it to ok=false — so
-// these cases are exactly the regression each tier's own check exists to catch.
+// ownershipClaimOp is what a rigged Claim op hands back: a "successful"
+// claim whose readback disagrees about who owns the bead. Production ops
+// cannot produce this — hookClaimExactOnStore commits the claim in one write
+// fenced on the observed assignee, so a foreign owner is a refusal — so these
+// cases are exactly the regression each tier's own check exists to catch.
 func ownershipClaimOp(status, assignee string) hookClaimFunc {
 	return hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
 		return beads.Bead{ID: beadID, Status: status, Assignee: assignee}, true, nil
@@ -117,39 +118,5 @@ func TestHookClaimEligibleTierReportsAnOwnedClaim(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), `"bead_id":"work-1"`) {
 		t.Fatalf("stdout = %q, want the work receipt", stdout.String())
-	}
-}
-
-// Layer 3: the shared post-mutation classifier every production op funnels
-// through. This is where the eligible tier's ownership guarantee actually comes
-// from, and it screens BOTH reads — the mutation's own projection and the
-// canonical re-read — because either one can be the stale side of a lost race.
-func TestHookClaimThroughStoreRefusesForeignOwnershipOnEitherRead(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		mutated   string
-		canonical string
-	}{
-		{"mutation projection names another seat", "other-seat", "worker-1"},
-		{"canonical readback names another seat", "worker-1", "other-seat"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			claimed, ok, err := hookClaimThroughStore("work-1", "worker-1",
-				func() (beads.Bead, bool, error) {
-					return beads.Bead{ID: "work-1", Status: "in_progress", Assignee: tc.mutated}, true, nil
-				},
-				func(string) (beads.Bead, error) {
-					return beads.Bead{ID: "work-1", Status: "in_progress", Assignee: tc.canonical}, nil
-				})
-			if err != nil {
-				t.Fatalf("hookClaimThroughStore: %v", err)
-			}
-			if ok {
-				t.Fatalf("ok = true for a bead owned by %q/%q, want a non-claim", tc.mutated, tc.canonical)
-			}
-			if strings.TrimSpace(claimed.Assignee) == "worker-1" {
-				t.Errorf("returned bead = %+v, want the foreign owner surfaced for the rejection event", claimed)
-			}
-		})
 	}
 }

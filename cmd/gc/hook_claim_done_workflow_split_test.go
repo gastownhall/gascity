@@ -397,11 +397,23 @@ func TestUnroutedHookCannotRetireABindingResidentDoneWorkflow(t *testing.T) {
 }
 
 // reclaimingBinding is a binding that exposes a stale-lease reclaim, so a row
-// can see the routed seam reach it.
+// can see the routed seam reach it. The claim the route fences runs against the
+// binding too, so the leaf's conditional write rides along embedded — the
+// wrapper hides it otherwise, and the route's door check would refuse to open.
 type reclaimingBinding struct {
 	beads.Store
+	beads.ConditionalWriter
 	calls []string
 	err   error
+}
+
+func newReclaimingBinding(t *testing.T, leaf beads.Store) *reclaimingBinding {
+	t.Helper()
+	writer, ok := beads.ConditionalWriterFor(leaf)
+	if !ok {
+		t.Fatalf("the split binding %T has no conditional write for the route's claim to fence through", leaf)
+	}
+	return &reclaimingBinding{Store: leaf, ConditionalWriter: writer}
 }
 
 func (s *reclaimingBinding) Claim(id, assignee string) (beads.Bead, bool, error) {
@@ -424,7 +436,7 @@ func (s *reclaimingBinding) ReclaimStale(id string) (bool, string, error) {
 func TestClassRoutedHookReclaimStaleFollowsTheBinding(t *testing.T) {
 	t.Run("binding-reclaims", func(t *testing.T) {
 		f := newDoneWorkflowSplitFixture(t, false)
-		binding := &reclaimingBinding{Store: f.binding}
+		binding := newReclaimingBinding(t, f.binding)
 		route := newClaimRouteFor(t, binding)
 		ops := classRoutedHookClaimOps(f.baseOps(t), route)
 		reclaimed, prev, err := ops.ReclaimStale(context.Background(), "/work", nil, f.step.ID)

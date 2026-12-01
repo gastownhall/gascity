@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/storebinding"
 	beadslib "github.com/steveyegge/beads"
 	"github.com/steveyegge/beads/issueops"
 )
@@ -17,9 +18,10 @@ import (
 // whose answer to a claim of a bead it does not hold is the wire's not_found
 // problem, and the bead lives only in the relocated infra binding the federated
 // reader served it from. Two work legs reach that answer. An in-process native
-// door keeps the problem's typed sentinel, so the write alone proves the
-// absence. The bd subprocess `gc hook --claim` claims through in production
-// gets only its text, so the settling read of the same leg proves it.
+// door keeps the problem's typed sentinel, so the claim's own observation read
+// proves the absence before any write is armed. The bd subprocess
+// `gc hook --claim` claims through in production gets only its text, so the
+// settling read of the same leg proves it.
 
 // wireNotFoundProblem renders a bd serve 404 the way the beads http client does:
 // its own text, with the canonical sentinel kept in the chain.
@@ -73,18 +75,33 @@ func TestClassRoutedClaimTakesAnInfraBindingWispOverAWireWorkStore(t *testing.T)
 
 	storage := &wireMissStorage{}
 	work := beads.NewNativeDoltStoreOverStorageForTest(storage)
+	workDoor, err := storebinding.NewBeadsGraphStore(work)
+	if err != nil {
+		t.Fatalf("opening the work-store claim door: %v", err)
+	}
 	ops := classRoutedHookClaimOps(hookClaimOps{
 		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
-			return hookClaimThroughStore(beadID, assignee,
-				func() (beads.Bead, bool, error) { return work.Claim(beadID, assignee) },
-				work.Get)
+			// The production work-leg claim observes through the door before
+			// writing, so the leg's miss is the claim's own observation read —
+			// the typed proof the fence needs before any write can run.
+			observed, err := workDoor.Get(beadID)
+			if err != nil {
+				return beads.Bead{}, false, err
+			}
+			return hookClaimExactOnStore(workDoor, hookClaimRequest{Observed: observed, Actor: assignee})
 		}),
 		ReadWorkMeta: func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
 			return work.Get(beadID)
 		},
 	}, newClaimRouteFor(t, class))
 
-	claimed, ok, err := ops.Claim(context.Background(), "/data/projects/maintainer-city", nil, hookClaimReqFor(wisp, "bd.dog-1"))
+	// The request carries the observation the federated reader served the wisp
+	// from — the binding's own leg, since no work store holds the row.
+	observed, err := class.Get(wisp)
+	if err != nil {
+		t.Fatalf("observing %s in the binding: %v", wisp, err)
+	}
+	claimed, ok, err := ops.Claim(context.Background(), "/data/projects/maintainer-city", nil, hookClaimRequest{Observed: observed, Actor: "bd.dog-1"})
 	if err != nil || !ok {
 		t.Fatalf("claim of %s = (ok=%v err=%v), want it claimed through the infra binding the reader served it from", wisp, ok, err)
 	}
@@ -95,13 +112,13 @@ func TestClassRoutedClaimTakesAnInfraBindingWispOverAWireWorkStore(t *testing.T)
 	if err != nil || strings.TrimSpace(held.Assignee) != "bd.dog-1" || !strings.EqualFold(held.Status, "in_progress") {
 		t.Fatalf("infra binding holds %s as status=%q assignee=%q (err=%v), want in_progress owned by bd.dog-1", wisp, held.Status, held.Assignee, err)
 	}
-	if storage.claims != 1 {
-		t.Fatalf("the work store's claimer ran %d times, want once: the work leg answers first", storage.claims)
+	if storage.claims != 0 {
+		t.Fatalf("the work store's claimer ran %d times, want 0: the fenced claim refuses on its own observation read before any write is armed", storage.claims)
 	}
-	// The typed not-found is the proof, so no settling read of the work leg is
-	// paid beyond the store's own wisp disambiguation.
+	// The typed not-found of the claim's observation read is the proof, so the
+	// claimer never runs and no settling read is paid beyond that one miss.
 	if storage.gets != 1 {
-		t.Fatalf("the work store was read %d times, want 1 (Claim's own disambiguating read)", storage.gets)
+		t.Fatalf("the work store was read %d times, want 1 (the claim's own observation read)", storage.gets)
 	}
 }
 
@@ -157,7 +174,11 @@ func TestClassRoutedClaimTakesAnInfraBindingWispOverABdSubprocessWorkLeg(t *test
 	ran = nil
 
 	ops := classRoutedHookClaimOps(hookClaimOps{Claim: hookClaimWithBdStore, ReadWorkMeta: hookReadClaimedBeadWithBdStore}, newClaimRouteFor(t, class))
-	claimed, ok, err := ops.Claim(context.Background(), cityDir, nil, hookClaimReqFor(wisp, "bd.dog-1"))
+	observed, err := class.Get(wisp)
+	if err != nil {
+		t.Fatalf("observing %s in the binding: %v", wisp, err)
+	}
+	claimed, ok, err := ops.Claim(context.Background(), cityDir, nil, hookClaimRequest{Observed: observed, Actor: "bd.dog-1"})
 	if err != nil || !ok || strings.TrimSpace(claimed.Assignee) != "bd.dog-1" {
 		t.Fatalf("claim of %s = (%+v ok=%v err=%v), want it claimed through the infra binding the reader served it from", wisp, claimed, ok, err)
 	}

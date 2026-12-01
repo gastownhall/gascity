@@ -13,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/storebinding"
 )
 
 // T-B: the production order, end to end, with NO by-id claim tier.
@@ -244,23 +245,18 @@ func (h *handoffFixture) ops() hookClaimOps {
 		},
 		ReadSessionTrigger: func(string) (string, error) { return h.triggerID, nil },
 		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
-			return hookClaimThroughStore(beadID, assignee,
-				func() (beads.Bead, bool, error) {
-					current, err := h.store.Get(beadID)
-					if err != nil {
-						return beads.Bead{}, false, err
-					}
-					if existing := strings.TrimSpace(current.Assignee); existing != "" && existing != assignee {
-						return current, false, nil
-					}
-					status := "in_progress"
-					if err := h.store.Update(beadID, beads.UpdateOpts{Assignee: &assignee, Status: &status}); err != nil {
-						return beads.Bead{}, false, err
-					}
-					updated, err := h.store.Get(beadID)
-					return updated, err == nil, err
-				},
-				h.store.Get)
+			// The production work-leg claim shape: observe through the door,
+			// then let the observation-fenced claim commit the transition and
+			// the actor in one conditional write.
+			observed, err := h.store.Get(beadID)
+			if err != nil {
+				return beads.Bead{}, false, err
+			}
+			door, err := storebinding.NewBeadsGraphStore(h.store)
+			if err != nil {
+				return beads.Bead{}, false, err
+			}
+			return hookClaimExactOnStore(door, hookClaimRequest{Observed: observed, Actor: assignee})
 		}),
 		StampWorkMeta: func(_ context.Context, _ string, _ []string, beadID, _ string, patch map[string]string) error {
 			return h.store.Update(beadID, beads.UpdateOpts{Metadata: patch})

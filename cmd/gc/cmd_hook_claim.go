@@ -1263,8 +1263,9 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		}
 		// Ownership readback, the same invariant the ready tier asserts one
 		// function up. The guarantee already exists inside every production op
-		// (hookClaimThroughStore screens both the mutation projection and the
-		// canonical re-read), so this costs a healthy claim nothing — but it is
+		// (hookClaimExactOnStore commits the claim in one fenced write whose
+		// preconditions pin the observed assignee), so this costs a healthy
+		// claim nothing — but it is
 		// the tier that MINTS the receipt, and a receipt is a promise that the
 		// session reading it owns the bead. Leaving the only check in the op
 		// meant a new op, or a regression in the shared one, would ship a
@@ -1287,7 +1288,7 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 			return hookClaimResult{terminal: true, code: 1}
 		}
 		// The candidate row is the work query's projection; the claimed bead is
-		// the canonical readback (hookClaimThroughStore), so an exclusion added
+		// the canonical readback after the fenced claim, so an exclusion added
 		// after the query ran, or one a custom work_query did not project, is
 		// decided here before the receipt is minted.
 		if hookClaimExcludesSession(claimed, opts) {
@@ -2670,55 +2671,6 @@ func hookClaimExactOutcome(current beads.Bead, outcome molecule.ClaimExactOutcom
 func hookClaimReclaimWithBdStore(ctx context.Context, dir string, env []string, beadID string) (bool, string, error) {
 	store := hookClaimBdStoreContext(ctx, dir, env, "")
 	return store.ReclaimStale(beadID)
-}
-
-// hookClaimThroughStore is the post-mutation classification the relocated
-// class binding in claim_class_route.go runs: it wraps the binding's generic
-// Claim CAS with the ownership-readback screen the tiers rely on. The
-// work-directory bd context now claims through the observation-fenced
-// hookClaimExactOnStore instead.
-//
-// It is factored out rather than duplicated because the classification IS the
-// contract the caller reads — a lost race must be reported as a rejection and
-// not as an error, a stale projection must not be treated as ours, and a failed
-// canonical readback must be surfaced with ok=true so the caller stops instead
-// of draining. Two copies of that would be two chances to disagree, and the
-// paths that disagree about ownership are this program's recurring bug class.
-//
-// claim and get are the store's own operations: the bd context's Claim takes the
-// assignee implicitly (BEADS_ACTOR in the subprocess env) while the class
-// binding's takes it explicitly, so the caller binds them and this function
-// never has to know which shape it is holding.
-func hookClaimThroughStore(beadID, assignee string, claim func() (beads.Bead, bool, error), get func(string) (beads.Bead, error)) (beads.Bead, bool, error) {
-	claimed, ok, err := claim()
-	if err != nil {
-		return beads.Bead{}, false, err
-	}
-	if !ok {
-		// Claim conflict: re-read the bead so the caller can surface who won
-		// the race in the bead.claim_rejected event (ADR-0009). Best-effort —
-		// a read error degrades to a silent no-op (empty bead, no event).
-		current, getErr := get(beadID)
-		if getErr != nil {
-			return beads.Bead{}, false, nil
-		}
-		return current, false, nil
-	}
-	if !hookClaimHasIdentity(claimed.Assignee, []string{assignee}) {
-		// The store reported a successful mutation but the bead is owned by
-		// another claimant (stale projection / lost race). Return it as a
-		// non-claim so the caller can report the rejection rather than treat it
-		// as ours.
-		return claimed, false, nil
-	}
-	canonical, err := get(beadID)
-	if err != nil {
-		return claimed, true, fmt.Errorf("reloading claimed bead %q: %w", beadID, err)
-	}
-	if !hookClaimHasIdentity(canonical.Assignee, []string{assignee}) {
-		return canonical, false, nil
-	}
-	return canonical, true, nil
 }
 
 // stampHookClaimIdentity records the claiming worker's execution identity on the

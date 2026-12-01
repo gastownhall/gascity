@@ -1053,7 +1053,19 @@ func conformanceHookClaimClassRouting(t *testing.T, e splitEnv, workBeadID strin
 	} {
 		ops := classRoutedHookClaimOps(hookClaimOps{Claim: splitEnvStoreClaim(e.work)}, route)
 		assignee := "hook-claimant-" + tt.name
-		claimed, ok, err := ops.Claim(context.Background(), e.cityPath, nil, hookClaimReqFor(tt.id, assignee))
+		// The request carries the observation the federated reader serves the
+		// row from: the binding's own leg for a class id, the work leg for a
+		// work id. The routed claim fences on it, so a synthetic observation
+		// would be refused by the fence rather than exercise the escalation.
+		observedFrom := e.work
+		if tt.wantClass {
+			observedFrom = e.class
+		}
+		observed, err := observedFrom.Get(tt.id)
+		if err != nil {
+			t.Fatalf("%s: observing %s in the leg that serves it: %v", tt.name, tt.id, err)
+		}
+		claimed, ok, err := ops.Claim(context.Background(), e.cityPath, nil, hookClaimRequest{Observed: observed, Actor: assignee})
 		if err != nil || !ok {
 			t.Errorf("%s: `gc hook --claim` claim of %s = (ok=%v err=%v), want a successful claim; a class-resident bead the work query serves must be claimable by the command that served it", tt.name, tt.id, ok, err)
 			continue
@@ -2706,7 +2718,7 @@ func conformanceWorkQueryClaimsWhatItSees(t *testing.T, e splitEnv) {
 	})
 	assertClaimEscalatesOffTheWorkStore(t, e, assigned.ID, "assigned")
 
-	conformanceAssignedTierClaimsTheGraphStep(t, e, assigned.ID)
+	conformanceAssignedTierClaimsTheGraphStep(t, e)
 	conformanceUnresolvableCandidateStillDoesNotStrandWork(t, e)
 }
 
@@ -2761,8 +2773,14 @@ func assertClaimEscalatesOffTheWorkStore(t *testing.T, e splitEnv, graphBeadID, 
 	// tier requires: claimFirstReadyHookAssignment passes the bead's CURRENT
 	// assignee as the actor, because the store's idempotent claim treats a
 	// different actor on an already-assigned bead as a conflict, not a claim.
+	// The request carries the observation the federated reader served the row
+	// from — the binding's own leg — and the routed claim fences on it.
 	assignee := e.qualified
-	claimed, ok, claimErr := ops.Claim(context.Background(), e.cityPath, nil, hookClaimReqFor(graphBeadID, assignee))
+	observed, err := e.class.Get(graphBeadID)
+	if err != nil {
+		t.Fatalf("observing the relocated %s-tier graph bead %s in the binding: %v", tier, graphBeadID, err)
+	}
+	claimed, ok, claimErr := ops.Claim(context.Background(), e.cityPath, nil, hookClaimRequest{Observed: observed, Actor: assignee})
 	if claimErr != nil || !ok {
 		t.Fatalf("`gc hook --claim` claim of the relocated %s-tier graph bead %s = (ok=%v err=%v), want a successful claim escalated to the binding; the query serves this bead, so a command that cannot claim it re-serves and re-skips it every tick", tier, graphBeadID, ok, claimErr)
 	}
@@ -2784,10 +2802,16 @@ func assertClaimEscalatesOffTheWorkStore(t *testing.T, e splitEnv, graphBeadID, 
 // assertion is that the command now returns THE GRAPH STEP, not the consolation
 // work-ledger bead beside it.
 //
+// The step is minted FRESH here: the row the fixture serves must match the
+// bead the reader would serve, and a step a prior helper already claimed is
+// in_progress — a stale "open" row for it is exactly the blind write the
+// claim's observation fence exists to refuse.
+//
 // The base claim is bound to the fixture's real WORK store, so the not-found the
 // escalation keys on is the store's own answer rather than a restatement of it.
-func conformanceAssignedTierClaimsTheGraphStep(t *testing.T, e splitEnv, assignedGraphBeadID string) {
+func conformanceAssignedTierClaimsTheGraphStep(t *testing.T, e splitEnv) {
 	t.Helper()
+	assignedGraphBeadID := e.mintWispWith(t, wispOpts{title: "assigned graph step the command claims", assignee: e.qualified}).ID
 	route, err := newHookClaimClassRoute(e.class)
 	if err != nil {
 		t.Fatalf("opening the claim-time class front door: %v", err)

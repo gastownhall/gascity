@@ -137,7 +137,15 @@ func TestClassEscalationWaitsForEveryWorkLeg(t *testing.T) {
 // not-found, no work store holds the bead, and the binding is where it lives.
 func TestClassEscalationStillReachesABindingOnlyBead(t *testing.T) {
 	class := newClaimRouteClassStore(t)
-	mintClaimRouteBead(t, class, "gcg-88", nil)
+	// The binding holds the row as the reader served it: an open wisp already
+	// assigned to this session. The routed claim fences on that observation, so
+	// the binding bead and the served row must agree — exactly what they do in
+	// production, where the federated reader serves a binding-only row from the
+	// binding's own leg.
+	assignee := "worker-1"
+	if err := class.Update(mintClaimRouteBead(t, class, "gcg-88", map[string]string{"gc.kind": "wisp"}).ID, beads.UpdateOpts{Assignee: &assignee}); err != nil {
+		t.Fatalf("seeding gcg-88 as the served ready assignment: %v", err)
+	}
 	route := newFanoutClassRoute(t, class)
 
 	row := `[{"id":"gcg-88","status":"open","assignee":"worker-1","metadata":{"gc.kind":"wisp"}}]`
@@ -178,21 +186,33 @@ func TestClassEscalationStillReachesABindingOnlyBead(t *testing.T) {
 	}
 }
 
-// noCASBindingLeaf is a binding leaf that cannot CAS-claim. The
-// beads.SQLiteStore it wraps HAS the capability, so it is hidden behind an
-// embedding that does not re-export it.
-type noCASBindingLeaf struct{ beads.Store }
+// noConditionalWriteLeaf is a binding leaf without the conditional write the
+// claim fences through. The beads.SQLiteStore it wraps HAS the capability, so it
+// is hidden behind an embedding that does not re-export it.
+type noConditionalWriteLeaf struct{ beads.Store }
+
+// mintRefusedRouteBead seeds the binding with the ready assignment the work
+// query serves the row as: the fence compares the binding bead against that
+// observation, so the refusal these fixtures state must be the WRITE's, not a
+// precondition mismatch.
+func mintRefusedRouteBead(t *testing.T, store beads.Store, id string) {
+	t.Helper()
+	assignee := "worker-1"
+	if err := store.Update(mintClaimRouteBead(t, store, id, map[string]string{"gc.kind": "wisp"}).ID, beads.UpdateOpts{Assignee: &assignee}); err != nil {
+		t.Fatalf("seeding %s as the served ready assignment: %v", id, err)
+	}
+}
 
 // newCapabilityRefusingRoute builds a route whose binding answers reads but
-// refuses the claim CAS, bypassing the constructor's capability check so the row
+// cannot fence a claim, bypassing the constructor's capability check so the row
 // states what happens if a refusal reaches the claim anyway.
 func newCapabilityRefusingRoute(t *testing.T, ids ...string) *hookClaimClassRoute {
 	t.Helper()
 	leaf := newClaimRouteClassStore(t)
 	for _, id := range ids {
-		mintClaimRouteBead(t, leaf, id, nil)
+		mintRefusedRouteBead(t, leaf, id)
 	}
-	hidden := noCASBindingLeaf{Store: leaf}
+	hidden := noConditionalWriteLeaf{Store: leaf}
 	graph, err := storebinding.NewBeadsGraphStore(hidden)
 	if err != nil {
 		t.Fatalf("projecting the graph front door over a claim-incapable leaf: %v", err)
@@ -200,18 +220,44 @@ func newCapabilityRefusingRoute(t *testing.T, ids ...string) *hookClaimClassRout
 	return newClaimClassRouteOver(hidden, graph)
 }
 
+// conditionalForwardingStore is a forwarding wrapper that ADVERTISES the
+// conditional write the door check asks for, but whose leaf has none, so the
+// refusal surfaces only per bead, inside the claim — the forwarding pattern
+// beadPolicyStore uses for the two-argument claim, spelled for the write the
+// routed claim actually runs. It refuses with the graph door's capability
+// sentinel: the binding beneath the door provably cannot fence, the refusal
+// lands before any write, and the claim classification reads it as a binding
+// refusal rather than an unresolved mutation.
+type conditionalForwardingStore struct{ beads.Store }
+
+func (s conditionalForwardingStore) UpdateIfMatch(id string, _ int64, _ beads.UpdateOpts) error {
+	return fmt.Errorf("updating %q: %w", id, storebinding.ErrBeadsAdapterCapability)
+}
+
+func (s conditionalForwardingStore) CloseIfMatch(id string, _ int64) error {
+	return fmt.Errorf("closing %q: %w", id, storebinding.ErrBeadsAdapterCapability)
+}
+
+func (s conditionalForwardingStore) DeleteIfMatch(id string, _ int64) error {
+	return fmt.Errorf("deleting %q: %w", id, storebinding.ErrBeadsAdapterCapability)
+}
+
+func (s conditionalForwardingStore) CompareAndSetMetadataKey(id, key, _, _ string) (bool, error) {
+	return false, fmt.Errorf("setting %s on %q: %w", key, id, storebinding.ErrBeadsAdapterCapability)
+}
+
 // newWrapperRefusingRoute builds a route through the real constructor over a
-// forwarding wrapper (the bead-policy layer) whose leaf cannot CAS-claim. The
-// wrapper's own two-argument Claim passes newHookClaimClassRoute's door check,
-// so the leaf's missing capability surfaces only per bead, as the wrapper's
-// beads.ErrClaimUnsupported.
+// forwarding wrapper whose leaf cannot fence a claim. The wrapper's own
+// conditional write passes newHookClaimClassRoute's door check, so the leaf's
+// missing capability surfaces only per bead, as the wrapper's capability
+// refusal.
 func newWrapperRefusingRoute(t *testing.T, ids ...string) *hookClaimClassRoute {
 	t.Helper()
 	leaf := newClaimRouteClassStore(t)
 	for _, id := range ids {
-		mintClaimRouteBead(t, leaf, id, nil)
+		mintRefusedRouteBead(t, leaf, id)
 	}
-	return newClaimRouteFor(t, wrapStoreWithBeadPolicies(noCASBindingLeaf{Store: leaf}, nil))
+	return newClaimRouteFor(t, conditionalForwardingStore{Store: noConditionalWriteLeaf{Store: leaf}})
 }
 
 // TestBindingClaimRefusalIsPerBeadNotPerTick is the control-vs-refusal pair.
@@ -247,13 +293,13 @@ func TestBindingClaimRefusalIsPerBeadNotPerTick(t *testing.T) {
 			ops:  func(*testing.T) hookClaimOps { return newBase() },
 		},
 		{
-			name: "class route whose binding refuses the claim CAS",
+			name: "class route whose binding refuses the claim's conditional write",
 			ops: func(t *testing.T) hookClaimOps {
 				return classRoutedHookClaimOps(newBase(), newCapabilityRefusingRoute(t, "gcg-6"))
 			},
 		},
 		{
-			name: "class route whose binding wrapper refuses the claim CAS beneath it",
+			name: "class route whose binding wrapper refuses the conditional write beneath it",
 			ops: func(t *testing.T) hookClaimOps {
 				return classRoutedHookClaimOps(newBase(), newWrapperRefusingRoute(t, "gcg-6"))
 			},
