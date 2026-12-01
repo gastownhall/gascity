@@ -1162,3 +1162,60 @@ func TestBuildProcessKillPlanSweepsGroupsLedByCapturedDescendants(t *testing.T) 
 		t.Fatalf("leader = %v, want the relay %d", plan.Leader, relayPID)
 	}
 }
+
+// TestPastesMultilineText verifies that multi-line text is detected for
+// both Codex and Pi provider families to ensure they use bracketed paste
+// instead of character-by-character typing, which would cause each newline
+// to be submitted as a separate prompt.
+func TestPastesMultilineText(t *testing.T) {
+	tests := []struct {
+		name     string
+		text     string
+		provider string
+		want     bool
+	}{
+		{
+			name:     "single-line with codex",
+			text:     "single line",
+			provider: "PROVIDER=codex-cli",
+			want:     false,
+		},
+		{
+			name:     "multi-line with codex",
+			text:     "line one\nline two",
+			provider: "PROVIDER=codex-cli",
+			want:     true,
+		},
+		{
+			name:     "single-line with pi",
+			text:     "single line",
+			provider: "PROVIDER=pi",
+			want:     false,
+		},
+		{
+			name:     "multi-line with pi",
+			text:     "line one\nline two",
+			provider: "PROVIDER=pi",
+			want:     true,
+		},
+		{
+			name:     "multi-line with unknown provider",
+			text:     "line one\nline two",
+			provider: "PROVIDER=unknown",
+			want:     false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tm := &Tmux{
+				env: map[string]string{tt.provider: "true"},
+			}
+			// Simulate providerEnv returning the env map with the provider set
+			got := tm.pastesMultilineText("dummy-target", tt.text)
+			if got != tt.want {
+				t.Errorf("pastesMultilineText(%q, %q) = %v, want %v", tt.provider, tt.text, got, tt.want)
+			}
+		})
+	}
+}
