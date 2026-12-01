@@ -2846,7 +2846,8 @@ func (t *Tmux) sendLiteralText(ctx context.Context, target, text string) error {
 // every Mayor startup prompt did. A bracketed paste arrives as one paste, and
 // the Enter after it submits.
 func (t *Tmux) pastesMultilineText(target, text string) bool {
-	return strings.Contains(text, "\n") && sessionlog.ProviderFamily(t.providerEnv(target)) == "codex"
+	family := sessionlog.ProviderFamily(t.providerEnv(target))
+	return strings.Contains(text, "\n") && (family == "codex" || family == "pi")
 }
 
 func (t *Tmux) pasteLiteralText(ctx context.Context, target, text string) error {
