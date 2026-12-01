@@ -590,6 +590,70 @@ func TestScopedRetryHardFailKeepsAbortScope(t *testing.T) {
 	}
 }
 
+// TestWorkflowFinalizePendingWhileRetryHardFailUnclosed pins the finalize
+// pending rule (AC-7): in the fault window where a retry control has written
+// its terminal hard-fail decision and skipped its downstream cone but the
+// control's own close has not landed (say the dispatcher crashed between the
+// two), the finalizer must not settle the workflow: ProcessControl holds it
+// pending and writes nothing. Once the control closes, the finalize runs and
+// the root settles fail.
+func TestWorkflowFinalizePendingWhileRetryHardFailUnclosed(t *testing.T) {
+	t.Parallel()
+
+	store := &writeOrderRecordingStore{Store: beads.NewMemStore()}
+	g := buildRetryHardFailWorkflow(t, store, retryHardFailSpec{})
+	opts := ProcessOptions{Work: beadstest.Work(store)}
+
+	// The close metadata the exhausted retry path builds and the skip
+	// records on the control as its decision.
+	closeMetadata := map[string]string{
+		beadmeta.AttemptLogMetadataKey:       "attempt=1 outcome=fail class=transient reason=rate_limited",
+		beadmeta.OutcomeMetadataKey:          beadmeta.OutcomeFail,
+		beadmeta.FailedAttemptMetadataKey:    "1",
+		beadmeta.FailureClassMetadataKey:     beadmeta.FailureClassTransient,
+		beadmeta.FailureReasonMetadataKey:    "rate_limited",
+		beadmeta.FinalDispositionMetadataKey: beadmeta.DispositionHardFail,
+	}
+
+	// Crash point: the skip ran — decision recorded on the still-open
+	// control, downstream cone closed skipped — but the control's own close
+	// never landed.
+	if _, err := skipRetryHardFailDownstream(beadstest.Graph(store), g.draft, closeMetadata, opts); err != nil {
+		t.Fatalf("skipRetryHardFailDownstream: %v", err)
+	}
+	requireOpen(t, store, g.draft.ID)
+	requireClosedOutcome(t, store, g.review.ID, skipRetryHardFailCloseOutcome())
+	requireClosedOutcome(t, store, g.publish.ID, skipRetryHardFailCloseOutcome())
+
+	// The finalizer is fully unblocked (publish closed, no other blockers),
+	// yet it must hold pending in the window and write nothing.
+	opsBefore := len(store.ops)
+	_, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, g.finalizer.ID), opts)
+	if !errors.Is(err, ErrControlPending) {
+		t.Fatalf("ProcessControl(finalizer) in the fault window: error = %v, want ErrControlPending", err)
+	}
+	if len(store.ops) != opsBefore {
+		t.Errorf("ProcessControl(finalizer) wrote %d ops in the fault window (ops = %v), want none", len(store.ops)-opsBefore, store.ops[opsBefore:])
+	}
+	requireOpen(t, store, g.finalizer.ID)
+	requireOpen(t, store, g.root.ID)
+
+	// The dispatcher restarts and the retry control's close lands. The
+	// finalize now runs: the finalizer settles and the root closes fail.
+	if err := updateMetadataAndClose(beadstest.Graph(store), g.draft.ID, closeMetadata); err != nil {
+		t.Fatalf("closing the draft control: %v", err)
+	}
+	if _, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, g.finalizer.ID), opts); err != nil {
+		t.Fatalf("ProcessControl(finalizer) after the control closed: %v", err)
+	}
+	requireClosedOutcome(t, store, g.finalizer.ID, map[string]string{
+		"gc.outcome": beadmeta.OutcomePass,
+	})
+	requireClosedOutcome(t, store, g.root.ID, map[string]string{
+		"gc.outcome": beadmeta.OutcomeFail,
+	})
+}
+
 // TestRetryHardFailFinalizesWorkflowFailed drives AC-1's workflow through
 // serve-style cycles to quiescence (AC-2): after the draft control
 // hard-failed and skipped its downstream cone, the finalizer settles, the
