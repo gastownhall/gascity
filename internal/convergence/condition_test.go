@@ -108,9 +108,7 @@ func TestConditionEnvEnvironAbsolutizesRelativeGCHome(t *testing.T) {
 	}
 
 	want := filepath.Join(controllerDir, "relative", "gc-home")
-	if got := lookup["GC_HOME"]; got != want {
-		t.Fatalf("GC_HOME = %q, want controller-relative absolute path %q", got, want)
-	}
+	testutil.AssertSamePath(t, lookup["GC_HOME"], want)
 }
 
 func TestConditionEnvEnvironReportsRelativeGCHomeResolutionError(t *testing.T) {
@@ -130,6 +128,41 @@ func TestConditionEnvEnvironReportsRelativeGCHomeResolutionError(t *testing.T) {
 	}
 	if !strings.Contains(result.Stderr, "resolve GC_HOME") {
 		t.Fatalf("RunCondition() stderr = %q, want GC_HOME resolution context", result.Stderr)
+	}
+}
+
+// TestRunConditionRelativeGCHomeStableAcrossWorkDir runs a real gate child
+// whose working directory differs from the controller's, the shape of
+// gastownhall/gascity#4859: a relative GC_HOME must reach the child already
+// resolved against the controller cwd, and so must every PATH entry.
+func TestRunConditionRelativeGCHomeStableAcrossWorkDir(t *testing.T) {
+	controllerDir := t.TempDir()
+	t.Chdir(controllerDir)
+	t.Setenv("GC_HOME", filepath.Join("relative", "gc-home"))
+
+	cityDir := t.TempDir()
+	workDir := filepath.Join(cityDir, "work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(cityDir, "print-env.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\n' \"$GC_HOME\"\nprintf '%s\\n' \"$PATH\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	result := RunCondition(context.Background(), script, ConditionEnv{CityPath: cityDir, WorkDir: workDir}, 5*time.Second, 0)
+	if result.Outcome != GatePass {
+		t.Fatalf("Outcome = %q, want %q (stderr %q)", result.Outcome, GatePass, result.Stderr)
+	}
+	lines := strings.Split(strings.TrimRight(result.Stdout, "\n"), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("Stdout = %q, want GC_HOME and PATH lines", result.Stdout)
+	}
+	testutil.AssertSamePath(t, lines[0], filepath.Join(controllerDir, "relative", "gc-home"))
+	for _, entry := range strings.Split(lines[1], ":") {
+		if !filepath.IsAbs(entry) {
+			t.Errorf("PATH entry %q is relative; PATH = %q", entry, lines[1])
+		}
 	}
 }
 

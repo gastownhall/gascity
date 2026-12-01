@@ -99,8 +99,10 @@ func conditionPATH() string {
 		seen[dir] = struct{}{}
 		dirs = append(dirs, dir)
 	}
-	if linkDir, err := conditionToolLinkDir(conditionGCHome(), tools); err == nil {
-		addDir(linkDir)
+	if gcHome, err := conditionGCHome(); err == nil {
+		if linkDir, err := conditionToolLinkDir(gcHome, tools); err == nil {
+			addDir(linkDir)
+		}
 	}
 	for _, name := range conditionToolNames {
 		if path, ok := tools[name]; ok {
