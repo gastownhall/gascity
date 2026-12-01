@@ -531,3 +531,86 @@ func TestObservedClaimPreconditions_FencesObservedFields(t *testing.T) {
 		t.Fatalf("fromGeneration for an unclaimed bead = %q, want empty", from)
 	}
 }
+
+// guardOnlyClaimTarget is a store with no revision fence whose only conditional
+// write is the status/assignee-guarded update, the shape of a released bd
+// without --if-revision. beforeWrite runs between the claim's read and its
+// guarded write.
+type guardOnlyClaimTarget struct {
+	store       *beads.MemStore
+	beforeWrite func()
+	guarded     int
+}
+
+func (g *guardOnlyClaimTarget) Get(id string) (beads.Bead, error) { return g.store.Get(id) }
+
+func (g *guardOnlyClaimTarget) UpdateIfMatch(string, int64, beads.UpdateOpts) error {
+	return beads.ErrConditionalWriteUnsupported
+}
+
+func (g *guardOnlyClaimTarget) UpdateIfAssignment(id, expectedStatus, expectedAssignee string, opts beads.UpdateOpts) (bool, error) {
+	if g.beforeWrite != nil {
+		g.beforeWrite()
+	}
+	cur, err := g.store.Get(id)
+	if err != nil {
+		return false, err
+	}
+	if cur.Status != expectedStatus || cur.Assignee != expectedAssignee {
+		return false, nil
+	}
+	g.guarded++
+	return true, g.store.Update(id, opts)
+}
+
+func TestClaimExact_AssignmentGuardTier(t *testing.T) {
+	open := ClaimExactPreconditions{Status: strp("open"), Assignee: strp("")}
+	onSuccess := beads.UpdateOpts{Status: strp("in_progress"), Assignee: strp("worker-9")}
+
+	t.Run("guard-only store claims and writes the generation", func(t *testing.T) {
+		store := beads.NewMemStore()
+		b := mustCreateExactClaimBead(t, store)
+		target := &guardOnlyClaimTarget{store: store}
+
+		got, outcome, err := ClaimExactOn(target, b.ID, open, "", onSuccess)
+		if err != nil || outcome != ClaimExactClaimed {
+			t.Fatalf("ClaimExactOn = (%q, %v), want claimed", outcome, err)
+		}
+		if target.guarded != 1 {
+			t.Fatalf("guarded writes = %d, want 1", target.guarded)
+		}
+		if got.Assignee != "worker-9" || got.Metadata[beadmeta.ClaimGenerationMetadataKey] != "1" {
+			t.Fatalf("claimed = assignee %q generation %q, want worker-9 and 1", got.Assignee, got.Metadata[beadmeta.ClaimGenerationMetadataKey])
+		}
+	})
+	t.Run("assignee moved before the write is stale with no write", func(t *testing.T) {
+		store := beads.NewMemStore()
+		b := mustCreateExactClaimBead(t, store)
+		target := &guardOnlyClaimTarget{store: store, beforeWrite: func() {
+			if err := store.Update(b.ID, beads.UpdateOpts{Status: strp("in_progress"), Assignee: strp("rival")}); err != nil {
+				t.Fatalf("rival claim: %v", err)
+			}
+		}}
+
+		got, outcome, err := ClaimExactOn(target, b.ID, open, "", onSuccess)
+		if err != nil || outcome != ClaimExactStale {
+			t.Fatalf("ClaimExactOn = (%q, %v), want stale", outcome, err)
+		}
+		if target.guarded != 0 || got.Assignee != "rival" || got.Metadata[beadmeta.ClaimGenerationMetadataKey] != "" {
+			t.Fatalf("guarded=%d assignee=%q generation=%q, want no write over the rival", target.guarded, got.Assignee, got.Metadata[beadmeta.ClaimGenerationMetadataKey])
+		}
+	})
+	t.Run("no status or assignee to guard on keeps the unsupported error", func(t *testing.T) {
+		store := beads.NewMemStore()
+		b := mustCreateExactClaimBead(t, store)
+		target := &guardOnlyClaimTarget{store: store}
+
+		_, _, err := ClaimExactOn(target, b.ID, ClaimExactPreconditions{Status: strp("open")}, "", onSuccess)
+		if !beads.IsConditionalWriteUnsupported(err) {
+			t.Fatalf("error = %v, want conditional writes unsupported", err)
+		}
+		if target.guarded != 0 {
+			t.Fatalf("guarded writes = %d, want 0", target.guarded)
+		}
+	})
+}

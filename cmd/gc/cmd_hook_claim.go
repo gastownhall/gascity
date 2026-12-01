@@ -2579,8 +2579,9 @@ func hookInputDoneWithBdStore(ctx context.Context, dir string, env []string, can
 }
 
 // hookClaimWithBdStore claims req.Observed in the work-directory bd context,
-// actored as req.Actor, through one bd update fenced with --if-revision
-// (hookClaimExact). It never runs the unfenced bd update --claim.
+// actored as req.Actor, through one fenced bd update (hookClaimExact): with
+// --if-revision where bd has it, and with --if-status/--if-assignee where it
+// does not. It never runs the unfenced bd update --claim.
 func hookClaimWithBdStore(ctx context.Context, dir string, env []string, req hookClaimRequest) (beads.Bead, bool, error) {
 	store := hookClaimBdStoreContext(ctx, dir, env, req.Actor)
 	return hookClaimExact(req, func(id string, want molecule.ClaimExactPreconditions, from string, onSuccess beads.UpdateOpts) (beads.Bead, molecule.ClaimExactOutcome, error) {

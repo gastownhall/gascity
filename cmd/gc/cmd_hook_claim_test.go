@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1069,5 +1070,54 @@ func TestHookClaimNoConditionalWriteFailsClosed(t *testing.T) {
 	}
 	if !errors.Is(err, beads.ErrConditionalWriteUnsupported) || !strings.Contains(err.Error(), "conditional writes unsupported") {
 		t.Fatalf("claim_failed error = %v, want one naming the missing conditional-write capability", err)
+	}
+}
+
+// TestHookClaimWithBdStoreGuardedTierOneUpdate pins AC-6: against a bd that
+// lacks --if-revision but guards on status and assignee, the claim is one
+// `bd update` fenced on the observed open/unassigned state that carries the
+// status, the assignee, the first claim generation and the session identity,
+// and never a `bd update --claim`.
+func TestHookClaimWithBdStoreGuardedTierOneUpdate(t *testing.T) {
+	bd := &claimBd{
+		t:             t,
+		revisionFence: false,
+		before:        `{"id":"work-1","status":"open","revision":7,"metadata":{"gc.routed_to":"worker","gc.step_id":"build"}}`,
+		after:         `{"id":"work-1","status":"in_progress","assignee":"worker-1","revision":8,"metadata":{"gc.routed_to":"worker","gc.step_id":"build","gc.claim_generation":"1","gc.session_id":"mc-sess1","gc.session_name":"worker-1"}}`,
+	}
+	bd.install()
+	observed := beads.Bead{ID: "work-1", Status: "open", Metadata: map[string]string{"gc.routed_to": "worker", "gc.step_id": "build"}}
+
+	claimed, ok, err := hookClaimWithBdStore(context.Background(), "/rig", nil, hookClaimRequest{
+		Observed: observed,
+		Actor:    "worker-1",
+		Identity: map[string]string{
+			beadmeta.SessionIDMetadataKey:   "mc-sess1",
+			beadmeta.SessionNameMetadataKey: "worker-1",
+		},
+	})
+	if err != nil || !ok {
+		t.Fatalf("hookClaimWithBdStore = (ok=%v, err=%v), want a won claim", ok, err)
+	}
+	if claimed.Assignee != "worker-1" || claimed.Metadata[beadmeta.ClaimGenerationMetadataKey] != "1" {
+		t.Fatalf("claimed = assignee %q generation %q, want worker-1 and 1", claimed.Assignee, claimed.Metadata[beadmeta.ClaimGenerationMetadataKey])
+	}
+	want := [][]string{{
+		"update", "--json", "work-1",
+		"--status", "in_progress",
+		"--assignee", "worker-1",
+		"--set-metadata", "gc.claim_generation=1",
+		"--set-metadata", "gc.session_id=mc-sess1",
+		"--set-metadata", "gc.session_name=worker-1",
+		"--if-status", "open",
+		"--if-assignee", "",
+	}}
+	if !reflect.DeepEqual(bd.updates, want) {
+		t.Fatalf("bd updates = %#v, want exactly %#v", bd.updates, want)
+	}
+	for _, call := range bd.calls {
+		if call[0] == "update" && slices.Contains(call, "--claim") {
+			t.Fatalf("bd ran an unfenced claim: %#v", call)
+		}
 	}
 }
