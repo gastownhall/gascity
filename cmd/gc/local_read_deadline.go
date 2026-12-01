@@ -55,13 +55,41 @@ func (p *localReadPhase) String() string {
 	return p.phase
 }
 
+// gatedWriter forwards writes to w until shut, and drops them after. A local
+// read leg writes its stderr through one, so nothing an abandoned leg writes
+// reaches the command's stderr after the timeout diagnostic.
+type gatedWriter struct {
+	mu   sync.Mutex
+	w    io.Writer
+	shut bool
+}
+
+// Write forwards p to the underlying writer, or drops it once the gate is
+// shut. A dropped write reports success: the leg that made it was abandoned
+// and its outcome is no longer read.
+func (g *gatedWriter) Write(p []byte) (int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.shut {
+		return len(p), nil
+	}
+	return g.w.Write(p)
+}
+
+// close shuts the gate. Once it returns, no further write reaches w.
+func (g *gatedWriter) close() {
+	g.mu.Lock()
+	g.shut = true
+	g.mu.Unlock()
+}
+
 // runLocalReadWithDeadline runs read on its own goroutine under a context that
 // expires after localReadDeadline. When read returns first, its result is
 // returned as is. When the deadline fires first, it writes one diagnostic to
 // stderr naming the command, the deadline, the phase read had reached and the
 // route reason, and returns the zero T with exit code 1; it writes nothing to
 // stdout. The abandoned read is left to finish on its own; its result is
-// dropped.
+// dropped, and nothing it writes to stderr after the deadline is forwarded.
 //
 // read must stop starting new I/O once ctx is done; localReadStoreOpening does
 // that for store opens.
@@ -76,6 +104,7 @@ func runLocalReadWithDeadline[T any](cmdName, reason string, stderr io.Writer, r
 		code  int
 	}
 	phase := &localReadPhase{phase: "starting"}
+	legStderr := &gatedWriter{w: stderr}
 	done := make(chan outcome, 1)
 	var (
 		mu        sync.Mutex
@@ -83,7 +112,7 @@ func runLocalReadWithDeadline[T any](cmdName, reason string, stderr io.Writer, r
 		abandoned bool
 	)
 	go func() {
-		value, code := read(ctx, phase, stderr)
+		value, code := read(ctx, phase, legStderr)
 		mu.Lock()
 		finished = true
 		late := abandoned
@@ -108,6 +137,7 @@ func runLocalReadWithDeadline[T any](cmdName, reason string, stderr io.Writer, r
 	}
 	abandoned = true
 	mu.Unlock()
+	legStderr.close()
 
 	fmt.Fprintf(stderr, "gc %s: local store read timed out after %s while %s (route=fallback reason=%s)\n", cmdName, deadline, phase, reason) //nolint:errcheck // best-effort stderr
 	fmt.Fprintln(stderr, `hint: the bead store did not answer; retry, run "gc doctor", or rerun with GC_DEBUG=1 for the route trace`)         //nolint:errcheck // best-effort stderr
@@ -127,7 +157,13 @@ func localReadStoreOpening(ctx context.Context, phase *localReadPhase, dir strin
 }
 
 // localReadStoreOpened is called after a local read leg opened a store while
-// locating beadID. It records the by-id probe that follows in phase.
-func localReadStoreOpened(phase *localReadPhase, beadID string) {
+// locating beadID. When ctx's deadline passed during the open it returns ctx's
+// error: the leg was abandoned, and the caller releases the store instead of
+// reading it. Otherwise it records the by-id probe that follows in phase.
+func localReadStoreOpened(ctx context.Context, phase *localReadPhase, beadID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	phase.set("probing stores for " + beadID)
+	return nil
 }
