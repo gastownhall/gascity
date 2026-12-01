@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/molecule"
 )
 
 // The claim-time class routing unit rows. The split-topology conformance suite
@@ -243,9 +245,11 @@ func TestClassRoutedWritesSettleAnUnrecognizedErrorByReadingTheLeg(t *testing.T)
 
 // TestClassRoutedClaimSkipsTheSettlingReadWhenItCannotMeanAnything pins the
 // errors that already answer the read: a named wisp refusal, which is the leg
-// saying it HOLDS the bead; a store that did not answer, which a second request
-// would only load further; and a context that is done, which no read can run
-// under. None may read the leg, and none may escalate.
+// saying it HOLDS the bead; a claim whose outcome is unknown, whose own read
+// found the bead on the leg and whose write may have landed there; a store that
+// did not answer, which a second request would only load further; and a
+// context that is done, which no read can run under. None may read the leg,
+// and none may escalate.
 func TestClassRoutedClaimSkipsTheSettlingReadWhenItCannotMeanAnything(t *testing.T) {
 	class := newClaimRouteClassStore(t)
 	mintClaimRouteBead(t, class, "gcg-620", nil)
@@ -257,6 +261,7 @@ func TestClassRoutedClaimSkipsTheSettlingReadWhenItCannotMeanAnything(t *testing
 		err  error
 	}{
 		{"named wisp refusal", context.Background(), fmt.Errorf("claiming bead %q: %w", "gcg-620", beads.ErrWispNotClaimable)},
+		{"claim outcome unknown", context.Background(), fmt.Errorf("claim exact %q: %w: applying claim effects: %w", "gcg-620", molecule.ErrClaimOutcomeUnknown, errors.New("bd update: exit status 1"))},
 		{"claim context done", canceled, errors.New("claimIssue: request canceled")},
 		{"store did not answer", context.Background(), errors.New("claimIssue: dial tcp 10.0.0.1:30635: connect: connection refused")},
 	} {
@@ -658,9 +663,9 @@ func TestClassRoutedRestampSplitsOnResidency(t *testing.T) {
 
 // TestHookClaimClassRouteRefusesABindingThatCannotClaim pins the capability
 // check at the door, the shape storebinding.NewBeadsNudgeQueue already uses: a
-// leaf without the two-argument CAS claim cannot serve a claim-time route, and
-// discovering that per-bead in the middle of a tick is what made a whole
-// `gc hook --claim` invocation terminal.
+// leaf without a revision-fenced conditional write cannot serve a claim-time
+// route, and discovering that per-bead in the middle of a tick is what made a
+// whole `gc hook --claim` invocation terminal.
 func TestHookClaimClassRouteRefusesABindingThatCannotClaim(t *testing.T) {
 	route, err := newHookClaimClassRoute(claimRouteNoCASStore{Store: beads.NewMemStore()})
 	if !errors.Is(err, errClaimRouteBindingCannotClaim) {
@@ -669,6 +674,81 @@ func TestHookClaimClassRouteRefusesABindingThatCannotClaim(t *testing.T) {
 	if route != nil {
 		t.Fatal("a refused binding still produced a route; a claim-time route that cannot claim is worse than none")
 	}
+}
+
+// TestHookClaimClassRouteRefusesABindingThatCannotFence pins that the door asks
+// the engine, not the type. A SQLite binding on the pre-revision layout, one
+// opened read-only, and the class-store emitter over a leaf without a
+// conditional writer each carry every conditional-write method yet refuse each
+// fenced write, so a door that checked the type admitted them and then failed
+// every claim of every bead in them as a per-bead skip. Refused at the door,
+// the city degrades once, loudly (hookClaimRouteVerdict).
+func TestHookClaimClassRouteRefusesABindingThatCannotFence(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		open         func(t *testing.T, dir string) beads.Store
+	}{
+		{
+			name:   "pre-revision layout",
+			reason: "revision column",
+			open: func(t *testing.T, dir string) beads.Store {
+				rewriteToPreRevisionLayout(t, filepath.Join(dir, "beads.sqlite"))
+				return openClaimRouteSQLiteForTest(t, dir)
+			},
+		},
+		{
+			name:   "read-only open",
+			reason: "read-only",
+			open: func(t *testing.T, dir string) beads.Store {
+				return openClaimRouteSQLiteForTest(t, dir, beads.WithSQLiteStoreReadOnly())
+			},
+		},
+		{
+			name:   "emitting wrapper over a leaf without a conditional writer",
+			reason: "does not implement conditional writes",
+			open: func(t *testing.T, dir string) beads.Store {
+				return &emittingClassStore{Store: noCASBindingLeaf{Store: openClaimRouteSQLiteForTest(t, dir)}, cityPath: t.TempDir()}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			created, err := beads.OpenSQLiteStore(dir, beads.WithSQLiteStoreIDPrefix("gcg"))
+			if err != nil {
+				t.Fatalf("creating the SQLite binding: %v", err)
+			}
+			if err := created.(interface{ CloseStore() error }).CloseStore(); err != nil {
+				t.Fatalf("closing the created binding: %v", err)
+			}
+			binding := tc.open(t, dir)
+			if _, ok := beads.ConditionalWriterFor(binding); !ok {
+				t.Fatalf("%T has no conditional writer; the row needs a binding whose type passes and whose engine refuses", binding)
+			}
+
+			route, err := newHookClaimClassRoute(binding)
+			if !errors.Is(err, errClaimRouteBindingCannotClaim) {
+				t.Fatalf("newHookClaimClassRoute = (route=%v err=%v), want errClaimRouteBindingCannotClaim", route, err)
+			}
+			if route != nil {
+				t.Fatal("a binding that cannot fence still produced a route")
+			}
+			if !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("refusal = %v, want it to name the engine's reason (%q)", err, tc.reason)
+			}
+		})
+	}
+}
+
+// openClaimRouteSQLiteForTest opens the SQLite binding store in dir under the
+// graph class's reserved prefix and closes it when the test ends.
+func openClaimRouteSQLiteForTest(t *testing.T, dir string, options ...beads.SQLiteStoreOption) beads.Store {
+	t.Helper()
+	store, err := beads.OpenSQLiteStore(dir, append([]beads.SQLiteStoreOption{beads.WithSQLiteStoreIDPrefix("gcg")}, options...)...)
+	if err != nil {
+		t.Fatalf("opening the SQLite binding in %s: %v", dir, err)
+	}
+	t.Cleanup(func() { _ = store.(interface{ CloseStore() error }).CloseStore() })
+	return store
 }
 
 // TestHookClaimRouteVerdictDegradesRatherThanWedgingTheTick states what
@@ -719,7 +799,7 @@ func TestHookClaimRouteVerdictDegradesRatherThanWedgingTheTick(t *testing.T) {
 	}
 }
 
-// claimRouteNoCASStore models a binding leaf without the two-argument claim.
+// claimRouteNoCASStore models a binding leaf without a conditional writer.
 // Embedding the beads.Store INTERFACE re-exports only that interface's methods,
 // so the leaf lacks the capability whatever store it wraps.
 type claimRouteNoCASStore struct{ beads.Store }

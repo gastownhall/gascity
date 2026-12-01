@@ -21,11 +21,16 @@ import (
 // claimBd is a bd holding one bead, answering what a hook claim runs against
 // it: `show`, the conditional-write probe (`<verb> --help`), and the fenced
 // `update`. before is the bead's show JSON until an update lands, after once one
-// has. revisionFence says whether the probe advertises --if-revision.
+// has. revisionFence says whether the probe advertises --if-revision. A
+// non-nil updateErr is the transport failure an update reports after it has
+// landed, the answer of a write whose connection dropped once bd applied it. A
+// non-nil showErr is the failure every show reports once an update has landed.
 type claimBd struct {
 	t             *testing.T
 	revisionFence bool
 	before, after string
+	updateErr     error
+	showErr       error
 	calls         [][]string
 	updates       [][]string
 }
@@ -47,12 +52,18 @@ func (f *claimBd) install() {
 				}
 				return []byte("Flags:\n      --claim   claim the issue\n"), nil
 			case len(args) >= 1 && args[0] == "show":
-				if len(f.updates) > 0 {
+				switch {
+				case len(f.updates) > 0 && f.showErr != nil:
+					return nil, f.showErr
+				case len(f.updates) > 0:
 					return []byte("[" + f.after + "]"), nil
 				}
 				return []byte("[" + f.before + "]"), nil
 			case len(args) >= 1 && args[0] == "update":
 				f.updates = append(f.updates, append([]string(nil), args...))
+				if f.updateErr != nil {
+					return nil, f.updateErr
+				}
 				return []byte("[" + f.after + "]"), nil
 			default:
 				f.t.Fatalf("unexpected bd args: %#v", args)
@@ -721,15 +732,35 @@ func storeHookClaim(store beads.Store) hookClaimFunc {
 	}
 }
 
+// guardedStoreHookClaim is the bd claim's guarded tier (hookClaimExact over
+// molecule.ClaimExactOrGuardedOn, as hookClaimWithBdStore runs it) against an
+// in-process store.
+func guardedStoreHookClaim(target molecule.GuardedClaimTarget) hookClaimFunc {
+	return func(_ context.Context, _ string, _ []string, req hookClaimRequest) (beads.Bead, bool, error) {
+		return hookClaimExact(req, func(id string, want molecule.ClaimExactPreconditions, from string, onSuccess beads.UpdateOpts) (beads.Bead, molecule.ClaimExactOutcome, error) {
+			return molecule.ClaimExactOrGuardedOn(target, id, want, from, onSuccess)
+		})
+	}
+}
+
 // fencedHookClaim drives doHookClaim against an in-process store through the
-// production claim (storeHookClaim), recording every store operation so a test
-// can count what the claim wrote. The work query answers with the observations
-// the test passes to run, which may be older than the store.
+// production claim (storeHookClaim, or claim when set), recording every store
+// operation so a test can count what the claim wrote. The work query answers
+// with the observations the test passes to run, which may be older than the
+// store.
 type fencedHookClaim struct {
 	store    *beads.MemStore
 	rec      *beadstest.OpRecordingStore
+	claim    hookClaimFunc
 	rejected []fencedHookClaimRejection
 	failed   map[string]error
+}
+
+// fencedHookClaimTick is what one `gc hook --claim` tick produced.
+type fencedHookClaimTick struct {
+	code           int
+	stdout, stderr string
+	drained        bool
 }
 
 // fencedHookClaimRejection is one bead.claim_rejected the hook reported.
@@ -761,21 +792,44 @@ func (f *fencedHookClaim) seed(t *testing.T, step string) beads.Bead {
 	return b
 }
 
-// run is one `gc hook --claim` tick whose work query served observed.
+// run is one `gc hook --claim` tick whose work query served observed, ending
+// in one result line.
 func (f *fencedHookClaim) run(t *testing.T, observed ...beads.Bead) (hookClaimJSONResult, string) {
+	t.Helper()
+	tick := f.tick(t, observed...)
+	if tick.code != 0 {
+		t.Fatalf("doHookClaim = %d, want 0; stderr=%s", tick.code, tick.stderr)
+	}
+	var result hookClaimJSONResult
+	if err := json.Unmarshal([]byte(tick.stdout), &result); err != nil {
+		t.Fatalf("stdout is not one JSON result: %v\nraw: %s\nstderr: %s", err, tick.stdout, tick.stderr)
+	}
+	return result, tick.stderr
+}
+
+// tick is one `gc hook --claim` tick whose work query served observed.
+func (f *fencedHookClaim) tick(t *testing.T, observed ...beads.Bead) fencedHookClaimTick {
 	t.Helper()
 	rows, err := json.Marshal(observed)
 	if err != nil {
 		t.Fatalf("encoding work query rows: %v", err)
 	}
+	claim := f.claim
+	if claim == nil {
+		claim = storeHookClaim(f.rec)
+	}
+	var tick fencedHookClaimTick
 	ops := hookClaimOps{
 		Runner: func(string, string) (string, error) { return string(rows), nil },
-		Claim:  storeHookClaim(f.rec),
+		Claim:  claim,
 		ReadWorkMeta: func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
 			return f.rec.Get(beadID)
 		},
 		StampWorkMeta: func(_ context.Context, _ string, _ []string, beadID, _ string, patch map[string]string) error {
 			return f.rec.Update(beadID, beads.UpdateOpts{Metadata: patch})
+		},
+		Release: func(_ context.Context, _ string, _ []string, beadID, assignee string) (bool, error) {
+			return f.rec.ReleaseIfCurrent(beadID, assignee)
 		},
 		EmitClaimRejected: func(beadID, holder, _ string) {
 			f.rejected = append(f.rejected, fencedHookClaimRejection{beadID: beadID, holder: holder})
@@ -788,11 +842,14 @@ func (f *fencedHookClaim) run(t *testing.T, observed ...beads.Bead) (hookClaimJS
 		ResolveWorkBranch: func(hookClaimWorkTree) string { return "" },
 		PublishRunMap:     noopPublishRunMap,
 		StampSessionClaim: noopStampSessionClaim,
-		DrainAck:          func(io.Writer) error { return nil },
-		ReadWorkStarted:   noStartedClaims,
+		DrainAck: func(io.Writer) error {
+			tick.drained = true
+			return nil
+		},
+		ReadWorkStarted: noStartedClaims,
 	}
 	var stdout, stderr bytes.Buffer
-	code := doHookClaim("work-query", t.TempDir(), hookClaimOptions{
+	tick.code = doHookClaim("work-query", t.TempDir(), hookClaimOptions{
 		Assignee:           fencedClaimActor,
 		IdentityCandidates: []string{fencedClaimActor},
 		RouteTargets:       []string{"worker"},
@@ -800,14 +857,8 @@ func (f *fencedHookClaim) run(t *testing.T, observed ...beads.Bead) (hookClaimJS
 		DrainAck:           true,
 		JSON:               true,
 	}, ops, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("doHookClaim = %d, want 0; stderr=%s", code, stderr.String())
-	}
-	var result hookClaimJSONResult
-	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
-		t.Fatalf("stdout is not one JSON result: %v\nraw: %s\nstderr: %s", err, stdout.String(), stderr.String())
-	}
-	return result, stderr.String()
+	tick.stdout, tick.stderr = stdout.String(), stderr.String()
+	return tick
 }
 
 // writesTo lists the store writes that landed on id, by op kind.
@@ -843,36 +894,233 @@ func (f *fencedHookClaim) mustGet(t *testing.T, id string) beads.Bead {
 	return b
 }
 
+// claimWriteCapture is a revision-fenced store that records the options of
+// every fenced write (UpdateIfMatch) made to it.
+type claimWriteCapture struct {
+	*beads.MemStore
+	fenced []beads.UpdateOpts
+}
+
+func (c *claimWriteCapture) UpdateIfMatch(id string, expectedRevision int64, opts beads.UpdateOpts) error {
+	c.fenced = append(c.fenced, opts)
+	return c.MemStore.UpdateIfMatch(id, expectedRevision, opts)
+}
+
 // TestHookClaimFreshTierWritesGenerationAndIdentityInOneWrite pins AC-2: a
 // fresh claim is one revision-fenced write carrying the status, the assignee,
-// the next claim generation and the session identity, with no identity write
-// after it.
+// the next claim generation and the session identity, and nothing else. The
+// claim time is stamped after delivery, by the one write that follows it.
 func TestHookClaimFreshTierWritesGenerationAndIdentityInOneWrite(t *testing.T) {
-	f := newFencedHookClaim(beads.NewMemStore(), nil)
+	capture := &claimWriteCapture{MemStore: beads.NewMemStore()}
+	f := newFencedHookClaim(capture.MemStore, func(*beads.MemStore) beads.Store { return capture })
 	work := f.seed(t, "build")
 
 	result, stderr := f.run(t, work)
 	if result.Action != "work" || result.BeadID != work.ID {
 		t.Fatalf("result = %+v, want work on %s; stderr=%s", result, work.ID, stderr)
 	}
-	if got, want := f.writesTo(work.ID), []string{beadstest.OpUpdateIfMatch}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("writes to %s = %q, want exactly %q", work.ID, got, want)
+	if got, want := f.writesTo(work.ID), []string{beadstest.OpUpdateIfMatch, beadstest.OpUpdate}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("writes to %s = %q, want the fenced claim then the post-delivery stamp %q", work.ID, got, want)
+	}
+	if len(capture.fenced) != 1 {
+		t.Fatalf("fenced writes = %d, want the one claim write", len(capture.fenced))
+	}
+	claimWrite := capture.fenced[0]
+	if claimWrite.Status == nil || *claimWrite.Status != "in_progress" || claimWrite.Assignee == nil || *claimWrite.Assignee != fencedClaimActor {
+		t.Fatalf("claim write = %+v, want status in_progress and assignee %s", claimWrite, fencedClaimActor)
+	}
+	if want := map[string]string{
+		beadmeta.ClaimGenerationMetadataKey: "1",
+		beadmeta.SessionIDMetadataKey:       "mc-sess1",
+		beadmeta.SessionNameMetadataKey:     fencedClaimActor,
+	}; !reflect.DeepEqual(claimWrite.Metadata, want) {
+		t.Fatalf("claim write metadata = %v, want exactly the generation and the session identity %v", claimWrite.Metadata, want)
 	}
 	claimed := f.mustGet(t, work.ID)
 	if claimed.Status != "in_progress" || claimed.Assignee != fencedClaimActor {
 		t.Fatalf("claimed bead status=%q assignee=%q, want in_progress/%s", claimed.Status, claimed.Assignee, fencedClaimActor)
 	}
-	for key, want := range map[string]string{
-		beadmeta.ClaimGenerationMetadataKey: "1",
-		beadmeta.SessionIDMetadataKey:       "mc-sess1",
-		beadmeta.SessionNameMetadataKey:     fencedClaimActor,
-	} {
-		if got := claimed.Metadata[key]; got != want {
-			t.Errorf("%s = %q, want %q", key, got, want)
+	if claimed.Metadata[beadmeta.ClaimedAtMetadataKey] == "" {
+		t.Errorf("%s missing after delivery", beadmeta.ClaimedAtMetadataKey)
+	}
+}
+
+// TestHookClaimGivenBackLeavesNoClaimTime pins that a claim the hook gives back
+// before delivery leaves no claim time on the reopened bead. Here the readback
+// finds an exclusion added after the work query read the bead, so the hook
+// releases the claim it just won. The claim write recorded only the session
+// identity and the generation; the write-once gc.claimed_at, like the checkout
+// keys, waits for delivery, so the next claimant stamps its own.
+func TestHookClaimGivenBackLeavesNoClaimTime(t *testing.T) {
+	f := newFencedHookClaim(beads.NewMemStore(), nil)
+	work := f.seed(t, "build")
+	if err := f.store.SetMetadata(work.ID, beadmeta.ExcludeClaimantsMetadataKey, fencedClaimActor); err != nil {
+		t.Fatalf("excluding this session after the read: %v", err)
+	}
+
+	result, stderr := f.run(t, work)
+	if result.Action != "drain" || result.Reason != hookClaimReasonNoWork {
+		t.Fatalf("result = %+v, want drain/%s after giving the claim back; stderr=%s", result, hookClaimReasonNoWork, stderr)
+	}
+	if !strings.Contains(stderr, "released "+work.ID) {
+		t.Fatalf("stderr = %q, want the release of %s reported", stderr, work.ID)
+	}
+	reopened := f.mustGet(t, work.ID)
+	if reopened.Status != "open" || reopened.Assignee != "" {
+		t.Fatalf("reopened bead status=%q assignee=%q, want open and unassigned", reopened.Status, reopened.Assignee)
+	}
+	for _, key := range []string{beadmeta.ClaimedAtMetadataKey, beadmeta.WorkDirMetadataKey, beadmeta.WorkBranchMetadataKey} {
+		if got, ok := reopened.Metadata[key]; ok {
+			t.Errorf("reopened bead carries %s=%q from a claim that was given back", key, got)
 		}
 	}
-	if claimed.Metadata[beadmeta.ClaimedAtMetadataKey] == "" {
-		t.Errorf("%s missing from the claim write", beadmeta.ClaimedAtMetadataKey)
+}
+
+// lostAnswerStore is a revision-fenced store whose claim write to id lands and
+// then reports the transport failure that loses its answer, the shape of a bd
+// whose connection dropped after the server applied the update. unreadable
+// also fails every read of id once that write landed, so no re-read can tell
+// it landed. guarded makes it a bd without --if-revision: the revision fence
+// answers unsupported, and claims land through the status/assignee guard.
+// claims lists the id of every claim write sent to it.
+type lostAnswerStore struct {
+	*beads.MemStore
+	id                  string
+	unreadable, guarded bool
+	landed              bool
+	claims              []string
+}
+
+func (s *lostAnswerStore) Get(id string) (beads.Bead, error) {
+	if s.unreadable && s.landed && id == s.id {
+		return beads.Bead{}, errors.New("bd show: read tcp 127.0.0.1:3307: connection reset by peer")
+	}
+	return s.MemStore.Get(id)
+}
+
+func (s *lostAnswerStore) UpdateIfMatch(id string, expectedRevision int64, opts beads.UpdateOpts) error {
+	if s.guarded {
+		return beads.ErrConditionalWriteUnsupported
+	}
+	s.claims = append(s.claims, id)
+	if err := s.MemStore.UpdateIfMatch(id, expectedRevision, opts); err != nil {
+		return err
+	}
+	return s.answer(id)
+}
+
+func (s *lostAnswerStore) UpdateIfAssignment(id, expectedStatus, expectedAssignee string, opts beads.UpdateOpts) (bool, error) {
+	s.claims = append(s.claims, id)
+	current, err := s.MemStore.Get(id)
+	if err != nil {
+		return false, err
+	}
+	if current.Status != expectedStatus || current.Assignee != expectedAssignee {
+		return false, nil
+	}
+	if err := s.Update(id, opts); err != nil {
+		return false, err
+	}
+	if err := s.answer(id); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// answer is the reply to a write that landed on id: the lost answer for id's
+// claim, success for every other write.
+func (s *lostAnswerStore) answer(id string) error {
+	if id != s.id {
+		return nil
+	}
+	s.landed = true
+	return errors.New("bd update: read tcp 127.0.0.1:3307: connection reset by peer")
+}
+
+// TestHookClaimSettlesAClaimWriteWhoseAnswerWasLost pins that a claim whose
+// fenced write landed but whose answer was lost is handed out, not skipped:
+// the claim re-reads the bead, finds its own write, and the hook delivers that
+// bead instead of recording a failed claim and claiming a second one (or
+// draining) while the first stays in_progress under this session.
+func TestHookClaimSettlesAClaimWriteWhoseAnswerWasLost(t *testing.T) {
+	t.Run("a later candidate is left alone", func(t *testing.T) {
+		store := &lostAnswerStore{MemStore: beads.NewMemStore()}
+		f := newFencedHookClaim(store.MemStore, func(*beads.MemStore) beads.Store { return store })
+		first := f.seed(t, "build")
+		second := f.seed(t, "review")
+		store.id = first.ID
+
+		result, stderr := f.run(t, first, second)
+		if result.Action != "work" || result.BeadID != first.ID {
+			t.Fatalf("result = %+v, want work on %s, the bead whose claim landed; stderr=%s", result, first.ID, stderr)
+		}
+		if writes := f.writesTo(second.ID); len(writes) != 0 {
+			t.Fatalf("second candidate was written %q; the hook claimed a second bead", writes)
+		}
+		if len(f.failed) != 0 {
+			t.Fatalf("claim_failed recorded for %v; the claim landed", f.failed)
+		}
+		if got := f.mustGet(t, first.ID); got.Status != "in_progress" || got.Assignee != fencedClaimActor {
+			t.Fatalf("first bead status=%q assignee=%q, want in_progress/%s", got.Status, got.Assignee, fencedClaimActor)
+		}
+	})
+	t.Run("a sole candidate is not drained", func(t *testing.T) {
+		store := &lostAnswerStore{MemStore: beads.NewMemStore()}
+		f := newFencedHookClaim(store.MemStore, func(*beads.MemStore) beads.Store { return store })
+		work := f.seed(t, "build")
+		store.id = work.ID
+
+		result, stderr := f.run(t, work)
+		if result.Action != "work" || result.BeadID != work.ID {
+			t.Fatalf("result = %+v, want work on %s, not a %s drain; stderr=%s", result, work.ID, hookClaimReasonClaimsErrored, stderr)
+		}
+	})
+}
+
+// TestHookClaimStopsOnAClaimWhoseOutcomeIsUnknown pins the fresh tier's answer
+// to a claim write whose answer was lost and whose re-read failed too, on the
+// revision-fenced tier and on the guarded tier alike. Nothing tells whether the
+// write landed, so the bead may be this session's: the hook exits non-zero with
+// no result line and no drain, and leaves the next candidate untouched, rather
+// than record a failed claim and claim a second bead while the first may sit
+// in_progress under this session with no receipt.
+func TestHookClaimStopsOnAClaimWhoseOutcomeIsUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		guarded bool
+	}{
+		{name: "revision fence"},
+		{name: "status and assignee guard", guarded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &lostAnswerStore{MemStore: beads.NewMemStore(), unreadable: true, guarded: tc.guarded}
+			f := newFencedHookClaim(store.MemStore, func(*beads.MemStore) beads.Store { return store })
+			if tc.guarded {
+				f.claim = guardedStoreHookClaim(store)
+			}
+			first := f.seed(t, "build")
+			second := f.seed(t, "review")
+			store.id = first.ID
+
+			tick := f.tick(t, first, second)
+			if tick.code == 0 || tick.stdout != "" || tick.drained {
+				t.Fatalf("tick = exit %d, stdout %q, drained %v; want a non-zero exit with no result line and no drain; stderr=%s",
+					tick.code, tick.stdout, tick.drained, tick.stderr)
+			}
+			if want := []string{first.ID}; !reflect.DeepEqual(store.claims, want) {
+				t.Fatalf("claim writes = %q, want only %q: the hook went on to claim another bead", store.claims, want)
+			}
+			if got := f.mustGet(t, second.ID); got.Status != "open" || got.Assignee != "" || got.Metadata[beadmeta.ClaimGenerationMetadataKey] != "" {
+				t.Fatalf("second bead status=%q assignee=%q generation=%q, want it untouched",
+					got.Status, got.Assignee, got.Metadata[beadmeta.ClaimGenerationMetadataKey])
+			}
+			if got := f.mustGet(t, first.ID); got.Status != "in_progress" || got.Assignee != fencedClaimActor {
+				t.Fatalf("first bead status=%q assignee=%q, want the claim that landed unseen (in_progress/%s)", got.Status, got.Assignee, fencedClaimActor)
+			}
+			if !strings.Contains(tick.stderr, first.ID) {
+				t.Fatalf("stderr = %q, want the unresolved claim of %s named", tick.stderr, first.ID)
+			}
+		})
 	}
 }
 
@@ -990,8 +1238,8 @@ func TestHookClaimReadyTierFencedAndWritesGeneration(t *testing.T) {
 		if result.Action != "work" || result.BeadID != work.ID {
 			t.Fatalf("result = %+v, want work on %s; stderr=%s", result, work.ID, stderr)
 		}
-		if got, want := f.writesTo(work.ID), []string{beadstest.OpUpdateIfMatch}; !reflect.DeepEqual(got, want) {
-			t.Fatalf("writes to %s = %q, want exactly %q", work.ID, got, want)
+		if got, want := f.writesTo(work.ID), []string{beadstest.OpUpdateIfMatch, beadstest.OpUpdate}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("writes to %s = %q, want the fenced promotion then the post-delivery stamp %q", work.ID, got, want)
 		}
 		claimed := f.mustGet(t, work.ID)
 		if claimed.Status != "in_progress" || claimed.Assignee != fencedClaimActor {
@@ -1070,6 +1318,85 @@ func TestHookClaimNoConditionalWriteFailsClosed(t *testing.T) {
 	}
 	if !errors.Is(err, beads.ErrConditionalWriteUnsupported) || !strings.Contains(err.Error(), "conditional writes unsupported") {
 		t.Fatalf("claim_failed error = %v, want one naming the missing conditional-write capability", err)
+	}
+}
+
+// TestHookClaimWithBdStoreSettlesAnUnacknowledgedUpdate pins the bd claim's
+// answer to a fenced update that landed but whose answer was lost: bd never
+// replays such a write, so the claim re-reads the bead, finds its own write
+// and reports the claim won, on the revision-fenced tier and on the guarded
+// tier alike. One update ran; nothing was retried.
+func TestHookClaimWithBdStoreSettlesAnUnacknowledgedUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		revisionFence bool
+	}{
+		{name: "revision fence", revisionFence: true},
+		{name: "status and assignee guard", revisionFence: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bd := &claimBd{
+				t:             t,
+				revisionFence: tc.revisionFence,
+				before:        `{"id":"work-1","status":"open","revision":7,"metadata":{"gc.routed_to":"worker","gc.step_id":"build"}}`,
+				after:         `{"id":"work-1","status":"in_progress","assignee":"worker-1","revision":8,"metadata":{"gc.routed_to":"worker","gc.step_id":"build","gc.claim_generation":"1","gc.session_id":"mc-sess1","gc.session_name":"worker-1"}}`,
+				updateErr:     errors.New("exit status 1: Error: read tcp 127.0.0.1:52144->127.0.0.1:3307: read: connection reset by peer"),
+			}
+			bd.install()
+			observed := beads.Bead{ID: "work-1", Status: "open", Metadata: map[string]string{"gc.routed_to": "worker", "gc.step_id": "build"}}
+
+			claimed, ok, err := hookClaimWithBdStore(context.Background(), "/rig", nil, hookClaimRequest{
+				Observed: observed,
+				Actor:    "worker-1",
+				Identity: map[string]string{
+					beadmeta.SessionIDMetadataKey:   "mc-sess1",
+					beadmeta.SessionNameMetadataKey: "worker-1",
+				},
+			})
+			if err != nil || !ok {
+				t.Fatalf("hookClaimWithBdStore = (ok=%v, err=%v), want the landed claim reported won", ok, err)
+			}
+			if claimed.Status != "in_progress" || claimed.Assignee != "worker-1" || claimed.Metadata[beadmeta.ClaimGenerationMetadataKey] != "1" {
+				t.Fatalf("claimed = status %q assignee %q generation %q, want the landed claim", claimed.Status, claimed.Assignee, claimed.Metadata[beadmeta.ClaimGenerationMetadataKey])
+			}
+			if len(bd.updates) != 1 {
+				t.Fatalf("bd updates = %#v, want exactly one: a write whose answer was lost is never replayed", bd.updates)
+			}
+		})
+	}
+}
+
+// TestHookClaimWithBdStoreLeavesAnUnsettledUpdateUnknown pins the bd claim's
+// answer to a fenced update whose answer was lost and whose re-read failed too,
+// on both tiers: the claim is neither won nor a known commit but an unknown
+// outcome (molecule.ErrClaimOutcomeUnknown), and the update ran once.
+func TestHookClaimWithBdStoreLeavesAnUnsettledUpdateUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		revisionFence bool
+	}{
+		{name: "revision fence", revisionFence: true},
+		{name: "status and assignee guard", revisionFence: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bd := &claimBd{
+				t:             t,
+				revisionFence: tc.revisionFence,
+				before:        `{"id":"work-1","status":"open","revision":7,"metadata":{"gc.routed_to":"worker","gc.step_id":"build"}}`,
+				updateErr:     errors.New("exit status 1: Error: read tcp 127.0.0.1:52144->127.0.0.1:3307: read: connection reset by peer"),
+				showErr:       errors.New("exit status 1: Error: read tcp 127.0.0.1:52146->127.0.0.1:3307: read: connection reset by peer"),
+			}
+			bd.install()
+			observed := beads.Bead{ID: "work-1", Status: "open", Metadata: map[string]string{"gc.routed_to": "worker", "gc.step_id": "build"}}
+
+			_, ok, err := hookClaimWithBdStore(context.Background(), "/rig", nil, hookClaimRequest{Observed: observed, Actor: "worker-1"})
+			if ok || !errors.Is(err, molecule.ErrClaimOutcomeUnknown) || errors.Is(err, molecule.ErrClaimReadbackFailed) {
+				t.Fatalf("hookClaimWithBdStore = (ok=%v, err=%v), want an unknown outcome: not won, not a known commit", ok, err)
+			}
+			if len(bd.updates) != 1 {
+				t.Fatalf("bd updates = %#v, want exactly one: a write whose answer was lost is never replayed", bd.updates)
+			}
+		})
 	}
 }
 

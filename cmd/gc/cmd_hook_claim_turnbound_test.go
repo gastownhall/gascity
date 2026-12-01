@@ -793,6 +793,10 @@ func TestHookClaimStraddleLeavesSessionClaimUntouched(t *testing.T) {
 
 // invocationWindowClaimCity writes a one-worker city offering work-1, an active
 // session bead for the fence, and a fake bd that records its claimant at ownerPath.
+// The fake bd honors the generation-fenced claim like bd: it advertises
+// --if-revision to the capability probe, serves work-1 open at revision 1, and
+// lands `update --json work-1 ... --assignee A ... --if-revision 1` only while
+// work-1 is unowned at that revision, recording A as the claimant.
 func invocationWindowClaimCity(t *testing.T) (cityDir, ownerPath string) {
 	t.Helper()
 	clearGCEnv(t)
@@ -816,22 +820,33 @@ work_query = "printf '[{\"id\":\"work-1\",\"status\":\"open\",\"metadata\":{\"gc
 	fakeBin := t.TempDir()
 	ownerPath = filepath.Join(t.TempDir(), "owner")
 	script := `#!/bin/sh
+[ "$2" = "--help" ] && { printf 'Flags:\n      --if-revision int\n'; exit 0; }
 case "$1" in
 show)
   if [ -s "$CLAIM_OWNER" ]; then
-    printf '[{"id":"work-1","status":"in_progress","assignee":"%s"}]' "$(cat "$CLAIM_OWNER")"
+    printf '[{"id":"work-1","status":"in_progress","assignee":"%s","revision":2}]' "$(cat "$CLAIM_OWNER")"
   else
-    printf '[{"id":"work-1","status":"open","metadata":{"gc.routed_to":"worker"}}]'
+    printf '[{"id":"work-1","status":"open","revision":1,"metadata":{"gc.routed_to":"worker"}}]'
   fi
   exit 0 ;;
 update)
+  assignee=""; ifrevision=""; prev=""
   for arg in "$@"; do
-    if [ "$arg" = "--claim" ]; then
-      printf '%s' "$BEADS_ACTOR" > "$CLAIM_OWNER"
-      printf '[{"id":"work-1","status":"in_progress","assignee":"%s"}]' "$BEADS_ACTOR"
-      exit 0
+    case "$prev" in
+      --assignee) assignee="$arg" ;;
+      --if-revision) ifrevision="$arg" ;;
+    esac
+    prev="$arg"
+  done
+  if [ -n "$ifrevision" ]; then
+    if [ "$ifrevision" != "1" ] || [ -s "$CLAIM_OWNER" ]; then
+      echo '{"error":"revision mismatch","code":"precondition_failed"}'
+      exit 13
     fi
-  done ;;
+    printf '%s' "$assignee" > "$CLAIM_OWNER"
+    printf '[{"id":"work-1","status":"in_progress","assignee":"%s","revision":2}]' "$assignee"
+    exit 0
+  fi ;;
 esac
 printf '[]'
 `

@@ -330,10 +330,9 @@ func TestHookClaimAnnouncesClaimToRunProjection(t *testing.T) {
 	if !reflect.DeepEqual(got.Metadata, stored.Metadata) {
 		t.Fatalf("projected metadata = %v, want the stored row's %v", got.Metadata, stored.Metadata)
 	}
-	// The announcement reads nothing it can derive. The claim is the hook's
-	// last write (the identity stamp rides on it), and after it come only the
-	// claim's own canonical readback, the workflow re-check of the run root,
-	// and the announcement's one edge confirmation.
+	// The announcement reads nothing it can derive: after the hook's last
+	// write (the post-delivery stamp of the claim time), the only bd call is
+	// the one edge confirmation.
 	var afterWrites []string
 	for _, args := range city.bdArgs {
 		if args[0] == "update" {
@@ -342,13 +341,8 @@ func TestHookClaimAnnouncesClaimToRunProjection(t *testing.T) {
 		}
 		afterWrites = append(afterWrites, strings.Join(args, " "))
 	}
-	wantAfterWrites := []string{
-		"show --json " + city.stepID,
-		"show --json " + city.rootID,
-		"dep list " + city.stepID + " --json",
-	}
-	if !slices.Equal(afterWrites, wantAfterWrites) {
-		t.Fatalf("bd calls after the hook's last write = %q, want the claim readback, the root re-check and one edge confirmation %q", afterWrites, wantAfterWrites)
+	if len(afterWrites) != 1 || !strings.HasPrefix(afterWrites[0], "dep list ") {
+		t.Fatalf("bd calls after the hook's last write = %q, want only one edge confirmation", afterWrites)
 	}
 
 	// The announcement is the supervisor's own bead.updated shape: a canonical
@@ -415,12 +409,12 @@ func TestHookClaimAnnouncementFoldsIdempotentlyWithSupervisorAnnouncement(t *tes
 					announcers = append(announcers, who)
 				}
 			}
-			// The claim is one write carrying the identity stamp, so a supervisor
-			// that refetched the row after it already holds the final row: its
-			// later read-back finds nothing new to announce.
+			// The claim write carries the session identity and the post-delivery
+			// stamp the claim time, so a supervisor that refetched the row
+			// between the two announces the stamped row once more.
 			want := []string{"hook", "supervisor"}
 			if supervisorFirst {
-				want = []string{"supervisor", "hook"}
+				want = []string{"supervisor", "hook", "supervisor"}
 			}
 			if !reflect.DeepEqual(announcers, want) {
 				t.Fatalf("bead.updated announcers in log order = %v, want %v", announcers, want)

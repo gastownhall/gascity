@@ -110,12 +110,13 @@ const (
 	// reads the current value, computes the next generation, and applies one
 	// fenced write that advances this key AND commits the claim's effects
 	// (assignee, status, session identity) together. The write is fenced on
-	// the bead's revision (beads.ConditionalWriter.UpdateIfMatch) or, on a
-	// store without a revision fence, on its observed status and assignee
+	// the bead's revision (beads.ConditionalWriter.UpdateIfMatch) or, for a
+	// caller that accepts the weaker fence on a store without one
+	// (molecule.ClaimExactOrGuardedOn), on its observed status and assignee
 	// (beads.AssignmentGuardedUpdater). A stale or racing claimant loses that
 	// write outright with no fallback and no partial effect. See
-	// molecule.ClaimExact's doc for the exact guarantee this does and does
-	// not provide.
+	// molecule.ClaimExact's and molecule.ClaimExactOrGuardedOn's docs for the
+	// exact guarantee each does and does not provide.
 	ClaimGenerationMetadataKey           = "gc.claim_generation"
 	ClosedByAttemptMetadataKey           = "gc.closed_by_attempt"
 	ContinuationGroupMetadataKey         = "gc.continuation_group"

@@ -211,19 +211,25 @@ func newCapabilityRefusingRoute(t *testing.T, ids ...string) *hookClaimClassRout
 	return newClaimClassRouteOver(hidden, graph)
 }
 
-// newWrapperRefusingRoute builds a route through the real constructor over a
-// forwarding wrapper (the class-store emitter every relocated binding is opened
-// behind) whose leaf has no revision-fenced write. The wrapper's own
-// UpdateIfMatch passes newHookClaimClassRoute's door check, so the leaf's
-// missing capability surfaces only per bead, as the wrapper's
-// beads.ErrConditionalWriteUnsupported.
+// newWrapperRefusingRoute builds a route over a forwarding wrapper (the
+// class-store emitter every relocated binding is opened behind) whose leaf has
+// no revision-fenced write, so the leaf's missing capability surfaces per bead
+// as the wrapper's beads.ErrConditionalWriteUnsupported. newHookClaimClassRoute
+// refuses that wrapper at the door (TestHookClaimClassRouteRefusesABindingThatCannotFence),
+// so the route is built past it, as newCapabilityRefusingRoute's is: the row
+// states what happens if such a refusal reaches a claim anyway.
 func newWrapperRefusingRoute(t *testing.T, ids ...string) *hookClaimClassRoute {
 	t.Helper()
 	leaf := newClaimRouteClassStore(t)
 	for _, id := range ids {
 		mintReadyWispStep(t, leaf, id)
 	}
-	return newClaimRouteFor(t, &emittingClassStore{Store: noCASBindingLeaf{Store: leaf}, cityPath: t.TempDir()})
+	wrapper := &emittingClassStore{Store: noCASBindingLeaf{Store: leaf}, cityPath: t.TempDir()}
+	graph, err := storebinding.NewBeadsGraphStore(wrapper)
+	if err != nil {
+		t.Fatalf("projecting the graph front door over the wrapper: %v", err)
+	}
+	return newClaimClassRouteOver(wrapper, graph)
 }
 
 // TestBindingClaimRefusalIsPerBeadNotPerTick is the control-vs-refusal pair.

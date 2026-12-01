@@ -13,8 +13,8 @@ import (
 // ErrClaimGenerationReserved is returned when onSuccess.Metadata passed to
 // ClaimExact tries to set beadmeta.ClaimGenerationMetadataKey directly. That
 // key is owned by ClaimExact's own generation fence; a caller-supplied value
-// would desync it from the single revision-fenced UpdateIfMatch call that
-// commits the generation bump and onSuccess's effects together.
+// would desync it from the single fenced write that commits the generation
+// bump and onSuccess's effects together.
 var ErrClaimGenerationReserved = errors.New("claim exact: onSuccess.Metadata must not set the reserved claim generation key")
 
 // ClaimExactPreconditions is the set of caller-observed facts a claim expects
@@ -52,19 +52,20 @@ func ObservedClaimPreconditions(observed beads.Bead) (ClaimExactPreconditions, s
 // ClaimExactOutcome classifies how ClaimExact resolved. It is always paired
 // with a nil error; a non-nil error means the call could not be confirmed as a
 // clean win (unknown bead, store without conditional-write support, an
-// unsupported onSuccess field) and the outcome is "". On error the returned
-// bead is the freshest snapshot this call held: a re-Get after a failed
-// write, or the pre-write Get snapshot. It is the zero Bead only when the
-// reserved-key guard rejected the call before any read, or when the initial
-// Get itself failed — check for that before inspecting it.
+// unsupported onSuccess field, a failed write the re-read could not prove
+// landed) and the outcome is "". On error the returned bead is the freshest
+// snapshot this call held: a re-Get after a failed write, or the pre-write Get
+// snapshot. It is the zero Bead only when the reserved-key guard rejected the
+// call before any read, or when the initial Get itself failed — check for that
+// before inspecting it.
 type ClaimExactOutcome string
 
 const (
-	// ClaimExactClaimed means the preconditions matched and a single fenced
-	// write (revision-fenced, or assignment-guarded on a store without a
-	// revision fence) atomically advanced the generation and applied
-	// onSuccess together; no other write could have interleaved between the
-	// two.
+	// ClaimExactClaimed means the preconditions matched and one fenced write
+	// advanced the generation and applied onSuccess together. Under the
+	// revision fence no other write could have interleaved between the two;
+	// ClaimExactOrGuardedOn's assignment-guard tier promises less (see its
+	// doc).
 	ClaimExactClaimed ClaimExactOutcome = "claimed"
 	// ClaimExactPreconditionFailed means the bead's current status, assignee,
 	// step, routing, or workflow root/group identity did not match want. No write was
@@ -72,8 +73,8 @@ const (
 	ClaimExactPreconditionFailed ClaimExactOutcome = "precondition_failed"
 	// ClaimExactStale means the bead's claim generation was not exactly
 	// fromGeneration (checked before the write), or the bead's revision (or,
-	// on the guarded tier, its status or assignee) had moved by the time the
-	// single fenced write ran, so this call did
+	// on ClaimExactOrGuardedOn's guarded tier, its status or assignee) had
+	// moved by the time the single fenced write ran, so this call did
 	// not win the transition and onSuccess was never applied — including
 	// when the current generation already equals what this call would have
 	// advanced to. That case is deliberately NOT treated as an idempotent success:
@@ -96,14 +97,30 @@ const (
 // like a refused or failed write, which would strand the bead it now owns.
 var ErrClaimReadbackFailed = errors.New("claim exact: claim committed but re-reading the claimed bead failed")
 
+// ErrClaimOutcomeUnknown marks a ClaimExact error whose claim write failed
+// without a refusal, so it may have committed, and whose settling re-read
+// failed too, so nothing tells whether it did. Unlike ErrClaimReadbackFailed it
+// does not say the claim is this caller's, only that it may be. A caller must
+// stop on it rather than treat it like a refused or failed write: claiming
+// other work would leave the bead it may now own stranded. The error wraps the
+// write's own error as well.
+var ErrClaimOutcomeUnknown = errors.New("claim exact: claim outcome unknown: the write failed without a refusal and re-reading the bead failed too")
+
 // ClaimTarget is the narrow store surface ClaimExactOn needs: a read of the one
-// bead and a revision-fenced write to it. A target whose UpdateIfMatch answers
-// beads.ErrConditionalWriteUnsupported may also implement
-// beads.AssignmentGuardedUpdater, which ClaimExactOn then uses as its guarded
-// tier. The class route's closed graph front door satisfies it structurally.
+// bead and a revision-fenced write to it. The class route's closed graph front
+// door satisfies it structurally.
 type ClaimTarget interface {
 	Get(id string) (beads.Bead, error)
 	UpdateIfMatch(id string, expectedRevision int64, opts beads.UpdateOpts) error
+}
+
+// GuardedClaimTarget is a ClaimTarget that can also apply an update fenced on
+// the bead's status and assignee (beads.AssignmentGuardedUpdater), as BdStore
+// does with `bd update --if-status --if-assignee`. Only ClaimExactOrGuardedOn
+// uses that guard.
+type GuardedClaimTarget interface {
+	ClaimTarget
+	beads.AssignmentGuardedUpdater
 }
 
 // ClaimExact claims the single bead id only when want's fields match the
@@ -111,30 +128,31 @@ type ClaimTarget interface {
 // beadmeta.ClaimGenerationMetadataKey equals fromGeneration. On a match it
 // atomically advances the generation key by one AND applies onSuccess
 // (typically execution identity: Assignee, session metadata, Status) in one
-// fenced write. It is ClaimExactOn over store's conditional-write capabilities.
+// revision-fenced write. It is ClaimExactOn over store's conditional writer,
+// resolved through beads.As so it sees through the class layers.
 //
-// The write is fenced in one of two tiers, tried in order:
+// The generation bump and onSuccess are folded into one
+// beads.ConditionalWriter.UpdateIfMatch call, fenced on the revision this
+// call's own Get observed. UpdateIfMatch applies them only if no other write
+// landed since; otherwise the whole write is rejected atomically
+// (*beads.PreconditionFailedError), so no second claimant's write can land
+// between the generation CAS and the effects. A store without a revision fence
+// (no beads.ConditionalWriter, or one answering
+// beads.ErrConditionalWriteUnsupported) fails closed with that error rather
+// than downgrading to a weaker or unconditional write. ClaimExactOrGuardedOn is
+// the variant for a caller that accepts an assignment guard there instead.
 //
-//   - Revision: one beads.ConditionalWriter.UpdateIfMatch call, fenced on the
-//     revision this call's own Get observed. The whole write is rejected
-//     atomically (*beads.PreconditionFailedError) if any other write landed
-//     since, so no second claimant can interleave between the generation CAS
-//     and the effects.
-//   - Assignment guard: when the store cannot fence on revision (no
-//     ConditionalWriter, or one answering beads.ErrConditionalWriteUnsupported,
-//     such as a released bd without --if-revision), want.Status and
-//     want.Assignee are both set, and the store implements
-//     beads.AssignmentGuardedUpdater, the same effects (generation included)
-//     land through UpdateIfAssignment(id, *want.Status, *want.Assignee, …).
-//     The status and assignee are checked inside the write; the other
-//     preconditions and the generation are checked on the read just before
-//     it. A claim moves status (open → in_progress), so the in-write guard
-//     admits exactly one claimant per observed generation.
-//
-// A store with neither capability fails closed with
-// beads.ErrConditionalWriteUnsupported rather than downgrading to an
-// unconditional write. A write that committed but whose re-read failed
-// returns an error wrapping ErrClaimReadbackFailed.
+// A failed write that is neither a refusal nor unsupported, such as an
+// ambiguous transport error (connection reset, i/o timeout), may still have
+// committed, and the conditional-write stores never replay one. The call then
+// re-reads the bead: when it carries every effect the write applies (the
+// status, the assignee and each metadata value, the next generation included),
+// the write landed and the call reports ClaimExactClaimed with that read;
+// otherwise it returns the write error. When that re-read fails as well,
+// nothing tells whether the write landed, and the error wraps
+// ErrClaimOutcomeUnknown along with the write error. A write that succeeded
+// but whose final re-read failed returns an error wrapping
+// ErrClaimReadbackFailed.
 //
 // ClaimExact never falls back to an unconditional write and never retries
 // against a different bead. A stale or conflicting caller gets
@@ -148,8 +166,44 @@ func ClaimExact(store beads.MoleculeTarget, id string, want ClaimExactPreconditi
 }
 
 // ClaimExactOn is ClaimExact over any ClaimTarget, for callers that hold a
-// closed store contract rather than a beads.Store.
+// closed store contract rather than a beads.Store. It fences on the revision
+// only, exactly as ClaimExact does.
 func ClaimExactOn(target ClaimTarget, id string, want ClaimExactPreconditions, fromGeneration string, onSuccess beads.UpdateOpts) (beads.Bead, ClaimExactOutcome, error) {
+	return claimExact(target, nil, id, want, fromGeneration, onSuccess)
+}
+
+// ClaimExactOrGuardedOn is ClaimExactOn for a caller that accepts a weaker
+// fence on a store without a revision fence. It tries the revision fence
+// first, with ClaimExactOn's guarantee. Only when UpdateIfMatch answers
+// beads.ErrConditionalWriteUnsupported (a bd without --if-revision, which no
+// published bd release has yet) and want sets both Status and Assignee do the
+// same effects, the next generation included, land through
+// UpdateIfAssignment(id, *want.Status, *want.Assignee, …). That tier promises
+// less:
+//
+//   - The status and assignee are checked inside the write. A bead whose
+//     owner or status changed since this call's read is refused unwritten
+//     (ClaimExactStale), and of the claimants that read the same open bead
+//     exactly one lands, because the claim itself moves the status.
+//   - The step, route, root, continuation group and generation are checked
+//     only on this call's read before the write. A write that changes only
+//     those between that read and the guarded write does not refuse the
+//     claim, and a claim released again in that window (its status and
+//     assignee restored) lets this claim land the same generation that claim
+//     wrote.
+//
+// A caller takes that window knowingly: the alternative on such a store is no
+// fenced claim at all. A failed guarded write is settled by the same re-read
+// as a failed revision-fenced one. Without want.Status and want.Assignee, or
+// when the guard answers beads.ErrConditionalWriteUnsupported too, the claim
+// fails closed with that error and writes nothing.
+func ClaimExactOrGuardedOn(target GuardedClaimTarget, id string, want ClaimExactPreconditions, fromGeneration string, onSuccess beads.UpdateOpts) (beads.Bead, ClaimExactOutcome, error) {
+	return claimExact(target, target, id, want, fromGeneration, onSuccess)
+}
+
+// claimExact is the body every entry point shares. guard is nil for the
+// revision-only contract of ClaimExact and ClaimExactOn.
+func claimExact(target ClaimTarget, guard beads.AssignmentGuardedUpdater, id string, want ClaimExactPreconditions, fromGeneration string, onSuccess beads.UpdateOpts) (beads.Bead, ClaimExactOutcome, error) {
 	if _, reserved := onSuccess.Metadata[beadmeta.ClaimGenerationMetadataKey]; reserved {
 		return beads.Bead{}, "", fmt.Errorf("claim exact %q: %w", id, ErrClaimGenerationReserved)
 	}
@@ -173,21 +227,16 @@ func ClaimExactOn(target ClaimTarget, id string, want ClaimExactPreconditions, f
 	}
 
 	effects := claimEffectsWithGeneration(onSuccess, toGeneration)
-	err = target.UpdateIfMatch(id, b.Revision, effects)
+	landed, err := claimExactWrite(target, guard, id, b.Revision, want, effects)
 	switch {
-	case err == nil:
 	case beads.IsPreconditionFailed(err):
 		return bestEffortGet(target, id, b), ClaimExactStale, nil
-	case errors.Is(err, beads.ErrConditionalWriteUnsupported):
-		landed, guardErr := claimExactGuarded(target, id, want, effects)
-		if guardErr != nil {
-			return bestEffortGet(target, id, b), "", fmt.Errorf("claim exact %q: %w", id, guardErr)
-		}
-		if !landed {
-			return bestEffortGet(target, id, b), ClaimExactStale, nil
-		}
-	default:
-		return bestEffortGet(target, id, b), "", fmt.Errorf("claim exact %q: applying claim effects: %w", id, err)
+	case beads.IsConditionalWriteUnsupported(err):
+		return b, "", fmt.Errorf("claim exact %q: %w", id, err)
+	case err != nil:
+		return settleUnacknowledgedClaim(target, id, b, effects, err)
+	case !landed:
+		return bestEffortGet(target, id, b), ClaimExactStale, nil
 	}
 
 	final, err := target.Get(id)
@@ -197,30 +246,78 @@ func ClaimExactOn(target ClaimTarget, id string, want ClaimExactPreconditions, f
 	return final, ClaimExactClaimed, nil
 }
 
-// claimExactGuarded is ClaimExactOn's assignment-guard tier, reached only after
-// the revision fence answered beads.ErrConditionalWriteUnsupported. It reports
-// whether the guarded write landed. Without the guard capability, or without a
-// status and assignee to guard on, it returns the unsupported error so the
-// caller fails closed.
-func claimExactGuarded(target ClaimTarget, id string, want ClaimExactPreconditions, effects beads.UpdateOpts) (bool, error) {
-	guard, ok := target.(beads.AssignmentGuardedUpdater)
-	if !ok || want.Status == nil || want.Assignee == nil {
-		return false, fmt.Errorf("no revision fence and no status/assignee guard for this claim: %w", beads.ErrConditionalWriteUnsupported)
+// claimExactWrite applies effects in one fenced write and reports whether it
+// landed. It fences on revision and, only when that answers
+// beads.ErrConditionalWriteUnsupported and guard is set, on the observed status
+// and assignee. A refusal is (false, nil) from the guard or a
+// *beads.PreconditionFailedError from the revision fence; a claim neither
+// fence can carry answers beads.ErrConditionalWriteUnsupported.
+func claimExactWrite(target ClaimTarget, guard beads.AssignmentGuardedUpdater, id string, revision int64, want ClaimExactPreconditions, effects beads.UpdateOpts) (bool, error) {
+	err := target.UpdateIfMatch(id, revision, effects)
+	if !beads.IsConditionalWriteUnsupported(err) {
+		return err == nil, err
+	}
+	switch {
+	case guard == nil:
+		return false, fmt.Errorf("no revision fence for this claim: %w", err)
+	case want.Status == nil || want.Assignee == nil:
+		return false, fmt.Errorf("no revision fence, and no observed status and assignee to guard this claim on: %w", err)
 	}
 	landed, err := guard.UpdateIfAssignment(id, *want.Status, *want.Assignee, effects)
-	if err != nil {
-		if errors.Is(err, beads.ErrConditionalWriteUnsupported) {
-			return false, fmt.Errorf("no revision fence and no status/assignee guard for this claim: %w", err)
-		}
-		return false, fmt.Errorf("applying guarded claim effects: %w", err)
+	switch {
+	case beads.IsConditionalWriteUnsupported(err):
+		return false, fmt.Errorf("no revision fence and no status/assignee guard for this claim: %w", err)
+	case err != nil:
+		return false, fmt.Errorf("through the status/assignee guard: %w", err)
 	}
 	return landed, nil
 }
 
+// settleUnacknowledgedClaim decides a fenced claim write that failed without
+// a refusal. Such a failure (an ambiguous transport error above all) may have
+// committed, and the conditional-write stores leave the answer to the caller's
+// re-read rather than replay the write. The bead is this call's claim when it
+// carries every effect the write applies (claimEffectsLanded): the call then
+// reports ClaimExactClaimed with that read as the canonical bead. Otherwise it
+// returns writeErr with the re-read as the bead. When the re-read fails too,
+// nothing tells whether the write landed: it returns writeErr wrapped with
+// ErrClaimOutcomeUnknown, and the bead is the observation the claim was fenced
+// to.
+func settleUnacknowledgedClaim(target ClaimTarget, id string, observed beads.Bead, effects beads.UpdateOpts, writeErr error) (beads.Bead, ClaimExactOutcome, error) {
+	current, err := target.Get(id)
+	if err != nil {
+		return observed, "", fmt.Errorf("claim exact %q: %w: applying claim effects: %w (re-reading the bead to tell whether the write landed: %s)", id, ErrClaimOutcomeUnknown, writeErr, err.Error())
+	}
+	if claimEffectsLanded(current, effects) {
+		return current, ClaimExactClaimed, nil
+	}
+	return current, "", fmt.Errorf("claim exact %q: applying claim effects: %w", id, writeErr)
+}
+
+// claimEffectsLanded reports whether b carries every effect a claim write
+// applies: its status and assignee when they are set, and each of its
+// metadata values. The metadata includes the next claim generation, which
+// names the one transition out of the generation the claim observed, so a
+// bead carrying it with this claim's owner and identity is this claim.
+func claimEffectsLanded(b beads.Bead, effects beads.UpdateOpts) bool {
+	if effects.Status != nil && b.Status != *effects.Status {
+		return false
+	}
+	if effects.Assignee != nil && b.Assignee != *effects.Assignee {
+		return false
+	}
+	for key, value := range effects.Metadata {
+		if b.Metadata[key] != value {
+			return false
+		}
+	}
+	return true
+}
+
 // moleculeClaimTarget adapts a beads.MoleculeTarget to ClaimTarget, resolving
-// each conditional-write capability through beads.As so it sees through the
-// class layers. A capability the store lacks answers
-// beads.ErrConditionalWriteUnsupported, which ClaimExactOn treats as absent.
+// the conditional writer through beads.As so it sees through the class layers.
+// A store without one answers beads.ErrConditionalWriteUnsupported, which
+// ClaimExactOn fails closed on.
 type moleculeClaimTarget struct {
 	store beads.MoleculeTarget
 }
@@ -235,18 +332,10 @@ func (t moleculeClaimTarget) UpdateIfMatch(id string, expectedRevision int64, op
 	return writer.UpdateIfMatch(id, expectedRevision, opts)
 }
 
-func (t moleculeClaimTarget) UpdateIfAssignment(id, expectedStatus, expectedAssignee string, opts beads.UpdateOpts) (bool, error) {
-	guard, ok := beads.As[beads.AssignmentGuardedUpdater](t.store)
-	if !ok {
-		return false, beads.ErrConditionalWriteUnsupported
-	}
-	return guard.UpdateIfAssignment(id, expectedStatus, expectedAssignee, opts)
-}
-
 // claimEffectsWithGeneration returns a copy of onSuccess with
 // beadmeta.ClaimGenerationMetadataKey added to its Metadata, so the
-// generation fence and the caller's effects travel in one UpdateIfMatch call.
-// The caller's onSuccess.Metadata is never mutated.
+// generation fence and the caller's effects travel in one fenced write. The
+// caller's onSuccess.Metadata is never mutated.
 func claimEffectsWithGeneration(onSuccess beads.UpdateOpts, toGeneration string) beads.UpdateOpts {
 	metadata := make(map[string]string, len(onSuccess.Metadata)+1)
 	for k, v := range onSuccess.Metadata {

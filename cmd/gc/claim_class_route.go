@@ -109,23 +109,24 @@ package main
 //
 // The fenced write the routed claim acquires through is a capability: over an
 // engine without a revision-fenced conditional write, the closed contract
-// answers ErrBeadsAdapterCapability rather than emulating it. That is a standing
-// property of the city's storage configuration, so it is refused at the DOOR —
-// newHookClaimClassRoute verifies it once, the way storebinding's
-// NewBeadsNudgeQueue verifies the same capability at construction — and
+// answers ErrBeadsAdapterCapability or beads.ErrConditionalWriteUnsupported
+// rather than emulating it. That is a standing property of the city's storage
+// configuration, so it is refused at the DOOR — newHookClaimClassRoute asks the
+// engine once (beads.ProbeConditionalWrites), the way storebinding's
+// NewBeadsNudgeQueue verifies its capability at construction — and
 // claimHookWork then runs unrouted with one loud line rather than failing every
 // claim of every bead in every store.
 //
 // If a refusal reaches a claim anyway (a forwarding wrapper carries the method
 // its leaf lacks, so it passes the door and refuses per bead with
-// beads.ErrClaimUnsupported), it is a per-BEAD skip and not a terminal
-// tick: the escalation only ran because the work store was proved not to hold
-// the bead (its not-found, or a not-found from reading the same leg), which
-// proves this session owns nothing there and that no mutation is outstanding
-// anywhere (the capability refusal is returned before any write). That is the
-// same proof the work-side not-found carries, so it earns the same skip —
-// hookClaimBindingRefusedTheClaim, kept separate so the work-side predicate
-// stays exactly as narrow as it was.
+// beads.ErrConditionalWriteUnsupported or beads.ErrClaimUnsupported), it is a
+// per-BEAD skip and not a terminal tick: the escalation only ran because the
+// work store was proved not to hold the bead (its not-found, or a not-found
+// from reading the same leg), which proves this session owns nothing there and
+// that no mutation is outstanding anywhere (the capability refusal is returned
+// before any write). That is the same proof the work-side not-found carries, so
+// it earns the same skip — hookClaimBindingRefusedTheClaim, kept separate so
+// the work-side predicate stays exactly as narrow as it was.
 //
 // # A single-store city takes none of this
 //
@@ -151,9 +152,10 @@ import (
 )
 
 // errClaimRouteBindingCannotClaim reports that the relocated coordination-class
-// binding has no compare-and-swap claim, so no claim-time write can be routed to
-// it. It is a property of the city's storage configuration rather than of any
-// bead, which is why the caller degrades to unrouted claiming instead of failing.
+// binding cannot run the revision-fenced conditional write a claim needs, so no
+// claim-time write can be routed to it. It is a property of the city's storage
+// configuration rather than of any bead, which is why the caller degrades to
+// unrouted claiming instead of failing.
 var errClaimRouteBindingCannotClaim = errors.New("the relocated coordination-class binding cannot claim")
 
 // errRestampGraphResident reports that an adoption re-stamp was declined because
@@ -171,9 +173,9 @@ var errRestampGraphResident = fmt.Errorf("graph-resident bead: %w", beads.ErrCon
 // write falls back to, plus the per-invocation record of which bead ids the
 // binding was PROVED to hold.
 //
-// The CAS stays the store's. Claims go through the closed contract's Claim —
-// the same acquire half `gc bd update --claim` routes through (#5132) — rather
-// than a read-then-write here, which would lose the single-winner guarantee.
+// The fence stays the store's. Claims go through the closed contract's
+// revision-fenced UpdateIfMatch (molecule.ClaimExactOn) rather than a
+// read-then-write here, which would lose the single-winner guarantee.
 //
 // resident is a memo, not a cache with a lifetime: one `gc hook --claim` is one
 // process, the claim path is strictly sequential (claimHookWorkWithRunner loops
@@ -219,19 +221,25 @@ type hookClaimClassRoute struct {
 // is testable against a store a test controls rather than only against a city on
 // disk.
 //
-// A binding without the revision-fenced conditional write the claim runs on is
-// refused here rather than discovered per-bead mid-tick: the capability is a
-// property of the opened engine, the closed contract will not emulate it with a
-// read-then-write, and a route that cannot perform the one write it exists for
-// is worse than no route. Same check, same place and same reason as
-// storebinding.NewBeadsNudgeQueue.
+// A binding that cannot perform the revision-fenced conditional write the claim
+// runs on is refused here rather than discovered per-bead mid-tick: the
+// capability is a property of the opened engine, the closed contract will not
+// emulate it with a read-then-write, and a route that cannot perform the one
+// write it exists for is worse than no route. Same check, same place and same
+// reason as storebinding.NewBeadsNudgeQueue.
+//
+// The check asks the engine (beads.ProbeConditionalWrites), not the type: a
+// store can carry the conditional-write methods and still refuse every fenced
+// write, as a SQLite binding on the pre-revision layout or opened read-only
+// does. Asking the type alone would admit such a binding and leave every bead
+// in it unclaimable, one benign-looking skip per bead per tick.
 func newHookClaimClassRoute(class beads.Store) (*hookClaimClassRoute, error) {
 	graph, err := storebinding.NewBeadsGraphStore(class)
 	if err != nil {
 		return nil, fmt.Errorf("projecting the claim-time class front door: %w", err)
 	}
-	if _, ok := beads.ConditionalWriterFor(class); !ok {
-		return nil, fmt.Errorf("%w: %T has no revision-fenced conditional write to claim through", errClaimRouteBindingCannotClaim, class)
+	if capable, why := beads.ProbeConditionalWrites(class); !capable {
+		return nil, fmt.Errorf("%w: %T cannot run the revision-fenced conditional write a claim needs: %s", errClaimRouteBindingCannotClaim, class, why)
 	}
 	return newClaimClassRouteOver(class, graph), nil
 }
@@ -332,10 +340,11 @@ func hookClaimRouteVerdict(route *hookClaimClassRoute, err error, stderr io.Writ
 //
 //   - storebinding.ErrBeadsAdapterCapability: the graph adapter's type
 //     assertion on the binding fails first.
-//   - beads.ErrConditionalWriteUnsupported: a forwarding wrapper exposes a
-//     conditional writer, so it passes newHookClaimClassRoute's door check,
-//     but the store it wraps cannot fence, and the claim refuses before any
-//     write (molecule.ClaimExactOn never falls back to an unfenced one).
+//   - beads.ErrConditionalWriteUnsupported: the binding passed
+//     newHookClaimClassRoute's capability probe but refused the fenced write
+//     at claim time (a forwarding wrapper whose inner store cannot fence), and
+//     the claim refuses before any write (molecule.ClaimExactOn never falls
+//     back to an unfenced one).
 //   - beads.ErrClaimUnsupported: a wrapper that refuses the store-level claim
 //     capability before forwarding.
 func hookClaimBindingRefusedTheClaim(err error) bool {
@@ -490,18 +499,20 @@ func (r *hookClaimClassRoute) escalates(ctx context.Context, from hookStore, id,
 // The write's own not-found is the proof. Any other error is settled by reading
 // the same leg through the caller's read seam (the package comment says why): a
 // not-found there proves it, and a read that finds the bead or fails proves
-// nothing. Three errors skip the read because they already answer it: a named
-// wisp refusal is the leg saying it HOLDS the bead; a store that did not answer
-// (workQueryStoreUnavailable: a timeout, a refused connection, contention) would
-// only be asked again while it is struggling; and a context that is done cannot
-// carry a read that would mean anything.
+// nothing. Four errors skip the read because they already answer it: a named
+// wisp refusal is the leg saying it HOLDS the bead, and so is a claim whose
+// outcome is unknown (hookClaimOutcomeUnknown), whose own read found the bead
+// on this leg just before a write that may have landed there; a store that did
+// not answer (workQueryStoreUnavailable: a timeout, a refused connection,
+// contention) would only be asked again while it is struggling; and a context
+// that is done cannot carry a read that would mean anything.
 func (r *hookClaimClassRoute) legProvedAbsent(ctx context.Context, from hookStore, id, assignee string, workErr error) bool {
 	switch {
 	case workErr == nil:
 		return false
 	case hookClaimBeadIsElsewhere(workErr):
 		return true
-	case r.readLeg == nil, hookClaimBeadIsAWisp(workErr), ctx.Err() != nil, workQueryStoreUnavailable(workErr):
+	case r.readLeg == nil, hookClaimBeadIsAWisp(workErr), hookClaimOutcomeUnknown(workErr), ctx.Err() != nil, workQueryStoreUnavailable(workErr):
 		return false
 	}
 	_, err := r.readLeg(ctx, from.dir, from.env, id, assignee)
