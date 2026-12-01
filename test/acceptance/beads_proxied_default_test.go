@@ -898,13 +898,71 @@ func (p *proxiedDefaultCity) stopQuiescent(t *testing.T, rigDir string) {
 }
 
 // TestBeadsProxiedDefaultInit proves a fresh `gc init` produces a bd-owned
-// proxied city that doctor calls green, and that the fork counter the native
-// lane's gates rest on actually counts.
+// proxied city that doctor calls green, that the bd invocations behind it
+// never force-reinitialize the store, that the store the init produced works
+// through the front door, and that the fork counter the native lane's gates
+// rest on actually counts.
 func TestBeadsProxiedDefaultInit(t *testing.T) {
 	p := newProxiedDefaultCity(t)
 
 	t.Run("init-default", func(t *testing.T) {
 		p.initDefault(t)
+	})
+
+	t.Run("init-argv-never-forces", func(t *testing.T) {
+		// The #5673 guard, and the reason it reads argv rather than
+		// outcomes. gc 1.4.1's provider script force-reinitialized the
+		// store gc had just pre-seeded (`bd init --force`); bd's
+		// deprecated --force preflight could stop partway through its
+		// migrations, leave comments, dependencies, events, issues and
+		// labels dirty, and bd's own init then refused them
+		// (gastownhall/beads#4566) — the reported `gc init` failure. At
+		// this base a fresh default init reaches bd as an ordinary
+		// proxied init, and this guard holds it there: at least one
+		// recorded init must carry --proxied-server, and no init may
+		// carry --force or --reinit-local.
+		//
+		// The argv is the mechanism, and the mechanism is what the
+		// original failure depended on: bd's preflight only died
+		// partway through when the host was loaded, so an outcome-only
+		// check stays green on a fast CI host even if the force flag
+		// comes back.
+		//
+		// `init` is matched anywhere in argv, not only as the first
+		// argument, because bd takes global flags before the verb; and
+		// every recorded fork is inspected, so the proxy-open-stall
+		// retry path (helpers/bd_proxy_open_stall.go) is covered too:
+		// no attempt may force.
+		bdCalls := p.bdCalls
+		proxiedInits := 0
+		for _, invocation := range bdCalls.Invocations() {
+			argv := invocation.Argv
+			isInit := false
+			for _, arg := range argv {
+				if arg == "init" {
+					isInit = true
+					break
+				}
+			}
+			if !isInit {
+				continue
+			}
+			proxied := false
+			for _, arg := range argv {
+				switch arg {
+				case "--proxied-server":
+					proxied = true
+				case "--force", "--reinit-local":
+					t.Fatalf("fresh default init forked bd init with %s; the store a fresh init creates must never be force-reinitialized:\n%s", arg, bdCalls.Describe())
+				}
+			}
+			if proxied {
+				proxiedInits++
+			}
+		}
+		if proxiedInits == 0 {
+			t.Fatalf("no bd init --proxied-server was recorded during a fresh default init, so this guard is not watching the init path it exists to hold:\n%s", bdCalls.Describe())
+		}
 	})
 
 	t.Run("doctor-green", func(t *testing.T) {
