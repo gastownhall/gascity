@@ -468,3 +468,25 @@ func TestBoundedReadCountsOnlyAdmittedRowsTowardItsLimit(t *testing.T) {
 		}
 	})
 }
+
+// TestInputAdmissionAdmitsAnOpenOrInProgressInput pins AC-6: input members
+// that are open or in_progress (one assigned to the claiming seat), with no
+// ready-blocking dependency, dispatch hold, deferral or blocked status, admit
+// the step without the input having to close, at the ready arm and the judge.
+func TestInputAdmissionAdmitsAnOpenOrInProgressInput(t *testing.T) {
+	forEachCity(t, func(t *testing.T, split bool) {
+		f, members := newInputFixture(t, split,
+			beads.Bead{Title: "open input"},
+			beads.Bead{Title: "running input"},
+			beads.Bead{Title: "seat's input", Assignee: "worker-1"})
+		mustUpdateStatus(t, f.work, members[1].ID, "in_progress")
+		mustUpdateStatus(t, f.work, members[2].ID, "in_progress")
+
+		if v := judgeStep(t, f, time.Now()); v.Withheld {
+			t.Fatalf("Judge(%s) = %s, want admitted with every input open or in_progress", f.step.ID, v)
+		}
+		if got := readIDs(t, f.legs, Query{}); !slices.Contains(got, f.step.ID) {
+			t.Fatalf("ready = %v leaves out step %s, whose input is open or in_progress", got, f.step.ID)
+		}
+	})
+}

@@ -216,3 +216,34 @@ func TestHookClaimReportsAnInputAdmissionReadErrorNotNoWork(t *testing.T) {
 		})
 	}
 }
+
+// TestHookClaimClaimsAStepWhoseInputIsOpenOrInProgress pins AC-6 at the hook:
+// an input member in_progress and assigned to the claiming seat, with no
+// hold, admits the step, which is claimed in both tiers.
+func TestHookClaimClaimsAStepWhoseInputIsOpenOrInProgress(t *testing.T) {
+	opts := hookClaimOptions{Assignee: "worker-1", RouteTargets: []string{"worker"}, JSON: true}
+	for _, tier := range []struct {
+		name     string
+		assignee string
+	}{
+		{name: "ready assignment", assignee: "worker-1"},
+		{name: "routed eligible", assignee: ""},
+	} {
+		t.Run(tier.name, func(t *testing.T) {
+			w := newHeldInputWorkflow(t)
+			inProgress, seat := "in_progress", "worker-1"
+			if err := w.store.Update(w.member.ID, beads.UpdateOpts{Status: &inProgress, Assignee: &seat, RemoveLabels: []string{beadmeta.HoldExternalLabel}}); err != nil {
+				t.Fatalf("start the input on the seat: %v", err)
+			}
+			step := w.step(t, "open", tier.assignee)
+			var claimed []string
+			var stdout, stderr bytes.Buffer
+			if code := doHookClaim("query", "/rig", opts, w.hookOps(t, []beads.Bead{step}, &claimed), &stdout, &stderr); code != 0 {
+				t.Fatalf("doHookClaim = %d, want 0 (stderr=%q)", code, stderr.String())
+			}
+			if !slices.Equal(claimed, []string{step.ID}) {
+				t.Fatalf("Claim called for %v, want the admissible step %s (stderr=%q)", claimed, step.ID, stderr.String())
+			}
+		})
+	}
+}
