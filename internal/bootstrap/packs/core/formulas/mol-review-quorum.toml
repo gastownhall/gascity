@@ -34,7 +34,7 @@ description = "Durable ID for reviewer lane one"
 required = true
 
 [vars.lane_one_provider]
-description = "Provider identifier for reviewer lane one"
+description = "Canonical provider family for reviewer lane one"
 required = true
 
 [vars.lane_one_model]
@@ -42,7 +42,7 @@ description = "Model target for reviewer lane one"
 required = true
 
 [vars.lane_one_target]
-description = "Configured Gas City agent target for reviewer lane one"
+description = "Configured Gas City agent target with read-only repository access for reviewer lane one"
 required = true
 
 [vars.lane_two_id]
@@ -50,7 +50,7 @@ description = "Durable ID for reviewer lane two"
 required = true
 
 [vars.lane_two_provider]
-description = "Provider identifier for reviewer lane two"
+description = "Canonical provider family for reviewer lane two"
 required = true
 
 [vars.lane_two_model]
@@ -58,7 +58,7 @@ description = "Model target for reviewer lane two"
 required = true
 
 [vars.lane_two_target]
-description = "Configured Gas City agent target for reviewer lane two"
+description = "Configured Gas City agent target with read-only repository access for reviewer lane two"
 required = true
 
 [[steps]]
@@ -69,7 +69,8 @@ Independently review the approved diff as lane `{{lane_one_id}}`.
 Review every pinned path with particular attention to behavior and invariants.
 The configured provider is `{{lane_one_provider}}` and model is
 `{{lane_one_model}}`. Verify both against your session and report the values
-actually used. A mismatch is a hard execution failure.
+actually used. Treat an unverified identity or a mismatch as a hard execution
+failure.
 
 - Base commit `{{base_ref}}`
 - Head commit `{{head_ref}}`
@@ -86,10 +87,15 @@ Missing objects or a mismatched path set are hard input failures. Never switch
 to a different ref, review the checkout as a fallback, or read the other
 lane's findings.
 
-Keep the repository, branches, PRs, and unrelated beads read-only. Take before
-and after snapshots with `git --no-optional-locks status --porcelain=v1 -z` and
-report any delta attributable to the review. Record only defects you can
-support with evidence on the pinned diff. Use blocker for an unsafe change,
+Confirm that your runtime restricts repository writes. If the restriction
+cannot be verified, close with the hard failure `review_runtime_unverified`.
+Keep the repository, branches, PRs, and unrelated beads read-only. Compare
+before and after snapshots of status (`git status --porcelain=v1 -z`),
+staged and unstaged patch digests (`git diff --binary --no-ext-diff --no-textconv`
+with `--cached` for staged changes), HEAD, and ref tips (`git for-each-ref`).
+Use `git --no-optional-locks` for every snapshot. Report any delta attributable
+to the review, including paths whose status code is unchanged. Record defects
+you can support with evidence on the pinned diff. Use blocker for an unsafe change,
 major for a material behavior defect, minor for a limited actionable defect,
 and nit for a small correction. Give each finding a title, body, path from
 the reviewed set, and line or range when applicable.
@@ -132,7 +138,8 @@ Review every pinned path with particular attention to integration regressions
 and gaps in test coverage.
 The configured provider is `{{lane_two_provider}}` and model is
 `{{lane_two_model}}`. Verify both against your session and report the values
-actually used. A mismatch is a hard execution failure.
+actually used. Treat an unverified identity or a mismatch as a hard execution
+failure.
 
 - Base commit `{{base_ref}}`
 - Head commit `{{head_ref}}`
@@ -149,10 +156,15 @@ Missing objects or a mismatched path set are hard input failures. Never switch
 to a different ref, review the checkout as a fallback, or read the other
 lane's findings.
 
-Keep the repository, branches, PRs, and unrelated beads read-only. Take before
-and after snapshots with `git --no-optional-locks status --porcelain=v1 -z` and
-report any delta attributable to the review. Record only defects you can
-support with evidence on the pinned diff. Use blocker for an unsafe change,
+Confirm that your runtime restricts repository writes. If the restriction
+cannot be verified, close with the hard failure `review_runtime_unverified`.
+Keep the repository, branches, PRs, and unrelated beads read-only. Compare
+before and after snapshots of status (`git status --porcelain=v1 -z`),
+staged and unstaged patch digests (`git diff --binary --no-ext-diff --no-textconv`
+with `--cached` for staged changes), HEAD, and ref tips (`git for-each-ref`).
+Use `git --no-optional-locks` for every snapshot. Report any delta attributable
+to the review, including paths whose status code is unchanged. Record defects
+you can support with evidence on the pinned diff. Use blocker for an unsafe change,
 major for a material behavior defect, minor for a limited actionable defect,
 and nit for a small correction. Give each finding a title, body, path from
 the reviewed set, and line or range when applicable.

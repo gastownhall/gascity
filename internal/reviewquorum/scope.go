@@ -56,12 +56,18 @@ func FinalizeReview(subject string, scope ReviewScope, results [2]LaneResult) Su
 			class, reason = FailureClassHard, "reviewer_session_reused"
 		}
 		if class != FailureClassNone {
-			incomplete = append(incomplete, LaneOutput{
+			blocked := LaneOutput{
 				LaneID: result.Config.ID, Provider: result.Config.Provider, Model: result.Config.Model,
 				BeadID: result.BeadID, AttemptBeadID: result.AttemptBeadID, SessionID: result.SessionID,
 				Verdict:      VerdictBlocked,
 				FailureClass: class, FailureReason: reason,
-			})
+			}
+			if output := result.Output; output != nil {
+				blocked.ReadOnlyEnforcement = output.ReadOnlyEnforcement
+				blocked.MutationsDelta = output.MutationsDelta
+				blocked.Evidence = output.Evidence
+			}
+			incomplete = append(incomplete, blocked)
 			continue
 		}
 		output := *result.Output
@@ -76,6 +82,7 @@ func FinalizeReview(subject string, scope ReviewScope, results [2]LaneResult) Su
 		sortLaneOutputs(incomplete)
 		summary.Lanes = append(summary.Lanes, cloneLaneOutputs(incomplete)...)
 		sortLaneOutputs(summary.Lanes)
+		summary.ReadOnlyEnforcement = mergeReadOnly(summary.Lanes[0].ReadOnlyEnforcement, summary.Lanes[1].ReadOnlyEnforcement)
 		class := FailureClassTransient
 		var reasons []string
 		for _, lane := range incomplete {
@@ -101,6 +108,7 @@ func markIncomplete(summary *Summary, class, reason string) {
 	summary.Verdict = VerdictBlocked
 	summary.FailureClass = class
 	summary.FailureReason = reason
+	summary.ReadOnlyEnforcement.Passed = false
 	summary.Summary = "review quorum blocked with incomplete coverage: " + reason
 }
 

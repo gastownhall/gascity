@@ -1219,6 +1219,9 @@ func TestCompileReviewQuorumCoreFormula(t *testing.T) {
 				"without any path arguments",
 				"`git_diff`",
 				"`{{base_ref}}..{{head_ref}}`",
+				"runtime restricts repository writes",
+				"staged and unstaged patch digests",
+				"`git for-each-ref`",
 			} {
 				if !strings.Contains(step.Description, required) {
 					t.Fatalf("%s description missing pinned diff instruction %q", step.ID, required)

@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/reviewquorum"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 func processReviewQuorumFinalize(store beads.GraphStore, bead beads.Bead, opts ProcessOptions) (ControlResult, error) {
@@ -129,17 +131,60 @@ func readReviewQuorumLane(store beads.GraphStore, logical beads.Bead, lane *revi
 	}
 	var output *struct {
 		reviewquorum.LaneOutput
-		MutationsDelta *reviewquorum.MutationsDelta `json:"mutations_delta"`
+		MutationsDelta json.RawMessage `json:"mutations_delta"`
 	}
 	if err := json.Unmarshal([]byte(raw), &output); err != nil || output == nil {
 		lane.FailureClass, lane.FailureReason = reviewquorum.FailureClassHard, "lane_output_invalid"
 		return nil
 	}
-	if output.MutationsDelta == nil {
+	if len(output.MutationsDelta) == 0 {
 		lane.FailureClass, lane.FailureReason = reviewquorum.FailureClassHard, "lane_mutations_delta_missing"
 		return nil
 	}
-	output.LaneOutput.MutationsDelta = *output.MutationsDelta
+	var delta *reviewquorum.MutationsDelta
+	mutations := json.NewDecoder(bytes.NewReader(output.MutationsDelta))
+	mutations.DisallowUnknownFields()
+	if err := mutations.Decode(&delta); err != nil {
+		lane.FailureClass, lane.FailureReason = reviewquorum.FailureClassHard, "lane_mutations_delta_invalid"
+		return nil
+	}
+	if delta == nil {
+		lane.FailureClass, lane.FailureReason = reviewquorum.FailureClassHard, "lane_mutations_delta_missing"
+		return nil
+	}
+	failure, err := verifyReviewQuorumProvider(opts.Sessions, lane.SessionID, lane.Config.Provider)
+	if err != nil {
+		return err
+	}
+	if failure != "" {
+		lane.FailureClass, lane.FailureReason = reviewquorum.FailureClassHard, failure
+		return nil
+	}
+	output.LaneOutput.MutationsDelta = *delta
 	lane.Output = &output.LaneOutput
 	return nil
+}
+
+func verifyReviewQuorumProvider(sessions beads.SessionStore, sessionID, expected string) (string, error) {
+	if sessions == (beads.SessionStore{}) || sessionID == "" {
+		return "lane_session_unverified", nil
+	}
+	sessionRow, err := sessions.Get(sessionID)
+	if errors.Is(err, beads.ErrNotFound) {
+		return "lane_session_unverified", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("reading reviewer session %s: %w", sessionID, err)
+	}
+	if sessionRow.Type != session.BeadType {
+		return "lane_session_unverified", nil
+	}
+	provider := session.ProviderFamilyFromMetadata(sessionRow.Metadata, "")
+	if provider == "" {
+		return "lane_session_unverified", nil
+	}
+	if provider != expected {
+		return "lane_session_provider_mismatch", nil
+	}
+	return "", nil
 }
