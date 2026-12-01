@@ -275,3 +275,112 @@ func TestDrainBehindBlockedPredecessorFailsWithoutMintingWork(t *testing.T) {
 		}
 	}
 }
+
+// TestRetryAttemptClosedBlockedHardFails covers AC-5: an attempt its worker
+// closed blocked carries a transient class, yet no further attempt could finish
+// the work, so both retry entry points settle the logical bead hard instead of
+// minting the next attempt.
+func TestRetryAttemptClosedBlockedHardFails(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retry control", func(t *testing.T) {
+		t.Parallel()
+		store := beads.NewMemStore()
+		root := mustCreate(t, store, beads.Bead{
+			Title:    "workflow",
+			Metadata: map[string]string{"gc.kind": "workflow"},
+		})
+		control := mustCreate(t, store, beads.Bead{
+			Title: "review",
+			Metadata: map[string]string{
+				"gc.kind":             "retry",
+				"gc.root_bead_id":     root.ID,
+				"gc.step_ref":         "mol-test.review",
+				"gc.step_id":          "review",
+				"gc.max_attempts":     "3",
+				"gc.on_exhausted":     "hard_fail",
+				"gc.source_step_spec": `{"id":"review","title":"Review","type":"task","retry":{"max_attempts":3}}`,
+				"gc.control_epoch":    "1",
+			},
+		})
+		attempt1 := mustCreate(t, store, beads.Bead{
+			Title: "review attempt 1",
+			Metadata: withMetadata(blockedClose(beadmeta.OutcomeFail, beadmeta.FailureClassTransient), map[string]string{
+				"gc.root_bead_id": root.ID,
+				"gc.step_ref":     "mol-test.review.attempt.1",
+				"gc.attempt":      "1",
+			}),
+		})
+		mustClose(t, store, attempt1.ID)
+		mustDep(t, store, control.ID, attempt1.ID, "blocks")
+
+		result, err := processRetryControl(beadstest.Graph(store), mustGet(t, store, control.ID), ProcessOptions{Work: beadstest.Work(store)})
+		if err != nil {
+			t.Fatalf("processRetryControl: %v", err)
+		}
+		if result.Action != "hard-fail" {
+			t.Fatalf("action = %q, want hard-fail", result.Action)
+		}
+		requireSettledHard(t, mustGet(t, store, control.ID), "needs_operator")
+		requireNoSecondAttempt(t, store)
+	})
+
+	t.Run("retry eval", func(t *testing.T) {
+		t.Parallel()
+		store, logical, eval1 := newRetryEvalOrderingFixture(t, blockedClose(beadmeta.OutcomeFail, beadmeta.FailureClassTransient))
+
+		result, err := ProcessControl(beadstest.Graph(store), eval1, ProcessOptions{Work: beadstest.Work(store)})
+		if err != nil {
+			t.Fatalf("ProcessControl(retry-eval blocked): %v", err)
+		}
+		if !result.Processed || result.Action != "hard-fail" {
+			t.Fatalf("result = %+v, want processed hard-fail", result)
+		}
+		requireSettledHard(t, mustGetBead(t, store, logical.ID), "needs_operator")
+		requireNoSecondAttempt(t, store.MemStore)
+	})
+
+	t.Run("no reason names the blocked close", func(t *testing.T) {
+		t.Parallel()
+		subject := beads.Bead{Status: "closed", Metadata: map[string]string{
+			beadmeta.WorkOutcomeMetadataKey:  beadmeta.WorkOutcomeBlocked,
+			beadmeta.OutcomeMetadataKey:      beadmeta.OutcomeFail,
+			beadmeta.FailureClassMetadataKey: beadmeta.FailureClassTransient,
+		}}
+		got := classifyRetryAttempt(subject)
+		if got.Outcome != "hard" || got.Reason != workOutcomeBlockedReason {
+			t.Fatalf("classifyRetryAttempt = %+v, want hard/%s", got, workOutcomeBlockedReason)
+		}
+	})
+}
+
+// requireSettledHard asserts a retry logical bead closed as a terminal hard
+// failure carrying reason.
+func requireSettledHard(t *testing.T, logical beads.Bead, reason string) {
+	t.Helper()
+	if logical.Status != "closed" {
+		t.Fatalf("logical status = %q, want closed", logical.Status)
+	}
+	for key, want := range map[string]string{
+		beadmeta.OutcomeMetadataKey:          beadmeta.OutcomeFail,
+		beadmeta.FailureClassMetadataKey:     beadmeta.FailureClassHard,
+		beadmeta.FailureReasonMetadataKey:    reason,
+		beadmeta.FinalDispositionMetadataKey: beadmeta.DispositionHardFail,
+	} {
+		if got := logical.Metadata[key]; got != want {
+			t.Errorf("logical %s = %q, want %q", key, got, want)
+		}
+	}
+}
+
+// requireNoSecondAttempt asserts no attempt 2 was minted.
+func requireNoSecondAttempt(t *testing.T, store *beads.MemStore) {
+	t.Helper()
+	second, err := store.ListByMetadata(map[string]string{"gc.attempt": "2"}, 0, beads.IncludeClosed)
+	if err != nil {
+		t.Fatalf("ListByMetadata(gc.attempt=2): %v", err)
+	}
+	if len(second) != 0 {
+		t.Fatalf("minted %d second attempts behind a blocked close", len(second))
+	}
+}
