@@ -1456,7 +1456,11 @@ func openConvoyStoreByIDAt(ctx context.Context, phase *localReadPhase, convoyID,
 			return nil, err
 		}
 		if err := localReadStoreOpened(ctx, phase, convoyID); err != nil {
-			return nil, errors.Join(err, closeBeadStoreHandle(store))
+			// Under the split-strict test gate the store is the gate's work
+			// view, which has no CloseStore: release the store under it.
+			// splitStrictSeam is nil in production, where this is store.
+			opened, _ := storeref.Unview(splitStrictSeam, store)
+			return nil, errors.Join(err, closeBeadStoreHandle(opened))
 		}
 		return store, nil
 	})

@@ -1417,8 +1417,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `gc convoy status` now fails within 60s on the local path, naming the
-  stalled phase, store and route, instead of hanging silently (#5715).
+- `gc convoy status` now gives up on a stalled local read after 60s and
+  exits, naming the stalled phase, store and route, instead of hanging
+  silently (#5715).
 
 - **`gc hook --claim` no longer panics on Windows.** mvdan.cc/sh v3.13.1
   translated the glob `*[![:space:]]*` in the generated work query into a

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,6 +28,19 @@ var localReadDeadline = 60 * time.Second
 // before restoring other seams so an abandoned leg never observes a restored
 // global.
 var afterAbandonedLocalRead = func() {}
+
+// abandonedLocalReads counts the local read legs whose deadline fired and that
+// are still running. Such a leg can hold what the command's exit would wait
+// on: the one-shot storage-routes resolution it entered while locating a bead,
+// which resolves inside the sync.Once closeCLIStorageRoutes waits on, or a
+// binding read the routes' close would wait out.
+var abandonedLocalReads atomic.Int32
+
+// abandonedReadExitCloseBound is how long closeCLIStorageRoutesAtExit waits
+// for the routes to close while an abandoned local read leg still runs. It
+// matches the exit's other bounded wait (programShadowFlushTimeout). A test
+// seam, not a user setting.
+var abandonedReadExitCloseBound = time.Second
 
 // localReadPhase records what a local read leg is doing, so a timeout can name
 // the phase that stalled. A nil phase is valid and records nothing; callers
@@ -89,7 +103,9 @@ func (g *gatedWriter) close() {
 // stderr naming the command, the deadline, the phase read had reached and the
 // route reason, and returns the zero T with exit code 1; it writes nothing to
 // stdout. The abandoned read is left to finish on its own; its result is
-// dropped, and nothing it writes to stderr after the deadline is forwarded.
+// dropped, nothing it writes to stderr after the deadline is forwarded, and
+// it is counted in abandonedLocalReads until it returns, so the command's exit
+// does not wait on it (closeCLIStorageRoutesAtExit).
 //
 // read must stop starting new I/O once ctx is done; localReadStoreOpening does
 // that for store opens.
@@ -119,6 +135,7 @@ func runLocalReadWithDeadline[T any](cmdName, reason string, stderr io.Writer, r
 		mu.Unlock()
 		done <- outcome{value: value, code: code}
 		if late {
+			abandonedLocalReads.Add(-1)
 			afterAbandoned()
 		}
 	}()
@@ -136,6 +153,9 @@ func runLocalReadWithDeadline[T any](cmdName, reason string, stderr io.Writer, r
 		return r.value, r.code
 	}
 	abandoned = true
+	// Counted under mu, so the leg, which reads abandoned under mu once it
+	// returns, uncounts only a leg this counted.
+	abandonedLocalReads.Add(1)
 	mu.Unlock()
 	legStderr.close()
 
@@ -166,4 +186,31 @@ func localReadStoreOpened(ctx context.Context, phase *localReadPhase, beadID str
 	}
 	phase.set("probing stores for " + beadID)
 	return nil
+}
+
+// closeCLIStorageRoutesAtExit is run()'s close of the one-shot storage routes
+// (closeCLIStorageRoutes). With no abandoned local read leg running it closes
+// them before it returns, as the exit always has. While one runs, that close
+// can wait on what the leg holds, so it runs on its own goroutine and the exit
+// waits for it at most abandonedReadExitCloseBound: the leg's deadline bounds
+// the command, its exit included. A close cut short is named on stderr and
+// finishes without the command; the process exit releases what it still holds.
+func closeCLIStorageRoutesAtExit(stderr io.Writer) {
+	if abandonedLocalReads.Load() == 0 {
+		_ = closeCLIStorageRoutes()
+		return
+	}
+	bound := abandonedReadExitCloseBound
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		_ = closeCLIStorageRoutes()
+	}()
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-closed:
+	case <-timer.C:
+		fmt.Fprintf(stderr, "gc: an abandoned local read still holds the storage routes after %s; exiting without waiting for their close\n", bound) //nolint:errcheck // best-effort stderr
+	}
 }

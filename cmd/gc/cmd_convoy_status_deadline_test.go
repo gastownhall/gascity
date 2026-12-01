@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,17 +26,21 @@ const (
 	convoyStatusReturnSlack  = 5 * time.Second
 )
 
-// stubLocalReadDeadline sets localReadDeadline to convoyStatusTestDeadline for
-// the test and returns a channel closed once an abandoned local read leg has
+// stubLocalReadDeadline sets localReadDeadline, and the exit's wait on the
+// storage routes while an abandoned leg runs, to convoyStatusTestDeadline for
+// the test, and returns a channel closed once an abandoned local read leg has
 // finished.
 func stubLocalReadDeadline(t *testing.T) <-chan struct{} {
 	t.Helper()
-	prevDeadline, prevAfter := localReadDeadline, afterAbandonedLocalRead
+	prevDeadline, prevAfter, prevBound := localReadDeadline, afterAbandonedLocalRead, abandonedReadExitCloseBound
 	abandoned := make(chan struct{})
 	var once sync.Once
 	localReadDeadline = convoyStatusTestDeadline
+	abandonedReadExitCloseBound = convoyStatusTestDeadline
 	afterAbandonedLocalRead = func() { once.Do(func() { close(abandoned) }) }
-	t.Cleanup(func() { localReadDeadline, afterAbandonedLocalRead = prevDeadline, prevAfter })
+	t.Cleanup(func() {
+		localReadDeadline, afterAbandonedLocalRead, abandonedReadExitCloseBound = prevDeadline, prevAfter, prevBound
+	})
 	return abandoned
 }
 
@@ -151,7 +154,7 @@ func TestConvoyStatusLocalLegTimesOutOnBlockedStoreOpen(t *testing.T) {
 		t.Fatal("the local leg never reached the store factory")
 	}
 	if n := opens.withoutDeadline.Load(); n > 0 {
-		t.Errorf("%d of %d store opens on the local leg carry no deadline; a stalled open wedges the command unboundedly", n, opens.Load())
+		t.Errorf("%d of %d store opens on the local leg reached the store factory without the leg's deadline", n, opens.Load())
 	}
 	for _, want := range []string{
 		"gc convoy status:",
@@ -308,6 +311,12 @@ prefix = "OP"
 	}
 }
 
+// inProcessConvoyStatusClient is a city-scoped API client whose requests are
+// answered by roundTrip in process, with no listener.
+func inProcessConvoyStatusClient(roundTrip roundTripperFunc) *api.Client {
+	return api.NewCityScopedClientWithHTTPClient("http://convoy-status.invalid", "test-city", &http.Client{Transport: roundTrip})
+}
+
 // TestConvoyStatusTimeoutNamesTheFallbackReason pins that the timeout
 // diagnostic carries the reason the router actually fell back with, not the
 // nil-client reason, when an API client was present: a fallbackable fetch
@@ -315,28 +324,29 @@ prefix = "OP"
 func TestConvoyStatusTimeoutNamesTheFallbackReason(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		client func(t *testing.T) *api.Client
+		client func() *api.Client
 		want   string
 	}{
 		{
 			name: "connection refused",
-			client: func(*testing.T) *api.Client {
-				srv := httptest.NewServer(http.NotFoundHandler())
-				url := srv.URL
-				srv.Close()
-				return api.NewCityScopedClient(url, "test-city")
+			client: func() *api.Client {
+				return inProcessConvoyStatusClient(func(*http.Request) (*http.Response, error) {
+					return nil, errors.New("dial tcp 127.0.0.1:1: connect: connection refused")
+				})
 			},
 			want: "route=fallback reason=conn-refused",
 		},
 		{
 			name: "workflow convoy",
-			client: func(t *testing.T) *api.Client {
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					w.Header().Set("Content-Type", "application/json")
-					io.WriteString(w, `{"convoy":{"id":""},"children":[],"progress":{"total":0,"closed":0}}`) //nolint:errcheck
-				}))
-				t.Cleanup(srv.Close)
-				return api.NewCityScopedClient(srv.URL, "test-city")
+			client: func() *api.Client {
+				return inProcessConvoyStatusClient(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"convoy":{"id":""},"children":[],"progress":{"total":0,"closed":0}}`)),
+						Request:    r,
+					}, nil
+				})
 			},
 			want: "route=fallback reason=workflow-convoy",
 		},
@@ -348,7 +358,7 @@ func TestConvoyStatusTimeoutNamesTheFallbackReason(t *testing.T) {
 			blockedStoreFactory(t, abandoned, func() (beads.StoreOpenResult, error) {
 				return beads.StoreOpenResult{}, errors.New("released after the test")
 			})
-			c := tc.client(t)
+			c := tc.client()
 
 			got := runConvoyStatusBounded(t, func(stdout, stderr io.Writer) int {
 				return routeConvoyStatus(cityPath, "gc-1", c, "", false, stdout, stderr)
@@ -372,20 +382,7 @@ func TestConvoyStatusTimeoutNamesTheFallbackReason(t *testing.T) {
 // holding exactly the standard command_failed document: a scripted caller
 // never parses a convoy payload out of a failed read.
 func TestConvoyStatusJSONTimeoutWritesOnlyTheFailureDocument(t *testing.T) {
-	cityDir := t.TempDir()
-	clearInheritedBeadsEnv(t)
-	t.Setenv("GC_BEADS", "file")
-	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
-	t.Setenv("GC_CITY", cityDir)
-	t.Setenv("GC_CITY_PATH", "")
-	t.Setenv("GC_CITY_ROOT", "")
-	t.Setenv("GC_DEBUG", "")
-	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"), 0o644); err != nil {
-		t.Fatalf("write city.toml: %v", err)
-	}
-	prevClient := convoyStatusAPIClient
-	convoyStatusAPIClient = func(string) (*api.Client, string) { return nil, "controller-down" }
-	t.Cleanup(func() { convoyStatusAPIClient = prevClient })
+	convoyStatusRunCity(t)
 	abandoned := stubLocalReadDeadline(t)
 	blockedStoreFactory(t, abandoned, func() (beads.StoreOpenResult, error) {
 		return beads.StoreOpenResult{}, errors.New("released after the test")
@@ -401,6 +398,35 @@ func TestConvoyStatusJSONTimeoutWritesOnlyTheFailureDocument(t *testing.T) {
 	if !strings.Contains(got.stderr, "timed out after ") {
 		t.Fatalf("the local leg did not time out:\n%s", got.stderr)
 	}
+	requireConvoyStatusFailureDocument(t, got)
+}
+
+// convoyStatusRunCity makes a file-backed city that run() reads gc convoy
+// status from with no API client, so every read takes the local leg, and
+// returns its directory.
+func convoyStatusRunCity(t *testing.T) string {
+	t.Helper()
+	cityDir := t.TempDir()
+	clearInheritedBeadsEnv(t)
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+	t.Setenv("GC_CITY", cityDir)
+	t.Setenv("GC_CITY_PATH", "")
+	t.Setenv("GC_CITY_ROOT", "")
+	t.Setenv("GC_DEBUG", "")
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	prevClient := convoyStatusAPIClient
+	convoyStatusAPIClient = func(string) (*api.Client, string) { return nil, "controller-down" }
+	t.Cleanup(func() { convoyStatusAPIClient = prevClient })
+	return cityDir
+}
+
+// requireConvoyStatusFailureDocument fails the test unless got's stdout holds
+// exactly the standard command_failed document, carrying got's exit code.
+func requireConvoyStatusFailureDocument(t *testing.T, got boundedConvoyStatusRun) {
+	t.Helper()
 	dec := json.NewDecoder(strings.NewReader(got.stdout))
 	dec.DisallowUnknownFields()
 	var doc jsonSchemaErrorPayload
@@ -465,5 +491,115 @@ func TestConvoyStatusDeadlineLeavesHealthyOutputUnchanged(t *testing.T) {
 		if !strings.Contains(routedOut.String(), "ship docs") {
 			t.Errorf("json=%t: stdout does not list the convoy's members:\n%s", jsonOut, routedOut.String())
 		}
+	}
+}
+
+// gatedRoutesCloser is a storage-routes closer whose Close waits for gate.
+// entered is closed when Close starts and done when it returns.
+type gatedRoutesCloser struct {
+	gate    <-chan struct{}
+	entered chan struct{}
+	done    chan struct{}
+	calls   atomic.Int32
+}
+
+func newGatedRoutesCloser(gate <-chan struct{}) *gatedRoutesCloser {
+	return &gatedRoutesCloser{gate: gate, entered: make(chan struct{}), done: make(chan struct{})}
+}
+
+func (c *gatedRoutesCloser) Close() error {
+	if c.calls.Add(1) != 1 {
+		return errors.New("gatedRoutesCloser: closed twice")
+	}
+	close(c.entered)
+	<-c.gate
+	close(c.done)
+	return nil
+}
+
+// memoizeCLIStorageRoutes installs routes as cityDir's one-shot storage
+// routes, as a resolution that already ran leaves them.
+func memoizeCLIStorageRoutes(cityDir string, routes *storageRoutes) {
+	entry := &cliStorageRoutesEntry{routes: routes}
+	entry.once.Do(func() {})
+	cliStorageRoutesMu.Lock()
+	defer cliStorageRoutesMu.Unlock()
+	if cliStorageRoutesByCity == nil {
+		cliStorageRoutesByCity = make(map[string]*cliStorageRoutesEntry, 1)
+	}
+	cliStorageRoutesByCity[filepath.Clean(cityDir)] = entry
+}
+
+// TestCLIStorageRoutesExitCloseIsBoundedOnlyWhileALegIsAbandoned pins both
+// arms of run()'s close of the one-shot storage routes. With no abandoned
+// local read leg running, the exit waits for the routes to close, as it always
+// has. While one runs, the exit waits at most abandonedReadExitCloseBound and
+// names the close it cut short on stderr, and the close still finishes.
+func TestCLIStorageRoutesExitCloseIsBoundedOnlyWhileALegIsAbandoned(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		abandoned bool
+	}{
+		{name: "no abandoned leg", abandoned: false},
+		{name: "abandoned leg running", abandoned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubLocalReadDeadline(t)
+			gate := make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			t.Cleanup(release)
+			closer := newGatedRoutesCloser(gate)
+			memoizeCLIStorageRoutes(t.TempDir(), &storageRoutes{closers: []io.Closer{closer}})
+			if tc.abandoned {
+				abandonedLocalReads.Add(1)
+				t.Cleanup(func() { abandonedLocalReads.Add(-1) })
+			}
+
+			var stderr bytes.Buffer
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				closeCLIStorageRoutesAtExit(&stderr)
+			}()
+			select {
+			case <-closer.entered:
+			case <-time.After(convoyStatusReturnSlack):
+				t.Fatal("the exit never closed the memoized storage routes")
+			}
+
+			if tc.abandoned {
+				select {
+				case <-returned:
+				case <-time.After(convoyStatusReturnSlack):
+					t.Fatalf("the exit waited more than %s past its %s bound on routes an abandoned leg holds", convoyStatusReturnSlack, abandonedReadExitCloseBound)
+				}
+				if want := "still holds the storage routes after " + convoyStatusTestDeadline.String(); !strings.Contains(stderr.String(), want) {
+					t.Errorf("stderr missing %q:\n%s", want, stderr.String())
+				}
+			} else {
+				select {
+				case <-returned:
+					t.Fatal("the exit returned before the storage routes closed, with no abandoned leg running")
+				case <-time.After(4 * abandonedReadExitCloseBound):
+				}
+			}
+			release()
+			select {
+			case <-closer.done:
+			case <-time.After(convoyStatusReturnSlack):
+				t.Fatal("the storage routes' close did not finish once released")
+			}
+			select {
+			case <-returned:
+			case <-time.After(convoyStatusReturnSlack):
+				t.Fatal("the exit did not return once the storage routes closed")
+			}
+			if !tc.abandoned && stderr.Len() != 0 {
+				t.Errorf("stderr = %q, want nothing", stderr.String())
+			}
+			if n := closer.calls.Load(); n != 1 {
+				t.Errorf("routes closer calls = %d, want 1", n)
+			}
+		})
 	}
 }

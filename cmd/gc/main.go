@@ -188,8 +188,10 @@ func runWithRootCommandOptions(args []string, stdout, stderr io.Writer, options 
 
 func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writer, options rootCommandOptions, lifecycle *productMetricsInvocationLifecycle) int {
 	// Whatever this invocation opened for one-shot storage routing closes here,
-	// after the command has run and before the process reports its code.
-	defer func() { _ = closeCLIStorageRoutes() }()
+	// after the command has run and before the process reports its code. A
+	// close that would wait on a local read the deadline abandoned is bounded
+	// (local_read_deadline.go).
+	defer closeCLIStorageRoutesAtExit(stderr)
 
 	prevCityFlag, prevRigFlag := cityFlag, rigFlag
 	prevContextFlag, prevCityURLFlag, prevCityNameFlag := contextFlag, cityURLFlag, cityNameFlag
@@ -1979,7 +1981,10 @@ func openStoreResultAtForCityScoped(ctx context.Context, storePath, cityPath str
 				}
 				return beads.OpenNativeStorage(ctx, scopeRoot, freshEnv)
 			}
-			return beads.OpenNativeDoltStoreAt(context.Background(), scopeRoot, env, beads.WithNativeReopen(reopen))
+			// The open runs under this call's ctx, so a deadline-bounded
+			// caller's native open stops at its deadline. The factory calls
+			// this only during the open, and the store keeps no ctx past it.
+			return beads.OpenNativeDoltStoreAt(ctx, scopeRoot, env, beads.WithNativeReopen(reopen))
 		},
 	})
 	if err != nil {

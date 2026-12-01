@@ -1438,6 +1438,7 @@ go_test(
         "cmd_converge_test.go",
         "cmd_convoy_dispatch_test.go",
         "cmd_convoy_status_deadline_test.go",
+        "cmd_convoy_status_deadline_unix_test.go",
         "cmd_convoy_test.go",
         "cmd_costs_test.go",
         "cmd_daemon_windows_test.go",
