@@ -2246,7 +2246,25 @@ func resolveFinalizeOutcome(store beads.GraphStore, finalizer beads.Bead, opts P
 	}
 	rootID := strings.TrimSpace(finalizer.Metadata[beadmeta.RootBeadIDMetadataKey])
 	if outcome == beadmeta.OutcomePass && rootID != "" {
-		_, failed, err := terminalAbortScopeFailureMember(store, rootID, finalizer.ID, opts)
+		// Fault window (issue #5869): a terminally hard-failed retry control
+		// that wrote its decision but is not closed yet. The finalizer must
+		// not settle the root over it — its sweep would overwrite the open
+		// control's gc.outcome with skipped. Stay pending: the control's own
+		// close is the write that re-drives this finalize. Only a pass
+		// outcome needs the check; a failed blocker already fails the root,
+		// and an open downstream cone keeps resolveBlockedOutcome pending.
+		all, err := rootViewMembers(store, rootID, opts)
+		if err != nil {
+			return "", err
+		}
+		for _, member := range all {
+			if member.ID != finalizer.ID && member.Status != "closed" && logicalRetryHardFail(member) {
+				return "", fmt.Errorf("%w: retry control %s decided but not closed", errFinalizePending, member.ID)
+			}
+		}
+	}
+	if outcome == beadmeta.OutcomePass && rootID != "" {
+		_, failed, err := terminalWorkflowFailureMember(store, rootID, finalizer.ID, opts)
 		if err != nil {
 			return "", err
 		}
@@ -2287,8 +2305,10 @@ func isControlQuarantined(b beads.Bead) bool {
 //
 //   - a failed direct blocker (resolveBlockedOutcome) — the root itself only
 //     carries gc.outcome=fail, the reason lives on the blocker;
-//   - a terminal abort-scope member (terminalAbortScopeFailureMember) — every
-//     blocker passed, and the failing member is elsewhere in the DAG;
+//   - a terminal workflow failure member (terminalWorkflowFailureMember) —
+//     every blocker passed, and the failing member is elsewhere in the DAG:
+//     an abort_scope member, or an unscoped retry control that closed
+//     fail/hard_fail after skipping its downstream cone (#5869);
 //   - a control-quarantined root (isControlQuarantined) — every blocker
 //     passed, and the root carries the dispatcher's own reason and class.
 //
@@ -2304,7 +2324,7 @@ func resolveFinalizeFailureDiagnostics(store beads.GraphStore, finalizer beads.B
 	}
 	rootID := strings.TrimSpace(finalizer.Metadata[beadmeta.RootBeadIDMetadataKey])
 	if rootID != "" {
-		if member, ok, err := terminalAbortScopeFailureMember(store, rootID, finalizer.ID, opts); err == nil && ok {
+		if member, ok, err := terminalWorkflowFailureMember(store, rootID, finalizer.ID, opts); err == nil && ok {
 			return failureStampFor(member)
 		}
 		// A root the dispatcher quarantined is the culprit when no blocker
@@ -2409,10 +2429,15 @@ func resolveBlockedOutcome(store beads.GraphStore, beadID string) (string, error
 	return outcome, nil
 }
 
-// terminalAbortScopeFailureMember returns the direct member whose terminal
-// gc.on_fail=abort_scope failure fails the whole workflow, so callers can both
-// decide the outcome and name the culprit in the domain parent's failure stamp.
-func terminalAbortScopeFailureMember(store beads.GraphStore, rootID, finalizerID string, opts ProcessOptions) (beads.Bead, bool, error) {
+// terminalWorkflowFailureMember returns the direct member whose terminal
+// failure fails the whole workflow, so callers can both decide the outcome
+// and name the culprit in the domain parent's failure stamp. Two shapes
+// count: a scoped member's gc.on_fail=abort_scope failure, and an unscoped
+// retry control that closed gc.outcome=fail /
+// gc.final_disposition=hard_fail (issue #5869) — its downstream cone was
+// skipped at close time, so every sink can pass and the failure would
+// otherwise be invisible to the finalizer.
+func terminalWorkflowFailureMember(store beads.GraphStore, rootID, finalizerID string, opts ProcessOptions) (beads.Bead, bool, error) {
 	all, err := rootViewMembers(store, rootID, opts)
 	if err != nil {
 		return beads.Bead{}, false, err
@@ -2421,7 +2446,8 @@ func terminalAbortScopeFailureMember(store beads.GraphStore, rootID, finalizerID
 		if candidate.ID == finalizerID {
 			continue
 		}
-		if terminalAbortScopeFailure(candidate) && !supersededRalphBodyMember(candidate, all) {
+		if (terminalAbortScopeFailure(candidate) || (candidate.Status == "closed" && logicalRetryHardFail(candidate))) &&
+			!supersededRalphBodyMember(candidate, all) {
 			return candidate, true, nil
 		}
 	}
@@ -2485,7 +2511,7 @@ func terminalAbortScopeFailure(bead beads.Bead) bool {
 	// authoritative signal. A genuinely terminal, non-superseded hard failure
 	// still returns true. A ralph body member carries no gc.logical_bead_id; it
 	// is superseded when its owning ralph control passed, which needs the
-	// workflow's other beads, so terminalAbortScopeFailureMember checks it
+	// workflow's other beads, so terminalWorkflowFailureMember checks it
 	// (supersededRalphBodyMember).
 	return !isRetryAttemptSubject(bead)
 }

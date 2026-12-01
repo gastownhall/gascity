@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"errors"
 	"maps"
 	"slices"
 	"strconv"
@@ -215,6 +216,77 @@ func buildRetryHardFailWorkflow(t *testing.T, store beads.Store, spec retryHardF
 	return out
 }
 
+// serveRetryHardFailWorkflow drives the workflow to quiescence the way the
+// control dispatcher's serve loop does: every open control whose blockers are
+// all closed is handed to ProcessControl first, and only when the dispatcher
+// has nothing left does the worker close every ready non-control bead with
+// the given outcome. The workflow root is never worker-closed — the finalizer
+// owns its settle — so kind=workflow beads are left to the controls.
+func serveRetryHardFailWorkflow(t *testing.T, store beads.Store, workOutcome string, maxRounds int) int {
+	t.Helper()
+	opts := ProcessOptions{Work: beadstest.Work(store)}
+	for round := 0; round < maxRounds; round++ {
+		open, err := store.ListOpen()
+		if err != nil {
+			t.Fatalf("listing open beads: %v", err)
+		}
+		slices.SortFunc(open, func(a, b beads.Bead) int { return strings.Compare(a.ID, b.ID) })
+		progressed := false
+		for _, servingControls := range []bool{true, false} {
+			for _, bead := range open {
+				current := mustGetBead(t, store, bead.ID)
+				if current.Status != "open" {
+					continue
+				}
+				kind := current.Metadata[beadmeta.KindMetadataKey]
+				if servingControls {
+					if !beadmeta.IsControlKind(kind) {
+						continue
+					}
+					if !allBlockersClosed(t, store, current.ID) {
+						continue
+					}
+					_, err := ProcessControl(beadstest.Graph(store), current, opts)
+					if err != nil && !errors.Is(err, ErrControlPending) {
+						t.Fatalf("ProcessControl(%s kind=%s): %v", current.ID, kind, err)
+					}
+					progressed = true
+					continue
+				}
+				if beadmeta.IsControlKind(kind) || kind == "workflow" {
+					continue
+				}
+				if !allBlockersClosed(t, store, current.ID) {
+					continue
+				}
+				closeAsWorkerOutcome(t, store, current, workOutcome)
+				progressed = true
+			}
+		}
+		if !progressed {
+			return round
+		}
+	}
+	stuck, err := store.ListOpen()
+	if err != nil {
+		t.Fatalf("listing open beads: %v", err)
+	}
+	t.Fatalf("workflow never reached quiescence within %d rounds; still open: %+v", maxRounds, stuck)
+	return -1
+}
+
+func closeAsWorkerOutcome(t *testing.T, store beads.Store, bead beads.Bead, outcome string) {
+	t.Helper()
+	metadata := map[string]string{beadmeta.OutcomeMetadataKey: outcome}
+	if outcome == beadmeta.OutcomeFail {
+		metadata[beadmeta.FailureClassMetadataKey] = beadmeta.FailureClassHard
+		metadata[beadmeta.FailureReasonMetadataKey] = "work_failed"
+	}
+	if err := updateMetadataAndClose(beadstest.Graph(store), bead.ID, metadata); err != nil {
+		t.Fatalf("worker close %s: %v", bead.ID, err)
+	}
+}
+
 // requireClosedOutcome asserts beadID is closed with exactly the metadata
 // values want names (other keys are not checked).
 func requireClosedOutcome(t *testing.T, store beads.Store, beadID string, want map[string]string) {
@@ -311,5 +383,46 @@ func TestRetryHardFailSkipsDownstreamBeforeClose(t *testing.T) {
 				t.Errorf("write order: decision %d, batch %d, close %d; want decision < batch < close (ops = %v)", decision, batch, closeOp, store.ops)
 			}
 		})
+	}
+}
+
+// TestRetryHardFailFinalizesWorkflowFailed drives AC-1's workflow through
+// serve-style cycles to quiescence (AC-2): after the draft control
+// hard-failed and skipped its downstream cone, the finalizer settles, the
+// root closes gc.outcome=fail, and the failure stamp names the draft control
+// as gc.failure_subject with the attempt's failure_reason — not the generic
+// workflow_failed.
+func TestRetryHardFailFinalizesWorkflowFailed(t *testing.T) {
+	t.Parallel()
+
+	store := beads.NewMemStore()
+	source := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "source request",
+		Type:  "task",
+	})
+	g := buildRetryHardFailWorkflow(t, store, retryHardFailSpec{})
+	if err := store.SetMetadata(g.root.ID, "gc.source_bead_id", source.ID); err != nil {
+		t.Fatalf("linking source bead: %v", err)
+	}
+
+	serveRetryHardFailWorkflow(t, store, beadmeta.OutcomePass, 20)
+
+	requireClosedOutcome(t, store, g.review.ID, skipRetryHardFailCloseOutcome())
+	requireClosedOutcome(t, store, g.publish.ID, skipRetryHardFailCloseOutcome())
+	requireClosedOutcome(t, store, g.finalizer.ID, map[string]string{
+		"gc.outcome": beadmeta.OutcomePass,
+	})
+	requireClosedOutcome(t, store, g.root.ID, map[string]string{
+		"gc.outcome": beadmeta.OutcomeFail,
+	})
+	sourceAfter := mustGetBead(t, store, source.ID)
+	if subject := sourceAfter.Metadata["gc.failure_subject"]; subject != g.draft.ID {
+		t.Errorf("source gc.failure_subject = %q, want the draft control %s", subject, g.draft.ID)
+	}
+	if reason := sourceAfter.Metadata["gc.failure_reason"]; reason != "rate_limited" {
+		t.Errorf("source gc.failure_reason = %q, want the attempt's rate_limited (not the generic workflow_failed)", reason)
+	}
+	if class := sourceAfter.Metadata["gc.failure_class"]; class != beadmeta.FailureClassTransient {
+		t.Errorf("source gc.failure_class = %q, want %s", class, beadmeta.FailureClassTransient)
 	}
 }
