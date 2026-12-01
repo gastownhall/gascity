@@ -374,7 +374,17 @@ const (
 	// delta: one step added to an existing job; no new job, trigger, needs
 	// entry, permission, secret or action, and the allowlist step, its
 	// unfiltered go test, the upload and the 30m timeout are unchanged.
-	expectedCIExecutionHash     = "dcb6259777956309e4a5d761e352d6c04bb0e3b6f2df240cc350b99ed69ed46b"
+	//
+	// Bumped again (empty-list notice, ga-84x6sjmw review round 1): that same
+	// step gains one branch. When the selector prints nothing (the list is
+	// empty) it appends the line "windows-only-tests: the Windows-only list is
+	// empty; nothing to run" to windows-native.log through Tee-Object, so the
+	// job log and the retained artifact say the step ran and selected nothing
+	// instead of leaving no trace. Reviewed delta: one `if` block in an
+	// existing step's run script; no new step, job, trigger, needs entry,
+	// permission, secret or action, and the selector, verifier, go test flags
+	// and timeout are unchanged.
+	expectedCIExecutionHash     = "20de2360d696d3ddc020b9da319c45b3f763a414eead13051135f809b2585445"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,

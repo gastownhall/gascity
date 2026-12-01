@@ -248,7 +248,8 @@ jobs:
   # Windows-only list" step runs just those tests, by anchored -run pattern, and
   # appends their -v output to the same raw log; scripts/windows-only-tests
   # derives the names from source and then requires a top-level `--- PASS:` line
-  # for each of them (a SKIP, a FAIL or a missing line fails the job). A package
+  # for each of them (a SKIP, a FAIL or a missing line fails the job). An empty
+  # list runs nothing and the step says so in the raw log. A package
   # leaves the transitional list for test.txt in the PR that makes its whole
   # test set pass natively (ga-1gujgibq).
   windows-lane-test:
@@ -279,6 +280,9 @@ jobs:
           $log = 'windows-native.log'
           $selections = @(go run ./scripts/windows-only-tests select --list .github/windows-lane/test-windows-only.txt)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($selections.Count -eq 0) {
+            'windows-only-tests: the Windows-only list is empty; nothing to run' | Tee-Object -FilePath $log -Append
+          }
           foreach ($selection in $selections) {
             $package, $regex = $selection -split "`t", 2
             go test -v -count=1 -run $regex $package 2>&1 | Tee-Object -FilePath $log -Append
