@@ -542,13 +542,13 @@ func (e EventRotateArchiveCompressionStatus) Valid() bool {
 
 // Defines values for EventStreamResetEventReason.
 const (
-	CursorAhead EventStreamResetEventReason = "cursor_ahead"
+	EventStreamResetEventReasonCursorAhead EventStreamResetEventReason = "cursor_ahead"
 )
 
 // Valid indicates whether the value is a known member of the EventStreamResetEventReason enum.
 func (e EventStreamResetEventReason) Valid() bool {
 	switch e {
-	case CursorAhead:
+	case EventStreamResetEventReasonCursorAhead:
 		return true
 	default:
 		return false
@@ -1863,6 +1863,21 @@ func (e SupervisorStartedPayloadPreviousExit) Valid() bool {
 	case Crash:
 		return true
 	case Unknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TaggedEventStreamResetEventReason.
+const (
+	TaggedEventStreamResetEventReasonCursorAhead TaggedEventStreamResetEventReason = "cursor_ahead"
+)
+
+// Valid indicates whether the value is a known member of the TaggedEventStreamResetEventReason enum.
+func (e TaggedEventStreamResetEventReason) Valid() bool {
+	switch e {
+	case TaggedEventStreamResetEventReasonCursorAhead:
 		return true
 	default:
 		return false
@@ -7782,6 +7797,27 @@ type TaggedEventStreamEnvelope struct {
 	Type             string                   `json:"type"`
 	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
 }
+
+// TaggedEventStreamResetEvent defines model for TaggedEventStreamResetEvent.
+type TaggedEventStreamResetEvent struct {
+	// City The city whose cursor component was reset.
+	City string `json:"city"`
+
+	// HeadSeq The city event log's head when the stream resumed the city.
+	HeadSeq int64 `json:"head_seq"`
+
+	// Reason Why the city's cursor component could not be honored. Clients must treat an unknown reason as a generic reset.
+	Reason TaggedEventStreamResetEventReason `json:"reason"`
+
+	// RequestedSeq The city's cursor component the stream could not honor.
+	RequestedSeq int64 `json:"requested_seq"`
+
+	// ResumeSeq Delivery of the city's events continues after this seq; the frame's id carries it as the city's cursor component.
+	ResumeSeq int64 `json:"resume_seq"`
+}
+
+// TaggedEventStreamResetEventReason Why the city's cursor component could not be honored. Clients must treat an unknown reason as a generic reset.
+type TaggedEventStreamResetEventReason string
 
 // TranscriptMessageKind Direction of a transcript entry.
 type TranscriptMessageKind string

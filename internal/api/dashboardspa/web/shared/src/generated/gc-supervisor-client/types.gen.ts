@@ -6685,6 +6685,29 @@ export type TaggedEventStreamEnvelope = {
     workflow?: WorkflowEventProjection;
 };
 
+export type TaggedEventStreamResetEvent = {
+    /**
+     * The city whose cursor component was reset.
+     */
+    city: string;
+    /**
+     * The city event log's head when the stream resumed the city.
+     */
+    head_seq: number;
+    /**
+     * Why the city's cursor component could not be honored. Clients must treat an unknown reason as a generic reset.
+     */
+    reason: 'cursor_ahead';
+    /**
+     * The city's cursor component the stream could not honor.
+     */
+    requested_seq: number;
+    /**
+     * Delivery of the city's events continues after this seq; the frame's id carries it as the city's cursor component.
+     */
+    resume_seq: number;
+};
+
 /**
  * Direction of a transcript entry.
  */
@@ -22655,6 +22678,20 @@ export type StreamSupervisorEventsResponses = {
          * The event name.
          */
         event: 'heartbeat';
+        /**
+         * The event resume cursor.
+         */
+        id?: string;
+        /**
+         * The retry time in milliseconds.
+         */
+        retry?: number;
+    } | {
+        data: TaggedEventStreamResetEvent;
+        /**
+         * The event name.
+         */
+        event: 'stream_reset';
         /**
          * The event resume cursor.
          */

@@ -3905,6 +3905,14 @@ export const zSupervisorHealthOutputBody = z.object({
     version: z.string()
 });
 
+export const zTaggedEventStreamResetEvent = z.object({
+    city: z.string(),
+    head_seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    reason: z.enum(['cursor_ahead']),
+    requested_seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    resume_seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' })
+});
+
 /**
  * Direction of a transcript entry.
  */
@@ -12062,17 +12070,26 @@ export const zStreamSupervisorEventsQuery = z.object({
  *
  * Each oneOf object represents one possible SSE message.
  */
-export const zStreamSupervisorEventsResponse = z.array(z.union([z.object({
+export const zStreamSupervisorEventsResponse = z.array(z.union([
+    z.object({
         data: zHeartbeatEvent,
         event: z.literal('heartbeat'),
         id: z.string().optional(),
         retry: z.int().optional()
-    }), z.object({
+    }),
+    z.object({
+        data: zTaggedEventStreamResetEvent,
+        event: z.literal('stream_reset'),
+        id: z.string().optional(),
+        retry: z.int().optional()
+    }),
+    z.object({
         data: zTypedTaggedEventStreamEnvelope,
         event: z.literal('tagged_event'),
         id: z.string().optional(),
         retry: z.int().optional()
-    })]));
+    })
+]));
 
 export const zGetV0ProviderReadinessQuery = z.object({
     providers: z.string().optional(),

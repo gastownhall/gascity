@@ -15020,6 +15020,48 @@
         ],
         "type": "object"
       },
+      "TaggedEventStreamResetEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "city": {
+            "description": "The city whose cursor component was reset.",
+            "type": "string"
+          },
+          "head_seq": {
+            "description": "The city event log's head when the stream resumed the city.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "Why the city's cursor component could not be honored. Clients must treat an unknown reason as a generic reset.",
+            "enum": [
+              "cursor_ahead"
+            ],
+            "type": "string"
+          },
+          "requested_seq": {
+            "description": "The city's cursor component the stream could not honor.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resume_seq": {
+            "description": "Delivery of the city's events continues after this seq; the frame's id carries it as the city's cursor component.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "city",
+          "reason",
+          "requested_seq",
+          "resume_seq",
+          "head_seq"
+        ],
+        "type": "object"
+      },
       "TranscriptMessageKind": {
         "description": "Direction of a transcript entry.",
         "enum": [
@@ -59746,6 +59788,32 @@
                           "event"
                         ],
                         "title": "Event heartbeat",
+                        "type": "object"
+                      },
+                      {
+                        "properties": {
+                          "data": {
+                            "$ref": "#/components/schemas/TaggedEventStreamResetEvent"
+                          },
+                          "event": {
+                            "const": "stream_reset",
+                            "description": "The event name.",
+                            "type": "string"
+                          },
+                          "id": {
+                            "description": "The event resume cursor.",
+                            "type": "string"
+                          },
+                          "retry": {
+                            "description": "The retry time in milliseconds.",
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "data",
+                          "event"
+                        ],
+                        "title": "Event stream_reset",
                         "type": "object"
                       },
                       {
