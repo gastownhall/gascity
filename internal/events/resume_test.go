@@ -65,3 +65,43 @@ func assertResumePlan(t *testing.T, got, want ResumePlan) {
 		t.Fatalf("Gap = %+v, want %+v", *got.Gap, *want.Gap)
 	}
 }
+
+func TestStreamCursorRebase(t *testing.T) {
+	t.Run("lowers a live position", func(t *testing.T) {
+		c := NewStreamCursor(map[string]uint64{"alpha": 10, "beta": 4})
+		c.Rebase("alpha", 2)
+		if got := c.Format(); got != "alpha:2,beta:4" {
+			t.Fatalf("Format = %q, want alpha:2,beta:4", got)
+		}
+		if !c.Advance("alpha", 3) {
+			t.Fatal("Advance(alpha, 3) rejected a seq above the rebased position")
+		}
+	})
+
+	t.Run("forgets a departed position", func(t *testing.T) {
+		c := NewStreamCursor(map[string]uint64{"alpha": 10, "beta": 4})
+		c.Retain(map[string]Provider{"beta": nil})
+		c.Rebase("alpha", 1)
+		if n := c.departedLen(); n != 0 {
+			t.Fatalf("departedLen = %d, want 0 after Rebase", n)
+		}
+		// A later Attach at a higher seq keeps the rebased position, since the
+		// city is live again.
+		c.Attach(map[string]uint64{"alpha": 10})
+		if seq, ok := c.Resume("alpha"); !ok || seq != 1 {
+			t.Fatalf("Resume(alpha) = %d, %v; want 1, true", seq, ok)
+		}
+		if got := c.Format(); got != "alpha:1,beta:4" {
+			t.Fatalf("Format = %q, want alpha:1,beta:4", got)
+		}
+		if !c.Advance("alpha", 2) {
+			t.Fatal("Advance(alpha, 2) rejected the recreated log's next seq")
+		}
+		// Departing again remembers the rebased position, not the old one.
+		c.Retain(map[string]Provider{"beta": nil})
+		c.Attach(map[string]uint64{"alpha": 0})
+		if seq, _ := c.Resume("alpha"); seq != 2 {
+			t.Fatalf("Resume(alpha) after a second departure = %d, want 2", seq)
+		}
+	})
+}

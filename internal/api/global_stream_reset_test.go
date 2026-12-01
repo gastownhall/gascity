@@ -134,3 +134,42 @@ func TestSupervisorGlobalEventStreamResetsCursorAheadCity(t *testing.T) {
 		})
 	}
 }
+
+// A city that leaves the supervisor stream's provider set and returns with a
+// recreated log whose head is below the position the stream delivered it to
+// resets at the new head with a stream_reset before any event from the new
+// log, and the new log's events are delivered rather than dropped by the
+// stream cursor.
+func TestSupervisorGlobalEventStreamResetsRecreatedCityOnReattach(t *testing.T) {
+	oldAlpha := newLatestCloseProvider()
+	beta := newNamedFakeState(t, "beta", events.NewFake())
+	resolver := newDynamicCityResolver(map[string]*fakeState{
+		"alpha": newNamedFakeState(t, "alpha", oldAlpha),
+		"beta":  beta,
+	})
+	sm := NewSupervisorMux(resolver, nil, false, "test", "", time.Now())
+	stream := openLiveGlobalStream(t, sm, "", "")
+
+	for i := 1; i <= 10; i++ {
+		recordSubjects(oldAlpha, fmt.Sprintf("alpha-old-%d", i))
+		frame, data := stream.nextTaggedEvent(t)
+		assertTaggedEvent(t, frame, data, "alpha", fmt.Sprintf("alpha-old-%d", i), fmt.Sprintf("alpha:%d,beta:0", i))
+	}
+
+	resolver.removeCity(resolver.CityState("alpha").(*fakeState))
+	waitSignal(t, oldAlpha.lastClosed(), "the stream to close city alpha's watcher")
+
+	newAlpha := newLatestCloseProvider()
+	recordSubjects(newAlpha, "alpha-new-1")
+	attached := newAlpha.nextWatch()
+	resolver.addCity(newNamedFakeState(t, "alpha", newAlpha))
+	waitSignal(t, attached, "the stream to re-attach city alpha")
+	recordSubjects(newAlpha, "alpha-new-2", "alpha-new-3")
+
+	assertStreamReset(t, stream.nextFrame(t), "alpha:1,beta:0",
+		`{"city":"alpha","reason":"cursor_ahead","requested_seq":10,"resume_seq":1,"head_seq":1}`)
+	for i, want := range []string{"alpha:2,beta:0", "alpha:3,beta:0"} {
+		frame, data := stream.nextTaggedEvent(t)
+		assertTaggedEvent(t, frame, data, "alpha", fmt.Sprintf("alpha-new-%d", i+2), want)
+	}
+}
