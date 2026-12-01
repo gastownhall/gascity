@@ -53,12 +53,12 @@ func mintClaimRouteBead(t *testing.T, store beads.Store, id string, metadata map
 // the not-found that is the ONLY signal permitted to open the class escalation.
 func notFoundClaim(t *testing.T, wantID string) hookClaimFunc {
 	t.Helper()
-	return func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
+	return hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
 		if beadID != wantID {
 			t.Errorf("work-scope claim called for %q, want %q", beadID, wantID)
 		}
 		return beads.Bead{}, false, beads.ErrNotFound
-	}
+	})
 }
 
 // claimRouteFailingStore is a binding whose reads fail with a supplied error, so
@@ -71,18 +71,12 @@ type claimRouteFailingStore struct {
 
 func (s claimRouteFailingStore) Get(string) (beads.Bead, error) { return beads.Bead{}, s.err }
 
-// Claim delegates to the wrapped store. Embedding the beads.Store INTERFACE
-// hides the optional two-argument claim, and a binding without it is refused at
-// the door (errClaimRouteBindingCannotClaim) — which would make these rows state
-// the capability check instead of the read-failure rule they are about.
-func (s claimRouteFailingStore) Claim(id, assignee string) (beads.Bead, bool, error) {
-	claimer, ok := s.Store.(interface {
-		Claim(id, assignee string) (beads.Bead, bool, error)
-	})
-	if !ok {
-		return beads.Bead{}, false, errors.New("wrapped store has no claim CAS")
-	}
-	return claimer.Claim(id, assignee)
+// ConditionalWriterHandle exposes the wrapped store's revision-fenced writes.
+// Embedding the beads.Store INTERFACE hides them, and a binding without them is
+// refused at the door (errClaimRouteBindingCannotClaim) — which would make these
+// rows state the capability check instead of the read-failure rule they are about.
+func (s claimRouteFailingStore) ConditionalWriterHandle() (beads.ConditionalWriter, bool) {
+	return beads.ConditionalWriterFor(s.Store)
 }
 
 func TestClassRoutedClaimEscalatesOnlyOnNotFound(t *testing.T) {
@@ -93,7 +87,7 @@ func TestClassRoutedClaimEscalatesOnlyOnNotFound(t *testing.T) {
 	// The escalation: the work store proves it does not hold the bead, the
 	// binding does, and the claim lands there.
 	ops := classRoutedHookClaimOps(hookClaimOps{Claim: notFoundClaim(t, "gcg-100")}, route)
-	claimed, ok, err := ops.Claim(context.Background(), "/work", nil, "gcg-100", "worker-1")
+	claimed, ok, err := ops.Claim(context.Background(), "/work", nil, observedHookClaim(class, "gcg-100", "worker-1"))
 	if err != nil || !ok {
 		t.Fatalf("routed claim of gcg-100 = (ok=%v err=%v), want a successful claim", ok, err)
 	}
@@ -146,15 +140,15 @@ func TestClassRoutedClaimFailsClosedOnEveryOtherError(t *testing.T) {
 				workErr, readBead, readErr := tt.err, read.bead, read.err
 				reads := 0
 				ops := classRoutedHookClaimOps(hookClaimOps{
-					Claim: func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
+					Claim: hookClaimByID(func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
 						return beads.Bead{}, false, workErr
-					},
+					}),
 					ReadWorkMeta: func(context.Context, string, []string, string, string) (beads.Bead, error) {
 						reads++
 						return readBead, readErr
 					},
 				}, route)
-				_, ok, err := ops.Claim(context.Background(), "/work", nil, "gcg-200", "worker-1")
+				_, ok, err := ops.Claim(context.Background(), "/work", nil, observedHookClaim(class, "gcg-200", "worker-1"))
 				if ok || !errors.Is(err, workErr) {
 					t.Fatalf("claim = (ok=%v err=%v), want the work store's own error returned unchanged; only a proven absence may send a claim to a second store", ok, err)
 				}
@@ -188,16 +182,16 @@ func TestClassRoutedClaimSettlesAnUnrecognizedWriteErrorByReadingTheLeg(t *testi
 	}
 	var reads []readCall
 	ops := classRoutedHookClaimOps(hookClaimOps{
-		Claim: func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
 			return beads.Bead{}, false, wireMiss
-		},
+		}),
 		ReadWorkMeta: func(_ context.Context, dir string, env []string, beadID, _ string) (beads.Bead, error) {
 			reads = append(reads, readCall{dir: dir, env: env})
 			return beads.Bead{}, fmt.Errorf("bead %q: %w", beadID, beads.ErrNotFound)
 		},
 	}, route)
 
-	claimed, ok, err := ops.Claim(context.Background(), "/city", []string{"GC_STORE_SCOPE=city"}, id, "bd.dog-1")
+	claimed, ok, err := ops.Claim(context.Background(), "/city", []string{"GC_STORE_SCOPE=city"}, observedHookClaim(class, id, "bd.dog-1"))
 	if err != nil || !ok || strings.TrimSpace(claimed.Assignee) != "bd.dog-1" {
 		t.Fatalf("claim = (%+v ok=%v err=%v), want it claimed in the binding the reader served it from", claimed, ok, err)
 	}
@@ -269,15 +263,15 @@ func TestClassRoutedClaimSkipsTheSettlingReadWhenItCannotMeanAnything(t *testing
 			workErr := tt.err
 			reads := 0
 			ops := classRoutedHookClaimOps(hookClaimOps{
-				Claim: func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
+				Claim: hookClaimByID(func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
 					return beads.Bead{}, false, workErr
-				},
+				}),
 				ReadWorkMeta: func(context.Context, string, []string, string, string) (beads.Bead, error) {
 					reads++
 					return beads.Bead{}, beads.ErrNotFound
 				},
 			}, newClaimRouteFor(t, class))
-			_, ok, err := ops.Claim(tt.ctx, "/work", nil, "gcg-620", "worker-1")
+			_, ok, err := ops.Claim(tt.ctx, "/work", nil, observedHookClaim(class, "gcg-620", "worker-1"))
 			if ok || !errors.Is(err, workErr) {
 				t.Fatalf("claim = (ok=%v err=%v), want the work store's own error", ok, err)
 			}
@@ -325,12 +319,12 @@ func TestClassRoutedClaimKeepsTheWorkCopyOnCoResidence(t *testing.T) {
 	route := newClaimRouteFor(t, class)
 	workClaimed := false
 	ops := classRoutedHookClaimOps(hookClaimOps{
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			workClaimed = true
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee}, true, nil
-		},
+		}),
 	}, route)
-	if _, ok, err := ops.Claim(context.Background(), "/work", nil, "gcg-300", "worker-1"); !ok || err != nil {
+	if _, ok, err := ops.Claim(context.Background(), "/work", nil, observedHookClaim(class, "gcg-300", "worker-1")); !ok || err != nil {
 		t.Fatalf("co-resident claim = (ok=%v err=%v), want the work store's successful claim", ok, err)
 	}
 	if !workClaimed {
@@ -349,7 +343,7 @@ func TestClassRoutedClaimSurfacesABindingReadFailure(t *testing.T) {
 	readErr := errors.New("binding unreachable: i/o timeout")
 	route := newClaimRouteFor(t, claimRouteFailingStore{Store: newClaimRouteClassStore(t), err: readErr})
 	ops := classRoutedHookClaimOps(hookClaimOps{Claim: notFoundClaim(t, "gcg-400")}, route)
-	_, ok, err := ops.Claim(context.Background(), "/work", nil, "gcg-400", "worker-1")
+	_, ok, err := ops.Claim(context.Background(), "/work", nil, hookClaimRequest{Observed: beads.Bead{ID: "gcg-400", Status: "open"}, Actor: "worker-1"})
 	if ok || !errors.Is(err, readErr) {
 		t.Fatalf("claim over an unreachable binding = (ok=%v err=%v), want the read failure surfaced; absence and unreachability are not the same answer", ok, err)
 	}
@@ -374,7 +368,7 @@ func TestClassRoutedClaimTreatsAStandingRefusalAsACityFact(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ops := classRoutedHookClaimOps(hookClaimOps{Claim: notFoundClaim(t, tt.id)}, route)
-			_, ok, err := ops.Claim(context.Background(), "/work", nil, tt.id, "worker-1")
+			_, ok, err := ops.Claim(context.Background(), "/work", nil, hookClaimRequest{Observed: beads.Bead{ID: tt.id, Status: "open"}, Actor: "worker-1"})
 			if ok || !errors.Is(err, tt.wantErrIs) {
 				t.Fatalf("claim of %s on a refused city = (ok=%v err=%v), want %v", tt.id, ok, err, tt.wantErrIs)
 			}
@@ -530,7 +524,7 @@ func TestClassRoutedLifecycleEmissionFollowsTheClaimOnly(t *testing.T) {
 	}
 
 	// After the claim routes the same id, it follows.
-	if _, ok, err := ops.Claim(context.Background(), "/work", nil, "gcg-a00", "worker-1"); !ok || err != nil {
+	if _, ok, err := ops.Claim(context.Background(), "/work", nil, observedHookClaim(class, "gcg-a00", "worker-1")); !ok || err != nil {
 		t.Fatalf("routed claim = (ok=%v err=%v)", ok, err)
 	}
 	ops.EmitExecutionStepStarted(beads.Bead{ID: "gcg-a00"}, "/work", nil, "worker-1")
@@ -559,8 +553,8 @@ func TestClassRoutedHookClaimOpsIsInertWithoutABinding(t *testing.T) {
 // (`if !ok && hookClaimBeadIsElsewhere(err)` on the ready tier, `if ok` as a
 // terminal stop on the routed tier).
 //
-// hookClaimThroughStore returns (claimed, true, err) for exactly one shape: the
-// CAS committed and the canonical readback then failed. BdStore.Get produces an
+// hookClaimExact returns (claimed, true, err) for exactly one shape: the
+// CAS committed and the canonical readback then failed (molecule.ErrClaimReadbackFailed). BdStore.Get produces an
 // ErrNotFound-wrapping error for a plain miss, for an empty result AND for
 // beads.ErrIDCollision, so that readback error routinely satisfies
 // hookClaimBeadIsElsewhere — on a claim that landed. Escalating it claims the
@@ -584,11 +578,11 @@ func TestClassRoutedClaimNeverEscalatesACommittedWorkClaim(t *testing.T) {
 			readbackErr := tt.err
 			committed := beads.Bead{ID: "gcg-b00", Status: "in_progress", Assignee: "worker-1"}
 			ops := classRoutedHookClaimOps(hookClaimOps{
-				Claim: func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
+				Claim: hookClaimByID(func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
 					return committed, true, readbackErr
-				},
+				}),
 			}, route)
-			claimed, ok, err := ops.Claim(context.Background(), "/work", nil, "gcg-b00", "worker-1")
+			claimed, ok, err := ops.Claim(context.Background(), "/work", nil, observedHookClaim(class, "gcg-b00", "worker-1"))
 			if !ok {
 				t.Fatalf("routed claim returned ok=%v, want true: the work store's CAS committed, so the caller must be told it owns the bead", ok)
 			}
@@ -631,7 +625,7 @@ func TestClassRoutedRestampSplitsOnResidency(t *testing.T) {
 
 	// Residency is a memo of a PROVED answer, so the claim that escalated is what
 	// records it — the same order a real adoption re-stamp runs in.
-	if _, ok, err := ops.Claim(context.Background(), "/work", nil, "gcg-c00", "worker-1"); err != nil || !ok {
+	if _, ok, err := ops.Claim(context.Background(), "/work", nil, observedHookClaim(class, "gcg-c00", "worker-1")); err != nil || !ok {
 		t.Fatalf("routed claim of gcg-c00 = (ok=%v err=%v), want the escalation that memoizes residency", ok, err)
 	}
 
@@ -742,10 +736,10 @@ func newClaimRouteFor(t *testing.T, class beads.Store) *hookClaimClassRoute {
 	return route
 }
 
-// claimCapableCountedStore is a counted binding that forwards the CAS.
+// claimCapableCountedStore is a counted binding that forwards the fenced write.
 //
 // countingClassStore embeds the beads.Store INTERFACE, so it advertises no
-// two-argument Claim and newHookClaimClassRoute refuses it outright. That
+// revision-fenced UpdateIfMatch and newHookClaimClassRoute refuses it outright. That
 // refusal is correct and must stay — a route that cannot perform the one write
 // it exists for is worse than no route — so the capability is restored here, by
 // the fixture that wants it, rather than by widening the counter for every
@@ -758,14 +752,9 @@ type claimCapableCountedStore struct {
 	claims beads.Store
 }
 
-func (s claimCapableCountedStore) Claim(id, assignee string) (beads.Bead, bool, error) {
-	claimer, ok := s.claims.(interface {
-		Claim(id, assignee string) (beads.Bead, bool, error)
-	})
-	if !ok {
-		return beads.Bead{}, false, fmt.Errorf("the counted binding's leaf %T has no compare-and-swap claim", s.claims)
-	}
-	return claimer.Claim(id, assignee)
+// ConditionalWriterHandle exposes the claim leaf's revision-fenced writes.
+func (s claimCapableCountedStore) ConditionalWriterHandle() (beads.ConditionalWriter, bool) {
+	return beads.ConditionalWriterFor(s.claims)
 }
 
 // installClaimCapableCountedBinding is installCountedClassBinding for the claim

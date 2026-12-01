@@ -90,7 +90,7 @@ package main
 // from the same leg, whatever shape that leg's write errors take, and the read
 // is paid only on a claim that already failed.
 //
-// ok=true is the same refusal for the same reason. hookClaimThroughStore returns
+// ok=true is the same refusal for the same reason. hookClaimExact returns
 // (claimed, true, err) for exactly one shape — the CAS COMMITTED and the
 // canonical readback then failed — and BdStore.Get produces an
 // ErrNotFound-wrapping error for a plain miss, an empty result AND
@@ -107,9 +107,9 @@ package main
 //
 // # A binding that cannot claim is a city fact, not a bead fault
 //
-// The CAS the routed claim acquires through is a capability: over an engine
-// without the two-argument Claim, the closed contract answers
-// ErrBeadsAdapterCapability rather than emulating it. That is a standing
+// The fenced write the routed claim acquires through is a capability: over an
+// engine without a revision-fenced conditional write, the closed contract
+// answers ErrBeadsAdapterCapability rather than emulating it. That is a standing
 // property of the city's storage configuration, so it is refused at the DOOR —
 // newHookClaimClassRoute verifies it once, the way storebinding's
 // NewBeadsNudgeQueue verifies the same capability at construction — and
@@ -145,6 +145,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
+	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/storebinding"
 	"github.com/gastownhall/gascity/internal/storeref"
 )
@@ -218,20 +219,19 @@ type hookClaimClassRoute struct {
 // is testable against a store a test controls rather than only against a city on
 // disk.
 //
-// A binding without the two-argument claim CAS is refused here rather than
-// discovered per-bead mid-tick: the capability is a property of the opened
-// engine, the closed contract will not emulate it with a read-then-write, and a
-// route that cannot perform the one write it exists for is worse than no route.
-// Same check, same place and same reason as storebinding.NewBeadsNudgeQueue.
+// A binding without the revision-fenced conditional write the claim runs on is
+// refused here rather than discovered per-bead mid-tick: the capability is a
+// property of the opened engine, the closed contract will not emulate it with a
+// read-then-write, and a route that cannot perform the one write it exists for
+// is worse than no route. Same check, same place and same reason as
+// storebinding.NewBeadsNudgeQueue.
 func newHookClaimClassRoute(class beads.Store) (*hookClaimClassRoute, error) {
 	graph, err := storebinding.NewBeadsGraphStore(class)
 	if err != nil {
 		return nil, fmt.Errorf("projecting the claim-time class front door: %w", err)
 	}
-	if _, ok := class.(interface {
-		Claim(id, assignee string) (beads.Bead, bool, error)
-	}); !ok {
-		return nil, fmt.Errorf("%w: %T has no compare-and-swap assignment claim", errClaimRouteBindingCannotClaim, class)
+	if _, ok := beads.ConditionalWriterFor(class); !ok {
+		return nil, fmt.Errorf("%w: %T has no revision-fenced conditional write to claim through", errClaimRouteBindingCannotClaim, class)
 	}
 	return newClaimClassRouteOver(class, graph), nil
 }
@@ -332,11 +332,15 @@ func hookClaimRouteVerdict(route *hookClaimClassRoute, err error, stderr io.Writ
 //
 //   - storebinding.ErrBeadsAdapterCapability: the graph adapter's type
 //     assertion on the binding fails first.
-//   - beads.ErrClaimUnsupported: a forwarding wrapper has the two-argument
-//     Claim, so it passes newHookClaimClassRoute's door check, but the store it
-//     wraps does not, and the wrapper refuses before forwarding.
+//   - beads.ErrConditionalWriteUnsupported: a forwarding wrapper exposes a
+//     conditional writer, so it passes newHookClaimClassRoute's door check,
+//     but the store it wraps cannot fence, and the claim refuses before any
+//     write (molecule.ClaimExactOn never falls back to an unfenced one).
+//   - beads.ErrClaimUnsupported: a wrapper that refuses the store-level claim
+//     capability before forwarding.
 func hookClaimBindingRefusedTheClaim(err error) bool {
 	return errors.Is(err, storebinding.ErrBeadsAdapterCapability) ||
+		errors.Is(err, beads.ErrConditionalWriteUnsupported) ||
 		errors.Is(err, beads.ErrClaimUnsupported)
 }
 
@@ -551,14 +555,15 @@ func (r *hookClaimClassRoute) observeWorkLegs(stores []hookStore) {
 	r.workLegs = stores
 }
 
-// claim acquires a binding-resident bead through the closed graph contract,
-// applying the same post-mutation classification hookClaimWithBdStore applies to
-// the work store so the two claim paths report a lost race, a stale projection
-// and a canonical-readback failure identically.
-func (r *hookClaimClassRoute) claim(beadID, assignee string) (beads.Bead, bool, error) {
-	return hookClaimThroughStore(beadID, assignee,
-		func() (beads.Bead, bool, error) { return r.graph.Claim(beadID, assignee) },
-		r.graph.Get)
+// claim acquires a binding-resident bead through the closed graph contract:
+// one revision-fenced UpdateIfMatch on the front door (molecule.ClaimExactOn),
+// mapped by the same hookClaimExact hookClaimWithBdStore uses, so the two claim
+// paths report a lost race, a moved step and a canonical-readback failure
+// identically and both record gc.claim_generation with the session identity.
+func (r *hookClaimClassRoute) claim(req hookClaimRequest) (beads.Bead, bool, error) {
+	return hookClaimExact(req, func(id string, want molecule.ClaimExactPreconditions, from string, onSuccess beads.UpdateOpts) (beads.Bead, molecule.ClaimExactOutcome, error) {
+		return molecule.ClaimExactOn(r.graph, id, want, from, onSuccess)
+	})
 }
 
 // listContinuation reads a continuation group out of the binding and records
@@ -632,15 +637,16 @@ func classRoutedHookClaimOps(ops hookClaimOps, route *hookClaimClassRoute) hookC
 	route.readLeg = base.ReadWorkMeta
 	ops.ClassRoute = route
 
-	ops.Claim = func(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
+	ops.Claim = func(ctx context.Context, dir string, env []string, req hookClaimRequest) (beads.Bead, bool, error) {
+		beadID, assignee := req.Observed.ID, req.Actor
 		if route.knownResident(beadID) {
-			return route.claim(beadID, assignee)
+			return route.claim(req)
 		}
 		// The work-scope claim is the first leg of the escalation: a
 		// not-found here is the signal to probe the binding. It is a bd
 		// subprocess, not a store read, so it declares no leg (a test double
 		// that reads a store declares its own: beadstest.FederatedLeg).
-		claimed, ok, err := base.Claim(ctx, dir, env, beadID, assignee)
+		claimed, ok, err := base.Claim(ctx, dir, env, req)
 		leg := hookStore{dir: dir, env: env}
 		if ok {
 			// The work store's CAS COMMITTED. Its error, if any, is the
@@ -656,7 +662,7 @@ func classRoutedHookClaimOps(ops hookClaimOps, route *hookClaimClassRoute) hookC
 		case probeErr != nil:
 			return beads.Bead{}, false, probeErr
 		case routed:
-			return route.claim(beadID, assignee)
+			return route.claim(req)
 		default:
 			return claimed, ok, err
 		}

@@ -160,10 +160,10 @@ func (l *startedLog) ops(output string, row *startedRow, record hookRecordWorkSt
 	}
 	return hookClaimOps{
 		Runner: func(string, string) (string, error) { return output, nil },
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			l.add("claim:" + beadID)
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee}, true, nil
-		},
+		}),
 		Release: func(_ context.Context, _ string, _ []string, beadID, _ string) (bool, error) {
 			l.add("release:" + beadID)
 			l.releases = append(l.releases, beadID)
@@ -960,14 +960,14 @@ func TestStartedGateBlockedClaimSurvivesTheNudge(t *testing.T) {
 	// The hand-over: a real claim of the bead, recorded on the row.
 	l := &startedLog{}
 	ops := l.ops(`[{"id":"`+claim.ID+`","status":"open","metadata":{"gc.routed_to":"worker"}}]`, row, nil)
-	ops.Claim = func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+	ops.Claim = hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 		status := "in_progress"
 		if err := work.Update(beadID, beads.UpdateOpts{Status: &status, Assignee: &assignee}); err != nil {
 			return beads.Bead{}, false, err
 		}
 		b, err := work.Get(beadID)
 		return b, true, err
-	}
+	})
 	ops.ReadWorkMeta = readClaim
 	stdout := &orderedWriter{l: l}
 	var stderr bytes.Buffer
