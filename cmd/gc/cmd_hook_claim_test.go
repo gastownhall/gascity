@@ -964,3 +964,82 @@ func TestHookClaimFreshTierRefusesAssigneeTakenAfterRead(t *testing.T) {
 		t.Fatalf("claim rejections = %+v, want %+v", f.rejected, want)
 	}
 }
+
+// assignToSession assigns b to this session, still open, with meta merged in,
+// the way a pre-assigned step reaches the ready-assignment tier.
+func (f *fencedHookClaim) assignToSession(t *testing.T, b beads.Bead, meta map[string]string) beads.Bead {
+	t.Helper()
+	actor := fencedClaimActor
+	if err := f.store.Update(b.ID, beads.UpdateOpts{Assignee: &actor, Metadata: meta}); err != nil {
+		t.Fatalf("assigning %s to this session: %v", b.ID, err)
+	}
+	return f.mustGet(t, b.ID)
+}
+
+// TestHookClaimReadyTierFencedAndWritesGeneration pins AC-5: promoting an open
+// bead already assigned to this session is one fenced write that records the
+// next claim generation with the session identity, and a step moved after the
+// read leaves the bead unwritten.
+func TestHookClaimReadyTierFencedAndWritesGeneration(t *testing.T) {
+	t.Run("promotes with the next generation", func(t *testing.T) {
+		f := newFencedHookClaim(beads.NewMemStore(), nil)
+		work := f.assignToSession(t, f.seed(t, "build"), map[string]string{beadmeta.ClaimGenerationMetadataKey: "3"})
+
+		result, stderr := f.run(t, work)
+		if result.Action != "work" || result.BeadID != work.ID {
+			t.Fatalf("result = %+v, want work on %s; stderr=%s", result, work.ID, stderr)
+		}
+		if got, want := f.writesTo(work.ID), []string{beadstest.OpUpdateIfMatch}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("writes to %s = %q, want exactly %q", work.ID, got, want)
+		}
+		claimed := f.mustGet(t, work.ID)
+		if claimed.Status != "in_progress" || claimed.Assignee != fencedClaimActor {
+			t.Fatalf("promoted bead status=%q assignee=%q, want in_progress/%s", claimed.Status, claimed.Assignee, fencedClaimActor)
+		}
+		if got := claimed.Metadata[beadmeta.ClaimGenerationMetadataKey]; got != "4" {
+			t.Errorf("%s = %q, want 4", beadmeta.ClaimGenerationMetadataKey, got)
+		}
+		if got := claimed.Metadata[beadmeta.SessionIDMetadataKey]; got != "mc-sess1" {
+			t.Errorf("%s = %q, want mc-sess1", beadmeta.SessionIDMetadataKey, got)
+		}
+	})
+	t.Run("moved step is left unwritten", func(t *testing.T) {
+		f := newFencedHookClaim(beads.NewMemStore(), nil)
+		work := f.assignToSession(t, f.seed(t, "build"), nil)
+		f.moveStep(t, work.ID, "test")
+
+		result, stderr := f.run(t, work)
+		if result.Action == "work" {
+			t.Fatalf("result = %+v, want no work from a moved step; stderr=%s", result, stderr)
+		}
+		if writes := f.writesTo(work.ID); len(writes) != 0 {
+			t.Fatalf("moved step was written: %q", writes)
+		}
+		if got := f.mustGet(t, work.ID); got.Status != "open" || got.Metadata[beadmeta.ClaimGenerationMetadataKey] != "" {
+			t.Fatalf("moved step status=%q generation=%q, want open and no generation", got.Status, got.Metadata[beadmeta.ClaimGenerationMetadataKey])
+		}
+	})
+	t.Run("generation advanced after the read is a stale refusal", func(t *testing.T) {
+		f := newFencedHookClaim(beads.NewMemStore(), nil)
+		work := f.assignToSession(t, f.seed(t, "build"), map[string]string{beadmeta.ClaimGenerationMetadataKey: "3"})
+		// Another claim cycle advanced the generation after the read and
+		// released the bead back to open under this session.
+		if err := f.store.SetMetadata(work.ID, beadmeta.ClaimGenerationMetadataKey, "4"); err != nil {
+			t.Fatalf("advancing the claim generation of %s: %v", work.ID, err)
+		}
+
+		result, stderr := f.run(t, work)
+		if result.Action == "work" {
+			t.Fatalf("result = %+v, want no work from a stale generation; stderr=%s", result, stderr)
+		}
+		if writes := f.writesTo(work.ID); len(writes) != 0 {
+			t.Fatalf("stale observation was written: %q", writes)
+		}
+		if got := f.mustGet(t, work.ID); got.Status != "open" || got.Metadata[beadmeta.ClaimGenerationMetadataKey] != "4" {
+			t.Fatalf("stale bead status=%q generation=%q, want open and the advanced 4 untouched", got.Status, got.Metadata[beadmeta.ClaimGenerationMetadataKey])
+		}
+		if err, ok := f.failed[work.ID]; ok {
+			t.Fatalf("claim_failed recorded for %s (%v): a stale generation is a refusal, not a failed write", work.ID, err)
+		}
+	})
+}
