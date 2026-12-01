@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -200,4 +201,68 @@ func TestDoMailSendRecipientWarningNotifyOutcomes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMailSendJSONReportsRecipient(t *testing.T) {
+	type recipientSession struct {
+		SessionID   string `json:"session_id"`
+		SessionName string `json:"session_name"`
+		Address     string `json:"address"`
+		State       string `json:"state"`
+	}
+	type recipientReport struct {
+		SessionID    string             `json:"session_id"`
+		State        string             `json:"state"`
+		Live         bool               `json:"live"`
+		LiveSiblings []recipientSession `json:"live_siblings"`
+	}
+	send := func(t *testing.T) (recipientReport, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := cmdMailSendJSON([]string{"loial", "body"}, false, false, "human", "", "", "", "", true, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("cmdMailSendJSON() = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+		}
+		contentOpValidate(t, "schemas/mail/send/result.schema.json", stdout.String())
+		var result struct {
+			Recipient *recipientReport `json:"recipient"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+			t.Fatalf("decoding %q: %v", stdout.String(), err)
+		}
+		if result.Recipient == nil {
+			t.Fatalf("stdout = %q, want a recipient object", stdout.String())
+		}
+		return *result.Recipient, stdout.String()
+	}
+
+	t.Run("asleep holder lists its live sibling", func(t *testing.T) {
+		city := newMailRecipientCity(t, string(session.StateAsleep))
+		got, raw := send(t)
+		want := recipientReport{
+			SessionID: city.holder.ID,
+			State:     string(session.StateAsleep),
+			Live:      false,
+			LiveSiblings: []recipientSession{{
+				SessionID:   city.active.ID,
+				SessionName: "loial-w2",
+				Address:     city.active.ID,
+				State:       string(session.StateActive),
+			}},
+		}
+		if len(got.LiveSiblings) != 1 || got.SessionID != want.SessionID || got.State != want.State || got.Live || got.LiveSiblings[0] != want.LiveSiblings[0] {
+			t.Fatalf("recipient = %+v, want %+v; stdout=%s", got, want, raw)
+		}
+	})
+
+	t.Run("active holder has an empty sibling list", func(t *testing.T) {
+		city := newMailRecipientCity(t, string(session.StateActive))
+		got, raw := send(t)
+		if got.SessionID != city.holder.ID || got.State != string(session.StateActive) || !got.Live || got.LiveSiblings == nil || len(got.LiveSiblings) != 0 {
+			t.Fatalf("recipient = %+v, want live holder %s with live_siblings []; stdout=%s", got, city.holder.ID, raw)
+		}
+		if !strings.Contains(raw, `"live_siblings":[]`) {
+			t.Fatalf("stdout = %s, want live_siblings encoded as an empty array", raw)
+		}
+	})
 }

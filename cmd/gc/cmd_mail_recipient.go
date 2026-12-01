@@ -32,15 +32,55 @@ const (
 	mailNotifyFailed
 )
 
+// mailRecipientReport is the --json form of the session that owns a sent
+// message's address. SessionID and State are empty when no open session owns
+// it.
+type mailRecipientReport struct {
+	SessionID    string                 `json:"session_id"`
+	State        string                 `json:"state"`
+	Live         bool                   `json:"live"`
+	LiveSiblings []mailRecipientSession `json:"live_siblings"`
+}
+
+// mailRecipientSession is one same-template session whose persisted state
+// claims a live runtime, in a mailRecipientReport.
+type mailRecipientSession struct {
+	SessionID   string `json:"session_id"`
+	SessionName string `json:"session_name"`
+	Address     string `json:"address"`
+	State       string `json:"state"`
+}
+
 // reportMailRecipient looks up the session that owns the address a message was
-// just sent to and warns on stderr when its persisted state does not claim a
-// live runtime. It never changes the send's outcome.
-func reportMailRecipient(describe mailRecipientDescriber, to string, notify mailNotifyOutcome, stderr io.Writer) {
+// just sent to, warns on stderr when its persisted state does not claim a
+// live runtime, and returns the report for --json output. It never changes
+// the send's outcome.
+func reportMailRecipient(describe mailRecipientDescriber, to string, notify mailNotifyOutcome, stderr io.Writer) *mailRecipientReport {
 	recipient, err := describe(to)
 	if err != nil {
-		return
+		return nil
 	}
 	warnMailRecipient(stderr, to, recipient, notify)
+	return newMailRecipientReport(recipient)
+}
+
+// newMailRecipientReport projects a described recipient to its --json form.
+func newMailRecipientReport(recipient session.MailboxRecipient) *mailRecipientReport {
+	report := &mailRecipientReport{
+		SessionID:    recipient.Session.ID,
+		State:        string(recipient.Session.State),
+		Live:         recipient.Live,
+		LiveSiblings: make([]mailRecipientSession, 0, len(recipient.LiveSiblings)),
+	}
+	for _, sibling := range recipient.LiveSiblings {
+		report.LiveSiblings = append(report.LiveSiblings, mailRecipientSession{
+			SessionID:   sibling.ID,
+			SessionName: sibling.SessionName,
+			Address:     session.MailboxAddressFromInfo(sibling),
+			State:       string(sibling.State),
+		})
+	}
+	return report
 }
 
 // warnMailRecipient writes the recipient warning lines: nothing when the

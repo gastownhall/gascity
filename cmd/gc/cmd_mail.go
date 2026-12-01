@@ -86,6 +86,9 @@ type mailActionResult struct {
 	// was recorded (DES-O0API §8.4).
 	NotifyOpIDs []string `json:"notify_op_ids,omitempty"`
 	DryRun      bool     `json:"dry_run,omitempty"`
+	// Recipient reports the state of the session owning a single-recipient
+	// send's address; it is absent when the lookup was not made or failed.
+	Recipient *mailRecipientReport `json:"recipient,omitempty"`
 }
 
 type mailMessageSummary struct {
@@ -2403,12 +2406,13 @@ func doMailSendJSONWithRecipient(mp mail.Provider, rec events.Recorder, validRec
 			notifyOutcome = mailNotifyRecorded
 		}
 	}
+	var recipient *mailRecipientReport
 	if describe != nil && to != "human" {
-		reportMailRecipient(describe, to, notifyOutcome, stderr)
+		recipient = reportMailRecipient(describe, to, notifyOutcome, stderr)
 	}
 	if jsonOut {
 		summary := summarizeMailMessage(m)
-		return writeCLIJSONLineOrExit(stdout, stderr, "gc mail send", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.send", Action: "send", ID: m.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1), Notified: notified, NotifyOpIDs: notifyOps})
+		return writeCLIJSONLineOrExit(stdout, stderr, "gc mail send", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.send", Action: "send", ID: m.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1), Notified: notified, NotifyOpIDs: notifyOps, Recipient: recipient})
 	}
 	return 0
 }
