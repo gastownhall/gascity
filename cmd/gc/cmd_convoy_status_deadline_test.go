@@ -374,3 +374,56 @@ func TestConvoyStatusJSONTimeoutWritesOnlyTheFailureDocument(t *testing.T) {
 		t.Fatalf("failure document = %+v, want ok=false, code command_failed, exit_code %d", doc, got.code)
 	}
 }
+
+// TestConvoyStatusDeadlineLeavesHealthyOutputUnchanged pins that bounding the
+// local leg changes nothing on a healthy store: routed through the deadline,
+// gc convoy status writes, byte for byte, what the direct read of the same
+// store writes, in JSON and in text.
+func TestConvoyStatusDeadlineLeavesHealthyOutputUnchanged(t *testing.T) {
+	cityPath := writeConvoyTestCity(t)
+	t.Setenv("GC_DEBUG", "")
+	store, err := openCityStoreAt(cityPath)
+	if err != nil {
+		t.Fatalf("openCityStoreAt: %v", err)
+	}
+	convoy, err := store.Create(beads.Bead{Title: "release train", Type: "convoy"})
+	if err != nil {
+		t.Fatalf("seed convoy: %v", err)
+	}
+	if _, err := store.Create(beads.Bead{Title: "ship docs", ParentID: convoy.ID}); err != nil {
+		t.Fatalf("seed open member: %v", err)
+	}
+	done, err := store.Create(beads.Bead{Title: "cut tag", ParentID: convoy.ID})
+	if err != nil {
+		t.Fatalf("seed member: %v", err)
+	}
+	if err := store.Close(done.ID); err != nil {
+		t.Fatalf("close member: %v", err)
+	}
+
+	for _, jsonOut := range []bool{true, false} {
+		var routedOut, routedErr bytes.Buffer
+		if code := routeConvoyStatus(cityPath, convoy.ID, nil, "controller-down", jsonOut, &routedOut, &routedErr); code != 0 {
+			t.Fatalf("json=%t: routeConvoyStatus = %d; stderr=%s", jsonOut, code, routedErr.String())
+		}
+
+		var directOut, directErr bytes.Buffer
+		direct, code := openConvoyStoreByIDAt(context.Background(), nil, convoy.ID, cityPath, &directErr, "gc convoy status")
+		if code != 0 {
+			t.Fatalf("json=%t: openConvoyStoreByIDAt = %d; stderr=%s", jsonOut, code, directErr.String())
+		}
+		if code := doConvoyStatusWithJSON(direct, []string{convoy.ID}, jsonOut, &directOut, &directErr); code != 0 {
+			t.Fatalf("json=%t: doConvoyStatusWithJSON = %d; stderr=%s", jsonOut, code, directErr.String())
+		}
+
+		if routedOut.String() != directOut.String() {
+			t.Errorf("json=%t: stdout differs\nrouted:\n%s\ndirect:\n%s", jsonOut, routedOut.String(), directOut.String())
+		}
+		if routedErr.String() != directErr.String() {
+			t.Errorf("json=%t: stderr differs\nrouted: %q\ndirect: %q", jsonOut, routedErr.String(), directErr.String())
+		}
+		if !strings.Contains(routedOut.String(), "ship docs") {
+			t.Errorf("json=%t: stdout does not list the convoy's members:\n%s", jsonOut, routedOut.String())
+		}
+	}
+}
