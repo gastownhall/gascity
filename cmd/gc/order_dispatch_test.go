@@ -4513,7 +4513,7 @@ func TestOrderTrackingRetentionBatchKeepsRunWithOpenStep(t *testing.T) {
 			var deleted int
 			var err error
 			if bounded {
-				deleted, err = sweepClosedOrderTrackingRetentionBounded(store, now, policy, nil, 2)
+				deleted, err = sweepClosedOrderTrackingRetentionBounded(context.Background(), store, now, policy, nil, 2)
 			} else {
 				deleted, err = sweepClosedOrderTrackingRetention(store, now, policy, nil)
 			}
@@ -4539,7 +4539,7 @@ func TestOrderTrackingRetentionBoundedBatchHonorsLimit(t *testing.T) {
 	store := &orderTrackingRetentionBatchStore{
 		orderTrackingRetentionDeleteStore: newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+4, ""),
 	}
-	deleted, err := sweepClosedOrderTrackingRetentionBounded(store, now, orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour}, nil, 2)
+	deleted, err := sweepClosedOrderTrackingRetentionBounded(context.Background(), store, now, orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour}, nil, 2)
 	if err != nil || deleted != 2 {
 		t.Fatalf("sweep = (%d, %v), want (2, nil)", deleted, err)
 	}
@@ -4589,7 +4589,7 @@ func TestOrderTrackingRetentionBatchFailureCountsNothingDeleted(t *testing.T) {
 			var deleted int
 			var err error
 			if bounded {
-				deleted, err = sweepClosedOrderTrackingRetentionBounded(store, now, policy, nil, 3)
+				deleted, err = sweepClosedOrderTrackingRetentionBounded(context.Background(), store, now, policy, nil, 3)
 			} else {
 				deleted, err = sweepClosedOrderTrackingRetention(store, now, policy, nil)
 			}
@@ -4614,7 +4614,7 @@ func TestOrderTrackingRetentionFallbackStopsAtFirstDeleteFailure(t *testing.T) {
 			var deleted int
 			var err error
 			if bounded {
-				deleted, err = sweepClosedOrderTrackingRetentionBounded(store, now, policy, nil, 3)
+				deleted, err = sweepClosedOrderTrackingRetentionBounded(context.Background(), store, now, policy, nil, 3)
 			} else {
 				deleted, err = sweepClosedOrderTrackingRetention(store, now, policy, nil)
 			}
@@ -4668,7 +4668,7 @@ func TestOrderTrackingRetentionBatchRechecksStrandsBeforeDelete(t *testing.T) {
 			var deleted int
 			var err error
 			if bounded {
-				deleted, err = sweepClosedOrderTrackingRetentionBounded(store, now, policy, nil, 3)
+				deleted, err = sweepClosedOrderTrackingRetentionBounded(context.Background(), store, now, policy, nil, 3)
 			} else {
 				deleted, err = sweepClosedOrderTrackingRetention(store, now, policy, nil)
 			}
@@ -4703,7 +4703,7 @@ func TestOrderTrackingRetentionFallsBackWithoutBatchDeleter(t *testing.T) {
 			var deleted int
 			var err error
 			if bounded {
-				deleted, err = sweepClosedOrderTrackingRetentionBounded(store, now, policy, nil, 2)
+				deleted, err = sweepClosedOrderTrackingRetentionBounded(context.Background(), store, now, policy, nil, 2)
 			} else {
 				deleted, err = sweepClosedOrderTrackingRetention(store, now, policy, nil)
 			}
@@ -4926,7 +4926,7 @@ func TestSweepClosedOrderTrackingRetentionBoundedRetainsRootsThatStillOwnOpenSte
 	})
 	store := beads.NewMemStoreFrom(100, seed, nil)
 
-	deleted, err := sweepClosedOrderTrackingRetentionBounded(store, now, orderTrackingRetentionPolicy{
+	deleted, err := sweepClosedOrderTrackingRetentionBounded(context.Background(), store, now, orderTrackingRetentionPolicy{
 		deleteAfterClose: 24 * time.Hour,
 		retainLast:       minClosedOrderTrackingRetained,
 	}, nil, 10)
@@ -11027,7 +11027,7 @@ func TestSweepClosedOrderTrackingRetentionAcrossStoresBounded_HonorsBudgetAcross
 
 	// limit=4: budget spans both stores (3 eligible each = 6 total), stops at 4.
 	deleted, err := sweepClosedOrderTrackingRetentionAcrossStoresBounded(
-		[]beads.Store{storeA, storeB}, now, policy, nil, 4)
+		context.Background(), []beads.Store{storeA, storeB}, now, policy, nil, 4)
 	if err != nil {
 		t.Fatalf("sweepClosedOrderTrackingRetentionAcrossStoresBounded: %v", err)
 	}
@@ -11058,7 +11058,7 @@ func TestSweepClosedOrderTrackingRetentionAcrossStoresBounded_ReturnsPartialCoun
 
 	// limit=2, 5 eligible: returns 2 with nil error.
 	deleted, err := sweepClosedOrderTrackingRetentionAcrossStoresBounded(
-		[]beads.Store{store}, now, policy, nil, 2)
+		context.Background(), []beads.Store{store}, now, policy, nil, 2)
 	if err != nil {
 		t.Fatalf("sweepClosedOrderTrackingRetentionAcrossStoresBounded: %v", err)
 	}
@@ -11089,7 +11089,7 @@ func TestSweepClosedOrderTrackingRetentionAcrossStoresBounded_DoesNotBypassRetai
 	store := beads.NewMemStoreFrom(100, seed, nil)
 
 	deleted, err := sweepClosedOrderTrackingRetentionAcrossStoresBounded(
-		[]beads.Store{store}, now, policy, nil, 100)
+		context.Background(), []beads.Store{store}, now, policy, nil, 100)
 	if err != nil {
 		t.Fatalf("sweepClosedOrderTrackingRetentionAcrossStoresBounded: %v", err)
 	}
@@ -11119,7 +11119,7 @@ func TestSweepClosedOrderTrackingRetentionAcrossStoresBounded_ZeroLimitDeletesNo
 	store := beads.NewMemStoreFrom(100, seed, nil)
 
 	deleted, err := sweepClosedOrderTrackingRetentionAcrossStoresBounded(
-		[]beads.Store{store}, now, policy, nil, 0)
+		context.Background(), []beads.Store{store}, now, policy, nil, 0)
 	if err != nil {
 		t.Fatalf("sweepClosedOrderTrackingRetentionAcrossStoresBounded: %v", err)
 	}
