@@ -528,6 +528,62 @@ func TestStopOutstandingAlertOnlyOwnRowsOutsideTheQuietHold(t *testing.T) {
 	}
 }
 
+// Kills: a v2 pass that refuses a template's session transport or launch
+// with no operator signal (gastownhall/gascity#6073: a codex pool on the
+// subprocess runtime got no session and no error); an alert every pass; an
+// alert whose subject is not the template; a refusal that ended and came
+// back without alerting again.
+func TestV2PassAlertsTransportRefusedTemplate(t *testing.T) {
+	t.Setenv("GC_SESSION", "")
+	f := newObserveFixture(t, routedDemandBead("gc-r1"))
+	setCity := func(gen uint64, sessionRuntime string) {
+		cfg := codexSubprocessCity()
+		cfg.Workspace.Name = "test-city"
+		cfg.Session.Provider = sessionRuntime
+		f.cur.Store(&reconcileEnv{Gen: gen, Cfg: cfg, SP: f.sp})
+	}
+	creates := func() bool {
+		return slices.ContainsFunc(intentKeys(f.p.out.record.Load().Admitted), func(k string) bool { return strings.HasPrefix(k, "create:") })
+	}
+
+	setCity(1, "subprocess")
+	for range 3 {
+		f.runPass(time.Second)
+	}
+	if creates() {
+		t.Fatalf("admitted = %v, want no create for a refused template", intentKeys(f.p.out.record.Load().Admitted))
+	}
+	if got := f.alerts(t); !slices.Equal(got, []string{alertTransportRefused}) {
+		t.Fatalf("reconciler.alert kinds = %v, want one %s over three passes", got, alertTransportRefused)
+	}
+	for _, e := range f.ev.Events {
+		if e.Type == events.ReconcilerAlert && e.Subject != "worker" {
+			t.Errorf("alert subject = %q, want the template worker", e.Subject)
+		}
+	}
+	if out := f.stderr.String(); !strings.Contains(out, "alert transport-refused: template \"worker\" gets no session") ||
+		!strings.Contains(out, `provider "codex" launches an interactive terminal UI`) {
+		t.Errorf("stderr = %q, want a line naming worker and the terminal refusal", out)
+	}
+	if len(f.records) == 0 {
+		t.Fatal("no pass record emitted")
+	}
+	if got := f.records[len(f.records)-1]["alerts"].(map[string]uint64); got[alertTransportRefused] != 1 {
+		t.Errorf("pass record alerts = %v, want %s:1", got, alertTransportRefused)
+	}
+
+	setCity(2, "")
+	f.runPass(time.Second)
+	if !creates() {
+		t.Fatalf("admitted = %v, want the worker's create once the runtime has terminals", intentKeys(f.p.out.record.Load().Admitted))
+	}
+	setCity(3, "subprocess")
+	f.runPass(time.Second)
+	if got := f.alerts(t); !slices.Equal(got, []string{alertTransportRefused, alertTransportRefused}) {
+		t.Fatalf("reconciler.alert kinds = %v, want a second %s for the relapse", got, alertTransportRefused)
+	}
+}
+
 // TestV2PassAlertsUnusableWorktreeEvidence pins the alert for a ready routed
 // work item whose worktree evidence the pass finds unusable (here: gc.work_dir
 // with an incomplete gc.worktree_* set). The pool never plans a session for

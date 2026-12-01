@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -10,10 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionauto "github.com/gastownhall/gascity/internal/runtime/auto"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // codexTerminalBuildParams is a city whose [session] provider is
@@ -43,10 +46,26 @@ func codexTerminalAgent(provider string) *config.Agent {
 	}
 }
 
-// assertTerminalRefusal checks err is the launch-needs-terminal refusal for
-// agent "worker" on provider "codex" and runtime "subprocess", carrying the
-// tmux and ACP remedies.
+// The launch-needs-terminal refusal's way off the subprocess runtime, by the
+// setting that selected it.
+const (
+	configRuntimeRemedy = `for the default tmux runtime, remove [session] provider = "subprocess"`
+	envRuntimeRemedy    = `GC_SESSION="subprocess" selects it over [session] provider: unset GC_SESSION, or set GC_SESSION=tmux`
+)
+
+// assertTerminalRefusal checks err is agent "worker"'s launch-needs-terminal
+// refusal for provider "codex" on runtime "subprocess", selected by
+// [session] provider.
 func assertTerminalRefusal(t *testing.T, err error) {
+	t.Helper()
+	assertLaunchNeedsTerminal(t, err, configRuntimeRemedy, `agent "worker"`)
+}
+
+// assertLaunchNeedsTerminal checks err is the launch-needs-terminal refusal
+// for provider "codex" on runtime "subprocess" containing each of wants. It
+// carries runtimeRemedy, the remedy of the setting that selected the
+// runtime, and not the other setting's, plus the ACP and headless remedies.
+func assertLaunchNeedsTerminal(t *testing.T, err error, runtimeRemedy string, wants ...string) {
 	t.Helper()
 	if err == nil {
 		t.Fatal("err = nil, want the launch-needs-terminal refusal")
@@ -54,16 +73,28 @@ func assertTerminalRefusal(t *testing.T, err error) {
 	if !errors.Is(err, config.ErrLaunchNeedsTerminal) {
 		t.Fatalf("err = %v, want errors.Is(err, config.ErrLaunchNeedsTerminal)", err)
 	}
-	msg := err.Error()
-	for _, want := range []string{
-		`agent "worker"`,
-		`provider "codex"`,
-		`session runtime "subprocess"`,
-		`[session] provider = "subprocess"`,
-		`session = "acp"`,
-	} {
+	assertLaunchNeedsTerminalText(t, err.Error(), runtimeRemedy, wants...)
+}
+
+// assertLaunchNeedsTerminalText is assertLaunchNeedsTerminal for a refusal
+// that reaches its reader as text: the gather memo's, or gc session new's
+// stderr.
+func assertLaunchNeedsTerminalText(t *testing.T, msg, runtimeRemedy string, wants ...string) {
+	t.Helper()
+	for _, want := range append([]string{
+		`provider "codex" launches an interactive terminal UI`,
+		`session runtime "subprocess" starts sessions with no terminal`,
+		runtimeRemedy,
+		`use a provider that supports ACP with session = "acp"`,
+		`if this provider's command is headless, set requires_terminal = false on it`,
+	}, wants...) {
 		if !strings.Contains(msg, want) {
 			t.Errorf("err = %q, want it to contain %q", msg, want)
+		}
+	}
+	for _, other := range []string{configRuntimeRemedy, envRuntimeRemedy} {
+		if other != runtimeRemedy && strings.Contains(msg, other) {
+			t.Errorf("err = %q, want no %q: that setting did not select the runtime", msg, other)
 		}
 	}
 }
@@ -118,18 +149,106 @@ func TestValidateAgentSessionTransport_CodexOnSubprocessRefusedAndPlannerGatesIt
 		t.Fatalf("gather transport refusal = %q, want the launch-needs-terminal refusal", why)
 	}
 
-	// v2 planner: the refused template plans no create.
+	// v2 planner: the refused template plans no create, and its trace
+	// record carries the refusal.
 	f := newAllocFixture(t, cfg).demand("worker", "w-1")
 	f.in.TransportRefused = m.transport
 	d := f.decide()
-	if got := planSlots(d, "worker"); len(got) != 0 || !traceHas(d, gateTransport) {
-		t.Fatalf("plans %v trace %v, want no create refused at %s", got, d.Trace, gateTransport)
+	if got := planSlots(d, "worker"); len(got) != 0 || transportRefusalDetail(d, "worker") != why {
+		t.Fatalf("plans %v trace %v, want no create refused at %s with detail %q", got, d.Trace, gateTransport, why)
 	}
 }
 
-func TestCmdSessionNew_CodexOnSubprocessRefusedBeforeBead(t *testing.T) {
+// transportRefusalDetail is the detail of d's transport refusal of
+// template, or "" when d records none.
+func transportRefusalDetail(d allocDecision, template string) string {
+	for _, r := range d.Trace {
+		if r.Template == template && r.Reason == "ineligible:"+gateTransport {
+			return r.Detail
+		}
+	}
+	return ""
+}
+
+// The named planner gate refuses an always-named session whose transport or
+// launch the gather memo refused, and traces the refusal as the pool gate
+// does.
+func TestAllocator_NamedTransportRefusalTracesTheRefusal(t *testing.T) {
+	if d := newAllocFixture(t, chatCity("always")).decide(); !hasNamedPlan(d) {
+		t.Fatalf("control: plans %+v trace %v, want the always-named session's create", d.Plans, d.Trace)
+	}
+	const why = `agent "chat": refused`
+	f := newAllocFixture(t, chatCity("always"))
+	f.in.TransportRefused = map[string]string{"chat": why}
+	d := f.decide()
+	if hasNamedPlan(d) || transportRefusalDetail(d, "chat") != why {
+		t.Fatalf("plans %+v trace %v, want no named create refused at %s with detail %q", d.Plans, d.Trace, gateTransport, why)
+	}
+}
+
+// The gate judges the runtime the session provider is built from:
+// GC_SESSION over [session] provider, untrimmed as the runtime registry
+// resolves it, on the build path, in the v2 gather memo and so at the
+// planner.
+func TestLaunchTerminalGate_FollowsTheRuntimeTheProviderIsBuiltOn(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		configured    string
+		env           string
+		runtimeRemedy string // "": not refused
+	}{
+		{name: "GC_SESSION selects subprocess", env: "subprocess", runtimeRemedy: envRuntimeRemedy},
+		{name: "GC_SESSION overrides a tmux config", configured: "tmux", env: "subprocess", runtimeRemedy: envRuntimeRemedy},
+		{name: "config selects subprocess", configured: "subprocess", runtimeRemedy: configRuntimeRemedy},
+		{name: "GC_SESSION tmux overrides a subprocess config", configured: "subprocess", env: "tmux"},
+		{name: "padded config builds the tmux fallback", configured: " subprocess "},
+		{name: "padded GC_SESSION builds the tmux fallback", configured: "subprocess", env: " subprocess "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_SESSION", tc.env)
+			cfg := codexSubprocessCity()
+			cfg.Session.Provider = tc.configured
+			agent := &cfg.Agents[0]
+
+			bp := codexTerminalBuildParams(t, tc.configured, cfg.Providers)
+			_, resolveErr := resolveTemplate(bp, agent, agent.QualifiedName(), nil)
+			bp.sp = runtime.NewFake()
+			buildErr := validateAgentSessionTransportForBuild(bp, agent, agent.QualifiedName())
+
+			m := &gatherMemo{}
+			env := &reconcileEnv{Gen: 1, Cfg: cfg, SP: runtime.NewFake()}
+			m.refresh(gatherEnv{CityPath: t.TempDir(), CityName: "codex-city", LookPath: usrBinLookPath}, env, time.Unix(0, 0), nil, nil)
+			why := m.transport[agent.QualifiedName()]
+			f := newAllocFixture(t, cfg).demand("worker", "w-1")
+			f.in.Endpoints = map[endpointKey]endpointView{"provider:codex": {Gate: gateClosed}}
+			f.in.TransportRefused = m.transport
+			d := f.decide()
+
+			if tc.runtimeRemedy == "" {
+				if resolveErr != nil || buildErr != nil || why != "" {
+					t.Fatalf("resolve %v, build %v, gather %q: want no refusal on the runtime the provider is built on", resolveErr, buildErr, why)
+				}
+				if got := planSlots(d, "worker"); len(got) != 1 {
+					t.Fatalf("plans %v trace %v, want the worker's create", got, d.Trace)
+				}
+				return
+			}
+			assertLaunchNeedsTerminal(t, resolveErr, tc.runtimeRemedy, `agent "worker"`)
+			assertLaunchNeedsTerminal(t, buildErr, tc.runtimeRemedy, `agent "worker"`)
+			assertLaunchNeedsTerminalText(t, why, tc.runtimeRemedy, `agent "worker"`)
+			if got := planSlots(d, "worker"); len(got) != 0 || transportRefusalDetail(d, "worker") != why {
+				t.Fatalf("plans %v trace %v, want no create refused at %s with detail %q", got, d.Trace, gateTransport, why)
+			}
+		})
+	}
+}
+
+// codexSessionCity writes a file-store city whose agent "worker" runs builtin
+// codex, with [session] provider = sessionRuntime when it is set, and points
+// GC_CITY at it with a fake codex binary first on PATH.
+func codexSessionCity(t *testing.T, sessionRuntime string) string {
+	t.Helper()
 	t.Setenv("GC_BEADS", "file")
-	t.Setenv("GC_SESSION", "")
 	binDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatalf("writing fake codex: %v", err)
@@ -141,16 +260,17 @@ func TestCmdSessionNew_CodexOnSubprocessRefusedBeforeBead(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
 		t.Fatalf("MkdirAll(.gc): %v", err)
 	}
+	sessionSection := ""
+	if sessionRuntime != "" {
+		sessionSection = fmt.Sprintf("[session]\nprovider = %q\n\n", sessionRuntime)
+	}
 	cityTOML := `[workspace]
 name = "codex-city"
 
 [beads]
 provider = "file"
 
-[session]
-provider = "subprocess"
-
-[providers.codex]
+` + sessionSection + `[providers.codex]
 base = "builtin:codex"
 
 [[agent]]
@@ -160,18 +280,133 @@ provider = "codex"
 	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(cityTOML), 0o644); err != nil {
 		t.Fatalf("writing city.toml: %v", err)
 	}
+	return cityDir
+}
 
+// assertSessionNewRefused runs gc session new worker in cityDir and checks
+// it refuses the launch with runtimeRemedy before writing a session bead.
+func assertSessionNewRefused(t *testing.T, cityDir, runtimeRemedy string) {
+	t.Helper()
 	var stdout, stderr bytes.Buffer
 	if code := cmdSessionNew([]string{"worker"}, "", "", "", true, false, 0, &stdout, &stderr); code == 0 {
 		t.Fatalf("cmdSessionNew = 0, want the terminal refusal; stdout=%s", stdout.String())
 	}
-	for _, want := range []string{`provider "codex" launches an interactive terminal UI`, `session runtime "subprocess"`} {
-		if !strings.Contains(stderr.String(), want) {
-			t.Fatalf("stderr = %q, want it to contain %q", stderr.String(), want)
-		}
-	}
+	assertLaunchNeedsTerminalText(t, stderr.String(), runtimeRemedy)
 	if all := sessionBeads(t, cityDir); len(all) != 0 {
 		t.Fatalf("session beads = %d, want none after the refusal", len(all))
+	}
+}
+
+func TestCmdSessionNew_CodexOnSubprocessRefusedBeforeBead(t *testing.T) {
+	t.Setenv("GC_SESSION", "")
+	assertSessionNewRefused(t, codexSessionCity(t, "subprocess"), configRuntimeRemedy)
+}
+
+// GC_SESSION, not [session] provider, selects the runtime gc session new
+// builds its provider on, so it decides the refusal in both directions.
+func TestCmdSessionNew_GCSessionSelectsTheLaunchRuntime(t *testing.T) {
+	t.Run("GC_SESSION subprocess is refused", func(t *testing.T) {
+		t.Setenv("GC_SESSION", "subprocess")
+		assertSessionNewRefused(t, codexSessionCity(t, ""), envRuntimeRemedy)
+	})
+	t.Run("GC_SESSION over a subprocess config is not refused", func(t *testing.T) {
+		t.Setenv("GC_SESSION", "fake")
+		cityDir := codexSessionCity(t, "subprocess")
+		var stdout, stderr bytes.Buffer
+		if code := cmdSessionNew([]string{"worker"}, "", "", "", true, false, 0, &stdout, &stderr); code != 0 {
+			t.Fatalf("cmdSessionNew = %d, want 0 on the GC_SESSION runtime; stderr=%s", code, stderr.String())
+		}
+		if all := sessionBeads(t, cityDir); len(all) != 1 {
+			t.Fatalf("session beads = %d, want 1", len(all))
+		}
+	})
+}
+
+// The named and agent-config materializers (gc sling to a named session,
+// gc session wake, attach and pin, gc nudge) refuse a terminal launch on the
+// runtime their provider is built on before they write a session bead.
+func TestMaterializeSession_TerminalLaunchOnSubprocessRefusedBeforeBead(t *testing.T) {
+	t.Setenv("GC_SESSION", "subprocess")
+	cityDir := codexSessionCity(t, "")
+	cfg := &config.City{
+		Workspace:     config.Workspace{Name: "codex-city"},
+		Providers:     builtinProviderAliasesForTest("codex"),
+		Agents:        []config.Agent{{Name: "worker", Provider: "codex"}},
+		NamedSessions: []config.NamedSession{{Template: "worker"}},
+	}
+	for _, tc := range []struct {
+		name        string
+		materialize func(beads.Store) error
+	}{
+		{name: "named session", materialize: func(store beads.Store) error {
+			_, err := materializeSessionForTemplateWithOptions(cityDir, cfg, store, "worker", io.Discard, ensureSessionForTemplateOptions{})
+			return err
+		}},
+		{name: "agent config", materialize: func(store beads.Store) error {
+			_, err := materializeSessionForAgentConfig(cityDir, cfg, store, &cfg.Agents[0], io.Discard)
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			assertLaunchNeedsTerminal(t, tc.materialize(store), envRuntimeRemedy)
+			rows, err := store.ListByLabel(session.LabelSession, 0)
+			if err != nil {
+				t.Fatalf("ListByLabel(session): %v", err)
+			}
+			if len(rows) != 0 {
+				t.Fatalf("session beads = %d, want none after the refusal", len(rows))
+			}
+		})
+	}
+}
+
+// Kills: a pool or named create effect that skips the launch-terminal gate,
+// minting a row whose terminal launch the city's runtime can never run. The
+// refusal comes before any write.
+func TestCreateEffect_TerminalLaunchOnSubprocessRefusedBeforeWrite(t *testing.T) {
+	t.Setenv("GC_SESSION", "")
+	lookPath := func(host *createEffectHost) { host.lookPath = usrBinLookPath }
+	for _, tc := range []struct {
+		name    string
+		harness func(*testing.T) *createHarness
+		plan    func(*testing.T, *config.City) createPlan
+		named   bool
+		agent   string // the refusal's agent: the pool instance, or the named identity
+	}{
+		{
+			name:    "pool",
+			harness: func(t *testing.T) *createHarness { return newCreateHarness(t, lookPath) },
+			plan:    func(_ *testing.T, cfg *config.City) createPlan { return workerPlan(cfg, "c1", 1) },
+			agent:   `agent "worker-1"`,
+		},
+		{
+			name:    "named",
+			harness: func(t *testing.T) *createHarness { return newNamedHarness(t, t.TempDir(), lookPath) },
+			plan:    func(t *testing.T, cfg *config.City) createPlan { return namedPlan(t, cfg, "c1", "worker") },
+			named:   true,
+			agent:   `agent "worker"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := codexSubprocessCity()
+			cfg.Workspace.Name = "test-city"
+			if tc.named {
+				cfg.Agents[0].MaxActiveSessions = nil
+				cfg.NamedSessions = []config.NamedSession{{Template: "worker", Mode: "always"}}
+			}
+			store := beads.NewMemStore()
+			h := tc.harness(t)
+			h.reserve(t, "c1")
+			plan := tc.plan(t, cfg)
+			h.runAll(t, &createPass{cfg: cfg, sp: runtime.NewFake(), store: store}, plan)
+			assertFailedNoWrite(t, h)
+			h.assertRefused(t, plan, createStagePrepare)
+			assertLaunchNeedsTerminal(t, h.entry(t).Err, configRuntimeRemedy, tc.agent)
+			if rows := sessionRows(t, store); len(rows) != 0 {
+				t.Fatalf("rows = %+v, want none for a refused terminal launch", rows)
+			}
+		})
 	}
 }
 
