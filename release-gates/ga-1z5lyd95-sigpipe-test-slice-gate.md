@@ -120,5 +120,3 @@ Full evidence retained: /var/tmp/gc-heavy-gate/runs/ga-1z5lyd95.ci-required/wind
 Full evidence retained: /var/tmp/gc-heavy-gate/runs/ga-1z5lyd95.ci-required/windows-native-reach.sh; 15 lines; SHA256 3e21f9dd74ac1a552f63bd0c384cff19eb0342af23a5b02dca847daf5e9dabff.
 Full evidence retained: /var/tmp/gc-heavy-gate/runs/ga-1z5lyd95.ci-required/accounting.json; 40 lines; SHA256 d22b1d7bd01f836e5f73147812dd691048b4abf7d87c3db3bcdf395a388423f5.
 
-prepush_suite: skipped
-prepush_suite_c3_evidence: /var/tmp/gc-heavy-gate/runs/ga-1z5lyd95.c3/evidence
