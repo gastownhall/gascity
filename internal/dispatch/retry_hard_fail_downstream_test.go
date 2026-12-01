@@ -454,3 +454,28 @@ func TestRetrySoftFailLeavesDownstreamRunning(t *testing.T) {
 	requireClosedPass(t, store, rootID, "publish")
 	requireRootOutcome(t, store, rootID, beadmeta.OutcomePass)
 }
+
+// TestRetrySupersededAttemptDoesNotFailWorkflow: a failed attempt superseded by
+// a passing later attempt neither skips the downstream nor fails the workflow.
+func TestRetrySupersededAttemptDoesNotFailWorkflow(t *testing.T) {
+	store := beads.NewMemStore()
+	rootID := cookRetryDownstream(t, store, retryDownstreamShape{maxAttempts: 2, onExhausted: beadmeta.DispositionHardFail})
+	firstFails := draftAttemptFails(beadmeta.FailureClassTransient)
+
+	driveRetryDownstream(t, store, rootID, func(bead beads.Bead) map[string]string {
+		if isDraftAttempt(bead) && beadmeta.RetryAttemptNumber(bead.Metadata) == 1 {
+			return firstFails(bead)
+		}
+		return map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass}
+	})
+
+	first := mustGetBead(t, store, retryDownstreamStep(t, store, rootID, "draft.attempt.1").ID)
+	if first.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
+		t.Fatalf("draft attempt 1 outcome = %q, want fail:\n%s", first.Metadata[beadmeta.OutcomeMetadataKey], memberReport(t, store, rootID))
+	}
+	requireClosedPass(t, store, rootID, "draft")
+	requireNoRetryHardFailSkips(t, store, rootID)
+	requireClosedPass(t, store, rootID, "review")
+	requireClosedPass(t, store, rootID, "publish")
+	requireRootOutcome(t, store, rootID, beadmeta.OutcomePass)
+}
