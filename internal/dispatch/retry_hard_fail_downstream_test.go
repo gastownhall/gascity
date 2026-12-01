@@ -442,3 +442,70 @@ func TestScopedRetryHardFailKeepsAbortScope(t *testing.T) {
 		t.Fatalf("root = status %q outcome %q, want closed/fail:\n%s", root.Status, root.Metadata[beadmeta.OutcomeMetadataKey], memberReport(t, store, rootID))
 	}
 }
+
+// storeWriteOps returns the recorded ops that wrote to the store.
+func storeWriteOps(ops []beadstest.RecordedOp) []beadstest.RecordedOp {
+	var writes []beadstest.RecordedOp
+	for _, op := range ops {
+		switch op.Kind {
+		case beadstest.OpGet, beadstest.OpList, beadstest.OpReady, beadstest.OpDepList,
+			beadstest.OpDepListBatch, beadstest.OpDepMetadata, beadstest.OpGetLocalString, beadstest.OpPing:
+			continue
+		}
+		writes = append(writes, op)
+	}
+	return writes
+}
+
+// TestWorkflowFinalizePendingWhileRetryHardFailUnclosed covers the window
+// between the hard-fail downstream skip and the control's own close: the
+// control is still open but already carries fail/hard_fail and every finalizer
+// blocker is closed. The finalize must wait without writing rather than
+// close the root pass and sweep the open control skipped, and it fails the
+// root once the control closes.
+func TestWorkflowFinalizePendingWhileRetryHardFailUnclosed(t *testing.T) {
+	store := beads.NewMemStore()
+	rootID := cookRetryDownstream(t, store, retryDownstreamShape{maxAttempts: 1, onExhausted: beadmeta.DispositionHardFail})
+	control := retryDownstreamStep(t, store, rootID, "draft")
+	attempt := retryDownstreamStep(t, store, rootID, "draft.attempt.1")
+	if err := updateMetadataAndClose(beadstest.Graph(store), attempt.ID, draftAttemptFails(beadmeta.FailureClassTransient)(attempt)); err != nil {
+		t.Fatalf("closing attempt: %v", err)
+	}
+	decided := map[string]string{
+		beadmeta.OutcomeMetadataKey:          beadmeta.OutcomeFail,
+		beadmeta.FailedAttemptMetadataKey:    "1",
+		beadmeta.FailureClassMetadataKey:     beadmeta.FailureClassTransient,
+		beadmeta.FailureReasonMetadataKey:    "draft_transient",
+		beadmeta.FinalDispositionMetadataKey: beadmeta.DispositionHardFail,
+	}
+	if _, err := skipRetryHardFailDownstream(beadstest.Graph(store), mustGetBead(t, store, control.ID), decided, ProcessOptions{}); err != nil {
+		t.Fatalf("skipRetryHardFailDownstream: %v", err)
+	}
+	if got := mustGetBead(t, store, control.ID); got.Status == "closed" || !logicalRetryHardFail(got) {
+		t.Fatalf("control = status %q metadata %v, want open and decided hard_fail", got.Status, got.Metadata)
+	}
+	finalizer := retryDownstreamStep(t, store, rootID, "workflow-finalize")
+	if !allBlockersClosed(t, store, finalizer.ID) {
+		t.Fatalf("finalizer blockers still open:\n%s", memberReport(t, store, rootID))
+	}
+
+	rec := beadstest.NewOpRecordingStore(store)
+	_, err := ProcessControl(beadstest.Graph(rec), mustGetBead(t, store, finalizer.ID), ProcessOptions{})
+	if !errors.Is(err, ErrControlPending) {
+		t.Fatalf("ProcessControl(workflow-finalize) with the hard-failed control open = %v, want ErrControlPending", err)
+	}
+	if writes := storeWriteOps(rec.Ops()); len(writes) != 0 {
+		t.Fatalf("pending finalize wrote %d ops, want none: %+v", len(writes), writes)
+	}
+
+	if _, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, control.ID), ProcessOptions{}); err != nil {
+		t.Fatalf("ProcessControl(draft): %v", err)
+	}
+	if _, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, finalizer.ID), ProcessOptions{}); err != nil {
+		t.Fatalf("ProcessControl(workflow-finalize) after the control closed: %v", err)
+	}
+	requireRootOutcome(t, store, rootID, beadmeta.OutcomeFail)
+	if got := mustGetBead(t, store, control.ID); got.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
+		t.Fatalf("control outcome = %q, want fail", got.Metadata[beadmeta.OutcomeMetadataKey])
+	}
+}
