@@ -15,6 +15,7 @@ import (
 // batch file through cmd.exe, which reads the command line again after Go has
 // quoted it, so an & in an argument runs a command and a %NAME% expands.
 func TestCheckBatchFileArgsRefusesWhatCmdExeWouldRead(t *testing.T) {
+	t.Fatal("scratch: forced native failure")
 	dir := t.TempDir()
 	shim := filepath.Join(dir, "tool.cmd")
 	if err := os.WriteFile(shim, []byte("@echo off\r\n"), 0o600); err != nil {
