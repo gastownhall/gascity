@@ -2439,7 +2439,7 @@ tagged = true
 [[count]]
 path = "internal/pid1/pid1_linux_test.go"
 resource = "subprocess"
-calls = 2
+calls = 3
 tagged = true
 
 [[count]]
