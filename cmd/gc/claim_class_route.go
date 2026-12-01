@@ -140,11 +140,13 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
+	"github.com/gastownhall/gascity/internal/readywork"
 	"github.com/gastownhall/gascity/internal/storebinding"
 	"github.com/gastownhall/gascity/internal/storeref"
 )
@@ -830,6 +832,22 @@ func classRoutedHookClaimOps(ops hookClaimOps, route *hookClaimClassRoute) hookC
 		}
 		work := base.WorkflowStore(ctx, dir, env, rootID, "")
 		return workflowInputDoneAcross(ctx, route.class, beads.WorkStore{Store: work}, candidate, identityCandidates, prove)
+	}
+
+	// The claim-time input gate reads a graph.v2 step's root from the binding
+	// and the input convoy and its members from the work store, as the
+	// retirement check above reads across the two. The binding leg carries
+	// the namespaces it reserves, so a migration relic held by both legs
+	// resolves to the binding rather than reading as ambiguous.
+	ops.InputAdmission = func(ctx context.Context, dir string, env []string) *readywork.InputAdmission {
+		var reserved []string
+		for _, binding := range route.topology.Bindings {
+			reserved = append(reserved, binding.Prefixes...)
+		}
+		return readywork.NewInputAdmission([]readywork.Leg{
+			{Label: "work", Store: base.WorkflowStore(ctx, dir, env, "", "")},
+			{Label: "graph", Store: route.class, ClassBinding: true, ReservedPrefixes: reserved},
+		}, time.Now)
 	}
 
 	ops.RetireWorkflow = func(ctx context.Context, dir string, env []string, verdict workflowInputVerdict) error {
