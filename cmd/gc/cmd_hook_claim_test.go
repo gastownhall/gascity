@@ -951,3 +951,97 @@ func TestHookClaimFreshTierRefusesMovedStep(t *testing.T) {
 		t.Fatalf("next candidate = status %q assignee %q, want in_progress/worker-1", final.Status, final.Assignee)
 	}
 }
+
+// TestHookClaimFreshTierRefusesAssigneeTakenAfterRead pins #8960's race
+// window: the work query observed the candidate open and unassigned, and
+// another session claimed it before this session's write reached the store.
+// The claim must write nothing and the rejection must name the OTHER session
+// as the current assignee — the winner is knowable here, and the event log
+// should say who beat us, not just that we lost.
+func TestHookClaimFreshTierRefusesAssigneeTakenAfterRead(t *testing.T) {
+	mem := beads.NewMemStore()
+	created, err := mem.Create(beads.Bead{
+		Title:  "raced candidate",
+		Type:   "task",
+		Status: "open",
+		Metadata: map[string]string{
+			beadmeta.RoutedToMetadataKey: "worker",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create candidate: %v", err)
+	}
+	// The observation the work query served: open and unassigned.
+	observed, err := mem.Get(created.ID)
+	if err != nil {
+		t.Fatalf("observe candidate: %v", err)
+	}
+	if observed.Assignee != "" || observed.Status != "open" {
+		t.Fatalf("candidate = %q/%q before the race, want open and unassigned", observed.Status, observed.Assignee)
+	}
+	// The rival claim lands after the read and before this session's write.
+	inProgress, rival := "in_progress", "deputy-7"
+	if err := mem.Update(created.ID, beads.UpdateOpts{Status: &inProgress, Assignee: &rival}); err != nil {
+		t.Fatalf("rival claims the candidate: %v", err)
+	}
+	// The recording store wraps AFTER setup, so every op it records belongs
+	// to the claim path under test.
+	recording := beadstest.NewOpRecordingStore(mem)
+
+	var rejected, claimFailed []string
+	ops := hookFanoutBaseOps(func(_ context.Context, _ string, _ []string, req hookClaimRequest) (beads.Bead, bool, error) {
+		graph, err := storebinding.NewBeadsGraphStore(recording)
+		if err != nil {
+			t.Fatalf("opening the work-store claim door: %v", err)
+		}
+		return hookClaimExactOnStore(graph, req)
+	})
+	ops.StoreRef = func(string) string { return "/rig" }
+	ops.EmitWorkStartedUnrecorded = func(string, string, string, error) {}
+	ops.StampSessionClaim = func(string, string) error { return nil }
+	ops.EmitClaimRejected = func(beadID, currentAssignee, _ string) {
+		rejected = append(rejected, beadID+"="+currentAssignee)
+	}
+	ops.EmitClaimFailed = func(beadID string, _ hookClaimOptions, _ error) {
+		claimFailed = append(claimFailed, beadID)
+	}
+	opts := hookClaimOptions{
+		Assignee:           "worker-1",
+		IdentityCandidates: []string{"worker-1"},
+		RouteTargets:       []string{"worker"},
+		Env:                []string{"GC_SESSION_ID=sess-42", "GC_SESSION_NAME=gc__worker-1"},
+		JSON:               true,
+	}
+
+	var stdout, stderr bytes.Buffer
+	result := claimFirstEligibleHookCandidate([]beads.Bead{observed}, opts, ops, "/rig", &stdout, &stderr)
+	// A lost claim is not an error drain: the hook finishes without work.
+	if result.terminal || result.claimsErrored {
+		t.Fatalf("claim result = %+v, want a non-terminal drain with claims_errored unset; stdout=%q stderr=%q", result, stdout.String(), stderr.String())
+	}
+	// Nothing was written — not a fenced attempt, not an unconditional one.
+	for _, op := range recording.Ops() {
+		if op.ID != created.ID {
+			continue
+		}
+		switch op.Kind {
+		case beadstest.OpUpdateIfMatch, beadstest.OpUpdate:
+			t.Fatalf("the raced bead was written (%s) after another session claimed it", op.Kind)
+		}
+	}
+	// The rejection names the rival as the current holder.
+	if want := []string{created.ID + "=deputy-7"}; !reflect.DeepEqual(rejected, want) {
+		t.Fatalf("claim rejections = %q, want one naming %s held by deputy-7", rejected, created.ID)
+	}
+	if len(claimFailed) != 0 {
+		t.Fatalf("claim_failed recorded for %q: a lost race is a rejection, not a failed write", claimFailed)
+	}
+	// The rival's claim stands untouched.
+	final, err := mem.Get(created.ID)
+	if err != nil {
+		t.Fatalf("re-read raced bead: %v", err)
+	}
+	if final.Status != "in_progress" || final.Assignee != "deputy-7" {
+		t.Fatalf("raced bead = %q/%q, want the rival's in_progress/deputy-7 untouched", final.Status, final.Assignee)
+	}
+}
