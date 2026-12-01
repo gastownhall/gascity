@@ -4,7 +4,9 @@ import (
 	"encoding/base64"
 	"fmt"
 	"maps"
+	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -13,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/gastownhall/gascity/internal/citylayout"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/shellquote"
@@ -27,6 +30,16 @@ const (
 	// "ws" EmptyDir mount point for staged pods and the image WORKDIR for
 	// prebaked ones — so it is what the pod spec's WorkingDir may safely name.
 	podWorkspaceRoot = "/workspace"
+
+	// Linux limits the size of one execve argument to 128 KiB. Keep encoded
+	// command chunks well below that limit while allowing the full prompt payload
+	// to retain the existing shared prompt-resolution threshold.
+	agentCommandChunkSize = 32 * 1024
+	agentCommandArg0      = "gc-agent-command"
+
+	// agentLaunchFileWrite writes the decoded $CMD to a launcher script in the
+	// launching user's home directory and leaves its path in $f.
+	agentLaunchFileWrite = `f="${HOME:-/tmp}/.gc-agent-launch.sh" && printf 'exec %s\n' "$CMD" > "$f" && chmod 0700 "$f"`
 )
 
 func controllerCityPath(cfgEnv map[string]string) string {
@@ -58,58 +71,131 @@ func remapControllerPathToPod(val, ctrlCity string) string {
 func projectedPodWorkDir(cfg runtime.Config) string {
 	podWorkDir := podWorkspaceRoot
 	ctrlCity := controllerCityPath(cfg.Env)
-	if ctrlCity != "" && cfg.WorkDir != "" && cfg.WorkDir != ctrlCity {
-		if rel, ok := strings.CutPrefix(cfg.WorkDir, ctrlCity+"/"); ok {
-			podWorkDir = podWorkspaceRoot + "/" + rel
-		}
+	if rel, ok := relativeCityWorkDir(ctrlCity, cfg.WorkDir); ok {
+		podWorkDir = path.Join(podWorkspaceRoot, filepath.ToSlash(rel))
 	}
 	return podWorkDir
 }
 
-// agentCommandB64 resolves the agent command, remaps controller-side city path
-// references to the pod-side /workspace, and returns its base64 form. Shared by
-// buildPod (the pod entrypoint) and Relaunch (respawn over execInPod) so the
-// entrypoint launch and a relaunch produce a byte-identical command.
+// agentCommandB64 resolves the agent command and its configured startup prompt,
+// remaps controller-side city path references to the pod-side /workspace, and
+// returns its base64 form. PromptSuffix is already shell-quoted by the shared
+// prompt-delivery resolver; it is empty for nudge-mode and oversized fallback.
+// Shared by buildPod (the pod entrypoint) and Relaunch (respawn over execInPod)
+// so the entrypoint launch and a relaunch produce a byte-identical command.
 func agentCommandB64(cfg runtime.Config) string {
 	cmd := cfg.Command
 	if cmd == "" {
 		cmd = "/bin/bash"
 	}
+	if cfg.PromptSuffix != "" {
+		if cfg.PromptFlag != "" {
+			cmd += " " + cfg.PromptFlag + " " + cfg.PromptSuffix
+		} else {
+			cmd += " " + cfg.PromptSuffix
+		}
+	}
 	// The controller expands {{.ConfigDir}} templates using its own city path
-	// (e.g. /city/packs/...) but pods have files at /workspace/....
+	// (e.g. /city/packs/...) but pods have files at /workspace/.... Apply this
+	// after adding the prompt so path references in either part are remapped.
 	if ctrlCity := controllerCityPath(cfg.Env); ctrlCity != "" {
 		cmd = strings.ReplaceAll(cmd, ctrlCity, "/workspace")
 	}
 	return base64.StdEncoding.EncodeToString([]byte(cmd))
 }
 
-// buildRespawnCommand builds the in-pod shell command that respawns the agent in
-// the existing tmux "main" session (respawn-pane -k), reusing the warm pod. When
-// LINUX_USERNAME is set the entrypoint runs tmux under `su - <user>`, so the
-// respawn is wrapped in the same su to reach that user's tmux socket.
-func buildRespawnCommand(cfg runtime.Config) string {
-	cmdB64 := agentCommandB64(cfg)
+func agentCommandChunks(cfg runtime.Config) []string {
+	encoded := agentCommandB64(cfg)
+	chunks := make([]string, 0, (len(encoded)+agentCommandChunkSize-1)/agentCommandChunkSize)
+	for len(encoded) > 0 {
+		chunkLen := agentCommandChunkSize
+		if len(encoded) < chunkLen {
+			chunkLen = len(encoded)
+		}
+		chunks = append(chunks, encoded[:chunkLen])
+		encoded = encoded[chunkLen:]
+	}
+	return chunks
+}
+
+// agentCommandShellArgs puts the command chunks after the shell's $0 argument.
+// The static script can therefore reconstruct the payload from "$@" without
+// embedding a long encoded string or the decoded command in shell source.
+func agentCommandShellArgs(script string, cfg runtime.Config) []string {
+	args := []string{script, agentCommandArg0}
+	return append(args, agentCommandChunks(cfg)...)
+}
+
+// buildAgentLaunchCommand builds the static shell transport shared by Start and
+// Relaunch. Dynamic-user launches stream the encoded command through stdin to a
+// static su -c script. After decoding, the command is written to a launcher
+// script in $HOME and tmux receives only the short fixed "sh <file>" command:
+// tmux caps a client-to-server message at about 16 KiB, so a startup prompt on
+// the agent argv cannot travel as a tmux argument. The launcher execs the
+// command so the pane process is the agent. suExports carries the main-container's
+// remote-stage identity through a login shell; Relaunch relies on the durable
+// record it writes before respawn. tmuxCommand is a fixed command selected by
+// the caller.
+func buildAgentLaunchCommand(cfg runtime.Config, tmuxCommand string, keepAlive bool, suExports string) string {
+	keepAliveSuffix := ""
+	if keepAlive {
+		keepAliveSuffix = " && sleep infinity"
+	}
+
 	if user := cfg.Env["LINUX_USERNAME"]; user != "" {
+		userScript := fmt.Sprintf(
+			`%sCMD=$(base64 -d) && %s && cd %s && %s "sh $f"%s`,
+			suExports, agentLaunchFileWrite, shellquote.Quote(projectedPodWorkDir(cfg)), tmuxCommand, keepAliveSuffix,
+		)
 		return fmt.Sprintf(
-			`CMD=$(echo '%s' | base64 -d) && su - %s -c "cd %s && tmux respawn-pane -k -t %s \"$CMD\""`,
-			cmdB64, user, projectedPodWorkDir(cfg), tmuxSession,
+			`printf '%%s' "$@" | su - %s -c %s`,
+			shellquote.Quote(user), shellquote.Quote(userScript),
 		)
 	}
+
 	return fmt.Sprintf(
-		`CMD=$(echo '%s' | base64 -d) && tmux respawn-pane -k -t %s "$CMD"`,
-		cmdB64, tmuxSession,
+		`CMD=$(printf '%%s' "$@" | base64 -d) && %s && %s "sh $f"%s`,
+		agentLaunchFileWrite, tmuxCommand, keepAliveSuffix,
 	)
 }
 
-func projectedPodStoreRoot(cfg runtime.Config, podWorkDir string) string {
+// buildRespawnCommand builds the in-pod shell argv that respawns the agent in
+// the existing tmux "main" session (respawn-pane -k), reusing the warm pod. When
+// LINUX_USERNAME is set the entrypoint runs tmux under `su - <user>`, so the
+// respawn is wrapped in the same su to reach that user's tmux socket.
+//
+// The respawned agent's environment is the tmux server's, not this command's:
+// respawn-pane starts the pane from the server's global and session
+// environment. The server got the remote-stage variables when the entrypoint
+// started it (suRemoteStageExports for LINUX_USERNAME), and Relaunch writes the
+// on-disk record before respawning, which covers a pod created without them.
+func buildRespawnCommand(cfg runtime.Config) []string {
+	script := buildAgentLaunchCommand(cfg, fmt.Sprintf("tmux respawn-pane -k -t %s", tmuxSession), false, "")
+	args := []string{"sh", "-c"}
+	return append(args, agentCommandShellArgs(script, cfg)...)
+}
+
+// controllerStoreRoot is the controller-side directory holding the session's
+// .beads store: an explicit GC_STORE_ROOT, else the beads scope cmd/gc put the
+// session in (GC_BEADS_SCOPE_ROOT: the city, or the rig root for a rig agent),
+// else the work dir. The work dir comes last because a worker whose work_dir
+// sits below its scope has no .beads of its own; its store is the scope's.
+func controllerStoreRoot(cfg runtime.Config) string {
 	storeRoot := strings.TrimSpace(cfg.Env["GC_STORE_ROOT"])
+	if storeRoot == "" {
+		storeRoot = strings.TrimSpace(cfg.Env["GC_BEADS_SCOPE_ROOT"])
+	}
 	if storeRoot == "" {
 		storeRoot = strings.TrimSpace(cfg.WorkDir)
 	}
 	if storeRoot == "" {
 		storeRoot = controllerCityPath(cfg.Env)
 	}
-	storeRoot = remapControllerPathToPod(storeRoot, controllerCityPath(cfg.Env))
+	return storeRoot
+}
+
+func projectedPodStoreRoot(cfg runtime.Config, podWorkDir string) string {
+	storeRoot := remapControllerPathToPod(controllerStoreRoot(cfg), controllerCityPath(cfg.Env))
 	if storeRoot == "" {
 		return podWorkDir
 	}
@@ -155,8 +241,13 @@ func projectControllerRuntimePathToPod(path, ctrlCity, ctrlRuntimeDir, podRuntim
 // target. Managed-local controller projections intentionally omit GC_DOLT_HOST
 // and use a host-local runtime port; pods translate that blank-host managed
 // shape to the provider-configured in-cluster alias at this adapter edge so
-// agents still consume one GC_DOLT_* connection contract. Explicit
-// GC_DOLT_HOST values are preserved as written.
+// agents still consume one GC_DOLT_* connection contract. A managed-local
+// projection whose port the controller withheld, so host-local bd follows the
+// scope's .beads/dolt-server.port mirror (gastownhall/gascity#1656), carries
+// no port either and says so with GC_DOLT_MANAGED_LOCAL=1; a pod cannot read
+// that mirror, so it gets the same alias. Without the marker, an empty host
+// and port means no Dolt target. Explicit GC_DOLT_HOST values are preserved
+// as written.
 // BEADS_DOLT_SERVER_HOST/PORT are compatibility mirrors derived from the GC
 // projection, not independent input authorities.
 func controllerLocalDoltHost(host string) bool {
@@ -182,7 +273,7 @@ func projectedPodDoltEnv(cfgEnv map[string]string, managedHost, managedPort stri
 	}
 
 	switch {
-	case host == "" && port == "":
+	case host == "" && port == "" && strings.TrimSpace(cfgEnv["GC_DOLT_MANAGED_LOCAL"]) != "1":
 		return map[string]string{}, nil
 	case host != "" && port == "":
 		return nil, fmt.Errorf("requires both GC_DOLT_HOST and GC_DOLT_PORT when GC_DOLT_HOST is set")
@@ -204,6 +295,9 @@ func projectedPodDoltEnv(cfgEnv map[string]string, managedHost, managedPort stri
 // Same labels, annotations, container names, volumes, and tmux-inside-pod
 // pattern so mixed-mode migration works.
 func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error) {
+	if err := validateSecretProjection(p.secretEnv, p.secretMounts); err != nil {
+		return nil, err
+	}
 	podName := SanitizeName(name)
 	label := SanitizeLabel(name)
 	agentName := cfg.Env["GC_ALIAS"]
@@ -219,10 +313,6 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	// Controller resolves dirs relative to its city path; pods use /workspace.
 	podWorkDir := projectedPodWorkDir(cfg)
 	ctrlCity := controllerCityPath(cfg.Env)
-
-	// Build the agent command (base64-encoded to avoid quoting issues) — shared
-	// with the relaunch path so the entrypoint and a respawn launch identically.
-	cmdB64 := agentCommandB64(cfg)
 
 	// Pod entrypoint: wait for workspace ready → pre_start → tmux → keepalive.
 	// Each pre_start command is base64-encoded and decoded at runtime to prevent
@@ -254,7 +344,10 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 			linuxUsername,
 		)
 	}
-	credCopy := `mkdir -p $HOME/.claude && cp -rL /tmp/claude-secret/. $HOME/.claude/ 2>/dev/null; git config --global --add safe.directory '*' 2>/dev/null; `
+	// Copy credentials into the pinned CLAUDE_CONFIG_DIR itself, not $HOME/.claude,
+	// so the copy and the pin agree for any HOME.
+	claudeDir := shellquote.Quote(claudeConfigDir(linuxUsername))
+	credCopy := fmt.Sprintf(`mkdir -p %s && cp -rL /tmp/claude-secret/. %s/ 2>/dev/null; git config --global --add safe.directory '*' 2>/dev/null; `, claudeDir, claudeDir)
 	wsWait := ""
 	if !p.prebaked {
 		wsWait = `while [ ! -f /workspace/.gc-workspace-ready ]; do sleep 0.5; done; `
@@ -272,29 +365,36 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	enterWorkDir := fmt.Sprintf("mkdir -p %s && cd %s && ",
 		shellquote.Quote(podWorkDir), shellquote.Quote(podWorkDir))
 
-	var tmuxCmd string
+	// The launch script stays static; the command arrives in bounded positional
+	// chunks after its $0 argument and is reconstructed at runtime.
+	entrypointPrefix := credCopy + wsWait + enterWorkDir + preStartCmds
 	if linuxUsername != "" {
-		// Run tmux session as the dynamic user via su. userSetup already created
-		// and chowned podWorkDir as root; enterWorkDir is idempotent and is what
-		// puts pre_start in the right directory.
-		tmuxCmd = fmt.Sprintf(
-			"%s%s%s%s%sCMD=$(echo '%s' | base64 -d) && "+
-				`su - %s -c "cd %s && tmux new-session -d -s %s \"$CMD\" && sleep infinity"`,
-			userSetup, credCopy, wsWait, enterWorkDir, preStartCmds, cmdB64,
-			linuxUsername, podWorkDir, tmuxSession,
-		)
-	} else {
-		tmuxCmd = fmt.Sprintf(
-			"%s%s%s%sCMD=$(echo '%s' | base64 -d) && tmux new-session -d -s %s \"$CMD\" && sleep infinity",
-			credCopy, wsWait, enterWorkDir, preStartCmds, cmdB64, tmuxSession,
-		)
+		// Run tmux as the dynamic user via su. userSetup already created and
+		// chowned podWorkDir as root; enterWorkDir is idempotent and keeps
+		// pre_start in the same directory as the historical path. su - clears
+		// the pod environment, so re-export the remote-stage identity inside
+		// the login-shell command before starting tmux.
+		entrypointPrefix = userSetup + entrypointPrefix
 	}
+	tmuxCmd := entrypointPrefix + buildAgentLaunchCommand(
+		cfg,
+		fmt.Sprintf("tmux new-session -d -s %s", tmuxSession),
+		true,
+		suRemoteStageExports(p.cityName, ctrlCity),
+	)
 
 	// Build environment, remapping K8s-specific vars.
-	env, err := buildPodEnv(cfg.Env, podWorkDir, p.managedServiceHost, p.managedServicePort)
+	env, err := buildPodEnvWithSecretEnv(forwardedEnv(cfg.Env, cfg.OperatorEnv), podWorkDir, p.managedServiceHost, p.managedServicePort, p.secretEnv)
 	if err != nil {
 		return nil, err
 	}
+	// The pod's processes are a remote stage of the controller's city from
+	// the container's first instruction (S5-A): gc honors these from process
+	// start, so no gc command started from the pod's environment, the agent's
+	// first one included (also under LINUX_USERNAME, where su - clears the
+	// environment and the launch re-exports them), can run storage genesis
+	// before the on-disk record exists.
+	env = append(env, remoteStageEnv(p.cityName, controllerCityPath(cfg.Env))...)
 
 	// Build volume mounts for the main container.
 	// When prebaked, skip the ws EmptyDir — it would shadow baked image content.
@@ -310,17 +410,28 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 		})
 	}
 
-	mainVolMounts = append(mainVolMounts, corev1.VolumeMount{
-		Name: "claude-config", MountPath: "/tmp/claude-secret", ReadOnly: true,
-	})
-	volumes = append(volumes, corev1.Volume{
-		Name: "claude-config", VolumeSource: corev1.VolumeSource{
-			Secret: &corev1.SecretVolumeSource{
-				SecretName: "claude-credentials",
-				Optional:   boolPtr(true),
+	secretMounts := p.secretMounts
+	defaultSecretMounts := len(secretMounts) == 0
+	if len(secretMounts) == 0 {
+		secretMounts = []runtime.K8sSecretMount{{Secret: "claude-credentials", MountPath: "/tmp/claude-secret"}}
+	}
+	for i, projection := range secretMounts {
+		volumeName := fmt.Sprintf("gc-secret-%d", i)
+		if defaultSecretMounts {
+			volumeName = "claude-config"
+		}
+		mainVolMounts = append(mainVolMounts, corev1.VolumeMount{
+			Name: volumeName, MountPath: projection.MountPath, ReadOnly: true,
+		})
+		volumes = append(volumes, corev1.Volume{
+			Name: volumeName, VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: projection.Secret,
+					Optional:   boolPtr(true),
+				},
 			},
-		},
-	})
+		})
+	}
 
 	// If GC_CITY differs from work_dir, add a city volume (not needed when prebaked).
 	if !p.prebaked && ctrlCity != "" && ctrlCity != cfg.WorkDir {
@@ -368,7 +479,7 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 				// itself, as the agent user, so it comes out owned correctly.
 				WorkingDir:      podWorkspaceRoot,
 				Command:         []string{"/bin/sh", "-c"},
-				Args:            []string{tmuxCmd},
+				Args:            agentCommandShellArgs(tmuxCmd, cfg),
 				Env:             env,
 				Stdin:           true,
 				TTY:             true,
@@ -442,8 +553,14 @@ func agentSecurityContext(linuxUsername string) *corev1.SecurityContext {
 // Removes controller-only vars, strips deprecated K8s compatibility inputs,
 // and remaps pod-visible ones.
 func buildPodEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, managedServicePort string) ([]corev1.EnvVar, error) {
+	return buildPodEnvWithSecretEnv(cfgEnv, podWorkDir, managedServiceHost, managedServicePort, nil)
+}
+
+func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, managedServicePort string, secretEnv []runtime.K8sSecretEnv) ([]corev1.EnvVar, error) {
 	// Start with cfg.Env, removing controller-only vars.
 	// Auth creds (GC_DOLT_USER, GC_DOLT_PASSWORD, BEADS_DOLT_*_USER/PASSWORD) intentionally pass through.
+	// GC_DOLT_MANAGED_LOCAL marks a controller-local target, which
+	// projectedPodDoltEnv rewrites to the in-cluster service.
 	skip := map[string]bool{
 		"GC_BEADS":               true,
 		"GC_SESSION":             true,
@@ -452,6 +569,7 @@ func buildPodEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, manag
 		"GC_K8S_DOLT_PORT":       true,
 		"GC_DOLT_HOST":           true,
 		"GC_DOLT_PORT":           true,
+		"GC_DOLT_MANAGED_LOCAL":  true,
 		"BEADS_DOLT_SERVER_HOST": true,
 		"BEADS_DOLT_SERVER_PORT": true,
 	}
@@ -476,7 +594,7 @@ func buildPodEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, manag
 			val = podRuntimeDir
 		case "GC_CONTROL_DISPATCHER_TRACE_DEFAULT", "GC_PACK_STATE_DIR":
 			val = projectControllerRuntimePathToPod(val, ctrlCity, ctrlRuntimeDir, podRuntimeDir)
-		case "GC_STORE_ROOT", "GC_RIG_ROOT", "BEADS_DIR", "GT_ROOT", "GC_PACK_DIR":
+		case "GC_STORE_ROOT", "GC_BEADS_SCOPE_ROOT", "GC_RIG_ROOT", "BEADS_DIR", "GT_ROOT", "GC_PACK_DIR":
 			val = remapControllerPathToPod(val, ctrlCity)
 		}
 		env = append(env, corev1.EnvVar{Name: k, Value: val})
@@ -500,26 +618,60 @@ func buildPodEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, manag
 
 	// CLAUDE_CONFIG_DIR: use dynamic username home if LINUX_USERNAME is set,
 	// otherwise fall back to the baked-in gcagent user.
-	linuxUser := cfgEnv["LINUX_USERNAME"]
-	if linuxUser != "" {
-		env = append(env, corev1.EnvVar{Name: "CLAUDE_CONFIG_DIR", Value: "/home/" + linuxUser + "/.claude"})
-	} else {
-		env = append(env, corev1.EnvVar{Name: "CLAUDE_CONFIG_DIR", Value: "/home/gcagent/.claude"})
+	env = append(env, corev1.EnvVar{Name: "CLAUDE_CONFIG_DIR", Value: claudeConfigDir(cfgEnv["LINUX_USERNAME"])})
+
+	if len(secretEnv) == 0 {
+		secretEnv = []runtime.K8sSecretEnv{{Name: "GITHUB_TOKEN", Secret: "git-credentials", Key: "token"}}
+	}
+	for _, projection := range secretEnv {
+		env = append(env, corev1.EnvVar{
+			Name: projection.Name,
+			ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: projection.Secret},
+					Key:                  projection.Key,
+					Optional:             boolPtr(true),
+				},
+			},
+		})
 	}
 
-	// Inject GITHUB_TOKEN from optional K8s secret for git push in pods.
-	env = append(env, corev1.EnvVar{
-		Name: "GITHUB_TOKEN",
-		ValueFrom: &corev1.EnvVarSource{
-			SecretKeyRef: &corev1.SecretKeySelector{
-				LocalObjectReference: corev1.LocalObjectReference{Name: "git-credentials"},
-				Key:                  "token",
-				Optional:             boolPtr(true),
-			},
-		},
-	})
-
 	return env, nil
+}
+
+var secretProjectionEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func validateSecretProjection(secretEnv []runtime.K8sSecretEnv, secretMounts []runtime.K8sSecretMount) error {
+	seenEnv := make(map[string]struct{}, len(secretEnv))
+	for i, projection := range secretEnv {
+		if strings.TrimSpace(projection.Name) == "" || strings.TrimSpace(projection.Secret) == "" || strings.TrimSpace(projection.Key) == "" {
+			return fmt.Errorf("k8s secret_env[%d] requires non-blank name, secret, and key", i)
+		}
+		if config.K8sSecretEnvNameReserved(projection.Name) {
+			return fmt.Errorf("k8s secret_env[%d].name %q is reserved: GC_ and BEADS_ variables other than Dolt credentials belong to the controller", i, projection.Name)
+		}
+		if !secretProjectionEnvName.MatchString(projection.Name) {
+			return fmt.Errorf("k8s secret_env[%d].name %q is not a valid environment variable name", i, projection.Name)
+		}
+		if _, exists := seenEnv[projection.Name]; exists {
+			return fmt.Errorf("k8s secret_env[%d].name %q is duplicated", i, projection.Name)
+		}
+		seenEnv[projection.Name] = struct{}{}
+	}
+	seenMount := make(map[string]struct{}, len(secretMounts))
+	for i, projection := range secretMounts {
+		if strings.TrimSpace(projection.Secret) == "" || strings.TrimSpace(projection.MountPath) == "" {
+			return fmt.Errorf("k8s secret_mounts[%d] requires non-blank secret and mount_path", i)
+		}
+		if !path.IsAbs(projection.MountPath) {
+			return fmt.Errorf("k8s secret_mounts[%d].mount_path %q must be absolute", i, projection.MountPath)
+		}
+		if _, exists := seenMount[projection.MountPath]; exists {
+			return fmt.Errorf("k8s secret_mounts[%d].mount_path %q is duplicated", i, projection.MountPath)
+		}
+		seenMount[projection.MountPath] = struct{}{}
+	}
+	return nil
 }
 
 // needsStaging returns true if the session config requires file staging
@@ -584,3 +736,14 @@ func buildResources(p *Provider) (corev1.ResourceRequirements, error) {
 }
 
 func boolPtr(b bool) *bool { return &b }
+
+// suRemoteStageExports returns shell statements that restore the remote-stage
+// variables inside the login-shell command passed to `su - <user> -c`. Values
+// are quoted as shell data so spaces and metacharacters remain unchanged.
+func suRemoteStageExports(cityName, ctrlCity string) string {
+	var out strings.Builder
+	for _, e := range remoteStageEnv(cityName, ctrlCity) {
+		fmt.Fprintf(&out, "export %s=%s; ", e.Name, shellquote.Quote(e.Value))
+	}
+	return out.String()
+}

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,12 +11,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"text/template"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/agent"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/telemetry"
 	workdirutil "github.com/gastownhall/gascity/internal/workdir"
@@ -24,6 +27,28 @@ import (
 type poolSessionRef struct {
 	qualifiedInstance string
 	sessionName       string
+}
+
+// limitedBuffer keeps the first limit bytes written to it and accepts the
+// rest without keeping them.
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if room := b.limit - b.buf.Len(); room > 0 {
+		if len(p) > room {
+			b.buf.Write(p[:room])
+		} else {
+			b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	return b.buf.String()
 }
 
 // ScaleCheckRunner runs a scale_check command and returns stdout.
@@ -62,24 +87,93 @@ const bdProbeTimeoutFloor = 5 * time.Second
 // synchronously in the reconciler loop and should not stall a tick.
 const hookTimeout = 30 * time.Second
 
-// shellCommand runs a command via sh -c with the given timeout and
-// returns stdout. dir sets the command's working directory. When env is
-// non-nil, it is merged into the subprocess environment after sanitizing
-// inherited GC_DOLT_* and BEADS_* keys.
+// preparedStderrLimit bounds the standard error runPreparedCommand and the
+// generated-program branch keep for a failed command, as cmd.Output does.
+const preparedStderrLimit = 32 << 10
+
+// shellCommand runs command through the platform's command interpreter with
+// the given timeout and returns stdout. dir sets the command's working
+// directory. When env is non-nil, it is merged into the subprocess environment
+// after sanitizing inherited GC_DOLT_* and BEADS_* keys.
 func shellCommand(command, dir string, timeout time.Duration, env map[string]string) (string, error) {
+	return runShellCommand(command, dir, timeout, env, nil)
+}
+
+// runShellCommand is the shared body. command runs through
+// runtime.ShellCommandContext (`sh -c` on Unix, PowerShell on Windows), and a
+// command the platform refuses (runtime.ShellCommandUnavailable) starts
+// nothing, but on Windows a program this process generated, a read program or
+// a recovery hook, runs in gc's embedded interpreter instead
+// (generatedProgram). prepare, when non-nil, adjusts the command before it
+// starts — it is how a caller opts into a cancellation policy stronger than
+// CommandContext's default. A generated program has no command to adjust:
+// each bd and gc it starts runs in a tree that canceling it terminates.
+func runShellCommand(command, dir string, timeout time.Duration, env map[string]string, prepare func(*exec.Cmd)) (string, error) {
+	if generated := generatedProgram(command); generated != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		stderr := &limitedBuffer{limit: preparedStderrLimit}
+		out, err := generated(ctx, dir, mergeRuntimeEnv(os.Environ(), env), stderr)
+		if err != nil {
+			if msg := strings.TrimSpace(stderr.String()); msg != "" {
+				return "", fmt.Errorf("running command %q: %w: %s", command, err, msg)
+			}
+			return "", fmt.Errorf("running command %q: %w", command, err)
+		}
+		return string(out), nil
+	}
+	if reason := runtime.ShellCommandUnavailable(command); reason != "" {
+		return "", fmt.Errorf("command refused: %s", reason)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd, err := runtime.ShellCommandContext(ctx, command)
+	if err != nil {
+		return "", fmt.Errorf("running command %q: %w", command, err)
+	}
 	cmd.WaitDelay = 2 * time.Second
 	if dir != "" {
 		cmd.Dir = dir
 	}
 	cmd.Env = mergeRuntimeEnv(os.Environ(), env)
-	out, err := cmd.Output()
+	out, err := runPreparedCommand(cmd, prepare)
 	if err != nil {
+		// cmd.Output() leaves the failed command's stderr on the ExitError, but
+		// the error renders only "exit status N". Keep the reason in the text.
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			if stderr := strings.TrimSpace(string(exitErr.Stderr)); stderr != "" {
+				return "", fmt.Errorf("running command %q: %w: %s", command, err, stderr)
+			}
+		}
 		return "", fmt.Errorf("running command %q: %w", command, err)
 	}
 	return string(out), nil
+}
+
+// hookSignalGrace is how long a canceled hook's process group gets to exit on
+// SIGTERM before it is SIGKILLed. Matches the order-exec path's grace.
+const hookSignalGrace = 2 * time.Second
+
+// hookProcessGroupCleanup makes a hook its own process-group leader and
+// terminates that GROUP when the command is canceled.
+//
+// Without it, a timed-out hook leaks its descendants. CommandContext kills the
+// `sh` it started, and WaitDelay then stops waiting on the pipe — but WaitDelay
+// closes I/O, it does not signal a process tree, so the pipeline the hook
+// spawned (bd, and whatever it is piped into) keeps running and keeps holding a
+// store connection. That is worse here than it looks: the hook's semaphore slot
+// is released the moment the shell dies, so the pool admits the next hook while
+// the previous one's bd is still connected, and the bound that exists to stop a
+// boot-time read storm quietly stops bounding anything.
+//
+// On Windows a process group only routes console signals, so the group that
+// terminate reaches is the Job Object runPreparedCommand starts the hook in.
+func hookProcessGroupCleanup(cmd *exec.Cmd) {
+	processgroup.StartCommandInNewGroup(cmd)
+	cmd.Cancel = func() error {
+		return processgroup.TerminateCommand(cmd, 0, hookSignalGrace, processgroup.Options{})
+	}
 }
 
 // parseBDProbeTimeout reads GC_BD_PROBE_TIMEOUT and returns the parsed duration.
@@ -102,19 +196,25 @@ func parseBDProbeTimeout(stderr io.Writer) time.Duration {
 	return d
 }
 
-// shellScaleCheck runs a scale_check command via sh -c and returns stdout.
-// dir sets the command's working directory. Uses bdProbeTimeoutDefault (180s)
-// unless GC_BD_PROBE_TIMEOUT overrides it.
+// shellScaleCheck runs a scale_check command through the platform's command
+// interpreter and returns stdout. dir sets the command's working directory.
+// Uses bdProbeTimeoutDefault (180s) unless GC_BD_PROBE_TIMEOUT overrides it.
 func shellScaleCheck(command, dir string, env map[string]string) (string, error) {
 	return shellCommand(command, dir, parseBDProbeTimeout(os.Stderr), env)
 }
 
-// shellRunHook runs a lifecycle hook command (on_death, on_boot) via
-// sh -c with the shorter hookTimeout (30s). Separated from
-// shellScaleCheck so that hung hooks don't stall the reconciler for
+// shellRunHook runs a lifecycle hook command (on_death, on_boot) through the
+// platform's command interpreter with the shorter hookTimeout (30s). Separated
+// from shellScaleCheck so that hung hooks don't stall the reconciler for
 // the full bd probe timeout.
+//
+// Hooks run in their own process group so a timeout reaps the whole pipeline
+// rather than just the shell; see hookProcessGroupCleanup for why the on_boot
+// bound depends on it. shellScaleCheck deliberately keeps the default
+// cancellation policy: those probes run on the reconciler tick under their own
+// bound and timeout, and their signal semantics are not this path's to change.
 func shellRunHook(command, dir string, env map[string]string) (string, error) {
-	return shellCommand(command, dir, hookTimeout, env)
+	return runShellCommand(command, dir, hookTimeout, env, hookProcessGroupCleanup)
 }
 
 // scaleParams holds the resolved scaling parameters for an agent.
@@ -217,6 +317,13 @@ type SessionSetupContext struct {
 	CityName  string // workspace name
 	WorkDir   string // agent working directory
 	ConfigDir string // source directory where agent config was defined
+	// DefaultBranch mirrors workdir.PathContext.DefaultBranch: the rig's
+	// configured mainline branch, empty for city-scoped agents and for rigs
+	// with no default_branch. Configured value only — prompts'
+	// {{.DefaultBranch}} additionally falls back to a live origin/HEAD probe,
+	// but setup-command expansion runs on reconciler hot paths and must not
+	// spawn git. Setup scripts should keep their own probe fallback.
+	DefaultBranch string
 }
 
 // expandSessionSetup expands Go text/template strings in session_setup commands.
@@ -255,6 +362,7 @@ func deepCopyAgent(src *config.Agent, name, dir string) config.Agent {
 		Scope:             src.Scope,
 		Session:           src.Session,
 		Provider:          src.Provider,
+		ContextAdvisory:   config.CloneContextAdvisory(src.ContextAdvisory),
 		Upstream:          src.Upstream,
 		InheritedProvider: src.InheritedProvider,
 		PromptTemplate:    src.PromptTemplate,
@@ -271,20 +379,22 @@ func deepCopyAgent(src *config.Agent, name, dir string) config.Agent {
 		OverlayDir:         src.OverlayDir,
 		SourceDir:          src.SourceDir,
 		// InheritedDefaultSlingFormula: deep-copied below with other pointer fields.
-		IdleTimeout:          src.IdleTimeout,
-		MaxSessionAge:        src.MaxSessionAge,
-		MaxSessionAgeJitter:  src.MaxSessionAgeJitter,
-		SleepAfterIdle:       src.SleepAfterIdle,
-		SleepAfterIdleSource: src.SleepAfterIdleSource,
-		Suspended:            src.Suspended,
-		ResumeCommand:        src.ResumeCommand,
-		WakeMode:             src.WakeMode,
-		MouseMode:            src.MouseMode,
-		PoolName:             src.QualifiedName(),
-		Implicit:             src.Implicit,
-		ScaleCheck:           src.ScaleCheck,
-		BindingName:          src.BindingName,
-		PackName:             src.PackName,
+		IdleTimeout:             src.IdleTimeout,
+		MaxSessionAge:           src.MaxSessionAge,
+		MaxSessionAgeJitter:     src.MaxSessionAgeJitter,
+		SleepAfterIdle:          src.SleepAfterIdle,
+		SleepAfterIdleSource:    src.SleepAfterIdleSource,
+		AutoReclaimStaleClaims:  src.AutoReclaimStaleClaims,
+		Suspended:               src.Suspended,
+		ResumeCommand:           src.ResumeCommand,
+		WakeMode:                src.WakeMode,
+		MouseMode:               src.MouseMode,
+		PoolName:                src.QualifiedName(),
+		Implicit:                src.Implicit,
+		ScaleCheck:              src.ScaleCheck,
+		ScaleCheckAuthoritative: src.ScaleCheckAuthoritative,
+		BindingName:             src.BindingName,
+		PackName:                src.PackName,
 	}
 	if len(src.DependsOn) > 0 {
 		dst.DependsOn = make([]string, len(src.DependsOn))
@@ -397,10 +507,44 @@ func deepCopyAgent(src *config.Agent, name, dir string) config.Agent {
 	return dst
 }
 
+// poolOnBootConcurrency bounds how many on_boot hooks run at once.
+//
+// Six, because the hooks are light bd probes with their own hookTimeout and the
+// cost being removed here is the SUM of those timeouts: a city with a dozen pool
+// agents paid a dozen sequential probe budgets before it could serve, 3m12s of
+// one maintainer-city boot (ga-1e78j). A bound keeps a city with many pools from
+// turning its own recovery sweep into a store-wide read storm.
+const poolOnBootConcurrency = 6
+
+// poolOnBootHook is one agent's resolved on_boot invocation.
+type poolOnBootHook struct {
+	agent   string
+	command string
+	dir     string
+	env     map[string]string
+}
+
 // runPoolOnBoot runs on_boot commands for all pool agents at controller startup.
 // Errors are logged but not fatal — the controller continues regardless.
+//
+// Planning is serial and execution is parallel, and the split is load-bearing
+// rather than stylistic. Resolving a hook's environment goes through
+// controllerQueryRuntimeEnv, whose recovery-enabled path can restart a managed
+// Dolt server; running that from every agent at once is precisely the read storm
+// the no-recovery variants exist to bound (ga-cdmx6x). Template expansion also
+// reports malformed commands to the shared stderr. So the impure half stays on
+// one goroutine, and only the subprocesses fan out.
 func runPoolOnBoot(cfg *config.City, cityPath string, runner ScaleCheckRunner, stderr io.Writer) {
+	runPoolOnBootHooks(planPoolOnBootHooks(cfg, cityPath, stderr), runner, stderr)
+}
+
+// planPoolOnBootHooks resolves every eligible pool agent's on_boot command,
+// working directory and environment, in config order. An agent whose
+// environment cannot be resolved is reported and dropped, exactly as the serial
+// loop did.
+func planPoolOnBootHooks(cfg *config.City, cityPath string, stderr io.Writer) []poolOnBootHook {
 	cityName := workdirutil.CityName(cityPath, cfg)
+	var hooks []poolOnBootHook
 	for _, a := range cfg.Agents {
 		if !a.SupportsInstanceExpansion() || a.Implicit {
 			continue
@@ -410,24 +554,89 @@ func runPoolOnBoot(cfg *config.City, cityPath string, runner ScaleCheckRunner, s
 			continue
 		}
 		cmd = expandAgentCommandTemplate(cityPath, cityName, &a, cfg.Rigs, "on_boot", cmd, stderr)
-		dir := agentCommandDir(cityPath, &a, cfg.Rigs)
+		if a.OnBootIsGenerated() {
+			if reason := generatedHookUnavailable(cmd); reason != "" {
+				if stderr != nil {
+					fmt.Fprintf(stderr, "on_boot %s: not run: %s\n", a.QualifiedName(), reason) //nolint:errcheck // best-effort stderr
+				}
+				continue
+			}
+		}
 		env, err := controllerQueryRuntimeEnv(cityPath, cfg, &a)
 		if err != nil {
 			fmt.Fprintf(stderr, "on_boot %s env: %v\n", a.QualifiedName(), err) //nolint:errcheck // best-effort stderr
 			continue
 		}
-		out, err := runner(cmd, dir, env)
-		if err != nil {
-			fmt.Fprintf(stderr, "on_boot %s: %v\n", a.QualifiedName(), err) //nolint:errcheck // best-effort stderr
-		}
-		// Surface only the DEFAULT hook's gc-recovery diagnostic — a bd release
-		// the loop could not complete, which exits 0 (so err is nil and the
-		// diagnostic rides stdout). A user on_boot override is passed through
-		// verbatim and carries no marker, so its arbitrary stdout is left alone.
-		if strings.Contains(out, config.RecoveryHookMarker) {
-			fmt.Fprintf(stderr, "on_boot %s: %s\n", a.QualifiedName(), strings.TrimSpace(out)) //nolint:errcheck // best-effort stderr
-		}
+		hooks = append(hooks, poolOnBootHook{
+			agent:   a.QualifiedName(),
+			command: cmd,
+			dir:     agentCommandDir(cityPath, &a, cfg.Rigs),
+			env:     env,
+		})
 	}
+	return hooks
+}
+
+// runPoolOnBootHooks runs the planned hooks concurrently, bounded by
+// poolOnBootConcurrency, and returns only once every one of them has finished.
+//
+// Each hook's log lines are buffered and written in a single call, so an
+// agent's failure and its recovery diagnostic stay together instead of
+// interleaving with another agent's.
+func runPoolOnBootHooks(hooks []poolOnBootHook, runner ScaleCheckRunner, stderr io.Writer) {
+	if len(hooks) == 0 {
+		return
+	}
+	var logMu sync.Mutex
+	emit := func(block []byte) {
+		if len(block) == 0 {
+			return
+		}
+		logMu.Lock()
+		defer logMu.Unlock()
+		stderr.Write(block) //nolint:errcheck // best-effort stderr
+	}
+
+	sem := make(chan struct{}, poolOnBootConcurrency)
+	var wg sync.WaitGroup
+	for _, hook := range hooks {
+		wg.Add(1)
+		go func(hook poolOnBootHook) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			// Registered last so it runs FIRST on the way out: the panic is
+			// recovered and folded into this hook's block before the slot is
+			// released and before wg.Done. A panic escaping here would take the
+			// whole supervisor down — every city, not just this one — because a
+			// goroutine has nothing above it to recover. Serially these hooks ran
+			// under the per-city recover in startCityWorkers, so containing them
+			// is preserving that, not adding to it. on_boot is best-effort
+			// recovery work, so a panicking hook is logged and skipped exactly
+			// like a failing one.
+			var block bytes.Buffer
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Fprintf(&block, "on_boot %s: hook panicked: %v\n", hook.agent, r) //nolint:errcheck // bytes.Buffer
+				}
+				emit(block.Bytes())
+			}()
+
+			out, err := runner(hook.command, hook.dir, hook.env)
+			if err != nil {
+				fmt.Fprintf(&block, "on_boot %s: %v\n", hook.agent, err) //nolint:errcheck // bytes.Buffer
+			}
+			// Surface only the DEFAULT hook's gc-recovery diagnostic — a bd release
+			// the loop could not complete, which exits 0 (so err is nil and the
+			// diagnostic rides stdout). A user on_boot override is passed through
+			// verbatim and carries no marker, so its arbitrary stdout is left alone.
+			if strings.Contains(out, config.RecoveryHookMarker) {
+				fmt.Fprintf(&block, "on_boot %s: %s\n", hook.agent, strings.TrimSpace(out)) //nolint:errcheck // bytes.Buffer
+			}
+		}(hook)
+	}
+	wg.Wait()
 }
 
 // discoverPoolInstances returns qualified runtime identities for a pool-shaped
