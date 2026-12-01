@@ -181,9 +181,9 @@ func processRalphCheck(store beads.GraphStore, bead beads.Bead, opts ProcessOpti
 	// diverges on the empty class: classifyRetryAttempt maps an empty
 	// gc.failure_class to hard (retry.go: `case beadmeta.FailureClassHard, "":`),
 	// whereas this loop keeps an empty or transient class repairable and clones up
-	// to gc.max_attempts below. Only an explicit "hard" class terminates here.
-	if subject.Metadata[beadmeta.OutcomeMetadataKey] == beadmeta.OutcomeFail &&
-		strings.TrimSpace(subject.Metadata[beadmeta.FailureClassMetadataKey]) == beadmeta.FailureClassHard {
+	// to gc.max_attempts below. Only an explicit "hard" class, or a subject its
+	// worker closed with gc.work_outcome=blocked, terminates here.
+	if closedWithHardFailure(subject) {
 		if err := settleLogicalBead(store, logicalID, map[string]string{
 			beadmeta.OutcomeMetadataKey:          beadmeta.OutcomeFail,
 			beadmeta.FailedAttemptMetadataKey:    strconv.Itoa(attempt),

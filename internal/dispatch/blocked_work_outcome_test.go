@@ -384,3 +384,95 @@ func requireNoSecondAttempt(t *testing.T, store *beads.MemStore) {
 		t.Fatalf("minted %d second attempts behind a blocked close", len(second))
 	}
 }
+
+// compiledScopedRalphFormula is a ralph whose iterations are scopes over one
+// child step without a retry of its own, so a child failure aborts the
+// iteration directly.
+const compiledScopedRalphFormula = `formula = "scoped-ralph-blocked"
+version = 2
+contract = "graph.v2"
+
+[[steps]]
+id = "loop"
+title = "Loop"
+
+[steps.ralph]
+max_attempts = 5
+
+[steps.ralph.check]
+mode = "exec"
+path = "` + ralphHardFailCheckScript + `"
+timeout = "30s"
+
+[[steps.children]]
+id = "work"
+title = "Work"
+`
+
+// TestRalphIterationClosedBlockedHardFails covers AC-6: a ralph iteration whose
+// worker closed it blocked, failed without a hard class, settles the loop hard
+// in that iteration instead of spawning the next one.
+func TestRalphIterationClosedBlockedHardFails(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		formula string
+		file    string
+		ralph   string
+		step    string
+		close   map[string]string
+	}{
+		{name: "simple transient", formula: compiledSimpleRalphFormula, file: "simple-ralph-hard-fail", ralph: "implement", step: "implement", close: blockedClose(beadmeta.OutcomeFail, beadmeta.FailureClassTransient)},
+		{name: "simple no class", formula: compiledSimpleRalphFormula, file: "simple-ralph-hard-fail", ralph: "implement", step: "implement", close: blockedClose(beadmeta.OutcomeFail, "")},
+		{name: "simple no outcome", formula: compiledSimpleRalphFormula, file: "simple-ralph-hard-fail", ralph: "implement", step: "implement", close: blockedClose("", "")},
+		{name: "scoped transient", formula: compiledScopedRalphFormula, file: "scoped-ralph-blocked", ralph: "loop", step: "work", close: blockedClose(beadmeta.OutcomeFail, beadmeta.FailureClassTransient)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			city := newCompiledRalphCity(t, tc.file, tc.formula, 0)
+			policy := func(step string, iteration int) map[string]string {
+				if step == tc.step && iteration == 1 {
+					return tc.close
+				}
+				return workerPass
+			}
+			fx := buildCompiledRalphFixture(t, identityStore, city, shapeUnlinked, policy)
+			serveCompiledRalph(t, fx)
+			ledger := snapshotLedger(t, fx.ledger)
+
+			requireRalphHardFailed(t, ledger, tc.ralph, 1, "needs_operator")
+			requireClosedWithOutcome(t, ledger, 0, fx.rootID, beadmeta.OutcomeFail)
+		})
+	}
+
+	t.Run("check driven with failing gate", func(t *testing.T) {
+		t.Parallel()
+		cityPath := t.TempDir()
+		checkPath := writeCheckScript(t, cityPath, "check.sh", "#!/bin/bash\nexit 1\n")
+		store, logical, run1, check1 := newSimpleRalphLoop(t, "implement", checkPath, 5)
+		if err := store.SetMetadataBatch(run1.ID, blockedClose(beadmeta.OutcomeFail, beadmeta.FailureClassTransient)); err != nil {
+			t.Fatalf("stamp blocked close: %v", err)
+		}
+		if err := store.Close(run1.ID); err != nil {
+			t.Fatalf("close run1: %v", err)
+		}
+
+		result, err := ProcessControl(beadstest.Graph(store), check1, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath})
+		if err != nil {
+			t.Fatalf("ProcessControl(check1): %v", err)
+		}
+		if !result.Processed || result.Action != "hard-fail" {
+			t.Fatalf("result = %+v, want processed hard-fail", result)
+		}
+		requireSettledHard(t, mustGetBead(t, store, logical.ID), "needs_operator")
+		if got := mustGetBead(t, store, logical.ID).Metadata[beadmeta.FailedAttemptMetadataKey]; got != "1" {
+			t.Errorf("logical %s = %q, want 1", beadmeta.FailedAttemptMetadataKey, got)
+		}
+		check := mustGetBead(t, store, check1.ID)
+		if check.Status != "closed" || check.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
+			t.Fatalf("check = status %q outcome %q, want closed/fail", check.Status, check.Metadata[beadmeta.OutcomeMetadataKey])
+		}
+		requireNoSecondAttempt(t, store)
+	})
+}
