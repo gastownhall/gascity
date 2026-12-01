@@ -26,6 +26,10 @@ type mailNotifyOutcome int
 const (
 	// mailNotifyNotRequested means --notify was not passed.
 	mailNotifyNotRequested mailNotifyOutcome = iota
+	// mailNotifyRecorded means --notify recorded a notice for the recipient.
+	mailNotifyRecorded
+	// mailNotifyFailed means --notify was passed and the notify failed.
+	mailNotifyFailed
 )
 
 // reportMailRecipient looks up the session that owns the address a message was
@@ -66,8 +70,12 @@ func warnMailRecipient(stderr io.Writer, to string, recipient session.MailboxRec
 
 // mailNotifyTail is the recipient warning's last sentence for a notify outcome.
 func mailNotifyTail(notify mailNotifyOutcome) string {
-	if notify == mailNotifyNotRequested {
+	switch notify {
+	case mailNotifyRecorded:
+		return "A --notify notice was recorded for it."
+	case mailNotifyFailed:
+		return "No wake was requested."
+	default:
 		return "Unread mail alone does not wake it; pass --notify to request a wake."
 	}
-	return ""
 }

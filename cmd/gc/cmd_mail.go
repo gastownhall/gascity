@@ -2392,16 +2392,19 @@ func doMailSendJSONWithRecipient(mp mail.Provider, rec events.Recorder, validRec
 	// Nudge recipient if requested and recipient is not human.
 	notified := false
 	var notifyOps []string
+	notifyOutcome := mailNotifyNotRequested
 	if nudgeFn != nil && to != "human" {
 		if opID, err := nudgeFn(to, m.ID); err != nil {
 			fmt.Fprintf(stderr, "gc mail send: nudge failed: %v\n", err) //nolint:errcheck // best-effort stderr
+			notifyOutcome = mailNotifyFailed
 		} else {
 			notified = true
 			notifyOps = appendNotifyOp(notifyOps, opID)
+			notifyOutcome = mailNotifyRecorded
 		}
 	}
 	if describe != nil && to != "human" {
-		reportMailRecipient(describe, to, mailNotifyNotRequested, stderr)
+		reportMailRecipient(describe, to, notifyOutcome, stderr)
 	}
 	if jsonOut {
 		summary := summarizeMailMessage(m)
