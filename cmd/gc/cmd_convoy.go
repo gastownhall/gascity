@@ -1608,21 +1608,26 @@ var convoyStatusAPIClient = func(cityPath string) (*api.Client, string) {
 // Emits exactly one route=... log line per exit path (gated on GC_DEBUG).
 func routeConvoyStatus(cityPath, convoyID string, c *api.Client, nilReason string, jsonOut bool, stdout, stderr io.Writer) int {
 	var cr api.CachedRead[api.ConvoyStatusView]
+	// reason is the route reason the local leg runs under, carried into its
+	// timeout diagnostic: nilReason without a client, else the fetch's own.
+	reason := nilReason
 	return routeRead(c, "convoy status", nilReason, stderr,
 		func() error {
 			var err error
 			if cr, err = c.GetConvoy(convoyID); err != nil {
+				reason = api.FallbackReason(c, err)
 				return err
 			}
 			// Graph/workflow convoys return an empty Convoy.ID — force a fallback
 			// so the workflow-aware local path can render it.
 			if cr.Body.Convoy.ID == "" {
-				return fallbackAfterFetch{Reason: "workflow-convoy"}
+				reason = "workflow-convoy"
+				return fallbackAfterFetch{Reason: reason}
 			}
 			return nil
 		},
 		func() int { return renderConvoyStatusFromAPI(cr, jsonOut, stdout, stderr) },
-		func() int { return doConvoyStatusFallback(cityPath, convoyID, nilReason, jsonOut, stdout, stderr) },
+		func() int { return doConvoyStatusFallback(cityPath, convoyID, reason, jsonOut, stdout, stderr) },
 	)
 }
 

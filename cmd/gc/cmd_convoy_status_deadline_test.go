@@ -5,12 +5,15 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads"
 )
 
@@ -259,5 +262,64 @@ prefix = "OP"
 	}
 	if after := got.stderrBuf.String(); after != got.stderr {
 		t.Errorf("stderr grew after the timeout: %q", strings.TrimPrefix(after, got.stderr))
+	}
+}
+
+// TestConvoyStatusTimeoutNamesTheFallbackReason pins that the timeout
+// diagnostic carries the reason the router actually fell back with, not the
+// nil-client reason, when an API client was present: a fallbackable fetch
+// error and the workflow-convoy sentinel each name their own reason.
+func TestConvoyStatusTimeoutNamesTheFallbackReason(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		client func(t *testing.T) *api.Client
+		want   string
+	}{
+		{
+			name: "connection refused",
+			client: func(*testing.T) *api.Client {
+				srv := httptest.NewServer(http.NotFoundHandler())
+				url := srv.URL
+				srv.Close()
+				return api.NewCityScopedClient(url, "test-city")
+			},
+			want: "route=fallback reason=conn-refused",
+		},
+		{
+			name: "workflow convoy",
+			client: func(t *testing.T) *api.Client {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					io.WriteString(w, `{"convoy":{"id":""},"children":[],"progress":{"total":0,"closed":0}}`) //nolint:errcheck
+				}))
+				t.Cleanup(srv.Close)
+				return api.NewCityScopedClient(srv.URL, "test-city")
+			},
+			want: "route=fallback reason=workflow-convoy",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := writeConvoyTestCity(t)
+			t.Setenv("GC_DEBUG", "")
+			abandoned := stubLocalReadDeadline(t)
+			blockedStoreFactory(t, abandoned, func() (beads.StoreOpenResult, error) {
+				return beads.StoreOpenResult{}, errors.New("released after the test")
+			})
+			c := tc.client(t)
+
+			got := runConvoyStatusBounded(t, func(stdout, stderr io.Writer) int {
+				return routeConvoyStatus(cityPath, "gc-1", c, "", false, stdout, stderr)
+			})
+
+			if got.code != 1 {
+				t.Fatalf("exit = %d, want 1; stderr=%q", got.code, got.stderr)
+			}
+			if !strings.Contains(got.stderr, "timed out after ") {
+				t.Fatalf("the local leg did not time out:\n%s", got.stderr)
+			}
+			if !strings.Contains(got.stderr, tc.want) {
+				t.Errorf("stderr missing %q:\n%s", tc.want, got.stderr)
+			}
+		})
 	}
 }
