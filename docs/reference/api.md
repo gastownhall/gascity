@@ -329,6 +329,9 @@ requests.
 - `GET /v0/city/{cityName}/events/stream`
   emits:
   - `event: event` with `EventStreamEnvelope`
+  - `event: stream_reset` with `EventStreamResetEvent` — only when the
+    resume cursor cannot be honored
+    (see [Stream resets](#stream-resets))
   - `event: heartbeat` with `HeartbeatEvent`
 - Async session mutations in that city (`session.create`,
   `session.message`, `session.submit`) complete on this stream. Match
@@ -336,7 +339,9 @@ requests.
   `payload.request_id`.
 - Resume:
   - `Last-Event-ID` or `after_seq`; omit both to start from the
-    current city event head.
+    current city event head. A cursor the log cannot honor (below it,
+    its head) starts the stream with a `stream_reset` instead of a
+    silent skip (see [Stream resets](#stream-resets)).
 - `gc events` in city scope outputs one `TypedEventStreamEnvelope` JSON
   object per line.
 - `gc events --watch` and `gc events --follow` in city scope output one
@@ -365,19 +370,55 @@ change.
 - `GET /v0/events/stream`
   emits:
   - `event: tagged_event` with `TaggedEventStreamEnvelope`
+  - `event: stream_reset` with `TaggedEventStreamResetEvent` — only for a
+    city whose cursor component cannot be honored
+    (see [Stream resets](#stream-resets))
   - `event: heartbeat` with `HeartbeatEvent`
 - Async supervisor mutations (`city.create`, `city.unregister`) complete
   on this stream. Match terminal `request.result.city.*` or
   `request.failed` events by `payload.request_id`.
 - Resume:
   - `Last-Event-ID` or `after_cursor`; omit both to start from the
-    current supervisor event head.
+    current supervisor event head. A per-city component the city's log
+    cannot honor starts the stream with a `stream_reset` for that city
+    instead of a silent skip (see [Stream resets](#stream-resets)).
 - `gc events` in supervisor scope outputs one `TypedTaggedEventStreamEnvelope`
   JSON object per line.
 - `gc events --watch` and `gc events --follow` in supervisor scope
   output one `TaggedEventStreamEnvelope` JSON object per line.
 - `gc events --seq` in supervisor scope prints the current composite
   supervisor cursor, suitable for `--after-cursor`.
+
+### Stream resets
+
+A resume cursor names a position in a city's event log. That position can
+stop being servable — a city rebuilt under the same name brings a new log
+whose head is *below* the cursor, so the events after the cursor do not
+exist. A stream never silently skips forward from there: it first sends a
+`stream_reset` frame, and delivery continues from the position the log can
+actually serve.
+
+- On the city stream the payload is `EventStreamResetEvent`: `reason`
+  (today `cursor_ahead`; treat an unknown reason as a generic reset),
+  `requested_seq` (the cursor the client asked for), `resume_seq`
+  (delivery continues after this seq), and `head_seq` (the log head at
+  reset time).
+- On the supervisor stream the payload is
+  `TaggedEventStreamResetEvent`, which adds `city`: the one city behind
+  the reset, not the stream as a whole.
+
+A client that receives a reset:
+
+- Adopts the new position — the frame's `resume_seq`, which the SSE frame
+  id also carries (EventSource reads it from `Last-Event-ID` on
+  reconnect). Replace the old cursor; do not keep the higher one.
+- Treats state derived from the stream as possibly incomplete for that
+  city: all state on the city stream, or only the named city's state on
+  the supervisor stream. Resynchronize the way this page describes
+  elsewhere — fetch the current snapshot, keep applying stream events
+  with `seq` above the snapshot's `X-GC-Index`, idempotently by `seq`.
+- Does not need to reconnect: the same stream continues from the rebased
+  position, and later events of that city arrive on it.
 
 ### Pending Interactions
 
@@ -456,7 +497,7 @@ Treat the events as idempotent updates to the list you read:
 ### Transport vs Semantic Type
 
 - The SSE `event:` line is the transport envelope:
-  `event`, `tagged_event`, or `heartbeat`.
+  `event`, `tagged_event`, `stream_reset`, or `heartbeat`.
 - The semantic event kind is the JSON payload's `type` field:
   `bead.created`, `mail.sent`, `session.woke`, and so on.
 - The CLI does not define a separate event schema. It streams the same

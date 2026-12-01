@@ -376,7 +376,7 @@ export const rotateEvents = <ThrowOnError extends boolean = false>(options: Opti
 /**
  * Stream city events in real time
  *
- * Server-Sent Events stream of city events with optional workflow projections. Supports reconnection via Last-Event-ID header or after_seq query param; omitting both starts at the current city event head.
+ * Server-Sent Events stream of city events with optional workflow projections. Supports reconnection via Last-Event-ID header or after_seq query param; omitting both starts at the current city event head. A resume cursor the log cannot honor (its head is below the cursor) starts the stream with a stream_reset frame, whose id and resume_seq are the new position; the client resynchronizes from a snapshot instead of trusting stream-derived state.
  */
 export const streamEvents = <ThrowOnError extends boolean = false>(options: Options<StreamEventsData, ThrowOnError, StreamEventsResponse>) => (options.client ?? client).sse.get<StreamEventsResponses, StreamEventsErrors, ThrowOnError>({ url: '/v0/city/{cityName}/events/stream', ...options });
 
@@ -1307,7 +1307,7 @@ export const getV0Events = <ThrowOnError extends boolean = false>(options?: Opti
 /**
  * Stream tagged events from all running cities.
  *
- * Server-Sent Events stream of supervisor-tagged events. Supports reconnection via Last-Event-ID header or after_cursor query param; omitting both starts at the current supervisor event head.
+ * Server-Sent Events stream of supervisor-tagged events. Supports reconnection via Last-Event-ID header or after_cursor query param; omitting both starts at the current supervisor event head. A per-city cursor component the city's log cannot honor (its head is below it) emits a stream_reset naming the city, whose id carries the rebased composite cursor; the client resynchronizes that city's state from a snapshot instead of trusting stream-derived state.
  */
 export const streamSupervisorEvents = <ThrowOnError extends boolean = false>(options?: Options<StreamSupervisorEventsData, ThrowOnError, StreamSupervisorEventsResponse>) => (options?.client ?? client).sse.get<StreamSupervisorEventsResponses, StreamSupervisorEventsErrors, ThrowOnError>({ url: '/v0/events/stream', ...options });
 

@@ -40157,7 +40157,7 @@
     },
     "/v0/city/{cityName}/events/stream": {
       "get": {
-        "description": "Server-Sent Events stream of city events with optional workflow projections. Supports reconnection via Last-Event-ID header or after_seq query param; omitting both starts at the current city event head.",
+        "description": "Server-Sent Events stream of city events with optional workflow projections. Supports reconnection via Last-Event-ID header or after_seq query param; omitting both starts at the current city event head. A resume cursor the log cannot honor (its head is below the cursor) starts the stream with a stream_reset frame, whose id and resume_seq are the new position; the client resynchronizes from a snapshot instead of trusting stream-derived state.",
         "operationId": "stream-events",
         "parameters": [
           {
@@ -59733,7 +59733,7 @@
     },
     "/v0/events/stream": {
       "get": {
-        "description": "Server-Sent Events stream of supervisor-tagged events. Supports reconnection via Last-Event-ID header or after_cursor query param; omitting both starts at the current supervisor event head.",
+        "description": "Server-Sent Events stream of supervisor-tagged events. Supports reconnection via Last-Event-ID header or after_cursor query param; omitting both starts at the current supervisor event head. A per-city cursor component the city's log cannot honor (its head is below it) emits a stream_reset naming the city, whose id carries the rebased composite cursor; the client resynchronizes that city's state from a snapshot instead of trusting stream-derived state.",
         "operationId": "stream-supervisor-events",
         "parameters": [
           {
