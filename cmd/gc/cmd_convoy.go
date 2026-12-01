@@ -1465,6 +1465,14 @@ func openConvoyStoreByIDAt(ctx context.Context, phase *localReadPhase, convoyID,
 		if err != nil {
 			return nil, err
 		}
+		// The deadline fired while this open was in flight: the command has
+		// already reported the timeout, so the late store is closed before the
+		// probe read or any further candidate, and the abandoned leg stays
+		// inert (#5715).
+		if err := ctx.Err(); err != nil {
+			_ = closeBeadStoreHandle(store)
+			return nil, err
+		}
 		phase.set("probing stores for " + convoyID)
 		return store, nil
 	})

@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -50,10 +54,11 @@ func waitForAbandonedLocalRead(t *testing.T, release, abandoned chan struct{}) {
 // city, so the deadline-bounded run that follows starts warm: a fresh city's
 // first store open pays the builtin-runtime-assets self-heal on top of the
 // config load, and a 50ms test deadline must not race those. The convoy will
-// not be found in the real store; the read's exit code is irrelevant here.
-func warmConvoyStatusLocalLeg(t *testing.T, cityPath, convoyID string) {
+// not be found in the store the stub returns; the read's exit code is
+// irrelevant here.
+func warmConvoyStatusLocalLeg(t *testing.T, cityPath string) {
 	t.Helper()
-	routeConvoyStatus(cityPath, convoyID, nil, "", false, io.Discard, io.Discard)
+	routeConvoyStatus(cityPath, "cv-1", nil, "", false, io.Discard, io.Discard)
 }
 
 // TestConvoyStatusLocalLegTimesOutOnBlockedStoreOpen pins #5715, AC-1: on the
@@ -64,7 +69,7 @@ func warmConvoyStatusLocalLeg(t *testing.T, cityPath, convoyID string) {
 // silently forever with zero bytes of output.
 func TestConvoyStatusLocalLegTimesOutOnBlockedStoreOpen(t *testing.T) {
 	cityPath := writeConvoyTestCity(t)
-	warmConvoyStatusLocalLeg(t, cityPath, "cv-1")
+	warmConvoyStatusLocalLeg(t, cityPath)
 	release, abandoned := stubDeadlineSeams(t)
 
 	var opens, opensWithoutDeadline atomic.Int32
@@ -139,7 +144,7 @@ func (s *blockingConvoyListStore) List(q beads.ListQuery) ([]beads.Bead, error) 
 // wedging silently after the store has already opened.
 func TestConvoyStatusLocalLegTimesOutOnBlockedMemberListing(t *testing.T) {
 	cityPath := writeConvoyTestCity(t)
-	warmConvoyStatusLocalLeg(t, cityPath, "cv-1")
+	warmConvoyStatusLocalLeg(t, cityPath)
 	release, abandoned := stubDeadlineSeams(t)
 
 	mem := beads.NewMemStore()
@@ -191,7 +196,7 @@ func TestConvoyStatusLocalLegTimesOutOnBlockedMemberListing(t *testing.T) {
 // machinery keeps.
 func TestConvoyStatusJSONRunReportsCommandFailedOnLocalTimeout(t *testing.T) {
 	cityPath := writeConvoyTestCity(t)
-	warmConvoyStatusLocalLeg(t, cityPath, "cv-1")
+	warmConvoyStatusLocalLeg(t, cityPath)
 	release, abandoned := stubDeadlineSeams(t)
 
 	restoreFactory := openStoreFactoryForCity
@@ -287,5 +292,104 @@ func TestConvoyStatusLocalLegMatchesDirectReadBytes(t *testing.T) {
 				t.Errorf("stderr bytes differ:\nrouted: %q\ndirect: %q", routeErr.String(), directErr.String())
 			}
 		})
+	}
+}
+
+// lateCountingStore is a store the deadline-bounded leg opened too late: it
+// counts every Get and CloseStore, so a test can assert the abandoned leg
+// issued no read on it and closed it once.
+type lateCountingStore struct {
+	beads.Store
+	gets   atomic.Int32
+	closes atomic.Int32
+}
+
+func (s *lateCountingStore) Get(id string) (beads.Bead, error) {
+	s.gets.Add(1)
+	return s.Store.Get(id)
+}
+
+func (s *lateCountingStore) CloseStore() error {
+	if !s.closes.CompareAndSwap(0, 1) {
+		return fmt.Errorf("lateCountingStore: closed twice")
+	}
+	return nil
+}
+
+// writeOneRigCity writes a city with one rig, so the convoy store candidates
+// are the city store and the rig store: two candidates whose opens a deadline
+// overrun must not multiply.
+func writeOneRigCity(t *testing.T) string {
+	t.Helper()
+	clearInheritedBeadsEnv(t)
+	cityPath := t.TempDir()
+	rigPath := filepath.Join(cityPath, "rig")
+	if err := os.MkdirAll(rigPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GC_CITY_PATH", cityPath)
+	cityToml := "[workspace]\nname = \"test-city\"\n\n[[rig]]\nname = \"rig-one\"\npath = " + strconv.Quote(rigPath) + "\n"
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(cityToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return cityPath
+}
+
+// TestConvoyStatusLocalLegClosesLateStoreAndOpensNoFurtherStore pins #5715,
+// AC-5: when the deadline fires while the local leg is blocked opening the
+// first of two candidate stores (a city with one rig) and that open later
+// returns a store, the abandoned leg opens no further store, issues no read on
+// the late store, closes it, and writes nothing more to the command's stdout or
+// stderr.
+func TestConvoyStatusLocalLegClosesLateStoreAndOpensNoFurtherStore(t *testing.T) {
+	cityPath := writeOneRigCity(t)
+
+	// Warm the city with an instant store before arming the deadline, so the
+	// first-open self-heal and the config load cannot eat the 50ms budget.
+	restoreFactory := openStoreFactoryForCity
+	openStoreFactoryForCity = func(_ context.Context, _ beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
+		return beads.StoreOpenResult{Store: beads.NewMemStore()}, nil
+	}
+	warmConvoyStatusLocalLeg(t, cityPath)
+
+	release, abandoned := stubDeadlineSeams(t)
+	late := &lateCountingStore{Store: beads.NewMemStore()}
+	var opens atomic.Int32
+	openStoreFactoryForCity = func(_ context.Context, _ beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
+		opens.Add(1)
+		<-release // stall: a store that answers only after the deadline fired
+		return beads.StoreOpenResult{Store: late}, nil
+	}
+	t.Cleanup(func() { openStoreFactoryForCity = restoreFactory })
+
+	var stdout, stderr bytes.Buffer
+	code := routeConvoyStatus(cityPath, "cv-1", nil, "controller-down", false, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("routeConvoyStatus exit = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want no output on a timed-out local leg", stdout.String())
+	}
+	snapshotErr := stderr.String()
+
+	waitForAbandonedLocalRead(t, release, abandoned)
+
+	if got := opens.Load(); got != 1 {
+		t.Errorf("the leg opened %d stores, want 1 (the blocked city store alone; the rig store must not open after the deadline)", got)
+	}
+	if n := late.gets.Load(); n != 0 {
+		t.Errorf("the late store saw %d reads, want 0", n)
+	}
+	if n := late.closes.Load(); n != 1 {
+		t.Errorf("the late store was closed %d times, want 1", n)
+	}
+	if stderr.String() != snapshotErr {
+		t.Errorf("the abandoned leg wrote more stderr after the diagnostic:\n%s", stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("the abandoned leg wrote stdout after the diagnostic: %q", stdout.String())
 	}
 }
