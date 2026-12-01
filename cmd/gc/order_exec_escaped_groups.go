@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"sort"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/processgroup"
@@ -92,7 +91,7 @@ func snapshotEscapedOrderGroups(cmd *exec.Cmd) ([]int, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing the canceled order's processes: %w", err)
 	}
-	return escapedOrderGroups(records, cmd.Process.Pid, cmd.Process.Pid, syscall.Getpgrp(), proctable.IsCityInfrastructureRoot), nil
+	return escapedOrderGroups(records, cmd.Process.Pid, cmd.Process.Pid, platformGetpgrp(), proctable.IsCityInfrastructureRoot), nil
 }
 
 // terminateProcessGroups terminates every group at once, each with grace

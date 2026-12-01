@@ -332,7 +332,35 @@ const (
 	// CI / required, whose needs are unchanged. Reviewed delta: two jobs, two
 	// filters and two outputs removed; no new job, trigger, step command or
 	// permission.
-	expectedCIExecutionHash     = "8d71c559b60d2715b518faf498209843132276ed3e448929e1841f082136e6cf"
+	//
+	// Bumped again (#8977, Windows lane): two new jobs. windows-lane
+	// (runner_16vcpu, needs runner-policy, timeout 30m): GOOS=windows build
+	// of .github/windows-lane/build.txt, GOOS=windows test compile
+	// (-vet=off -run '^$' -exec /bin/true) of test-build.txt, the same for
+	// tools/nogo ./analyzers/..., and GOOS=darwin build plus test compile of
+	// ./.... windows-lane-test (runner_windows, needs runner-policy,
+	// timeout 30m): go test -count=1 over test.txt. Neither is path-gated;
+	// both join the needs of Check and CI / required, whose allow_skipped is
+	// unchanged. Reviewed delta: two jobs and four needs entries; no new
+	// trigger or permission.
+	//
+	// Bumped again (by-name Windows evidence, ga-1gujgibq): a Windows-only
+	// owned test is accounted by name from a native run's -v text, and a
+	// package "ok" line is not that result. All three native go test
+	// commands (windows-lane-test, and credential-provider-windows's unit
+	// and integration steps) now pass -v and write their merged stdout and
+	// stderr to a workspace file through Tee-Object, each file headed by the
+	// PR head SHA (passed in through a step env, PR_HEAD_SHA, because a merge
+	// group has no pull_request event), GITHUB_SHA, the go version and
+	// GOFLAGS. Each job gains one
+	// actions/upload-artifact step (the pin bazel.yml already uses) that runs
+	// unless the run is canceled, fails if the log is missing, and names the artifact
+	// by job, PR head SHA (github.sha off pull_request events) and run
+	// attempt. Reviewed delta: three step commands changed (-v, a kept
+	// file, a header) and two upload steps added; no new job, trigger, needs
+	// entry or permission (permissions stay contents: read), and the
+	// selectors, -count=1, filters and timeouts are unchanged.
+	expectedCIExecutionHash     = "417130401aea97981e2676f51e74186454a6fd4110a1adc94e8ecf96bc7b1795"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,
@@ -371,8 +399,12 @@ const (
 	// (the first patched Dolt release for the eMudhra CA distrust):
 	// the workflow DOLT_VERSION env value only. Then Beads v1.3.2 -> v1.3.3:
 	// the workflow BD_VERSION env value only. Then Beads v1.3.3 -> v1.3.4:
-	// the workflow BD_VERSION env value only.
-	expectedNightlyExecutionHash = "e2fb893fdaf435dc264f782c6569c5fb7b7ff7546c10dca92abf273f944bdb64"
+	// the workflow BD_VERSION env value only. Then (ga-hd99jq D5) one new
+	// job, nightly-summary: ubuntu-latest, timeout-minutes 5, `if: always()`,
+	// needs every other Nightly job, one python3 step fed by a dedicated
+	// needs.<job>.result env var per dependency that fails closed on anything
+	// but "success"; no new trigger, permission or secret.
+	expectedNightlyExecutionHash = "adfd68dfb5d2c4285bb6cf2ecf5a81ea1446fa54e2bf2a39aa5dd4e4581153cf"
 	// Setup action: reviewed delta (Go module fetch resilience) is setup-go
 	// `cache: false` and one step right after it,
 	// `uses: ./.github/actions/go-mod-download`. Then the claude-version
