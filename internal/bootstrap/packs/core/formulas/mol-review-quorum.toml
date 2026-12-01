@@ -93,6 +93,8 @@ Keep the repository, branches, PRs, and unrelated beads read-only. Compare
 before and after snapshots of status (`git status --porcelain=v1 -z`),
 staged and unstaged patch digests (`git diff --binary --no-ext-diff --no-textconv`
 with `--cached` for staged changes), HEAD, and ref tips (`git for-each-ref`).
+Include untracked-file content digests. Enumerate the paths with
+`git ls-files --others --exclude-standard -z` and record symlink targets as text.
 Use `git --no-optional-locks` for every snapshot. Report any delta attributable
 to the review, including paths whose status code is unchanged. Record defects
 you can support with evidence on the pinned diff. Use blocker for an unsafe change,
@@ -162,6 +164,8 @@ Keep the repository, branches, PRs, and unrelated beads read-only. Compare
 before and after snapshots of status (`git status --porcelain=v1 -z`),
 staged and unstaged patch digests (`git diff --binary --no-ext-diff --no-textconv`
 with `--cached` for staged changes), HEAD, and ref tips (`git for-each-ref`).
+Include untracked-file content digests. Enumerate the paths with
+`git ls-files --others --exclude-standard -z` and record symlink targets as text.
 Use `git --no-optional-locks` for every snapshot. Report any delta attributable
 to the review, including paths whose status code is unchanged. Record defects
 you can support with evidence on the pinned diff. Use blocker for an unsafe change,

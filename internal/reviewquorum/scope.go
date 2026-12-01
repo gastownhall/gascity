@@ -85,6 +85,10 @@ func FinalizeReview(subject string, scope ReviewScope, results [2]LaneResult) Su
 		summary.ReadOnlyEnforcement = mergeReadOnly(summary.Lanes[0].ReadOnlyEnforcement, summary.Lanes[1].ReadOnlyEnforcement)
 		class := FailureClassTransient
 		var reasons []string
+		if summary.FailureClass == FailureClassHard {
+			class = FailureClassHard
+			reasons = append(reasons, summary.FailureReason)
+		}
 		for _, lane := range incomplete {
 			if lane.FailureClass == FailureClassHard {
 				class = FailureClassHard
@@ -124,6 +128,9 @@ func laneCoverageFailure(scope ReviewScope, result LaneResult) (string, string) 
 		return FailureClassHard, "lane_identity_mismatch"
 	}
 	if normalizeToken(lane.Verdict) == VerdictBlocked {
+		if len(lane.MutationsDelta.Changed) > 0 {
+			return FailureClassHard, "read_only_mutation_detected"
+		}
 		return classifyIncompleteLane(lane.FailureClass, lane.FailureReason, "blocked_lane_failure_missing")
 	}
 	if result.SessionID == "" {

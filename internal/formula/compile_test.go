@@ -1221,6 +1221,7 @@ func TestCompileReviewQuorumCoreFormula(t *testing.T) {
 				"`{{base_ref}}..{{head_ref}}`",
 				"runtime restricts repository writes",
 				"staged and unstaged patch digests",
+				"untracked-file content digests",
 				"`git for-each-ref`",
 			} {
 				if !strings.Contains(step.Description, required) {

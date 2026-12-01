@@ -56,6 +56,8 @@ func TestReviewQuorumWorkflow(t *testing.T) {
 		{name: "unavailable provider", verdict: "blocked", failureClass: "transient", failureReason: "provider_unavailable", retries: 2},
 		{name: "hard failure", verdict: "blocked", failureClass: "hard", failureReason: "review_runtime_unverified"},
 		{name: "blocked output", verdict: "blocked", failureClass: "transient", failureReason: "rate_limited"},
+		{name: "blocked with mutation", verdict: "blocked", failureClass: "hard", failureReason: "read_only_mutation_detected"},
+		{name: "rejected with blocked peer", verdict: "blocked", failureClass: "hard", failureReason: "lane=correctness reason=lane_failed; lane=regressions reason=provider_unavailable", retries: 2},
 		{name: "blocked without failure", verdict: "blocked", failureClass: "hard", failureReason: "blocked_lane_failure_missing"},
 		{name: "settled without failure details", verdict: "blocked", failureClass: "hard", failureReason: "lane_failure_details_missing"},
 		{name: "wrong head", verdict: "blocked", failureClass: "hard", failureReason: "lane_scope_mismatch"},
@@ -135,6 +137,9 @@ func TestReviewQuorumWorkflow(t *testing.T) {
 					laneOutput.FindingsCount = 0
 					laneOutput.Findings = []reviewquorum.Finding{}
 				}
+				if tc.name == "rejected with blocked peer" && i == 0 {
+					laneOutput.Verdict = "fail"
+				}
 				metadata := map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass}
 				if i == 1 {
 					for retry := range tc.retries {
@@ -192,16 +197,23 @@ func TestReviewQuorumWorkflow(t *testing.T) {
 						laneOutput.Verdict = "fail"
 					case "blocked output":
 						laneOutput.Verdict, laneOutput.FailureClass, laneOutput.FailureReason = "blocked", "transient", "rate_limited"
+					case "blocked with mutation":
+						laneOutput.Verdict, laneOutput.FailureClass, laneOutput.FailureReason = "blocked", "transient", "rate_limited"
+						laneOutput.MutationsDelta.Changed = []reviewquorum.StatusEntry{{Path: "a.go", Status: "M"}}
 					case "blocked without failure":
 						laneOutput.Verdict = "blocked"
 					case "shared session":
 						sessionID = sessions[0]
 					case "missing session record":
 						sessionID = "missing-session-record"
-					case "hard failure", "unavailable provider":
+					case "hard failure":
 						metadata[beadmeta.OutcomeMetadataKey] = beadmeta.OutcomeFail
 						metadata[beadmeta.FailureClassMetadataKey] = tc.failureClass
 						metadata[beadmeta.FailureReasonMetadataKey] = tc.failureReason
+					case "unavailable provider", "rejected with blocked peer":
+						metadata[beadmeta.OutcomeMetadataKey] = beadmeta.OutcomeFail
+						metadata[beadmeta.FailureClassMetadataKey] = reviewquorum.FailureClassTransient
+						metadata[beadmeta.FailureReasonMetadataKey] = "provider_unavailable"
 					}
 				}
 				output, err := json.Marshal(laneOutput)
@@ -260,7 +272,7 @@ func TestReviewQuorumWorkflow(t *testing.T) {
 			if tc.verdict == reviewquorum.VerdictBlocked && summary.ReadOnlyEnforcement.Passed {
 				t.Fatal("incomplete coverage cannot prove read-only enforcement")
 			}
-			if tc.name == "reported mutation" {
+			if tc.name == "reported mutation" || tc.name == "blocked with mutation" {
 				lane := summary.Lanes[1]
 				wantChanges := []reviewquorum.StatusEntry{{Path: "a.go", Status: "M"}}
 				if !slices.Equal(lane.MutationsDelta.Changed, wantChanges) || !lane.ReadOnlyEnforcement.Observed || len(lane.Evidence) == 0 {
@@ -269,6 +281,10 @@ func TestReviewQuorumWorkflow(t *testing.T) {
 				if len(lane.Findings) != 0 {
 					t.Fatalf("blocked lane contributed unverified findings: %+v", lane.Findings)
 				}
+			}
+			if tc.name == "rejected with blocked peer" &&
+				(len(summary.Findings) != 1 || !slices.Equal(summary.Findings[0].Lanes, []string{"correctness"})) {
+				t.Fatalf("verified rejection findings lost their provenance: %+v", summary.Findings)
 			}
 			if tc.name == "hard failure" || tc.name == "unavailable provider" {
 				if len(summary.Lanes) != 2 || summary.Lanes[1].AttemptBeadID != terminalAttemptIDs[1] || summary.Lanes[1].SessionID != sessions[1] {
