@@ -1,8 +1,10 @@
 package readywork
 
 import (
+	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -144,4 +146,98 @@ func TestReadyArmWithholdsAStepWhoseInputCarriesADispatchHold(t *testing.T) {
 			t.Fatalf("ready = %v leaves out the plain ready row %s", got, plain.ID)
 		}
 	})
+}
+
+// judgeStep judges f.step with a fresh admission at now.
+func judgeStep(t *testing.T, f inputFixture, now time.Time) InputVerdict {
+	t.Helper()
+	step, err := f.graph.Get(f.step.ID)
+	if err != nil {
+		t.Fatalf("reading step %s: %v", f.step.ID, err)
+	}
+	v, err := NewInputAdmission(f.legs, func() time.Time { return now }).Judge(context.Background(), step)
+	if err != nil {
+		t.Fatalf("Judge(%s): %v", f.step.ID, err)
+	}
+	return v
+}
+
+// TestInputAdmissionWithholdsADeferredOrBlockedInputUntilItLifts pins AC-9:
+// an otherwise admissible member that is deferred (a deferred status, a future
+// defer_until, IndefinitelyDeferred) or that bd records as blocked withholds
+// the step, with that reason, and the step is admitted again once the
+// deferral lifts or the status returns to open, with no write to the workflow.
+func TestInputAdmissionWithholdsADeferredOrBlockedInputUntilItLifts(t *testing.T) {
+	now := time.Now()
+	later := now.Add(time.Hour)
+	reopen := func(t *testing.T, f inputFixture, id string) time.Time {
+		mustUpdateStatus(t, f.work, id, "open")
+		return now
+	}
+	cases := []struct {
+		name   string
+		member beads.Bead
+		setup  func(t *testing.T, f inputFixture, id string)
+		reason InputHoldReason
+		lift   func(t *testing.T, f inputFixture, id string) time.Time
+	}{
+		{
+			name:   "deferred status",
+			member: beads.Bead{Title: "input"},
+			setup:  func(t *testing.T, f inputFixture, id string) { mustUpdateStatus(t, f.work, id, "deferred") },
+			reason: InputHoldDeferred,
+			lift:   reopen,
+		},
+		{
+			name:   "future defer_until",
+			member: beads.Bead{Title: "input", DeferUntil: &later},
+			reason: InputHoldDeferred,
+			lift: func(*testing.T, inputFixture, string) time.Time {
+				return later.Add(time.Minute)
+			},
+		},
+		{
+			name:   "indefinitely deferred",
+			member: beads.Bead{Title: "input", IndefinitelyDeferred: true},
+			reason: InputHoldDeferred,
+			lift:   reopen,
+		},
+		{
+			name:   "bd blocked status",
+			member: beads.Bead{Title: "input", SourceStatus: "blocked"},
+			reason: InputHoldBlocked,
+			lift:   reopen,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, members := newInputFixture(t, false, tc.member)
+			id := members[0].ID
+			if tc.setup != nil {
+				tc.setup(t, f, id)
+			}
+			v := judgeStep(t, f, now)
+			if !v.Withheld || v.Reason != tc.reason || v.MemberID != id {
+				t.Fatalf("Judge(step) = %+v; want withheld by %s with reason %s", v, id, tc.reason)
+			}
+			if got := readIDs(t, f.legs, Query{}); slices.Contains(got, f.step.ID) {
+				t.Fatalf("ready = %v serves step %s whose input %s is %s", got, f.step.ID, id, tc.reason)
+			}
+			before, err := f.graph.Get(f.step.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := tc.lift(t, f, id)
+			if v := judgeStep(t, f, at); v.Withheld {
+				t.Fatalf("after the %s lifted, Judge(step) = %+v; want admitted", tc.name, v)
+			}
+			after, err := f.graph.Get(f.step.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.Revision != before.Revision || after.Status != "open" {
+				t.Fatalf("step %s changed from %+v to %+v; admission must write nothing", f.step.ID, before, after)
+			}
+		})
+	}
 }

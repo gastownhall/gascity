@@ -20,6 +20,11 @@ const (
 	// InputHoldDispatch: a member carries a canonical dispatch-hold label
 	// (beadmeta.HasDispatchHold).
 	InputHoldDispatch InputHoldReason = "dispatch_hold"
+	// InputHoldDeferred: a member is deferred (a deferred status, a future
+	// defer_until, or a store-recorded deferral; beads.IsDeferred).
+	InputHoldDeferred InputHoldReason = "deferred"
+	// InputHoldBlocked: the store records a member's status as blocked.
+	InputHoldBlocked InputHoldReason = "blocked"
 )
 
 // InputVerdict is InputAdmission's judgment of one row. The zero value admits.
@@ -169,7 +174,7 @@ func (a *InputAdmission) readRoot(ctx context.Context, rootID string, row beads.
 		if convoy.IsTerminalStatus(m.Status) {
 			continue
 		}
-		if reason := memberHold(m); reason != "" {
+		if reason := memberHold(m, a.now()); reason != "" {
 			v := admit
 			v.Withheld, v.Reason, v.MemberID = true, reason, m.ID
 			return v, nil
@@ -179,10 +184,15 @@ func (a *InputAdmission) readRoot(ctx context.Context, rootID string, row beads.
 }
 
 // memberHold is the hold a non-closed input member places on its own, from
-// its row alone, or "" when it places none.
-func memberHold(m beads.Bead) InputHoldReason {
-	if beadmeta.HasDispatchHold(m.Labels) {
+// its row alone at now, or "" when it places none.
+func memberHold(m beads.Bead, now time.Time) InputHoldReason {
+	switch {
+	case beadmeta.HasDispatchHold(m.Labels):
 		return InputHoldDispatch
+	case m.Status == "deferred", m.SourceStatus == "deferred", beads.IsDeferred(m, now):
+		return InputHoldDeferred
+	case m.SourceStatus == "blocked":
+		return InputHoldBlocked
 	}
 	return ""
 }
