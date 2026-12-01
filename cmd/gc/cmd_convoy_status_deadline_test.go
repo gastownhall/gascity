@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -321,5 +324,53 @@ func TestConvoyStatusTimeoutNamesTheFallbackReason(t *testing.T) {
 				t.Errorf("stderr missing %q:\n%s", tc.want, got.stderr)
 			}
 		})
+	}
+}
+
+// TestConvoyStatusJSONTimeoutWritesOnlyTheFailureDocument pins that a timed-out
+// gc convoy status --json, run end to end, exits non-zero and leaves stdout
+// holding exactly the standard command_failed document: a scripted caller
+// never parses a convoy payload out of a failed read.
+func TestConvoyStatusJSONTimeoutWritesOnlyTheFailureDocument(t *testing.T) {
+	cityDir := t.TempDir()
+	clearInheritedBeadsEnv(t)
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+	t.Setenv("GC_CITY", cityDir)
+	t.Setenv("GC_CITY_PATH", "")
+	t.Setenv("GC_CITY_ROOT", "")
+	t.Setenv("GC_DEBUG", "")
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	prevClient := convoyStatusAPIClient
+	convoyStatusAPIClient = func(string) (*api.Client, string) { return nil, "controller-down" }
+	t.Cleanup(func() { convoyStatusAPIClient = prevClient })
+	abandoned := stubLocalReadDeadline(t)
+	blockedStoreFactory(t, abandoned, func() (beads.StoreOpenResult, error) {
+		return beads.StoreOpenResult{}, errors.New("released after the test")
+	})
+
+	got := runConvoyStatusBounded(t, func(stdout, stderr io.Writer) int {
+		return run([]string{"convoy", "status", "tc-1", "--json"}, stdout, stderr)
+	})
+
+	if got.code == 0 {
+		t.Fatalf("exit = 0, want non-zero; stdout=%q stderr=%q", got.stdout, got.stderr)
+	}
+	if !strings.Contains(got.stderr, "timed out after ") {
+		t.Fatalf("the local leg did not time out:\n%s", got.stderr)
+	}
+	dec := json.NewDecoder(strings.NewReader(got.stdout))
+	dec.DisallowUnknownFields()
+	var doc jsonSchemaErrorPayload
+	if err := dec.Decode(&doc); err != nil {
+		t.Fatalf("stdout is not one command_failed document: %v\n%s", err, got.stdout)
+	}
+	if dec.More() {
+		t.Fatalf("stdout holds more than the failure document:\n%s", got.stdout)
+	}
+	if doc.OK || doc.Error.Code != "command_failed" || doc.Error.ExitCode != got.code {
+		t.Fatalf("failure document = %+v, want ok=false, code command_failed, exit_code %d", doc, got.code)
 	}
 }
