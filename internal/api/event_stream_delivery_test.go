@@ -525,3 +525,118 @@ func TestCityEventStreamDoesNotSilentlyDropEventsForCursorAboveHead(t *testing.T
 		})
 	}
 }
+
+// TestCityEventStreamNoResetForHonorableCursor pins that a cursor the log can
+// honor resumes exactly as before stream_reset existed: no reset frame, and
+// the same seqs and SSE ids.
+func TestCityEventStreamNoResetForHonorableCursor(t *testing.T) {
+	for _, tc := range []struct {
+		name, query string
+		want        []string
+	}{
+		{name: "cursor equal to head", query: "?after_seq=2", want: []string{"3", "4", "5"}},
+		{name: "cursor below head", query: "?after_seq=1", want: []string{"2", "3", "4", "5"}},
+		{name: "cursor zero replays history", query: "?after_seq=0", want: []string{"1", "2", "3", "4", "5"}},
+		{name: "head-start", query: "", want: []string{"3", "4", "5"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := newFakeState(t)
+			recorder := newTestEventRecorder(t, state)
+			for i := range 2 {
+				recorder.Record(events.Event{Type: events.BeadUpdated, Actor: "test", Subject: fmt.Sprintf("old-%d", i)})
+			}
+			frames := resumeCityEventStream(t, state, recorder, tc.query, "", 3, func(f []cityStreamFrame) bool {
+				return len(f) >= len(tc.want)
+			})
+			var ids []string
+			for _, f := range frames {
+				if f.Event != "event" {
+					t.Fatalf("unexpected %s frame for an honorable cursor: %+v", f.Event, f)
+				}
+				ids = append(ids, f.ID)
+			}
+			if strings.Join(ids, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("event ids = %v, want %v", ids, tc.want)
+			}
+		})
+	}
+}
+
+// latestSeqFailingProvider is an event provider whose LatestSeq fails while
+// Watch still works, and which reports whether Watch was called.
+type latestSeqFailingProvider struct {
+	events.Provider
+	mu      sync.Mutex
+	watched bool
+}
+
+func (p *latestSeqFailingProvider) LatestSeq() (uint64, error) {
+	return 0, fmt.Errorf("latest seq unavailable")
+}
+
+func (p *latestSeqFailingProvider) Watch(ctx context.Context, afterSeq uint64) (events.Watcher, error) {
+	p.mu.Lock()
+	p.watched = true
+	p.mu.Unlock()
+	return p.Provider.Watch(ctx, afterSeq)
+}
+
+func (p *latestSeqFailingProvider) wasWatched() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.watched
+}
+
+// A resume cursor the stream cannot check against the log's head fails closed,
+// like the head-start path: the stream ends without watching or sending
+// anything, rather than falling back to the unchecked cursor.
+func TestCityEventStreamResumeFailsClosedWhenHeadUnreadable(t *testing.T) {
+	state := newFakeState(t)
+	prov := &latestSeqFailingProvider{Provider: events.NewFake()}
+	state.eventProv = prov
+
+	mux := NewSupervisorMux(&singleStateResolver{state: state}, nil, false, "test", "", time.Now()).
+		WithAnyHostAllowed()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet,
+		"/v0/city/"+state.cityName+"/events/stream?after_seq=50", nil).WithContext(ctx)
+	rec := newStreamRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mux.Handler().ServeHTTP(rec, req)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		<-done
+		t.Fatalf("stream stayed open although the log's head could not be read; body: %q", rec.body())
+	}
+	if prov.wasWatched() {
+		t.Fatal("stream watched the log with an unchecked resume cursor")
+	}
+	if frames := parseCityStreamFrames(rec.body()); len(frames) != 0 {
+		t.Fatalf("stream sent frames after failing closed: %+v", frames)
+	}
+}
+
+// A cursor against an empty log resets to seq 0: the reset frame carries no
+// id line (as no frame with seq 0 does), and the log's first event follows.
+func TestCityEventStreamResetEmptyLog(t *testing.T) {
+	state := newFakeState(t)
+	recorder := newTestEventRecorder(t, state)
+	frames := resumeCityEventStream(t, state, recorder, "?after_seq=5", "", 1, func(f []cityStreamFrame) bool {
+		return len(f) >= 2
+	})
+	if len(frames) < 2 {
+		t.Fatalf("frames = %+v, want a stream_reset then event 1", frames)
+	}
+	const wantData = `{"reason":"cursor_ahead","requested_seq":5,"resume_seq":0,"head_seq":0}`
+	if f := frames[0]; f.Event != "stream_reset" || f.ID != "" || f.Data != wantData {
+		t.Fatalf("first frame = %+v, want stream_reset with no id and data %s", f, wantData)
+	}
+	if f := frames[1]; f.Event != "event" || f.ID != "1" {
+		t.Fatalf("second frame = %+v, want event 1", f)
+	}
+}
