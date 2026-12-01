@@ -65,6 +65,10 @@ archives:
     format_overrides:
       - goos: windows
         formats: [zip]
+    # Windows archives carry gc.exe and gc-write-mint.exe; Linux/darwin add
+    # gc-osc7501, which GoReleaser otherwise refuses as a per-platform count
+    # mismatch.
+    allow_different_binary_count: true
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
 
 checksum:
