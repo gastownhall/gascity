@@ -6749,3 +6749,32 @@ func (r *bdArgvRecorder) subcommand(sub string) [][]string {
 func bdRowJSON(id, status string, ephemeral bool) string {
 	return fmt.Sprintf(`{"id":%q,"title":%q,"status":%q,"issue_type":"task","created_at":"2026-05-01T00:00:00Z","ephemeral":%t}`, id, id, status, ephemeral)
 }
+
+// TestBdStoreListBlankIDsReadNothingWithoutBd pins that an id read naming
+// only blank ids returns empty without running bd in every tier mode: bd
+// reads an empty --id as no filter, so sending one would read the whole set.
+func TestBdStoreListBlankIDsReadNothingWithoutBd(t *testing.T) {
+	for _, tier := range []struct {
+		name string
+		mode beads.TierMode
+	}{
+		{"issues", beads.TierIssues},
+		{"both", beads.TierBoth},
+		{"wisps", beads.TierWisps},
+	} {
+		t.Run(tier.name, func(t *testing.T) {
+			runner := func(_, name string, args ...string) ([]byte, error) {
+				t.Errorf("List ran %s %q, want no bd call for blank ids", name, args)
+				return nil, fmt.Errorf("unexpected bd call")
+			}
+			s := beads.NewBdStore("/city", runner)
+			got, err := s.List(beads.ListQuery{IDs: []string{"", "  "}, TierMode: tier.mode, IncludeClosed: true})
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if len(got) != 0 {
+				t.Fatalf("List = %+v, want empty", got)
+			}
+		})
+	}
+}

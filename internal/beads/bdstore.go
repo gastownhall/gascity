@@ -3000,7 +3000,14 @@ func (s *BdStore) List(query ListQuery) ([]Bead, error) {
 
 // listByTier runs the query against bd. It is the body List wraps, so the
 // empty-result notice has exactly one place to sit across all three tier modes.
+//
+// An id read whose ids are all blank names no row, and returns empty without
+// running bd: bd reads an empty --id as no filter, so the read it would send
+// is the whole set.
 func (s *BdStore) listByTier(query ListQuery) ([]Bead, error) {
+	if len(query.IDs) > 0 && len(normalizeBdListIDs(query.IDs)) == 0 {
+		return []Bead{}, nil
+	}
 	switch query.TierMode {
 	case TierWisps:
 		return s.listWispsTier(query)
@@ -3374,7 +3381,7 @@ func (s *BdStore) listTierPair(listQ, ephemeralQ ListQuery) tierPairResult {
 // and no_history flags, and applyListQuery makes the same Go-side cut either
 // way.
 func bdListAnswersEphemeralTier(q ListQuery) bool {
-	return len(q.IDs) > 0 && q.IncludesClosed() && bdListShouldIncludeTemplates(q)
+	return len(normalizeBdListIDs(q.IDs)) > 0 && q.IncludesClosed() && bdListShouldIncludeTemplates(q)
 }
 
 // listEphemeral reads only ephemeral rows using `bd query "ephemeral=true AND
