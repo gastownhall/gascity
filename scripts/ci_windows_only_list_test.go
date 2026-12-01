@@ -13,6 +13,11 @@ import (
 
 const windowsOnlyListPath = ".github/windows-lane/test-windows-only.txt"
 
+// emptyListNotice matches a branch on an empty selection whose body appends a
+// line to the raw log (Tee-Object -FilePath $log -Append), the same way the go
+// test output reaches the job log and the artifact.
+var emptyListNotice = regexp.MustCompile(`(?s)if\s*\(\s*\$selections\.Count\s+-eq\s+0\s*\)\s*\{[^}]*Tee-Object\s+-FilePath\s+\$log\s+-Append[^}]*\}`)
+
 func windowsOnlyStepProblems(job ciCriticalPathJob) []string {
 	var problems []string
 	allowlist, selected, upload := -1, -1, -1
@@ -51,6 +56,11 @@ func windowsOnlyStepProblems(job ciCriticalPathJob) []string {
 	verifier := regexp.MustCompile(`\bverify(?:\s|$)`)
 	if !selector.MatchString(command) || !verifier.MatchString(command) {
 		problems = append(problems, "step must run both the selector and the verifier")
+	}
+	// An empty list selects nothing, so the step has to say so itself, into the
+	// raw log the upload retains: the selector prints nothing for it.
+	if !emptyListNotice.MatchString(command) {
+		problems = append(problems, "step must print an empty-list notice into the raw log")
 	}
 	invocations := nativeWindowsInvocations(ciCriticalPathJob{Steps: []ciCriticalPathStep{step}})
 	if len(invocations) != 1 {
@@ -122,6 +132,9 @@ func windowsOnlyWorkflowFixture() ciCriticalPathJob {
 		{Name: "Test the Windows allowlist"},
 		{Name: "Test the Windows-only list", If: ghNotCancelled, Run: `$log = 'windows-native.log'
 $selections = go run ./scripts/windows-only-tests select --list .github/windows-lane/test-windows-only.txt
+if ($selections.Count -eq 0) {
+  'windows-only-tests: the Windows-only list is empty; nothing to run' | Tee-Object -FilePath $log -Append
+}
 foreach ($selection in $selections) {
   go test -count=1 -v -run $regex $package 2>&1 | Tee-Object -FilePath $log -Append
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -150,6 +163,12 @@ func TestWindowsOnlyWorkflowPolicyRejectsMutations(t *testing.T) {
 		{"before_allowlist", "follow the allowlist", func(j *ciCriticalPathJob) { j.Steps[0], j.Steps[1] = j.Steps[1], j.Steps[0] }},
 		{"skip_on_failure", "earlier test failure", func(j *ciCriticalPathJob) { j.Steps[1].If = "" }},
 		{"wrong_log", "uploaded raw log", func(j *ciCriticalPathJob) { j.Steps[2].With["path"] = "unrelated.log" }},
+		{"drop_empty_notice", "empty-list notice", func(j *ciCriticalPathJob) {
+			j.Steps[1].Run = strings.Replace(j.Steps[1].Run, "Tee-Object -FilePath $log -Append\n}", "Out-Null\n}", 1)
+		}},
+		{"drop_notice_branch", "empty-list notice", func(j *ciCriticalPathJob) {
+			j.Steps[1].Run = strings.Replace(j.Steps[1].Run, "$selections.Count -eq 0", "$selections.Count -eq 1", 1)
+		}},
 		{"drop_verifier", "selector and the verifier", func(j *ciCriticalPathJob) { j.Steps[1].Run = strings.ReplaceAll(j.Steps[1].Run, "verify", "omitted") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
