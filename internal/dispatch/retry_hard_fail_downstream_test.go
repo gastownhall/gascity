@@ -411,3 +411,46 @@ func TestRetryHardFailFinalizesWorkflowFailed(t *testing.T) {
 		t.Fatalf("parent gc.failure_class = %q, want transient", got)
 	}
 }
+
+// requireNoRetryHardFailSkips asserts no workflow member carries the retry
+// hard-fail skip close reason.
+func requireNoRetryHardFailSkips(t *testing.T, store beads.Store, rootID string) {
+	t.Helper()
+	members, err := molecule.ListSubtree(beadstest.GraphMolecule(store), rootID)
+	if err != nil {
+		t.Fatalf("listing molecule members: %v", err)
+	}
+	for _, member := range members {
+		if member.Metadata["close_reason"] == retryHardFailSkippedCloseReason {
+			t.Fatalf("%s (%s) was skipped by a retry hard-fail:\n%s", member.ID, member.Metadata[beadmeta.StepRefMetadataKey], memberReport(t, store, rootID))
+		}
+	}
+}
+
+// requireClosedPass asserts the step's member closed gc.outcome=pass.
+func requireClosedPass(t *testing.T, store beads.Store, rootID, step string) {
+	t.Helper()
+	got := mustGetBead(t, store, retryDownstreamStep(t, store, rootID, step).ID)
+	if got.Status != "closed" || got.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomePass {
+		t.Fatalf("%s = status %q outcome %q, want closed/pass:\n%s", step, got.Status, got.Metadata[beadmeta.OutcomeMetadataKey], memberReport(t, store, rootID))
+	}
+}
+
+// TestRetrySoftFailLeavesDownstreamRunning: an exhausted on_exhausted=soft_fail
+// retry closes pass, so nothing is skipped, its dependents run, and the
+// workflow passes.
+func TestRetrySoftFailLeavesDownstreamRunning(t *testing.T) {
+	store := beads.NewMemStore()
+	rootID := cookRetryDownstream(t, store, retryDownstreamShape{maxAttempts: 1, onExhausted: beadmeta.DispositionSoftFail})
+
+	driveRetryDownstream(t, store, rootID, draftAttemptFails(beadmeta.FailureClassTransient))
+
+	requireNoRetryHardFailSkips(t, store, rootID)
+	control := mustGetBead(t, store, retryDownstreamStep(t, store, rootID, "draft").ID)
+	if got := control.Metadata[beadmeta.FinalDispositionMetadataKey]; got != beadmeta.DispositionSoftFail {
+		t.Fatalf("draft gc.final_disposition = %q, want soft_fail", got)
+	}
+	requireClosedPass(t, store, rootID, "review")
+	requireClosedPass(t, store, rootID, "publish")
+	requireRootOutcome(t, store, rootID, beadmeta.OutcomePass)
+}
