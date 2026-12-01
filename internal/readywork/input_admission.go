@@ -12,6 +12,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/convoy"
+	"github.com/gastownhall/gascity/internal/molecule"
 )
 
 // InputHoldReason names why InputAdmission withholds a row.
@@ -91,8 +92,9 @@ type InputAdmission struct {
 	legs []Leg
 	now  func() time.Time
 
-	mu    sync.Mutex
-	roots map[string]rootAdmission
+	mu       sync.Mutex
+	roots    map[string]rootAdmission
+	teardown map[string]func(beads.Bead) bool
 }
 
 // rootAdmission is one root's memoized judgment.
@@ -109,7 +111,12 @@ func NewInputAdmission(legs []Leg, now func() time.Time) *InputAdmission {
 	if now == nil {
 		now = time.Now
 	}
-	return &InputAdmission{legs: legs, now: now, roots: make(map[string]rootAdmission)}
+	return &InputAdmission{
+		legs:     legs,
+		now:      now,
+		roots:    make(map[string]rootAdmission),
+		teardown: make(map[string]func(beads.Bead) bool),
+	}
 }
 
 // WorkflowRootID is the workflow root a row's input is judged by: its
@@ -129,17 +136,66 @@ func WorkflowRootID(row beads.Bead) string {
 }
 
 // Judge judges row. Only an open row of a workflow is judged; every other row
-// is admitted without a read. A read failure is returned, never folded into a
-// verdict: the caller's own error policy decides what it means.
+// is admitted without a read. A control-kind row (beadmeta.IsControlKind) and
+// a teardown-tail member are admitted too, so finalization, cancellation and
+// teardown complete under a held input. A read failure is returned, never
+// folded into a verdict: the caller's own error policy decides what it means.
 func (a *InputAdmission) Judge(ctx context.Context, row beads.Bead) (InputVerdict, error) {
 	if a == nil || row.Status != "open" {
 		return InputVerdict{}, nil
 	}
 	rootID := WorkflowRootID(row)
-	if rootID == "" {
+	if rootID == "" || beadmeta.IsControlKind(row.Metadata[beadmeta.KindMetadataKey]) {
 		return InputVerdict{}, nil
 	}
-	return a.judgeRoot(ctx, rootID, row)
+	verdict, err := a.judgeRoot(ctx, rootID, row)
+	if err != nil || !verdict.Withheld {
+		return verdict, err
+	}
+	tail, err := a.teardownTail(ctx, rootID, row)
+	if err != nil {
+		return InputVerdict{RootID: rootID}, fmt.Errorf("reading the teardown tail of workflow %s: %w", rootID, err)
+	}
+	if tail {
+		return InputVerdict{RootID: rootID}, nil
+	}
+	return verdict, nil
+}
+
+// teardownTail reports whether row is a teardown-tail member of workflow
+// rootID (molecule.TeardownTailExclusionFromMembers): it carries
+// gc.scope_role=teardown, or shares a teardown member's step id. The step-id
+// arm reads the workflow's members once per root, from the leg that holds the
+// root, and only for a row that would otherwise be withheld.
+func (a *InputAdmission) teardownTail(ctx context.Context, rootID string, row beads.Bead) (bool, error) {
+	if row.Metadata[beadmeta.ScopeRoleMetadataKey] == beadmeta.ScopeRoleTeardown {
+		return true, nil
+	}
+	if strings.TrimSpace(row.Metadata[beadmeta.StepIDMetadataKey]) == "" {
+		return false, nil
+	}
+	a.mu.Lock()
+	exclude, ok := a.teardown[rootID]
+	a.mu.Unlock()
+	if !ok {
+		root, err := a.locate(ctx, rootID)
+		if err != nil {
+			return false, err
+		}
+		members, err := beads.LiveFor(a.legs[root.leg].Store).List(beads.ListQuery{
+			Metadata:      map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
+			IncludeClosed: true,
+			TierMode:      beads.FederatedReadTier,
+		})
+		if err != nil {
+			return false, fmt.Errorf("%s store: listing workflow members: %w", a.legs[root.leg].Label, err)
+		}
+		exclude = molecule.TeardownTailExclusionFromMembers(members)
+		a.mu.Lock()
+		a.teardown[rootID] = exclude
+		a.mu.Unlock()
+	}
+	return exclude(row), nil
 }
 
 // judgeRoot judges the input of workflow rootID, memoized per root. row is

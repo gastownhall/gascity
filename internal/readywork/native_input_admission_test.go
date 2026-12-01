@@ -408,3 +408,36 @@ func TestInputAdmissionAdmitsAbsenceAndWithholdsAmbiguity(t *testing.T) {
 		}
 	})
 }
+
+// TestInputAdmissionExemptsControlAndTeardownRows pins AC-8: under a held
+// input, the workflow's control-kind rows and its teardown-tail members
+// (gc.scope_role=teardown, and any row sharing a teardown member's step id)
+// are admitted, so finalization and teardown run as they would without the
+// hold, while an ordinary step stays withheld.
+func TestInputAdmissionExemptsControlAndTeardownRows(t *testing.T) {
+	forEachCity(t, func(t *testing.T, split bool) {
+		f, _ := newInputFixture(t, split, beads.Bead{Title: "input", Labels: []string{beadmeta.HoldExternalLabel}})
+		var exempt []string
+		for _, kind := range beadmeta.ControlKinds {
+			exempt = append(exempt, f.addStep(t, map[string]string{beadmeta.KindMetadataKey: kind}).ID)
+		}
+		teardownSpec := f.addStep(t, map[string]string{beadmeta.ScopeRoleMetadataKey: beadmeta.ScopeRoleTeardown, beadmeta.StepIDMetadataKey: "cleanup"})
+		mustUpdateStatus(t, f.graph, teardownSpec.ID, "in_progress")
+		attempt := f.addStep(t, map[string]string{beadmeta.StepIDMetadataKey: "cleanup"})
+		teardown := f.addStep(t, map[string]string{beadmeta.ScopeRoleMetadataKey: beadmeta.ScopeRoleTeardown})
+		exempt = append(exempt, attempt.ID, teardown.ID)
+		work := f.addStep(t, map[string]string{beadmeta.StepIDMetadataKey: "work"})
+
+		got := readIDs(t, f.legs, Query{})
+		for _, id := range exempt {
+			if !slices.Contains(got, id) {
+				t.Errorf("ready = %v leaves out exempt row %s under a held input", got, id)
+			}
+		}
+		for _, id := range []string{f.step.ID, work.ID} {
+			if slices.Contains(got, id) {
+				t.Errorf("ready = %v serves ordinary step %s under a held input", got, id)
+			}
+		}
+	})
+}
