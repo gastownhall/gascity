@@ -1,0 +1,125 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+)
+
+// convoyStatusTestDeadline is the localReadDeadline these tests run under, and
+// convoyStatusReturnSlack how far past it a bounded leg may still return.
+const (
+	convoyStatusTestDeadline = 50 * time.Millisecond
+	convoyStatusReturnSlack  = 5 * time.Second
+)
+
+// stubLocalReadDeadline sets localReadDeadline to convoyStatusTestDeadline for
+// the test and returns a channel closed once an abandoned local read leg has
+// finished.
+func stubLocalReadDeadline(t *testing.T) <-chan struct{} {
+	t.Helper()
+	prevDeadline, prevAfter := localReadDeadline, afterAbandonedLocalRead
+	abandoned := make(chan struct{})
+	var once sync.Once
+	localReadDeadline = convoyStatusTestDeadline
+	afterAbandonedLocalRead = func() { once.Do(func() { close(abandoned) }) }
+	t.Cleanup(func() { localReadDeadline, afterAbandonedLocalRead = prevDeadline, prevAfter })
+	return abandoned
+}
+
+// blockedStoreFactory replaces openStoreFactoryForCity with one that counts
+// each open and blocks it until the test ends, then answers it with late. At
+// cleanup it releases the blocked opens and waits (bounded) for the abandoned
+// leg to finish before the factory is restored.
+func blockedStoreFactory(t *testing.T, abandoned <-chan struct{}, late func() (beads.StoreOpenResult, error)) (opens *atomic.Int32, release func()) {
+	t.Helper()
+	opens = &atomic.Int32{}
+	gate := make(chan struct{})
+	var once sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	restore := openStoreFactoryForCity
+	openStoreFactoryForCity = func(context.Context, beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
+		opens.Add(1)
+		<-gate
+		return late()
+	}
+	t.Cleanup(func() {
+		release()
+		select {
+		case <-abandoned:
+		case <-time.After(convoyStatusReturnSlack):
+		}
+		openStoreFactoryForCity = restore
+	})
+	return opens, release
+}
+
+// boundedConvoyStatusRun is one routeConvoyStatus call's result.
+type boundedConvoyStatusRun struct {
+	code    int
+	stdout  string
+	stderr  string
+	elapsed time.Duration
+}
+
+// runConvoyStatusBounded runs route with fresh writers and fails the test when
+// it has not returned within the test deadline plus convoyStatusReturnSlack.
+func runConvoyStatusBounded(t *testing.T, route func(stdout, stderr io.Writer) int) boundedConvoyStatusRun {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	start := time.Now()
+	done := make(chan int, 1)
+	go func() { done <- route(&stdout, &stderr) }()
+	select {
+	case code := <-done:
+		return boundedConvoyStatusRun{code: code, stdout: stdout.String(), stderr: stderr.String(), elapsed: time.Since(start)}
+	case <-time.After(convoyStatusTestDeadline + convoyStatusReturnSlack):
+		t.Fatalf("gc convoy status local leg did not return within %s of a %s deadline", convoyStatusReturnSlack, convoyStatusTestDeadline)
+		return boundedConvoyStatusRun{}
+	}
+}
+
+// TestConvoyStatusLocalLegTimesOutOnBlockedStoreOpen pins #5715: the local leg
+// of gc convoy status, the steady state of a supervisor-managed city with no
+// [api] port, must give up on a store open that never returns and say so,
+// instead of wedging silently with nothing on stdout or stderr.
+func TestConvoyStatusLocalLegTimesOutOnBlockedStoreOpen(t *testing.T) {
+	cityPath := writeConvoyTestCity(t)
+	t.Setenv("GC_DEBUG", "")
+	abandoned := stubLocalReadDeadline(t)
+	opens, _ := blockedStoreFactory(t, abandoned, func() (beads.StoreOpenResult, error) {
+		return beads.StoreOpenResult{}, errors.New("released after the test")
+	})
+
+	got := runConvoyStatusBounded(t, func(stdout, stderr io.Writer) int {
+		return routeConvoyStatus(cityPath, "gc-1", nil, "controller-down", false, stdout, stderr)
+	})
+
+	if got.code != 1 {
+		t.Fatalf("exit = %d, want 1; stderr=%q", got.code, got.stderr)
+	}
+	if got.stdout != "" {
+		t.Errorf("stdout = %q, want nothing", got.stdout)
+	}
+	if opens.Load() == 0 {
+		t.Fatal("the local leg never reached the store factory")
+	}
+	for _, want := range []string{
+		"gc convoy status:",
+		"timed out after " + convoyStatusTestDeadline.String(),
+		"while opening store " + cityPath,
+		"route=fallback reason=controller-down",
+	} {
+		if !strings.Contains(got.stderr, want) {
+			t.Errorf("stderr missing %q:\n%s", want, got.stderr)
+		}
+	}
+}
