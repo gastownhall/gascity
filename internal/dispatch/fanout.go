@@ -62,6 +62,11 @@ func processFanout(store beads.GraphStore, bead beads.Bead, opts ProcessOptions)
 	if err != nil {
 		return ControlResult{}, fmt.Errorf("%s: resolving source step %q: %w", bead.ID, sourceRef, err)
 	}
+	// A scope body closed out of band has no verdict yet, so it is neither a
+	// pass nor a failure: the fanout waits for its scope to record one.
+	if beadmeta.ScopeBodyAwaitingVerdict(source.Metadata) {
+		return ControlResult{}, fmt.Errorf("%w: %s: source %s is a scope body closed without a verdict", ErrControlPending, bead.ID, source.ID)
+	}
 	if beadOutcomeFailed(source) {
 		return closeScopedControl(store, bead.ID, map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomeFail}, "fanout-fail", opts)
 	}

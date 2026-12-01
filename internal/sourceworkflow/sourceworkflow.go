@@ -27,6 +27,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/closeorder"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/coordclass"
+	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
@@ -678,19 +679,29 @@ func CloseWorkflowSubtreeAs(store beads.MoleculeTarget, rootID, outcome, reason 
 // reaches a terminal state — the teardown tail, which by contract runs after
 // the root settles or is canceled (see molecule.TeardownTailExclusion). Callers
 // own the policy; this function only skips.
+//
+// When exclude spares members, a scope body already closed without a
+// gc.outcome verdict (closed out of band) is given this close's outcome as its
+// verdict (molecule.SettleScopeBodiesAwaitingVerdict). The sweep ends the
+// body's scope, and without a verdict the body would withhold the teardown
+// tail the sweep spares. The verdict is written after the descendants close
+// and before the root does, so a failure leaves the root open for a retry to
+// finish the wind-down. A close that spares nothing writes nothing to a closed
+// body: no dependent is left for it to release, and a force-replacement that
+// rolls back restores only the beads it snapshotted open.
 func CloseWorkflowSubtreeAsExcept(store beads.MoleculeTarget, rootID, outcome, reason string, rootExtra map[string]string, exclude func(beads.Bead) bool) (int, error) {
-	ordered, err := orderedOpenWorkflowSubtree(store, rootID, exclude)
+	ordered, unsettledBodies, err := orderedOpenWorkflowSubtree(store, rootID, exclude)
 	if err != nil {
 		return 0, err
-	}
-	if len(ordered) == 0 {
-		return 0, nil
 	}
 	base := map[string]string{
 		beadmeta.OutcomeMetadataKey: outcome,
 		"close_reason":              reason,
 	}
-	if len(rootExtra) == 0 {
+	if len(ordered) == 0 {
+		return 0, molecule.SettleScopeBodiesAwaitingVerdict(store, unsettledBodies, outcome, nil)
+	}
+	if len(rootExtra) == 0 && len(unsettledBodies) == 0 {
 		return store.CloseAll(ordered, base)
 	}
 
@@ -712,7 +723,14 @@ func CloseWorkflowSubtreeAsExcept(store beads.MoleculeTarget, rootID, outcome, r
 		}
 		total += n
 	}
+	if err := molecule.SettleScopeBodiesAwaitingVerdict(store, unsettledBodies, outcome, nil); err != nil {
+		return total, err
+	}
 	if rootOpen {
+		if len(rootExtra) == 0 {
+			n, err := store.CloseAll([]string{rootID}, base)
+			return total + n, err
+		}
 		rootMeta := map[string]string{
 			beadmeta.OutcomeMetadataKey: outcome,
 			"close_reason":              reason,
@@ -769,10 +787,15 @@ func closeRootWithMarker(store beads.MoleculeTarget, rootID string, rootMeta map
 // sorts last. Closed beads are excluded so an already-terminal member keeps its
 // recorded outcome. A non-nil exclude also drops any member it reports true
 // for, even though it is open.
-func orderedOpenWorkflowSubtree(store beads.MoleculeTarget, rootID string, exclude func(beads.Bead) bool) ([]string, error) {
+//
+// When exclude is non-nil it also returns the scope bodies of the subtree
+// that are closed without a gc.outcome verdict
+// (beadmeta.ScopeBodyAwaitingVerdict) and not excluded: a close that spares
+// members owes them its outcome.
+func orderedOpenWorkflowSubtree(store beads.MoleculeTarget, rootID string, exclude func(beads.Bead) bool) ([]string, []beads.Bead, error) {
 	matched, err := ListWorkflowBeads(store, rootID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	byID := make(map[string]beads.Bead, len(matched))
 	for _, bead := range matched {
@@ -814,23 +837,34 @@ func orderedOpenWorkflowSubtree(store beads.MoleculeTarget, rootID string, exclu
 		return cmp.Compare(a.ID, b.ID)
 	})
 	ids := make([]string, 0, len(matched))
+	var unsettledBodies []beads.Bead
 	for _, bead := range matched {
 		// A controller-owned row (a session row, a startup-health episode,
 		// a convergence root) is never a workflow member to close, whatever
 		// gc.root_bead_id or gc.kind it carries: its owner closes it
 		// (mc-dkblm, architecture B).
-		if bead.ID == "" || bead.Status == "closed" || coordclass.ControllerOwned(bead) {
+		if bead.ID == "" || coordclass.ControllerOwned(bead) {
 			continue
 		}
 		if exclude != nil && exclude(bead) {
 			continue
 		}
+		if bead.Status == "closed" {
+			if exclude != nil && beadmeta.ScopeBodyAwaitingVerdict(bead.Metadata) {
+				unsettledBodies = append(unsettledBodies, bead)
+			}
+			continue
+		}
 		ids = append(ids, bead.ID)
 	}
 	if len(ids) == 0 {
-		return nil, nil
+		return nil, unsettledBodies, nil
 	}
-	return closeorder.Order(store, ids)
+	ordered, err := closeorder.Order(store, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	return ordered, unsettledBodies, nil
 }
 
 // CloseSpecSidecarsForRoot closes open generated spec sidecars owned by the

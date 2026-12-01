@@ -431,6 +431,9 @@ func isTeardownTailControl(store beads.MoleculeTarget, bead beads.Bead, rootID s
 func closeSettledControl(store beads.GraphStore, bead beads.Bead, opts ProcessOptions, rootID, rootStoreRef string) (ControlResult, error) {
 	opts.tracef("process-control bead=%s kind=%s close reason=root_settled root=%s store_ref=%s",
 		bead.ID, bead.Metadata[beadmeta.KindMetadataKey], rootID, rootStoreRef)
+	if err := settleStoppedScopeBody(store, bead, rootID, beadmeta.OutcomeSkipped, opts); err != nil {
+		return ControlResult{}, err
+	}
 	closeMetadata := map[string]string{
 		beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped,
 		"close_reason":              controlRootSettledCloseReason,
@@ -448,6 +451,9 @@ func closeSettledControl(store beads.GraphStore, bead beads.Bead, opts ProcessOp
 func closeCanceledControl(store beads.GraphStore, bead beads.Bead, opts ProcessOptions, rootID, rootStoreRef string) (ControlResult, error) {
 	opts.tracef("process-control bead=%s kind=%s close reason=root_canceled root=%s store_ref=%s",
 		bead.ID, bead.Metadata[beadmeta.KindMetadataKey], rootID, rootStoreRef)
+	if err := settleStoppedScopeBody(store, bead, rootID, beadmeta.OutcomeCanceled, opts); err != nil {
+		return ControlResult{}, err
+	}
 	closeMetadata := map[string]string{
 		beadmeta.OutcomeMetadataKey: beadmeta.OutcomeCanceled,
 		"close_reason":              controlRootCanceledCloseReason,
@@ -457,6 +463,44 @@ func closeCanceledControl(store beads.GraphStore, bead beads.Bead, opts ProcessO
 		return ControlResult{}, fmt.Errorf("%s: closing canceled control: %w", bead.ID, err)
 	}
 	return ControlResult{Processed: true, Action: "canceled-workflow"}, nil
+}
+
+// settleStoppedScopeBody records outcome as the verdict of the scope body a
+// scope-check guards, when the workflow stopped and that body was closed out of
+// band without one (beadmeta.ScopeBodyAwaitingVerdict).
+//
+// Under a stopped root the scope-check is closed rather than converged, so its
+// scope never records the body's verdict. A body with no verdict withholds its
+// dependents forever, and they include the teardown tail, which runs because
+// the root stopped. The terminal sweeps settle such a body the same way
+// (molecule.SettleScopeBodiesAwaitingVerdict). This covers the stop that no
+// sweep follows: a root closed by hand, and a run whose cancel marker reaches
+// the dispatcher before the cancel's own sweep. The body is read only for a
+// scope-check under a stopped root, and its verdict is written before the
+// scope-check closes, so a crash in between re-runs to the same result.
+func settleStoppedScopeBody(store beads.GraphStore, control beads.Bead, rootID, outcome string, opts ProcessOptions) error {
+	if control.Metadata[beadmeta.KindMetadataKey] != beadmeta.KindScopeCheck {
+		return nil
+	}
+	scopeRef := strings.TrimSpace(control.Metadata[beadmeta.ScopeRefMetadataKey])
+	if scopeRef == "" {
+		return nil
+	}
+	body, err := resolveScopeBodyOnce(store, rootID, scopeRef)
+	if errors.Is(err, errScopeBodyMissing) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%s: resolving scope body for %s under stopped root %s: %w", control.ID, scopeRef, rootID, err)
+	}
+	if body.Status != "closed" || !beadmeta.ScopeBodyAwaitingVerdict(body.Metadata) {
+		return nil
+	}
+	opts.tracef("scope body=%s closed without a verdict under stopped root=%s; recording outcome=%s", body.ID, rootID, outcome)
+	if err := store.SetMetadataBatch(body.ID, map[string]string{beadmeta.OutcomeMetadataKey: outcome}); err != nil {
+		return fmt.Errorf("%s: recording verdict %s on scope body %s: %w", control.ID, outcome, body.ID, err)
+	}
+	return nil
 }
 
 func (opts ProcessOptions) tracef(format string, args ...any) {

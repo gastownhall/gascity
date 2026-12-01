@@ -155,6 +155,23 @@ func (f *hookWorkflowStopFixture) ops() hookClaimOps {
 // when it handed out nothing).
 func (f *hookWorkflowStopFixture) run() (string, string) {
 	f.t.Helper()
+	return f.runWith(f.ops())
+}
+
+// runWith is run over the given ops.
+func (f *hookWorkflowStopFixture) runWith(ops hookClaimOps) (string, string) {
+	f.t.Helper()
+	result, stderr := f.resultWith(ops)
+	if result.Action == "work" {
+		return result.BeadID, stderr
+	}
+	return "", stderr
+}
+
+// resultWith invokes one `gc hook --claim` over ops and returns its final JSON
+// result, the work it handed out or else the drain it wrote, and its stderr.
+func (f *hookWorkflowStopFixture) resultWith(ops hookClaimOps) (hookClaimJSONResult, string) {
+	f.t.Helper()
 	var stdout, stderr bytes.Buffer
 	code := doHookClaim("query", f.t.TempDir(), hookClaimOptions{
 		Assignee:           "worker-1",
@@ -162,20 +179,22 @@ func (f *hookWorkflowStopFixture) run() (string, string) {
 		RouteTargets:       []string{"worker"},
 		DrainAck:           true,
 		JSON:               true,
-	}, f.ops(), &stdout, &stderr)
+	}, ops, &stdout, &stderr)
 	if code != 0 {
 		f.t.Fatalf("doHookClaim = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
+	var last hookClaimJSONResult
 	for _, line := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
 		var result hookClaimJSONResult
 		if err := json.Unmarshal([]byte(line), &result); err != nil {
 			f.t.Fatalf("decode claim result %q: %v", line, err)
 		}
 		if result.Action == "work" {
-			return result.BeadID, stderr.String()
+			return result, stderr.String()
 		}
+		last = result
 	}
-	return "", stderr.String()
+	return last, stderr.String()
 }
 
 func (f *hookWorkflowStopFixture) wantClosed(id, outcome string) {

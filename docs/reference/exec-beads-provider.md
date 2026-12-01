@@ -135,6 +135,18 @@ its output; Gas City applies the caller's tier filter after parsing. Future-
 deferred beads (`defer_until` in the future) are filtered at the store boundary,
 so a script may return them and let the provider drop them.
 
+A closed blocker does not always unblock its dependents. The provider passes
+`ready` rows through as the script prints them, so the script applies both of
+these exceptions itself. A dependent stays blocked while a closed blocker:
+
+- carries `gc.work_outcome=blocked`, unless it is a formula step
+  (`gc.step_ref` set) whose `gc.outcome` is `pass`;
+- is a scope body (`gc.kind=scope`, `gc.scope_role=body`) whose `gc.outcome`
+  is empty or blank, because its scope has not recorded a verdict yet.
+
+The test script `internal/beads/exec/testdata/conformance.sh` shows both in its
+`ready` filter, and the conformance suite checks them.
+
 ### Wire format
 
 Beads are exchanged as JSON matching the `bd --json` shape:

@@ -14,6 +14,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/molecule"
+	"github.com/gastownhall/gascity/internal/sourceworkflow"
 )
 
 // scopedWorkFixture is a cooked callBudgetFormula molecule (the
@@ -63,6 +64,22 @@ func cookScopedWorkWithBareClosedBody(t *testing.T) scopedWorkFixture {
 		t.Fatalf("force-closing body %s: %v", fx.bodyID, err)
 	}
 	return fx
+}
+
+// stampRootStoreRef stamps gc.root_store_ref on every member of the workflow,
+// as sling does on every workflow it launches. The dispatcher's stopped-root
+// gate reads it.
+func (fx scopedWorkFixture) stampRootStoreRef(t *testing.T) {
+	t.Helper()
+	members, err := molecule.ListSubtree(beadstest.GraphMolecule(fx.store), fx.rootID)
+	if err != nil {
+		t.Fatalf("listing cooked members: %v", err)
+	}
+	for _, member := range members {
+		if err := fx.store.SetMetadata(member.ID, beadmeta.RootStoreRefMetadataKey, "rig:test"); err != nil {
+			t.Fatalf("stamping %s gc.root_store_ref: %v", member.ID, err)
+		}
+	}
 }
 
 // readyIDs is the set of bead IDs store.Ready() offers.
@@ -615,5 +632,193 @@ func TestScopedControlCloseRecordsVerdictOnBareClosedBody(t *testing.T) {
 				t.Fatalf("teardown %s is not Ready after the body's verdict was recorded", teardown.ID)
 			}
 		})
+	}
+}
+
+// TestScopeBodyBareCloseThenRunCancelReleasesTheTeardown cancels the run after
+// its scope body was closed out of band. The cancel spares the teardown tail
+// so it can release the run's resources, and it closes everything else, so the
+// scope never converges. The cancel must therefore record its own outcome as
+// the body's verdict, or the teardown waits for one forever.
+func TestScopeBodyBareCloseThenRunCancelReleasesTheTeardown(t *testing.T) {
+	fx := cookScopedWorkWithBareClosedBody(t)
+	assertNotReady(t, fx.store, fx.rootID, fx.teardown...)
+
+	// What POST /runs/{id}/cancel runs for each workflow root (cancelWorkflowRoot).
+	storeMolecule := beadstest.GraphMolecule(fx.store)
+	exclude, err := molecule.TeardownTailExclusion(storeMolecule, fx.rootID)
+	if err != nil {
+		t.Fatalf("TeardownTailExclusion: %v", err)
+	}
+	if _, err := sourceworkflow.CloseWorkflowSubtreeAsExcept(storeMolecule, fx.rootID, beadmeta.OutcomeCanceled, "run canceled", map[string]string{beadmeta.CancelRequestedMetadataKey: "true"}, exclude); err != nil {
+		t.Fatalf("canceling the run: %v", err)
+	}
+
+	body := mustGetBead(t, fx.store, fx.bodyID)
+	if got := body.Metadata[beadmeta.OutcomeMetadataKey]; got != beadmeta.OutcomeCanceled {
+		t.Fatalf("body %s gc.outcome = %q after the cancel, want %q:\n%s", fx.bodyID, got, beadmeta.OutcomeCanceled, memberReport(t, fx.store, fx.rootID))
+	}
+	handed := runMoleculeByReadiness(t, fx.store, fx.rootID, passingWorker, nil)
+	if !handed[fx.teardown[0]] {
+		t.Fatalf("teardown attempt %s never became Ready after the run was canceled:\n%s", fx.teardown[0], memberReport(t, fx.store, fx.rootID))
+	}
+}
+
+// TestScopeBodyBareCloseThenRootClosedByHandReleasesTheTeardown closes the root
+// by hand after the scope body was closed out of band. No sweep follows a hand
+// close: the dispatcher closes each control under the settled root as it
+// becomes ready, so the scope never converges either. Closing a scope-check
+// that way must record skipped as its body's verdict, so the teardown runs.
+func TestScopeBodyBareCloseThenRootClosedByHandReleasesTheTeardown(t *testing.T) {
+	fx := cookScopedWorkWithBareClosedBody(t)
+	fx.stampRootStoreRef(t)
+	if err := fx.store.Close(fx.rootID); err != nil {
+		t.Fatalf("closing root %s by hand: %v", fx.rootID, err)
+	}
+
+	var traces []string
+	handed := runMoleculeByReadiness(t, fx.store, fx.rootID, passingWorker, func(format string, args ...any) {
+		traces = append(traces, fmt.Sprintf(format, args...))
+	})
+
+	body := mustGetBead(t, fx.store, fx.bodyID)
+	if got := body.Metadata[beadmeta.OutcomeMetadataKey]; got != beadmeta.OutcomeSkipped {
+		t.Fatalf("body %s gc.outcome = %q under the hand-closed root, want %q:\n%s", fx.bodyID, got, beadmeta.OutcomeSkipped, memberReport(t, fx.store, fx.rootID))
+	}
+	if !handed[fx.teardown[0]] {
+		t.Fatalf("teardown attempt %s never became Ready under the hand-closed root:\n%s", fx.teardown[0], memberReport(t, fx.store, fx.rootID))
+	}
+	announced := false
+	for _, line := range traces {
+		if strings.Contains(line, "body="+fx.bodyID) && strings.Contains(line, "under stopped root") {
+			announced = true
+		}
+	}
+	if !announced {
+		t.Fatalf("the dispatcher never announced recording the verdict of body %s; traces:\n%s", fx.bodyID, strings.Join(traces, "\n"))
+	}
+}
+
+// TestScopeBodyBareCloseThenCancelMarkerReleasesTheTeardown stamps the run's
+// cancel marker on the open root after the scope body was closed out of band.
+// Run cancel writes that marker first and sweeps after it, so a dispatcher that
+// reaches the marker before the sweep closes each control under the canceled
+// root as it becomes ready, and the scope never converges. Closing a
+// scope-check that way must record canceled as its body's verdict, so the
+// teardown runs.
+func TestScopeBodyBareCloseThenCancelMarkerReleasesTheTeardown(t *testing.T) {
+	fx := cookScopedWorkWithBareClosedBody(t)
+	fx.stampRootStoreRef(t)
+	if err := fx.store.SetMetadata(fx.rootID, beadmeta.CancelRequestedMetadataKey, "true"); err != nil {
+		t.Fatalf("stamping the cancel marker on root %s: %v", fx.rootID, err)
+	}
+
+	handed := runMoleculeByReadiness(t, fx.store, fx.rootID, passingWorker, nil)
+
+	body := mustGetBead(t, fx.store, fx.bodyID)
+	if got := body.Metadata[beadmeta.OutcomeMetadataKey]; got != beadmeta.OutcomeCanceled {
+		t.Fatalf("body %s gc.outcome = %q under the cancel marker, want %q:\n%s", fx.bodyID, got, beadmeta.OutcomeCanceled, memberReport(t, fx.store, fx.rootID))
+	}
+	if !handed[fx.teardown[0]] {
+		t.Fatalf("teardown attempt %s never became Ready under the cancel marker:\n%s", fx.teardown[0], memberReport(t, fx.store, fx.rootID))
+	}
+}
+
+// TestProcessDrainWaitsForAScopeBodyVerdict offers a drain whose predecessor is
+// a scope body closed without a verdict, as a reader that skips the readiness
+// veto (bd's own ready) can. The body has no outcome to judge yet, so the drain
+// must stay pending rather than close predecessor_failed and fail a run whose
+// scope may still pass; once the verdict is recorded it expands as usual.
+func TestProcessDrainWaitsForAScopeBodyVerdict(t *testing.T) {
+	dir := t.TempDir()
+	writeDrainItemFormula(t, dir)
+	fx := seedDrainBehindPredecessor(t, map[string]string{
+		beadmeta.KindMetadataKey:      beadmeta.KindScope,
+		beadmeta.ScopeRoleMetadataKey: beadmeta.ScopeRoleBody,
+	})
+	opts := ProcessOptions{Work: beadstest.Work(fx.store), FormulaSearchPaths: []string{dir}}
+
+	_, err := ProcessControl(beadstest.Graph(fx.store), mustGetBead(t, fx.store, fx.drain.ID), opts)
+	if !errors.Is(err, ErrControlPending) {
+		t.Fatalf("ProcessControl(drain behind a body awaiting its verdict) = %v, want ErrControlPending", err)
+	}
+	if drain := mustGetBead(t, fx.store, fx.drain.ID); drain.Status != "open" {
+		t.Fatalf("drain %s = %s outcome=%q, want it left open until the body's verdict is recorded", drain.ID, drain.Status, drain.Metadata[beadmeta.OutcomeMetadataKey])
+	}
+
+	if err := fx.store.SetMetadata(fx.predecessor.ID, beadmeta.OutcomeMetadataKey, beadmeta.OutcomePass); err != nil {
+		t.Fatalf("recording the body's verdict: %v", err)
+	}
+	result, err := ProcessControl(beadstest.Graph(fx.store), mustGetBead(t, fx.store, fx.drain.ID), opts)
+	if err != nil {
+		t.Fatalf("ProcessControl(drain behind a passed body): %v", err)
+	}
+	if result.Action != "drain-expanded" {
+		t.Fatalf("result = %+v, want drain-expanded once the body passed", result)
+	}
+}
+
+// TestProcessFanoutWaitsForAScopeBodyVerdict is the fanout half of the drain
+// test above: a fanout whose source is a scope body closed without a verdict,
+// as a reader that skips the readiness veto (bd's own ready) can offer it. The
+// body has no outcome to judge yet, so the fanout must stay pending, neither
+// closing fail nor expanding early; once the verdict is recorded it expands as
+// usual.
+func TestProcessFanoutWaitsForAScopeBodyVerdict(t *testing.T) {
+	dir := t.TempDir()
+	expansion := `
+formula = "expansion-review"
+type = "expansion"
+version = 2
+contract = "graph.v2"
+
+[[template]]
+id = "{target}.review"
+title = "Review {reviewer}"
+`
+	if err := os.WriteFile(filepath.Join(dir, "expansion-review.toml"), []byte(expansion), 0o644); err != nil {
+		t.Fatalf("writing expansion formula: %v", err)
+	}
+	store := beads.NewMemStore()
+	workflow := mustCreateWorkflowBead(t, store, beads.Bead{Title: "workflow", Type: "task", Metadata: map[string]string{
+		beadmeta.KindMetadataKey: beadmeta.KindWorkflow,
+		"gc.formula_contract":    "graph.v2",
+	}})
+	body := mustCreateWorkflowBead(t, store, beads.Bead{Title: "body", Type: "task", Status: "closed", Metadata: map[string]string{
+		beadmeta.KindMetadataKey:       beadmeta.KindScope,
+		beadmeta.ScopeRoleMetadataKey:  beadmeta.ScopeRoleBody,
+		beadmeta.StepRefMetadataKey:    "demo.body",
+		beadmeta.RootBeadIDMetadataKey: workflow.ID,
+		beadmeta.OutputJSONMetadataKey: `{"items":[{"name":"claude"}]}`,
+	}})
+	fanout := mustCreateWorkflowBead(t, store, beads.Bead{Title: "fanout", Type: "task", Metadata: map[string]string{
+		beadmeta.KindMetadataKey:       beadmeta.KindFanout,
+		beadmeta.RootBeadIDMetadataKey: workflow.ID,
+		beadmeta.ControlForMetadataKey: "demo.body",
+		beadmeta.ForEachMetadataKey:    "output.items",
+		beadmeta.BondMetadataKey:       "expansion-review",
+		beadmeta.BondVarsMetadataKey:   `{"reviewer":"{item.name}"}`,
+		beadmeta.FanoutModeMetadataKey: "parallel",
+	}})
+	mustDepAdd(t, store, fanout.ID, body.ID, "blocks")
+	opts := ProcessOptions{Work: beadstest.Work(store), FormulaSearchPaths: []string{dir}}
+
+	_, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, fanout.ID), opts)
+	if !errors.Is(err, ErrControlPending) {
+		t.Fatalf("ProcessControl(fanout over a body awaiting its verdict) = %v, want ErrControlPending", err)
+	}
+	if got := mustGetBead(t, store, fanout.ID); got.Status != "open" || got.Metadata[beadmeta.FanoutStateMetadataKey] != "" {
+		t.Fatalf("fanout %s = %s outcome=%q fanout_state=%q, want it left open and unspawned until the body's verdict is recorded", got.ID, got.Status, got.Metadata[beadmeta.OutcomeMetadataKey], got.Metadata[beadmeta.FanoutStateMetadataKey])
+	}
+
+	if err := store.SetMetadata(body.ID, beadmeta.OutcomeMetadataKey, beadmeta.OutcomePass); err != nil {
+		t.Fatalf("recording the body's verdict: %v", err)
+	}
+	result, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, fanout.ID), opts)
+	if err != nil {
+		t.Fatalf("ProcessControl(fanout over a passed body): %v", err)
+	}
+	if result.Action != "fanout-spawn" || result.Created == 0 {
+		t.Fatalf("result = %+v, want fanout-spawn with its fragment created once the body passed", result)
 	}
 }

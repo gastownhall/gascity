@@ -1094,9 +1094,16 @@ out-of-band forced close — satisfies nothing (§3.3's exception). The scope's
 own convergence still owes that body a verdict: when its members settle
 (all passed, or the first failure aborting the scope), the orchestrator
 records the resulting `gc.outcome` on the already-closed body, and its
-dependents — teardown steps and `workflow-finalize` — proceed from there. An
-operator can settle a body by hand with
-`gc bd update <body> --set-metadata gc.outcome=pass|fail`.
+dependents — teardown steps and `workflow-finalize` — proceed from there. A
+workflow that stops first ends the scope with it: a run cancel, the
+finalize sweep and a workflow root closed by hand each record their own
+outcome (`canceled` or `skipped`) as the body's verdict, so the teardown
+still runs. `gc hook --claim` applies the same rule before it claims a
+dependent, though `bd ready` on its own still lists one, because bd counts
+any closed blocker as satisfied. An operator can settle a body by hand with
+`gc bd update <body> --set-metadata gc.outcome=pass|fail`, but only once
+its members have settled: a verdict recorded while they still run releases
+the teardown under them.
 
 **Failure policy.** `gc.on_fail = "abort_scope"` is the only specified
 value of `gc.on_fail`. When a scoped member fails, the orchestrator skips

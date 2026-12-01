@@ -2,6 +2,7 @@ package molecule
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -187,6 +188,13 @@ func TeardownTailExclusionFromMembers(members []beads.Bead) func(beads.Bead) boo
 // The exclusion exists for members that stay executable after their molecule
 // reaches a terminal state — teardown work, which by contract runs after the
 // root settles. Callers own the policy; this function only skips.
+//
+// When it spares members (a non-nil exclude) and metadata carries a
+// gc.outcome, the sweep also records that outcome as the verdict of any scope
+// body that was already closed without one (SettleScopeBodiesAwaitingVerdict),
+// after the open members close, so the members it spares are not withheld
+// behind that body. A sweep that spares nothing leaves no dependent for the
+// body to release and writes nothing to it.
 func CloseSubtreeWithMetadataExcept(store beads.MoleculeTarget, rootID string, metadata map[string]string, exclude func(beads.Bead) bool) (int, error) {
 	matched, err := ListSubtree(store, rootID)
 	if err != nil {
@@ -254,12 +262,49 @@ func CloseMembersWithMetadataExcept(store beads.MoleculeTarget, members []beads.
 		}
 		ids = append(ids, bead.ID)
 	}
-	if len(ids) == 0 {
-		return 0, nil
+	closed := 0
+	if len(ids) > 0 {
+		ordered, err := closeorder.Order(store, ids)
+		if err != nil {
+			return 0, err
+		}
+		closed, err = store.CloseAll(ordered, metadata)
+		if err != nil {
+			return closed, err
+		}
 	}
-	ordered, err := closeorder.Order(store, ids)
-	if err != nil {
-		return 0, err
+	if exclude == nil {
+		return closed, nil
 	}
-	return store.CloseAll(ordered, metadata)
+	return closed, SettleScopeBodiesAwaitingVerdict(store, matched, metadata[beadmeta.OutcomeMetadataKey], exclude)
+}
+
+// SettleScopeBodiesAwaitingVerdict records outcome as the gc.outcome verdict
+// of every member that is a scope body closed without one
+// (beadmeta.ScopeBodyAwaitingVerdict), unless exclude reports true for it.
+//
+// Such a body was closed out of band, and readiness withholds its dependents
+// until its scope records a verdict. A terminal sweep that stops the workflow
+// also ends that scope, so the sweep's outcome becomes the body's verdict.
+// Without it the body would withhold its dependents forever, including the
+// teardown tail the sweep spares so it can release the workflow's resources.
+// Only gc.outcome is written: the body keeps the close it already has. An
+// empty outcome settles nothing and writes nothing.
+func SettleScopeBodiesAwaitingVerdict(store beads.MoleculeTarget, members []beads.Bead, outcome string, exclude func(beads.Bead) bool) error {
+	outcome = strings.TrimSpace(outcome)
+	if outcome == "" {
+		return nil
+	}
+	for _, member := range members {
+		if member.ID == "" || member.Status != "closed" || !beadmeta.ScopeBodyAwaitingVerdict(member.Metadata) {
+			continue
+		}
+		if exclude != nil && exclude(member) {
+			continue
+		}
+		if err := store.SetMetadataBatch(member.ID, map[string]string{beadmeta.OutcomeMetadataKey: outcome}); err != nil {
+			return fmt.Errorf("recording verdict %s on scope body %s: %w", outcome, member.ID, err)
+		}
+	}
+	return nil
 }
