@@ -2291,8 +2291,12 @@ func cmdMailSendJSON(args []string, notify bool, all bool, from string, to strin
 		return doMailSendAllJSON(mp, rec, validRecipients, sender, args, nf, jsonOut, stdout, stderr)
 	}
 
+	var describe mailRecipientDescriber
+	if store != nil && len(args) > 0 && args[0] != "human" {
+		describe = mailRecipientDescriberFor(sessionFrontDoor(sessStore))
+	}
 	rec := openCityRecorder(stderr)
-	return doMailSendJSON(mp, rec, validRecipients, sender, args, nf, dedupKey, jsonOut, stdout, stderr)
+	return doMailSendJSONWithRecipient(mp, rec, validRecipients, sender, args, nf, describe, dedupKey, jsonOut, stdout, stderr)
 }
 
 // doMailSend creates a message addressed to a recipient. args is [to, subject, body]
@@ -2307,6 +2311,14 @@ func doMailSend(mp mail.Provider, rec events.Recorder, validRecipients map[strin
 // capability; providers without it fall back to a plain send (fail-open, since
 // a duplicate notification beats a silently dropped one).
 func doMailSendJSON(mp mail.Provider, rec events.Recorder, validRecipients map[string]bool, sender string, args []string, nudgeFn nudgeFunc, dedupKey string, jsonOut bool, stdout, stderr io.Writer) int {
+	return doMailSendJSONWithRecipient(mp, rec, validRecipients, sender, args, nudgeFn, nil, dedupKey, jsonOut, stdout, stderr)
+}
+
+// doMailSendJSONWithRecipient is doMailSendJSON with the recipient report
+// exposed. When describe is non-nil, a send that created a message (not one
+// dedup suppressed) to a recipient other than "human" looks up the session
+// owning the address after the notify attempt and reports its state.
+func doMailSendJSONWithRecipient(mp mail.Provider, rec events.Recorder, validRecipients map[string]bool, sender string, args []string, nudgeFn nudgeFunc, describe mailRecipientDescriber, dedupKey string, jsonOut bool, stdout, stderr io.Writer) int {
 	if len(args) < 2 {
 		fmt.Fprintln(stderr, "gc mail send: usage: gc mail send <to> <body>  OR  gc mail send <to> -s <subject> [-m <body>]") //nolint:errcheck // best-effort stderr
 		return 1
@@ -2380,6 +2392,9 @@ func doMailSendJSON(mp mail.Provider, rec events.Recorder, validRecipients map[s
 			notified = true
 			notifyOps = appendNotifyOp(notifyOps, opID)
 		}
+	}
+	if describe != nil && to != "human" {
+		reportMailRecipient(describe, to, stderr)
 	}
 	if jsonOut {
 		summary := summarizeMailMessage(m)
