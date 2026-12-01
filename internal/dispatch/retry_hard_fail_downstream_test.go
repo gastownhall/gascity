@@ -222,7 +222,7 @@ func buildRetryHardFailWorkflow(t *testing.T, store beads.Store, spec retryHardF
 // has nothing left does the worker close every ready non-control bead with
 // the given outcome. The workflow root is never worker-closed — the finalizer
 // owns its settle — so kind=workflow beads are left to the controls.
-func serveRetryHardFailWorkflow(t *testing.T, store beads.Store, workOutcome string, maxRounds int) int {
+func serveRetryHardFailWorkflow(t *testing.T, store beads.Store, workOutcome string, maxRounds int) {
 	t.Helper()
 	opts := ProcessOptions{Work: beadstest.Work(store)}
 	for round := 0; round < maxRounds; round++ {
@@ -264,7 +264,7 @@ func serveRetryHardFailWorkflow(t *testing.T, store beads.Store, workOutcome str
 			}
 		}
 		if !progressed {
-			return round
+			return
 		}
 	}
 	stuck, err := store.ListOpen()
@@ -272,7 +272,6 @@ func serveRetryHardFailWorkflow(t *testing.T, store beads.Store, workOutcome str
 		t.Fatalf("listing open beads: %v", err)
 	}
 	t.Fatalf("workflow never reached quiescence within %d rounds; still open: %+v", maxRounds, stuck)
-	return -1
 }
 
 func closeAsWorkerOutcome(t *testing.T, store beads.Store, bead beads.Bead, outcome string) {
@@ -383,6 +382,42 @@ func TestRetryHardFailSkipsDownstreamBeforeClose(t *testing.T) {
 				t.Errorf("write order: decision %d, batch %d, close %d; want decision < batch < close (ops = %v)", decision, batch, closeOp, store.ops)
 			}
 		})
+	}
+}
+
+// TestRetrySoftFailLeavesDownstreamRunning pins that the downstream skip is
+// a hard-fail-only behavior (AC-3): a retry control that exhausts with
+// on_exhausted=soft_fail closes soft, its downstream cone keeps running,
+// and the workflow finalizes pass. No bead carries the new skip reason.
+func TestRetrySoftFailLeavesDownstreamRunning(t *testing.T) {
+	t.Parallel()
+
+	store := beads.NewMemStore()
+	g := buildRetryHardFailWorkflow(t, store, retryHardFailSpec{onExhausted: beadmeta.DispositionSoftFail})
+
+	serveRetryHardFailWorkflow(t, store, beadmeta.OutcomePass, 20)
+
+	// A soft_fail close passes the workflow on: the control settles
+	// gc.outcome=pass with a soft_fail disposition, not fail.
+	requireClosedOutcome(t, store, g.draft.ID, map[string]string{
+		"gc.outcome":           beadmeta.OutcomePass,
+		"gc.final_disposition": beadmeta.DispositionSoftFail,
+	})
+	requireClosedOutcome(t, store, g.review.ID, map[string]string{
+		"gc.outcome": beadmeta.OutcomePass,
+	})
+	requireClosedOutcome(t, store, g.publish.ID, map[string]string{
+		"gc.outcome": beadmeta.OutcomePass,
+	})
+	requireClosedOutcome(t, store, g.root.ID, map[string]string{
+		"gc.outcome": beadmeta.OutcomePass,
+	})
+	// No bead anywhere in the workflow carries the hard-fail skip reason.
+	skipReason := "skipped: an upstream retry step failed terminally (hard_fail)"
+	for _, beadID := range []string{g.root.ID, g.draft.ID, g.review.ID, g.publish.ID, g.finalizer.ID} {
+		if got := mustGetBead(t, store, beadID).Metadata["close_reason"]; got == skipReason {
+			t.Errorf("%s carries the hard-fail skip reason %q, want none on a soft_fail workflow", beadID, got)
+		}
 	}
 }
 
