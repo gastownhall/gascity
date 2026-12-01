@@ -980,6 +980,163 @@ func TestCrashInjectionCompiledMolecule(t *testing.T) {
 	}
 }
 
+// --- compiled molecule: retry hard-fail downstream skip (retry_hard_fail_downstream.go) ---
+//
+// A retry step that exhausts hard_fail over a cone with an independent sink:
+// draft (retry) gates review, which gates publish; lint is a second sink the
+// draft cone never reaches. The draft's only attempt is closed fail/transient
+// before serving starts, so the first serve cycle drives the control straight
+// to the terminal hard-fail decision: decision metadata on the open control,
+// CloseAll of the downstream cone, then the control's own close, then the
+// finalizer settles the root fail over the skipped cone and the passed lint.
+
+const retryHardFailCrashFormula = `
+formula = "retry-hard-fail-crash"
+version = 2
+contract = "graph.v2"
+
+[[steps]]
+id = "draft"
+title = "Draft"
+
+[steps.retry]
+max_attempts = 1
+on_exhausted = "hard_fail"
+
+[[steps]]
+id = "review"
+title = "Review"
+needs = ["draft"]
+
+[[steps]]
+id = "lint"
+title = "Lint"
+
+[[steps]]
+id = "publish"
+title = "Publish"
+needs = ["review"]
+`
+
+func TestCrashInjectionRetryHardFailDownstream(t *testing.T) {
+	t.Parallel()
+	formulaDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(formulaDir, "retry-hard-fail-crash.toml"), []byte(retryHardFailCrashFormula), 0o644); err != nil {
+		t.Fatalf("writing formula: %v", err)
+	}
+
+	var rootID, draftID, reviewID, publishID, lintID string
+	sc := crashScenario{
+		name: "retry-hard-fail downstream skip",
+		build: func(t *testing.T, wrap func(beads.Store) beads.Store) crashFixture {
+			store := newBdClosePolicyStore()
+			cooked, err := molecule.Cook(context.Background(), beadstest.GraphMolecule(store), "retry-hard-fail-crash", []string{formulaDir}, molecule.Options{})
+			if err != nil {
+				t.Fatalf("Cook: %v", err)
+			}
+			rootID = cooked.RootID
+			members, err := molecule.ListSubtree(beadstest.GraphMolecule(store), rootID)
+			if err != nil {
+				t.Fatalf("listing cooked members: %v", err)
+			}
+			for _, member := range members {
+				if member.Metadata[beadmeta.KindMetadataKey] == beadmeta.KindRetry && member.Metadata[beadmeta.StepIDMetadataKey] == "draft" {
+					draftID = member.ID
+					continue
+				}
+				if strings.HasSuffix(member.Metadata[beadmeta.StepRefMetadataKey], "draft.attempt.1") {
+					// The spent attempt: closed fail/transient before the
+					// dispatcher ever runs, so fixture setup only.
+					if err := updateMetadataAndClose(beadstest.Graph(store), member.ID, map[string]string{
+						beadmeta.OutcomeMetadataKey:       beadmeta.OutcomeFail,
+						beadmeta.FailureClassMetadataKey:  beadmeta.FailureClassTransient,
+						beadmeta.FailureReasonMetadataKey: "rate_limited",
+					}); err != nil {
+						t.Fatalf("pre-closing the draft attempt: %v", err)
+					}
+					continue
+				}
+				switch member.Metadata[beadmeta.StepRefMetadataKey] {
+				case "retry-hard-fail-crash.review":
+					reviewID = member.ID
+				case "retry-hard-fail-crash.publish":
+					publishID = member.ID
+				case "retry-hard-fail-crash.lint":
+					lintID = member.ID
+				}
+			}
+			if draftID == "" || reviewID == "" || publishID == "" || lintID == "" {
+				for _, member := range members {
+					t.Logf("member id=%s kind=%q step_ref=%q step_id=%q attempt=%q",
+						member.ID, member.Metadata[beadmeta.KindMetadataKey], member.Metadata[beadmeta.StepRefMetadataKey],
+						member.Metadata[beadmeta.StepIDMetadataKey], member.Metadata[beadmeta.AttemptMetadataKey])
+				}
+				t.Fatalf("member discovery failed: draft=%q review=%q publish=%q lint=%q", draftID, reviewID, publishID, lintID)
+			}
+			dispatch := wrap(store)
+			return crashFixture{
+				ledger:   []*beads.MemStore{store.MemStore},
+				dispatch: dispatch,
+				opts:     ProcessOptions{Work: beadstest.Work(dispatch)},
+				work: func(t *testing.T) bool {
+					members, err := molecule.ListSubtree(beadstest.GraphMolecule(store), rootID)
+					if err != nil {
+						t.Fatalf("listing molecule members: %v", err)
+					}
+					teardownSteps := teardownStepIDs(members)
+					slices.SortFunc(members, func(a, b beads.Bead) int { return strings.Compare(a.ID, b.ID) })
+					for _, member := range members {
+						kind := member.Metadata[beadmeta.KindMetadataKey]
+						if member.Status != "open" || member.ID == rootID || kind == beadmeta.KindSpec ||
+							kind == beadmeta.KindScope || beadmeta.IsControlKind(kind) {
+							continue
+						}
+						if !allBlockersClosed(t, store, member.ID) {
+							continue
+						}
+						closeAsWorker(t, store, member, rootID, beadmeta.OutcomePass, teardownSteps)
+						return true
+					}
+					return false
+				},
+			}
+		},
+		check: func(t *testing.T, ledger []ledgerBead) {
+			for _, b := range ledger {
+				if b.Status != "closed" {
+					t.Fatalf("uninterrupted run left %s open", b)
+				}
+			}
+			draft := ledgerBeadByID(t, ledger, 0, draftID)
+			if draft.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail ||
+				draft.Metadata[beadmeta.FinalDispositionMetadataKey] != beadmeta.DispositionHardFail {
+				t.Fatalf("uninterrupted run: draft control = %s, want closed fail/hard_fail", draft)
+			}
+			// The downstream cone is skipped with the pinned reason; the
+			// independent sink passed and the root settled fail.
+			for id, name := range map[string]string{reviewID: "review", publishID: "publish"} {
+				b := ledgerBeadByID(t, ledger, 0, id)
+				if b.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped ||
+					b.Metadata["close_reason"] != retryHardFailSkippedCloseReason {
+					t.Fatalf("uninterrupted run: %s = %s, want closed skipped with the retry hard-fail reason", name, b)
+				}
+			}
+			lint := ledgerBeadByID(t, ledger, 0, lintID)
+			if lint.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomePass {
+				t.Fatalf("uninterrupted run: lint = %s, want closed pass (the skip spares it)", lint)
+			}
+			root := ledgerBeadByID(t, ledger, 0, rootID)
+			if root.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
+				t.Fatalf("uninterrupted run: root = %s, want closed fail", root)
+			}
+		},
+	}
+	t.Run(sc.name, func(t *testing.T) {
+		t.Parallel()
+		runCrashScenario(t, sc)
+	})
+}
+
 // --- fanout and drain in a scope (fanout.go, drain.go) ---
 //
 // fanout and drain are scope-check-exempt: they reconcile their enclosing scope
