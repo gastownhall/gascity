@@ -19,7 +19,7 @@ import (
 // Linux-only: these tests reuse the Linux script fixtures. The builder's
 // production helpers must remain untagged and accept plain inputs.
 func TestNativeBdFsyncStallEnvFollowsTheScript(t *testing.T) {
-	values := []string{"", "0", "00", "abc", "12x", "-5", " 5", "5 ", "0500", "0900", "1000", "007", "3600000", "3600001", "12345678901234567890"}
+	values := []string{"", "0", "00", "abc", "12x", "-5", " 5", "5 ", "0500", "0900", "1000", "007", "3600000", "3600001", "12345678901234567890", "5\n", "5\n\n", "\n", "5\n6"}
 	var body strings.Builder
 	for i, value := range values {
 		fmt.Fprintf(&body, "TEST_FSYNC_VALUE=%s; printf 'r%d=%%s\\n' \"$(fsync_stall_env_ms TEST_FSYNC_VALUE 1000)\"\n", shellSingleQuote(value), i)

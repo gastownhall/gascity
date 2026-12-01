@@ -428,3 +428,30 @@ func newNativeBdMirrorFixture() nativeBdMirrorFixture {
 func nativeBdMirrorDigest(text string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(text)))
 }
+
+// TestNativeBdRecoverMarksTheWindowsExemptParts pins the two recover parts the
+// Windows native form deliberately does not follow: each is marked and pinned,
+// and an "Exempt on Windows:" line sits directly under its marker, where a
+// later change to the script's part asks for the exemption to be decided again.
+func TestNativeBdRecoverMarksTheWindowsExemptParts(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(repoRootForLint(t), "cmd", "gc", "provider_owned_native_recover.go"))
+	if err != nil {
+		t.Fatalf("read recover twin: %v", err)
+	}
+	lines := strings.Split(string(data), "\n")
+	for _, name := range []string{"fsync_stall_gc_bin", "load_fsync_probe_from_gc"} {
+		part := nativeBdMirrorPart{"dolt-fsync-stall.sh", name}
+		if _, ok := nativeBdMirrorPins[part]; !ok {
+			t.Errorf("%s %s: no pinned row in nativeBdMirrorPins", part.script, part.name)
+		}
+		marker := "// mirrors: " + part.script + " " + part.name
+		at := slices.Index(lines, marker)
+		if at < 0 {
+			t.Errorf("%s: no marker line in provider_owned_native_recover.go", marker)
+			continue
+		}
+		if at+1 >= len(lines) || !strings.HasPrefix(lines[at+1], "// Exempt on Windows:") {
+			t.Errorf("%s: the line directly under the marker must start with %q", marker, "// Exempt on Windows:")
+		}
+	}
+}
