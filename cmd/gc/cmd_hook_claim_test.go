@@ -1045,3 +1045,216 @@ func TestHookClaimFreshTierRefusesAssigneeTakenAfterRead(t *testing.T) {
 		t.Fatalf("raced bead = %q/%q, want the rival's in_progress/deputy-7 untouched", final.Status, final.Assignee)
 	}
 }
+
+// readyTierClaimTestScaffold builds the ops and options for the ready-tier
+// tests: candidates already assigned to this session, claimed through the same
+// fenced claim the fresh tier uses (AC-2's hookClaimExactOnStore), against the
+// recording store the test asserts on.
+func readyTierClaimTestScaffold(t *testing.T, recording *beadstest.OpRecordingStore, rejected, claimFailed *[]string) (hookClaimOps, hookClaimOptions) {
+	t.Helper()
+	ops := hookFanoutBaseOps(func(_ context.Context, _ string, _ []string, req hookClaimRequest) (beads.Bead, bool, error) {
+		graph, err := storebinding.NewBeadsGraphStore(recording)
+		if err != nil {
+			t.Fatalf("opening the work-store claim door: %v", err)
+		}
+		return hookClaimExactOnStore(graph, req)
+	})
+	ops.StoreRef = func(string) string { return "/rig" }
+	ops.EmitWorkStartedUnrecorded = func(string, string, string, error) {}
+	ops.StampSessionClaim = func(string, string) error { return nil }
+	ops.EmitClaimRejected = func(beadID, currentAssignee, _ string) {
+		*rejected = append(*rejected, beadID+"="+currentAssignee)
+	}
+	ops.EmitClaimFailed = func(beadID string, _ hookClaimOptions, _ error) {
+		*claimFailed = append(*claimFailed, beadID)
+	}
+	opts := hookClaimOptions{
+		Assignee:           "worker-1",
+		IdentityCandidates: []string{"worker-1"},
+		RouteTargets:       []string{"worker"},
+		Env:                []string{"GC_SESSION_ID=sess-42", "GC_SESSION_NAME=gc__worker-1"},
+		JSON:               true,
+	}
+	return ops, opts
+}
+
+// readyTierWritesFor counts the claim writes a test's tier run recorded for
+// one bead, fenced and unconditional.
+func readyTierWritesFor(recording *beadstest.OpRecordingStore, beadID string) (fenced, plain int) {
+	for _, op := range recording.Ops() {
+		if op.ID != beadID {
+			continue
+		}
+		switch op.Kind {
+		case beadstest.OpUpdateIfMatch:
+			fenced++
+		case beadstest.OpUpdate:
+			plain++
+		}
+	}
+	return fenced, plain
+}
+
+// TestHookClaimReadyTierFencedAndWritesGeneration pins #8960 at the ready
+// tier: promoting a preassigned candidate (a continuation bead already pinned
+// to this session) is a mutation, so it runs through the same observation
+// fence and the same one-write claim as fresh work — status/assignee/step
+// observed, next gc.claim_generation and session identity committed by the
+// fenced write — and a step the planner moved after the read leaves the bead
+// entirely unwritten.
+func TestHookClaimReadyTierFencedAndWritesGeneration(t *testing.T) {
+	t.Run("promotion is one fenced write carrying generation and identity", func(t *testing.T) {
+		recording := beadstest.NewOpRecordingStore(beads.NewMemStore())
+		created, err := recording.Create(beads.Bead{
+			Title:    "ready assignment",
+			Type:     "task",
+			Status:   "open",
+			Assignee: "worker-1",
+			Metadata: map[string]string{
+				beadmeta.RoutedToMetadataKey: "worker",
+			},
+		})
+		if err != nil {
+			t.Fatalf("create ready candidate: %v", err)
+		}
+		observed, err := recording.Get(created.ID)
+		if err != nil {
+			t.Fatalf("observe ready candidate: %v", err)
+		}
+
+		var rejected, claimFailed []string
+		ops, opts := readyTierClaimTestScaffold(t, recording, &rejected, &claimFailed)
+		var stdout, stderr bytes.Buffer
+		result := claimFirstReadyHookAssignment([]beads.Bead{observed}, opts, ops, "/rig", &stdout, &stderr)
+		if !result.terminal || result.code != 0 {
+			t.Fatalf("claim result = %+v (terminal=%v), want the ready assignment promoted; stdout=%q stderr=%q", result, result.terminal, stdout.String(), stderr.String())
+		}
+		fenced, plain := readyTierWritesFor(recording, created.ID)
+		if fenced != 1 || plain != 0 {
+			t.Fatalf("writes for %s = %d fenced, %d unconditional, want exactly one fenced promotion and no unconditional write", created.ID, fenced, plain)
+		}
+		final, err := recording.Get(created.ID)
+		if err != nil {
+			t.Fatalf("re-read promoted bead: %v", err)
+		}
+		if final.Status != "in_progress" || final.Assignee != "worker-1" {
+			t.Fatalf("promoted bead = status %q assignee %q, want in_progress/worker-1", final.Status, final.Assignee)
+		}
+		if gen := final.Metadata[beadmeta.ClaimGenerationMetadataKey]; gen != "1" {
+			t.Fatalf("claim generation = %q, want 1 recorded by the fenced promotion", gen)
+		}
+		for key, want := range map[string]string{
+			beadmeta.SessionIDMetadataKey:   "sess-42",
+			beadmeta.SessionNameMetadataKey: "gc__worker-1",
+		} {
+			if got := strings.TrimSpace(final.Metadata[key]); got != want {
+				t.Fatalf("promoted bead %s = %q, want %q committed by the fenced promotion", key, got, want)
+			}
+		}
+		if len(rejected) != 0 || len(claimFailed) != 0 {
+			t.Fatalf("rejected=%q claimFailed=%q, want neither for a clean promotion", rejected, claimFailed)
+		}
+	})
+
+	t.Run("moved step leaves the bead unwritten", func(t *testing.T) {
+		mem := beads.NewMemStore()
+		created, err := mem.Create(beads.Bead{
+			Title:    "ready assignment",
+			Type:     "task",
+			Status:   "open",
+			Assignee: "worker-1",
+			Metadata: map[string]string{
+				beadmeta.RoutedToMetadataKey: "worker",
+				beadmeta.StepIDMetadataKey:   "build",
+			},
+		})
+		if err != nil {
+			t.Fatalf("create ready candidate: %v", err)
+		}
+		observed, err := mem.Get(created.ID)
+		if err != nil {
+			t.Fatalf("observe ready candidate: %v", err)
+		}
+		// The replan moves the step after the work query's read.
+		moved := "test"
+		if err := mem.SetMetadataBatch(created.ID, map[string]string{beadmeta.StepIDMetadataKey: moved}); err != nil {
+			t.Fatalf("replan moves the step: %v", err)
+		}
+		recording := beadstest.NewOpRecordingStore(mem)
+
+		var rejected, claimFailed []string
+		ops, opts := readyTierClaimTestScaffold(t, recording, &rejected, &claimFailed)
+		var stdout, stderr bytes.Buffer
+		result := claimFirstReadyHookAssignment([]beads.Bead{observed}, opts, ops, "/rig", &stdout, &stderr)
+		if result.terminal || result.claimsErrored {
+			t.Fatalf("claim result = %+v, want a non-terminal drain with claims_errored unset; stdout=%q stderr=%q", result, stdout.String(), stderr.String())
+		}
+		fenced, plain := readyTierWritesFor(recording, created.ID)
+		if fenced != 0 || plain != 0 {
+			t.Fatalf("writes for %s = %d fenced, %d unconditional, want the moved step left unwritten", created.ID, fenced, plain)
+		}
+		final, err := mem.Get(created.ID)
+		if err != nil {
+			t.Fatalf("re-read moved bead: %v", err)
+		}
+		if final.Status != "open" || final.Metadata[beadmeta.StepIDMetadataKey] != "test" {
+			t.Fatalf("moved bead = %q/step %q, want open and the replanned step untouched", final.Status, final.Metadata[beadmeta.StepIDMetadataKey])
+		}
+		if len(claimFailed) != 0 {
+			t.Fatalf("claim_failed recorded for %q: a moved step is a refusal, not a failed write", claimFailed)
+		}
+		// The current holder is this session's own identity, so the silent
+		// skip is correct: there is no rival to name in a rejection.
+		if len(rejected) != 0 {
+			t.Fatalf("claim rejections = %q, want none: the moved step is still our own assignment", rejected)
+		}
+	})
+
+	t.Run("generation advanced after the read is a stale refusal", func(t *testing.T) {
+		mem := beads.NewMemStore()
+		created, err := mem.Create(beads.Bead{
+			Title:    "ready assignment",
+			Type:     "task",
+			Status:   "open",
+			Assignee: "worker-1",
+			Metadata: map[string]string{
+				beadmeta.RoutedToMetadataKey: "worker",
+			},
+		})
+		if err != nil {
+			t.Fatalf("create ready candidate: %v", err)
+		}
+		observed, err := mem.Get(created.ID)
+		if err != nil {
+			t.Fatalf("observe ready candidate: %v", err)
+		}
+		// Another claim cycle advanced the generation after the read and
+		// released the bead back to open.
+		if err := mem.SetMetadataBatch(created.ID, map[string]string{beadmeta.ClaimGenerationMetadataKey: "2"}); err != nil {
+			t.Fatalf("advance claim generation: %v", err)
+		}
+		recording := beadstest.NewOpRecordingStore(mem)
+
+		var rejected, claimFailed []string
+		ops, opts := readyTierClaimTestScaffold(t, recording, &rejected, &claimFailed)
+		var stdout, stderr bytes.Buffer
+		result := claimFirstReadyHookAssignment([]beads.Bead{observed}, opts, ops, "/rig", &stdout, &stderr)
+		if result.terminal || result.claimsErrored {
+			t.Fatalf("claim result = %+v, want a non-terminal drain with claims_errored unset; stdout=%q stderr=%q", result, stdout.String(), stderr.String())
+		}
+		fenced, plain := readyTierWritesFor(recording, created.ID)
+		if fenced != 0 || plain != 0 {
+			t.Fatalf("writes for %s = %d fenced, %d unconditional, want a stale observation refused without a write", created.ID, fenced, plain)
+		}
+		final, err := mem.Get(created.ID)
+		if err != nil {
+			t.Fatalf("re-read stale bead: %v", err)
+		}
+		if gen := final.Metadata[beadmeta.ClaimGenerationMetadataKey]; gen != "2" {
+			t.Fatalf("claim generation = %q, want the advanced 2 untouched", gen)
+		}
+		if len(claimFailed) != 0 {
+			t.Fatalf("claim_failed recorded for %q: a stale generation is a refusal, not a failed write", claimFailed)
+		}
+	})
+}
