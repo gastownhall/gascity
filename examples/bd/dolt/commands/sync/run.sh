@@ -640,6 +640,7 @@ sync_database_sql() {
   if [ "$dry_run" = true ]; then
     if [ "$ff_decision" = "skip" ]; then
       echo "  $name: would skip $local_branch -> $remote_name:$remote_branch ($remote_url) [$ff_status]"
+      last_fail_reason="$ff_status"
       return "$ff_rc"
     elif [ "$force" = true ]; then
       echo "  $name: would force-push $local_branch -> $remote_name:$remote_branch ($remote_url)"

@@ -192,8 +192,8 @@ func TestSyncDivergedRefusesAndDoesNotPush(t *testing.T) {
 
 // TestSyncDryRunExitCodeMatchesRealRunForDiverged is the regression test for
 // ga-9mbkj4: a diverged database makes the real run exit non-zero (the driver
-// loop's `sync_database_sql "$name" || exit_code=1`, run.sh line ~624), but
-// --dry-run's early-return short-circuit ignored the same ff_rc and always
+// loop runs `sync_database_sql "$name" || call_rc=$?`, then sets exit_code=1
+// when call_rc is non-zero), but --dry-run's early-return short-circuit ignored the same ff_rc and always
 // exited 0 — so `gc dolt sync --dry-run` could report success for a database
 // that would refuse to sync for real. --dry-run must answer "would this run
 // succeed?", not merely "what would it print?".
@@ -214,6 +214,12 @@ func TestSyncDryRunExitCodeMatchesRealRunForDiverged(t *testing.T) {
 	if dryExit != realExit {
 		t.Fatalf("--dry-run exit code (%d) must match the real run's exit code (%d) for a diverged DB.\ndry out:\n%s\nreal out:\n%s",
 			dryExit, realExit, dryOut, realOut)
+	}
+	if !strings.Contains(dryOut, "app (diverged (2 ahead / 3 behind))") {
+		t.Fatalf("--dry-run failure summary must name the skip reason %q.\nout:\n%s", "diverged (2 ahead / 3 behind)", dryOut)
+	}
+	if strings.Contains(dryOut, "unknown error") {
+		t.Fatalf("--dry-run failure summary must not fall back to \"unknown error\".\nout:\n%s", dryOut)
 	}
 }
 
@@ -301,6 +307,12 @@ func TestSyncDryRunExitCodeMatchesRealRunForClassifyFailed(t *testing.T) {
 	if dryExit != realExit {
 		t.Fatalf("--dry-run exit code (%d) must match the real run's exit code (%d) for a classify-failed DB.\ndry out:\n%s\nreal out:\n%s",
 			dryExit, realExit, dryOut, realOut)
+	}
+	if !strings.Contains(dryOut, "app (classify failed)") {
+		t.Fatalf("--dry-run failure summary must name the skip reason %q.\nout:\n%s", "classify failed", dryOut)
+	}
+	if strings.Contains(dryOut, "unknown error") {
+		t.Fatalf("--dry-run failure summary must not fall back to \"unknown error\".\nout:\n%s", dryOut)
 	}
 }
 
