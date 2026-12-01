@@ -2433,7 +2433,7 @@ calls = 1
 [[count]]
 path = "internal/pid1/pid1_linux_test.go"
 resource = "fixed_sleep"
-calls = 2
+calls = 3
 tagged = true
 
 [[count]]

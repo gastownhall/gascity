@@ -10,9 +10,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -75,6 +78,8 @@ func runWorkerRole(kind string) int {
 		return workerOrphans()
 	case "execwait":
 		return workerExecWait()
+	case "signals":
+		return workerSignals()
 	default:
 		fmt.Fprintf(os.Stderr, "unknown worker kind %q\n", kind)
 		return 2
@@ -156,6 +161,44 @@ func workerExecWait() int {
 	return 0
 }
 
+// forwardedSignals are the signals the init forwards to its worker.
+var forwardedSignals = []syscall.Signal{
+	syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM,
+	syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGWINCH,
+}
+
+// workerSignals prints "got <n>" for every forwarded signal it receives.
+// When its stdin closes it waits briefly for late duplicates, then prints
+// "count <n>=<times>" for each forwarded signal and exits.
+func workerSignals() int {
+	received := make(chan os.Signal, 64)
+	notify := make([]os.Signal, 0, len(forwardedSignals))
+	for _, sig := range forwardedSignals {
+		notify = append(notify, sig)
+	}
+	signal.Notify(received, notify...)
+	counts := map[syscall.Signal]int{}
+	var mu sync.Mutex
+	go func() {
+		for sig := range received {
+			n := sig.(syscall.Signal)
+			mu.Lock()
+			counts[n]++
+			mu.Unlock()
+			fmt.Printf("got %d\n", n)
+		}
+	}()
+	fmt.Println("ready")
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	time.Sleep(200 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	for _, sig := range forwardedSignals {
+		fmt.Printf("count %d=%d\n", sig, counts[sig])
+	}
+	return 0
+}
+
 // releaseOrphan runs script in the background of a shell that exits at once,
 // so the script's process is orphaned and adopted by the nearest subreaper,
 // and returns its pid.
@@ -223,9 +266,31 @@ func zombieChildren(parent int) []int {
 type initHelper struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
-	lines  *bufio.Scanner
-	stderr *bytes.Buffer
+	lines  <-chan string
+	stderr *syncBuffer
 }
+
+// syncBuffer is a bytes.Buffer safe for the concurrent writes of exec's
+// stderr copier and the test's reads.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// lineTimeout bounds how long the test waits for one worker line.
+const lineTimeout = 10 * time.Second
 
 // startInit starts an init helper whose worker is of kind.
 func startInit(t *testing.T, kind string) *initHelper {
@@ -240,12 +305,20 @@ func startInit(t *testing.T, kind string) *initHelper {
 	if err != nil {
 		t.Fatalf("stdout pipe: %v", err)
 	}
-	stderr := &bytes.Buffer{}
+	stderr := &syncBuffer{}
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("starting init helper: %v", err)
 	}
-	h := &initHelper{cmd: cmd, stdin: stdin, lines: bufio.NewScanner(stdout), stderr: stderr}
+	lines := make(chan string)
+	go func() {
+		defer close(lines)
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			lines <- scanner.Text()
+		}
+	}()
+	h := &initHelper{cmd: cmd, stdin: stdin, lines: lines, stderr: stderr}
 	t.Cleanup(func() {
 		_ = stdin.Close()
 		if cmd.ProcessState == nil {
@@ -259,12 +332,16 @@ func startInit(t *testing.T, kind string) *initHelper {
 // expectLine reads the worker's next stdout line and fails unless it is want.
 func (h *initHelper) expectLine(t *testing.T, want string) {
 	t.Helper()
-	if !h.lines.Scan() {
-		_ = h.cmd.Wait()
-		t.Fatalf("worker ended before printing %q: %v\nstderr:\n%s", want, h.lines.Err(), h.stderr)
-	}
-	if got := h.lines.Text(); got != want {
-		t.Fatalf("worker printed %q, want %q\nstderr:\n%s", got, want, h.stderr)
+	select {
+	case got, ok := <-h.lines:
+		if !ok {
+			t.Fatalf("worker ended before printing %q\nstderr:\n%s", want, h.stderr)
+		}
+		if got != want {
+			t.Fatalf("worker printed %q, want %q\nstderr:\n%s", got, want, h.stderr)
+		}
+	case <-time.After(lineTimeout):
+		t.Fatalf("worker did not print %q within %v\nstderr:\n%s", want, lineTimeout, h.stderr)
 	}
 }
 
@@ -272,8 +349,8 @@ func (h *initHelper) expectLine(t *testing.T, want string) {
 func (h *initHelper) finish(t *testing.T) int {
 	t.Helper()
 	_ = h.stdin.Close()
-	for h.lines.Scan() {
-		t.Logf("worker: %s", h.lines.Text())
+	for line := range h.lines {
+		t.Logf("worker: %s", line)
 	}
 	err := h.cmd.Wait()
 	if err == nil {
@@ -312,5 +389,24 @@ func TestRunWorkerExecWaitKeepsExitStatus(t *testing.T) {
 	h := startInit(t, "execwait")
 	if code := h.finish(t); code != 0 {
 		t.Fatalf("init exit code = %d, want 0: a worker Wait lost its child's status\nstderr:\n%s", code, h.stderr)
+	}
+}
+
+// Every signal the init forwards reaches the worker exactly once.
+func TestRunForwardsEachSignalOnce(t *testing.T) {
+	h := startInit(t, "signals")
+	h.expectLine(t, "ready")
+	for _, sig := range forwardedSignals {
+		if err := h.cmd.Process.Signal(sig); err != nil {
+			t.Fatalf("signaling init with %v: %v", sig, err)
+		}
+		h.expectLine(t, fmt.Sprintf("got %d", sig))
+	}
+	_ = h.stdin.Close()
+	for _, sig := range forwardedSignals {
+		h.expectLine(t, fmt.Sprintf("count %d=1", sig))
+	}
+	if code := h.finish(t); code != 0 {
+		t.Fatalf("init exit code = %d, want 0\nstderr:\n%s", code, h.stderr)
 	}
 }
