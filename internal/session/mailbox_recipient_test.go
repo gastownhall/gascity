@@ -3,6 +3,7 @@ package session
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -48,6 +49,19 @@ type recipientListCountingStore struct {
 func (s *recipientListCountingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	if len(q.Metadata) == 0 {
 		s.listAll++
+	}
+	return s.Store.List(q)
+}
+
+// recipientListFailingStore fails the unfiltered session listings (the
+// sibling ListAll legs) while address resolution passes through.
+type recipientListFailingStore struct {
+	beads.Store
+}
+
+func (s *recipientListFailingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if len(q.Metadata) == 0 {
+		return nil, errors.New("probe: listing unavailable")
 	}
 	return s.Store.List(q)
 }
@@ -162,6 +176,16 @@ func TestDescribeMailboxRecipient(t *testing.T) {
 		_, err := NewStore(beads.SessionStore{Store: f.store}).DescribeMailboxRecipient("loial")
 		if !errors.Is(err, ErrAmbiguous) {
 			t.Fatalf("DescribeMailboxRecipient error = %v, want ErrAmbiguous", err)
+		}
+	})
+
+	t.Run("sibling listing failure surfaces as an error", func(t *testing.T) {
+		f := newFixture(t)
+		f.session(map[string]string{"alias": "loial", "session_name": "loial", "template": "loial", "state": "asleep"})
+
+		_, err := NewStore(beads.SessionStore{Store: &recipientListFailingStore{Store: f.store}}).DescribeMailboxRecipient("loial")
+		if err == nil || !strings.Contains(err.Error(), "listing sessions of template") || !strings.Contains(err.Error(), "listing unavailable") {
+			t.Fatalf("DescribeMailboxRecipient error = %v, want the sibling listing failure", err)
 		}
 	})
 }

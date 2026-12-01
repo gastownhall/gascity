@@ -53,11 +53,13 @@ type mailRecipientSession struct {
 
 // reportMailRecipient looks up the session that owns the address a message was
 // just sent to, warns on stderr when its persisted state does not claim a
-// live runtime, and returns the report for --json output. It never changes
-// the send's outcome.
+// live runtime, and returns the report for --json output. A failed lookup is
+// noted on stderr and returns nil. It never changes the send's outcome: the
+// message is already stored.
 func reportMailRecipient(describe mailRecipientDescriber, to string, notify mailNotifyOutcome, stderr io.Writer) *mailRecipientReport {
 	recipient, err := describe(to)
 	if err != nil {
+		fmt.Fprintf(stderr, "gc mail send: note: could not determine the state of recipient %q: %v\n", to, err) //nolint:errcheck // best-effort stderr
 		return nil
 	}
 	warnMailRecipient(stderr, to, recipient, notify)

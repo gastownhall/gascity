@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -265,4 +266,41 @@ func TestMailSendJSONReportsRecipient(t *testing.T) {
 			t.Fatalf("stdout = %s, want live_siblings encoded as an empty array", raw)
 		}
 	})
+}
+
+func TestDoMailSendRecipientLookupErrorIsReportedNotFatal(t *testing.T) {
+	failing := func(string) (session.MailboxRecipient, error) {
+		return session.MailboxRecipient{}, fmt.Errorf("probe: %w", session.ErrAmbiguous)
+	}
+	for _, jsonOut := range []bool{false, true} {
+		t.Run(fmt.Sprintf("json=%t", jsonOut), func(t *testing.T) {
+			mp := newTestBeadMail(beads.NewMemStore())
+			recipients := map[string]bool{"human": true, "loial": true}
+
+			var stdout, stderr bytes.Buffer
+			code := doMailSendJSONWithRecipient(mp, events.Discard, recipients, "human", []string{"loial", "body"}, nil, failing, "", jsonOut, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("doMailSendJSONWithRecipient = %d, want 0; stderr: %s", code, stderr.String())
+			}
+			for _, want := range []string{"could not determine the state of recipient \"loial\"", "probe"} {
+				if !strings.Contains(stderr.String(), want) {
+					t.Fatalf("stderr = %q, want it to say %q", stderr.String(), want)
+				}
+			}
+			if !jsonOut {
+				if !strings.HasPrefix(stdout.String(), "Sent message ") {
+					t.Fatalf("stdout = %q, want the sent confirmation", stdout.String())
+				}
+				return
+			}
+			contentOpValidate(t, "schemas/mail/send/result.schema.json", stdout.String())
+			var result map[string]any
+			if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+				t.Fatalf("decoding %q: %v", stdout.String(), err)
+			}
+			if _, ok := result["recipient"]; ok {
+				t.Fatalf("stdout = %s, want no recipient after a failed lookup", stdout.String())
+			}
+		})
+	}
 }
