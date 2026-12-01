@@ -516,3 +516,30 @@ func TestRetryHardFailSparesIndependentSinkAndTeardown(t *testing.T) {
 	requireClosedPass(t, store, rootID, "cleanup")
 	requireRootOutcome(t, store, rootID, beadmeta.OutcomeFail)
 }
+
+// TestScopedRetryHardFailKeepsAbortScope: a retry inside a scope
+// (gc.on_fail=abort_scope) that hard-fails still fails through its scope's
+// abort; the unscoped downstream skip never fires.
+func TestScopedRetryHardFailKeepsAbortScope(t *testing.T) {
+	store := beads.NewMemStore()
+	rootID := cookTeardownMolecule(t, store)
+
+	runMolecule(t, store, rootID, beadmeta.OutcomeFail)
+
+	requireNoRetryHardFailSkips(t, store, rootID)
+	work := mustGetBead(t, store, findWorkflowBeadByRef(t, store, rootID, "teardown-settlement.work").ID)
+	if work.Status != "closed" || work.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail ||
+		work.Metadata[beadmeta.FinalDispositionMetadataKey] != beadmeta.DispositionHardFail {
+		t.Fatalf("work control = status %q outcome %q disposition %q, want closed/fail/hard_fail",
+			work.Status, work.Metadata[beadmeta.OutcomeMetadataKey], work.Metadata[beadmeta.FinalDispositionMetadataKey])
+	}
+	body := mustGetBead(t, store, findWorkflowBeadByRef(t, store, rootID, "teardown-settlement.body").ID)
+	if body.Status != "closed" || body.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
+		t.Fatalf("scope body = status %q outcome %q, want closed/fail (abort_scope):\n%s",
+			body.Status, body.Metadata[beadmeta.OutcomeMetadataKey], memberReport(t, store, rootID))
+	}
+	root := mustGetBead(t, store, rootID)
+	if root.Status != "closed" || root.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
+		t.Fatalf("root = status %q outcome %q, want closed/fail:\n%s", root.Status, root.Metadata[beadmeta.OutcomeMetadataKey], memberReport(t, store, rootID))
+	}
+}
