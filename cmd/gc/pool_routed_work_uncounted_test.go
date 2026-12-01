@@ -479,3 +479,83 @@ func TestBuildDesiredState_BlockedTaskInProbedLegGivesNoRoutedWorkUncounted(t *t
 		t.Fatalf("%d routed_work_uncounted events (gaps %+v), want none", len(got), result.RoutedWorkUncountedGaps)
 	}
 }
+
+// TestBuildDesiredState_RoutedWorkUncountedSilentWhenPoolWantsSessions: a
+// routed step beside a ready routed task gives the pool a desired session,
+// so the step is not reported though the Ready probe cannot see it.
+func TestBuildDesiredState_RoutedWorkUncountedSilentWhenPoolWantsSessions(t *testing.T) {
+	e := newLegAgreementEnv(t, false)
+	e.cfg.Agents = uncountedTestConfig().Agents
+	for _, typ := range []string{"step", "task"} {
+		if _, err := e.work.Create(beads.Bead{
+			Title: typ + " routed to the pool", Type: typ, Status: "open",
+			Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+		}); err != nil {
+			t.Fatalf("seed %s: %v", typ, err)
+		}
+	}
+	result, got := buildUncountedEvents(t, e)
+	if n := result.ScaleCheckCounts["worker"]; n == 0 {
+		t.Fatalf("worker scale-check count = 0, want the ready task counted")
+	}
+	if len(got) != 0 {
+		t.Fatalf("%d routed_work_uncounted events (gaps %+v), want none while the pool wants sessions", len(got), result.RoutedWorkUncountedGaps)
+	}
+}
+
+// TestBuildDesiredState_RoutedWorkUncountedSilentForSuspendedAgent: a
+// suspended agent is held at zero on purpose, so a step routed to it is not
+// reported.
+func TestBuildDesiredState_RoutedWorkUncountedSilentForSuspendedAgent(t *testing.T) {
+	e := newLegAgreementEnv(t, false)
+	e.cfg.Agents = uncountedTestConfig().Agents
+	e.cfg.Agents[0].Suspended = true
+	if _, err := e.work.Create(beads.Bead{
+		Title: "step routed to a suspended pool", Type: "step", Status: "open",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+	}); err != nil {
+		t.Fatalf("seed step: %v", err)
+	}
+	result, got := buildUncountedEvents(t, e)
+	if len(got) != 0 {
+		t.Fatalf("%d routed_work_uncounted events (gaps %+v), want none for a suspended agent", len(got), result.RoutedWorkUncountedGaps)
+	}
+}
+
+// TestRoutedWorkUncountedGaps_SilentWhenDemandReadPartial: a partial read of
+// the template's demand (its default, custom or named probe, or the routed
+// census itself) or a nonzero desired count means the build cannot say the
+// routed step is uncounted, so the classifier names no gap.
+func TestRoutedWorkUncountedGaps_SilentWhenDemandReadPartial(t *testing.T) {
+	base := func() collectedDemand {
+		return collectedDemand{
+			UnassignedRouted:     []beads.Bead{routedRow("gc-step", "step", "worker")},
+			UnassignedRoutedRefs: []string{"city:test-city"},
+			DefaultProbeRefs:     workerProbeRefs("city"),
+		}
+	}
+	if got := routedWorkUncountedGaps(uncountedTestConfig(), base(), nil); len(got) != 1 {
+		t.Fatalf("control: gaps = %+v, want one", got)
+	}
+	partial := map[string]bool{"worker": true}
+	cases := []struct {
+		name        string
+		mutate      func(*collectedDemand)
+		poolDesired map[string]int
+	}{
+		{name: "default probe partial", mutate: func(c *collectedDemand) { c.DefaultPartials = partial }},
+		{name: "custom probe partial", mutate: func(c *collectedDemand) { c.CustomPartials = partial }},
+		{name: "named probe partial", mutate: func(c *collectedDemand) { c.NamedPartials = partial }},
+		{name: "routed census partial", mutate: func(c *collectedDemand) { c.UnassignedRoutedPartial = true }},
+		{name: "nonzero desired", mutate: func(*collectedDemand) {}, poolDesired: map[string]int{"worker": 1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := base()
+			tc.mutate(&in)
+			if got := routedWorkUncountedGaps(uncountedTestConfig(), in, tc.poolDesired); len(got) != 0 {
+				t.Fatalf("gaps = %+v, want none", got)
+			}
+		})
+	}
+}
