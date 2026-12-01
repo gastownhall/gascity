@@ -25,7 +25,10 @@ package main
 // call site has run, or earlier in a long-lived process: registering or
 // unregistering a runtime for the city retires its memo
 // (retireCLIStorageRoutesFor), and while a runtime is registered the funnel
-// answers with that runtime's routes and memoizes nothing.
+// answers with that runtime's routes and memoizes nothing. The close at exit
+// never waits for a resolution still in flight, which is how a command that
+// abandoned a stalled read still exits: that resolution closes what it opened
+// when it returns (closeCLIStorageRoutes).
 //
 // # It resolves the config itself
 //
@@ -104,13 +107,79 @@ type cliStorageRoutesEntry struct {
 	// until expires and then resolved again.
 	unsettled bool
 	expires   time.Time
-	// abandoned marks a slot a retirement or close completed the Once on
-	// before any resolver ran it (retireCLIStorageRoutesFor,
-	// closeCLIStorageRoutes): it holds no answer, so a resolver that finds it
-	// forgets it and resolves again rather than reading its nil routes as a
-	// city that relocates nothing.
+	// abandoned marks a slot that holds no answer: a retirement or close
+	// completed the Once on it before any resolver ran it
+	// (retireCLIStorageRoutesFor, closeCLIStorageRoutes), or the resolver that
+	// ran it found the slot already detached. A resolver that finds it forgets
+	// it and resolves again rather than reading its nil routes as a city that
+	// relocates nothing.
 	abandoned bool
+
+	// mu guards resolving and detached, the handshake that lets
+	// closeCLIStorageRoutes leave a resolution in flight to close its own
+	// routes instead of waiting for it.
+	mu sync.Mutex
+	// resolving is true while resolve runs the resolution inside the Once.
+	resolving bool
+	// detached is set once closeCLIStorageRoutes has taken the slot out of
+	// the memo.
+	detached bool
 }
+
+// resolve fills the slot, at most once. A slot a close has already detached
+// is marked abandoned instead, without resolving. A close that detached the
+// slot while the resolution ran did not wait for it, so resolve closes the
+// routes itself before any caller gets them, and that caller fails closed
+// with the store's own error.
+func (e *cliStorageRoutesEntry) resolve(cityPath string) {
+	e.once.Do(func() {
+		if !e.beginResolve() {
+			e.abandoned = true
+			return
+		}
+		e.routes, e.unsettled = cliStorageRoutesResolve(cityPath)
+		if e.unsettled {
+			e.expires = time.Now().Add(cliStorageRoutesUnsettledTTL)
+		}
+		if e.endResolve() {
+			closeDetachedCLIStorageRoutes(filepath.Clean(cityPath), e.routes)
+		}
+	})
+}
+
+// beginResolve marks a resolution in flight, or reports false for a slot a
+// close has already detached.
+func (e *cliStorageRoutesEntry) beginResolve() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.detached {
+		return false
+	}
+	e.resolving = true
+	return true
+}
+
+// endResolve marks the resolution finished and reports whether a close
+// detached the slot while it ran, which leaves its routes to the resolver.
+func (e *cliStorageRoutesEntry) endResolve() (closeRoutes bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.resolving = false
+	return e.detached
+}
+
+// detach marks the slot detached and reports whether a resolution is in
+// flight, in which case its resolver closes what it opens.
+func (e *cliStorageRoutesEntry) detach() (inFlight bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.detached = true
+	return e.resolving
+}
+
+// cliStorageRoutesResolve is the resolution a memo slot runs: a seam, so a
+// test can hold one in flight.
+var cliStorageRoutesResolve = resolveCLIStorageRoutes
 
 // cliStorageRoutesUnsettledTTL is how long an unsettled answer is reused. A
 // one-shot command reaches a class resolver many times within milliseconds;
@@ -148,20 +217,12 @@ func cliStorageRoutes(cityPath string) *storageRoutes {
 		return nil
 	}
 	clean := filepath.Clean(cityPath)
-	resolve := func(entry *cliStorageRoutesEntry) {
-		entry.once.Do(func() {
-			entry.routes, entry.unsettled = resolveCLIStorageRoutes(cityPath)
-			if entry.unsettled {
-				entry.expires = time.Now().Add(cliStorageRoutesUnsettledTTL)
-			}
-		})
-	}
 	for {
 		if registered, ok := registeredResidencyEntry(cityPath); ok {
 			return registered.routes
 		}
 		entry := cliStorageRoutesEntryFor(clean)
-		resolve(entry)
+		entry.resolve(cityPath)
 		if entry.abandoned {
 			forgetCLIStorageRoutesEntry(clean, entry)
 			continue
@@ -171,7 +232,7 @@ func cliStorageRoutes(cityPath string) *storageRoutes {
 			// fresh answer is returned even if it is unsettled too.
 			forgetCLIStorageRoutesEntry(clean, entry)
 			entry = cliStorageRoutesEntryFor(clean)
-			resolve(entry)
+			entry.resolve(cityPath)
 			if entry.abandoned {
 				forgetCLIStorageRoutesEntry(clean, entry)
 				continue
@@ -473,7 +534,14 @@ func retireCLIStorageRoutesFor(cityPath string, keep *storageRoutes) {
 	}
 	delete(cliStorageRoutesByCity, key)
 	cliStorageRoutesMu.Unlock()
-	if err := entry.routes.close(); err != nil {
+	closeDetachedCLIStorageRoutes(key, entry.routes)
+}
+
+// closeDetachedCLIStorageRoutes closes the routes of a slot already taken out
+// of the memo, for a caller with no error to return (a retirement, or the
+// resolver a close left them to): a failure is reported on cliStorageStderr.
+func closeDetachedCLIStorageRoutes(key string, routes *storageRoutes) {
+	if err := routes.close(); err != nil {
 		fmt.Fprintf(cliStorageStderr, "%s: closing the one-shot storage routes of %s: %v\n", cliStorageLogPrefix, key, err) //nolint:errcheck // best-effort stderr
 	}
 }
@@ -485,8 +553,11 @@ func retireCLIStorageRoutesFor(cityPath string, keep *storageRoutes) {
 // The memo is detached under the lock before anything is closed, so a second
 // call closes nothing and the next resolution starts from an empty memo and
 // opens again. A resolution already in flight when the memo is detached is
-// waited for and its routes closed, so its caller can get a closed store for
-// that one call (it fails closed with the store's own error).
+// not waited for, because it may never return: gc convoy status abandons a
+// read stalled inside one when its bound expires, and waiting here would hang
+// the command after its timeout line. Its resolver closes the routes it opened
+// when it returns (cliStorageRoutesEntry.resolve), so they are not leaked, and
+// its caller fails closed with the store's own error.
 //
 // The DERIVED memo goes with it. cliResidencyBindings caches the class-to-store
 // grouping it read out of these routes, so leaving it behind would let the next
@@ -507,9 +578,13 @@ func closeCLIStorageRoutes() error {
 
 	var errs []error
 	for _, entry := range entries {
-		// A resolution still in flight owns a store this close would otherwise
-		// leak: sync.Once.Do returns only after the resolving call has returned,
-		// so waiting on it here is what makes the opened routes visible.
+		if entry.detach() {
+			continue
+		}
+		// No resolution is in flight, and a resolver that enters the Once from
+		// here on finds the slot detached and resolves nothing, so Do returns
+		// at once: it publishes the routes a finished resolution left, or
+		// marks a slot no resolver ever entered abandoned.
 		entry.once.Do(func() { entry.abandoned = true })
 		if err := entry.routes.close(); err != nil {
 			errs = append(errs, err)

@@ -296,10 +296,8 @@ func TestRetireMarksARacingResolversSlotAbandoned(t *testing.T) {
 	// A runtime that already lost its registration unregisters: its retire
 	// runs the slot's Once first.
 	unregisterResidencyRoutes(cityDir, splitRoutesOver(beads.NewMemStore()))
-	// The resolver resumes with the closure cliStorageRoutes runs.
-	entry.once.Do(func() {
-		entry.routes, entry.unsettled = resolveCLIStorageRoutes(cityDir)
-	})
+	// The resolver resumes with the resolution cliStorageRoutes runs.
+	entry.resolve(cityDir)
 	if !entry.abandoned {
 		t.Fatal("the slot the retirement completed is not marked abandoned; its resolver would take nil routes on a split city")
 	}

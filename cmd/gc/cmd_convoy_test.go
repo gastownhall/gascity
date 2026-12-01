@@ -5034,6 +5034,62 @@ func TestConvoyStatusLocalReadTimesOut(t *testing.T) {
 	}
 }
 
+// TestConvoyStatusLocalReadTimesOutInsideRouteResolution pins AC-1 for the
+// stall the by-id open can hit before it opens any store: inside the one-shot
+// storage-routes resolution, which on a split city opens and reads stores
+// itself. The timeout must end the process, not only the read: run()'s exit
+// path closes the storage routes, and a close that waited for the abandoned
+// resolution would hang the command after it printed its timeout line.
+func TestConvoyStatusLocalReadTimesOutInsideRouteResolution(t *testing.T) {
+	convoyStatusLocalStallCity(t)
+	resetCLIStorageRoutes(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enter sync.Once
+	var reads sync.WaitGroup
+	prevResolve, prevRead, prevBound, prevClient := cliStorageRoutesResolve, convoyStatusLocalRead, convoyStatusLocalReadTimeout, convoyStatusAPIClient
+	t.Cleanup(func() {
+		close(release)
+		reads.Wait()
+		cliStorageRoutesResolve, convoyStatusLocalRead, convoyStatusLocalReadTimeout, convoyStatusAPIClient = prevResolve, prevRead, prevBound, prevClient
+	})
+	cliStorageRoutesResolve = func(cityPath string) (*storageRoutes, bool) {
+		enter.Do(func() { close(entered) })
+		<-release
+		return resolveCLIStorageRoutes(cityPath)
+	}
+	convoyStatusLocalRead = func(cityPath, convoyID string, diag io.Writer) convoyStatusLocalResult {
+		reads.Add(1)
+		defer reads.Done()
+		return readConvoyStatusLocal(cityPath, convoyID, diag)
+	}
+	convoyStatusAPIClient = func(string) (*api.Client, string) { return nil, "test: local route" }
+	convoyStatusLocalReadTimeout = 50 * time.Millisecond
+
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() { done <- run([]string{"convoy", "status", "tc-1"}, &stdout, &stderr) }()
+	var code int
+	select {
+	case code = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("gc convoy status did not return within 10s of a 50ms bound with its read stalled inside the storage-routes resolution: the exit path waited for the abandoned read")
+	}
+	select {
+	case <-entered:
+	default:
+		t.Fatalf("the read never reached the storage-routes resolution; stderr=%q", stderr.String())
+	}
+	if code != 1 || stdout.Len() != 0 {
+		t.Fatalf("exit = %d, stdout = %q, want 1 and empty; stderr=%q", code, stdout.String(), stderr.String())
+	}
+	wantLine := regexp.MustCompile(`gc convoy status: local store read of convoy tc-1 in \S+ did not finish within 50ms\n` +
+		regexp.QuoteMeta(`hint: run "gc doctor" for diagnostics`) + "\n")
+	if !wantLine.MatchString(stderr.String()) {
+		t.Fatalf("stderr = %q, want the timeout line followed by the gc doctor hint", stderr.String())
+	}
+}
+
 // TestConvoyStatusLocalReadDropsLateOutput pins AC-3: once the bound has
 // expired, the abandoned read's late diagnostics and result never reach the
 // command's writers, and the timeout result stands.
@@ -5170,14 +5226,15 @@ func TestConvoyStatusLocalReadOnTimeMatchesUnbounded(t *testing.T) {
 }
 
 // TestConvoyStatusLocalReadTimeoutDefault pins AC-4: the production bound is
-// 2m, above the native store's 90s read-retry budget (nativeReadRetryBudget in
-// internal/beads), so a read that rides out a managed Dolt restart completes.
+// 2m, above the native store's read-retry budget (beads.NativeReadRetryBudget,
+// 90s), so a read that rides out a managed Dolt restart completes. The budget
+// is read from internal/beads, so raising it to the bound or past it fails
+// here.
 func TestConvoyStatusLocalReadTimeoutDefault(t *testing.T) {
-	const nativeReadRetryBudget = 90 * time.Second
 	if convoyStatusLocalReadTimeout != 2*time.Minute {
 		t.Fatalf("convoyStatusLocalReadTimeout = %s, want 2m", convoyStatusLocalReadTimeout)
 	}
-	if convoyStatusLocalReadTimeout <= nativeReadRetryBudget {
-		t.Fatalf("convoyStatusLocalReadTimeout = %s, want above the native read-retry budget %s", convoyStatusLocalReadTimeout, nativeReadRetryBudget)
+	if convoyStatusLocalReadTimeout <= beads.NativeReadRetryBudget {
+		t.Fatalf("convoyStatusLocalReadTimeout = %s, want above the native read-retry budget %s", convoyStatusLocalReadTimeout, beads.NativeReadRetryBudget)
 	}
 }

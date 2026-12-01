@@ -1630,12 +1630,19 @@ func renderConvoyStatusFromAPI(cr api.CachedRead[api.ConvoyStatusView], jsonOut 
 }
 
 // convoyStatusLocalReadTimeout bounds the local read of "gc convoy status":
-// the city config load, the by-id store open and resolution probe, the convoy
-// Get and the member listing. beads.Store takes no context, so a stalled
-// store call would otherwise hang the command and every formula step that
-// calls it. 2m sits above the native store's 90s read-retry budget
-// (nativeReadRetryBudget), so a read that rides out a managed Dolt restart
-// still completes. It is a var so tests can shorten it.
+// the city config load, the by-id store open and resolution probe (including
+// the one-shot storage-routes resolution it enters), the convoy Get and the
+// member listing. beads.Store takes no context, so a stalled store call would
+// otherwise hang the command and every formula step that calls it. 2m sits
+// above the native store's 90s read-retry budget (beads.NativeReadRetryBudget),
+// so a read that rides out a managed Dolt restart still completes.
+//
+// It does not sit above the bd fallback lane's budget (120s per read command,
+// up to three attempts), so a read on that lane can be cut. Nothing cancels
+// the abandoned read, so gc exits without the process-group kill that reaps a
+// timed-out bd command: on Linux the parent-death signal still kills the bd
+// process itself, on darwin it outlives gc. It is a var so tests can shorten
+// it.
 var convoyStatusLocalReadTimeout = 2 * time.Minute
 
 // convoyStatusLocalResult is the outcome of the local convoy status read.
@@ -1669,7 +1676,13 @@ func readConvoyStatusLocal(cityPath, convoyID string, diag io.Writer) convoyStat
 // read runs under convoyStatusLocalReadTimeout on its own goroutine writing
 // to a private buffer; rendering happens here on the caller's writers. When
 // the bound expires it reports the convoy, city and bound with the gc doctor
-// hint and returns 1; the abandoned read's late output is dropped.
+// hint and returns 1. The abandoned read's late output to that buffer is
+// dropped, and run()'s exit path does not wait for the read: it leaves a
+// storage-routes resolution still in flight to close its own routes
+// (closeCLIStorageRoutes). Output the read sends to a process-wide writer
+// instead, such as the storage-routes funnel's refusal and degraded-serving
+// lines on cliStorageStderr, still appears if it arrives before the process
+// exits.
 func doConvoyStatusFallback(cityPath, convoyID string, jsonOut bool, stdout, stderr io.Writer) int {
 	type readOutcome struct {
 		result convoyStatusLocalResult
