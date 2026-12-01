@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -1130,7 +1131,7 @@ func openAllConvoyStoresAt(cityPath string, stderr io.Writer, cmdName string) ([
 	// Each open reuses this invocation's cfg rather than reloading city.toml
 	// and every pack include once per store.
 	stores, err := openConvoyStores(cfg, cityPath, "", func(storeDir string) (beads.Store, error) {
-		return openOneShotStoreAtForCityWithConfig(storeDir, cityPath, cfg)
+		return openOneShotStoreAtForCityWithConfig(context.Background(), storeDir, cityPath, cfg)
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", cmdName, err)                   //nolint:errcheck // best-effort stderr
@@ -1426,22 +1427,46 @@ func openConvoyStoreByID(convoyID string, stderr io.Writer, cmdName string) (bea
 		fmt.Fprintf(stderr, "%s: %v\n", cmdName, err) //nolint:errcheck // best-effort stderr
 		return nil, 1
 	}
-	return openConvoyStoreByIDAt(convoyID, cityPath, stderr, cmdName)
+	return openConvoyStoreByIDAt(context.Background(), nil, convoyID, cityPath, stderr, cmdName)
 }
 
 // openConvoyStoreByIDAt is openConvoyStoreByID with a pre-resolved cityPath,
 // used by routed callers that already resolved the city before dispatching
 // to a fallback or mutation path.
-func openConvoyStoreByIDAt(convoyID, cityPath string, stderr io.Writer, cmdName string) (beads.Store, int) {
+//
+// ctx bounds the store opens as far as the beads factory honors them, and
+// phase names the step the leg is on so a deadline overrun can say which one
+// stalled. Callers without a deadline pass context.Background() and a nil
+// phase, which behave exactly as this function always has.
+//
+// The opener closure inlines the deadline-store-open body (it cannot be a
+// helper: the storeclass baseline is shrink-only, and a new function whose
+// signature carries a raw beads.Store cannot be introduced): before each open
+// it refuses once the deadline has passed — so an abandoned leg opens no
+// further candidate store — otherwise it records the phase
+// "opening store <dir>"; after the open returns it records
+// "probing stores for <convoyID>", the Get probes that follow.
+func openConvoyStoreByIDAt(ctx context.Context, phase *localReadPhase, convoyID, cityPath string, stderr io.Writer, cmdName string) (beads.Store, int) {
+	phase.set("loading city config")
 	cfg, prov, err := config.LoadWithIncludes(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"))
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", cmdName, err) //nolint:errcheck // best-effort stderr
 		return nil, 1
 	}
 	emitLoadCityConfigWarnings(stderr, prov)
+	phase.set("locating " + convoyID)
 	// Each probed store reuses this invocation's cfg; see openAllConvoyStoresAt.
 	store, err := resolveConvoyStore(convoyID, cfg, cityPath, func(storeDir string) (beads.Store, error) {
-		return openOneShotStoreAtForCityWithConfig(storeDir, cityPath, cfg)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		phase.set("opening store " + storeDir)
+		store, err := openOneShotStoreAtForCityWithConfig(ctx, storeDir, cityPath, cfg)
+		if err != nil {
+			return nil, err
+		}
+		phase.set("probing stores for " + convoyID)
+		return store, nil
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", cmdName, err)                   //nolint:errcheck // best-effort stderr
@@ -1605,7 +1630,7 @@ func routeConvoyStatus(cityPath, convoyID string, c *api.Client, nilReason strin
 			return nil
 		},
 		func() int { return renderConvoyStatusFromAPI(cr, jsonOut, stdout, stderr) },
-		func() int { return doConvoyStatusFallback(cityPath, convoyID, jsonOut, stdout, stderr) },
+		func() int { return doConvoyStatusFallback(cityPath, convoyID, nilReason, jsonOut, stdout, stderr) },
 	)
 }
 
@@ -1627,10 +1652,29 @@ func renderConvoyStatusFromAPI(cr api.CachedRead[api.ConvoyStatusView], jsonOut 
 	return 0
 }
 
-// doConvoyStatusFallback is the direct-bd path for "gc convoy status".
-func doConvoyStatusFallback(cityPath, convoyID string, jsonOut bool, stdout, stderr io.Writer) int {
-	store, code := openConvoyStoreByIDAt(convoyID, cityPath, stderr, "gc convoy status")
-	if store == nil {
+// doConvoyStatusFallback is the direct-bd path for "gc convoy status". reason
+// is why the router fell back, carried into the timeout diagnostic so a
+// stalled local leg names the route it took; a caller that fell back for no
+// named reason passes "". The leg runs under runLocalReadWithDeadline: on a
+// healthy store its stdout and stderr are unchanged, and on a stalled one it
+// fails within the deadline instead of wedging silently (#5715).
+//
+// The opened store crosses the leg boundary through a captured local rather
+// than the leg's result value: the storeclass baseline is shrink-only, so the
+// leg's result type cannot hold a raw beads.Store. The channel receive that
+// delivers the leg's exit code happens after the store write, so the caller
+// reads it only once the leg has finished.
+func doConvoyStatusFallback(cityPath, convoyID, reason string, jsonOut bool, stdout, stderr io.Writer) int {
+	var store beads.Store
+	_, code := runLocalReadWithDeadline("convoy status", reason, stderr, func(ctx context.Context, phase *localReadPhase, gated io.Writer) (int, int) {
+		opened, openCode := openConvoyStoreByIDAt(ctx, phase, convoyID, cityPath, gated, "gc convoy status")
+		if opened == nil {
+			return 0, openCode
+		}
+		store = opened
+		return 0, 0
+	})
+	if code != 0 {
 		return code
 	}
 	return doConvoyStatusWithJSON(store, []string{convoyID}, jsonOut, stdout, stderr)
