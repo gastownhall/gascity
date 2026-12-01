@@ -467,6 +467,45 @@ func TestRetrySupersededAttemptDoesNotFailWorkflow(t *testing.T) {
 	}
 }
 
+// TestRetryHardFailSparesIndependentSinkAndTeardown pins the shape of the
+// skipped cone (AC-5): the skip takes the hard-failed control's downstream
+// cone (review, publish) but spares an independent sink (lint) and the
+// teardown tail (cleanup, which needs review but is excluded by its
+// scope_role). Both still run to completion, and the workflow finalizes
+// fail over the closed sinks.
+func TestRetryHardFailSparesIndependentSinkAndTeardown(t *testing.T) {
+	t.Parallel()
+
+	store := beads.NewMemStore()
+	g := buildRetryHardFailWorkflow(t, store, retryHardFailSpec{lint: true, cleanup: true})
+
+	serveRetryHardFailWorkflow(t, store)
+
+	// The downstream cone of the draft control is skipped.
+	requireClosedOutcome(t, store, g.review.ID, skipRetryHardFailCloseOutcome())
+	requireClosedOutcome(t, store, g.publish.ID, skipRetryHardFailCloseOutcome())
+	// The independent sink and the teardown tail are spared: they ran to
+	// completion and carry no skip reason.
+	requireClosedOutcome(t, store, g.lint.ID, map[string]string{
+		"gc.outcome":   beadmeta.OutcomePass,
+		"close_reason": "",
+	})
+	requireClosedOutcome(t, store, g.cleanup.ID, map[string]string{
+		"gc.outcome":   beadmeta.OutcomePass,
+		"close_reason": "",
+	})
+	requireClosedOutcome(t, store, g.draft.ID, map[string]string{
+		"gc.outcome":           beadmeta.OutcomeFail,
+		"gc.final_disposition": beadmeta.DispositionHardFail,
+	})
+	requireClosedOutcome(t, store, g.finalizer.ID, map[string]string{
+		"gc.outcome": beadmeta.OutcomePass,
+	})
+	requireClosedOutcome(t, store, g.root.ID, map[string]string{
+		"gc.outcome": beadmeta.OutcomeFail,
+	})
+}
+
 // TestRetryHardFailFinalizesWorkflowFailed drives AC-1's workflow through
 // serve-style cycles to quiescence (AC-2): after the draft control
 // hard-failed and skipped its downstream cone, the finalizer settles, the
