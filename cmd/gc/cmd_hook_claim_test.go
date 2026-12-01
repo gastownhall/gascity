@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"slices"
@@ -1354,5 +1355,88 @@ func TestHookClaimWithBdStoreGuardedTierOneUpdate(t *testing.T) {
 	}
 	if !reflect.DeepEqual(update, want) {
 		t.Fatalf("guarded claim argv =\n%v\nwant\n%v", update, want)
+	}
+}
+
+// TestHookClaimNoConditionalWriteFailsClosed pins #8960's floor: a claim
+// store with neither revision-fenced writes nor an assignment guard gets NO
+// claim at all — nothing is written, the loss is published as claim_failed
+// with an error naming the conditional-write capability the store lacks, and
+// claims_errored carries the refusal to the drain instead of a silent skip.
+func TestHookClaimNoConditionalWriteFailsClosed(t *testing.T) {
+	mem := beads.NewMemStore()
+	mem.DisableConditionalWrites = true // neither revision fences nor an assignment guard
+	created, err := mem.Create(beads.Bead{
+		Title:  "unfenceable candidate",
+		Type:   "task",
+		Status: "open",
+		Metadata: map[string]string{
+			beadmeta.RoutedToMetadataKey: "worker",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create candidate: %v", err)
+	}
+	observed, err := mem.Get(created.ID)
+	if err != nil {
+		t.Fatalf("observe candidate: %v", err)
+	}
+	recording := beadstest.NewOpRecordingStore(mem)
+
+	var claimFailures []string
+	ops := hookFanoutBaseOps(func(_ context.Context, _ string, _ []string, req hookClaimRequest) (beads.Bead, bool, error) {
+		graph, err := storebinding.NewBeadsGraphStore(recording)
+		if err != nil {
+			t.Fatalf("opening the work-store claim door: %v", err)
+		}
+		return hookClaimExactOnStore(graph, req)
+	})
+	ops.StoreRef = func(string) string { return "/rig" }
+	ops.EmitWorkStartedUnrecorded = func(string, string, string, error) {}
+	ops.StampSessionClaim = func(string, string) error { return nil }
+	ops.EmitClaimFailed = func(beadID string, _ hookClaimOptions, err error) {
+		claimFailures = append(claimFailures, fmt.Sprintf("%s: %v", beadID, err))
+	}
+	opts := hookClaimOptions{
+		Assignee:           "worker-1",
+		IdentityCandidates: []string{"worker-1"},
+		RouteTargets:       []string{"worker"},
+		Env:                []string{"GC_SESSION_ID=sess-42", "GC_SESSION_NAME=gc__worker-1"},
+		JSON:               true,
+	}
+
+	var stdout, stderr bytes.Buffer
+	result := claimFirstEligibleHookCandidate([]beads.Bead{observed}, opts, ops, "/rig", &stdout, &stderr)
+	if result.terminal {
+		t.Fatalf("claim result = %+v, want the tier to move on and flag the drain", result)
+	}
+	if !result.claimsErrored {
+		t.Fatalf("claim result = %+v, want claims_errored: a store that cannot fence must not read as idle", result)
+	}
+	if len(claimFailures) != 1 || !strings.HasPrefix(claimFailures[0], created.ID+": ") {
+		t.Fatalf("claim failures = %q, want exactly one %s failure", claimFailures, created.ID)
+	}
+	if failure := claimFailures[0]; !strings.Contains(failure, "assignment-guarded update") || !strings.Contains(failure, "capability") {
+		t.Fatalf("claim failure = %q, want it to name the missing conditional-write capability", failure)
+	}
+	// Nothing was written: no write op succeeded and the bead stands untouched.
+	for _, op := range recording.Ops() {
+		if op.ID != created.ID {
+			continue
+		}
+		switch op.Kind {
+		case beadstest.OpUpdate, beadstest.OpUpdateIfMatch, beadstest.OpSetMetadata, beadstest.OpSetMetadataBatch:
+			if op.Err == nil {
+				t.Fatalf("write op %s succeeded on a store with no conditional write: the claim must fail closed", op.Kind)
+			}
+		}
+	}
+	final, err := mem.Get(created.ID)
+	if err != nil {
+		t.Fatalf("re-read candidate: %v", err)
+	}
+	if final.Status != "open" || final.Assignee != "" || final.Metadata[beadmeta.ClaimGenerationMetadataKey] != "" {
+		t.Fatalf("bead = %q/%q gen %q, want the untouched open/unassigned candidate with no claim generation",
+			final.Status, final.Assignee, final.Metadata[beadmeta.ClaimGenerationMetadataKey])
 	}
 }
