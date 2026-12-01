@@ -75,6 +75,19 @@ func (c *StreamCursor) Resume(city string) (uint64, bool) {
 	return seq, ok
 }
 
+// Rebase lowers the city's position to seq, even when that is below its
+// current position: the city returned with a log whose head is below the
+// position the stream remembers for it, so that position cannot be honored.
+// It forgets the city's departed memory and order entry, so a following
+// Attach keeps the rebased position and Advance accepts the new log's seqs.
+func (c *StreamCursor) Rebase(city string, seq uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.departed, city)
+	c.dropOrderLocked(city)
+	c.live[city] = seq
+}
+
 // Retain prunes the composite cursor to the cities in providers, the provider
 // set a membership sync is about to reconcile the watcher with. Cities absent
 // from it depart: they leave the composite cursor but their position is

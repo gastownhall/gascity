@@ -155,3 +155,36 @@ func TestStreamCursorPrunesAndBoundsDepartedCities(t *testing.T) {
 		t.Fatalf("newest departed city Resume = %d,%v, want 1,true", seq, ok)
 	}
 }
+
+// TestStreamCursorRebase pins the one way a city's position can be lowered:
+// a city that left the provider set and returned with a recreated log whose
+// head is below the position the stream remembers. Rebase sets the position
+// to the new head even though it is lower, clears the departed memory (so a
+// following Attach keeps the rebased position instead of raising it back),
+// and Advance accepts the new log's seqs above the rebased position.
+func TestStreamCursorRebase(t *testing.T) {
+	c := NewStreamCursor(map[string]uint64{"alpha": 10})
+
+	c.Rebase("alpha", 4)
+
+	if seq, ok := c.Resume("alpha"); !ok || seq != 4 {
+		t.Fatalf("Resume after Rebase = %d, %v; want 4, true", seq, ok)
+	}
+	// A departed memory must not raise the position back: Retain moves the
+	// rebased position to departed, and a following Attach at the new head
+	// keeps it instead of taking the max with the old departed value.
+	c.Retain(map[string]Provider{})
+	if seq, ok := c.Resume("alpha"); !ok || seq != 4 {
+		t.Fatalf("Resume after Retain = %d, %v; want 4, true", seq, ok)
+	}
+	c.Attach(map[string]uint64{"alpha": 4})
+	if seq, ok := c.Resume("alpha"); !ok || seq != 4 {
+		t.Fatalf("Resume after Attach = %d, %v; want 4, true (rebased position kept)", seq, ok)
+	}
+	if !c.Advance("alpha", 5) {
+		t.Fatal("Advance(5) after Rebase to 4 = false, want true (new log seqs accepted)")
+	}
+	if c.Advance("alpha", 4) {
+		t.Fatal("Advance(4) after delivering 5 = true, want false (dedup still applies)")
+	}
+}

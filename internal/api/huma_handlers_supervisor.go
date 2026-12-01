@@ -860,6 +860,14 @@ func (sm *SupervisorMux) precheckGlobalEventStream(ctx context.Context, _ *Super
 	return nil
 }
 
+// streamGap carries one city's resume gap from a membership sync's attach
+// callback to the stream loop, which rebases the composite cursor and writes
+// the stream_reset frame before the city's watcher attaches.
+type streamGap struct {
+	city string
+	gap  events.ResumeGap
+}
+
 // streamGlobalEvents emits tagged events with composite per-city cursor IDs.
 // Once the stream is prepared and headers are committed, failures terminate
 // the stream cleanly because there is no way to return an HTTP error.
@@ -938,6 +946,12 @@ func (sm *SupervisorMux) streamGlobalEvents(hctx huma.Context, input *Supervisor
 	defer resync.Stop()
 	replayNewCitiesFromZero := cursor == "0"
 	streamCtx := hctx.Context()
+	// resets hands a returning city's resume gap from a sync's attach callback
+	// to the stream loop. It is unbuffered: the callback blocks until the loop
+	// has taken the gap, so the loop rebases the composite cursor and writes
+	// the reset frame before the city's watcher attaches and its new events
+	// can reach the wire.
+	resets := make(chan streamGap)
 	syncDone := make(chan struct{}, 1)
 	syncing, syncPending := false, false
 	runSync := func() {
@@ -949,11 +963,28 @@ func (sm *SupervisorMux) streamGlobalEvents(hctx huma.Context, input *Supervisor
 		_, err := mw.Sync(providers, func(city string, p events.Provider) (uint64, error) {
 			// A city the client already has a position for (from its resume
 			// cursor, from what this stream delivered, or from before it left
-			// the city set) resumes there without a gap. Otherwise it starts
-			// from "now", like a head-start connection, unless the client
-			// asked for replay from zero.
+			// the city set) resumes there without a gap — unless the log it
+			// returned with cannot honor that position (a city recreated under
+			// the same name, #7649): then the gap goes to the stream loop,
+			// which rebases the position and signals stream_reset, and the
+			// city resumes from its new head. Otherwise it starts from "now",
+			// like a head-start connection, unless the client asked for
+			// replay from zero.
 			seq, ok := position.Resume(city)
-			if !ok && !replayNewCitiesFromZero {
+			if ok {
+				plan, err := events.PlanResume(p, seq)
+				if err != nil {
+					return 0, err
+				}
+				if plan.Gap != nil {
+					select {
+					case resets <- streamGap{city: city, gap: *plan.Gap}:
+					case <-streamCtx.Done():
+						return 0, streamCtx.Err()
+					}
+				}
+				seq = plan.AfterSeq
+			} else if !replayNewCitiesFromZero {
 				var err error
 				if seq, err = p.LatestSeq(); err != nil {
 					return 0, err
@@ -987,6 +1018,17 @@ func (sm *SupervisorMux) streamGlobalEvents(hctx huma.Context, input *Supervisor
 		select {
 		case <-hctx.Context().Done():
 			return
+		case rst := <-resets:
+			// A membership sync re-attached a returning city whose remembered
+			// position its recreated log cannot honor: lower the composite
+			// cursor to the new head and tell the client before any of that
+			// city's new events.
+			position.Rebase(rst.city, rst.gap.ResumeSeq)
+			log.Printf("api: supervisor events-stream: reset: city=%s reason=%s requested_seq=%d resume_seq=%d head_seq=%d",
+				rst.city, wireResetReason(rst.gap.Reason), rst.gap.RequestedSeq, rst.gap.ResumeSeq, rst.gap.HeadSeq)
+			if err := send(StringIDMessage{ID: position.Format(), Data: newTaggedEventStreamResetEvent(rst.city, rst.gap)}); err != nil {
+				return
+			}
 		case <-changes:
 			changes = sm.cityChanges()
 			requestSync()
