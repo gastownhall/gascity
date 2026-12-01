@@ -67,8 +67,7 @@ func (f *fakeGitProbe) WorktreeRemove(path string, force bool) error {
 }
 
 // assertWorktreeStaleMarker fails the test unless workerDir contains a
-// .worktree-stale marker satisfying the full contract established by
-// packs/gastown/scripts/worktree-setup.sh's write_stale_marker: the
+// .worktree-stale marker satisfying the marker contract: the
 // machine-readable header (branch=, worktree=, reason=, blocking=, at=)
 // followed by a blank line and self-contained WHAT HAPPENED / WHAT TO DO
 // prose, with the header preceding the prose. Shared by both the raw and
@@ -785,9 +784,7 @@ func TestWriteWorktreeStaleMarker_UnpushedGuidanceMentionsRecoveryCommand(t *tes
 // TestWorktreeStaleGuidance exercises worktreeStaleGuidance directly: every
 // known reason code must be self-contained (WHAT HAPPENED / WHAT TO DO /
 // NEVER) and reason-specific, and an unrecognized reason code must still
-// fall back to guidance rather than leaving the reader with nothing — the
-// same guarantee packs/gastown/scripts/worktree-setup.sh's
-// stale_marker_guidance makes for its own fallback case.
+// fall back to guidance rather than leaving the reader with nothing.
 func TestWorktreeStaleGuidance(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -800,7 +797,7 @@ func TestWorktreeStaleGuidance(t *testing.T) {
 			name:   "uncommitted work lists dirty paths",
 			reason: worktreeStaleReasonUncommittedWork,
 			dirty:  " M cmd/gc/foo.go\n?? cmd/gc/bar_test.go\n",
-			want:   []string{"WHAT HAPPENED", "WHAT TO DO", "NEVER", "cmd/gc/foo.go", "cmd/gc/bar_test.go", "git status --porcelain"},
+			want:   []string{"WHAT HAPPENED", "WHAT TO DO", "NEVER", "cmd/gc/foo.go", "cmd/gc/bar_test.go", "git status --porcelain", "other than this marker"},
 		},
 		{
 			name:   "uncommitted work with no listing still self-describes",

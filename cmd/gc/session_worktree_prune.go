@@ -63,10 +63,7 @@ func managedWorktreeRefusal(gp gitProbe) string {
 }
 
 // Reason codes recorded in a .worktree-stale marker's reason= header field
-// by writeWorktreeStaleMarker. These are the worker_dir-reclaim gates; they
-// are disjoint from the session-start gates in
-// packs/gastown/scripts/worktree-setup.sh (rebase-onto-main-conflicted and
-// friends), which fire on a different scenario and write their own marker.
+// by writeWorktreeStaleMarker; these are the worker_dir-reclaim gates.
 const (
 	worktreeStaleReasonUncommittedWork = "uncommitted-work"
 	worktreeStaleReasonUnpushedCommits = "unpushed-commits"
@@ -77,11 +74,9 @@ const (
 // can later detect when it's safe to reclaim. Best-effort: write failures are
 // logged but never alter the caller's control flow.
 //
-// The marker follows the same contract as
-// packs/gastown/scripts/worktree-setup.sh's write_stale_marker: a
-// machine-readable header (branch=, worktree=, reason=, blocking=, at=)
-// census/recovery tooling can grep, followed by a blank line and
-// self-contained prose for whoever finds the marker next.
+// The marker is a machine-readable header (branch=, worktree=, reason=,
+// blocking=, at=, written-by=) census/recovery tooling can grep, followed by
+// a blank line and self-contained prose for whoever finds the marker next.
 func writeWorktreeStaleMarker(gp gitProbe, workerDir, reason string, stderr io.Writer) {
 	branch, err := gp.CurrentBranch()
 	if err != nil {
@@ -134,9 +129,7 @@ func writeFileReplacing(path string, data []byte) (err error) {
 }
 
 // worktreeStaleGuidance returns the self-contained WHAT HAPPENED / WHAT TO
-// DO / NEVER prose for a .worktree-stale marker. Mirrors the contract
-// packs/gastown/scripts/worktree-setup.sh's stale_marker_guidance
-// establishes for its own (disjoint) reason codes: an agent recovering
+// DO / NEVER prose for a .worktree-stale marker. An agent recovering
 // from a marker reads this text and nothing else, so every reason code —
 // including one this function doesn't recognize — must produce guidance
 // rather than leave the reader with nothing. Commands are written bare
@@ -168,7 +161,8 @@ WHAT TO DO
      "??" entries are untracked: git restore leaves them alone. Commit one
      by naming it (git add <path>), or delete it by name (rm <path>) once
      you are sure it is yours.
-  4. When nothing is left dirty, remove this marker. The session
+  4. When nothing other than this marker is left dirty (the marker
+     itself shows as ?? .worktree-stale), remove it. The session
      reconciler does not re-check it, so it stays until you do:
        rm .worktree-stale
 
