@@ -686,3 +686,182 @@ func TestClaimExact_ConcurrentSameObservation(t *testing.T) {
 		t.Fatalf("claim generation = %q, want exactly one committed transition to 1", gen)
 	}
 }
+
+// guardedClaimCall records one assignment-guarded write a target applied.
+type guardedClaimCall struct {
+	id, status, assignee string
+	opts                 beads.UpdateOpts
+}
+
+// assignmentGuardedClaimTarget is a ClaimTarget whose revision fence is
+// unavailable — the shape of a bd behind BdStore that lacks --if-revision —
+// but whose assignment guard applies writes only while the observed status and
+// assignee still hold. reject makes every guard write lose, the way a rival
+// claimant that took the bead between the read and the write does.
+type assignmentGuardedClaimTarget struct {
+	bead          beads.Bead
+	reject        bool
+	revisionCalls int
+	guardCalls    []guardedClaimCall
+}
+
+func (t *assignmentGuardedClaimTarget) Get(id string) (beads.Bead, error) {
+	if id != t.bead.ID {
+		return beads.Bead{}, fmt.Errorf("get %q: %w", id, beads.ErrNotFound)
+	}
+	return t.bead, nil
+}
+
+func (t *assignmentGuardedClaimTarget) UpdateIfMatch(_ string, _ int64, _ beads.UpdateOpts) error {
+	t.revisionCalls++
+	return beads.ErrConditionalWriteUnsupported
+}
+
+func (t *assignmentGuardedClaimTarget) UpdateIfAssignment(id, expectedStatus, expectedAssignee string, opts beads.UpdateOpts) (bool, error) {
+	t.guardCalls = append(t.guardCalls, guardedClaimCall{id: id, status: expectedStatus, assignee: expectedAssignee, opts: opts})
+	if t.reject {
+		return false, nil
+	}
+	if expectedStatus != t.bead.Status || expectedAssignee != t.bead.Assignee {
+		return false, nil
+	}
+	if opts.Status != nil {
+		t.bead.Status = *opts.Status
+	}
+	if opts.Assignee != nil {
+		t.bead.Assignee = *opts.Assignee
+	}
+	for k, v := range opts.Metadata {
+		if t.bead.Metadata == nil {
+			t.bead.Metadata = map[string]string{}
+		}
+		t.bead.Metadata[k] = v
+	}
+	t.bead.Revision++
+	return true, nil
+}
+
+// revisionOnlyClaimTarget answers the unsupported sentinel and carries NO
+// assignment guard, so neither tier can fence a write.
+type revisionOnlyClaimTarget struct {
+	bead          beads.Bead
+	revisionCalls int
+}
+
+func (t *revisionOnlyClaimTarget) Get(id string) (beads.Bead, error) {
+	if id != t.bead.ID {
+		return beads.Bead{}, fmt.Errorf("get %q: %w", id, beads.ErrNotFound)
+	}
+	return t.bead, nil
+}
+
+func (t *revisionOnlyClaimTarget) UpdateIfMatch(_ string, _ int64, _ beads.UpdateOpts) error {
+	t.revisionCalls++
+	return beads.ErrConditionalWriteUnsupported
+}
+
+// TestClaimExact_AssignmentGuardTier pins the second-tier fence (#8960): a
+// claim store whose backend cannot fence on revision (released bd, which has
+// no --if-revision) but can guard on status and assignee (--if-status /
+// --if-assignee) still claims — with the same effects, generation included, in
+// the one guarded write — and a store with neither capability still fails
+// closed.
+func TestClaimExact_AssignmentGuardTier(t *testing.T) {
+	t.Run("guarded claim applies the effects with the generation in one write", func(t *testing.T) {
+		target := &assignmentGuardedClaimTarget{bead: beads.Bead{
+			ID:     "work-1",
+			Status: "open",
+			Metadata: map[string]string{
+				beadmeta.RootBeadIDMetadataKey: "root-1",
+				beadmeta.StepIDMetadataKey:     "build",
+			},
+		}}
+		inProgress := "in_progress"
+		got, outcome, err := ClaimExactOn(target, "work-1",
+			ClaimExactPreconditions{
+				Status:     strp("open"),
+				Assignee:   strp(""),
+				RootBeadID: strp("root-1"),
+				StepID:     strp("build"),
+			}, "",
+			beads.UpdateOpts{Status: &inProgress, Assignee: strp("worker-1"), Metadata: map[string]string{"gc.session_id": "sess-1"}})
+		if err != nil || outcome != ClaimExactClaimed {
+			t.Fatalf("ClaimExactOn = outcome %q err %v, want claimed/nil", outcome, err)
+		}
+		if target.revisionCalls != 1 {
+			t.Fatalf("revision-fenced writes attempted = %d, want exactly 1 (the refused first tier)", target.revisionCalls)
+		}
+		if len(target.guardCalls) != 1 {
+			t.Fatalf("guarded writes = %d, want exactly 1", len(target.guardCalls))
+		}
+		call := target.guardCalls[0]
+		if call.id != "work-1" || call.status != "open" || call.assignee != "" {
+			t.Fatalf("guard = id %q status %q assignee %q, want the observed open/empty pair", call.id, call.status, call.assignee)
+		}
+		if gen := call.opts.Metadata[beadmeta.ClaimGenerationMetadataKey]; gen != "1" {
+			t.Fatalf("guarded write generation = %q, want the fence's own next generation 1", gen)
+		}
+		if got.Status != "in_progress" || got.Assignee != "worker-1" {
+			t.Fatalf("claimed bead = %q/%q, want in_progress/worker-1", got.Status, got.Assignee)
+		}
+		if got.Metadata[beadmeta.ClaimGenerationMetadataKey] != "1" {
+			t.Fatalf("claimed bead generation = %q, want 1", got.Metadata[beadmeta.ClaimGenerationMetadataKey])
+		}
+	})
+
+	t.Run("a lost guard is stale, not an error", func(t *testing.T) {
+		target := &assignmentGuardedClaimTarget{bead: beads.Bead{ID: "work-1", Status: "open"}, reject: true}
+		inProgress := "in_progress"
+		_, outcome, err := ClaimExactOn(target, "work-1",
+			ClaimExactPreconditions{Status: strp("open"), Assignee: strp("")}, "",
+			beads.UpdateOpts{Status: &inProgress, Assignee: strp("worker-1")})
+		if err != nil {
+			t.Fatalf("ClaimExactOn: %v", err)
+		}
+		if outcome != ClaimExactStale {
+			t.Fatalf("outcome = %q, want %q for a guard the bead no longer satisfies", outcome, ClaimExactStale)
+		}
+		if target.bead.Status != "open" || target.bead.Assignee != "" {
+			t.Fatalf("lost guard mutated the bead: %q/%q", target.bead.Status, target.bead.Assignee)
+		}
+	})
+
+	t.Run("a store with no guard fails closed", func(t *testing.T) {
+		target := &revisionOnlyClaimTarget{bead: beads.Bead{ID: "work-1", Status: "open"}}
+		inProgress := "in_progress"
+		_, outcome, err := ClaimExactOn(target, "work-1",
+			ClaimExactPreconditions{Status: strp("open"), Assignee: strp("")}, "",
+			beads.UpdateOpts{Status: &inProgress, Assignee: strp("worker-1")})
+		if err == nil {
+			t.Fatal("expected an error when the store can neither fence nor guard")
+		}
+		if !beads.IsConditionalWriteUnsupported(err) {
+			t.Fatalf("error = %v, want the conditional-write-unsupported sentinel", err)
+		}
+		if outcome != "" {
+			t.Fatalf("outcome = %q, want empty on error", outcome)
+		}
+		if target.bead.Status != "open" {
+			t.Fatalf("bead mutated despite no conditional write: %q", target.bead.Status)
+		}
+	})
+
+	t.Run("a fence that does not pin status and assignee never uses the guard", func(t *testing.T) {
+		target := &assignmentGuardedClaimTarget{bead: beads.Bead{ID: "work-1", Status: "open"}}
+		_, outcome, err := ClaimExactOn(target, "work-1",
+			ClaimExactPreconditions{Assignee: strp("")}, "",
+			beads.UpdateOpts{Assignee: strp("worker-1")})
+		if err == nil {
+			t.Fatal("expected an error: the assignment guard cannot express a don't-care status")
+		}
+		if !beads.IsConditionalWriteUnsupported(err) {
+			t.Fatalf("error = %v, want the conditional-write-unsupported sentinel", err)
+		}
+		if outcome != "" {
+			t.Fatalf("outcome = %q, want empty on error", outcome)
+		}
+		if len(target.guardCalls) != 0 {
+			t.Fatalf("guarded writes = %d, want none: the guard cannot fence what the claim did not observe", len(target.guardCalls))
+		}
+	})
+}

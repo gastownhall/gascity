@@ -454,6 +454,16 @@ func (a *beadsGraphAdapter) UpdateIfMatch(id string, expected int64, opts beads.
 	return writer.UpdateIfMatch(id, expected, opts)
 }
 
+// UpdateIfAssignment guards opts on the observed status/assignee pair through
+// the backing store's assignment guard.
+func (a *beadsGraphAdapter) UpdateIfAssignment(id, expectedStatus, expectedAssignee string, opts beads.UpdateOpts) (bool, error) {
+	guarded, ok := beads.AssignmentGuardedUpdaterFor(a.store)
+	if !ok {
+		return false, unsupportedBeadsCapability("assignment-guarded update")
+	}
+	return guarded.UpdateIfAssignment(id, expectedStatus, expectedAssignee, opts)
+}
+
 func (a *beadsGraphAdapter) CloseIfMatch(id string, expected int64) error {
 	writer, ok := beads.ConditionalWriterFor(a.store)
 	if !ok {

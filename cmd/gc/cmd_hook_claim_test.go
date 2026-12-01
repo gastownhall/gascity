@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1257,4 +1258,101 @@ func TestHookClaimReadyTierFencedAndWritesGeneration(t *testing.T) {
 			t.Fatalf("claim_failed recorded for %q: a stale generation is a refusal, not a failed write", claimFailed)
 		}
 	})
+}
+
+// TestHookClaimWithBdStoreGuardedTierOneUpdate pins #8960's second tier on the
+// work store: a bd whose --help advertises neither --if-revision (the
+// four-verb capability probe fails) but whose update carries the assignment
+// guard (--if-status/--if-assignee) still claims in exactly ONE bd update —
+// carrying the observed open/empty pair as the in-write precondition, the
+// status/assignee edit, the generation, and the session identity — with no bd
+// update --claim anywhere.
+func TestHookClaimWithBdStoreGuardedTierOneUpdate(t *testing.T) {
+	originalRunner := hookClaimCommandRunnerWithEnvContext
+	t.Cleanup(func() { hookClaimCommandRunnerWithEnvContext = originalRunner })
+
+	observedRow := `{"id":"work-1","status":"open","assignee":"","revision":7,"metadata":{"gc.routed_to":"rig/worker","gc.root_bead_id":"root-1","gc.continuation_group":"review"}}`
+	claimedRow := `{"id":"work-1","status":"in_progress","assignee":"worker-1","revision":8,"metadata":{"gc.routed_to":"rig/worker","gc.root_bead_id":"root-1","gc.continuation_group":"review","gc.claim_generation":"1","gc.session_id":"sess-1"}}`
+
+	var calls [][]string
+	claimed := false
+	hookClaimCommandRunnerWithEnvContext = func(_ context.Context, _ map[string]string) beads.CommandRunner {
+		return func(_ string, name string, args ...string) ([]byte, error) {
+			if name != "bd" {
+				t.Fatalf("command name = %q, want bd", name)
+			}
+			calls = append(calls, append([]string(nil), args...))
+			switch {
+			case len(args) == 2 && args[1] == "--help":
+				// The four-verb capability probe: this bd has no --if-revision.
+				return []byte("  --if-status S    update only while status is S\n  --if-assignee A  update only while assignee is A\n"), nil
+			case args[0] == "show":
+				if claimed {
+					return []byte(`[` + claimedRow + `]`), nil
+				}
+				return []byte(`[` + observedRow + `]`), nil
+			case args[0] == "update":
+				if slices.Contains(args, "--if-revision") {
+					t.Fatalf("guarded tier must not fence on revision: %v", args)
+				}
+				claimed = true
+				return []byte(`[` + claimedRow + `]`), nil
+			default:
+				t.Fatalf("unexpected bd args: %#v", args)
+				return nil, nil
+			}
+		}
+	}
+
+	req := hookClaimRequest{
+		Observed: beads.Bead{
+			ID:       "work-1",
+			Status:   "open",
+			Assignee: "",
+			Revision: 7,
+			Metadata: map[string]string{
+				"gc.routed_to":          "rig/worker",
+				"gc.root_bead_id":       "root-1",
+				"gc.continuation_group": "review",
+			},
+		},
+		Actor:    "worker-1",
+		Identity: map[string]string{"gc.session_id": "sess-1"},
+	}
+	got, ok, err := hookClaimWithBdStore(context.Background(), "/rig", nil, req)
+	if err != nil {
+		t.Fatalf("hookClaimWithBdStore: %v", err)
+	}
+	if !ok {
+		t.Fatalf("claim lost on a guard-capable bd; stdout bead %+v err %v", got, err)
+	}
+	if got.Status != "in_progress" || got.Assignee != "worker-1" {
+		t.Fatalf("claimed bead = %q/%q, want in_progress/worker-1", got.Status, got.Assignee)
+	}
+
+	var updates [][]string
+	for _, args := range calls {
+		if slices.Contains(args, "--claim") {
+			t.Fatalf("bd update --claim ran: %v", args)
+		}
+		if args[0] == "update" && !slices.Contains(args, "--help") {
+			updates = append(updates, args)
+		}
+	}
+	if len(updates) != 1 {
+		t.Fatalf("bd update invocations = %d, want exactly one guarded claim write\nall calls: %v", len(updates), calls)
+	}
+	update := updates[0]
+	want := []string{
+		"update", "--json", "work-1",
+		"--status", "in_progress",
+		"--assignee", "worker-1",
+		"--set-metadata", "gc.claim_generation=1",
+		"--set-metadata", "gc.session_id=sess-1",
+		"--if-status", "open",
+		"--if-assignee", "",
+	}
+	if !reflect.DeepEqual(update, want) {
+		t.Fatalf("guarded claim argv =\n%v\nwant\n%v", update, want)
+	}
 }

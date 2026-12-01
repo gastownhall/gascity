@@ -64,6 +64,14 @@ type GraphStore interface {
 	SetMetadata(string, string, string) error
 	SetMetadataBatch(string, map[string]string) error
 	UpdateIfMatch(string, int64, beads.UpdateOpts) error
+	// UpdateIfAssignment applies opts only while the bead still holds
+	// expectedStatus and expectedAssignee, via the backing store's assignment
+	// guard (bd's --if-status/--if-assignee). It is the second-tier fence for
+	// a claim whose backend cannot fence on revision: the caller's observed
+	// pair travels inside the write, so exactly one claimant of that observed
+	// state gets through. A backing store without the guard answers a
+	// capability refusal rather than degrading to an unconditional write.
+	UpdateIfAssignment(string, string, string, beads.UpdateOpts) (bool, error)
 	CloseIfMatch(string, int64) error
 	DeleteIfMatch(string, int64) error
 	CompareAndSetMetadataKey(string, string, string, string) (bool, error)

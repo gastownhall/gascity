@@ -272,6 +272,17 @@ func (g *wrappedGraphStore) ReleaseIfCurrent(id, assignee string) (bool, error) 
 	return released, err
 }
 
+func (g *wrappedGraphStore) UpdateIfAssignment(id, expectedStatus, expectedAssignee string, opts beads.UpdateOpts) (bool, error) {
+	var applied bool
+	err := g.mutate(func() error {
+		var err error
+		applied, err = g.GraphStore.UpdateIfAssignment(id, expectedStatus, expectedAssignee, opts)
+		return err
+	})
+	g.emitter.observeClaim("UpdateIfAssignment", applied, err)
+	return applied, err
+}
+
 func (g *wrappedGraphStore) DepAdd(from, to, depType string) error {
 	return g.write("DepAdd", func() error { return g.GraphStore.DepAdd(from, to, depType) })
 }

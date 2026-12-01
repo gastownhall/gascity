@@ -261,6 +261,14 @@ func (f *graphFrontDoor) UpdateIfMatch(id string, expected int64, opts beads.Upd
 	return f.engine.UpdateIfMatch(id, expected, opts)
 }
 
+// UpdateIfAssignment is the assignment-guarded tier of the claim fence, for a
+// backend that cannot fence on revision. This provider's engine is not such a
+// backend — every claim here fences through UpdateIfMatch — so the guard is
+// refused rather than degraded to an unfenced write.
+func (f *graphFrontDoor) UpdateIfAssignment(id, expectedStatus, expectedAssignee string, _ beads.UpdateOpts) (bool, error) {
+	return false, fmt.Errorf("sqlite graph front door: assignment-guarded update of %s (status %q, assignee %q) is unsupported: this engine fences claims on revision", id, expectedStatus, expectedAssignee)
+}
+
 // CloseIfMatch closes a bead only when its revision is unchanged.
 func (f *graphFrontDoor) CloseIfMatch(id string, expected int64) error {
 	return f.engine.CloseIfMatch(id, expected)
