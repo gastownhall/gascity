@@ -241,3 +241,85 @@ func TestInputAdmissionWithholdsADeferredOrBlockedInputUntilItLifts(t *testing.T
 		})
 	}
 }
+
+// TestInputAdmissionFollowsPrerequisitesAddedAfterPour pins AC-7: a workflow
+// poured on an admissible input is withheld once a blocking prerequisite is
+// added to the input, and once a held second member is tracked, and admitted
+// again, with no bead of the workflow or its input written, once that
+// prerequisite closes and the hold lifts. A capability ref names no bead and
+// never holds.
+func TestInputAdmissionFollowsPrerequisitesAddedAfterPour(t *testing.T) {
+	forEachCity(t, func(t *testing.T, split bool) {
+		f, members := newInputFixture(t, split, beads.Bead{Title: "input"})
+		input := members[0]
+		if !split {
+			// A split city's work store refuses an edge it cannot resolve.
+			if err := f.work.DepAdd(input.ID, "external:rig:capability", "blocks"); err != nil {
+				t.Fatalf("adding a capability ref: %v", err)
+			}
+		}
+		if got := readIDs(t, f.legs, Query{}); !slices.Contains(got, f.step.ID) {
+			t.Fatalf("ready = %v; step %s of an admissible input must be served", got, f.step.ID)
+		}
+
+		prereq := mustCreate(t, f.work, beads.Bead{Title: "prerequisite", Type: "task"})
+		if err := f.work.DepAdd(input.ID, prereq.ID, "blocks"); err != nil {
+			t.Fatalf("adding prerequisite: %v", err)
+		}
+		v := judgeStep(t, f, time.Now())
+		if !v.Withheld || v.Reason != InputHoldPrerequisite || v.MemberID != input.ID || v.BlockerID != prereq.ID {
+			t.Fatalf("Judge(step) = %+v; want withheld by %s's prerequisite %s", v, input.ID, prereq.ID)
+		}
+		if got := readIDs(t, f.legs, Query{}); slices.Contains(got, f.step.ID) {
+			t.Fatalf("ready = %v serves step %s while its input's prerequisite %s is open", got, f.step.ID, prereq.ID)
+		}
+
+		second := mustCreate(t, f.work, beads.Bead{Title: "second input", Type: "task", Labels: []string{beadmeta.HoldExternalLabel}})
+		if err := f.work.DepAdd(f.convoy.ID, second.ID, "tracks"); err != nil {
+			t.Fatalf("tracking a second member: %v", err)
+		}
+		closeBead(t, f.work, prereq.ID)
+		if got := readIDs(t, f.legs, Query{}); slices.Contains(got, f.step.ID) {
+			t.Fatalf("ready = %v serves step %s after held member %s was tracked", got, f.step.ID, second.ID)
+		}
+
+		if err := f.work.Update(second.ID, beads.UpdateOpts{RemoveLabels: []string{beadmeta.HoldExternalLabel}}); err != nil {
+			t.Fatalf("releasing the hold on %s: %v", second.ID, err)
+		}
+		// Every bead of the workflow and its input keeps its revision across
+		// the re-admitting read: admission writes, reopens and re-attempts
+		// nothing.
+		watched := []struct {
+			store beads.Store
+			id    string
+		}{
+			{f.graph, f.root.ID},
+			{f.graph, f.step.ID},
+			{f.work, f.convoy.ID},
+			{f.work, input.ID},
+			{f.work, prereq.ID},
+			{f.work, second.ID},
+		}
+		before := make([]beads.Bead, len(watched))
+		for i, w := range watched {
+			b, err := w.store.Get(w.id)
+			if err != nil {
+				t.Fatalf("reading %s: %v", w.id, err)
+			}
+			before[i] = b
+		}
+		if got := readIDs(t, f.legs, Query{}); !slices.Contains(got, f.step.ID) {
+			t.Fatalf("ready = %v; step %s must be served again once prerequisite %s closed and %s's hold lifted", got, f.step.ID, prereq.ID, second.ID)
+		}
+		for i, w := range watched {
+			after, err := w.store.Get(w.id)
+			if err != nil {
+				t.Fatalf("reading %s: %v", w.id, err)
+			}
+			if after.Revision != before[i].Revision || after.Status != before[i].Status {
+				t.Fatalf("%s changed from revision %d (%s) to %d (%s); admission must write nothing",
+					w.id, before[i].Revision, before[i].Status, after.Revision, after.Status)
+			}
+		}
+	})
+}

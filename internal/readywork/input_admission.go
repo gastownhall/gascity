@@ -25,6 +25,9 @@ const (
 	InputHoldDeferred InputHoldReason = "deferred"
 	// InputHoldBlocked: the store records a member's status as blocked.
 	InputHoldBlocked InputHoldReason = "blocked"
+	// InputHoldPrerequisite: a member has a ready-blocking dependency whose
+	// target, judged from every copy the legs hold, is not released.
+	InputHoldPrerequisite InputHoldReason = "prerequisite"
 )
 
 // InputVerdict is InputAdmission's judgment of one row. The zero value admits.
@@ -163,15 +166,23 @@ func (a *InputAdmission) readRoot(ctx context.Context, rootID string, row beads.
 	if err != nil {
 		return admit, fmt.Errorf("reading input convoy %s of workflow %s: %w", convoyID, rootID, err)
 	}
+	memberLegs := make(map[string]int)
 	members, err := convoy.MembersThrough(beads.LiveFor(a.legs[owner.leg].Store), convoyID, true, func(id string) (beads.Bead, error) {
 		held, err := a.locate(ctx, id)
+		if err == nil {
+			memberLegs[id] = held.leg
+		}
 		return held.bead, err
 	})
 	if err != nil {
 		return admit, fmt.Errorf("reading input of workflow %s: %w", rootID, err)
 	}
+	var open []beads.Bead
 	for _, m := range members {
 		if convoy.IsTerminalStatus(m.Status) {
+			continue
+		}
+		if _, resolved := memberLegs[m.ID]; !resolved {
 			continue
 		}
 		if reason := memberHold(m, a.now()); reason != "" {
@@ -179,8 +190,64 @@ func (a *InputAdmission) readRoot(ctx context.Context, rootID string, row beads.
 			v.Withheld, v.Reason, v.MemberID = true, reason, m.ID
 			return v, nil
 		}
+		open = append(open, m)
+	}
+	memberID, blockerID, err := a.heldPrerequisite(ctx, open, memberLegs)
+	if err != nil {
+		return admit, fmt.Errorf("reading the prerequisites of workflow %s's input: %w", rootID, err)
+	}
+	if memberID != "" {
+		v := admit
+		v.Withheld, v.Reason, v.MemberID, v.BlockerID = true, InputHoldPrerequisite, memberID, blockerID
+		return v, nil
 	}
 	return admit, nil
+}
+
+// heldPrerequisite returns the first of members, in order, with a
+// ready-blocking edge whose target is not released, and that target. Each
+// member's edges are read from the leg that holds it (memberLegs); every
+// target is judged from every copy the legs hold, as the cross-store gate
+// judges a stranded row's: a target no store holds is unreleased, a capability
+// ref never holds, and the denormalized IsBlocked projection is never read.
+func (a *InputAdmission) heldPrerequisite(ctx context.Context, members []beads.Bead, memberLegs map[string]int) (string, string, error) {
+	byLeg := make(map[int][]string)
+	for _, m := range members {
+		byLeg[memberLegs[m.ID]] = append(byLeg[memberLegs[m.ID]], m.ID)
+	}
+	edges := make(map[string][]string, len(members))
+	var targets []string
+	for idx, ids := range byLeg {
+		deps, err := legDeps(ctx, a.legs[idx], ids)
+		if err != nil {
+			return "", "", err
+		}
+		for _, id := range ids {
+			for _, dep := range deps[id] {
+				target, need := judgeEdge(a.legs[idx], false, true, id, dep)
+				if need != edgeVerify {
+					continue
+				}
+				edges[id] = append(edges[id], target)
+				targets = append(targets, target)
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return "", "", nil
+	}
+	copies, err := readCopies(ctx, a.legs, edgeTargets(targets, func(s string) string { return s }))
+	if err != nil {
+		return "", "", err
+	}
+	for _, m := range members {
+		for _, target := range edges[m.ID] {
+			if !verdictOfCopies(target, copies[target]).satisfied {
+				return m.ID, target, nil
+			}
+		}
+	}
+	return "", "", nil
 }
 
 // memberHold is the hold a non-closed input member places on its own, from
