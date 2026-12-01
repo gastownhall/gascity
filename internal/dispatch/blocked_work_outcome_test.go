@@ -1,0 +1,173 @@
+package dispatch
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
+)
+
+// A worker that stops without finishing closes its step with
+// gc.work_outcome=blocked (ga-cl5l4d). The readiness veto releases the
+// workflow's control beads behind such a step, and the dispatcher reads the
+// blocked close as a failure that settles the workflow: never as success, and
+// never as a repairable failure to try again.
+
+// blockedClose returns the close metadata of a step its worker closed blocked,
+// with the given gc.outcome (none when empty) and gc.failure_class (none when
+// empty).
+func blockedClose(outcome, class string) map[string]string {
+	meta := map[string]string{
+		beadmeta.WorkOutcomeMetadataKey:   beadmeta.WorkOutcomeBlocked,
+		beadmeta.FailureReasonMetadataKey: "needs_operator",
+	}
+	if outcome != "" {
+		meta[beadmeta.OutcomeMetadataKey] = outcome
+	}
+	if class != "" {
+		meta[beadmeta.FailureClassMetadataKey] = class
+	}
+	return meta
+}
+
+// withMetadata returns base with extra layered over it, as a fresh map.
+func withMetadata(base, extra map[string]string) map[string]string {
+	out := make(map[string]string, len(base)+len(extra))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
+}
+
+// serveReadyControls processes, until none makes progress, only the control
+// beads store.Ready offers: a control the readiness veto withholds never runs.
+func serveReadyControls(t *testing.T, store *beads.MemStore, opts ProcessOptions) {
+	t.Helper()
+	for cycle := 0; cycle < 50; cycle++ {
+		ready, err := store.Ready()
+		if err != nil {
+			t.Fatalf("store.Ready: %v", err)
+		}
+		progressed := false
+		for _, b := range ready {
+			if !beadmeta.IsControlKind(b.Metadata[beadmeta.KindMetadataKey]) {
+				continue
+			}
+			result, err := ProcessControl(beadstest.Graph(store), b, opts)
+			if errors.Is(err, ErrControlPending) {
+				continue
+			}
+			if err != nil {
+				t.Fatalf("ProcessControl(%s kind=%s): %v", b.ID, b.Metadata[beadmeta.KindMetadataKey], err)
+			}
+			if result.Processed {
+				progressed = true
+				break
+			}
+		}
+		if !progressed {
+			return
+		}
+	}
+	t.Fatal("ready controls did not reach quiescence within 50 cycles")
+}
+
+// TestBlockedStepWorkflowSettlesFailed is the headline regression: a scoped
+// step closed blocked, with gc.outcome=fail or with no gc.outcome at all,
+// settles its workflow failed when only the controls Ready offers run. The
+// scope-check aborts the scope, the scope body keeps the step's record as its
+// failure subject, and the finalizer closes the root failed.
+func TestBlockedStepWorkflowSettlesFailed(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		close map[string]string
+	}{
+		{"explicit fail, transient class", blockedClose(beadmeta.OutcomeFail, beadmeta.FailureClassTransient)},
+		{"no outcome", blockedClose("", "")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := beads.NewMemStore()
+			workflow := mustCreateWorkflowBead(t, store, beads.Bead{
+				Title: "workflow",
+				Type:  "task",
+				Metadata: map[string]string{
+					beadmeta.KindMetadataKey: "workflow",
+					"gc.formula_contract":    "graph.v2",
+				},
+			})
+			body := mustCreateWorkflowBead(t, store, beads.Bead{
+				Title: "body",
+				Type:  "task",
+				Metadata: map[string]string{
+					beadmeta.KindMetadataKey:       beadmeta.KindScope,
+					beadmeta.ScopeRoleMetadataKey:  beadmeta.ScopeRoleBody,
+					beadmeta.RootBeadIDMetadataKey: workflow.ID,
+					beadmeta.StepRefMetadataKey:    "demo.body",
+				},
+			})
+			step := mustCreateWorkflowBead(t, store, beads.Bead{
+				Title:  "implement",
+				Type:   "task",
+				Status: "closed",
+				Metadata: withMetadata(map[string]string{
+					beadmeta.RootBeadIDMetadataKey: workflow.ID,
+					beadmeta.StepRefMetadataKey:    "demo.implement",
+					beadmeta.ScopeRefMetadataKey:   "body",
+					beadmeta.ScopeRoleMetadataKey:  "member",
+				}, tc.close),
+			})
+			check := mustCreateWorkflowBead(t, store, beads.Bead{
+				Title: "Finalize scope for implement",
+				Type:  "task",
+				Metadata: map[string]string{
+					beadmeta.KindMetadataKey:       beadmeta.KindScopeCheck,
+					beadmeta.RootBeadIDMetadataKey: workflow.ID,
+					beadmeta.ScopeRefMetadataKey:   "body",
+					beadmeta.ScopeRoleMetadataKey:  "control",
+				},
+			})
+			finalizer := mustCreateWorkflowBead(t, store, beads.Bead{
+				Title: "Finalize workflow",
+				Type:  "task",
+				Metadata: map[string]string{
+					beadmeta.KindMetadataKey:       beadmeta.KindWorkflowFinalize,
+					beadmeta.RootBeadIDMetadataKey: workflow.ID,
+				},
+			})
+			mustDepAdd(t, store, check.ID, step.ID, "blocks")
+			mustDepAdd(t, store, body.ID, check.ID, "blocks")
+			mustDepAdd(t, store, finalizer.ID, body.ID, "blocks")
+			mustDepAdd(t, store, workflow.ID, finalizer.ID, "blocks")
+
+			serveReadyControls(t, store, ProcessOptions{Work: beadstest.Work(store)})
+
+			rootAfter := mustGetBead(t, store, workflow.ID)
+			if rootAfter.Status != "closed" || rootAfter.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
+				t.Fatalf("workflow root = status %q outcome %q, want closed/fail", rootAfter.Status, rootAfter.Metadata[beadmeta.OutcomeMetadataKey])
+			}
+			bodyAfter := mustGetBead(t, store, body.ID)
+			for key, want := range map[string]string{
+				beadmeta.OutcomeMetadataKey:        beadmeta.OutcomeFail,
+				beadmeta.FailureClassMetadataKey:   beadmeta.FailureClassHard,
+				beadmeta.FailureReasonMetadataKey:  "needs_operator",
+				beadmeta.FailureSubjectMetadataKey: step.ID,
+			} {
+				if got := bodyAfter.Metadata[key]; got != want {
+					t.Errorf("scope body %s = %q, want %q", key, got, want)
+				}
+			}
+			for _, id := range []string{check.ID, finalizer.ID} {
+				if got := mustGetBead(t, store, id); got.Status != "closed" {
+					t.Errorf("control %s (%s) status = %q, want closed", id, got.Metadata[beadmeta.KindMetadataKey], got.Status)
+				}
+			}
+		})
+	}
+}
