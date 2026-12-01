@@ -234,7 +234,10 @@ func (sm *SupervisorMux) registerSupervisorRoutes() {
 		Method:      http.MethodGet,
 		Path:        "/v0/events/stream",
 		Summary:     "Stream tagged events from all running cities.",
-		Description: "Server-Sent Events stream of supervisor-tagged events. Supports reconnection via Last-Event-ID header or after_cursor query param; omitting both starts at the current supervisor event head.",
+		Description: "Server-Sent Events stream of supervisor-tagged events. Supports reconnection via Last-Event-ID header or after_cursor query param; omitting both starts at the current supervisor event head. " +
+			"A cursor component above its city's event head (the city's log was reset), at connect or when the city reattaches, is answered with a stream_reset frame naming the city: " +
+			"that city resumes after the frame's resume_seq, which the frame's composite id carries, so the client adopts the id as its cursor " +
+			"and refetches that city's state derived from earlier events.",
 	}, map[string]any{
 		"tagged_event": sseEventContract{
 			runtimeSample: &taggedEventStreamEnvelope{},
