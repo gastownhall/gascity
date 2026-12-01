@@ -384,7 +384,11 @@ const (
 	// existing step's run script; no new step, job, trigger, needs entry,
 	// permission, secret or action, and the selector, verifier, go test flags
 	// and timeout are unchanged.
-	expectedCIExecutionHash     = "20de2360d696d3ddc020b9da319c45b3f763a414eead13051135f809b2585445"
+	// Bumped again (native lane release mode, ga-c9fooii1 ruling): one env var
+	// (CGO_ENABLED=0) and one header field (cgo=$(go env CGO_ENABLED)) on the
+	// windows-lane-test native step; no new job, trigger, needs entry or
+	// permission.
+	expectedCIExecutionHash     = "3a417c8208df1bdb389247cac8093840e4373a3703c52d419eb99b96d7859f84"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,
