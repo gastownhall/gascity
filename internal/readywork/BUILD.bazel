@@ -6,6 +6,7 @@ go_library(
         "crossstore.go",
         "doc.go",
         "input_admission.go",
+        "input_holds.go",
         "pushdown.go",
         "query.go",
         "read.go",

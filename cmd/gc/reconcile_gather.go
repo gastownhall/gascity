@@ -302,7 +302,8 @@ func gather(e gatherEnv, p *planner, now time.Time) (World, error) {
 	// The lane-fed check reuses the demand gather's probe stores: building
 	// the demand targets again here (k1Env) cost a whole second demand
 	// build each pass (Gate S fix 2).
-	laneFed := len(externalReadLegs(k1EnvWith(e, env, w.SuspendedRigPaths, dg, w.Demand.ProbeStores), io.Discard)) > 0
+	demandLegs, _ := externalReadLegs(k1EnvWith(e, env, w.SuspendedRigPaths, dg, w.Demand.ProbeStores), io.Discard)
+	laneFed := len(demandLegs) > 0
 	w.Boot.RecordingSeen = rec != nil || !laneFed
 	p.boot = w.Boot
 	return w, nil

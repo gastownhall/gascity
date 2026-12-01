@@ -374,7 +374,7 @@ func inputAges(now time.Time, legs map[string]beads.Store, obs *ObservationSnaps
 	return ages
 }
 
-var sourceKindNames = map[sourceKind]string{sourceDemand: "demand", sourceClosedNamed: "closed_named", sourceScaleCheck: "scale_check"}
+var sourceKindNames = map[sourceKind]string{sourceDemand: "demand", sourceClosedNamed: "closed_named", sourceScaleCheck: "scale_check", sourceInputHolds: "input_holds"}
 
 // observePass runs after every pass: it alerts once when the boot gate stays
 // closed past 2 × patrol, and emits the record when its content changed or a

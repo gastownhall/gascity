@@ -73,14 +73,15 @@ func gatherDemand(env demandGatherEnv, reads demandReads) (v demandView, err err
 	targets := buildDemandTargets(env.CityName, env.CityPath, env.Cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths,
 		env.OpenSessions, noProbeEnv, stderr)
 	cache := newReadyDemandCacheWithReads(reads)
-	gateLegs := crossStoreGateLegs(env.CityPath, env.Cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths)
+	gateLegs, readyLegs := crossStoreGateLegs(env.CityPath, env.Cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths)
 	if v2, ok := reads.(*v2DemandReads); ok {
 		// The v2 pass does no remote I/O (CONTRACT v5 R4), and judging a
-		// row's cross-store blockers reads other stores: the external-reads
-		// lane gates a split city's snapshots, and the pass serves them.
+		// row's cross-store blockers or its workflow input reads other
+		// stores: the external-reads lane gates a split city's snapshots and
+		// records every leg's input holds, and the pass serves them.
 		v2.gateLegs = gateLegs
 	} else {
-		cache = cache.withGateLegs(gateLegs)
+		cache = cache.withGateLegs(gateLegs).withInputAdmission(readyLegs)
 	}
 
 	v.AssignedWork, v.AssignedStores, v.AssignedStoreRefs, v.ReadyAssigned, v.StorePartial = collectAssignedWorkBeadsWithStores(

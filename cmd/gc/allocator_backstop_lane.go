@@ -121,6 +121,7 @@ const (
 	sourceDemand      sourceKind = iota // sourcePayload.Leg
 	sourceClosedNamed                   // sourcePayload.ClosedNamed
 	sourceScaleCheck                    // sourcePayload.ScaleCheck
+	sourceInputHolds                    // sourcePayload.InputHolds
 	// sourceNone is a step's legs when it reads no recorded leg.
 	sourceNone sourceKind = -1
 )
@@ -146,6 +147,10 @@ type sourcePayload struct {
 	Leg         legRecording
 	ClosedNamed session.ClosedNamedSessionBeadIndex
 	ScaleCheck  *scaleCheckResult
+	// InputHolds is an exact leg's workflow-input judgment: the pass reads
+	// that leg's Ready from its cache, so the lane records no demand for it,
+	// only the judgment of its cached Ready rows.
+	InputHolds readywork.InputHolds
 }
 
 // sourceResult is one source's latest ended read: when it started (C5.4(3))
@@ -181,6 +186,17 @@ type legRecording struct {
 	// keeps ReadyAll ungated and partial; it is not a failed read of the leg.
 	ReadyGated   bool
 	ReadyGateErr error
+	// InputHolds is the workflow-input judgment of the leg's Ready rows
+	// (readywork.InputAdmission.Record), which the v2 pass applies to every
+	// Ready it serves for the leg (v2DemandReads.ReadyAll).
+	InputHolds readywork.InputHolds
+}
+
+// recordInputHolds judges the workflow input of the leg's Ready rows. It runs
+// in the lane, off the pass: the judgment reads the stores that hold each
+// workflow's root, input convoy and members.
+func (r *legRecording) recordInputHolds(admission *readywork.InputAdmission) {
+	r.InputHolds = admission.Record(context.Background(), r.ReadyAll)
 }
 
 // gateReady passes ReadyAll through the split city's cross-store gate when
@@ -739,9 +755,10 @@ func (l *externalReadsLane) sources(env externalReadsEnv) []externalSource {
 	add := func(key sourceKey, read func() (sourcePayload, error)) {
 		out = append(out, externalSource{key: key, budget: l.sourceDeadline, read: read})
 	}
-	demandLegs := externalReadLegs(env, l.stderr)
+	demandLegs, exactLegs := externalReadLegs(env, l.stderr)
 	reads := legacyDemandReads{}
-	gateLegs := crossStoreGateLegs(env.CityPath, env.Cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths)
+	gateLegs, readyLegs := crossStoreGateLegs(env.CityPath, env.Cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths)
+	admission := readywork.NewInputAdmission(readyLegs, l.now)
 	var gate *readywork.LegGate
 	if gateLegs != nil {
 		gate = readywork.NewLegGate(gateLegs, beads.ReadyQuery{TierMode: beads.TierBoth})
@@ -755,6 +772,7 @@ func (l *externalReadsLane) sources(env externalReadsEnv) []externalSource {
 			r.RawOpen, r.RawOpenErr = guardedRead(func() ([]beads.Bead, error) { return reads.RawOpen(leg.store) })
 			r.ReadyAll, r.ReadyAllErr = guardedRead(func() ([]beads.Bead, error) { return reads.ReadyAll(leg.store) })
 			r.gateReady(gate, own)
+			r.recordInputHolds(admission)
 			return sourcePayload{Leg: r}, nil
 		})
 	}
@@ -768,7 +786,23 @@ func (l *externalReadsLane) sources(env externalReadsEnv) []externalSource {
 			var r legRecording
 			r.ReadyAll, r.ReadyAllErr = guardedRead(func() ([]beads.Bead, error) { return reads.ReadyAll(leg.Store) })
 			r.gateReady(gate, own)
+			r.recordInputHolds(admission)
 			return sourcePayload{Leg: r}, nil
+		})
+	}
+	for _, leg := range exactLegs {
+		if recorded[keyOf(sourceDemand, leg.store)] {
+			continue
+		}
+		cache, _ := demandLegCache(leg.store)
+		add(keyOf(sourceInputHolds, leg.store), func() (sourcePayload, error) {
+			ready, err := guardedRead(func() ([]beads.Bead, error) {
+				return cache.ReadyContext(context.Background(), beads.ReadyQuery{TierMode: beads.TierBoth})
+			})
+			if err != nil {
+				return sourcePayload{}, err
+			}
+			return sourcePayload{InputHolds: admission.Record(context.Background(), ready)}, nil
 		})
 	}
 	if env.CityStore != nil && env.Cfg != nil && slices.ContainsFunc(env.Cfg.NamedSessions, func(n config.NamedSession) bool { return n.Mode == "on_demand" }) {
@@ -799,13 +833,15 @@ func guardedRead[T any](read func() (T, error)) (v T, err error) {
 }
 
 // externalReadLegs returns the lane-fed demand legs a pass reads, each once:
-// the work census and the default-probe target stores. The routed-work legs
+// the work census and the default-probe target stores. It returns the exact
+// legs of that set apart (exact): the pass reads them from their caches, and
+// the lane records only the workflow-input holds of their cached Ready. The routed-work legs
 // need no set of their own: Plan(RoutedWork) is the census's work federation
 // narrowed to the bindings, so every routed-work leg is a census leg. The
 // session census reads the cache on every leg, so it has no lane-fed set. A
 // leg set the topology refuses is skipped: the collectors report it partial
 // themselves.
-func externalReadLegs(env externalReadsEnv, stderr io.Writer) (demand []classStoreCandidate) {
+func externalReadLegs(env externalReadsEnv, stderr io.Writer) (demand, exact []classStoreCandidate) {
 	seen := make(map[beads.Store]bool)
 	add := func(set string, legs []classStoreCandidate, err error) {
 		if err != nil {
@@ -818,7 +854,9 @@ func externalReadLegs(env externalReadsEnv, stderr io.Writer) (demand []classSto
 				continue
 			}
 			seen[key] = true
-			if _, cacheFed := demandLegCache(leg.store); !cacheFed {
+			if _, cacheFed := demandLegCache(leg.store); cacheFed {
+				exact = append(exact, leg)
+			} else {
 				demand = append(demand, leg)
 			}
 		}
@@ -830,7 +868,7 @@ func externalReadLegs(env externalReadsEnv, stderr io.Writer) (demand []classSto
 		probes = append(probes, classStoreCandidate{store: store})
 	}
 	add("default probe", probes, nil)
-	return demand
+	return demand, exact
 }
 
 // startSteps starts each due step on its own goroutine: one not already

@@ -94,7 +94,15 @@ type InputAdmission struct {
 
 	mu       sync.Mutex
 	roots    map[string]rootAdmission
-	teardown map[string]func(beads.Bead) bool
+	teardown map[string]teardownTail
+}
+
+// teardownTail is one workflow's teardown tail (molecule.TeardownTailExclusionFromMembers),
+// read once per root: the exclusion itself, and the ids of the members it
+// exempts.
+type teardownTail struct {
+	exempts func(beads.Bead) bool
+	ids     map[string]bool
 }
 
 // rootAdmission is one root's memoized judgment.
@@ -115,7 +123,7 @@ func NewInputAdmission(legs []Leg, now func() time.Time) *InputAdmission {
 		legs:     legs,
 		now:      now,
 		roots:    make(map[string]rootAdmission),
-		teardown: make(map[string]func(beads.Bead) bool),
+		teardown: make(map[string]teardownTail),
 	}
 }
 
@@ -141,11 +149,8 @@ func WorkflowRootID(row beads.Bead) string {
 // teardown complete under a held input. A read failure is returned, never
 // folded into a verdict: the caller's own error policy decides what it means.
 func (a *InputAdmission) Judge(ctx context.Context, row beads.Bead) (InputVerdict, error) {
-	if a == nil || row.Status != "open" {
-		return InputVerdict{}, nil
-	}
-	rootID := WorkflowRootID(row)
-	if rootID == "" || beadmeta.IsControlKind(row.Metadata[beadmeta.KindMetadataKey]) {
+	rootID := judgedRootID(row)
+	if a == nil || rootID == "" {
 		return InputVerdict{}, nil
 	}
 	verdict, err := a.judgeRoot(ctx, rootID, row)
@@ -174,28 +179,43 @@ func (a *InputAdmission) teardownTail(ctx context.Context, rootID string, row be
 	if strings.TrimSpace(row.Metadata[beadmeta.StepIDMetadataKey]) == "" {
 		return false, nil
 	}
-	a.mu.Lock()
-	exclude, ok := a.teardown[rootID]
-	a.mu.Unlock()
-	if !ok {
-		root, err := a.locate(ctx, rootID)
-		if err != nil {
-			return false, err
-		}
-		members, err := beads.LiveFor(a.legs[root.leg].Store).List(beads.ListQuery{
-			Metadata:      map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
-			IncludeClosed: true,
-			TierMode:      beads.FederatedReadTier,
-		})
-		if err != nil {
-			return false, fmt.Errorf("%s store: listing workflow members: %w", a.legs[root.leg].Label, err)
-		}
-		exclude = molecule.TeardownTailExclusionFromMembers(members)
-		a.mu.Lock()
-		a.teardown[rootID] = exclude
-		a.mu.Unlock()
+	tail, err := a.readTail(ctx, rootID)
+	if err != nil {
+		return false, err
 	}
-	return exclude(row), nil
+	return tail.exempts(row), nil
+}
+
+// readTail reads workflow rootID's teardown tail, memoized per root.
+func (a *InputAdmission) readTail(ctx context.Context, rootID string) (teardownTail, error) {
+	a.mu.Lock()
+	tail, ok := a.teardown[rootID]
+	a.mu.Unlock()
+	if ok {
+		return tail, nil
+	}
+	root, err := a.locate(ctx, rootID)
+	if err != nil {
+		return teardownTail{}, err
+	}
+	members, err := beads.LiveFor(a.legs[root.leg].Store).List(beads.ListQuery{
+		Metadata:      map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
+		IncludeClosed: true,
+		TierMode:      beads.FederatedReadTier,
+	})
+	if err != nil {
+		return teardownTail{}, fmt.Errorf("%s store: listing workflow members: %w", a.legs[root.leg].Label, err)
+	}
+	tail = teardownTail{exempts: molecule.TeardownTailExclusionFromMembers(members), ids: make(map[string]bool)}
+	for _, m := range members {
+		if tail.exempts(m) {
+			tail.ids[m.ID] = true
+		}
+	}
+	a.mu.Lock()
+	a.teardown[rootID] = tail
+	a.mu.Unlock()
+	return tail, nil
 }
 
 // judgeRoot judges the input of workflow rootID, memoized per root. row is
