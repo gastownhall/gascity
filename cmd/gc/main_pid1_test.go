@@ -41,3 +41,23 @@ func TestMainExitCodeRunsAsInitWhenPID1(t *testing.T) {
 		t.Fatalf("stdout = %q, want empty: the command must run in the worker, not in the init", stdout.String())
 	}
 }
+
+// Off PID 1 (a host, a systemd unit, or a container behind tini, --init or a
+// pause process), gc runs the command in-process and never starts the init.
+func TestMainExitCodeStaysInProcessWhenNotPID1(t *testing.T) {
+	initCalled := false
+	stubPID1(t, false, func([]string, io.Writer) int {
+		initCalled = true
+		return 42
+	})
+	var stdout, stderr bytes.Buffer
+	if code := mainExitCode([]string{"version"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("mainExitCode(version) = %d, want 0\nstderr:\n%s", code, stderr.String())
+	}
+	if initCalled {
+		t.Fatalf("the PID-1 init ran for a gc that is not PID 1")
+	}
+	if stdout.Len() == 0 {
+		t.Fatalf("version printed nothing: the command did not run in-process\nstderr:\n%s", stderr.String())
+	}
+}
