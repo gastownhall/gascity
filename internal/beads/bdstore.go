@@ -3325,8 +3325,16 @@ type tierPairResult struct {
 // own bd subprocess, so read one after the other a two-tier List costs every
 // caller two bd round trips in series instead of one (ga-3js1ayv). Both halves
 // call the store's CommandRunner, so the two reads can run it concurrently.
+//
+// When bdListAnswersEphemeralTier(listQ) holds, the bd list half already
+// returns every row the bd query half could, so only bd list runs and the
+// ephemeral half stays empty.
 func (s *BdStore) listTierPair(listQ, ephemeralQ ListQuery) tierPairResult {
 	var r tierPairResult
+	if bdListAnswersEphemeralTier(listQ) {
+		r.list, r.listErr = s.listViaBDList(listQ)
+		return r
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -3337,9 +3345,28 @@ func (s *BdStore) listTierPair(listQ, ephemeralQ ListQuery) tierPairResult {
 	return r
 }
 
+// bdListAnswersEphemeralTier reports whether a two-tier read's bd list half,
+// on its own, returns every row its `bd query "ephemeral=true AND …" --all`
+// half could. That holds for a closed-inclusive id read that sends
+// --include-templates: its argv (--all --include-infra --include-gates
+// --include-templates --id=…) lifts every default suppression the query leg
+// does not apply (the closed and pinned status filters, and the template,
+// gate, infra-type and wisps-plane suppressions), and bd applies the same id
+// set to its issues and wisps tables alike. The rows keep bd's own ephemeral
+// and no_history flags, and applyListQuery makes the same Go-side cut either
+// way.
+func bdListAnswersEphemeralTier(q ListQuery) bool {
+	return len(q.IDs) > 0 && q.IncludesClosed() && bdListShouldIncludeTemplates(q)
+}
+
 // listEphemeral reads only ephemeral rows using `bd query "ephemeral=true AND
-// <filters>"`. The installed bd list surface does not expose ephemeral rows, so
-// TierWisps and TierBoth must union this path with bd list results.
+// <filters>"`. bd list returns ephemeral rows too (BdStore always sends
+// --include-infra), but under its default suppressions: without --all it hides
+// pinned rows, and without --include-templates (a TierBoth message read) it
+// hides template rows, where bd query hides neither. TierWisps and TierBoth
+// therefore union this path with bd list results, except for the
+// closed-inclusive id reads bdListAnswersEphemeralTier names, whose bd list
+// read lifts every one of those suppressions.
 func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	clauses := []string{"ephemeral=true"}

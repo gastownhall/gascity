@@ -2757,6 +2757,12 @@ func (c *bdStoreWorkOutcomeReadyCalls) lists() []string {
 	return append([]string(nil), c.list...)
 }
 
+func (c *bdStoreWorkOutcomeReadyCalls) queries() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.query...)
+}
+
 // bdStoreWorkOutcomeReadyRunner builds a runner for the witnessed
 // inline-dependency path: "bd ready" answers with a dependent whose
 // dependency_count matches its inline blocking edges (which is what latches
@@ -2842,6 +2848,31 @@ func TestBdStoreReadyExcludesDependentWhenBlockerClosedAsWorkOutcomeBlocked(t *t
 	}
 	if !strings.Contains(args, "--limit 0") {
 		t.Fatalf("blocker lookup %q lacks --limit 0", args)
+	}
+	// bd list --all --include-infra --include-templates --id=… already reads
+	// the ids from both planes, so the id-blind wisp-tier bd query would only
+	// re-read every closed ephemeral row in the store.
+	if queries := calls.queries(); len(queries) != 0 {
+		t.Fatalf("Ready() issued bd query %q, want none: the --id bd list answers both tiers", queries)
+	}
+}
+
+// TestBdStoreReadyExcludesDependentWhenEphemeralBlockerClosedAsWorkOutcomeBlocked
+// pins that dropping the wisp-tier bd query leg loses no ephemeral blocker:
+// bd list --include-infra returns wisps-plane rows, flagged "ephemeral", and
+// their work outcome still vetoes the dependent.
+func TestBdStoreReadyExcludesDependentWhenEphemeralBlockerClosedAsWorkOutcomeBlocked(t *testing.T) {
+	runner, calls := bdStoreWorkOutcomeReadyRunnerWithCalls(`,"ephemeral":true,"metadata":{"gc.work_outcome":"blocked"}`)
+	s := beads.NewBdStore("/city", runner)
+	got, err := s.Ready()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("Ready() = %+v, want empty: an ephemeral blocker closed with gc.work_outcome=blocked must not satisfy its dependent", got)
+	}
+	if queries := calls.queries(); len(queries) != 0 {
+		t.Fatalf("Ready() issued bd query %q, want none", queries)
 	}
 }
 
