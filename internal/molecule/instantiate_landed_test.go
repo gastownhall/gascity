@@ -27,13 +27,6 @@ func landedTestRecipe() *formula.Recipe {
 	}
 }
 
-func enableGraphApplyForTest(t *testing.T) {
-	t.Helper()
-	prev := IsGraphApplyEnabled()
-	SetGraphApplyEnabled(true)
-	t.Cleanup(func() { SetGraphApplyEnabled(prev) })
-}
-
 // liveLandedRoots returns the open beads in store titled like the root of
 // landedTestRecipe, across both tiers.
 func liveLandedRoots(t *testing.T, store beads.Store) []beads.Bead {
@@ -60,7 +53,7 @@ func openWorkflowRoots(store beads.Store) ([]beads.Bead, error) {
 }
 
 func TestInstantiateAdoptsLandedGraphApplyAfterTimeout(t *testing.T) {
-	enableGraphApplyForTest(t)
+	setGraphApplyForTest(t, true)
 	store := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplyLand)
 
 	result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), landedTestRecipe(), Options{})
@@ -99,8 +92,62 @@ func TestInstantiateAdoptsLandedGraphApplyAfterTimeout(t *testing.T) {
 	}
 }
 
+// TestInstantiateAdoptionCountsEveryLandedBead covers recipe shapes whose
+// steps carry no gc.root_bead_id naming the adopted root, so adoption cannot
+// map them. The apply is all-or-nothing: Created must still count every
+// bead the landed plan created.
+func TestInstantiateAdoptionCountsEveryLandedBead(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, target beads.MoleculeTarget) (rootID string, created int)
+	}{
+		{
+			name: "legacy recipe",
+			run: func(t *testing.T, target beads.MoleculeTarget) (string, int) {
+				recipe := landedTestRecipe()
+				recipe.Steps[0].Metadata = nil
+				result, err := Instantiate(context.Background(), target, recipe, Options{})
+				if err != nil {
+					t.Fatalf("Instantiate: %v", err)
+				}
+				return result.RootID, result.Created
+			},
+		},
+		{
+			name: "attached sub-DAG",
+			run: func(t *testing.T, target beads.MoleculeTarget) (string, int) {
+				parent, err := target.Create(beads.Bead{Title: "parent", Type: "task"})
+				if err != nil {
+					t.Fatalf("creating the attach parent: %v", err)
+				}
+				result, err := Attach(context.Background(), target, landedTestRecipe(), parent.ID, AttachOptions{})
+				if err != nil {
+					t.Fatalf("Attach: %v", err)
+				}
+				return result.RootID, result.Created
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setGraphApplyForTest(t, true)
+			store := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplyLand)
+
+			rootID, created := tc.run(t, beadstest.GraphMolecule(store))
+			if got := store.Calls(); got != 1 {
+				t.Fatalf("ApplyGraphPlan calls = %d, want 1 (the landed batch must be adopted, not re-applied)", got)
+			}
+			if roots := liveLandedRoots(t, store); len(roots) != 1 || roots[0].ID != rootID {
+				t.Fatalf("live workflow roots = %+v, want exactly the adopted root %q", roots, rootID)
+			}
+			if want := len(store.Plans()[0].Nodes); created != want {
+				t.Fatalf("Created = %d, want %d: the landed apply created every planned bead", created, want)
+			}
+		})
+	}
+}
+
 func TestInstantiateAdoptsLandedRetryBeforeSequentialFallback(t *testing.T) {
-	enableGraphApplyForTest(t)
+	setGraphApplyForTest(t, true)
 	store := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplyFail, beadstest.GraphApplyLand)
 
 	result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), landedTestRecipe(), Options{})
@@ -149,7 +196,7 @@ func landedLookups(store *beadstest.LandingGraphApplyStore) int {
 }
 
 func TestInstantiateCanceledBeforeSequentialFallbackWritesNothing(t *testing.T) {
-	enableGraphApplyForTest(t)
+	setGraphApplyForTest(t, true)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	landing := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplyFail)
@@ -182,7 +229,7 @@ func plannedInstantiationID(t *testing.T, plan *beads.GraphApplyPlan) string {
 }
 
 func TestInstantiateFallsBackSequentiallyWhenNoGraphApplyLanded(t *testing.T) {
-	enableGraphApplyForTest(t)
+	setGraphApplyForTest(t, true)
 	store := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplyFail)
 
 	result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), landedTestRecipe(), Options{})
@@ -223,9 +270,7 @@ func TestInstantiateFallsBackSequentiallyWhenNoGraphApplyLanded(t *testing.T) {
 
 func TestInstantiateMintsNoInstantiationIDOffTheGraphApplyPath(t *testing.T) {
 	t.Run("graph apply disabled", func(t *testing.T) {
-		prev := IsGraphApplyEnabled()
-		SetGraphApplyEnabled(false)
-		t.Cleanup(func() { SetGraphApplyEnabled(prev) })
+		setGraphApplyForTest(t, false)
 		store := beadstest.NewLandingGraphApplyStore(t)
 		result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), landedTestRecipe(), Options{})
 		if err != nil {
@@ -234,7 +279,7 @@ func TestInstantiateMintsNoInstantiationIDOffTheGraphApplyPath(t *testing.T) {
 		assertNoInstantiationID(t, store, result.RootID)
 	})
 	t.Run("deferred assignees", func(t *testing.T) {
-		enableGraphApplyForTest(t)
+		setGraphApplyForTest(t, true)
 		store := beadstest.NewLandingGraphApplyStore(t)
 		result, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), landedTestRecipe(), Options{DeferAssignees: true})
 		if err != nil {
@@ -262,7 +307,7 @@ func assertNoInstantiationID(t *testing.T, store *beadstest.LandingGraphApplySto
 }
 
 func TestInstantiateLandedLookupBypassesCache(t *testing.T) {
-	enableGraphApplyForTest(t)
+	setGraphApplyForTest(t, true)
 	backing := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplyLand)
 	cache := beads.NewCachingStoreForTest(backing, nil)
 	cache.ReconcileNowForTest()
@@ -281,7 +326,7 @@ func TestInstantiateLandedLookupBypassesCache(t *testing.T) {
 }
 
 func TestInstantiateFailsClosedWhenLandedLookupErrors(t *testing.T) {
-	enableGraphApplyForTest(t)
+	setGraphApplyForTest(t, true)
 	store := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplyLand)
 	lookupErr := errors.New("backing store unreachable")
 	store.FailLiveListsOnMetadataKey(beadmeta.InstantiationIDMetadataKey, lookupErr)
@@ -305,7 +350,7 @@ func TestInstantiateFailsClosedWhenLandedLookupErrors(t *testing.T) {
 }
 
 func TestInstantiateRefusesAmbiguousLandedAttempts(t *testing.T) {
-	enableGraphApplyForTest(t)
+	setGraphApplyForTest(t, true)
 	store := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplyLandTwice)
 
 	_, err := Instantiate(context.Background(), beadstest.GraphMolecule(store), landedTestRecipe(), Options{})
@@ -350,7 +395,7 @@ func (s *failLandedRootsStore) ApplyGraphPlan(ctx context.Context, plan *beads.G
 }
 
 func TestInstantiateIgnoresFailedLandedRoot(t *testing.T) {
-	enableGraphApplyForTest(t)
+	setGraphApplyForTest(t, true)
 	landing := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplyLand, beadstest.GraphApplySucceed)
 	store := &failLandedRootsStore{LandingGraphApplyStore: landing}
 
@@ -371,7 +416,7 @@ func TestInstantiateIgnoresFailedLandedRoot(t *testing.T) {
 }
 
 func TestInstantiateMintsDistinctInstantiationIDPerCall(t *testing.T) {
-	enableGraphApplyForTest(t)
+	setGraphApplyForTest(t, true)
 	store := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplySucceed, beadstest.GraphApplyFail, beadstest.GraphApplySucceed)
 	target := beadstest.GraphMolecule(store)
 

@@ -132,11 +132,17 @@ func adoptLandedGraphApplyAttempt(store beads.MoleculeTarget, recipe *formula.Re
 	root := roots[0]
 	graphApplyTracef("graph-apply adopted-landed-attempt recipe=%s root=%s err=%v", recipe.Name, root.ID, applyErr)
 	idMapping := landedGraphApplyIDMapping(store, recipe, attempt, root)
+	created := len(idMapping)
+	if attempt.plan != nil {
+		// ApplyGraphPlan is all-or-nothing: the landed root means every
+		// planned bead landed with it, including the ones left unmapped.
+		created = len(attempt.plan.Nodes)
+	}
 	return &Result{
 		RootID:        root.ID,
 		GraphWorkflow: attempt.graphWorkflow,
 		IDMapping:     idMapping,
-		Created:       len(idMapping),
+		Created:       created,
 	}, nil
 }
 

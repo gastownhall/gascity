@@ -8,6 +8,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/featureflags"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -17,12 +18,15 @@ import (
 // runner kills bd create --graph must yield the committed root, not a second
 // workflow under the same RootKey.
 func TestInstantiateSlingFormulaAdoptsLandedGraphApplyAfterTimeout(t *testing.T) {
-	prev := molecule.IsGraphApplyEnabled()
-	molecule.SetGraphApplyEnabled(true)
-	t.Cleanup(func() { molecule.SetGraphApplyEnabled(prev) })
 	formulaDir := t.TempDir()
 	writeGraphV2ConvoyFormula(t, formulaDir)
 	cfg := graphV2SlingTestConfig(t, formulaDir)
+	// Propagate the city's [daemon] formula_v2 setting the way gc sling and
+	// the API server do once they load the config, so instantiation takes
+	// the graph-apply path.
+	prevFlags := featureflags.Snapshot()
+	featureflags.Apply(featureflags.FromConfig(cfg))
+	t.Cleanup(func() { featureflags.Apply(prevFlags) })
 	store := beadstest.NewLandingGraphApplyStore(t, beadstest.GraphApplyLand, beadstest.GraphApplySucceed)
 	deps := withStore(testDeps(cfg, runtime.NewFake(), newFakeRunner().run), store)
 	deps.CityPath = t.TempDir()

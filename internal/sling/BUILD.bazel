@@ -89,6 +89,7 @@ go_test(
         "//internal/convoy",
         "//internal/coordclass",
         "//internal/events",
+        "//internal/featureflags",
         "//internal/formula",
         "//internal/formulatest",
         "//internal/fsys",

@@ -139,10 +139,14 @@ type Result struct {
 	// workflow head instead of a legacy molecule root.
 	GraphWorkflow bool
 
-	// IDMapping maps recipe step IDs to store-assigned bead IDs.
+	// IDMapping maps recipe step IDs to store-assigned bead IDs. When
+	// Instantiate adopts a graph apply that landed despite an error, it maps
+	// the root and only the steps whose gc.root_bead_id names that root:
+	// legacy recipe steps and attached sub-DAG steps are left out.
 	IDMapping map[string]string
 
-	// Created is the total number of beads created.
+	// Created is the total number of beads created. An adopted graph apply
+	// counts every bead of the landed plan, mapped or not.
 	Created int
 }
 
