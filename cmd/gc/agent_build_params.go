@@ -81,6 +81,12 @@ type agentBuildParams struct {
 	// that already own work as available generic capacity.
 	assignedWorkBeads []beads.Bead
 
+	// rawAssignedWorkBeads is the assigned-work snapshot before the pool
+	// demand filter drops deferred claims and claims routed to lanes no agent
+	// serves. A session still holds those claims, so guards that must refuse
+	// a session holding any claim read this slice, not assignedWorkBeads.
+	rawAssignedWorkBeads []beads.Bead
+
 	// poolSessionCreateBudget caps ordinary fresh pool session bead
 	// materialization in a single desired-state build. Existing session beads
 	// may still be reused, and dependency-floor prerequisites are exempt.

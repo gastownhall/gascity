@@ -559,3 +559,267 @@ func setPoolSessionActive(t *testing.T, store beads.Store, id string) {
 		}
 	}
 }
+
+// canonicalSingletonParkedInfo is the only session row of a persistent
+// canonical singleton pool (max_active_sessions=1, no namepool), parked asleep
+// with the given sleep reason.
+func canonicalSingletonParkedInfo(template, reason string) session.Info {
+	return session.Info{
+		ID:                  "session-parked-" + reason,
+		Template:            template,
+		SessionNameMetadata: "fable-nomad--worker",
+		AgentName:           template,
+		PoolManaged:         true,
+		MetadataState:       "asleep",
+		SleepReason:         reason,
+		SleptAt:             "2026-11-29T03:00:00Z",
+	}
+}
+
+// TestReusablePoolSessionInfo_CanonicalSingletonCleanParkIsReusable covers
+// gastownhall/gascity#8364: a persistent canonical singleton has one identity,
+// and claimFreshPoolSlotInfo counts its parked row as the canonical holder, so
+// a cleanly parked row must be reusable, or every request for the pool fails
+// closed on that row for as long as it stays open.
+func TestReusablePoolSessionInfo_CanonicalSingletonCleanParkIsReusable(t *testing.T) {
+	t.Parallel()
+
+	cfgAgent := &config.Agent{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(1)}
+	template := "fable-nomad/worker"
+	for _, reason := range []session.SleepReason{
+		session.SleepReasonCityStop,
+		session.SleepReasonIdle,
+		session.SleepReasonIdleTimeout,
+		"", // ordinary sleep: empty reason with slept_at stamped
+	} {
+		info := canonicalSingletonParkedInfo(template, string(reason))
+		if got := reusablePoolSessionInfo(&agentBuildParams{}, cfgAgent, template, info, nil); !got {
+			t.Errorf("reusablePoolSessionInfo(canonical singleton, asleep sleep_reason=%q slept_at=%q) = false; want true",
+				reason, info.SleptAt)
+		}
+	}
+}
+
+// TestSelectOrPlanPoolSessionBead_CanonicalSingletonParkedRowIsSelected is the
+// selection-level face of gastownhall/gascity#8364: with the singleton's
+// cleanly parked row the only open row of a complete snapshot, an anonymous
+// request selects that row in slot 0 instead of planning a fresh create that
+// fails closed on the row as the canonical holder.
+func TestSelectOrPlanPoolSessionBead_CanonicalSingletonParkedRowIsSelected(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(1)}}}
+	cfgAgent := &cfg.Agents[0]
+	template := cfgAgent.QualifiedName()
+	parked := canonicalSingletonParkedInfo(template, string(session.SleepReasonCityStop))
+	bp := freshSlotTestParams(cfg, parked)
+
+	got, slot, plan, err := selectOrPlanPoolSessionBead(bp, cfgAgent, template, nil, SessionRequest{}, time.Time{}, map[string]bool{}, map[int]bool{})
+	if err != nil {
+		t.Fatalf("selectOrPlanPoolSessionBead: %v; want the parked canonical row %s selected", err, parked.ID)
+	}
+	if got.ID != parked.ID || slot != 0 || plan != nil {
+		t.Fatalf("selectOrPlanPoolSessionBead = (%q, slot %d, plan %v); want (%q, slot 0, nil plan)", got.ID, slot, plan, parked.ID)
+	}
+}
+
+// TestReusablePoolSessionInfo_CanonicalSingletonUncleanParkNotReusable guards
+// the edges of the canonical singleton carve-out: only a clean park is
+// reused. A killed seat keeps the killed-seat contract (the orphan close
+// retires it and keeps its stranded claims), crash-like and capped rows keep
+// the persistent close-and-remint policy, deliberate holds keep their slot,
+// and the row-state guards that apply to every pool still refuse.
+func TestReusablePoolSessionInfo_CanonicalSingletonUncleanParkNotReusable(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 11, 29, 4, 0, 0, 0, time.UTC)
+	cfgAgent := &config.Agent{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(1)}
+	template := "fable-nomad/worker"
+	withReason := func(reason session.SleepReason) func(*session.Info) {
+		return func(i *session.Info) { i.SleepReason = string(reason) }
+	}
+	cases := []struct {
+		name   string
+		mutate func(*session.Info)
+		used   bool
+	}{
+		{name: "killed, kill fence lifted", mutate: withReason(session.SleepReasonKilled)},
+		{name: "killed, kill fence pending", mutate: func(i *session.Info) {
+			i.SleepReason = string(session.SleepReasonKilled)
+			i.StateReason = session.KillPendingReason
+			i.SleptAt = now.Add(-time.Minute).Format(time.RFC3339)
+		}},
+		{name: "runtime-missing", mutate: withReason(session.SleepReasonRuntimeMissing)},
+		{name: "provider-terminal-error", mutate: withReason(session.SleepReasonProviderTerminalError)},
+		{name: "max-session-age", mutate: withReason(session.SleepReasonMaxSessionAge)},
+		{name: "config-drift", mutate: withReason(session.SleepReasonConfigDrift)},
+		{name: "failed-create", mutate: withReason(session.SleepReasonFailedCreate)},
+		{name: "drained", mutate: withReason(session.SleepReasonDrained)},
+		{name: "user-hold", mutate: withReason(session.SleepReasonUserHold)},
+		{name: "wait-hold", mutate: withReason(session.SleepReasonWaitHold)},
+		{name: "quarantine", mutate: withReason(session.SleepReasonQuarantine)},
+		{name: "empty reason without slept_at", mutate: func(i *session.Info) { i.SleepReason, i.SleptAt = "", "" }},
+		{name: "city-stop under an operator suspend", mutate: func(i *session.Info) { i.SleepIntent = string(session.SleepReasonUserHold) }},
+		{name: "draining", mutate: func(i *session.Info) { i.MetadataState = string(session.StateDraining) }},
+		{name: "closed", mutate: func(i *session.Info) { i.Closed = true }},
+		{name: "already used", used: true},
+		{name: "template mismatch", mutate: func(i *session.Info) { i.Template, i.AgentName = "fable-nomad/other", "fable-nomad/other" }},
+		{name: "manual", mutate: func(i *session.Info) { i.SessionOrigin = "manual" }},
+		{name: "named", mutate: func(i *session.Info) { i.ConfiguredNamedSession = true }},
+	}
+	for _, tc := range cases {
+		info := canonicalSingletonParkedInfo(template, string(session.SleepReasonCityStop))
+		if tc.mutate != nil {
+			tc.mutate(&info)
+		}
+		var used map[string]bool
+		if tc.used {
+			used = map[string]bool{info.ID: true}
+		}
+		bp := &agentBuildParams{decisionTime: now}
+		if got := reusablePoolSessionInfo(bp, cfgAgent, template, info, used); got {
+			t.Errorf("%s: reusablePoolSessionInfo(canonical singleton) = true; want false", tc.name)
+		}
+	}
+}
+
+// TestReusablePoolSessionInfo_CanonicalSingletonCleanParkWithFilteredClaimNotReusable
+// covers a claim pool demand filters out (deferred, or routed to a lane no
+// agent serves): it is absent from bp.assignedWorkBeads but still held by the
+// parked row. Selecting the row would hand the claim to the desired-row path:
+// a min_active floor's revival wakes the seat in place still holding it, and
+// without a floor the seat takes the stranded branch, staying open until the
+// stranded repair releases the claim. Left unselected, the row stays on the
+// orphan close, which retires it and keeps the claim, stamped stranded.
+func TestReusablePoolSessionInfo_CanonicalSingletonCleanParkWithFilteredClaimNotReusable(t *testing.T) {
+	t.Parallel()
+
+	cfgAgent := &config.Agent{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(1)}
+	template := "fable-nomad/worker"
+	info := canonicalSingletonParkedInfo(template, string(session.SleepReasonCityStop))
+	bp := &agentBuildParams{
+		rawAssignedWorkBeads: []beads.Bead{{ID: "work-unserved", Status: "open", Assignee: info.ID}},
+	}
+	if got := reusablePoolSessionInfo(bp, cfgAgent, template, info, nil); got {
+		t.Fatalf("reusablePoolSessionInfo(canonical singleton, city-stop, holding a claim pool demand filtered out) = true; want false")
+	}
+}
+
+// TestReusablePoolSessionInfo_CityStopParkOutsideCanonicalSingleton pins the
+// scope of the canonical singleton carve-out: a persistent pool that can mint
+// another identity (max >= 2, unlimited, or max 1 with a namepool) still never
+// reuses an asleep city-stop row, and a one_shot pool still always does.
+func TestReusablePoolSessionInfo_CityStopParkOutsideCanonicalSingleton(t *testing.T) {
+	t.Parallel()
+
+	template := "fable-nomad/worker"
+	cases := []struct {
+		name  string
+		agent config.Agent
+		want  bool
+	}{
+		{"persistent max 2", config.Agent{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(2)}, false},
+		{"persistent unlimited", config.Agent{Name: "worker", Dir: "fable-nomad"}, false},
+		{"persistent max 1 with namepool_names", config.Agent{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(1), NamepoolNames: []string{"ada"}}, false},
+		{"persistent max 1 with namepool", config.Agent{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(1), Namepool: "names.txt"}, false},
+		{"one_shot max 1", config.Agent{Name: "worker", Dir: "fable-nomad", MaxActiveSessions: intPtr(1), Lifecycle: config.AgentLifecycleOneShot}, true},
+		{"one_shot unlimited", config.Agent{Name: "worker", Dir: "fable-nomad", Lifecycle: config.AgentLifecycleOneShot}, true},
+	}
+	for _, tc := range cases {
+		info := canonicalSingletonParkedInfo(template, string(session.SleepReasonCityStop))
+		info.SessionNameMetadata = "fable-nomad--worker-1"
+		info.PoolSlot = "1"
+		if got := reusablePoolSessionInfo(&agentBuildParams{}, &tc.agent, template, info, nil); got != tc.want {
+			t.Errorf("%s: reusablePoolSessionInfo(asleep city-stop) = %v; want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// cityTick runs one legacy pass as the city runtime's bead reconcile tick
+// does: over every open session bead, with the build's assigned work and
+// pool-desired counts.
+func (e *killedSeatEnv) cityTick(t *testing.T, storeQueryPartial bool, opts ...startExecutionOption) {
+	t.Helper()
+	ds := buildDesiredState("kill-town", e.city, e.now, e.cfg, e.sp, e.mem, io.Discard)
+	e.reconcile(t, ds, e.openWorkerSeats(t), ds.AssignedWorkBeads, storeQueryPartial, opts...)
+}
+
+// parkCanonicalSingletonSeat turns the env's seat into a persistent canonical
+// singleton's city-stop park (max_active_sessions=1, no namepool, runtime
+// gone) and returns its runtime session name.
+func parkCanonicalSingletonSeat(t *testing.T, e *killedSeatEnv) string {
+	t.Helper()
+	if !e.cfg.Agents[0].UsesCanonicalSingletonPoolIdentity() {
+		t.Fatal("precondition: the seat's agent must use the canonical singleton pool identity")
+	}
+	if err := e.mem.SetMetadata(e.seat.ID, "sleep_reason", string(session.SleepReasonCityStop)); err != nil {
+		t.Fatalf("park seat city-stop: %v", err)
+	}
+	return e.seat.Metadata["session_name"]
+}
+
+// TestCanonicalSingletonParkRetiredOnDeferredClosePass is the legacy tick-level
+// face of gastownhall/gascity#8364. A pass that defers the orphan close (a
+// partial store read, or the boot pass) leaves an unselected park open
+// holding the singleton's one identity, so every fresh create fails closed on
+// it and the pool stalls for as long as such passes last. Selected for the
+// routed demand instead, the park reaches the desired-row pool-slot close,
+// which those passes still run: nothing wakes an asleep row for scaled
+// demand, so the park is retired unstarted on the first pass and the next
+// pass starts a fresh row.
+func TestCanonicalSingletonParkRetiredOnDeferredClosePass(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		partial bool
+		opts    []startExecutionOption
+	}{
+		{name: "partial store read", partial: true},
+		{name: "boot pass", opts: []startExecutionOption{withDeferSessionClosesOnBoot()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := persistentWorker()
+			agent.MinActiveSessions, agent.MaxActiveSessions = intPtr(0), intPtr(1)
+			e := newKilledSeatEnv(t, agent)
+			parkName := parkCanonicalSingletonSeat(t, e)
+			createRoutedReadyBeadForReplacement(t, e.mem, agent.QualifiedName(), "queued work")
+
+			e.cityTick(t, tc.partial, tc.opts...)
+			park := e.reload(t, e.seat.ID)
+			wantReason := session.CanonicalCloseReason(string(session.SleepReasonCityStop))
+			if park.Status != "closed" || park.Metadata["close_reason"] != wantReason || e.sp.CountCalls("Start", parkName) != 0 {
+				t.Fatalf("tick 1: park status %q close_reason %q, %d Start calls on %q; want it closed (%q) unstarted",
+					park.Status, park.Metadata["close_reason"], e.sp.CountCalls("Start", parkName), parkName, wantReason)
+			}
+
+			e.cityTick(t, tc.partial, tc.opts...)
+			open := e.openWorkerSeats(t)
+			if len(open) != 1 || open[0].ID == e.seat.ID || !e.sp.IsRunning(open[0].Metadata["session_name"]) {
+				var got []string
+				for _, b := range open {
+					got = append(got, b.ID+"/"+b.Metadata["state"]+"/"+b.Metadata["session_name"])
+				}
+				t.Fatalf("tick 2: open seats %v; want one fresh seat (not %s) running", got, e.seat.ID)
+			}
+		})
+	}
+}
+
+// TestCanonicalSingletonCityStopParkWokenInPlaceForFloor: a canonical
+// singleton with min_active_sessions=1 has its city-stop park selected for the
+// floor's request, and the min-active revival (#2739), the only wake cause an
+// asleep selected row has, wakes it in place: the same bead and runtime name
+// start once, and no fresh row is minted.
+func TestCanonicalSingletonCityStopParkWokenInPlaceForFloor(t *testing.T) {
+	agent := persistentWorker()
+	agent.MaxActiveSessions = intPtr(1)
+	e := newKilledSeatEnv(t, agent)
+	parkName := parkCanonicalSingletonSeat(t, e)
+
+	e.cityTick(t, false)
+	park := e.reload(t, e.seat.ID)
+	if park.Status == "closed" || park.Metadata["state"] != string(session.StateActive) ||
+		e.sp.CountCalls("Start", parkName) != 1 || len(e.openWorkerSeats(t)) != 1 {
+		t.Fatalf("park status %q state %q, %d Start calls on %q, %d open seats; want the park woken in place, started once, alone",
+			park.Status, park.Metadata["state"], e.sp.CountCalls("Start", parkName), parkName, len(e.openWorkerSeats(t)))
+	}
+}

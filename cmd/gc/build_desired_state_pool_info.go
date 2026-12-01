@@ -215,27 +215,38 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 		return false
 	}
 	if info.MetadataState == "asleep" {
+		// An asleep row is skipped, with three carve-outs. Skipping leaves
+		// the row open holding the identity's runtime session_name until a
+		// reconciler close retires it, which a partial pass (and legacy's
+		// boot pass) defers, so a fresh create fails closed on that same
+		// name (derivePoolSessionName -> errPoolSessionNameUnavailable) while
+		// the row stays open.
+		//
 		// A one_shot pool's own exit is expected completion, not a crash to
-		// avoid resuming: nothing closes its bead (the reconciler does not
-		// actually implement the "closes orphaned asleep beads" behavior this
-		// file's callers assume), so blanket-excluding every asleep session
-		// leaves it open forever holding the identity's runtime session_name
-		// — the next tick's fresh create then fails closed on that same name
-		// (derivePoolSessionName -> errPoolSessionNameUnavailable) until an
-		// operator manually closes it. A freeable-asleep (idle/idle-timeout/
-		// city-stop/failed-create/runtime-missing/provider-terminal-error/
+		// avoid resuming. A freeable-asleep (idle/idle-timeout/city-stop/
+		// failed-create/runtime-missing/provider-terminal-error/
 		// max-session-age/killed without an honored kill fence — see
 		// isPoolSessionSlotFreeableInfo) one_shot exit carries no deliberate
-		// hold, so it is reused instead: the ordinary wake path retires the
-		// exit and remints the identity in place. Persistent pools keep
-		// today's behavior (a genuine crash gets a fresh identity rather than
-		// resuming a possibly-corrupt conversation); their freeable rows are
-		// closed by the reconciler's pool-slot close instead. A restart
-		// handoff (restartHandedOffInfo) is neither a crash nor a sleep: its
-		// reset-pending wake starts a fresh conversation, so reusing the row
-		// keeps the identity without resuming anything, and nothing else
-		// frees the runtime name it holds until the session sweep.
-		if !restartHandedOffInfo(info) &&
+		// hold, so it is reused: the ordinary wake path retires the exit and
+		// remints the identity in place.
+		//
+		// A persistent canonical singleton has no other identity to mint, so
+		// its cleanly parked (city-stop/idle/idle-timeout/ordinary sleep) row
+		// is selected rather than failed closed on. With no wake cause the
+		// reconciler retires it in the same pass, and only the min_active
+		// city-stop revival wakes it in place — see
+		// canonicalSingletonCleanParkInfo. Its killed, crash-like, capped and
+		// config-drift rows, and every asleep row of other persistent pools,
+		// are skipped: a genuine crash gets a fresh identity rather than
+		// resuming a possibly-corrupt conversation, a killed seat is retired
+		// by the orphan close, and the reconciler's close retires the row.
+		//
+		// A restart handoff (restartHandedOffInfo) is neither a crash nor a
+		// sleep: its reset-pending wake starts a fresh conversation, so
+		// reusing the row keeps the identity without resuming anything, and
+		// nothing else frees the runtime name it holds until the session
+		// sweep.
+		if !restartHandedOffInfo(info) && !canonicalSingletonCleanParkInfo(bp, cfgAgent, info) &&
 			(cfgAgent.Lifecycle != config.AgentLifecycleOneShot || !isPoolSessionSlotFreeableInfo(info, bp.now())) {
 			return false
 		}
@@ -268,6 +279,37 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 		return false
 	}
 	return resolvedSessionTemplateInfo(info, reuseTemplateConfig(bp)) == template
+}
+
+// canonicalSingletonCleanParkInfo reports whether info is the cleanly parked
+// row of a persistent canonical singleton pool (max_active_sessions=1, no
+// namepool) that a request may select. A singleton has exactly one identity,
+// and claimFreshPoolSlotInfo counts any open row holding it as the canonical
+// holder, so a request that skips the parked row fails closed on it, and the
+// pool starts no worker for as long as the row stays open, which lasts
+// through every pass that defers its close (gastownhall/gascity#8364).
+//
+// Selecting the park does not wake it. Nothing wakes an asleep row for scaled
+// demand, so a selected park with no wake cause is retired in the same pass:
+// in legacy by the desired-row pool-slot close, which also runs on partial
+// and boot passes; in v2 it is a desireSleep row that A21's close-pool-slot
+// closes on a full pass (a partial pass keeps it). The next pass mints a
+// fresh row. Only the min_active city-stop revival (#2739) wakes the park in
+// place, resuming its conversation.
+//
+// Only a clean park (isCleanParkSleepInfo) with no deliberate hold and no
+// claim of any kind qualifies. A killed seat stays on the orphan close, which
+// retires it and keeps its stranded claims; crash-like, capped and
+// config-drift sleeps keep the persistent close-and-remint policy. Claims are
+// read from the unfiltered bp.rawAssignedWorkBeads: a claim pool demand drops
+// (deferred, or routed to a lane no agent serves) is still held by the row,
+// and only the orphan close keeps such a claim and stamps it stranded.
+func canonicalSingletonCleanParkInfo(bp *agentBuildParams, cfgAgent *config.Agent, info session.Info) bool {
+	return cfgAgent.Lifecycle != config.AgentLifecycleOneShot &&
+		cfgAgent.UsesCanonicalSingletonPoolIdentity() &&
+		isPoolSessionSlotFreeableInfo(info, bp.now()) &&
+		isCleanParkSleepInfo(info) &&
+		!sessionBeadHasAssignedWorkByAnyIdentityInfo(bp.rawAssignedWorkBeads, info)
 }
 
 // restartHandedOffInfo reports whether info is a restart handoff still
