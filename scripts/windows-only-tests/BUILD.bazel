@@ -1,9 +1,8 @@
-load("@rules_go//go:def.bzl", "go_test")
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 
 go_test(
     name = "windows-only-tests_test",
     srcs = [
-        "acceptance_scaffold_test.go",
         "lists_test.go",
         "selection_test.go",
         "testenv_import_test.go",
@@ -12,6 +11,7 @@ go_test(
         "//:go.mod",
         "//:repo_source_tree",
     ],
+    embed = [":windows-only-tests_lib"],
     deps = [
         "//internal/bazeltest",
         "//internal/testenv",
@@ -46,5 +46,18 @@ filegroup(
         ["**/*_test.go"],
         allow_empty = True,
     ),
+    visibility = ["//visibility:public"],
+)
+
+go_library(
+    name = "windows-only-tests_lib",
+    srcs = ["main.go"],
+    importpath = "github.com/gastownhall/gascity/scripts/windows-only-tests",
+    visibility = ["//visibility:private"],
+)
+
+go_binary(
+    name = "windows-only-tests",
+    embed = [":windows-only-tests_lib"],
     visibility = ["//visibility:public"],
 )
