@@ -259,6 +259,9 @@ func (f *FakeBd) list(flags map[string][]string) ([]byte, error) {
 			query.Limit = n
 		}
 	}
+	if v, ok := lastFlag(flags, "--id"); ok {
+		query.IDs = splitBdIDList(v)
+	}
 	// TierIssues: like bd list, never an ephemeral row.
 	found, err := f.store.List(query)
 	if err != nil {
@@ -269,6 +272,18 @@ func (f *FakeBd) list(flags map[string][]string) ([]byte, error) {
 		out = append(out, toFakeBdIssue(b))
 	}
 	return json.Marshal(out)
+}
+
+// splitBdIDList splits a `bd list --id` value the way bd does: on commas,
+// each id trimmed, blanks dropped. An empty result means no id filter.
+func splitBdIDList(v string) []string {
+	var ids []string
+	for _, id := range strings.Split(v, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // splitBdQueryAnd splits a bd query expression on " AND " outside

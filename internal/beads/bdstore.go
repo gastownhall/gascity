@@ -3205,6 +3205,9 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 	if query.SkipLabels && serverQuery.Label == "" && s.listSkipLabelsEnabled {
 		args = append(args, "--skip-labels")
 	}
+	if len(serverQuery.IDs) > 0 {
+		args = append(args, "--id="+strings.Join(serverQuery.IDs, ","))
+	}
 
 	out, err := s.runBDTransientRead(args...)
 	if err != nil {
