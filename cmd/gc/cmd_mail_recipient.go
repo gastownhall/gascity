@@ -19,30 +19,40 @@ var mailRecipientDescriberFor = func(sessions *session.Store) mailRecipientDescr
 	return sessions.DescribeMailboxRecipient
 }
 
+// mailNotifyOutcome is what the send's --notify attempt did, which decides the
+// last sentence of the recipient warning.
+type mailNotifyOutcome int
+
+const (
+	// mailNotifyNotRequested means --notify was not passed.
+	mailNotifyNotRequested mailNotifyOutcome = iota
+)
+
 // reportMailRecipient looks up the session that owns the address a message was
 // just sent to and warns on stderr when its persisted state does not claim a
 // live runtime. It never changes the send's outcome.
-func reportMailRecipient(describe mailRecipientDescriber, to string, stderr io.Writer) {
+func reportMailRecipient(describe mailRecipientDescriber, to string, notify mailNotifyOutcome, stderr io.Writer) {
 	recipient, err := describe(to)
 	if err != nil {
 		return
 	}
-	warnMailRecipient(stderr, to, recipient)
+	warnMailRecipient(stderr, to, recipient, notify)
 }
 
 // warnMailRecipient writes the recipient warning lines: nothing when the
 // owning session claims a live runtime, otherwise its state and the sessions
 // of its template that do claim one.
-func warnMailRecipient(stderr io.Writer, to string, recipient session.MailboxRecipient) {
+func warnMailRecipient(stderr io.Writer, to string, recipient session.MailboxRecipient, notify mailNotifyOutcome) {
 	if recipient.Live {
 		return
 	}
+	var headline string
 	if recipient.Found {
-		fmt.Fprintf(stderr, "gc mail send: warning: recipient %q is session %s, which is %s; it reads this mail when it next runs.\n", //nolint:errcheck // best-effort stderr
-			to, recipient.Session.ID, recipient.Session.State)
+		headline = fmt.Sprintf("recipient %q is session %s, which is %s; it reads this mail when it next runs.", to, recipient.Session.ID, recipient.Session.State)
 	} else {
-		fmt.Fprintf(stderr, "gc mail send: warning: recipient %q has no open session; the mail waits until a session holding that address runs.\n", to) //nolint:errcheck // best-effort stderr
+		headline = fmt.Sprintf("recipient %q has no open session; the mail waits until a session holding that address runs.", to)
 	}
+	fmt.Fprintf(stderr, "gc mail send: warning: %s %s\n", headline, mailNotifyTail(notify)) //nolint:errcheck // best-effort stderr
 	if len(recipient.LiveSiblings) == 0 {
 		return
 	}
@@ -52,4 +62,12 @@ func warnMailRecipient(stderr io.Writer, to string, recipient session.MailboxRec
 	}
 	fmt.Fprintf(stderr, "gc mail send: warning: sessions of template %q whose state claims a live runtime: %s; address one by ID or session name to reach it now.\n", //nolint:errcheck // best-effort stderr
 		recipient.Session.Template, strings.Join(siblings, ", "))
+}
+
+// mailNotifyTail is the recipient warning's last sentence for a notify outcome.
+func mailNotifyTail(notify mailNotifyOutcome) string {
+	if notify == mailNotifyNotRequested {
+		return "Unread mail alone does not wake it; pass --notify to request a wake."
+	}
+	return ""
 }

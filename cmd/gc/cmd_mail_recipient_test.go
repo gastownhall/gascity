@@ -116,3 +116,18 @@ func TestCmdMailSendNoRecipientWarningForLiveStates(t *testing.T) {
 		})
 	}
 }
+
+func TestCmdMailSendAsleepRecipientWithoutNotifySuggestsNotify(t *testing.T) {
+	newMailRecipientCity(t, string(session.StateAsleep))
+
+	var stdout, stderr bytes.Buffer
+	code := cmdMailSend([]string{"loial", "body"}, false, false, "human", "", "", "", &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("cmdMailSend() = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"Unread mail alone does not wake it", "pass --notify to request a wake"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr = %q, want it to say %q", stderr.String(), want)
+		}
+	}
+}

@@ -2401,7 +2401,7 @@ func doMailSendJSONWithRecipient(mp mail.Provider, rec events.Recorder, validRec
 		}
 	}
 	if describe != nil && to != "human" {
-		reportMailRecipient(describe, to, stderr)
+		reportMailRecipient(describe, to, mailNotifyNotRequested, stderr)
 	}
 	if jsonOut {
 		summary := summarizeMailMessage(m)
