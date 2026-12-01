@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/fanout"
@@ -151,8 +152,9 @@ func readCompiled(ctx context.Context, legs []Leg, c compiled, untilUnblocked bo
 		// On a split city the ready arm re-judges cross-store blockers
 		// (crossstore.go): it adds the rows a store strands behind an absent
 		// blocker, then withholds every row a blocker still holds. Elsewhere
-		// cs is nil and this is the stores' own answer.
-		items, err = readyAnswer(ctx, cs, c, items, owners)
+		// cs is nil and this is the stores' own answer. Every row that
+		// passes is then judged by its workflow's input (InputAdmission).
+		items, err = readyAnswer(ctx, cs, NewInputAdmission(legs, time.Now), c, items, owners)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
@@ -188,18 +190,45 @@ func readCompiled(ctx context.Context, legs []Leg, c compiled, untilUnblocked bo
 }
 
 // readyAnswer turns the ready arm's merged candidates into its answer: the
-// stranded rows added, the predicates applied, the order imposed, the bound
-// applied after the cross-store gate. A bounded read already sized each leg's
-// cut past the rows the gate holds (boundedRead), and every verdict is
-// memoized, so the gate here re-reads nothing it has judged.
-func readyAnswer(ctx context.Context, cs *crossStore, c compiled, items []beads.Bead, owners map[string]int) ([]beads.Bead, error) {
+// stranded rows added, the predicates applied, the order imposed, then the
+// cross-store gate and the input admission applied in order, a chunk at a
+// time, until the bound is met. A bounded read already sized each leg's cut
+// past the rows the gate and the admission hold (boundedRead), and every
+// verdict is memoized, so this re-reads nothing it has judged. Rows past the
+// bound are never judged, so an admission error past it cannot fail the read;
+// one at or before it does, as an unresolvable blocker does.
+func readyAnswer(ctx context.Context, cs *crossStore, admission *InputAdmission, c compiled, items []beads.Bead, owners map[string]int) ([]beads.Bead, error) {
 	items, err := cs.addStranded(ctx, readyReadQuery(c), items, owners)
 	if err != nil {
 		return nil, err
 	}
 	items = c.filter(items)
 	c.order(items)
-	return cs.gate(ctx, owners, items, c.query.Limit)
+	limit := c.query.Limit
+	chunk := len(items)
+	if limit > 0 {
+		chunk = limit + boundedSlack
+	}
+	kept := make([]beads.Bead, 0, min(len(items), max(limit, 0)))
+	for start := 0; start < len(items) && (limit <= 0 || len(kept) < limit); start += chunk {
+		gated, err := cs.gate(ctx, owners, items[start:min(start+chunk, len(items))], 0)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range gated {
+			if limit > 0 && len(kept) >= limit {
+				break
+			}
+			verdict, err := admission.Judge(ctx, row)
+			if err != nil {
+				return nil, fmt.Errorf("judging the workflow input of %s: %w", row.ID, err)
+			}
+			if !verdict.Withheld {
+				kept = append(kept, row)
+			}
+		}
+	}
+	return kept, nil
 }
 
 // readCandidates reads the merged candidate set from the legs, and which leg

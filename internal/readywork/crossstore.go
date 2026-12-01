@@ -152,8 +152,9 @@ func verdictOfCopies(id string, copies []heldCopy) blockerVerdict {
 	}
 }
 
-// heldCopy is one leg's copy of a blocker.
+// heldCopy is one leg's copy of a blocker: the leg's index and label.
 type heldCopy struct {
+	leg   int
 	label string
 	bead  beads.Bead
 }
@@ -514,7 +515,7 @@ func readCopies(ctx context.Context, legs []Leg, ids []string) (map[string][]hel
 	for i, byID := range found {
 		for _, id := range ids {
 			if b, ok := byID[id]; ok {
-				out[id] = append(out[id], heldCopy{label: legs[i].Label, bead: b})
+				out[id] = append(out[id], heldCopy{leg: i, label: legs[i].Label, bead: b})
 			}
 		}
 	}
