@@ -425,6 +425,10 @@ When a client receives `stream_reset`:
 3. Treat a `reason` it does not recognize as a generic reset and handle
    it the same way.
 
+`gc events --watch` and `gc events --follow` follow this contract: they
+write a notice to stderr, never stdout, adopt the new cursor and keep
+streaming.
+
 ### Pending Interactions
 
 A session that stops to ask a human something — a tool approval prompt or
