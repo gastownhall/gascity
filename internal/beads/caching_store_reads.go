@@ -1221,7 +1221,11 @@ func cachedBeadReady(b Bead, statusByID, workOutcomeByID map[string]string, deps
 		// gc.work_outcome, which predates bd entirely: a blocking dependency
 		// that closed with an unsatisfying outcome. Layer just that one
 		// narrow check on top of the trusted false rather than reopening the
-		// whole scan.
+		// whole scan. A control dependent is exempt from that veto
+		// (WorkOutcomeGatesDependent), so the trusted false stands for it.
+		if !WorkOutcomeGatesDependent(b.Metadata) {
+			return true
+		}
 		for _, dep := range deps {
 			if !isReadyBlockingDependencyType(dep.Type) {
 				continue
@@ -1236,12 +1240,16 @@ func cachedBeadReady(b Bead, statusByID, workOutcomeByID map[string]string, deps
 		}
 		return true
 	}
+	outcomeGates := WorkOutcomeGatesDependent(b.Metadata)
 	for _, dep := range deps {
 		if !isReadyBlockingDependencyType(dep.Type) {
 			continue
 		}
 		status, ok := statusByID[dep.DependsOnID]
 		if !ok {
+			continue
+		}
+		if status == "closed" && !outcomeGates {
 			continue
 		}
 		if !DependencySatisfied(status, workOutcomeByID[dep.DependsOnID]) {

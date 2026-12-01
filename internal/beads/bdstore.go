@@ -3787,6 +3787,10 @@ func (s *BdStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 // blocking" reasoning already used for DepListBatch callers elsewhere
 // (e.g. the Postgres backend's IssueRelations gap, ga-7i7ts), just applied
 // before spending the subprocess call instead of after.
+//
+// A control candidate is exempt from the veto (WorkOutcomeGatesDependent):
+// its edges are left out of the blocker fetch, it keeps its place in the
+// result, and a frontier of only controls fetches nothing.
 func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	if len(candidates) == 0 {
 		return candidates, nil
@@ -3796,7 +3800,9 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	}
 	depsByID := make(map[string][]Dep, len(candidates))
 	for _, c := range candidates {
-		depsByID[c.ID] = c.Dependencies
+		if WorkOutcomeGatesDependent(c.Metadata) {
+			depsByID[c.ID] = c.Dependencies
+		}
 	}
 	blockerIDSet := make(map[string]bool)
 	for _, deps := range depsByID {

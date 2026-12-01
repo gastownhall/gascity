@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	beadslib "github.com/steveyegge/beads"
 	"github.com/steveyegge/beads/issueops"
 )
@@ -790,4 +791,71 @@ func readyOutcomeFanoutIDs(beads []Bead) []string {
 		ids = append(ids, b.ID)
 	}
 	return ids
+}
+
+// TestNativeDoltStoreReadyWorkOutcomeFilterExemptsControlCandidates pins the
+// control exemption on the native filter: a control candidate behind a
+// closed+blocked blocker is kept in its place among mixed candidates, its edges
+// are never read, and ordinary work behind the same blocker is still vetoed.
+func TestNativeDoltStoreReadyWorkOutcomeFilterExemptsControlCandidates(t *testing.T) {
+	storage := &readyOutcomeFanoutStorage{
+		edges: map[string][]*beadslib.Dependency{
+			"gc-work-a":   {fanoutEdge("gc-work-a", "gc-blocker-blocked")},
+			"gc-control":  {fanoutEdge("gc-control", "gc-blocker-blocked")},
+			"gc-work-b":   {fanoutEdge("gc-work-b", "gc-blocker-open")},
+			"gc-finalize": {fanoutEdge("gc-finalize", "gc-blocker-blocked")},
+		},
+		issues: map[string]*beadslib.Issue{
+			"gc-blocker-open":    fanoutIssue("gc-blocker-open", beadslib.StatusOpen, ""),
+			"gc-blocker-blocked": fanoutIssue("gc-blocker-blocked", beadslib.StatusClosed, fanoutBlockedMeta),
+		},
+	}
+	store := newNativeDoltStoreForTest(storage)
+	candidates := []Bead{
+		{ID: "gc-work-a"},
+		{ID: "gc-control", Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindRetry}},
+		{ID: "gc-work-b", Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindTask}},
+		{ID: "gc-finalize", Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflowFinalize}},
+	}
+
+	got, err := store.filterReadyByWorkOutcome(context.Background(), storage, candidates)
+	if err != nil {
+		t.Fatalf("filterReadyByWorkOutcome: %v", err)
+	}
+	if ids := readyOutcomeFanoutIDs(got); strings.Join(ids, ",") != "gc-control,gc-work-b,gc-finalize" {
+		t.Errorf("filtered = %v, want [gc-control gc-work-b gc-finalize]: controls are exempt and keep their order, gc-work-a stays vetoed", ids)
+	}
+	for _, size := range storage.edgeReadSizes {
+		if size != 2 {
+			t.Errorf("ReadEdges anchor count = %d, want 2: control candidates' edges must not be read", size)
+		}
+	}
+}
+
+// TestNativeDoltStoreReadyWorkOutcomeFilterAllControlsSkipsReads pins the
+// all-control short-circuit: a frontier of only control candidates makes no
+// edge or blocker read and returns every candidate.
+func TestNativeDoltStoreReadyWorkOutcomeFilterAllControlsSkipsReads(t *testing.T) {
+	storage := &readyOutcomeFanoutStorage{
+		edges: map[string][]*beadslib.Dependency{
+			"gc-drain": {fanoutEdge("gc-drain", "gc-blocker-blocked")},
+		},
+		issues: map[string]*beadslib.Issue{
+			"gc-blocker-blocked": fanoutIssue("gc-blocker-blocked", beadslib.StatusClosed, fanoutBlockedMeta),
+		},
+	}
+	store := newNativeDoltStoreForTest(storage)
+
+	got, err := store.filterReadyByWorkOutcome(context.Background(), storage, []Bead{
+		{ID: "gc-drain", Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindDrain}},
+	})
+	if err != nil {
+		t.Fatalf("filterReadyByWorkOutcome: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != "gc-drain" {
+		t.Errorf("filtered = %v, want [gc-drain]", readyOutcomeFanoutIDs(got))
+	}
+	if len(storage.edgeReadSizes) != 0 || storage.listCalls != 0 || storage.getCalls != 0 {
+		t.Errorf("reads = edges %v, list %d, get %d; want none for an all-control frontier", storage.edgeReadSizes, storage.listCalls, storage.getCalls)
+	}
 }

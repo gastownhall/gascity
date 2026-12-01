@@ -141,6 +141,17 @@ func seedReadyParityCorpus(t *testing.T, s beads.Store) {
 	}
 	failedBlocker := mk(beads.Bead{Title: "closed blocked-outcome blocker"})
 	dep(mk(beads.Bead{Title: "blocked by blocked outcome"}), failedBlocker.ID, "blocks")
+	// A control bead is exempt from the blocked-outcome veto
+	// (beads.WorkOutcomeGatesDependent): the cache must offer it exactly as the
+	// store does, and still hold one that also waits on a live blocker.
+	dep(mk(beads.Bead{Title: "control released by blocked outcome", Metadata: map[string]string{
+		beadmeta.KindMetadataKey: beadmeta.KindWorkflowFinalize,
+	}}), failedBlocker.ID, "blocks")
+	heldControl := mk(beads.Bead{Title: "control blocked by blocked outcome and open", Metadata: map[string]string{
+		beadmeta.KindMetadataKey: beadmeta.KindRetry,
+	}})
+	dep(heldControl, failedBlocker.ID, "blocks")
+	dep(heldControl, openBlocker.ID, "blocks")
 	if _, err := s.CloseAll([]string{failedBlocker.ID}, map[string]string{
 		beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeBlocked,
 	}); err != nil {
