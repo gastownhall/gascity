@@ -4286,7 +4286,7 @@ func TestConvoyStatusStoreOpensReuseTheLoadedConfig(t *testing.T) {
 
 	before := loadCityConfigCalls.Load()
 	var stderr bytes.Buffer
-	if _, code := openConvoyStoreByIDAt(convoy.ID, cityDir, &stderr, "gc convoy status"); code != 0 {
+	if _, code := openConvoyStoreByIDAt(context.Background(), nil, convoy.ID, cityDir, &stderr, "gc convoy status"); code != 0 {
 		t.Fatalf("openConvoyStoreByIDAt = %d, want 0; stderr=%s", code, stderr.String())
 	}
 	if grew := loadCityConfigCalls.Load() - before; grew != 0 {
