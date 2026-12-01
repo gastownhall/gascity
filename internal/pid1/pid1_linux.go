@@ -34,7 +34,7 @@ type reapResult struct {
 // Run starts spec's worker as the only child of the calling process, reaps
 // every child the process adopts until the worker exits, forwards each
 // forwarded signal it receives to the worker once, and returns the worker's
-// exit code. It returns 1, after writing the cause to spec.Stderr, when the
+// exit code, or 128 plus the signal that killed it. It returns 1, after writing the cause to spec.Stderr, when the
 // worker cannot be started or reaping fails.
 func Run(spec Spec) int {
 	// Subscribe before the worker starts, so a signal that arrives meanwhile
@@ -77,9 +77,19 @@ func Run(spec Spec) int {
 				fmt.Fprintf(spec.Stderr, "gc: pid-1 init: %v\n", result.err) //nolint:errcheck // best-effort diagnostic
 				return 1
 			}
-			return result.status.ExitStatus()
+			return exitCode(result.status)
 		}
 	}
+}
+
+// exitCode maps the worker's wait status to the init's exit code: the
+// worker's own code when it exited, 128 plus the signal number when a signal
+// killed it, as shells and tini report it.
+func exitCode(status syscall.WaitStatus) int {
+	if status.Signaled() {
+		return 128 + int(status.Signal())
+	}
+	return status.ExitStatus()
 }
 
 // isControllingTerminal reports whether fd is the caller's controlling

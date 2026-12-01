@@ -80,6 +80,13 @@ func runWorkerRole(kind string) int {
 		return workerExecWait()
 	case "signals":
 		return workerSignals()
+	case "exit7":
+		fmt.Printf("pid %d\n", os.Getpid())
+		return 7
+	case "sigkill":
+		fmt.Printf("pid %d\n", os.Getpid())
+		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+		select {}
 	default:
 		fmt.Fprintf(os.Stderr, "unknown worker kind %q\n", kind)
 		return 2
@@ -345,6 +352,21 @@ func (h *initHelper) expectLine(t *testing.T, want string) {
 	}
 }
 
+// nextLine returns the worker's next stdout line.
+func (h *initHelper) nextLine(t *testing.T) string {
+	t.Helper()
+	select {
+	case line, ok := <-h.lines:
+		if !ok {
+			t.Fatalf("worker ended before printing a line\nstderr:\n%s", h.stderr)
+		}
+		return line
+	case <-time.After(lineTimeout):
+		t.Fatalf("worker printed nothing within %v\nstderr:\n%s", lineTimeout, h.stderr)
+	}
+	return ""
+}
+
 // finish closes the worker's stdin and returns the init's exit code.
 func (h *initHelper) finish(t *testing.T) int {
 	t.Helper()
@@ -408,5 +430,31 @@ func TestRunForwardsEachSignalOnce(t *testing.T) {
 	}
 	if code := h.finish(t); code != 0 {
 		t.Fatalf("init exit code = %d, want 0\nstderr:\n%s", code, h.stderr)
+	}
+}
+
+// The init exits only once its worker has, with the worker's exit code, or
+// 128 plus the signal that killed the worker.
+func TestRunPropagatesExitCodeAndSignal(t *testing.T) {
+	for _, tc := range []struct {
+		kind string
+		want int
+	}{
+		{kind: "exit7", want: 7},
+		{kind: "sigkill", want: 128 + int(syscall.SIGKILL)},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			h := startInit(t, tc.kind)
+			var workerPID int
+			if _, err := fmt.Sscanf(h.nextLine(t), "pid %d", &workerPID); err != nil {
+				t.Fatalf("reading worker pid: %v", err)
+			}
+			if code := h.finish(t); code != tc.want {
+				t.Fatalf("init exit code = %d, want %d\nstderr:\n%s", code, tc.want, h.stderr)
+			}
+			if processRuns(workerPID) {
+				t.Fatalf("worker %d still runs after the init exited", workerPID)
+			}
+		})
 	}
 }
