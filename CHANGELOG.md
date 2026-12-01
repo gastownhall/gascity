@@ -1417,6 +1417,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`gc convoy status <id>` could hang silently forever on the local read
+  path (#5715).** In a supervisor-managed city with no `[api] port`, the
+  command's local fallback leg opened the convoy's candidate stores and
+  read the convoy with no deadline anywhere on the path, so a stalled
+  bead store wedged the command with zero bytes of output — intermittently,
+  on roughly half of runs. The whole local leg (store opens, convoy read,
+  member listing, render) now runs under a 60s deadline: a stalled read
+  exits 1 with a diagnostic naming the command, the deadline, the stalled
+  phase and the route (`route=fallback reason=…`), a `--json` invocation
+  reports the standard `command_failed` document, and the abandoned read
+  opens no further store and closes a store that answers too late. The
+  `mol-do-work` formula's read-assignment step now checks the convoy
+  status exit instead of blaming the convoy's member count when the read
+  fails.
+
 - **`gc convoy create` ignored an explicit `--rig` (#8696).** The convoy
   landed in the first issue's store, or in the city store when no issues
   were given, so an empty convoy created with `--rig <rig>` could never

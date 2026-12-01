@@ -85,6 +85,7 @@ go_test(
         "cross_rig_deps_script_test.go",
         "escalate_script_test.go",
         "human_gate_script_test.go",
+        "mol_do_work_convoy_read_failure_test.go",
         "notify_claims_stall_script_test.go",
         "nudge_on_route_script_test.go",
         "pack_assets_test.go",
