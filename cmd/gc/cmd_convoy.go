@@ -1622,23 +1622,29 @@ var convoyStatusAPIClient = func(cityPath string) (*api.Client, string) {
 // routeConvoyStatus dispatches `convoy status` to the supervisor API when a
 // controller is up; otherwise falls back to the local store resolver.
 // Emits exactly one route=... log line per exit path (gated on GC_DEBUG).
+// The local leg's timeout diagnostic carries the same fallback reason the
+// route log records: reason starts as the nil-client reason and the fetch
+// closure overwrites it with the reason a fetched failure fell back for.
 func routeConvoyStatus(cityPath, convoyID string, c *api.Client, nilReason string, jsonOut bool, stdout, stderr io.Writer) int {
 	var cr api.CachedRead[api.ConvoyStatusView]
+	reason := nilReason
 	return routeRead(c, "convoy status", nilReason, stderr,
 		func() error {
 			var err error
 			if cr, err = c.GetConvoy(convoyID); err != nil {
+				reason = api.FallbackReason(c, err)
 				return err
 			}
 			// Graph/workflow convoys return an empty Convoy.ID — force a fallback
 			// so the workflow-aware local path can render it.
 			if cr.Body.Convoy.ID == "" {
+				reason = "workflow-convoy"
 				return fallbackAfterFetch{Reason: "workflow-convoy"}
 			}
 			return nil
 		},
 		func() int { return renderConvoyStatusFromAPI(cr, jsonOut, stdout, stderr) },
-		func() int { return doConvoyStatusFallback(cityPath, convoyID, nilReason, jsonOut, stdout, stderr) },
+		func() int { return doConvoyStatusFallback(cityPath, convoyID, reason, jsonOut, stdout, stderr) },
 	)
 }
 

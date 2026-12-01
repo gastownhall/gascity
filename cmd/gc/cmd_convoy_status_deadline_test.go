@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads"
 )
 
@@ -391,5 +394,63 @@ func TestConvoyStatusLocalLegClosesLateStoreAndOpensNoFurtherStore(t *testing.T)
 	}
 	if stdout.Len() != 0 {
 		t.Errorf("the abandoned leg wrote stdout after the diagnostic: %q", stdout.String())
+	}
+}
+
+// TestConvoyStatusTimeoutDiagnosticCarriesFallbackReason pins #5715, AC-6:
+// when the API fetch fails with a fallbackable error (connection refused) or
+// returns a workflow convoy (empty convoy id), and the local leg it falls back
+// to times out, the timeout diagnostic carries the reason the router fell back
+// with — the same reason the route log records under GC_DEBUG.
+func TestConvoyStatusTimeoutDiagnosticCarriesFallbackReason(t *testing.T) {
+	lanes := []struct {
+		name   string
+		reason string
+		client func(t *testing.T) *api.Client
+	}{
+		{"conn-refused", "conn-refused", func(_ *testing.T) *api.Client {
+			srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			srv.Close() // every fetch below hits connection refused
+			return api.NewCityScopedClient(srv.URL, "test-city")
+		}},
+		{"workflow-convoy", "workflow-convoy", func(t *testing.T) *api.Client {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{}) // empty workflow-convoy body
+			}))
+			t.Cleanup(srv.Close)
+			return api.NewCityScopedClient(srv.URL, "test-city")
+		}},
+	}
+	for _, lane := range lanes {
+		t.Run(lane.name, func(t *testing.T) {
+			cityPath := writeConvoyTestCity(t)
+			restoreFactory := openStoreFactoryForCity
+			openStoreFactoryForCity = func(_ context.Context, _ beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
+				return beads.StoreOpenResult{Store: beads.NewMemStore()}, nil
+			}
+			warmConvoyStatusLocalLeg(t, cityPath)
+
+			release, abandoned := stubDeadlineSeams(t)
+			openStoreFactoryForCity = func(_ context.Context, _ beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
+				<-release // stall: a store that never answers
+				return beads.StoreOpenResult{}, context.DeadlineExceeded
+			}
+			t.Cleanup(func() { openStoreFactoryForCity = restoreFactory })
+
+			var stdout, stderr bytes.Buffer
+			code := routeConvoyStatus(cityPath, "cv-1", lane.client(t), "", false, &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("routeConvoyStatus exit = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+			}
+			diag := stderr.String()
+			if !strings.Contains(diag, "timed out after 50ms") {
+				t.Errorf("stderr missing the timeout diagnostic:\n%s", diag)
+			}
+			if !strings.Contains(diag, "route=fallback reason="+lane.reason) {
+				t.Errorf("timeout diagnostic missing route=fallback reason=%s:\n%s", lane.reason, diag)
+			}
+			waitForAbandonedLocalRead(t, release, abandoned)
+		})
 	}
 }
