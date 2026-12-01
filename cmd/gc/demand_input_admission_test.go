@@ -195,3 +195,41 @@ func TestLegacyDemandInputAdmissionGivesUpAtTheGateDeadline(t *testing.T) {
 		close(work.release)
 	})
 }
+
+// TestControllerDemandKeepsInputErroredRowsAsPartial (AC-11, #8832): an
+// input-admission read error never under-counts demand. The legacy cache and
+// v2's recorded holds both keep the row whose judgment failed and mark the
+// pass partial; a plain ready row is served as ever.
+func TestControllerDemandKeepsInputErroredRowsAsPartial(t *testing.T) {
+	down := true
+	wantKeptPartial := func(t *testing.T, label string, rows []beads.Bead, err error) {
+		t.Helper()
+		if !beads.IsPartialResult(err) {
+			t.Errorf("%s err = %v, want a partial result", label, err)
+		}
+		wantDemandWithholds(t, label, rows, nil, "gc-step", "gc-plain")
+	}
+	t.Run("legacy live and cached tiers", func(t *testing.T) {
+		seed, deps := heldInputDemandSeed()
+		store, _ := newDemandCacheDeps(t, false, deps, seed...)
+		cache := newReadyDemandCache().withInputAdmission([]readywork.Leg{{Label: "work", Store: getFailingStore{Store: store, fail: &down}}})
+		rows, err := cache.cachedSnapshot(store, "city")
+		wantKeptPartial(t, "the cached tier", rows, err)
+		rows, err = cache.liveSnapshot(store, "city")
+		wantKeptPartial(t, "the live tier", rows, err)
+	})
+	t.Run("v2 recorded holds", func(t *testing.T) {
+		now := time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
+		seed, deps := heldInputDemandSeed()
+		store, _ := newDemandCacheDeps(t, false, deps, seed...)
+		lane, _ := newTestBackstopLane(externalReadsEnv{Cfg: demandReadsTestConfig(), CityStore: store})
+		at(lane, now).pass(context.Background())
+		rec := lane.recording()
+		key := keyOf(sourceDemand, store)
+		src := rec.Sources[key]
+		src.Leg.InputHolds = readywork.NewInputAdmission([]readywork.Leg{{Label: "work", Store: getFailingStore{Store: store, fail: &down}}}, nil).Record(context.Background(), src.Leg.ReadyAll)
+		rec.Sources[key] = src
+		rows, err := newV2DemandReads(now, rec).ReadyAll(store)
+		wantKeptPartial(t, "the recorded Ready", rows, err)
+	})
+}

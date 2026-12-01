@@ -255,9 +255,10 @@ func (r *v2DemandReads) Cached(store beads.Store, query beads.ListQuery) ([]bead
 // recorded holds of the leg (legRecording.InputHolds, or an exact leg's
 // sourcePayload.InputHolds), so neither a recording
 // nor the cache's own blocker verdict serves a step whose input is held. A row
-// the recording did not judge, or whose judgment failed, is kept, as is every
-// row when the leg has no fresh recording: demand is never under-counted from
-// a missing judgment, and the hook judges the row live before it claims it.
+// the recording did not judge is kept, as is every row when the leg has no
+// fresh recording, and a row whose recorded judgment failed is kept with the
+// read marked partial: demand is never under-counted from a missing judgment,
+// and the hook judges the row live before it claims it.
 func (r *v2DemandReads) ReadyAll(store beads.Store) ([]beads.Bead, error) {
 	rows, err := func() ([]beads.Bead, error) {
 		if own := crossStoreGateLeg(r.gateLegs, store); own >= 0 {
@@ -294,13 +295,22 @@ func (r *v2DemandReads) ReadyAll(store beads.Store) ([]beads.Bead, error) {
 	if len(rows) == 0 {
 		return rows, err
 	}
+	var holds readywork.InputHolds
 	if s, lookupErr := r.rec.lookup(sourceDemand, store, r.now); lookupErr == nil {
-		return withholdInputRows(rows, s.Leg.InputHolds.Judge), err
+		holds = s.Leg.InputHolds
+	} else if s, lookupErr := r.rec.lookup(sourceInputHolds, store, r.now); lookupErr == nil {
+		holds = s.InputHolds
+	} else {
+		return rows, err
 	}
-	if s, lookupErr := r.rec.lookup(sourceInputHolds, store, r.now); lookupErr == nil {
-		return withholdInputRows(rows, s.InputHolds.Judge), err
-	}
-	return rows, err
+	kept, admissionErr := withholdInputRows(rows, func(row beads.Bead) (readywork.InputVerdict, error) {
+		verdict, judgeErr := holds.Judge(row)
+		if errors.Is(judgeErr, readywork.ErrInputUnjudged) {
+			return verdict, nil
+		}
+		return verdict, judgeErr
+	})
+	return kept, joinGateErr(err, admissionErr)
 }
 
 // withOwnVerdictRows merges a gate leg's Ready: a row the cache judged whose

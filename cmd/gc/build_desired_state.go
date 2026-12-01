@@ -3401,8 +3401,9 @@ func (c *readyDemandCache) withGateLegs(legs []readywork.Leg) *readyDemandCache 
 // under-counted from a read hiccup (see readyDemandCache).
 //
 // The rows it keeps are then judged for workflow input (admission): a row
-// whose input is held is dropped, and one whose judgment fails is kept. The
-// judgment is bounded by the same deadline (admitInputRows).
+// whose input is held is dropped, and one whose judgment fails is kept, with
+// the snapshot marked partial. The judgment is bounded by the same deadline
+// (admitInputRows).
 func (c *readyDemandCache) gateSnapshot(store beads.Store, rows []beads.Bead, err error) ([]beads.Bead, error) {
 	if c == nil {
 		return rows, err

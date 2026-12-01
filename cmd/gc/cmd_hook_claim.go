@@ -990,7 +990,8 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		if hookClaimWorkflowStop(ctx, candidate, claimActor, opts, ops, dir, stderr) {
 			continue
 		}
-		if hookClaimInputWithheld(ctx, admission, candidate, stderr) {
+		if withheld, errored := hookClaimInputWithheld(ctx, admission, candidate, stderr); withheld {
+			claimsErrored = claimsErrored || errored
 			continue
 		}
 		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, claimActor)
@@ -1202,7 +1203,8 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		// Nor does either know a step's workflow input is held: the step
 		// reaches its input only through its root's metadata. A held input
 		// withholds the step until the hold lifts.
-		if hookClaimInputWithheld(ctx, admission, candidate, stderr) {
+		if withheld, errored := hookClaimInputWithheld(ctx, admission, candidate, stderr); withheld {
+			claimsErrored = claimsErrored || errored
 			continue
 		}
 		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, opts.Assignee)
@@ -1430,19 +1432,20 @@ func (ops hookClaimOps) inputAdmission(ctx context.Context, dir string, env []st
 // hookClaimInputWithheld is the claim-time input gate. It reports whether
 // candidate must be skipped because its workflow's input is held
 // (readywork.InputAdmission), naming the root, member and reason on stderr.
-// A candidate whose input could not be judged is skipped too: claiming it
-// would hand out a step whose input may be held.
-func hookClaimInputWithheld(ctx context.Context, admission *readywork.InputAdmission, candidate beads.Bead, stderr io.Writer) bool {
+// A candidate whose input could not be judged is skipped too, as errored:
+// claiming it would hand out a step whose input may be held, and the caller's
+// claimsErrored keeps the skip from reading as an idle store.
+func hookClaimInputWithheld(ctx context.Context, admission *readywork.InputAdmission, candidate beads.Bead, stderr io.Writer) (withheld, errored bool) {
 	verdict, err := admission.Judge(ctx, candidate)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc hook --claim: not claiming %s: workflow input check failed: %v\n", candidate.ID, err) //nolint:errcheck
-		return true
+		return true, true
 	}
 	if verdict.Withheld {
 		fmt.Fprintf(stderr, "gc hook --claim: not claiming %s: %s\n", candidate.ID, verdict) //nolint:errcheck
-		return true
+		return true, false
 	}
-	return false
+	return false, false
 }
 
 // hookClaimStoppedAdoption runs the stop gate over a bead offered for

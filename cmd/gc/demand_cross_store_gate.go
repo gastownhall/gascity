@@ -68,10 +68,14 @@ func splitGateLegs(legs []readywork.Leg) []readywork.Leg {
 // never under-counted from a read hiccup (see readyDemandCache), and the hook
 // refuses to claim it. rows may alias a shared snapshot, so a result that
 // drops a row is a new slice.
-func withholdInputRows(rows []beads.Bead, judge func(beads.Bead) (readywork.InputVerdict, error)) []beads.Bead {
+func withholdInputRows(rows []beads.Bead, judge func(beads.Bead) (readywork.InputVerdict, error)) ([]beads.Bead, error) {
 	var out []beads.Bead
+	var errs []error
 	for i, row := range rows {
 		verdict, err := judge(row)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("bead %s: %w", row.ID, err))
+		}
 		withheld := err == nil && verdict.Withheld
 		switch {
 		case withheld && out == nil:
@@ -80,29 +84,39 @@ func withholdInputRows(rows []beads.Bead, judge func(beads.Bead) (readywork.Inpu
 			out = append(out, row)
 		}
 	}
-	if out == nil {
-		return rows
+	var partial error
+	if len(errs) > 0 {
+		partial = &beads.PartialResultError{Op: "controller ready demand input admission", Err: errors.Join(errs...)}
 	}
-	return out
+	if out == nil {
+		return rows, partial
+	}
+	return out, partial
 }
 
 // admitInputRows drops the rows whose workflow input admission withholds
-// (withholdInputRows), bounded by deadline as the cross-store gate is
+// (withholdInputRows), keeping a row whose judgment fails and marking the
+// snapshot partial. It is bounded by deadline as the cross-store gate is
 // (gateReadyRows): a judgment that outlives it keeps the rows as handed and
 // reports a partial result, so one stalled input-chain read never holds the
 // pass and demand is never under-counted from it.
 func admitInputRows(admission *readywork.InputAdmission, rows []beads.Bead, readErr error, deadline time.Duration) ([]beads.Bead, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
-	done := make(chan []beads.Bead, 1)
+	type judged struct {
+		rows []beads.Bead
+		err  error
+	}
+	done := make(chan judged, 1)
 	go func() {
-		done <- withholdInputRows(rows, func(row beads.Bead) (readywork.InputVerdict, error) {
+		kept, err := withholdInputRows(rows, func(row beads.Bead) (readywork.InputVerdict, error) {
 			return admission.Judge(ctx, row)
 		})
+		done <- judged{kept, err}
 	}()
 	select {
-	case kept := <-done:
-		return kept, readErr
+	case j := <-done:
+		return j.rows, joinGateErr(readErr, j.err)
 	case <-ctx.Done():
 		return rows, joinGateErr(readErr, &beads.PartialResultError{
 			Op:  "controller ready demand input admission",

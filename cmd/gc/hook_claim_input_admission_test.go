@@ -182,3 +182,37 @@ func TestHookClaimSkipsAHeldInputStepAndClaimsTheNextCandidate(t *testing.T) {
 func admitEveryWorkflowInput(context.Context, string, []string) *readywork.InputAdmission {
 	return nil
 }
+
+// TestHookClaimReportsAnInputAdmissionReadErrorNotNoWork pins AC-11's hook
+// half: in both claim tiers a candidate whose workflow input cannot be read is
+// never handed to Claim, and the command reports claims_errored rather than a
+// silent no_work drain.
+func TestHookClaimReportsAnInputAdmissionReadErrorNotNoWork(t *testing.T) {
+	opts := hookClaimOptions{Assignee: "worker-1", RouteTargets: []string{"worker"}, JSON: true}
+	for _, tier := range []struct {
+		name     string
+		assignee string
+	}{
+		{name: "ready assignment", assignee: "worker-1"},
+		{name: "routed eligible", assignee: ""},
+	} {
+		t.Run(tier.name, func(t *testing.T) {
+			w := newHeldInputWorkflow(t)
+			step := w.step(t, "open", tier.assignee)
+			var claimed []string
+			ops := w.hookOps(t, []beads.Bead{step}, &claimed)
+			down := true
+			ops.InputAdmission = func(context.Context, string, []string) *readywork.InputAdmission {
+				return readywork.NewInputAdmission([]readywork.Leg{{Label: "work", Store: getFailingStore{Store: w.store, fail: &down}}}, time.Now)
+			}
+			var stdout, stderr bytes.Buffer
+			doHookClaim("query", "/rig", opts, ops, &stdout, &stderr)
+			if len(claimed) != 0 {
+				t.Fatalf("Claim called for %v, want none for the unjudgeable step %s", claimed, step.ID)
+			}
+			if !strings.Contains(stdout.String(), hookClaimReasonClaimsErrored) || strings.Contains(stdout.String(), hookClaimReasonNoWork) {
+				t.Fatalf("stdout = %q, want %s and never %s (stderr=%q)", stdout.String(), hookClaimReasonClaimsErrored, hookClaimReasonNoWork, stderr.String())
+			}
+		})
+	}
+}
