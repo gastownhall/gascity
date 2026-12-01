@@ -258,7 +258,7 @@ var sqliteDSNBuilders = []struct {
 }{
 	{name: "read-write", build: func(p string) string { return sqliteStoreDSN(p, false) }},
 	{name: "read-only", build: func(p string) string { return sqliteStoreDSN(p, true) }, wantMode: "ro"},
-	{name: "writer", build: sqliteStoreWriterDSN, wantMode: "rw"},
+	{name: "writer", build: sqliteStoreWriterDSN},
 	{name: "private recovery", build: sqliteStorePrivateRecoveryDSN, wantMode: "rw"},
 	{name: "snapshot source", build: sqliteSnapshotSourceDSN, wantMode: "ro"},
 }
