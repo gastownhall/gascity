@@ -441,3 +441,30 @@ func TestInputAdmissionExemptsControlAndTeardownRows(t *testing.T) {
 		}
 	})
 }
+
+// TestBoundedReadCountsOnlyAdmittedRowsTowardItsLimit pins AC-4 on every city:
+// a bounded ready read whose leg cut lands on input-withheld steps widens its
+// cut instead of answering short, so the admissible row behind them is served.
+func TestBoundedReadCountsOnlyAdmittedRowsTowardItsLimit(t *testing.T) {
+	forEachCity(t, func(t *testing.T, split bool) {
+		f, _ := newInputFixture(t, split, beads.Bead{Title: "input", Labels: []string{beadmeta.HoldExternalLabel}})
+		first, second := 0, 1
+		for i := 0; i < boundedSlack+5; i++ {
+			mustCreate(t, f.graph, beads.Bead{
+				Title:    "held graph-step",
+				Type:     "task",
+				Priority: &first,
+				Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: f.root.ID},
+			})
+		}
+		served := mustCreate(t, f.graph, beads.Bead{Title: "admissible", Type: "task", Priority: &second})
+		legs := slices.Clone(f.legs)
+		last := len(legs) - 1
+		legs[last].Store = externalBlockerStore{Store: f.graph}
+
+		got := readIDs(t, legs, Query{Limit: 1})
+		if !slices.Equal(got, []string{served.ID}) {
+			t.Fatalf("ready(limit=1) = %v, want [%s]: every higher-priority row is a step whose input is held", got, served.ID)
+		}
+	})
+}

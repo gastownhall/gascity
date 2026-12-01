@@ -141,7 +141,8 @@ func CutUntilUnblocked(rows []ReadyBead) []ReadyBead {
 // answer at its first unblocked row when untilUnblocked is set.
 func readCompiled(ctx context.Context, legs []Leg, c compiled, untilUnblocked bool) ([]ReadyBead, error) {
 	cs := newCrossStore(legs)
-	items, owners, err := readCandidates(ctx, legs, c, cs)
+	admission := NewInputAdmission(legs, time.Now)
+	items, owners, err := readCandidates(ctx, legs, c, cs, admission)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr
 	}
@@ -154,7 +155,7 @@ func readCompiled(ctx context.Context, legs []Leg, c compiled, untilUnblocked bo
 		// blocker, then withholds every row a blocker still holds. Elsewhere
 		// cs is nil and this is the stores' own answer. Every row that
 		// passes is then judged by its workflow's input (InputAdmission).
-		items, err = readyAnswer(ctx, cs, NewInputAdmission(legs, time.Now), c, items, owners)
+		items, err = readyAnswer(ctx, cs, admission, c, items, owners)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
@@ -250,10 +251,10 @@ func readyAnswer(ctx context.Context, cs *crossStore, admission *InputAdmission,
 // recorded at MERGE time rather than re-probed afterwards: the merge is
 // first-leg-wins, and a co-resident bead that is open in one leg and in_progress
 // in another would resolve to the wrong store under a fresh probe.
-func readCandidates(ctx context.Context, legs []Leg, c compiled, cs *crossStore) ([]beads.Bead, map[string]int, error) {
+func readCandidates(ctx context.Context, legs []Leg, c compiled, cs *crossStore, admission *InputAdmission) ([]beads.Bead, map[string]int, error) {
 	switch c.status {
 	case "":
-		return readReadyCandidates(ctx, legs, c, cs)
+		return readReadyCandidates(ctx, legs, c, cs, admission)
 	case StatusOpen:
 		return readOpenStatusCandidates(ctx, legs)
 	case StatusInProgress:
