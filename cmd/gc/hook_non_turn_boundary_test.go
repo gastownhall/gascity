@@ -16,18 +16,38 @@ import (
 //
 // It answers `[]` to every other tier so the generated query reaches the routed
 // tier without dragging the blocked_by enrichment (which shells `bd show` and
-// jq) into the fixture. The recorded argv is the assertion surface: a claim is a
-// `bd update <id> --claim`, so its presence or absence in the log is direct
-// evidence of whether a mutation ran, which an exit code alone cannot give.
+// jq) into the fixture. The recorded argv is the assertion surface: a claim is
+// one fenced write (`bd update --json <id> --status in_progress ... --if-revision
+// N`), so its presence or absence in the log is direct evidence of whether a
+// mutation ran, which an exit code alone cannot give.
 func installNonTurnDemandProbe(t *testing.T) (argvLog string) {
 	t.Helper()
 	fakeBin := t.TempDir()
 	argvLog = filepath.Join(t.TempDir(), "bd-argv.log")
 	script := `#!/bin/sh
 printf '%s\n' "$*" >> "$BD_ARGV_LOG"
+if [ "$1" = "show" ]; then
+  if [ -f "$BD_ARGV_LOG.claimed" ]; then
+    printf '[{"id":"demand-1","status":"in_progress","assignee":"worker-1","issue_type":"task","metadata":{"gc.routed_to":"worker"}}]'
+  else
+    printf '[{"id":"demand-1","status":"open","issue_type":"task","metadata":{"gc.routed_to":"worker"}}]'
+  fi
+  exit 0
+fi
 for a in "$@"; do
+  if [ "$a" = "--help" ]; then
+    # The conditional-write capability probe: this bd advertises --if-revision.
+    printf '  --if-revision N   update only while revision is N\n'
+    exit 0
+  fi
   if [ "$a" = "--metadata-field" ]; then
     printf '[{"id":"demand-1","status":"open","issue_type":"task","metadata":{"gc.routed_to":"worker"}}]'
+    exit 0
+  fi
+  if [ "$a" = "--if-revision" ]; then
+    # The fenced claim write.
+    printf 'claimed' > "$BD_ARGV_LOG.claimed"
+    printf '[{"id":"demand-1","status":"in_progress","assignee":"worker-1","issue_type":"task","metadata":{"gc.routed_to":"worker"}}]'
     exit 0
   fi
 done
@@ -42,7 +62,7 @@ printf '[]'
 }
 
 // nonTurnProbeClaimed reports whether the fake bd was ever asked to run a claim
-// mutation.
+// mutation — the fence's one revision-fenced update write.
 func nonTurnProbeClaimed(t *testing.T, argvLog string) bool {
 	t.Helper()
 	raw, err := os.ReadFile(argvLog)
@@ -53,7 +73,7 @@ func nonTurnProbeClaimed(t *testing.T, argvLog string) bool {
 		t.Fatalf("reading bd argv log: %v", err)
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
-		if strings.Contains(line, "update") && strings.Contains(line, "--claim") {
+		if strings.Contains(line, "update --json") && strings.Contains(line, "--if-revision") {
 			return true
 		}
 	}

@@ -1053,7 +1053,7 @@ func conformanceHookClaimClassRouting(t *testing.T, e splitEnv, workBeadID strin
 	} {
 		ops := classRoutedHookClaimOps(hookClaimOps{Claim: splitEnvStoreClaim(e.work)}, route)
 		assignee := "hook-claimant-" + tt.name
-		claimed, ok, err := ops.Claim(context.Background(), e.cityPath, nil, tt.id, assignee)
+		claimed, ok, err := ops.Claim(context.Background(), e.cityPath, nil, hookClaimReqFor(tt.id, assignee))
 		if err != nil || !ok {
 			t.Errorf("%s: `gc hook --claim` claim of %s = (ok=%v err=%v), want a successful claim; a class-resident bead the work query serves must be claimable by the command that served it", tt.name, tt.id, ok, err)
 			continue
@@ -2762,7 +2762,7 @@ func assertClaimEscalatesOffTheWorkStore(t *testing.T, e splitEnv, graphBeadID, 
 	// assignee as the actor, because the store's idempotent claim treats a
 	// different actor on an already-assigned bead as a conflict, not a claim.
 	assignee := e.qualified
-	claimed, ok, claimErr := ops.Claim(context.Background(), e.cityPath, nil, graphBeadID, assignee)
+	claimed, ok, claimErr := ops.Claim(context.Background(), e.cityPath, nil, hookClaimReqFor(graphBeadID, assignee))
 	if claimErr != nil || !ok {
 		t.Fatalf("`gc hook --claim` claim of the relocated %s-tier graph bead %s = (ok=%v err=%v), want a successful claim escalated to the binding; the query serves this bead, so a command that cannot claim it re-serves and re-skips it every tick", tier, graphBeadID, ok, claimErr)
 	}
@@ -2931,7 +2931,7 @@ func conformanceUnresolvableCandidateStillDoesNotStrandWork(t *testing.T, e spli
 // leg is a bd subprocess, which declares nothing (OD-T7-6).
 func splitEnvStoreClaim(store beads.Store) hookClaimFunc {
 	leg := beadstest.FederatedLeg(store)
-	return func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+	return hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 		if _, err := leg.Get(beadID); err != nil {
 			return beads.Bead{}, false, fmt.Errorf("claiming bead %q: %w", beadID, err)
 		}
@@ -2944,5 +2944,5 @@ func splitEnvStoreClaim(store beads.Store) hookClaimFunc {
 			return beads.Bead{}, true, fmt.Errorf("reloading claimed bead %q: %w", beadID, err)
 		}
 		return claimed, true, nil
-	}
+	})
 }

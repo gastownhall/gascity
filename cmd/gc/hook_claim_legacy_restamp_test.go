@@ -74,9 +74,16 @@ work_query = "printf '[{\"id\":\"%s\",\"status\":\"%s\",\"assignee\":\"%s\",\"me
 	script := fmt.Sprintf(`#!/bin/sh
 owner=$(cat %[1]q)
 status=$(cat %[2]q)
+case "$*" in
+*--help*)
+  # The conditional-write capability probe (bd update/close/assign/delete
+  # --help): this bd advertises --if-revision.
+  printf '  --if-revision N   update only while revision is N\n'
+  exit 0 ;;
+esac
 case "$1" in
 show)
-  printf '[{"id":"%[3]s","status":"%%s","assignee":"%%s"}]' "$status" "$owner"
+  printf '[{"id":"%[3]s","status":"%%s","assignee":"%%s","metadata":{"gc.routed_to":"builder"}}]' "$status" "$owner"
   exit 0 ;;
 close)
   if [ "$BEADS_ACTOR" != "$owner" ]; then
@@ -87,15 +94,25 @@ close)
   printf '[{"id":"%[3]s","status":"closed"}]'
   exit 0 ;;
 update)
-  ifassignee=""; to=""; prev=""; claim=""
+  ifassignee=""; to=""; prev=""; claim=""; fenced=""; newstatus=""
   for arg in "$@"; do
     case "$prev" in
       --if-assignee) ifassignee="$arg" ;;
       --assignee) to="$arg" ;;
+      --status) newstatus="$arg" ;;
     esac
     [ "$arg" = "--claim" ] && claim=1
+    [ "$arg" = "--if-revision" ] && fenced=1
     prev="$arg"
   done
+  if [ -n "$fenced" ]; then
+    # The fenced claim: update --json <id> --status S --assignee A
+    # --set-metadata k=v ... --force --if-revision N.
+    printf '%%s' "$to" > %[1]q
+    [ -n "$newstatus" ] && printf '%%s' "$newstatus" > %[2]q
+    printf '[{"id":"%[3]s","status":"%%s","assignee":"%%s","metadata":{"gc.routed_to":"builder"}}]' "${newstatus:-in_progress}" "$to"
+    exit 0
+  fi
   if [ -n "$claim" ]; then
     if [ -n "$owner" ] && [ "$owner" != "$BEADS_ACTOR" ]; then
       echo "Error claiming %[3]s: already claimed by $owner" >&2
@@ -408,10 +425,10 @@ func TestDoHookClaimReadyAssignmentLostRestampMovesToNextCandidate(t *testing.T)
 	var attempts, restamps []string
 	ops := hookClaimOps{
 		Runner: runner,
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			attempts = append(attempts, beadID)
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		},
+		}),
 		RestampAdopted: func(_ context.Context, _ string, _ []string, beadID, from, to string) (bool, error) {
 			restamps = append(restamps, beadID+":"+from+">"+to)
 			return false, nil // lost CAS

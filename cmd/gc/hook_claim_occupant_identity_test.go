@@ -113,26 +113,38 @@ work_query = "printf '[{\"id\":\"%s\",\"status\":\"open\",\"assignee\":\"\",\"me
 	stateDir := t.TempDir()
 	logPath := filepath.Join(stateDir, "bd.log")
 	ownerPath := filepath.Join(stateDir, "owner")
-	// `bd update <id> --claim --json` is the claim mutation (BdStore.Claim); it
-	// takes its actor implicitly from BEADS_ACTOR, so echoing that back as the
-	// claimed assignee is what a real bd does and what lets the claim be
-	// accepted as ours (hookClaimThroughStore). The owner file makes the
-	// subsequent canonical readback agree with the mutation.
+	// The claim mutation is the fenced write `bd update --json <id> --status
+	// in_progress --assignee <actor> ... --force --if-revision N`; it takes its
+	// actor implicitly from BEADS_ACTOR, so echoing that back as the claimed
+	// assignee is what a real bd does and what lets the claim be accepted as
+	// ours. The owner file makes the canonical readback agree with the
+	// mutation, and a show before the claim answers with the open, unassigned
+	// row the claim's precondition fence observed.
 	script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\t%%s\n' "$BEADS_ACTOR" "$*" >> %q
+case "$*" in
+  *"--help"*)
+    # The conditional-write capability probe: this bd advertises --if-revision.
+    printf '  --if-revision N   update only while revision is N\n'
+    exit 0 ;;
+esac
+if [ "$1" = "show" ]; then
+  if [ -f %q ]; then
+    printf '[{"id":"%[3]s","status":"in_progress","assignee":"%%s","metadata":{"gc.routed_to":"builder"}}]' "$(cat %[2]q)"
+  else
+    printf '[{"id":"%[3]s","status":"open","assignee":"","metadata":{"gc.routed_to":"builder"}}]'
+  fi
+  exit 0
+fi
 for arg in "$@"; do
-  if [ "$arg" = "--claim" ]; then
-    printf '%%s' "$BEADS_ACTOR" > %q
-    printf '{"id":"%s","status":"in_progress","assignee":"%%s"}' "$BEADS_ACTOR"
+  if [ "$arg" = "--if-revision" ]; then
+    printf '%%s' "$BEADS_ACTOR" > %[2]q
+    printf '[{"id":"%[3]s","status":"in_progress","assignee":"%%s"}]' "$BEADS_ACTOR"
     exit 0
   fi
 done
-if [ "$1" = "show" ] && [ -f %q ]; then
-  printf '[{"id":"%s","status":"in_progress","assignee":"%%s"}]' "$(cat %q)"
-  exit 0
-fi
 printf '[]'
-`, logPath, ownerPath, beadID, ownerPath, beadID, ownerPath)
+`, logPath, ownerPath, beadID, ownerPath)
 	if err := os.WriteFile(filepath.Join(fakeBin, "bd"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

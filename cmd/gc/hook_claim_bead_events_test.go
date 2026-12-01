@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -101,8 +103,16 @@ func newHookClaimEventsCity(t *testing.T) *hookClaimEventsCity {
 	return c
 }
 
+// fakeBdIssue is the row fakeBd's `bd show --json` answers with: a Bead plus
+// the revision bd's machine JSON carries (Bead.Revision is json:"-", so the
+// wrapper re-exposes it the way BdStore's own wire struct reads it).
+type fakeBdIssue struct {
+	beads.Bead
+	Revision int64 `json:"revision,omitempty"`
+}
+
 // fakeBd answers the bd verbs the hook claim path issues against the MemStore.
-func (c *hookClaimEventsCity) fakeBd(t *testing.T, actor string, args []string) ([]byte, error) {
+func (c *hookClaimEventsCity) fakeBd(t *testing.T, _ string, args []string) ([]byte, error) {
 	c.mu.Lock()
 	c.bdArgs = append(c.bdArgs, append([]string(nil), args...))
 	c.mu.Unlock()
@@ -114,26 +124,13 @@ func (c *hookClaimEventsCity) fakeBd(t *testing.T, actor string, args []string) 
 		if err != nil {
 			return []byte("Error: no issue found matching " + id), errors.New("exit status 1: no issue found")
 		}
-		return json.Marshal([]beads.Bead{b})
+		return json.Marshal([]fakeBdIssue{{Bead: b, Revision: b.Revision}})
 	}
 	switch {
-	case len(args) >= 3 && args[0] == "update" && args[2] == "--claim":
-		id := args[1]
-		b, err := c.mem.Get(id)
-		if err != nil {
-			return nil, err
-		}
-		if b.Assignee != "" && b.Assignee != actor {
-			return []byte("already claimed by " + b.Assignee), errors.New("exit status 1")
-		}
-		status, assignee := "in_progress", actor
-		if err := c.mem.Update(id, beads.UpdateOpts{Status: &status, Assignee: &assignee}); err != nil {
-			return nil, err
-		}
-		if c.afterClaimWrite != nil {
-			c.afterClaimWrite()
-		}
-		return show(id)
+	case len(args) == 2 && args[1] == "--help":
+		// The conditional-write capability probe (bd update/close/assign/delete
+		// --help): this bd advertises --if-revision.
+		return []byte("  --if-revision N   update only while revision is N\n"), nil
 	case len(args) >= 7 && args[0] == "update" && args[2] == "--if-assignee" && args[4] == "--if-status":
 		// The conditional release verb: update <id> --if-assignee A --if-status S
 		// --status open --assignee "".
@@ -153,21 +150,50 @@ func (c *hookClaimEventsCity) fakeBd(t *testing.T, actor string, args []string) 
 	case len(args) >= 3 && args[0] == "update" && args[1] == "--json":
 		id := args[2]
 		opts := beads.UpdateOpts{Metadata: map[string]string{}}
-		for i := 3; i+1 < len(args); i += 2 {
+		wantRevision := int64(-1)
+		statusSet := false
+		for i := 3; i < len(args); i++ {
 			switch args[i] {
+			case "--force":
+				// bd's assignee-transfer waiver; the revision fence replaces it.
 			case "--set-metadata":
 				k, v, _ := strings.Cut(args[i+1], "=")
 				opts.Metadata[k] = v
+				i++
 			case "--assignee":
 				a := args[i+1]
 				opts.Assignee = &a
+				i++
 			case "--status":
 				s := args[i+1]
 				opts.Status = &s
+				statusSet = true
+				i++
+			case "--if-revision":
+				n, err := strconv.ParseInt(args[i+1], 10, 64)
+				if err != nil {
+					return nil, err
+				}
+				wantRevision = n
+				i++
+			default:
+				return nil, errors.New("fake bd: unhandled update flag " + args[i])
+			}
+		}
+		if wantRevision >= 0 {
+			b, err := c.mem.Get(id)
+			if err != nil {
+				return nil, err
+			}
+			if b.Revision != wantRevision {
+				return []byte(`{"error":"precondition failed","schema_version":1}`), errors.New("exit status 13")
 			}
 		}
 		if err := c.mem.Update(id, opts); err != nil {
 			return nil, err
+		}
+		if wantRevision >= 0 && statusSet && c.afterClaimWrite != nil {
+			c.afterClaimWrite()
 		}
 		return show(id)
 	case len(args) >= 3 && args[0] == "show" && args[1] == "--json":
@@ -273,8 +299,12 @@ func TestHookClaimAnnouncesClaimToRunProjection(t *testing.T) {
 	if !reflect.DeepEqual(got.Metadata, stored.Metadata) {
 		t.Fatalf("projected metadata = %v, want the stored row's %v", got.Metadata, stored.Metadata)
 	}
-	// The announcement reads nothing it can derive: after the hook's last
-	// write (the stamp), the only bd call is the one edge confirmation.
+	// The announcement reads nothing it can derive. The claim's fenced write
+	// also carries the execution identity, so no stamp write follows it, and
+	// the only bd calls after it are the claim's own canonical readback, the
+	// workflow-stop re-check's read of the run root, and the announcement's
+	// one edge confirmation — nothing reads the claimed step back to announce
+	// it.
 	var afterWrites []string
 	for _, args := range city.bdArgs {
 		if args[0] == "update" {
@@ -283,8 +313,13 @@ func TestHookClaimAnnouncesClaimToRunProjection(t *testing.T) {
 		}
 		afterWrites = append(afterWrites, strings.Join(args, " "))
 	}
-	if len(afterWrites) != 1 || !strings.HasPrefix(afterWrites[0], "dep list ") {
-		t.Fatalf("bd calls after the hook's last write = %q, want only one edge confirmation", afterWrites)
+	wantAfterWrites := []string{
+		"show --json " + city.stepID,          // the fenced claim's canonical readback
+		"show --json " + city.rootID,          // the workflow-stop re-check's root read
+		"dep list " + city.stepID + " --json", // the announcement's edge confirmation
+	}
+	if !reflect.DeepEqual(afterWrites, wantAfterWrites) {
+		t.Fatalf("bd calls after the hook's last write = %q, want %q", afterWrites, wantAfterWrites)
 	}
 
 	// The announcement is the supervisor's own bead.updated shape: a canonical
@@ -353,7 +388,11 @@ func TestHookClaimAnnouncementFoldsIdempotentlyWithSupervisorAnnouncement(t *tes
 			}
 			want := []string{"hook", "supervisor"}
 			if supervisorFirst {
-				want = []string{"supervisor", "hook", "supervisor"}
+				// The claim's fenced write carries the execution identity, so
+				// the supervisor's mid-write refetch already sees the row's
+				// final content and the post-hook refresh finds nothing new to
+				// announce.
+				want = []string{"supervisor", "hook"}
 			}
 			if !reflect.DeepEqual(announcers, want) {
 				t.Fatalf("bead.updated announcers in log order = %v, want %v", announcers, want)
@@ -604,7 +643,8 @@ func claimWithClock(t *testing.T, city *hookClaimEventsCity, window, casAge time
 		clockMu.Lock()
 		defer clockMu.Unlock()
 		switch {
-		case len(args) >= 3 && args[0] == "update" && args[2] == "--claim":
+		case args[0] == "update" && slices.Contains(args, "--if-revision"):
+			// The fenced claim CAS: update --json <id> ... --force --if-revision N.
 			now = invokedAt.Add(casAge)
 			claimed = true
 		case claimed && args[0] == "show" && !readbackSeen:

@@ -81,9 +81,9 @@ const (
 	// transition and applied onSuccess together; no other write could have
 	// interleaved between the two.
 	ClaimExactClaimed ClaimExactOutcome = "claimed"
-	// ClaimExactPreconditionFailed means the bead's current status, routing,
-	// or workflow root/group identity did not match want. No write was
-	// attempted.
+	// ClaimExactPreconditionFailed means the bead's current status, assignee,
+	// step, routing or workflow root/group identity did not match want. No
+	// write was attempted.
 	ClaimExactPreconditionFailed ClaimExactOutcome = "precondition_failed"
 	// ClaimExactStale means the bead's claim generation was not exactly
 	// fromGeneration (checked before the write), or the bead's revision had
@@ -104,10 +104,33 @@ const (
 	ClaimExactStale ClaimExactOutcome = "stale"
 )
 
-// ClaimExact claims the single bead id only when want's fields match the
-// bead's current status/assignee/step/routing/root/group and the bead's
-// current beadmeta.ClaimGenerationMetadataKey equals fromGeneration. On a
-// match it
+// ErrClaimReadbackFailed reports that the claim write committed but the
+// post-claim read of the bead failed, so the claim's final state could not be
+// confirmed. It is a class of its own because the committed write is not
+// recoverable by retrying: a caller that retried would race its own claim.
+// Callers such as `gc hook --claim` stop terminally on it. Match it with
+// errors.Is.
+var ErrClaimReadbackFailed = errors.New("claim exact: the claim committed but the post-claim read failed")
+
+// ClaimTarget is the read/write surface ClaimExactOn fences one claim
+// through: read the bead, and apply the claim's effects only while the
+// caller's observed revision is still current.
+//
+// It is deliberately this narrow pair rather than a beads.Store: the class
+// route's front door (storebinding.GraphStore) is a closed contract that
+// satisfies Get and UpdateIfMatch structurally but is not a beads.Store,
+// while a beads.MoleculeTarget reaches the same verbs through its conditional
+// write capability (moleculeClaimTarget adapts it), so both the work store
+// and the class route run the same fence with no second implementation of it.
+type ClaimTarget interface {
+	Get(string) (beads.Bead, error)
+	UpdateIfMatch(string, int64, beads.UpdateOpts) error
+}
+
+// ClaimExactOn fences a claim to the single bead id over one ClaimTarget. It
+// claims only when want's fields match the bead's current
+// status/assignee/step/routing/root/group and the bead's current
+// beadmeta.ClaimGenerationMetadataKey equals fromGeneration. On a match it
 // atomically advances the generation key by one AND applies onSuccess
 // (typically execution identity: Assignee, DirectSessionID/SessionName
 // metadata, Status) in a single revision-fenced write.
@@ -119,7 +142,7 @@ const (
 // rejected atomically (*beads.PreconditionFailedError), so there is no window
 // in which a second claimant's write can land between the generation CAS and
 // the effects write the way a two-step CAS-then-Update could race. A store
-// that exposes no beads.ConditionalWriter (beads.ConditionalWriterFor returns
+// that exposes no conditional write (beads.ConditionalWriterFor returns
 // ok=false), or one whose ConditionalWriter is disabled for this instance,
 // fails closed with beads.ErrConditionalWriteUnsupported rather than
 // downgrading to an unconditional write.
@@ -129,17 +152,17 @@ const (
 // conditional-write support, and it never retries against a different bead.
 // A stale or conflicting caller gets ClaimExactStale (or an error, for a store
 // that cannot conditionally write at all) and must re-read and re-decide;
-// ClaimExact will not silently hand it a different ready bead the way a
+// ClaimExactOn will not silently hand it a different ready bead the way a
 // generic pool claim would.
 //
 // onSuccess.Metadata must not set beadmeta.ClaimGenerationMetadataKey; doing
 // so returns ErrClaimGenerationReserved without writing anything.
-func ClaimExact(store beads.MoleculeTarget, id string, want ClaimExactPreconditions, fromGeneration string, onSuccess beads.UpdateOpts) (beads.Bead, ClaimExactOutcome, error) {
+func ClaimExactOn(target ClaimTarget, id string, want ClaimExactPreconditions, fromGeneration string, onSuccess beads.UpdateOpts) (beads.Bead, ClaimExactOutcome, error) {
 	if _, reserved := onSuccess.Metadata[beadmeta.ClaimGenerationMetadataKey]; reserved {
 		return beads.Bead{}, "", fmt.Errorf("claim exact %q: %w", id, ErrClaimGenerationReserved)
 	}
 
-	b, err := store.Get(id)
+	b, err := target.Get(id)
 	if err != nil {
 		return beads.Bead{}, "", fmt.Errorf("claim exact %q: %w", id, err)
 	}
@@ -157,24 +180,54 @@ func ClaimExact(store beads.MoleculeTarget, id string, want ClaimExactPreconditi
 		return b, "", fmt.Errorf("claim exact %q: %w", id, err)
 	}
 
-	writer, ok := beads.As[beads.ConditionalWriter](store)
-	if !ok {
-		return b, "", fmt.Errorf("claim exact %q: %w", id, beads.ErrConditionalWriteUnsupported)
-	}
-
 	effects := claimEffectsWithGeneration(onSuccess, toGeneration)
-	if err := writer.UpdateIfMatch(id, b.Revision, effects); err != nil {
+	if err := target.UpdateIfMatch(id, b.Revision, effects); err != nil {
 		if beads.IsPreconditionFailed(err) {
-			return bestEffortGet(store, id, b), ClaimExactStale, nil
+			return bestEffortGet(target, id, b), ClaimExactStale, nil
 		}
-		return bestEffortGet(store, id, b), "", fmt.Errorf("claim exact %q: applying claim effects: %w", id, err)
+		return bestEffortGet(target, id, b), "", fmt.Errorf("claim exact %q: applying claim effects: %w", id, err)
 	}
 
-	final, err := store.Get(id)
+	final, err := target.Get(id)
 	if err != nil {
-		return b, "", fmt.Errorf("claim exact %q: re-read after claim: %w", id, err)
+		return b, "", fmt.Errorf("claim exact %q: re-read after claim: %w: %w", id, ErrClaimReadbackFailed, err)
 	}
 	return final, ClaimExactClaimed, nil
+}
+
+// ClaimExact runs the fenced claim over a class handle's MoleculeTarget. It is
+// the beads-facing spelling of ClaimExactOn; the fence, the generation and the
+// outcome classification are entirely ClaimExactOn's, so the two entry points
+// cannot drift apart.
+func ClaimExact(store beads.MoleculeTarget, id string, want ClaimExactPreconditions, fromGeneration string, onSuccess beads.UpdateOpts) (beads.Bead, ClaimExactOutcome, error) {
+	return ClaimExactOn(moleculeClaimTarget{target: store}, id, want, fromGeneration, onSuccess)
+}
+
+// moleculeClaimTarget adapts a beads.MoleculeTarget to the ClaimTarget core.
+// It is how a beads.Store reached through a class handle (WorkMolecule,
+// GraphMolecule) runs the same fenced claim the class route's front door runs,
+// without the closed contract having to be a Store.
+type moleculeClaimTarget struct {
+	target beads.MoleculeTarget
+}
+
+var _ ClaimTarget = moleculeClaimTarget{}
+
+func (t moleculeClaimTarget) Get(id string) (beads.Bead, error) {
+	return t.target.Get(id)
+}
+
+// UpdateIfMatch resolves the conditional-write capability of the wrapped store
+// — it is absent exactly when the store cannot fence a write on the observed
+// revision — and forwards the fenced update. A store with no
+// beads.ConditionalWriter answers beads.ErrConditionalWriteUnsupported, never
+// an unconditional write.
+func (t moleculeClaimTarget) UpdateIfMatch(id string, expectedRevision int64, opts beads.UpdateOpts) error {
+	writer, ok := beads.As[beads.ConditionalWriter](t.target)
+	if !ok {
+		return beads.ErrConditionalWriteUnsupported
+	}
+	return writer.UpdateIfMatch(id, expectedRevision, opts)
 }
 
 // claimEffectsWithGeneration returns a copy of onSuccess with
@@ -196,8 +249,8 @@ func claimEffectsWithGeneration(onSuccess beads.UpdateOpts, toGeneration string)
 // fallback if the re-read itself fails. It is only used on error paths where
 // the caller already has a reasonably fresh bead in hand and a failed re-read
 // should not turn into an empty, uninformative zero value.
-func bestEffortGet(store beads.MoleculeTarget, id string, fallback beads.Bead) beads.Bead {
-	if fresh, err := store.Get(id); err == nil {
+func bestEffortGet(target ClaimTarget, id string, fallback beads.Bead) beads.Bead {
+	if fresh, err := target.Get(id); err == nil {
 		return fresh
 	}
 	return fallback

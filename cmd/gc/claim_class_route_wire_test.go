@@ -74,17 +74,17 @@ func TestClassRoutedClaimTakesAnInfraBindingWispOverAWireWorkStore(t *testing.T)
 	storage := &wireMissStorage{}
 	work := beads.NewNativeDoltStoreOverStorageForTest(storage)
 	ops := classRoutedHookClaimOps(hookClaimOps{
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			return hookClaimThroughStore(beadID, assignee,
 				func() (beads.Bead, bool, error) { return work.Claim(beadID, assignee) },
 				work.Get)
-		},
+		}),
 		ReadWorkMeta: func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
 			return work.Get(beadID)
 		},
 	}, newClaimRouteFor(t, class))
 
-	claimed, ok, err := ops.Claim(context.Background(), "/data/projects/maintainer-city", nil, wisp, "bd.dog-1")
+	claimed, ok, err := ops.Claim(context.Background(), "/data/projects/maintainer-city", nil, hookClaimReqFor(wisp, "bd.dog-1"))
 	if err != nil || !ok {
 		t.Fatalf("claim of %s = (ok=%v err=%v), want it claimed through the infra binding the reader served it from", wisp, ok, err)
 	}
@@ -108,26 +108,24 @@ func TestClassRoutedClaimTakesAnInfraBindingWispOverAWireWorkStore(t *testing.T)
 // TestClassRoutedClaimTakesAnInfraBindingWispOverABdSubprocessWorkLeg is the
 // incident on its production path: the hook's own bd seams
 // (hookClaimWithBdStore, hookReadClaimedBeadWithBdStore) over bd's real
-// replies. No sentinel crosses the subprocess boundary, so the claim's miss is
-// text the not-found predicate does not recognize, and it is the settling read
-// (`bd show`, legProvedAbsent) that proves the work leg holds no such row and
-// lands the claim in the binding. Without that read every seat spawned for the
-// wisp skips it and drains.
+// replies. The fenced claim observes the bead before it writes, so the work
+// leg's miss is the claim's own `bd show` — which BdStore maps to the typed
+// beads.ErrNotFound the not-found predicate recognizes — and no write may run
+// against a leg that does not hold the row. The escalation proves the binding
+// holds it and lands the claim there. Without that proof every seat spawned
+// for the wisp skips it and drains.
 func TestClassRoutedClaimTakesAnInfraBindingWispOverABdSubprocessWorkLeg(t *testing.T) {
-	const (
-		wisp     = "gcg--9223372036838841776"
-		wireMiss = "claimIssue: bd serve at https://bdserve.example.test:30635 answered 404 not_found: no issue or wisp with that id"
-	)
+	const wisp = "gcg--9223372036838841776"
 	class := newClaimRouteClassStore(t)
 	mintClaimRouteBead(t, class, wisp, map[string]string{"gc.routed_to": "bd.dog"})
 
-	claimCmd := "update " + wisp + " --claim --json"
 	showCmd := "show --json " + wisp
 	wispQueryCmd := "query --json ephemeral=true AND id=" + wisp + " --all --limit 1"
-	// The remote store's 404 on the claim, and bd show's miss: stderr naming the
-	// bead, the not-found envelope on stdout.
+	// bd show's miss over the work leg: stderr naming the bead, the not-found
+	// envelope on stdout. No claim-shaped update is armed: the fence refuses
+	// to write before the observation succeeds, so one never runs. The miss
+	// sends the store's wisp disambiguation after it.
 	replies := map[string]struct{ out, err string }{
-		claimCmd:     {out: `{"error": "` + wireMiss + `", "schema_version": 1}`, err: "exit status 1: Error: " + wireMiss},
 		showCmd:      {out: `{"error": "no issues found matching the provided IDs", "schema_version": 1}`, err: "exit status 1: Issue " + wisp + " not found"},
 		wispQueryCmd: {out: "[]"},
 	}
@@ -150,13 +148,16 @@ func TestClassRoutedClaimTakesAnInfraBindingWispOverABdSubprocessWorkLeg(t *test
 		}
 	}
 	cityDir := t.TempDir()
-	if _, _, err := hookClaimWithBdStore(context.Background(), cityDir, nil, wisp, "bd.dog-1"); err == nil || hookClaimBeadIsElsewhere(err) {
-		t.Fatalf("fixture: the subprocess claim answered %v, want an error that names no miss", err)
+	if _, ok, err := hookClaimWithBdStore(context.Background(), cityDir, nil, hookClaimReqFor(wisp, "bd.dog-1")); ok || err == nil || !hookClaimBeadIsElsewhere(err) {
+		t.Fatalf("fixture: the subprocess claim answered (ok=%v err=%v), want a miss the claim itself proves typed, so no write ever runs against a leg that holds no row", ok, err)
+	}
+	if want := []string{showCmd, wispQueryCmd}; !slices.Equal(ran, want) {
+		t.Fatalf("bd ran %q over the fixture claim, want the observation read and the miss's wisp disambiguation %q", ran, want)
 	}
 	ran = nil
 
 	ops := classRoutedHookClaimOps(hookClaimOps{Claim: hookClaimWithBdStore, ReadWorkMeta: hookReadClaimedBeadWithBdStore}, newClaimRouteFor(t, class))
-	claimed, ok, err := ops.Claim(context.Background(), cityDir, nil, wisp, "bd.dog-1")
+	claimed, ok, err := ops.Claim(context.Background(), cityDir, nil, hookClaimReqFor(wisp, "bd.dog-1"))
 	if err != nil || !ok || strings.TrimSpace(claimed.Assignee) != "bd.dog-1" {
 		t.Fatalf("claim of %s = (%+v ok=%v err=%v), want it claimed through the infra binding the reader served it from", wisp, claimed, ok, err)
 	}
@@ -164,16 +165,17 @@ func TestClassRoutedClaimTakesAnInfraBindingWispOverABdSubprocessWorkLeg(t *test
 	if err != nil || strings.TrimSpace(held.Assignee) != "bd.dog-1" || !strings.EqualFold(held.Status, "in_progress") {
 		t.Fatalf("infra binding holds %s as status=%q assignee=%q (err=%v), want in_progress owned by bd.dog-1", wisp, held.Status, held.Assignee, err)
 	}
-	if want := []string{claimCmd, showCmd, wispQueryCmd}; !slices.Equal(ran, want) {
-		t.Fatalf("bd ran %q, want the claim, then one settling read of the same leg %q", ran, want)
+	if want := []string{showCmd, wispQueryCmd}; !slices.Equal(ran, want) {
+		t.Fatalf("bd ran %q, want the observation read, then the binding's wisp disambiguation %q", ran, want)
 	}
 }
 
 // TestClassRoutedClaimKeepsAWorkLegStatusRefusalAsALostClaim pins the split-city
 // path for a bead the work store holds whose status changed after the reader
-// served it (here it was closed). bd refuses the claim as not claimable; that is
-// the work store's answer about a row it holds, so the claim is lost there and
-// the binding is never probed or written.
+// served it (here it was closed). The fenced claim observes the closed row and
+// refuses before writing anything: that is the work store's answer about a row
+// it holds, so the claim is lost there and the binding is never probed or
+// written.
 //
 // The binding holds an open, unassigned copy of the same id, the co-residence a
 // migrated city keeps (`gc storage migrate` copies and never deletes back). A
@@ -184,11 +186,8 @@ func TestClassRoutedClaimKeepsAWorkLegStatusRefusalAsALostClaim(t *testing.T) {
 	class := newClaimRouteClassStore(t)
 	mintClaimRouteBead(t, class, id, map[string]string{"gc.routed_to": "worker"})
 
-	claimCmd := "update " + id + " --claim --json"
 	showCmd := "show --json " + id
 	replies := map[string]struct{ out, err string }{
-		claimCmd: {err: "exit status 1: Error updating " + id + ": issue not claimable: status closed\n" +
-			`{"error":"1 of 1 issues failed to update","failed":[{"id":"` + id + `","error":"updating issue: issue not claimable: status closed"}],"schema_version":1}`},
 		showCmd: {out: `[{"id":"` + id + `","title":"work","status":"closed","issue_type":"task","created_at":"2026-10-31T00:00:00Z","metadata":{"gc.routed_to":"worker"}}]`},
 	}
 	var ran []string
@@ -212,7 +211,7 @@ func TestClassRoutedClaimKeepsAWorkLegStatusRefusalAsALostClaim(t *testing.T) {
 
 	route := newClaimRouteFor(t, class)
 	ops := classRoutedHookClaimOps(hookClaimOps{Claim: hookClaimWithBdStore, ReadWorkMeta: hookReadClaimedBeadWithBdStore}, route)
-	_, ok, err := ops.Claim(context.Background(), t.TempDir(), nil, id, "worker-1")
+	_, ok, err := ops.Claim(context.Background(), t.TempDir(), nil, hookClaimReqFor(id, "worker-1"))
 	if err != nil || ok {
 		t.Fatalf("claim of %s = (ok=%v err=%v), want a lost claim (ok=false, nil error)", id, ok, err)
 	}
@@ -226,7 +225,7 @@ func TestClassRoutedClaimKeepsAWorkLegStatusRefusalAsALostClaim(t *testing.T) {
 	if twin.Status != "open" || strings.TrimSpace(twin.Assignee) != "" {
 		t.Fatalf("the binding's copy of %s is status=%q assignee=%q, want open and unassigned: a work-leg refusal must not reach the binding", id, twin.Status, twin.Assignee)
 	}
-	if want := []string{claimCmd, showCmd}; !slices.Equal(ran, want) {
-		t.Fatalf("bd ran %q, want the claim and one read of the same leg %q", ran, want)
+	if want := []string{showCmd}; !slices.Equal(ran, want) {
+		t.Fatalf("bd ran %q, want only the observation read of the same leg %q", ran, want)
 	}
 }

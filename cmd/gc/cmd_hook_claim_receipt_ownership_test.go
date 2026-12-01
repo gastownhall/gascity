@@ -23,9 +23,9 @@ import (
 // cannot produce this — hookClaimThroughStore collapses it to ok=false — so
 // these cases are exactly the regression each tier's own check exists to catch.
 func ownershipClaimOp(status, assignee string) hookClaimFunc {
-	return func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
+	return hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
 		return beads.Bead{ID: beadID, Status: status, Assignee: assignee}, true, nil
-	}
+	})
 }
 
 // Tier 1: the ready-assignment promoter. It promotes a bead this session already

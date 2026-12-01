@@ -101,13 +101,13 @@ func TestClassEscalationWaitsForEveryWorkLeg(t *testing.T) {
 	run := func(_, _ string, _ []string) (string, error) { return row, nil }
 
 	var claimDirs []string
-	base := hookFanoutBaseOps(func(_ context.Context, dir string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+	base := hookFanoutBaseOps(hookClaimByID(func(_ context.Context, dir string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 		claimDirs = append(claimDirs, dir)
 		if dir != "city" {
 			return beads.Bead{}, false, fmt.Errorf("claiming bead %q: %w", beadID, beads.ErrNotFound)
 		}
 		return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee}, true, nil
-	})
+	}))
 	// Residence, read through each leg's own bd context: the CITY work store
 	// holds the migration copy and the rig store does not.
 	base.ReadWorkMeta = func(_ context.Context, dir string, _ []string, beadID, assignee string) (beads.Bead, error) {
@@ -143,10 +143,10 @@ func TestClassEscalationStillReachesABindingOnlyBead(t *testing.T) {
 	row := `[{"id":"gcg-88","status":"open","assignee":"worker-1","metadata":{"gc.kind":"wisp"}}]`
 	run := func(_, _ string, _ []string) (string, error) { return row, nil }
 	var claimDirs []string
-	base := hookFanoutBaseOps(func(_ context.Context, dir string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
+	base := hookFanoutBaseOps(hookClaimByID(func(_ context.Context, dir string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
 		claimDirs = append(claimDirs, dir)
 		return beads.Bead{}, false, fmt.Errorf("claiming bead %q: %w", beadID, beads.ErrNotFound)
-	})
+	}))
 	base.ReadWorkMeta = func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
 		return beads.Bead{}, fmt.Errorf("getting bead %q: %w", beadID, beads.ErrNotFound)
 	}
@@ -229,12 +229,12 @@ func TestBindingClaimRefusalIsPerBeadNotPerTick(t *testing.T) {
 		`{"id":"gc-77","status":"open","metadata":{"gc.routed_to":"worker"}}]`
 	run := func(_, _ string, _ []string) (string, error) { return row, nil } //nolint:unparam // the runner seam returns an error the healthy rows never produce
 	newBase := func() hookClaimOps {
-		return hookFanoutBaseOps(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		return hookFanoutBaseOps(hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			if strings.HasPrefix(beadID, "gcg-") {
 				return beads.Bead{}, false, fmt.Errorf("claiming bead %q: %w", beadID, beads.ErrNotFound)
 			}
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
-		})
+		}))
 	}
 
 	for _, tt := range []struct {
@@ -284,9 +284,9 @@ func TestBindingClaimRefusalIsPerBeadNotPerTick(t *testing.T) {
 func TestBindingClaimRefusalAloneStillDrains(t *testing.T) {
 	row := `[{"id":"gcg-6","status":"open","assignee":"worker-1","metadata":{"gc.kind":"wisp"}}]`
 	run := func(_, _ string, _ []string) (string, error) { return row, nil }
-	base := hookFanoutBaseOps(func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
+	base := hookFanoutBaseOps(hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
 		return beads.Bead{}, false, fmt.Errorf("claiming bead %q: %w", beadID, beads.ErrNotFound)
-	})
+	}))
 	drained := false
 	base.DrainAck = func(io.Writer) error {
 		drained = true

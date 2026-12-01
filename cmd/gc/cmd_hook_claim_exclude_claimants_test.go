@@ -59,7 +59,7 @@ func (r *excludeTestRecorder) ops(t *testing.T, output string) hookClaimOps {
 	t.Helper()
 	return hookClaimOps{
 		Runner: func(string, string) (string, error) { return output, nil },
-		Claim: func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, id, assignee string) (beads.Bead, bool, error) {
 			r.claims = append(r.claims, id)
 			if b, ok := r.canonical[id]; ok {
 				b.Status = "in_progress"
@@ -67,7 +67,7 @@ func (r *excludeTestRecorder) ops(t *testing.T, output string) hookClaimOps {
 				return b, true, nil
 			}
 			return beads.Bead{ID: id, Status: "in_progress", Assignee: assignee, Type: "task"}, true, nil
-		},
+		}),
 		Release: func(_ context.Context, _ string, _ []string, id, _ string) (bool, error) {
 			r.releases = append(r.releases, id)
 			return r.releaseErr == nil, r.releaseErr
@@ -341,12 +341,12 @@ func TestHookClaimExcludedReadbackForgetsStartedBeforeRelease(t *testing.T) {
 	})
 	l := &startedLog{}
 	ops := l.ops(startedRoutedWork, row, nil)
-	ops.Claim = func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+	ops.Claim = hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 		l.add("claim:" + beadID)
 		return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{
 			beadmeta.ExcludeClaimantsMetadataKey: assignee,
 		}}, true, nil
-	}
+	})
 	stdout := &orderedWriter{l: l}
 	var stderr bytes.Buffer
 	doHookClaim("q", "/rig", startedOpts(startedEnv(startedToken, "7")), ops, stdout, &stderr)

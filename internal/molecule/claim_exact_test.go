@@ -553,3 +553,136 @@ func TestClaimExact_NewPreconditionFieldsNilKeepDontCare(t *testing.T) {
 		t.Fatalf("claim did not apply its effects: assignee = %q", got.Assignee)
 	}
 }
+
+// readbackFailingTarget is a ClaimTarget whose read fails once the claim write
+// has committed: the pre-claim Get answers, the fenced update succeeds, and the
+// post-claim re-read — the one that confirms the claim's final state — fails.
+type readbackFailingTarget struct {
+	bead beads.Bead
+	// failReadsAfter is the number of Gets that answer; reads past it fail.
+	failReadsAfter int
+	reads          int
+}
+
+func (t *readbackFailingTarget) Get(string) (beads.Bead, error) {
+	t.reads++
+	if t.reads > t.failReadsAfter {
+		return beads.Bead{}, errors.New("ledger readback: connection reset by peer")
+	}
+	return t.bead, nil
+}
+
+func (t *readbackFailingTarget) UpdateIfMatch(string, int64, beads.UpdateOpts) error {
+	// The write committed; the bead it produced is gone from this target's view.
+	t.bead = beads.Bead{}
+	return nil
+}
+
+// TestClaimExact_ReadbackFailureWrapsSentinel pins the outcome contract of the
+// one unrecoverable error a claim can hit: the fenced write committed, but the
+// read that would confirm the claim's final state failed. That error must carry
+// ErrClaimReadbackFailed so callers such as `gc hook --claim` stop terminally
+// instead of retrying into a race with their own committed claim, and the
+// returned bead must be the pre-write snapshot this call last held.
+func TestClaimExact_ReadbackFailureWrapsSentinel(t *testing.T) {
+	observed := beads.Bead{ID: "gcg-readback-1", Status: "open", Revision: 3}
+	want, fromGeneration := ObservedClaimPreconditions(observed)
+	target := &readbackFailingTarget{
+		bead:           observed,
+		failReadsAfter: 1,
+	}
+
+	inProgress := "in_progress"
+	final, outcome, err := ClaimExactOn(target, observed.ID, want, fromGeneration,
+		beads.UpdateOpts{Status: &inProgress, Assignee: strp("worker-9")})
+	if err == nil {
+		t.Fatal("ClaimExactOn err = nil, want the post-claim read failure wrapped")
+	}
+	if !errors.Is(err, ErrClaimReadbackFailed) {
+		t.Fatalf("ClaimExactOn err = %v, want it to wrap ErrClaimReadbackFailed", err)
+	}
+	if outcome != "" {
+		t.Fatalf("outcome = %q, want empty: a readback failure is not a claim and not a refusal", outcome)
+	}
+	if final.ID != observed.ID || final.Status != "open" || final.Revision != 3 {
+		t.Fatalf("returned bead = %+v, want the pre-write snapshot this call last held", final)
+	}
+}
+
+// TestClaimExact_ConcurrentSameObservation is #8960's race at the primitive: two
+// claimants build their fences from the SAME observation of an open, unassigned
+// bead. Exactly one fenced write can commit the generation transition; the
+// loser must be refused without writing, and the bead must end up owned by the
+// winner at generation 1 with no trace of the loser.
+func TestClaimExact_ConcurrentSameObservation(t *testing.T) {
+	store := beads.NewMemStore()
+	created, err := store.Create(beads.Bead{
+		Title: "raced claim target",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.StepIDMetadataKey: "step-build",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create bead: %v", err)
+	}
+	observed, err := store.Get(created.ID)
+	if err != nil {
+		t.Fatalf("observe bead: %v", err)
+	}
+	want, fromGeneration := ObservedClaimPreconditions(observed)
+
+	const claimants = 2
+	var wg sync.WaitGroup
+	type result struct {
+		actor   string
+		outcome ClaimExactOutcome
+		err     error
+	}
+	results := make(chan result, claimants)
+	for i := range claimants {
+		actor := fmt.Sprintf("worker-%d", i+1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			inProgress := "in_progress"
+			_, outcome, err := ClaimExact(beadstest.GraphMolecule(store), observed.ID, want, fromGeneration,
+				beads.UpdateOpts{Status: &inProgress, Assignee: &actor})
+			results <- result{actor: actor, outcome: outcome, err: err}
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	winners := 0
+	winner := ""
+	for r := range results {
+		if r.err != nil {
+			t.Fatalf("claim by %s errored: %v", r.actor, r.err)
+		}
+		switch r.outcome {
+		case ClaimExactClaimed:
+			winners++
+			winner = r.actor
+		case ClaimExactPreconditionFailed, ClaimExactStale:
+			// The refused claimant: no write ran, nothing to assert beyond the
+			// final state below.
+		default:
+			t.Fatalf("claim by %s outcome = %q, want a definitive claimed or refused verdict", r.actor, r.outcome)
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("claims won = %d, want exactly one winner of the same observation", winners)
+	}
+
+	final, err := store.Get(created.ID)
+	if err != nil {
+		t.Fatalf("re-read claimed bead: %v", err)
+	}
+	if final.Status != "in_progress" || final.Assignee != winner {
+		t.Fatalf("final bead = status %q assignee %q, want in_progress owned by the winner %q", final.Status, final.Assignee, winner)
+	}
+	if gen := final.Metadata[beadmeta.ClaimGenerationMetadataKey]; gen != "1" {
+		t.Fatalf("claim generation = %q, want exactly one committed transition to 1", gen)
+	}
+}

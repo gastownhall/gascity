@@ -552,12 +552,13 @@ func (r *hookClaimClassRoute) observeWorkLegs(stores []hookStore) {
 }
 
 // claim acquires a binding-resident bead through the closed graph contract,
-// applying the same post-mutation classification hookClaimWithBdStore applies to
-// the work store so the two claim paths report a lost race, a stale projection
-// and a canonical-readback failure identically.
-func (r *hookClaimClassRoute) claim(beadID, assignee string) (beads.Bead, bool, error) {
-	return hookClaimThroughStore(beadID, assignee,
-		func() (beads.Bead, bool, error) { return r.graph.Claim(beadID, assignee) },
+// applying the same post-mutation classification the work store's claim
+// applies so the two claim paths report a lost race, a stale projection and a
+// canonical-readback failure identically. The claim runs as the request's
+// actor over the request's observed bead.
+func (r *hookClaimClassRoute) claim(req hookClaimRequest) (beads.Bead, bool, error) {
+	return hookClaimThroughStore(req.Observed.ID, req.Actor,
+		func() (beads.Bead, bool, error) { return r.graph.Claim(req.Observed.ID, req.Actor) },
 		r.graph.Get)
 }
 
@@ -632,15 +633,16 @@ func classRoutedHookClaimOps(ops hookClaimOps, route *hookClaimClassRoute) hookC
 	route.readLeg = base.ReadWorkMeta
 	ops.ClassRoute = route
 
-	ops.Claim = func(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
+	ops.Claim = func(ctx context.Context, dir string, env []string, req hookClaimRequest) (beads.Bead, bool, error) {
+		beadID := req.Observed.ID
 		if route.knownResident(beadID) {
-			return route.claim(beadID, assignee)
+			return route.claim(req)
 		}
 		// The work-scope claim is the first leg of the escalation: a
 		// not-found here is the signal to probe the binding. It is a bd
 		// subprocess, not a store read, so it declares no leg (a test double
 		// that reads a store declares its own: beadstest.FederatedLeg).
-		claimed, ok, err := base.Claim(ctx, dir, env, beadID, assignee)
+		claimed, ok, err := base.Claim(ctx, dir, env, req)
 		leg := hookStore{dir: dir, env: env}
 		if ok {
 			// The work store's CAS COMMITTED. Its error, if any, is the
@@ -651,12 +653,12 @@ func classRoutedHookClaimOps(ops hookClaimOps, route *hookClaimClassRoute) hookC
 			// the work store's answer is returned exactly as it came back.
 			return claimed, ok, err
 		}
-		routed, probeErr := route.routes(ctx, leg, beadID, assignee, err)
+		routed, probeErr := route.routes(ctx, leg, beadID, req.Actor, err)
 		switch {
 		case probeErr != nil:
 			return beads.Bead{}, false, probeErr
 		case routed:
-			return route.claim(beadID, assignee)
+			return route.claim(req)
 		default:
 			return claimed, ok, err
 		}

@@ -28,6 +28,7 @@ import (
 	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/storebinding"
 	"github.com/gastownhall/gascity/internal/worktree"
 )
 
@@ -407,8 +408,29 @@ type hookClaimOps struct {
 	AnnounceBeadEvents func()
 }
 
+// hookClaimRequest is one claim the hook has decided on from its own
+// observation of the candidate: the bead as this invocation's work query read
+// it, the actor claiming it, and the execution-identity metadata that must
+// land with the claim. It is the input of the observation-fenced claim seam
+// (hookClaimFunc); a tier that mints a claim builds one from the candidate it
+// is about to claim.
+type hookClaimRequest struct {
+	// Observed is the candidate as this invocation read it. The claim's
+	// precondition fence is derived from it
+	// (molecule.ObservedClaimPreconditions): status, assignee, step, root,
+	// route, continuation group and generation exactly as observed.
+	Observed beads.Bead
+	// Actor is the identity the claim writes as the bead's new assignee.
+	Actor string
+	// Identity is the execution-identity metadata patch
+	// (hookClaimIdentityPatch) that stamps the claiming session on the bead
+	// inside the same fenced write as the claim, so no second unfenced
+	// metadata write follows the claim.
+	Identity map[string]string
+}
+
 type (
-	hookClaimFunc                 func(context.Context, string, []string, string, string) (beads.Bead, bool, error)
+	hookClaimFunc                 func(context.Context, string, []string, hookClaimRequest) (beads.Bead, bool, error)
 	hookListContinuationFunc      func(context.Context, string, []string, string, string) ([]beads.Bead, error)
 	hookAssignContinuationFunc    func(context.Context, string, []string, string, string) error
 	hookDrainAckFunc              func(io.Writer) error
@@ -973,13 +995,18 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		}
 		// Use the bead's current own-identity assignee as the claim actor.
 		// BEADS_ACTOR may be represented by the runtime name, session bead id,
-		// or alias; bd's idempotent --claim path requires the actor to match the
-		// existing assignee exactly.
+		// or alias; the fenced promotion must write the same spelling the
+		// observation fenced on, and the re-stamp below moves a legacy
+		// spelling to the claim identity afterwards.
 		claimActor := strings.TrimSpace(candidate.Assignee)
 		if hookClaimWorkflowStop(ctx, candidate, claimActor, opts, ops, dir, stderr) {
 			continue
 		}
-		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, claimActor)
+		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, hookClaimRequest{
+			Observed: candidate,
+			Actor:    claimActor,
+			Identity: hookClaimIdentityPatch(candidate, opts, ops, dir),
+		})
 		// The straddle fence asks when the CAS landed; stamp it before the
 		// re-stamp and the workflow re-check below spend any more store time.
 		landedAt := ops.nowOrWallClock()
@@ -1134,6 +1161,11 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 			continue
 		}
 		reclaimedFrom := ""
+		// The observation the claim fence is built from. For a fresh claim it
+		// is the candidate exactly as the work query read it; the reclaim tier
+		// below re-reads its two changed fields after bd reclaim reverts the
+		// stale lease.
+		claimObserved := candidate
 		// gc.exclude_claimants is checked before the reclaim lane too: an
 		// excluded session must not even revert a stale lease it cannot take.
 		if hookClaimExcludesSession(candidate, opts) {
@@ -1163,6 +1195,13 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 				continue
 			}
 			reclaimedFrom = previousOwner
+			// The claim retry now fences the state bd reclaim left the bead
+			// in — open and unassigned — plus every other fact the candidate
+			// showed (step, root, route, generation). A step a replan moved
+			// while the reclaim ran is refused here rather than claimed.
+			claimObserved = candidate
+			claimObserved.Status = "open"
+			claimObserved.Assignee = ""
 		}
 		// F-B. The fresh-claim CAS is the mutation that mints a new obligation,
 		// so it is the one the turn-binding window most directly guards.
@@ -1184,7 +1223,15 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		if hookClaimWorkflowStop(ctx, candidate, opts.Assignee, opts, ops, dir, stderr) {
 			continue
 		}
-		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, opts.Assignee)
+		// The identity patch is computed before the claim, from the same
+		// observation the fence is built from, so the claim commits it in the
+		// fenced write itself and the post-claim stamp finds nothing left to
+		// write (stampHookClaimIdentity's compare-and-skip).
+		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, hookClaimRequest{
+			Observed: claimObserved,
+			Actor:    opts.Assignee,
+			Identity: hookClaimIdentityPatch(claimObserved, opts, ops, dir),
+		})
 		// The straddle fence asks when the CAS landed; stamp it before the
 		// workflow re-check below spends any more store time.
 		landedAt := ops.nowOrWallClock()
@@ -2548,11 +2595,68 @@ func hookInputDoneWithBdStore(ctx context.Context, dir string, env []string, can
 	return workflowInputDone(ctx, beads.WorkStore{Store: hookClaimBdStoreContext(ctx, dir, env, "")}, candidate, identityCandidates, prove)
 }
 
-func hookClaimWithBdStore(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
-	store := hookClaimBdStoreContext(ctx, dir, env, assignee)
-	return hookClaimThroughStore(beadID, assignee,
-		func() (beads.Bead, bool, error) { return store.Claim(beadID) },
-		store.Get)
+// hookClaimWithBdStore is the default work-store claim op: one actor-scoped bd
+// context per attempt, running the observation-fenced claim (see
+// hookClaimExactOnStore) so exactly one bd update commits the status
+// transition, the assignee, the next gc.claim_generation and the session
+// identity together, fenced on the observation the hook read. The work store
+// enters through the storebinding graph door — the same closed contract the
+// class route claims through — so both claim paths run the identical fence
+// with no second implementation of it.
+func hookClaimWithBdStore(ctx context.Context, dir string, env []string, req hookClaimRequest) (beads.Bead, bool, error) {
+	graph, err := storebinding.NewBeadsGraphStore(hookClaimBdStoreContext(ctx, dir, env, req.Actor))
+	if err != nil {
+		return beads.Bead{}, false, fmt.Errorf("opening the work-store claim door: %w", err)
+	}
+	return hookClaimExactOnStore(graph, req)
+}
+
+// hookClaimExactOnStore runs one observation-fenced claim over one graph front
+// door. The fence and the starting generation come from the request's observed
+// bead (molecule.ObservedClaimPreconditions), and the claim's effects — status
+// in_progress, the actor as assignee, and the session identity — commit in the
+// same fenced write that advances gc.claim_generation. It is the shared body
+// of every claim op and its tests; a door whose store cannot fence reports the
+// door's capability refusal, and the claim fails closed rather than degrading
+// to an unconditional write.
+func hookClaimExactOnStore(graph storebinding.GraphStore, req hookClaimRequest) (beads.Bead, bool, error) {
+	want, fromGeneration := molecule.ObservedClaimPreconditions(req.Observed)
+	inProgress := "in_progress"
+	actor := req.Actor
+	final, outcome, err := molecule.ClaimExactOn(
+		graph,
+		req.Observed.ID,
+		want,
+		fromGeneration,
+		beads.UpdateOpts{Status: &inProgress, Assignee: &actor, Metadata: req.Identity},
+	)
+	return hookClaimExactOutcome(final, outcome, err)
+}
+
+// hookClaimExactOutcome maps one molecule.ClaimExact result onto the hook
+// claim contract (bead, ok, err):
+//
+//   - a won claim is (the claimed bead, true, nil);
+//   - a refused claim — a precondition that no longer holds, or a stale
+//     generation — is (the current bead, false, nil), so the caller reports a
+//     rejection naming the bead's current owner instead of an error;
+//   - a committed claim whose canonical read failed
+//     (molecule.ErrClaimReadbackFailed) is (known bead, true, err): the
+//     claim already landed, so the caller stops terminally rather than
+//     retried;
+//   - any other error fails the claim with ok=false and no bead: nothing is
+//     known to be written, and the caller decides whether it is fatal.
+func hookClaimExactOutcome(current beads.Bead, outcome molecule.ClaimExactOutcome, err error) (beads.Bead, bool, error) {
+	switch {
+	case errors.Is(err, molecule.ErrClaimReadbackFailed):
+		return current, true, err
+	case err != nil:
+		return beads.Bead{}, false, err
+	case outcome == molecule.ClaimExactClaimed:
+		return current, true, nil
+	default:
+		return current, false, nil
+	}
 }
 
 // hookClaimReclaimWithBdStore attempts a scoped stale-lease reclaim (ga-7rj87d
@@ -2565,9 +2669,11 @@ func hookClaimReclaimWithBdStore(ctx context.Context, dir string, env []string, 
 	return store.ReclaimStale(beadID)
 }
 
-// hookClaimThroughStore is the post-mutation classification shared by every
-// store a claim can run against: the work-directory bd context here, and the
-// relocated class binding in claim_class_route.go.
+// hookClaimThroughStore is the post-mutation classification the relocated
+// class binding in claim_class_route.go runs: it wraps the binding's generic
+// Claim CAS with the ownership-readback screen the tiers rely on. The
+// work-directory bd context now claims through the observation-fenced
+// hookClaimExactOnStore instead.
 //
 // It is factored out rather than duplicated because the classification IS the
 // contract the caller reads — a lost race must be reported as a rejection and
