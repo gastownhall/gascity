@@ -43,7 +43,10 @@ commit relevant changes, and close it.
 
 Derive the work bead from the input convoy, then read it:
 ```bash
-CONVOY_STATUS=$(gc convoy status {{convoy_id}} --json)
+CONVOY_STATUS=$(gc convoy status {{convoy_id}} --json) || {
+  echo "mol-do-work: gc convoy status {{convoy_id}} failed (error above); the input convoy was not read" >&2
+  exit 1
+}
 WORK_BEAD_ID=$(printf '%s' "$CONVOY_STATUS" | jq -r 'if (.children | length) == 1 then .children[0].id else empty end')
 if [ -z "$WORK_BEAD_ID" ]; then
   echo "mol-do-work requires an input convoy with exactly one tracked member" >&2
@@ -51,6 +54,10 @@ if [ -z "$WORK_BEAD_ID" ]; then
 fi
 gc bd show "$WORK_BEAD_ID"
 ```
+
+A failed or timed-out `gc convoy status` is a store read failure, not a problem
+with the convoy: run the block once more, and if it fails again mail
+`{{escalation_target}}` the convoy id and the error, then stop.
 
 Read the bead's title and description carefully. This is your task.
 
