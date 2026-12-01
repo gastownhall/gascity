@@ -3926,15 +3926,18 @@ func TestBdStoreListPushesCallerLimitForIssuesTierDefaultSort(t *testing.T) {
 	}
 }
 
-// TestBdStoreListForcesUnboundedForIDs pins that ListQuery.IDs — a Go-side-
-// only residual filter bd list has no flag for — still forces --limit 0 so a
-// bd-side limit can never truncate before the ID match runs.
+// TestBdStoreListForcesUnboundedForIDs pins the convoy-probe and
+// route-recovery shape: a TierIssues id read with Limit 1. The ids go to bd as
+// one sorted, deduplicated --id= argument, which already bounds the read, and
+// the read stays --limit 0 because the caller's limit applies Go-side after
+// the id cut. The fixture also answers bd-a, outside the id set, so the
+// Go-side cut is what keeps the result exact.
 func TestBdStoreListForcesUnboundedForIDs(t *testing.T) {
 	runner := fakeRunner(map[string]struct {
 		out []byte
 		err error
 	}{
-		`bd list --json --label=bounded-caller --include-infra --include-gates --limit 0 --id=bd-b`: {
+		`bd list --json --label=bounded-caller --include-infra --include-gates --limit 0 --id=bd-b,bd-c`: {
 			out: []byte(`[
 				{"id":"bd-a","title":"a","status":"open","issue_type":"task","created_at":"2026-05-01T00:00:00Z","labels":["bounded-caller"]},
 				{"id":"bd-b","title":"b","status":"open","issue_type":"task","created_at":"2026-05-02T00:00:00Z","labels":["bounded-caller"]}
@@ -3942,12 +3945,78 @@ func TestBdStoreListForcesUnboundedForIDs(t *testing.T) {
 		},
 	})
 	s := beads.NewBdStore("/city", runner)
-	got, err := s.List(beads.ListQuery{Label: "bounded-caller", Limit: 1, IDs: []string{"bd-b"}})
+	got, err := s.List(beads.ListQuery{Label: "bounded-caller", Limit: 1, IDs: []string{"bd-c", "bd-b", "bd-c"}})
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
 	if len(got) != 1 || got[0].ID != "bd-b" {
-		t.Fatalf("got = %+v, want single bd-b matched Go-side after unbounded fetch", got)
+		t.Fatalf("got = %+v, want single bd-b matched Go-side after the id-bounded fetch", got)
+	}
+}
+
+// TestBdStoreListIDArgumentShapes pins how unusual ids reach bd: every id
+// rides in the one --id= argument, so an id beginning with "-" is never parsed
+// as a flag, and an id containing "," (which bd splits into two) still cuts
+// exactly Go-side against the caller's own ids.
+func TestBdStoreListIDArgumentShapes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ids     []string
+		rows    []string
+		wantArg string
+		want    []string
+	}{
+		{
+			name:    "leading dash",
+			ids:     []string{"-bd-x"},
+			rows:    []string{"-bd-x"},
+			wantArg: "--id=-bd-x",
+			want:    []string{"-bd-x"},
+		},
+		{
+			name:    "embedded comma",
+			ids:     []string{"bd-a,bd-b"},
+			rows:    []string{"bd-a", "bd-b"},
+			wantArg: "--id=bd-a,bd-b",
+			want:    nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &bdArgvRecorder{respond: func(args []string) ([]byte, error) {
+				if args[0] != "list" {
+					return nil, fmt.Errorf("unexpected bd %v", args)
+				}
+				rows := make([]string, 0, len(tc.rows))
+				for _, id := range tc.rows {
+					rows = append(rows, bdRowJSON(id, "open", false))
+				}
+				return []byte("[" + strings.Join(rows, ",") + "]"), nil
+			}}
+			s := beads.NewBdStore("/city", rec.run)
+			got, err := s.List(beads.ListQuery{IDs: tc.ids, Limit: 1})
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if ids := beadIDs(got); !slices.Equal(ids, tc.want) {
+				t.Fatalf("List = %v, want %v", ids, tc.want)
+			}
+			lists := rec.subcommand("list")
+			if len(lists) != 1 {
+				t.Fatalf("bd list calls = %q, want one", lists)
+			}
+			var idArgs []string
+			for _, a := range lists[0] {
+				if strings.HasPrefix(a, "--id") {
+					idArgs = append(idArgs, a)
+				}
+			}
+			if !slices.Equal(idArgs, []string{tc.wantArg}) {
+				t.Fatalf("bd list argv %q carries id arguments %q, want exactly [%s]", lists[0], idArgs, tc.wantArg)
+			}
+			if !strings.Contains(strings.Join(lists[0], " "), "--limit 0") {
+				t.Fatalf("bd list argv %q, want --limit 0", lists[0])
+			}
+		})
 	}
 }
 
@@ -6645,4 +6714,38 @@ func TestBdStoreClaimNonRefusalFailureStaysAnError(t *testing.T) {
 	if err == nil || ok {
 		t.Fatalf("Claim = (ok=%v, err=%v), want an error for a failure that is not a claim refusal", ok, err)
 	}
+}
+
+// bdArgvRecorder is a CommandRunner that records every bd argv and answers
+// through respond. A two-tier List runs its two halves concurrently, so the
+// record is guarded.
+type bdArgvRecorder struct {
+	mu      sync.Mutex
+	calls   [][]string
+	respond func(args []string) ([]byte, error)
+}
+
+func (r *bdArgvRecorder) run(_, _ string, args ...string) ([]byte, error) {
+	r.mu.Lock()
+	r.calls = append(r.calls, append([]string(nil), args...))
+	r.mu.Unlock()
+	return r.respond(args)
+}
+
+// subcommand returns the recorded argvs whose subcommand is sub.
+func (r *bdArgvRecorder) subcommand(sub string) [][]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out [][]string
+	for _, c := range r.calls {
+		if len(c) > 0 && c[0] == sub {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// bdRowJSON renders one bd list/query row.
+func bdRowJSON(id, status string, ephemeral bool) string {
+	return fmt.Sprintf(`{"id":%q,"title":%q,"status":%q,"issue_type":"task","created_at":"2026-05-01T00:00:00Z","ephemeral":%t}`, id, id, status, ephemeral)
 }

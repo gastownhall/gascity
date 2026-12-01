@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -3205,8 +3206,8 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 	if query.SkipLabels && serverQuery.Label == "" && s.listSkipLabelsEnabled {
 		args = append(args, "--skip-labels")
 	}
-	if len(serverQuery.IDs) > 0 {
-		args = append(args, "--id="+strings.Join(serverQuery.IDs, ","))
+	if ids := normalizeBdListIDs(serverQuery.IDs); len(ids) > 0 {
+		args = append(args, "--id="+strings.Join(ids, ","))
 	}
 
 	out, err := s.runBDTransientRead(args...)
@@ -3227,6 +3228,21 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 		return result, &PartialResultError{Op: "bd list", Err: parseErr}, nil
 	}
 	return result, nil, nil
+}
+
+// normalizeBdListIDs returns ids as one `bd list --id=` value wants them:
+// each trimmed, blanks dropped, deduplicated and sorted, so the argv is
+// deterministic. An empty result means the query names no id bd can filter
+// on; bd reads an empty --id as no filter at all.
+func normalizeBdListIDs(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // bdListSortArgs returns the bd list ordering flags for a bounded read. bd
@@ -3263,9 +3279,10 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if serverQuery.SeekAfter != nil {
 		return true
 	}
-	// IDs is a Go-side-only residual filter (see ListQuery.Matches): bd list
-	// has no --id flag, so a bd-side limit could truncate before the
-	// matching IDs are even fetched.
+	// An id read is bounded by its id set (fetchViaBDList sends it as --id=),
+	// so a bd-side limit saves nothing. It would also cut before the Go-side
+	// id match (ListQuery.Matches) that keeps the result exact when bd returns
+	// a superset, and before rows from several id chunks are unioned.
 	if len(serverQuery.IDs) > 0 {
 		return true
 	}
