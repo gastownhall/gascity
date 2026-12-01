@@ -129,7 +129,7 @@ func TestResolveGlobalStreamCursors(t *testing.T) {
 	}
 
 	t.Run("head start resolves every city to its latest cursor", func(t *testing.T) {
-		cursors, err := resolveGlobalStreamCursors(newMux(), "")
+		cursors, _, err := resolveGlobalStreamCursors(newMux(), "")
 		if err != nil {
 			t.Fatalf("resolveGlobalStreamCursors: %v", err)
 		}
@@ -139,7 +139,7 @@ func TestResolveGlobalStreamCursors(t *testing.T) {
 	})
 
 	t.Run("explicit zero replays every current provider from zero", func(t *testing.T) {
-		cursors, err := resolveGlobalStreamCursors(newMux(), "0")
+		cursors, _, err := resolveGlobalStreamCursors(newMux(), "0")
 		if err != nil {
 			t.Fatalf("resolveGlobalStreamCursors: %v", err)
 		}
@@ -151,7 +151,7 @@ func TestResolveGlobalStreamCursors(t *testing.T) {
 	t.Run("resume preserves present cities and floors omitted cities to latest", func(t *testing.T) {
 		// A resume cursor that names alpha at 2 but omits the registered beta.
 		resume := events.FormatCursor(map[string]uint64{"alpha": 2})
-		cursors, err := resolveGlobalStreamCursors(newMux(), resume)
+		cursors, gaps, err := resolveGlobalStreamCursors(newMux(), resume)
 		if err != nil {
 			t.Fatalf("resolveGlobalStreamCursors: %v", err)
 		}
@@ -161,10 +161,38 @@ func TestResolveGlobalStreamCursors(t *testing.T) {
 		if cursors["beta"] != 3 {
 			t.Errorf("beta = %d, want 3 (omitted city floored to latest, not Watch(0))", cursors["beta"])
 		}
+		if gaps != nil {
+			t.Errorf("gaps = %v, want none for an honorable cursor and an omitted city", gaps)
+		}
+	})
+
+	t.Run("cursor ahead of a city's head is rebased and reported as a gap", func(t *testing.T) {
+		// alpha's component is 50 but its head is 5; beta is honorable at 2.
+		resume := events.FormatCursor(map[string]uint64{"alpha": 50, "beta": 2})
+		cursors, gaps, err := resolveGlobalStreamCursors(newMux(), resume)
+		if err != nil {
+			t.Fatalf("resolveGlobalStreamCursors: %v", err)
+		}
+		if cursors["alpha"] != 5 {
+			t.Errorf("alpha = %d, want 5 (unholdable cursor rebased to the head)", cursors["alpha"])
+		}
+		if cursors["beta"] != 2 {
+			t.Errorf("beta = %d, want 2 (honorable cursor preserved)", cursors["beta"])
+		}
+		gap, ok := gaps["alpha"]
+		if !ok {
+			t.Fatalf("gaps = %v, want one for alpha", gaps)
+		}
+		if gap.Reason != events.ResumeGapCursorAhead || gap.RequestedSeq != 50 || gap.ResumeSeq != 5 || gap.HeadSeq != 5 {
+			t.Fatalf("alpha gap = %+v, want cursor_ahead requested 50 resume 5 head 5", gap)
+		}
+		if _, ok := gaps["beta"]; ok {
+			t.Errorf("beta must not gap: %v", gaps)
+		}
 	})
 
 	t.Run("malformed sequences floor providers to latest instead of replaying from zero", func(t *testing.T) {
-		cursors, err := resolveGlobalStreamCursors(newMux(), "alpha:nope,beta:nope")
+		cursors, _, err := resolveGlobalStreamCursors(newMux(), "alpha:nope,beta:nope")
 		if err != nil {
 			t.Fatalf("resolveGlobalStreamCursors: %v", err)
 		}
@@ -176,7 +204,7 @@ func TestResolveGlobalStreamCursors(t *testing.T) {
 	t.Run("fails closed when latest cursor errors", func(t *testing.T) {
 		mux := events.NewMultiplexer()
 		mux.Add("alpha", &afterSeqRecordingProvider{latestErr: errors.New("boom")})
-		if _, err := resolveGlobalStreamCursors(mux, ""); err == nil {
+		if _, _, err := resolveGlobalStreamCursors(mux, ""); err == nil {
 			t.Fatal("expected error when LatestCursor fails, got nil")
 		}
 	})

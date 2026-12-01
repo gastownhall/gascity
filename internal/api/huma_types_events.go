@@ -127,6 +127,30 @@ func newEventStreamResetEvent(gap events.ResumeGap) EventStreamResetEvent {
 	}
 }
 
+// TaggedEventStreamResetEvent is the stream_reset frame of the supervisor
+// event stream: the city-scoped reset naming the city whose cursor component
+// could not be honored. The resume contract is EventStreamResetEvent's, per
+// city; only that city's stream state is incomplete.
+type TaggedEventStreamResetEvent struct {
+	City         string `json:"city" doc:"The city whose cursor component could not be honored; only that city's stream state is incomplete."`
+	Reason       string `json:"reason" enum:"cursor_ahead" doc:"Why the city's cursor component could not be honored. Clients must treat an unknown reason as a generic reset."`
+	RequestedSeq uint64 `json:"requested_seq" doc:"The city's cursor component the client asked for."`
+	ResumeSeq    uint64 `json:"resume_seq" doc:"Delivery for the city continues after this seq; adopt it as the city's resume cursor (the composite SSE id already carries it)."`
+	HeadSeq      uint64 `json:"head_seq" doc:"The city event log head at reset time."`
+}
+
+// newTaggedEventStreamResetEvent builds the supervisor wire frame of a resume
+// gap for one city.
+func newTaggedEventStreamResetEvent(city string, gap events.ResumeGap) TaggedEventStreamResetEvent {
+	return TaggedEventStreamResetEvent{
+		City:         city,
+		Reason:       wireResetReason(gap.Reason),
+		RequestedSeq: gap.RequestedSeq,
+		ResumeSeq:    gap.ResumeSeq,
+		HeadSeq:      gap.HeadSeq,
+	}
+}
+
 // HeartbeatEvent is an empty event emitted periodically on SSE streams to keep
 // the connection alive through proxies. Clients can ignore this event type.
 type HeartbeatEvent struct {
