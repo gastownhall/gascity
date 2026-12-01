@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +26,9 @@ type retryDownstreamShape struct {
 	maxAttempts int
 	onExhausted string
 	extras      bool
+	// sourceBeadID, when set, is the root's gc.source_bead_id: the domain
+	// parent a failed finalize stamps.
+	sourceBeadID string
 }
 
 // retryDownstreamFormula renders the graph.v2 formula for shape.
@@ -50,7 +54,11 @@ func cookRetryDownstream(t *testing.T, store beads.Store, shape retryDownstreamS
 	if err := os.WriteFile(filepath.Join(dir, retryDownstreamFormulaName+".toml"), []byte(retryDownstreamFormula(shape)), 0o644); err != nil {
 		t.Fatalf("writing formula: %v", err)
 	}
-	result, err := molecule.Cook(context.Background(), beadstest.GraphMolecule(store), retryDownstreamFormulaName, []string{dir}, molecule.Options{})
+	var options molecule.Options
+	if shape.sourceBeadID != "" {
+		options.RootMetadata = map[string]string{beadmeta.SourceBeadIDMetadataKey: shape.sourceBeadID}
+	}
+	result, err := molecule.Cook(context.Background(), beadstest.GraphMolecule(store), retryDownstreamFormulaName, []string{dir}, options)
 	if err != nil {
 		t.Fatalf("Cook: %v", err)
 	}
@@ -88,6 +96,84 @@ func draftAttemptFails(failureClass string) func(beads.Bead) map[string]string {
 		}
 		return map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass}
 	}
+}
+
+// readyWorkBeads returns the open, unblocked work beads of the workflow in ID
+// order: what a worker could claim now.
+func readyWorkBeads(t *testing.T, store beads.Store, rootID string) []beads.Bead {
+	t.Helper()
+	members, err := molecule.ListSubtree(beadstest.GraphMolecule(store), rootID)
+	if err != nil {
+		t.Fatalf("listing molecule members: %v", err)
+	}
+	slices.SortFunc(members, func(a, b beads.Bead) int { return strings.Compare(a.ID, b.ID) })
+	var ready []beads.Bead
+	for _, member := range members {
+		kind := member.Metadata[beadmeta.KindMetadataKey]
+		if member.Status != "open" || member.ID == rootID || kind == beadmeta.KindSpec ||
+			kind == beadmeta.KindScope || beadmeta.IsControlKind(kind) {
+			continue
+		}
+		if allBlockersClosed(t, store, member.ID) {
+			ready = append(ready, member)
+		}
+	}
+	return ready
+}
+
+// serveReadyControls serves every ready control of the workflow until none
+// makes progress, as the dispatcher's serve loop does between worker turns.
+func serveReadyControls(t *testing.T, store beads.Store, rootID string) {
+	t.Helper()
+	for round := 0; round < 60; round++ {
+		members, err := molecule.ListSubtree(beadstest.GraphMolecule(store), rootID)
+		if err != nil {
+			t.Fatalf("listing molecule members: %v", err)
+		}
+		slices.SortFunc(members, func(a, b beads.Bead) int { return strings.Compare(a.ID, b.ID) })
+		progressed := false
+		for _, member := range members {
+			current := mustGetBead(t, store, member.ID)
+			kind := current.Metadata[beadmeta.KindMetadataKey]
+			if current.Status != "open" || current.ID == rootID || !beadmeta.IsControlKind(kind) {
+				continue
+			}
+			if !allBlockersClosed(t, store, current.ID) {
+				continue
+			}
+			_, err := ProcessControl(beadstest.Graph(store), current, ProcessOptions{Work: beadstest.Work(store)})
+			if errors.Is(err, ErrControlPending) {
+				continue
+			}
+			if err != nil {
+				t.Fatalf("ProcessControl(%s kind=%s): %v", current.ID, kind, err)
+			}
+			progressed = true
+			break
+		}
+		if !progressed {
+			return
+		}
+	}
+	t.Fatalf("controls of %s never settled:\n%s", rootID, memberReport(t, store, rootID))
+}
+
+// driveRetryDownstream runs serve cycles to quiescence: ready controls are
+// served, then the worker closes one ready work bead with the metadata work
+// returns for it.
+func driveRetryDownstream(t *testing.T, store beads.Store, rootID string, work func(beads.Bead) map[string]string) {
+	t.Helper()
+	for round := 0; round < 60; round++ {
+		serveReadyControls(t, store, rootID)
+		ready := readyWorkBeads(t, store, rootID)
+		if len(ready) == 0 {
+			return
+		}
+		if err := updateMetadataAndClose(beadstest.Graph(store), ready[0].ID, work(ready[0])); err != nil {
+			t.Fatalf("worker close %s: %v", ready[0].ID, err)
+		}
+	}
+	t.Fatalf("workflow %s never reached quiescence:\n%s", rootID, memberReport(t, store, rootID))
 }
 
 // requireRetryHardFailSkipped asserts bead was closed by the retry hard-fail
@@ -176,5 +262,51 @@ func TestRetryHardFailSkipsDownstreamBeforeClose(t *testing.T) {
 				t.Fatalf("CloseAll at op %d, control close at op %d: the downstream skip must precede the control close", closeAllAt, controlClosedAt)
 			}
 		})
+	}
+}
+
+// requireRootOutcome asserts the workflow-finalize closed and the root closed
+// with want.
+func requireRootOutcome(t *testing.T, store beads.Store, rootID, want string) {
+	t.Helper()
+	finalizer := retryDownstreamStep(t, store, rootID, "workflow-finalize")
+	if got := mustGetBead(t, store, finalizer.ID); got.Status != "closed" {
+		t.Fatalf("workflow-finalize %s = %q, want closed:\n%s", finalizer.ID, got.Status, memberReport(t, store, rootID))
+	}
+	root := mustGetBead(t, store, rootID)
+	if root.Status != "closed" || root.Metadata[beadmeta.OutcomeMetadataKey] != want {
+		t.Fatalf("root = status %q outcome %q, want closed/%s:\n%s", root.Status, root.Metadata[beadmeta.OutcomeMetadataKey], want, memberReport(t, store, rootID))
+	}
+}
+
+// TestRetryHardFailFinalizesWorkflowFailed pins the finalize-time half of
+// #5869: once an unscoped retry control hard-failed and its downstream was
+// skipped, the workflow-finalize fails the root and names the control, with
+// its attempt's reason, as the culprit on the domain parent.
+func TestRetryHardFailFinalizesWorkflowFailed(t *testing.T) {
+	store := beads.NewMemStore()
+	parent, err := store.Create(beads.Bead{Title: "parent", Type: "task"})
+	if err != nil {
+		t.Fatalf("creating parent: %v", err)
+	}
+	rootID := cookRetryDownstream(t, store, retryDownstreamShape{
+		maxAttempts: 2, onExhausted: beadmeta.DispositionHardFail, sourceBeadID: parent.ID,
+	})
+	control := retryDownstreamStep(t, store, rootID, "draft")
+
+	driveRetryDownstream(t, store, rootID, draftAttemptFails(beadmeta.FailureClassTransient))
+
+	requireRetryHardFailSkipped(t, store, retryDownstreamStep(t, store, rootID, "review").ID)
+	requireRetryHardFailSkipped(t, store, retryDownstreamStep(t, store, rootID, "publish").ID)
+	requireRootOutcome(t, store, rootID, beadmeta.OutcomeFail)
+	stamped := mustGetBead(t, store, parent.ID)
+	if got := stamped.Metadata[beadmeta.FailureSubjectMetadataKey]; got != control.ID {
+		t.Fatalf("parent gc.failure_subject = %q, want the draft control %s", got, control.ID)
+	}
+	if got := stamped.Metadata[beadmeta.FailureReasonMetadataKey]; got != "draft_transient" {
+		t.Fatalf("parent gc.failure_reason = %q, want the attempt's draft_transient", got)
+	}
+	if got := stamped.Metadata[beadmeta.FailureClassMetadataKey]; got != beadmeta.FailureClassTransient {
+		t.Fatalf("parent gc.failure_class = %q, want transient", got)
 	}
 }
