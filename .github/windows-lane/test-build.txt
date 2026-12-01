@@ -54,6 +54,7 @@
 ./internal/runtime/proctable
 ./internal/sdnotify
 ./internal/searchpath
+./internal/session
 ./internal/shellquote
 ./internal/ssrf
 ./internal/telemetry
