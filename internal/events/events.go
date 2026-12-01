@@ -86,6 +86,14 @@ const (
 	// the stalled provider claimed its work, or a config change moved the
 	// template off it. Any hold on the template's demand is lifted.
 	AgentClaimsResumed = "agent.claims_resumed"
+	// AgentRoutedWorkUncounted fires, once per desired-state build, for each
+	// eligible pool template held at zero desired sessions while open,
+	// unassigned work routed to it is structurally invisible to its demand:
+	// a step or molecule row the Ready read never returns, or a Ready-visible
+	// row in a store none of the template's default-probe legs read. It is
+	// level-triggered observability; the payload counts each class and names
+	// a sample row, and nothing about the pool's demand changes.
+	AgentRoutedWorkUncounted = "agent.routed_work_uncounted"
 	// HookClaimReclaimedStale fires when gc hook --claim (ga-7rj87d), opted in
 	// via config.Agent.AutoReclaimStaleClaims, recovers a route-matched
 	// candidate whose only claim blocker was another worker's stale (lease-
@@ -766,7 +774,7 @@ var KnownEventTypes = []string{
 	BeadWorktreeReaped, BeadWorktreeReapSkipped,
 	BeadClaimRejected, BeadClaimReleased,
 	BeadClaimFailed, BeadClaimLoopHeld,
-	AgentClaimsStalled, AgentClaimsResumed,
+	AgentClaimsStalled, AgentClaimsResumed, AgentRoutedWorkUncounted,
 	HookClaimReclaimedStale,
 	BeadDeadAssigneeReopened,
 	ExecutionWorkAssociated, ExecutionRunAnchored, ExecutionStepDefined, ExecutionStepStarted, ExecutionStepCompleted,

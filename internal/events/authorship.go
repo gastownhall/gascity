@@ -237,6 +237,9 @@ var builtinAuthorship = map[string]Authorship{
 	BeadClaimLoopHeld:     AuthorController, // the controller's claim-loop guard (cmd/gc/claim_loop_guard.go)
 	AgentClaimsStalled:    AuthorController, // the controller's claims-stall guard (cmd/gc/claim_stall_guard.go)
 	AgentClaimsResumed:    AuthorController,
+	// The desired-state build names routed work its demand cannot see
+	// (cmd/gc/routed_work_uncounted.go).
+	AgentRoutedWorkUncounted: AuthorController,
 
 	// Controller: the controller, the city, orders, async requests and the
 	// API server's integrations. city.* by D13; gc suspend, gc resume and gc

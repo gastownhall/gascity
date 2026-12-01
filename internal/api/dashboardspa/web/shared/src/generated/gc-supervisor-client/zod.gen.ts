@@ -1887,6 +1887,15 @@ export const zRotatedPayload = z.object({
     prior_last_seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' })
 });
 
+export const zRoutedWorkUncountedPayload = z.object({
+    hidden_from_ready: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    outside_probe_legs: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    sample_bead_id: z.string().optional(),
+    sample_bead_type: z.string().optional(),
+    sample_store_ref: z.string().optional(),
+    template: z.string()
+});
+
 export const zRunCancelInterruptFailure = z.object({
     error: z.string(),
     session: z.string()
@@ -4205,6 +4214,7 @@ export const zEventPayload = z.union([
     zRigCreateSucceededPayload,
     zRigProvisionProgressPayload,
     zRotatedPayload,
+    zRoutedWorkUncountedPayload,
     zSessionClosedPayload,
     zSessionConfigDriftDeferredPayload,
     zSessionCreateSucceededPayload,
@@ -4367,6 +4377,24 @@ export const zTypedEventStreamEnvelopeAgentClaimsStalled = z.object({
     subject: z.string().optional(),
     ts: z.iso.datetime(),
     type: z.literal('agent.claims_stalled'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedEventStreamEnvelope agent.routed_work_uncounted
+ */
+export const zTypedEventStreamEnvelopeAgentRoutedWorkUncounted = z.object({
+    actor: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zRoutedWorkUncountedPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('agent.routed_work_uncounted'),
     workflow: zWorkflowEventProjection.optional()
 });
 
@@ -6826,6 +6854,7 @@ export const zTypedEventStreamEnvelopeWorkerOperation = z.object({
 export const zTypedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedEventStreamEnvelopeAgentClaimsResumed.extend({ type: z.literal('agent.claims_resumed') }),
     zTypedEventStreamEnvelopeAgentClaimsStalled.extend({ type: z.literal('agent.claims_stalled') }),
+    zTypedEventStreamEnvelopeAgentRoutedWorkUncounted.extend({ type: z.literal('agent.routed_work_uncounted') }),
     zTypedEventStreamEnvelopeBackendCredentialResolved.extend({ type: z.literal('backend.credential_resolved') }),
     zTypedEventStreamEnvelopeBeadClaimFailed.extend({ type: z.literal('bead.claim_failed') }),
     zTypedEventStreamEnvelopeBeadClaimLoopHeld.extend({ type: z.literal('bead.claim_loop_held') }),
@@ -7023,6 +7052,25 @@ export const zTypedTaggedEventStreamEnvelopeAgentClaimsStalled = z.object({
     subject: z.string().optional(),
     ts: z.iso.datetime(),
     type: z.literal('agent.claims_stalled'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedTaggedEventStreamEnvelope agent.routed_work_uncounted
+ */
+export const zTypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted = z.object({
+    actor: z.string(),
+    city: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zRoutedWorkUncountedPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('agent.routed_work_uncounted'),
     workflow: zWorkflowEventProjection.optional()
 });
 
@@ -9618,6 +9666,7 @@ export const zTypedTaggedEventStreamEnvelopeWorkerOperation = z.object({
 export const zTypedTaggedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedTaggedEventStreamEnvelopeAgentClaimsResumed.extend({ type: z.literal('agent.claims_resumed') }),
     zTypedTaggedEventStreamEnvelopeAgentClaimsStalled.extend({ type: z.literal('agent.claims_stalled') }),
+    zTypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted.extend({ type: z.literal('agent.routed_work_uncounted') }),
     zTypedTaggedEventStreamEnvelopeBackendCredentialResolved.extend({ type: z.literal('backend.credential_resolved') }),
     zTypedTaggedEventStreamEnvelopeBeadClaimFailed.extend({ type: z.literal('bead.claim_failed') }),
     zTypedTaggedEventStreamEnvelopeBeadClaimLoopHeld.extend({ type: z.literal('bead.claim_loop_held') }),

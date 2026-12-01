@@ -3675,6 +3675,9 @@
             "$ref": "#/components/schemas/RotatedPayload"
           },
           {
+            "$ref": "#/components/schemas/RoutedWorkUncountedPayload"
+          },
+          {
             "$ref": "#/components/schemas/SessionClosedPayload"
           },
           {
@@ -8552,6 +8555,37 @@
           "prior_archive",
           "prior_first_seq",
           "prior_last_seq"
+        ],
+        "type": "object"
+      },
+      "RoutedWorkUncountedPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "hidden_from_ready": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "outside_probe_legs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "sample_bead_id": {
+            "type": "string"
+          },
+          "sample_bead_type": {
+            "type": "string"
+          },
+          "sample_store_ref": {
+            "type": "string"
+          },
+          "template": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "template",
+          "hidden_from_ready",
+          "outside_probe_legs"
         ],
         "type": "object"
       },
@@ -15176,6 +15210,7 @@
           "mapping": {
             "agent.claims_resumed": "#/components/schemas/TypedEventStreamEnvelopeAgentClaimsResumed",
             "agent.claims_stalled": "#/components/schemas/TypedEventStreamEnvelopeAgentClaimsStalled",
+            "agent.routed_work_uncounted": "#/components/schemas/TypedEventStreamEnvelopeAgentRoutedWorkUncounted",
             "backend.credential_resolved": "#/components/schemas/TypedEventStreamEnvelopeBackendCredentialResolved",
             "bead.claim_failed": "#/components/schemas/TypedEventStreamEnvelopeBeadClaimFailed",
             "bead.claim_loop_held": "#/components/schemas/TypedEventStreamEnvelopeBeadClaimLoopHeld",
@@ -15320,6 +15355,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeAgentClaimsStalled"
+          },
+          {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopeAgentRoutedWorkUncounted"
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeBackendCredentialResolved"
@@ -15844,6 +15882,63 @@
           "payload"
         ],
         "title": "TypedEventStreamEnvelope agent.claims_stalled",
+        "type": "object"
+      },
+      "TypedEventStreamEnvelopeAgentRoutedWorkUncounted": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/RoutedWorkUncountedPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "agent.routed_work_uncounted",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope agent.routed_work_uncounted",
         "type": "object"
       },
       "TypedEventStreamEnvelopeBackendCredentialResolved": {
@@ -17524,6 +17619,7 @@
                 "bead.claim_loop_held",
                 "agent.claims_stalled",
                 "agent.claims_resumed",
+                "agent.routed_work_uncounted",
                 "hook.claim.reclaimed_stale",
                 "bead.dead_assignee_reopened",
                 "execution.work_associated",
@@ -23742,6 +23838,7 @@
           "mapping": {
             "agent.claims_resumed": "#/components/schemas/TypedTaggedEventStreamEnvelopeAgentClaimsResumed",
             "agent.claims_stalled": "#/components/schemas/TypedTaggedEventStreamEnvelopeAgentClaimsStalled",
+            "agent.routed_work_uncounted": "#/components/schemas/TypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted",
             "backend.credential_resolved": "#/components/schemas/TypedTaggedEventStreamEnvelopeBackendCredentialResolved",
             "bead.claim_failed": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadClaimFailed",
             "bead.claim_loop_held": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadClaimLoopHeld",
@@ -23886,6 +23983,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeAgentClaimsStalled"
+          },
+          {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted"
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeBackendCredentialResolved"
@@ -24418,6 +24518,67 @@
           "city"
         ],
         "title": "TypedTaggedEventStreamEnvelope agent.claims_stalled",
+        "type": "object"
+      },
+      "TypedTaggedEventStreamEnvelopeAgentRoutedWorkUncounted": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/RoutedWorkUncountedPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "agent.routed_work_uncounted",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope agent.routed_work_uncounted",
         "type": "object"
       },
       "TypedTaggedEventStreamEnvelopeBackendCredentialResolved": {
@@ -26213,6 +26374,7 @@
                 "bead.claim_loop_held",
                 "agent.claims_stalled",
                 "agent.claims_resumed",
+                "agent.routed_work_uncounted",
                 "hook.claim.reclaimed_stale",
                 "bead.dead_assignee_reopened",
                 "execution.work_associated",
