@@ -6339,3 +6339,95 @@ func TestBdStoreListBlankIDsReadNothingWithoutBd(t *testing.T) {
 		})
 	}
 }
+
+// bdArgvIDFlags returns the values of every --id= argument in args.
+func bdArgvIDFlags(args []string) []string {
+	var out []string
+	for _, a := range args {
+		if v, ok := strings.CutPrefix(a, "--id="); ok {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// TestBdStoreListOpenTierBothIDReadKeepsEphemeralQueryLeg pins the listLive
+// shape: a TierBoth id read that does not include closed rows. bd list
+// without --all hides pinned rows that bd query returns, so the bd query leg
+// stays, and a row only it returns stays in the result. The bd list leg still
+// carries the ids.
+func TestBdStoreListOpenTierBothIDReadKeepsEphemeralQueryLeg(t *testing.T) {
+	rec := &bdArgvRecorder{respond: func(args []string) ([]byte, error) {
+		switch args[0] {
+		case "list":
+			return []byte(`[` + bdRowJSON("bd-a", "open", false) + `]`), nil
+		case "query":
+			return []byte(`[` + bdRowJSON("bd-w", "open", true) + `]`), nil
+		}
+		return nil, fmt.Errorf("unexpected bd %v", args)
+	}}
+	s := beads.NewBdStore("/city", rec.run)
+	got, err := s.List(beads.ListQuery{IDs: []string{"bd-w", "bd-a"}, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	ids := beadIDs(got)
+	slices.Sort(ids)
+	if !slices.Equal(ids, []string{"bd-a", "bd-w"}) {
+		t.Fatalf("List = %v, want [bd-a bd-w]: the query leg's ephemeral row must stay", ids)
+	}
+	lists := rec.subcommand("list")
+	if len(lists) != 1 || !slices.Equal(bdArgvIDFlags(lists[0]), []string{"bd-a,bd-w"}) {
+		t.Fatalf("bd list calls = %q, want one carrying --id=bd-a,bd-w", lists)
+	}
+	if queries := rec.subcommand("query"); len(queries) != 1 {
+		t.Fatalf("bd query calls = %q, want the ephemeral leg to run once", queries)
+	}
+}
+
+// TestBdStoreListIDReadQueryLegByShape pins which two-tier id reads keep the
+// ephemeral bd query leg. A closed-inclusive read sending --include-templates
+// gets every row from bd list --id= and skips it; a TierBoth message read
+// sends no --include-templates, so bd list hides template rows bd query
+// returns, and it keeps the leg.
+func TestBdStoreListIDReadQueryLegByShape(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		query     beads.ListQuery
+		wantQuery bool
+	}{
+		{"wisps tier closed status", beads.ListQuery{IDs: []string{"bd-a"}, TierMode: beads.TierWisps, Status: "closed"}, false},
+		{"both tiers include closed", beads.ListQuery{IDs: []string{"bd-a"}, TierMode: beads.TierBoth, IncludeClosed: true}, false},
+		{"both tiers closed message", beads.ListQuery{IDs: []string{"bd-a"}, TierMode: beads.TierBoth, Status: "closed", Type: "message"}, true},
+		{"wisps tier open", beads.ListQuery{IDs: []string{"bd-a"}, TierMode: beads.TierWisps}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &bdArgvRecorder{respond: func(args []string) ([]byte, error) {
+				switch args[0] {
+				case "list":
+					return []byte(`[` + bdRowJSON("bd-a", "closed", true) + `]`), nil
+				case "query":
+					return []byte(`[]`), nil
+				}
+				return nil, fmt.Errorf("unexpected bd %v", args)
+			}}
+			s := beads.NewBdStore("/city", rec.run)
+			got, err := s.List(tc.query)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			// The fixture row is a closed ephemeral task, so every typeless
+			// closed-inclusive shape returns it.
+			if tc.query.IncludesClosed() && tc.query.Type == "" && (len(got) != 1 || got[0].ID != "bd-a") {
+				t.Fatalf("List = %v, want [bd-a]", beadIDs(got))
+			}
+			lists := rec.subcommand("list")
+			if len(lists) != 1 || !slices.Equal(bdArgvIDFlags(lists[0]), []string{"bd-a"}) {
+				t.Fatalf("bd list calls = %q, want one carrying --id=bd-a", lists)
+			}
+			if queries := rec.subcommand("query"); (len(queries) == 1) != tc.wantQuery || len(queries) > 1 {
+				t.Fatalf("bd query calls = %q, want query leg run = %v", queries, tc.wantQuery)
+			}
+		})
+	}
+}
