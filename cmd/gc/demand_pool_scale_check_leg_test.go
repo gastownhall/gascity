@@ -5,11 +5,13 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/readywork"
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // The POOL-DEMAND half of reader agreement (#6019).
@@ -387,5 +389,78 @@ func TestPoolDemandPlacesTheOnlySeatForTheClaimWindowHead(t *testing.T) {
 	}
 	if got, want := requests[0].WorkStoreRef, demand["worker"].StoreRefs[binding.ID]; got == "" || got != want {
 		t.Fatalf("seat store ref = %q, want the binding row's own store ref %q", got, want)
+	}
+}
+
+// zeroPoolSplitCity is #5453's reported shape on a split city whose work class
+// is relocated to a class binding: a rig pool (min=0, max=16) with no session in
+// any state and no in_progress assigned work, and one open, unassigned,
+// unblocked graph.v2 task routed to it that lives only in the binding.
+func zeroPoolSplitCity(t *testing.T) (legAgreementEnv, beads.Bead) {
+	t.Helper()
+	e := newLegAgreementEnv(t, true, "alpha")
+	e.cfg.Agents = []config.Agent{{Name: "worker", Dir: "alpha", StartCommand: "true", MaxActiveSessions: intPtr(16)}}
+	step, err := e.binding.Create(beads.Bead{
+		Title:  "graph.v2 step routed to a pool at zero",
+		Type:   "task",
+		Status: "open",
+		Metadata: map[string]string{
+			beadmeta.RoutedToMetadataKey: "alpha/worker",
+			beadmeta.StepRefMetadataKey:  "mol-work.implement",
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed binding-resident step: %v", err)
+	}
+	return e, step
+}
+
+// #5453 (pinned): a pool that drained to zero with standing routed demand must
+// restart from that demand alone. The reporter's engine probed only the city
+// store and the rig stores, so a row the claim reader served from the class
+// binding produced no demand and the pool stayed dark. The default probe now
+// reads every leg the claim reader federates (#5660, #7054, #8137); this pins
+// that the legacy reconciler wakes the pool from the binding-resident row.
+func TestBuildDesiredState_SplitCityBindingRoutedTaskWakesZeroPool(t *testing.T) {
+	e, step := zeroPoolSplitCity(t)
+	result := buildDesiredStateWithSessionBeads(e.cityName, e.cityPath, time.Now().UTC(), e.cfg, runtime.NewFake(), e.leading(),
+		e.rigs, newSessionBeadSnapshot(nil), nil, io.Discard)
+
+	if got := result.ScaleCheckCounts["alpha/worker"]; got < 1 {
+		t.Fatalf("alpha/worker scale-check count = %d, want >= 1 for binding-resident routed step %s", got, step.ID)
+	}
+	var seats int
+	for _, tp := range result.State {
+		if tp.TemplateName == "alpha/worker" {
+			seats++
+		}
+	}
+	if seats != 1 {
+		t.Fatalf("desired alpha/worker sessions = %d, want 1 for one routed step at a zero pool", seats)
+	}
+}
+
+// The v2 allocator twin of TestBuildDesiredState_SplitCityBindingRoutedTaskWakesZeroPool:
+// the same gather and decide plan one pool seat for the binding-resident row.
+func TestAllocator_SplitCityBindingRoutedTaskWakesZeroPool(t *testing.T) {
+	e, step := zeroPoolSplitCity(t)
+	v, err := gatherDemand(demandGatherEnv{
+		CityName: e.cityName, CityPath: e.cityPath, Cfg: e.cfg, CityStore: e.leading(), RigStores: e.rigs,
+	}, nil)
+	if err != nil {
+		t.Fatalf("gatherDemand: %v", err)
+	}
+	if got := v.Collected.DefaultCounts["alpha/worker"]; got < 1 {
+		t.Fatalf("alpha/worker scale-check count = %d, want >= 1 for binding-resident routed step %s", got, step.ID)
+	}
+
+	f := newAllocFixture(t, e.cfg).sessions()
+	f.in.CityPath, f.in.CityName, f.in.Demand = e.cityPath, e.cityName, v
+	d := f.decide()
+	if got := d.Snapshot.PoolDesired["alpha/worker"]; got != 1 {
+		t.Fatalf("PoolDesired[alpha/worker] = %d, want 1 (trace %v)", got, d.Trace)
+	}
+	if got := planWork(d); !slices.Equal(got, []string{step.ID}) {
+		t.Fatalf("planned seats for %v, want one for %s", got, step.ID)
 	}
 }
