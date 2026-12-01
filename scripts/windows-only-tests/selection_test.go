@@ -252,3 +252,41 @@ func TestWindowsOnlyVerifierNeedsAPassLinePerSelectedName(t *testing.T) {
 		})
 	}
 }
+
+// A raw log holds every listed package's output one after another, and a test
+// name can repeat across packages. verify reads only its own package's section,
+// the lines after the last summary line (ok, FAIL or ?) of any other package: a
+// neighbor's PASS must not stand in for a missing one, and a neighbor's FAIL
+// or SKIP must not fail a package that passed (ga-4cdgrbt6, contract item 4).
+func TestWindowsOnlyVerifierReadsOnlyThePackagesOwnSection(t *testing.T) {
+	const (
+		passes  = "--- PASS: TestA (0.00s)\n--- PASS: TestAB (0.00s)\n"
+		noTests = "testing: warning: no tests to run\nPASS\n"
+		own     = "ok  \tfixture.invalid/selection/sample\t0.01s\n"
+	)
+	for _, tc := range []struct {
+		name, log string
+		wantOK    bool
+	}{
+		{"neighbor_pass_does_not_stand_in", passes + "ok  \tfixture.invalid/selection/other\t0.05s\n" + noTests + own, false},
+		{"failed_neighbor_summary_is_a_boundary", passes + "FAIL\tfixture.invalid/selection/other\t0.05s\n" + noTests + own, false},
+		{"untested_neighbor_summary_is_a_boundary", passes + "?   \tfixture.invalid/selection/other\t[no test files]\n" + noTests + own, false},
+		{"longer_package_name_is_a_neighbor", passes + "ok  \tfixture.invalid/selection/sample2\t0.05s\n" + noTests + own, false},
+		{"half_the_names_from_the_neighbor", "--- PASS: TestA (0.00s)\nok  \tfixture.invalid/selection/other\t0.05s\n--- PASS: TestAB (0.00s)\n" + own, false},
+		{"neighbor_fail_and_skip_are_not_ours", "--- FAIL: TestA (0.00s)\n--- SKIP: TestAB (0.00s)\nFAIL\tfixture.invalid/selection/other\t0.05s\n" + passes + own, true},
+		{"crlf_boundary", strings.ReplaceAll("--- FAIL: TestA (0.00s)\nFAIL\tfixture.invalid/selection/other\t0.05s\n"+passes+own, "\n", "\r\n"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, list := windowsFixture(t)
+			writeWindowsFixture(t, root, "sample/native_windows_test.go", windowsTestFile("sample", "TestA TestAB"))
+			log := writeWindowsFixture(t, root, "native.log", tc.log)
+			code, _, stderr := invokeWindowsOnly("verify", "--root", root, "--list", list, "--package", "./sample", "--log", log)
+			if (code == 0) != tc.wantOK {
+				t.Fatalf("verify exit=%d stderr=%q; want success=%v for log %q", code, stderr, tc.wantOK, tc.log)
+			}
+			if !tc.wantOK && !strings.Contains(stderr, "TestA") {
+				t.Errorf("verification failure must name the missing test: %q", stderr)
+			}
+		})
+	}
+}
