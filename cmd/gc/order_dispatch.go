@@ -373,6 +373,11 @@ type memoryOrderDispatcher struct {
 	// carryInapplicableReportsFrom hands it across dispatcher rebuilds, and the
 	// controller's webhook adapter hands every per-delivery dispatcher the same set.
 	inapplicableReported *inapplicableReportSet
+	// discardedCursorReports holds the event orders and discarded run cursors
+	// (bdCursorAcrossStores) this dispatcher has already warned about, keyed
+	// by scoped name and discarded seq, so each is reported once per
+	// dispatcher rather than on every tick.
+	discardedCursorReports inapplicableReportSet
 	// poursWork memoizes, per scoped order, whether its formula compiles to a
 	// WORK-class molecule (a v1 poured recipe), whose run evidence then lives
 	// in the order's target work store rather than the graph binding. Guarded
@@ -1026,6 +1031,9 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 			logDispatchError(m.stderr, "gc: order dispatch: reading event cursor for %s: %v", a.ScopedName(), err)
 			return false
 		}
+		if runCursor.Discarded > 0 && m.discardedCursorReports.claim(fmt.Sprintf("%s\x00%d", scoped, runCursor.Discarded)) {
+			logDispatchError(m.stderr, "gc: order dispatch: %s", runCursor.discardedWarning(scoped))
+		}
 		eventHead = runCursor.Head
 		start := m.eventCheckStart(scoped, runCursor)
 		cursorFn = func(string) uint64 {
@@ -1616,10 +1624,11 @@ func (m *memoryOrderDispatcher) carryLastRunCacheFrom(prev *memoryOrderDispatche
 	}
 }
 
-// inapplicableReportSet is the set of orders already reported as
-// inapplicable, keyed by scoped name and backend. Its zero value is ready to
-// use and it is safe for concurrent use, so dispatchers that each live for
-// less than a controller boot can share one.
+// inapplicableReportSet is a claim-once set of report keys: the orders
+// already reported as inapplicable, keyed by scoped name and backend, or the
+// discarded event cursors already warned about. Its zero value is ready to use
+// and it is safe for concurrent use, so dispatchers that each live for less
+// than a controller boot can share one.
 type inapplicableReportSet struct {
 	mu   sync.Mutex
 	seen map[string]struct{}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -247,5 +248,126 @@ func TestEventOrderCursorFailsClosedWhenHeadUnreadable(t *testing.T) {
 				t.Fatalf("run seq labels = %v, want only the seeded seq:1", got)
 			}
 		})
+	}
+}
+
+// staleCursorWarning is the part of the stale run cursor warning that names
+// the order, the discarded seq and the head it was above.
+func staleCursorWarning(order string, discarded, head uint64) string {
+	return fmt.Sprintf("event order %s: ignoring run cursor seq:%d above the event log head %d", order, discarded, head)
+}
+
+// TestEventOrderCursorAboveLogHeadWarns: a run cursor above the event head is
+// reported. The dispatcher reports each order and discarded seq once per
+// lifetime, however many ticks see it; gc order check reports it on every
+// invocation, in text and JSON mode.
+func TestEventOrderCursorAboveLogHeadWarns(t *testing.T) {
+	t.Run("dispatcher", func(t *testing.T) {
+		store, eventLog := newResetLogDispatcherFixture(t)
+		var runs int
+		var stderr bytes.Buffer
+		m := eventFloorDispatcher(resetLogEventOrder(), store, eventLog, &runs, &stderr)
+		now := time.Now()
+		for i := range 3 {
+			tickOrders(t, m, now.Add(time.Duration(i)*10*time.Second))
+		}
+		warning := staleCursorWarning("release-exec", staleRunSeq, 1)
+		if got := strings.Count(stderr.String(), warning); got != 1 {
+			t.Fatalf("stale cursor warnings over three ticks = %d, want 1; stderr: %s", got, stderr.String())
+		}
+
+		seedClosedRunRecord(t, store, "release-exec", staleRunSeq+1)
+		tickOrders(t, m, now.Add(30*time.Second))
+		tickOrders(t, m, now.Add(40*time.Second))
+		if got := strings.Count(stderr.String(), staleCursorWarning("release-exec", staleRunSeq+1, 1)); got != 1 {
+			t.Fatalf("warnings for a new discarded seq = %d, want 1; stderr: %s", got, stderr.String())
+		}
+		if runs != 1 {
+			t.Fatalf("exec runs = %d, want 1: warnings never move the cursor", runs)
+		}
+	})
+
+	for _, jsonOutput := range []bool{false, true} {
+		t.Run(fmt.Sprintf("check json=%v", jsonOutput), func(t *testing.T) {
+			order := resetLogEventOrder()
+			store := beads.NewMemStore()
+			seedClosedRunRecord(t, store, order.Name, staleRunSeq)
+			ep := events.NewFake()
+			ep.Record(events.Event{Type: events.BeadClosed, Actor: "test"})
+			warning := staleCursorWarning(order.Name, staleRunSeq, 1)
+			for i := range 2 {
+				_, stderr := orderCheckDue(t, []orders.Order{order}, ep, store, jsonOutput)
+				if got := strings.Count(stderr, warning); got != 1 {
+					t.Fatalf("invocation %d: stale cursor warnings = %d, want 1; stderr: %q", i+1, got, stderr)
+				}
+			}
+		})
+	}
+}
+
+// TestEventOrderCursorAboveLogHeadWarnsOncePerOrder: two event orders whose
+// run cursors are both above the restarted log's head 2 are each warned about
+// exactly once, however many ticks see them.
+func TestEventOrderCursorAboveLogHeadWarnsOncePerOrder(t *testing.T) {
+	store := beads.NewMemStore()
+	release := resetLogEventOrder()
+	audit := resetLogEventOrder()
+	audit.Name = "audit-exec"
+	aa := []orders.Order{release, audit}
+	for _, order := range aa {
+		seedClosedRunRecord(t, store, order.Name, staleRunSeq)
+	}
+	eventLog := events.NewFake()
+	for range 2 {
+		eventLog.Record(events.Event{Type: events.BeadClosed, Actor: "test"})
+	}
+	var runs int
+	execRun := func(context.Context, string, string, []string) ([]byte, error) {
+		runs++
+		return []byte("ok"), nil
+	}
+	m := buildOrderDispatcherFromListExec(aa, store, eventLog, execRun, events.Discard).(*memoryOrderDispatcher)
+	var stderr bytes.Buffer
+	m.stderr = lockedStderr(&stderr)
+
+	now := time.Now()
+	for i := range 2 {
+		tickOrders(t, m, now.Add(time.Duration(i)*10*time.Second))
+	}
+
+	if runs != 2 {
+		t.Fatalf("exec runs over two ticks = %d, want 2 (each order fires once); stderr: %s", runs, stderr.String())
+	}
+	for _, order := range aa {
+		if got := strings.Count(stderr.String(), staleCursorWarning(order.Name, staleRunSeq, 2)); got != 1 {
+			t.Fatalf("stale cursor warnings for %s = %d, want 1; stderr: %s", order.Name, got, stderr.String())
+		}
+	}
+}
+
+// TestEventOrderCursorAboveLogHeadWarnsAgainForANewDispatcher: the warned set
+// lives with its dispatcher, so a rebuilt dispatcher reports the same
+// discarded run cursor again.
+func TestEventOrderCursorAboveLogHeadWarnsAgainForANewDispatcher(t *testing.T) {
+	store, eventLog := newResetLogDispatcherFixture(t)
+	var runs int
+	warning := staleCursorWarning("release-exec", staleRunSeq, 1)
+	now := time.Now()
+
+	var first bytes.Buffer
+	m := eventFloorDispatcher(resetLogEventOrder(), store, eventLog, &runs, &first)
+	tickOrders(t, m, now)
+	if got := strings.Count(first.String(), warning); got != 1 {
+		t.Fatalf("stale cursor warnings from the first dispatcher = %d, want 1; stderr: %s", got, first.String())
+	}
+
+	var second bytes.Buffer
+	rebuilt := eventFloorDispatcher(resetLogEventOrder(), store, eventLog, &runs, &second)
+	tickOrders(t, rebuilt, now.Add(10*time.Second))
+	if got := strings.Count(second.String(), warning); got != 1 {
+		t.Fatalf("stale cursor warnings from the rebuilt dispatcher = %d, want 1; stderr: %s", got, second.String())
+	}
+	if runs != 1 {
+		t.Fatalf("exec runs = %d, want 1: the rebuilt dispatcher reads the post-reset run cursor", runs)
 	}
 }

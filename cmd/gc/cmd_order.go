@@ -1397,6 +1397,9 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 					fmt.Fprintf(stderr, "gc order check: reading event cursor for %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
 					return 1
 				}
+				if runCursor.Discarded > 0 {
+					fmt.Fprintf(stderr, "gc order check: %s\n", runCursor.discardedWarning(a.ScopedName())) //nolint:errcheck // best-effort stderr
+				}
 				start := runCursor.checkStart()
 				cursorFn = func(string) uint64 {
 					return start
@@ -1488,6 +1491,9 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 			if err != nil {
 				fmt.Fprintf(stderr, "gc order check: reading event cursor for %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
 				return 1
+			}
+			if runCursor.Discarded > 0 {
+				fmt.Fprintf(stderr, "gc order check: %s\n", runCursor.discardedWarning(a.ScopedName())) //nolint:errcheck // best-effort stderr
 			}
 			start := runCursor.checkStart()
 			cursorFn = func(string) uint64 {
@@ -2221,6 +2227,12 @@ func (c eventOrderCursor) checkStart() uint64 {
 		return c.Cursor
 	}
 	return c.Head
+}
+
+// discardedWarning reports that orderName's run cursor Discarded was ignored
+// for being above the event log head.
+func (c eventOrderCursor) discardedWarning(orderName string) string {
+	return fmt.Sprintf("event order %s: ignoring run cursor seq:%d above the event log head %d; the event log restarted below it", orderName, c.Discarded, c.Head)
 }
 
 // bdCursorAcrossStores reads the run cursor of the event order orderName from
