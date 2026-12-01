@@ -268,6 +268,27 @@ func TestEvaluate_MacOptIn(t *testing.T) {
 			t.Fatalf("expected fail, got %+v", eval)
 		}
 	})
+	for _, tc := range []struct {
+		name string
+		old  []CheckRun
+	}{
+		{name: "requested skipped summary fails"},
+		{name: "old-head success cannot clear current-head skipped summary", old: []CheckRun{
+			{Name: MacCheckName, HeadSHA: "previous-head", Status: StatusCompleted, Conclusion: ConclusionSuccess, StartedAt: base.Add(time.Minute)},
+		}},
+		{name: "other-ref dispatch success cannot clear PR-head skipped summary", old: []CheckRun{
+			{Name: MacCheckName, HeadSHA: "dispatch-base-ref", Status: StatusCompleted, Conclusion: ConclusionSuccess, StartedAt: base.Add(time.Minute)},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runs := append(append([]CheckRun{}, coreOK...), tc.old...)
+			runs = append(runs, CheckRun{Name: MacCheckName, HeadSHA: testHeadSHA, Status: StatusCompleted, Conclusion: ConclusionSkipped, StartedAt: base})
+			eval := Evaluate(Input{HeadSHA: testHeadSHA, CheckRuns: runs, Elapsed: time.Minute, Deadline: ObservationDeadline, NeedsMacLabel: true})
+			if eval.Pass || !eval.Terminal || eval.Summary.Mac != "skipped" {
+				t.Fatalf("requested skipped Mac must fail immediately on the current head, got %+v", eval)
+			}
+		})
+	}
 }
 
 func TestEvaluate_ReviewFormulasOptIn(t *testing.T) {

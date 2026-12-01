@@ -591,20 +591,19 @@ func TestMacRegressionTierJobsGateOnCentralizedOutputs(t *testing.T) {
 	}
 }
 
-// TestMacRegressionSummaryAlwaysRunsAndReadsGateResult is the core
-// signal-integrity fix (ga-wecoe1, ga-hd99jq F1/F2): the summary job must
-// never itself be skipped, or an all-skipped run reports green. Its if:
-// becomes bare always(), and it must read the gate job's own result/outputs
-// rather than re-evaluating the trigger — the fleet's D5 rule.
-func TestMacRegressionSummaryAlwaysRunsAndReadsGateResult(t *testing.T) {
+// A3 (ga-ismqdw.4) keeps D5 fail-closed for selected tiers and gate failures,
+// while giving unrequested coverage a native skipped conclusion under AF5.
+func TestMacRegressionSummaryConditionReadsGateResultAndEveryTier(t *testing.T) {
 	wf := readCriticalPathWorkflow(t, "mac-regression.yml")
 	job, ok := wf.Jobs["mac-regression-summary"]
 	if !ok {
 		t.Fatal("mac-regression workflow has no mac-regression-summary job")
 	}
 
-	if got := strings.TrimSpace(job.If); got != "always()" {
-		t.Errorf("mac-regression-summary if = %q, want bare always() so the summary itself is never skipped (D5: an all-skipped run must not report green)", got)
+	for _, marker := range []string{"always()", "needs.gate.result", "needs.gate.outputs.run_smoke", "needs.gate.outputs.run_full", "needs.gate.outputs.run_review_formulas"} {
+		if !strings.Contains(job.If, marker) {
+			t.Errorf("mac-regression-summary if = %q must name %s to distinguish unrequested coverage from failed evidence", job.If, marker)
+		}
 	}
 	if !slices.Contains(job.Needs, "gate") {
 		t.Errorf("mac-regression-summary needs = %v, want gate", job.Needs)
@@ -622,9 +621,11 @@ func TestMacRegressionSummaryAlwaysRunsAndReadsGateResult(t *testing.T) {
 	}
 
 	wantEnv := map[string]string{
-		"GATE_RESULT": "${{ needs.gate.result }}",
-		"RUN_SMOKE":   "${{ needs.gate.outputs.run_smoke }}",
-		"REASON":      "${{ needs.gate.outputs.reason }}",
+		"GATE_RESULT":         "${{ needs.gate.result }}",
+		"RUN_SMOKE":           "${{ needs.gate.outputs.run_smoke }}",
+		"RUN_FULL":            "${{ needs.gate.outputs.run_full }}",
+		"RUN_REVIEW_FORMULAS": "${{ needs.gate.outputs.run_review_formulas }}",
+		"REASON":              "${{ needs.gate.outputs.reason }}",
 	}
 	for name, want := range wantEnv {
 		if got := summarize.Env[name]; got != want {
@@ -632,14 +633,8 @@ func TestMacRegressionSummaryAlwaysRunsAndReadsGateResult(t *testing.T) {
 		}
 	}
 
-	for _, marker := range []string{
-		`"${GATE_RESULT}" != "success"`,
-		`"${RUN_SMOKE}" != "true"`,
-		`Mac Regression: not requested`,
-	} {
-		if !strings.Contains(summarize.Run, marker) {
-			t.Errorf("Summarize run script missing %q (gate-failed / not-requested branch from the exit_contract)", marker)
-		}
+	if job.Name != "Mac regression summary" {
+		t.Errorf("summary check name = %q, want existing Mac regression summary", job.Name)
 	}
 }
 
