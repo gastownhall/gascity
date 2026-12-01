@@ -2250,6 +2250,11 @@ func resolveFinalizeOutcome(store beads.GraphStore, finalizer beads.Bead, opts P
 		return "", err
 	}
 	rootID := strings.TrimSpace(finalizer.Metadata[beadmeta.RootBeadIDMetadataKey])
+	if rootID != "" {
+		if err := pendingRetryHardFailClose(store, rootID, opts); err != nil {
+			return "", err
+		}
+	}
 	if outcome == beadmeta.OutcomePass && rootID != "" {
 		_, failed, err := terminalWorkflowFailureMember(store, rootID, finalizer.ID, opts)
 		if err != nil {
@@ -2276,6 +2281,24 @@ func resolveFinalizeOutcome(store beads.GraphStore, finalizer beads.Bead, opts P
 		}
 	}
 	return outcome, nil
+}
+
+// pendingRetryHardFailClose returns errFinalizePending while a member of the
+// root is an unscoped retry control that already recorded its hard_fail
+// disposition but has not closed: it is between skipping its downstream and
+// its own close, and finalizing now would close the root pass and sweep the
+// control skipped.
+func pendingRetryHardFailClose(store beads.GraphStore, rootID string, opts ProcessOptions) error {
+	all, err := rootViewMembers(store, rootID, opts)
+	if err != nil {
+		return err
+	}
+	for _, member := range all {
+		if member.Status != "closed" && logicalRetryHardFail(member) {
+			return fmt.Errorf("%w: hard-failed retry %s is not closed yet", errFinalizePending, member.ID)
+		}
+	}
+	return nil
 }
 
 // isControlQuarantined reports whether the control dispatcher closed b as a
