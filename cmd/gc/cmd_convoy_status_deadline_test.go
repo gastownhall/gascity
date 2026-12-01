@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"strings"
 	"sync/atomic"
@@ -177,6 +178,54 @@ func TestConvoyStatusLocalLegTimesOutOnBlockedMemberListing(t *testing.T) {
 		if !strings.Contains(diag, want) {
 			t.Errorf("timeout diagnostic missing %q:\n%s", want, diag)
 		}
+	}
+	waitForAbandonedLocalRead(t, release, abandoned)
+}
+
+// TestConvoyStatusJSONRunReportsCommandFailedOnLocalTimeout pins #5715, AC-3:
+// when the convoy status local leg times out, a `gc convoy status <id> --json`
+// invocation through run() exits non-zero and stdout holds exactly the standard
+// command_failed JSON failure document — no convoy payload, no partial output.
+// At the base the same input is the issue's wedge: the command never returns,
+// so no document is ever written; this test pins the contract the deadline
+// machinery keeps.
+func TestConvoyStatusJSONRunReportsCommandFailedOnLocalTimeout(t *testing.T) {
+	cityPath := writeConvoyTestCity(t)
+	warmConvoyStatusLocalLeg(t, cityPath, "cv-1")
+	release, abandoned := stubDeadlineSeams(t)
+
+	restoreFactory := openStoreFactoryForCity
+	openStoreFactoryForCity = func(_ context.Context, _ beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
+		<-release // stall: a store that never answers
+		return beads.StoreOpenResult{}, context.DeadlineExceeded
+	}
+	t.Cleanup(func() { openStoreFactoryForCity = restoreFactory })
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"convoy", "status", "cv-1", "--json"}, &stdout, &stderr)
+
+	if code == 0 {
+		t.Fatalf("run() exit = 0, want non-zero (stdout=%q)", stdout.String())
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatalf("stdout is not the command_failed document: %v (stdout=%q)", err, stdout.String())
+	}
+	if len(doc) != 3 || doc["schema_version"] != "1" || doc["ok"] != false {
+		t.Errorf("stdout = %q, want exactly the standard failure document fields", stdout.String())
+	}
+	errDetail, ok := doc["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("stdout failure document has no error object: %q", stdout.String())
+	}
+	if errDetail["code"] != "command_failed" {
+		t.Errorf("failure code = %v, want command_failed (stdout=%q)", errDetail["code"], stdout.String())
+	}
+	if exitCode, ok := errDetail["exit_code"].(float64); !ok || int(exitCode) != code {
+		t.Errorf("failure exit_code = %v, want %d (stdout=%q)", errDetail["exit_code"], code, stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "timed out after 50ms") {
+		t.Errorf("stderr missing the timeout diagnostic:\n%s", stderr.String())
 	}
 	waitForAbandonedLocalRead(t, release, abandoned)
 }
