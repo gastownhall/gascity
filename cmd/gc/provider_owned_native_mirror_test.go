@@ -41,6 +41,12 @@ var nativeBdMirrorPins = map[nativeBdMirrorPart]string{
 	// R1 init and dispatch.
 
 	// R2 config reads and run-bd.
+	{"gc-beads-bd.sh", "beads_config_value"}:            "0e3ae0f80b722e8f047f132a4b1d376247d81cdcd22391c3b7b9f53f30888606",
+	{"gc-beads-bd.sh", "scope_is_proxied"}:              "8512dfb07563fc3c58b3bdaeb1522fa691e7e59fac97151ac92b8278b11f538d",
+	{"gc-beads-bd.sh", "provider_owned_scope_is_local"}: "694e1518a0438ada4f89815736cfdd9ad4a2672bb9a780d2b066793ea6951e4e",
+	{"gc-beads-bd.sh", "run_provider_owned_bd"}:         "6f3b2caa13a84552e570e3edd995526e9a456f31eedee5bafc7f9acde60a72cb",
+	{"gc-beads-bd.sh", "scope_pins_shared_server_off"}:  "d7eedba7eaf43b2d4da5657f3bb46ba4eea51b88d1ec0003f59aeca11e5f01d8",
+	{"gc-beads-bd.sh", "pin_proxied_shared_server_off"}: "2b42f2d0971975e35f28f0db38d91c05e79da14e23a49a06be2a751a449c10d9",
 
 	// R3 recover.
 }
@@ -49,11 +55,6 @@ var nativeBdMirrorPending = map[nativeBdMirrorPart]string{
 	// R1 init and dispatch.
 	{"gc-beads-bd.sh", "main dispatch"}:          "native dispatch exemptions await reconciliation",
 	{"gc-beads-bd.sh", "op_provider_owned_init"}: "provider-owned provisioning awaits reconciliation",
-
-	// R2 config reads and run-bd.
-	{"gc-beads-bd.sh", "provider_owned_scope_is_local"}: "config reads await reconciliation",
-	{"gc-beads-bd.sh", "run_provider_owned_bd"}:         "shared-server pinning awaits reconciliation",
-	{"gc-beads-bd.sh", "scope_is_proxied"}:              "config reads await reconciliation",
 
 	// R3 recover.
 	{"gc-beads-bd.sh", "op_provider_owned_lifecycle"}: "fsync-stall handling awaits reconciliation",

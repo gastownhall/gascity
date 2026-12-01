@@ -277,6 +277,15 @@ func (p *nativeBdProvider) runBd(dir string, stdout, stderr io.Writer, args ...s
 	} else {
 		env = env.without("BEADS_DOLT_PROXIED_SERVER")
 	}
+	// scope_is_proxied runs after the selector above is set or cleared, so only
+	// the scope's persisted markers can make it true when transport is not proxied.
+	metadataProxy := env.get("GC_BEADS_TRANSPORT") != "proxied" && p.scopeIsProxiedWith(dir, false)
+	if nativeBdRunPinsSharedServerOff(filepath.Join(dir, ".beads", "config.yaml"), env.get("GC_BEADS_TRANSPORT"),
+		env.get("GC_BEADS_PROVIDER_INIT") == "1", metadataProxy) {
+		for name, value := range pinProxiedSharedServerOff() {
+			env = env.with(name, value)
+		}
+	}
 	traceNativeBdArgv(env, dir, args)
 	bin, err := env.lookBd(dir)
 	if err != nil {
@@ -342,68 +351,34 @@ func (p *nativeBdProvider) scopeBackendIsDolt(scope string) bool {
 	return false
 }
 
-var configDoltModeKey = regexp.MustCompile(`^[[:space:]]*dolt\.mode:[[:space:]]*`)
-
-// scopeIsProxied mirrors scope_is_proxied.
-// mirrors: gc-beads-bd.sh scope_is_proxied
-func (p *nativeBdProvider) scopeIsProxied(scope string) bool {
-	if !p.scopeBackendIsDolt(scope) {
-		return false
-	}
-	metadata := filepath.Join(scope, ".beads", "metadata.json")
-	if mode := normalizeDoltModeText(readMetadataStringField(metadata, "dolt_mode")); mode != "" {
-		return mode == "proxied-server"
-	}
-	config := filepath.Join(scope, ".beads", "config.yaml")
-	if isRegularFile(config) {
-		if value, ok := firstLineAfter(config, configDoltModeKey); ok && normalizeDoltModeText(value) != "" {
-			return false
-		}
-	}
-	return p.env.get("BEADS_DOLT_PROXIED_SERVER") == "1"
-}
-
 var (
-	sidecarExternalKey     = regexp.MustCompile(`"external"[[:space:]]*:`)
-	metadataServerBinding  = regexp.MustCompile(`"dolt_server_(host|socket)"[[:space:]]*:[[:space:]]*"[^"]`)
-	originManagedCity      = regexp.MustCompile(`^[[:space:]]*gc\.endpoint_origin:[[:space:]]*managed_city[[:space:]]*$`)
-	originCityCanonical    = regexp.MustCompile(`^[[:space:]]*gc\.endpoint_origin:[[:space:]]*city_canonical[[:space:]]*$`)
-	originExplicit         = regexp.MustCompile(`^[[:space:]]*gc\.endpoint_origin:[[:space:]]*explicit[[:space:]]*$`)
-	doltAutoStartTrue      = regexp.MustCompile(`^[[:space:]]*dolt\.auto-start:[[:space:]]*true[[:space:]]*$`)
-	configDoltEndpointKeys = regexp.MustCompile(`^[[:space:]]*dolt\.(host|port|socket):`)
+	sidecarExternalKey    = regexp.MustCompile(`"external"[[:space:]]*:`)
+	metadataServerBinding = regexp.MustCompile(`"dolt_server_(host|socket)"[[:space:]]*:[[:space:]]*"[^"]`)
 )
 
-// scopeIsLocal mirrors provider_owned_scope_is_local.
-// mirrors: gc-beads-bd.sh provider_owned_scope_is_local
+// scopeIsProxied reads what scope_is_proxied reads and lets
+// nativeBdScopeIsProxied decide, with the ambient proxy selector taken from
+// this provider's environment.
+func (p *nativeBdProvider) scopeIsProxied(scope string) bool {
+	return p.scopeIsProxiedWith(scope, p.env.get("BEADS_DOLT_PROXIED_SERVER") == "1")
+}
+
+// scopeIsProxiedWith is scopeIsProxied with the ambient selector given.
+func (p *nativeBdProvider) scopeIsProxiedWith(scope string, ambient bool) bool {
+	metadata := filepath.Join(scope, ".beads", "metadata.json")
+	return nativeBdScopeIsProxied(p.scopeBackendIsDolt(scope), readMetadataStringField(metadata, "dolt_mode"),
+		filepath.Join(scope, ".beads", "config.yaml"), ambient)
+}
+
+// scopeIsLocal reads what provider_owned_scope_is_local reads and lets
+// nativeBdScopeIsLocal decide.
 func (p *nativeBdProvider) scopeIsLocal(dir string) bool {
-	switch p.env.get("GC_BEADS_TARGET") {
-	case "local":
-		return true
-	case "external":
-		return false
-	}
-	config := filepath.Join(dir, ".beads", "config.yaml")
-	if !isRegularFile(config) {
-		return false
-	}
-	if p.scopeIsProxied(dir) {
-		sidecar := filepath.Join(dir, ".beads", "proxied_server_client_info.json")
-		return !(isRegularFile(sidecar) && fileHasLineMatching(sidecar, sidecarExternalKey))
-	}
-	metadata := filepath.Join(dir, ".beads", "metadata.json")
-	if isRegularFile(metadata) && fileHasLineMatching(metadata, metadataServerBinding) {
-		return false
-	}
-	if fileHasLineMatching(config, originManagedCity) {
-		return true
-	}
-	if fileHasLineMatching(config, originCityCanonical) {
-		return fileHasLineMatching(config, doltAutoStartTrue)
-	}
-	if fileHasLineMatching(config, originExplicit) || fileHasLineMatching(config, configDoltEndpointKeys) {
-		return false
-	}
-	return true
+	beads := filepath.Join(dir, ".beads")
+	sidecar := filepath.Join(beads, "proxied_server_client_info.json")
+	metadata := filepath.Join(beads, "metadata.json")
+	return nativeBdScopeIsLocal(p.env.get("GC_BEADS_TARGET"), filepath.Join(beads, "config.yaml"), p.scopeIsProxied(dir),
+		isRegularFile(sidecar) && fileHasLineMatching(sidecar, sidecarExternalKey),
+		isRegularFile(metadata) && fileHasLineMatching(metadata, metadataServerBinding))
 }
 
 // sharesCityProxyRoot mirrors provider_owned_scope_shares_city_proxy_root.
@@ -521,30 +496,6 @@ func readMetadataStringField(path, key string) string {
 	}
 }
 
-var yamlCommentTail = regexp.MustCompile(`[[:space:]]+#.*$`)
-
-// normalizeDoltModeText mirrors normalize_dolt_mode. sed works a line at a
-// time, trimming each line and dropping a " # comment" tail from it; command
-// substitution drops the trailing newlines; tr lowercases what is left.
-//
-// mirrors: gc-beads-bd.sh normalize_dolt_mode
-func normalizeDoltModeText(value string) string {
-	lines := strings.Split(value, "\n")
-	for i, line := range lines {
-		line = trimPOSIXSpace(line)
-		line = yamlCommentTail.ReplaceAllString(line, "")
-		lines[i] = trimPOSIXSpace(line)
-	}
-	return strings.ToLower(strings.TrimRight(strings.Join(lines, "\n"), "\n"))
-}
-
-// trimPOSIXSpace trims the characters of the POSIX [[:space:]] class.
-//
-// mirrors: gc-beads-bd.sh trim_space
-func trimPOSIXSpace(s string) string {
-	return strings.Trim(s, " \t\n\v\f\r")
-}
-
 // fileHasLineMatching is `grep -Eq pattern path`: grep matches one line at a
 // time, so a pattern never spans a line break.
 func fileHasLineMatching(path string, pattern *regexp.Regexp) bool {
@@ -558,27 +509,6 @@ func fileHasLineMatching(path string, pattern *regexp.Regexp) bool {
 		}
 	}
 	return false
-}
-
-// firstLineAfter is `sed -n 's/<prefix>//p' path | head -1`: what follows
-// prefix on the first line that starts with it.
-func firstLineAfter(path string, prefix *regexp.Regexp) (string, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", false
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if loc := prefix.FindStringIndex(line); loc != nil {
-			return line[loc[1]:], true
-		}
-	}
-	return "", false
-}
-
-// isRegularFile is `[ -f path ]`.
-func isRegularFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
 }
 
 // isDirectory is `[ -d path ]`.
