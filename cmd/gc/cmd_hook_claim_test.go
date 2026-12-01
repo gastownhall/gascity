@@ -838,3 +838,116 @@ func TestHookClaimFreshTierWritesGenerationAndIdentityInOneWrite(t *testing.T) {
 		t.Fatalf("claimed bead carries no %s, want the claim timestamp in the same fenced write", beadmeta.ClaimedAtMetadataKey)
 	}
 }
+
+// TestHookClaimFreshTierRefusesMovedStep pins #8960 at the fresh tier: a
+// replan can move a step (here gc.step_id changed build to test) after the
+// work query read the candidate and before the claim reaches it. The claim
+// must refuse on that observation — nothing is written to the moved bead —
+// and the refusal must be observable as a bead.claim_rejected (not a
+// claim_failed error), leaving the drain healthy and the next eligible
+// candidate claimed.
+func TestHookClaimFreshTierRefusesMovedStep(t *testing.T) {
+	recording := beadstest.NewOpRecordingStore(beads.NewMemStore())
+	// The store's current state: the step was moved to test and the bead is
+	// still open and unassigned.
+	moved, err := recording.Create(beads.Bead{
+		Title:  "moved step",
+		Type:   "task",
+		Status: "open",
+		Metadata: map[string]string{
+			beadmeta.RoutedToMetadataKey: "worker",
+			beadmeta.StepIDMetadataKey:   "test",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create moved candidate: %v", err)
+	}
+	next, err := recording.Create(beads.Bead{
+		Title:  "next candidate",
+		Type:   "task",
+		Status: "open",
+		Metadata: map[string]string{
+			beadmeta.RoutedToMetadataKey: "worker",
+			beadmeta.StepIDMetadataKey:   "deploy",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create next candidate: %v", err)
+	}
+	// The stale observation the work query would have served: the moved bead
+	// as it stood before the replan changed its step.
+	observedMoved, err := recording.Get(moved.ID)
+	if err != nil {
+		t.Fatalf("observe moved candidate: %v", err)
+	}
+	observedMoved.Metadata[beadmeta.StepIDMetadataKey] = "build"
+	observedNext, err := recording.Get(next.ID)
+	if err != nil {
+		t.Fatalf("observe next candidate: %v", err)
+	}
+
+	var rejected, claimFailed []string
+	ops := hookFanoutBaseOps(func(_ context.Context, _ string, _ []string, req hookClaimRequest) (beads.Bead, bool, error) {
+		graph, err := storebinding.NewBeadsGraphStore(recording)
+		if err != nil {
+			t.Fatalf("opening the work-store claim door: %v", err)
+		}
+		return hookClaimExactOnStore(graph, req)
+	})
+	ops.StoreRef = func(string) string { return "/rig" }
+	ops.EmitWorkStartedUnrecorded = func(string, string, string, error) {}
+	ops.StampSessionClaim = func(string, string) error { return nil }
+	ops.EmitClaimRejected = func(beadID, currentAssignee, _ string) {
+		rejected = append(rejected, beadID+"="+currentAssignee)
+	}
+	ops.EmitClaimFailed = func(beadID string, _ hookClaimOptions, _ error) {
+		claimFailed = append(claimFailed, beadID)
+	}
+	opts := hookClaimOptions{
+		Assignee:           "worker-1",
+		IdentityCandidates: []string{"worker-1"},
+		RouteTargets:       []string{"worker"},
+		Env:                []string{"GC_SESSION_ID=sess-42", "GC_SESSION_NAME=gc__worker-1"},
+		JSON:               true,
+	}
+
+	var stdout, stderr bytes.Buffer
+	result := claimFirstEligibleHookCandidate([]beads.Bead{observedMoved, observedNext}, opts, ops, "/rig", &stdout, &stderr)
+	if !result.terminal || result.code != 0 {
+		t.Fatalf("claim result = %+v (terminal=%v), want the next candidate claimed; stdout=%q stderr=%q", result, result.terminal, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stdout.String()+stderr.String(), moved.ID) {
+		t.Fatalf("the receipt names the moved bead: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), next.ID) {
+		t.Fatalf("the receipt does not name the next candidate: stdout=%q", stdout.String())
+	}
+	// Nothing was written to the moved bead.
+	for _, op := range recording.Ops() {
+		if op.ID != moved.ID {
+			continue
+		}
+		switch op.Kind {
+		case beadstest.OpUpdateIfMatch, beadstest.OpUpdate:
+			t.Fatalf("the moved step was written (%s) after the observation went stale", op.Kind)
+		}
+	}
+	// The refusal is a rejection, not an error drain.
+	if want := []string{moved.ID + "="}; !reflect.DeepEqual(rejected, want) {
+		t.Fatalf("claim rejections = %q, want one %s naming the moved bead with no current holder", rejected, moved.ID)
+	}
+	if len(claimFailed) != 0 {
+		t.Fatalf("claim_failed recorded for %q: a moved step is a rejection, not a failed write", claimFailed)
+	}
+	if result.claimsErrored {
+		t.Fatalf("claims_errored is set for a moved step: a rejection is not an error drain")
+	}
+	// The next candidate was claimed in the same invocation.
+	final, err := recording.Get(next.ID)
+	if err != nil {
+		t.Fatalf("re-read next candidate: %v", err)
+	}
+	if final.Status != "in_progress" || final.Assignee != "worker-1" {
+		t.Fatalf("next candidate = status %q assignee %q, want in_progress/worker-1", final.Status, final.Assignee)
+	}
+}

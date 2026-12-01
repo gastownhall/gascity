@@ -1456,11 +1456,14 @@ func hookClaimStoppedAdoption(bead beads.Bead, canonicalAssignee string, opts ho
 }
 
 // reportHookClaimRejected publishes a bead.claim_rejected event (ADR-0009) when a
-// claim was lost to a *different* live claimant. An empty or own-identity assignee
-// means the winner is unknown or is us, so there is no rejection to report.
+// claim was lost. That covers two cases: another live claimant holds the bead
+// (its name travels as the current assignee), or the observation the claim was
+// fenced on went stale — a replan moved the step, or the race window changed
+// the bead — leaving the bead unowned (empty current assignee). Only a winner
+// that is our own identity is not a rejection: that is us, elsewhere.
 func reportHookClaimRejected(candidate, claimed beads.Bead, opts hookClaimOptions, ops hookClaimOps) {
 	existing := strings.TrimSpace(claimed.Assignee)
-	if existing == "" || hookClaimHasIdentity(claimed.Assignee, opts.IdentityCandidates) {
+	if existing != "" && hookClaimHasIdentity(claimed.Assignee, opts.IdentityCandidates) {
 		return
 	}
 	ops.EmitClaimRejected(candidate.ID, existing, opts.Assignee)
