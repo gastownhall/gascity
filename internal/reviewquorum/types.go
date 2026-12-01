@@ -70,6 +70,7 @@ type LaneOutput struct {
 	Model               string              `json:"model"`
 	Scope               *ReviewScope        `json:"scope,omitempty"`
 	BeadID              string              `json:"bead_id,omitempty"`
+	AttemptBeadID       string              `json:"attempt_bead_id,omitempty"`
 	SessionID           string              `json:"session_id,omitempty"`
 	Verdict             string              `json:"verdict"`
 	Summary             string              `json:"summary"`

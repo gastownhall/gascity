@@ -1214,6 +1214,16 @@ func TestCompileReviewQuorumCoreFormula(t *testing.T) {
 					t.Fatalf("%s description missing success metadata-boundary instruction %q", step.ID, required)
 				}
 			}
+			for _, required := range []string{
+				"`git diff --name-only -z --no-renames {{base_ref}} {{head_ref}} --`",
+				"without any path arguments",
+				"`git_diff`",
+				"`{{base_ref}}..{{head_ref}}`",
+			} {
+				if !strings.Contains(step.Description, required) {
+					t.Fatalf("%s description missing pinned diff instruction %q", step.ID, required)
+				}
+			}
 			for _, variable := range []string{"{{base_ref}}", "{{head_ref}}", "{{review_paths}}"} {
 				if !strings.Contains(step.Description, variable) {
 					t.Fatalf("%s description missing scope placeholder %s", step.ID, variable)

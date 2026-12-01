@@ -3,6 +3,7 @@ package dispatch
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,13 +15,11 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
-	"github.com/gastownhall/gascity/internal/formulatest"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/reviewquorum"
 )
 
 func TestReviewQuorumWorkflow(t *testing.T) {
-	formulatest.EnableV2ForTest(t)
 	const formulaName = "mol-review-quorum"
 	formulaFile := formulaName + ".toml"
 	rawFormula, err := fs.ReadFile(core.PackFS, "formulas/"+formulaFile)
@@ -46,18 +45,30 @@ func TestReviewQuorumWorkflow(t *testing.T) {
 		verdict       string
 		failureClass  string
 		failureReason string
+		retries       int
 	}{
+		{name: "clean", verdict: "pass", failureClass: "none"},
 		{name: "complete", verdict: "pass_with_findings", failureClass: "none"},
+		{name: "transient retry recovers", verdict: "pass_with_findings", failureClass: "none", retries: 1},
 		{name: "missing lane", verdict: "blocked", failureClass: "hard", failureReason: "lane_missing"},
 		{name: "missing output", verdict: "blocked", failureClass: "hard", failureReason: "lane_output_missing"},
-		{name: "unavailable provider", verdict: "blocked", failureClass: "transient", failureReason: "provider_unavailable"},
+		{name: "unavailable provider", verdict: "blocked", failureClass: "transient", failureReason: "provider_unavailable", retries: 2},
 		{name: "hard failure", verdict: "blocked", failureClass: "hard", failureReason: "review_input_invalid"},
 		{name: "blocked output", verdict: "blocked", failureClass: "transient", failureReason: "rate_limited"},
+		{name: "blocked without failure", verdict: "blocked", failureClass: "hard", failureReason: "blocked_lane_failure_missing"},
+		{name: "settled without failure details", verdict: "blocked", failureClass: "hard", failureReason: "lane_failure_details_missing"},
 		{name: "wrong head", verdict: "blocked", failureClass: "hard", failureReason: "lane_scope_mismatch"},
 		{name: "wrong paths", verdict: "blocked", failureClass: "hard", failureReason: "lane_scope_mismatch"},
 		{name: "wrong provider", verdict: "blocked", failureClass: "hard", failureReason: "lane_identity_mismatch"},
 		{name: "wrong model", verdict: "blocked", failureClass: "hard", failureReason: "lane_identity_mismatch"},
 		{name: "out-of-scope finding", verdict: "blocked", failureClass: "hard", failureReason: "finding_outside_scope"},
+		{name: "missing finding body", verdict: "blocked", failureClass: "hard", failureReason: "finding_body_missing"},
+		{name: "missing findings array", verdict: "blocked", failureClass: "hard", failureReason: "lane_findings_missing"},
+		{name: "missing summary", verdict: "blocked", failureClass: "hard", failureReason: "lane_summary_missing"},
+		{name: "missing diff evidence", verdict: "blocked", failureClass: "hard", failureReason: "lane_diff_evidence_missing"},
+		{name: "stale diff evidence", verdict: "blocked", failureClass: "hard", failureReason: "lane_diff_evidence_missing"},
+		{name: "missing mutation delta", verdict: "blocked", failureClass: "hard", failureReason: "lane_mutations_delta_missing"},
+		{name: "reported mutation", verdict: "blocked", failureClass: "hard", failureReason: "read_only_mutation_detected"},
 		{name: "review rejected", verdict: "fail", failureClass: "hard", failureReason: "lane_failed"},
 		{name: "shared session", verdict: "blocked", failureClass: "hard", failureReason: "reviewer_session_reused"},
 	} {
@@ -68,6 +79,9 @@ func TestReviewQuorumWorkflow(t *testing.T) {
 			run, err := molecule.Cook(t.Context(), beadstest.GraphMolecule(store), formulaName, []string{formulaDir}, molecule.Options{Vars: vars})
 			if err != nil {
 				t.Fatalf("cook quorum: %v", err)
+			}
+			if !run.GraphWorkflow {
+				t.Fatal("quorum did not cook as a graph workflow")
 			}
 			stepID := func(step string) string {
 				t.Helper()
@@ -81,22 +95,61 @@ func TestReviewQuorumWorkflow(t *testing.T) {
 			if _, err := ProcessControl(graph, mustGetBead(t, store, synthesisID), opts); !errors.Is(err, ErrControlPending) {
 				t.Fatalf("synthesis with live workers: %v, want pending", err)
 			}
+			var terminalAttemptIDs [2]string
 			for i, lane := range []string{"one", "two"} {
 				step := "review-lane-" + lane
+				logicalID := stepID(step)
 				attempt := mustGetBead(t, store, stepID(step+".attempt.1"))
 				session := "session-" + lane
 				laneOutput := reviewquorum.LaneOutput{
 					LaneID: vars["lane_"+lane+"_id"], Provider: vars["lane_"+lane+"_provider"], Model: vars["lane_"+lane+"_model"],
 					Scope:   &reviewquorum.ReviewScope{BaseRef: base, HeadRef: head, Paths: requestedPaths},
 					Verdict: "pass_with_findings", FailureClass: "none", FindingsCount: 1,
-					Findings: []reviewquorum.Finding{{Title: "Off-by-one", File: "a.go", Start: 3, Severity: "major"}},
+					Summary: "Found an indexing error in the pinned diff.",
+					Findings: []reviewquorum.Finding{{
+						Title: "Off-by-one", Body: "The final element is skipped.", File: "a.go", Start: 3, Severity: "major",
+					}},
+					Evidence: []reviewquorum.Evidence{{Kind: "git_diff", Value: base + ".." + head}},
 					ReadOnlyEnforcement: reviewquorum.ReadOnlyEnforcement{
 						Observed: true, Enabled: true, Passed: true,
 						BaselineCommand: "git status --porcelain=v1 -z", AfterCommand: "git status --porcelain=v1 -z",
 					},
 				}
+				if tc.name == "clean" {
+					laneOutput.Verdict = "pass"
+					laneOutput.Summary = "Reviewed the pinned diff and found no defects."
+					laneOutput.FindingsCount = 0
+					laneOutput.Findings = []reviewquorum.Finding{}
+				}
 				metadata := map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass}
 				if i == 1 {
+					for retry := range tc.retries {
+						if err := updateMetadataAndClose(graph, attempt.ID, map[string]string{
+							beadmeta.OutcomeMetadataKey:       beadmeta.OutcomeFail,
+							beadmeta.FailureClassMetadataKey:  reviewquorum.FailureClassTransient,
+							beadmeta.FailureReasonMetadataKey: "provider_unavailable",
+							beadmeta.SessionIDMetadataKey:     fmt.Sprintf("session-two-transient-%d", retry+1),
+						}); err != nil {
+							t.Fatal(err)
+						}
+						result, err := ProcessControl(graph, mustGetBead(t, store, logicalID), opts)
+						if err != nil || !result.Processed || result.Action != "retry" {
+							t.Fatalf("retry %d: result %+v, error %v", retry+1, result, err)
+						}
+						if _, err := ProcessControl(graph, mustGetBead(t, store, synthesisID), opts); !errors.Is(err, ErrControlPending) {
+							t.Fatalf("synthesis during retry %d: %v, want pending", retry+1, err)
+						}
+						ref := fmt.Sprintf("%s.%s.attempt.%d", formulaName, step, retry+2)
+						attempt = findAttemptByRef(t, store, run.RootID, ref)
+						if attempt.ID == "" || attempt.Status == "closed" {
+							t.Fatalf("retry %d did not create an open attempt %s", retry+1, ref)
+						}
+						for _, pin := range []string{base, head, paths} {
+							if !strings.Contains(attempt.Description, pin) {
+								t.Fatalf("retry %s lost scope pin %q", ref, pin)
+							}
+						}
+					}
 					laneOutput.Scope.Paths = []string{"path with spaces/b.go", "a.go"}
 					switch tc.name {
 					case "wrong head":
@@ -109,32 +162,49 @@ func TestReviewQuorumWorkflow(t *testing.T) {
 						laneOutput.Model = "unexpected-model"
 					case "out-of-scope finding":
 						laneOutput.Findings[0].File = "outside.go"
+					case "missing finding body":
+						laneOutput.Findings[0].Body = ""
+					case "missing findings array":
+						laneOutput.Verdict, laneOutput.FindingsCount, laneOutput.Findings = "pass", 0, nil
+					case "missing summary":
+						laneOutput.Summary = ""
+					case "missing diff evidence":
+						laneOutput.Evidence = nil
+					case "stale diff evidence":
+						laneOutput.Evidence[0].Value = base + ".." + strings.Repeat("c", 40)
+					case "reported mutation":
+						laneOutput.MutationsDelta.Changed = []reviewquorum.StatusEntry{{Path: "a.go", Status: "M"}}
 					case "review rejected":
 						laneOutput.Verdict = "fail"
 					case "blocked output":
 						laneOutput.Verdict, laneOutput.FailureClass, laneOutput.FailureReason = "blocked", "transient", "rate_limited"
+					case "blocked without failure":
+						laneOutput.Verdict = "blocked"
 					case "shared session":
 						session = "session-one"
 					case "hard failure", "unavailable provider":
 						metadata[beadmeta.OutcomeMetadataKey] = beadmeta.OutcomeFail
 						metadata[beadmeta.FailureClassMetadataKey] = tc.failureClass
 						metadata[beadmeta.FailureReasonMetadataKey] = tc.failureReason
-						if tc.name == "unavailable provider" {
-							// Model the last attempt of the configured retry budget.
-							metadata[beadmeta.RetryAttemptMetadataKey] = "3"
-						}
 					}
 				}
 				output, err := json.Marshal(laneOutput)
 				if err != nil {
 					t.Fatal(err)
 				}
-				metadata[beadmeta.OutputJSONMetadataKey] = string(output)
+				outputJSON := string(output)
+				if i == 1 && tc.name == "missing mutation delta" {
+					outputJSON = strings.Replace(outputJSON, `"mutations_delta":{},`, "", 1)
+					if outputJSON == string(output) {
+						t.Fatal("fixture missing expected mutation delta field")
+					}
+				}
+				metadata[beadmeta.OutputJSONMetadataKey] = outputJSON
 				metadata[beadmeta.SessionIDMetadataKey] = session
+				terminalAttemptIDs[i] = attempt.ID
 				if err := updateMetadataAndClose(graph, attempt.ID, metadata); err != nil {
 					t.Fatal(err)
 				}
-				logicalID := stepID(step)
 				if result, err := ProcessControl(graph, mustGetBead(t, store, logicalID), opts); err != nil || !result.Processed {
 					t.Fatalf("settling %s: result %+v, error %v", lane, result, err)
 				}
@@ -146,6 +216,13 @@ func TestReviewQuorumWorkflow(t *testing.T) {
 						}
 					case "missing output":
 						if err := store.SetMetadata(logicalID, beadmeta.OutputJSONMetadataKey, ""); err != nil {
+							t.Fatal(err)
+						}
+					case "settled without failure details":
+						if err := store.SetMetadataBatch(logicalID, map[string]string{
+							beadmeta.FailureClassMetadataKey:  "none",
+							beadmeta.FailureReasonMetadataKey: " ",
+						}); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -162,10 +239,19 @@ func TestReviewQuorumWorkflow(t *testing.T) {
 			if summary.Verdict != tc.verdict || summary.FailureClass != tc.failureClass || !strings.Contains(summary.FailureReason, tc.failureReason) {
 				t.Fatalf("summary verdict/class/reason = %q/%q/%q, want %q/%q/%q", summary.Verdict, summary.FailureClass, summary.FailureReason, tc.verdict, tc.failureClass, tc.failureReason)
 			}
+			if tc.name == "hard failure" || tc.name == "unavailable provider" {
+				if len(summary.Lanes) != 2 || summary.Lanes[1].AttemptBeadID != terminalAttemptIDs[1] || summary.Lanes[1].SessionID != "session-two" {
+					t.Fatalf("failed lane missing terminal attempt and session provenance: %+v", summary.Lanes)
+				}
+			}
 			wantOutcome, wantCoverage := beadmeta.OutcomeFail, "incomplete"
 			if tc.verdict != reviewquorum.VerdictBlocked {
 				wantCoverage = reviewquorum.CoverageComplete
-				if len(summary.Findings) != 1 || !slices.Equal(summary.Findings[0].Lanes, []string{"correctness", "regressions"}) {
+				if tc.verdict == reviewquorum.VerdictPass {
+					if len(summary.Findings) != 0 {
+						t.Fatalf("clean review returned findings: %+v", summary.Findings)
+					}
+				} else if len(summary.Findings) != 1 || !slices.Equal(summary.Findings[0].Lanes, []string{"correctness", "regressions"}) {
 					t.Fatalf("findings lack deduplicated lane provenance: %+v", summary.Findings)
 				}
 				if len(summary.Lanes) != 2 {
@@ -173,12 +259,12 @@ func TestReviewQuorumWorkflow(t *testing.T) {
 				}
 				for i, session := range []string{"session-one", "session-two"} {
 					lane := summary.Lanes[i]
-					if lane.Provider != "codex" || lane.Model != codexModel || lane.SessionID != session {
-						t.Fatalf("lane %s provenance = %s/%s/%s, want codex/%s/%s", lane.LaneID, lane.Provider, lane.Model, lane.SessionID, codexModel, session)
+					if lane.Provider != "codex" || lane.Model != codexModel || lane.SessionID != session || lane.AttemptBeadID != terminalAttemptIDs[i] {
+						t.Fatalf("lane %s provenance = %s/%s/%s/%s, want codex/%s/%s/%s", lane.LaneID, lane.Provider, lane.Model, lane.SessionID, lane.AttemptBeadID, codexModel, session, terminalAttemptIDs[i])
 					}
 				}
 			}
-			if tc.name == "complete" {
+			if tc.verdict == reviewquorum.VerdictPass || tc.verdict == reviewquorum.VerdictPassWithFindings {
 				wantOutcome = beadmeta.OutcomePass
 			}
 			if summary.Scope == nil || summary.Scope.BaseRef != base || summary.Scope.HeadRef != head || !slices.Equal(summary.Scope.Paths, requestedPaths) {

@@ -95,6 +95,15 @@ func processReviewQuorumFinalize(store beads.GraphStore, bead beads.Bead, opts P
 
 func readReviewQuorumLane(store beads.GraphStore, logical beads.Bead, lane *reviewquorum.LaneResult, opts ProcessOptions) error {
 	lane.BeadID = logical.ID
+	attempt, err := findLatestAttemptInView(store, logical, opts)
+	if err != nil {
+		return err
+	}
+	if attempt.Status == "closed" {
+		lane.AttemptBeadID = attempt.ID
+		lane.SessionID = strings.TrimSpace(attempt.Metadata[beadmeta.SessionIDMetadataKey])
+	}
+
 	meta := logical.Metadata
 	// A soft-failed retry deliberately closes as pass at the graph layer.
 	// Classify the terminal retry receipt before looking at any stale output.
@@ -113,21 +122,24 @@ func readReviewQuorumLane(store beads.GraphStore, logical beads.Bead, lane *revi
 		lane.FailureClass, lane.FailureReason = reviewquorum.FailureClassHard, "lane_output_missing"
 		return nil
 	}
-	var output *reviewquorum.LaneOutput
-	if err := json.Unmarshal([]byte(raw), &output); err != nil || output == nil {
-		lane.FailureClass, lane.FailureReason = reviewquorum.FailureClassHard, "lane_output_invalid"
-		return nil
-	}
-	attempt, err := findLatestAttemptInView(store, logical, opts)
-	if err != nil {
-		return err
-	}
 	if attempt.Status != "closed" || attempt.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomePass ||
 		attempt.Metadata[beadmeta.OutputJSONMetadataKey] != raw {
 		lane.FailureClass, lane.FailureReason = reviewquorum.FailureClassHard, "lane_attempt_unverified"
 		return nil
 	}
-	lane.SessionID = strings.TrimSpace(attempt.Metadata[beadmeta.SessionIDMetadataKey])
-	lane.Output = output
+	var output *struct {
+		reviewquorum.LaneOutput
+		MutationsDelta *reviewquorum.MutationsDelta `json:"mutations_delta"`
+	}
+	if err := json.Unmarshal([]byte(raw), &output); err != nil || output == nil {
+		lane.FailureClass, lane.FailureReason = reviewquorum.FailureClassHard, "lane_output_invalid"
+		return nil
+	}
+	if output.MutationsDelta == nil {
+		lane.FailureClass, lane.FailureReason = reviewquorum.FailureClassHard, "lane_mutations_delta_missing"
+		return nil
+	}
+	output.LaneOutput.MutationsDelta = *output.MutationsDelta
+	lane.Output = &output.LaneOutput
 	return nil
 }

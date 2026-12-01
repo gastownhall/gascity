@@ -75,14 +75,16 @@ actually used. A mismatch is a hard execution failure.
 - Head commit `{{head_ref}}`
 - Literal, repo-relative paths (JSON) `{{review_paths}}`
 
-Verify that both full IDs resolve to commits and use those objects for every
-review check. Parse the JSON array as data and pass its entries as individual
-path arguments after `--` to `git --literal-pathspecs diff`. Use `--no-renames`
-and compare the NUL-delimited `--name-only -z` result against the requested set.
-Review the diff only when that set matches and contains changed files. Use
-`--no-ext-diff --no-textconv` when reading the patch. Missing objects or a
-mismatched path set are hard input failures. Never switch to a different ref,
-review the checkout as a fallback, or read the other lane's findings.
+Run Git from the repository root. Verify that each full ID resolves to a
+commit with that exact ID. Parse the requested paths as a JSON array and run
+`git diff --name-only -z --no-renames {{base_ref}} {{head_ref}} --`
+without any path arguments. Require the entire NUL-delimited changed path set
+to equal the nonempty requested set. Then read the pinned patch with
+`git --literal-pathspecs diff --no-renames --no-ext-diff --no-textconv`,
+passing the same commit IDs and each path as a separate argument after `--`.
+Missing objects or a mismatched path set are hard input failures. Never switch
+to a different ref, review the checkout as a fallback, or read the other
+lane's findings.
 
 Keep the repository, branches, PRs, and unrelated beads read-only. Take before
 and after snapshots with `git --no-optional-locks status --porcelain=v1 -z` and
@@ -98,11 +100,13 @@ Write a JSON object to `gc.output_json` on your claimed attempt bead.
 - Put the reviewed `base_ref`, `head_ref`, and `paths` in the `scope` object.
 - Set `verdict` to `pass`, `pass_with_findings`, or `fail` and include a
   `summary`, `findings_count`, and `findings` array.
-- Include the pinned diff and inspected artifacts in `evidence`, and put
-  observed usage or null in `usage`.
+- Include an `evidence` entry with `kind` equal to `git_diff` and `value` equal to
+  `{{base_ref}}..{{head_ref}}`. Include any other inspected artifacts in
+  `evidence` and put observed usage or null in `usage`.
 - Record `observed`, `enabled`, `passed`, `baseline_command`, `after_command`,
   and any notes in `read_only_enforcement`.
-- Put any changes in the `mutations_delta.changed` array.
+- Include a `mutations_delta` object. List changes in its `changed` array
+  when changes were detected, and report an empty object otherwise.
 - Use `failure_class` equal to `none` and an empty `failure_reason` for a
   completed review.
 
@@ -134,14 +138,16 @@ actually used. A mismatch is a hard execution failure.
 - Head commit `{{head_ref}}`
 - Literal, repo-relative paths (JSON) `{{review_paths}}`
 
-Verify that both full IDs resolve to commits and use those objects for every
-review check. Parse the JSON array as data and pass its entries as individual
-path arguments after `--` to `git --literal-pathspecs diff`. Use `--no-renames`
-and compare the NUL-delimited `--name-only -z` result against the requested set.
-Review the diff only when that set matches and contains changed files. Use
-`--no-ext-diff --no-textconv` when reading the patch. Missing objects or a
-mismatched path set are hard input failures. Never switch to a different ref,
-review the checkout as a fallback, or read the other lane's findings.
+Run Git from the repository root. Verify that each full ID resolves to a
+commit with that exact ID. Parse the requested paths as a JSON array and run
+`git diff --name-only -z --no-renames {{base_ref}} {{head_ref}} --`
+without any path arguments. Require the entire NUL-delimited changed path set
+to equal the nonempty requested set. Then read the pinned patch with
+`git --literal-pathspecs diff --no-renames --no-ext-diff --no-textconv`,
+passing the same commit IDs and each path as a separate argument after `--`.
+Missing objects or a mismatched path set are hard input failures. Never switch
+to a different ref, review the checkout as a fallback, or read the other
+lane's findings.
 
 Keep the repository, branches, PRs, and unrelated beads read-only. Take before
 and after snapshots with `git --no-optional-locks status --porcelain=v1 -z` and
@@ -157,11 +163,13 @@ Write a JSON object to `gc.output_json` on your claimed attempt bead.
 - Put the reviewed `base_ref`, `head_ref`, and `paths` in the `scope` object.
 - Set `verdict` to `pass`, `pass_with_findings`, or `fail` and include a
   `summary`, `findings_count`, and `findings` array.
-- Include the pinned diff and inspected artifacts in `evidence`, and put
-  observed usage or null in `usage`.
+- Include an `evidence` entry with `kind` equal to `git_diff` and `value` equal to
+  `{{base_ref}}..{{head_ref}}`. Include any other inspected artifacts in
+  `evidence` and put observed usage or null in `usage`.
 - Record `observed`, `enabled`, `passed`, `baseline_command`, `after_command`,
   and any notes in `read_only_enforcement`.
-- Put any changes in the `mutations_delta.changed` array.
+- Include a `mutations_delta` object. List changes in its `changed` array
+  when changes were detected, and report an empty object otherwise.
 - Use `failure_class` equal to `none` and an empty `failure_reason` for a
   completed review.
 

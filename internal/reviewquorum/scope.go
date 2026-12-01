@@ -28,6 +28,7 @@ type LaneResult struct {
 	Config        LaneConfig
 	Output        *LaneOutput
 	BeadID        string
+	AttemptBeadID string
 	SessionID     string
 	FailureClass  string
 	FailureReason string
@@ -57,13 +58,14 @@ func FinalizeReview(subject string, scope ReviewScope, results [2]LaneResult) Su
 		if class != FailureClassNone {
 			incomplete = append(incomplete, LaneOutput{
 				LaneID: result.Config.ID, Provider: result.Config.Provider, Model: result.Config.Model,
-				BeadID: result.BeadID, SessionID: result.SessionID, Verdict: VerdictBlocked,
+				BeadID: result.BeadID, AttemptBeadID: result.AttemptBeadID, SessionID: result.SessionID,
+				Verdict:      VerdictBlocked,
 				FailureClass: class, FailureReason: reason,
 			})
 			continue
 		}
 		output := *result.Output
-		output.BeadID, output.SessionID = result.BeadID, result.SessionID
+		output.BeadID, output.AttemptBeadID, output.SessionID = result.BeadID, result.AttemptBeadID, result.SessionID
 		complete = append(complete, output)
 	}
 
@@ -104,17 +106,17 @@ func markIncomplete(summary *Summary, class, reason string) {
 
 func laneCoverageFailure(scope ReviewScope, result LaneResult) (string, string) {
 	if result.Output == nil {
-		if result.FailureReason == "" {
+		if result.FailureClass == "" && result.FailureReason == "" {
 			return FailureClassHard, "lane_missing"
 		}
-		return ClassifyFailure(result.FailureClass, result.FailureReason)
+		return classifyIncompleteLane(result.FailureClass, result.FailureReason, "lane_failure_details_missing")
 	}
 	lane := *result.Output
 	if lane.LaneID != result.Config.ID || lane.Provider != result.Config.Provider || lane.Model != result.Config.Model {
 		return FailureClassHard, "lane_identity_mismatch"
 	}
 	if normalizeToken(lane.Verdict) == VerdictBlocked {
-		return ClassifyFailure(lane.FailureClass, lane.FailureReason)
+		return classifyIncompleteLane(lane.FailureClass, lane.FailureReason, "blocked_lane_failure_missing")
 	}
 	if result.SessionID == "" {
 		return FailureClassHard, "reviewer_session_missing"
@@ -136,12 +138,49 @@ func laneCoverageFailure(scope ReviewScope, result LaneResult) (string, string) 
 	if class, reason := ClassifyFailure(lane.FailureClass, lane.FailureReason); class != FailureClassNone {
 		return class, reason
 	}
-	for _, finding := range lane.Findings {
-		if !slices.Contains(scope.Paths, finding.File) {
-			return FailureClassHard, "finding_outside_scope"
-		}
+	if reason := pinnedReviewEvidenceFailure(scope, lane); reason != "" {
+		return FailureClassHard, reason
 	}
 	return FailureClassNone, ""
+}
+
+func classifyIncompleteLane(failureClass, failureReason, fallback string) (string, string) {
+	class, reason := ClassifyFailure(failureClass, failureReason)
+	if class == FailureClassNone {
+		return FailureClassHard, fallback
+	}
+	return class, reason
+}
+
+func pinnedReviewEvidenceFailure(scope ReviewScope, lane LaneOutput) string {
+	if strings.TrimSpace(lane.Summary) == "" {
+		return "lane_summary_missing"
+	}
+	if lane.Findings == nil {
+		return "lane_findings_missing"
+	}
+	commitPair := scope.BaseRef + ".." + scope.HeadRef
+	if !slices.ContainsFunc(lane.Evidence, func(evidence Evidence) bool {
+		return evidence.Kind == "git_diff" && evidence.Value == commitPair
+	}) {
+		return "lane_diff_evidence_missing"
+	}
+	for _, finding := range lane.Findings {
+		switch {
+		case !slices.Contains(scope.Paths, finding.File):
+			return "finding_outside_scope"
+		case strings.TrimSpace(finding.Title) == "":
+			return "finding_title_missing"
+		case strings.TrimSpace(finding.Body) == "":
+			return "finding_body_missing"
+		}
+		switch normalizeToken(finding.Severity) {
+		case "blocker", "major", "minor", "nit":
+		default:
+			return "finding_severity_invalid"
+		}
+	}
+	return ""
 }
 
 func scopeFailure(scope ReviewScope) string {
