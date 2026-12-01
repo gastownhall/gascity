@@ -1462,6 +1462,7 @@ go_test(
         "cmd_events_reemit_execution_test.go",
         "cmd_events_remote_test.go",
         "cmd_events_scope_test.go",
+        "cmd_events_stream_reset_test.go",
         "cmd_events_test.go",
         "cmd_extmsg_test.go",
         "cmd_formula_test.go",

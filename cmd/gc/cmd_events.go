@@ -1565,6 +1565,10 @@ const (
 	streamReconnectMax     = 30 * time.Second
 )
 
+// streamResetFrame is the SSE event name of the frame an event stream sends
+// when it cannot resume after the requested cursor and resumes elsewhere.
+const streamResetFrame = "stream_reset"
+
 // streamReconnectBackoff returns the next delay given the current
 // attempt count (0 = first retry). Doubles up to streamReconnectMax.
 func streamReconnectBackoff(attempt int) time.Duration {
@@ -1672,9 +1676,10 @@ func streamCityEvents(ctx context.Context, client *genclient.ClientWithResponses
 		if !reconnect {
 			return exitCode
 		}
-		// Delivered a frame this session? Reset backoff so a long-lived
+		// Delivered a frame or reset this session? Adopt its cursor (a
+		// stream_reset can lower it) and reset backoff so a long-lived
 		// connection that finally drops retries quickly, not at max.
-		if newSeq > resumeSeq {
+		if newSeq != resumeSeq {
 			resumeSeq = newSeq
 			attempt = 0
 		}
@@ -1738,6 +1743,19 @@ func streamCityEventsOnce(ctx context.Context, client *genclient.ClientWithRespo
 			return 1, lastSeq, false
 		}
 		if frame.Event == "heartbeat" || strings.TrimSpace(frame.Data) == "" {
+			continue
+		}
+		if frame.Event == streamResetFrame {
+			var reset genclient.EventStreamResetEvent
+			if err := json.Unmarshal([]byte(frame.Data), &reset); err != nil {
+				fmt.Fprintf(stderr, "gc events: decode stream reset: %v\n", err) //nolint:errcheck
+				return 1, lastSeq, false
+			}
+			// The server's resume position replaces the cursor even
+			// when lower: the city's event log was recreated.
+			lastSeq = uint64(reset.ResumeSeq)
+			fmt.Fprintf(stderr, "gc events: stream reset (%s): requested after %d, head %d; resuming after %d\n", //nolint:errcheck
+				reset.Reason, reset.RequestedSeq, reset.HeadSeq, reset.ResumeSeq)
 			continue
 		}
 		if frame.Event != "" && frame.Event != "event" {
@@ -1842,6 +1860,27 @@ func streamSupervisorEventsOnce(ctx context.Context, client *genclient.ClientWit
 				lastCursor = frame.ID
 				cursors = events.ParseCursor(lastCursor)
 			}
+			continue
+		}
+		if frame.Event == streamResetFrame {
+			var reset genclient.TaggedEventStreamResetEvent
+			if err := json.Unmarshal([]byte(frame.Data), &reset); err != nil {
+				fmt.Fprintf(stderr, "gc events: decode stream reset: %v\n", err) //nolint:errcheck
+				return 1, lastCursor, false
+			}
+			// The frame's composite id carries the city's resume
+			// position, lower than before: its event log was recreated.
+			if strings.TrimSpace(frame.ID) != "" {
+				cursors = events.ParseCursor(frame.ID)
+			} else {
+				if cursors == nil {
+					cursors = map[string]uint64{}
+				}
+				cursors[reset.City] = uint64(reset.ResumeSeq)
+			}
+			lastCursor = events.FormatCursor(cursors)
+			fmt.Fprintf(stderr, "gc events: stream reset for city %s (%s): requested after %d, head %d; resuming after %d\n", //nolint:errcheck
+				reset.City, reset.Reason, reset.RequestedSeq, reset.HeadSeq, reset.ResumeSeq)
 			continue
 		}
 		if frame.Event != "" && frame.Event != "tagged_event" {
