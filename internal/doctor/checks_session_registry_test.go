@@ -155,8 +155,8 @@ func TestOrphanSessionsCheck_FixRereadsRegistry(t *testing.T) {
 }
 
 // AC-3: a registry that is nil or unreadable leaves both session checks unable
-// to tell which sessions the city accounts for: they report an error carrying
-// the registry failure, with no Details.
+// to tell which sessions the city accounts for: they report a blocking error
+// carrying the registry failure, with no Details, so gc doctor exits non-zero.
 func TestSessionChecks_UnreadableRegistryIsAnError(t *testing.T) {
 	registryErr := errors.New("session store unavailable")
 	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
@@ -186,6 +186,9 @@ func TestSessionChecks_UnreadableRegistryIsAnError(t *testing.T) {
 			if r.Status != StatusError {
 				t.Fatalf("status = %d, want Error; msg = %s", r.Status, r.Message)
 			}
+			if r.Severity != SeverityBlocking {
+				t.Fatalf("severity = %d, want SeverityBlocking: a registry the check cannot read gates gc doctor", r.Severity)
+			}
 			if !strings.Contains(r.Message, tc.wantMsg) {
 				t.Fatalf("message = %q, want it to carry the registry failure %q", r.Message, tc.wantMsg)
 			}
@@ -203,6 +206,9 @@ func TestSessionChecks_UnreadableRegistryIsAnError(t *testing.T) {
 		r := c.Run(&CheckContext{})
 		if r.Status != StatusError {
 			t.Fatalf("status = %d, want Error: a registry failure is not downgraded by a partial listing; msg = %s", r.Status, r.Message)
+		}
+		if r.Severity != SeverityBlocking {
+			t.Fatalf("severity = %d, want SeverityBlocking: a partial listing does not downgrade the registry failure", r.Severity)
 		}
 		if !strings.Contains(r.Message, registryErr.Error()) {
 			t.Fatalf("message = %q, want it to carry the registry failure %q", r.Message, registryErr.Error())

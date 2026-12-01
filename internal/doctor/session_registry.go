@@ -5,10 +5,12 @@ import (
 	"fmt"
 )
 
-// SessionRegistry reads, when called, every runtime session name an open
-// session row holds, mapped to the qualified name of the agent that row runs
-// ("" when the row resolves to no configured agent). The runtime names a pool
-// instance or a bead-named session after its session row, not after
+// SessionRegistry reads, when called, each open session row's runtime session
+// name, mapped to the qualified name of the configured agent that row runs. A
+// row whose agent or named session is no longer configured is left out, so
+// that row's runtime stays an orphan. Every name the registry returns counts as
+// accounted for, whatever agent it maps to ("" included). The runtime names a
+// pool instance or a bead-named session after its session row, not after
 // agent.SessionNameFor, so the session checks read the registry to know which
 // running sessions the city accounts for. A nil SessionRegistry is never a
 // legacy-names-only fallback: it is an error, because against the legacy names
