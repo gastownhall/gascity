@@ -2119,6 +2119,8 @@ go_test(
         "provider_health_gate_test.go",
         "provider_op_process_windows_test.go",
         "provider_owned_fake_bd_test.go",
+        "provider_owned_native_config_acceptance_linux_test.go",
+        "provider_owned_native_config_acceptance_scaffold_linux_test.go",
         "provider_owned_native_mirror_test.go",
         "provider_store_resolution_test.go",
         "provider_swap_test.go",
