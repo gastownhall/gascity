@@ -205,9 +205,9 @@ func TestProcessAttemptControlExhaustDelegatesToStrategy(t *testing.T) {
 		evaluate: func(_ beads.GraphStore, _, _ beads.Bead, _ int, _ ProcessOptions) (attemptEvaluation, error) {
 			return attemptEvaluation{disposition: attemptContinue, logOutcome: "transient", reason: "drained"}, nil
 		},
-		exhaust: func(store beads.GraphStore, beadID string, _ int, reason, attemptLog string) (ControlResult, error) {
+		exhaust: func(store beads.GraphStore, control beads.Bead, _ int, reason, attemptLog string, _ ProcessOptions) (ControlResult, error) {
 			gotReason, gotLog = reason, attemptLog
-			if err := updateMetadataAndClose(beadstest.Graph(store), beadID, map[string]string{"gc.outcome": "fail"}); err != nil {
+			if err := updateMetadataAndClose(beadstest.Graph(store), control.ID, map[string]string{"gc.outcome": "fail"}); err != nil {
 				return ControlResult{}, err
 			}
 			return ControlResult{Processed: true, Action: "exhausted-sentinel"}, nil

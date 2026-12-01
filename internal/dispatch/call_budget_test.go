@@ -491,9 +491,12 @@ var (
 		"workflow-finalize/workflow-pass@call-budget.workflow-finalize": {reads: 12, writes: 3},
 	}
 	controlCallBudgetsFail = map[string]callBudget{
-		"retry/hard-fail@setup":                                         {reads: 8, writes: 5},
-		"scope-check/scope-fail@setup":                                  {reads: 8, writes: 3},
-		"retry/hard-fail@report":                                        {reads: 2, writes: 1},
+		"retry/hard-fail@setup":        {reads: 8, writes: 5},
+		"scope-check/scope-fail@setup": {reads: 8, writes: 3},
+		// The downstream skip (issue #5869): DepList(up) dependent probe,
+		// live DirectMembers (List+Get) and DepListBatch for the cone walk.
+		// Nothing downstream is still open here, so the skip adds no writes.
+		"retry/hard-fail@report":                                        {reads: 6, writes: 1},
 		"retry/retry@cleanup-worktree":                                  {reads: 8, writes: 5},
 		"retry/pass@cleanup-worktree":                                   {reads: 3, writes: 1},
 		"workflow-finalize/workflow-fail@call-budget.workflow-finalize": {reads: 10, writes: 3},
