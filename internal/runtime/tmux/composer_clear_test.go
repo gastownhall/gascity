@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -148,6 +149,12 @@ type fakeClaudePane struct {
 	// -e its closing code lands at the start of the next row. Unlike stray,
 	// no key and no typed text removes it.
 	runtimeText string
+	// caretOverRuntime is the character Claude's cursor shows when, with the
+	// input box empty, Claude repaints only the cursor's cell, over the first
+	// character of runtimeText: drawn reverse video, the red text resuming
+	// after it. Typed text moves the cursor away; it is back over the red
+	// text once the input box is empty again.
+	caretOverRuntime string
 
 	// prompt is a full pane capture of a permission prompt. The pane shows
 	// it from the promptOnCapture'th capture-pane (1-based) on, or right
@@ -273,7 +280,8 @@ func (f *fakeClaudePane) render() []string {
 }
 
 // renderStyled renders the pane; escapes adds the SGR sequences
-// capture-pane -e would include around the dim placeholder.
+// capture-pane -e would include around the styled cells: the dim placeholder,
+// the runtime's red text and Claude's reverse-video cursor over it.
 func (f *fakeClaudePane) renderStyled(escapes bool) []string {
 	lines := append([]string(nil), f.header...)
 	lines = append(lines, strings.Repeat("─", 80))
@@ -296,11 +304,21 @@ func (f *fakeClaudePane) renderStyled(escapes bool) []string {
 				}
 			}
 			if f.runtimeText != "" {
+				text := f.runtimeText
+				if f.draft == "" && f.caretOverRuntime != "" {
+					_, first := utf8.DecodeRuneInString(text)
+					text = text[first:]
+					if escapes {
+						row += "\x1b[7m" + f.caretOverRuntime + "\x1b[0m"
+					} else {
+						row += f.caretOverRuntime
+					}
+				}
 				if escapes {
-					row += "\x1b[31m" + f.runtimeText
+					row += "\x1b[31m" + text
 					closing = "\x1b[39m"
 				} else {
-					row += f.runtimeText
+					row += text
 				}
 			}
 			lines = append(lines, "❯ "+row)
@@ -857,11 +875,13 @@ func TestClaudeInputIgnoresRedRuntimeError(t *testing.T) {
 }
 
 // A nudge to a detached session whose empty input box shows the runtime's red
-// error, which no key removes, goes out with no Ctrl-U: the red text is not a
-// draft.
+// error, which no key removes, with Claude's cursor repainted over its first
+// character, goes out with no Ctrl-U: neither the red text nor the cursor cell
+// is a draft.
 func TestNudgeSessionIgnoresRedRuntimeErrorInClaudeInput(t *testing.T) {
 	pane := newFakeClaudePane("")
 	pane.runtimeText = "Decompression error: ZlibError"
+	pane.caretOverRuntime = "T" // the first letter of Claude's "Try ..." placeholder
 	tm := newFakeClaudeTmux(pane)
 	const msg = "Work slung. Check your hook."
 
@@ -877,10 +897,12 @@ func TestNudgeSessionIgnoresRedRuntimeErrorInClaudeInput(t *testing.T) {
 }
 
 // The stop-time clear of a detached session whose empty input box shows the
-// runtime's red error has nothing to clear: it sends no keys.
+// runtime's red error, Claude's cursor repainted over its first character, has
+// nothing to clear: it sends no keys.
 func TestClearInputIgnoresRedRuntimeErrorInClaudeInput(t *testing.T) {
 	pane := newFakeClaudePane("")
 	pane.runtimeText = "Decompression error: ZlibError"
+	pane.caretOverRuntime = "T" // the first letter of Claude's "Try ..." placeholder
 	tm := newFakeClaudeTmux(pane)
 
 	if err := tm.ClearInput(context.Background(), pane.sessionName, 300*time.Millisecond); err != nil {
