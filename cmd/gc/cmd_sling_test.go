@@ -306,6 +306,7 @@ func testDeps(cfg *config.City, sp runtime.Provider, runner SlingRunner) (slingD
 // cleanup fails the test if the managed-dolt lifecycle ran for the city anyway.
 func slingNudgeTestCity(t *testing.T) string {
 	t.Helper()
+	t.Setenv("GC_BEADS", "file")
 	dir := t.TempDir()
 	t.Cleanup(func() { assertNoManagedDoltLifecycle(t, dir) })
 	return dir
