@@ -545,3 +545,94 @@ func TestCityEventStreamDoesNotSilentlyDropEventsForCursorAboveHead(t *testing.T
 		})
 	}
 }
+
+// TestCityEventStreamNoResetForHonorableCursor is the counterweight to the
+// reset contract: a cursor the log can honor (at or below the head, the
+// literal zero replay request, or no cursor at all) must produce exactly the
+// delivery this stream always had — every expected seq in order, and no
+// stream_reset frame anywhere in the body.
+func TestCityEventStreamNoResetForHonorableCursor(t *testing.T) {
+	cases := []struct {
+		name        string
+		query       string
+		lastEventID string
+		wantSeqs    []uint64
+	}{
+		{name: "cursor equal to head", query: "?after_seq=2", wantSeqs: []uint64{3, 4, 5}},
+		{name: "cursor below head backfills", query: "?after_seq=1", wantSeqs: []uint64{2, 3, 4, 5}},
+		{name: "cursor zero replays retained history", query: "?after_seq=0", wantSeqs: []uint64{1, 2, 3, 4, 5}},
+		{name: "no cursor starts at head", wantSeqs: []uint64{3, 4, 5}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state := newFakeState(t)
+			state.cityName = "stable-city"
+			recorder := newTestEventRecorder(t, state)
+			for i := range 2 {
+				recorder.Record(events.Event{Type: events.BeadUpdated, Actor: "test", Subject: fmt.Sprintf("old-%d", i)})
+			}
+
+			mux := NewSupervisorMux(&singleStateResolver{state: state}, nil, false, "test", "", time.Now()).
+				WithAnyHostAllowed()
+			handler := mux.Handler()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			req := httptest.NewRequest(http.MethodGet,
+				"/v0/city/"+state.cityName+"/events/stream"+tc.query, nil).WithContext(ctx)
+			if tc.lastEventID != "" {
+				req.Header.Set("Last-Event-ID", tc.lastEventID)
+			}
+			rec := newStreamRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				handler.ServeHTTP(rec, req)
+			}()
+			select {
+			case <-rec.flushed:
+			case <-ctx.Done():
+				t.Fatalf("stream never committed; body: %q", rec.body())
+			}
+			for i := range 3 {
+				recorder.Record(events.Event{Type: events.BeadUpdated, Actor: "test", Subject: fmt.Sprintf("new-%d", i)})
+			}
+
+			satisfied := func(b string) bool {
+				return len(parseStreamEventSeqs(b)) >= len(tc.wantSeqs)
+			}
+			for !satisfied(rec.body()) {
+				select {
+				case <-rec.flushed:
+				case <-ctx.Done():
+				}
+				if ctx.Err() != nil {
+					break
+				}
+			}
+			cancel()
+			<-done
+			body := rec.body()
+			if code := rec.code(); code != http.StatusOK {
+				t.Fatalf("events/stream status = %d, want 200; body: %s", code, body)
+			}
+			if strings.Contains(body, "stream_reset") {
+				t.Fatalf("an honorable cursor must not trigger a stream_reset; body: %q", body)
+			}
+			var got []uint64
+			for _, frame := range parseSSEBody(body) {
+				if frame.Event != "event" {
+					continue
+				}
+				seq, err := strconv.ParseUint(frame.ID, 10, 64)
+				if err != nil {
+					t.Fatalf("event frame id %q: %v", frame.ID, err)
+				}
+				got = append(got, seq)
+			}
+			if !reflect.DeepEqual(got, tc.wantSeqs) {
+				t.Fatalf("delivered seqs = %v, want %v; body: %q", got, tc.wantSeqs, body)
+			}
+		})
+	}
+}
