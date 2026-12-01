@@ -476,3 +476,82 @@ func TestRalphIterationClosedBlockedHardFails(t *testing.T) {
 		requireNoSecondAttempt(t, store)
 	})
 }
+
+// TestBlockedWorkOutcomeKeepsExplicitNonFailureOutcomes covers AC-7: an
+// explicit pass, skipped or canceled outcome outranks gc.work_outcome=blocked,
+// so dispatch reads none of them as a failure, and the mol-do-work work bead
+// that carries the hold under a passed step keeps holding ordinary work.
+func TestBlockedWorkOutcomeKeepsExplicitNonFailureOutcomes(t *testing.T) {
+	t.Parallel()
+
+	blockedWith := func(outcome string, extra map[string]string) beads.Bead {
+		meta := map[string]string{
+			beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeBlocked,
+			beadmeta.OutcomeMetadataKey:     outcome,
+		}
+		return beads.Bead{Status: "closed", Metadata: withMetadata(meta, extra)}
+	}
+	step := map[string]string{beadmeta.StepRefMetadataKey: "demo.implement"}
+
+	for _, tc := range []struct {
+		name        string
+		bead        beads.Bead
+		wantClassed retryEvalResult
+	}{
+		{name: "passed step", bead: blockedWith(beadmeta.OutcomePass, step), wantClassed: retryEvalResult{Outcome: "pass"}},
+		{name: "passed work bead", bead: blockedWith(beadmeta.OutcomePass, nil), wantClassed: retryEvalResult{Outcome: "pass"}},
+		{name: "skipped step", bead: blockedWith(beadmeta.OutcomeSkipped, step), wantClassed: retryEvalResult{Outcome: "transient", Reason: "invalid_outcome_value"}},
+		{name: "canceled step", bead: blockedWith(beadmeta.OutcomeCanceled, step), wantClassed: retryEvalResult{Outcome: "canceled"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if closedBlocked(tc.bead) {
+				t.Error("closedBlocked = true, want false")
+			}
+			if beadOutcomeFailed(tc.bead) {
+				t.Error("beadOutcomeFailed = true, want false")
+			}
+			if closedWithHardFailure(tc.bead) {
+				t.Error("closedWithHardFailure = true, want false")
+			}
+			if got := classifyRetryAttempt(tc.bead); got != tc.wantClassed {
+				t.Errorf("classifyRetryAttempt = %+v, want %+v", got, tc.wantClassed)
+			}
+		})
+	}
+
+	t.Run("mol-do-work hold", func(t *testing.T) {
+		t.Parallel()
+		store := beads.NewMemStore()
+		stepBead := mustCreate(t, store, beads.Bead{Title: "implement", Metadata: map[string]string{
+			beadmeta.StepRefMetadataKey: "demo.implement",
+			beadmeta.OutcomeMetadataKey: beadmeta.OutcomePass,
+		}})
+		mustClose(t, store, stepBead.ID)
+		work := mustCreate(t, store, beads.Bead{Title: "work", Metadata: map[string]string{
+			beadmeta.OutcomeMetadataKey:     beadmeta.OutcomePass,
+			beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeBlocked,
+		}})
+		mustClose(t, store, work.ID)
+		dependent := mustCreate(t, store, beads.Bead{Title: "follow-on", Type: "task"})
+		mustDep(t, store, dependent.ID, work.ID, "blocks")
+
+		for _, b := range []beads.Bead{mustGet(t, store, stepBead.ID), mustGet(t, store, work.ID)} {
+			if beadOutcomeFailed(b) || closedBlocked(b) {
+				t.Errorf("%s (%s) read as failed, want passed", b.ID, b.Title)
+			}
+		}
+		if got := beads.ReadinessWorkOutcome(mustGet(t, store, work.ID).Metadata); got != beadmeta.WorkOutcomeBlocked {
+			t.Fatalf("work bead readiness outcome = %q, want %q", got, beadmeta.WorkOutcomeBlocked)
+		}
+		ready, err := store.Ready()
+		if err != nil {
+			t.Fatalf("Ready: %v", err)
+		}
+		for _, b := range ready {
+			if b.ID == dependent.ID {
+				t.Fatalf("ordinary work %s offered behind the work bead's blocked hold", dependent.ID)
+			}
+		}
+	})
+}
