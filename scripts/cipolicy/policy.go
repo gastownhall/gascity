@@ -360,7 +360,7 @@ const (
 	// file, a header) and two upload steps added; no new job, trigger, needs
 	// entry or permission (permissions stay contents: read), and the
 	// selectors, -count=1, filters and timeouts are unchanged.
-	expectedCIExecutionHash     = "417130401aea97981e2676f51e74186454a6fd4110a1adc94e8ecf96bc7b1795"
+	expectedCIExecutionHash     = "c4da4371e17e38b0604b2ecbc82db3f0ada4803dc9103129f3709ab5e0b7f733"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,
