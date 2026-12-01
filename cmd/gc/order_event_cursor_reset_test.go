@@ -195,3 +195,57 @@ func TestOrderCheckEventCursorAboveLogHead(t *testing.T) {
 		})
 	}
 }
+
+// TestEventOrderCursorFailsClosedWhenHeadUnreadable: an event order's cursor is
+// bounded by the event head, so a head that cannot be read stops the check
+// instead of trusting an unbounded run cursor, even for an order that has run.
+func TestEventOrderCursorFailsClosedWhenHeadUnreadable(t *testing.T) {
+	newFixture := func(t *testing.T) (beads.Store, events.Provider) {
+		t.Helper()
+		store := beads.NewMemStore()
+		seedClosedRunRecord(t, store, resetLogEventOrder().Name, 1)
+		fake := events.NewFake()
+		fake.Record(events.Event{Type: events.BeadClosed, Actor: "test"})
+		fake.Record(events.Event{Type: events.BeadClosed, Actor: "test"})
+		return store, latestSeqFailProvider{Provider: fake}
+	}
+
+	t.Run("dispatcher", func(t *testing.T) {
+		store, ep := newFixture(t)
+		var runs int
+		var stderr bytes.Buffer
+		m := eventFloorDispatcher(resetLogEventOrder(), store, ep, &runs, &stderr)
+		tickOrders(t, m, time.Now())
+		if runs != 0 {
+			t.Fatalf("exec runs = %d, want 0 with an unreadable event head", runs)
+		}
+		if got := runSeqLabels(t, store, "release-exec"); !slices.Equal(got, []string{"seq:1"}) {
+			t.Fatalf("run seq labels = %v, want only the seeded seq:1", got)
+		}
+		if !strings.Contains(stderr.String(), "release-exec") || !strings.Contains(stderr.String(), "latest seq failed") {
+			t.Fatalf("stderr = %q, want the order and the head read failure", stderr.String())
+		}
+	})
+
+	for _, jsonOutput := range []bool{false, true} {
+		t.Run(fmt.Sprintf("check json=%v", jsonOutput), func(t *testing.T) {
+			store, ep := newFixture(t)
+			resolver := func(orders.Order) ([]beads.OrdersStore, error) {
+				return []beads.OrdersStore{{Store: store}}, nil
+			}
+			var stdout, stderr bytes.Buffer
+			code := doOrderCheckWithStoresResolverScopedJSON("", nil, []orders.Order{resetLogEventOrder()}, time.Now(), ep, resolver, jsonOutput, &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("gc order check exit = %d, want 1 with an unreadable event head; stdout: %s", code, stdout.String())
+			}
+			for _, want := range []string{"gc order check", "release-exec", "latest seq failed"} {
+				if !strings.Contains(stderr.String(), want) {
+					t.Fatalf("stderr = %q, want it to name %q", stderr.String(), want)
+				}
+			}
+			if got := runSeqLabels(t, store, "release-exec"); !slices.Equal(got, []string{"seq:1"}) {
+				t.Fatalf("run seq labels = %v, want only the seeded seq:1", got)
+			}
+		})
+	}
+}
