@@ -1043,3 +1043,31 @@ func TestHookClaimReadyTierFencedAndWritesGeneration(t *testing.T) {
 		}
 	})
 }
+
+// TestHookClaimNoConditionalWriteFailsClosed pins AC-7: a claim store with no
+// revision fence and no assignment guard writes nothing and reports a failed
+// claim naming the missing capability.
+func TestHookClaimNoConditionalWriteFailsClosed(t *testing.T) {
+	store := beads.NewMemStore()
+	store.DisableConditionalWrites = true
+	f := newFencedHookClaim(store, nil)
+	work := f.seed(t, "build")
+
+	result, stderr := f.run(t, work)
+	if result.Action != "drain" || result.Reason != hookClaimReasonClaimsErrored {
+		t.Fatalf("result = %+v, want drain/%s; stderr=%s", result, hookClaimReasonClaimsErrored, stderr)
+	}
+	if writes := f.writesTo(work.ID); len(writes) != 0 {
+		t.Fatalf("an unfenced store was written: %q", writes)
+	}
+	if got := f.mustGet(t, work.ID); got.Status != "open" || got.Assignee != "" {
+		t.Fatalf("bead status=%q assignee=%q, want open and unassigned", got.Status, got.Assignee)
+	}
+	err, ok := f.failed[work.ID]
+	if !ok {
+		t.Fatalf("no claim_failed for %s; failed=%v", work.ID, f.failed)
+	}
+	if !errors.Is(err, beads.ErrConditionalWriteUnsupported) || !strings.Contains(err.Error(), "conditional writes unsupported") {
+		t.Fatalf("claim_failed error = %v, want one naming the missing conditional-write capability", err)
+	}
+}
