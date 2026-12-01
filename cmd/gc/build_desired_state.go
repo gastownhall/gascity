@@ -254,6 +254,61 @@ var (
 	errPoolSessionCreateProviderRed     = errors.New("pool session create skipped: provider red")
 )
 
+const (
+	// poolTerminalCreateCooldown is how long a fresh ephemeral create stays
+	// suppressed after a terminal provider error was recorded for the same
+	// (template, resolved work dir). It is deliberately not configurable: it
+	// bounds the failed-create bead flood a persistent terminal error would
+	// otherwise produce on every reconciler tick.
+	poolTerminalCreateCooldown = 5 * time.Minute
+
+	// poolTerminalCreateClockSkew is how far past the decision time a recorded
+	// failure may be stamped and still count (writers on another clock). A
+	// stamp beyond it cannot be a real past failure and is ignored, so it
+	// cannot hold a create out indefinitely.
+	poolTerminalCreateClockSkew = time.Minute
+)
+
+// poolTerminalCreateCooldownActive reports whether a fresh ephemeral create
+// for template should be suppressed because a terminal provider error was
+// recorded for the same (template, work dir) within poolTerminalCreateCooldown
+// of decisionTime. The work dir key is plannedWorkDir, the plan's routed work
+// dir (pack, workspace or verified worktree) as stamped on the row it would
+// create; when that is empty it falls back to qualifiedInstance's configured
+// work dir. The window is measured on the tick's decision time, never on
+// bp.beaconTime, which is frozen at controller start.
+//
+// It fails open (returns false, allowing the create) whenever it cannot
+// establish a clear, current match, and says so on bp.stderr where the cause is
+// an error: the build is plan-only (no store reads, so no history to consult),
+// the configured fallback work dir cannot be resolved, the history read fails, or the
+// matching rows lack a usable timestamp (see
+// session.Store.LatestEphemeralTerminalFailure). The work dir is resolved
+// without creating it, so evaluating the gate has no filesystem effect.
+func poolTerminalCreateCooldownActive(bp *agentBuildParams, cfgAgent *config.Agent, template, qualifiedInstance, plannedWorkDir string, decisionTime time.Time) bool {
+	if bp.planOnly {
+		return false
+	}
+	workDir := strings.TrimSpace(plannedWorkDir)
+	if workDir == "" {
+		resolved, err := resolveConfiguredWorkDirPath(bp.cityPath, bp.cityName, qualifiedInstance, cfgAgent, bp.rigs)
+		if err != nil {
+			fmt.Fprintf(bp.stderr, "buildDesiredState: pool %q: terminal-cooldown work dir unresolved: %v (fail-open, fresh create allowed)\n", qualifiedInstance, err) //nolint:errcheck
+			return false
+		}
+		workDir = resolved
+	}
+	if strings.TrimSpace(workDir) == "" {
+		return false
+	}
+	failedAt, found, err := sessionFrontDoor(bp.beadStore).LatestEphemeralTerminalFailure(template, workDir, decisionTime.Add(poolTerminalCreateClockSkew))
+	if err != nil {
+		fmt.Fprintf(bp.stderr, "buildDesiredState: pool %q: terminal-cooldown history query failed: %v (fail-open, fresh create allowed)\n", qualifiedInstance, err) //nolint:errcheck
+		return false
+	}
+	return found && decisionTime.Sub(failedAt) < poolTerminalCreateCooldown
+}
+
 // poolSessionCreateFairShareCounter rotates scarce create tokens across
 // contending pools so stable template sort order does not always win.
 var poolSessionCreateFairShareCounter atomic.Uint64
@@ -652,6 +707,34 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			"beads":   len(assignedWorkBeads),
 			"partial": storePartial,
 		})
+		if !storePartial {
+			readerForIndex := func(index int) beads.LiveReader {
+				if index >= len(assignedWorkStores) || assignedWorkStores[index] == nil {
+					return nil
+				}
+				return beads.LiveFor(assignedWorkStores[index])
+			}
+			var assignedWorkIndexes []int
+			assignedWorkBeads, assignedWorkIndexes, assignedWorkStoreRefs, readyAssigned = refreshDrainAckedOrExitedClaimedWorkForDemand(
+				cfg,
+				sp,
+				assignedWorkBeads,
+				readerForIndex,
+				assignedWorkStoreRefs,
+				readyAssigned,
+				sessionBeads,
+				stderr,
+			)
+			if assignedWorkIndexes != nil {
+				refreshedStores := make([]beads.Store, len(assignedWorkIndexes))
+				for i, index := range assignedWorkIndexes {
+					if index < len(assignedWorkStores) {
+						refreshedStores[i] = assignedWorkStores[index]
+					}
+				}
+				assignedWorkStores = refreshedStores
+			}
+		}
 		if storePartial {
 			fmt.Fprintf(stderr, "assignedWorkBeads: PARTIAL — store query failed, drain decisions suppressed\n") //nolint:errcheck
 		}
@@ -801,7 +884,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			fmt.Fprintf(stderr, "buildDesiredState: pool %q trigger bead %s: %v (naming no seat for it)\n", refused.Template, refused.WorkBeadID, refused.err()) //nolint:errcheck
 		}
 		subPhaseStart = trace.demandNow()
-		poolWorkBeads := filterAssignedWorkBeadsForPoolDemand(cfg, cityPath, store, sessionBeads.OpenInfos(), assignedWorkBeads, assignedWorkStoreRefs)
+		poolWorkBeads, poolWorkRefs := filterAssignedWorkBeadsForPoolDemand(cfg, cityPath, store, sessionBeads.OpenInfos(), assignedWorkBeads, assignedWorkStoreRefs)
 		bp.assignedWorkBeads = poolWorkBeads
 		bp.poolScaleCheckPartialTemplates = poolScaleCheckPartialTemplates
 		bp.providerHealthSnapshot = loadProviderHealthSnapshot(cityPath)
@@ -811,6 +894,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		poolDesiredStates := computePoolDesiredStatesParkedAt(
 			cfg,
 			poolWorkBeads,
+			readyAssignedFlagsForBeads(readyAssigned, poolWorkBeads, poolWorkRefs),
 			sessionBeads.OpenInfos(),
 			scaleCheckCounts,
 			scaleCheckDemandByTemplate,
@@ -2646,6 +2730,20 @@ func mergeCollectedDemand(cfg *config.City, in collectedDemand) mergedDemand {
 	poolScaleCheckPartialTemplates := maps.Clone(in.CustomPartials)
 	var scaleCheckDemandByTemplate map[string]scaleCheckDemand
 	var nameRefusals []unplaceableName
+	// Templates that both DECLARED their custom scale_check authoritative and
+	// produced a clean answer on THIS pass. A template qualifies only if its
+	// check ran to completion: a partial (non-zero exit, timeout, unbuildable
+	// env) is explicitly NOT a clean zero, and keeps falling through to the
+	// cold-wake probe.
+	authoritativeScaleCheck := make(map[string]bool, len(in.CustomCounts))
+	for template := range in.CustomCounts {
+		if in.CustomPartials[template] {
+			continue
+		}
+		if agent := findAgentByTemplate(cfg, template); agent != nil && agent.ScaleCheckAuthoritative {
+			authoritativeScaleCheck[template] = true
+		}
+	}
 	if in.DefaultProbed {
 		defaultPartials := in.DefaultPartials
 		if len(in.NameOnlyTemplates) > 0 {
@@ -2672,8 +2770,43 @@ func mergeCollectedDemand(cfg *config.City, in collectedDemand) mergedDemand {
 			// A cold-pool wake probe only wakes the pool from zero; clamp its
 			// contribution to 1 so it never overrides a custom scale_check's
 			// authoritative count for the same template.
+			//
+			// Clamping alone does not deliver that promise. The merge below is
+			// a max(), so clamping to 1 stops the probe overriding a custom
+			// count of 2+ but NOT a custom count of 0: max(0,1) is 1. A custom
+			// check could therefore never answer "no demand" while its pool was
+			// cold, which is the only time this probe runs. The pool drained to
+			// zero, the next pass's probe woke it again, and the woken worker
+			// found the work its own check had already judged unactionable and
+			// drained: in production, 43 spawn/drain cycles in 40 minutes, about
+			// one cold start every 30s, for as long as the work stayed parked.
+			// The probe counts Ready() work matched on gc.routed_to, so it
+			// cannot see the pool-specific state the custom check exists to
+			// read.
+			//
+			// The probe is NOT wrong to raise a zero in general: a rig-scoped
+			// check cannot see work routed to it that lives in the city store,
+			// and without the probe such a pool would never wake at all
+			// (TestBuildDesiredState_ScaleFromZero_CrossRig). The two cases are
+			// told apart by whether the check reads the store the work is in,
+			// which only the city declaring the pool can know, so this is
+			// opt-in per agent via scale_check_authoritative, and every pool
+			// that does not set it keeps the previous behavior.
+			//
+			// A check that failed is still not a zero: it stays partial, falls
+			// through to the probe, and reports the probe's demand exactly as
+			// before (the existing partial-demand guard still decides whether a
+			// fresh session is created). Suppressing a wake on a count we do not
+			// trust would strand routed work with no claimant.
 			if in.ColdWakeTemplates[template] && count > 1 {
 				count = 1
+			}
+			// An authoritative check's count is the last word: the probe may name
+			// work for at most that many seats and never raises the count, so a clean
+			// 0 contributes nothing (mergeScaleCheckDemand ignores count <= 0) while a
+			// positive answer still carries the probe's work/worktree provenance.
+			if in.ColdWakeTemplates[template] && authoritativeScaleCheck[template] && count > scaleCheckCounts[template] {
+				count = scaleCheckCounts[template]
 			}
 			// An on_demand named-session backing template is a singleton: one pool
 			// slot is enough to drain N queued routed tasks sequentially. Clamp to
@@ -3521,8 +3654,18 @@ func appendAssignedUnique(dst *[]beads.Bead, stores *[]beads.Store, storeRefs *[
 // beads contribute to readyIDs (their assigned turn is genuinely actionable),
 // unlike the open-routed orphan-release pass.
 func appendOpenAssignedMoleculeWorkUnique(dst *[]beads.Bead, stores *[]beads.Store, storeRefs *[]string, readyIDs map[string]bool, beadList []beads.Bead, seen map[string]struct{}, store beads.Store, storeRef string) {
+	now := time.Now()
 	for _, b := range beadList {
 		if !isOpenAssignedMoleculeWork(b) {
+			continue
+		}
+		// A root hidden by a deferral (future defer_until, or an indefinite
+		// defer) is not an actionable turn. The hook already refuses a
+		// future defer_until (isFutureDeferredHookCandidate), and an
+		// indefinite defer is not claimable either, so counting it here as
+		// ready wake demand wakes the session for work it cannot claim
+		// (#7080).
+		if beads.IsDeferred(b, now) {
 			continue
 		}
 		if appendWorkUnique(dst, stores, storeRefs, b, seen, store, storeRef) {
@@ -4212,6 +4355,16 @@ func realizePoolDesiredSessionsAt(
 				return item
 			}
 			if plan != nil {
+				if poolTerminalCreateCooldownActive(bp, cfgAgent, poolState.Template, plan.qualifiedInstance, plan.metadata[beadmeta.LegacyWorkDirMetadataKey], poolDecisionTime) {
+					// The plan already claimed a slot and a create-budget
+					// token; give both back so this tick's other requests
+					// can use them.
+					bp.releasePoolSessionCreate()
+					delete(usedSlots, plan.slot)
+					fmt.Fprintf(stderr, "buildDesiredState: pool %q request: pool session create skipped: terminal cooldown active (fresh create blocked)\n", qualifiedName) //nolint:errcheck
+					item.skip = true
+					return item
+				}
 				item.plan = plan
 				item.slot = plan.poolSlot
 				return item

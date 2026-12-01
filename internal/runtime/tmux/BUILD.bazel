@@ -58,6 +58,7 @@ go_library(
         "//internal/runtime/programstatus",
         "//internal/sessionlog",
         "//internal/shellquote",
+        "//internal/userscope",
         "@org_golang_x_sync//singleflight",
     ] + select({
         "@rules_go//go/platform:android": [
@@ -81,6 +82,7 @@ go_test(
     srcs = [
         "activity_poke_integration_test.go",
         "activity_poke_test.go",
+        "adapter_orphan_scan_linux_test.go",
         "adapter_test.go",
         "adapter_unit_test.go",
         "agent_slice_test.go",
@@ -122,6 +124,9 @@ go_test(
         "liveness_absent_probe_test.go",
         "liveness_present_test.go",
         "main_test.go",
+        "nudge_auth_failure_test.go",
+        "nudge_auth_submit_integration_test.go",
+        "nudge_auth_submit_test.go",
         "nudge_busy_codex_test.go",
         "nudge_busy_defer_test.go",
         "nudge_claude_queued_cursor_test.go",
