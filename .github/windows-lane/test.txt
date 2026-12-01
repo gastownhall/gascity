@@ -1,3 +1,5 @@
 ./internal/credentialprovider
 ./internal/genshell/...
 ./internal/processgroup
+./internal/execenv
+./internal/mail/exec
