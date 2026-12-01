@@ -73,6 +73,8 @@ func runWorkerRole(kind string) int {
 	switch kind {
 	case "orphans":
 		return workerOrphans()
+	case "execwait":
+		return workerExecWait()
 	default:
 		fmt.Fprintf(os.Stderr, "unknown worker kind %q\n", kind)
 		return 2
@@ -108,6 +110,49 @@ func workerOrphans() int {
 	}
 	fmt.Println("ready")
 	_, _ = io.Copy(io.Discard, os.Stdin)
+	return 0
+}
+
+// execWaitRuns is how many children a waiting worker runs and waits on.
+const execWaitRuns = 200
+
+// workerExecWait runs execWaitRuns children through os/exec while orphans
+// it keeps releasing are reaped by the init, and fails unless every Wait
+// returns the child's own exit status 3.
+func workerExecWait() int {
+	stop := make(chan struct{})
+	churned := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				churned <- nil
+				return
+			default:
+			}
+			if _, err := releaseOrphan("true"); err != nil {
+				churned <- err
+				return
+			}
+		}
+	}()
+	failures := 0
+	for i := range execWaitRuns {
+		err := exec.Command("sh", "-c", "exit 3").Run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 3 {
+			failures++
+			fmt.Fprintf(os.Stderr, "run %d: Wait = %v, want exit status 3\n", i, err)
+		}
+	}
+	close(stop)
+	if err := <-churned; err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	if failures > 0 {
+		return 1
+	}
 	return 0
 }
 
@@ -258,5 +303,14 @@ func TestRunReapsAdoptedOrphans(t *testing.T) {
 	}
 	if code := h.finish(t); code != 0 {
 		t.Fatalf("init exit code = %d, want 0\nstderr:\n%s", code, h.stderr)
+	}
+}
+
+// The init's reaping never takes an exit status from the worker's own
+// os/exec children: while orphans churn, every Wait sees its child's status.
+func TestRunWorkerExecWaitKeepsExitStatus(t *testing.T) {
+	h := startInit(t, "execwait")
+	if code := h.finish(t); code != 0 {
+		t.Fatalf("init exit code = %d, want 0: a worker Wait lost its child's status\nstderr:\n%s", code, h.stderr)
 	}
 }
