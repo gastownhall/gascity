@@ -229,3 +229,63 @@ func TestConvoyStatusJSONRunReportsCommandFailedOnLocalTimeout(t *testing.T) {
 	}
 	waitForAbandonedLocalRead(t, release, abandoned)
 }
+
+// TestConvoyStatusLocalLegMatchesDirectReadBytes pins #5715, AC-4: on a healthy
+// local store holding a convoy with a member, the routed local leg's stdout and
+// stderr are byte-identical, with and without --json and with GC_DEBUG unset,
+// to running openConvoyStoreByIDAt followed by doConvoyStatusWithJSON directly on
+// the same city — the deadline watchdog and the gated writers add no route,
+// timing or deadline text to a healthy read. It is a pin by construction: it
+// guards the healthy-path bytes against every deadline change that follows.
+func TestConvoyStatusLocalLegMatchesDirectReadBytes(t *testing.T) {
+	cityPath := writeConvoyTestCity(t)
+	t.Setenv("GC_DEBUG", "")
+
+	mem := beads.NewMemStore()
+	convoy, err := mem.Create(beads.Bead{Title: "cv", Type: "convoy"})
+	if err != nil {
+		t.Fatalf("seed convoy: %v", err)
+	}
+	if _, err := mem.Create(beads.Bead{Title: "member", Type: "task", ParentID: convoy.ID}); err != nil {
+		t.Fatalf("seed member: %v", err)
+	}
+
+	restoreFactory := openStoreFactoryForCity
+	openStoreFactoryForCity = func(_ context.Context, _ beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
+		return beads.StoreOpenResult{Store: mem}, nil
+	}
+	t.Cleanup(func() { openStoreFactoryForCity = restoreFactory })
+
+	for _, tt := range []struct {
+		name    string
+		jsonOut bool
+	}{
+		{"text", false},
+		{"json", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var routeOut, routeErr bytes.Buffer
+			routeCode := routeConvoyStatus(cityPath, convoy.ID, nil, "controller-down", tt.jsonOut, &routeOut, &routeErr)
+			if routeCode != 0 {
+				t.Fatalf("routeConvoyStatus exit = %d (stdout=%q stderr=%q)", routeCode, routeOut.String(), routeErr.String())
+			}
+
+			var directOut, directErr bytes.Buffer
+			store, openCode := openConvoyStoreByIDAt(context.Background(), nil, convoy.ID, cityPath, &directErr, "gc convoy status")
+			if store == nil {
+				t.Fatalf("direct openConvoyStoreByIDAt exit = %d (stderr=%q)", openCode, directErr.String())
+			}
+			directCode := doConvoyStatusWithJSON(context.Background(), nil, store, []string{convoy.ID}, tt.jsonOut, &directOut, &directErr)
+
+			if routeCode != directCode {
+				t.Errorf("exit codes differ: route = %d, direct = %d", routeCode, directCode)
+			}
+			if !bytes.Equal(routeOut.Bytes(), directOut.Bytes()) {
+				t.Errorf("stdout bytes differ:\nrouted:  %q\ndirect:  %q", routeOut.String(), directOut.String())
+			}
+			if !bytes.Equal(routeErr.Bytes(), directErr.Bytes()) {
+				t.Errorf("stderr bytes differ:\nrouted: %q\ndirect: %q", routeErr.String(), directErr.String())
+			}
+		})
+	}
+}
