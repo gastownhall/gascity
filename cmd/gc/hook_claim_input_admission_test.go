@@ -247,3 +247,107 @@ func TestHookClaimClaimsAStepWhoseInputIsOpenOrInProgress(t *testing.T) {
 		})
 	}
 }
+
+// TestHookClaimRetiresASettledInputWorkflowBeforeAdmission pins AC-12: a
+// workflow whose input is settled — every tracked member closed, or its input
+// convoy purged from every store — is retired by the done-check before the
+// input gate judges the step, even when a member carries a hold label. The
+// complete input closes the root and open steps skipped, the purged one fails
+// them hard, the finished step keeps its outcome, nothing is claimed and the
+// hook drains no_work, as at base.
+func TestHookClaimRetiresASettledInputWorkflowBeforeAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		seed   func(t *testing.T, store beads.Store) string
+		assert func(t *testing.T, store beads.Store, w purgedInputWorkflow, stderr string)
+	}{{
+		name: "complete input",
+		seed: func(t *testing.T, store beads.Store) string {
+			member, err := store.Create(beads.Bead{Title: "held input", Type: "task", Labels: []string{beadmeta.HoldExternalLabel}})
+			if err != nil {
+				t.Fatalf("create member: %v", err)
+			}
+			if _, err := store.CloseAll([]string{member.ID}, nil); err != nil {
+				t.Fatalf("close member: %v", err)
+			}
+			conv, err := store.Create(beads.Bead{Title: "input convoy", Type: "convoy"})
+			if err != nil {
+				t.Fatalf("create convoy: %v", err)
+			}
+			if err := store.DepAdd(conv.ID, member.ID, "tracks"); err != nil {
+				t.Fatalf("track member: %v", err)
+			}
+			return conv.ID
+		},
+		assert: func(t *testing.T, store beads.Store, w purgedInputWorkflow, stderr string) {
+			for _, id := range []string{w.root.ID, w.open.ID, w.active.ID} {
+				got, err := store.Get(id)
+				if err != nil {
+					t.Fatalf("get %s: %v", id, err)
+				}
+				if got.Status != "closed" || got.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped {
+					t.Errorf("%s status=%q gc.outcome=%q, want closed skipped", id, got.Status, got.Metadata[beadmeta.OutcomeMetadataKey])
+				}
+			}
+			if !strings.Contains(stderr, "input convoy work is already terminal") {
+				t.Errorf("stderr = %q, want the complete-input skip", stderr)
+			}
+		},
+	}, {
+		name: "purged input",
+		seed: func(t *testing.T, store beads.Store) string {
+			member, err := store.Create(beads.Bead{Title: "held input", Type: "task", Labels: []string{beadmeta.HoldExternalLabel}})
+			if err != nil {
+				t.Fatalf("create member: %v", err)
+			}
+			conv, err := store.Create(beads.Bead{Title: "input convoy", Type: "convoy"})
+			if err != nil {
+				t.Fatalf("create convoy: %v", err)
+			}
+			if err := store.DepAdd(conv.ID, member.ID, "tracks"); err != nil {
+				t.Fatalf("track member: %v", err)
+			}
+			if err := store.Delete(conv.ID); err != nil {
+				t.Fatalf("purge convoy: %v", err)
+			}
+			return conv.ID
+		},
+		assert: func(t *testing.T, store beads.Store, w purgedInputWorkflow, stderr string) {
+			assertPurgeRetired(t, store, w.root.ID, w.open.ID, w.active.ID)
+			if !strings.Contains(stderr, "no longer exists in any store") {
+				t.Errorf("stderr = %q, want the purged-input failure", stderr)
+			}
+		},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityDir, cfg := purgeProofCity(t, "")
+			store := openPurgeProofStore(t, cityDir)
+			w := seedPurgedInputWorkflow(t, store, tc.seed(t, store))
+			ops, claimed := purgeClaimOps(t, cityDir, cfg, store, []beads.Bead{w.open})
+
+			var stdout, stderr bytes.Buffer
+			code := doHookClaim("query", cityDir, hookClaimOptions{
+				Assignee:           "worker-1",
+				IdentityCandidates: []string{"worker-1"},
+				RouteTargets:       []string{"worker"},
+				DrainAck:           true,
+				JSON:               true,
+			}, ops, &stdout, &stderr)
+
+			if code != 0 {
+				t.Fatalf("doHookClaim = %d, want 0 (stderr=%q)", code, stderr.String())
+			}
+			if len(*claimed) != 0 {
+				t.Fatalf("claimed %v; the workflow's input is settled", *claimed)
+			}
+			if !strings.Contains(stdout.String(), `"reason":"no_work"`) {
+				t.Fatalf("stdout = %q, want no_work drain", stdout.String())
+			}
+			if strings.Contains(stderr.String(), "not claiming") {
+				t.Fatalf("stderr = %q: the input gate judged a step the done-check retires", stderr.String())
+			}
+			tc.assert(t, store, w, stderr.String())
+			assertFinishedOutcomeKept(t, store, w.finished.ID)
+		})
+	}
+}
