@@ -506,6 +506,90 @@ func TestRetryHardFailSparesIndependentSinkAndTeardown(t *testing.T) {
 	})
 }
 
+// TestScopedRetryHardFailKeepsAbortScope pins that a retry control inside a
+// scope keeps today's abort_scope behavior (AC-6): the predicate stops the
+// new downstream skip at the scope_ref, and the terminal close flows into
+// the scope settle, which aborts the control's open scope siblings with the
+// scope's own skip reason. Beads outside the scope are left untouched: the
+// closed control's unscoped dependents stay open for the scope machinery's
+// callers, and nothing carries the new retry hard-fail reason.
+func TestScopedRetryHardFailKeepsAbortScope(t *testing.T) {
+	t.Parallel()
+
+	store := beads.NewMemStore()
+	g := buildRetryHardFailWorkflow(t, store, retryHardFailSpec{
+		draftScopeRef: "body",
+		draftOnFail:   "abort_scope",
+	})
+	root := g.root
+	// The scope body is a sink the finalizer gates on.
+	body := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "body scope",
+		Type:  "task",
+		Metadata: map[string]string{
+			"gc.kind":         beadmeta.KindScope,
+			"gc.root_bead_id": root.ID,
+			"gc.step_ref":     "demo.body",
+			"gc.scope_role":   beadmeta.ScopeRoleBody,
+			"gc.on_fail":      "abort_scope",
+		},
+	})
+	mustDepAdd(t, store, g.finalizer.ID, body.ID, "blocks")
+	// A sibling member of the same scope the abort must skip.
+	impl := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "impl",
+		Type:  "task",
+		Metadata: map[string]string{
+			"gc.root_bead_id": root.ID,
+			"gc.step_ref":     "demo.impl",
+			"gc.scope_ref":    "body",
+			"gc.on_fail":      "abort_scope",
+		},
+	})
+
+	opts := ProcessOptions{Work: beadstest.Work(store)}
+	result, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, g.draft.ID), opts)
+	if err != nil {
+		t.Fatalf("ProcessControl(retry): %v", err)
+	}
+	// The exhausted transient control settles through the "fail" action, and
+	// its Skipped count is the scope abort's alone (impl) — the new retry
+	// hard-fail skip contributes nothing inside a scope.
+	if !result.Processed || result.Action != "fail" {
+		t.Fatalf("retry result = %+v, want processed action %q", result, "fail")
+	}
+	if result.Skipped != 1 {
+		t.Fatalf("retry result.Skipped = %d, want 1 (the scope abort skipped impl, the retry skip fired)", result.Skipped)
+	}
+
+	// The control closed terminally hard-failed, inside its scope.
+	requireClosedOutcome(t, store, g.draft.ID, map[string]string{
+		"gc.outcome":           beadmeta.OutcomeFail,
+		"gc.final_disposition": beadmeta.DispositionHardFail,
+	})
+	// The scope settle asserted itself: the sibling closed skipped with the
+	// scope's abort reason and the body closed fail — not the new retry
+	// hard-fail reason.
+	requireClosedOutcome(t, store, impl.ID, map[string]string{
+		"gc.outcome":   beadmeta.OutcomeSkipped,
+		"close_reason": scopeAbortSkippedCloseReason,
+	})
+	requireClosedOutcome(t, store, body.ID, map[string]string{
+		"gc.outcome": beadmeta.OutcomeFail,
+	})
+	// The unscoped dependents and the rest of the workflow are untouched by
+	// the new skip path: nothing else closed and no bead carries the new
+	// reason.
+	for id, bead := range map[string]beads.Bead{
+		"review": g.review, "publish": g.publish, "finalizer": g.finalizer, "root": root,
+	} {
+		requireOpen(t, store, bead.ID)
+		if got := mustGetBead(t, store, bead.ID).Metadata["close_reason"]; got == retryHardFailSkippedCloseReason {
+			t.Errorf("%s carries the retry hard-fail skip reason %q, want the abort_scope path untouched", id, got)
+		}
+	}
+}
+
 // TestRetryHardFailFinalizesWorkflowFailed drives AC-1's workflow through
 // serve-style cycles to quiescence (AC-2): after the draft control
 // hard-failed and skipped its downstream cone, the finalizer settles, the
