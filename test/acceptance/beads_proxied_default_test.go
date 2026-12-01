@@ -921,6 +921,12 @@ func TestBeadsProxiedDefaultInit(t *testing.T) {
 		assertFreshInitNeverForcesBdInit(t, p.bdCalls.Invocations(), p.bdCalls.Describe())
 	})
 
+	t.Run("bd-front-door", func(t *testing.T) {
+		// The store a fresh default init leaves behind takes writes and
+		// serves them back through gc's bd front door.
+		p.createBead(t)
+	})
+
 	t.Run("doctor-green", func(t *testing.T) {
 		assertDoctorGreen(t, p.city, "a fresh proxied city")
 		assertDoctorReportsBdOwnedProxiedStore(t, p.city, "a fresh proxied city")
