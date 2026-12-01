@@ -284,6 +284,18 @@ func (p *planner) observeWorktreeRefusals(trace []allocTraceRecord) {
 	p.obs.worktreeRefused = refused
 }
 
+// observeRoutedWorkUncounted records one agent.routed_work_uncounted event
+// per gap the pass's decide found, every pass the gap stands, as legacy's
+// fresh build does.
+func (p *planner) observeRoutedWorkUncounted(gaps []RoutedWorkUncountedGap, now time.Time) {
+	if p.rec == nil {
+		return
+	}
+	for _, ev := range routedWorkUncountedEvents(gaps, now) {
+		p.record(ev)
+	}
+}
+
 // escalateStop is D6's stop-outstanding alert for row, whose signaled stop
 // is outstanding: session.drain_stop_escalated, in legacy's payload shape
 // (recordDrainAckEscalation) with reason stop_outstanding/<the stop verb's
