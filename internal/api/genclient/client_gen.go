@@ -540,6 +540,21 @@ func (e EventRotateArchiveCompressionStatus) Valid() bool {
 	}
 }
 
+// Defines values for EventStreamResetEventReason.
+const (
+	CursorAhead EventStreamResetEventReason = "cursor_ahead"
+)
+
+// Valid indicates whether the value is a known member of the EventStreamResetEventReason enum.
+func (e EventStreamResetEventReason) Valid() bool {
+	switch e {
+	case CursorAhead:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for OpsRecordingDegradedPayloadGate.
 const (
 	OpsContent   OpsRecordingDegradedPayloadGate = "ops.content"
@@ -3445,6 +3460,24 @@ type EventStreamEnvelope struct {
 	Type             string                   `json:"type"`
 	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
 }
+
+// EventStreamResetEvent defines model for EventStreamResetEvent.
+type EventStreamResetEvent struct {
+	// HeadSeq The city event log's head when the stream resumed.
+	HeadSeq int64 `json:"head_seq"`
+
+	// Reason Why the cursor could not be honored. Clients must treat an unknown reason as a generic reset.
+	Reason EventStreamResetEventReason `json:"reason"`
+
+	// RequestedSeq The resume cursor the client sent.
+	RequestedSeq int64 `json:"requested_seq"`
+
+	// ResumeSeq Delivery continues after this seq; adopt it as the resume cursor.
+	ResumeSeq int64 `json:"resume_seq"`
+}
+
+// EventStreamResetEventReason Why the cursor could not be honored. Clients must treat an unknown reason as a generic reset.
+type EventStreamResetEventReason string
 
 // ExecutionClaimWindowExpiredPayload defines model for ExecutionClaimWindowExpiredPayload.
 type ExecutionClaimWindowExpiredPayload struct {

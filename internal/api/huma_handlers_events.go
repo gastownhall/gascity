@@ -356,6 +356,7 @@ func (s *Server) streamEvents(hctx huma.Context, input *EventStreamInput, send s
 	ctx := hctx.Context()
 	ep := s.state.EventProvider()
 	afterSeq := input.resolveAfterSeq()
+	var gap *events.ResumeGap
 	if strings.TrimSpace(input.LastEventID) == "" && strings.TrimSpace(input.AfterSeq) == "" {
 		// Head-start (no resume cursor): stream from now. Fail closed on a
 		// LatestSeq error rather than fall through to afterSeq=0, which Watch now
@@ -368,6 +369,26 @@ func (s *Server) streamEvents(hctx huma.Context, input *EventStreamInput, send s
 			return
 		}
 		afterSeq = seq
+	} else {
+		// Resume: a cursor the log cannot honor (above its head, as after the
+		// log was recreated) resumes from the head with a stream_reset frame,
+		// rather than silently dropping every event up to the stale cursor.
+		// Fail closed on a planning error like the head-start path; never fall
+		// back to the unchecked cursor.
+		plan, err := events.PlanResume(ep, afterSeq)
+		if err != nil {
+			log.Printf("api: events-stream: refusing resume: %v", err)
+			return
+		}
+		afterSeq, gap = plan.AfterSeq, plan.Gap
+	}
+	var reset EventStreamResetEvent
+	if gap != nil {
+		var err error
+		if reset, err = eventStreamResetFrom(*gap); err != nil {
+			log.Printf("api: events-stream: refusing resume: %v", err)
+			return
+		}
 	}
 	watcher, err := ep.Watch(ctx, afterSeq)
 	if err != nil {
@@ -376,6 +397,15 @@ func (s *Server) streamEvents(hctx huma.Context, input *EventStreamInput, send s
 	}
 	defer watcher.Close() //nolint:errcheck
 	flushSSEHeaders(hctx)
+	if gap != nil {
+		log.Printf("api: events-stream: resume reset reason=%s requested_seq=%d resume_seq=%d head_seq=%d",
+			gap.Reason, gap.RequestedSeq, gap.ResumeSeq, gap.HeadSeq)
+		// The id re-anchors an EventSource client's Last-Event-ID at the
+		// resume seq; seq 0 (an empty log) emits no id line, as for every frame.
+		if err := send(sse.Message{ID: int(gap.ResumeSeq), Data: reset}); err != nil {
+			return
+		}
+	}
 
 	keepalive := time.NewTicker(sseKeepalive)
 	defer keepalive.Stop()

@@ -560,7 +560,8 @@ func (sm *SupervisorMux) registerCityRoutes() {
 			runtimeSample: eventStreamEnvelope{},
 			schemaSample:  typedEventStreamEnvelopeSchema{},
 		},
-		"heartbeat": HeartbeatEvent{},
+		"heartbeat":    HeartbeatEvent{},
+		"stream_reset": EventStreamResetEvent{},
 	},
 		sseCityPrecheck(sm, (*Server).checkEventStream),
 		sseCityStream(sm, (*Server).streamEvents))

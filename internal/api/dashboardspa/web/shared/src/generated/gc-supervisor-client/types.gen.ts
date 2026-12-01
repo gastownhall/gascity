@@ -1531,6 +1531,25 @@ export type EventStreamEnvelope = {
     workflow?: WorkflowEventProjection;
 };
 
+export type EventStreamResetEvent = {
+    /**
+     * The city event log's head when the stream resumed.
+     */
+    head_seq: number;
+    /**
+     * Why the cursor could not be honored. Clients must treat an unknown reason as a generic reset.
+     */
+    reason: 'cursor_ahead';
+    /**
+     * The resume cursor the client sent.
+     */
+    requested_seq: number;
+    /**
+     * Delivery continues after this seq; adopt it as the resume cursor.
+     */
+    resume_seq: number;
+};
+
 export type ExecutionClaimWindowExpiredPayload = {
     bead_id: string;
     invocation_age_ms: number;
@@ -15659,6 +15678,20 @@ export type StreamEventsResponses = {
          * The event name.
          */
         event: 'heartbeat';
+        /**
+         * The event ID.
+         */
+        id?: number;
+        /**
+         * The retry time in milliseconds.
+         */
+        retry?: number;
+    } | {
+        data: EventStreamResetEvent;
+        /**
+         * The event name.
+         */
+        event: 'stream_reset';
         /**
          * The event ID.
          */
