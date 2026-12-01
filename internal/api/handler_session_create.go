@@ -481,7 +481,7 @@ func withSessionCreateMetadata(meta map[string]string, projectID string, optMeta
 	if projectID == "" && len(optMeta) == 0 {
 		return meta
 	}
-	out := make(map[string]string, len(meta)+len(optMeta)+1)
+	out := make(map[string]string)
 	maps.Copy(out, meta)
 	maps.Copy(out, optMeta)
 	if projectID != "" {

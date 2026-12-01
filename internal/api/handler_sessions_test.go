@@ -3047,23 +3047,15 @@ type blockingSetMetadataBatchStore struct {
 	shouldBlock func(map[string]string) bool
 	entered     chan struct{}
 	release     chan struct{}
-	// returned, when set, is closed once a blocked batch has reached Store.
-	returned     chan struct{}
-	once         sync.Once
-	returnedOnce sync.Once
+	once        sync.Once
 }
 
 func (s *blockingSetMetadataBatchStore) SetMetadataBatch(id string, kvs map[string]string) error {
-	if s.shouldBlock == nil || !s.shouldBlock(kvs) {
-		return s.Store.SetMetadataBatch(id, kvs)
+	if s.shouldBlock != nil && s.shouldBlock(kvs) {
+		s.once.Do(func() { close(s.entered) })
+		<-s.release
 	}
-	s.once.Do(func() { close(s.entered) })
-	<-s.release
-	err := s.Store.SetMetadataBatch(id, kvs)
-	if s.returned != nil {
-		s.returnedOnce.Do(func() { close(s.returned) })
-	}
-	return err
+	return s.Store.SetMetadataBatch(id, kvs)
 }
 
 // projectIDBatchBlocker holds every SetMetadataBatch that carries
@@ -3075,9 +3067,8 @@ func projectIDBatchBlocker(store beads.Store) *blockingSetMetadataBatchStore {
 			_, ok := kvs["real_world_app_project_id"]
 			return ok
 		},
-		entered:  make(chan struct{}),
-		release:  make(chan struct{}),
-		returned: make(chan struct{}),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
 	}
 }
 
@@ -3098,7 +3089,8 @@ func postAsyncSessionCreate(t *testing.T, fs *fakeState, h http.Handler, body st
 // TestHandleSessionCreateResultCarriesCreateMetadata: an async create's
 // project_id (and a provider's resolved opt_* keys) are on the session bead
 // when request.result.session.create is emitted, with no later metadata write
-// the result could race.
+// the result could race. project_id wins over the client's metadata key of the
+// same name, which lands with the same create.
 func TestHandleSessionCreateResultCarriesCreateMetadata(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -3110,13 +3102,13 @@ func TestHandleSessionCreateResultCarriesCreateMetadata(t *testing.T) {
 		{
 			name:      "agent",
 			state:     newSessionFakeState,
-			body:      `{"kind":"agent","name":"myrig/worker","alias":"sky","async":true,"project_id":"myrig"}`,
+			body:      `{"kind":"agent","name":"myrig/worker","alias":"sky","async":true,"project_id":"myrig","metadata":{"real_world_app_project_id":"client"}}`,
 			projectID: "myrig",
 		},
 		{
 			name:      "provider",
 			state:     newSessionFakeStateWithOptions,
-			body:      `{"kind":"provider","name":"test-agent","project_id":"alpha","options":{"permission_mode":"plan"}}`,
+			body:      `{"kind":"provider","name":"test-agent","project_id":"alpha","options":{"permission_mode":"plan"},"metadata":{"real_world_app_project_id":"client"}}`,
 			projectID: "alpha",
 			wantOpts:  map[string]string{"opt_permission_mode": "plan"},
 		},
@@ -3150,7 +3142,10 @@ func TestHandleSessionCreateResultCarriesCreateMetadata(t *testing.T) {
 
 // TestHandleSessionCreateProviderOptionsSurviveClientChangeAfterResult: a
 // permission-mode change the client makes after the create result is not
-// reverted by the create's own background work.
+// reverted by the create's own background work. The blocker holds any write
+// of the create's project_id until the client's change is in, and the options
+// are read only once the create's goroutine has finished, so a write the
+// create makes after its result always lands before the read.
 func TestHandleSessionCreateProviderOptionsSurviveClientChangeAfterResult(t *testing.T) {
 	fs := newSessionFakeStateWithOptions(t)
 	blocking := projectIDBatchBlocker(fs.cityBeadStore)
@@ -3179,11 +3174,7 @@ func TestHandleSessionCreateProviderOptionsSurviveClientChangeAfterResult(t *tes
 
 	close(blocking.release)
 	released = true
-	select {
-	case <-blocking.entered:
-		<-blocking.returned
-	default:
-	}
+	requestFinished(t, fs, success.RequestID)
 
 	bead, err := blocking.Get(id)
 	if err != nil {
@@ -3191,6 +3182,13 @@ func TestHandleSessionCreateProviderOptionsSurviveClientChangeAfterResult(t *tes
 	}
 	if got := bead.Metadata["opt_permission_mode"]; got != "auto-edit" {
 		t.Fatalf("opt_permission_mode = %q, want auto-edit (the client's change after the create result)", got)
+	}
+	overrides, err := session.ParseTemplateOverrides(bead.Metadata)
+	if err != nil {
+		t.Fatalf("ParseTemplateOverrides: %v", err)
+	}
+	if got := overrides["permission_mode"]; got != "auto-edit" {
+		t.Fatalf("template_overrides.permission_mode = %q, want auto-edit (the client's change after the create result)", got)
 	}
 }
 
