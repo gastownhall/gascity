@@ -1,3 +1,4 @@
 ./internal/credentialprovider
 ./internal/genshell/...
 ./internal/processgroup
+./internal/sling
