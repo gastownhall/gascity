@@ -1455,7 +1455,9 @@ func openConvoyStoreByIDAt(ctx context.Context, phase *localReadPhase, convoyID,
 		if err != nil {
 			return nil, err
 		}
-		localReadStoreOpened(phase, convoyID)
+		if err := localReadStoreOpened(ctx, phase, convoyID); err != nil {
+			return nil, errors.Join(err, closeBeadStoreHandle(store))
+		}
 		return store, nil
 	})
 	if err != nil {

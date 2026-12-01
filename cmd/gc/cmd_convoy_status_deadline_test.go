@@ -62,12 +62,17 @@ func blockedStoreFactory(t *testing.T, abandoned <-chan struct{}, late func() (b
 	return opens, release
 }
 
-// boundedConvoyStatusRun is one routeConvoyStatus call's result.
+// boundedConvoyStatusRun is one routeConvoyStatus call's result: its exit
+// code and what it had written when it returned. stdoutBuf and stderrBuf are
+// the writers themselves, for a test that checks what an abandoned leg writes
+// after the call returned.
 type boundedConvoyStatusRun struct {
-	code    int
-	stdout  string
-	stderr  string
-	elapsed time.Duration
+	code      int
+	stdout    string
+	stderr    string
+	elapsed   time.Duration
+	stdoutBuf *bytes.Buffer
+	stderrBuf *bytes.Buffer
 }
 
 // runConvoyStatusBounded runs route with fresh writers and fails the test when
@@ -80,7 +85,10 @@ func runConvoyStatusBounded(t *testing.T, route func(stdout, stderr io.Writer) i
 	go func() { done <- route(&stdout, &stderr) }()
 	select {
 	case code := <-done:
-		return boundedConvoyStatusRun{code: code, stdout: stdout.String(), stderr: stderr.String(), elapsed: time.Since(start)}
+		return boundedConvoyStatusRun{
+			code: code, stdout: stdout.String(), stderr: stderr.String(), elapsed: time.Since(start),
+			stdoutBuf: &stdout, stderrBuf: &stderr,
+		}
 	case <-time.After(convoyStatusTestDeadline + convoyStatusReturnSlack):
 		t.Fatalf("gc convoy status local leg did not return within %s of a %s deadline", convoyStatusReturnSlack, convoyStatusTestDeadline)
 		return boundedConvoyStatusRun{}
@@ -177,5 +185,79 @@ func TestConvoyStatusLocalLegTimesOutOnBlockedMemberListing(t *testing.T) {
 	}
 	if want := "while listing members of " + convoy.ID; !strings.Contains(got.stderr, want) {
 		t.Errorf("stderr missing %q:\n%s", want, got.stderr)
+	}
+}
+
+// lateStore is the store a blocked open hands back after the deadline. It
+// counts the reads and closes it receives.
+type lateStore struct {
+	*beads.MemStore
+	gets   atomic.Int32
+	closed atomic.Bool
+}
+
+func (s *lateStore) Get(id string) (beads.Bead, error) {
+	s.gets.Add(1)
+	return s.MemStore.Get(id)
+}
+
+func (s *lateStore) CloseStore() error { //nolint:unparam // satisfies the CloseStore() error interface closeBeadStoreHandle asserts
+	s.closed.Store(true)
+	return nil
+}
+
+// TestConvoyStatusAbandonedLocalLegStaysInert pins that a local leg the
+// deadline abandoned does no more work when its blocked store open finally
+// returns: it opens no further candidate store, reads nothing from the late
+// store, releases it, and writes nothing after the timeout diagnostic.
+func TestConvoyStatusAbandonedLocalLegStaysInert(t *testing.T) {
+	cityPath := convoyCheckRigCity(t, `
+[[rigs]]
+name = "ops"
+path = "ops"
+prefix = "OP"
+`, "ops")
+	t.Setenv("GC_DEBUG", "")
+	abandoned := stubLocalReadDeadline(t)
+	late := &lateStore{MemStore: beads.NewMemStore()}
+	convoy, err := late.Create(beads.Bead{Title: "sprint", Type: "convoy"})
+	if err != nil {
+		t.Fatalf("seed convoy: %v", err)
+	}
+	opens, release := blockedStoreFactory(t, abandoned, func() (beads.StoreOpenResult, error) {
+		return beads.StoreOpenResult{Store: late}, nil
+	})
+
+	got := runConvoyStatusBounded(t, func(stdout, stderr io.Writer) int {
+		return routeConvoyStatus(cityPath, convoy.ID, nil, "controller-down", true, stdout, stderr)
+	})
+	if got.code != 1 {
+		t.Fatalf("exit = %d, want 1; stderr=%q", got.code, got.stderr)
+	}
+	if !strings.Contains(got.stderr, "while opening store ") {
+		t.Fatalf("the deadline did not fire inside the first store open:\n%s", got.stderr)
+	}
+
+	release()
+	select {
+	case <-abandoned:
+	case <-time.After(convoyStatusReturnSlack):
+		t.Fatal("the abandoned leg did not finish after its store open returned")
+	}
+
+	if n := opens.Load(); n != 1 {
+		t.Errorf("store opens = %d, want 1: the abandoned leg opened another candidate store", n)
+	}
+	if n := late.gets.Load(); n != 0 {
+		t.Errorf("late store reads = %d, want 0", n)
+	}
+	if !late.closed.Load() {
+		t.Error("the abandoned leg did not close the store its late open returned")
+	}
+	if after := got.stdoutBuf.String(); after != got.stdout {
+		t.Errorf("stdout grew after the timeout: %q", strings.TrimPrefix(after, got.stdout))
+	}
+	if after := got.stderrBuf.String(); after != got.stderr {
+		t.Errorf("stderr grew after the timeout: %q", strings.TrimPrefix(after, got.stderr))
 	}
 }
