@@ -298,6 +298,33 @@ func testDeps(cfg *config.City, sp runtime.Provider, runner SlingRunner) (slingD
 	}, newSlingTestStore()), &stdout, &stderr
 }
 
+// slingNudgeTestCity returns a temp city path for a sling-nudge test whose
+// nudge enqueue opens the city nudges-class store at that path (deliverSlingNudge,
+// #9520). GC_BEADS=file keeps the open on a file store under the temp dir; the
+// default bd provider runs the managed-dolt lifecycle for the bare temp city, and
+// on macOS starts a dolt sql-server nothing stops (ga-7is17mto). The registered
+// cleanup fails the test if the managed-dolt lifecycle ran for the city anyway.
+func slingNudgeTestCity(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Cleanup(func() { assertNoManagedDoltLifecycle(t, dir) })
+	return dir
+}
+
+// assertNoManagedDoltLifecycle fails t when the bd provider's managed-dolt
+// lifecycle ran for cityPath: it materializes .gc/scripts/gc-beads-bd.sh and
+// .gc/runtime/packs/dolt/ there.
+func assertNoManagedDoltLifecycle(t *testing.T, cityPath string) {
+	t.Helper()
+	for _, rel := range []string{filepath.Join(".gc", "runtime", "packs", "dolt"), filepath.Join(".gc", "scripts", "gc-beads-bd.sh")} {
+		if _, err := os.Stat(filepath.Join(cityPath, rel)); err == nil {
+			t.Errorf("sling nudge ran the bd provider's managed-dolt lifecycle for test city %s (%s exists); its nudge store must stay on GC_BEADS=file", cityPath, rel)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("stat %s: %v", rel, err)
+		}
+	}
+}
+
 //nolint:unused // retained for future sling path-resolution scenarios
 func writeSlingTestCity(t *testing.T, cityDir, content string) {
 	t.Helper()
@@ -1061,7 +1088,7 @@ func TestDoSlingNudgeFixedAgent(t *testing.T) {
 	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir()
+	deps.CityPath = slingNudgeTestCity(t)
 	prev := startNudgePoller
 	startNudgePoller = func(_, _, _ string) error { return nil }
 	t.Cleanup(func() { startNudgePoller = prev })
@@ -1095,7 +1122,7 @@ func TestDoSlingNudgeNoSession(t *testing.T) {
 	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir() // isolated path so poke doesn't hit real socket
+	deps.CityPath = slingNudgeTestCity(t) // isolated path so poke doesn't hit real socket
 	opts := testOpts(a, "BL-1")
 	opts.Nudge = true
 	code := doSling(opts, deps, nil, stdout, stderr)
@@ -1149,7 +1176,7 @@ func TestDoSlingNudgePoolMember(t *testing.T) {
 	}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir()
+	deps.CityPath = slingNudgeTestCity(t)
 	prev := startNudgePoller
 	startNudgePoller = func(_, _, _ string) error { return nil }
 	t.Cleanup(func() { startNudgePoller = prev })
@@ -1255,7 +1282,7 @@ func TestDoSlingNudgePoolBeadDerivedSession(t *testing.T) {
 	}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir()
+	deps.CityPath = slingNudgeTestCity(t)
 	if _, err := deps.Store.Create(beads.Bead{
 		Title:  "gascity/workflows.ollama-claude-3",
 		Type:   sessionBeadType,
@@ -1313,7 +1340,7 @@ func TestDoSlingNudgePoolUsesCityStoreForSessionBeads(t *testing.T) {
 	}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir()
+	deps.CityPath = slingNudgeTestCity(t)
 	writeSlingTestCity(t, deps.CityPath, "[workspace]\nname = \"test-city\"\n")
 	cityStore := beads.NewMemStore()
 	if _, err := cityStore.Create(beads.Bead{
@@ -1390,7 +1417,7 @@ func TestDoSlingNudgePoolMemberBindingQualifiedCityScope(t *testing.T) {
 	}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir()
+	deps.CityPath = slingNudgeTestCity(t)
 	if _, err := deps.Store.Create(beads.Bead{
 		Title:  "testpack.worker-1",
 		Type:   sessionBeadType,
@@ -4251,7 +4278,7 @@ func TestDoSlingBatchNudgeOnceAfterAll(t *testing.T) {
 	}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir()
+	deps.CityPath = slingNudgeTestCity(t)
 	prev := startNudgePoller
 	startNudgePoller = func(_, _, _ string) error { return nil }
 	t.Cleanup(func() { startNudgePoller = prev })
@@ -6360,7 +6387,7 @@ func TestBatchOnNudgeOnce(t *testing.T) {
 	}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir()
+	deps.CityPath = slingNudgeTestCity(t)
 	prev := startNudgePoller
 	startNudgePoller = func(_, _, _ string) error { return nil }
 	t.Cleanup(func() { startNudgePoller = prev })
