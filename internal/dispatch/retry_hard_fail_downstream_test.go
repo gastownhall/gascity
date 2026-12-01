@@ -479,3 +479,40 @@ func TestRetrySupersededAttemptDoesNotFailWorkflow(t *testing.T) {
 	requireClosedPass(t, store, rootID, "publish")
 	requireRootOutcome(t, store, rootID, beadmeta.OutcomePass)
 }
+
+// TestRetryHardFailSparesIndependentSinkAndTeardown: the hard-fail skip stays
+// inside the failed control's cone and off the teardown tail. An independent
+// sink keeps the finalizer pending until it closes, a teardown step that
+// needs a skipped step still runs, and the root then closes fail.
+func TestRetryHardFailSparesIndependentSinkAndTeardown(t *testing.T) {
+	store := beads.NewMemStore()
+	rootID := cookRetryDownstream(t, store, retryDownstreamShape{maxAttempts: 1, onExhausted: beadmeta.DispositionHardFail, extras: true})
+	attempt := retryDownstreamStep(t, store, rootID, "draft.attempt.1")
+	work := draftAttemptFails(beadmeta.FailureClassTransient)
+	if err := updateMetadataAndClose(beadstest.Graph(store), attempt.ID, work(attempt)); err != nil {
+		t.Fatalf("closing attempt: %v", err)
+	}
+
+	serveReadyControls(t, store, rootID)
+
+	requireRetryHardFailSkipped(t, store, retryDownstreamStep(t, store, rootID, "review").ID)
+	requireRetryHardFailSkipped(t, store, retryDownstreamStep(t, store, rootID, "publish").ID)
+	for _, step := range []string{"lint", "cleanup"} {
+		if got := mustGetBead(t, store, retryDownstreamStep(t, store, rootID, step).ID); got.Status != "open" {
+			t.Fatalf("%s = status %q outcome %q, want open (not skipped):\n%s", step, got.Status, got.Metadata[beadmeta.OutcomeMetadataKey], memberReport(t, store, rootID))
+		}
+	}
+	finalizer := retryDownstreamStep(t, store, rootID, "workflow-finalize")
+	if _, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, finalizer.ID), ProcessOptions{}); !errors.Is(err, ErrControlPending) {
+		t.Fatalf("ProcessControl(workflow-finalize) with lint open = %v, want ErrControlPending", err)
+	}
+	if root := mustGetBead(t, store, rootID); root.Status == "closed" {
+		t.Fatalf("root closed %q while lint is open", root.Metadata[beadmeta.OutcomeMetadataKey])
+	}
+
+	driveRetryDownstream(t, store, rootID, work)
+
+	requireClosedPass(t, store, rootID, "lint")
+	requireClosedPass(t, store, rootID, "cleanup")
+	requireRootOutcome(t, store, rootID, beadmeta.OutcomeFail)
+}
