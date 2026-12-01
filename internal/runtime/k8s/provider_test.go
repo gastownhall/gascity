@@ -1,12 +1,15 @@
 package k8s
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -2013,7 +2016,7 @@ func TestStartSkipsStagingWhenPrebaked(t *testing.T) {
 				t.Error("prebaked Start should not touch .gc-workspace-ready")
 			}
 			// Should not see gc init
-			if len(c.cmd) >= 2 && c.cmd[0] == "gc" && c.cmd[1] == "init" {
+			if isPodCityInit(c.cmd) {
 				t.Error("prebaked Start should not run gc init")
 			}
 		}
@@ -2542,7 +2545,7 @@ func TestBuildPodServiceAccount(t *testing.T) {
 func TestInitCityInPodSkipsDolt(t *testing.T) {
 	fake := newFakeK8sOps()
 
-	err := initCityInPod(context.Background(), fake, "gc-mayor", "/city", "")
+	err := initCityInPod(context.Background(), fake, "gc-mayor", "/city", "", podLedgerIdentity{})
 	if err != nil {
 		t.Fatalf("initCityInPod: %v", err)
 	}
@@ -2636,7 +2639,7 @@ func TestInitCityInPodRemovesPartialCopyAfterUploadFailure(t *testing.T) {
 	uploadErr := errors.New("pod upload failed")
 	ops := &cleanupCaptureOps{fakeK8sOps: newFakeK8sOps(), cancel: cancel, uploadErr: uploadErr}
 
-	err := initCityInPod(ctx, ops, "gc-mayor", t.TempDir(), "")
+	err := initCityInPod(ctx, ops, "gc-mayor", t.TempDir(), "", podLedgerIdentity{})
 	if !errors.Is(err, uploadErr) {
 		t.Fatalf("initCityInPod error = %v, want %v", err, uploadErr)
 	}
@@ -2805,5 +2808,89 @@ func TestRelaunchFailsClosedWhenTheRemoteStageRecordFails(t *testing.T) {
 	}
 	if findExecCmd(fake, "respawn-pane") != nil {
 		t.Error("the agent was respawned into a pod that could not be marked")
+	}
+}
+
+func isPodBeadsInit(cmd []string) bool {
+	for _, arg := range cmd {
+		if strings.Contains(arg, "base64 -d") && strings.Contains(arg, ".beads") {
+			return true
+		}
+	}
+	return false
+}
+
+// TestStartFailsWhenPodBeadsInitFails pins that a staged pod whose ledger
+// binding cannot be written is removed, while a prebaked pod may self-heal.
+func TestStartFailsWhenPodBeadsInitFails(t *testing.T) {
+	initErr := errors.New("beads init failed")
+	for _, tc := range []struct {
+		name     string
+		prebaked bool
+		wantErr  bool
+	}{
+		{"staged", false, true},
+		{"prebaked", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeK8sOps()
+			fake.execFunc = func(_ string, cmd []string) (string, error) {
+				if isPodBeadsInit(cmd) {
+					return "", initErr
+				}
+				return "", nil
+			}
+			p := newProviderWithOps(fake)
+			p.postStartSettle = 0
+			p.prebaked = tc.prebaked
+			var warnings bytes.Buffer
+			p.stderr = &warnings
+			city := filepath.Join(t.TempDir(), "city")
+			cfg := runtime.Config{Command: "echo ready", WorkDir: city, Env: map[string]string{
+				"GC_CITY": city, "GC_AGENT": "test-worker", "GC_BEADS_PREFIX": "qa",
+				"GC_DOLT_HOST": "ledger.example.test", "GC_DOLT_PORT": "4406",
+			}}
+			err := p.Start(context.Background(), "gc-test-agent", cfg)
+			if tc.wantErr {
+				if !errors.Is(err, initErr) {
+					t.Fatalf("Start = %v, want %v", err, initErr)
+				}
+				if _, exists := fake.pods["gc-test-agent"]; exists {
+					t.Error("failed beads init left the pod running")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("prebaked Start = %v, want warning only", err)
+			}
+			if !strings.Contains(warnings.String(), "initBeadsInPod") {
+				t.Errorf("prebaked beads init failure was not reported: %q", &warnings)
+			}
+		})
+	}
+}
+
+// TestStagedStartRejectsCanonicalMetadataWithoutDatabase pins that a canonical
+// .beads/metadata.json that names no database is an error, not a guess.
+func TestStagedStartRejectsCanonicalMetadataWithoutDatabase(t *testing.T) {
+	city := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(city, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(city, ".beads", "metadata.json"), []byte(`{"project_id":"prj_x"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	cfg := runtime.Config{Command: "echo ready", WorkDir: city, Env: map[string]string{
+		"GC_CITY": city, "GC_AGENT": "test-worker", "GC_BEADS_PREFIX": "qa",
+		"GC_DOLT_HOST": "ledger.example.test", "GC_DOLT_PORT": "4406",
+	}}
+	err := p.Start(context.Background(), "gc-test-agent", cfg)
+	if err == nil || !strings.Contains(err.Error(), "dolt_database") {
+		t.Fatalf("Start = %v, want an error naming dolt_database", err)
+	}
+	if _, exists := fake.pods["gc-test-agent"]; exists {
+		t.Error("unusable canonical identity created a pod")
 	}
 }

@@ -551,7 +551,7 @@ calls = 1
 [[count]]
 path = "cmd/gc/cmd_start_drift_test.go"
 resource = "http_test_server"
-calls = 1
+calls = 2
 
 [[count]]
 path = "cmd/gc/cmd_start_drift_windows_test.go"
@@ -1030,8 +1030,8 @@ calls = 62
 [[count]]
 path = "cmd/gc/main_test.go"
 resource = "environment"
-calls = 6
-medium = 5
+calls = 7
+medium = 6
 
 [[count]]
 path = "cmd/gc/main_test.go"
@@ -1187,6 +1187,12 @@ calls = 2
 path = "cmd/gc/proc_environ_settled_test.go"
 resource = "subprocess"
 calls = 1
+
+[[count]]
+path = "cmd/gc/process_sweep_ancestor_linux_test.go"
+resource = "subprocess"
+calls = 1
+tagged = true
 
 [[count]]
 path = "cmd/gc/productmetrics_child_env_test.go"
@@ -2422,6 +2428,12 @@ resource = "subprocess"
 calls = 2
 
 [[count]]
+path = "internal/pidutil/subreaper_linux_test.go"
+resource = "subprocess"
+calls = 2
+tagged = true
+
+[[count]]
 path = "internal/pidutil/testcmd_unix_test.go"
 resource = "subprocess"
 calls = 2
@@ -2433,9 +2445,21 @@ calls = 2
 tagged = true
 
 [[count]]
-path = "internal/processgroup/processgroup_unix_test.go"
+path = "internal/processgroup/processgroup_darwin_test.go"
+resource = "fixed_sleep"
+calls = 1
+tagged = true
+
+[[count]]
+path = "internal/processgroup/processgroup_darwin_test.go"
 resource = "subprocess"
 calls = 1
+tagged = true
+
+[[count]]
+path = "internal/processgroup/processgroup_unix_test.go"
+resource = "subprocess"
+calls = 2
 
 [[count]]
 path = "internal/processgroup/processgroup_windows_test.go"
@@ -2452,7 +2476,7 @@ tagged = true
 [[count]]
 path = "internal/productmetrics/control_unix_test.go"
 resource = "fixed_sleep"
-calls = 1
+calls = 2
 
 [[count]]
 path = "internal/productmetrics/marker_protocol_unix_test.go"
@@ -2525,6 +2549,12 @@ calls = 1
 path = "internal/runtime/acp/lifecycle_lock_open_windows_test.go"
 resource = "subprocess"
 calls = 1
+tagged = true
+
+[[count]]
+path = "internal/runtime/acp/proctable_linux_test.go"
+resource = "subprocess"
+calls = 2
 tagged = true
 
 [[count]]
@@ -2673,6 +2703,12 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/runtime/k8s/hostenv_credentials_test.go"
+resource = "subprocess"
+calls = 1
+medium = 1
+
+[[count]]
 path = "internal/runtime/k8s/pod_prompt_test.go"
 resource = "subprocess"
 calls = 1
@@ -2761,9 +2797,14 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/runtime/runtimecapability/runner_onfirstop_unix_test.go"
+resource = "listener_helper"
+calls = 1
+
+[[count]]
 path = "internal/runtime/runtimecapability/runner_test.go"
 resource = "listener_helper"
-calls = 2
+calls = 1
 
 [[count]]
 path = "internal/runtime/runtimecontract/runner_test.go"
@@ -2863,6 +2904,11 @@ tagged = true
 
 [[count]]
 path = "internal/runtime/t3bridge/provider_test.go"
+resource = "http_test_server"
+calls = 1
+
+[[count]]
+path = "internal/runtime/t3bridge/write_deadline_test.go"
 resource = "http_test_server"
 calls = 1
 
@@ -3318,6 +3364,11 @@ calls = 4
 path = "scripts/makefile_cgo_test.go"
 resource = "subprocess"
 calls = 1
+
+[[count]]
+path = "scripts/makefile_go_list_guard_test.go"
+resource = "subprocess"
+calls = 2
 
 [[count]]
 path = "scripts/makefile_install_test.go"
