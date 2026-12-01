@@ -7,6 +7,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/formulatest"
 )
 
 // A worker that stops without finishing closes its step with
@@ -169,5 +170,108 @@ func TestBlockedStepWorkflowSettlesFailed(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestFanoutBehindBlockedSourceFailsWithoutExpanding pins that a fanout whose
+// same-workflow source closed blocked with no gc.outcome closes failed and
+// creates no child work: the blocked close is no output to expand.
+func TestFanoutBehindBlockedSourceFailsWithoutExpanding(t *testing.T) {
+	t.Parallel()
+	store := beads.NewMemStore()
+	workflow := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "workflow",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey: "workflow",
+			"gc.formula_contract":    "graph.v2",
+		},
+	})
+	source := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title:  "survey",
+		Type:   "task",
+		Status: "closed",
+		Metadata: withMetadata(map[string]string{
+			beadmeta.RootBeadIDMetadataKey: workflow.ID,
+			beadmeta.StepRefMetadataKey:    "demo.survey",
+		}, blockedClose("", "")),
+	})
+	fanout := mustCreateWorkflowBead(t, store, beads.Bead{
+		Title: "Expand fanout for survey",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.KindMetadataKey:       beadmeta.KindFanout,
+			beadmeta.RootBeadIDMetadataKey: workflow.ID,
+			beadmeta.ControlForMetadataKey: "demo.survey",
+			beadmeta.ForEachMetadataKey:    "output.items",
+			"gc.bond":                      "expansion-review",
+		},
+	})
+	mustDepAdd(t, store, fanout.ID, source.ID, "blocks")
+	before, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
+	if err != nil {
+		t.Fatalf("listing beads: %v", err)
+	}
+
+	result, err := ProcessControl(beadstest.Graph(store), fanout, ProcessOptions{Work: beadstest.Work(store), FormulaSearchPaths: []string{t.TempDir()}})
+	if err != nil {
+		t.Fatalf("ProcessControl(fanout): %v", err)
+	}
+	if !result.Processed || result.Action != "fanout-fail" || result.Created != 0 {
+		t.Fatalf("result = %+v, want processed fanout-fail with nothing created", result)
+	}
+	fanoutAfter := mustGetBead(t, store, fanout.ID)
+	if fanoutAfter.Status != "closed" || fanoutAfter.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
+		t.Fatalf("fanout = status %q outcome %q, want closed/fail", fanoutAfter.Status, fanoutAfter.Metadata[beadmeta.OutcomeMetadataKey])
+	}
+	after, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
+	if err != nil {
+		t.Fatalf("listing beads: %v", err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("fanout behind a blocked source created %d beads", len(after)-len(before))
+	}
+}
+
+// TestDrainBehindBlockedPredecessorFailsWithoutMintingWork pins that a drain
+// behind a same-workflow predecessor closed blocked with no gc.outcome closes
+// failed, naming the predecessor, and mints no unit convoys, item roots or
+// member reservations.
+func TestDrainBehindBlockedPredecessorFailsWithoutMintingWork(t *testing.T) {
+	formulatest.EnableV2ForTest(t)
+	dir := t.TempDir()
+	writeDrainItemFormula(t, dir)
+	fx := seedDrainBehindPredecessor(t, blockedClose("", ""))
+
+	result, err := ProcessControl(beadstest.Graph(fx.store), mustGetBead(t, fx.store, fx.drain.ID), ProcessOptions{Work: beadstest.Work(fx.store), FormulaSearchPaths: []string{dir}})
+	if err != nil {
+		t.Fatalf("ProcessControl(drain behind blocked predecessor): %v", err)
+	}
+	if result.Action != drainPredecessorFailedAction || result.Created != 0 {
+		t.Fatalf("result = %+v, want %s with nothing created", result, drainPredecessorFailedAction)
+	}
+	minted, err := fx.store.ListByMetadata(map[string]string{"gc.drain_control_id": fx.drain.ID}, 0, beads.IncludeClosed)
+	if err != nil {
+		t.Fatalf("ListByMetadata(gc.drain_control_id): %v", err)
+	}
+	if len(minted) != 0 {
+		t.Fatalf("drain minted %d unit convoys/item roots behind a blocked predecessor", len(minted))
+	}
+	for _, memberID := range fx.memberIDs {
+		if got := mustGetBead(t, fx.store, memberID).Metadata["gc.exclusive_drain_reservation"]; got != "" {
+			t.Fatalf("member %s reservation = %q, want none", memberID, got)
+		}
+	}
+	drain := mustGetBead(t, fx.store, fx.drain.ID)
+	if drain.Status != "closed" {
+		t.Fatalf("drain status = %q, want closed", drain.Status)
+	}
+	for key, want := range map[string]string{
+		beadmeta.OutcomeMetadataKey:        beadmeta.OutcomeFail,
+		beadmeta.FailureSubjectMetadataKey: fx.predecessor.ID,
+	} {
+		if got := drain.Metadata[key]; got != want {
+			t.Errorf("drain %s = %q, want %q", key, got, want)
+		}
 	}
 }
