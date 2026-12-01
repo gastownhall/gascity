@@ -356,6 +356,7 @@ func (s *Server) streamEvents(hctx huma.Context, input *EventStreamInput, send s
 	ctx := hctx.Context()
 	ep := s.state.EventProvider()
 	afterSeq := input.resolveAfterSeq()
+	var resumeGap *events.ResumeGap
 	if strings.TrimSpace(input.LastEventID) == "" && strings.TrimSpace(input.AfterSeq) == "" {
 		// Head-start (no resume cursor): stream from now. Fail closed on a
 		// LatestSeq error rather than fall through to afterSeq=0, which Watch now
@@ -368,6 +369,19 @@ func (s *Server) streamEvents(hctx huma.Context, input *EventStreamInput, send s
 			return
 		}
 		afterSeq = seq
+	} else {
+		// Resume cursor present: check the log can honor it before the watcher
+		// is created. A cursor above the log's head (a city recreated under
+		// the same name) would otherwise tail from EOF and silently drop every
+		// new event (#7649). Fail closed on a LatestSeq error exactly like the
+		// head-start path; never fall back to the unchecked cursor.
+		plan, err := events.PlanResume(ep, afterSeq)
+		if err != nil {
+			log.Printf("api: events-stream: planning resume after_seq=%d failed, refusing stream: %v", afterSeq, err)
+			return
+		}
+		afterSeq = plan.AfterSeq
+		resumeGap = plan.Gap
 	}
 	watcher, err := ep.Watch(ctx, afterSeq)
 	if err != nil {
@@ -376,6 +390,16 @@ func (s *Server) streamEvents(hctx huma.Context, input *EventStreamInput, send s
 	}
 	defer watcher.Close() //nolint:errcheck
 	flushSSEHeaders(hctx)
+	if resumeGap != nil {
+		// The first frame tells the client its cursor could not be honored, and
+		// its id re-anchors an EventSource reconnect at the head.
+		gap := *resumeGap
+		log.Printf("api: events-stream: reset: reason=%s requested_seq=%d resume_seq=%d head_seq=%d",
+			wireResetReason(gap.Reason), gap.RequestedSeq, gap.ResumeSeq, gap.HeadSeq)
+		if err := send(sse.Message{ID: int(gap.ResumeSeq), Data: newEventStreamResetEvent(gap)}); err != nil {
+			return
+		}
+	}
 
 	keepalive := time.NewTicker(sseKeepalive)
 	defer keepalive.Stop()

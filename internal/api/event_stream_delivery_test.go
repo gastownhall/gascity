@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -399,4 +400,148 @@ func firstStreamEventFrame(body string) map[string]any {
 		return frame
 	}
 	return nil
+}
+
+// sseBodyFrame is one parsed SSE frame of a captured stream body.
+type sseBodyFrame struct {
+	ID    string
+	Event string
+	Data  string
+}
+
+// parseSSEBody parses body into frames. A frame is a blank-line-terminated
+// block of id/event/data lines; id duplicates append (SSE spec), which no
+// test stream produces, so the last id wins.
+func parseSSEBody(body string) []sseBodyFrame {
+	var frames []sseBodyFrame
+	var current sseBodyFrame
+	for _, line := range strings.Split(body, "\n") {
+		switch {
+		case line == "":
+			if current.ID != "" || current.Event != "" || current.Data != "" {
+				frames = append(frames, current)
+			}
+			current = sseBodyFrame{}
+		case strings.HasPrefix(line, "id: "):
+			current.ID = strings.TrimPrefix(line, "id: ")
+		case strings.HasPrefix(line, "event: "):
+			current.Event = strings.TrimPrefix(line, "event: ")
+		case strings.HasPrefix(line, "data: "):
+			current.Data = strings.TrimPrefix(line, "data: ")
+		}
+	}
+	if current.ID != "" || current.Event != "" || current.Data != "" {
+		frames = append(frames, current)
+	}
+	return frames
+}
+
+// TestCityEventStreamDoesNotSilentlyDropEventsForCursorAboveHead pins the
+// resume contract of GET /v0/city/{city}/events/stream when the client's
+// cursor cannot be honored: a cursor from an earlier incarnation of the log
+// (after_seq=50 against a log whose head is 2) must not make the stream drop
+// every new event silently. The stream leads with an explicit stream_reset
+// frame whose id re-anchors the resume cursor to the current head, then
+// delivers the events recorded after the stream committed (issue #7649).
+func TestCityEventStreamDoesNotSilentlyDropEventsForCursorAboveHead(t *testing.T) {
+	cases := []struct {
+		name        string
+		query       string
+		lastEventID string
+	}{
+		{name: "after_seq", query: "?after_seq=50"},
+		{name: "last_event_id", lastEventID: "50"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state := newFakeState(t)
+			state.cityName = "reborn-city"
+			recorder := newTestEventRecorder(t, state)
+			for i := range 2 {
+				recorder.Record(events.Event{Type: events.BeadUpdated, Actor: "test", Subject: fmt.Sprintf("old-%d", i)})
+			}
+
+			mux := NewSupervisorMux(&singleStateResolver{state: state}, nil, false, "test", "", time.Now()).
+				WithAnyHostAllowed()
+			handler := mux.Handler()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			req := httptest.NewRequest(http.MethodGet,
+				"/v0/city/"+state.cityName+"/events/stream"+tc.query, nil).WithContext(ctx)
+			if tc.lastEventID != "" {
+				req.Header.Set("Last-Event-ID", tc.lastEventID)
+			}
+			rec := newStreamRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				handler.ServeHTTP(rec, req)
+			}()
+
+			// The first flush commits the 200 and the watcher is in place.
+			select {
+			case <-rec.flushed:
+			case <-ctx.Done():
+				t.Fatalf("stream never committed; body: %q", rec.body())
+			}
+			for i := range 3 {
+				recorder.Record(events.Event{Type: events.BeadUpdated, Actor: "test", Subject: fmt.Sprintf("new-%d", i)})
+			}
+
+			// The reset and all three new events — no polling beyond flushes.
+			satisfied := func(b string) bool {
+				return strings.Contains(b, "stream_reset") && len(parseStreamEventSeqs(b)) >= 4
+			}
+			for !satisfied(rec.body()) {
+				select {
+				case <-rec.flushed:
+				case <-ctx.Done():
+				}
+				if ctx.Err() != nil {
+					break
+				}
+			}
+			cancel()
+			<-done
+			body := rec.body()
+			if code := rec.code(); code != http.StatusOK {
+				t.Fatalf("events/stream status = %d, want 200; body: %s", code, body)
+			}
+
+			frames := parseSSEBody(body)
+			if len(frames) < 4 {
+				t.Fatalf("stream delivered %d frames; want a stream_reset followed by events 3-5; body: %q", len(frames), body)
+			}
+			reset := frames[0]
+			if reset.Event != "stream_reset" {
+				t.Fatalf("first frame is %q, want stream_reset; body: %q", reset.Event, body)
+			}
+			if reset.ID != "2" {
+				t.Fatalf("stream_reset id = %q, want 2 (the log head) so an EventSource reconnect honors it; body: %q", reset.ID, body)
+			}
+			var data map[string]any
+			if err := json.Unmarshal([]byte(reset.Data), &data); err != nil {
+				t.Fatalf("stream_reset data %q: %v", reset.Data, err)
+			}
+			wantReset := map[string]any{
+				"reason":        "cursor_ahead",
+				"requested_seq": float64(50),
+				"resume_seq":    float64(2),
+				"head_seq":      float64(2),
+			}
+			if !reflect.DeepEqual(data, wantReset) {
+				t.Fatalf("stream_reset data = %v, want %v", data, wantReset)
+			}
+			for i := 1; i <= 3; i++ {
+				ev := frames[i]
+				if ev.Event != "event" {
+					t.Fatalf("frame %d after the reset is %q, want event; body: %q", i, ev.Event, body)
+				}
+				if want := strconv.FormatUint(uint64(i+2), 10); ev.ID != want {
+					t.Fatalf("event frame %d id = %q, want %q; body: %q", i, ev.ID, want, body)
+				}
+			}
+		})
+	}
 }

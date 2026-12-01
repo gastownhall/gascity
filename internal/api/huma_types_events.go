@@ -7,6 +7,8 @@ package api
 import (
 	"strconv"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/events"
 )
 
 // --- Event types ---
@@ -85,6 +87,44 @@ type EventStreamInput struct {
 	CityScope
 	AfterSeq    string `query:"after_seq" required:"false" doc:"Reconnect position: only deliver events after this sequence number. Omit after_seq and Last-Event-ID to start at the current city event head."`
 	LastEventID string `header:"Last-Event-ID" required:"false" doc:"SSE reconnect position from the last received event ID. Omit Last-Event-ID and after_seq to start at the current city event head."`
+}
+
+// EventStreamResetEvent is the stream_reset frame of the city event stream.
+// It is the first frame a stream sends when the resume cursor cannot be
+// honored exactly, so the client never silently misses events: the frame's
+// SSE id and ResumeSeq are the stream's new position, and the client treats
+// everything it derived from the stream before the reset as possibly
+// incomplete and resynchronizes from a snapshot (docs/reference/api.md
+// "Event Contract").
+type EventStreamResetEvent struct {
+	Reason       string `json:"reason" enum:"cursor_ahead" doc:"Why the resume cursor could not be honored. Clients must treat an unknown reason as a generic reset."`
+	RequestedSeq uint64 `json:"requested_seq" doc:"The resume cursor the client asked for."`
+	ResumeSeq    uint64 `json:"resume_seq" doc:"Delivery continues after this seq; adopt it as the resume cursor (EventSource gets it from the frame id)." `
+	HeadSeq      uint64 `json:"head_seq" doc:"The city event log head at reset time."`
+}
+
+// wireResetReason maps a domain resume-gap reason onto its wire enum value.
+// The switch is exhaustive over the domain's known reasons; an unknown reason
+// (a newer server and an older client disagreeing) maps to a value outside
+// the enum, which the wire contract tells clients to treat as a generic
+// reset.
+func wireResetReason(r events.ResumeGapReason) string {
+	switch r {
+	case events.ResumeGapCursorAhead:
+		return "cursor_ahead"
+	default:
+		return "reset"
+	}
+}
+
+// newEventStreamResetEvent builds the city wire frame of a resume gap.
+func newEventStreamResetEvent(gap events.ResumeGap) EventStreamResetEvent {
+	return EventStreamResetEvent{
+		Reason:       wireResetReason(gap.Reason),
+		RequestedSeq: gap.RequestedSeq,
+		ResumeSeq:    gap.ResumeSeq,
+		HeadSeq:      gap.HeadSeq,
+	}
 }
 
 // HeartbeatEvent is an empty event emitted periodically on SSE streams to keep
