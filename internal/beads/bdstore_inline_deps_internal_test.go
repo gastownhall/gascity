@@ -77,7 +77,10 @@ func (f *fakeBdLedger) run(_, name string, args ...string) ([]byte, error) {
 	case all && f.closedReadRefusal != "" && (args[0] == "list" || args[0] == "query"):
 		return nil, errors.New(f.closedReadRefusal)
 	case args[0] == "list":
-		return f.renderRows(func(r bdLedgerRow) bool { return !r.ephemeral && (all || !r.closed) && !r.offscope })
+		ids := bdListIDFilter(args)
+		return f.renderRows(func(r bdLedgerRow) bool {
+			return !r.ephemeral && (all || !r.closed) && !r.offscope && (len(ids) == 0 || ids[r.id])
+		})
 	case args[0] == "query":
 		return f.renderRows(func(r bdLedgerRow) bool { return r.ephemeral && (all || !r.closed) && !r.offscope })
 	case args[0] == "ready":
@@ -106,6 +109,25 @@ func (f *fakeBdLedger) run(_, name string, args ...string) ([]byte, error) {
 		return f.renderDepRecords(args[2:])
 	}
 	return nil, fmt.Errorf("unexpected command: %s", joined)
+}
+
+// bdListIDFilter returns the id set a `bd list --id=a,b` argv asks for, as bd
+// reads it: split on commas, each id trimmed, blanks dropped. An empty set
+// means no id filter.
+func bdListIDFilter(args []string) map[string]bool {
+	ids := map[string]bool{}
+	for _, arg := range args {
+		v, ok := strings.CutPrefix(arg, "--id=")
+		if !ok {
+			continue
+		}
+		for _, id := range strings.Split(v, ",") {
+			if id = strings.TrimSpace(id); id != "" {
+				ids[id] = true
+			}
+		}
+	}
+	return ids
 }
 
 // applyUpdate mutates the ledger the way `bd update` does. Only the fields the

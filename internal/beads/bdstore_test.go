@@ -2742,6 +2742,21 @@ func TestBdStoreReadyFiltersFutureDeferredRows(t *testing.T) {
 	}
 }
 
+// bdStoreWorkOutcomeReadyCalls records the bd reads a work-outcome Ready()
+// spends. The two halves of a two-tier List run concurrently, so the slices
+// are guarded.
+type bdStoreWorkOutcomeReadyCalls struct {
+	mu    sync.Mutex
+	list  []string
+	query []string
+}
+
+func (c *bdStoreWorkOutcomeReadyCalls) lists() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.list...)
+}
+
 // bdStoreWorkOutcomeReadyRunner builds a runner for the witnessed
 // inline-dependency path: "bd ready" answers with a dependent whose
 // dependency_count matches its inline blocking edges (which is what latches
@@ -2749,7 +2764,14 @@ func TestBdStoreReadyFiltersFutureDeferredRows(t *testing.T) {
 // with the blocker row carrying blockerMetadata. Every "bd list" arg vector is
 // recorded so a test can pin that the lookup was closed-inclusive.
 func bdStoreWorkOutcomeReadyRunner(blockerMetadata string) (beads.CommandRunner, *[]string) {
-	listArgs := &[]string{}
+	runner, calls := bdStoreWorkOutcomeReadyRunnerWithCalls(blockerMetadata)
+	return runner, &calls.list
+}
+
+// bdStoreWorkOutcomeReadyRunnerWithCalls is bdStoreWorkOutcomeReadyRunner
+// recording every "bd list" and every "bd query" arg vector, joined by spaces.
+func bdStoreWorkOutcomeReadyRunnerWithCalls(blockerMetadata string) (beads.CommandRunner, *bdStoreWorkOutcomeReadyCalls) {
+	calls := &bdStoreWorkOutcomeReadyCalls{}
 	readyRows := []byte(`[
 		{"id":"bd-dependent","title":"dependent","status":"open","issue_type":"task","created_at":"2025-01-15T10:30:00Z",
 		 "dependency_count":1,
@@ -2767,16 +2789,25 @@ func bdStoreWorkOutcomeReadyRunner(blockerMetadata string) (beads.CommandRunner,
 		case "ready":
 			return readyRows, nil
 		case "list":
-			*listArgs = append(*listArgs, strings.Join(args, " "))
+			calls.mu.Lock()
+			calls.list = append(calls.list, strings.Join(args, " "))
+			calls.mu.Unlock()
 			return blockerRows, nil
 		case "query":
-			// The wisp leg of the TierBoth blocker lookup; the blocker is not
-			// ephemeral, so it has nothing to add.
+			calls.mu.Lock()
+			calls.query = append(calls.query, strings.Join(args, " "))
+			calls.mu.Unlock()
 			return []byte(`[]`), nil
 		}
 		return nil, fmt.Errorf("unexpected command: %s %s", name, strings.Join(args, " "))
 	}
-	return runner, listArgs
+	return runner, calls
+}
+
+// argvHas reports whether the space-joined argv carries want as one whole
+// argument.
+func argvHas(joined, want string) bool {
+	return slices.Contains(strings.Fields(joined), want)
 }
 
 // TestBdStoreReadyExcludesDependentWhenBlockerClosedAsWorkOutcomeBlocked pins
@@ -2786,7 +2817,7 @@ func bdStoreWorkOutcomeReadyRunner(blockerMetadata string) (beads.CommandRunner,
 // the veto when the inline dependency projection is witnessed, which is why
 // the ready row carries a dependency_count matching its inline edges.
 func TestBdStoreReadyExcludesDependentWhenBlockerClosedAsWorkOutcomeBlocked(t *testing.T) {
-	runner, listArgs := bdStoreWorkOutcomeReadyRunner(`,"metadata":{"gc.work_outcome":"blocked"}`)
+	runner, calls := bdStoreWorkOutcomeReadyRunnerWithCalls(`,"metadata":{"gc.work_outcome":"blocked"}`)
 	s := beads.NewBdStore("/city", runner)
 	got, err := s.Ready()
 	if err != nil {
@@ -2795,16 +2826,22 @@ func TestBdStoreReadyExcludesDependentWhenBlockerClosedAsWorkOutcomeBlocked(t *t
 	if len(got) != 0 {
 		t.Fatalf("Ready() = %+v, want empty: a blocker closed with gc.work_outcome=blocked must not satisfy the dependent's blocking dependency", got)
 	}
-	if len(*listArgs) == 0 {
-		t.Fatal("Ready() never issued the blocker lookup: the work-outcome veto cannot fire without it")
+	lists := calls.lists()
+	if len(lists) != 1 {
+		t.Fatalf("Ready() issued %d bd list calls %q, want exactly one blocker lookup", len(lists), lists)
 	}
 	// The blocker is closed, and a closed blocker is the only kind this veto
 	// can fire on. A lookup that is not closed-inclusive returns nothing and
-	// silently makes the whole check dead code.
-	for _, args := range *listArgs {
-		if !strings.Contains(args, "--all") {
-			t.Fatalf("blocker lookup %q is not closed-inclusive: want --all", args)
+	// silently makes the whole check dead code. The ids go to bd, so the read
+	// is bounded by the blocker set instead of the store's whole closed set.
+	args := lists[0]
+	for _, want := range []string{"--status=closed", "--all", "--id=bd-blocker"} {
+		if !argvHas(args, want) {
+			t.Fatalf("blocker lookup %q lacks %s", args, want)
 		}
+	}
+	if !strings.Contains(args, "--limit 0") {
+		t.Fatalf("blocker lookup %q lacks --limit 0", args)
 	}
 }
 
@@ -2814,7 +2851,7 @@ func TestBdStoreReadyExcludesDependentWhenBlockerClosedAsWorkOutcomeBlocked(t *t
 // satisfy the dependency — the veto is narrow, not a re-block of every closed
 // blocker the lookup now returns.
 func TestBdStoreReadyKeepsDependentWhenBlockerClosedWithNoWorkOutcome(t *testing.T) {
-	runner, _ := bdStoreWorkOutcomeReadyRunner("")
+	runner, listArgs := bdStoreWorkOutcomeReadyRunner("")
 	s := beads.NewBdStore("/city", runner)
 	got, err := s.Ready()
 	if err != nil {
@@ -2822,6 +2859,9 @@ func TestBdStoreReadyKeepsDependentWhenBlockerClosedWithNoWorkOutcome(t *testing
 	}
 	if len(got) != 1 || got[0].ID != "bd-dependent" {
 		t.Fatalf("Ready() = %+v, want [bd-dependent]: a blocker closed with no gc.work_outcome must still satisfy the dependency", got)
+	}
+	if len(*listArgs) != 1 || !argvHas((*listArgs)[0], "--id=bd-blocker") {
+		t.Fatalf("blocker lookups = %q, want one bd list carrying --id=bd-blocker", *listArgs)
 	}
 }
 
@@ -3424,7 +3464,7 @@ func TestBdStoreListForcesUnboundedForIDs(t *testing.T) {
 		out []byte
 		err error
 	}{
-		`bd list --json --label=bounded-caller --include-infra --include-gates --limit 0`: {
+		`bd list --json --label=bounded-caller --include-infra --include-gates --limit 0 --id=bd-b`: {
 			out: []byte(`[
 				{"id":"bd-a","title":"a","status":"open","issue_type":"task","created_at":"2026-05-01T00:00:00Z","labels":["bounded-caller"]},
 				{"id":"bd-b","title":"b","status":"open","issue_type":"task","created_at":"2026-05-02T00:00:00Z","labels":["bounded-caller"]}
