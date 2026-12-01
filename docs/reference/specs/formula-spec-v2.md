@@ -947,6 +947,17 @@ The control bead keeps the original step ID (kind `retry`); attempts are
 `retry` must not be combined with `check`, `loop`, `on_complete`, `gate`,
 `expand`, or `children`.
 
+A terminal `hard_fail` decides the workflow, not just the step. Before the
+control closes, the orchestrator skips the step's still-open downstream
+cone — every step that transitively needs the failed step — closing each
+with `gc.outcome = skipped` and
+`close_reason = "skipped: an upstream retry step failed terminally (hard_fail)"`.
+Sinks the failed step does not gate are untouched, and teardown steps are
+never skipped, so cleanup still runs. `workflow-finalize` then settles the
+workflow root `gc.outcome = fail` (§3.5) instead of blocking behind the
+skipped steps. `soft_fail` skips nothing: downstream work continues against
+the degraded result.
+
 ### 3.3. Drain
 
 `[steps.drain]` is the canonical v2 fan-out: it scatters the input convoy
@@ -1104,7 +1115,17 @@ orchestrator aggregates the outcomes of its blockers into a single
 pass/fail, closes the workflow root with that outcome (root first, so a
 crash retries finalization), closes generated spec sidecars, and — on pass
 only — propagates closure across the `gc.source_bead_id` chain. Failures
-intentionally leave parent source beads open for investigation.
+intentionally leave parent source beads open for investigation, but a
+failed root marks the open source bead with the failing member's
+`gc.failure_subject` and `gc.failure_reason` so the domain side can see why.
+
+A pass aggregation is only accepted when no root member is itself a
+terminal failure: an `abort_scope` body that failed, or an unscoped retry
+control that exhausted `hard_fail` (§3.2). Either one settles the root
+`gc.outcome = fail`. A retry control that has recorded its terminal
+decision but has not closed yet — a crash window the skip writes around —
+holds the finalizer pending until the close lands, so the root can never
+settle pass over an undecided workflow.
 
 **Teardown is post-settlement.** Teardown work
 (`gc.scope_role = "teardown"`) is the one part of a workflow that outlives

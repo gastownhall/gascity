@@ -635,7 +635,9 @@ on_exhausted = "soft_fail"
 
 The orchestrator re-runs only attempts it classifies as transient failures.
 When the budget runs out, `hard_fail` (the default) closes the step as
-failed; `soft_fail` closes it as passed with
+failed and skips the step's still-open downstream cone — sinks it does not
+gate and teardown steps are spared — so the workflow finalizes failed
+instead of blocking behind skipped work; `soft_fail` closes it as passed with
 `gc.final_disposition=soft_fail` so downstream work continues with degraded
 coverage — the right choice for an optional reviewer lane whose absence
 should not block the build.

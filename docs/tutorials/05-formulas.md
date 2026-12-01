@@ -653,8 +653,10 @@ on_exhausted = "soft_fail"
 
 No script: when an attempt fails transiently, the orchestrator dispatches another,
 up to `max_attempts`. `on_exhausted` decides what happens when the budget runs
-out — `"hard_fail"` (the default) fails the step, `"soft_fail"` records the
-failure but lets the workflow continue.
+out — `"hard_fail"` (the default) fails the step *and* skips every still-open
+step downstream of it, so the workflow settles failed instead of hanging behind
+work that can never run; `"soft_fail"` records the failure but lets the
+workflow continue.
 
 The orchestrator owns these runtime loops, deciding when to re-dispatch, fan out,
 or finalize without you in the session. More constructs exist: `drain` scatters
