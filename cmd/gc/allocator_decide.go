@@ -158,6 +158,10 @@ type allocDecision struct {
 	// Alerts are the pass's operator alerts: each configured named identity
 	// with more than one open row (C2.13). OBS1 surfaces them.
 	Alerts []string
+	// RoutedWorkUncountedGaps are the pools at zero desired sessions whose
+	// routed work the demand could not see (routedWorkUncountedGaps), one
+	// agent.routed_work_uncounted event each.
+	RoutedWorkUncountedGaps []RoutedWorkUncountedGap
 }
 
 // decidePass is one decide's working state.
@@ -182,11 +186,16 @@ type decidePass struct {
 	// class: what holds a slot or a name (C7.1).
 	occupancy []session.Info
 
+	// collected is the demand collection merged came from, after the
+	// route projection.
+	collected   collectedDemand
 	merged      mergedDemand
 	named       namedSessionDemand
 	poolStates  []PoolDesiredState
 	poolDesired map[string]int
 	poolWork    []beads.Bead
+	// routedWorkUncounted is computePoolDesired's routedWorkUncountedGaps.
+	routedWorkUncounted []RoutedWorkUncountedGap
 	// parked is the pass's park verdicts (parkSeats), by session bead ID.
 	parked parkedSeats
 	// inFlight are the planning reservations of the in-flight creates the
@@ -722,6 +731,8 @@ func (p *decidePass) decision() allocDecision {
 		ReadyRoutedRefs: p.merged.ReadyUnassignedRoutedRefs,
 		Trace:           p.trace,
 		Alerts:          p.alerts,
+
+		RoutedWorkUncountedGaps: p.routedWorkUncounted,
 	}
 }
 

@@ -238,7 +238,7 @@ var builtinAuthorship = map[string]Authorship{
 	AgentClaimsStalled:    AuthorController, // the controller's claims-stall guard (cmd/gc/claim_stall_guard.go)
 	AgentClaimsResumed:    AuthorController,
 	// The desired-state build names routed work its demand cannot see
-	// (cmd/gc/routed_work_uncounted.go).
+	// (cmd/gc/routed_work_uncounted_event.go).
 	AgentRoutedWorkUncounted: AuthorController,
 
 	// Controller: the controller, the city, orders, async requests and the

@@ -173,6 +173,12 @@ type DesiredStateResult struct {
 	// each entry into one event, so a gap that otherwise only stalls work
 	// silently is countable on the event bus. Empty on a healthy city.
 	ControlDispatcherScopeGaps []ControlDispatcherScopeGap
+	// RoutedWorkUncountedGaps names, one entry per pool template, the open
+	// routed work this build's demand could not see while the template sat at
+	// zero desired sessions (routedWorkUncountedGaps). The reconciler turns
+	// each into one agent.routed_work_uncounted event. Empty on a healthy
+	// city.
+	RoutedWorkUncountedGaps []RoutedWorkUncountedGap
 }
 
 // ControlDispatcherScopeGap names one scope — the city, or one rig — that owns
@@ -681,6 +687,11 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	var unassignedRoutedStores []beads.Store
 	var unassignedRoutedStoreRefs []string
 	var controlDispatcherScopeGaps []ControlDispatcherScopeGap
+	// demandCollected and poolDesiredCounts are the demand pass's collection
+	// and pool desired counts, for routedWorkUncountedGaps once named demand
+	// is known; nil without a store.
+	var demandCollected *collectedDemand
+	var poolDesiredCounts map[string]int
 	var readyUnassignedRoutedWorkBeads []beads.Bead
 	var readyUnassignedRoutedWorkStoreRefs []string
 	var readyAssigned map[storeScopedBeadKey]bool
@@ -831,6 +842,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			ColdWakeTemplates:       targets.coldWakeTemplates,
 			NamedOnDemandTemplates:  targets.namedOnDemandTemplates,
 			NameOnlyTemplates:       targets.nameOnlyTemplates,
+			DefaultProbeRefs:        defaultProbeRefsByTemplate(targets.defaultScaleTargets),
 		}
 		subPhaseStart = trace.demandNow()
 		collected.CustomCounts, collected.CustomPartials = evaluatePendingPoolsMap(cfg, targets.pendingPools, stderr, trace)
@@ -903,6 +915,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			trace,
 		)
 		bp.configurePoolSessionCreateFairShare(poolDesiredStates)
+		demandCollected, poolDesiredCounts = &collected, PoolDesiredCounts(poolDesiredStates)
 		recordDemandSubPhase(trace, "demand_snapshot.compute_pool_desired", subPhaseStart, map[string]any{
 			"pools":      len(poolDesiredStates),
 			"work_beads": len(poolWorkBeads),
@@ -979,6 +992,16 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	subPhaseStart = trace.demandNow()
 	namedMaterialized := 0
 	named := computeNamedSessionDemand(cityName, cityPath, cfg, store, bp.sessionBeads, suspendedRigPaths, namedDefaultDemand, assignedWorkBeads, assignedWorkStoreRefs, readyAssigned, scaleCheckCounts, stderr)
+	var routedWorkUncounted []RoutedWorkUncountedGap
+	if demandCollected != nil {
+		// The pool desired counts the v2 allocator reads: named-session
+		// demand raises a backing template to at least one.
+		if poolDesiredCounts == nil {
+			poolDesiredCounts = make(map[string]int)
+		}
+		mergeNamedSessionDemand(poolDesiredCounts, named.workReady, cfg)
+		routedWorkUncounted = routedWorkUncountedGaps(cfg, *demandCollected, poolDesiredCounts)
+	}
 	for identity, spec := range named.specs {
 		canonicalInfo, hasCanonical := findCanonicalNamedSessionInfo(bp.sessionBeads, spec)
 		if !hasCanonical {
@@ -1074,6 +1097,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		SessionOccupancyInfos:              sessionOccupancyInfos,
 		BeaconTime:                         beaconTime,
 		ControlDispatcherScopeGaps:         controlDispatcherScopeGaps,
+		RoutedWorkUncountedGaps:            routedWorkUncounted,
 	}
 }
 
@@ -2668,6 +2692,9 @@ type collectedDemand struct {
 	UnassignedRoutedPartial bool
 	// NamedPartials are defaultNamedSessionDemand's partial templates.
 	NamedPartials map[string]bool
+	// DefaultProbeRefs is each template's default-probe store keys
+	// (defaultProbeRefsByTemplate): which stores its demand reads.
+	DefaultProbeRefs map[string]map[string]struct{}
 }
 
 // mergedDemand is one pass's demand: the merged scale-check counts and
