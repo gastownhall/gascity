@@ -35,11 +35,12 @@ func routedWorkUncountedEvents(gaps []RoutedWorkUncountedGap, now time.Time) []e
 			Subject: gap.Template,
 			Message: formatRoutedWorkUncountedMessage(gap),
 			Payload: events.RoutedWorkUncountedPayloadJSON(events.RoutedWorkUncountedPayload{
-				Template:        gap.Template,
-				HiddenFromReady: gap.HiddenFromReady,
-				SampleBeadID:    gap.SampleBeadID,
-				SampleBeadType:  gap.SampleBeadType,
-				SampleStoreRef:  gap.SampleStoreRef,
+				Template:         gap.Template,
+				HiddenFromReady:  gap.HiddenFromReady,
+				OutsideProbeLegs: gap.OutsideProbeLegs,
+				SampleBeadID:     gap.SampleBeadID,
+				SampleBeadType:   gap.SampleBeadType,
+				SampleStoreRef:   gap.SampleStoreRef,
 			}),
 		})
 	}
@@ -49,8 +50,8 @@ func routedWorkUncountedEvents(gaps []RoutedWorkUncountedGap, now time.Time) []e
 // formatRoutedWorkUncountedMessage renders the operator-facing text for an
 // agent.routed_work_uncounted event.
 func formatRoutedWorkUncountedMessage(gap RoutedWorkUncountedGap) string {
-	msg := fmt.Sprintf("pool %q has no desired sessions while open work routed to it is uncounted: %d hidden from ready (step/molecule)",
-		gap.Template, gap.HiddenFromReady)
+	msg := fmt.Sprintf("pool %q has no desired sessions while open work routed to it is uncounted: %d hidden from ready (step/molecule), %d outside its probe legs",
+		gap.Template, gap.HiddenFromReady, gap.OutsideProbeLegs)
 	if gap.SampleBeadID != "" {
 		msg += fmt.Sprintf(" (e.g. %s, type %s, in %s)", gap.SampleBeadID, gap.SampleBeadType, gap.SampleStoreRef)
 	}

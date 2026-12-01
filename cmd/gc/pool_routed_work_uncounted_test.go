@@ -2,6 +2,7 @@ package main
 
 import (
 	"io"
+	"slices"
 	"testing"
 	"time"
 
@@ -25,12 +26,14 @@ func routedRow(id, typ, routedTo string) beads.Bead {
 	return beads.Bead{ID: id, Title: id, Type: typ, Status: "open", Metadata: map[string]string{beadmeta.RoutedToMetadataKey: routedTo}}
 }
 
-func probeRefs(template string, keys ...string) map[string]map[string]struct{} {
+// workerProbeRefs is DefaultProbeRefs giving the worker template the default-
+// probe store keys keys.
+func workerProbeRefs(keys ...string) map[string]map[string]struct{} {
 	set := make(map[string]struct{}, len(keys))
 	for _, k := range keys {
 		set[k] = struct{}{}
 	}
-	return map[string]map[string]struct{}{template: set}
+	return map[string]map[string]struct{}{"worker": set}
 }
 
 // TestRoutedWorkUncountedGaps_HiddenStepAtZeroPool: an open, unassigned step
@@ -41,7 +44,7 @@ func TestRoutedWorkUncountedGaps_HiddenStepAtZeroPool(t *testing.T) {
 	in := collectedDemand{
 		UnassignedRouted:     []beads.Bead{routedRow("gc-step", "step", "worker")},
 		UnassignedRoutedRefs: []string{"city:test-city"},
-		DefaultProbeRefs:     probeRefs("worker", "city"),
+		DefaultProbeRefs:     workerProbeRefs("city"),
 	}
 	got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{})
 	want := []RoutedWorkUncountedGap{{
@@ -173,7 +176,7 @@ func TestV2PassRecordsRoutedWorkUncountedForHiddenStep(t *testing.T) {
 // nothing for a nil recorder or no gaps.
 func TestEmitRoutedWorkUncountedEvents(t *testing.T) {
 	gaps := []RoutedWorkUncountedGap{
-		{Template: "alpha/worker", HiddenFromReady: 2, SampleBeadID: "gc-1", SampleBeadType: "step", SampleStoreRef: "rig:alpha"},
+		{Template: "alpha/worker", OutsideProbeLegs: 2, SampleBeadID: "gc-1", SampleBeadType: "task", SampleStoreRef: "rig:beta"},
 		{Template: "worker", HiddenFromReady: 1, SampleBeadID: "gc-2", SampleBeadType: "molecule", SampleStoreRef: "city:test-city"},
 	}
 	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.FixedZone("x", 3600))
@@ -197,11 +200,240 @@ func TestEmitRoutedWorkUncountedEvents(t *testing.T) {
 			t.Fatalf("event %d has no message", i)
 		}
 		want := events.RoutedWorkUncountedPayload{
-			Template: gap.Template, HiddenFromReady: gap.HiddenFromReady,
+			Template: gap.Template, HiddenFromReady: gap.HiddenFromReady, OutsideProbeLegs: gap.OutsideProbeLegs,
 			SampleBeadID: gap.SampleBeadID, SampleBeadType: gap.SampleBeadType, SampleStoreRef: gap.SampleStoreRef,
 		}
 		if got := decodeUncounted(t, ev); got != want {
 			t.Fatalf("event %d payload = %+v, want %+v", i, got, want)
 		}
+	}
+}
+
+// outsideLegsCity is a rig pool alpha/worker (min 0, max 5) whose default
+// probe reads its own rig and the city, and one open, unassigned task routed
+// to it that lives only in rig beta's store, which neither leg reads.
+func outsideLegsCity(t *testing.T) (legAgreementEnv, beads.Bead) {
+	t.Helper()
+	e := newLegAgreementEnv(t, false, "alpha", "beta")
+	e.cfg.Agents = []config.Agent{{Name: "worker", Dir: "alpha", StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(5)}}
+	task, err := e.rigs["beta"].Create(beads.Bead{
+		Title: "task routed to alpha's pool, filed in beta", Type: "task", Status: "open",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "alpha/worker"},
+	})
+	if err != nil {
+		t.Fatalf("seed beta task: %v", err)
+	}
+	return e, task
+}
+
+// TestBuildDesiredState_RoutedWorkUncountedEventForTaskOutsideProbeLegs: a
+// Ready-visible task routed to a rig pool at zero but resident in a store
+// none of the pool's probe legs read is named OutsideProbeLegs, with the
+// store it lives in as the sample's.
+func TestBuildDesiredState_RoutedWorkUncountedEventForTaskOutsideProbeLegs(t *testing.T) {
+	e, task := outsideLegsCity(t)
+	now := time.Now().UTC()
+	result := buildDesiredStateWithSessionBeads(e.cityName, e.cityPath, now, e.cfg, runtime.NewFake(), e.leading(),
+		e.rigs, newSessionBeadSnapshot(nil), nil, io.Discard)
+	if got := result.ScaleCheckCounts["alpha/worker"]; got != 0 {
+		t.Fatalf("alpha/worker scale-check count = %d, want 0 (beta is not one of its probe legs)", got)
+	}
+	rec := events.NewFake()
+	emitRoutedWorkUncountedEvents(rec, result.RoutedWorkUncountedGaps, now)
+	got := uncountedEvents(rec)
+	if len(got) != 1 {
+		t.Fatalf("%d routed_work_uncounted events (gaps %+v), want 1", len(got), result.RoutedWorkUncountedGaps)
+	}
+	p := decodeUncounted(t, got[0])
+	if got[0].Subject != "alpha/worker" || p.OutsideProbeLegs != 1 || p.HiddenFromReady != 0 || p.SampleBeadID != task.ID || p.SampleStoreRef != "rig:beta" {
+		t.Fatalf("event subject %q payload %+v, want alpha/worker outside=1 hidden=0 sample %s in rig:beta", got[0].Subject, p, task.ID)
+	}
+}
+
+// TestAllocator_RoutedWorkUncountedGapsMatchLegacy: the v2 decide finds the
+// same gaps as the legacy build over one city, for both classes.
+func TestAllocator_RoutedWorkUncountedGapsMatchLegacy(t *testing.T) {
+	e, task := outsideLegsCity(t)
+	e.cfg.Agents = append(e.cfg.Agents, uncountedTestConfig().Agents...)
+	step, err := e.work.Create(beads.Bead{
+		Title: "legacy recipe step routed to the city pool", Type: "step", Status: "open",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+	})
+	if err != nil {
+		t.Fatalf("seed step: %v", err)
+	}
+	legacy := buildDesiredStateWithSessionBeads(e.cityName, e.cityPath, time.Now().UTC(), e.cfg, runtime.NewFake(), e.leading(),
+		e.rigs, newSessionBeadSnapshot(nil), nil, io.Discard).RoutedWorkUncountedGaps
+	want := []RoutedWorkUncountedGap{
+		{Template: "alpha/worker", OutsideProbeLegs: 1, SampleBeadID: task.ID, SampleBeadType: "task", SampleStoreRef: "rig:beta"},
+		{Template: "worker", HiddenFromReady: 1, SampleBeadID: step.ID, SampleBeadType: "step", SampleStoreRef: "city:test-city"},
+	}
+	if !slices.Equal(legacy, want) {
+		t.Fatalf("legacy gaps = %+v, want %+v", legacy, want)
+	}
+
+	v, err := gatherDemand(demandGatherEnv{CityName: e.cityName, CityPath: e.cityPath, Cfg: e.cfg, CityStore: e.leading(), RigStores: e.rigs}, nil)
+	if err != nil {
+		t.Fatalf("gatherDemand: %v", err)
+	}
+	f := newAllocFixture(t, e.cfg).sessions()
+	f.in.CityPath, f.in.CityName, f.in.Demand = e.cityPath, e.cityName, v
+	if got := f.decide().RoutedWorkUncountedGaps; !slices.Equal(got, legacy) {
+		t.Fatalf("v2 gaps = %+v, want legacy's %+v", got, legacy)
+	}
+}
+
+// TestRoutedWorkUncountedGaps_ProbeKeysNormalizeOntoRowRefs: a cold-wake
+// probe names a rig leg by its bare rig name and a class-binding leg as the
+// city, so a task in either is inside the probed legs, and one in another
+// rig is outside them.
+func TestRoutedWorkUncountedGaps_ProbeKeysNormalizeOntoRowRefs(t *testing.T) {
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Rigs:      []config.Rig{{Name: "alpha", Path: t.TempDir()}, {Name: "beta", Path: t.TempDir()}},
+		Agents:    []config.Agent{{Name: "worker", Dir: "alpha", StartCommand: "true", MaxActiveSessions: intPtr(5)}},
+	}
+	in := collectedDemand{
+		UnassignedRouted: []beads.Bead{
+			routedRow("gc-in-rig", "task", "alpha/worker"),
+			routedRow("gc-in-binding", "task", "alpha/worker"),
+			routedRow("gc-in-beta", "task", "alpha/worker"),
+		},
+		UnassignedRoutedRefs: []string{"rig:alpha", "class:work", "rig:beta"},
+		DefaultProbeRefs: defaultProbeRefsByTemplate([]defaultScaleCheckTarget{
+			{template: "alpha/worker", storeKey: "alpha"},
+			{template: "alpha/worker", storeKey: "city", classBinding: true},
+		}),
+	}
+	got := routedWorkUncountedGaps(cfg, in, nil)
+	want := []RoutedWorkUncountedGap{{Template: "alpha/worker", OutsideProbeLegs: 1, SampleBeadID: "gc-in-beta", SampleBeadType: "task", SampleStoreRef: "rig:beta"}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("gaps = %+v, want %+v", got, want)
+	}
+}
+
+// TestRoutedWorkUncountedGaps_ReadyExcludedNonScaffoldingRowsAreNeverGaps:
+// gate, convoy and message rows are Ready-excluded waits and bookkeeping, not
+// pool demand, so they never count even outside every probe leg; a
+// Ready-visible task among them still counts, and only it.
+func TestRoutedWorkUncountedGaps_ReadyExcludedNonScaffoldingRowsAreNeverGaps(t *testing.T) {
+	in := collectedDemand{
+		UnassignedRouted: []beads.Bead{
+			routedRow("gc-msg", "message", "worker"),
+			routedRow("gc-gate", "gate", "worker"),
+			routedRow("gc-convoy", "convoy", "worker"),
+		},
+		UnassignedRoutedRefs: []string{"rig:beta", "rig:beta", "rig:beta"},
+		DefaultProbeRefs:     workerProbeRefs("rig:alpha"),
+	}
+	if got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{}); len(got) != 0 {
+		t.Fatalf("gaps = %+v, want none: no Ready-excluded non-scaffolding row is pool demand", got)
+	}
+
+	in.UnassignedRouted = append(in.UnassignedRouted, routedRow("gc-task", "task", "worker"))
+	in.UnassignedRoutedRefs = append(in.UnassignedRoutedRefs, "rig:beta")
+	got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{})
+	want := RoutedWorkUncountedGap{
+		Template: "worker", OutsideProbeLegs: 1,
+		SampleBeadID: "gc-task", SampleBeadType: "task", SampleStoreRef: "rig:beta",
+	}
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("gaps = %+v, want only the task row: %+v", got, want)
+	}
+}
+
+// TestRoutedWorkUncountedGaps_MoleculeInProbedLegIsHidden: Ready excludes a
+// molecule the same way it excludes a step, so a routed molecule in a probed
+// leg is HiddenFromReady.
+func TestRoutedWorkUncountedGaps_MoleculeInProbedLegIsHidden(t *testing.T) {
+	in := collectedDemand{
+		UnassignedRouted:     []beads.Bead{routedRow("gc-mol", "molecule", "worker")},
+		UnassignedRoutedRefs: []string{"city:test-city"},
+		DefaultProbeRefs:     workerProbeRefs("city"),
+	}
+	got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{})
+	want := RoutedWorkUncountedGap{
+		Template: "worker", HiddenFromReady: 1,
+		SampleBeadID: "gc-mol", SampleBeadType: "molecule", SampleStoreRef: "city:test-city",
+	}
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("gaps = %+v, want %+v", got, want)
+	}
+}
+
+// TestRoutedWorkUncountedGaps_SampleIsFirstGapRowInCollectionOrder: the
+// sample is the first counted row in collection order, with its raw store
+// ref, so every build of the same shape names the same row.
+func TestRoutedWorkUncountedGaps_SampleIsFirstGapRowInCollectionOrder(t *testing.T) {
+	in := collectedDemand{
+		UnassignedRouted: []beads.Bead{
+			routedRow("gc-task", "task", "worker"),
+			routedRow("gc-step", "step", "worker"),
+		},
+		UnassignedRoutedRefs: []string{"rig:beta", "city:test-city"},
+		DefaultProbeRefs:     workerProbeRefs("city"),
+	}
+	got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{})
+	want := RoutedWorkUncountedGap{
+		Template: "worker", HiddenFromReady: 1, OutsideProbeLegs: 1,
+		SampleBeadID: "gc-task", SampleBeadType: "task", SampleStoreRef: "rig:beta",
+	}
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("gaps = %+v, want %+v", got, want)
+	}
+}
+
+// TestRoutedWorkUncountedGaps_RowsServedByNoEligibleTemplateAreNotGaps: a row
+// routed to another pool is that pool's question, not this one's gap.
+func TestRoutedWorkUncountedGaps_RowsServedByNoEligibleTemplateAreNotGaps(t *testing.T) {
+	in := collectedDemand{
+		UnassignedRouted: []beads.Bead{
+			routedRow("gc-other-task", "task", "other-pool"),
+			routedRow("gc-other-step", "step", "other-pool"),
+		},
+		UnassignedRoutedRefs: []string{"rig:beta", "city:test-city"},
+		DefaultProbeRefs:     workerProbeRefs("rig:alpha"),
+	}
+	if got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{}); len(got) != 0 {
+		t.Fatalf("gaps = %+v, want none: neither row is routed to an eligible pool", got)
+	}
+}
+
+// TestRoutedWorkUncountedGaps_ControlKindRowsAreNeverGaps: control work routed
+// to an eligible pool belongs to openControlDispatcherDemand, so neither a
+// control step in a probed leg nor a control task outside every leg counts.
+func TestRoutedWorkUncountedGaps_ControlKindRowsAreNeverGaps(t *testing.T) {
+	controlStep := routedRow("gc-ctl-step", "step", "worker")
+	controlStep.Metadata[beadmeta.KindMetadataKey] = beadmeta.KindCheck
+	controlTask := routedRow("gc-ctl-task", "task", "worker")
+	controlTask.Metadata[beadmeta.KindMetadataKey] = beadmeta.KindCheck
+	in := collectedDemand{
+		UnassignedRouted:     []beads.Bead{controlStep, controlTask},
+		UnassignedRoutedRefs: []string{"city:test-city", "rig:beta"},
+		DefaultProbeRefs:     workerProbeRefs("city"),
+	}
+	if got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{}); len(got) != 0 {
+		t.Fatalf("gaps = %+v, want none: control-kind rows are dispatcher work", got)
+	}
+}
+
+// TestRoutedWorkUncountedGaps_MaxZeroPoolIsNotAGap: a pool that can hold no
+// session, by its own max or a workspace-inherited one, is not eligible.
+func TestRoutedWorkUncountedGaps_MaxZeroPoolIsNotAGap(t *testing.T) {
+	in := collectedDemand{
+		UnassignedRouted:     []beads.Bead{routedRow("gc-step", "step", "worker")},
+		UnassignedRoutedRefs: []string{"city:test-city"},
+		DefaultProbeRefs:     workerProbeRefs("city"),
+	}
+	cfg := uncountedTestConfig()
+	cfg.Agents[0].MaxActiveSessions = intPtr(0)
+	if got := routedWorkUncountedGaps(cfg, in, map[string]int{}); len(got) != 0 {
+		t.Fatalf("gaps = %+v, want none for max_active_sessions=0", got)
+	}
+
+	cfg.Agents[0].MaxActiveSessions = nil
+	cfg.Workspace.MaxActiveSessions = intPtr(0)
+	if got := routedWorkUncountedGaps(cfg, in, map[string]int{}); len(got) != 0 {
+		t.Fatalf("gaps = %+v, want none for a workspace-inherited max of 0", got)
 	}
 }
