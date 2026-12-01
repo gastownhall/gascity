@@ -89,3 +89,35 @@ func TestOrderDispatchEventCursorAboveLogHeadFiresOnNewLog(t *testing.T) {
 		t.Fatalf("run seq labels = %v, want %v (new run cursor 1, stale record retained)", got, want)
 	}
 }
+
+// TestOrderDispatchEventCursorAboveLogHeadDoesNotRefire: once a post-reset run
+// stamped the restarted log's head, the stale record still in the scan window
+// does not send the order back to the start of the log; only a new matching
+// event fires it again.
+func TestOrderDispatchEventCursorAboveLogHeadDoesNotRefire(t *testing.T) {
+	store, eventLog := newResetLogDispatcherFixture(t)
+	var runs int
+	var stderr bytes.Buffer
+	m := eventFloorDispatcher(resetLogEventOrder(), store, eventLog, &runs, &stderr)
+	now := time.Now()
+
+	tickOrders(t, m, now)
+	if runs != 1 {
+		t.Fatalf("exec runs after the first tick = %d, want 1; stderr: %s", runs, stderr.String())
+	}
+
+	tickOrders(t, m, now.Add(10*time.Second))
+	if runs != 1 {
+		t.Fatalf("exec runs after a tick with no new event = %d, want 1 (no repeat fire); stderr: %s", runs, stderr.String())
+	}
+
+	eventLog.Record(events.Event{Type: events.BeadClosed, Actor: "test"})
+	tickOrders(t, m, now.Add(20*time.Second))
+	if runs != 2 {
+		t.Fatalf("exec runs after a new matching event = %d, want 2; stderr: %s", runs, stderr.String())
+	}
+	want := []string{"seq:1", "seq:2", fmt.Sprintf("seq:%d", staleRunSeq)}
+	if got := runSeqLabels(t, store, "release-exec"); !slices.Equal(got, want) {
+		t.Fatalf("run seq labels = %v, want %v", got, want)
+	}
+}
