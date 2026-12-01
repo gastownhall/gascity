@@ -1594,7 +1594,7 @@ table of all child issues with their status and assignee.`,
 // cmdConvoyStatus is the CLI entry point for convoy status.
 func cmdConvoyStatus(args []string, jsonOut bool, stdout, stderr io.Writer) int {
 	if len(args) < 1 {
-		return doConvoyStatusWithJSON(nil, args, jsonOut, stdout, stderr)
+		return doConvoyStatusWithJSON(context.Background(), nil, nil, args, jsonOut, stdout, stderr)
 	}
 	convoyID := args[0]
 	return routeReadCmd("convoy status", stderr, convoyStatusAPIClient, func(cityPath string, c *api.Client, nilReason string) int {
@@ -1655,43 +1655,44 @@ func renderConvoyStatusFromAPI(cr api.CachedRead[api.ConvoyStatusView], jsonOut 
 // doConvoyStatusFallback is the direct-bd path for "gc convoy status". reason
 // is why the router fell back, carried into the timeout diagnostic so a
 // stalled local leg names the route it took; a caller that fell back for no
-// named reason passes "". The leg runs under runLocalReadWithDeadline: on a
-// healthy store its stdout and stderr are unchanged, and on a stalled one it
-// fails within the deadline instead of wedging silently (#5715).
-//
-// The opened store crosses the leg boundary through a captured local rather
-// than the leg's result value: the storeclass baseline is shrink-only, so the
-// leg's result type cannot hold a raw beads.Store. The channel receive that
-// delivers the leg's exit code happens after the store write, so the caller
-// reads it only once the leg has finished.
+// named reason passes "". The whole leg — the store open, the convoy read, the
+// member listing and the rendering of the result — runs under
+// runLocalReadWithDeadline: on a healthy store its stdout and stderr are
+// unchanged, and on a stalled one it fails within the deadline instead of
+// wedging silently (#5715).
 func doConvoyStatusFallback(cityPath, convoyID, reason string, jsonOut bool, stdout, stderr io.Writer) int {
-	var store beads.Store
-	_, code := runLocalReadWithDeadline("convoy status", reason, stderr, func(ctx context.Context, phase *localReadPhase, gated io.Writer) (int, int) {
-		opened, openCode := openConvoyStoreByIDAt(ctx, phase, convoyID, cityPath, gated, "gc convoy status")
+	_, code := runLocalReadWithDeadline("convoy status", reason, stdout, stderr, func(ctx context.Context, phase *localReadPhase, gatedOut, gatedErr io.Writer) (int, int) {
+		opened, openCode := openConvoyStoreByIDAt(ctx, phase, convoyID, cityPath, gatedErr, "gc convoy status")
 		if opened == nil {
 			return 0, openCode
 		}
-		store = opened
-		return 0, 0
+		return 0, doConvoyStatusWithJSON(ctx, phase, opened, []string{convoyID}, jsonOut, gatedOut, gatedErr)
 	})
-	if code != 0 {
-		return code
-	}
-	return doConvoyStatusWithJSON(store, []string{convoyID}, jsonOut, stdout, stderr)
+	return code
 }
 
 // doConvoyStatus shows detailed status of a convoy and its children.
 func doConvoyStatus(store beads.Store, args []string, stdout, stderr io.Writer) int {
-	return doConvoyStatusWithJSON(store, args, false, stdout, stderr)
+	return doConvoyStatusWithJSON(context.Background(), nil, store, args, false, stdout, stderr)
 }
 
-func doConvoyStatusWithJSON(store beads.Store, args []string, jsonOut bool, stdout, stderr io.Writer) int {
+// doConvoyStatusWithJSON reads and shows detailed status of a convoy and its
+// children. ctx bounds the read when it runs inside a deadline-bounded local
+// leg (#5715): each read step first checks ctx and names its phase, so a
+// deadline overrun reports whether the convoy read or the member listing
+// stalled. An unbounded caller passes context.Background() and a nil phase
+// (the phase is nil-safe; ctx must be non-nil).
+func doConvoyStatusWithJSON(ctx context.Context, phase *localReadPhase, store beads.Store, args []string, jsonOut bool, stdout, stderr io.Writer) int {
 	if len(args) < 1 {
 		fmt.Fprintln(stderr, "gc convoy status: missing convoy ID") //nolint:errcheck // best-effort stderr
 		return 1
 	}
 	id := args[0]
 
+	if err := ctx.Err(); err != nil {
+		return 1
+	}
+	phase.set("reading convoy " + id)
 	convoy, err := store.Get(id)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc convoy status: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -1702,6 +1703,10 @@ func doConvoyStatusWithJSON(store beads.Store, args []string, jsonOut bool, stdo
 		return 1
 	}
 
+	if err := ctx.Err(); err != nil {
+		return 1
+	}
+	phase.set("listing members of " + id)
 	children, err := listConvoyChildren(store, id, true)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc convoy status: %v\n", err) //nolint:errcheck // best-effort stderr

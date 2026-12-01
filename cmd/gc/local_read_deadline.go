@@ -57,12 +57,12 @@ func (p *localReadPhase) String() string {
 	return p.phase
 }
 
-// gatedWriter forwards writes to the command's stderr until it is shut, then
-// drops them. A deadline-bounded local leg writes through it, so the config
-// warnings and errors of a healthy leg stream exactly as they do today, while
-// an abandoned leg — one whose deadline already fired and whose diagnostic is
-// on the terminal — can no longer interleave late output with the failure
-// document that follows it.
+// gatedWriter forwards writes to the writer it wraps until it is shut, then
+// drops them. A deadline-bounded local leg writes through one gate per output
+// stream, so the output of a healthy leg streams exactly as it does today,
+// while an abandoned leg — one whose deadline already fired and whose
+// diagnostic is on the terminal — can no longer interleave late output with
+// the failure document that follows it.
 type gatedWriter struct {
 	mu   sync.Mutex
 	w    io.Writer
@@ -86,25 +86,28 @@ func (g *gatedWriter) close() {
 }
 
 // runLocalReadWithDeadline runs a local read leg under localReadDeadline and
-// turns an overrun into a loud failure instead of a silent wedge. The leg runs
-// on a goroutine through gated stderr (its phase updates reach the diagnostic
+// turns an overrun into a loud failure instead of a silent wedge. The leg —
+// every store read and the rendering of its result — runs on a goroutine
+// through gated stdout and stderr (its phase updates reach the diagnostic
 // through phase); on success the caller gets the leg's result and exit code
-// unchanged. When the deadline fires first, the leg's stderr is shut, the
-// diagnostic and its hint are written to the caller's stderr, and the zero
-// result with exit code 1 is returned — nothing is written to stdout, so a
-// --json run() reports the standard command_failed document. A result that is
-// already waiting when the deadline fires wins, so a leg that finished just in
-// time never reports a spurious timeout. reason is the route the command fell
-// back on (route=fallback reason=<reason>); an empty reason renders as
-// "unknown". The abandoned goroutine is left to finish on its own; the leg's
-// deadline checks keep it from starting further work, and
-// afterAbandonedLocalRead reports when it is done.
-func runLocalReadWithDeadline[T any](cmdName, reason string, stderr io.Writer, read func(ctx context.Context, phase *localReadPhase, stderr io.Writer) (T, int)) (T, int) {
+// unchanged, its output having already flowed through the open gates. When
+// the deadline fires first, both gates are shut, the diagnostic and its hint
+// are written to the caller's stderr, and the zero result with exit code 1 is
+// returned — nothing reaches stdout, so a --json run() reports the standard
+// command_failed document. A result that is already waiting when the deadline
+// fires wins, so a leg that finished just in time never reports a spurious
+// timeout. reason is the route the command fell back on (route=fallback
+// reason=<reason>); an empty reason renders as "unknown". The abandoned
+// goroutine is left to finish on its own; the leg's deadline checks keep it
+// from starting further work, and afterAbandonedLocalRead reports when it is
+// done.
+func runLocalReadWithDeadline[T any](cmdName, reason string, stdout, stderr io.Writer, read func(ctx context.Context, phase *localReadPhase, stdout, stderr io.Writer) (T, int)) (T, int) {
 	var zero T
 	if reason == "" {
 		reason = "unknown"
 	}
-	gate := &gatedWriter{w: stderr}
+	outGate := &gatedWriter{w: stdout}
+	errGate := &gatedWriter{w: stderr}
 	phase := &localReadPhase{}
 	ctx, cancel := context.WithTimeout(context.Background(), localReadDeadline)
 	defer cancel()
@@ -117,7 +120,7 @@ func runLocalReadWithDeadline[T any](cmdName, reason string, stderr io.Writer, r
 	done := make(chan readResult, 1)
 	var timedOut atomic.Bool
 	go func() {
-		value, code := read(ctx, phase, gate)
+		value, code := read(ctx, phase, outGate, errGate)
 		done <- readResult{value: value, code: code}
 		if timedOut.Load() && abandoned != nil {
 			abandoned()
@@ -135,7 +138,8 @@ func runLocalReadWithDeadline[T any](cmdName, reason string, stderr io.Writer, r
 		default:
 		}
 		timedOut.Store(true)
-		gate.close()
+		outGate.close()
+		errGate.close()
 		fmt.Fprintf(stderr, "gc %s: local store read timed out after %s while %s (route=fallback reason=%s)\n", //nolint:errcheck // best-effort stderr
 			cmdName, localReadDeadline, phase, reason)
 		fmt.Fprintln(stderr, `hint: the bead store did not answer; retry, run "gc doctor", or rerun with GC_DEBUG=1 for the route trace`) //nolint:errcheck // best-effort stderr

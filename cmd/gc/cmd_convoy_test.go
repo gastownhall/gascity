@@ -517,7 +517,7 @@ func TestConvoyStatusJSON(t *testing.T) {
 	_ = store.Close("gc-2")
 
 	var stdout, stderr bytes.Buffer
-	code := doConvoyStatusWithJSON(store, []string{"gc-1"}, true, &stdout, &stderr)
+	code := doConvoyStatusWithJSON(context.Background(), nil, store, []string{"gc-1"}, true, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("doConvoyStatus --json = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -559,7 +559,7 @@ func TestConvoyStatusJSONReportsDanglingTracks(t *testing.T) {
 	_ = store.Close("gc-2")
 
 	var stdout, stderr bytes.Buffer
-	code := doConvoyStatusWithJSON(store, []string{"gc-1"}, true, &stdout, &stderr)
+	code := doConvoyStatusWithJSON(context.Background(), nil, store, []string{"gc-1"}, true, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("doConvoyStatus --json = %d, want 0; stderr: %s", code, stderr.String())
 	}
