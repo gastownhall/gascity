@@ -1,0 +1,91 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/orders"
+)
+
+// staleRunSeq is a run cursor stamped against an event log that has since
+// restarted: the restarted log's head is far below it (#8567).
+const staleRunSeq = 999999
+
+// resetLogEventOrder is an exec event order whose run records outlive an event
+// log restart.
+func resetLogEventOrder() orders.Order {
+	return orders.Order{Name: "release-exec", Trigger: "event", On: events.BeadClosed, Exec: "scripts/release.sh"}
+}
+
+// seedClosedRunRecord stores a completed run record of order that consumed the
+// event log through seq.
+func seedClosedRunRecord(t *testing.T, store beads.Store, order string, seq uint64) {
+	t.Helper()
+	b, err := store.Create(beads.Bead{
+		Title:  "order:" + order,
+		Labels: []string{"order-run:" + order, "order:" + order, labelOrderTracking, fmt.Sprintf("seq:%d", seq)},
+	})
+	if err != nil {
+		t.Fatalf("creating run record: %v", err)
+	}
+	if err := store.Close(b.ID); err != nil {
+		t.Fatalf("closing run record: %v", err)
+	}
+}
+
+// runSeqLabels returns the seq labels of order's run records, sorted.
+func runSeqLabels(t *testing.T, store beads.Store, order string) []string {
+	t.Helper()
+	var seqs []string
+	for _, b := range trackingBeads(t, store, "order-run:"+order) {
+		for _, l := range b.Labels {
+			if strings.HasPrefix(l, "seq:") {
+				seqs = append(seqs, l)
+			}
+		}
+	}
+	slices.Sort(seqs)
+	return seqs
+}
+
+// newResetLogDispatcherFixture returns a store holding only a stale run record
+// of resetLogEventOrder and a restarted event log whose seq 1 is a matching
+// event recorded before the dispatcher began watching.
+func newResetLogDispatcherFixture(t *testing.T) (beads.Store, *events.Fake) {
+	t.Helper()
+	store := beads.NewMemStore()
+	seedClosedRunRecord(t, store, resetLogEventOrder().Name, staleRunSeq)
+	eventLog := events.NewFake()
+	eventLog.Record(events.Event{Type: events.BeadClosed, Actor: "test"})
+	if head, err := eventLog.LatestSeq(); err != nil || head != 1 {
+		t.Fatalf("restarted log head = %d (%v), want 1", head, err)
+	}
+	return store, eventLog
+}
+
+// TestOrderDispatchEventCursorAboveLogHeadFiresOnNewLog: a run record stamped
+// against a previous event log is above the restarted log's head and must not
+// hold the order's cursor there. The order has run, so the matching event
+// already in the restarted log fires it once, and the run stamps the new head.
+func TestOrderDispatchEventCursorAboveLogHeadFiresOnNewLog(t *testing.T) {
+	store, eventLog := newResetLogDispatcherFixture(t)
+	var runs int
+	var stderr bytes.Buffer
+	m := eventFloorDispatcher(resetLogEventOrder(), store, eventLog, &runs, &stderr)
+
+	tickOrders(t, m, time.Now())
+
+	if runs != 1 {
+		t.Fatalf("exec runs = %d, want 1 on the restarted log's matching event; stderr: %s", runs, stderr.String())
+	}
+	want := []string{"seq:1", fmt.Sprintf("seq:%d", staleRunSeq)}
+	if got := runSeqLabels(t, store, "release-exec"); !slices.Equal(got, want) {
+		t.Fatalf("run seq labels = %v, want %v (new run cursor 1, stale record retained)", got, want)
+	}
+}

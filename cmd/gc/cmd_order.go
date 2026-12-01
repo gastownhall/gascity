@@ -1392,12 +1392,12 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 			}
 			cursorFn := orders.CursorAcross(frontDoors)
 			if a.Trigger == "event" {
-				cursor, err := bdCursorAcrossStores(a.ScopedName(), rawOrderStores(typedStores)...)
+				runCursor, err := bdCursorAcrossStores(a.ScopedName(), nil, rawOrderStores(typedStores)...)
 				if err != nil {
 					fmt.Fprintf(stderr, "gc order check: reading event cursor for %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
 					return 1
 				}
-				start, err := orders.CheckEventStart(ep, cursor)
+				start, err := orders.CheckEventStart(ep, runCursor.Cursor)
 				if err != nil {
 					fmt.Fprintf(stderr, "gc order check: %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
 					return 1
@@ -1488,12 +1488,12 @@ func doOrderCheckWithStoresResolverScopedJSON(cityPath string, cfg *config.City,
 		}
 		cursorFn := orders.CursorAcross(frontDoors)
 		if a.Trigger == "event" {
-			cursor, err := bdCursorAcrossStores(a.ScopedName(), rawOrderStores(typedStores)...)
+			runCursor, err := bdCursorAcrossStores(a.ScopedName(), nil, rawOrderStores(typedStores)...)
 			if err != nil {
 				fmt.Fprintf(stderr, "gc order check: reading event cursor for %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
 				return 1
 			}
-			start, err := orders.CheckEventStart(ep, cursor)
+			start, err := orders.CheckEventStart(ep, runCursor.Cursor)
 			if err != nil {
 				fmt.Fprintf(stderr, "gc order check: %s: %v\n", a.ScopedName(), err) //nolint:errcheck // best-effort stderr
 				return 1
@@ -2142,17 +2142,21 @@ func findOrder(aa []orders.Order, name, rig string) (orders.Order, bool) {
 }
 
 // bdCursorRecentRunsLimit caps the cursor read to the newest tracking beads.
-// The seq:<n> cursor is forward-only — every new run records a seq >= all prior
-// runs — so the true max(seq) is the newest run, which the canonical
-// (created_at DESC, id DESC) order that ApplyListQuery applies places at the
-// front; a client-side prefix cut therefore always retains it. This is a
-// client-side result cap, NOT a backing pushdown: bdCursor must stay off the
-// backing's bounded created-desc read (AllowBackingCreatedLimit), whose id-ASC
-// tie-break would drop the newest largest-id row — exactly the max-seq run —
-// when a same-second burst exceeds the cap.
+// Within one event log's lifetime the seq:<n> cursor is forward-only — every
+// new run records a seq >= all prior runs — so the true max(seq) is the newest
+// run, which the canonical (created_at DESC, id DESC) order that ApplyListQuery
+// applies places at the front; a client-side prefix cut therefore always
+// retains it. A log that restarts below the seq of earlier runs breaks that
+// order; bdCursorAcrossStores bounds every seq by the log's head for it. This
+// is a client-side result cap, NOT a backing pushdown: the read must stay off
+// the backing's bounded created-desc read (AllowBackingCreatedLimit), whose
+// id-ASC tie-break would drop the newest largest-id row — exactly the max-seq
+// run — when a same-second burst exceeds the cap.
 const bdCursorRecentRunsLimit = 256
 
-func bdCursor(store beads.Store, orderName string) (uint64, error) {
+// bdCursor returns the labels of an order's newest run records in store,
+// the label sets its event cursor is reduced from.
+func bdCursor(store beads.Store, orderName string) ([][]string, error) {
 	// One leg of bdCursorAcrossStores: run records live in the orders binding
 	// and, for v1 poured order-run roots (work class), on the work legs, so a
 	// leg that holds none of them is expected to miss.
@@ -2168,18 +2172,18 @@ func bdCursor(store beads.Store, orderName string) (uint64, error) {
 			Sort:          beads.SortCreatedDesc,
 			TierMode:      beads.TierBoth,
 			// Deliberately NOT an AllowBackingCreatedLimit caller. This read reduces to
-			// MaxSeqFromLabels — a max over seq, a DIFFERENT column than the created_at
-			// sort key — so the backing's id-ASC created-desc limit could drop the newest
-			// largest-id row carrying the max seq when a same-second burst exceeds the
-			// cap, regressing the event cursor into replaying consumed events. Fetch the
-			// full candidate set and let ApplyListQuery cut the canonical
-			// (created_at DESC, id DESC) prefix, which keeps the max-seq run at the front.
+			// a max over seq, a DIFFERENT column than the created_at sort key, so the
+			// backing's id-ASC created-desc limit could drop the newest largest-id row
+			// carrying the max seq when a same-second burst exceeds the cap, regressing
+			// the event cursor into replaying consumed events. Fetch the full candidate
+			// set and let ApplyListQuery cut the canonical (created_at DESC, id DESC)
+			// prefix, which keeps the max-seq run at the front.
 		})
 		return err
 	})
 	if err != nil {
 		if len(beadList) == 0 {
-			return 0, fmt.Errorf("listing event cursor beads for order %q: %w", orderName, err)
+			return nil, fmt.Errorf("listing event cursor beads for order %q: %w", orderName, err)
 		}
 		orderLogf("gc order: event cursor lookup partially failed for %s: %v", orderName, err)
 	}
@@ -2192,24 +2196,55 @@ func bdCursor(store beads.Store, orderName string) (uint64, error) {
 			labelSets = append(labelSets, b.Labels)
 		}
 	}
-	return orders.MaxSeqFromLabels(labelSets), nil
+	return labelSets, nil
 }
 
-func bdCursorAcrossStores(orderName string, stores ...beads.Store) (uint64, error) {
-	var maxSeq uint64
+// eventOrderCursor is an event order's run cursor bounded by the event log's
+// head.
+type eventOrderCursor struct {
+	// Cursor is the highest seq:<n> of the order's run records at or below
+	// Head: the events through it are consumed.
+	Cursor uint64
+	// Head is the event log's head, read after the run records. It is 0 when
+	// there is no event log.
+	Head uint64
+	// Discarded is the highest run seq above Head, 0 when none is. Such a seq
+	// was stamped against an event log that has since restarted below it.
+	Discarded uint64
+}
+
+// hasRun reports whether the order has run, including a run whose cursor an
+// event log restart discarded.
+func (c eventOrderCursor) hasRun() bool {
+	return c.Cursor > 0 || c.Discarded > 0
+}
+
+// bdCursorAcrossStores reads the run cursor of the event order orderName from
+// its run records across stores, bounded by the head of ep. The run records
+// are read before the head, so a run stamped while they are read is never
+// above the head it is bounded by. Nil stores are skipped. A nil ep has no
+// head to bound by: the cursor is the highest run seq.
+func bdCursorAcrossStores(orderName string, ep events.Provider, stores ...beads.Store) (eventOrderCursor, error) {
+	var labelSets [][]string
 	for i, store := range stores {
 		if store == nil {
 			continue
 		}
-		seq, err := bdCursor(store, orderName)
+		sets, err := bdCursor(store, orderName)
 		if err != nil {
-			return 0, fmt.Errorf("store %d: %w", i, err)
+			return eventOrderCursor{}, fmt.Errorf("store %d: %w", i, err)
 		}
-		if seq > maxSeq {
-			maxSeq = seq
-		}
+		labelSets = append(labelSets, sets...)
 	}
-	return maxSeq, nil
+	if ep == nil {
+		return eventOrderCursor{Cursor: orders.MaxSeqFromLabels(labelSets)}, nil
+	}
+	head, err := ep.LatestSeq()
+	if err != nil {
+		return eventOrderCursor{}, fmt.Errorf("reading event head: %w", err)
+	}
+	cursor, discarded := orders.MaxSeqAtOrBelow(labelSets, head)
+	return eventOrderCursor{Cursor: cursor, Head: head, Discarded: discarded}, nil
 }
 
 // --- gc order sweep-nudge-mail ---
