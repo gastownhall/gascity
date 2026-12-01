@@ -936,6 +936,12 @@ func (sm *SupervisorMux) streamGlobalEvents(hctx huma.Context, input *Supervisor
 	streamCtx := hctx.Context()
 	syncDone := make(chan struct{}, 1)
 	syncing, syncPending := false, false
+	// A city that returns with a recreated log (its head below the position
+	// this stream remembers for it) is handed to the loop over reattachResets
+	// before its watcher attaches. The loop rebases the city's position and
+	// sends the stream_reset, so the reset precedes the new log's events and
+	// the stream cursor does not drop them as already delivered.
+	reattachResets := make(chan TaggedEventStreamResetEvent)
 	runSync := func() {
 		defer func() { syncDone <- struct{}{} }()
 		providers := sm.globalEventProviders()
@@ -949,7 +955,25 @@ func (sm *SupervisorMux) streamGlobalEvents(hctx huma.Context, input *Supervisor
 			// from "now", like a head-start connection, unless the client
 			// asked for replay from zero.
 			seq, ok := position.Resume(city)
-			if !ok && !replayNewCitiesFromZero {
+			switch {
+			case ok:
+				plan, err := events.PlanResume(p, seq)
+				if err != nil {
+					return 0, err
+				}
+				if plan.Gap != nil {
+					reset, err := taggedEventStreamResetFrom(city, *plan.Gap)
+					if err != nil {
+						return 0, err
+					}
+					select {
+					case reattachResets <- reset:
+					case <-streamCtx.Done():
+						return 0, streamCtx.Err()
+					}
+				}
+				seq = plan.AfterSeq
+			case !replayNewCitiesFromZero:
 				var err error
 				if seq, err = p.LatestSeq(); err != nil {
 					return 0, err
@@ -988,6 +1012,13 @@ func (sm *SupervisorMux) streamGlobalEvents(hctx huma.Context, input *Supervisor
 			requestSync()
 		case <-resync.C:
 			requestSync()
+		case reset := <-reattachResets:
+			position.Rebase(reset.City, reset.ResumeSeq)
+			log.Printf("api: supervisor events-stream: re-attach reset city=%s reason=%s requested_seq=%d resume_seq=%d head_seq=%d",
+				reset.City, reset.Reason, reset.RequestedSeq, reset.ResumeSeq, reset.HeadSeq)
+			if err := send(StringIDMessage{ID: position.Format(), Data: reset}); err != nil {
+				return
+			}
 		case <-syncDone:
 			syncing = false
 			if syncPending {
