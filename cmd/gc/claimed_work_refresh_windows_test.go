@@ -20,6 +20,7 @@ import (
 )
 
 func TestBuildDesiredStateDrainAckRefreshesClosedClaimBeforePoolDemand(t *testing.T) {
+	resetClaimRefreshObservations(t)
 	backing := beads.NewMemStore()
 	var events []string
 	store := beads.NewCachingStoreForTest(backing, func(eventType, beadID string, _ json.RawMessage) {
@@ -107,6 +108,7 @@ func TestClaimRefreshThroughPolicyUpdatesCacheAndNotifiesOnce(t *testing.T) {
 }
 
 func TestBuildDesiredStateDrainAckRefreshPreservesStillOpenClaimDemand(t *testing.T) {
+	resetClaimRefreshObservations(t)
 	backing := beads.NewMemStore()
 	store := beads.NewCachingStoreForTest(backing, nil)
 	sessionBead := seedDrainRefreshSession(t, backing, "session-worker", "worker-1")
@@ -146,6 +148,7 @@ func TestBuildDesiredStateDrainAckRefreshPreservesStillOpenClaimDemand(t *testin
 }
 
 func TestBuildDesiredStateExitedSessionRefreshesClosedClaimBeforePoolDemand(t *testing.T) {
+	resetClaimRefreshObservations(t)
 	backing := beads.NewMemStore()
 	store := beads.NewCachingStoreForTest(backing, nil)
 	sessionBead := seedDrainRefreshSession(t, backing, "session-worker", "worker-1")
@@ -177,6 +180,7 @@ func TestBuildDesiredStateExitedSessionRefreshesClosedClaimBeforePoolDemand(t *t
 }
 
 func TestBuildDesiredStateClaimRefreshFailureFallsBackToCachedDemand(t *testing.T) {
+	resetClaimRefreshObservations(t)
 	backing := &failingClaimRefreshStore{Store: beads.NewMemStore(), err: errors.New("store down")}
 	store := beads.NewCachingStoreForTest(backing, nil)
 	sessionBead := seedDrainRefreshSession(t, backing.Store, "session-worker", "worker-1")
@@ -218,6 +222,7 @@ func TestBuildDesiredStateClaimRefreshFailureFallsBackToCachedDemand(t *testing.
 }
 
 func TestBuildDesiredStateClaimRefreshTimeoutFallsBackPromptly(t *testing.T) {
+	resetClaimRefreshObservations(t)
 	backing := &failingClaimRefreshStore{Store: beads.NewMemStore(), delay: 5 * time.Second}
 	store := beads.NewCachingStoreForTest(backing, nil)
 	sessionBead := seedDrainRefreshSession(t, backing.Store, "session-worker", "worker-1")
@@ -264,6 +269,7 @@ func TestBuildDesiredStateClaimRefreshTimeoutFallsBackPromptly(t *testing.T) {
 }
 
 func TestClaimRefreshScopesSameIDByStoreWhenOneRefreshFails(t *testing.T) {
+	resetClaimRefreshObservations(t)
 	sessionStore := beads.NewMemStore()
 	sessionBead := seedDrainRefreshSession(t, sessionStore, "session-worker", "worker-1")
 
@@ -319,6 +325,7 @@ func TestClaimRefreshScopesSameIDByStoreWhenOneRefreshFails(t *testing.T) {
 }
 
 func TestClaimRefreshKeepsUnassignedInProgressPoolWork(t *testing.T) {
+	resetClaimRefreshObservations(t)
 	store := beads.NewMemStore()
 	sessionBead := seedDrainRefreshSession(t, beads.NewMemStore(), "session-worker", "worker-1")
 	claim := seedDrainRefreshWork(t, store, "gc-claim", "worker-1")
@@ -410,6 +417,7 @@ func TestRefreshClaimedWorkIDsTimeoutDoesNotAccumulateReaders(t *testing.T) {
 }
 
 func TestClaimRefreshSameDrainAckObservationRunsOnce(t *testing.T) {
+	resetClaimRefreshObservations(t)
 	backing := beads.NewMemStore()
 	store := &countingClaimRefreshStore{Store: backing}
 	sessionBead := seedDrainRefreshSession(t, beads.NewMemStore(), "session-worker-once", "worker-once")
@@ -441,6 +449,7 @@ func TestClaimRefreshSameDrainAckObservationRunsOnce(t *testing.T) {
 }
 
 func TestClaimRefreshDoesNotProbeIsRunningPerClaimHolder(t *testing.T) {
+	resetClaimRefreshObservations(t)
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
 	var sessions []beads.Bead
@@ -642,4 +651,15 @@ func (s *blockingClaimRefreshStore) unblock() {
 	s.releaseOnce.Do(func() {
 		close(s.release)
 	})
+}
+
+func resetClaimRefreshObservations(t *testing.T) {
+	t.Helper()
+	reset := func() {
+		claimedWorkRefreshObservations.Lock()
+		claimedWorkRefreshObservations.seen = make(map[string]struct{})
+		claimedWorkRefreshObservations.Unlock()
+	}
+	reset()
+	t.Cleanup(reset)
 }
