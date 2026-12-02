@@ -613,4 +613,27 @@ func TestDesiredRowIdentityAPICreatedKeepsEphemeralOrigin(t *testing.T) {
 			}
 		})
 	}
+	// SESS-719: a stale pool_slot on an API-created row never follows an
+	// allocation slot the row does not own, and the write, applied, converges.
+	t.Run("never follows a stale allocation slot", func(t *testing.T) {
+		cfg := identityCity()
+		tp := TemplateParams{TemplateName: "worker", InstanceName: "worker-adhoc", Alias: "worker-adhoc", PoolSlot: 2, APICreated: true}
+		info := session.Info{Template: "worker", SessionOrigin: "ephemeral", APICreated: true, AgentName: "worker-adhoc", Alias: "worker-adhoc", PoolSlot: "5"}
+		raw := rowRefreshKeys{"continuation_epoch": "1"}
+		id := desiredRowIdentity(cfg, tp, info, raw)
+		for _, key := range []string{"session_origin", poolManagedMetadataKey, "pool_slot"} {
+			if v, ok := id.Meta[key]; ok {
+				t.Errorf("identity refresh writes %s=%q on an API-created row, want no write", key, v)
+			}
+		}
+		if id.ManagedPool {
+			t.Errorf("identity refresh treats an API-created row as a managed pool instance")
+		}
+		noRebaseline := func() session.MetadataPatch { return nil }
+		next := info.ApplyPatch(identityPatch(id, info, false, nil, noRebaseline, "T"))
+		again := desiredRowIdentity(cfg, tp, next, raw)
+		if patch := identityPatch(again, next, false, nil, noRebaseline, "T"); len(patch) != 0 || again.AliasWork {
+			t.Errorf("identity refresh not converged after its write: patch %v, identity %+v", patch, again)
+		}
+	})
 }
