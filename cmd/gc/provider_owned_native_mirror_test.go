@@ -39,6 +39,17 @@ var nativeBdMirrorPins = map[nativeBdMirrorPart]string{
 	{"gc-beads-bd.sh", "provider_owned_scope_shares_city_proxy_root"}: "56592e07ee0200bead1ea8137aba5157f1d11e09529ab937ef18212522a6ae8b",
 
 	// R1 init and dispatch.
+	{"gc-beads-bd.sh", "main dispatch"}:                  "ddd8e37dc463a1d287e23eda51091361e8849ac077c9264b708928a4c851cb8c",
+	{"gc-beads-bd.sh", "op_provider_owned_init"}:         "37f53711fda703df9f2b75c19f463e2ab80aebf7286e002bbbe29ccebe85ca3d",
+	{"gc-beads-bd.sh", "require_proxied_idle_timeout"}:   "1967c10a9c4a3e84160421f359db39554fda82b9e2e34e2f32afc7cd942c3502",
+	{"gc-beads-bd.sh", "anchor_fresh_beads_dir"}:         "b59c29f8cdcfaee928a96290581fac932a652bc9f3b6770e5245ed8ee509a153",
+	{"gc-beads-bd.sh", "release_fresh_beads_dir_anchor"}: "f4bc352834bccb297405d2727a934062a801b87153153dff1fdae3f56aef4995",
+	{"gc-beads-bd.sh", "ensure_beads_dir_permissions"}:   "62b6813ce3aff4faee5bf1a61c6e79ecec180e99e331c429fb6a68f312eeb7db",
+	{"gc-beads-bd.sh", "pin_proxied_shared_server_off"}:  "2b42f2d0971975e35f28f0db38d91c05e79da14e23a49a06be2a751a449c10d9",
+	{"gc-beads-bd.sh", "ensure_project_identity"}:        "ba3133c2c79a8715c81a7a4e7753b13c1171e03fd2b33d68ecbe87f8f9e16390",
+	{"gc-beads-bd.sh", "read_existing_dolt_database"}:    "d322998a0d849bd22a001b053fe49458596551e0a2bfcfd23fcd78c4089faaf1",
+	{"gc-beads-bd.sh", "resolve_gc_helper_bin"}:          "9bb68279cfb7e0f259557632d6b4a96084a7438a6f16ba414be044e374ee7142",
+	{"gc-beads-bd.sh", "require_executable_gc_bin"}:      "8626f21cd14de9691c4aa3070d4f6e9f5342a555ee10c7693e942d608fa83bd7",
 
 	// R2 config reads and run-bd.
 
@@ -54,8 +65,6 @@ var nativeBdMirrorPins = map[nativeBdMirrorPart]string{
 
 var nativeBdMirrorPending = map[nativeBdMirrorPart]string{
 	// R1 init and dispatch.
-	{"gc-beads-bd.sh", "main dispatch"}:          "native dispatch exemptions await reconciliation",
-	{"gc-beads-bd.sh", "op_provider_owned_init"}: "provider-owned provisioning awaits reconciliation",
 
 	// R2 config reads and run-bd.
 	{"gc-beads-bd.sh", "provider_owned_scope_is_local"}: "config reads await reconciliation",

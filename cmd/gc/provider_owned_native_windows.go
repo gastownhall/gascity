@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 // This file is gc's native form of the provider-owned arm of the bundled
@@ -78,6 +80,16 @@ func runNativeBdProviderOwnedOp(ctx context.Context, environ []string, stderr io
 	if p.env.get("GC_BEADS_PROVIDER_OWNED") != "1" {
 		return p.die("gc-beads-bd: only provider-owned operations run natively; the gc-managed Dolt lifecycle is unavailable on this platform")
 	}
+	bin, warning, err := nativeBdGCBinGuard(p.env.get("GC_BIN"), op, nativeBdExecutableFile)
+	if err != nil {
+		return p.die(err.Error())
+	}
+	if warning != "" {
+		fmt.Fprint(p.stderr, warning) //nolint:errcheck // best-effort diagnostics, as the script's printf
+	}
+	if bin != p.env.get("GC_BIN") {
+		p.env = p.env.with("GC_BIN", bin)
+	}
 	switch op {
 	case "init":
 		return p.init(rest)
@@ -109,7 +121,8 @@ func (p *nativeBdProvider) die(msg string) error {
 	return nativeProviderExit(1)
 }
 
-// init mirrors op_provider_owned_init.
+// init mirrors op_provider_owned_init: the argv and its refusals, the anchor,
+// bd, and for a proxied scope the shared-server pin, then the project identity.
 // mirrors: gc-beads-bd.sh op_provider_owned_init
 func (p *nativeBdProvider) init(args []string) error {
 	arg := func(i int) string {
@@ -119,55 +132,51 @@ func (p *nativeBdProvider) init(args []string) error {
 		return ""
 	}
 	dir, prefix, database := arg(0), arg(1), arg(2)
-	if dir == "" || prefix == "" {
-		return p.die("usage: gc-beads-bd init <dir> <prefix> [dolt_database]")
+	bdArgs, err := nativeBdInitArgv(dir, prefix, database, p.env.get)
+	if err != nil {
+		return p.die(err.Error())
 	}
-	transport, target := p.env.get("GC_BEADS_TRANSPORT"), p.env.get("GC_BEADS_TARGET")
-	var bdArgs []string
-	switch transport + ":" + target {
-	case "direct:local", "direct:external":
-		bdArgs = []string{"init", "--init-if-missing", "--quiet", "--server"}
-		if target == "external" {
-			bdArgs = append(bdArgs, "--external")
-			if socket := p.env.get("BEADS_DOLT_SERVER_SOCKET"); socket != "" {
-				bdArgs = append(bdArgs, "--server-socket", socket)
-			} else {
-				host, port := p.env.get("GC_DOLT_HOST"), p.env.get("GC_DOLT_PORT")
-				if host == "" || port == "" {
-					return p.die("direct-external init requires GC_DOLT_HOST and GC_DOLT_PORT")
-				}
-				bdArgs = append(bdArgs, "--server-host", host, "--server-port", port)
-			}
-		}
-	case "proxied:local", "proxied:external":
-		// The script requires GC_BEADS_PROXIED_IDLE_TIMEOUT
-		// (require_proxied_idle_timeout) and passes it through as
-		// --proxied-server-idle-timeout. This native port still pins 0 until
-		// ga-3sj6rd1a is done.
-		bdArgs = []string{"init", "--init-if-missing", "--quiet", "--proxied-server", "--proxied-server-idle-timeout", "0"}
-		if target == "external" {
-			if socket := p.env.get("GC_BEADS_PROXY_EXTERNAL_SOCKET"); socket != "" {
-				bdArgs = append(bdArgs, "--proxied-server-external-socket-path", socket)
-			} else {
-				host, port := p.env.get("GC_BEADS_PROXY_EXTERNAL_HOST"), p.env.get("GC_BEADS_PROXY_EXTERNAL_PORT")
-				if host == "" || port == "" {
-					return p.die("proxied-external init requires GC_BEADS_PROXY_EXTERNAL_HOST and GC_BEADS_PROXY_EXTERNAL_PORT")
-				}
-				bdArgs = append(bdArgs, "--proxied-server-external-host", host, "--proxied-server-external-port", port)
-			}
-		}
-	default:
-		return p.die(fmt.Sprintf("invalid provider-owned beads transport/target: %s/%s", transport, target))
+	anchored, err := nativeBdAnchorFreshDir(dir)
+	if err != nil {
+		return p.die(err.Error())
 	}
-	bdArgs = append(bdArgs, "-p", prefix, "--skip-hooks", "--skip-agents")
-	if database != "" {
-		bdArgs = append(bdArgs, "--database", database)
-	}
-	bdArgs = append(bdArgs, dir)
 	// The script's `GC_BEADS_PROVIDER_INIT=1 run_provider_owned_bd`: the marker
-	// belongs to this one bd run.
-	initRun := &nativeBdProvider{ctx: p.ctx, env: p.env.with("GC_BEADS_PROVIDER_INIT", "1"), stderr: p.stderr, processes: p.processes}
-	return initRun.runBd(dir, nil, p.stderr, bdArgs...)
+	// and, for a proxied scope, the shared-server pin belong to this one bd run.
+	initRun := &nativeBdProvider{ctx: p.ctx, env: nativeEnv(nativeBdInitRunEnv(p.env)), stderr: p.stderr, processes: p.processes}
+	if err := initRun.runBd(dir, nil, p.stderr, bdArgs...); err != nil {
+		nativeBdReleaseFreshDirAnchor(dir, anchored, true, p.ctx.Err() != nil)
+		return err
+	}
+	return p.ensureProjectIdentity(dir)
+}
+
+// ensureProjectIdentity mirrors ensure_project_identity: gc's own binary
+// reconciles the project identity bd persisted. A scope with no helper binary
+// or no recorded dolt_database has nothing to reconcile.
+// mirrors: gc-beads-bd.sh read_existing_dolt_database
+func (p *nativeBdProvider) ensureProjectIdentity(dir string) error {
+	database := readMetadataStringField(filepath.Join(dir, ".beads", "metadata.json"), "dolt_database")
+	bin, args, env := nativeBdProjectIdentityPlan(dir, database, p.env)
+	if bin == "" {
+		return nil
+	}
+	cmd := exec.CommandContext(p.ctx, bin, args...)
+	cmd.Env = env
+	cmd.Stderr = p.stderr
+	cmd.WaitDelay = 2 * time.Second
+	if err := p.processes.run(cmd); err != nil {
+		if p.ctx.Err() != nil {
+			return err
+		}
+		return p.die("failed to ensure project identity for " + dir)
+	}
+	return nil
+}
+
+// nativeBdExecutableFile is `[ -f path ] && [ -x path ]` as Windows decides it.
+func nativeBdExecutableFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && fsys.IsExecutable(info)
 }
 
 // lifecycle mirrors op_provider_owned_lifecycle.
@@ -593,12 +602,6 @@ func firstLineAfter(path string, prefix *regexp.Regexp) (string, bool) {
 func isRegularFile(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.Mode().IsRegular()
-}
-
-// isDirectory is `[ -d path ]`.
-func isDirectory(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
 }
 
 // posixDirname is dirname(1), for which a trailing separator does not name an
