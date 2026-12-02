@@ -177,6 +177,9 @@ type apiCreatedTickCase struct {
 	cfg      *config.City
 	identity string
 	extra    map[string]string
+	// manual seeds a manual row (as `gc session new` or a provider-kind
+	// create writes it) instead of the API agent-create metadata.
+	manual bool
 }
 
 func apiCreatedTickCases(t *testing.T) []apiCreatedTickCase {
@@ -220,7 +223,12 @@ func runAPICreatedSyncTick(t *testing.T, tc apiCreatedTickCase) apiCreatedTick {
 	for k, v := range tc.extra {
 		meta[k] = v
 	}
-	meta = session.APIAgentCreateMetadata(meta, agent, tc.identity)
+	if tc.manual {
+		meta["agent_name"] = tc.identity
+		meta["session_origin"] = "manual"
+	} else {
+		meta = session.APIAgentCreateMetadata(meta, agent, tc.identity)
+	}
 	store := beads.NewMemStore()
 	created, err := store.Create(beads.Bead{
 		Title:    "adhoc worker",
@@ -349,5 +357,28 @@ esac
 	}
 	if !strings.Contains(string(logData), "--metadata-field gc.routed_to=worker") {
 		t.Fatalf("routed-demand probe did not run; bd log:\n%s", logData)
+	}
+}
+
+// TestAPICreatedAgentSessionMouseOffAcrossSyncTick pins the MouseOn rider of
+// #6095 on the reconciler-start seam: an API-created agent row with mouse_mode
+// unset resolves MouseOn=false before and after a sync tick, so the
+// core-fingerprint field never flips. A manual row still resolves true.
+func TestAPICreatedAgentSessionMouseOffAcrossSyncTick(t *testing.T) {
+	apiCase := apiCreatedTickCases(t)[0]
+	tick := runAPICreatedSyncTick(t, apiCase)
+	if templateParamsToConfig(tick.before).MouseOn {
+		t.Errorf("pre-tick MouseOn = true for an API-created agent row, want false")
+	}
+	if templateParamsToConfig(tick.after).MouseOn {
+		t.Errorf("post-tick MouseOn = true for an API-created agent row, want false")
+	}
+
+	manualCase := apiCase
+	manualCase.manual = true
+	manual := runAPICreatedSyncTick(t, manualCase)
+	if !templateParamsToConfig(manual.before).MouseOn || !templateParamsToConfig(manual.after).MouseOn {
+		t.Errorf("manual row MouseOn = false (pre-tick %v, post-tick %v), want true on both",
+			templateParamsToConfig(manual.before).MouseOn, templateParamsToConfig(manual.after).MouseOn)
 	}
 }

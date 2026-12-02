@@ -243,7 +243,9 @@ func sessionResumeHints(resolved *config.ResolvedProvider, workDir string, sessi
 // in templateParamsToConfig so the resume seam resolves MouseOn the same way the
 // create seam does. Unknown/empty origins default to non-interactive: the safe
 // direction is never to enable mouse on a polled agent (ga-c4w poll-safety,
-// ga-g7go regression fix).
+// ga-g7go regression fix). An API-created agent session keeps
+// session_origin=ephemeral across reconciler ticks (SESSION-RECON-015), so it
+// resolves mouse-off here and on the create seam on every tick.
 func sessionResumeInteractive(metadata map[string]string) bool {
 	if metadata == nil {
 		return false
