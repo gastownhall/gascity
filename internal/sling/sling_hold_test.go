@@ -324,6 +324,246 @@ func TestSlingDispatchHoldWarnings(t *testing.T) {
 	})
 }
 
+// holdLabelInjectingStore wraps a store, either injecting a hold label into
+// List rows (listingOnly) or into Get results (freshOnly), so a batch's two
+// hold observations can be tested apart: the listing classification sees one
+// view and the per-child fresh read sees the other.
+type holdLabelInjectingStore struct {
+	beads.Store
+	listingOnly bool
+	onID        string
+	hold        string
+}
+
+func (s holdLabelInjectingStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	rows, err := s.Store.List(q)
+	if err != nil {
+		return nil, err
+	}
+	if !s.listingOnly {
+		return rows, nil
+	}
+	for i := range rows {
+		if rows[i].ID == s.onID {
+			rows[i].Labels = append(rows[i].Labels, s.hold)
+		}
+	}
+	return rows, nil
+}
+
+func (s holdLabelInjectingStore) Get(id string) (beads.Bead, error) {
+	b, err := s.Store.Get(id)
+	if err != nil {
+		return beads.Bead{}, err
+	}
+	if s.listingOnly || id != s.onID {
+		return b, nil
+	}
+	b.Labels = append(b.Labels, s.hold)
+	return b, nil
+}
+
+// TestSlingDispatchHoldBatch is AC-4: a non-forced v1 formula batch over a
+// convoy skips its held open children with warnings while eligible siblings
+// proceed, and the outcome counts are correct. A held child's existing
+// attachment cannot block its siblings, a hold that appears only in the fresh
+// per-child read skips that child, a hold that appears only in the listing
+// excludes the child up front, and a convoy whose children are all held is
+// not an error — nothing is eligible, nothing is poured.
+func TestSlingDispatchHoldBatch(t *testing.T) {
+	newBatchDeps := func(t *testing.T, store beads.Store) SlingDeps {
+		t.Helper()
+		runner := newFakeRunner()
+		deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
+		return withStore(deps, store)
+	}
+	batchOpts := func(containerID string) SlingOpts {
+		return SlingOpts{
+			Target:        config.Agent{Name: "reviewer", MaxActiveSessions: intPtr(1)},
+			BeadOrFormula: containerID,
+			OnFormula:     "code-review",
+		}
+	}
+	hasHoldWarningFor := func(warnings []string, id string) bool {
+		for _, w := range warnings {
+			if strings.Contains(w, id) {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("held children are skipped, siblings proceed", func(t *testing.T) {
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "CV-1", Title: "convoy", Type: "convoy", Status: "open"},
+			{ID: "held-1", Title: "held", Type: "task", Status: "open", ParentID: "CV-1", Labels: []string{beadmeta.HoldExternalLabel}},
+			{ID: "plain-1", Title: "plain", Type: "task", Status: "open", ParentID: "CV-1"},
+		}, nil)
+		deps := newBatchDeps(t, store)
+
+		result, err := DoSlingBatch(batchOpts("CV-1"), deps, store)
+		if err != nil {
+			t.Fatalf("formula batch with a held child must proceed: %v", err)
+		}
+		if result.Routed != 1 || result.Failed != 0 {
+			t.Errorf("Routed = %d, Failed = %d, want 1/0 (the eligible sibling proceeds)", result.Routed, result.Failed)
+		}
+		if result.Skipped != 1 || result.HeldCt != 1 {
+			t.Errorf("Skipped = %d, HeldCt = %d, want 1/1 (the held child is counted as skipped-held)", result.Skipped, result.HeldCt)
+		}
+		if !hasHoldWarningFor(result.BeadWarnings, "held-1") {
+			t.Errorf("BeadWarnings = %q, want a hold warning naming held-1", result.BeadWarnings)
+		}
+		var heldChild, plainChild *SlingChildResult
+		for i := range result.Children {
+			switch result.Children[i].BeadID {
+			case "held-1":
+				heldChild = &result.Children[i]
+			case "plain-1":
+				plainChild = &result.Children[i]
+			}
+		}
+		if heldChild == nil || !heldChild.Skipped {
+			t.Errorf("held child result = %+v, want recorded Skipped", heldChild)
+		}
+		if plainChild == nil || !plainChild.Routed {
+			t.Errorf("plain child result = %+v, want Routed (formula attached)", plainChild)
+		}
+	})
+
+	t.Run("all children held is not an error", func(t *testing.T) {
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "CV-1", Title: "convoy", Type: "convoy", Status: "open"},
+			{ID: "held-1", Title: "held", Type: "task", Status: "open", ParentID: "CV-1", Labels: []string{beadmeta.HoldMayorLabel}},
+			{ID: "held-2", Title: "held", Type: "task", Status: "open", ParentID: "CV-1", Labels: []string{beadmeta.HoldExternalLabel}},
+		}, nil)
+		deps := newBatchDeps(t, store)
+
+		result, err := DoSlingBatch(batchOpts("CV-1"), deps, store)
+		if err != nil {
+			t.Fatalf("a convoy whose children are all held must not error: %v", err)
+		}
+		if result.Routed != 0 || result.Failed != 0 {
+			t.Errorf("Routed = %d, Failed = %d, want 0/0", result.Routed, result.Failed)
+		}
+		if result.HeldCt != 2 || result.Skipped != 2 {
+			t.Errorf("HeldCt = %d, Skipped = %d, want 2/2", result.HeldCt, result.Skipped)
+		}
+	})
+
+	t.Run("a hold that appears only in the fresh read skips that child", func(t *testing.T) {
+		base := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "CV-1", Title: "convoy", Type: "convoy", Status: "open"},
+			{ID: "late-held", Title: "late", Type: "task", Status: "open", ParentID: "CV-1"},
+			{ID: "plain-1", Title: "plain", Type: "task", Status: "open", ParentID: "CV-1"},
+		}, nil)
+		store := holdLabelInjectingStore{Store: base, onID: "late-held", hold: beadmeta.HoldExternalLabel}
+		deps := newBatchDeps(t, base)
+
+		result, err := DoSlingBatch(batchOpts("CV-1"), deps, store)
+		if err != nil {
+			t.Fatalf("formula batch with a late-held child must proceed: %v", err)
+		}
+		if result.Routed != 1 {
+			t.Errorf("Routed = %d, want 1 (the sibling proceeds)", result.Routed)
+		}
+		if result.HeldCt != 1 {
+			t.Errorf("HeldCt = %d, want 1 (the fresh-read hold skips the child)", result.HeldCt)
+		}
+		if !hasHoldWarningFor(result.BeadWarnings, "late-held") {
+			t.Errorf("BeadWarnings = %q, want a hold warning naming late-held", result.BeadWarnings)
+		}
+	})
+
+	t.Run("a hold that appears only in the listing excludes the child up front", func(t *testing.T) {
+		base := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "CV-1", Title: "convoy", Type: "convoy", Status: "open"},
+			{ID: "stale-held", Title: "stale", Type: "task", Status: "open", ParentID: "CV-1"},
+			{ID: "plain-1", Title: "plain", Type: "task", Status: "open", ParentID: "CV-1"},
+		}, nil)
+		store := holdLabelInjectingStore{Store: base, listingOnly: true, onID: "stale-held", hold: beadmeta.HoldMayorLabel}
+		deps := newBatchDeps(t, base)
+
+		result, err := DoSlingBatch(batchOpts("CV-1"), deps, store)
+		if err != nil {
+			t.Fatalf("formula batch whose listing shows a held child must proceed: %v", err)
+		}
+		if result.Routed != 1 {
+			t.Errorf("Routed = %d, want 1 (the sibling proceeds)", result.Routed)
+		}
+		if result.HeldCt != 1 {
+			t.Errorf("HeldCt = %d, want 1 (the listing hold excludes the child)", result.HeldCt)
+		}
+		if result.Failed != 0 {
+			t.Errorf("Failed = %d, want 0 (an excluded child never reaches attachment checks)", result.Failed)
+		}
+	})
+
+	t.Run("a held child's live attachment does not block siblings", func(t *testing.T) {
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "CV-1", Title: "convoy", Type: "convoy", Status: "open"},
+			{ID: "held-1", Title: "held", Type: "task", Status: "open", ParentID: "CV-1", Labels: []string{beadmeta.HoldExternalLabel}},
+			{ID: "MOL-1", Title: "live molecule", Type: "molecule", Status: "open", ParentID: "held-1"},
+			{ID: "plain-1", Title: "plain", Type: "task", Status: "open", ParentID: "CV-1"},
+		}, nil)
+		deps := newBatchDeps(t, store)
+
+		result, err := DoSlingBatch(batchOpts("CV-1"), deps, store)
+		if err != nil {
+			t.Fatalf("a held child's attachment must not fail the batch: %v", err)
+		}
+		if result.Routed != 1 || result.Failed != 0 {
+			t.Errorf("Routed = %d, Failed = %d, want 1/0 (the sibling attaches)", result.Routed, result.Failed)
+		}
+		if result.HeldCt != 1 {
+			t.Errorf("HeldCt = %d, want 1", result.HeldCt)
+		}
+	})
+
+	t.Run("forced batch pours over held children", func(t *testing.T) {
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "CV-1", Title: "convoy", Type: "convoy", Status: "open"},
+			{ID: "held-1", Title: "held", Type: "task", Status: "open", ParentID: "CV-1", Labels: []string{beadmeta.HoldExternalLabel}},
+			{ID: "plain-1", Title: "plain", Type: "task", Status: "open", ParentID: "CV-1"},
+		}, nil)
+		deps := newBatchDeps(t, store)
+		opts := batchOpts("CV-1")
+		opts.Force = true
+
+		result, err := DoSlingBatch(opts, deps, store)
+		if err != nil {
+			t.Fatalf("forced batch over held children must pour: %v", err)
+		}
+		if result.Routed != 2 {
+			t.Errorf("Routed = %d, want 2 (force pours over held children too)", result.Routed)
+		}
+		if result.HeldCt != 0 {
+			t.Errorf("HeldCt = %d, want 0 under force", result.HeldCt)
+		}
+	})
+
+	t.Run("plain batch still routes held children", func(t *testing.T) {
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "CV-1", Title: "convoy", Type: "convoy", Status: "open"},
+			{ID: "held-1", Title: "held", Type: "task", Status: "open", ParentID: "CV-1", Labels: []string{beadmeta.HoldExternalLabel}},
+			{ID: "plain-1", Title: "plain", Type: "task", Status: "open", ParentID: "CV-1"},
+		}, nil)
+		deps := newBatchDeps(t, store)
+		opts := SlingOpts{Target: config.Agent{Name: "reviewer", MaxActiveSessions: intPtr(1)}, BeadOrFormula: "CV-1"}
+
+		result, err := DoSlingBatch(opts, deps, store)
+		if err != nil {
+			t.Fatalf("plain batch must keep routing held children: %v", err)
+		}
+		if result.Routed != 2 {
+			t.Errorf("Routed = %d, want 2 (plain routing ignores the hold dimension)", result.Routed)
+		}
+		if result.HeldCt != 0 {
+			t.Errorf("HeldCt = %d, want 0 (no formula, no hold gating)", result.HeldCt)
+		}
+	})
+}
+
 // TestSlingDispatchHoldUnresolvedBeadNotFoundIsLeftToExistingGuards pins that
 // the hold guard is not a new existence check: a formula sling naming a
 // missing bead keeps its existing MissingBeadError, not a hold-shaped error.

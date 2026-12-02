@@ -264,9 +264,10 @@ type SlingResult struct {
 	ContainerType string // "convoy", "epic", etc. (batch only)
 	Routed        int
 	Failed        int
-	Skipped       int // total skipped (idempotent + not open at dispatch turn + not open at listing)
+	Skipped       int // total skipped (idempotent + not open at dispatch turn + not open at listing + held)
 	IdempotentCt  int // how many were skipped due to idempotency
 	NotOpenCt     int // how many were listed open but no longer open at their dispatch turn
+	HeldCt        int // how many open children were skipped for a dispatch hold (listing or fresh read)
 	Total         int
 	NudgeAgent    *config.Agent // non-nil if caller should nudge
 

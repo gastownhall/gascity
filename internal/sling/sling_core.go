@@ -2308,19 +2308,33 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 	// session wait, a queued nudge, an order's run record, an extmsg row), is
 	// never slung: each is refused on its own, before any attachment check or
 	// formula touches it (architecture B, the #7766 review).
-	var open, skipped, owned []beads.Bead
+	//
+	// A formula batch additionally parks its held open children (canonical
+	// dispatch hold in the listing) in their own bucket, excluded from the
+	// eligible set so no attachment check or per-child dispatch touches them:
+	// a held child's existing molecule must not block its siblings. A forced
+	// batch (the operator's override) and a plain batch (routing observes, it
+	// does not pour) classify held children as ordinary open work.
+	checkBatchHolds := useFormula != "" && !opts.Force
+	var open, held, skipped, owned []beads.Bead
 	for _, c := range children {
 		switch {
 		case coordclass.ControllerOwned(c), coordclass.CoordinationOwned(c):
 			owned = append(owned, c)
+		case c.Status == "open" && checkBatchHolds && beadmeta.DispatchHold(c.Labels) != "":
+			held = append(held, c)
 		case c.Status == "open":
 			open = append(open, c)
 		default:
 			skipped = append(skipped, c)
 		}
 	}
+	heldChildWarnings := make([]string, 0, len(held))
+	for _, c := range held {
+		heldChildWarnings = append(heldChildWarnings, dispatchHoldWarning(c.ID, beadmeta.DispatchHold(c.Labels)))
+	}
 
-	if len(open) == 0 {
+	if len(open) == 0 && len(held) == 0 {
 		return SlingResult{}, fmt.Errorf("%s %s has no open children", b.Type, b.ID)
 	}
 
@@ -2352,11 +2366,13 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		batchResult.Method = "batch"
 		batchResult.Total = len(children)
 		batchResult.Routed = len(open)
-		batchResult.Skipped = len(skipped)
+		batchResult.Skipped = len(skipped) + len(held)
+		batchResult.HeldCt = len(held)
 		batchResult.Failed = len(owned)
 		if containerHold != "" {
 			batchResult.BeadWarnings = append(batchResult.BeadWarnings, dispatchHoldWarning(b.ID, containerHold))
 		}
+		batchResult.BeadWarnings = append(batchResult.BeadWarnings, heldChildWarnings...)
 		return batchResult, nil
 	}
 
@@ -2367,6 +2383,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 	if containerHold != "" {
 		batchResult.BeadWarnings = append(batchResult.BeadWarnings, dispatchHoldWarning(b.ID, containerHold))
 	}
+	batchResult.BeadWarnings = append(batchResult.BeadWarnings, heldChildWarnings...)
 	// isGraph is computed once per batch and threaded into every per-child
 	// attachBatchFormula call. Previously the helper compiled the formula
 	// once here and again per child, turning an O(1) compile into O(N) disk
@@ -2425,10 +2442,20 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 				batchResult.Children = append(batchResult.Children, childResult)
 				continue
 			}
+			if check.Hold != "" && checkBatchHolds {
+				// The listing was clean but the fresh read sees a hold
+				// somebody parked since: skip the child like the listed-held
+				// ones, with the same warning, and let siblings proceed.
+				skips.held++
+				childResult.Skipped = true
+				batchResult.Children = append(batchResult.Children, childResult)
+				batchResult.BeadWarnings = append(batchResult.BeadWarnings, dispatchHoldWarning(child.ID, check.Hold))
+				continue
+			}
 			batchResult.BeadWarnings = append(batchResult.BeadWarnings, check.Warnings...)
 			if check.Hold != "" {
 				// Plain routing continues over a held child with the hold
-				// visible; the formula-pour guard is what refuses to pour.
+				// visible; the formula-pour skip is above.
 				batchResult.BeadWarnings = append(batchResult.BeadWarnings, dispatchHoldWarning(child.ID, check.Hold))
 			}
 			routeOnly = check.RouteOnly
@@ -2546,12 +2573,22 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 			Skipped: true,
 		})
 	}
+	// Record held open children the batch parked (they were excluded from the
+	// eligible set up front, so they never reached the per-child loop).
+	for _, child := range held {
+		batchResult.Children = append(batchResult.Children, SlingChildResult{
+			BeadID:  child.ID,
+			Status:  "open",
+			Skipped: true,
+		})
+	}
 
 	batchResult.Routed = routed
 	batchResult.Failed = failed
-	batchResult.Skipped = skips.idempotent + skips.notOpen + len(skipped)
+	batchResult.Skipped = skips.idempotent + skips.notOpen + skips.held + len(skipped) + len(held)
 	batchResult.IdempotentCt = skips.idempotent
 	batchResult.NotOpenCt = skips.notOpen
+	batchResult.HeldCt = skips.held + len(held)
 
 	if opts.Nudge && routed > 0 {
 		batchResult.NudgeAgent = &a
@@ -2585,6 +2622,10 @@ func (e *OwnedChildError) Error() string {
 type batchSkips struct {
 	idempotent int
 	notOpen    int
+	// held counts children the listing saw clean whose fresh per-child read
+	// is parked on a dispatch hold. Listed-held children never reach the
+	// loop; they are bucketed at classification.
+	held int
 }
 
 // skip reports whether DoSlingBatch must skip a child given check, marking
