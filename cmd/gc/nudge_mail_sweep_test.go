@@ -436,8 +436,9 @@ func TestSweepStaleNudgeMail_NudgeTerminalMetadata(t *testing.T) {
 	if b.Metadata["terminal_at"] == "" {
 		t.Error("terminal_at should be set")
 	}
-	if b.Metadata["close_reason"] != nudgeMailSweepNudgeCloseReason {
-		t.Errorf("close_reason = %q, want %q", b.Metadata["close_reason"], nudgeMailSweepNudgeCloseReason)
+	const wantReason = "nudge gc-swept: not in the live nudge queue; age 10m1s past the 10m0s retention window"
+	if b.Metadata["close_reason"] != wantReason {
+		t.Errorf("close_reason = %q, want %q", b.Metadata["close_reason"], wantReason)
 	}
 	if b.Status != "closed" {
 		t.Errorf("status = %q, want closed", b.Status)
@@ -1274,5 +1275,58 @@ func TestRunNudgeMailSweepWatchdog_ExplicitZeroDisablesMailSweep(t *testing.T) {
 	}
 	if got.Status != "open" {
 		t.Errorf("mail-old status = %s, want open (explicit retention_ttl=0 must disable the mail-close phase)", got.Status)
+	}
+}
+
+// TestSweepStaleNudgeMail_CloseReasonNamesAgeAndThreshold pins the
+// self-diagnosing close_reason (gastownhall/gascity#4299): a swept nudge
+// records why it was swept, its age and the retention window it exceeded, so a
+// misfire can be diagnosed from the bead alone.
+func TestSweepStaleNudgeMail_CloseReasonNamesAgeAndThreshold(t *testing.T) {
+	now := time.Date(2026, 7, 10, 6, 0, 58, 0, time.UTC)
+	nudgeTTL := 10 * time.Minute
+
+	seed := []beads.Bead{
+		nudgeSeed("nudge-aged", "nudge-aged", now.Add(-(11*time.Minute + 4*time.Second))),
+		nudgeSeed("nudge-undated", "nudge-undated", time.Time{}),
+	}
+	store := beads.NewMemStoreFrom(100, seed, nil)
+
+	result, err := sweepStaleNudgeMail(beads.NudgesStore{Store: store}, beads.MailStore{Store: store}, &nudgequeue.State{}, now, nudgeTTL, 0, 0, 0)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.NudgeClosed != 2 {
+		t.Fatalf("NudgeClosed = %d, want 2", result.NudgeClosed)
+	}
+
+	aged, err := store.Get("nudge-aged")
+	if err != nil {
+		t.Fatalf("Get(nudge-aged): %v", err)
+	}
+	if aged.Metadata["state"] != "gc-swept" || aged.Status != "closed" {
+		t.Fatalf("nudge-aged state=%q status=%q, want gc-swept closed", aged.Metadata["state"], aged.Status)
+	}
+	reason := aged.Metadata["close_reason"]
+	if !strings.HasPrefix(reason, "nudge gc-swept:") {
+		t.Errorf("close_reason = %q, want prefix %q", reason, "nudge gc-swept:")
+	}
+	for _, want := range []string{"not in the live nudge queue", "age 11m4s", "10m0s"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("close_reason = %q, want it to contain %q", reason, want)
+		}
+	}
+
+	undated, err := store.Get("nudge-undated")
+	if err != nil {
+		t.Fatalf("Get(nudge-undated): %v", err)
+	}
+	undatedReason := undated.Metadata["close_reason"]
+	if !strings.Contains(undatedReason, "age unknown") {
+		t.Errorf("zero CreatedAt close_reason = %q, want it to contain %q", undatedReason, "age unknown")
+	}
+	// validation.on-close=error rejects a close_reason under 20 characters.
+	if len(undatedReason) < 20 {
+		t.Errorf("close_reason %q is %d chars, want >= 20", undatedReason, len(undatedReason))
 	}
 }
