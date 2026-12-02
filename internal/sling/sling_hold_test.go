@@ -2,6 +2,7 @@ package sling
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -827,6 +828,190 @@ func TestSlingDispatchHoldConvoy(t *testing.T) {
 		}
 		if strings.Join(got.Labels, ",") != strings.Join(member.Labels, ",") {
 			t.Errorf("member labels = %q, want unchanged %q", got.Labels, member.Labels)
+		}
+	})
+}
+
+// flakyGetStore wraps a store, failing Get for one bead ID once its allowed
+// successful reads are used up, so a guard that reads later than an earlier
+// check sees the failure.
+type flakyGetStore struct {
+	beads.Store
+	onID    string
+	okReads int
+}
+
+func (s *flakyGetStore) Get(id string) (beads.Bead, error) {
+	if id == s.onID {
+		if s.okReads <= 0 {
+			return beads.Bead{}, fmt.Errorf("simulated read failure")
+		}
+		s.okReads--
+	}
+	return s.Store.Get(id)
+}
+
+// depListFailingStore wraps a store, failing DepList for one bead ID.
+type depListFailingStore struct {
+	beads.Store
+	onID string
+}
+
+func (s *depListFailingStore) DepList(id, direction string) ([]beads.Dep, error) {
+	if id == s.onID {
+		return nil, fmt.Errorf("simulated dependency read failure")
+	}
+	return s.Store.DepList(id, direction)
+}
+
+// TestSlingDispatchHoldReadFailure is AC-6: a non-forced formula sling whose
+// required hold-state read fails reports the failure and never pours the
+// affected input — a single sling refuses with the typed probe error, a batch
+// child's fresh-read failure fails that child while siblings proceed, and a
+// graph.v2 launch whose convoy membership cannot be listed, or that tracks a
+// member no class can resolve, is refused as a unit.
+func TestSlingDispatchHoldReadFailure(t *testing.T) {
+	t.Run("guard read failure refuses the single sling", func(t *testing.T) {
+		base := beads.NewMemStore()
+		source, err := base.Create(beads.Bead{Title: "source", Type: "task", Status: "open"})
+		if err != nil {
+			t.Fatalf("creating source bead: %v", err)
+		}
+		wrapped := &flakyGetStore{Store: base, onID: source.ID, okReads: 1}
+		runner := newFakeRunner()
+		deps := withStore(testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run), wrapped)
+		before := beadCount(t, base)
+
+		_, err = DoSling(SlingOpts{
+			Target:        config.Agent{Name: "reviewer", MaxActiveSessions: intPtr(1)},
+			BeadOrFormula: source.ID,
+			OnFormula:     "code-review",
+		}, deps, deps.Store)
+		var probeErr *HoldProbeError
+		if !errors.As(err, &probeErr) {
+			t.Fatalf("DoSling error = %v, want HoldProbeError", err)
+		}
+		if probeErr.BeadID != source.ID {
+			t.Errorf("probe error BeadID = %q, want %q", probeErr.BeadID, source.ID)
+		}
+		if !strings.Contains(err.Error(), source.ID) {
+			t.Errorf("error %q must name the bead it could not read", err.Error())
+		}
+		if after := beadCount(t, base); after != before {
+			t.Fatalf("bead count = %d, want %d: a failed hold read must pour nothing", after, before)
+		}
+	})
+
+	t.Run("batch child fresh-read failure fails the child, siblings proceed", func(t *testing.T) {
+		base := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "CV-1", Title: "convoy", Type: "convoy", Status: "open"},
+			{ID: "flaky-1", Title: "flaky", Type: "task", Status: "open", ParentID: "CV-1"},
+			{ID: "plain-1", Title: "plain", Type: "task", Status: "open", ParentID: "CV-1"},
+		}, nil)
+		wrapped := &flakyGetStore{Store: base, onID: "flaky-1", okReads: 0}
+		runner := newFakeRunner()
+		deps := withStore(testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run), wrapped)
+
+		result, err := DoSlingBatch(SlingOpts{
+			Target:        config.Agent{Name: "reviewer", MaxActiveSessions: intPtr(1)},
+			BeadOrFormula: "CV-1",
+			OnFormula:     "code-review",
+		}, deps, wrapped)
+		var probeErr *HoldProbeError
+		if !errors.As(err, &probeErr) {
+			t.Fatalf("DoSlingBatch error = %v, want HoldProbeError in the batch error", err)
+		}
+		if probeErr.BeadID != "flaky-1" {
+			t.Errorf("probe error BeadID = %q, want flaky-1", probeErr.BeadID)
+		}
+		if result.Routed != 1 || result.Failed != 1 {
+			t.Errorf("Routed = %d, Failed = %d, want 1/1 (the sibling proceeds)", result.Routed, result.Failed)
+		}
+		var flaky, plain *SlingChildResult
+		for i := range result.Children {
+			switch result.Children[i].BeadID {
+			case "flaky-1":
+				flaky = &result.Children[i]
+			case "plain-1":
+				plain = &result.Children[i]
+			}
+		}
+		if flaky == nil || !flaky.Failed || !strings.Contains(flaky.FailReason, "flaky-1") {
+			t.Errorf("flaky child result = %+v, want Failed with the read failure naming flaky-1", flaky)
+		}
+		if plain == nil || !plain.Routed {
+			t.Errorf("plain child result = %+v, want Routed", plain)
+		}
+	})
+
+	t.Run("convoy membership listing failure refuses the launch", func(t *testing.T) {
+		formulaDir := t.TempDir()
+		writeGraphV2ConvoyFormula(t, formulaDir)
+		cfg := graphV2SlingTestConfig(t, formulaDir)
+		base := beads.NewMemStore()
+		convoy, err := base.Create(beads.Bead{Title: "convoy", Type: "convoy"})
+		if err != nil {
+			t.Fatalf("creating convoy: %v", err)
+		}
+		member, err := base.Create(beads.Bead{Title: "member", Type: "task", Status: "open"})
+		if err != nil {
+			t.Fatalf("creating member: %v", err)
+		}
+		if err := convoycore.TrackItemIn(convoycore.MemberClasses{Convoy: beadstest.Work(base)}, convoy.ID, member.ID); err != nil {
+			t.Fatalf("tracking member: %v", err)
+		}
+		wrapped := &depListFailingStore{Store: base, onID: convoy.ID}
+		runner := newFakeRunner()
+		deps := withStore(testDeps(cfg, runtime.NewFake(), runner.run), wrapped)
+		before := beadCount(t, base)
+
+		_, err = DoSlingBatch(SlingOpts{
+			Target:        config.Agent{Name: "reviewer", MaxActiveSessions: intPtr(1)},
+			BeadOrFormula: convoy.ID,
+			OnFormula:     "graph-work",
+		}, deps, deps.Store)
+		var probeErr *HoldProbeError
+		if !errors.As(err, &probeErr) {
+			t.Fatalf("DoSlingBatch error = %v, want HoldProbeError", err)
+		}
+		if probeErr.BeadID != convoy.ID {
+			t.Errorf("probe error BeadID = %q, want %q", probeErr.BeadID, convoy.ID)
+		}
+		if after := beadCount(t, base); after != before {
+			t.Fatalf("bead count = %d, want %d: an unlistable convoy must launch no workflow", after, before)
+		}
+	})
+
+	t.Run("unresolved convoy member refuses the launch", func(t *testing.T) {
+		formulaDir := t.TempDir()
+		writeGraphV2ConvoyFormula(t, formulaDir)
+		cfg := graphV2SlingTestConfig(t, formulaDir)
+		base := beads.NewMemStore()
+		convoy, err := base.Create(beads.Bead{Title: "convoy", Type: "convoy"})
+		if err != nil {
+			t.Fatalf("creating convoy: %v", err)
+		}
+		if err := base.DepAdd(convoy.ID, "gas-404", "tracks"); err != nil {
+			t.Fatalf("adding dangling tracks dep: %v", err)
+		}
+		runner := newFakeRunner()
+		deps := withStore(testDeps(cfg, runtime.NewFake(), runner.run), base)
+		before := beadCount(t, base)
+
+		_, err = DoSlingBatch(SlingOpts{
+			Target:        config.Agent{Name: "reviewer", MaxActiveSessions: intPtr(1)},
+			BeadOrFormula: convoy.ID,
+			OnFormula:     "graph-work",
+		}, deps, deps.Store)
+		var probeErr *HoldProbeError
+		if !errors.As(err, &probeErr) {
+			t.Fatalf("DoSlingBatch error = %v, want HoldProbeError", err)
+		}
+		if probeErr.BeadID != "gas-404" {
+			t.Errorf("probe error BeadID = %q, want gas-404 (the member that cannot be resolved)", probeErr.BeadID)
+		}
+		if after := beadCount(t, base); after != before {
+			t.Fatalf("bead count = %d, want %d: an unresolvable member must launch no workflow", after, before)
 		}
 	})
 }

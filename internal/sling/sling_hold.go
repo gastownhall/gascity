@@ -8,6 +8,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
 )
 
@@ -52,6 +53,24 @@ func (e *DispatchHoldError) Error() string {
 		what, strings.Join(parts, "; "))
 }
 
+// HoldProbeError reports that the dispatch-hold guard could not read the bead
+// state it needed to decide whether a pour is safe. The launch fails closed:
+// a read that cannot see the labels cannot prove the work unheld, and pouring
+// over possibly-held work is exactly what the guard exists to prevent.
+type HoldProbeError struct {
+	BeadID string
+	Err    error
+}
+
+// Error names the bead whose hold state could not be verified and why, with
+// the same override a confirmed hold offers.
+func (e *HoldProbeError) Error() string {
+	return fmt.Sprintf("cannot verify dispatch holds on %s: %v (fix the read failure, or re-run with --force to pour anyway)", e.BeadID, e.Err)
+}
+
+// Unwrap exposes the underlying read failure.
+func (e *HoldProbeError) Unwrap() error { return e.Err }
+
 // dispatchHoldWarning is the visible-not-blocking form of the hold guard: the
 // sling continues (plain routing, preview, an already-settled no-op), and the
 // warning names the bead, the hold, and both ways forward.
@@ -70,18 +89,22 @@ func dispatchHoldWarning(beadID, hold string) string {
 // the operator's override and skips the check; a dry run never writes and
 // previews instead.
 //
-// A membership listing that fails cannot name held members, so the check
-// stands down there and the launch proceeds under the remaining guards.
+// Every read this check makes is required: a membership listing that fails,
+// or a member the convoy tracks but cannot resolve, refuses the launch — a
+// convoy the guard cannot see cannot be proven unheld.
 func checkConvoyDispatchHolds(deps SlingDeps, convoyID string, opts SlingOpts) error {
 	if opts.Force || opts.DryRun || convoyID == "" {
 		return nil
 	}
 	members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: deps.Store}, convoyID, false)
 	if err != nil {
-		return nil
+		return &HoldProbeError{BeadID: convoyID, Err: fmt.Errorf("listing nonterminal members of input convoy %s: %w", convoyID, err)}
 	}
 	held := make([]HeldInput, 0, len(members))
 	for _, m := range members {
+		if convoycore.IsUnresolvedTrackedItem(m) {
+			return &HoldProbeError{BeadID: m.ID, Err: fmt.Errorf("member %s of input convoy %s cannot be resolved, so its hold state is unknown", m.ID, convoyID)}
+		}
 		if hold := beadmeta.DispatchHold(m.Labels); hold != "" {
 			held = append(held, HeldInput{BeadID: m.ID, Hold: hold})
 		}
@@ -96,9 +119,12 @@ func checkConvoyDispatchHolds(deps SlingDeps, convoyID string, opts SlingOpts) e
 // own querier first, then the validation querier, then the work store — the
 // same precedence attachment reads use, so a bead the caller resolved through
 // a narrower view is inspected through that view. An absent querier is
-// skipped; a not-found continues to the next; any other read error is
-// returned; no querier that can read the bead exists reports (zero, false).
+// skipped; a not-found continues to the next; a read error is remembered while
+// the walk continues, so a flaky narrow view does not fail a read a later
+// handle can still answer. If no querier can read the bead, the first read
+// error is reported; a bead no querier has heard of reports (zero, false).
 func dispatchHoldRead(id string, querier BeadQuerier, deps SlingDeps) (beads.Bead, bool, error) {
+	var firstErr error
 	for _, q := range []BeadQuerier{querier, deps.ValidationQuerier, deps.Store} {
 		if absentQuerier(q) {
 			continue
@@ -110,7 +136,12 @@ func dispatchHoldRead(id string, querier BeadQuerier, deps SlingDeps) (beads.Bea
 		if errors.Is(err, beads.ErrNotFound) {
 			continue
 		}
-		return beads.Bead{}, false, fmt.Errorf("reading bead %s for hold check: %w", id, err)
+		if firstErr == nil {
+			firstErr = fmt.Errorf("reading bead %s for hold check: %w", id, err)
+		}
+	}
+	if firstErr != nil {
+		return beads.Bead{}, false, firstErr
 	}
 	return beads.Bead{}, false, nil
 }
@@ -137,20 +168,44 @@ func dispatchHoldRead(id string, querier BeadQuerier, deps SlingDeps) (beads.Bea
 // by the bead-state check before this guard runs).
 //
 // The bead is read through dispatchHoldRead; a bead that cannot be found at
-// all is left to the existing existence checks. Read errors are tolerated
-// here: the hold guard must never be the reason a pour fails on a flaky read
-// when every other guard has already passed — though the read failure itself
-// may still fail the launch through those guards.
+// all is left to the existing existence checks. A read that fails is not
+// tolerated: it cannot prove the bead unheld, so the launch is refused
+// fail-closed with a *HoldProbeError instead of pouring over state the guard
+// could not see.
 func guardFormulaSlingDispatchHold(opts SlingOpts, deps SlingDeps, querier BeadQuerier, result *SlingResult) error {
 	if opts.Force || opts.DryRun || opts.IsFormula || opts.InlineText || result.routeOnly || !usesFormulaBackedRoute(opts) {
 		return nil
 	}
 	bead, ok, err := dispatchHoldRead(opts.BeadOrFormula, querier, deps)
-	if err != nil || !ok {
+	if err != nil {
+		// A read that fails cannot prove the work unheld: refuse closed
+		// rather than pour over state the guard could not see.
+		return &HoldProbeError{BeadID: opts.BeadOrFormula, Err: err}
+	}
+	if !ok {
 		return nil
 	}
 	if hold := beadmeta.DispatchHold(bead.Labels); hold != "" {
 		return &DispatchHoldError{Held: []HeldInput{{BeadID: bead.ID, Hold: hold}}}
 	}
 	return nil
+}
+
+// checkBeadStateForFormulaChild is CheckBeadStateWithOptions for the
+// per-child fresh read of a live formula batch: the read proves the child is
+// neither settled nor parked, so a bead that cannot be read fails the child
+// instead of pouring over state the batch could not see. The verdict is the
+// same; only the failed read differs.
+func checkBeadStateForFormulaChild(q BeadQuerier, beadID string, a config.Agent, deps SlingDeps, opts BeadCheckOptions) (BeadCheckResult, error) {
+	if q == nil {
+		return BeadCheckResult{}, &HoldProbeError{BeadID: beadID, Err: fmt.Errorf("no querier to read bead %s for the batch dispatch check", beadID)}
+	}
+	b, err := q.Get(beadID)
+	if err != nil {
+		return BeadCheckResult{}, &HoldProbeError{BeadID: beadID, Err: fmt.Errorf("reading bead %s for the batch dispatch check: %w", beadID, err)}
+	}
+	result := checkReadBeadState(q, b, beadID, a, deps, opts)
+	result.Status = b.Status
+	result.Hold = beadmeta.DispatchHold(b.Labels)
+	return result, nil
 }

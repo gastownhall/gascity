@@ -2455,9 +2455,30 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 
 		routeOnly := false
 		if !opts.Force {
-			check := CheckBeadStateWithOptions(querier, child.ID, a, deps, BeadCheckOptions{
-				NoConvoy: opts.NoConvoy,
-			})
+			// The fresh read proves a formula child is neither settled nor
+			// parked since the listing; on a formula pour a read that fails
+			// fails the child, never pours it. Plain batches keep the
+			// best-effort check: routing observes, and an unreadable child
+			// there is no pour over hidden state.
+			var check BeadCheckResult
+			if useFormula != "" {
+				var readErr error
+				check, readErr = checkBeadStateForFormulaChild(querier, child.ID, a, deps, BeadCheckOptions{
+					NoConvoy: opts.NoConvoy,
+				})
+				if readErr != nil {
+					childResult.fail(readErr)
+					batchResult.Children = append(batchResult.Children, childResult)
+					childErrors = append(childErrors, readErr)
+					telemetry.RecordSling(context.Background(), a.QualifiedName(), TargetType(&a), batchMethod, readErr)
+					failed++
+					continue
+				}
+			} else {
+				check = CheckBeadStateWithOptions(querier, child.ID, a, deps, BeadCheckOptions{
+					NoConvoy: opts.NoConvoy,
+				})
+			}
 			if skips.skip(check, &childResult) {
 				batchResult.Children = append(batchResult.Children, childResult)
 				continue
