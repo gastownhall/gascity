@@ -281,3 +281,17 @@ func TestWorkflowBeadFromBead_MetadataClone(t *testing.T) {
 		t.Fatalf("nil metadata projected to non-nil: %#v", nilGot.Metadata)
 	}
 }
+
+// TestWorkflowStepStateBlockedIsPending pins that a blocked step presents as
+// pending, as it did when bd's blocked status read "open".
+func TestWorkflowStepStateBlockedIsPending(t *testing.T) {
+	t.Parallel()
+	for _, b := range []beads.Bead{
+		{Status: "blocked"},
+		{Status: "blocked", Assignee: "worker"},
+	} {
+		if got := WorkflowStatus(b); got != "pending" {
+			t.Errorf("WorkflowStatus(%+v) = %q, want %q", b, got, "pending")
+		}
+	}
+}

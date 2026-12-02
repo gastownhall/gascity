@@ -442,3 +442,31 @@ func TestHandleStatusServesRecentResponseDespiteIndexAdvance(t *testing.T) {
 		t.Fatalf("Work.Open = %d, want 2 (cached within TTL floor)", second.Work.Open)
 	}
 }
+
+// TestStatusStoredWorkCountsCountsBlockedAsOpen pins that a blocked bead stays
+// in the /status Open bucket, where it was counted when bd's blocked status
+// read "open".
+func TestStatusStoredWorkCountsCountsBlockedAsOpen(t *testing.T) {
+	store := beads.NewMemStore()
+	for _, status := range []string{"open", "blocked", "in_progress"} {
+		created, err := store.Create(beads.Bead{Type: "task", Title: status + " work"})
+		if err != nil {
+			t.Fatalf("Create %s: %v", status, err)
+		}
+		if status == "open" {
+			continue
+		}
+		s := status
+		if err := store.Update(created.ID, beads.UpdateOpts{Status: &s}); err != nil {
+			t.Fatalf("Update %s: %v", status, err)
+		}
+	}
+
+	wc, err := statusStoredWorkCounts(context.Background(), newFakeState(t), testWorkLeg(t, store))
+	if err != nil {
+		t.Fatalf("statusStoredWorkCounts: %v", err)
+	}
+	if wc.Open != 2 || wc.InProgress != 1 {
+		t.Fatalf("Work = %+v, want open=2 (open + blocked) and in_progress=1", wc)
+	}
+}

@@ -227,7 +227,7 @@ func ProcessControl(store beads.GraphStore, bead beads.Bead, opts ProcessOptions
 		opts.routeCfg = &routeConfigCache{}
 	}
 	opts.view = &rootView{}
-	if bead.Status != "open" {
+	if !beads.IsOpenStatus(bead.Status) {
 		// A control bead that is not open — typically closed while a stale
 		// row still offers it, or stuck at in_progress after a rogue
 		// `bd update --status in_progress` from a worker — is a no-op:
@@ -836,7 +836,7 @@ func (s scopeSnapshot) hasOpenScopeMembers(ignoreIDs ...string) bool {
 		ignored[id] = struct{}{}
 	}
 	for _, member := range s.members {
-		if member.Status != "open" {
+		if !beads.IsOpenStatus(member.Status) {
 			continue
 		}
 		if _, skip := ignored[member.ID]; skip {
@@ -957,7 +957,7 @@ func (s scopeSnapshot) skipOpenScopeMembers(store beads.GraphStore, skipControlI
 		}
 		all = loaded
 	}
-	pending := scopeUnsettledMembers(s.members, all, skipControlID, func(b beads.Bead) bool { return b.Status == "open" })
+	pending := scopeUnsettledMembers(s.members, all, skipControlID, func(b beads.Bead) bool { return beads.IsOpenStatus(b.Status) })
 
 	skipped := 0
 	// Termination: nothing is ever added to pending below, and every round that

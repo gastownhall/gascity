@@ -901,6 +901,25 @@ func IsReadyExcludedType(t string) bool {
 	return readyExcludeTypes[t]
 }
 
+// IsOpenStatus reports whether status is in Gas City's open set: "open" or
+// "blocked". A blocked bead is unfinished work that is parked, not started, so
+// it is open work for every question that asks whether work is still pending.
+//
+// Each comparison of a bead status with "open" asks one of three questions,
+// and the question picks the comparison:
+//
+//   - Pending or live: is this work still unfinished, owned, or counted as
+//     open? Use IsOpenStatus.
+//   - Claimable or raw open: may this bead be readied, claimed, served as
+//     demand, or re-routed now? Compare exactly with "open": bd leaves blocked
+//     out of its ready set and refuses to claim it (IsReadyCandidateForTier).
+//   - Value identity: a query or write input, a Reopen short-circuit, an
+//     encoder rewrite, or an invariant on a bead Gas City created. Compare
+//     exactly.
+func IsOpenStatus(status string) bool {
+	return status == "open" || status == "blocked"
+}
+
 // IsReadyCandidate reports whether a bead passes the store-independent default
 // Ready filters: open status, main tier, actionable type, and no future
 // defer_until. Dependency and assignee checks are store-specific and happen

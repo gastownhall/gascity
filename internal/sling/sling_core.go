@@ -2291,7 +2291,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		switch {
 		case coordclass.ControllerOwned(c), coordclass.CoordinationOwned(c):
 			owned = append(owned, c)
-		case c.Status == "open":
+		case beads.IsOpenStatus(c.Status):
 			open = append(open, c)
 		default:
 			skipped = append(skipped, c)
@@ -2564,7 +2564,7 @@ type batchSkips struct {
 // read (empty Status) stays dispatchable, as the check is best-effort.
 func (s *batchSkips) skip(check BeadCheckResult, childResult *SlingChildResult) bool {
 	switch {
-	case check.Status != "" && check.Status != "open":
+	case check.Status != "" && !beads.IsOpenStatus(check.Status):
 		childResult.Status = check.Status
 		s.notOpen++
 	case check.Idempotent:
