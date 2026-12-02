@@ -121,6 +121,20 @@ func TestSessionClassifierInfoEquivalence(t *testing.T) {
 				"session_origin": "ephemeral",
 			},
 		},
+		"api-created": {
+			// #6095: an API-created agent row keeps its ephemeral origin and
+			// carries the api_created marker the lifecycle classifiers read.
+			ID:     "ga-apicreated",
+			Type:   session.BeadType,
+			Title:  "worker",
+			Labels: []string{session.LabelSession},
+			Metadata: map[string]string{
+				"template":       "worker",
+				"agent_name":     "worker-adhoc-api",
+				"session_origin": "ephemeral",
+				"api_created":    "true",
+			},
+		},
 		"ephemeral-via-pool-slot-name": {
 			ID:     "ga-ephname",
 			Type:   session.BeadType,
