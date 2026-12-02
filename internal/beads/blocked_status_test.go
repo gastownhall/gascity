@@ -302,3 +302,30 @@ func TestBlockedBeadIsNeitherReadyNorClaimable(t *testing.T) {
 		t.Fatalf("after refused claim: status %q assignee %q, want blocked and unassigned", got.Status, got.Assignee)
 	}
 }
+
+// TestReopenBlockedBeadYieldsOpen pins that Reopen moves a blocked bead to
+// exactly "open" on every engine, not to another open-set member.
+func TestReopenBlockedBeadYieldsOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		store func(t *testing.T) beads.Store
+	}{
+		{name: "MemStore", store: func(*testing.T) beads.Store { return beads.NewMemStore() }},
+		{name: "SQLiteStore", store: openSQLiteStatusStore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := tc.store(t)
+			id := createBlockedBead(t, store)
+			if err := store.Reopen(id); err != nil {
+				t.Fatalf("Reopen: %v", err)
+			}
+			got, err := store.Get(id)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if got.Status != "open" {
+				t.Fatalf("Status after Reopen = %q, want open", got.Status)
+			}
+		})
+	}
+}
