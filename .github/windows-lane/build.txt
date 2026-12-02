@@ -62,6 +62,7 @@
 ./internal/sdnotify
 ./internal/searchpath
 ./internal/shellquote
+./internal/sling
 ./internal/ssrf
 ./internal/telemetry
 ./internal/testenv
