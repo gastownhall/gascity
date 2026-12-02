@@ -519,7 +519,7 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 			ImagePullPolicy: corev1.PullIfNotPresent,
 			Command:         []string{"sh", "-c", "while [ ! -f /workspace/.gc-ready ]; do sleep 0.5; done"},
 			VolumeMounts:    initVolMounts,
-			SecurityContext: restrictedAgentSecurityContext(),
+			SecurityContext: stageSecurityContext(linuxUsername),
 		}}
 	}
 
@@ -552,6 +552,16 @@ func agentSecurityContext(linuxUsername string) *corev1.SecurityContext {
 	return &corev1.SecurityContext{
 		RunAsUser: &rootUID,
 	}
+}
+
+// stageSecurityContext returns the staging init container's security context.
+// The normal path is Restricted-compatible; the legacy LINUX_USERNAME path
+// leaves it unset so the image's own user applies, as before.
+func stageSecurityContext(linuxUsername string) *corev1.SecurityContext {
+	if linuxUsername != "" {
+		return nil
+	}
+	return restrictedAgentSecurityContext()
 }
 
 func restrictedAgentSecurityContext() *corev1.SecurityContext {

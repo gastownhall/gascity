@@ -442,6 +442,12 @@ func TestBuildPod_LinuxUsernameKeepsLegacyRootSetup(t *testing.T) {
 	if security == nil || security.RunAsUser == nil || *security.RunAsUser != 0 {
 		t.Fatalf("legacy Linux username securityContext = %v, want runAsUser 0", security)
 	}
+	if len(pod.Spec.InitContainers) != 1 {
+		t.Fatalf("len(InitContainers) = %d, want 1", len(pod.Spec.InitContainers))
+	}
+	if stage := pod.Spec.InitContainers[0].SecurityContext; stage != nil {
+		t.Errorf("legacy Linux username stage securityContext = %+v, want nil (image user applies)", stage)
+	}
 	args := strings.Join(pod.Spec.Containers[0].Args, " ")
 	for _, want := range []string{"useradd", "/etc/sudoers.d/", "chown -R"} {
 		if !strings.Contains(args, want) {
