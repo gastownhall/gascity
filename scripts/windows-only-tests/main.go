@@ -232,7 +232,16 @@ func windowsOnlyTests(dir string) ([]string, error) {
 	var hasGo bool
 	var names []string
 	for _, entry := range entries {
-		if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".go") {
+		if !strings.HasSuffix(entry.Name(), ".go") {
+			continue
+		}
+		// Stat follows symlinks, which DirEntry.Type does not: a local Bazel
+		// test run exposes every runfile as one.
+		info, err := os.Stat(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("stat %s: %w", entry.Name(), err)
+		}
+		if !info.Mode().IsRegular() {
 			continue
 		}
 		hasGo = true
