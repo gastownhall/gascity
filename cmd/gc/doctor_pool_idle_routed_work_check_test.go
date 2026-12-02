@@ -434,6 +434,123 @@ func TestPoolIdleRoutedWorkCheckSurfacesDependencyReadFailure(t *testing.T) {
 	}
 }
 
+// bd never blocks a dependent on an "external:" target or on a target with a
+// different id prefix (internal/beads/cross_store_refs.go), so a routed row
+// whose only blocking edge names one is claimable. The check must count it and
+// must not try to resolve the target in this store, where it is absent.
+func TestPoolIdleRoutedWorkCheckCountsRowsWithCrossStoreBlockers(t *testing.T) {
+	for name, target := range map[string]string{
+		"external capability": "external:rig:cap",
+		"other prefix":        "HQ-9",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			cfg := &config.City{
+				Agents: []config.Agent{{Name: "builder", Dir: "gascity"}},
+			}
+			store := beads.NewMemStoreFrom(0, []beads.Bead{
+				poolIdleWorkSessionBead("gascity/builder", "active", ""),
+				poolIdleWorkRoutedBeadID("GA-1"),
+			}, []beads.Dep{{IssueID: "GA-1", DependsOnID: target, Type: "blocks"}})
+
+			result := newPoolIdleRoutedWorkCheck(cfg, cityDir, func(_ string) (beads.Store, error) {
+				return store, nil
+			}).Run(&doctor.CheckContext{})
+
+			if result.Status != doctor.StatusWarning {
+				t.Fatalf("status = %v, want warning for the claimable routed row: %#v", result.Status, result)
+			}
+			details := strings.Join(result.Details, "\n")
+			if !strings.Contains(details, "1 unclaimed routed bead(s) (GA-1)") {
+				t.Fatalf("details should count GA-1, whose blocker %s bd never judges:\n%s", target, details)
+			}
+			if strings.Contains(details, "skipped") || strings.Contains(result.Message, "skipped") {
+				t.Fatalf("a %s blocker skipped the scope: %q\n%s", target, result.Message, details)
+			}
+		})
+	}
+}
+
+// poolIdleRoutedWorkGetFailStore fails Get for one id, so the check cannot
+// resolve that blocker.
+type poolIdleRoutedWorkGetFailStore struct {
+	beads.Store
+	failID string
+}
+
+func (s poolIdleRoutedWorkGetFailStore) Get(id string) (beads.Bead, error) {
+	if id == s.failID {
+		return beads.Bead{}, errors.New("blocker read boom")
+	}
+	return s.Store.Get(id)
+}
+
+// A same-prefix blocker that cannot be read must surface as a skipped scope
+// naming the routed bead, not be read as "not blocked".
+func TestPoolIdleRoutedWorkCheckSurfacesBlockerReadFailure(t *testing.T) {
+	cityDir := t.TempDir()
+	cfg := &config.City{
+		Agents: []config.Agent{{Name: "builder", Dir: "gascity"}},
+	}
+	store := poolIdleRoutedWorkGetFailStore{Store: beads.NewMemStoreFrom(0, []beads.Bead{
+		poolIdleWorkSessionBead("gascity/builder", "active", ""),
+		poolIdleWorkRoutedBeadID("GA-1"),
+		poolIdleWorkBlocker("GA-3", "open", ""),
+	}, []beads.Dep{{IssueID: "GA-1", DependsOnID: "GA-3", Type: "blocks"}}), failID: "GA-3"}
+
+	result := newPoolIdleRoutedWorkCheck(cfg, cityDir, func(_ string) (beads.Store, error) {
+		return store, nil
+	}).Run(&doctor.CheckContext{})
+
+	if result.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want warning (skipped scope): %#v", result.Status, result)
+	}
+	details := strings.Join(result.Details, "\n")
+	for _, want := range []string{"skipped", "GA-1", "GA-3", "blocker read boom"} {
+		if !strings.Contains(details, want) {
+			t.Fatalf("details missing %q:\n%s", want, details)
+		}
+	}
+	if strings.Contains(result.Message, "have unclaimed routed work") {
+		t.Fatalf("message reports a finding for a row whose blocker could not be read: %q", result.Message)
+	}
+}
+
+// One template's routed-work read failing skips only that template: another
+// idle template in the same store still reports its finding.
+func TestPoolIdleRoutedWorkCheckKeepsOtherTemplatesWhenOneFails(t *testing.T) {
+	cityDir := t.TempDir()
+	cfg := &config.City{
+		Agents: []config.Agent{{Name: "builder", Dir: "gascity"}, {Name: "tester", Dir: "gascity"}},
+	}
+	testerWork := poolIdleWorkRoutedBead("gascity/tester", "")
+	testerWork.ID = "GA-7"
+	store := poolIdleRoutedWorkGetFailStore{Store: beads.NewMemStoreFrom(0, []beads.Bead{
+		poolIdleWorkNamedSessionBead("SESS-1", "gascity/builder"),
+		poolIdleWorkNamedSessionBead("SESS-2", "gascity/tester"),
+		poolIdleWorkRoutedBeadID("GA-1"),
+		poolIdleWorkBlocker("GA-3", "open", ""),
+		testerWork,
+	}, []beads.Dep{{IssueID: "GA-1", DependsOnID: "GA-3", Type: "blocks"}}), failID: "GA-3"}
+
+	result := newPoolIdleRoutedWorkCheck(cfg, cityDir, func(_ string) (beads.Store, error) {
+		return store, nil
+	}).Run(&doctor.CheckContext{})
+
+	if result.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want warning: %#v", result.Status, result)
+	}
+	if !strings.Contains(result.Message, "1 pool(s) have unclaimed routed work") || !strings.Contains(result.Message, "1 scope(s) skipped") {
+		t.Fatalf("message = %q, want one finding and one skipped scope", result.Message)
+	}
+	details := strings.Join(result.Details, "\n")
+	for _, want := range []string{"pool gascity/tester has 1 unclaimed routed bead(s) (GA-7)", "listing routed work for gascity/builder", "blocker read boom"} {
+		if !strings.Contains(details, want) {
+			t.Fatalf("details missing %q:\n%s", want, details)
+		}
+	}
+}
+
 // poolIdleRoutedWorkTierStore serves routed work that lives on the wisp tier: it
 // answers the routed-work query only when the caller asks for both tiers, the
 // way a relocated coordination-class store does (see beads.FederatedReadTier).
