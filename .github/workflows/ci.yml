@@ -236,7 +236,8 @@ jobs:
   # A package joins the list once its tests pass on Windows, and a test that
   # only builds on Windows needs its package here. The run prints every test's
   # result (-v) and keeps the complete raw text in windows-native.log, headed by
-  # the PR head SHA, GITHUB_SHA, the go version and GOFLAGS. The upload below
+  # the PR head SHA, GITHUB_SHA, the go version, GOFLAGS and the cgo mode
+  # (cgo=0: the job runs in the mode that ships). The upload below
   # retains that file under a name carrying the PR head SHA: the deploy gate
   # accounts a Windows-only owned test by name from this log (ga-1gujgibq), and
   # a package "ok" line is not that result.
@@ -246,6 +247,14 @@ jobs:
       - runner-policy
     runs-on: ${{ needs.runner-policy.outputs.runner_windows }}
     timeout-minutes: 30
+    env:
+      # Release builds and the cross lane are cgo off, but this runner has a
+      # C compiler, so cgo would default on and internal/beads would pull
+      # embedded Dolt and go-icu-regex, which needs ICU headers the runner
+      # lacks. Test in the mode that ships. Do not add -race to this job
+      # (race needs cgo); revisit if a release build ever turns cgo on for
+      # Windows (ga-c9fooii1).
+      CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
@@ -259,7 +268,7 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           $log = 'windows-native.log'
-          "head=$env:PR_HEAD_SHA merge=$env:GITHUB_SHA go=$(go version) GOFLAGS=$env:GOFLAGS" | Set-Content $log
+          "head=$env:PR_HEAD_SHA merge=$env:GITHUB_SHA go=$(go version) GOFLAGS=$env:GOFLAGS cgo=$(go env CGO_ENABLED)" | Set-Content $log
           go test -v -count=1 @(Get-Content .github/windows-lane/test.txt) 2>&1 | Tee-Object -FilePath $log -Append
       - name: Retain the native Windows test log
         if: ${{ !cancelled() }}
