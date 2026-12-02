@@ -169,9 +169,10 @@ func DemandOnlySingletonWakeRefused(cfg *config.City, agentCfg *config.Agent, in
 	return true
 }
 
-// isManualSessionInfo reports whether info was created as a manual session.
+// isManualSessionInfo reports whether info is user-owned: created as a manual
+// session, or by an API agent create on a multi-session template.
 func isManualSessionInfo(info Info) bool {
-	return strings.TrimSpace(info.SessionOrigin) == "manual" || info.ManualSessionMetadata == "true"
+	return strings.TrimSpace(info.SessionOrigin) == "manual" || info.ManualSessionMetadata == "true" || info.APICreated
 }
 
 // AgentNameInfo returns the session's agent name: the agent_name metadata,

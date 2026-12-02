@@ -440,6 +440,9 @@ var registry = slices.Concat([]Field{
 
 	// Assignment identity (sessionAssignmentIdentifiersForConfig's reads).
 	{Key: NamedSessionIdentityMetadata, Class: ClassAssignmentIdentity, Premise: true, Writers: sites(op("cmd/gc/cmd_session.go", "cmdSessionNew"))},
+	// An API agent create's provenance (SESSION-RECON-015): it keeps the row's
+	// ephemeral origin out of pool ownership, which the identifiers read.
+	{Key: APICreatedMetadataKey, Class: ClassAssignmentIdentity, Writers: sites(op("internal/session/api_created.go", "APIAgentCreateMetadata"))},
 
 	// Launch configuration.
 	{Key: "session_key", Class: ClassLaunchConfig, Premise: true, Writers: sites(op(srcManager, "Manager.PersistSessionKey"))},

@@ -40,13 +40,10 @@ func (s *Server) agentTemplateLaunchCommand(agentCfg config.Agent, resolved *con
 	return launch.Command, nil
 }
 
-func agentSessionCreateMetadata(metadata map[string]string, identity string) map[string]string {
-	if metadata == nil {
-		metadata = make(map[string]string)
-	}
-	metadata["agent_name"] = identity
-	metadata["session_origin"] = "ephemeral"
-	return metadata
+// agentSessionCreateMetadata is an agent create's identity metadata for both
+// create projections (REST and Huma); session.APIAgentCreateMetadata owns it.
+func agentSessionCreateMetadata(metadata map[string]string, agentCfg config.Agent, identity string) map[string]string {
+	return session.APIAgentCreateMetadata(metadata, agentCfg, identity)
 }
 
 // demandOnlySingletonCreateRefusal returns the message refusing an agent
