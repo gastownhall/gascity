@@ -343,3 +343,83 @@ func TestSlingOnFormulaAttachesEachConvoyChildLikeCLI(t *testing.T) {
 		t.Fatalf("batch = %+v, want convoy with 2 of 2 routed", resp.Batch)
 	}
 }
+
+// beadCountAPI snapshots the number of beads in the store, closed included,
+// so a guard refusal is provable as "nothing was minted".
+func beadCountAPI(t *testing.T, store beads.Store) int {
+	t.Helper()
+	all, err := store.List(beads.ListQuery{IncludeClosed: true, AllowScan: true})
+	if err != nil {
+		t.Fatalf("listing beads: %v", err)
+	}
+	return len(all)
+}
+
+// TestSlingDispatchHoldHTTP is AC-7 (and the API leg of AC-3): a sling
+// request the hold guard refuses comes back 409 conflict-wrong-state naming
+// the held input, with no launch artifacts written, and a plain route over
+// held work keeps its 200 with the hold warning visible in the response.
+func TestSlingDispatchHoldHTTP(t *testing.T) {
+	h, state := newSlingTestServer(t)
+	formulaDir := t.TempDir()
+	state.cfg.FormulaLayers.City = []string{formulaDir}
+	v1Formula := "formula = \"code-review\"\nversion = 1\n\n[[steps]]\nid = \"review\"\ntitle = \"Review\"\n"
+	if err := os.WriteFile(filepath.Join(formulaDir, "code-review.toml"), []byte(v1Formula), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := state.stores["myrig"]
+	held, err := store.Create(beads.Bead{
+		Title:  "held work",
+		Type:   "task",
+		Status: "open",
+		Labels: []string{beadmeta.HoldExternalLabel},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("held bead refuses the pour with 409 conflict-wrong-state", func(t *testing.T) {
+		before := beadCountAPI(t, store)
+		body := `{"target":"myrig/worker","formula":"code-review","attached_bead_id":"` + held.ID + `"}`
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, newPostRequest(cityURL(state, "/sling"), strings.NewReader(body)))
+
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status = %d, want 409; body = %s", rec.Code, rec.Body.String())
+		}
+		bodyStr := rec.Body.String()
+		if !strings.Contains(bodyStr, "conflict-wrong-state") {
+			t.Errorf("body %s does not name the conflict-wrong-state problem type", bodyStr)
+		}
+		if !strings.Contains(bodyStr, held.ID) || !strings.Contains(bodyStr, beadmeta.HoldExternalLabel) {
+			t.Errorf("body %s must name the held bead and its hold", bodyStr)
+		}
+		if after := beadCountAPI(t, store); after != before {
+			t.Fatalf("bead count = %d, want %d: the refusal must create no launch artifacts", after, before)
+		}
+		got, err := store.Get(held.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Metadata["gc.molecule_id"] != "" || got.Metadata["gc.routed_to"] != "" {
+			t.Errorf("held bead metadata = %v, want no molecule or route stamped by the refusal", got.Metadata)
+		}
+	})
+
+	t.Run("plain route over held work stays 200 with a hold warning", func(t *testing.T) {
+		body := `{"target":"myrig/worker","bead":"` + held.ID + `","no_formula":true}`
+		rec, resp := postSlingJSON(t, h, state, body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+		}
+		found := false
+		for _, w := range resp.Warnings {
+			if strings.Contains(w, held.ID) && strings.Contains(w, beadmeta.HoldExternalLabel) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("warnings = %q, want the hold warning naming %s", resp.Warnings, held.ID)
+		}
+	})
+}

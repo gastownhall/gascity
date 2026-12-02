@@ -292,6 +292,20 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 			fmt.Fprintf(apiSlingStderr(), "gc api sling: %v\n", err) //nolint:errcheck
 			return nil, http.StatusInternalServerError, "attachment_probe_failed", probeErr.Error(), nil
 		}
+		var holdErr *sling.DispatchHoldError
+		if errors.As(err, &holdErr) {
+			// The pour was refused over work parked on a canonical dispatch
+			// hold: a conflict with the bead's current state, resolvable by
+			// releasing the hold or forcing the pour.
+			return nil, http.StatusConflict, "dispatch_hold", err.Error(), nil
+		}
+		var holdProbeErr *sling.HoldProbeError
+		if errors.As(err, &holdProbeErr) {
+			// The hold guard could not read the hold state, so the launch
+			// failed closed: a store fault, surfaced as such.
+			fmt.Fprintf(apiSlingStderr(), "gc api sling: %v\n", err) //nolint:errcheck
+			return nil, http.StatusInternalServerError, "hold_probe_failed", err.Error(), nil
+		}
 		var conflictErr *sourceworkflow.ConflictError
 		if errors.As(err, &conflictErr) {
 			return nil, http.StatusConflict, "conflict", err.Error(), conflictErr

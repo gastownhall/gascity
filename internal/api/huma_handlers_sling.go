@@ -148,6 +148,11 @@ func (s *Server) humaHandleSling(ctx context.Context, input *SlingInput) (*Sling
 			// attaching would double up on work in progress.
 			return nil, apierr.ConflictWrongState.Msg(message)
 		}
+		if code == "dispatch_hold" {
+			// The pour was refused over work parked on a canonical dispatch
+			// hold; the message names the held beads and the override.
+			return nil, apierr.ConflictWrongState.Msg(message)
+		}
 		if code == "missing_bead" {
 			return nil, apierr.SlingMissingBead.Msg(message)
 		}
