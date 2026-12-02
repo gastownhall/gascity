@@ -252,7 +252,9 @@ func TestNativeDoltStoreMapsUpstreamStatusesToGasCityContract(t *testing.T) {
 		{beadslib.StatusOpen, nil, "open", false, false},
 		{beadslib.StatusInProgress, nil, "in_progress", false, false},
 		{beadslib.StatusClosed, nil, "closed", false, false},
-		{beadslib.Status("blocked"), nil, "open", false, false},
+		{beadslib.Status("blocked"), nil, "blocked", false, false},
+		{beadslib.Status("review"), nil, "open", false, false},
+		{beadslib.Status("testing"), nil, "open", false, false},
 		{beadslib.Status("deferred"), nil, "open", true, true},
 		// bd's deferred status is a deferral in its own right, dated or not
 		// (#6207): the date only says when bd's sweep may lift it, so both
@@ -337,9 +339,21 @@ func TestNativeDoltStoreListStatusOpenMatchesOpenNormalizedUpstreamStatuses(t *t
 		if !wantIDs[bead.ID] {
 			t.Fatalf("List(Status: open) returned unexpected bead %q from %+v", bead.ID, got)
 		}
-		if bead.Status != "open" {
-			t.Fatalf("List(Status: open) bead %q status = %q, want normalized open", bead.ID, bead.Status)
+		wantStatus := "open"
+		if bead.ID == "gc-blocked" {
+			wantStatus = "blocked"
 		}
+		if bead.Status != wantStatus {
+			t.Fatalf("List(Status: open) bead %q status = %q, want %q", bead.ID, bead.Status, wantStatus)
+		}
+	}
+
+	blocked, err := store.List(ListQuery{AllowScan: true, Status: "blocked", TierMode: TierBoth})
+	if err != nil {
+		t.Fatalf("List(Status: blocked): %v", err)
+	}
+	if len(blocked) != 1 || blocked[0].ID != "gc-blocked" || blocked[0].Status != "blocked" {
+		t.Fatalf("List(Status: blocked) = %+v, want only gc-blocked with status blocked", blocked)
 	}
 }
 
