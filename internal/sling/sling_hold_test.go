@@ -7,7 +7,9 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
+	convoycore "github.com/gastownhall/gascity/internal/convoy"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -683,4 +685,148 @@ func TestSlingDispatchHoldErrorDeterministicOrder(t *testing.T) {
 	if !strings.Contains(msg, "CV-9") {
 		t.Errorf("error %q does not name the container CV-9", msg)
 	}
+}
+
+// newConvoyHoldFixture builds graph.v2 sling deps over a mem store holding one
+// convoy whose single tracked member carries labels and status, so a convoy
+// launch's hold guard can be exercised per member state.
+func newConvoyHoldFixture(t *testing.T, memberStatus string, memberLabels []string) (SlingDeps, beads.Bead, beads.Bead) {
+	t.Helper()
+	formulaDir := t.TempDir()
+	writeGraphV2ConvoyFormula(t, formulaDir)
+	cfg := graphV2SlingTestConfig(t, formulaDir)
+	runner := newFakeRunner()
+	deps := testDeps(cfg, runtime.NewFake(), runner.run)
+	convoy, err := deps.Store.Create(beads.Bead{Title: "convoy", Type: "convoy"})
+	if err != nil {
+		t.Fatalf("creating convoy: %v", err)
+	}
+	member, err := deps.Store.Create(beads.Bead{
+		Title:  "member",
+		Type:   "task",
+		Status: memberStatus,
+		Labels: memberLabels,
+	})
+	if err != nil {
+		t.Fatalf("creating convoy member: %v", err)
+	}
+	if err := convoycore.TrackItemIn(convoycore.MemberClasses{Convoy: beadstest.Work(deps.Store)}, convoy.ID, member.ID); err != nil {
+		t.Fatalf("tracking member in convoy: %v", err)
+	}
+	if memberStatus != "open" {
+		// Create always stores an open bead, so a terminal fixture member is
+		// closed after tracking it.
+		if err := deps.Store.Close(member.ID); err != nil {
+			t.Fatalf("closing fixture member: %v", err)
+		}
+	}
+	return deps, convoy, member
+}
+
+// TestSlingDispatchHoldConvoy is AC-5: a non-forced formula batch over a held
+// container, and a non-forced graph.v2 launch whose input convoy carries a
+// held nonterminal member, fail as a unit before any write, identifying the
+// held inputs. A terminal held member does not block the launch, and --force
+// pours over held members with their labels unchanged.
+func TestSlingDispatchHoldConvoy(t *testing.T) {
+	t.Run("held container refuses the whole v1 formula batch", func(t *testing.T) {
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "CV-1", Title: "convoy", Type: "convoy", Status: "open", Labels: []string{beadmeta.HoldExternalLabel}},
+			{ID: "child-1", Title: "child", Type: "task", Status: "open", ParentID: "CV-1"},
+		}, nil)
+		runner := newFakeRunner()
+		deps := withStore(testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run), store)
+		before := beadCount(t, store)
+
+		_, err := DoSlingBatch(SlingOpts{
+			Target:        config.Agent{Name: "reviewer", MaxActiveSessions: intPtr(1)},
+			BeadOrFormula: "CV-1",
+			OnFormula:     "code-review",
+		}, deps, store)
+		var holdErr *DispatchHoldError
+		if !errors.As(err, &holdErr) {
+			t.Fatalf("DoSlingBatch error = %v, want DispatchHoldError", err)
+		}
+		if holdErr.ContainerID != "CV-1" {
+			t.Errorf("ContainerID = %q, want CV-1 (the refusal covers the container as a whole)", holdErr.ContainerID)
+		}
+		if len(holdErr.Held) != 1 || holdErr.Held[0].BeadID != "CV-1" || holdErr.Held[0].Hold != beadmeta.HoldExternalLabel {
+			t.Errorf("hold error = %+v, want held [CV-1 on %s]", holdErr.Held, beadmeta.HoldExternalLabel)
+		}
+		if after := beadCount(t, store); after != before {
+			t.Fatalf("bead count = %d, want %d: the refusal must mint nothing (no wisp, no child writes)", after, before)
+		}
+		child, err := store.Get("child-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := child.Metadata["gc.routed_to"]; got != "" {
+			t.Errorf("child-1 gc.routed_to = %q, want empty: no sibling may be poured from a held container", got)
+		}
+	})
+
+	t.Run("held member refuses the graph v2 launch as a unit", func(t *testing.T) {
+		deps, convoy, member := newConvoyHoldFixture(t, "open", []string{beadmeta.HoldMayorLabel})
+		before := beadCount(t, deps.Store)
+
+		_, err := DoSlingBatch(SlingOpts{
+			Target:        config.Agent{Name: "reviewer", MaxActiveSessions: intPtr(1)},
+			BeadOrFormula: convoy.ID,
+			OnFormula:     "graph-work",
+		}, deps, deps.Store)
+		var holdErr *DispatchHoldError
+		if !errors.As(err, &holdErr) {
+			t.Fatalf("DoSlingBatch error = %v, want DispatchHoldError", err)
+		}
+		if len(holdErr.Held) != 1 || holdErr.Held[0].BeadID != member.ID || holdErr.Held[0].Hold != beadmeta.HoldMayorLabel {
+			t.Fatalf("hold error = %+v, want held [%s on %s]", holdErr.Held, member.ID, beadmeta.HoldMayorLabel)
+		}
+		if holdErr.ContainerID != convoy.ID {
+			t.Errorf("ContainerID = %q, want %q (the launch is refused for the convoy as a unit)", holdErr.ContainerID, convoy.ID)
+		}
+		if after := beadCount(t, deps.Store); after != before {
+			t.Fatalf("bead count = %d, want %d: the refusal must launch no workflow", after, before)
+		}
+		assertSourceUntouched(t, deps.Store, member)
+	})
+
+	t.Run("terminal held member does not block the launch", func(t *testing.T) {
+		deps, convoy, _ := newConvoyHoldFixture(t, "closed", []string{beadmeta.HoldExternalLabel})
+
+		result, err := DoSlingBatch(SlingOpts{
+			Target:        config.Agent{Name: "reviewer", MaxActiveSessions: intPtr(1)},
+			BeadOrFormula: convoy.ID,
+			OnFormula:     "graph-work",
+		}, deps, deps.Store)
+		if err != nil {
+			t.Fatalf("a terminal held member must not block the launch: %v", err)
+		}
+		if result.WorkflowID == "" {
+			t.Errorf("result = %+v, want a launched workflow", result)
+		}
+	})
+
+	t.Run("forced graph launch pours over held members", func(t *testing.T) {
+		deps, convoy, member := newConvoyHoldFixture(t, "open", []string{beadmeta.HoldMayorLabel})
+
+		result, err := DoSlingBatch(SlingOpts{
+			Target:        config.Agent{Name: "reviewer", MaxActiveSessions: intPtr(1)},
+			BeadOrFormula: convoy.ID,
+			OnFormula:     "graph-work",
+			Force:         true,
+		}, deps, deps.Store)
+		if err != nil {
+			t.Fatalf("a forced launch must pour over held members: %v", err)
+		}
+		if result.WorkflowID == "" {
+			t.Errorf("result = %+v, want a launched workflow", result)
+		}
+		got, err := deps.Store.Get(member.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(got.Labels, ",") != strings.Join(member.Labels, ",") {
+			t.Errorf("member labels = %q, want unchanged %q", got.Labels, member.Labels)
+		}
+	})
 }

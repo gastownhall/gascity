@@ -8,6 +8,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	convoycore "github.com/gastownhall/gascity/internal/convoy"
 )
 
 // HeldInput names one bead a dispatch-hold guard refused to pour over, and
@@ -57,6 +58,38 @@ func (e *DispatchHoldError) Error() string {
 func dispatchHoldWarning(beadID, hold string) string {
 	return fmt.Sprintf("%s is parked on %s; not pouring a formula over it (release the hold, or re-run with --force to pour anyway)",
 		beadID, hold)
+}
+
+// checkConvoyDispatchHolds refuses a graph.v2 launch whose input convoy
+// carries held nonterminal work: the members the launch would consume are read
+// before the workflow is instantiated, and any member parked on a canonical
+// dispatch hold rejects the whole launch as a unit, naming it — a workflow
+// never pours steps over work somebody deliberately parked. Terminal members
+// are excluded up front (MembersIn with includeClosed false), so already-done
+// work cannot block a launch over the rest of the convoy. A forced launch is
+// the operator's override and skips the check; a dry run never writes and
+// previews instead.
+//
+// A membership listing that fails cannot name held members, so the check
+// stands down there and the launch proceeds under the remaining guards.
+func checkConvoyDispatchHolds(deps SlingDeps, convoyID string, opts SlingOpts) error {
+	if opts.Force || opts.DryRun || convoyID == "" {
+		return nil
+	}
+	members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: deps.Store}, convoyID, false)
+	if err != nil {
+		return nil
+	}
+	held := make([]HeldInput, 0, len(members))
+	for _, m := range members {
+		if hold := beadmeta.DispatchHold(m.Labels); hold != "" {
+			held = append(held, HeldInput{BeadID: m.ID, Hold: hold})
+		}
+	}
+	if len(held) > 0 {
+		return &DispatchHoldError{ContainerID: convoyID, Held: held}
+	}
+	return nil
 }
 
 // dispatchHoldRead fetches the bead a hold check inspects, trying the sling's

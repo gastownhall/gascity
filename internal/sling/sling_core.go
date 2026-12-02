@@ -794,6 +794,14 @@ func attachFormulaToBead(opts SlingOpts, deps SlingDeps, querier BeadQuerier, be
 		}
 		var fellBackToPlainRoute bool
 		lockedResult, lockedErr := withGraphV2SourceWorkflowLock(context.Background(), deps, beadID, func() (SlingResult, error) {
+			// Refuse the launch as a unit when the input convoy carries held
+			// nonterminal members, before the attach probe below burns stale
+			// wisps or the workflow is instantiated: a launch over parked work
+			// is the pour this guard exists to prevent, and burning attached
+			// state first would leave writes behind a refusal.
+			if err := checkConvoyDispatchHolds(deps, graphInv.InputConvoy, opts); err != nil {
+				return result, err
+			}
 			if err := checkNoMoleculeChildren(querier, beadID, deps.attachmentScope(), &result, true); err != nil {
 				var molErr *MoleculeAttachedError
 				if fallbackToPlainOnMoleculeConflict && errors.As(err, &molErr) {
@@ -2286,6 +2294,18 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 			singleDeps := deps
 			singleDeps.ValidationQuerier = containerQuerier
 			return DoSling(opts, singleDeps, containerQuerier)
+		}
+	}
+
+	// A live formula batch over a held container pours every open child of
+	// work somebody deliberately parked: refuse the whole batch as a unit,
+	// before any child is listed or attached. Graph formulas left above, to
+	// the single sling whose guard reads the container itself; plain batches
+	// keep observing below with warnings, and --force is the operator's
+	// override.
+	if useFormula != "" && !opts.Force && !opts.DryRun {
+		if hold := beadmeta.DispatchHold(b.Labels); hold != "" {
+			return SlingResult{}, &DispatchHoldError{ContainerID: b.ID, Held: []HeldInput{{BeadID: b.ID, Hold: hold}}}
 		}
 	}
 
