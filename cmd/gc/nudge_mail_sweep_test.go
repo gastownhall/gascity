@@ -1401,3 +1401,43 @@ func TestSweepStaleNudgeMail_StaleCacheDoesNotOverwriteTerminalShadow(t *testing
 		})
 	}
 }
+
+// TestSweepStaleNudgeMail_DeadLetterWithUnpaidDebtSurvives pins the gc 1.3.2
+// loss path of gastownhall/gascity#4299: a nudge dead-lettered while its
+// shadow store rejected writes keeps an open state=queued shadow and an unpaid
+// shadow debt. The sweep must treat it as live, so the debt's payer writes the
+// truthful failed record instead of the sweep writing gc-swept-stale.
+func TestSweepStaleNudgeMail_DeadLetterWithUnpaidDebtSurvives(t *testing.T) {
+	h := newNQCharHarness(t)
+	enqueueAndClaimForTest(t, h, "n-1")
+	h.failWrites = true
+	dead, err := recordQueuedNudgeFailureDetailed(h.city, h.shadow(), []string{"n-1"}, errNudgeManualDrop, time.Now())
+	h.failWrites = false
+	if err != nil || len(dead) != 1 {
+		t.Fatalf("dead-letter = %v, %v", nqCharItems(dead), err)
+	}
+	requireShadowStateForTest(t, h, "n-1", "queued")
+
+	sweepAt := time.Now().Add(11 * time.Minute)
+	state := loadNudgeStateForTest(t, h.city)
+	result, err := sweepStaleNudgeMail(h.shadow(), beads.MailStore{Store: h.store()}, &state, sweepAt,
+		nudgeMailSweepDefaultNudgeTTL, 0, 0, nudgeMailSweepWatchdogCloseBudget)
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if result.NudgeClosed != 0 {
+		t.Fatalf("NudgeClosed = %d, want 0: a dead letter with an unpaid debt was swept", result.NudgeClosed)
+	}
+	shadow, ok, err := nudgeFrontDoor(h.shadow()).FindIncludingTerminal("n-1")
+	if err != nil || !ok {
+		t.Fatalf("shadow of n-1: ok=%v err=%v", ok, err)
+	}
+	if !shadow.Open || shadow.State != "queued" {
+		t.Fatalf("shadow of n-1 after the sweep = state %q open %v, want open queued", shadow.State, shadow.Open)
+	}
+
+	if err := controllerPassForTest(h, sweepAt); err != nil {
+		t.Fatalf("controller pass: %v", err)
+	}
+	requireShadowStateForTest(t, h, "n-1", "failed")
+}
