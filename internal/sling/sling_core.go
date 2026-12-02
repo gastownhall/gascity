@@ -129,6 +129,11 @@ func preflight(opts SlingOpts, deps SlingDeps, querier BeadQuerier) (SlingResult
 			return result, nil
 		}
 	}
+	if shouldGuardDispatchHold(opts) {
+		if err := guardDispatchHold(opts, deps, &result); err != nil {
+			return result, err
+		}
+	}
 	if shouldValidateBuiltInRouteStoreReachable(opts, deps) {
 		routedID := opts.BeadOrFormula
 		if opts.InlineText {
