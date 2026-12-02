@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -1328,5 +1329,75 @@ func TestSweepStaleNudgeMail_CloseReasonNamesAgeAndThreshold(t *testing.T) {
 	// validation.on-close=error rejects a close_reason under 20 characters.
 	if len(undatedReason) < 20 {
 		t.Errorf("close_reason %q is %d chars, want >= 20", undatedReason, len(undatedReason))
+	}
+}
+
+// TestSweepStaleNudgeMail_StaleCacheDoesNotOverwriteTerminalShadow pins the
+// live candidate read (gastownhall/gascity#4299). In the controller the
+// nudges store sits under a CachingStore that can still list a shadow as open
+// state=queued after another process (a gc nudge deliver or drain paying its
+// own debt) has closed it in the backing store. The sweep writes from its
+// candidate list without re-checking, so the list must come from the backing
+// store; otherwise a delivered or failed nudge is relabelled gc-swept-stale.
+func TestSweepStaleNudgeMail_StaleCacheDoesNotOverwriteTerminalShadow(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, terminalReason, closeReason string
+	}{
+		{name: "failed", state: "failed", terminalReason: "dead-letter", closeReason: "nudge failed: dead-lettered after max attempts"},
+		{name: "injected", state: "injected", terminalReason: "provider-nudge-return", closeReason: "nudge injected: delivered to the session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 7, 10, 6, 0, 58, 0, time.UTC)
+			const beadID, nudgeID = "nudge-relabel", "nudge-relabel"
+			mem := beads.NewMemStoreFrom(100, []beads.Bead{nudgeSeed(beadID, nudgeID, now.Add(-11*time.Minute))}, nil)
+			cache := beads.NewCachingStore(mem, nil)
+			if err := cache.Prime(context.Background()); err != nil {
+				t.Fatalf("Prime: %v", err)
+			}
+
+			// Another process closes the shadow in the backing store; the
+			// cache is not told.
+			if err := mem.SetMetadataBatch(beadID, map[string]string{
+				"state":           tc.state,
+				"terminal_reason": tc.terminalReason,
+				"close_reason":    tc.closeReason,
+			}); err != nil {
+				t.Fatalf("SetMetadataBatch: %v", err)
+			}
+			if err := mem.Close(beadID); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			// Precondition: the cached view still lists the shadow open, so
+			// the sweep runs inside the stale-cache window this test pins.
+			cached, err := cache.List(beads.ListQuery{Label: nudgeBeadLabel})
+			if err != nil {
+				t.Fatalf("listing through the cache: %v", err)
+			}
+			if len(cached) != 1 || cached[0].Status != "open" {
+				t.Fatalf("cached shadows = %+v, want 1 open shadow (stale-cache precondition)", cached)
+			}
+
+			result, err := sweepStaleNudgeMail(beads.NudgesStore{Store: cache}, beads.MailStore{Store: cache}, &nudgequeue.State{}, now, nudgeMailSweepDefaultNudgeTTL, 0, 0, 0)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if result.NudgeClosed != 0 {
+				t.Errorf("NudgeClosed = %d, want 0", result.NudgeClosed)
+			}
+			got, err := mem.Get(beadID)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			for key, want := range map[string]string{
+				"state":           tc.state,
+				"terminal_reason": tc.terminalReason,
+				"close_reason":    tc.closeReason,
+			} {
+				if got.Metadata[key] != want {
+					t.Errorf("backing %s = %q, want %q", key, got.Metadata[key], want)
+				}
+			}
+		})
 	}
 }
