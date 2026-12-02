@@ -6,7 +6,7 @@ version = 1
 [[count]]
 path = ".github/workflows/ci.yml"
 resource = "test_target"
-calls = 6
+calls = 7
 
 [[count]]
 path = ".github/workflows/fork-verify.yml"
@@ -200,6 +200,12 @@ calls = 2
 path = "cmd/gc/cityinit_impl_test.go"
 resource = "slow_process_gate"
 calls = 1
+
+[[count]]
+path = "cmd/gc/claimed_work_refresh_windows_test.go"
+resource = "fixed_sleep"
+calls = 3
+tagged = true
 
 [[count]]
 path = "cmd/gc/cmd_analyze_reliability_test.go"

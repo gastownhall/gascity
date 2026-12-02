@@ -117,6 +117,7 @@ go_test(
         "ci_merge_queue_test.go",
         "ci_required_coverage_test.go",
         "ci_windows_native_evidence_test.go",
+        "ci_windows_only_list_test.go",
         "cmd_gc_shards_test.go",
         "cmd_gc_testhooks_test.go",
         "codeql_go_cache_test.go",

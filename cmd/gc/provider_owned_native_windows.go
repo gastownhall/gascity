@@ -207,7 +207,7 @@ func (p *nativeBdProvider) lifecycle(op string) error {
 			return p.runBd(dir, nil, p.stderr, "ping")
 		case "recover":
 			if local {
-				if err := p.retireLocalDolt(dir); err != nil {
+				if err := p.recoverRetire(dir, transport); err != nil {
 					return err
 				}
 			}
@@ -225,7 +225,7 @@ func (p *nativeBdProvider) lifecycle(op string) error {
 		case "recover":
 			if p.sharesCityProxyRoot(dir) {
 				fmt.Fprintf(p.stderr, "scope %s shares the city proxy root; recovering by ping only\n", dir) //nolint:errcheck // informational, as in the script
-			} else if err := p.retireLocalDolt(dir); err != nil {
+			} else if err := p.recoverRetire(dir, transport); err != nil {
 				return err
 			}
 			return p.runBd(dir, nil, p.stderr, "ping")
@@ -322,6 +322,20 @@ func (p *nativeBdProvider) retireLocalDolt(dir string) error {
 	}
 	fmt.Fprintln(p.stderr, text) //nolint:errcheck // best-effort diagnostics, as the script's printf
 	return err
+}
+
+// recoverRetire mirrors provider_owned_recover_retire: the retire step of a
+// recover, skipped while the scope's data root has a stalled fsync. The probe
+// cannot run on Windows (internal/fsyncprobe has no detached worker here), so
+// the guard fails open with a warning and the retire goes ahead; the decision
+// itself is in the platform-neutral recoverRetire.
+func (p *nativeBdProvider) recoverRetire(dir, transport string) error {
+	proxyRoot := ""
+	if transport == "proxied" {
+		proxyRoot = providerOwnedProxyRoot(dir)
+	}
+	return recoverRetire(dir, transport, proxyRoot, p.env.get("GC_DOLT_FSYNC_WARN_MS"), fsyncProbeFunc, physicalDirectory,
+		func() error { return p.retireLocalDolt(dir) }, p.stderr)
 }
 
 // scopeBackendIsDolt mirrors scope_backend_is_dolt.

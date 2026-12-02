@@ -360,7 +360,39 @@ const (
 	// file, a header) and two upload steps added; no new job, trigger, needs
 	// entry or permission (permissions stay contents: read), and the
 	// selectors, -count=1, filters and timeouts are unchanged.
-	expectedCIExecutionHash     = "417130401aea97981e2676f51e74186454a6fd4110a1adc94e8ecf96bc7b1795"
+	//
+	// Bumped again (native lane release mode, ga-c9fooii1 ruling): one job-level
+	// env var (CGO_ENABLED=0) on windows-lane-test, plus one header field
+	// (cgo=$(go env CGO_ENABLED)) in its allowlist step; no new job, trigger,
+	// needs entry or permission.
+	//
+	// Bumped again (Windows-only native list, ga-1gujgibq): the
+	// windows-lane-test job gains one step, "Test the Windows-only list",
+	// after "Test the Windows allowlist" and before the log upload. It runs
+	// unless the run is canceled (so an allowlist failure does not hide it),
+	// under pwsh: `go run ./scripts/windows-only-tests select` prints one
+	// package and anchored -run pattern per line of
+	// .github/windows-lane/test-windows-only.txt, and for each, `go test -v
+	// -count=1 -run <pattern> <package>` appends to the same windows-native.log
+	// and `windows-only-tests verify` then needs a top-level `--- PASS:` line
+	// for every selected name; each native exit code fails the job. Reviewed
+	// delta: one step added to an existing job; no new job, trigger, needs
+	// entry, permission, secret or action, and the allowlist step, its
+	// unfiltered go test, the upload and the 30m timeout are unchanged.
+	//
+	// Bumped again (empty-list notice, ga-84x6sjmw review round 1): that same
+	// step gains one branch. When the selector prints nothing (the list is
+	// empty) it appends the line "windows-only-tests: the Windows-only list is
+	// empty; nothing to run" to windows-native.log through Tee-Object, so the
+	// job log and the retained artifact say the step ran and selected nothing
+	// instead of leaving no trace. Reviewed delta: one `if` block in an
+	// existing step's run script; no new step, job, trigger, needs entry,
+	// permission, secret or action, and the selector, verifier, go test flags
+	// and timeout are unchanged.
+	//
+	// Rehashed for the merge of both bumps above: the job-level CGO_ENABLED=0
+	// env also covers the Windows-only list step; neither delta alters the other.
+	expectedCIExecutionHash     = "7682ec1fec8ef7d5ffbe827df437737a60c5424a47a27a5e33f190161a8d2673"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,
