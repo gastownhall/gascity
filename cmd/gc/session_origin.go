@@ -189,6 +189,28 @@ func isManualSessionInfoForAgent(info sessionpkg.Info, cfgAgent *config.Agent) b
 	return isManualSessionInfo(info) || isLegacyManualSessionInfoForAgent(info, cfgAgent)
 }
 
+// isManualOriginSessionInfoForAgent reports whether info's origin is, or
+// migrates to, manual: a manual origin, the manual_session marker, or the
+// legacy pre-backfill shape. An API-created row is user-owned
+// (isManualSessionInfoForAgent) but keeps its ephemeral origin, so it is never
+// a manual origin.
+func isManualOriginSessionInfoForAgent(info sessionpkg.Info, cfgAgent *config.Agent) bool {
+	return !isAPICreatedSessionInfo(info) && isManualSessionInfoForAgent(info, cfgAgent)
+}
+
+// userOwned reports whether tp's session belongs to its creator rather than
+// to controller pool capacity: a manual origin or an API-created row.
+func (tp TemplateParams) userOwned() bool {
+	return tp.ManualSession || tp.APICreated
+}
+
+// templateParamsManagedPool reports whether tp's session is controller pool
+// capacity, the one rule both reconcilers use to stamp pool_managed. An
+// API-created row keeps its ephemeral origin but is never pool-managed.
+func templateParamsManagedPool(tp TemplateParams) bool {
+	return templateParamsSessionOrigin(tp) == "ephemeral" && !tp.userOwned()
+}
+
 func templateParamsSessionOrigin(tp TemplateParams) string {
 	switch {
 	case strings.TrimSpace(tp.ConfiguredNamedIdentity) != "":
