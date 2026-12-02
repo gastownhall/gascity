@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -26,6 +27,12 @@ func TestContainmentBasisStampMatchesLegacyUnixStat(t *testing.T) {
 		{name: "directory", path: dir},
 	} {
 		t.Run(subject.name, func(t *testing.T) {
+			// Set mtime after all fixture writes so it differs from ctime
+			// without depending on clock timing or filesystem precision.
+			past := time.Unix(946684800, 0) // 2000-01-01 UTC.
+			if err := os.Chtimes(subject.path, past, past); err != nil {
+				t.Fatalf("setting %s timestamps (%q): %v", subject.name, subject.path, err)
+			}
 			for _, mode := range []struct {
 				name            string
 				changeSensitive bool
@@ -36,7 +43,10 @@ func TestContainmentBasisStampMatchesLegacyUnixStat(t *testing.T) {
 				t.Run(mode.name, func(t *testing.T) {
 					var st unix.Stat_t
 					if err := unix.Stat(subject.path, &st); err != nil {
-						t.Fatal(err)
+						t.Fatalf("stat %s (%q): %v", subject.name, subject.path, err)
+					}
+					if st.Mtim.Nano() == st.Ctim.Nano() {
+						t.Fatalf("%s fixture (%q) has equal mtime_ns and ctime_ns: %d", subject.name, subject.path, st.Mtim.Nano())
 					}
 					want := fmt.Sprintf("dev=%d;ino=%d", uint64(st.Dev), st.Ino) //nolint:unconvert // Darwin's field is signed int32.
 					if mode.changeSensitive {
