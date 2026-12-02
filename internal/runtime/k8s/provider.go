@@ -1129,6 +1129,9 @@ func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel s
 	if err := copyDirToPodSkipping(ctx, ops, podName, "agent", ctrlCity, "/tmp/city-src", skipRel); err != nil {
 		return err
 	}
+	if err := writePodCityPrefix(ctx, ops, podName, identity); err != nil {
+		return fmt.Errorf("carrying canonical City prefix into pod template: %w", err)
+	}
 	// Run gc init --from with GC_DOLT=skip so it does not start a local Dolt
 	// server. Hosted City identity is passed explicitly because init's scope
 	// validation requires the controller-owned project identity.
@@ -1157,6 +1160,57 @@ func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel s
 		return err
 	}
 	return nil
+}
+
+// podCityTemplateTOML is the city.toml of the template gc init --from copies
+// inside the pod.
+const podCityTemplateTOML = "/tmp/city-src/city.toml"
+
+// podCityPrefixScript sets [workspace] prefix in the pod's city template to
+// sys.argv[1], leaving the rest of the file as it was and the file untouched
+// when the key already holds that value. The result is re-parsed so a template
+// the line edit cannot express fails instead of initializing a wrong prefix.
+const podCityPrefixScript = `import json, os, re, sys, tomllib
+p, f = sys.argv[1], sys.argv[2]
+s = open(f, "rb").read().decode()
+if tomllib.loads(s).get("workspace", {}).get("prefix") == p:
+    sys.exit(0)
+lines = s.splitlines(True)
+line = "prefix = " + json.dumps(p) + "\n"
+head = next((i for i, x in enumerate(lines) if x.split("#")[0].strip() == "[workspace]"), None)
+if head is None:
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    lines += ["\n", "[workspace]\n", line]
+else:
+    end = next((i for i in range(head + 1, len(lines)) if lines[i].lstrip().startswith("[")), len(lines))
+    key = next((i for i in range(head + 1, end) if re.match(r"\s*prefix\s*=", lines[i])), None)
+    if key is None:
+        lines.insert(head + 1, line)
+    else:
+        lines[key] = line
+out = "".join(lines)
+got = tomllib.loads(out).get("workspace", {}).get("prefix")
+if got != p:
+    sys.exit("cannot set [workspace] prefix in " + f)
+open(f + ".tmp", "w").write(out)
+os.replace(f + ".tmp", f)
+`
+
+// writePodCityPrefix carries the city's canonical prefix into the copied
+// template before gc init --from reads it. gc init --from takes the city
+// prefix only from city.toml [workspace] prefix: the site binding under .gc/
+// and .beads/config.yaml are not copied, and --prefix is exclusive with
+// --from. A nil identity or empty prefix leaves the template unchanged.
+func writePodCityPrefix(ctx context.Context, ops k8sOps, podName string, identity *podHostedDoltIdentity) error {
+	if identity == nil || identity.Prefix == "" {
+		return nil
+	}
+	prefixB64 := base64.StdEncoding.EncodeToString([]byte(identity.Prefix))
+	script := fmt.Sprintf(`PREFIX=$(printf '%%s' '%s' | base64 -d) && exec python3 -c "$0" "$PREFIX" %s`,
+		prefixB64, shellquote.Quote(podCityTemplateTOML))
+	_, err := ops.execInPod(ctx, podName, "agent", []string{"sh", "-c", script, podCityPrefixScript}, nil)
+	return err
 }
 
 // remoteStageRecordPath is where a pod's remote-stage record lives: gc reads

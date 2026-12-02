@@ -363,6 +363,58 @@ func TestStagedCityInitCarriesTheCitysIdentity(t *testing.T) {
 	}
 }
 
+// podCityPrefixWrite returns the index and script of the pod-side write of
+// the canonical prefix into the copied city template, and the index of the pod
+// city init, in fake's recorded calls (-1 when absent).
+func podCityPrefixWrite(fake *fakeK8sOps) (write int, script string, init int) {
+	write, init = -1, -1
+	for i, call := range fake.calls {
+		if call.method != "execInPod" {
+			continue
+		}
+		if init < 0 && isPodCityInit(call.cmd) {
+			init = i
+		}
+		if write < 0 && len(call.cmd) >= 3 && call.cmd[0] == "sh" && call.cmd[1] == "-c" &&
+			strings.Contains(strings.Join(call.cmd, " "), podCityTemplateTOML) {
+			write, script = i, strings.Join(call.cmd, " ")
+		}
+	}
+	return write, script, init
+}
+
+// TestStagedCityInitCarriesTheCanonicalPrefix pins that a city whose canonical
+// prefix lives outside city.toml (a site binding or .beads/config.yaml, neither
+// of which gc init --from copies) still gets that prefix: it is written into the
+// copied template's [workspace] before gc init reads it.
+func TestStagedCityInitCarriesTheCanonicalPrefix(t *testing.T) {
+	city := t.TempDir()
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"city\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := scopedIdentityEnv(city, "hq", "bd_prj_city", "prj_city", "ledger.example.test", "4406", "")
+	fake, _, err := startStagedPod(t, runtime.Config{Command: "echo ready", WorkDir: city, Env: env})
+	if err != nil {
+		t.Fatalf("Start = %v", err)
+	}
+	write, script, init := podCityPrefixWrite(fake)
+	if init < 0 {
+		t.Fatal("staged Start did not initialize the pod city")
+	}
+	if write < 0 {
+		t.Fatalf("pod city init was not handed the canonical prefix %q", "hq")
+	}
+	if write > init {
+		t.Errorf("prefix write at call %d follows gc init at call %d", write, init)
+	}
+	if !strings.Contains(script, base64.StdEncoding.EncodeToString([]byte("hq"))) {
+		t.Errorf("prefix write does not carry the canonical prefix hq:\n%s", script)
+	}
+	if got := podInitOption(podCityInitArgs(t, fake), "--prefix", ""); got != "" {
+		t.Errorf("gc init --from was passed --prefix %q; the flags are exclusive", got)
+	}
+}
+
 // TestStagedStartRefusesIncompleteScopedIdentityBeforeThePod pins that a hosted
 // session missing any part of its own or its city's store identity fails Start
 // before a pod exists, so gc init is never handed a guessed identity.

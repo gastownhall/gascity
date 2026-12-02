@@ -2896,6 +2896,9 @@ func TestInitCityInPodUsesCanonicalHQHostedIdentity(t *testing.T) {
 	if err := initCityInPod(context.Background(), fake, "gc-mayor", "/city", "", identity); err != nil {
 		t.Fatalf("initCityInPod: %v", err)
 	}
+	if write, _, init := podCityPrefixWrite(fake); write < 0 || init < 0 || write > init {
+		t.Errorf("prefix write at call %d, gc init at call %d; want the prefix written first", write, init)
+	}
 	for _, call := range fake.calls {
 		if call.method != "execInPod" {
 			continue
