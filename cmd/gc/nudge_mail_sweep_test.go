@@ -1441,3 +1441,41 @@ func TestSweepStaleNudgeMail_DeadLetterWithUnpaidDebtSurvives(t *testing.T) {
 	}
 	requireShadowStateForTest(t, h, "n-1", "failed")
 }
+
+// TestSweepStaleNudgeMail_QueuedNudgeBeforeExpirySurvivesUTCNegativeHost is
+// the reporter's scenario from gastownhall/gascity#4299: on a UTC-6 host a
+// nudge queued for a busy target that never claims it must survive the
+// watchdog's sweep 11 minutes later, still queued with its 24h expires_at. The
+// sweep compares time instants, so the host zone plays no part.
+func TestSweepStaleNudgeMail_QueuedNudgeBeforeExpirySurvivesUTCNegativeHost(t *testing.T) {
+	prevLocal := time.Local
+	time.Local = time.FixedZone("UTC-6", -6*3600)
+	t.Cleanup(func() { time.Local = prevLocal })
+
+	h := newNQCharHarness(t)
+	item := h.item("n-1", "alpha", 0, queuedNudgeOptions{})
+	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), item); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	sweepAt := time.Now().Add(11 * time.Minute)
+	state := loadNudgeStateForTest(t, h.city)
+	result, err := sweepStaleNudgeMail(h.shadow(), beads.MailStore{Store: h.store()}, &state, sweepAt,
+		nudgeMailSweepDefaultNudgeTTL, nudgeMailSweepDefaultMailTTL, nudgeMailSweepDefaultUnreadMailTTL, nudgeMailSweepWatchdogCloseBudget)
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if result.NudgeClosed != 0 {
+		t.Fatalf("NudgeClosed = %d, want 0: a queued nudge was swept before its expiry", result.NudgeClosed)
+	}
+	shadow, ok, err := nudgeFrontDoor(h.shadow()).FindIncludingTerminal("n-1")
+	if err != nil || !ok {
+		t.Fatalf("shadow of n-1: ok=%v err=%v", ok, err)
+	}
+	if !shadow.Open || shadow.State != "queued" {
+		t.Fatalf("shadow of n-1 = state %q open %v, want open queued", shadow.State, shadow.Open)
+	}
+	if want := item.CreatedAt.Add(defaultQueuedNudgeTTL); !shadow.ExpiresAt.Equal(want) {
+		t.Errorf("shadow ExpiresAt = %s, want %s (24h after enqueue)", shadow.ExpiresAt, want)
+	}
+}
