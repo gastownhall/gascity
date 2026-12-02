@@ -180,6 +180,9 @@ type apiCreatedTickCase struct {
 	// manual seeds a manual row (as `gc session new` or a provider-kind
 	// create writes it) instead of the API agent-create metadata.
 	manual bool
+	// unmarked seeds the API agent-create metadata without the api_created
+	// marker, as rows created before the marker existed carry it.
+	unmarked bool
 }
 
 func apiCreatedTickCases(t *testing.T) []apiCreatedTickCase {
@@ -228,6 +231,9 @@ func runAPICreatedSyncTick(t *testing.T, tc apiCreatedTickCase) apiCreatedTick {
 		meta["session_origin"] = "manual"
 	} else {
 		meta = session.APIAgentCreateMetadata(meta, agent, tc.identity)
+	}
+	if tc.unmarked {
+		delete(meta, session.APICreatedMetadataKey)
 	}
 	store := beads.NewMemStore()
 	created, err := store.Create(beads.Bead{
@@ -380,5 +386,60 @@ func TestAPICreatedAgentSessionMouseOffAcrossSyncTick(t *testing.T) {
 	if !templateParamsToConfig(manual.before).MouseOn || !templateParamsToConfig(manual.after).MouseOn {
 		t.Errorf("manual row MouseOn = false (pre-tick %v, post-tick %v), want true on both",
 			templateParamsToConfig(manual.before).MouseOn, templateParamsToConfig(manual.after).MouseOn)
+	}
+}
+
+// TestUnmarkedEphemeralAgentRowMigratesToManualAcrossSyncTick pins AC-6 of
+// #6095: an unmarked row with session_origin=ephemeral and no pool markers on
+// a multi-session template is still read as a legacy manual session and
+// migrated to session_origin=manual by a sync tick, exactly as before the
+// api_created marker existed.
+func TestUnmarkedEphemeralAgentRowMigratesToManualAcrossSyncTick(t *testing.T) {
+	for _, tc := range apiCreatedTickCases(t) {
+		tc.unmarked = true
+		t.Run(tc.name, func(t *testing.T) {
+			tick := runAPICreatedSyncTick(t, tc)
+			for when, tp := range map[string]TemplateParams{"pre-tick": tick.before, "post-tick": tick.after} {
+				if !tp.ManualSession || tp.APICreated {
+					t.Errorf("%s desired[%q] ManualSession=%v APICreated=%v, want a manual session", when, tick.sessionName, tp.ManualSession, tp.APICreated)
+				}
+			}
+			if got := tick.row.Metadata["session_origin"]; got != "manual" {
+				t.Errorf("persisted session_origin = %q after the sync tick, want manual", got)
+			}
+			if got, ok := tick.row.Metadata[session.APICreatedMetadataKey]; ok {
+				t.Errorf("sync tick stamped api_created=%q on an unmarked row, want none", got)
+			}
+		})
+	}
+}
+
+// TestFindSessionNameByTemplateSkipsAPICreatedRow: an API-created row is an
+// extra instance of its multi-session template, never the template's own
+// session, so neither the snapshot's template hint nor the store lookup
+// resolves the template to it (a configured named session of the template
+// would otherwise take the row's session_name). Its own identity still
+// resolves to it.
+func TestFindSessionNameByTemplateSkipsAPICreatedRow(t *testing.T) {
+	store := beads.NewMemStore()
+	meta := session.APIAgentCreateMetadata(map[string]string{"template": "worker", "session_name": "test-city--worker-adhoc"},
+		config.Agent{Name: "worker"}, "worker-adhoc")
+	if _, err := store.Create(beads.Bead{Title: "adhoc worker", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "template:worker"}, Metadata: meta}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := loadSessionBeadSnapshot(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for lookup, find := range map[string]func(string) string{
+		"store":    func(q string) string { return findSessionNameByTemplate(store, q) },
+		"snapshot": snapshot.FindSessionNameByTemplate,
+	} {
+		if got := find("worker"); got != "" {
+			t.Errorf("%s lookup of template worker = %q, want none", lookup, got)
+		}
+		if got := find("worker-adhoc"); got != "test-city--worker-adhoc" {
+			t.Errorf("%s lookup of worker-adhoc = %q, want test-city--worker-adhoc", lookup, got)
+		}
 	}
 }
