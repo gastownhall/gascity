@@ -14220,7 +14220,7 @@ export type GetV0CityByCityNameBeadsData = {
          */
         limit?: number;
         /**
-         * Filter by bead status.
+         * Filter by bead status. open matches the open set: open and blocked beads.
          */
         status?: string;
         /**

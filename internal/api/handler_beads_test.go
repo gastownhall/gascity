@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2604,5 +2605,57 @@ func TestBeadPrefixAPI(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("beadPrefix(%q) = %q, want %q", tt.id, got, tt.want)
 		}
+	}
+}
+
+// TestBeadListServesBlockedStatus pins the bead list's status filter around
+// the open set: status=blocked returns only the blocked bead, reported as
+// blocked, and status=open returns the open and the blocked bead.
+func TestBeadListServesBlockedStatus(t *testing.T) {
+	state := newFakeState(t)
+	backing := beads.NewMemStore()
+	ids := map[string]string{}
+	for _, status := range []string{"open", "blocked", "in_progress"} {
+		created, err := backing.Create(beads.Bead{Title: status + " work"})
+		if err != nil {
+			t.Fatalf("Create(%s): %v", status, err)
+		}
+		if status != "open" {
+			s := status
+			if err := backing.Update(created.ID, beads.UpdateOpts{Status: &s}); err != nil {
+				t.Fatalf("Update(%s): %v", status, err)
+			}
+		}
+		ids[status] = created.ID
+	}
+	state.stores["myrig"] = backing
+	h := newTestCityHandler(t, state)
+
+	list := func(filter string) map[string]string {
+		t.Helper()
+		req := httptest.NewRequest("GET", cityURL(state, "/beads?status="+filter), nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%s: code %d, want %d: %s", filter, rec.Code, http.StatusOK, rec.Body.String())
+		}
+		var resp struct {
+			Items []beads.Bead `json:"items"`
+		}
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		got := make(map[string]string, len(resp.Items))
+		for _, item := range resp.Items {
+			got[item.ID] = item.Status
+		}
+		return got
+	}
+
+	if got, want := list("blocked"), map[string]string{ids["blocked"]: "blocked"}; !maps.Equal(got, want) {
+		t.Errorf("status=blocked items = %v, want %v", got, want)
+	}
+	if got, want := list("open"), map[string]string{ids["open"]: "open", ids["blocked"]: "blocked"}; !maps.Equal(got, want) {
+		t.Errorf("status=open items = %v, want %v", got, want)
 	}
 }

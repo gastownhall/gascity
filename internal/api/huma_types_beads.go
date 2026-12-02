@@ -18,7 +18,7 @@ type BeadListInput struct {
 	CityScope
 	BlockingParam
 	PaginationParam
-	Status   string `query:"status" required:"false" doc:"Filter by bead status."`
+	Status   string `query:"status" required:"false" doc:"Filter by bead status. open matches the open set: open and blocked beads."`
 	Type     string `query:"type" required:"false" doc:"Filter by bead type."`
 	Label    string `query:"label" required:"false" doc:"Filter by label."`
 	Assignee string `query:"assignee" required:"false" doc:"Filter by assignee."`
