@@ -102,6 +102,19 @@ func writeManagedCityScope(t *testing.T, city string) {
 	writeCanonicalMetadata(t, fs, city, "hq")
 }
 
+func writeInheritedCityRig(t *testing.T) string {
+	t.Helper()
+	fs := fsys.OSFS{}
+	rig := filepath.Join(t.TempDir(), "frontend")
+	writeCanonicalConfig(t, fs, rig, ConfigState{
+		IssuePrefix:    "fe",
+		EndpointOrigin: EndpointOriginInheritedCity,
+		EndpointStatus: EndpointStatusVerified,
+	})
+	writeCanonicalMetadata(t, fs, rig, "fe")
+	return rig
+}
+
 func TestResolveDoltConnectionTargetManagedCityAcceptsResolvedDataDir(t *testing.T) {
 	t.Setenv(ManagedCityHostEnv, "")
 	for _, fixture := range resolvedDataDirFixtures() {
@@ -121,6 +134,27 @@ func TestResolveDoltConnectionTargetManagedCityAcceptsResolvedDataDir(t *testing
 						t.Fatalf("target = %+v, want managed 127.0.0.1:%s", target, port)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestResolveDoltConnectionTargetInheritedManagedRigAcceptsResolvedDataDir(t *testing.T) {
+	t.Setenv(ManagedCityHostEnv, "")
+	for _, fixture := range resolvedDataDirFixtures() {
+		t.Run(fixture.name, func(t *testing.T) {
+			fs := fsys.OSFS{}
+			city, resolvedDataDir := fixture.setup(t)
+			writeManagedCityScope(t, city)
+			rig := writeInheritedCityRig(t)
+			port := writeReachableRuntimeStateWithDataDir(t, fs, city, resolvedDataDir)
+
+			target, err := ResolveDoltConnectionTarget(fs, city, rig)
+			if err != nil {
+				t.Fatalf("ResolveDoltConnectionTarget(%s, %s): %v", city, rig, err)
+			}
+			if target.External || target.Host != "127.0.0.1" || target.Port != port || target.Database != "fe" {
+				t.Fatalf("target = %+v, want 127.0.0.1:%s database fe", target, port)
 			}
 		})
 	}
