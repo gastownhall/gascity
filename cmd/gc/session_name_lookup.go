@@ -1038,7 +1038,7 @@ func chooseSessionNameForTemplate(store beads.Store, items []beads.Bead, agentNa
 		if agentNameMatch && isPoolManagedSessionBead(b) && sessionBeadAgentName(b) == b.Metadata["template"] && !canonicalPoolManaged {
 			continue
 		}
-		if !agentNameMatch && isPoolManagedSessionBead(b) {
+		if !agentNameMatch && (isPoolManagedSessionBead(b) || isAPICreatedSessionBead(b)) {
 			continue
 		}
 		sessionName := strings.TrimSpace(b.Metadata["session_name"])
