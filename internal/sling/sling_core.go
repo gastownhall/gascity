@@ -284,7 +284,19 @@ func resolveIdempotentShortCircuit(opts SlingOpts, a config.Agent, deps SlingDep
 	}
 	if !check.Idempotent {
 		result.BeadWarnings = append(result.BeadWarnings, check.Warnings...)
+		if check.Hold != "" {
+			// The sling proceeds (plain routing, or a dry-run preview); a
+			// held bead is routed-observed, not refused, on these paths, so
+			// the hold rides along as a warning.
+			result.BeadWarnings = append(result.BeadWarnings, dispatchHoldWarning(opts.BeadOrFormula, check.Hold))
+		}
 		return false, nil
+	}
+	if check.Hold != "" {
+		// Settled no-op over held work: the route is already in place, so the
+		// idempotent contract stands; say why the bead is parked anyway,
+		// rather than reading as an ordinary already-routed no-op.
+		result.BeadWarnings = append(result.BeadWarnings, dispatchHoldWarning(opts.BeadOrFormula, check.Hold))
 	}
 	result.Idempotent = true
 	result.DryRun = opts.DryRun
@@ -2282,6 +2294,15 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		return SlingResult{}, fmt.Errorf("listing children of %s: %w", b.ID, err)
 	}
 
+	// A held container blocks nothing that only observes: plain batches and
+	// dry-run previews keep going with the hold visible as a warning. A live
+	// formula batch over a held container is refused as a unit (AC-5), so it
+	// gets no warning here.
+	containerHold := ""
+	if useFormula == "" || opts.DryRun {
+		containerHold = beadmeta.DispatchHold(b.Labels)
+	}
+
 	// An owned child, controller-owned (a session row, a startup-health
 	// episode, a convergence root) or a coordination row (a mail message, a
 	// session wait, a queued nudge, an order's run record, an extmsg row), is
@@ -2333,6 +2354,9 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		batchResult.Routed = len(open)
 		batchResult.Skipped = len(skipped)
 		batchResult.Failed = len(owned)
+		if containerHold != "" {
+			batchResult.BeadWarnings = append(batchResult.BeadWarnings, dispatchHoldWarning(b.ID, containerHold))
+		}
 		return batchResult, nil
 	}
 
@@ -2340,6 +2364,9 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 	batchResult := newTargetResult(opts, deps)
 	batchResult.BeadID = b.ID
 	batchResult.ContainerType = b.Type
+	if containerHold != "" {
+		batchResult.BeadWarnings = append(batchResult.BeadWarnings, dispatchHoldWarning(b.ID, containerHold))
+	}
 	// isGraph is computed once per batch and threaded into every per-child
 	// attachBatchFormula call. Previously the helper compiled the formula
 	// once here and again per child, turning an O(1) compile into O(N) disk
@@ -2399,6 +2426,11 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 				continue
 			}
 			batchResult.BeadWarnings = append(batchResult.BeadWarnings, check.Warnings...)
+			if check.Hold != "" {
+				// Plain routing continues over a held child with the hold
+				// visible; the formula-pour guard is what refuses to pour.
+				batchResult.BeadWarnings = append(batchResult.BeadWarnings, dispatchHoldWarning(child.ID, check.Hold))
+			}
 			routeOnly = check.RouteOnly
 		}
 

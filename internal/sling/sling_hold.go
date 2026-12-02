@@ -51,6 +51,14 @@ func (e *DispatchHoldError) Error() string {
 		what, strings.Join(parts, "; "))
 }
 
+// dispatchHoldWarning is the visible-not-blocking form of the hold guard: the
+// sling continues (plain routing, preview, an already-settled no-op), and the
+// warning names the bead, the hold, and both ways forward.
+func dispatchHoldWarning(beadID, hold string) string {
+	return fmt.Sprintf("%s is parked on %s; not pouring a formula over it (release the hold, or re-run with --force to pour anyway)",
+		beadID, hold)
+}
+
 // dispatchHoldRead fetches the bead a hold check inspects, trying the sling's
 // own querier first, then the validation querier, then the work store — the
 // same precedence attachment reads use, so a bead the caller resolved through
@@ -91,13 +99,17 @@ func dispatchHoldRead(id string, querier BeadQuerier, deps SlingDeps) (beads.Bea
 // still sees exactly what was parked. Force overrides the hold, not the
 // rest of validation — every other guard still runs.
 //
+// A dry run never writes, so it never refuses: observing a hold is not a
+// preview error. The preview reports the hold as a warning instead (stamped
+// by the bead-state check before this guard runs).
+//
 // The bead is read through dispatchHoldRead; a bead that cannot be found at
 // all is left to the existing existence checks. Read errors are tolerated
 // here: the hold guard must never be the reason a pour fails on a flaky read
 // when every other guard has already passed — though the read failure itself
 // may still fail the launch through those guards.
 func guardFormulaSlingDispatchHold(opts SlingOpts, deps SlingDeps, querier BeadQuerier, result *SlingResult) error {
-	if opts.Force || opts.IsFormula || opts.InlineText || result.routeOnly || !usesFormulaBackedRoute(opts) {
+	if opts.Force || opts.DryRun || opts.IsFormula || opts.InlineText || result.routeOnly || !usesFormulaBackedRoute(opts) {
 		return nil
 	}
 	bead, ok, err := dispatchHoldRead(opts.BeadOrFormula, querier, deps)

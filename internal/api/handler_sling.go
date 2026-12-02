@@ -320,13 +320,14 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 		return nil, http.StatusBadRequest, "invalid", err.Error(), nil
 	}
 
-	// Surface both the domain's non-fatal metadata errors and the tolerated
-	// source-workflow scan warnings to the caller. The scan messages reach only
-	// the server log otherwise, leaving a remote caller blind to degraded
-	// cross-store conflict coverage.
-	warnings := result.MetadataErrors
+	// Surface the domain's non-fatal metadata errors, the bead-state warnings
+	// (a dispatch hold a plain route or preview observed, a claim skip, a
+	// probe it could not run), and the tolerated source-workflow scan warnings
+	// to the caller. The scan messages reach only the server log otherwise,
+	// leaving a remote caller blind to degraded cross-store conflict coverage.
+	warnings := append(append([]string(nil), result.MetadataErrors...), result.BeadWarnings...)
 	if len(sourceWorkflowScanMessages) > 0 {
-		warnings = append(append([]string(nil), result.MetadataErrors...), sourceWorkflowScanMessages...)
+		warnings = append(warnings, sourceWorkflowScanMessages...)
 	}
 	status := SlingStatusSlung
 	if partial {

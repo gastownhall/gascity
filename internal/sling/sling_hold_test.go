@@ -174,6 +174,156 @@ func TestSlingDispatchHoldSingle(t *testing.T) {
 	})
 }
 
+// TestSlingDispatchHoldWarnings is AC-3: paths that only observe or re-stamp
+// keep their existing behavior on held work, with the hold visible as a
+// warning. Plain routing still routes a held bead, an already-routed held bead
+// still reads idempotent, a dry-run preview still previews — each with a
+// warning naming the bead and the hold, and the dry-run writes nothing. Plain
+// batches route held children and a held container alike with warnings.
+func TestSlingDispatchHoldWarnings(t *testing.T) {
+	hasHoldWarning := func(warnings []string, beadID, hold string) bool {
+		for _, w := range warnings {
+			if strings.Contains(w, beadID) && strings.Contains(w, hold) {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("plain single routes a held bead with a warning", func(t *testing.T) {
+		setup := newDispatchHoldSetup(t, []string{beadmeta.HoldExternalLabel}, nil)
+		// No formula on the target and no --on: this is a plain route.
+
+		result, err := DoSling(SlingOpts{Target: setup.target, BeadOrFormula: setup.hold.ID}, setup.deps, setup.deps.Store)
+		if err != nil {
+			t.Fatalf("plain sling over a held bead must keep routing: %v", err)
+		}
+		if result.Method != "bead" {
+			t.Errorf("Method = %q, want bead (plain routing continues)", result.Method)
+		}
+		if !hasHoldWarning(result.BeadWarnings, setup.hold.ID, beadmeta.HoldExternalLabel) {
+			t.Errorf("BeadWarnings = %q, want a hold warning naming %s on %s", result.BeadWarnings, setup.hold.ID, beadmeta.HoldExternalLabel)
+		}
+	})
+
+	t.Run("already-routed held bead stays idempotent with a warning", func(t *testing.T) {
+		setup := newDispatchHoldSetup(t, []string{beadmeta.HoldMayorLabel}, nil)
+		if err := setup.deps.Store.Update(setup.hold.ID, beads.UpdateOpts{
+			Metadata: map[string]string{"gc.routed_to": "reviewer"},
+		}); err != nil {
+			t.Fatalf("stamping route: %v", err)
+		}
+		routed, err := setup.deps.Store.Get(setup.hold.ID)
+		if err != nil {
+			t.Fatalf("re-reading routed bead: %v", err)
+		}
+		setup.hold = routed
+
+		result, err := DoSling(SlingOpts{Target: setup.target, BeadOrFormula: setup.hold.ID, NoConvoy: true}, setup.deps, setup.deps.Store)
+		if err != nil {
+			t.Fatalf("plain sling over routed held bead: %v", err)
+		}
+		if !result.Idempotent {
+			t.Errorf("Idempotent = false, want true (held work that is already routed stays a settled no-op)")
+		}
+		if !hasHoldWarning(result.BeadWarnings, setup.hold.ID, beadmeta.HoldMayorLabel) {
+			t.Errorf("BeadWarnings = %q, want a hold warning naming %s on %s", result.BeadWarnings, setup.hold.ID, beadmeta.HoldMayorLabel)
+		}
+	})
+
+	t.Run("dry-run formula preview warns and writes nothing", func(t *testing.T) {
+		setup := newDispatchHoldSetup(t, []string{beadmeta.HoldExternalLabel}, nil)
+		before := beadCount(t, setup.deps.Store)
+
+		result, err := DoSling(SlingOpts{Target: setup.target, BeadOrFormula: setup.hold.ID, OnFormula: "code-review", DryRun: true}, setup.deps, setup.deps.Store)
+		if err != nil {
+			t.Fatalf("dry-run over a held bead must preview, not refuse: %v", err)
+		}
+		if !result.DryRun {
+			t.Errorf("DryRun = false, want true")
+		}
+		if !hasHoldWarning(result.BeadWarnings, setup.hold.ID, beadmeta.HoldExternalLabel) {
+			t.Errorf("BeadWarnings = %q, want a hold warning naming %s on %s", result.BeadWarnings, setup.hold.ID, beadmeta.HoldExternalLabel)
+		}
+		if after := beadCount(t, setup.deps.Store); after != before {
+			t.Fatalf("bead count = %d, want %d: a dry run must write nothing", after, before)
+		}
+		assertSourceUntouched(t, setup.deps.Store, setup.hold)
+	})
+
+	t.Run("plain batch routes held children with warnings", func(t *testing.T) {
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "CV-1", Title: "convoy", Type: "convoy", Status: "open"},
+			{ID: "held-child", Title: "held", Type: "task", Status: "open", ParentID: "CV-1", Labels: []string{beadmeta.HoldExternalLabel}},
+			{ID: "plain-child", Title: "plain", Type: "task", Status: "open", ParentID: "CV-1"},
+		}, nil)
+		runner := newFakeRunner()
+		deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
+		deps = withStore(deps, store)
+
+		result, err := DoSlingBatch(SlingOpts{Target: config.Agent{Name: "reviewer", MaxActiveSessions: intPtr(1)}, BeadOrFormula: "CV-1"}, deps, store)
+		if err != nil {
+			t.Fatalf("plain batch with a held child must keep routing: %v", err)
+		}
+		if result.Routed != 2 {
+			t.Errorf("Routed = %d, want 2 (plain routing continues on held children)", result.Routed)
+		}
+		if !hasHoldWarning(result.BeadWarnings, "held-child", beadmeta.HoldExternalLabel) {
+			t.Errorf("BeadWarnings = %q, want a hold warning naming held-child", result.BeadWarnings)
+		}
+	})
+
+	t.Run("plain batch on a held container warns and routes children", func(t *testing.T) {
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "CV-1", Title: "held convoy", Type: "convoy", Status: "open", Labels: []string{beadmeta.HoldMayorLabel}},
+			{ID: "plain-child", Title: "plain", Type: "task", Status: "open", ParentID: "CV-1"},
+		}, nil)
+		runner := newFakeRunner()
+		deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
+		deps = withStore(deps, store)
+
+		result, err := DoSlingBatch(SlingOpts{Target: config.Agent{Name: "reviewer", MaxActiveSessions: intPtr(1)}, BeadOrFormula: "CV-1"}, deps, store)
+		if err != nil {
+			t.Fatalf("plain batch on a held container must keep routing: %v", err)
+		}
+		if result.Routed != 1 {
+			t.Errorf("Routed = %d, want 1", result.Routed)
+		}
+		if !hasHoldWarning(result.BeadWarnings, "CV-1", beadmeta.HoldMayorLabel) {
+			t.Errorf("BeadWarnings = %q, want a hold warning naming the held container CV-1", result.BeadWarnings)
+		}
+	})
+
+	t.Run("formula batch dry-run on a held container warns and writes nothing", func(t *testing.T) {
+		store := beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "CV-1", Title: "held convoy", Type: "convoy", Status: "open", Labels: []string{beadmeta.HoldExternalLabel}},
+			{ID: "plain-child", Title: "plain", Type: "task", Status: "open", ParentID: "CV-1"},
+		}, nil)
+		runner := newFakeRunner()
+		deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
+		deps = withStore(deps, store)
+
+		result, err := DoSlingBatch(SlingOpts{
+			Target:        config.Agent{Name: "reviewer", MaxActiveSessions: intPtr(1)},
+			BeadOrFormula: "CV-1",
+			OnFormula:     "code-review",
+			DryRun:        true,
+		}, deps, store)
+		if err != nil {
+			t.Fatalf("dry-run formula batch on a held container must preview: %v", err)
+		}
+		if !result.DryRun {
+			t.Errorf("DryRun = false, want true")
+		}
+		if !hasHoldWarning(result.BeadWarnings, "CV-1", beadmeta.HoldExternalLabel) {
+			t.Errorf("BeadWarnings = %q, want a hold warning naming the held container CV-1", result.BeadWarnings)
+		}
+		if len(runner.calls) != 0 {
+			t.Fatalf("runner calls = %#v, want none for a dry-run", runner.calls)
+		}
+	})
+}
+
 // TestSlingDispatchHoldUnresolvedBeadNotFoundIsLeftToExistingGuards pins that
 // the hold guard is not a new existence check: a formula sling naming a
 // missing bead keeps its existing MissingBeadError, not a hold-shaped error.

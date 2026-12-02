@@ -899,6 +899,7 @@ func CheckBeadStateWithOptions(q BeadQuerier, beadID string, a config.Agent, dep
 	}
 	result := checkReadBeadState(q, b, beadID, a, deps, opts)
 	result.Status = b.Status
+	result.Hold = beadmeta.DispatchHold(b.Labels)
 	return result
 }
 

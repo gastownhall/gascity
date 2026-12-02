@@ -1868,6 +1868,11 @@ type BeadCheckResult struct {
 	// it: DoSlingBatch skips a child it listed as open whose status here is no
 	// longer open (#5927), and single-bead sling ignores it.
 	Status string
+	// Hold is the canonical dispatch hold the read bead carries ("" when not
+	// held). Reported alongside the routing verdict so callers that continue
+	// anyway (plain routing, preview) can surface why the bead is parked;
+	// the formula-pour guard is what refuses to pour over it.
+	Hold string
 }
 
 // BeadCheckOptions configures pre-flight bead state checks for a route.
