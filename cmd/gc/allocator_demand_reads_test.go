@@ -437,14 +437,18 @@ func TestV2DemandCachedLegDirtyRowServes(t *testing.T) {
 }
 
 // Kills: a live read inside the pass (C0.4), and bd-leg demand read from the
-// cache (EB-42o8). The cache holds a blocked bead folded to "open" — a routed
-// row and an assigned workflow root — that the leg's live raw-status read
-// excluded; v2 must serve the recording, not the cache. A dirty row never
-// sends the leg to its backing: the live reads still come from the recording
-// and the strict cached List reads partial.
+// cache (EB-42o8). The cache holds a blocked routed row and a blocked
+// assigned workflow root — rows the cache's open-set List answers and the
+// leg's live raw-status read excluded; v2 must serve the recording, not the
+// cache. A dirty row never sends the leg to its backing: the live reads
+// still come from the recording and the strict cached List reads partial.
 func TestV2DemandLaneLegReadsRecordingOnly(t *testing.T) {
 	cfg := demandReadsTestConfig()
-	cache, backing := newDemandCache(t, false, routedDemandBead("gc-blocked"), routedDemandBead("gc-open"), assignedWorkflowRoot("gc-root", "worker-dead"))
+	blockedRouted := routedDemandBead("gc-blocked")
+	blockedRouted.Status = "blocked"
+	blockedRoot := assignedWorkflowRoot("gc-root", "worker-dead")
+	blockedRoot.Status = "blocked"
+	cache, backing := newDemandCache(t, false, blockedRouted, routedDemandBead("gc-open"), blockedRoot)
 	backing.armed.Store(true)
 	now := time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
 	open := routedDemandBead("gc-open")
@@ -456,10 +460,10 @@ func TestV2DemandLaneLegReadsRecordingOnly(t *testing.T) {
 	run := runDemandCollectors(cfg, cache, func() *readyDemandCache { return newReadyDemandCacheWithReads(reads) }, reads)
 
 	if !slices.Equal(run.Routed, []string{"gc-open"}) {
-		t.Errorf("unassigned routed work = %v, want only gc-open: the folded blocked row came from the cache", run.Routed)
+		t.Errorf("unassigned routed work = %v, want only gc-open: the blocked row came from the cache", run.Routed)
 	}
 	if run.ScaleCounts["worker"] != 1 {
-		t.Errorf("worker demand = %d, want 1: the cache's folded Ready was counted", run.ScaleCounts["worker"])
+		t.Errorf("worker demand = %d, want 1: the cache's Ready was counted", run.ScaleCounts["worker"])
 	}
 	if run.ReadyAssignedSet["gc-root"] {
 		t.Errorf("the blocked assigned workflow root counted as ready assigned work: %v", run.ReadyAssigned)
@@ -472,7 +476,7 @@ func TestV2DemandLaneLegReadsRecordingOnly(t *testing.T) {
 	}
 
 	// The recorded live Ready failed: the leg's templates read partial with
-	// no demand, never topped up from the cache's folded rows.
+	// no demand, never topped up from the cache's rows.
 	rec.Sources[keyOf(sourceDemand, cache)] = sourceResult{EndedAt: now, sourcePayload: sourcePayload{Leg: legRecording{RawOpen: []beads.Bead{open}, ReadyAllErr: errDemandBackingDown}}}
 	reads = newV2DemandReads(now, rec)
 	targets := []defaultScaleCheckTarget{{template: "worker", storeKey: "city", store: cache}}

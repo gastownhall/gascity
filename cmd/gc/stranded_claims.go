@@ -55,7 +55,7 @@ func detectStrandedClaims(legs WorkLegs, sessions beads.Store, open []session.In
 			assignee := strings.TrimSpace(b.Assignee)
 			seat := strings.TrimSpace(b.Metadata[beadmeta.StrandedSessionMetadataKey])
 			switch {
-			case b.Status != "open" && b.Status != "in_progress":
+			case !beads.IsOpenStatus(b.Status) && b.Status != "in_progress":
 				continue
 			case seat == "" || assignee == "" || assignee != strings.TrimSpace(b.Metadata[beadmeta.StrandedAssigneeMetadataKey]) || live[seat]:
 				// Taken by hand, or the seat is open again: the stamp is stale.

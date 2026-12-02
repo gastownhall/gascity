@@ -248,21 +248,21 @@ func readCandidates(ctx context.Context, legs []Leg, c compiled, cs *crossStore)
 
 // readOpenStatusCandidates answers `--status open` with Gas City's "open": every
 // non-closed bead that is not in_progress, whatever richer status its store
-// records.
+// records — the open set (beads.IsOpenStatus: open ∪ blocked).
 //
-// The bd-backed store keeps bd's own statuses (blocked, deferred, hooked,
-// pinned, custom ones like review) and folds them into "open" only when it maps
-// a row (beads.mapBdStatus). A ListQuery{Status: "open"} is pushed down to bd as
-// `--status=open`, which matches only the literal stored "open", so those rows
-// were missing from the open leg, and the blocked leg's bd rows are relabeled
-// "open" and filtered out there too. They were invisible to all four --status
-// legs, which the workflows pack uses as its exhaustive root inventory, so an
-// invisible root could be slung a duplicate child workflow. The native store
-// already answers a non-Live open as "exclude closed and in_progress" (a Live
-// open there is bd's raw one, nativeListPushesRawOpen); reading every
-// non-closed row and keeping the mapped "open" ones gives the bd-backed store the
-// same answer without widening ListQuery{Status: "open"} for the controller
-// callers whose readiness gates rely on bd's narrower status (ga-3mv5d3).
+// The bd-backed store keeps bd's own statuses and maps a row when it decodes it
+// (beads.mapBdStatus): the parked statuses (deferred, hooked, pinned, custom
+// ones like review) fold into "open", while blocked carries through as its own
+// value. A ListQuery{Status: "open"} is pushed down to bd as `--status=open`,
+// which matches only the literal stored "open", so those rows were missing
+// from the open leg; reading every non-closed row and keeping the open-set
+// ones gives the bd-backed store the same answer the other backings give
+// through ListQuery.Matches, without widening the pushed query for the
+// controller callers whose readiness gates rely on bd's narrower raw status
+// (ga-3mv5d3). Blocked roots must stay members — before blocked carried
+// through the read model it read "open" here, and the four --status legs are
+// the workflows pack's exhaustive root inventory: an invisible root could be
+// slung a duplicate child workflow.
 func readOpenStatusCandidates(ctx context.Context, legs []Leg) ([]beads.Bead, map[string]int, error) {
 	items, owners, err := federate(ctx, legs, listRead(beads.ListQuery{
 		AllowScan: true,
@@ -273,7 +273,7 @@ func readOpenStatusCandidates(ctx context.Context, legs []Leg) ([]beads.Bead, ma
 	}
 	out := items[:0]
 	for _, item := range items {
-		if item.Status == StatusOpen {
+		if beads.IsOpenStatus(item.Status) {
 			out = append(out, item)
 			continue
 		}

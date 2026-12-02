@@ -33,11 +33,11 @@ func namedSessionBeadWithTrigger(workBeadID, storeRef string) beads.Bead {
 }
 
 // TestBindNamedSessionTriggerBead_ClearsStampWhenTargetBlocked covers the
-// literal `blocked` status, which only a MemStore-backed (or otherwise
-// unmapped) target can hold. The production shape is
-// TestBindNamedSessionTriggerBead_ClearsStampWhenTargetDependencyBlocked
-// below: every real store folds bd's raw `blocked` into "open" (gc-4zb/#4395)
-// and reports the park through the IsBlocked projection instead.
+// literal `blocked` status, which every store now carries through the read
+// model (the production shape since the fold was removed). The projection
+// shape is TestBindNamedSessionTriggerBead_ClearsStampWhenTargetDependencyBlocked
+// below: a target that reports the park only through bd's IsBlocked
+// projection still clears.
 func TestBindNamedSessionTriggerBead_ClearsStampWhenTargetBlocked(t *testing.T) {
 	mem := beads.NewMemStore()
 	target, err := mem.Create(beads.Bead{Title: "work"})
@@ -79,11 +79,11 @@ func TestBindNamedSessionTriggerBead_ClearsStampWhenTargetBlocked(t *testing.T) 
 }
 
 // TestBindNamedSessionTriggerBead_ClearsStampWhenTargetDependencyBlocked is
-// the production-shaped gascity#4373 repro. Through BdStore/DoltLite/
-// NativeDolt, mapBdStatus folds bd's raw `blocked` into "open", so the parked
-// target this reconciler actually sees is `open` + IsBlocked=true — bd's
-// denormalized ready-work projection. The stamp must clear on that shape, not
-// only on the literal status a MemStore fixture can hand back.
+// the gascity#4373 repro in the projection shape. Through BdStore/DoltLite/
+// NativeDolt a parked target now reads Status "blocked" (the literal check
+// fires), but the IsBlocked projection path stays for stores that report the
+// park only through bd's denormalized ready-work projection. The stamp must
+// clear on that shape too, not only on the literal status.
 func TestBindNamedSessionTriggerBead_ClearsStampWhenTargetDependencyBlocked(t *testing.T) {
 	mem := beads.NewMemStore()
 	blocked := true
@@ -96,7 +96,7 @@ func TestBindNamedSessionTriggerBead_ClearsStampWhenTargetDependencyBlocked(t *t
 		t.Fatalf("get target: %v", err)
 	}
 	if stored.Status != "open" || stored.IsBlocked == nil || !*stored.IsBlocked {
-		t.Fatalf("fixture target = {Status:%q IsBlocked:%v}, want the production shape {open, &true}", stored.Status, stored.IsBlocked)
+		t.Fatalf("fixture target = {Status:%q IsBlocked:%v}, want the projection shape {open, &true}", stored.Status, stored.IsBlocked)
 	}
 	sess, err := mem.Create(namedSessionBeadWithTrigger(target.ID, ""))
 	if err != nil {

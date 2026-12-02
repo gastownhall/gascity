@@ -380,8 +380,9 @@ func (r *Reconciler) reconcileActive(ctx context.Context, beadID string, meta ma
 				}
 			}
 			switch wispInfo.Status {
-			case "open", "in_progress":
-				// Wisp still running — nothing to do.
+			case "open", "blocked", "in_progress":
+				// Wisp still running — nothing to do. A blocked wisp is
+				// parked, not finished.
 				if recoveredActiveWisp {
 					return ActionRepairedState, nil
 				}

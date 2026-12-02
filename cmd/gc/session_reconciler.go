@@ -5805,7 +5805,8 @@ func firstOpenClaimableAssignedWorkBeadForReachableStore(sw *SeatWork, info sess
 //     fresh bead-local field too, and the hook refuses to serve a held row on
 //     every path, so this is PROOF as well: draining past it was correct pull.
 //   - status_blocked — bd itself parked the row (status "blocked", read back from
-//     Bead.SourceStatus because the read folds it to "open"). A fresh bead-local
+//     Bead.SourceStatus, which the decode now also carries as Status
+//     "blocked"). A fresh bead-local
 //     field, and the seat's ready query excludes the row whatever its
 //     dependencies, so this is PROOF with no dependency read: draining past it
 //     was correct pull.

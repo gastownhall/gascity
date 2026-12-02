@@ -65,7 +65,7 @@ func childStats(children []BeadInfo, beadID string) ChildStats {
 				stats.HighestClosedIter = iter
 				stats.HighestClosedFound = true
 			}
-		case "open", "in_progress":
+		case "open", "blocked", "in_progress":
 			if iterOK && iter > stats.HighestOpenIter {
 				stats.HighestOpen = child
 				stats.HighestOpenIter = iter

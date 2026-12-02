@@ -746,8 +746,8 @@ func parseReadyArgsForTest(t *testing.T, args []string) func(beads.Bead) bool {
 	return matches
 }
 
-// A bd status=blocked row reads back as "open" with bd's raw status kept in
-// SourceStatus, and the seat's ready query excludes it whatever its
+// A bd status=blocked row reads back as "blocked" with bd's raw status kept
+// in SourceStatus, and the seat's ready query excludes it whatever its
 // dependencies. The claimability predicate must therefore name it as its own
 // cause, ahead of the is_blocked projection (so an explicit false cannot mask
 // the status) and behind the deferral and hold causes (so such a row keeps the
@@ -762,6 +762,7 @@ func TestClassifyDemandRowClaimabilityStatusBlocked(t *testing.T) {
 		want demandRowClaimability
 	}{
 		{"status blocked, no projection", beads.Bead{Status: "open", SourceStatus: "blocked"}, demandRowStatusBlocked},
+		{"decoded blocked row (the production BdStore shape)", beads.Bead{Status: "blocked", SourceStatus: "blocked"}, demandRowStatusBlocked},
 		{"status blocked, projection false", beads.Bead{Status: "open", SourceStatus: "blocked", IsBlocked: &blockedFalse}, demandRowStatusBlocked},
 		{"status blocked, projection true", beads.Bead{Status: "open", SourceStatus: "blocked", IsBlocked: &blockedTrue}, demandRowStatusBlocked},
 		{"status blocked and held", beads.Bead{Status: "open", SourceStatus: "blocked", Labels: []string{beadmeta.DispatchHoldLabels[0]}}, demandRowHeld},
@@ -787,10 +788,11 @@ func TestClassifyDemandRowClaimabilityStatusBlocked(t *testing.T) {
 }
 
 // Wire-to-classification pin: a bd row with status "blocked", decoded by the
-// production BdStore read, must classify as status-blocked. BdStore folds the
-// status to "open"; if a later edit to its status normalization stopped keeping
-// the raw status, the cause would silently disconnect from the predicate. The
-// native-store decode is pinned where it lives, in internal/beads.
+// production BdStore read, must classify as status-blocked. The read carries
+// blocked through as Status "blocked" and keeps the raw status in SourceStatus;
+// if a later edit to its status normalization stopped keeping the raw status,
+// the cause would silently disconnect from the predicate. The native-store
+// decode is pinned where it lives, in internal/beads.
 func TestBdStatusBlockedRowClassifiesAsStatusBlocked(t *testing.T) {
 	runner := func(_, _ string, _ ...string) ([]byte, error) {
 		return []byte(`[{"id":"bd-x","title":"parked","status":"blocked","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`), nil
@@ -799,8 +801,8 @@ func TestBdStatusBlockedRowClassifiesAsStatusBlocked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if got.Status != "open" || got.IsBlocked != nil {
-		t.Fatalf("decoded row = status %q, IsBlocked %v; want the folded production shape (open, no projection)", got.Status, got.IsBlocked)
+	if got.Status != "blocked" || got.SourceStatus != "blocked" || got.IsBlocked != nil {
+		t.Fatalf("decoded row = status %q, SourceStatus %q, IsBlocked %v; want the production shape (blocked carried through, raw status kept, no projection)", got.Status, got.SourceStatus, got.IsBlocked)
 	}
 	if cause := classifyDemandRowClaimability(got, time.Now()); cause != demandRowStatusBlocked {
 		t.Fatalf("classifyDemandRowClaimability(bd blocked row) = %q, want %q", cause, demandRowStatusBlocked)

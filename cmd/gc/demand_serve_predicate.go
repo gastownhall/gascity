@@ -179,9 +179,10 @@ const (
 	// held assigned work drained correctly; reporting it as a strand is what
 	// accompanied the hold-label wake/drain loop.
 	demandRowHeld demandRowClaimability = "held"
-	// demandRowStatusBlocked: bd itself parked the row with status "blocked". A bd
-	// read folds that status to "open" and keeps the raw value in
-	// Bead.SourceStatus, which is how the row is told apart. The status is a
+	// demandRowStatusBlocked: bd itself parked the row with status "blocked".
+	// The read carries that as Status "blocked" and keeps the raw value in
+	// Bead.SourceStatus, which is what the check reads — every read decode sets
+	// the two together. The status is a
 	// fresh bead-local column, and the seat's ready query excludes a blocked
 	// status whatever the row's dependencies say, so this is PROOF of
 	// non-claimability like a deferral or a hold, never settled against
@@ -227,12 +228,13 @@ const (
 // single-bead predicate holds no deps, so it names what it does not know and
 // leaves the derivation to the consumer that can make it.
 //
-// Both callers pass a row already constrained to status=="open" — the status
-// bd's read FOLDS every non-closed, non-in_progress status into — so bd's own
-// "blocked" status never arrives as b.Status. It survives only in
-// b.SourceStatus, which is what the status-blocked check reads. An empty
-// SourceStatus means the store reported no raw status (memstore, sqlite, exec,
-// or a row patched after a status change) and is not read as blocked.
+// Both callers pass a row already constrained to the open set (open or
+// blocked) — what their "open" queries mean now that blocked stopped folding
+// into "open" — so bd's own "blocked" status arrives as both b.Status and
+// b.SourceStatus, and the status-blocked check reads the raw b.SourceStatus.
+// An empty SourceStatus means the store reported no raw status (memstore,
+// sqlite, exec, or a row patched after a status change) and is not read as
+// blocked.
 func classifyDemandRowClaimability(b beads.Bead, now time.Time) demandRowClaimability {
 	if beads.IsDeferred(b, now) {
 		return demandRowDeferred
@@ -347,9 +349,9 @@ func routeHasSlotSuffixShape(routedTo string) bool {
 	return true
 }
 
-// collapseSlotSuffixedRoutedWork persists the base route for open, unassigned
-// rows routed at a live slot suffix, alongside the legacy-bound canonicalization
-// that already runs in this pass.
+// collapseSlotSuffixedRoutedWork persists the base route for open-set (open
+// or blocked), unassigned rows routed at a live slot suffix, alongside the
+// legacy-bound canonicalization that already runs in this pass.
 //
 // Why persist rather than only normalize on read: the readers that reject "-N"
 // are shell, jq and bd flags (the generated query's --metadata-field, the
@@ -365,7 +367,7 @@ func collapseSlotSuffixedRoutedWork(cfg *config.City, workBeads []beads.Bead, wo
 		return
 	}
 	for i, wb := range workBeads {
-		if wb.Status != "open" || strings.TrimSpace(wb.Assignee) != "" {
+		if !beads.IsOpenStatus(wb.Status) || strings.TrimSpace(wb.Assignee) != "" {
 			continue
 		}
 		store := workStores[i]

@@ -1178,14 +1178,15 @@ func computeNamedSessionDemandOn(
 	for identity, spec := range namedSpecs {
 		ownsBareClaim := namedBareClaimOwner(cfg, spec, canonical)
 		for i, wb := range assignedWorkBeads {
-			// in_progress work is always actionable; open work is direct named
+			// in_progress work is always actionable; open-set work (blocked is a
+			// member: it used to read "open" here) is direct named
 			// demand only when it passed the store's readiness/deps gate. Without
 			// the readiness check, an open assigned bead that entered the snapshot
 			// via the open-routed orphan-release pass (no deps gate) would keep an
 			// on-demand named session awake forever even while blocked.
 			switch wb.Status {
 			case "in_progress":
-			case "open":
+			case "open", "blocked":
 				ref := ""
 				if i < len(assignedWorkStoreRefs) {
 					ref = assignedWorkStoreRefs[i]
@@ -2200,7 +2201,7 @@ func readyCapturedAssigneeSet(work []beads.Bead, storeRefs []string, readyAssign
 		if assignee == "" {
 			continue
 		}
-		if bead.Status != "open" && bead.Status != "in_progress" {
+		if !beads.IsOpenStatus(bead.Status) && bead.Status != "in_progress" {
 			continue
 		}
 		// Fail safe (probe rather than skip) when the index-aligned store ref
@@ -3063,7 +3064,7 @@ func openControlDispatcherDemand(cfg *config.City, workBeads []beads.Bead) map[s
 		return demand
 	}
 	for _, wb := range workBeads {
-		if wb.Status != "open" || strings.TrimSpace(wb.Assignee) != "" {
+		if !beads.IsOpenStatus(wb.Status) || strings.TrimSpace(wb.Assignee) != "" {
 			continue
 		}
 		for _, candidate := range controllerDemandRouteCandidates(wb) {
@@ -3205,9 +3206,9 @@ func listBothTiersForControllerDemand(store beads.Store, query beads.ListQuery) 
 // listOpenForControllerDemandLive reads open work for the controller-demand and
 // spawn-capacity paths on the LIVE tier so the backing store's raw-status filter
 // runs. listBothTiersForControllerDemand serves a Status:"open" query from the
-// cache (handles.Cached forces Live=false), which filters against the collapsed
-// Bead.Status: mapBdStatus folds bd's blocked/deferred/review/testing into Gas
-// City's "open", so a blocked bead is indistinguishable from ready work and
+// cache (handles.Cached forces Live=false), which answers Status:"open" as the
+// open set — blocked rides in it by design — so a blocked bead is
+// indistinguishable from ready work and
 // would count as controller demand, re-entering dispatch (EB-42o8/gc-nz5i). Only
 // a Live read reaches the backing store's server-side --status=open filter
 // (BdStore passes it to bd; DoltliteReadStore matches WHERE status=?;
@@ -3697,7 +3698,7 @@ func markReadyAssigned(readyIDs map[string]bool, b beads.Bead) {
 }
 
 func isOpenAssignedMoleculeWork(b beads.Bead) bool {
-	if b.Status != "open" || strings.TrimSpace(b.Assignee) == "" {
+	if !beads.IsOpenStatus(b.Status) || strings.TrimSpace(b.Assignee) == "" {
 		return false
 	}
 	if !beads.IsMoleculeType(b.Type) {
@@ -4760,9 +4761,9 @@ func namedTriggerRefIsSameStore(storeRef, cityName string) bool {
 }
 
 // bindNamedSessionTriggerBead clears a named session's trigger stamp when its
-// stamped target is no longer workable (absent, closed, or blocked -- the last
-// read off bd's IsBlocked ready-work projection, since production stores fold
-// the raw `blocked` status into "open"), mirroring bindPoolSessionTriggerBead's
+// stamped target is no longer workable (absent, closed, or blocked -- read off
+// the literal Status "blocked" the read model now carries, with bd's IsBlocked
+// ready-work projection as the fallback signal), mirroring bindPoolSessionTriggerBead's
 // clear semantics for the pool path.
 // Unlike pool dispatch, the named path has no per-tick SessionRequest that
 // already reflects "no ready work" -- resolvePreservedConfiguredNamedSessionTemplate
@@ -4791,13 +4792,14 @@ func bindNamedSessionTriggerBead(store beads.Store, info session.Info, cityName 
 		return info, nil
 	}
 	if !stale {
-		// mapBdStatus folds bd's raw `blocked` into "open" (gc-4zb/#4395), so a
-		// literal status check never fires through BdStore/DoltLite/NativeDolt.
-		// IsBlocked is bd's denormalized ready-work projection and is the signal
-		// the wake side already uses for #4726. A nil projection (native DoltLite
-		// snapshots, pre-1.0.5 bd) fails open: the stamp survives one more tick
-		// rather than risking a wrong clear. The literal check stays for stores
-		// that do surface the raw status.
+		// The read model carries bd's raw `blocked` through as Status
+		// "blocked", so the literal status check fires through
+		// BdStore/DoltLite/NativeDolt. IsBlocked is bd's denormalized
+		// ready-work projection and stays as the fallback signal the wake side
+		// already uses for #4726, for stores that report the park only through
+		// it. A nil projection (native DoltLite snapshots, pre-1.0.5 bd)
+		// fails open: the stamp survives one more tick rather than risking a
+		// wrong clear.
 		stale = target.Status == "closed" ||
 			target.Status == "blocked" ||
 			(target.IsBlocked != nil && *target.IsBlocked)
@@ -6390,7 +6392,7 @@ func sessionBeadHasAssignedWorkInfo(workBeads []beads.Bead, info session.Info, c
 	identifiers := sessionAssignmentIdentifiersForConfigInfo(info, cfg)
 	for _, wb := range workBeads {
 		assignee := strings.TrimSpace(wb.Assignee)
-		if assignee == "" || (wb.Status != "open" && wb.Status != "in_progress") {
+		if assignee == "" || (!beads.IsOpenStatus(wb.Status) && wb.Status != "in_progress") {
 			continue
 		}
 		for _, identifier := range identifiers {
@@ -6427,7 +6429,7 @@ func sessionBeadHasAssignedWorkByAnyIdentityInfo(workBeads []beads.Bead, info se
 	}
 	for _, wb := range workBeads {
 		assignee := strings.TrimSpace(wb.Assignee)
-		if assignee == "" || (wb.Status != "open" && wb.Status != "in_progress") {
+		if assignee == "" || (!beads.IsOpenStatus(wb.Status) && wb.Status != "in_progress") {
 			continue
 		}
 		if identities[assignee] {
@@ -6446,7 +6448,7 @@ func poolRequestResumesAssignedWorkInfo(request SessionRequest, workBeads []bead
 		return false
 	}
 	for _, wb := range workBeads {
-		if wb.ID != workBeadID || (wb.Status != "open" && wb.Status != "in_progress") {
+		if wb.ID != workBeadID || (!beads.IsOpenStatus(wb.Status) && wb.Status != "in_progress") {
 			continue
 		}
 		assignee := strings.TrimSpace(wb.Assignee)
@@ -6694,7 +6696,7 @@ func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bea
 	}
 	sessionByAssignee := buildSessionAssigneeIndex(sessionBeads)
 	for i, wb := range workBeads {
-		if wb.Status != "in_progress" && wb.Status != "open" {
+		if wb.Status != "in_progress" && !beads.IsOpenStatus(wb.Status) {
 			continue
 		}
 		store := workStores[i]
@@ -6765,7 +6767,7 @@ func canonicalizeLegacyBoundUnassignedRoutedWork(cfg *config.City, workBeads []b
 		return
 	}
 	for i, wb := range workBeads {
-		if wb.Status != "open" || strings.TrimSpace(wb.Assignee) != "" {
+		if !beads.IsOpenStatus(wb.Status) || strings.TrimSpace(wb.Assignee) != "" {
 			continue
 		}
 		store := workStores[i]

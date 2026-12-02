@@ -137,8 +137,9 @@ func demandLegCache(store beads.Store) (cache *beads.CachingStore, exact bool) {
 //     legacy's own live read. A missing source, or one past its freshness,
 //     is a PartialResultError with no rows: the collectors
 //     mark the leg's templates partial (retain, block create) instead of
-//     reading zero demand. A bd leg's cache folds blocked work into "open"
-//     (EB-42o8), so it is never read for these.
+//     reading zero demand. A bd leg's cache answers "open" as the open set,
+//     with blocked work riding in it (EB-42o8), so it is never read for
+//     these.
 //   - ReadyAll on a split city's gate leg (crossStoreGateLegs), exact or not:
 //     the recording's Ready as the lane gated it (legRecording.gatedReady),
 //     because judging a row's cross-store blockers reads other stores. One

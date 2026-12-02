@@ -1148,7 +1148,10 @@ func statusStoredWorkCounts(ctx context.Context, state State, leg storeref.Typed
 		switch b.Status {
 		case "in_progress":
 			wc.InProgress++
-		case "open":
+		case "open", "blocked":
+			// Blocked work counts as open work: before blocked carried
+			// through the read model it read "open" here, and the status
+			// counts are pending-work counts, not claimable-work ones.
 			wc.Open++
 		}
 	}
@@ -1165,6 +1168,7 @@ func statusCountWork(ctx context.Context, counter beads.Counter) (workCounts, er
 		dst    *int
 	}{
 		{"open", &wc.Open},
+		{"blocked", &wc.Open},
 		{"in_progress", &wc.InProgress},
 	} {
 		n, err := counter.Count(ctx, beads.ListQuery{Status: bucket.status, AllowScan: true}, statusWorkExcludedTypes...)

@@ -33,6 +33,14 @@ func TestWorkflowStatus(t *testing.T) {
 			want: "pending",
 		},
 		{
+			// A blocked step is parked, not finished: it read "open" here
+			// before blocked carried through the read model (ga-q7x1ma),
+			// and must not fall to the outcome-based default arm.
+			name: "blocked is pending",
+			bead: beads.Bead{Status: "blocked"},
+			want: "pending",
+		},
+		{
 			name: "in_progress routed-only is pending",
 			bead: beads.Bead{
 				Status:   "in_progress",

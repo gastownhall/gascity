@@ -49,9 +49,10 @@ type NudgeShadow struct {
 	ID string
 	// BeadID is the shadow bead's own id.
 	BeadID string
-	// Open reports whether the shadow bead is still open (bead Status == "open").
-	// It is bead-authoritative: the retention sweep reads it in place of cracking
-	// the raw bead Status.
+	// Open reports whether the shadow bead is still open (the open set,
+	// beads.IsOpenStatus: Status "open" or "blocked" — a blocked shadow is
+	// parked, not consumed). It is bead-authoritative: the retention sweep
+	// reads it in place of cracking the raw bead Status.
 	Open bool
 	// State is the lifecycle state stamped on the bead ("queued" or a terminal
 	// state like "injected"/"failed"/"expired"/"superseded").
@@ -107,7 +108,7 @@ func decodeNudgeItem(b beads.Bead) NudgeShadow {
 	s := NudgeShadow{
 		BeadID:         b.ID,
 		CreatedAt:      b.CreatedAt,
-		Open:           b.Status == "open",
+		Open:           beads.IsOpenStatus(b.Status),
 		ID:             b.Metadata["nudge_id"],
 		State:          b.Metadata["state"],
 		TerminalReason: b.Metadata["terminal_reason"],

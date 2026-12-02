@@ -809,3 +809,43 @@ func statusPartialErrorsContain(errors []string, substr string) bool {
 	}
 	return false
 }
+
+// TestHandleStatusCountsBlockedWorkAsOpen pins the status counts' pending
+// guard (ga-q7x1ma): a bead the read model carries as "blocked" is parked,
+// not finished, so it counts toward Work.Open exactly as it did before
+// blocked carried through the read model — while Ready keeps excluding it,
+// as bd's own ready semantics do.
+func TestHandleStatusCountsBlockedWorkAsOpen(t *testing.T) {
+	state := newFakeState(t)
+	store := state.stores["myrig"]
+	if _, err := store.Create(beads.Bead{Type: "task", Title: "open work", Status: "open"}); err != nil {
+		t.Fatalf("Create(open): %v", err)
+	}
+	blocked, err := store.Create(beads.Bead{Type: "task", Title: "blocked work", Status: "open"})
+	if err != nil {
+		t.Fatalf("Create(blocked): %v", err)
+	}
+	blockedStatus := "blocked"
+	if err := store.Update(blocked.ID, beads.UpdateOpts{Status: &blockedStatus}); err != nil {
+		t.Fatalf("Update(blocked): %v", err)
+	}
+	h := newTestCityHandler(t, state)
+
+	req := httptest.NewRequest("GET", cityURL(state, "/status"), nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	var resp statusResponse
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp.Work.Open != 2 {
+		t.Fatalf("Work.Open = %d, want 2: blocked work is parked, not finished, and counts as open", resp.Work.Open)
+	}
+	if resp.Work.Ready != 1 {
+		t.Fatalf("Work.Ready = %d, want 1: Ready keeps excluding blocked work", resp.Work.Ready)
+	}
+}

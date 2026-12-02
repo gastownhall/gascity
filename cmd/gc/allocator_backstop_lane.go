@@ -22,9 +22,10 @@ import (
 
 // The external-reads lane (CONTRACT C0.4 as amended by C4). The v2
 // allocator's pass does no live I/O, but a leg its cache cannot feed (bd
-// ledgers, native Dolt, Postgres) cannot answer demand from that cache: bd
-// folds blocked work into "open" (EB-42o8), and out-of-process bd writes
-// reach the cache only at its re-scan. So this one lane runs every live or
+// ledgers, native Dolt, Postgres) cannot answer demand from that cache: the
+// cache's "open" is the open set, with blocked work riding in it (EB-42o8),
+// and out-of-process bd writes reach the cache only at its re-scan. So this
+// one lane runs every live or
 // slow read the allocator needs, off the pass, and publishes the results as
 // one recording that v2DemandReads and the decide's scale_check input serve
 // from.

@@ -965,7 +965,9 @@ func workBeadHasAwakeDemand(bead AwakeWorkBead) bool {
 	switch bead.Status {
 	case "in_progress":
 		return !bead.Blocked
-	case "open":
+	case "open", "blocked":
+		// Blocked is in the open set; the ready proof still excludes it
+		// from demand (a blocked bead is never ready).
 		return bead.Ready
 	default:
 		return false

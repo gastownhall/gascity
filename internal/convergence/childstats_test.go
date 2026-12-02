@@ -52,6 +52,26 @@ func TestChildStats(t *testing.T) {
 			},
 		},
 		{
+			// A blocked attempt is parked, not finished: it read "open"
+			// here before blocked carried through the read model
+			// (ga-q7x1ma), so it must win HighestOpen like an open one and
+			// never fall through as an unknown status.
+			name: "blocked attempt is open work",
+			in: []BeadInfo{
+				{ID: "w1", Status: "closed", IdempotencyKey: IdempotencyKey(bead, 1)},
+				{ID: "wb", Status: "blocked", IdempotencyKey: IdempotencyKey(bead, 5)},
+			},
+			want: ChildStats{
+				ClosedCount:        1,
+				HighestClosed:      BeadInfo{ID: "w1", Status: "closed", IdempotencyKey: IdempotencyKey(bead, 1)},
+				HighestClosedIter:  1,
+				HighestClosedFound: true,
+				HighestOpen:        BeadInfo{ID: "wb", Status: "blocked", IdempotencyKey: IdempotencyKey(bead, 5)},
+				HighestOpenIter:    5,
+				HighestOpenFound:   true,
+			},
+		},
+		{
 			name: "closed without parseable iteration counts but does not win highest",
 			in: []BeadInfo{
 				{ID: "w1", Status: "closed", IdempotencyKey: IdempotencyKey(bead, 1)},

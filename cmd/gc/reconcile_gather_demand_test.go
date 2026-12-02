@@ -195,10 +195,13 @@ func gatherLaneTestConfig() *config.City {
 
 // Kills: a live read inside the pass (C0.4): gather reading a lane-fed leg's
 // backing, or reading demand other than through reads. The leg's cache holds
-// a blocked row folded to "open" that the recording excluded; gather sees
+// a blocked row — one the cache's open-set List answers and the recording
+// excluded; gather sees
 // only the recording and never touches the backing.
 func TestGatherDemandNoLiveReadOnLaneLegs(t *testing.T) {
-	cache, backing := newDemandCache(t, false, routedDemandBead("gc-blocked"), routedDemandBead("gc-open"), assignedDemandBead("gc-a1", "in_progress"))
+	blockedRouted := routedDemandBead("gc-blocked")
+	blockedRouted.Status = "blocked"
+	cache, backing := newDemandCache(t, false, blockedRouted, routedDemandBead("gc-open"), assignedDemandBead("gc-a1", "in_progress"))
 	backing.armed.Store(true)
 	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
 	open := routedDemandBead("gc-open")

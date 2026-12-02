@@ -97,7 +97,9 @@ func WorkflowStatus(b beads.Bead) string {
 			return "active"
 		}
 		return "pending"
-	case "open":
+	case "open", "blocked":
+		// A blocked step is parked, not finished; it read "open" here
+		// before blocked carried through the read model.
 		return "pending"
 	default:
 		switch outcome {
