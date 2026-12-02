@@ -1,12 +1,15 @@
 package k8s
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -1149,6 +1152,7 @@ func TestBuildPodEnvRemapsVars(t *testing.T) {
 		"GC_DIR":                              "/host/city/rig",
 		"GC_RIG_ROOT":                         "/host/city/rig",
 		"GC_STORE_ROOT":                       "/host/city/rig",
+		"GC_BEADS_SCOPE_ROOT":                 "/host/city/rig",
 		"BEADS_DIR":                           "/host/city/rig/.beads",
 		"GT_ROOT":                             "/host/city",
 		"GC_CITY_RUNTIME_DIR":                 "/host/city/.gc/runtime",
@@ -1201,6 +1205,9 @@ func TestBuildPodEnvRemapsVars(t *testing.T) {
 	// GC_STORE_ROOT should be remapped from controller city path to /workspace.
 	if envMap["GC_STORE_ROOT"] != "/workspace/rig" {
 		t.Errorf("GC_STORE_ROOT = %q, want /workspace/rig", envMap["GC_STORE_ROOT"])
+	}
+	if envMap["GC_BEADS_SCOPE_ROOT"] != "/workspace/rig" {
+		t.Errorf("GC_BEADS_SCOPE_ROOT = %q, want /workspace/rig", envMap["GC_BEADS_SCOPE_ROOT"])
 	}
 
 	// BEADS_DIR should be remapped from controller city path to /workspace.
@@ -2072,7 +2079,7 @@ func TestStartSkipsStagingWhenPrebaked(t *testing.T) {
 				t.Error("prebaked Start should not touch .gc-workspace-ready")
 			}
 			// Should not see gc init
-			if len(c.cmd) >= 2 && c.cmd[0] == "gc" && c.cmd[1] == "init" {
+			if isPodCityInit(c.cmd) {
 				t.Error("prebaked Start should not run gc init")
 			}
 		}
@@ -2402,17 +2409,23 @@ func TestProvider_RelaunchRespawnsAgentInWarmPod(t *testing.T) {
 	if respawn == nil {
 		t.Fatal("Relaunch did not issue tmux respawn-pane over execInPod")
 	}
-	body := respawn[len(respawn)-1] // sh -c <body>
+	body := respawn[2] // sh -c <body>
 	if !strings.Contains(body, "tmux respawn-pane -k -t main") {
 		t.Errorf("respawn body = %q, want it to respawn the 'main' session in place", body)
 	}
-	// The command is base64-shipped, not inlined verbatim.
+	if !strings.Contains(body, `CMD=$(printf '%s' "$@" | base64 -d)`) {
+		t.Errorf("respawn body = %q, want it to reconstruct its command from positional chunks", body)
+	}
+	if !strings.Contains(body, `"sh $f"`) {
+		t.Errorf("respawn body = %q, want tmux to run the short launcher invocation", body)
+	}
+	// The command is base64-shipped in bounded positional chunks, not inlined.
 	wantB64 := base64.StdEncoding.EncodeToString([]byte("agent --resume"))
-	if !strings.Contains(body, wantB64) {
-		t.Errorf("respawn body = %q, want base64 %q of the agent command", body, wantB64)
+	if got := strings.Join(respawn[4:], ""); got != wantB64 {
+		t.Errorf("respawn chunks = %q, want base64 %q of the agent command", got, wantB64)
 	}
 	if strings.Contains(body, "agent --resume") {
-		t.Errorf("respawn body = %q leaked the raw command; it must be base64-shipped", body)
+		t.Errorf("respawn body = %q leaked the raw command; it must be passed separately", body)
 	}
 	// Warm reuse: no pod was created or deleted.
 	for _, c := range fake.calls {
@@ -2463,9 +2476,15 @@ func TestProvider_RelaunchSuWrapsForLinuxUsername(t *testing.T) {
 	if body == nil {
 		t.Fatal("no respawn-pane call")
 	}
-	last := body[len(body)-1]
-	if !strings.Contains(last, `su - dev -c`) {
-		t.Errorf("respawn body = %q, want it su-wrapped for the LINUX_USERNAME tmux socket", last)
+	script := body[2]
+	if !strings.Contains(script, "su - "+shellquote.Quote("dev")+" -c") {
+		t.Errorf("respawn body = %q, want it su-wrapped for the LINUX_USERNAME tmux socket", script)
+	}
+	if !strings.Contains(script, "CMD=$(base64 -d)") {
+		t.Errorf("respawn body = %q, want the static su script to decode stdin", script)
+	}
+	if !strings.Contains(script, `"sh $f"`) {
+		t.Errorf("respawn body = %q, want tmux to run the short launcher invocation", script)
 	}
 }
 
@@ -2589,7 +2608,7 @@ func TestBuildPodServiceAccount(t *testing.T) {
 func TestInitCityInPodSkipsDolt(t *testing.T) {
 	fake := newFakeK8sOps()
 
-	err := initCityInPod(context.Background(), fake, "gc-mayor", "/city")
+	err := initCityInPod(context.Background(), fake, "gc-mayor", "/city", "", podLedgerIdentity{})
 	if err != nil {
 		t.Fatalf("initCityInPod: %v", err)
 	}
@@ -2683,7 +2702,7 @@ func TestInitCityInPodRemovesPartialCopyAfterUploadFailure(t *testing.T) {
 	uploadErr := errors.New("pod upload failed")
 	ops := &cleanupCaptureOps{fakeK8sOps: newFakeK8sOps(), cancel: cancel, uploadErr: uploadErr}
 
-	err := initCityInPod(ctx, ops, "gc-mayor", t.TempDir())
+	err := initCityInPod(ctx, ops, "gc-mayor", t.TempDir(), "", podLedgerIdentity{})
 	if !errors.Is(err, uploadErr) {
 		t.Fatalf("initCityInPod error = %v, want %v", err, uploadErr)
 	}
@@ -2852,5 +2871,89 @@ func TestRelaunchFailsClosedWhenTheRemoteStageRecordFails(t *testing.T) {
 	}
 	if findExecCmd(fake, "respawn-pane") != nil {
 		t.Error("the agent was respawned into a pod that could not be marked")
+	}
+}
+
+func isPodBeadsInit(cmd []string) bool {
+	for _, arg := range cmd {
+		if strings.Contains(arg, "base64 -d") && strings.Contains(arg, ".beads") {
+			return true
+		}
+	}
+	return false
+}
+
+// TestStartFailsWhenPodBeadsInitFails pins that a staged pod whose ledger
+// binding cannot be written is removed, while a prebaked pod may self-heal.
+func TestStartFailsWhenPodBeadsInitFails(t *testing.T) {
+	initErr := errors.New("beads init failed")
+	for _, tc := range []struct {
+		name     string
+		prebaked bool
+		wantErr  bool
+	}{
+		{"staged", false, true},
+		{"prebaked", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeK8sOps()
+			fake.execFunc = func(_ string, cmd []string) (string, error) {
+				if isPodBeadsInit(cmd) {
+					return "", initErr
+				}
+				return "", nil
+			}
+			p := newProviderWithOps(fake)
+			p.postStartSettle = 0
+			p.prebaked = tc.prebaked
+			var warnings bytes.Buffer
+			p.stderr = &warnings
+			city := filepath.Join(t.TempDir(), "city")
+			cfg := runtime.Config{Command: "echo ready", WorkDir: city, Env: map[string]string{
+				"GC_CITY": city, "GC_AGENT": "test-worker", "GC_BEADS_PREFIX": "qa",
+				"GC_DOLT_HOST": "ledger.example.test", "GC_DOLT_PORT": "4406",
+			}}
+			err := p.Start(context.Background(), "gc-test-agent", cfg)
+			if tc.wantErr {
+				if !errors.Is(err, initErr) {
+					t.Fatalf("Start = %v, want %v", err, initErr)
+				}
+				if _, exists := fake.pods["gc-test-agent"]; exists {
+					t.Error("failed beads init left the pod running")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("prebaked Start = %v, want warning only", err)
+			}
+			if !strings.Contains(warnings.String(), "initBeadsInPod") {
+				t.Errorf("prebaked beads init failure was not reported: %q", &warnings)
+			}
+		})
+	}
+}
+
+// TestStagedStartRejectsCanonicalMetadataWithoutDatabase pins that a canonical
+// .beads/metadata.json that names no database is an error, not a guess.
+func TestStagedStartRejectsCanonicalMetadataWithoutDatabase(t *testing.T) {
+	city := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(city, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(city, ".beads", "metadata.json"), []byte(`{"project_id":"prj_x"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	cfg := runtime.Config{Command: "echo ready", WorkDir: city, Env: map[string]string{
+		"GC_CITY": city, "GC_AGENT": "test-worker", "GC_BEADS_PREFIX": "qa",
+		"GC_DOLT_HOST": "ledger.example.test", "GC_DOLT_PORT": "4406",
+	}}
+	err := p.Start(context.Background(), "gc-test-agent", cfg)
+	if err == nil || !strings.Contains(err.Error(), "dolt_database") {
+		t.Fatalf("Start = %v, want an error naming dolt_database", err)
+	}
+	if _, exists := fake.pods["gc-test-agent"]; exists {
+		t.Error("unusable canonical identity created a pod")
 	}
 }

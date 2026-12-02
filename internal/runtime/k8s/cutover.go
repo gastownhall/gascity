@@ -22,17 +22,19 @@ var (
 	_ runtime.SleepCapabilityProvider = (*seamBackedProvider)(nil)
 	_ runtime.RelaunchProvider        = (*seamBackedProvider)(nil)
 	_ runtime.ListingAttestation      = (*seamBackedProvider)(nil)
+	_ runtime.SharedListing           = (*seamBackedProvider)(nil)
 )
 
 // NewSeamBacked constructs a k8s provider served through the seams.
 func NewSeamBacked(opts ...Option) (runtime.Provider, error) {
-	return NewSeamBackedWithSecurityConfig(PodSecurityConfig{}, opts...)
+	return NewSeamBackedWithConfig(PodSecurityConfig{}, nil, nil, opts...)
 }
 
-// NewSeamBackedWithSecurityConfig constructs a K8s provider with optional
-// pod-level UID, GID, and fsGroup values from the city session config.
-func NewSeamBackedWithSecurityConfig(config PodSecurityConfig, opts ...Option) (runtime.Provider, error) {
-	raw, err := NewProviderWithSecurityConfig(config)
+// NewSeamBackedWithConfig constructs a seam-backed K8s provider with optional
+// pod-level UID, GID, and fsGroup values and the city's configured Secret
+// projections from the city session config.
+func NewSeamBackedWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecretEnv, secretMounts []runtime.K8sSecretMount, opts ...Option) (runtime.Provider, error) {
+	raw, err := NewProviderWithConfig(config, secretEnv, secretMounts)
 	if err != nil {
 		return nil, err
 	}
@@ -58,6 +60,11 @@ func (s *seamBackedProvider) Relaunch(ctx context.Context, name string, cfg runt
 // through; the seams route ListRunning to the same raw listing.
 func (s *seamBackedProvider) ListRunningComplete() bool {
 	return s.raw.ListRunningComplete()
+}
+
+// ListRunningShared passes the underlying provider's shared listing through.
+func (s *seamBackedProvider) ListRunningShared() bool {
+	return s.raw.ListRunningShared()
 }
 
 // Option configures a provider NewSeamBacked builds.
