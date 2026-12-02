@@ -175,15 +175,27 @@ func buildRespawnCommand(cfg runtime.Config) []string {
 	return append(args, agentCommandShellArgs(script, cfg)...)
 }
 
-func projectedPodStoreRoot(cfg runtime.Config, podWorkDir string) string {
+// controllerStoreRoot is the controller-side directory holding the session's
+// .beads store: an explicit GC_STORE_ROOT, else the beads scope cmd/gc put the
+// session in (GC_BEADS_SCOPE_ROOT: the city, or the rig root for a rig agent),
+// else the work dir. The work dir comes last because a worker whose work_dir
+// sits below its scope has no .beads of its own; its store is the scope's.
+func controllerStoreRoot(cfg runtime.Config) string {
 	storeRoot := strings.TrimSpace(cfg.Env["GC_STORE_ROOT"])
+	if storeRoot == "" {
+		storeRoot = strings.TrimSpace(cfg.Env["GC_BEADS_SCOPE_ROOT"])
+	}
 	if storeRoot == "" {
 		storeRoot = strings.TrimSpace(cfg.WorkDir)
 	}
 	if storeRoot == "" {
 		storeRoot = controllerCityPath(cfg.Env)
 	}
-	storeRoot = remapControllerPathToPod(storeRoot, controllerCityPath(cfg.Env))
+	return storeRoot
+}
+
+func projectedPodStoreRoot(cfg runtime.Config, podWorkDir string) string {
+	storeRoot := remapControllerPathToPod(controllerStoreRoot(cfg), controllerCityPath(cfg.Env))
 	if storeRoot == "" {
 		return podWorkDir
 	}

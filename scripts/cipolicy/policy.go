@@ -343,7 +343,24 @@ const (
 	// both join the needs of Check and CI / required, whose allow_skipped is
 	// unchanged. Reviewed delta: two jobs and four needs entries; no new
 	// trigger or permission.
-	expectedCIExecutionHash     = "2c0db5f4a5ba7390f63fccfcee565f6936801bee8f51f2f2ebae8c75688ed5f4"
+	//
+	// Bumped again (by-name Windows evidence, ga-1gujgibq): a Windows-only
+	// owned test is accounted by name from a native run's -v text, and a
+	// package "ok" line is not that result. All three native go test
+	// commands (windows-lane-test, and credential-provider-windows's unit
+	// and integration steps) now pass -v and write their merged stdout and
+	// stderr to a workspace file through Tee-Object, each file headed by the
+	// PR head SHA (passed in through a step env, PR_HEAD_SHA, because a merge
+	// group has no pull_request event), GITHUB_SHA, the go version and
+	// GOFLAGS. Each job gains one
+	// actions/upload-artifact step (the pin bazel.yml already uses) that runs
+	// unless the run is canceled, fails if the log is missing, and names the artifact
+	// by job, PR head SHA (github.sha off pull_request events) and run
+	// attempt. Reviewed delta: three step commands changed (-v, a kept
+	// file, a header) and two upload steps added; no new job, trigger, needs
+	// entry or permission (permissions stay contents: read), and the
+	// selectors, -count=1, filters and timeouts are unchanged.
+	expectedCIExecutionHash     = "417130401aea97981e2676f51e74186454a6fd4110a1adc94e8ecf96bc7b1795"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,
