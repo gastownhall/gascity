@@ -1255,6 +1255,48 @@ func TestEmitDueComputeFactsSettlesDrainAckClosedInterval(t *testing.T) {
 	}
 }
 
+// TestEmitDueComputeFactsSettlesClosedIntervalOfLabelessSession pins the closed
+// lane's reach: a canonical session bead that lost its gc:session label (the
+// shape ListAllSessionBeads exists for, and the one the open snapshot still
+// lists) closes with the same usage marker as any other, so the closed-row
+// listing must find it by type as well as by label. Its interval is accounted
+// once, and a second pass records nothing more.
+func TestEmitDueComputeFactsSettlesClosedIntervalOfLabelessSession(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	t1 := time.Now().UTC().Truncate(time.Second)
+	env.clk.Time = t1
+	t0 := t1.Add(-10 * time.Minute)
+	workDir, codexRoot := t.TempDir(), t.TempDir()
+	writeCodexRolloutForSweepAt(t, codexRoot, t0, workDir, codexSweepSessionKey, [][3]int{{150, 100, 50}})
+	id := drainAckClosedCodexSession(t, env, t0, workDir)
+	if err := env.store.Update(id, beads.UpdateOpts{RemoveLabels: []string{session.LabelSession}}); err != nil {
+		t.Fatalf("stripping the session label: %v", err)
+	}
+	if b, err := env.store.Get(id); err != nil || b.Type != session.BeadType || hasBeadLabel(b.Labels, session.LabelSession) {
+		t.Fatalf("precondition: want a closed type-only session bead, got type=%q labels=%v err=%v", b.Type, b.Labels, err)
+	}
+
+	cr, sinkPath := newClosedUsageRuntime(t, env.store, codexRoot)
+	cr.emitDueComputeFacts(context.Background(), nil, false)
+
+	if got := rawSinkFactCount(t, sinkPath, usage.KindCompute); got != 1 {
+		t.Fatalf("compute facts recorded = %d, want exactly 1 for the label-less closed row", got)
+	}
+	got, err := env.store.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{session.MetadataKeyUsageClosePending, session.MetadataKeyUsageClosedAt} {
+		if v := got.Metadata[key]; v != "" {
+			t.Fatalf("%s = %q after settling, want cleared", key, v)
+		}
+	}
+	cr.emitDueComputeFacts(context.Background(), nil, false)
+	if n := rawSinkFactCount(t, sinkPath, usage.KindCompute); n != 1 {
+		t.Fatalf("compute facts after a second pass = %d, want 1 (no double billing)", n)
+	}
+}
+
 // TestEmitDueComputeFactsSweepsClosedIntervalTrailingTurns pins the closed
 // row's model-usage settle: turns the transcript gained after the last live
 // sweep (the drain-ack turn among them) each bill once, and the invocation
