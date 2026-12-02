@@ -2,3 +2,4 @@
 ./internal/genshell/...
 ./internal/platform/livefile
 ./internal/processgroup
+./internal/sling
