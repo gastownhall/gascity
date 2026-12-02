@@ -148,7 +148,7 @@ func TestControlReadyScopeLegRunsBdThroughPowerShellOnWindows(t *testing.T) {
 		nativeFakeBdRepliesEnv: string(replies),
 	}
 
-	got, err := controlReadyScopeShellReady(n.city, env, true)
+	got, err := controlReadyScopeShellReady(n.city, n.city, env, true)
 	if err != nil {
 		t.Fatalf("controlReadyScopeShellReady: %v", err)
 	}

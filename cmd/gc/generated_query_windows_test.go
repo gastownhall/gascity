@@ -47,7 +47,7 @@ func TestGeneratedWorkQueryRunsInProcessOnWindows(t *testing.T) {
 		t.Fatalf("output = %q, want %q", out, want)
 	}
 
-	calls := readFakeBdCalls(t, log)
+	calls := readNativeFakeBdCalls(t, log)
 	if len(calls) != 1 {
 		t.Fatalf("bd ran %d times (%+v), want once: only the routed tier has anything to ask", len(calls), calls)
 	}
@@ -91,7 +91,7 @@ func TestGeneratedPoolDemandCheckRunsInProcessOnWindows(t *testing.T) {
 	if strings.TrimSpace(out) != "4" {
 		t.Fatalf("demand = %q, want 4: a and b routed, c legacy, e ephemeral; b counted once, d routed elsewhere", out)
 	}
-	calls := readFakeBdCalls(t, log)
+	calls := readNativeFakeBdCalls(t, log)
 	if len(calls) != 3 {
 		t.Fatalf("bd ran %d times (%+v), want the check's three reads", len(calls), calls)
 	}
@@ -307,9 +307,9 @@ func bdStandIn(t *testing.T, command string) string {
 	return dir
 }
 
-// readFakeBdCalls returns the runs the native fake bd recorded at path, in
+// readNativeFakeBdCalls returns the runs the native fake bd recorded at path, in
 // order.
-func readFakeBdCalls(t *testing.T, path string) []nativeFakeBdCall {
+func readNativeFakeBdCalls(t *testing.T, path string) []nativeFakeBdCall {
 	t.Helper()
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {

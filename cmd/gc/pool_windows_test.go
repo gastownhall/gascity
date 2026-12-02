@@ -178,7 +178,7 @@ func TestEditedGeneratedRecoveryHooksAreNotRunOnWindows(t *testing.T) {
 		t.Errorf("stderr = %q, want the on_death reported once for the agent, not once for each instance", stderr.String())
 	}
 
-	if calls := readFakeBdCalls(t, log); len(calls) != 0 {
+	if calls := readNativeFakeBdCalls(t, log); len(calls) != 0 {
 		t.Errorf("bd ran %+v, want nothing", calls)
 	}
 	if data, err := os.ReadFile(marker); err == nil {

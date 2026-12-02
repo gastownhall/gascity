@@ -65,7 +65,11 @@ func scheduleRetiredStoreForQuiesceTest(mc *managedCity, label string, store bea
 	if mc != nil && mc.cr != nil {
 		cs = mc.cr.cs
 	}
-	newBeadStoreCloseRequest(cs, label, store).schedule()
+	key, _ := storePointerKey(store)
+	stopper, _ := beads.As[interface{ StopReconciler() }](store)
+	request := newBeadStoreCloseRequest(label, func() error { return closeBeadStoreHandle(store) }, stopper, key)
+	request.untrackRetiring = trackRetiringBeadStoreHandle(cs, request.reconciler)
+	request.schedule()
 }
 
 func TestQuiesceWaitsForAStoreRetiredByReload(t *testing.T) {

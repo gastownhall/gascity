@@ -51,7 +51,7 @@ func TestGeneratedOnDeathRunsInProcessOnWindows(t *testing.T) {
 		t.Errorf("output = %q, want %q", out, want)
 	}
 
-	calls := readFakeBdCalls(t, log)
+	calls := readNativeFakeBdCalls(t, log)
 	var updates [][]string
 	for _, call := range calls {
 		requireCallDir(t, call, cityPath)
@@ -107,7 +107,7 @@ func TestGeneratedOnBootRunsInProcessOnWindows(t *testing.T) {
 	}
 
 	var reads, reopens [][]string
-	for _, call := range readFakeBdCalls(t, log) {
+	for _, call := range readNativeFakeBdCalls(t, log) {
 		requireCallDir(t, call, cityPath)
 		if call.Args[0] == "update" {
 			reopens = append(reopens, call.Args)

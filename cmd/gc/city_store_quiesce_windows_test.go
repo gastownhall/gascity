@@ -229,6 +229,11 @@ func warmNativeFakeBd(t *testing.T, n *nativeBdTest) {
 	}
 }
 
+func trackRetiringStoreForQuiesceTest(cs *controllerState, store beads.Store) func() {
+	stopper, _ := beads.As[interface{ StopReconciler() }](store)
+	return trackRetiringBeadStoreHandle(cs, stopper)
+}
+
 func TestRetiringStoreTrackingKeysByTheCachingStoreBehindItsWrappers(t *testing.T) {
 	cached := beads.NewCachingStoreForTest(beads.NewMemStore(), nil)
 	cs := &controllerState{}
@@ -238,9 +243,9 @@ func TestRetiringStoreTrackingKeysByTheCachingStoreBehindItsWrappers(t *testing.
 		retiringCityStores.Unlock()
 	})
 
-	untrackRaw := trackRetiringBeadStoreHandle(cs, cached)
-	untrackWrapped := trackRetiringBeadStoreHandle(cs, wrapStoreWithBeadPolicies(cached, nil))
-	untrackPlain := trackRetiringBeadStoreHandle(cs, beads.NewMemStore())
+	untrackRaw := trackRetiringStoreForQuiesceTest(cs, cached)
+	untrackWrapped := trackRetiringStoreForQuiesceTest(cs, wrapStoreWithBeadPolicies(cached, nil))
+	untrackPlain := trackRetiringStoreForQuiesceTest(cs, beads.NewMemStore())
 
 	retiringCityStores.Lock()
 	byStore := retiringCityStores.byController[cs]
@@ -278,8 +283,8 @@ func TestQuiesceStopsEachCurrentAndRetiringCachingStoreOnce(t *testing.T) {
 	mc := managedCityOverStore("identity", wrapStoreWithBeadPolicies(current, nil), func() {}, nil, "")
 	mc.cr.cs.beadStores = map[string]beads.Store{"rig": rig, "plain": beads.NewMemStore()}
 	release := []func(){
-		trackRetiringBeadStoreHandle(mc.cr.cs, current),
-		trackRetiringBeadStoreHandle(mc.cr.cs, wrapStoreWithBeadPolicies(retired, nil)),
+		trackRetiringStoreForQuiesceTest(mc.cr.cs, current),
+		trackRetiringStoreForQuiesceTest(mc.cr.cs, wrapStoreWithBeadPolicies(retired, nil)),
 	}
 	t.Cleanup(func() {
 		for _, untrack := range release {
