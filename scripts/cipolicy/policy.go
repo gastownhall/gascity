@@ -389,7 +389,7 @@ const (
 	// (CGO_ENABLED=0) and one header field (cgo=$(go env CGO_ENABLED)) on the
 	// windows-lane-test native step; no new job, trigger, needs entry or
 	// permission.
-	expectedCIExecutionHash     = "20de2360d696d3ddc020b9da319c45b3f763a414eead13051135f809b2585445"
+	expectedCIExecutionHash     = "7682ec1fec8ef7d5ffbe827df437737a60c5424a47a27a5e33f190161a8d2673"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,
