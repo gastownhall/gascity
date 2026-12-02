@@ -1656,6 +1656,41 @@ func runReopenRemovesCloseReasonKeyTests(t *testing.T, newStore func() beads.Sto
 // enough to pass that on a real bd.
 const closeReason = "fixed in commit abc123; tests pass"
 
+// RunReopenBlockedStatusTests pins that Reopen is a value write, not an
+// open-set membership check: a bead whose Status is exactly "blocked" — which
+// the read model now carries through as its own status where it used to fold
+// to "open" — reopens to exactly "open". Blocked is a member of the open set
+// for List matching (beads.IsOpenStatus), so a Reopen that skipped the write
+// for an open-set member would leave a blocked bead blocked and silently drop
+// the reopen. The status the reopen writes must be the literal "open".
+func RunReopenBlockedStatusTests(t *testing.T, newStore func() beads.Store) {
+	t.Helper()
+	t.Run("ReopenFromBlockedWritesExactlyOpen", func(t *testing.T) {
+		s := newStore()
+		b, err := s.Create(beads.Bead{Title: "reopened from blocked"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		blocked := "blocked"
+		if err := s.Update(b.ID, beads.UpdateOpts{Status: &blocked}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Reopen(b.ID); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Get(b.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != "open" {
+			t.Fatalf("Status after Reopen from blocked = %q, want exactly \"open\" — blocked is an open-set member for List matching, and a Reopen that treats open-set membership as already-open would drop the write (blocked-status carry-through, PR #6427)", got.Status)
+		}
+		if got.IndefinitelyDeferred {
+			t.Errorf("IndefinitelyDeferred after Reopen from blocked = true, want false")
+		}
+	})
+}
+
 // closeWithReason creates a bead titled title, stamps closeReason as its
 // metadata.close_reason, and closes it.
 func closeWithReason(t *testing.T, s beads.Store, title string) beads.Bead {
