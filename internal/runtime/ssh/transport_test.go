@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -420,6 +421,278 @@ func TestProvider_VerbsAreBounded(t *testing.T) {
 	_, err := p.GetMeta("s", "K")
 	if !errors.Is(err, runtime.ErrRuntimeUnavailable) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("GetMeta on a hung box = %v, want ErrRuntimeUnavailable and DeadlineExceeded", err)
+	}
+}
+
+// blockingRunner is a box that has stopped answering: each call blocks until
+// its context ends, as a hung ssh client does, and fails with that context's
+// error as shellRunner.run does. A call answer takes is answered at once
+// instead, so a test can let one step of a verb through. A call whose context
+// carries no deadline would block for good, so it fails at once instead and
+// shows as a call with no deadline. It records each call as it arrives, on the
+// clock of the testing/synctest bubble the test runs in; the verbs run on the
+// test's own goroutine, so it needs no lock.
+type blockingRunner struct {
+	calls  []blockedCall
+	answer func(argv []string) (out []byte, code int, ok bool) // nil answers nothing
+}
+
+// blockedCall is one call a blockingRunner saw: what it ran, when it arrived,
+// whether its context was already done then, and when that context ends.
+type blockedCall struct {
+	argv     []string
+	arrived  time.Time
+	ctxErr   error
+	deadline time.Time // zero when the context carried no deadline
+}
+
+func (b *blockingRunner) run(ctx context.Context, ep Endpoint, argv []string, _ []byte) ([]byte, int, error) {
+	deadline, bounded := ctx.Deadline()
+	b.calls = append(b.calls, blockedCall{argv: argv, arrived: time.Now(), ctxErr: ctx.Err(), deadline: deadline})
+	if b.answer != nil {
+		if out, code, ok := b.answer(argv); ok {
+			return out, code, nil
+		}
+	}
+	if !bounded {
+		return nil, -1, fmt.Errorf("ssh %s: call without a deadline", ep.target())
+	}
+	<-ctx.Done()
+	return nil, -1, fmt.Errorf("ssh %s: %w", ep.target(), ctx.Err())
+}
+
+// first returns the first call whose argv matches predicate, or nil.
+func (b *blockingRunner) first(predicate func([]string) bool) *blockedCall {
+	for i := range b.calls {
+		if predicate(b.calls[i].argv) {
+			return &b.calls[i]
+		}
+	}
+	return nil
+}
+
+// wantTimedOut asserts err is what a verb returns when its bound ran out on a
+// box that never answered: unavailable (could not tell), caused by the deadline.
+func wantTimedOut(t *testing.T, verb string, err error) {
+	t.Helper()
+	wantUnavailable(t, verb, err)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("%s err = %v, want it to wrap context.DeadlineExceeded", verb, err)
+	}
+}
+
+// Each context-free verb returns when the provider's bound runs out on a box
+// that never answers: at that bound, not at the default and not at a multiple
+// of it, with the transport-failure result. That is an error wrapping
+// runtime.ErrRuntimeUnavailable where the verb reports errors (a Stop error
+// that does not read as a gone session), false where it reads a bool
+// (ProcessAlive reads alive: could-not-tell is not dead), and nil from the
+// best-effort writes. The clock is testing/synctest's, so the elapsed time is
+// exact and nothing sleeps.
+func TestProvider_EveryVerbReturnsAtItsInjectedBound(t *testing.T) {
+	const bound = 7 * time.Second
+	for _, tc := range []struct {
+		verb string
+		call func(t *testing.T, p *Provider)
+	}{
+		{"Stop", func(t *testing.T, p *Provider) {
+			err := p.Stop("s")
+			wantTimedOut(t, "Stop", err)
+			if runtime.IsSessionGone(err) {
+				t.Errorf("Stop err = %v, which reads as a gone session: a timeout is not a stopped one", err)
+			}
+		}},
+		{"IsRunning", func(t *testing.T, p *Provider) {
+			if p.IsRunning("s") {
+				t.Error("IsRunning = true on a box that never answered")
+			}
+		}},
+		{"IsAttached", func(t *testing.T, p *Provider) {
+			if p.IsAttached("s") {
+				t.Error("IsAttached = true on a box that never answered")
+			}
+		}},
+		{"IsAttachedWithError", func(t *testing.T, p *Provider) {
+			attached, err := p.IsAttachedWithError("s")
+			wantTimedOut(t, "IsAttachedWithError", err)
+			if attached {
+				t.Error("IsAttachedWithError attached = true on a box that never answered")
+			}
+		}},
+		{"ProcessAlive", func(t *testing.T, p *Provider) {
+			if !p.ProcessAlive("s", []string{"claude"}) {
+				t.Error("ProcessAlive = false on a box that never answered: could-not-tell must not read dead")
+			}
+		}},
+		{"ObserveLivenessWithError", func(t *testing.T, p *Provider) {
+			got, err := p.ObserveLivenessWithError("s", []string{"claude"})
+			wantTimedOut(t, "ObserveLivenessWithError", err)
+			if got != (runtime.Liveness{}) {
+				t.Errorf("ObserveLivenessWithError = %+v on a box that never answered, want the zero Liveness", got)
+			}
+		}},
+		{"Nudge", func(t *testing.T, p *Provider) {
+			if err := p.Nudge("s", runtime.TextContent("hi")); err != nil {
+				t.Errorf("Nudge = %v, want nil (best-effort)", err)
+			}
+		}},
+		{"SendKeys", func(t *testing.T, p *Provider) {
+			if err := p.SendKeys("s", "Enter"); err != nil {
+				t.Errorf("SendKeys = %v, want nil (best-effort)", err)
+			}
+		}},
+		{"Peek", func(t *testing.T, p *Provider) {
+			out, err := p.Peek("s", 5)
+			wantTimedOut(t, "Peek", err)
+			if out != "" {
+				t.Errorf("Peek = %q on a box that never answered, want empty", out)
+			}
+		}},
+		{"Interrupt", func(t *testing.T, p *Provider) {
+			if err := p.Interrupt("s"); err != nil {
+				t.Errorf("Interrupt = %v, want nil (best-effort)", err)
+			}
+		}},
+		{"ClearScrollback", func(t *testing.T, p *Provider) {
+			if err := p.ClearScrollback("s"); err != nil {
+				t.Errorf("ClearScrollback = %v, want nil (best-effort)", err)
+			}
+		}},
+		{"SetMeta", func(t *testing.T, p *Provider) {
+			wantTimedOut(t, "SetMeta", p.SetMeta("s", "K", "v"))
+		}},
+		{"SetMeta(secret)", func(t *testing.T, p *Provider) {
+			wantTimedOut(t, "SetMeta(secret)", p.SetMeta("s", "GC_INSTANCE_TOKEN", "tok-not-a-real-credential"))
+		}},
+		{"GetMeta", func(t *testing.T, p *Provider) {
+			val, err := p.GetMeta("s", "K")
+			wantTimedOut(t, "GetMeta", err)
+			if val != "" {
+				t.Errorf("GetMeta = %q on a box that never answered, want empty", val)
+			}
+		}},
+		{"RemoveMeta", func(t *testing.T, p *Provider) {
+			wantTimedOut(t, "RemoveMeta", p.RemoveMeta("s", "K"))
+		}},
+		{"ListRunning", func(t *testing.T, p *Provider) {
+			names, err := p.ListRunning("")
+			wantTimedOut(t, "ListRunning", err)
+			if names != nil {
+				t.Errorf("ListRunning = %v on a box that never answered, want nil", names)
+			}
+		}},
+		{"GetLastActivity", func(t *testing.T, p *Provider) {
+			at, err := p.GetLastActivity("s")
+			if err != nil || !at.IsZero() {
+				t.Errorf("GetLastActivity = (%v, %v) on a box that never answered, want the zero time and no error", at, err)
+			}
+		}},
+	} {
+		t.Run(tc.verb, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				box := &blockingRunner{}
+				p := &Provider{conn: &Conn{ep: Endpoint{User: "u", Host: "box"}, run: box}, verbTimeout: bound}
+				start := time.Now()
+				tc.call(t, p)
+				if elapsed := time.Since(start); elapsed != bound {
+					t.Errorf("%s returned after %v on a box that never answered, want the injected bound %v", tc.verb, elapsed, bound)
+				}
+				if len(box.calls) == 0 {
+					t.Errorf("%s made no remote call, so its bound was never exercised", tc.verb)
+				}
+				for _, call := range box.calls {
+					if call.deadline.IsZero() {
+						t.Errorf("%s ran the remote call %v with no deadline", tc.verb, call.argv)
+					}
+				}
+			})
+		})
+	}
+}
+
+// A verb's remote calls share its one bound: ProcessAlive over several process
+// names on a box that never answers returns at one bound, not one per name.
+func TestProvider_ProcessAliveSharesOneBoundAcrossNames(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const bound = 5 * time.Second
+		p := &Provider{conn: &Conn{ep: Endpoint{User: "u", Host: "box"}, run: &blockingRunner{}}, verbTimeout: bound}
+		start := time.Now()
+		if !p.ProcessAlive("s", []string{"claude", "codex", "gemini", "aider", "opencode"}) {
+			t.Error("ProcessAlive = false on a box that never answered: could-not-tell must not read dead")
+		}
+		if elapsed := time.Since(start); elapsed != bound {
+			t.Errorf("ProcessAlive over 5 names returned after %v, want one bound (%v), not one per name", elapsed, bound)
+		}
+	})
+}
+
+// A secret SetMeta stages the value on the box and removes the staged directory
+// when it is done, whatever its outcome. When the verb's own bound runs out in
+// the source-file call, the removal still goes out under a context that is not
+// done and a bound of its own, so a staged secret does not stay on the box
+// because the verb timed out.
+func TestProvider_SetMetaSecretRemovesItsStagedDirAfterTheBoundExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const bound = 7 * time.Second
+		box := &blockingRunner{answer: func(argv []string) ([]byte, int, bool) {
+			switch {
+			case isStagingScript(argv):
+				return []byte(stagedDir + "\n"), 0, true
+			case len(argv) > 0 && argv[0] == "rm":
+				return nil, 0, true
+			}
+			return nil, 0, false // source-file: the box has stopped answering
+		}}
+		p := &Provider{conn: &Conn{ep: Endpoint{User: "u", Host: "box"}, run: box}, verbTimeout: bound}
+		start := time.Now()
+		wantTimedOut(t, "SetMeta(secret)", p.SetMeta("s", "GC_INSTANCE_TOKEN", "tok-not-a-real-credential"))
+		rm := box.first(func(argv []string) bool { return slices.Equal(argv, []string{"rm", "-rf", stagedDir}) })
+		if rm == nil {
+			t.Fatalf("no rm -rf %s after the verb's bound expired; the box saw %d calls", stagedDir, len(box.calls))
+		}
+		if got := rm.arrived.Sub(start); got != bound {
+			t.Errorf("the removal arrived %v into the verb, want it at the moment the %v bound expired", got, bound)
+		}
+		if rm.ctxErr != nil {
+			t.Errorf("the removal's context was already done on arrival (%v): it ran under the verb's expired context", rm.ctxErr)
+		}
+		if rm.deadline.IsZero() {
+			t.Fatal("the removal ran with no deadline of its own")
+		}
+		if got := rm.deadline.Sub(rm.arrived); got != cleanupStagedEnvTimeout {
+			t.Errorf("the removal's deadline is %v after it started, want its own bound of %v", got, cleanupStagedEnvTimeout)
+		}
+	})
+}
+
+// A provider's verb bound is its verbTimeout where that is a positive duration,
+// and defaultVerbTimeout where it is not: zero, as every Provider literal and
+// NewProvider leave it, or negative. The clock is testing/synctest's, so the
+// deadline is read exactly and nothing sleeps.
+func TestProvider_VerbBoundResolvesToTheDefaultWhenUnset(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		want    time.Duration
+	}{
+		{"zero", 0, defaultVerbTimeout},
+		{"negative", -time.Second, defaultVerbTimeout},
+		{"set", 3 * time.Second, 3 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := &Provider{verbTimeout: tc.timeout}
+				ctx, cancel := p.verbContext()
+				defer cancel()
+				deadline, ok := ctx.Deadline()
+				if !ok {
+					t.Fatal("verbContext carries no deadline")
+				}
+				if got := time.Until(deadline); got != tc.want {
+					t.Errorf("verbContext's deadline is %v away, want %v", got, tc.want)
+				}
+			})
+		})
 	}
 }
 
