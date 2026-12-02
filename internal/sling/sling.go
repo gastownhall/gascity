@@ -264,9 +264,10 @@ type SlingResult struct {
 	ContainerType string // "convoy", "epic", etc. (batch only)
 	Routed        int
 	Failed        int
-	Skipped       int // total skipped (idempotent + not open at dispatch turn + not open at listing)
+	Skipped       int // total skipped (idempotent + not open at dispatch turn + held + not open at listing)
 	IdempotentCt  int // how many were skipped due to idempotency
 	NotOpenCt     int // how many were listed open but no longer open at their dispatch turn
+	HeldCt        int // how many open children a formula batch skipped for a dispatch hold
 	Total         int
 	NudgeAgent    *config.Agent // non-nil if caller should nudge
 
@@ -279,7 +280,8 @@ type SlingChildResult struct {
 	BeadID      string
 	Status      string // bead status (for skipped non-open children)
 	Routed      bool
-	Skipped     bool // idempotent or non-open
+	Skipped     bool   // idempotent, non-open, or held
+	Hold        string // the canonical dispatch hold a skipped held child carries
 	Failed      bool
 	FailReason  string
 	WorkflowID  string // if graph workflow attached
