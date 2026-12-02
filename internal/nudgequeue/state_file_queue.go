@@ -1,6 +1,10 @@
 package nudgequeue
 
-import "github.com/gastownhall/gascity/internal/beads"
+import (
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+)
 
 // StateFileQueue is the two verbs of the city's state.json nudge queue that
 // packages below cmd/gc write through: the deferred-submit append and the
@@ -17,13 +21,38 @@ type StateFileQueue struct {
 
 // EnqueueDeferred appends item to the pending bucket. It runs no maintenance,
 // writes no shadow and does not check for a duplicate id: a deferred submit
-// mints a fresh id for every message.
+// mints a fresh id for every message. When item's CreatedAt equals that of a
+// pending item for the same agent and session, which a clock coarser than the
+// gap between two enqueues stamps, item is stamped a nanosecond later until
+// it is unique, so the order of the two stays the order they were enqueued in
+// instead of falling to their random ids (SortState).
 func (q StateFileQueue) EnqueueDeferred(item Item) error {
 	return WithStateFor(q.CityPath, "enqueue_deferred", func(state *State) error {
+		item.CreatedAt = createdAfterTies(state.Pending, item)
 		state.Pending = append(state.Pending, item)
 		SortState(state)
 		return nil
 	})
+}
+
+// createdAfterTies is item's CreatedAt moved forward a nanosecond at a time
+// until no item in pending for the same agent and session carries it. An
+// unset CreatedAt stays unset.
+func createdAfterTies(pending []Item, item Item) time.Time {
+	created := item.CreatedAt
+	if created.IsZero() {
+		return created
+	}
+	for tied := true; tied; {
+		tied = false
+		for _, queued := range pending {
+			if queued.Agent == item.Agent && queued.SessionID == item.SessionID && queued.CreatedAt.Equal(created) {
+				created, tied = created.Add(time.Nanosecond), true
+				break
+			}
+		}
+	}
+	return created
 }
 
 // WithdrawQueuedWaitNudges withdraws the pending and in-flight wait nudges
