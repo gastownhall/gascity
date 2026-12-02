@@ -22,10 +22,10 @@ type StateFileQueue struct {
 // EnqueueDeferred appends item to the pending bucket. It runs no maintenance,
 // writes no shadow and does not check for a duplicate id: a deferred submit
 // mints a fresh id for every message. When item's CreatedAt equals that of a
-// pending item for the same agent and session, which a clock coarser than the
-// gap between two enqueues stamps, item is stamped a nanosecond later until
-// it is unique, so the order of the two stays the order they were enqueued in
-// instead of falling to their random ids (SortState).
+// pending item with another id for the same agent and session, which a clock
+// coarser than the gap between two enqueues stamps, item is stamped a
+// nanosecond later until it is unique, so the order of the two stays the order
+// they were enqueued in instead of falling to their random ids (SortState).
 func (q StateFileQueue) EnqueueDeferred(item Item) error {
 	return WithStateFor(q.CityPath, "enqueue_deferred", func(state *State) error {
 		item.CreatedAt = createdAfterTies(state.Pending, item)
@@ -36,8 +36,9 @@ func (q StateFileQueue) EnqueueDeferred(item Item) error {
 }
 
 // createdAfterTies is item's CreatedAt moved forward a nanosecond at a time
-// until no item in pending for the same agent and session carries it. An
-// unset CreatedAt stays unset.
+// until no item in pending with another id for the same agent and session
+// carries it: the id cannot break a tie with an item of its own id, so a copy
+// of one is no tie. An unset CreatedAt stays unset.
 func createdAfterTies(pending []Item, item Item) time.Time {
 	created := item.CreatedAt
 	if created.IsZero() {
@@ -46,7 +47,7 @@ func createdAfterTies(pending []Item, item Item) time.Time {
 	for tied := true; tied; {
 		tied = false
 		for _, queued := range pending {
-			if queued.Agent == item.Agent && queued.SessionID == item.SessionID && queued.CreatedAt.Equal(created) {
+			if queued.ID != item.ID && queued.Agent == item.Agent && queued.SessionID == item.SessionID && queued.CreatedAt.Equal(created) {
 				created, tied = created.Add(time.Nanosecond), true
 				break
 			}
