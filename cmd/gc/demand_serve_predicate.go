@@ -10,7 +10,7 @@ package main
 // The controller's demand loop counted any ready, unassigned row whose route
 // normalized to T. The worker's Tier-3 query serves a strictly smaller set: it
 // passes --exclude-type=epic and one --exclude-label per dispatch hold, and it
-// matches the route by EXACT string. So three classes of row were permanent
+// matches the route by EXACT string. So four classes of row were permanent
 // capacity demand that no worker could ever claim:
 //
 //   - a routed EPIC (an unassigned parent has no executable spec — the query
@@ -18,7 +18,9 @@ package main
 //   - a bead parked on hold:mayor / hold:external (parked precisely because the
 //     next actor is not this worker),
 //   - a route stamped with a live slot suffix, "<base>-N", which the demand side
-//     normalizes to <base> and every raw consumer rejects.
+//     normalizes to <base> and every raw consumer rejects,
+//   - an open step of a workflow whose instantiation aborted partway
+//     (molecule_failed): the reader returns it and the hook strips it.
 //
 // Each one spawns a seat, the seat's hook reads empty, it drains, and the
 // controller counts the row again on the next tick. Forever.
@@ -140,7 +142,11 @@ func demandRowServable(b beads.Bead) bool {
 			}
 		}
 	}
-	return true
+	// PARTIAL WORKFLOW: exact (beadmeta.MoleculeFailed). A pour that aborted
+	// partway leaves its v1 steps routed and unfenced; the reader returns them
+	// and the hook strips them (isFailedPartialMoleculeHookCandidate), so no
+	// worker ever holds one and counting it spawns a seat that drains forever.
+	return !beadmeta.MoleculeFailed(b.Metadata[beadmeta.MoleculeFailedMetadataKey])
 }
 
 // demandRowClaimability names whether a trigger row a demand-spawned seat failed

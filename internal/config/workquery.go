@@ -607,7 +607,7 @@ func routedReadyTierCommand(topo QueryTopology) string {
 // TestPoolDemandCountFailsWhenTheEphemeralScanFails) — the same discipline
 // workQueryReadFailure gives the worker-side tiers.
 func poolDemandCountShell(target string, topo QueryTopology) string {
-	countFilter := `(add // []) | unique_by(.id) | map(` + executableWorkflowTopologyJQ() + `) | length`
+	countFilter := `(add // []) | map(select(` + moleculeFailedJQ() + ` | not)) | unique_by(.id) | map(` + executableWorkflowTopologyJQ() + `) | length`
 	script := `target="$1"; ` +
 		`ready_json=$(` + bdReadyPoolDemandShell("--limit 0", topo) + `) || exit $?; ` +
 		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit 0", topo) + `) || exit $?; ` +
@@ -615,6 +615,14 @@ func poolDemandCountShell(target string, topo QueryTopology) string {
 		legacyEphemeralPoolDemandShell(0, topo) +
 		`printf "%s\n%s\n%s\n" "$ready_json" "$legacy_json" "$legacy_ephemeral_json" | ` + shellquote.Join([]string{"jq", "-s", countFilter})
 	return shellquote.Join([]string{"sh", "-c", script, "--", target})
+}
+
+// moleculeFailedJQ renders the jq boolean twin of beadmeta.MoleculeFailed for
+// the row in scope: exact equality with "true" on the molecule_failed key. The
+// count-form drops such rows because the hook never serves them
+// (cmd/gc isFailedPartialMoleculeHookCandidate, demandRowServable).
+func moleculeFailedJQ() string {
+	return `(` + jqMeta(beadmeta.MoleculeFailedMetadataKey) + ` == "true")`
 }
 
 // Match the hook/controller gate even when scale_check runs the shell count
