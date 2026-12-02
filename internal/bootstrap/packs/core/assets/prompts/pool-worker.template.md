@@ -26,7 +26,8 @@ you execute it. Check these in order and follow the first that matches:
    not use `gc bd mol current` to choose them: the other steps are beads the
    workflow routes on its own, and running them inline leaves those beads
    open for a second worker to claim. This branch takes precedence over
-   `molecule_id` when the bead carries both.
+   `molecule_id` when the bead carries both. Then continue as "After a
+   Workflow Step" describes.
 2. **`molecule_id` is set — attached formula work.** Read the attached root
    with `gc bd show <molecule-id>` before you choose how to execute. If that
    root is a `gc.kind=wisp` root, or a `gc.kind=workflow` root without
@@ -107,7 +108,7 @@ Do NOT skip steps. Do NOT close steps you didn't execute.
 
 ## Your Tools
 
-- `gc hook --claim --json` — find and atomically claim work
+- `gc hook --claim --json` — find and atomically claim the next workflow step
 - `gc bd show <id>` — see details of a work item or step
 - `gc formula show <formula-name>` — read a root-only formula's steps
 - `gc bd mol current <molecule-id>` — show position in molecule workflow
@@ -127,7 +128,10 @@ Do NOT skip steps. Do NOT close steps you didn't execute.
    one-line summary (see "Closing a Bead"):
    `gc bd update <id> --set-metadata gc.outcome=pass`, then
    `gc bd close <id> --reason "<what you did>"`
-5. **MANDATORY — run this exact command as your final action:**
+5. If you closed a workflow step (its metadata has `gc.root_bead_id`), look
+   for the next one as "After a Workflow Step" describes before you drain.
+   If the bead you closed told you to end the session, do that instead.
+6. **MANDATORY — run this exact command as your final action:**
    ```bash
    gc runtime drain-ack
    ```
@@ -135,6 +139,42 @@ Do NOT skip steps. Do NOT close steps you didn't execute.
    not optional. Without it, you will block other work from being picked
    up. Do NOT say "drained" without actually running the command. Do NOT
    output any text after running it.
+
+## After a Workflow Step
+
+A graph workflow routes each of its steps as its own bead, so closing one
+step does not end the workflow. After you close a workflow step, look for
+your next bead:
+
+```bash
+gc hook --claim --json
+```
+
+This command has no `--drain-ack`. When it answers `drain`, it has not
+acknowledged drain: it only reports that no bead is ready for you yet, and
+your session is not done.
+
+After closing a step, if `gc hook --claim --json` returns no work, do NOT
+drain on the first empty answer. The workflow controller may need a few
+seconds to process control beads and unlock your next step.
+
+Re-check a few times — but **one hook invocation per tool call**. Run exactly
+`gc hook --claim --json`, and nothing else, in its own tool call, then end the
+tool call and decide from its output:
+
+- `"action":"work"` — you have a bead. Read it with `gc bd show <id>` and
+  follow the path "Which Work You Claimed" picks for it.
+- `"action":"drain"` — no work yet. If you have re-checked fewer than three
+  times, re-check once more in a new tool call. Otherwise run your final
+  `gc runtime drain-ack` (step 6 of "How to Work").
+
+**Never wrap the claim in a `sleep`/retry loop inside one tool call.** A claim
+command that is still running when the provider ends or kills your tool call
+survives as an orphan: it can win a claim that no turn is left to execute, and
+that bead is then held by a session that will never work it. `gc hook --claim`
+now refuses any claim that outlives its invoking turn, so a loop like that
+cannot claim anyway — it can only burn your tool budget. The wait between
+re-checks is the turn boundary itself, not a `sleep`.
 
 ## Closing a Bead
 

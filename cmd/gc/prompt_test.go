@@ -1878,3 +1878,63 @@ func TestPoolWorkerPromptKeepsNonGraphExecutionPaths(t *testing.T) {
 	)
 	requirePromptPhrases(t, "Your Tools", normalizedPromptSection(t, prompt, "Your Tools"), "gc formula show <formula-name>")
 }
+
+// TestPoolWorkerGraphRecheckMatchesGraphWorker pins what a pool worker does
+// after closing a workflow step (#8446): it looks for the next step through
+// `gc hook --claim --json` under the same bounded re-check policy the core
+// graph-worker prompt states, and only then acknowledges drain explicitly
+// with `gc runtime drain-ack`. The shared startup fragment must also make
+// clear that the drain acknowledgement belongs to the --drain-ack startup
+// command, not to a later claim without that flag.
+func TestPoolWorkerGraphRecheckMatchesGraphWorker(t *testing.T) {
+	prompt := renderCorePoolWorkerPrompt(t)
+
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("filepath.Abs(repo root): %v", err)
+	}
+	graphData, err := os.ReadFile(filepath.Join(repoRoot, "internal", "bootstrap", "packs", "core", "assets", "prompts", "graph-worker.md"))
+	if err != nil {
+		t.Fatalf("ReadFile(graph-worker.md): %v", err)
+	}
+	graphRecheck := normalizedPromptSection(t, normalizePromptWhitespace(string(graphData)), "Re-checking Before Drain")
+	// The policy text the two prompts must share verbatim.
+	sharedPolicy := []string{
+		"do NOT drain on the first empty answer. The workflow controller may need a few seconds to process control beads and unlock your next step.",
+		"one hook invocation per tool call",
+		"If you have re-checked fewer than three times, re-check once more in a new tool call.",
+	}
+	const loopEnd = "The wait between re-checks is the turn boundary itself, not a `sleep`."
+	loopPolicy := promptSpan(t, "graph-worker.md Re-checking Before Drain", graphRecheck,
+		"**Never wrap the claim in a `sleep`/retry loop inside one tool call.**", loopEnd) + loopEnd
+	sharedPolicy = append(sharedPolicy, loopPolicy)
+	requirePromptPhrases(t, "graph-worker.md Re-checking Before Drain", graphRecheck, sharedPolicy...)
+
+	after := normalizedPromptSection(t, prompt, "After a Workflow Step")
+	requirePromptPhrases(t, "pool-worker After a Workflow Step", after, sharedPolicy...)
+	requirePromptOrder(t, "pool-worker After a Workflow Step", after,
+		"gc hook --claim --json",
+		"has not acknowledged drain",
+		"\"action\":\"work\"",
+		"\"Which Work You Claimed\"",
+		"\"action\":\"drain\"",
+		"gc runtime drain-ack",
+	)
+	if strings.Contains(after, "--drain-ack --json") {
+		t.Errorf("After a Workflow Step re-checks with --drain-ack, which acknowledges drain on the first empty answer:\n%s", after)
+	}
+
+	howTo := normalizedPromptSection(t, prompt, "How to Work")
+	requirePromptOrder(t, "How to Work", howTo,
+		"gc bd close <id> --reason",
+		"If you closed a workflow step",
+		"\"After a Workflow Step\"",
+		"gc runtime drain-ack",
+	)
+
+	startup := normalizedPromptSection(t, prompt, "Startup Protocol")
+	requirePromptPhrases(t, "rendered Startup Protocol", startup,
+		"That acknowledgement belongs to this startup command and its `--drain-ack` flag.",
+		"A later `gc hook --claim --json` run without `--drain-ack` that answers `drain` has acknowledged nothing",
+	)
+}
