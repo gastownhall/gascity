@@ -136,10 +136,11 @@ func classifyDemandTrigger(triggerID, dir string, opts hookClaimOptions, ops hoo
 	}
 	status = strings.ToLower(strings.TrimSpace(bead.Status))
 	// The invariant is about a row that is STILL claimable by a worker for this
-	// template: open, unassigned, route-matching, and not excluded by the shared
-	// serving rules. Anything else — a row that moved on, a sibling claim — is
-	// correct pull.
-	if status != "open" || !demandRowServable(bead) || !hookClaimMatchesRoute(bead, opts.RouteTargets) {
+	// template: in the open set (a bd-blocked row is still pending work and
+	// reaches the status_blocked answer below), unassigned, route-matching, and
+	// not excluded by the shared serving rules. Anything else — a row that
+	// moved on, a sibling claim — is correct pull.
+	if !beads.IsOpenStatus(status) || !demandRowServable(bead) || !hookClaimMatchesRoute(bead, opts.RouteTargets) {
 		return status, events.DemandClaimBenign
 	}
 	switch classifyDemandRowClaimability(bead, ops.nowOrWallClock()) {

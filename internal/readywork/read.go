@@ -273,7 +273,7 @@ func readOpenStatusCandidates(ctx context.Context, legs []Leg) ([]beads.Bead, ma
 	}
 	out := items[:0]
 	for _, item := range items {
-		if item.Status == StatusOpen {
+		if beads.IsOpenStatus(item.Status) {
 			out = append(out, item)
 			continue
 		}
