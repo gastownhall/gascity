@@ -86,13 +86,18 @@ func dispatchHoldRead(id string, querier BeadQuerier, deps SlingDeps) (beads.Bea
 // re-stamps a route without attaching, and a dry run never writes (its
 // preview reports the hold as a warning instead).
 //
+// A forced sling (opts.Force) is the operator's explicit override: it pours
+// with the hold labels left unchanged, so whoever releases the hold later
+// still sees exactly what was parked. Force overrides the hold, not the
+// rest of validation — every other guard still runs.
+//
 // The bead is read through dispatchHoldRead; a bead that cannot be found at
 // all is left to the existing existence checks. Read errors are tolerated
 // here: the hold guard must never be the reason a pour fails on a flaky read
 // when every other guard has already passed — though the read failure itself
 // may still fail the launch through those guards.
 func guardFormulaSlingDispatchHold(opts SlingOpts, deps SlingDeps, querier BeadQuerier, result *SlingResult) error {
-	if opts.IsFormula || opts.InlineText || result.routeOnly || !usesFormulaBackedRoute(opts) {
+	if opts.Force || opts.IsFormula || opts.InlineText || result.routeOnly || !usesFormulaBackedRoute(opts) {
 		return nil
 	}
 	bead, ok, err := dispatchHoldRead(opts.BeadOrFormula, querier, deps)

@@ -187,6 +187,84 @@ func TestSlingDispatchHoldUnresolvedBeadNotFoundIsLeftToExistingGuards(t *testin
 	}
 }
 
+// TestSlingDispatchHoldOverride is AC-2: --force is the operator's explicit
+// override of the hold guard. A forced formula sling over a held bead pours as
+// if the hold were not there, and the hold labels ride through unchanged —
+// as-typed, not folded or stripped — so whoever releases the hold later still
+// sees exactly what was parked. Mandatory validation is preserved under force:
+// a bogus formula name still fails at instantiation, it does not turn force
+// into a skip-everything flag.
+func TestSlingDispatchHoldOverride(t *testing.T) {
+	t.Run("forced on-formula pours with labels unchanged", func(t *testing.T) {
+		const asTyped = "  Hold:External "
+		setup := newDispatchHoldSetup(t, []string{asTyped}, nil)
+
+		result, err := DoSling(SlingOpts{Target: setup.target, BeadOrFormula: setup.hold.ID, OnFormula: "code-review", Force: true}, setup.deps, setup.deps.Store)
+		if err != nil {
+			t.Fatalf("forced sling over held bead must pour: %v", err)
+		}
+		if result.WispRootID == "" {
+			t.Error("forced sling: expected the formula to attach (WispRootID set)")
+		}
+		got, err := setup.deps.Store.Get(setup.hold.ID)
+		if err != nil {
+			t.Fatalf("re-reading held source: %v", err)
+		}
+		if len(got.Labels) != 1 || got.Labels[0] != asTyped {
+			t.Errorf("hold labels after forced pour = %q, want the as-typed [%q] preserved unchanged", got.Labels, asTyped)
+		}
+	})
+
+	t.Run("forced default formula pours", func(t *testing.T) {
+		setup := newDispatchHoldSetup(t, []string{beadmeta.HoldMayorLabel}, nil)
+		setup.target.DefaultSlingFormula = stringPtr("code-review")
+
+		result, err := DoSling(SlingOpts{Target: setup.target, BeadOrFormula: setup.hold.ID, Force: true}, setup.deps, setup.deps.Store)
+		if err != nil {
+			t.Fatalf("forced default-formula sling over held bead must pour: %v", err)
+		}
+		if result.WispRootID == "" {
+			t.Error("forced default-formula sling: expected the formula to attach")
+		}
+	})
+
+	t.Run("forced graph v2 formula pours", func(t *testing.T) {
+		formulaDir := t.TempDir()
+		writeGraphV2ConvoyFormula(t, formulaDir)
+		cfg := graphV2SlingTestConfig(t, formulaDir)
+		setup := newDispatchHoldSetup(t, []string{beadmeta.HoldExternalLabel}, cfg)
+		setup.deps.CityPath = t.TempDir()
+
+		result, err := DoSling(SlingOpts{Target: setup.target, BeadOrFormula: setup.hold.ID, OnFormula: "graph-work", Force: true}, setup.deps, setup.deps.Store)
+		if err != nil {
+			t.Fatalf("forced graph-formula sling over held bead must pour: %v", err)
+		}
+		if result.WorkflowID == "" {
+			t.Errorf("forced graph-formula sling: expected a graph workflow launch (WorkflowID set), got result %+v", result)
+		}
+		got, err := setup.deps.Store.Get(setup.hold.ID)
+		if err != nil {
+			t.Fatalf("re-reading held source: %v", err)
+		}
+		if len(got.Labels) != 1 || got.Labels[0] != beadmeta.HoldExternalLabel {
+			t.Errorf("hold labels after forced graph pour = %q, want [%q] preserved unchanged", got.Labels, beadmeta.HoldExternalLabel)
+		}
+	})
+
+	t.Run("force does not skip formula validation", func(t *testing.T) {
+		setup := newDispatchHoldSetup(t, []string{beadmeta.HoldExternalLabel}, nil)
+
+		_, err := DoSling(SlingOpts{Target: setup.target, BeadOrFormula: setup.hold.ID, OnFormula: "nonexistent-formula", Force: true}, setup.deps, setup.deps.Store)
+		if err == nil {
+			t.Fatal("forced sling with a nonexistent formula must still fail at instantiation; force overrides the hold, not validation")
+		}
+		var holdErr *DispatchHoldError
+		if errors.As(err, &holdErr) {
+			t.Fatalf("forced sling must not be refused on the hold: %v", err)
+		}
+	})
+}
+
 // TestSlingDispatchHoldErrorDeterministicOrder pins the error text: held inputs
 // are named in sorted ID order whatever order they were collected in, and a
 // container-level refusal names its container.
