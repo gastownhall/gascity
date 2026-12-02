@@ -15,24 +15,29 @@ import (
 )
 
 // terminatingFake is a Fake whose TerminateRuntime also removes the root from
-// the process table it scans, as terminating a real root does. runtime.Fake's
-// own TerminateRuntime leaves ExtraRuntimes as it was, so a rescan finds the
-// root again; where the gate rescans after a termination (Windows) that reads
-// as an orphan that will not die. The Fake stays as it is: other tests rely on
-// it.
-type terminatingFake struct{ *runtime.Fake }
+// the process table every fake in table scans, as terminating a real root
+// does: one process table, seen by each backend. runtime.Fake's own
+// TerminateRuntime leaves ExtraRuntimes as it was, so a rescan finds the root
+// again; where the gate rescans after a termination (Windows) that reads as an
+// orphan that will not die. The Fake stays as it is: other tests rely on it.
+type terminatingFake struct {
+	*runtime.Fake
+	table []*runtime.Fake
+}
 
 func (f terminatingFake) TerminateRuntime(live runtime.LiveRuntime) error {
 	if err := f.Fake.TerminateRuntime(live); err != nil {
 		return err
 	}
-	kept := f.ExtraRuntimes[:0:0]
-	for _, extra := range f.ExtraRuntimes {
-		if extra.PID != live.PID {
-			kept = append(kept, extra)
+	for _, scanned := range f.table {
+		kept := scanned.ExtraRuntimes[:0:0]
+		for _, extra := range scanned.ExtraRuntimes {
+			if extra.PID != live.PID {
+				kept = append(kept, extra)
+			}
 		}
+		scanned.ExtraRuntimes = kept
 	}
-	f.ExtraRuntimes = kept
 	return nil
 }
 
@@ -47,7 +52,8 @@ func TestKillExistingOrphansThroughAutoTerminatesOnlyUntrackedSameCityRoots(t *t
 	otherCity := t.TempDir()
 
 	defFake, acp := runtime.NewFake(), runtime.NewFake()
-	def := terminatingFake{defFake}
+	table := []*runtime.Fake{defFake, acp}
+	def, acpBackend := terminatingFake{defFake, table}, terminatingFake{acp, table}
 	// ACP hosts the live session: its root (Fake pane root pid 4242) is
 	// tracked by the ACP backend only.
 	if err := acp.Start(context.Background(), "acp-live", runtime.Config{
@@ -63,7 +69,7 @@ func TestKillExistingOrphansThroughAutoTerminatesOnlyUntrackedSameCityRoots(t *t
 	def.ExtraRuntimes = []runtime.LiveRuntime{liveSeenByDefault, orphan, foreign, otherSession}
 	acp.ExtraRuntimes = []runtime.LiveRuntime{orphan, foreign, otherSession}
 
-	mgr := newTestManager(t, beads.NewMemStore(), sessionauto.New(def, acp), WithCityPath(city))
+	mgr := newTestManager(t, beads.NewMemStore(), sessionauto.New(def, acpBackend), WithCityPath(city))
 	if err := mgr.killExistingOrphans(context.Background(), sessionID); err != nil {
 		t.Fatalf("killExistingOrphans: %v", err)
 	}
