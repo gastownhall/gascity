@@ -62,8 +62,8 @@ import (
 //
 // There is no ExcludeStatus member to spell "everything but closed"
 // with, so gc's "open" and its not-closed default cannot be pushed down; gc's
-// three-value projection (mapBdStatus, ListQuery.Matches) is the only
-// definition of them and runs Go-side. The two statuses that map one-to-one
+// status projection (mapBdStatus, ListQuery.Matches) is the only
+// definition of them and runs Go-side. The three statuses that map one-to-one
 // onto a bd status are pushed beside AllFlag (nativeListRequestFromListQuery),
 // which keeps the pinned-flag default lifted under a named status. One
 // exception: a Live "open" is pushed as bd's raw "open" (nativeListPushesRawOpen).
@@ -743,9 +743,10 @@ func filterReadyByWorkOutcomeFetchBlockers(ctx context.Context, reader issueops.
 // supplies:
 //
 //   - STATUS "open" and the not-closed default, because the request has no
-//     ExcludeStatus and gc's "open" is every bd status but closed and
-//     in_progress. "in_progress" and "closed" are exact: mapBdStatus maps them
-//     one-to-one, and AllFlag keeps the pinned-flag default lifted under a
+//     ExcludeStatus and gc's non-Live "open" is the open set (IsOpenStatus)
+//     over every bd status but closed and in_progress. "blocked",
+//     "in_progress" and "closed" are exact: mapBdStatus maps them one-to-one,
+//     and AllFlag keeps the pinned-flag default lifted under a
 //     named status. See nativeListReadRequest. The exception is a Live
 //     "open", which travels as bd's raw "open" (nativeListPushesRawOpen).
 //   - TYPE outside the store's pushable set (nativeListPushableTypesFor),

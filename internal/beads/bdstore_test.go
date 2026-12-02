@@ -6669,3 +6669,29 @@ func TestBdStoreGetCarriesBlockedStatus(t *testing.T) {
 		t.Errorf("Status = %q, want %q (bd reports the bead blocked)", b.Status, "blocked")
 	}
 }
+
+// TestBdStoreBlockedListReturnsBlockedRows pins the BdStore leg of
+// ga-q7x1ma AC-2: bd's --status=blocked rows come back carrying status
+// "blocked" instead of decoding open and being dropped by the client-side
+// filter.
+func TestBdStoreBlockedListReturnsBlockedRows(t *testing.T) {
+	runner := fakeRunner(map[string]struct {
+		out []byte
+		err error
+	}{
+		`bd list --json --status=blocked --include-infra --include-gates --limit 0`: {
+			out: []byte(`[{"id":"bd-blocked","title":"blocked","status":"blocked","issue_type":"task","created_at":"2025-01-15T10:30:00Z"},{"id":"bd-open","title":"open","status":"open","issue_type":"task","created_at":"2025-01-15T10:31:00Z"}]`),
+		},
+	})
+	s := beads.NewBdStore("/city", runner)
+	got, err := s.List(beads.ListQuery{Status: "blocked"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("List(blocked) returned %d beads, want 1: %+v", len(got), got)
+	}
+	if got[0].ID != "bd-blocked" || got[0].Status != "blocked" {
+		t.Fatalf("List(blocked)[0] = %q/%q, want bd-blocked/blocked", got[0].ID, got[0].Status)
+	}
+}

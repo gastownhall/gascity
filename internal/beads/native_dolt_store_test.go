@@ -339,8 +339,10 @@ func TestNativeDoltStoreListStatusOpenMatchesOpenNormalizedUpstreamStatuses(t *t
 		if !wantIDs[bead.ID] {
 			t.Fatalf("List(Status: open) returned unexpected bead %q from %+v", bead.ID, got)
 		}
-		if bead.Status != "open" {
-			t.Fatalf("List(Status: open) bead %q status = %q, want normalized open", bead.ID, bead.Status)
+		// A non-Live Status "open" matches the open set: blocked carries its
+		// own decoded status; every still-folding parked status reads open.
+		if !IsOpenStatus(bead.Status) {
+			t.Fatalf("List(Status: open) bead %q status = %q, want an open-set member", bead.ID, bead.Status)
 		}
 	}
 }

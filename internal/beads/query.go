@@ -134,13 +134,19 @@ type ListQuery struct {
 	// Live bypasses CachingStore and reads from the backing store. Use it only
 	// for lifecycle gates that must observe external mutations immediately.
 	// A Live Status "open" is the backing's own answer, which on a bd-backed
-	// store is bd's raw "open": a bead bd records as blocked, deferred or
-	// another parked status reads as "open" but is not in it. NativeDoltStore
+	// store is bd's raw "open": a bead bd records as blocked, deferred,
+	// review, testing or another parked status is not in it. NativeDoltStore
 	// reads the flag to push that raw status (nativeListPushesRawOpen), and
 	// SQLiteStore, which records a deferral as its defer_until alone, to leave
 	// out a row deferred into the future (sqliteListLeavesOutDeferred); other
-	// backing stores ignore it. A non-Live "open" through CachingStore is gc's
-	// folded answer only while the cache serves it: the cache's fallback
+	// backing stores ignore the flag but Matches still treats a Live "open"
+	// exactly. A non-Live Status "open" is the open SET (IsOpenStatus: open ∪
+	// blocked) wherever Go-side Matches does the cutting: the parked statuses
+	// that still fold to "open" (deferred, review, testing, hooked, pinned)
+	// stay in it, blocked joins it, and a backend that filters its own answer
+	// raw (BdStore's --status, DoltLite's i.status = ?, SQLite's b.status = ?)
+	// keeps its raw answer either way. Through CachingStore that is the
+	// verdict only while the cache serves the read: the cache's fallback
 	// re-issues the read Live, so a cold or dirty cache returns the raw answer.
 	Live bool
 	Sort SortOrder
@@ -285,7 +291,17 @@ func (q ListQuery) Matches(b Bead) bool {
 		return false
 	}
 	if q.Status != "" {
-		if b.Status != q.Status {
+		// A non-Live Status "open" is the open SET (IsOpenStatus: open ∪
+		// blocked): a row the read model carries as blocked used to fold to
+		// "open" and kept matching, and widening the answer must not change
+		// which rows a demand, claim or mail list sees. A Live "open" is the
+		// backing's raw answer — each backend filters raw — and every other
+		// status value matches exactly.
+		if q.Status == "open" && !q.Live {
+			if !IsOpenStatus(b.Status) {
+				return false
+			}
+		} else if b.Status != q.Status {
 			return false
 		}
 	} else if !q.IncludeClosed && b.Status == "closed" {

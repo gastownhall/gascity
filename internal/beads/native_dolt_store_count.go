@@ -110,8 +110,11 @@ func (s *NativeDoltStore) Count(ctx context.Context, query ListQuery, excludeTyp
 //   - non-default tiers: nativeIssueFilterFromListQuery defers the wisp
 //     tier filter to ApplyListQuery, so the backend result is a superset.
 //   - Status "open": translated to an exclude-list (closed, in_progress)
-//     while Matches requires status == "open" exactly, so beads in any
-//     other non-excluded status would be overcounted.
+//     while a non-Live Matches cuts the open set (IsOpenStatus: open ∪
+//     blocked), which the translation agrees with only because every other
+//     parked status folds to "open" on decode. That agreement is an
+//     inference, not the same computation List runs Go-side, so the gate
+//     stays closed and Count takes the List fallback.
 //   - Assignees / ParentIDs / IDs / SeekAfter / UpdatedBefore: not translated
 //     into the filter at all; List narrows them Go-side.
 //   - Metadata / CreatedBefore / ParentID: translated, but List re-applies

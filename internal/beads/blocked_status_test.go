@@ -3,6 +3,7 @@ package beads
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -149,6 +150,139 @@ func TestEncodeBeadEventPayloadCarriesBlocked(t *testing.T) {
 	if raw.Status != "deferred" {
 		t.Errorf("encoded deferred status = %q, want %q", raw.Status, "deferred")
 	}
+}
+
+// seedStatusStore seeds one bead in each status on a fresh MemStore and
+// returns the store with the IDs keyed by status.
+func seedStatusStore(t *testing.T) (*MemStore, map[string]string) {
+	t.Helper()
+	store := NewMemStore()
+	ids := make(map[string]string, 4)
+	for _, status := range []string{"open", "blocked", "in_progress", "closed"} {
+		b, err := store.Create(Bead{Title: status + " bead", Type: "task"})
+		if err != nil {
+			t.Fatalf("Create(%s): %v", status, err)
+		}
+		ids[status] = b.ID
+		if status != "open" {
+			if err := store.Update(b.ID, UpdateOpts{Status: &status}); err != nil {
+				t.Fatalf("Update(%s): %v", status, err)
+			}
+		}
+	}
+	return store, ids
+}
+
+func listIDs(t *testing.T, s interface {
+	List(ListQuery) ([]Bead, error)
+}, query ListQuery,
+) []string {
+	t.Helper()
+	rows, err := s.List(query)
+	if err != nil {
+		t.Fatalf("List(%+v): %v", query, err)
+	}
+	ids := make([]string, 0, len(rows))
+	for _, b := range rows {
+		ids = append(ids, b.ID)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// TestListQueryNonLiveOpenIsTheOpenSet pins AC-2's query contract on the
+// store whose List is pure Matches: a non-Live Status "open" keeps open and
+// blocked rows (blocked now carrying its own status instead of folding),
+// every other status value matches exactly, and a Status "blocked" list
+// works like any other exact status.
+func TestListQueryNonLiveOpenIsTheOpenSet(t *testing.T) {
+	t.Parallel()
+	store, ids := seedStatusStore(t)
+
+	wantOpenSet := []string{ids["open"], ids["blocked"]}
+	if got := listIDs(t, store, ListQuery{Status: "open"}); !slices.Equal(got, wantOpenSet) {
+		t.Errorf("non-Live List(open) = %v, want the open set %v", got, wantOpenSet)
+	}
+	if got := listIDs(t, store, ListQuery{Status: "blocked"}); !slices.Equal(got, []string{ids["blocked"]}) {
+		t.Errorf("List(blocked) = %v, want [%s]", got, ids["blocked"])
+	}
+	if got := listIDs(t, store, ListQuery{Status: "in_progress"}); !slices.Equal(got, []string{ids["in_progress"]}) {
+		t.Errorf("List(in_progress) = %v, want [%s]", got, ids["in_progress"])
+	}
+	if got := listIDs(t, store, ListQuery{Status: "closed"}); !slices.Equal(got, []string{ids["closed"]}) {
+		t.Errorf("List(closed) = %v, want [%s]", got, ids["closed"])
+	}
+}
+
+// TestMemStoreLiveOpenIsRawOpen pins the Live half: a Live Status "open"
+// stays exact — the backing's own raw answer — so a blocked bead is not in
+// it even though the non-Live open set keeps it.
+func TestMemStoreLiveOpenIsRawOpen(t *testing.T) {
+	t.Parallel()
+	store, ids := seedStatusStore(t)
+
+	if got := listIDs(t, store, ListQuery{Status: "open", Live: true}); !slices.Equal(got, []string{ids["open"]}) {
+		t.Errorf("Live List(open) = %v, want only the raw-open row [%s]", got, ids["open"])
+	}
+	// A Live blocked read stays exact as well: it is a named status, not the
+	// open set.
+	if got := listIDs(t, store, ListQuery{Status: "blocked", Live: true}); !slices.Equal(got, []string{ids["blocked"]}) {
+		t.Errorf("Live List(blocked) = %v, want [%s]", got, ids["blocked"])
+	}
+}
+
+// TestCachingStorePartialAndFullPrimeServeOpenSetList pins the cache's share
+// of AC-2: a partial prime (PrimeActive) and a full prime both answer a
+// non-Live Status "open" with the open set — blocked rows served from the
+// cache carrying status "blocked" — and a Status "blocked" list answers
+// exactly.
+func TestCachingStorePartialAndFullPrimeServeOpenSetList(t *testing.T) {
+	t.Parallel()
+	backing, ids := seedStatusStore(t)
+	cache := NewCachingStoreForTest(backing, nil)
+
+	if err := cache.PrimeActive(); err != nil {
+		t.Fatalf("PrimeActive: %v", err)
+	}
+	wantOpenSet := []string{ids["open"], ids["blocked"]}
+	if got := listIDs(t, cache, ListQuery{Status: "open"}); !slices.Equal(got, wantOpenSet) {
+		t.Fatalf("partial prime: List(open) = %v, want the open set %v", got, wantOpenSet)
+	}
+	if got := listIDs(t, cache, ListQuery{Status: "blocked"}); !slices.Equal(got, []string{ids["blocked"]}) {
+		t.Fatalf("partial prime: List(blocked) = %v, want [%s]", got, ids["blocked"])
+	}
+	for _, b := range mustListAll(t, cache, ListQuery{Status: "open"}) {
+		if b.ID == ids["blocked"] && b.Status != "blocked" {
+			t.Fatalf("partial prime: blocked row served with status %q, want blocked", b.Status)
+		}
+	}
+
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	if got := listIDs(t, cache, ListQuery{Status: "open"}); !slices.Equal(got, wantOpenSet) {
+		t.Fatalf("full prime: List(open) = %v, want the open set %v", got, wantOpenSet)
+	}
+	if got := listIDs(t, cache, ListQuery{Status: "blocked"}); !slices.Equal(got, []string{ids["blocked"]}) {
+		t.Fatalf("full prime: List(blocked) = %v, want [%s]", got, ids["blocked"])
+	}
+
+	// The Live answer stays the backing's own: raw open only.
+	if got := listIDs(t, cache, ListQuery{Status: "open", Live: true}); !slices.Equal(got, []string{ids["open"]}) {
+		t.Fatalf("full prime: Live List(open) = %v, want only [%s]", got, ids["open"])
+	}
+}
+
+func mustListAll(t *testing.T, s interface {
+	List(ListQuery) ([]Bead, error)
+}, query ListQuery,
+) []Bead {
+	t.Helper()
+	rows, err := s.List(query)
+	if err != nil {
+		t.Fatalf("List(%+v): %v", query, err)
+	}
+	return rows
 }
 
 // TestCachingStoreAppliesBlockedEvent pins the last read path of ga-q7x1ma's

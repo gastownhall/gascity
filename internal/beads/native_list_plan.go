@@ -83,9 +83,12 @@ func nativeListFanOutAssignees(query ListQuery) []string {
 }
 
 // nativeListPushableStatus reports whether a gc status maps one-to-one onto a
-// bd status. mapBdStatus folds every other bd status into gc's "open".
+// bd status. mapBdStatus folds every other bd status (deferred, review,
+// testing, hooked, pinned, custom) into gc's "open"; blocked carries through
+// as its own value, so pushing it returns exactly the rows that decode as
+// blocked.
 func nativeListPushableStatus(status string) bool {
-	return status == "in_progress" || status == "closed"
+	return status == "in_progress" || status == "blocked" || status == "closed"
 }
 
 // nativeListPushesRawOpen reports whether query's "open" is pushed to the
@@ -114,12 +117,15 @@ func nativeListPushableStatus(status string) bool {
 // BdStore's behavior, accepted here as parity; ga-7uf6c7 tracks moving parked
 // work as well.
 //
-// A non-Live read keeps the folded answer while CachingStore serves it from
-// the cache: PrimeActive lists without Live, so the cache holds blocked rows
-// as "open". The cache's fallback re-issues the read Live, though, so a cold
+// A non-Live read keeps the open-set answer while CachingStore serves it from
+// the cache: PrimeActive lists without Live, so the cache holds every parked
+// row this read leaves out — blocked rows as "blocked", the fold-to-open
+// statuses (deferred, review, testing, hooked, pinned) as "open" — and
+// ApplyListQuery's non-Live "open" matches the open set that keeps them. The
+// cache's fallback re-issues the read Live, though, so a cold
 // or degraded cache, more than dirtyOverlayMaxGets dirty rows, or a failed
 // overlay read returns the raw answer (ga-4w9wpf). Count declines the open
-// shape (nativeDoltCountSupported); callers keep the folded answer through the
+// shape (nativeDoltCountSupported); callers keep the open-set answer through the
 // List fallback, or the raw one when that List is Live.
 //
 // CachingStore's Live stale-row sweep (staleLiveCacheIDs) skips a cached row
@@ -127,8 +133,8 @@ func nativeListPushableStatus(status string) bool {
 // so the parked rows this leaves out cost no read.
 //
 // This is the one plan predicate that is not a superset of the query: it
-// leaves out rows that ApplyListQuery's folded "open" would keep. That is
-// deliberate, and it applies only under Live.
+// leaves out rows that ApplyListQuery's non-Live "open" (the open set) would
+// keep. That is deliberate, and it applies only under Live.
 func nativeListPushesRawOpen(query ListQuery) bool {
 	return query.Live && query.Status == "open"
 }

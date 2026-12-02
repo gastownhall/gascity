@@ -1325,3 +1325,34 @@ func nativeLimitForTest(limit *int) string {
 	}
 	return fmt.Sprint(*limit)
 }
+
+// TestNativeDoltStoreBlockedListPushesAndMatchesExactly pins ga-q7x1ma's
+// native half of AC-2: a Status "blocked" list travels to the reader role as
+// bd's raw blocked (nativeListPushableStatus), returns exactly the blocked
+// row, and that row decodes carrying status "blocked" — no fold back to open.
+func TestNativeDoltStoreBlockedListPushesAndMatchesExactly(t *testing.T) {
+	reader := filteringReader{rows: []*beadslib.Issue{
+		{ID: "gc-open", Title: "open", Status: beadslib.StatusOpen, IssueType: "task"},
+		{ID: "gc-blocked", Title: "blocked", Status: beadslib.StatusBlocked, IssueType: "task"},
+		{ID: "gc-deferred", Title: "deferred", Status: beadslib.StatusDeferred, IssueType: "task"},
+	}}
+	var statuses []string
+	spied := filteringReader{rows: reader.rows}
+	store := newNativeDoltStoreForTest(&nativeDoltReaderSpy{
+		list: func(ctx context.Context, req issueops.ListRequest) (issueops.IssuePage, error) {
+			statuses = append(statuses, req.Status)
+			return spied.list(ctx, req)
+		},
+	})
+
+	got, err := store.List(ListQuery{Status: "blocked", TierMode: TierBoth})
+	if err != nil {
+		t.Fatalf("List(blocked): %v", err)
+	}
+	if len(statuses) != 1 || statuses[0] != "blocked" {
+		t.Fatalf("List(blocked) pushed statuses %v, want one raw [blocked]", statuses)
+	}
+	if len(got) != 1 || got[0].ID != "gc-blocked" || got[0].Status != "blocked" {
+		t.Fatalf("List(blocked) = %+v, want only gc-blocked carrying status blocked", got)
+	}
+}

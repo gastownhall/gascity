@@ -423,7 +423,14 @@ const (
 	cacheDegraded
 )
 
-var partialPrimeStatuses = []string{"open", "in_progress"}
+// partialPrimeStatuses are the statuses PrimeActive loads, and the status
+// filters a partial (cachePartial) prime may answer without falling back to
+// the backing. Blocked rides beside open: a non-Live Status "open" matches the
+// open set (IsOpenStatus), so a partial prime that never loaded blocked rows
+// would serve a narrower open list than a full prime or the backing's own
+// open-set answer, and a blocked dependency would read as absent from the
+// snapshot.
+var partialPrimeStatuses = []string{"open", "blocked", "in_progress"}
 
 type cacheProblemLogState struct {
 	lastAt     time.Time
@@ -1531,12 +1538,17 @@ func (c *CachingStore) fetchDirtyOverlay(todo []string, suppressed map[string]st
 	return fetched, nil
 }
 
-// PrimeActive loads the common active bead statuses (open + in_progress) across
+// PrimeActive loads the common active bead statuses (open + blocked +
+// in_progress, partialPrimeStatuses) across
 // both persistent issues and ephemeral wisps into the cache. These are fast indexed
 // queries that populate enough data for
 // startup paths without waiting for a full scan. The cache enters
 // cachePartial state: filtered active queries and Get hit cache for primed
-// beads, while closed-bead queries still delegate to the backing store.
+// beads, while closed-bead queries still delegate to the backing store. A
+// backing whose List answers a non-Live Status "open" with the open set
+// (Matches, e.g. MemStore) repeats a blocked row in the open and the blocked
+// leg; the legs merge by ID before the rows are projected, so a row is
+// projected and absorbed once.
 func (c *CachingStore) PrimeActive() error {
 	defer c.beginStoreWork()()
 	c.mu.RLock()
@@ -1559,6 +1571,13 @@ func (c *CachingStore) PrimeActive() error {
 	beadMap := make(map[string]Bead, len(all))
 	for _, b := range all {
 		beadMap[b.ID] = cloneBead(b)
+	}
+	// Feed the projection and the install loop from the merged map: a backing
+	// whose open-set leg repeats a blocked row (see the doc above) otherwise
+	// projects and absorbs it once per leg.
+	all = make([]Bead, 0, len(beadMap))
+	for _, b := range beadMap {
+		all = append(all, b)
 	}
 	depMap, depsComplete, depErr := c.fetchDepsForBeads(beadMap)
 	if depErr != nil {
