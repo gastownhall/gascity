@@ -241,6 +241,18 @@ jobs:
   # retains that file under a name carrying the PR head SHA: the deploy gate
   # accounts a Windows-only owned test by name from this log (ga-1gujgibq), and
   # a package "ok" line is not that result.
+  #
+  # A package whose whole test set cannot pass on Windows yet but that owns
+  # Windows-only tests (files that build on windows/amd64 and not on linux/amd64
+  # under default tags) is listed in .github/windows-lane/test-windows-only.txt
+  # instead of test.txt, and the two lists never share a package. The "Test the
+  # Windows-only list" step runs just those tests, by anchored -run pattern, and
+  # appends their -v output to the same raw log; scripts/windows-only-tests
+  # derives the names from source and then requires a top-level `--- PASS:` line
+  # for each of them (a SKIP, a FAIL or a missing line fails the job). An empty
+  # list runs nothing and the step says so in the raw log. A package
+  # leaves the transitional list for test.txt in the PR that makes its whole
+  # test set pass natively (ga-1gujgibq).
   windows-lane-test:
     name: Windows lane / native tests
     needs:
@@ -270,6 +282,23 @@ jobs:
           $log = 'windows-native.log'
           "head=$env:PR_HEAD_SHA merge=$env:GITHUB_SHA go=$(go version) GOFLAGS=$env:GOFLAGS cgo=$(go env CGO_ENABLED)" | Set-Content $log
           go test -v -count=1 @(Get-Content .github/windows-lane/test.txt) 2>&1 | Tee-Object -FilePath $log -Append
+      - name: Test the Windows-only list
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $log = 'windows-native.log'
+          $selections = @(go run ./scripts/windows-only-tests select --list .github/windows-lane/test-windows-only.txt)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($selections.Count -eq 0) {
+            'windows-only-tests: the Windows-only list is empty; nothing to run' | Tee-Object -FilePath $log -Append
+          }
+          foreach ($selection in $selections) {
+            $package, $regex = $selection -split "`t", 2
+            go test -v -count=1 -run $regex $package 2>&1 | Tee-Object -FilePath $log -Append
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            go run ./scripts/windows-only-tests verify --list .github/windows-lane/test-windows-only.txt --package $package --log $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Retain the native Windows test log
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
