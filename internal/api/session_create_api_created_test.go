@@ -120,3 +120,22 @@ func TestSessionResumeHintsAPICreatedAgentIsMouseOff(t *testing.T) {
 		t.Errorf("resume MouseOn = false for a provider-kind manual row, want true")
 	}
 }
+
+// TestRESTSessionCreateRefusesAPICreatedOption: a REST client cannot smuggle
+// the api_created marker through body options. A template option never
+// becomes a session metadata key: an undeclared option is refused up front,
+// and a declared one would travel only inside the template_overrides blob,
+// which no classifier reads.
+func TestRESTSessionCreateRefusesAPICreatedOption(t *testing.T) {
+	fs := newSessionFakeState(t)
+	fs.cfg.Agents[0].MaxActiveSessions = nil
+	srv := New(fs)
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, newPostRequest("/v0/sessions",
+		strings.NewReader(`{"kind":"agent","name":"myrig/worker","options":{"api_created":"true"}}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("REST create status = %d, want %d (unknown option); body: %s", rec.Code, http.StatusBadRequest, rec.Body.String())
+	}
+	assertNoSessionBeads(t, fs)
+}
