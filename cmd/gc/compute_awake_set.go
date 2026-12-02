@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
@@ -962,10 +963,10 @@ func sessionHasClaimedInProgressWork(workBeads []AwakeWorkBead, named []AwakeNam
 }
 
 func workBeadHasAwakeDemand(bead AwakeWorkBead) bool {
-	switch bead.Status {
-	case "in_progress":
+	switch {
+	case bead.Status == "in_progress":
 		return !bead.Blocked
-	case "open":
+	case beads.IsOpenStatus(bead.Status):
 		return bead.Ready
 	default:
 		return false

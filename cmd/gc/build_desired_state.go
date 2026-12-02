@@ -1183,9 +1183,9 @@ func computeNamedSessionDemandOn(
 			// the readiness check, an open assigned bead that entered the snapshot
 			// via the open-routed orphan-release pass (no deps gate) would keep an
 			// on-demand named session awake forever even while blocked.
-			switch wb.Status {
-			case "in_progress":
-			case "open":
+			switch {
+			case wb.Status == "in_progress":
+			case beads.IsOpenStatus(wb.Status):
 				ref := ""
 				if i < len(assignedWorkStoreRefs) {
 					ref = assignedWorkStoreRefs[i]
@@ -2200,7 +2200,7 @@ func readyCapturedAssigneeSet(work []beads.Bead, storeRefs []string, readyAssign
 		if assignee == "" {
 			continue
 		}
-		if bead.Status != "open" && bead.Status != "in_progress" {
+		if !beads.IsOpenStatus(bead.Status) && bead.Status != "in_progress" {
 			continue
 		}
 		// Fail safe (probe rather than skip) when the index-aligned store ref
@@ -3063,7 +3063,7 @@ func openControlDispatcherDemand(cfg *config.City, workBeads []beads.Bead) map[s
 		return demand
 	}
 	for _, wb := range workBeads {
-		if wb.Status != "open" || strings.TrimSpace(wb.Assignee) != "" {
+		if !beads.IsOpenStatus(wb.Status) || strings.TrimSpace(wb.Assignee) != "" {
 			continue
 		}
 		for _, candidate := range controllerDemandRouteCandidates(wb) {
@@ -3697,7 +3697,7 @@ func markReadyAssigned(readyIDs map[string]bool, b beads.Bead) {
 }
 
 func isOpenAssignedMoleculeWork(b beads.Bead) bool {
-	if b.Status != "open" || strings.TrimSpace(b.Assignee) == "" {
+	if !beads.IsOpenStatus(b.Status) || strings.TrimSpace(b.Assignee) == "" {
 		return false
 	}
 	if !beads.IsMoleculeType(b.Type) {
@@ -6390,7 +6390,7 @@ func sessionBeadHasAssignedWorkInfo(workBeads []beads.Bead, info session.Info, c
 	identifiers := sessionAssignmentIdentifiersForConfigInfo(info, cfg)
 	for _, wb := range workBeads {
 		assignee := strings.TrimSpace(wb.Assignee)
-		if assignee == "" || (wb.Status != "open" && wb.Status != "in_progress") {
+		if assignee == "" || (!beads.IsOpenStatus(wb.Status) && wb.Status != "in_progress") {
 			continue
 		}
 		for _, identifier := range identifiers {
@@ -6427,7 +6427,7 @@ func sessionBeadHasAssignedWorkByAnyIdentityInfo(workBeads []beads.Bead, info se
 	}
 	for _, wb := range workBeads {
 		assignee := strings.TrimSpace(wb.Assignee)
-		if assignee == "" || (wb.Status != "open" && wb.Status != "in_progress") {
+		if assignee == "" || (!beads.IsOpenStatus(wb.Status) && wb.Status != "in_progress") {
 			continue
 		}
 		if identities[assignee] {
@@ -6446,7 +6446,7 @@ func poolRequestResumesAssignedWorkInfo(request SessionRequest, workBeads []bead
 		return false
 	}
 	for _, wb := range workBeads {
-		if wb.ID != workBeadID || (wb.Status != "open" && wb.Status != "in_progress") {
+		if wb.ID != workBeadID || (!beads.IsOpenStatus(wb.Status) && wb.Status != "in_progress") {
 			continue
 		}
 		assignee := strings.TrimSpace(wb.Assignee)
@@ -6694,7 +6694,7 @@ func canonicalizeLegacyBoundAssignedWork(cfg *config.City, workBeads []beads.Bea
 	}
 	sessionByAssignee := buildSessionAssigneeIndex(sessionBeads)
 	for i, wb := range workBeads {
-		if wb.Status != "in_progress" && wb.Status != "open" {
+		if wb.Status != "in_progress" && !beads.IsOpenStatus(wb.Status) {
 			continue
 		}
 		store := workStores[i]
@@ -6765,7 +6765,7 @@ func canonicalizeLegacyBoundUnassignedRoutedWork(cfg *config.City, workBeads []b
 		return
 	}
 	for i, wb := range workBeads {
-		if wb.Status != "open" || strings.TrimSpace(wb.Assignee) != "" {
+		if !beads.IsOpenStatus(wb.Status) || strings.TrimSpace(wb.Assignee) != "" {
 			continue
 		}
 		store := workStores[i]

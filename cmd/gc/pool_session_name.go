@@ -298,7 +298,7 @@ func releaseOrphanedPoolAssignments(
 	claimGate := newForeignClaimGate(cfg, sessionStore)
 	defer claimGate.log()
 	for i, wb := range assignedWorkBeads {
-		if wb.Status != "open" && wb.Status != "in_progress" {
+		if !beads.IsOpenStatus(wb.Status) && wb.Status != "in_progress" {
 			continue
 		}
 		// A bead carrying bd's human label waits on a person. Route-scoped
