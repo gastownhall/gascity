@@ -62,8 +62,8 @@ func TestCachingStorePartialPrimeRefusesUnknownDependencyStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create(blocker): %v", err)
 	}
-	blockedStatus := "blocked"
-	if err := backing.Update(blocker.ID, UpdateOpts{Status: &blockedStatus}); err != nil {
+	reviewStatus := "review"
+	if err := backing.Update(blocker.ID, UpdateOpts{Status: &reviewStatus}); err != nil {
 		t.Fatalf("Update(blocker): %v", err)
 	}
 	candidate, err := backing.Create(Bead{Title: "candidate"})
@@ -92,6 +92,44 @@ func TestCachingStorePartialPrimeRefusesUnknownDependencyStatus(t *testing.T) {
 	for _, bead := range ready {
 		if bead.ID == candidate.ID {
 			t.Fatalf("Cached.Ready included %s despite live blocking dependency; ready=%v", candidate.ID, ready)
+		}
+	}
+}
+
+// TestCachingStorePartialPrimeKnowsBlockedDependency pins that the partial
+// prime holds blocked beads: a dependent of a blocked bead is decided from the
+// cache, and the blocked dependency keeps it out of the ready set.
+func TestCachingStorePartialPrimeKnowsBlockedDependency(t *testing.T) {
+	t.Parallel()
+
+	backing := NewMemStore()
+	blocker, err := backing.Create(Bead{Title: "blocker"})
+	if err != nil {
+		t.Fatalf("Create(blocker): %v", err)
+	}
+	blockedStatus := "blocked"
+	if err := backing.Update(blocker.ID, UpdateOpts{Status: &blockedStatus}); err != nil {
+		t.Fatalf("Update(blocker): %v", err)
+	}
+	candidate, err := backing.Create(Bead{Title: "candidate"})
+	if err != nil {
+		t.Fatalf("Create(candidate): %v", err)
+	}
+	if err := backing.DepAdd(candidate.ID, blocker.ID, "blocks"); err != nil {
+		t.Fatalf("DepAdd: %v", err)
+	}
+
+	cache := NewCachingStoreForTest(backing, nil)
+	if err := cache.PrimeActive(); err != nil {
+		t.Fatalf("PrimeActive: %v", err)
+	}
+	ready, ok := cache.CachedReady()
+	if !ok {
+		t.Fatal("CachedReady refused; a blocked dependency is inside the partial snapshot")
+	}
+	for _, bead := range ready {
+		if bead.ID == candidate.ID || bead.ID == blocker.ID {
+			t.Fatalf("CachedReady included %s; want neither the blocked bead nor its dependent; ready=%v", bead.ID, ready)
 		}
 	}
 }
