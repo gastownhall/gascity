@@ -39,6 +39,18 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
 '`
 
+// acpWithoutProcessScan is the real ACP provider reporting that it cannot scan
+// the process table, which is true of ACP in production: its agents are
+// children of the provider, not discoverable host processes. The embedded
+// provider still runs the agent and writes the capture; only the scan
+// capability answer changes. The native Windows scanner refuses to run
+// unelevated, which would otherwise fail every Start for a reason that has
+// nothing to do with transcript discovery.
+type acpWithoutProcessScan struct{ *acp.Provider }
+
+// CanScanProcessTable implements [runtime.ConditionalProcessTableScanner].
+func (acpWithoutProcessScan) CanScanProcessTable() bool { return false }
+
 // TestACPCaptureComposesWithTranscriptDiscovery proves the three pieces line
 // up: the ACP provider writes its capture where session discovery looks for
 // it, and the sessionlog reader turns that capture into the conversation.
@@ -50,7 +62,7 @@ func TestACPCaptureComposesWithTranscriptDiscovery(t *testing.T) {
 		OutputBufferLines: 100,
 		TranscriptRoot:    citylayout.ACPTranscriptsDir(city),
 	})
-	mgr := NewManagerWithOptions(beadstest.Sessions(beads.NewMemStore()), sp, WithCityPath(city))
+	mgr := NewManagerWithOptions(beadstest.Sessions(beads.NewMemStore()), acpWithoutProcessScan{sp}, WithCityPath(city))
 	info, err := mgr.CreateSession(context.Background(), CreateOptions{
 		Template:  "helper",
 		Command:   composeFakeACPAgent,

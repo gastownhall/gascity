@@ -967,13 +967,17 @@ func TestStartRefusesLiveUnlistedRoot(t *testing.T) {
 func testStartRefusesLiveUnlistedRoot(t *testing.T, withService bool) {
 	t.Helper()
 	for _, tc := range []struct {
-		name  string
-		start func(mgr *Manager, info Info) error
+		name string
+		// start takes the subtest's t: the lease startRuntimeOnly mints
+		// registers its release on it, and that release has to run before the
+		// subtest's own t.TempDir cleanup (LIFO) or an open flock handle blocks
+		// that removal on Windows.
+		start func(t *testing.T, mgr *Manager, info Info) error
 	}{
-		{"Start", func(mgr *Manager, info Info) error {
+		{"Start", func(_ *testing.T, mgr *Manager, info Info) error {
 			return mgr.Start(context.Background(), testActor(mgr, ActorOperator), info.ID, BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir})
 		}},
-		{"StartRuntimeOnly", func(mgr *Manager, info Info) error {
+		{"StartRuntimeOnly", func(t *testing.T, mgr *Manager, info Info) error {
 			return startRuntimeOnly(t, mgr, info.ID, BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir})
 		}},
 	} {
@@ -987,7 +991,7 @@ func testStartRefusesLiveUnlistedRoot(t *testing.T, withService bool) {
 				sp.results = append([]runtime.LiveRuntime{{PID: 1236, PPID: 1}}, sp.results...)
 			}
 
-			err := tc.start(mgr, info)
+			err := tc.start(t, mgr, info)
 			if !errors.Is(err, runtime.ErrRuntimeUnavailable) {
 				t.Fatalf("%s error = %v, want it to wrap runtime.ErrRuntimeUnavailable", tc.name, err)
 			}
@@ -1061,7 +1065,7 @@ func TestStartRuntimeOnlyTerminatesRootsTheProviderDoesNotClaim(t *testing.T) {
 			if err := startRuntimeOnly(t, mgr, info.ID, BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir}); err != nil {
 				t.Fatalf("StartRuntimeOnly: %v", err)
 			}
-			want := []string{"find:" + info.ID, "terminate:" + info.ID, "start:" + info.ID}
+			want := append(orphanGateEvents(info.ID), "start:"+info.ID)
 			if got := strings.Join(sp.events, ","); got != strings.Join(want, ",") {
 				t.Fatalf("events = %v, want %v", sp.events, want)
 			}
@@ -5052,7 +5056,7 @@ func TestTranscriptPathPrefersSessionKey(t *testing.T) {
 	}
 
 	searchBase := t.TempDir()
-	slugDir := filepath.Join(searchBase, sessionlog.ProjectSlug(workDir))
+	slugDir := filepath.Join(searchBase, claudeFixtureSlug(workDir))
 	if err := os.MkdirAll(slugDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
@@ -5094,7 +5098,7 @@ func TestTranscriptPathAllowsClosedSession(t *testing.T) {
 	}
 
 	searchBase := t.TempDir()
-	slugDir := filepath.Join(searchBase, sessionlog.ProjectSlug(workDir))
+	slugDir := filepath.Join(searchBase, claudeFixtureSlug(workDir))
 	if err := os.MkdirAll(slugDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
@@ -5127,7 +5131,7 @@ func TestTranscriptPathSkipsAmbiguousWorkDirFallback(t *testing.T) {
 	}
 
 	searchBase := t.TempDir()
-	slugDir := filepath.Join(searchBase, sessionlog.ProjectSlug(workDir))
+	slugDir := filepath.Join(searchBase, claudeFixtureSlug(workDir))
 	if err := os.MkdirAll(slugDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
@@ -5183,7 +5187,7 @@ func TestTranscriptPathClassifiedDistinguishesAbsentFromAmbiguous(t *testing.T) 
 			t.Fatalf("lookup = %v, want TranscriptAbsent", lookup)
 		}
 
-		slugDir := filepath.Join(searchBase, sessionlog.ProjectSlug(workDir))
+		slugDir := filepath.Join(searchBase, claudeFixtureSlug(workDir))
 		if err := os.MkdirAll(slugDir, 0o755); err != nil {
 			t.Fatalf("MkdirAll: %v", err)
 		}
@@ -5215,7 +5219,7 @@ func TestTranscriptPathClassifiedDistinguishesAbsentFromAmbiguous(t *testing.T) 
 			t.Fatalf("Create two: %v", err)
 		}
 
-		slugDir := filepath.Join(searchBase, sessionlog.ProjectSlug(workDir))
+		slugDir := filepath.Join(searchBase, claudeFixtureSlug(workDir))
 		if err := os.MkdirAll(slugDir, 0o755); err != nil {
 			t.Fatalf("MkdirAll: %v", err)
 		}
@@ -5264,7 +5268,7 @@ func TestTranscriptPathCodexSessionKeyBeatsAmbiguousWorkDirFallback(t *testing.T
 		t.Fatalf("MkdirAll: %v", err)
 	}
 	keyedPath := filepath.Join(dayDir, "rollout-"+now.Format("2006-01-02T15-04-05")+"-"+sessionID+".jsonl")
-	meta := `{"type":"session_meta","payload":{"id":"` + sessionID + `","cwd":"` + workDir + `"}}`
+	meta := fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q,"cwd":%q}}`, sessionID, workDir)
 	if err := os.WriteFile(keyedPath, []byte(meta+"\n"), 0o644); err != nil {
 		t.Fatalf("WriteFile keyed: %v", err)
 	}
@@ -5305,7 +5309,7 @@ func TestTranscriptPathClosedSessionSkipsAmbiguousHistoricalWorkDirFallback(t *t
 		t.Fatalf("MkdirAll: %v", err)
 	}
 	codexPath := filepath.Join(dayDir, "rollout-current.jsonl")
-	meta := `{"type":"session_meta","payload":{"cwd":"` + workDir + `"}}`
+	meta := fmt.Sprintf(`{"type":"session_meta","payload":{"cwd":%q}}`, workDir)
 	if err := os.WriteFile(codexPath, []byte(meta+"\n"), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
@@ -5339,7 +5343,7 @@ func TestTranscriptPathSameWorkDirDifferentProvidersUsesProviderSpecificFallback
 		t.Fatalf("MkdirAll: %v", err)
 	}
 	codexPath := filepath.Join(dayDir, "rollout-current.jsonl")
-	meta := `{"type":"session_meta","payload":{"cwd":"` + workDir + `"}}`
+	meta := fmt.Sprintf(`{"type":"session_meta","payload":{"cwd":%q}}`, workDir)
 	if err := os.WriteFile(codexPath, []byte(meta+"\n"), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
@@ -6373,7 +6377,7 @@ func TestTranscriptPathWaitsForKnownClaudeKey(t *testing.T) {
 	}
 
 	searchBase := t.TempDir()
-	slugDir := filepath.Join(searchBase, sessionlog.ProjectSlug(workDir))
+	slugDir := filepath.Join(searchBase, claudeFixtureSlug(workDir))
 	if err := os.MkdirAll(slugDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
 	}
@@ -6446,7 +6450,7 @@ func TestTranscriptPathWithholdsWorkDirFallbackWhileStartHasNoKey(t *testing.T) 
 			}
 
 			searchBase := t.TempDir()
-			slugDir := filepath.Join(searchBase, sessionlog.ProjectSlug(workDir))
+			slugDir := filepath.Join(searchBase, claudeFixtureSlug(workDir))
 			if err := os.MkdirAll(slugDir, 0o755); err != nil {
 				t.Fatalf("MkdirAll: %v", err)
 			}

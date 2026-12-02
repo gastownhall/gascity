@@ -11,7 +11,6 @@ import (
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionauto "github.com/gastownhall/gascity/internal/runtime/auto"
-	"github.com/gastownhall/gascity/internal/sessionlog"
 )
 
 type acpDiscoveryFixture struct {
@@ -71,7 +70,7 @@ func (f acpDiscoveryFixture) writeCapture(t *testing.T, id, epoch string) string
 // fallback would pick up, and returns its path.
 func (f acpDiscoveryFixture) writeWorkDirTranscript(t *testing.T, name string) string {
 	t.Helper()
-	path := filepath.Join(f.searchBase, sessionlog.ProjectSlug(f.workDir), name)
+	path := filepath.Join(f.searchBase, claudeFixtureSlug(f.workDir), name)
 	writeTestFile(t, path, "{}\n")
 	return path
 }

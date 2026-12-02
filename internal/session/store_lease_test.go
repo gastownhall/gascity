@@ -16,6 +16,9 @@ func TestLeasedWritesRefuseALostLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Registered after the lease's t.TempDir, so it runs first (LIFO): an open
+	// flock handle blocks that directory's removal on Windows.
+	t.Cleanup(stale.Release)
 	snapshot, err := f.front.Get(f.id)
 	if err != nil {
 		t.Fatal(err)
@@ -31,7 +34,7 @@ func TestLeasedWritesRefuseALostLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer taker.Release()
+	t.Cleanup(taker.Release)
 	if ok, err := f.front.ApplyPatchIfLifecycleUnchangedUnder(snapshot, MetadataPatch{"generation": "3"}, stale); ok || err != nil {
 		t.Fatalf("PreWake under a lost lease = %v, %v; want refused", ok, err)
 	}
