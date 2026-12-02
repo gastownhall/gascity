@@ -233,7 +233,10 @@ func filterReadyByRoute(ready []beads.Bead, metadataKey, route string) []beads.B
 // `jq -s 'reduce add[] as $item (...)'` filter exactly, including its
 // specific quirk: an instantiating-tagged occurrence of an ID is skipped
 // WITHOUT being marked seen, so a later non-instantiating occurrence of the
-// same ID still gets admitted.
+// same ID still gets admitted. A step of a partially-instantiated workflow
+// (beadmeta.MoleculeFailed) is skipped the same way: markFailed clears the
+// instantiating fence when it stamps molecule_failed, so the failed mark is
+// what keeps such a step unserved.
 func mergeControlReadyGroups(groups ...[]beads.Bead) []beads.Bead {
 	seen := make(map[string]struct{})
 	var merged []beads.Bead
@@ -243,6 +246,9 @@ func mergeControlReadyGroups(groups ...[]beads.Bead) []beads.Bead {
 				continue
 			}
 			if strings.TrimSpace(b.Metadata[beadmeta.InstantiatingMetadataKey]) != "" {
+				continue
+			}
+			if beadmeta.MoleculeFailed(b.Metadata[beadmeta.MoleculeFailedMetadataKey]) {
 				continue
 			}
 			seen[b.ID] = struct{}{}
