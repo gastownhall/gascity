@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 )
@@ -230,5 +231,15 @@ func TestBlockedBeadEventRoundTrip(t *testing.T) {
 	}
 	if got.Status != "blocked" || got.IndefinitelyDeferred {
 		t.Fatalf("decoded = status %q, IndefinitelyDeferred %v; want blocked, false", got.Status, got.IndefinitelyDeferred)
+	}
+}
+
+// TestIsReadyCandidateForTierExcludesBlocked pins that joining the open set
+// does not make a blocked bead ready work: the store-independent Ready
+// predicate keeps its exact raw-open guard.
+func TestIsReadyCandidateForTierExcludesBlocked(t *testing.T) {
+	now := time.Now().UTC()
+	if beads.IsReadyCandidateForTier(beads.Bead{ID: "gc-1", Status: "blocked", Type: "task"}, now, beads.TierIssues) {
+		t.Fatal("IsReadyCandidateForTier(blocked) = true, want false")
 	}
 }
