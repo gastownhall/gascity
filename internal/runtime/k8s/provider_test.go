@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -104,6 +105,66 @@ func TestParseSchedulingEnvHappyPath(t *testing.T) {
 	}
 }
 
+func TestResolvePodSecurityConfigDefaultsAndEnvironmentOverrides(t *testing.T) {
+	clearSchedulingEnv(t)
+	base := PodSecurityConfig{}
+	resolved, err := resolvePodSecurityConfig(base)
+	if err != nil {
+		t.Fatalf("resolvePodSecurityConfig: %v", err)
+	}
+	if resolved.RunAsUser != nil || resolved.RunAsGroup != nil || resolved.FSGroup != nil {
+		t.Fatalf("unset identity config = %+v, want all fields unset", resolved)
+	}
+
+	configuredUser, configuredGroup, configuredFSGroup := int64(1111), int64(0), int64(2222)
+	base = PodSecurityConfig{RunAsUser: &configuredUser, RunAsGroup: &configuredGroup, FSGroup: &configuredFSGroup}
+	resolved, err = resolvePodSecurityConfig(base)
+	if err != nil {
+		t.Fatalf("resolvePodSecurityConfig with TOML values: %v", err)
+	}
+	if resolved.RunAsUser == nil || *resolved.RunAsUser != configuredUser ||
+		resolved.RunAsGroup == nil || *resolved.RunAsGroup != configuredGroup ||
+		resolved.FSGroup == nil || *resolved.FSGroup != configuredFSGroup {
+		t.Fatalf("configured identity = %+v, want user=%d group=%d fsGroup=%d", resolved, configuredUser, configuredGroup, configuredFSGroup)
+	}
+
+	t.Setenv("GC_K8S_RUN_AS_USER", "23456")
+	t.Setenv("GC_K8S_RUN_AS_GROUP", "0")
+	t.Setenv("GC_K8S_FS_GROUP", "34567")
+	resolved, err = resolvePodSecurityConfig(base)
+	if err != nil {
+		t.Fatalf("resolvePodSecurityConfig with environment overrides: %v", err)
+	}
+	if resolved.RunAsUser == nil || *resolved.RunAsUser != 23456 ||
+		resolved.RunAsGroup == nil || *resolved.RunAsGroup != 0 ||
+		resolved.FSGroup == nil || *resolved.FSGroup != 34567 {
+		t.Fatalf("environment-overridden identity = %+v, want user=23456 group=0 fsGroup=34567", resolved)
+	}
+}
+
+func TestResolvePodSecurityConfigRejectsInvalidIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{name: "non-numeric UID", key: "GC_K8S_RUN_AS_USER", value: "user"},
+		{name: "root UID", key: "GC_K8S_RUN_AS_USER", value: "0"},
+		{name: "negative UID", key: "GC_K8S_RUN_AS_USER", value: "-1"},
+		{name: "negative GID", key: "GC_K8S_RUN_AS_GROUP", value: "-1"},
+		{name: "invalid fsGroup", key: "GC_K8S_FS_GROUP", value: "x"},
+		{name: "negative fsGroup", key: "GC_K8S_FS_GROUP", value: "-2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearSchedulingEnv(t)
+			t.Setenv(tc.key, tc.value)
+			if _, err := resolvePodSecurityConfig(PodSecurityConfig{}); err == nil || !strings.Contains(err.Error(), tc.key) {
+				t.Fatalf("resolvePodSecurityConfig error = %v, want an error mentioning %s", err, tc.key)
+			}
+		})
+	}
+}
+
 func TestParseSchedulingEnvRejectsMalformedJSON(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -187,6 +248,9 @@ func clearSchedulingEnv(t *testing.T) {
 		"GC_K8S_TOLERATIONS",
 		"GC_K8S_AFFINITY",
 		"GC_K8S_PRIORITY_CLASS_NAME",
+		"GC_K8S_RUN_AS_USER",
+		"GC_K8S_RUN_AS_GROUP",
+		"GC_K8S_FS_GROUP",
 	} {
 		t.Setenv(key, "")
 	}
@@ -2235,7 +2299,7 @@ func TestStartSkipsStagingWhenPrebaked(t *testing.T) {
 				t.Error("prebaked Start should not touch .gc-workspace-ready")
 			}
 			// Should not see gc init
-			if len(c.cmd) >= 2 && c.cmd[0] == "gc" && c.cmd[1] == "init" {
+			if isPodCityInit(c.cmd) {
 				t.Error("prebaked Start should not run gc init")
 			}
 		}
@@ -2565,17 +2629,23 @@ func TestProvider_RelaunchRespawnsAgentInWarmPod(t *testing.T) {
 	if respawn == nil {
 		t.Fatal("Relaunch did not issue tmux respawn-pane over execInPod")
 	}
-	body := respawn[len(respawn)-1] // sh -c <body>
+	body := respawn[2] // sh -c <body>
 	if !strings.Contains(body, "tmux respawn-pane -k -t main") {
 		t.Errorf("respawn body = %q, want it to respawn the 'main' session in place", body)
 	}
-	// The command is base64-shipped, not inlined verbatim.
+	if !strings.Contains(body, `CMD=$(printf '%s' "$@" | base64 -d)`) {
+		t.Errorf("respawn body = %q, want it to reconstruct its command from positional chunks", body)
+	}
+	if !strings.Contains(body, `"sh $f"`) {
+		t.Errorf("respawn body = %q, want tmux to run the short launcher invocation", body)
+	}
+	// The command is base64-shipped in bounded positional chunks, not inlined.
 	wantB64 := base64.StdEncoding.EncodeToString([]byte("agent --resume"))
-	if !strings.Contains(body, wantB64) {
-		t.Errorf("respawn body = %q, want base64 %q of the agent command", body, wantB64)
+	if got := strings.Join(respawn[4:], ""); got != wantB64 {
+		t.Errorf("respawn chunks = %q, want base64 %q of the agent command", got, wantB64)
 	}
 	if strings.Contains(body, "agent --resume") {
-		t.Errorf("respawn body = %q leaked the raw command; it must be base64-shipped", body)
+		t.Errorf("respawn body = %q leaked the raw command; it must be passed separately", body)
 	}
 	// Warm reuse: no pod was created or deleted.
 	for _, c := range fake.calls {
@@ -2626,9 +2696,15 @@ func TestProvider_RelaunchSuWrapsForLinuxUsername(t *testing.T) {
 	if body == nil {
 		t.Fatal("no respawn-pane call")
 	}
-	last := body[len(body)-1]
-	if !strings.Contains(last, `su - dev -c`) {
-		t.Errorf("respawn body = %q, want it su-wrapped for the LINUX_USERNAME tmux socket", last)
+	script := body[2]
+	if !strings.Contains(script, "su - "+shellquote.Quote("dev")+" -c") {
+		t.Errorf("respawn body = %q, want it su-wrapped for the LINUX_USERNAME tmux socket", script)
+	}
+	if !strings.Contains(script, "CMD=$(base64 -d)") {
+		t.Errorf("respawn body = %q, want the static su script to decode stdin", script)
+	}
+	if !strings.Contains(script, `"sh $f"`) {
+		t.Errorf("respawn body = %q, want tmux to run the short launcher invocation", script)
 	}
 }
 
@@ -3108,5 +3184,50 @@ func TestRelaunchFailsClosedWhenTheRemoteStageRecordFails(t *testing.T) {
 	}
 	if findExecCmd(fake, "respawn-pane") != nil {
 		t.Error("the agent was respawned into a pod that could not be marked")
+	}
+}
+
+func isPodBeadsInit(cmd []string) bool {
+	for _, arg := range cmd {
+		if strings.Contains(arg, "base64 -d") && strings.Contains(arg, ".beads") {
+			return true
+		}
+	}
+	return false
+}
+
+// TestStartFailsWhenPodBeadsInitFails pins that a pod whose scoped ledger
+// binding cannot be verified is removed before its entrypoint is released, staged
+// or prebaked alike: neither has another source for the binding.
+func TestStartFailsWhenPodBeadsInitFails(t *testing.T) {
+	initErr := errors.New("beads init failed")
+	for _, tc := range []struct {
+		name     string
+		prebaked bool
+	}{
+		{"staged", false},
+		{"prebaked", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeK8sOps()
+			fake.execFunc = func(_ string, cmd []string) (string, error) {
+				if isPodBeadsInit(cmd) {
+					return "", initErr
+				}
+				return "", nil
+			}
+			p := newProviderWithOps(fake)
+			p.postStartSettle = 0
+			p.prebaked = tc.prebaked
+			city := filepath.Join(t.TempDir(), "city")
+			cfg := runtime.Config{Command: "echo ready", WorkDir: city, Env: sessionEnv(city)}
+			err := p.Start(context.Background(), "gc-test-agent", cfg)
+			if !errors.Is(err, initErr) {
+				t.Fatalf("Start = %v, want %v", err, initErr)
+			}
+			if _, exists := fake.pods["gc-test-agent"]; exists {
+				t.Error("failed beads init left the pod running")
+			}
+		})
 	}
 }
