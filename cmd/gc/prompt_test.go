@@ -1808,3 +1808,73 @@ func TestPoolWorkerPromptDistinguishesGraphStepsFromLegacyMolecules(t *testing.T
 	exhaustion := normalizedPromptSection(t, prompt, "Context Exhaustion")
 	requirePromptPhrases(t, "Context Exhaustion", exhaustion, "gc hook --claim --drain-ack --json", "\"Which Work You Claimed\"")
 }
+
+// TestPoolWorkerPromptKeepsNonGraphExecutionPaths pins the supported
+// non-graph shapes the pool-worker prompt still serves (#8446): an attached
+// molecule_id is interpreted by reading the attached root, a materialized
+// in-session molecule keeps its per-step loop, a root-only formula (a
+// gc.kind=wisp root or an unexpanded workflow root, attached or claimed
+// directly) is executed from its formula definition, a zero-step recipe runs
+// its root description, and a plain bead runs its description — each with
+// the existing outcome contract. Missing formula identity is escalated, never
+// guessed.
+func TestPoolWorkerPromptKeepsNonGraphExecutionPaths(t *testing.T) {
+	prompt := renderCorePoolWorkerPrompt(t)
+	dispatch := normalizedPromptSection(t, prompt, poolWorkerDispatchHeading)
+
+	requirePromptOrder(t, "dispatch", dispatch,
+		"`gc.root_bead_id` is set",
+		"`molecule_id` is set",
+		"`gc.formula_name` is set",
+		"a plain bead",
+	)
+	moleculeBranch := promptSpan(t, "molecule_id branch", dispatch, "`molecule_id` is set", "`gc.formula_name` is set")
+	requirePromptPhrases(t, "molecule_id branch", moleculeBranch,
+		"`gc bd show <molecule-id>`",
+		"`gc.kind=wisp`",
+		"without `gc.workflow_expanded=true`",
+		"\"Root-Only Formulas\"",
+		"\"Molecules\"",
+		"stays your work item",
+		"never claimed as more work",
+	)
+	directBranch := promptSpan(t, "directly claimed root-only branch", dispatch, "`gc.formula_name` is set", "a plain bead")
+	requirePromptPhrases(t, "directly claimed root-only branch", directBranch, "\"Root-Only Formulas\"")
+	plainBranch := promptSpan(t, "plain-bead branch", dispatch, "a plain bead", "")
+	requirePromptPhrases(t, "plain-bead branch", plainBranch,
+		"Execute the work from its description",
+		"do not guess a formula",
+		"\"Escalation\"",
+	)
+
+	rootOnly := normalizedPromptSection(t, prompt, "Root-Only Formulas")
+	requirePromptPhrases(t, "Root-Only Formulas", rootOnly,
+		"`gc.kind=wisp`",
+		"without `gc.workflow_expanded=true`",
+		"exist only in the formula definition",
+		"gc formula show <formula-name>",
+		"`gc.formula_name`",
+		"If the formula has no steps, the root's description is the work",
+		"Do not create beads for the steps",
+		"Execute one step at a time. Verify completion. Move to next.",
+		"Do NOT skip ahead.",
+		"On crash or restart, re-read the formula steps and determine where you left off",
+		formulaFilesystemSearchGuidance,
+	)
+
+	molecules := normalizedPromptSection(t, prompt, "Molecules")
+	requirePromptPhrases(t, "Molecules", molecules,
+		"gc bd mol current <molecule-id>",
+		"gc bd show <step-id>",
+		"gc bd update <step-id> --set-metadata gc.outcome=pass",
+		"gc bd close <step-id> --reason",
+		"Do NOT skip steps.",
+	)
+
+	howTo := normalizedPromptSection(t, prompt, "How to Work")
+	requirePromptOrder(t, "How to Work", howTo,
+		"gc bd update <id> --set-metadata gc.outcome=pass",
+		"gc bd close <id> --reason",
+	)
+	requirePromptPhrases(t, "Your Tools", normalizedPromptSection(t, prompt, "Your Tools"), "gc formula show <formula-name>")
+}

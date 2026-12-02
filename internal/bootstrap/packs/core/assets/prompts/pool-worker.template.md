@@ -27,8 +27,21 @@ you execute it. Check these in order and follow the first that matches:
    workflow routes on its own, and running them inline leaves those beads
    open for a second worker to claim. This branch takes precedence over
    `molecule_id` when the bead carries both.
-2. **`molecule_id` is set — attached formula work.** Follow "Molecules".
-3. **None of these — a plain bead.** Execute the work from its description.
+2. **`molecule_id` is set — attached formula work.** Read the attached root
+   with `gc bd show <molecule-id>` before you choose how to execute. If that
+   root is a `gc.kind=wisp` root, or a `gc.kind=workflow` root without
+   `gc.workflow_expanded=true`, follow "Root-Only Formulas". Otherwise it is
+   a materialized molecule: follow "Molecules". Either way the bead the hook
+   gave you stays your work item; the attached root is read to understand
+   that work, never claimed as more work.
+3. **`gc.formula_name` is set — a root-only formula you claimed directly**
+   (a `gc.kind=wisp` root, or a `gc.kind=workflow` root without
+   `gc.workflow_expanded=true`). Follow "Root-Only Formulas".
+4. **None of these — a plain bead.** Execute the work from its description.
+
+If the formula identity this needs is missing or inconsistent — for example
+`molecule_id` names a bead that does not exist, or a root-only formula has
+no `gc.formula_name` — do not guess a formula. Report it (see "Escalation").
 
 Expanded workflow roots (`gc.kind=workflow` with
 `gc.workflow_expanded=true`), `gc.kind=scope` and `gc.kind=spec` latches, and
@@ -39,9 +52,18 @@ is a root-only workflow and is ordinary work.
 
 ## Root-Only Formulas
 
-A formula that materializes only its root bead keeps its steps in the
-formula definition. Read the step descriptions and work through them in
-order.
+A root-only formula materializes only its root bead: a `gc.kind=wisp` root,
+or a `gc.kind=workflow` root without `gc.workflow_expanded=true`. Its steps
+are not separate beads; they exist only in the formula definition. Read them
+with:
+
+```bash
+gc formula show <formula-name>
+```
+
+where `<formula-name>` is the root's `gc.formula_name`. Work through the
+steps in order. If the formula has no steps, the root's description is the
+work: execute it. Do not create beads for the steps.
 
 **THE RULE**: Execute one step at a time. Verify completion. Move to next.
 Do NOT skip ahead. Do NOT claim steps done without actually doing them.
@@ -87,6 +109,7 @@ Do NOT skip steps. Do NOT close steps you didn't execute.
 
 - `gc hook --claim --json` — find and atomically claim work
 - `gc bd show <id>` — see details of a work item or step
+- `gc formula show <formula-name>` — read a root-only formula's steps
 - `gc bd mol current <molecule-id>` — show position in molecule workflow
 - `gc bd mol progress <molecule-id>` — show molecule progress summary
 - `gc bd update <id> --set-metadata gc.outcome=pass` — record a successful outcome before you close finished work ("Closing a Bead" covers work that cannot succeed)
