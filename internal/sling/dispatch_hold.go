@@ -1,6 +1,7 @@
 package sling
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -76,10 +77,7 @@ func shouldGuardDispatchHold(opts SlingOpts) bool {
 // carries, "" for none. A failed read is a *BeadLookupError: an unreadable
 // bead cannot prove it carries no hold.
 func readBeadHold(q BeadQuerier, storeRef, beadID string) (beads.Bead, string, error) {
-	storeRef = strings.TrimSpace(storeRef)
-	if storeRef == "" {
-		storeRef = "local"
-	}
+	storeRef = holdStoreRef(storeRef)
 	if absentQuerier(q) {
 		return beads.Bead{}, "", &BeadLookupError{BeadID: beadID, StoreRef: storeRef, Err: errors.New("store not configured")}
 	}
@@ -88,6 +86,14 @@ func readBeadHold(q BeadQuerier, storeRef, beadID string) (beads.Bead, string, e
 		return beads.Bead{}, "", &BeadLookupError{BeadID: beadID, StoreRef: storeRef, Err: fmt.Errorf("reading dispatch hold state: %w", err)}
 	}
 	return b, beadmeta.DispatchHold(b.Labels), nil
+}
+
+// holdStoreRef names the store a hold-state lookup error reports.
+func holdStoreRef(storeRef string) string {
+	if storeRef = strings.TrimSpace(storeRef); storeRef == "" {
+		return "local"
+	}
+	return storeRef
 }
 
 // dispatchHoldWarning reports a held input a sling left in place: routed
@@ -100,24 +106,90 @@ func dispatchHoldWarning(beadID, hold string) string {
 // formula launch that attaches (not a route-only re-route or a settled
 // idempotent no-op) is refused over a held bead before anything is written
 // (reassign, input-convoy normalization, mint, attachment or routing), and a
-// failed hold read refuses it too. Every other sling, including a dry-run
-// preview of the launch, proceeds with a hold warning; a plain route warns
-// rather than fails when the hold read fails.
+// failed hold read refuses it too. A graph launch over a convoy is refused as
+// a unit when any nonterminal member is held as well. Every other sling,
+// including a dry-run preview of the launch, proceeds with a hold warning per
+// held input; a plain route warns rather than fails when the hold read fails.
 func guardDispatchHold(opts SlingOpts, deps SlingDeps, result *SlingResult) error {
 	launch := usesFormulaBackedRoute(opts) && !result.routeOnly && !result.Idempotent
-	_, hold, err := readBeadHold(holdQuerier(deps), deps.StoreRef, opts.BeadOrFormula)
-	switch {
-	case err != nil && launch:
-		return err
-	case err != nil:
+	q := holdQuerier(deps)
+	b, hold, err := readBeadHold(q, deps.StoreRef, opts.BeadOrFormula)
+	if err != nil {
+		if launch {
+			return err
+		}
 		result.BeadWarnings = append(result.BeadWarnings, fmt.Sprintf("could not check %s for a dispatch hold: %v", opts.BeadOrFormula, err))
-	case hold == "":
-	case launch && !opts.DryRun:
-		return newDispatchHoldError("", []HeldInput{{BeadID: opts.BeadOrFormula, Label: hold}})
-	default:
-		result.BeadWarnings = append(result.BeadWarnings, dispatchHoldWarning(opts.BeadOrFormula, hold))
+		return nil
+	}
+	var held []HeldInput
+	if hold != "" {
+		held = append(held, HeldInput{BeadID: opts.BeadOrFormula, Label: hold})
+	}
+	containerID := ""
+	if launch && beads.IsContainerType(b.Type) {
+		members, err := graphConvoyHeldMembers(opts, deps, q, opts.BeadOrFormula)
+		if err != nil {
+			return err
+		}
+		if len(members) > 0 {
+			containerID = opts.BeadOrFormula
+			held = append(held, members...)
+		}
+	}
+	if len(held) == 0 {
+		return nil
+	}
+	if launch && !opts.DryRun {
+		return newDispatchHoldError(containerID, held)
+	}
+	for _, h := range held {
+		result.BeadWarnings = append(result.BeadWarnings, dispatchHoldWarning(h.BeadID, h.Label))
 	}
 	return nil
+}
+
+// graphConvoyHeldMembers returns the held nonterminal members of convoyID when
+// opts launches a graph formula over it (the launch runs over every member at
+// once), and nothing for a formula that attaches to the convoy bead alone.
+func graphConvoyHeldMembers(opts SlingOpts, deps SlingDeps, q BeadQuerier, convoyID string) ([]HeldInput, error) {
+	a := opts.Target
+	formulaName, _ := slingLaunchFormula(opts, a)
+	_, isGraph, err := prepareGraphV2FormulaInvocation(context.Background(), formulaName, convoyID, opts, deps, a)
+	if err != nil {
+		return nil, fmt.Errorf("instantiating formula %q on %s: %w", formulaName, convoyID, err)
+	}
+	if !isGraph {
+		return nil, nil
+	}
+	members, err := listHoldMembers(q, deps.StoreRef, convoyID)
+	if err != nil {
+		return nil, err
+	}
+	var held []HeldInput
+	for _, m := range members {
+		if hold := beadmeta.DispatchHold(m.Labels); hold != "" {
+			held = append(held, HeldInput{BeadID: m.ID, Label: hold})
+		}
+	}
+	return held, nil
+}
+
+// listHoldMembers lists convoyID's nonterminal members through q. A failed
+// listing is a *BeadLookupError: an unlisted member cannot prove it carries
+// no hold.
+func listHoldMembers(q BeadQuerier, storeRef, convoyID string) ([]beads.Bead, error) {
+	lookupErr := func(err error) error {
+		return &BeadLookupError{BeadID: convoyID, StoreRef: holdStoreRef(storeRef), Err: fmt.Errorf("listing members for dispatch hold state: %w", err)}
+	}
+	cq, ok := q.(BeadChildQuerier)
+	if !ok {
+		return nil, lookupErr(errors.New("store cannot list members"))
+	}
+	members, err := listContainerChildren(cq, convoyID, false)
+	if err != nil {
+		return nil, lookupErr(err)
+	}
+	return members, nil
 }
 
 // batchHoldWarnings warns, from the listing read, for a held container and
