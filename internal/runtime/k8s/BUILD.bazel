@@ -15,6 +15,7 @@ go_library(
     importpath = "github.com/gastownhall/gascity/internal/runtime/k8s",
     visibility = ["//:__subpackages__"],
     deps = [
+        "//internal/beads/contract",
         "//internal/citylayout",
         "//internal/config",
         "//internal/pathutil",
@@ -63,6 +64,7 @@ go_test(
     embed = [":k8s"],
     deps = [
         "//internal/bazeltest",
+        "//internal/beads/contract",
         "//internal/runtime",
         "//internal/runtime/runtimetest",
         "//internal/shellquote",

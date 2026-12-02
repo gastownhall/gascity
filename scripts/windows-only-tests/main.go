@@ -204,8 +204,22 @@ var (
 func buildContext(goos string) build.Context {
 	ctx := build.Default
 	ctx.GOOS, ctx.GOARCH, ctx.Compiler, ctx.CgoEnabled = goos, "amd64", "gc", false
-	ctx.BuildTags, ctx.ToolTags = nil, nil
+	ctx.BuildTags, ctx.ToolTags = nil, targetToolTags(build.Default.ToolTags)
 	return ctx
+}
+
+// targetToolTags returns the toolchain tags `go test` applies to a default
+// windows/amd64 or linux/amd64 build: the toolchain's goexperiment tags, kept
+// as they are, plus the default GOAMD64=v1 feature tag in place of the host's
+// own architecture feature tags.
+func targetToolTags(hostTags []string) []string {
+	var tags []string
+	for _, tag := range hostTags {
+		if strings.HasPrefix(tag, "goexperiment.") {
+			tags = append(tags, tag)
+		}
+	}
+	return append(tags, "amd64.v1")
 }
 
 // windowsOnlyTests returns the sorted names of the tests `go test` registers
@@ -252,7 +266,8 @@ func windowsOnlyFile(dir, name string) bool {
 
 // registeredTests returns the names `go test` runs from one file: top-level
 // functions named Test plus a non-lowercase rune, taking only *testing.T. The
-// testing import may be aliased; TestMain is the test binary's entry point.
+// testing import may be aliased or dot-imported (alias "."), in which case the
+// parameter is a bare *T; TestMain is the test binary's entry point.
 func registeredTests(file string) ([]string, error) {
 	parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.SkipObjectResolution)
 	if err != nil {
@@ -279,7 +294,7 @@ func testingAlias(file *ast.File) string {
 		switch {
 		case spec.Name == nil:
 			return "testing"
-		case spec.Name.Name == "_" || spec.Name.Name == ".":
+		case spec.Name.Name == "_":
 			return ""
 		default:
 			return spec.Name.Name
@@ -305,9 +320,19 @@ func isTestFunc(fn *ast.FuncDecl, alias string) bool {
 	if len(typ.Params.List) != 1 || len(typ.Params.List[0].Names) > 1 {
 		return false
 	}
-	star, ok := typ.Params.List[0].Type.(*ast.StarExpr)
+	return isTestingTPointer(typ.Params.List[0].Type, alias)
+}
+
+// isTestingTPointer reports whether expr is *alias.T, or a bare *T when the
+// testing package is dot-imported (alias ".").
+func isTestingTPointer(expr ast.Expr, alias string) bool {
+	star, ok := expr.(*ast.StarExpr)
 	if !ok {
 		return false
+	}
+	if alias == "." {
+		ident, ok := star.X.(*ast.Ident)
+		return ok && ident.Name == "T"
 	}
 	sel, ok := star.X.(*ast.SelectorExpr)
 	if !ok || sel.Sel.Name != "T" {

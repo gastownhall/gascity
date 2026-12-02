@@ -361,6 +361,11 @@ const (
 	// entry or permission (permissions stay contents: read), and the
 	// selectors, -count=1, filters and timeouts are unchanged.
 	//
+	// Bumped again (native lane release mode, ga-c9fooii1 ruling): one job-level
+	// env var (CGO_ENABLED=0) on windows-lane-test, plus one header field
+	// (cgo=$(go env CGO_ENABLED)) in its allowlist step; no new job, trigger,
+	// needs entry or permission.
+	//
 	// Bumped again (Windows-only native list, ga-1gujgibq): the
 	// windows-lane-test job gains one step, "Test the Windows-only list",
 	// after "Test the Windows allowlist" and before the log upload. It runs
@@ -384,7 +389,10 @@ const (
 	// existing step's run script; no new step, job, trigger, needs entry,
 	// permission, secret or action, and the selector, verifier, go test flags
 	// and timeout are unchanged.
-	expectedCIExecutionHash     = "20de2360d696d3ddc020b9da319c45b3f763a414eead13051135f809b2585445"
+	//
+	// Rehashed for the merge of both bumps above: the job-level CGO_ENABLED=0
+	// env also covers the Windows-only list step; neither delta alters the other.
+	expectedCIExecutionHash     = "7682ec1fec8ef7d5ffbe827df437737a60c5424a47a27a5e33f190161a8d2673"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,

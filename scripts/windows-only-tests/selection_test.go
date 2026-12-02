@@ -290,3 +290,33 @@ func TestWindowsOnlyVerifierReadsOnlyThePackagesOwnSection(t *testing.T) {
 		})
 	}
 }
+
+// go test applies the toolchain's tags, including the default GOAMD64=v1
+// feature tag, and registers a *T test from a dot-imported testing package.
+// Each form sits beside an ordinary Windows test, so a selection that drops it
+// still selects something and only the exact name set catches the gap.
+func TestWindowsOnlySelectionKeepsToolTagsAndDotImports(t *testing.T) {
+	root, list := windowsFixture(t)
+	writeWindowsFixture(t, root, "sample/ordinary_windows_test.go", windowsTestFile("sample", "TestOrdinary"))
+	writeWindowsFixture(t, root, "sample/feature_test.go", "//go:build windows && amd64.v1\n\n"+windowsTestFile("sample", "TestAMD64V1"))
+	writeWindowsFixture(t, root, "sample/v2_test.go", "//go:build windows && amd64.v2\n\n"+windowsTestFile("sample", "TestAMD64V2"))
+	writeWindowsFixture(t, root, "sample/arm_test.go", "//go:build windows && arm64.v8.0\n\n"+windowsTestFile("sample", "TestARMFeature"))
+	writeWindowsFixture(t, root, "sample/dot_windows_test.go", "package sample\nimport . \"testing\"\nfunc TestDot(t *T) {}\nfunc TestDotWrong(t *M) {}\n")
+	requireWindowsSelection(t, root, list, map[string][]string{
+		"./sample": {"TestAMD64V1", "TestDot", "TestOrdinary"},
+	})
+}
+
+// The host's own architecture feature tags never leak into the target
+// contexts, whatever host runs the selector; goexperiment tags carry over.
+func TestWindowsOnlyTargetToolTagsIgnoreTheHostArchitecture(t *testing.T) {
+	for _, host := range [][]string{
+		{"goexperiment.greenteagc", "arm64.v8.0", "arm64.v8.1"},
+		{"goexperiment.greenteagc", "amd64.v1", "amd64.v2", "amd64.v3"},
+	} {
+		got := targetToolTags(host)
+		if want := []string{"goexperiment.greenteagc", "amd64.v1"}; !slices.Equal(got, want) {
+			t.Errorf("targetToolTags(%q) = %q, want %q", host, got, want)
+		}
+	}
+}

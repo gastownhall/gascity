@@ -55,11 +55,8 @@ func TestStagedBootstrapHasUsableLedgerInput(t *testing.T) {
 			p.postStartSettle = 0
 			var warnings bytes.Buffer
 			p.stderr = &warnings
-			cfg := runtime.Config{Command: "echo ready", WorkDir: city, Env: map[string]string{
-				"GC_CITY": city, "GC_STORE_ROOT": city, "GC_AGENT": "test-worker",
-				"GC_BEADS_PREFIX": "qa", "GC_DOLT_HOST": tc.host, "GC_DOLT_PORT": tc.port,
-				"GC_DOLT_MANAGED_LOCAL": tc.marker,
-			}}
+			env := scopedIdentityEnv(city, "qa", "bd_prj_canonical", "prj_canonical", tc.host, tc.port, tc.marker)
+			cfg := runtime.Config{Command: "echo ready", WorkDir: city, Env: env}
 			if err := p.Start(context.Background(), "gc-test-agent", cfg); err != nil {
 				t.Fatalf("Start with canonical staged city: %v", err)
 			}
@@ -145,7 +142,7 @@ func TestStagedStartFailsOnCityBootstrapError(t *testing.T) {
 }
 
 // TestStagedStartRejectsUnusableLedgerInput requires failure before the agent
-// can run when neither projected nor staged state supplies a usable target.
+// can run when the projected ledger target is not usable.
 func TestStagedStartRejectsUnusableLedgerInput(t *testing.T) {
 	for _, tc := range []struct{ name, prefix, port string }{
 		{"missing prefix", "", "4406"},
@@ -156,13 +153,10 @@ func TestStagedStartRejectsUnusableLedgerInput(t *testing.T) {
 			p := newProviderWithOps(fake)
 			p.postStartSettle = 0
 			city := filepath.Join(t.TempDir(), "no-canonical-state")
-			cfg := runtime.Config{Command: "echo ready", WorkDir: city, Env: map[string]string{
-				"GC_CITY": city, "GC_AGENT": "test-worker", "GC_DOLT_HOST": "ledger.example.test",
-				"GC_DOLT_PORT": tc.port, "GC_BEADS_PREFIX": tc.prefix,
-				"GC_DOLT_DATABASE": "bd_prj_canonical", "GC_BEADS_PROJECT_ID": "prj_canonical",
-			}}
+			env := scopedIdentityEnv(city, tc.prefix, "bd_prj_canonical", "prj_canonical", "ledger.example.test", tc.port, "")
+			cfg := runtime.Config{Command: "echo ready", WorkDir: city, Env: env}
 			if err := p.Start(context.Background(), "gc-test-agent", cfg); err == nil {
-				t.Error("Start accepted unusable projected ledger input without canonical staged state")
+				t.Error("Start accepted unusable projected ledger input")
 			}
 			if _, exists := fake.pods["gc-test-agent"]; exists {
 				t.Error("unusable ledger input left the pod running")
@@ -184,6 +178,18 @@ func isPodCityInit(cmd []string) bool {
 // assertions then concern the effective CLI input, not one chosen strategy.
 func podInitInputs(t *testing.T, inherited map[string]string, cmd []string) (map[string]string, []string) {
 	t.Helper()
+	// The pod city init runs gc under `env -i`: nothing the pod inherits
+	// reaches it, and only the literal NAME=value words of the wrapper script
+	// are set.
+	if len(cmd) > 3 && cmd[0] == "sh" && cmd[1] == "-c" && strings.HasPrefix(cmd[2], "exec env -i ") {
+		cleared := map[string]string{}
+		for _, word := range strings.Fields(cmd[2]) {
+			if key, value, ok := strings.Cut(word, "="); ok && !strings.Contains(value, `"`) {
+				cleared[key] = value
+			}
+		}
+		return cleared, cmd[3:]
+	}
 	effective := make(map[string]string, len(inherited))
 	for key, value := range inherited {
 		effective[key] = value
@@ -225,16 +231,36 @@ func podInitOption(args []string, flag, fallback string) string {
 	return fallback
 }
 
-// writeCanonicalMeta writes root/.beads/metadata.json.
-func writeCanonicalMeta(t *testing.T, root, body string) {
+// scopedIdentityEnv is the controller-side session environment for a hosted
+// session whose own store scope and whose city are the same store: the
+// projected ledger target plus the exact identity of each scope that
+// cmd/gc's template_resolve.go projects (GC_* for the session's store,
+// GC_K8S_CITY_* for the city gc init initializes).
+func scopedIdentityEnv(city, prefix, database, projectID, host, port, managedLocal string) map[string]string {
+	env := map[string]string{"GC_CITY": city, "GC_AGENT": "test-worker"}
+	for _, scope := range []string{"GC_", "GC_K8S_CITY_"} {
+		env[scope+"STORE_ROOT"] = city
+		env[scope+"BEADS_PREFIX"] = prefix
+		env[scope+"DOLT_DATABASE"] = database
+		env[scope+"BEADS_PROJECT_ID"] = projectID
+		env[scope+"DOLT_HOST"] = host
+		env[scope+"DOLT_PORT"] = port
+		env[scope+"DOLT_MANAGED_LOCAL"] = managedLocal
+	}
+	return env
+}
+
+// podCityInitArgs returns the gc init words of the pod city init in fake's
+// recorded calls, or nil when no city init ran.
+func podCityInitArgs(t *testing.T, fake *fakeK8sOps) []string {
 	t.Helper()
-	dir := filepath.Join(root, ".beads")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
+	for _, call := range fake.calls {
+		if call.method == "execInPod" && isPodCityInit(call.cmd) {
+			_, args := podInitInputs(t, nil, call.cmd)
+			return args
+		}
 	}
-	if err := os.WriteFile(filepath.Join(dir, "metadata.json"), []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	return nil
 }
 
 // initRunningOps reports every pod's init container as running, which is what
@@ -282,114 +308,170 @@ func startStagedPod(t *testing.T, cfg runtime.Config) (*fakeK8sOps, map[string]s
 }
 
 // sessionEnv is the controller-side session environment cmd/gc builds
-// (template_resolve.go): the city and the projected ledger target, and neither
-// GC_STORE_ROOT nor GC_BEADS_PREFIX.
+// (template_resolve.go) for a hosted city session: the city, the projected
+// ledger target, and the scoped store identity of the session and of the city.
 func sessionEnv(city string) map[string]string {
-	return map[string]string{
-		"GC_CITY": city, "GC_AGENT": "test-worker",
-		"GC_DOLT_HOST": "ledger.example.test", "GC_DOLT_PORT": "4406",
-	}
+	return scopedIdentityEnv(city, "qa", "bd_prj_city", "prj_city", "ledger.example.test", "4406", "")
 }
 
 // TestStagedCityInitCarriesTheCitysIdentity pins that the pod city's gc init is
-// handed the identity of the city it initializes (GC_CITY), whatever the
-// session's work dir or store root is.
+// handed the identity of the city it initializes (GC_K8S_CITY_*), whatever
+// store scope the session itself runs in.
 func TestStagedCityInitCarriesTheCitysIdentity(t *testing.T) {
-	const cityMeta = `{"backend":"dolt","dolt_mode":"server","dolt_database":"bd_prj_city","project_id":"prj_city"}`
-	const rigMeta = `{"backend":"dolt","dolt_mode":"server","dolt_database":"bd_prj_rig","project_id":"prj_rig"}`
 	for _, tc := range []struct {
 		name    string
 		workDir func(city string) string
-		storeAt func(city string) string
+		rigRoot string
 	}{
-		{"work dir below the city", func(c string) string { return filepath.Join(c, ".gc", "agents", "worker") }, nil},
-		{"rig work dir with its own identity", func(c string) string { return filepath.Join(c, "rigs", "frontend") }, nil},
-		{"rig store root with its own identity", func(c string) string { return c }, func(c string) string { return filepath.Join(c, "rigs", "frontend") }},
+		{"work dir below the city", func(c string) string { return filepath.Join(c, ".gc", "agents", "worker") }, ""},
+		{"rig work dir with its own identity", func(c string) string { return filepath.Join(c, "rigs", "frontend") }, "rigs/frontend"},
+		{"rig store root with its own identity", func(c string) string { return c }, "rigs/frontend"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			city := t.TempDir()
-			writeCanonicalMeta(t, city, cityMeta)
-			writeCanonicalMeta(t, filepath.Join(city, "rigs", "frontend"), rigMeta)
 			work := tc.workDir(city)
 			if err := os.MkdirAll(work, 0o755); err != nil {
 				t.Fatal(err)
 			}
 			env := sessionEnv(city)
-			if tc.storeAt != nil {
-				env["GC_STORE_ROOT"] = tc.storeAt(city)
+			if tc.rigRoot != "" {
+				env["GC_STORE_ROOT"] = filepath.Join(city, filepath.FromSlash(tc.rigRoot))
+				env["GC_BEADS_PREFIX"] = "fe"
+				env["GC_DOLT_DATABASE"] = "bd_prj_rig"
+				env["GC_BEADS_PROJECT_ID"] = "prj_rig"
 			}
-			_, effective, err := startStagedPod(t, runtime.Config{Command: "echo ready", WorkDir: work, Env: env})
+			fake, effective, err := startStagedPod(t, runtime.Config{Command: "echo ready", WorkDir: work, Env: env})
 			if err != nil {
-				t.Fatalf("Start with the city's canonical ledger on disk = %v", err)
+				t.Fatalf("Start with the city's scoped identity projected = %v", err)
 			}
 			if effective == nil {
 				t.Fatal("staged Start did not initialize the pod city")
 			}
-			if got := effective["GC_DOLT_DATABASE"]; got != "bd_prj_city" {
+			args := podCityInitArgs(t, fake)
+			if got := podInitOption(args, "--dolt-database", ""); got != "bd_prj_city" {
 				t.Errorf("city gc init database = %q, want the city's bd_prj_city", got)
 			}
-			if got := effective["GC_BEADS_PROJECT_ID"]; got != "prj_city" {
+			if got := podInitOption(args, "--dolt-project-id", ""); got != "prj_city" {
 				t.Errorf("city gc init project id = %q, want the city's prj_city", got)
 			}
+			for _, name := range []string{"GC_DOLT_DATABASE", "GC_BEADS_PROJECT_ID", "GC_DOLT_HOST", "GC_DOLT_PORT"} {
+				if got := effective[name]; got != "" {
+					t.Errorf("city gc init inherits the session's %s=%q, want a cleared environment", name, got)
+				}
+			}
 		})
 	}
 }
 
-// TestStagedStartChecksProjectIDBeforeThePod pins that canonical metadata gc
-// init would refuse (a host, a non-bd_ database, no project id) fails Start
-// before a pod exists, while a bd_<id> database, which gc init derives the
-// project id from, is accepted.
-func TestStagedStartChecksProjectIDBeforeThePod(t *testing.T) {
-	for _, tc := range []struct {
-		name, meta string
-		wantErr    bool
-	}{
-		{"non-bd database without project id", `{"dolt_database":"gascity"}`, true},
-		{"bd database derives the project id", `{"dolt_database":"bd_prj_city"}`, false},
-		{"explicit project id", `{"dolt_database":"gascity","project_id":"prj_city"}`, false},
+// podCityPrefixWrite returns the index and script of the pod-side write of
+// the canonical prefix into the copied city template, and the index of the pod
+// city init, in fake's recorded calls (-1 when absent).
+func podCityPrefixWrite(fake *fakeK8sOps) (write int, script string, init int) {
+	write, init = -1, -1
+	for i, call := range fake.calls {
+		if call.method != "execInPod" {
+			continue
+		}
+		if init < 0 && isPodCityInit(call.cmd) {
+			init = i
+		}
+		if write < 0 && len(call.cmd) >= 3 && call.cmd[0] == "sh" && call.cmd[1] == "-c" &&
+			strings.Contains(strings.Join(call.cmd, " "), podCityTemplateTOML) {
+			write, script = i, strings.Join(call.cmd, " ")
+		}
+	}
+	return write, script, init
+}
+
+// TestStagedCityInitCarriesTheCanonicalPrefix pins that a city whose canonical
+// prefix lives outside city.toml (a site binding or .beads/config.yaml, neither
+// of which gc init --from copies) still gets that prefix: it is written into the
+// copied template's [workspace] before gc init reads it.
+func TestStagedCityInitCarriesTheCanonicalPrefix(t *testing.T) {
+	city := t.TempDir()
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"city\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := scopedIdentityEnv(city, "hq", "bd_prj_city", "prj_city", "ledger.example.test", "4406", "")
+	fake, _, err := startStagedPod(t, runtime.Config{Command: "echo ready", WorkDir: city, Env: env})
+	if err != nil {
+		t.Fatalf("Start = %v", err)
+	}
+	write, script, init := podCityPrefixWrite(fake)
+	if init < 0 {
+		t.Fatal("staged Start did not initialize the pod city")
+	}
+	if write < 0 {
+		t.Fatalf("pod city init was not handed the canonical prefix %q", "hq")
+	}
+	if write > init {
+		t.Errorf("prefix write at call %d follows gc init at call %d", write, init)
+	}
+	if !strings.Contains(script, base64.StdEncoding.EncodeToString([]byte("hq"))) {
+		t.Errorf("prefix write does not carry the canonical prefix hq:\n%s", script)
+	}
+	if got := podInitOption(podCityInitArgs(t, fake), "--prefix", ""); got != "" {
+		t.Errorf("gc init --from was passed --prefix %q; the flags are exclusive", got)
+	}
+}
+
+// TestStagedStartRefusesIncompleteScopedIdentityBeforeThePod pins that a hosted
+// session missing any part of its own or its city's store identity fails Start
+// before a pod exists, so gc init is never handed a guessed identity.
+func TestStagedStartRefusesIncompleteScopedIdentityBeforeThePod(t *testing.T) {
+	for _, key := range []string{
+		"GC_BEADS_PROJECT_ID", "GC_DOLT_DATABASE", "GC_BEADS_PREFIX", "GC_STORE_ROOT",
+		"GC_K8S_CITY_BEADS_PROJECT_ID", "GC_K8S_CITY_DOLT_DATABASE", "GC_K8S_CITY_BEADS_PREFIX", "GC_K8S_CITY_STORE_ROOT",
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(key, func(t *testing.T) {
 			city := t.TempDir()
-			writeCanonicalMeta(t, city, tc.meta)
-			fake, _, err := startStagedPod(t, runtime.Config{Command: "echo ready", WorkDir: city, Env: sessionEnv(city)})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("Start error = %v, want error %v", err, tc.wantErr)
+			env := sessionEnv(city)
+			delete(env, key)
+			fake, _, err := startStagedPod(t, runtime.Config{Command: "echo ready", WorkDir: city, Env: env})
+			if err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("Start without %s = %v, want an error naming it", key, err)
 			}
-			if _, exists := fake.pods["gc-test-agent"]; tc.wantErr && exists {
-				t.Error("rejected ledger input left a pod running")
+			if _, exists := fake.pods["gc-test-agent"]; exists {
+				t.Error("incomplete scoped identity left a pod running")
 			}
 		})
 	}
 }
 
-// TestStagedCityInitClearsTheTargetWithoutCanonicalIdentity pins the
-// identity-less branch: a city with no canonical metadata, bootstrapped from the
-// prefix, must see none of the projected external target the pod inherits.
-func TestStagedCityInitClearsTheTargetWithoutCanonicalIdentity(t *testing.T) {
+// TestStagedCityInitOfANonHostedCityGetsNoLedgerTarget pins the non-hosted
+// branch: a city with no projected ledger endpoint is initialized without any
+// external target, whatever hosted selectors the session's environment holds.
+func TestStagedCityInitOfANonHostedCityGetsNoLedgerTarget(t *testing.T) {
 	city := t.TempDir()
 	env := sessionEnv(city)
-	env["GC_BEADS_PREFIX"] = "qa"
+	for _, scope := range []string{"GC_", "GC_K8S_CITY_"} {
+		delete(env, scope+"DOLT_HOST")
+		delete(env, scope+"DOLT_PORT")
+	}
 	env["GC_DOLT_USER"] = "agent"
-	env["GC_DOLT_DATABASE"] = "bd_prj_rig"
-	env["GC_BEADS_PROJECT_ID"] = "prj_rig"
-	_, effective, err := startStagedPod(t, runtime.Config{Command: "echo ready", WorkDir: city, Env: env})
+	fake, effective, err := startStagedPod(t, runtime.Config{Command: "echo ready", WorkDir: city, Env: env})
 	if err != nil {
 		t.Fatalf("Start = %v", err)
 	}
 	if effective == nil {
 		t.Fatal("staged Start did not initialize the pod city")
 	}
+	for _, flag := range []string{"--dolt-host", "--dolt-port", "--dolt-database", "--dolt-project-id"} {
+		if got := podInitOption(podCityInitArgs(t, fake), flag, ""); got != "" {
+			t.Errorf("non-hosted city init carries %s %q", flag, got)
+		}
+	}
 	for _, name := range []string{"GC_DOLT_HOST", "GC_DOLT_PORT", "GC_DOLT_USER", "GC_DOLT_DATABASE", "GC_BEADS_PROJECT_ID", "GC_BEADS_TRANSPORT", "GC_BEADS_TARGET"} {
 		if got := effective[name]; got != "" {
-			t.Errorf("identity-less city init still sees %s=%q", name, got)
+			t.Errorf("non-hosted city init still sees %s=%q", name, got)
 		}
 	}
 }
 
-// TestPrebakedBeadsPatchNeedsNoPrefix pins that a prebaked pod with a projected
-// ledger target and no issue prefix still patches the workspace's existing
-// .beads/metadata.json, and neither fails nor warns.
-func TestPrebakedBeadsPatchNeedsNoPrefix(t *testing.T) {
+// TestPrebakedBeadsPatchRunsCleanly pins that a prebaked pod with a projected
+// ledger target and its scoped identity verifies and patches the workspace's
+// existing .beads/metadata.json, and neither fails nor warns.
+func TestPrebakedBeadsPatchRunsCleanly(t *testing.T) {
 	fake := newFakeK8sOps()
 	p := newProviderWithOps(fake)
 	p.postStartSettle = 0
@@ -398,7 +480,7 @@ func TestPrebakedBeadsPatchNeedsNoPrefix(t *testing.T) {
 	p.stderr = &warnings
 	cfg := runtime.Config{Command: "echo ready", WorkDir: "/workspace", Env: sessionEnv("/workspace")}
 	if err := p.Start(context.Background(), "gc-test-agent", cfg); err != nil {
-		t.Fatalf("prebaked Start without GC_BEADS_PREFIX = %v", err)
+		t.Fatalf("prebaked Start = %v", err)
 	}
 	if warnings.Len() != 0 {
 		t.Errorf("prebaked Start warned: %s", &warnings)
@@ -471,15 +553,11 @@ func TestProjectedPodStoreRootFollowsTheSessionsBeadsScope(t *testing.T) {
 
 // TestStagedStartRepairsTheCitysLedgerForABelowCityWorker is the gate's AC4
 // shape (ga-7cavhu1b): a city agent whose work_dir is workers/probe, a projected
-// ledger target, canonical metadata at the city root, and no GC_BEADS_PREFIX.
-// The workers/probe directory holds no .beads, so a repair aimed at it can only
-// bootstrap from a prefix there is none of ("missing GC_BEADS_PREFIX and no
-// .beads/metadata.json") and the pod is removed before the agent runs. The
-// repair has to patch the city's own metadata, the ledger the worker reads.
+// ledger target, and the city as its beads scope. The workers/probe directory
+// holds no .beads of its own, so the repair has to target the city's, the
+// ledger the worker reads.
 func TestStagedStartRepairsTheCitysLedgerForABelowCityWorker(t *testing.T) {
-	const cityMeta = `{"backend":"dolt","dolt_mode":"server","dolt_database":"bd_prj_city","project_id":"prj_city"}`
 	city := t.TempDir()
-	writeCanonicalMeta(t, city, cityMeta)
 	work := filepath.Join(city, "workers", "probe")
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		t.Fatal(err)
@@ -496,30 +574,6 @@ func TestStagedStartRepairsTheCitysLedgerForABelowCityWorker(t *testing.T) {
 	}
 	if roots[0] != "/workspace" {
 		t.Errorf("in-pod .beads repair targets %q, want the city's /workspace: the below-city work dir has no .beads of its own", roots[0])
-	}
-}
-
-// TestStagedCityInitDropsAnInheritedProjectIDForADerivedDatabase pins that a
-// city whose canonical metadata names only a bd_<id> database is initialized
-// without the session's inherited project id, so gc init derives the city's
-// own id from the database instead of pairing it with another scope's.
-func TestStagedCityInitDropsAnInheritedProjectIDForADerivedDatabase(t *testing.T) {
-	city := t.TempDir()
-	writeCanonicalMeta(t, city, `{"dolt_database":"bd_prj_city"}`)
-	env := sessionEnv(city)
-	env["GC_BEADS_PROJECT_ID"] = "prj_rig"
-	_, effective, err := startStagedPod(t, runtime.Config{Command: "echo ready", WorkDir: city, Env: env})
-	if err != nil {
-		t.Fatalf("Start = %v", err)
-	}
-	if effective == nil {
-		t.Fatal("staged Start did not initialize the pod city")
-	}
-	if got := effective["GC_BEADS_PROJECT_ID"]; got != "" {
-		t.Errorf("city gc init inherited GC_BEADS_PROJECT_ID=%q, want it unset so gc init derives the city's id", got)
-	}
-	if got := effective["GC_DOLT_DATABASE"]; got != "bd_prj_city" {
-		t.Errorf("city gc init database = %q, want bd_prj_city", got)
 	}
 }
 
@@ -541,7 +595,6 @@ func TestStagedStartRepairsBeadsBeforeReleasingTheEntrypoint(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			city := t.TempDir()
-			writeCanonicalMeta(t, city, `{"backend":"dolt","dolt_mode":"server","dolt_database":"bd_prj_city","project_id":"prj_city"}`)
 			fake := newFakeK8sOps()
 			fake.execFunc = func(_ string, cmd []string) (string, error) {
 				if len(cmd) == 6 && cmd[5] == archiveExtractAck {
