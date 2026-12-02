@@ -5170,13 +5170,13 @@ func bindNamedSessionTriggerBead(store beads.Store, info session.Info, cityName 
 		return info, nil
 	}
 	if !stale {
-		// mapBdStatus folds bd's raw `blocked` into "open" (gc-4zb/#4395), so a
-		// literal status check never fires through BdStore/DoltLite/NativeDolt.
-		// IsBlocked is bd's denormalized ready-work projection and is the signal
-		// the wake side already uses for #4726. A nil projection (native DoltLite
-		// snapshots, pre-1.0.5 bd) fails open: the stamp survives one more tick
-		// rather than risking a wrong clear. The literal check stays for stores
-		// that do surface the raw status.
+		// mapBdStatus passes bd's raw `blocked` through, so the literal status
+		// check catches a parked target on every store. IsBlocked is bd's
+		// denormalized ready-work projection and is the signal the wake side
+		// already uses for #4726: it catches an open target blocked by its
+		// dependencies. A nil projection (native DoltLite snapshots, pre-1.0.5
+		// bd) fails open: the stamp survives one more tick rather than risking
+		// a wrong clear.
 		stale = target.Status == "closed" ||
 			target.Status == "blocked" ||
 			(target.IsBlocked != nil && *target.IsBlocked)
