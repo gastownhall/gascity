@@ -3165,6 +3165,13 @@ func (s *BdStore) listViaBDListFannedOutByAssignee(query ListQuery, assignees []
 // assignee fan-out above can combine several independently-predicated reads'
 // raw rows before a single applyListQuery pass runs over all of them,
 // instead of each read sorting and limiting on its own.
+//
+// An id read sends its ids as one --id= argument, at most bdListIDChunk ids
+// per bd list call, and returns the union of the chunks' rows (chunks are
+// disjoint, so no row repeats). A hard error on any chunk fails the whole
+// read with no rows, and the first chunk's partial-parse error is carried.
+// Several chunks are put back into bd's default listing order for a
+// SortDefault query, so a later Limit keeps the prefix one call would have.
 func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, error) {
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	limit := serverQuery.Limit
@@ -3212,13 +3219,45 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 	if query.SkipLabels && serverQuery.Label == "" && s.listSkipLabelsEnabled {
 		args = append(args, "--skip-labels")
 	}
-	if ids := normalizeBdListIDs(serverQuery.IDs); len(ids) > 0 {
-		args = append(args, "--id="+strings.Join(ids, ","))
+	ids := normalizeBdListIDs(serverQuery.IDs)
+	if len(ids) == 0 {
+		result, partial, err := s.runBdListRead(args)
+		if err != nil {
+			return nil, nil, fmt.Errorf("bd list: %w", err)
+		}
+		return result, partial, nil
 	}
+	chunks := slices.Collect(slices.Chunk(ids, bdListIDChunk))
+	var (
+		result  []Bead
+		partial *PartialResultError
+	)
+	for i, chunk := range chunks {
+		chunkArgs := append(slices.Clip(args), "--id="+strings.Join(chunk, ","))
+		rows, chunkPartial, err := s.runBdListRead(chunkArgs)
+		if err != nil {
+			if len(chunks) == 1 {
+				return nil, nil, fmt.Errorf("bd list: %w", err)
+			}
+			return nil, nil, fmt.Errorf("bd list (id chunk %d of %d): %w", i+1, len(chunks), err)
+		}
+		result = append(result, rows...)
+		if chunkPartial != nil && partial == nil {
+			partial = chunkPartial
+		}
+	}
+	if len(chunks) > 1 && query.Sort == SortDefault {
+		sortBeadsNativeListDefaultOrder(result)
+	}
+	return result, partial, nil
+}
 
+// runBdListRead runs one `bd list` argv and returns its rows, plus a
+// partial-parse error if parseIssuesTolerant dropped any.
+func (s *BdStore) runBdListRead(args []string) ([]Bead, *PartialResultError, error) {
 	out, err := s.runBDTransientRead(args...)
 	if err != nil {
-		return nil, nil, fmt.Errorf("bd list: %w", err)
+		return nil, nil, err
 	}
 	issues, parseErr := parseIssuesTolerant(extractJSON(out))
 	// Latched from what bd RETURNED, before applyListQuery: a store that
@@ -3235,6 +3274,13 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 	}
 	return result, nil, nil
 }
+
+// bdListIDChunk is the most ids one `bd list --id=` argument carries. A bead
+// id fits bd's VARCHAR(255) id columns, so an ASCII id plus its comma is at
+// most 256 bytes, and "--id=" plus 500 of them is at most 128,005 bytes: under
+// Linux's 131,072-byte MAX_ARG_STRLEN limit on one argv string, which would
+// otherwise refuse the exec outright.
+const bdListIDChunk = 500
 
 // normalizeBdListIDs returns ids as one `bd list --id=` value wants them:
 // each trimmed, blanks dropped, deduplicated and sorted, so the argv is
