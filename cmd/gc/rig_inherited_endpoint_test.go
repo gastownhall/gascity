@@ -154,8 +154,8 @@ func TestCanonicalScopeDoltTargetInheritedRigResolvedDataDir(t *testing.T) {
 			if !ok {
 				t.Fatalf("canonicalScopeDoltTarget(%s, %s) ok = false, want true", cityPath, rigPath)
 			}
-			if target.External || target.Host != "127.0.0.1" || target.Port != strconv.Itoa(port) {
-				t.Fatalf("target = %+v, want managed 127.0.0.1:%d", target, port)
+			if target.External || target.Host != "127.0.0.1" || target.Port != strconv.Itoa(port) || target.Database != "fe" {
+				t.Fatalf("target = %+v, want managed 127.0.0.1:%d database fe", target, port)
 			}
 		})
 	}
