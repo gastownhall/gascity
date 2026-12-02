@@ -44,6 +44,7 @@ var nativeBdMirrorPins = map[nativeBdMirrorPart]string{
 
 	// R3 recover.
 	{"dolt-fsync-stall.sh", "fsync_stall_env_ms"}:                      "17df755e6da33fb0150c53a594b598970ff4bf06f9a2461ddcd3ac7cdecb0951",
+	{"dolt-fsync-stall.sh", "fsync_stall_gc_bin"}:                      "7418bef386fc19b2a5cf448dfb4c042b4dce6850fc968846953803211369f97f",
 	{"dolt-fsync-stall.sh", "load_fsync_probe_from_gc"}:                "11fae8dcf507f132c5c3287666eccdef355ed257494a520eb2759856dca790d3",
 	{"dolt-fsync-stall.sh", "recovery_should_skip_due_to_fsync_stall"}: "ef8fadb60ad9e1dd8a661a4539f01a28417a2eb41530b69bcef18b8126f126ae",
 	{"gc-beads-bd.sh", "provider_owned_data_root"}:                     "1afe60d8955c16826a44145a11d8e938b0df62ec13dd0ac13cb2a025cdbd585d",

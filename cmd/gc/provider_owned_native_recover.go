@@ -13,20 +13,22 @@ import (
 
 // This file is the platform-neutral part of the native provider's recover:
 // the fsync-stall guard that keeps a recover from retiring a Dolt whose
-// storage is stalled. Nothing here reaches the operating system except
-// through the arguments, so Linux tests can hold it to the scripts. The
-// Windows glue in provider_owned_native_windows.go supplies the probe, the
-// environment and the retire.
+// storage is stalled. The probe, the environment text and the retire come in
+// as arguments (only recoverDataRoot looks at the file system), so Linux tests
+// can hold it to the scripts. The Windows glue in
+// provider_owned_native_windows.go supplies them.
 //
 // The script is the contract. A stalled fsync freezes Dolt, and a restart adds
 // recovery load to storage that is already stalled, so recover skips the retire
 // and still pings. On Windows the probe cannot run (internal/fsyncprobe has no
 // detached worker there), so the guard fails open with a warning on every
-// recover and the retire always goes ahead, as it did before the guard.
+// recover and the retire always goes ahead.
 //
-// Exempt on Windows: fsync_stall_gc_bin and fsync_stall_error_ms. The native
-// form calls the probe in process, so there is no gc binary to resolve, and the
-// error threshold belongs to `gc doctor`, not to recover.
+// fsync_stall_error_ms is the `gc doctor` threshold and plays no part in
+// recover, so it is not mirrored.
+
+// mirrors: dolt-fsync-stall.sh fsync_stall_gc_bin
+// Exempt on Windows: the probe runs in this process through fsyncProbeFunc, so there is no gc binary to resolve.
 
 // fsyncStallDefaultWarnMS is the stall threshold and probe bound, in
 // milliseconds, when GC_DOLT_FSYNC_WARN_MS does not hold a positive integer.
@@ -39,6 +41,8 @@ const fsyncStallDefaultWarnMS = "1000"
 //
 // mirrors: dolt-fsync-stall.sh fsync_stall_env_ms
 func fsyncStallEnvMS(value, def string) string {
+	// The script reads the variable through $(...), which drops trailing newlines.
+	value = strings.TrimRight(value, "\n")
 	if value == "" {
 		return def
 	}
@@ -57,35 +61,36 @@ func fsyncStallEnvMS(value, def string) string {
 // loadFsyncProbe mirrors load_fsync_probe_from_gc with the probe called in
 // process. The script runs `gc dolt-state fsync-probe` and reads its output;
 // this applies the same command contract to the result directly. On success it
-// reports the status and the finished time; otherwise it reports why the
-// probe gave no usable answer.
+// reports the status, the finished time and the parsed bound; otherwise it
+// reports why the probe gave no usable answer.
 //
 // mirrors: dolt-fsync-stall.sh load_fsync_probe_from_gc
-func loadFsyncProbe(dir, boundMS string, probe func(string, time.Duration) fsyncprobe.Result) (status string, fsyncMS int64, failReason string) {
+// Exempt on Windows: the probe runs in this process through fsyncProbeFunc, so there is no gc binary to resolve.
+func loadFsyncProbe(dir, boundMS string, probe func(string, time.Duration) fsyncprobe.Result) (status string, fsyncMS, bound int64, failReason string) {
 	if dir == "" {
-		return "", 0, "data directory unknown"
+		return "", 0, 0, "data directory unknown"
 	}
 	// The command rejects a bound it cannot parse or that is outside
 	// 1..maxFsyncProbeTimeoutMS, and the script reads the rejection as a
 	// failed helper.
 	bound, err := strconv.ParseInt(boundMS, 10, 64)
 	if err != nil || bound < 1 || bound > maxFsyncProbeTimeoutMS {
-		return "", 0, "probe helper failed or reported an error"
+		return "", 0, 0, "probe helper failed or reported an error"
 	}
 	res := probe(dir, time.Duration(bound)*time.Millisecond)
 	switch res.Status {
 	case fsyncprobe.StatusError:
-		return "", 0, "probe helper failed or reported an error"
+		return "", 0, 0, "probe helper failed or reported an error"
 	case fsyncprobe.StatusFinished:
 		// The command prints fsync_ms as %d and the script accepts digits only.
 		if res.FsyncMS < 0 {
-			return "", 0, "probe output did not parse"
+			return "", 0, 0, "probe output did not parse"
 		}
-		return res.Status, res.FsyncMS, ""
+		return res.Status, res.FsyncMS, bound, ""
 	case fsyncprobe.StatusUnfinished:
-		return res.Status, 0, ""
+		return res.Status, 0, bound, ""
 	default:
-		return "", 0, "probe output did not parse"
+		return "", 0, 0, "probe output did not parse"
 	}
 }
 
@@ -99,7 +104,7 @@ func loadFsyncProbe(dir, boundMS string, probe func(string, time.Duration) fsync
 // mirrors: dolt-fsync-stall.sh recovery_should_skip_due_to_fsync_stall
 func fsyncStallSkips(dir, warnText string, probe func(string, time.Duration) fsyncprobe.Result, stderr io.Writer) bool {
 	warn := fsyncStallEnvMS(warnText, fsyncStallDefaultWarnMS)
-	status, fsyncMS, reason := loadFsyncProbe(dir, warn, probe)
+	status, fsyncMS, threshold, reason := loadFsyncProbe(dir, warn, probe)
 	if reason != "" {
 		fmt.Fprintf(stderr, "warning: fsync-stall guard skipped: %s\n", reason) //nolint:errcheck // warning on stderr, as in the script
 		return false
@@ -107,8 +112,6 @@ func fsyncStallSkips(dir, warnText string, probe func(string, time.Duration) fsy
 	if status == fsyncprobe.StatusUnfinished {
 		return true
 	}
-	// loadFsyncProbe vouched for warn: a positive integer within the bound.
-	threshold, _ := strconv.ParseInt(warn, 10, 64)
 	return fsyncMS >= threshold
 }
 
