@@ -269,6 +269,8 @@ go_test(
         "testenv_import_test.go",
         "testmanager_test.go",
         "transcript_acp_compose_test.go",
+        "transcript_acp_compose_unix_test.go",
+        "transcript_acp_compose_windows_test.go",
         "transcript_acp_test.go",
         "transcript_claude_layout_test.go",
         "transcript_lookup_test.go",
