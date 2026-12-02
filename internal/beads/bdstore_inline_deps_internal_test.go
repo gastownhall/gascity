@@ -77,7 +77,12 @@ func (f *fakeBdLedger) run(_, name string, args ...string) ([]byte, error) {
 	case all && f.closedReadRefusal != "" && (args[0] == "list" || args[0] == "query"):
 		return nil, errors.New(f.closedReadRefusal)
 	case args[0] == "list":
-		return f.renderRows(func(r bdLedgerRow) bool { return !r.ephemeral && (all || !r.closed) && !r.offscope })
+		// --include-infra lifts bd list's wisps-plane suppression.
+		ids := bdListIDFilter(args)
+		includeEphemeral := slices.Contains(args, "--include-infra")
+		return f.renderRows(func(r bdLedgerRow) bool {
+			return (includeEphemeral || !r.ephemeral) && (all || !r.closed) && !r.offscope && (len(ids) == 0 || ids[r.id])
+		})
 	case args[0] == "query":
 		return f.renderRows(func(r bdLedgerRow) bool { return r.ephemeral && (all || !r.closed) && !r.offscope })
 	case args[0] == "ready":
@@ -106,6 +111,25 @@ func (f *fakeBdLedger) run(_, name string, args ...string) ([]byte, error) {
 		return f.renderDepRecords(args[2:])
 	}
 	return nil, fmt.Errorf("unexpected command: %s", joined)
+}
+
+// bdListIDFilter returns the id set a `bd list --id=a,b` argv asks for, as bd
+// reads it: split on commas, each id trimmed, blanks dropped. An empty set
+// means no id filter.
+func bdListIDFilter(args []string) map[string]bool {
+	ids := map[string]bool{}
+	for _, arg := range args {
+		v, ok := strings.CutPrefix(arg, "--id=")
+		if !ok {
+			continue
+		}
+		for _, id := range strings.Split(v, ",") {
+			if id = strings.TrimSpace(id); id != "" {
+				ids[id] = true
+			}
+		}
+	}
+	return ids
 }
 
 // applyUpdate mutates the ledger the way `bd update` does. Only the fields the
@@ -736,60 +760,54 @@ func TestCachedReadyOverBdBackingHonorsAnEvictedBlockersWorkOutcome(t *testing.T
 			stage.assertStillAnswers("after a healthy reconcile")
 
 			// The cost: the reconcile spends the one closed read the backing's
-			// own Ready spends, a `bd list --all` and its wisp-tier `bd query`.
+			// own Ready spends, a `bd list --all` bounded by the blocker ids,
+			// which answers both tiers.
 			reads := closedInclusiveReads(ledger.calls[before:reconciled])
-			if !closedReadsAreOneListAndOneQuery(reads) {
-				t.Fatalf("the reconcile spent closed reads %v, want one `bd list --all` and one `bd query --all`", reads)
+			if !closedReadsAreOneIDBoundedList(reads) {
+				t.Fatalf("the reconcile spent closed reads %v, want one `bd list --all` carrying --id=", reads)
 			}
 		})
 	}
 }
 
-// closedReadsAreOneListAndOneQuery reports whether reads are the closed-row
-// budget of one two-tier read: a `bd list --all` and a wisp-tier `bd query
-// --all`, in either order: BdStore.listTierPair issues them concurrently.
-func closedReadsAreOneListAndOneQuery(reads [][]string) bool {
-	var lists, queries int
-	for _, read := range reads {
-		switch read[1] {
-		case "list":
-			lists++
-		case "query":
-			queries++
-		}
+// closedReadsAreOneIDBoundedList reports whether reads are the closed-row
+// budget of one closed-inclusive id read: a single `bd list --all` carrying
+// --id=, which answers both tiers, so no wisp-tier `bd query --all` follows.
+func closedReadsAreOneIDBoundedList(reads [][]string) bool {
+	if len(reads) != 1 || len(reads[0]) < 2 || reads[0][1] != "list" {
+		return false
 	}
-	return len(reads) == 2 && lists == 1 && queries == 1
+	return slices.ContainsFunc(reads[0], func(arg string) bool {
+		return strings.HasPrefix(arg, "--id=") && arg != "--id="
+	})
 }
 
-// TestClosedReadsAreOneListAndOneQueryInEitherOrder pins the cost invariant
-// the cached-ready reconcile test asserts. BdStore.listTierPair runs its two
-// tier reads concurrently and the fake ledger records them under a mutex, so
-// both recorded orders are valid and neither may be a failure. The calls are
-// scripted rather than scheduled, so no case depends on goroutine timing.
-func TestClosedReadsAreOneListAndOneQueryInEitherOrder(t *testing.T) {
-	list := []string{"bd", "list", "--json", "--status=closed", "--all", "--limit=0"}
-	query := []string{"bd", "query", "--json", "ephemeral=true AND status=closed", "--all", "--limit=0"}
+// TestClosedReadsAreOneIDBoundedList pins the cost invariant the cached-ready
+// reconcile test asserts.
+func TestClosedReadsAreOneIDBoundedList(t *testing.T) {
+	list := []string{"bd", "list", "--json", "--status=closed", "--all", "--limit", "0", "--id=bd-1"}
+	unbounded := []string{"bd", "list", "--json", "--status=closed", "--all", "--limit", "0"}
+	emptyID := []string{"bd", "list", "--json", "--status=closed", "--all", "--limit", "0", "--id="}
+	query := []string{"bd", "query", "--json", "ephemeral=true AND status=closed", "--all", "--limit", "0"}
 	cases := []struct {
 		name  string
 		reads [][]string
 		want  bool
 	}{
-		{"list then query", [][]string{list, query}, true},
-		{"query then list", [][]string{query, list}, true},
+		{"one id-bounded list", [][]string{list}, true},
 		{"no reads", nil, false},
-		{"list only", [][]string{list}, false},
+		{"list without --id", [][]string{unbounded}, false},
+		{"list with an empty --id", [][]string{emptyID}, false},
+		{"list then query", [][]string{list, query}, false},
+		{"query then list", [][]string{query, list}, false},
 		{"query only", [][]string{query}, false},
 		{"duplicate list", [][]string{list, list}, false},
-		{"duplicate query", [][]string{query, query}, false},
-		{"extra list", [][]string{list, query, list}, false},
-		{"extra query", [][]string{query, list, query}, false},
-		{"extra unrelated closed read", [][]string{list, query, {"bd", "show", "--all", "bd-1"}}, false},
-		{"unrelated read in place of query", [][]string{list, {"bd", "show", "--all", "bd-1"}}, false},
+		{"unrelated closed read", [][]string{{"bd", "show", "--all", "--id=bd-1"}}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := closedReadsAreOneListAndOneQuery(tc.reads); got != tc.want {
-				t.Errorf("closedReadsAreOneListAndOneQuery(%v) = %v, want %v", tc.reads, got, tc.want)
+			if got := closedReadsAreOneIDBoundedList(tc.reads); got != tc.want {
+				t.Errorf("closedReadsAreOneIDBoundedList(%v) = %v, want %v", tc.reads, got, tc.want)
 			}
 		})
 	}
