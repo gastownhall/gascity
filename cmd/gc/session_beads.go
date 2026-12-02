@@ -2023,7 +2023,7 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 		} else if tp.InstanceName != "" && tp.InstanceName != tp.TemplateName {
 			agentName = tp.InstanceName
 		}
-		isManagedPool := origin == "ephemeral"
+		isManagedPool := templateParamsManagedPool(tp)
 		isPoolInstance := poolSlot > 0
 		// A transient pool slot is the LOGICAL instance name (tp.InstanceName,
 		// b.Metadata["agent_name"]) and never an ownership identity, so the
@@ -2087,7 +2087,7 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 				openBeads = upsertOpenSessionBead(openBeads, indexBySessionName, recovered)
 			}
 		}
-		if !exists && tp.ManualSession {
+		if !exists && tp.userOwned() {
 			// Manual entries retain sessions discovered during planning; they
 			// are not create requests. A close can win before this fresh store
 			// read. Never replace that terminal conversation with a new bead
@@ -2698,7 +2698,7 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 func syncCreateMetadata(tp TemplateParams, sn, agentName, liveHash, createState, instanceToken string, poolSlot int, now time.Time) map[string]string {
 	origin := templateParamsSessionOrigin(tp)
 	isConfiguredNamed := strings.TrimSpace(tp.ConfiguredNamedIdentity) != ""
-	isManagedPool := origin == "ephemeral"
+	isManagedPool := templateParamsManagedPool(tp)
 	isPoolInstance := poolSlot > 0
 	meta := desiredSessionIdentity(sessionIdentityInputs{
 		AgentName:         agentName,
@@ -2844,7 +2844,7 @@ func syncDesiredPoolSlots(
 
 	desiredByTemplate := make(map[string][]string)
 	for sn, tp := range desiredState {
-		if tp.ManualSession {
+		if tp.userOwned() {
 			continue
 		}
 		if strings.TrimSpace(tp.ConfiguredNamedIdentity) != "" {

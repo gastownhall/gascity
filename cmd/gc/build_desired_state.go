@@ -3878,8 +3878,9 @@ func resolveDiscoveredSessionTemplate(bp *agentBuildParams, cfg *config.City, cf
 	if err != nil {
 		return TemplateParams{}, err
 	}
-	tp.ManualSession = isManualSessionInfoForAgent(info, cfgAgent)
-	if tp.ManualSession {
+	tp.ManualSession = isManualOriginSessionInfoForAgent(info, cfgAgent)
+	tp.APICreated = isAPICreatedSessionInfo(info)
+	if tp.userOwned() {
 		if manualAlias := strings.TrimSpace(info.Alias); manualAlias != "" {
 			// Explicit aliases from `gc session new --alias ...` are
 			// user-chosen command targets and must survive controller sync.
@@ -3887,10 +3888,10 @@ func resolveDiscoveredSessionTemplate(bp *agentBuildParams, cfg *config.City, cf
 		}
 	}
 	if isEphemeralSessionInfoForAgent(info, cfgAgent) {
-		if !tp.ManualSession || strings.TrimSpace(info.Alias) == "" {
+		if !tp.userOwned() || strings.TrimSpace(info.Alias) == "" {
 			tp.Alias = ""
 		}
-		if tp.ManualSession && sessionQualifiedName != "" {
+		if tp.userOwned() && sessionQualifiedName != "" {
 			tp.InstanceName = sessionQualifiedName
 		} else {
 			tp.InstanceName = info.SessionNameMetadata
@@ -4518,7 +4519,8 @@ func realizePoolDesiredSessionsAt(
 			continue
 		}
 		if manualSession {
-			tp.ManualSession = true
+			tp.ManualSession = isManualOriginSessionInfoForAgent(sbInfo, cfgAgent)
+			tp.APICreated = isAPICreatedSessionInfo(sbInfo)
 			if manualAlias := strings.TrimSpace(sbInfo.Alias); manualAlias != "" {
 				tp.Alias = manualAlias
 			}
