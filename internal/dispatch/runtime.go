@@ -557,8 +557,9 @@ func processScopeCheck(store beads.GraphStore, bead beads.Bead, opts ProcessOpti
 	// Subject must be closed before scope-check can pass. If the subject
 	// is still open (e.g., a retry control waiting for its attempt), the
 	// scope-check is pending. This prevents passing when the attempt bead
-	// is missing or hasn't completed yet.
-	if subject.Status != "closed" {
+	// is missing or hasn't completed yet. A nested scope body closed without
+	// a verdict is pending too: its own scope's convergence records one.
+	if subject.Status != "closed" || beadmeta.ScopeBodyAwaitingVerdict(subject.Metadata) {
 		opts.tracef("scope-check bead=%s subject=%s pending status=%s", bead.ID, subject.ID, subject.Status)
 		return ControlResult{}, ErrControlPending
 	}
@@ -636,7 +637,9 @@ func loadScopeSnapshotForControl(store beads.GraphStore, rootID, scopeRef string
 //
 // The body's status comes from the snapshot the caller read in this
 // invocation. Only the control dispatcher closes a scope body, one control at
-// a time per root (ProcessControl), so the body cannot have closed since.
+// a time per root (ProcessControl), so the body cannot have closed since. A
+// body closed out of band without a gc.outcome verdict has not settled: it
+// gets the pass verdict (and the propagated metadata) recorded in place.
 func closeScopeAsPassed(store beads.GraphStore, snapshot scopeSnapshot, subject beads.Bead, opts ProcessOptions, traceID string) error {
 	return closeScopeAsPassedWith(store, snapshot, subject, opts, traceID, updateMetadataAndClose)
 }
@@ -656,7 +659,7 @@ func closeScopeAsPassedWith(store beads.GraphStore, snapshot scopeSnapshot, subj
 	if outputJSON != "" {
 		metadata[beadmeta.OutputJSONMetadataKey] = outputJSON
 	}
-	if snapshot.body.Status == "closed" {
+	if scopeBodySettled(snapshot.body) {
 		if len(metadata) == 0 {
 			return nil
 		}
@@ -668,6 +671,15 @@ func closeScopeAsPassedWith(store beads.GraphStore, snapshot scopeSnapshot, subj
 		return nil
 	}
 	metadata[beadmeta.OutcomeMetadataKey] = beadmeta.OutcomePass
+	if snapshot.body.Status == "closed" {
+		opts.tracef("scope body=%s closed without a verdict; recording outcome=%s", bodyID, beadmeta.OutcomePass)
+		if err := tracePhaseErr(opts, traceID, "record-body-verdict", func() error {
+			return store.SetMetadataBatch(bodyID, metadata)
+		}); err != nil {
+			return fmt.Errorf("%s: recording scope body verdict: %w", bodyID, err)
+		}
+		return nil
+	}
 	if err := tracePhaseErr(opts, traceID, "close-body", func() error {
 		return closeBody(store, bodyID, metadata)
 	}); err != nil {
@@ -693,6 +705,9 @@ func abortScope(store beads.GraphStore, snapshot scopeSnapshot, opts ProcessOpti
 
 func abortScopeWith(store beads.GraphStore, snapshot scopeSnapshot, opts ProcessOptions, traceID string, closeBody scopeBodyCloser) (int, error) {
 	bodyID := snapshot.body.ID
+	if snapshot.body.Status == "closed" && beadmeta.ScopeBodyAwaitingVerdict(snapshot.body.Metadata) {
+		opts.tracef("scope body=%s closed without a verdict; recording outcome=%s", bodyID, beadmeta.OutcomeFail)
+	}
 	skipped, err := tracePhase(opts, traceID, "skip-open-members", func() (int, error) {
 		return snapshot.skipOpenScopeMembers(store, traceID)
 	})
@@ -1124,7 +1139,9 @@ func preserveScopeCheckForSubject(candidate beads.Bead, deps []beads.Dep, subjec
 // unknown gc.outcome value, is treated as a failure rather than as success.
 // gc.outcome=canceled (a run canceled via POST /runs/{id}/cancel) is an
 // explicit terminal non-failure, so a canceled scope member does not drive the
-// abort-scope failure path.
+// abort-scope failure path. A scope body is fail-closed the same way: the
+// dispatcher only ever records pass, fail, skipped or canceled on one, so any
+// other verdict was written out of band and is not a pass.
 func beadOutcomeFailed(subject beads.Bead) bool {
 	onFailAbortScope := strings.TrimSpace(subject.Metadata[beadmeta.OnFailMetadataKey]) == "abort_scope"
 	if onFailAbortScope && isRetryAttemptSubject(subject) {
@@ -1134,7 +1151,9 @@ func beadOutcomeFailed(subject beads.Bead) bool {
 	if outcome == beadmeta.OutcomeFail {
 		return true
 	}
-	if !onFailAbortScope {
+	scopeBody := subject.Metadata[beadmeta.KindMetadataKey] == beadmeta.KindScope &&
+		subject.Metadata[beadmeta.ScopeRoleMetadataKey] == beadmeta.ScopeRoleBody
+	if !onFailAbortScope && !scopeBody {
 		return false
 	}
 	switch outcome {
@@ -2401,6 +2420,9 @@ func resolveBlockedOutcome(store beads.GraphStore, beadID string) (string, error
 		}
 		if blocker.Status != "closed" {
 			return "", fmt.Errorf("%w: blocker %s is still open", errFinalizePending, blocker.ID)
+		}
+		if beadmeta.ScopeBodyAwaitingVerdict(blocker.Metadata) {
+			return "", fmt.Errorf("%w: blocker %s is a scope body closed without a verdict", errFinalizePending, blocker.ID)
 		}
 		if beadOutcomeFailed(blocker) {
 			outcome = beadmeta.OutcomeFail
