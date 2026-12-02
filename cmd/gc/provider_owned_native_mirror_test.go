@@ -43,6 +43,13 @@ var nativeBdMirrorPins = map[nativeBdMirrorPart]string{
 	// R2 config reads and run-bd.
 
 	// R3 recover.
+	{"dolt-fsync-stall.sh", "fsync_stall_env_ms"}:                      "17df755e6da33fb0150c53a594b598970ff4bf06f9a2461ddcd3ac7cdecb0951",
+	{"dolt-fsync-stall.sh", "fsync_stall_gc_bin"}:                      "7418bef386fc19b2a5cf448dfb4c042b4dce6850fc968846953803211369f97f",
+	{"dolt-fsync-stall.sh", "load_fsync_probe_from_gc"}:                "11fae8dcf507f132c5c3287666eccdef355ed257494a520eb2759856dca790d3",
+	{"dolt-fsync-stall.sh", "recovery_should_skip_due_to_fsync_stall"}: "ef8fadb60ad9e1dd8a661a4539f01a28417a2eb41530b69bcef18b8126f126ae",
+	{"gc-beads-bd.sh", "provider_owned_data_root"}:                     "1afe60d8955c16826a44145a11d8e938b0df62ec13dd0ac13cb2a025cdbd585d",
+	{"gc-beads-bd.sh", "provider_owned_recover_retire"}:                "01a3d4b0c2c97bce2ebb70d4f36000ded1c7037e3afc27f4bb1355766d5da132",
+	{"gc-beads-bd.sh", "op_provider_owned_lifecycle"}:                  "753b4261fcb52613ccf6895b366b94b1e6ead1902ad45ebaf9159ad1c8f4a4f4",
 }
 
 var nativeBdMirrorPending = map[nativeBdMirrorPart]string{
@@ -54,9 +61,6 @@ var nativeBdMirrorPending = map[nativeBdMirrorPart]string{
 	{"gc-beads-bd.sh", "provider_owned_scope_is_local"}: "config reads await reconciliation",
 	{"gc-beads-bd.sh", "run_provider_owned_bd"}:         "shared-server pinning awaits reconciliation",
 	{"gc-beads-bd.sh", "scope_is_proxied"}:              "config reads await reconciliation",
-
-	// R3 recover.
-	{"gc-beads-bd.sh", "op_provider_owned_lifecycle"}: "fsync-stall handling awaits reconciliation",
 }
 
 // nativeBdMirrorMarker is a strict marker line: the whole comment, one space
@@ -424,4 +428,31 @@ func newNativeBdMirrorFixture() nativeBdMirrorFixture {
 
 func nativeBdMirrorDigest(text string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(text)))
+}
+
+// TestNativeBdRecoverMarksTheWindowsExemptParts pins the two recover parts the
+// Windows native form deliberately does not follow: each is marked and pinned,
+// and an "Exempt on Windows:" line sits directly under its marker, where a
+// later change to the script's part asks for the exemption to be decided again.
+func TestNativeBdRecoverMarksTheWindowsExemptParts(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join(repoRootForLint(t), "cmd", "gc", "provider_owned_native_recover.go"))
+	if err != nil {
+		t.Fatalf("read recover twin: %v", err)
+	}
+	lines := strings.Split(string(data), "\n")
+	for _, name := range []string{"fsync_stall_gc_bin", "load_fsync_probe_from_gc"} {
+		part := nativeBdMirrorPart{"dolt-fsync-stall.sh", name}
+		if _, ok := nativeBdMirrorPins[part]; !ok {
+			t.Errorf("%s %s: no pinned row in nativeBdMirrorPins", part.script, part.name)
+		}
+		marker := "// mirrors: " + part.script + " " + part.name
+		at := slices.Index(lines, marker)
+		if at < 0 {
+			t.Errorf("%s: no marker line in provider_owned_native_recover.go", marker)
+			continue
+		}
+		if at+1 >= len(lines) || !strings.HasPrefix(lines[at+1], "// Exempt on Windows:") {
+			t.Errorf("%s: the line directly under the marker must start with %q", marker, "// Exempt on Windows:")
+		}
+	}
 }
