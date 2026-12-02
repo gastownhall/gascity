@@ -571,6 +571,12 @@ const (
 
 	// MergeStrategyMetadataKey records the merge strategy chosen for a slung bead.
 	MergeStrategyMetadataKey = "merge_strategy"
+
+	// HaltReasonMetadataKey records, on a work bead, why its worker deliberately
+	// parked it (e.g. "base_branch_diverged"). A non-blank value means the bead
+	// is halted by its own worker and must not be served back as fresh work by
+	// the hook's candidate filter; a blank value is ordinary work.
+	HaltReasonMetadataKey = "halt_reason"
 )
 
 // Accepted MergeStrategyMetadataKey values. They are part of the bead-metadata

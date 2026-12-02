@@ -196,3 +196,30 @@ func TestFilterUnreadyHookCandidatesKeepsNonHoldLabels(t *testing.T) {
 			beadmeta.DispatchHoldLabels, got)
 	}
 }
+
+// TestFilterUnreadyHookCandidatesDropsHaltedBeads reproduces ga-eklk6l
+// (PR #8754 behavior 2): a bead whose metadata carries a non-blank
+// halt_reason was deliberately parked by its worker and must not be served
+// back by the hook as fresh work; a blank halt_reason is ordinary work.
+func TestFilterUnreadyHookCandidatesDropsHaltedBeads(t *testing.T) {
+	in := `[
+		{"id":"halted","status":"open","metadata":{"halt_reason":"base_branch_diverged"}},
+		{"id":"blank","status":"open","metadata":{"halt_reason":"  "}},
+		{"id":"plain","status":"open"}
+	]`
+	got := filterUnreadyHookCandidates(in, time.Now())
+
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(got), &rows); err != nil {
+		t.Fatalf("filtered output is not a JSON array: %v (output %q)", err, got)
+	}
+	want := []string{"blank", "plain"}
+	if len(rows) != len(want) {
+		t.Fatalf("filterUnreadyHookCandidates kept %d rows, want %d (halted bead must be dropped): %s", len(rows), len(want), got)
+	}
+	for i, id := range want {
+		if rows[i]["id"] != id {
+			t.Fatalf("row %d id = %v, want %q: %s", i, rows[i]["id"], id, got)
+		}
+	}
+}

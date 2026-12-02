@@ -1820,6 +1820,9 @@ func filterUnreadyHookCandidates(output string, now time.Time) string {
 		if isHeldHookCandidate(obj) {
 			continue
 		}
+		if isHaltedHookCandidate(obj) {
+			continue
+		}
 		// Keep assigned workflow anchors available for continuation, but never
 		// offer an unassigned structural latch as fresh worker work.
 		assignee, _ := obj["assignee"].(string)
@@ -2023,6 +2026,27 @@ func isHeldHookCandidate(item map[string]any) bool {
 	// answer with the same function, so they cannot drift from what the hook
 	// actually refuses to serve.
 	return beadmeta.HasDispatchHold(labels)
+}
+
+// isHaltedHookCandidate reports whether item's metadata carries a non-blank
+// halt_reason (beadmeta.HaltReasonMetadataKey) — a bead its own worker
+// deliberately parked with a recorded reason (ga-eklk6l, PR #8754 behavior 2).
+// The halt is data the worker wrote, not a hold label, so the ready query
+// cannot gate it on status or assignee alone; serving one back as action=work
+// makes the session re-enter the exact state it parked, ignoring the reason
+// its worker recorded. The single filter seam drops it on every hook path.
+//
+// A blank or whitespace-only value is ordinary work (the worker wrote the key
+// but cleared the halt); an absent or null metadata field means "not halted"
+// — bd omits metadata for beads that carry none — so this fails open like the
+// is_blocked projection above it.
+func isHaltedHookCandidate(item map[string]any) bool {
+	metadata, ok := item["metadata"].(map[string]any)
+	if !ok {
+		return false
+	}
+	reason, _ := metadata[beadmeta.HaltReasonMetadataKey].(string)
+	return strings.TrimSpace(reason) != ""
 }
 
 // isClosedHookCandidate reports whether item is a closed bead. Defense-in-depth
