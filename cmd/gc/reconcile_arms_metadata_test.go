@@ -592,3 +592,25 @@ func TestQueueChangedResolvedProviderSessionMetadataNilGuards(t *testing.T) {
 		t.Fatalf("nil resolution queued %v, want nothing", queued)
 	}
 }
+
+// TestDesiredRowIdentityAPICreatedKeepsEphemeralOrigin pins SESSION-RECON-015
+// on the v2 identity refresh (#6095): an API-created agent row's desired
+// identity, as one sync tick leaves the row and its desired entry, rewrites
+// neither its session_origin nor gives it pool ownership, and it is not a
+// managed pool instance.
+func TestDesiredRowIdentityAPICreatedKeepsEphemeralOrigin(t *testing.T) {
+	for _, tc := range apiCreatedTickCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			tick := runAPICreatedSyncTick(t, tc)
+			id := desiredRowIdentity(tc.cfg, tick.after, tick.info, readRefreshKeys(tick.row.Metadata))
+			for _, key := range []string{"session_origin", poolManagedMetadataKey, "pool_slot"} {
+				if v, ok := id.Meta[key]; ok {
+					t.Errorf("identity refresh writes %s=%q on an API-created row, want no write", key, v)
+				}
+			}
+			if id.ManagedPool {
+				t.Errorf("identity refresh treats an API-created row as a managed pool instance")
+			}
+		})
+	}
+}

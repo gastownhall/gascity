@@ -101,7 +101,7 @@ func desiredRowIdentity(cfg *config.City, tp TemplateParams, info session.Info, 
 	if poolSlot > 0 || tp.InstanceName != "" && tp.InstanceName != tp.TemplateName {
 		agentName = tp.InstanceName
 	}
-	managedPool, poolInstance := origin == "ephemeral", poolSlot > 0
+	managedPool, poolInstance := templateParamsManagedPool(tp), poolSlot > 0
 	transient := usesTransientPoolSlotIdentity(cfgAgent)
 	alias := strings.TrimSpace(tp.Alias)
 	if alias == "" && managedPool && poolInstance && !transient {
@@ -195,7 +195,7 @@ func desiredRowIdentity(cfg *config.City, tp TemplateParams, info session.Info, 
 		!sessionStateMayBeRunning(info.MetadataState)
 	id.Type = info.Type == "" && session.IsSessionBeadOrRepairableInfo(info)
 	// SESS-719: a pool row's slot follows the allocation's (realize).
-	if cfgAgent != nil && cfgAgent.SupportsInstanceExpansion() && !cfgAgent.UsesCanonicalSingletonPoolIdentity() && !named && !tp.ManualSession &&
+	if cfgAgent != nil && cfgAgent.SupportsInstanceExpansion() && !cfgAgent.UsesCanonicalSingletonPoolIdentity() && !named && !tp.userOwned() &&
 		tp.PoolSlot > 0 && (tp.Alias == "" || strings.TrimSpace(info.Alias) == tp.Alias) {
 		if !info.PoolManaged {
 			id.Meta[poolManagedMetadataKey] = boolMetadata(true)
