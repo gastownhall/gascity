@@ -1,8 +1,11 @@
 package contract
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -157,5 +160,85 @@ func TestResolveDoltConnectionTargetInheritedManagedRigAcceptsResolvedDataDir(t 
 				t.Fatalf("target = %+v, want 127.0.0.1:%s database fe", target, port)
 			}
 		})
+	}
+}
+
+func TestResolveDoltConnectionTargetRejectsManagedRuntimeStateWithEmptyDataDir(t *testing.T) {
+	t.Setenv(ManagedCityHostEnv, "")
+	for _, dataDir := range []string{"", "   "} {
+		t.Run(fmt.Sprintf("data_dir %q", dataDir), func(t *testing.T) {
+			fs := fsys.OSFS{}
+			city := t.TempDir()
+			writeManagedCityScope(t, city)
+			writeReachableRuntimeStateWithDataDir(t, fs, city, dataDir)
+
+			target, err := ResolveDoltConnectionTarget(fs, city, city)
+			assertManagedRuntimeUnavailable(t, target, err)
+		})
+	}
+}
+
+func TestResolveDoltConnectionTargetInheritedManagedRigRejectsWrongDataDirWithoutBindingFallback(t *testing.T) {
+	t.Setenv(ManagedCityHostEnv, "")
+	cases := map[string]func(t *testing.T) (cityRoot, dataDir string){
+		"empty data_dir": func(t *testing.T) (string, string) {
+			return t.TempDir(), ""
+		},
+		"foreign data_dir under symlinked city root": func(t *testing.T) (string, string) {
+			realRoot := evalSymlinksForTest(t, t.TempDir())
+			link := filepath.Join(t.TempDir(), "city")
+			symlinkForTest(t, realRoot, link)
+			return link, filepath.Join(evalSymlinksForTest(t, t.TempDir()), ".beads", "dolt")
+		},
+		"symlink to a foreign data dir": func(t *testing.T) (string, string) {
+			city := evalSymlinksForTest(t, t.TempDir())
+			foreign := filepath.Join(evalSymlinksForTest(t, t.TempDir()), "foreign-dolt")
+			if err := os.MkdirAll(foreign, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(t.TempDir(), "dolt-link")
+			symlinkForTest(t, foreign, link)
+			return city, link
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			fs := fsys.OSFS{}
+			city, dataDir := setup(t)
+			writeManagedCityScope(t, city)
+			writeReachableRuntimeStateWithDataDir(t, fs, city, dataDir)
+
+			rig := filepath.Join(t.TempDir(), "frontend")
+			writeCanonicalConfig(t, fs, rig, ConfigState{
+				IssuePrefix:    "fe",
+				EndpointOrigin: EndpointOriginInheritedCity,
+				EndpointStatus: EndpointStatusVerified,
+			})
+			bindingPort := listenReachablePort(t, "127.0.0.1")
+			writeRawMetadata(t, fs, rig, `{"database":"dolt","backend":"dolt","dolt_mode":"server",`+
+				`"dolt_server_host":"127.0.0.1","dolt_server_port":`+bindingPort+`,"dolt_database":"fe"}`)
+
+			cityTarget, cityErr := ResolveDoltConnectionTarget(fs, city, city)
+			assertManagedRuntimeUnavailable(t, cityTarget, cityErr)
+
+			rigTarget, rigErr := ResolveDoltConnectionTarget(fs, city, rig)
+			if rigTarget.Port == bindingPort {
+				t.Fatalf("rig target = %+v resolved bd's persisted binding on %s, want fail closed", rigTarget, bindingPort)
+			}
+			assertManagedRuntimeUnavailable(t, rigTarget, rigErr)
+		})
+	}
+}
+
+func assertManagedRuntimeUnavailable(t *testing.T, target DoltConnectionTarget, err error) {
+	t.Helper()
+	if err == nil || !errors.Is(err, ErrManagedRuntimeUnavailable) {
+		t.Fatalf("ResolveDoltConnectionTarget() error = %v, want %v", err, ErrManagedRuntimeUnavailable)
+	}
+	if !strings.Contains(err.Error(), "dolt runtime state unavailable") {
+		t.Fatalf("ResolveDoltConnectionTarget() error = %q, want dolt runtime state unavailable", err)
+	}
+	if target != (DoltConnectionTarget{}) {
+		t.Fatalf("target = %+v, want empty target", target)
 	}
 }
