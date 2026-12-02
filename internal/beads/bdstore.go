@@ -1469,26 +1469,34 @@ func isBdClaimConflictMessage(msg string) bool {
 		strings.Contains(msg, strings.ToLower(issueops.ErrNotClaimable.Error()))
 }
 
-// mapBdStatus maps bd's statuses to Gas City's 3. bd uses: open,
-// in_progress, blocked, review, testing, closed. Gas City uses:
-// open, in_progress, closed.
+// mapBdStatus maps bd's statuses onto Gas City's status vocabulary. bd uses:
+// open, in_progress, blocked, review, testing, closed (plus deferred and
+// other parked statuses). Gas City keeps "open", "in_progress", "closed" and
+// carries bd's "blocked" through, because every consumer — the wire, the
+// dashboard, guards — needs to see an explicit blocked bead as blocked. Every
+// other parked status (deferred, review, testing, hooked, pinned, custom)
+// still folds to "open": no consumer distinguishes them.
 func mapBdStatus(s string) string {
 	switch s {
 	case "closed":
 		return "closed"
 	case "in_progress":
 		return "in_progress"
+	case "blocked":
+		return "blocked"
 	default:
 		return "open"
 	}
 }
 
 // normalizedBdReadState preserves bd's status-based deferral after richer bd
-// statuses collapse to Gas City's three-state model. bd's deferred status is a
+// statuses normalize to Gas City's status model. bd's deferred status is a
 // deferral in its own right, dated or not: defer_until only says when bd's own
 // sweep may lift the deferral, and gc honors the lift once the store records
 // it. bd's ready query filters on the raw status, so a row the store still
-// records deferred is never served, whatever its date (#6207).
+// records deferred is never served, whatever its date (#6207). bd's blocked
+// status is not a deferral: it carries through Status as "blocked" (see
+// mapBdStatus) with no deferral marker.
 func normalizedBdReadState(status string) (string, bool) {
 	return mapBdStatus(status), status == "deferred"
 }

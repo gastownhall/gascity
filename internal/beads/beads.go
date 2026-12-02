@@ -127,7 +127,7 @@ var ErrBDSilentFallback = errors.New("bd silent fallback to on-disk auto-import"
 type Bead struct {
 	ID        string    `json:"id"`
 	Title     string    `json:"title"`
-	Status    string    `json:"status"`     // "open", "in_progress", "closed"
+	Status    string    `json:"status"`     // "open", "in_progress", "closed", "blocked"
 	Type      string    `json:"issue_type"` // "task" default; matches bd wire format
 	Priority  *int      `json:"priority,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
@@ -228,7 +228,7 @@ type Bead struct {
 	// forward to their close. Reopening clears it.
 	CloseReason string `json:"close_reason,omitempty"`
 	// IndefinitelyDeferred preserves bd's status-based deferral after richer
-	// statuses normalize to Gas City's three-state model. It is set whenever
+	// statuses normalize to Gas City's status model. It is set whenever
 	// the store records bd's deferred status, dated or not: defer_until only
 	// names when bd's own sweep may lift the deferral, and gc honors the lift
 	// once the store records it (#6207). Cache notifications restore
@@ -247,8 +247,8 @@ type Bead struct {
 	// decision, not a consequence of this tag.
 	IndefinitelyDeferred bool `json:"-"`
 	// SourceStatus is the status the backing store recorded, as read, before
-	// Status folded it into Gas City's three-state model: bd's blocked,
-	// deferred, review, testing, hooked and pinned all read as "open". Empty
+	// Status normalized it: bd's deferred, review, testing, hooked and pinned
+	// fold to "open", while its blocked carries through as "blocked". Empty
 	// means the store did not report one, or an explicit status transition
 	// (setBeadStatus) or an event-carried status superseded it. Like
 	// IndefinitelyDeferred it is store-internal and json:"-". CachingStore
@@ -908,8 +908,34 @@ func IsReadyCandidate(b Bead, now time.Time) bool {
 	return IsReadyCandidateForTier(b, now, TierIssues)
 }
 
+// IsOpenStatus reports whether a bead status is a member of the open set:
+// "open" itself, plus "blocked", which a read model may carry for a bead bd
+// records as blocked. Until blocked carried through, that status read as
+// "open", so a site that asks "is this work still unfinished, owned, counted
+// as open?" via IsOpenStatus keeps exactly the answer it had before.
+//
+// Comparison policy for a status read off a decoded bead (the full site
+// table lives with the change that introduced this):
+//   - IsOpenStatus for pending/liveness guards (demand, claim wait,
+//     dispatch, convergence, counts, mail, sling, parking). Blocked stays a
+//     member because it used to read "open" here.
+//   - Exact == "open" for claim questions ("may this be readied, claimed,
+//     served, re-routed now?"): bd excludes blocked from bd ready and
+//     refuses to claim it, so a pure raw open is required. Ready
+//     (IsReadyCandidateForTier), Claim, route recovery and the raw-open
+//     demand legs stay exact.
+//   - Exact for value identity: query/write inputs, Reopen short-circuits
+//     (a blocked bead reopens to "open"), the deferred encoder rewrite, and
+//     invariants on gc-created beads.
+func IsOpenStatus(s string) bool {
+	return s == "open" || s == "blocked"
+}
+
 // IsReadyCandidateForTier reports whether a bead passes the store-independent
-// Ready filters for the requested storage tier.
+// Ready filters for the requested storage tier. The status test is exact open,
+// not IsOpenStatus: bd's own ready semantics exclude a blocked bead (the
+// native store's Ready pushes bd's ready request, which filters on the raw
+// status), and a blocked bead is parked work, not offered work.
 func IsReadyCandidateForTier(b Bead, now time.Time, tier TierMode) bool {
 	switch tier {
 	case TierWisps:

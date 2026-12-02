@@ -252,7 +252,9 @@ func TestNativeDoltStoreMapsUpstreamStatusesToGasCityContract(t *testing.T) {
 		{beadslib.StatusOpen, nil, "open", false, false},
 		{beadslib.StatusInProgress, nil, "in_progress", false, false},
 		{beadslib.StatusClosed, nil, "closed", false, false},
-		{beadslib.Status("blocked"), nil, "open", false, false},
+		// bd's explicit blocked status carries through as its own status;
+		// it is open-set work (IsOpenStatus) but never folded back to open.
+		{beadslib.Status("blocked"), nil, "blocked", false, false},
 		{beadslib.Status("deferred"), nil, "open", true, true},
 		// bd's deferred status is a deferral in its own right, dated or not
 		// (#6207): the date only says when bd's sweep may lift it, so both

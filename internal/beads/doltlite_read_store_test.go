@@ -160,10 +160,11 @@ func TestDoltliteReadStoreGetReadsCloseReason(t *testing.T) {
 	}
 }
 
-// A read folds bd's richer statuses into Gas City's three and keeps the one it
-// read as SourceStatus, as BdStore and NativeDoltStore do: this store pushes a
-// named status as bd's raw one, so a cache above needs it to tell a parked row
-// from a stale one.
+// A read carries bd's blocked status through and keeps the raw one it read as
+// SourceStatus, as BdStore and NativeDoltStore do: this store pushes a named
+// status as bd's raw one, so a cache above needs it to tell a parked row from
+// a stale one. Every other parked status still folds to "open" with its raw
+// SourceStatus.
 func TestDoltliteReadStoreRecordsSourceStatus(t *testing.T) {
 	store, closeStore := newTestDoltliteReadStore(t)
 	defer closeStore()
@@ -175,7 +176,7 @@ func TestDoltliteReadStoreRecordsSourceStatus(t *testing.T) {
 	}
 
 	for _, tt := range []struct{ id, status, source string }{
-		{"gc-ready", "open", "blocked"},
+		{"gc-ready", "blocked", "blocked"},
 		{"gc-parent", "open", "open"},
 		{"gc-assigned-progress", "in_progress", "in_progress"},
 	} {
