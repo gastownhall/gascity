@@ -1047,8 +1047,8 @@ func TestCycleAliveSessionForFreshReassign_ReportsSessionReadFailure(t *testing.
 	if ran || fold != nil {
 		t.Fatalf("ran = %v, fold = %v, want false, nil", ran, fold)
 	}
-	if got := stderr.String(); !strings.Contains(got, "test-session") || !strings.Contains(got, "missing-session") {
-		t.Fatalf("stderr = %q, want session name and read error", got)
+	if got := stderr.String(); !strings.Contains(got, "reading session for fresh-cycle") || !strings.Contains(got, "test-session") || !strings.Contains(got, "missing-session") {
+		t.Fatalf("stderr = %q, want fresh-cycle read diagnostic, session name and read error", got)
 	}
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -25,9 +26,8 @@ type freshCyclePrev struct {
 	anchorMissing bool
 }
 
-// freshCycleProbe reads the fresh cycle's previous bead live over the
-// pass's work legs (readLive: the store that owns it by residency); any
-// other stop reads nothing.
+// freshCycleProbe checks the anchor over live topology legs, then reads the
+// previous bead live from its residency owner. Other stops read nothing.
 func freshCycleProbe(_ context.Context, r effectReads, v txView) (freshCyclePrev, error) {
 	if v.It.Reason != decideFreshCycle {
 		return freshCyclePrev{}, nil
@@ -35,12 +35,19 @@ func freshCycleProbe(_ context.Context, r effectReads, v txView) (freshCyclePrev
 	// Allocation is a snapshot; a burned anchor must not authorize a stop.
 	if v.Alloc != nil && v.Alloc.Snapshot != nil {
 		if e := v.Alloc.Snapshot.Entries[v.It.Key]; e != nil && e.AssignedWork != nil {
-			_, found, err := r.legs.readLive(e.AssignedWork.BeadID)
-			if err != nil {
+			if err := r.legs.unusable(); err != nil {
 				return freshCyclePrev{}, err
 			}
-			if !found {
+			anchorID := strings.TrimSpace(e.AssignedWork.BeadID)
+			if anchorID == "" {
 				return freshCyclePrev{anchorMissing: true}, nil
+			}
+			_, _, err := freshAnchorBeadTerminal(r.legs.topo, anchorID)
+			if errors.Is(err, beads.ErrNotFound) {
+				return freshCyclePrev{anchorMissing: true}, nil
+			}
+			if err != nil {
+				return freshCyclePrev{}, err
 			}
 		}
 	}

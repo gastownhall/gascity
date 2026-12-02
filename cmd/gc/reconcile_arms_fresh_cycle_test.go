@@ -301,6 +301,33 @@ func TestFreshCycleAnchorProbe(t *testing.T) {
 	}
 }
 
+func TestFreshCycleAnchorProbe_RigOnlyAnchorPastStaleCityCache(t *testing.T) {
+	env, _, _, rig, anchor := freshCycleAnchorOwnerEnv(t)
+	city := env.store.(*beads.MemStore)
+	city.HonorExplicitIDs = true
+	reproCreate(t, city, anchor)
+	cached := beads.NewCachingStore(city, nil)
+	if err := cached.PrimeActive(); err != nil {
+		t.Fatal(err)
+	}
+	if err := city.Delete(anchor.ID); err != nil {
+		t.Fatal(err)
+	}
+	rigs := map[string]beads.Store{"gascity": rig}
+	terminal, _, err := freshAnchorBeadTerminal(residencyTopologyForCity(env.city, env.cfg, cached, rigs), anchor.ID)
+	if err != nil || terminal {
+		t.Fatalf("legacy precondition: live rig anchor not seen: terminal=%v err=%v", terminal, err)
+	}
+	legs := workLegsFromCensus(env.city, env.cfg, cityWorkLeg{store: cached}, rigs)
+	c := freshCase(t)
+	c.a.Snapshot.Entries[c.k].AssignedWork = &assignedWorkView{BeadID: anchor.ID, RequiresFreshCycle: true}
+	v := txView{It: intent{Reason: decideFreshCycle, Key: c.k}, Alloc: c.a}
+	prev, err := freshCycleProbe(context.Background(), effectReads{legs: legs}, v)
+	if err != nil || prev.anchorMissing {
+		t.Errorf("v2 reports the live rig anchor missing behind the stale city cache: anchorMissing=%v err=%v", prev.anchorMissing, err)
+	}
+}
+
 type freshCycleProbeFailStore struct{ beads.Store }
 
 func (s *freshCycleProbeFailStore) Get(string) (beads.Bead, error) {
