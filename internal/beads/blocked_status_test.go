@@ -2,7 +2,10 @@ package beads_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -170,5 +173,62 @@ func TestCachingStoreBlockedRowReopensInCache(t *testing.T) {
 	}
 	if got.Status != "open" {
 		t.Fatalf("Status = %q, want open after the update", got.Status)
+	}
+}
+
+// TestBdStoreListCarriesBlockedStatus pins that a BdStore Status "blocked"
+// list asks bd for its blocked rows and returns them as blocked instead of
+// relabeling them open and filtering them back out.
+func TestBdStoreListCarriesBlockedStatus(t *testing.T) {
+	var commands []string
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		command := name + " " + strings.Join(args, " ")
+		commands = append(commands, command)
+		if !strings.HasPrefix(command, "bd list ") {
+			return nil, fmt.Errorf("unexpected command: %s", command)
+		}
+		return []byte(`[{"id":"bd-b","title":"parked","status":"blocked","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`), nil
+	}
+	store := beads.NewBdStore("/city", runner)
+
+	rows, err := store.List(beads.ListQuery{Status: "blocked", AllowScan: true})
+	if err != nil {
+		t.Fatalf("List(Status: blocked): %v", err)
+	}
+	if len(commands) != 1 || !strings.Contains(commands[0], "--status=blocked") {
+		t.Fatalf("bd commands = %q, want one bd list with --status=blocked", commands)
+	}
+	if len(rows) != 1 || rows[0].ID != "bd-b" || rows[0].Status != "blocked" {
+		t.Fatalf("List(Status: blocked) = %+v, want bd-b with status blocked", rows)
+	}
+	if rows[0].SourceStatus != "blocked" {
+		t.Fatalf("SourceStatus = %q, want bd's blocked", rows[0].SourceStatus)
+	}
+}
+
+// TestBlockedBeadEventRoundTrip pins that a blocked bead crosses the cache
+// event wire as blocked: the encoder does not rewrite it (only an
+// indefinitely deferred open bead becomes "deferred") and the decoder keeps
+// it.
+func TestBlockedBeadEventRoundTrip(t *testing.T) {
+	payload, err := beads.EncodeBeadEventPayload(beads.Bead{ID: "gc-1", Title: "parked", Status: "blocked", Type: "task"})
+	if err != nil {
+		t.Fatalf("EncodeBeadEventPayload: %v", err)
+	}
+	var wire struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(payload, &wire); err != nil {
+		t.Fatalf("decoding payload %s: %v", payload, err)
+	}
+	if wire.Status != "blocked" {
+		t.Fatalf("wire status = %q, want blocked", wire.Status)
+	}
+	got, ok := beads.DecodeBeadEventPayload(payload)
+	if !ok {
+		t.Fatalf("DecodeBeadEventPayload(%s) refused the payload", payload)
+	}
+	if got.Status != "blocked" || got.IndefinitelyDeferred {
+		t.Fatalf("decoded = status %q, IndefinitelyDeferred %v; want blocked, false", got.Status, got.IndefinitelyDeferred)
 	}
 }
