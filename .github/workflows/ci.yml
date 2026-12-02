@@ -258,8 +258,9 @@ jobs:
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          $env:CGO_ENABLED = '0'
           $log = 'windows-native.log'
-          "head=$env:PR_HEAD_SHA merge=$env:GITHUB_SHA go=$(go version) GOFLAGS=$env:GOFLAGS" | Set-Content $log
+          "head=$env:PR_HEAD_SHA merge=$env:GITHUB_SHA go=$(go version) GOFLAGS=$env:GOFLAGS cgo=$(go env CGO_ENABLED)" | Set-Content $log
           go test -v -count=1 @(Get-Content .github/windows-lane/test.txt) 2>&1 | Tee-Object -FilePath $log -Append
       - name: Retain the native Windows test log
         if: ${{ !cancelled() }}
