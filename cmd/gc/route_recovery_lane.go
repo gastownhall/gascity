@@ -835,11 +835,12 @@ func (l *routeRecoveryLane) backstopPassOnPlane(plan storeref.ResolvedPlan, reas
 // Get fan-out collapsed — one IN-list read per leg instead of one Get per bead.
 // Every guard it carried is preserved and separately pinned:
 //
-//   - Live on the open List is what makes Status:"open" mean open (gc-4zb).
-//     mapBdStatus folds bd's blocked/deferred/review/testing into "open", so a
-//     blocked bead is indistinguishable from ready work in every beads.Bead this
-//     code can read; only the backing store's raw --status=open filter excludes
-//     it, and only a Live query reaches that filter.
+//   - Live on the open List is what makes Status:"open" mean raw open
+//     (gc-4zb). The read model carries bd's blocked through as Status
+//     "blocked" but still folds deferred/review/testing into "open", and a
+//     cached Status:"open" query answers the open set with blocked riding in
+//     it (ListQuery.Matches); only the backing store's raw --status=open
+//     filter excludes both, and only a Live query reaches that filter.
 //   - The re-verify reads through the store's authoritative, cache-bypassing
 //     handle, because a plain read can return a cached bead that predates a
 //     cross-process claim (ga-bgu). A claim flips the bead to in_progress and
@@ -943,7 +944,9 @@ func (l *routeRecoveryLane) backstopLeg(leg planeLeg) routeRecoveryReport {
 //
 // Shared by every delta lane that re-verifies event-named candidates before
 // writing: a plain read can return a bead that predates a cross-process claim
-// (ga-bgu), and Live is also what makes Status:"open" mean open (gc-4zb).
+// (ga-bgu), and Live plus the exact Status compare is also what keeps this the
+// raw-open answer — blocked rides in a cached Status:"open" list as an open-set
+// member (gc-4zb).
 //
 // One query for the whole set is the point: the scan it replaces issued one Get
 // per candidate, and against a remote ledger a batch of 33 Gets is 33 sequential

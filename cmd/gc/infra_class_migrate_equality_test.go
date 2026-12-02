@@ -30,8 +30,11 @@ import (
 // IndefinitelyDeferred and SourceStatus are the two exemptions that do not carry
 // that promise: the destination cannot hold them, so bd's richer status genuinely
 // does not cross. They are exempt because comparing them would refuse every copy
-// of an infra row bd records as deferred, blocked or any other folded status
-// without preserving anything — not because the copy stays faithful. Do not cite
+// of an infra row bd records as deferred, blocked or any other status whose
+// bd-only richness never crosses — deferred/review/testing fold to Status
+// "open" on decode and blocked carries through as Status "blocked", but in
+// every case the raw SourceStatus is lost — without preserving anything — not
+// because the copy stays faithful. Do not cite
 // them as precedent for exempting a field the destination could hold.
 var beadCopyExemptFields = map[string]string{
 	"Revision": "store-internal optimistic-concurrency token. Each store mints and bumps its own; the destination's row is a fresh create, so its revision is unrelated to the source's by construction.",

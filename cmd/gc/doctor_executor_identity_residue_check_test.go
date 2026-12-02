@@ -450,7 +450,7 @@ func TestExecutorIdentityResidueCheckScansWithLiveOpenQuery(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("expected a Status=%q Live=true scan query (gc-4zb pattern: mapBdStatus folds bd's raw review/testing/blocked into \"open\", so only a Live query reaches the backing store's own raw --status=open filter that actually excludes them), got queries: %+v", "open", store.queries)
+		t.Fatalf("expected a Status=%q Live=true scan query (gc-4zb pattern: a cached Status:%q List answers the open set — deferred/review/testing fold to \"open\" on decode and blocked rides in as an open-set member — so only a Live query reaches the backing store's own raw --status=open filter that actually excludes them), got queries: %+v", "open", "open", store.queries)
 	}
 }
 

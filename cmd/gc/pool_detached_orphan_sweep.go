@@ -65,10 +65,10 @@ func sweepDetachedHandoffOrphansOnLeg(store, routeStore beads.Store, ownSessions
 		return result, nil
 	}
 	// Scan open beads for detached handoff orphans. Live is what makes
-	// Status:"open" mean open: mapBdStatus folds bd's blocked/deferred/review/
-	// testing into Gas City's three statuses, so such a bead decodes with Status
-	// "open", and a cached List (which filters the collapsed status via
-	// ListQuery.Matches) hands it back as if it were ready. Only the backing store
+	// Status:"open" mean raw open: deferred/review/testing still fold to
+	// Status "open" on decode, and blocked — which carries through as its own
+	// status — rides in a cached Status:"open" List as a member of the open set
+	// (ListQuery.Matches). Only the backing store
 	// filters on the raw status, so without Live a bead parked in bd review/
 	// testing with a pushed branch and a consumed gc.routed_to — an ordinary
 	// post-work state — is re-stamped every tick and respawns a worker that drains

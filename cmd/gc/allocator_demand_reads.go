@@ -128,8 +128,9 @@ func demandLegCache(store beads.Store) (cache *beads.CachingStore, exact bool) {
 // v2DemandReads is the v2 allocator's demand reads for one pass, at one
 // clock (now). Per read:
 //
-//   - RawOpen and ReadyAll on an exact leg: the cache's List{open}, less the
-//     rows the backing's Live "open" leaves out (beads.LiveOpenLeavesOut),
+//   - RawOpen and ReadyAll on an exact leg: the cache's List{open} narrowed to
+//     the raw answer — Status "open" exactly, less the
+//     rows the backing's Live "open" leaves out (beads.LiveOpenLeavesOut) —
 //     and its strict ReadyContext, falling back to Ready, which reads the
 //     local backing. On an exact backing the cached status is the raw status
 //     and the cached ready projection is complete.
@@ -201,17 +202,20 @@ func (r *v2DemandReads) RawOpen(store beads.Store) ([]beads.Bead, error) {
 	})
 }
 
-// exactLegRawOpen is an exact leg's raw open from its cache's open rows: those
-// rows less the ones the backing's own Live "open" leaves out
-// (beads.LiveOpenLeavesOut). It returns a new slice, since rows may alias the
-// cache.
+// exactLegRawOpen is an exact leg's raw open from its cache's open rows: the
+// rows whose Status is "open" exactly, less the ones the backing's own Live
+// "open" leaves out (beads.LiveOpenLeavesOut). The cache's List answers
+// Status:"open" as the open set, with blocked rows riding in it
+// (ListQuery.Matches), so the exact status compare is what makes this the
+// raw answer rather than the set. It returns a new slice, since rows may
+// alias the cache.
 func exactLegRawOpen(rows []beads.Bead, now time.Time) []beads.Bead {
 	if len(rows) == 0 {
 		return rows
 	}
 	out := make([]beads.Bead, 0, len(rows))
 	for _, b := range rows {
-		if !beads.LiveOpenLeavesOut(b, now) {
+		if b.Status == "open" && !beads.LiveOpenLeavesOut(b, now) {
 			out = append(out, b)
 		}
 	}

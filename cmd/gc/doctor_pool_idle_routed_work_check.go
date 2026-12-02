@@ -238,7 +238,9 @@ func (c *poolIdleRoutedWorkCheck) collectIdleInstances(store beads.Store, pools 
 // full-store scan.
 func unclaimedRoutedWork(store beads.Store, template string) ([]string, error) {
 	// Live so bd's raw --status=open filter drops blocked/deferred rows
-	// before mapBdStatus collapses them into "open" and the check reports
+	// before the read model hands them to the check — blocked as an open-set
+	// member of a cached Status:"open" list, deferred still folded to "open" —
+	// and the check reports
 	// work the instance is correct to leave alone (same tradeoff as
 	// listOpenForControllerDemandLive). FederatedReadTier because a
 	// relocated class leg answers at exactly the tier asked.

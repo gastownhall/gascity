@@ -385,7 +385,10 @@ func (g *claimStallGuard) observeWork(evt events.Event) []events.Event {
 		return nil
 	}
 	b, ok := beads.DecodeBeadEventPayload(evt.Payload)
-	if !ok || (evt.Type != events.BeadClosed && b.Status == "open") {
+	// A bead leaves the waiting state only when it leaves the open set
+	// (blocked is a member: it used to read "open" here, and a blocked bead
+	// is still routed demand no seat has answered) or closes.
+	if !ok || (evt.Type != events.BeadClosed && beads.IsOpenStatus(b.Status)) {
 		return nil
 	}
 	for name := range templates {
