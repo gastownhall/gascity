@@ -1,0 +1,226 @@
+package sling
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/runtime"
+)
+
+// holdFixture is a city with one v1 formula (holdV1Formula) and one graph.v2
+// formula (holdV2Formula) over a single memory store, so a test can sling
+// the same held bead through every launch shape the hold guard covers.
+type holdFixture struct {
+	mem  *beads.MemStore
+	deps SlingDeps
+}
+
+const (
+	holdV1Formula = "hold-v1"
+	holdV2Formula = "hold-v2"
+)
+
+func newHoldFixture(t *testing.T) holdFixture {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, holdV1Formula+".toml"), []byte(fmt.Sprintf(
+		"formula = %q\nversion = 1\n\n[[steps]]\nid = \"work\"\ntitle = \"Work\"\n", holdV1Formula)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeNamedGraphV2ConvoyFormula(t, dir, holdV2Formula)
+	cfg := graphV2SlingTestConfig(t, dir)
+	mem := beads.NewMemStore()
+	deps := withStore(testDeps(cfg, runtime.NewFake(), newFakeRunner().run), mem)
+	deps.CityPath = t.TempDir()
+	return holdFixture{mem: mem, deps: deps}
+}
+
+func (f holdFixture) create(t *testing.T, b beads.Bead) beads.Bead {
+	t.Helper()
+	if b.Status == "" {
+		b.Status = "open"
+	}
+	if b.Type == "" {
+		b.Type = "task"
+	}
+	if b.Title == "" {
+		b.Title = "work"
+	}
+	created, err := f.mem.Create(b)
+	if err != nil {
+		t.Fatalf("creating %q: %v", b.Title, err)
+	}
+	return created
+}
+
+// holdBeadState is the part of a bead a refused launch must leave alone.
+type holdBeadState struct {
+	Status   string
+	Assignee string
+	Labels   []string
+	Metadata map[string]string
+}
+
+// snapshot captures every bead in the store, closed ones included, so a test
+// can prove a refused launch wrote nothing: no new workflow root, wisp or
+// input convoy, and no source status, assignee, route or label change.
+func (f holdFixture) snapshot(t *testing.T) map[string]holdBeadState {
+	t.Helper()
+	all, err := f.mem.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
+	if err != nil {
+		t.Fatalf("listing store: %v", err)
+	}
+	out := make(map[string]holdBeadState, len(all))
+	for _, b := range all {
+		labels := slices.Clone(b.Labels)
+		slices.Sort(labels)
+		meta := map[string]string{}
+		for k, v := range b.Metadata {
+			meta[k] = v
+		}
+		out[b.ID] = holdBeadState{Status: b.Status, Assignee: b.Assignee, Labels: labels, Metadata: meta}
+	}
+	return out
+}
+
+func requireNoWrites(t *testing.T, before, after map[string]holdBeadState) {
+	t.Helper()
+	if len(after) != len(before) {
+		var added []string
+		for id := range after {
+			if _, ok := before[id]; !ok {
+				added = append(added, id)
+			}
+		}
+		t.Fatalf("refused launch changed the bead count %d -> %d (new beads %v)", len(before), len(after), added)
+	}
+	for id, was := range before {
+		if now := after[id]; !reflect.DeepEqual(was, now) {
+			t.Errorf("refused launch changed bead %s:\n before %+v\n after  %+v", id, was, now)
+		}
+	}
+}
+
+// requireHoldError asserts err is a *DispatchHoldError naming want (bead ID ->
+// canonical hold label) and that its message names each held bead.
+func requireHoldError(t *testing.T, err error, want map[string]string) {
+	t.Helper()
+	var holdErr *DispatchHoldError
+	if !errors.As(err, &holdErr) {
+		t.Fatalf("err = %v (%T), want *DispatchHoldError", err, err)
+	}
+	got := map[string]string{}
+	for _, h := range holdErr.Held {
+		got[h.BeadID] = h.Label
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("DispatchHoldError.Held = %v, want %v", got, want)
+	}
+	for id := range want {
+		if !strings.Contains(err.Error(), id) {
+			t.Errorf("error %q does not name held bead %s", err, id)
+		}
+	}
+}
+
+func holdTarget(defaultFormula string) config.Agent {
+	a := config.Agent{Name: "worker", MaxActiveSessions: intPtr(1)}
+	if defaultFormula != "" {
+		a.DefaultSlingFormula = stringPtr(defaultFormula)
+	}
+	return a
+}
+
+// TestSlingDispatchHoldSingle: a non-forced formula sling of an existing
+// bead carrying a canonical hold, through an explicit --on formula or the
+// target's default formula, v1 or graph.v2, is refused with a typed
+// *DispatchHoldError naming the bead, and nothing is written: no workflow
+// root, wisp, or synthetic input convoy is minted and the source keeps its
+// status, assignee, route and labels. An unheld bead in the same fixture
+// launches, so the refusal is the guard and not the fixture.
+func TestSlingDispatchHoldSingle(t *testing.T) {
+	holds := []struct {
+		raw, canonical string
+	}{
+		{beadmeta.HoldMayorLabel, beadmeta.HoldMayorLabel},
+		{beadmeta.HoldExternalLabel, beadmeta.HoldExternalLabel},
+		{"  Hold:External ", beadmeta.HoldExternalLabel},
+		{"HOLD:MAYOR", beadmeta.HoldMayorLabel},
+	}
+	shapes := []struct {
+		name     string
+		formula  string
+		explicit bool
+	}{
+		{"explicit v1", holdV1Formula, true},
+		{"explicit v2", holdV2Formula, true},
+		{"default v1", holdV1Formula, false},
+		{"default v2", holdV2Formula, false},
+	}
+	for _, shape := range shapes {
+		for _, hold := range holds {
+			t.Run(shape.name+"/"+strings.TrimSpace(hold.raw), func(t *testing.T) {
+				f := newHoldFixture(t)
+				held := f.create(t, beads.Bead{
+					Labels:   []string{"area:x", hold.raw},
+					Assignee: "someone",
+					Status:   "in_progress",
+					Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "elsewhere"},
+				})
+				opts := SlingOpts{BeadOrFormula: held.ID, Target: holdTarget("")}
+				if shape.explicit {
+					opts.OnFormula = shape.formula
+				} else {
+					opts.Target = holdTarget(shape.formula)
+				}
+				before := f.snapshot(t)
+				res, err := DoSling(opts, f.deps, f.deps.Store)
+				requireHoldError(t, err, map[string]string{held.ID: hold.canonical})
+				if res.WorkflowID != "" || res.WispRootID != "" {
+					t.Errorf("refused launch reported workflow %q wisp %q", res.WorkflowID, res.WispRootID)
+				}
+				requireNoWrites(t, before, f.snapshot(t))
+
+				// Control: an unheld bead launches through the same shape.
+				free := f.create(t, beads.Bead{})
+				opts.BeadOrFormula = free.ID
+				res, err = DoSling(opts, f.deps, f.deps.Store)
+				if err != nil {
+					t.Fatalf("unheld control launch: %v", err)
+				}
+				if res.WorkflowID == "" && res.WispRootID == "" {
+					t.Fatalf("unheld control launch minted nothing: %+v", res)
+				}
+			})
+		}
+	}
+}
+
+// TestSlingDispatchHoldSingleRespectsSettledIdempotency: a held bead already
+// routed to the target with a molecule attached is a settled idempotent
+// sling; the guard does not turn that no-op into an error.
+func TestSlingDispatchHoldSingleRespectsSettledIdempotency(t *testing.T) {
+	f := newHoldFixture(t)
+	held := f.create(t, beads.Bead{
+		Labels:   []string{beadmeta.HoldMayorLabel},
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+	})
+	f.create(t, beads.Bead{Type: "molecule", ParentID: held.ID})
+	opts := SlingOpts{BeadOrFormula: held.ID, Target: holdTarget(""), OnFormula: holdV1Formula, NoConvoy: true}
+	res, err := DoSling(opts, f.deps, f.deps.Store)
+	if err != nil {
+		t.Fatalf("settled idempotent sling of a held bead: %v", err)
+	}
+	if !res.Idempotent {
+		t.Fatalf("result = %+v, want Idempotent", res)
+	}
+}
