@@ -296,6 +296,41 @@ func TestBD104QueriesNeverAskForWispPlane(t *testing.T) {
 	}
 }
 
+// TestFederatedInProgressReadOmitsWispPlaneFlag pins that the federated
+// crash-recovery read never carries the bd-1.0.5 plane flag: `gc ready` already
+// lists both storage tiers, so the flag belongs to the single-store reader the
+// swap replaces, and the federated command stays what it was under either
+// compatibility: the bd-1.0.4 and bd-1.0.5 federated reads are byte-identical.
+func TestFederatedInProgressReadOmitsWispPlaneFlag(t *testing.T) {
+	bd104Federated := QueryTopology{FederatedReady: true}
+	for _, shellVar := range []string{"id", "cand"} {
+		for name, pair := range map[string][2]string{
+			"tier":       {assignedInProgressTierCommand(shellVar, bd104Federated), assignedInProgressTierCommand(shellVar, federatedTopology())},
+			"candidates": {assignedInProgressCandidatesTierCommand(shellVar, bd104Federated), assignedInProgressCandidatesTierCommand(shellVar, federatedTopology())},
+		} {
+			if pair[0] != pair[1] {
+				t.Errorf("federated %s read for $%s changed under bd-1.0.5 compatibility\n bd104=%q\n bd105=%q", name, shellVar, pair[0], pair[1])
+			}
+		}
+	}
+	for _, beads := range []BeadsConfig{{}, {BDCompatibility: BeadsBDCompatibility105}} {
+		topo := QueryTopology{Beads: beads, FederatedReady: true}
+		for _, shellVar := range []string{"id", "cand"} {
+			for name, got := range map[string]string{
+				"tier":       assignedInProgressTierCommand(shellVar, topo),
+				"candidates": assignedInProgressCandidatesTierCommand(shellVar, topo),
+			} {
+				if !strings.HasPrefix(got, `r=$(`+gcReadyCommand+` --status in_progress --assignee="$`+shellVar+`"`) {
+					t.Errorf("compat %q federated %s read for $%s does not start with the bare federated reader: %q", beads.BDCompatibility, name, shellVar, got)
+				}
+				if strings.Contains(got, "--include-ephemeral") {
+					t.Errorf("compat %q federated %s read for $%s carries the plane flag: %q", beads.BDCompatibility, name, shellVar, got)
+				}
+			}
+		}
+	}
+}
+
 // TestQueryKindsWithoutAReadyReadAreTopologyBlind states, as an assertion
 // rather than as prose, exactly which generated commands the federation swap
 // does NOT reach — and therefore what a split city still runs single-store.
