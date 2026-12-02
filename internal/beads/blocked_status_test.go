@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 )
@@ -230,5 +231,74 @@ func TestBlockedBeadEventRoundTrip(t *testing.T) {
 	}
 	if got.Status != "blocked" || got.IndefinitelyDeferred {
 		t.Fatalf("decoded = status %q, IndefinitelyDeferred %v; want blocked, false", got.Status, got.IndefinitelyDeferred)
+	}
+}
+
+// openSQLiteStatusStore opens a throwaway SQLite store closed at cleanup.
+func openSQLiteStatusStore(t *testing.T) beads.Store {
+	t.Helper()
+	store, err := beads.OpenSQLiteStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenSQLiteStore: %v", err)
+	}
+	t.Cleanup(func() {
+		if closer, ok := store.(interface{ CloseStore() error }); ok {
+			_ = closer.CloseStore()
+		}
+	})
+	return store
+}
+
+// createBlockedBead creates an unassigned, undeferred task and moves it to
+// blocked.
+func createBlockedBead(t *testing.T, store beads.Store) string {
+	t.Helper()
+	b, err := store.Create(beads.Bead{Title: "blocked task", Type: "task"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	blocked := "blocked"
+	if err := store.Update(b.ID, beads.UpdateOpts{Status: &blocked}); err != nil {
+		t.Fatalf("Update(-> blocked): %v", err)
+	}
+	return b.ID
+}
+
+// TestBlockedBeadIsNeitherReadyNorClaimable pins that joining the open set
+// does not make a blocked bead ready work or claimable: Ready and Claim keep
+// their exact raw-open guard.
+func TestBlockedBeadIsNeitherReadyNorClaimable(t *testing.T) {
+	now := time.Now().UTC()
+	if beads.IsReadyCandidateForTier(beads.Bead{ID: "gc-1", Status: "blocked", Type: "task"}, now, beads.TierIssues) {
+		t.Fatal("IsReadyCandidateForTier(blocked) = true, want false")
+	}
+
+	store := openSQLiteStatusStore(t)
+	id := createBlockedBead(t, store)
+	ready, err := store.Ready()
+	if err != nil {
+		t.Fatalf("Ready: %v", err)
+	}
+	for _, b := range ready {
+		if b.ID == id {
+			t.Fatalf("Ready returned blocked bead %s: %+v", id, b)
+		}
+	}
+
+	claimer, ok := store.(interface {
+		Claim(id, assignee string) (beads.Bead, bool, error)
+	})
+	if !ok {
+		t.Fatalf("SQLite store %T has no Claim", store)
+	}
+	if _, claimed, err := claimer.Claim(id, "worker-1"); err != nil || claimed {
+		t.Fatalf("Claim(blocked) = claimed %v, err %v; want refused without error", claimed, err)
+	}
+	got, err := store.Get(id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Status != "blocked" || got.Assignee != "" {
+		t.Fatalf("after refused claim: status %q assignee %q, want blocked and unassigned", got.Status, got.Assignee)
 	}
 }
