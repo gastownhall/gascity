@@ -242,10 +242,14 @@ min_active_sessions = 0
 
 	wispRoots := func(dir string) []beads.Bead {
 		t.Helper()
-		store, err := openStoreAtForCity(dir, cityDir)
+		work, err := openStoreAtForCity(dir, cityDir)
 		if err != nil {
 			t.Fatalf("openStoreAtForCity(%s): %v", dir, err)
 		}
+		// A wisp root is a graph-class row: read it through the scope's graph
+		// class store, as production resolves it, not through the work handle,
+		// which hides infrastructure rows on a split city.
+		store := resolveClassStore(cliStorageRoutes(cityDir), work, nil, cityDir, config.BeadClassGraph, nil)
 		all, err := store.List(beads.ListQuery{AllowScan: true})
 		if err != nil {
 			t.Fatalf("list %s: %v", dir, err)
