@@ -77,10 +77,10 @@ func guardedSessionHistoryCommit(t *testing.T, f *guardedFixture) {
 	if record.Ephemeral || record.NoHistory {
 		t.Fatalf("journal record changed the requested retained storage tier: %+v", record)
 	}
-	// A lost acknowledgement can be resolved by the stable record ID. Replay
-	// never mints again or consumes another cursor value.
-	if _, err := f.batcher.ApplyGuarded(t.Context(), batch); !errors.Is(err, beads.ErrAlreadyExists) {
-		t.Fatalf("replay: %v, want already exists", err)
+	// A lost acknowledgement is resolved by reading the stable record ID, not
+	// by the error kind. Replay never mints again or consumes another cursor.
+	if _, err := f.batcher.ApplyGuarded(t.Context(), batch); !errors.Is(err, beads.ErrAlreadyExists) && !beads.IsPreconditionFailed(err) {
+		t.Fatalf("replay: %v, want already exists or precondition failure", err)
 	}
 	f.wantUnchanged(writtenSession, writtenCursor, record)
 	// Session/wisp cleanup does not remove retained journal rows or cursors.

@@ -38,9 +38,9 @@ type GuardedBatcher interface {
 	//
 	// Those refusals, and ErrGuardedBatchUnsupported, wrote nothing. Any other
 	// error (a dropped connection, a failed save, a context canceled mid-write)
-	// may or may not have committed: re-read the rows before retrying, since a
-	// committed batch replayed refuses its own pinned creates with
-	// ErrAlreadyExists.
+	// may or may not have committed: re-read the rows before retrying. A
+	// committed replay may refuse on a pinned create or a guarded update,
+	// depending on the backend's item refusal ordering described above.
 	ApplyGuarded(ctx context.Context, b GuardedBatch) (GuardedResult, error)
 }
 
