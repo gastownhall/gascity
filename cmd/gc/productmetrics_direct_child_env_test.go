@@ -74,7 +74,7 @@ func TestProductMetricsDirectChildEnvHookWorkQuery(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		_, err = shellWorkQueryWithEnv(shellquote.Quote(binary), "", nil)
+		_, err = shellWorkQueryWithEnv(platformCommand(shellquote.Quote(binary), "& "+psLiteral(binary)), "", nil)
 		return err
 	})
 	assertProductMetricsDirectChildEnv(t, entries)
@@ -120,6 +120,17 @@ func TestProductMetricsDirectChildEnvGitHubNudge(t *testing.T) {
 }
 
 func TestProductMetricsDirectChildEnvNudgePoller(t *testing.T) {
+	// The poller is this binary re-executed, which under go test is the test
+	// binary the guard refuses. This child is safe to start: the spy variable
+	// captureProductMetricsDirectChildEnv sets makes TestMain turn it into the
+	// environment spy, which exits before any test runs. So the guard is lifted
+	// only while that variable is set.
+	// TestEnsureNudgePollerRefusesToReExecuteATestBinary pins the guard itself.
+	guard := nudgePollerIsGoTestExecutable
+	t.Cleanup(func() { nudgePollerIsGoTestExecutable = guard })
+	nudgePollerIsGoTestExecutable = func(path string) bool {
+		return os.Getenv(productMetricsDirectChildEnvSpyPath) == "" && guard(path)
+	}
 	entries := captureProductMetricsDirectChildEnv(t, func() error {
 		return ensureNudgePoller(t.TempDir(), "worker", "session-worker")
 	})
@@ -130,6 +141,16 @@ func captureProductMetricsDirectChildEnv(t *testing.T, invoke func() error) []st
 	t.Helper()
 	snapshot := filepath.Join(t.TempDir(), "child.env")
 	t.Setenv(productMetricsDirectChildEnvSpyPath, snapshot)
+	// The spy child is this test binary re-executed, so internal/testenv's
+	// init() scrub runs before the spy reads its environment — and
+	// UsageMetricsDisableEnv is a leak vector there (an ambient value silently
+	// flips the productmetrics projection). Declare it as passthrough so the
+	// value production code deliberately seeded is what the spy sees; without
+	// this the assertion reads an empty value and mistakes the scrub for
+	// missing seeding. Named by literal: importing internal/testenv outside
+	// the generated testenv_import_test.go is a stray import the package's own
+	// lint rejects.
+	t.Setenv("GC_TESTENV_PASSTHROUGH", execenv.UsageMetricsDisableEnv)
 	t.Setenv(execenv.UsageMetricsDisableEnv, "0")
 	t.Setenv("BD_DISABLE_METRICS", "keep-beads-setting")
 	t.Setenv("OTEL_SERVICE_NAME", "keep-otel-setting")

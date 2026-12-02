@@ -8,14 +8,14 @@ import (
 )
 
 var expectedWalkthroughURLs = map[string]string{
-	"bd_op_init_timeout":   "https://docs.gascityhall.com/troubleshooting/gc-start-walkthrough#bd-op-init-timeout",
-	"pack_schema_mismatch": "https://docs.gascityhall.com/troubleshooting/gc-start-walkthrough#pack-schema-mismatch",
-	"duplicate_name_v1v2":  "https://docs.gascityhall.com/troubleshooting/gc-start-walkthrough#duplicate-name",
-	"duplicate_name_other": "https://docs.gascityhall.com/troubleshooting/gc-start-walkthrough#duplicate-name",
-	"unknown_field":        "https://docs.gascityhall.com/troubleshooting/gc-start-walkthrough#unknown-field-agent-pool",
-	"rig_path_required":    "https://docs.gascityhall.com/troubleshooting/gc-start-walkthrough#rig-path-required",
-	"template_not_found":   "https://docs.gascityhall.com/troubleshooting/gc-start-walkthrough#template-not-found",
-	"duplicate_identity":   "https://docs.gascityhall.com/troubleshooting/gc-start-walkthrough#duplicate-identity",
+	"bd_op_init_timeout":   "https://docs.gascity.com/troubleshooting/gc-start-walkthrough#bd-op-init-timeout",
+	"pack_schema_mismatch": "https://docs.gascity.com/troubleshooting/gc-start-walkthrough#pack-schema-mismatch",
+	"duplicate_name_v1v2":  "https://docs.gascity.com/troubleshooting/gc-start-walkthrough#duplicate-name",
+	"duplicate_name_other": "https://docs.gascity.com/troubleshooting/gc-start-walkthrough#duplicate-name",
+	"unknown_field":        "https://docs.gascity.com/troubleshooting/gc-start-walkthrough#unknown-field-agent-pool",
+	"rig_path_required":    "https://docs.gascity.com/troubleshooting/gc-start-walkthrough#rig-path-required",
+	"template_not_found":   "https://docs.gascity.com/troubleshooting/gc-start-walkthrough#template-not-found",
+	"duplicate_identity":   "https://docs.gascity.com/troubleshooting/gc-start-walkthrough#duplicate-identity",
 }
 
 func TestWalkthroughURLsMatchContract(t *testing.T) {
@@ -45,9 +45,16 @@ func TestWalkthroughURLStringsStayInContractFile(t *testing.T) {
 			case ".git", ".gc", "node_modules":
 				return filepath.SkipDir
 			}
-			// Skip git worktrees embedded in the repo (have a .git file, not dir).
-			if fi, serr := os.Stat(filepath.Join(path, ".git")); serr == nil && !fi.IsDir() {
-				return filepath.SkipDir
+			// Skip git worktrees embedded in the repo (have a .git file, not
+			// dir) — but never apply this to root itself. gc agent sessions run
+			// from inside a worktree, so root legitimately has a .git file
+			// rather than a .git directory; skipping on that condition here
+			// would SkipDir the walk's very first entry and silently visit
+			// zero files.
+			if path != root {
+				if fi, serr := os.Stat(filepath.Join(path, ".git")); serr == nil && !fi.IsDir() {
+					return filepath.SkipDir
+				}
 			}
 			return nil
 		}

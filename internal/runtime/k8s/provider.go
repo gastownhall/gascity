@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -20,7 +21,9 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	execerr "k8s.io/client-go/util/exec"
 
+	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
 // Compile-time interface checks.
@@ -45,12 +48,27 @@ type Provider struct {
 	memLimit           string
 	serviceAccount     string              // pod service account name (GC_K8S_SERVICE_ACCOUNT)
 	prebaked           bool                // skip staging + init container for prebaked images
+	podSecurity        PodSecurityConfig   // optional pod-level UID/GID/fsGroup
+	cityName           string              // the controller's city name, for the pod's remote-stage record
 	nodeSelector       map[string]string   // GC_K8S_NODE_SELECTOR (JSON)
 	tolerations        []corev1.Toleration // GC_K8S_TOLERATIONS (JSON)
 	affinity           *corev1.Affinity    // GC_K8S_AFFINITY (JSON)
 	priorityClassName  string              // GC_K8S_PRIORITY_CLASS_NAME
-	postStartSettle    time.Duration       // settle time before post-start liveness check
-	stderr             io.Writer           // warning output (default os.Stderr)
+	secretEnv          []runtime.K8sSecretEnv
+	secretMounts       []runtime.K8sSecretMount
+	postStartSettle    time.Duration      // settle time before post-start liveness check
+	stderr             io.Writer          // warning output (default os.Stderr)
+	pokes              runtime.PokeLedger // gc's own input, discounted from GetLastActivity
+	now                func() time.Time   // the poke ledger's clock; nil is time.Now
+}
+
+// PodSecurityConfig supplies optional numeric identities for generated agent
+// pods. Unset fields are left to the image or Kubernetes admission policy.
+// Gas City does not allocate UIDs.
+type PodSecurityConfig struct {
+	RunAsUser  *int64
+	RunAsGroup *int64
+	FSGroup    *int64
 }
 
 type schedulingFields struct {
@@ -68,6 +86,7 @@ type schedulingFields struct {
 //   - GC_K8S_SERVICE_ACCOUNT — pod service account name (default: namespace default)
 //   - GC_K8S_CPU_REQUEST, GC_K8S_MEM_REQUEST — resource requests
 //   - GC_K8S_CPU_LIMIT, GC_K8S_MEM_LIMIT — resource limits
+//   - GC_K8S_RUN_AS_USER, GC_K8S_RUN_AS_GROUP, GC_K8S_FS_GROUP — optional pod identity overrides
 //
 // The in-cluster Dolt service alias defaults to the provider defaults
 // (dolt.gc.svc.cluster.local:3307). Pods receive projected GC_DOLT_* env;
@@ -77,6 +96,19 @@ type schedulingFields struct {
 // Uses rest.InClusterConfig() when running in a pod, falls back to
 // clientcmd.BuildConfigFromFlags() for local development.
 func NewProvider() (*Provider, error) {
+	return NewProviderWithConfig(PodSecurityConfig{}, nil, nil)
+}
+
+// NewProviderWithConfig creates a K8s session provider using optional pod
+// identity values from config and optional, configuration-backed Kubernetes
+// Secret projections. GC_K8S_RUN_AS_USER, GC_K8S_RUN_AS_GROUP, and
+// GC_K8S_FS_GROUP override their corresponding config values when set; the
+// other GC_K8S_* environment settings retain their normal behavior.
+func NewProviderWithConfig(config PodSecurityConfig, secretEnv []runtime.K8sSecretEnv, secretMounts []runtime.K8sSecretMount) (*Provider, error) {
+	podSecurity, err := resolvePodSecurityConfig(config)
+	if err != nil {
+		return nil, err
+	}
 	namespace := envOrDefault("GC_K8S_NAMESPACE", "gc")
 	image := os.Getenv("GC_K8S_IMAGE")
 	k8sContext := os.Getenv("GC_K8S_CONTEXT")
@@ -118,13 +150,65 @@ func NewProvider() (*Provider, error) {
 		memLimit:           envOrDefault("GC_K8S_MEM_LIMIT", "4Gi"),
 		serviceAccount:     os.Getenv("GC_K8S_SERVICE_ACCOUNT"),
 		prebaked:           os.Getenv("GC_K8S_PREBAKED") == "true",
+		podSecurity:        podSecurity,
 		postStartSettle:    3 * time.Second,
 		stderr:             os.Stderr,
 		nodeSelector:       scheduling.nodeSelector,
 		tolerations:        scheduling.tolerations,
 		affinity:           scheduling.affinity,
 		priorityClassName:  scheduling.priorityClassName,
+		secretEnv:          append([]runtime.K8sSecretEnv(nil), secretEnv...),
+		secretMounts:       append([]runtime.K8sSecretMount(nil), secretMounts...),
 	}, nil
+}
+
+func resolvePodSecurityConfig(config PodSecurityConfig) (PodSecurityConfig, error) {
+	runAsUser, err := resolvePodID(
+		"GC_K8S_RUN_AS_USER", "session.k8s.run_as_user", config.RunAsUser,
+		os.Getenv("GC_K8S_RUN_AS_USER"), 1,
+	)
+	if err != nil {
+		return PodSecurityConfig{}, err
+	}
+	runAsGroup, err := resolvePodID(
+		"GC_K8S_RUN_AS_GROUP", "session.k8s.run_as_group", config.RunAsGroup,
+		os.Getenv("GC_K8S_RUN_AS_GROUP"), 0,
+	)
+	if err != nil {
+		return PodSecurityConfig{}, err
+	}
+	fsGroup, err := resolvePodID(
+		"GC_K8S_FS_GROUP", "session.k8s.fs_group", config.FSGroup,
+		os.Getenv("GC_K8S_FS_GROUP"), 0,
+	)
+	if err != nil {
+		return PodSecurityConfig{}, err
+	}
+	return PodSecurityConfig{RunAsUser: runAsUser, RunAsGroup: runAsGroup, FSGroup: fsGroup}, nil
+}
+
+func resolvePodID(envName, configName string, configured *int64, envValue string, minimum int64) (*int64, error) {
+	value := configured
+	source := configName
+	if raw := strings.TrimSpace(envValue); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("parsing %s %q as an integer: %w", envName, raw, err)
+		}
+		value = &parsed
+		source = envName
+	}
+	if value == nil {
+		return nil, nil
+	}
+	if *value < minimum {
+		if minimum == 1 {
+			return nil, fmt.Errorf("%s must be greater than zero", source)
+		}
+		return nil, fmt.Errorf("%s must not be negative", source)
+	}
+	resolved := *value
+	return &resolved, nil
 }
 
 func parseSchedulingEnv() (schedulingFields, error) {
@@ -169,6 +253,25 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	if p.image == "" {
 		return fmt.Errorf("starting session %q: GC_K8S_IMAGE is required", name)
 	}
+	// Template resolution gives every pod session a store root. A managed session
+	// without one came from a start with only partial hints, such as a client
+	// delivering input while the controller recycles it. Its pod could not find
+	// its store, so refuse and leave the start to the controller.
+	if strings.TrimSpace(cfg.Env["GC_SESSION_ID"]) != "" && strings.TrimSpace(cfg.Env["GC_STORE_ROOT"]) == "" {
+		return fmt.Errorf("starting session %q: no resolved store root; the controller must start this session: %w", name, runtime.ErrSessionNotFound)
+	}
+	if _, err := resolvePodHostedDoltIdentity(cfg.Env, "", p.managedServiceHost, p.managedServicePort); err != nil {
+		return fmt.Errorf("resolving scoped store identity for session %q: %w", name, err)
+	}
+	ctrlCity := controllerCityPath(cfg.Env)
+	var cityIdentity *podHostedDoltIdentity
+	if !p.prebaked && ctrlCity != "" {
+		identity, err := resolvePodHostedDoltIdentity(cfg.Env, "GC_K8S_CITY_", p.managedServiceHost, p.managedServicePort)
+		if err != nil {
+			return fmt.Errorf("resolving City store identity for session %q: %w", name, err)
+		}
+		cityIdentity = identity
+	}
 	podName := SanitizeName(name)
 	label := SanitizeLabel(name)
 
@@ -177,19 +280,29 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	if err == nil && len(existing) > 0 {
 		pod := &existing[0]
 		if pod.Status.Phase == corev1.PodRunning {
-			// Check if tmux is alive — stale pod detection.
-			_, tmuxErr := p.ops.execInPod(ctx, pod.Name, "agent",
-				[]string{"tmux", "has-session", "-t", tmuxSession}, nil)
-			if tmuxErr == nil {
+			// Stale-pod detection: is the session's tmux server alive?
+			alive, definitive, probeErr := p.probeTmuxLiveness(ctx, pod)
+			if alive {
 				return fmt.Errorf("%w: session %q (pod: %s)", runtime.ErrSessionExists, name, pod.Name)
 			}
-			// tmux dead — but if the pod is young, workspace init may still
-			// be blocking the tmux server from starting. Don't delete pods
-			// that are still within the startup window.
+			// tmux not answering — but if the pod is young, workspace init may
+			// still be blocking the tmux server from starting. Don't delete
+			// pods that are still within the startup window.
 			if time.Since(pod.CreationTimestamp.Time) < startupGracePeriod {
 				return fmt.Errorf("%w: session %q (pod: %s)", runtime.ErrSessionInitializing, name, pod.Name)
 			}
-			// Stale pod — tmux dead and past grace period, recreate.
+			if !definitive {
+				// Past the grace period the next statement deletes this pod.
+				// Only a probe that actually ran inside the container may
+				// authorize that: an apiserver or kubelet transport failure
+				// says nothing about tmux, and treating it as a negative
+				// destroys a live agent's box and the work in it. Report the
+				// established "I could not tell" signal so the caller defers
+				// instead of recreating.
+				return fmt.Errorf("%w: tmux liveness probe for session %q (pod: %s) could not answer: %w",
+					runtime.ErrRuntimeUnavailable, name, pod.Name, probeErr)
+			}
+			// Stale pod — tmux definitively dead and past grace period, recreate.
 		}
 		// Clean up existing pod.
 		_ = p.ops.deletePod(ctx, pod.Name, 5)
@@ -215,15 +328,17 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		_ = p.ops.deletePod(cleanupCtx, podName, 5)
 	}
 
-	ctrlCity := cfg.Env["GC_CITY"]
+	workDirStaged := false
 
 	if !p.prebaked {
 		// Stage files via init container if needed.
 		if needsStaging(cfg, ctrlCity) {
-			if err := stageFiles(ctx, p.ops, podName, cfg, ctrlCity, p.stderr); err != nil {
+			staged, err := stageFiles(ctx, p.ops, podName, cfg, ctrlCity, p.stderr)
+			if err != nil {
 				cleanup("staging failed")
 				return fmt.Errorf("staging files for session %q: %w", name, err)
 			}
+			workDirStaged = staged
 		}
 	}
 
@@ -236,23 +351,47 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	if !p.prebaked {
 		// Initialize the city inside the pod.
 		if ctrlCity != "" {
-			if err := initCityInPod(ctx, p.ops, podName, ctrlCity); err != nil {
-				fmt.Fprintf(p.stderr, "gc: warning: initCityInPod for %s: %v\n", podName, err) //nolint:errcheck
+			skipRel := cityTemplateSkipRel(workDirStaged, ctrlCity, cfg.WorkDir)
+			if err := initCityInPod(ctx, p.ops, podName, ctrlCity, skipRel, cityIdentity); err != nil {
+				cleanup("City initialization failed")
+				return fmt.Errorf("initializing City in pod for session %q: %w", name, err)
 			}
-		}
-
-		// Signal entrypoint to proceed.
-		if _, err := p.ops.execInPod(ctx, podName, "agent",
-			[]string{"touch", "/workspace/.gc-workspace-ready"}, nil); err != nil {
-			fmt.Fprintf(p.stderr, "gc: warning: touch .gc-workspace-ready in %s: %v\n", podName, err) //nolint:errcheck
 		}
 	}
 
-	// Ensure .beads/ inside the pod. This remains warning-only so older staged
-	// or prebaked workspaces can self-heal instead of failing session startup.
+	// Record the pod as a remote stage of the controller's city, staged and
+	// prebaked alike (S5-A): on a split city its infrastructure-class
+	// commands then refuse instead of creating a pod-local empty binding. A
+	// direct write, so it works whatever gc the pod image carries. The pod
+	// spec's remote-stage environment already covers the processes started
+	// from it (remoteStageEnv); the record is the durable copy, and the only
+	// cover for a process started with a cleared environment. Failing to write it fails the start: a pod that cannot be
+	// marked is not one this controller hands work to.
+	if ctrlCity != "" {
+		if err := writeRemoteStageInPod(ctx, p.ops, podName, p.cityName, ctrlCity); err != nil {
+			cleanup("remote stage record")
+			return fmt.Errorf("recording pod %q as a remote stage of city %s (%s): %w; the pod was removed rather than run unmarked", podName, remoteStageCityName(p.cityName, ctrlCity), ctrlCity, err)
+		}
+	}
+
+	// The selected scope's hosted identity must be initialized and verified
+	// before the entrypoint can run pre_start or start tmux.
 	podWorkDir := projectedPodWorkDir(cfg)
 	if err := initBeadsInPod(ctx, p.ops, podName, cfg, podWorkDir, p.managedServiceHost, p.managedServicePort); err != nil {
-		fmt.Fprintf(p.stderr, "gc: warning: initBeadsInPod for %s: %v\n", podName, err) //nolint:errcheck
+		cleanup("scoped beads initialization failed")
+		return fmt.Errorf("initializing scoped beads in pod for session %q: %w", name, err)
+	}
+
+	if !p.prebaked {
+		if _, err := p.ops.execInPod(ctx, podName, "agent",
+			[]string{"touch", "/workspace/.gc-workspace-ready"}, nil); err != nil {
+			cleanup("workspace readiness signal failed")
+			return fmt.Errorf("signaling workspace ready for session %q: %w", name, err)
+		}
+	} else if _, err := p.ops.execInPod(ctx, podName, "agent",
+		[]string{"touch", pod.Annotations[storeReadyMarkerAnnotation]}, nil); err != nil {
+		cleanup("store readiness signal failed")
+		return fmt.Errorf("signaling store ready for session %q: %w", name, err)
 	}
 
 	// Wait for tmux session.
@@ -309,9 +448,11 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 // entrypoint launches the agent) and Relaunch (after the respawn). k8s does not
 // run SessionLive (RunLive is a no-op), matching the pre-un-weld behavior.
 func (p *Provider) runPodPostLaunchSetup(ctx context.Context, podName string, cfg runtime.Config) {
-	// Enable pane logging for diagnostics.
+	// Enable pane logging for diagnostics. No -o: the pipe survives
+	// respawn-pane -k, and -o would toggle it off on every other Relaunch;
+	// plain pipe-pane replaces any existing pipe, so this is idempotent.
 	_, _ = p.ops.execInPod(ctx, podName, "agent",
-		[]string{"tmux", "pipe-pane", "-t", tmuxSession, "-o", "cat >> /tmp/agent-output.log"}, nil)
+		[]string{"tmux", "pipe-pane", "-t", tmuxSession, "cat >> /tmp/agent-output.log"}, nil)
 
 	// Run session_setup commands inside the pod.
 	for _, cmd := range cfg.SessionSetup {
@@ -346,8 +487,10 @@ func (p *Provider) runPodPostLaunchSetup(ctx context.Context, podName string, cf
 // it does NOT recreate the pod here). Staging, city/beads init, and PreStart are
 // NOT re-run here (k8s treats PreStart as provision-half); env is provision-half
 // too (set in the pod spec at create time, not re-injected — respawn-pane carries
-// no env). NOTE: tmux diverges — as of the relaunch pre_start fix it re-runs
-// PreStart on Relaunch (launch-half), while k8s and ssh intentionally do not.
+// no env). The remote-stage record is the exception: it is written again before
+// the respawn, so a warm pod an older provider created is marked too. NOTE: tmux
+// diverges — as of the relaunch pre_start fix it re-runs PreStart on Relaunch
+// (launch-half), while k8s and ssh intentionally do not.
 //
 // CAVEAT (unverified on a real cluster — see the B3 design doc): for
 // LINUX_USERNAME pods the entrypoint runs tmux under `su - <user>`, so the
@@ -369,9 +512,20 @@ func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config
 		return fmt.Errorf("%w: session %q (pod %s has no live tmux session)", runtime.ErrSessionNotFound, name, podName)
 	}
 
+	// Record the warm pod as a remote stage before the agent respawns, as
+	// Start does before its ready sentinel (S5-A): a pod an older provider
+	// created carries neither the record nor the pod-spec environment, and
+	// the respawned agent must not run unmarked. A failed write fails the
+	// relaunch rather than respawning into an unmarked pod.
+	if ctrlCity := cfg.Env["GC_CITY"]; ctrlCity != "" {
+		if err := writeRemoteStageInPod(ctx, p.ops, podName, p.cityName, ctrlCity); err != nil {
+			return fmt.Errorf("k8s relaunch %q: recording pod %q as a remote stage of city %s (%s): %w; the agent was not respawned", name, podName, remoteStageCityName(p.cityName, ctrlCity), ctrlCity, err)
+		}
+	}
+
 	// Respawn the agent in the warm "main" session.
 	if _, err := p.ops.execInPod(ctx, podName, "agent",
-		[]string{"sh", "-c", buildRespawnCommand(cfg)}, nil); err != nil {
+		buildRespawnCommand(cfg), nil); err != nil {
 		return fmt.Errorf("k8s relaunch %q: respawn-pane: %w", name, err)
 	}
 
@@ -531,16 +685,48 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 
 // Nudge types a message into the tmux session followed by Enter.
 // Uses -l (literal mode) so tmux key names in the message text are not
-// interpreted as keystrokes. Content blocks are flattened to text.
+// interpreted as keystrokes. Content blocks are flattened to text. The
+// delivery is a poke whose keystroke echo GetLastActivity discounts (see
+// [Provider.poke]).
 func (p *Provider) Nudge(name string, content []runtime.ContentBlock) error {
-	_ = p.carrier().Nudge(context.Background(), name, content) // best-effort
+	ctx := context.Background()
+	return p.poke(ctx, name, func() error { return p.carrier().Nudge(ctx, name, content) })
+}
+
+// SendKeys sends bare keystrokes to the tmux session, as a poke whose
+// keystroke echo GetLastActivity discounts (see [Provider.poke]).
+// Best-effort on a missing session (contract: no-op), but a genuine
+// transport failure to a live pod is propagated (#4389).
+func (p *Provider) SendKeys(name string, keys ...string) error {
+	ctx := context.Background()
+	if err := p.poke(ctx, name, func() error { return p.carrier().SendKeys(ctx, name, keys...) }); err != nil && !errors.Is(err, runtime.ErrSessionNotFound) {
+		return err
+	}
 	return nil
 }
 
-// SendKeys sends bare keystrokes to the tmux session.
-func (p *Provider) SendKeys(name string, keys ...string) error {
-	_ = p.carrier().SendKeys(context.Background(), name, keys...) // best-effort
+// poke runs send, gc's own input to the session, and records it in the poke
+// ledger: tmux counts gc's keystrokes as window activity even when the agent
+// never answers, so GetLastActivity discounts their echo. The session's raw
+// activity is read before send types anything, the genuine baseline, and
+// again once send has delivered, the echo: the pod stamps both on its own
+// clock, so the echo is matched there and only the grace runs on the
+// provider's ([runtime.PokeLedger]).
+func (p *Provider) poke(ctx context.Context, name string, send func() error) error {
+	commit := p.pokes.Begin(name, p.rawActivity(ctx, name))
+	if err := send(); err != nil {
+		return err
+	}
+	commit(p.clock(), p.rawActivity(ctx, name))
 	return nil
+}
+
+// clock is the poke ledger's time source.
+func (p *Provider) clock() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
 }
 
 // RunLive re-applies session_live commands. Not yet supported for K8s.
@@ -626,27 +812,35 @@ func (p *Provider) ListRunning(prefix string) ([]string, error) {
 	return names, nil
 }
 
-// GetLastActivity returns the time of the last I/O in the tmux session.
+// ListRunningComplete implements [runtime.ListingAttestation]: the apiserver's
+// Running-pod list either errors or lists every Running gc-agent pod. The
+// listing is complete but not city-scoped: the selector is app=gc-agent in the
+// shared namespace, so a same-named session of another city in that namespace
+// is listed too and can mask this city's session dying.
+func (p *Provider) ListRunningComplete() bool { return true }
+
+// ListRunningShared implements [runtime.SharedListing]: the listing is every
+// Running gc-agent pod in the namespace, which other cities may share.
+func (p *Provider) ListRunningShared() bool { return true }
+
+// GetLastActivity returns the time of the last I/O in the tmux session (zero
+// if unknown), read as the local tmux provider reads it: the newest
+// #{window_activity} of the session's windows, less the keystroke echo of
+// gc's own nudges and keys (see [Provider.poke]). #{session_activity} is
+// pinned at creation/attach time for a detached session and does not advance
+// when the agent prints output.
 func (p *Provider) GetLastActivity(name string) (time.Time, error) {
-	ctx := context.Background()
-	podName, err := p.findRunningPod(ctx, name)
+	return p.pokes.Discount(name, p.rawActivity(context.Background(), name), p.clock()), nil
+}
+
+// rawActivity reads the session's raw activity clock, the newest
+// #{window_activity} of the in-pod tmux session's windows (zero if unknown).
+func (p *Provider) rawActivity(ctx context.Context, name string) time.Time {
+	activity, err := runtime.ReadTmuxWindowActivity(ctx, p, name, tmuxSession)
 	if err != nil {
-		return time.Time{}, nil
+		return time.Time{}
 	}
-	output, err := p.ops.execInPod(ctx, podName, "agent",
-		[]string{"tmux", "display-message", "-t", tmuxSession, "-p", "#{session_activity}"}, nil)
-	if err != nil {
-		return time.Time{}, nil
-	}
-	epoch := strings.TrimSpace(output)
-	if epoch == "" {
-		return time.Time{}, nil
-	}
-	secs, err := strconv.ParseInt(epoch, 10, 64)
-	if err != nil {
-		return time.Time{}, nil
-	}
-	return time.Unix(secs, 0), nil
+	return activity
 }
 
 // ClearScrollback clears the tmux scrollback buffer (best-effort).
@@ -656,7 +850,7 @@ func (p *Provider) ClearScrollback(name string) error {
 }
 
 // Capabilities reports K8s provider capabilities. The K8s provider
-// supports activity tracking via tmux session_activity but does not
+// supports activity tracking via tmux window_activity but does not
 // support attachment detection from the controller host.
 func (p *Provider) Capabilities() runtime.ProviderCapabilities {
 	return runtime.ProviderCapabilities{
@@ -685,6 +879,72 @@ func (p *Provider) CopyTo(name, src, relDst string) error {
 }
 
 // --- Internal helpers ---
+
+// livenessProbeAttempts is how many times probeTmuxLiveness will ask before
+// reporting that it could not tell. The exec path through the apiserver and
+// kubelet flakes independently of the pod, and a single blip is not evidence
+// about tmux; two unanswered attempts in a row are at least a pattern.
+const livenessProbeAttempts = 2
+
+// probeTmuxLiveness asks whether the session's tmux server is alive inside pod.
+//
+// It returns three-valued, not two: alive, and whether the answer is
+// definitive. A definitive answer means something actually established the
+// fact — either the pod's own status says the agent container is not running,
+// or `tmux has-session` ran inside it and exited. An indefinite answer means
+// the exec never got there (SPDY dial failure, apiserver error, stream timeout,
+// canceled context), which says nothing at all about tmux.
+//
+// Collapsing those two into "not alive" is how a transport flake becomes a
+// deleted pod. Callers that act destructively on a negative must require
+// definitive; callers that only defer may ignore it.
+func (p *Provider) probeTmuxLiveness(ctx context.Context, pod *corev1.Pod) (alive, definitive bool, err error) {
+	// The pod's status is a second, independent channel, and it settles the
+	// case the exec cannot: a pod whose phase is Running but whose agent
+	// container is not (crash loop, OOM, terminated) answers every exec with an
+	// apiserver-level error that is indistinguishable from a flake. Reading
+	// that as "I could not tell" would leave a genuinely broken pod in place
+	// forever. The container not running IS a definitive tmux negative, and it
+	// comes from the list we already did rather than from the connection that
+	// is in doubt.
+	if running, known := agentContainerRunning(pod); known && !running {
+		return false, true, fmt.Errorf("agent container in pod %s is not running", pod.Name)
+	}
+	podName := pod.Name
+	for attempt := 0; attempt < livenessProbeAttempts; attempt++ {
+		_, err = p.ops.execInPod(ctx, podName, "agent",
+			[]string{"tmux", "has-session", "-t", tmuxSession}, nil)
+		if err == nil {
+			return true, true, nil
+		}
+		var exitErr execerr.ExitError
+		if errors.As(err, &exitErr) && exitErr.Exited() {
+			// The command ran in the container and reported no session. That
+			// is a real tmux negative — the same discrimination Provider.Exec
+			// already draws between an exit status and a transport failure.
+			return false, true, err
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return false, false, err
+}
+
+// agentContainerRunning reports whether the pod's agent container is running,
+// and whether the pod status said anything about it at all. A status that has
+// not been populated yet is not evidence either way.
+func agentContainerRunning(pod *corev1.Pod) (running, known bool) {
+	if pod == nil {
+		return false, false
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == "agent" {
+			return cs.State.Running != nil, true
+		}
+	}
+	return false, false
+}
 
 // findRunningPod finds a running pod by session label.
 // carrier returns the tmux carrier that drives this provider's sessions over
@@ -718,6 +978,11 @@ func (p *Provider) Exec(ctx context.Context, name string, argv []string) ([]byte
 	return []byte(out), 0, nil
 }
 
+// findRunningPod resolves the running pod for name. A missing pod (scaled
+// down, evicted, never provisioned) is reported as [runtime.ErrSessionNotFound]
+// so callers can distinguish "session is gone" from a genuine transport
+// failure reaching a pod that does exist — the same distinction Relaunch
+// already draws at its own call site.
 func (p *Provider) findRunningPod(ctx context.Context, name string) (string, error) {
 	label := SanitizeLabel(name)
 	pods, err := p.ops.listPods(ctx, "gc-session="+label, "status.phase=Running")
@@ -725,7 +990,7 @@ func (p *Provider) findRunningPod(ctx context.Context, name string) (string, err
 		return "", err
 	}
 	if len(pods) == 0 {
-		return "", fmt.Errorf("no running pod for session %q", name)
+		return "", fmt.Errorf("%w: no running pod for session %q", runtime.ErrSessionNotFound, name)
 	}
 	return pods[0].Name, nil
 }
@@ -821,80 +1086,241 @@ func waitForTmux(ctx context.Context, ops k8sOps, name string, timeout time.Dura
 	return fmt.Errorf("tmux session not ready in pod %s after %s", name, timeout)
 }
 
+type podHostedDoltIdentity struct {
+	ProjectID string
+	Prefix    string
+	Database  string
+	Host      string
+	Port      string
+}
+
+func resolvePodHostedDoltIdentity(env map[string]string, prefix, managedHost, managedPort string) (*podHostedDoltIdentity, error) {
+	projectKey, prefixKey, databaseKey := "GC_BEADS_PROJECT_ID", "GC_BEADS_PREFIX", "GC_DOLT_DATABASE"
+	if prefix != "" {
+		projectKey, prefixKey, databaseKey = prefix+"BEADS_PROJECT_ID", prefix+"BEADS_PREFIX", prefix+"DOLT_DATABASE"
+	}
+	projected, err := validateProjectedHostedStoreIdentity(env, prefix, managedHost, managedPort)
+	if err != nil {
+		return nil, err
+	}
+	if len(projected) == 0 {
+		return nil, nil
+	}
+	return &podHostedDoltIdentity{
+		ProjectID: strings.TrimSpace(env[projectKey]),
+		Prefix:    strings.TrimSpace(env[prefixKey]),
+		Database:  strings.TrimSpace(env[databaseKey]),
+		Host:      projected["GC_DOLT_HOST"],
+		Port:      projected["GC_DOLT_PORT"],
+	}, nil
+}
+
 // initCityInPod copies the city directory and runs gc init inside the pod.
-func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity string) error {
-	// Copy city dir (excluding .gc/) into the pod.
-	if err := copyDirToPod(ctx, ops, podName, "agent", ctrlCity, "/tmp/city-src"); err != nil {
+func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel string, identity *podHostedDoltIdentity) error {
+	// Streaming may leave a partial directory if the source or pod exec fails.
+	// Use a bounded cleanup context even when the caller has been canceled.
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _ = ops.execInPod(cleanupCtx, podName, "agent", []string{"rm", "-rf", "/tmp/city-src"}, nil)
+	}()
+
+	// Copy the city directory into the pod, including its current .gc state.
+	if err := copyDirToPodSkipping(ctx, ops, podName, "agent", ctrlCity, "/tmp/city-src", skipRel); err != nil {
 		return err
 	}
-	// Run gc init --from with GC_DOLT=skip so gc init does not attempt to
-	// start a local Dolt server. Pod sessions consume the projected GC_DOLT_*
-	// connection target through env; they do not rewrite canonical .beads files.
-	_, err := ops.execInPod(ctx, podName, "agent",
-		[]string{"env", "GC_DOLT=skip", "gc", "init", "--from", "/tmp/city-src", "/workspace"}, nil)
+	if err := writePodCityPrefix(ctx, ops, podName, identity); err != nil {
+		return fmt.Errorf("carrying canonical City prefix into pod template: %w", err)
+	}
+	// Run gc init --from with GC_DOLT=skip so it does not start a local Dolt
+	// server. Hosted City identity is passed explicitly because init's scope
+	// validation requires the controller-owned project identity.
+	// exec inherits the agent container's selected-scope environment, which may
+	// describe a hosted rig store rather than the HQ City being initialized.
+	// Keep only the runtime environment needed to find gc and its home config,
+	// plus the remote-stage identity that fences storage genesis before the
+	// on-disk record exists; HQ hosted identity is supplied below through
+	// explicit init flags.
+	args := []string{
+		"sh", "-c",
+		`exec env -i PATH="$PATH" HOME="$HOME" GC_DOLT=skip GC_REMOTE_STAGE_CONTROLLER="$GC_REMOTE_STAGE_CONTROLLER" GC_REMOTE_STAGE_CITY="$GC_REMOTE_STAGE_CITY" "$0" "$@"`,
+		"gc", "init", "--from", "/tmp/city-src", "/workspace",
+	}
+	if identity != nil {
+		args = append(args,
+			"--dolt-host", identity.Host,
+			"--dolt-port", identity.Port,
+			"--dolt-database", identity.Database,
+			"--dolt-project-id", identity.ProjectID,
+		)
+	}
+	args = append(args, "--no-start", "--skip-provider-readiness")
+	_, err := ops.execInPod(ctx, podName, "agent", args, nil)
 	if err != nil {
 		return err
 	}
-	// Clean up.
-	_, _ = ops.execInPod(ctx, podName, "agent",
-		[]string{"rm", "-rf", "/tmp/city-src"}, nil)
 	return nil
 }
 
-// initBeadsInPod ensures the pod workspace has usable .beads state. It keeps
-// the older warning-only self-heal behavior for prebaked or older staged
-// workspaces by patching existing metadata and bootstrapping missing state.
+// podCityTemplateTOML is the city.toml of the template gc init --from copies
+// inside the pod.
+const podCityTemplateTOML = "/tmp/city-src/city.toml"
+
+// podCityPrefixScript sets [workspace] prefix in the pod's city template to
+// sys.argv[1], leaving the rest of the file as it was and the file untouched
+// when the key already holds that value. The result is re-parsed so a template
+// the line edit cannot express fails instead of initializing a wrong prefix.
+const podCityPrefixScript = `import json, os, re, sys, tomllib
+p, f = sys.argv[1], sys.argv[2]
+s = open(f, "rb").read().decode()
+if tomllib.loads(s).get("workspace", {}).get("prefix") == p:
+    sys.exit(0)
+lines = s.splitlines(True)
+line = "prefix = " + json.dumps(p) + "\n"
+head = next((i for i, x in enumerate(lines) if x.split("#")[0].strip() == "[workspace]"), None)
+if head is None:
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    lines += ["\n", "[workspace]\n", line]
+else:
+    end = next((i for i in range(head + 1, len(lines)) if lines[i].lstrip().startswith("[")), len(lines))
+    key = next((i for i in range(head + 1, end) if re.match(r"\s*prefix\s*=", lines[i])), None)
+    if key is None:
+        lines.insert(head + 1, line)
+    else:
+        lines[key] = line
+out = "".join(lines)
+got = tomllib.loads(out).get("workspace", {}).get("prefix")
+if got != p:
+    sys.exit("cannot set [workspace] prefix in " + f)
+open(f + ".tmp", "w").write(out)
+os.replace(f + ".tmp", f)
+`
+
+// writePodCityPrefix carries the city's canonical prefix into the copied
+// template before gc init --from reads it. gc init --from takes the city
+// prefix only from city.toml [workspace] prefix: the site binding under .gc/
+// and .beads/config.yaml are not copied, and --prefix is exclusive with
+// --from. A nil identity or empty prefix leaves the template unchanged.
+func writePodCityPrefix(ctx context.Context, ops k8sOps, podName string, identity *podHostedDoltIdentity) error {
+	if identity == nil || identity.Prefix == "" {
+		return nil
+	}
+	prefixB64 := base64.StdEncoding.EncodeToString([]byte(identity.Prefix))
+	script := fmt.Sprintf(`PREFIX=$(printf '%%s' '%s' | base64 -d) && exec python3 -c "$0" "$PREFIX" %s`,
+		prefixB64, shellquote.Quote(podCityTemplateTOML))
+	_, err := ops.execInPod(ctx, podName, "agent", []string{"sh", "-c", script, podCityPrefixScript}, nil)
+	return err
+}
+
+// remoteStageRecordPath is where a pod's remote-stage record lives: gc reads
+// <city>/.gc/remote-stage.toml, and the pod's city root is /workspace in
+// both staged and prebaked pods.
+const remoteStageRecordPath = podWorkspaceRoot + "/.gc/remote-stage.toml"
+
+// The remote-stage environment cmd/gc's remote_stage.go honors from process
+// start. Keep the names in step with cmd/gc (remoteStageControllerEnv,
+// remoteStageCityEnv).
+const (
+	remoteStageControllerEnv = "GC_REMOTE_STAGE_CONTROLLER"
+	remoteStageCityEnv       = "GC_REMOTE_STAGE_CITY"
+)
+
+// remoteStageCityName is the controller's city name, else its path's base.
+func remoteStageCityName(cityName, ctrlCity string) string {
+	if strings.TrimSpace(cityName) == "" {
+		return filepath.Base(ctrlCity)
+	}
+	return cityName
+}
+
+// remoteStageEnv marks the processes started from a pod's environment as a
+// remote stage of ctrlCity, or nothing without a controller city: the
+// entrypoint, the agent and its tmux server (re-exported through su for
+// LINUX_USERNAME pods: suRemoteStageExports), and kubectl exec'd commands. A
+// process started with a deliberately cleared environment relies on the
+// on-disk record.
+func remoteStageEnv(cityName, ctrlCity string) []corev1.EnvVar {
+	if strings.TrimSpace(ctrlCity) == "" {
+		return nil
+	}
+	return []corev1.EnvVar{
+		{Name: remoteStageControllerEnv, Value: ctrlCity},
+		{Name: remoteStageCityEnv, Value: remoteStageCityName(cityName, ctrlCity)},
+	}
+}
+
+// remoteStageRecord renders the record cmd/gc's remote_stage.go reads.
+func remoteStageRecord(cityName, ctrlCity string, now time.Time) string {
+	cityName = remoteStageCityName(cityName, ctrlCity)
+	return fmt.Sprintf("controller_city = %q\ncontroller_path = %q\nstaged_at = %q\n", cityName, ctrlCity, now.UTC().Format(time.RFC3339))
+}
+
+// writeRemoteStageInPod writes the pod's remote-stage record with a plain
+// shell write (temp file, then rename), independent of the pod's gc version.
+func writeRemoteStageInPod(ctx context.Context, ops k8sOps, podName, cityName, ctrlCity string) error {
+	script := "mkdir -p " + podWorkspaceRoot + "/.gc && cat > " + remoteStageRecordPath + ".tmp && mv -f " + remoteStageRecordPath + ".tmp " + remoteStageRecordPath
+	_, err := ops.execInPod(ctx, podName, "agent", []string{"sh", "-c", script}, strings.NewReader(remoteStageRecord(cityName, ctrlCity, time.Now())))
+	return err
+}
+
+// initBeadsInPod verifies the existing canonical hosted-Dolt scope before
+// updating only the pod-local server endpoint mirror. Missing or conflicting
+// state fails closed without initializing or mutating the hosted store.
 func initBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime.Config, workDir, managedServiceHost, managedServicePort string) error {
-	projected, err := projectedPodDoltEnv(cfg.Env, managedServiceHost, managedServicePort)
+	identity, err := resolvePodHostedDoltIdentity(cfg.Env, "", managedServiceHost, managedServicePort)
 	if err != nil {
 		return err
 	}
-	if len(projected) == 0 {
+	if identity == nil {
 		return nil
 	}
-	doltHost := projected["GC_DOLT_HOST"]
-	doltPort := projected["GC_DOLT_PORT"]
 	storeRoot := projectedPodStoreRoot(cfg, workDir)
-	prefix := strings.TrimSpace(cfg.Env["GC_BEADS_PREFIX"])
-	if prefix == "" {
-		return fmt.Errorf("missing projected GC_BEADS_PREFIX")
-	}
-
-	portNum, err := strconv.Atoi(doltPort)
+	identityPath := shellquote.Quote(contract.ProjectIdentityPath(""))
+	portNum, err := strconv.Atoi(identity.Port)
 	if err != nil {
-		return fmt.Errorf("invalid projected GC_DOLT_PORT %q: %w", doltPort, err)
+		return fmt.Errorf("invalid projected GC_DOLT_PORT %q: %w", identity.Port, err)
 	}
 	patchJSON, err := json.Marshal(map[string]any{
-		"dolt_server_host": doltHost,
+		"dolt_server_host": identity.Host,
 		"dolt_server_port": portNum,
 	})
 	if err != nil {
 		return fmt.Errorf("marshaling beads patch: %w", err)
 	}
 	patchB64 := base64.StdEncoding.EncodeToString(patchJSON)
-	prefixB64 := base64.StdEncoding.EncodeToString([]byte(prefix))
+	projectIDB64 := base64.StdEncoding.EncodeToString([]byte(identity.ProjectID))
+	prefixB64 := base64.StdEncoding.EncodeToString([]byte(identity.Prefix))
+	databaseB64 := base64.StdEncoding.EncodeToString([]byte(identity.Database))
+	doltHostB64 := base64.StdEncoding.EncodeToString([]byte(identity.Host))
+	doltPortB64 := base64.StdEncoding.EncodeToString([]byte(identity.Port))
 	storeRootB64 := base64.StdEncoding.EncodeToString([]byte(storeRoot))
 
-	patchCmd := fmt.Sprintf(
-		`WD=$(echo '%s' | base64 -d) && cd "$WD" && PATCH=$(echo '%s' | base64 -d) && `+
-			`if [ -f .beads/metadata.json ]; then `+
-			`python3 -c "import json,sys; `+
-			`m=json.load(open('.beads/metadata.json')); `+
-			`p=json.loads(sys.argv[1]); m.update(p); m.pop('project_id', None); `+
+	initCmd := fmt.Sprintf(
+		`WD=$(echo '%s' | base64 -d) && PROJECT_ID=$(echo '%s' | base64 -d) && PREFIX=$(echo '%s' | base64 -d) && `+
+			`DATABASE=$(echo '%s' | base64 -d) && DOLT_HOST=$(echo '%s' | base64 -d) && DOLT_PORT=$(echo '%s' | base64 -d) && `+
+			`PATCH=$(echo '%s' | base64 -d) && cd "$WD" || exit 1; `+
+			`test -f .beads/metadata.json && test -f `+identityPath+` && test -f .beads/config.yaml || `+
+			`{ echo 'hosted Dolt scoped beads files are incomplete' >&2; exit 1; }; `+
+			`grep -Fqx "id = \"$PROJECT_ID\"" `+identityPath+` || `+
+			`{ echo 'hosted Dolt project identity does not match session scope' >&2; exit 1; }; `+
+			`python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); `+
+			`assert str(m.get("dolt_database", "")).strip() == sys.argv[2]; `+
+			`assert str(m.get("project_id", "")).strip() == sys.argv[3]' `+
+			`.beads/metadata.json "$DATABASE" "$PROJECT_ID" || `+
+			`{ echo 'hosted Dolt database or project identity does not match session scope' >&2; exit 1; }; `+
+			`GOT_PREFIX=$(BEADS_DIR="$WD/.beads" bd config get issue_prefix 2>/dev/null) || exit 1; `+
+			`[ "$GOT_PREFIX" = "$PREFIX" ] || { echo 'hosted Dolt beads prefix does not match session scope' >&2; exit 1; }; `+
+			`python3 -c "import json,sys; m=json.load(open('.beads/metadata.json')); `+
+			`p=json.loads(sys.argv[1]); m.update(p); `+
 			`json.dump(m,open('.beads/metadata.json','w'),indent=2)" "$PATCH" 2>/dev/null || `+
 			`printf '%%s' "$PATCH" | python3 -c "import json,sys; `+
 			`m=json.load(open('.beads/metadata.json')); `+
-			`p=json.loads(sys.stdin.read()); m.update(p); m.pop('project_id', None); `+
-			`json.dump(m,open('.beads/metadata.json','w'),indent=2)"; `+
-			`else PREFIX=$(echo '%s' | base64 -d) && `+
-			`DOLT_HOST=$(echo '%s' | base64 -d) && `+
-			`DOLT_PORT=$(echo '%s' | base64 -d) && `+
-			`yes | BEADS_DIR="$WD/.beads" bd init --server --server-host "$DOLT_HOST" --server-port "$DOLT_PORT" -p "$PREFIX" --skip-hooks --skip-agents; fi`,
-		storeRootB64, patchB64, prefixB64,
-		base64.StdEncoding.EncodeToString([]byte(doltHost)),
-		base64.StdEncoding.EncodeToString([]byte(doltPort)),
+			`p=json.loads(sys.stdin.read()); m.update(p); `+
+			`json.dump(m,open('.beads/metadata.json','w'),indent=2)"`,
+		storeRootB64, projectIDB64, prefixB64, databaseB64, doltHostB64, doltPortB64, patchB64,
 	)
-	_, err = ops.execInPod(ctx, podName, "agent", []string{"sh", "-c", patchCmd}, nil)
+	_, err = ops.execInPod(ctx, podName, "agent", []string{"sh", "-c", initCmd}, nil)
 	return err
 }
 

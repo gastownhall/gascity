@@ -18,11 +18,14 @@ const recentChangesCap = 12
 const maxHistoricalLanes = 50
 
 // engineeringTypes is the run-bead-filter allowlist. Port of TS
-// ENGINEERING_TYPES. (Used by RunBeadFilter; the summary builder itself does not
+// ENGINEERING_TYPES, plus "step": molecule instantiation types each untyped or
+// "task"-typed non-root formula-v1 step "step" (so Ready skips formula
+// scaffolding, #1039), and without it a v1 run projects as a bare root with no
+// steps. (Used by RunBeadFilter; the summary builder itself does not
 // pre-filter — it groups whatever it is given, exactly like buildRunSummary.)
 var engineeringTypes = map[string]bool{
 	"feature": true, "bug": true, "task": true, "epic": true,
-	"chore": true, "decision": true, "molecule": true,
+	"chore": true, "decision": true, "molecule": true, "step": true,
 }
 
 // BuildRunSummary projects a set of bead snapshots into the dashboard run-view
@@ -220,7 +223,7 @@ func runKind(formula RunLaneFormula) string {
 
 // runLane builds a single lane. Port of TS runLane.
 func runLane(rootID string, issues []runIssue, feedScopes map[string]RunFeedScope) RunLane {
-	phase := mapRunPhase(issues)
+	phase := mapRunPhase(rootID, issues)
 	updatedAt := latestUpdatedAt(issues)
 	formula := runFormula(rootID, issues)
 	formulaName, hasFormula := runFormulaName(formula)
@@ -234,10 +237,16 @@ func runLane(rootID string, issues []runIssue, feedScopes map[string]RunFeedScop
 		}
 	}
 
+	// A terminal root (phase "complete") has no active step even if a member bead
+	// still reads in_progress because its close event was lost: suppress the
+	// active-step scan so the lane's progress matches the terminal phase and the
+	// clamped DAG instead of reporting active_step under a completed run.
 	var primaryInProgress []runIssue
-	for _, i := range issues {
-		if isPrimaryStepIssue(i) && i.status == "in_progress" {
-			primaryInProgress = append(primaryInProgress, i)
+	if phase.phase != "complete" {
+		for _, i := range issues {
+			if isPrimaryStepIssue(i) && i.status == "in_progress" {
+				primaryInProgress = append(primaryInProgress, i)
+			}
 		}
 	}
 	activeStepID, hasActiveStep := latestStepID(primaryInProgress)
@@ -246,8 +255,13 @@ func runLane(rootID string, issues []runIssue, feedScopes map[string]RunFeedScop
 	formulaStages := stagesForFormula(formulaName, hasFormula)
 	formulaStageResolved := false
 	if len(formulaStages) > 0 && progress.Status == "active_step" {
+		// A live retry exposes an attempt-suffixed active step id; the stage
+		// tables list authored base ids, so strip the suffix before matching
+		// (mirrors formulaActiveStageIndex, which resolves the stage ladder the
+		// same way).
+		activeBaseStepID := stripAttemptSuffix(progress.StepID)
 		for _, st := range formulaStages {
-			if containsString(st.steps, progress.StepID) {
+			if containsString(st.steps, activeBaseStepID) {
 				formulaStageResolved = true
 				break
 			}
@@ -260,6 +274,21 @@ func runLane(rootID string, issues []runIssue, feedScopes map[string]RunFeedScop
 		phaseLabel = stages[foundStageIndex].Label
 	}
 
+	// A terminal root's lane must not expose live-work fields derived from members
+	// whose close events were lost: present every member as closed and drop the
+	// stale assignee so a historical LaneCard never reads "on <assignee> · N in
+	// progress" for a finished run. Gated identically to the active-step scan above.
+	counts := statusCounts(issues)
+	assignees := activeAssignees(issues)
+	if phase.phase == "complete" {
+		var terminal StatusCounts
+		for range issues {
+			terminal.inc("closed")
+		}
+		counts = terminal
+		assignees = []string{}
+	}
+
 	return RunLane{
 		ID:                   rootID,
 		Title:                displayTitle(rootID, issues),
@@ -268,8 +297,8 @@ func runLane(rootID string, issues []runIssue, feedScopes map[string]RunFeedScop
 		External:             externalReference(issues),
 		Phase:                phase.phase,
 		PhaseLabel:           phaseLabel,
-		StatusCounts:         statusCounts(issues),
-		ActiveAssignees:      activeAssignees(issues),
+		StatusCounts:         counts,
+		ActiveAssignees:      assignees,
 		UpdatedAt:            updatedAt,
 		Stages:               stages,
 		Progress:             progress,

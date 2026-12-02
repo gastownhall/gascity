@@ -77,8 +77,94 @@ type errLocker struct {
 func (l errLocker) Lock() error   { return l.lockErr }
 func (l errLocker) Unlock() error { return l.unlockErr }
 
+// TestFileStoreIDPrefix pins the multi-rig collision fix: a file store opened
+// with WithFileStoreIDPrefix mints under that prefix, so two rig stores in one
+// city no longer both mint gc-N and collide. Without the option the default
+// "gc" prefix is preserved.
+func TestFileStoreIDPrefix(t *testing.T) {
+	open := func(prefix string, opts ...beads.FileStoreOption) *beads.FileStore {
+		path := filepath.Join(t.TempDir(), "beads.json")
+		s, err := beads.OpenFileStore(fsys.OSFS{}, path, opts...)
+		if err != nil {
+			t.Fatalf("OpenFileStore(%q): %v", prefix, err)
+		}
+		return s
+	}
+
+	def := open("default")
+	b, err := def.Create(beads.Bead{Title: "d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.ID != "gc-1" {
+		t.Errorf("default prefix: got %q, want gc-1", b.ID)
+	}
+
+	asv2 := open("asv2", beads.WithFileStoreIDPrefix("asv2"))
+	oe := open("oe", beads.WithFileStoreIDPrefix("oe"))
+	a, err := asv2.Create(beads.Bead{Title: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := oe.Create(beads.Bead{Title: "o"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.ID != "asv2-1" {
+		t.Errorf("asv2 store: got %q, want asv2-1", a.ID)
+	}
+	if o.ID != "oe-1" {
+		t.Errorf("oe store: got %q, want oe-1", o.ID)
+	}
+	if a.ID == o.ID {
+		t.Errorf("distinct-prefix stores still collide: both %q", a.ID)
+	}
+
+	// Blank/whitespace prefix keeps the default rather than minting "-1".
+	blank := open("blank", beads.WithFileStoreIDPrefix("  "))
+	bb, err := blank.Create(beads.Bead{Title: "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bb.ID != "gc-1" {
+		t.Errorf("blank prefix should keep default: got %q, want gc-1", bb.ID)
+	}
+}
+
+// TestFileStoreIDPrefixOnExistingStore pins the upgrade case: a store that
+// already holds unprefixed gc-* beads keeps resolving them, and mints new
+// ids under the configured prefix without aliasing an existing id.
+func TestFileStoreIDPrefixOnExistingStore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "beads.json")
+	pre, err := beads.OpenFileStore(fsys.OSFS{}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := pre.Create(beads.Bead{Title: "old"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s, err := beads.OpenFileStore(fsys.OSFS{}, path, beads.WithFileStoreIDPrefix("asv2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := s.Create(beads.Bead{Title: "new"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.ID != "asv2-4" {
+		t.Errorf("minted id = %q, want asv2-4", next.ID)
+	}
+	// The pre-existing unprefixed ids must still resolve.
+	if _, err := s.Get("gc-1"); err != nil {
+		t.Errorf("Get(gc-1) after re-prefix: %v", err)
+	}
+}
+
 func TestFileStore(t *testing.T) {
-	factory := func() beads.Store {
+	open := func(t *testing.T) beads.Store {
 		path := filepath.Join(t.TempDir(), "beads.json")
 		s, err := beads.OpenFileStore(fsys.OSFS{}, path)
 		if err != nil {
@@ -86,11 +172,32 @@ func TestFileStore(t *testing.T) {
 		}
 		return s
 	}
+	factory := func() beads.Store { return open(t) }
 	beadstest.RunStoreTests(t, factory)
 	beadstest.RunSequentialIDTests(t, factory)
 	beadstest.RunCreationOrderTests(t, factory)
 	beadstest.RunDepTests(t, factory)
 	beadstest.RunMetadataTests(t, factory)
+	beadstest.RunCloseReasonTests(t, factory)
+	beadstest.RunCloseNotificationTests(t, open)
+	beadstest.RunCloseReasonAfterReopenTests(t, factory)
+	beadstest.RunFenceConformance(t, factory)
+}
+
+// TestFileStoreReadyParityConformance runs the cache ready-parity suite under
+// its ledgered waiver (ga-gmf8r): FileStore serves MemStore's Ready, which
+// has no ready projection and no canonical ready order yet.
+func TestFileStoreReadyParityConformance(t *testing.T) {
+	beadstest.RunReadyParityConformanceWithOptions(t, "FileStore", beadstest.ReadyParityHarness{
+		Open: func(st *testing.T) beads.Store {
+			s, err := beads.OpenFileStore(fsys.OSFS{}, filepath.Join(st.TempDir(), "beads.json"))
+			if err != nil {
+				st.Fatal(err)
+			}
+			return s
+		},
+		Rescan: (*beads.CachingStore).ReconcileForTest,
+	}, beadstest.ReadyParityOptions{SkipCachedReadyParity: true})
 }
 
 func TestFileStoreConditionalWriterConformance(t *testing.T) {
@@ -104,7 +211,9 @@ func TestFileStoreConditionalWriterConformance(t *testing.T) {
 	}
 	beadstest.RunConditionalWriterConformanceWithOptions(t, "FileStore", open,
 		beadstest.ConditionalWriterOptions{
-			SuppliesCurrent: true,
+			RowBackedMutationFlavors: true,
+			RestrictedUpdateFields:   true,
+			SuppliesCurrent:          true,
 			OpenDisabled: func(st *testing.T) beads.Store {
 				s := open(st)
 				s.(*beads.FileStore).DisableConditionalWrites = true
@@ -189,6 +298,135 @@ func TestFileStoreRevisionSurvivesReopen(t *testing.T) {
 	staleTitle := "v-stale"
 	if err := w.UpdateIfMatch(bumped.ID, afterBumped.Revision, beads.UpdateOpts{Title: &staleTitle}); !beads.IsPreconditionFailed(err) {
 		t.Fatalf("UpdateIfMatch at now-stale revision: got %v, want PreconditionFailed", err)
+	}
+}
+
+// TestFileStoreFenceSurvivesReopen proves the ownership fence round-trips
+// through disk — ClaimFence is json:"-" on Bead, so it only survives via the
+// out-of-band Fences map. reloadFromDisk runs before every write, so a dropped
+// fence would reset to 0 mid-session in cross-process mode and silently defeat a
+// guarded release. Two beads (one transitioned, one never claimed) catch
+// per-bead persistence bugs: a reload that resets a fenced bead to 0, or a
+// persist that spuriously writes a fence for an untouched fence-0 bead.
+func TestFileStoreFenceSurvivesReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "beads.json")
+	s1, err := beads.OpenFileStore(fsys.OSFS{}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenced, err := s1.Create(beads.Bead{Title: "fenced"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Three ownership transitions: claim → handoff → unclaim (fence → 3).
+	for _, a := range []string{"worker-a", "worker-b", ""} {
+		assignee := a
+		if err := s1.Update(fenced.ID, beads.UpdateOpts{Assignee: &assignee}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	untouched, err := s1.Create(beads.Bead{Title: "untouched"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeFenced, err := s1.Get(fenced.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beforeFenced.ClaimFence != 3 {
+		t.Fatalf("after 3 transitions ClaimFence = %d, want 3", beforeFenced.ClaimFence)
+	}
+
+	// Reopen from disk in a fresh handle (a second process).
+	s2, err := beads.OpenFileStore(fsys.OSFS{}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterFenced, err := s2.Get(fenced.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterFenced.ClaimFence != beforeFenced.ClaimFence {
+		t.Fatalf("fence did not survive reopen: %d -> %d", beforeFenced.ClaimFence, afterFenced.ClaimFence)
+	}
+	afterUntouched, err := s2.Get(untouched.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterUntouched.ClaimFence != 0 {
+		t.Fatalf("never-claimed bead came back with ClaimFence %d, want 0", afterUntouched.ClaimFence)
+	}
+}
+
+// TestFileStoreReleaseIfCurrentFenceSurvivesReopen covers the marquee
+// guarded-release round-trip: a release through ReleaseIfCurrent (the
+// ConditionalAssignmentReleaser path, NOT on the base Store interface, so the
+// interface-typed fence conformance cannot reach it) must bump the fence AND
+// persist it across a fresh handle. Deleting the save from
+// FileStore.ReleaseIfCurrent ships green without this test.
+func TestFileStoreReleaseIfCurrentFenceSurvivesReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "beads.json")
+	s1, err := beads.OpenFileStore(fsys.OSFS{}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s1.Create(beads.Bead{Title: "work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Claim and set in_progress so ReleaseIfCurrent applies.
+	if err := s1.Update(b.ID, beads.UpdateOpts{Assignee: ptr("worker-1"), Status: ptr("in_progress")}); err != nil {
+		t.Fatal(err)
+	}
+	released, err := s1.ReleaseIfCurrent(b.ID, "worker-1")
+	if err != nil || !released {
+		t.Fatalf("ReleaseIfCurrent released=%v err=%v", released, err)
+	}
+	before, err := s1.Get(b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.ClaimFence == 0 {
+		t.Fatalf("ReleaseIfCurrent did not bump ClaimFence: %+v", before)
+	}
+
+	// Reopen from disk in a fresh handle (a second process).
+	s2, err := beads.OpenFileStore(fsys.OSFS{}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := s2.Get(b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ClaimFence != before.ClaimFence {
+		t.Fatalf("released fence did not survive reopen: %d -> %d", before.ClaimFence, after.ClaimFence)
+	}
+	if after.Status != "open" || after.Assignee != "" {
+		t.Fatalf("released bead after reopen = %+v, want open/unassigned", after)
+	}
+}
+
+// TestFileStoreLegacyFileHasZeroFence pins the fence downgrade fail-safe: a file
+// written by a fence-unaware binary carries beads but no "fences" map, and must
+// load with ClaimFence 0 (absent ≡ 0) — never a spurious re-seed. This is the
+// fence analog of TestFileStoreConditionalWriteLegacyFileNoRevisions.
+func TestFileStoreLegacyFileHasZeroFence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "beads.json")
+	legacy := `{"seq":1,"beads":[{"id":"gc-1","title":"legacy","status":"open","issue_type":"task","created_at":"2026-01-01T00:00:00Z"}]}`
+	if err := (fsys.OSFS{}).WriteFile(path, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := beads.OpenFileStore(fsys.OSFS{}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get("gc-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ClaimFence != 0 {
+		t.Fatalf("legacy file with no fences map loaded ClaimFence = %d, want 0", got.ClaimFence)
 	}
 }
 
@@ -1644,10 +1882,6 @@ func TestFileStoreSaveRenameFails(t *testing.T) {
 // TestFileStoreConcurrentCreateWithFlock verifies that two FileStore instances
 // backed by flock on the same file produce unique IDs (no collisions).
 func TestFileStoreConcurrentCreateWithFlock(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("flock not available on Windows")
-	}
-
 	dir := t.TempDir()
 	beadsPath := filepath.Join(dir, "beads.json")
 	lockPath := beadsPath + ".lock"
@@ -1715,10 +1949,6 @@ func TestFileStoreConcurrentCreateWithFlock(t *testing.T) {
 // This regression covers the default locker path for OS-backed file stores.
 // It fails on branches where callers must inject locking manually.
 func TestFileStoreConcurrentCreateUsesDefaultLock(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("flock not available on Windows")
-	}
-
 	dir := t.TempDir()
 	beadsPath := filepath.Join(dir, "beads.json")
 
@@ -1853,15 +2083,16 @@ func TestFileStoreRevisionContinuityAcrossDowngradeRewrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	title := "mutated"
+	seen := make(map[int64]struct{})
 	for range 3 {
 		got, err := s.Get(created.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
+		seen[got.Revision] = struct{}{}
 		if err := s.Update(created.ID, beads.UpdateOpts{Title: &title}); err != nil {
 			t.Fatal(err)
 		}
-		_ = got
 	}
 	preToken, err := s.Get(created.ID)
 	if err != nil {
@@ -1896,9 +2127,9 @@ func TestFileStoreRevisionContinuityAcrossDowngradeRewrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.Revision <= preToken.Revision {
-		t.Fatalf("post-rewrite revision %d <= previously issued %d: token reuse — the monotonic-never-reused contract is broken",
-			reloaded.Revision, preToken.Revision)
+	seen[preToken.Revision] = struct{}{}
+	if _, reused := seen[reloaded.Revision]; reused {
+		t.Fatalf("post-rewrite revision token %d reuses a token observed before the rewrite", reloaded.Revision)
 	}
 	w, _ := beads.ConditionalWriterFor(s2)
 	if err := w.UpdateIfMatch(created.ID, preToken.Revision, beads.UpdateOpts{Title: &title}); !beads.IsPreconditionFailed(err) {
@@ -1917,4 +2148,14 @@ func TestFileStoreRevisionContinuityAcrossDowngradeRewrite(t *testing.T) {
 	if again.Revision != reloaded.Revision {
 		t.Fatalf("re-seed not deterministic: %d then %d", reloaded.Revision, again.Revision)
 	}
+}
+
+func TestFileStoreGuardedBatchConformance(t *testing.T) {
+	beadstest.RunGuardedBatchConformance(t, "FileStore", func(st *testing.T) beads.Store {
+		s, err := beads.OpenFileStore(fsys.OSFS{}, filepath.Join(st.TempDir(), "beads.json"))
+		if err != nil {
+			st.Fatal(err)
+		}
+		return s
+	})
 }

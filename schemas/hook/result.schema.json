@@ -32,7 +32,16 @@
         "claimed",
         "existing_assignment",
         "ready_assignment",
-        "no_work"
+        "started_claim_held",
+        "no_work",
+        "claims_errored",
+        "stale_session",
+        "non_turn_context",
+        "drain_pending",
+        "missing_session_registration",
+        "city_suspended",
+        "agent_suspended",
+        "rig_suspended"
       ]
     },
     "bead_id": {
@@ -44,11 +53,23 @@
     "route": {
       "type": "string"
     },
+    "root_bead_id": {
+      "type": "string"
+    },
+    "continuation_group": {
+      "type": "string"
+    },
     "continuation_assigned": {
       "type": "array",
       "items": {
         "type": "string"
       }
+    },
+    "work_dir": {
+      "type": "string"
+    },
+    "work_branch": {
+      "type": "string"
     },
     "drain_acknowledged": {
       "type": "boolean"
@@ -87,7 +108,17 @@
       "then": {
         "properties": {
           "reason": {
-            "const": "no_work"
+            "enum": [
+              "no_work",
+              "claims_errored",
+              "stale_session",
+              "non_turn_context",
+              "drain_pending",
+              "missing_session_registration",
+              "city_suspended",
+              "agent_suspended",
+              "rig_suspended"
+            ]
           }
         }
       }

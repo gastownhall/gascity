@@ -20,11 +20,16 @@ import (
 
 // StatusJSON is the JSON output format for gc status.
 type StatusJSON struct {
+	// CacheAgeS is set only on output read from the city's API: the age in
+	// seconds the server reported for the status it answered with
+	// (X-GC-Cache-Age-S). Nil, and so absent, on locally built output.
+	CacheAgeS     *float64               `json:"_cache_age_s,omitempty"`
 	SchemaVersion string                 `json:"schema_version"`
 	OK            bool                   `json:"ok"`
 	CityName      string                 `json:"city_name"`
 	Workspace     WorkspaceJSON          `json:"workspace"`
 	CityPath      string                 `json:"city_path"`
+	APIURL        string                 `json:"api_url,omitempty"` // config-derived API base URL (cityStatusAPIURL); absent when none is usable
 	Controller    ControllerJSON         `json:"controller"`
 	Running       bool                   `json:"running"`
 	Suspended     bool                   `json:"suspended"`
@@ -35,6 +40,8 @@ type StatusJSON struct {
 	Agents            []StatusAgentJSON            `json:"agents"`
 	Rigs              []StatusRigJSON              `json:"rigs"`
 	Summary           StatusSummaryJSON            `json:"summary"`
+	Partial           bool                         `json:"partial,omitempty"`
+	PartialErrors     []string                     `json:"partial_errors,omitempty"`
 }
 
 type WorkspaceJSON struct {
@@ -84,8 +91,16 @@ type StatusRigJSON struct {
 
 // StatusSummaryJSON is the agent count summary in JSON output.
 type StatusSummaryJSON struct {
-	TotalAgents       int          `json:"total_agents"`
-	RunningAgents     int          `json:"running_agents"`
+	TotalAgents   int `json:"total_agents"`
+	RunningAgents int `json:"running_agents"`
+	// UnknownAgents is how many of TotalAgents the runtime probe never
+	// answered for. It is zero unless the status is partial. RunningAgents
+	// stays a count of agents observed running, so during partial status
+	// TotalAgents-RunningAgents is not a count of stopped agents and
+	// UnknownAgents is the part of that difference nothing was learned
+	// about. Without it a consumer reads running_agents=0 out of a probe
+	// that reached nobody and cannot tell it from a genuinely idle city.
+	UnknownAgents     int          `json:"unknown_agents,omitempty"`
 	ActiveSessions    int          `json:"active_sessions,omitempty"`
 	SuspendedSessions int          `json:"suspended_sessions,omitempty"`
 	StoreHealth       *StoreHealth `json:"store_health,omitempty"`
@@ -94,14 +109,19 @@ type StatusSummaryJSON struct {
 // StoreHealth is the JSON shape of the Dolt bead store health block
 // surfaced by gc status. See ADR 0002 / bead ga-d5y design D9.
 type StoreHealth struct {
-	Path         string  `json:"path"`
-	SizeBytes    int64   `json:"size_bytes"`
-	LiveRows     int     `json:"live_rows"`
-	RatioMB      float64 `json:"ratio_mb_per_row"`
-	Warning      bool    `json:"warning"`
-	ThresholdMB  float64 `json:"threshold_mb_per_row"`
-	LastGCAt     string  `json:"last_gc_at,omitempty"`
-	LastGCStatus string  `json:"last_gc_status,omitempty"`
+	Path      string `json:"path"`
+	SizeBytes int64  `json:"size_bytes"`
+	LiveRows  int    `json:"live_rows"`
+	// LiveRowsUnknown is true when the row count failed or timed out.
+	// LiveRows, RatioMB, and Warning carry no meaning in that case — a
+	// consumer MUST check this field before trusting a "0" LiveRows or a
+	// "false" Warning as a real measurement.
+	LiveRowsUnknown bool    `json:"live_rows_unknown,omitempty"`
+	RatioMB         float64 `json:"ratio_mb_per_row"`
+	Warning         bool    `json:"warning"`
+	ThresholdMB     float64 `json:"threshold_mb_per_row"`
+	LastGCAt        string  `json:"last_gc_at,omitempty"`
+	LastGCStatus    string  `json:"last_gc_status,omitempty"`
 }
 
 var (
@@ -111,7 +131,7 @@ var (
 
 var (
 	controllerStatusStandaloneFallbackTimeout = 250 * time.Millisecond
-	statusObservationTimeout                  = 750 * time.Millisecond
+	statusObservationTimeout                  = statusObservationTimeoutDefault
 	statusSessionSnapshotTimeout              = 3 * time.Second
 )
 
@@ -158,6 +178,8 @@ func cmdCityStatus(args []string, jsonOutput bool, stdout, stderr io.Writer) int
 		return 1
 	}
 
+	warnSupervisorBinaryMismatch("gc status", stderr)
+
 	configStderr := stderr
 	if jsonOutput {
 		configStderr = io.Discard
@@ -171,11 +193,48 @@ func cmdCityStatus(args []string, jsonOutput bool, stdout, stderr io.Writer) int
 		return 1
 	}
 
+	// The local snapshot opens the bead/Dolt store. Keep it behind the API
+	// fallback: the supervisor builds the status from its own caches and
+	// bounds the wait for that build (past about 10s it answers with its saved
+	// view), so touching the contended local store first defeats the bounded
+	// control-plane route and can leave gc status with no output until an
+	// external timeout kills it.
+	localFallback := func() int {
+		return cmdCityStatusLocalFallback(cfg, cityPath, jsonOutput, stdout, stderr)
+	}
+	c, reason := cityStatusAPIClient(cityPath)
+	if c == nil {
+		logRoute(stderr, "status", "fallback", reason)
+		return localFallback()
+	}
+
+	// API rendering only needs the runtime provider for drain-state display;
+	// a nil session snapshot deliberately avoids a bead-store read here. ACP
+	// route registration then uses deterministic session names, so ACP agents
+	// with custom runtime session names may not show "(draining)" in
+	// API-rendered text.
+	sp, err := newStatusSessionProviderForCityWithSnapshot(cfg, cityPath, nil)
+	if err != nil {
+		message := fmt.Sprintf("gc status: %v", err)
+		if jsonOutput {
+			return writeJSONError(stdout, stderr, "session_provider_failed", message, 1)
+		}
+		fmt.Fprintln(stderr, message) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	dops := newDrainOps(sp)
+	return routeCityStatus(cityPath, cfg, dops, c, reason, jsonOutput, stdout, stderr, localFallback)
+}
+
+// cmdCityStatusLocalFallback builds the direct-store status view only when no
+// supervisor API response is available. Its provider receives the loaded
+// session snapshot because ACP transport routing depends on that local state.
+func cmdCityStatusLocalFallback(cfg *config.City, cityPath string, jsonOutput bool, stdout, stderr io.Writer) int {
 	storeStderr := stderr
 	if jsonOutput {
 		storeStderr = io.Discard
 	}
-	store, _, code := openCityStatusStore(cityPath, storeStderr)
+	store, diagnostic, code := openCityStatusStore(cityPath, storeStderr)
 	if code != 0 {
 		if jsonOutput {
 			return writeJSONError(stdout, stderr, "store_open_failed", "gc status: opening bead store failed", code)
@@ -193,20 +252,28 @@ func cmdCityStatus(args []string, jsonOutput bool, stdout, stderr io.Writer) int
 		return 1
 	}
 	dops := newDrainOps(sp)
-	c, reason := cityStatusAPIClient(cityPath)
-	return routeCityStatus(cityPath, cfg, sp, dops, c, reason, jsonOutput, stdout, stderr)
+	if jsonOutput {
+		return doCityStatusJSONWithDiagnosticAndSnapshot(sp, cfg, cityPath, store, diagnostic, statusSnapshot, stdout, stderr)
+	}
+	return doCityStatusWithStoreAndSnapshot(sp, dops, cfg, cityPath, store, statusSnapshot, stdout, stderr)
 }
 
 // cityStatusAPIClient returns (client, "") when the API path is available,
 // or (nil, reason) when the caller should fall back. Indirected through a
 // var so tests inject a client pointed at httptest.Server or force a
 // specific fallback reason without spinning up a real controller.
-var cityStatusAPIClient = func(cityPath string) (*api.Client, string) {
-	if c := apiClient(cityPath); c != nil {
-		return c, ""
-	}
-	return nil, apiClientFallbackReason(cityPath)
-}
+//
+// Uses the shared supervisorFallthroughAPIClient helper (gascity ga-tp7,
+// ra-r9hm6v) rather than plain apiClient: a supervisor-managed city with no
+// standalone [api] port in city.toml — the common case — otherwise falls
+// straight to nil here even though the supervisor is reachable, and
+// `gc status`'s local fallback re-opens the full local bead/dolt store and
+// rescans event archives to rebuild store health, which measured ~9.5s of
+// CPU on a 26-agent/1.2GB city versus ~3.65s for the supervisor to build the
+// status from its warm caches (#5028), the build `gc status` waits for
+// (ga-v1vyh8.17). Status has a local fallback (unlike maintenance), so this
+// change only affects the ROUTE picked, not the correctness of either path.
+var cityStatusAPIClient = supervisorFallthroughAPIClient
 
 // routeCityStatus dispatches `gc status` to the supervisor API when a
 // controller is up; otherwise falls back to the local snapshot builder.
@@ -214,50 +281,40 @@ var cityStatusAPIClient = func(cityPath string) (*api.Client, string) {
 func routeCityStatus(
 	cityPath string,
 	cfg *config.City,
-	sp runtime.Provider,
 	dops drainOps,
 	c *api.Client,
 	nilReason string,
 	jsonOutput bool,
 	stdout, stderr io.Writer,
+	fallback func() int,
 ) int {
-	const cmdName = "status"
-	if c != nil {
-		cr, err := c.GetStatus()
-		if err == nil {
-			logRoute(stderr, cmdName, "api", "")
-			return renderCityStatusFromAPI(cityPath, cr, dops, jsonOutput, stdout)
-		}
-		if !api.ShouldFallbackForRead(c, err) {
-			logRoute(stderr, cmdName, "api", "error")
-			fmt.Fprintf(stderr, "gc status: %v\n", err) //nolint:errcheck // best-effort stderr
-			return 1
-		}
-		logRoute(stderr, cmdName, "fallback", api.FallbackReason(c, err))
-	} else {
-		logRoute(stderr, cmdName, "fallback", nilReason)
-	}
-	store, diagnostic, code := openCityStatusStore(cityPath, stderr)
-	if code != 0 {
-		return code
-	}
-	statusSnapshot := loadStatusSessionSnapshot(cityPath, cfg, cliSessionStore(store, cfg, cityPath), stderr)
-	if jsonOutput {
-		return doCityStatusJSONWithDiagnosticAndSnapshot(sp, cfg, cityPath, store, diagnostic, statusSnapshot, stdout, stderr)
-	}
-	return doCityStatusWithStoreAndSnapshot(sp, dops, cfg, cityPath, store, statusSnapshot, stdout, stderr)
+	var cr api.CachedRead[api.StatusView]
+	return routeRead(c, "status", nilReason, stderr,
+		func() error {
+			var err error
+			cr, err = c.GetStatus()
+			return err
+		},
+		func() int { return renderCityStatusFromAPI(cityPath, cfg, cr, dops, jsonOutput, stdout, stderr) },
+		fallback,
+	)
 }
 
 // renderCityStatusFromAPI renders the server's StatusView using the same
 // text and JSON formatters as the fallback path. The API path adds
-// _cache_age_s on --json output and a staleness banner on human output
-// when cache age > 30 s.
+// _cache_age_s on --json output; human output is followed by the cache-age
+// footer on stderr when the server's cache is behind (writeCacheAgeFooter).
+// The wire rig rows lack the config-derived fields,
+// so they are filled from cfg (fillStatusRigConfigFields) to match the
+// local route's rows.
 //
 // Controller authority is not surfaced through the API response (the
 // server is the controller, so the CLI resolves that locally via
 // controllerStatusForCity — same call the fallback path makes).
-func renderCityStatusFromAPI(cityPath string, cr api.CachedRead[api.StatusView], dops drainOps, jsonOutput bool, stdout io.Writer) int {
+func renderCityStatusFromAPI(cityPath string, cfg *config.City, cr api.CachedRead[api.StatusView], dops drainOps, jsonOutput bool, stdout, stderr io.Writer) int {
 	snapshot := snapshotFromStatusView(cityPath, cr.Body)
+	snapshot.APIURL = cityStatusAPIURL(cfg, snapshot.Controller, stderr)
+	fillStatusRigConfigFields(snapshot.Rigs, cfg)
 	if jsonOutput {
 		writeCityStatusJSONWithCache(snapshot, snapshot.Summary, cr.AgeSeconds, stdout)
 		return 0
@@ -267,9 +324,7 @@ func renderCityStatusFromAPI(cityPath string, cr api.CachedRead[api.StatusView],
 		fmt.Fprintln(stdout)                                                                                                      //nolint:errcheck // best-effort stdout
 		fmt.Fprintf(stdout, "Sessions: %d active, %d suspended\n", cr.Body.SessionCounts.Active, cr.Body.SessionCounts.Suspended) //nolint:errcheck // best-effort stdout
 	}
-	if cr.AgeSeconds > cacheAgeBannerThresholdSeconds {
-		fmt.Fprintf(stdout, "(cache age: %.0fs — reconciler may be lagging)\n", cr.AgeSeconds) //nolint:errcheck // best-effort stdout
-	}
+	writeCacheAgeFooter(stderr, cr.AgeSeconds, cr.Refresh)
 	return 0
 }
 
@@ -284,6 +339,8 @@ func snapshotFromStatusView(cityPath string, v api.StatusView) cityStatusSnapsho
 		Controller:        controllerStatusForCity(cityPath),
 		Beads:             v.Beads,
 		ConditionalWrites: v.ConditionalWrites,
+		Partial:           v.Partial,
+		PartialErrors:     append([]string(nil), v.PartialErrors...),
 		Summary: StatusSummaryJSON{
 			TotalAgents:       v.Summary.TotalAgents,
 			RunningAgents:     v.Summary.RunningAgents,
@@ -322,22 +379,55 @@ func snapshotFromStatusView(cityPath string, v api.StatusView) cityStatusSnapsho
 	}
 	if v.StoreHealth != nil {
 		snapshot.Summary.StoreHealth = &StoreHealth{
-			Path:         v.StoreHealth.Path,
-			SizeBytes:    v.StoreHealth.SizeBytes,
-			LiveRows:     v.StoreHealth.LiveRows,
-			RatioMB:      v.StoreHealth.RatioMB,
-			Warning:      v.StoreHealth.Warning,
-			ThresholdMB:  v.StoreHealth.ThresholdMB,
-			LastGCAt:     v.StoreHealth.LastGCAt,
-			LastGCStatus: v.StoreHealth.LastGCStatus,
+			Path:      v.StoreHealth.Path,
+			SizeBytes: v.StoreHealth.SizeBytes,
+			LiveRows:  v.StoreHealth.LiveRows,
+			// Inverted from the view's positive flag, never inferred from
+			// LiveRows == 0: that would report a genuinely empty store as
+			// unmeasured and reintroduce the conflation the flag removes.
+			// Before the view carried RowsMeasured this field had no source
+			// here at all, so it zero-filled to false and told the renderer
+			// every API-path count was real — including the ones that were
+			// never taken.
+			LiveRowsUnknown: !v.StoreHealth.RowsMeasured,
+			RatioMB:         v.StoreHealth.RatioMB,
+			Warning:         v.StoreHealth.Warning,
+			ThresholdMB:     v.StoreHealth.ThresholdMB,
+			LastGCAt:        v.StoreHealth.LastGCAt,
+			LastGCStatus:    v.StoreHealth.LastGCStatus,
 		}
 	}
 	return snapshot
 }
 
-// writeCityStatusJSONWithCache writes the snapshot's JSON form with a
-// leading _cache_age_s field inserted at the envelope level. Mirrors the
-// envelope shape other routed read commands emit on the API path.
+// fillStatusRigConfigFields sets the config-derived rig fields the status API
+// does not carry (prefix, default_sling_target, default_sling_targets) from
+// the city's own config, matched by rig name, so `gc status --json` prints
+// the same rig rows on both routes. renderRigListFromAPI does the same for
+// `gc rig list` (#2490). A rig cfg does not name keeps its wire row.
+func fillStatusRigConfigFields(rigs []StatusRigJSON, cfg *config.City) {
+	if cfg == nil {
+		return
+	}
+	byName := make(map[string]*config.Rig, len(cfg.Rigs))
+	for i := range cfg.Rigs {
+		byName[cfg.Rigs[i].Name] = &cfg.Rigs[i]
+	}
+	for i := range rigs {
+		rig, ok := byName[rigs[i].Name]
+		if !ok {
+			continue
+		}
+		rigs[i].Prefix = rig.EffectivePrefix()
+		rigs[i].DefaultSlingTarget = rig.DefaultSlingTarget
+		rigs[i].DefaultSlingTargets = append([]string(nil), rig.DefaultSlingTargets...)
+	}
+}
+
+// writeCityStatusJSONWithCache writes the snapshot's JSON form for output
+// read from the city's API, setting StatusJSON.CacheAgeS so _cache_age_s
+// prints as the leading key (0 included). There is no envelope wrapper: the
+// payload is the same StatusJSON the local route prints, plus that field.
 func writeCityStatusJSONWithCache(
 	snapshot cityStatusSnapshot,
 	summary StatusSummaryJSON,
@@ -345,11 +435,8 @@ func writeCityStatusJSONWithCache(
 	stdout io.Writer,
 ) {
 	status := cityStatusJSONFromSnapshot(snapshot, summary)
-	envelope := struct {
-		CacheAgeS  float64 `json:"_cache_age_s"`
-		StatusJSON         // inline
-	}{CacheAgeS: ageSeconds, StatusJSON: status}
-	data, err := json.MarshalIndent(envelope, "", "  ")
+	status.CacheAgeS = &ageSeconds
+	data, err := json.MarshalIndent(status, "", "  ")
 	if err != nil {
 		fmt.Fprintf(stdout, "{\"error\": %q}\n", err.Error()) //nolint:errcheck // best-effort stdout
 		return
@@ -374,18 +461,25 @@ func observeSessionTargetWithWarning(
 		err         error
 	}
 	done := make(chan observeResult, 1)
+	// Read the seam before spawning: a timed-out goroutine can outlive the
+	// caller, and with it a test's restore of the package var.
+	observe := observeSessionTargetForStatus
 	go func() {
-		obs, err := observeSessionTargetForStatus(cityPath, nil, sp, cfg, target.runtimeSessionName)
+		obs, err := observe(cityPath, nil, sp, cfg, target.runtimeSessionName)
 		done <- observeResult{observation: obs, err: err}
 	}()
 
 	select {
 	case result := <-done:
-		if result.err != nil && stderr != nil {
-			fmt.Fprintf(stderr, "%s: observing %q: %v\n", cmdName, target.runtimeSessionName, result.err) //nolint:errcheck // best-effort stderr
+		if result.err != nil {
+			markStatusProviderPartial(sp)
+			if stderr != nil {
+				fmt.Fprintf(stderr, "%s: observing %q: %v\n", cmdName, target.runtimeSessionName, result.err) //nolint:errcheck // best-effort stderr
+			}
 		}
 		return result.observation
 	case <-time.After(statusObservationTimeout):
+		markStatusProviderPartial(sp)
 		if stderr != nil {
 			fmt.Fprintf(stderr, "%s: observing %q timed out after %s\n", cmdName, target.runtimeSessionName, statusObservationTimeout) //nolint:errcheck // best-effort stderr
 		}
@@ -618,11 +712,11 @@ func doCityStatusJSONWithDiagnosticAndSnapshot(
 
 func controllerStatusForCity(cityPath string) ControllerJSON {
 	_, registered, err := registeredCityEntry(cityPath)
-	supervisorWasAlive := false
+	observedSupervisorPID := 0
 	if err == nil && registered {
 		ctrl := ControllerJSON{Mode: "supervisor"}
 		if pid := supervisorAliveHook(); pid != 0 {
-			supervisorWasAlive = true
+			observedSupervisorPID = pid
 			ctrl.PID = pid
 			if running, status, known := supervisorCityRunningHook(cityPath); known {
 				ctrl.Running = running
@@ -635,13 +729,19 @@ func controllerStatusForCity(cityPath string) ControllerJSON {
 			}
 		}
 	}
-	if supervisorWasAlive {
-		if pid := controllerAliveWithin(cityPath, controllerStatusStandaloneFallbackTimeout); pid != 0 {
-			return ControllerJSON{Running: true, PID: pid, Mode: "supervisor"}
+	if observedSupervisorPID != 0 {
+		if identity := controllerIdentityWithin(cityPath, controllerStatusStandaloneFallbackTimeout); identity.PID != 0 {
+			mode := identity.HostingMode
+			if !mode.known() && identity.PID == observedSupervisorPID {
+				// PID equality ties this legacy numeric-only controller response
+				// to the supervisor observed immediately before the retry.
+				mode = controllerHostingSupervisor
+			}
+			return ControllerJSON{Running: true, PID: identity.PID, Mode: string(mode)}
 		}
 	}
-	if pid := controllerAlive(cityPath); pid != 0 {
-		return ControllerJSON{Running: true, PID: pid, Mode: "standalone"}
+	if identity := probeControllerIdentity(cityPath); identity.PID != 0 {
+		return ControllerJSON{Running: true, PID: identity.PID, Mode: string(identity.HostingMode)}
 	}
 	if err == nil && registered {
 		return ControllerJSON{Mode: "supervisor"}
@@ -649,17 +749,17 @@ func controllerStatusForCity(cityPath string) ControllerJSON {
 	return ControllerJSON{}
 }
 
-func controllerAliveWithin(cityPath string, timeout time.Duration) int {
+func controllerIdentityWithin(cityPath string, timeout time.Duration) controllerIdentityReply {
 	if timeout <= 0 {
-		return controllerAlive(cityPath)
+		return probeControllerIdentity(cityPath)
 	}
 	deadline := time.Now().Add(timeout)
 	for {
-		if pid := controllerAlive(cityPath); pid != 0 {
-			return pid
+		if identity := probeControllerIdentity(cityPath); identity.PID != 0 {
+			return identity
 		}
 		if time.Now().After(deadline) {
-			return 0
+			return controllerIdentityReply{}
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -701,6 +801,9 @@ func controllerStatusLine(ctrl ControllerJSON) string {
 			return fmt.Sprintf("standalone-managed (PID %d)", ctrl.PID)
 		}
 	}
+	if ctrl.Running {
+		return fmt.Sprintf("controller running (PID %d, hosting mode unknown)", ctrl.PID)
+	}
 	return "stopped"
 }
 
@@ -739,6 +842,16 @@ func controllerStatusGuidance(ctrl ControllerJSON, cityPath string) []string {
 			return append(lines, "Next: gc supervisor logs to see the init failure")
 		}
 		return append(lines, "Next: gc supervisor logs to inspect startup progress")
+	}
+	if ctrl.Running {
+		authority := "Authority: controller hosting mode unknown"
+		if ctrl.PID != 0 {
+			authority = fmt.Sprintf("Authority: controller PID %d; hosting mode unknown", ctrl.PID)
+		}
+		return []string{
+			authority,
+			"Next: upgrade or restart the running controller to restore authoritative hosting information",
+		}
 	}
 	return nil
 }

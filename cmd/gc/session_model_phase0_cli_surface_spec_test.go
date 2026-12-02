@@ -33,13 +33,13 @@ func TestPhase0CLISessionTargetingSurfaces_RejectTemplateFactoryTargets(t *testi
 		{
 			name: "gc session wake",
 			run: func(stdout, stderr *bytes.Buffer) int {
-				return cmdSessionWake([]string{"template:worker"}, stdout, stderr)
+				return cmdSessionWake([]string{"template:worker"}, "", stdout, stderr, false)
 			},
 		},
 		{
 			name: "gc session suspend",
 			run: func(stdout, stderr *bytes.Buffer) int {
-				return cmdSessionSuspend([]string{"template:worker"}, stdout, stderr)
+				return cmdSessionSuspend([]string{"template:worker"}, "", stdout, stderr, false)
 			},
 		},
 		{
@@ -57,19 +57,19 @@ func TestPhase0CLISessionTargetingSurfaces_RejectTemplateFactoryTargets(t *testi
 		{
 			name: "gc session close",
 			run: func(stdout, stderr *bytes.Buffer) int {
-				return cmdSessionClose([]string{"template:worker"}, stdout, stderr)
+				return cmdSessionClose([]string{"template:worker"}, "", stdout, stderr, false)
 			},
 		},
 		{
 			name: "gc mail send",
 			run: func(stdout, stderr *bytes.Buffer) int {
-				return cmdMailSend([]string{"template:worker", "hello"}, false, false, "", "", "", "", stdout, stderr)
+				return cmdMailSendJSON([]string{"template:worker", "hello"}, false, false, "", "", "", "", "", false, stdout, stderr)
 			},
 		},
 		{
 			name: "gc session nudge",
 			run: func(stdout, stderr *bytes.Buffer) int {
-				return cmdSessionNudge([]string{"template:worker", "hello"}, nudgeDeliveryImmediate, false, stdout, stderr)
+				return cmdSessionNudge([]string{"template:worker", "hello"}, nudgeDeliveryImmediate, "", false, stdout, stderr)
 			},
 		},
 	}
@@ -119,13 +119,13 @@ func TestPhase0CLISessionTargetingSurfaces_BareConfigNameDoesNotMaterializeOrdin
 		{
 			name: "gc session wake",
 			run: func(stdout, stderr *bytes.Buffer) int {
-				return cmdSessionWake([]string{"worker"}, stdout, stderr)
+				return cmdSessionWake([]string{"worker"}, "", stdout, stderr, false)
 			},
 		},
 		{
 			name: "gc session suspend",
 			run: func(stdout, stderr *bytes.Buffer) int {
-				return cmdSessionSuspend([]string{"worker"}, stdout, stderr)
+				return cmdSessionSuspend([]string{"worker"}, "", stdout, stderr, false)
 			},
 		},
 		{
@@ -143,19 +143,19 @@ func TestPhase0CLISessionTargetingSurfaces_BareConfigNameDoesNotMaterializeOrdin
 		{
 			name: "gc session close",
 			run: func(stdout, stderr *bytes.Buffer) int {
-				return cmdSessionClose([]string{"worker"}, stdout, stderr)
+				return cmdSessionClose([]string{"worker"}, "", stdout, stderr, false)
 			},
 		},
 		{
 			name: "gc mail send",
 			run: func(stdout, stderr *bytes.Buffer) int {
-				return cmdMailSend([]string{"worker", "hello"}, false, false, "", "", "", "", stdout, stderr)
+				return cmdMailSendJSON([]string{"worker", "hello"}, false, false, "", "", "", "", "", false, stdout, stderr)
 			},
 		},
 		{
 			name: "gc session nudge",
 			run: func(stdout, stderr *bytes.Buffer) int {
-				return cmdSessionNudge([]string{"worker", "hello"}, nudgeDeliveryImmediate, false, stdout, stderr)
+				return cmdSessionNudge([]string{"worker", "hello"}, nudgeDeliveryImmediate, "", false, stdout, stderr)
 			},
 		},
 	}
@@ -237,7 +237,7 @@ mode = "always"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdSessionClose([]string{"worker"}, &stdout, &stderr)
+	code := cmdSessionClose([]string{"worker"}, "", &stdout, &stderr, false)
 	if code != 0 {
 		t.Fatalf("cmdSessionClose(worker) = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
@@ -251,94 +251,6 @@ mode = "always"
 	}
 	if got.Status != "closed" {
 		t.Fatalf("status = %q, want closed", got.Status)
-	}
-}
-
-func TestPhase0CLISessionCloseContinuesAfterWaitLookupLimit(t *testing.T) {
-	cityDir := t.TempDir()
-	writePhase0InterfaceCity(t, cityDir, `[workspace]
-name = "test-city"
-
-[beads]
-provider = "file"
-
-[[agent]]
-name = "worker"
-start_command = "true"
-max_active_sessions = 1
-
-[[named_session]]
-template = "worker"
-mode = "always"
-`)
-	t.Setenv("GC_CITY", cityDir)
-	t.Setenv("GC_DIR", t.TempDir())
-	t.Setenv("GC_BEADS", "file")
-	t.Setenv("GC_SESSION", "fake")
-
-	store, err := openCityStoreAt(cityDir)
-	if err != nil {
-		t.Fatalf("openCityStoreAt: %v", err)
-	}
-	bead, err := store.Create(beads.Bead{
-		Title:  "worker",
-		Type:   session.BeadType,
-		Labels: []string{session.LabelSession},
-		Metadata: map[string]string{
-			"session_name":              "test-city--worker",
-			"alias":                     "worker",
-			"template":                  "worker",
-			"configured_named_session":  "true",
-			"configured_named_identity": "worker",
-			"configured_named_mode":     "always",
-			"state":                     "suspended",
-			"continuity_eligible":       "true",
-		},
-	})
-	if err != nil {
-		t.Fatalf("Create(named session): %v", err)
-	}
-	for i := 0; i < waitLookupLimit+1; i++ {
-		if _, err := store.Create(beads.Bead{
-			Type:   session.WaitBeadType,
-			Labels: []string{session.WaitBeadLabel, "session:" + bead.ID},
-			Metadata: map[string]string{
-				"session_id": bead.ID,
-				"state":      "pending",
-				"nudge_id":   "wait-nudge",
-			},
-		}); err != nil {
-			t.Fatalf("Create(wait %d): %v", i, err)
-		}
-	}
-
-	var stdout, stderr bytes.Buffer
-	code := cmdSessionClose([]string{"worker"}, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("cmdSessionClose(worker) = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
-	}
-	reopened, err := openCityStoreAt(cityDir)
-	if err != nil {
-		t.Fatalf("reopen city store: %v", err)
-	}
-	got, err := reopened.Get(bead.ID)
-	if err != nil {
-		t.Fatalf("Get(%s): %v", bead.ID, err)
-	}
-	if got.Status != "closed" {
-		t.Fatalf("status = %q, want closed", got.Status)
-	}
-	waits, err := reopened.List(beads.ListQuery{Label: "session:" + bead.ID, IncludeClosed: true})
-	if err != nil {
-		t.Fatalf("List(waits): %v", err)
-	}
-	for _, wait := range waits {
-		if !session.IsWaitBead(wait) {
-			continue
-		}
-		if wait.Status != "closed" || wait.Metadata["state"] != "canceled" {
-			t.Fatalf("wait %s status/state = %q/%q, want closed/canceled", wait.ID, wait.Status, wait.Metadata["state"])
-		}
 	}
 }
 

@@ -3,24 +3,30 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/md5" //nolint:gosec // Kimi uses MD5 as its documented workdir storage key.
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/reconcilekey"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionauto "github.com/gastownhall/gascity/internal/runtime/auto"
 	"github.com/gastownhall/gascity/internal/session"
@@ -36,6 +42,45 @@ func newSessionFakeState(t *testing.T) *fakeState {
 }
 
 const testEventTimeout = 5 * time.Second
+
+// streamHeaderCommitTimeout bounds how long the stopped-stream tests wait for
+// committed status headers. The server normally flushes them within a few
+// milliseconds, but client and server share one test process, and full-suite
+// load has stalled that process for 2.4 s and 4.8 s (ga-kaca7z). The bound
+// only has to catch headers that never arrive.
+const streamHeaderCommitTimeout = 15 * time.Second
+
+func sameCanonicalTestPath(got, want string) bool {
+	canonicalGot, gotErr := filepath.EvalSymlinks(got)
+	canonicalWant, wantErr := filepath.EvalSymlinks(want)
+	if gotErr != nil || wantErr != nil {
+		return filepath.Clean(got) == filepath.Clean(want)
+	}
+	return canonicalGot == canonicalWant
+}
+
+func TestSameCanonicalTestPathResolvesSymlinkAliases(t *testing.T) {
+	realDir := filepath.Join(t.TempDir(), "real")
+	if err := os.Mkdir(realDir, 0o755); err != nil {
+		t.Fatalf("mkdir real dir: %v", err)
+	}
+	realPath := filepath.Join(realDir, "context.jsonl")
+	if err := os.WriteFile(realPath, []byte("transcript\n"), 0o600); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+	aliasDir := filepath.Join(filepath.Dir(realDir), "alias")
+	if err := os.Symlink(realDir, aliasDir); err != nil {
+		t.Fatalf("symlink real dir: %v", err)
+	}
+	aliasPath := filepath.Join(aliasDir, filepath.Base(realPath))
+
+	if !sameCanonicalTestPath(aliasPath, realPath) {
+		t.Fatalf("symlink aliases should identify the same path: got %q, want %q", aliasPath, realPath)
+	}
+	if sameCanonicalTestPath(aliasPath, filepath.Join(realDir, "missing.jsonl")) {
+		t.Fatal("distinct paths must not compare equal")
+	}
+}
 
 func decodeAsyncAccepted(t *testing.T, body io.Reader) asyncAcceptedBody {
 	t.Helper()
@@ -152,10 +197,11 @@ func requestIDMatches(got, want string) bool {
 	return got == want
 }
 
-// waitForRequestFailed polls for a request.failed event with the given request_id.
-func waitForRequestFailed(t *testing.T, prov events.Provider, requestID string, timeout time.Duration) *RequestFailedPayload {
+// waitForRequestFailed polls for a request.failed event with the given
+// request_id, for up to testEventTimeout.
+func waitForRequestFailed(t *testing.T, prov events.Provider, requestID string) *RequestFailedPayload {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
+	deadline := time.Now().Add(testEventTimeout)
 	for time.Now().Before(deadline) {
 		failedEvents, _ := prov.List(events.Filter{Type: events.RequestFailed})
 		for _, e := range failedEvents {
@@ -187,7 +233,7 @@ func waitForNSessionCreateEvents(t *testing.T, prov events.Provider, n int, time
 
 func createTestSession(t *testing.T, store beads.Store, sp *runtime.Fake, title string) session.Info {
 	t.Helper()
-	mgr := session.NewManagerWithOptions(store, sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(store), sp, session.WithCityPath(t.TempDir()))
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "default", Title: title, Command: "echo test", WorkDir: "/tmp", Provider: "test", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
 		t.Fatalf("create session: %v", err)
@@ -197,8 +243,8 @@ func createTestSession(t *testing.T, store beads.Store, sp *runtime.Fake, title 
 
 func suspendSessionForPermissionModeTest(t *testing.T, fs *fakeState, id string) {
 	t.Helper()
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
-	if err := mgr.Suspend(id); err != nil {
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+	if err := mgr.Suspend(context.Background(), testOperatorIn(t, fs.cityPath), id, false); err != nil {
 		t.Fatalf("suspend session: %v", err)
 	}
 }
@@ -458,9 +504,11 @@ func seedQueuedWaitNudge(t *testing.T, fs *fakeState, wait beads.Bead, agentName
 		t.Fatalf("set wait nudge_id: %v", err)
 	}
 	if _, err := fs.cityBeadStore.Create(beads.Bead{
-		Type:   "nudge",
-		Title:  "nudge:" + nudgeID,
-		Labels: []string{"nudge:" + nudgeID},
+		Type:  "nudge",
+		Title: "nudge:" + nudgeID,
+		// gc:nudge is what every real shadow bead carries (cmd/gc
+		// nudge_beads.go), and what makes it nudges-class rather than work.
+		Labels: []string{"gc:nudge", "nudge:" + nudgeID},
 		Metadata: map[string]string{
 			"nudge_id": nudgeID,
 			"state":    "queued",
@@ -525,7 +573,7 @@ func createSessionCloseWaitOverflowWithQueuedNudges(t *testing.T, fs *fakeState,
 		if _, err := fs.cityBeadStore.Create(beads.Bead{
 			Type:   "nudge",
 			Title:  "nudge:" + nudgeID,
-			Labels: []string{"nudge:" + nudgeID},
+			Labels: []string{"gc:nudge", "nudge:" + nudgeID},
 			Metadata: map[string]string{
 				"nudge_id": nudgeID,
 				"state":    "queued",
@@ -639,6 +687,38 @@ func writeNamedSessionJSONL(t *testing.T, searchBase, workDir, fileName string, 
 	}
 }
 
+// writeNamedSessionJSONLAtomic writes the session transcript the way a writer
+// that finishes a file before publishing it does: a temp file in the same
+// directory, then a rename onto fileName. Use it for a first write that a live
+// stream may be looking for, so the stream sees either no file or the whole
+// file, never a created-but-empty one. Do not use it to rewrite a file a
+// stream already holds open: the rename leaves that stream reading the old
+// inode.
+func writeNamedSessionJSONLAtomic(t *testing.T, searchBase, workDir, fileName string, lines ...string) {
+	t.Helper()
+	dir := filepath.Join(searchBase, sessionlog.ProjectSlug(workDir))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tmp, err := os.CreateTemp(dir, "."+fileName+".tmp-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tmp.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
+		_ = tmp.Close()
+		t.Fatal(err)
+	}
+	if err := tmp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp.Name(), filepath.Join(dir, fileName)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type syncResponseRecorder struct {
 	*httptest.ResponseRecorder
 	mu sync.Mutex
@@ -672,16 +752,67 @@ func (r *syncResponseRecorder) BodyString() string {
 
 func waitForRecorderSubstring(t *testing.T, rec *syncResponseRecorder, want string, timeout time.Duration) string {
 	t.Helper()
+	return waitForRecorderBody(rec, timeout, func(body string) bool {
+		return strings.Contains(body, want)
+	})
+}
 
+// waitForRecorderBody polls rec until done reports true for its body or
+// timeout elapses, and returns the last body it read.
+func waitForRecorderBody(rec *syncResponseRecorder, timeout time.Duration, done func(body string) bool) string {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		body := rec.BodyString()
-		if strings.Contains(body, want) {
+		if done(body) {
 			return body
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	return rec.BodyString()
+}
+
+// sseFrameComplete reports whether body holds the whole SSE frame that
+// contains want. writeSSEFrame writes a frame's event line, "data: ",
+// payload, and blank-line terminator as separate writes, so a body that
+// merely contains want can end mid-frame. Compact JSON payloads hold no raw
+// newline, so the first blank line after want ends that frame.
+func sseFrameComplete(body, want string) bool {
+	i := strings.Index(body, want)
+	return i >= 0 && strings.Contains(body[i:], "\n\n")
+}
+
+// waitForRecorderFrame is waitForRecorderSubstring for a caller that decodes
+// the frame containing want: it waits until that frame is complete (see
+// sseFrameComplete).
+func waitForRecorderFrame(t *testing.T, rec *syncResponseRecorder, want string, timeout time.Duration) string {
+	t.Helper()
+	return waitForRecorderBody(rec, timeout, func(body string) bool {
+		return sseFrameComplete(body, want)
+	})
+}
+
+func TestSSEFrameComplete(t *testing.T) {
+	const payload = `{"request_id":"req-1"}`
+	tests := []struct {
+		name string
+		body string
+		want string
+		ok   bool
+	}{
+		{name: "event line only", body: "event: pending\n", want: "event: pending\n"},
+		{name: "data prefix without payload", body: "event: pending\ndata: ", want: "event: pending\n"},
+		{name: "payload without blank line", body: "event: pending\ndata: " + payload + "\n", want: "event: pending\n"},
+		{name: "blank line only before want", body: ": keepalive\n\nevent: pending\ndata: " + payload + "\n", want: "event: pending\n"},
+		{name: "finished frame with a longer event name", body: "event: pending_cleared\ndata: " + payload + "\n\n", want: "event: pending\n"},
+		{name: "finished frame", body: "id: 7\nevent: pending\ndata: " + payload + "\n\n", want: "event: pending\n", ok: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sseFrameComplete(tt.body, tt.want); got != tt.ok {
+				t.Fatalf("sseFrameComplete(%q, %q) = %v, want %v", tt.body, tt.want, got, tt.ok)
+			}
+		})
+	}
 }
 
 func TestHandleSessionList(t *testing.T) {
@@ -721,8 +852,8 @@ func TestHandleSessionListFilterByState(t *testing.T) {
 	createTestSession(t, fs.cityBeadStore, fs.sp, "Stay Active")
 
 	// Suspend one.
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
-	if err := mgr.Suspend(info.ID); err != nil {
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+	if err := mgr.Suspend(context.Background(), testOperatorIn(t, fs.cityPath), info.ID, false); err != nil {
 		t.Fatalf("suspend: %v", err)
 	}
 
@@ -737,6 +868,85 @@ func TestHandleSessionListFilterByState(t *testing.T) {
 	}
 	if resp.Total != 1 {
 		t.Errorf("got total %d, want 1 (only active)", resp.Total)
+	}
+}
+
+// TestHandleSessionListStateFilterListsClosedSessions pins the state filter of
+// both session list routes against closed sessions: the default and the
+// open-state filters list open sessions only, while "closed", "all" and a list
+// naming closed include the closed ones, reported as state "closed". The read
+// model used to fetch open rows only, so a closed-inclusive filter matched
+// nothing.
+func TestHandleSessionListStateFilterListsClosedSessions(t *testing.T) {
+	fs := newSessionFakeState(t)
+	srv := New(fs)
+	h := newTestCityHandlerWith(t, fs, srv)
+
+	open := createTestSession(t, fs.cityBeadStore, fs.sp, "Still Open")
+	closed := createTestSession(t, fs.cityBeadStore, fs.sp, "Closed Now")
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+	if err := mgr.Close(context.Background(), testOperatorIn(t, fs.cityPath), closed.ID); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	routes := []struct {
+		name  string
+		serve func(query string) *httptest.ResponseRecorder
+	}{
+		{name: "city", serve: func(query string) *httptest.ResponseRecorder {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, cityURL(fs, "/sessions"+query), nil))
+			return rec
+		}},
+		{name: "legacy", serve: func(query string) *httptest.ResponseRecorder {
+			rec := httptest.NewRecorder()
+			srv.legacySessionHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v0/sessions"+query, nil))
+			return rec
+		}},
+	}
+	cases := []struct {
+		name  string
+		query string
+		want  []string
+	}{
+		{name: "default", query: "", want: []string{open.ID}},
+		{name: "active", query: "?state=active", want: []string{open.ID}},
+		{name: "closed", query: "?state=closed", want: []string{closed.ID}},
+		{name: "all", query: "?state=all", want: []string{open.ID, closed.ID}},
+		{name: "active_or_closed", query: "?state=active,closed", want: []string{open.ID, closed.ID}},
+	}
+	for _, route := range routes {
+		for _, tc := range cases {
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				rec := route.serve(tc.query)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+				}
+				var resp struct {
+					Items []sessionResponse `json:"items"`
+					Total int               `json:"total"`
+				}
+				if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+					t.Fatalf("decode: %v", err)
+				}
+				got := make(map[string]string, len(resp.Items))
+				for _, item := range resp.Items {
+					got[item.ID] = item.State
+				}
+				if len(got) != len(tc.want) || resp.Total != len(tc.want) {
+					t.Fatalf("listed %v (total %d), want exactly %v", got, resp.Total, tc.want)
+				}
+				for _, id := range tc.want {
+					state, ok := got[id]
+					if !ok {
+						t.Fatalf("listed %v, missing %s", got, id)
+					}
+					if id == closed.ID && state != "closed" {
+						t.Fatalf("closed session %s state = %q, want %q", id, state, "closed")
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -795,6 +1005,47 @@ func TestHandleSessionListPagination(t *testing.T) {
 	}
 	if page2.NextCursor != "" {
 		t.Errorf("page2: got next_cursor %q, want empty (last page)", page2.NextCursor)
+	}
+}
+
+func TestHandleSessionListEnrichesOnlyRequestedPage(t *testing.T) {
+	fs := newSessionFakeState(t)
+	createTestSession(t, fs.cityBeadStore, fs.sp, "S1")
+	createTestSession(t, fs.cityBeadStore, fs.sp, "S2")
+	createTestSession(t, fs.cityBeadStore, fs.sp, "S3")
+	counting := &getCountingStore{Store: fs.cityBeadStore}
+	fs.cityBeadStore = counting
+	fs.sp.Calls = nil
+
+	h := newTestCityHandler(t, fs)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", cityURL(fs, "/sessions?limit=1&peek=true"), nil)
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+
+	var resp struct {
+		Items []sessionResponse `json:"items"`
+		Total int               `json:"total"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Items) != 1 || resp.Total != 3 {
+		t.Fatalf("items/total = %d/%d, want 1/3", len(resp.Items), resp.Total)
+	}
+	peekCalls := 0
+	for _, call := range fs.sp.SnapshotCalls() {
+		if call.Method == "Peek" {
+			peekCalls++
+		}
+	}
+	if peekCalls != 1 {
+		t.Fatalf("Peek calls = %d, want 1 for the requested page", peekCalls)
+	}
+	if got := counting.gets.Load(); got != 0 {
+		t.Fatalf("store.Get calls = %d, want 0 for the Huma session-list read model", got)
 	}
 }
 
@@ -916,6 +1167,141 @@ func newHermeticCodexSessionSearchPath(t *testing.T) string {
 	return t.TempDir()
 }
 
+const codexTestContextWindow = 258_400
+
+// writeCanonicalCodexTelemetryRollout writes the three real Codex rollout
+// records needed by session telemetry: session_meta identifies the rollout,
+// turn_context carries the model, and event_msg/token_count carries the latest
+// prompt usage and provider-reported context window. Codex input_tokens already
+// includes cached_input_tokens, so cached tokens are deliberately non-zero to
+// catch callers that incorrectly add or subtract them when computing context
+// occupancy.
+func writeCanonicalCodexTelemetryRollout(t *testing.T, root string, ts time.Time, sessionKey, workDir, model string, inputTokens, cachedInputTokens int) {
+	t.Helper()
+
+	local := ts.In(time.Local)
+	dir := filepath.Join(root, local.Format("2006"), local.Format("01"), local.Format("02"))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("MkdirAll Codex rollout dir: %v", err)
+	}
+	path := filepath.Join(dir, "rollout-"+local.Format("2006-01-02T15-04-05")+"-"+sessionKey+".jsonl")
+	outputTokens := 400
+	reasoningTokens := 100
+	lastTotalTokens := inputTokens + outputTokens
+	// Keep cumulative usage far above the current request so the assertions
+	// catch code that mistakes lifetime spend for current context occupancy.
+	cumulativeInputTokens := inputTokens + 600_000
+	cumulativeCachedInputTokens := cachedInputTokens + 300_000
+	cumulativeOutputTokens := outputTokens + 25_000
+	cumulativeTotalTokens := cumulativeInputTokens + cumulativeOutputTokens
+	lines := []string{
+		fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"id":%q,"timestamp":%q,"cwd":%q,"originator":"codex-tui","cli_version":"0.121.0","source":"cli","model_provider":"openai"}}`, ts.UTC().Format(time.RFC3339Nano), sessionKey, ts.UTC().Format(time.RFC3339Nano), workDir),
+		fmt.Sprintf(`{"timestamp":%q,"type":"turn_context","payload":{"turn_id":"019d9845-45f6-70d2-86e8-53d8a44a830f","cwd":%q,"current_date":%q,"timezone":"Etc/UTC","approval_policy":"never","sandbox_policy":{"type":"danger-full-access"},"model":%q,"personality":"pragmatic"}}`, ts.Add(100*time.Millisecond).UTC().Format(time.RFC3339Nano), workDir, ts.Format("2006-01-02"), model),
+		fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":%d,"cached_input_tokens":%d,"output_tokens":%d,"reasoning_output_tokens":%d,"total_tokens":%d},"last_token_usage":{"input_tokens":%d,"cached_input_tokens":%d,"output_tokens":%d,"reasoning_output_tokens":%d,"total_tokens":%d},"model_context_window":%d},"rate_limits":{"limit_id":"codex","limit_name":null,"primary":{"used_percent":0.0,"window_minutes":300,"resets_at":1776394093},"secondary":{"used_percent":0.0,"window_minutes":10080,"resets_at":1776980893},"credits":null,"plan_type":"pro"}}}`, ts.Add(200*time.Millisecond).UTC().Format(time.RFC3339Nano), cumulativeInputTokens, cumulativeCachedInputTokens, cumulativeOutputTokens, reasoningTokens, cumulativeTotalTokens, inputTokens, cachedInputTokens, outputTokens, reasoningTokens, lastTotalTokens, codexTestContextWindow),
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile Codex rollout: %v", err)
+	}
+}
+
+func TestHandleSessionListIncludesKeyedCodexTelemetryWithoutPerSessionGets(t *testing.T) {
+	fs := newSessionFakeState(t)
+	searchBase := newHermeticCodexSessionSearchPath(t)
+	workDir := t.TempDir()
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+
+	type wantTelemetry struct {
+		info       session.Info
+		sessionKey string
+		model      string
+		pct        int
+	}
+	wants := []wantTelemetry{
+		{sessionKey: "019e9966-aaaa-7000-8000-26a2dd7e15b3", model: "gpt-5.4", pct: 10},
+		{sessionKey: "019e9966-bbbb-7000-8000-26a2dd7e15b3", model: "gpt-5.5", pct: 50},
+	}
+	inputTokens := []int{25_840, 129_200}
+	cachedInputTokens := []int{5_840, 29_200}
+	now := time.Now()
+	for i := range wants {
+		info, err := mgr.CreateSession(context.Background(), session.CreateOptions{
+			Template: "myrig/worker",
+			Title:    fmt.Sprintf("Codex Chat %d", i+1),
+			Command:  "codex",
+			WorkDir:  workDir,
+			// The concrete configured name need not contain "codex"; the
+			// persisted provider_kind is the canonical transcript family.
+			Provider: "remote-openai",
+			Env:      nil,
+			Resume:   session.ProviderResume{},
+			Hints:    runtime.Config{},
+			ExtraMeta: map[string]string{
+				"session_origin": "manual",
+				"provider_kind":  "codex",
+			},
+		})
+		if err != nil {
+			t.Fatalf("Create Codex session %d: %v", i+1, err)
+		}
+		if err := mgr.PersistSessionKey(info.ID, wants[i].sessionKey); err != nil {
+			t.Fatalf("PersistSessionKey(%s): %v", info.ID, err)
+		}
+		wants[i].info = info
+		writeCanonicalCodexTelemetryRollout(t, searchBase, now, wants[i].sessionKey, workDir, wants[i].model, inputTokens[i], cachedInputTokens[i])
+	}
+
+	// Wrap only after all session setup so any Get call below belongs to the
+	// session-list read path under test, not fixture creation or key capture.
+	counting := &getCountingStore{Store: fs.cityBeadStore}
+	fs.cityBeadStore = counting
+	srv := New(fs)
+	srv.sessionLogSearchPaths = []string{searchBase}
+	h := newTestCityHandlerWith(t, fs, srv)
+
+	req := httptest.NewRequest("GET", cityURL(fs, "/sessions?template=myrig%2Fworker"), nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+
+	var resp struct {
+		Items []sessionResponse `json:"items"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Items) != len(wants) {
+		t.Fatalf("got %d items, want %d: %#v", len(resp.Items), len(wants), resp.Items)
+	}
+	byID := make(map[string]sessionResponse, len(resp.Items))
+	for _, item := range resp.Items {
+		byID[item.ID] = item
+	}
+	for _, want := range wants {
+		got, ok := byID[want.info.ID]
+		if !ok {
+			t.Errorf("missing session %s in list response", want.info.ID)
+			continue
+		}
+		if !got.Running {
+			t.Errorf("session %s Running = false, want true", want.info.ID)
+		}
+		if got.Model != want.model {
+			t.Errorf("session %s Model = %q, want %q", want.info.ID, got.Model, want.model)
+		}
+		if got.ContextPct == nil || *got.ContextPct != want.pct {
+			t.Errorf("session %s ContextPct = %v, want %d", want.info.ID, got.ContextPct, want.pct)
+		}
+		if got.ContextWindow == nil || *got.ContextWindow != codexTestContextWindow {
+			t.Errorf("session %s ContextWindow = %v, want %d", want.info.ID, got.ContextWindow, codexTestContextWindow)
+		}
+	}
+	if got := counting.gets.Load(); got != 0 {
+		t.Fatalf("store.Get calls = %d, want 0 for keyed Codex session-list telemetry", got)
+	}
+}
+
 func TestHandleSessionListSkipsWorkdirOnlyCodexTranscriptDiscovery(t *testing.T) {
 	fs := newSessionFakeState(t)
 	searchBase := newHermeticCodexSessionSearchPath(t)
@@ -924,7 +1310,7 @@ func TestHandleSessionListSkipsWorkdirOnlyCodexTranscriptDiscovery(t *testing.T)
 	h := newTestCityHandlerWith(t, fs, srv)
 
 	workDir := t.TempDir()
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "myrig/worker", Title: "Codex Chat", Command: "codex", WorkDir: workDir, Provider: "codex-max", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
@@ -933,17 +1319,7 @@ func TestHandleSessionListSkipsWorkdirOnlyCodexTranscriptDiscovery(t *testing.T)
 		t.Fatalf("SessionKey = %q, want empty for codex provider without SessionIDFlag", info.SessionKey)
 	}
 
-	codexDir := filepath.Join(searchBase, "2026", "04", "18")
-	if err := os.MkdirAll(codexDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	codexPayload := strings.Join([]string{
-		fmt.Sprintf(`{"type":"session_meta","payload":{"cwd":%q}}`, workDir),
-		`{"type":"assistant","message":{"model":"gpt-5.5","usage":{"input_tokens":1000}}}`,
-	}, "\n") + "\n"
-	if err := os.WriteFile(filepath.Join(codexDir, "session.jsonl"), []byte(codexPayload), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
+	writeCanonicalCodexTelemetryRollout(t, searchBase, time.Now(), "019e9966-cccc-7000-8000-26a2dd7e15b3", workDir, "gpt-5.5", 25_840, 5_840)
 
 	req := httptest.NewRequest("GET", cityURL(fs, "/sessions?template=myrig%2Fworker"), nil)
 	rec := httptest.NewRecorder()
@@ -961,8 +1337,8 @@ func TestHandleSessionListSkipsWorkdirOnlyCodexTranscriptDiscovery(t *testing.T)
 	if len(resp.Items) != 1 || resp.Items[0].ID != info.ID {
 		t.Fatalf("items = %#v, want session %s", resp.Items, info.ID)
 	}
-	if resp.Items[0].Model != "" || resp.Items[0].ContextPct != nil {
-		t.Fatalf("session list used workdir-only Codex transcript discovery: model=%q context=%v", resp.Items[0].Model, resp.Items[0].ContextPct)
+	if got := resp.Items[0]; got.Model != "" || got.ContextPct != nil || got.ContextWindow != nil || got.Activity != "" {
+		t.Fatalf("session list used foreign workdir-only Codex telemetry: model=%q context_pct=%v context_window=%v activity=%q", got.Model, got.ContextPct, got.ContextWindow, got.Activity)
 	}
 }
 
@@ -974,23 +1350,13 @@ func TestHandleSessionGetAllowsWorkdirOnlyCodexTranscriptDiscovery(t *testing.T)
 	h := newTestCityHandlerWith(t, fs, srv)
 
 	workDir := t.TempDir()
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "myrig/worker", Title: "Codex Chat", Command: "codex", WorkDir: workDir, Provider: "codex-max", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 
-	codexDir := filepath.Join(searchBase, "2026", "04", "18")
-	if err := os.MkdirAll(codexDir, 0o755); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
-	codexPayload := strings.Join([]string{
-		fmt.Sprintf(`{"type":"session_meta","payload":{"cwd":%q}}`, workDir),
-		`{"type":"assistant","message":{"model":"gpt-5.5","usage":{"input_tokens":1000}}}`,
-	}, "\n") + "\n"
-	if err := os.WriteFile(filepath.Join(codexDir, "session.jsonl"), []byte(codexPayload), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
+	writeCanonicalCodexTelemetryRollout(t, searchBase, time.Now(), "019e9966-dddd-7000-8000-26a2dd7e15b3", workDir, "gpt-5.5", 25_840, 5_840)
 
 	req := httptest.NewRequest("GET", cityURL(fs, "/session/")+info.ID, nil)
 	rec := httptest.NewRecorder()
@@ -1008,6 +1374,12 @@ func TestHandleSessionGetAllowsWorkdirOnlyCodexTranscriptDiscovery(t *testing.T)
 	}
 	if resp.Model != "gpt-5.5" {
 		t.Fatalf("model = %q, want gpt-5.5", resp.Model)
+	}
+	if resp.ContextPct == nil || *resp.ContextPct != 10 {
+		t.Fatalf("context_pct = %v, want 10", resp.ContextPct)
+	}
+	if resp.ContextWindow == nil || *resp.ContextWindow != codexTestContextWindow {
+		t.Fatalf("context_window = %v, want %d", resp.ContextWindow, codexTestContextWindow)
 	}
 }
 
@@ -1111,7 +1483,7 @@ func TestHandleSessionSuspend(t *testing.T) {
 	}
 
 	// Verify the session is now suspended.
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	got, err := mgr.Get(info.ID)
 	if err != nil {
 		t.Fatalf("get: %v", err)
@@ -1133,11 +1505,11 @@ func TestHandleSessionSuspend_IllegalTransition(t *testing.T) {
 
 	info := createTestSession(t, fs.cityBeadStore, fs.sp, "To Drain")
 
-	// Drain the session directly via the manager (the API surface for drain
-	// lives elsewhere; this test isolates the transition check).
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
-	if err := mgr.BeginDrain(info.ID, "shutdown"); err != nil {
-		t.Fatalf("BeginDrain: %v", err)
+	// Drain the session the way the controller's drain-ack path does, the
+	// only writer of state=draining (this test isolates the transition check).
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+	if err := mgr.PersistedStore().ApplyPatch(info.ID, session.DrainAckStopPendingPatch(time.Now())); err != nil {
+		t.Fatalf("seeding drain-ack stop-pending: %v", err)
 	}
 
 	w := httptest.NewRecorder()
@@ -1195,7 +1567,7 @@ func TestHandleSessionClose(t *testing.T) {
 	}
 
 	// Session should no longer appear in default listing (excludes closed).
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	sessions, err := mgr.List("", "")
 	if err != nil {
 		t.Fatalf("list: %v", err)
@@ -1393,7 +1765,7 @@ func TestHandleSessionCloseDeleteRetriesTransientConflict(t *testing.T) {
 func TestDeleteSessionBeadAfterCloseReturnsLastTransientError(t *testing.T) {
 	store := &alwaysTransientDeleteConflictStore{Store: beads.NewMemStore()}
 
-	err := deleteSessionBeadAfterClose(store, "gc-test")
+	err := deleteSessionBeadAfterClose(beadstest.Sessions(store), "gc-test")
 
 	if err == nil {
 		t.Fatal("deleteSessionBeadAfterClose error = nil, want transient failure")
@@ -1409,7 +1781,7 @@ func TestDeleteSessionBeadAfterCloseReturnsLastTransientError(t *testing.T) {
 func TestDeleteSessionBeadAfterCloseDoesNotRetryNonTransientError(t *testing.T) {
 	store := &nonTransientDeleteErrorStore{err: errors.New("permission denied")}
 
-	err := deleteSessionBeadAfterClose(store, "gc-test")
+	err := deleteSessionBeadAfterClose(beadstest.Sessions(store), "gc-test")
 
 	if err == nil || !strings.Contains(err.Error(), "permission denied") {
 		t.Fatalf("deleteSessionBeadAfterClose error = %v, want permission denied", err)
@@ -1425,7 +1797,7 @@ func TestDeleteSessionBeadAfterCloseLogsAlreadyGone(t *testing.T) {
 	log.SetOutput(&logs)
 	defer log.SetOutput(oldOutput)
 
-	err := deleteSessionBeadAfterClose(deleteMissingStore{Store: beads.NewMemStore()}, "gc-test")
+	err := deleteSessionBeadAfterClose(beadstest.Sessions(deleteMissingStore{Store: beads.NewMemStore()}), "gc-test")
 	if err != nil {
 		t.Fatalf("deleteSessionBeadAfterClose: %v", err)
 	}
@@ -1635,34 +2007,64 @@ func TestHandleSessionWake(t *testing.T) {
 	}
 }
 
-func TestHandleSessionWakeStartsSuspendedRuntime(t *testing.T) {
-	fs := newSessionFakeState(t)
-	srv := New(fs)
-	h := newTestCityHandlerWith(t, fs, srv)
+// TestHandleSessionWakeRecordsWakeOnly is D8 rule 6 (CONTRACT v5.9): POST
+// /wake records the wake and hands the session to the controller; it never
+// starts a runtime in the controller process. A controller that will not
+// start the session says why, with the wake still recorded; it judges the
+// row after the wake. Kills the API wake's own start, a refusal that drops
+// the wake, and a refusal read from the pre-wake row.
+func TestHandleSessionWakeRecordsWakeOnly(t *testing.T) {
+	for name, refusal := range map[string]string{"starts": "", "will not start": "rig \"r\" is suspended"} {
+		t.Run(name, func(t *testing.T) {
+			fs := newSessionFakeState(t)
+			info := createTestSession(t, fs.cityBeadStore, fs.sp, "Suspended Session")
+			mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+			if err := mgr.Suspend(context.Background(), testOperatorIn(t, fs.cityPath), info.ID, false); err != nil {
+				t.Fatalf("Suspend: %v", err)
+			}
+			state := &wakeRefusingState{fakeState: fs, refusal: refusal}
+			h := newTestCityHandlerWith(t, state, New(state))
+			startsBefore := fs.sp.CountCalls("Start", info.SessionName)
 
-	info := createTestSession(t, fs.cityBeadStore, fs.sp, "Suspended Session")
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
-	if err := mgr.Suspend(info.ID); err != nil {
-		t.Fatalf("Suspend: %v", err)
-	}
-	if fs.sp.IsRunning(info.SessionName) {
-		t.Fatalf("session %q running after suspend", info.SessionName)
-	}
+			w := httptest.NewRecorder()
+			synctest.Test(t, func(*testing.T) {
+				h.ServeHTTP(w, newPostRequest(cityURL(fs, "/session/")+info.ID+"/wake", nil))
+				synctest.Wait()
+			})
 
-	w := httptest.NewRecorder()
-	r := newPostRequest(cityURL(fs, "/session/")+info.ID+"/wake", nil)
-	h.ServeHTTP(w, r)
+			if refusal == "" && w.Code != http.StatusOK || refusal != "" && (w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "will not start")) {
+				t.Fatalf("status %d, body %s; want refusal %q", w.Code, w.Body.String(), refusal)
+			}
+			if n := fs.sp.CountCalls("Start", info.SessionName); n != startsBefore {
+				t.Fatalf("Start calls = %d, want the controller to start the session", n-startsBefore)
+			}
+			if got := fs.enqueuedKeys(); !slices.Contains(got, reconcilekey.Session(info.ID)) {
+				t.Fatalf("enqueued keys = %v, want the session handed to the controller", got)
+			}
+			b, err := fs.cityBeadStore.Get(info.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b.Metadata["wake_request"] == "" {
+				t.Fatalf("metadata = %v, want the wake recorded", b.Metadata)
+			}
+			if state.seen.WakeRequest == "" || state.seen.MetadataState == "suspended" {
+				t.Fatalf("refuser read %+v, want the row after the wake", state.seen)
+			}
+		})
+	}
+}
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("got status %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
-	}
-	deadline := time.Now().Add(testEventTimeout)
-	for !fs.sp.IsRunning(info.SessionName) && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !fs.sp.IsRunning(info.SessionName) {
-		t.Fatalf("session %q should be running after async POST /wake start", info.SessionName)
-	}
+// wakeRefusingState is a controller that names why it will not start.
+type wakeRefusingState struct {
+	*fakeState
+	refusal string
+	seen    session.Info
+}
+
+func (s *wakeRefusingState) WakeStartRefusal(info session.Info) (string, bool) {
+	s.seen = info
+	return s.refusal, true
 }
 
 func TestHandleSessionWakeClosed(t *testing.T) {
@@ -1672,8 +2074,8 @@ func TestHandleSessionWakeClosed(t *testing.T) {
 	_ = h
 
 	info := createTestSession(t, fs.cityBeadStore, fs.sp, "Closed Session")
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
-	_ = mgr.Close(info.ID)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+	_ = mgr.Close(context.Background(), testOperatorIn(t, fs.cityPath), info.ID)
 
 	w := httptest.NewRecorder()
 	r := newPostRequest(cityURL(fs, "/session/")+info.ID+"/wake", nil)
@@ -1681,6 +2083,73 @@ func TestHandleSessionWakeClosed(t *testing.T) {
 
 	if w.Code != http.StatusConflict {
 		t.Fatalf("got status %d, want %d; body: %s", w.Code, http.StatusConflict, w.Body.String())
+	}
+}
+
+// TestHandleSessionWakeRefusedForASkippedStateBeforeWriting: when the
+// controller skips the session's state, the API wake answers 409
+// session-conflict naming that reason, judged on the stored row, before
+// anything is written: no wake request, no cleared wake blockers, no wake op
+// and no reconcile poke. Kills a wake that records the wake, and clears the
+// row's blockers, before refusing it.
+func TestHandleSessionWakeRefusedForASkippedStateBeforeWriting(t *testing.T) {
+	e := newControlOpsEnv(t, "auto", "auto")
+	info := e.session(t, "Skipped")
+	if err := e.fs.cityBeadStore.SetMetadataBatch(info.ID, map[string]string{"state": "future-state", "wake_attempts": "3", "churn_count": "2"}); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := e.fs.cityBeadStore.Get(info.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := maps.Clone(stored.Metadata)
+	refuser := &unknownStateRefusingState{fakeState: e.fs, refusal: "its state \"future-state\" is not one this gc version's controller manages, so the controller skips it; `gc session close " + info.ID + "` releases it"}
+	e.resolver.state = refuser
+	pokesBefore := e.fs.pokeCount
+
+	rec := e.post(t, "/session/"+info.ID+"/wake", "", "")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("wake status = %d, want %d; body: %s", rec.Code, http.StatusConflict, rec.Body.String())
+	}
+	for _, want := range []string{"session-conflict", "session " + info.ID + " cannot be woken: ", `\"future-state\"`, "gc session close " + info.ID} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("body missing %q: %s", want, rec.Body.String())
+		}
+	}
+	if refuser.seen.ID != info.ID || refuser.seen.MetadataState != "future-state" {
+		t.Fatalf("refuser read %+v, want the stored row %s", refuser.seen, info.ID)
+	}
+	after, err := e.fs.cityBeadStore.Get(info.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(after.Metadata, before) {
+		t.Fatalf("metadata = %v, want it unchanged: %v", after.Metadata, before)
+	}
+	if rows := e.opRows(t); len(rows) != 0 {
+		t.Fatalf("op rows = %d, want none", len(rows))
+	}
+	if e.fs.pokeCount != pokesBefore {
+		t.Fatalf("pokeCount = %d, want %d", e.fs.pokeCount, pokesBefore)
+	}
+}
+
+// TestHandleSessionWakeKeepsItsConflictAnswerOverTheSkip: a row the wake
+// refuses on its own keeps that answer, though the controller skips its state
+// too: an archived row without continuity is "session <id> is archived", not
+// the skipped-state refusal. Kills a skip check that pre-empts the wake's
+// lifecycle conflicts.
+func TestHandleSessionWakeKeepsItsConflictAnswerOverTheSkip(t *testing.T) {
+	e := newControlOpsEnv(t, "auto", "auto")
+	info := e.session(t, "Archived")
+	if err := e.fs.cityBeadStore.SetMetadataBatch(info.ID, map[string]string{"state": "archived", "continuity_eligible": "false"}); err != nil {
+		t.Fatal(err)
+	}
+	e.resolver.state = &unknownStateRefusingState{fakeState: e.fs, refusal: "its state \"archived\" is not one this gc version's controller manages"}
+
+	rec := e.post(t, "/session/"+info.ID+"/wake", "", "")
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "session "+info.ID+" is archived") || strings.Contains(rec.Body.String(), "cannot be woken") {
+		t.Fatalf("wake status = %d, body: %s; want 409 naming the session archived", rec.Code, rec.Body.String())
 	}
 }
 
@@ -1798,7 +2267,7 @@ func TestHandleSessionPatchRejectsReservedQualifiedAliasOnFork(t *testing.T) {
 	h := newTestCityHandlerWith(t, fs, srv)
 	_ = h
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(
 		context.Background(), session.CreateOptions{Template: "myrig/worker", Title: "Fork", Command: "claude", WorkDir: t.TempDir(), Provider: "claude", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
@@ -1997,6 +2466,50 @@ func TestHandleSessionRenameEmptyTitle(t *testing.T) {
 
 	if w.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("got status %d, want %d; body: %s", w.Code, http.StatusUnprocessableEntity, w.Body.String())
+	}
+}
+
+// TestHandleSessionRenameBlankTitle covers the whitespace-only titles that
+// pass Huma's minLength:"1": they must come back as a 400 that names the
+// problem, not reach the store (where bd answers "title is required", which
+// the API surfaced as a 500) and not blank the stored title.
+func TestHandleSessionRenameBlankTitle(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method string
+		suffix string
+		body   string
+	}{
+		{name: "rename", method: http.MethodPost, suffix: "/rename", body: `{"title":"   "}`},
+		{name: "patch", method: http.MethodPatch, suffix: "", body: `{"title":" \t "}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newSessionFakeState(t)
+			srv := New(fs)
+			h := newTestCityHandlerWith(t, fs, srv)
+
+			info := createTestSession(t, fs.cityBeadStore, fs.sp, "Original")
+
+			req := httptest.NewRequest(tc.method, cityURL(fs, "/session/")+info.ID+tc.suffix, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-GC-Request", "true")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("got status %d, want %d; body: %s", w.Code, http.StatusBadRequest, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), "title cannot be empty") {
+				t.Fatalf("body = %s, want it to name the blank title", w.Body.String())
+			}
+			got, err := fs.cityBeadStore.Get(info.ID)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if got.Title != "Original" {
+				t.Fatalf("stored title = %q, want %q untouched", got.Title, "Original")
+			}
+		})
 	}
 }
 
@@ -2228,6 +2741,9 @@ func TestHumaHandleSessionCreateUsesACPTransportCommandForAgentTemplate(t *testi
 	if got, want := bead.Metadata["transport"], "acp"; got != want {
 		t.Fatalf("transport metadata = %q, want %q", got, want)
 	}
+	if got := bead.Metadata["session_origin"]; got != "ephemeral" {
+		t.Fatalf("session_origin = %q, want ephemeral for Huma agent create", got)
+	}
 }
 
 func TestHandleSessionCreateRejectsACPAgentWithoutACPRouting(t *testing.T) {
@@ -2413,6 +2929,9 @@ command = [broken
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, want %d; body: %s", rec.Code, http.StatusAccepted, rec.Body.String())
 	}
+	// The async create runs after the response; let it finish inside the
+	// test, while the city its start leases in still exists.
+	waitForNSessionCreateEvents(t, fs.eventProv, 1, 5*time.Second)
 }
 
 func TestHandleSessionCreateProviderReturns202WithRequestID(t *testing.T) {
@@ -2477,8 +2996,11 @@ func TestHandleSessionCreateAsync(t *testing.T) {
 	if success.Session.Alias != "sky" {
 		t.Fatalf("Alias = %q, want %q", success.Session.Alias, "sky")
 	}
-	if fs.pokeCount != 1 {
-		t.Fatalf("pokeCount = %d, want 1", fs.pokeCount)
+	// The async create enqueues after emitting its success event, so wait for
+	// the enqueue rather than reading the count immediately.
+	waitForEnqueuedKey(t, fs, reconcilekey.Session(success.Session.ID))
+	if got := fs.enqueueCalls(); got != 1 {
+		t.Fatalf("enqueueCalls = %d, want 1", got)
 	}
 }
 
@@ -2598,6 +3120,9 @@ func TestHandleSessionCreateAsyncAcceptsInlineMessage(t *testing.T) {
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("got status %d, want %d; body: %s", w.Code, http.StatusAccepted, w.Body.String())
 	}
+	// The async create runs after the response; let it finish inside the
+	// test, while the city its start leases in still exists.
+	waitForNSessionCreateEvents(t, fs.eventProv, 1, 5*time.Second)
 }
 
 func TestHandleSessionCreateAsync_PoolTemplateWithoutAliasUsesGeneratedWorkDirIdentity(t *testing.T) {
@@ -2759,7 +3284,7 @@ func TestHandleSessionCreateAsync_PoolTemplateCanonicalizesAliasCollisions(t *te
 	}
 	accepted2 := decodeAsyncAccepted(t, rec.Body)
 	// The second create should fail asynchronously due to alias collision.
-	failure2 := waitForRequestFailed(t, fs.eventProv, accepted2.RequestID, 5*time.Second)
+	failure2 := waitForRequestFailed(t, fs.eventProv, accepted2.RequestID)
 	if failure2 == nil {
 		t.Fatal("expected second create to fail due to alias collision")
 	}
@@ -2782,8 +3307,8 @@ func TestHandleProviderSessionCreateRejectsAsync(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "async session creation is only supported for configured agent templates") {
 		t.Fatalf("body = %q, want provider async guidance", w.Body.String())
 	}
-	if fs.pokeCount != 0 {
-		t.Fatalf("pokeCount = %d, want 0", fs.pokeCount)
+	if got := fs.enqueueCalls(); got != 0 {
+		t.Fatalf("enqueueCalls = %d, want 0", got)
 	}
 }
 
@@ -2803,14 +3328,14 @@ func TestMaterializeNamedSession_RebrandedSingletonKeepsTemplateWorkDirIdentity(
 	}}
 	srv := New(fs)
 
-	spec, ok, err := srv.findNamedSessionSpecForTarget(fs.cityBeadStore, "myrig/boot")
+	spec, ok, err := srv.findNamedSessionSpecForTarget("myrig/boot")
 	if err != nil {
 		t.Fatalf("findNamedSessionSpecForTarget: %v", err)
 	}
 	if !ok {
 		t.Fatal("expected named session spec")
 	}
-	id, err := srv.materializeNamedSession(fs.cityBeadStore, spec)
+	id, err := srv.materializeNamedSession(beadstest.Sessions(fs.cityBeadStore), spec)
 	if err != nil {
 		t.Fatalf("materializeNamedSession: %v", err)
 	}
@@ -2838,14 +3363,14 @@ func TestMaterializeNamedSessionStampsProviderFamilyMetadata(t *testing.T) {
 	}
 	srv := New(fs)
 
-	spec, ok, err := srv.findNamedSessionSpecForTarget(fs.cityBeadStore, "myrig/worker")
+	spec, ok, err := srv.findNamedSessionSpecForTarget("myrig/worker")
 	if err != nil {
 		t.Fatalf("findNamedSessionSpecForTarget: %v", err)
 	}
 	if !ok {
 		t.Fatal("expected named session spec")
 	}
-	id, err := srv.materializeNamedSession(fs.cityBeadStore, spec)
+	id, err := srv.materializeNamedSession(beadstest.Sessions(fs.cityBeadStore), spec)
 	if err != nil {
 		t.Fatalf("materializeNamedSession: %v", err)
 	}
@@ -2891,14 +3416,14 @@ func TestMaterializeNamedSessionSeedsCityRuntimeEnv(t *testing.T) {
 	}
 	srv := New(fs)
 
-	spec, ok, err := srv.findNamedSessionSpecForTarget(fs.cityBeadStore, "worker")
+	spec, ok, err := srv.findNamedSessionSpecForTarget("worker")
 	if err != nil {
 		t.Fatalf("findNamedSessionSpecForTarget: %v", err)
 	}
 	if !ok {
 		t.Fatal("expected named session spec")
 	}
-	id, err := srv.materializeNamedSession(fs.cityBeadStore, spec)
+	id, err := srv.materializeNamedSession(beadstest.Sessions(fs.cityBeadStore), spec)
 	if err != nil {
 		t.Fatalf("materializeNamedSession: %v", err)
 	}
@@ -2958,14 +3483,14 @@ func TestMaterializeNamedSessionRejectsACPTemplateWithoutACPRouting(t *testing.T
 	}
 	srv := New(fs)
 
-	spec, ok, err := srv.findNamedSessionSpecForTarget(fs.cityBeadStore, "worker")
+	spec, ok, err := srv.findNamedSessionSpecForTarget("worker")
 	if err != nil {
 		t.Fatalf("findNamedSessionSpecForTarget: %v", err)
 	}
 	if !ok {
 		t.Fatal("expected named session spec")
 	}
-	if _, err := srv.materializeNamedSession(fs.cityBeadStore, spec); err == nil {
+	if _, err := srv.materializeNamedSession(beadstest.Sessions(fs.cityBeadStore), spec); err == nil {
 		t.Fatal("materializeNamedSession() error = nil, want ACP routing error")
 	} else if !strings.Contains(err.Error(), "requires ACP transport") {
 		t.Fatalf("materializeNamedSession() error = %v, want ACP transport error", err)
@@ -3009,14 +3534,14 @@ args = ["{{.AgentName}}", "{{.WorkDir}}", "{{.TemplateName}}"]
 	}
 	srv := New(state)
 
-	spec, ok, err := srv.findNamedSessionSpecForTarget(fs.cityBeadStore, "worker")
+	spec, ok, err := srv.findNamedSessionSpecForTarget("worker")
 	if err != nil {
 		t.Fatalf("findNamedSessionSpecForTarget: %v", err)
 	}
 	if !ok {
 		t.Fatal("expected named session spec")
 	}
-	id, err := srv.materializeNamedSession(fs.cityBeadStore, spec)
+	id, err := srv.materializeNamedSession(beadstest.Sessions(fs.cityBeadStore), spec)
 	if err != nil {
 		t.Fatalf("materializeNamedSession: %v", err)
 	}
@@ -3127,7 +3652,7 @@ func TestHumaCreateProviderSessionUsesACPTransportCommand(t *testing.T) {
 	}
 	srv := New(state)
 
-	out, err := srv.humaCreateProviderSession(context.Background(), fs.SessionsBeadStore(), sessionCreateBody{
+	out, err := srv.humaCreateProviderSession(context.Background(), fs.Stores().Sessions(), sessionCreateBody{
 		Kind: "provider",
 		Name: "opencode",
 	}, "opencode")
@@ -3328,7 +3853,7 @@ func TestHumaCreateProviderSessionRejectsACPProviderWithoutACPRouting(t *testing
 	}
 	srv := New(fs)
 
-	if _, err := srv.humaCreateProviderSession(context.Background(), fs.SessionsBeadStore(), sessionCreateBody{
+	if _, err := srv.humaCreateProviderSession(context.Background(), fs.Stores().Sessions(), sessionCreateBody{
 		Kind: "provider",
 		Name: "opencode",
 	}, "opencode"); err == nil {
@@ -3363,7 +3888,10 @@ func TestHandleProviderSessionCreateWithMessageRollsBackOnDeliveryFailure(t *tes
 	if failure.ErrorCode != "message_delivery_failed" {
 		t.Fatalf("failure error_code = %q, want message_delivery_failed; message=%s", failure.ErrorCode, failure.ErrorMessage)
 	}
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, provider)
+	if failure.SessionID != "" {
+		t.Fatalf("failure session_id = %q, want empty: the rollback removed the session", failure.SessionID)
+	}
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), provider, session.WithCityPath(fs.cityPath))
 	sessions, err := mgr.List("", "")
 	if err != nil {
 		t.Fatalf("list sessions after rollback: %v", err)
@@ -3534,7 +4062,7 @@ func TestHandleSessionCreateRejectsDuplicateAlias(t *testing.T) {
 	if err := json.NewDecoder(secondW.Body).Decode(&accepted2); err != nil {
 		t.Fatalf("decode second 202: %v", err)
 	}
-	failure2 := waitForRequestFailed(t, fs.eventProv, accepted2.RequestID, 5*time.Second)
+	failure2 := waitForRequestFailed(t, fs.eventProv, accepted2.RequestID)
 	if failure2 == nil {
 		t.Fatal("expected second create to fail due to duplicate alias")
 	}
@@ -3614,41 +4142,168 @@ func newSessionFakeStateWithOptions(t *testing.T) *fakeState {
 	return fs
 }
 
-func TestHandleSessionCreateDoesNotApplyProviderDefaultsToAgentCommand(t *testing.T) {
-	fs := newSessionFakeStateWithOptions(t)
-	srv := New(fs)
-	h := newTestCityHandlerWith(t, fs, srv)
-	_ = h
+// sessionOptionsTemplateBaseline is the command the controller composes for
+// the newSessionFakeStateWithOptions agent: the provider command plus its
+// option defaults in schema order. Deferred agent creates must persist exactly
+// this, or the async-start drift check rolls the pending create back.
+const sessionOptionsTemplateBaseline = "echo --skip-permissions --effort max"
 
-	body := `{"kind":"agent","name":"myrig/worker"}`
-	req := newPostRequest(cityURL(fs, "/sessions"), strings.NewReader(body))
+// createAgentSessionViaCityRoute creates myrig/worker through the city-scoped
+// session route and returns the created session ID.
+func createAgentSessionViaCityRoute(t *testing.T, fs *fakeState) string {
+	t.Helper()
+	h := newTestCityHandlerWith(t, fs, New(fs))
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-
+	h.ServeHTTP(w, newPostRequest(cityURL(fs, "/sessions"), strings.NewReader(`{"kind":"agent","name":"myrig/worker"}`)))
 	if w.Code != http.StatusAccepted {
-		t.Fatalf("got status %d, want %d; body: %s", w.Code, http.StatusAccepted, w.Body.String())
+		t.Fatalf("create status = %d, want %d; body: %s", w.Code, http.StatusAccepted, w.Body.String())
 	}
-
 	accepted := decodeAsyncAccepted(t, w.Body)
 	success, failure := waitForSessionCreateResult(t, fs.eventProv, accepted.RequestID)
 	if success == nil {
 		t.Fatalf("session create failed: %s: %s", failure.ErrorCode, failure.ErrorMessage)
 	}
+	return success.Session.ID
+}
 
-	b, err := fs.cityBeadStore.Get(success.Session.ID)
+// createAgentSessionViaLegacyRoute creates myrig/worker through the
+// compatibility POST /v0/sessions route and returns the created session ID.
+func createAgentSessionViaLegacyRoute(t *testing.T, fs *fakeState) string {
+	t.Helper()
+	w := httptest.NewRecorder()
+	New(fs).ServeHTTP(w, newPostRequest("/v0/sessions", strings.NewReader(`{"kind":"agent","name":"myrig/worker"}`)))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("create status = %d, want %d; body: %s", w.Code, http.StatusAccepted, w.Body.String())
+	}
+	var resp sessionResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	return resp.ID
+}
+
+// agentSessionCreateRoutes are the API routes that create an agent session and
+// persist its command baseline.
+var agentSessionCreateRoutes = []struct {
+	name   string
+	create func(*testing.T, *fakeState) string
+}{
+	{name: "city route", create: createAgentSessionViaCityRoute},
+	{name: "legacy route", create: createAgentSessionViaLegacyRoute},
+}
+
+func storedSessionCommand(t *testing.T, fs *fakeState, id string) string {
+	t.Helper()
+	b, err := fs.cityBeadStore.Get(id)
 	if err != nil {
 		t.Fatalf("get bead: %v", err)
 	}
-	cmd := b.Metadata["command"]
-	if strings.Contains(cmd, "--skip-permissions") {
-		t.Errorf("command %q should not contain provider default flags for deferred agent create", cmd)
-	}
-	if strings.Contains(cmd, "--effort max") {
-		t.Errorf("command %q should not contain provider default effort=max for deferred agent create", cmd)
+	return b.Metadata["command"]
+}
+
+func TestHandleSessionCreatePersistsProviderDefaultsAsCommandBaseline(t *testing.T) {
+	fs := newSessionFakeStateWithOptions(t)
+
+	cmd := storedSessionCommand(t, fs, createAgentSessionViaCityRoute(t, fs))
+	if cmd != sessionOptionsTemplateBaseline {
+		t.Errorf("command = %q, want the controller template baseline %q", cmd, sessionOptionsTemplateBaseline)
 	}
 }
 
-func TestHandleSessionCreateStoresExplicitOverridesWithoutCommandRewrite(t *testing.T) {
+func TestLegacyHandleSessionCreatePersistsProviderDefaultsAsCommandBaseline(t *testing.T) {
+	fs := newSessionFakeStateWithOptions(t)
+
+	cmd := storedSessionCommand(t, fs, createAgentSessionViaLegacyRoute(t, fs))
+	if cmd != sessionOptionsTemplateBaseline {
+		t.Errorf("command = %q, want the controller template baseline %q", cmd, sessionOptionsTemplateBaseline)
+	}
+}
+
+// TestAgentSessionCreateBaselineOmitsUnhonoredOptionDefaults covers agent
+// option_defaults pins that cannot render as flags. Config loading accepts
+// them and the controller launches without the flag after a warning, so both
+// create routes must accept the session and persist that same command rather
+// than fail with a 500.
+func TestAgentSessionCreateBaselineOmitsUnhonoredOptionDefaults(t *testing.T) {
+	cases := []struct {
+		name        string
+		pins        map[string]string
+		wantCommand string
+		wantWarning string
+	}{
+		{
+			name:        "unknown option",
+			pins:        map[string]string{"bogus": "x"},
+			wantCommand: sessionOptionsTemplateBaseline,
+			wantWarning: `WARNING: agent "myrig/worker": option_defaults bogus="x" is not in the "test-agent" provider schema; flag omitted`,
+		},
+		{
+			name:        "invalid closed value",
+			pins:        map[string]string{"effort": "ultra"},
+			wantCommand: "echo --skip-permissions",
+			wantWarning: `WARNING: agent "myrig/worker": option_defaults effort="ultra" is not a valid choice for provider "test-agent" (valid: low, max, high); flag omitted`,
+		},
+		{
+			name:        "empty value",
+			pins:        map[string]string{"permission_mode": ""},
+			wantCommand: "echo --effort max",
+		},
+	}
+	for _, route := range agentSessionCreateRoutes {
+		for _, tc := range cases {
+			t.Run(route.name+"/"+tc.name, func(t *testing.T) {
+				fs := newSessionFakeStateWithOptions(t)
+				fs.cfg.Agents[0].OptionDefaults = tc.pins
+				var logs bytes.Buffer
+				restoreLog := captureLog(t, &logs)
+				defer restoreLog()
+
+				cmd := storedSessionCommand(t, fs, route.create(t, fs))
+				if cmd != tc.wantCommand {
+					t.Errorf("command = %q, want the controller template baseline %q", cmd, tc.wantCommand)
+				}
+				switch {
+				case tc.wantWarning != "" && !strings.Contains(logs.String(), tc.wantWarning):
+					t.Errorf("log = %q, want warning %q", logs.String(), tc.wantWarning)
+				case tc.wantWarning == "" && strings.Contains(logs.String(), "option_defaults"):
+					t.Errorf("log = %q, want no option_defaults warning for an unset pin", logs.String())
+				}
+			})
+		}
+	}
+}
+
+// TestAgentSessionCreateBaselineAddsKimiHookConfigForProviderAlias covers an
+// agent on a Kimi provider alias whose install_agent_hooks names that alias.
+// Only the city provider catalog maps the alias to the Kimi family, so both
+// create routes must compose with the agent's hooks and cfg.Providers to
+// persist the controller's command: the base command, the Kimi hook config
+// file, then the schema defaults.
+func TestAgentSessionCreateBaselineAddsKimiHookConfigForProviderAlias(t *testing.T) {
+	const want = "echo --yolo --no-thinking --config-file .kimi/config.toml --model kimi-k2.6"
+	for _, route := range agentSessionCreateRoutes {
+		t.Run(route.name, func(t *testing.T) {
+			fs := newFakeState(t)
+			fs.cityBeadStore = beads.NewMemStore()
+			kimiBase := "builtin:kimi"
+			fs.cfg.Providers = map[string]config.ProviderSpec{
+				"fast-kimi": {Base: &kimiBase, Command: "echo"},
+			}
+			agent := &fs.cfg.Agents[0]
+			agent.Provider = "fast-kimi"
+			agent.Session = config.SessionTransportTmux
+			agent.InstallAgentHooks = []string{"fast-kimi"}
+			agent.OptionDefaults = map[string]string{"model": "kimi-k2.6"}
+
+			cmd := storedSessionCommand(t, fs, route.create(t, fs))
+			if cmd != want {
+				t.Errorf("command = %q, want the controller template baseline %q", cmd, want)
+			}
+		})
+	}
+}
+
+func TestHandleSessionCreateKeepsTemplateBaselineUnderExplicitOverrides(t *testing.T) {
 	fs := newSessionFakeStateWithOptions(t)
 	srv := New(fs)
 	h := newTestCityHandlerWith(t, fs, srv)
@@ -3674,8 +4329,11 @@ func TestHandleSessionCreateStoresExplicitOverridesWithoutCommandRewrite(t *test
 		t.Fatalf("get bead: %v", err)
 	}
 	cmd := b.Metadata["command"]
-	if strings.Contains(cmd, "--skip-permissions") || strings.Contains(cmd, "--effort high") || strings.Contains(cmd, "--effort max") {
-		t.Errorf("command %q should not be rewritten from provider defaults or explicit overrides", cmd)
+	if cmd != sessionOptionsTemplateBaseline {
+		t.Errorf("command = %q, want the template baseline %q with its defaults", cmd, sessionOptionsTemplateBaseline)
+	}
+	if strings.Contains(cmd, "--effort high") {
+		t.Errorf("command %q leaked the explicit effort override into the baseline; overrides belong in template_overrides", cmd)
 	}
 	ovr := b.Metadata["template_overrides"]
 	if ovr == "" {
@@ -3719,8 +4377,8 @@ func TestHandleSessionCreatePersistsExplicitOptionsInTemplateOverrides(t *testin
 		t.Fatalf("get bead: %v", err)
 	}
 	cmd := b.Metadata["command"]
-	if strings.Contains(cmd, "--permission-mode plan") || strings.Contains(cmd, "--skip-permissions") || strings.Contains(cmd, "--effort low") {
-		t.Errorf("command %q should not be rewritten from explicit overrides", cmd)
+	if cmd != sessionOptionsTemplateBaseline {
+		t.Errorf("command = %q, want the template baseline %q; explicit overrides must not rewrite it", cmd, sessionOptionsTemplateBaseline)
 	}
 	ovr := b.Metadata["template_overrides"]
 	if ovr == "" {
@@ -4061,7 +4719,7 @@ func TestHandleSessionPermissionModePreservesProviderCreateOptions(t *testing.T)
 		t.Fatalf("response options.effort = %q, want high from create-time provider option", got)
 	}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.Get(success.Session.ID)
 	if err != nil {
 		t.Fatalf("Get session: %v", err)
@@ -4222,7 +4880,7 @@ func TestHandleSessionGetUsesAgentDefaultsForConfiguredNamedSession(t *testing.T
 	srv := New(fs)
 	h := newTestCityHandlerWith(t, fs, srv)
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "myrig/worker", Title: "worker", Command: "echo test", WorkDir: "/tmp", Provider: "test-agent", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
 		t.Fatalf("create session: %v", err)
@@ -4272,7 +4930,7 @@ func TestHandleSessionGetUsesLegacyProviderKindForNameCollision(t *testing.T) {
 	srv := New(fs)
 	h := newTestCityHandlerWith(t, fs, srv)
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "codex", Title: "codex", Command: "echo", WorkDir: "/tmp/provider", Provider: "codex", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
 		t.Fatalf("create session: %v", err)
@@ -4544,8 +5202,8 @@ func TestHandleSessionMessageQueuesSuspendedSessionMessage(t *testing.T) {
 	fs := newSessionFakeState(t)
 
 	info := createTestSession(t, fs.cityBeadStore, fs.sp, "Resume Me")
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
-	if err := mgr.Suspend(info.ID); err != nil {
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+	if err := mgr.Suspend(context.Background(), testOperatorIn(t, fs.cityPath), info.ID, false); err != nil {
 		t.Fatalf("Suspend: %v", err)
 	}
 
@@ -4565,7 +5223,7 @@ func TestHandleSessionMessageQueuesSuspendedSessionMessage(t *testing.T) {
 	srv := New(&stateWithSessionProvider{fakeState: fs, provider: blocker})
 	h := newTestCityHandlerWith(t, fs, srv)
 
-	req := newPostRequest(cityURL(fs, "/session/")+info.ID+"/messages", strings.NewReader(`{"message":"hello"}`))
+	req := newPostRequest(cityURL(fs, "/session/")+info.ID+"/messages", strings.NewReader(`{"message":"hello","resume":true}`))
 	req.Header.Set("Idempotency-Key", "sess-msg-1")
 	w := httptest.NewRecorder()
 	done := make(chan struct{})
@@ -4630,26 +5288,33 @@ func TestHandleSessionMessageMaterializesNamedSessionAsync(t *testing.T) {
 	}
 }
 
-func TestHandleSessionMessageEmitsFailureWhenProviderNudgeHangs(t *testing.T) {
+// A delivery that fails after outlasting the API's wait reports its own
+// error, not a timeout the API invented while the delivery was still running.
+func TestHandleSessionMessageSlowDeliveryFailureReportsRealError(t *testing.T) {
 	fs := newSessionFakeState(t)
 	blocker := &blockingNudgeProvider{
 		Fake:    fs.sp,
 		started: make(chan struct{}),
 		unblock: make(chan struct{}),
 	}
-	t.Cleanup(func() {
-		close(blocker.unblock)
-	})
-	prevTimeout := sessionMessageAsyncTimeout
-	sessionMessageAsyncTimeout = 50 * time.Millisecond
-	t.Cleanup(func() {
-		sessionMessageAsyncTimeout = prevTimeout
-	})
+	var unblockOnce sync.Once
+	unblock := func() { unblockOnce.Do(func() { close(blocker.unblock) }) }
+	t.Cleanup(unblock)
+	prevWait := sessionMessageSlowDeliveryLogAfter
+	sessionMessageSlowDeliveryLogAfter = time.Nanosecond
+	t.Cleanup(func() { sessionMessageSlowDeliveryLogAfter = prevWait })
+	// The bound of a recorded /messages: an unrecorded one (ops.content off)
+	// ignores it.
+	prevBound := sessionMessageAsyncTimeout
+	sessionMessageAsyncTimeout = time.Nanosecond
+	t.Cleanup(func() { sessionMessageAsyncTimeout = prevBound })
+	logs := captureLockedLog(t)
 
 	srv := New(&stateWithSessionProvider{fakeState: fs, provider: blocker})
 	h := newTestCityHandlerWith(t, fs, srv)
 
 	info := createTestSession(t, fs.cityBeadStore, fs.sp, "blocked-message")
+	fs.sp.NudgeErrors = map[string]error{info.SessionName: errors.New("pane went away")}
 	req := newPostRequest(cityURL(fs, "/session/")+info.ID+"/messages", strings.NewReader(`{"message":"hello"}`))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -4664,79 +5329,22 @@ func TestHandleSessionMessageEmitsFailureWhenProviderNudgeHangs(t *testing.T) {
 	case <-time.After(testEventTimeout):
 		t.Fatal("provider nudge was not reached")
 	}
+	logs.waitFor(t, "session.message still in flight")
+	unblock()
+
 	success, failure := waitForSessionMessageResult(t, fs.eventProv, accepted.RequestID)
 	if success != nil {
 		t.Fatalf("unexpected success: %+v", success)
 	}
-	if failure == nil {
-		t.Fatal("expected request.failed for blocked provider nudge")
-	}
-	if failure.ErrorCode != "timeout" {
-		t.Fatalf("failure error_code = %q, want timeout", failure.ErrorCode)
+	if failure.ErrorCode != "message_failed" || !strings.Contains(failure.ErrorMessage, "pane went away") {
+		t.Fatalf("failure = %s: %s, want message_failed carrying the delivery error", failure.ErrorCode, failure.ErrorMessage)
 	}
 }
 
-func TestSessionMessageAsyncTimeoutMatchesClientTimeout(t *testing.T) {
-	if sessionMessageAsyncTimeout != sessionMessageTimeout {
-		t.Fatalf("sessionMessageAsyncTimeout = %s, want client timeout %s", sessionMessageAsyncTimeout, sessionMessageTimeout)
+func TestSessionMessageSlowDeliveryLogMatchesClientTimeout(t *testing.T) {
+	if sessionMessageSlowDeliveryLogAfter != sessionMessageTimeout {
+		t.Fatalf("sessionMessageSlowDeliveryLogAfter = %s, want client timeout %s", sessionMessageSlowDeliveryLogAfter, sessionMessageTimeout)
 	}
-}
-
-func TestHandleSessionMessageLogsLateProviderResultAfterTimeout(t *testing.T) {
-	fs := newSessionFakeState(t)
-	blocker := &blockingNudgeProvider{
-		Fake:    fs.sp,
-		started: make(chan struct{}),
-		unblock: make(chan struct{}),
-	}
-	prevTimeout := sessionMessageAsyncTimeout
-	sessionMessageAsyncTimeout = 50 * time.Millisecond
-	t.Cleanup(func() {
-		sessionMessageAsyncTimeout = prevTimeout
-	})
-
-	var logs bytes.Buffer
-	oldOutput := log.Writer()
-	oldFlags := log.Flags()
-	log.SetOutput(&logs)
-	log.SetFlags(0)
-	t.Cleanup(func() {
-		log.SetOutput(oldOutput)
-		log.SetFlags(oldFlags)
-	})
-
-	srv := New(&stateWithSessionProvider{fakeState: fs, provider: blocker})
-	h := newTestCityHandlerWith(t, fs, srv)
-
-	info := createTestSession(t, fs.cityBeadStore, fs.sp, "late-message")
-	req := newPostRequest(cityURL(fs, "/session/")+info.ID+"/messages", strings.NewReader(`{"message":"hello"}`))
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("message status = %d, want %d; body: %s", rec.Code, http.StatusAccepted, rec.Body.String())
-	}
-	accepted := decodeAsyncAccepted(t, rec.Body)
-
-	select {
-	case <-blocker.started:
-	case <-time.After(testEventTimeout):
-		t.Fatal("provider nudge was not reached")
-	}
-	_, failure := waitForSessionMessageResult(t, fs.eventProv, accepted.RequestID)
-	if failure == nil || failure.ErrorCode != "timeout" {
-		t.Fatalf("failure = %+v, want timeout", failure)
-	}
-
-	close(blocker.unblock)
-	deadline := time.Now().Add(testEventTimeout)
-	for time.Now().Before(deadline) {
-		if strings.Contains(logs.String(), "late session.message result after timeout") {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("logs = %q, want late session.message result after timeout", logs.String())
 }
 
 func TestHandleSessionMessageMaterializesBoundNamedSessionUsingQualifiedIdentity(t *testing.T) {
@@ -4791,7 +5399,7 @@ func TestResolveSessionIDMaterializingNamedWithContext_RollsBackCanceledCreate(t
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	_, err := srv.resolveSessionIDMaterializingNamedWithContext(ctx, fs.cityBeadStore, "worker")
+	_, err := srv.resolveSessionIDMaterializingNamedWithContext(ctx, beadstest.Sessions(fs.cityBeadStore), "worker")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("resolveSessionIDMaterializingNamedWithContext: %v, want context canceled", err)
 	}
@@ -4813,14 +5421,14 @@ func TestHandleSessionGetIncludesConfiguredNamedSessionFlag(t *testing.T) {
 	h := newTestCityHandlerWith(t, fs, srv)
 	_ = h
 
-	spec, ok, err := srv.findNamedSessionSpecForTarget(fs.cityBeadStore, "worker")
+	spec, ok, err := srv.findNamedSessionSpecForTarget("worker")
 	if err != nil {
 		t.Fatalf("findNamedSessionSpecForTarget: %v", err)
 	}
 	if !ok {
 		t.Fatal("expected named session spec for worker")
 	}
-	id, err := srv.materializeNamedSession(fs.cityBeadStore, spec)
+	id, err := srv.materializeNamedSession(beadstest.Sessions(fs.cityBeadStore), spec)
 	if err != nil {
 		t.Fatalf("materializeNamedSession: %v", err)
 	}
@@ -4873,13 +5481,13 @@ func TestHandleSessionGetReservedNamedTargetIgnoresClosedHistoricalBead(t *testi
 	h := newTestCityHandlerWith(t, fs, srv)
 	_ = h
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(
 		context.Background(), session.CreateOptions{Alias: "myrig/worker", ExplicitName: "", Template: "myrig/worker", Title: "Historic Worker", Command: "claude", WorkDir: t.TempDir(), Provider: "claude", Transport: "", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
 		t.Fatalf("CreateSessionNamedWithTransport: %v", err)
 	}
-	if err := mgr.Close(info.ID); err != nil {
+	if err := mgr.Close(context.Background(), testOperatorIn(t, fs.cityPath), info.ID); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 
@@ -4899,14 +5507,14 @@ func TestHandleSessionCloseRejectsAlwaysNamedSession(t *testing.T) {
 	h := newTestCityHandlerWith(t, fs, srv)
 	_ = h
 
-	spec, ok, err := srv.findNamedSessionSpecForTarget(fs.cityBeadStore, "worker")
+	spec, ok, err := srv.findNamedSessionSpecForTarget("worker")
 	if err != nil {
 		t.Fatalf("findNamedSessionSpecForTarget: %v", err)
 	}
 	if !ok {
 		t.Fatal("expected named session spec for worker")
 	}
-	id, err := srv.materializeNamedSession(fs.cityBeadStore, spec)
+	id, err := srv.materializeNamedSession(beadstest.Sessions(fs.cityBeadStore), spec)
 	if err != nil {
 		t.Fatalf("materializeNamedSession: %v", err)
 	}
@@ -4934,11 +5542,11 @@ func TestFindNamedSessionSpecForTarget_RequiresFullyQualifiedWhenAmbiguous(t *te
 	h := newTestCityHandlerWith(t, fs, srv)
 	_ = h
 
-	if _, ok, err := srv.findNamedSessionSpecForTarget(fs.cityBeadStore, "worker"); err == nil || ok {
+	if _, ok, err := srv.findNamedSessionSpecForTarget("worker"); err == nil || ok {
 		t.Fatalf("findNamedSessionSpecForTarget(worker) = ok=%v err=%v, want ambiguous error", ok, err)
 	}
 
-	spec, ok, err := srv.findNamedSessionSpecForTarget(fs.cityBeadStore, "rig-a/worker")
+	spec, ok, err := srv.findNamedSessionSpecForTarget("rig-a/worker")
 	if err != nil {
 		t.Fatalf("findNamedSessionSpecForTarget(rig-a/worker): %v", err)
 	}
@@ -4968,7 +5576,7 @@ func TestResolveSessionIDMaterializingNamed_QualifiedAliasBasenameDoesNotStealNa
 		t.Fatalf("create ordinary session bead: %v", err)
 	}
 
-	id, err := srv.resolveSessionIDMaterializingNamed(fs.cityBeadStore, "worker")
+	id, err := srv.resolveSessionIDMaterializingNamed(beadstest.Sessions(fs.cityBeadStore), "worker")
 	if err != nil {
 		t.Fatalf("resolveSessionIDMaterializingNamed(worker): %v", err)
 	}
@@ -4993,7 +5601,7 @@ func TestResolveConfiguredNamedSessionIDWithContext_BoundedListCalls(t *testing.
 	fs.cityBeadStore = store
 	srv := New(fs)
 
-	spec, ok, err := srv.findNamedSessionSpecForTarget(store, "worker")
+	spec, ok, err := srv.findNamedSessionSpecForTarget("worker")
 	if err != nil {
 		t.Fatalf("findNamedSessionSpecForTarget(worker): %v", err)
 	}
@@ -5026,7 +5634,7 @@ func TestResolveConfiguredNamedSessionIDWithContext_BoundedListCalls(t *testing.
 		t.Fatalf("create canonical named session: %v", err)
 	}
 
-	id, matched, err := srv.resolveConfiguredNamedSessionIDWithContext(context.Background(), store, "worker", apiSessionResolveOptions{})
+	id, matched, err := srv.resolveConfiguredNamedSessionIDWithContext(context.Background(), beadstest.Sessions(store), "worker", apiSessionResolveOptions{})
 	if err != nil {
 		t.Fatalf("resolveConfiguredNamedSessionIDWithContext(worker): %v", err)
 	}
@@ -5048,7 +5656,7 @@ func TestResolveConfiguredNamedSessionIDWithContext_BoundedConflictListCalls(t *
 	fs.cityBeadStore = store
 	srv := New(fs)
 
-	spec, ok, err := srv.findNamedSessionSpecForTarget(store, "worker")
+	spec, ok, err := srv.findNamedSessionSpecForTarget("worker")
 	if err != nil {
 		t.Fatalf("findNamedSessionSpecForTarget(worker): %v", err)
 	}
@@ -5068,7 +5676,7 @@ func TestResolveConfiguredNamedSessionIDWithContext_BoundedConflictListCalls(t *
 		t.Fatalf("create wrong-template runtime bead: %v", err)
 	}
 
-	_, matched, err := srv.resolveConfiguredNamedSessionIDWithContext(context.Background(), store, "worker", apiSessionResolveOptions{})
+	_, matched, err := srv.resolveConfiguredNamedSessionIDWithContext(context.Background(), beadstest.Sessions(store), "worker", apiSessionResolveOptions{})
 	if err == nil {
 		t.Fatal("resolveConfiguredNamedSessionIDWithContext(worker) succeeded, want conflict")
 	}
@@ -5102,7 +5710,7 @@ func TestResolveSessionIDMaterializingNamed_AdoptsCanonicalRuntimeSessionNameBea
 	h := newTestCityHandlerWith(t, fs, srv)
 	_ = h
 
-	spec, ok, err := srv.findNamedSessionSpecForTarget(fs.cityBeadStore, "worker")
+	spec, ok, err := srv.findNamedSessionSpecForTarget("worker")
 	if err != nil {
 		t.Fatalf("findNamedSessionSpecForTarget(worker): %v", err)
 	}
@@ -5123,7 +5731,7 @@ func TestResolveSessionIDMaterializingNamed_AdoptsCanonicalRuntimeSessionNameBea
 		t.Fatalf("create canonical runtime bead: %v", err)
 	}
 
-	id, err := srv.resolveSessionIDMaterializingNamed(fs.cityBeadStore, "worker")
+	id, err := srv.resolveSessionIDMaterializingNamed(beadstest.Sessions(fs.cityBeadStore), "worker")
 	if err != nil {
 		t.Fatalf("resolveSessionIDMaterializingNamed(worker): %v", err)
 	}
@@ -5152,7 +5760,7 @@ func TestResolveSessionIDMaterializingNamed_DoesNotAdoptOrdinaryPoolSessionForSa
 		t.Fatalf("create ordinary pool worker: %v", err)
 	}
 
-	id, err := srv.resolveSessionIDMaterializingNamed(fs.cityBeadStore, "worker")
+	id, err := srv.resolveSessionIDMaterializingNamed(beadstest.Sessions(fs.cityBeadStore), "worker")
 	if err != nil {
 		t.Fatalf("resolveSessionIDMaterializingNamed(worker): %v", err)
 	}
@@ -5189,7 +5797,7 @@ func TestResolveSessionIDMaterializingNamed_RuntimeSessionNameWrongTemplateConfl
 	h := newTestCityHandlerWith(t, fs, srv)
 	_ = h
 
-	spec, ok, err := srv.findNamedSessionSpecForTarget(fs.cityBeadStore, "worker")
+	spec, ok, err := srv.findNamedSessionSpecForTarget("worker")
 	if err != nil {
 		t.Fatalf("findNamedSessionSpecForTarget(worker): %v", err)
 	}
@@ -5209,7 +5817,7 @@ func TestResolveSessionIDMaterializingNamed_RuntimeSessionNameWrongTemplateConfl
 		t.Fatalf("create wrong-template runtime bead: %v", err)
 	}
 
-	_, err = srv.resolveSessionIDMaterializingNamed(fs.cityBeadStore, "worker")
+	_, err = srv.resolveSessionIDMaterializingNamed(beadstest.Sessions(fs.cityBeadStore), "worker")
 	if err == nil || !strings.Contains(err.Error(), "conflicts with configured named session") {
 		t.Fatalf("resolveSessionIDMaterializingNamed(worker) error = %v, want configured named session conflict", err)
 	}
@@ -5293,7 +5901,7 @@ func TestHandleSessionTranscriptUsesSessionKey(t *testing.T) {
 	_ = h
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -5341,7 +5949,7 @@ func TestHandleSessionTranscriptClosedSession(t *testing.T) {
 	_ = h
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -5356,7 +5964,7 @@ func TestHandleSessionTranscriptClosedSession(t *testing.T) {
 		`{"uuid":"1","parentUuid":"","type":"user","message":"{\"role\":\"user\",\"content\":\"hello\"}","timestamp":"2025-01-01T00:00:00Z"}`,
 		`{"uuid":"2","parentUuid":"1","type":"assistant","message":"{\"role\":\"assistant\",\"content\":\"world\"}","timestamp":"2025-01-01T00:00:01Z"}`,
 	)
-	if err := mgr.Close(info.ID); err != nil {
+	if err := mgr.Close(context.Background(), testOperatorIn(t, fs.cityPath), info.ID); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 
@@ -5385,7 +5993,7 @@ func TestHandleSessionTranscriptAfterCursor(t *testing.T) {
 	_ = h
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -5435,7 +6043,7 @@ func TestHandleSessionTranscriptAfterCursorRaw(t *testing.T) {
 	_ = h
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -5472,6 +6080,91 @@ func TestHandleSessionTranscriptAfterCursorRaw(t *testing.T) {
 	}
 }
 
+func TestHandleSessionTranscriptCursorPaginationMetadata(t *testing.T) {
+	fs := newSessionFakeState(t)
+	searchBase := t.TempDir()
+	srv := New(fs)
+	h := newTestCityHandlerWith(t, fs, srv)
+	srv.sessionLogSearchPaths = []string{searchBase}
+
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+	resume := session.ProviderResume{
+		ResumeFlag:    "--resume",
+		ResumeStyle:   "flag",
+		SessionIDFlag: "--session-id",
+	}
+	workDir := t.TempDir()
+	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "myrig/worker", Title: "Chat", Command: "claude", WorkDir: workDir, Provider: "claude", Env: nil, Resume: resume, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	writeNamedSessionJSONL(t, searchBase, workDir, info.SessionKey+".jsonl",
+		`{"uuid":"1","parentUuid":"","type":"user","message":"{\"role\":\"user\",\"content\":\"first\"}","timestamp":"2025-01-01T00:00:00Z"}`,
+		`{"uuid":"2","parentUuid":"1","type":"assistant","message":"{\"role\":\"assistant\",\"content\":\"second\"}","timestamp":"2025-01-01T00:00:01Z"}`,
+		`{"uuid":"3","parentUuid":"2","type":"user","message":"{\"role\":\"user\",\"content\":\"third\"}","timestamp":"2025-01-01T00:00:02Z"}`,
+		`{"uuid":"4","parentUuid":"3","type":"assistant","message":"{\"role\":\"assistant\",\"content\":\"fourth\"}","timestamp":"2025-01-01T00:00:03Z"}`,
+	)
+
+	surfaces := []struct {
+		name    string
+		path    string
+		handler http.Handler
+	}{
+		{
+			name:    "city-huma",
+			path:    cityURL(fs, "/session/") + info.ID + "/transcript",
+			handler: h,
+		},
+		{
+			name:    "legacy",
+			path:    "/v0/session/" + info.ID + "/transcript",
+			handler: srv.legacySessionHandler(),
+		},
+	}
+	directions := []struct {
+		name      string
+		query     string
+		wantOlder bool
+		wantNewer bool
+	}{
+		{name: "before", query: "before=3", wantNewer: true},
+		{name: "after", query: "after=2", wantOlder: true},
+	}
+
+	for _, surface := range surfaces {
+		for _, format := range []string{"conversation", "raw", "structured"} {
+			for _, direction := range directions {
+				t.Run(surface.name+"/"+format+"/"+direction.name, func(t *testing.T) {
+					w := httptest.NewRecorder()
+					path := surface.path + "?format=" + format + "&" + direction.query
+					r := httptest.NewRequest(http.MethodGet, path, nil)
+					surface.handler.ServeHTTP(w, r)
+
+					if w.Code != http.StatusOK {
+						t.Fatalf("got status %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+					}
+					var response struct {
+						Pagination *sessionlog.PaginationInfo `json:"pagination"`
+					}
+					if err := json.NewDecoder(w.Body).Decode(&response); err != nil {
+						t.Fatalf("decode transcript response: %v", err)
+					}
+					if response.Pagination == nil {
+						t.Fatal("pagination metadata is nil")
+					}
+					if response.Pagination.TotalMessageCount != 4 || response.Pagination.ReturnedMessageCount != 2 {
+						t.Fatalf("pagination = %+v, want total=4 returned=2", response.Pagination)
+					}
+					if response.Pagination.HasOlderMessages != direction.wantOlder || response.Pagination.HasNewerMessages != direction.wantNewer {
+						t.Fatalf("pagination flags = older:%t newer:%t, want older:%t newer:%t", response.Pagination.HasOlderMessages, response.Pagination.HasNewerMessages, direction.wantOlder, direction.wantNewer)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestHandleSessionTranscriptBeforeAndAfterExclusive(t *testing.T) {
 	fs := newSessionFakeState(t)
 	searchBase := t.TempDir()
@@ -5480,7 +6173,7 @@ func TestHandleSessionTranscriptBeforeAndAfterExclusive(t *testing.T) {
 	_ = h
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -5505,15 +6198,14 @@ func TestHandleSessionTranscriptBeforeAndAfterExclusive(t *testing.T) {
 	}
 }
 
-func TestHandleSessionTranscriptAfterCursorNotFound(t *testing.T) {
+func TestHandleSessionTranscriptMissingCursorReturnsConflict(t *testing.T) {
 	fs := newSessionFakeState(t)
 	searchBase := t.TempDir()
 	srv := New(fs)
 	h := newTestCityHandlerWith(t, fs, srv)
-	_ = h
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -5530,20 +6222,388 @@ func TestHandleSessionTranscriptAfterCursorNotFound(t *testing.T) {
 		`{"uuid":"2","parentUuid":"1","type":"assistant","message":"{\"role\":\"assistant\",\"content\":\"world\"}","timestamp":"2025-01-01T00:00:01Z"}`,
 	)
 
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest("GET", cityURL(fs, "/session/")+info.ID+"/transcript?after=nonexistent", nil)
-	h.ServeHTTP(w, r)
+	surfaces := []struct {
+		name    string
+		path    string
+		handler http.Handler
+	}{
+		{
+			name:    "city-huma",
+			path:    cityURL(fs, "/session/") + info.ID + "/transcript",
+			handler: h,
+		},
+		{
+			name:    "legacy",
+			path:    "/v0/session/" + info.ID + "/transcript",
+			handler: srv.legacySessionHandler(),
+		},
+	}
+	formats := []string{"conversation", "raw", "structured"}
+	directions := []string{"before", "after"}
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("got status %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	for _, surface := range surfaces {
+		for _, format := range formats {
+			for _, direction := range directions {
+				t.Run(surface.name+"/"+format+"/"+direction, func(t *testing.T) {
+					w := httptest.NewRecorder()
+					path := surface.path + "?format=" + format + "&" + direction + "=nonexistent"
+					r := httptest.NewRequest(http.MethodGet, path, nil)
+					surface.handler.ServeHTTP(w, r)
+
+					if w.Code != http.StatusConflict {
+						t.Fatalf("got status %d, want %d; body: %s", w.Code, http.StatusConflict, w.Body.String())
+					}
+					if got := strings.Split(w.Header().Get("Content-Type"), ";")[0]; got != "application/problem+json" {
+						t.Fatalf("Content-Type = %q, want application/problem+json", w.Header().Get("Content-Type"))
+					}
+
+					var problem struct {
+						Type   string `json:"type"`
+						Title  string `json:"title"`
+						Status int    `json:"status"`
+						Detail string `json:"detail"`
+						Code   string `json:"code"`
+					}
+					if err := json.NewDecoder(w.Body).Decode(&problem); err != nil {
+						t.Fatalf("decode problem details: %v", err)
+					}
+					if problem.Type != "urn:gascity:error:transcript-cursor-invalidated" {
+						t.Errorf("type = %q, want transcript cursor invalidation URN", problem.Type)
+					}
+					if problem.Code != "transcript-cursor-invalidated" {
+						t.Errorf("code = %q, want transcript-cursor-invalidated", problem.Code)
+					}
+					if problem.Title != "Transcript Cursor Invalidated" {
+						t.Errorf("title = %q, want Transcript Cursor Invalidated", problem.Title)
+					}
+					if problem.Status != http.StatusConflict {
+						t.Errorf("problem status = %d, want %d", problem.Status, http.StatusConflict)
+					}
+					if !strings.Contains(problem.Detail, "nonexistent") {
+						t.Errorf("detail = %q, want missing cursor", problem.Detail)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestSessionTranscriptAndStreamDuplicateEntryIDReturnsConflict(t *testing.T) {
+	isolateProviderDiscovery(t)
+	fs := newSessionFakeState(t)
+	searchBase := t.TempDir()
+	srv := New(fs)
+	h := newTestCityHandlerWith(t, fs, srv)
+	srv.sessionLogSearchPaths = []string{searchBase}
+
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+	workDir := t.TempDir()
+	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{
+		Template: "myrig/worker",
+		Title:    "Chat",
+		Command:  "copilot",
+		WorkDir:  workDir,
+		Provider: "copilot",
+		Hints:    runtime.Config{},
+		ExtraMeta: map[string]string{
+			"session_origin": "manual",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
 	}
 
-	var resp SessionStreamMessageEvent
-	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
-		t.Fatalf("decode: %v", err)
+	path := filepath.Join(searchBase, "copilot-session", "events.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir Copilot fixture: %v", err)
 	}
-	if len(resp.Turns) != 2 {
-		t.Fatalf("got %d turns, want 2 (cursor not found = full set)", len(resp.Turns))
+	body := strings.Join([]string{
+		fmt.Sprintf(`{"type":"session.start","data":{"cwd":%q}}`, workDir),
+		`{"type":"user.message","data":{"content":"zero"},"id":"duplicate"}`,
+		`{"type":"assistant.message","data":{"content":"one"},"id":"duplicate"}`,
+		`{"type":"user.message","data":{"content":"two"},"id":"copilot-2"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write Copilot fixture: %v", err)
+	}
+
+	surfaces := []struct {
+		name    string
+		path    string
+		handler http.Handler
+	}{
+		{name: "city-huma", path: cityURL(fs, "/session/") + info.ID + "/transcript", handler: h},
+		{name: "legacy", path: "/v0/session/" + info.ID + "/transcript", handler: srv.legacySessionHandler()},
+	}
+
+	for _, surface := range surfaces {
+		for _, format := range []string{"conversation", "raw", "structured"} {
+			for _, direction := range []string{"before", "after"} {
+				t.Run(surface.name+"/"+format+"/"+direction, func(t *testing.T) {
+					w := httptest.NewRecorder()
+					r := httptest.NewRequest(http.MethodGet, surface.path+"?format="+format+"&"+direction+"=duplicate", nil)
+					surface.handler.ServeHTTP(w, r)
+
+					if w.Code != http.StatusConflict {
+						t.Fatalf("got status %d, want %d; body: %s", w.Code, http.StatusConflict, w.Body.String())
+					}
+					if got := strings.Split(w.Header().Get("Content-Type"), ";")[0]; got != "application/problem+json" {
+						t.Fatalf("Content-Type = %q, want application/problem+json", w.Header().Get("Content-Type"))
+					}
+					var problem struct {
+						Code   string `json:"code"`
+						Detail string `json:"detail"`
+					}
+					if err := json.NewDecoder(w.Body).Decode(&problem); err != nil {
+						t.Fatalf("decode problem details: %v", err)
+					}
+					if problem.Code != "transcript-cursor-invalidated" {
+						t.Fatalf("problem code = %q, want transcript-cursor-invalidated", problem.Code)
+					}
+					if !strings.Contains(problem.Detail, "duplicate") {
+						t.Fatalf("detail = %q, want duplicate entry ID", problem.Detail)
+					}
+				})
+			}
+		}
+	}
+
+	streamSurfaces := []struct {
+		name    string
+		path    string
+		handler http.Handler
+	}{
+		{name: "city-huma", path: cityURL(fs, "/session/") + info.ID + "/stream", handler: h},
+		{name: "legacy", path: "/v0/session/" + info.ID + "/stream", handler: srv.legacySessionHandler()},
+	}
+	for _, surface := range streamSurfaces {
+		t.Run(surface.name+"/stream", func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, surface.path+"?format=structured", nil)
+			surface.handler.ServeHTTP(w, r)
+
+			if w.Code != http.StatusConflict {
+				t.Fatalf("got status %d, want %d; body: %s", w.Code, http.StatusConflict, w.Body.String())
+			}
+			if got := strings.Split(w.Header().Get("Content-Type"), ";")[0]; got != "application/problem+json" {
+				t.Fatalf("Content-Type = %q, want application/problem+json", w.Header().Get("Content-Type"))
+			}
+			var problem struct {
+				Code   string `json:"code"`
+				Detail string `json:"detail"`
+			}
+			if err := json.NewDecoder(w.Body).Decode(&problem); err != nil {
+				t.Fatalf("decode problem details: %v", err)
+			}
+			if problem.Code != "transcript-cursor-invalidated" {
+				t.Fatalf("problem code = %q, want transcript-cursor-invalidated", problem.Code)
+			}
+			if !strings.Contains(problem.Detail, "duplicate") {
+				t.Fatalf("detail = %q, want duplicate entry ID", problem.Detail)
+			}
+		})
+	}
+}
+
+func TestHandleSessionTranscriptSyntheticCursorSurvivesTruncationAndInvalidatesOnRewrite(t *testing.T) {
+	isolateProviderDiscovery(t)
+	fs := newSessionFakeState(t)
+	searchBase := t.TempDir()
+	srv := New(fs)
+	h := newTestCityHandlerWith(t, fs, srv)
+	srv.sessionLogSearchPaths = []string{searchBase}
+
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+	workDir := t.TempDir()
+	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{
+		Template: "myrig/worker",
+		Title:    "Chat",
+		Command:  "kimi",
+		WorkDir:  workDir,
+		Provider: "kimi",
+		Hints:    runtime.Config{},
+		ExtraMeta: map[string]string{
+			"session_origin": "manual",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	workHash := fmt.Sprintf("%x", md5.Sum([]byte(filepath.Clean(workDir))))
+	sessionDir := info.SessionKey
+	if sessionDir == "" {
+		sessionDir = "kimi-session"
+	}
+	path := filepath.Join(searchBase, workHash, sessionDir, "context.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir Kimi fixture: %v", err)
+	}
+	write := func(lines ...string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatalf("write Kimi fixture: %v", err)
+		}
+	}
+	initialLines := []string{
+		`{"role":"user","content":"zero"}`,
+		`{"role":"assistant","content":"one"}`,
+		`{"role":"user","content":"two"}`,
+	}
+	write(initialLines...)
+	initial, err := sessionlog.ReadProviderFile("kimi", path, 0)
+	if err != nil {
+		t.Fatalf("read initial Kimi fixture: %v", err)
+	}
+	if len(initial.Messages) != 3 {
+		t.Fatalf("initial Kimi messages = %d, want 3", len(initial.Messages))
+	}
+	handle, err := srv.workerHandleForSession(beadstest.Sessions(fs.cityBeadStore), info.ID)
+	if err != nil {
+		t.Fatalf("workerHandleForSession: %v", err)
+	}
+	discoveredPath, err := handle.TranscriptPath(context.Background())
+	if err != nil {
+		t.Fatalf("TranscriptPath: %v", err)
+	}
+	if !sameCanonicalTestPath(discoveredPath, path) {
+		t.Fatalf("discovered transcript path = %q, want %q", discoveredPath, path)
+	}
+
+	surfaces := []struct {
+		name    string
+		path    string
+		handler http.Handler
+	}{
+		{name: "city-huma", path: cityURL(fs, "/session/") + info.ID + "/transcript", handler: h},
+		{name: "legacy", path: "/v0/session/" + info.ID + "/transcript", handler: srv.legacySessionHandler()},
+	}
+	directions := []struct {
+		name      string
+		cursor    string
+		wantOlder bool
+		wantNewer bool
+	}{
+		{name: "before", cursor: initial.Messages[2].UUID, wantNewer: true},
+		{name: "after", cursor: initial.Messages[1].UUID, wantOlder: true},
+	}
+	replacementLines := []string{
+		`{"role":"user","content":"replacement zero"}`,
+		`{"role":"assistant","content":"replacement one"}`,
+		`{"role":"user","content":"replacement two"}`,
+	}
+
+	for _, surface := range surfaces {
+		for _, format := range []string{"conversation", "raw", "structured"} {
+			for _, direction := range directions {
+				t.Run(surface.name+"/"+format+"/"+direction.name, func(t *testing.T) {
+					write(initialLines[1:]...)
+					w := httptest.NewRecorder()
+					r := httptest.NewRequest(http.MethodGet, surface.path+"?format="+format+"&"+direction.name+"="+direction.cursor, nil)
+					surface.handler.ServeHTTP(w, r)
+					if w.Code != http.StatusOK {
+						t.Fatalf("truncated transcript status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+					}
+					var response struct {
+						Pagination *sessionlog.PaginationInfo `json:"pagination"`
+					}
+					if err := json.NewDecoder(w.Body).Decode(&response); err != nil {
+						t.Fatalf("decode truncated transcript: %v", err)
+					}
+					if response.Pagination == nil || response.Pagination.TotalMessageCount != 2 || response.Pagination.ReturnedMessageCount != 1 {
+						t.Fatalf("truncated pagination = %+v, want total=2 returned=1", response.Pagination)
+					}
+					if response.Pagination.HasOlderMessages != direction.wantOlder || response.Pagination.HasNewerMessages != direction.wantNewer {
+						t.Fatalf("truncated pagination flags = older:%t newer:%t, want older:%t newer:%t", response.Pagination.HasOlderMessages, response.Pagination.HasNewerMessages, direction.wantOlder, direction.wantNewer)
+					}
+
+					write(replacementLines...)
+					w = httptest.NewRecorder()
+					r = httptest.NewRequest(http.MethodGet, surface.path+"?format="+format+"&"+direction.name+"="+direction.cursor, nil)
+					surface.handler.ServeHTTP(w, r)
+					if w.Code != http.StatusConflict {
+						t.Fatalf("rewritten transcript status = %d, want %d; body: %s", w.Code, http.StatusConflict, w.Body.String())
+					}
+					var problem struct {
+						Code string `json:"code"`
+					}
+					if err := json.NewDecoder(w.Body).Decode(&problem); err != nil {
+						t.Fatalf("decode rewritten transcript problem: %v", err)
+					}
+					if problem.Code != "transcript-cursor-invalidated" {
+						t.Fatalf("rewritten transcript problem code = %q, want transcript-cursor-invalidated", problem.Code)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestHandleSessionTranscriptNoHistoryStillValidatesCursors(t *testing.T) {
+	isolateProviderDiscovery(t)
+	fs := newSessionFakeState(t)
+	srv := New(fs)
+	h := newTestCityHandlerWith(t, fs, srv)
+	srv.sessionLogSearchPaths = []string{t.TempDir()}
+
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{
+		Template: "myrig/worker",
+		Title:    "Chat",
+		Command:  "claude",
+		WorkDir:  t.TempDir(),
+		Provider: "claude",
+		Hints:    runtime.Config{},
+		ExtraMeta: map[string]string{
+			"session_origin": "manual",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	surfaces := []struct {
+		name    string
+		path    string
+		handler http.Handler
+	}{
+		{name: "city-huma", path: cityURL(fs, "/session/") + info.ID + "/transcript", handler: h},
+		{name: "legacy", path: "/v0/session/" + info.ID + "/transcript", handler: srv.legacySessionHandler()},
+	}
+	cases := []struct {
+		name       string
+		query      string
+		wantStatus int
+	}{
+		{name: "conflicting", query: "before=older&after=newer", wantStatus: http.StatusUnprocessableEntity},
+		{name: "missing-before", query: "before=missing", wantStatus: http.StatusConflict},
+		{name: "missing-after", query: "after=missing", wantStatus: http.StatusConflict},
+	}
+
+	for _, surface := range surfaces {
+		for _, format := range []string{"conversation", "raw", "structured"} {
+			for _, tc := range cases {
+				t.Run(surface.name+"/"+format+"/"+tc.name, func(t *testing.T) {
+					w := httptest.NewRecorder()
+					r := httptest.NewRequest(http.MethodGet, surface.path+"?format="+format+"&"+tc.query, nil)
+					surface.handler.ServeHTTP(w, r)
+					if w.Code != tc.wantStatus {
+						t.Fatalf("got status %d, want %d; body: %s", w.Code, tc.wantStatus, w.Body.String())
+					}
+					if tc.wantStatus == http.StatusConflict {
+						var problem struct {
+							Code string `json:"code"`
+						}
+						if err := json.NewDecoder(w.Body).Decode(&problem); err != nil {
+							t.Fatalf("decode problem details: %v", err)
+						}
+						if problem.Code != "transcript-cursor-invalidated" {
+							t.Fatalf("problem code = %q, want transcript-cursor-invalidated", problem.Code)
+						}
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -5822,14 +6882,13 @@ func TestHandleSessionMessageRejectsPendingInteraction(t *testing.T) {
 	req := newPostRequest(cityURL(fs, "/session/")+info.ID+"/messages", strings.NewReader(`{"message":"hello"}`))
 	h.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("message status = %d, want %d; body: %s", rec.Code, http.StatusAccepted, rec.Body.String())
+	// A pending interaction is rejected synchronously with 409 rather than
+	// accepted (202) and failed later on the event stream (#2892).
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("message status = %d, want %d; body: %s", rec.Code, http.StatusConflict, rec.Body.String())
 	}
-
-	accepted := decodeAsyncAccepted(t, rec.Body)
-	_, failure := waitForSessionMessageResult(t, fs.eventProv, accepted.RequestID)
-	if failure == nil {
-		t.Fatalf("expected session message to fail (pending interaction should reject), got success")
+	if !strings.Contains(rec.Body.String(), "pending_interaction: ") {
+		t.Fatalf("message body = %s, want a pending_interaction detail", rec.Body.String())
 	}
 }
 
@@ -5839,12 +6898,12 @@ func TestHandleSessionMessageRejectsClosedNamedSession(t *testing.T) {
 	h := newTestCityHandlerWith(t, fs, srv)
 	_ = h
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{ExplicitName: "sky", Template: "myrig/worker", Title: "Sky", Command: "claude", WorkDir: t.TempDir(), Provider: "claude", Transport: "", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
 		t.Fatalf("CreateSessionNamedWithTransport: %v", err)
 	}
-	if err := mgr.Close(info.ID); err != nil {
+	if err := mgr.Close(context.Background(), testOperatorIn(t, fs.cityPath), info.ID); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 
@@ -5852,14 +6911,12 @@ func TestHandleSessionMessageRejectsClosedNamedSession(t *testing.T) {
 	req := newPostRequest(cityURL(fs, "/session/sky/messages"), strings.NewReader(`{"message":"hello"}`))
 	h.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("message status = %d, want %d; body: %s", rec.Code, http.StatusAccepted, rec.Body.String())
-	}
-
-	accepted := decodeAsyncAccepted(t, rec.Body)
-	_, failure := waitForSessionMessageResult(t, fs.eventProv, accepted.RequestID)
-	if failure == nil {
-		t.Fatalf("expected session message to fail for closed session, got success")
+	// The deliverability gate rejects undeliverable targets synchronously
+	// now: a closed, non-configured session can never receive the message,
+	// so the caller gets 404 instead of a 202 whose failure surfaces only
+	// as an async event (the black-holed-delivery bug, 2026-07-18).
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("message status = %d, want %d; body: %s", rec.Code, http.StatusNotFound, rec.Body.String())
 	}
 }
 
@@ -5885,6 +6942,41 @@ func TestHandleSessionRespondMismatchedRequest(t *testing.T) {
 	}
 }
 
+// TestHandleSessionRespondRuntimeRefusals pins the statuses /respond answers
+// for the refusals the runtime names (OJ-16): a prompt that cleared between
+// the session's pending check and the runtime's own pre-verify, and an action
+// the prompt does not offer, are 409 invalid_interaction; a pane the runtime
+// could not read is 503 runtime_unavailable. Each sent nothing.
+func TestHandleSessionRespondRuntimeRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+		code   string
+	}{
+		{"prompt cleared", fmt.Errorf("approval req-1 is gone: %w", runtime.ErrInteractionGone), http.StatusConflict, "invalid_interaction"},
+		{"unknown action", fmt.Errorf("%w: unknown action %q", runtime.ErrInteractionResponseInvalid, "answer"), http.StatusConflict, "invalid_interaction"},
+		{"pane unreadable", fmt.Errorf("pre-verify capture failed: %w: %w", runtime.ErrRuntimeUnavailable, errors.New("server busy")), http.StatusServiceUnavailable, "runtime_unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newSessionFakeState(t)
+			srv := New(fs)
+			h := newTestCityHandlerWith(t, fs, srv)
+			info := createTestSession(t, fs.cityBeadStore, fs.sp, "Interactive")
+			fs.sp.SetPendingInteraction(info.SessionName, &runtime.PendingInteraction{RequestID: "req-1", Kind: "approval", Prompt: "approve?"})
+			fs.sp.RespondErrors[info.SessionName] = tc.err
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, newPostRequest(cityURL(fs, "/session/")+info.ID+"/respond", strings.NewReader(`{"request_id":"req-1","action":"approve"}`)))
+			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.code) {
+				t.Fatalf("respond = %d %s, want %d %s", rec.Code, rec.Body.String(), tc.status, tc.code)
+			}
+			if got := fs.sp.Responses[info.SessionName]; len(got) != 0 {
+				t.Fatalf("runtime answers %+v, want none", got)
+			}
+		})
+	}
+}
+
 func TestHandleSessionStreamSSEHeaders(t *testing.T) {
 	fs := newSessionFakeState(t)
 	searchBase := t.TempDir()
@@ -5893,7 +6985,7 @@ func TestHandleSessionStreamSSEHeaders(t *testing.T) {
 	_ = h
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -5937,12 +7029,12 @@ func TestHandleSessionStreamStoppedWithoutOutputReturnsNotFound(t *testing.T) {
 	_ = h
 	srv.sessionLogSearchPaths = []string{t.TempDir()}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "default", Title: "No Output", Command: "echo test", WorkDir: t.TempDir(), Provider: "test", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := mgr.Suspend(info.ID); err != nil {
+	if err := mgr.Suspend(context.Background(), testOperatorIn(t, fs.cityPath), info.ID, false); err != nil {
 		t.Fatalf("Suspend: %v", err)
 	}
 
@@ -5961,12 +7053,12 @@ func TestHandleSessionStreamRawStoppedWithoutOutputReturnsNotFound(t *testing.T)
 	h := newTestCityHandlerWith(t, fs, srv)
 	srv.sessionLogSearchPaths = []string{t.TempDir()}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "default", Title: "No Output", Command: "echo test", WorkDir: t.TempDir(), Provider: "test", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := mgr.Suspend(info.ID); err != nil {
+	if err := mgr.Suspend(context.Background(), testOperatorIn(t, fs.cityPath), info.ID, false); err != nil {
 		t.Fatalf("Suspend: %v", err)
 	}
 
@@ -5984,12 +7076,12 @@ func TestLegacySessionStreamRawStoppedWithoutOutputReturnsNotFound(t *testing.T)
 	srv := New(fs)
 	srv.sessionLogSearchPaths = []string{t.TempDir()}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "default", Title: "No Output", Command: "echo test", WorkDir: t.TempDir(), Provider: "test", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := mgr.Suspend(info.ID); err != nil {
+	if err := mgr.Suspend(context.Background(), testOperatorIn(t, fs.cityPath), info.ID, false); err != nil {
 		t.Fatalf("Suspend: %v", err)
 	}
 
@@ -6010,7 +7102,7 @@ func TestHandleSessionStreamClosedSessionReturnsSnapshot(t *testing.T) {
 	_ = h
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -6025,7 +7117,7 @@ func TestHandleSessionStreamClosedSessionReturnsSnapshot(t *testing.T) {
 		`{"uuid":"1","parentUuid":"","type":"user","message":"{\"role\":\"user\",\"content\":\"hello\"}","timestamp":"2025-01-01T00:00:00Z"}`,
 		`{"uuid":"2","parentUuid":"1","type":"assistant","message":"{\"role\":\"assistant\",\"content\":\"world\"}","timestamp":"2025-01-01T00:00:01Z"}`,
 	)
-	if err := mgr.Close(info.ID); err != nil {
+	if err := mgr.Close(context.Background(), testOperatorIn(t, fs.cityPath), info.ID); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 
@@ -6048,6 +7140,14 @@ func TestHandleSessionStreamClosedSessionReturnsSnapshot(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "event: turn") || !strings.Contains(rec.Body.String(), "hello") || !strings.Contains(rec.Body.String(), "world") {
 		t.Errorf("stream body missing closed-session snapshot: %s", rec.Body.String())
 	}
+	var snapshot SessionStreamMessageEvent
+	frame := firstSSETestFrame(t, rec.Body.String(), "turn")
+	if err := json.Unmarshal([]byte(frame.Data), &snapshot); err != nil {
+		t.Fatalf("decode turn frame: %v; data=%s", err, frame.Data)
+	}
+	if len(snapshot.Turns) != 2 || snapshot.Turns[0].ID != "1" || snapshot.Turns[1].ID != "2" {
+		t.Errorf("snapshot turns = %+v, want the transcript entry ids 1 and 2", snapshot.Turns)
+	}
 	for _, event := range fs.eventProv.(*events.Fake).Events {
 		if event.Type == events.WorkerOperation {
 			t.Fatalf("closed session stream emitted worker operation event: %#v", event)
@@ -6062,7 +7162,7 @@ func TestHandleSessionStreamStoppedSessionCommitsStatusHeaders(t *testing.T) {
 	srv.sessionLogSearchPaths = []string{searchBase}
 	h := newTestCityHandlerWith(t, fs, srv)
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -6076,14 +7176,14 @@ func TestHandleSessionStreamStoppedSessionCommitsStatusHeaders(t *testing.T) {
 	writeNamedSessionJSONL(t, searchBase, workDir, info.SessionKey+".jsonl",
 		`{"uuid":"1","parentUuid":"","type":"user","message":"{\"role\":\"user\",\"content\":\"hello\"}","timestamp":"2025-01-01T00:00:00Z"}`,
 	)
-	if err := mgr.Suspend(info.ID); err != nil {
+	if err := mgr.Suspend(context.Background(), testOperatorIn(t, fs.cityPath), info.ID, false); err != nil {
 		t.Fatalf("Suspend: %v", err)
 	}
 
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), streamHeaderCommitTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+cityURL(fs, "/session/")+info.ID+"/stream", nil)
 	if err != nil {
@@ -6115,7 +7215,7 @@ func TestHandleSessionStreamClosedNamedSessionReturnsSnapshot(t *testing.T) {
 	_ = h
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -6130,7 +7230,7 @@ func TestHandleSessionStreamClosedNamedSessionReturnsSnapshot(t *testing.T) {
 		`{"uuid":"1","parentUuid":"","type":"user","message":"{\"role\":\"user\",\"content\":\"hello\"}","timestamp":"2025-01-01T00:00:00Z"}`,
 		`{"uuid":"2","parentUuid":"1","type":"assistant","message":"{\"role\":\"assistant\",\"content\":\"world\"}","timestamp":"2025-01-01T00:00:01Z"}`,
 	)
-	if err := mgr.Close(info.ID); err != nil {
+	if err := mgr.Close(context.Background(), testOperatorIn(t, fs.cityPath), info.ID); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 
@@ -6161,7 +7261,7 @@ func TestStreamSessionTranscriptHistoryDoesNotSkipTurnsAcrossCompactionBoundarie
 	searchBase := t.TempDir()
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -6178,7 +7278,7 @@ func TestStreamSessionTranscriptHistoryDoesNotSkipTurnsAcrossCompactionBoundarie
 		`{"uuid":"b","parentUuid":"cb0","type":"assistant","message":"{\"role\":\"assistant\",\"content\":\"after first boundary\"}","timestamp":"2025-01-01T00:00:02Z"}`,
 	)
 
-	handle, err := srv.workerHandleForSession(fs.cityBeadStore, info.ID)
+	handle, err := srv.workerHandleForSession(beadstest.Sessions(fs.cityBeadStore), info.ID)
 	if err != nil {
 		t.Fatalf("workerHandleForSession: %v", err)
 	}
@@ -6242,7 +7342,7 @@ func TestStreamSessionTranscriptHistoryReloadsChangesWrittenAfterInitialHistory(
 	searchBase := t.TempDir()
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -6257,7 +7357,7 @@ func TestStreamSessionTranscriptHistoryReloadsChangesWrittenAfterInitialHistory(
 		`{"uuid":"a","parentUuid":"","type":"user","message":"{\"role\":\"user\",\"content\":\"before initial history\"}","timestamp":"2025-01-01T00:00:00Z"}`,
 	)
 
-	handle, err := srv.workerHandleForSession(fs.cityBeadStore, info.ID)
+	handle, err := srv.workerHandleForSession(beadstest.Sessions(fs.cityBeadStore), info.ID)
 	if err != nil {
 		t.Fatalf("workerHandleForSession: %v", err)
 	}
@@ -6331,7 +7431,7 @@ func TestCityScopedSessionStreamReloadsRotatedGeminiTranscriptAcrossRestart(t *t
 		t.Fatalf("chtimes(first transcript): %v", err)
 	}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "myrig/worker", Title: "Chat", Command: "gemini", WorkDir: workDir, Provider: "gemini", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
@@ -6411,7 +7511,7 @@ func TestCityScopedSessionStreamFollowsRotatedGeminiTranscriptAfterWake(t *testi
 		t.Fatalf("chtimes(first transcript): %v", err)
 	}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "myrig/worker", Title: "Chat", Command: "gemini", WorkDir: workDir, Provider: "gemini", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
@@ -6479,7 +7579,7 @@ func TestHandleSessionStreamWorkerOperationEventWakesTranscriptReload(t *testing
 	srv := New(fs)
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -6549,7 +7649,7 @@ func TestHandleSessionStreamRawWorkerOperationEventWakesTranscriptReload(t *test
 	srv := New(fs)
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -6622,7 +7722,7 @@ func TestHandleSessionStreamRawStallEmitsPendingWithoutTranscriptGrowth(t *testi
 		sessionStreamPendingStallTimeout = prevStallTimeout
 	}()
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -6682,7 +7782,7 @@ func TestHandleSessionStreamRawStallEmitsPendingEventOnCityRoute(t *testing.T) {
 		sessionStreamPendingStallTimeout = prevStallTimeout
 	}()
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -6729,12 +7829,108 @@ func TestHandleSessionStreamRawStallEmitsPendingEventOnCityRoute(t *testing.T) {
 	}
 }
 
+func TestSessionStreamStructuredHistoryStallEmitsPending(t *testing.T) {
+	prevStallTimeout := sessionStreamPendingStallTimeout
+	sessionStreamPendingStallTimeout = 10 * time.Second
+	defer func() {
+		sessionStreamPendingStallTimeout = prevStallTimeout
+	}()
+
+	for _, route := range []struct {
+		name string
+		city bool
+	}{
+		{name: "legacy"},
+		{name: "huma-city", city: true},
+	} {
+		t.Run(route.name, func(t *testing.T) {
+			fs := newSessionFakeState(t)
+			searchBase := t.TempDir()
+			srv := New(fs)
+			srv.sessionLogSearchPaths = []string{searchBase}
+			var handler http.Handler = srv
+			if route.city {
+				handler = newTestCityHandlerWith(t, fs, srv)
+			}
+
+			mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+			resume := session.ProviderResume{
+				ResumeFlag:    "--resume",
+				ResumeStyle:   "flag",
+				SessionIDFlag: "--session-id",
+			}
+			workDir := t.TempDir()
+			info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "myrig/worker", Title: "Chat", Command: "claude", WorkDir: workDir, Provider: "claude", Resume: resume, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			writeNamedSessionJSONL(t, searchBase, workDir, info.SessionKey+".jsonl",
+				`{"uuid":"1","parentUuid":"","type":"user","message":"{\"role\":\"user\",\"content\":\"hello\"}","timestamp":"2025-01-01T00:00:00Z"}`,
+				`{"uuid":"2","parentUuid":"1","type":"assistant","message":"{\"role\":\"assistant\",\"content\":\"world\"}","timestamp":"2025-01-01T00:00:01Z"}`,
+			)
+			fs.sp.SetPendingInteraction(info.SessionName, &runtime.PendingInteraction{
+				RequestID: "req-structured-1",
+				Kind:      "approval",
+				Prompt:    "Proceed?",
+			})
+
+			path := "/v0/session/" + info.ID + "/stream?format=structured"
+			if route.city {
+				path = cityURL(fs, "/session/") + info.ID + "/stream?format=structured"
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			req := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
+			rec := newSyncResponseRecorder()
+			done := make(chan struct{})
+			go func() {
+				handler.ServeHTTP(rec, req)
+				close(done)
+			}()
+
+			if body := waitForRecorderSubstring(t, rec, `"structured_messages"`, time.Second); !strings.Contains(body, `"operation":"snapshot"`) {
+				t.Fatalf("structured stream body missing initial history snapshot: %s", body)
+			}
+			_ = waitForRecorderSubstring(t, rec, "req-structured-1", time.Second)
+			fs.sp.SetPendingInteraction(info.SessionName, nil)
+			logPath := filepath.Join(searchBase, sessionlog.ProjectSlug(workDir), info.SessionKey+".jsonl")
+			logFile, openErr := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o644)
+			if openErr != nil {
+				t.Fatalf("open transcript for pending resolution: %v", openErr)
+			}
+			_, writeErr := fmt.Fprintln(logFile, `{"uuid":"3","parentUuid":"2","type":"user","message":"{\"role\":\"user\",\"content\":\"resolved\"}","timestamp":"2025-01-01T00:00:02Z"}`)
+			closeErr := logFile.Close()
+			if writeErr != nil {
+				t.Fatalf("append resolved transcript entry: %v", writeErr)
+			}
+			if closeErr != nil {
+				t.Fatalf("close resolved transcript entry: %v", closeErr)
+			}
+			body := waitForRecorderFrame(t, rec, "event: pending_cleared\n", time.Second)
+			cancel()
+			<-done
+
+			if !strings.Contains(body, "event: pending\n") {
+				t.Fatalf("structured history stream missing pending SSE event: %s", body)
+			}
+			clearedFrame := firstSSETestFrame(t, body, "pending_cleared")
+			var cleared SessionPendingClearedEvent
+			if err := json.Unmarshal([]byte(clearedFrame.Data), &cleared); err != nil {
+				t.Fatalf("decode pending-cleared SSE event: %v; data=%s", err, clearedFrame.Data)
+			}
+			if cleared.RequestID != "req-structured-1" {
+				t.Fatalf("structured history stream pending-cleared request ID = %q, want %q: %s", cleared.RequestID, "req-structured-1", body)
+			}
+		})
+	}
+}
+
 func TestHandleSessionStreamRawRunningSessionWithoutTranscriptOpensImmediately(t *testing.T) {
 	fs := newSessionFakeState(t)
 	srv := New(fs)
 	h := newTestCityHandlerWith(t, fs, srv)
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -6773,7 +7969,7 @@ func TestHandleSessionStreamTranscriptWriteWakesWithoutPolling(t *testing.T) {
 	srv := New(fs)
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -6837,7 +8033,7 @@ func TestHandleSessionStreamConversationFiltersNonDisplayEntries(t *testing.T) {
 	srv := New(fs)
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -6877,7 +8073,7 @@ func TestHandleSessionStreamConversationRedactsThinkingText(t *testing.T) {
 	srv := New(fs)
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -6915,7 +8111,7 @@ func TestHandleSessionStreamRawUsesLatestCompactionTail(t *testing.T) {
 	srv := New(fs)
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -6958,7 +8154,7 @@ func TestHandleSessionTranscriptRawIncludesAllTypes(t *testing.T) {
 	_ = h
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -6999,6 +8195,14 @@ func TestHandleSessionTranscriptRawIncludesAllTypes(t *testing.T) {
 	}
 }
 
+func codexFixtureFilename(sessionKey string) string {
+	sessionKey = strings.TrimSpace(sessionKey)
+	if sessionKey == "" {
+		return "rollout-2026-05-02T00-00-00-test.jsonl"
+	}
+	return "rollout-2026-05-02T00-00-00-" + sessionKey + ".jsonl"
+}
+
 func TestHandleSessionTranscriptRawIncludesCodexCustomToolCalls(t *testing.T) {
 	fs := newSessionFakeState(t)
 	searchBase := newHermeticCodexSessionSearchPath(t)
@@ -7007,7 +8211,7 @@ func TestHandleSessionTranscriptRawIncludesCodexCustomToolCalls(t *testing.T) {
 	_ = h
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -7026,9 +8230,10 @@ func TestHandleSessionTranscriptRawIncludesCodexCustomToolCalls(t *testing.T) {
 	codexPayload := strings.Join([]string{
 		fmt.Sprintf(`{"timestamp":"2025-01-01T00:00:00Z","type":"session_meta","payload":{"cwd":%q}}`, workDir),
 		`{"timestamp":"2025-01-01T00:00:04Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call-edit","name":"apply_patch","input":"*** Begin Patch\n*** Update File: city.toml\n@@\n+# Created by Chris Sells\n [workspace]\n*** End Patch\n"}}`,
+		`{"timestamp":"2025-01-01T00:00:05Z","type":"event_msg","payload":{"type":"patch_apply_end","call_id":"call-edit","stdout":"Success. Updated the following files:\nM city.toml\n","stderr":"","success":true,"changes":{"city.toml":{"type":"update","unified_diff":"@@\n+# Created by Chris Sells\n [workspace]\n","move_path":null}},"status":"completed"}}`,
 		`{"timestamp":"2025-01-01T00:00:05Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call-edit","output":"{\"output\":\"Success. Updated the following files:\\nM city.toml\\n\"}"}}`,
 	}, "\n") + "\n"
-	if err := os.WriteFile(filepath.Join(codexDir, "rollout-2026-05-02T00-00-00-test.jsonl"), []byte(codexPayload), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(codexDir, codexFixtureFilename(info.SessionKey)), []byte(codexPayload), 0o644); err != nil {
 		t.Fatalf("WriteFile codex session: %v", err)
 	}
 
@@ -7063,7 +8268,119 @@ func TestHandleSessionTranscriptRawIncludesCodexCustomToolCalls(t *testing.T) {
 	}
 }
 
-func TestHandleSessionTranscriptConversationIncludesCodexErrorFrame(t *testing.T) {
+func TestHandleSessionTranscriptStructuredIncludesCodexCustomToolBlocks(t *testing.T) {
+	fs := newSessionFakeState(t)
+	searchBase := t.TempDir()
+	srv := New(fs)
+	h := newTestCityHandlerWith(t, fs, srv)
+	_ = h
+	srv.sessionLogSearchPaths = []string{searchBase}
+
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+	resume := session.ProviderResume{
+		ResumeFlag:    "--resume",
+		ResumeStyle:   "flag",
+		SessionIDFlag: "--session-id",
+	}
+	workDir := t.TempDir()
+	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "myrig/worker", Title: "Chat", Command: "codex", WorkDir: workDir, Provider: "codex", Resume: resume, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	codexDir := filepath.Join(searchBase, "2026", "05", "02")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll codex session dir: %v", err)
+	}
+	codexPayload := strings.Join([]string{
+		fmt.Sprintf(`{"timestamp":"2025-01-01T00:00:00Z","type":"session_meta","payload":{"cwd":%q}}`, workDir),
+		`{"timestamp":"2025-01-01T00:00:04Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call-edit","name":"apply_patch","input":"*** Begin Patch\n*** Update File: city.toml\n@@\n+# Created by Chris Sells\n [workspace]\n*** End Patch\n"}}`,
+		`{"timestamp":"2025-01-01T00:00:05Z","type":"event_msg","payload":{"type":"patch_apply_end","call_id":"call-edit","stdout":"Success. Updated the following files:\nM city.toml\n","stderr":"","success":true,"changes":{"city.toml":{"type":"update","unified_diff":"@@\n+# Created by Chris Sells\n [workspace]\n","move_path":null}},"status":"completed"}}`,
+		`{"timestamp":"2025-01-01T00:00:05Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call-edit","output":"{\"output\":\"Success. Updated the following files:\\nM city.toml\\n\"}"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(codexDir, codexFixtureFilename(info.SessionKey)), []byte(codexPayload), 0o644); err != nil {
+		t.Fatalf("WriteFile codex session: %v", err)
+	}
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", cityURL(fs, "/session/")+info.ID+"/transcript?format=structured&tail=0", nil)
+	h.ServeHTTP(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("got status %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+
+	var resp sessionTranscriptGetResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp.Format != "structured" {
+		t.Fatalf("Format = %q, want structured; body: %s", resp.Format, w.Body.String())
+	}
+	if resp.SchemaVersion == "" {
+		t.Fatalf("structured transcript missing schema_version: %+v", resp)
+	}
+	if resp.History == nil || resp.History.TranscriptStreamID == "" {
+		t.Fatalf("structured transcript missing history envelope: %+v", resp.History)
+	}
+	if len(structuredTranscriptMessages(resp)) != 2 {
+		t.Fatalf("got %d structured messages, want 2; body: %s", len(structuredTranscriptMessages(resp)), w.Body.String())
+	}
+	first := structuredTranscriptMessages(resp)[0]
+	if len(first.Blocks) != 1 || first.Blocks[0].Type != "tool_use" || first.Blocks[0].Name != "apply_patch" {
+		t.Fatalf("first structured message blocks = %+v, want apply_patch tool_use", first.Blocks)
+	}
+	if first.Blocks[0].Input == nil || first.Blocks[0].Input.Kind != "patch" {
+		t.Fatalf("tool input = %+v, want provider-neutral patch input", first.Blocks[0].Input)
+	}
+	if first.Blocks[0].Input.FilePath != "city.toml" {
+		t.Fatalf("tool input file_path = %q, want city.toml", first.Blocks[0].Input.FilePath)
+	}
+	if !strings.Contains(first.Blocks[0].Input.Patch, "Created by Chris Sells") {
+		t.Fatalf("tool input lost patch payload: %+v", first.Blocks[0].Input)
+	}
+	second := structuredTranscriptMessages(resp)[1]
+	if len(second.Blocks) != 1 || second.Blocks[0].Type != "tool_result" {
+		t.Fatalf("second structured message blocks = %+v, want tool_result", second.Blocks)
+	}
+	if !strings.Contains(second.Blocks[0].Content, "Success. Updated the following files") {
+		t.Fatalf("tool result lost output payload: %+v", second.Blocks[0].Content)
+	}
+	if second.Blocks[0].ToolCallID != "call-edit" {
+		t.Fatalf("tool result tool_call_id = %q, want call-edit", second.Blocks[0].ToolCallID)
+	}
+	if second.Blocks[0].Structured == nil || second.Blocks[0].Structured.Kind != "edit" {
+		t.Fatalf("tool result structured = %+v, want provider-neutral edit result", second.Blocks[0].Structured)
+	}
+	if second.Blocks[0].Structured.FilePath != "city.toml" {
+		t.Fatalf("tool result structured file_path = %q, want city.toml", second.Blocks[0].Structured.FilePath)
+	}
+	if !strings.Contains(second.Blocks[0].Structured.Patch, "Created by Chris Sells") {
+		t.Fatalf("tool result structured patch lost result-side diff: %+v", second.Blocks[0].Structured)
+	}
+	if len(second.Blocks[0].Structured.PatchHunks) != 1 {
+		t.Fatalf("tool result structured patch_hunks = %#v, want one hunk", second.Blocks[0].Structured.PatchHunks)
+	}
+	hunk := second.Blocks[0].Structured.PatchHunks[0]
+	if hunk.FilePath != "city.toml" || !stringSliceContains(hunk.Lines, "+# Created by Chris Sells") {
+		t.Fatalf("tool result structured patch_hunks[0] = %+v, want city.toml created-by hunk", hunk)
+	}
+	if !strings.Contains(second.Blocks[0].Structured.Content, "Success. Updated the following files") {
+		t.Fatalf("tool result structured content lost output payload: %+v", second.Blocks[0].Structured)
+	}
+	wire, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal structured response: %v", err)
+	}
+	if strings.Contains(string(wire), "tool_use_id") {
+		t.Fatalf("structured response leaked provider-specific tool_use_id key: %s", wire)
+	}
+	if !strings.Contains(string(wire), "tool_call_id") {
+		t.Fatalf("structured response missing provider-neutral tool_call_id key: %s", wire)
+	}
+}
+
+func TestHandleSessionTranscriptConversationIncludesCodexSystemError(t *testing.T) {
 	fs := newSessionFakeState(t)
 	searchBase := newHermeticCodexSessionSearchPath(t)
 	srv := New(fs)
@@ -7071,7 +8388,7 @@ func TestHandleSessionTranscriptConversationIncludesCodexErrorFrame(t *testing.T
 	_ = h
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -7091,7 +8408,7 @@ func TestHandleSessionTranscriptConversationIncludesCodexErrorFrame(t *testing.T
 		fmt.Sprintf(`{"timestamp":"2025-01-01T00:00:00Z","type":"session_meta","payload":{"cwd":%q}}`, workDir),
 		`{"timestamp":"2025-01-01T00:00:04Z","type":"event_msg","payload":{"type":"error","message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}`,
 	}, "\n") + "\n"
-	if err := os.WriteFile(filepath.Join(codexDir, "rollout-2026-05-02T00-00-00-test.jsonl"), []byte(codexPayload), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(codexDir, codexFixtureFilename(info.SessionKey)), []byte(codexPayload), 0o644); err != nil {
 		t.Fatalf("WriteFile codex session: %v", err)
 	}
 
@@ -7116,18 +8433,18 @@ func TestHandleSessionTranscriptConversationIncludesCodexErrorFrame(t *testing.T
 	if resp.Turns[0].Role != "system" {
 		t.Fatalf("turn role = %q, want system", resp.Turns[0].Role)
 	}
-	if !strings.Contains(resp.Turns[0].Text, "usage_limit_exceeded") || !strings.Contains(resp.Turns[0].Text, "You've hit your usage limit.") {
-		t.Fatalf("turn text = %q, want Codex error code and message", resp.Turns[0].Text)
+	if resp.Turns[0].Text != "You've hit your usage limit." {
+		t.Fatalf("turn text = %q, want normalized Codex system error message", resp.Turns[0].Text)
 	}
 }
 
-func TestHandleSessionStreamConversationIncludesCodexErrorFrame(t *testing.T) {
+func TestHandleSessionStreamConversationIncludesCodexSystemError(t *testing.T) {
 	fs := newSessionFakeState(t)
 	searchBase := newHermeticCodexSessionSearchPath(t)
 	srv := New(fs)
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -7147,7 +8464,7 @@ func TestHandleSessionStreamConversationIncludesCodexErrorFrame(t *testing.T) {
 		fmt.Sprintf(`{"timestamp":"2025-01-01T00:00:00Z","type":"session_meta","payload":{"cwd":%q}}`, workDir),
 		`{"timestamp":"2025-01-01T00:00:04Z","type":"event_msg","payload":{"type":"error","message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}`,
 	}, "\n") + "\n"
-	if err := os.WriteFile(filepath.Join(codexDir, "rollout-2026-05-02T00-00-00-test.jsonl"), []byte(codexPayload), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(codexDir, codexFixtureFilename(info.SessionKey)), []byte(codexPayload), 0o644); err != nil {
 		t.Fatalf("WriteFile codex session: %v", err)
 	}
 
@@ -7159,8 +8476,11 @@ func TestHandleSessionStreamConversationIncludesCodexErrorFrame(t *testing.T) {
 	srv.ServeHTTP(rec, req)
 
 	body := rec.Body.String()
-	if !strings.Contains(body, "usage_limit_exceeded") || !strings.Contains(body, "You've hit your usage limit.") {
-		t.Fatalf("conversation stream body missing Codex error frame: %s", body)
+	if !strings.Contains(body, "You've hit your usage limit.") {
+		t.Fatalf("conversation stream body missing Codex system error: %s", body)
+	}
+	if strings.Contains(body, "codex_error_info") || strings.Contains(body, "event_msg") {
+		t.Fatalf("conversation stream leaked provider-native Codex error fields: %s", body)
 	}
 }
 
@@ -7172,7 +8492,7 @@ func TestHandleSessionGetActivity(t *testing.T) {
 	_ = h
 	srv.sessionLogSearchPaths = []string{searchBase}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	resume := session.ProviderResume{
 		ResumeFlag:    "--resume",
 		ResumeStyle:   "flag",
@@ -7460,8 +8780,8 @@ func TestHandleSessionKillClosedSessionIsOK(t *testing.T) {
 	h := newTestCityHandler(t, fs)
 
 	info := createTestSession(t, fs.cityBeadStore, fs.sp, "kill-closed-test")
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
-	if err := mgr.Close(info.ID); err != nil {
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+	if err := mgr.Close(context.Background(), testOperatorIn(t, fs.cityPath), info.ID); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 
@@ -7504,8 +8824,8 @@ func TestHandleSessionMessageQueuesWhenSuspended(t *testing.T) {
 	h := newTestCityHandlerWith(t, fs, srv)
 
 	info := createTestSession(t, fs.cityBeadStore, fs.sp, "queue-test")
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
-	if err := mgr.Suspend(info.ID); err != nil {
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+	if err := mgr.Suspend(context.Background(), testOperatorIn(t, fs.cityPath), info.ID, false); err != nil {
 		t.Fatalf("Suspend: %v", err)
 	}
 
@@ -7522,5 +8842,280 @@ func TestHandleSessionMessageQueuesWhenSuspended(t *testing.T) {
 	success, failure := waitForSessionMessageResult(t, fs.eventProv, body.RequestID)
 	if success == nil {
 		t.Fatalf("session message failed: %s: %s", failure.ErrorCode, failure.ErrorMessage)
+	}
+}
+
+// The async command surfaces must refuse targets that can never deliver —
+// BEFORE returning 202. A typo'd session name used to be accepted with a
+// request_id while the message silently black-holed (the failure surfaced
+// only as an event nobody correlated; 2026-07-18: drifted Slack bindings
+// dropped cross-city wakes for days on exactly this).
+func TestSessionMessageAndSubmitRejectNonexistentTargetSynchronously(t *testing.T) {
+	fs := newSessionFakeState(t)
+	srv := New(fs)
+	h := newTestCityHandlerWith(t, fs, srv)
+
+	for _, path := range []string{"/session/no-such-session-xyz/messages", "/session/no-such-session-xyz/submit"} {
+		rec := httptest.NewRecorder()
+		req := newPostRequest(cityURL(fs, path), strings.NewReader(`{"message":"hello"}`))
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s status = %d, want 404; body=%s", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// A real live session still gets the async 202 accept.
+	info := createTestSession(t, fs.cityBeadStore, fs.sp, "Live")
+	rec := httptest.NewRecorder()
+	req := newPostRequest(cityURL(fs, "/session/")+info.ID+"/messages", strings.NewReader(`{"message":"hello"}`))
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("live session message status = %d, want 202; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestSessionMessageAndSubmitRejectAmbiguousTargetWith409 pins the error
+// contract of the deliverability gate: an ambiguous bare target (one that
+// matches multiple live sessions) is a deterministic client addressing error,
+// so the async message/submit surfaces must reject it synchronously with 409 --
+// matching /stop, /respond, and the synchronous message twin -- not the 500
+// that humaStoreError produced before the gate routed through humaResolveError.
+func TestSessionMessageAndSubmitRejectAmbiguousTargetWith409(t *testing.T) {
+	fs := newSessionFakeState(t)
+	srv := New(fs)
+	h := newTestCityHandlerWith(t, fs, srv)
+
+	// Two open live sessions share the bare alias "dup-target", so resolving it
+	// yields session.ErrAmbiguous rather than not-found.
+	for _, name := range []string{"s-dup-a", "s-dup-b"} {
+		createTestSessionBead(t, fs.cityBeadStore, map[string]string{
+			"session_name": name,
+			"alias":        "dup-target",
+			"state":        "active",
+		}, "")
+	}
+
+	for _, path := range []string{"/session/dup-target/messages", "/session/dup-target/submit"} {
+		rec := httptest.NewRecorder()
+		req := newPostRequest(cityURL(fs, path), strings.NewReader(`{"message":"hello"}`))
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("%s status = %d, want %d (409 for ambiguous target); body=%s", path, rec.Code, http.StatusConflict, rec.Body.String())
+		}
+	}
+}
+
+// unconfirmedCloseStore reproduces a bd staged Tx whose read-back of a write
+// timed out on a slow store: the writes it ran committed, but the Tx answered
+// `updating bead "<id>": ...: waiting for tx update projection: context
+// deadline exceeded` (wrapping beads.ErrWriteUnconfirmed). landClose decides
+// whether the close was among the committed writes (the post-close read-back
+// timed out) or not (the pre-close one did, so the close never ran). refuse
+// instead fails the Tx with nothing committed, as a write bd refused does. A
+// Tx runs through untouched until armed, so seeding is unaffected.
+type unconfirmedCloseStore struct {
+	beads.Store
+	armed     bool
+	landClose bool
+	refuse    error
+	txCalls   int
+}
+
+func (s *unconfirmedCloseStore) Tx(commitMsg string, fn func(beads.Tx) error) error {
+	if !s.armed {
+		return s.Store.Tx(commitMsg, fn)
+	}
+	s.txCalls++
+	if s.refuse != nil {
+		return s.refuse
+	}
+	var id string
+	if err := s.Store.Tx(commitMsg, func(tx beads.Tx) error {
+		return fn(&closeFilterTx{Tx: tx, skipClose: !s.landClose, id: &id})
+	}); err != nil {
+		return err
+	}
+	return fmt.Errorf("updating bead %q: %w: waiting for tx update projection: %w", id, beads.ErrWriteUnconfirmed, context.DeadlineExceeded)
+}
+
+type closeFilterTx struct {
+	beads.Tx
+	skipClose bool
+	id        *string
+}
+
+func (tx *closeFilterTx) Close(id string) error {
+	*tx.id = id
+	if tx.skipClose {
+		return nil
+	}
+	return tx.Tx.Close(id)
+}
+
+func postSessionClose(t *testing.T, h http.Handler, fs *fakeState, id string) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, newPostRequest(cityURL(fs, "/session/")+id+"/close", nil))
+	return w
+}
+
+func requireSessionStatus(t *testing.T, store beads.Store, id, want string) {
+	t.Helper()
+	got, err := store.Get(id)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", id, err)
+	}
+	if got.Status != want {
+		t.Fatalf("session %s status = %q, want %q", id, got.Status, want)
+	}
+}
+
+// TestHumaSessionCloseThatLandedUnconfirmedAnswersOK is the regression for a
+// close answering 500 "internal: closing session ...: waiting for tx update
+// projection: context deadline exceeded" while the session read closed right
+// after. A close whose write committed but whose read-back timed out is a
+// close that landed: the answer is 200, the session reads closed, and a retry
+// of the close (all a client could do with the old 500) is also 200.
+func TestHumaSessionCloseThatLandedUnconfirmedAnswersOK(t *testing.T) {
+	fs := newSessionFakeState(t)
+	store := &unconfirmedCloseStore{Store: fs.cityBeadStore, landClose: true}
+	fs.cityBeadStore = store
+	srv := New(fs)
+	h := newTestCityHandlerWith(t, fs, srv)
+	info := createTestSession(t, fs.cityBeadStore, fs.sp, "Unconfirmed Close")
+	store.armed = true
+
+	if w := postSessionClose(t, h, fs, info.ID); w.Code != http.StatusOK {
+		t.Fatalf("close status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+	if store.txCalls != 1 {
+		t.Fatalf("close Tx calls = %d, want 1", store.txCalls)
+	}
+	requireSessionStatus(t, store.Store, info.ID, "closed")
+
+	if w := postSessionClose(t, h, fs, info.ID); w.Code != http.StatusOK {
+		t.Fatalf("second close status = %d, want %d (closing a closed session is idempotent); body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+	if store.txCalls != 1 {
+		t.Fatalf("close Tx calls after the retry = %d, want 1 (a closed session is not rewritten)", store.txCalls)
+	}
+}
+
+// TestLegacySessionCloseThatLandedUnconfirmedAnswersOK mirrors the Huma
+// regression on the legacy close route.
+func TestLegacySessionCloseThatLandedUnconfirmedAnswersOK(t *testing.T) {
+	fs := newSessionFakeState(t)
+	store := &unconfirmedCloseStore{Store: fs.cityBeadStore, landClose: true}
+	fs.cityBeadStore = store
+	srv := New(fs)
+	info := createTestSession(t, fs.cityBeadStore, fs.sp, "Unconfirmed Legacy Close")
+	store.armed = true
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		w := httptest.NewRecorder()
+		srv.legacySessionHandler().ServeHTTP(w, newPostRequest("/v0/session/"+info.ID+"/close", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("close attempt %d status = %d, want %d; body: %s", attempt, w.Code, http.StatusOK, w.Body.String())
+		}
+	}
+	requireSessionStatus(t, store.Store, info.ID, "closed")
+}
+
+// TestHumaSessionCloseUnconfirmedAndStillOpenAnswersRetryable503: when the
+// read-back that timed out came before the close, so the session still reads
+// open, the close did not land. That is neither success nor an internal
+// fault: the answer is the declared, retryable 503 write_unconfirmed, and the
+// retry closes the session.
+func TestHumaSessionCloseUnconfirmedAndStillOpenAnswersRetryable503(t *testing.T) {
+	fs := newSessionFakeState(t)
+	store := &unconfirmedCloseStore{Store: fs.cityBeadStore}
+	fs.cityBeadStore = store
+	srv := New(fs)
+	h := newTestCityHandlerWith(t, fs, srv)
+	info := createTestSession(t, fs.cityBeadStore, fs.sp, "Unconfirmed Open Close")
+	store.armed = true
+
+	w := postSessionClose(t, h, fs, info.ID)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("close status = %d, want %d; body: %s", w.Code, http.StatusServiceUnavailable, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "write_unconfirmed") {
+		t.Fatalf("close body = %s, want the write_unconfirmed detail", w.Body.String())
+	}
+	requireSessionStatus(t, store.Store, info.ID, "open")
+
+	store.armed = false
+	if w := postSessionClose(t, h, fs, info.ID); w.Code != http.StatusOK {
+		t.Fatalf("retried close status = %d, want %d; body: %s", w.Code, http.StatusOK, w.Body.String())
+	}
+	requireSessionStatus(t, store.Store, info.ID, "closed")
+}
+
+// TestHumaSessionCloseRefusedWriteStillFails: a close whose write the store
+// refused committed nothing and is still an error, and the session stays open.
+func TestHumaSessionCloseRefusedWriteStillFails(t *testing.T) {
+	fs := newSessionFakeState(t)
+	store := &unconfirmedCloseStore{Store: fs.cityBeadStore, refuse: errors.New("updating bead: exit status 1: disk full")}
+	fs.cityBeadStore = store
+	srv := New(fs)
+	h := newTestCityHandlerWith(t, fs, srv)
+	info := createTestSession(t, fs.cityBeadStore, fs.sp, "Refused Close")
+	store.armed = true
+
+	if w := postSessionClose(t, h, fs, info.ID); w.Code != http.StatusInternalServerError {
+		t.Fatalf("close status = %d, want %d; body: %s", w.Code, http.StatusInternalServerError, w.Body.String())
+	}
+	requireSessionStatus(t, store.Store, info.ID, "open")
+}
+
+// TestHandleSessionListActiveBeadSkipsSuspendedRig: the session list fills
+// active_bead without reading a suspended rig's store, whose every read goes
+// to bd and restarts the rig's retired proxy and Dolt (#8162).
+func TestHandleSessionListActiveBeadSkipsSuspendedRig(t *testing.T) {
+	fs := newSessionFakeState(t)
+	fs.cfg.Rigs = append(fs.cfg.Rigs,
+		config.Rig{Name: "alpha", Path: "/tmp/alpha"},
+		config.Rig{Name: "beta", Path: "/tmp/beta"},
+	)
+	alpha := &listCountingStore{Store: &beads.MemStore{IDPrefix: "alpha"}}
+	beta := &listCountingStore{Store: &beads.MemStore{IDPrefix: "beta"}}
+	fs.stores["alpha"] = alpha
+	fs.stores["beta"] = beta
+	suspendAlphaAtRuntime(t, fs)
+	srv := New(fs)
+	h := newTestCityHandlerWith(t, fs, srv)
+
+	info := createTestSession(t, fs.cityBeadStore, fs.sp, "My Session")
+	addActiveWork(t, alpha.Store, info.ID)
+	betaWork := addActiveWork(t, beta.Store, info.ID)
+
+	req := httptest.NewRequest("GET", cityURL(fs, "/sessions"), nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	var resp struct {
+		Items []sessionResponse `json:"items"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	if alpha.listCalls != 0 {
+		t.Errorf("suspended rig alpha List calls = %d, want 0", alpha.listCalls)
+	}
+	var found bool
+	for _, item := range resp.Items {
+		if item.ID != info.ID {
+			continue
+		}
+		found = true
+		if item.ActiveBead != betaWork {
+			t.Errorf("active_bead = %q, want beta's %q", item.ActiveBead, betaWork)
+		}
+	}
+	if !found {
+		t.Fatalf("session %s not listed in %+v", info.ID, resp.Items)
 	}
 }

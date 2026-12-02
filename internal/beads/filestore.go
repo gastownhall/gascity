@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,17 +22,55 @@ type fileData struct {
 	// because Bead.Revision is json:"-" and never survives the on-disk []Bead.
 	// Without this, every reloadFromDisk (which runs before each write in
 	// cross-process flock mode) would reset all revisions to 0, breaking the
-	// monotonic-never-reused contract. Absent (legacy files) ≡ all zero.
+	// FileStore's monotonic-never-reused guarantee. Absent (legacy files) ≡ all zero.
 	Revisions map[string]int64 `json:"revisions,omitempty"`
 	// RevisionsSealed marks a file written by a revisions-aware binary. An
 	// OLDER binary's full rewrite drops both this marker and the revisions
 	// map while keeping the beads — the exact state in which fresh-from-zero
 	// revisions would REUSE previously issued tokens and break the
-	// monotonic-never-reused contract. Loading an unsealed file with beads
+	// FileStore's monotonic-never-reused guarantee. Loading an unsealed file with beads
 	// therefore re-seeds every revision at a deterministic floor far above
 	// any counter a prior writer could have issued (see
 	// applyBeadRevisionsSealed).
 	RevisionsSealed bool `json:"revisions_sealed,omitempty"`
+	// Fences persists each bead's ClaimFence out of band, because
+	// Bead.ClaimFence is json:"-" and never survives the on-disk []Bead. Without
+	// it every reloadFromDisk would reset all fences to 0, so a guarded release
+	// holding an older fence could no longer match. Unlike Revisions this needs
+	// no sealed/floor re-seed: a fence bumps only on ownership transitions (not
+	// on every write), so a legacy binary dropping the map resets fences to 0,
+	// which is FAIL-SAFE — a stale guard sees a mismatch and refuses, never
+	// wrongly succeeds. Absent (legacy files) ≡ all zero.
+	Fences map[string]int64 `json:"fences,omitempty"`
+}
+
+// beadFences extracts the out-of-band ClaimFence map for persistence. Zero
+// fences are omitted (absent ≡ 0 on reload), so legacy files round-trip.
+func beadFences(beads []Bead) map[string]int64 {
+	fences := make(map[string]int64, len(beads))
+	for _, b := range beads {
+		if b.ClaimFence != 0 {
+			fences[b.ID] = b.ClaimFence
+		}
+	}
+	if len(fences) == 0 {
+		return nil
+	}
+	return fences
+}
+
+// applyBeadFences stamps persisted fences back onto beads decoded from disk,
+// whose ClaimFence fields are all 0 because of the json:"-" tag. Beads with no
+// entry keep fence 0, matching files that predate the fences map.
+func applyBeadFences(beads []Bead, fences map[string]int64) {
+	if len(fences) == 0 {
+		return
+	}
+	for i := range beads {
+		if f, ok := fences[beads[i].ID]; ok {
+			beads[i].ClaimFence = f
+		}
+	}
 }
 
 // beadRevisions extracts the out-of-band revision map for persistence. Zero
@@ -113,6 +152,20 @@ type FileStore struct {
 
 var _ ConditionalAssignmentReleaser = (*FileStore)(nil)
 
+// FileStore answers the edge-payload read through the MemStore it embeds, and
+// the answer — no edge here carries a payload — is as honest for the file store
+// as it is for the store inside it: FileStore adds JSON persistence around
+// MemStore's bead logic and no metadata path of its own, and its DepAdd
+// delegates straight through.
+//
+// Asserted rather than left to method promotion because a caller that cannot
+// ask a store treats it as UNABLE TO ANSWER, not as answering no — the
+// infra-class migration refuses such a source outright. A refactor that gave
+// FileStore its own DepAdd surface without this method would turn a store with
+// nothing to lose into a city that cannot cut over, and nothing else in the
+// tree would notice.
+var _ DepMetadataReader = (*FileStore)(nil)
+
 type fileFreshness struct {
 	known   bool
 	exists  bool
@@ -133,11 +186,26 @@ func (f fileFreshness) same(other fileFreshness) bool {
 	return f.size == other.size && f.modTime.Equal(other.modTime)
 }
 
+// FileStoreOption configures a FileStore at open time.
+type FileStoreOption func(*FileStore)
+
+// WithFileStoreIDPrefix sets the bead ID prefix this store mints under, mirroring
+// WithSQLiteStoreIDPrefix. Without it a file store mints "gc-<n>", so in a
+// multi-rig city every rig's file store collides on gc-N and convoy resolution
+// cannot uniquely address a bead. A blank/whitespace prefix keeps the default.
+func WithFileStoreIDPrefix(prefix string) FileStoreOption {
+	return func(s *FileStore) {
+		if strings.TrimSpace(prefix) != "" {
+			s.IDPrefix = normalizeIDPrefix(prefix)
+		}
+	}
+}
+
 // OpenFileStore opens or creates a file-backed bead store at path. All file
 // I/O goes through fs for testability. If the file exists, its contents are
 // loaded into memory. If it doesn't exist, the store starts empty. Parent
 // directories are created as needed.
-func OpenFileStore(fs fsys.FS, path string) (*FileStore, error) {
+func OpenFileStore(fs fsys.FS, path string, opts ...FileStoreOption) (*FileStore, error) {
 	if err := fs.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("opening file store: %w", err)
 	}
@@ -150,13 +218,17 @@ func OpenFileStore(fs fsys.FS, path string) (*FileStore, error) {
 	data, err := fs.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return &FileStore{
+			store := &FileStore{
 				MemStore:  NewMemStore(),
 				fs:        fs,
 				path:      path,
 				locker:    locker,
 				freshness: fileFreshness{known: true},
-			}, nil
+			}
+			for _, o := range opts {
+				o(store)
+			}
+			return store, nil
 		}
 		return nil, fmt.Errorf("opening file store: %w", err)
 	}
@@ -166,11 +238,15 @@ func OpenFileStore(fs fsys.FS, path string) (*FileStore, error) {
 		return nil, fmt.Errorf("opening file store: %w", err)
 	}
 	applyBeadRevisionsSealed(&fd)
+	applyBeadFences(fd.Beads, fd.Fences)
 	store := &FileStore{
 		MemStore: NewMemStoreFrom(fd.Seq, fd.Beads, fd.Deps),
 		fs:       fs,
 		path:     path,
 		locker:   locker,
+	}
+	for _, o := range opts {
+		o(store)
 	}
 	// The JSON we just loaded and the file's current freshness can diverge if
 	// another handle rewrites the store between ReadFile and a follow-up Stat.
@@ -203,6 +279,7 @@ func (fs *FileStore) reloadFromDisk() error {
 		return fmt.Errorf("reloading file store: %w", err)
 	}
 	applyBeadRevisionsSealed(&fd)
+	applyBeadFences(fd.Beads, fd.Fences)
 	fs.restoreFrom(fd.Seq, fd.Beads, fd.Deps)
 	return nil
 }
@@ -671,7 +748,7 @@ func (fs *FileStore) save() error {
 	seq, beads, deps := fs.snapshot()
 	fs.mu.Unlock()
 
-	fd := fileData{Seq: seq, Beads: beads, Deps: deps, Revisions: beadRevisions(beads), RevisionsSealed: true}
+	fd := fileData{Seq: seq, Beads: beads, Deps: deps, Revisions: beadRevisions(beads), RevisionsSealed: true, Fences: beadFences(beads)}
 	data, err := json.MarshalIndent(fd, "", "  ")
 	if err != nil {
 		return fmt.Errorf("saving file store: %w", err)

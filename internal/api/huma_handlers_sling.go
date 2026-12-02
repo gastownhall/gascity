@@ -8,6 +8,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/gastownhall/gascity/internal/api/apierr"
 	"github.com/gastownhall/gascity/internal/api/dashboardbff"
+	"github.com/gastownhall/gascity/internal/beadmeta"
 )
 
 // SlingOutput is the Huma response for POST /v0/sling.
@@ -31,6 +32,11 @@ func (s *Server) humaHandleSling(ctx context.Context, input *SlingInput) (*Sling
 		ScopeKind:      input.Body.ScopeKind,
 		ScopeRef:       input.Body.ScopeRef,
 		Force:          input.Body.Force,
+		Reassign:       input.Body.Reassign,
+		Merge:          input.Body.Merge,
+		NoConvoy:       input.Body.NoConvoy,
+		Owned:          input.Body.Owned,
+		NoFormula:      input.Body.NoFormula,
 	}
 
 	if body.Target == "" {
@@ -56,6 +62,19 @@ func (s *Server) humaHandleSling(ctx context.Context, input *SlingInput) (*Sling
 	if body.Bead != "" && body.AttachedBeadID != "" {
 		return nil, apierr.InvalidRequest.Msg("bead and attached_bead_id are mutually exclusive")
 	}
+	// A sling writes its bead (route, assignee, attached workflow): never a
+	// controller-owned row (architecture B). An unresolved id is sling's own
+	// missing-bead answer.
+	for _, ref := range []struct{ where, id string }{{"body.bead", body.Bead}, {"body.attached_bead_id", body.AttachedBeadID}} {
+		if ref.id == "" {
+			continue
+		}
+		if _, b, err := s.resolveBeadOwner(ref.id); err == nil {
+			if err := refuseOwned(ref.id, "slings", ref.where, b); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	workflowLaunchOptions := body.AttachedBeadID != "" ||
 		len(body.Vars) > 0 ||
@@ -65,6 +84,7 @@ func (s *Server) humaHandleSling(ctx context.Context, input *SlingInput) (*Sling
 	defaultFormulaLaunch := body.Formula == "" &&
 		body.AttachedBeadID == "" &&
 		body.Bead != "" &&
+		!body.NoFormula &&
 		agentCfg.EffectiveDefaultSlingFormula() != "" &&
 		(len(body.Vars) > 0 || body.Title != "" || body.ScopeKind != "" || body.ScopeRef != "")
 	if body.Formula == "" && body.AttachedBeadID != "" {
@@ -78,6 +98,15 @@ func (s *Server) humaHandleSling(ctx context.Context, input *SlingInput) (*Sling
 	}
 	if body.ScopeKind != "" && body.ScopeKind != "city" && body.ScopeKind != "rig" {
 		return nil, apierr.InvalidRequest.Msg("scope_kind must be 'city' or 'rig'")
+	}
+	if body.Owned && body.NoConvoy {
+		return nil, huma.Error400BadRequest("owned requires a convoy (cannot use with no_convoy)")
+	}
+	if body.Merge != "" && !beadmeta.IsKnownMergeStrategy(body.Merge) {
+		return nil, huma.Error400BadRequest("merge must be 'direct', 'mr', or 'local'")
+	}
+	if body.NoFormula && (body.Formula != "" || body.AttachedBeadID != "") {
+		return nil, huma.Error400BadRequest("no_formula conflicts with formula/attached_bead_id")
 	}
 	if body.ScopeKind == "rig" && body.ScopeRef != "" {
 		if agentCfg.Dir != body.ScopeRef {
@@ -114,6 +143,11 @@ func (s *Server) humaHandleSling(ctx context.Context, input *SlingInput) (*Sling
 		if status >= http.StatusInternalServerError {
 			return nil, apierr.Internal.Msg(message)
 		}
+		if code == "molecule_attached" {
+			// The bead already carries a live molecule another formula poured;
+			// attaching would double up on work in progress.
+			return nil, apierr.ConflictWrongState.Msg(message)
+		}
 		if code == "missing_bead" {
 			return nil, apierr.SlingMissingBead.Msg(message)
 		}
@@ -127,11 +161,10 @@ func (s *Server) humaHandleSling(ctx context.Context, input *SlingInput) (*Sling
 	}
 
 	// Successful sling: surface a dashboard deep link when this process also
-	// hosts the dashboard. This endpoint never produces batch shapes (no
-	// DoSlingBatch call), so resp.WorkflowID alone discriminates the single
+	// hosts the dashboard. resp.WorkflowID alone discriminates the single
 	// graph-workflow launch (run detail) from every other successful shape
-	// (wisps, plain bead routes, idempotent skips → runs list), matching the
-	// CLI's link policy.
+	// (wisps, plain bead routes, per-child convoy batches, idempotent skips →
+	// runs list), matching the CLI's link policy.
 	resp.DashboardURL = s.slingDashboardURL(input.CityName, resp.WorkflowID)
 
 	// Point the caller at the canonical Run resource. A graph-workflow launch has

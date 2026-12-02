@@ -24,6 +24,49 @@ func (h *SessionHandle) TranscriptPath(_ context.Context) (string, error) {
 	return path, nil
 }
 
+// claudeLayoutTranscript is the kill guard's view of a session's transcript.
+// The guard parses Claude-format records only, so it resolves the transcript by
+// the Claude layout (session key, then work-directory slug) and never walks the
+// Codex or Pi trees the way the generic lookup does for an unpinned provider.
+type claudeLayoutTranscript struct{ h *SessionHandle }
+
+// claudeLayoutTranscript returns the Claude-layout-only view of this session's
+// transcript for [InFlightBackgroundSubagents].
+func (h *SessionHandle) claudeLayoutTranscript() subagentGuardTranscript {
+	return claudeLayoutTranscript{h: h}
+}
+
+func (t claudeLayoutTranscript) path() (string, error) {
+	id := t.h.currentSessionID()
+	if id == "" {
+		return "", ErrHistoryUnavailable
+	}
+	path, _, err := t.h.manager.TranscriptPathClaudeLayout(id, t.h.adapter.SearchPaths)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(path) == "" {
+		return "", ErrHistoryUnavailable
+	}
+	return path, nil
+}
+
+func (t claudeLayoutTranscript) TranscriptRecords(context.Context) ([]json.RawMessage, error) {
+	path, err := t.path()
+	if err != nil {
+		return nil, err
+	}
+	return t.h.adapter.TranscriptRecords(path)
+}
+
+func (t claudeLayoutTranscript) AgentMappings(context.Context) ([]AgentMapping, error) {
+	path, err := t.path()
+	if err != nil {
+		return nil, err
+	}
+	return t.h.adapter.AgentMappings(path)
+}
+
 // Transcript loads the provider-native transcript through the worker boundary.
 func (h *SessionHandle) Transcript(ctx context.Context, req TranscriptRequest) (*TranscriptResult, error) {
 	id := h.currentSessionID()
@@ -42,6 +85,16 @@ func (h *SessionHandle) Transcript(ctx context.Context, req TranscriptRequest) (
 	readReq.Provider = h.historyProvider(info)
 	readReq.TranscriptPath = path
 	return h.adapter.ReadTranscript(readReq)
+}
+
+// TranscriptRecords returns the worker's raw transcript records in file order,
+// including records the active-branch walk prunes.
+func (h *SessionHandle) TranscriptRecords(ctx context.Context) ([]json.RawMessage, error) {
+	path, err := h.TranscriptPath(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return h.adapter.TranscriptRecords(path)
 }
 
 // AgentMappings returns subagent mappings discovered from the worker's
@@ -92,16 +145,23 @@ func (h *SessionHandle) historyWithRequest(req HistoryRequest) (*HistorySnapshot
 		return nil, ErrHistoryUnavailable
 	}
 
-	gcSessionID := strings.TrimSpace(info.SessionKey)
-	if gcSessionID == "" {
-		gcSessionID = info.ID
-	}
+	// The durable Gas City conversation is Info.LogicalConversationID: the
+	// bead's continuation epoch, scoped for a provider with a session-id flag
+	// by the key each new conversation runs under. A fresh reset, or such a
+	// provider's fresh start once its key is written, begins a new one, so a
+	// snapshot cached before it is not stitched in. The lookup can still
+	// return the abandoned conversation under the new identity, which is then
+	// stitched in (SESSION-HISTORY-CONVERSATION-EPOCH). A native key that a
+	// provider without a session-id flag reports later names the harness
+	// session and does not change the identity.
 	snapshot, err := h.adapter.LoadHistory(LoadRequest{
 		Provider:              h.historyProvider(info),
 		TranscriptPath:        path,
-		GCSessionID:           gcSessionID,
-		LogicalConversationID: strings.TrimSpace(req.LogicalID),
+		GCSessionID:           info.ID,
+		LogicalConversationID: firstNonEmpty(strings.TrimSpace(req.LogicalID), info.LogicalConversationID()),
 		TailCompactions:       req.TailCompactions,
+		BeforeEntryID:         req.BeforeEntryID,
+		AfterEntryID:          req.AfterEntryID,
 	})
 	if err != nil {
 		return nil, err
@@ -109,12 +169,19 @@ func (h *SessionHandle) historyWithRequest(req HistoryRequest) (*HistorySnapshot
 	h.maybePersistDerivedSessionKey(id, info, snapshot)
 	// After any session-key persist, so the keyed transcript path can resolve.
 	h.writeTranscriptSessionMeta()
-	if req.TailCompactions > 0 {
+	// Cursor and tail requests are bounded views, not authoritative continuity
+	// snapshots. Returning them through the generation cache can replace a
+	// successful page with a previously cached full (or different) view when
+	// the underlying transcript generation has not changed.
+	if req.TailCompactions > 0 || strings.TrimSpace(req.BeforeEntryID) != "" || strings.TrimSpace(req.AfterEntryID) != "" {
 		return cloneHistorySnapshot(snapshot), nil
 	}
 	return h.mergeLoadedHistorySnapshot(snapshot), nil
 }
 
+// maybePersistDerivedSessionKey is a retained seam: derivedResumeSessionKey
+// derives no key, because the provider's hook persists it, so this writes
+// nothing.
 func (h *SessionHandle) maybePersistDerivedSessionKey(id string, info sessionpkg.Info, snapshot *HistorySnapshot) {
 	if snapshot == nil || strings.TrimSpace(info.SessionKey) != "" {
 		return
@@ -126,8 +193,6 @@ func (h *SessionHandle) maybePersistDerivedSessionKey(id string, info sessionpkg
 	if err := h.manager.PersistSessionKey(id, sessionKey); err != nil {
 		return
 	}
-	snapshot.GCSessionID = sessionKey
-	snapshot.LogicalConversationID = sessionKey
 }
 
 func (h *SessionHandle) mergeLoadedHistorySnapshot(current *HistorySnapshot) *HistorySnapshot {
@@ -160,6 +225,17 @@ func mergeConversationHistorySnapshots(previous, current *HistorySnapshot) *Hist
 	if previous == nil || !sameHistoryConversation(previous, current) {
 		return merged
 	}
+	// A later generation of the same provider stream is authoritative: some
+	// structured transcripts are rewritten in place. Apply that in-place
+	// replacement only for a genuine single-file rewrite. A retained snapshot
+	// that already stitched a rotation reports the current stream ID even though
+	// it still carries pre-rotation entries from the prior file; letting the
+	// shared stream ID trigger replacement would drop that stitched history.
+	previousStreamID := strings.TrimSpace(previous.TranscriptStreamID)
+	if previousStreamID != "" && previousStreamID == strings.TrimSpace(current.TranscriptStreamID) &&
+		!historySnapshotSpansRotation(previous) {
+		return merged
+	}
 
 	priorComparable := historyComparableEntries(previous.Entries)
 	if len(priorComparable) == 0 || historyContainsSubsequence(merged.Entries, priorComparable) {
@@ -183,6 +259,30 @@ func mergeConversationHistorySnapshots(previous, current *HistorySnapshot) *Hist
 		merged.TailState.LastEntryID = merged.Cursor.AfterEntryID
 	}
 	return merged
+}
+
+// historySnapshotSpansRotation reports whether snapshot carries entries stitched
+// from a transcript stream other than the one it now identifies as. normalizeEntry
+// stamps each entry's Provenance.TranscriptPath from the same cleaned path used
+// for the snapshot's TranscriptStreamID, so within a single read they always
+// match; an entry whose source path differs was retained across a file rotation.
+// Such a snapshot reports the current stream ID yet still holds pre-rotation
+// history, so it must not take the same-stream in-place replacement path.
+func historySnapshotSpansRotation(snapshot *HistorySnapshot) bool {
+	if snapshot == nil {
+		return false
+	}
+	streamID := strings.TrimSpace(snapshot.TranscriptStreamID)
+	if streamID == "" {
+		return false
+	}
+	for _, entry := range snapshot.Entries {
+		source := strings.TrimSpace(entry.Provenance.TranscriptPath)
+		if source != "" && source != streamID {
+			return true
+		}
+	}
+	return false
 }
 
 func sameHistoryConversation(previous, current *HistorySnapshot) bool {
@@ -289,6 +389,7 @@ func historyEntrySignature(entry HistoryEntry) string {
 		parts = append(parts,
 			string(block.Kind),
 			strings.TrimSpace(block.Text),
+			strings.TrimSpace(block.Signature),
 			strings.TrimSpace(block.ToolUseID),
 			strings.TrimSpace(block.Name),
 		)
@@ -304,7 +405,16 @@ func cloneHistorySnapshot(snapshot *HistorySnapshot) *HistorySnapshot {
 	cloned.Diagnostics = append([]HistoryDiagnostic(nil), snapshot.Diagnostics...)
 	cloned.TailState.OpenToolUseIDs = append([]string(nil), snapshot.TailState.OpenToolUseIDs...)
 	cloned.TailState.PendingInteractionIDs = append([]string(nil), snapshot.TailState.PendingInteractionIDs...)
+	cloned.Pagination = cloneTranscriptPagination(snapshot.Pagination)
 	cloned.Entries = cloneHistoryEntries(snapshot.Entries)
+	return &cloned
+}
+
+func cloneTranscriptPagination(pagination *TranscriptPagination) *TranscriptPagination {
+	if pagination == nil {
+		return nil
+	}
+	cloned := *pagination
 	return &cloned
 }
 
@@ -318,6 +428,10 @@ func cloneHistoryEntries(entries []HistoryEntry) []HistoryEntry {
 		if entry.Timestamp != nil {
 			ts := entry.Timestamp.UTC()
 			cloned[idx].Timestamp = &ts
+		}
+		if entry.Usage != nil {
+			usage := *entry.Usage
+			cloned[idx].Usage = &usage
 		}
 		cloned[idx].Blocks = cloneHistoryBlocks(entry.Blocks)
 		cloned[idx].Provenance.Raw = cloneHistoryRaw(entry.Provenance.Raw)
@@ -334,12 +448,59 @@ func cloneHistoryBlocks(blocks []HistoryBlock) []HistoryBlock {
 		cloned[idx] = block
 		cloned[idx].Input = cloneHistoryRaw(block.Input)
 		cloned[idx].Content = cloneHistoryRaw(block.Content)
+		if block.StructuredInput != nil {
+			input := *block.StructuredInput
+			input.Arguments = append([]StructuredArgument(nil), block.StructuredInput.Arguments...)
+			input.Options = append([]string(nil), block.StructuredInput.Options...)
+			input.Steps = append([]StructuredPlanStep(nil), block.StructuredInput.Steps...)
+			input.Todos = append([]StructuredTodoItem(nil), block.StructuredInput.Todos...)
+			cloned[idx].StructuredInput = &input
+		}
+		if block.StructuredResult != nil {
+			result := *block.StructuredResult
+			result.Filenames = append([]string(nil), block.StructuredResult.Filenames...)
+			result.FilePaths = append([]string(nil), block.StructuredResult.FilePaths...)
+			result.ResultItems = append([]StructuredSearchResultItem(nil), block.StructuredResult.ResultItems...)
+			result.Questions = cloneStructuredQuestions(block.StructuredResult.Questions)
+			result.Options = append([]string(nil), block.StructuredResult.Options...)
+			result.Answers = append([]StructuredArgument(nil), block.StructuredResult.Answers...)
+			result.Counts = append([]StructuredArgument(nil), block.StructuredResult.Counts...)
+			result.PatchHunks = cloneStructuredPatchHunks(block.StructuredResult.PatchHunks)
+			result.Steps = append([]StructuredPlanStep(nil), block.StructuredResult.Steps...)
+			result.OldTodos = append([]StructuredTodoItem(nil), block.StructuredResult.OldTodos...)
+			result.NewTodos = append([]StructuredTodoItem(nil), block.StructuredResult.NewTodos...)
+			cloned[idx].StructuredResult = &result
+		}
 		if block.Interaction != nil {
 			interaction := *block.Interaction
 			interaction.Options = append([]string(nil), block.Interaction.Options...)
 			interaction.Metadata = cloneStringMap(block.Interaction.Metadata)
 			cloned[idx].Interaction = &interaction
 		}
+	}
+	return cloned
+}
+
+func cloneStructuredQuestions(questions []StructuredQuestion) []StructuredQuestion {
+	if len(questions) == 0 {
+		return nil
+	}
+	out := make([]StructuredQuestion, len(questions))
+	for idx, question := range questions {
+		out[idx] = question
+		out[idx].Options = append([]StructuredQuestionOption(nil), question.Options...)
+	}
+	return out
+}
+
+func cloneStructuredPatchHunks(hunks []StructuredPatchHunk) []StructuredPatchHunk {
+	if len(hunks) == 0 {
+		return nil
+	}
+	cloned := make([]StructuredPatchHunk, len(hunks))
+	for idx, hunk := range hunks {
+		cloned[idx] = hunk
+		cloned[idx].Lines = append([]string(nil), hunk.Lines...)
 	}
 	return cloned
 }

@@ -1,6 +1,7 @@
 package orders
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -18,18 +19,19 @@ const RigWildcard = "*"
 // Mirrors config.OrderOverride but lives in the orders package
 // to avoid a circular dependency.
 type Override struct {
-	Name       string
-	Rig        string
-	Enabled    *bool
-	Trigger    *string
-	Interval   *string
-	Schedule   *string
-	Check      *string
-	On         *string
-	Pool       *string
-	Timeout    *string
-	Idempotent *bool
-	Env        map[string]string
+	Name         string
+	Rig          string
+	Enabled      *bool
+	Trigger      *string
+	Interval     *string
+	Schedule     *string
+	Check        *string
+	On           *string
+	Pool         *string
+	Timeout      *string
+	CheckTimeout *string
+	Idempotent   *bool
+	Env          map[string]string
 }
 
 // ApplyOverrides applies each override to the matching order in aa.
@@ -44,13 +46,18 @@ type Override struct {
 //     regardless of rig.
 //   - otherwise:     matches only the order with that exact rig.
 //
-// Returns an error if an override targets a nonexistent order (following
-// the agent override pattern where unmatched targets are errors, not
-// silent no-ops).
+// Returns an error if an override has no name or targets a nonexistent
+// order (following the agent override pattern where unmatched targets are
+// errors, not silent no-ops). A bad override never stops the others: every
+// override that matches is applied, and the error joins one entry per bad
+// override, in config order. An override can name an absent order because
+// the order was retired or renamed, or the city's orders skip list removed it.
 func ApplyOverrides(aa []Order, overrides []Override) error {
+	var errs []error
 	for i, ov := range overrides {
 		if ov.Name == "" {
-			return fmt.Errorf("orders.overrides[%d]: name is required", i)
+			errs = append(errs, fmt.Errorf("orders.overrides[%d]: name is required", i))
+			continue
 		}
 		found := false
 		for j := range aa {
@@ -64,10 +71,10 @@ func ApplyOverrides(aa []Order, overrides []Override) error {
 			found = true
 		}
 		if !found {
-			return notFoundError(i, ov, aa)
+			errs = append(errs, notFoundError(i, ov, aa))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func rigMatches(ovRig, orderRig string) bool {
@@ -151,6 +158,9 @@ func applyOverride(a *Order, ov *Override) {
 	}
 	if ov.Timeout != nil {
 		a.Timeout = *ov.Timeout
+	}
+	if ov.CheckTimeout != nil {
+		a.CheckTimeout = *ov.CheckTimeout
 	}
 	if ov.Idempotent != nil {
 		a.Idempotent = *ov.Idempotent

@@ -78,16 +78,18 @@ func applyExpansionsWithVars(steps []*Step, compose *ComposeRules, parser *Parse
 
 		// Merge formula default vars with rule overrides
 		vars := mergeVars(expFormula, resolveOverrideVars(rule.Vars, parentVars))
+		conditionVars := mergeConditionVars(parentVars, vars)
 
 		// Expand the target step (start at depth 0)
 		expandedSteps, err := expandStep(targetStep, expFormula.Template, 0, vars)
 		if err != nil {
 			return nil, fmt.Errorf("expand %q: %w", rule.Target, err)
 		}
-		expandedSteps, err = materializeExpandedStepConditions(expandedSteps, mergeConditionVars(parentVars, vars))
+		expandedSteps, err = materializeExpandedStepConditions(expandedSteps, conditionVars)
 		if err != nil {
 			return nil, fmt.Errorf("expand %q: %w", rule.Target, err)
 		}
+		bindCheckMaxAttemptsVars(expandedSteps, conditionVars)
 		if err := validateExpandedStepTimeouts(expandedSteps, fmt.Sprintf("expand %q", rule.Target)); err != nil {
 			return nil, err
 		}
@@ -121,6 +123,7 @@ func applyExpansionsWithVars(steps []*Step, compose *ComposeRules, parser *Parse
 
 		// Merge formula default vars with rule overrides
 		vars := mergeVars(expFormula, resolveOverrideVars(rule.Vars, parentVars))
+		conditionVars := mergeConditionVars(parentVars, vars)
 
 		// Find all matching steps (including nested children)
 		// Rebuild stepMap to capture any changes from previous expansions
@@ -138,10 +141,11 @@ func applyExpansionsWithVars(steps []*Step, compose *ComposeRules, parser *Parse
 			if err != nil {
 				return nil, fmt.Errorf("map %q -> %q: %w", rule.Select, targetStep.ID, err)
 			}
-			expandedSteps, err = materializeExpandedStepConditions(expandedSteps, mergeConditionVars(parentVars, vars))
+			expandedSteps, err = materializeExpandedStepConditions(expandedSteps, conditionVars)
 			if err != nil {
 				return nil, fmt.Errorf("map %q -> %q: %w", rule.Select, targetStep.ID, err)
 			}
+			bindCheckMaxAttemptsVars(expandedSteps, conditionVars)
 			if err := validateExpandedStepTimeouts(expandedSteps, fmt.Sprintf("map %q -> %q", rule.Select, targetStep.ID)); err != nil {
 				return nil, err
 			}
@@ -247,6 +251,78 @@ func countStepIDs(steps []*Step, counts map[string]int) {
 	}
 }
 
+// substituteDescriptionPreservingPath applies substitute to every description
+// segment except the already-resolved oversized description_file path.
+func substituteDescriptionPreservingPath(description, resolvedPath string, substitute func(string) string) string {
+	if resolvedPath == "" {
+		return substitute(description)
+	}
+
+	const token = "\x00gc-description-file-resolved-path\x00"
+	protected := strings.ReplaceAll(description, resolvedPath, token)
+	return strings.ReplaceAll(substitute(protected), token, resolvedPath)
+}
+
+// substituteResolvedStubVars resolves both {{name}} values in the generated
+// Formula Variables block and ordinary {name} expansion placeholders without
+// recursively substituting inside the resolved values themselves.
+func substituteResolvedStubVars(value string, vars map[string]string) string {
+	var replacements []string
+	protected := varPattern.ReplaceAllStringFunc(value, func(match string) string {
+		name := match[2 : len(match)-2]
+		replacement := match
+		if resolved, ok := vars[name]; ok {
+			replacement = resolved
+		}
+		token := fmt.Sprintf("\x00gc-description-formula-var-%d\x00", len(replacements))
+		replacements = append(replacements, replacement)
+		return token
+	})
+	protected = substituteVars(protected, vars)
+	for i, replacement := range replacements {
+		token := fmt.Sprintf("\x00gc-description-formula-var-%d\x00", i)
+		protected = strings.ReplaceAll(protected, token, replacement)
+	}
+	return protected
+}
+
+// substituteExpandedDescription expands all non-path portions of a template
+// description and carries the protected path through target-description
+// composition so a later expansion can protect it again.
+func substituteExpandedDescription(tmpl, target *Step, vars map[string]string) (string, string) {
+	const targetPathToken = "\x00gc-target-description-file-resolved-path\x00"
+	carriesResolvedTargetDescription := target.DescriptionFileResolvedPath != "" &&
+		strings.Contains(tmpl.Description, "{target.description}")
+
+	targetForSubstitution := *target
+	if target.DescriptionFileResolvedPath != "" {
+		targetForSubstitution.Description = strings.ReplaceAll(
+			target.Description,
+			target.DescriptionFileResolvedPath,
+			targetPathToken,
+		)
+	}
+
+	description := substituteDescriptionPreservingPath(
+		tmpl.Description,
+		tmpl.DescriptionFileResolvedPath,
+		func(value string) string {
+			value = substituteTargetPlaceholders(value, &targetForSubstitution)
+			if tmpl.DescriptionFileResolvedPath != "" || carriesResolvedTargetDescription {
+				return substituteResolvedStubVars(value, vars)
+			}
+			return substituteVars(value, vars)
+		},
+	)
+	description = strings.ReplaceAll(description, targetPathToken, target.DescriptionFileResolvedPath)
+
+	resolvedPath := tmpl.DescriptionFileResolvedPath
+	if resolvedPath == "" && carriesResolvedTargetDescription {
+		resolvedPath = target.DescriptionFileResolvedPath
+	}
+	return description, resolvedPath
+}
+
 // expandStep expands a target step using the given template.
 // Returns the expanded steps with placeholders substituted.
 // The depth parameter tracks recursion depth for children; if it exceeds
@@ -264,7 +340,7 @@ func expandStep(target *Step, template []*Step, depth int, vars map[string]strin
 		expanded := cloneStep(tmpl)
 		expanded.ID = substituteVars(substituteTargetPlaceholders(tmpl.ID, target), vars)
 		expanded.Title = substituteVars(substituteTargetPlaceholders(tmpl.Title, target), vars)
-		expanded.Description = substituteVars(substituteTargetPlaceholders(tmpl.Description, target), vars)
+		expanded.Description, expanded.DescriptionFileResolvedPath = substituteExpandedDescription(tmpl, target, vars)
 		expanded.Notes = substituteVars(substituteTargetPlaceholders(tmpl.Notes, target), vars)
 		expanded.Assignee = substituteVars(tmpl.Assignee, vars)
 		// Keep condition expressions intact for the normal condition-filtering
@@ -466,21 +542,7 @@ func substituteTargetPlaceholders(s string, target *Step) string {
 // mergeVars merges formula default vars with rule overrides.
 // Override values take precedence over defaults.
 func mergeVars(formula *Formula, overrides map[string]string) map[string]string {
-	result := make(map[string]string)
-
-	// Start with formula defaults
-	for name, def := range formula.Vars {
-		if def.Default != nil {
-			result[name] = *def.Default
-		}
-	}
-
-	// Apply overrides (these win)
-	for name, value := range overrides {
-		result[name] = value
-	}
-
-	return result
+	return ApplyDefaults(formula, overrides)
 }
 
 // buildStepMap creates a map of step ID to step (recursive).
@@ -726,6 +788,7 @@ func applyInlineExpansionsRecursive(steps []*Step, parser *Parser, vars map[stri
 			if err != nil {
 				return nil, fmt.Errorf("inline expand on step %q: %w", step.ID, err)
 			}
+			bindCheckMaxAttemptsVars(expandedSteps, conditionVars)
 			if err := validateExpandedStepTimeouts(expandedSteps, fmt.Sprintf("inline expand on step %q", step.ID)); err != nil {
 				return nil, err
 			}

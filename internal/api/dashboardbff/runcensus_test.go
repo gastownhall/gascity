@@ -3,8 +3,11 @@ package dashboardbff
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -44,6 +47,79 @@ func TestRunCensusSourceRejectsUnknownCity(t *testing.T) {
 	p := New(Deps{Resolver: fakeResolver{paths: map[string]string{}}})
 	if _, ok := p.RunCensus(context.Background(), "ghost"); ok {
 		t.Fatal("RunCensus accepted an unknown city")
+	}
+	if _, ok := p.RunProjection(context.Background(), "ghost"); ok {
+		t.Fatal("RunProjection accepted an unknown city")
+	}
+}
+
+func TestRunProjectionSourceReturnsImmediatelyWhileColdLoadIsPending(t *testing.T) {
+	dir := t.TempDir()
+	p := New(Deps{Resolver: fakeResolver{paths: map[string]string{"alpha": dir}}})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseLoad := func() { releaseOnce.Do(func() { close(release) }) }
+	previous := readRunColdLoad
+	readRunColdLoad = func(*runproj.Projector, string) error {
+		close(started)
+		<-release
+		return nil
+	}
+	t.Cleanup(func() { readRunColdLoad = previous })
+
+	p.Start(t.Context())
+	t.Cleanup(func() {
+		releaseLoad()
+		p.Stop()
+	})
+
+	done := make(chan runproj.RunProjectionSnapshot, 1)
+	go func() {
+		projection, _ := p.RunProjection(context.Background(), "alpha")
+		done <- projection
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(hangBudget):
+		t.Fatal("first projection demand did not start the cold load")
+	}
+
+	select {
+	case projection := <-done:
+		if projection.Ready || !projection.Partial || len(projection.Beads) != 0 {
+			t.Fatalf("cold projection = %+v, want empty partial warming snapshot", projection)
+		}
+	case <-time.After(hangBudget):
+		t.Fatal("RunProjection blocked on the unfinished cold load")
+	}
+}
+
+func TestRunProjectionSourceServesWarmBeadsAndDecodeMisses(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, ".gc", "events.jsonl")
+	writeEventLog(t, logPath,
+		runMoleculeEvent(1, "run-active", "test-formula", ""),
+		events.Event{Seq: 2, Type: events.BeadCreated, Payload: json.RawMessage(`{"status":"open"}`)},
+	)
+
+	p := New(Deps{Resolver: fakeResolver{paths: map[string]string{"alpha": dir}}})
+	p.Start(t.Context())
+	t.Cleanup(p.Stop)
+	if census, ok := p.RunCensus(context.Background(), "alpha"); !ok || !census.Ready {
+		t.Fatalf("RunCensus = %+v, %v; want ready projection", census, ok)
+	}
+
+	projection, ok := p.RunProjection(context.Background(), "alpha")
+	if !ok {
+		t.Fatal("RunProjection reported a registered city as unknown")
+	}
+	if !projection.Ready || !projection.Partial || projection.DecodeMisses != 1 {
+		t.Fatalf("projection = %+v, want ready partial with one decode miss", projection)
+	}
+	if len(projection.Beads) != 1 || projection.Beads[0].ID != "run-active" {
+		t.Fatalf("projection beads = %+v, want only run-active", projection.Beads)
 	}
 }
 
@@ -128,6 +204,42 @@ func TestRunCensusSourceUsesIncrementalTailAfterColdLoad(t *testing.T) {
 	if updated.StatusCounts.Pending != 0 || updated.StatusCounts.Active != 1 {
 		t.Fatalf("incremental census = %+v, want pending=0 active=1", updated.StatusCounts)
 	}
+	projection := tailer.runProjection()
+	if !projection.Ready || len(projection.Beads) != 2 {
+		t.Fatalf("incremental projection = %+v, want ready root+step snapshot", projection)
+	}
+}
+
+func TestRunProjectionSourceKeepsColdLoadFailurePartialAfterIncrementalBuild(t *testing.T) {
+	tailer := &cityRunTailer{name: "alpha", readyCh: make(chan struct{})}
+	projector := runproj.NewProjector()
+	tailer.build(projector, nil, errors.New("cold replay failed"))
+
+	projector.Apply([]events.Event{
+		runMoleculeEvent(1, "run-one", "test-formula", ""),
+	})
+	tailer.build(projector, nil, nil)
+
+	projection := tailer.runProjection()
+	if !projection.Ready || !projection.Partial {
+		t.Fatalf("projection = %+v, want cold-load incompleteness to remain sticky", projection)
+	}
+	if len(projection.Beads) != 1 || projection.Beads[0].ID != "run-one" {
+		t.Fatalf("projection beads = %+v, want later incremental run without clearing partial", projection.Beads)
+	}
+}
+
+func TestRunProjectionGraceSourceUsesTailerUnknownRunTracker(t *testing.T) {
+	dir := t.TempDir()
+	p := New(Deps{Resolver: fakeResolver{paths: map[string]string{"alpha": dir}}})
+
+	if !p.RunProjectionMissInGrace(context.Background(), "alpha", "run-new") {
+		t.Fatal("first warm projection miss was not granted the tailer's warming grace")
+	}
+	p.ForgetRunProjectionMiss(context.Background(), "alpha", "run-new")
+	if !p.RunProjectionMissInGrace(context.Background(), "alpha", "run-new") {
+		t.Fatal("forgotten projection miss did not start a fresh grace window")
+	}
 }
 
 func TestRunCensusSourceMarksIncrementalDecodeMissPartial(t *testing.T) {
@@ -160,4 +272,62 @@ func runCensusBeadEvent(seq uint64, bead beads.Bead) events.Event {
 		Bead beads.Bead `json:"bead"`
 	}{Bead: bead})
 	return events.Event{Seq: seq, Type: events.BeadCreated, Payload: payload}
+}
+
+// A run cancel records its bead.closed events synchronously, then the client's
+// next GET /runs/{id} reads the warm projection. Folding only on the poll tick
+// served that GET the pre-cancel run (live: "active" for ~3 s after a 202
+// canceled). SyncRunProjection folds the log through its end before returning,
+// so the read after the write sees it — no store access, one log read.
+func TestRunProjectionSyncFoldsAppendedEventsBeforeTheNextPoll(t *testing.T) {
+	defer func(prev time.Duration) { runTailPollInterval = prev }(runTailPollInterval)
+	runTailPollInterval = time.Hour // only a sync can fold the append below
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, ".gc", "events.jsonl")
+	writeEventLog(t, logPath, runMoleculeEvent(1, "run-1", "test-formula", "worker-1"))
+
+	p := New(Deps{Resolver: fakeResolver{paths: map[string]string{"alpha": dir}}})
+	p.Start(t.Context())
+	t.Cleanup(p.Stop)
+	if census, _ := p.RunCensus(t.Context(), "alpha"); !census.Ready {
+		t.Fatalf("census = %+v, want the cold replay ready", census)
+	}
+
+	closedRoot := beads.Bead{
+		ID: "run-1", Title: "test-formula", Status: "closed", Type: "molecule",
+		Metadata: beads.StringMap{
+			"gc.formula_contract": "graph.v2", "gc.kind": "run", "gc.formula": "test-formula",
+			beadmeta.OutcomeMetadataKey: beadmeta.OutcomeCanceled,
+		},
+	}
+	payload, _ := json.Marshal(struct {
+		Bead beads.Bead `json:"bead"`
+	}{closedRoot})
+	appendEvents(t, logPath, events.Event{Seq: 2, Type: events.BeadClosed, Payload: payload})
+
+	rootStatus := func() string {
+		projection, ok := p.RunProjection(t.Context(), "alpha")
+		if !ok {
+			t.Fatal("RunProjection reported a registered city as unknown")
+		}
+		for _, b := range projection.Beads {
+			if b.ID == "run-1" {
+				return b.Status
+			}
+		}
+		return ""
+	}
+	if got := rootStatus(); got != "open" {
+		t.Fatalf("before sync root status = %q, want the stale open row (no poll has run)", got)
+	}
+	if !p.SyncRunProjection(t.Context(), "alpha") {
+		t.Fatal("SyncRunProjection = false, want the running tailer to fold")
+	}
+	if got := rootStatus(); got != "closed" {
+		t.Fatalf("after sync root status = %q, want closed", got)
+	}
+	if p.SyncRunProjection(t.Context(), "ghost") {
+		t.Fatal("SyncRunProjection = true for an unknown city")
+	}
 }

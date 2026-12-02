@@ -11,11 +11,31 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
+
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/worker"
 )
+
+func TestHistorySnapshotRawMessagesEmitsEachProviderRecordOnce(t *testing.T) {
+	repeated := json.RawMessage(`{"type":"ToolResults"}`)
+	snapshot := &worker.HistorySnapshot{Entries: []worker.HistoryEntry{
+		{ID: "child-1", Provenance: worker.Provenance{Raw: repeated, RawRecordID: "record-1"}},
+		{ID: "child-2", Provenance: worker.Provenance{Raw: repeated, RawRecordID: "record-1"}},
+		{ID: "child-3", Provenance: worker.Provenance{Raw: repeated, RawRecordID: "record-2"}},
+	}}
+
+	rawMessages, ids := historySnapshotRawMessages(snapshot)
+	if len(rawMessages) != 2 {
+		t.Fatalf("raw messages = %d, want two repeated source records", len(rawMessages))
+	}
+	if got, want := strings.Join(ids, ","), "child-2,child-3"; got != want {
+		t.Fatalf("raw cursor IDs = %q, want final child of each source record %q", got, want)
+	}
+}
 
 // writeSessionJSONL creates a JSONL session file at the slug path for
 // the given workDir.
@@ -85,7 +105,7 @@ func newGeminiAgentOutputStreamFixture(t *testing.T) *geminiAgentOutputStreamFix
 		t.Fatalf("chtimes(first transcript): %v", err)
 	}
 
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "myrig/worker", Title: "Chat", Command: "gemini", WorkDir: workDir, Provider: "gemini", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
@@ -336,7 +356,7 @@ func TestResolveAgentTranscriptUsesBeadSessionIDWhenRuntimeMetaMissing(t *testin
 	}
 
 	srv := newServerWithSearchPaths(state, searchBase)
-	mgr := session.NewManagerWithOptions(state.cityBeadStore, state.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(state.cityBeadStore), state.sp, session.WithCityPath(state.cityPath))
 	sessionName := agentSessionName(state.CityName(), "myrig/worker", state.cfg.Workspace.SessionTemplate)
 	info, err := mgr.CreateSession(
 		context.Background(), session.CreateOptions{Alias: "", ExplicitName: sessionName, Template: "myrig/worker", Title: "Chat", Command: "claude", WorkDir: workDir, Provider: "claude/tmux-cli", Transport: "", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
@@ -541,7 +561,7 @@ func TestAgentOutputStreamStoppedAgentCommitsStatusHeader(t *testing.T) {
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), streamHeaderCommitTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+cityURL(state, "/agent/myrig/worker/output/stream"), nil)
 	if err != nil {
@@ -724,7 +744,7 @@ func TestAgentOutputStreamWorkerOperationEventWakesPeekFallback(t *testing.T) {
 
 func TestAgentOutputStreamWorkerOperationSessionIDWakesPeekFallback(t *testing.T) {
 	state := newSessionFakeState(t)
-	mgr := session.NewManagerWithOptions(state.cityBeadStore, state.sp)
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(state.cityBeadStore), state.sp, session.WithCityPath(state.cityPath))
 	sessionName := agentSessionName(state.CityName(), "myrig/worker", state.cfg.Workspace.SessionTemplate)
 	info, err := mgr.CreateSession(
 		context.Background(), session.CreateOptions{Alias: "", ExplicitName: sessionName, Template: "myrig/worker", Title: "Chat", Command: "claude", WorkDir: t.TempDir(), Provider: "claude", Transport: "", Env: nil, Resume: session.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})

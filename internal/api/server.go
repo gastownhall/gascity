@@ -9,11 +9,12 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
-	"github.com/gastownhall/gascity/internal/formula"
-	"github.com/gastownhall/gascity/internal/molecule"
+	"github.com/gastownhall/gascity/internal/featureflags"
 	"github.com/gastownhall/gascity/internal/rollout"
 	"github.com/gastownhall/gascity/internal/sling"
 	"github.com/gastownhall/gascity/internal/webhookverify"
+	"github.com/gastownhall/gascity/internal/worker"
+	"golang.org/x/sync/singleflight"
 )
 
 // extmsgNotifyTimeout bounds fire-and-forget goroutines spawned from
@@ -68,8 +69,18 @@ type Server struct {
 	// session JSONL files. Nil means use worker.DefaultSearchPaths().
 	sessionLogSearchPaths []string
 
+	// structuredPeekPoll overrides the structured fallback stream's periodic
+	// history check in tests. Nil uses outputStreamPollInterval.
+	structuredPeekPoll <-chan time.Time
+
 	// idem caches responses for Idempotency-Key replay on create endpoints.
 	idem *idempotencyCache
+
+	// ops is the operation-journal state of the O0 shadow ops: the per-gate
+	// recorders over the city's shared in-flight registry, and the lazily
+	// opened op store (session_ops.go). Built once, after bootFlags is
+	// latched.
+	ops *serverOps
 
 	// rigIdem is the in-process live index + request_id state machine backing
 	// async server-side rig-create (POST /v0/city/{n}/rigs with a git_url). It
@@ -82,6 +93,16 @@ type Server struct {
 	lookPathMu      sync.Mutex
 	lookPathEntries map[string]lookPathEntry
 
+	// activityMemo memoizes the whole-mirror activity derivation zcode
+	// sessions need on every State poll. workerFactory builds a fresh
+	// worker.Factory per request, so the memo lives here — one per Server —
+	// and is threaded into each factory; otherwise every poll re-parses an
+	// unchanged mirror.
+	activityMemo *worker.DerivedActivityMemo
+	// formulaMemo remembers the formula each acting bead belongs to across the
+	// per-request worker factories (usage attribution).
+	formulaMemo *worker.FormulaNameMemo
+
 	// agentVisibilityWaitTimeout overrides the POST /agents visibility wait
 	// in tests. Zero uses defaultAgentVisibilityWaitTimeout.
 	agentVisibilityWaitTimeout time.Duration
@@ -92,14 +113,35 @@ type Server struct {
 	responseCacheMu      sync.Mutex
 	responseCacheEntries map[string]responseCacheEntry
 
+	// responseCacheCfg and responseCacheCfgGen (guarded by responseCacheMu)
+	// track the config snapshot config-derived cache entries were built
+	// from. See configGeneration in response_cache.go.
+	responseCacheCfg    *config.City
+	responseCacheCfgGen uint64
+
+	// responseRefreshing tracks response-cache keys with a background
+	// stale-while-revalidate refresh already in flight (ra-4u2eqc), guarded
+	// by responseCacheMu alongside responseCacheEntries. See
+	// beginResponseRefresh / endResponseRefresh in response_cache.go.
+	responseRefreshing map[string]bool
+
+	// statusBuilds holds each /status view's running and queued build by
+	// response-cache key, guarded by responseCacheMu: the builds a
+	// stale-while-revalidate serve starts and ?fresh=true reads wait on. See
+	// statusBuildSlot in handler_status.go.
+	statusBuilds map[string]*statusBuildSlot
+
 	// storeHealth caches the on-disk size walk and maintenance-log read
 	// for /v0/status's StoreHealth block. Refreshed on expiry; missing
 	// store directories produce a zero-value entry so repeated requests
-	// don't re-walk a fresh city between maintenance runs.
+	// don't re-walk a fresh city between maintenance runs. storeHealthErr
+	// holds only a memoized retained-row list overrun (cachedStoreHealth).
 	storeHealthMu       sync.Mutex
 	storeHealthEntry    *StatusStoreHealth
+	storeHealthErr      error
 	storeHealthExpires  time.Time
-	storeHealthComputer func(ctx context.Context) *StatusStoreHealth
+	storeHealthComputer func(ctx context.Context) (*StatusStoreHealth, error)
+	storeHealthFlight   singleflight.Group
 
 	// componentVersions caches the dolt engine and bd CLI versions the
 	// supervisor drives for /v0/status. Binary versions are immutable for
@@ -160,6 +202,12 @@ type Server struct {
 	// operator config, never attacker input, so the set is bounded by config.
 	webhookAccessFaultMu     sync.Mutex
 	webhookAccessFaultLogged map[string]struct{}
+
+	// suspensionStateFault is the suspension-state read fault the active-bead
+	// lookup last logged, "" while the file reads; see
+	// suspensionStateFaultChanged.
+	suspensionStateFaultMu sync.Mutex
+	suspensionStateFault   string
 
 	// webhookMaxBody overrides the /hook/ request body cap in tests. Zero uses
 	// defaultMaxWebhookBodyBytes.
@@ -243,6 +291,19 @@ func NewReadOnly(state State) *Server {
 }
 
 func newServer(state State, readOnly bool) *Server {
+	return newServerFor(state, readOnly, nil)
+}
+
+// newCityServer is New or NewReadOnly over city, the operation-journal state
+// the process shares across every Server it builds for the city (session_ops.go).
+func newCityServer(state State, readOnly bool, city *cityOps) *Server {
+	syncFeatureFlags(state.Config())
+	return newServerFor(state, readOnly, city)
+}
+
+// newServerFor builds a Server over city's shared op state; nil gives the
+// Server a city state of its own.
+func newServerFor(state State, readOnly bool, city *cityOps) *Server {
 	mux := http.NewServeMux()
 	s := &Server{
 		state:          state,
@@ -252,6 +313,8 @@ func newServer(state State, readOnly bool) *Server {
 		rigIdem:        newRigIdemIndex(),
 		webhookDedup:   newWebhookDedupCache(defaultWebhookDedupTTL),
 		webhookLimiter: newWebhookRateLimiter(),
+		activityMemo:   worker.NewDerivedActivityMemo(),
+		formulaMemo:    worker.NewFormulaNameMemo(),
 	}
 	// Latch the rollout snapshot once: prefer the State's boot latch (the
 	// production controllerState); fall back to resolving from Config() for
@@ -264,6 +327,7 @@ func newServer(state State, readOnly bool) *Server {
 	} else if cfg := state.Config(); cfg != nil {
 		s.bootFlags, _ = rollout.Resolve(cfg, rollout.ResolveOptions{})
 	}
+	s.ops = newServerOps(s, city)
 	mux.HandleFunc("/svc/", s.handleServiceProxy)
 	// /hook/* webhook receiver — the fourth sanctioned non-Huma surface. Like
 	// /svc/* it is a raw-body pass-through (HMAC/ed25519 sign the exact bytes),
@@ -277,13 +341,7 @@ func newServer(state State, readOnly bool) *Server {
 // feature flags based on the city's daemon config. Called from New
 // and NewReadOnly so both modes observe the same flag state.
 func syncFeatureFlags(cfg *config.City) {
-	enabled := cfg != nil && cfg.Daemon.FormulaV2Enabled()
-	if formula.IsFormulaV2Enabled() != enabled {
-		formula.SetFormulaV2Enabled(enabled)
-	}
-	if molecule.IsGraphApplyEnabled() != enabled {
-		molecule.SetGraphApplyEnabled(enabled)
-	}
+	featureflags.Apply(featureflags.FromConfig(cfg))
 }
 
 type singleStateResolver struct {

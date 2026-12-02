@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,6 +22,7 @@ type ciCriticalPathJob struct {
 	If              string                    `yaml:"if"`
 	RunsOn          string                    `yaml:"runs-on"`
 	Needs           ciCriticalPathNeeds       `yaml:"needs"`
+	Outputs         map[string]string         `yaml:"outputs"`
 	Steps           []ciCriticalPathStep      `yaml:"steps"`
 	Strategy        ciCriticalPathJobStrategy `yaml:"strategy"`
 	ContinueOnError bool                      `yaml:"continue-on-error"`
@@ -46,6 +48,7 @@ type ciCriticalPathNeeds []string
 
 type ciCriticalPathStep struct {
 	Name            string            `yaml:"name"`
+	ID              string            `yaml:"id"`
 	If              string            `yaml:"if"`
 	Run             string            `yaml:"run"`
 	Uses            string            `yaml:"uses"`
@@ -54,116 +57,151 @@ type ciCriticalPathStep struct {
 	With            map[string]string `yaml:"with"`
 }
 
-const cmdGCProcessExtraTestEnv = `GO_TEST_TIMING_FILE="$${GO_TEST_TIMING_FILE}" GO_TEST_TIMING_NAME="$${GO_TEST_TIMING_NAME}" GO_TEST_TIMING_VARIANT="$${GO_TEST_TIMING_VARIANT}" GO_TEST_RUNNER_LABEL="$${GO_TEST_RUNNER_LABEL}" GITHUB_SHA="$${GITHUB_SHA}" GITHUB_WORKFLOW="$${GITHUB_WORKFLOW}" GITHUB_RUN_ID="$${GITHUB_RUN_ID}" GITHUB_RUN_ATTEMPT="$${GITHUB_RUN_ATTEMPT}" GITHUB_JOB="$${GITHUB_JOB}" RUNNER_NAME="$${RUNNER_NAME}" RUNNER_OS="$${RUNNER_OS}" RUNNER_ARCH="$${RUNNER_ARCH}"`
+const cmdGCProcessExtraTestEnv = `GO_TEST_TIMING_FILE="$${GO_TEST_TIMING_FILE}" GO_TEST_TIMING_NAME="$${GO_TEST_TIMING_NAME}" GO_TEST_TIMING_VARIANT="$${GO_TEST_TIMING_VARIANT}" GO_TEST_RUNNER_LABEL="$${GO_TEST_RUNNER_LABEL}" GC_TEST_FAILURE_ARTIFACT_DIR="$${GC_TEST_FAILURE_ARTIFACT_DIR}" GITHUB_SHA="$${GITHUB_SHA}" GITHUB_WORKFLOW="$${GITHUB_WORKFLOW}" GITHUB_RUN_ID="$${GITHUB_RUN_ID}" GITHUB_RUN_ATTEMPT="$${GITHUB_RUN_ATTEMPT}" GITHUB_JOB="$${GITHUB_JOB}" RUNNER_NAME="$${RUNNER_NAME}" RUNNER_OS="$${RUNNER_OS}" RUNNER_ARCH="$${RUNNER_ARCH}"`
 
-const cmdGCProcessRunner = "${{ needs.runner-policy.outputs.runner_32vcpu }}"
+func TestWorkerCorePhase2RunsUnderBazel(t *testing.T) {
+	makefile, err := os.ReadFile(filepath.Join(repoRoot(t), "Makefile"))
+	if err != nil {
+		t.Fatalf("read Makefile: %v", err)
+	}
 
-func TestCmdGCProcessPublishesAdvisoryTimingArtifacts(t *testing.T) {
+	recipe := regexp.MustCompile(`(?m)^test-worker-core-phase2-all:\n((?:\t[^\n]+\n?)+)`).FindStringSubmatch(string(makefile))
+	if len(recipe) != 2 {
+		t.Fatal("Makefile has no test-worker-core-phase2-all target")
+	}
+	lines := strings.Split(strings.TrimSuffix(recipe[1], "\n"), "\n")
+	for i := range lines {
+		lines[i] = strings.TrimPrefix(lines[i], "\t")
+	}
+	wantCommands := []string{
+		`$(TEST_ENV) PROFILE="$${PROFILE-}" GC_WORKER_REPORT_DIR="$${GC_WORKER_REPORT_DIR-}" go test -count=1 ./internal/worker/workertest ./internal/runtime/tmux -run '^TestPhase2'`,
+		`$(TEST_ENV) PROFILE="$${PROFILE-}" GC_WORKER_REPORT_DIR="$${GC_WORKER_REPORT_DIR-}" go test -count=1 -tags integration ./cmd/gc -run '^TestPhase2(StartupMaterialization|InitialInputDelivery|InputResultFailureClassification|WorkerCoreRealTransportProof)$$'`,
+	}
+	if !slices.Equal(lines, wantCommands) {
+		t.Fatalf("test-worker-core-phase2-all commands:\n%q\nwant exactly:\n%q", lines, wantCommands)
+	}
+
+	// CI runs the conformance under Bazel only, with PROFILE unset so every
+	// profile runs (see the note in ci.yml where the per-profile jobs were).
 	wf := readCriticalPathWorkflow(t, "ci.yml")
-	job, ok := wf.Jobs["cmd-gc-process"]
-	if !ok {
-		t.Fatal("CI workflow has no cmd-gc-process job")
-	}
-
-	wantShards := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
-	if !slices.Equal(job.Strategy.Matrix.Shard, wantShards) {
-		t.Fatalf("cmd-gc-process shards = %v, want %v", job.Strategy.Matrix.Shard, wantShards)
-	}
-	if !slices.Equal(job.Strategy.Matrix.Keys, []string{"shard"}) {
-		t.Fatalf("cmd-gc-process matrix keys = %v, want only shard", job.Strategy.Matrix.Keys)
-	}
-	if job.ContinueOnError {
-		t.Fatal("cmd-gc-process job must surface failures")
-	}
-	if job.RunsOn != cmdGCProcessRunner {
-		t.Errorf("cmd-gc-process runs-on = %q, want recorded runner %q", job.RunsOn, cmdGCProcessRunner)
-	}
-	if job.Strategy.FailFast == nil || *job.Strategy.FailFast {
-		t.Fatal("cmd-gc-process strategy must explicitly disable fail-fast so all shard timings complete")
-	}
-
-	var runIndices, uploadIndices []int
-	for i := range job.Steps {
-		step := &job.Steps[i]
-		if strings.Contains(step.Run, "test-cmd-gc-process-shard") {
-			runIndices = append(runIndices, i)
+	for name, job := range wf.Jobs {
+		for _, step := range job.Steps {
+			if strings.Contains(step.Run, "make test-worker-core") {
+				t.Errorf("ci.yml job %s runs %q; worker-core conformance runs under Bazel", name, strings.TrimSpace(step.Run))
+			}
 		}
-		if strings.HasPrefix(step.Uses, "actions/upload-artifact@") {
-			uploadIndices = append(uploadIndices, i)
+		if strings.Contains(job.Name, "Worker core") {
+			t.Errorf("ci.yml job %s (%q) is a per-profile worker-core job", name, job.Name)
 		}
 	}
-	if len(runIndices) != 1 {
-		t.Fatalf("cmd-gc-process process-shard step indices = %v, want exactly one", runIndices)
-	}
-	if len(uploadIndices) != 1 {
-		t.Fatalf("cmd-gc-process artifact-upload step indices = %v, want exactly one", uploadIndices)
-	}
-	runIndex, uploadIndex := runIndices[0], uploadIndices[0]
-	if uploadIndex <= runIndex {
-		t.Fatalf("cmd-gc-process timing upload step %d must follow process-shard step %d", uploadIndex, runIndex)
-	}
-	runStep := &job.Steps[runIndex]
-	uploadStep := &job.Steps[uploadIndex]
-	if runStep.Name != "Run cmd/gc process shard" {
-		t.Errorf("cmd-gc-process execution step name = %q", runStep.Name)
-	}
-	if runStep.If != "" {
-		t.Errorf("cmd-gc-process execution condition = %q, want unconditional product execution", runStep.If)
-	}
-	if runStep.ContinueOnError {
-		t.Error("cmd-gc-process execution step must surface product failures")
-	}
-	if uploadStep.Name != "Upload cmd/gc process timing" {
-		t.Errorf("cmd-gc-process timing upload step name = %q", uploadStep.Name)
-	}
+}
 
-	wantEnv := map[string]string{
-		"GO_TEST_TIMING_FILE":    "${{ runner.temp }}/cmd-gc-process-${{ matrix.shard }}-of-12.json",
-		"GO_TEST_TIMING_NAME":    "cmd-gc-process-${{ matrix.shard }}-of-12",
-		"GO_TEST_TIMING_VARIANT": "linux-default",
-		"GO_TEST_RUNNER_LABEL":   cmdGCProcessRunner,
-		"EXTRA_TEST_ENV":         cmdGCProcessExtraTestEnv,
+// cmd/gc's process suite runs under Bazel only, for every PR, fork ones
+// included: //cmd/gc:gc_test in //test:integration_packages
+// (tools/bazel/integration_suite.py lists it), which bazel.yml's gating
+// integration-packages lane runs under --config=integration
+// (GC_FAST_UNIT=0). No go-test cmd-gc-process job remains (ga-96smfk.50).
+func TestCmdGCProcessSuiteRunsInTheBazelIntegrationLane(t *testing.T) {
+	root := repoRoot(t)
+	if _, ok := readCriticalPathWorkflow(t, "ci.yml").Jobs["cmd-gc-process"]; ok {
+		t.Error("CI workflow has a cmd-gc-process go-test job again; bazel.yml's integration-packages lane runs that suite for every PR")
 	}
-	if len(runStep.Env) != len(wantEnv) {
-		t.Errorf("cmd-gc-process timing env = %v, want exactly %v", runStep.Env, wantEnv)
+	bazelrc, err := os.ReadFile(filepath.Join(root, ".bazelrc"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for name, want := range wantEnv {
-		if got := runStep.Env[name]; got != want {
-			t.Errorf("cmd-gc-process %s = %q, want %q", name, got, want)
+	if !regexp.MustCompile(`(?m)^test:integration --test_env=GC_FAST_UNIT=0$`).Match(bazelrc) {
+		t.Error(".bazelrc test:integration does not set GC_FAST_UNIT=0; gc_test would skip the process suite")
+	}
+	bazelYML, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "bazel.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(bazelYML), `"cmd":"test --config=ci --config=integration-packages --keep_going //test:integration_packages`) {
+		t.Error("bazel.yml has no integration-packages lane running //test:integration_packages under --config=integration-packages")
+	}
+	if !regexp.MustCompile(`(?m)^test:integration-packages --config=integration$`).Match(bazelrc) {
+		t.Error(".bazelrc test:integration-packages does not include --config=integration; the lane would skip the process suite")
+	}
+}
+
+func TestProductMetricsTesthookProfileIsFocusedAndRequired(t *testing.T) {
+	root := repoRoot(t)
+	makefile, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const owners = "TestProductMetricsTaggedBinaryProcessContracts|TestProductMetricsTesthookEndpointAcceptsOnlyLoopbackHTTPS|TestProductMetricsTaggedRunnerReadsInjectionOnlyAtInvocation|TestProductMetricsTesthookCAReadIsBounded|TestProductMetricsTaggedProcessFixtureIsEnabled|TestProductMetricsTestOnlyCensusEscapeIsNarrow"
+	focusedRecipe := regexp.MustCompile(`(?m)^test-productmetrics-testhook:\n\t([^\n]+)$`).FindStringSubmatch(string(makefile))
+	if len(focusedRecipe) != 2 {
+		t.Fatal("Makefile has no single-command test-productmetrics-testhook target")
+	}
+	for _, marker := range []string{
+		"scripts/go-test-observable test-productmetrics-testhook --",
+		"-tags productmetrics_testhook",
+		"-count=1",
+		"-run '^(" + owners + ")$$'",
+		"./cmd/gc",
+	} {
+		if !strings.Contains(focusedRecipe[1], marker) {
+			t.Errorf("test-productmetrics-testhook recipe missing %q:\n%s", marker, focusedRecipe[1])
 		}
 	}
-
-	wantRun := `make test-cmd-gc-process-shard CMD_GC_PROCESS_SHARD=${{ matrix.shard }} CMD_GC_PROCESS_TOTAL=12 EXTRA_TEST_ENV="$EXTRA_TEST_ENV"`
-	if got := strings.TrimSpace(runStep.Run); got != wantRun {
-		t.Errorf("cmd-gc-process run command:\n%s\nwant:\n%s", got, wantRun)
-	}
-	if strings.Contains(runStep.Run, "CPU_COUNT") {
-		t.Error("cmd-gc-process must let the timing collector discover CPU count instead of configuring it")
+	serialRecipe := regexp.MustCompile(`(?m)^test-cmd-gc-process:\n((?:\t[^\n]+\n)+)`).FindStringSubmatch(string(makefile))
+	if len(serialRecipe) != 2 || !strings.Contains(serialRecipe[1], "$(MAKE) test-productmetrics-testhook") {
+		t.Errorf("serial test-cmd-gc-process must retain the focused tagged profile")
 	}
 
-	const pinnedUploadArtifactV4 = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
-	if uploadStep.Uses != pinnedUploadArtifactV4 {
-		t.Errorf("cmd-gc-process timing upload action = %q, want pinned v4 %q", uploadStep.Uses, pinnedUploadArtifactV4)
+	localRunner, err := os.ReadFile(filepath.Join(root, "scripts", "test-local-parallel"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if uploadStep.If != "${{ always() }}" {
-		t.Errorf("cmd-gc-process timing upload condition = %q, want always()", uploadStep.If)
+	localText := string(localRunner)
+	if !strings.Contains(localText, `add_job "productmetrics-testhook" "make test-productmetrics-testhook"`) {
+		t.Error("local parallel runner has no focused productmetrics-testhook jobspec")
 	}
-	if uploadStep.ContinueOnError {
-		t.Error("cmd-gc-process timing upload must surface publication failures")
+	if got := strings.Count(localText, "add_productmetrics_testhook_job"); got != 3 {
+		t.Errorf("local productmetrics-testhook helper references = %d, want definition plus cmd-gc-process and full", got)
 	}
-	wantUpload := map[string]string{
-		"name":              "timing-cmd-gc-process-${{ matrix.shard }}-of-12-attempt-${{ github.run_attempt }}",
-		"path":              "${{ runner.temp }}/cmd-gc-process-${{ matrix.shard }}-of-12.json",
-		"if-no-files-found": "warn",
-		"retention-days":    "7",
-	}
-	if len(uploadStep.With) != len(wantUpload) {
-		t.Errorf("cmd-gc-process timing upload settings = %v, want exactly %v", uploadStep.With, wantUpload)
-	}
-	for name, want := range wantUpload {
-		if got := uploadStep.With[name]; got != want {
-			t.Errorf("cmd-gc-process timing upload %s = %q, want %q", name, got, want)
+
+	// CI runs the profile under Bazel only (bazel.yml's unit lane, fork PRs
+	// included): gc_test built with the tag, selecting exactly the Makefile's
+	// owners.
+	wf := readCriticalPathWorkflow(t, "ci.yml")
+	for name, job := range wf.Jobs {
+		for _, step := range job.Steps {
+			if strings.Contains(step.Run, "test-productmetrics-testhook") {
+				t.Errorf("ci.yml job %s runs %q; the tagged profile is //cmd/gc:gc_productmetrics_testhook_test", name, strings.TrimSpace(step.Run))
+			}
 		}
+	}
+	build, err := os.ReadFile(filepath.Join(root, "cmd", "gc", "BUILD.bazel"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := regexp.MustCompile(`(?ms)^go_variant_test\(\n    name = "gc_productmetrics_testhook_test",\n.*?^\)`).FindString(string(build))
+	for _, want := range []string{
+		`test = ":gc_test",`,
+		`gotags = ["productmetrics_testhook"],`,
+		`args = ["-test.run=^(` + owners + `)$$"],`,
+	} {
+		if !strings.Contains(rule, want) {
+			t.Errorf("gc_productmetrics_testhook_test lacks %s:\n%s", want, rule)
+		}
+	}
+	if strings.Contains(rule, "manual") {
+		t.Errorf("gc_productmetrics_testhook_test must run in //...:\n%s", rule)
+	}
+
+	macJob := readCriticalPathWorkflow(t, "mac-regression.yml").Jobs["mac-cmd-gc-process"]
+	var macTaggedSteps []ciCriticalPathStep
+	for _, step := range macJob.Steps {
+		if strings.TrimSpace(step.Run) == "make test-productmetrics-testhook" {
+			macTaggedSteps = append(macTaggedSteps, step)
+		}
+	}
+	if len(macTaggedSteps) != 1 || macTaggedSteps[0].If != "${{ matrix.shard == 6 }}" {
+		t.Errorf("Mac tagged profile steps = %v, want one execution on historical shard 6", macTaggedSteps)
 	}
 }
 
@@ -232,29 +270,15 @@ func TestCmdGCProcessTimingEnvCrossesMakeIsolation(t *testing.T) {
 }
 
 func TestPRTestJobsInstallOnlyRuntimeDependencies(t *testing.T) {
-	wf := readCriticalPathWorkflow(t, "ci.yml")
-
-	for _, jobName := range []string{"cmd-gc-process", "integration-shards", "docker-session"} {
-		job, ok := wf.Jobs[jobName]
-		if !ok {
-			t.Errorf("CI workflow has no %s job", jobName)
-			continue
-		}
-		for _, step := range job.Steps {
-			if strings.Contains(step.Run, "make install-tools") {
-				t.Errorf("%s step %q installs lint/codegen tools already owned by preflight", jobName, step.Name)
-			}
-		}
-	}
+	wf := readCriticalPathWorkflow(t, advisoryProbesWorkflowFile)
 
 	for _, jobName := range []string{
-		"preflight-acceptance",
-		"contract-acceptance-current",
 		"contract-radar-bd-head",
-		"cmd-gc-process",
-		"integration-shards",
 	} {
-		job := wf.Jobs[jobName]
+		job, ok := wf.Jobs[jobName]
+		if !ok {
+			t.Fatalf("%s has no %s job", advisoryProbesWorkflowFile, jobName)
+		}
 		for _, step := range job.Steps {
 			if !strings.Contains(step.Uses, "setup-gascity-ubuntu") {
 				continue
@@ -267,15 +291,19 @@ func TestPRTestJobsInstallOnlyRuntimeDependencies(t *testing.T) {
 }
 
 func TestAcceptanceJobsUseOnlyTheirHermeticProviderSetup(t *testing.T) {
-	wf := readCriticalPathWorkflow(t, "ci.yml")
+	probes := readCriticalPathWorkflow(t, advisoryProbesWorkflowFile)
 
+	// The prev/current bd contract cells run under Bazel
+	// (scripts/bd_contract_pins_test.go); the advisory bd main HEAD radar is
+	// the one contract job left in a workflow, advisory-probes.yml.
 	providerSetupMarker := map[string]string{
-		"contract-acceptance-previous": "install-bd-archive.sh",
-		"contract-acceptance-current":  "go -C \"$src\" build",
-		"contract-radar-bd-head":       "go -C \"$src\" build",
+		"contract-radar-bd-head": "go -C \"$src\" build",
 	}
-	for _, jobName := range []string{"contract-acceptance-previous", "contract-acceptance-current", "contract-radar-bd-head"} {
-		job := wf.Jobs[jobName]
+	for _, jobName := range []string{"contract-radar-bd-head"} {
+		job, ok := probes.Jobs[jobName]
+		if !ok {
+			t.Fatalf("%s has no %s job", advisoryProbesWorkflowFile, jobName)
+		}
 		var hasSetupGo bool
 		providerSetupIndex := -1
 		acceptanceIndex := -1
@@ -292,7 +320,7 @@ func TestAcceptanceJobsUseOnlyTheirHermeticProviderSetup(t *testing.T) {
 			if strings.Contains(step.Run, "make test-bd-cli-contract") {
 				acceptanceIndex = i
 			}
-			if strings.TrimSpace(step.Run) == "make test-acceptance" {
+			if strings.TrimSpace(step.Run) == "make test-acceptance-go" {
 				t.Errorf("%s step %q repeats broad Tier A instead of the focused bd contract", jobName, step.Name)
 			}
 		}
@@ -309,49 +337,17 @@ func TestAcceptanceJobsUseOnlyTheirHermeticProviderSetup(t *testing.T) {
 		}
 	}
 
-	var previousBDInstalled bool
-	for _, step := range wf.Jobs["contract-acceptance-previous"].Steps {
-		if strings.Contains(step.Run, "install-bd-archive.sh") && strings.Contains(step.Run, "BD_PREV_VERSION") {
-			previousBDInstalled = true
+	// Tier A runs under Bazel only: bazel.yml's acceptance lane
+	// (//test/acceptance:acceptance_test and :acceptance_solo_tests) and its
+	// untagged helpers in the unit lane.
+	for _, file := range []string{"ci.yml", advisoryProbesWorkflowFile} {
+		for jobName, job := range readCriticalPathWorkflow(t, file).Jobs {
+			for _, step := range job.Steps {
+				if strings.Contains(step.Run, "test-acceptance") {
+					t.Errorf("%s %s step %q runs %q; Tier A is bazel.yml's acceptance lane", file, jobName, step.Name, strings.TrimSpace(step.Run))
+				}
+			}
 		}
-	}
-	if !previousBDInstalled {
-		t.Error("previous-bd contract job must install the deps.env minimum-supported bd so CLI contract tests cannot silently skip")
-	}
-
-	var tierAHasSetupGo, tierARunsBroadSuite bool
-	for _, step := range wf.Jobs["preflight-acceptance"].Steps {
-		if strings.Contains(step.Uses, "actions/setup-go") {
-			tierAHasSetupGo = true
-		}
-		if strings.TrimSpace(step.Run) == "make test-acceptance" {
-			tierARunsBroadSuite = true
-		}
-		if strings.Contains(step.Uses, "setup-gascity-ubuntu") {
-			t.Errorf("Tier A uses full-stack setup %q despite selecting controlled providers", step.Uses)
-		}
-		if strings.Contains(step.Run, "install-bd-archive.sh") {
-			t.Errorf("Tier A step %q installs bd even though external CLI contracts have a focused parallel job", step.Name)
-		}
-		if strings.Contains(step.Run, "test-bd-cli-contract") {
-			t.Errorf("Tier A step %q repeats the focused external bd contract", step.Name)
-		}
-	}
-	if !tierAHasSetupGo {
-		t.Error("Tier A must install the pinned Go toolchain")
-	}
-	if !tierARunsBroadSuite {
-		t.Error("Tier A must run the broad hermetic acceptance suite")
-	}
-
-	check := wf.Jobs["check"]
-	for _, need := range []string{"contract-acceptance-previous", "contract-acceptance-current"} {
-		if !slices.Contains(check.Needs, need) {
-			t.Errorf("Check needs = %v, want required bd contract %q", check.Needs, need)
-		}
-	}
-	if slices.Contains(check.Needs, "contract-radar-bd-head") {
-		t.Errorf("Check needs = %v: bd main HEAD radar must remain advisory", check.Needs)
 	}
 }
 
@@ -406,7 +402,7 @@ func TestMacAcceptanceRetainsExternalBdContract(t *testing.T) {
 	job := wf.Jobs["mac-acceptance"]
 	var runsTierA, runsBDContract bool
 	for _, step := range job.Steps {
-		runsTierA = runsTierA || strings.TrimSpace(step.Run) == "make test-acceptance"
+		runsTierA = runsTierA || strings.TrimSpace(step.Run) == "make test-acceptance-go"
 		runsBDContract = runsBDContract || strings.TrimSpace(step.Run) == "make test-bd-cli-contract"
 	}
 	if !runsTierA {
@@ -417,123 +413,356 @@ func TestMacAcceptanceRetainsExternalBdContract(t *testing.T) {
 	}
 }
 
-func TestStaticChecksUseOnlyTheGoToolchain(t *testing.T) {
-	wf := readCriticalPathWorkflow(t, "ci.yml")
-	job := wf.Jobs["preflight-static"]
-	var hasSetupGo bool
+// TestMacRegressionGateCentralizesTierRouting asserts the new centralized
+// `gate` job (ga-hd99jq D1 / ga-n7ef4e): it always runs (no `if:`, so an
+// all-skipped workflow run can no longer happen), computes one reason string
+// plus the three tier booleans other jobs key off of, and mirrors
+// review-formulas.yml's own paths-filter + decision-step shape.
+func TestMacRegressionGateCentralizesTierRouting(t *testing.T) {
+	wf := readCriticalPathWorkflow(t, "mac-regression.yml")
+
+	gate, ok := wf.Jobs["gate"]
+	if !ok {
+		t.Fatal("mac-regression workflow has no centralized gate job")
+	}
+	if !slices.Contains(gate.Needs, "runner-policy") {
+		t.Errorf("gate needs = %v, want runner-policy", gate.Needs)
+	}
+	if strings.TrimSpace(gate.If) != "" {
+		t.Errorf("gate if = %q, want no condition — the gate itself must always run so every tier job and the summary can read its outputs", strings.TrimSpace(gate.If))
+	}
+	const gateRunner = "${{ needs.runner-policy.outputs.runner_2vcpu }}"
+	if gate.RunsOn != gateRunner {
+		t.Errorf("gate runs-on = %q, want %q (routing decision is cheap, keep it off macOS runners)", gate.RunsOn, gateRunner)
+	}
+
+	wantOutputs := map[string]string{
+		"run_smoke":           "${{ steps.gate.outputs.run_smoke }}",
+		"run_full":            "${{ steps.gate.outputs.run_full }}",
+		"run_review_formulas": "${{ steps.gate.outputs.run_review_formulas }}",
+		"reason":              "${{ steps.gate.outputs.reason }}",
+	}
+	for name, want := range wantOutputs {
+		if got := gate.Outputs[name]; got != want {
+			t.Errorf("gate output %s = %q, want %q", name, got, want)
+		}
+	}
+
+	var filterStep, decideStep, checkoutStep ciCriticalPathStep
+	var hasFilter, hasDecide, hasCheckout bool
+	for _, step := range gate.Steps {
+		if strings.HasPrefix(step.Uses, "actions/checkout@") {
+			checkoutStep, hasCheckout = step, true
+		}
+		switch step.ID {
+		case "filter":
+			filterStep, hasFilter = step, true
+		case "gate":
+			decideStep, hasDecide = step, true
+		}
+	}
+	if !hasCheckout {
+		t.Fatal("gate job has no checkout step")
+	}
+	wantCheckoutWith := map[string]string{
+		"repository":          "${{ inputs.head_repo || github.repository }}",
+		"ref":                 "${{ inputs.head_sha || github.sha }}",
+		"persist-credentials": "false",
+	}
+	for name, want := range wantCheckoutWith {
+		if got := checkoutStep.With[name]; got != want {
+			t.Errorf("gate checkout with.%s = %q, want %q (every other mac-regression job pins the same head ref/repo and disables credential persistence; the gate job must not be the odd one out)", name, got, want)
+		}
+	}
+	if !hasFilter {
+		t.Fatal("gate job has no paths-filter step (id: filter)")
+	}
+	if !strings.Contains(filterStep.Uses, "dorny/paths-filter") {
+		t.Errorf("gate filter step uses = %q, want dorny/paths-filter (same tool review-formulas.yml uses)", filterStep.Uses)
+	}
+	// The filter's classification (docs-only or not) is pinned by
+	// TestMacRegressionGateClassifiesDocsOnlyDiffs.
+	if !hasDecide {
+		t.Fatal("gate job has no routing-decision step (id: gate)")
+	}
+
+	wantDecideEnv := map[string]string{
+		"EVENT_NAME":   "${{ github.event_name }}",
+		"SUITE_INPUT":  "${{ inputs.suite }}",
+		"PR_HEAD_REPO": "${{ github.event.pull_request.head.repo.full_name }}",
+		"PR_DRAFT":     "${{ github.event.pull_request.draft }}",
+		"NEEDS_LABEL":  "${{ contains(github.event.pull_request.labels.*.name, 'needs-mac') }}",
+	}
+	for name, want := range wantDecideEnv {
+		if got := decideStep.Env[name]; got != want {
+			t.Errorf("gate decision step env %s = %q, want %q", name, got, want)
+		}
+	}
+
+	// Every trigger path the exit_contract enumerates must be handled so the
+	// refactor preserves today's per-job run/skip outcome exactly.
+	for _, marker := range []string{
+		`"$EVENT_NAME" == "schedule"`,
+		`run_smoke=true; run_full=true; run_review_formulas=true`,
+		`"$EVENT_NAME" == "workflow_dispatch"`,
+		`case "$SUITE_INPUT" in`,
+		`needs-mac)`,
+		`"$EVENT_NAME" == "pull_request"`,
+		`"$PR_HEAD_REPO" != "${{ github.repository }}"`,
+		`"$PR_DRAFT" == "true"`,
+		`"$NEEDS_LABEL" == "true"`,
+		`echo "run_smoke=$run_smoke"`,
+		`echo "run_full=$run_full"`,
+		`echo "run_review_formulas=$run_review_formulas"`,
+		`echo "reason=$reason"`,
+	} {
+		if !strings.Contains(decideStep.Run, marker) {
+			t.Errorf("gate decision step run script missing %q", marker)
+		}
+	}
+
+	// An unrecognized (or default) $SUITE_INPUT on a manual dispatch must
+	// still run the smoke tier, not silently run nothing — run_smoke must
+	// be set unconditionally before the case statement, not only inside
+	// specific case branches, so the catch-all `*)` arm inherits it too.
+	const dispatchMarker = `"$EVENT_NAME" == "workflow_dispatch" ]]; then`
+	dispatchIdx := strings.Index(decideStep.Run, dispatchMarker)
+	if dispatchIdx < 0 {
+		t.Fatal("gate decision step run script missing workflow_dispatch branch")
+	}
+	afterDispatch := decideStep.Run[dispatchIdx+len(dispatchMarker):]
+	caseIdx := strings.Index(afterDispatch, `case "$SUITE_INPUT" in`)
+	if caseIdx < 0 {
+		t.Fatal("gate decision step run script missing case statement in workflow_dispatch branch")
+	}
+	if preCase := afterDispatch[:caseIdx]; !strings.Contains(preCase, "run_smoke=true") {
+		t.Errorf("gate decision step workflow_dispatch branch does not set run_smoke=true before the case statement (preamble %q) — an unrecognized suite input must still default to the smoke tier", preCase)
+	}
+}
+
+// TestMacRegressionTierJobsGateOnCentralizedOutputs asserts every tier job
+// collapses its duplicated multi-line if: into a single check against the
+// gate job's own output (ga-hd99jq D1) — a refactor of how the decision is
+// computed, not a change to which jobs run when.
+func TestMacRegressionTierJobsGateOnCentralizedOutputs(t *testing.T) {
+	wf := readCriticalPathWorkflow(t, "mac-regression.yml")
+
+	tests := []struct {
+		job    string
+		wantIf string
+	}{
+		{"mac-quality", "needs.gate.outputs.run_smoke == 'true'"},
+		{"mac-unit", "needs.gate.outputs.run_smoke == 'true'"},
+		{"mac-cmd-gc-process", "needs.gate.outputs.run_smoke == 'true'"},
+		{"mac-acceptance", "needs.gate.outputs.run_smoke == 'true'"},
+		{"mac-cover", "needs.gate.outputs.run_full == 'true'"},
+		{"mac-integration-packages", "needs.gate.outputs.run_full == 'true'"},
+		{"mac-integration-bdstore", "needs.gate.outputs.run_full == 'true'"},
+		{"mac-integration-rest", "needs.gate.outputs.run_full == 'true'"},
+		{"mac-integration-review-formulas", "needs.gate.outputs.run_review_formulas == 'true'"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.job, func(t *testing.T) {
+			job, ok := wf.Jobs[tt.job]
+			if !ok {
+				t.Fatalf("mac-regression workflow has no %s job", tt.job)
+			}
+			if !slices.Contains(job.Needs, "gate") {
+				t.Errorf("%s needs = %v, want gate", tt.job, job.Needs)
+			}
+			if got := strings.TrimSpace(job.If); got != tt.wantIf {
+				t.Errorf("%s if = %q, want exactly %q (single gate-output check, not a duplicated inline expression)", tt.job, got, tt.wantIf)
+			}
+		})
+	}
+}
+
+// TestMacRegressionSummaryAlwaysRunsAndReadsGateResult is the core
+// signal-integrity fix (ga-wecoe1, ga-hd99jq F1/F2): the summary job must
+// never itself be skipped, or an all-skipped run reports green. Its if:
+// becomes bare always(), and it must read the gate job's own result/outputs
+// rather than re-evaluating the trigger — the fleet's D5 rule.
+func TestMacRegressionSummaryAlwaysRunsAndReadsGateResult(t *testing.T) {
+	wf := readCriticalPathWorkflow(t, "mac-regression.yml")
+	job, ok := wf.Jobs["mac-regression-summary"]
+	if !ok {
+		t.Fatal("mac-regression workflow has no mac-regression-summary job")
+	}
+
+	if got := strings.TrimSpace(job.If); got != "always()" {
+		t.Errorf("mac-regression-summary if = %q, want bare always() so the summary itself is never skipped (D5: an all-skipped run must not report green)", got)
+	}
+	if !slices.Contains(job.Needs, "gate") {
+		t.Errorf("mac-regression-summary needs = %v, want gate", job.Needs)
+	}
+
+	var summarize ciCriticalPathStep
+	var found bool
 	for _, step := range job.Steps {
-		if strings.Contains(step.Uses, "actions/setup-go") {
-			hasSetupGo = true
-			if step.With["go-version-file"] != "go.mod" {
-				t.Errorf("static checks setup-go version file = %q, want go.mod", step.With["go-version-file"])
+		if step.Name == "Summarize" {
+			summarize, found = step, true
+		}
+	}
+	if !found {
+		t.Fatal("mac-regression-summary has no Summarize step")
+	}
+
+	wantEnv := map[string]string{
+		"GATE_RESULT": "${{ needs.gate.result }}",
+		"RUN_SMOKE":   "${{ needs.gate.outputs.run_smoke }}",
+		"REASON":      "${{ needs.gate.outputs.reason }}",
+	}
+	for name, want := range wantEnv {
+		if got := summarize.Env[name]; got != want {
+			t.Errorf("Summarize env %s = %q, want %q", name, got, want)
+		}
+	}
+
+	for _, marker := range []string{
+		`"${GATE_RESULT}" != "success"`,
+		`"${RUN_SMOKE}" != "true"`,
+		`Mac Regression: not requested`,
+	} {
+		if !strings.Contains(summarize.Run, marker) {
+			t.Errorf("Summarize run script missing %q (gate-failed / not-requested branch from the exit_contract)", marker)
+		}
+	}
+}
+
+// TestMacRegressionHeaderCommentDescribesCentralizedGate asserts the file
+// header (originally documenting "each job copies the expression; keep them
+// in sync") is updated to describe the centralized-gate shape that removes
+// that exact duplication.
+func TestMacRegressionHeaderCommentDescribesCentralizedGate(t *testing.T) {
+	path := filepath.Join(repoRoot(t), ".github", "workflows", "mac-regression.yml")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	content := string(body)
+	if strings.Contains(content, "each job copies the") {
+		t.Error("mac-regression.yml header comment still describes the old per-job duplicated if: expression — update it to describe the centralized gate job")
+	}
+	if !strings.Contains(content, "gate") {
+		t.Error("mac-regression.yml header comment should describe the centralized gate job")
+	}
+}
+
+// TestLintAndVetRunAsNogoInBazel pins where lint and vet gate: nogo
+// (//tools/nogo) validates every Go compile in bazel.yml's lanes, so no ci.yml
+// or advisory-probes.yml job runs golangci-lint or go vet a second time.
+func TestLintAndVetRunAsNogoInBazel(t *testing.T) {
+	for _, file := range []string{"ci.yml", advisoryProbesWorkflowFile} {
+		for jobName, job := range readCriticalPathWorkflow(t, file).Jobs {
+			for _, step := range job.Steps {
+				run := step.Run
+				for _, legacy := range []string{"make lint", "make vet", "golangci-lint", "go vet"} {
+					if strings.Contains(run, legacy) {
+						t.Errorf("%s %s step %q runs %q; lint and vet are nogo in the Bazel build", file, jobName, step.Name, legacy)
+					}
+				}
 			}
 		}
-		if strings.Contains(step.Uses, "setup-gascity-ubuntu") || strings.Contains(step.Uses, "actions/setup-node") {
-			t.Errorf("static checks use unnecessary full-stack dependency setup %q", step.Uses)
-		}
-		if strings.Contains(step.Run, "make install-tools") {
-			t.Errorf("static checks step %q installs oapi-codegen even though generated-artifact CI owns it", step.Name)
-		}
 	}
-	if !hasSetupGo {
-		t.Error("static checks must install the pinned Go toolchain")
+
+	module, err := os.ReadFile(filepath.Join(repoRoot(t), "MODULE.bazel"))
+	if err != nil {
+		t.Fatalf("read MODULE.bazel: %v", err)
+	}
+	if !strings.Contains(string(module), "go_sdk.nogo(") || !strings.Contains(string(module), `nogo = "//tools/nogo"`) {
+		t.Error(`MODULE.bazel must register //tools/nogo with go_sdk.nogo; without it lint and vet gate nowhere`)
 	}
 }
 
-func TestCIPreflightFansInDirectlyWithoutWaitingForHistoricalCheck(t *testing.T) {
+// TestCheckAndCIRequiredFanInTheGatingJobs: the main ruleset requires
+// "Check" and branch protection (and the hotfix/release ruleset) "CI /
+// required". With every suite under Bazel, both fan in exactly the jobs
+// rbe-west cannot run, allowing only the path-gated ones to skip.
+func TestCheckAndCIRequiredFanInTheGatingJobs(t *testing.T) {
 	wf := readCriticalPathWorkflow(t, "ci.yml")
-	if got := wf.Jobs["check"].Name; got != "Check" {
-		t.Errorf("historical branch-protection job name = %q, want Check", got)
-	}
-	job := wf.Jobs["ci-preflight"]
-	if slices.Contains(job.Needs, "check") {
-		t.Errorf("ci-preflight needs = %v: historical Check fan-in adds a serialized job", job.Needs)
-	}
-	for _, need := range []string{
-		"runner-policy",
-		"changes",
-		"preflight-static",
-		"preflight-acceptance",
-		"preflight-generated",
-		"contract-acceptance-previous",
-		"contract-acceptance-current",
-		"release-config",
-		"dashboard",
+	gating := []string{"runner-policy", "changes", "credential-provider-windows", "pack-gate", "windows-lane", "windows-lane-test"}
+	for jobName, want := range map[string]struct {
+		name  string
+		needs []string
+	}{
+		"check":       {"Check", gating},
+		"ci-required": {"CI / required", append([]string{"check"}, gating...)},
 	} {
-		if !slices.Contains(job.Needs, need) {
-			t.Errorf("ci-preflight needs = %v, want direct dependency %q", job.Needs, need)
+		job, ok := wf.Jobs[jobName]
+		if !ok {
+			t.Errorf("ci.yml has no %s job", jobName)
+			continue
 		}
-	}
-	var permitsCurrentContractSkip bool
-	for _, step := range job.Steps {
-		if strings.Contains(step.Run, "allow_skipped") && strings.Contains(step.Run, `"contract-acceptance-current"`) {
-			permitsCurrentContractSkip = true
+		if job.Name != want.name {
+			t.Errorf("ci.yml %s name = %q, want the required check name %q", jobName, job.Name, want.name)
 		}
-	}
-	if !permitsCurrentContractSkip {
-		t.Error("ci-preflight must allow the path-gated current-bd contract to skip")
-	}
-	if !slices.Contains(wf.Jobs["ci-required"].Needs, "ci-preflight") {
-		t.Errorf("ci-required needs = %v, want ci-preflight aggregate", wf.Jobs["ci-required"].Needs)
+		if got, wantNeeds := slices.Sorted(slices.Values(job.Needs)), slices.Sorted(slices.Values(want.needs)); !slices.Equal(got, wantNeeds) {
+			t.Errorf("ci.yml %s needs = %v, want %v", jobName, got, wantNeeds)
+		}
+		if job.If != "${{ always() }}" {
+			t.Errorf("ci.yml %s if = %q, want ${{ always() }} so a failed or skipped dependency is evaluated, never skipped into a pass", jobName, job.If)
+		}
+		var allowsPathGatedSkips bool
+		for _, step := range job.Steps {
+			if strings.Contains(step.Run, `allow_skipped = {"credential-provider-windows", "pack-gate"}`) {
+				allowsPathGatedSkips = true
+			}
+		}
+		if !allowsPathGatedSkips {
+			t.Errorf("ci.yml %s must allow exactly the path-gated credential-provider-windows and pack-gate to skip", jobName)
+		}
 	}
 }
 
-func TestPRIntegrationMatrixKeepsHeavyRestCoverageInReleaseGates(t *testing.T) {
-	wf := readCriticalPathWorkflow(t, "ci.yml")
-	var cmdGCRows, restSmokeRows []string
-	for _, entry := range wf.Jobs["integration-shards"].Strategy.Matrix.Include {
-		if strings.Contains(entry.Command, "rest-full") {
-			t.Errorf("PR integration shard %q runs rest-full; Makefile assigns that suite to nightly/RC and targeted validation", entry.ShardName)
+// TestCIWorkflowRunsNoBazelCoveredSuite: every build and test of this tree
+// runs under Bazel (bazel.yml's lanes, bazel-nightly.yml). ci.yml keeps
+// only the gating jobs rbe-west cannot run -- the Windows credential-provider
+// tests (no Windows workers), the Windows lane's cross-compiles and native
+// tests, and the pack gate's live registry checks --
+// plus routing and the two required fan-ins; advisory-probes.yml holds the
+// advisory live probes of upstream HEADs and their routing. A new job in
+// either needs a reason it cannot be a Bazel target.
+func TestCIWorkflowRunsNoBazelCoveredSuite(t *testing.T) {
+	for file, want := range map[string][]string{
+		"ci.yml": {
+			"runner-policy", "changes", // routing
+			"credential-provider-windows", // no Windows workers
+			"pack-gate",                   // live registry and pin provenance
+			"windows-lane",                // GOOS=windows/darwin cross-compiles; rbe-west builds Linux only
+			"windows-lane-test",           // no Windows workers
+			"check", "ci-required",        // required fan-ins
+		},
+		advisoryProbesWorkflowFile: {
+			"route",                              // routing
+			"contract-radar-bd-head", "mcp-mail", // advisory live upstream probes
+		},
+	} {
+		wf := readCriticalPathWorkflow(t, file)
+		got := slices.Sorted(maps.Keys(wf.Jobs))
+		if !slices.Equal(got, slices.Sorted(slices.Values(want))) {
+			t.Errorf("%s jobs = %v, want %v", file, got, slices.Sorted(slices.Values(want)))
 		}
-		if strings.Contains(entry.Command, "packages-cmd-gc-") {
-			cmdGCRows = append(cmdGCRows, entry.Command)
-		}
-		if strings.Contains(entry.Command, "rest-smoke-") {
-			restSmokeRows = append(restSmokeRows, entry.Command)
-		}
-	}
-	if want := []string{"./scripts/test-integration-shard packages-cmd-gc-integration"}; !slices.Equal(cmdGCRows, want) {
-		t.Errorf("PR cmd/gc integration rows = %v, want one focused integration-only row %v", cmdGCRows, want)
-	}
-	if want := []string{
-		"./scripts/test-integration-shard rest-smoke-1-of-2",
-		"./scripts/test-integration-shard rest-smoke-2-of-2",
-	}; !slices.Equal(restSmokeRows, want) {
-		t.Errorf("PR REST smoke rows = %v, want %v", restSmokeRows, want)
-	}
-
-	full, ok := wf.Jobs["integration-rest-full"]
-	if !ok {
-		t.Fatal("CI workflow must retain rest-full as a post-merge safety net")
-	}
-	if !strings.Contains(full.If, "github.event_name == 'push'") {
-		t.Errorf("integration-rest-full condition = %q, want push-only coverage", full.If)
-	}
-	if want := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}; !slices.Equal(full.Strategy.Matrix.Shard, want) {
-		t.Errorf("integration-rest-full shards = %v, want %v", full.Strategy.Matrix.Shard, want)
-	}
-	var runsFullREST bool
-	for _, step := range full.Steps {
-		if strings.Contains(step.Run, "test-integration-shard rest-full-") {
-			runsFullREST = true
-		}
-	}
-	if !runsFullREST {
-		t.Error("integration-rest-full must execute the sharded full REST suite")
-	}
-
-	aggregator := wf.Jobs["ci-integration"]
-	if !slices.Contains(aggregator.Needs, "integration-rest-full") {
-		t.Errorf("ci-integration needs = %v, want post-merge REST coverage included in the aggregate", aggregator.Needs)
-	}
-	var permitsPRSkip bool
-	for _, step := range aggregator.Steps {
-		if strings.Contains(step.Run, "allow_skipped") && strings.Contains(step.Run, `"integration-rest-full"`) {
-			permitsPRSkip = true
+		for jobName, job := range wf.Jobs {
+			for _, step := range job.Steps {
+				for _, covered := range []string{
+					"test-acceptance",        // bazel.yml acceptance lane
+					"test-cover",             // bazel-nightly.yml coverage -> Codecov
+					"test-integration-shard", // integration-packages/-smoke lanes, nightly integration
+					"openapi-breaking",       // //cmd/openapi-breaking:openapi-breaking_test
+					"goreleaser",             // //:goreleaser_check_test
+				} {
+					if strings.Contains(step.Run, covered) || strings.Contains(step.Uses, covered) {
+						t.Errorf("%s %s step %q runs %q, which Bazel covers", file, jobName, step.Name, covered)
+					}
+				}
+			}
 		}
 	}
-	if !permitsPRSkip {
-		t.Error("ci-integration must treat the push-only REST job as an expected skip on pull requests")
+	ci := readCriticalPathWorkflow(t, "ci.yml")
+	for _, job := range []string{"credential-provider-windows", "windows-lane-test"} {
+		if runner := ci.Jobs[job].RunsOn; runner != "${{ needs.runner-policy.outputs.runner_windows }}" {
+			t.Errorf("%s runs-on = %q, want runner_policy.py's Blacksmith Windows runner", job, runner)
+		}
 	}
 }
 
@@ -597,7 +826,7 @@ func TestPackGateAddsOnlyParallelPackCoverage(t *testing.T) {
 		if strings.Contains(step.Uses, "setup-gascity-ubuntu") {
 			t.Errorf("pack-gate uses full-stack setup %q for Go-only focused checks", step.Uses)
 		}
-		if strings.Contains(step.Run, "make test-acceptance") {
+		if strings.Contains(step.Run, "make test-acceptance-go") {
 			t.Errorf("pack-gate step %q repeats the required preflight acceptance suite", step.Name)
 		}
 		if strings.Contains(step.Run, "make install-tools") {
@@ -706,8 +935,51 @@ func TestReleasePipelinesVerifyExactBinaryMetadata(t *testing.T) {
 			if tt.wantVersionArg != "" && !strings.Contains(metadataCheck.Run, tt.wantVersionArg) {
 				t.Errorf("binary metadata verification does not require release version %s", tt.wantVersionArg)
 			}
+			if want := goreleaserGCDistPath(t); !strings.Contains(metadataCheck.Run, want) {
+				t.Errorf("binary metadata verification does not check %s, where GoReleaser writes the gc build", want)
+			}
 		})
 	}
+}
+
+// goreleaserGCDistPath returns where GoReleaser writes the linux/amd64 gc
+// binary. GoReleaser names a build's dist directory after its id (defaulting
+// to the project name), so renaming the gc build id silently moves the binary
+// out from under the release verifiers.
+func goreleaserGCDistPath(t *testing.T) string {
+	t.Helper()
+
+	path := filepath.Join(repoRoot(t), ".goreleaser.yml")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var cfg struct {
+		ProjectName string `yaml:"project_name"`
+		Builds      []struct {
+			ID     string `yaml:"id"`
+			Binary string `yaml:"binary"`
+		} `yaml:"builds"`
+	}
+	if err := yaml.Unmarshal(body, &cfg); err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	project := cfg.ProjectName
+	if project == "" {
+		project = "gascity"
+	}
+	for _, b := range cfg.Builds {
+		if b.Binary != "gc" {
+			continue
+		}
+		id := b.ID
+		if id == "" {
+			id = project
+		}
+		return "dist/" + id + "_linux_amd64_v1/gc"
+	}
+	t.Fatalf("%s has no build producing the gc binary", path)
+	return ""
 }
 
 func readCriticalPathWorkflow(t *testing.T, name string) ciCriticalPathWorkflow {
@@ -724,4 +996,19 @@ func readCriticalPathWorkflow(t *testing.T, name string) ciCriticalPathWorkflow 
 		t.Fatalf("parse %s: %v", path, err)
 	}
 	return wf
+}
+
+// Fork main branches receive every upstream fast-forward, but they do not and
+// should not carry the canonical repository's cross-repository dispatch token.
+// Keep that expected fork run green while preserving a hard failure if the
+// canonical publisher loses its secret or dispatch permission.
+func TestNotifyImageRebuildsRunsOnlyInCanonicalRepository(t *testing.T) {
+	wf := readCriticalPathWorkflow(t, "notify-image-build.yaml")
+	notify, ok := wf.Jobs["notify"]
+	if !ok {
+		t.Fatal("notify-image-build workflow has no notify job")
+	}
+	if got, want := notify.If, "github.repository == 'gastownhall/gascity'"; got != want {
+		t.Fatalf("notify job if = %q, want %q", got, want)
+	}
 }

@@ -3,6 +3,7 @@ package orders
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // boolPtr / strPtr are local helpers so tests stay self-contained.
@@ -18,6 +19,24 @@ func TestApplyOverridesIdempotent(t *testing.T) {
 	}
 	if !aa[0].Idempotent {
 		t.Error("override idempotent=true was not applied to the order")
+	}
+}
+
+func TestApplyOverridesCheckTimeout(t *testing.T) {
+	t.Parallel()
+
+	// A scanned shared-pack condition order (e.g. pr-merge-queue) must be
+	// tunable through a deployment override, not only by editing pack source,
+	// so a check against a slow backing store can be given a longer deadline.
+	aa := []Order{{Name: "pr-merge-queue", Trigger: "condition", Check: "queue-pending"}}
+	if err := ApplyOverrides(aa, []Override{{Name: "pr-merge-queue", CheckTimeout: strPtr("60s")}}); err != nil {
+		t.Fatalf("ApplyOverrides: %v", err)
+	}
+	if aa[0].CheckTimeout != "60s" {
+		t.Errorf("override check_timeout not applied: CheckTimeout = %q, want %q", aa[0].CheckTimeout, "60s")
+	}
+	if got := aa[0].CheckTimeoutOrDefault(); got != 60*time.Second {
+		t.Errorf("CheckTimeoutOrDefault() = %v, want %v", got, 60*time.Second)
 	}
 }
 
@@ -283,5 +302,39 @@ func TestApplyOverrides_PreservesNotFoundSubstring(t *testing.T) {
 				t.Errorf("error %q must contain literal substring %q", err.Error(), "not found")
 			}
 		})
+	}
+}
+
+// TestApplyOverridesAppliesEveryMatchAfterBadOverride pins that an override
+// naming an absent order (a retired order, a typo) or no order at all neither
+// stops the overrides listed after it nor hides the other bad entries.
+func TestApplyOverridesAppliesEveryMatchAfterBadOverride(t *testing.T) {
+	t.Parallel()
+
+	aa := []Order{{Name: "mol-x"}, {Name: "poll", Interval: "1m"}}
+	err := ApplyOverrides(aa, []Override{
+		{Name: "retired"},
+		{Name: "mol-x", Enabled: boolPtr(false)},
+		{Name: "typo", Rig: RigWildcard},
+		{},
+		{Name: "poll", Interval: strPtr("10s")},
+	})
+	if err == nil {
+		t.Fatal("ApplyOverrides succeeded; want the bad overrides reported")
+	}
+	for _, want := range []string{
+		`orders.overrides[0]: order "retired" not found`,
+		`orders.overrides[2]: order "typo" not found`,
+		`orders.overrides[3]: name is required`,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q missing %q", err.Error(), want)
+		}
+	}
+	if aa[0].IsEnabled() {
+		t.Error("mol-x still enabled: the enabled=false override after a bad one was skipped")
+	}
+	if aa[1].Interval != "10s" {
+		t.Errorf("poll Interval = %q, want %q", aa[1].Interval, "10s")
 	}
 }

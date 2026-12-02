@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/platform/livefile"
 	"github.com/gastownhall/gascity/internal/runproj"
 )
 
@@ -41,6 +43,31 @@ var (
 
 const runSessionsFetchTimeout = 10 * time.Second
 
+// maxRetiredSessionLookups caps the retired ids one run-detail build considers
+// (cache hits included), and so the by-id session reads it may issue. A run's
+// retired seats are resolved individually (one loopback point read per distinct
+// closed session id it references, cached per id), never by listing the city's
+// closed sessions; a typical run carries well under twenty links, and the cap
+// keeps a pathological fan-out from turning one detail poll into hundreds of
+// reads. Links past the cap keep their correct bare-id link.
+const maxRetiredSessionLookups = 64
+
+// retiredSessionsBuildBudget bounds the wall time one run-detail build spends
+// issuing by-id reads. The reads are sequential and each is bounded only by the
+// client timeout, so without a budget a slow-but-answering supervisor could hold
+// one build — and the SSE loop that runs it on every city event — for
+// maxRetiredSessionLookups timeouts. Once the budget has elapsed the remaining
+// ids keep their bare link for that build; the next build resumes from the
+// cache, so enrichment converges one budget at a time. A build overruns the
+// budget by at most one read's timeout.
+const retiredSessionsBuildBudget = 5 * time.Second
+
+// retiredSessionCacheCap bounds the manager-wide retired-session cache. It holds
+// the closed seats of the runs operators are actively viewing; a small LRU covers
+// that working set while an unbounded map would pin every closed session ever
+// linked.
+const retiredSessionCacheCap = 1024
+
 // ── Tailer manager ────────────────────────────────────────────────────────
 
 type runTailerManager struct {
@@ -52,6 +79,13 @@ type runTailerManager struct {
 	// (single-flight + TTL). See enrichment_cache.go for the contract.
 	sessionsCache *singleFlightCache[string, cachedSessions]
 	formulaCache  *singleFlightCache[formulaCacheKey, cachedFormulaDetail]
+	// retiredSessions caches the by-id reads a run's retired seats need
+	// (fetchRetiredSession): one bounded LRU across cities, each value carrying
+	// its own hit/miss deadline. See enrichment_cache.go for the value contract.
+	retiredSessions *lruSingleFlight[retiredSessionKey, cachedRetiredSession]
+	// retiredClock stamps and checks those deadlines. time.Now in production;
+	// a test injects a controllable clock to cross a TTL without sleeping.
+	retiredClock func() time.Time
 
 	// sessionsTTL is the sessionsCacheTTL package var captured at construction.
 	// The sessions compute closure can run on the tailer loop's DETACHED prime
@@ -70,12 +104,14 @@ type runTailerManager struct {
 
 func newRunTailerManager(deps Deps) *runTailerManager {
 	return &runTailerManager{
-		deps:          deps,
-		httpc:         &http.Client{Timeout: runSessionsFetchTimeout, Transport: deps.SelfReadTransport},
-		cities:        make(map[string]*cityRunTailer),
-		sessionsCache: newSingleFlightCache[string, cachedSessions](),
-		formulaCache:  newSingleFlightCache[formulaCacheKey, cachedFormulaDetail](),
-		sessionsTTL:   sessionsCacheTTL,
+		deps:            deps,
+		httpc:           &http.Client{Timeout: runSessionsFetchTimeout, Transport: deps.SelfReadTransport},
+		cities:          make(map[string]*cityRunTailer),
+		sessionsCache:   newSingleFlightCache[string, cachedSessions](),
+		formulaCache:    newSingleFlightCache[formulaCacheKey, cachedFormulaDetail](),
+		retiredSessions: newLRUSingleFlight[retiredSessionKey, cachedRetiredSession](retiredSessionCacheCap),
+		retiredClock:    time.Now,
+		sessionsTTL:     sessionsCacheTTL,
 	}
 }
 
@@ -87,6 +123,28 @@ func (m *runTailerManager) enable(ctx context.Context, wg *sync.WaitGroup) {
 	m.ctx = ctx
 	m.wg = wg
 	m.enabled = true
+	for _, t := range m.cities {
+		m.startLocked(t)
+	}
+}
+
+// startLocked launches a tailer exactly once. The caller must hold m.mu; the
+// context and waitgroup are captured before the goroutine starts so a
+// pre-Start demand and a first post-Start demand share the same lifecycle.
+func (m *runTailerManager) startLocked(t *cityRunTailer) {
+	if !m.enabled || m.ctx == nil || m.wg == nil || t.started {
+		return
+	}
+	t.started = true
+	ctx, cancel := context.WithCancel(m.ctx)
+	t.cancel = cancel
+	wg := m.wg
+	wg.Add(1)
+	go func(tailer *cityRunTailer) {
+		defer wg.Done()
+		defer close(tailer.doneCh)
+		tailer.loop(ctx, wg)
+	}(t)
 }
 
 // ensure returns the tailer for a city, starting its background fold loop on
@@ -95,18 +153,28 @@ func (m *runTailerManager) ensure(name, eventsPath string) *cityRunTailer {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	t, ok := m.cities[name]
+	if ok && t.eventsPath != eventsPath {
+		// A city name may be unregistered and later registered at another root.
+		// The fold cursor, projector, and all per-run memos are path-bound, so
+		// mutating eventsPath in place would mix two logs. Cancel the old loop and
+		// atomically replace the map entry with a completely fresh tailer.
+		if t.cancel != nil {
+			t.cancel()
+		}
+		m.sessionsCache.discard(name)
+		m.formulaCache.discardMatching(func(key formulaCacheKey) bool {
+			return key.name == name
+		})
+		m.retiredSessions.forgetMatching(func(key retiredSessionKey) bool {
+			return key.name == name
+		})
+		ok = false
+	}
 	if !ok {
-		t = &cityRunTailer{name: name, eventsPath: eventsPath, mgr: m, readyCh: make(chan struct{}), snapshotCache: newRunSnapshotCache(), detailMemo: newRunDetailMemo(), unknownRuns: newUnknownRunGrace()}
+		t = &cityRunTailer{name: name, eventsPath: eventsPath, mgr: m, readyCh: make(chan struct{}), doneCh: make(chan struct{}), syncCh: make(chan chan struct{}), snapshotCache: newRunSnapshotCache(), detailMemo: newRunDetailMemo(), unknownRuns: newUnknownRunGrace()}
 		m.cities[name] = t
 	}
-	if m.enabled && m.ctx != nil && !t.started {
-		t.started = true
-		m.wg.Add(1)
-		go func() {
-			defer m.wg.Done()
-			t.loop(m.ctx, m.wg)
-		}()
-	}
+	m.startLocked(t)
 	return t
 }
 
@@ -119,6 +187,11 @@ type cityRunTailer struct {
 
 	started bool
 	readyCh chan struct{} // closed once the cold replay attempt completes
+	doneCh  chan struct{} // closed after the path-bound loop exits
+	// syncCh carries catch-up requests (see sync): the loop folds the log
+	// through its current end, publishes, and closes each request's channel.
+	syncCh chan chan struct{}
+	cancel context.CancelFunc
 
 	// snapshotCache caches the folded run snapshot (and the formula target
 	// derived from it) per fold generation so a same-generation repeat request
@@ -129,7 +202,7 @@ type cityRunTailer struct {
 	detailMemo    *runDetailMemo
 
 	// unknownRuns grants a truly-unknown runId (a run slung but not yet folded
-	// into this projection) a warming-grace window on the detail endpoints
+	// into this projection) a warming-grace window on point-read endpoints
 	// before the terminal 404. See rundetail_grace.go.
 	unknownRuns *unknownRunGrace
 
@@ -139,7 +212,16 @@ type cityRunTailer struct {
 	marks   map[string]runproj.LaneProgressMark
 	beads   []beads.Bead
 	lastSeq uint64
-	ready   bool
+	// decodeMisses is published with beads and lastSeq so every warm consumer
+	// observes one coherent projection generation.
+	decodeMisses int
+	// coldReplayIncomplete is sticky for this path-bound tailer's lifetime: a
+	// failed full replay cannot be repaired by reading only the active cursor.
+	// incrementalReadIncomplete is recoverable because its cursor is preserved;
+	// one complete successful poll proves that failed interval was replayed.
+	coldReplayIncomplete      bool
+	incrementalReadIncomplete bool
+	ready                     bool
 
 	// subMu guards the per-run detail-stream subscriber registry. It is a distinct
 	// lock from mu so a stream broadcast never contends with the hot fold-publish
@@ -160,10 +242,15 @@ type tailState struct {
 	// loggedDecodeMisses is the projector's cumulative bead.* decode-miss count
 	// already surfaced to the log, so logDecodeMisses only warns on the delta.
 	loggedDecodeMisses int
+	// Failure latches are loop-owned and suppress one-second log floods. Each is
+	// cleared only after the corresponding read succeeds, so a later recurrence
+	// is logged as a new transition.
+	catchUpReadFailed bool
+	tailReadFailed    bool
 }
 
 // captureTailCursor snapshots the active log's byte size and identity from a
-// SINGLE os.Stat so the resume offset and the rotation-detection identity always
+// SINGLE livefile.Stat so the resume offset and rotation-detection identity always
 // describe the same file. Splitting them across two stats (a size stat then an
 // identity stat) let a rotation land between the two and pair the old file's
 // larger offset with the fresh file's identity; the first foldNext then saw no
@@ -173,7 +260,7 @@ type tailState struct {
 // rotation before it yields a consistent size+identity for the new active file.
 func captureTailCursor(path string) *tailState {
 	st := &tailState{}
-	if info, err := os.Stat(path); err == nil {
+	if info, err := livefile.Stat(path); err == nil {
 		st.offset = info.Size()
 		st.activeInfo = info
 	}
@@ -183,6 +270,12 @@ func captureTailCursor(path string) *tailState {
 // loop cold-replays the event log, publishes the bead-derived summary, then
 // tails newly appended events and republishes on each change. All folding and
 // summary-building happens on loop-owned locals; only the publish takes the lock.
+// readRunColdLoad is indirected so a test can hold the cold replay in flight and
+// prove RunProjection serves a non-blocking warming snapshot.
+var readRunColdLoad = func(proj *runproj.Projector, path string) error {
+	return proj.ColdLoad(path)
+}
+
 func (t *cityRunTailer) loop(ctx context.Context, wg *sync.WaitGroup) {
 	proj := runproj.NewProjector()
 
@@ -195,7 +288,10 @@ func (t *cityRunTailer) loop(ctx context.Context, wg *sync.WaitGroup) {
 	// captureTailCursor reads the size and identity from one stat so a rotation
 	// cannot pair the old file's offset with the fresh file's identity.
 	st := captureTailCursor(t.eventsPath)
-	loadErr := proj.ColdLoad(t.eventsPath)
+	loadErr := readRunColdLoad(proj, t.eventsPath)
+	if loadErr != nil {
+		log.Printf("run-tailer: city %q cold replay failed: %v", t.name, loadErr)
+	}
 	st.marks = t.build(proj, nil, loadErr)
 	t.logDecodeMisses(proj, st)
 	close(t.readyCh)
@@ -246,7 +342,64 @@ func (t *cityRunTailer) loop(ctx context.Context, wg *sync.WaitGroup) {
 		case <-poll.C:
 			t.foldNext(proj, st)
 			t.logDecodeMisses(proj, st)
+		case done := <-t.syncCh:
+			// Coalesce every request already waiting into this one fold: each
+			// asked for the log through a point at or before now.
+			waiting := []chan struct{}{done}
+			for drained := false; !drained; {
+				select {
+				case more := <-t.syncCh:
+					waiting = append(waiting, more)
+				default:
+					drained = true
+				}
+			}
+			t.foldNext(proj, st)
+			t.logDecodeMisses(proj, st)
+			for _, w := range waiting {
+				close(w)
+			}
 		}
+	}
+}
+
+// sync folds everything appended to the event log before the call and
+// publishes the result before it returns, so a writer that recorded its events
+// synchronously (a POST /runs/{id}/cancel through the supervisor's cache) reads
+// its own write on the next GET instead of waiting out runTailPollInterval. It
+// costs one stat and a read of the bytes appended since the last fold — no
+// store access — and concurrent requests share one fold. It reports false
+// when the tailer is not running or ctx ended first; the projection then
+// catches up on its next poll as before.
+func (t *cityRunTailer) sync(ctx context.Context) bool {
+	t.mgr.mu.Lock()
+	started := t.started
+	t.mgr.mu.Unlock()
+	if !started {
+		return false
+	}
+	select {
+	case <-t.readyCh:
+	case <-t.doneCh:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+	done := make(chan struct{})
+	select {
+	case t.syncCh <- done:
+	case <-t.doneCh:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+	select {
+	case <-done:
+		return true
+	case <-t.doneCh:
+		return false
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -273,6 +426,10 @@ func (t *cityRunTailer) logDecodeMisses(proj *runproj.Projector, st *tailState) 
 // events. Production always uses events.ReadFilteredWithInFlight.
 var readRotationCatchUp = events.ReadFilteredWithInFlight
 
+// readTailEvents is the active-log incremental read, indirected so a test can
+// prove a transient failure preserves the cursor and marks the snapshot partial.
+var readTailEvents = events.ReadFrom
+
 // foldNext performs one tail poll: it folds newly appended events into the
 // projector and republishes when a bead snapshot changed. It handles active-log
 // rotation by file identity: when the recorder renames the active file to an
@@ -284,7 +441,16 @@ var readRotationCatchUp = events.ReadFilteredWithInFlight
 // sequence, then re-tails the fresh active file from the top; the seq filter
 // drops the overlap the catch-up already folded.
 func (t *cityRunTailer) foldNext(proj *runproj.Projector, st *tailState) {
-	info, statErr := os.Stat(t.eventsPath)
+	info, statErr := livefile.Stat(t.eventsPath)
+	if statErr != nil && st.activeInfo != nil {
+		// Once an active file has existed, an unavailable path can be the
+		// rename/recreate seam of a rotation. ReadFrom intentionally treats
+		// ENOENT as an empty read for fresh cities, but doing that here would
+		// falsely clear a prior tail failure before the path and cursor are
+		// verifiably readable again.
+		t.markIncrementalReadFailure(&st.tailReadFailed, "active-log stat", statErr)
+		return
+	}
 	rotated := statErr == nil && st.activeInfo != nil && !os.SameFile(st.activeInfo, info)
 	if rotated {
 		// ReadFilteredWithInFlight walks the sibling .gz archives (skipping any
@@ -305,8 +471,10 @@ func (t *cityRunTailer) foldNext(proj *runproj.Projector, st *tailState) {
 		// poll see no rotation (SameFile) and lose that window until restart.
 		catchUp, err := readRotationCatchUp(t.eventsPath, events.Filter{AfterSeq: proj.LastSeq()})
 		if err != nil {
+			t.markIncrementalReadFailure(&st.catchUpReadFailed, "rotation catch-up", err)
 			return
 		}
+		st.catchUpReadFailed = false
 		if fresh := eventsAfter(catchUp, proj.LastSeq()); len(fresh) > 0 {
 			decodeMisses := proj.DecodeMisses()
 			changed := proj.Apply(fresh)
@@ -330,13 +498,28 @@ func (t *cityRunTailer) foldNext(proj *runproj.Projector, st *tailState) {
 		}
 	}
 
-	evts, newOffset, err := events.ReadFrom(t.eventsPath, st.offset)
+	evts, newOffset, err := readTailEvents(t.eventsPath, st.offset)
 	if err != nil {
+		t.markIncrementalReadFailure(&st.tailReadFailed, "active-log tail", err)
 		return
 	}
+	if statErr == nil {
+		verifiedInfo, verifyErr := livefile.Stat(t.eventsPath)
+		if verifyErr != nil {
+			t.markIncrementalReadFailure(&st.tailReadFailed, "active-log verification", verifyErr)
+			return
+		}
+		if !os.SameFile(info, verifiedInfo) {
+			t.markIncrementalReadFailure(&st.tailReadFailed, "active-log verification", errors.New("active log identity changed during read"))
+			return
+		}
+		st.activeInfo = verifiedInfo
+	}
+	st.tailReadFailed = false
 	st.offset = newOffset
 	fresh := eventsAfter(evts, proj.LastSeq())
 	if len(fresh) == 0 {
+		t.clearIncrementalReadFailure(st)
 		return
 	}
 	sessionChanged := containsSessionEvent(fresh)
@@ -345,6 +528,7 @@ func (t *cityRunTailer) foldNext(proj *runproj.Projector, st *tailState) {
 	if changed || proj.DecodeMisses() > decodeMisses {
 		st.marks = t.build(proj, st.marks, nil)
 	}
+	t.clearIncrementalReadFailure(st)
 	if sessionChanged {
 		// Session lifecycle events don't change the bead fold (proj.Apply ignores
 		// them), so build() — and its subscriber notify — may not have fired. But
@@ -361,13 +545,23 @@ func (t *cityRunTailer) foldNext(proj *runproj.Projector, st *tailState) {
 // (session.updated / .woke / .stopped / .crashed / …).
 const sessionEventPrefix = "session."
 
+// sessionObservationEvents are session.* events that observe a session
+// without changing it: they move no session link, so they never refresh the
+// sessions enrichment. The program-status shadow records a comparison at
+// every decision point, often several a second city-wide; refreshing on each
+// would drop the sessions cache on every tail poll.
+var sessionObservationEvents = map[string]bool{
+	events.SessionProgramStatusShadow: true,
+}
+
 // containsSessionEvent reports whether any freshly-folded event is a session
 // lifecycle event. Such events do not change the bead fold, so build() ignores
 // them, but they change the live session enrichment the detail projection layers
 // on — the reason foldNext refreshes sessions and wakes the detail stream.
+// Observation-only session events (sessionObservationEvents) do not count.
 func containsSessionEvent(fresh []events.Event) bool {
 	for i := range fresh {
-		if strings.HasPrefix(fresh[i].Type, sessionEventPrefix) {
+		if strings.HasPrefix(fresh[i].Type, sessionEventPrefix) && !sessionObservationEvents[fresh[i].Type] {
 			return true
 		}
 	}
@@ -422,11 +616,6 @@ func (t *cityRunTailer) build(proj *runproj.Projector, prevMarks map[string]runp
 	beadSlice := runproj.FilterRunBeads(proj.Beads())
 	summary, censusLanes := runproj.BuildRunSummaryWithAllLanes(beadSlice)
 	census := runproj.CountCanonicalRunStatuses(beadSlice, censusLanes)
-	if loadErr != nil || proj.DecodeMisses() > 0 {
-		// A read failure or an undecodable bead event must surface as a partial
-		// snapshot, not a silently empty or undercounted "no runs" view.
-		summary.LanesPartial = true
-	}
 
 	inFlight := make([]runproj.RunLane, 0, len(summary.Lanes)+len(summary.BlockedLanes))
 	inFlight = append(inFlight, summary.Lanes...)
@@ -439,6 +628,11 @@ func (t *cityRunTailer) build(proj *runproj.Projector, prevMarks map[string]runp
 	lastSeq := proj.LastSeq()
 
 	t.mu.Lock()
+	if loadErr != nil {
+		t.coldReplayIncomplete = true
+	}
+	t.decodeMisses = proj.DecodeMisses()
+	summary.LanesPartial = t.projectionIncompleteLocked()
 	t.summary = summary
 	t.census = census
 	t.marks = marks
@@ -455,6 +649,48 @@ func (t *cityRunTailer) build(proj *runproj.Projector, prevMarks map[string]runp
 	// frame per real change.
 	t.notifySubscribers()
 	return marks
+}
+
+// markIncrementalReadFailure publishes a retryable incomplete state and logs
+// only the healthy-to-failed transition for this read phase. The cursor is not
+// advanced, so a later successful poll can prove the interval complete again.
+func (t *cityRunTailer) markIncrementalReadFailure(failed *bool, phase string, err error) {
+	if !*failed {
+		log.Printf("run-tailer: city %q %s failed: %v", t.name, phase, err)
+		*failed = true
+	}
+	t.mu.Lock()
+	changed := !t.incrementalReadIncomplete
+	t.incrementalReadIncomplete = true
+	t.summary.LanesPartial = true
+	t.mu.Unlock()
+	if changed {
+		t.notifySubscribers()
+	}
+}
+
+// clearIncrementalReadFailure clears only recoverable read incompleteness after
+// a whole poll succeeds. Sticky cold-replay failure and decode misses continue
+// to keep the projection partial.
+func (t *cityRunTailer) clearIncrementalReadFailure(st *tailState) {
+	if st.catchUpReadFailed || st.tailReadFailed {
+		return
+	}
+	t.mu.Lock()
+	if !t.incrementalReadIncomplete {
+		t.mu.Unlock()
+		return
+	}
+	t.incrementalReadIncomplete = false
+	t.summary.LanesPartial = t.projectionIncompleteLocked()
+	t.mu.Unlock()
+	t.notifySubscribers()
+}
+
+// projectionIncompleteLocked reports all reasons the published projection
+// cannot prove complete coverage. The caller holds t.mu.
+func (t *cityRunTailer) projectionIncompleteLocked() bool {
+	return t.coldReplayIncomplete || t.incrementalReadIncomplete || t.decodeMisses > 0
 }
 
 // runDetailSnapshotVersion is the synthesized run-snapshot shape version the
@@ -518,7 +754,10 @@ func (t *cityRunTailer) detail(ctx context.Context, runID string) (runDetailMemo
 		}
 		snapshotFoldCount.Add(1)
 		name, target, scopeKind, scopeRef, ok := runproj.FormulaTargetFromSnapshot(snap)
-		return runSnapshotCacheValue{snap: snap, name: name, target: target, scopeKind: scopeKind, scopeRef: scopeRef, targetOK: ok}, nil
+		return runSnapshotCacheValue{
+			snap: snap, name: name, target: target, scopeKind: scopeKind, scopeRef: scopeRef, targetOK: ok,
+			sessionIDs: runproj.SessionIDsForSnapshot(snap),
+		}, nil
 	})
 	if err != nil {
 		return runDetailMemoValue{}, ready, err
@@ -535,6 +774,16 @@ func (t *cityRunTailer) detail(ctx context.Context, runID string) (runDetailMemo
 	sessions, sessionsVersion, sessionsAvailable := t.mgr.fetchSessionsVersioned(ctx, t.name)
 	if !sessionsAvailable {
 		sessions = nil
+	}
+	// The open-only listing above never carries a CLOSED session, so a finished
+	// run's retired seats would render as bare ids. Resolve those individually by
+	// durable id — bounded by the run's own links, cached per id — instead of
+	// ever listing the city's closed sessions (thousands in a mature store).
+	// Without a usable listing there is no way to tell which links are retired,
+	// so the by-id reads are skipped rather than issued blindly.
+	var retired []runproj.DashboardSession
+	if sessionsAvailable {
+		retired = t.mgr.fetchRetiredSessions(ctx, t.name, snapValue.sessionIDs, sessions)
 	}
 
 	// Layer the supervisor's compiled formula detail at request time (like
@@ -569,9 +818,10 @@ func (t *cityRunTailer) detail(ctx context.Context, runID string) (runDetailMemo
 		sessionsVersion: sessionsVersion,
 		formulaVersion:  formulaVersion,
 		formulaFailure:  formulaDetailFailure,
+		retiredSessions: retiredSessionsKey(retired),
 	}
 	value, err := t.detailMemo.getOrBuild(key, func() (runDetailMemoValue, error) {
-		d, buildErr := runproj.BuildRunDetailFromSnapshot(snapValue.snap, sessions, formulaDetail, formulaDetailFailure)
+		d, buildErr := runproj.BuildRunDetailFromSnapshot(snapValue.snap, runproj.RunSessions{Live: sessions, Retired: retired}, formulaDetail, formulaDetailFailure)
 		if buildErr != nil {
 			return runDetailMemoValue{}, buildErr
 		}
@@ -654,33 +904,222 @@ func (m *runTailerManager) fetchSessionsUpstream(ctx context.Context, name strin
 	if base == "" {
 		return nil, false
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v0/city/"+name+"/sessions", nil)
+	// This enrichment wants every session. Walk the keyset pages until the
+	// server stops minting next_cursor and merge them, so a fleet larger than
+	// one server-cap page is fully covered instead of silently truncated at the
+	// first page. Each page requests the 1000-row server cap.
+	var all []runproj.DashboardSession
+	cursor := ""
+	for {
+		u := base + "/v0/city/" + name + "/sessions?limit=1000"
+		if cursor != "" {
+			u += "&cursor=" + url.QueryEscape(cursor)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, false
+		}
+		req.Header.Set("Accept", "application/json")
+		resp, err := m.httpc.Do(req)
+		if err != nil {
+			return nil, false
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close() //nolint:errcheck
+			return nil, false
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		resp.Body.Close() //nolint:errcheck
+		if err != nil {
+			return nil, false
+		}
+		var env struct {
+			Items      []runproj.DashboardSession `json:"items"`
+			NextCursor string                     `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(body, &env); err != nil {
+			return nil, false
+		}
+		all = append(all, env.Items...)
+		// Stop at the last page. The equal-cursor guard is a safety net against
+		// a server that fails to advance the cursor, so the walk can never spin
+		// forever on a degenerate response.
+		if env.NextCursor == "" || env.NextCursor == cursor {
+			break
+		}
+		cursor = env.NextCursor
+	}
+	if all == nil {
+		all = []runproj.DashboardSession{}
+	}
+	return all, true
+}
+
+// fetchRetiredSessions resolves the run's session ids the open listing does not
+// carry — its retired seats — one by-id point read each, in id order, capped at
+// maxRetiredSessionLookups ids and retiredSessionsBuildBudget of wall time. Ids
+// present in the listing are never read (the listing is authoritative for a live
+// seat); ids the supervisor does not know are simply absent from the result,
+// leaving the step its correct bare-id link. The result is bounded by the run's
+// link count and independent of how many closed sessions the city holds.
+// detail() consumes this.
+func (m *runTailerManager) fetchRetiredSessions(ctx context.Context, name string, ids []string, live []runproj.DashboardSession) []runproj.DashboardSession {
+	if len(ids) == 0 {
+		return nil
+	}
+	liveIDs := make(map[string]struct{}, len(live))
+	for i := range live {
+		liveIDs[live[i].ID] = struct{}{}
+	}
+	deadline := m.retiredClock().Add(retiredSessionsBuildBudget)
+	var retired []runproj.DashboardSession
+	considered := 0
+	for _, id := range ids {
+		if _, isLive := liveIDs[id]; isLive {
+			continue
+		}
+		if considered == maxRetiredSessionLookups || !m.retiredClock().Before(deadline) {
+			break
+		}
+		considered++
+		if session, found := m.fetchRetiredSession(ctx, name, id); found {
+			retired = append(retired, session)
+		}
+	}
+	return retired
+}
+
+// retiredSessionsKey is the memo-key projection of a retired-session resolution:
+// the resolved ids joined in order. See runDetailMemoKey.retiredSessions. Only
+// the SET is keyed, not the sessions' display fields: a closed session is
+// terminal, so a by-id re-read after the hit TTL that somehow differs (a repaired
+// bead) is picked up by the memo only when the listing version next bumps —
+// which every session event does — an accepted staleness for a terminal record.
+func retiredSessionsKey(retired []runproj.DashboardSession) string {
+	if len(retired) == 0 {
+		return ""
+	}
+	ids := make([]string, len(retired))
+	for i := range retired {
+		ids[i] = retired[i].ID
+	}
+	return strings.Join(ids, ",")
+}
+
+// fetchRetiredSession returns one session resolved by durable id, served from the
+// retired-session cache. A hit is served for retiredSessionCacheTTL and a miss
+// (found=false — a 404, a failed read, anything but a hit) for the backed-off
+// retiredMissTTL of its consecutive-miss count; an expired entry is forgotten and
+// re-read. Every outcome is cached, so no failure mode re-issues the read per
+// render. Concurrent readers of the same id collapse onto one upstream read.
+func (m *runTailerManager) fetchRetiredSession(ctx context.Context, name, id string) (runproj.DashboardSession, bool) {
+	key := retiredSessionKey{name: name, id: id}
+	// Two passes at most: the first may return an entry whose own deadline has
+	// passed; forgetting it makes the second pass rebuild, and a fresh build can
+	// never be expired already (its deadline is in the future by construction).
+	// The expired entry's miss count carries into the rebuild so a persistent
+	// miss keeps backing off instead of restarting at the first-miss TTL.
+	priorMisses := 0
+	for range 2 {
+		entry, err := m.retiredSessions.getOrBuild(key, func() (cachedRetiredSession, error) {
+			return m.fetchRetiredSessionUpstream(ctx, name, id, priorMisses), nil
+		})
+		if err != nil {
+			return runproj.DashboardSession{}, false
+		}
+		if m.retiredClock().Before(entry.expires) {
+			return entry.session, entry.found
+		}
+		priorMisses = entry.misses
+		m.retiredSessions.forget(key)
+	}
+	return runproj.DashboardSession{}, false
+}
+
+// retiredMissTTL is how long the n-th consecutive by-id miss for one id is served
+// before a re-read: retiredSessionMissTTL for the first, doubling per further
+// miss, capped at retiredSessionCacheTTL. An id that never resolves (a pruned
+// session, a stale stamp, a slot label the assignee fallback mistook for an id)
+// thus costs a handful of point reads in its first minute and one per hit TTL
+// after, while an id whose bead is merely late is still re-read promptly.
+func retiredMissTTL(consecutiveMisses int) time.Duration {
+	ttl := retiredSessionMissTTL
+	for i := 1; i < consecutiveMisses && ttl < retiredSessionCacheTTL; i++ {
+		ttl *= 2
+	}
+	return min(ttl, retiredSessionCacheTTL)
+}
+
+// fetchRetiredSessionUpstream reads GET {base}/v0/city/{name}/session/{id}
+// ?exact_id=true over loopback — the supervisor's exact-id point read, which
+// finds closed session beads and answers a miss with 404 after one store.Get,
+// never through the name ladder whose closed-inclusive steps scan every closed
+// session bead — and projects the response into the dashboard session shape.
+// The result is always a cacheable entry: a hit for retiredSessionCacheTTL; a
+// 404, any other status, a transport or decode failure, or a 200 for a different
+// id (belt and braces against a resolver change) all as a miss for the backed-off
+// miss TTL, so the SSE loop's per-event rebuild can never turn one failing read
+// into a retry per render. Non-404 failures are logged; a 404 is the expected
+// answer for a pruned or not-yet-landed session and is not. The read runs
+// detached from the electing caller's cancellation, like the sessions listing,
+// so a disconnecting poll cannot fail the shared read for joiners.
+func (m *runTailerManager) fetchRetiredSessionUpstream(ctx context.Context, name, id string, priorMisses int) cachedRetiredSession {
+	session, err := m.readSessionByExactID(ctx, name, id)
+	now := m.retiredClock()
 	if err != nil {
-		return nil, false
+		if !errors.Is(err, errRetiredSessionNotFound) {
+			log.Printf("run-tailer: city %q session %q by-id read failed: %v", name, id, err)
+		}
+		misses := priorMisses + 1
+		return cachedRetiredSession{misses: misses, expires: now.Add(retiredMissTTL(misses))}
+	}
+	return cachedRetiredSession{session: session, found: true, expires: now.Add(retiredSessionCacheTTL)}
+}
+
+// errRetiredSessionNotFound is readSessionByExactID's answer for an id the
+// supervisor does not hold: the one miss that is expected rather than a failure.
+var errRetiredSessionNotFound = errors.New("session not found")
+
+// readSessionByExactID performs the exact-id session read for
+// fetchRetiredSessionUpstream and returns the session, errRetiredSessionNotFound
+// for a 404 (or a 200 naming a different id), or the failure.
+func (m *runTailerManager) readSessionByExactID(ctx context.Context, name, id string) (runproj.DashboardSession, error) {
+	base := strings.TrimRight(m.deps.SupervisorBaseURL, "/")
+	if base == "" {
+		return runproj.DashboardSession{}, errors.New("no supervisor base url")
+	}
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleFlightComputeTimeout)
+	defer cancel()
+	u := base + "/v0/city/" + name + "/session/" + url.PathEscape(id) + "?exact_id=true"
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, u, nil)
+	if err != nil {
+		return runproj.DashboardSession{}, fmt.Errorf("building session read: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := m.httpc.Do(req)
 	if err != nil {
-		return nil, false
+		return runproj.DashboardSession{}, fmt.Errorf("reading session: %w", err)
 	}
 	defer resp.Body.Close() //nolint:errcheck
-	if resp.StatusCode != http.StatusOK {
-		return nil, false
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return runproj.DashboardSession{}, errRetiredSessionNotFound
+	default:
+		return runproj.DashboardSession{}, fmt.Errorf("reading session: status %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, false
+		return runproj.DashboardSession{}, fmt.Errorf("reading session body: %w", err)
 	}
-	var env struct {
-		Items []runproj.DashboardSession `json:"items"`
+	var session runproj.DashboardSession
+	if err := json.Unmarshal(body, &session); err != nil {
+		return runproj.DashboardSession{}, fmt.Errorf("decoding session: %w", err)
 	}
-	if err := json.Unmarshal(body, &env); err != nil {
-		return nil, false
+	if session.ID != id {
+		return runproj.DashboardSession{}, errRetiredSessionNotFound
 	}
-	if env.Items == nil {
-		env.Items = []runproj.DashboardSession{}
-	}
-	return env.Items, true
+	return session, nil
 }
 
 // formulaNodeRef decodes the ordering-relevant id of a compiled-formula preview
@@ -938,8 +1377,8 @@ func (t *cityRunTailer) writeRunDetailReadError(w http.ResponseWriter, runID str
 // cityRunTailer resolves the exact registered city name to its run tailer,
 // returning false for an unknown city. The resolver is authoritative and
 // returns the path directly, so registry-valid dots and underscores are safe
-// here even though the narrower dashboard deep-link grammar rejects them.
-// Starting the fold loop is lazy.
+// here; the deep-link grammar (ValidCityName) now mirrors the registry, so
+// both paths agree. Starting the fold loop is lazy.
 func (p *Plane) cityRunTailer(name string) (*cityRunTailer, bool) {
 	if name == "" || p.deps.Resolver == nil {
 		return nil, false
@@ -952,37 +1391,7 @@ func (p *Plane) cityRunTailer(name string) (*cityRunTailer, bool) {
 }
 
 // cityEventsPath is the single source of truth for a city's append-only event
-// log path, so the lazy per-request start and the eager Start-time warm-up
-// (eagerWarmTailers) fold the exact same file.
+// log path.
 func cityEventsPath(cityRoot string) string {
 	return filepath.Join(cityRoot, ".gc", "events.jsonl")
-}
-
-// eagerWarmTailers starts the run-view fold for every currently-registered city
-// so the cold replay of .gc/events.jsonl happens at startup — in each tailer's
-// own background goroutine — instead of on the operator's first click. It is
-// non-blocking: ensure spawns the fold goroutine and returns immediately, so
-// Start never waits on any city's cold load. A nil resolver or an empty city
-// set is a no-op, and cities registered after Start keep the lazy start on
-// their first request.
-//
-// Cost scales with TOTAL registered cities, not active ones: warm-up starts one
-// cold-replay goroutine per city at Start and keeps every city's folded bead
-// slice resident for the plane's lifetime, so boot CPU/disk (JSON decode + .gz
-// archive walks) and baseline memory grow with the registry. Because ColdLoad is
-// context-blind (internal/runproj/projector.go), a Stop landing in the boot
-// window also waits on the slowest in-flight replay. This is deliberate for the
-// current few-city deployments; scaling to a large fleet would want a bounded
-// warm-up pool and/or a ctx-aware ColdLoad so Start-time work and shutdown stay
-// bounded.
-func (p *Plane) eagerWarmTailers() {
-	if p.deps.Resolver == nil {
-		return
-	}
-	for _, c := range p.deps.Resolver.Cities() {
-		if c.Name == "" || c.Path == "" {
-			continue
-		}
-		p.runTailers.ensure(c.Name, cityEventsPath(c.Path))
-	}
 }

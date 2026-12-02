@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,11 @@ type eventsAPIScope struct {
 	explicitAPI        bool
 	localOnly          bool
 	localSupervisorAPI bool
+	// gen, when non-nil, is a pre-built AUTHENTICATED genclient for a remote
+	// --context/--city-url city (bearer + TLS + 401 re-mint, backed by the
+	// no-timeout stream client). client() returns it instead of the bare local
+	// genclient so `gc events --context` streams from a hosted city.
+	gen *genclient.ClientWithResponses
 }
 
 type eventsAPIError struct {
@@ -41,32 +47,34 @@ type eventsAPITransportError struct {
 }
 
 type cliWireEvent struct {
-	Actor     string          `json:"actor"`
-	Message   string          `json:"message,omitempty"`
-	Payload   json.RawMessage `json:"payload,omitempty"`
-	RunID     string          `json:"run_id,omitempty"`
-	SessionID string          `json:"session_id,omitempty"`
-	StepID    string          `json:"step_id,omitempty"`
-	Seq       int64           `json:"seq"`
-	Subject   string          `json:"subject,omitempty"`
-	Ts        time.Time       `json:"ts"`
-	Type      string          `json:"type"`
-	OK        bool            `json:"ok"`
+	Actor            string          `json:"actor"`
+	Message          string          `json:"message,omitempty"`
+	Payload          json.RawMessage `json:"payload,omitempty"`
+	RunID            string          `json:"run_id,omitempty"`
+	SessionID        string          `json:"session_id,omitempty"`
+	StepID           string          `json:"step_id,omitempty"`
+	DependsOnStepIDs *[]string       `json:"depends_on_step_ids,omitempty"`
+	Seq              int64           `json:"seq"`
+	Subject          string          `json:"subject,omitempty"`
+	Ts               time.Time       `json:"ts"`
+	Type             string          `json:"type"`
+	OK               bool            `json:"ok"`
 }
 
 type cliWireTaggedEvent struct {
-	Actor     string          `json:"actor"`
-	City      string          `json:"city"`
-	Message   string          `json:"message,omitempty"`
-	Payload   json.RawMessage `json:"payload,omitempty"`
-	RunID     string          `json:"run_id,omitempty"`
-	SessionID string          `json:"session_id,omitempty"`
-	StepID    string          `json:"step_id,omitempty"`
-	Seq       int64           `json:"seq"`
-	Subject   string          `json:"subject,omitempty"`
-	Ts        time.Time       `json:"ts"`
-	Type      string          `json:"type"`
-	OK        bool            `json:"ok"`
+	Actor            string          `json:"actor"`
+	City             string          `json:"city"`
+	Message          string          `json:"message,omitempty"`
+	Payload          json.RawMessage `json:"payload,omitempty"`
+	RunID            string          `json:"run_id,omitempty"`
+	SessionID        string          `json:"session_id,omitempty"`
+	StepID           string          `json:"step_id,omitempty"`
+	DependsOnStepIDs *[]string       `json:"depends_on_step_ids,omitempty"`
+	Seq              int64           `json:"seq"`
+	Subject          string          `json:"subject,omitempty"`
+	Ts               time.Time       `json:"ts"`
+	Type             string          `json:"type"`
+	OK               bool            `json:"ok"`
 }
 
 type cliEventsRotateResponse struct {
@@ -129,6 +137,9 @@ var eventsControllerAliveHook = controllerAlive
 func (s eventsAPIScope) isSupervisor() bool { return s.cityName == "" }
 
 func (s eventsAPIScope) client() (*genclient.ClientWithResponses, error) {
+	if s.gen != nil {
+		return s.gen, nil // authenticated remote (--context/--city-url) client
+	}
 	httpClient := &http.Client{}
 	return genclient.NewClientWithResponses(
 		s.apiURL,
@@ -173,6 +184,14 @@ DTO or SSE envelope.`,
 				fmt.Fprintln(stderr, "gc events: --after and --after-cursor are mutually exclusive") //nolint:errcheck
 				return errExit
 			}
+			// --after/--after-cursor resume a stream; the plain list and --seq
+			// paths do not consume them. Reject rather than silently ignore
+			// (a dropped --after otherwise returns the newest tail, masquerading
+			// as an events-after-N result). Time-bound a list with --since.
+			if (afterFlag > 0 || strings.TrimSpace(afterCursor) != "") && !followFlag && !watchFlag {
+				fmt.Fprintln(stderr, "gc events: --after/--after-cursor require --follow or --watch (they resume a stream); use --since to bound a list by time") //nolint:errcheck
+				return errExit
+			}
 			if seqFlag {
 				if cmdEventsSeq(apiURL, stdout, stderr) != 0 {
 					return errExit
@@ -210,6 +229,7 @@ DTO or SSE envelope.`,
 	cmd.Flags().BoolVar(&jsonFlagDeprecated, "json", false, "Deprecated: output is always JSONL. Accepted for back-compat.")
 	_ = cmd.Flags().MarkDeprecated("json", "output is always JSONL; the flag is now a no-op and will be removed in a future release")
 	cmd.AddCommand(newEventsRotateCmd(stdout, stderr))
+	cmd.AddCommand(newEventsReemitExecutionCmd(stdout, stderr))
 	return cmd
 }
 
@@ -347,6 +367,32 @@ func resolveEventsScope(apiURLOverride string) (eventsAPIScope, error) {
 			cityPath:           cityPath,
 			explicitAPI:        true,
 			localSupervisorAPI: localSupervisorAPI,
+		}, nil
+	}
+
+	// Remote target (--context/--city-url/env/sticky default): stream events from
+	// the hosted city with its context auth. Intercept here, before the local
+	// resolveDashboardContext path (which gates a remote target loudly). A
+	// city-discovery "not in a city directory" error is NOT fatal — the local
+	// path soft-fails it into the supervisor scope, so fall through instead of
+	// breaking `gc events` run outside a city directory against a supervisor.
+	rctx, rerr := resolveContextAllowRemote()
+	if rerr != nil && !isCityDiscoveryNotFound(rerr) {
+		return eventsAPIScope{}, rerr
+	}
+	if rerr == nil && rctx.Remote != nil {
+		opts, oerr := remoteClientOptions(rctx.Remote)
+		if oerr != nil {
+			return eventsAPIScope{}, oerr
+		}
+		gen, gerr := gcapi.NewRemoteEventsClient(rctx.Remote.BaseURL, opts)
+		if gerr != nil {
+			return eventsAPIScope{}, gerr
+		}
+		return eventsAPIScope{
+			apiURL:   strings.TrimRight(rctx.Remote.BaseURL, "/"),
+			cityName: rctx.Remote.CityName,
+			gen:      gen,
 		}, nil
 	}
 
@@ -503,13 +549,8 @@ func validateEventsSince(sinceFlag string) error {
 
 func doEvents(scope eventsAPIScope, typeFilter, sinceFlag string, payloadMatch map[string][]string, stdout, stderr io.Writer) int {
 	if scope.localOnly {
-		fallback, _, fallbackErr := readLocalCityEvents(scope, stoppedCityLocalFallbackError(scope), typeFilter, sinceFlag, stderr)
-		if fallbackErr != nil {
-			fmt.Fprintf(stderr, "gc events: %v\n", fallbackErr) //nolint:errcheck
-			return 1
-		}
-		fallback = filterCityEvents(fallback, 0, typeFilter, payloadMatch)
-		return printJSONLines(fallback, stdout, stderr)
+		code, _ := printLocalCityEvents(scope, stoppedCityLocalFallbackError(scope), typeFilter, sinceFlag, payloadMatch, stdout, stderr)
+		return code
 	}
 
 	client, err := scope.client()
@@ -518,10 +559,9 @@ func doEvents(scope eventsAPIScope, typeFilter, sinceFlag string, payloadMatch m
 		return 1
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
 	if scope.isSupervisor() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
 		items, err := fetchSupervisorEvents(ctx, client, typeFilter, sinceFlag)
 		if err != nil {
 			fmt.Fprintf(stderr, "gc events: %v\n", err) //nolint:errcheck
@@ -531,15 +571,17 @@ func doEvents(scope eventsAPIScope, typeFilter, sinceFlag string, payloadMatch m
 		return printJSONLines(items, stdout, stderr)
 	}
 
-	items, err := fetchCityEvents(ctx, client, scope.cityName, typeFilter, sinceFlag)
+	// The city list drains a --since window across as many pages as it takes.
+	// The walk stays bounded in aggregate -- an unbounded walk would trade a
+	// fast failure for a hang -- but running out of budget now truncates the
+	// window and says so, instead of discarding every page already fetched.
+	ctx, cancel := context.WithTimeout(context.Background(), cityEventsWalkBudget)
+	defer cancel()
+
+	items, err := fetchCityEvents(ctx, client, scope.cityName, typeFilter, sinceFlag, stderr)
 	if err != nil {
-		if fallback, ok, fallbackErr := readLocalCityEvents(scope, err, typeFilter, sinceFlag, stderr); ok {
-			if fallbackErr != nil {
-				fmt.Fprintf(stderr, "gc events: %v\n", fallbackErr) //nolint:errcheck
-				return 1
-			}
-			fallback = filterCityEvents(fallback, 0, typeFilter, payloadMatch)
-			return printJSONLines(fallback, stdout, stderr)
+		if code, ok := printLocalCityEvents(scope, err, typeFilter, sinceFlag, payloadMatch, stdout, stderr); ok {
+			return code
 		}
 		fmt.Fprintf(stderr, "gc events: %v\n", err) //nolint:errcheck
 		return 1
@@ -599,35 +641,161 @@ func doEventsSeq(scope eventsAPIScope, stdout, stderr io.Writer) int {
 }
 
 func readLocalCityEvents(scope eventsAPIScope, apiErr error, typeFilter, sinceFlag string, warningWriter io.Writer) ([]cliWireEvent, bool, error) {
+	items := []cliWireEvent{}
+	ok, err := eachLocalCityEvent(scope, apiErr, typeFilter, sinceFlag, warningWriter, func(item cliWireEvent) error {
+		items = append(items, item)
+		return nil
+	})
+	if !ok || err != nil {
+		return nil, ok, err
+	}
+	return items, true, nil
+}
+
+// printLocalCityEvents prints the local fallback's events, filtered as the API
+// path filters them, as eachLocalCityEvent reads them. handled is false when
+// the fallback does not apply.
+func printLocalCityEvents(scope eventsAPIScope, apiErr error, typeFilter, sinceFlag string, payloadMatch map[string][]string, stdout, stderr io.Writer) (code int, handled bool) {
+	var writeErr error
+	ok, err := eachLocalCityEvent(scope, apiErr, typeFilter, sinceFlag, stderr, func(item cliWireEvent) error {
+		if len(filterCityEvents([]cliWireEvent{item}, 0, typeFilter, payloadMatch)) == 0 {
+			return nil
+		}
+		writeErr = writeJSONLValue(stdout, item)
+		return writeErr
+	})
+	switch {
+	case !ok:
+		return 0, false
+	case writeErr != nil:
+		fmt.Fprintf(stderr, "gc events: marshal: %v\n", writeErr) //nolint:errcheck
+		return 1, true
+	case err != nil:
+		fmt.Fprintf(stderr, "gc events: %v\n", err) //nolint:errcheck
+		return 1, true
+	}
+	return 0, true
+}
+
+// eachLocalCityEvent is readLocalCityEvents for a caller that takes each event
+// as it is read. A --since window is streamed from the log, oldest first,
+// instead of being collected, so its size does not bound memory. It returns
+// fn's first error as is.
+func eachLocalCityEvent(scope eventsAPIScope, apiErr error, typeFilter, sinceFlag string, warningWriter io.Writer, fn func(cliWireEvent) error) (bool, error) {
 	if !shouldUseLocalCityEventsFallback(scope, apiErr) {
-		return nil, false, nil
+		return false, nil
+	}
+	if err := refuseLocalEventsOnWorkerSite(scope); err != nil {
+		return true, err
 	}
 	filter := events.Filter{Type: strings.TrimSpace(typeFilter)}
 	if cutoff, err := eventsSinceCutoff(sinceFlag); err != nil {
-		return nil, true, err
+		return true, err
 	} else if !cutoff.IsZero() {
 		filter.Since = cutoff
 	}
-	all, err := events.ReadFiltered(filepath.Join(scope.cityPath, ".gc", "events.jsonl"), filter)
-	if err != nil {
-		return nil, true, fmt.Errorf("reading local city events: %w", err)
+
+	path := filepath.Join(scope.cityPath, ".gc", "events.jsonl")
+
+	// Mirror fetchCityEvents' bound. A --since read is a time window and is
+	// returned whole; an unfiltered read means "recent activity" and is capped
+	// at the newest page. Without the cap this scanned the entire history and
+	// returned it oldest-first, which on a long-lived city both contradicted
+	// the answer a running city gives and paid a full-file scan to do it.
+	//
+	// The tail read covers the active log only, so a city that rotated moments
+	// ago can hold fewer than a page there and report fewer events than a
+	// running city would (ga-gm2o). The "older events were omitted" notice
+	// below fires whenever matching events older than the returned window
+	// exist — whether the page cap cut them off or they live in a rotated
+	// archive the tail read cannot see — and the window never invents events
+	// that are not in it.
+	if filter.Since.IsZero() {
+		all, err := events.ReadFilteredTail(path, filter, int(cityEventsPageLimit))
+		if err != nil {
+			return true, fmt.Errorf("reading local city events: %w", err)
+		}
+		if localCityEventsHaveOlderMatches(path, filter, all) {
+			fmt.Fprintf(warningWriter, "gc events: showing the newest %d events; older matching events were omitted. Use --since <duration> to fetch a full time window.\n", len(all)) //nolint:errcheck
+		}
+		for _, item := range localWireEvents(all, warningWriter) {
+			if err := fn(item); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
 	}
+
+	var fnErr error
+	err := events.ReadFilteredEach(context.Background(), path, filter, func(e events.Event) error {
+		fnErr = fn(localWireEvent(e, warningWriter))
+		return fnErr
+	})
+	if fnErr != nil {
+		return true, fnErr
+	}
+	if err != nil {
+		return true, fmt.Errorf("reading local city events: %w", err)
+	}
+	return true, nil
+}
+
+// localCityEventsHaveOlderMatches reports whether matching events older than
+// the returned window exist. ReadFilteredTail covers the ACTIVE log only and
+// stops at the page cap, so older matches sit either below the cap or in a
+// rotated archive the tail read cannot see. A Limit-1 probe below the window's
+// oldest seq is archive-aware and answers both cases, and it stays quiet on a
+// log holding exactly one page with nothing older — which the previous
+// len(all) >= cityEventsPageLimit test reported as truncation. An empty window
+// probes without a seq bound, so a rotated city whose --type matches live only
+// in an archive still gets the notice instead of a silent empty result.
+// Best-effort: if the probe itself fails, fall back to the page-cap test rather
+// than failing a read the user asked for.
+func localCityEventsHaveOlderMatches(path string, filter events.Filter, window []events.Event) bool {
+	probe := filter
+	probe.Limit = 1
+	if len(window) > 0 {
+		probe.BeforeSeq = window[0].Seq
+	}
+	older, err := events.ReadFiltered(path, probe)
+	if err != nil {
+		return int64(len(window)) >= cityEventsPageLimit
+	}
+	return len(older) > 0
+}
+
+// localWireEvents converts a read slice into the CLI wire shape, preserving
+// the chronological order both read paths return.
+func localWireEvents(all []events.Event, warningWriter io.Writer) []cliWireEvent {
 	items := make([]cliWireEvent, 0, len(all))
 	for _, item := range all {
 		items = append(items, localWireEvent(item, warningWriter))
 	}
-	return items, true, nil
+	return items
 }
 
 func readLocalCityHeadIndex(scope eventsAPIScope, apiErr error) (string, bool, error) {
 	if !shouldUseLocalCityEventsFallback(scope, apiErr) {
 		return "", false, nil
 	}
+	if err := refuseLocalEventsOnWorkerSite(scope); err != nil {
+		return "", true, err
+	}
 	seq, err := events.ReadLatestSeq(filepath.Join(scope.cityPath, ".gc", "events.jsonl"))
 	if err != nil {
 		return "", true, fmt.Errorf("reading local city event head: %w", err)
 	}
 	return strconv.FormatUint(seq, 10), true, nil
+}
+
+// refuseLocalEventsOnWorkerSite refuses the local fallback in a box: its
+// events.jsonl holds only what this box wrote, not the city's events, so
+// reading it as the city's log would answer with the wrong history.
+func refuseLocalEventsOnWorkerSite(scope eventsAPIScope) error {
+	if onWorkerSite(scope.cityPath) {
+		return errWorkerSiteLocalState{what: "events"}
+	}
+	return nil
 }
 
 func shouldUseLocalCityEventsFallback(scope eventsAPIScope, apiErr error) bool {
@@ -705,14 +873,15 @@ func eventsSinceCutoff(sinceFlag string) (time.Time, error) {
 
 func localWireEvent(e events.Event, _ io.Writer) cliWireEvent {
 	item := cliWireEvent{
-		Actor:     e.Actor,
-		Seq:       int64(e.Seq),
-		Ts:        e.Ts,
-		Type:      e.Type,
-		RunID:     e.RunID,
-		SessionID: e.SessionID,
-		StepID:    e.StepID,
-		OK:        true,
+		Actor:            e.Actor,
+		Seq:              int64(e.Seq),
+		Ts:               e.Ts,
+		Type:             e.Type,
+		RunID:            e.RunID,
+		SessionID:        e.SessionID,
+		StepID:           e.StepID,
+		DependsOnStepIDs: cloneCLIEventStepDependencies(e.DependsOnStepIDs),
+		OK:               true,
 	}
 	if e.Subject != "" {
 		item.Subject = e.Subject
@@ -724,6 +893,15 @@ func localWireEvent(e events.Event, _ io.Writer) cliWireEvent {
 		item.Payload = append(json.RawMessage(nil), e.Payload...)
 	}
 	return item
+}
+
+func cloneCLIEventStepDependencies(dependencies *[]string) *[]string {
+	if dependencies == nil {
+		return nil
+	}
+	clone := make([]string, len(*dependencies))
+	copy(clone, *dependencies)
+	return &clone
 }
 
 func cityWireEventFromTyped(item genclient.TypedEventStreamEnvelope) (cliWireEvent, error) {
@@ -833,7 +1011,7 @@ func doEventsWatch(scope eventsAPIScope, typeFilter string, payloadMatch map[str
 
 	resumeSeq := afterSeq
 	if resumeSeq > 0 {
-		items, err := fetchCityEvents(ctx, client, scope.cityName, "", "")
+		items, err := fetchCityEventsAfterSeq(ctx, client, scope.cityName, resumeSeq)
 		if err != nil {
 			if shouldUseLocalCityEventsFallback(scope, err) {
 				printStreamingCityAPIRequirement("--watch", stderr)
@@ -868,6 +1046,14 @@ func doEventsRotate(scope eventsAPIScope, wait bool, stdout, stderr io.Writer) i
 	}
 	if scope.isSupervisor() {
 		fmt.Fprintln(stderr, "gc events: rotate requires a city in scope; run from a city directory or pass --city") //nolint:errcheck
+		return 1
+	}
+	// rotate is a MUTATION (POST /events/rotate). The remote events client is
+	// read-only (no city-write grant), so a hardened city would 401 even with a
+	// configured grant_command. Refuse it clearly rather than route a mutation
+	// through the read lane; the read events subcommands still stream remotely.
+	if scope.gen != nil {
+		fmt.Fprintln(stderr, "gc events rotate: not supported for a remote city (it mutates the events log; run it from the city's own host)") //nolint:errcheck
 		return 1
 	}
 
@@ -970,21 +1156,146 @@ func probeCityEventsReachable(ctx context.Context, client *genclient.ClientWithR
 	return eventsListError(resp.StatusCode(), resp.Body)
 }
 
-func fetchCityEvents(ctx context.Context, client *genclient.ClientWithResponses, cityName, typeFilter, sinceFlag string) ([]cliWireEvent, error) {
-	limit := int64(500)
-	var all []cliWireEvent
-	var cursor *string
+// cityEventsPageLimit bounds one page of the city event list. The endpoint
+// serves seq-DESC pages and mints next_cursor when more matching rows exist
+// strictly below the page's oldest seq (#4194).
+const cityEventsPageLimit = int64(500)
 
+// The city event list is drained under two separate budgets, because a
+// --since window is walked across however many pages it takes (#4385) and the
+// two failures they catch are not the same failure:
+//
+//   - cityEventsPageTimeout bounds ONE page request, so a walk is bounded per
+//     request rather than in aggregate.
+//   - cityEventsWalkBudget bounds the WHOLE walk. It is the ceiling on how
+//     long `gc events --since ...` may run, so that a wide window degrades
+//     instead of hanging.
+//
+// Both default to 30s, and the page context is derived from the walk context,
+// so today the page bound coincides with the walk bound: it is a per-request
+// floor that becomes independently live if either value is retuned. The walk
+// budget is what bites in the shipped configuration.
+//
+// A single budget cannot do both jobs. Charging the whole walk to one
+// per-request deadline is what made a wide window fail on its size rather
+// than on server health -- and fail having discarded every page it had
+// already fetched. Hitting the walk budget is therefore a truncation, not an
+// error: fetchCityEvents returns the pages it has and labels them.
+//
+// Both are vars so tests can exercise the walk without real-time waits.
+var (
+	cityEventsPageTimeout = 30 * time.Second
+	cityEventsWalkBudget  = 30 * time.Second
+)
+
+// fetchCityEventsPage issues a single page request under its own deadline, so
+// that a multi-page walk is bounded per request rather than in aggregate.
+func fetchCityEventsPage(ctx context.Context, client *genclient.ClientWithResponses, cityName string, params *genclient.GetV0CityByCityNameEventsParams) (*genclient.GetV0CityByCityNameEventsResponse, error) {
+	pageCtx, cancel := context.WithTimeout(ctx, cityEventsPageTimeout)
+	defer cancel()
+	resp, err := client.GetV0CityByCityNameEventsWithResponse(pageCtx, cityName, params)
+	if err != nil {
+		return nil, &eventsAPITransportError{err: err}
+	}
+	return resp, nil
+}
+
+// fetchCityEvents fetches city events matching the type/since filter and
+// returns them chronologically (ascending seq). The endpoint is a keyset,
+// seq-DESC (newest first) paginated list; a truncated page carries a
+// next_cursor pointing strictly below the page's oldest seq.
+//
+// A bounded --since window is drained across pages so the requested window is
+// reported in full — otherwise any window holding more than one page of events
+// silently under-reports (the bug this fixes). Without --since the request is
+// unbounded, so the fetch stays a single page: gc events means "recent
+// activity", and a full descending drain of a 100 MB+ event history would blow
+// the command timeout for no user benefit. In that single-page case, when the
+// server signals more via next_cursor, an explicit truncation notice is written
+// to warn rather than silently dropping the older matches.
+func fetchCityEvents(ctx context.Context, client *genclient.ClientWithResponses, cityName, typeFilter, sinceFlag string, warn io.Writer) ([]cliWireEvent, error) {
+	paginate := strings.TrimSpace(sinceFlag) != ""
+	var all []cliWireEvent
+	cursor := ""
 	for {
+		limit := cityEventsPageLimit
 		params := &genclient.GetV0CityByCityNameEventsParams{
-			Cursor: cursor,
-			Limit:  &limit,
+			Limit: &limit,
 		}
 		if strings.TrimSpace(typeFilter) != "" {
 			params.Type = &typeFilter
 		}
 		if strings.TrimSpace(sinceFlag) != "" {
 			params.Since = &sinceFlag
+		}
+		if cursor != "" {
+			params.Cursor = &cursor
+		}
+		resp, err := fetchCityEventsPage(ctx, client, cityName, params)
+		if err != nil {
+			// Out of walk budget mid-drain. Every page already fetched is
+			// good data, and throwing it away is strictly worse than a short
+			// window the caller can see is short -- so report the truncation
+			// the same way the single-page cap below does, and return.
+			if paginate && len(all) > 0 && ctx.Err() != nil {
+				fmt.Fprintf(warn, "gc events: showing the newest %d events in the window; the walk ran out of time before reaching the older end. Use a narrower --since to fetch a full window.\n", len(all)) //nolint:errcheck
+				break
+			}
+			return nil, err
+		}
+		if err := eventsListError(resp.StatusCode(), resp.Body); err != nil {
+			return nil, err
+		}
+		if resp.JSON200 == nil || resp.JSON200.Items == nil {
+			break
+		}
+		for _, item := range *resp.JSON200.Items {
+			wire, err := cityWireEventFromTyped(item)
+			if err != nil {
+				return nil, fmt.Errorf("decoding city event list item: %w", err)
+			}
+			all = append(all, wire)
+		}
+		next := ""
+		if resp.JSON200.NextCursor != nil {
+			next = strings.TrimSpace(*resp.JSON200.NextCursor)
+		}
+		if next == "" {
+			break // window (or the whole history) exhausted
+		}
+		if !paginate {
+			fmt.Fprintf(warn, "gc events: showing the newest %d events; older matching events were omitted. Use --since <duration> to fetch a full time window.\n", len(all)) //nolint:errcheck
+			break
+		}
+		if next == cursor {
+			// Defensive: a conforming server advances the keyset boundary
+			// strictly downward each page, so the cursor never repeats. Bail
+			// rather than spin forever on a misbehaving server.
+			break
+		}
+		cursor = next
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Seq < all[j].Seq })
+	return all, nil
+}
+
+// fetchCityEventsAfterSeq returns every city event with Seq > afterSeq in
+// ascending seq order, walking the seq-DESC keyset list (#4194) from the head
+// and following next_cursor until a page descends to afterSeq (or the history
+// is exhausted). Unlike fetchCityEvents this paginates: the --watch buffered
+// replay needs the whole gap since the resume seq, and a single newest page
+// would silently drop events whenever more than one page arrived since afterSeq.
+// The walk is bounded by (head - afterSeq); --watch resumes are normally recent.
+func fetchCityEventsAfterSeq(ctx context.Context, client *genclient.ClientWithResponses, cityName string, afterSeq uint64) ([]cliWireEvent, error) {
+	var all []cliWireEvent
+	cursor := ""
+	for {
+		limit := int64(500)
+		params := &genclient.GetV0CityByCityNameEventsParams{
+			Limit: &limit,
+		}
+		if cursor != "" {
+			params.Cursor = &cursor
 		}
 		resp, err := client.GetV0CityByCityNameEventsWithResponse(ctx, cityName, params)
 		if err != nil {
@@ -994,20 +1305,37 @@ func fetchCityEvents(ctx context.Context, client *genclient.ClientWithResponses,
 			return nil, err
 		}
 		if resp.JSON200 == nil || resp.JSON200.Items == nil {
-			return all, nil
+			break
 		}
+		// Collect every event above the resume seq; note if this page reached
+		// down to or below it. Order-agnostic: a page that already spans the
+		// resume seq needs no older page, whichever way its rows are ordered.
+		reachedFloor := false
 		for _, item := range *resp.JSON200.Items {
 			wire, err := cityWireEventFromTyped(item)
 			if err != nil {
 				return nil, fmt.Errorf("decoding city event list item: %w", err)
 			}
+			if wire.Seq <= int64(afterSeq) {
+				reachedFloor = true
+				continue
+			}
 			all = append(all, wire)
 		}
-		if resp.JSON200.NextCursor == nil || strings.TrimSpace(*resp.JSON200.NextCursor) == "" {
-			return all, nil
+		if reachedFloor {
+			break // the page descended past the resume seq — history below is covered
 		}
-		cursor = resp.JSON200.NextCursor
+		next := ""
+		if resp.JSON200.NextCursor != nil {
+			next = strings.TrimSpace(*resp.JSON200.NextCursor)
+		}
+		if next == "" || next == cursor {
+			break // history exhausted (or a non-advancing cursor — bail rather than spin)
+		}
+		cursor = next
 	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Seq < all[j].Seq })
+	return all, nil
 }
 
 func fetchCityHeadIndex(ctx context.Context, client *genclient.ClientWithResponses, cityName string) (string, error) {

@@ -1,23 +1,52 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/formula"
+	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/runproj"
 )
+
+func TestRunProjectionUnavailableSanitizesPublicDetailAndLogsCause(t *testing.T) {
+	var logs bytes.Buffer
+	previousLog := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previousLog) })
+
+	err := runProjectionUnavailable(errors.New("read /private/city/.gc/events.jsonl: permission denied"))
+	var statusErr huma.StatusError
+	if !errors.As(err, &statusErr) || statusErr.GetStatus() != http.StatusServiceUnavailable {
+		t.Fatalf("error = %T %v, want Huma 503", err, err)
+	}
+	if got := err.Error(); got != "run projection unavailable" {
+		t.Fatalf("public detail = %q, want sanitized projection-unavailable message", got)
+	}
+	if strings.Contains(err.Error(), "/private/") || strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("public detail leaked filesystem cause: %q", err.Error())
+	}
+	if got := logs.String(); !strings.Contains(got, "/private/city/.gc/events.jsonl") || !strings.Contains(got, "permission denied") {
+		t.Fatalf("internal log omitted raw projection failure: %q", got)
+	}
+}
 
 // runFixtureID gives a stable, zero-padded run id for cap/ordering fixtures.
 func runFixtureID(i int) string { return fmt.Sprintf("run-%02d", i) }
@@ -215,6 +244,330 @@ type fakeRunCensusSource struct {
 
 func (f fakeRunCensusSource) RunCensus(context.Context, string) (runproj.CanonicalRunCensus, bool) {
 	return f.value, f.ok
+}
+
+type fakeRunProjectionSource struct {
+	fakeRunCensusSource
+	projection      runproj.RunProjectionSnapshot
+	projectionOK    bool
+	projectionCalls int
+	missInGrace     bool
+	graceCalls      int
+	forgottenRuns   []string
+}
+
+func (f *fakeRunProjectionSource) RunProjection(context.Context, string) (runproj.RunProjectionSnapshot, bool) {
+	f.projectionCalls++
+	return f.projection, f.projectionOK
+}
+
+func (f *fakeRunProjectionSource) RunProjectionMissInGrace(context.Context, string, string) bool {
+	f.graceCalls++
+	return f.missInGrace
+}
+
+func (f *fakeRunProjectionSource) ForgetRunProjectionMiss(_ context.Context, _, runID string) {
+	f.forgottenRuns = append(f.forgottenRuns, runID)
+}
+
+func TestRunsListEndpointUsesInjectedWarmProjectionInsteadOfDiskReplay(t *testing.T) {
+	s := newRunServer(t,
+		beadCreatedEvent(1, runRootBead("disk-run", "disk-formula", "open")),
+	)
+	// A directory at the active-log path makes any attempted disk replay fail.
+	// The injected warm source must make this path entirely irrelevant.
+	eventsPath := filepath.Join(s.state.CityPath(), ".gc", "events.jsonl")
+	if err := os.Remove(eventsPath); err != nil {
+		t.Fatalf("remove event log: %v", err)
+	}
+	if err := os.Mkdir(eventsPath, 0o755); err != nil {
+		t.Fatalf("replace event log with directory: %v", err)
+	}
+	source := &fakeRunProjectionSource{
+		fakeRunCensusSource: fakeRunCensusSource{ok: true},
+		projectionOK:        true,
+		projection: runproj.RunProjectionSnapshot{
+			Ready: true,
+			Beads: []beads.Bead{
+				runRootBead("warm-run", "warm-formula", "open"),
+			},
+		},
+	}
+	s.runCensusSource = source
+
+	out, err := s.humaHandleRunsList(context.Background(), &RunsListInput{
+		CityScope: CityScope{CityName: "test-city"},
+	})
+	if err != nil {
+		t.Fatalf("humaHandleRunsList error: %v", err)
+	}
+	if source.projectionCalls != 1 {
+		t.Fatalf("RunProjection calls = %d, want 1", source.projectionCalls)
+	}
+	if len(out.Body.Runs) != 1 || out.Body.Runs[0].RunID != "warm-run" {
+		t.Fatalf("runs = %+v, want only warm-run from the injected projection", out.Body.Runs)
+	}
+	if out.Body.Partial {
+		t.Fatalf("ready complete projection reported partial: %+v", out.Body)
+	}
+}
+
+func TestRunsListEndpointReportsWarmProjectionStartupAsPartial(t *testing.T) {
+	s := newRunServer(t)
+	s.runCensusSource = &fakeRunProjectionSource{
+		fakeRunCensusSource: fakeRunCensusSource{ok: true},
+		projectionOK:        true,
+		projection:          runproj.RunProjectionSnapshot{},
+	}
+
+	out, err := s.humaHandleRunsList(context.Background(), &RunsListInput{
+		CityScope: CityScope{CityName: "test-city"},
+	})
+	if err != nil {
+		t.Fatalf("humaHandleRunsList error: %v", err)
+	}
+	if len(out.Body.Runs) != 0 || !out.Body.Partial {
+		t.Fatalf("warming list = %+v, want empty partial response", out.Body)
+	}
+	if len(out.Body.PartialErrors) != 1 || out.Body.PartialErrors[0] != "run projection is warming" {
+		t.Fatalf("partial_errors = %q, want one sanitized warming reason", out.Body.PartialErrors)
+	}
+}
+
+func TestRunsListEndpointTreatsReadyEmptyWarmProjectionAsComplete(t *testing.T) {
+	s := newRunServer(t)
+	s.runCensusSource = &fakeRunProjectionSource{
+		fakeRunCensusSource: fakeRunCensusSource{ok: true},
+		projectionOK:        true,
+		projection:          runproj.RunProjectionSnapshot{Ready: true},
+	}
+
+	out, err := s.humaHandleRunsList(context.Background(), &RunsListInput{
+		CityScope: CityScope{CityName: "test-city"},
+	})
+	if err != nil {
+		t.Fatalf("humaHandleRunsList error: %v", err)
+	}
+	if len(out.Body.Runs) != 0 || out.Body.Partial || len(out.Body.PartialErrors) != 0 {
+		t.Fatalf("ready empty list = %+v, want complete empty response", out.Body)
+	}
+}
+
+func TestRunPointReadsReturnServiceUnavailableWhileWarmProjectionStarts(t *testing.T) {
+	s := newRunServer(t)
+	s.runCensusSource = &fakeRunProjectionSource{
+		fakeRunCensusSource: fakeRunCensusSource{ok: true},
+		projectionOK:        true,
+		projection: runproj.RunProjectionSnapshot{
+			Partial: true,
+		},
+	}
+
+	tests := []struct {
+		name string
+		call func() error
+	}{
+		{
+			name: "run",
+			call: func() error {
+				_, err := s.humaHandleRunGet(context.Background(), &RunGetInput{
+					CityScope: CityScope{CityName: "test-city"}, RunID: "run-unknown",
+				})
+				return err
+			},
+		},
+		{
+			name: "steps",
+			call: func() error {
+				_, err := s.humaHandleRunSteps(context.Background(), &RunStepsInput{
+					CityScope: CityScope{CityName: "test-city"}, RunID: "run-unknown",
+				})
+				return err
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.call()
+			if err == nil {
+				t.Fatal("error = nil, want warming 503")
+			}
+			var statusErr huma.StatusError
+			if !errors.As(err, &statusErr) || statusErr.GetStatus() != http.StatusServiceUnavailable {
+				t.Fatalf("error = %T %v, want Huma 503", err, err)
+			}
+			if !strings.Contains(err.Error(), "warming") || strings.Contains(err.Error(), s.state.CityPath()) {
+				t.Fatalf("error = %q, want sanitized warming detail", err.Error())
+			}
+		})
+	}
+}
+
+func TestRunPointReadsDoNotReturnNotFoundFromReadyPartialProjection(t *testing.T) {
+	s := newRunServer(t)
+	s.runCensusSource = &fakeRunProjectionSource{
+		fakeRunCensusSource: fakeRunCensusSource{ok: true},
+		projectionOK:        true,
+		projection: runproj.RunProjectionSnapshot{
+			Ready:   true,
+			Partial: true,
+		},
+	}
+
+	tests := []struct {
+		name string
+		call func() error
+	}{
+		{
+			name: "run",
+			call: func() error {
+				_, err := s.humaHandleRunGet(context.Background(), &RunGetInput{
+					CityScope: CityScope{CityName: "test-city"}, RunID: "possibly-missing",
+				})
+				return err
+			},
+		},
+		{
+			name: "steps",
+			call: func() error {
+				_, err := s.humaHandleRunSteps(context.Background(), &RunStepsInput{
+					CityScope: CityScope{CityName: "test-city"}, RunID: "possibly-missing",
+				})
+				return err
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.call()
+			var statusErr huma.StatusError
+			if !errors.As(err, &statusErr) || statusErr.GetStatus() != http.StatusServiceUnavailable {
+				t.Fatalf("error = %T %v, want Huma 503 for an incomplete projection", err, err)
+			}
+			if !strings.Contains(err.Error(), "incomplete") || strings.Contains(err.Error(), "possibly-missing") {
+				t.Fatalf("error = %q, want sanitized incomplete-projection detail", err.Error())
+			}
+		})
+	}
+}
+
+func TestRunPointReadsGraceWarmProjectionMissThenResolveOrExpire(t *testing.T) {
+	tests := []struct {
+		name  string
+		beads []beads.Bead
+		call  func(*Server) error
+	}{
+		{
+			name:  "run",
+			beads: []beads.Bead{runRootBead("run-new", "formula", "open")},
+			call: func(s *Server) error {
+				_, err := s.humaHandleRunGet(context.Background(), &RunGetInput{
+					CityScope: CityScope{CityName: "test-city"}, RunID: "run-new",
+				})
+				return err
+			},
+		},
+		{
+			name: "steps",
+			beads: []beads.Bead{
+				runRootBead("run-new", "formula", "open"),
+				runChildBead("run-new.step", "run-new", "open", nil),
+			},
+			call: func(s *Server) error {
+				_, err := s.humaHandleRunSteps(context.Background(), &RunStepsInput{
+					CityScope: CityScope{CityName: "test-city"}, RunID: "run-new",
+				})
+				return err
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newRunServer(t)
+			source := &fakeRunProjectionSource{
+				fakeRunCensusSource: fakeRunCensusSource{ok: true},
+				projectionOK:        true,
+				projection:          runproj.RunProjectionSnapshot{Ready: true},
+				missInGrace:         true,
+			}
+			s.runCensusSource = source
+
+			err := tt.call(s)
+			var statusErr huma.StatusError
+			if !errors.As(err, &statusErr) || statusErr.GetStatus() != http.StatusServiceUnavailable {
+				t.Fatalf("initial miss error = %T %v, want warming 503", err, err)
+			}
+			if !strings.Contains(err.Error(), "warming") || source.graceCalls != 1 {
+				t.Fatalf("initial miss = %v, grace calls = %d; want warming via one grace lookup", err, source.graceCalls)
+			}
+
+			source.projection.Beads = tt.beads
+			if err := tt.call(s); err != nil {
+				t.Fatalf("resolved run error: %v", err)
+			}
+			if len(source.forgottenRuns) != 1 || source.forgottenRuns[0] != "run-new" {
+				t.Fatalf("forgotten runs = %q, want run-new after projection resolves", source.forgottenRuns)
+			}
+
+			source.projection.Beads = nil
+			source.missInGrace = false
+			err = tt.call(s)
+			if !errors.As(err, &statusErr) || statusErr.GetStatus() != http.StatusNotFound {
+				t.Fatalf("expired miss error = %T %v, want definitive 404", err, err)
+			}
+		})
+	}
+}
+
+func TestRunsListEndpointReportsWarmProjectionReadFailureAsPartial(t *testing.T) {
+	s := newRunServer(t)
+	s.runCensusSource = &fakeRunProjectionSource{
+		fakeRunCensusSource: fakeRunCensusSource{ok: true},
+		projectionOK:        true,
+		projection: runproj.RunProjectionSnapshot{
+			Ready:   true,
+			Partial: true,
+		},
+	}
+
+	out, err := s.humaHandleRunsList(context.Background(), &RunsListInput{
+		CityScope: CityScope{CityName: "test-city"},
+	})
+	if err != nil {
+		t.Fatalf("humaHandleRunsList error: %v", err)
+	}
+	if !out.Body.Partial || len(out.Body.PartialErrors) != 1 || out.Body.PartialErrors[0] != runCensusPartialReason {
+		t.Fatalf("partial response = %+v, want one sanitized incomplete reason", out.Body)
+	}
+}
+
+func TestRunsListEndpointPreservesWarmProjectionDecodeMissPartial(t *testing.T) {
+	s := newRunServer(t)
+	s.runCensusSource = &fakeRunProjectionSource{
+		fakeRunCensusSource: fakeRunCensusSource{ok: true},
+		projectionOK:        true,
+		projection: runproj.RunProjectionSnapshot{
+			Ready:        true,
+			Beads:        []beads.Bead{runRootBead("run-one", "formula", "open")},
+			DecodeMisses: 1,
+			Partial:      true,
+		},
+	}
+
+	out, err := s.humaHandleRunsList(context.Background(), &RunsListInput{
+		CityScope: CityScope{CityName: "test-city"},
+	})
+	if err != nil {
+		t.Fatalf("humaHandleRunsList error: %v", err)
+	}
+	if !out.Body.Partial {
+		t.Fatalf("decode-miss projection reported complete: %+v", out.Body)
+	}
+	want := "some run events could not be decoded; the list may be incomplete"
+	if len(out.Body.PartialErrors) != 1 || out.Body.PartialErrors[0] != want {
+		t.Fatalf("partial_errors = %q, want %q", out.Body.PartialErrors, want)
+	}
 }
 
 func TestRunsCensusEndpointUsesWarmProjectionWithoutRows(t *testing.T) {
@@ -500,6 +853,135 @@ func TestRunStepsEndpoint(t *testing.T) {
 	}
 }
 
+// TestRunStepsClampsCompletedRun proves the typed /steps endpoint honors run
+// terminality: a completed run whose steps lost their close events must report each
+// lingering step terminal, never eternally active. It reads skipped, started or
+// not: that is what the finalizer's sweep writes for a member still open when the
+// root settles.
+func TestRunStepsClampsCompletedRun(t *testing.T) {
+	root := runRootBead("runc", "mol-adopt-pr-v2", "closed")
+	root.Metadata["gc.outcome"] = "pass"
+	s := newRunServer(t,
+		beadCreatedEvent(1, root),
+		beadCreatedEvent(2, runChildBead("runc.step1", "runc", "closed", map[string]string{"gc.outcome": "pass"})),
+		beadCreatedEvent(3, runChildBead("runc.step2", "runc", "in_progress", nil)), // lost close event
+		beadCreatedEvent(4, runChildBead("runc.step3", "runc", "open", nil)),        // never started
+	)
+	out, err := s.humaHandleRunSteps(context.Background(), &RunStepsInput{
+		CityScope: CityScope{CityName: "test-city"},
+		RunID:     "runc",
+	})
+	if err != nil {
+		t.Fatalf("humaHandleRunSteps error: %v", err)
+	}
+	byID := map[string]RunStep{}
+	for _, st := range out.Body.Steps {
+		byID[st.ID] = st
+	}
+	if byID["runc.step1"].Status != RunStepStatusCompleted {
+		t.Errorf("step1 = %q, want completed", byID["runc.step1"].Status)
+	}
+	if byID["runc.step2"].Status != RunStepStatusSkipped {
+		t.Errorf("lost-close step2 = %q, want skipped (run is completed)", byID["runc.step2"].Status)
+	}
+	if byID["runc.step3"].Status != RunStepStatusSkipped {
+		t.Errorf("never-started step3 = %q, want skipped (never started under a completed run)", byID["runc.step3"].Status)
+	}
+}
+
+// TestRunStepsClampsFailedRunToSkipped proves the failure family: a failed run
+// skips its lingering steps, active or never started (the finalizer's sweep
+// closes them skipped), while a recorded step outcome is preserved.
+func TestRunStepsClampsFailedRunToSkipped(t *testing.T) {
+	root := runRootBead("runx", "mol-adopt-pr-v2", "closed")
+	root.Metadata["gc.outcome"] = "fail"
+	s := newRunServer(t,
+		beadCreatedEvent(1, root),
+		beadCreatedEvent(2, runChildBead("runx.step1", "runx", "in_progress", nil)),                                // lost close
+		beadCreatedEvent(3, runChildBead("runx.step2", "runx", "open", nil)),                                       // never started
+		beadCreatedEvent(4, runChildBead("runx.step3", "runx", "closed", map[string]string{"gc.outcome": "fail"})), // real failure
+	)
+	out, err := s.humaHandleRunSteps(context.Background(), &RunStepsInput{
+		CityScope: CityScope{CityName: "test-city"},
+		RunID:     "runx",
+	})
+	if err != nil {
+		t.Fatalf("humaHandleRunSteps error: %v", err)
+	}
+	byID := map[string]RunStep{}
+	for _, st := range out.Body.Steps {
+		byID[st.ID] = st
+	}
+	if byID["runx.step1"].Status != RunStepStatusSkipped {
+		t.Errorf("lost-close step1 = %q, want skipped (run failed)", byID["runx.step1"].Status)
+	}
+	if byID["runx.step2"].Status != RunStepStatusSkipped {
+		t.Errorf("never-started step2 = %q, want skipped", byID["runx.step2"].Status)
+	}
+	if byID["runx.step3"].Status != RunStepStatusFailed {
+		t.Errorf("recorded-failure step3 = %q, want failed (real outcome preserved)", byID["runx.step3"].Status)
+	}
+}
+
+// runChildBeadWithNeeds is runChildBead plus a Needs list, scoped to root
+// "sps-1p12" and status "open" (the only fixture that needs step-order data
+// today — ordering is independent of step status). Kept separate from
+// runChildBead (used by many status-focused tests) so adding Needs support
+// here can't perturb their fixtures.
+func runChildBeadWithNeeds(id string, needs ...string) beads.Bead {
+	b := runChildBead(id, "sps-1p12", "open", nil)
+	b.Needs = needs
+	return b
+}
+
+// TestRunStepsEndpointReturnsTopologicalOrder is the end-to-end regression
+// guard for gascity#4699: GET /runs/{id}/steps returned steps in arbitrary
+// fold order, not the pipeline's actual dependency order. This reproduces
+// the issue's own 9-step repro (declared prep -> author-en -> translate-ro
+// -> feature-pr -> review -> gate-merge-feature -> archive-materialize ->
+// merge-archive -> land) with bead-creation (and therefore fold) order
+// scrambled relative to declaration order, matching what the issue observed
+// on a real graph.v2 run.
+func TestRunStepsEndpointReturnsTopologicalOrder(t *testing.T) {
+	root := runRootBead("sps-1p12", "sps-baseline", "open")
+	s := newRunServer(t,
+		beadCreatedEvent(1, root),
+		beadCreatedEvent(2, runChildBeadWithNeeds("sps-1p12.merge-archive", "sps-1p12.archive-materialize")),
+		beadCreatedEvent(3, runChildBeadWithNeeds("sps-1p12.author-en", "sps-1p12.prep")),
+		beadCreatedEvent(4, runChildBeadWithNeeds("sps-1p12.translate-ro", "sps-1p12.author-en")),
+		beadCreatedEvent(5, runChildBeadWithNeeds("sps-1p12.gate-merge-feature", "sps-1p12.review")),
+		beadCreatedEvent(6, runChildBeadWithNeeds("sps-1p12.archive-materialize", "sps-1p12.gate-merge-feature")),
+		beadCreatedEvent(7, runChildBeadWithNeeds("sps-1p12.feature-pr", "sps-1p12.translate-ro")),
+		beadCreatedEvent(8, runChildBeadWithNeeds("sps-1p12.land", "sps-1p12.merge-archive")),
+		beadCreatedEvent(9, runChildBeadWithNeeds("sps-1p12.review", "sps-1p12.feature-pr")),
+		beadCreatedEvent(10, runChildBeadWithNeeds("sps-1p12.prep")),
+	)
+	out, err := s.humaHandleRunSteps(context.Background(), &RunStepsInput{
+		CityScope: CityScope{CityName: "test-city"},
+		RunID:     "sps-1p12",
+	})
+	if err != nil {
+		t.Fatalf("humaHandleRunSteps error: %v", err)
+	}
+	got := make([]string, len(out.Body.Steps))
+	for i, st := range out.Body.Steps {
+		got[i] = st.ID
+	}
+	want := []string{
+		"sps-1p12.prep", "sps-1p12.author-en", "sps-1p12.translate-ro", "sps-1p12.feature-pr",
+		"sps-1p12.review", "sps-1p12.gate-merge-feature", "sps-1p12.archive-materialize",
+		"sps-1p12.merge-archive", "sps-1p12.land",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("steps = %v, want %v (length mismatch)", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("steps = %v, want %v (diverges at index %d)", got, want, i)
+		}
+	}
+}
+
 // TestRunGetBeyondHistoricalCap guards the false-404 defect: with more completed
 // runs than the projection's historical lane cap, every run must still resolve by
 // id (the single-run path bypasses the list cap via BuildRunLane).
@@ -656,5 +1138,151 @@ func TestRunStepsNotFound(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "run not found") {
 		t.Errorf("error = %q, want run-not-found detail", err.Error())
+	}
+}
+
+// formulaV1RunTOML is a minimal formula-v1 recipe: two plain steps, the second
+// needing the first. It declares no compiler requirement, so it compiles and
+// instantiates as a v1 molecule whatever the formula_v2 flag says.
+const formulaV1RunTOML = `
+formula = "mol-v1-run"
+version = 1
+
+[[steps]]
+id = "load"
+title = "Load context"
+
+[[steps]]
+id = "work"
+title = "Do the work"
+needs = ["load"]
+`
+
+// runEventLog records the bead.* events a caching store emits, in order, as
+// the city event log the run projection folds in production.
+type runEventLog struct {
+	mu   sync.Mutex
+	evts []events.Event
+}
+
+func (l *runEventLog) onChange(eventType, _ string, payload json.RawMessage) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.evts = append(l.evts, events.Event{
+		Seq:     uint64(len(l.evts) + 1),
+		Type:    eventType,
+		Payload: append(json.RawMessage(nil), payload...),
+	})
+}
+
+func (l *runEventLog) snapshot() []events.Event {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]events.Event(nil), l.evts...)
+}
+
+// TestRunsReportFormulaV1Steps pins GET /runs, GET /runs/{id} and
+// GET /runs/{id}/steps for a formula-v1 run built the way production builds
+// one: the formula compiled and instantiated through a caching store, whose
+// bead.* events are the event log the run projection folds. v1 instantiation
+// types each untyped or "task"-typed non-root step "step" and links it to the
+// root by ParentID alone, so the run must list those steps and read active once
+// a step is claimed or closed, instead of pending with no steps.
+func TestRunsReportFormulaV1Steps(t *testing.T) {
+	ctx := context.Background()
+	formulaDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(formulaDir, "mol-v1-run.toml"), []byte(formulaV1RunTOML), 0o644); err != nil {
+		t.Fatalf("write formula: %v", err)
+	}
+	recipe, err := formula.Compile(ctx, "mol-v1-run", []string{formulaDir}, nil)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	eventLog := &runEventLog{}
+	store := beads.NewCachingStoreForTest(beads.NewMemStore(), eventLog.onChange)
+	result, err := molecule.Instantiate(ctx, beadstest.GraphMolecule(store), recipe, molecule.Options{})
+	if err != nil {
+		t.Fatalf("Instantiate: %v", err)
+	}
+	rootID := result.RootID
+	loadID := result.IDMapping["mol-v1-run.load"]
+	workID := result.IDMapping["mol-v1-run.work"]
+	for _, id := range []string{loadID, workID} {
+		b, err := store.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%s): %v", id, err)
+		}
+		if b.Type != "step" || b.ParentID != rootID || b.Metadata[beadmeta.RootBeadIDMetadataKey] != "" {
+			t.Fatalf("step %s: type %q, parent %q, gc.root_bead_id %q; want the formula-v1 step shape: type step, parent %s, no root id",
+				id, b.Type, b.ParentID, b.Metadata[beadmeta.RootBeadIDMetadataKey], rootID)
+		}
+	}
+
+	inProgress := "in_progress"
+	if err := store.Update(loadID, beads.UpdateOpts{Status: &inProgress}); err != nil {
+		t.Fatalf("claim %s: %v", loadID, err)
+	}
+	assertFormulaV1Run(t, eventLog.snapshot(), rootID, map[string]RunStepStatus{
+		loadID: RunStepStatusActive,
+		workID: RunStepStatusPending,
+	})
+
+	if err := store.Close(loadID); err != nil {
+		t.Fatalf("close %s: %v", loadID, err)
+	}
+	assertFormulaV1Run(t, eventLog.snapshot(), rootID, map[string]RunStepStatus{
+		loadID: RunStepStatusCompleted,
+		workID: RunStepStatusPending,
+	})
+}
+
+// assertFormulaV1Run folds evts into a fresh run server and checks that the
+// run rooted at rootID is listed active, with exactly wantSteps as its steps.
+func assertFormulaV1Run(t *testing.T, evts []events.Event, rootID string, wantSteps map[string]RunStepStatus) {
+	t.Helper()
+	ctx := context.Background()
+	s := newRunServer(t, evts...)
+	city := CityScope{CityName: "test-city"}
+
+	list, err := s.humaHandleRunsList(ctx, &RunsListInput{CityScope: city})
+	if err != nil {
+		t.Fatalf("humaHandleRunsList: %v", err)
+	}
+	if len(list.Body.Runs) != 1 || list.Body.Runs[0].RunID != rootID {
+		t.Fatalf("runs = %+v, want only the v1 run %s", list.Body.Runs, rootID)
+	}
+	if got := list.Body.Runs[0].Status; got != RunStatusActive {
+		t.Fatalf("listed run status = %q, want %q once a step has started", got, RunStatusActive)
+	}
+	if got := list.Body.StatusCounts; got != (RunStatusCounts{Active: 1}) {
+		t.Fatalf("status_counts = %+v, want one active run", got)
+	}
+
+	run, err := s.humaHandleRunGet(ctx, &RunGetInput{CityScope: city, RunID: rootID})
+	if err != nil {
+		t.Fatalf("humaHandleRunGet: %v", err)
+	}
+	if run.Body.Status != RunStatusActive {
+		t.Fatalf("run status = %q, want %q", run.Body.Status, RunStatusActive)
+	}
+
+	steps, err := s.humaHandleRunSteps(ctx, &RunStepsInput{CityScope: city, RunID: rootID})
+	if err != nil {
+		t.Fatalf("humaHandleRunSteps: %v", err)
+	}
+	got := make(map[string]RunStepStatus, len(steps.Body.Steps))
+	for _, step := range steps.Body.Steps {
+		if step.Kind != "step" {
+			t.Errorf("step %s kind = %q, want step", step.ID, step.Kind)
+		}
+		got[step.ID] = step.Status
+	}
+	if len(got) != len(wantSteps) {
+		t.Fatalf("steps = %+v, want %v", steps.Body.Steps, wantSteps)
+	}
+	for id, want := range wantSteps {
+		if got[id] != want {
+			t.Fatalf("step %s status = %q, want %q (steps %v)", id, got[id], want, got)
+		}
 	}
 }

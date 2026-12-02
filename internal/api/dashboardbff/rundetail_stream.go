@@ -95,15 +95,16 @@ func (p *Plane) registerRunDetailStream() {
 // committed, commits the event-stream headers, then hands off to
 // serveRunDetailStream for the subscribe + first-frame + push loop.
 func (p *Plane) handleRunDetailStream(w http.ResponseWriter, r *http.Request) {
-	t, ok := p.cityRunTailer(r.PathValue("cityName"))
+	cityName := r.PathValue("cityName")
+	t, ok := p.cityRunTailer(cityName)
 	if !ok {
 		writeError(w, http.StatusNotFound, "unknown city")
 		return
 	}
 	runID := r.PathValue("runId")
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	flusher := findFlusher(w)
+	if flusher == nil {
 		// A ResponseWriter that cannot flush cannot stream; fail closed so the
 		// SPA falls back to the GET + nudge path rather than hanging on a stream
 		// that never delivers a frame.
@@ -129,7 +130,10 @@ func (p *Plane) handleRunDetailStream(w http.ResponseWriter, r *http.Request) {
 		runDetailStreamAfterPrecheck()
 	}
 
-	t.serveRunDetailStream(r.Context(), w, flusher, runID, value)
+	t.serveRunDetailStream(r.Context(), w, flusher, runID, value, func() bool {
+		current, found := p.cityRunTailer(cityName)
+		return found && current == t
+	})
 }
 
 // writeRunDetailStreamHeaders commits the SSE response headers and the 200 status.
@@ -168,6 +172,7 @@ func (t *cityRunTailer) serveRunDetailStream(
 	flusher http.Flusher,
 	runID string,
 	precheckValue runDetailMemoValue,
+	isCurrent func() bool,
 ) {
 	sub := t.subscribe()
 	defer t.unsubscribe(sub)
@@ -178,6 +183,9 @@ func (t *cityRunTailer) serveRunDetailStream(
 		// transient re-read failure just falls back to that value.
 		current = precheckValue
 	}
+	if !isCurrent() {
+		return
+	}
 	lastSent := writeDetailFrame(w, flusher, current)
 
 	heartbeat := time.NewTicker(runDetailStreamHeartbeat)
@@ -186,7 +194,15 @@ func (t *cityRunTailer) serveRunDetailStream(
 		select {
 		case <-ctx.Done():
 			return
+		case <-t.doneCh:
+			// A same-name city rebind replaces this path-bound tailer. End the
+			// stream so the browser reconnects through cityRunTailer and observes
+			// the replacement projection instead of heartbeating stale detail.
+			return
 		case <-heartbeat.C:
+			if !isCurrent() {
+				return
+			}
 			// A comment frame keeps the connection warm without perturbing the
 			// client's rendered detail.
 			if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
@@ -194,6 +210,9 @@ func (t *cityRunTailer) serveRunDetailStream(
 			}
 			flusher.Flush()
 		case <-sub.notify:
+			if !isCurrent() {
+				return
+			}
 			rebuilt, _, rebuildErr := t.detail(ctx, runID)
 			if rebuildErr != nil {
 				// A run that vanished from the fold (rotated out) or a transient
@@ -237,4 +256,25 @@ func frameSeq(detail runproj.FormulaRunDetail) int64 {
 		return detail.SnapshotEventSeq.Seq
 	}
 	return 0
+}
+
+// findFlusher unwraps w to find one that supports http.Flusher. Middleware
+// wrappers commonly embed the http.ResponseWriter interface (not the
+// concrete writer), which promotes only the interface's own methods
+// (Header/Write/WriteHeader) -- not Flush -- so a bare type assertion on the
+// wrapper can fail even though the underlying writer supports it.
+func findFlusher(w http.ResponseWriter) http.Flusher {
+	type unwrapper interface {
+		Unwrap() http.ResponseWriter
+	}
+	for {
+		if f, ok := w.(http.Flusher); ok {
+			return f
+		}
+		if u, ok := w.(unwrapper); ok {
+			w = u.Unwrap()
+			continue
+		}
+		return nil
+	}
 }

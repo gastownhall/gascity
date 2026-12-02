@@ -9,8 +9,10 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/configedit"
+	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/rig"
 	"github.com/gastownhall/gascity/internal/ssrf"
 )
@@ -176,7 +178,7 @@ func TestProvisionRigFromGitRejectsPreexistingPath(t *testing.T) {
 		config.Rig{Name: "taken", Path: existing},
 		"https://example.com/r.git",
 		nil,
-		func(api.RigProvisionManifest) { manifested = true },
+		func(api.RigProvisionManifest) error { manifested = true; return nil },
 	)
 	if err == nil || !errors.Is(err, configedit.ErrValidation) {
 		t.Fatalf("ProvisionRigFromGit preexisting = %v, want a validation error", err)
@@ -202,7 +204,7 @@ func TestProvisionRigFromGitManifestsThenWrapsCloneError(t *testing.T) {
 		config.Rig{Name: "httpfail"},
 		"http://myhost.example/repo.git", // scheme-rejected by git.Clone, no network
 		nil,
-		func(m api.RigProvisionManifest) { manifests = append(manifests, m) },
+		func(m api.RigProvisionManifest) error { manifests = append(manifests, m); return nil },
 	)
 	if err == nil || !errors.Is(err, rig.ErrCloneFailed) {
 		t.Fatalf("ProvisionRigFromGit clone-fail = %v, want wrapped rig.ErrCloneFailed", err)
@@ -210,6 +212,43 @@ func TestProvisionRigFromGitManifestsThenWrapsCloneError(t *testing.T) {
 	// The dir was manifested (record-then-create) before the clone failure.
 	if len(manifests) != 1 || manifests[0].CreatedDir == "" || manifests[0].RigName != "httpfail" {
 		t.Fatalf("manifests = %+v, want one created_dir entry before the clone", manifests)
+	}
+}
+
+// TestProvisionRigFromGitAbortsWhenPreCloneManifestPersistFails locks the C4c
+// fail-closed contract for record-then-create: if durably persisting the
+// created_dir manifest fails BEFORE the clone, ProvisionRigFromGit must abort
+// without cloning. The pre-fix behavior logged the persist error and cloned
+// anyway, creating an un-manifested rig directory that neither the boot sweep
+// nor a re-clone pre-drop could discover — wedging the request_id/name on every
+// retry. The clone is stubbed so no network is touched and the assertion is
+// purely "did we reach the clone".
+func TestProvisionRigFromGitAbortsWhenPreCloneManifestPersistFails(t *testing.T) {
+	origResolver := ssrf.HostResolver
+	ssrf.HostResolver = func(string) ([]net.IP, error) { return []net.IP{net.ParseIP("140.82.112.3")}, nil }
+	defer func() { ssrf.HostResolver = origResolver }()
+
+	cloneCalled := false
+	origClone := rigCloneGit
+	rigCloneGit = func(context.Context, string, string, git.CloneOptions) error {
+		cloneCalled = true
+		return nil
+	}
+	defer func() { rigCloneGit = origClone }()
+
+	cs := &controllerState{cityPath: t.TempDir()}
+	persistErr := errors.New("SetMetadataBatch failed")
+	_, err := cs.ProvisionRigFromGit(context.Background(),
+		config.Rig{Name: "wedge"},
+		"https://example.com/repo.git",
+		nil,
+		func(api.RigProvisionManifest) error { return persistErr },
+	)
+	if err == nil || !errors.Is(err, persistErr) {
+		t.Fatalf("ProvisionRigFromGit with a failing pre-clone manifest = %v, want the persist error", err)
+	}
+	if cloneCalled {
+		t.Fatal("clone ran after the pre-clone manifest persist failed (an un-manifested dir could wedge the name)")
 	}
 }
 
@@ -268,7 +307,7 @@ func TestProvisionRigFromGitRejectsEscapingRelativePath(t *testing.T) {
 		config.Rig{Name: "evil", Path: "../../etc/evil"},
 		"https://example.com/r.git",
 		nil,
-		func(api.RigProvisionManifest) { manifested = true },
+		func(api.RigProvisionManifest) error { manifested = true; return nil },
 	)
 	if err == nil || !errors.Is(err, configedit.ErrValidation) {
 		t.Fatalf("escaping relative path = %v, want a validation error", err)
@@ -310,7 +349,7 @@ func TestProvisionRigFromGitRejectsSymlinkedParent(t *testing.T) {
 		config.Rig{Name: "rig", Path: "link/rig"},
 		"https://example.com/r.git",
 		nil,
-		func(api.RigProvisionManifest) { manifested = true },
+		func(api.RigProvisionManifest) error { manifested = true; return nil },
 	)
 	if err == nil || !errors.Is(err, configedit.ErrValidation) {
 		t.Fatalf("symlinked-parent path = %v, want a validation error", err)
@@ -421,5 +460,55 @@ func TestTeardownPartialRigRefusesOtherRigDatabaseDrop(t *testing.T) {
 	}
 	if len(dropped) != 1 || dropped[0] != "xdb" {
 		t.Fatalf("dropped = %v, want [xdb]", dropped)
+	}
+}
+
+// TestControllerRigSweepReadsTheCityWorkStore pins the boot sweep to the city
+// work store the controller's Stores hands out (typed-stores T6c): on a split
+// city an orphan in_flight rig-create record in the work store is rolled back
+// in place, the same record shape in the binding is left alone, and a
+// controller with no city store sweeps nothing.
+func TestControllerRigSweepReadsTheCityWorkStore(t *testing.T) {
+	cityPath := t.TempDir()
+	if err := (&controllerState{cityPath: cityPath}).sweepOrphanRigProvisions(context.Background()); err != nil {
+		t.Fatalf("sweep with no city store = %v, want nil", err)
+	}
+
+	seedOrphan := func(store beads.Store) string {
+		t.Helper()
+		orphan, err := store.Create(beads.Bead{
+			Title:  "rig-create orphan",
+			Labels: []string{"gc-idem"},
+			Metadata: map[string]string{
+				"gc.idem.kind":     "rig-create",
+				"gc.idem.city":     filepath.Clean(cityPath),
+				"gc.idem.state":    "in_flight",
+				"gc.idem.rig_name": "web",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return orphan.ID
+	}
+	stateOf := func(store beads.Store, id string) string {
+		t.Helper()
+		got, err := store.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.Metadata["gc.idem.state"]
+	}
+	work, binding := beads.NewMemStore(), beads.NewMemStore()
+	inWork, inBinding := seedOrphan(work), seedOrphan(binding)
+	cs := &controllerState{cityPath: cityPath, cityBeadStore: work, storageRoutes: splitRoutes(binding), cfg: &config.City{}}
+	if err := cs.sweepOrphanRigProvisions(context.Background()); err != nil {
+		t.Fatalf("sweep = %v", err)
+	}
+	if state := stateOf(work, inWork); state != "rolled_back" {
+		t.Errorf("the work store's orphan state = %q, want rolled_back: the sweep did not read the city work store", state)
+	}
+	if state := stateOf(binding, inBinding); state != "in_flight" {
+		t.Errorf("the binding's record state = %q, want in_flight: the sweep read the binding", state)
 	}
 }

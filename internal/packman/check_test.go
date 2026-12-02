@@ -18,9 +18,14 @@ func TestCheckInstalledNoRemoteImportsMissingLockOK(t *testing.T) {
 	city := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+	localPack := writeLocalPack(t, `
+[pack]
+name = "local"
+schema = 1
+`)
 
 	report, err := CheckInstalled(city, map[string]config.Import{
-		"local": {Source: "./packs/local"},
+		"local": {Source: localPack},
 	})
 	if err != nil {
 		t.Fatalf("CheckInstalled: %v", err)
@@ -30,6 +35,98 @@ func TestCheckInstalledNoRemoteImportsMissingLockOK(t *testing.T) {
 	}
 	if report.CheckedSources != 0 {
 		t.Fatalf("CheckedSources = %d, want 0", report.CheckedSources)
+	}
+}
+
+// TestCheckInstalledReportsMissingTransitiveLockEntryFromLocalPathSource is
+// the regression for #4525's sibling report (#4523): a local path-source
+// pack's own remote imports must still be walked and checked against the
+// lockfile, even though the local pack itself is never locked. Before the
+// fix, walkImport returned immediately for any non-remote source, so a
+// missing transitive remote import silently read as "Import state OK".
+func TestCheckInstalledReportsMissingTransitiveLockEntryFromLocalPathSource(t *testing.T) {
+	home := t.TempDir()
+	city := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+	localPack := writeLocalPack(t, `
+[pack]
+name = "local"
+schema = 1
+
+[imports.roles]
+source = "https://example.com/roles.git"
+version = "^1.0"
+`)
+
+	report, err := CheckInstalled(city, map[string]config.Import{
+		"local": {Source: localPack},
+	})
+	if err != nil {
+		t.Fatalf("CheckInstalled: %v", err)
+	}
+	assertSingleIssue(t, report, "missing-lock-entry")
+}
+
+// TestCheckInstalledReportsMissingTransitiveLockEntryFromRelativeLocalPathSource
+// is the check-side regression for the relative-source half of #4523: a
+// non-git local pack stored as a city-relative path ("packs/local") must be
+// resolved against the city root, not the process working directory, so its
+// transitive remote imports are still checked against the lockfile. This runs
+// from a foreign cwd; before the fix a cwd-relative read found no pack.toml
+// and the missing transitive entry silently read as "Import state OK".
+func TestCheckInstalledReportsMissingTransitiveLockEntryFromRelativeLocalPathSource(t *testing.T) {
+	home := t.TempDir()
+	city := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+	// Run from a working directory different from the city so a cwd-relative
+	// read of the source would fail to find the pack.
+	t.Chdir(t.TempDir())
+
+	if err := os.MkdirAll(filepath.Join(city, "packs", "local"), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(city, "packs", "local", "pack.toml"), []byte(`
+[pack]
+name = "local"
+schema = 1
+
+[imports.roles]
+source = "https://example.com/roles.git"
+version = "^1.0"
+`), 0o644); err != nil {
+		t.Fatalf("writing local pack.toml: %v", err)
+	}
+
+	report, err := CheckInstalled(city, map[string]config.Import{
+		"local": {Source: filepath.Join("packs", "local")},
+	})
+	if err != nil {
+		t.Fatalf("CheckInstalled: %v", err)
+	}
+	assertSingleIssue(t, report, "missing-lock-entry")
+}
+
+// TestCheckInstalledToleratesMissingLocalPathSourcePack is the check.go
+// sibling of TestSyncLockToleratesMissingLocalPathSourcePack: a local path
+// source that isn't materialized on disk has no transitive imports to
+// discover and must not report an issue -- only a pack.toml that exists but
+// fails to parse is a genuine "invalid-local-pack" problem.
+func TestCheckInstalledToleratesMissingLocalPathSourcePack(t *testing.T) {
+	home := t.TempDir()
+	city := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+
+	report, err := CheckInstalled(city, map[string]config.Import{
+		"local": {Source: filepath.Join(city, "does-not-exist")},
+	})
+	if err != nil {
+		t.Fatalf("CheckInstalled: %v", err)
+	}
+	if report.HasIssues() {
+		t.Fatalf("issues = %#v, want none for an unmaterialized local path source", report.Issues)
 	}
 }
 
@@ -192,7 +289,7 @@ func TestCheckInstalledAcceptsBundledSyntheticCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RepoCachePath: %v", err)
 	}
-	if err := builtinpacks.MaterializeSyntheticRepo(cachePath, commit); err != nil {
+	if err := builtinpacks.MaterializeSyntheticRepo(cachePath, builtinpacks.Repository, commit); err != nil {
 		t.Fatalf("MaterializeSyntheticRepo: %v", err)
 	}
 
@@ -264,7 +361,7 @@ func TestCheckInstalledReportsInvalidSyntheticCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RepoCachePath: %v", err)
 	}
-	if err := builtinpacks.MaterializeSyntheticRepo(cachePath, commit); err != nil {
+	if err := builtinpacks.MaterializeSyntheticRepo(cachePath, builtinpacks.Repository, commit); err != nil {
 		t.Fatalf("MaterializeSyntheticRepo: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(cachePath, "examples", "gastown", "packs", "gastown", "pack.toml"), []byte("tampered"), 0o644); err != nil {
@@ -668,6 +765,19 @@ func assertSingleIssue(t *testing.T, report *CheckReport, code string) {
 	}
 }
 
+// writeLocalPack writes packToml to a fresh temp dir's pack.toml and
+// returns the dir's absolute path — standing in for the already-resolved
+// absolute path `gc import add` writes into city.toml for a local
+// path-source import (resolveImportAddPath in cmd/gc/cmd_import.go).
+func writeLocalPack(t *testing.T, packToml string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "pack.toml"), []byte(packToml), 0o644); err != nil {
+		t.Fatalf("writing local pack.toml: %v", err)
+	}
+	return dir
+}
+
 func writeTestLockfile(t *testing.T, city string, packs map[string]LockedPack) {
 	t.Helper()
 	for source, pack := range packs {
@@ -745,5 +855,120 @@ func markCachedPackDirty(t *testing.T, source, commit string) {
 	}
 	if err := os.WriteFile(filepath.Join(path, ".packman-test-dirty"), []byte("dirty"), 0o644); err != nil {
 		t.Fatalf("WriteFile(.packman-test-dirty): %v", err)
+	}
+}
+
+func TestCheckInstalledAcceptsCleanCacheUnderGitTrace(t *testing.T) {
+	useNeutralGitTestEnv(t)
+	home := t.TempDir()
+	city := t.TempDir()
+	t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+	const source = "https://example.com/tools.git"
+
+	seeded := filepath.Join(t.TempDir(), "seed")
+	head := seedCacheRepo(t, seeded)
+	cachePath, err := RepoCachePath(source, head)
+	if err != nil {
+		t.Fatalf("RepoCachePath: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.Rename(seeded, cachePath); err != nil {
+		t.Fatalf("moving seeded repo into cache: %v", err)
+	}
+	writeTestLockfile(t, city, map[string]LockedPack{
+		source: {Version: "1.0.0", Commit: head},
+	})
+
+	t.Setenv("GIT_TRACE", "1")
+	t.Setenv("GIT_TRACE2_PERF", "1")
+	report, err := CheckInstalled(city, map[string]config.Import{
+		"pack:tools": {Source: source, Version: "^1.0"},
+	})
+	if err != nil {
+		t.Fatalf("CheckInstalled: %v", err)
+	}
+	if len(report.Issues) != 0 {
+		t.Fatalf("CheckInstalled issues = %#v, want none for a clean cache under GIT_TRACE", report.Issues)
+	}
+}
+
+// fakeStatusGitOnPath puts a git stub first and alone on PATH. It answers
+// rev-parse with headCommit and status with the given stdout and stderr,
+// exiting zero. The script uses only shell builtins.
+func fakeStatusGitOnPath(t *testing.T, headCommit, statusStdout, statusStderr string) {
+	t.Helper()
+	binDir := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+for arg in "$@"; do
+	case "$arg" in
+	rev-parse) printf '%%s\n' '%s'; exit 0 ;;
+	status) printf '%%s' '%s'; printf '%%s\n' '%s' >&2; exit 0 ;;
+	esac
+done
+exit 2
+`, headCommit, statusStdout, statusStderr)
+	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+}
+
+func TestCachedRepoChecksFailClosedOnGitStderr(t *testing.T) {
+	const (
+		source     = "https://example.com/tools.git"
+		headCommit = "0123456789abcdef0123456789abcdef01234567"
+		diagnostic = "warning: could not open directory sub/: Permission denied"
+	)
+	requireStatusDiagnostic := func(t *testing.T, msg string) {
+		t.Helper()
+		for _, want := range []string{"git status --porcelain", diagnostic} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("error = %q, want it to contain %q", msg, want)
+			}
+		}
+		if strings.Contains(msg, "local worktree changes") {
+			t.Errorf("error = %q, want stderr not reported as local worktree changes", msg)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		stdout string
+	}{
+		{name: "empty stdout", stdout: ""},
+		{name: "porcelain record", stdout: "?? x\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			city := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("GC_HOME", filepath.Join(home, ".gc"))
+			writeTestLockfile(t, city, map[string]LockedPack{
+				source: {Version: "1.0.0", Commit: headCommit},
+			})
+			stageCachedPackAtCommit(t, source, headCommit, headCommit, "[pack]\nname = \"tools\"\nschema = 1\n")
+			cachePath, err := RepoCachePath(source, headCommit)
+			if err != nil {
+				t.Fatalf("RepoCachePath: %v", err)
+			}
+			fakeStatusGitOnPath(t, headCommit, tc.stdout, diagnostic)
+
+			err = validateCachedRepoCheckout(cachePath, headCommit)
+			if err == nil {
+				t.Fatal("validateCachedRepoCheckout accepted a status that wrote diagnostics")
+			}
+			requireStatusDiagnostic(t, err.Error())
+
+			report, err := CheckInstalled(city, map[string]config.Import{
+				"pack:tools": {Source: source, Version: "^1.0"},
+			})
+			if err != nil {
+				t.Fatalf("CheckInstalled: %v", err)
+			}
+			assertSingleIssue(t, report, "unreadable-cache-git")
+			requireStatusDiagnostic(t, report.Issues[0].Message)
+		})
 	}
 }

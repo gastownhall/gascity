@@ -1,6 +1,8 @@
 package beadmail
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -9,9 +11,21 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/session"
 )
+
+// newTestProvider is the stateless provider over one store serving both the
+// messaging and the sessions class, as a single-store city's store does.
+func newTestProvider(store beads.Store) *Provider {
+	return NewWithStores(beadstest.Mail(store), beadstest.Sessions(store))
+}
+
+// newTestCachedProvider is newTestProvider with the session enumeration cache.
+func newTestCachedProvider(store beads.Store) *Provider {
+	return NewCachedWithStores(beadstest.Mail(store), beadstest.Sessions(store))
+}
 
 // noListScanStore errors when List is called without a filter, proving that
 // Inbox/Count/All use targeted type queries instead of broad scans.
@@ -62,7 +76,7 @@ func (s noCloseAllStore) CloseAll(_ []string, _ map[string]string) (int, error) 
 
 func TestInboxDoesNotCallBroadList(t *testing.T) {
 	base := beads.NewMemStore()
-	p := New(noListScanStore{MemStore: base})
+	p := newTestProvider(noListScanStore{MemStore: base})
 
 	if _, err := p.Send("human", "mayor", "", "targeted"); err != nil {
 		t.Fatal(err)
@@ -79,7 +93,7 @@ func TestInboxDoesNotCallBroadList(t *testing.T) {
 
 func TestMessageCreatedInWispTier(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("human", "mayor", "hello", "body")
 	if err != nil {
@@ -102,9 +116,39 @@ func TestMessageCreatedInWispTier(t *testing.T) {
 	}
 }
 
+func TestProviderWithSessionDirectoryKeepsMessageRowsInMessaging(t *testing.T) {
+	messaging := beads.NewMemStore()
+	sessions := beads.NewMemStore()
+	sessionBead, err := sessions.Create(beads.Bead{
+		Type:   session.BeadType,
+		Labels: []string{session.LabelSession},
+		Metadata: map[string]string{
+			"alias": "split-sender",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewWithSessionDirectory(beadstest.Mail(messaging), session.NewStore(beadstest.Sessions(sessions)))
+	message, err := p.Send("split-sender", sessionBead.ID, "subject", "body")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if _, err := messaging.Get(message.ID); err != nil {
+		t.Fatalf("message not in Messaging store: %v", err)
+	}
+	rows, err := sessions.List(beads.ListQuery{Type: messageBeadType, IncludeClosed: true, AllowScan: true})
+	if err != nil {
+		t.Fatalf("list messages in Sessions store: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("message rows leaked to Sessions store: %#v", rows)
+	}
+}
+
 func TestInboxUsesSingleBothTierMessageScanAcrossRoutes(t *testing.T) {
 	store := &messageListProbeStore{MemStore: beads.NewMemStore()}
-	p := New(store)
+	p := newTestProvider(store)
 
 	sessionBead, err := store.Create(beads.Bead{
 		Type:   session.BeadType,
@@ -164,7 +208,7 @@ func TestInboxBypassesPrimedCacheForFreshMessages(t *testing.T) {
 		t.Fatalf("Create message in backing store: %v", err)
 	}
 
-	msgs, err := New(cache).Inbox("mayor")
+	msgs, err := newTestProvider(cache).Inbox("mayor")
 	if err != nil {
 		t.Fatalf("Inbox: %v", err)
 	}
@@ -175,7 +219,7 @@ func TestInboxBypassesPrimedCacheForFreshMessages(t *testing.T) {
 
 func TestInboxIncludesEphemeralMessages(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 	recipient := "agent-a"
 
 	ephemeral, err := store.Create(beads.Bead{
@@ -202,7 +246,7 @@ func TestInboxIncludesEphemeralMessages(t *testing.T) {
 
 func TestInboxRecipientsDedupesRoutesAndReadFiltering(t *testing.T) {
 	store := &messageListProbeStore{MemStore: beads.NewMemStore()}
-	p := New(store)
+	p := newTestProvider(store)
 
 	sessionBead, err := store.Create(beads.Bead{
 		Type:   session.BeadType,
@@ -247,7 +291,7 @@ func TestInboxRecipientsDedupesRoutesAndReadFiltering(t *testing.T) {
 
 func TestInboxRecipientsEmptyReturnsAllUnreadMessages(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	if _, err := p.Send("human", "mayor", "", "one"); err != nil {
 		t.Fatalf("Send mayor: %v", err)
@@ -289,7 +333,7 @@ func TestCheckDoesNotUseMessageLabelSupplement(t *testing.T) {
 		}
 		return nil, errors.New("unexpected command: " + cmd)
 	}
-	p := New(beads.NewBdStore(t.TempDir(), runner))
+	p := newTestProvider(beads.NewBdStore(t.TempDir(), runner))
 
 	msgs, err := p.Check("mayor")
 	if err != nil {
@@ -319,14 +363,22 @@ func TestCheckUsesSingleAssigneeMessageScanForSlashRecipient(t *testing.T) {
 			messageListCalls++
 			return []byte(`[{"id":"msg-w","title":"hello","description":"body","status":"open","issue_type":"message","assignee":"gascity/workflows.codex-max","from":"human","created_at":"2026-01-02T03:04:05Z","ephemeral":true}]`), nil
 		case strings.Contains(cmd, "bd query --json"):
-			if strings.Contains(cmd, recipient) {
-				t.Fatalf("slash recipient leaked into supplemental wisp query: %s", cmd)
+			// A slash recipient is not a bare bd query token; it must reach
+			// the wisp query as a quoted predicate, not be dropped (which
+			// would read every open ephemeral message).
+			if strings.Contains(cmd, "type=message") && !strings.Contains(cmd, `assignee="`+recipient+`"`) {
+				t.Fatalf("supplemental wisp query = %s, want quoted assignee=%q predicate", cmd, recipient)
+			}
+			// The session-alias lookup may carry the recipient as a quoted
+			// metadata value; it must never appear as a bare clause value.
+			if strings.Contains(cmd, "="+recipient) {
+				t.Fatalf("slash recipient leaked bare into supplemental wisp query: %s", cmd)
 			}
 			return []byte(`[]`), nil
 		}
 		return nil, errors.New("unexpected command: " + cmd)
 	}
-	p := New(beads.NewBdStore(t.TempDir(), runner))
+	p := newTestProvider(beads.NewBdStore(t.TempDir(), runner))
 
 	msgs, err := p.Check(recipient)
 	if err != nil {
@@ -359,7 +411,7 @@ func TestCheckUsesSingleBothTierBdMessageScan(t *testing.T) {
 		}
 		return nil, errors.New("unexpected command: " + cmd)
 	}
-	p := New(beads.NewBdStore(t.TempDir(), runner))
+	p := newTestProvider(beads.NewBdStore(t.TempDir(), runner))
 
 	msgs, err := p.Check("mayor")
 	if err != nil {
@@ -375,7 +427,7 @@ func TestCheckUsesSingleBothTierBdMessageScan(t *testing.T) {
 
 func TestMessageQueriesUseBothTiers(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	wisp, err := store.Create(beads.Bead{
 		Title:       "wisp status",
@@ -445,7 +497,7 @@ func hasMailMessageID(messages []mail.Message, id string) bool {
 
 func TestCountDoesNotCallBroadList(t *testing.T) {
 	base := beads.NewMemStore()
-	p := New(noListScanStore{MemStore: base})
+	p := newTestProvider(noListScanStore{MemStore: base})
 
 	if _, err := p.Send("human", "mayor", "", "count me"); err != nil {
 		t.Fatal(err)
@@ -462,7 +514,7 @@ func TestCountDoesNotCallBroadList(t *testing.T) {
 
 func TestAllDoesNotCallBroadList(t *testing.T) {
 	base := beads.NewMemStore()
-	p := New(noListScanStore{MemStore: base})
+	p := newTestProvider(noListScanStore{MemStore: base})
 
 	if _, err := p.Send("human", "mayor", "", "all msg"); err != nil {
 		t.Fatal(err)
@@ -481,7 +533,7 @@ func TestAllDoesNotCallBroadList(t *testing.T) {
 
 func TestCountEmptyRecipient(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	if _, err := p.Send("human", "mayor", "", "msg1"); err != nil {
 		t.Fatal(err)
@@ -501,7 +553,7 @@ func TestCountEmptyRecipient(t *testing.T) {
 
 func TestAllEmptyRecipient(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	if _, err := p.Send("human", "mayor", "", "msg1"); err != nil {
 		t.Fatal(err)
@@ -523,7 +575,7 @@ func TestAllEmptyRecipient(t *testing.T) {
 
 func TestSend(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	m, err := p.Send("human", "mayor", "Hello", "hello there")
 	if err != nil {
@@ -569,7 +621,7 @@ func TestSend(t *testing.T) {
 
 func TestSendStoresStableSessionRouteWithoutChangingDisplaySender(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sender, err := store.Create(beads.Bead{
 		Type:   session.BeadType,
@@ -608,7 +660,7 @@ func TestSendStoresStableSessionRouteWithoutChangingDisplaySender(t *testing.T) 
 
 func TestReplyUsesStoredSenderSessionIDAfterAliasRename(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sender, err := store.Create(beads.Bead{
 		Type:   session.BeadType,
@@ -674,7 +726,7 @@ func TestReplyUsesStoredSenderSessionIDAfterAliasRename(t *testing.T) {
 
 func TestSendFallsBackToLiteralSenderWhenSessionIdentifierIsAmbiguous(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	for i := 0; i < 2; i++ {
 		if _, err := store.Create(beads.Bead{
@@ -706,7 +758,7 @@ func TestSendFallsBackToLiteralSenderWhenSessionIdentifierIsAmbiguous(t *testing
 
 func TestInboxFallsBackToLiteralRecipientWhenSessionIdentifierIsAmbiguous(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	for i := 0; i < 2; i++ {
 		if _, err := store.Create(beads.Bead{
@@ -734,7 +786,7 @@ func TestInboxFallsBackToLiteralRecipientWhenSessionIdentifierIsAmbiguous(t *tes
 }
 
 func TestSendRejectsEmptyRecipient(t *testing.T) {
-	p := New(beads.NewMemStore())
+	p := newTestProvider(beads.NewMemStore())
 	if _, err := p.Send("human", "", "subject", "body"); err == nil {
 		t.Fatal("Send with empty recipient should error")
 	}
@@ -742,7 +794,7 @@ func TestSendRejectsEmptyRecipient(t *testing.T) {
 
 func TestGetRejectsNonMessageType(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	b, err := store.Create(beads.Bead{Title: "task", Type: "task"})
 	if err != nil {
@@ -761,11 +813,188 @@ func TestGetRejectsNonMessageType(t *testing.T) {
 	}
 }
 
+// TestIDAddressedOpsRejectNonMessageType covers gascity#8200: Read,
+// MarkRead, MarkUnread and Reply loaded an arbitrary bead ID and mutated its
+// mail labels/metadata without the type check Get already enforced. Every
+// ID-addressed op must reject a non-message bead and leave it unmutated,
+// matching Get's existing boundary.
+func TestIDAddressedOpsRejectNonMessageType(t *testing.T) {
+	// clearType blanks a bead's Type after creation: MemStore.Create
+	// defaults an empty Type to "task", so the empty-type case would
+	// otherwise just repeat the task case.
+	clearType := func(t *testing.T, store beads.Store, id string) beads.Bead {
+		t.Helper()
+		empty := ""
+		if err := store.Update(id, beads.UpdateOpts{Type: &empty}); err != nil {
+			t.Fatal(err)
+		}
+		b, err := store.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.Type != "" {
+			t.Fatalf("fixture: untyped bead has Type %q, want empty (MemStore.Create defaults it)", b.Type)
+		}
+		return b
+	}
+
+	newNonMessageBeads := func(t *testing.T, store beads.Store) (task, untyped beads.Bead) {
+		t.Helper()
+		var err error
+		task, err = store.Create(beads.Bead{Title: "task", Type: "task"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		untyped, err = store.Create(beads.Bead{Title: "legacy"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		untyped = clearType(t, store, untyped.ID)
+		return task, untyped
+	}
+
+	assertUnmutated := func(t *testing.T, store beads.Store, id string, wantLabels []string, wantMeta map[string]string) {
+		t.Helper()
+		got, err := store.Get(id)
+		if err != nil {
+			t.Fatalf("reload %s: %v", id, err)
+		}
+		if len(got.Labels) != len(wantLabels) {
+			t.Errorf("bead %s labels = %#v, want %#v (operation mutated a non-message bead)", id, got.Labels, wantLabels)
+		}
+		for _, l := range wantLabels {
+			if !hasLabel(got.Labels, l) {
+				t.Errorf("bead %s lost expected label %q", id, l)
+			}
+		}
+		for k, want := range wantMeta {
+			if got.Metadata[k] != want {
+				t.Errorf("bead %s metadata[%q] = %q, want %q (operation mutated a non-message bead)", id, k, got.Metadata[k], want)
+			}
+		}
+		if _, hasMailRead := got.Metadata["mail.read"]; hasMailRead && wantMeta["mail.read"] == "" {
+			t.Errorf("bead %s acquired mail.read metadata it should not have", id)
+		}
+	}
+
+	t.Run("Read", func(t *testing.T) {
+		store := beads.NewMemStore()
+		p := newTestProvider(store)
+		task, untyped := newNonMessageBeads(t, store)
+
+		if _, err := p.Read(task.ID); err == nil {
+			t.Error("Read should reject non-message bead (Type=task)")
+		}
+		assertUnmutated(t, store, task.ID, nil, nil)
+
+		if _, err := p.Read(untyped.ID); err == nil {
+			t.Error("Read should reject bead with empty type")
+		}
+		assertUnmutated(t, store, untyped.ID, nil, nil)
+	})
+
+	t.Run("MarkRead", func(t *testing.T) {
+		store := beads.NewMemStore()
+		p := newTestProvider(store)
+		task, untyped := newNonMessageBeads(t, store)
+
+		if err := p.MarkRead(task.ID); err == nil {
+			t.Error("MarkRead should reject non-message bead (Type=task)")
+		}
+		assertUnmutated(t, store, task.ID, nil, nil)
+
+		if err := p.MarkRead(untyped.ID); err == nil {
+			t.Error("MarkRead should reject bead with empty type")
+		}
+		assertUnmutated(t, store, untyped.ID, nil, nil)
+	})
+
+	t.Run("MarkUnread", func(t *testing.T) {
+		// Seed as already-"read" so an unexpected mutation (removing the
+		// label, flipping mail.read to "false") is visible.
+		store := beads.NewMemStore()
+		p := newTestProvider(store)
+		task, err := store.Create(beads.Bead{
+			Title:    "task",
+			Type:     "task",
+			Labels:   []string{"read"},
+			Metadata: map[string]string{"mail.read": "true"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		untyped, err := store.Create(beads.Bead{
+			Title:    "legacy",
+			Labels:   []string{"read"},
+			Metadata: map[string]string{"mail.read": "true"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		untyped = clearType(t, store, untyped.ID)
+
+		if err := p.MarkUnread(task.ID); err == nil {
+			t.Error("MarkUnread should reject non-message bead (Type=task)")
+		}
+		assertUnmutated(t, store, task.ID, []string{"read"}, map[string]string{"mail.read": "true"})
+
+		if err := p.MarkUnread(untyped.ID); err == nil {
+			t.Error("MarkUnread should reject bead with empty type")
+		}
+		assertUnmutated(t, store, untyped.ID, []string{"read"}, map[string]string{"mail.read": "true"})
+	})
+
+	t.Run("Reply", func(t *testing.T) {
+		// Reply does not mutate the original bead; the vulnerability is that
+		// it fabricates a new reply bead addressed to a non-message id. Give
+		// each non-message bead a From so sender-resolution succeeds
+		// unconditionally (from == "human" short-circuits resolveSenderRoute
+		// regardless of p.sessions), which is what let the bug through before:
+		// without that, the pre-fix code could reject for the unrelated
+		// "no sender to reply to" reason and mask whether the type guard ran.
+		store := beads.NewMemStore()
+		p := newTestProvider(store)
+		task, err := store.Create(beads.Bead{Title: "task", Type: "task", From: "someone"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		untyped, err := store.Create(beads.Bead{Title: "legacy", From: "someone"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		untyped = clearType(t, store, untyped.ID)
+
+		countOpen := func() int {
+			open, err := store.ListOpen()
+			if err != nil {
+				t.Fatalf("ListOpen: %v", err)
+			}
+			return len(open)
+		}
+
+		before := countOpen()
+		if _, err := p.Reply(task.ID, "human", "", "body"); err == nil {
+			t.Error("Reply should reject non-message bead (Type=task)")
+		}
+		if after := countOpen(); after != before {
+			t.Errorf("Reply to non-message bead created %d bead(s) (open count %d -> %d)", after-before, before, after)
+		}
+
+		before = countOpen()
+		if _, err := p.Reply(untyped.ID, "human", "", "body"); err == nil {
+			t.Error("Reply should reject bead with empty type")
+		}
+		if after := countOpen(); after != before {
+			t.Errorf("Reply to empty-type bead created %d bead(s) (open count %d -> %d)", after-before, before, after)
+		}
+	})
+}
+
 // --- Inbox ---
 
 func TestInboxEmpty(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	msgs, err := p.Inbox("mayor")
 	if err != nil {
@@ -778,7 +1007,7 @@ func TestInboxEmpty(t *testing.T) {
 
 func TestInboxFilters(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	// Message to mayor.
 	if _, err := p.Send("human", "mayor", "", "for mayor"); err != nil {
@@ -805,7 +1034,7 @@ func TestInboxFilters(t *testing.T) {
 
 func TestInboxExcludesRead(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	m, err := p.Send("human", "mayor", "", "will be read")
 	if err != nil {
@@ -829,7 +1058,7 @@ func TestInboxExcludesRead(t *testing.T) {
 
 func TestGet(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("human", "mayor", "Subject", "body")
 	if err != nil {
@@ -853,7 +1082,7 @@ func TestGet(t *testing.T) {
 
 func TestGetNotFound(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	_, err := p.Get("gc-999")
 	if err == nil {
@@ -865,7 +1094,7 @@ func TestGetNotFound(t *testing.T) {
 
 func TestRead(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("human", "mayor", "Sub", "read me")
 	if err != nil {
@@ -898,7 +1127,7 @@ func TestRead(t *testing.T) {
 
 func TestReadDoesNotClose(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("human", "mayor", "", "still accessible")
 	if err != nil {
@@ -922,7 +1151,7 @@ func TestReadDoesNotClose(t *testing.T) {
 
 func TestReadAlreadyRead(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("human", "mayor", "", "old news")
 	if err != nil {
@@ -943,7 +1172,7 @@ func TestReadAlreadyRead(t *testing.T) {
 
 func TestReadNotFound(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	_, err := p.Read("gc-999")
 	if err == nil {
@@ -955,7 +1184,7 @@ func TestReadNotFound(t *testing.T) {
 
 func TestMarkReadMarkUnread(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("human", "mayor", "", "toggle me")
 	if err != nil {
@@ -991,7 +1220,7 @@ func TestMarkReadMarkUnread(t *testing.T) {
 
 func TestArchive(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("human", "mayor", "", "dismiss me")
 	if err != nil {
@@ -1002,14 +1231,254 @@ func TestArchive(t *testing.T) {
 		t.Fatalf("Archive: %v", err)
 	}
 
-	if _, err := store.Get(sent.ID); !errors.Is(err, beads.ErrNotFound) {
-		t.Fatalf("store.Get(%s) err = %v, want ErrNotFound", sent.ID, err)
+	b, err := store.Get(sent.ID)
+	if err != nil {
+		t.Fatalf("store.Get(%s) after Archive: %v (want bead retained)", sent.ID, err)
 	}
+	if b.Status != "closed" {
+		t.Errorf("bead status = %q, want \"closed\"", b.Status)
+	}
+	if b.Description != "dismiss me" {
+		t.Errorf("bead body = %q, want \"dismiss me\"", b.Description)
+	}
+}
+
+// TestArchiveUnreadMarksReadFirst covers archiving an unread
+// message marks it read before closing it, so the dismissed message is not
+// left unread forever (the read-gated retention sweep never reclaims unread
+// mail). Both the by-id and the filtered archive paths do it.
+func TestArchiveUnreadMarksReadFirst(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+	byID, err := p.Send("human", "mayor", "", "archive by id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Send("human", "mayor", "noise: filtered", "archive by filter"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Archive(byID.ID); err != nil {
+		t.Fatalf("Archive: %v", err)
+	}
+	_, results, err := p.ArchiveMatching(ArchiveFilter{Recipients: []string{"mayor"}, SubjectPrefix: "noise:", Limit: 10})
+	if err != nil {
+		t.Fatalf("ArchiveMatching: %v", err)
+	}
+	if len(results) != 1 || results[0].Err != nil {
+		t.Fatalf("ArchiveMatching results = %+v, want one success", results)
+	}
+
+	for _, id := range []string{byID.ID, results[0].ID} {
+		b, err := store.Get(id)
+		if err != nil {
+			t.Fatalf("store.Get(%s): %v", id, err)
+		}
+		if b.Status != "closed" {
+			t.Errorf("%s status = %q, want closed", id, b.Status)
+		}
+		if !hasLabel(b.Labels, "read") || b.Metadata[mail.ReadMetadataKey] != "true" {
+			t.Errorf("%s labels = %v, mail.read = %q; want read before archive", id, b.Labels, b.Metadata[mail.ReadMetadataKey])
+		}
+	}
+}
+
+// TestArchiveUnreadReadWriteFailureLeavesMessageOpen covers the mark-read
+// write archive makes before it closes an unread message: when that write
+// fails, Archive reports it and never closes the message, so it stays in the
+// inbox rather than being archived unread.
+func TestArchiveUnreadReadWriteFailureLeavesMessageOpen(t *testing.T) {
+	store := &writeCountingStore{readCountingStore: &readCountingStore{MemStore: beads.NewMemStore()}}
+	p := newTestProvider(store)
+	m, err := p.Send("human", "mayor", "", "archive me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.updateErr = errors.New("read write refused")
+
+	if err := p.Archive(m.ID); err == nil || !strings.Contains(err.Error(), "read write refused") {
+		t.Fatalf("Archive = %v, want the read-write failure reported", err)
+	}
+	if store.closes != 0 {
+		t.Errorf("Close calls = %d, want 0 after the read write failed", store.closes)
+	}
+	b, err := store.MemStore.Get(m.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if b.Status != "open" {
+		t.Errorf("status after a failed read write = %q, want open", b.Status)
+	}
+}
+
+func TestArchiveRepairsOpenMessageMissingFromDirectLookup(t *testing.T) {
+	store := beads.NewMemStore()
+	cs := beads.NewCachingStoreForTest(store, nil)
+	if err := cs.Prime(context.Background()); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	sender := newTestProvider(store)
+	sent, err := sender.Send("human", "worker", "", "dismiss me")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant a stale tombstone: the cache believes the bead is deleted while
+	// it is still open in the backing store.
+	stale, err := store.Get(sent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs.ApplyEvent("bead.deleted", payload)
+	if _, err := cs.Get(sent.ID); !errors.Is(err, beads.ErrNotFound) {
+		t.Fatalf("precondition: cached Get error = %v, want ErrNotFound", err)
+	}
+
+	p := newTestProvider(cs)
+	if err := p.Archive(sent.ID); err != nil {
+		t.Fatalf("Archive: %v", err)
+	}
+
+	b, err := store.Get(sent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Status != "closed" {
+		t.Errorf("bead status = %q, want closed", b.Status)
+	}
+	open, err := store.List(beads.ListQuery{Status: "open", Assignee: "worker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(open) != 0 {
+		t.Errorf("open assigned beads = %v, want none", open)
+	}
+	inbox, err := p.Inbox("worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inbox) != 0 {
+		t.Errorf("unread inbox = %v, want none", inbox)
+	}
+}
+
+// TestLegacyClosedMessageBeadTreatedAsRemoved covers the upgrade path for a
+// store written by an earlier release that archived a message by closing its
+// bead instead of deleting it. The eager-delete archive contract says an
+// archived message is gone from every view, so a leftover closed
+// Type=="message" bead must not stay readable or mutable through the direct-ID
+// operations or thread lookup, while explicit Archive must still delete it.
+func TestLegacyClosedMessageBeadTreatedAsRemoved(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+
+	legacy, err := p.Send("alice", "bob", "legacy", "closed by an old release")
+	if err != nil {
+		t.Fatalf("Send legacy: %v", err)
+	}
+	reply, err := p.Reply(legacy.ID, "bob", "RE: legacy", "still here")
+	if err != nil {
+		t.Fatalf("Reply before close: %v", err)
+	}
+	survivor, err := p.Send("alice", "bob", "survivor", "keep me")
+	if err != nil {
+		t.Fatalf("Send survivor: %v", err)
+	}
+
+	// Simulate the legacy archive: close the bead in place instead of deleting
+	// it, exactly what a close-on-archive release left behind.
+	if err := store.Close(legacy.ID); err != nil {
+		t.Fatalf("store.Close(legacy): %v", err)
+	}
+
+	// Direct-ID operations must treat the closed legacy bead as removed.
+	if _, err := p.Get(legacy.ID); !errors.Is(err, mail.ErrNotFound) {
+		t.Errorf("Get(legacy closed) error = %v, want ErrNotFound", err)
+	}
+	if _, err := p.Read(legacy.ID); !errors.Is(err, mail.ErrNotFound) {
+		t.Errorf("Read(legacy closed) error = %v, want ErrNotFound", err)
+	}
+	if err := p.MarkRead(legacy.ID); !errors.Is(err, mail.ErrNotFound) {
+		t.Errorf("MarkRead(legacy closed) error = %v, want ErrNotFound", err)
+	}
+	if err := p.MarkUnread(legacy.ID); !errors.Is(err, mail.ErrNotFound) {
+		t.Errorf("MarkUnread(legacy closed) error = %v, want ErrNotFound", err)
+	}
+	if _, err := p.Reply(legacy.ID, "bob", "too late", "must not create"); !errors.Is(err, mail.ErrNotFound) {
+		t.Errorf("Reply(legacy closed) error = %v, want ErrNotFound", err)
+	}
+
+	// List views already gate on open status; assert bob no longer sees the
+	// legacy message, only the survivor.
+	inbox, err := p.Inbox("bob")
+	if err != nil {
+		t.Fatalf("Inbox: %v", err)
+	}
+	if got := messageIDsOf(inbox); len(got) != 1 || got[0] != survivor.ID {
+		t.Errorf("Inbox(bob) = %v, want [%s]", got, survivor.ID)
+	}
+	total, unread, err := p.Count("bob")
+	if err != nil {
+		t.Fatalf("Count: %v", err)
+	}
+	if total != 1 || unread != 1 {
+		t.Errorf("Count(bob) = (%d, %d), want (1, 1)", total, unread)
+	}
+
+	// Thread lookup must exclude the closed legacy bead but keep the open reply,
+	// whether addressed by the stable thread ID or the removed message's own ID.
+	byThreadID, err := p.Thread(legacy.ThreadID)
+	if err != nil {
+		t.Fatalf("Thread(stable ID): %v", err)
+	}
+	if got := messageIDsOf(byThreadID); len(got) != 1 || got[0] != reply.ID {
+		t.Errorf("Thread(stable ID) = %v, want [%s]", got, reply.ID)
+	}
+	byRemovedID, err := p.Thread(legacy.ID)
+	if err != nil {
+		t.Fatalf("Thread(removed ID): %v", err)
+	}
+	for _, m := range byRemovedID {
+		if m.ID == legacy.ID {
+			t.Errorf("Thread(removed ID) returned removed message %q", legacy.ID)
+		}
+	}
+
+	// Archiving an already-closed legacy message is idempotent (ErrAlreadyArchived)
+	// and must NOT destroy the store row: #4422 forbids store.Delete on any archive
+	// path, including legacy cleanup. The bead stays retained and recoverable via
+	// bd show / store.Get, while remaining removed from every mail view (asserted
+	// above). View-removal (#4350) and store-retention (#4422) are orthogonal.
+	if err := p.Archive(legacy.ID); !errors.Is(err, mail.ErrAlreadyArchived) {
+		t.Errorf("Archive(legacy closed) error = %v, want ErrAlreadyArchived", err)
+	}
+	retained, err := store.Get(legacy.ID)
+	if err != nil {
+		t.Fatalf("store.Get(legacy) after Archive: %v (want bead retained, not deleted)", err)
+	}
+	if retained.Status != "closed" {
+		t.Errorf("legacy bead status after Archive = %q, want \"closed\"", retained.Status)
+	}
+	if retained.Description != "closed by an old release" {
+		t.Errorf("legacy bead body after Archive = %q, want retained", retained.Description)
+	}
+}
+
+func messageIDsOf(msgs []mail.Message) []string {
+	ids := make([]string, len(msgs))
+	for i, m := range msgs {
+		ids[i] = m.ID
+	}
+	return ids
 }
 
 func TestArchiveCandidatesUseBothTiers(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	wisp, err := store.Create(beads.Bead{
 		Title:       "dismiss wisp",
@@ -1041,7 +1510,7 @@ func TestArchiveCandidatesUseBothTiers(t *testing.T) {
 
 func TestArchiveNonMessage(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	// Create a task bead (not a message).
 	b, err := store.Create(beads.Bead{Title: "a task"})
@@ -1057,7 +1526,7 @@ func TestArchiveNonMessage(t *testing.T) {
 
 func TestArchiveAlreadyClosed(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("human", "mayor", "", "old")
 	if err != nil {
@@ -1065,19 +1534,24 @@ func TestArchiveAlreadyClosed(t *testing.T) {
 	}
 	store.Close(sent.ID) //nolint:errcheck
 
-	// Archiving already-closed message returns ErrAlreadyArchived.
+	// Archiving an already-closed message returns ErrAlreadyArchived without
+	// deleting the bead (idempotent, body retained).
 	err = p.Archive(sent.ID)
 	if !errors.Is(err, mail.ErrAlreadyArchived) {
 		t.Errorf("Archive already closed: got %v, want ErrAlreadyArchived", err)
 	}
-	if _, err := store.Get(sent.ID); !errors.Is(err, beads.ErrNotFound) {
-		t.Fatalf("store.Get(%s) err = %v, want ErrNotFound", sent.ID, err)
+	b, getErr := store.Get(sent.ID)
+	if getErr != nil {
+		t.Fatalf("store.Get(%s) after Archive of closed bead: %v (want bead retained)", sent.ID, getErr)
+	}
+	if b.Status != "closed" {
+		t.Errorf("bead status = %q, want \"closed\"", b.Status)
 	}
 }
 
 func TestArchiveAlreadyDeleted(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("human", "mayor", "", "old")
 	if err != nil {
@@ -1095,7 +1569,7 @@ func TestArchiveAlreadyDeleted(t *testing.T) {
 
 func TestArchiveNotFound(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	err := p.Archive("gc-999")
 	if !errors.Is(err, mail.ErrAlreadyArchived) {
@@ -1103,9 +1577,9 @@ func TestArchiveNotFound(t *testing.T) {
 	}
 }
 
-func TestArchiveReadAfterDeleteReturnsNotFound(t *testing.T) {
+func TestArchiveRetainsBodyReadableAfterClose(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("human", "mayor", "", "dismiss me")
 	if err != nil {
@@ -1115,14 +1589,30 @@ func TestArchiveReadAfterDeleteReturnsNotFound(t *testing.T) {
 		t.Fatalf("Archive: %v", err)
 	}
 
-	if _, err := p.Get(sent.ID); !errors.Is(err, beads.ErrNotFound) {
-		t.Fatalf("Get(%s) err = %v, want ErrNotFound", sent.ID, err)
+	// #4422 guarantees the row is RETAINED at the store, not destroyed — the fix
+	// is that Archive closes instead of store.Delete. Recovery is via bd show /
+	// store.Get, NOT the mail API: p.Get correctly hides an archived message per
+	// #4350's view contract (isRemovedMessageBead). Assert the durability claim at
+	// the layer that actually carries it.
+	b, err := store.Get(sent.ID)
+	if err != nil {
+		t.Fatalf("store.Get(%s) after Archive: %v (want body retained)", sent.ID, err)
+	}
+	if b.Status != "closed" {
+		t.Errorf("archived bead status = %q, want \"closed\"", b.Status)
+	}
+	if b.Description != "dismiss me" {
+		t.Errorf("archived bead body = %q, want \"dismiss me\"", b.Description)
+	}
+	// And it stays hidden from the mail API, like every archived message.
+	if _, err := p.Get(sent.ID); !errors.Is(err, mail.ErrNotFound) {
+		t.Errorf("p.Get after Archive err = %v, want ErrNotFound (hidden from mail views)", err)
 	}
 }
 
-func TestArchiveManyDeletesImmediately(t *testing.T) {
+func TestArchiveManyClosesAndRetains(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	a, err := p.Send("human", "mayor", "", "first")
 	if err != nil {
@@ -1143,15 +1633,19 @@ func TestArchiveManyDeletesImmediately(t *testing.T) {
 		}
 	}
 	for _, id := range []string{a.ID, b.ID} {
-		if _, err := store.Get(id); !errors.Is(err, beads.ErrNotFound) {
-			t.Fatalf("store.Get(%s) err = %v, want ErrNotFound", id, err)
+		bead, err := store.Get(id)
+		if err != nil {
+			t.Fatalf("store.Get(%s) after ArchiveMany: %v (want bead retained)", id, err)
+		}
+		if bead.Status != "closed" {
+			t.Errorf("bead %s status = %q, want \"closed\"", id, bead.Status)
 		}
 	}
 }
 
 func TestArchiveManyReportsPerIDResults(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	a, err := p.Send("human", "mayor", "", "first")
 	if err != nil {
@@ -1183,8 +1677,12 @@ func TestArchiveManyReportsPerIDResults(t *testing.T) {
 		t.Errorf("results[2].Err = %v, want nil", results[2].Err)
 	}
 	for _, id := range []string{a.ID, b.ID} {
-		if _, err := store.Get(id); !errors.Is(err, beads.ErrNotFound) {
-			t.Fatalf("store.Get(%s) err = %v, want ErrNotFound", id, err)
+		bead, err := store.Get(id)
+		if err != nil {
+			t.Fatalf("store.Get(%s) after ArchiveMany: %v (want bead retained)", id, err)
+		}
+		if bead.Status != "closed" {
+			t.Errorf("bead %s status = %q, want \"closed\"", id, bead.Status)
 		}
 	}
 	if _, err := store.Get(task.ID); err != nil {
@@ -1192,9 +1690,41 @@ func TestArchiveManyReportsPerIDResults(t *testing.T) {
 	}
 }
 
+// TestArchiveDoubleArchiveRetainsBody guards the edge case where the same
+// message is archived twice: the second call must NOT delete the bead (which
+// is now "closed" after the first call hits the closed-branch and returns
+// ErrAlreadyArchived without mutating it).
+func TestArchiveDoubleArchiveRetainsBody(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+
+	sent, err := p.Send("human", "mayor", "", "archive twice")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.Archive(sent.ID); err != nil {
+		t.Fatalf("first Archive: %v", err)
+	}
+	if err := p.Archive(sent.ID); !errors.Is(err, mail.ErrAlreadyArchived) {
+		t.Fatalf("second Archive: err = %v, want ErrAlreadyArchived", err)
+	}
+
+	b, err := store.Get(sent.ID)
+	if err != nil {
+		t.Fatalf("store.Get(%s) after double Archive: %v (want bead retained)", sent.ID, err)
+	}
+	if b.Status != "closed" {
+		t.Errorf("bead status after double Archive = %q, want \"closed\"", b.Status)
+	}
+	if b.Description != "archive twice" {
+		t.Errorf("bead body after double Archive = %q, want \"archive twice\"", b.Description)
+	}
+}
+
 func TestArchiveManyDoesNotUseCloseAll(t *testing.T) {
 	store := noCloseAllStore{MemStore: beads.NewMemStore(), t: t}
-	p := New(store)
+	p := newTestProvider(store)
 
 	a, err := p.Send("human", "mayor", "", "first")
 	if err != nil {
@@ -1219,7 +1749,7 @@ func TestArchiveManyDoesNotUseCloseAll(t *testing.T) {
 func TestArchiveMatchingSkipsPerMessageGet(t *testing.T) {
 	base := beads.NewMemStore()
 	store := noMessageGetStore{MemStore: base}
-	p := New(store)
+	p := newTestProvider(store)
 
 	matchingA, err := p.Send("human", "human", "Dolt health advisory one", "first")
 	if err != nil {
@@ -1251,9 +1781,18 @@ func TestArchiveMatchingSkipsPerMessageGet(t *testing.T) {
 			t.Fatalf("results[%d].Err = %v", i, r.Err)
 		}
 	}
+	// Retention contract: matched messages are closed, not destroyed, so the
+	// bead stays retrievable and its body stays readable (see #4422).
 	for _, id := range []string{matchingA.ID, matchingB.ID} {
-		if _, err := base.Get(id); !errors.Is(err, beads.ErrNotFound) {
-			t.Fatalf("Get(%s) err = %v, want ErrNotFound", id, err)
+		got, err := base.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%s) after archive: %v, want the bead retained", id, err)
+		}
+		if got.Status != "closed" {
+			t.Fatalf("archived message %s status = %q, want closed", id, got.Status)
+		}
+		if got.Description == "" {
+			t.Fatalf("archived message %s lost its body, want it retained", id)
 		}
 	}
 	got, err := base.Get(other.ID)
@@ -1280,7 +1819,7 @@ func (s noMessageGetStore) Get(id string) (beads.Bead, error) {
 
 func TestDelete(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("human", "mayor", "", "delete me")
 	if err != nil {
@@ -1291,8 +1830,12 @@ func TestDelete(t *testing.T) {
 		t.Fatalf("Delete: %v", err)
 	}
 
-	if _, err := store.Get(sent.ID); !errors.Is(err, beads.ErrNotFound) {
-		t.Fatalf("store.Get(%s) err = %v, want ErrNotFound", sent.ID, err)
+	b, err := store.Get(sent.ID)
+	if err != nil {
+		t.Fatalf("store.Get(%s) after Delete: %v (want bead retained)", sent.ID, err)
+	}
+	if b.Status != "closed" {
+		t.Errorf("bead status = %q, want \"closed\"", b.Status)
 	}
 }
 
@@ -1300,7 +1843,7 @@ func TestDelete(t *testing.T) {
 
 func TestReply(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("alice", "bob", "Hello", "first message")
 	if err != nil {
@@ -1367,7 +1910,7 @@ func TestReply(t *testing.T) {
 // non-empty title (e.g. BdStore → `bd create`) don't reject the reply.
 func TestReplyDerivesSubjectFromOriginal(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("alice", "bob", "Hello", "first message")
 	if err != nil {
@@ -1387,7 +1930,7 @@ func TestReplyDerivesSubjectFromOriginal(t *testing.T) {
 // through unchanged — no automatic "Re:" prefixing.
 func TestReplyPreservesExplicitSubject(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("alice", "bob", "Hello", "first message")
 	if err != nil {
@@ -1408,7 +1951,7 @@ func TestReplyPreservesExplicitSubject(t *testing.T) {
 // the caller omits the subject.
 func TestReplyAvoidsDoubleRePrefix(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("alice", "bob", "Re: Hello", "body")
 	if err != nil {
@@ -1429,7 +1972,7 @@ func TestReplyAvoidsDoubleRePrefix(t *testing.T) {
 // don't enforce title). The reply still gets a non-empty title.
 func TestReplyFallsBackToBodyWhenOriginalTitleEmpty(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	// Create a message bead directly without a title.
 	orig, err := store.Create(beads.Bead{
@@ -1487,7 +2030,7 @@ func TestReplyAgainstBdStoreValidatesTitle(t *testing.T) {
 		}
 		return nil, errors.New("unexpected bd subcommand: " + args[0])
 	}
-	p := New(beads.NewBdStore(t.TempDir(), runner))
+	p := newTestProvider(beads.NewBdStore(t.TempDir(), runner))
 
 	// Reply with empty subject — must succeed because the provider derives
 	// "Re: Hello" from the original message.
@@ -1502,7 +2045,7 @@ func TestReplyAgainstBdStoreValidatesTitle(t *testing.T) {
 
 func TestReplyPrefersStoredSenderSessionID(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sender, err := store.Create(beads.Bead{
 		Type:   session.BeadType,
@@ -1576,7 +2119,7 @@ func TestReplyPrefersStoredSenderSessionID(t *testing.T) {
 
 func TestReplyToClosedSenderSessionIsDiscoverableByHistoricalAlias(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sender, err := store.Create(beads.Bead{
 		Type:   session.BeadType,
@@ -1655,7 +2198,7 @@ func TestReplyToClosedSenderSessionIsDiscoverableByHistoricalAlias(t *testing.T)
 
 func TestRecipientRoutesPreferLiveSessionOverClosedHistory(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	closed, err := store.Create(beads.Bead{
 		Type:   session.BeadType,
@@ -1716,7 +2259,7 @@ func TestRecipientRoutesPreferLiveSessionOverClosedHistory(t *testing.T) {
 
 func TestInboxByCurrentSessionAliasAvoidsBroadSessionScan(t *testing.T) {
 	store := noBroadSessionRouteStore{MemStore: beads.NewMemStore(), t: t}
-	p := New(store)
+	p := newTestProvider(store)
 
 	closed, err := store.Create(beads.Bead{
 		Type:   session.BeadType,
@@ -1777,7 +2320,7 @@ func TestInboxByCurrentSessionAliasAvoidsBroadSessionScan(t *testing.T) {
 
 func TestInboxByClosedCurrentSessionAliasAvoidsBroadSessionScan(t *testing.T) {
 	store := noBroadSessionRouteStore{MemStore: beads.NewMemStore(), t: t}
-	p := New(store)
+	p := newTestProvider(store)
 
 	closed, err := store.Create(beads.Bead{
 		Type:   session.BeadType,
@@ -1817,7 +2360,7 @@ func TestInboxByClosedCurrentSessionAliasAvoidsBroadSessionScan(t *testing.T) {
 
 func TestInboxByHistoricalAliasFallsBackToSessionScan(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	live, err := store.Create(beads.Bead{
 		Type:   session.BeadType,
@@ -1855,7 +2398,7 @@ func TestInboxByHistoricalAliasFallsBackToSessionScan(t *testing.T) {
 
 func TestRecipientRoutesPreferCurrentAddressOverHistoricalAliasAmbiguity(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	historical, err := store.Create(beads.Bead{
 		Type:   session.BeadType,
@@ -1913,7 +2456,7 @@ func TestRecipientRoutesPreferCurrentAddressOverHistoricalAliasAmbiguity(t *test
 
 func TestRecipientRoutesPreferClosedCurrentAddressOverLiveHistoricalAlias(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	liveHistorical, err := store.Create(beads.Bead{
 		Type:   session.BeadType,
@@ -1976,7 +2519,7 @@ func TestRecipientRoutesPreferClosedCurrentAddressOverLiveHistoricalAlias(t *tes
 
 func TestThread(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("alice", "bob", "Hello", "first")
 	if err != nil {
@@ -2005,7 +2548,7 @@ func TestThread(t *testing.T) {
 
 func TestThreadEmpty(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	msgs, err := p.Thread("nonexistent")
 	if err != nil {
@@ -2022,7 +2565,7 @@ func TestThreadEmpty(t *testing.T) {
 // message-ID to its thread label and return the thread.
 func TestThreadAcceptsMessageIDOfOriginal(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("alice", "bob", "Hello", "first")
 	if err != nil {
@@ -2050,7 +2593,7 @@ func TestThreadAcceptsMessageIDOfOriginal(t *testing.T) {
 func TestThreadSurfacesNonNotFoundStoreErrors(t *testing.T) {
 	mem := beads.NewMemStore()
 	failing := &getErrorStore{MemStore: mem, getErr: errors.New("simulated I/O failure")}
-	p := New(failing)
+	p := newTestProvider(failing)
 
 	_, err := p.Thread("anything")
 	if err == nil {
@@ -2063,7 +2606,7 @@ func TestThreadSurfacesNonNotFoundStoreErrors(t *testing.T) {
 
 func TestThreadRejectsNonMessageBeadID(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 	task, err := store.Create(beads.Bead{
 		Title:  "not mail",
 		Type:   "task",
@@ -2097,7 +2640,7 @@ func (s *getErrorStore) Get(_ string) (beads.Bead, error) {
 // reply should both surface the full thread.
 func TestThreadAcceptsMessageIDOfReply(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	sent, err := p.Send("alice", "bob", "Hello", "first")
 	if err != nil {
@@ -2124,7 +2667,7 @@ func TestThreadAcceptsMessageIDOfReply(t *testing.T) {
 
 func TestCount(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	if _, err := p.Send("alice", "bob", "", "msg1"); err != nil {
 		t.Fatal(err)
@@ -2156,7 +2699,7 @@ func TestCount(t *testing.T) {
 
 func TestCountRecipientsEmptyDoesNotCountAllMessages(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 	if _, err := p.Send("human", "mayor", "", "msg"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
@@ -2174,7 +2717,7 @@ func TestCountRecipientsEmptyDoesNotCountAllMessages(t *testing.T) {
 
 func TestCheck(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	if _, err := p.Send("human", "mayor", "", "check me"); err != nil {
 		t.Fatal(err)
@@ -2201,6 +2744,56 @@ func TestCheck(t *testing.T) {
 	}
 	if hasLabel(b.Labels, "read") {
 		t.Error("Check should not add read label")
+	}
+}
+
+func TestCheckAutoHandoffsReturnsOnlyUnreadDeliveryMarkedMail(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+	if _, err := p.Send("human", "worker", "ordinary", "leave this for normal mail injection"); err != nil {
+		t.Fatalf("Send ordinary: %v", err)
+	}
+	missingArchiveMarker, _, err := p.SendHandoff(mail.HandoffIntent{
+		From:        "worker",
+		To:          "worker",
+		Subject:     "not deliverable",
+		ThreadID:    "thread-missing-marker",
+		ExtraLabels: []string{mail.AutoHandoffLabel},
+	})
+	if err != nil {
+		t.Fatalf("SendHandoff missing archive marker: %v", err)
+	}
+	auto, _, err := p.SendHandoff(mail.HandoffIntent{
+		From:        "worker",
+		To:          "worker",
+		Subject:     "context cycle",
+		Body:        "continue durable work",
+		ThreadID:    "thread-auto",
+		ExtraLabels: []string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel},
+	})
+	if err != nil {
+		t.Fatalf("SendHandoff auto: %v", err)
+	}
+	readAuto, _, err := p.SendHandoff(mail.HandoffIntent{
+		From:        "worker",
+		To:          "worker",
+		Subject:     "already delivered",
+		ThreadID:    "thread-read-auto",
+		ExtraLabels: []string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel},
+	})
+	if err != nil {
+		t.Fatalf("SendHandoff read auto: %v", err)
+	}
+	if err := p.MarkRead(readAuto.ID); err != nil {
+		t.Fatalf("MarkRead: %v", err)
+	}
+
+	messages, err := p.CheckAutoHandoffs([]string{"worker"})
+	if err != nil {
+		t.Fatalf("CheckAutoHandoffs: %v", err)
+	}
+	if len(messages) != 1 || messages[0].ID != auto.ID {
+		t.Fatalf("CheckAutoHandoffs = %#v, want only %q (not %q)", messages, auto.ID, missingArchiveMarker.ID)
 	}
 }
 
@@ -2248,7 +2841,7 @@ func TestProvider_DefaultProviderSeesNewHistoricalAliasSessionAcrossCalls(t *tes
 	// runs before the matching session exists, later lookups must see newly
 	// created sessions instead of reusing a stale provider-lifetime snapshot.
 	store := &countingSessionListStore{MemStore: beads.NewMemStore()}
-	p := New(store)
+	p := newTestProvider(store)
 
 	if _, err := p.Inbox("old-route"); err != nil {
 		t.Fatalf("initial Inbox(old-route): %v", err)
@@ -2315,7 +2908,7 @@ func TestProviderCached_BroadSessionListCachedAcrossInboxCalls(t *testing.T) {
 		t.Fatalf("Create session B: %v", err)
 	}
 
-	p := NewCached(store)
+	p := newTestCachedProvider(store)
 
 	// Exercise three independent Inbox calls that each force the
 	// alias-history fallback (no current alias matches "old-route" or
@@ -2344,7 +2937,7 @@ func TestProviderCached_BroadSessionListCacheConcurrentAccess(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create session: %v", err)
 	}
-	p := NewCached(store)
+	p := newTestCachedProvider(store)
 
 	const workers = 16
 	errs := make(chan error, workers)
@@ -2371,7 +2964,7 @@ func TestProviderCached_BroadSessionListCacheConcurrentAccess(t *testing.T) {
 
 func TestProviderCached_RefreshSeesNewHistoricalAliasSession(t *testing.T) {
 	store := &countingSessionListStore{MemStore: beads.NewMemStore()}
-	p := NewCached(store)
+	p := newTestCachedProvider(store)
 	advance := setCachedProviderClock(t, p, time.Date(2026, 5, 29, 12, 0, 0, 0, time.UTC))
 
 	if _, err := p.Inbox("old-route"); err != nil {
@@ -2408,7 +3001,7 @@ func TestProviderCached_RefreshSeesNewHistoricalAliasSession(t *testing.T) {
 
 func TestProviderCached_RefreshRemovesClosedSessionFromLiveHistoricalMatch(t *testing.T) {
 	store := &countingSessionListStore{MemStore: beads.NewMemStore()}
-	p := NewCached(store)
+	p := newTestCachedProvider(store)
 	advance := setCachedProviderClock(t, p, time.Date(2026, 5, 29, 12, 0, 0, 0, time.UTC))
 
 	oldSession, err := store.Create(beads.Bead{
@@ -2474,7 +3067,7 @@ func TestProviderCached_ExpiredRefreshConcurrentAccessScansOnce(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Create session: %v", err)
 	}
-	p := NewCached(store)
+	p := newTestCachedProvider(store)
 	advance := setCachedProviderClock(t, p, time.Date(2026, 5, 29, 12, 0, 0, 0, time.UTC))
 	if _, err := p.Inbox("old-route"); err != nil {
 		t.Fatalf("prime Inbox(old-route): %v", err)
@@ -2504,6 +3097,323 @@ func TestProviderCached_ExpiredRefreshConcurrentAccessScansOnce(t *testing.T) {
 	}
 }
 
-// --- Compile-time interface check ---
+// --- Address contention fixtures ---
+//
+// Six fixtures in which two sessions contend for one address. They are the
+// cases where "resolve the recipient" and "resolve the sender" must NOT agree:
+// a recipient that two live sessions both claim is undeliverable and falls back
+// to the literal address, while the same identifier as a SENDER is a targeting
+// question with a settled answer (canonical session_name owns the identifier,
+// and a dual alias/session_name bead yields to a session_name-only one). Each
+// fixture states the routes or the stamped session id it must produce.
 
-var _ mail.Provider = (*Provider)(nil)
+// Fixture 1: one address, two live claimants (one by session_name, one by
+// alias). Undeliverable as a recipient: literal address only.
+func TestRecipientRoutesAreLiteralWhenTwoLiveSessionsClaimTheAddress(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+	mustCreateSessionBead(t, store, map[string]string{"session_name": "contended"})
+	mustCreateSessionBead(t, store, map[string]string{"alias": "contended"})
+
+	if got := p.recipientRoutes("contended"); !slices.Equal(got, []string{"contended"}) {
+		t.Fatalf("recipientRoutes = %v, want the literal address only", got)
+	}
+}
+
+// Fixture 2: the same contention as a SENDER. Sender resolution is targeting,
+// and canonical session_name owns the identifier.
+func TestSenderResolvesToTheSessionNameOwnerWhenAnAliasContendsForIt(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+	named := mustCreateSessionBead(t, store, map[string]string{"session_name": "contended"})
+	mustCreateSessionBead(t, store, map[string]string{"alias": "contended"})
+
+	msg, err := p.Send("contended", "human", "subject", "body")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	b, err := store.Get(msg.ID)
+	if err != nil {
+		t.Fatalf("Get message: %v", err)
+	}
+	if b.Metadata[fromSessionIDMetadataKey] != named.ID {
+		t.Fatalf("%s = %q, want the session_name owner %q", fromSessionIDMetadataKey, b.Metadata[fromSessionIDMetadataKey], named.ID)
+	}
+}
+
+// Fixture 3: a sender identified by the bead id of a CLOSED session. The
+// session is gone; its identity is not, so the message still carries it.
+func TestSenderResolvesTheBeadIDOfAClosedSession(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+	sender := mustCreateSessionBead(t, store, map[string]string{"alias": "retired-sender", "session_name": "retired-gc-1"})
+	if err := store.Close(sender.ID); err != nil {
+		t.Fatalf("Close session: %v", err)
+	}
+
+	msg, err := p.Send(sender.ID, "human", "subject", "body")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	b, err := store.Get(msg.ID)
+	if err != nil {
+		t.Fatalf("Get message: %v", err)
+	}
+	if b.Metadata[fromSessionIDMetadataKey] != sender.ID {
+		t.Fatalf("%s = %q, want the closed sender %q", fromSessionIDMetadataKey, b.Metadata[fromSessionIDMetadataKey], sender.ID)
+	}
+	if b.Metadata[fromDisplayMetadataKey] != "retired-sender" {
+		t.Fatalf("%s = %q, want the closed sender's alias", fromDisplayMetadataKey, b.Metadata[fromDisplayMetadataKey])
+	}
+}
+
+// Fixture 4: a recipient named by one session's bead id that another session
+// carries as its alias. Two claimants again, so literal only — a bead id is not
+// privileged over the alias that shadows it.
+func TestRecipientRoutesAreLiteralWhenAnAliasShadowsAnotherSessionsBeadID(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+	target := mustCreateSessionBead(t, store, map[string]string{"session_name": "target-name"})
+	mustCreateSessionBead(t, store, map[string]string{"alias": target.ID})
+
+	if got := p.recipientRoutes(target.ID); !slices.Equal(got, []string{target.ID}) {
+		t.Fatalf("recipientRoutes = %v, want the literal bead id only", got)
+	}
+}
+
+// Fixture 5: one session carries the address as BOTH alias and session_name
+// while another carries it as session_name only. As a sender the dual bead
+// yields: the session_name-only session owns the identifier.
+func TestSenderPrefersASessionNameOnlyClaimOverADualAliasClaim(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+	mustCreateSessionBead(t, store, map[string]string{"alias": "shared-name", "session_name": "shared-name"})
+	nameOnly := mustCreateSessionBead(t, store, map[string]string{"session_name": "shared-name"})
+
+	msg, err := p.Send("shared-name", "human", "subject", "body")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	b, err := store.Get(msg.ID)
+	if err != nil {
+		t.Fatalf("Get message: %v", err)
+	}
+	if b.Metadata[fromSessionIDMetadataKey] != nameOnly.ID {
+		t.Fatalf("%s = %q, want the session_name-only owner %q", fromSessionIDMetadataKey, b.Metadata[fromSessionIDMetadataKey], nameOnly.ID)
+	}
+}
+
+// Fixture 6: the same dual/session_name-only pair as a RECIPIENT. Two sessions
+// answer to the address, so mail refuses to choose between their mailboxes.
+func TestRecipientRoutesAreLiteralForADualClaimAndASessionNameOnlyClaim(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+	mustCreateSessionBead(t, store, map[string]string{"alias": "shared-name", "session_name": "shared-name"})
+	mustCreateSessionBead(t, store, map[string]string{"session_name": "shared-name"})
+
+	if got := p.recipientRoutes("shared-name"); !slices.Equal(got, []string{"shared-name"}) {
+		t.Fatalf("recipientRoutes = %v, want the literal address only", got)
+	}
+}
+
+// TestRecipientRoutesCarryEveryAddressOfAnUncontendedSession is the positive
+// pole of the fixtures above: with a single claimant the routes widen to every
+// address that session answers to.
+func TestRecipientRoutesCarryEveryAddressOfAnUncontendedSession(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+	only := mustCreateSessionBead(t, store, map[string]string{
+		"alias":         "current-alias",
+		"session_name":  "canonical-name",
+		"alias_history": "former-alias",
+	})
+
+	got := p.recipientRoutes("current-alias")
+	want := []string{"current-alias", only.ID, "canonical-name", "former-alias"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("recipientRoutes = %v, want %v", got, want)
+	}
+}
+
+func mustCreateSessionBead(t *testing.T, store beads.Store, metadata map[string]string) beads.Bead {
+	t.Helper()
+	b, err := store.Create(beads.Bead{Type: session.BeadType, Labels: []string{session.LabelSession}, Metadata: metadata})
+	if err != nil {
+		t.Fatalf("Create session bead: %v", err)
+	}
+	return b
+}
+
+// --- SendDeduped (mail.DedupSender capability) ---
+
+func TestSendDedupedSuppressesWhileLiveCopyExists(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+
+	first, suppressed, err := p.SendDeduped("controller", "mayor", "quarantine: hq", "marker exists", "dolt-compact-quarantine:hq")
+	if err != nil {
+		t.Fatalf("first SendDeduped: %v", err)
+	}
+	if suppressed {
+		t.Fatal("first send suppressed; want sent")
+	}
+	b, err := store.Get(first.ID)
+	if err != nil {
+		t.Fatalf("store.Get: %v", err)
+	}
+	if got := b.Metadata[mail.DedupKeyMetadataKey]; got != "dolt-compact-quarantine:hq" {
+		t.Fatalf("dedup key metadata = %q, want %q", got, "dolt-compact-quarantine:hq")
+	}
+
+	second, suppressed, err := p.SendDeduped("controller", "mayor", "quarantine: hq", "marker exists", "dolt-compact-quarantine:hq")
+	if err != nil {
+		t.Fatalf("second SendDeduped: %v", err)
+	}
+	if !suppressed {
+		t.Fatal("second send not suppressed; want suppressed while first copy is live")
+	}
+	if second.ID != first.ID {
+		t.Fatalf("suppressed send returned %q; want the live copy %q", second.ID, first.ID)
+	}
+	inbox, err := p.Inbox("mayor")
+	if err != nil {
+		t.Fatalf("Inbox: %v", err)
+	}
+	if got := len(inbox); got != 1 {
+		t.Fatalf("inbox has %d messages; want 1", got)
+	}
+}
+
+func TestSendDedupedReadButUnarchivedStillSuppresses(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+
+	first, _, err := p.SendDeduped("controller", "mayor", "quarantine: hq", "marker exists", "dolt-compact-quarantine:hq")
+	if err != nil {
+		t.Fatalf("SendDeduped: %v", err)
+	}
+	if _, err := p.Read(first.ID); err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	_, suppressed, err := p.SendDeduped("controller", "mayor", "quarantine: hq", "marker exists", "dolt-compact-quarantine:hq")
+	if err != nil {
+		t.Fatalf("SendDeduped after read: %v", err)
+	}
+	if !suppressed {
+		t.Fatal("send after read-but-unarchived not suppressed; want suppressed")
+	}
+}
+
+func TestSendDedupedResendsAfterArchive(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+
+	first, _, err := p.SendDeduped("controller", "mayor", "quarantine: hq", "marker exists", "dolt-compact-quarantine:hq")
+	if err != nil {
+		t.Fatalf("SendDeduped: %v", err)
+	}
+	if err := p.Archive(first.ID); err != nil {
+		t.Fatalf("Archive: %v", err)
+	}
+	second, suppressed, err := p.SendDeduped("controller", "mayor", "quarantine: hq", "marker exists", "dolt-compact-quarantine:hq")
+	if err != nil {
+		t.Fatalf("SendDeduped after archive: %v", err)
+	}
+	if suppressed {
+		t.Fatal("send after archive suppressed; want a fresh message (archive ends the dedup horizon)")
+	}
+	if second.ID == first.ID {
+		t.Fatalf("re-send returned the archived message ID %q; want a new message", first.ID)
+	}
+}
+
+func TestSendDedupedScopedByKeyAndRecipient(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+
+	if _, _, err := p.SendDeduped("controller", "mayor", "quarantine: hq", "b", "dolt-compact-quarantine:hq"); err != nil {
+		t.Fatalf("seed SendDeduped: %v", err)
+	}
+
+	// Same key, different recipient — independent stream.
+	_, suppressed, err := p.SendDeduped("controller", "deacon", "quarantine: hq", "b", "dolt-compact-quarantine:hq")
+	if err != nil {
+		t.Fatalf("SendDeduped to other recipient: %v", err)
+	}
+	if suppressed {
+		t.Fatal("send to a different recipient suppressed; want independent per recipient")
+	}
+
+	// Different key, same recipient — independent stream.
+	_, suppressed, err = p.SendDeduped("controller", "mayor", "quarantine: beads", "b", "dolt-compact-quarantine:beads")
+	if err != nil {
+		t.Fatalf("SendDeduped with other key: %v", err)
+	}
+	if suppressed {
+		t.Fatal("send with a different key suppressed; want independent per key")
+	}
+}
+
+// TestSendDedupedSuppressesAcrossRoutesToOneMailbox pins the mailbox-identity
+// half of the dedup contract. An alias and the session id behind it are one
+// mailbox to Inbox, so a stream that addresses the same notification both ways
+// must not leave two live copies in it. Comparing the literal recipient against
+// the stored assignee passes the other four dedup tests and fails this one.
+func TestSendDedupedSuppressesAcrossRoutesToOneMailbox(t *testing.T) {
+	store := beads.NewMemStore()
+	p := newTestProvider(store)
+
+	sessionBead, err := store.Create(beads.Bead{
+		Type:   session.BeadType,
+		Labels: []string{session.LabelSession},
+		Metadata: map[string]string{
+			"alias":        "sky",
+			"session_name": "runtime-sky",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create session: %v", err)
+	}
+
+	const key = "dolt-compact-quarantine:hq"
+	first, suppressed, err := p.SendDeduped("controller", "sky", "quarantine: hq", "marker exists", key)
+	if err != nil {
+		t.Fatalf("SendDeduped to alias: %v", err)
+	}
+	if suppressed {
+		t.Fatal("first send suppressed; want sent")
+	}
+
+	second, suppressed, err := p.SendDeduped("controller", sessionBead.ID, "quarantine: hq", "marker exists", key)
+	if err != nil {
+		t.Fatalf("SendDeduped to session id: %v", err)
+	}
+	if !suppressed {
+		t.Fatalf("send to %s not suppressed; the alias copy %s is live in the same mailbox", sessionBead.ID, first.ID)
+	}
+	if second.ID != first.ID {
+		t.Fatalf("suppressed send returned %q; want the live copy %q", second.ID, first.ID)
+	}
+
+	inbox, err := p.Inbox("sky")
+	if err != nil {
+		t.Fatalf("Inbox: %v", err)
+	}
+	if got := len(inbox); got != 1 {
+		t.Fatalf("inbox has %d messages; want 1 across both routes", got)
+	}
+}
+
+func TestSendDedupedRequiresKey(t *testing.T) {
+	p := newTestProvider(beads.NewMemStore())
+	if _, _, err := p.SendDeduped("controller", "mayor", "s", "b", "  "); err == nil {
+		t.Fatal("SendDeduped with blank key succeeded; want error")
+	}
+}
+
+// --- Compile-time interface checks ---
+
+var (
+	_ mail.Provider    = (*Provider)(nil)
+	_ mail.DedupSender = (*Provider)(nil)
+)

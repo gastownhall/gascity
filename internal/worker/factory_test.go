@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
@@ -71,6 +72,7 @@ func TestFactoryThreadsStaleKeyDetectionWaiterToSessionHandles(t *testing.T) {
 	sp := runtime.NewFake()
 	waited := make(chan string, 1)
 	factory, err := NewFactory(FactoryConfig{
+		CityPath: t.TempDir(),
 		Store:    store,
 		Provider: sp,
 		StaleKeyDetectionWaiter: func(_ context.Context, name string) error {
@@ -98,10 +100,10 @@ func TestFactoryThreadsStaleKeyDetectionWaiterToSessionHandles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create(started): %v", err)
 	}
-	if err := handle.Stop(context.Background()); err != nil {
+	if err := handle.Stop(context.Background(), handleActor(t, handle, sessionpkg.ActorOperator)); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if err := handle.StartResolved(context.Background(), "claude --resume "+info.SessionKey, runtime.Config{WorkDir: t.TempDir()}); err != nil {
+	if err := startResolved(t, handle, "claude --resume "+info.SessionKey, runtime.Config{WorkDir: t.TempDir()}); err != nil {
 		t.Fatalf("StartResolved: %v", err)
 	}
 	select {
@@ -126,6 +128,46 @@ func TestFactoryAdapterUsesConfiguredSearchPaths(t *testing.T) {
 	adapter := factory.Adapter()
 	if !reflect.DeepEqual(adapter.SearchPaths, []string{"/tmp/factory-search"}) {
 		t.Fatalf("Adapter().SearchPaths = %#v, want %#v", adapter.SearchPaths, []string{"/tmp/factory-search"})
+	}
+}
+
+// A caller that builds a Factory per request threads one memo through every
+// build: the factories, and the adapters and handles they hand out, share it.
+// A factory built without one still memoizes within itself.
+func TestFactoryThreadsInjectedActivityMemo(t *testing.T) {
+	store := beads.NewMemStore()
+	sp := runtime.NewFake()
+	build := func(shared *DerivedActivityMemo) *Factory {
+		t.Helper()
+		factory, err := NewFactory(FactoryConfig{Store: store, Provider: sp, ActivityMemo: shared})
+		if err != nil {
+			t.Fatalf("NewFactory: %v", err)
+		}
+		return factory
+	}
+
+	memo := NewDerivedActivityMemo()
+	first, second := build(memo), build(memo)
+	if first.Adapter().activity != memo || second.Adapter().activity != memo {
+		t.Fatalf("adapters from factories sharing a memo carry %p and %p, want %p", first.Adapter().activity, second.Adapter().activity, memo)
+	}
+	handle, err := second.Session(SessionSpec{
+		Profile:  ProfileZCodeTmuxCLI,
+		Template: "probe",
+		Title:    "Probe",
+		Command:  "zcode-repl",
+		WorkDir:  t.TempDir(),
+		Provider: "zcode",
+	})
+	if err != nil {
+		t.Fatalf("factory.Session: %v", err)
+	}
+	if handle.adapter.activity != memo {
+		t.Fatalf("session handle adapter carries memo %p, want the injected %p", handle.adapter.activity, memo)
+	}
+
+	if private := build(nil); private.Adapter().activity == nil {
+		t.Fatal("factory built without a memo hands out a nil one: every poll would re-derive")
 	}
 }
 
@@ -166,10 +208,43 @@ func TestFactoryTranscriptMethodsUseConfiguredSearchPaths(t *testing.T) {
 	}
 }
 
+func TestFactoryTailMetaForProviderUsesCodexSchema(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "2026", "04", "16", "rollout-codex-meta.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("MkdirAll(%q): %v", filepath.Dir(path), err)
+	}
+	data := strings.Join([]string{
+		`{"timestamp":"2026-04-16T21:49:30.901Z","type":"turn_context","payload":{"model":"gpt-5.5"}}`,
+		`{"timestamp":"2026-04-16T21:49:45.100Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":15562,"cached_input_tokens":10624},"model_context_window":258400}}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatalf("WriteFile(%q): %v", path, err)
+	}
+
+	factory, err := NewFactory(FactoryConfig{
+		Store:       beads.NewMemStore(),
+		SearchPaths: []string{root},
+	})
+	if err != nil {
+		t.Fatalf("NewFactory: %v", err)
+	}
+	meta, err := factory.TailMetaForProvider("codex", path)
+	if err != nil {
+		t.Fatalf("TailMetaForProvider(codex): %v", err)
+	}
+	if meta == nil || meta.ContextUsage == nil {
+		t.Fatalf("TailMetaForProvider(codex) = %#v, want model and context usage", meta)
+	}
+	if got, want := meta.Model, "gpt-5.5"; got != want {
+		t.Errorf("Model = %q, want %q", got, want)
+	}
+}
+
 func TestFactorySessionByIDResolvesSessionRuntime(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
-	manager := sessionpkg.NewManagerWithOptions(store, sp)
+	manager := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), sp, sessionpkg.WithCityPath(t.TempDir()))
 
 	info, err := manager.CreateSession(context.Background(), sessionpkg.CreateOptions{BeadOnly: true, Template: "worker", Title: "Probe", Command: "", WorkDir: t.TempDir(), Provider: "legacy-provider", Transport: "", Resume: sessionpkg.ProviderResume{SessionIDFlag: "--stale-session-id"}})
 	if err != nil {
@@ -185,6 +260,7 @@ func TestFactorySessionByIDResolvesSessionRuntime(t *testing.T) {
 	var gotSessionKind string
 	var gotProfile Profile
 	factory, err := NewFactory(FactoryConfig{
+		CityPath: t.TempDir(),
 		Store:    store,
 		Provider: sp,
 		ResolveSessionRuntime: func(_ sessionpkg.Info, sessionKind string, _ map[string]string) (*ResolvedRuntime, error) {
@@ -215,7 +291,7 @@ func TestFactorySessionByIDResolvesSessionRuntime(t *testing.T) {
 		t.Fatalf("SessionByID(%q) returned %T, want *SessionHandle", info.ID, handle)
 	}
 	gotProfile = sessionHandle.session.Profile
-	if err := handle.Start(context.Background()); err != nil {
+	if err := handle.Start(context.Background(), handleActor(t, handle, sessionpkg.ActorAgent)); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
@@ -247,7 +323,7 @@ func TestFactorySessionByIDResolvesSessionRuntime(t *testing.T) {
 func TestFactoryTransportResolverReceivesProviderForLegacyProviderSession(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
-	manager := sessionpkg.NewManagerWithOptions(store, sp)
+	manager := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), sp)
 
 	info, err := manager.CreateSession(context.Background(), sessionpkg.CreateOptions{BeadOnly: true, Template: "opencode", Title: "Probe", Command: "", WorkDir: t.TempDir(), Provider: "opencode", Transport: "", Resume: sessionpkg.ProviderResume{}})
 	if err != nil {
@@ -296,7 +372,7 @@ func TestFactoryTransportResolverReceivesProviderForLegacyProviderSession(t *tes
 func TestFactorySessionByIDPropagatesResolvedRuntimeError(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
-	manager := sessionpkg.NewManagerWithOptions(store, sp)
+	manager := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), sp)
 
 	info, err := manager.CreateSession(context.Background(), sessionpkg.CreateOptions{BeadOnly: true, Template: "worker", Title: "Probe", Command: "", WorkDir: t.TempDir(), Provider: "legacy-provider", Transport: "", Resume: sessionpkg.ProviderResume{SessionIDFlag: "--stale-session-id"}})
 	if err != nil {
@@ -324,7 +400,7 @@ func TestFactorySessionByIDPropagatesResolvedRuntimeError(t *testing.T) {
 func TestFactorySessionByIDPreservesTemplateInWorkerOperationEvents(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
-	manager := sessionpkg.NewManagerWithOptions(store, sp)
+	manager := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), sp, sessionpkg.WithCityPath(t.TempDir()))
 	recorder := events.NewFake()
 
 	info, err := manager.CreateSession(context.Background(), sessionpkg.CreateOptions{BeadOnly: true, Template: "myrig/worker", Title: "Probe", Command: "", WorkDir: t.TempDir(), Provider: "stub", Transport: "", Resume: sessionpkg.ProviderResume{SessionIDFlag: "--session-id"}})
@@ -333,6 +409,7 @@ func TestFactorySessionByIDPreservesTemplateInWorkerOperationEvents(t *testing.T
 	}
 
 	factory, err := NewFactory(FactoryConfig{
+		CityPath: t.TempDir(),
 		Store:    store,
 		Provider: sp,
 		Recorder: recorder,
@@ -345,7 +422,7 @@ func TestFactorySessionByIDPreservesTemplateInWorkerOperationEvents(t *testing.T
 	if err != nil {
 		t.Fatalf("SessionByID(%q): %v", info.ID, err)
 	}
-	if err := handle.Start(context.Background()); err != nil {
+	if err := handle.Start(context.Background(), handleActor(t, handle, sessionpkg.ActorAgent)); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
@@ -365,7 +442,7 @@ func TestFactorySessionByIDPreservesTemplateInWorkerOperationEvents(t *testing.T
 func TestFactoryHandleForTargetResolvesRuntimeSessionMeta(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
-	manager := sessionpkg.NewManagerWithOptions(store, sp)
+	manager := sessionpkg.NewManagerWithOptions(beadstest.Sessions(store), sp, sessionpkg.WithCityPath(t.TempDir()))
 
 	info, err := manager.CreateSession(
 		context.Background(), sessionpkg.CreateOptions{Template: "worker", Title: "Probe", Command: "", WorkDir: t.TempDir(), Provider: "stub", Env: nil, Resume: sessionpkg.ProviderResume{}, Hints: runtime.Config{}, ExtraMeta: map[string]string{"session_origin": "manual"}})
@@ -377,6 +454,7 @@ func TestFactoryHandleForTargetResolvesRuntimeSessionMeta(t *testing.T) {
 	}
 
 	factory, err := NewFactory(FactoryConfig{
+		CityPath: t.TempDir(),
 		Store:    store,
 		Provider: sp,
 	})
@@ -388,7 +466,7 @@ func TestFactoryHandleForTargetResolvesRuntimeSessionMeta(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleForTarget: %v", err)
 	}
-	if err := handle.Kill(context.Background()); err != nil {
+	if err := handle.Kill(context.Background(), handleActor(t, handle, sessionpkg.ActorOperator)); err != nil {
 		t.Fatalf("Kill: %v", err)
 	}
 	last := sp.Calls[len(sp.Calls)-1]

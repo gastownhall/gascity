@@ -6,9 +6,13 @@
 //
 // Discovery is Linux-only via /proc and a no-op elsewhere, mirroring the
 // scan test/integration already uses (readProcessSnapshot); CI runs on Linux.
+// The matching, path, and run-dir logic is platform-neutral and is exercised
+// on every platform; only the process discovery and signaling primitives are
+// per-platform. See dolttest_unix.go and dolttest_windows.go.
 package dolttest
 
 import (
+	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -16,10 +20,19 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/doltorphan"
 )
 
+// reapGracePeriod is how long a reaped process is given to act on the
+// cooperative stop request before the forced kill.
+const reapGracePeriod = 250 * time.Millisecond
+
 // reap sends SIGTERM, then SIGKILL to survivors, to every `dolt sql-server`
-// whose --config path is within root.
+// whose --config or --data-dir path is within root. Both flags are checked
+// because a bare `dolt sql-server --data-dir X` (no --config at all, the
+// shape the real-dolt integration suite uses) has no --config path for
+// doltConfigPath to find.
 func reap(root string) {
 	if root == "" {
 		return
@@ -27,7 +40,7 @@ func reap(root string) {
 	root = filepath.Clean(root)
 	var pids []int
 	for pid, cmd := range scanDoltSQLServers() {
-		if pathWithin(root, doltConfigPath(cmd)) {
+		if pathWithin(root, doltConfigPath(cmd)) || pathWithin(root, doltDataDirPath(cmd)) {
 			pids = append(pids, pid)
 		}
 	}
@@ -36,11 +49,12 @@ func reap(root string) {
 
 // SweepStale reaps `dolt sql-server` orphans left by *prior* runs whose per-run
 // temp dir is named "<parent>/<prefix><pid>-<rand>". For each dolt process whose
-// --config path lives under such a run dir, the owner pid is parsed from the
-// run-dir name and the process is reaped only if that pid is no longer alive —
-// sparing live concurrent runs. Because SIGKILL is uncatchable in-process, a
-// next-run startup sweep is the only reaper for those orphans; call this at
-// suite startup, before the run spawns any dolt of its own.
+// --config or --data-dir path lives under such a run dir (see reap's doc for
+// why both are checked), the owner pid is parsed from the run-dir name and the
+// process is reaped only if that pid is no longer alive — sparing live
+// concurrent runs. Because SIGKILL is uncatchable in-process, a next-run
+// startup sweep is the only reaper for those orphans; call this at suite
+// startup, before the run spawns any dolt of its own.
 func SweepStale(parent, prefix string) {
 	if parent == "" || prefix == "" {
 		return
@@ -49,6 +63,9 @@ func SweepStale(parent, prefix string) {
 	var stale []int
 	for pid, cmd := range scanDoltSQLServers() {
 		runDir, ok := runDirUnder(doltConfigPath(cmd), parent, prefix)
+		if !ok {
+			runDir, ok = runDirUnder(doltDataDirPath(cmd), parent, prefix)
+		}
 		if !ok {
 			continue
 		}
@@ -59,6 +76,26 @@ func SweepStale(parent, prefix string) {
 		stale = append(stale, pid)
 	}
 	reapPIDs(stale)
+}
+
+// SweepOrphanStoreDirs runs the symptom-based fallback sweep
+// (internal/doltorphan.Sweep) over root, removing stray dolt store
+// directories regardless of what created them: age > 60m, a Dolt store
+// present (a .dolt/noms directory), and not held open by any live process.
+// It composes with, but does not replace, SweepStale and Guard above —
+// those reap live or recently-dead *processes* via a specific run-root
+// naming convention; this catches the *directory* left behind in cases
+// those miss (a killed test binary whose pid was later reused, an ad-hoc
+// dolt invocation outside any tracked run-root, etc). Call at suite
+// startup, alongside SweepStale, before the run spawns any dolt of its own.
+func SweepOrphanStoreDirs(root string) {
+	result := doltorphan.Sweep(doltorphan.SweepConfig{Root: root})
+	for _, dir := range result.Removed {
+		fmt.Fprintf(os.Stderr, "dolttest: startup sweep removed orphaned dolt store dir %s\n", dir)
+	}
+	for _, err := range result.Errors {
+		fmt.Fprintf(os.Stderr, "dolttest: startup sweep error: %v\n", err)
+	}
 }
 
 // Guard installs a signal handler for SIGINT, SIGTERM, and SIGQUIT (the signal
@@ -74,10 +111,7 @@ func Guard(runDir string) (stop func()) {
 		case s := <-sig:
 			reap(runDir)
 			signal.Stop(sig)
-			if ss, ok := s.(syscall.Signal); ok {
-				signal.Reset(ss)
-				_ = syscall.Kill(os.Getpid(), ss)
-			}
+			reraise(s)
 		case <-done:
 		}
 	}()
@@ -86,47 +120,6 @@ func Guard(runDir string) (stop func()) {
 		close(done)
 		reap(runDir)
 	}
-}
-
-// scanDoltSQLServers returns pid->cmdline for every running `dolt sql-server`.
-// Linux-only via /proc; returns nil where /proc is unavailable.
-func scanDoltSQLServers() map[int]string {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return nil
-	}
-	out := make(map[int]string)
-	for _, e := range entries {
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil {
-			continue
-		}
-		cmd, ok := readProcCmdline(pid)
-		if !ok || !looksLikeDoltSQLServer(strings.Fields(cmd)) {
-			continue
-		}
-		out[pid] = cmd
-	}
-	return out
-}
-
-// readProcCmdline returns the space-joined argv of pid from /proc.
-func readProcCmdline(pid int) (string, bool) {
-	raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
-	if err != nil || len(raw) == 0 {
-		return "", false
-	}
-	cmd := strings.TrimSpace(strings.ReplaceAll(string(raw), "\x00", " "))
-	if cmd == "" {
-		return "", false
-	}
-	return cmd, true
-}
-
-// pidIsDoltSQLServer reports whether pid is, right now, a dolt sql-server.
-func pidIsDoltSQLServer(pid int) bool {
-	cmd, ok := readProcCmdline(pid)
-	return ok && looksLikeDoltSQLServer(strings.Fields(cmd))
 }
 
 func looksLikeDoltSQLServer(fields []string) bool {
@@ -138,20 +131,37 @@ func looksLikeDoltSQLServer(fields []string) bool {
 	return false
 }
 
-func doltConfigPath(cmd string) string {
+// flagValue returns the value of a space-separated ("name value") or
+// equals-form ("name=value") occurrence of name in cmd's argv, or "" if
+// name isn't present.
+func flagValue(cmd, name string) string {
 	fields := strings.Fields(cmd)
+	prefix := name + "="
 	for i, f := range fields {
-		if f == "--config" {
+		if f == name {
 			if i+1 < len(fields) {
 				return fields[i+1]
 			}
 			return ""
 		}
-		if strings.HasPrefix(f, "--config=") {
-			return strings.TrimPrefix(f, "--config=")
+		if strings.HasPrefix(f, prefix) {
+			return strings.TrimPrefix(f, prefix)
 		}
 	}
 	return ""
+}
+
+func doltConfigPath(cmd string) string {
+	return flagValue(cmd, "--config")
+}
+
+// doltDataDirPath returns cmd's --data-dir value, if present. Checked
+// alongside doltConfigPath throughout this file because a bare
+// `dolt sql-server --data-dir X` (no --config at all) is the exact shape
+// the real-dolt integration suite uses, and doltConfigPath alone can never
+// match it.
+func doltDataDirPath(cmd string) string {
+	return flagValue(cmd, "--data-dir")
 }
 
 func pathWithin(root, p string) bool {
@@ -207,26 +217,24 @@ func pidAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	// Signal 0 probes existence without delivering a signal; EPERM means the
-	// process exists but is not ours to signal — treat as alive (don't reap).
-	err := syscall.Kill(pid, 0)
-	return err == nil || err == syscall.EPERM
+	return platformPIDAlive(pid)
 }
 
+// reapPIDs stops every pid, giving each a cooperative window before the
+// forced kill. Before escalating, each pid is re-confirmed to still be a
+// dolt sql-server: a process that exited during the grace period may have had
+// its pid reused by something unrelated (likelier on a loaded host).
 func reapPIDs(pids []int) {
 	if len(pids) == 0 {
 		return
 	}
 	for _, pid := range pids {
-		_ = syscall.Kill(pid, syscall.SIGTERM)
+		requestStop(pid)
 	}
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(reapGracePeriod)
 	for _, pid := range pids {
-		// Re-confirm the pid is STILL a dolt sql-server before escalating to
-		// SIGKILL: a process that exited during the grace period may have had
-		// its pid reused by something unrelated (likelier on a loaded host).
 		if pidIsDoltSQLServer(pid) {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
+			forceKill(pid)
 		}
 	}
 }

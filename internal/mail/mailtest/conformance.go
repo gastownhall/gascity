@@ -476,42 +476,18 @@ func RunProviderTests(t *testing.T, newProvider func(t *testing.T) mail.Provider
 
 	// --- Group 10: Delete ---
 
-	t.Run("Delete_RemovesFromAll", func(t *testing.T) {
-		p := newProvider(t)
-		sent, err := p.Send("alice", "bob", "", "delete me")
-		if err != nil {
-			t.Fatalf("Send: %v", err)
-		}
-		if err := p.Delete(sent.ID); err != nil {
-			t.Fatalf("Delete: %v", err)
-		}
-		msgs, err := p.Inbox("bob")
-		if err != nil {
-			t.Fatalf("Inbox: %v", err)
-		}
-		if len(msgs) != 0 {
-			t.Errorf("Inbox after Delete = %d, want 0", len(msgs))
-		}
+	t.Run("Delete_RemovesMessageFromEveryView", func(t *testing.T) {
+		runRemovalVisibilityContract(t, newProvider(t), func(p mail.Provider, id string) error {
+			return p.Delete(id)
+		})
 	})
 
 	// --- Group 11: Archive ---
 
-	t.Run("Archive_RemovesFromInbox", func(t *testing.T) {
-		p := newProvider(t)
-		sent, err := p.Send("alice", "bob", "", "archive me")
-		if err != nil {
-			t.Fatalf("Send: %v", err)
-		}
-		if err := p.Archive(sent.ID); err != nil {
-			t.Fatalf("Archive: %v", err)
-		}
-		msgs, err := p.Inbox("bob")
-		if err != nil {
-			t.Fatalf("Inbox: %v", err)
-		}
-		if len(msgs) != 0 {
-			t.Errorf("Inbox after Archive = %d messages, want 0", len(msgs))
-		}
+	t.Run("Archive_RemovesMessageFromEveryView", func(t *testing.T) {
+		runRemovalVisibilityContract(t, newProvider(t), func(p mail.Provider, id string) error {
+			return p.Archive(id)
+		})
 	})
 
 	t.Run("Archive_AlreadyArchivedReturnsError", func(t *testing.T) {
@@ -825,6 +801,132 @@ func RunProviderTests(t *testing.T, newProvider func(t *testing.T) mail.Provider
 		}
 		if len(msgs) != 1 {
 			t.Errorf("Inbox after MarkUnread = %d, want 1", len(msgs))
+		}
+	})
+}
+
+func runRemovalVisibilityContract(t *testing.T, p mail.Provider, remove func(mail.Provider, string) error) {
+	t.Helper()
+
+	target, err := p.Send("alice", "bob", "archive target", "remove this message")
+	if err != nil {
+		t.Fatalf("Send target: %v", err)
+	}
+	reply, err := p.Reply(target.ID, "bob", "RE: archive target", "keep this reply")
+	if err != nil {
+		t.Fatalf("Reply before removal: %v", err)
+	}
+	survivor, err := p.Send("alice", "bob", "survivor", "keep this message")
+	if err != nil {
+		t.Fatalf("Send survivor: %v", err)
+	}
+	if err := remove(p, target.ID); err != nil {
+		t.Fatalf("remove target: %v", err)
+	}
+	if _, err := p.Get(target.ID); !errors.Is(err, mail.ErrNotFound) {
+		t.Errorf("Get(removed message) error = %v, want ErrNotFound", err)
+	}
+	if _, err := p.Read(target.ID); !errors.Is(err, mail.ErrNotFound) {
+		t.Errorf("Read(removed message) error = %v, want ErrNotFound", err)
+	}
+	if _, err := p.Reply(target.ID, "bob", "too late", "must not create"); !errors.Is(err, mail.ErrNotFound) {
+		t.Errorf("Reply(removed message) error = %v, want ErrNotFound", err)
+	}
+	if err := p.MarkRead(target.ID); !errors.Is(err, mail.ErrNotFound) {
+		t.Errorf("MarkRead(removed message) error = %v, want ErrNotFound", err)
+	}
+	if err := p.MarkUnread(target.ID); !errors.Is(err, mail.ErrNotFound) {
+		t.Errorf("MarkUnread(removed message) error = %v, want ErrNotFound", err)
+	}
+
+	inbox, err := p.Inbox("bob")
+	if err != nil {
+		t.Fatalf("Inbox after removal: %v", err)
+	}
+	assertOnlyMessage(t, "Inbox after removal", inbox, survivor.ID)
+
+	checked, err := p.Check("bob")
+	if err != nil {
+		t.Fatalf("Check after removal: %v", err)
+	}
+	assertOnlyMessage(t, "Check after removal", checked, survivor.ID)
+
+	all, err := p.All("bob")
+	if err != nil {
+		t.Fatalf("All after removal: %v", err)
+	}
+	assertOnlyMessage(t, "All after removal", all, survivor.ID)
+
+	total, unread, err := p.Count("bob")
+	if err != nil {
+		t.Fatalf("Count after removal: %v", err)
+	}
+	if total != 1 || unread != 1 {
+		t.Errorf("Count after removal = (%d, %d), want (1, 1)", total, unread)
+	}
+
+	thread, err := p.Thread(target.ThreadID)
+	if err != nil {
+		t.Fatalf("Thread(stable ID) after removal: %v", err)
+	}
+	assertOnlyMessage(t, "Thread(stable ID) after removal", thread, reply.ID)
+
+	threadByRemovedID, err := p.Thread(target.ID)
+	if err != nil {
+		t.Fatalf("Thread(removed message ID): %v", err)
+	}
+	for _, msg := range threadByRemovedID {
+		if msg.ID == target.ID {
+			t.Errorf("Thread(removed message ID) returned removed message %q", target.ID)
+		}
+	}
+}
+
+func assertOnlyMessage(t *testing.T, operation string, messages []mail.Message, wantID string) {
+	t.Helper()
+	if len(messages) != 1 {
+		t.Errorf("%s returned IDs %v, want [%s]", operation, messageIDs(messages), wantID)
+		return
+	}
+	if messages[0].ID != wantID {
+		t.Errorf("%s returned ID %q, want %q", operation, messages[0].ID, wantID)
+	}
+}
+
+func messageIDs(messages []mail.Message) []string {
+	ids := make([]string, len(messages))
+	for i, msg := range messages {
+		ids[i] = msg.ID
+	}
+	return ids
+}
+
+// RunReplyToOwnMessageTests runs the self-reply contract: when the replier is
+// the sender of the message being replied to, the reply goes to that message's
+// recipient, never back to the replier. It is separate from RunProviderTests
+// because exec-backed providers delegate the reply target to an external
+// script that has not adopted this rule; in-process providers (the bead store,
+// the Fake) must run it. newProvider returns a fresh, empty provider per test.
+func RunReplyToOwnMessageTests(t *testing.T, newProvider func(t *testing.T) mail.Provider) {
+	t.Helper()
+
+	t.Run("Reply_BySenderGoesToOriginalRecipient", func(t *testing.T) {
+		p := newProvider(t)
+		sent, err := p.Send("alice", "bob", "Hello", "first")
+		if err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+		// alice is the parent's sender replying on the thread it started: the other
+		// party is bob, never alice herself.
+		reply, err := p.Reply(sent.ID, "alice", "RE: Hello", "follow-up")
+		if err != nil {
+			t.Fatalf("Reply: %v", err)
+		}
+		if reply.To != "bob" {
+			t.Errorf("Reply To = %q, want %q (original recipient, not the replier)", reply.To, "bob")
+		}
+		if reply.From != "alice" {
+			t.Errorf("Reply From = %q, want %q", reply.From, "alice")
 		}
 	})
 }

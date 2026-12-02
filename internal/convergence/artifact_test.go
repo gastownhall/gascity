@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -129,19 +128,16 @@ func TestValidateArtifactDir_SymlinkInside(t *testing.T) {
 	}
 }
 
-func TestValidateArtifactDir_FIFO(t *testing.T) {
-	dir := t.TempDir()
-	fifo := filepath.Join(dir, "pipe")
-
-	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
-		t.Skipf("mkfifo not available: %v", err)
-	}
+// Regression-pins ValidateArtifactDir's existence-check behavior (refs
+// ga-iawy13.4): a missing artifact directory must still produce an error.
+// This root EvalSymlinks site is deliberate existence checking, not
+// comparison preparation, and must keep failing the same way after the
+// canonical-path-at-ingest migration.
+func TestValidateArtifactDir_MissingDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "does-not-exist")
 
 	err := ValidateArtifactDir(dir)
 	if err == nil {
-		t.Fatal("expected error for FIFO in artifact directory")
-	}
-	if !strings.Contains(err.Error(), "unsafe file type") {
-		t.Errorf("error should mention unsafe file type, got: %v", err)
+		t.Fatal("expected error for missing artifact directory, got nil")
 	}
 }

@@ -92,7 +92,7 @@ type cityCreateRequest struct {
 // request_id. Polling is unnecessary.
 type asyncAcceptedResponse struct {
 	RequestID   string `json:"request_id" doc:"Correlation ID. Watch /v0/events/stream for request.result.city.create, request.result.city.unregister, or request.failed with this request_id."`
-	EventCursor string `json:"event_cursor" doc:"Supervisor event-stream cursor captured before the async request was accepted. Pass this value as after_cursor to /v0/events/stream to receive the request result without replaying unrelated historical backlog. A value of 0 can also mean no event provider is configured or every event log is empty."`
+	EventCursor string `json:"event_cursor" doc:"Supervisor event-stream cursor captured before the async request was accepted. Pass this value as after_cursor to /v0/events/stream to receive the request result. A populated cursor resumes each city at its exact per-city position, so no unrelated historical backlog is replayed. The value 0 is returned only when no event provider is registered at capture time; passing 0 back requests a replay from zero for every provider present at resume time, which still delivers this request result because no provider predates the capture boundary."`
 }
 
 // SupervisorCityCreateInput is the input for POST /v0/city.
@@ -142,7 +142,7 @@ type SupervisorEventListInput struct {
 // SupervisorEventListOutput is the response for GET /v0/events (supervisor scope).
 type SupervisorEventListOutput struct {
 	Body struct {
-		EventCursor string            `json:"event_cursor" doc:"Supervisor event-stream cursor captured before the history snapshot was listed. Pass this value as after_cursor to /v0/events/stream to receive events emitted after the snapshot boundary without replaying unrelated historical backlog."`
+		EventCursor string            `json:"event_cursor" doc:"Supervisor event-stream cursor captured before the history snapshot was listed. Pass this value as after_cursor to /v0/events/stream to receive events emitted after the snapshot boundary. A populated cursor resumes each city at its exact per-city position, so no unrelated historical backlog is replayed. The value 0 is returned only when no event provider is registered at capture time; passing 0 back requests a replay from zero for every provider present at resume time."`
 		Items       []WireTaggedEvent `json:"items"`
 		Total       int               `json:"total"`
 	}
@@ -676,7 +676,7 @@ func (sm *SupervisorMux) humaHandleEventList(_ context.Context, input *Superviso
 	}
 	var evts []events.TaggedEvent
 	var err error
-	optimizedTail := input.Limit > 0 && supervisorEventListFilterIsEmpty(filter)
+	optimizedTail := input.Limit > 0 && filterIsEmpty(filter)
 	if optimizedTail {
 		evts, err = mux.ListTail(filter, input.Limit)
 	} else {
@@ -709,10 +709,6 @@ func (sm *SupervisorMux) humaHandleEventList(_ context.Context, input *Superviso
 	}
 	out.Body.Items = wires
 	return out, nil
-}
-
-func supervisorEventListFilterIsEmpty(filter events.Filter) bool {
-	return filter == (events.Filter{})
 }
 
 func (sm *SupervisorMux) currentSupervisorEventTotal() int {
@@ -751,6 +747,12 @@ func supervisorEventCursorFromMux(mux *events.Multiplexer) (string, error) {
 	if cursor := events.FormatCursor(cursors); cursor != "" {
 		return cursor, nil
 	}
+	// No providers are registered yet, so there is no per-city boundary to
+	// capture. Return literal "0": resolveGlobalStreamCursors treats it as a
+	// replay-from-zero request, which lets an async caller still catch its
+	// result event once its city registers. Because no provider predates this
+	// cursor, the replay carries no pre-capture backlog. Callers that want a
+	// no-backlog head start must omit after_cursor instead of sending "0".
 	return "0", nil
 }
 
@@ -761,11 +763,12 @@ func supervisorEventCursorFromMux(mux *events.Multiplexer) (string, error) {
 // which now replays a city's entire retained history across archives.
 //
 // With no resume cursor — a head-start client or the attach-only precheck —
-// every city starts from its latest cursor. With a resume cursor, cities the
-// cursor omits are floored to their latest cursor so a cursor that predates a
-// newly registered city cannot trigger a full-history flood for it. It fails
-// closed on a LatestCursor error rather than letting unresolved cities default
-// to cursor 0. The returned map is always non-nil on success.
+// every city starts from its latest cursor. The literal cursor "0" explicitly
+// requests replay from zero for every current provider. With any other resume
+// cursor, cities the cursor omits are floored to their latest cursor so a cursor
+// that predates a newly registered city cannot trigger a full-history flood for
+// it. It fails closed on a LatestCursor error rather than letting unresolved
+// cities default to cursor 0. The returned map is always non-nil on success.
 func resolveGlobalStreamCursors(mux *events.Multiplexer, resumeCursor string) (map[string]uint64, error) {
 	resumeCursor = strings.TrimSpace(resumeCursor)
 	if resumeCursor == "" {
@@ -787,6 +790,10 @@ func resolveGlobalStreamCursors(mux *events.Multiplexer, resumeCursor string) (m
 		return nil, err
 	}
 	for city, seq := range latest {
+		if resumeCursor == "0" {
+			cursors[city] = 0
+			continue
+		}
 		if _, ok := cursors[city]; !ok {
 			cursors[city] = seq
 		}
@@ -843,6 +850,10 @@ func (sm *SupervisorMux) streamGlobalEvents(hctx huma.Context, input *Supervisor
 		cursor = strings.TrimSpace(input.AfterCursor)
 	}
 
+	// Subscribe to city-set changes before reading the city set, so a city
+	// that starts while the stream is still connecting closes this channel
+	// and is attached by the loop below instead of waiting for the resync.
+	changes := sm.cityChanges()
 	mux := sm.buildMultiplexer()
 	// Resolve per-city cursors so no city falls through to Watch(0) full-history
 	// replay: head-start clients start every city from now, and a resume cursor
@@ -859,40 +870,109 @@ func (sm *SupervisorMux) streamGlobalEvents(hctx huma.Context, input *Supervisor
 		return
 	}
 	defer mw.Close() //nolint:errcheck
+	// The city set can empty and refill while the client stays connected:
+	// keep the stream open (heartbeats keep flowing) when every city detaches.
+	mw.StayOpen()
+	// position is the composite SSE id's source of truth. It is shared with the
+	// background membership sync below, which reads it to resume returning
+	// cities and prunes cities that left the provider set from it.
+	position := events.NewStreamCursor(cursors)
 	flushSSEHeaders(hctx)
 
 	keepalive := time.NewTicker(sseKeepalive)
 	defer keepalive.Stop()
 
-	type result struct {
-		event events.TaggedEvent
-		err   error
-	}
-	ch := make(chan result, 1)
-	readNext := func() {
-		go func() {
-			te, err := mw.Next()
-			select {
-			case ch <- result{event: te, err: err}:
-			case <-hctx.Context().Done():
+	// The city set is not fixed at connect time (#6861): attach cities that
+	// start after the client connected and detach cities that go away,
+	// whenever the resolver signals a change and on a slow periodic resync.
+	//
+	// A sync reads the city registry and opens city watchers, either of which
+	// can block on a slow or hung city provider. It therefore runs in a
+	// background goroutine, at most one at a time per stream, while the select
+	// loop keeps delivering events from the cities already attached and
+	// sending heartbeats. A change signal or resync tick that arrives while a
+	// sync is in flight is coalesced into one follow-up sync.
+	resync := time.NewTicker(sm.eventStreamResyncInterval())
+	defer resync.Stop()
+	replayNewCitiesFromZero := cursor == "0"
+	streamCtx := hctx.Context()
+	syncDone := make(chan struct{}, 1)
+	syncing, syncPending := false, false
+	runSync := func() {
+		defer func() { syncDone <- struct{}{} }()
+		providers := sm.globalEventProviders()
+		// Prune departing cities before their watchers are detached, so no
+		// frame sent after a detach still names a city that left.
+		position.Retain(providers)
+		_, err := mw.Sync(providers, func(city string, p events.Provider) (uint64, error) {
+			// A city the client already has a position for (from its resume
+			// cursor, from what this stream delivered, or from before it left
+			// the city set) resumes there without a gap. Otherwise it starts
+			// from "now", like a head-start connection, unless the client
+			// asked for replay from zero.
+			seq, ok := position.Resume(city)
+			if !ok && !replayNewCitiesFromZero {
+				var err error
+				if seq, err = p.LatestSeq(); err != nil {
+					return 0, err
+				}
 			}
-		}()
+			// Record the city's start seq before its watcher exists, so the
+			// composite SSE id carries it and a reconnect resumes the city from
+			// where this stream attached. Sync starts delivering a city's events
+			// as soon as its watcher attaches, before Sync returns: recording
+			// the start seq afterwards would let the city's first frames go out
+			// with an id that omits the city.
+			position.Attach(map[string]uint64{city: seq})
+			return seq, nil
+		})
+		if err != nil && streamCtx.Err() == nil {
+			log.Printf("api: supervisor events-stream: syncing city watchers: %v", err)
+		}
 	}
-	readNext()
+	requestSync := func() {
+		if syncing {
+			syncPending = true
+			return
+		}
+		syncing = true
+		go runSync()
+	}
+
+	ch := readEventsAhead(hctx.Context(), mw.Next)
 
 	for {
 		select {
 		case <-hctx.Context().Done():
 			return
-		case r := <-ch:
+		case <-changes:
+			changes = sm.cityChanges()
+			requestSync()
+		case <-resync.C:
+			requestSync()
+		case <-syncDone:
+			syncing = false
+			if syncPending {
+				syncPending = false
+				requestSync()
+			}
+		case r, ok := <-ch:
+			if !ok {
+				return
+			}
 			if r.err != nil {
 				log.Printf("api: supervisor events-stream: multiplex Next failed: %v", r.err)
 				return
 			}
-			cursors[r.event.City] = r.event.Seq
+			if !position.Advance(r.event.City, r.event.Seq) {
+				// A city that left and came back resumed from its last
+				// delivered seq; drop what its earlier watcher already
+				// delivered.
+				continue
+			}
 			var wfp *workflowEventProjection
 			if cs := sm.resolver.CityState(r.event.City); cs != nil {
-				wfp = projectWorkflowEvent(cs, r.event.Event)
+				wfp = projectWorkflowEventWithSlack(cs, r.event.Event, len(ch))
 			}
 			envelope, decodeErr := wireTaggedEventFrom(r.event, wfp)
 			if decodeErr != nil {
@@ -902,17 +982,15 @@ func (sm *SupervisorMux) streamGlobalEvents(hctx huma.Context, input *Supervisor
 				// firing in practice.
 				log.Printf("api: supervisor events-stream skip %s seq=%d city=%s: %v",
 					r.event.Type, r.event.Seq, r.event.City, decodeErr)
-				readNext()
 				continue
 			}
-			if err := send(StringIDMessage{ID: events.FormatCursor(cursors), Data: envelope}); err != nil {
+			if err := send(StringIDMessage{ID: position.Format(), Data: envelope}); err != nil {
 				// Client disconnected or encoding failed — draining
 				// further events off the multiplexer wastes work and
 				// masks the disconnect. Exit; the per-city stream
 				// endpoints do the same on send failure.
 				return
 			}
-			readNext()
 		case t := <-keepalive.C:
 			// Emit a heartbeat frame (no ID so reconnect cursor is preserved).
 			// Idle proxies drop long-lived SSE without traffic; skipping this

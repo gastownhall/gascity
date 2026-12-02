@@ -2,6 +2,7 @@
 package overlay
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -24,6 +25,16 @@ func IsPreserveExistingWarning(line string) bool {
 // copies the file to dst, creating parent directories as needed. When dst
 // already exists as a directory, the source basename is preserved under dst.
 func CopyFileOrDir(src, dst string, stderr io.Writer) error {
+	return copyFileOrDir(src, dst, "", false, stderr)
+}
+
+// CopyFileOrDirWithRel copies src into dst, applying platform adaptation using
+// relPath as the destination-relative file path or directory prefix.
+func CopyFileOrDirWithRel(src, dst, relPath string, stderr io.Writer) error {
+	return copyFileOrDir(src, dst, relPath, true, stderr)
+}
+
+func copyFileOrDir(src, dst, relPath string, adaptSingleFile bool, stderr io.Writer) error {
 	info, err := os.Stat(src)
 	if os.IsNotExist(err) {
 		return nil
@@ -32,28 +43,24 @@ func CopyFileOrDir(src, dst string, stderr io.Writer) error {
 		return fmt.Errorf("overlay: stat %q: %w", src, err)
 	}
 	if info.IsDir() {
+		if adaptSingleFile && platformAdaptsDirectoryCopies() {
+			return copyDirWithDestRel(src, dst, filepath.Clean(relPath), stderr)
+		}
 		return CopyDir(src, dst, stderr)
 	}
 	if dstInfo, err := os.Stat(dst); err == nil && dstInfo.IsDir() {
 		dst = filepath.Join(dst, filepath.Base(src))
 	}
+	if adaptSingleFile {
+		return copyFileForPlatform(src, dst, relPath)
+	}
 	return copyFile(src, dst)
 }
 
-// CopyDir recursively copies all files from srcDir into dstDir.
-// Directory structure is preserved. File permissions are preserved.
-// If srcDir does not exist, returns nil (no-op).
-// Individual file copy failures are logged to stderr but don't abort.
-func CopyDir(srcDir, dstDir string, stderr io.Writer) error {
-	return copyDir(srcDir, dstDir, stderr, nil)
-}
-
-type preserveExistingFunc func(relPath string) bool
-
-func copyDir(srcDir, dstDir string, stderr io.Writer, preserveExisting preserveExistingFunc) error {
+func copyDirWithDestRel(srcDir, dstDir, dstRelPrefix string, stderr io.Writer) error {
 	info, err := os.Stat(srcDir)
 	if os.IsNotExist(err) {
-		return nil // Missing source dir is a no-op (like Gas Town).
+		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("overlay: stat %q: %w", srcDir, err)
@@ -61,11 +68,10 @@ func copyDir(srcDir, dstDir string, stderr io.Writer, preserveExisting preserveE
 	if !info.IsDir() {
 		return fmt.Errorf("overlay: %q is not a directory", srcDir)
 	}
-	return copyDirRecursive(srcDir, dstDir, "", stderr, preserveExisting)
+	return copyDirWithDestRelRecursive(srcDir, dstDir, "", dstRelPrefix, stderr)
 }
 
-// copyDirRecursive walks srcBase/rel and copies files into dstBase/rel.
-func copyDirRecursive(srcBase, dstBase, rel string, stderr io.Writer, preserveExisting preserveExistingFunc) error {
+func copyDirWithDestRelRecursive(srcBase, dstBase, rel, dstRelPrefix string, stderr io.Writer) error {
 	srcPath := srcBase
 	if rel != "" {
 		srcPath = filepath.Join(srcBase, rel)
@@ -82,6 +88,105 @@ func copyDirRecursive(srcBase, dstBase, rel string, stderr io.Writer, preserveEx
 			entryRel = filepath.Join(rel, entry.Name())
 		}
 
+		if skipRuntimeMirror(entryRel) {
+			continue
+		}
+
+		if entry.IsDir() {
+			dstSubDir := filepath.Join(dstBase, entryRel)
+			if err := os.MkdirAll(dstSubDir, 0o755); err != nil {
+				fmt.Fprintf(stderr, "overlay: mkdir %q: %v\n", dstSubDir, err) //nolint:errcheck
+				continue
+			}
+			if err := copyDirWithDestRelRecursive(srcBase, dstBase, entryRel, dstRelPrefix, stderr); err != nil {
+				fmt.Fprintf(stderr, "overlay: %v\n", err) //nolint:errcheck
+			}
+			continue
+		}
+		src := filepath.Join(srcBase, entryRel)
+		dst := filepath.Join(dstBase, entryRel)
+		adaptRel := entryRel
+		if dstRelPrefix != "." && dstRelPrefix != "" {
+			adaptRel = filepath.Join(dstRelPrefix, entryRel)
+		}
+		if err := copyOrMergeFileWithAdaptRel(src, dst, adaptRel, IsMergeablePath(entryRel), WrapsBareHooks(entryRel)); err != nil {
+			fmt.Fprintf(stderr, "overlay: %v\n", err) //nolint:errcheck
+		}
+	}
+	return nil
+}
+
+// CopyDir recursively copies all files from srcDir into dstDir.
+// Directory structure is preserved. File permissions are preserved.
+// If srcDir does not exist, returns nil (no-op).
+// Individual file copy failures are logged to stderr but don't abort.
+func CopyDir(srcDir, dstDir string, stderr io.Writer) error {
+	return copyDir(srcDir, dstDir, stderr, nil, nil)
+}
+
+// preserveExistingFunc reports whether the destination file dst, staged from
+// the overlay path relPath, must be kept if it already exists. It may read dst
+// to decide; a dst that does not exist is staged whatever it returns.
+type preserveExistingFunc func(relPath, dst string) bool
+
+// skipRuntimeMirror reports whether relPath is the runtime `.gc` mirror (the
+// entry itself or anything beneath it) at the root of a copy operation, so it is
+// never staged into an overlay destination. It is intentionally placed in the
+// shared copyDirRecursive walk, so it applies to every copyDir caller —
+// CopyDir, StageDir, stageDirStrict, CopyFileOrDir, and the provider-aware
+// CopyDirForProvider(s) — not only the provider-specific staging paths. That is
+// correct for today's callers, which are all overlay-to-workdir staging paths
+// where a top-level `.gc/` mirror must never be copied; a future caller that
+// legitimately needs to copy a tree containing a top-level `.gc/` would need a
+// variant that does not carry this guard. Names merely prefixed with ".gc"
+// (e.g. ".gcignore") are not matched.
+//
+// It is unconditional: a caller-supplied SkipFunc can only skip more, never
+// re-enable staging of the runtime mirror.
+func skipRuntimeMirror(relPath string) bool {
+	clean := filepath.Clean(relPath)
+	return clean == ".gc" || strings.HasPrefix(clean, ".gc"+string(filepath.Separator))
+}
+
+func copyDir(srcDir, dstDir string, stderr io.Writer, preserveExisting preserveExistingFunc, skip SkipFunc) error {
+	info, err := os.Stat(srcDir)
+	if os.IsNotExist(err) {
+		return nil // Missing source dir is a no-op (like Gas Town).
+	}
+	if err != nil {
+		return fmt.Errorf("overlay: stat %q: %w", srcDir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("overlay: %q is not a directory", srcDir)
+	}
+	return copyDirRecursive(srcDir, dstDir, "", stderr, preserveExisting, skip)
+}
+
+// copyDirRecursive walks srcBase/rel and copies files into dstBase/rel. The
+// runtime `.gc` mirror is always skipped. When skip is non-nil, entries for
+// which it returns true are additionally omitted (files and whole subtrees),
+// matching CopyDirWithSkip semantics on the best-effort path.
+func copyDirRecursive(srcBase, dstBase, rel string, stderr io.Writer, preserveExisting preserveExistingFunc, skip SkipFunc) error {
+	srcPath := srcBase
+	if rel != "" {
+		srcPath = filepath.Join(srcBase, rel)
+	}
+
+	entries, err := os.ReadDir(srcPath)
+	if err != nil {
+		return fmt.Errorf("overlay: reading %q: %w", srcPath, err)
+	}
+
+	for _, entry := range entries {
+		entryRel := entry.Name()
+		if rel != "" {
+			entryRel = filepath.Join(rel, entry.Name())
+		}
+
+		if skipRuntimeMirror(entryRel) || (skip != nil && skip(entryRel, entry.IsDir())) {
+			continue
+		}
+
 		if entry.IsDir() {
 			// Create destination subdirectory and recurse.
 			dstSubDir := filepath.Join(dstBase, entryRel)
@@ -89,7 +194,7 @@ func copyDirRecursive(srcBase, dstBase, rel string, stderr io.Writer, preserveEx
 				fmt.Fprintf(stderr, "overlay: mkdir %q: %v\n", dstSubDir, err) //nolint:errcheck
 				continue
 			}
-			if err := copyDirRecursive(srcBase, dstBase, entryRel, stderr, preserveExisting); err != nil {
+			if err := copyDirRecursive(srcBase, dstBase, entryRel, stderr, preserveExisting, skip); err != nil {
 				fmt.Fprintf(stderr, "overlay: %v\n", err) //nolint:errcheck
 			}
 			continue
@@ -98,8 +203,16 @@ func copyDirRecursive(srcBase, dstBase, rel string, stderr io.Writer, preserveEx
 		// Copy file (merge if applicable).
 		src := filepath.Join(srcBase, entryRel)
 		dst := filepath.Join(dstBase, entryRel)
-		if preserveExisting != nil && preserveExisting(entryRel) {
+		if preserveExisting != nil && preserveExisting(entryRel, dst) {
 			if _, err := os.Stat(dst); err == nil {
+				// A dst byte-identical to src already holds exactly what this
+				// overlay would stage, whichever writer put it there (typically
+				// gc's own Kiro AGENTS.md fallback from an earlier stage).
+				// Keeping it preserves nothing over the overlay, so skip it
+				// without a warning.
+				if sameFileBytes(src, dst) {
+					continue
+				}
 				fmt.Fprintf(stderr, "%s%q; skipped %q\n", PreserveExistingWarningPrefix, dst, src) //nolint:errcheck
 				continue
 			} else if !os.IsNotExist(err) {
@@ -107,11 +220,25 @@ func copyDirRecursive(srcBase, dstBase, rel string, stderr io.Writer, preserveEx
 				continue
 			}
 		}
-		if err := copyOrMergeFile(src, dst, IsMergeablePath(entryRel), WrapsBareHooks(entryRel)); err != nil {
+		if err := copyOrMergeFile(src, dst, entryRel, IsMergeablePath(entryRel), WrapsBareHooks(entryRel)); err != nil {
 			fmt.Fprintf(stderr, "overlay: %v\n", err) //nolint:errcheck
 		}
 	}
 	return nil
+}
+
+// sameFileBytes reports whether src and dst are both readable and hold
+// identical bytes. Any read error reports false.
+func sameFileBytes(src, dst string) bool {
+	srcData, err := os.ReadFile(src)
+	if err != nil {
+		return false
+	}
+	dstData, err := os.ReadFile(dst)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(srcData, dstData)
 }
 
 // SkipFunc reports whether a file or directory should be skipped during copy.
@@ -172,7 +299,7 @@ func copyDirWithSkipRecursive(srcBase, dstBase, rel string, skip SkipFunc) error
 
 		src := filepath.Join(srcBase, entryRel)
 		dst := filepath.Join(dstBase, entryRel)
-		if err := copyOrMergeFile(src, dst, IsMergeablePath(entryRel), WrapsBareHooks(entryRel)); err != nil {
+		if err := copyOrMergeFile(src, dst, entryRel, IsMergeablePath(entryRel), WrapsBareHooks(entryRel)); err != nil {
 			return err
 		}
 	}
@@ -196,6 +323,29 @@ func HasProviderDir(srcDir, providerName string) bool {
 	return err == nil && info.IsDir()
 }
 
+// isPerProviderPath reports whether relPath is the per-provider/ directory
+// itself or any entry beneath it. Universal overlay copies skip this subtree so
+// per-provider files are staged only for the resolved provider slots.
+func isPerProviderPath(relPath string) bool {
+	return relPath == PerProviderDir || filepath.Dir(relPath) == PerProviderDir ||
+		len(relPath) > len(PerProviderDir)+1 && relPath[:len(PerProviderDir)+1] == PerProviderDir+string(filepath.Separator)
+}
+
+// universalOverlaySkip composes the skips for the universal (non per-provider)
+// copy phase. That phase runs through CopyDirWithSkip, which does not carry
+// copyDirRecursive's unconditional runtime-mirror guard, so the guard is
+// applied here explicitly: the runtime `.gc` mirror is never staged, the
+// per-provider/ subtree is deferred to the resolved provider slots, and the
+// caller's optional skip may only skip more.
+func universalOverlaySkip(skip SkipFunc) SkipFunc {
+	return func(relPath string, isDir bool) bool {
+		if skipRuntimeMirror(relPath) || isPerProviderPath(relPath) {
+			return true
+		}
+		return skip != nil && skip(relPath, isDir)
+	}
+}
+
 // CopyDirForProvider copies overlay files with provider awareness:
 //  1. Copies everything EXCEPT the per-provider/ subtree (universal files).
 //  2. If per-provider/<providerName>/ exists, copies its contents into dst
@@ -214,20 +364,15 @@ func CopyDirForProvider(srcDir, dstDir, providerName string, stderr io.Writer) e
 		return fmt.Errorf("overlay: %q is not a directory", srcDir)
 	}
 
-	// Step 1: copy universal files (skip per-provider/).
-	skip := func(relPath string, _ bool) bool {
-		// Skip the per-provider directory itself and all its contents.
-		return relPath == PerProviderDir || filepath.Dir(relPath) == PerProviderDir ||
-			len(relPath) > len(PerProviderDir)+1 && relPath[:len(PerProviderDir)+1] == PerProviderDir+string(filepath.Separator)
-	}
-	if err := CopyDirWithSkip(srcDir, dstDir, skip, stderr); err != nil {
+	// Step 1: copy universal files (skip per-provider/ and the runtime mirror).
+	if err := CopyDirWithSkip(srcDir, dstDir, universalOverlaySkip(nil), stderr); err != nil {
 		return err
 	}
 
 	// Step 2: copy provider-specific files (flattened into dst).
 	if providerName != "" {
 		providerDir := filepath.Join(srcDir, PerProviderDir, providerName)
-		if err := copyDir(providerDir, dstDir, stderr, providerPreserveExisting(providerName)); err != nil {
+		if err := copyDir(providerDir, dstDir, stderr, providerPreserveExisting(providerName), nil); err != nil {
 			return err
 		}
 	}
@@ -247,6 +392,26 @@ func CopyDirForProvider(srcDir, dstDir, providerName string, stderr io.Writer) e
 // wins when two providers ship the same rel path (last-writer-wins via
 // overwrite or JSON merge).
 func CopyDirForProviders(srcDir, dstDir string, providers []string, stderr io.Writer) error {
+	return CopyDirForProvidersWithSkip(srcDir, dstDir, providers, nil, stderr)
+}
+
+// CopyDirForProvidersWithSkip behaves like CopyDirForProviders but additionally
+// omits any file for which skip returns true, in BOTH the universal and the
+// per-provider copy phases.
+//
+// It exists for the build_desired_state home-dir staging path: that
+// path stages provider overlays and then runs hooks.Install on the SAME
+// directory. Reconciler-owned mergeable files (overlay.IsMergeablePath —
+// .codex/hooks.json et al.) must be skipped here so hooks.Install is the sole
+// writer on that reconcile tick and the two writers cannot leave a permanent
+// hybrid hook document. The runtime task-worktree staging path passes a nil
+// skip and keeps staging those files, because there hooks.Install never runs
+// and staging is the sole writer.
+//
+// The skip does not make hooks.Install the only writer everywhere: for a
+// persistent agent, session-start staging writes the same paths via the
+// nil-skip path, so a hybrid can reappear until the next tick converges it.
+func CopyDirForProvidersWithSkip(srcDir, dstDir string, providers []string, skip SkipFunc, stderr io.Writer) error {
 	info, err := os.Stat(srcDir)
 	if os.IsNotExist(err) {
 		return nil
@@ -258,16 +423,14 @@ func CopyDirForProviders(srcDir, dstDir string, providers []string, stderr io.Wr
 		return fmt.Errorf("overlay: %q is not a directory", srcDir)
 	}
 
-	// Step 1: copy universal files (skip per-provider/).
-	skip := func(relPath string, _ bool) bool {
-		return relPath == PerProviderDir || filepath.Dir(relPath) == PerProviderDir ||
-			len(relPath) > len(PerProviderDir)+1 && relPath[:len(PerProviderDir)+1] == PerProviderDir+string(filepath.Separator)
-	}
-	if err := CopyDirWithSkip(srcDir, dstDir, skip, stderr); err != nil {
+	// Step 1: copy universal files (skip per-provider/, the runtime mirror, and
+	// caller-skipped paths).
+	if err := CopyDirWithSkip(srcDir, dstDir, universalOverlaySkip(skip), stderr); err != nil {
 		return err
 	}
 
-	// Step 2: copy per-provider slots in order, deduped.
+	// Step 2: copy per-provider slots in order, deduped. The caller skip is
+	// applied to the flattened per-provider rel paths (e.g. .codex/hooks.json).
 	seen := make(map[string]bool, len(providers))
 	for _, p := range providers {
 		if p == "" || seen[p] {
@@ -275,7 +438,7 @@ func CopyDirForProviders(srcDir, dstDir string, providers []string, stderr io.Wr
 		}
 		seen[p] = true
 		providerDir := filepath.Join(srcDir, PerProviderDir, p)
-		if err := copyDir(providerDir, dstDir, stderr, providerPreserveExisting(p)); err != nil {
+		if err := copyDir(providerDir, dstDir, stderr, providerPreserveExisting(p), skip); err != nil {
 			return err
 		}
 	}
@@ -286,22 +449,34 @@ func providerPreserveExisting(providerName string) preserveExistingFunc {
 	if providerName != "kiro" {
 		return nil
 	}
-	return func(relPath string) bool {
+	return func(relPath, dst string) bool {
 		// Kiro's AGENTS.md is a workspace-root instruction fallback. Once any
 		// workspace, pack, or earlier overlay has provided it, later Kiro
 		// overlays preserve that file instead of replacing instructions.
-		return filepath.Clean(relPath) == "AGENTS.md"
+		if !platformPreserveExistingPath(filepath.Clean(relPath)) {
+			return false
+		}
+		// The one exception is a body a gc release itself wrote that tells the
+		// agent plain `gc hook` claims work (IsReleasedKiroAgentsMD). It is
+		// replaced by the current fallback. The released body is reproducible
+		// byte for byte, so nothing is backed up. An unreadable file is kept.
+		existing, err := os.ReadFile(dst)
+		return err != nil || !IsReleasedKiroAgentsMD(existing)
 	}
 }
 
 // copyOrMergeFile copies src to dst, optionally merging JSON if merge is true
 // and dst already exists. When wrapBareHooks is true (Claude settings), bare
 // hook entries in the result are normalized into wrapped form, both when
-// merging and when creating the file fresh. Falls back to plain copy on any
-// merge error.
-func copyOrMergeFile(src, dst string, merge, wrapBareHooks bool) error {
+// merging and when creating the file fresh. A merge result identical to dst
+// leaves the file untouched. Falls back to plain copy on any merge error.
+func copyOrMergeFile(src, dst, relPath string, merge, wrapBareHooks bool) error {
+	return copyOrMergeFileWithAdaptRel(src, dst, relPath, merge, wrapBareHooks)
+}
+
+func copyOrMergeFileWithAdaptRel(src, dst, adaptRelPath string, merge, wrapBareHooks bool) error {
 	if !merge {
-		return copyFile(src, dst)
+		return copyFileForPlatform(src, dst, adaptRelPath)
 	}
 	// Only merge if destination already exists.
 	dstInfo, dstErr := os.Stat(dst)
@@ -309,16 +484,17 @@ func copyOrMergeFile(src, dst string, merge, wrapBareHooks bool) error {
 		// Destination doesn't exist or can't be stat'd — canonicalize (and
 		// normalize hook shape for wrap-style files) the source before
 		// creating it.
-		return createCanonicalSettingsFile(src, dst, wrapBareHooks)
+		return createCanonicalSettingsFile(src, dst, adaptRelPath, wrapBareHooks)
 	}
 	dstData, err := os.ReadFile(dst)
 	if err != nil {
-		return createCanonicalSettingsFile(src, dst, wrapBareHooks)
+		return createCanonicalSettingsFile(src, dst, adaptRelPath, wrapBareHooks)
 	}
 	srcData, err := os.ReadFile(src)
 	if err != nil {
-		return createCanonicalSettingsFile(src, dst, wrapBareHooks)
+		return createCanonicalSettingsFile(src, dst, adaptRelPath, wrapBareHooks)
 	}
+	srcData = AdaptSettingsForPlatform(adaptRelPath, srcData)
 	var opts []MergeOption
 	if wrapBareHooks {
 		opts = append(opts, WithWrapBareHooks())
@@ -326,7 +502,12 @@ func copyOrMergeFile(src, dst string, merge, wrapBareHooks bool) error {
 	merged, err := MergeSettingsJSON(dstData, srcData, opts...)
 	if err != nil {
 		// Merge failed — fall back to overwrite.
-		return copyFile(src, dst)
+		return copyFileForPlatform(src, dst, adaptRelPath)
+	}
+	// A steady-state re-projection merges to the bytes already on disk; skip
+	// the write so a running session never sees a truncated file mid-rewrite.
+	if bytes.Equal(merged, dstData) {
+		return nil
 	}
 	// Ensure parent directory exists.
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -340,22 +521,23 @@ func copyOrMergeFile(src, dst string, merge, wrapBareHooks bool) error {
 // wrap-style files (wrapBareHooks) it also normalizes bare hook entries into
 // wrapped form by merging the source over an empty object. Falls back to a
 // plain canonical copy if the source can't be read or isn't a JSON object.
-func createCanonicalSettingsFile(src, dst string, wrapBareHooks bool) error {
+func createCanonicalSettingsFile(src, dst, relPath string, wrapBareHooks bool) error {
 	if !wrapBareHooks {
-		return copyCanonicalJSONFile(src, dst)
+		return copyCanonicalJSONFile(src, dst, relPath)
 	}
 	data, err := os.ReadFile(src)
 	if err != nil {
-		return copyCanonicalJSONFile(src, dst)
+		return copyCanonicalJSONFile(src, dst, relPath)
 	}
+	data = AdaptSettingsForPlatform(relPath, data)
 	out, err := MergeSettingsJSON([]byte("{}"), data, WithWrapBareHooks())
 	if err != nil {
 		// Source isn't a mergeable JSON object — fall back to canonical copy.
-		return copyCanonicalJSONFile(src, dst)
+		return copyCanonicalJSONFile(src, dst, relPath)
 	}
 	info, err := os.Stat(src)
 	if err != nil {
-		return copyCanonicalJSONFile(src, dst)
+		return copyCanonicalJSONFile(src, dst, relPath)
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return fmt.Errorf("creating parent for %q: %w", dst, err)
@@ -363,14 +545,14 @@ func createCanonicalSettingsFile(src, dst string, wrapBareHooks bool) error {
 	return os.WriteFile(dst, out, info.Mode().Perm())
 }
 
-func copyCanonicalJSONFile(src, dst string) error {
+func copyCanonicalJSONFile(src, dst, relPath string) error {
 	data, err := os.ReadFile(src)
 	if err != nil {
 		return copyFile(src, dst)
 	}
-	canonical, err := CanonicalJSON(data)
+	canonical, err := CanonicalJSON(AdaptSettingsForPlatform(relPath, data))
 	if err != nil {
-		return copyFile(src, dst)
+		return copyFileForPlatform(src, dst, relPath)
 	}
 	info, err := os.Stat(src)
 	if err != nil {
@@ -379,7 +561,29 @@ func copyCanonicalJSONFile(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return fmt.Errorf("creating parent for %q: %w", dst, err)
 	}
-	return os.WriteFile(dst, canonical, info.Mode().Perm())
+	return os.WriteFile(dst, canonical, info.Mode().Perm()|0o200)
+}
+
+func copyFileForPlatform(src, dst, relPath string) error {
+	if !platformAdaptsPath(relPath) {
+		return copyFile(src, dst)
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return copyFile(src, dst)
+	}
+	return writeAdaptedFile(src, dst, AdaptSettingsForPlatform(relPath, data))
+}
+
+func writeAdaptedFile(src, dst string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return fmt.Errorf("creating parent for %q: %w", dst, err)
+	}
+	info, err := os.Stat(src)
+	if err != nil {
+		return fmt.Errorf("stat %q: %w", src, err)
+	}
+	return os.WriteFile(dst, data, info.Mode().Perm()|0o200)
 }
 
 // copyFile copies a single file preserving permissions.
@@ -400,7 +604,10 @@ func copyFile(src, dst string) error {
 		return fmt.Errorf("stat %q: %w", src, err)
 	}
 
-	dstFile, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode())
+	// Remote build workers materialize action inputs read-only; copies made
+	// for later in-place editing (gc init over an example template) must be
+	// owner-writable regardless of the source mode.
+	dstFile, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm()|0o200)
 	if err != nil {
 		return fmt.Errorf("creating %q: %w", dst, err)
 	}

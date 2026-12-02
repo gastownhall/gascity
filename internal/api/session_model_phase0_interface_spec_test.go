@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -67,7 +68,6 @@ func TestPhase0APISessionTargetingSurfaces_RejectTemplateFactoryTargets(t *testi
 		},
 	}
 
-	asyncOps := map[string]bool{"POST /messages": true, "POST /submit": true}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fs := newPhase0APIOrdinaryWorkerState(t)
@@ -77,14 +77,11 @@ func TestPhase0APISessionTargetingSurfaces_RejectTemplateFactoryTargets(t *testi
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, tt.req(fs))
 
-			if asyncOps[tt.name] {
-				if rec.Code != http.StatusAccepted {
-					t.Fatalf("%s status = %d, want 202; body=%s", tt.name, rec.Code, rec.Body.String())
-				}
-			} else {
-				if rec.Code < 400 {
-					t.Fatalf("%s accepted template:worker with status %d; body=%s", tt.name, rec.Code, rec.Body.String())
-				}
+			// Async command surfaces reject undeliverable targets
+			// synchronously since the deliverability gate (2026-07-18);
+			// every surface now refuses template-factory targets up front.
+			if rec.Code < 400 {
+				t.Fatalf("%s accepted template:worker with status %d; body=%s", tt.name, rec.Code, rec.Body.String())
 			}
 		})
 	}
@@ -127,7 +124,6 @@ func TestPhase0APISessionTargetingSurfaces_BareConfigNameDoesNotCreateOrdinarySe
 		},
 	}
 
-	asyncOps := map[string]bool{"POST /messages": true, "POST /submit": true}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fs := newPhase0APIOrdinaryWorkerState(t)
@@ -137,14 +133,10 @@ func TestPhase0APISessionTargetingSurfaces_BareConfigNameDoesNotCreateOrdinarySe
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, tt.req(fs))
 
-			if asyncOps[tt.name] {
-				if rec.Code != http.StatusAccepted {
-					t.Fatalf("%s status = %d, want 202; body=%s", tt.name, rec.Code, rec.Body.String())
-				}
-			} else {
-				if rec.Code < 400 {
-					t.Fatalf("%s accepted ordinary config name worker with status %d; body=%s", tt.name, rec.Code, rec.Body.String())
-				}
+			// Async command surfaces reject undeliverable targets
+			// synchronously since the deliverability gate (2026-07-18).
+			if rec.Code < 400 {
+				t.Fatalf("%s accepted ordinary config name worker with status %d; body=%s", tt.name, rec.Code, rec.Body.String())
 			}
 		})
 	}
@@ -336,7 +328,7 @@ func TestPhase0APIMailQuery_BareNamedSessionUsesTargetedRecipientLookup(t *testi
 	fs.cityBeadStore = noBroadAPISessionListStore{Store: baseStore, t: t}
 	srv := New(fs)
 
-	recipients := srv.resolveMailQueryRecipientsWithContext(t.Context(), "worker")
+	recipients := srv.resolveMailQueryWithContext(t.Context(), "worker").recipients
 	want := []string{live.ID, closed.ID, "live-worker", "myrig/worker", "s-gc-test-city-worker", "s-gc-test-city-worker-old", "worker"}
 	if strings.Join(recipients, ",") != strings.Join(want, ",") {
 		t.Fatalf("recipients = %#v, want %#v", recipients, want)
@@ -487,7 +479,7 @@ func TestPhase0APIResolver_BareConfigNameDoesNotMaterializeOrdinarySession(t *te
 	fs := newPhase0APIOrdinaryWorkerState(t)
 	srv := New(fs)
 
-	id, err := srv.resolveSessionIDMaterializingNamed(fs.cityBeadStore, "worker")
+	id, err := srv.resolveSessionIDMaterializingNamed(beadstest.Sessions(fs.cityBeadStore), "worker")
 	if err == nil {
 		t.Fatalf("resolveSessionIDMaterializingNamed(worker) = %q, want error", id)
 	}

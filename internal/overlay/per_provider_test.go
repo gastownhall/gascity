@@ -100,6 +100,33 @@ func TestCopyDirForProvider_MissingSrcDir(t *testing.T) {
 	}
 }
 
+func TestCopyDirForProviders_SkipsRuntimeMirrors(t *testing.T) {
+	src := t.TempDir()
+	dst := t.TempDir()
+
+	mustWriteFile(t, filepath.Join(src, "AGENTS.md"), []byte("instructions"), 0o644)
+	mustMkdirAll(t, filepath.Join(src, ".gc", "agents", "mayor", ".codex"))
+	mustWriteFile(t, filepath.Join(src, ".gc", "agents", "mayor", ".codex", "hooks.json"), []byte(`{"hooks":{}}`), 0o644)
+	mustMkdirAll(t, filepath.Join(src, "per-provider", "codex", ".codex"))
+	mustWriteFile(t, filepath.Join(src, "per-provider", "codex", ".codex", "hooks.json"), []byte(`{"hooks":{"SessionStart":[]}}`), 0o644)
+	mustMkdirAll(t, filepath.Join(src, "per-provider", "codex", ".gc", "worktrees", "polecat", ".codex"))
+	mustWriteFile(t, filepath.Join(src, "per-provider", "codex", ".gc", "worktrees", "polecat", ".codex", "hooks.json"), []byte(`{"hooks":{}}`), 0o644)
+
+	if err := CopyDirForProviders(src, dst, []string{"codex"}, io.Discard); err != nil {
+		t.Fatalf("CopyDirForProviders: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dst, ".gc")); !os.IsNotExist(err) {
+		t.Fatalf("runtime .gc mirror copied into destination, stat err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "AGENTS.md")); err != nil {
+		t.Fatalf("universal file should still be copied: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, ".codex", "hooks.json")); err != nil {
+		t.Fatalf("provider hook should still be copied: %v", err)
+	}
+}
+
 func TestCopyDirForProviders_KiroPreservesExistingWorkspaceInstructions(t *testing.T) {
 	src := t.TempDir()
 	dst := t.TempDir()
@@ -192,6 +219,33 @@ func TestCopyDirForProviders_KiroWarnsWhenPreservingExistingInstructions(t *test
 	}
 	if got := stderr.String(); !strings.Contains(got, "preserving existing") || !strings.Contains(got, "AGENTS.md") {
 		t.Fatalf("stderr = %q, want preservation warning for AGENTS.md", got)
+	}
+}
+
+// Re-staging gc's own Kiro fallback into a work dir that already holds it
+// byte for byte preserves nothing, so it must not log a preservation warning.
+func TestCopyDirForProviders_KiroRestageOfIdenticalFallbackIsQuiet(t *testing.T) {
+	src := t.TempDir()
+	dst := t.TempDir()
+
+	mustMkdirAll(t, filepath.Join(src, "per-provider", "kiro"))
+	mustWriteFile(t, filepath.Join(src, "per-provider", "kiro", "AGENTS.md"), []byte("fallback instructions"), 0o644)
+
+	for i := 1; i <= 2; i++ {
+		var stderr bytes.Buffer
+		if err := CopyDirForProviders(src, dst, []string{"kiro"}, &stderr); err != nil {
+			t.Fatalf("stage %d: CopyDirForProviders: %v", i, err)
+		}
+		if got := stderr.String(); got != "" {
+			t.Fatalf("stage %d: stderr = %q, want no warning", i, got)
+		}
+		data, err := os.ReadFile(filepath.Join(dst, "AGENTS.md"))
+		if err != nil {
+			t.Fatalf("stage %d: read AGENTS.md: %v", i, err)
+		}
+		if string(data) != "fallback instructions" {
+			t.Fatalf("stage %d: AGENTS.md = %q, want fallback instructions", i, string(data))
+		}
 	}
 }
 
