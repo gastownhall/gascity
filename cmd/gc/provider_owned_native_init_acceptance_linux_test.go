@@ -220,6 +220,11 @@ func TestNativeBdProjectIdentityFollowsTheScript(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			scope, city, capture := t.TempDir(), t.TempDir(), t.TempDir()
 			bdSource := "#!/bin/sh\nset -eu\nscope=''\nfor arg in \"$@\"; do scope=\"$arg\"; done\n"
+			// The init child's view of the keys nativeBdInitRunEnv decides.
+			initKeys := []string{"BEADS_DOLT_SHARED_SERVER", "BD_DOLT_SHARED_SERVER", "GC_BEADS_PROVIDER_INIT"}
+			for i, key := range initKeys {
+				bdSource += "printf '%s' \"${" + key + "-<unset>}\" > " + shellSingleQuote(filepath.Join(capture, "init-"+strconv.Itoa(i))) + "\n"
+			}
 			if row.metadata != "" {
 				meta := `{"dolt_database":"fixture_db"}`
 				if row.metadata == "empty" {
@@ -243,6 +248,17 @@ func TestNativeBdProjectIdentityFollowsTheScript(t *testing.T) {
 			out, err := runProviderOwnedScriptOp(t, env, "init", scope, "fe", "fixture_db")
 			if err != nil {
 				t.Fatalf("script identity init: %v\n%s", err, out)
+			}
+			initEnv := nativeInitEnvMap(nativeBdInitRunEnv(env))
+			for i, key := range initKeys {
+				want := nativeInitRead(t, filepath.Join(capture, "init-"+strconv.Itoa(i)))
+				got, exists := initEnv[key]
+				if !exists {
+					got = "<unset>"
+				}
+				if got != want {
+					t.Errorf("init environment %s=%q; script=%q", key, got, want)
+				}
 			}
 			database := ""
 			if row.metadata == "db" {
@@ -287,6 +303,50 @@ func TestNativeBdProjectIdentityFollowsTheScript(t *testing.T) {
 				}
 				if gotMap[key] != value {
 					t.Errorf("identity environment did not preserve %s", key)
+				}
+			}
+		})
+	}
+}
+
+func TestNativeBdInitRunEnvPinsProxiedInit(t *testing.T) {
+	for _, row := range []struct {
+		name, transport, target  string
+		wantShared, wantBDShared string
+	}{
+		{name: "proxied local", transport: "proxied", target: "local", wantShared: "0", wantBDShared: "false"},
+		{name: "proxied external", transport: "proxied", target: "external", wantShared: "0", wantBDShared: "false"},
+		{name: "direct local", transport: "direct", target: "local", wantShared: "1", wantBDShared: "true"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			env := []string{
+				"GC_BEADS_TRANSPORT=" + row.transport,
+				"GC_BEADS_TARGET=" + row.target,
+				"BEADS_DOLT_SHARED_SERVER=1",
+				"BD_DOLT_SHARED_SERVER=true",
+				"FAKE_PASSTHROUGH=retain-me",
+				"PATH=/usr/bin",
+			}
+			input := slices.Clone(env)
+			got := nativeInitEnvMap(nativeBdInitRunEnv(env))
+			if !slices.Equal(env, input) {
+				t.Errorf("input mutated: %q; was %q", env, input)
+			}
+			want := map[string]string{
+				"GC_BEADS_TRANSPORT":       row.transport,
+				"GC_BEADS_TARGET":          row.target,
+				"BEADS_DOLT_SHARED_SERVER": row.wantShared,
+				"BD_DOLT_SHARED_SERVER":    row.wantBDShared,
+				"GC_BEADS_PROVIDER_INIT":   "1",
+				"FAKE_PASSTHROUGH":         "retain-me",
+				"PATH":                     "/usr/bin",
+			}
+			if len(got) != len(want) {
+				t.Errorf("init environment=%v; want=%v", got, want)
+			}
+			for key, value := range want {
+				if got[key] != value {
+					t.Errorf("init environment %s=%q; want=%q", key, got[key], value)
 				}
 			}
 		})

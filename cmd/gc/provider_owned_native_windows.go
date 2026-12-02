@@ -141,8 +141,8 @@ func (p *nativeBdProvider) init(args []string) error {
 		return p.die(err.Error())
 	}
 	// The script's `GC_BEADS_PROVIDER_INIT=1 run_provider_owned_bd`: the marker
-	// belongs to this one bd run.
-	initRun := &nativeBdProvider{ctx: p.ctx, env: p.env.with("GC_BEADS_PROVIDER_INIT", "1"), stderr: p.stderr, processes: p.processes}
+	// and, for a proxied scope, the shared-server pin belong to this one bd run.
+	initRun := &nativeBdProvider{ctx: p.ctx, env: nativeEnv(nativeBdInitRunEnv(p.env)), stderr: p.stderr, processes: p.processes}
 	if err := initRun.runBd(dir, nil, p.stderr, bdArgs...); err != nil {
 		nativeBdReleaseFreshDirAnchor(dir, anchored, true, p.ctx.Err() != nil)
 		return err

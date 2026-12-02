@@ -202,6 +202,20 @@ func nativeBdProjectIdentityPlan(dir, database string, env []string) (string, []
 	return bin, args, child
 }
 
+// nativeBdInitRunEnv returns the environment of op_provider_owned_init's bd
+// child: GC_BEADS_PROVIDER_INIT=1 for this one run and, for a proxied init,
+// the shared-server pin run_provider_owned_bd applies under that marker.
+// The non-init pin (scope_pins_shared_server_off) stays pending.
+func nativeBdInitRunEnv(env []string) []string {
+	child := nativeBdEnvSet(append([]string(nil), env...), "GC_BEADS_PROVIDER_INIT", "1")
+	if nativeBdEnvGet(child, "GC_BEADS_TRANSPORT") == "proxied" {
+		for _, pair := range pinProxiedSharedServerOff() {
+			child = nativeBdEnvSet(child, pair[0], pair[1])
+		}
+	}
+	return child
+}
+
 // nativeBdGCHelperBin returns the gc binary the script's helpers call, empty
 // when GC_BIN names none.
 //
