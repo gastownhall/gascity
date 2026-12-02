@@ -134,14 +134,18 @@ type ListQuery struct {
 	// Live bypasses CachingStore and reads from the backing store. Use it only
 	// for lifecycle gates that must observe external mutations immediately.
 	// A Live Status "open" is the backing's own answer, which on a bd-backed
-	// store is bd's raw "open": a bead bd records as blocked, deferred or
-	// another parked status reads as "open" but is not in it. NativeDoltStore
-	// reads the flag to push that raw status (nativeListPushesRawOpen), and
-	// SQLiteStore, which records a deferral as its defer_until alone, to leave
-	// out a row deferred into the future (sqliteListLeavesOutDeferred); other
-	// backing stores ignore it. A non-Live "open" through CachingStore is gc's
-	// folded answer only while the cache serves it: the cache's fallback
-	// re-issues the read Live, so a cold or dirty cache returns the raw answer.
+	// store is bd's raw "open": a bead bd records as deferred or another
+	// parked status reads as "open" but is not in it, and a blocked bead is
+	// not in it either. Matches keeps a Live "open" exact, so a store that
+	// filters in Go answers the raw open too. NativeDoltStore reads the flag
+	// to push that raw status (nativeListPushesRawOpen), and SQLiteStore,
+	// which records a deferral as its defer_until alone, to leave out a row
+	// deferred into the future (sqliteListLeavesOutDeferred); other backing
+	// stores filter their source the same way either way. A non-Live "open"
+	// matches gc's open set (IsOpenStatus): blocked, and "open" with every
+	// status it folds. Through CachingStore that holds while the cache serves
+	// the read: the cache's fallback re-issues it Live, so a cold or dirty
+	// cache returns the raw answer.
 	Live bool
 	Sort SortOrder
 	// AllowBackingCreatedLimit lets a backing store satisfy a bounded
@@ -279,13 +283,25 @@ func (q ListQuery) matchesTier(b Bead) bool {
 	}
 }
 
+// matchesStatus reports whether status satisfies the query's non-empty Status.
+func (q ListQuery) matchesStatus(status string) bool {
+	if q.Status == "open" && !q.Live {
+		return IsOpenStatus(status)
+	}
+	return status == q.Status
+}
+
 // Matches reports whether the bead satisfies the query.
+//
+// A non-Live Status "open" matches Gas City's open set (IsOpenStatus): open
+// and blocked beads. A Live Status "open" stays exact, the backing's raw open
+// (see Live), and every other Status matches exactly.
 func (q ListQuery) Matches(b Bead) bool {
 	if !q.matchesTier(b) {
 		return false
 	}
 	if q.Status != "" {
-		if b.Status != q.Status {
+		if !q.matchesStatus(b.Status) {
 			return false
 		}
 	} else if !q.IncludeClosed && b.Status == "closed" {
