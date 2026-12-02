@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -284,5 +287,67 @@ func TestAPICreatedAgentSessionKeepsEphemeralOriginAcrossSyncTick(t *testing.T) 
 				t.Errorf("start env GC_SESSION_ORIGIN = %q, want ephemeral", got)
 			}
 		})
+	}
+}
+
+// TestAPICreatedAgentSessionPostTickEnvAdmitsRoutedDemand runs the work-query
+// origin gate (the TestCmdHookPoolDemandOriginGate harness) under the start
+// env built from an API-created row after one sync tick: with a ready,
+// unassigned bead routed to the template's base identity, the gate proceeds to
+// the routed-demand probe instead of exiting.
+func TestAPICreatedAgentSessionPostTickEnvAdmitsRoutedDemand(t *testing.T) {
+	tick := runAPICreatedSyncTick(t, apiCreatedTickCases(t)[0])
+	env := session.RuntimeEnvWithSessionContext(tick.info, 0, 0, "")
+
+	disableManagedDoltRecoveryForTest(t)
+	cityDir := t.TempDir()
+	fakeBin := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "bd.log")
+	if err := os.MkdirAll(filepath.Join(cityDir, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cityToml := `[workspace]
+name = "test-city"
+
+[[agent]]
+name = "worker"
+max_active_sessions = 3
+`
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte(cityToml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$*" in
+  *"--metadata-field gc.routed_to=worker"*) printf '[{"id":"pool-work","title":"routed work"}]' ;;
+  *) printf '[]' ;;
+esac
+`, logPath)
+	if err := os.WriteFile(filepath.Join(fakeBin, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	clearGCEnv(t)
+	clearInheritedCityRoutingEnv(t)
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GC_BEADS", "exec:"+filepath.Join(fakeBin, "bd"))
+	t.Setenv("GC_CITY", cityDir)
+	for _, key := range []string{"GC_SESSION_ID", "GC_SESSION_NAME", "GC_ALIAS", "GC_TEMPLATE", "GC_SESSION_ORIGIN", "GC_AGENT"} {
+		t.Setenv(key, env[key])
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdHook(nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("cmdHook() = %d, want 0 (GC_SESSION_ORIGIN=%q, GC_ALIAS=%q); stdout=%q stderr=%s", code, env["GC_SESSION_ORIGIN"], env["GC_ALIAS"], stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"pool-work"`) {
+		t.Fatalf("routed work not visible; stdout=%q", stdout.String())
+	}
+	logData, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logData), "--metadata-field gc.routed_to=worker") {
+		t.Fatalf("routed-demand probe did not run; bd log:\n%s", logData)
 	}
 }
