@@ -21,7 +21,9 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	execerr "k8s.io/client-go/util/exec"
 
+	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
 // Compile-time interface checks.
@@ -251,6 +253,25 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	if p.image == "" {
 		return fmt.Errorf("starting session %q: GC_K8S_IMAGE is required", name)
 	}
+	// Template resolution gives every pod session a store root. A managed session
+	// without one came from a start with only partial hints, such as a client
+	// delivering input while the controller recycles it. Its pod could not find
+	// its store, so refuse and leave the start to the controller.
+	if strings.TrimSpace(cfg.Env["GC_SESSION_ID"]) != "" && strings.TrimSpace(cfg.Env["GC_STORE_ROOT"]) == "" {
+		return fmt.Errorf("starting session %q: no resolved store root; the controller must start this session: %w", name, runtime.ErrSessionNotFound)
+	}
+	if _, err := resolvePodHostedDoltIdentity(cfg.Env, "", p.managedServiceHost, p.managedServicePort); err != nil {
+		return fmt.Errorf("resolving scoped store identity for session %q: %w", name, err)
+	}
+	ctrlCity := controllerCityPath(cfg.Env)
+	var cityIdentity *podHostedDoltIdentity
+	if !p.prebaked && ctrlCity != "" {
+		identity, err := resolvePodHostedDoltIdentity(cfg.Env, "GC_K8S_CITY_", p.managedServiceHost, p.managedServicePort)
+		if err != nil {
+			return fmt.Errorf("resolving City store identity for session %q: %w", name, err)
+		}
+		cityIdentity = identity
+	}
 	podName := SanitizeName(name)
 	label := SanitizeLabel(name)
 
@@ -288,10 +309,6 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		_ = waitForDeletion(ctx, p.ops, pod.Name, 30*time.Second)
 	}
 
-	if err := p.checkStagedLedgerInput(name, cfg); err != nil {
-		return err
-	}
-
 	// Build and create pod.
 	pod, err := buildPod(name, cfg, p)
 	if err != nil {
@@ -311,7 +328,6 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		_ = p.ops.deletePod(cleanupCtx, podName, 5)
 	}
 
-	ctrlCity := cfg.Env["GC_CITY"]
 	workDirStaged := false
 
 	if !p.prebaked {
@@ -332,9 +348,15 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		return fmt.Errorf("waiting for pod %q: %w", podName, err)
 	}
 
-	if err := p.bootstrapStagedCity(ctx, name, podName, cfg, workDirStaged); err != nil {
-		cleanup("city bootstrap failed")
-		return err
+	if !p.prebaked {
+		// Initialize the city inside the pod.
+		if ctrlCity != "" {
+			skipRel := cityTemplateSkipRel(workDirStaged, ctrlCity, cfg.WorkDir)
+			if err := initCityInPod(ctx, p.ops, podName, ctrlCity, skipRel, cityIdentity); err != nil {
+				cleanup("City initialization failed")
+				return fmt.Errorf("initializing City in pod for session %q: %w", name, err)
+			}
+		}
 	}
 
 	// Record the pod as a remote stage of the controller's city, staged and
@@ -352,19 +374,24 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 		}
 	}
 
-	// Ensure .beads/ inside the pod before the entrypoint is released, so the
-	// agent never starts against unrepaired ledger metadata.
-	if err := p.ensurePodBeads(ctx, name, podName, cfg); err != nil {
-		cleanup("beads not initialized")
-		return err
+	// The selected scope's hosted identity must be initialized and verified
+	// before the entrypoint can run pre_start or start tmux.
+	podWorkDir := projectedPodWorkDir(cfg)
+	if err := initBeadsInPod(ctx, p.ops, podName, cfg, podWorkDir, p.managedServiceHost, p.managedServicePort); err != nil {
+		cleanup("scoped beads initialization failed")
+		return fmt.Errorf("initializing scoped beads in pod for session %q: %w", name, err)
 	}
 
 	if !p.prebaked {
-		// Signal entrypoint to proceed.
 		if _, err := p.ops.execInPod(ctx, podName, "agent",
 			[]string{"touch", "/workspace/.gc-workspace-ready"}, nil); err != nil {
-			fmt.Fprintf(p.stderr, "gc: warning: touch .gc-workspace-ready in %s: %v\n", podName, err) //nolint:errcheck
+			cleanup("workspace readiness signal failed")
+			return fmt.Errorf("signaling workspace ready for session %q: %w", name, err)
 		}
+	} else if _, err := p.ops.execInPod(ctx, podName, "agent",
+		[]string{"touch", pod.Annotations[storeReadyMarkerAnnotation]}, nil); err != nil {
+		cleanup("store readiness signal failed")
+		return fmt.Errorf("signaling store ready for session %q: %w", name, err)
 	}
 
 	// Wait for tmux session.
@@ -1059,8 +1086,37 @@ func waitForTmux(ctx context.Context, ops k8sOps, name string, timeout time.Dura
 	return fmt.Errorf("tmux session not ready in pod %s after %s", name, timeout)
 }
 
+type podHostedDoltIdentity struct {
+	ProjectID string
+	Prefix    string
+	Database  string
+	Host      string
+	Port      string
+}
+
+func resolvePodHostedDoltIdentity(env map[string]string, prefix, managedHost, managedPort string) (*podHostedDoltIdentity, error) {
+	projectKey, prefixKey, databaseKey := "GC_BEADS_PROJECT_ID", "GC_BEADS_PREFIX", "GC_DOLT_DATABASE"
+	if prefix != "" {
+		projectKey, prefixKey, databaseKey = prefix+"BEADS_PROJECT_ID", prefix+"BEADS_PREFIX", prefix+"DOLT_DATABASE"
+	}
+	projected, err := validateProjectedHostedStoreIdentity(env, prefix, managedHost, managedPort)
+	if err != nil {
+		return nil, err
+	}
+	if len(projected) == 0 {
+		return nil, nil
+	}
+	return &podHostedDoltIdentity{
+		ProjectID: strings.TrimSpace(env[projectKey]),
+		Prefix:    strings.TrimSpace(env[prefixKey]),
+		Database:  strings.TrimSpace(env[databaseKey]),
+		Host:      projected["GC_DOLT_HOST"],
+		Port:      projected["GC_DOLT_PORT"],
+	}, nil
+}
+
 // initCityInPod copies the city directory and runs gc init inside the pod.
-func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel string, ledger podLedgerIdentity) error {
+func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel string, identity *podHostedDoltIdentity) error {
 	// Streaming may leave a partial directory if the source or pod exec fails.
 	// Use a bounded cleanup context even when the caller has been canceled.
 	defer func() {
@@ -1073,150 +1129,89 @@ func initCityInPod(ctx context.Context, ops k8sOps, podName, ctrlCity, skipRel s
 	if err := copyDirToPodSkipping(ctx, ops, podName, "agent", ctrlCity, "/tmp/city-src", skipRel); err != nil {
 		return err
 	}
-	// Run gc init --from with GC_DOLT=skip so gc init does not attempt to
-	// start a local Dolt server. The pod's projected GC_DOLT_HOST/PORT make gc
-	// init treat the city as an external beads target, which needs the
-	// canonical database and project id; they come from the controller's
-	// .beads/metadata.json, never from a guess.
-	_, err := ops.execInPod(ctx, podName, "agent", podCityInitCommand(ledger), nil)
+	if err := writePodCityPrefix(ctx, ops, podName, identity); err != nil {
+		return fmt.Errorf("carrying canonical City prefix into pod template: %w", err)
+	}
+	// Run gc init --from with GC_DOLT=skip so it does not start a local Dolt
+	// server. Hosted City identity is passed explicitly because init's scope
+	// validation requires the controller-owned project identity.
+	// exec inherits the agent container's selected-scope environment, which may
+	// describe a hosted rig store rather than the HQ City being initialized.
+	// Keep only the runtime environment needed to find gc and its home config,
+	// plus the remote-stage identity that fences storage genesis before the
+	// on-disk record exists; HQ hosted identity is supplied below through
+	// explicit init flags.
+	args := []string{
+		"sh", "-c",
+		`exec env -i PATH="$PATH" HOME="$HOME" GC_DOLT=skip GC_REMOTE_STAGE_CONTROLLER="$GC_REMOTE_STAGE_CONTROLLER" GC_REMOTE_STAGE_CITY="$GC_REMOTE_STAGE_CITY" "$0" "$@"`,
+		"gc", "init", "--from", "/tmp/city-src", "/workspace",
+	}
+	if identity != nil {
+		args = append(args,
+			"--dolt-host", identity.Host,
+			"--dolt-port", identity.Port,
+			"--dolt-database", identity.Database,
+			"--dolt-project-id", identity.ProjectID,
+		)
+	}
+	args = append(args, "--no-start", "--skip-provider-readiness")
+	_, err := ops.execInPod(ctx, podName, "agent", args, nil)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// podCityTemplateTOML is the city.toml of the template gc init --from copies
+// inside the pod.
+const podCityTemplateTOML = "/tmp/city-src/city.toml"
+
+// podCityPrefixScript sets [workspace] prefix in the pod's city template to
+// sys.argv[1], leaving the rest of the file as it was and the file untouched
+// when the key already holds that value. The result is re-parsed so a template
+// the line edit cannot express fails instead of initializing a wrong prefix.
+const podCityPrefixScript = `import json, os, re, sys, tomllib
+p, f = sys.argv[1], sys.argv[2]
+s = open(f, "rb").read().decode()
+if tomllib.loads(s).get("workspace", {}).get("prefix") == p:
+    sys.exit(0)
+lines = s.splitlines(True)
+line = "prefix = " + json.dumps(p) + "\n"
+head = next((i for i, x in enumerate(lines) if x.split("#")[0].strip() == "[workspace]"), None)
+if head is None:
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    lines += ["\n", "[workspace]\n", line]
+else:
+    end = next((i for i in range(head + 1, len(lines)) if lines[i].lstrip().startswith("[")), len(lines))
+    key = next((i for i in range(head + 1, end) if re.match(r"\s*prefix\s*=", lines[i])), None)
+    if key is None:
+        lines.insert(head + 1, line)
+    else:
+        lines[key] = line
+out = "".join(lines)
+got = tomllib.loads(out).get("workspace", {}).get("prefix")
+if got != p:
+    sys.exit("cannot set [workspace] prefix in " + f)
+open(f + ".tmp", "w").write(out)
+os.replace(f + ".tmp", f)
+`
+
+// writePodCityPrefix carries the city's canonical prefix into the copied
+// template before gc init --from reads it. gc init --from takes the city
+// prefix only from city.toml [workspace] prefix: the site binding under .gc/
+// and .beads/config.yaml are not copied, and --prefix is exclusive with
+// --from. A nil identity or empty prefix leaves the template unchanged.
+func writePodCityPrefix(ctx context.Context, ops k8sOps, podName string, identity *podHostedDoltIdentity) error {
+	if identity == nil || identity.Prefix == "" {
+		return nil
+	}
+	prefixB64 := base64.StdEncoding.EncodeToString([]byte(identity.Prefix))
+	script := fmt.Sprintf(`PREFIX=$(printf '%%s' '%s' | base64 -d) && exec python3 -c "$0" "$PREFIX" %s`,
+		prefixB64, shellquote.Quote(podCityTemplateTOML))
+	_, err := ops.execInPod(ctx, podName, "agent", []string{"sh", "-c", script, podCityPrefixScript}, nil)
 	return err
 }
-
-// checkStagedLedgerInput refuses, before any pod exists, a staged session whose
-// controller-side state gives the in-pod city bootstrap no usable ledger target.
-func (p *Provider) checkStagedLedgerInput(name string, cfg runtime.Config) error {
-	if p.prebaked || cfg.Env["GC_CITY"] == "" {
-		return nil
-	}
-	if err := validateStagedLedgerInput(cfg, p.managedServiceHost, p.managedServicePort); err != nil {
-		return fmt.Errorf("session %q has no usable ledger input: %w", name, err)
-	}
-	return nil
-}
-
-// bootstrapStagedCity initializes the city inside a staged pod. A failure is
-// returned, never logged away: a pod without its city is not a runnable session.
-func (p *Provider) bootstrapStagedCity(ctx context.Context, name, podName string, cfg runtime.Config, workDirStaged bool) error {
-	ctrlCity := cfg.Env["GC_CITY"]
-	if p.prebaked || ctrlCity == "" {
-		return nil
-	}
-	var ledger podLedgerIdentity
-	if projected, err := projectedPodDoltEnv(cfg.Env, p.managedServiceHost, p.managedServicePort); err != nil {
-		return fmt.Errorf("projecting ledger target for session %q: %w", name, err)
-	} else if len(projected) > 0 {
-		if ledger, err = canonicalLedgerIdentity(cfg); err != nil {
-			return fmt.Errorf("session %q: %w", name, err)
-		}
-	}
-	skipRel := cityTemplateSkipRel(workDirStaged, ctrlCity, cfg.WorkDir)
-	if err := initCityInPod(ctx, p.ops, podName, ctrlCity, skipRel, ledger); err != nil {
-		return fmt.Errorf("initializing city in pod for session %q: %w", name, err)
-	}
-	return nil
-}
-
-// ensurePodBeads makes sure the pod workspace has usable .beads state. A staged
-// pod has no other source for its ledger binding, so failing here fails the
-// start; a prebaked workspace may self-heal, so it only warns.
-func (p *Provider) ensurePodBeads(ctx context.Context, name, podName string, cfg runtime.Config) error {
-	err := initBeadsInPod(ctx, p.ops, podName, cfg, projectedPodWorkDir(cfg), p.managedServiceHost, p.managedServicePort)
-	if err == nil {
-		return nil
-	}
-	if p.prebaked {
-		fmt.Fprintf(p.stderr, "gc: warning: initBeadsInPod for %s: %v\n", podName, err) //nolint:errcheck
-		return nil
-	}
-	return fmt.Errorf("initializing beads in pod for session %q: %w", name, err)
-}
-
-// podLedgerIdentity is the canonical beads identity of the controller's city.
-type podLedgerIdentity struct {
-	database  string
-	projectID string
-}
-
-// canonicalLedgerIdentity reads the controller city's canonical ledger identity
-// from <city>/.beads/metadata.json. The pod city is the city, not the session's
-// own store: a rig session's work dir or GC_STORE_ROOT holds the rig's identity,
-// which must never name the city's database. A city without that file has no
-// canonical identity to carry; an unreadable or database-less file is an error.
-func canonicalLedgerIdentity(cfg runtime.Config) (podLedgerIdentity, error) {
-	path := filepath.Join(controllerCityPath(cfg.Env), ".beads", "metadata.json")
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return podLedgerIdentity{}, nil
-	}
-	if err != nil {
-		return podLedgerIdentity{}, fmt.Errorf("reading canonical ledger identity: %w", err)
-	}
-	var meta struct {
-		Database  string `json:"dolt_database"`
-		ProjectID string `json:"project_id"`
-	}
-	if err := json.Unmarshal(data, &meta); err != nil {
-		return podLedgerIdentity{}, fmt.Errorf("parsing %s: %w", path, err)
-	}
-	if strings.TrimSpace(meta.Database) == "" {
-		return podLedgerIdentity{}, fmt.Errorf("%s names no dolt_database", path)
-	}
-	return podLedgerIdentity{database: strings.TrimSpace(meta.Database), projectID: strings.TrimSpace(meta.ProjectID)}, nil
-}
-
-// podCityInitCommand is the pod-local gc init invocation. With a canonical
-// ledger identity it completes the projected external target; without one it
-// removes the projected selectors so gc init sees no external target.
-func podCityInitCommand(ledger podLedgerIdentity) []string {
-	cmd := []string{"env", "-u", "GC_BEADS_TRANSPORT", "-u", "GC_BEADS_TARGET"}
-	if ledger.database == "" {
-		for _, name := range []string{"GC_DOLT_HOST", "GC_DOLT_PORT", "GC_DOLT_USER", "GC_DOLT_DATABASE", "GC_BEADS_PROJECT_ID"} {
-			cmd = append(cmd, "-u", name)
-		}
-	} else {
-		if ledger.projectID == "" {
-			// gc init prefers an inherited project id over deriving one from
-			// the bd_<id> database; another scope's id must not pair with it.
-			// env stops reading options at the first NAME=value, so the
-			// unset precedes the assignments.
-			cmd = append(cmd, "-u", "GC_BEADS_PROJECT_ID")
-		}
-		cmd = append(cmd, "GC_DOLT_DATABASE="+ledger.database)
-		if ledger.projectID != "" {
-			cmd = append(cmd, "GC_BEADS_PROJECT_ID="+ledger.projectID)
-		}
-	}
-	return append(cmd, "GC_DOLT=skip", "gc", "init", "--from", "/tmp/city-src", podWorkspaceRoot, "--no-start", "--skip-provider-readiness")
-}
-
-// validateStagedLedgerInput rejects a projected Dolt target the pod cannot
-// bootstrap against: a non-numeric port, or neither a canonical ledger identity
-// nor an issue prefix to bootstrap one from. Without a projected Dolt target
-// there is nothing to validate.
-func validateStagedLedgerInput(cfg runtime.Config, managedHost, managedPort string) error {
-	projected, err := projectedPodDoltEnv(cfg.Env, managedHost, managedPort)
-	if err != nil || len(projected) == 0 {
-		return err
-	}
-	if port, err := strconv.Atoi(projected["GC_DOLT_PORT"]); err != nil || port <= 0 {
-		return fmt.Errorf("invalid projected GC_DOLT_PORT %q", projected["GC_DOLT_PORT"])
-	}
-	ledger, err := canonicalLedgerIdentity(cfg)
-	if err != nil {
-		return err
-	}
-	if ledger.database == "" && strings.TrimSpace(cfg.Env["GC_BEADS_PREFIX"]) == "" {
-		return fmt.Errorf("missing projected GC_BEADS_PREFIX and no canonical .beads/metadata.json in %s", controllerCityPath(cfg.Env))
-	}
-	if ledger.database != "" && ledger.projectID == "" && (!strings.HasPrefix(ledger.database, derivedDatabasePrefix) || ledger.database == derivedDatabasePrefix) {
-		return fmt.Errorf("canonical .beads/metadata.json in %s names dolt_database %q without a project_id: gc init needs a project_id or a %s<id> database", controllerCityPath(cfg.Env), ledger.database, derivedDatabasePrefix)
-	}
-	return nil
-}
-
-// derivedDatabasePrefix starts a database name from which gc init derives the
-// beads project id when none is given.
-const derivedDatabasePrefix = "bd_"
 
 // remoteStageRecordPath is where a pod's remote-stage record lives: gc reads
 // <city>/.gc/remote-stage.toml, and the pod's city root is /workspace in
@@ -1269,60 +1264,63 @@ func writeRemoteStageInPod(ctx context.Context, ops k8sOps, podName, cityName, c
 	return err
 }
 
-// initBeadsInPod ensures the pod workspace has usable .beads state. It keeps
-// the older warning-only self-heal behavior for prebaked or older staged
-// workspaces by patching existing metadata and bootstrapping missing state.
+// initBeadsInPod verifies the existing canonical hosted-Dolt scope before
+// updating only the pod-local server endpoint mirror. Missing or conflicting
+// state fails closed without initializing or mutating the hosted store.
 func initBeadsInPod(ctx context.Context, ops k8sOps, podName string, cfg runtime.Config, workDir, managedServiceHost, managedServicePort string) error {
-	projected, err := projectedPodDoltEnv(cfg.Env, managedServiceHost, managedServicePort)
+	identity, err := resolvePodHostedDoltIdentity(cfg.Env, "", managedServiceHost, managedServicePort)
 	if err != nil {
 		return err
 	}
-	if len(projected) == 0 {
+	if identity == nil {
 		return nil
 	}
-	doltHost := projected["GC_DOLT_HOST"]
-	doltPort := projected["GC_DOLT_PORT"]
 	storeRoot := projectedPodStoreRoot(cfg, workDir)
-	// The prefix is only needed to bootstrap a missing .beads; patching the
-	// canonical metadata gc init copied in keeps its own prefix.
-	prefix := strings.TrimSpace(cfg.Env["GC_BEADS_PREFIX"])
-
-	portNum, err := strconv.Atoi(doltPort)
+	identityPath := shellquote.Quote(contract.ProjectIdentityPath(""))
+	portNum, err := strconv.Atoi(identity.Port)
 	if err != nil {
-		return fmt.Errorf("invalid projected GC_DOLT_PORT %q: %w", doltPort, err)
+		return fmt.Errorf("invalid projected GC_DOLT_PORT %q: %w", identity.Port, err)
 	}
 	patchJSON, err := json.Marshal(map[string]any{
-		"dolt_server_host": doltHost,
+		"dolt_server_host": identity.Host,
 		"dolt_server_port": portNum,
 	})
 	if err != nil {
 		return fmt.Errorf("marshaling beads patch: %w", err)
 	}
 	patchB64 := base64.StdEncoding.EncodeToString(patchJSON)
-	prefixB64 := base64.StdEncoding.EncodeToString([]byte(prefix))
+	projectIDB64 := base64.StdEncoding.EncodeToString([]byte(identity.ProjectID))
+	prefixB64 := base64.StdEncoding.EncodeToString([]byte(identity.Prefix))
+	databaseB64 := base64.StdEncoding.EncodeToString([]byte(identity.Database))
+	doltHostB64 := base64.StdEncoding.EncodeToString([]byte(identity.Host))
+	doltPortB64 := base64.StdEncoding.EncodeToString([]byte(identity.Port))
 	storeRootB64 := base64.StdEncoding.EncodeToString([]byte(storeRoot))
 
-	patchCmd := fmt.Sprintf(
-		`WD=$(echo '%s' | base64 -d) && cd "$WD" && PATCH=$(echo '%s' | base64 -d) && `+
-			`if [ -f .beads/metadata.json ]; then `+
-			`python3 -c "import json,sys; `+
-			`m=json.load(open('.beads/metadata.json')); `+
-			`p=json.loads(sys.argv[1]); m.update(p); m.pop('project_id', None); `+
+	initCmd := fmt.Sprintf(
+		`WD=$(echo '%s' | base64 -d) && PROJECT_ID=$(echo '%s' | base64 -d) && PREFIX=$(echo '%s' | base64 -d) && `+
+			`DATABASE=$(echo '%s' | base64 -d) && DOLT_HOST=$(echo '%s' | base64 -d) && DOLT_PORT=$(echo '%s' | base64 -d) && `+
+			`PATCH=$(echo '%s' | base64 -d) && cd "$WD" || exit 1; `+
+			`test -f .beads/metadata.json && test -f `+identityPath+` && test -f .beads/config.yaml || `+
+			`{ echo 'hosted Dolt scoped beads files are incomplete' >&2; exit 1; }; `+
+			`grep -Fqx "id = \"$PROJECT_ID\"" `+identityPath+` || `+
+			`{ echo 'hosted Dolt project identity does not match session scope' >&2; exit 1; }; `+
+			`python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); `+
+			`assert str(m.get("dolt_database", "")).strip() == sys.argv[2]; `+
+			`assert str(m.get("project_id", "")).strip() == sys.argv[3]' `+
+			`.beads/metadata.json "$DATABASE" "$PROJECT_ID" || `+
+			`{ echo 'hosted Dolt database or project identity does not match session scope' >&2; exit 1; }; `+
+			`GOT_PREFIX=$(BEADS_DIR="$WD/.beads" bd config get issue_prefix 2>/dev/null) || exit 1; `+
+			`[ "$GOT_PREFIX" = "$PREFIX" ] || { echo 'hosted Dolt beads prefix does not match session scope' >&2; exit 1; }; `+
+			`python3 -c "import json,sys; m=json.load(open('.beads/metadata.json')); `+
+			`p=json.loads(sys.argv[1]); m.update(p); `+
 			`json.dump(m,open('.beads/metadata.json','w'),indent=2)" "$PATCH" 2>/dev/null || `+
 			`printf '%%s' "$PATCH" | python3 -c "import json,sys; `+
 			`m=json.load(open('.beads/metadata.json')); `+
-			`p=json.loads(sys.stdin.read()); m.update(p); m.pop('project_id', None); `+
-			`json.dump(m,open('.beads/metadata.json','w'),indent=2)"; `+
-			`else PREFIX=$(echo '%s' | base64 -d) && `+
-			`if [ -z "$PREFIX" ]; then echo "missing GC_BEADS_PREFIX and no .beads/metadata.json" >&2; exit 1; fi && `+
-			`DOLT_HOST=$(echo '%s' | base64 -d) && `+
-			`DOLT_PORT=$(echo '%s' | base64 -d) && `+
-			`yes | BEADS_DIR="$WD/.beads" bd init --server --server-host "$DOLT_HOST" --server-port "$DOLT_PORT" -p "$PREFIX" --skip-hooks --skip-agents; fi`,
-		storeRootB64, patchB64, prefixB64,
-		base64.StdEncoding.EncodeToString([]byte(doltHost)),
-		base64.StdEncoding.EncodeToString([]byte(doltPort)),
+			`p=json.loads(sys.stdin.read()); m.update(p); `+
+			`json.dump(m,open('.beads/metadata.json','w'),indent=2)"`,
+		storeRootB64, projectIDB64, prefixB64, databaseB64, doltHostB64, doltPortB64, patchB64,
 	)
-	_, err = ops.execInPod(ctx, podName, "agent", []string{"sh", "-c", patchCmd}, nil)
+	_, err = ops.execInPod(ctx, podName, "agent", []string{"sh", "-c", initCmd}, nil)
 	return err
 }
 
