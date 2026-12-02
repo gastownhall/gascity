@@ -276,6 +276,26 @@ func TestOnDeathOnBootFlagBlind(t *testing.T) {
 	}
 }
 
+// TestBD104QueriesNeverAskForWispPlane pins that without bd-1.0.5
+// compatibility no generated query asks bd for the wisp plane: the
+// crash-recovery read spans it only under bd-1.0.5, like every ready read, and
+// an explicit "bd-1.0.4" generates the same bytes as an unset value.
+func TestBD104QueriesNeverAskForWispPlane(t *testing.T) {
+	bd104 := QueryTopology{Beads: BeadsConfig{BDCompatibility: BeadsBDCompatibility104}}
+	for _, shape := range parityAgentShapes() {
+		for _, v := range parityVariants() {
+			unset := v.forTopo(shape.agent, QueryTopology{})
+			explicit := v.forTopo(shape.agent, bd104)
+			if explicit != unset {
+				t.Errorf("%s/%s: bd-1.0.4 command differs from the unset one\n bd-1.0.4=%q\n    unset=%q", shape.name, v.name, explicit, unset)
+			}
+			if strings.Contains(unset, "--include-ephemeral") {
+				t.Errorf("%s/%s: bd-1.0.4 command asks for the wisp plane: %q", shape.name, v.name, unset)
+			}
+		}
+	}
+}
+
 // TestQueryKindsWithoutAReadyReadAreTopologyBlind states, as an assertion
 // rather than as prose, exactly which generated commands the federation swap
 // does NOT reach — and therefore what a split city still runs single-store.
