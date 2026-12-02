@@ -325,9 +325,13 @@ func (s *Store) SweepStale(beadID, closeReason string, now time.Time) error {
 // of a raw b.Status crack and shadow.BeadID for the close target, instead of
 // holding raw beads and calling the deleted DecodeShadow.
 //
-// The query is byte-identical to the prior StaleCandidatesBefore (the gc:nudge
-// label, CreatedBefore cutoff, oldest-first sort, both storage tiers), so the
-// candidate set the sweep and dry-run see is unchanged. limit caps the number of
+// The query takes the gc:nudge label, CreatedBefore cutoff, oldest-first sort
+// and both storage tiers, and it reads live from the backing store, never from a
+// cache. The sweep writes terminal metadata based on this read without
+// re-checking each bead, and a cache can still list a shadow as open after
+// another process has closed it with its own terminal record; a cached read
+// would let the sweep overwrite that record with the gc-swept vocabulary
+// (gastownhall/gascity#4299). limit caps the number of
 // candidate beads FETCHED (0 or negative == unbounded); the caller keeps its own
 // cross-phase close budget on top, so the live exclusion moving inside here does
 // not alter which beads the budget-limited loop closes. It is nil-receiver safe.
@@ -344,6 +348,7 @@ func (s *Store) StaleShadowsBefore(before time.Time, limit int, liveExcludeIDs m
 		Limit:         limit,
 		Sort:          beads.SortCreatedAsc,
 		TierMode:      beads.TierBoth,
+		Live:          true,
 	})
 	if err != nil {
 		return nil, err

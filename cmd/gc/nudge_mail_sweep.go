@@ -129,9 +129,16 @@ func nudgeMailSweepUnreadMailTTLForCity(cityPath string, fallback time.Duration,
 // sweepStaleNudgeMail closes stale consumed nudge beads and read mail beads.
 //
 // Nudge candidates are open beads with label gc:nudge created before now-nudgeTTL
-// whose nudge_id is not present in nudgeState.Pending or nudgeState.InFlight.
-// Terminal metadata is stamped via nudgequeue.Store.SweepStale before each close
-// so the bead audit trail is intact.
+// whose nudge_id is not in liveNudgeIDSet(nudgeState): not pending or in flight,
+// and not a retired item or dead letter whose shadow debt is unpaid. Terminal
+// metadata is stamped via nudgequeue.Store.SweepStale before each close so the
+// bead audit trail is intact.
+//
+// Callers load nudgeState before calling. The candidates are then read live from
+// the backing store (nudgequeue.Store.StaleShadowsBefore), and a shadow debt is
+// marked paid only after its shadow write has returned, so a shadow whose debt
+// nudgeState shows paid already reads closed, and a shadow whose debt is unpaid
+// is excluded as live. Neither is overwritten with the gc-swept record.
 //
 // Mail candidates are open message beads with label "read" created before now-mailTTL.
 // mailTTL <= 0 skips the mail-close phase entirely (rather than closing every
