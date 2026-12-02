@@ -83,9 +83,10 @@ func nativeListFanOutAssignees(query ListQuery) []string {
 }
 
 // nativeListPushableStatus reports whether a gc status maps one-to-one onto a
-// bd status. mapBdStatus folds every other bd status into gc's "open".
+// bd status. mapBdStatus folds every other bd status (deferred, review,
+// testing, hooked, pinned, custom) into gc's "open".
 func nativeListPushableStatus(status string) bool {
-	return status == "in_progress" || status == "closed"
+	return status == "in_progress" || status == "closed" || status == "blocked"
 }
 
 // nativeListPushesRawOpen reports whether query's "open" is pushed to the
