@@ -1,3 +1,26 @@
+//go:build unix
+
+// These tests stay out of the Windows build, for two independent reasons.
+//
+// (i) Fixture: acpPermissionAgent and acpLatePermissionAgent are "exec
+// python3 -u -c '...'" command lines, which only a POSIX shell can run, and
+// Gas City runs no POSIX shell on Windows
+// (internal/runtime/shellunavailable_windows.go). A Windows run would stop
+// there next (not measured: the first failure hides it).
+//
+// (ii) Scan guard: CreateSession's pre-start orphan cleanup (manager.go)
+// asks the provider's process-table scanner, and proctable refuses to scan
+// the live Windows process table under go test, by design
+// (internal/runtime/proctable/scan_windows.go, gastownhall/gascity#2839). The
+// guard stays; a Windows twin needs a provider that cannot scan or an
+// injected scanner (scanlessProvider in elevation_windows_test.go).
+//
+// The Windows gap: permission request/response validation and round trip,
+// the Queued send while a permission is pending, and the live-only nudge
+// refusal (ErrPendingInteraction) have no Windows coverage here. A twin
+// follows the per-OS fixture convention of internal/runtime/acp
+// (fixture_windows_test.go, fixture_other_test.go); tracked by ga-cmfibg8r.
+
 package session
 
 import (
@@ -271,18 +294,6 @@ func (s *acpLatePermissionSession) respondQuickly(t *testing.T, pending *runtime
 		reply, _ := os.ReadFile(s.replyFile)
 		return len(reply) > 0
 	})
-}
-
-// sessionMutationLockHeld reports whether some caller holds id's session
-// mutation lock.
-func sessionMutationLockHeld(id string) bool {
-	sessionMutationLocksMu.Lock()
-	lock := sessionMutationLocks[id]
-	sessionMutationLocksMu.Unlock()
-	if lock == nil {
-		return false
-	}
-	return sessionMutationLockEntryHeld(lock)
 }
 
 // TestACPSubmitWaitingForIdleRefusedWhenPermissionArrives composes the
