@@ -10,6 +10,9 @@ import (
 	"testing"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // apiCreatedKey is session.APICreatedMetadataKey, spelled out so the test
@@ -96,5 +99,24 @@ func TestHumaSessionCreateRefusesClientAPICreatedMarker(t *testing.T) {
 	var se huma.StatusError
 	if !errors.As(err, &se) || se.GetStatus() != http.StatusUnprocessableEntity {
 		t.Fatalf("err = %v, want a 422 refusal", err)
+	}
+}
+
+// TestSessionResumeHintsAPICreatedAgentIsMouseOff pins the MouseOn rider of
+// #6095 on the API-resume seam: an API-created agent row, as the reconcilers
+// now keep it (session_origin=ephemeral, api_created), resumes mouse-off, while
+// a provider-kind manual row still resumes mouse-on.
+func TestSessionResumeHintsAPICreatedAgentIsMouseOff(t *testing.T) {
+	resolved := &config.ResolvedProvider{Name: "stub"}
+	apiRow := session.APIAgentCreateMetadata(map[string]string{"template": "worker"}, config.Agent{Name: "worker"}, "worker-adhoc")
+	if apiRow[apiCreatedKey] != "true" {
+		t.Fatalf("fixture row lacks the api_created marker: %v", apiRow)
+	}
+	if sessionResumeHints(resolved, "", nil, nil, sessionResumeInteractive(apiRow), runtime.ProgramStatusArm{}).MouseOn {
+		t.Errorf("resume MouseOn = true for an API-created agent row %v, want false", apiRow)
+	}
+	manualRow := map[string]string{"template": "stub", "session_origin": "manual"}
+	if !sessionResumeHints(resolved, "", nil, nil, sessionResumeInteractive(manualRow), runtime.ProgramStatusArm{}).MouseOn {
+		t.Errorf("resume MouseOn = false for a provider-kind manual row, want true")
 	}
 }
