@@ -37148,12 +37148,12 @@
             }
           },
           {
-            "description": "Filter by bead status.",
+            "description": "Filter by bead status. \"open\" is the open set: open and blocked beads. \"blocked\" matches blocked beads exactly.",
             "explode": false,
             "in": "query",
             "name": "status",
             "schema": {
-              "description": "Filter by bead status.",
+              "description": "Filter by bead status. \"open\" is the open set: open and blocked beads. \"blocked\" matches blocked beads exactly.",
               "type": "string"
             }
           },
