@@ -224,3 +224,95 @@ func TestSlingDispatchHoldSingleRespectsSettledIdempotency(t *testing.T) {
 		t.Fatalf("result = %+v, want Idempotent", res)
 	}
 }
+
+// newHoldConvoy creates a convoy over the store with one open task child per
+// label set (nil for an unheld child) and returns the convoy and children.
+func (f holdFixture) newHoldConvoy(t *testing.T, convoyLabels []string, childLabels ...[]string) (beads.Bead, []beads.Bead) {
+	t.Helper()
+	convoy := f.create(t, beads.Bead{Title: "convoy", Type: "convoy", Labels: convoyLabels})
+	children := make([]beads.Bead, 0, len(childLabels))
+	for i, labels := range childLabels {
+		children = append(children, f.create(t, beads.Bead{
+			Title:    fmt.Sprintf("child-%d", i),
+			ParentID: convoy.ID,
+			Labels:   labels,
+		}))
+	}
+	return convoy, children
+}
+
+func (f holdFixture) labelsOf(t *testing.T, id string) []string {
+	t.Helper()
+	b, err := f.mem.Get(id)
+	if err != nil {
+		t.Fatalf("get %s: %v", id, err)
+	}
+	return b.Labels
+}
+
+// TestSlingDispatchHoldOverride: --force launches held inputs (a single
+// bead, v1 or graph.v2; every held child of a v1 batch; a graph.v2 convoy
+// over a held member, or a held convoy) and leaves every hold label in place.
+// Force bypasses only the hold guard: a forced launch of an unknown formula
+// still fails on the formula.
+func TestSlingDispatchHoldOverride(t *testing.T) {
+	held := []string{beadmeta.HoldMayorLabel}
+	for _, formula := range []string{holdV1Formula, holdV2Formula} {
+		t.Run("single "+formula, func(t *testing.T) {
+			f := newHoldFixture(t)
+			b := f.create(t, beads.Bead{Labels: held})
+			res, err := DoSling(SlingOpts{BeadOrFormula: b.ID, Target: holdTarget(""), OnFormula: formula, Force: true}, f.deps, f.deps.Store)
+			if err != nil {
+				t.Fatalf("forced launch of a held bead: %v", err)
+			}
+			if res.WorkflowID == "" && res.WispRootID == "" {
+				t.Fatalf("forced launch minted nothing: %+v", res)
+			}
+			if got := f.labelsOf(t, b.ID); !slices.Equal(got, held) {
+				t.Errorf("labels after forced launch = %v, want %v", got, held)
+			}
+		})
+	}
+	t.Run("v1 batch", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, children := f.newHoldConvoy(t, nil, held, nil)
+		res, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV1Formula, Force: true}, f.deps, f.deps.Store)
+		if err != nil {
+			t.Fatalf("forced v1 batch: %v", err)
+		}
+		if res.Routed != 2 || res.Skipped != 0 || res.Failed != 0 {
+			t.Fatalf("forced v1 batch counts routed=%d skipped=%d failed=%d, want 2/0/0", res.Routed, res.Skipped, res.Failed)
+		}
+		if got := f.labelsOf(t, children[0].ID); !slices.Equal(got, held) {
+			t.Errorf("held child labels after forced batch = %v, want %v", got, held)
+		}
+	})
+	t.Run("v2 convoy", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, children := f.newHoldConvoy(t, held, held, nil)
+		res, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV2Formula, Force: true}, f.deps, f.deps.Store)
+		if err != nil {
+			t.Fatalf("forced v2 convoy launch: %v", err)
+		}
+		if res.WorkflowID == "" {
+			t.Fatalf("forced v2 convoy launch started no workflow: %+v", res)
+		}
+		for _, id := range []string{convoy.ID, children[0].ID} {
+			if got := f.labelsOf(t, id); !slices.Equal(got, held) {
+				t.Errorf("labels of %s after forced launch = %v, want %v", id, got, held)
+			}
+		}
+	})
+	t.Run("force keeps formula validation", func(t *testing.T) {
+		f := newHoldFixture(t)
+		b := f.create(t, beads.Bead{Labels: held})
+		_, err := DoSling(SlingOpts{BeadOrFormula: b.ID, Target: holdTarget(""), OnFormula: "no-such-formula", Force: true}, f.deps, f.deps.Store)
+		if err == nil {
+			t.Fatal("forced launch of an unknown formula succeeded, want the formula error")
+		}
+		var holdErr *DispatchHoldError
+		if errors.As(err, &holdErr) {
+			t.Fatalf("forced launch failed on the hold guard: %v", err)
+		}
+	})
+}
