@@ -183,6 +183,9 @@ type apiCreatedTickCase struct {
 	// unmarked seeds the API agent-create metadata without the api_created
 	// marker, as rows created before the marker existed carry it.
 	unmarked bool
+	// createdUnder, when set, is the template as it was configured when the
+	// API created the row; cfg is the config the tick runs under.
+	createdUnder *config.Agent
 }
 
 func apiCreatedTickCases(t *testing.T) []apiCreatedTickCase {
@@ -230,7 +233,11 @@ func runAPICreatedSyncTick(t *testing.T, tc apiCreatedTickCase) apiCreatedTick {
 		meta["agent_name"] = tc.identity
 		meta["session_origin"] = "manual"
 	} else {
-		meta = session.APIAgentCreateMetadata(meta, agent, tc.identity)
+		createAgent := agent
+		if tc.createdUnder != nil {
+			createAgent = *tc.createdUnder
+		}
+		meta = session.APIAgentCreateMetadata(meta, createAgent, tc.identity)
 	}
 	if tc.unmarked {
 		delete(meta, session.APICreatedMetadataKey)
@@ -274,7 +281,18 @@ func runAPICreatedSyncTick(t *testing.T, tc apiCreatedTickCase) apiCreatedTick {
 // stays desired as a user-owned, non-manual session, keeps its ephemeral
 // origin, gains no pool ownership, and starts with GC_SESSION_ORIGIN=ephemeral.
 func TestAPICreatedAgentSessionKeepsEphemeralOriginAcrossSyncTick(t *testing.T) {
-	for _, tc := range apiCreatedTickCases(t) {
+	cases := apiCreatedTickCases(t)
+	// A row created on a multi-session template stays user-owned capacity
+	// after the template's config shrinks to a single session.
+	shrunk := cases[0]
+	shrunk.name = "config shrinks to single session"
+	createdUnder := shrunk.cfg.Agents[0]
+	shrunkAgent := createdUnder
+	shrunkAgent.MaxActiveSessions = intPtr(1)
+	shrunk.cfg = &config.City{Workspace: shrunk.cfg.Workspace, Agents: []config.Agent{shrunkAgent}}
+	shrunk.createdUnder = &createdUnder
+	cases = append(cases, shrunk)
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tick := runAPICreatedSyncTick(t, tc)
 			for when, tp := range map[string]TemplateParams{"pre-tick": tick.before, "post-tick": tick.after} {
@@ -441,5 +459,20 @@ func TestFindSessionNameByTemplateSkipsAPICreatedRow(t *testing.T) {
 		if got := find("worker-adhoc"); got != "test-city--worker-adhoc" {
 			t.Errorf("%s lookup of worker-adhoc = %q, want test-city--worker-adhoc", lookup, got)
 		}
+	}
+}
+
+// TestAPICreatedAgentSessionKeepsProviderPersona pins the implicit-provider
+// edge of #6095: an API-created row keeps origin=ephemeral, so a provider's
+// implicit agent keeps its worker persona for it. isClientProviderChat strips
+// the persona only from manual provider chats, so an api_created row is never
+// mistaken for one.
+func TestAPICreatedAgentSessionKeepsProviderPersona(t *testing.T) {
+	agent := &config.Agent{Name: "claude", Implicit: true}
+	if isClientProviderChat(agent, "ephemeral", "worker-adhoc") {
+		t.Errorf("isClientProviderChat(origin=ephemeral) = true for an API-created agent row, want false")
+	}
+	if !isClientProviderChat(agent, "manual", "someone-elses-chat") {
+		t.Errorf("isClientProviderChat(origin=manual, foreign alias) = false, want true: a manual provider chat outside its own queue identity loses the persona")
 	}
 }
