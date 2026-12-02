@@ -23,6 +23,7 @@ go_library(
     deps = [
         "//internal/beadmeta",
         "//internal/fsys",
+        "//internal/pathutil",
         "//internal/pidutil",
         "@com_github_burntsushi_toml//:toml",
         "@com_github_steveyegge_beads//backend",
@@ -41,6 +42,7 @@ go_test(
         "connection_bd_external_binding_test.go",
         "connection_bd_owned_direct_binding_test.go",
         "connection_bd_owned_server_test.go",
+        "connection_data_dir_identity_test.go",
         "connection_dolt_mode_precedence_test.go",
         "connection_test.go",
         "files_atomic_write_test.go",
