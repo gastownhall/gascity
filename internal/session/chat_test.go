@@ -508,11 +508,11 @@ func TestPendingConversationRestartDefersDelivery(t *testing.T) {
 // createStarted does. Without it a long pre-push hook idles the transport
 // until the push dies with SIGPIPE (ga-2i5).
 func TestResumeInjectsSSHKeepalive(t *testing.T) {
-	for name, start := range map[string]func(*Manager, Info) error{
-		"Start": func(m *Manager, info Info) error {
+	for name, start := range map[string]func(*testing.T, *Manager, Info) error{
+		"Start": func(_ *testing.T, m *Manager, info Info) error {
 			return m.Start(context.Background(), testActor(m, ActorOperator), info.ID, BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir})
 		},
-		"StartRuntimeOnly": func(m *Manager, info Info) error {
+		"StartRuntimeOnly": func(t *testing.T, m *Manager, info Info) error {
 			return startRuntimeOnly(t, m, info.ID, BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir})
 		},
 	} {
@@ -520,7 +520,7 @@ func TestResumeInjectsSSHKeepalive(t *testing.T) {
 			t.Setenv("GIT_SSH_COMMAND", "")
 			mgr, sp, info := seedSuspendedResumeTarget(t)
 
-			if err := start(mgr, info); err != nil {
+			if err := start(t, mgr, info); err != nil {
 				t.Fatalf("%s: %v", name, err)
 			}
 			cfg := sp.LastStartConfig(info.SessionName)
