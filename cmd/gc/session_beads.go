@@ -102,7 +102,7 @@ func loadSessionBeads(store beads.Store) ([]beads.Bead, error) {
 	if store == nil {
 		return nil, nil
 	}
-	all, err := session.ListAllSessionBeads(store, beads.ListQuery{})
+	all, err := session.ListAllSessionBeads(beads.SessionStore{Store: store}, beads.ListQuery{})
 	if err != nil {
 		return nil, fmt.Errorf("listing session beads: %w", err)
 	}
@@ -306,27 +306,48 @@ func stampResolvedProviderSessionMetadata(meta map[string]string, resolved *conf
 }
 
 // queueChangedResolvedProviderSessionMetadata queues the resolved-provider
-// projection fields (provider, provider_kind, builtin_ancestor) whenever the
-// freshly resolved value differs from what is stored, mirroring the command
-// refresh so a provider switch in agent.toml is reflected on the session bead
-// (gc-rhp36). It is diff-gated (no write when unchanged, honoring the
-// write-if-changed reconcile contract) and never clobbers a stored value with
-// an empty resolved one — a transient resolution failure must not wipe good
+// projection (provider, provider_kind, builtin_ancestor, resume_flag,
+// resume_style, resume_command, session_id_flag) wherever the freshly
+// resolved value differs from what is stored, mirroring the command refresh
+// so a provider switch in agent.toml is reflected on the session bead
+// (gc-rhp36). A successful resolution is authoritative for the six family and
+// resume keys: one it leaves empty clears the stored value, so a previous
+// provider's family or resume command does not survive a switch or a config
+// edit (#8539). The provider name is queued only when the resolution names
+// one, since a start-command resolution is unnamed. It is diff-gated (no
+// write when unchanged, honoring the write-if-changed reconcile contract), and
+// a nil resolution queues nothing: a failed resolution must not wipe good
 // metadata.
+//
+// session_id_flag is a peer projection field of resume_flag: the reactive
+// startup-death strip (stripSessionIDFlag via retryFreshStartAfterStaleKey)
+// reads it from persisted bead metadata, so a legacy bead backfilled with
+// session_key but no session_id_flag would replay a rejected first-start
+// `--session-id <key>` command. Projecting it here lets an upgraded bead gain
+// the flag in the same tick its key is backfilled.
 func queueChangedResolvedProviderSessionMetadata(existing map[string]string, queue func(string, string), resolved *config.ResolvedProvider) {
 	if queue == nil || resolved == nil {
 		return
 	}
+	queueChanged := func(key, value string) {
+		if existing[key] != value {
+			queue(key, value)
+		}
+	}
 	name := strings.TrimSpace(resolved.Name)
-	if name != "" && existing["provider"] != name {
-		queue("provider", name)
+	if name != "" {
+		queueChanged("provider", name)
 	}
-	if family := resolvedProviderFamilyMetadata(resolved); family != "" && existing["provider_kind"] != family {
-		queue("provider_kind", family)
+	queueChanged("provider_kind", resolvedProviderFamilyMetadata(resolved))
+	ancestor := strings.TrimSpace(resolved.BuiltinAncestor)
+	if ancestor == name {
+		ancestor = ""
 	}
-	if ancestor := strings.TrimSpace(resolved.BuiltinAncestor); ancestor != "" && ancestor != name && existing["builtin_ancestor"] != ancestor {
-		queue("builtin_ancestor", ancestor)
-	}
+	queueChanged("builtin_ancestor", ancestor)
+	queueChanged("resume_flag", resolved.ResumeFlag)
+	queueChanged("resume_style", resolved.ResumeStyle)
+	queueChanged("resume_command", resolved.ResumeCommand)
+	queueChanged("session_id_flag", resolved.SessionIDFlag)
 }
 
 func canRebindConfiguredNamedSession(b beads.Bead, identity, sessionName, backingTemplate string) bool {
@@ -455,7 +476,7 @@ func closedConfiguredNamedSessionBeadToReopen(
 	if store == nil || cfg == nil {
 		return beads.Bead{}, false
 	}
-	bead, ok, err := session.FindClosedNamedSessionBeadForSessionName(store, identity, sessionName)
+	bead, ok, err := session.FindClosedNamedSessionBeadForSessionName(beads.SessionStore{Store: store}, identity, sessionName)
 	if err != nil {
 		fmt.Fprintf(stderr, "session beads: finding closed configured named session %q: %v\n", identity, err) //nolint:errcheck
 		return beads.Bead{}, false
@@ -598,10 +619,11 @@ func reopenClosedConfiguredNamedSessionBeadLocked(
 	batch map[string]string,
 	write func() error,
 ) (beads.Bead, error) {
-	if err := session.EnsureAliasAvailableWithConfigForOwner(store, cfg, identity, bead.ID, identity); err != nil {
+	sessions := beads.SessionStore{Store: store}
+	if err := session.EnsureAliasAvailableWithConfigForOwner(sessions, cfg, identity, bead.ID, identity); err != nil {
 		return beads.Bead{}, fmt.Errorf("alias %q for %s unavailable during reopen: %w", identity, identity, err)
 	}
-	if err := session.EnsureSessionNameAvailableWithConfigForOwner(store, cfg, sessionName, bead.ID, identity); err != nil {
+	if err := session.EnsureSessionNameAvailableWithConfigForOwner(sessions, cfg, sessionName, bead.ID, identity); err != nil {
 		return beads.Bead{}, fmt.Errorf("session_name %q for %s unavailable during reopen: %w", sessionName, identity, err)
 	}
 	if err := write(); err != nil {
@@ -1235,7 +1257,7 @@ func unclaimWorkAssignedToRetiredSessionBead(
 	fallbackRoute string,
 	stderr io.Writer,
 ) ReleaseOutcome {
-	return unclaimWorkAssignedToRetiredSessionBeadVia(legs, store, sessionBead, fallbackRoute, stderr)
+	return unclaimWorkAssignedToRetiredSessionBeadVia(legs, store, sessionBead, fallbackRoute, nil, stderr)
 }
 
 // unclaimWorkAssignedToRetiredSessionBeadVia is unclaimWorkAssignedToRetiredSessionBead
@@ -1246,11 +1268,18 @@ func unclaimWorkAssignedToRetiredSessionBead(
 // does not live, so the close logged "clearing current claim on retired
 // session ...: getting bead ...: bead not found" and left
 // current_claim_bead_id stamped on the closed session.
+//
+// preserve names assignees the release leaves alone: work held under them is
+// not this session's to release, so it is neither released nor kept as
+// stranded. `gc session close` passes a still-configured named session's
+// stable addresses, which the identity's next session serves; nil releases
+// under every identity the bead persisted.
 func unclaimWorkAssignedToRetiredSessionBeadVia(
 	legs WorkLegs,
 	sessionStore beads.Store,
 	sessionBead beads.Bead,
 	fallbackRoute string,
+	preserve []string,
 	stderr io.Writer,
 ) ReleaseOutcome {
 	if sessionStore == nil || strings.TrimSpace(sessionBead.ID) == "" {
@@ -1267,7 +1296,7 @@ func unclaimWorkAssignedToRetiredSessionBeadVia(
 	if err := clearSessionCurrentClaim(sessionStore, sessionBead.ID); err != nil {
 		fmt.Fprintf(stderr, "session beads: clearing current claim on retired session %s: %v\n", sessionBead.ID, err) //nolint:errcheck
 	}
-	scope := releaseScopeOwn(sessionBead)
+	scope := releaseScopeOwn(sessionBead).except(assigneePreserveSet(preserve))
 	seat := releaseSeatOfBead(sessionBead)
 	seat.fallback = fallbackRoute // "" keeps whatever routing each claim carries
 	out, err := ReleaseClaims(seatWorkFor(legs, scope), scope, seat, releaseRetired, ReleaseOpts{})
@@ -1692,10 +1721,11 @@ func reassignStateAssignedToRetiredSessionBead(store beads.Store, oldSessionID, 
 	if err := sessionFrontDoor(store).ReassignWaits(oldSessionID, newSessionID); err != nil {
 		fmt.Fprintf(stderr, "session beads: reassigning waits from retired session %s to %s: %v\n", oldSessionID, newSessionID, err) //nolint:errcheck
 	}
-	if err := extmsg.ReassignSessionBindings(context.Background(), store, oldSessionID, newSessionID, now); err != nil {
+	messaging := extmsgStoreOverSessions(beads.SessionStore{Store: store})
+	if err := extmsg.ReassignSessionBindings(context.Background(), messaging, oldSessionID, newSessionID, now); err != nil {
 		fmt.Fprintf(stderr, "session beads: reassigning external message bindings from retired session %s to %s: %v\n", oldSessionID, newSessionID, err) //nolint:errcheck
 	}
-	if err := extmsg.ReassignSessionParticipants(context.Background(), store, oldSessionID, newSessionID); err != nil {
+	if err := extmsg.ReassignSessionParticipants(context.Background(), messaging, oldSessionID, newSessionID); err != nil {
 		fmt.Fprintf(stderr, "session beads: reassigning external message participants from retired session %s to %s: %v\n", oldSessionID, newSessionID, err) //nolint:errcheck
 	}
 }
@@ -1719,7 +1749,8 @@ func cancelStateAssignedToRetiredSessionBead(store beads.Store, sessionID string
 	if err != nil {
 		fmt.Fprintf(stderr, "session beads: canceling waits for retired session %s: %v\n", sessionID, err) //nolint:errcheck
 	}
-	if err := extmsg.CloseSessionBindings(context.Background(), store, sessionID, now); err != nil {
+	sessions := beads.SessionStore{Store: store}
+	if err := extmsg.CloseSessionBindings(context.Background(), extmsgStoreOverSessions(sessions), sessions, sessionID, now); err != nil {
 		fmt.Fprintf(stderr, "session beads: closing external message bindings for retired session %s: %v\n", sessionID, err) //nolint:errcheck
 	}
 }
@@ -2172,7 +2203,7 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 			}
 			if managedAlias != "" {
 				lockFn := func() error {
-					if err := session.EnsureAliasAvailableWithConfigForOwner(store, cfg, managedAlias, "", managedAlias); err != nil {
+					if err := session.EnsureAliasAvailableWithConfigForOwner(sessStore, cfg, managedAlias, "", managedAlias); err != nil {
 						fmt.Fprintf(stderr, "session beads: alias %q for %s unavailable: %v\n", managedAlias, agentName, err) //nolint:errcheck
 						if isConfiguredNamed {
 							createErr = err
@@ -2183,7 +2214,7 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 						meta["alias"] = managedAlias
 					}
 					if isConfiguredNamed {
-						if err := session.EnsureSessionNameAvailableWithConfigForOwner(store, cfg, sn, "", managedAlias); err != nil {
+						if err := session.EnsureSessionNameAvailableWithConfigForOwner(sessStore, cfg, sn, "", managedAlias); err != nil {
 							fmt.Fprintf(stderr, "session beads: session_name %q for %s unavailable: %v\n", sn, agentName, err) //nolint:errcheck
 							createErr = err
 							blocked = true
@@ -2385,37 +2416,17 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 		// the authoritative command source for respawn. If agent config changes
 		// (e.g., adding `[option_defaults] model = "opus"`, or switching the
 		// agent's provider), the freshly resolved values differ from the stored
-		// ones; sync here so the bead matches the current config. Empty resolved
-		// values are ignored to avoid clobbering stored values when resolution
-		// fails transiently. The provider/resume projection fields follow the
-		// same diff-gated, clobber-safe refresh as command (gc-rhp36); without
-		// it they freeze at their creation-time provider after an agent.toml
-		// provider switch while command alone follows.
+		// ones; sync here so the bead matches the current config. An empty
+		// resolved command and a nil resolution are ignored to avoid clobbering
+		// stored values when resolution fails transiently. A successful
+		// resolution refreshes the provider projection, clearing the family and
+		// resume fields it leaves empty (gc-rhp36, #8539); without it they
+		// freeze at their creation-time provider after an agent.toml provider
+		// switch while command alone follows.
 		if tp.Command != "" && b.Metadata["command"] != tp.Command {
 			queueMeta("command", tp.Command)
 		}
-		if tp.ResolvedProvider != nil {
-			queueChangedResolvedProviderSessionMetadata(b.Metadata, queueMeta, tp.ResolvedProvider)
-			if tp.ResolvedProvider.ResumeFlag != "" && b.Metadata["resume_flag"] != tp.ResolvedProvider.ResumeFlag {
-				queueMeta("resume_flag", tp.ResolvedProvider.ResumeFlag)
-			}
-			if tp.ResolvedProvider.ResumeStyle != "" && b.Metadata["resume_style"] != tp.ResolvedProvider.ResumeStyle {
-				queueMeta("resume_style", tp.ResolvedProvider.ResumeStyle)
-			}
-			if tp.ResolvedProvider.ResumeCommand != "" && b.Metadata["resume_command"] != tp.ResolvedProvider.ResumeCommand {
-				queueMeta("resume_command", tp.ResolvedProvider.ResumeCommand)
-			}
-			// session_id_flag is a peer projection field of resume_flag: the
-			// reactive startup-death strip (stripSessionIDFlag via
-			// retryFreshStartAfterStaleKey) reads it from persisted bead
-			// metadata, so a legacy bead backfilled with session_key (above)
-			// but no session_id_flag would replay a rejected first-start
-			// `--session-id <key>` command. Project it diff-gated so upgraded
-			// beads gain the flag in the same tick the key is backfilled.
-			if tp.ResolvedProvider.SessionIDFlag != "" && b.Metadata["session_id_flag"] != tp.ResolvedProvider.SessionIDFlag {
-				queueMeta("session_id_flag", tp.ResolvedProvider.SessionIDFlag)
-			}
-		}
+		queueChangedResolvedProviderSessionMetadata(b.Metadata, queueMeta, tp.ResolvedProvider)
 
 		// Update existing bead metadata.
 		// live_hash is NOT updated here — it records what config the
@@ -2538,11 +2549,11 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 				var err error
 				switch {
 				case isConfiguredNamed:
-					err = session.EnsureAliasAvailableWithConfigForOwner(store, cfg, managedAlias, b.ID, tp.ConfiguredNamedIdentity)
+					err = session.EnsureAliasAvailableWithConfigForOwner(sessStore, cfg, managedAlias, b.ID, tp.ConfiguredNamedIdentity)
 				case isManagedPool && isPoolInstance:
-					err = session.EnsureAliasAvailableWithConfigForOwner(store, cfg, managedAlias, b.ID, managedAlias)
+					err = session.EnsureAliasAvailableWithConfigForOwner(sessStore, cfg, managedAlias, b.ID, managedAlias)
 				default:
-					err = session.EnsureAliasAvailableWithConfig(store, cfg, managedAlias, b.ID)
+					err = session.EnsureAliasAvailableWithConfig(sessStore, cfg, managedAlias, b.ID)
 				}
 				if err != nil {
 					recordAliasConflict()
@@ -3174,9 +3185,10 @@ func reapStaleSessionBeads(
 		if !info.PendingCreateClaim && strings.TrimSpace(info.LastWokeAt) != "" {
 			continue
 		}
-		// Startup grace: don't reap beads younger than the creating-state
-		// timeout. Use the latest known start boundary, not just CreatedAt,
-		// because a long-lived bead may have been woken moments ago.
+		// Startup grace: don't reap until the creating-state timeout has elapsed
+		// from the latest known start boundary. Consider CreatedAt, the effective
+		// pending-create marker (pending_create_started_at), and last_woke_at so a
+		// long-lived bead is not reaped just after its pending-create episode or wake.
 		// Zero CreatedAt means unknown age — skip conservatively.
 		startedAt, ok := staleReapStartBoundaryInfo(info)
 		if !ok {
@@ -3837,14 +3849,21 @@ func stopStillBoundClosedRuntimeLeased(store beads.Store, cityPath, name, ownerI
 	return true, sp.Stop(name)
 }
 
-// fencedInfrastructureRootSet remembers, per city, which fenced
-// infrastructure roots the orphan sweep has already reported.
+// fencedInfrastructureRootSet remembers, per city, which fenced roots —
+// city infrastructure and detached user services — the orphan sweep has
+// already reported. The set keeps the infrastructure name it was born
+// with.
 type fencedInfrastructureRootSet struct {
 	mu     sync.Mutex
 	byCity map[string]map[string]struct{}
 }
 
 var fencedInfrastructureRoots = &fencedInfrastructureRootSet{}
+
+// sweepRootIsCityInfrastructure classifies a scanned root before the orphan
+// sweep reaps it. It is a variable so tests can supply a classification the
+// host does not produce under `go test`.
+var sweepRootIsCityInfrastructure = proctable.RootIsCityInfrastructure
 
 func (s *fencedInfrastructureRootSet) take(cityPath string) map[string]struct{} {
 	s.mu.Lock()
@@ -3941,12 +3960,36 @@ func processRootIncarnationOver(live runtime.LiveRuntime, snapshot, store proces
 // processRootReapable is the orphan sweep's process guard (CONTRACT C4): the
 // root is not this controller, it carries a start identity the kill can bind
 // to, and it was reparented away from every tmux server, to init (PPID exactly
-// 1) or to the user subreaper, with no scanned tmux parent. An agent pane, or a
+// 1) or to the subreaper observed adopting this controller's orphans
+// (pidutil.DetectSubreapers), with no scanned tmux parent. An agent pane, or a
 // detached handoff in its own tmux session, still has its tmux server as
 // parent and is never reaped; a PPID of 0 is unreported and proves nothing.
-func processRootReapable(live runtime.LiveRuntime, selfPID, subreaperPID int) bool {
+func processRootReapable(live runtime.LiveRuntime, selfPID int, subreapers pidutil.Subreapers) bool {
 	return live.PID != selfPID && live.StartIdentity != "" &&
-		!live.ParentIsProviderInfrastructure && pidutil.IsReparentedOrphan(live.PPID, subreaperPID)
+		!live.ParentIsProviderInfrastructure && pidutil.IsReparentedOrphan(live.PPID, subreapers)
+}
+
+// processRootFence is why the sweep holds a reapable root's termination:
+// the root is city infrastructure by argv, or a detached foreign systemd
+// user service, reported with its unit, ppid and command name so a root
+// the fence spares can be identified from the log. "" means the root may
+// be reaped. A root the classifier cannot read (the scan's start identity
+// is missing, or its command line is unreadable) returns the error, and the
+// caller leaves it running: a root that cannot be classified is not
+// reaped. The caller re-checks the fence every sweep and reports each
+// fenced root once per process through the sweep's existing suppression.
+func processRootFence(live runtime.LiveRuntime) (string, error) {
+	infrastructure, err := sweepRootIsCityInfrastructure(live)
+	if err != nil {
+		return "", err
+	}
+	if infrastructure {
+		return "city infrastructure (managed Dolt watchdog, bd proxy or nudge poller)", nil
+	}
+	if unit := proctable.DetachedUserServiceUnit(live.PID); unit != "" {
+		return fmt.Sprintf("detached user service %s (ppid=%d name=%q)", unit, live.PPID, live.Name), nil
+	}
+	return "", nil
 }
 
 // processScanErrorLogRepeat is how often the orphan sweep repeats a scan
@@ -3956,6 +3999,10 @@ const processScanErrorLogRepeat = 10 * time.Minute
 
 // processScanErrorLogs paces the orphan sweep's scan-error line per city.
 var processScanErrorLogs = &scanErrorLog{last: map[string]scanErrorLogged{}}
+
+// subreaperDetectErrorLogs paces the orphan sweep's line for a failed
+// orphan-adopter detection per city.
+var subreaperDetectErrorLogs = &scanErrorLog{last: map[string]scanErrorLogged{}}
 
 // scanErrorLog remembers, per city, the last scan error the sweep logged.
 type scanErrorLog struct {
@@ -3976,7 +4023,13 @@ func (l *scanErrorLog) report(city string, err error, now time.Time) bool {
 	if proctable.HasWholeScanFailure(err) {
 		return true
 	}
-	shape := proctable.ScanErrorShape(err)
+	return l.reportShape(city, proctable.ScanErrorShape(err), now)
+}
+
+// reportShape reports whether a failure of this shape is logged now: the
+// first time it is seen for city, and again once processScanErrorLogRepeat
+// has passed.
+func (l *scanErrorLog) reportShape(city, shape string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if prev, ok := l.last[city]; ok && prev.shape == shape && now.Sub(prev.at) < processScanErrorLogRepeat {
@@ -4034,14 +4087,20 @@ func sweepProcessTableOrphans(
 
 	cityPath = normalizePathForCompare(strings.TrimSpace(cityPath))
 	// A fenced root is reported once per process (pid + start time), not on
-	// every patrol: a stamped watchdog or bd proxy stays fenced for its whole
-	// life. The set is replaced each sweep, so it holds only roots that are
-	// still present and never grows past one city's live infrastructure.
+	// every patrol: a stamped watchdog, bd proxy or detached user service
+	// stays fenced for its whole life. The set is replaced each sweep, so it
+	// holds only roots that are still present and never grows past one
+	// city's live infrastructure.
 	previouslyFenced := fencedInfrastructureRoots.take(cityPath)
 	fenced := make(map[string]struct{})
 	defer fencedInfrastructureRoots.put(cityPath, fenced)
 	selfPID := os.Getpid()
-	subreaperPID := pidutil.DetectUserSubreaperPID(selfPID)
+	// A failed detection leaves init as the only adopter: the sweep can then
+	// miss an orphan of a subreaper, never take an owned child for one.
+	subreapers, detectErr := pidutil.DetectSubreapers()
+	if detectErr != nil && subreaperDetectErrorLogs.reportShape(cityPath, "detect", time.Now()) {
+		fmt.Fprintf(stderr, "session reconciler: process-table orphan sweep counts only init as an orphan adopter: %v\n", detectErr) //nolint:errcheck
+	}
 	reaped := 0
 	for _, live := range found {
 		live.SessionID = strings.TrimSpace(live.SessionID)
@@ -4059,7 +4118,7 @@ func sweepProcessTableOrphans(
 		if cityPath != "" && normalizePathForCompare(strings.TrimSpace(live.City)) != cityPath {
 			continue
 		}
-		if !processRootReapable(live, selfPID, subreaperPID) {
+		if !processRootReapable(live, selfPID, subreapers) {
 			continue
 		}
 		// The second read must be independent of the snapshot, and a cached
@@ -4079,18 +4138,30 @@ func sweepProcessTableOrphans(
 		if rule == "" {
 			continue
 		}
-		// The root's incarnation is over — reap below, unless the root is city
-		// infrastructure that merely inherited the session's environment (a
-		// managed Dolt scope watchdog, bd's db-proxy-child or gc's nudge poller
-		// started from an agent shell). Terminating a watchdog or proxy signals
-		// its process group and takes the city's Dolt server down with it
-		// (#6316). The fence is per-process argv, so it also covers processes
-		// stamped before their spawners began scrubbing session identity.
-		if proctable.IsCityInfrastructureRoot(live.PID) {
+		// The root's incarnation is over — reap below, unless a kill-path
+		// fence holds the termination. The root may be city infrastructure
+		// that merely inherited the session's environment (a managed Dolt
+		// scope watchdog, bd's db-proxy-child or gc's nudge poller started
+		// from an agent shell): terminating one signals its process group
+		// and takes the city's Dolt server down with it (#6316), and the
+		// fence is per-process argv, so it also covers processes stamped
+		// before their spawners began scrubbing session identity. Or it may
+		// be a detached systemd user service: a foreign unit of its own whose
+		// environment carries the session's identity (inherited from the user
+		// manager's environment, or set with `systemd-run --user --setenv`).
+		// It is not this session's runtime, and a later incarnation's cleanup
+		// must not end it. A root that cannot be classified is left running
+		// and reported.
+		reason, err := processRootFence(live)
+		if err != nil {
+			fmt.Fprintf(stderr, "session reconciler: leaving process-table orphan pid=%d session=%s running: %v\n", live.PID, live.SessionID, err) //nolint:errcheck
+			continue
+		}
+		if reason != "" {
 			key := strconv.Itoa(live.PID) + ":" + proctable.RootStartIdentity(live.PID)
 			fenced[key] = struct{}{}
 			if _, reported := previouslyFenced[key]; !reported {
-				fmt.Fprintf(stderr, "session reconciler: leaving process-table root pid=%d session=%s alone: city infrastructure (managed Dolt watchdog, bd proxy or nudge poller)\n", live.PID, live.SessionID) //nolint:errcheck
+				fmt.Fprintf(stderr, "session reconciler: leaving process-table root pid=%d session=%s alone: %s\n", live.PID, live.SessionID, reason) //nolint:errcheck
 			}
 			continue
 		}
@@ -4184,13 +4255,19 @@ func stopRuntimeBeforeSessionBeadMutationInfo(
 // WI-6 R1: raw form is now oracle-only — reapStaleSessionBeads reads via
 // staleReapStartBoundaryInfo. It survives solely as the raw side of the
 // TestSessionClassifierInfoEquivalence timeBoolChecks "staleReapStartBoundary"
-// row; delete it together with that row (whose recent-wake fixture pins the
-// last_woke_at-upgrade branch on both forms).
+// row; delete it together with that row. The future marker in the
+// "fresh-creating" fixture exercises raw/typed parity; the recent-wake fixture
+// pins the last_woke_at boundary update on both forms.
 func staleReapStartBoundary(b beads.Bead) (time.Time, bool) {
 	if b.CreatedAt.IsZero() {
 		return time.Time{}, false
 	}
 	startedAt := b.CreatedAt
+	if raw := strings.TrimSpace(b.Metadata["pending_create_started_at"]); raw != "" {
+		if attemptAt, err := time.Parse(time.RFC3339, raw); err == nil && attemptAt.After(startedAt) {
+			startedAt = attemptAt
+		}
+	}
 	if raw := strings.TrimSpace(b.Metadata["last_woke_at"]); raw != "" {
 		if wokeAt, err := time.Parse(time.RFC3339, raw); err == nil && wokeAt.After(startedAt) {
 			startedAt = wokeAt
@@ -4200,14 +4277,19 @@ func staleReapStartBoundary(b beads.Bead) (time.Time, bool) {
 }
 
 // staleReapStartBoundaryInfo is the session.Info sibling of staleReapStartBoundary:
-// it computes the reap start boundary from Info.CreatedAt and the raw last_woke_at
-// mirror (Info.LastWokeAt), identical to the raw form. Equivalence is pinned by
-// TestSessionClassifierInfoEquivalence.
+// it computes the reap start boundary from Info.CreatedAt and the raw
+// pending_create_started_at / last_woke_at mirrors, identical to the raw form.
+// Equivalence is pinned by TestSessionClassifierInfoEquivalence.
 func staleReapStartBoundaryInfo(i session.Info) (time.Time, bool) {
 	if i.CreatedAt.IsZero() {
 		return time.Time{}, false
 	}
 	startedAt := i.CreatedAt
+	if raw := strings.TrimSpace(i.PendingCreateStartedAt); raw != "" {
+		if attemptAt, err := time.Parse(time.RFC3339, raw); err == nil && attemptAt.After(startedAt) {
+			startedAt = attemptAt
+		}
+	}
 	if raw := strings.TrimSpace(i.LastWokeAt); raw != "" {
 		if wokeAt, err := time.Parse(time.RFC3339, raw); err == nil && wokeAt.After(startedAt) {
 			startedAt = wokeAt
