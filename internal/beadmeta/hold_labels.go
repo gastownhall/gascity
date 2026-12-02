@@ -75,6 +75,26 @@ func HasHumanLabel(labels []string) bool {
 	return false
 }
 
+// DispatchHold returns the canonical hold value the labels carry — the entry
+// of DispatchHoldLabels the bead is held on — or "" when the bead is not
+// held. It answers the same question as HasDispatchHold while naming WHICH
+// hold, so a caller that must report a hold (a sling refusing to pour held
+// work, a warning naming why) prints the canonical spelling regardless of the
+// case or whitespace the stored label happened to use. The comparison is the
+// same single predicate HasDispatchHold answers with; callers must not
+// re-derive it.
+func DispatchHold(labels []string) string {
+	for _, label := range labels {
+		label = strings.TrimSpace(label)
+		for _, hold := range DispatchHoldLabels {
+			if strings.EqualFold(label, hold) {
+				return hold
+			}
+		}
+	}
+	return ""
+}
+
 // HasDispatchHold reports whether labels carry one of DispatchHoldLabels. It is
 // the label comparison the hold-aware WORK-SERVING decisions answer with: the
 // hook's serve filter (isHeldHookCandidate), continuation-group pre-assignment
@@ -100,13 +120,5 @@ func HasHumanLabel(labels []string) bool {
 // the last word on what a session is served, and it compares that way: a
 // "Hold:External" row is stripped by the hook, so it is not work either.
 func HasDispatchHold(labels []string) bool {
-	for _, label := range labels {
-		label = strings.TrimSpace(label)
-		for _, hold := range DispatchHoldLabels {
-			if strings.EqualFold(label, hold) {
-				return true
-			}
-		}
-	}
-	return false
+	return DispatchHold(labels) != ""
 }

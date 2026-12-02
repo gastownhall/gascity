@@ -148,6 +148,14 @@ func preflight(opts SlingOpts, deps SlingDeps, querier BeadQuerier) (SlingResult
 		}
 	}
 
+	// Refuse a formula pour over a bead parked on a canonical dispatch hold,
+	// before the reassign reopen below — the first write this preflight makes.
+	// A held bead's holder is, by construction, not the target being slung to,
+	// so pouring would move work somebody deliberately parked.
+	if err := guardFormulaSlingDispatchHold(opts, deps, querier, &result); err != nil {
+		return result, err
+	}
+
 	// Reassign: make the bead claimable by the target pool/agent before
 	// routing — clear any existing assignee and reopen it if a prior actor
 	// left it in_progress. Without this, a bead claimed by `bd update --claim`

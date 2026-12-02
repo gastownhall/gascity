@@ -45,6 +45,35 @@ func TestHasDispatchHold(t *testing.T) {
 	}
 }
 
+// TestDispatchHold pins the single hold predicate callers use when they need
+// to NAME the hold (not just detect one): the canonical value is returned even
+// for case/whitespace-folded input, and agreement with HasDispatchHold can
+// never drift because HasDispatchHold answers through this function.
+func TestDispatchHold(t *testing.T) {
+	cases := []struct {
+		name   string
+		labels []string
+		want   string
+	}{
+		{"nil", nil, ""},
+		{"unrelated", []string{"mysql-cutover", "needs-mayor", "mpr-human-hold"}, ""},
+		{"other hold value", []string{"hold:polecat"}, ""},
+		{"human is not a hold", []string{HumanLabel}, ""},
+		{"hold external", []string{"x", HoldExternalLabel}, HoldExternalLabel},
+		{"hold mayor", []string{HoldMayorLabel}, HoldMayorLabel},
+		{"case and space folded to canonical", []string{"  Hold:External "}, HoldExternalLabel},
+		{"first held label wins", []string{"hold:external", "hold:mayor"}, HoldExternalLabel},
+	}
+	for _, tc := range cases {
+		if got := DispatchHold(tc.labels); got != tc.want {
+			t.Errorf("%s: DispatchHold(%q) = %q, want %q", tc.name, tc.labels, got, tc.want)
+		}
+		if held := HasDispatchHold(tc.labels); held != (tc.want != "") {
+			t.Errorf("%s: HasDispatchHold(%q) = %v, want %v (must agree with DispatchHold)", tc.name, tc.labels, held, tc.want != "")
+		}
+	}
+}
+
 func TestHasHumanLabel(t *testing.T) {
 	cases := []struct {
 		name   string
