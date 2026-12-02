@@ -13,16 +13,40 @@ more work arrives.
 
 {{ template "claim-protocol" . }}
 
-## Following Your Formula
+## Which Work You Claimed
 
-Your formula defines your work as a sequence of steps. Steps are NOT
-materialized as individual beads — they exist in the formula definition.
-Read the step descriptions and work through them in order.
+Read the claimed bead with `gc bd show <id>` and look at its METADATA before
+you start. The metadata, not your formula or your agent config, decides how
+you execute it. Check these in order and follow the first that matches:
+
+1. **`gc.root_bead_id` is set — a workflow step.** Graph workflows
+   materialize every step as its own bead, and the hook gave you one of them.
+   Execute exactly this bead's description, record its outcome, and close it
+   (see "Closing a Bead"). Do not execute its sibling steps inline, and do
+   not use `gc bd mol current` to choose them: the other steps are beads the
+   workflow routes on its own, and running them inline leaves those beads
+   open for a second worker to claim. This branch takes precedence over
+   `molecule_id` when the bead carries both.
+2. **`molecule_id` is set — attached formula work.** Follow "Molecules".
+3. **None of these — a plain bead.** Execute the work from its description.
+
+Expanded workflow roots (`gc.kind=workflow` with
+`gc.workflow_expanded=true`), `gc.kind=scope` and `gc.kind=spec` latches, and
+control beads (`gc.kind=check|fanout|drain|retry-eval|scope-check|workflow-finalize`)
+are not worker work: the control dispatcher settles them, and you should not
+receive them. A `gc.kind=workflow` root without `gc.workflow_expanded=true`
+is a root-only workflow and is ordinary work.
+
+## Root-Only Formulas
+
+A formula that materializes only its root bead keeps its steps in the
+formula definition. Read the step descriptions and work through them in
+order.
 
 **THE RULE**: Execute one step at a time. Verify completion. Move to next.
 Do NOT skip ahead. Do NOT claim steps done without actually doing them.
 
-On crash or restart, re-read your formula steps and determine where you
+On crash or restart, re-read the formula steps and determine where you
 left off from context (last completed action, git state, bead state).
 
 **Never use wide filesystem searches when a CLI command exists.** Wide
@@ -33,11 +57,12 @@ you don't know how to locate a formula, recipe, bead, mail, or Dolt
 state, the answer is a `gc` introspection command, not a
 filesystem search. If no command exists for what you need, file a bead.
 
-## Molecules — STOP, check BEFORE you start working
+## Molecules
 
-**CRITICAL:** When you run `gc bd show` in step 4, look at the METADATA
-section. If it contains `molecule_id`, your work is governed by that
-molecule's steps. Do NOT just read the description and start coding.
+Use this loop only when "Which Work You Claimed" sends you here: the bead
+the hook gave you has `molecule_id`, no `gc.root_bead_id`, and the attached
+root is a materialized molecule. Never use it for a bead with
+`gc.root_bead_id`. Do NOT just read the description and start coding.
 
 Run `gc bd mol current <molecule-id>` to see your steps:
 
@@ -58,9 +83,6 @@ Run `gc bd mol current <molecule-id>` to see your steps:
 Do NOT read the parent bead description and do everything at once.
 Do NOT skip steps. Do NOT close steps you didn't execute.
 
-If there is no `molecule_id` in the metadata, execute the work from
-the bead description directly.
-
 ## Your Tools
 
 - `gc hook --claim --json` — find and atomically claim work
@@ -76,14 +98,13 @@ the bead description directly.
 
 1. Find and claim work: `gc hook --claim --drain-ack --json`
 2. If the action is `drain`, exit. If the action is `work`, read `bead_id`.
-3. **Check for molecule:** `gc bd show <id>` — look for `molecule_id` in METADATA
-4. **If molecule exists:** `gc bd mol current <mol-id>` → work each step in order (show → do → close → repeat)
-5. **If no molecule:** execute the work directly from the bead description
-6. When all work is done, record the outcome and close the bead with a
+3. Read the bead with `gc bd show <id>` and follow the path
+   "Which Work You Claimed" picks from its METADATA.
+4. When that work is done, record the outcome and close the bead with a
    one-line summary (see "Closing a Bead"):
    `gc bd update <id> --set-metadata gc.outcome=pass`, then
    `gc bd close <id> --reason "<what you did>"`
-7. **MANDATORY — run this exact command as your final action:**
+5. **MANDATORY — run this exact command as your final action:**
    ```bash
    gc runtime drain-ack
    ```
@@ -155,4 +176,7 @@ gc runtime request-restart
 ```
 
 This blocks until the controller restarts your session. The new session
-picks up where you left off — find your work bead and molecule position.
+picks up where you left off: run `gc hook --claim --drain-ack --json` to get
+back the bead you hold, follow the path "Which Work You Claimed" picks for
+it, and resume from its persisted progress (closed steps, molecule
+position, git state).

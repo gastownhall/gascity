@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -1658,4 +1659,152 @@ func TestRenderPromptCityRootFragmentsAbsentNoEffect(t *testing.T) {
 	if got != want {
 		t.Errorf("renderPrompt(no city-root fragments) = %q, want %q", got, want)
 	}
+}
+
+// renderCorePoolWorkerPrompt renders the shipped core pool-worker prompt with
+// the core pack on the pack-dir list, the way a composed city does, and
+// returns it with every whitespace run collapsed to one space so wording
+// checks do not depend on where the Markdown wraps.
+func renderCorePoolWorkerPrompt(t *testing.T) string {
+	t.Helper()
+	chdirToRealPackageDir(t)
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("filepath.Abs(repo root): %v", err)
+	}
+	coreDir := filepath.Join(repoRoot, "internal", "bootstrap", "packs", "core")
+	promptPath := filepath.Join(coreDir, "assets", "prompts", "pool-worker.template.md")
+	var stderr strings.Builder
+	got := renderPrompt(fsys.OSFS{}, t.TempDir(), "", promptPath, PromptContext{AgentName: "claude"}, "", &stderr,
+		[]string{coreDir}, nil, nil)
+	if stderr.Len() != 0 {
+		t.Fatalf("renderPrompt(pool-worker) wrote to stderr: %s", stderr.String())
+	}
+	return normalizePromptWhitespace(got)
+}
+
+func normalizePromptWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// normalizedPromptSection returns the body of the "## <heading>" section of a
+// whitespace-normalized prompt, up to the next level-two heading.
+func normalizedPromptSection(t *testing.T, prompt, heading string) string {
+	t.Helper()
+	marker := "## " + heading + " "
+	start := strings.Index(prompt, marker)
+	if start < 0 {
+		t.Fatalf("rendered prompt has no %q section:\n%s", "## "+heading, prompt)
+	}
+	section := prompt[start+len(marker):]
+	if end := strings.Index(section, " ## "); end >= 0 {
+		section = section[:end]
+	}
+	return section
+}
+
+// requirePromptPhrases fails for every phrase missing from text.
+func requirePromptPhrases(t *testing.T, where, text string, phrases ...string) {
+	t.Helper()
+	for _, phrase := range phrases {
+		if !strings.Contains(text, phrase) {
+			t.Errorf("%s missing %q:\n%s", where, phrase, text)
+		}
+	}
+}
+
+// requirePromptOrder fails unless each phrase occurs in text after the one
+// before it.
+func requirePromptOrder(t *testing.T, where, text string, phrases ...string) {
+	t.Helper()
+	last := -1
+	for _, phrase := range phrases {
+		at := strings.Index(text, phrase)
+		if at < 0 {
+			t.Errorf("%s missing %q", where, phrase)
+			return
+		}
+		if at < last {
+			t.Errorf("%s: %q must come after the phrases before it in %v", where, phrase, phrases)
+			return
+		}
+		last = at
+	}
+}
+
+// promptSpan returns text from the first occurrence of from up to the first
+// later occurrence of to, or to the end of text when to is empty.
+func promptSpan(t *testing.T, where, text, from, to string) string {
+	t.Helper()
+	start := strings.Index(text, from)
+	if start < 0 {
+		t.Fatalf("%s missing %q:\n%s", where, from, text)
+	}
+	if to == "" {
+		return text[start:]
+	}
+	end := strings.Index(text[start:], to)
+	if end < 0 {
+		t.Fatalf("%s missing %q after %q:\n%s", where, to, from, text)
+	}
+	return text[start : start+end]
+}
+
+// poolWorkerDispatchHeading is the pool-worker section that decides, from the
+// claimed bead's metadata, which execution path the worker follows.
+const poolWorkerDispatchHeading = "Which Work You Claimed"
+
+// TestPoolWorkerPromptDistinguishesGraphStepsFromLegacyMolecules pins the
+// graph-step contract of the shared pool-worker prompt (#8446). graph.v2
+// materializes every step as a claimable bead; a worker told that steps are
+// not beads runs them inline and leaves the step beads open for a second
+// claimant. The rendered prompt must dispatch a bead carrying gc.root_bead_id
+// to exactly that bead before any molecule handling, forbid running or
+// choosing its siblings, and never assert unconditionally that formula steps
+// are not materialized — in the dispatch or in any later section.
+func TestPoolWorkerPromptDistinguishesGraphStepsFromLegacyMolecules(t *testing.T) {
+	prompt := renderCorePoolWorkerPrompt(t)
+
+	if loc := regexp.MustCompile(`(?i)steps (are|were) not materialized`).FindStringIndex(prompt); loc != nil {
+		t.Errorf("rendered pool-worker prompt says formula steps are not materialized, contradicting graph.v2 step beads: %q", prompt[loc[0]:loc[1]])
+	}
+
+	dispatch := normalizedPromptSection(t, prompt, poolWorkerDispatchHeading)
+	// The graph-step branch is checked first and wins over molecule_id.
+	requirePromptOrder(t, "dispatch", dispatch, "`gc.root_bead_id` is set", "`molecule_id` is set")
+	graphBranch := promptSpan(t, "dispatch", dispatch, "`gc.root_bead_id` is set", "`molecule_id` is set")
+	requirePromptPhrases(t, "graph-step branch", graphBranch,
+		"materialize every step as its own bead",
+		"Execute exactly this bead's description",
+		"Do not execute its sibling steps inline",
+		"do not use `gc bd mol current` to choose them",
+		"takes precedence over `molecule_id`",
+		"Closing a Bead",
+	)
+	// Expanded roots and latches are not worker work, but an unexpanded
+	// (root-only) workflow root is.
+	requirePromptPhrases(t, "dispatch", dispatch,
+		"`gc.workflow_expanded=true`",
+		"`gc.kind=scope`",
+		"`gc.kind=spec`",
+		"workflow-finalize",
+		"without `gc.workflow_expanded=true` is a root-only workflow and is ordinary work",
+	)
+
+	// A later section must not reintroduce an unconditional molecule rule.
+	molecules := normalizedPromptSection(t, prompt, "Molecules")
+	requirePromptPhrases(t, "Molecules", molecules,
+		"only when \"Which Work You Claimed\" sends you here",
+		"Never use it for a bead with `gc.root_bead_id`",
+	)
+	if strings.Contains(molecules, "If it contains `molecule_id`, your work is governed by that molecule's steps") {
+		t.Errorf("Molecules section still governs every bead with molecule_id, overriding the graph-step branch:\n%s", molecules)
+	}
+	howTo := normalizedPromptSection(t, prompt, "How to Work")
+	requirePromptPhrases(t, "How to Work", howTo, "\"Which Work You Claimed\"")
+	if strings.Contains(howTo, "If molecule exists") {
+		t.Errorf("How to Work still branches on molecule_id alone, bypassing the graph-step branch:\n%s", howTo)
+	}
+	exhaustion := normalizedPromptSection(t, prompt, "Context Exhaustion")
+	requirePromptPhrases(t, "Context Exhaustion", exhaustion, "gc hook --claim --drain-ack --json", "\"Which Work You Claimed\"")
 }
