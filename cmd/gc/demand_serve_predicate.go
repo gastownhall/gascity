@@ -185,6 +185,11 @@ const (
 	// held assigned work drained correctly; reporting it as a strand is what
 	// accompanied the hold-label wake/drain loop.
 	demandRowHeld demandRowClaimability = "held"
+	// demandRowMoleculeFailed: the row is a step of a workflow whose
+	// instantiation aborted partway (beadmeta.MoleculeFailed). The hook never
+	// serves an open failed row (isFailedPartialMoleculeHookCandidate), so like a
+	// hold this is PROOF of non-claimability read off a fresh bead-local field.
+	demandRowMoleculeFailed demandRowClaimability = "molecule_failed"
 	// demandRowStatusBlocked: bd itself parked the row with status "blocked". A bd
 	// read folds that status to "open" and keeps the raw value in
 	// Bead.SourceStatus, which is how the row is told apart. The status is a
@@ -211,8 +216,9 @@ const (
 )
 
 // classifyDemandRowClaimability answers the claimability question for one row.
-// Deferral and a dispatch hold are checked first: they are the causes that are
-// proof, so a row that is also flagged blocked classifies by the proof.
+// Deferral, a dispatch hold and a failed instantiation are checked first: they
+// are the causes that are proof, so a row that is also flagged blocked
+// classifies by the proof.
 //
 // An ABSENT is_blocked projection is not evidence of unblockedness, and this
 // predicate does not read it as any. bd's `list --json` / `show --json` payloads
@@ -245,6 +251,9 @@ func classifyDemandRowClaimability(b beads.Bead, now time.Time) demandRowClaimab
 	}
 	if beadmeta.HasDispatchHold(b.Labels) {
 		return demandRowHeld
+	}
+	if beadmeta.MoleculeFailed(b.Metadata[beadmeta.MoleculeFailedMetadataKey]) {
+		return demandRowMoleculeFailed
 	}
 	// Ahead of the is_blocked clause: the status is bead-local and fresh, so an
 	// explicit is_blocked=false (or an absent projection) cannot mask it.
