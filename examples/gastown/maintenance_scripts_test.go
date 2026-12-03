@@ -2669,6 +2669,12 @@ func TestOrphanSweepSelfProbeShieldsConfiguredIdentitiesNotEphemerals(t *testing
 			assignee: "pack-author__witness-gc-dead1",
 			shielded: false,
 		},
+		{
+			name:     "rig scope named agent ending in -pool",
+			workID:   "ga-rig-named-pool-suffix-self-probe",
+			assignee: "rig--worker-pool",
+			shielded: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -2695,6 +2701,8 @@ printf '%%s\n' "$*" >> "$GC_CALL_LOG"
 Agent: rig/polecat
   source: pack
 Agent: pack-author.witness
+  source: pack
+Agent: rig/worker-pool
   source: pack
 EOF
       exit 0

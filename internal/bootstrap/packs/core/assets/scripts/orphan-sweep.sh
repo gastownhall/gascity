@@ -347,7 +347,9 @@ session_bead_candidates() {
 # city-scope), so reconstructing the names from $AGENTS recognizes every
 # encoding without guessing from the separator alone. An ephemeral session
 # name carries a per-session token ("...-gc-<token>") and never reconstructs
-# this way, so it still resets when it goes missing.
+# this way, so it still resets when it goes missing. A configured name that
+# itself ends in "-pool" is matched exactly before the suffix is read as a
+# pool marker.
 assignee_is_configured_identity() {
     local name="$1"
     [ -n "$AGENTS" ] || return 1
@@ -362,7 +364,7 @@ assignee_is_configured_identity() {
         [ -z "$cfg_agent" ] && continue
         sanitized="${cfg_agent//\//--}"
         sanitized="${sanitized//./__}"
-        if [ "$sanitized" = "$seat" ] || [ "$sanitized" = "$slotless" ]; then
+        if [ "$sanitized" = "$name" ] || [ "$sanitized" = "$seat" ] || [ "$sanitized" = "$slotless" ]; then
             return 0
         fi
     done <<<"$AGENTS"
