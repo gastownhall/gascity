@@ -223,6 +223,21 @@ func (f *Factory) SessionByID(id string) (Handle, error) {
 	return f.SessionByHandle(id)
 }
 
+// ObserveSessionByID observes an already-resolved session with one fresh row
+// read. Runtime resolution and observation share that record, including the
+// session's process-name hints. No row is retained between calls.
+func (f *Factory) ObserveSessionByID(ctx context.Context, id string) (LiveObservation, error) {
+	info, pr, err := sessionRecordViaManager(f.manager, id)
+	if err != nil {
+		return LiveObservation{}, err
+	}
+	handle, err := f.sessionHandleFromRecord(info, pr)
+	if err != nil {
+		return LiveObservation{}, err
+	}
+	return handle.liveObservationForInfo(ctx, info)
+}
+
 // SessionByHandle rebuilds a session-backed worker handle from a bead-id handle:
 // one session.Store.GetPersistedResponse fetch (the same single-fetch cost as
 // the retired Manager.GetWithBead) for the persisted Info + PersistedResponse,
@@ -255,6 +270,14 @@ func (f *Factory) SessionByRecord(info sessionpkg.Info, pr sessionpkg.PersistedR
 }
 
 func (f *Factory) sessionFromRecord(info sessionpkg.Info, pr sessionpkg.PersistedResponse) (Handle, error) {
+	handle, err := f.sessionHandleFromRecord(info, pr)
+	if err != nil {
+		return nil, err
+	}
+	return handle, nil
+}
+
+func (f *Factory) sessionHandleFromRecord(info sessionpkg.Info, pr sessionpkg.PersistedResponse) (*SessionHandle, error) {
 	spec := SessionSpec{
 		ID:       info.ID,
 		Template: info.Template,
