@@ -108,10 +108,15 @@ type fakeK8sOps struct {
 	execOutput map[string]string                              // pod+cmd key → stdout
 	execErr    map[string]error                               // pod+cmd key → error
 	execFunc   func(pod string, cmd []string) (string, error) // dynamic override, checked first
-	createErr  error
-	deleteErr  error
-	getErr     error
-	listErr    error
+	// execBlocksUntilContextDone simulates a transport-level hang (e.g. a
+	// dial against a pod that is Terminating): execInPod blocks on the
+	// caller's ctx instead of returning, so a test can prove a caller times
+	// the call out rather than hanging indefinitely.
+	execBlocksUntilContextDone map[string]bool
+	createErr                  error
+	deleteErr                  error
+	getErr                     error
+	listErr                    error
 }
 
 type fakeCall struct {
@@ -182,12 +187,16 @@ func (f *fakeK8sOps) listPods(_ context.Context, selector string, fieldSelector 
 	return result, nil
 }
 
-func (f *fakeK8sOps) execInPod(_ context.Context, pod, container string, cmd []string, _ io.Reader) (string, error) {
+func (f *fakeK8sOps) execInPod(ctx context.Context, pod, container string, cmd []string, _ io.Reader) (string, error) {
 	f.calls = append(f.calls, fakeCall{method: "execInPod", pod: pod, container: container, cmd: cmd})
+	key := execKey(pod, cmd)
+	if f.execBlocksUntilContextDone[key] {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
 	if f.execFunc != nil {
 		return f.execFunc(pod, cmd)
 	}
-	key := execKey(pod, cmd)
 	if err, ok := f.execErr[key]; ok {
 		return "", err
 	}
@@ -195,6 +204,17 @@ func (f *fakeK8sOps) execInPod(_ context.Context, pod, container string, cmd []s
 		return out, nil
 	}
 	return "", nil
+}
+
+// setExecBlocksUntilContextDone makes execInPod for pod+cmd block on the
+// caller's context instead of returning, simulating a transport-level hang
+// (e.g. a dial against a Terminating pod) so a test can assert a caller
+// bounds the wait rather than blocking indefinitely.
+func (f *fakeK8sOps) setExecBlocksUntilContextDone(pod string, cmd []string) {
+	if f.execBlocksUntilContextDone == nil {
+		f.execBlocksUntilContextDone = make(map[string]bool)
+	}
+	f.execBlocksUntilContextDone[execKey(pod, cmd)] = true
 }
 
 // setExecResult configures the fake to return specific output for a pod+cmd combo.

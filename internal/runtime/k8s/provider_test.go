@@ -231,6 +231,153 @@ func TestIsRunning(t *testing.T) {
 	}
 }
 
+// addPendingPod adds a pod that exists by session label but has not been
+// scheduled yet (or is waiting on cluster-autoscaler capacity) -- a status
+// IsRunning cannot distinguish from "gone" because it filters on
+// status.phase=Running, which is exactly the bug ObserveLivenessWithError
+// exists to not repeat.
+func addPendingPod(fake *fakeK8sOps, name, sessionLabel string) {
+	fake.pods[name] = &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   name,
+			Labels: map[string]string{"app": "gc-agent", "gc-session": sessionLabel},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodPending},
+	}
+}
+
+func TestObserveLivenessWithErrorNoPod(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+
+	liveness, err := p.ObserveLivenessWithError("gc-test-agent", nil)
+	if err != nil {
+		t.Fatalf("ObserveLivenessWithError: %v, want a confirmed (nil-error) absence", err)
+	}
+	if liveness.Running || liveness.Alive {
+		t.Fatalf("ObserveLivenessWithError = %+v, want Liveness{} for no pod", liveness)
+	}
+}
+
+func TestObserveLivenessWithErrorPendingPodIsUncertainNotDead(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addPendingPod(fake, "gc-test-agent", "gc-test-agent")
+
+	liveness, err := p.ObserveLivenessWithError("gc-test-agent", nil)
+	if err == nil {
+		t.Fatalf("ObserveLivenessWithError = %+v, nil error for a Pending pod -- want an error "+
+			"(uncertain), since a nil error with Liveness{} reads as confirmed dead and would "+
+			"let a caller reap a pod that is only waiting on scheduling/autoscaler capacity", liveness)
+	}
+	if !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+		t.Fatalf("ObserveLivenessWithError error = %v, want it to wrap runtime.ErrRuntimeUnavailable so "+
+			"callers can tell this apart from other errors", err)
+	}
+}
+
+func TestObserveLivenessWithErrorRunningTmuxAlive(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "gc-test-agent", "gc-test-agent")
+	fake.setExecResult("gc-test-agent", []string{"tmux", "has-session", "-t", "main"}, "", nil)
+
+	liveness, err := p.ObserveLivenessWithError("gc-test-agent", nil)
+	if err != nil {
+		t.Fatalf("ObserveLivenessWithError: %v", err)
+	}
+	if !liveness.Running || !liveness.Alive {
+		t.Fatalf("ObserveLivenessWithError = %+v, want Running+Alive for a Running pod with live tmux", liveness)
+	}
+}
+
+func TestObserveLivenessWithErrorRunningTmuxDefinitivelyDead(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "gc-test-agent", "gc-test-agent")
+	fake.setExecResult("gc-test-agent", []string{"tmux", "has-session", "-t", "main"}, "",
+		execerr.CodeExitError{Code: 1, Err: errors.New("no session: main")})
+
+	liveness, err := p.ObserveLivenessWithError("gc-test-agent", nil)
+	if err != nil {
+		t.Fatalf("ObserveLivenessWithError: %v, want a confirmed (nil-error) absence for a definitive tmux negative", err)
+	}
+	if liveness.Running || liveness.Alive {
+		t.Fatalf("ObserveLivenessWithError = %+v, want Liveness{} for a Running pod whose tmux definitively has no session", liveness)
+	}
+}
+
+func TestObserveLivenessWithErrorRunningTmuxInconclusiveIsUncertain(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "gc-test-agent", "gc-test-agent")
+	// A transport-level failure (not an exec.ExitError) is inconclusive: the
+	// command never ran, so this says nothing about whether tmux is up.
+	fake.setExecResult("gc-test-agent", []string{"tmux", "has-session", "-t", "main"}, "",
+		errors.New("connection reset by peer"))
+
+	liveness, err := p.ObserveLivenessWithError("gc-test-agent", nil)
+	if err == nil {
+		t.Fatalf("ObserveLivenessWithError = %+v, nil error for an inconclusive tmux probe -- want an error (uncertain)", liveness)
+	}
+	if !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+		t.Fatalf("ObserveLivenessWithError error = %v, want it to wrap runtime.ErrRuntimeUnavailable", err)
+	}
+}
+
+// withShortEnrichmentProbeTimeout lowers enrichmentProbeTimeout for the
+// duration of a test, restoring it afterward, so a test proving a hung call
+// is bounded does not have to actually wait out the production timeout.
+func withShortEnrichmentProbeTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	original := enrichmentProbeTimeout
+	enrichmentProbeTimeout = d
+	t.Cleanup(func() { enrichmentProbeTimeout = original })
+}
+
+func TestIsRunningBoundsAHungExecRatherThanBlockingForever(t *testing.T) {
+	withShortEnrichmentProbeTimeout(t, 50*time.Millisecond)
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "gc-test-agent", "gc-test-agent")
+	fake.setExecBlocksUntilContextDone("gc-test-agent", []string{"tmux", "has-session", "-t", "main"})
+
+	start := time.Now()
+	running := p.IsRunning("gc-test-agent")
+	elapsed := time.Since(start)
+
+	if running {
+		t.Error("IsRunning returned true for a hung probe")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("IsRunning took %s against a 50ms timeout; it did not bound the hung exec", elapsed)
+	}
+}
+
+func TestObserveLivenessWithErrorBoundsAHungExecRatherThanBlockingForever(t *testing.T) {
+	withShortEnrichmentProbeTimeout(t, 50*time.Millisecond)
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "gc-test-agent", "gc-test-agent")
+	fake.setExecBlocksUntilContextDone("gc-test-agent", []string{"tmux", "has-session", "-t", "main"})
+
+	start := time.Now()
+	liveness, err := p.ObserveLivenessWithError("gc-test-agent", nil)
+	elapsed := time.Since(start)
+
+	if elapsed > time.Second {
+		t.Fatalf("ObserveLivenessWithError took %s against a 50ms timeout; it did not bound the hung exec", elapsed)
+	}
+	// A hung probe is uncertain, not a confirmed death: it must surface as an
+	// error (the caller's cue not to reap), never as a nil-error Liveness{}.
+	if err == nil {
+		t.Fatalf("ObserveLivenessWithError = %+v, nil error for a hung probe -- want an error (uncertain)", liveness)
+	}
+	if !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+		t.Fatalf("ObserveLivenessWithError error = %v, want it to wrap runtime.ErrRuntimeUnavailable", err)
+	}
+}
+
 func TestStop(t *testing.T) {
 	fake := newFakeK8sOps()
 	p := newProviderWithOps(fake)

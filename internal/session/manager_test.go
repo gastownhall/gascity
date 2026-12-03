@@ -3005,6 +3005,35 @@ func TestObserveRuntime_WithoutProcessNamesTreatsRunningSessionAsAlive(t *testin
 	}
 }
 
+func TestEnrichInfoDowngradesOnlyOnConfirmedNotRunning(t *testing.T) {
+	mgr := NewManagerWithOptions(beads.NewMemStore(), runtime.NewFake())
+
+	// No session named "gone" was ever Start()-ed on the fake, so
+	// IsRunning (and therefore the ObserveLivenessWithError fallback) is a
+	// confirmed, nil-error negative: the downgrade is correct here.
+	info := mgr.EnrichInfo(Info{SessionName: "gone", State: StateActive, TransportMetadata: "tmux"})
+	if info.State != StateAsleep {
+		t.Fatalf("EnrichInfo State = %v, want StateAsleep for a confirmed-not-running session", info.State)
+	}
+}
+
+func TestEnrichInfoDoesNotDowngradeOnUncertainLiveness(t *testing.T) {
+	// observationErrorRuntimeProvider.ObserveLivenessWithError returns the
+	// configured error with no further opinion -- the same shape the k8s
+	// provider now returns for a Pending pod or an inconclusive tmux probe.
+	sp := &observationErrorRuntimeProvider{
+		Fake:        runtime.NewFake(),
+		livenessErr: fmt.Errorf("probe inconclusive: %w", runtime.ErrRuntimeUnavailable),
+	}
+	mgr := NewManagerWithOptions(beads.NewMemStore(), sp)
+
+	info := mgr.EnrichInfo(Info{SessionName: "pending-pod", State: StateActive, TransportMetadata: "tmux"})
+	if info.State != StateActive {
+		t.Fatalf("EnrichInfo State = %v, want it to stay StateActive when liveness could not be confirmed either way "+
+			"(reaping here is what starves a cluster autoscaler of the Pending pod that would trigger it to add capacity)", info.State)
+	}
+}
+
 func TestPruneDetailedContinuesAfterWaitLookupLimit(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()

@@ -25,8 +25,9 @@ import (
 
 // Compile-time interface checks.
 var (
-	_ runtime.Provider     = (*Provider)(nil)
-	_ runtime.ExecProvider = (*Provider)(nil)
+	_ runtime.Provider                  = (*Provider)(nil)
+	_ runtime.ExecProvider              = (*Provider)(nil)
+	_ runtime.LivenessObserverWithError = (*Provider)(nil)
 )
 
 // Provider is a native Kubernetes session provider using client-go.
@@ -52,6 +53,26 @@ type Provider struct {
 	postStartSettle    time.Duration       // settle time before post-start liveness check
 	stderr             io.Writer           // warning output (default os.Stderr)
 }
+
+// enrichmentProbeTimeout bounds IsRunning, IsAttached, GetLastActivity and
+// ObserveLivenessWithError. None of these took a context before, so each ran
+// unbounded against context.Background() -- a pod that is Terminating, or
+// that disappears between the listPods snapshot and the execInPod dial (the
+// exact window a churning pod spends most of its life in), left the call
+// hanging on the apiserver/kubelet's own uninstructed default rather than
+// gc's. A single such hang blocks an entire EnrichInfos batch regardless of
+// how many workers it runs concurrently, since wg.Wait() cannot return while
+// even one goroutine is stuck. A normal exec answers in well under a second
+// (measured 0.35-0.41s against a live cluster); this leaves ample margin
+// while still bounding the worst case far below the unbounded alternative.
+// A timeout surfaces as an ordinary transport error, which every caller here
+// already treats as "could not confirm" rather than "confirmed dead" --
+// exactly the distinction ObserveLivenessWithError exists to preserve.
+//
+// A var, not a const, so a test can shorten it rather than actually waiting
+// out the production value -- the same pattern cmd/gc's statusProvider uses
+// for its own bounded-call timeout.
+var enrichmentProbeTimeout = 10 * time.Second
 
 type schedulingFields struct {
 	nodeSelector      map[string]string
@@ -458,7 +479,8 @@ func (p *Provider) Interrupt(name string) error {
 
 // IsRunning reports whether the session has a running pod with a live tmux session.
 func (p *Provider) IsRunning(name string) bool {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), enrichmentProbeTimeout)
+	defer cancel()
 	podName, err := p.findRunningPod(ctx, name)
 	if err != nil {
 		return false
@@ -472,7 +494,8 @@ func (p *Provider) IsRunning(name string) bool {
 // IsAttached reports whether a user terminal is connected to the tmux
 // session inside the pod.
 func (p *Provider) IsAttached(name string) bool {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), enrichmentProbeTimeout)
+	defer cancel()
 	podName, err := p.findRunningPod(ctx, name)
 	if err != nil {
 		return false
@@ -483,6 +506,64 @@ func (p *Provider) IsAttached(name string) bool {
 		return false
 	}
 	return strings.TrimSpace(output) == "1"
+}
+
+// ObserveLivenessWithError implements runtime.LivenessObserverWithError.
+//
+// IsRunning's own notion of "running" is "a pod exists with status.phase=
+// Running AND tmux answers" -- anything else, including a pod that exists
+// but has not been scheduled yet, reads as "not running". A caller that
+// treats that as a confirmed death (as the session reconciler's stale-active
+// downgrade historically did) cannot tell a dead session from one whose pod
+// is sitting Pending on cluster-autoscaler capacity. On a cluster that scales
+// coder nodes on demand, that is not an edge case: a pod can legitimately
+// stay Pending for minutes while a new node provisions. Reaping it there
+// deletes the one thing (the Pending pod) that would have told the
+// autoscaler to add capacity, and the replacement session lands on the same
+// missing capacity and gets reaped the same way -- the cluster can never
+// grow past whatever it already has.
+//
+// This method draws the distinction IsRunning cannot: a pod that is Pending,
+// or one whose tmux probe could not reach a definitive answer, returns a
+// wrapped [runtime.ErrRuntimeUnavailable] rather than Liveness{}. Callers
+// (via [runtime.ObserveLivenessWithError]) must treat that error as "could
+// not confirm either way" and leave the session alone, the same contract
+// [Provider.Start]'s own stale-pod detection already honors for the
+// inconclusive-probe case.
+func (p *Provider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), enrichmentProbeTimeout)
+	defer cancel()
+	label := SanitizeLabel(name)
+	pods, err := p.ops.listPods(ctx, "gc-session="+label, "")
+	if err != nil {
+		return runtime.Liveness{}, fmt.Errorf("%w: listing pods for session %q: %v", runtime.ErrRuntimeUnavailable, name, err)
+	}
+	if len(pods) == 0 {
+		// Confirmed: no pod at all for this session.
+		return runtime.Liveness{}, nil
+	}
+	pod := &pods[0]
+	switch pod.Status.Phase {
+	case corev1.PodFailed, corev1.PodSucceeded:
+		// Confirmed: the pod reached a terminal phase.
+		return runtime.Liveness{}, nil
+	case corev1.PodRunning:
+		alive, definitive, probeErr := p.probeTmuxLiveness(ctx, pod)
+		if !definitive {
+			return runtime.Liveness{}, fmt.Errorf("%w: tmux liveness probe for session %q (pod: %s) could not answer: %v",
+				runtime.ErrRuntimeUnavailable, name, pod.Name, probeErr)
+		}
+		if alive && len(processNames) > 0 {
+			alive = p.ProcessAlive(name, processNames)
+		}
+		return runtime.Liveness{Running: alive, Alive: alive}, nil
+	default:
+		// Pending, or an empty/unrecognized phase the kubelet has not yet
+		// populated -- exactly as uncertain as Pending, say so rather than
+		// guessing either way.
+		return runtime.Liveness{}, fmt.Errorf("%w: pod %q for session %q has phase %q, not yet proven alive or dead",
+			runtime.ErrRuntimeUnavailable, pod.Name, name, pod.Status.Phase)
+	}
 }
 
 // Attach shells out to kubectl exec -it for full TTY passthrough.
@@ -641,7 +722,8 @@ func (p *Provider) ListRunning(prefix string) ([]string, error) {
 
 // GetLastActivity returns the time of the last I/O in the tmux session.
 func (p *Provider) GetLastActivity(name string) (time.Time, error) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), enrichmentProbeTimeout)
+	defer cancel()
 	podName, err := p.findRunningPod(ctx, name)
 	if err != nil {
 		return time.Time{}, nil

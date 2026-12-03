@@ -2034,7 +2034,28 @@ func (m *Manager) infoFromBead(b beads.Bead) Info {
 //
 // It reads only Info fields that mirror the exact bead metadata the raw overlay
 // cracked (via transportForInfo), so it is byte-identical to the raw overlay.
+//
+// For a single Info this calls the provider directly (via observeLiveness);
+// a caller enriching many Infos at once should use EnrichInfos instead, which
+// shares one liveness pass across the whole batch.
 func (m *Manager) EnrichInfo(info Info) Info {
+	return m.enrichInfo(info, m.observeLiveness)
+}
+
+// observeLiveness reports whether sessName is confirmed running, using the
+// richest signal the provider exposes (see runtime.ObserveLivenessWithError).
+// err is non-nil when the provider could not confirm either way (e.g. a k8s
+// pod still Pending, or an inconclusive tmux probe) -- see enrichInfo for why
+// that must not be read as "not running".
+func (m *Manager) observeLiveness(sessName string) (running bool, err error) {
+	liveness, err := runtime.ObserveLivenessWithError(m.sp, sessName, nil)
+	return liveness.Running, err
+}
+
+// enrichInfo is EnrichInfo's implementation, parameterized on how to observe
+// liveness so EnrichInfos can share one batch observation across many infos
+// instead of paying a provider round-trip per info.
+func (m *Manager) enrichInfo(info Info, observeLiveness func(sessName string) (bool, error)) Info {
 	sessName := info.SessionName
 
 	if !info.Closed {
@@ -2044,8 +2065,21 @@ func (m *Manager) EnrichInfo(info Info) Info {
 
 		// Surface stale "awake" / "active" beads as dormant immediately.
 		// The controller also heals metadata on the next tick.
-		if m.sp != nil && info.State == StateActive && !m.sp.IsRunning(sessName) {
-			info.State = StateAsleep
+		//
+		// observeLiveness returning an error means the provider could not
+		// confirm absence -- e.g. a k8s pod still Pending on
+		// cluster-autoscaler capacity, or a tmux probe that could not reach
+		// a definitive answer. That is NOT a negative: reading it as one
+		// reaps a session whose pod never got the chance to come up, and on
+		// a cluster that scales nodes on demand that can delete the one
+		// pod that would have told the autoscaler to add capacity, with the
+		// replacement landing on the same missing capacity and getting
+		// reaped the same way. Only a confirmed "not running" (nil error)
+		// downgrades the state.
+		if m.sp != nil && info.State == StateActive {
+			if running, err := observeLiveness(sessName); err == nil && !running {
+				info.State = StateAsleep
+			}
 		}
 	}
 
@@ -2060,9 +2094,9 @@ func (m *Manager) EnrichInfo(info Info) Info {
 	return info
 }
 
-// EnrichInfos applies EnrichInfo to each element in place and returns the same
-// slice, for the list read path (filter the persisted projection first, then
-// enrich the survivors — matching ListFullFromBeads' order).
+// EnrichInfos applies EnrichInfo to each element in place and returns the
+// same slice, for the list read path (filter the persisted projection first,
+// then enrich the survivors — matching ListFullFromBeads' order).
 func (m *Manager) EnrichInfos(infos []Info) []Info {
 	for i := range infos {
 		infos[i] = m.EnrichInfo(infos[i])
