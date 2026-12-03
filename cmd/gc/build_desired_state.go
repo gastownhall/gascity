@@ -4364,8 +4364,11 @@ type poolRealization struct {
 	order         int // the pool's position among the realization's targets
 	cfgAgent      *config.Agent
 	qualifiedName string
-	used          map[string]bool
-	usedSlots     map[int]bool
+	// template is the pool's desired-state template, the key of its terminal
+	// create cooldown.
+	template  string
+	used      map[string]bool
+	usedSlots map[int]bool
 	// seatsElsewhere observes each of the pool's live seats at most once across
 	// its waves. Nil for a pool whose planning never ran.
 	seatsElsewhere *poolSeatsElsewhere
@@ -4426,7 +4429,9 @@ func realizePoolDesiredSessionsAt(
 //     order (poolCreateLanes), so the earlier pool wins a contested name.
 //   - A failed create returns its budget token. Fresh creates the budget
 //     deferred in later pools are planned again in a follow-up wave, which
-//     is where the serial loop let them claim it.
+//     is where the serial loop let them claim it. A dependency flush settles
+//     earlier pools' refunds before the next pool plans, so a refund never
+//     skips past an earlier pool's deferred create.
 //
 // Every create keeps its own lock-time availability proof
 // (createPoolSessionBeadWithGuardedAliasUsingLock); the wave changes only
@@ -4452,15 +4457,52 @@ func realizePoolsDesiredSessionsAt(
 		}
 		wave = nil
 	}
+	var settleRefunds func(limit int)
 	plan := func(pr *poolRealization, requests []SessionRequest) {
 		if wavePlanningDependsOn(bp, wave, pr.cfgAgent) {
 			flush()
+			// A token the flushed wave refunded belongs to an earlier pool's
+			// deferred create before this pool may claim it.
+			settleRefunds(pr.order)
+			if wavePlanningDependsOn(bp, wave, pr.cfgAgent) {
+				flush()
+			}
 		}
 		planPoolRealization(bp, pr, requests, poolDecisionTime, stderr)
 		wave = append(wave, pr)
 	}
+	// settleRefunds runs refund follow-ups for pools ordered before limit.
+	// Each one runs only after a create failed, and plans only budget-deferred
+	// requests, each of which a create attempt consumes, so it ends.
+	settleRefunds = func(limit int) {
+		for {
+			firstFailed := -1
+			for _, pr := range pools {
+				if pr.failed && firstFailed < 0 {
+					firstFailed = pr.order
+				}
+				pr.failed = false
+			}
+			if firstFailed < 0 {
+				return
+			}
+			for _, pr := range pools {
+				if pr.order <= firstFailed || pr.order >= limit || len(pr.deferred) == 0 {
+					continue
+				}
+				requests := pr.deferred
+				pr.deferred = nil
+				plan(pr, requests)
+			}
+			if len(wave) == 0 {
+				return
+			}
+			flush()
+		}
+	}
 	for order, target := range targets {
 		pr := newPoolRealization(order, target.cfgAgent, len(target.state.Requests))
+		pr.template = target.state.Template
 		pools = append(pools, pr)
 		if err := validateAgentSessionTransportForBuild(bp, pr.cfgAgent, pr.qualifiedName); err != nil {
 			fmt.Fprintf(stderr, "buildDesiredState: pool %q: %v (skipping)\n", pr.qualifiedName, err) //nolint:errcheck
@@ -4470,33 +4512,7 @@ func realizePoolsDesiredSessionsAt(
 		plan(pr, target.state.Requests)
 	}
 	flush()
-	// Refund follow-ups. Each one runs only after a create failed, and plans
-	// only budget-deferred requests, each of which a create attempt consumes,
-	// so the loop ends.
-	for {
-		firstFailed := -1
-		for _, pr := range pools {
-			if pr.failed && firstFailed < 0 {
-				firstFailed = pr.order
-			}
-			pr.failed = false
-		}
-		if firstFailed < 0 {
-			break
-		}
-		for _, pr := range pools {
-			if pr.order <= firstFailed || len(pr.deferred) == 0 {
-				continue
-			}
-			requests := pr.deferred
-			pr.deferred = nil
-			plan(pr, requests)
-		}
-		if len(wave) == 0 {
-			break
-		}
-		flush()
-	}
+	settleRefunds(len(targets))
 	for _, pr := range pools {
 		for range pr.deferred {
 			fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (fresh create deferred)\n", pr.qualifiedName, errPoolSessionCreateBudgetExhausted) //nolint:errcheck
@@ -4574,12 +4590,12 @@ func planPoolRealization(
 				return item
 			}
 			if plan != nil {
-				if poolTerminalCreateCooldownActive(bp, cfgAgent, poolState.Template, plan.qualifiedInstance, plan.metadata[beadmeta.LegacyWorkDirMetadataKey], poolDecisionTime) {
+				if poolTerminalCreateCooldownActive(bp, cfgAgent, pr.template, plan.qualifiedInstance, plan.metadata[beadmeta.LegacyWorkDirMetadataKey], poolDecisionTime) {
 					// The plan already claimed a slot and a create-budget
 					// token; give both back so this tick's other requests
 					// can use them.
 					bp.releasePoolSessionCreate()
-					delete(usedSlots, plan.slot)
+					delete(pr.usedSlots, plan.slot)
 					fmt.Fprintf(stderr, "buildDesiredState: pool %q request: pool session create skipped: terminal cooldown active (fresh create blocked)\n", qualifiedName) //nolint:errcheck
 					item.skip = true
 					return item

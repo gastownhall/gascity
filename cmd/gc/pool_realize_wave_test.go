@@ -366,3 +366,39 @@ func TestPoolCreateLanesGroupContendingCreates(t *testing.T) {
 		t.Fatalf("lanes = %v, want %v", got, want)
 	}
 }
+
+// TestRealizePools_RefundAfterDependencyFlushKeepsPoolOrder pins that a token
+// refunded by a dependency-triggered flush goes to the earliest pool the
+// budget deferred, as it would serially. w's create fails and refunds; gamma,
+// deferred by the exhausted budget, takes the token before the canonical
+// singleton w-1, whose planning forced the flush, may plan.
+func TestRealizePools_RefundAfterDependencyFlushKeepsPoolOrder(t *testing.T) {
+	city := func() *config.City {
+		maxWakes := 1
+		return &config.City{
+			Workspace: config.Workspace{Name: "test-city"},
+			Daemon:    config.DaemonConfig{MaxWakesPerTick: &maxWakes},
+			Rigs:      []config.Rig{{Name: "rig"}},
+			Agents: []config.Agent{
+				{Name: "w", Dir: "rig", StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(3)},
+				{Name: "gamma", Dir: "rig", StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(2)},
+				{Name: "w-1", Dir: "rig", StartCommand: "true", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(1)},
+			},
+		}
+	}
+	serial := newPoolWaveFixture(t, city(), &templateFailingPoolCreateStore{MemStore: beads.NewMemStore(), template: "rig/w"}, nil)
+	serialDesired := serial.realizeSerially()
+	wave := newPoolWaveFixture(t, city(), &templateFailingPoolCreateStore{MemStore: beads.NewMemStore(), template: "rig/w"}, nil)
+	waveDesired, _ := wave.realizeInWave()
+
+	if got, want := poolWaveOutcome(t, wave, waveDesired), poolWaveOutcome(t, serial, serialDesired); got != want {
+		t.Fatalf("wave outcome differs from serial reference:\n got:\n%s\nwant:\n%s\nstderr=%q", got, want, wave.stderr.String())
+	}
+	templates := map[string]int{}
+	for _, tp := range waveDesired {
+		templates[tp.TemplateName]++
+	}
+	if templates["rig/gamma"] != 1 || templates["rig/w-1"] != 0 {
+		t.Fatalf("realized templates = %v, want rig/gamma=1 rig/w-1=0 (gamma takes w's refund)", templates)
+	}
+}
