@@ -1,3 +1,5 @@
+//go:build linux || windows
+
 package main
 
 // pinProxiedSharedServerOff returns the environment pairs that opt a proxied
