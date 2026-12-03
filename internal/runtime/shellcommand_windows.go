@@ -454,6 +454,10 @@ func shellCommandContext(ctx context.Context, command string) (*exec.Cmd, error)
 	return exec.CommandContext(ctx, shell, args...), nil
 }
 
+// shellGCCommand falls back to 'gc', which gcAliasPrologue keeps from
+// resolving to PowerShell's Get-Content alias.
+const shellGCCommand = `& $(if ($env:GC_BIN) { $env:GC_BIN } else { 'gc' })`
+
 // shellQuote is psSingleQuoted. Nothing inside a PowerShell single-quoted
 // string is special except a quote character, which psSingleQuoted doubles.
 func shellQuote(arg string) string {

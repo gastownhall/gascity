@@ -252,7 +252,6 @@ go_test(
         "//internal/bazeltest",
         "//internal/beadmeta",
         "//internal/builtinpacks",
-        "//internal/citylayout",
         "//internal/coordclass",
         "//internal/fsys",
         "//internal/pathdurability",

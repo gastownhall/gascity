@@ -29,6 +29,10 @@ func shellSessionCommand() (*exec.Cmd, error) {
 	return shellCommand(defaultShellSession)
 }
 
+// shellGCCommand passes the words after it to the exec as "$@"; the trailing gc
+// is the wrapper's $0.
+const shellGCCommand = `sh -c 'exec "${GC_BIN:-gc}" "$@"' gc`
+
 // shellQuote is POSIX single quoting, byte for byte what internal/shellquote's
 // Quote writes; this package stays stdlib-only, so it is not imported.
 func shellQuote(arg string) string {
