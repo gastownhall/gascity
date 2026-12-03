@@ -289,6 +289,9 @@ func runWorkflowServe(agentName string, follow bool, _ io.Writer, stderr io.Writ
 	}
 	resolveRigPaths(cityPath, cfg.Rigs)
 	warnLegacyWorkflowTracePath(cityPath, cfg.Rigs, stderr)
+	if follow {
+		applyManagedWorkflowTraceDefault(cityPath)
+	}
 	if agentName == "" {
 		agentName = os.Getenv("GC_ALIAS")
 	}
@@ -349,6 +352,24 @@ func requireWorkflowServeFollowSessionEnv() error {
 		return fmt.Errorf("control dispatcher follow mode requires managed session env (%s not set)", strings.Join(missing, ", "))
 	}
 	return nil
+}
+
+// applyManagedWorkflowTraceDefault gives a managed control dispatcher its
+// workflow trace: GC_WORKFLOW_TRACE when set, else the
+// GC_CONTROL_DISPATCHER_TRACE_DEFAULT the session was launched with, else the
+// city default under .gc/runtime/. The result is exported so the processes the
+// dispatcher runs trace to the same file, and its directory is created; when
+// that fails, opening the trace reports it.
+func applyManagedWorkflowTraceDefault(cityPath string) {
+	path := strings.TrimSpace(os.Getenv("GC_WORKFLOW_TRACE"))
+	if path == "" {
+		path = strings.TrimSpace(os.Getenv("GC_CONTROL_DISPATCHER_TRACE_DEFAULT"))
+	}
+	if path == "" {
+		path = citylayout.ControlDispatcherTraceDefaultPath(cityPath)
+	}
+	_ = os.Setenv("GC_WORKFLOW_TRACE", path)
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
 }
 
 func legacyWorkflowTracePaths(cityPath string, rigs []config.Rig) []string {

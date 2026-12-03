@@ -38,50 +38,40 @@ const (
 	// ControlDispatcherAgentName is the built-in deterministic control lane for
 	// graph.v2 workflow control beads.
 	ControlDispatcherAgentName = "control-dispatcher"
-	// controlDispatcherDefaultTracePathExpr is the watcher-safe default trace
-	// target for the control-dispatcher. The controller ignores the hidden .gc
-	// subtree recursively, so defaults must stay under it to avoid self-triggered
-	// config-watch churn. The trace intentionally stays a flat, well-known file
-	// under .gc/runtime because operators and tests tail a single canonical path.
-	//
-	// Per-dispatcher distinction (closes #1650) is layered on top in
-	// cmd/gc/template_resolve.go at session-spawn time: agentEnv there
-	// overrides GC_CONTROL_DISPATCHER_TRACE_DEFAULT with a per-name absolute
-	// path, which the ${GC_CONTROL_DISPATCHER_TRACE_DEFAULT:-...} expression
-	// below consumes. The shell template stays uniform so the trust decision
-	// lives in Go.
-	controlDispatcherDefaultTracePathExpr = `${GC_CONTROL_DISPATCHER_TRACE_DEFAULT:-${GC_CITY}/` + citylayout.RuntimeDataRoot + `/control-dispatcher-trace.log}`
-	// controlDispatcherTraceInit exports the resolved trace path. Explicit
-	// GC_WORKFLOW_TRACE overrides win first; otherwise the runtime injects a
-	// precomputed watcher-safe default trace path for the current city/session.
-	controlDispatcherTraceInit = `export GC_WORKFLOW_TRACE="${GC_WORKFLOW_TRACE:-` + controlDispatcherDefaultTracePathExpr + `}"`
-	// controlDispatcherTraceDirInit creates the parent directory for the
-	// resolved trace path. This preserves explicit GC_WORKFLOW_TRACE overrides
-	// instead of unconditionally depending on the default runtime root.
-	controlDispatcherTraceDirInit = `trace_dir="${GC_WORKFLOW_TRACE%/*}"; if [ "$trace_dir" = "$GC_WORKFLOW_TRACE" ]; then trace_dir="."; elif [ -z "$trace_dir" ]; then trace_dir="/"; fi; mkdir -p "$trace_dir"`
 	// ControlDispatcherStartCommand runs the built-in control-dispatcher worker.
-	// Wrapped in `sh -c` so any appended prompt suffix is ignored as $0.
 	// The control lane is kept resident and blocks on workflow-relevant city
 	// events instead of exiting after each one-shot drain.
 	//
-	// The trace log default is under .gc/runtime/ so it sits inside the
-	// controller's fsnotify exclusion (cmd/gc/controller.go shouldIgnoreConfigWatchEvent
+	// The command is the same text on every platform: {{.GCBin}} expands to
+	// the platform's way of running the exact binary GC_BIN names (see
+	// runtime.ShellGCCommand), and the rest is plain words both sh and
+	// PowerShell read alike. The agent name is single-quoted so PowerShell
+	// reads the unexpanded template as literal words too.
+	//
+	// Words appended to the command reach gc as arguments; nothing swallows
+	// them. The startup prompt stays off this command line because
+	// IsDeterministicControlDispatcher suppresses it for this agent and the
+	// core pack sets prompt_mode = "none".
+	//
+	// --follow resolves the workflow trace in Go (cmd/gc dispatch_runtime.go
+	// applyManagedWorkflowTraceDefault): GC_WORKFLOW_TRACE, else the
+	// per-dispatcher GC_CONTROL_DISPATCHER_TRACE_DEFAULT that
+	// cmd/gc/template_resolve.go injects (closes #1650), else the city default
+	// under .gc/runtime/. That keeps the trace inside the controller's
+	// fsnotify exclusion (cmd/gc/controller.go shouldIgnoreConfigWatchEvent
 	// excludes the .gc and .beads path segments). Placing it at city root
 	// caused every append to fire markDirty() through the watcher debouncer,
 	// which kept the patrol loop in continuous reconciliation and blew patrol
 	// cycle duration well past the configured patrol_interval. See
 	// engdocs/design/session-reconciler-tracing.md for the canonical
 	// .gc/runtime/ convention for trace data.
-	ControlDispatcherStartCommand = `sh -c '` + controlDispatcherTraceInit + `; ` + controlDispatcherTraceDirInit + `; exec "${GC_BIN:-gc}" convoy control --serve --follow ` + ControlDispatcherAgentName + `'`
+	ControlDispatcherStartCommand = `{{.GCBin}} convoy control --serve --follow '` + ControlDispatcherAgentName + `'`
 )
 
 // ControlDispatcherStartCommandFor returns the start command for a
-// control-dispatcher agent with the given qualified name. The shell-level
-// trace default is uniform across dispatchers; per-dispatcher distinction
-// (closes #1650) is injected via agentEnv in cmd/gc/template_resolve.go at
-// session-spawn time so the trust decision happens in Go.
+// control-dispatcher agent with the given qualified name.
 func ControlDispatcherStartCommandFor(qualifiedName string) string {
-	return `sh -c '` + controlDispatcherTraceInit + `; ` + controlDispatcherTraceDirInit + `; exec "${GC_BIN:-gc}" convoy control --serve --follow ` + qualifiedName + `'`
+	return `{{.GCBin}} convoy control --serve --follow '` + qualifiedName + `'`
 }
 
 // IsDeterministicControlDispatcher reports whether an agent is the providerless
@@ -4015,10 +4005,13 @@ type Agent struct {
 	// SessionSetup is a list of shell commands run after session creation.
 	// Each command is a template string supporting placeholders:
 	// {{.Session}}, {{.Agent}}, {{.AgentBase}}, {{.Rig}}, {{.RigRoot}},
-	// {{.CityRoot}}, {{.CityName}}, {{.WorkDir}}, {{.DefaultBranch}}.
+	// {{.CityRoot}}, {{.CityName}}, {{.WorkDir}}, {{.DefaultBranch}},
+	// {{.GCBin}}.
 	// {{.DefaultBranch}} is the rig's configured default_branch (empty for
 	// city-scoped agents and rigs that record none); it is never probed from
 	// git, so scripts should keep their own origin/HEAD fallback.
+	// {{.GCBin}} starts a command that runs the gc binary GC_BIN names, in the
+	// platform's shell language; the words after it are gc's arguments.
 	// Commands run in gc's process (not inside the agent session) via sh -c.
 	// On failure, the last 4 KiB of the command's stdout/stderr is included
 	// in the error and may appear in controller and reconciler logs; avoid
