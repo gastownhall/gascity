@@ -392,7 +392,20 @@ const (
 	//
 	// Rehashed for the merge of both bumps above: the job-level CGO_ENABLED=0
 	// env also covers the Windows-only list step; neither delta alters the other.
-	expectedCIExecutionHash     = "7682ec1fec8ef7d5ffbe827df437737a60c5424a47a27a5e33f190161a8d2673"
+	//
+	// Bumped again (ga-c6388sbg, whole-module Windows compile): windows-lane's
+	// two Windows steps become GOOS=windows go build ./... and the same
+	// -vet=off -run '^$' -exec /bin/true test compile of ./..., so build.txt
+	// and test-build.txt are retired; the nogo and darwin steps and
+	// windows-lane-test are unchanged. Check and CI / required now also fail
+	// when windows-lane or windows-lane-test is absent from their needs
+	// snapshot. Reviewed delta: two step commands and one set-difference in
+	// each of two summary scripts; no new job, trigger, permission or needs
+	// entry.
+	//
+	// Rehashed for the merge of the whole-module compile bump above with the
+	// Windows evidence, release-mode and Windows-only-list bumps; none alters another.
+	expectedCIExecutionHash     = "adef254c2799fde52c4c78c527aca6a1ce215f1055b615d2972465e43e1a62bf"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,
