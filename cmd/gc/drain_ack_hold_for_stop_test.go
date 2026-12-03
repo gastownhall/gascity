@@ -30,7 +30,10 @@ import (
 // The tests below hold the legacy reconciler to the rule that replaces that
 // order: the ack marks the claim (gc.release_on_stop) and leaves it assigned,
 // and the finalize gives it back, recording the move on the bead, only once
-// the runtime is confirmed stopped.
+// the runtime is confirmed stopped. The v2 reconciler is held to the same
+// rule by TestSimAckedSeatKeepsItsClaimUntilItsStopIsConfirmed (the planner,
+// end to end), the stop verb's tests in reconcile_effect_stop_test.go, and
+// the command's in drain_ack_row_test.go.
 
 // heldClaimEnv is one drain-acked pool seat on a provider the test profiles,
 // and the reconciler's stop-pending pass over it.
@@ -241,8 +244,9 @@ func TestLegacyDrainAckSaysWhichClaimItCouldNotMark(t *testing.T) {
 	}
 }
 
-// Control: the v2 path's pass still releases at the ack, as its own finalize
-// expects. The hold is the legacy path's alone.
+// Control: the pass without the hold still releases at once, the form no
+// command asks for any more (both reconcilers' acks hold for the stop). It is
+// the hold that keeps the claim on the seat, not the pass.
 func TestDrainAckWithoutTheHoldStillReleasesAtTheAck(t *testing.T) {
 	e := newHeldClaimEnv(t, runtime.ProfileTmux)
 	work := e.claim("claimed and never started")

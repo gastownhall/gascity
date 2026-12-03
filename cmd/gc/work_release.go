@@ -103,8 +103,8 @@ var (
 //     kept too, started record or not, on the same hold exception: the next
 //     incarnation of a named session resumes it through the awake set's
 //     assigned anchor, and a release would strand it open and unassigned. The
-//     keep is that identity alone, never the session_name. Under the legacy
-//     reconciler the ack does not give the claims back itself: the seat still
+//     keep is that identity alone, never the session_name. The ack does not
+//     give the claims back itself, under either reconciler: the seat still
 //     runs, so it marks them (ReleaseOpts.HoldFor, gc.release_on_stop) and
 //     this same policy releases them once the seat's runtime is confirmed
 //     stopped (releaseHeldForStop), recording the move on each bead;
@@ -275,9 +275,9 @@ type ReleaseOpts struct {
 	// HoldFor, a session's bead ID, holds the release for that session's
 	// stop: each claim the policy would give back keeps its status and
 	// assignee, is marked gc.release_on_stop with the ID, and is listed in
-	// the outcome's Held. The legacy reconciler's drain-ack uses it: the
-	// seat's runtime still runs, so the claim moves only once that runtime is
-	// confirmed stopped (releaseHeldForStop).
+	// the outcome's Held. `gc runtime drain-ack` uses it: the seat's runtime
+	// still runs, so the claim moves only once that runtime is confirmed
+	// stopped (releaseHeldForStop).
 	HoldFor string
 	// Record is metadata a release writes on each claim it gives back, in the
 	// release's own write: the move record of a release that waited for a
@@ -495,9 +495,10 @@ func (s releaseSeat) gaveUp(b beads.Bead) bool {
 // releaseHeldForStop gives back the claims info's seat holds for its stop:
 // the in_progress claims its own drain-ack gave up while its runtime still
 // ran (holdDrainAckClaimsForStop), which gc.release_on_stop names it on. The
-// caller has confirmed that runtime stopped (the legacy drain-ack finalize),
-// which is what the claims waited for: until then they stayed assigned, so no
-// other session could take them.
+// caller has confirmed that runtime stopped (the legacy drain-ack finalize,
+// or the v2 stop effect after a signaled request's stop), which is what the
+// claims waited for: until then they stayed assigned, so no other session
+// could take them.
 //
 // The release is the drain-ack's (releaseDrainAck), decided again on the seat
 // as it is now: a claim its started records name since the ack stays its

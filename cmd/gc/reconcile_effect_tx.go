@@ -53,7 +53,7 @@ const (
 	capProviderStart                  // the start's provider, endpoint breaker and clock (a Call's)
 	capEpisode                        // the #46 startup-health episode record (a Call's)
 	capRetire                         // the retired-session cleanup after a close (an around's)
-	capRelease                        // the close's raw work legs, for its release Call and its around's cascade
+	capRelease                        // the pass's raw work legs: a close's release Call and cascade, a signaled stop's give-backs
 	capProviderStop                   // the stop's composite provider and clock (a Call's)
 )
 
