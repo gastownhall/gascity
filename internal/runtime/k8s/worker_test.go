@@ -3,8 +3,12 @@ package k8s
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/guard"
@@ -132,5 +136,44 @@ func TestWorkerProviderWithNoSessionIdentityRefuses(t *testing.T) {
 	p := &WorkerProvider{Provider: guard.New(), tmux: fakeWorkerTmux(&alive, map[string]string{})}
 	if err := p.SetMeta("", "GC_DRAIN_ACK", "1"); !errors.Is(err, guard.ErrControllerOwnedRuntime) {
 		t.Fatalf("SetMeta with no identity error = %v, want ErrControllerOwnedRuntime", err)
+	}
+}
+
+// A wedged pod tmux server must fail the call, not hang it: drain-ack runs
+// several metadata writes, and a hung one would hold the worker's turn open.
+func TestRunWorkerTmuxBoundsAHungCommand(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "tmux")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	_, err := runWorkerTmux(script, 200*time.Millisecond, "has-session", "-t", tmuxSession)
+	if !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+		t.Fatalf("runWorkerTmux on a hung command = %v, want it to wrap runtime.ErrRuntimeUnavailable", err)
+	}
+	if took := time.Since(began); took > 10*time.Second {
+		t.Errorf("runWorkerTmux took %s, want it bounded by its 200ms deadline plus the kill grace", took)
+	}
+}
+
+// A tmux command that ran out of time says nothing about the session, so the
+// worker must not report it as gone or as an unset variable.
+func TestWorkerProviderTimeoutIsNotSessionGoneOrUnset(t *testing.T) {
+	timedOut := fmt.Errorf("tmux: %w", runtime.ErrRuntimeUnavailable)
+	p := &WorkerProvider{Provider: guard.New(), session: "own", tmux: func(args ...string) (string, error) {
+		if args[0] == "has-session" {
+			return "", nil
+		}
+		return "", timedOut
+	}}
+
+	if err := p.SetMeta("own", "K", "v"); !errors.Is(err, runtime.ErrRuntimeUnavailable) || errors.Is(err, runtime.ErrSessionNotFound) {
+		t.Errorf("SetMeta on a timed-out tmux = %v, want ErrRuntimeUnavailable and not ErrSessionNotFound", err)
+	}
+	if err := p.RemoveMeta("own", "K"); !errors.Is(err, runtime.ErrRuntimeUnavailable) || errors.Is(err, runtime.ErrSessionNotFound) {
+		t.Errorf("RemoveMeta on a timed-out tmux = %v, want ErrRuntimeUnavailable and not ErrSessionNotFound", err)
+	}
+	if got, err := p.GetMeta("own", "K"); !errors.Is(err, runtime.ErrRuntimeUnavailable) || got != "" {
+		t.Errorf("GetMeta on a timed-out tmux = %q, %v; want an ErrRuntimeUnavailable error, not an unset value", got, err)
 	}
 }

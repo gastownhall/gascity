@@ -1,13 +1,24 @@
 package k8s
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/guard"
+)
+
+// workerTmuxTimeout bounds one in-Pod tmux command, and workerTmuxWaitDelay is
+// how long after the kill the command may hold its output pipes open. They are
+// the bounds the tmux provider uses for its own commands.
+const (
+	workerTmuxTimeout   = 30 * time.Second
+	workerTmuxWaitDelay = 2 * time.Second
 )
 
 // WorkerProvider is the runtime provider gc uses inside a generated agent Pod.
@@ -32,10 +43,35 @@ func NewWorkerProvider() *WorkerProvider {
 		Provider: guard.New(),
 		session:  strings.TrimSpace(os.Getenv("GC_SESSION_NAME")),
 		tmux: func(args ...string) (string, error) {
-			out, err := exec.Command("tmux", args...).Output()
-			return string(out), err
+			return runWorkerTmux("tmux", workerTmuxTimeout, args...)
 		},
 	}
+}
+
+// runWorkerTmux runs one tmux command under a deadline. A command that runs
+// out of time returns an error wrapping runtime.ErrRuntimeUnavailable: a
+// wedged tmux server fails the call, and says nothing about whether the
+// session exists.
+func runWorkerTmux(bin string, timeout time.Duration, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.WaitDelay = workerTmuxWaitDelay
+	out, err := cmd.Output()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return string(out), fmt.Errorf("tmux %s timed out after %s: %w: %w", strings.Join(args, " "), timeout, runtime.ErrRuntimeUnavailable, ctxErr)
+	}
+	return string(out), err
+}
+
+// workerMetaError wraps a failed tmux metadata command. A timeout keeps its
+// runtime.ErrRuntimeUnavailable identity; any other failure means the Pod's
+// tmux session is not there.
+func workerMetaError(action, key string, err error) error {
+	if errors.Is(err, runtime.ErrRuntimeUnavailable) {
+		return fmt.Errorf("%s k8s worker metadata %s: %w", action, key, err)
+	}
+	return fmt.Errorf("%s k8s worker metadata %s: %w: %w", action, key, runtime.ErrSessionNotFound, err)
 }
 
 // own accepts the session's controller-side name and its in-Pod tmux name. A
@@ -62,7 +98,7 @@ func (p *WorkerProvider) SetMeta(name, key, value string) error {
 		return err
 	}
 	if _, err := p.tmux("set-environment", "-t", tmuxSession, key, value); err != nil {
-		return fmt.Errorf("setting k8s worker metadata %s: %w: %w", key, runtime.ErrSessionNotFound, err)
+		return workerMetaError("setting", key, err)
 	}
 	return nil
 }
@@ -74,9 +110,12 @@ func (p *WorkerProvider) GetMeta(name, key string) (string, error) {
 		return "", err
 	}
 	if _, err := p.tmux("has-session", "-t", tmuxSession); err != nil {
-		return "", fmt.Errorf("reading k8s worker metadata %s: %w: %w", key, runtime.ErrSessionNotFound, err)
+		return "", workerMetaError("reading", key, err)
 	}
 	output, err := p.tmux("show-environment", "-t", tmuxSession, key)
+	if errors.Is(err, runtime.ErrRuntimeUnavailable) {
+		return "", workerMetaError("reading", key, err)
+	}
 	if err != nil {
 		return "", nil //nolint:nilerr // tmux reports an unknown variable as an error.
 	}
@@ -92,7 +131,7 @@ func (p *WorkerProvider) RemoveMeta(name, key string) error {
 		return err
 	}
 	if _, err := p.tmux("set-environment", "-t", tmuxSession, "-u", key); err != nil {
-		return fmt.Errorf("removing k8s worker metadata %s: %w: %w", key, runtime.ErrSessionNotFound, err)
+		return workerMetaError("removing", key, err)
 	}
 	return nil
 }
