@@ -355,6 +355,65 @@ func TestGetMetaReadsIdentityFromPodEnvironment(t *testing.T) {
 	}
 }
 
+func TestGetMetaIdentityFallsBackToTmuxEnvironment(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "worker", "worker")
+	fake.pods["worker"].Spec.Containers = []corev1.Container{{Name: "agent"}}
+	fake.setExecResult("worker", []string{"tmux", "show-environment", "-t", tmuxSession, "GC_INSTANCE_TOKEN"}, "GC_INSTANCE_TOKEN=stamped-token\n", nil)
+
+	got, err := p.GetMeta("worker", "GC_INSTANCE_TOKEN")
+	if err != nil || got != "stamped-token" {
+		t.Fatalf("GetMeta(GC_INSTANCE_TOKEN) = (%q, %v), want (stamped-token, nil) from the tmux environment", got, err)
+	}
+	for _, call := range fake.calls {
+		if call.method == "execInPod" && call.pod != "worker" {
+			t.Errorf("identity fallback exec used pod %q, want the serving pod worker", call.pod)
+		}
+	}
+}
+
+func TestGetMetaIdentityPrefersPodSpecOverTmuxEnvironment(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "worker", "worker")
+	fake.pods["worker"].Spec.Containers = []corev1.Container{{
+		Name: "agent",
+		Env:  []corev1.EnvVar{{Name: "GC_INSTANCE_TOKEN", Value: "spec-token"}},
+	}}
+	fake.setExecResult("worker", []string{"tmux", "show-environment", "-t", tmuxSession, "GC_INSTANCE_TOKEN"}, "GC_INSTANCE_TOKEN=tmux-token\n", nil)
+
+	got, err := p.GetMeta("worker", "GC_INSTANCE_TOKEN")
+	if err != nil || got != "spec-token" {
+		t.Fatalf("GetMeta(GC_INSTANCE_TOKEN) = (%q, %v), want (spec-token, nil)", got, err)
+	}
+	for _, call := range fake.calls {
+		if call.method == "execInPod" {
+			t.Fatalf("identity read with a spec value ran exec %v, want none", call.cmd)
+		}
+	}
+}
+
+func TestGetMetaIdentityTmuxFallbackFailureIsUnavailable(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "worker", "worker")
+	fake.pods["worker"].Spec.Containers = []corev1.Container{{Name: "agent"}}
+	cmd := []string{"tmux", "show-environment", "-t", tmuxSession, "GC_INSTANCE_TOKEN"}
+	fake.setExecResult("worker", cmd, "", errors.New("exec transport failed"))
+
+	got, err := p.GetMeta("worker", "GC_INSTANCE_TOKEN")
+	if !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+		t.Fatalf("GetMeta after failed tmux exec = (%q, %v), want ErrRuntimeUnavailable", got, err)
+	}
+
+	fake.setExecResult("worker", cmd, "-GC_INSTANCE_TOKEN", nil)
+	got, err = p.GetMeta("worker", "GC_INSTANCE_TOKEN")
+	if err != nil || got != "" {
+		t.Fatalf("GetMeta with unset tmux key = (%q, %v), want (\"\", nil)", got, err)
+	}
+}
+
 func TestGetMetaUsesTheServingPodForIdentity(t *testing.T) {
 	fake := newFakeK8sOps()
 	p := newProviderWithOps(fake)

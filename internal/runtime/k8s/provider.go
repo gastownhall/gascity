@@ -797,38 +797,13 @@ func (p *Provider) SetMeta(name, key, value string) error {
 	return nil
 }
 
-// GetMeta retrieves a metadata value from the tmux environment.
+// GetMeta retrieves a metadata value from the tmux environment. Identity
+// keys (isPodIdentityKey) are read from the serving pod's spec first, with
+// that pod's tmux environment as the fallback (getPodIdentityMeta).
 func (p *Provider) GetMeta(name, key string) (string, error) {
 	ctx := context.Background()
 	if isPodIdentityKey(key) {
-		ctx, cancel := context.WithTimeout(ctx, livenessObservationTimeout)
-		defer cancel()
-		pods, err := p.ops.listPods(ctx, "gc-session="+SanitizeLabel(name), "")
-		if err != nil {
-			return "", fmt.Errorf("reading k8s session %q metadata %s: listing pods: %w: %w", name, key, runtime.ErrRuntimeUnavailable, err)
-		}
-		if len(pods) == 0 {
-			return "", runtime.ErrSessionNotFound
-		}
-		pod := firstRunningPod(pods)
-		if pod == nil {
-			return "", runtime.ErrSessionNotFound
-		}
-		for _, container := range pod.Spec.Containers {
-			if container.Name != "agent" {
-				continue
-			}
-			for _, value := range container.Env {
-				if value.Name != key {
-					continue
-				}
-				if value.ValueFrom != nil {
-					return "", fmt.Errorf("reading k8s session %q metadata %s: %w", name, key, runtime.ErrRuntimeUnavailable)
-				}
-				return value.Value, nil
-			}
-		}
-		return "", nil
+		return p.getPodIdentityMeta(ctx, name, key)
 	}
 	podName, err := p.findPod(ctx, name)
 	if err != nil {
@@ -850,6 +825,67 @@ func (p *Provider) GetMeta(name, key string) (string, error) {
 	return "", nil
 }
 
+// getPodIdentityMeta reads an identity key for the serving pod. A non-empty
+// value in the agent container's spec env wins. Otherwise the same pod's tmux
+// environment answers, which carries values stamped after launch by SetMeta
+// (adoption, stampAdoptedRuntime). A failed tmux read is unavailable, not
+// empty, so attribution reads unknown rather than foreign.
+func (p *Provider) getPodIdentityMeta(ctx context.Context, name, key string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, livenessObservationTimeout)
+	defer cancel()
+	pods, err := p.ops.listPods(ctx, "gc-session="+SanitizeLabel(name), "")
+	if err != nil {
+		return "", fmt.Errorf("reading k8s session %q metadata %s: listing pods: %w: %w", name, key, runtime.ErrRuntimeUnavailable, err)
+	}
+	pod := firstRunningPod(pods)
+	if pod == nil {
+		return "", runtime.ErrSessionNotFound
+	}
+	value, found, err := podSpecIdentityValue(pod, key)
+	if err != nil {
+		return "", fmt.Errorf("reading k8s session %q metadata %s: %w", name, key, err)
+	}
+	if found && value != "" {
+		return value, nil
+	}
+	output, err := p.ops.execInPod(ctx, pod.Name, "agent",
+		[]string{"tmux", "show-environment", "-t", tmuxSession, key}, nil)
+	if err != nil {
+		return "", fmt.Errorf("reading k8s session %q metadata %s: tmux environment: %w: %w", name, key, runtime.ErrRuntimeUnavailable, err)
+	}
+	output = strings.TrimSpace(output)
+	if strings.HasPrefix(output, "-") {
+		return "", nil
+	}
+	if _, val, ok := strings.Cut(output, "="); ok {
+		return val, nil
+	}
+	return "", nil
+}
+
+// podSpecIdentityValue returns key's literal value in pod's agent container
+// env. A value sourced through ValueFrom cannot be read here and is
+// unavailable.
+func podSpecIdentityValue(pod *corev1.Pod, key string) (string, bool, error) {
+	for _, container := range pod.Spec.Containers {
+		if container.Name != "agent" {
+			continue
+		}
+		for _, value := range container.Env {
+			if value.Name != key {
+				continue
+			}
+			if value.ValueFrom != nil {
+				return "", true, runtime.ErrRuntimeUnavailable
+			}
+			return value.Value, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// isPodIdentityKey reports the identity keys read from the pod spec, with the
+// tmux environment as the fallback for values SetMeta stamped after launch.
 func isPodIdentityKey(key string) bool {
 	switch key {
 	case "GC_SESSION_ID", "GC_INSTANCE_TOKEN", "GC_RUNTIME_EPOCH":
