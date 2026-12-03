@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -119,21 +120,104 @@ func tenRigPoolCity(maxWakes int) *config.City {
 	return cfg
 }
 
+// rendezvousPoolCreateStore holds every session-bead create until `want`
+// creates are in flight at once, then releases them together. It measures
+// concurrency by construction instead of by overlap inside a wall-clock
+// delay, so a loaded runner cannot make a create wave look narrower than it
+// is: a create that does not see `want` peers within `timeout` is failed, and
+// so is every later one (a run that cannot reach `want` pays one timeout, not
+// one per create). Wraps MemStore for all other ops.
+type rendezvousPoolCreateStore struct {
+	*beads.MemStore
+	want    int
+	timeout time.Duration
+
+	mu       sync.Mutex
+	inFlight int
+	maxSeen  int
+	released chan struct{}
+	timedOut bool
+}
+
+func newRendezvousPoolCreateStore(want int, timeout time.Duration) *rendezvousPoolCreateStore {
+	return &rendezvousPoolCreateStore{MemStore: beads.NewMemStore(), want: want, timeout: timeout, released: make(chan struct{})}
+}
+
+var errRendezvousTimeout = errors.New("rendezvous: creates never reached the wanted concurrency")
+
+func (s *rendezvousPoolCreateStore) Create(bead beads.Bead) (beads.Bead, error) {
+	if bead.Type != sessionBeadType {
+		return s.MemStore.Create(bead)
+	}
+	if err := s.rendezvous(); err != nil {
+		return beads.Bead{}, err
+	}
+	return s.MemStore.Create(bead)
+}
+
+// rendezvous registers this create as in flight and waits for the release.
+func (s *rendezvousPoolCreateStore) rendezvous() error {
+	s.mu.Lock()
+	if s.timedOut {
+		s.mu.Unlock()
+		return errRendezvousTimeout
+	}
+	s.inFlight++
+	if s.inFlight > s.maxSeen {
+		s.maxSeen = s.inFlight
+	}
+	if s.maxSeen >= s.want {
+		select {
+		case <-s.released:
+		default:
+			close(s.released)
+		}
+	}
+	released := s.released
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		s.inFlight--
+		s.mu.Unlock()
+	}()
+	timer := time.NewTimer(s.timeout)
+	defer timer.Stop()
+	select {
+	case <-released:
+		return nil
+	case <-timer.C:
+		s.mu.Lock()
+		s.timedOut = true
+		s.mu.Unlock()
+		return errRendezvousTimeout
+	}
+}
+
+func (s *rendezvousPoolCreateStore) maxConcurrentSessionCreates() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxSeen
+}
+
 // TestRealizePools_TenRigOneCreatePoolsShareOneCreateWave pins the latency
 // fix: ten pools with one fresh create each run their creates as one bounded
 // wave rather than one pool after another. Serially, at most one create is
-// ever in flight; the wave reaches the realization's worker cap.
+// ever in flight; the wave reaches the realization's worker cap. The wave
+// store holds each create until the worker cap's worth are in flight, so the
+// test fails only when the wave cannot reach that width, never because the
+// runner was slow.
 func TestRealizePools_TenRigOneCreatePoolsShareOneCreateWave(t *testing.T) {
-	const createDelay = 50 * time.Millisecond
+	const rendezvousTimeout = 2 * time.Second
 
-	serialStore := &delayingPoolCreateStore{MemStore: beads.NewMemStore(), delay: createDelay}
+	serialStore := newRendezvousPoolCreateStore(1, rendezvousTimeout)
 	serial := newPoolWaveFixture(t, tenRigPoolCity(10), serialStore, nil)
 	serialDesired := serial.realizeSerially()
 	if got := serialStore.maxConcurrentSessionCreates(); got != 1 {
 		t.Fatalf("serial reference max concurrent creates = %d, want 1 (one-create pools cannot overlap)", got)
 	}
 
-	waveStore := &delayingPoolCreateStore{MemStore: beads.NewMemStore(), delay: createDelay}
+	waveStore := newRendezvousPoolCreateStore(poolRealizeParallelism, rendezvousTimeout)
 	wave := newPoolWaveFixture(t, tenRigPoolCity(10), waveStore, nil)
 	waveDesired, stats := wave.realizeInWave()
 
@@ -150,6 +234,27 @@ func TestRealizePools_TenRigOneCreatePoolsShareOneCreateWave(t *testing.T) {
 		if tp.PoolSlot != 1 {
 			t.Fatalf("desired %s slot = %d, want deterministic slot 1 for each pool's only create", tp.InstanceName, tp.PoolSlot)
 		}
+	}
+}
+
+// TestRendezvousPoolCreateStore_FailsWhenCreatesRunSerially pins that the
+// wave test above can fail: realizing the same pools one at a time never puts
+// poolRealizeParallelism creates in flight, so the store times out and the
+// creates fail instead of the run passing quietly.
+func TestRendezvousPoolCreateStore_FailsWhenCreatesRunSerially(t *testing.T) {
+	store := newRendezvousPoolCreateStore(poolRealizeParallelism, 50*time.Millisecond)
+	// Serial realization never reads the wake cap, so any value works here.
+	f := newPoolWaveFixture(t, tenRigPoolCity(poolRealizeParallelism), store, nil)
+	desired := f.realizeSerially()
+
+	if got := store.maxConcurrentSessionCreates(); got != 1 {
+		t.Fatalf("serial max concurrent creates = %d, want 1", got)
+	}
+	if len(desired) != 0 {
+		t.Fatalf("desired = %d entries, want none: every serial create should have timed out", len(desired))
+	}
+	if !strings.Contains(f.stderr.String(), errRendezvousTimeout.Error()) {
+		t.Fatalf("stderr = %q, want the rendezvous timeout reported", f.stderr.String())
 	}
 }
 
