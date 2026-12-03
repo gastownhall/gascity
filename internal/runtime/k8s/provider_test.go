@@ -2475,7 +2475,7 @@ func TestStartProjectsRigStateAfterCityInitAndBeforeReadyMarker(t *testing.T) {
 		if len(cmd) >= 3 && cmd[0] == "sh" && strings.Contains(cmd[2], "tar xf -") {
 			return "gc-stage-ok", nil
 		}
-		if len(cmd) >= 4 && cmd[0] == "env" && cmd[2] == "gc" && cmd[3] == "init" {
+		if isPodCityInit(cmd) {
 			if err := os.WriteFile(statePath, []byte(`{"city":{"suspended":true},"rigs":{"gascity":{"suspended":true}}}`), 0o600); err != nil {
 				return "", err
 			}
@@ -2486,9 +2486,7 @@ func TestStartProjectsRigStateAfterCityInitAndBeforeReadyMarker(t *testing.T) {
 	if err := p.Start(context.Background(), "rig-agent", cfg); err != nil {
 		t.Fatalf("Start rig session: %v", err)
 	}
-	initAt := findExecCall(fake.calls, func(cmd []string) bool {
-		return len(cmd) >= 4 && cmd[0] == "env" && cmd[2] == "gc" && cmd[3] == "init"
-	})
+	initAt := findExecCall(fake.calls, isPodCityInit)
 	projectionAt := findExecCall(fake.calls, func(cmd []string) bool {
 		return len(cmd) >= 4 && cmd[0] == "sh" && cmd[3] == "gc-rig-projection"
 	})
@@ -2550,7 +2548,7 @@ func TestStartProjectsRigStateBeforePrebakedEntrypoint(t *testing.T) {
 		t.Fatalf("call order projection=%d ready=%d; want projection before ready marker", projectionAt, readyAt)
 	}
 	for _, call := range fake.calls {
-		if len(call.cmd) >= 4 && call.cmd[0] == "env" && call.cmd[2] == "gc" && call.cmd[3] == "init" {
+		if isPodCityInit(call.cmd) {
 			t.Fatal("prebaked Start must not run gc init")
 		}
 	}
