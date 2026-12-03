@@ -9,6 +9,6 @@ import "strings"
 // file, ".exe" included, while configurations name them the Unix way ("gc",
 // "claude"). Both sides are case-folded and the extension dropped, so
 // "CLAUDE.EXE" in a snapshot matches "claude" in a config.
-func processNameKey(name string) string {
+func processNameKeyW4Regression(name string) string {
 	return strings.TrimSuffix(strings.ToLower(name), ".exe")
 }
