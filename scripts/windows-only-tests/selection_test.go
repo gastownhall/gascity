@@ -320,3 +320,30 @@ func TestWindowsOnlyTargetToolTagsIgnoreTheHostArchitecture(t *testing.T) {
 		}
 	}
 }
+
+// A package whose .go files are symlinks is still a package: a local Bazel test
+// run exposes every runfile as a symlink, so the scan classifies an entry by
+// what it points to and not by the link itself. A directory that is merely
+// named like a Go file is still not a file.
+func TestWindowsOnlySelectionFollowsSymlinkedGoFiles(t *testing.T) {
+	root, list := windowsFixture(t)
+	if err := os.Remove(filepath.Join(root, "sample", "base.go")); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"base.go":                "package sample\n",
+		"native_windows_test.go": windowsTestFile("sample", "TestNative"),
+		"shared_test.go":         windowsTestFile("sample", "TestShared"),
+	} {
+		target := writeWindowsFixture(t, root, "real/"+name, body)
+		if err := os.Symlink(target, filepath.Join(root, "sample", name)); err != nil {
+			t.Skipf("cannot create a symlink on this host: %v", err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(root, "sample", "dir_windows_test.go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	requireWindowsSelection(t, root, list, map[string][]string{
+		"./sample": {"TestNative"},
+	})
+}
