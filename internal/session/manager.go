@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -2034,28 +2035,7 @@ func (m *Manager) infoFromBead(b beads.Bead) Info {
 //
 // It reads only Info fields that mirror the exact bead metadata the raw overlay
 // cracked (via transportForInfo), so it is byte-identical to the raw overlay.
-//
-// For a single Info this calls the provider directly (via observeLiveness);
-// a caller enriching many Infos at once should use EnrichInfos instead, which
-// shares one liveness pass across the whole batch.
 func (m *Manager) EnrichInfo(info Info) Info {
-	return m.enrichInfo(info, m.observeLiveness)
-}
-
-// observeLiveness reports whether sessName is confirmed running, using the
-// richest signal the provider exposes (see runtime.ObserveLivenessWithError).
-// err is non-nil when the provider could not confirm either way (e.g. a k8s
-// pod still Pending, or an inconclusive tmux probe) -- see enrichInfo for why
-// that must not be read as "not running".
-func (m *Manager) observeLiveness(sessName string) (running bool, err error) {
-	liveness, err := runtime.ObserveLivenessWithError(m.sp, sessName, nil)
-	return liveness.Running, err
-}
-
-// enrichInfo is EnrichInfo's implementation, parameterized on how to observe
-// liveness so EnrichInfos can share one batch observation across many infos
-// instead of paying a provider round-trip per info.
-func (m *Manager) enrichInfo(info Info, observeLiveness func(sessName string) (bool, error)) Info {
 	sessName := info.SessionName
 
 	if !info.Closed {
@@ -2066,8 +2046,8 @@ func (m *Manager) enrichInfo(info Info, observeLiveness func(sessName string) (b
 		// Surface stale "awake" / "active" beads as dormant immediately.
 		// The controller also heals metadata on the next tick.
 		//
-		// observeLiveness returning an error means the provider could not
-		// confirm absence -- e.g. a k8s pod still Pending on
+		// ObserveLivenessWithError returning an error means the provider
+		// could not confirm absence -- e.g. a k8s pod still Pending on
 		// cluster-autoscaler capacity, or a tmux probe that could not reach
 		// a definitive answer. That is NOT a negative: reading it as one
 		// reaps a session whose pod never got the chance to come up, and on
@@ -2077,7 +2057,7 @@ func (m *Manager) enrichInfo(info Info, observeLiveness func(sessName string) (b
 		// reaped the same way. Only a confirmed "not running" (nil error)
 		// downgrades the state.
 		if m.sp != nil && info.State == StateActive {
-			if running, err := observeLiveness(sessName); err == nil && !running {
+			if liveness, err := runtime.ObserveLivenessWithError(m.sp, sessName, nil); err == nil && !liveness.Running {
 				info.State = StateAsleep
 			}
 		}
@@ -2094,13 +2074,60 @@ func (m *Manager) enrichInfo(info Info, observeLiveness func(sessName string) (b
 	return info
 }
 
-// EnrichInfos applies EnrichInfo to each element in place and returns the
-// same slice, for the list read path (filter the persisted projection first,
-// then enrich the survivors — matching ListFullFromBeads' order).
+// enrichBatchConcurrency bounds how many infos EnrichInfos enriches at once.
+// IsAttached/GetLastActivity are independent per-session provider round-trips
+// (an exec into a specific pod, for the k8s provider) that cannot be
+// eliminated by batching, so EnrichInfos runs them concurrently instead of
+// serially -- the same "parallelize independent per-item provider calls"
+// shape as the pool's scale_check parallelization. The bound keeps a large
+// listing from opening an unbounded number of connections to the runtime at
+// once.
+const enrichBatchConcurrency = 16
+
+// EnrichInfos applies the live runtime overlay to every element and returns
+// the same slice, for the list read path (filter the persisted projection
+// first, then enrich the survivors — matching ListFullFromBeads' order).
+//
+// Every session goes through exactly the same per-session work EnrichInfo
+// does, with no shortcut: there is deliberately no "ask the provider which
+// sessions are running in one batched call, and skip the real check for
+// those" path here. runtime.Provider.ListRunning only reports pod phase
+// (for the k8s provider, status.phase=Running with no tmux probe at all),
+// while EnrichInfo's liveness check also requires tmux to answer; a pod
+// that is Running but whose tmux/agent died inside it is "running" to
+// ListRunning and "not running" to the real check. An earlier version of
+// this function used ListRunning as exactly that shortcut and it was wrong
+// for precisely this reason — it stopped the function from ever
+// downgrading such a session, the mirror image of the over-eager downgrade
+// the previous commit fixes. So the only thing batched here is concurrency:
+// EnrichInfo's unavoidable per-session provider calls (the liveness check,
+// IsAttached, GetLastActivity) run across the batch through a bounded
+// worker pool instead of serially, the same shape as the existing pool
+// scale_check parallelization, but nothing here skips a per-session check
+// it would otherwise make.
+//
+// This parallelization is provider-generic by construction, but every
+// measurement behind it (the k8s API-call counts and the 46.2s-vs-0.004s
+// latency numbers) is from a k8s-backed city. A tmux-backed city's
+// IsAttached/GetLastActivity each spawn a real tmux subprocess per call
+// rather than reusing the provider's own cached pane-state snapshot, so
+// running up to enrichBatchConcurrency of those concurrently instead of
+// serially is plausibly a real win there too -- but that is expected, not
+// measured: there is no benchmark here for a tmux-backed city, and no
+// check for tmux-specific contention under concurrent subprocess spawns.
 func (m *Manager) EnrichInfos(infos []Info) []Info {
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, enrichBatchConcurrency)
 	for i := range infos {
-		infos[i] = m.EnrichInfo(infos[i])
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			infos[i] = m.EnrichInfo(infos[i])
+		}(i)
 	}
+	wg.Wait()
 	return infos
 }
 

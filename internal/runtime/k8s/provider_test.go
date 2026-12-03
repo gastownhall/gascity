@@ -378,6 +378,77 @@ func TestObserveLivenessWithErrorBoundsAHungExecRatherThanBlockingForever(t *tes
 	}
 }
 
+func TestFindRunningPodCacheReusesListPodsWithinTTL(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "gc-test-agent", "gc-test-agent")
+	fake.setExecResult("gc-test-agent", []string{"tmux", "has-session", "-t", "main"}, "", nil)
+	fake.setExecResult("gc-test-agent", []string{"tmux", "display-message", "-t", "main", "-p", "#{session_attached}"}, "1", nil)
+
+	// IsRunning, IsAttached and GetLastActivity each resolve the pod by name
+	// independently; within runningPodCacheTTL that should cost one listPods
+	// call shared across all three, not one each.
+	_ = p.IsRunning("gc-test-agent")
+	_ = p.IsAttached("gc-test-agent")
+
+	listPodsCalls := 0
+	for _, c := range fake.calls {
+		if c.method == "listPods" {
+			listPodsCalls++
+		}
+	}
+	if listPodsCalls != 1 {
+		t.Fatalf("listPods called %d times for IsRunning+IsAttached on the same session within the cache TTL, want 1", listPodsCalls)
+	}
+}
+
+func TestFindRunningPodCacheDoesNotMaskANewlyScheduledPod(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+
+	// No pod yet: IsRunning must not cache this negative, or the pod added a
+	// moment later would stay invisible for the rest of the cache TTL -- the
+	// same "reports dead when it just hasn't been observed as up yet" bug
+	// this package's ObserveLivenessWithError exists to avoid.
+	if p.IsRunning("gc-test-agent") {
+		t.Fatal("IsRunning returned true before any pod existed")
+	}
+
+	addRunningPod(fake, "gc-test-agent", "gc-test-agent")
+	fake.setExecResult("gc-test-agent", []string{"tmux", "has-session", "-t", "main"}, "", nil)
+
+	if !p.IsRunning("gc-test-agent") {
+		t.Fatal("IsRunning returned false immediately after the pod was created -- the earlier negative lookup must not have been cached")
+	}
+}
+
+func TestObserveLivenessWithErrorPopulatesTheRunningPodCache(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "gc-test-agent", "gc-test-agent")
+	fake.setExecResult("gc-test-agent", []string{"tmux", "has-session", "-t", "main"}, "", nil)
+	fake.setExecResult("gc-test-agent", []string{"tmux", "display-message", "-t", "main", "-p", "#{session_attached}"}, "1", nil)
+
+	// ObserveLivenessWithError's own listPods call (unfiltered by phase, so
+	// it cannot read findRunningPod's Running-only cache) confirms Running;
+	// that confirmation should populate the cache so IsAttached right after
+	// does not pay for a second listPods call.
+	if _, err := p.ObserveLivenessWithError("gc-test-agent", nil); err != nil {
+		t.Fatalf("ObserveLivenessWithError: %v", err)
+	}
+	_ = p.IsAttached("gc-test-agent")
+
+	listPodsCalls := 0
+	for _, c := range fake.calls {
+		if c.method == "listPods" {
+			listPodsCalls++
+		}
+	}
+	if listPodsCalls != 1 {
+		t.Errorf("listPods called %d times for ObserveLivenessWithError+IsAttached on the same session within the cache TTL, want 1", listPodsCalls)
+	}
+}
+
 func TestStop(t *testing.T) {
 	fake := newFakeK8sOps()
 	p := newProviderWithOps(fake)

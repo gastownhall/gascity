@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -52,6 +53,9 @@ type Provider struct {
 	priorityClassName  string              // GC_K8S_PRIORITY_CLASS_NAME
 	postStartSettle    time.Duration       // settle time before post-start liveness check
 	stderr             io.Writer           // warning output (default os.Stderr)
+
+	runningPodCacheMu sync.Mutex
+	runningPodCache   map[string]runningPodCacheEntry
 }
 
 // enrichmentProbeTimeout bounds IsRunning, IsAttached, GetLastActivity and
@@ -73,6 +77,24 @@ type Provider struct {
 // out the production value -- the same pattern cmd/gc's statusProvider uses
 // for its own bounded-call timeout.
 var enrichmentProbeTimeout = 10 * time.Second
+
+// runningPodCacheTTL bounds how long a resolved running-pod name is reused
+// across IsRunning, IsAttached and GetLastActivity for the same session. A
+// single EnrichInfo pass over one healthy session calls all three back to
+// back, and each independently re-resolved the pod by listing pods on the
+// session label -- three listPods round-trips to answer a question that does
+// not change between them. The TTL is short enough that it cannot mask real
+// pod churn between separate reconciler/API passes, and only long enough to
+// cover one such burst.
+const runningPodCacheTTL = 3 * time.Second
+
+// runningPodCacheEntry caches a successfully resolved findRunningPod pod
+// name. A failed lookup (no pod found) is deliberately never cached -- see
+// findRunningPod.
+type runningPodCacheEntry struct {
+	podName string
+	at      time.Time
+}
 
 type schedulingFields struct {
 	nodeSelector      map[string]string
@@ -548,6 +570,13 @@ func (p *Provider) ObserveLivenessWithError(name string, processNames []string) 
 		// Confirmed: the pod reached a terminal phase.
 		return runtime.Liveness{}, nil
 	case corev1.PodRunning:
+		// This listPods call already saw every phase, so it cannot read
+		// findRunningPod's Running-only cache -- but a confirmed Running
+		// pod is exactly what that cache stores, so populate it here. A
+		// subsequent IsAttached/GetLastActivity for this session within
+		// runningPodCacheTTL then reuses this pod name instead of paying
+		// its own listPods call.
+		p.cacheRunningPod(name, pod.Name)
 		alive, definitive, probeErr := p.probeTmuxLiveness(ctx, pod)
 		if !definitive {
 			return runtime.Liveness{}, fmt.Errorf("%w: tmux liveness probe for session %q (pod: %s) could not answer: %v",
@@ -885,15 +914,54 @@ func (p *Provider) Exec(ctx context.Context, name string, argv []string) ([]byte
 // failure reaching a pod that does exist — the same distinction Relaunch
 // already draws at its own call site.
 func (p *Provider) findRunningPod(ctx context.Context, name string) (string, error) {
+	if podName, ok := p.cachedRunningPod(name); ok {
+		return podName, nil
+	}
 	label := SanitizeLabel(name)
 	pods, err := p.ops.listPods(ctx, "gc-session="+label, "status.phase=Running")
 	if err != nil {
 		return "", err
 	}
 	if len(pods) == 0 {
+		// Deliberately NOT cached: a pod that does not exist yet (just
+		// created, not yet scheduled) and a pod that is genuinely gone look
+		// identical here, and caching the negative would reintroduce, for up
+		// to runningPodCacheTTL, the exact class of bug this cache exists
+		// alongside a fix for elsewhere in this package -- reporting a
+		// session dead when it has simply not been observed as up yet.
+		// Caching only confirmed-found results is safe in the opposite
+		// direction: a pod that is cached and then stops within the TTL
+		// fails its next exec call on its own merits, which every caller
+		// here already handles as a transport error.
 		return "", fmt.Errorf("%w: no running pod for session %q", runtime.ErrSessionNotFound, name)
 	}
-	return pods[0].Name, nil
+	podName := pods[0].Name
+	p.cacheRunningPod(name, podName)
+	return podName, nil
+}
+
+// cachedRunningPod returns a still-fresh cached pod name for name, if one
+// exists. ok is false on a cache miss or expiry, in which case the caller
+// must perform (and, on success, cache) a fresh lookup.
+func (p *Provider) cachedRunningPod(name string) (podName string, ok bool) {
+	p.runningPodCacheMu.Lock()
+	defer p.runningPodCacheMu.Unlock()
+	entry, found := p.runningPodCache[name]
+	if !found || time.Since(entry.at) > runningPodCacheTTL {
+		return "", false
+	}
+	return entry.podName, true
+}
+
+// cacheRunningPod records a successful findRunningPod result for name, for
+// reuse by other callers within runningPodCacheTTL.
+func (p *Provider) cacheRunningPod(name, podName string) {
+	p.runningPodCacheMu.Lock()
+	defer p.runningPodCacheMu.Unlock()
+	if p.runningPodCache == nil {
+		p.runningPodCache = make(map[string]runningPodCacheEntry)
+	}
+	p.runningPodCache[name] = runningPodCacheEntry{podName: podName, at: time.Now()}
 }
 
 // findPod finds a pod by session label (any phase).

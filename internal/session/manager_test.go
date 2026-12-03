@@ -3034,6 +3034,90 @@ func TestEnrichInfoDoesNotDowngradeOnUncertainLiveness(t *testing.T) {
 	}
 }
 
+// tmuxDeadRuntimeProvider simulates the exact gap between runtime.Provider.
+// ListRunning (pod phase only, for the k8s provider) and the real liveness
+// check (phase AND tmux): a session named in tmuxDeadNames looks running to
+// ListRunning/IsRunning (its Fake session exists) but ObserveLivenessWithError
+// -- the authoritative check -- reports it confirmed not running, as a k8s
+// pod stuck Running with a dead tmux/agent inside it would.
+type tmuxDeadRuntimeProvider struct {
+	*runtime.Fake
+	tmuxDeadNames map[string]bool
+}
+
+func (p *tmuxDeadRuntimeProvider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
+	if p.tmuxDeadNames[name] {
+		return runtime.Liveness{}, nil
+	}
+	return runtime.ObserveLivenessWithError(p.Fake, name, processNames)
+}
+
+func TestEnrichInfosDowngradesARunningPodWithDeadTmuxEvenInABatch(t *testing.T) {
+	sp := &tmuxDeadRuntimeProvider{Fake: runtime.NewFake(), tmuxDeadNames: map[string]bool{"zombie": true}}
+	mgr := NewManagerWithOptions(beads.NewMemStore(), sp)
+
+	// Both sessions "exist" to the Fake (and so would appear in a
+	// ListRunning("") result), but only "healthy" passes the real check.
+	for _, name := range []string{"zombie", "healthy"} {
+		if err := sp.Start(context.Background(), name, runtime.Config{}); err != nil {
+			t.Fatalf("Start(%s): %v", name, err)
+		}
+	}
+
+	infos := mgr.EnrichInfos([]Info{
+		{SessionName: "zombie", State: StateActive, TransportMetadata: "tmux"},
+		{SessionName: "healthy", State: StateActive, TransportMetadata: "tmux"},
+	})
+
+	byName := map[string]Info{}
+	for _, info := range infos {
+		byName[info.SessionName] = info
+	}
+	if got := byName["zombie"].State; got != StateAsleep {
+		t.Errorf("zombie State = %v, want StateAsleep -- a pod that is phase=Running with a dead tmux/agent "+
+			"is a confirmed death, and a batch-level shortcut that trusts pod phase alone would miss it", got)
+	}
+	if got := byName["healthy"].State; got != StateActive {
+		t.Errorf("healthy State = %v, want StateActive", got)
+	}
+}
+
+func TestEnrichInfosProducesCorrectPerSessionResultsUnderConcurrency(t *testing.T) {
+	sp := runtime.NewFake()
+	mgr := NewManagerWithOptions(beads.NewMemStore(), sp)
+
+	// Larger than enrichBatchConcurrency so the worker pool's bound is
+	// actually exercised, with a mix of running and never-started sessions
+	// so a correct result requires every session to go through its own
+	// check rather than inheriting a neighbor's.
+	const n = enrichBatchConcurrency*2 + 3
+	var infos []Info
+	wantState := make(map[string]State, n)
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("worker-%d", i)
+		if i%2 == 0 {
+			if err := sp.Start(context.Background(), name, runtime.Config{}); err != nil {
+				t.Fatalf("Start(%s): %v", name, err)
+			}
+			wantState[name] = StateActive
+		} else {
+			wantState[name] = StateAsleep
+		}
+		infos = append(infos, Info{SessionName: name, State: StateActive, TransportMetadata: "tmux"})
+	}
+
+	infos = mgr.EnrichInfos(infos)
+
+	if len(infos) != n {
+		t.Fatalf("EnrichInfos returned %d infos, want %d", len(infos), n)
+	}
+	for _, info := range infos {
+		if got, want := info.State, wantState[info.SessionName]; got != want {
+			t.Errorf("%s State = %v, want %v", info.SessionName, got, want)
+		}
+	}
+}
+
 func TestPruneDetailedContinuesAfterWaitLookupLimit(t *testing.T) {
 	store := beads.NewMemStore()
 	sp := runtime.NewFake()
