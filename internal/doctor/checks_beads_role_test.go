@@ -260,7 +260,8 @@ func writeConditionalRoleConfig(t *testing.T, home, condition, role string) (str
 	return cfg, body
 }
 
-func requireGitAtLeast(t *testing.T, major, minor int) {
+// requireGit2AtLeast skips the test unless git is 2.<minor> or newer.
+func requireGit2AtLeast(t *testing.T, minor int) {
 	t.Helper()
 	// Isolate the probe too: a malformed ambient git config would otherwise
 	// make --version fail and skip the test as "git not available".
@@ -269,17 +270,17 @@ func requireGitAtLeast(t *testing.T, major, minor int) {
 	if err != nil {
 		t.Skip("git not available")
 	}
-	var maj, min int
-	if _, err := fmt.Sscanf(string(out), "git version %d.%d", &maj, &min); err != nil {
+	var gotMajor, gotMinor int
+	if _, err := fmt.Sscanf(string(out), "git version %d.%d", &gotMajor, &gotMinor); err != nil {
 		t.Skipf("cannot parse git version %q", out)
 	}
-	if maj < major || (maj == major && min < minor) {
-		t.Skipf("git %d.%d < %d.%d", maj, min, major, minor)
+	if gotMajor < 2 || (gotMajor == 2 && gotMinor < minor) {
+		t.Skipf("git %d.%d < 2.%d", gotMajor, gotMinor, minor)
 	}
 }
 
 func TestBeadsRoleCheck_ConditionalInclude_UsesCityPath(t *testing.T) {
-	requireGitAtLeast(t, 2, 13)
+	requireGit2AtLeast(t, 13)
 	home := setupFakeGitConfig(t)
 	city := makeFakeRepo(t, "")
 	other := makeFakeRepo(t, "")
@@ -298,7 +299,7 @@ func TestBeadsRoleCheck_ConditionalInclude_UsesCityPath(t *testing.T) {
 }
 
 func TestBeadsRoleCheck_Fix_SkipsRoleSetViaConditionalInclude(t *testing.T) {
-	requireGitAtLeast(t, 2, 36)
+	requireGit2AtLeast(t, 36)
 	cases := map[string]struct {
 		remote    string
 		condition func(city string) string
@@ -351,7 +352,7 @@ func readFileString(t *testing.T, path string) string {
 // key: here the global value is valid but the city's local config is malformed,
 // so a write would silently replace the user's role.
 func TestBeadsRoleCheck_ReadFailureIsNotMissingKey(t *testing.T) {
-	requireGitAtLeast(t, 2, 13)
+	requireGit2AtLeast(t, 13)
 	home := setupFakeGitConfig(t)
 	global := "[beads]\n\trole = contributor\n"
 	cfg := filepath.Join(home, ".gitconfig")
@@ -380,7 +381,7 @@ func TestBeadsRoleCheck_ReadFailureIsNotMissingKey(t *testing.T) {
 // holds, so Fix must refuse, name where the blank is set, and leave global
 // alone instead of reporting a success that Run then contradicts.
 func TestBeadsRoleCheck_BlankHigherScopeValue(t *testing.T) {
-	requireGitAtLeast(t, 2, 13)
+	requireGit2AtLeast(t, 13)
 	home := setupFakeGitConfig(t)
 	global := "[beads]\n\trole = contributor\n"
 	cfg := filepath.Join(home, ".gitconfig")
@@ -411,7 +412,7 @@ func TestBeadsRoleCheck_BlankHigherScopeValue(t *testing.T) {
 // and verified effective; a blank set in a higher-priority scope is not
 // repaired by a global write, so global (valid here) stays untouched.
 func TestBeadsRoleCheck_Fix_BlankInGlobalIsRepaired(t *testing.T) {
-	requireGitAtLeast(t, 2, 13)
+	requireGit2AtLeast(t, 13)
 	home := setupFakeGitConfig(t)
 	cfg := filepath.Join(home, ".gitconfig")
 	if err := os.WriteFile(cfg, []byte("[beads]\n\trole =\n"), 0o600); err != nil {
@@ -428,7 +429,7 @@ func TestBeadsRoleCheck_Fix_BlankInGlobalIsRepaired(t *testing.T) {
 }
 
 func TestBeadsRoleCheck_Fix_BlankInGlobalAndHigherScopeStaysBlank(t *testing.T) {
-	requireGitAtLeast(t, 2, 13)
+	requireGit2AtLeast(t, 13)
 	home := setupFakeGitConfig(t)
 	cfg := filepath.Join(home, ".gitconfig")
 	const global = "[beads]\n\trole =\n"
@@ -450,7 +451,7 @@ func TestBeadsRoleCheck_Fix_BlankInGlobalAndHigherScopeStaysBlank(t *testing.T) 
 // A blank in the global file that an included file overrides with another
 // blank is not repaired by a global write either, so global stays unchanged.
 func TestBeadsRoleCheck_Fix_BlankInGlobalAndIncludeStaysBlank(t *testing.T) {
-	requireGitAtLeast(t, 2, 13)
+	requireGit2AtLeast(t, 13)
 	home := setupFakeGitConfig(t)
 	local := filepath.Join(home, ".gitconfig.local")
 	if err := os.WriteFile(local, []byte("[beads]\n\trole =\n"), 0o600); err != nil {
