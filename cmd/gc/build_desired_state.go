@@ -3068,8 +3068,10 @@ func openControlDispatcherDemand(cfg *config.City, workBeads []beads.Bead) map[s
 		}
 		// A row the routed-ready query excludes (waiting on a person, or under
 		// a dispatch hold) is served to no dispatcher, so it must not wake a
-		// cold seat; a clean row alongside it still does.
-		if beadmeta.HasHumanLabel(wb.Labels) || beadmeta.HasDispatchHold(wb.Labels) {
+		// cold seat; a clean row alongside it still does. This uses the
+		// dispatcher's own serve predicate, so a row it would be served always
+		// still wakes it.
+		if controlReadyLabelExcluded(wb.Labels) {
 			continue
 		}
 		for _, candidate := range controllerDemandRouteCandidates(wb) {

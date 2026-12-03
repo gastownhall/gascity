@@ -25,8 +25,8 @@ func TestControlDispatcherDemandExcludesUnservableLabels(t *testing.T) {
 				{name: "human", labels: [][]string{{beadmeta.HumanLabel}}},
 				{name: "hold-mayor", labels: [][]string{{beadmeta.HoldMayorLabel}}},
 				{name: "hold-external", labels: [][]string{{beadmeta.HoldExternalLabel}}},
-				{name: "hold-mayor-case-and-space", labels: [][]string{{" Hold:Mayor "}}},
-				{name: "hold-external-case-and-space", labels: [][]string{{"\tHOLD:EXTERNAL\n"}}},
+				{name: "hold-mayor-noncanonical-served", labels: [][]string{{" Hold:Mayor "}}, want: 1},
+				{name: "hold-external-noncanonical-served", labels: [][]string{{"\tHOLD:EXTERNAL\n"}}, want: 1},
 				{name: "clean", labels: [][]string{nil}, want: 1},
 				{name: "mixed-case-human", labels: [][]string{{"Human"}}, want: 1},
 				{name: "upper-case-human", labels: [][]string{{"HUMAN"}}, want: 1},
@@ -48,6 +48,32 @@ func TestControlDispatcherDemandExcludesUnservableLabels(t *testing.T) {
 						t.Errorf("control demand floor = %d, want %d for labels %q; counts=%v", count, tc.want, tc.labels, got.ScaleCheckCounts)
 					}
 				})
+			}
+		})
+	}
+}
+
+// The demand floor and the dispatcher's route-scoped serve filter must agree
+// row for row: a row the dispatcher would be served always wakes it, and a
+// row it would never be served never does.
+func TestControlDispatcherDemandMatchesRouteServing(t *testing.T) {
+	cfg := labelDemandDispatcherConfig()
+	template := cfg.Agents[0].QualifiedName()
+	for i, labels := range [][]string{
+		nil,
+		{beadmeta.HumanLabel},
+		{beadmeta.HoldMayorLabel},
+		{beadmeta.HoldExternalLabel},
+		{" Hold:Mayor "},
+		{"Human"},
+		{"human-review"},
+	} {
+		t.Run(fmt.Sprintf("%q", labels), func(t *testing.T) {
+			row := labelDemandControlRow(fmt.Sprintf("control-%d", i), template, labels)
+			demand := mergeCollectedDemand(cfg, collectedDemand{UnassignedRouted: []beads.Bead{row}}).ScaleCheckCounts[template] > 0
+			served := len(filterReadyByRoute([]beads.Bead{row}, beadmeta.RoutedToMetadataKey, template)) > 0
+			if demand != served {
+				t.Errorf("labels %q: demand wakes dispatcher = %v, dispatcher serves row = %v", labels, demand, served)
 			}
 		})
 	}
