@@ -62,6 +62,7 @@
 ./internal/runtime/runtimetest
 ./internal/sdnotify
 ./internal/searchpath
+./internal/session
 ./internal/shellquote
 ./internal/sling
 ./internal/ssrf
