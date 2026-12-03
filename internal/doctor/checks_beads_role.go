@@ -69,10 +69,22 @@ func readRole(ctx *CheckContext) (role string, found bool, err error) {
 // scope, so callers report this instead of writing.
 func blankRoleMessage(ctx *CheckContext) string {
 	where := "unknown location"
-	if out, err := runGit(cityDir(ctx), "config", "--includes", "--show-origin", "--get", "beads.role"); err == nil {
-		where, _, _ = strings.Cut(strings.TrimSpace(out), "\t")
+	if origin, _, err := roleOrigin(ctx, "--includes"); err == nil {
+		where = origin
 	}
 	return fmt.Sprintf("beads.role is blank in git config (%s)", where)
+}
+
+// roleOrigin reads beads.role with --show-origin from the city directory,
+// using scope to select the effective config ("--includes") or the global
+// file's own entries ("--global"). It returns the origin and trimmed value.
+func roleOrigin(ctx *CheckContext, scope string) (origin, value string, err error) {
+	out, err := runGit(cityDir(ctx), "config", scope, "--show-origin", "--get", "beads.role")
+	if err != nil {
+		return "", "", err
+	}
+	origin, value, _ = strings.Cut(strings.TrimRight(out, "\r\n"), "\t")
+	return origin, strings.TrimSpace(value), nil
 }
 
 // Run checks that beads.role is set in the effective git config.
@@ -102,9 +114,10 @@ func (c *BeadsRoleCheck) CanFix() bool { return true }
 // Fix sets beads.role to "maintainer" in global git config only when the key
 // is absent from the effective config. An existing value is left unchanged
 // and a read failure is returned without writing. A blank effective value is
-// repaired only when the global file's own direct value is the blank one (the
-// repair Fix has always made); a blank set anywhere else is returned as an
-// error without writing, since a global write would not repair it.
+// repaired only when the effective blank originates from the global file's
+// own direct entry (the repair Fix has always made); a blank set anywhere
+// else is returned as an error without writing, since a global write would
+// not repair it.
 func (c *BeadsRoleCheck) Fix(ctx *CheckContext) error {
 	role, found, err := readRole(ctx)
 	if err != nil {
@@ -114,8 +127,12 @@ func (c *BeadsRoleCheck) Fix(ctx *CheckContext) error {
 		return nil
 	}
 	if found {
-		direct, derr := runGit("", "config", "--global", "--get", "beads.role")
-		if derr != nil || strings.TrimSpace(direct) != "" {
+		// Repair only when the effective blank comes from the global file's
+		// own entry; a blank global value overridden by another blank (repo
+		// config or an included file) would not be fixed by this write.
+		effOrigin, _, eerr := roleOrigin(ctx, "--includes")
+		globOrigin, direct, gerr := roleOrigin(ctx, "--global")
+		if eerr != nil || gerr != nil || direct != "" || effOrigin != globOrigin {
 			return errors.New(blankRoleMessage(ctx))
 		}
 	}

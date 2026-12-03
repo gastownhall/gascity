@@ -431,7 +431,8 @@ func TestBeadsRoleCheck_Fix_BlankInGlobalAndHigherScopeStaysBlank(t *testing.T) 
 	requireGitAtLeast(t, 2, 13)
 	home := setupFakeGitConfig(t)
 	cfg := filepath.Join(home, ".gitconfig")
-	if err := os.WriteFile(cfg, []byte("[beads]\n\trole =\n"), 0o600); err != nil {
+	const global = "[beads]\n\trole =\n"
+	if err := os.WriteFile(cfg, []byte(global), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	city := makeFakeRepo(t, "")
@@ -440,5 +441,32 @@ func TestBeadsRoleCheck_Fix_BlankInGlobalAndHigherScopeStaysBlank(t *testing.T) 
 	err := (&BeadsRoleCheck{}).Fix(&CheckContext{CityPath: city})
 	if err == nil || !strings.Contains(err.Error(), ".git/config") {
 		t.Fatalf("Fix error = %v, want blank-origin error naming .git/config", err)
+	}
+	if got := readFileString(t, cfg); got != global {
+		t.Errorf("global gitconfig rewritten despite blank higher-scope value:\n%s", got)
+	}
+}
+
+// A blank in the global file that an included file overrides with another
+// blank is not repaired by a global write either, so global stays unchanged.
+func TestBeadsRoleCheck_Fix_BlankInGlobalAndIncludeStaysBlank(t *testing.T) {
+	requireGitAtLeast(t, 2, 13)
+	home := setupFakeGitConfig(t)
+	local := filepath.Join(home, ".gitconfig.local")
+	if err := os.WriteFile(local, []byte("[beads]\n\trole =\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(home, ".gitconfig")
+	const global = "[beads]\n\trole =\n[include]\n\tpath = .gitconfig.local\n"
+	if err := os.WriteFile(cfg, []byte(global), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err := (&BeadsRoleCheck{}).Fix(&CheckContext{CityPath: t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), ".gitconfig.local") {
+		t.Fatalf("Fix error = %v, want blank-origin error naming .gitconfig.local", err)
+	}
+	if got := readFileString(t, cfg); got != global {
+		t.Errorf("global gitconfig rewritten despite blank included value:\n%s", got)
 	}
 }
