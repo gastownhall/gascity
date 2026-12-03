@@ -1336,10 +1336,11 @@ func unclaimWorkAssignedToRetiredSessionBeadVia(
 // nothing and returns those claims' IDs. The check is the pass's own read,
 // under its budget: one scan, one deadline.
 //
-// It gives the claims back at once, which is right only where the caller's
-// ack is not what stops the seat while it still runs: the v2 reconciler's
-// row ack, and the tests that pin the release itself. A legacy city's ack
-// runs holdDrainAckClaimsForStop instead.
+// It gives the claims back at once, which is right only for a seat whose
+// runtime is known to be gone. `gc runtime drain-ack` never asks for it: under
+// either reconciler the ack is what asks for a seat that still runs to be
+// stopped, so the command runs holdDrainAckClaimsForStop instead. The tests
+// that pin the release itself are what run this form.
 func releaseDrainAckClaims(legs WorkLegs, sessionBead beads.Bead, refuseStarted bool, budget time.Duration, stderr io.Writer) []string {
 	return drainAckClaims(legs, sessionBead, refuseStarted, false, budget, stderr)
 }
@@ -1350,10 +1351,11 @@ func releaseDrainAckClaims(legs WorkLegs, sessionBead beads.Bead, refuseStarted 
 // back are not released. Each keeps its status and assignee and is marked
 // gc.release_on_stop with the session's ID, so no other session can claim it
 // while the seat is alive, with the work's files in its box or a turn still
-// writing them. The legacy finalize gives them back once the runtime is
-// confirmed stopped (releaseHeldForStop), and a stop that never lands keeps
-// them on the seat: the wedge the drain-ack escalation reports. The refusal
-// with refuseStarted is unchanged, and so is what the pass leaves alone.
+// writing them. The reconciler gives them back once the runtime is confirmed
+// stopped (releaseHeldForStop: the legacy finalize, and the v2 stop effect's
+// releaseHeldClaims), and a stop that never lands keeps them on the seat: the
+// wedge the drain-ack escalation reports. The refusal with refuseStarted is
+// unchanged, and so is what the pass leaves alone.
 //
 // The earlier order released first, on the seat's word that it held nothing.
 // That word says a claim was never started, not that the seat is gone: on a

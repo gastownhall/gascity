@@ -4415,13 +4415,12 @@ its next patrol tick. Call this after the session has finished its
 current work in response to a drain signal.
 
 The ack gives up an in-progress claim the session still holds and never
-started. Under the legacy reconciler that claim stays assigned to the
-session, marked gc.release_on_stop, until the orchestrator has confirmed
-the session's runtime stopped. It is released then, and
-gc.released_from and gc.released_at record the move on the bead, so no
-other session takes the work while this one still runs. Under the v2
-reconciler the claim is released at the ack. A session acking itself is
-refused while it holds a claim it started.
+started. That claim stays assigned to the session, marked
+gc.release_on_stop, until the orchestrator has confirmed the session's
+runtime stopped. It is released then, and gc.released_from and
+gc.released_at record the move on the bead, so no other session takes
+the work while this one still runs. A session acking itself is refused
+while it holds a claim it started.
 
 Under the v2 session reconciler the ack is first written to the session
 row, bound to its current incarnation. A session acking itself must

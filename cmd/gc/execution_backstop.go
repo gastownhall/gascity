@@ -69,15 +69,17 @@ package main
 //
 // # A claim held for a pending stop is not this backstop's
 //
-// Under the legacy reconciler a seat's drain-ack leaves each unexecuted claim
-// in progress and assigned, marked gc.release_on_stop, until the seat's
-// runtime is confirmed stopped (holdDrainAckClaimsForStop). That is the shape
-// this predicate looks for, on a seat that is being stopped: the seat gave the
-// claim up, its stop releases it (releaseHeldForStop), and a stop that does
-// not land is the drain reminder's and the stop escalation's to report. So
-// while the seat's stop is pending such a claim is not counted
-// (pendingStopReleases): the seat is not nudged to execute it, the claim is
-// not reported stalled, and no second drain is requested.
+// A seat's drain-ack leaves each unexecuted claim in progress and assigned,
+// marked gc.release_on_stop, until the seat's runtime is confirmed stopped
+// (holdDrainAckClaimsForStop). That is the shape this predicate looks for, on
+// a seat that is being stopped: the seat gave the claim up, its stop releases
+// it (releaseHeldForStop), and a stop that does not land is the drain
+// reminder's and the stop escalation's to report. So while the seat's stop is
+// pending such a claim is not counted (pendingStopReleases): the seat is not
+// nudged to execute it, the claim is not reported stalled, and no second
+// drain is requested. A pending stop is the stop-pending row state, which
+// both reconcilers write: the legacy one when it parks an acked seat, the v2
+// one when it signals an acked request (A11).
 //
 // Both halves of that condition are needed. The mark alone excludes nothing:
 // an ack the reconciler canceled (a min_active_sessions floor seat, a drain

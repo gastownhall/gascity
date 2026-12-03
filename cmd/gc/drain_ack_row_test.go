@@ -337,15 +337,16 @@ func runDrainAck(t *testing.T, store beads.Store, id string, ack func(drainOps, 
 }
 
 // TestRuntimeDrainAckModeSwitch drives the real entry point (runtimeDrainAck:
-// mode, checkDrainAckRowAt's open and check, the release, the row CAS, the
+// mode, checkDrainAckRowAt's open and check, the claim pass, the row CAS, the
 // env ack) over temp cities. A legacy city, including one naming v2 that this
 // build will not latch, is the frozen pre-E3 drain-ack followed by the read-back
-// of GC_DRAIN_ACK in every case and writes no row. A v2 city releases before the row ack lands and is otherwise
-// the oracle (whose release ran on the unacked row, with the city path and
-// the session name, never the display alias), or refuses with nothing
-// written. Kills: strict-always and legacy-always mode mutants, a legacy row
-// write, a row ack before the release, a release of the wrong city or name,
-// and a refused v2 ack that releases claims, sets env keys or pokes.
+// of GC_DRAIN_ACK in every case and writes no row. A v2 city runs its claim
+// pass before the row ack lands and is otherwise the oracle (whose pass ran on
+// the unacked row, with the city path and the session name, never the display
+// alias), or refuses with nothing written. Kills: strict-always and
+// legacy-always mode mutants, a legacy row write, a row ack before the claim
+// pass, a pass over the wrong city or name, and a refused v2 ack that runs the
+// claim pass, sets env keys or pokes.
 func TestRuntimeDrainAckModeSwitch(t *testing.T) {
 	type ackCase struct {
 		name        string
@@ -448,11 +449,11 @@ func (s *contendedStore) ConditionalWritesResolveTarget() beads.Store { return s
 
 // TestRuntimeDrainAckV2StoreOutcomes runs the v2 flow against a PreWake
 // landing inside UpdateIfMatch and a CAS that loses every attempt (both pass
-// the check, so the release has run; both then refuse with no row ack, env key
-// or poke), and against a store with no conditional writer (a warning, then
-// the pre-E3 ack). Kills: retries that reuse the first decision instead of
-// re-deciding on the fresh row, ignoring a failed commit, and refusing on a
-// writer-less store.
+// the check, so the claim pass has run; both then refuse with no row ack, env
+// key or poke, and say the claims are held, not released), and against a
+// store with no conditional writer (a warning, then the pre-E3 ack). Kills:
+// retries that reuse the first decision instead of re-deciding on the fresh
+// row, ignoring a failed commit, and refusing on a writer-less store.
 func TestRuntimeDrainAckV2StoreOutcomes(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -460,11 +461,11 @@ func TestRuntimeDrainAckV2StoreOutcomes(t *testing.T) {
 		want  string
 		acked bool
 	}{
-		{name: "PreWake inside UpdateIfMatch", want: "held claims released; row ack not written, nothing acknowledged (safe to re-run): GC_INSTANCE_TOKEN does not match", store: func(t *testing.T) (beads.Store, *beads.MemStore, string) {
+		{name: "PreWake inside UpdateIfMatch", want: "held claims stay assigned, marked for the stop; row ack not written, nothing acknowledged (safe to re-run): GC_INSTANCE_TOKEN does not match", store: func(t *testing.T) (beads.Store, *beads.MemStore, string) {
 			mem, row := drainAckRowStore(t)
 			return &preWakeInCASStore{MemStore: mem, t: t}, mem, row.ID
 		}},
-		{name: "persistent contention", want: "held claims released; row ack not written, nothing acknowledged (safe to re-run): conditional write kept losing", store: func(t *testing.T) (beads.Store, *beads.MemStore, string) {
+		{name: "persistent contention", want: "held claims stay assigned, marked for the stop; row ack not written, nothing acknowledged (safe to re-run): conditional write kept losing", store: func(t *testing.T) (beads.Store, *beads.MemStore, string) {
 			mem, row := drainAckRowStore(t)
 			return &contendedStore{Store: mem}, mem, row.ID
 		}},
@@ -493,7 +494,7 @@ func TestRuntimeDrainAckV2StoreOutcomes(t *testing.T) {
 					t.Fatalf("writer-less v2 ack = %+v, want the pre-E3 ack", got)
 				}
 			case got.code != drainAckRefused || !reflect.DeepEqual(got.releases, []string{cityPath + "|worker|" + noRowAck}) || len(got.calls)+got.pokes != 0:
-				t.Fatalf("commit refusal = %+v, want drainAckRefused after one release, with no env write or poke", got)
+				t.Fatalf("commit refusal = %+v, want drainAckRefused after one claim pass, with no env write or poke", got)
 			}
 			if ack := rowAck(t, mem, id); ack != noRowAck {
 				t.Fatalf("row ack = %q, want none", ack)
@@ -526,13 +527,13 @@ func (d orderSpyDrainOps) setDrainAck(sn string) error {
 }
 
 // TestRuntimeDrainAckV2EffectOrder pins CONTRACT v5.7 D5's order with one
-// effect log across the release seam, the row store, the env ack and the
-// poke: check (no writes) → release → row CAS → env ack → poke. A refused
-// check logs nothing, and a release pass that refuses (the seat holds
-// started work, PHASE1-2 §6.5) stops the ack there: no row CAS, no env ack,
-// no poke. (A CAS that loses after the release is
-// TestRuntimeDrainAckV2StoreOutcomes.) Kills: E3 as merged (row CAS before
-// the release), a release before the check, and an ack past a refusal.
+// effect log across the claim-pass seam, the row store, the env ack and the
+// poke: check (no writes) → claim pass → row CAS → env ack → poke. A refused
+// check logs nothing, and a claim pass that refuses (the seat holds started
+// work, PHASE1-2 §6.5) stops the ack there: no row CAS, no env ack, no poke.
+// (A CAS that loses after the pass is TestRuntimeDrainAckV2StoreOutcomes.)
+// Kills: E3 as merged (row CAS before the claim pass), a pass before the
+// check, and an ack past a refusal.
 func TestRuntimeDrainAckV2EffectOrder(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -541,9 +542,9 @@ func TestRuntimeDrainAckV2EffectOrder(t *testing.T) {
 		wantCode int
 		want     []string
 	}{
-		{name: "match", envToken: "tok-a", want: []string{"release worker", "cas", "env", "poke"}},
+		{name: "match", envToken: "tok-a", want: []string{"claims worker", "cas", "env", "poke"}},
 		{name: "refused check", envToken: "tok-old", wantCode: drainAckRefused, want: nil},
-		{name: "release pass refuses", envToken: "tok-a", refusal: "this session holds g-1", wantCode: drainAckRefused, want: []string{"release worker"}},
+		{name: "claim pass refuses", envToken: "tok-a", refusal: "this session holds g-1", wantCode: drainAckRefused, want: []string{"claims worker"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cityPath, _, _ := drainAckCity(t, "v2")
@@ -556,7 +557,7 @@ func TestRuntimeDrainAckV2EffectOrder(t *testing.T) {
 			})
 			drainAckOpenSessionRow = func(string, *config.City, string, string) (beads.Store, string, error) { return store, row.ID, nil }
 			drainAckReleaseHeldClaims = func(_, sessionName string, _ drainAckCaller, _ io.Writer) string {
-				log = append(log, "release "+sessionName)
+				log = append(log, "claims "+sessionName)
 				return tc.refusal
 			}
 			drainAckPokeController = func(string, reconcilekey.Key) error { log = append(log, "poke"); return nil }
@@ -596,24 +597,33 @@ func (s *casReadSpyStore) Get(id string) (beads.Bead, error) {
 
 func (s *casReadSpyStore) ConditionalWritesResolveTarget() beads.Store { return s.Store }
 
-// TestRuntimeDrainAckV2RealReleaseBeforeRowCAS runs the real held-claim
-// release over drainAckCity's file store: an in_progress bead assigned to the
-// row is open and unassigned by the time the row CAS runs, and the ack then
-// lands. Kills: E3 as merged (the claim is still held at the CAS), and a
-// release given the wrong city path or the display alias.
-func TestRuntimeDrainAckV2RealReleaseBeforeRowCAS(t *testing.T) {
+// TestRuntimeDrainAckV2HoldsItsClaimThroughTheRowCAS runs the real claim pass
+// over drainAckCity's file store. By the time the row CAS runs, an
+// in_progress bead assigned to the row is marked gc.release_on_stop, and it is
+// still in progress and assigned to the row, there and once the ack has
+// landed, with no move written on it: the seat's runtime still runs, and the
+// stop effect's confirmed stop is what gives the claim back
+// (TestSimAckedSeatKeepsItsClaimUntilItsStopIsConfirmed). Kills: a v2 ack
+// that releases its claim under a running seat, E3 as merged (the claim is
+// unmarked at the CAS), and a claim pass given the wrong city path or the
+// display alias.
+func TestRuntimeDrainAckV2HoldsItsClaimThroughTheRowCAS(t *testing.T) {
 	cityPath, store, id := drainAckCity(t, "v2")
 	held := mustCreateDrainAckBead(t, store, beads.Bead{Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"}, Title: "claimed, never executed", Type: "task"}, "in_progress", id)
+	// The claim as a fresh handle reads it: its status, its assignee, the
+	// session it is held for, and the session a release moved it from.
+	claim := func() string {
+		got := freshDrainAckRow(t, cityPath, held.ID)
+		return strings.Join([]string{got.Status, got.Assignee, got.Metadata[beadmeta.ReleaseOnStopMetadataKey], got.Metadata[beadmeta.ReleasedFromMetadataKey]}, "|")
+	}
+	heldForTheStop := "in_progress|" + id + "|" + id + "|"
 
 	var atCAS []string
 	original, originalPoke := drainAckOpenSessionRow, drainAckPokeController
 	t.Cleanup(func() { drainAckOpenSessionRow, drainAckPokeController = original, originalPoke })
 	drainAckOpenSessionRow = func(cityPath string, cfg *config.City, sessionName, sessionID string) (beads.Store, string, error) {
 		rowStore, rowID, err := original(cityPath, cfg, sessionName, sessionID)
-		return &casReadSpyStore{Store: rowStore, id: rowID, atCAS: func() {
-			status, assignee := drainAckBeadStatus(t, store, held.ID)
-			atCAS = append(atCAS, status+"|"+assignee)
-		}}, rowID, err
+		return &casReadSpyStore{Store: rowStore, id: rowID, atCAS: func() { atCAS = append(atCAS, claim()) }}, rowID, err
 	}
 	drainAckPokeController = func(string, reconcilekey.Key) error { return nil }
 
@@ -622,11 +632,46 @@ func TestRuntimeDrainAckV2RealReleaseBeforeRowCAS(t *testing.T) {
 	if code := runtimeDrainAck(newDrainOps(runtime.NewFake()), target, false, "tok-a", false, &stdout, &stderr); code != 0 {
 		t.Fatalf("drain-ack = %d, want 0; stderr=%s", code, stderr.String())
 	}
-	if !reflect.DeepEqual(atCAS, []string{"open|"}) {
-		t.Fatalf("held bead at the row CAS = %q, want open and unassigned; stderr=%s", atCAS, stderr.String())
+	if !reflect.DeepEqual(atCAS, []string{heldForTheStop}) {
+		t.Fatalf("held bead at the row CAS = %q, want %q (in progress, assigned to the seat and marked for its stop); stderr=%s", atCAS, heldForTheStop, stderr.String())
 	}
 	if ack := rowAck(t, store, id); !strings.HasPrefix(ack, "3@") {
 		t.Fatalf("row ack = %q, want generation 3", ack)
+	}
+	if got := claim(); got != heldForTheStop {
+		t.Fatalf("held bead after the ack = %q, want %q: the ack released a claim whose seat still runs; stderr=%s", got, heldForTheStop, stderr.String())
+	}
+}
+
+// TestRuntimeDrainAckV2AsksForTheHold: the v2 command runs its claim pass
+// with holdForStop set, as the legacy one does
+// (TestLegacyDrainAckCommandAsksForTheHold), whoever the caller is, and a pass
+// that refuses stops the ack with no row ack written. Kills: a v2 ack whose
+// pass releases at the ack.
+func TestRuntimeDrainAckV2AsksForTheHold(t *testing.T) {
+	for _, operator := range []bool{false, true} {
+		t.Run(map[bool]string{false: "self", true: "operator"}[operator], func(t *testing.T) {
+			cityPath, store, id := drainAckCity(t, "v2")
+			var seen []drainAckCaller
+			original := drainAckReleaseHeldClaims
+			t.Cleanup(func() { drainAckReleaseHeldClaims = original })
+			drainAckReleaseHeldClaims = func(_, _ string, caller drainAckCaller, _ io.Writer) string {
+				seen = append(seen, caller)
+				return "refused, so the test needs no runtime"
+			}
+
+			target := sessionRuntimeTarget{cityPath: cityPath, display: "worker", sessionName: "worker"}
+			var stdout, stderr bytes.Buffer
+			if code := runtimeDrainAck(newDrainOps(runtime.NewFake()), target, operator, "tok-a", false, &stdout, &stderr); code != drainAckRefused {
+				t.Fatalf("drain-ack = %d, want the stubbed refusal %d; stderr=%s", code, drainAckRefused, stderr.String())
+			}
+			if len(seen) != 1 || !seen[0].holdForStop || seen[0].operator != operator {
+				t.Fatalf("the claim pass ran as %+v, want one pass that holds for the stop", seen)
+			}
+			if ack := rowAck(t, store, id); ack != noRowAck {
+				t.Fatalf("row ack = %q after a refused claim pass, want none", ack)
+			}
+		})
 	}
 }
 
@@ -634,13 +679,13 @@ func TestRuntimeDrainAckV2RealReleaseBeforeRowCAS(t *testing.T) {
 // the agent's drain-ack, in a legacy city and in a v2 city, gives back an
 // unexecuted claim with no route into the seat's own lane (run_target = its
 // template) and a routed one as it is; only a claim routed to a lane nothing
-// serves stays assigned. A v2 city gives them back at the ack. A legacy city's
-// ack holds them on the seat, marked gc.release_on_stop, while the seat's
-// runtime still runs, and the release its finalize makes at the confirmed stop
-// gives them back the same way. Kills: drain-ack without the seat's
-// route (the routeless claim kept, the seat asleep holding it), a legacy ack
-// that releases under a running seat, and a release at the stop that drops the
-// seat's route.
+// serves stays assigned. In both cities the ack holds them on the seat, marked
+// gc.release_on_stop, while the seat's runtime still runs, and the release at
+// the confirmed stop gives them back the same way: the legacy finalize's
+// (releaseHeldForStop) and the v2 stop effect's (releaseHeldClaims). Kills:
+// drain-ack without the seat's route (the routeless claim kept, the seat
+// asleep holding it), an ack that releases under a running seat in either
+// city, and a release at the stop that drops the seat's route.
 func TestRuntimeDrainAckReleasesARoutelessClaimInBothModes(t *testing.T) {
 	for _, v2 := range []bool{false, true} {
 		t.Run(map[bool]string{false: "legacy", true: "v2"}[v2], func(t *testing.T) {
@@ -677,39 +722,42 @@ func TestRuntimeDrainAckReleasesARoutelessClaimInBothModes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !v2 {
-				// The legacy ack released nothing: the two claims it gives up are
-				// still the seat's, marked for its stop, and the claim no lane
-				// serves carries no mark.
-				for _, c := range []struct {
-					bead beads.Bead
-					mark string
-				}{{plain, id}, {routed, id}, {ghost, ""}} {
-					got := mustGetBead(t, fresh, c.bead.ID)
-					if got.Status != "in_progress" || got.Assignee != id || got.Metadata[beadmeta.ReleaseOnStopMetadataKey] != c.mark || got.Metadata[beadmeta.RunTargetMetadataKey] != "" {
-						t.Errorf("%s after the legacy ack: status=%q assignee=%q %s=%q run_target=%q, want in_progress, %q, mark %q and no route yet; stderr=%s", c.bead.Title,
-							got.Status, got.Assignee, beadmeta.ReleaseOnStopMetadataKey, got.Metadata[beadmeta.ReleaseOnStopMetadataKey], got.Metadata[beadmeta.RunTargetMetadataKey], id, c.mark, stderr.String())
-					}
+			// The ack released nothing: the two claims it gives up are still
+			// the seat's, marked for its stop, and the claim no lane serves
+			// carries no mark.
+			for _, c := range []struct {
+				bead beads.Bead
+				mark string
+			}{{plain, id}, {routed, id}, {ghost, ""}} {
+				got := mustGetBead(t, fresh, c.bead.ID)
+				if got.Status != "in_progress" || got.Assignee != id || got.Metadata[beadmeta.ReleaseOnStopMetadataKey] != c.mark || got.Metadata[beadmeta.RunTargetMetadataKey] != "" {
+					t.Errorf("%s after the ack: status=%q assignee=%q %s=%q run_target=%q, want in_progress, %q, mark %q and no route yet; stderr=%s", c.bead.Title,
+						got.Status, got.Assignee, beadmeta.ReleaseOnStopMetadataKey, got.Metadata[beadmeta.ReleaseOnStopMetadataKey], got.Metadata[beadmeta.RunTargetMetadataKey], id, c.mark, stderr.String())
 				}
-				// The seat's runtime is stopped: the finalize's release.
-				info, err := sessionFrontDoor(cliSessionStore(fresh, cfg, cityPath)).Get(id)
-				if err != nil {
-					t.Fatal(err)
-				}
+			}
+			// The seat's runtime is stopped: the release its reconciler makes
+			// at the confirmed stop.
+			info, err := sessionFrontDoor(cliSessionStore(fresh, cfg, cityPath)).Get(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v2 {
+				releaseHeldClaims(&closeReleases{legs: testWorkLegs(cityPath, cfg, fresh, nil), cfg: cfg, stderr: &stderr}, info, drainAckRowNow)
+			} else {
 				releaseHeldForStop(testSeatWork(cityPath, cfg, fresh, nil), info, drainAckRowNow, &stderr)
 			}
 			for _, c := range []struct {
-				bead                        beads.Bead
-				status, assignee, runTarget string
+				bead                              beads.Bead
+				status, assignee, runTarget, from string
 			}{
-				{plain, "open", "", "worker"},
-				{routed, "open", "", ""},
-				{ghost, "in_progress", id, ""},
+				{plain, "open", "", "worker", id},
+				{routed, "open", "", "", id},
+				{ghost, "in_progress", id, "", ""},
 			} {
 				got := mustGetBead(t, fresh, c.bead.ID)
-				if got.Status != c.status || got.Assignee != c.assignee || got.Metadata[beadmeta.RunTargetMetadataKey] != c.runTarget {
-					t.Errorf("%s: status=%q assignee=%q run_target=%q, want %q %q %q; stderr=%s", c.bead.Title,
-						got.Status, got.Assignee, got.Metadata[beadmeta.RunTargetMetadataKey], c.status, c.assignee, c.runTarget, stderr.String())
+				if got.Status != c.status || got.Assignee != c.assignee || got.Metadata[beadmeta.RunTargetMetadataKey] != c.runTarget || got.Metadata[beadmeta.ReleasedFromMetadataKey] != c.from {
+					t.Errorf("%s: status=%q assignee=%q run_target=%q %s=%q, want %q %q %q %q; stderr=%s", c.bead.Title,
+						got.Status, got.Assignee, got.Metadata[beadmeta.RunTargetMetadataKey], beadmeta.ReleasedFromMetadataKey, got.Metadata[beadmeta.ReleasedFromMetadataKey], c.status, c.assignee, c.runTarget, c.from, stderr.String())
 				}
 			}
 		})

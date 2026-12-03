@@ -287,11 +287,12 @@ const (
 	// ReleaseOnStopMetadataKey, on a claimed work bead, names the session
 	// (its bead ID) whose drain-ack gave the claim up while its runtime
 	// still ran. The claim stays in_progress and assigned to that session,
-	// so no other session can take it, until the legacy reconciler confirms
-	// the runtime stopped; its finalize then releases the claim under the
-	// drain-ack release's own rule (a claim the seat started since is kept)
-	// and records the move: ReleasedFromMetadataKey (the session's bead ID)
-	// and ReleasedAtMetadataKey (RFC3339, UTC). The mark names its seat, not
+	// so no other session can take it, until the reconciler confirms the
+	// runtime stopped: the legacy reconciler's drain-ack finalize, or the v2
+	// reconciler's stop effect, then releases the claim under the drain-ack
+	// release's own rule (a claim the seat started since is kept) and
+	// records the move: ReleasedFromMetadataKey (the session's bead ID) and
+	// ReleasedAtMetadataKey (RFC3339, UTC). The mark names its seat, not
 	// the work: on a bead assigned to anyone else it means nothing, and
 	// every release clears it (SessionAffinityMetadataKeys). The two record
 	// keys are for people and tools: no dispatch path reads them, and they
