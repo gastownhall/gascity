@@ -300,6 +300,151 @@ func TestIsRunning(t *testing.T) {
 	}
 }
 
+func TestObserveLivenessWithErrorDistinguishesTransportFailureAndZombie(t *testing.T) {
+	t.Run("transport failure is unknown", func(t *testing.T) {
+		fake := newFakeK8sOps()
+		p := newProviderWithOps(fake)
+		addRunningPod(fake, "worker", "worker")
+		fake.setExecResult("worker", []string{"tmux", "has-session", "-t", "main"}, "", errors.New("exec transport failed"))
+		obs, err := p.ObserveLivenessWithError("worker", []string{"codex"})
+		if !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+			t.Fatalf("ObserveLivenessWithError error = %v, want ErrRuntimeUnavailable", err)
+		}
+		if obs.Running || obs.Alive {
+			t.Fatalf("observation = %+v, want unknown zero state", obs)
+		}
+	})
+
+	t.Run("running tmux with dead agent is zombie", func(t *testing.T) {
+		fake := newFakeK8sOps()
+		p := newProviderWithOps(fake)
+		addRunningPod(fake, "worker", "worker")
+		fake.setExecResult("worker", []string{"tmux", "has-session", "-t", "main"}, "", nil)
+		fake.setExecResult("worker", []string{"pgrep", "-f", "codex"}, "", execerr.CodeExitError{Err: errors.New("no process"), Code: 1})
+		obs, err := p.ObserveLivenessWithError("worker", []string{"codex"})
+		if err != nil || !obs.Running || obs.Alive {
+			t.Fatalf("ObserveLivenessWithError = (%+v, %v), want running zombie", obs, err)
+		}
+	})
+}
+
+func TestGetMetaReadsIdentityFromPodEnvironment(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "worker", "worker")
+	fake.pods["worker"].Spec.Containers = []corev1.Container{{
+		Name: "agent",
+		Env: []corev1.EnvVar{
+			{Name: "GC_SESSION_ID", Value: "session-1"},
+			{Name: "GC_INSTANCE_TOKEN", Value: "token-1"},
+			{Name: "GC_RUNTIME_EPOCH", Value: "7"},
+		},
+	}}
+	for key, want := range map[string]string{
+		"GC_SESSION_ID": "session-1", "GC_INSTANCE_TOKEN": "token-1", "GC_RUNTIME_EPOCH": "7",
+	} {
+		got, err := p.GetMeta("worker", key)
+		if err != nil || got != want {
+			t.Errorf("GetMeta(%s) = (%q, %v), want (%q, nil)", key, got, err, want)
+		}
+	}
+	for _, call := range fake.calls {
+		if call.method == "execInPod" {
+			t.Fatal("identity metadata read used tmux exec instead of the pod environment")
+		}
+	}
+}
+
+func TestGetMetaIdentityFallsBackToTmuxEnvironment(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "worker", "worker")
+	fake.pods["worker"].Spec.Containers = []corev1.Container{{Name: "agent"}}
+	fake.setExecResult("worker", []string{"tmux", "show-environment", "-t", tmuxSession, "GC_INSTANCE_TOKEN"}, "GC_INSTANCE_TOKEN=stamped-token\n", nil)
+
+	got, err := p.GetMeta("worker", "GC_INSTANCE_TOKEN")
+	if err != nil || got != "stamped-token" {
+		t.Fatalf("GetMeta(GC_INSTANCE_TOKEN) = (%q, %v), want (stamped-token, nil) from the tmux environment", got, err)
+	}
+	for _, call := range fake.calls {
+		if call.method == "execInPod" && call.pod != "worker" {
+			t.Errorf("identity fallback exec used pod %q, want the serving pod worker", call.pod)
+		}
+	}
+}
+
+func TestGetMetaIdentityPrefersPodSpecOverTmuxEnvironment(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "worker", "worker")
+	fake.pods["worker"].Spec.Containers = []corev1.Container{{
+		Name: "agent",
+		Env:  []corev1.EnvVar{{Name: "GC_INSTANCE_TOKEN", Value: "spec-token"}},
+	}}
+	fake.setExecResult("worker", []string{"tmux", "show-environment", "-t", tmuxSession, "GC_INSTANCE_TOKEN"}, "GC_INSTANCE_TOKEN=tmux-token\n", nil)
+
+	got, err := p.GetMeta("worker", "GC_INSTANCE_TOKEN")
+	if err != nil || got != "spec-token" {
+		t.Fatalf("GetMeta(GC_INSTANCE_TOKEN) = (%q, %v), want (spec-token, nil)", got, err)
+	}
+	for _, call := range fake.calls {
+		if call.method == "execInPod" {
+			t.Fatalf("identity read with a spec value ran exec %v, want none", call.cmd)
+		}
+	}
+}
+
+func TestGetMetaIdentityTmuxFallbackFailureIsUnavailable(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "worker", "worker")
+	fake.pods["worker"].Spec.Containers = []corev1.Container{{Name: "agent"}}
+	cmd := []string{"tmux", "show-environment", "-t", tmuxSession, "GC_INSTANCE_TOKEN"}
+	fake.setExecResult("worker", cmd, "", errors.New("exec transport failed"))
+
+	got, err := p.GetMeta("worker", "GC_INSTANCE_TOKEN")
+	if !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+		t.Fatalf("GetMeta after failed tmux exec = (%q, %v), want ErrRuntimeUnavailable", got, err)
+	}
+
+	fake.setExecResult("worker", cmd, "-GC_INSTANCE_TOKEN", nil)
+	got, err = p.GetMeta("worker", "GC_INSTANCE_TOKEN")
+	if err != nil || got != "" {
+		t.Fatalf("GetMeta with unset tmux key = (%q, %v), want (\"\", nil)", got, err)
+	}
+}
+
+func TestGetMetaUsesTheServingPodForIdentity(t *testing.T) {
+	fake := newFakeK8sOps()
+	p := newProviderWithOps(fake)
+	addRunningPod(fake, "worker", "worker")
+	fake.pods["worker"].Spec.Containers = []corev1.Container{{Name: "agent", Env: []corev1.EnvVar{{Name: "GC_INSTANCE_TOKEN", Value: "live-token"}}}}
+
+	terminating := fake.pods["worker"].DeepCopy()
+	terminating.Name = "worker-terminating"
+	deleting := metav1.Now()
+	terminating.DeletionTimestamp = &deleting
+	terminating.Spec.Containers = []corev1.Container{{Name: "agent", Env: []corev1.EnvVar{{Name: "GC_INSTANCE_TOKEN", Value: "stale-token"}}}}
+	fake.pods[terminating.Name] = terminating
+	addFailedPod(fake, "worker-failed", "worker")
+	fake.pods["worker-failed"].Spec.Containers = []corev1.Container{{Name: "agent", Env: []corev1.EnvVar{{Name: "GC_INSTANCE_TOKEN", Value: "failed-token"}}}}
+
+	got, err := p.GetMeta("worker", "GC_INSTANCE_TOKEN")
+	if err != nil || got != "live-token" {
+		t.Fatalf("GetMeta serving pod identity = (%q, %v), want live-token", got, err)
+	}
+
+	obs, err := p.ObserveLivenessWithError("worker", nil)
+	if err != nil || !obs.Running || !obs.Alive {
+		t.Fatalf("ObserveLivenessWithError = (%+v, %v), want the serving pod", obs, err)
+	}
+	for _, call := range fake.calls {
+		if call.method == "execInPod" && call.pod != "worker" {
+			t.Errorf("liveness exec used pod %q, want worker", call.pod)
+		}
+	}
+}
+
 func TestStop(t *testing.T) {
 	fake := newFakeK8sOps()
 	p := newProviderWithOps(fake)
@@ -973,6 +1118,9 @@ func TestStartTreatsYoungPodWithDeadTmuxAsInitializing(t *testing.T) {
 	}
 	if !errors.Is(err, runtime.ErrSessionInitializing) {
 		t.Errorf("error = %v, want ErrSessionInitializing", err)
+	}
+	if !errors.Is(err, runtime.ErrExistingSessionInitializing) {
+		t.Errorf("error = %v, want ErrExistingSessionInitializing", err)
 	}
 
 	// Must NOT have deleted the pod — it's still initializing.
