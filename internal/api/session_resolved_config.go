@@ -59,7 +59,7 @@ func resolvedSessionConfigForProvider(
 				ResumeCommand: resolved.ResumeCommand,
 				SessionIDFlag: resolved.SessionIDFlag,
 			},
-			Hints: sessionCreateHints(resolved, sessionEnv, mcpServers, programStatusArm),
+			Hints: withOperatorEnv(sessionCreateHints(resolved, sessionEnv, mcpServers, programStatusArm), workspaceEnv, resolved),
 		},
 	})
 }
