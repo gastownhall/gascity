@@ -634,8 +634,13 @@ func TestRuntimeDrainAckV2RealReleaseBeforeRowCAS(t *testing.T) {
 // the agent's drain-ack, in a legacy city and in a v2 city, gives back an
 // unexecuted claim with no route into the seat's own lane (run_target = its
 // template) and a routed one as it is; only a claim routed to a lane nothing
-// serves stays assigned. Kills: drain-ack without the seat's route (the
-// routeless claim kept, the seat asleep holding it).
+// serves stays assigned. A v2 city gives them back at the ack. A legacy city's
+// ack holds them on the seat, marked gc.release_on_stop, while the seat's
+// runtime still runs, and the release its finalize makes at the confirmed stop
+// gives them back the same way. Kills: drain-ack without the seat's
+// route (the routeless claim kept, the seat asleep holding it), a legacy ack
+// that releases under a running seat, and a release at the stop that drops the
+// seat's route.
 func TestRuntimeDrainAckReleasesARoutelessClaimInBothModes(t *testing.T) {
 	for _, v2 := range []bool{false, true} {
 		t.Run(map[bool]string{false: "legacy", true: "v2"}[v2], func(t *testing.T) {
@@ -671,6 +676,27 @@ func TestRuntimeDrainAckReleasesARoutelessClaimInBothModes(t *testing.T) {
 			fresh, err := openCityStoreAtWithConfig(cityPath, cfg)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if !v2 {
+				// The legacy ack released nothing: the two claims it gives up are
+				// still the seat's, marked for its stop, and the claim no lane
+				// serves carries no mark.
+				for _, c := range []struct {
+					bead beads.Bead
+					mark string
+				}{{plain, id}, {routed, id}, {ghost, ""}} {
+					got := mustGetBead(t, fresh, c.bead.ID)
+					if got.Status != "in_progress" || got.Assignee != id || got.Metadata[beadmeta.ReleaseOnStopMetadataKey] != c.mark || got.Metadata[beadmeta.RunTargetMetadataKey] != "" {
+						t.Errorf("%s after the legacy ack: status=%q assignee=%q %s=%q run_target=%q, want in_progress, %q, mark %q and no route yet; stderr=%s", c.bead.Title,
+							got.Status, got.Assignee, beadmeta.ReleaseOnStopMetadataKey, got.Metadata[beadmeta.ReleaseOnStopMetadataKey], got.Metadata[beadmeta.RunTargetMetadataKey], id, c.mark, stderr.String())
+					}
+				}
+				// The seat's runtime is stopped: the finalize's release.
+				info, err := sessionFrontDoor(cliSessionStore(fresh, cfg, cityPath)).Get(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				releaseHeldForStop(testSeatWork(cityPath, cfg, fresh, nil), info, drainAckRowNow, &stderr)
 			}
 			for _, c := range []struct {
 				bead                        beads.Bead
