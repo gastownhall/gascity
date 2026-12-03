@@ -284,7 +284,7 @@ func TestBeadsRoleCheck_ConditionalInclude_UsesCityPath(t *testing.T) {
 	home := setupFakeGitConfig(t)
 	city := makeFakeRepo(t, "")
 	other := makeFakeRepo(t, "")
-	writeConditionalRoleConfig(t, home, "gitdir:"+city+"/", "contributor")
+	writeConditionalRoleConfig(t, home, "gitdir:"+filepath.ToSlash(city)+"/", "contributor")
 
 	c := &BeadsRoleCheck{}
 	// The test process cwd is outside the city; only CityPath can match.
@@ -304,7 +304,7 @@ func TestBeadsRoleCheck_Fix_SkipsRoleSetViaConditionalInclude(t *testing.T) {
 		remote    string
 		condition func(city string) string
 	}{
-		"gitdir":        {"", func(city string) string { return "gitdir:" + city + "/" }},
+		"gitdir":        {"", func(city string) string { return "gitdir:" + filepath.ToSlash(city) + "/" }},
 		"hasconfig_url": {"https://example.com/org/repo.git", func(string) string { return "hasconfig:remote.*.url:https://example.com/**" }},
 	}
 	for name, tc := range cases {

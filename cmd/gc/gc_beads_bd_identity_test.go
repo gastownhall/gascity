@@ -247,12 +247,13 @@ func TestEnsureBeadsRoleReadsEffectiveConfig(t *testing.T) {
 	includeOnly := "[include]\n\tpath = .gitconfig.local\n"
 	contributor := "[beads]\n\trole = contributor\n"
 	cases := []struct {
-		name       string
-		global     string
-		local      string // contents of the included file; empty = no included file
-		repoConfig string // local config of the directory argument; empty = plain directory
-		wantWrite  bool
-		wantWarn   string // substring of the single stderr warning; empty = no warning
+		name         string
+		global       string
+		local        string // contents of the included file; empty = no included file
+		repoConfig   string // local config of the directory argument; empty = plain directory
+		unsearchable bool   // directory argument exists but cannot be entered
+		wantWrite    bool
+		wantWarn     string // substring of the single stderr warning; empty = no warning
 	}{
 		{name: "absent", global: "", wantWrite: true},
 		{name: "direct", global: contributor},
@@ -261,10 +262,14 @@ func TestEnsureBeadsRoleReadsEffectiveConfig(t *testing.T) {
 		{name: "included_whitespace", global: includeOnly, local: "[beads]\n\trole = \" \"\n", wantWarn: "beads.role is blank in git config"},
 		{name: "malformed_repo_config", global: contributor, repoConfig: "not valid\n", wantWarn: "cannot read beads.role"},
 		{name: "blank_repo_override", global: contributor, repoConfig: "[beads]\n\trole =\n", wantWarn: "blank in git config (file:.git/config)"},
+		{name: "unsearchable_dir", global: contributor, unsearchable: true, wantWarn: "cannot read beads.role"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			if tc.unsearchable && os.Geteuid() == 0 {
+				t.Skip("root bypasses directory permissions")
+			}
 			home := t.TempDir()
 			cfg := filepath.Join(home, ".gitconfig")
 			if err := os.WriteFile(cfg, []byte(tc.global), 0o600); err != nil {
@@ -291,7 +296,17 @@ func TestEnsureBeadsRoleReadsEffectiveConfig(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			script := "die() { echo \"$*\" >&2; exit 1; }\n" + fnSrc + "\nensure_beads_role \"$1\"\n"
+			if tc.unsearchable {
+				dir = filepath.Join(home, "city")
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+			}
+			script := "set -e\ndie() { echo \"$*\" >&2; exit 1; }\n" + fnSrc + "\nensure_beads_role \"$1\"\n"
 			// t.TempDir does not stop git from discovering a parent
 			// repository when TMPDIR sits inside one; cap discovery at the
 			// fixture's parent.

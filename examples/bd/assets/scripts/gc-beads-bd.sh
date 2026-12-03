@@ -3095,13 +3095,13 @@ ensure_beads_role() {
             if [ -n "$(printf '%s' "$role" | tr -d '[:space:]')" ]; then
                 return 0
             fi
-            detail=$(cd "$role_dir" 2>/dev/null && git config --includes --show-origin --get beads.role 2>/dev/null | cut -f1)
+            detail=$(cd "$role_dir" 2>/dev/null && git config --includes --show-origin --get beads.role 2>/dev/null | cut -f1) || true
             echo "gc-beads-bd: warning: beads.role is blank in git config (${detail:-unknown location}); beads.role left unchanged" >&2
             return 0
             ;;
         1) ;;
         *)
-            detail=$(cd "$role_dir" 2>&1 && git config --includes --get beads.role 2>&1 | head -n 1)
+            detail=$(cd "$role_dir" 2>&1 && git config --includes --get beads.role 2>&1 | head -n 1) || true
             echo "gc-beads-bd: warning: cannot read beads.role from git config (${detail:-exit status $rc}); beads.role left unchanged" >&2
             return 0
             ;;
