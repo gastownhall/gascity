@@ -291,16 +291,16 @@ func TestRunRalphCheckFailsClosedOnTornDownWorkDir(t *testing.T) {
 		t.Fatalf("runRalphCheck error = %v, want an *UnlaunchableCheckError that holds the step open (ErrControlDriftPending)", err)
 	}
 	// The refusal names the first missing path under the torn-down worktree.
-	if !strings.Contains(err.Error(), cityPath) || !strings.Contains(err.Error(), "no such file or directory") {
+	if !strings.Contains(err.Error(), cityPath) || !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("runRalphCheck error = %q, want it to name the missing path under %q", err, cityPath)
 	}
 }
 
-// TestRunRalphCheckStillErrorsOnMissingScriptInLiveWorkDir guards that the
-// torn-down-worktree tolerance does not over-reach: when gc.work_dir still
-// exists on disk but simply lacks the check script (a real misconfiguration,
-// not a reaped worktree), resolution must still hard-error so the mistake is
-// surfaced instead of silently swallowed.
+// TestRunRalphCheckStillErrorsOnMissingScriptInLiveWorkDir pins that when
+// gc.work_dir exists on disk but lacks the check script, and no copy exists
+// under the store root, runRalphCheck refuses with the typed unlaunchable
+// error (held open on the drift-pending lane) rather than passing or running
+// anything.
 func TestRunRalphCheckStillErrorsOnMissingScriptInLiveWorkDir(t *testing.T) {
 	cityPath := t.TempDir()
 	workDir := filepath.Join(cityPath, "worktrees", "live-task")
@@ -329,8 +329,8 @@ func TestRunRalphCheckStillErrorsOnMissingScriptInLiveWorkDir(t *testing.T) {
 	})
 
 	_, err := runRalphCheck(beadstest.Graph(store), control, subject, 1, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath})
-	if err == nil {
-		t.Fatal("runRalphCheck: want error for a genuinely missing check script under a live worktree, got nil")
+	if !errors.As(err, new(*UnlaunchableCheckError)) || !errors.Is(err, ErrControlDriftPending) {
+		t.Fatalf("runRalphCheck error = %v, want an *UnlaunchableCheckError wrapping ErrControlDriftPending", err)
 	}
 }
 
