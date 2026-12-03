@@ -1526,7 +1526,9 @@ func evalOrderChecks(cityPath string, cfg *config.City, aa []orders.Order, now t
 
 // readOrderCheck reads what a's trigger needs from its stores and the event
 // log, and evaluates it. latestFired, each order's newest order.fired event,
-// lets a cooldown order still inside its interval skip its stores.
+// lets a cooldown order still inside its interval skip its stores. An event
+// order whose every run record is above the event log's head is held, not
+// evaluated (#8567).
 func readOrderCheck(a orders.Order, now time.Time, ep events.Provider, typedStores []beads.OrdersStore, triggerOpts orders.TriggerOptions, latestFired map[string]time.Time) (orders.TriggerResult, error) {
 	frontDoors := orderFrontDoorsForTypedStores(typedStores)
 	baseLastRunFn := orders.LastRunAcross(frontDoors)
@@ -1549,9 +1551,12 @@ func readOrderCheck(a orders.Order, now time.Time, ep events.Provider, typedStor
 	}
 	cursorFn := orders.CursorAcross(frontDoors)
 	if a.Trigger == "event" {
-		cursor, err := bdCursorAcrossStores(a.ScopedName(), rawOrderStores(typedStores)...)
+		cursor, stale, err := bdCursorAcrossStores(a.ScopedName(), ep, rawOrderStores(typedStores)...)
 		if err != nil {
 			return orders.TriggerResult{}, fmt.Errorf("reading event cursor for %s: %w", a.ScopedName(), err)
+		}
+		if stale {
+			return orders.TriggerResult{Due: false, Reason: "event: every run-record seq is above the event log head (log reset?); holding"}, nil
 		}
 		start, err := orders.CheckEventStart(ep, cursor)
 		if err != nil {
