@@ -68,13 +68,58 @@ func remapControllerPathToPod(val, ctrlCity string) string {
 	return val
 }
 
+func remapRigRootToPod(val, ctrlCity string) string {
+	val = strings.TrimSpace(val)
+	ctrlCity = strings.TrimSpace(ctrlCity)
+	if val == "" || ctrlCity == "" {
+		return val
+	}
+	if !filepath.IsAbs(ctrlCity) {
+		if abs, err := filepath.Abs(ctrlCity); err == nil {
+			ctrlCity = abs
+		}
+	}
+	if !filepath.IsAbs(val) {
+		val = filepath.Join(ctrlCity, val)
+	}
+	val, err := filepath.Abs(val)
+	if err != nil {
+		return val
+	}
+	ctrlCity = filepath.Clean(ctrlCity)
+	val = filepath.Clean(val)
+	rel, err := filepath.Rel(ctrlCity, val)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return val
+	}
+	return filepath.Clean(filepath.Join(podWorkspaceRoot, rel))
+}
+
 // projectedPodWorkDir maps the controller-side WorkDir onto its pod-side path.
 // For a pool or workflow worker this is a per-bead directory
 // (<rig>/<beadID>-<slug>) that does not exist until the entrypoint creates it.
 func projectedPodWorkDir(cfg runtime.Config) string {
+	return projectedPodWorkDirForCity(controllerCityPath(cfg.Env), cfg.WorkDir)
+}
+
+func projectedPodWorkDirForCity(ctrlCity, workDir string) string {
 	podWorkDir := podWorkspaceRoot
-	ctrlCity := controllerCityPath(cfg.Env)
-	if rel, ok := relativeCityWorkDir(ctrlCity, cfg.WorkDir); ok {
+	ctrlCity = strings.TrimSpace(ctrlCity)
+	if ctrlCity == "" || workDir == "" {
+		return podWorkDir
+	}
+	cityRoot, err := filepath.Abs(ctrlCity)
+	if err != nil {
+		return podWorkDir
+	}
+	if !filepath.IsAbs(workDir) {
+		workDir = filepath.Join(cityRoot, workDir)
+	}
+	workDir, err = filepath.Abs(workDir)
+	if err != nil {
+		return podWorkDir
+	}
+	if rel, ok := relativeCityWorkDir(cityRoot, workDir); ok {
 		podWorkDir = path.Join(podWorkspaceRoot, filepath.ToSlash(rel))
 	}
 	return podWorkDir
@@ -364,6 +409,15 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 		}
 	}
 
+	rigProjectionMarker := ""
+	if strings.TrimSpace(cfg.Env["GC_RIG"]) != "" {
+		var nonce [16]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return nil, fmt.Errorf("creating rig projection readiness marker: %w", err)
+		}
+		rigProjectionMarker = "/tmp/gc-rig-projection-ready-" + hex.EncodeToString(nonce[:])
+	}
+
 	// Pod entrypoint: wait for workspace ready → pre_start → tmux → keepalive.
 	// Each pre_start command is base64-encoded and decoded at runtime to prevent
 	// shell metacharacter injection from user-supplied commands.
@@ -415,6 +469,9 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 		storeReadyMarker = "/tmp/gc-store-ready-" + hex.EncodeToString(nonce[:])
 		wsWait = fmt.Sprintf("while [ ! -f %s ]; do sleep 0.5; done; ", shellquote.Quote(storeReadyMarker))
 	}
+	if rigProjectionMarker != "" {
+		wsWait += fmt.Sprintf("while [ ! -f %s ]; do sleep 0.5; done; ", shellquote.Quote(rigProjectionMarker))
+	}
 
 	// The pod spec's WorkingDir names the workspace root, because the kubelet
 	// chdirs into it before this command runs and a per-bead workDir does not
@@ -458,6 +515,9 @@ func buildPod(name string, cfg runtime.Config, p *Provider) (*corev1.Pod, error)
 	// environment and the launch re-exports them), can run storage genesis
 	// before the on-disk record exists.
 	env = append(env, remoteStageEnv(p.cityName, controllerCityPath(cfg.Env))...)
+	if rigProjectionMarker != "" {
+		env = append(env, corev1.EnvVar{Name: "GC_RIG_PROJECTION_MARKER", Value: rigProjectionMarker})
+	}
 
 	// Build volume mounts for the main container.
 	// When prebaked, skip the ws EmptyDir — it would shadow baked image content.
@@ -685,16 +745,17 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 	// GC_DOLT_MANAGED_LOCAL marks a controller-local target, which
 	// projectedPodDoltEnv rewrites to the in-cluster service.
 	skip := map[string]bool{
-		"GC_BEADS":               true,
-		"GC_SESSION":             true,
-		"GC_EVENTS":              true,
-		"GC_K8S_DOLT_HOST":       true,
-		"GC_K8S_DOLT_PORT":       true,
-		"GC_DOLT_HOST":           true,
-		"GC_DOLT_PORT":           true,
-		"GC_DOLT_MANAGED_LOCAL":  true,
-		"BEADS_DOLT_SERVER_HOST": true,
-		"BEADS_DOLT_SERVER_PORT": true,
+		"GC_BEADS":                 true,
+		"GC_RIG_PROJECTION_MARKER": true,
+		"GC_SESSION":               true,
+		"GC_EVENTS":                true,
+		"GC_K8S_DOLT_HOST":         true,
+		"GC_K8S_DOLT_PORT":         true,
+		"GC_DOLT_HOST":             true,
+		"GC_DOLT_PORT":             true,
+		"GC_DOLT_MANAGED_LOCAL":    true,
+		"BEADS_DOLT_SERVER_HOST":   true,
+		"BEADS_DOLT_SERVER_PORT":   true,
 	}
 	for key := range cfgEnv {
 		if strings.HasPrefix(key, "GC_K8S_CITY_") {
@@ -722,7 +783,9 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 			val = podRuntimeDir
 		case "GC_CONTROL_DISPATCHER_TRACE_DEFAULT", "GC_PACK_STATE_DIR":
 			val = projectControllerRuntimePathToPod(val, ctrlCity, ctrlRuntimeDir, podRuntimeDir)
-		case "GC_STORE_ROOT", "GC_BEADS_SCOPE_ROOT", "GC_RIG_ROOT", "BEADS_DIR", "GT_ROOT", "GC_PACK_DIR":
+		case "GC_RIG_ROOT":
+			val = remapRigRootToPod(val, ctrlCity)
+		case "GC_STORE_ROOT", "GC_BEADS_SCOPE_ROOT", "BEADS_DIR", "GT_ROOT", "GC_PACK_DIR":
 			val = remapControllerPathToPod(val, ctrlCity)
 		}
 		env = append(env, corev1.EnvVar{Name: k, Value: val})
@@ -800,6 +863,18 @@ func validateSecretProjection(secretEnv []runtime.K8sSecretEnv, secretMounts []r
 		seenMount[projection.MountPath] = struct{}{}
 	}
 	return nil
+}
+
+func podEnvValue(pod *corev1.Pod, name string) string {
+	if pod == nil || len(pod.Spec.Containers) == 0 {
+		return ""
+	}
+	for _, env := range pod.Spec.Containers[0].Env {
+		if env.Name == name {
+			return env.Value
+		}
+	}
+	return ""
 }
 
 // needsStaging returns true if the session config requires file staging
