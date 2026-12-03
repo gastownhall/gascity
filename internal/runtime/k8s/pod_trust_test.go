@@ -65,6 +65,9 @@ func TestPodClaudeTrustBeforeLaunch(t *testing.T) {
 				t.Fatal(err)
 			}
 			fixture.bindContainerEnv(t, pod.Spec.Containers[0].Env)
+			if tc.prebaked {
+				fixture.releaseStoreGate(t, pod)
+			}
 			// Map container mounts and the image home to owned paths before
 			// running the real generated shell and launch file.
 			args := append([]string(nil), pod.Spec.Containers[0].Args...)
@@ -110,6 +113,7 @@ func checkPodUnpreparedLaunch(t *testing.T, run podTrustRunner, command string, 
 		t.Fatal(err)
 	}
 	fixture.bindContainerEnv(t, pod.Spec.Containers[0].Env)
+	fixture.releaseStoreGate(t, pod)
 	args := append([]string(nil), pod.Spec.Containers[0].Args...)
 	args[0] = fixture.remap(args[0])
 	if out, err := run(fixture, args, fixture.workspace, false); err != nil {
@@ -228,10 +232,10 @@ func TestPodTrustProbe(_ *testing.T) {
 }
 
 type podTrustFixture struct {
-	existing                                                      bool
-	workspace, workDir, home, secret, bin, statePath, credentials string
-	original                                                      map[string]any
-	environment                                                   []string
+	existing                                                               bool
+	workspace, workDir, home, secret, bin, markers, statePath, credentials string
+	original                                                               map[string]any
+	environment                                                            []string
 }
 
 func newPodTrustFixture(t *testing.T, rel string, existing bool) podTrustFixture {
@@ -242,11 +246,12 @@ func newPodTrustFixture(t *testing.T, rel string, existing bool) podTrustFixture
 	}
 	f := podTrustFixture{
 		workspace: filepath.Join(base, "workspace"), home: filepath.Join(base, "home"),
-		secret: filepath.Join(base, "secret"), bin: filepath.Join(base, "bin"), existing: existing,
+		secret: filepath.Join(base, "secret"), bin: filepath.Join(base, "bin"),
+		markers: filepath.Join(base, "markers"), existing: existing,
 	}
 	f.workDir = filepath.Join(f.workspace, rel)
 	f.statePath = filepath.Join(f.home, ".claude", ".claude.json")
-	for _, dir := range []string{f.workspace, f.home, f.secret, f.bin, filepath.Dir(f.statePath)} {
+	for _, dir := range []string{f.workspace, f.home, f.secret, f.bin, f.markers, filepath.Dir(f.statePath)} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -284,7 +289,22 @@ func newPodTrustFixture(t *testing.T, rel string, existing bool) podTrustFixture
 }
 
 func (f podTrustFixture) remap(value string) string {
-	return strings.NewReplacer("/workspace", f.workspace, "/tmp/claude-secret", f.secret, "/home/gcagent", f.home).Replace(value)
+	return strings.NewReplacer("/workspace", f.workspace, "/tmp/claude-secret", f.secret, "/home/gcagent", f.home,
+		"/tmp/gc-store-ready-", filepath.Join(f.markers, "gc-store-ready-")).Replace(value)
+}
+
+// releaseStoreGate opens the gate a prebaked entrypoint holds until the
+// controller has verified the store and touched its marker. These tests own the
+// launch after that gate, so they release it as the controller does.
+func (f podTrustFixture) releaseStoreGate(t *testing.T, pod *corev1.Pod) {
+	t.Helper()
+	marker := pod.Annotations[storeReadyMarkerAnnotation]
+	if marker == "" {
+		t.Fatal("prebaked pod carries no store-ready marker annotation")
+	}
+	if err := os.WriteFile(f.remap(marker), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (f *podTrustFixture) bindContainerEnv(t *testing.T, vars []corev1.EnvVar) {
