@@ -87,12 +87,15 @@ establish_log_dir() {
 # prune_expired_logs removes direct regular files older than the retention
 # window from log_dir and reports how many it removed on stdout. A find or
 # deletion failure returns non-zero, which is reported as a housekeeping
-# failure.
+# failure. Concurrent wrappers share log_dir, so another run can remove an
+# expired log after this find has read its name but before it stats it;
+# -ignore_readdir_race (GNU and BSD find) counts that file as gone instead
+# of failing the prune with "No such file or directory".
 prune_expired_logs() {
   local removed_marks
   # find hands each path to the helper as its own argument, so a filename
   # containing a newline can never be split into a second, outside path.
-  removed_marks="$(find "$log_dir" -maxdepth 1 -type f -mmin +"$log_retention_minutes" \
+  removed_marks="$(find "$log_dir" -ignore_readdir_race -maxdepth 1 -type f -mmin +"$log_retention_minutes" \
     -exec sh -c 'rc=0; for p; do if rm -f -- "$p"; then printf x; else rc=1; fi; done; exit "$rc"' sh {} +)" || return 1
   printf '%s\n' "${#removed_marks}"
 }

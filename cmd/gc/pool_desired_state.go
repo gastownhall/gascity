@@ -112,16 +112,15 @@ func beadPriorityRank(p int) int {
 var legacyWorkDirNoticeSeen sync.Map // work bead ID -> struct{}
 
 // worktreeSpecForBead reconstructs the exact single-owner verification input
-// from metadata published after gc worktree ensure succeeds. A work_dir with
-// incomplete or conflicting evidence is an error, never permission to launch
-// a session into an unverified directory.
+// from metadata published after gc worktree ensure succeeds. When the bead
+// carries ownership evidence, a work_dir with incomplete evidence or with
+// disagreeing gc.work_dir and work_dir spellings is an error, never permission
+// to launch a session into an unverified directory. A bead with no ownership
+// evidence, or only gc.work_branch, is treated as unmanaged (nil, nil) even
+// when its two work_dir spellings disagree.
 func worktreeSpecForBead(bead beads.Bead, storeRef string) (*worktree.Spec, error) {
 	canonicalPath := strings.TrimSpace(bead.Metadata[beadmeta.WorkDirMetadataKey])
 	legacyPath := strings.TrimSpace(bead.Metadata[beadmeta.LegacyWorkDirMetadataKey])
-	if canonicalPath != "" && legacyPath != "" && canonicalPath != legacyPath {
-		return nil, fmt.Errorf("work bead %s has conflicting %s=%q and %s=%q",
-			bead.ID, beadmeta.WorkDirMetadataKey, canonicalPath, beadmeta.LegacyWorkDirMetadataKey, legacyPath)
-	}
 	path := canonicalPath
 	pathKey := beadmeta.WorkDirMetadataKey
 	if path == "" {
@@ -154,6 +153,27 @@ func worktreeSpecForBead(bead beads.Bead, storeRef string) (*worktree.Spec, erro
 			present = append(present, item.key)
 		}
 	}
+	if canonicalPath != "" && legacyPath != "" && canonicalPath != legacyPath {
+		unpublished := len(missing) == len(values) ||
+			(len(present) == 1 && present[0] == beadmeta.WorkBranchMetadataKey)
+		if !unpublished {
+			return nil, fmt.Errorf("work bead %s has conflicting %s=%q and %s=%q",
+				bead.ID, beadmeta.WorkDirMetadataKey, canonicalPath, beadmeta.LegacyWorkDirMetadataKey, legacyPath)
+		}
+		// Two disagreeing paths are only two competing ownership claims when
+		// the bead published ownership evidence. Without it (none of the nine
+		// keys, or only the hook claim's gc.work_branch stamp) both are
+		// observability stamps: a non-pool session's stampRunSessionIdentity
+		// rewrites gc.work_dir to its own cwd and leaves the creator's
+		// work_dir in place. Treat the bead as unmanaged, as the shapes below
+		// are, instead of failing closed on every tick when it routes back to
+		// a pool.
+		if _, dup := legacyWorkDirNoticeSeen.LoadOrStore(bead.ID, struct{}{}); !dup {
+			log.Printf("worktreeSpecForBead: work bead %s has conflicting %s=%q and %s=%q with no worktree ownership metadata; treating as unmanaged",
+				bead.ID, beadmeta.WorkDirMetadataKey, canonicalPath, beadmeta.LegacyWorkDirMetadataKey, legacyPath)
+		}
+		return nil, nil
+	}
 	if len(missing) == len(values) {
 		// A bead carrying work_dir without any ownership evidence is not
 		// incomplete evidence -- it never claimed to publish any. Recipe steps
@@ -184,7 +204,7 @@ func worktreeSpecForBead(bead beads.Bead, storeRef string) (*worktree.Spec, erro
 	}
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("work bead %s has %s=%q but is missing %s",
-			bead.ID, beadmeta.WorkDirMetadataKey, path, missing[0])
+			bead.ID, pathKey, path, missing[0])
 	}
 	// The bead's own gc.root_store_ref is the canonical spelling
 	// ("city:<name>", "rig:<name>") and is what the creating side recorded in
@@ -198,7 +218,7 @@ func worktreeSpecForBead(bead beads.Bead, storeRef string) (*worktree.Spec, erro
 		resolvedStoreRef = strings.TrimSpace(storeRef)
 	}
 	if resolvedStoreRef == "" {
-		return nil, fmt.Errorf("work bead %s has %s=%q but no store reference", bead.ID, beadmeta.WorkDirMetadataKey, path)
+		return nil, fmt.Errorf("work bead %s has %s=%q but no store reference", bead.ID, pathKey, path)
 	}
 	return &worktree.Spec{
 		RepoDir:    strings.TrimSpace(bead.Metadata[beadmeta.WorktreeRepoMetadataKey]),
@@ -332,7 +352,7 @@ func computePoolDesiredStatesAt(
 	decisionTime time.Time,
 	trace *sessionReconcilerTraceCycle,
 ) []PoolDesiredState {
-	return computePoolDesiredStatesParkedAt(cfg, assignedWorkBeads, sessionInfos, scaleCheckCounts, scaleCheckDemand, decisionTime, nil, trace)
+	return computePoolDesiredStatesParkedAt(cfg, assignedWorkBeads, nil, sessionInfos, scaleCheckCounts, scaleCheckDemand, decisionTime, nil, trace)
 }
 
 // computePoolDesiredStatesParkedAt is computePoolDesiredStatesAt with the
@@ -340,9 +360,16 @@ func computePoolDesiredStatesAt(
 // Parked, accepted outside the nested caps (it takes no headroom from
 // anything, floors included) and left out of the pool's demand count. A seat
 // is parked here only when every request it makes is an open pin.
+//
+// ready is the store-scoped wake-demand readiness of assignedWorkBeads,
+// index-aligned (readyAssignedFlagsForBeads). A nil slice means the caller
+// already supplied actionable work. A non-nil slice is authoritative: an open
+// bead whose flag is false or missing is not proven ready, so it cannot plan a
+// clean session for a wake_mode="fresh" agent's asleep assignee.
 func computePoolDesiredStatesParkedAt(
 	cfg *config.City,
 	assignedWorkBeads []beads.Bead,
+	ready []bool,
 	sessionInfos []sessionpkg.Info,
 	scaleCheckCounts map[string]int,
 	scaleCheckDemand map[string]scaleCheckDemand,
@@ -463,6 +490,15 @@ func computePoolDesiredStatesParkedAt(
 				// agents with unset or wake_mode="resume" are unaffected.
 				// (gastownhall/gascity#4849)
 				if agent.EffectiveWakeMode() == "fresh" && asleepSessionBeadIDs[sessionBeadID] {
+					// Open work without a store-scoped readiness proof (a
+					// blocked continuation step, say) is not demand: a clean
+					// session could not claim it and would drain and respawn
+					// every tick. Skip before reserving the template's wake
+					// slot so a later ready bead can still take it.
+					// (gastownhall/gascity#8172)
+					if wb.Status == "open" && ready != nil && (w >= len(ready) || !ready[w]) {
+						continue
+					}
 					if _, ok := wakeRequestedTemplates[template]; ok {
 						continue
 					}
