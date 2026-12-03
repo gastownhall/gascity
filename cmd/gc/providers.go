@@ -71,6 +71,9 @@ func sessionProviderContextForCity(cfg *config.City, cityPath, providerOverride 
 	if ctx.providerName == "" {
 		ctx.providerName = cfg.Session.Provider
 	}
+	if ctx.providerName == "" {
+		ctx.providerName = sessionProviderRuntimeDefault
+	}
 	return ctx
 }
 
@@ -94,16 +97,18 @@ func tmuxConfigFromSession(sc config.SessionConfig, cityName, cityPath string) s
 	}
 	// Every city's leaf gets the shadow sink; the leaf hands it out only
 	// while its live switch is shadow (a reload publishes the switch to a
-	// leaf it keeps), so off and on record nothing.
+	// leaf it keeps), so off and on record nothing. A short-lived process
+	// records only the sessions it decides for (programShadowDecideFor).
 	var comparisons runtime.ProgramStatusComparisonSink
-	var followUps func() bool
+	var enabled, followUps func() bool
 	var work func() func()
 	if cityPath != "" {
-		comparisons = programStatusShadowSink(cityPath)
-		followUps, work = programShadowFollowUps, programShadowBeginWork
+		comparisons = programShadowScoped(programStatusShadowSink(cityPath))
+		enabled, followUps, work = programShadowRecording, programShadowFollowUps, programShadowBeginWork
 	}
 	return sessiontmux.Config{
 		ComparisonSink:      comparisons,
+		ComparisonEnabled:   enabled,
 		ComparisonFollowUps: followUps,
 		ComparisonWork:      work,
 		SetupTimeout:        sc.SetupTimeoutDuration(),
@@ -196,7 +201,12 @@ func resolveWorkerSpec(cfg *config.City, spec runtime.WorkerSpec, sc config.Sess
 	if err != nil {
 		return nil, err
 	}
-	return reg.New(spec.Runtime, sc, cityName, cityPath)
+	sp, err := reg.New(spec.Runtime, sc, cityName, cityPath)
+	if err != nil {
+		return nil, err
+	}
+	configureProcessTableScan(sp, cfg)
+	return sp, nil
 }
 
 func isLegacyT3BridgeExecScript(script string) bool {
@@ -923,10 +933,13 @@ func newMailProviderNamedWithSessionStore(v string, msgStore, sessStore beads.St
 	case "fail":
 		return mail.NewFailFake()
 	default:
+		// The callers resolved each store for its class; the handles carry that
+		// class to beadmail.
+		msg, sess := beads.MailStore{Store: msgStore}, beads.SessionStore{Store: sessStore}
 		if cached {
-			return beadmail.NewCachedWithStores(msgStore, sessStore)
+			return beadmail.NewCachedWithStores(msg, sess)
 		}
-		return beadmail.NewWithStores(msgStore, sessStore)
+		return beadmail.NewWithStores(msg, sess)
 	}
 }
 
@@ -1087,10 +1100,9 @@ var (
 // rest of the process, silently disabling the very telemetry this path exists
 // to carry. The next factory construction retries.
 //
-// Wiring this recorder live has one visible side effect on the CLI path:
-// worker's operation telemetry re-enriches session identity after a runtime
-// mutation, so EnrichInfo now issues a trailing IsRunning probe that callers
-// (and tests) see after Start/Stop.
+// Wiring this recorder live adds no provider call: worker's operation telemetry
+// names the session from the persisted record alone, so callers (and tests) see
+// the same provider calls after Start/Stop with or without it.
 func cliFactoryEventsRecorder(cityPath string, cfg *config.City) events.Recorder {
 	cityPath = strings.TrimSpace(cityPath)
 	if cityPath == "" {
@@ -1423,8 +1435,8 @@ func k8sProviderFromSession(cfg config.K8sConfig, cityName string) (runtime.Prov
 
 // newSeamBackedK8sProvider keeps provider construction behind the same narrow
 // seam for builtin and hybrid routing, and lets wiring tests verify the exact
-// projections and city name passed to the K8s provider without creating a
-// cluster client.
+// pod identity, projections and city name passed to the K8s provider without
+// creating a cluster client.
 var newSeamBackedK8sProvider = func(podSecurity sessionk8s.PodSecurityConfig, secretEnv []runtime.K8sSecretEnv, secretMounts []runtime.K8sSecretMount, cityName string) (runtime.Provider, error) {
 	return sessionk8s.NewSeamBackedWithConfig(podSecurity, secretEnv, secretMounts, sessionk8s.WithCityName(cityName))
 }

@@ -109,6 +109,33 @@ func TestNewSessionProviderForCityByName_ExecPrefixUsesExecProvider(t *testing.T
 	assertProviderPkg(t, sp, "exec")
 }
 
+// Kills (PAR-EXEC §13.5 13): an exec provider built without the city it
+// serves, by the exec: prefix or as a pack runtime.
+func TestExecProvidersCarryTheirCity(t *testing.T) {
+	script := writeRPPScript(t, `case "$1" in get-meta) echo "$GC_EXEC_CITY_NAME|$GC_EXEC_CITY_PATH" ;; *) exit 2 ;; esac
+`)
+	cityPath := t.TempDir()
+	byPrefix, err := newSessionProviderForCityByName(nil, "exec:"+script, config.SessionConfig{}, "alpha", cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := runtimeRegistryForCity(&config.City{Runtimes: map[string]config.DiscoveredRuntime{
+		"cloudpack": {Name: "cloudpack", Command: script, PackName: "cloud", PackDir: filepath.Dir(script)},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byPack, err := reg.New("cloudpack", config.SessionConfig{}, "alpha", cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, sp := range map[string]runtime.Provider{"exec:": byPrefix, "pack": byPack} {
+		if v, err := sp.GetMeta("s", "k"); v != "alpha|"+cityPath || err != nil {
+			t.Errorf("%s: the script saw %q, %v; want alpha|%s", name, v, err, cityPath)
+		}
+	}
+}
+
 func TestNewSessionProviderForCityByName_SSHPrefixUsesSSHProvider(t *testing.T) {
 	sp, err := newSessionProviderForCityByName(nil, "ssh:gcagent@host:2222", config.SessionConfig{}, "city", t.TempDir())
 	if err != nil {
@@ -462,16 +489,86 @@ func TestRuntimeRegistryACPConfigCarriesCancelTimeout(t *testing.T) {
 	}
 }
 
+func TestK8sSecretProjectionChanged(t *testing.T) {
+	city := func(env []config.K8sSecretEnv, mounts []config.K8sSecretMount) *config.City {
+		return &config.City{Session: config.SessionConfig{K8s: config.K8sConfig{SecretEnv: env, SecretMounts: mounts}}}
+	}
+	env := []config.K8sSecretEnv{{Name: "SERVICE_TOKEN", Secret: "service-auth", Key: "token"}}
+	otherEnv := []config.K8sSecretEnv{{Name: "SERVICE_TOKEN", Secret: "service-auth", Key: "rotated"}}
+	mounts := []config.K8sSecretMount{{Secret: "service-files", MountPath: "/run/service"}}
+	otherMounts := []config.K8sSecretMount{{Secret: "service-files", MountPath: "/run/other"}}
+	for _, tc := range []struct {
+		name           string
+		oldCfg, newCfg *config.City
+		provider       string
+		want           bool
+	}{
+		{name: "nil configs", oldCfg: nil, newCfg: nil, provider: "k8s", want: false},
+		{name: "same lists", oldCfg: city(env, mounts), newCfg: city(env, mounts), provider: "k8s", want: false},
+		{name: "env changed under k8s", oldCfg: city(env, mounts), newCfg: city(otherEnv, mounts), provider: "k8s", want: true},
+		{name: "mounts changed under hybrid", oldCfg: city(env, mounts), newCfg: city(env, otherMounts), provider: "hybrid", want: true},
+		{name: "lists changed under tmux", oldCfg: city(env, mounts), newCfg: city(otherEnv, otherMounts), provider: "tmux", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := k8sSecretProjectionChanged(tc.oldCfg, tc.newCfg, tc.provider); got != tc.want {
+				t.Errorf("k8sSecretProjectionChanged = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestK8sPodIdentityChanged(t *testing.T) {
+	city := func(runAsUser, runAsGroup, fsGroup *int64) *config.City {
+		return &config.City{Session: config.SessionConfig{K8s: config.K8sConfig{RunAsUser: runAsUser, RunAsGroup: runAsGroup, FSGroup: fsGroup}}}
+	}
+	id := func(v int64) *int64 { return &v }
+	for _, tc := range []struct {
+		name           string
+		oldCfg, newCfg *config.City
+		provider       string
+		want           bool
+	}{
+		{name: "nil configs", oldCfg: nil, newCfg: nil, provider: "k8s", want: false},
+		{name: "same values", oldCfg: city(id(23456), id(0), id(34567)), newCfg: city(id(23456), id(0), id(34567)), provider: "k8s", want: false},
+		{name: "both unset", oldCfg: city(nil, nil, nil), newCfg: city(nil, nil, nil), provider: "k8s", want: false},
+		{name: "unset to set under k8s", oldCfg: city(nil, nil, nil), newCfg: city(id(23456), nil, nil), provider: "k8s", want: true},
+		{name: "explicit zero group added under k8s", oldCfg: city(nil, nil, nil), newCfg: city(nil, id(0), nil), provider: "k8s", want: true},
+		{name: "value changed under hybrid", oldCfg: city(nil, nil, id(34567)), newCfg: city(nil, nil, id(45678)), provider: "hybrid", want: true},
+		{name: "changed under tmux", oldCfg: city(nil, nil, nil), newCfg: city(id(23456), id(2000), id(34567)), provider: "tmux", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := k8sPodIdentityChanged(tc.oldCfg, tc.newCfg, tc.provider); got != tc.want {
+				t.Errorf("k8sPodIdentityChanged = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	oldUID, newUID := int64(23456), int64(34567)
+	oldCfg := city(&oldUID, nil, nil)
+	newCfg := city(&newUID, nil, nil)
+	if !sessionProviderRebuildNeeded(oldCfg, newCfg, "k8s", "k8s") {
+		t.Error("sessionProviderRebuildNeeded = false for a run_as_user-only change under k8s, want true")
+	}
+	if got, want := providerSwapSummaryFor(oldCfg, newCfg, "k8s", "k8s", false), "pod identity changed"; !strings.Contains(got, want) {
+		t.Errorf("providerSwapSummaryFor = %q, want it to contain %q", got, want)
+	}
+}
+
 func TestK8sSecretProjectionReachesBuiltinAndHybridProviders(t *testing.T) {
 	oldConstructor := newSeamBackedK8sProvider
 	t.Cleanup(func() { newSeamBackedK8sProvider = oldConstructor })
 
 	wantEnv := []runtime.K8sSecretEnv{{Name: "SERVICE_TOKEN", Secret: "service-auth", Key: "token"}}
 	wantMounts := []runtime.K8sSecretMount{{Secret: "service-files", MountPath: "/run/service"}}
-	wantUser, wantGroup, wantFSGroup := int64(1234), int64(2345), int64(3456)
 	var calls int
-	newSeamBackedK8sProvider = func(security sessionk8s.PodSecurityConfig, env []runtime.K8sSecretEnv, mounts []runtime.K8sSecretMount, cityName string) (runtime.Provider, error) {
+	runAsUser, runAsGroup, fsGroup := int64(12345), int64(2000), int64(1001)
+	newSeamBackedK8sProvider = func(podSecurity sessionk8s.PodSecurityConfig, env []runtime.K8sSecretEnv, mounts []runtime.K8sSecretMount, cityName string) (runtime.Provider, error) {
 		calls++
+		if podSecurity.RunAsUser == nil || *podSecurity.RunAsUser != runAsUser ||
+			podSecurity.RunAsGroup == nil || *podSecurity.RunAsGroup != runAsGroup ||
+			podSecurity.FSGroup == nil || *podSecurity.FSGroup != fsGroup {
+			t.Errorf("K8s constructor call %d pod security = %#v, want run_as_user %d, run_as_group %d, fs_group %d", calls, podSecurity, runAsUser, runAsGroup, fsGroup)
+		}
 		if cityName != "city" {
 			t.Errorf("K8s constructor call %d city name = %q, want city", calls, cityName)
 		}
@@ -481,16 +578,15 @@ func TestK8sSecretProjectionReachesBuiltinAndHybridProviders(t *testing.T) {
 		if len(mounts) != len(wantMounts) || mounts[0] != wantMounts[0] {
 			t.Errorf("K8s constructor call %d secret mounts = %#v, want %#v", calls, mounts, wantMounts)
 		}
-		if security.RunAsUser == nil || *security.RunAsUser != wantUser || security.RunAsGroup == nil || *security.RunAsGroup != wantGroup || security.FSGroup == nil || *security.FSGroup != wantFSGroup {
-			t.Errorf("K8s constructor call %d pod security = %+v, want runAsUser=%d runAsGroup=%d fsGroup=%d", calls, security, wantUser, wantGroup, wantFSGroup)
-		}
 		return runtime.NewFake(), nil
 	}
 
 	sc := config.SessionConfig{RemoteMatch: "remote", K8s: config.K8sConfig{
 		SecretEnv:    []config.K8sSecretEnv{{Name: "SERVICE_TOKEN", Secret: "service-auth", Key: "token"}},
 		SecretMounts: []config.K8sSecretMount{{Secret: "service-files", MountPath: "/run/service"}},
-		RunAsUser:    &wantUser, RunAsGroup: &wantGroup, FSGroup: &wantFSGroup,
+		RunAsUser:    &runAsUser,
+		RunAsGroup:   &runAsGroup,
+		FSGroup:      &fsGroup,
 	}}
 
 	if _, err := buildRuntimeRegistry().New("k8s", sc, "city", t.TempDir()); err != nil {
@@ -509,5 +605,81 @@ func TestK8sSecretProjectionReachesBuiltinAndHybridProviders(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatalf("K8s provider constructor called %d times, want builtin and hybrid calls", calls)
+	}
+}
+
+// writeFSHostScript writes an exec runtime whose `protocol` answers
+// handshake; `start` records that it ran, and `is-running` answers false.
+func writeFSHostScript(t *testing.T, handshake string) (script, startedMarker string) {
+	t.Helper()
+	dir := t.TempDir()
+	script = filepath.Join(dir, "gc-runtime")
+	startedMarker = filepath.Join(dir, "started")
+	body := "#!/bin/sh\ncase \"$1\" in\n" +
+		"  protocol) echo '" + handshake + "' ;;\n" +
+		"  start) cat >/dev/null; : > '" + startedMarker + "' ;;\n" +
+		"  is-running) echo false ;;\n" +
+		"  *) exit 2 ;;\nesac\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return script, startedMarker
+}
+
+// TestExecRuntimeHostCapabilitiesReadTheHandshake pins the exec answer the
+// skill and MCP gates read: both capabilities exactly when the script's own
+// handshake shares the host filesystem (locality=local with fs.host), none
+// for a container on the host (locality alone), fs.host without locality, or
+// a handshake that cannot be read.
+func TestExecRuntimeHostCapabilitiesReadTheHandshake(t *testing.T) {
+	both := runtime.HostCapabilities{SharesHostFilesystem: true, RunsHostPreStart: true}
+	for _, tc := range []struct {
+		name, handshake string
+		want            runtime.HostCapabilities
+	}{
+		{"local with fs.host", `{"version":0,"capabilities":["fs.host"],"locality":"local"}`, both},
+		{"local without fs.host", `{"version":0,"capabilities":[],"locality":"local"}`, runtime.HostCapabilities{}},
+		{"fs.host without locality", `{"version":0,"capabilities":["fs.host"]}`, runtime.HostCapabilities{}},
+		{"unreadable handshake", `not json`, runtime.HostCapabilities{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script, _ := writeFSHostScript(t, tc.handshake)
+			if got := execRuntimeHostCapabilities(script, "city", t.TempDir()); got != tc.want {
+				t.Errorf("execRuntimeHostCapabilities = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRuntimeRegistryExecRuntimesCarryTheSetupBudget pins the [session]
+// setup budget on the exec providers the registry builds: a host pre_start
+// that outlives setup_timeout fails the start, for a pack runtime and an
+// exec: selection alike, before the start op runs.
+func TestRuntimeRegistryExecRuntimesCarryTheSetupBudget(t *testing.T) {
+	script, started := writeFSHostScript(t, `{"version":0,"capabilities":["fs.host"],"locality":"local"}`)
+	cfg := &config.City{Runtimes: map[string]config.DiscoveredRuntime{"pack-rt": {Name: "pack-rt", Command: script}}}
+	reg, err := runtimeRegistryForCity(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := config.SessionConfig{SetupTimeout: "300ms"}
+	for _, selection := range []string{"pack-rt", "exec:" + script} {
+		t.Run(selection, func(t *testing.T) {
+			sp, err := reg.New(selection, sc, "city", t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			began := time.Now()
+			err = sp.Start(context.Background(), "s1", runtime.Config{WorkDir: t.TempDir(), PreStart: []string{"sleep 10"}, AcceptStartupDialogs: new(bool)})
+			if err == nil || !strings.Contains(err.Error(), "pre_start[0]") {
+				t.Fatalf("Start = %v, want the pre_start's setup deadline", err)
+			}
+			if took := time.Since(began); took > 5*time.Second {
+				t.Errorf("Start took %s, past setup_timeout 300ms and its kill grace", took)
+			}
+			if _, statErr := os.Stat(started); statErr == nil {
+				t.Error("the start op ran after a fatal pre_start")
+			}
+		})
 	}
 }
