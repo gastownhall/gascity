@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -38,12 +37,13 @@ func stageFiles(ctx context.Context, ops k8sOps, podName string, cfg runtime.Con
 		return false, err
 	}
 
-	// Copy rig work_dir into the pod.
-	podWorkDir := "/workspace"
-	workDirRel, workDirIsNested := relativeCityWorkDir(ctrlCity, cfg.WorkDir)
-	if workDirIsNested {
-		podWorkDir = path.Join("/workspace", filepath.ToSlash(workDirRel))
+	// Copy the workdir to the same normalized pod path used by the pod spec
+	// and agent command.
+	workDirCity := strings.TrimSpace(ctrlCity)
+	if workDirCity == "" {
+		workDirCity = controllerCityPath(cfg.Env)
 	}
+	podWorkDir := projectedPodWorkDirForCity(workDirCity, cfg.WorkDir)
 	workDirStaged := false
 	workDirIsCityRoot := ctrlCity != "" && filepath.Clean(cfg.WorkDir) == filepath.Clean(ctrlCity)
 	if cfg.WorkDir != "" && !workDirIsCityRoot {

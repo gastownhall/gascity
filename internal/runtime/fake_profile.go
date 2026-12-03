@@ -146,7 +146,7 @@ func NewFakeProfile(p Profile, b ProfileBackend) Provider {
 	case ProfileHerdr:
 		return herdrProfile{core, b, b, b, b, b, localTranscriptTrait{}}
 	case ProfileK8s:
-		return k8sProfile{core, b, b, timed, sharedListingTrait{}}
+		return k8sProfile{core, b, b, b, timed, sharedListingTrait{}}
 	case ProfileExec, ProfileExecV2:
 		return execProfile{core, b, b, b, b, b, b, b, timed, probeBudgetTrait{}, execObserveTrait{core, b, p == ProfileExecV2}, execHostFSTrait{}}
 	case ProfileSSH:
@@ -325,6 +325,7 @@ type (
 		Provider
 		ListingAttestation
 		RelaunchProvider
+		LivenessObserverWithError
 		sleepTrait
 		sharedListingTrait
 	}

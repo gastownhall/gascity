@@ -52,6 +52,11 @@ var nativeBdMirrorPins = map[nativeBdMirrorPart]string{
 	{"gc-beads-bd.sh", "require_executable_gc_bin"}:      "8626f21cd14de9691c4aa3070d4f6e9f5342a555ee10c7693e942d608fa83bd7",
 
 	// R2 config reads and run-bd.
+	{"gc-beads-bd.sh", "beads_config_value"}:            "0e3ae0f80b722e8f047f132a4b1d376247d81cdcd22391c3b7b9f53f30888606",
+	{"gc-beads-bd.sh", "scope_is_proxied"}:              "8512dfb07563fc3c58b3bdaeb1522fa691e7e59fac97151ac92b8278b11f538d",
+	{"gc-beads-bd.sh", "provider_owned_scope_is_local"}: "694e1518a0438ada4f89815736cfdd9ad4a2672bb9a780d2b066793ea6951e4e",
+	{"gc-beads-bd.sh", "scope_pins_shared_server_off"}:  "d7eedba7eaf43b2d4da5657f3bb46ba4eea51b88d1ec0003f59aeca11e5f01d8",
+	{"gc-beads-bd.sh", "run_provider_owned_bd"}:         "6f3b2caa13a84552e570e3edd995526e9a456f31eedee5bafc7f9acde60a72cb",
 
 	// R3 recover.
 	{"dolt-fsync-stall.sh", "fsync_stall_env_ms"}:                      "17df755e6da33fb0150c53a594b598970ff4bf06f9a2461ddcd3ac7cdecb0951",
@@ -61,15 +66,6 @@ var nativeBdMirrorPins = map[nativeBdMirrorPart]string{
 	{"gc-beads-bd.sh", "provider_owned_data_root"}:                     "1afe60d8955c16826a44145a11d8e938b0df62ec13dd0ac13cb2a025cdbd585d",
 	{"gc-beads-bd.sh", "provider_owned_recover_retire"}:                "01a3d4b0c2c97bce2ebb70d4f36000ded1c7037e3afc27f4bb1355766d5da132",
 	{"gc-beads-bd.sh", "op_provider_owned_lifecycle"}:                  "753b4261fcb52613ccf6895b366b94b1e6ead1902ad45ebaf9159ad1c8f4a4f4",
-}
-
-var nativeBdMirrorPending = map[nativeBdMirrorPart]string{
-	// R1 init and dispatch.
-
-	// R2 config reads and run-bd.
-	{"gc-beads-bd.sh", "provider_owned_scope_is_local"}: "config reads await reconciliation",
-	{"gc-beads-bd.sh", "run_provider_owned_bd"}:         "shared-server pinning awaits reconciliation",
-	{"gc-beads-bd.sh", "scope_is_proxied"}:              "config reads await reconciliation",
 }
 
 // nativeBdMirrorMarker is a strict marker line: the whole comment, one space
@@ -230,7 +226,7 @@ func TestNativeBdProviderMirrorsTheScript(t *testing.T) {
 		if count == 0 {
 			t.Fatal("no non-test provider_owned_native_*.go files in test data")
 		}
-		for _, problem := range checkMirrorPins(scripts, source.String(), nativeBdMirrorPins, nativeBdMirrorPending) {
+		for _, problem := range checkMirrorPins(scripts, source.String(), nativeBdMirrorPins, nil) {
 			t.Error(problem)
 		}
 	})
