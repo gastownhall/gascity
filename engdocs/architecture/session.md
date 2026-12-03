@@ -123,9 +123,47 @@ A graph claim pre-assigns the open siblings of its step's
 `gc.continuation_group` to the claiming session (`preassignHookContinuationGroup`,
 `cmd/gc/cmd_hook_claim.go`), so the same session runs the later steps with the
 conversation it built. When the seat finishes its step while such a pin is
-still blocked, it drains, and `gc runtime drain-ack` keeps the pin (it releases
-only unexecuted `in_progress` claims). The finalize then leaves the seat
+still blocked, it drains, and `gc runtime drain-ack` keeps the pin (it gives
+up only unexecuted `in_progress` claims). The finalize then leaves the seat
 asleep with `sleep_reason=idle`.
+
+### A Drain-Acked Claim Waits For The Stop
+
+A drain-ack asks the controller to stop a seat that is still running. Under
+the legacy reconciler, the unexecuted `in_progress` claims the ack gives up
+are therefore not released at the ack. `holdDrainAckClaimsForStop`
+(`cmd/gc/session_beads.go`) leaves each one assigned to the seat and marks it
+`gc.release_on_stop` with the seat's bead ID, so no other session can claim
+it and the pool counts no demand for it. Once the stop-pending finalize
+observes the runtime gone, `releaseHeldForStop` (`cmd/gc/work_release.go`)
+releases the claim under the drain-ack release's own rule (a claim the seat
+started since stays its work) and writes the move on the bead:
+`gc.released_from` (the seat) and `gc.released_at`.
+
+A stop that never lands keeps the claim on the seat. That is the wedge the
+drain-ack escalation reports (`cmd/gc/drain_ack_escalation.go`): a
+`session.drain_stop_escalated` event at each interval, whose outcome says why
+the pass could not end the runtime (`no_process_table` for a runtime with no
+process on this host, `holds_assigned_work` for a seat that still owns work
+the ack did not give up). The work moves when the runtime stops, never
+before.
+
+While that stop is pending, the claim is not a stalled claim either. The
+execution backstop (`cmd/gc/execution_backstop.go`) holds a pool seat to an
+`in_progress` claim it never executed: bounded claim nudges, then an
+`execution.step_stalled` event and a drain. A claim the ack gave up has
+exactly that shape, so the backstop leaves it out for as long as the seat is
+parked for its stop (`pendingStopReleases`): the seat is not told to execute
+what it gave up, and no second drain is requested for a seat that is already
+being stopped. The exclusion ends with the pending stop. A seat whose ack
+the reconciler canceled (one kept warm at a `min_active_sessions` floor, or
+one whose own drain was canceled for assigned work) runs on with the marked
+claim, and the backstop holds it to that claim like any other seat: nothing
+else would bring it back.
+
+The v2 reconciler still releases at the ack: its stop effect holds no release
+capability for an acked row. The mark and the release at the stop are the
+legacy path's.
 
 That seat is **parked**, not stranded (`cmd/gc/seat_parked.go`). A pool seat
 is parked when it is asleep on its own stop (`sleep_reason=idle`) with no hold,
