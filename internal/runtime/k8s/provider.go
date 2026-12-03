@@ -59,7 +59,6 @@ type Provider struct {
 	prebaked           bool                // skip staging + init container for prebaked images
 	podSecurity        PodSecurityConfig   // optional pod-level UID/GID/fsGroup
 	cityName           string              // the controller's city name, for the pod's remote-stage record
-	podSecurity        PodSecurityConfig   // optional pod-level UID/GID/fsGroup
 	nodeSelector       map[string]string   // GC_K8S_NODE_SELECTOR (JSON)
 	tolerations        []corev1.Toleration // GC_K8S_TOLERATIONS (JSON)
 	affinity           *corev1.Affinity    // GC_K8S_AFFINITY (JSON)
