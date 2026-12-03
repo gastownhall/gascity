@@ -532,6 +532,7 @@ go_test(
         "session_model_phase0_lifecycle_spec_test.go",
         "session_model_phase0_resolution_spec_test.go",
         "session_model_phase0_spec_test.go",
+        "session_operator_env_test.go",
         "session_ops_test.go",
         "session_ops_x12_test.go",
         "session_peek_strict_test.go",

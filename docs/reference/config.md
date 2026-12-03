@@ -537,13 +537,16 @@ Import defines a named import of another pack.
 
 ## K8sConfig
 
-K8sConfig holds native K8s session provider settings.
+K8sConfig holds native K8s session provider settings; identity fields run_as_user, run_as_group, and fs_group cannot be combined with LINUX_USERNAME, including through GC_K8S_* environment overrides.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `namespace` | string |  | `gc` | Namespace is the K8s namespace for agent pods. Default: "gc". |
 | `image` | string |  |  | Image is the container image for agents. |
 | `context` | string |  |  | Context is the kubectl/kubeconfig context. Default: current. |
+| `run_as_user` | integer |  |  | RunAsUser is an optional numeric UID for generated agent pods. When unset, Kubernetes admission may assign a UID; otherwise the image's numeric non-root fallback is used. Gas City does not allocate UIDs. |
+| `run_as_group` | integer |  |  | RunAsGroup is an optional primary GID for generated agent pods. When unset, the image or cluster policy supplies the group identity. For a nonzero value, generated pods also join supplementary group 0 so image-layer HOME and prebaked workspace paths remain writable without changing the primary GID. |
+| `fs_group` | integer |  |  | FSGroup is an optional supplemental filesystem GID. It lets kubelet make mounted workspace volumes writable by the pod's non-root identity. |
 | `cpu_request` | string |  | `500m` | CPURequest is the pod CPU request. Default: "500m". |
 | `mem_request` | string |  | `1Gi` | MemRequest is the pod memory request. Default: "1Gi". |
 | `cpu_limit` | string |  | `2` | CPULimit is the pod CPU limit. Default: "2". |
@@ -912,7 +915,7 @@ SessionConfig holds session provider settings.
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
 | `provider` | string |  |  | Provider selects the session backend: "fake", "fail", "subprocess", "acp", "exec:&lt;script&gt;", "k8s", or "" (default: tmux). |
-| `k8s` | K8sConfig |  |  | K8s holds Kubernetes-specific settings for the native K8s provider. |
+| `k8s` | K8sConfig |  |  | K8s holds Kubernetes-specific settings for the native K8s provider. Pods never inherit the controller's own HOME, PATH, USER, LOGNAME, XDG_*, GC_HOME or GC_BIN; set one for pods in [workspace.env] or [agent.env]. |
 | `acp` | ACPSessionConfig |  |  | ACP holds settings for the ACP (Agent Client Protocol) session provider. |
 | `setup_timeout` | string |  | `10s` | SetupTimeout is the per-command/script timeout for session setup and pre_start commands. Duration string (e.g., "10s", "30s"). Defaults to "10s". |
 | `setup_max_timeout` | string |  |  | SetupMaxTimeout enables an activity-aware budget for session setup and pre_start commands. When set (e.g. "10m"), a setup command is no longer killed after setup_timeout of wall clock; instead setup_timeout bounds how long it may run without producing output (idle budget) and setup_max_timeout bounds its total runtime regardless of output (the runaway ceiling). A slow but healthy command — a large worktree checkout streaming progress — survives, while a hung one still dies after setup_timeout of silence. Duration string. Empty (the default) keeps the fixed setup_timeout deadline. |

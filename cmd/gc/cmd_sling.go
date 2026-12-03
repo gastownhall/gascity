@@ -2164,7 +2164,7 @@ func dryRunSingle(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, s
 		// ID a real run would attach to or route.
 		previewBeadID := opts.BeadOrFormula
 		if opts.InlineText {
-			previewBeadID = "<new-bead-id>"
+			previewBeadID = sling.NewBeadPreviewID
 		}
 		// A route-only bead gets no formula section: the live run attaches none.
 		if !routeOnly && opts.OnFormula != "" {

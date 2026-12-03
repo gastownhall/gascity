@@ -339,6 +339,7 @@ func applyWorkerCreateRuntimeInputs(sessionCfg *worker.ResolvedSessionConfig, cf
 	sessionEnv := resolvedWorkerSessionEnvWithConfig(cityPath, cfg, resolved, transport)
 	sessionCfg.Runtime.SessionEnv = sessionEnv
 	sessionCfg.Runtime.Hints.Env = sessionEnv
+	sessionCfg.Runtime.Hints.OperatorEnv = workerOperatorEnv(cfg, resolved)
 	sessionCfg.Runtime.Hints.ProgramStatus, _ = config.ProgramStatusLaunchFor(cfg, resolved, transport)
 	// Stage provider-overlay hooks on the CLI create path the same way the
 	// reconciler create path does; resolvedWorkerSessionConfigWithConfig builds
@@ -463,6 +464,23 @@ func resolvedWorkerSessionEnvWithConfig(cityPath string, cfg *config.City, resol
 		sessionEnv = mergeEnv(sessionEnv, cityIdentityAnchorsForCity(cityPath))
 	}
 	return sessionEnv
+}
+
+// workerOperatorEnv returns the operator-authored environment a worker create
+// or resume start merges into the session env: workspace env, then provider
+// env, expanded as resolvedWorkerSessionEnvWithConfig expands them. It is what
+// the start hands to Provider.Start as Config.OperatorEnv, so an adapter can
+// tell configured values from the controller's inherited process context. The
+// controller never hashes this config, so filling it moves no fingerprint.
+func workerOperatorEnv(cfg *config.City, resolved *config.ResolvedProvider) map[string]string {
+	if resolved == nil {
+		return nil
+	}
+	var workspaceEnv map[string]string
+	if cfg != nil {
+		workspaceEnv = cfg.Workspace.Env
+	}
+	return mergeEnv(expandEnvMap(workspaceEnv), expandEnvMap(resolved.Env))
 }
 
 func workerHandleForSessionWithConfig(cityPath string, store beads.Store, sp runtime.Provider, cfg *config.City, id string) (worker.Handle, error) {
@@ -802,6 +820,7 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 	}.ToRuntimeConfig()
 	runtimeHints.WorkDir = workDir
 	runtimeHints.Env = sessionEnv
+	runtimeHints.OperatorEnv = workerOperatorEnv(cfg, resolved)
 	runtimeHints.MCPServers = mcpServers
 	// Stage provider-overlay hooks on resume the same way the reconciler create
 	// path does; this resume resolver builds runtime.Config directly and never
