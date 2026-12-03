@@ -95,8 +95,11 @@ func TestWindowsCompileJobPreservesRequiredPlatformContract(t *testing.T) {
 	for _, step := range native.Steps {
 		if strings.Contains(step.Run, "Get-Content .github/windows-lane/test.txt") {
 			nativeSelector = true
-			if step.If != "" || step.ContinueOnError || !regexp.MustCompile(`^go\s+test\s+-count=1\s+@\(\s*Get-Content\s+\.github/windows-lane/test\.txt\s*\)$`).MatchString(strings.TrimSpace(step.Run)) {
-				t.Error("native Windows step must execute its selected tests and propagate failure")
+			if step.If != "" || step.ContinueOnError || step.Shell != "pwsh" {
+				t.Error("native Windows step must be unconditional, unsuppressed and run under pwsh")
+			}
+			if err := checkNativeWindowsTestStep(step.Run); err != nil {
+				t.Errorf("native Windows step must execute its selected tests and propagate failure: %v", err)
 			}
 			goFlags := wf.Env["GOFLAGS"]
 			if value, ok := native.Env["GOFLAGS"]; ok {
@@ -120,6 +123,53 @@ func TestWindowsCompileJobPreservesRequiredPlatformContract(t *testing.T) {
 			t.Errorf("native Windows execution dropped previously covered pattern %s", pattern)
 		}
 	}
+}
+
+var (
+	nativeGoTestLine = regexp.MustCompile(`^go\s+test((?:\s+-v|\s+-count=1)*)\s+@\(\s*Get-Content\s+\.github/windows-lane/test\.txt\s*\)(?:\s+2>&1\s*\|\s*Tee-Object\s+-FilePath\s+\S+\s+-Append)?$`)
+	nativeExitCheck  = regexp.MustCompile(`^if\s*\(\s*\$LASTEXITCODE\s+-ne\s+0\s*\)\s*\{\s*exit\s+\$LASTEXITCODE\s*\}$`)
+)
+
+// checkNativeWindowsTestStep pins the native step's intent rather than its
+// exact text. Selection: one go test over the whole test.txt list with
+// -count=1 and no -run/-skip/-short/-list narrowing. Propagation: that line is
+// the step's last non-empty line (pwsh then exits with its $LASTEXITCODE) or is
+// followed directly by an explicit exit check. Leading header lines and the
+// -v / Tee-Object log capture are allowed.
+func checkNativeWindowsTestStep(script string) error {
+	var lines []string
+	for _, line := range strings.Split(script, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	found := -1
+	for i, line := range lines {
+		if !strings.Contains(line, "Get-Content .github/windows-lane/test.txt") {
+			continue
+		}
+		if found >= 0 {
+			return errors.New("more than one invocation reads the native test list")
+		}
+		found = i
+	}
+	if found < 0 {
+		return errors.New("no invocation reads the native test list")
+	}
+	match := nativeGoTestLine.FindStringSubmatch(lines[found])
+	if match == nil {
+		return fmt.Errorf("selection line %q is not an unfiltered go test over the list", lines[found])
+	}
+	if !slices.Contains(strings.Fields(match[1]), "-count=1") {
+		return fmt.Errorf("selection line %q lacks -count=1", lines[found])
+	}
+	if found == len(lines)-1 {
+		return nil
+	}
+	if !nativeExitCheck.MatchString(lines[found+1]) {
+		return fmt.Errorf("line after go test is %q: neither last in the step nor an exit-code check", lines[found+1])
+	}
+	return nil
 }
 
 // This runs the exact checked-in job shell, with a recording Go CLI double at
