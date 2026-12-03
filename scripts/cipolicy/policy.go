@@ -365,7 +365,47 @@ const (
 	// env var (CGO_ENABLED=0) on windows-lane-test, plus one header field
 	// (cgo=$(go env CGO_ENABLED)) in its allowlist step; no new job, trigger,
 	// needs entry or permission.
-	expectedCIExecutionHash     = "7a0fd9d82900314f3d44a11e61985692b728d7a34f4744a62a24d5565f7f36cc"
+	//
+	// Bumped again (Windows-only native list, ga-1gujgibq): the
+	// windows-lane-test job gains one step, "Test the Windows-only list",
+	// after "Test the Windows allowlist" and before the log upload. It runs
+	// unless the run is canceled (so an allowlist failure does not hide it),
+	// under pwsh: `go run ./scripts/windows-only-tests select` prints one
+	// package and anchored -run pattern per line of
+	// .github/windows-lane/test-windows-only.txt, and for each, `go test -v
+	// -count=1 -run <pattern> <package>` appends to the same windows-native.log
+	// and `windows-only-tests verify` then needs a top-level `--- PASS:` line
+	// for every selected name; each native exit code fails the job. Reviewed
+	// delta: one step added to an existing job; no new job, trigger, needs
+	// entry, permission, secret or action, and the allowlist step, its
+	// unfiltered go test, the upload and the 30m timeout are unchanged.
+	//
+	// Bumped again (empty-list notice, ga-84x6sjmw review round 1): that same
+	// step gains one branch. When the selector prints nothing (the list is
+	// empty) it appends the line "windows-only-tests: the Windows-only list is
+	// empty; nothing to run" to windows-native.log through Tee-Object, so the
+	// job log and the retained artifact say the step ran and selected nothing
+	// instead of leaving no trace. Reviewed delta: one `if` block in an
+	// existing step's run script; no new step, job, trigger, needs entry,
+	// permission, secret or action, and the selector, verifier, go test flags
+	// and timeout are unchanged.
+	//
+	// Rehashed for the merge of both bumps above: the job-level CGO_ENABLED=0
+	// env also covers the Windows-only list step; neither delta alters the other.
+	//
+	// Bumped again (ga-c6388sbg, whole-module Windows compile): windows-lane's
+	// two Windows steps become GOOS=windows go build ./... and the same
+	// -vet=off -run '^$' -exec /bin/true test compile of ./..., so build.txt
+	// and test-build.txt are retired; the nogo and darwin steps and
+	// windows-lane-test are unchanged. Check and CI / required now also fail
+	// when windows-lane or windows-lane-test is absent from their needs
+	// snapshot. Reviewed delta: two step commands and one set-difference in
+	// each of two summary scripts; no new job, trigger, permission or needs
+	// entry.
+	//
+	// Rehashed for the merge of the whole-module compile bump above with the
+	// Windows evidence, release-mode and Windows-only-list bumps; none alters another.
+	expectedCIExecutionHash     = "adef254c2799fde52c4c78c527aca6a1ce215f1055b615d2972465e43e1a62bf"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,

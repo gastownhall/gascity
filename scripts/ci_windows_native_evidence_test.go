@@ -156,6 +156,21 @@ func nativeWindowsInvocations(job ciCriticalPathJob) []nativeWindowsInvocation {
 	return invocations
 }
 
+// nativeWindowsAllowlistInvocations is nativeWindowsInvocations without the
+// transitional Windows-only step (ga-4cdgrbt6). That step is a second, filtered
+// go test that appends to the allowlist's raw log, so the one-invocation,
+// unfiltered and own-file rules here do not describe it; windowsOnlyStepProblems
+// owns its checks.
+func nativeWindowsAllowlistInvocations(job ciCriticalPathJob) []nativeWindowsInvocation {
+	var kept []nativeWindowsInvocation
+	for _, inv := range nativeWindowsInvocations(job) {
+		if !strings.Contains(nativeWindowsScriptWithoutComments(job.Steps[inv.step].Run), windowsOnlyListPath) {
+			kept = append(kept, inv)
+		}
+	}
+	return kept
+}
+
 func nativeWindowsInvocationProblems(name string, job ciCriticalPathJob, authoredGoFlags string) []string {
 	var problems []string
 	wantIf := ""
@@ -165,7 +180,7 @@ func nativeWindowsInvocationProblems(name string, job ciCriticalPathJob, authore
 	if job.If != wantIf {
 		problems = append(problems, "preserve the existing native job condition")
 	}
-	invocations := nativeWindowsInvocations(job)
+	invocations := nativeWindowsAllowlistInvocations(job)
 	want := 1
 	if name == "credential-provider-windows" {
 		want = 2 // the existing unit and separately filtered integration commands
@@ -249,7 +264,7 @@ func nativeWindowsLogProblems(name string, job ciCriticalPathJob, pins map[strin
 			artifacts[artifact] = true
 		}
 	}
-	invocations := nativeWindowsInvocations(job)
+	invocations := nativeWindowsAllowlistInvocations(job)
 	lastTest := -1
 	for _, inv := range invocations {
 		lastTest = max(lastTest, inv.step)

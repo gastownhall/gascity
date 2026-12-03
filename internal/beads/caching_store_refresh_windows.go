@@ -12,6 +12,12 @@ import (
 // refresh a newer write, event or scan fenced.
 const refreshIDsFencedRetries = 3
 
+// RefreshIDs refreshes the live reader's named rows through its cache
+// coordinator, preserving refresh fencing and change notifications.
+func (r liveStoreReader) RefreshIDs(ids []string) ([]Bead, error) {
+	return r.store.RefreshIDs(ids)
+}
+
 // RefreshIDs refreshes the named rows from the backing store through
 // RefreshRow, which installs each into the cache and announces what changed.
 // A row the backing no longer has is omitted. A row whose refresh stays fenced
