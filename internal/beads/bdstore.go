@@ -3923,11 +3923,13 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 
 // blockerStatuses looks up status and gc.work_outcome for ids via a single
 // batched "bd show" call, the same command Get uses for one ID at a time.
-// This must not go through List: List filters IDs Go-side only (see
-// bdListRequiresClientLimit), so an IDs-filtered List fetches unbounded — here
-// "every closed bead in both tiers of the whole ledger", once per federated
-// leg with a blocking dependency — and that dominated gc ready's wall clock
-// (ga-ntr7gn). bd show resolves exactly the requested IDs instead, in one call.
+// This must not go through List: an IDs-filtered List whose ids bd can't be
+// handed (bdListIDFilter, bdQueryIDClause) fetches unbounded — here "every
+// closed bead in both tiers of the whole ledger", once per federated leg with
+// a blocking dependency — and that dominated gc ready's wall clock
+// (ga-ntr7gn). Even with the ids handed over, the wisp leg's OR of several
+// ids trims only what bd prints, not what Dolt reads. bd show resolves exactly
+// the requested IDs instead, in one call.
 //
 // bd show only queries the issues table, so a blocking dependency on a
 // wisp/ephemeral-tier bead is never in its reply. Nor is an omitted ID

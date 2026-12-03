@@ -2749,8 +2749,8 @@ func TestBdStoreReadyFiltersFutureDeferredRows(t *testing.T) {
 // with the blocker row carrying blockerMetadata via a targeted "bd show"
 // call. Every "bd show" arg vector is recorded so a test can pin that the
 // lookup is a targeted show of the blocker's own ID, not an unbounded
-// "bd list --status=closed --all" scan of the whole ledger — bd list has no
-// --id flag, so an IDs-filtered List degrades into exactly that scan
+// "bd list --status=closed --all" scan of the whole ledger — an IDs-filtered
+// List whose ids bd can't be handed degrades into exactly that scan
 // (ga-ntr7gn).
 func bdStoreWorkOutcomeReadyRunner(blockerMetadata string) (beads.CommandRunner, *[]string) {
 	showArgs := &[]string{}
@@ -2803,9 +2803,9 @@ func TestBdStoreReadyExcludesDependentWhenBlockerClosedAsWorkOutcomeBlocked(t *t
 		t.Fatal("Ready() never issued the blocker lookup: the work-outcome veto cannot fire without it")
 	}
 	// The lookup must be a targeted "bd show bd-blocker", not an unbounded
-	// "bd list --status=closed --all" scan of the whole ledger: bd list has
-	// no --id flag, so an IDs-filtered List degrades into a full scan of
-	// every closed bead (ga-ntr7gn). A regression back to bd list would
+	// "bd list --status=closed --all" scan of the whole ledger: an
+	// IDs-filtered List whose ids bd can't be handed degrades into a full
+	// scan of every closed bead (ga-ntr7gn). A regression back to List would
 	// reintroduce that scan.
 	for _, args := range *showArgs {
 		if !strings.Contains(args, "bd-blocker") {

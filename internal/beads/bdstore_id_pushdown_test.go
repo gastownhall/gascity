@@ -184,26 +184,3 @@ func TestBdStoreListWithoutIDsPushesNoID(t *testing.T) {
 		t.Fatalf("bd query expression = %q, want %q", got, want)
 	}
 }
-
-// Ready's work-outcome veto looks its blockers up by id, and names them to
-// bd: the lookup reads the blockers, not the store's closed history, and the
-// veto still fires.
-func TestBdStoreReadyBlockerLookupNamesItsBlockers(t *testing.T) {
-	runner, listArgs := bdStoreWorkOutcomeReadyRunner(`,"metadata":{"gc.work_outcome":"blocked"}`)
-	s := beads.NewBdStore("/city", runner)
-	got, err := s.Ready()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 0 {
-		t.Fatalf("Ready() = %+v, want empty: the blocker closed with gc.work_outcome=blocked", got)
-	}
-	if len(*listArgs) == 0 {
-		t.Fatal("Ready() never issued the blocker lookup")
-	}
-	for _, args := range *listArgs {
-		if !strings.HasSuffix(args, " --id bd-blocker") && !strings.Contains(args, " --id bd-blocker ") {
-			t.Fatalf("blocker lookup %q does not name its blocker: want --id bd-blocker", args)
-		}
-	}
-}
