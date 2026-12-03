@@ -59,6 +59,10 @@ func TestReconcileSessionBeads_AliveFreshModeReassignCyclesConversation(t *testi
 	// Patrol formula poured wb-B and pointed the witness's assignee at it;
 	// wb-A is gone (closed/burned), so the reconciler only sees wb-B.
 	workBead := beads.Bead{ID: "wb-B", Title: "next witness wisp", Type: "task", Status: "in_progress", Assignee: "witness"}
+	env.store.(*beads.MemStore).HonorExplicitIDs = true
+	liveAnchor := workBead
+	liveAnchor.Status = "open"
+	reproCreate(t, env.store, liveAnchor)
 
 	reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
 
@@ -327,6 +331,10 @@ func TestReconcileSessionBeads_FreshCycleFires_WhenPreviousBeadClosedWithNoTimin
 	}
 
 	workBead := beads.Bead{ID: "wb-new", Title: "next witness wisp", Type: "task", Status: "in_progress", Assignee: "witness"}
+	env.store.(*beads.MemStore).HonorExplicitIDs = true
+	liveAnchor := workBead
+	liveAnchor.Status = "open"
+	reproCreate(t, env.store, liveAnchor)
 
 	reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
 
@@ -447,6 +455,10 @@ func TestReconcileSessionBeads_FreshCycleFires_WhenIncarnationPredatesPreviousCl
 	}
 
 	workBead := beads.Bead{ID: "wb-new", Title: "next witness wisp", Type: "task", Status: "in_progress", Assignee: "witness"}
+	env.store.(*beads.MemStore).HonorExplicitIDs = true
+	liveAnchor := workBead
+	liveAnchor.Status = "open"
+	reproCreate(t, env.store, liveAnchor)
 
 	reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
 
@@ -576,6 +588,10 @@ func TestReconcileSessionBeads_FreshCycleFires_WhenSelfClaimMismatchesAnchor(t *
 	}
 
 	workBead := beads.Bead{ID: "wb-new", Title: "next witness wisp", Type: "task", Status: "in_progress", Assignee: "witness"}
+	env.store.(*beads.MemStore).HonorExplicitIDs = true
+	liveAnchor := workBead
+	liveAnchor.Status = "open"
+	reproCreate(t, env.store, liveAnchor)
 
 	reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
 
@@ -807,6 +823,10 @@ func TestReconcileSessionBeads_FreshCycleWakesReliablyNextTick(t *testing.T) {
 	}
 
 	workBead := beads.Bead{ID: "wb-B", Title: "next witness wisp", Type: "task", Status: "in_progress", Assignee: "witness"}
+	env.store.(*beads.MemStore).HonorExplicitIDs = true
+	liveAnchor := workBead
+	liveAnchor.Status = "open"
+	reproCreate(t, env.store, liveAnchor)
 
 	// Tick 1: the assignee/current-bead divergence fires the fresh-cycle
 	// kill + mint.
@@ -915,6 +935,10 @@ func TestReconcileSessionBeads_FreshCycleEmitsEventNamingSessionAndBeads(t *test
 	// fires (the fail-toward-cycle rule), as in
 	// TestReconcileSessionBeads_AliveFreshModeReassignCyclesConversation.
 	workBead := beads.Bead{ID: "wb-new", Title: "next witness wisp", Type: "task", Status: "in_progress", Assignee: "witness"}
+	env.store.(*beads.MemStore).HonorExplicitIDs = true
+	liveAnchor := workBead
+	liveAnchor.Status = "open"
+	reproCreate(t, env.store, liveAnchor)
 
 	reconcileSessionBeadsWithAssignedWork(env, []beads.Bead{session}, []beads.Bead{workBead})
 
@@ -1012,6 +1036,19 @@ func TestCycleAliveSessionForFreshReassign_EarlyReturnsEmitNoEvent(t *testing.T)
 				t.Fatalf("events = %+v, want none on an early return", evs)
 			}
 		})
+	}
+}
+
+func TestCycleAliveSessionForFreshReassign_ReportsSessionReadFailure(t *testing.T) {
+	var stderr strings.Builder
+	ran, fold := cycleAliveSessionForFreshReassign("", nil, sessionpkg.Info{ID: "missing-session"},
+		TemplateParams{}, runtime.NewFake(), beads.NewMemStore(), &config.City{}, nil,
+		"test-session", "work", time.Now(), nil, &stderr, nil)
+	if ran || fold != nil {
+		t.Fatalf("ran = %v, fold = %v, want false, nil", ran, fold)
+	}
+	if got := stderr.String(); !strings.Contains(got, "reading session for fresh-cycle") || !strings.Contains(got, "test-session") || !strings.Contains(got, "missing-session") {
+		t.Fatalf("stderr = %q, want fresh-cycle read diagnostic, session name and read error", got)
 	}
 }
 

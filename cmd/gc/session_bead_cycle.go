@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -152,35 +153,33 @@ func sessionHasFreshInProgressClaim(sw *SeatWork, info sessionpkg.Info) (bool, e
 // reassign onto. The same holds for an anchor that was released or handed to
 // another owner since the snapshot: the caller compares the returned assignee
 // with the session's own identifiers. Status and assignee come from the one
-// row, so they cannot disagree. An error (including a bead no leg holds) is
-// "could not tell", and the caller then proceeds to the cycle: Q1 has already
-// established that the session holds no claim a kill could cost.
+// row, so they cannot disagree. A definite not-found means no work remains.
+// Other errors are "could not tell", and the caller then proceeds to the
+// cycle: Q1 has already established that the session holds no claim a kill
+// could cost.
 //
-// The topology only names which store owns the anchor. The row is then read
-// from that store's live reader (beads.LiveFor), and the row the owner probe
-// may already have read is discarded: a rig leg is a
-// CachingStore whose Get answers a primed, undirtied row without a backing
-// read, and a close made by another process (`bd close`) reaches the backing
-// store alone. Reading through the cache would report that closed anchor as
-// live and cycle the session onto work that no longer exists.
+// Resolve over live readers from the outset: a cached owner may have lost the
+// anchor while another leg still holds it. Only a live miss across the plan
+// establishes absence, and the winning row supplies both status and assignee.
 func freshAnchorBeadTerminal(topo storeref.Topology, anchorID string) (terminal bool, assignee string, err error) {
-	owner, err := byIDOwnerRowForTopology(topo, anchorID)
+	plan, err := byIDPlanForTopology(topo, anchorID)
 	if err != nil {
 		return false, "", err
 	}
-	anchor, err := beads.LiveFor(owner.Resident).Get(anchorID)
+	owner, err := withProvenRelicRemedy(storeref.ResolveOwnerPreferring(plan, anchorID, nil))
 	if err != nil {
 		return false, "", err
 	}
+	anchor := owner.Bead
 	return convoycore.IsTerminalStatus(anchor.Status), strings.TrimSpace(anchor.Assignee), nil
 }
 
 // freshAnchorCycleSkippable reports whether the fresh-cycle guard must skip the
 // cycle, given the result of freshAnchorBeadTerminal: the live anchor is closed,
 // or it is no longer owned by one of the session's own identifiers. A read
-// error is "could not tell" and never skips.
+// error other than not-found is "could not tell" and never skips.
 func freshAnchorCycleSkippable(terminal bool, assignee string, err error, identifiers []string) bool {
-	return err == nil && (terminal || !slices.Contains(identifiers, assignee))
+	return errors.Is(err, beads.ErrNotFound) || err == nil && (terminal || !slices.Contains(identifiers, assignee))
 }
 
 // cycleAliveSessionForFreshReassign tears down a live wake_mode=fresh
@@ -222,6 +221,18 @@ func cycleAliveSessionForFreshReassign(
 	trace *sessionReconcilerTraceCycle,
 ) (bool, sessionpkg.MetadataPatch) {
 	if store == nil {
+		return false, nil
+	}
+	// Re-read at the side-effect boundary: drain-ack may have arrived after
+	// the tick snapshot. An unreadable row cannot safely authorize a restart.
+	current, err := beads.LiveFor(store).Get(info.ID)
+	if err != nil {
+		if stderr != nil {
+			fmt.Fprintf(stderr, "session reconciler: reading session for fresh-cycle %s: %v\n", name, err) //nolint:errcheck
+		}
+		return false, nil
+	}
+	if freshCycleDrained(sessionInfoFromBead(current)) {
 		return false, nil
 	}
 	newBeadID = strings.TrimSpace(newBeadID)
