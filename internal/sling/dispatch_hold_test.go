@@ -59,6 +59,15 @@ func (f holdFixture) create(t *testing.T, b beads.Bead) beads.Bead {
 	if err != nil {
 		t.Fatalf("creating %q: %v", b.Title, err)
 	}
+	if b.Status != created.Status {
+		// Create always stores an open bead; reach any other status by update.
+		if err := f.mem.Update(created.ID, beads.UpdateOpts{Status: &b.Status}); err != nil {
+			t.Fatalf("setting %s status %q: %v", created.ID, b.Status, err)
+		}
+		if created, err = f.mem.Get(created.ID); err != nil {
+			t.Fatalf("reading %s: %v", created.ID, err)
+		}
+	}
 	return created
 }
 
@@ -602,4 +611,74 @@ func TestSlingDispatchHoldBatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSlingDispatchHoldConvoy: a non-forced formula launch over a held
+// container — a v1 batch or a graph.v2 convoy input — or over a graph.v2
+// convoy with a held nonterminal member (open, in_progress, blocked or
+// deferred) fails as a unit with a *DispatchHoldError naming every held input
+// and writes nothing. A held member that is already closed does not block,
+// and a direct DoSling of the convoy is guarded like the batch door.
+func TestSlingDispatchHoldConvoy(t *testing.T) {
+	launchBatch := func(f holdFixture, id, formula string) (SlingResult, error) {
+		return DoSlingBatch(SlingOpts{BeadOrFormula: id, Target: holdTarget(""), OnFormula: formula}, f.deps, f.deps.Store)
+	}
+	for _, formula := range []string{holdV1Formula, holdV2Formula} {
+		t.Run("held container "+formula, func(t *testing.T) {
+			f := newHoldFixture(t)
+			convoy, _ := f.newHoldConvoy(t, []string{beadmeta.HoldMayorLabel}, nil, nil)
+			before := f.snapshot(t)
+			_, err := launchBatch(f, convoy.ID, formula)
+			requireHoldError(t, err, map[string]string{convoy.ID: beadmeta.HoldMayorLabel})
+			requireNoWrites(t, before, f.snapshot(t))
+		})
+	}
+	for _, status := range []string{"open", "in_progress", "blocked", "deferred"} {
+		t.Run("v2 held member "+status, func(t *testing.T) {
+			f := newHoldFixture(t)
+			convoy, _ := f.newHoldConvoy(t, nil, nil)
+			heldOther := f.create(t, beads.Bead{ParentID: convoy.ID, Status: status, Labels: []string{" hold:external"}})
+			heldMayor := f.create(t, beads.Bead{ParentID: convoy.ID, Labels: []string{beadmeta.HoldMayorLabel}})
+			want := map[string]string{heldOther.ID: beadmeta.HoldExternalLabel, heldMayor.ID: beadmeta.HoldMayorLabel}
+			before := f.snapshot(t)
+			res, err := launchBatch(f, convoy.ID, holdV2Formula)
+			requireHoldError(t, err, want)
+			var holdErr *DispatchHoldError
+			if errors.As(err, &holdErr) && holdErr.ContainerID != convoy.ID {
+				t.Errorf("ContainerID = %q, want %q", holdErr.ContainerID, convoy.ID)
+			}
+			if res.WorkflowID != "" {
+				t.Errorf("refused convoy launch reported workflow %q", res.WorkflowID)
+			}
+			requireNoWrites(t, before, f.snapshot(t))
+
+			// The direct door: DoSling of the convoy itself.
+			_, err = DoSling(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV2Formula}, f.deps, f.deps.Store)
+			requireHoldError(t, err, want)
+			requireNoWrites(t, before, f.snapshot(t))
+		})
+	}
+	t.Run("v2 closed held member does not block", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, _ := f.newHoldConvoy(t, nil, nil)
+		f.create(t, beads.Bead{ParentID: convoy.ID, Status: "closed", Labels: []string{beadmeta.HoldMayorLabel}})
+		res, err := launchBatch(f, convoy.ID, holdV2Formula)
+		if err != nil {
+			t.Fatalf("convoy launch with only a closed held member: %v", err)
+		}
+		if res.WorkflowID == "" {
+			t.Fatalf("convoy launch started no workflow: %+v", res)
+		}
+	})
+	t.Run("v2 dry run warns for held members", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, children := f.newHoldConvoy(t, nil, []string{beadmeta.HoldMayorLabel}, nil)
+		before := f.snapshot(t)
+		res, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV2Formula, DryRun: true}, f.deps, f.deps.Store)
+		if err != nil {
+			t.Fatalf("dry run of a convoy with a held member: %v", err)
+		}
+		requireHoldWarning(t, res.BeadWarnings, children[0].ID, beadmeta.HoldMayorLabel)
+		requireNoWrites(t, before, f.snapshot(t))
+	})
 }

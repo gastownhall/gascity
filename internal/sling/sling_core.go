@@ -2286,6 +2286,14 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		}
 	}
 
+	// A non-forced v1 formula batch over a held container is refused as a
+	// unit before any member is listed or written.
+	if useFormula != "" && !opts.Force && !opts.DryRun {
+		if hold := beadmeta.DispatchHold(b.Labels); hold != "" {
+			return SlingResult{Target: a.QualifiedName()}, newDispatchHoldError("", []HeldInput{{BeadID: b.ID, Label: hold}})
+		}
+	}
+
 	children, err := listContainerChildren(querier, b.ID, true)
 	if err != nil {
 		return SlingResult{}, fmt.Errorf("listing children of %s: %w", b.ID, err)
