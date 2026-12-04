@@ -2580,9 +2580,10 @@ func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Wri
 		return 1
 	}
 	var installedEnv map[string]string
+	installedEnvRead := false
 	if hadCurrent {
 		if env, err := launchdPlistEnvironment(existing); err == nil {
-			installedEnv = env
+			installedEnv, installedEnvRead = env, true
 		}
 	}
 	carry := carryInstalledSupervisorServiceEnv(data, installedEnv)
@@ -2596,6 +2597,14 @@ func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Wri
 	if contentUnchanged && supervisorAliveHook() != 0 {
 		fmt.Fprintf(stdout, "Installed launchd service: %s\n", path) //nolint:errcheck // best-effort stdout
 		return 0
+	}
+	if installedEnvRead && !contentUnchanged {
+		renderedEnv, err := launchdPlistEnvironment([]byte(content))
+		if err != nil {
+			fmt.Fprintf(stderr, "gc supervisor install: reading rendered plist environment: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		reportSupervisorServiceRewrite(stderr, path, "restarting the supervisor", diffSupervisorServiceEnv(installedEnv, renderedEnv, carry))
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: %v\n", err) //nolint:errcheck // best-effort stderr
