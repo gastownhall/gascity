@@ -10,8 +10,117 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/testutil"
 )
+
+// The credential directory is seeded by root, then handed to a dynamic Claude
+// user so the launcher can write its trust state. Other launch paths must not
+// acquire this ownership change.
+func TestPodCredCopyCredentialOwnership(t *testing.T) {
+	accept, reject := true, false
+	for _, tc := range []struct {
+		name, provider, command, user string
+		accept                        *bool
+		setUser, wantChown            bool
+	}{
+		{"provider_claude", "claude", "provider-wrapper", "credential-user", &accept, true, true},
+		{"executable_claude", "custom", `'/opt/provider tools/claude' --verbose`, "other-user", &accept, true, true},
+		{"non_claude", "codex", "/opt/providers/codex", "credential-user", &accept, true, false},
+		{"startup_dialog_opt_out", "claude", "claude", "credential-user", &reject, true, false},
+		{"executable_startup_dialog_opt_out", "custom", "/opt/providers/claude", "credential-user", &reject, true, false},
+		{"startup_dialogs_not_requested", "claude", "claude", "credential-user", nil, true, false},
+		{"unset_user", "claude", "claude", "", &accept, false, false},
+		{"empty_user", "claude", "claude", "", &accept, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := runtime.Config{
+				ProviderName: tc.provider, Command: tc.command,
+				AcceptStartupDialogs: tc.accept, Env: map[string]string{},
+			}
+			if tc.setUser {
+				cfg.Env["LINUX_USERNAME"] = tc.user
+			}
+			words := shellquote.Split(podCredCopy(cfg))
+			if !tc.wantChown {
+				if at := credentialShellWordsIndex(words, "chown"); at >= 0 {
+					t.Fatalf("unexpected credential chown for %s: %q", tc.name, words[at:])
+				}
+				return
+			}
+
+			// Expectations come from the pod identity contract, independently of
+			// claudeConfigDir. Match complete argv words to catch swapped operands.
+			dir := "/home/" + tc.user + "/.claude"
+			mkdirAt := credentialShellWordsIndex(words, "mkdir", "-p", dir)
+			copyAt := credentialShellWordsIndex(words, "cp", "-rL", "/tmp/claude-secret/.", dir+"/")
+			chownAt := credentialShellWordsIndex(words, "chown", "-R", tc.user, dir)
+			if mkdirAt < 0 || copyAt <= mkdirAt || chownAt <= copyAt {
+				t.Fatalf("want mkdir, credential copy, then chown -R owner=%q path=%q; indexes mkdir=%d copy=%d chown=%d; words=%q",
+					tc.user, dir, mkdirAt, copyAt, chownAt, words)
+			}
+		})
+	}
+}
+
+// Inspect the actual composed entrypoint: a correct podCredCopy alone does not
+// prove the user exists when the ownership handoff runs.
+func TestBuildPodCreatesUserBeforeCredentialOwnership(t *testing.T) {
+	for _, prebaked := range []bool{false, true} {
+		name := "staged"
+		if prebaked {
+			name = "prebaked"
+		}
+		t.Run(name, func(t *testing.T) {
+			accept := true
+			cfg := runtime.Config{
+				ProviderName: "claude", Command: "provider-wrapper", AcceptStartupDialogs: &accept,
+				WorkDir: "/controller-city/rigs/app/worktrees/task",
+				Env: map[string]string{
+					"GC_CITY": "/controller-city", "LINUX_USERNAME": "credential-user",
+					"CLAUDE_CONFIG_DIR": "/controller-host/claude-account",
+				},
+			}
+			pod := buildHostEnvPod4a(t, cfg, prebaked)
+			container := pod.Spec.Containers[0]
+			if len(container.Args) == 0 {
+				t.Fatal("agent container has no entrypoint")
+			}
+			const dir = "/home/credential-user/.claude"
+			if got := effectivePodEnv4a(container.Env)["CLAUDE_CONFIG_DIR"]; got != dir {
+				t.Fatalf("pinned CLAUDE_CONFIG_DIR=%q, want dynamic user's %q", got, dir)
+			}
+			words := shellquote.Split(container.Args[0])
+			userAt := credentialShellWordsIndex(words, "useradd", "-m", "-s", "/bin/bash", "credential-user")
+			mkdirAt := credentialShellWordsIndex(words, "mkdir", "-p", dir)
+			copyAt := credentialShellWordsIndex(words, "cp", "-rL", "/tmp/claude-secret/.", dir+"/")
+			chownAt := credentialShellWordsIndex(words, "chown", "-R", "credential-user", dir)
+			if userAt < 0 || mkdirAt <= userAt || copyAt <= mkdirAt || chownAt <= copyAt {
+				t.Fatalf("entrypoint must create the configured user before mkdir/copy/chown of its pinned credential directory; indexes useradd=%d mkdir=%d copy=%d credential-chown=%d; script=%s",
+					userAt, mkdirAt, copyAt, chownAt, container.Args[0])
+			}
+		})
+	}
+}
+
+// The generated commands terminate literal arguments with semicolons. Splitting
+// shell words preserves quoted operands (including the nested su script), so
+// comparisons do not depend on single versus double quotes or whitespace.
+func credentialShellWordsIndex(words []string, want ...string) int {
+	for i := 0; i+len(want) <= len(words); i++ {
+		match := true
+		for j, word := range want {
+			if strings.TrimSuffix(words[i+j], ";") != word {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
 
 // Run the emitted entrypoint through credential copy, then stop at the owned
 // base64/su double before launcher-file writes. Every filesystem path the
