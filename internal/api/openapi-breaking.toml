@@ -281,3 +281,46 @@ target = "components"
 # removed the problem type `urn:gascity:error:when-not-supported` from ErrorModel.type x-gascity-problem-types
 reason = "the lane now runs every message when as a lane op (now and the legacy interrupt as a deliver-now unit), so POST /v0/city/{cityName}/session/{id}/ops accepts them and no route returns when-not-supported; the type existed only for that refusal (#8144)"
 pr = "#8145"
+
+# PR #9378: session.config_drift_deferred also signals a pinned named
+# session's config drift (hold = "pin"), which no work bead holds, so its
+# payload's work_bead_id is set only when hold is "work".
+[[waiver]]
+fingerprint = "adbd77b5bab1"
+check = "response-property-became-optional"
+target = "GET /v0/city/{cityName}/events"
+# the response property `items/items/oneOf[subschema #82: TypedEventStreamEnvelope session.config_drift_deferred]/payload/work_bead_id` became optional for the status `200`
+reason = "a pin hold names no work bead; held-work events still carry work_bead_id, and the typed hold field says which kind of event a subscriber reads"
+pr = "#9378"
+
+[[waiver]]
+fingerprint = "94494e26f67b"
+check = "response-property-became-optional"
+target = "GET /v0/city/{cityName}/events/stream"
+# the response property `items/oneOf[subschema #1: Event event]/data/oneOf[subschema #82: TypedEventStreamEnvelope session.config_drift_deferred]/payload/work_bead_id` became optional for the status `200`
+reason = "a pin hold names no work bead; held-work events still carry work_bead_id, and the typed hold field says which kind of event a subscriber reads"
+pr = "#9378"
+
+[[waiver]]
+fingerprint = "901129de1e40"
+check = "response-property-became-optional"
+target = "GET /v0/city/{cityName}/request/{requestId}"
+# the response property `event/oneOf[subschema #82: TypedEventStreamEnvelope session.config_drift_deferred]/payload/work_bead_id` became optional for the status `200`
+reason = "a pin hold names no work bead; held-work events still carry work_bead_id, and the typed hold field says which kind of event a subscriber reads"
+pr = "#9378"
+
+[[waiver]]
+fingerprint = "776f17428510"
+check = "response-property-became-optional"
+target = "GET /v0/events"
+# the response property `items/items/oneOf[subschema #82: TypedTaggedEventStreamEnvelope session.config_drift_deferred]/payload/work_bead_id` became optional for the status `200`
+reason = "a pin hold names no work bead; held-work events still carry work_bead_id, and the typed hold field says which kind of event a subscriber reads"
+pr = "#9378"
+
+[[waiver]]
+fingerprint = "78ab5d801d6b"
+check = "response-property-became-optional"
+target = "GET /v0/events/stream"
+# the response property `items/oneOf[subschema #2: Event tagged_event]/data/oneOf[subschema #82: TypedTaggedEventStreamEnvelope session.config_drift_deferred]/payload/work_bead_id` became optional for the status `200`
+reason = "a pin hold names no work bead; held-work events still carry work_bead_id, and the typed hold field says which kind of event a subscriber reads"
+pr = "#9378"

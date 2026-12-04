@@ -702,19 +702,32 @@ func SessionUnknownStatePayloadJSON(sessionID, sessionName, state string, firstS
 	return b
 }
 
+// Holds carried by SessionConfigDriftDeferredPayload.Hold.
+const (
+	// ConfigDriftHoldWork: an ordinary seat's open assigned work holds the
+	// restart back until the work closes; WorkBeadID names the bead.
+	ConfigDriftHoldWork = "work"
+	// ConfigDriftHoldPin: the operator's pin (gc session pin) on a
+	// configured named session holds the restart back for as long as the
+	// pin stands; the reconciler never applies the drift itself.
+	ConfigDriftHoldPin = "pin"
+)
+
 // SessionConfigDriftDeferredPayload carries the machine-readable context for
 // a session.config_drift_deferred event: a config-drift restart the reconciler
-// defers because an ordinary seat holds assigned work. The envelope Message
-// renders the same facts as operator text; this payload is the machine
-// contract so subscribers can correlate the seat and the held bead, see which
-// configuration fields drifted, and tell the first observation from the
-// past-horizon escalation.
+// defers because a hold stands on the session (an ordinary seat's assigned
+// work, or an operator's pin on a configured named session). The envelope
+// Message renders the same facts as operator text; this payload is the
+// machine contract so subscribers can correlate the session and what holds
+// it, see which configuration fields drifted, and tell the first observation
+// from the past-horizon escalation.
 type SessionConfigDriftDeferredPayload struct {
-	SessionID      string   `json:"session_id" doc:"Canonical session bead ID of the deferred seat (also the envelope Subject)."`
+	SessionID      string   `json:"session_id" doc:"Canonical session bead ID of the deferred session (also the envelope Subject)."`
 	SessionName    string   `json:"session_name,omitempty" doc:"Runtime session name from the session bead metadata, when set."`
-	Template       string   `json:"template" doc:"Template of the seat."`
+	Template       string   `json:"template" doc:"Template of the session."`
 	DriftedFields  []string `json:"drifted_fields" nullable:"false" doc:"Names of the configuration fields whose fingerprint changed. Never null; empty when the stored fingerprint breakdown is unavailable."`
-	WorkBeadID     string   `json:"work_bead_id" doc:"ID of the assigned work bead observed holding the restart back."`
+	Hold           string   `json:"hold" enum:"work,pin" doc:"What holds the restart back: work (open assigned work, named by work_bead_id) or pin (the operator's pin on a configured named session, which the reconciler never overrides)."`
+	WorkBeadID     string   `json:"work_bead_id,omitempty" doc:"ID of the assigned work bead observed holding the restart back; set only when hold is work."`
 	DeferredSince  string   `json:"deferred_since" doc:"RFC3339 timestamp the deferral episode was first recorded; the escalation clock counts from here."`
 	PendingSeconds int64    `json:"pending_seconds" doc:"Whole seconds the episode had been deferred when the event fired."`
 	Escalated      bool     `json:"escalated" doc:"False on the first observation; true on the single emission after the episode outlives [daemon] drift_deferral_escalate_after."`
@@ -724,10 +737,27 @@ type SessionConfigDriftDeferredPayload struct {
 // variant.
 func (SessionConfigDriftDeferredPayload) IsEventPayload() {}
 
+// UnmarshalJSON decodes a session.config_drift_deferred payload. An event
+// recorded before the payload carried hold has no hold key, and every such
+// event was a work hold (the only hold the reconciler signaled then), so an
+// absent hold decodes as ConfigDriftHoldWork and replayed history still meets
+// the hold enum. Only an absent hold is filled in: a payload that carries one
+// decodes as it was recorded.
+func (p *SessionConfigDriftDeferredPayload) UnmarshalJSON(data []byte) error {
+	type plain SessionConfigDriftDeferredPayload
+	decoded := plain{Hold: ConfigDriftHoldWork}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return fmt.Errorf("decode session config drift deferred payload: %w", err)
+	}
+	*p = SessionConfigDriftDeferredPayload(decoded)
+	return nil
+}
+
 // SessionConfigDriftDeferredPayloadJSON builds the JSON wire form for
 // attachment to an events.Event.Payload field. A nil driftedFields is sent as
-// an empty list.
-func SessionConfigDriftDeferredPayloadJSON(sessionID, sessionName, template string, driftedFields []string, workBeadID string, deferredSince time.Time, pending time.Duration, escalated bool) json.RawMessage {
+// an empty list; workBeadID is empty for a hold other than
+// ConfigDriftHoldWork.
+func SessionConfigDriftDeferredPayloadJSON(sessionID, sessionName, template string, driftedFields []string, hold, workBeadID string, deferredSince time.Time, pending time.Duration, escalated bool) json.RawMessage {
 	if driftedFields == nil {
 		driftedFields = []string{}
 	}
@@ -736,6 +766,7 @@ func SessionConfigDriftDeferredPayloadJSON(sessionID, sessionName, template stri
 		SessionName:    sessionName,
 		Template:       template,
 		DriftedFields:  driftedFields,
+		Hold:           hold,
 		WorkBeadID:     workBeadID,
 		DeferredSince:  deferredSince.UTC().Format(time.RFC3339),
 		PendingSeconds: int64(pending / time.Second),

@@ -1473,7 +1473,7 @@
         },
         "drift_deferral_escalate_after": {
           "type": "string",
-          "description": "DriftDeferralEscalateAfter is how long a config-drift restart may stay\ndeferred behind a seat's held work before the controller emits one\nescalated session.config_drift_deferred event for the episode. The\nescalation is a signal only: it never drains, restarts or kills the\nsession. Positive Go duration string (e.g., \"30m\", \"4h\"). Defaults to\n\"1h\".",
+          "description": "DriftDeferralEscalateAfter is how long a config-drift restart may stay\nheld, behind a session's assigned work or a named session's pin, before\nthe controller emits one escalated session.config_drift_deferred event\nfor the episode; while the session is detached, the hold is signaled\nonce when first recorded and escalated once. The escalation is a signal\nonly: it never drains, restarts or kills the session. A pinned session\nis never restarted for config drift; apply the change with\ngc session reset, gc runtime request-restart from the session\n(or gc handoff, in mode \"always\"), or gc session unpin. Positive Go\nduration string (e.g., \"30m\", \"4h\"). Defaults to \"1h\".",
           "default": "1h"
         },
         "observe_paths": {

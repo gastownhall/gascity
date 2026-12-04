@@ -160,12 +160,15 @@ func TestSessionConfigDriftDeferredPayloadContract(t *testing.T) {
 		name   string
 		fields []string
 		want   string
+		hold   string
+		work   string
 	}{
-		{"missing breakdown stays an empty list", nil, `[]`},
-		{"field names", []string{"command", "env"}, `["command","env"]`},
+		{"missing breakdown stays an empty list", nil, `[]`, ConfigDriftHoldWork, "bd-9"},
+		{"field names", []string{"command", "env"}, `["command","env"]`, ConfigDriftHoldWork, "bd-9"},
+		{"a pin hold names no work bead", []string{"command"}, `["command"]`, ConfigDriftHoldPin, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			raw := SessionConfigDriftDeferredPayloadJSON("gc-1", "", "worker", tc.fields, "bd-9", since, 90*time.Minute+500*time.Millisecond, true)
+			raw := SessionConfigDriftDeferredPayloadJSON("gc-1", "", "worker", tc.fields, tc.hold, tc.work, since, 90*time.Minute+500*time.Millisecond, true)
 			var wire map[string]json.RawMessage
 			if err := json.Unmarshal(raw, &wire); err != nil {
 				t.Fatalf("unmarshal %s: %v", raw, err)
@@ -176,6 +179,12 @@ func TestSessionConfigDriftDeferredPayloadContract(t *testing.T) {
 			if _, ok := wire["session_name"]; ok {
 				t.Errorf("session_name present though unset: %s", raw)
 			}
+			if got := string(wire["hold"]); got != `"`+tc.hold+`"` {
+				t.Errorf("hold = %s, want %q", got, tc.hold)
+			}
+			if _, ok := wire["work_bead_id"]; ok != (tc.work != "") {
+				t.Errorf("work_bead_id present = %t, want %t: %s", ok, tc.work != "", raw)
+			}
 			got, registered, err := events.DecodePayload(events.SessionConfigDriftDeferred, raw)
 			if err != nil || !registered {
 				t.Fatalf("DecodePayload = %v, registered %v", err, registered)
@@ -184,7 +193,7 @@ func TestSessionConfigDriftDeferredPayloadContract(t *testing.T) {
 			if !ok {
 				t.Fatalf("payload = %T, want SessionConfigDriftDeferredPayload", got)
 			}
-			if p.SessionID != "gc-1" || p.Template != "worker" || p.WorkBeadID != "bd-9" || !p.Escalated {
+			if p.SessionID != "gc-1" || p.Template != "worker" || p.Hold != tc.hold || p.WorkBeadID != tc.work || !p.Escalated {
 				t.Errorf("payload = %+v", p)
 			}
 			if p.DeferredSince != "2026-03-04T04:06:07Z" || p.PendingSeconds != 5400 {
@@ -197,12 +206,77 @@ func TestSessionConfigDriftDeferredPayloadContract(t *testing.T) {
 	if f := schema.Properties["drifted_fields"]; f == nil || f.Nullable {
 		t.Errorf("drifted_fields schema = %+v, want a non-nullable array", f)
 	}
-	for _, name := range []string{"session_id", "template", "drifted_fields", "work_bead_id", "deferred_since", "pending_seconds", "escalated"} {
+	for _, name := range []string{"session_id", "template", "drifted_fields", "hold", "deferred_since", "pending_seconds", "escalated"} {
 		if !slices.Contains(schema.Required, name) {
 			t.Errorf("%s not required in %v", name, schema.Required)
 		}
 	}
+	if slices.Contains(schema.Required, "work_bead_id") {
+		t.Errorf("work_bead_id required in %v, want it set only for a work hold", schema.Required)
+	}
+	if h := schema.Properties["hold"]; h == nil || !slices.Equal(h.Enum, []any{ConfigDriftHoldWork, ConfigDriftHoldPin}) {
+		t.Errorf("hold schema = %+v, want the enum [work pin]", h)
+	}
 	if author, ok := events.RegisteredAuthorship(events.SessionConfigDriftDeferred); !ok || author != events.AuthorController {
 		t.Errorf("authorship = %v, %v; want controller", author, ok)
 	}
+
+	// An event recorded before the payload carried hold names its work bead
+	// and no hold. Every wire projection replays it as the work hold it was,
+	// which the published schema accepts, not as an empty hold the enum
+	// refuses.
+	t.Run("an event recorded before hold existed replays as a work hold", func(t *testing.T) {
+		ev := events.Event{
+			Seq:     9,
+			Type:    events.SessionConfigDriftDeferred,
+			Ts:      since,
+			Actor:   "gc",
+			Subject: "gc-1",
+			Payload: json.RawMessage(`{"session_id":"gc-1","template":"worker","drifted_fields":["command"],"work_bead_id":"bd-9","deferred_since":"2026-03-04T04:06:07Z","pending_seconds":5400,"escalated":true}`),
+		}
+		tagged := events.TaggedEvent{Event: ev, City: "gascity"}
+		wire, ok := toWireEvent(ev)
+		if !ok {
+			t.Fatal("toWireEvent ok = false, want true")
+		}
+		taggedWire, ok := toWireTaggedEvent(tagged)
+		if !ok {
+			t.Fatal("toWireTaggedEvent ok = false, want true")
+		}
+		env, err := wireEventFrom(ev, nil)
+		if err != nil {
+			t.Fatalf("wireEventFrom: %v", err)
+		}
+		taggedEnv, err := wireTaggedEventFrom(tagged, nil)
+		if err != nil {
+			t.Fatalf("wireTaggedEventFrom: %v", err)
+		}
+		validator := huma.NewModelValidator()
+		for _, projection := range []struct {
+			name string
+			wire any
+		}{
+			{"toWireEvent", wire},
+			{"toWireTaggedEvent", taggedWire},
+			{"wireEventFrom", env},
+			{"wireTaggedEventFrom", taggedEnv},
+		} {
+			b, err := json.Marshal(projection.wire)
+			if err != nil {
+				t.Fatalf("%s: marshal: %v", projection.name, err)
+			}
+			var out struct {
+				Payload map[string]any `json:"payload"`
+			}
+			if err := json.Unmarshal(b, &out); err != nil {
+				t.Fatalf("%s: unmarshal %s: %v", projection.name, b, err)
+			}
+			if out.Payload["hold"] != ConfigDriftHoldWork || out.Payload["work_bead_id"] != "bd-9" {
+				t.Errorf("%s payload = %v, want hold %q naming work bead bd-9", projection.name, out.Payload, ConfigDriftHoldWork)
+			}
+			if errs := validator.Validate(reflect.TypeOf(SessionConfigDriftDeferredPayload{}), out.Payload); errs != nil {
+				t.Errorf("%s payload %v fails the published schema: %v", projection.name, out.Payload, errs)
+			}
+		}
+	})
 }

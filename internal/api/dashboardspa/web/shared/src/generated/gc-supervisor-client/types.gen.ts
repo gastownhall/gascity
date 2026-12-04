@@ -3894,11 +3894,15 @@ export type SessionConfigDriftDeferredPayload = {
      */
     escalated: boolean;
     /**
+     * What holds the restart back: work (open assigned work, named by work_bead_id) or pin (the operator's pin on a configured named session, which the reconciler never overrides).
+     */
+    hold: 'work' | 'pin';
+    /**
      * Whole seconds the episode had been deferred when the event fired.
      */
     pending_seconds: number;
     /**
-     * Canonical session bead ID of the deferred seat (also the envelope Subject).
+     * Canonical session bead ID of the deferred session (also the envelope Subject).
      */
     session_id: string;
     /**
@@ -3906,13 +3910,13 @@ export type SessionConfigDriftDeferredPayload = {
      */
     session_name?: string;
     /**
-     * Template of the seat.
+     * Template of the session.
      */
     template: string;
     /**
-     * ID of the assigned work bead observed holding the restart back.
+     * ID of the assigned work bead observed holding the restart back; set only when hold is work.
      */
-    work_bead_id: string;
+    work_bead_id?: string;
 };
 
 export type SessionCreateBody = {

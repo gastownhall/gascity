@@ -4072,6 +4072,24 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							}
 							continue
 						}
+						if pinnedConfiguredNamedSessionKillProtected(infoByID[id]) {
+							// A pinned configured named session is an
+							// operator-declared critical conversation: config
+							// drift never recycles it, whether or not the
+							// deferral write lands. The hold is signaled as a
+							// drift episode (first observation, then one
+							// escalation past the horizon), and the change is
+							// applied only by an explicit reset
+							// (pinnedDriftRemedy names the commands that
+							// record one) or gc session unpin.
+							recordConfigDriftHoldEpisode(infoByID[id], sessFront, tick, rec, driftDeferralHorizon(cfg), driftKey, driftedFields, driftHold{Kind: driftHoldPin}, clk.Now(), stderr)
+							if trace != nil {
+								trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeDeferredActive, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
+									"active_reason": "pinned",
+								}))
+							}
+							continue
+						}
 						if isNamedSessionInfo(infoByID[id]) {
 							// Defer config-drift restart for named sessions
 							// that are actively in use (pending interaction,
@@ -4178,7 +4196,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 									}))
 								}
 								logDrainSkip(dt, stdout, id, fmt.Sprintf("Skipping config-drift drain for '%s': live assigned work found", name), clk.Now())
-								recordConfigDriftHeldWorkEpisode(infoByID[id], sessFront, tick, rec, driftDeferralHorizon(cfg), driftKey, driftedFields, heldBy.ID, clk.Now(), stderr)
+								recordConfigDriftHoldEpisode(infoByID[id], sessFront, tick, rec, driftDeferralHorizon(cfg), driftKey, driftedFields, driftHold{Kind: driftHoldWork, WorkBeadID: heldBy.ID}, clk.Now(), stderr)
 								continue
 							}
 							if launchOnlyDrift {
@@ -6522,20 +6540,10 @@ func pinnedConfiguredNamedSessionKillProtected(info sessionpkg.Info) bool {
 // (WI-6 R3): the active-use reason reads its pending-interaction deferral off
 // Info via namedSessionActiveUseReasonInfo (the runtime activity probes inside it
 // stay raw, §7), and the persisted deferral-timer read/write side is likewise
-// typed.
+// typed. Its activity deferrals are bounded, so a failed deferral write does
+// not defer; a pinned configured named session never reaches it, its caller
+// holding the drift for as long as the pin stands.
 func shouldDeferNamedSessionConfigDrift(info sessionpkg.Info, sessFront *sessionpkg.Store, sp runtime.Provider, name string, clk clock.Clock, driftKey string) (string, bool, error) {
-	// A pinned configured named session is an operator-declared critical
-	// conversation (for example, the mayor). Config drift must never collaterally
-	// recycle it. The deferral timer is still recorded so the drift stays
-	// observable rather than silently ignored.
-	if pinnedConfiguredNamedSessionKillProtected(info) {
-		if clk != nil && (info.ConfigDriftDeferredKey != driftKey || info.ConfigDriftDeferredAt == "") {
-			if err := recordNamedSessionConfigDriftDeferredAt(info, sessFront, clk.Now().UTC(), driftKey); err != nil {
-				return "", false, err
-			}
-		}
-		return "pinned", true, nil
-	}
 	reason, active, observationErr := namedSessionActiveUseReasonInfo(info, sp, name, clk)
 	if observationErr != nil {
 		return "", false, observationErr
@@ -6600,13 +6608,13 @@ func recordNamedSessionConfigDriftDeferredAt(info sessionpkg.Info, sessFront *se
 	})
 }
 
-// recordConfigDriftHeldWorkEpisode is legacy's held-work drift episode
-// (#8345): an observation that writes (its first, or its one escalation
+// recordConfigDriftHoldEpisode is legacy's drift episode under hold (open
+// work, #8345, or a pin): an observation that writes (its first, or its one escalation
 // past horizon) folds the write into the tick and records
 // session.config_drift_deferred; a failed write is logged and records
 // nothing, for a later pass to retry. The write is driftEpisodePatch's, the
 // registered builder step.Patch comes from, so its keys resolve as advisory.
-func recordConfigDriftHeldWorkEpisode(info sessionpkg.Info, sessFront *sessionpkg.Store, tick *reconcileTick, rec events.Recorder, horizon time.Duration, driftKey string, fields []string, workBeadID string, now time.Time, stderr io.Writer) {
+func recordConfigDriftHoldEpisode(info sessionpkg.Info, sessFront *sessionpkg.Store, tick *reconcileTick, rec events.Recorder, horizon time.Duration, driftKey string, fields []string, hold driftHold, now time.Time, stderr io.Writer) {
 	step := driftEpisode(info, driftKey, now, horizon)
 	if step.Patch == nil || sessFront == nil || info.ID == "" {
 		return
@@ -6615,7 +6623,7 @@ func recordConfigDriftHeldWorkEpisode(info sessionpkg.Info, sessFront *sessionpk
 		fmt.Fprintf(stderr, "session reconciler: recording config-drift deferral for %s: %v\n", info.ID, err) //nolint:errcheck
 		return
 	}
-	rec.Record(configDriftDeferredEvent(tick.apply(info.ID, step.Patch), fields, workBeadID, step.Since, now, step.Escalated))
+	rec.Record(configDriftDeferredEvent(tick.apply(info.ID, step.Patch), fields, hold, step.Since, now, step.Escalated))
 }
 
 func clearSessionConfigDriftDeferral(info sessionpkg.Info, sessFront *sessionpkg.Store) error {
