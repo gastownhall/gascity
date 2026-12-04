@@ -508,3 +508,53 @@ func TestResolveOutbound_EmptySessionRejected(t *testing.T) {
 		})
 	}
 }
+
+// newOutboundDepsFor wires a stub adapter for ref over fabric and captures the
+// events HandleOutbound emits.
+func newOutboundDepsFor(fabric Services, ref ConversationRef) (*stubAdapter, *[]capturedEvent, OutboundDeps) {
+	adapter := newStubAdapter("stub", ref)
+	reg := NewAdapterRegistry()
+	reg.Register(AdapterKey{Provider: ref.Provider, AccountID: ref.AccountID}, adapter)
+	captured := make([]capturedEvent, 0)
+	emit := func(eventType, subject string, payload events.Payload) {
+		captured = append(captured, capturedEvent{Type: eventType, Subject: subject, Payload: payload})
+	}
+	return adapter, &captured, OutboundDeps{Services: fabric, Registry: reg, EmitEvent: emit}
+}
+
+func TestResolveOutbound_SeatKeyedParticipantMatchesLiveBeadID(t *testing.T) {
+	room := newSeatKeyedRoom(t)
+
+	decision, err := room.fabric.Groups.ResolveOutbound(context.Background(), room.ref, room.liveID)
+	if err != nil {
+		t.Fatalf("ResolveOutbound(live bead ID): %v", err)
+	}
+	if decision.Match != GroupRouteParticipantMatch || decision.Participant.ID != room.participant.ID {
+		t.Fatalf("ResolveOutbound(live bead ID) = %+v, want participant match on %s", decision, room.participant.ID)
+	}
+
+	adapter, _, deps := newOutboundDepsFor(room.fabric, room.ref)
+	if _, err := HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+		SessionID:    room.liveID,
+		Conversation: room.ref,
+		Text:         "hello room",
+	}); err != nil {
+		t.Fatalf("HandleOutbound(live bead ID): %v", err)
+	}
+	if len(adapter.publishs) != 1 || adapter.publishs[0].SessionID != room.liveID {
+		t.Fatalf("adapter publishes = %+v, want one publish from %s", adapter.publishs, room.liveID)
+	}
+
+	unrelatedID := makeSessionBeadWith(t, room.sessions, map[string]string{"session_name": "rig/unrelated"})
+	_, err = HandleOutbound(context.Background(), deps, testControllerCaller(), OutboundRequest{
+		SessionID:    unrelatedID,
+		Conversation: room.ref,
+		Text:         "intruder",
+	})
+	if err == nil || !strings.Contains(err.Error(), "no active binding for conversation") {
+		t.Fatalf("HandleOutbound(unrelated session) error = %v, want no active binding", err)
+	}
+	if len(adapter.publishs) != 1 {
+		t.Fatalf("adapter publishes = %d after unrelated publish, want 1", len(adapter.publishs))
+	}
+}
