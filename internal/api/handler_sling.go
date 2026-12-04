@@ -301,6 +301,12 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 		if errors.As(err, &attachedErr) {
 			return nil, http.StatusConflict, "molecule_attached", err.Error(), nil
 		}
+		// A held input is a state conflict the caller resolves (release the
+		// hold or force), not a malformed request.
+		var holdErr *sling.DispatchHoldError
+		if errors.As(err, &holdErr) {
+			return nil, http.StatusConflict, "dispatch_hold", err.Error(), nil
+		}
 		var lookupErr *sling.BeadLookupError
 		if errors.As(err, &lookupErr) {
 			fmt.Fprintf(apiSlingStderr(), "gc api sling: %v\n", lookupErr) //nolint:errcheck
