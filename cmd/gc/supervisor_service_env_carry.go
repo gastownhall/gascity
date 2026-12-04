@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 )
@@ -60,6 +61,15 @@ type supervisorEnvCarryReport struct {
 	// Removed holds managed keys the installed file sets but no env source
 	// supplies; the regenerated file drops them.
 	Removed []string
+	// Added holds keys the regenerated file defines that the installed file
+	// did not.
+	Added []string
+	// Changed holds keys present in both files whose value the regeneration
+	// replaces.
+	Changed []string
+	// Kept holds operator-owned keys carried over from the installed file
+	// because no env source supplies them.
+	Kept []string
 }
 
 // carrySupervisorServiceEnv returns a copy of data whose ExtraEnv carries
@@ -88,10 +98,50 @@ func carrySupervisorServiceEnv(data *supervisorServiceData, installed, rendered 
 			continue
 		}
 		extra = append(extra, supervisorServiceEnvVar{Name: key, Value: installed[key]})
+		report.Kept = append(report.Kept, key)
 	}
 	sort.Slice(extra, func(i, j int) bool { return extra[i].Name < extra[j].Name })
 	merged.ExtraEnv = extra
+	final := make(map[string]string, len(rendered)+len(extra))
+	for key, value := range rendered {
+		final[key] = value
+	}
+	for _, entry := range extra {
+		final[entry.Name] = entry.Value
+	}
+	for _, key := range supervisorSortedEnvKeys(final) {
+		installedValue, ok := installed[key]
+		if !ok {
+			report.Added = append(report.Added, key)
+			continue
+		}
+		if installedValue != final[key] {
+			report.Changed = append(report.Changed, key)
+		}
+	}
 	return &merged, report
+}
+
+// reportSupervisorServiceEnvCarry prints, keyed by name only, what a service
+// file regeneration did to the installed environment. header says which
+// file is being rewritten and what happens to the supervisor; each class
+// line lists key names, never values, so secrets never reach the output.
+func reportSupervisorServiceEnvCarry(stderr io.Writer, header string, report *supervisorEnvCarryReport) {
+	fmt.Fprintln(stderr, header) //nolint:errcheck // best-effort stderr
+	if len(report.Added) > 0 {
+		fmt.Fprintf(stderr, "gc supervisor install: env added: %s\n", strings.Join(report.Added, ", ")) //nolint:errcheck // best-effort stderr
+	}
+	if len(report.Changed) > 0 {
+		fmt.Fprintf(stderr, "gc supervisor install: env changed: %s\n", strings.Join(report.Changed, ", ")) //nolint:errcheck // best-effort stderr
+	}
+	if len(report.Kept) > 0 {
+		fmt.Fprintf(stderr, "gc supervisor install: env kept from the existing file (not managed by gc): %s\n", strings.Join(report.Kept, ", ")) //nolint:errcheck // best-effort stderr
+	}
+	if len(report.Removed) > 0 {
+		fmt.Fprintf(stderr, //nolint:errcheck // best-effort stderr
+			"gc supervisor install: env removed (managed by gc, no source supplies it): %s — export it or add it to %s\n",
+			strings.Join(report.Removed, ", "), supervisorSecretsEnvFilePath())
+	}
 }
 
 // supervisorSortedEnvKeys returns env's keys sorted by name.

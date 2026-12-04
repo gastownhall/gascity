@@ -2593,10 +2593,10 @@ func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Wri
 		fmt.Fprintf(stdout, "Installed launchd service: %s\n", path) //nolint:errcheck // best-effort stdout
 		return 0
 	}
-	if carryReport != nil && len(carryReport.Removed) > 0 {
-		fmt.Fprintf(stderr, //nolint:errcheck // best-effort stderr
-			"gc supervisor install: env removed (managed by gc, no source supplies it): %s — export it or add it to %s\n",
-			strings.Join(carryReport.Removed, ", "), supervisorSecretsEnvFilePath())
+	if carryReport != nil && !contentUnchanged {
+		reportSupervisorServiceEnvCarry(stderr,
+			fmt.Sprintf("gc supervisor install: updating existing launchd service %s and restarting the supervisor", path),
+			carryReport)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -2771,6 +2771,7 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 		fmt.Fprintf(stderr, "gc supervisor install: rendering unit: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	var carryReport *supervisorEnvCarryReport
 	if hadCurrent && installedEnv != nil {
 		renderedEnv, rerr := systemdUnitEnvironment([]byte(content))
 		if rerr != nil {
@@ -2778,6 +2779,7 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 			return 1
 		}
 		merged, report := carrySupervisorServiceEnv(data, installedEnv, renderedEnv)
+		carryReport = report
 		if len(report.Invalid) > 0 {
 			fmt.Fprintf(stderr, "gc supervisor install: warning: dropping environment keys whose names cannot be rendered: %s\n", strings.Join(report.Invalid, ", ")) //nolint:errcheck // best-effort stderr
 		}
@@ -2809,6 +2811,15 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 			fmt.Fprintf(stderr, "gc supervisor install: active supervisor pid %d does not have %s=1. Refusing systemd warm refresh because this first post-upgrade install would stop managed sessions. Stop or drain agents intentionally with 'gc supervisor stop --wait', then rerun 'gc supervisor install'.\n", pid, supervisorPreserveSessionsOnSignalEnv) //nolint:errcheck // best-effort stderr
 			return 1
 		}
+	}
+	if carryReport != nil && contentChanged {
+		refresh := "starting the supervisor"
+		if active {
+			refresh = "warm-refreshing the supervisor"
+		}
+		reportSupervisorServiceEnvCarry(stderr,
+			fmt.Sprintf("gc supervisor install: updating existing systemd unit %s and %s", path, refresh),
+			carryReport)
 	}
 	if err := writeSupervisorServiceFile(path, []byte(content)); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: writing unit: %v\n", err) //nolint:errcheck // best-effort stderr

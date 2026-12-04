@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	goruntime "runtime"
 	"strings"
 	"testing"
@@ -529,5 +530,167 @@ func TestRegisterCityWithSupervisorStartStillRefreshesService(t *testing.T) {
 	}
 	if *reloadCalls != 1 {
 		t.Fatalf("reloadSupervisor called %d times, want exactly 1", *reloadCalls)
+	}
+}
+
+// TestInstallSupervisorLaunchdReportsRewriteKeyNamesOnly covers the report
+// half of the carry: a regeneration that changes the environment prints, on
+// stderr, one header saying the existing service is being updated and
+// restarted plus one line per class of change — and every line carries key
+// names only, never values, so secrets stay out of the transcript.
+func TestInstallSupervisorLaunchdReportsRewriteKeyNamesOnly(t *testing.T) {
+	homeDir := t.TempDir()
+	gcHome := filepath.Join(homeDir, ".gc")
+	currentBinary := filepath.Join(homeDir, "bin", "gc")
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", gcHome)
+	setSupervisorInstallForceForTest(t, false)
+
+	data := supervisorInstallGuardServiceData(gcHome, currentBinary)
+	data.ExtraEnv = []supervisorServiceEnvVar{
+		{Name: "LANG", Value: "new-lang-source-value"},
+		{Name: "T3_HOME", Value: "t3-home-source-value"},
+	}
+	installedData := *data
+	installedData.ExtraEnv = []supervisorServiceEnvVar{{Name: "LANG", Value: "old-lang-installed-value"}}
+	installedContent, err := renderSupervisorTemplate(supervisorLaunchdTemplate, &installedData)
+	if err != nil {
+		t.Fatalf("rendering installed plist: %v", err)
+	}
+	const envOpen = "<key>EnvironmentVariables</key>\n    <dict>"
+	spliced := strings.Replace(installedContent, envOpen,
+		envOpen+
+			"\n        <key>GC_BEADS</key>\n        <string>carried-secret-value-1</string>"+
+			"\n        <key>GC_DOLT_PASSWORD</key>\n        <string>old-managed-secret-value</string>", 1)
+	plistPath := supervisorLaunchdPlistPath()
+	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plistPath, []byte(spliced), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	oldRun := supervisorLaunchctlRun
+	oldAlive := supervisorAliveHook
+	supervisorLaunchctlRun = func(...string) error { return nil }
+	supervisorAliveHook = func() int { return 0 }
+	t.Cleanup(func() {
+		supervisorLaunchctlRun = oldRun
+		supervisorAliveHook = oldAlive
+	})
+
+	var stdout, stderr bytes.Buffer
+	if code := installSupervisorLaunchd(data, &stdout, &stderr); code != 0 {
+		t.Fatalf("installSupervisorLaunchd code = %d; stderr=%q", code, stderr.String())
+	}
+	for _, want := range []string{
+		"updating existing launchd service",
+		"restarting the supervisor",
+		"env added: T3_HOME",
+		"env changed: LANG",
+		"env kept from the existing file (not managed by gc): GC_BEADS",
+		"env removed (managed by gc, no source supplies it): GC_DOLT_PASSWORD",
+	} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr = %q, want it to contain %q", stderr.String(), want)
+		}
+	}
+	if want := supervisorSecretsEnvFilePath(); !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stderr = %q, want the secrets.env remedy %q", stderr.String(), want)
+	}
+	for _, secret := range []string{
+		"old-lang-installed-value", "new-lang-source-value", "t3-home-source-value",
+		"carried-secret-value-1", "old-managed-secret-value",
+	} {
+		if strings.Contains(stderr.String(), secret) || strings.Contains(stdout.String(), secret) {
+			t.Fatalf("env value %q leaked to output; stderr=%q stdout=%q", secret, stderr.String(), stdout.String())
+		}
+	}
+}
+
+func TestSupervisorServiceEnvCarry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		dataEnv    []supervisorServiceEnvVar
+		rendered   map[string]string
+		installed  map[string]string
+		wantEnv    []supervisorServiceEnvVar
+		wantReport supervisorEnvCarryReport
+	}{
+		{
+			name:       "source value wins over the installed value",
+			dataEnv:    []supervisorServiceEnvVar{{Name: "LANG", Value: "c-new"}},
+			rendered:   map[string]string{"GC_HOME": "h", "PATH": "p", "LANG": "c-new"},
+			installed:  map[string]string{"GC_HOME": "h", "PATH": "p", "LANG": "c-old"},
+			wantEnv:    []supervisorServiceEnvVar{{Name: "LANG", Value: "c-new"}},
+			wantReport: supervisorEnvCarryReport{Changed: []string{"LANG"}},
+		},
+		{
+			name:       "operator key carried",
+			rendered:   map[string]string{"GC_HOME": "h", "PATH": "p"},
+			installed:  map[string]string{"GC_HOME": "h", "PATH": "p", "GC_BEADS": "file"},
+			wantEnv:    []supervisorServiceEnvVar{{Name: "GC_BEADS", Value: "file"}},
+			wantReport: supervisorEnvCarryReport{Kept: []string{"GC_BEADS"}},
+		},
+		{
+			name:      "key absent from the file is not resurrected",
+			rendered:  map[string]string{"GC_HOME": "h"},
+			installed: map[string]string{"GC_HOME": "h"},
+			wantEnv:   []supervisorServiceEnvVar{},
+		},
+		{
+			name:       "managed key with no source is removed",
+			rendered:   map[string]string{"GC_HOME": "h"},
+			installed:  map[string]string{"GC_HOME": "h", "GC_DOLT_PASSWORD": "pw"},
+			wantEnv:    []supervisorServiceEnvVar{},
+			wantReport: supervisorEnvCarryReport{Removed: []string{"GC_DOLT_PASSWORD"}},
+		},
+		{
+			name:       "provider credential with no source is removed",
+			rendered:   map[string]string{},
+			installed:  map[string]string{"AWS_ACCESS_KEY_ID": "ak"},
+			wantEnv:    []supervisorServiceEnvVar{},
+			wantReport: supervisorEnvCarryReport{Removed: []string{"AWS_ACCESS_KEY_ID"}},
+		},
+		{
+			name:       "name that cannot be rendered is dropped",
+			rendered:   map[string]string{},
+			installed:  map[string]string{"BAD-KEY": "v"},
+			wantEnv:    []supervisorServiceEnvVar{},
+			wantReport: supervisorEnvCarryReport{Invalid: []string{"BAD-KEY"}},
+		},
+		{
+			name:       "carried keys come back sorted",
+			rendered:   map[string]string{},
+			installed:  map[string]string{"ZZZ": "1", "AAA": "2"},
+			wantEnv:    []supervisorServiceEnvVar{{Name: "AAA", Value: "2"}, {Name: "ZZZ", Value: "1"}},
+			wantReport: supervisorEnvCarryReport{Kept: []string{"AAA", "ZZZ"}},
+		},
+		{
+			name:       "a source-supplied key is not carried twice",
+			dataEnv:    []supervisorServiceEnvVar{{Name: "GC_BEADS", Value: "src"}},
+			rendered:   map[string]string{"GC_BEADS": "src"},
+			installed:  map[string]string{"GC_BEADS": "file"},
+			wantEnv:    []supervisorServiceEnvVar{{Name: "GC_BEADS", Value: "src"}},
+			wantReport: supervisorEnvCarryReport{Changed: []string{"GC_BEADS"}},
+		},
+		{
+			name:       "key new to the render is reported added",
+			rendered:   map[string]string{"GC_HOME": "h", "T3_HOME": "t"},
+			installed:  map[string]string{"GC_HOME": "h"},
+			wantEnv:    []supervisorServiceEnvVar{},
+			wantReport: supervisorEnvCarryReport{Added: []string{"T3_HOME"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := &supervisorServiceData{ExtraEnv: tc.dataEnv}
+			merged, report := carrySupervisorServiceEnv(data, tc.installed, tc.rendered)
+			if !reflect.DeepEqual(merged.ExtraEnv, tc.wantEnv) {
+				t.Fatalf("ExtraEnv = %v, want %v", merged.ExtraEnv, tc.wantEnv)
+			}
+			if !reflect.DeepEqual(*report, tc.wantReport) {
+				t.Fatalf("report = %+v, want %+v", *report, tc.wantReport)
+			}
+		})
 	}
 }
