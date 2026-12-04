@@ -393,3 +393,70 @@ func TestPoolAsleepSlotReclaimLegacyPoolReapThenCreate(t *testing.T) {
 	e.tick()
 	e.requireFreshCreates("tick 2", 1)
 }
+
+// TestPoolAsleepSlotReclaimV2CloseThenCreate covers AC-3: on the v2
+// reconciler, pass 1 refuses the fresh create for want of a slot (traced
+// gateNoSlot) while the asleep row holds it, and A21 proposes the row's
+// close (close-orphan when no session of the template is desired,
+// close-pool-slot when a sibling is). Pass 2, with the row closed, plans one
+// fresh slot-1 create.
+func TestPoolAsleepSlotReclaimV2CloseThenCreate(t *testing.T) {
+	asleepRow := func(agentName string) beads.Bead {
+		return poolRow("gc-1", asleepSlotTemplate, 1, "asleep", "agent_name", agentName,
+			"sleep_reason", string(sessionpkg.SleepReasonCityStop), "slept_at", ago(30*time.Minute))
+	}
+	sibling := poolRow("gc-2", asleepSlotTemplate, 2, "active")
+	cases := []struct {
+		name      string
+		maxActive int
+		siblings  []beads.Bead
+		alive     []string
+		assigned  []beads.Bead
+		want      string
+		// instance is the pool's slot-1 identity: a max_active_sessions=1
+		// pool's one session takes the template's name.
+		instance string
+	}{
+		{name: "no session of the template desired", maxActive: 1, want: decideCloseOrphan, instance: asleepSlotTemplate},
+		{
+			name: "a sibling desired", maxActive: 2, siblings: []beads.Bead{sibling},
+			alive:    []string{sibling.Metadata["session_name"]},
+			assigned: []beads.Bead{{ID: "w-2", Status: "in_progress", Assignee: sibling.Metadata["session_name"]}},
+			want:     decideClosePoolSlot, instance: asleepSlotTemplate + "-1",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			pass := func(rows ...beads.Bead) (allocInputs, allocDecision) {
+				f := newAllocFixture(t, &config.City{Agents: []config.Agent{allocPoolAgent(asleepSlotTemplate, c.maxActive)}}).
+					sessions(rows...).demand(asleepSlotTemplate, "w-1")
+				for _, name := range c.alive {
+					f = f.alive(name, InventoryAttrs{AttachedKnown: true})
+				}
+				for _, w := range c.assigned {
+					f.in.Demand.AssignedWork = append(f.in.Demand.AssignedWork, w)
+					f.in.Demand.AssignedStoreRefs = append(f.in.Demand.AssignedStoreRefs, "")
+				}
+				in := f.inputs()
+				return in, mustDecide(t, in)
+			}
+
+			in, d := pass(append([]beads.Bead{asleepRow(c.instance)}, c.siblings...)...)
+			if len(d.Plans) != 0 {
+				t.Fatalf("pass 1: plans %+v, want none while the asleep row holds the slot", d.Plans)
+			}
+			if !traceHas(d, gateNoSlot) {
+				t.Fatalf("pass 1: traced no %s refusal of the fresh create; trace: %+v", gateNoSlot, d.Trace)
+			}
+			w := &World{Now: allocNow, Census: in.Census, Mislabelled: map[rowKey]bool{}}
+			if it, _ := decideRow(w, &d, entryOf(t, d, "gc-1").Key); it.Kind != intentClose || it.Reason != c.want {
+				t.Fatalf("pass 1: A21 on the asleep row = (%q, %q), want (%q, %q)", it.Kind, it.Reason, intentClose, c.want)
+			}
+
+			_, d = pass(c.siblings...)
+			if len(d.Plans) != 1 || d.Plans[0].Template != asleepSlotTemplate || d.Plans[0].Plan.qualifiedInstance != c.instance {
+				t.Fatalf("pass 2: plans %+v, want one fresh %q create", d.Plans, c.instance)
+			}
+		})
+	}
+}
