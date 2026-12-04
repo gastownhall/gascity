@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -146,4 +148,142 @@ func reportSupervisorServiceRewrite(stderr io.Writer, path, action string, chang
 // keeping its environment, which readErr says could not be read.
 func warnSupervisorServiceEnvNotKept(stderr io.Writer, kind, path string, readErr error) {
 	fmt.Fprintf(stderr, "gc supervisor install: warning: --force: overwriting existing %s %s; its environment was not kept because it cannot be read: %v\n", kind, path, readErr) //nolint:errcheck // best-effort stderr
+}
+
+// systemdUnitEnvironment is the environment the Environment= lines of the
+// [Service] section of the unit data assign. Each line holds whitespace
+// separated assignments, quoted the way systemd unquotes them: double quotes
+// with backslash escapes (gc writes NAME="<Go-quoted value>"), single quotes,
+// and whole-word quoting ("KEY=VALUE"). A later assignment of a key wins, and
+// an empty Environment= resets the list, as in systemd. Specifiers such as %h
+// are kept verbatim. An unbalanced quote, a bad escape or a word without "="
+// is an error.
+func systemdUnitEnvironment(data []byte) (map[string]string, error) {
+	env := make(map[string]string)
+	section := ""
+	for lineNo, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || line[0] == '#' || line[0] == ';' {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			section = line
+			continue
+		}
+		if section != "[Service]" {
+			continue
+		}
+		directive, value, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(directive) != "Environment" {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if value == "" {
+			env = make(map[string]string)
+			continue
+		}
+		words, err := splitSystemdWords(value)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: Environment=: %w", lineNo+1, err)
+		}
+		for i, word := range words {
+			key, val, ok := strings.Cut(word, "=")
+			if !ok || key == "" {
+				return nil, fmt.Errorf("line %d: Environment= assignment %d has no KEY=", lineNo+1, i+1)
+			}
+			env[key] = val
+		}
+	}
+	return env, nil
+}
+
+// splitSystemdWords splits s into words the way systemd splits a unit
+// setting with quote removal and C-style unescaping.
+func splitSystemdWords(s string) ([]string, error) {
+	var words []string
+	var word strings.Builder
+	inWord := false
+	for i := 0; i < len(s); {
+		switch c := s[i]; c {
+		case ' ', '\t':
+			if inWord {
+				words = append(words, word.String())
+				word.Reset()
+				inWord = false
+			}
+			i++
+		case '\'':
+			end := strings.IndexByte(s[i+1:], '\'')
+			if end < 0 {
+				return nil, errors.New("unbalanced single quote")
+			}
+			word.WriteString(s[i+1 : i+1+end])
+			inWord = true
+			i += end + 2
+		case '"':
+			i++
+			closed := false
+			for i < len(s) && !closed {
+				switch s[i] {
+				case '"':
+					closed = true
+					i++
+				case '\\':
+					n, err := unescapeSystemdChar(s[i:], &word)
+					if err != nil {
+						return nil, err
+					}
+					i += n
+				default:
+					word.WriteByte(s[i])
+					i++
+				}
+			}
+			if !closed {
+				return nil, errors.New("unbalanced double quote")
+			}
+			inWord = true
+		case '\\':
+			n, err := unescapeSystemdChar(s[i:], &word)
+			if err != nil {
+				return nil, err
+			}
+			inWord = true
+			i += n
+		default:
+			word.WriteByte(c)
+			inWord = true
+			i++
+		}
+	}
+	if inWord {
+		words = append(words, word.String())
+	}
+	return words, nil
+}
+
+// unescapeSystemdChar decodes the backslash escape at the start of s into
+// word and returns the number of bytes it consumed.
+func unescapeSystemdChar(s string, word *strings.Builder) (int, error) {
+	if len(s) < 2 {
+		return 0, errors.New("trailing backslash")
+	}
+	switch s[1] {
+	case '"', '\'', '\\':
+		word.WriteByte(s[1])
+		return 2, nil
+	case 's':
+		word.WriteByte(' ')
+		return 2, nil
+	}
+	value, multibyte, tail, err := strconv.UnquoteChar(s, '"')
+	if err != nil {
+		return 0, fmt.Errorf("invalid escape %q: %w", s[:2], err)
+	}
+	if multibyte {
+		word.WriteRune(value)
+	} else {
+		word.WriteByte(byte(value))
+	}
+	return len(s) - len(tail), nil
 }
