@@ -90,21 +90,48 @@ func readBeadHold(q BeadQuerier, storeRef, beadID string) (beads.Bead, string, e
 	return b, beadmeta.DispatchHold(b.Labels), nil
 }
 
-// guardDispatchHold refuses a non-forced formula launch over an existing held
-// bead before anything is written (reassign, input-convoy normalization,
-// mint, attachment or routing). It runs after the idempotency check, so a
-// settled idempotent sling stays a no-op, and only for a launch that attaches
-// a formula: a route-only re-route stays a plain route.
+// dispatchHoldWarning reports a held input a sling left in place: routed
+// without a formula, previewed, or settled as an idempotent no-op.
+func dispatchHoldWarning(beadID, hold string) string {
+	return fmt.Sprintf("%s carries dispatch hold %s; a formula launch over it is refused without --force", beadID, hold)
+}
+
+// guardDispatchHold applies the dispatch-hold guard to an existing bead. A
+// formula launch that attaches (not a route-only re-route or a settled
+// idempotent no-op) is refused over a held bead before anything is written
+// (reassign, input-convoy normalization, mint, attachment or routing), and a
+// failed hold read refuses it too. Every other sling, including a dry-run
+// preview of the launch, proceeds with a hold warning; a plain route warns
+// rather than fails when the hold read fails.
 func guardDispatchHold(opts SlingOpts, deps SlingDeps, result *SlingResult) error {
-	if !usesFormulaBackedRoute(opts) || result.routeOnly || opts.DryRun {
-		return nil
-	}
+	launch := usesFormulaBackedRoute(opts) && !result.routeOnly && !result.Idempotent
 	_, hold, err := readBeadHold(holdQuerier(deps), deps.StoreRef, opts.BeadOrFormula)
-	if err != nil {
+	switch {
+	case err != nil && launch:
 		return err
-	}
-	if hold != "" {
+	case err != nil:
+		result.BeadWarnings = append(result.BeadWarnings, fmt.Sprintf("could not check %s for a dispatch hold: %v", opts.BeadOrFormula, err))
+	case hold == "":
+	case launch && !opts.DryRun:
 		return newDispatchHoldError("", []HeldInput{{BeadID: opts.BeadOrFormula, Label: hold}})
+	default:
+		result.BeadWarnings = append(result.BeadWarnings, dispatchHoldWarning(opts.BeadOrFormula, hold))
 	}
 	return nil
+}
+
+// batchHoldWarnings warns, from the listing read, for a held container and
+// each held open child of a batch that routes without a formula or previews.
+// A container's hold names the container only; it does not hold its members.
+func batchHoldWarnings(container beads.Bead, open []beads.Bead) []string {
+	var warnings []string
+	if hold := beadmeta.DispatchHold(container.Labels); hold != "" {
+		warnings = append(warnings, dispatchHoldWarning(container.ID, hold))
+	}
+	for _, child := range open {
+		if hold := beadmeta.DispatchHold(child.Labels); hold != "" {
+			warnings = append(warnings, dispatchHoldWarning(child.ID, hold))
+		}
+	}
+	return warnings
 }
