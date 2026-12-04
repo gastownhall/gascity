@@ -198,3 +198,76 @@ func TestControllerStorageBootGateServesAHealthyBindingAsTheGateDoes(t *testing.
 		t.Errorf("the controller gate did not log the probe's verdict (%q ... ok in):\n%s", line, log.String())
 	}
 }
+
+// TestOnlyTheControllerGateProbesAMarkedBinding: every gate caller but the
+// controller's boot, and the controller's boot itself on an Absent or Stale
+// binding, runs no quick_check.
+func TestOnlyTheControllerGateProbesAMarkedBinding(t *testing.T) {
+	closeRoutes := func(t *testing.T, routes *storageRoutes) {
+		t.Helper()
+		if routes != nil {
+			if err := routes.close(); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{name: "storageBootGate", run: func(t *testing.T) {
+			request, _ := convergedSplitCity(t)
+			routes, err := storageBootGate(request.CityPath, request.Cfg, "gc start", events.NewFake(), io.Discard)
+			if err != nil {
+				t.Fatalf("storageBootGate refused a healthy converged city: %v", err)
+			}
+			closeRoutes(t, routes)
+		}},
+		{name: "CLI funnel", run: func(t *testing.T) {
+			request, _ := convergedSplitCity(t)
+			routes, unsettled := resolveCLIStorageRoutesFor(request.CityPath, request.Cfg)
+			if unsettled {
+				t.Fatal("the CLI funnel left a healthy converged city unsettled")
+			}
+			closeRoutes(t, routes)
+		}},
+		{name: "v2 boot probe", run: func(t *testing.T) {
+			request, _ := convergedSplitCity(t)
+			_ = v2DefaultBootRefusal(request.CityPath, "test-city", request.Cfg, events.NewFake())
+		}},
+		{name: "controller gate on an Absent binding", run: func(t *testing.T) {
+			request, cfg, _ := preflightReadyCity(t, 0)
+			target := mustResolveInfraTarget(t, request.CityPath, cfg)
+			if state, err := readInfraConvergenceState(target); err != nil || state != infraConvergenceAbsent {
+				t.Fatalf("precondition: binding state %v (%v), want absent", state, err)
+			}
+			routes, err := controllerStorageBootGate(request.CityPath, cfg, "gc start", events.NewFake(), io.Discard)
+			if err != nil {
+				t.Fatalf("the controller gate refused a genesis city: %v", err)
+			}
+			closeRoutes(t, routes)
+		}},
+		{name: "controller gate on a Stale binding", run: func(t *testing.T) {
+			request, target := convergedSplitCity(t)
+			if err := os.WriteFile(target.RecopyRecordPath(), []byte("re-copy in progress\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if state, err := readInfraConvergenceState(target); err != nil || state != infraConvergenceStale {
+				t.Fatalf("precondition: binding state %v (%v), want stale", state, err)
+			}
+			routes, err := controllerStorageBootGate(request.CityPath, request.Cfg, "gc start", events.NewFake(), io.Discard)
+			if err == nil {
+				t.Error("the controller gate served a stale binding")
+			}
+			closeRoutes(t, routes)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probed := countInfraBindingQuickChecks(t)
+			tc.run(t)
+			if len(*probed) != 0 {
+				t.Errorf("quick_check ran on %v, want none", *probed)
+			}
+		})
+	}
+}
