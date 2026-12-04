@@ -1871,14 +1871,36 @@ type plistValue struct {
 }
 
 func launchdSupervisorHome(data []byte) (string, bool) {
+	gcHome, ok := launchdPlistEnvValue(data, "GC_HOME")
+	if !ok || gcHome == "" {
+		return "", false
+	}
+	return filepath.Clean(gcHome), true
+}
+
+// launchdPlistEnvValue is the value the plist data holds sets key to in its
+// EnvironmentVariables, and whether it sets key there.
+func launchdPlistEnvValue(data []byte, key string) (string, bool) {
+	env, err := launchdPlistEnvironment(data)
+	if err != nil {
+		return "", false
+	}
+	value, ok := env[key]
+	return value, ok
+}
+
+// launchdPlistEnvironment is the EnvironmentVariables dict of the XML plist
+// data. A plist without that dict has an empty environment. Data that is not
+// an XML plist dict (a binary bplist00 file, malformed XML) is an error.
+func launchdPlistEnvironment(data []byte) (map[string]string, error) {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	for {
 		tok, err := dec.Token()
 		if errors.Is(err, io.EOF) {
-			return "", false
+			return nil, errors.New("no XML plist <dict> found")
 		}
 		if err != nil {
-			return "", false
+			return nil, fmt.Errorf("parsing plist XML: %w", err)
 		}
 		start, ok := tok.(xml.StartElement)
 		if !ok || start.Name.Local != "dict" {
@@ -1886,17 +1908,14 @@ func launchdSupervisorHome(data []byte) (string, bool) {
 		}
 		root, err := parsePlistDict(dec)
 		if err != nil {
-			return "", false
+			return nil, fmt.Errorf("parsing plist dict: %w", err)
 		}
-		env, ok := root["EnvironmentVariables"]
-		if !ok || env.dict == nil {
-			return "", false
+		envDict := root["EnvironmentVariables"].dict
+		env := make(map[string]string, len(envDict))
+		for key, value := range envDict {
+			env[key] = value.text
 		}
-		gcHome, ok := env.dict["GC_HOME"]
-		if !ok || gcHome.text == "" {
-			return "", false
-		}
-		return filepath.Clean(gcHome.text), true
+		return env, nil
 	}
 }
 
@@ -2087,17 +2106,10 @@ func warnSupervisorSystemdWarmRefreshPreservedUnit(stderr io.Writer, service str
 
 func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Writer) int {
 	sweepStaleIsolatedSupervisorServices(stderr)
-	content, err := renderSupervisorTemplate(supervisorLaunchdTemplate, data)
-	if err != nil {
-		fmt.Fprintf(stderr, "gc supervisor install: rendering plist: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
-	}
-
 	path := supervisorLaunchdPlistPath()
 	legacyPresent := legacySupervisorTargetsCurrentHome(legacySupervisorLaunchdPlistPath())
 	existing, err := os.ReadFile(path)
 	hadCurrent := err == nil
-	contentUnchanged := hadCurrent && string(existing) == content
 	if err != nil && !os.IsNotExist(err) {
 		fmt.Fprintf(stderr, "gc supervisor install: reading existing plist: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -2113,6 +2125,20 @@ func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Wri
 			return 1
 		}
 	}
+	var installedEnv map[string]string
+	if hadCurrent {
+		if env, err := launchdPlistEnvironment(existing); err == nil {
+			installedEnv = env
+		}
+	}
+	carry := carryInstalledSupervisorServiceEnv(data, installedEnv)
+	warnSupervisorServiceEnvInvalid(stderr, "plist", path, carry.invalid)
+	content, err := renderSupervisorTemplate(supervisorLaunchdTemplate, carry.data)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc supervisor install: rendering plist: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	contentUnchanged := hadCurrent && string(existing) == content
 	if contentUnchanged && supervisorAliveHook() != 0 {
 		fmt.Fprintf(stdout, "Installed launchd service: %s\n", path) //nolint:errcheck // best-effort stdout
 		return 0
