@@ -47,6 +47,7 @@ go_test(
         "group_outbound_identity_test.go",
         "helpers_test.go",
         "http_adapter_test.go",
+        "inbound_membership_guard_test.go",
         "list_by_session_exact_test.go",
         "outbound_identity_test.go",
         "outbound_test.go",
