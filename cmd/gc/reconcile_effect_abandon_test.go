@@ -130,6 +130,7 @@ func TestResumeBackstopOnAFailedStart(t *testing.T) {
 		{"a startup death, the second", true, died, "1", false, "2"},
 		{"a startup death, the third", true, died, "2", true, ""},
 		{"a capacity refusal wrapping a startup death", true, &runtime.CapacityError{ExitCode: 75, Err: died}, "2", false, "2"},
+		{"a postponement wrapping a startup death", true, &runtime.StartPostponedError{ExitCode: runtime.ExitCodeStartPostponed, Err: died}, "2", false, "2"},
 		{"a deadline on a startup death", true, fmt.Errorf("startup: %w (%w)", context.DeadlineExceeded, runtime.ErrSessionDiedDuringStartup), "2", false, "2"},
 		{"a name collision on a startup death", true, fmt.Errorf("%w (%w)", runtime.ErrSessionExists, runtime.ErrSessionDiedDuringStartup), "2", false, "2"},
 		{"a spawn error", true, errors.New("tmux: exec failed"), "2", false, "2"},

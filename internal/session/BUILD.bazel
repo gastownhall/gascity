@@ -138,6 +138,7 @@ go_test(
         "canonical_identity_test.go",
         "chat_capacity_test.go",
         "chat_empty_session_key_test.go",
+        "chat_postpone_test.go",
         "chat_start_failure_test.go",
         "chat_test.go",
         "chat_wait_idle_boundary_test.go",

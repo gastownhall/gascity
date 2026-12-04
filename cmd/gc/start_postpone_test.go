@@ -66,12 +66,16 @@ func TestExecutePlannedStarts_StartPostponedKeepsEndpointClosedAndValveAlone(t *
 		t.Fatalf("startup-health episode count = %d, want 0", n)
 	}
 	// The launch-command wait is already fully attributed; the reconciler does
-	// not peek for a rate-limit screen. (The session layer still retries the
-	// start fresh here — one extra launch, and the conversation reset with it
-	// — until its stale-key arm learns IsDeclaredStartRefusal; AC-7 pins
-	// exactly one launch and the kept conversation.)
+	// not peek for a rate-limit screen, and the session layer's stale-key arm
+	// leaves it alone: one launch, the conversation kept.
 	if n := e.sp.CountCalls("Peek", "sky"); n != 0 {
 		t.Fatalf("provider Peek calls = %d, want no rate-limit peek for a postponement", n)
+	}
+	if n := e.sp.CountCalls("Start", "sky"); n != 1 {
+		t.Fatalf("provider Start calls = %d, want exactly 1 launch for a postponement", n)
+	}
+	if got := got.Metadata["session_key"]; got != "conv-1" {
+		t.Fatalf("session_key = %q, want conv-1 kept (a postponement is not a stale key)", got)
 	}
 	if !strings.Contains(e.log.String(), "outcome=start_postponed") {
 		t.Fatalf("stderr = %q, want outcome=start_postponed", e.log.String())
@@ -101,14 +105,12 @@ func TestExecutePlannedStarts_HalfOpenPostponedProbeReleasesWithoutVerdict(t *te
 	e.openEndpoint(t)
 	e.makeProbeDue()
 	before := e.breakerStatus(capacityTestEndpoint)
-	// The stale-key retry still double-launches a postponed start until AC-7;
-	// the premise needs at least the probe's launch.
 	e.sp.StartErrors["s1"] = startPostponement("s1", "trust grant pending")
 
 	e.start(context.Background(), s1, s2)
 
-	if n := e.sp.CountCalls("Start", "s1"); n == 0 {
-		t.Fatal("premise: s1 never served as the half-open probe")
+	if n := e.sp.CountCalls("Start", "s1"); n != 1 {
+		t.Fatalf("s1 Start calls = %d, want exactly 1: the probe postponed, not retried fresh", n)
 	}
 	if n := e.sp.CountCalls("Start", "s2"); n != 0 {
 		t.Fatalf("s2 Start calls = %d, want no herd admitted while the probe is undecided", n)

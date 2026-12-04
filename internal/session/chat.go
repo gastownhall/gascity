@@ -988,11 +988,12 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 		cfg = startConfig(cfg, b, minted)
 		if err := m.sp.Start(ctx, sessName, cfg); err != nil {
 			switch {
-			// A capacity refusal is also a startup death, but the endpoint
-			// refused the launch: that says nothing about the resume key, so
-			// it falls through to the plain failure below instead of the
-			// stale-key recovery.
-			case errors.Is(err, runtime.ErrSessionDiedDuringStartup) && !runtime.IsProviderCapacity(err):
+			// A declared start refusal is also a startup death, but neither
+			// flavor says anything about the resume key — the endpoint
+			// refused the launch (capacity), or the launch command declared
+			// its own wait (postponement) — so both fall through to the
+			// plain failure below instead of the stale-key recovery.
+			case errors.Is(err, runtime.ErrSessionDiedDuringStartup) && !runtime.IsDeclaredStartRefusal(err):
 				retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, err, unroute, lease, inc, &turn)
 				if retryErr != nil {
 					return retryErr
@@ -1364,9 +1365,11 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id str
 	*witness = StartRuntimeWitnessProviderStart
 	if err := m.sp.Start(ctx, sessName, cfg); err != nil {
 		switch {
-		// A capacity refusal says nothing about the resume key; it takes the
-		// plain failure path, not the stale-key recovery (see ensureRunning).
-		case errors.Is(err, runtime.ErrSessionDiedDuringStartup) && !runtime.IsProviderCapacity(err):
+		// A declared start refusal — a capacity refusal or the launch
+		// command's own postponement — says nothing about the resume key; it
+		// takes the plain failure path, not the stale-key recovery (see
+		// ensureRunning).
+		case errors.Is(err, runtime.ErrSessionDiedDuringStartup) && !runtime.IsDeclaredStartRefusal(err):
 			retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, err, unroute, nil, nil, &turn)
 			if retryErr != nil {
 				return retryErr
