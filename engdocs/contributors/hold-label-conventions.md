@@ -150,6 +150,34 @@ session it came from and the lane (`lane=delta` or
 `lane=backstop`), so a route restored on a bead someone meant to park can be
 traced to the residue that caused it.
 
+## Holds and pouring work: force and staging
+
+Sling is the one place the SDK both reads and *moves* held work, so its
+contract is explicit (`internal/sling/dispatch_hold.go`):
+
+- **A formula pour over a held source is refused** — an explicit `--on` and
+  a target's `default_sling_formula` alike, before anything is written: no
+  molecule, workflow, or convoy is minted and the source's status, assignee,
+  route, and labels are untouched. The refusal names the held bead and the
+  canonical hold. A held container refuses a formula batch the same way, as
+  a unit, and so does a graph.v2 convoy with a held nonterminal member. In a
+  v1 formula batch, held open children are skipped with warnings while
+  eligible siblings launch.
+- **`--force` overrides the hold and nothing else.** A forced pour leaves the
+  hold labels exactly as they were — as-typed, not folded or stripped — so
+  whoever releases the hold later still sees what was parked. Validation
+  still runs under force.
+- **Observing paths never refuse.** Plain routing still routes held work, a
+  dry run still previews it, and an already-routed idempotent sling stays a
+  no-op — each with a hold warning visible through the CLI and the API
+  response's `warnings`, so an operator can see why work is parked without
+  lifting the hold.
+
+Staging follows the same "do vs exist" split as everything else here:
+refusals and warnings answer "should this pour move the work?" (no, unless
+forced), while demand, liveness, and accounting over held beads stay
+hold-transparent.
+
 ## See also
 
 - `bd show ga-tug8ry.1` — the architecture decision: full live census,

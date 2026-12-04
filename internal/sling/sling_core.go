@@ -126,6 +126,11 @@ func preflight(opts SlingOpts, deps SlingDeps, querier BeadQuerier) (SlingResult
 			return result, err
 		}
 		if idempotent {
+			if shouldGuardDispatchHold(opts) {
+				if err := guardDispatchHold(opts, deps, &result); err != nil {
+					return result, err
+				}
+			}
 			return result, nil
 		}
 	}
@@ -2324,6 +2329,10 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 	if err := checkBatchSlingBaseBranches(useFormula, open, opts, deps, a); err != nil {
 		return SlingResult{}, err
 	}
+	var holdWarnings []string
+	if !opts.Force && (useFormula == "" || opts.DryRun) {
+		holdWarnings = batchHoldWarnings(b, open)
+	}
 
 	// Dry-run: return early with container preview info. Every child goes to
 	// the one target, so the batch result carries the target warnings once.
@@ -2337,6 +2346,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		batchResult.Routed = len(open)
 		batchResult.Skipped = len(skipped)
 		batchResult.Failed = len(owned)
+		batchResult.BeadWarnings = append(batchResult.BeadWarnings, holdWarnings...)
 		return batchResult, nil
 	}
 
@@ -2373,6 +2383,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 	}
 	batchResult.Method = batchMethod
 	batchResult.Total = len(children)
+	batchResult.BeadWarnings = append(batchResult.BeadWarnings, holdWarnings...)
 
 	routed := 0
 	failed := 0
