@@ -583,3 +583,50 @@ func TestPoolAsleepSlotReclaimStorePartialRecordsSkippedClose(t *testing.T) {
 		t.Fatalf("row status after the complete pass = %q (%v), want closed", got.Status, err)
 	}
 }
+
+// TestPoolAsleepSlotReclaimBootDefersClose pins AC-5: the controller's boot
+// reconcile defers session closes, so AC-1's world survives startup with the
+// asleep rows open; the first steady tick after boot closes them and the
+// second plans the fresh slot-1 create.
+func TestPoolAsleepSlotReclaimBootDefersClose(t *testing.T) {
+	fx := newPoolAsleepSlotFixture(t, nil, nil)
+	slot2 := fx.addAsleepRow(t, 2)
+
+	if !fx.cr.startupReconcile(context.Background()) {
+		t.Fatal("the startup step did not complete")
+	}
+	for _, id := range []string{fx.slot1, slot2} {
+		seed, err := fx.store.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%s): %v", id, err)
+		}
+		if seed.Status != "open" {
+			t.Fatalf("asleep row %s status after boot = %q, want open (boot defers session closes)", id, seed.Status)
+		}
+	}
+	if rows := fx.openSessionRows(t); len(rows) != 2 || fx.fakeStarts() != 0 {
+		t.Fatalf("session rows = %d, starts = %d, want the two seeds alone and no starts after boot", len(rows), fx.fakeStarts())
+	}
+
+	runFixtureTick(fx.cr, "patrol")
+	for _, id := range []string{fx.slot1, slot2} {
+		seed, err := fx.store.Get(id)
+		if err != nil || seed.Status != "closed" {
+			t.Fatalf("asleep row %s status after tick 1 = %q (%v), want closed", id, seed.Status, err)
+		}
+	}
+
+	runFixtureTick(fx.cr, "patrol")
+	if !fx.cr.waitForAsyncStarts() {
+		t.Fatal("async starts did not settle after tick 2")
+	}
+	successors := 0
+	for _, r := range fx.openSessionRows(t) {
+		if r.ID != fx.slot1 && r.ID != slot2 {
+			successors++
+		}
+	}
+	if successors != 1 || fx.fakeStarts() != 1 {
+		t.Fatalf("successors = %d, starts = %d, want the one fresh slot-1 create", successors, fx.fakeStarts())
+	}
+}
