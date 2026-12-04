@@ -1,5 +1,3 @@
-//go:build windows
-
 package herdr
 
 import (
@@ -10,14 +8,16 @@ import (
 	"os/exec"
 )
 
-// Attach opens herdr's own client on this console, showing the session's tab,
-// and blocks until the user leaves it, as attach blocks elsewhere.
+// Attach opens herdr's own client on this terminal, showing the session's tab,
+// and blocks until the user leaves it.
 //
-// herdr has no direct terminal attach on Windows: `agent attach` answers
-// "direct terminal attach is not supported on Windows yet" (measured, herdr
-// 0.9.1). The client is the herdr app itself, so the user gets the whole herdr
-// session, focused on this one. Leaving the client, by herdr's detach key or by
-// closing the console, ends no session (measured).
+// It does not use `herdr agent attach`: that is a bare terminal view in which
+// mouse drag-select, copy and link clicks do not work, and on Windows herdr
+// refuses it outright ("direct terminal attach is not supported on Windows
+// yet", measured, herdr 0.9.1). The client is the herdr app itself, so the user
+// gets the whole herdr session, focused on this one, with herdr's own mouse
+// handling. Leaving the client, by herdr's detach key or by closing the
+// terminal, ends no session (measured).
 func (p *Provider) Attach(name string) error {
 	cmd, err := p.attachCommand(context.Background(), name)
 	if err != nil {
