@@ -1,12 +1,14 @@
 package tmux
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -166,6 +168,75 @@ func TestParsePlanApproval_Wraps(t *testing.T) {
 			}
 			if q.Decline != 3 {
 				t.Errorf("Decline = %d, want 3", q.Decline)
+			}
+		})
+	}
+}
+
+// planAnswerExecutor serves before to every capture until a key is sent — a
+// digit typed with -l, or the named Escape the decline row takes — and after
+// from then on: the pane the key moved the menu to, or the same pane for a
+// menu that stayed.
+type planAnswerExecutor struct {
+	paneExecutor
+	after string
+}
+
+func (e *planAnswerExecutor) execute(args []string) (string, error) {
+	if sendsKeys(args) {
+		e.pane = e.after
+	}
+	return e.paneExecutor.execute(args)
+}
+
+func (e *planAnswerExecutor) executeCtx(_ context.Context, args []string) (string, error) {
+	return e.execute(args)
+}
+
+// Respond answers the plan-approval menu as it is drawn: an option that acts
+// (a "Yes" row) is picked with its number key — typed once, with -l and no
+// Enter — by its label or by its number. The menu's decline row and the
+// refusals are pinned in the cases this test grows into next.
+func TestRespondQuestion_PlanMenu(t *testing.T) {
+	live := strings.Join(readPlanFixture(t, "plan-2.1.328-80x40.txt"), "\n") + "\n"
+	approved := strings.Join(readPlanFixture(t, "plan-2.1.328-after-approve-80x40.txt"), "\n") + "\n"
+	tm0, _ := questionTmux(live)
+	pending, err := (&Provider{tm: tm0}).Pending("plan")
+	if err != nil || pending == nil {
+		t.Fatalf("Pending = %+v, %v; want the open plan menu", pending, err)
+	}
+	for _, tc := range []struct {
+		name, text, after, wantKey string
+		wantLiteral                bool
+	}{
+		{"yes by label", "Yes, and use auto mode", approved, "1", true},
+		{"yes by number", "2", approved, "2", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFastRespondVerify(t, time.Second)
+			ex := &planAnswerExecutor{paneExecutor: paneExecutor{pane: live, inMode: "0"}, after: tc.after}
+			tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+			if err := tm.Respond("plan", runtime.InteractionResponse{RequestID: pending.RequestID, Action: QuestionSelectAction, Text: tc.text}); err != nil {
+				t.Fatalf("Respond(select %q) = %v, want nil", tc.text, err)
+			}
+			var keyCalls [][]string
+			for _, call := range ex.calls {
+				if sendsKeys(call) {
+					keyCalls = append(keyCalls, call)
+				}
+			}
+			if len(keyCalls) != 1 {
+				t.Fatalf("send-keys calls = %q, want exactly one", keyCalls)
+			}
+			got := keyCalls[0]
+			if key := got[len(got)-1]; key != tc.wantKey {
+				t.Errorf("typed %q, want %q", key, tc.wantKey)
+			}
+			if literal := slices.Contains(got, "-l"); literal != tc.wantLiteral {
+				t.Errorf("send-keys argv %q carries -l = %v, want %v", got, literal, tc.wantLiteral)
+			}
+			if slices.Contains(got, "Enter") {
+				t.Errorf("send-keys argv %q types Enter too", got)
 			}
 		})
 	}
