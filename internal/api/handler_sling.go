@@ -20,6 +20,7 @@ import (
 	gitpkg "github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/reconcilekey"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/sling"
 	"github.com/gastownhall/gascity/internal/sourceworkflow"
 	"github.com/gastownhall/gascity/internal/storeref"
@@ -402,15 +403,15 @@ func slingStoreBeadID(body slingBody) string {
 func sourceWorkflowCleanupHint(c *sourceworkflow.ConflictError, storeRef string) string {
 	var cmds []string
 	if c.HasSourceBeadRoots() {
-		args := []string{"gc workflow delete-source", c.SourceBeadID}
+		args := []string{"gc", "workflow", "delete-source", c.SourceBeadID}
 		if storeRef = strings.TrimSpace(storeRef); storeRef != "" {
 			args = append(args, "--store-ref", storeRef)
 		}
 		args = append(args, "--apply")
-		cmds = append(cmds, strings.Join(args, " "))
+		cmds = append(cmds, shellquote.Join(args))
 	}
 	for _, id := range c.ConvoyTrackedWorkflowIDs {
-		cmds = append(cmds, "gc workflow delete "+id+" --force")
+		cmds = append(cmds, shellquote.Join([]string{"gc", "workflow", "delete", id, "--force"}))
 	}
 	return strings.Join(cmds, "; ")
 }

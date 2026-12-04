@@ -234,6 +234,15 @@ func TestSlingChildOutcomesHintMatchesRootShape(t *testing.T) {
 			},
 			want: "gc workflow delete-source ga-src --store-ref rig:myrig --apply; gc workflow delete wf-9 --force",
 		},
+		{
+			name: "both shapes with shell metacharacters",
+			conflict: &sourceworkflow.ConflictError{
+				SourceBeadID:             "ga src",
+				WorkflowIDs:              []string{"wf-1", "wf;9"},
+				ConvoyTrackedWorkflowIDs: []string{"wf;9"},
+			},
+			want: "gc workflow delete-source 'ga src' --store-ref rig:myrig --apply; gc workflow delete 'wf;9' --force",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out := slingChildOutcomes([]sling.SlingChildResult{{
