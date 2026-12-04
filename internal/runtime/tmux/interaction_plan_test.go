@@ -1,11 +1,16 @@
 package tmux
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // The captures under testdata/claude-plan are real panes of Claude Code's
@@ -149,5 +154,60 @@ func TestPlanApproval_RequestIDStable(t *testing.T) {
 	}
 	if got := pendingID(t, planPane(t, "plan-2.1.328-80x40-long-titled-rule.txt")); got == id {
 		t.Errorf("another plan kept RequestID %q", got)
+	}
+}
+
+// While the plan menu owns the pane every delivery path refuses before any
+// key: a typed Enter would pick the focused "Yes" row and start the work.
+func TestNudgeNow_RefusesToTypeIntoPlanMenu(t *testing.T) {
+	for _, fixture := range []string{
+		"plan-2.1.328-80x40.txt",
+		"plan-2.1.328-80x40-focus-input.txt",
+		"plan-2.1.328-160x40.txt",
+		"plan-2.1.328-34x40.txt",
+		"plan-2.1.328-80x40-long-titled-rule.txt",
+		"plan-2.1.327-80x40.txt",
+	} {
+		pane := planPane(t, fixture)
+		t.Run(fixture+"/Provider.Nudge and NudgeNow", func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.NudgeIdleTimeout = 5 * time.Second
+			ex := &paneExecutor{pane: pane, inMode: "0"}
+			p := &Provider{tm: &Tmux{cfg: cfg, exec: ex}}
+			start := time.Now()
+			if err := p.Nudge("plan", runtime.TextContent("hello")); !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("Nudge = %v, want runtime.ErrPendingInteraction", err)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("Nudge took %s to refuse; it waited for idle instead of refusing at once", elapsed)
+			}
+			if err := p.NudgeNow("plan", runtime.TextContent("hello")); !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("NudgeNow = %v, want runtime.ErrPendingInteraction", err)
+			}
+			requireNoKeys(t, ex.calls, false)
+		})
+		t.Run(fixture+"/NudgeSession", func(t *testing.T) {
+			ex := &paneExecutor{pane: pane, inMode: "0"}
+			tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+			err := tm.NudgeSession("plan", "hello")
+			if !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("NudgeSession = %v, want runtime.ErrPendingInteraction", err)
+			}
+			if !strings.Contains(err.Error(), "tmux-question-") {
+				t.Errorf("refusal %q carries no tmux-question- request ID", err)
+			}
+			requireNoKeys(t, ex.calls, false)
+		})
+		t.Run(fixture+"/hidden attach", func(t *testing.T) {
+			ex := &paneExecutor{pane: pane, inMode: "0"}
+			tm, sink := hiddenQuestionTmux(ex, "plan")
+			handled, err := tm.sendHiddenAttachedText(context.Background(), "plan", "hello")
+			if !handled || !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("sendHiddenAttachedText = %v, %v; want handled with runtime.ErrPendingInteraction", handled, err)
+			}
+			if got := sink.written(); got != "" {
+				t.Fatalf("hidden client received %q, want no writes while the plan menu is open", got)
+			}
+		})
 	}
 }
