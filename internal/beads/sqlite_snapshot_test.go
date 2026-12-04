@@ -2,6 +2,7 @@ package beads
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -442,4 +443,50 @@ func TestSQLiteQuickCheckClassifiesDamage(t *testing.T) {
 			t.Fatalf("SQLiteQuickCheck of an unreadable file = %v, want an unclassified error", err)
 		}
 	})
+}
+
+// TestSQLiteQuickCheckLeavesALiveWALDatabaseUntouched checks a WAL database
+// while its writer holds it open with an un-checkpointed WAL: the check
+// passes, the database file and its -wal are byte-for-byte unchanged, and the
+// writer keeps committing afterwards.
+func TestSQLiteQuickCheckLeavesALiveWALDatabaseUntouched(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenSQLiteStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.(interface{ CloseStore() error }).CloseStore() //nolint:errcheck // test cleanup
+	for i := 0; i < 100; i++ {
+		if _, err := store.Create(Bead{Title: strings.Repeat("w", 200)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, sqliteStoreFilename)
+	walPath := path + "-wal"
+	if info, err := os.Stat(walPath); err != nil || info.Size() == 0 {
+		t.Fatalf("the fixture has no un-checkpointed WAL (stat: %v)", err)
+	}
+	digest := func(p string) [sha256.Size]byte {
+		t.Helper()
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sha256.Sum256(data)
+	}
+	dbBefore, walBefore := digest(path), digest(walPath)
+
+	if err := SQLiteQuickCheck(context.Background(), path); err != nil {
+		t.Fatalf("SQLiteQuickCheck of a healthy live WAL database: %v", err)
+	}
+
+	if digest(path) != dbBefore {
+		t.Error("SQLiteQuickCheck changed the database file")
+	}
+	if digest(walPath) != walBefore {
+		t.Error("SQLiteQuickCheck changed the -wal file")
+	}
+	if _, err := store.Create(Bead{Title: "after"}); err != nil {
+		t.Fatalf("the writer cannot commit after the check: %v", err)
+	}
 }
