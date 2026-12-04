@@ -1,0 +1,134 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/extmsg"
+	"github.com/gastownhall/gascity/internal/session"
+)
+
+// extmsgSeatRoom is a room whose participant was upserted under a seat
+// selector before its session existed, so the participant and its transcript
+// membership stay keyed by the seat while the session that later materialized
+// under that name (asleep) presents its live bead ID.
+type extmsgSeatRoom struct {
+	fs          *fakeState
+	srv         *Server
+	services    extmsg.Services
+	ref         extmsg.ConversationRef
+	group       extmsg.ConversationGroupRecord
+	participant extmsg.ConversationGroupParticipant
+	seat        string
+	liveID      string
+}
+
+func newExtmsgSeatRoom(t *testing.T) extmsgSeatRoom {
+	t.Helper()
+	fs := newSessionFakeState(t)
+	room := extmsgSeatRoom{
+		fs:       fs,
+		srv:      New(fs),
+		services: extmsg.NewServices(beadstest.Mail(fs.cityBeadStore), beadstest.Sessions(fs.cityBeadStore)),
+		ref: extmsg.ConversationRef{
+			ScopeID:        "guild-1",
+			Provider:       "discord",
+			AccountID:      "acct-1",
+			ConversationID: "room-1",
+			Kind:           extmsg.ConversationRoom,
+		},
+		seat: "myrig/seat",
+	}
+	fs.extmsgSvc = &room.services
+	caller := extmsg.Caller{Kind: extmsg.CallerController, ID: "test"}
+	var err error
+	room.group, err = room.services.Groups.EnsureGroup(context.Background(), caller, extmsg.EnsureGroupInput{
+		RootConversation: room.ref,
+		Mode:             extmsg.GroupModeLauncher,
+		DefaultHandle:    "worker",
+	})
+	if err != nil {
+		t.Fatalf("EnsureGroup: %v", err)
+	}
+	room.participant, err = room.services.Groups.UpsertParticipant(context.Background(), caller, extmsg.UpsertParticipantInput{
+		GroupID:   room.group.ID,
+		Handle:    "worker",
+		SessionID: room.seat,
+		Public:    true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertParticipant: %v", err)
+	}
+	if room.participant.SessionID != room.seat || room.participant.SessionName != "" {
+		t.Fatalf("participant = %+v, want seat-keyed with no session_name", room.participant)
+	}
+	room.liveID = createTestSessionBead(t, fs.cityBeadStore, map[string]string{
+		"session_name": room.seat,
+		"state":        string(session.StateAsleep),
+	}, "seat session").ID
+	return room
+}
+
+func (r extmsgSeatRoom) appendInbound(t *testing.T, providerMessageID string) extmsg.ConversationTranscriptRecord {
+	t.Helper()
+	entry, err := r.services.Transcript.Append(context.Background(), extmsg.AppendTranscriptInput{
+		Caller:            extmsg.Caller{Kind: extmsg.CallerAdapter, ID: "adapter", Provider: r.ref.Provider, AccountID: r.ref.AccountID},
+		Conversation:      r.ref,
+		Kind:              extmsg.TranscriptMessageInbound,
+		Provenance:        extmsg.TranscriptProvenanceLive,
+		ProviderMessageID: providerMessageID,
+		Text:              "hello",
+	})
+	if err != nil {
+		t.Fatalf("Append(%s): %v", providerMessageID, err)
+	}
+	return entry
+}
+
+func listExtmsgMembershipBeads(t *testing.T, store beads.Store) []beads.Bead {
+	t.Helper()
+	items, err := store.List(beads.ListQuery{Label: "gc:extmsg-membership", IncludeClosed: true})
+	if err != nil {
+		t.Fatalf("list membership beads: %v", err)
+	}
+	return items
+}
+
+func TestHandleExtMsgTranscriptAckSeatKeyedMembershipByLiveBeadID(t *testing.T) {
+	room := newExtmsgSeatRoom(t)
+	entry := room.appendInbound(t, "msg-n")
+	before := listExtmsgMembershipBeads(t, room.fs.cityBeadStore)
+
+	body, err := json.Marshal(map[string]any{
+		"conversation": room.ref,
+		"session_id":   room.liveID,
+		"sequence":     entry.Sequence,
+	})
+	if err != nil {
+		t.Fatalf("marshal ack body: %v", err)
+	}
+	req := newPostRequest(cityURL(room.fs, "/extmsg/transcript/ack"), strings.NewReader(string(body)))
+	rec := httptest.NewRecorder()
+	room.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ack status = %d, want 200; body: %s", rec.Code, rec.Body.String())
+	}
+
+	memberships, err := room.services.Transcript.ListMemberships(context.Background(), extmsg.Caller{Kind: extmsg.CallerController, ID: "test"}, room.ref)
+	if err != nil {
+		t.Fatalf("ListMemberships: %v", err)
+	}
+	if len(memberships) != 1 || memberships[0].SessionID != room.seat || memberships[0].LastReadSequence != entry.Sequence {
+		t.Fatalf("memberships = %+v, want the seat-keyed membership read up to %d", memberships, entry.Sequence)
+	}
+	after := listExtmsgMembershipBeads(t, room.fs.cityBeadStore)
+	if len(after) != len(before) {
+		t.Fatalf("membership beads = %d after ack, want %d (no membership created)", len(after), len(before))
+	}
+}

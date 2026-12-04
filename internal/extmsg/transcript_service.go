@@ -613,26 +613,40 @@ func (s *transcriptService) Ack(ctx context.Context, input AckMembershipInput) e
 	if input.Sequence < 0 {
 		return fmt.Errorf("%w: sequence must be non-negative", ErrInvalidInput)
 	}
+	err = s.ackForKeys(ref, []string{sessionID}, input.Sequence)
+	if !errors.Is(err, ErrMembershipNotFound) {
+		return err
+	}
+	identity, err := resolveSessionIdentity(s.sessions, sessionID)
+	if err != nil {
+		return err
+	}
+	if len(identity.alternates()) == 0 {
+		return ErrMembershipNotFound
+	}
+	return s.ackForKeys(ref, identity.alternates(), input.Sequence)
+}
+
+// ackForKeys advances the read cursor of the first active membership found
+// under keys, tried in order under one conversation lock.
+func (s *transcriptService) ackForKeys(ref ConversationRef, keys []string, sequence int64) error {
 	return withBindingLock(s.locks, ref, func() error {
 		state, err := s.ensureStateLocked(ref)
 		if err != nil {
 			return err
 		}
 		maxSequence := state.NextSequence - 1
-		if input.Sequence > maxSequence {
-			return fmt.Errorf("%w: ack sequence %d exceeds head %d", ErrInvalidInput, input.Sequence, maxSequence)
+		if sequence > maxSequence {
+			return fmt.Errorf("%w: ack sequence %d exceeds head %d", ErrInvalidInput, sequence, maxSequence)
 		}
-		membership, err := s.findActiveMembershipLocked(ref, sessionID)
+		membership, err := s.findFirstActiveMembershipLocked(ref, keys)
 		if err != nil {
 			return err
 		}
-		if membership == nil {
-			return ErrMembershipNotFound
-		}
-		if input.Sequence <= membership.LastReadSequence {
+		if sequence <= membership.LastReadSequence {
 			return nil
 		}
-		return s.store.SetMetadata(membership.ID, "last_read_sequence", strconv.FormatInt(input.Sequence, 10))
+		return s.store.SetMetadata(membership.ID, "last_read_sequence", strconv.FormatInt(sequence, 10))
 	})
 }
 
