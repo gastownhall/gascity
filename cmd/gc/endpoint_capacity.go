@@ -145,7 +145,9 @@ const (
 
 // classifyStartVerdict maps a start result onto its capacity verdict. Only a
 // start that actually reached the provider can prove capacity is free; a warm
-// reuse touches no endpoint and is inconclusive.
+// reuse touches no endpoint and is inconclusive. A start its launch command
+// postponed (runtime.ErrStartPostponed) is inconclusive too: it says nothing
+// about the endpoint, so it neither records a failure nor a success.
 func classifyStartVerdict(r startResult) startVerdict {
 	if runtime.IsProviderCapacity(r.err) {
 		return verdictCapacity

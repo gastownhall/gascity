@@ -308,6 +308,10 @@ const (
 	// TraceOutcomeCapacityRefused marks a start the serving endpoint refused
 	// (runtime.ErrProviderCapacity). It is not a session failure.
 	TraceOutcomeCapacityRefused TraceOutcomeCode = "capacity_refused"
+	// TraceOutcomeStartPostponed marks a start its own launch command
+	// postponed (runtime.ErrStartPostponed, exit 81). It is neither endpoint
+	// evidence nor a session failure.
+	TraceOutcomeStartPostponed TraceOutcomeCode = "start_postponed"
 	// TraceOutcomeDeferredByEndpointCapacity marks a start the endpoint
 	// capacity breaker deferred before any write.
 	TraceOutcomeDeferredByEndpointCapacity TraceOutcomeCode = "deferred_by_endpoint_capacity"

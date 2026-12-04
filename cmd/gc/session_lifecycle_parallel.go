@@ -373,6 +373,11 @@ type startResult struct {
 	// capacityValve reports that the poison valve returned this refused
 	// session to normal failure accounting.
 	capacityValve bool
+	// startPostponed selects the postponed commit arm: the launch command
+	// declared that this session's start must wait on something it owns
+	// (runtime.ErrStartPostponed, exit 81). Like a capacity refusal the
+	// launch never happened; unlike one it is not endpoint evidence.
+	startPostponed bool
 	// unattributedErr is the start error a deferral on unknown pending-create
 	// attribution set aside (err is nil then). The commit logs it and still
 	// accrues startup health for it.
@@ -2479,6 +2484,7 @@ func runPreparedStartCandidate(
 	}
 	finished := time.Now()
 	capacityRefused := !livenessUnavailable && runtime.IsProviderCapacity(err)
+	startPostponed := !livenessUnavailable && runtime.IsStartPostponed(err)
 	rollbackPending := err != nil && !livenessUnavailable && shouldRollbackPendingCreateInfo(item.candidate.info)
 	// The two probes that classify a failed start, the rate-limit screen peek
 	// and the pending-create identity reads, share one startFailureProbeBudget.
@@ -2492,7 +2498,8 @@ func runPreparedStartCandidate(
 	defer cancelProbes()
 	// A capacity refusal never peeks for a rate-limit screen: the launcher
 	// exited before the provider drew one, and the peek is a provider call.
-	rateLimitScreen := err != nil && !livenessUnavailable && !capacityRefused && startupRateLimitScreenDetected(probeCtx, item, cityPath, sp, store, cfg)
+	// A postponed start is the same launcher exit with its own attribution.
+	rateLimitScreen := err != nil && !livenessUnavailable && !capacityRefused && !startPostponed && startupRateLimitScreenDetected(probeCtx, item, cityPath, sp, store, cfg)
 	attribution := pendingCreateRuntimeForeign
 	var identity pendingCreateIdentity
 	if err != nil && rollbackPending && !rateLimitScreen {
@@ -2541,6 +2548,8 @@ func runPreparedStartCandidate(
 		err = nil
 	case capacityRefused:
 		outcome = TraceOutcomeCapacityRefused
+	case startPostponed:
+		outcome = TraceOutcomeStartPostponed
 	case attribution == pendingCreateRuntimeUnknown:
 		// A runtime may be up under the name and its identity cannot be read,
 		// so neither converge on it nor roll back the create (which stops a
@@ -2620,6 +2629,7 @@ func runPreparedStartCandidate(
 		finished:                            finished,
 		rollbackPending:                     rollbackPending,
 		rateLimitScreen:                     rateLimitScreen,
+		startPostponed:                      startPostponed,
 		providerStartCalled:                 startedFresh,
 		diedDuringStartup:                   diedDuringStartup,
 		diedPane:                            diedPane,
@@ -3804,6 +3814,12 @@ func commitStartResultTraced(
 		commitCapacityRefusal(result, sessFront, wave, stderr)
 		return startCommitFailed
 	}
+	// A start the launch command postponed is as little about this session's
+	// health as a capacity refusal: its own wait, not a crash loop.
+	if result.err != nil && result.startPostponed {
+		commitStartPostponed(result, sessFront, wave, stderr)
+		return startCommitFailed
+	}
 	// Session startup is not yet safe to decide — back off silently without
 	// recording failure. The reconciler will retry on the next patrol tick.
 	if startOutcomeDefersCommit(result.outcome) || startResultRequiresStoreOnlyCommit(result) {
@@ -4055,6 +4071,22 @@ func commitCapacityRefusal(result startResult, sessFront *sessionpkg.Store, wave
 	telemetry.RecordAgentStart(context.Background(), name, tp.DisplayName(), result.err)
 	restorePreWakeState(result.prepared, sessFront, stderr)
 	logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(TraceOutcomeCapacityRefused), result.started, result.finished, result.err, result.phases)
+}
+
+// commitStartPostponed commits a start its own launch command postponed (exit
+// 81): like a capacity refusal the launch never happened, so it undoes
+// PreWake (restorePreWakeState) with no rollback, no startup-health episode,
+// no wake-failure accrual and no conversation reset, and a pending-create row
+// keeps its place in the wake order. Unlike a capacity refusal it is not
+// endpoint evidence: no breaker or valve state moves, and only this session
+// waits.
+func commitStartPostponed(result startResult, sessFront *sessionpkg.Store, wave int, stderr io.Writer) {
+	name := result.prepared.candidate.name()
+	tp := result.prepared.candidate.tp
+	fmt.Fprintf(stderr, "session reconciler: starting %s: postponed by its launch command: %s\n", name, formatLifecycleError(result.err)) //nolint:errcheck
+	telemetry.RecordAgentStart(context.Background(), name, tp.DisplayName(), result.err)
+	restorePreWakeState(result.prepared, sessFront, stderr)
+	logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(TraceOutcomeStartPostponed), result.started, result.finished, result.err, result.phases)
 }
 
 // preWakeRestoredKeys are the lifecycle keys PreWake overwrites that a
