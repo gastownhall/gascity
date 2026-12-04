@@ -1,0 +1,215 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/beads"
+)
+
+// primeIdentityAgent is the qualified identity the guard fixtures run as: a
+// worker agent scoped to the rig named primeIdentityAgentRig.
+const (
+	primeIdentityAgentRig = "alpha"
+	primeIdentityAgent    = primeIdentityAgentRig + "/worker"
+	primeIdentitySession  = "alpha--worker"
+	primeIdentityPrompt   = "ALPHA-ROLE-PROMPT"
+)
+
+// primeIdentityCity is a file-backed city with configured rigs, one live
+// session for primeIdentityAgent, and the hook environment that session's
+// launch projects. GC_DIR is left to each test.
+type primeIdentityCity struct {
+	cityDir   string
+	rigDirs   map[string]string
+	sessionID string
+	store     beads.Store
+	pollers   *primeIdentityPollerRecorder
+}
+
+// primeIdentityPollerRecorder counts nudge-poller starts.
+type primeIdentityPollerRecorder struct {
+	mu    sync.Mutex
+	calls int
+}
+
+// newPrimeIdentityCity builds the city. rigPaths maps each rig name to its
+// path relative to the city root ("." is the city root itself).
+func newPrimeIdentityCity(t *testing.T, rigPaths map[string]string) primeIdentityCity {
+	t.Helper()
+	clearGCEnv(t)
+	disableManagedDoltRecoveryForTest(t)
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_MAIL", "")
+	t.Setenv("GC_INJECT_CONTEXT", "")
+
+	cityDir := t.TempDir()
+	write := func(rel, data string) {
+		t.Helper()
+		path := filepath.Join(cityDir, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", path, err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatalf("WriteFile(%s): %v", path, err)
+		}
+	}
+	names := make([]string, 0, len(rigPaths))
+	for name := range rigPaths {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var cityTOML, siteTOML strings.Builder
+	cityTOML.WriteString("[workspace]\nname = \"prompt-city\"\n\n[beads]\nprovider = \"file\"\n")
+	siteTOML.WriteString("workspace_name = \"prompt-city\"\n")
+	rigDirs := make(map[string]string, len(rigPaths))
+	for _, name := range names {
+		rel := rigPaths[name]
+		fmt.Fprintf(&cityTOML, "\n[[rigs]]\nname = %q\n", name)
+		fmt.Fprintf(&siteTOML, "\n[[rig]]\nname = %q\npath = %q\n", name, rel)
+		dir := filepath.Join(cityDir, rel)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(rig %s): %v", name, err)
+		}
+		rigDirs[name] = dir
+	}
+	write("pack.toml", "[pack]\nname = \"prompt-city\"\nschema = 2\n")
+	write("city.toml", cityTOML.String())
+	write(".gc/site.toml", siteTOML.String())
+	write("agents/worker/agent.toml", fmt.Sprintf("dir = %q\nprompt_template = \"agents/worker/prompt.template.md\"\n", primeIdentityAgentRig))
+	write("agents/worker/prompt.template.md", primeIdentityPrompt+" for {{ .AgentName }}\n")
+
+	sessionID := createPrimeHookSession(t, cityDir, primeIdentitySession, primeIdentityAgent)
+	store, err := openCityStoreAt(cityDir)
+	if err != nil {
+		t.Fatalf("openCityStoreAt: %v", err)
+	}
+
+	t.Setenv("GC_CITY", cityDir)
+	t.Setenv("GC_ALIAS", primeIdentityAgent)
+	t.Setenv("GC_AGENT", primeIdentityAgent)
+	t.Setenv("GC_TEMPLATE", primeIdentityAgent)
+	t.Setenv("GC_SESSION_NAME", primeIdentitySession)
+	t.Setenv("GC_SESSION_ID", sessionID)
+	t.Setenv("GC_RIG", primeIdentityAgentRig)
+	t.Setenv("GC_RIG_ROOT", rigDirs[primeIdentityAgentRig])
+	t.Setenv(managedSessionHookEnv, "1")
+
+	prevAPI := mailInjectProbeClient
+	mailInjectProbeClient = func(string) *api.Client { return nil }
+	t.Cleanup(func() { mailInjectProbeClient = prevAPI })
+	prevStepAPI := activeWorkStepAPIClient
+	activeWorkStepAPIClient = func(string) (*api.Client, string) { return nil, "controller-down" }
+	t.Cleanup(func() { activeWorkStepAPIClient = prevStepAPI })
+	pollers := &primeIdentityPollerRecorder{}
+	prevPoller := startNudgePoller
+	startNudgePoller = func(string, string, string) error {
+		pollers.mu.Lock()
+		pollers.calls++
+		pollers.mu.Unlock()
+		return nil
+	}
+	t.Cleanup(func() { startNudgePoller = prevPoller })
+
+	return primeIdentityCity{cityDir: cityDir, rigDirs: rigDirs, sessionID: sessionID, store: store, pollers: pollers}
+}
+
+// mkdir creates a directory under the city and returns its absolute path.
+func (c primeIdentityCity) mkdir(t *testing.T, rel string) string {
+	t.Helper()
+	dir := filepath.Join(c.cityDir, rel)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", dir, err)
+	}
+	return dir
+}
+
+// primeIdentityHookPayload is one provider hook payload line.
+func primeIdentityHookPayload(t *testing.T, event, cwd string) string {
+	t.Helper()
+	payload := map[string]string{"session_id": "prov-b"}
+	if event != "" {
+		payload["hook_event_name"] = event
+		payload["source"] = "startup"
+	}
+	if cwd != "" {
+		payload["cwd"] = cwd
+	}
+	line, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("Marshal payload: %v", err)
+	}
+	return string(line)
+}
+
+// runPrimeIdentityHook runs `gc prime --hook --hook-format codex` with one
+// payload and returns the exit code, the decoded additionalContext and stderr.
+func runPrimeIdentityHook(t *testing.T, payload string) (int, string, string) {
+	t.Helper()
+	resetHookBudgetProcessState(t)
+	withPrimeHookStdinPayload(t, payload)
+	var stdout, stderr bytes.Buffer
+	code := doPrimeWithHookFormat(nil, &stdout, &stderr, true, hookOutputFormatCodex, false)
+	if code != 0 {
+		return code, "", stderr.String()
+	}
+	var got struct {
+		HookSpecificOutput struct {
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("hook output is not JSON: %v; stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	}
+	return code, got.HookSpecificOutput.AdditionalContext, stderr.String()
+}
+
+// assertPrimeIdentityRefused checks that a hook context is the mismatch
+// notice for hookCwd and carries none of the identity's prompt.
+func assertPrimeIdentityRefused(t *testing.T, code int, context, stderr, hookCwd string) {
+	t.Helper()
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0; stderr=%q", code, stderr)
+	}
+	if strings.Contains(context, primeIdentityPrompt) {
+		t.Fatalf("hook rendered %s's role prompt for a cwd in another scope:\n%s", primeIdentityAgent, context)
+	}
+	if strings.Contains(context, "[prompt-city]") {
+		t.Fatalf("hook wrote %s's beacon for a cwd in another scope:\n%s", primeIdentityAgent, context)
+	}
+	for _, want := range []string{primeIdentityAgent, hookCwd, "identity mismatch"} {
+		if !strings.Contains(context, want) {
+			t.Fatalf("hook context does not carry %q; want the identity-mismatch notice:\n%s", want, context)
+		}
+	}
+	if !strings.Contains(stderr, "gc prime --hook: identity mismatch") {
+		t.Fatalf("stderr = %q, want the identity-mismatch diagnostic", stderr)
+	}
+}
+
+// TestPrimeHookIdentityMismatchRefusesForeignRigCwd covers AC-1: a managed,
+// live identity whose GC_DIR is in rig alpha receives a hook payload whose cwd
+// is in rig bravo — the shape of a shared provider daemon handing alpha's
+// environment to bravo's background session (#5682). The hook must answer
+// with the mismatch notice, not alpha's prompt.
+func TestPrimeHookIdentityMismatchRefusesForeignRigCwd(t *testing.T) {
+	c := newPrimeIdentityCity(t, map[string]string{"alpha": "rigs/alpha", "bravo": "rigs/bravo"})
+	t.Setenv("GC_DIR", c.rigDirs["alpha"])
+	bravoCwd := c.mkdir(t, "rigs/bravo/work")
+
+	code, context, stderr := runPrimeIdentityHook(t, primeIdentityHookPayload(t, "SessionStart", bravoCwd))
+	assertPrimeIdentityRefused(t, code, context, stderr, bravoCwd)
+	for _, want := range []string{`rig "alpha"`, `rig "bravo"`} {
+		if !strings.Contains(context, want) {
+			t.Fatalf("notice does not name scope %s:\n%s", want, context)
+		}
+	}
+}
