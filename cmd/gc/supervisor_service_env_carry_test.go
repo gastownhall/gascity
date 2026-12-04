@@ -312,3 +312,47 @@ func TestInstallSupervisorLaunchdWarnsOnDroppedManagedEnv(t *testing.T) {
 		t.Fatalf("removed key's value leaked; stdout=%q stderr=%q", stdout.String(), errOut)
 	}
 }
+
+func TestInstallSupervisorLaunchdRefusesUnparseableExistingPlist(t *testing.T) {
+	binaryPlist := []byte("bplist00\xd1\x01\x02_\x10\x14EnvironmentVariables\xd1\x03\x04XGC_BEADSTfile\x08\x0b")
+
+	t.Run("without force", func(t *testing.T) {
+		path, calls := supervisorEnvCarryLaunchdFixture(t, 4242)
+		writeSupervisorEnvCarryFile(t, path, binaryPlist)
+
+		var stdout, stderr bytes.Buffer
+		if code := installSupervisorLaunchd(supervisorEnvCarryServiceData(), &stdout, &stderr); code == 0 {
+			t.Fatalf("installSupervisorLaunchd code = 0, want non-zero; stderr=%q", stderr.String())
+		}
+		if got := readSupervisorEnvCarryFile(t, path); !bytes.Equal(got, binaryPlist) {
+			t.Fatalf("unparseable plist was overwritten:\n%s", got)
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("launchctl calls = %v, want none when refusing", *calls)
+		}
+		for _, want := range []string{path, "plutil -convert xml1 " + path, "gc supervisor install --force"} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Fatalf("stderr = %q, want it to contain %q", stderr.String(), want)
+			}
+		}
+	})
+
+	t.Run("with force", func(t *testing.T) {
+		path, _ := supervisorEnvCarryLaunchdFixture(t, 0)
+		setSupervisorInstallForceForTest(t, true)
+		writeSupervisorEnvCarryFile(t, path, binaryPlist)
+		data := supervisorEnvCarryServiceData()
+
+		var stdout, stderr bytes.Buffer
+		if code := installSupervisorLaunchd(data, &stdout, &stderr); code != 0 {
+			t.Fatalf("installSupervisorLaunchd --force code = %d; stderr=%q", code, stderr.String())
+		}
+		got := readSupervisorEnvCarryFile(t, path)
+		if v, _ := launchdPlistEnvValue(got, "GC_HOME"); v != data.GCHome {
+			t.Fatalf("forced plist GC_HOME = %q, want %q:\n%s", v, data.GCHome, got)
+		}
+		if !strings.Contains(stderr.String(), "not kept") || !strings.Contains(stderr.String(), path) {
+			t.Fatalf("stderr = %q, want a warning that the existing env of %s was not kept", stderr.String(), path)
+		}
+	})
+}

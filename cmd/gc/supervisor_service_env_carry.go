@@ -140,3 +140,10 @@ func reportSupervisorServiceRewrite(stderr io.Writer, path, action string, chang
 			prefix, strings.Join(change.removed, ", "), supervisorSecretsEnvFilePath())
 	}
 }
+
+// warnSupervisorServiceEnvNotKept warns on stderr that a forced install
+// overwrites the service file of kind ("plist" or "unit") at path without
+// keeping its environment, which readErr says could not be read.
+func warnSupervisorServiceEnvNotKept(stderr io.Writer, kind, path string, readErr error) {
+	fmt.Fprintf(stderr, "gc supervisor install: warning: --force: overwriting existing %s %s; its environment was not kept because it cannot be read: %v\n", kind, path, readErr) //nolint:errcheck // best-effort stderr
+}
