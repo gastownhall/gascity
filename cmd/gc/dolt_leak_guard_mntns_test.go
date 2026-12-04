@@ -31,8 +31,12 @@ import (
 // sits inside the victim's private /tmp, and its first component matches no
 // sweeper prefix (Test, gct, gcx or the config allowlist), so a concurrent
 // cmd/gc test binary on this host cannot classify the deliberately stale
-// fixtures and reap them mid-test.
-const mntnsFixtureParent = "/tmp/dolt-mntns-fixture"
+// fixtures and reap them mid-test. The PID suffix makes it unique per test
+// binary: findFakeDoltPID scans the host-wide /proc by exact --config, so a
+// shared parent would let a concurrent binary match, and later SIGKILL, this
+// binary's victims. The first component still starts with "dolt-", so it
+// matches no sweeper prefix (Test, gct, gcx, gctest-).
+var mntnsFixtureParent = "/tmp/dolt-mntns-fixture." + strconv.Itoa(os.Getpid())
 
 // requireBwrapSandbox skips unless bwrap can build the victim sandbox.
 func requireBwrapSandbox(t *testing.T, unsharePID bool) {
@@ -199,14 +203,7 @@ func TestPathGoneInOwnMountNamespace(t *testing.T) {
 	if err := os.WriteFile(present, nil, 0o644); err != nil {
 		t.Fatalf("write %s: %v", present, err)
 	}
-	out, _, err := runGCBeadsBdCommand(t, os.Environ(), "sh", "-c", "echo $$")
-	if err != nil {
-		t.Fatalf("run sh to get an exited pid: %v", err)
-	}
-	exited, err := strconv.Atoi(strings.TrimSpace(out))
-	if err != nil {
-		t.Fatalf("parse exited pid %q: %v", out, err)
-	}
+	exited := unallocatablePIDs(t, 1)[0]
 	for _, tc := range []struct {
 		name string
 		pid  int

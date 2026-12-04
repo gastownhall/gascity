@@ -588,10 +588,12 @@ func pathObservable(path string) bool {
 }
 
 // hostHasProcNamespaces reports whether this host exposes per-process
-// namespaces under /proc.
+// namespaces under /proc. It is decided by platform, not by probing: on Linux
+// a failed read of /proc/<pid>/root or /proc/<pid>/ns/pid must protect the
+// server (processRootView returns !ok, samePIDNamespaceAsSelf returns false)
+// rather than drop to the shared-view fallback.
 func hostHasProcNamespaces() bool {
-	_, err := os.Readlink("/proc/self/ns/pid")
-	return err == nil
+	return runtime.GOOS == "linux"
 }
 
 // samePIDNamespaceAsSelf reports whether pid runs in this process's PID
