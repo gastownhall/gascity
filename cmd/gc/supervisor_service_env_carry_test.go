@@ -287,3 +287,28 @@ func TestInstallSupervisorLaunchdReportsRewriteKeyNamesOnly(t *testing.T) {
 		t.Fatalf("stdout = %q, want the install confirmation", stdout.String())
 	}
 }
+
+func TestInstallSupervisorLaunchdWarnsOnDroppedManagedEnv(t *testing.T) {
+	path, _ := supervisorEnvCarryLaunchdFixture(t, 0)
+	installed := renderSupervisorEnvCarryLaunchd(t, supervisorEnvCarryServiceData(),
+		supervisorServiceEnvVar{Name: "GC_DOLT_PASSWORD", Value: "dolt-secret-6120"})
+	writeSupervisorEnvCarryFile(t, path, installed)
+	data := supervisorEnvCarryServiceData()
+
+	var stdout, stderr bytes.Buffer
+	if code := installSupervisorLaunchd(data, &stdout, &stderr); code != 0 {
+		t.Fatalf("installSupervisorLaunchd code = %d; stderr=%q", code, stderr.String())
+	}
+	if _, ok := launchdPlistEnvValue(readSupervisorEnvCarryFile(t, path), "GC_DOLT_PASSWORD"); ok {
+		t.Fatal("regenerated plist still holds GC_DOLT_PASSWORD, which no env source supplies")
+	}
+	errOut := stderr.String()
+	for _, want := range []string{"env removed", "GC_DOLT_PASSWORD", supervisorSecretsEnvFilePath()} {
+		if !strings.Contains(errOut, want) {
+			t.Fatalf("stderr = %q, want it to contain %q", errOut, want)
+		}
+	}
+	if strings.Contains(errOut, "dolt-secret-6120") || strings.Contains(stdout.String(), "dolt-secret-6120") {
+		t.Fatalf("removed key's value leaked; stdout=%q stderr=%q", stdout.String(), errOut)
+	}
+}
