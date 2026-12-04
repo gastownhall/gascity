@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/xml"
+	"fmt"
 	"sort"
+	"strings"
 )
 
 // launchdPlistEnvironment returns the plist's EnvironmentVariables entries.
@@ -99,4 +102,106 @@ func supervisorSortedEnvKeys(env map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// systemdUnitEnvironment returns the assignments every Environment= line of
+// the unit data makes, split into words with systemd's quoting: double
+// quotes with backslash escapes, single quotes, and whole-word
+// "KEY=VALUE". When a key is assigned more than once the last assignment
+// wins, as in systemd. Specifiers such as %h are kept verbatim; an
+// unbalanced quote or a word without '=' is an error, so an install can
+// refuse to overwrite a unit whose environment it could not read.
+func systemdUnitEnvironment(data []byte) (map[string]string, error) {
+	out := map[string]string{}
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		value, ok := strings.CutPrefix(line, "Environment=")
+		if !ok {
+			continue
+		}
+		words, err := systemdEnvAssignmentWords(value)
+		if err != nil {
+			return nil, fmt.Errorf("parsing Environment= line %q: %w", line, err)
+		}
+		for _, word := range words {
+			key, val, ok := strings.Cut(word, "=")
+			if !ok {
+				return nil, fmt.Errorf("parsing Environment= line %q: %q is not a KEY=value assignment", line, word)
+			}
+			out[key] = val
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// systemdEnvAssignmentWords splits a systemd Environment= value into
+// assignment words. Whitespace separates words; double quotes keep a word
+// together and honor backslash escapes for " and \ (a backslash before any
+// other character stays verbatim, as in systemd); single quotes keep a word
+// together with every character verbatim.
+func systemdEnvAssignmentWords(value string) ([]string, error) {
+	var words []string
+	var word strings.Builder
+	inWord := false
+	const (
+		unquoted = iota
+		inDouble
+		inSingle
+	)
+	state := unquoted
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch state {
+		case unquoted:
+			switch c {
+			case ' ', '\t':
+				if inWord {
+					words = append(words, word.String())
+					word.Reset()
+					inWord = false
+				}
+			case '"':
+				state = inDouble
+				inWord = true
+			case '\'':
+				state = inSingle
+				inWord = true
+			default:
+				word.WriteByte(c)
+				inWord = true
+			}
+		case inDouble:
+			switch {
+			case c == '\\' && i+1 < len(value):
+				i++
+				if next := value[i]; next == '"' || next == '\\' {
+					word.WriteByte(next)
+				} else {
+					word.WriteByte('\\')
+					word.WriteByte(next)
+				}
+			case c == '"':
+				state = unquoted
+			default:
+				word.WriteByte(c)
+			}
+		case inSingle:
+			if c == '\'' {
+				state = unquoted
+			} else {
+				word.WriteByte(c)
+			}
+		}
+	}
+	if state != unquoted {
+		return nil, fmt.Errorf("unbalanced quote in %q", value)
+	}
+	if inWord {
+		words = append(words, word.String())
+	}
+	return words, nil
 }

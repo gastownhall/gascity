@@ -2726,6 +2726,23 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 		fmt.Fprintf(stderr, "gc supervisor install: reading existing unit: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	var installedEnv map[string]string
+	if hadCurrent {
+		if installedEnv, err = systemdUnitEnvironment(existing); err != nil {
+			// A unit whose environment gc cannot read cannot be carried
+			// from; refuse to destroy it blind rather than overwriting it
+			// (issue #6120).
+			if !supervisorInstallForce {
+				fmt.Fprintf(stderr, //nolint:errcheck // best-effort stderr
+					"gc supervisor install: refusing to overwrite existing unit %s: cannot read its environment: %v. "+
+						"Fix the quoted Environment= lines or rerun with --force to overwrite it without keeping its environment.\n",
+					path, err)
+				return 1
+			}
+			fmt.Fprintf(stderr, "gc supervisor install: warning: --force overwrites the existing unit %s without keeping its environment (%v)\n", path, err) //nolint:errcheck // best-effort stderr
+			installedEnv = nil
+		}
+	}
 	if hadCurrent && !supervisorInstallForce &&
 		!checkSupervisorInstallBinaryGuard("unit", path, supervisorSystemdExecStartBinary(string(existing)), data.GCPath, stdout, stderr) {
 		return 1
@@ -2753,6 +2770,21 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 	if err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: rendering unit: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
+	}
+	if hadCurrent && installedEnv != nil {
+		renderedEnv, rerr := systemdUnitEnvironment([]byte(content))
+		if rerr != nil {
+			fmt.Fprintf(stderr, "gc supervisor install: reading rendered unit environment: %v\n", rerr) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		merged, report := carrySupervisorServiceEnv(data, installedEnv, renderedEnv)
+		if len(report.Invalid) > 0 {
+			fmt.Fprintf(stderr, "gc supervisor install: warning: dropping environment keys whose names cannot be rendered: %s\n", strings.Join(report.Invalid, ", ")) //nolint:errcheck // best-effort stderr
+		}
+		if content, err = renderSupervisorTemplate(supervisorSystemdTemplate, merged); err != nil {
+			fmt.Fprintf(stderr, "gc supervisor install: rendering unit: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
 	}
 
 	service := supervisorSystemdServiceName()
