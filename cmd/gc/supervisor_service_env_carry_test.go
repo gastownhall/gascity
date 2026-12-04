@@ -509,3 +509,25 @@ func TestRegisterCityWithSupervisorReloadsLiveSupervisorWithoutServiceRefresh(t 
 		})
 	}
 }
+
+// TestRegisterCityWithSupervisorStartStillRefreshesService guards the
+// always-regenerate contract gc start keeps: it still calls
+// ensureSupervisorRunning exactly once even when the supervisor is alive, so
+// upgrades pick up service template changes. This passes at the branch base
+// and must keep passing.
+func TestRegisterCityWithSupervisorStartStillRefreshesService(t *testing.T) {
+	t.Setenv("GC_HOME", t.TempDir())
+	cityPath := newRegisterCarryTestCity(t)
+	ensureCalls, reloadCalls := stubRegisterSupervisorHooks(t)
+
+	var stdout, stderr bytes.Buffer
+	if code := registerCityWithSupervisorNamed(cityPath, "", &stdout, &stderr, "gc start", false); code != 0 {
+		t.Fatalf("registerCityWithSupervisorNamed code = %d, want 0: %s", code, stderr.String())
+	}
+	if *ensureCalls != 1 {
+		t.Fatalf("ensureSupervisorRunning called %d times, want exactly 1 (gc start keeps always-regenerate)", *ensureCalls)
+	}
+	if *reloadCalls != 1 {
+		t.Fatalf("reloadSupervisor called %d times, want exactly 1", *reloadCalls)
+	}
+}
