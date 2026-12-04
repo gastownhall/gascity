@@ -3749,7 +3749,17 @@ func TestInstallSupervisorLaunchdRestoresPreviousCurrentPlistWhenUpdateFails(t *
 	if err := os.MkdirAll(filepath.Dir(currentPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	oldContent := []byte("old isolated plist\n")
+	// A readable plist (the install refuses to overwrite one whose
+	// EnvironmentVariables it cannot parse); no EnvironmentVariables, so the
+	// carry has nothing to preserve.
+	oldContent := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>old</string>
+</dict>
+</plist>
+`)
 	if err := os.WriteFile(currentPath, oldContent, 0o644); err != nil {
 		t.Fatal(err)
 	}

@@ -463,7 +463,17 @@ func TestInstallSupervisorServiceLeavesAnUnreachableUserManagerToTheInstall(t *t
 // was.
 func launchdInstall(t *testing.T, next string) (int, string, []string, bool) {
 	t.Helper()
-	const installed = "old plist\n"
+	// A readable plist: since the env-carry work the install refuses to
+	// overwrite an installed plist whose environment it cannot parse, so the
+	// fixture must be well-formed XML (it need not carry any environment).
+	const installed = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>old</string>
+</dict>
+</plist>
+`
 	path := supervisorLaunchdPlistPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
