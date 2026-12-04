@@ -42,7 +42,15 @@ type asleepSlotEnv struct {
 	seen int
 }
 
-func newAsleepSlotEnv(t *testing.T, rowMeta map[string]string) *asleepSlotEnv {
+// asleepSlotOption adjusts an asleepSlotEnv before its runtime is built.
+type asleepSlotOption func(*asleepSlotEnv)
+
+// withMaxActive sets the pool's max_active_sessions (default 1).
+func withMaxActive(n int) asleepSlotOption {
+	return func(e *asleepSlotEnv) { e.cfg.Agents[0].MaxActiveSessions = intPtr(n) }
+}
+
+func newAsleepSlotEnv(t *testing.T, rowMeta map[string]string, opts ...asleepSlotOption) *asleepSlotEnv {
 	t.Helper()
 	cityDir := t.TempDir()
 	cfg := &config.City{
@@ -126,6 +134,9 @@ func newAsleepSlotEnv(t *testing.T, rowMeta map[string]string) *asleepSlotEnv {
 		stdout:                  io.Discard,
 		stderr:                  io.Discard,
 		buildFnWithSessionBeads: build,
+	}
+	for _, opt := range opts {
+		opt(e)
 	}
 	return e
 }
@@ -301,4 +312,51 @@ func TestPoolAsleepSlotReclaimLegacyUndesiredCloseThenCreate(t *testing.T) {
 		}
 		e.requireFreshCreates("tick 1", 0)
 	})
+}
+
+// TestPoolAsleepSlotReclaimLegacyPoolReapThenCreate covers AC-2: with the
+// pool template desired (slot 2 runs with assigned work), the legacy pool
+// reap frees the asleep slot 1 on tick 1 and tick 2 creates a fresh slot-1
+// session.
+func TestPoolAsleepSlotReclaimLegacyPoolReapThenCreate(t *testing.T) {
+	e := newAsleepSlotEnv(t, nil, withMaxActive(2))
+	slotTwo := createCanonicalPoolSession(t, e.store, &e.cfg.Agents[0], time.Now().UTC().Add(-time.Hour), 2)
+	slotTwoName := slotTwo.Metadata["session_name"]
+	e.seeded[slotTwo.ID] = true
+	if err := e.store.SetMetadataBatch(slotTwo.ID, map[string]string{
+		"state":                     "active",
+		"pending_create_claim":      "",
+		"pending_create_started_at": "",
+	}); err != nil {
+		t.Fatalf("activating slot 2: %v", err)
+	}
+	if err := e.fake.Start(context.Background(), slotTwoName, runtime.Config{Command: "true"}); err != nil {
+		t.Fatalf("starting slot 2 runtime: %v", err)
+	}
+	t.Cleanup(func() { _ = e.fake.Stop(slotTwoName) })
+	if _, err := e.store.Create(beads.Bead{
+		Title:    "slot 2 work",
+		Type:     "task",
+		Status:   "in_progress",
+		Assignee: slotTwoName,
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: asleepSlotTemplate},
+	}); err != nil {
+		t.Fatalf("creating slot 2 work: %v", err)
+	}
+
+	e.tick()
+	got := e.rowBead()
+	if got.Status != "closed" {
+		t.Fatalf("tick 1: slot-1 row status = %q, want closed", got.Status)
+	}
+	if reason, want := got.Metadata["close_reason"], sessionpkg.CanonicalCloseReason(string(sessionpkg.SleepReasonCityStop)); reason != want {
+		t.Fatalf("tick 1: slot-1 close_reason = %q, want the pool reap's %q", reason, want)
+	}
+	if decisions := e.closeOrphanDecisions(); len(decisions) != 0 {
+		t.Fatalf("tick 1: close-orphan decisions = %v, want none (the pool reap closes a desired template's slot)", outcomesOf(decisions))
+	}
+	e.requireFreshCreates("tick 1", 0)
+
+	e.tick()
+	e.requireFreshCreates("tick 2", 1)
 }
