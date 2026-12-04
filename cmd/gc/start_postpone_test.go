@@ -94,3 +94,44 @@ func TestStartPostponed_LeavesClosedEndpointAndValveAlone(t *testing.T) {
 		t.Fatalf("breaker = %v trips=%d after the peer, want closed with trips %d", st.State, st.Trips, before.Trips)
 	}
 }
+
+// A postponed start that held a half-open endpoint's probe releases it
+// without a verdict: the breaker stays half-open with its trip count, and the
+// next pass admits a different session as the probe.
+func TestStartPostponed_ReleasesHalfOpenProbeWithoutVerdict(t *testing.T) {
+	e := newCapacityEnv(t, true, "held", "peer")
+	const k = capacityTestEndpoint
+	held := e.pendingCreate(t, "held", "e", nil)
+	peer := e.pendingCreate(t, "peer", "e", nil)
+	e.openEndpoint(t)
+	e.makeProbeDue()
+	before := e.breakerStatus(k)
+	if before.State != resilience.StateOpen {
+		t.Fatalf("setup breaker = %v, want open with its probe due", before.State)
+	}
+	valveBefore := e.valveSnapshot()
+	e.sp.StartErrors["held"] = startPostponement("held", "")
+
+	e.start(context.Background(), held)
+
+	if n := e.sp.CountCalls("Start", "held"); n != 1 {
+		t.Fatalf("held Start calls = %d, want held admitted as the probe", n)
+	}
+	st := e.breakerStatus(k)
+	if st.State != resilience.StateHalfOpen || st.Trips != before.Trips || st.BackoffCap != before.BackoffCap {
+		t.Fatalf("breaker = %v trips=%d cap=%v, want half-open with trips %d cap %v (no RecordFailure or RecordSuccess)",
+			st.State, st.Trips, st.BackoffCap, before.Trips, before.BackoffCap)
+	}
+	if after := e.valveSnapshot(); !after.equal(valveBefore) {
+		t.Fatalf("valve history changed by a postponed probe:\nbefore %+v\nafter  %+v", valveBefore, after)
+	}
+
+	e.start(context.Background(), peer)
+
+	if n := e.sp.CountCalls("Start", "peer"); n != 1 {
+		t.Fatalf("peer Start calls = %d, want the released probe admitted to the peer", n)
+	}
+	if st := e.breakerStatus(k); st.State != resilience.StateClosed {
+		t.Fatalf("breaker = %v after the peer's probe succeeded, want closed", st.State)
+	}
+}
