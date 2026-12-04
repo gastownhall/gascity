@@ -4,9 +4,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
+	"github.com/gastownhall/gascity/internal/agent"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/workdir"
 )
 
 // primeHookScopeKind is where a directory sits relative to a city: in one of
@@ -38,21 +41,54 @@ func (s primeHookScope) String() string {
 	}
 }
 
-// primeHookDirScope classifies dir against cfg's rigs and cityPath. The first
-// matching rule wins: the longest rig checkout holding dir, then the city
-// itself, then none. Both sides are normalized with symlinks resolved, so one
-// directory always classifies the same however it is spelled. cfg is not
-// mutated: rig paths are resolved on a copy.
+// primeHookDirScope classifies dir against cfg's rigs and cityPath. The rig
+// whose checkout or worktree root (<root>/<rig>, for the configured worktrees
+// root and <city>/.gc/worktrees) holds dir by the longest match wins, so a rig
+// whose checkout is the city root cannot claim another rig's checkout or
+// worktrees. Otherwise dir inside cityPath is city scope, and anything else is
+// none. Every path is normalized with symlinks resolved, so one directory
+// always classifies the same however it is spelled. cfg is not mutated: rig
+// paths are resolved on a copy.
 func primeHookDirScope(cfg *config.City, cityPath, dir string) primeHookScope {
-	rigs := append([]config.Rig(nil), cfg.Rigs...)
-	resolveRigPaths(cityPath, rigs)
-	if name, _, ok := findEnclosingRig(dir, rigs); ok {
+	cleanDir := normalizePathForCompare(dir)
+	if name, ok := primeHookEnclosingRig(cfg, cityPath, cleanDir); ok {
 		return primeHookScope{kind: primeHookScopeRig, rig: name}
 	}
-	if pathWithinScope(normalizePathForCompare(dir), normalizePathForCompare(cityPath)) {
+	if pathWithinScope(cleanDir, normalizePathForCompare(cityPath)) {
 		return primeHookScope{kind: primeHookScopeCity}
 	}
 	return primeHookScope{kind: primeHookScopeNone}
+}
+
+// primeHookEnclosingRig returns the rig whose checkout or worktree root holds
+// the normalized cleanDir by the longest match.
+func primeHookEnclosingRig(cfg *config.City, cityPath, cleanDir string) (string, bool) {
+	rigs := append([]config.Rig(nil), cfg.Rigs...)
+	resolveRigPaths(cityPath, rigs)
+	bestName, bestRoot := "", ""
+	consider := func(name, root string) {
+		if pathWithinScope(cleanDir, root) && len(root) > len(bestRoot) {
+			bestName, bestRoot = name, root
+		}
+	}
+	if name, root, ok := findEnclosingRig(cleanDir, rigs); ok {
+		consider(name, root)
+	}
+	worktreeRoots := []string{
+		workdir.WorktreesRoot(cityPath),
+		filepath.Join(cityPath, ".gc", "worktrees"),
+	}
+	for _, r := range rigs {
+		for _, root := range worktreeRoots {
+			for _, leaf := range []string{r.Name, agent.SanitizeQualifiedNameForSession(r.Name)} {
+				if strings.TrimSpace(leaf) == "" {
+					continue
+				}
+				consider(r.Name, normalizePathForCompare(filepath.Join(root, leaf)))
+			}
+		}
+	}
+	return bestName, bestRoot != ""
 }
 
 // primeHookIdentityMismatch compares the scope of the provider-attested hook

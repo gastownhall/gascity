@@ -375,3 +375,31 @@ func TestPrimeHookIdentitySymlinkedSpellingIsInert(t *testing.T) {
 		})
 	}
 }
+
+// TestPrimeHookIdentityNestedRigCwdRefused covers AC-5: a city-level identity
+// — one whose rig's checkout is the city root, or whose GC_DIR is the city
+// root — cannot launder a nested rig's checkout or that rig's worktrees.
+func TestPrimeHookIdentityNestedRigCwdRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		alphaDir string
+		gcDir    string
+		cwd      string
+	}{
+		{name: "rig at city root, nested rig checkout", alphaDir: ".", gcDir: "src", cwd: "rigs/bravo/work"},
+		{name: "rig at city root, nested rig worktree", alphaDir: ".", gcDir: "src", cwd: ".gc/worktrees/bravo/p1"},
+		{name: "GC_DIR at city root, rig checkout", alphaDir: "rigs/alpha", gcDir: ".", cwd: "rigs/bravo/work"},
+		{name: "GC_DIR at city root, rig worktree", alphaDir: "rigs/alpha", gcDir: ".", cwd: ".gc/worktrees/bravo/p1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newPrimeIdentityCity(t, map[string]string{"alpha": tc.alphaDir, "bravo": "rigs/bravo"})
+			t.Setenv("GC_DIR", c.mkdir(t, tc.gcDir))
+			cwd := c.mkdir(t, tc.cwd)
+			code, context, stderr := runPrimeIdentityHook(t, primeIdentityHookPayload(t, "SessionStart", cwd))
+			assertPrimeIdentityRefused(t, code, context, stderr, cwd)
+			if !strings.Contains(context, `rig "bravo"`) {
+				t.Fatalf("notice does not attribute the cwd to rig bravo:\n%s", context)
+			}
+		})
+	}
+}
