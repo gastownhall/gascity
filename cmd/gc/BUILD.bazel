@@ -772,6 +772,7 @@ go_library(
         "stage1_plan.go",
         "start_deferral_memo.go",
         "start_output.go",
+        "start_postpone.go",
         "startup_health_backoff.go",
         "startup_kickoff.go",
         "startup_nudge_handback.go",

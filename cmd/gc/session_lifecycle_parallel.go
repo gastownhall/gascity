@@ -302,6 +302,10 @@ type preparedStart struct {
 	// nil when the endpoint is unguarded. Every path that holds one resolves
 	// it exactly once (resolveStartCapacity / abandonCapacityTicket).
 	capacityTicket *capacityTicket
+	// postponeMemo records this attempt's postponement for the wake gate's
+	// veto (startPostponeMemo). Nil when the run has none; the commit arms
+	// read it through to note or clear.
+	postponeMemo *startPostponeMemo
 	// circuitBreakerBefore is the identity's breaker entry before this attempt
 	// was recorded. It travels with the prepared start so a completed store-only
 	// result can undo restart accounting when Provider.Start was not reached.
@@ -527,6 +531,9 @@ type startExecutionOptions struct {
 	// deferralMemo records the never-started creates this run deferred at a
 	// start gate. Nil records nothing.
 	deferralMemo *startDeferralMemo
+	// postponeMemo records the sessions whose own launch command last
+	// postponed their start. Nil records nothing.
+	postponeMemo *startPostponeMemo
 	// deferralSeen is the never-started pending creates the run's planning
 	// snapshot contained. Nil publishes nothing to the memo.
 	deferralSeen map[string]struct{}
@@ -2911,9 +2918,10 @@ func commitAsyncStartResultWithContext(
 			refreshed.rollbackPending = false
 		case pendingCreateRuntimeUnknown:
 			// Same deferral as runPreparedStartCandidate's: no rollback of a
-			// create whose runtime cannot be attributed. A rate-limit screen
-			// or a capacity refusal keeps its own commit arm, as there.
-			if !refreshed.rateLimitScreen && !refreshed.capacityRefused {
+			// create whose runtime cannot be attributed. A rate-limit screen,
+			// a capacity refusal or a postponement keeps its own commit arm,
+			// as there.
+			if !refreshed.rateLimitScreen && !refreshed.capacityRefused && !refreshed.startPostponed {
 				refreshed.unattributedErr = unattributedStartError(refreshed.err, identity)
 				refreshed.err = nil
 				refreshed.outcome = TraceOutcomeDeferred
@@ -2921,7 +2929,7 @@ func commitAsyncStartResultWithContext(
 			}
 		case pendingCreateRuntimeForeign:
 			// Same live-incarnation deferral as runPreparedStartCandidate's.
-			if identity.otherEpochOfThisSession() && !refreshed.rateLimitScreen && !refreshed.capacityRefused {
+			if identity.otherEpochOfThisSession() && !refreshed.rateLimitScreen && !refreshed.capacityRefused && !refreshed.startPostponed {
 				refreshed.unattributedErr = liveIncarnationStartError(refreshed.err, refreshed.prepared.candidate.info, identity)
 				refreshed.err = nil
 				refreshed.outcome = TraceOutcomeDeferred
@@ -2977,8 +2985,9 @@ func settleUncommittedAsyncStart(result startResult, refresh asyncStartRefreshVe
 		restorePreWakeStateWithIdentity(result.prepared, sessFront, stderr, true, startResultRequiresFencedIdentityRestore(result))
 	}
 	// A capacity refusal holds its row like a deferral: the endpoint, not
-	// this session, failed.
-	deferred := startOutcomeDefersCommit(result.outcome) || startResultRequiresStoreOnlyCommit(result) || result.capacityRefused
+	// this session, failed. A postponement is the session's own declared
+	// wait, which holds its row the same way.
+	deferred := startOutcomeDefersCommit(result.outcome) || startResultRequiresStoreOnlyCommit(result) || result.capacityRefused || result.startPostponed
 	switch {
 	case refresh.rollbackPendingCreate && !deferred:
 		// The rollback frees the alias, so it waits until the runtime this
@@ -3003,6 +3012,13 @@ func settleUncommittedAsyncStart(result startResult, refresh asyncStartRefreshVe
 			// dropping the lease.
 			restorePreWakeState(result.prepared, sessFront, stderr)
 			return string(TraceOutcomeCapacityRefused)
+		}
+		if result.startPostponed {
+			// The same launch-never-happened restore for the session's own
+			// declared wait, with its veto noted for the wake gate.
+			result.prepared.postponeMemo.note(result.prepared.candidate.info.ID, clk.Now())
+			restorePreWakeState(result.prepared, sessFront, stderr)
+			return string(TraceOutcomeStartPostponed)
 		}
 		if !startResultRestoresPreWakeIdentity(result) {
 			clearPendingStartInFlightLease(result.prepared.candidate.info.ID, sessFront, stderr)
@@ -3817,7 +3833,7 @@ func commitStartResultTraced(
 	// A start the launch command postponed is as little about this session's
 	// health as a capacity refusal: its own wait, not a crash loop.
 	if result.err != nil && result.startPostponed {
-		commitStartPostponed(result, sessFront, wave, stderr)
+		commitStartPostponed(result, sessFront, clk, wave, stderr)
 		return startCommitFailed
 	}
 	// Session startup is not yet safe to decide — back off silently without
@@ -3945,6 +3961,9 @@ func commitStartResultTraced(
 		}
 	}
 	clearLegacyPoolStartupHealthEpisode(info, name, sessFront, stderr)
+	// The start committed: whatever the launch command last postponed is
+	// over, so the wake gate's veto ends with it.
+	result.prepared.postponeMemo.clear(info.ID)
 	// Announce the wake only after the metadata batch has durably landed.
 	// Emitting earlier lets a subscriber observe a session.woke for a start
 	// whose commit then fails — a fact the store never recorded, since the
@@ -4079,11 +4098,12 @@ func commitCapacityRefusal(result startResult, sessFront *sessionpkg.Store, wave
 // no wake-failure accrual and no conversation reset, and a pending-create row
 // keeps its place in the wake order. Unlike a capacity refusal it is not
 // endpoint evidence: no breaker or valve state moves, and only this session
-// waits.
-func commitStartPostponed(result startResult, sessFront *sessionpkg.Store, wave int, stderr io.Writer) {
+// waits — the memo's veto backoff, reported in the log line.
+func commitStartPostponed(result startResult, sessFront *sessionpkg.Store, clk clock.Clock, wave int, stderr io.Writer) {
 	name := result.prepared.candidate.name()
 	tp := result.prepared.candidate.tp
-	fmt.Fprintf(stderr, "session reconciler: starting %s: postponed by its launch command: %s\n", name, formatLifecycleError(result.err)) //nolint:errcheck
+	retryAfter := result.prepared.postponeMemo.note(result.prepared.candidate.info.ID, clk.Now())
+	fmt.Fprintf(stderr, "session reconciler: starting %s: postponed by its launch command; retrying after %s: %s\n", name, retryAfter, formatLifecycleError(result.err)) //nolint:errcheck
 	telemetry.RecordAgentStart(context.Background(), name, tp.DisplayName(), result.err)
 	restorePreWakeState(result.prepared, sessFront, stderr)
 	logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(TraceOutcomeStartPostponed), result.started, result.finished, result.err, result.phases)
@@ -6019,6 +6039,7 @@ func executePlannedStartsTraced(
 					rec.Record(staleKeyConversationResetEvent(item.candidate.info, item.candidate.tp))
 				}
 				item.capacityTicket = ticket
+				item.postponeMemo = startOpts.postponeMemo
 				if ticket != nil && ticket.probe {
 					probed[endpoint] = true
 				}

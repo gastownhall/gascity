@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/resilience"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -100,7 +102,7 @@ func TestExecutePlannedStarts_HalfOpenPostponedProbeReleasesWithoutVerdict(t *te
 	before := e.breakerStatus(capacityTestEndpoint)
 	// The stale-key retry still double-launches a postponed start until AC-7;
 	// the premise needs at least the probe's launch.
-	e.sp.StartErrors["s1"] = startPostponement("s1", "waiting for trust grant")
+	e.sp.StartErrors["s1"] = startPostponement("s1", "trust grant pending")
 
 	e.start(context.Background(), s1, s2)
 
@@ -138,5 +140,135 @@ func TestExecutePlannedStarts_HalfOpenPostponedProbeReleasesWithoutVerdict(t *te
 	final := e.breakerStatus(capacityTestEndpoint)
 	if final.State != resilience.StateClosed || final.Trips != before.Trips {
 		t.Fatalf("breaker after s2's probe = %v trips=%d, want closed with trips still %d", final.State, final.Trips, before.Trips)
+	}
+}
+
+// The memo's wait is the allocator's veto backoff: 10s doubling from the
+// base, capped at 5m; an expired or cleared record vetoes nothing, and a
+// cleared session's next postponement waits from the start again.
+func TestStartPostponeMemoDoublesCapsClearsAndExpires(t *testing.T) {
+	var nilMemo *startPostponeMemo
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	nilMemo.note("s", now)
+	nilMemo.clear("s")
+	if _, ok := nilMemo.until("s", now); ok {
+		t.Fatal("a nil memo vetoes a start")
+	}
+
+	m := newStartPostponeMemo()
+	for i, want := range []time.Duration{
+		10 * time.Second, 20 * time.Second, 40 * time.Second,
+		80 * time.Second, 160 * time.Second, 5 * time.Minute, 5 * time.Minute,
+	} {
+		if got := m.note("s", now); got != want {
+			t.Fatalf("note %d wait = %s, want %s", i+1, got, want)
+		}
+	}
+	if until, ok := m.until("s", now); !ok || !until.Equal(now.Add(5*time.Minute)) {
+		t.Fatalf("until = %v ok=%v, want the capped wait", until, ok)
+	}
+	if _, ok := m.until("s", now.Add(5*time.Minute+time.Second)); ok {
+		t.Fatal("an expired wait still vetoes")
+	}
+	m.clear("s")
+	if _, ok := m.until("s", now); ok {
+		t.Fatal("a cleared memo vetoes")
+	}
+	if got := m.note("s", now); got != 10*time.Second {
+		t.Fatalf("wait after clear = %s, want the base again", got)
+	}
+}
+
+// A postponed start of a legacy asleep session is a wait, not a wake failure:
+// PreWake is restored (state, sleep reason, in-flight lease), no
+// startup-health episode accrues, the log names the declared retry wait, and
+// the memo vetoes the next launch until that wait elapses — cleared by the
+// start that then commits.
+func TestExecutePlannedStarts_StartPostponedRestoresAsleepRowAndVetoesRetry(t *testing.T) {
+	e := newCapacityEnv(t, true, "nap")
+	c := e.session(t, "nap", "e", map[string]string{
+		"session_name":       "nap",
+		"template":           "nap",
+		"state":              "asleep",
+		"sleep_reason":       "idle_timeout",
+		"generation":         "1",
+		"continuation_epoch": "1",
+		"instance_token":     "tok-nap",
+	})
+	memo := newStartPostponeMemo()
+	e.startOptions = append(e.startOptions, withStartPostponeMemo(memo))
+	e.sp.StartErrors["nap"] = startPostponement("nap", "still waiting on the trust grant")
+
+	if woken := e.start(context.Background(), c); woken != 0 {
+		t.Fatalf("woken = %d, want 0", woken)
+	}
+
+	got := e.bead(t, c.info.ID)
+	if got.Status != "open" {
+		t.Fatalf("row status = %q, want open", got.Status)
+	}
+	if got.Metadata["state"] != "asleep" || got.Metadata["sleep_reason"] != "idle_timeout" {
+		t.Fatalf("state=%q sleep_reason=%q, want the pre-wake row restored", got.Metadata["state"], got.Metadata["sleep_reason"])
+	}
+	if got.Metadata["last_woke_at"] != "" {
+		t.Fatalf("last_woke_at = %q, want the in-flight lease released", got.Metadata["last_woke_at"])
+	}
+	if n := startupHealthCount(t, e.store, "nap"); n != 0 {
+		t.Fatalf("startup-health episode count = %d, want 0", n)
+	}
+	if !strings.Contains(e.log.String(), "postponed by its launch command; retrying after 10s") {
+		t.Fatalf("stderr = %q, want the declared retry wait", e.log.String())
+	}
+	until, ok := memo.until(c.info.ID, e.clk.Now())
+	if !ok || !until.Equal(e.clk.Now().Add(10*time.Second)) {
+		t.Fatalf("memo until = %v ok=%v, want now+10s", until, ok)
+	}
+	e.clk.Advance(11 * time.Second)
+	if _, ok := memo.until(c.info.ID, e.clk.Now()); ok {
+		t.Fatal("the veto outlived its declared wait")
+	}
+
+	// The start that commits ends the wait, whenever it was noted.
+	memo.note(c.info.ID, e.clk.Now())
+	delete(e.sp.StartErrors, "nap")
+	if woken := e.start(context.Background(), e.refreshed(c)); woken != 1 {
+		t.Fatalf("woken = %d, want 1 after the wait elapsed", woken)
+	}
+	if _, ok := memo.until(c.info.ID, e.clk.Now()); ok {
+		t.Fatal("a committed start must clear the veto")
+	}
+}
+
+// An async start whose commit-time refresh fails settles a postponement like
+// the commit arm does: the drifted create is held (no rollback, no runtime
+// cleanup), the memo notes the wait, and the lifecycle outcome is
+// start_postponed.
+func TestCommitAsyncStartResult_PostponedSettlesWithoutRollbackOrCleanup(t *testing.T) {
+	store := beads.NewMemStore()
+	clk := driftNow()
+	b := createDriftedPendingCreate(t, store, clk, nil)
+	memo := newStartPostponeMemo()
+	result := driftStartResult(t, b, clk)
+	result.outcome = TraceOutcomeStartPostponed
+	result.err = startPostponement(driftSessionName, "trust grant not given yet")
+	result.startPostponed = true
+	result.rollbackPending = true
+	result.prepared.postponeMemo = memo
+
+	committed, stderr := commitDrift(t, result, runtime.NewFake(), store, clk)
+
+	if committed {
+		t.Fatal("a postponed start must not commit")
+	}
+	if !strings.Contains(stderr, "outcome=start_postponed") {
+		t.Fatalf("stderr = %q, want outcome=start_postponed", stderr)
+	}
+	got := mustGetBead(t, store, b.ID)
+	if got.Status == "closed" || got.Metadata["pending_create_claim"] != "true" {
+		t.Fatalf("row status=%q claim=%q, want the drifted create held, not rolled back", got.Status, got.Metadata["pending_create_claim"])
+	}
+	until, ok := memo.until(b.ID, clk.Now())
+	if !ok || !until.Equal(clk.Now().Add(10*time.Second)) {
+		t.Fatalf("memo until = %v ok=%v, want now+10s", until, ok)
 	}
 }
