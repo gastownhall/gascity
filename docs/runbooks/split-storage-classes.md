@@ -1446,8 +1446,9 @@ can gate on these events at all: silence would otherwise be indistinguishable
 from a gate that crashed before deciding.
 
 `outcome` is finer than the event type. The refusals `unconverged`,
-`born-split-blocked`, `genesis-blocked`, `retained-copies` and
-`identity-mismatch` all arrive as `storage.binding.unconverged`, because a
+`born-split-blocked`, `genesis-blocked`, `retained-copies`,
+`identity-mismatch` and `binding-corrupt` all arrive as
+`storage.binding.unconverged`, because a
 subscriber branches on "is this city serving" and all of them answer no. The
 `outcome` field says which no it was and `invariant` says why, so a consumer
 that switches on `outcome` must handle every value, not only the type names.
