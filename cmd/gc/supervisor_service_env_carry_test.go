@@ -129,3 +129,64 @@ func TestInstallSupervisorLaunchdWarnsOnDroppedManagedEnv(t *testing.T) {
 		t.Fatalf("stderr = %q, want the secrets.env remedy %q", stderr.String(), want)
 	}
 }
+
+// TestInstallSupervisorLaunchdCarriedEnvUnchangedSkipsLaunchctl covers the
+// idempotence the carry buys: when the installed plist is exactly the merged
+// render (here: the plain render plus the carried GC_BEADS=file) and a
+// supervisor is alive, installSupervisorLaunchd rewrites nothing and runs no
+// launchctl command — the bug shape of issue #6120 was a rewrite plus a
+// restart of a healthy supervisor.
+func TestInstallSupervisorLaunchdCarriedEnvUnchangedSkipsLaunchctl(t *testing.T) {
+	homeDir := t.TempDir()
+	gcHome := filepath.Join(homeDir, ".gc")
+	currentBinary := filepath.Join(homeDir, "bin", "gc")
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", gcHome)
+	setSupervisorInstallForceForTest(t, false)
+
+	data := supervisorInstallGuardServiceData(gcHome, currentBinary)
+	carried := *data
+	carried.ExtraEnv = []supervisorServiceEnvVar{{Name: "GC_BEADS", Value: "file"}}
+	wantContent, err := renderSupervisorTemplate(supervisorLaunchdTemplate, &carried)
+	if err != nil {
+		t.Fatalf("rendering carried plist: %v", err)
+	}
+	plistPath := supervisorLaunchdPlistPath()
+	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plistPath, []byte(wantContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	oldRun := supervisorLaunchctlRun
+	oldAlive := supervisorAliveHook
+	var calls []string
+	supervisorLaunchctlRun = func(args ...string) error {
+		calls = append(calls, strings.Join(args, " "))
+		return nil
+	}
+	supervisorAliveHook = func() int { return 4242 }
+	t.Cleanup(func() {
+		supervisorLaunchctlRun = oldRun
+		supervisorAliveHook = oldAlive
+	})
+
+	var stdout, stderr bytes.Buffer
+	if code := installSupervisorLaunchd(data, &stdout, &stderr); code != 0 {
+		t.Fatalf("installSupervisorLaunchd code = %d; stderr=%q", code, stderr.String())
+	}
+	if len(calls) != 0 {
+		t.Fatalf("launchctl calls = %v, want none for unchanged running service", calls)
+	}
+	got, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", plistPath, err)
+	}
+	if !bytes.Equal(got, []byte(wantContent)) {
+		t.Fatalf("plist was rewritten despite identical merged content:\n got: %q\nwant: %q", got, wantContent)
+	}
+	if !strings.Contains(stdout.String(), "Installed launchd service: "+plistPath) {
+		t.Fatalf("stdout = %q, want install confirmation for %s", stdout.String(), plistPath)
+	}
+}
