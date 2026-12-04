@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 const (
@@ -19,11 +20,61 @@ const (
 
 type transcriptService struct {
 	store beads.MailStore
-	locks *bindingLockPool
+	// sessions resolves read-time session identity for the membership
+	// readers (ListBackfill, Ack). Nil keeps those readers exact-only
+	// (write-sync transcripts never need identity).
+	sessions session.AddressDirectory
+	locks    *bindingLockPool
 }
 
 func newTranscriptService(store beads.MailStore, locks *bindingLockPool) *transcriptService {
 	return &transcriptService{store: store, locks: locks}
+}
+
+func newTranscriptServiceWithSessionDirectory(store beads.MailStore, sessions session.AddressDirectory, locks *bindingLockPool) *transcriptService {
+	return &transcriptService{store: store, sessions: sessions, locks: locks}
+}
+
+// findActiveMembershipForRead resolves the active membership a read
+// (ListBackfill, Ack) belongs to: the exact selector first, then — only
+// when no active membership carries it — the selector's session identity,
+// resolved OUTSIDE the conversation lock, retried key by key under it,
+// first hit winning. Membership keys store whichever selector was
+// presented at write time, so the same session presenting another address
+// of itself must still reach its membership; a selector that does not
+// resolve to the member's session finds nothing.
+func (s *transcriptService) findActiveMembershipForRead(ctx context.Context, ref ConversationRef, sessionID string) (*ConversationMembershipRecord, error) {
+	var membership *ConversationMembershipRecord
+	err := withBindingLock(s.locks, ref, func() error {
+		var err error
+		membership, err = s.findActiveMembershipLocked(ref, sessionID)
+		return err
+	})
+	if err != nil || membership != nil {
+		return membership, err
+	}
+	identity, err := resolveSessionIdentity(s.sessions, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range identity.keys[1:] {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		var found *ConversationMembershipRecord
+		err := withBindingLock(s.locks, ref, func() error {
+			var err error
+			found, err = s.findActiveMembershipLocked(ref, key)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		if found != nil {
+			return found, nil
+		}
+	}
+	return nil, nil
 }
 
 func (s *transcriptService) Append(ctx context.Context, input AppendTranscriptInput) (ConversationTranscriptRecord, error) {
@@ -550,6 +601,13 @@ func (s *transcriptService) ListBackfill(ctx context.Context, input ListBackfill
 		return nil, fmt.Errorf("%w: session_id required", ErrInvalidInput)
 	}
 	limit := clampTranscriptLimit(input.Limit)
+	membership, err := s.findActiveMembershipForRead(ctx, ref, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if membership == nil {
+		return nil, ErrMembershipNotFound
+	}
 	var out []ConversationTranscriptRecord
 	err = withBindingLock(s.locks, ref, func() error {
 		state, err := s.ensureStateLocked(ref)
@@ -558,13 +616,6 @@ func (s *transcriptService) ListBackfill(ctx context.Context, input ListBackfill
 		}
 		if state.HydrationStatus == HydrationPending {
 			return ErrHydrationPending
-		}
-		membership, err := s.findActiveMembershipLocked(ref, sessionID)
-		if err != nil {
-			return err
-		}
-		if membership == nil {
-			return ErrMembershipNotFound
 		}
 		after := membership.LastReadSequence
 		if after == 0 && membership.BackfillPolicy == MembershipBackfillSinceJoin {

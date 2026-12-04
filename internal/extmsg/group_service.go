@@ -28,7 +28,7 @@ type groupTranscriptSync interface {
 // with identity reads from the sessions directory over sessions.
 func NewGroupService(store beads.MailStore, sessions beads.SessionStore) GroupService {
 	locks := sharedBindingLockPool(store)
-	return newGroupServiceWithSessionDirectory(store, session.NewStore(sessions), locks, newTranscriptService(store, locks))
+	return newGroupServiceWithSessionDirectory(store, session.NewStore(sessions), locks, newTranscriptServiceWithSessionDirectory(store, session.NewStore(sessions), locks))
 }
 
 func newGroupService(store beads.MailStore, sessions beads.SessionStore, locks *bindingLockPool, transcript groupTranscriptSync) GroupService {
