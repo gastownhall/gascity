@@ -136,6 +136,7 @@ const (
 	TraceSiteLifecycleStartTerminalProviderError TraceSiteCode = "reconciler.start.terminal_provider_error"
 	TraceSiteLifecycleStartRateLimitHold         TraceSiteCode = "reconciler.start.rate_limit_hold"
 	TraceSiteLifecycleStartCapacityRefused       TraceSiteCode = "reconciler.start.capacity_refused"
+	TraceSiteLifecycleStartPostponed             TraceSiteCode = "reconciler.start.postponed"
 	TraceSiteEndpointCapacityBreaker             TraceSiteCode = "reconciler.endpoint.capacity_breaker"
 	TraceSiteLifecycleShutdownPreserveSessions   TraceSiteCode = "lifecycle.shutdown.preserve_sessions"
 )
@@ -308,6 +309,9 @@ const (
 	// TraceOutcomeCapacityRefused marks a start the serving endpoint refused
 	// (runtime.ErrProviderCapacity). It is not a session failure.
 	TraceOutcomeCapacityRefused TraceOutcomeCode = "capacity_refused"
+	// TraceOutcomeStartPostponed marks a start the session's own launch
+	// command postponed (runtime.ErrStartPostponed). It is not a failure.
+	TraceOutcomeStartPostponed TraceOutcomeCode = "start_postponed"
 	// TraceOutcomeDeferredByEndpointCapacity marks a start the endpoint
 	// capacity breaker deferred before any write.
 	TraceOutcomeDeferredByEndpointCapacity TraceOutcomeCode = "deferred_by_endpoint_capacity"
