@@ -358,3 +358,30 @@ func TestRespondQuestion_PlanMenu(t *testing.T) {
 
 // The menu's last row is its input row, which Claude Code's menu declines
 // with Escape: its digit only focuses the input, where an empty submit does
+// nothing. Selecting it, by its drawn label or its number, sends Escape once.
+func TestRespondQuestion_PlanMenuDeclinesWithEscape(t *testing.T) {
+	withFastRespondVerify(t, time.Second)
+	declined := planPane(t, "after-decline-2.1.328-80x40.txt")
+	for _, tc := range []struct{ fixture, text string }{
+		{"plan-2.1.328-80x40.txt", wantPlanDecline},
+		{"plan-2.1.328-80x40.txt", "tell claude what to change"},
+		{"plan-2.1.328-80x40.txt", "3"},
+		{"plan-2.1.328-80x40-focus-input.txt", wantPlanDecline},
+		{"plan-2.1.328-34x40.txt", "3"},
+	} {
+		t.Run(tc.fixture+"/"+tc.text, func(t *testing.T) {
+			menu := planPane(t, tc.fixture)
+			ex := &planAnswerExecutor{paneExecutor: paneExecutor{pane: menu, inMode: "0"}, after: declined}
+			tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+			err := tm.Respond("plan", runtime.InteractionResponse{RequestID: planPendingID(t, menu), Action: QuestionSelectAction, Text: tc.text})
+			if err != nil {
+				t.Fatalf("Respond(select %q) = %v, want nil", tc.text, err)
+			}
+			requireOneKey(t, ex.sent, "Escape", false)
+		})
+	}
+}
+
+// The menu is pending only as the pane's live bottom block. Once answered it
+// leaves the pane, and a menu frame with an idle composer or agent output
+// under it is history: nothing is reported and delivery is not refused. A

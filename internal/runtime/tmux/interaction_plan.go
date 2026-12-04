@@ -45,6 +45,10 @@ import (
 // row, which draws its placeholder (or the typed feedback) instead of its
 // label. Its description is display only. There is no select footer.
 //
+// A "Yes" row is answered with its number key. The input row is not: its key
+// only focuses the input, where an empty submit does nothing, so selecting
+// it sends Escape, which the menu takes as "No, keep planning".
+//
 // The matcher is verified against the captures under testdata/claude-plan
 // (see TestParsePlanApproval_Fixtures for each one's provenance). A form it
 // misses reads as no pending interaction and is delivered to as before.
@@ -105,6 +109,8 @@ func parsePlanApproval(lines []string) *parsedQuestion {
 	}
 	q.Question = question
 	q.Header, q.Summary = planSummaryAbove(block, top)
+	// The menu always ends in its input row, which Escape declines.
+	q.Decline = q.Numbers[len(q.Numbers)-1]
 	return q
 }
 

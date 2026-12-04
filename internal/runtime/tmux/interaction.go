@@ -1077,7 +1077,8 @@ func (t *Tmux) respond(ctx context.Context, name string, response runtime.Intera
 
 // respondQuestion answers the question page q that target shows: action
 // QuestionSelectAction picks the option response.Text names
-// (questionOptionKey) with that option's number key, typed once, and the
+// (questionOptionKey) with that option's number key, or Escape for q's
+// Decline option, sent once, and the
 // answer is verified by the page leaving the pane (leftFor): the dialog's
 // next page, its review page, or none. A response naming another request is
 // refused with runtime.ErrInteractionGone, and one the page does not offer,
@@ -1099,8 +1100,14 @@ func (t *Tmux) respondQuestion(ctx context.Context, name, target string, q *pars
 		return fmt.Errorf("session %q: %w", name, err)
 	}
 	t.cancelCopyModeIfParked(inputCtx(ctx), target)
-	// key is one digit from 1 to 9, typed as given (see respond).
-	if _, err := t.runCtx(inputCtx(ctx), "send-keys", "-t", target, "-l", key); err != nil {
+	// key is one digit from 1 to 9, typed as given (see respond); the
+	// option q declines with is sent as the named key Escape instead.
+	keys := []string{"send-keys", "-t", target, "-l", key}
+	if q.Decline != 0 && key == strconv.Itoa(q.Decline) {
+		key = "Escape"
+		keys = []string{"send-keys", "-t", target, key}
+	}
+	if _, err := t.runCtx(inputCtx(ctx), keys...); err != nil {
 		switch {
 		case errors.Is(err, ErrSessionNotFound):
 			return fmt.Errorf("send-keys failed: %w: %w", runtime.ErrSessionNotFound, err)
