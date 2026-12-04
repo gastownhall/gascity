@@ -385,3 +385,45 @@ func TestRespondQuestion_PlanMenuDeclinesWithEscape(t *testing.T) {
 // The menu is pending only as the pane's live bottom block. Once answered it
 // leaves the pane, and a menu frame with an idle composer or agent output
 // under it is history: nothing is reported and delivery is not refused. A
+// menu under another question is not the plan menu.
+func TestParsePlanApproval_MustBeLive(t *testing.T) {
+	live := planPane(t, "plan-2.1.328-80x40.txt")
+	if q := parseQuestionDialog(readPlanFixture(t, "plan-2.1.328-80x40.txt")); q == nil {
+		t.Fatal("the live menu does not parse; the cases below would pass vacuously")
+	}
+	rule := strings.Repeat("─", 80)
+	for name, pane := range map[string]string{
+		"after approve": planPane(t, "after-approve-2.1.328-80x40.txt"),
+		"after decline": planPane(t, "after-decline-2.1.328-80x40.txt"),
+		"quoted above a composer": live + rule + "\n❯ \n" + rule +
+			"\n  ⏸ plan mode on (shift+tab to cycle)\n",
+		"agent output below": live + "\n● Approved Claude's plan\n  ⎿  Plan saved\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if q := parseQuestionDialog(strings.Split(pane, "\n")); q != nil {
+				t.Fatalf("parseQuestionDialog = %+v, want nil", q)
+			}
+			tm, _ := questionTmux(pane)
+			if err := tm.checkNoApprovalPrompt("plan"); errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("checkNoApprovalPrompt = %v; delivery must not be refused", err)
+			}
+		})
+	}
+	// The same frame asking another question is another dialog's, if any:
+	// a permission prompt's "Do you want to proceed?" stays an approval.
+	wrapped := "Claude has written up a plan and is ready to execute. Would you like to\n   proceed?"
+	for name, question := range map[string]string{
+		"permission prompt question": "Do you want to proceed?",
+		"codex overlay question":     "Would you like to run the following command?",
+	} {
+		t.Run(name, func(t *testing.T) {
+			pane := strings.Replace(live, wrapped, question, 1)
+			if pane == live {
+				t.Fatal("the fixture no longer holds the question the test replaces")
+			}
+			if q := parseQuestionDialog(strings.Split(pane, "\n")); q != nil {
+				t.Fatalf("parseQuestionDialog = %+v, want nil", q)
+			}
+		})
+	}
+}
