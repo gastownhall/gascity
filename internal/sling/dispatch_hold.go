@@ -135,3 +135,34 @@ func batchHoldWarnings(container beads.Bead, open []beads.Bead) []string {
 	}
 	return warnings
 }
+
+// partitionListedHolds splits a formula batch's open children into those
+// eligible for its pre-launch checks and those the listing shows held (bead
+// ID -> canonical hold), which the batch skips, so a held child's attachment,
+// base branch or runtime vars cannot block its siblings.
+func partitionListedHolds(open []beads.Bead) ([]beads.Bead, map[string]string) {
+	eligible := make([]beads.Bead, 0, len(open))
+	held := map[string]string{}
+	for _, child := range open {
+		if hold := beadmeta.DispatchHold(child.Labels); hold != "" {
+			held[child.ID] = hold
+			continue
+		}
+		eligible = append(eligible, child)
+	}
+	return eligible, held
+}
+
+// batchChildHold reports the canonical hold that keeps a formula batch from
+// launching over childID: the listing's (listed), else the child's fresh
+// pre-dispatch read through q. Either is evidence enough to skip it.
+func batchChildHold(q BeadQuerier, listed map[string]string, childID string) string {
+	if hold := listed[childID]; hold != "" {
+		return hold
+	}
+	fresh, err := q.Get(childID)
+	if err != nil {
+		return ""
+	}
+	return beadmeta.DispatchHold(fresh.Labels)
+}

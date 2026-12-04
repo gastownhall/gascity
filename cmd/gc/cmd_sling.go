@@ -1067,9 +1067,12 @@ func printBatchSlingResult(result sling.SlingResult, stdout, stderr io.Writer) {
 	for _, child := range result.Children {
 		switch {
 		case child.Skipped:
-			if child.Status != "" {
+			switch {
+			case child.Status != "":
 				fmt.Fprintf(stdout, "  Skipped %s (status: %s)\n", child.BeadID, child.Status) //nolint:errcheck
-			} else {
+			case child.Hold != "":
+				fmt.Fprintf(stdout, "  Skipped %s — dispatch hold %s\n", child.BeadID, child.Hold) //nolint:errcheck
+			default:
 				fmt.Fprintf(stdout, "  Skipped %s — already routed to %s\n", child.BeadID, result.Target) //nolint:errcheck
 			}
 		case child.Failed:
@@ -1095,6 +1098,9 @@ func printBatchSlingResult(result sling.SlingResult, stdout, stderr io.Writer) {
 	summary := fmt.Sprintf("Slung %d/%d children of %s → %s", result.Routed, result.Total, result.BeadID, result.Target)
 	if result.IdempotentCt > 0 {
 		summary += fmt.Sprintf(" (%d already routed)", result.IdempotentCt)
+	}
+	if result.HeldCt > 0 {
+		summary += fmt.Sprintf(" (%d held)", result.HeldCt)
 	}
 	fmt.Fprintln(stdout, summary) //nolint:errcheck
 }
@@ -1208,7 +1214,7 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 		// so printing it verbatim duplicates every child line. Summarize
 		// instead when we have per-child detail.
 		if len(result.Children) > 0 {
-			fmt.Fprintf(stderr, "%d/%d children failed\n", result.Failed, result.Failed+result.Routed+result.IdempotentCt+result.NotOpenCt) //nolint:errcheck
+			fmt.Fprintf(stderr, "%d/%d children failed\n", result.Failed, result.Failed+result.Routed+result.IdempotentCt+result.NotOpenCt+result.HeldCt) //nolint:errcheck
 		} else {
 			fmt.Fprintln(stderr, err) //nolint:errcheck
 		}

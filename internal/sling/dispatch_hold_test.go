@@ -443,3 +443,163 @@ func TestSlingDispatchHoldWarnings(t *testing.T) {
 		requireNoWrites(t, before, f.snapshot(t))
 	})
 }
+
+// freshReadStore answers Get with fresh(b) for the listed IDs, so a test can
+// make a child's fresh pre-dispatch read differ from the batch's listing.
+type freshReadStore struct {
+	beads.Store
+	fresh map[string]func(beads.Bead) beads.Bead
+}
+
+func (s freshReadStore) Get(id string) (beads.Bead, error) {
+	b, err := s.Store.Get(id)
+	if err == nil {
+		if f := s.fresh[id]; f != nil {
+			b = f(b)
+		}
+	}
+	return b, err
+}
+
+func childResultFor(t *testing.T, res SlingResult, id string) SlingChildResult {
+	t.Helper()
+	for _, c := range res.Children {
+		if c.BeadID == id {
+			return c
+		}
+	}
+	t.Fatalf("no child result for %s in %+v", id, res.Children)
+	return SlingChildResult{}
+}
+
+// requireHeldSkip asserts the held child was skipped for hold, warned about,
+// and left exactly as it was: no route, no attachment, its labels intact.
+func requireHeldSkip(t *testing.T, f holdFixture, res SlingResult, before map[string]holdBeadState, id, hold string) {
+	t.Helper()
+	c := childResultFor(t, res, id)
+	if !c.Skipped || c.Hold != hold || c.Routed || c.Failed {
+		t.Errorf("held child %s result = %+v, want Skipped with Hold %q", id, c, hold)
+	}
+	requireHoldWarning(t, res.BeadWarnings, id, hold)
+	if now := f.snapshot(t)[id]; !reflect.DeepEqual(now, before[id]) {
+		t.Errorf("held child %s changed:\n before %+v\n after  %+v", id, before[id], now)
+	}
+}
+
+// TestSlingDispatchHoldBatch: a non-forced v1 formula batch skips each open
+// child carrying a dispatch hold — seen in the listing or on its fresh
+// pre-dispatch read — with a warning, writes nothing to it, and launches its
+// eligible siblings; held skips count in Skipped and HeldCt, apart from the
+// idempotent and non-open counts. A held child's existing attachment does not
+// block its siblings, a held-only batch skips every child without an error,
+// and a child that left "open" after the listing is reported by its status.
+func TestSlingDispatchHoldBatch(t *testing.T) {
+	for _, explicit := range []bool{true, false} {
+		name := "default formula"
+		if explicit {
+			name = "explicit formula"
+		}
+		t.Run("mixed "+name, func(t *testing.T) {
+			f := newHoldFixture(t)
+			convoy, children := f.newHoldConvoy(t, nil, []string{beadmeta.HoldMayorLabel}, nil, []string{"Hold:External "}, nil)
+			opts := SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(holdV1Formula)}
+			if explicit {
+				opts.Target = holdTarget("")
+				opts.OnFormula = holdV1Formula
+			}
+			before := f.snapshot(t)
+			res, err := DoSlingBatch(opts, f.deps, f.deps.Store)
+			if err != nil {
+				t.Fatalf("batch with held children: %v", err)
+			}
+			if res.Routed != 2 || res.Skipped != 2 || res.HeldCt != 2 || res.Failed != 0 || res.IdempotentCt != 0 || res.NotOpenCt != 0 {
+				t.Fatalf("counts routed=%d skipped=%d held=%d failed=%d idempotent=%d notOpen=%d, want 2/2/2/0/0/0",
+					res.Routed, res.Skipped, res.HeldCt, res.Failed, res.IdempotentCt, res.NotOpenCt)
+			}
+			requireHeldSkip(t, f, res, before, children[0].ID, beadmeta.HoldMayorLabel)
+			requireHeldSkip(t, f, res, before, children[2].ID, beadmeta.HoldExternalLabel)
+			for _, i := range []int{1, 3} {
+				if c := childResultFor(t, res, children[i].ID); !c.Routed || c.WispRootID == "" {
+					t.Errorf("eligible child %s result = %+v, want routed with a wisp", children[i].ID, c)
+				}
+			}
+		})
+	}
+	t.Run("held only", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, children := f.newHoldConvoy(t, nil, []string{beadmeta.HoldMayorLabel}, []string{beadmeta.HoldExternalLabel})
+		before := f.snapshot(t)
+		res, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV1Formula}, f.deps, f.deps.Store)
+		if err != nil {
+			t.Fatalf("held-only batch: %v", err)
+		}
+		if res.Routed != 0 || res.Skipped != 2 || res.HeldCt != 2 || res.Failed != 0 {
+			t.Fatalf("counts routed=%d skipped=%d held=%d failed=%d, want 0/2/2/0", res.Routed, res.Skipped, res.HeldCt, res.Failed)
+		}
+		requireNoWrites(t, before, f.snapshot(t))
+		requireHeldSkip(t, f, res, before, children[0].ID, beadmeta.HoldMayorLabel)
+		requireHeldSkip(t, f, res, before, children[1].ID, beadmeta.HoldExternalLabel)
+	})
+	t.Run("held child with an attachment", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, children := f.newHoldConvoy(t, nil, nil)
+		// An assigned child's live molecule blocks a formula batch's
+		// attachment pre-check; a held one must not block its siblings.
+		attached := f.create(t, beads.Bead{ParentID: convoy.ID, Assignee: "someone", Labels: []string{beadmeta.HoldMayorLabel}})
+		f.create(t, beads.Bead{Type: "molecule", ParentID: attached.ID})
+		children = append([]beads.Bead{attached}, children...)
+		before := f.snapshot(t)
+		res, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV1Formula}, f.deps, f.deps.Store)
+		if err != nil {
+			t.Fatalf("batch with a held, attached child: %v", err)
+		}
+		if res.Routed != 1 || res.HeldCt != 1 {
+			t.Fatalf("counts routed=%d held=%d, want 1/1", res.Routed, res.HeldCt)
+		}
+		requireHeldSkip(t, f, res, before, children[0].ID, beadmeta.HoldMayorLabel)
+	})
+	addHold := func(b beads.Bead) beads.Bead {
+		b.Labels = append(slices.Clone(b.Labels), beadmeta.HoldExternalLabel)
+		return b
+	}
+	dropLabels := func(b beads.Bead) beads.Bead { b.Labels = nil; return b }
+	closeIt := func(b beads.Bead) beads.Bead { b.Status = "closed"; return b }
+	for _, tc := range []struct {
+		name      string
+		listed    []string
+		fresh     func(beads.Bead) beads.Bead
+		wantHold  string
+		wantState string
+	}{
+		{"fresh-only hold", nil, addHold, beadmeta.HoldExternalLabel, ""},
+		{"listing-only hold", []string{beadmeta.HoldMayorLabel}, dropLabels, beadmeta.HoldMayorLabel, ""},
+		{"closed after listing", []string{beadmeta.HoldMayorLabel}, closeIt, "", "closed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHoldFixture(t)
+			convoy, children := f.newHoldConvoy(t, nil, tc.listed, nil)
+			f.deps = withStore(f.deps, freshReadStore{Store: f.mem, fresh: map[string]func(beads.Bead) beads.Bead{children[0].ID: tc.fresh}})
+			before := f.snapshot(t)
+			res, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV1Formula}, f.deps, f.deps.Store)
+			if err != nil {
+				t.Fatalf("batch: %v", err)
+			}
+			if res.Routed != 1 || res.Skipped != 1 {
+				t.Fatalf("counts routed=%d skipped=%d, want 1/1", res.Routed, res.Skipped)
+			}
+			if tc.wantHold != "" {
+				if res.HeldCt != 1 || res.NotOpenCt != 0 {
+					t.Fatalf("held=%d notOpen=%d, want 1/0", res.HeldCt, res.NotOpenCt)
+				}
+				requireHeldSkip(t, f, res, before, children[0].ID, tc.wantHold)
+				return
+			}
+			if res.HeldCt != 0 || res.NotOpenCt != 1 {
+				t.Fatalf("held=%d notOpen=%d, want 0/1 (status wins over the hold)", res.HeldCt, res.NotOpenCt)
+			}
+			if c := childResultFor(t, res, children[0].ID); !c.Skipped || c.Status != tc.wantState || c.Hold != "" {
+				t.Fatalf("closed child result = %+v, want skipped with status %q", c, tc.wantState)
+			}
+		})
+	}
+}
