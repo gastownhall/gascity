@@ -342,3 +342,36 @@ func TestPrimeHookIdentityMatchingCwdIsInert(t *testing.T) {
 		})
 	}
 }
+
+// TestPrimeHookIdentitySymlinkedSpellingIsInert covers AC-4: GC_DIR spelled
+// through a symlinked prefix and a payload cwd naming the same directory by its
+// physical path, or the reverse, is no mismatch.
+func TestPrimeHookIdentitySymlinkedSpellingIsInert(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		gcDirViaLink   bool
+		hookCwdViaLink bool
+	}{
+		{name: "GC_DIR via symlink", gcDirViaLink: true},
+		{name: "hook cwd via symlink", hookCwdViaLink: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newPrimeIdentityCity(t, map[string]string{"alpha": "rigs/alpha", "bravo": "rigs/bravo"})
+			link := filepath.Join(t.TempDir(), "city-link")
+			if err := os.Symlink(c.cityDir, link); err != nil {
+				t.Fatalf("Symlink: %v", err)
+			}
+			physical := c.mkdir(t, "rigs/alpha/src")
+			viaLink := filepath.Join(link, "rigs", "alpha", "src")
+			gcDir, hookCwd := physical, physical
+			if tc.gcDirViaLink {
+				gcDir = viaLink
+			}
+			if tc.hookCwdViaLink {
+				hookCwd = viaLink
+			}
+			t.Setenv("GC_DIR", gcDir)
+			c.assertPrimeIdentityCwdInert(t, hookCwd)
+		})
+	}
+}
