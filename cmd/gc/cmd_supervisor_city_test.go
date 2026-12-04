@@ -445,7 +445,12 @@ func TestRegisterCityWithSupervisorFailsFastWhenSupervisorStopsDuringWait(t *tes
 		func(_, _ io.Writer) int { return 0 },
 		func() int {
 			aliveChecks++
-			if aliveChecks <= 1 {
+			// gc register probes aliveness once more before the wait (the
+			// live-supervisor skip of ensureSupervisorRunning), so the stub
+			// answers alive to the first two probes — the skip probe and the
+			// pre-wait gate — and dies on the third, which the wait loop
+			// sees.
+			if aliveChecks <= 2 {
 				waitStarted = time.Now()
 				return 4242
 			}
@@ -469,7 +474,8 @@ func TestRegisterCityWithSupervisorFailsFastWhenSupervisorStopsDuringWait(t *tes
 	}
 	// The fast-failure budget is intentionally generous (well under the test's
 	// 5s startup_timeout but well above the wait-loop's logical exit time).
-	// waitStarted is captured inside the first alive-hook callback, so the
+	// waitStarted is captured inside the last alive-hook callback before the
+	// wait, so
 	// elapsed window measures everything from that point onward: the
 	// remaining ensureLegacyNamedPacksCached / EnsureBuiltinRuntimeAssets work,
 	// the wait-loop's first iteration, the error formatting, the
