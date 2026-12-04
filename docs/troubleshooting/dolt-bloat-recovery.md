@@ -103,8 +103,9 @@ the underlying reason (see **Compact Quarantine Reasons** below) before
 reclaiming. Like the offline `dolt gc --archive-level=0` procedure above,
 it writes classic table files. Unlike that procedure,
 `--gc-only` runs against the live managed server and does not require stopping
-the city — though quiescing writers still makes the GC faster and more
-thorough.
+the city, but it skips any database with a connected session (see the live-session
+gate in `gc dolt compact --help`), so quiesce writers first; `--force` overrides
+the skip.
 
 ### A full GC canceled at the read timeout
 
@@ -253,12 +254,22 @@ Markers left by runs from before this guard existed:
   reports the database as diverged until you reconcile it. Either re-clone
   from the remote, or push the flattened history during an announced window
   (see below).
-- **`compact-pending-push/<database>`**: the marker is held untouched, and
-  nothing is force-pushed. Compact reports it on stderr, emits a
+- **`compact-pending-push/<database>`**: when the marker's remote is still
+  configured, the marker is held untouched, and
+  nothing is force-pushed. (A marker whose remote was removed is reported as
+  unsatisfiable instead; see below.) Compact reports it on stderr, emits a
   `dolt.compact.quarantine` event of type `compact-pending-push-held`, and
   mails the compactor alert recipient (`GC_DOLT_COMPACT_ALERT_TO`, default
   `mayor`). Reminders follow the same cadence as quarantine alerts. Reconcile
   it the same way as a pending-GC marker.
+
+A `compact-pending-push` marker whose remote has since been removed can never
+be retried, whether or not the database still has other remotes. Compact stops
+treating it as a stale-marker or held alert and reports it once, as a `dolt.compact.quarantine` event of type
+`compact-pending-push-unsatisfiable` plus one mail. The event repeats every
+run; the mail does not. The marker is left untouched and the database stays
+blocked. Restore the remote, or clear the marker after you reconcile the
+database by hand.
 
 > **Warning:** re-cloning from the remote discards every commit made to the
 > local database since the flatten. Those writes exist only locally. Before
@@ -573,11 +584,33 @@ full GC in the same cycle. Any probe failure, deleted or modified row, drift
 outside the proved set, or any other reason keeps the marker and blocks GC.
 You do not need to clear these by hand — check the compactor log first.
 
+When flatten verify sees a concurrent writer (HEAD moved across the flatten
+window), those table-hash reasons are not written. Compact defers full GC to
+the next run instead. That includes a busy database that both appends rows
+(row-count gain plus hash drift on one table) and updates rows (same-count
+hash drift on another) during the window, provided `DOLT_DIFF` proves the
+same-count tables only gained rows relative to the preflight commit. Mixed
+append-plus-update without a proven writer, or with a same-count table whose
+diff shows modified or deleted rows, still quarantines.
+
 Quarantine markers also carry structured evidence. New markers include the
-database name, the preflight/flatten/post-verify HEADs, preflight and
-postflight database value hashes when available, `integrity_table_drift` for
-table-level row/hash mismatches, `database_value_hash_drift` for aggregate hash
-drift, and `decision=preserve_marker_manual_review_required`.
+database name, the preflight/flatten/post-verify HEADs, the
+`flatten_preflight_ref` evidence branch (`__gc_compact_preflight_<database>`),
+preflight and postflight database value hashes when available,
+`integrity_table_drift` for table-level row/hash mismatches,
+`database_value_hash_drift` for aggregate hash drift, and
+`decision=preserve_marker_manual_review_required`.
+
+Flatten rewrites history: the preflight commit is no longer on HEAD, and
+managed auto-GC can collect it before anyone reviews the marker. Compact pins
+that commit to `flatten_preflight_ref` **before** the reset and keeps the
+branch if it quarantines. Use the branch, not the raw hash, for
+`DOLT_DIFF_STAT` / `DOLT_DIFF`. If the marker has no `flatten_preflight_ref`
+and the recorded preflight hash is not resolvable (`target commit not found`),
+row preservation cannot be proven — **leave the marker in place**. The
+race-class auto-clear proves preservation from the same branch, and compact
+drops the branch itself once preservation is proven (auto-clear, or the next
+flatten whose integrity check passes), so full GC can reclaim the old history.
 
 Alert-cadence bookkeeping is deliberately separate from that evidence. The
 compactor stores `seen_count`, `notify_count`, and last-notified fields under
@@ -620,8 +653,10 @@ Safe marker-clear procedure:
    `bd list --limit 1` in that rig or `gc bd list --rig <rig> --limit 1`.
 4. Read the marker and retain it if the HEAD/hash/table evidence is incomplete
    or points at row loss. For table drift, compare the recorded HEADs with
-   `DOLT_DIFF` / `DOLT_DIFF_STAT`; only clear when the diff proves preflight
-   rows are still reachable and no unexpected table disappeared.
+   `DOLT_DIFF` / `DOLT_DIFF_STAT` against `flatten_preflight_ref` (fall back
+   to `flatten_preflight_head` only if that commit is still resolvable); only
+   clear when the diff proves preflight rows are still reachable and no
+   unexpected table disappeared.
 5. When the evidence proves no data loss, remove only that database's marker:
    `rm .gc/runtime/packs/dolt/compact-quarantine/<database>`.
 6. Retry reclaim with `gc dolt compact --gc-only --only-db <database>`. If the
@@ -634,6 +669,10 @@ path also refuses, except for the four auto-clearable reasons above, which it
 may clear on its own after proving content preservation. The refusal output
 repeats the marker path, reason, key evidence fields, and the clear/retry
 command so operators have the next action without opening this runbook first.
+
+Separately, `gc dolt compact` skips `CALL DOLT_GC` on a database that has live
+sessions connected, or whose session probe fails. The log names the database and
+the next run retries; `--force` runs the GC anyway.
 
 ## When to Escalate
 

@@ -84,8 +84,10 @@ go_test(
         "helpers_test.go",
         "huma_binary_test.go",
         "integration_test.go",
+        "k8s_kind_smoke_test.go",
         "mail_test.go",
         "prompt_query_federation_test.go",
+        "provider_credential_isolation_test.go",
         "review_check_scripts_test.go",
         "review_formula_test.go",
         "run_drift_command_test.go",
@@ -113,6 +115,9 @@ go_test(
             "//cmd/gc:gc_drift_new",
             "//cmd/gc:gc_drift_old",
             "//examples/bd",
+            "//contrib:all_files",
+            # The kind smoke harness test stages deps.env and .github/scripts.
+            "//:repo_meta",
             "//test/integration/filebdshim",
             # Pinned prebuilt release binaries (see MODULE.bazel): hermetic bd
             # and dolt for the dolt-backed integration shapes, same versions the
@@ -123,10 +128,11 @@ go_test(
         ],
         "//conditions:default": [],
     }),
-    shard_count = 14,
+    shard_count = 16,
     deps = [
         "//internal/beads",
         "//internal/testenv",
+        "//internal/worker/builtin",
         "@com_github_stretchr_testify//require",
     ] + select({
         "@rules_go//go/platform:aix": [
