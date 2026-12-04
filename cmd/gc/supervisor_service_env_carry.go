@@ -135,4 +135,8 @@ func reportSupervisorServiceRewrite(stderr io.Writer, path, action string, chang
 			fmt.Fprintf(stderr, "%s%s: %s\n", prefix, line.label, strings.Join(line.keys, ", ")) //nolint:errcheck // best-effort stderr
 		}
 	}
+	if len(change.removed) > 0 {
+		fmt.Fprintf(stderr, "%senv removed (managed by gc, no source supplies it): %s; to keep a key, export it before running gc or put it in %s\n", //nolint:errcheck // best-effort stderr
+			prefix, strings.Join(change.removed, ", "), supervisorSecretsEnvFilePath())
+	}
 }
