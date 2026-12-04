@@ -396,3 +396,74 @@ func beadIDOfName(rows []beads.Bead, name string) string {
 	}
 	return ""
 }
+
+// TestPoolAsleepSlotReclaimLivenessErrorHoldsSlot pins AC-4's steady-tick
+// half: while the liveness read of the asleep rows errors (wrapping
+// ErrRuntimeUnavailable), no tick closes either row and no tick creates a
+// replacement — the slots stay held until the observation recovers.
+func TestPoolAsleepSlotReclaimLivenessErrorHoldsSlot(t *testing.T) {
+	fake := runtime.NewFake()
+	sp := &startUnavailableLivenessProvider{Fake: fake}
+	fx := newPoolAsleepSlotFixture(t, sp, nil)
+	slot2 := fx.addAsleepRow(t, 2)
+
+	for tick := 0; tick < 3; tick++ {
+		runFixtureTick(fx.cr, "patrol")
+		for _, id := range []string{fx.slot1, slot2} {
+			seed, err := fx.store.Get(id)
+			if err != nil {
+				t.Fatalf("Get(%s): %v", id, err)
+			}
+			if seed.Status != "open" {
+				t.Fatalf("tick %d closed asleep row %s under a liveness observation error (status %q), want the fail-closed skip", tick, id, seed.Status)
+			}
+		}
+	}
+	if rows := fx.openSessionRows(t); len(rows) != 2 {
+		t.Fatalf("session rows = %d, want the two seeds alone (no fresh create under the error)", len(rows))
+	}
+	if starts := fx.fakeStarts(); starts != 0 {
+		t.Fatalf("runtime Start calls = %d, want 0 (no fresh create in any tick)", starts)
+	}
+}
+
+// TestPoolAsleepSlotReclaimLivenessErrorRecordsSkippedClose pins AC-4's
+// trace half at the unit seam: the same tick records an orphan-close decision
+// with outcome skipped_liveness_error for the row it held.
+func TestPoolAsleepSlotReclaimLivenessErrorRecordsSkippedClose(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	maxOne := 1
+	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker", MaxActiveSessions: &maxOne}}}
+	session := env.createSessionBead("worker-1", "worker")
+	env.setSessionMetadata(&session, map[string]string{
+		poolManagedMetadataKey: boolMetadata(true),
+		"pool_slot":            "1",
+		"state":                "asleep",
+		"sleep_reason":         string(sessionpkg.SleepReasonCityStop),
+	})
+	if _, err := env.store.Create(beads.Bead{
+		Title:    "routed work",
+		Type:     "task",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+	}); err != nil {
+		t.Fatalf("creating routed work: %v", err)
+	}
+	env.clk.Time = env.clk.Time.Add(time.Minute)
+
+	trace := env.interruptedCloseTick(t, &startUnavailableLivenessProvider{Fake: env.sp}, false)
+
+	rec := poolTraceDecision(t, trace, TraceSiteReconcilerCloseOrphan)
+	if rec.OutcomeCode != TraceOutcomeSkippedLivenessError {
+		t.Fatalf("close-orphan decision outcome = %q, want %q (the fail-closed liveness skip)", rec.OutcomeCode, TraceOutcomeSkippedLivenessError)
+	}
+	if rec.SessionName != "worker-1" {
+		t.Fatalf("close-orphan decision session = %q, want worker-1", rec.SessionName)
+	}
+	got, err := env.store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", session.ID, err)
+	}
+	if got.Status != "open" {
+		t.Fatalf("row status = %q, want open under the observation error", got.Status)
+	}
+}

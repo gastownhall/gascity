@@ -2356,6 +2356,23 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					dt.clearSuspendDeferral(id)
 				}
 				fmt.Fprintf(stderr, "session reconciler: skipping close of '%s': liveness observation failed: %v\n", name, livenessErr) //nolint:errcheck
+				// The same fail-closed skip the traced orphan-close guard below
+				// records, mirrored here because this early exit precedes it:
+				// the row is held, and the skipped close stays observable in
+				// the trace.
+				if trace != nil {
+					reason := "orphaned"
+					if configuredNames[name] {
+						reason = "suspended"
+					}
+					template := normalizedSessionTemplateInfo(info, cfg)
+					if template == "" {
+						template = info.Template
+					}
+					trace.RecordDecision(TraceSiteReconcilerCloseOrphan, TraceReasonCode(reason), TraceOutcomeSkippedLivenessError, template, name, traceRecordPayload{
+						"liveness_error": livenessErr.Error(),
+					})
+				}
 				continue
 			}
 			// Run this before configured named-session preservation. A stale
