@@ -501,6 +501,9 @@ type extmsgAdapterInfo struct {
 	Provider  string `json:"provider" doc:"Adapter provider key."`
 	AccountID string `json:"account_id" doc:"Adapter account ID."`
 	Name      string `json:"name" doc:"Adapter display name."`
+	// CommandNamespace is what member notices for this adapter's
+	// conversations tell agents to run reply-current under.
+	CommandNamespace string `json:"command_namespace,omitempty" doc:"gc command namespace the adapter declared at registration. Absent when it declared none, in which case member notices use the lowercased provider."`
 }
 
 // humaHandleExtMsgAdapterList is the Huma-typed handler for GET /v0/extmsg/adapters.
@@ -526,9 +529,10 @@ func (s *Server) humaHandleExtMsgAdapterList(_ context.Context, _ *ExtMsgAdapter
 			name = a.Name()
 		}
 		items = append(items, extmsgAdapterInfo{
-			Provider:  k.Provider,
-			AccountID: k.AccountID,
-			Name:      name,
+			Provider:         k.Provider,
+			AccountID:        k.AccountID,
+			Name:             name,
+			CommandNamespace: reg.CommandNamespace(k),
 		})
 	}
 	return &ListOutput[extmsgAdapterInfo]{
@@ -558,7 +562,7 @@ func (s *Server) humaHandleExtMsgAdapterRegister(_ context.Context, input *ExtMs
 
 			adapter := extmsg.NewHTTPAdapter(resolved, input.Body.CallbackURL, input.Body.Capabilities)
 			key := extmsg.AdapterKey{Provider: input.Body.Provider, AccountID: input.Body.AccountID}
-			reg.Register(key, adapter)
+			reg.RegisterWithCommandNamespace(key, adapter, input.Body.CommandNamespace)
 
 			s.extmsgEmitEvent()(events.ExtMsgAdapterAdded, resolved, extmsg.AdapterEventPayload{
 				Provider:  input.Body.Provider,

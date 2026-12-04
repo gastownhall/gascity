@@ -3422,6 +3422,9 @@ type ExtMsgAdapterRegisterInputBody struct {
 	CallbackUrl  *string              `json:"callback_url,omitempty"`
 	Capabilities *AdapterCapabilities `json:"capabilities,omitempty"`
 
+	// CommandNamespace gc command namespace: the city's import binding for the pack that ships reply-current. Member notices for this adapter's conversations tell agents to run gc <command_namespace> reply-current. Omit to use the lowercased provider.
+	CommandNamespace *string `json:"command_namespace,omitempty"`
+
 	// Name Adapter display name.
 	Name *string `json:"name,omitempty"`
 
@@ -3597,6 +3600,9 @@ type ExternalInboundMessage struct {
 type ExtmsgAdapterInfo struct {
 	// AccountId Adapter account ID.
 	AccountId string `json:"account_id"`
+
+	// CommandNamespace gc command namespace the adapter declared at registration. Absent when it declared none, in which case member notices use the lowercased provider.
+	CommandNamespace *string `json:"command_namespace,omitempty"`
 
 	// Name Adapter display name.
 	Name string `json:"name"`

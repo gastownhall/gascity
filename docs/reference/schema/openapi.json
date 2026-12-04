@@ -3887,6 +3887,12 @@
             "$ref": "#/components/schemas/AdapterCapabilities",
             "description": "Adapter capabilities."
           },
+          "command_namespace": {
+            "description": "gc command namespace: the city's import binding for the pack that ships reply-current. Member notices for this adapter's conversations tell agents to run gc \u003ccommand_namespace\u003e reply-current. Omit to use the lowercased provider.",
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+            "type": "string"
+          },
           "name": {
             "description": "Adapter display name.",
             "type": "string"
@@ -4270,6 +4276,10 @@
         "properties": {
           "account_id": {
             "description": "Adapter account ID.",
+            "type": "string"
+          },
+          "command_namespace": {
+            "description": "gc command namespace the adapter declared at registration. Absent when it declared none, in which case member notices use the lowercased provider.",
             "type": "string"
           },
           "name": {

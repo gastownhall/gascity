@@ -195,6 +195,9 @@ type ExtMsgAdapterRegisterInput struct {
 		Name         string                     `json:"name,omitempty" doc:"Adapter display name."`
 		CallbackURL  string                     `json:"callback_url,omitempty" doc:"Callback URL for outbound messages."`
 		Capabilities extmsg.AdapterCapabilities `json:"capabilities,omitempty" doc:"Adapter capabilities."`
+		// CommandNamespace is an identifier, never free text: it is rendered
+		// verbatim into the member notice's <system-reminder> block.
+		CommandNamespace string `json:"command_namespace,omitempty" maxLength:"64" pattern:"^[A-Za-z0-9][A-Za-z0-9._-]*$" doc:"gc command namespace: the city's import binding for the pack that ships reply-current. Member notices for this adapter's conversations tell agents to run gc <command_namespace> reply-current. Omit to use the lowercased provider."`
 	}
 }
 
