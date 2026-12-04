@@ -403,3 +403,30 @@ func TestPrimeHookIdentityNestedRigCwdRefused(t *testing.T) {
 		})
 	}
 }
+
+// TestPrimeHookIdentityCityCwdRefusedForRigIdentity covers AC-6: an identity
+// whose GC_DIR is in rig alpha is refused for a cwd inside the city but outside
+// every rig checkout, rig worktree root and redirect-bound directory. A
+// directory whose .beads redirect binds it to rig alpha is alpha's, not the
+// city's, so it primes normally.
+func TestPrimeHookIdentityCityCwdRefusedForRigIdentity(t *testing.T) {
+	t.Run("city directory", func(t *testing.T) {
+		c := newPrimeIdentityCity(t, map[string]string{"alpha": "rigs/alpha", "bravo": "rigs/bravo"})
+		t.Setenv("GC_DIR", c.rigDirs["alpha"])
+		cwd := c.mkdir(t, ".gc/agents/helper")
+		code, context, stderr := runPrimeIdentityHook(t, primeIdentityHookPayload(t, "SessionStart", cwd))
+		assertPrimeIdentityRefused(t, code, context, stderr, cwd)
+		if !strings.Contains(context, "the city outside its rigs") {
+			t.Fatalf("notice does not attribute the cwd to the city:\n%s", context)
+		}
+	})
+	t.Run("redirect-bound directory", func(t *testing.T) {
+		c := newPrimeIdentityCity(t, map[string]string{"alpha": "rigs/alpha", "bravo": "rigs/bravo"})
+		t.Setenv("GC_DIR", c.rigDirs["alpha"])
+		bound := c.mkdir(t, "tools/.beads")
+		if err := os.WriteFile(filepath.Join(bound, "redirect"), []byte(filepath.Join(c.rigDirs["alpha"], ".beads")+"\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile(redirect): %v", err)
+		}
+		c.assertPrimeIdentityCwdInert(t, c.mkdir(t, "tools/helper"))
+	})
+}
