@@ -6083,8 +6083,12 @@ func selectOrPlanPoolSessionBeadAvoiding(
 	// row holds no assigned work: a lifecycle=one_shot session whose sleep
 	// reason is freeable, and a restart handoff still waiting for its fresh
 	// start, are reused through the wake path — see reusablePoolSessionInfo.
-	// Nothing in the reconciler closes orphaned asleep beads; an earlier
-	// version of this comment claimed it did.
+	// An asleep row skipped here is not stranded: when its runtime is dead,
+	// the controller frees the slot — the undesired-pool sweep closes a row
+	// nothing wants, and the reconciler closes it through the orphan close
+	// when nothing else of the template is desired or the pool-slot reap when
+	// a sibling keeps the template desired — so a later pass can plan a
+	// fresh session.
 	for _, candidate := range reusablePoolSessionInfosForRequest(bp, cfgAgent, template, request, decisionTime, used) {
 		if desiredName := strings.TrimSpace(candidate.SessionNameMetadata); desiredName != "" {
 			if at, runsElsewhere := elsewhere[candidate.ID]; runsElsewhere {
