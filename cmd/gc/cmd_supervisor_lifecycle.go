@@ -2745,6 +2745,21 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 		!checkSupervisorInstallBinaryGuard("unit", path, supervisorSystemdExecStartBinary(string(existing)), data.GCPath, stdout, stderr) {
 		return 1
 	}
+	var installedEnv map[string]string
+	installedEnvRead := false
+	if hadCurrent {
+		env, err := systemdUnitEnvironment(existing)
+		if err != nil {
+			if !supervisorInstallForce {
+				fmt.Fprintf(stderr, "gc supervisor install: cannot read the environment of existing unit %s: %v; refusing to overwrite it and lose that environment. Fix its Environment= lines and rerun, or run 'gc supervisor install --force' to overwrite it without keeping its environment.\n", path, err) //nolint:errcheck // best-effort stderr
+				return 1
+			}
+			warnSupervisorServiceEnvNotKept(stderr, "unit", path, err)
+		} else {
+			installedEnv, installedEnvRead = env, true
+		}
+	}
+	carry := carryInstalledSupervisorServiceEnv(data, installedEnv)
 
 	// Bail out before we touch the unit file when there is no per-user
 	// systemd manager to load it. Otherwise daemon-reload + enable both
@@ -2764,7 +2779,8 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 		return 1
 	}
 
-	content, err := renderSupervisorTemplate(supervisorSystemdTemplate, data)
+	warnSupervisorServiceEnvInvalid(stderr, "unit", path, carry.invalid)
+	content, err := renderSupervisorTemplate(supervisorSystemdTemplate, carry.data)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: rendering unit: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -2792,6 +2808,18 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 			fmt.Fprintf(stderr, "gc supervisor install: active supervisor pid %d does not have %s=1. Refusing systemd warm refresh because this first post-upgrade install would stop managed sessions. Stop or drain agents intentionally with 'gc supervisor stop --wait', then rerun 'gc supervisor install'.\n", pid, supervisorPreserveSessionsOnSignalEnv) //nolint:errcheck // best-effort stderr
 			return 1
 		}
+	}
+	if installedEnvRead && contentChanged {
+		renderedEnv, err := systemdUnitEnvironment([]byte(content))
+		if err != nil {
+			fmt.Fprintf(stderr, "gc supervisor install: reading rendered unit environment: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		action := "starting the supervisor"
+		if active {
+			action = "warm-refreshing (restarting) the supervisor"
+		}
+		reportSupervisorServiceRewrite(stderr, path, action, diffSupervisorServiceEnv(installedEnv, renderedEnv, carry))
 	}
 	if err := writeSupervisorServiceFile(path, []byte(content)); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: writing unit: %v\n", err) //nolint:errcheck // best-effort stderr
