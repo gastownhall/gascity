@@ -212,6 +212,7 @@ const (
 	TraceReasonPinned                TraceReasonCode = "pinned"
 	TraceReasonAssignedWorkExhausted TraceReasonCode = "assigned_work_exhausted"
 	TraceReasonEndpointCapacityOpen  TraceReasonCode = "endpoint_capacity_open"
+	TraceReasonStartPostponed        TraceReasonCode = "start_postponed"
 	TraceReasonStartGateDeferred     TraceReasonCode = "start_gate_deferred"
 	TraceReasonOnDeathHookPending    TraceReasonCode = "on_death_hook_pending"
 	TraceReasonPrepareBudgetSpent    TraceReasonCode = "prepare_budget_spent"
@@ -315,6 +316,10 @@ const (
 	// TraceOutcomeDeferredByEndpointCapacity marks a start the endpoint
 	// capacity breaker deferred before any write.
 	TraceOutcomeDeferredByEndpointCapacity TraceOutcomeCode = "deferred_by_endpoint_capacity"
+	// TraceOutcomeDeferredByStartPostponement marks a wake the wake gate
+	// skipped because the session's last start was postponed and its backoff
+	// has not elapsed (startPostponeMemo).
+	TraceOutcomeDeferredByStartPostponement TraceOutcomeCode = "deferred_by_start_postponement"
 	// TraceOutcomeDeferredByOnDeathHook marks a start deferred before any
 	// write because the name's on_death hook is queued or running.
 	TraceOutcomeDeferredByOnDeathHook TraceOutcomeCode = "deferred_by_on_death_hook"

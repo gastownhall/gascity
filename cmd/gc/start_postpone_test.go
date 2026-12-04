@@ -6,9 +6,11 @@ import (
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/resilience"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
 // startPostponement is the typed error a provider returns when the launched
@@ -268,5 +270,133 @@ func requireNoStartFailureAccounting(t *testing.T, e *capacityEnv, name string) 
 	}
 	if recs := e.records(TraceSiteLifecycleStartFailed); len(recs) != 0 {
 		t.Fatalf("start_failed records = %v, want none for a postponement", recs)
+	}
+}
+
+// withPostponeMemo installs a fresh start-postponement memo on e's starts and
+// reconciles and returns it.
+func withPostponeMemo(e *capacityEnv) *startPostponeMemo {
+	m := newStartPostponeMemo()
+	e.startOptions = append(e.startOptions, withStartPostponeMemo(m))
+	return m
+}
+
+func TestStartPostponeMemo_ScheduleClearAndRetain(t *testing.T) {
+	now := time.Date(2026, 3, 8, 12, 0, 0, 0, time.UTC)
+
+	t.Run("delays double from 10s to the 5m cap", func(t *testing.T) {
+		m := newStartPostponeMemo()
+		for i, want := range []time.Duration{10 * time.Second, 20 * time.Second, 40 * time.Second, 80 * time.Second, 160 * time.Second, 5 * time.Minute, 5 * time.Minute} {
+			if got := m.note("s", now); got != want {
+				t.Fatalf("postponement %d: note = %s, want %s", i+1, got, want)
+			}
+			if got := m.until("s"); !got.Equal(now.Add(want)) {
+				t.Fatalf("postponement %d: until = %s, want %s", i+1, got, now.Add(want))
+			}
+		}
+	})
+
+	t.Run("clear restarts at 10s", func(t *testing.T) {
+		m := newStartPostponeMemo()
+		m.note("s", now)
+		m.note("s", now)
+		m.clear("s")
+		if got := m.until("s"); !got.IsZero() {
+			t.Fatalf("until after clear = %s, want zero", got)
+		}
+		if got := m.note("s", now); got != 10*time.Second {
+			t.Fatalf("note after clear = %s, want 10s", got)
+		}
+	})
+
+	t.Run("a complete read drops closed sessions and a partial read keeps every record", func(t *testing.T) {
+		m := newStartPostponeMemo()
+		m.note("open", now)
+		m.note("gone", now)
+		m.retain(true, []sessionpkg.Info{{ID: "open"}})
+		if m.until("gone").IsZero() || m.until("open").IsZero() {
+			t.Fatal("a partial read dropped a record")
+		}
+		m.retain(false, []sessionpkg.Info{{ID: "open"}})
+		if !m.until("gone").IsZero() {
+			t.Fatal("a complete read kept the record of a session no longer open")
+		}
+		if m.until("open").IsZero() {
+			t.Fatal("a complete read dropped the record of an open session")
+		}
+	})
+
+	t.Run("a nil memo is a no-op", func(t *testing.T) {
+		var m *startPostponeMemo
+		if got := m.note("s", now); got != 0 {
+			t.Fatalf("nil note = %s, want 0", got)
+		}
+		m.clear("s")
+		m.retain(false, nil)
+		if got := m.until("s"); !got.IsZero() {
+			t.Fatalf("nil until = %s, want zero", got)
+		}
+	})
+}
+
+// A postponed session waits out its backoff at the wake gate without
+// spending wake budget, taking an endpoint ticket or counting as
+// endpoint-deferred demand; it is offered a start once the delay has
+// elapsed, and a start that is not postponed clears its record.
+func TestReconcileSessionBeads_StartPostponedSkipsWakeWithoutBudget(t *testing.T) {
+	e := newCapacityEnv(t, true, "a", "c")
+	m := withPostponeMemo(e)
+	e.limitToOneWake()
+	a := e.pendingCreate(t, "a", "e", nil)
+	c := e.pendingCreate(t, "c", "e", nil)
+	e.sp.StartErrors["a"] = startPostponement("a", "")
+
+	if woken := e.reconcileTraced(e.bead(t, a.info.ID)); woken != 0 {
+		t.Fatalf("first pass woken = %d, want 0 for the postponed start", woken)
+	}
+	retryAt := m.until(a.info.ID)
+	if want := e.clk.Now().Add(10 * time.Second); !retryAt.Equal(want) {
+		t.Fatalf("retry at = %s, want %s (10s after the first postponement)", retryAt, want)
+	}
+	e.trace = newPoolDesiredStateTestTrace("a", "c")
+	e.clk.Advance(5 * time.Second)
+
+	if woken := e.reconcileTraced(e.bead(t, a.info.ID), e.bead(t, c.info.ID)); woken != 1 {
+		t.Fatalf("woken = %d, want c started with the one wake a did not spend", woken)
+	}
+	if na, nc := e.sp.CountCalls("Start", "a"), e.sp.CountCalls("Start", "c"); na != 1 || nc != 1 {
+		t.Fatalf("Start calls a=%d c=%d, want a not restarted inside its backoff (1) and c started (1)", na, nc)
+	}
+	var deferred int
+	for _, r := range e.records(TraceSiteReconcilerWakeDecision) {
+		if r.SessionName != "a" {
+			continue
+		}
+		switch r.OutcomeCode {
+		case TraceOutcomeStartCandidate:
+			t.Fatal("a inside its postponement backoff became a start candidate")
+		case TraceOutcomeDeferredByStartPostponement:
+			deferred++
+		}
+	}
+	if deferred != 1 {
+		t.Fatalf("deferred_by_start_postponement records for a = %d, want 1", deferred)
+	}
+	for _, r := range e.records(TraceSiteEndpointCapacityBreaker) {
+		if n, _ := r.Fields["deferred_wake"].(int); n != 0 {
+			t.Fatalf("endpoint record %v counts a postponed session as endpoint-deferred demand", r.Fields)
+		}
+	}
+
+	e.clk.Advance(5 * time.Second)
+	delete(e.sp.StartErrors, "a")
+	if woken := e.reconcileTraced(e.bead(t, a.info.ID)); woken != 1 {
+		t.Fatalf("woken = %d after the backoff, want a offered and started", woken)
+	}
+	if n := e.sp.CountCalls("Start", "a"); n != 2 {
+		t.Fatalf("a Start calls = %d after the backoff, want 2", n)
+	}
+	if got := m.until(a.info.ID); !got.IsZero() {
+		t.Fatalf("retry at = %s after a start that was not postponed, want the record cleared", got)
 	}
 }
