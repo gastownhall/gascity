@@ -89,6 +89,7 @@ func gatherDemand(env demandGatherEnv, reads demandReads) (v demandView, err err
 	c.UnassignedRouted, _, c.UnassignedRoutedRefs, c.UnassignedRoutedPartial = collectOpenUnassignedRoutedWork(
 		env.CityPath, env.Cfg, env.CityStore, env.RigStores, env.SuspendedRigPaths, stderr, nil, reads)
 	c.ColdWakeTemplates, c.NamedOnDemandTemplates, c.NameOnlyTemplates = targets.coldWakeTemplates, targets.namedOnDemandTemplates, targets.nameOnlyTemplates
+	c.DefaultProbeRefs = defaultProbeRefsByTemplate(targets.defaultScaleTargets)
 	for _, pool := range targets.pendingPools {
 		v.CustomCheckTemplates = append(v.CustomCheckTemplates, env.Cfg.Agents[pool.agentIdx].QualifiedName())
 	}

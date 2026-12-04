@@ -4827,7 +4827,9 @@ func (cr *CityRuntime) buildDesiredState(sessionBeads *sessionBeadSnapshot, trac
 	// consumer-side emission would replay an observation this tick never made.
 	// This keeps the event one-for-one with the stderr line the same build
 	// printed.
-	emitControlDispatcherScopeGapEvents(cr.rec, cr.cityName, result.ControlDispatcherScopeGaps, time.Now())
+	now := time.Now()
+	emitControlDispatcherScopeGapEvents(cr.rec, cr.cityName, result.ControlDispatcherScopeGaps, now)
+	emitRoutedWorkUncountedEvents(cr.rec, result.RoutedWorkUncountedGaps, now)
 	return result
 }
 
