@@ -408,11 +408,25 @@ func TestFreshCycleAnchor(t *testing.T) {
 		f.c.a.Snapshot.Entries[f.c.k].AssignedWork.BeadID = "  gw-new \n"
 		f.wantGoesOn("the anchor id, trimmed, is a live, non-terminal bead")
 	})
-	t.Run("B5 open and not claimed by the session: the cycle goes on", func(t *testing.T) {
+	t.Run("B5 open, owned and unclaimed: the cycle goes on", func(t *testing.T) {
 		f := newFreshWork(t)
-		f.set("gw-new", beads.UpdateOpts{Assignee: ptr("gc-other")})
-		f.wantGoesOn("a live, non-terminal anchor")
+		f.wantGoesOn("a live anchor still owned by this session")
 	})
+	for _, tc := range []struct{ name, owner string }{
+		{"B5a reassigned", "gc-other"}, {"B5b released", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFreshWork(t)
+			f.set("gw-new", beads.UpdateOpts{Assignee: ptr(tc.owner)})
+			got := noPanic(t, tc.name, f.verdict())
+			if !got.refused {
+				t.Errorf("step %+v, probe err %v; want %s", got.step, got.err, causeFreshCycleDefer)
+			}
+			if got := freshCycleReadKinds(f.log.all()); got != "previous,scan,anchor" {
+				t.Fatalf("reads %q, want previous,scan,anchor", got)
+			}
+		})
+	}
 }
 
 // TestFreshCycleOwnedPreviousBead (Q3; C1-C5, C7): an open previous bead
@@ -494,31 +508,34 @@ func TestFreshCycleDefers(t *testing.T) {
 	}
 }
 
+// freshCycleReadKinds reduces adjacent claim queries to one scan, preserving
+// every individual previous/anchor read so a second read fails the assertion.
+func freshCycleReadKinds(calls []string) string {
+	var out []string
+	for _, c := range calls {
+		switch {
+		case c == "get:gw-old":
+			out = append(out, "previous")
+		case c == "get:gw-new":
+			out = append(out, "anchor")
+		case strings.HasPrefix(c, "list:"):
+			if len(out) == 0 || out[len(out)-1] != "scan" {
+				out = append(out, "scan")
+			}
+		default:
+			out = append(out, c)
+		}
+	}
+	return strings.Join(out, ",")
+}
+
 // TestFreshCycleReadOrder (D1, D3): the previous bead, then the claim scan,
 // then the anchor; a refusal from earlier evidence issues no later read.
 func TestFreshCycleReadOrder(t *testing.T) {
-	kind := func(calls []string) string {
-		var out []string
-		for _, c := range calls {
-			switch {
-			case c == "get:gw-old":
-				out = append(out, "previous")
-			case c == "get:gw-new":
-				out = append(out, "anchor")
-			case strings.HasPrefix(c, "list:"):
-				if len(out) == 0 || out[len(out)-1] != "scan" {
-					out = append(out, "scan")
-				}
-			default:
-				out = append(out, c)
-			}
-		}
-		return strings.Join(out, ",")
-	}
 	t.Run("D3 a clean cycle reads previous, scan, anchor", func(t *testing.T) {
 		f := newFreshWork(t)
 		f.wantGoesOn("the clean cycle")
-		if got := kind(f.log.all()); got != "previous,scan,anchor" {
+		if got := freshCycleReadKinds(f.log.all()); got != "previous,scan,anchor" {
 			t.Fatalf("reads %q (%v), want previous,scan,anchor", got, f.log.all())
 		}
 	})
@@ -540,7 +557,7 @@ func TestFreshCycleReadOrder(t *testing.T) {
 			f := newFreshWork(t)
 			tc.set(f)
 			f.wantRefused(tc.name)
-			if got := kind(f.log.all()); got != "previous" && got != "" {
+			if got := freshCycleReadKinds(f.log.all()); got != "previous" && got != "" {
 				t.Fatalf("reads %q (%v), want only the previous bead's", got, f.log.all())
 			}
 		})
@@ -549,7 +566,7 @@ func TestFreshCycleReadOrder(t *testing.T) {
 		f := newFreshWork(t)
 		f.add("in_progress", f.id())
 		f.wantRefused("a claim")
-		if got := kind(f.log.all()); got != "previous,scan" {
+		if got := freshCycleReadKinds(f.log.all()); got != "previous,scan" {
 			t.Fatalf("reads %q (%v), want previous,scan", got, f.log.all())
 		}
 	})
@@ -633,19 +650,34 @@ func TestFreshCycleClaimTakenAfterThePass(t *testing.T) {
 // TestFreshCycleDecisionFailsClosedOnEachTerm (Q1, Q2; A1, A6, B2): the
 // decision defers on each of its own terms whatever else the probe filled in:
 // a read that failed or expired, a held claim, an anchor not proven live, and
-// an open previous bead the session owns. A cycle with every read proven safe
+// an anchor not proven owned, a zero answer, and an open previous bead the
+// session owns. A cycle with every read proven safe
 // goes on, and so does one whose open previous bead another identity holds.
 func TestFreshCycleDecisionFailsClosedOnEachTerm(t *testing.T) {
-	row := session.Info{CurrentlyProcessingBeadID: "gw-old"}
-	proven := freshCyclePrev{none: true, anchorLive: true}
+	f := newFreshWork(t)
+	v, reads := f.view()
+	// Obtain a proven answer through the probe, preserving any new evidence
+	// field without coupling the decision test to the builder's field name.
+	proven, err := freshCycleProbe(context.Background(), reads, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := v.Row
+	proven.none = true
 	if freshCycleDefers(row, proven, nil) {
-		t.Fatalf("a cycle with no previous bead, no claim and a live anchor deferred: %+v", proven)
+		t.Fatalf("a cycle with no previous bead, no claim and a live owned anchor deferred: %+v", proven)
 	}
-	other := beads.Bead{ID: "gw-old", Status: "open", Assignee: "gc-other"}
-	if prev := (freshCyclePrev{found: true, bead: other, anchorLive: true}); freshCycleDefers(row, prev, nil) {
-		t.Fatalf("an open previous bead another identity holds deferred the cycle: %+v", prev)
+	other := proven
+	other.none, other.found, other.owned = false, true, false
+	other.bead = beads.Bead{ID: "gw-old", Status: "open", Assignee: "gc-other"}
+	if freshCycleDefers(row, other, nil) {
+		t.Fatalf("an open previous bead another identity holds deferred the cycle: %+v", other)
 	}
-	own := beads.Bead{ID: "gw-old", Status: "open", Assignee: "s-heal"}
+	claimed, notLive, own := proven, proven, other
+	claimed.claimed = true
+	notLive.anchorLive = false
+	own.owned = true
+	own.bead.Assignee = f.id()
 	for _, tc := range []struct {
 		name string
 		prev freshCyclePrev
@@ -653,12 +685,16 @@ func TestFreshCycleDecisionFailsClosedOnEachTerm(t *testing.T) {
 	}{
 		{"a read that failed", proven, errors.New("leg unreachable")},
 		{"a read that expired", proven, errProbeExpired},
-		{"a held claim", freshCyclePrev{none: true, anchorLive: true, claimed: true}, nil},
-		{"an anchor not proven live", freshCyclePrev{none: true}, nil},
-		{"an open previous bead the session owns", freshCyclePrev{found: true, bead: own, owned: true, anchorLive: true}, nil},
+		{"a held claim", claimed, nil},
+		{"an anchor not proven live", notLive, nil},
+		{"an anchor not proven owned", freshCyclePrev{none: true, anchorLive: true}, nil},
+		{"the zero answer", freshCyclePrev{}, nil},
+		{"an open previous bead the session owns", own, nil},
 	} {
-		if !freshCycleDefers(row, tc.prev, tc.err) {
-			t.Errorf("%s: the cycle goes on over %+v, err %v; want it deferred", tc.name, tc.prev, tc.err)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			if !freshCycleDefers(row, tc.prev, tc.err) {
+				t.Errorf("the cycle goes on over %+v, err %v; want it deferred", tc.prev, tc.err)
+			}
+		})
 	}
 }
