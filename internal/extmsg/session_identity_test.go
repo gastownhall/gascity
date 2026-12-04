@@ -290,3 +290,58 @@ func TestHandleInbound_RoomWithSeatKeyedParticipantsCreatesNoMemberships(t *test
 		}
 	}
 }
+
+func TestSeatKeyedRoomFailsClosedOnSessionDirectoryError(t *testing.T) {
+	setup := func(t *testing.T) seatKeyedRoom {
+		t.Helper()
+		room := newSeatKeyedRoom(t)
+		room.appendInbound(t, "msg-n")
+		room.directory.err = unsafeSessionDirectoryError(room.seat, room.liveID)
+		return room
+	}
+
+	t.Run("publish targets", func(t *testing.T) {
+		room := setup(t)
+		_, err := room.fabric.Bindings.ListPublishTargets(context.Background(), room.liveID)
+		requireSessionDirectoryFailure(t, err, "resolve session identity", room.seat, room.liveID)
+	})
+
+	t.Run("resolve outbound", func(t *testing.T) {
+		room := setup(t)
+		_, err := room.fabric.Groups.ResolveOutbound(context.Background(), room.ref, room.liveID)
+		requireSessionDirectoryFailure(t, err, "resolve session identity", room.seat, room.liveID)
+	})
+
+	t.Run("list backfill", func(t *testing.T) {
+		room := setup(t)
+		_, err := room.fabric.Transcript.ListBackfill(context.Background(), ListBackfillInput{
+			Caller:       testControllerCaller(),
+			Conversation: room.ref,
+			SessionID:    room.liveID,
+		})
+		requireSessionDirectoryFailure(t, err, "resolve session identity", room.seat, room.liveID)
+	})
+
+	t.Run("ack", func(t *testing.T) {
+		room := setup(t)
+		err := room.fabric.Transcript.Ack(context.Background(), AckMembershipInput{
+			Caller:       testControllerCaller(),
+			Conversation: room.ref,
+			SessionID:    room.liveID,
+			Sequence:     1,
+		})
+		requireSessionDirectoryFailure(t, err, "resolve session identity", room.seat, room.liveID)
+	})
+
+	t.Run("ack by the exact stored key", func(t *testing.T) {
+		room := setup(t)
+		if err := room.fabric.Transcript.Ack(context.Background(), AckMembershipInput{
+			Caller:       testControllerCaller(),
+			Conversation: room.ref,
+			SessionID:    room.seat,
+			Sequence:     1,
+		}); err != nil {
+			t.Fatalf("Ack(exact stored key) with the directory down: %v", err)
+		}
+	})
+}
