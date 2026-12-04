@@ -48,6 +48,7 @@ go_test(
         "helpers_test.go",
         "http_adapter_test.go",
         "list_by_session_exact_test.go",
+        "outbound_identity_test.go",
         "outbound_test.go",
         "publish_targets_test.go",
         "rebind_test.go",

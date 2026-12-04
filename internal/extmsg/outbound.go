@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // MetadataKeySourceSessionID was the reserved metadata key used to
@@ -114,20 +115,31 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 		bindingGeneration = binding.BindingGeneration
 	case binding != nil:
 		if req.SessionID != "" && binding.SessionID != req.SessionID {
-			// Cross-wire: the caller is trying to post into a channel owned
-			// by another session. Surface it as a structured warning before
-			// rejecting, so the otherwise-silent misroute is observable
-			// (RCA gc-5aie6). The error contract below is unchanged.
-			if deps.EmitEvent != nil {
-				deps.EmitEvent(events.ExtMsgOutboundChannelMismatch, req.SessionID, OutboundChannelMismatchPayload{
-					Provider:       req.Conversation.Provider,
-					ConversationID: req.Conversation.ConversationID,
-					PostingSession: req.SessionID,
-					OwnerSession:   binding.SessionID,
-				})
+			// The stored key is whichever selector the binder presented
+			// (bead ID, name, alias, seat), so an exact mismatch is not yet
+			// a cross-wire: the same session presenting another address of
+			// itself still owns the binding. Prove ownership by resolving
+			// both selectors, like the agent-bound branch above.
+			owns, err := sameLiveSession(ctx, deps.ResolveSessionSelector, binding.SessionID, req.SessionID)
+			if err != nil {
+				return nil, err
 			}
-			return nil, fmt.Errorf("session %q does not own binding for conversation %s/%s (bound to %s)",
-				req.SessionID, req.Conversation.Provider, req.Conversation.ConversationID, binding.SessionID)
+			if !owns {
+				// Cross-wire: the caller is trying to post into a channel owned
+				// by another session. Surface it as a structured warning before
+				// rejecting, so the otherwise-silent misroute is observable
+				// (RCA gc-5aie6). The error contract below is unchanged.
+				if deps.EmitEvent != nil {
+					deps.EmitEvent(events.ExtMsgOutboundChannelMismatch, req.SessionID, OutboundChannelMismatchPayload{
+						Provider:       req.Conversation.Provider,
+						ConversationID: req.Conversation.ConversationID,
+						PostingSession: req.SessionID,
+						OwnerSession:   binding.SessionID,
+					})
+				}
+				return nil, fmt.Errorf("session %q does not own binding for conversation %s/%s (bound to %s)",
+					req.SessionID, req.Conversation.Provider, req.Conversation.ConversationID, binding.SessionID)
+			}
 		}
 		publishingSession = binding.SessionID
 		bindingGeneration = binding.BindingGeneration
@@ -247,4 +259,37 @@ func HandleOutbound(ctx context.Context, deps OutboundDeps, caller Caller, req O
 	}
 
 	return result, nil
+}
+
+// sameLiveSession reports whether two session selectors resolve to the same
+// live session. A nil resolver, or a selector that resolves to nothing (not
+// found) or to more than one session (ambiguous), proves no ownership: it
+// returns false without an error, so the caller keeps its ordinary refusal
+// contract. An indeterminate resolution failure fails closed as an error.
+func sameLiveSession(ctx context.Context, resolve func(context.Context, string) (string, error), boundSelector, postingSelector string) (bool, error) {
+	if resolve == nil {
+		return false, nil
+	}
+	boundID, err := resolve(ctx, boundSelector)
+	if err != nil {
+		if sessionSelectorUnresolvable(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("resolving bound session %q: %w", boundSelector, err)
+	}
+	postingID, err := resolve(ctx, postingSelector)
+	if err != nil {
+		if sessionSelectorUnresolvable(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("resolving publishing session %q: %w", postingSelector, err)
+	}
+	return boundID != "" && boundID == postingID, nil
+}
+
+// sessionSelectorUnresolvable reports whether a selector-resolution error
+// means the selector names no single live session, rather than a failed
+// lookup.
+func sessionSelectorUnresolvable(err error) bool {
+	return errors.Is(err, session.ErrSessionNotFound) || errors.Is(err, session.ErrAmbiguous)
 }
