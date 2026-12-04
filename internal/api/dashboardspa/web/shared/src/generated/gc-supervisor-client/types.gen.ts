@@ -2224,6 +2224,29 @@ export type ListBodyProviderResponse = {
     total: number;
 };
 
+export type ListBodyPublishTarget = {
+    /**
+     * The list of items.
+     */
+    items: Array<PublishTarget> | null;
+    /**
+     * Cursor for the next page of results.
+     */
+    next_cursor?: string;
+    /**
+     * True when one or more backends failed and the list is incomplete.
+     */
+    partial?: boolean;
+    /**
+     * Human-readable errors from backends that failed during aggregation.
+     */
+    partial_errors?: Array<string> | null;
+    /**
+     * Total number of items matching the query.
+     */
+    total: number;
+};
+
 export type ListBodyRigPatch = {
     /**
      * The list of items.
@@ -3287,6 +3310,33 @@ export type PublishReceipt = {
         [key: string]: string;
     };
     RetryAfter: number;
+};
+
+export type PublishTarget = {
+    /**
+     * The active binding behind a binding-route target.
+     */
+    binding_id?: string;
+    /**
+     * Conversation the session may publish to.
+     */
+    conversation: ConversationRef;
+    /**
+     * Group behind a group-route target.
+     */
+    group_id?: string;
+    /**
+     * The participant's handle in the group.
+     */
+    handle?: string;
+    /**
+     * The session's participant row in the group.
+     */
+    participant_id?: string;
+    /**
+     * Outbound route: binding (1:1) or group (room participant).
+     */
+    route: string;
 };
 
 export type ReadinessItem = {
@@ -16295,6 +16345,57 @@ export type PostV0CityByCityNameExtmsgParticipantsResponses = {
 };
 
 export type PostV0CityByCityNameExtmsgParticipantsResponse = PostV0CityByCityNameExtmsgParticipantsResponses[keyof PostV0CityByCityNameExtmsgParticipantsResponses];
+
+export type GetV0CityByCityNameExtmsgPublishTargetsData = {
+    body?: never;
+    path: {
+        /**
+         * City name.
+         */
+        cityName: string;
+    };
+    query: {
+        /**
+         * Session selector (bead ID, session_name, alias, or seat) whose publishable conversations to list.
+         */
+        session_id: string;
+    };
+    url: '/v0/city/{cityName}/extmsg/publish-targets';
+};
+
+export type GetV0CityByCityNameExtmsgPublishTargetsErrors = {
+    /**
+     * Bad Request
+     */
+    400: ErrorModel;
+    /**
+     * Not Found
+     */
+    404: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
+};
+
+export type GetV0CityByCityNameExtmsgPublishTargetsError = GetV0CityByCityNameExtmsgPublishTargetsErrors[keyof GetV0CityByCityNameExtmsgPublishTargetsErrors];
+
+export type GetV0CityByCityNameExtmsgPublishTargetsResponses = {
+    /**
+     * OK
+     */
+    200: ListBodyPublishTarget;
+};
+
+export type GetV0CityByCityNameExtmsgPublishTargetsResponse = GetV0CityByCityNameExtmsgPublishTargetsResponses[keyof GetV0CityByCityNameExtmsgPublishTargetsResponses];
 
 export type GetV0CityByCityNameExtmsgTranscriptData = {
     body?: never;
