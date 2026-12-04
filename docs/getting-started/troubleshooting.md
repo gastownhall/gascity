@@ -446,6 +446,24 @@ Apply the change by regenerating the service file:
 gc service restart     # restarts the launchd/systemd service
 ```
 
+Provider credentials, the keys `gc` allowlists for the supervisor and your
+`GC_SUPERVISOR_ENV` opt-ins are managed by `gc`: each regeneration takes their
+values from the shell, `GC_SUPERVISOR_ENV` opt-ins, `secrets.env` and
+`launchctl getenv`, and drops a managed key that none of them supplies. Any
+other key you add to the service file (an `EnvironmentVariables` entry in the
+plist or an `Environment=` line in the unit), such as `GC_BEADS`, belongs to
+you: regeneration keeps it with its current value. To make such a key durable
+without editing the file, run `GC_SUPERVISOR_ENV=KEY KEY=value gc supervisor
+install` once; to remove a kept key, delete it from the file. When `gc`
+rewrites an existing service file, it prints on stderr which environment keys
+it added, changed, kept or removed, by name only.
+
+If the existing plist is not an XML plist (for example a binary plist written
+by another tool), `gc` refuses to overwrite it, because it cannot read the
+environment to keep. Convert it with `plutil -convert xml1 <path>` and rerun,
+or pass `gc supervisor install --force` to overwrite it without keeping its
+environment.
+
 ## Supervisor Log Written Twice (journald + supervisor.log)
 
 `gc supervisor run` tees its output into `${GC_HOME}/supervisor.log`
