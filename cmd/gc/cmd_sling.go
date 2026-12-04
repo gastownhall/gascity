@@ -508,7 +508,14 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 		return fail("session_provider_failed", fmt.Sprintf("gc sling: %v", err))
 	}
 
-	storeDir, store, errCode, errMsg := openSlingStore(cfg, cityPath, beadOrFormula, sourceBead, a)
+	// A formula name is not a bead ID (#9561): with --formula no source bead
+	// names the store, so the root's store follows the target agent instead
+	// of a rig whose prefix happens to match the formula name.
+	storeSource := beadOrFormula
+	if isFormula {
+		storeSource = ""
+	}
+	storeDir, store, errCode, errMsg := openSlingStore(cfg, cityPath, storeSource, sourceBead, a)
 	if errCode != "" {
 		return fail(errCode, errMsg)
 	}
