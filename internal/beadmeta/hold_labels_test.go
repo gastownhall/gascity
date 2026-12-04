@@ -64,3 +64,35 @@ func TestHasHumanLabel(t *testing.T) {
 		}
 	}
 }
+
+// TestDispatchHold pins DispatchHold to the canonical hold set: it names the
+// canonical value a label matches (trimmed, case-insensitive, as
+// HasDispatchHold compares) and agrees with HasDispatchHold on every input,
+// while non-canonical holds, the human label and pack metadata words acquire
+// no dispatch-hold meaning.
+func TestDispatchHold(t *testing.T) {
+	cases := []struct {
+		name   string
+		labels []string
+		want   string
+	}{
+		{"nil", nil, ""},
+		{"unrelated", []string{"mysql-cutover", "needs-mayor"}, ""},
+		{"non-canonical hold", []string{"hold:review"}, ""},
+		{"human is not a dispatch hold", []string{HumanLabel}, ""},
+		{"pack metadata words are not labels", []string{"halt_reason", "branch_ready", "auto_push"}, ""},
+		{"hold mayor", []string{HoldMayorLabel}, HoldMayorLabel},
+		{"hold external after others", []string{"x", HoldExternalLabel}, HoldExternalLabel},
+		{"case and space folded to canonical", []string{"  Hold:External "}, HoldExternalLabel},
+		{"first canonical match wins", []string{"HOLD:MAYOR", HoldExternalLabel}, HoldMayorLabel},
+	}
+	for _, tc := range cases {
+		got := DispatchHold(tc.labels)
+		if got != tc.want {
+			t.Errorf("%s: DispatchHold(%q) = %q, want %q", tc.name, tc.labels, got, tc.want)
+		}
+		if has := HasDispatchHold(tc.labels); has != (got != "") {
+			t.Errorf("%s: HasDispatchHold(%q) = %v disagrees with DispatchHold = %q", tc.name, tc.labels, has, got)
+		}
+	}
+}
