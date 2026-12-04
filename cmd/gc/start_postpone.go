@@ -3,6 +3,8 @@ package main
 import (
 	"sync"
 	"time"
+
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
 // startPostponeMemo remembers, per session bead, when its own launch command
@@ -75,6 +77,30 @@ func (m *startPostponeMemo) until(id string, now time.Time) (time.Time, bool) {
 		return r.until, true
 	}
 	return time.Time{}, false
+}
+
+// retain drops the records of sessions absent from infos: their rows are
+// gone from this read, so their declared waits died with them. A partial
+// read drops nothing — it is not the complete open-session snapshot, and a
+// row absent there is a query boundary, not a closed session. A nil memo
+// retains nothing.
+func (m *startPostponeMemo) retain(partial bool, infos []sessionpkg.Info) {
+	if m == nil || partial {
+		return
+	}
+	open := make(map[string]struct{}, len(infos))
+	for _, i := range infos {
+		if i.ID != "" {
+			open[i.ID] = struct{}{}
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id := range m.records {
+		if _, ok := open[id]; !ok {
+			delete(m.records, id)
+		}
+	}
 }
 
 // withStartPostponeMemo installs the start-postponement memo for this run.

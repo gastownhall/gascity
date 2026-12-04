@@ -315,6 +315,11 @@ const (
 	// TraceOutcomeDeferredByEndpointCapacity marks a start the endpoint
 	// capacity breaker deferred before any write.
 	TraceOutcomeDeferredByEndpointCapacity TraceOutcomeCode = "deferred_by_endpoint_capacity"
+	// TraceOutcomeDeferredByStartPostponement marks a wake the session's own
+	// launch-command postponement still holds: its declared wait (see
+	// startPostponeMemo) has not elapsed, so the wake gate defers offering
+	// the start again — no wake budget, no endpoint involvement.
+	TraceOutcomeDeferredByStartPostponement TraceOutcomeCode = "deferred_by_start_postponement"
 	// TraceOutcomeDeferredByOnDeathHook marks a start deferred before any
 	// write because the name's on_death hook is queued or running.
 	TraceOutcomeDeferredByOnDeathHook TraceOutcomeCode = "deferred_by_on_death_hook"

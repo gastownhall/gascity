@@ -2039,6 +2039,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	}
 	capacityGuard := reconcileOpts.capacityGuard
 	deferralMemo := reconcileOpts.deferralMemo
+	postponeMemo := reconcileOpts.postponeMemo
 	effectiveStartOptions := startOptions
 	if !storeQueryPartial && reconcileOpts.workDirResolver == nil && len(assignedWorkBeads) > 0 {
 		effectiveStartOptions = append(append([]startExecutionOption(nil), startOptions...), withTaskWorkDirResolver(newAssignedTaskWorkDirResolver(cityPath, assignedWorkBeads)))
@@ -2122,6 +2123,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	// a create the snapshot lacks was never offered a start (see
 	// startDeferralMemo).
 	effectiveStartOptions = append(append([]startExecutionOption(nil), effectiveStartOptions...), deferralMemo.startOptions(storeQueryPartial, orderedInfos)...)
+	// The postponement memo's records for sessions this read lacks died with
+	// their rows; a partial read is not that evidence (see retain).
+	postponeMemo.retain(storeQueryPartial, orderedInfos)
 	// tick owns the coherent typed snapshot for this tick and is the single front
 	// door for folding a mutation onto it (see reconcileTick). Every forward-pass
 	// write below routes its infoByID fold through tick.apply / tick.applyResult /
@@ -4936,6 +4940,20 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					}
 					continue // skip startCandidates; wake budget is NOT consumed
 				}
+			}
+			// Start-postponement gate: this session's own launch command
+			// declared a wait (exit 81, noted at its commit); let it elapse
+			// instead of relaunching the start every tick. Like the
+			// provider-health gate it consumes no wake budget and writes
+			// nothing, and unlike the endpoint gate it involves no endpoint
+			// state at all — the wait is the session's alone.
+			if until, ok := postponeMemo.until(target.info.ID, clk.Now()); ok {
+				if trace != nil {
+					trace.RecordDecision(TraceSiteReconcilerWakeDecision, TraceReasonWake, TraceOutcomeDeferredByStartPostponement, target.tp.TemplateName, name, traceRecordPayload{
+						"postponed_until": until.UTC().Format(time.RFC3339),
+					})
+				}
+				continue
 			}
 			// Endpoint capacity gate: while the serving endpoint refuses
 			// starts and no probe is due, skip without writing or spending

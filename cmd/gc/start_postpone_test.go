@@ -10,6 +10,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/resilience"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
 // startPostponement is the typed error a start's launch command produces when
@@ -236,6 +237,137 @@ func TestExecutePlannedStarts_StartPostponedRestoresAsleepRowAndVetoesRetry(t *t
 	}
 	if _, ok := memo.until(c.info.ID, e.clk.Now()); ok {
 		t.Fatal("a committed start must clear the veto")
+	}
+}
+
+// The wake gate: a session whose own launch command declared a wait holds
+// its relaunch — no start offered, no wake budget consumed (the budget goes
+// to a peer), no write to the row, no endpoint bookkeeping — until the
+// declared wait elapses; the start that then runs clears the veto.
+func TestReconcileSessionBeads_PostponementHoldsWakeWithoutBudget(t *testing.T) {
+	e := newCapacityEnv(t, true, "hold", "mate")
+	e.limitToOneWake()
+	memo := newStartPostponeMemo()
+	e.startOptions = append(e.startOptions, withStartPostponeMemo(memo))
+	hold := e.pendingCreate(t, "hold", "e", nil)
+	mate := e.pendingCreate(t, "mate", "f", nil)
+	// What the commit arm noted when hold's launch command postponed it
+	// (AC-4): a declared 10s wait.
+	memo.note(hold.info.ID, e.clk.Now())
+	before := e.bead(t, hold.info.ID)
+
+	if woken := e.reconcileTraced(before, e.bead(t, mate.info.ID)); woken != 1 {
+		t.Fatalf("woken = %d, want 1 (the peer)", woken)
+	}
+	if e.sp.CountCalls("Start", "mate") != 1 || e.sp.CountCalls("Start", "hold") != 0 {
+		t.Fatalf("Start calls = %v, want only the peer's", e.sp.SnapshotCalls())
+	}
+	for _, r := range e.records(TraceSiteReconcilerWakeDecision) {
+		if r.SessionName == "hold" && r.OutcomeCode == TraceOutcomeStartCandidate {
+			t.Fatal("a session inside its declared wait became a start candidate")
+		}
+	}
+	deferred := 0
+	for _, r := range e.records(TraceSiteReconcilerWakeDecision) {
+		if r.SessionName == "hold" && r.OutcomeCode == TraceOutcomeDeferredByStartPostponement {
+			deferred++
+		}
+	}
+	if deferred != 1 {
+		t.Fatalf("deferred_by_start_postponement decisions = %d, want 1", deferred)
+	}
+	// The gate defers the session's own start only: no endpoint counts it
+	// (a postponement is not endpoint evidence).
+	for _, r := range e.records(TraceSiteEndpointCapacityBreaker) {
+		if r.Fields["deferred_wake"] == 1 {
+			t.Fatalf("endpoint tick = %v, want the gated wake not counted as endpoint-deferred", r.Fields)
+		}
+	}
+	after := e.bead(t, hold.info.ID)
+	for _, key := range []string{"last_woke_at", "generation", "instance_token", "currently_processing_bead_id"} {
+		if after.Metadata[key] != before.Metadata[key] {
+			t.Fatalf("gated row %s = %q, want unchanged %q", key, after.Metadata[key], before.Metadata[key])
+		}
+	}
+
+	// The declared wait elapses; the next pass offers the start, and the
+	// start that runs clears the veto.
+	e.clk.Advance(11 * time.Second)
+	if woken := e.reconcileTraced(e.bead(t, hold.info.ID)); woken != 1 {
+		t.Fatalf("woken after the wait = %d, want 1", woken)
+	}
+	if e.sp.CountCalls("Start", "hold") != 1 {
+		t.Fatalf("Start calls for hold = %d, want 1 after the wait elapsed", e.sp.CountCalls("Start", "hold"))
+	}
+	if !e.sp.IsRunning("hold") {
+		t.Fatal("hold did not start after its declared wait elapsed")
+	}
+	if _, ok := memo.until(hold.info.ID, e.clk.Now()); ok {
+		t.Fatal("the start that ran must clear the declared wait")
+	}
+}
+
+// Consecutive postponements double the declared wait through the real gate:
+// the second pass inside the first wait offers nothing, and the
+// postponement after the wait elapsed declares twice the wait.
+func TestReconcileSessionBeads_PostponementWaitDoublesThroughTheGate(t *testing.T) {
+	e := newCapacityEnv(t, true, "doubler")
+	memo := newStartPostponeMemo()
+	e.startOptions = append(e.startOptions, withStartPostponeMemo(memo))
+	d := e.pendingCreate(t, "doubler", "e", nil)
+	e.sp.StartErrors["doubler"] = startPostponement("doubler", "first declared wait")
+
+	if woken := e.reconcileTraced(e.bead(t, d.info.ID)); woken != 0 {
+		t.Fatalf("woken = %d, want 0 for a postponed start", woken)
+	}
+	if until, ok := memo.until(d.info.ID, e.clk.Now()); !ok || !until.Equal(e.clk.Now().Add(10*time.Second)) {
+		t.Fatalf("first wait = %v ok=%v, want 10s", until, ok)
+	}
+	launched := e.sp.CountCalls("Start", "doubler")
+
+	// Inside the first declared wait the gate offers nothing.
+	if woken := e.reconcileTraced(e.bead(t, d.info.ID)); woken != 0 {
+		t.Fatalf("woken inside the wait = %d, want 0", woken)
+	}
+	if n := e.sp.CountCalls("Start", "doubler"); n != launched {
+		t.Fatalf("Start calls inside the wait = %d, want unchanged %d", n, launched)
+	}
+
+	e.clk.Advance(11 * time.Second)
+	e.sp.StartErrors["doubler"] = startPostponement("doubler", "second declared wait")
+	if woken := e.reconcileTraced(e.bead(t, d.info.ID)); woken != 0 {
+		t.Fatalf("woken after the first wait = %d, want 0 (postponed again)", woken)
+	}
+	if n := e.sp.CountCalls("Start", "doubler"); n <= launched {
+		t.Fatalf("Start calls after the wait = %d, want more than %d (the gate offered the start)", n, launched)
+	}
+	if until, ok := memo.until(d.info.ID, e.clk.Now()); !ok || !until.Equal(e.clk.Now().Add(20*time.Second)) {
+		t.Fatalf("second wait = %v ok=%v, want 20s", until, ok)
+	}
+}
+
+// The memo's retention on a completed reconcile read drops only the waits of
+// sessions absent from the read; a partial read drops nothing.
+func TestStartPostponeMemoRetainDropsOnlyAbsentRowsOnCompleteReads(t *testing.T) {
+	var nilMemo *startPostponeMemo
+	nilMemo.retain(false, nil)
+
+	now := time.Date(2026, 12, 4, 13, 0, 0, 0, time.UTC)
+	m := newStartPostponeMemo()
+	m.note("gone", now)
+	m.note("here", now)
+
+	m.retain(true, []sessionpkg.Info{{ID: "here"}})
+	if _, ok := m.until("gone", now); !ok {
+		t.Fatal("a partial read dropped a live wait")
+	}
+
+	m.retain(false, []sessionpkg.Info{{ID: "here"}})
+	if _, ok := m.until("gone", now); ok {
+		t.Fatal("a session absent from the complete read kept its wait")
+	}
+	if _, ok := m.until("here", now); !ok {
+		t.Fatal("a session present in the complete read lost its wait")
 	}
 }
 

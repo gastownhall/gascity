@@ -300,6 +300,17 @@ type CityRuntime struct {
 	// one-shot reconcile neither read nor write it.
 	startDeferrals *startDeferralMemo
 
+	// startPostponements remembers, per session bead, the wait its own
+	// launch command declared when it last postponed the session's start
+	// (exit 81), so the wake gate lets the wait elapse instead of
+	// relaunching every tick. Built on first use by ensureStartPostponeMemo.
+	// Process-local and survives config reload, like startDeferrals; a
+	// restart forgets it, costing one relaunch. Unlike startDeferrals it
+	// holds no snapshot to replace — only per-session waits noted at a
+	// postponed start's commit and cleared by the start that commits — so a
+	// run over a partial row set cannot erase what another run noted.
+	startPostponements *startPostponeMemo
+
 	// strandedAlerts raises session.stranded_claims across ticks
 	// (work_release.go); built on first use (strandedClaimAlerter).
 	strandedAlerts     *strandedClaimAlerts
@@ -3614,6 +3625,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 		withAssignedWorkDeferTracker(cr.adt),
 		withEndpointCapacityGuard(cr.ensureEndpointCapacityGuard()),
 		withStartDeferralMemo(cr.ensureStartDeferralMemo()),
+		withStartPostponeMemo(cr.ensureStartPostponeMemo()),
 		withOnDeathGate(cr.onDeathGate()),
 		withPrepareBudget(defaultStartPrepareBudget),
 		withReadyAssignedFlags(readyAssignedFlagsForBeads(result.ReadyAssigned, awakeAssignedWorkBeads, awakeAssignedStoreRefs)),
@@ -4072,6 +4084,20 @@ func (cr *CityRuntime) ensureStartDeferralMemo() *startDeferralMemo {
 		cr.startDeferrals = newStartDeferralMemo()
 	}
 	return cr.startDeferrals
+}
+
+// ensureStartPostponeMemo returns the city's start-postponement memo,
+// building it on first use. Any tick may share it: the memo holds only
+// per-session waits — noted at a postponed start's commit, cleared by the
+// start that commits, retained against the complete open-session read — so
+// a run over a partial row set cannot erase what a run over the complete
+// snapshot noted (the reason the start-deferral memo is main-tick-only does
+// not apply).
+func (cr *CityRuntime) ensureStartPostponeMemo() *startPostponeMemo {
+	if cr.startPostponements == nil {
+		cr.startPostponements = newStartPostponeMemo()
+	}
+	return cr.startPostponements
 }
 
 func (cr *CityRuntime) requestAsyncStartFollowUpTick() {
