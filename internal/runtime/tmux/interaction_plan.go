@@ -66,6 +66,10 @@ const (
 	// onto: its plan file's path wraps at narrow widths.
 	planFooterMaxRows = 6
 
+	// planInputDescription is the description the menu's input row draws
+	// under its label.
+	planInputDescription = "shift+tab to approve with this feedback"
+
 	// planMinOptions is the smallest menu: one "Yes" row and the input row.
 	planMinOptions = 2
 )
@@ -91,7 +95,7 @@ func parsePlanApproval(lines []string) *parsedQuestion {
 	if first < 0 {
 		return nil
 	}
-	q := parsePlanOptions(block[first:])
+	q := parsePlanOptions(block[first:], planFrameWidth(block))
 	if q == nil {
 		return nil
 	}
@@ -135,14 +139,24 @@ func planFirstOption(block []string) int {
 // parsePlanOptions reads rows, which start at option 1 and run to the
 // block's end, as the menu's options: numbered consecutively from 1, at most
 // one focused, every other row blank or indented at least to the label
-// column of the option above it. It returns nil for any other rows. An
-// indented row is display only.
-func parsePlanOptions(rows []string) *parsedQuestion {
+// column of the option above it. It returns nil for any other rows.
+//
+// A row under an option continues its label when the label's rows so far
+// run unbroken down to it and the row above could not have held its first
+// word in a pane width wide (the unwrapMarkedLines rule). Every other
+// indented row is display only, and so is the input row's description,
+// drawn at the label column of the menu's last row and matched by its text.
+func parsePlanOptions(rows []string, width int) *parsedQuestion {
+	description := planDescriptionRow(rows)
 	q := &parsedQuestion{}
 	labelColumn, cursors, focused := 0, 0, -1
-	for _, raw := range rows {
+	// prevRow is the rune length of the label's last row while the label may
+	// still continue, and -1 once it cannot.
+	prevRow := -1
+	for i, raw := range rows {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
+			prevRow = -1
 			continue
 		}
 		if m := planOptionRe.FindStringSubmatch(trimmed); m != nil {
@@ -158,11 +172,20 @@ func parsePlanOptions(rows []string) *parsedQuestion {
 				focused = number - 1
 			}
 			labelColumn = runeIndent(raw) + utf8.RuneCountInString(trimmed) - utf8.RuneCountInString(m[3])
+			prevRow = utf8.RuneCountInString(strings.TrimRight(raw, " "))
 			continue
 		}
 		if runeIndent(raw) < labelColumn {
 			return nil
 		}
+		firstWord, _, _ := strings.Cut(trimmed, " ")
+		if i >= description || prevRow < 0 || width <= 0 || prevRow+1+utf8.RuneCountInString(firstWord) <= width {
+			prevRow = -1
+			continue
+		}
+		last := len(q.Choices) - 1
+		q.Choices[last] += " " + trimmed
+		prevRow = utf8.RuneCountInString(strings.TrimRight(raw, " "))
 	}
 	if len(q.Choices) < planMinOptions || cursors > 1 {
 		return nil
@@ -171,6 +194,46 @@ func parsePlanOptions(rows []string) *parsedQuestion {
 		q.Focused = q.Choices[focused]
 	}
 	return q
+}
+
+// planDescriptionRow returns the index in rows of the first row of the input
+// row's description under the menu's last option, or len(rows) when none is
+// drawn there.
+func planDescriptionRow(rows []string) int {
+	lastOption := -1
+	for i, raw := range rows {
+		if planOptionRe.MatchString(strings.TrimSpace(raw)) {
+			lastOption = i
+		}
+	}
+	for j := lastOption + 1; j >= 1 && j < len(rows); j++ {
+		var text []string
+		for _, raw := range rows[j:] {
+			if trimmed := strings.TrimSpace(raw); trimmed != "" {
+				text = append(text, trimmed)
+			}
+		}
+		if strings.Join(text, " ") == planInputDescription {
+			return j
+		}
+	}
+	return len(rows)
+}
+
+// planFrameWidth returns the width the menu's frame spans: the widest rule
+// row (─ or ╌) in lines, counted from the pane's first column, or 0 when
+// there is none. The frame indents its rules, which paneWidth does not count,
+// and draws no text past them.
+func planFrameWidth(lines []string) int {
+	width := 0
+	for _, line := range lines {
+		trimmed := strings.TrimRight(line, " ")
+		if rule := strings.TrimSpace(trimmed); rule == "" || strings.Trim(rule, "─╌") != "" {
+			continue
+		}
+		width = max(width, utf8.RuneCountInString(trimmed))
+	}
+	return width
 }
 
 // runeIndent returns how many leading spaces row has.
