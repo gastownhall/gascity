@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -29,6 +30,7 @@ type asleepSlotEnv struct {
 	cityDir string
 	cfg     *config.City
 	store   *beads.MemStore
+	census  *partialCensusStore
 	fake    *runtime.Fake
 	cr      *CityRuntime
 	// buildErr captures the demand build's stderr.
@@ -40,6 +42,25 @@ type asleepSlotEnv struct {
 	// seen counts the close-orphan decisions for the slot-1 row already
 	// returned by an earlier tick.
 	seen int
+}
+
+// partialCensusStore wraps the city store for the demand build. While
+// partial is set, its session-census lists return their rows together with a
+// PartialResultError, as a bd list that failed to parse some rows does.
+type partialCensusStore struct {
+	beads.Store
+	partial atomic.Bool
+}
+
+func (s *partialCensusStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	rows, err := s.Store.List(q)
+	if err != nil || !s.partial.Load() {
+		return rows, err
+	}
+	if q.Type == sessionBeadType || q.Label == sessionBeadLabel {
+		return rows, &beads.PartialResultError{Op: "bd list", Err: errors.New("unparseable session row")}
+	}
+	return rows, nil
 }
 
 // asleepSlotOption adjusts an asleepSlotEnv before its runtime is built.
@@ -113,6 +134,7 @@ func newAsleepSlotEnv(t *testing.T, rowMeta map[string]string, opts ...asleepSlo
 		cityDir:  cityDir,
 		cfg:      cfg,
 		store:    store,
+		census:   &partialCensusStore{Store: store},
 		fake:     runtime.NewFake(),
 		buildErr: newSyncBuffer(),
 		row:      row,
@@ -121,19 +143,21 @@ func newAsleepSlotEnv(t *testing.T, rowMeta map[string]string, opts ...asleepSlo
 	}
 	build := standaloneBuildAgentsFnWithSessionBeads(cfg.Workspace.Name, cityDir, now, e.buildErr)
 	e.cr = &CityRuntime{
-		cityPath:                cityDir,
-		cityName:                cfg.Workspace.Name,
-		cfg:                     cfg,
-		sp:                      e.fake,
-		trace:                   tracer,
-		standaloneCityStore:     store,
-		sessionDrains:           newDrainTracker(),
-		wg:                      fixedWispGC{},
-		rec:                     events.Discard,
-		logPrefix:               "test",
-		stdout:                  io.Discard,
-		stderr:                  io.Discard,
-		buildFnWithSessionBeads: build,
+		cityPath:            cityDir,
+		cityName:            cfg.Workspace.Name,
+		cfg:                 cfg,
+		sp:                  e.fake,
+		trace:               tracer,
+		standaloneCityStore: store,
+		sessionDrains:       newDrainTracker(),
+		wg:                  fixedWispGC{},
+		rec:                 events.Discard,
+		logPrefix:           "test",
+		stdout:              io.Discard,
+		stderr:              io.Discard,
+		buildFnWithSessionBeads: func(c *config.City, sp runtime.Provider, _ beads.Store, rigStores map[string]beads.Store, sb *sessionBeadSnapshot, cycle *sessionReconcilerTraceCycle) DesiredStateResult {
+			return build(c, sp, e.census, rigStores, sb, cycle)
+		},
 	}
 	for _, opt := range opts {
 		opt(e)
@@ -421,6 +445,36 @@ func TestPoolAsleepSlotReclaimLegacyBootDefersClose(t *testing.T) {
 	e.requireFreshCreates("tick 1", 0)
 	e.tick()
 	e.requireFreshCreates("tick 2", 1)
+}
+
+// TestPoolAsleepSlotReclaimLegacyPartialCensusDefers covers AC-6: a partial
+// session census blocks the fresh create and the orphan close for the tick;
+// once the census is complete, close-then-create follows.
+func TestPoolAsleepSlotReclaimLegacyPartialCensusDefers(t *testing.T) {
+	e := newAsleepSlotEnv(t, nil)
+	e.census.partial.Store(true)
+	e.tick()
+	if got := e.rowBead(); got.Status == "closed" {
+		t.Fatal("partial tick: slot-1 row closed on a partial census")
+	}
+	e.requireFreshCreates("partial tick", 0)
+	if !strings.Contains(e.buildErr.String(), "partial demand read, fresh create blocked") {
+		t.Fatalf("partial tick: demand build stderr does not report the partial-read create block:\n%s", e.buildErr.String())
+	}
+	decisions := e.closeOrphanDecisions()
+	if len(decisions) != 1 || decisions[0].OutcomeCode != TraceOutcomeSkipped {
+		t.Fatalf("partial tick: close-orphan decisions = %v, want one %q", outcomesOf(decisions), TraceOutcomeSkipped)
+	}
+	if partial, _ := decisions[0].Fields["store_query_partial"].(bool); !partial {
+		t.Fatalf("partial tick: store_query_partial = %v, want true", decisions[0].Fields["store_query_partial"])
+	}
+
+	e.census.partial.Store(false)
+	e.tick()
+	e.requireFreedUndesired("tick 1 after recovery")
+	e.requireFreshCreates("tick 1 after recovery", 0)
+	e.tick()
+	e.requireFreshCreates("tick 2 after recovery", 1)
 }
 
 // TestPoolAsleepSlotReclaimV2CloseThenCreate covers AC-3: on the v2
