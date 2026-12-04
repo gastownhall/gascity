@@ -411,6 +411,51 @@ func TestProcessRalphControlNonExecutableCheckRecoversAfterChmod(t *testing.T) {
 	}
 }
 
+// TestProcessRalphControlTornDownWorkDirStaysOpenWithoutStalling covers the
+// compiled lane when gc.work_dir was torn down and the check script exists
+// nowhere else: the step is held open (never passed, closed, or quarantined),
+// spends no attempt and no infrastructure budget, spawns no successor, and a
+// repeat sweep refuses the same way instead of hanging or looping. Restoring
+// the script heals it.
+func TestProcessRalphControlTornDownWorkDirStaysOpenWithoutStalling(t *testing.T) {
+	t.Parallel()
+	cityPath := t.TempDir()
+	checkPath := ".gc/scripts/checks/verify.sh"
+	store, control := newUnlaunchableCheckRalphControl(t, checkPath)
+	workDir := filepath.Join(cityPath, "worktrees", "torn-down")
+	if err := store.SetMetadata(control.ID, beadmeta.WorkDirMetadataKey, workDir); err != nil {
+		t.Fatalf("set work_dir: %v", err)
+	}
+	opts := ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath}
+	beadsBefore := countAllBeads(t, store)
+
+	var first string
+	for sweep := 1; sweep <= 2; sweep++ {
+		_, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, control.ID), opts)
+		if !errors.Is(err, ErrControlDriftPending) || !errors.As(err, new(*UnlaunchableCheckError)) {
+			t.Fatalf("sweep %d: ProcessControl error = %v, want a held-open *UnlaunchableCheckError", sweep, err)
+		}
+		if !strings.Contains(err.Error(), cityPath) {
+			t.Fatalf("sweep %d: error %q must name the missing path under the torn-down worktree", sweep, err)
+		}
+		if sweep == 1 {
+			first = err.Error()
+		} else if err.Error() != first {
+			t.Fatalf("sweep %d: error %q is not a verbatim repeat of %q", sweep, err, first)
+		}
+		assertUnlaunchableRalphControlHeldOpen(t, store, control.ID, beadsBefore)
+	}
+
+	writeExecutableScript(t, filepath.Join(cityPath, checkPath), "#!/bin/sh\nexit 0\n")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatalf("restore work_dir: %v", err)
+	}
+	result, err := ProcessControl(beadstest.Graph(store), mustGet(t, store, control.ID), opts)
+	if err != nil || result.Action != "pass" {
+		t.Fatalf("after restoring the worktree: result=%+v err=%v, want pass", result, err)
+	}
+}
+
 // TestProcessRalphControlRemovedWorkDirStoreCopyIsNotHeld pins the limit of
 // the hold for a removed gc.work_dir (formula-spec-v2 §3.1): a copy of the
 // script shipped under the store root resolves through the #3008 fallback but
