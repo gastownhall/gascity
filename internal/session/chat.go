@@ -988,11 +988,12 @@ func (m *Manager) ensureRunningOn(ctx context.Context, by Actor, id string, b be
 		cfg = startConfig(cfg, b, minted)
 		if err := m.sp.Start(ctx, sessName, cfg); err != nil {
 			switch {
-			// A capacity refusal is also a startup death, but the endpoint
-			// refused the launch: that says nothing about the resume key, so
-			// it falls through to the plain failure below instead of the
+			// A capacity refusal or a start postponement is also a startup
+			// death, but the endpoint refused the launch or the launch
+			// command postponed it: that says nothing about the resume key,
+			// so it falls through to the plain failure below instead of the
 			// stale-key recovery.
-			case errors.Is(err, runtime.ErrSessionDiedDuringStartup) && !runtime.IsProviderCapacity(err):
+			case errors.Is(err, runtime.ErrSessionDiedDuringStartup) && !runtime.IsDeclaredStartRefusal(err):
 				retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, err, unroute, lease, inc, &turn)
 				if retryErr != nil {
 					return retryErr
@@ -1364,9 +1365,10 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id str
 	*witness = StartRuntimeWitnessProviderStart
 	if err := m.sp.Start(ctx, sessName, cfg); err != nil {
 		switch {
-		// A capacity refusal says nothing about the resume key; it takes the
-		// plain failure path, not the stale-key recovery (see ensureRunning).
-		case errors.Is(err, runtime.ErrSessionDiedDuringStartup) && !runtime.IsProviderCapacity(err):
+		// A capacity refusal or a start postponement says nothing about the
+		// resume key; it takes the plain failure path, not the stale-key
+		// recovery (see ensureRunning).
+		case errors.Is(err, runtime.ErrSessionDiedDuringStartup) && !runtime.IsDeclaredStartRefusal(err):
 			retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, err, unroute, nil, nil, &turn)
 			if retryErr != nil {
 				return retryErr
