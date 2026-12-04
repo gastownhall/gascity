@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -136,12 +137,16 @@ func (fx *poolAsleepSlotFixture) addAsleepRow(t *testing.T, slot int) string {
 	return row.ID
 }
 
-// openSessionRows lists every session bead, closed rows included.
+// openSessionRows lists every session bead, closed rows included. A partial
+// census still returns its rows, so the assertion read keeps them.
 func (fx *poolAsleepSlotFixture) openSessionRows(t *testing.T) []beads.Bead {
 	t.Helper()
 	rows, err := fx.store.List(beads.ListQuery{Label: sessionBeadLabel, IncludeClosed: true})
 	if err != nil {
-		t.Fatalf("List(sessions): %v", err)
+		var partial *beads.PartialResultError
+		if !errors.As(err, &partial) {
+			t.Fatalf("List(sessions): %v", err)
+		}
 	}
 	return rows
 }
@@ -465,5 +470,116 @@ func TestPoolAsleepSlotReclaimLivenessErrorRecordsSkippedClose(t *testing.T) {
 	}
 	if got.Status != "open" {
 		t.Fatalf("row status = %q, want open under the observation error", got.Status)
+	}
+}
+
+// degradedSessionCensusStore degrades the session census legs: while
+// degraded is set, every List shaped like a session-census leg (the session
+// type or the gc:session label) answers with its rows and a
+// PartialResultError — the degraded tier's read AC-6 pins.
+type degradedSessionCensusStore struct {
+	beads.Store
+	degraded bool
+}
+
+func (s *degradedSessionCensusStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	rows, err := s.Store.List(q)
+	if !s.degraded || (q.Type != sessionBeadType && q.Label != sessionBeadLabel) {
+		return rows, err
+	}
+	return rows, &beads.PartialResultError{Op: "list", Err: errors.New("sim: session leg degraded")}
+}
+
+// TestPoolAsleepSlotReclaimStorePartialHoldsCloseAndCreate pins AC-6's
+// steady-tick half: while the session census reads degraded (partial), one
+// steady tick neither closes the asleep rows nor creates a replacement; once
+// the census reads complete again, the AC-1 close-then-create sequence
+// follows on the next two ticks.
+func TestPoolAsleepSlotReclaimStorePartialHoldsCloseAndCreate(t *testing.T) {
+	store := &degradedSessionCensusStore{Store: beads.NewMemStore(), degraded: true}
+	fx := newPoolAsleepSlotFixture(t, nil, store)
+	slot2 := fx.addAsleepRow(t, 2)
+
+	runFixtureTick(fx.cr, "patrol")
+	for _, id := range []string{fx.slot1, slot2} {
+		seed, err := fx.store.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%s): %v", id, err)
+		}
+		if seed.Status != "open" {
+			t.Fatalf("asleep row %s status under a partial census = %q, want open", id, seed.Status)
+		}
+	}
+	if rows := fx.openSessionRows(t); len(rows) != 2 || fx.fakeStarts() != 0 {
+		t.Fatalf("session rows = %d, starts = %d, want the two seeds alone and no create under the partial census", len(rows), fx.fakeStarts())
+	}
+
+	store.degraded = false
+	runFixtureTick(fx.cr, "patrol")
+	for _, id := range []string{fx.slot1, slot2} {
+		seed, err := fx.store.Get(id)
+		if err != nil || seed.Status != "closed" {
+			t.Fatalf("asleep row %s status after the first complete tick = %q (%v), want closed", id, seed.Status, err)
+		}
+	}
+
+	runFixtureTick(fx.cr, "patrol")
+	if !fx.cr.waitForAsyncStarts() {
+		t.Fatal("async starts did not settle after the second complete tick")
+	}
+	successors := 0
+	for _, r := range fx.openSessionRows(t) {
+		if r.ID != fx.slot1 && r.ID != slot2 {
+			successors++
+		}
+	}
+	if successors != 1 || fx.fakeStarts() != 1 {
+		t.Fatalf("successors = %d, starts = %d, want the one fresh slot-1 create once the census completed", successors, fx.fakeStarts())
+	}
+}
+
+// TestPoolAsleepSlotReclaimStorePartialRecordsSkippedClose pins AC-6's trace
+// half at the unit seam: a partial store view skips the orphan close with
+// store_query_partial=true, and the next complete pass closes the row.
+func TestPoolAsleepSlotReclaimStorePartialRecordsSkippedClose(t *testing.T) {
+	env := newReconcilerTestEnv(t)
+	maxOne := 1
+	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker", MaxActiveSessions: &maxOne}}}
+	session := env.createSessionBead("worker-1", "worker")
+	env.setSessionMetadata(&session, map[string]string{
+		poolManagedMetadataKey: boolMetadata(true),
+		"pool_slot":            "1",
+		"state":                "asleep",
+		"sleep_reason":         string(sessionpkg.SleepReasonCityStop),
+	})
+	if _, err := env.store.Create(beads.Bead{
+		Title:    "routed work",
+		Type:     "task",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+	}); err != nil {
+		t.Fatalf("creating routed work: %v", err)
+	}
+	env.clk.Time = env.clk.Time.Add(time.Minute)
+
+	trace := env.interruptedCloseTick(t, env.sp, true)
+
+	rec := poolTraceDecision(t, trace, TraceSiteReconcilerCloseOrphan)
+	if rec.OutcomeCode != TraceOutcomeSkipped {
+		t.Fatalf("close-orphan decision outcome = %q, want %q", rec.OutcomeCode, TraceOutcomeSkipped)
+	}
+	if rec.Fields["store_query_partial"] != true {
+		t.Fatalf("close-orphan skip fields = %+v, want store_query_partial=true", rec.Fields)
+	}
+	got, err := env.store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", session.ID, err)
+	}
+	if got.Status != "open" {
+		t.Fatalf("row status = %q, want open under the partial census", got.Status)
+	}
+
+	env.interruptedCloseTick(t, env.sp, false)
+	if got, err = env.store.Get(session.ID); err != nil || got.Status != "closed" {
+		t.Fatalf("row status after the complete pass = %q (%v), want closed", got.Status, err)
 	}
 }
