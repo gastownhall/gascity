@@ -3,6 +3,7 @@ package extmsg
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"testing"
 
@@ -216,5 +217,76 @@ func TestTranscriptListBackfill_SeatKeyedMembershipReadByLiveBeadID(t *testing.T
 		SessionID:    unrelatedID,
 	}); !errors.Is(err, ErrMembershipNotFound) {
 		t.Fatalf("ListBackfill(unrelated session) error = %v, want ErrMembershipNotFound", err)
+	}
+}
+
+// fixedInboundAdapter normalizes every inbound payload to one message.
+type fixedInboundAdapter struct {
+	*stubAdapter
+	msg ExternalInboundMessage
+}
+
+func (a fixedInboundAdapter) VerifyAndNormalizeInbound(context.Context, InboundPayload) (*ExternalInboundMessage, error) {
+	msg := a.msg
+	return &msg, nil
+}
+
+func membershipSnapshot(t *testing.T, store beads.Store) map[string]beads.Bead {
+	t.Helper()
+	items, err := store.List(beads.ListQuery{Label: "gc:extmsg-membership", IncludeClosed: true})
+	if err != nil {
+		t.Fatalf("list membership beads: %v", err)
+	}
+	out := make(map[string]beads.Bead, len(items))
+	for _, item := range items {
+		out[item.ID] = item
+	}
+	return out
+}
+
+func TestHandleInbound_RoomWithSeatKeyedParticipantsCreatesNoMemberships(t *testing.T) {
+	room := newSeatKeyedRoom(t)
+	if _, err := room.fabric.Groups.UpsertParticipant(context.Background(), testControllerCaller(), UpsertParticipantInput{
+		GroupID:   room.group.ID,
+		Handle:    "second",
+		SessionID: "rig/second-seat",
+		Public:    true,
+	}); err != nil {
+		t.Fatalf("UpsertParticipant(second): %v", err)
+	}
+	before := membershipSnapshot(t, room.messaging)
+	if len(before) == 0 {
+		t.Fatal("seat-keyed room has no memberships; the fixture is not exercising routing over them")
+	}
+
+	key := AdapterKey{Provider: room.ref.Provider, AccountID: room.ref.AccountID}
+	registry := NewAdapterRegistry()
+	registry.Register(key, fixedInboundAdapter{
+		stubAdapter: newStubAdapter("stub", room.ref),
+		msg: ExternalInboundMessage{
+			ProviderMessageID: "msg-inbound",
+			Conversation:      room.ref,
+			Actor:             ExternalActor{ID: "user-1", DisplayName: "User One"},
+			Text:              "hello room",
+			ReceivedAt:        testNow(),
+		},
+	})
+	result, err := HandleInbound(context.Background(), InboundDeps{Services: room.fabric, Registry: registry}, key, InboundPayload{})
+	if err != nil {
+		t.Fatalf("HandleInbound: %v", err)
+	}
+	if result.GroupRoute == nil || result.TargetSessionID != room.seat {
+		t.Fatalf("HandleInbound result = %+v, want a group route to %s", result, room.seat)
+	}
+
+	after := membershipSnapshot(t, room.messaging)
+	if len(after) != len(before) {
+		t.Fatalf("membership beads = %d after routing, want %d", len(after), len(before))
+	}
+	for id, want := range before {
+		got, ok := after[id]
+		if !ok || got.Status != want.Status || !maps.Equal(got.Metadata, want.Metadata) || !slices.Equal(got.Labels, want.Labels) {
+			t.Fatalf("membership %s changed by routing: before %+v, after %+v", id, want, got)
+		}
 	}
 }
