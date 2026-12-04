@@ -682,3 +682,109 @@ func TestSlingDispatchHoldConvoy(t *testing.T) {
 		requireNoWrites(t, before, f.snapshot(t))
 	})
 }
+
+// holdReadFaultStore fails Get for the IDs in getErr and, when listErr is
+// set, every List, so a test can make a hold read or a member listing fail.
+type holdReadFaultStore struct {
+	beads.Store
+	getErr  map[string]bool
+	listErr bool
+}
+
+var errHoldReadFault = errors.New("store unavailable")
+
+func (s holdReadFaultStore) Get(id string) (beads.Bead, error) {
+	if s.getErr[id] {
+		return beads.Bead{}, errHoldReadFault
+	}
+	return s.Store.Get(id)
+}
+
+func (s holdReadFaultStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if s.listErr {
+		return nil, errHoldReadFault
+	}
+	return s.Store.List(q)
+}
+
+func requireHoldLookupError(t *testing.T, err error) {
+	t.Helper()
+	var lookup *BeadLookupError
+	if !errors.As(err, &lookup) {
+		t.Fatalf("err = %v (%T), want *BeadLookupError", err, err)
+	}
+	var holdErr *DispatchHoldError
+	if errors.As(err, &holdErr) {
+		t.Fatalf("err = %v is a *DispatchHoldError; an unread hold names no held input", err)
+	}
+}
+
+// TestSlingDispatchHoldReadFailure: a non-forced formula launch that cannot
+// read its input's hold state refuses rather than pouring. A single source
+// whose read fails is refused; a v1 batch child whose fresh pre-dispatch read
+// fails is recorded as a failed child carrying a *BeadLookupError, never
+// poured, while its sibling launches; a graph.v2 convoy whose member read or
+// member listing fails, or that tracks a member that cannot be resolved,
+// refuses as a unit and writes nothing.
+func TestSlingDispatchHoldReadFailure(t *testing.T) {
+	t.Run("single source", func(t *testing.T) {
+		f := newHoldFixture(t)
+		b := f.create(t, beads.Bead{})
+		f.deps = withStore(f.deps, holdReadFaultStore{Store: f.mem, getErr: map[string]bool{b.ID: true}})
+		before := f.snapshot(t)
+		_, err := DoSling(SlingOpts{BeadOrFormula: b.ID, Target: holdTarget(""), OnFormula: holdV1Formula}, f.deps, f.deps.Store)
+		requireHoldLookupError(t, err)
+		requireNoWrites(t, before, f.snapshot(t))
+	})
+	t.Run("v1 child fresh read", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, children := f.newHoldConvoy(t, nil, nil, nil)
+		unread, sibling := children[0], children[1]
+		f.deps = withStore(f.deps, holdReadFaultStore{Store: f.mem, getErr: map[string]bool{unread.ID: true}})
+		before := f.snapshot(t)
+		res, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV1Formula}, f.deps, f.deps.Store)
+		requireHoldLookupError(t, err)
+		c := childResultFor(t, res, unread.ID)
+		if !c.Failed || c.Routed || c.WorkflowID != "" || c.WispRootID != "" {
+			t.Fatalf("unread child result = %+v, want failed and not poured", c)
+		}
+		if !strings.Contains(c.FailReason, unread.ID) {
+			t.Errorf("fail reason %q does not name %s", c.FailReason, unread.ID)
+		}
+		if res.Failed != 1 || res.Routed != 1 {
+			t.Fatalf("counts failed=%d routed=%d, want 1/1", res.Failed, res.Routed)
+		}
+		if s := childResultFor(t, res, sibling.ID); !s.Routed {
+			t.Fatalf("sibling result = %+v, want routed", s)
+		}
+		if after := f.snapshot(t)[unread.ID]; !reflect.DeepEqual(after, before[unread.ID]) {
+			t.Fatalf("unread child changed:\n before %+v\n after  %+v", before[unread.ID], after)
+		}
+	})
+	v2 := func(t *testing.T, f holdFixture, convoy beads.Bead, store holdReadFaultStore) {
+		t.Helper()
+		f.deps = withStore(f.deps, store)
+		before := f.snapshot(t)
+		_, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV2Formula}, f.deps, f.deps.Store)
+		requireHoldLookupError(t, err)
+		requireNoWrites(t, before, f.snapshot(t))
+	}
+	t.Run("v2 member fresh read", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, children := f.newHoldConvoy(t, nil, nil, nil)
+		v2(t, f, convoy, holdReadFaultStore{Store: f.mem, getErr: map[string]bool{children[1].ID: true}})
+	})
+	t.Run("v2 member listing", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, _ := f.newHoldConvoy(t, nil, nil)
+		v2(t, f, convoy, holdReadFaultStore{Store: f.mem, listErr: true})
+	})
+	t.Run("v2 unresolved member", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, _ := f.newHoldConvoy(t, nil, nil)
+		if err := f.mem.DepAdd(convoy.ID, "gc-missing", "tracks"); err != nil {
+			t.Fatal(err)
+		}
+		v2(t, f, convoy, holdReadFaultStore{Store: f.mem})
+	})
+}

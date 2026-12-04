@@ -9,6 +9,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	convoycore "github.com/gastownhall/gascity/internal/convoy"
 )
 
 // HeldInput is one sling input carrying a canonical dispatch hold
@@ -167,7 +168,14 @@ func graphConvoyHeldMembers(opts SlingOpts, deps SlingDeps, q BeadQuerier, convo
 	}
 	var held []HeldInput
 	for _, m := range members {
-		if hold := beadmeta.DispatchHold(m.Labels); hold != "" {
+		if convoycore.IsUnresolvedTrackedItem(m) {
+			return nil, &BeadLookupError{BeadID: m.ID, StoreRef: holdStoreRef(deps.StoreRef), Err: fmt.Errorf("convoy %s tracks a member that cannot be read for dispatch hold state", convoyID)}
+		}
+		hold, err := batchChildHold(q, deps.StoreRef, beadmeta.DispatchHold(m.Labels), m.ID)
+		if err != nil {
+			return nil, err
+		}
+		if hold != "" {
 			held = append(held, HeldInput{BeadID: m.ID, Label: hold})
 		}
 	}
@@ -225,16 +233,14 @@ func partitionListedHolds(open []beads.Bead) ([]beads.Bead, map[string]string) {
 	return eligible, held
 }
 
-// batchChildHold reports the canonical hold that keeps a formula batch from
-// launching over childID: the listing's (listed), else the child's fresh
-// pre-dispatch read through q. Either is evidence enough to skip it.
-func batchChildHold(q BeadQuerier, listed map[string]string, childID string) string {
-	if hold := listed[childID]; hold != "" {
-		return hold
+// batchChildHold reports the canonical hold that keeps a formula launch from
+// running over childID: the listing's (listed), else the child's fresh
+// pre-dispatch read through q. Either is evidence enough to hold it back. A
+// failed fresh read is a *BeadLookupError (readBeadHold).
+func batchChildHold(q BeadQuerier, storeRef, listed, childID string) (string, error) {
+	if listed != "" {
+		return listed, nil
 	}
-	fresh, err := q.Get(childID)
-	if err != nil {
-		return ""
-	}
-	return beadmeta.DispatchHold(fresh.Labels)
+	_, hold, err := readBeadHold(q, storeRef, childID)
+	return hold, err
 }
