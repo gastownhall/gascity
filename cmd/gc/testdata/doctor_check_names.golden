@@ -23,6 +23,7 @@ bd-command-inventory
 legacy-suspended-field
 daemon-session-reconciler
 beads-ledger-feed
+city-suspension
 rollout:beads.conditional_writes
 rollout:beads.guarded_release
 rollout:daemon.formula_v2
@@ -42,6 +43,7 @@ duration-range
 provider-parity
 formula-requirements
 named-always-min-conflict
+scale-check-work-query-correspondence
 instructions-file
 service-secrets-perms
 skill-collision
@@ -108,6 +110,7 @@ dolt-journal-size
 dolt-log-size
 dolt-config
 dolt-version
+bd-schema
 events-log
 events-log-size
 bd-backup-size
