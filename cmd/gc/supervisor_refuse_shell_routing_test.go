@@ -14,7 +14,8 @@ func TestSupervisorServiceExtraEnvRefusesShellOnlyRoutingNames(t *testing.T) {
 	t.Setenv("ANTHROPIC_DEFAULT_OPUS_MODEL", "routing-test-model")
 
 	got := make(map[string]string)
-	for _, entry := range supervisorServiceExtraEnv() {
+	entries, _ := supervisorServiceExtraEnv()
+	for _, entry := range entries {
 		got[entry.Name] = entry.Value
 	}
 
@@ -37,11 +38,25 @@ func TestSupervisorServiceExtraEnvPersistsOptedInRoutingName(t *testing.T) {
 	t.Setenv("ANTHROPIC_BASE_URL", "https://routing.example.test")
 
 	got := make(map[string]string)
-	for _, entry := range supervisorServiceExtraEnv() {
+	entries, _ := supervisorServiceExtraEnv()
+	for _, entry := range entries {
 		got[entry.Name] = entry.Value
 	}
 
 	if got["ANTHROPIC_BASE_URL"] != "https://routing.example.test" {
 		t.Errorf("ANTHROPIC_BASE_URL listed in GC_SUPERVISOR_ENV was not persisted; got %q", got["ANTHROPIC_BASE_URL"])
+	}
+}
+
+func TestSupervisorServiceDataReportsRefusedShellRoutingNames(t *testing.T) {
+	t.Setenv("GC_HOME", t.TempDir())
+	t.Setenv("ANTHROPIC_BASE_URL", "https://routing.example.test")
+	t.Setenv("GC_SUPERVISOR_ENV", "")
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	if len(data.RefusedRoutingEnv) != 1 || data.RefusedRoutingEnv[0] != "ANTHROPIC_BASE_URL" {
+		t.Fatalf("RefusedRoutingEnv = %v, want [ANTHROPIC_BASE_URL]", data.RefusedRoutingEnv)
 	}
 }
