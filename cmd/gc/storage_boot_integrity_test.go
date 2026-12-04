@@ -1,15 +1,22 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/storebinding"
 )
 
 // damageSQLitePages applies issue #9231's damage to the closed SQLite
@@ -98,5 +105,96 @@ func TestControllerStorageBootGateRefusesCorruptBinding(t *testing.T) {
 	}
 	if payload.Database != target.Database {
 		t.Errorf("recorded database %q, want %q", payload.Database, target.Database)
+	}
+}
+
+// countInfraBindingQuickChecks wraps the binding probe for one test and
+// returns the database paths it was asked to check, in call order.
+func countInfraBindingQuickChecks(t *testing.T) *[]string {
+	t.Helper()
+	var probed []string
+	prev := infraBindingQuickCheck
+	infraBindingQuickCheck = func(ctx context.Context, path string) error {
+		probed = append(probed, path)
+		return prev(ctx, path)
+	}
+	t.Cleanup(func() { infraBindingQuickCheck = prev })
+	return &probed
+}
+
+// storageGateEventSummary renders what a gate recorded, one line per event:
+// its type and, for a storage binding outcome, the outcome, serving and
+// database the payload carries.
+func storageGateEventSummary(t *testing.T, rec *events.Fake) []string {
+	t.Helper()
+	var lines []string
+	for _, e := range rec.Events {
+		line := e.Type
+		var payload storebinding.StorageBindingOutcomePayload
+		if strings.HasPrefix(e.Type, "storage.binding.") && json.Unmarshal(e.Payload, &payload) == nil {
+			serving := "unset"
+			if payload.Serving != nil {
+				serving = strconv.FormatBool(*payload.Serving)
+			}
+			line += fmt.Sprintf(" outcome=%s serving=%s database=%s", payload.Outcome, serving, payload.Database)
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// storageRoutesSummary renders the binding, target and routed classes of a
+// gate's routes.
+func storageRoutesSummary(routes *storageRoutes) string {
+	classes := make([]string, 0, len(routes.stores))
+	for class := range routes.stores {
+		classes = append(classes, class.String())
+	}
+	sort.Strings(classes)
+	return fmt.Sprintf("binding=%s target=%+v classes=%v verdict=%s", routes.binding, routes.target, classes, routes.bootVerdict.Outcome)
+}
+
+// TestControllerStorageBootGateServesAHealthyBindingAsTheGateDoes: on a
+// healthy converged binding the controller gate probes target.Database once
+// and then serves exactly as the non-probing gate does.
+func TestControllerStorageBootGateServesAHealthyBindingAsTheGateDoes(t *testing.T) {
+	request, target := convergedSplitCity(t)
+	probed := countInfraBindingQuickChecks(t)
+
+	plainRec := events.NewFake()
+	plain, err := storageBootGate(request.CityPath, request.Cfg, "gc start", plainRec, io.Discard)
+	if err != nil || plain == nil {
+		t.Fatalf("the non-probing gate refused a healthy converged city: routes=%v err=%v", plain, err)
+	}
+	want := storageRoutesSummary(plain)
+	if err := plain.close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(*probed) != 0 {
+		t.Fatalf("the non-probing gate ran quick_check on %v", *probed)
+	}
+
+	rec := events.NewFake()
+	var log bytes.Buffer
+	routes, err := controllerStorageBootGate(request.CityPath, request.Cfg, "gc start", rec, &log)
+	if err != nil || routes == nil {
+		t.Fatalf("the controller gate refused a healthy converged city: routes=%v err=%v\n%s", routes, err, log.String())
+	}
+	defer routes.close() //nolint:errcheck // test cleanup
+
+	if !slices.Equal(*probed, []string{target.Database}) {
+		t.Errorf("quick_check ran on %v, want exactly once on %s", *probed, target.Database)
+	}
+	if routes.bootVerdict.Outcome != infraMigrationConverged {
+		t.Errorf("the controller gate concluded %s, want converged", routes.bootVerdict.Outcome)
+	}
+	if got := storageRoutesSummary(routes); got != want {
+		t.Errorf("the controller gate opened %s, the non-probing gate %s", got, want)
+	}
+	if got, want := storageGateEventSummary(t, rec), storageGateEventSummary(t, plainRec); !slices.Equal(got, want) {
+		t.Errorf("the controller gate recorded %v, the non-probing gate %v", got, want)
+	}
+	if line := "PRAGMA quick_check of " + target.Database; !strings.Contains(log.String(), line) || !strings.Contains(log.String(), ") ok in ") {
+		t.Errorf("the controller gate did not log the probe's verdict (%q ... ok in):\n%s", line, log.String())
 	}
 }
