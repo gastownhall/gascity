@@ -551,3 +551,34 @@ func TestSystemdUnitEnvironment(t *testing.T) {
 		t.Fatalf("rendered unit env = %v, want %v", env, want)
 	}
 }
+
+func TestInstallSupervisorSystemdRefusesUnparseableExistingUnit(t *testing.T) {
+	path, calls := supervisorEnvCarrySystemdFixture(t, true)
+	data := supervisorEnvCarryServiceData()
+	rendered, err := renderSupervisorTemplate(supervisorSystemdTemplate, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const secret = "dolt-secret-6120"
+	handEdited := []byte(strings.Replace(rendered, "\n[Install]", "Environment=\"GC_DOLT_PASSWORD="+secret+"\n\n[Install]", 1))
+	writeSupervisorEnvCarryFile(t, path, handEdited)
+
+	var stdout, stderr bytes.Buffer
+	if code := installSupervisorSystemd(data, &stdout, &stderr); code != 1 {
+		t.Fatalf("installSupervisorSystemd code = %d, want 1; stderr=%q", code, stderr.String())
+	}
+	if got := readSupervisorEnvCarryFile(t, path); !bytes.Equal(got, handEdited) {
+		t.Fatalf("refused install rewrote the unparseable unit:\n got: %q\nwant: %q", got, handEdited)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("systemctl calls = %v, want none when the existing unit is refused", *calls)
+	}
+	for _, want := range []string{path, "gc supervisor install --force"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr = %q, want it to name %q", stderr.String(), want)
+		}
+	}
+	if strings.Contains(stderr.String(), secret) || strings.Contains(stdout.String(), secret) {
+		t.Fatalf("refusal leaked the unreadable line's value; stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
