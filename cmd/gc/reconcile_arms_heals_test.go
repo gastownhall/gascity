@@ -482,6 +482,7 @@ func TestCurrentBeadStampedOnAliveWakeRow(t *testing.T) {
 		{"reassigned", livenessAlive, desireWake, work, []string{session.CurrentBeadIDKey, "ga-6"}, true},
 		{"fresh cycle in resume mode", livenessAlive, desireWake, &assignedWorkView{BeadID: "ga-7", RequiresFreshCycle: true}, []string{"wake_mode", "resume"}, true},
 		{"already stamped", livenessAlive, desireWake, work, []string{session.CurrentBeadIDKey, "ga-7"}, false},
+		{"root backfill", livenessAlive, desireWake, &assignedWorkView{BeadID: "ga-7", WorkflowRoot: "root-1"}, []string{session.CurrentBeadIDKey, "ga-7"}, true},
 		{"no work", livenessAlive, desireWake, &assignedWorkView{BeadID: " "}, nil, false},
 		{"keep", livenessAlive, desireKeep, work, nil, false},
 		{"dead", livenessDead, desireWake, work, nil, false},
