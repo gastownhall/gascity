@@ -1,0 +1,126 @@
+package tmux
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// readPlanFixture reads one of the real pane captures under
+// testdata/claude-plan.
+func readPlanFixture(t *testing.T, name string) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "claude-plan", name))
+	if err != nil {
+		t.Fatalf("reading fixture %s: %v", name, err)
+	}
+	return strings.Split(strings.ReplaceAll(string(data), "\r", ""), "\n")
+}
+
+// The captures under testdata/claude-plan are real `tmux capture-pane -p -S
+// -120` takes of Claude Code's plan-approval menu (issue #7116), driven on a
+// private tmux socket (`tmux -L gc-plan-capture`) with the installed builds.
+// Every live capture holds the same menu: the frame titled "Ready to code?",
+// the plan box under "Here is Claude's plan:", the question box reading
+// "Claude has written up a plan and is ready to execute. Would you like to
+// proceed?", and the Select whose last row is the input row (decline). What
+// varies is the wrapping, the focus and the plan text. Provenance, per file:
+//   - plan-2.1.328-*.txt: Claude Code 2.1.328 (~/.local/share/claude/versions/
+//     2.1.328), haiku, plan mode via --permission-mode plan, the pane resized
+//     between takes: 80x40, 160x40 and 40x40/36x40 of one session's menu
+//     (plan "Write current date to date.txt"), then that menu with focus
+//     moved to the input row, and the pane after approving (a second
+//     session) and after declining (Escape). The long-plan capture is a
+//     60-step plan whose box viewports (the ↓ row).
+//   - plan-2.1.330-80x40.txt: Claude Code 2.1.330, same flow, pinning that
+//     the menu's shape did not drift between builds.
+//
+// The 2.1.328 bundle draws the input row's placeholder ("Tell Claude what to
+// change"), not the "No, keep planning" label older reports guessed, so no
+// label text is matched by name: the decline row is the menu's last option.
+func TestParsePlanApproval_Fixtures(t *testing.T) {
+	const question = "Claude has written up a plan and is ready to execute. Would you like to proceed?"
+	choices := []string{"Yes, and use auto mode", "Yes, manually approve edits", "Tell Claude what to change"}
+	for _, tc := range []struct {
+		fixture    string
+		wantFocus  string
+		wantPlanIn string
+	}{
+		{fixture: "plan-2.1.328-80x40.txt", wantFocus: "Yes, and use auto mode", wantPlanIn: "Plan: Write current date to date.txt"},
+		{fixture: "plan-2.1.328-160x40.txt", wantFocus: "Yes, and use auto mode", wantPlanIn: "Plan: Write current date to date.txt"},
+		{fixture: "plan-2.1.328-focus-input-80x40.txt", wantFocus: "Tell Claude what to change", wantPlanIn: "Plan: Write current date to date.txt"},
+		{fixture: "plan-2.1.328-long-plan-80x40.txt", wantFocus: "Yes, and use auto mode", wantPlanIn: "Plan: Build a small web app"},
+		{fixture: "plan-2.1.330-80x40.txt", wantFocus: "Yes, and use auto mode", wantPlanIn: "Plan: Write current date to date.txt"},
+	} {
+		t.Run(tc.fixture, func(t *testing.T) {
+			q := parseQuestionDialog(readPlanFixture(t, tc.fixture))
+			if q == nil {
+				t.Fatal("parseQuestionDialog = nil; want the live plan-approval menu")
+			}
+			if !strings.HasSuffix(q.Question, "Would you like to proceed?") || q.Question != question {
+				t.Errorf("Question = %q, want %q", q.Question, question)
+			}
+			if !slices.Equal(q.Choices, choices) {
+				t.Errorf("Choices = %q, want the drawn option labels in pane order %q", q.Choices, choices)
+			}
+			if !slices.Equal(q.Numbers, []int{1, 2, 3}) {
+				t.Errorf("Numbers = %v, want [1 2 3]", q.Numbers)
+			}
+			if q.Focused != tc.wantFocus {
+				t.Errorf("Focused = %q, want %q", q.Focused, tc.wantFocus)
+			}
+			if q.Header != "Ready to code?" {
+				t.Errorf("Header = %q, want Ready to code?", q.Header)
+			}
+			if q.Decline != 3 {
+				t.Errorf("Decline = %d, want 3 (the menu's last option)", q.Decline)
+			}
+			if len(q.Summary) != 1 || !strings.Contains(q.Summary[0], tc.wantPlanIn) {
+				t.Errorf("Summary = %q, want one entry holding %q", q.Summary, tc.wantPlanIn)
+			}
+			if !strings.HasPrefix(q.requestID(), "tmux-question-") {
+				t.Errorf("requestID = %q, want the tmux-question- prefix", q.requestID())
+			}
+		})
+	}
+}
+
+// The plan menu's request ID follows the plan, not the pane: repeated reads
+// of one capture, the same menu rewrapped at another width, and a cursor move
+// all keep it, while a revised plan (the plan text edited) moves it, so a
+// respond aimed at an old plan cannot answer a new one.
+func TestPlanApproval_RequestIDStable(t *testing.T) {
+	idOf := func(lines []string) string {
+		t.Helper()
+		q := parseQuestionDialog(lines)
+		if q == nil {
+			t.Fatalf("parseQuestionDialog = nil for a live plan menu:\n%s", strings.Join(lines, "\n"))
+		}
+		return q.requestID()
+	}
+	narrow := readPlanFixture(t, "plan-2.1.328-80x40.txt")
+	wide := readPlanFixture(t, "plan-2.1.328-160x40.txt")
+	id := idOf(narrow)
+	if again := idOf(readPlanFixture(t, "plan-2.1.328-80x40.txt")); again != id {
+		t.Errorf("request ID moved between two reads of one capture: %q vs %q", id, again)
+	}
+	if rewrapped := idOf(wide); rewrapped != id {
+		t.Errorf("request ID moved with the pane width: %q (80 cols) vs %q (160 cols)", id, rewrapped)
+	}
+	refocused := readPlanFixture(t, "plan-2.1.328-focus-input-80x40.txt")
+	if moved := idOf(refocused); moved != id {
+		t.Errorf("request ID moved with the cursor: %q vs %q", id, moved)
+	}
+
+	revised := slices.Clone(narrow)
+	i := slices.Index(revised, "   Plan: Write current date to date.txt")
+	if i < 0 {
+		t.Fatal("fixture lost its plan line")
+	}
+	revised[i] = "   Plan: Write yesterday's date to date.txt"
+	if edited := idOf(revised); edited == id {
+		t.Errorf("request ID %q did not move when the plan was revised", id)
+	}
+}

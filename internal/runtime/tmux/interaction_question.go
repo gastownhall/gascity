@@ -134,15 +134,23 @@ type parsedQuestion struct {
 	// TerminalOnly, when set, says why an option's number key does not
 	// answer the page: it is answered in the terminal instead.
 	TerminalOnly string
+	// Decline is the option number that turns a plan-approval menu down —
+	// its last option — or 0 on a page whose options all act, where
+	// Respond picks by number as drawn.
+	Decline int
 }
 
 // parseQuestionDialog returns the open AskUserQuestion dialog the pane lines
-// show — its question page or its review page — or nil when they show none.
+// show — its question page, its review page, or a plan-approval menu — or nil
+// when they show none.
 func parseQuestionDialog(lines []string) *parsedQuestion {
 	if q := parseQuestionPage(lines); q != nil {
 		return q
 	}
-	return parseReviewPage(lines)
+	if q := parseReviewPage(lines); q != nil {
+		return q
+	}
+	return parsePlanApproval(lines)
 }
 
 // parseQuestionPage returns the question dialog whose select footer is the
