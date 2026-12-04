@@ -69,7 +69,7 @@ func TestCheckStability_RateLimitScreen_DoesNotCountAsCrash(t *testing.T) {
 	if err != nil {
 		t.Fatalf("quarantined_until parse: %v", err)
 	}
-	if want := now.Add(defaultRateLimitQuarantineDuration); !qUntil.Equal(want) {
+	if want := rateLimitQuarantineAt(t, session.ID, now); !qUntil.Equal(want) {
 		t.Errorf("quarantined_until = %s, want %s", qUntil.Format(time.RFC3339), want.Format(time.RFC3339))
 	}
 
@@ -89,6 +89,57 @@ func TestCheckStability_RateLimitScreen_DoesNotCountAsCrash(t *testing.T) {
 	if session.Metadata["last_woke_at"] != "" {
 		t.Error("last_woke_at should be cleared after rate-limit detection")
 	}
+}
+
+// TestRateLimitQuarantineSpreadsSessionsLimitedOnOneTick pins #3279: sessions
+// rate-limited on the same tick leave quarantine at distinct instants, none
+// sooner than defaultRateLimitQuarantineDuration and none later than twice
+// it, the same from the reconciler arm and legacy's write, and stable for one
+// session and tick.
+func TestRateLimitQuarantineSpreadsSessionsLimitedOnOneTick(t *testing.T) {
+	now := time.Date(2026, 6, 9, 21, 39, 0, 0, time.UTC)
+	floor := now.Add(defaultRateLimitQuarantineDuration)
+	ceil := floor.Add(defaultRateLimitQuarantineDuration)
+	distinct := map[string]bool{}
+	for _, id := range []string{"gc-1", "gc-2", "gc-3", "gc-4", "gc-5", "gc-6", "gc-7", "gc-8"} {
+		_, class := rateLimitQuarantine(sessionpkg.Info{ID: id}, now)
+		got := class.Get("quarantined_until")
+		until, err := time.Parse(time.RFC3339, got)
+		if err != nil {
+			t.Fatalf("%s: quarantined_until %q: %v", id, got, err)
+		}
+		if until.Before(floor) || !until.Before(ceil) {
+			t.Errorf("%s: quarantined_until %s, want in [%s, %s)", id, got, floor.Format(time.RFC3339), ceil.Format(time.RFC3339))
+		}
+		if _, again := rateLimitQuarantine(sessionpkg.Info{ID: id}, now); again.Get("quarantined_until") != got {
+			t.Errorf("%s: a second write on the same tick moved quarantined_until from %s to %s", id, got, again.Get("quarantined_until"))
+		}
+		store := newTestStore()
+		session := makeBead(id, nil)
+		if _, err := recordRateLimitQuarantine(seedSessionInfo(session), sessionFrontDoor(store), &clock.Fake{Time: now}); err != nil {
+			t.Fatalf("%s: recordRateLimitQuarantine: %v", id, err)
+		}
+		syncBeadFromStore(&session, store)
+		if legacy := session.Metadata["quarantined_until"]; legacy != got {
+			t.Errorf("%s: legacy quarantined_until %s, reconciler arm %s", id, legacy, got)
+		}
+		distinct[got] = true
+	}
+	if len(distinct) != 8 {
+		t.Errorf("8 sessions rate-limited at %s leave quarantine at %d distinct instants, want 8: %v", now.Format(time.RFC3339), len(distinct), distinct)
+	}
+}
+
+// rateLimitQuarantineAt is the quarantined_until the rate-limit quarantine
+// writes for session id limited at now.
+func rateLimitQuarantineAt(t *testing.T, id string, now time.Time) time.Time {
+	t.Helper()
+	_, class := rateLimitQuarantine(sessionpkg.Info{ID: id}, now)
+	until, err := time.Parse(time.RFC3339, class.Get("quarantined_until"))
+	if err != nil {
+		t.Fatalf("%s: quarantined_until %q: %v", id, class.Get("quarantined_until"), err)
+	}
+	return until
 }
 
 func TestCheckStability_RateLimitPendingCreateClearsStartedAt(t *testing.T) {

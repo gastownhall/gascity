@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"maps"
 	"os"
@@ -726,13 +727,36 @@ func clearLastWokeAt(info sessionpkg.Info, sessFront *sessionpkg.Store) sessionp
 // (ApplyPatchInfo leaves the snapshot pinned to the rejected write).
 func recordRateLimitQuarantine(info sessionpkg.Info, sessFront *sessionpkg.Store, clk clock.Clock) (sessionpkg.Info, error) {
 	now := clk.Now()
-	batch := sessionpkg.ExtendQuarantine(info, now.Add(defaultRateLimitQuarantineDuration), now).Into(info.ID, sessionpkg.RateLimitQuarantinePatch())
+	batch := sessionpkg.ExtendQuarantine(info, rateLimitQuarantineUntil(info.ID, now), now).Into(info.ID, sessionpkg.RateLimitQuarantinePatch())
 	next, err := sessFront.ApplyPatchInfo(info, batch)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "recordRateLimitQuarantine: SetMetadataBatch %s: %v\n", info.ID, err) //nolint:errcheck
 		return info, err
 	}
 	return next, nil
+}
+
+// rateLimitQuarantineUntil is a rate-limited session's wake instant: the
+// defaultRateLimitQuarantineDuration floor plus a deterministic per-session
+// offset in [0, rateLimitQuarantineJitter), so sessions limited on the same
+// tick wake at distinct instants (#3279).
+func rateLimitQuarantineUntil(sessionID string, now time.Time) time.Time {
+	return now.Add(defaultRateLimitQuarantineDuration + deterministicFullJitter(sessionID, now, rateLimitQuarantineJitter))
+}
+
+// deterministicFullJitter returns a duration in [0, spread) derived from
+// (key, now) with FNV-1a, the idiom of deterministicMaxSessionAgeOffset: stable
+// for one session and tick, different across sessions, with no shared RNG.
+// spread <= 0 returns 0.
+func deterministicFullJitter(key string, now time.Time, spread time.Duration) time.Duration {
+	if spread <= 0 {
+		return 0
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(key))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(now.UTC().Format(time.RFC3339Nano)))
+	return time.Duration(h.Sum64() % uint64(spread))
 }
 
 // providerTerminalErrorPatch is the terminal-provider-error health/sleep

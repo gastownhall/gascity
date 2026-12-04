@@ -8489,7 +8489,7 @@ func TestExecutePreparedStartWave_RateLimitStartupDeathQuarantinesWithoutWakeFai
 	if err != nil {
 		t.Fatalf("quarantined_until parse: %v", err)
 	}
-	if want := clk.Now().Add(defaultRateLimitQuarantineDuration); !qUntil.Equal(want) {
+	if want := rateLimitQuarantineAt(t, got.ID, clk.Now()); !qUntil.Equal(want) {
 		t.Fatalf("quarantined_until = %s, want %s", qUntil.Format(time.RFC3339), want.Format(time.RFC3339))
 	}
 }
