@@ -137,12 +137,16 @@ type parsedQuestion struct {
 }
 
 // parseQuestionDialog returns the open AskUserQuestion dialog the pane lines
-// show — its question page or its review page — or nil when they show none.
+// show — its question page or its review page — or the plan-approval menu
+// (parsePlanApproval), or nil when they show none.
 func parseQuestionDialog(lines []string) *parsedQuestion {
 	if q := parseQuestionPage(lines); q != nil {
 		return q
 	}
-	return parseReviewPage(lines)
+	if q := parseReviewPage(lines); q != nil {
+		return q
+	}
+	return parsePlanApproval(lines)
 }
 
 // parseQuestionPage returns the question dialog whose select footer is the

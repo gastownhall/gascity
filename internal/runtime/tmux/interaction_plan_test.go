@@ -1,0 +1,153 @@
+package tmux
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// The captures under testdata/claude-plan are real panes of Claude Code's
+// plan-approval menu (the menu ExitPlanMode opens), taken with
+// `tmux -L gc-plan-capture capture-pane -p -S -120` from a scratch project on
+// a private tmux server, Claude Code running with --permission-mode plan and
+// trailing spaces stripped. Provenance, per file:
+//   - plan-2.1.328-80x40.txt: Claude Code 2.1.328 at 80x40, the menu as it
+//     opens, the cursor on option 1; the question wraps onto two rows and the
+//     editor footer's plan path onto a second row.
+//   - plan-2.1.328-80x40-focus-input.txt: the same menu after Down Down, the
+//     cursor on the input row, which draws its placeholder.
+//   - plan-2.1.328-160x40.txt: the same menu after resizing the window to 160
+//     columns: the question, the plan and the footer fit one row each.
+//   - plan-2.1.328-40x40.txt: resized to 40 columns: the question takes
+//     three rows, the input row's description two, at the label column, and
+//     the plan box scrolls (↓).
+//   - plan-2.1.328-34x40.txt, plan-2.1.328-30x40.txt: resized to 34 and 30
+//     columns, where "Yes, manually approve edits" (and at 30 "Yes, and use
+//     auto mode") wraps under its label, and the footer takes four and five
+//     rows.
+//   - plan-2.1.328-80x40-long-titled-rule.txt: a 70-step plan in the same
+//     session once Claude Code had named it: the plan box scrolls in place,
+//     and the session's titled rule is the pane's last row, under the footer.
+//   - plan-2.1.327-80x40.txt: Claude Code 2.1.327 at 80x40, the menu as it
+//     opens.
+//   - after-decline-2.1.328-80x40.txt: the 80x40 pane after Escape: the plan
+//     stays in the transcript above the idle composer.
+//   - after-approve-2.1.328-80x40.txt: the pane after option 2 was typed on a
+//     second menu: "Approved Claude's plan" and the agent at work.
+//
+// Every menu reads "Tell Claude what to change", the input row's placeholder,
+// for the row Claude Code's bundle labels "No, keep planning".
+func readPlanFixture(t *testing.T, name string) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "claude-plan", name))
+	if err != nil {
+		t.Fatalf("reading fixture %s: %v", name, err)
+	}
+	return strings.Split(strings.ReplaceAll(string(data), "\r", ""), "\n")
+}
+
+// planPane is the fixture name as the pane text a capture returns.
+func planPane(t *testing.T, name string) string {
+	t.Helper()
+	return strings.Join(readPlanFixture(t, name), "\n") + "\n"
+}
+
+const (
+	wantPlanQuestion = "Claude has written up a plan and is ready to execute. Would you like to proceed?"
+	wantPlanHeader   = "Ready to code?"
+	wantPlanDecline  = "Tell Claude what to change"
+)
+
+// wantPlanChoices are the option labels every captured menu draws, in pane order.
+var wantPlanChoices = []string{"Yes, and use auto mode", "Yes, manually approve edits", wantPlanDecline}
+
+// Every live capture of the plan menu parses to a question page: the
+// question, the drawn labels in pane order, the focused row and the frame's
+// title as its header.
+func TestParsePlanApproval_Fixtures(t *testing.T) {
+	for _, tc := range []struct {
+		fixture     string
+		wantFocused string
+	}{
+		{"plan-2.1.328-80x40.txt", wantPlanChoices[0]},
+		{"plan-2.1.328-80x40-focus-input.txt", wantPlanDecline},
+		{"plan-2.1.328-160x40.txt", wantPlanChoices[0]},
+		{"plan-2.1.328-80x40-long-titled-rule.txt", wantPlanChoices[0]},
+		{"plan-2.1.327-80x40.txt", wantPlanChoices[0]},
+	} {
+		t.Run(tc.fixture, func(t *testing.T) {
+			q := parseQuestionDialog(readPlanFixture(t, tc.fixture))
+			if q == nil {
+				t.Fatal("parseQuestionDialog = nil, want the plan-approval menu")
+			}
+			if q.Question != wantPlanQuestion {
+				t.Errorf("Question = %q, want %q", q.Question, wantPlanQuestion)
+			}
+			if !slices.Equal(q.Choices, wantPlanChoices) {
+				t.Errorf("Choices = %q, want %q", q.Choices, wantPlanChoices)
+			}
+			if !slices.Equal(q.Numbers, []int{1, 2, 3}) {
+				t.Errorf("Numbers = %v, want [1 2 3]", q.Numbers)
+			}
+			if q.Focused != tc.wantFocused {
+				t.Errorf("Focused = %q, want %q", q.Focused, tc.wantFocused)
+			}
+			if q.Header != wantPlanHeader {
+				t.Errorf("Header = %q, want %q", q.Header, wantPlanHeader)
+			}
+			if q.TerminalOnly != "" {
+				t.Errorf("TerminalOnly = %q; an option's key answers the plan menu", q.TerminalOnly)
+			}
+
+			tm, _ := questionTmux(planPane(t, tc.fixture))
+			pending, err := (&Provider{tm: tm}).Pending("plan")
+			if err != nil || pending == nil {
+				t.Fatalf("Pending = %+v, %v; want the plan menu", pending, err)
+			}
+			if pending.Kind != "question" || !strings.HasSuffix(pending.Prompt, "Would you like to proceed?") {
+				t.Errorf("Pending Kind, Prompt = %q, %q; want a question ending in the menu's question", pending.Kind, pending.Prompt)
+			}
+			if !slices.Equal(pending.Options, wantPlanChoices) {
+				t.Errorf("Pending Options = %q, want %q", pending.Options, wantPlanChoices)
+			}
+		})
+	}
+}
+
+// The request ID names the menu and the plan it approves: the same on every
+// read and at every width that draws the whole plan, whichever row has the
+// cursor, and another one for another plan, so a response aimed at one plan
+// cannot approve a revised one.
+func TestPlanApproval_RequestIDStable(t *testing.T) {
+	pendingID := func(t *testing.T, pane string) string {
+		t.Helper()
+		tm, _ := questionTmux(pane)
+		pending, err := (&Provider{tm: tm}).Pending("plan")
+		if err != nil || pending == nil {
+			t.Fatalf("Pending = %+v, %v; want the plan menu", pending, err)
+		}
+		return pending.RequestID
+	}
+	narrow := planPane(t, "plan-2.1.328-80x40.txt")
+	id := pendingID(t, narrow)
+	if again := pendingID(t, narrow); again != id {
+		t.Errorf("RequestID changed between reads: %q then %q", id, again)
+	}
+	for _, fixture := range []string{"plan-2.1.328-160x40.txt", "plan-2.1.328-80x40-focus-input.txt"} {
+		if got := pendingID(t, planPane(t, fixture)); got != id {
+			t.Errorf("%s RequestID = %q, want %q (the 80-column menu's)", fixture, got, id)
+		}
+	}
+	revised := strings.Replace(narrow, "2. Write it to date.txt", "2. Append it to date.txt", 1)
+	if revised == narrow {
+		t.Fatal("the fixture no longer holds the plan line the test edits")
+	}
+	if got := pendingID(t, revised); got == id {
+		t.Errorf("a revised plan kept RequestID %q; a response to the old plan would approve it", got)
+	}
+	if got := pendingID(t, planPane(t, "plan-2.1.328-80x40-long-titled-rule.txt")); got == id {
+		t.Errorf("another plan kept RequestID %q", got)
+	}
+}

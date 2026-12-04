@@ -719,7 +719,8 @@ func (d *approvalDedup) clear(session string) {
 // ---------------------------------------------------------------------------
 
 // Pending checks the tmux pane for an active Claude Code approval prompt,
-// Codex approval overlay or AskUserQuestion dialog (Kind "question"). A
+// Codex approval overlay, or AskUserQuestion dialog or plan-approval menu
+// (Kind "question"). A
 // question's Prompt is its question text, bounded, and its Options are the
 // labels Respond picks with action QuestionSelectAction: none on a page an
 // option's key does not answer (multi-select, option previews), which is
@@ -821,7 +822,8 @@ func approvalOptionLabels(approval *parsedApproval) []string {
 }
 
 // checkNoApprovalPrompt returns an error wrapping runtime.ErrPendingInteraction
-// when the pane is showing a permission prompt or an AskUserQuestion dialog.
+// when the pane is showing a permission prompt, an AskUserQuestion dialog or
+// a plan-approval menu.
 // Text typed into either would be read as menu input — Enter picks the
 // highlighted option and a digit picks that option — so delivery paths call
 // this before sending any text. Capture failures are returned as-is for the
