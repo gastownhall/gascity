@@ -286,7 +286,8 @@ func TestListPublishTargets_AmbiguousSelectorIsExactOnly(t *testing.T) {
 }
 
 // errOnSelectorDirectory delegates to another directory but returns err for
-// one selector, modeling a directory whose name lookup is ambiguous.
+// one selector, modeling a per-selector failure: an ambiguous name lookup or
+// a backend error keyed to that selector.
 type errOnSelectorDirectory struct {
 	delegate session.AddressDirectory
 	selector string
