@@ -212,6 +212,26 @@ func dispatchQueuedNudges(queue nudgeQueueHandle, cityPath string, cfg *config.C
 			logNudgeDispatchSkip(debugOut, "kill-pending", target.agentKey(), target.sessionName, "")
 			continue
 		}
+		var ackFront *sessionpkg.Store
+		if sessStore != nil {
+			ackFront = sessionFrontDoor(sessStore)
+		}
+		acked, err := nudgeTargetDrainAcked(target, ackFront, sp)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			skipCounts["drain-ack-error"]++
+			logNudgeDispatchSkip(debugOut, "drain-ack-error", target.agentKey(), target.sessionName, err.Error())
+			continue
+		}
+		if acked {
+			// As with kill-pending, leave the item queued for a later
+			// incarnation instead of acknowledging delivery to the dying one.
+			skipCounts["drain-acked"]++
+			logNudgeDispatchSkip(debugOut, "drain-acked", target.agentKey(), target.sessionName, "")
+			continue
+		}
 		obs, err := workerObserveNudgeTarget(target, sessStore, sp)
 		if err != nil {
 			if firstErr == nil {
