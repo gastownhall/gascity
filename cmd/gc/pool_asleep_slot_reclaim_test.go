@@ -146,6 +146,17 @@ func withRuntime(sp func(*runtime.Fake) runtime.Provider) asleepSlotOption {
 	return func(e *asleepSlotEnv) { e.cr.sp = sp(e.fake) }
 }
 
+// startup runs the controller's boot reconcile.
+func (e *asleepSlotEnv) startup() {
+	e.t.Helper()
+	if !e.cr.startupReconcile(context.Background()) {
+		e.t.Fatal("startup reconcile did not complete")
+	}
+	if !e.cr.waitForAsyncStarts() {
+		e.t.Fatal("boot reconcile's async session starts did not finish")
+	}
+}
+
 // tick runs one steady patrol tick through the production legacy phases.
 func (e *asleepSlotEnv) tick() {
 	e.t.Helper()
@@ -387,6 +398,29 @@ func TestPoolAsleepSlotReclaimLegacyLivenessErrorKeepsSlot(t *testing.T) {
 			t.Fatalf("%s: liveness_error = %q, want it to name %q", tick, msg, runtime.ErrRuntimeUnavailable)
 		}
 	}
+}
+
+// TestPoolAsleepSlotReclaimLegacyBootDefersClose covers AC-5: the boot
+// reconcile defers every close, then the first steady tick closes the asleep
+// row and the second creates a fresh slot-1 session.
+func TestPoolAsleepSlotReclaimLegacyBootDefersClose(t *testing.T) {
+	e := newAsleepSlotEnv(t, nil)
+	e.startup()
+	if got := e.rowBead(); got.Status == "closed" {
+		t.Fatalf("boot: slot-1 row closed (close_reason=%q), want boot to close nothing", got.Metadata["close_reason"])
+	}
+	e.requireFreshCreates("boot", 0)
+	for _, d := range e.closeOrphanDecisions() {
+		if d.OutcomeCode == TraceOutcomeClosed {
+			t.Fatalf("boot: recorded a close-orphan %q decision", d.OutcomeCode)
+		}
+	}
+
+	e.tick()
+	e.requireFreedUndesired("tick 1")
+	e.requireFreshCreates("tick 1", 0)
+	e.tick()
+	e.requireFreshCreates("tick 2", 1)
 }
 
 // TestPoolAsleepSlotReclaimV2CloseThenCreate covers AC-3: on the v2
