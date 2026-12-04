@@ -243,3 +243,118 @@ func TestParsePlanApproval_Wraps(t *testing.T) {
 		})
 	}
 }
+
+// planAnswerExecutor serves before to every capture until a key reaches the
+// pane — a typed key (send-keys -l) or a named one such as Escape, not the
+// copy-mode exit — and after from then on. It records each key-sending call.
+type planAnswerExecutor struct {
+	paneExecutor
+	after string
+	sent  [][]string
+}
+
+func (e *planAnswerExecutor) execute(args []string) (string, error) {
+	if sendsKeys(args) && !slices.Contains(args, "-X") {
+		e.sent = append(e.sent, slices.Clone(args))
+		e.pane = e.after
+	}
+	return e.paneExecutor.execute(args)
+}
+
+func (e *planAnswerExecutor) executeCtx(_ context.Context, args []string) (string, error) {
+	return e.execute(args)
+}
+
+// planPendingID returns the RequestID Pending reports for pane.
+func planPendingID(t *testing.T, pane string) string {
+	t.Helper()
+	tm, _ := questionTmux(pane)
+	pending, err := (&Provider{tm: tm}).Pending("plan")
+	if err != nil || pending == nil {
+		t.Fatalf("Pending = %+v, %v; want the plan menu", pending, err)
+	}
+	return pending.RequestID
+}
+
+// requireOneKey fails unless sent is one send-keys call to the agent pane
+// sending want, typed literally (-l) or as a named key, and no Enter.
+func requireOneKey(t *testing.T, sent [][]string, want string, literal bool) {
+	t.Helper()
+	keys := []string{want}
+	if literal {
+		keys = []string{"-l", want}
+	}
+	if len(sent) == 1 {
+		call := sent[0]
+		i := slices.Index(call, "send-keys")
+		if i >= 0 && len(call) == i+3+len(keys) && call[i+1] == "-t" &&
+			strings.HasSuffix(call[i+2], "%1") && slices.Equal(call[i+3:], keys) {
+			return
+		}
+	}
+	t.Fatalf("keys sent = %q, want exactly one send-keys -t <agent pane> %q", sent, keys)
+}
+
+// Respond answers a "Yes" row of the plan menu, named by its label in any
+// case or by its number, with that row's digit, typed once and never with
+// Enter, and returns once the menu leaves the pane. A menu still showing at
+// the deadline is an error and gets no second key; a stale request or an
+// option the menu does not offer is refused before any key.
+func TestRespondQuestion_PlanMenu(t *testing.T) {
+	menu := planPane(t, "plan-2.1.328-80x40.txt")
+	approved := planPane(t, "after-approve-2.1.328-80x40.txt")
+	declined := planPane(t, "after-decline-2.1.328-80x40.txt")
+	id := planPendingID(t, menu)
+
+	t.Run("select a Yes row", func(t *testing.T) {
+		withFastRespondVerify(t, time.Second)
+		for _, tc := range []struct{ text, wantKey string }{
+			{"yes, MANUALLY approve edits", "2"},
+			{"  Yes, and use auto mode ", "1"},
+			{"2", "2"},
+		} {
+			ex := &planAnswerExecutor{paneExecutor: paneExecutor{pane: menu, inMode: "0"}, after: approved}
+			tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+			err := tm.Respond("plan", runtime.InteractionResponse{RequestID: id, Action: QuestionSelectAction, Text: tc.text})
+			if err != nil {
+				t.Fatalf("Respond(select %q) = %v, want nil", tc.text, err)
+			}
+			requireOneKey(t, ex.sent, tc.wantKey, true)
+		}
+	})
+
+	t.Run("menu still showing at the deadline", func(t *testing.T) {
+		withFastRespondVerify(t, 20*time.Millisecond)
+		ex := &planAnswerExecutor{paneExecutor: paneExecutor{pane: menu, inMode: "0"}, after: menu}
+		tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+		err := tm.Respond("plan", runtime.InteractionResponse{RequestID: id, Action: QuestionSelectAction, Text: "1"})
+		if err == nil || !strings.Contains(err.Error(), "still showed") {
+			t.Fatalf("Respond = %v, want the page-still-showed error", err)
+		}
+		requireOneKey(t, ex.sent, "1", true)
+	})
+
+	t.Run("refused before any key", func(t *testing.T) {
+		withFastRespondVerify(t, time.Second)
+		for _, tc := range []struct {
+			name, requestID, action, text string
+			want                          error
+		}{
+			{"stale request", "tmux-question-0123456789abcdef", QuestionSelectAction, "1", runtime.ErrInteractionGone},
+			{"unknown label", id, QuestionSelectAction, "Yes, and bypass permissions", runtime.ErrInteractionActionUnavailable},
+			{"no such number", id, QuestionSelectAction, "4", runtime.ErrInteractionActionUnavailable},
+			{"approve action", id, "approve", "", runtime.ErrInteractionActionUnavailable},
+		} {
+			ex := &planAnswerExecutor{paneExecutor: paneExecutor{pane: menu, inMode: "0"}, after: declined}
+			tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+			err := tm.Respond("plan", runtime.InteractionResponse{RequestID: tc.requestID, Action: tc.action, Text: tc.text})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("%s: Respond = %v, want %v", tc.name, err, tc.want)
+			}
+			requireNoKeys(t, ex.calls, false)
+		}
+	})
+}
+
+// The menu's last row is its input row, which Claude Code's menu declines
+// with Escape: its digit only focuses the input, where an empty submit does
