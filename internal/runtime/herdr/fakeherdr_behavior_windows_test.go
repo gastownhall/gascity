@@ -415,7 +415,6 @@ func (s fakeHerdrSpec) provider(argv []string, stdout, stderr io.Writer) int {
 		}
 	case "tab_create":
 		out(`{"result":{"tab":{"tab_id":"t1"},"root_pane":{"pane_id":"%5"}}}`)
-	// The script answers neither of these verbs: only Windows code calls them.
 	case "pane_get":
 		if has("pane_no_tab") {
 			out(`{"result":{"pane":{"pane_id":"` + name + `","workspace_id":"w1"}}}`)
