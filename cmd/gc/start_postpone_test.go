@@ -242,6 +242,55 @@ func TestExecutePlannedStarts_StartPostponedRestoresAsleepRowAndVetoesRetry(t *t
 	}
 }
 
+// The two declared waits stay distinct, one contrast driving the same guard,
+// endpoint and row shape through both: an exit-75 capacity refusal is
+// endpoint evidence (the breaker trips, the valve learns, a peer defers
+// behind the open endpoint), while an exit-81 postponement is the session's
+// own (nothing endpoint-wide moves, the peer starts). Pins exit 75's
+// behavior unchanged.
+func TestExecutePlannedStarts_Exit75StillTripsWhileExit81DoesNot(t *testing.T) {
+	cenv := newCapacityEnv(t, true, "c1", "c2")
+	c1 := cenv.pendingCreate(t, "c1", "e", nil)
+	cenv.sp.StartErrors["c1"] = capacityRefusal("c1", "native broker tunnel is not listening")
+	if woken := cenv.start(context.Background(), c1); woken != 0 {
+		t.Fatalf("capacity: woken = %d, want 0", woken)
+	}
+	if st := cenv.breakerStatus(capacityTestEndpoint); st.State != resilience.StateOpen || st.Trips != 1 {
+		t.Fatalf("capacity: breaker = %v trips=%d, want open after one refusal", st.State, st.Trips)
+	}
+	cenv.guard.mu.Lock()
+	endpoint := cenv.guard.endpoints[capacityTestEndpoint]
+	refusals := 0
+	if endpoint != nil {
+		refusals = len(endpoint.refusals)
+	}
+	cenv.guard.mu.Unlock()
+	if refusals != 1 {
+		t.Fatalf("capacity: refusal bookkeeping = %d, want the valve to learn", refusals)
+	}
+	c2 := cenv.pendingCreate(t, "c2", "e", nil)
+	if woken := cenv.start(context.Background(), cenv.refreshed(c2)); woken != 0 {
+		t.Fatalf("capacity: peer woken = %d, want 0 behind the open endpoint", woken)
+	}
+
+	post := newCapacityEnv(t, true, "p1", "p2")
+	p1 := post.pendingCreate(t, "p1", "e", nil)
+	post.sp.StartErrors["p1"] = startPostponement("p1", "waiting on the trust grant")
+	if woken := post.start(context.Background(), p1); woken != 0 {
+		t.Fatalf("postponement: woken = %d, want 0", woken)
+	}
+	if st := post.breakerStatus(capacityTestEndpoint); st.State != resilience.StateClosed || st.Trips != 0 {
+		t.Fatalf("postponement: breaker = %v trips=%d, want closed and never tripped", st.State, st.Trips)
+	}
+	p2 := post.pendingCreate(t, "p2", "e", nil)
+	if woken := post.start(context.Background(), post.refreshed(p2)); woken != 1 {
+		t.Fatalf("postponement: peer woken = %d, want 1 (the wait is not the endpoint's)", woken)
+	}
+	if !post.sp.IsRunning("p2") {
+		t.Fatal("postponement: the peer did not start")
+	}
+}
+
 // The wake gate: a session whose own launch command declared a wait holds
 // its relaunch — no start offered, no wake budget consumed (the budget goes
 // to a peer), no write to the row, no endpoint bookkeeping — until the
