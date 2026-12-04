@@ -400,3 +400,243 @@ func firstStreamEventFrame(body string) map[string]any {
 	}
 	return nil
 }
+
+// cityStreamFrame is one SSE frame of the city event stream.
+type cityStreamFrame struct {
+	Event string
+	ID    string
+	Data  string
+}
+
+// parseCityStreamFrames splits an SSE body into its complete frames, skipping
+// heartbeats.
+func parseCityStreamFrames(body string) []cityStreamFrame {
+	var frames []cityStreamFrame
+	var current cityStreamFrame
+	for _, line := range strings.Split(body, "\n") {
+		switch {
+		case line == "":
+			if current != (cityStreamFrame{}) && current.Event != "heartbeat" {
+				frames = append(frames, current)
+			}
+			current = cityStreamFrame{}
+		case strings.HasPrefix(line, "event: "):
+			current.Event = strings.TrimPrefix(line, "event: ")
+		case strings.HasPrefix(line, "id: "):
+			current.ID = strings.TrimPrefix(line, "id: ")
+		case strings.HasPrefix(line, "data: "):
+			current.Data = strings.TrimPrefix(line, "data: ")
+		}
+	}
+	return frames
+}
+
+// resumeCityEventStream opens the city stream with a resume cursor (query is
+// appended to the path, lastEventID sent as the header when set), records
+// recordAfter events once the stream committed, and returns the frames once
+// enough holds or the stream times out.
+func resumeCityEventStream(t *testing.T, state *fakeState, recorder events.Recorder, query, lastEventID string, recordAfter int, enough func([]cityStreamFrame) bool) []cityStreamFrame {
+	t.Helper()
+	mux := NewSupervisorMux(&singleStateResolver{state: state}, nil, false, "test", "", time.Now()).
+		WithAnyHostAllowed()
+	handler := mux.Handler()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet,
+		"/v0/city/"+state.cityName+"/events/stream"+query, nil).WithContext(ctx)
+	if lastEventID != "" {
+		req.Header.Set("Last-Event-ID", lastEventID)
+	}
+	rec := newStreamRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handler.ServeHTTP(rec, req)
+	}()
+
+	select {
+	case <-rec.flushed:
+	case <-ctx.Done():
+		t.Fatalf("stream never committed; body: %q", rec.body())
+	}
+	for i := range recordAfter {
+		recorder.Record(events.Event{Type: events.BeadUpdated, Actor: "test", Subject: fmt.Sprintf("new-%d", i)})
+	}
+	for !enough(parseCityStreamFrames(rec.body())) {
+		select {
+		case <-rec.flushed:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	cancel()
+	<-done
+	if code := rec.code(); code != http.StatusOK {
+		t.Fatalf("events/stream status = %d, want 200; body: %s", code, rec.body())
+	}
+	return parseCityStreamFrames(rec.body())
+}
+
+// TestCityEventStreamDoesNotSilentlyDropEventsForCursorAboveHead pins the
+// resume contract of GET /v0/city/{city}/events/stream when the client's
+// cursor cannot be honored: a cursor from an earlier incarnation of the log
+// (after_seq=50 against a log whose head is 2) must not make the stream drop
+// every new event without telling the client. The stream sends a
+// stream_reset frame that re-anchors the client at the head, then delivers the
+// events recorded after it committed.
+func TestCityEventStreamDoesNotSilentlyDropEventsForCursorAboveHead(t *testing.T) {
+	for _, tc := range []struct {
+		name, query, lastEventID string
+	}{
+		{name: "after_seq", query: "?after_seq=50"},
+		{name: "Last-Event-ID", lastEventID: "50"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := newFakeState(t)
+			state.cityName = "reborn-city"
+			recorder := newTestEventRecorder(t, state)
+			for i := range 2 {
+				recorder.Record(events.Event{Type: events.BeadUpdated, Actor: "test", Subject: fmt.Sprintf("old-%d", i)})
+			}
+
+			frames := resumeCityEventStream(t, state, recorder, tc.query, tc.lastEventID, 3, func(f []cityStreamFrame) bool {
+				return len(f) >= 4
+			})
+			if len(frames) < 4 {
+				t.Fatalf("resumed at cursor 50 with head 2; 3 new events (seq 3-5) were recorded but the stream delivered %d frames, want a stream_reset and 3 events: %+v", len(frames), frames)
+			}
+			reset := frames[0]
+			if reset.Event != "stream_reset" || reset.ID != "2" {
+				t.Fatalf("first frame = %+v, want event stream_reset with id 2", reset)
+			}
+			const wantData = `{"reason":"cursor_ahead","requested_seq":50,"resume_seq":2,"head_seq":2}`
+			if reset.Data != wantData {
+				t.Fatalf("stream_reset data = %s, want %s", reset.Data, wantData)
+			}
+			for i, want := range []string{"3", "4", "5"} {
+				f := frames[i+1]
+				if f.Event != "event" || f.ID != want {
+					t.Fatalf("frame %d = %+v, want event frame id %s", i+1, f, want)
+				}
+			}
+		})
+	}
+}
+
+// TestCityEventStreamNoResetForHonorableCursor pins that a cursor the log can
+// honor resumes exactly as before stream_reset existed: no reset frame, and
+// the same seqs and SSE ids.
+func TestCityEventStreamNoResetForHonorableCursor(t *testing.T) {
+	for _, tc := range []struct {
+		name, query string
+		want        []string
+	}{
+		{name: "cursor equal to head", query: "?after_seq=2", want: []string{"3", "4", "5"}},
+		{name: "cursor below head", query: "?after_seq=1", want: []string{"2", "3", "4", "5"}},
+		{name: "cursor zero replays history", query: "?after_seq=0", want: []string{"1", "2", "3", "4", "5"}},
+		{name: "head-start", query: "", want: []string{"3", "4", "5"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := newFakeState(t)
+			recorder := newTestEventRecorder(t, state)
+			for i := range 2 {
+				recorder.Record(events.Event{Type: events.BeadUpdated, Actor: "test", Subject: fmt.Sprintf("old-%d", i)})
+			}
+			frames := resumeCityEventStream(t, state, recorder, tc.query, "", 3, func(f []cityStreamFrame) bool {
+				return len(f) >= len(tc.want)
+			})
+			var ids []string
+			for _, f := range frames {
+				if f.Event != "event" {
+					t.Fatalf("unexpected %s frame for an honorable cursor: %+v", f.Event, f)
+				}
+				ids = append(ids, f.ID)
+			}
+			if strings.Join(ids, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("event ids = %v, want %v", ids, tc.want)
+			}
+		})
+	}
+}
+
+// latestSeqFailingProvider is an event provider whose LatestSeq fails while
+// Watch still works, and which reports whether Watch was called.
+type latestSeqFailingProvider struct {
+	events.Provider
+	mu      sync.Mutex
+	watched bool
+}
+
+func (p *latestSeqFailingProvider) LatestSeq() (uint64, error) {
+	return 0, fmt.Errorf("latest seq unavailable")
+}
+
+func (p *latestSeqFailingProvider) Watch(ctx context.Context, afterSeq uint64) (events.Watcher, error) {
+	p.mu.Lock()
+	p.watched = true
+	p.mu.Unlock()
+	return p.Provider.Watch(ctx, afterSeq)
+}
+
+func (p *latestSeqFailingProvider) wasWatched() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.watched
+}
+
+// A resume cursor the stream cannot check against the log's head fails closed,
+// like the head-start path: the stream ends without watching or sending
+// anything, rather than falling back to the unchecked cursor.
+func TestCityEventStreamResumeFailsClosedWhenHeadUnreadable(t *testing.T) {
+	state := newFakeState(t)
+	prov := &latestSeqFailingProvider{Provider: events.NewFake()}
+	state.eventProv = prov
+
+	mux := NewSupervisorMux(&singleStateResolver{state: state}, nil, false, "test", "", time.Now()).
+		WithAnyHostAllowed()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet,
+		"/v0/city/"+state.cityName+"/events/stream?after_seq=50", nil).WithContext(ctx)
+	rec := newStreamRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mux.Handler().ServeHTTP(rec, req)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		<-done
+		t.Fatalf("stream stayed open although the log's head could not be read; body: %q", rec.body())
+	}
+	if prov.wasWatched() {
+		t.Fatal("stream watched the log with an unchecked resume cursor")
+	}
+	if frames := parseCityStreamFrames(rec.body()); len(frames) != 0 {
+		t.Fatalf("stream sent frames after failing closed: %+v", frames)
+	}
+}
+
+// A cursor against an empty log resets to seq 0: the reset frame carries no
+// id line (as no frame with seq 0 does), and the log's first event follows.
+func TestCityEventStreamResetEmptyLog(t *testing.T) {
+	state := newFakeState(t)
+	recorder := newTestEventRecorder(t, state)
+	frames := resumeCityEventStream(t, state, recorder, "?after_seq=5", "", 1, func(f []cityStreamFrame) bool {
+		return len(f) >= 2
+	})
+	if len(frames) < 2 {
+		t.Fatalf("frames = %+v, want a stream_reset then event 1", frames)
+	}
+	const wantData = `{"reason":"cursor_ahead","requested_seq":5,"resume_seq":0,"head_seq":0}`
+	if f := frames[0]; f.Event != "stream_reset" || f.ID != "" || f.Data != wantData {
+		t.Fatalf("first frame = %+v, want stream_reset with no id and data %s", f, wantData)
+	}
+	if f := frames[1]; f.Event != "event" || f.ID != "1" {
+		t.Fatalf("second frame = %+v, want event 1", f)
+	}
+}
