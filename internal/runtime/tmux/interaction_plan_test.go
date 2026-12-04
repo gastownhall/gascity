@@ -211,3 +211,35 @@ func TestNudgeNow_RefusesToTypeIntoPlanMenu(t *testing.T) {
 		})
 	}
 }
+
+// A question or label the pane wrapped is reported whole, and the input
+// row's description, drawn at its label column, is folded into no label,
+// however the width places it.
+func TestParsePlanApproval_Wraps(t *testing.T) {
+	for _, fixture := range []string{
+		"plan-2.1.328-40x40.txt",
+		"plan-2.1.328-34x40.txt",
+		"plan-2.1.328-30x40.txt",
+	} {
+		t.Run(fixture, func(t *testing.T) {
+			q := parseQuestionDialog(readPlanFixture(t, fixture))
+			if q == nil {
+				t.Fatal("parseQuestionDialog = nil, want the plan-approval menu")
+			}
+			if q.Question != wantPlanQuestion {
+				t.Errorf("Question = %q, want %q", q.Question, wantPlanQuestion)
+			}
+			if !slices.Equal(q.Choices, wantPlanChoices) {
+				t.Errorf("Choices = %q, want %q", q.Choices, wantPlanChoices)
+			}
+			tm, _ := questionTmux(planPane(t, fixture))
+			pending, err := (&Provider{tm: tm}).Pending("plan")
+			if err != nil || pending == nil {
+				t.Fatalf("Pending = %+v, %v; want the plan menu", pending, err)
+			}
+			if pending.Prompt != wantPlanQuestion || !slices.Equal(pending.Options, wantPlanChoices) {
+				t.Errorf("Pending Prompt, Options = %q, %q; want %q, %q", pending.Prompt, pending.Options, wantPlanQuestion, wantPlanChoices)
+			}
+		})
+	}
+}
