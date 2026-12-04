@@ -2437,7 +2437,16 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		// A route-only child is re-routed without a formula, so only a launch
 		// is held back.
 		if holdGuard && !routeOnly {
-			if hold := batchChildHold(querier, listedHolds, child.ID); hold != "" {
+			hold, err := batchChildHold(querier, deps.StoreRef, listedHolds[child.ID], child.ID)
+			if err != nil {
+				childResult.fail(err)
+				batchResult.Children = append(batchResult.Children, childResult)
+				childErrors = append(childErrors, err)
+				telemetry.RecordSling(context.Background(), a.QualifiedName(), TargetType(&a), batchMethod, err)
+				failed++
+				continue
+			}
+			if hold != "" {
 				skips.skipHeld(&childResult, hold)
 				batchResult.BeadWarnings = append(batchResult.BeadWarnings, dispatchHoldWarning(child.ID, hold))
 				batchResult.Children = append(batchResult.Children, childResult)
