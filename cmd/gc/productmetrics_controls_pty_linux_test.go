@@ -62,7 +62,7 @@ func productMetricsControlPTYPeerUnsupported(errno syscall.Errno) bool {
 // without the ioctl falls back to opening /dev/pts/<number>.
 func openProductMetricsControlPTYPeer(master *os.File, number uint32) (*os.File, error) {
 	name := "/dev/pts/" + strconv.FormatUint(uint64(number), 10)
-	fd, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), unix.TIOCGPTPEER, uintptr(syscall.O_RDWR|syscall.O_NOCTTY))
+	fd, _, errno := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), unix.TIOCGPTPEER, uintptr(syscall.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC))
 	if errno == 0 {
 		return os.NewFile(fd, name), nil
 	}
@@ -139,6 +139,27 @@ func TestProductMetricsControlPTYPeer(t *testing.T) {
 		}
 		defer func() { _ = terminal.Close() }()
 		assertProductMetricsControlPTYRoundTrip(t, master, terminal)
+	})
+
+	t.Run("peer descriptor is close-on-exec", func(t *testing.T) {
+		master, number := newProductMetricsControlPTYMaster(t)
+		if !productMetricsControlPTYPeerIoctlWorks(t, master) {
+			t.Skip("kernel has no TIOCGPTPEER; the path fallback opens with close-on-exec")
+		}
+		terminal, err := openProductMetricsControlPTYPeer(master, number)
+		if err != nil {
+			t.Fatalf("open peer: %v", err)
+		}
+		defer func() { _ = terminal.Close() }()
+		// An inheritable slave reaches every child exec'd meanwhile and can hold
+		// the master open past Wait, so the reader never sees EIO.
+		flags, err := unix.FcntlInt(terminal.Fd(), unix.F_GETFD, 0)
+		if err != nil {
+			t.Fatalf("F_GETFD on peer: %v", err)
+		}
+		if flags&unix.FD_CLOEXEC == 0 {
+			t.Fatalf("peer descriptor flags = %#x, want FD_CLOEXEC set", flags)
+		}
 	})
 
 	t.Run("falls back to the slave path when the master cannot answer TIOCGPTPEER", func(t *testing.T) {
