@@ -2606,6 +2606,7 @@ go_test(
         "stage1_plan_test.go",
         "start_deferral_memo_test.go",
         "start_gate_classification_test.go",
+        "start_postpone_test.go",
         "start_output_test.go",
         "startup_delivered_flag_comment_test.go",
         "startup_health_backoff_test.go",
