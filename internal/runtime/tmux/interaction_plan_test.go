@@ -173,6 +173,47 @@ func TestParsePlanApproval_Wraps(t *testing.T) {
 	}
 }
 
+// A plan-approval menu in history is not a pending one: once answered or
+// declined, the frame scrolls up over the composer, and a pane holding it
+// that way — after approving (auto mode banner, composer), after declining
+// (rejected plan quoted, composer), or the live menu with a composer drawn
+// under it — parses to no question, and delivery into it is not refused.
+func TestParsePlanApproval_MustBeLive(t *testing.T) {
+	live := readPlanFixture(t, "plan-2.1.328-80x40.txt")
+	withComposer := strings.Join(live, "\n") + `
+────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts
+`
+	for _, tc := range []struct {
+		name    string
+		fixture string
+		lines   []string
+	}{
+		{"after approving", "plan-2.1.328-after-approve-80x40.txt", nil},
+		{"after declining", "plan-2.1.328-after-decline-80x40.txt", nil},
+		{"composer under the menu", "", strings.Split(withComposer, "\n")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := tc.lines
+			if lines == nil {
+				lines = readPlanFixture(t, tc.fixture)
+			}
+			if q := parseQuestionDialog(lines); q != nil {
+				t.Fatalf("parseQuestionDialog = %+v, want nil: the menu is history, not a live question", q)
+			}
+		})
+	}
+
+	// A pane whose menu scrolled into history is delivered to as any idle
+	// pane is: the prompt guard does not refuse it.
+	fe := &fakeExecutor{agentPane: true, out: withComposer}
+	if err := (&Tmux{exec: fe}).checkNoApprovalPrompt("s"); err != nil {
+		t.Fatalf("checkNoApprovalPrompt = %v, want nil", err)
+	}
+}
+
 // planAnswerExecutor serves before to every capture until a key is sent — a
 // digit typed with -l, or the named Escape the decline row takes — and after
 // from then on: the pane the key moved the menu to, or the same pane for a
