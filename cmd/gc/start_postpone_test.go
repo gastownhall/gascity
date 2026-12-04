@@ -184,7 +184,7 @@ func TestCommitStartResult_StartPostponedRestoresWithoutFailureAccounting(t *tes
 					t.Errorf("%s = %q after the postponement, want the pre-wake %q", key, got.Metadata[key], before.Metadata[key])
 				}
 			}
-			requireNoStartFailureAccounting(t, e, "s")
+			requireNoStartFailureAccounting(t, e)
 		})
 		t.Run(mode+"/pending create", func(t *testing.T) {
 			e := newCapacityEnv(t, true, "s")
@@ -202,7 +202,7 @@ func TestCommitStartResult_StartPostponedRestoresWithoutFailureAccounting(t *tes
 				t.Fatalf("wake_attempts=%q session_key=%q resume_failures=%q, want no wake-failure accrual, conversation reset or resume failure",
 					got.Metadata["wake_attempts"], got.Metadata["session_key"], got.Metadata["resume_failures"])
 			}
-			requireNoStartFailureAccounting(t, e, "s")
+			requireNoStartFailureAccounting(t, e)
 		})
 	}
 }
@@ -242,7 +242,7 @@ func TestCommitStartResult_StartPostponedWithoutGuardHoldsPendingCreate(t *testi
 	e.start(context.Background(), c)
 
 	requireHeldPendingCreate(t, e.bead(t, c.info.ID))
-	requireNoStartFailureAccounting(t, e, "s")
+	requireNoStartFailureAccounting(t, e)
 	recs := e.records(TraceSiteLifecycleStartPostponed)
 	if len(recs) != 1 {
 		t.Fatalf("start_postponed records = %d, want 1", len(recs))
@@ -252,10 +252,11 @@ func TestCommitStartResult_StartPostponedWithoutGuardHoldsPendingCreate(t *testi
 	}
 }
 
-// requireNoStartFailureAccounting fails when name's postponed start was
+// requireNoStartFailureAccounting fails when session s's postponed start was
 // committed as a failure or as an endpoint refusal.
-func requireNoStartFailureAccounting(t *testing.T, e *capacityEnv, name string) {
+func requireNoStartFailureAccounting(t *testing.T, e *capacityEnv) {
 	t.Helper()
+	const name = "s"
 	if n := startupHealthCount(t, e.store, name); n != 0 {
 		t.Fatalf("startup-health episode count = %d, want 0", n)
 	}
@@ -450,4 +451,40 @@ func TestStartPostponedIsPacedByTheRow(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Kills a postponement read as a resume failure: whatever the pane says, a
+// postponed resume is neither refused nor counted by the resume backstop.
+func TestStartResumeFailure_IgnoresStartPostponed(t *testing.T) {
+	err := startPostponement("s", "No conversation found with session ID: k-1")
+	if rf := startResumeFailure(true, true, "k-1", err, "No conversation found with session ID: k-1"); rf.refused || rf.counted {
+		t.Fatalf("startResumeFailure = %+v, want no resume failure for a postponement", rf)
+	}
+}
+
+// Kills a tmux-shaped postponement (a startup death too) taken by the
+// session manager's stale-key recovery: the legacy reconciler's start of an
+// asleep session holding a session key launches once and keeps its key,
+// with no conversation reset and no failure accounting.
+func TestCommitStartResult_TmuxStartPostponedKeepsSessionKey(t *testing.T) {
+	e := newCapacityEnv(t, true, "s")
+	c := asleepSession(t, e, map[string]string{"wake_attempts": "2"})
+	before := e.bead(t, c.info.ID)
+	if before.Metadata["session_key"] == "" {
+		t.Fatal("asleepSession holds no session key; the case needs one")
+	}
+	e.sp.StartErrors["s"] = startPostponement("s", "waiting for the workspace lease")
+
+	e.start(context.Background(), c)
+
+	if n := e.sp.CountCalls("Start", "s"); n != 1 {
+		t.Fatalf("provider Start calls = %d, want 1: no fresh-start retry", n)
+	}
+	got := e.bead(t, c.info.ID)
+	for _, key := range []string{"state", "session_key", "started_config_hash", "continuation_reset_pending", "continuation_epoch", "wake_attempts", "resume_failures"} {
+		if got.Metadata[key] != before.Metadata[key] {
+			t.Errorf("%s = %q after the postponement, want %q", key, got.Metadata[key], before.Metadata[key])
+		}
+	}
+	requireNoStartFailureAccounting(t, e)
 }
