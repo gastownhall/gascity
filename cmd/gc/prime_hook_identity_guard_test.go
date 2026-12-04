@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -263,5 +264,81 @@ func TestPrimeHookIdentityMismatchWithholdsSessionSideEffects(t *testing.T) {
 		if n := c.pollers.count(); n != 0 {
 			t.Fatalf("event %q: started %d nudge pollers, want none", event, n)
 		}
+	}
+}
+
+// primeIdentityBeaconTime matches the hook beacon's timestamp, the one part of
+// a prime hook's output that differs between two otherwise equal runs.
+var primeIdentityBeaconTime = regexp.MustCompile(` • \S+`)
+
+// primeIdentityOutcome is what one prime hook run produced: its context with
+// the beacon timestamp blanked, and the side effects it left behind.
+type primeIdentityOutcome struct {
+	code       int
+	context    string
+	sessionKey string
+	pollers    int
+}
+
+// runPrimeIdentityOutcome runs one hook from a clean side-effect slate and
+// records its outcome.
+func (c primeIdentityCity) runPrimeIdentityOutcome(t *testing.T, payload string) primeIdentityOutcome {
+	t.Helper()
+	if err := c.store.SetMetadata(c.sessionID, "session_key", ""); err != nil {
+		t.Fatalf("clear session_key: %v", err)
+	}
+	c.pollers.mu.Lock()
+	c.pollers.calls = 0
+	c.pollers.mu.Unlock()
+	code, context, stderr := runPrimeIdentityHook(t, payload)
+	if strings.Contains(stderr, "identity mismatch") {
+		t.Fatalf("hook reported an identity mismatch: %s", stderr)
+	}
+	return primeIdentityOutcome{
+		code:       code,
+		context:    primeIdentityBeaconTime.ReplaceAllString(context, " • <time>"),
+		sessionKey: reloadSessionKey(t, c.cityDir, c.sessionID),
+		pollers:    c.pollers.count(),
+	}
+}
+
+// assertPrimeIdentityCwdInert checks that a hook whose payload cwd is cwd
+// behaves exactly like the same hook without a cwd field, and primes the
+// identity.
+func (c primeIdentityCity) assertPrimeIdentityCwdInert(t *testing.T, cwd string) {
+	t.Helper()
+	for _, event := range []string{"SessionStart", ""} {
+		without := c.runPrimeIdentityOutcome(t, primeIdentityHookPayload(t, event, ""))
+		with := c.runPrimeIdentityOutcome(t, primeIdentityHookPayload(t, event, cwd))
+		if with != without {
+			t.Fatalf("event %q, cwd %s: outcome with cwd differs from the same hook without one:\nwith:    %+v\nwithout: %+v", event, cwd, with, without)
+		}
+		if !strings.Contains(with.context, primeIdentityPrompt) || with.sessionKey != "prov-b" {
+			t.Fatalf("event %q, cwd %s: hook did not prime %s (session_key %q):\n%s", event, cwd, primeIdentityAgent, with.sessionKey, with.context)
+		}
+	}
+}
+
+// TestPrimeHookIdentityMatchingCwdIsInert covers AC-3: a payload cwd naming
+// GC_DIR's own directory — a rig checkout, a rig worktree, the city root, or a
+// directory outside the city — changes nothing about the hook.
+func TestPrimeHookIdentityMatchingCwdIsInert(t *testing.T) {
+	outside := t.TempDir()
+	cases := []struct {
+		name string
+		dir  func(c primeIdentityCity) string
+	}{
+		{name: "rig checkout", dir: func(c primeIdentityCity) string { return c.rigDirs["alpha"] }},
+		{name: "rig worktree", dir: func(c primeIdentityCity) string { return c.mkdir(t, ".gc/worktrees/alpha/worker-1") }},
+		{name: "city root", dir: func(c primeIdentityCity) string { return c.cityDir }},
+		{name: "outside the city", dir: func(primeIdentityCity) string { return outside }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newPrimeIdentityCity(t, map[string]string{"alpha": "rigs/alpha", "bravo": "rigs/bravo"})
+			dir := tc.dir(c)
+			t.Setenv("GC_DIR", dir)
+			c.assertPrimeIdentityCwdInert(t, dir)
+		})
 	}
 }
