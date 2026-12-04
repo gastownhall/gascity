@@ -128,6 +128,49 @@ func TestPlanApproval_RequestIDStable(t *testing.T) {
 	}
 }
 
+// A pane narrower than the menu wraps it: the question breaks across rows,
+// a label wraps where its row overflows, and the focused option's
+// description sits under the bottom option at the same indent a wrap would
+// use. The parses must stay the same menu: the question rejoined whole, the
+// wrapped label rejoined, the description folded into no label. The price of
+// telling a description (drawn only below the bottom option) from a wrap of
+// that bottom option is that at 36 columns the last option's own second row
+// is dropped from its label with the description.
+func TestParsePlanApproval_Wraps(t *testing.T) {
+	const question = "Claude has written up a plan and is ready to execute. Would you like to proceed?"
+	for _, tc := range []struct {
+		fixture  string
+		lastWant string
+	}{
+		{fixture: "plan-2.1.328-40x40.txt", lastWant: "Tell Claude what to change"},
+		{fixture: "plan-2.1.328-36x40.txt", lastWant: "Tell Claude what to"},
+	} {
+		t.Run(tc.fixture, func(t *testing.T) {
+			q := parseQuestionDialog(readPlanFixture(t, tc.fixture))
+			if q == nil {
+				t.Fatal("parseQuestionDialog = nil; want the wrapped plan-approval menu")
+			}
+			if q.Question != question {
+				t.Errorf("Question = %q, want the question rejoined whole: %q", q.Question, question)
+			}
+			if q.Choices[1] != "Yes, manually approve edits" {
+				t.Errorf("Choices[1] = %q, want the wrapped label rejoined: Yes, manually approve edits", q.Choices[1])
+			}
+			if q.Choices[2] != tc.lastWant {
+				t.Errorf("Choices[2] = %q, want %q", q.Choices[2], tc.lastWant)
+			}
+			for _, label := range q.Choices {
+				if strings.Contains(label, "shift+tab") {
+					t.Errorf("label %q folds in the focused option's description", label)
+				}
+			}
+			if q.Decline != 3 {
+				t.Errorf("Decline = %d, want 3", q.Decline)
+			}
+		})
+	}
+}
+
 // Every delivery path refuses to type into a live plan-approval menu: Enter
 // picks the highlighted option, so the text would answer the plan. The
 // refusal is runtime.ErrPendingInteraction and sends no keys — on the
