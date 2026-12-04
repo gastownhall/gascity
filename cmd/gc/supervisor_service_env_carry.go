@@ -1,0 +1,76 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+)
+
+// supervisorServiceEnvManaged reports whether gc owns key in a supervisor
+// service file's environment: a key the template always writes, an
+// allowlisted key, or a provider credential (whatever
+// GC_SUPERVISOR_OMIT_PROVIDER_CREDS says). A managed key is a snapshot of the
+// env sources: its value comes from them at render time, and it is absent
+// when none supplies it. Every other key is operator-owned.
+func supervisorServiceEnvManaged(key string) bool {
+	return supervisorServiceFixedEnvKeys[key] || supervisorServiceEnvKeys[key] || isProviderCredentialEnv(key)
+}
+
+// supervisorServiceEnvCarry is the result of carrying the operator-owned env
+// of an installed service file into a fresh render.
+type supervisorServiceEnvCarry struct {
+	// data is a copy of the render data whose ExtraEnv also holds the
+	// carried keys, sorted by name.
+	data *supervisorServiceData
+	// kept names the installed keys carried with their installed value,
+	// sorted.
+	kept []string
+	// invalid names the installed keys dropped because a service file
+	// cannot hold them safely, sorted.
+	invalid []string
+}
+
+// carryInstalledSupervisorServiceEnv merges the operator-owned keys of
+// installed, the environment of the service file being replaced, into a
+// copy of data. A key the env sources already supply keeps the live value;
+// a managed key is never carried. data itself is not modified.
+func carryInstalledSupervisorServiceEnv(data *supervisorServiceData, installed map[string]string) supervisorServiceEnvCarry {
+	merged := *data
+	merged.ExtraEnv = append([]supervisorServiceEnvVar(nil), data.ExtraEnv...)
+	live := make(map[string]bool, len(merged.ExtraEnv))
+	for _, env := range merged.ExtraEnv {
+		live[env.Name] = true
+	}
+	var kept, invalid []string
+	for key, value := range installed {
+		if !supervisorServiceEnvNameRE.MatchString(key) {
+			invalid = append(invalid, key)
+			continue
+		}
+		if supervisorServiceEnvManaged(key) || live[key] {
+			continue
+		}
+		merged.ExtraEnv = append(merged.ExtraEnv, supervisorServiceEnvVar{Name: key, Value: value})
+		kept = append(kept, key)
+	}
+	sortSupervisorServiceEnv(merged.ExtraEnv)
+	sort.Strings(kept)
+	sort.Strings(invalid)
+	return supervisorServiceEnvCarry{data: &merged, kept: kept, invalid: invalid}
+}
+
+// sortSupervisorServiceEnv orders env by name so renders are deterministic.
+func sortSupervisorServiceEnv(env []supervisorServiceEnvVar) {
+	sort.SliceStable(env, func(i, j int) bool { return env[i].Name < env[j].Name })
+}
+
+// warnSupervisorServiceEnvInvalid names, on stderr, the installed env keys
+// the regenerated service file of kind ("plist" or "unit") at path drops
+// because their names cannot be rendered safely.
+func warnSupervisorServiceEnvInvalid(stderr io.Writer, kind, path string, invalid []string) {
+	if len(invalid) == 0 {
+		return
+	}
+	fmt.Fprintf(stderr, "gc supervisor install: warning: dropping env from existing %s %q whose names are not valid environment variable names: %s\n", kind, path, strings.Join(invalid, ", ")) //nolint:errcheck // best-effort stderr
+}
