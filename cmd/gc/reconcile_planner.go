@@ -521,8 +521,9 @@ func (p *planner) record(ev events.Event) {
 // backoffSettled applies s to the backoff table (P4): a landing or no-op
 // resets its record; a refusal (a landing with a cause, a heal written in a
 // refusal's stead, included), failure or ambiguous outcome (an abandoned
-// write) backs it off with its cause, except a swap pause and an endpoint-gate
-// refusal, deferrals the gate itself paces. A drift's landing, its restart
+// write) backs it off with its cause, except a swap pause, an endpoint-gate
+// refusal and a postponement — deferrals the gate itself paces, or the
+// session's launch command declared. A drift's landing, its restart
 // or its bounded deferral's stamp (whose bound paces what follows), and a
 // row's plain start each end the drift's episode: its record resets.
 func (p *planner) backoffSettled(s settlement) {
@@ -538,7 +539,7 @@ func (p *planner) backoffSettled(s settlement) {
 	case key == "":
 	case s.Outcome == settledLanded && (s.Cause == "" || drift) || s.Outcome == settledNoop:
 		p.backoff.Succeed(key)
-	case (s.Outcome == settledRefused || s.Outcome == settledLanded || s.Outcome == settledFailed || s.Outcome == settledAmbiguous) && s.Cause != causeSwapPause && s.Cause != causeEndpointGate && s.Cause != causeCapacity:
+	case (s.Outcome == settledRefused || s.Outcome == settledLanded || s.Outcome == settledFailed || s.Outcome == settledAmbiguous) && s.Cause != causeSwapPause && s.Cause != causeEndpointGate && s.Cause != causeCapacity && s.Cause != causeStartPostponed:
 		p.backoff.Refuse(key, s.At, time.Time{}, s.Cause, s.Fingerprint)
 	}
 }

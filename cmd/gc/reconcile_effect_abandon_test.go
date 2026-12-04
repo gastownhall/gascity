@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/resilience"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -552,6 +553,36 @@ func TestCapacityRefusalRestoresThePreWake(t *testing.T) {
 	k.p.held.start.capacity = newEndpointCapacityGuard(func() time.Time { return now })
 	if s := k.runKind(); s.Cause != causeCapacity || k.meta("state") != "asleep" || k.meta("sleep_reason") != "idle" || k.meta("sleep_intent") != "" {
 		t.Fatalf("a dead idle row: settlement %+v, state %q reason %q intent %q; want capacity, asleep idle, the Sleep cell's clear kept", s, k.meta("state"), k.meta("sleep_reason"), k.meta("sleep_intent"))
+	}
+}
+
+// Kills a start its own launch command postponed (exit 81): the commit
+// restores the PreWake as a paced capacity refusal's — no accrual, no
+// rollback — but the wait is the session's alone: the endpoint ticket
+// resolves inconclusive, the breaker stays closed, and the row does not
+// back off, so the next pass offers the start again.
+func TestPostponedStartRestoresThePreWakeWithoutEndpointEvidence(t *testing.T) {
+	guard := newEndpointCapacityGuard(func() time.Time { return gatherNow })
+	k := failingLaunch(t, &runtime.StartPostponedError{
+		ExitCode: runtime.ExitCodeStartPostponed,
+		Err:      fmt.Errorf("%w: waiting for the trust grant", runtime.ErrSessionDiedDuringStartup),
+	}, "asleep", "sleep_reason", "idle", "sleep_intent", "idle-stop-pending", "wake_attempts", "1")
+	row := k.p.World.Census.Rows[k.it.Key]
+	tp := TemplateParams{TemplateName: "worker", ResolvedProvider: &config.ResolvedProvider{Name: "test-agent"}}
+	k.p.World.Templates = &templateMemo{entries: map[templateMemoKey]templateResolution{templateMemoKeyOf(row.Info): {TP: tp}}}
+	k.p.held.start.capacity, k.it.Endpoint = guard, endpointKey("provider:test-agent")
+
+	if s := k.runKind(); s.Outcome != settledFailed || s.Cause != causeStartPostponed {
+		t.Fatalf("settlement %+v, want failed start-postponed", s)
+	}
+	if k.meta("state") != "asleep" || k.meta("sleep_reason") != "idle" || k.meta("last_woke_at") != "" || k.meta("wake_attempts") != "1" {
+		t.Fatalf("row state %q reason %q woke %q attempts %q; want the PreWake restored, nothing accrued", k.meta("state"), k.meta("sleep_reason"), k.meta("last_woke_at"), k.meta("wake_attempts"))
+	}
+	if got := k.meta("sleep_intent"); got != "idle-stop-pending" {
+		t.Fatalf("sleep_intent %q after the postponement, want the PreWake's clear undone", got)
+	}
+	if st := guard.breaker(endpointKey("provider:test-agent")).Status(); st.State != resilience.StateClosed || st.Trips != 0 {
+		t.Fatalf("breaker %v trips %d after a postponement, want closed and never tripped", st.State, st.Trips)
 	}
 }
 

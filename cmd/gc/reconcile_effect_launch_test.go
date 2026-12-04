@@ -724,6 +724,7 @@ func TestEndpointGateRefusalDoesNotBackOffRow(t *testing.T) {
 	}{
 		{settlement{Outcome: settledRefused, Cause: causeEndpointGate}, false},
 		{settlement{Outcome: settledFailed, Cause: causeCapacity}, false},
+		{settlement{Outcome: settledFailed, Cause: causeStartPostponed}, false}, // the session's own declared wait (exit 81): nobody paces it as a row failure
 		{settlement{Outcome: settledFailed, Cause: causeStartError}, true},
 		{settlement{Outcome: settledLanded}, false},
 		{settlement{Outcome: settledLanded, Cause: causeEndpointGate}, false}, // a heal written in an endpoint refusal's stead
@@ -789,8 +790,9 @@ func TestPreWakeRefusesARuntimeThatAppeared(t *testing.T) {
 }
 
 // Kills a ticket resolved with the wrong verdict: from a half-open breaker,
-// a landed launch closes it, a provider capacity error reopens it, and a
-// start that died before its commit leaves it half-open.
+// a landed launch closes it, a provider capacity error reopens it, a start
+// that died before its commit leaves it half-open, and a start its own
+// launch command postponed decides nothing about it.
 func TestEndpointTicketVerdicts(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -801,6 +803,9 @@ func TestEndpointTicketVerdicts(t *testing.T) {
 		{"landed", func(*txKit) {}, resilience.StateClosed, 1},
 		{"capacity", func(k *txKit) { k.sp.nextStart = fmt.Errorf("quota: %w", runtime.ErrProviderCapacity) }, resilience.StateOpen, 2},
 		{"died before the commit", func(k *txKit) { k.on(seamAfterCall, func() {}); k.on(seamAfterCall, func() { k.mutate(nil) }) }, resilience.StateHalfOpen, 1},
+		{"postponed", func(k *txKit) {
+			k.sp.nextStart = &runtime.StartPostponedError{ExitCode: runtime.ExitCodeStartPostponed, Err: fmt.Errorf("%w: waiting for the trust grant", runtime.ErrSessionDiedDuringStartup)}
+		}, resilience.StateHalfOpen, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			now := gatherNow

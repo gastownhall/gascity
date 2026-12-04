@@ -35,6 +35,7 @@ const (
 	causeWorktree          = "worktree"
 	causeStartError        = "start-error"
 	causeStartDeferred     = "start-deferred" // C5a2's deferred class
+	causeStartPostponed    = "start-postponed"
 	causeCapacity          = "capacity"
 	causeDiedDuringStartup = "died-during-startup"
 	causeHeldDead          = "held-dead" // ErrSessionExists over a dead runtime; C5a3 recycles
@@ -472,8 +473,9 @@ func beginStart(ctx context.Context) bool {
 // runtime alive with the PreWake token commits (I3), whatever the Start
 // returned, with the MCP keys and the #46 mirror cleared (the launch Call
 // records session.woke once it lands). A start that did not commit is S3's:
-// a deferral writes nothing; a capacity refusal restores the PreWake here;
-// the other classes go to the failure Call and the abandon (failStart).
+// a deferral writes nothing; a capacity refusal or a postponement restores
+// the PreWake here; the other classes go to the failure Call and the
+// abandon (failStart).
 func commitStep(v txView) txStep {
 	out, err := callResult[startOutcome](v)
 	if err != nil {
@@ -493,6 +495,9 @@ func commitStep(v txView) txStep {
 		return txStep{Write: patch, Class: class, Fail: causeCapacity, Err: out.err}
 	case runtime.IsProviderCapacity(out.err): // no ticket, or the poison valve blamed this template: legacy's failure arms, which back off
 		return failStart(v, out, causeStartError, out.err)
+	case runtime.IsStartPostponed(out.err): // the launch command's own declared wait (exit 81): like a paced refusal it never happened, but it is not endpoint evidence either
+		patch, class := restorePatch(out.undo, v.Meta)
+		return txStep{Write: patch, Class: class, Fail: causeStartPostponed, Err: out.err}
 	case died && (v.RT.Class == rtAbsent || v.RT.Class == rtCorpse || v.RT.Class == rtZombie):
 		return failStart(v, out, causeDiedDuringStartup, out.err)
 	case errors.Is(out.err, runtime.ErrSessionExists) && (v.RT.Class == rtCorpse || v.RT.Class == rtZombie):
