@@ -1075,7 +1075,8 @@ func (t *Tmux) respond(ctx context.Context, name string, response runtime.Intera
 
 // respondQuestion answers the question page q that target shows: action
 // QuestionSelectAction picks the option response.Text names
-// (questionOptionKey) with that option's number key, typed once, and the
+// (questionOptionKey) with that option's number key, typed once — or, on a
+// plan-approval menu, its decline row with the named key Escape — and the
 // answer is verified by the page leaving the pane (leftFor): the dialog's
 // next page, its review page, or none. A response naming another request is
 // refused with runtime.ErrInteractionGone, and one the page does not offer,
@@ -1092,13 +1093,19 @@ func (t *Tmux) respondQuestion(ctx context.Context, name, target string, q *pars
 	if response.Action == QuestionSelectAction && response.RequestID != "" && response.RequestID != answered {
 		return fmt.Errorf("question changed: expected %s, got %s: %w", response.RequestID, answered, runtime.ErrInteractionGone)
 	}
-	key, err := questionOptionKey(q, response)
+	key, literal, err := questionOptionKey(q, response)
 	if err != nil {
 		return fmt.Errorf("session %q: %w", name, err)
 	}
 	t.cancelCopyModeIfParked(inputCtx(ctx), target)
-	// key is one digit from 1 to 9, typed as given (see respond).
-	if _, err := t.runCtx(inputCtx(ctx), "send-keys", "-t", target, "-l", key); err != nil {
+	// key is one digit from 1 to 9, typed as given (see respond) — or a plan
+	// menu's decline row, whose named key Escape is sent without -l so tmux
+	// reads it as the key, not the word.
+	sendArgs := []string{"send-keys", "-t", target, "-l", key}
+	if !literal {
+		sendArgs = []string{"send-keys", "-t", target, key}
+	}
+	if _, err := t.runCtx(inputCtx(ctx), sendArgs...); err != nil {
 		switch {
 		case errors.Is(err, ErrSessionNotFound):
 			return fmt.Errorf("send-keys failed: %w: %w", runtime.ErrSessionNotFound, err)
@@ -1123,7 +1130,7 @@ func (t *Tmux) respondQuestion(ctx context.Context, name, target string, q *pars
 			return nil
 		}
 	}
-	return fmt.Errorf("question page %s still showed %s after option %s was typed once (see it in the terminal: gc session attach %s)",
+	return fmt.Errorf("question page %s still showed %s after key %q was sent once (see it in the terminal: gc session attach %s)",
 		answered, respondVerifyTimeout, key, name)
 }
 

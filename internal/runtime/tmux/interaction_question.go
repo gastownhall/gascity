@@ -407,19 +407,22 @@ func (q *parsedQuestion) answerHint(session string) string {
 }
 
 // questionOptionKey returns the key that picks the option response names on
-// q: action QuestionSelectAction, its Text one of answerChoices by label
-// (case and surrounding space ignored) or, when it is no option's label, by
-// number. A TerminalOnly page, another action, a text naming no offered
-// option or more than one, and an option no single key selects are refused
-// with runtime.ErrInteractionActionUnavailable.
-func questionOptionKey(q *parsedQuestion, response runtime.InteractionResponse) (string, error) {
+// q, and whether the key is typed as text (literal). Action
+// QuestionSelectAction, its Text one of answerChoices by label (case and
+// surrounding space ignored) or, when it is no option's label, by number. An
+// option's number key is typed; a plan-approval menu's decline row — its
+// last option, whatever its label — declines with the named key Escape,
+// sent as a key, not typed. A TerminalOnly page, another action, a text
+// naming no offered option or more than one, and an option no single key
+// selects are refused with runtime.ErrInteractionActionUnavailable.
+func questionOptionKey(q *parsedQuestion, response runtime.InteractionResponse) (string, bool, error) {
 	if q.TerminalOnly != "" {
-		return "", fmt.Errorf("%w: the question dialog (%s) is %s; answer it in the terminal",
+		return "", false, fmt.Errorf("%w: the question dialog (%s) is %s; answer it in the terminal",
 			runtime.ErrInteractionActionUnavailable, q.promptText(), q.TerminalOnly)
 	}
 	offered := strings.Join(q.answerChoices(), " | ")
 	if response.Action != QuestionSelectAction {
-		return "", fmt.Errorf("%w: a question dialog (%s) is answered with action %q naming one of its options [%s], not %q",
+		return "", false, fmt.Errorf("%w: a question dialog (%s) is answered with action %q naming one of its options [%s], not %q",
 			runtime.ErrInteractionActionUnavailable, q.promptText(), QuestionSelectAction, offered, response.Action)
 	}
 	want := strings.TrimSpace(response.Text)
@@ -432,7 +435,7 @@ func questionOptionKey(q *parsedQuestion, response runtime.InteractionResponse) 
 		}
 		if strings.EqualFold(label, want) {
 			if byLabel >= 0 && q.Numbers[byLabel] != q.Numbers[i] {
-				return "", fmt.Errorf("%w: %q names more than one option of the question dialog (%s); select it by its number",
+				return "", false, fmt.Errorf("%w: %q names more than one option of the question dialog (%s); select it by its number",
 					runtime.ErrInteractionActionUnavailable, want, q.promptText())
 			}
 			byLabel = i
@@ -446,12 +449,15 @@ func questionOptionKey(q *parsedQuestion, response runtime.InteractionResponse) 
 		pick = byNumber
 	}
 	if pick < 0 {
-		return "", fmt.Errorf("%w: the question dialog (%s) offers no option %q to select; its options are [%s] (free text and chat are answered in the terminal)",
+		return "", false, fmt.Errorf("%w: the question dialog (%s) offers no option %q to select; its options are [%s] (free text and chat are answered in the terminal)",
 			runtime.ErrInteractionActionUnavailable, q.promptText(), want, offered)
 	}
 	if n := q.Numbers[pick]; n < 1 || n > 9 {
-		return "", fmt.Errorf("%w: option %d (%s) cannot be selected with one key; answer it in the terminal",
+		return "", false, fmt.Errorf("%w: option %d (%s) cannot be selected with one key; answer it in the terminal",
 			runtime.ErrInteractionActionUnavailable, n, q.Choices[pick])
 	}
-	return strconv.Itoa(q.Numbers[pick]), nil
+	if q.Decline != 0 && q.Numbers[pick] == q.Decline {
+		return "Escape", false, nil
+	}
+	return strconv.Itoa(q.Numbers[pick]), true, nil
 }

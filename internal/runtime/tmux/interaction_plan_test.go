@@ -195,11 +195,16 @@ func (e *planAnswerExecutor) executeCtx(_ context.Context, args []string) (strin
 
 // Respond answers the plan-approval menu as it is drawn: an option that acts
 // (a "Yes" row) is picked with its number key — typed once, with -l and no
-// Enter — by its label or by its number. The menu's decline row and the
-// refusals are pinned in the cases this test grows into next.
+// Enter — by its label or by its number; the decline row, the menu's last
+// option whatever its label, is picked with the named key Escape, sent
+// without -l, as the menu declines in the terminal. A response naming
+// another request is refused with ErrInteractionGone and one naming no
+// option with ErrInteractionActionUnavailable, before any key; a menu that
+// stays past the deadline is an error with its key typed once.
 func TestRespondQuestion_PlanMenu(t *testing.T) {
 	live := strings.Join(readPlanFixture(t, "plan-2.1.328-80x40.txt"), "\n") + "\n"
 	approved := strings.Join(readPlanFixture(t, "plan-2.1.328-after-approve-80x40.txt"), "\n") + "\n"
+	declined := strings.Join(readPlanFixture(t, "plan-2.1.328-after-decline-80x40.txt"), "\n") + "\n"
 	tm0, _ := questionTmux(live)
 	pending, err := (&Provider{tm: tm0}).Pending("plan")
 	if err != nil || pending == nil {
@@ -211,6 +216,8 @@ func TestRespondQuestion_PlanMenu(t *testing.T) {
 	}{
 		{"yes by label", "Yes, and use auto mode", approved, "1", true},
 		{"yes by number", "2", approved, "2", true},
+		{"decline by drawn label", "Tell Claude what to change", declined, "Escape", false},
+		{"decline by number", "3", declined, "Escape", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withFastRespondVerify(t, time.Second)
@@ -240,6 +247,43 @@ func TestRespondQuestion_PlanMenu(t *testing.T) {
 			}
 		})
 	}
+
+	for _, tc := range []struct {
+		name, text, requestID string
+		want                  error
+	}{
+		{"no such option", "Ship it", pending.RequestID, runtime.ErrInteractionActionUnavailable},
+		{"another request", "Yes, and use auto mode", "tmux-question-0123456789abcdef", runtime.ErrInteractionGone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := &planAnswerExecutor{paneExecutor: paneExecutor{pane: live, inMode: "0"}, after: approved}
+			tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+			err := tm.Respond("plan", runtime.InteractionResponse{RequestID: tc.requestID, Action: QuestionSelectAction, Text: tc.text})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Respond(select %q) = %v, want %v", tc.text, err, tc.want)
+			}
+			requireNoKeys(t, ex.calls, false)
+		})
+	}
+
+	t.Run("menu stays", func(t *testing.T) {
+		withFastRespondVerify(t, 20*time.Millisecond)
+		ex := &planAnswerExecutor{paneExecutor: paneExecutor{pane: live, inMode: "0"}, after: live}
+		tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+		err := tm.Respond("plan", runtime.InteractionResponse{RequestID: pending.RequestID, Action: QuestionSelectAction, Text: "Yes, and use auto mode"})
+		if err == nil || !strings.Contains(err.Error(), "still showed") {
+			t.Fatalf("Respond = %v, want the page-still-showed error", err)
+		}
+		typed := 0
+		for _, call := range ex.calls {
+			if sendsKeys(call) {
+				typed++
+			}
+		}
+		if typed != 1 {
+			t.Fatalf("send-keys calls = %d, want the key typed exactly once", typed)
+		}
+	})
 }
 
 // Every delivery path refuses to type into a live plan-approval menu: Enter
