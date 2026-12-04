@@ -54,6 +54,9 @@ type supervisorEnvCarryReport struct {
 	// Invalid holds installed keys whose names cannot be rendered safely
 	// into a service file; they are dropped from the regeneration.
 	Invalid []string
+	// Removed holds managed keys the installed file sets but no env source
+	// supplies; the regenerated file drops them.
+	Removed []string
 }
 
 // carrySupervisorServiceEnv returns a copy of data whose ExtraEnv carries
@@ -74,6 +77,7 @@ func carrySupervisorServiceEnv(data *supervisorServiceData, installed, rendered 
 			continue
 		}
 		if supervisorEnvKeyManaged(key) {
+			report.Removed = append(report.Removed, key)
 			continue
 		}
 		if !supervisorServiceEnvNameRE.MatchString(key) {

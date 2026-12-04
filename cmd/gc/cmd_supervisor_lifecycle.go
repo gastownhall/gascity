@@ -2562,6 +2562,7 @@ func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Wri
 		fmt.Fprintf(stderr, "gc supervisor install: rendering plist: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	var carryReport *supervisorEnvCarryReport
 	if hadCurrent && installedEnv != nil {
 		renderedEnv, err := launchdPlistEnvironment([]byte(content))
 		if err != nil {
@@ -2569,6 +2570,7 @@ func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Wri
 			return 1
 		}
 		merged, report := carrySupervisorServiceEnv(data, installedEnv, renderedEnv)
+		carryReport = report
 		if len(report.Invalid) > 0 {
 			fmt.Fprintf(stderr, "gc supervisor install: warning: dropping environment keys whose names cannot be rendered: %s\n", strings.Join(report.Invalid, ", ")) //nolint:errcheck // best-effort stderr
 		}
@@ -2581,6 +2583,11 @@ func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Wri
 	if contentUnchanged && supervisorAliveHook() != 0 {
 		fmt.Fprintf(stdout, "Installed launchd service: %s\n", path) //nolint:errcheck // best-effort stdout
 		return 0
+	}
+	if carryReport != nil && len(carryReport.Removed) > 0 {
+		fmt.Fprintf(stderr, //nolint:errcheck // best-effort stderr
+			"gc supervisor install: env removed (managed by gc, no source supplies it): %s — export it or add it to %s\n",
+			strings.Join(carryReport.Removed, ", "), supervisorSecretsEnvFilePath())
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: %v\n", err) //nolint:errcheck // best-effort stderr

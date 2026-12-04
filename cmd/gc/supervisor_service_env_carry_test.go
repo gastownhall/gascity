@@ -68,3 +68,64 @@ func TestInstallSupervisorLaunchdCarriesOperatorEnv(t *testing.T) {
 		}
 	}
 }
+
+// TestInstallSupervisorLaunchdWarnsOnDroppedManagedEnv covers the managed-key
+// half of the carry: an allowlisted key the env sources no longer supply
+// (GC_DOLT_PASSWORD, absent from every source here) is dropped from the
+// regenerated plist, and stderr names the key — never its value — together
+// with the secrets.env path as the remedy.
+func TestInstallSupervisorLaunchdWarnsOnDroppedManagedEnv(t *testing.T) {
+	homeDir := t.TempDir()
+	gcHome := filepath.Join(homeDir, ".gc")
+	currentBinary := filepath.Join(homeDir, "bin", "gc")
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", gcHome)
+	setSupervisorInstallForceForTest(t, false)
+
+	data := supervisorInstallGuardServiceData(gcHome, currentBinary)
+	rendered, err := renderSupervisorTemplate(supervisorLaunchdTemplate, data)
+	if err != nil {
+		t.Fatalf("rendering plist: %v", err)
+	}
+	const envOpen = "<key>EnvironmentVariables</key>\n    <dict>"
+	const droppedValue = "old-dolt-password-value"
+	edited := strings.Replace(rendered, envOpen,
+		envOpen+"\n        <key>GC_DOLT_PASSWORD</key>\n        <string>"+droppedValue+"</string>", 1)
+	plistPath := supervisorLaunchdPlistPath()
+	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plistPath, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	oldRun := supervisorLaunchctlRun
+	oldAlive := supervisorAliveHook
+	supervisorLaunchctlRun = func(...string) error { return nil }
+	supervisorAliveHook = func() int { return 0 }
+	t.Cleanup(func() {
+		supervisorLaunchctlRun = oldRun
+		supervisorAliveHook = oldAlive
+	})
+
+	var stdout, stderr bytes.Buffer
+	if code := installSupervisorLaunchd(data, &stdout, &stderr); code != 0 {
+		t.Fatalf("installSupervisorLaunchd code = %d; stderr=%q", code, stderr.String())
+	}
+	got, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", plistPath, err)
+	}
+	if _, ok := launchdPlistEnvValue(got, "GC_DOLT_PASSWORD"); ok {
+		t.Fatalf("reinstalled plist kept managed key GC_DOLT_PASSWORD that no source supplies:\n%s", got)
+	}
+	if !strings.Contains(stderr.String(), "GC_DOLT_PASSWORD") {
+		t.Fatalf("stderr = %q, want it to name the dropped key", stderr.String())
+	}
+	if strings.Contains(stderr.String(), droppedValue) || strings.Contains(stdout.String(), droppedValue) {
+		t.Fatalf("dropped key's value leaked to output; stderr=%q stdout=%q", stderr.String(), stdout.String())
+	}
+	if want := supervisorSecretsEnvFilePath(); !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stderr = %q, want the secrets.env remedy %q", stderr.String(), want)
+	}
+}
