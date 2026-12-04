@@ -295,3 +295,104 @@ func TestPoolAsleepSlotReclaimHoldsKeepTheRow(t *testing.T) {
 		})
 	}
 }
+
+// addActiveSlot2 seeds a second open slot-2 row whose runtime the fixture
+// starts, with one open work bead assigned to it: the sibling that keeps the
+// template desired. It returns the slot-2 row's runtime name.
+func (fx *poolAsleepSlotFixture) addActiveSlot2(t *testing.T) string {
+	t.Helper()
+	row, err := fx.store.Create(beads.Bead{
+		Title:  "worker",
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel},
+	})
+	if err != nil {
+		t.Fatalf("Create(session 2): %v", err)
+	}
+	name := "worker-" + row.ID
+	if err := fx.store.SetMetadataBatch(row.ID, map[string]string{
+		"template":             "worker",
+		"session_name":         name,
+		"session_origin":       "ephemeral",
+		"pool_managed":         "true",
+		"pool_slot":            "2",
+		"generation":           "1",
+		"instance_token":       "tok-2",
+		"state":                "awake",
+		"state_reason":         "creation_complete",
+		"creation_complete_at": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+	}); err != nil {
+		t.Fatalf("SetMetadataBatch(session 2): %v", err)
+	}
+	if _, err := fx.store.Create(beads.Bead{
+		Title:    "assigned work",
+		Type:     "task",
+		Assignee: name,
+	}); err != nil {
+		t.Fatalf("Create(assigned work): %v", err)
+	}
+	if err := fx.fake.Start(context.Background(), name, runtime.Config{Command: "true"}); err != nil {
+		t.Fatalf("Start(%s): %v", name, err)
+	}
+	return name
+}
+
+// TestPoolAsleepSlotReclaimPoolReapTicks pins AC-2: with max=2 and a second
+// slot running assigned work (the template desired), the asleep slot-1 row is
+// discovered into the desired state and the first steady tick frees it
+// through the pool reap (the freeable-slot close, which keeps the sleep
+// reason as its close code), not the orphan close; the second tick plans the
+// fresh slot-1 create for the routed work.
+func TestPoolAsleepSlotReclaimPoolReapTicks(t *testing.T) {
+	fx := newPoolAsleepSlotFixture(t, nil, nil)
+	slot2 := fx.addActiveSlot2(t)
+
+	runFixtureTick(fx.cr, "patrol")
+
+	seed, err := fx.store.Get(fx.slot1)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", fx.slot1, err)
+	}
+	if want := sessionpkg.CanonicalCloseReason(string(sessionpkg.SleepReasonCityStop)); seed.Status != "closed" || seed.Metadata["close_reason"] != want {
+		t.Fatalf("asleep slot-1 row %s status %q close_reason %q, want closed with %q (the pool reap keeps the sleep reason)", fx.slot1, seed.Status, seed.Metadata["close_reason"], want)
+	}
+	second, err := fx.store.Get(beadIDOfName(fx.openSessionRows(t), slot2))
+	if err != nil || second.Status != "open" {
+		t.Fatalf("running slot-2 row status %q (%v), want open", second.Status, err)
+	}
+	if starts := fx.fakeStarts(); starts != 1 {
+		t.Fatalf("runtime Start calls after tick 1 = %d, want the fixture's slot-2 start only", starts)
+	}
+
+	runFixtureTick(fx.cr, "patrol")
+	if !fx.cr.waitForAsyncStarts() {
+		t.Fatal("async starts did not settle after tick 2")
+	}
+
+	successors := 0
+	for _, r := range fx.openSessionRows(t) {
+		if r.ID == fx.slot1 || r.Metadata["session_name"] == slot2 {
+			continue
+		}
+		successors++
+		if r.Status != "open" || r.Metadata["pool_slot"] != "1" {
+			t.Fatalf("successor %s status %q pool_slot %q, want open in slot 1", r.ID, r.Status, r.Metadata["pool_slot"])
+		}
+	}
+	if successors != 1 {
+		t.Fatal("successor session rows after tick 2 != 1, want exactly one fresh slot-1 create")
+	}
+	if starts := fx.fakeStarts(); starts != 2 {
+		t.Fatalf("runtime Start calls after tick 2 = %d, want the replacement start beside the fixture's", starts)
+	}
+}
+
+// beadIDOfName finds the session row whose session_name is name.
+func beadIDOfName(rows []beads.Bead, name string) string {
+	for _, r := range rows {
+		if r.Metadata["session_name"] == name {
+			return r.ID
+		}
+	}
+	return ""
+}
