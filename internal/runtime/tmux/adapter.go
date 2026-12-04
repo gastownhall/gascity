@@ -2130,6 +2130,12 @@ func startupDeadSessionError(ops startOps, name string) error {
 	if signal == "" && status == strconv.Itoa(runtime.ExitCodeTempFail) {
 		return &runtime.CapacityError{ExitCode: runtime.ExitCodeTempFail, Source: runtime.CapacitySourceExitStatus, Err: died}
 	}
+	// A clean exit 81 is the launcher declaring this session's start must
+	// wait on something the command owns. Still the startup death it was
+	// (the diagnostic above was written); never endpoint capacity.
+	if signal == "" && status == strconv.Itoa(runtime.ExitCodeStartPostponed) {
+		return &runtime.StartPostponedError{ExitCode: runtime.ExitCodeStartPostponed, Err: died}
+	}
 	return died
 }
 

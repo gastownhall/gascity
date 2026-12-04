@@ -99,6 +99,16 @@ const ExitCodeNoScreen = 66
 // token it is an ordinary failure.
 const ExitCodeInputOutcome = 80
 
+// ExitCodeStartPostponed is the exit code a start's launch command exits
+// with to declare that this session's start must wait for something the
+// command owns (a pre-start gate it holds, a grant it is waiting on). It
+// says nothing about the endpoint and is not a crash: Gas City restores the
+// session and retries only this session later, with a backoff. It sits next
+// to [ExitCodeInputOutcome], above the sysexits block and below the shell's
+// 126/127 and the signal-derived 128+n codes, so no killed or unrunnable
+// command produces it.
+const ExitCodeStartPostponed = 81
+
 // ExitCodeFreshCollision is sysexits.h EX_CANTCREAT: a fresh_only `start`,
 // `provision` or `launch` refusing a name a box or an agent already holds,
 // live or dead, rather than recycling, killing or reusing it.
@@ -131,6 +141,41 @@ func (e *CapacityError) Unwrap() []error { return []error{ErrProviderCapacity, e
 
 // IsProviderCapacity reports whether err carries a typed capacity refusal.
 func IsProviderCapacity(err error) bool { return errors.Is(err, ErrProviderCapacity) }
+
+// ErrStartPostponed reports that a start was postponed by its own launch
+// command: the command is waiting on something it owns, so the start is
+// retryable and scoped to this one session — never evidence about the
+// endpoint, unlike [ErrProviderCapacity].
+var ErrStartPostponed = errors.New("session start postponed by its launch command")
+
+// StartPostponedError is returned by providers that observed a start
+// postponement at a process boundary (the launch command's exit status 81).
+// It matches both [ErrStartPostponed] and its cause under errors.Is, and its
+// message is exactly the cause's, so logs, pane excerpts and existing string
+// consumers are unchanged. It deliberately does not match
+// [ErrProviderCapacity].
+type StartPostponedError struct {
+	ExitCode int   // the observed exit status
+	Err      error // the provider's own error, e.g. one wrapping ErrSessionDiedDuringStartup
+}
+
+// Error returns the cause's message unchanged.
+func (e *StartPostponedError) Error() string { return e.Err.Error() }
+
+// Unwrap exposes both the postponement sentinel and the provider's cause.
+func (e *StartPostponedError) Unwrap() []error { return []error{ErrStartPostponed, e.Err} }
+
+// IsStartPostponed reports whether err carries a typed start postponement.
+func IsStartPostponed(err error) bool { return errors.Is(err, ErrStartPostponed) }
+
+// IsDeclaredStartRefusal reports whether err is a launch command's declared
+// refusal of a start — endpoint capacity ([ErrProviderCapacity]) or this
+// session's postponement ([ErrStartPostponed]) — rather than a crash. The
+// sites that ask that question (the stale-key recovery's decision to keep a
+// resume key, the resume-failure backstop) branch on it.
+func IsDeclaredStartRefusal(err error) bool {
+	return IsProviderCapacity(err) || IsStartPostponed(err)
+}
 
 // ErrSessionNotFound reports that an operation targeted a session the
 // runtime does not know about. Benign for Stop() — the session was

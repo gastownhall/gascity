@@ -583,14 +583,19 @@ func (p *Provider) abandonStartup(name string, sc *sessionConn) error {
 // [os.ProcessState.ExitCode]: -1 when a signal ended it (including Start's own
 // SIGKILL) or it was never reaped. When the agent exited with
 // [runtime.ExitCodeTempFail], the launcher declared an endpoint capacity
-// refusal and the error is a [runtime.CapacityError].
+// refusal and the error is a [runtime.CapacityError]; when it exited with
+// [runtime.ExitCodeStartPostponed], it postponed this session's start and the
+// error is a [runtime.StartPostponedError].
 func acpHandshakeStartError(name string, hsErr error, exitCode int, stderr string) error {
 	err := fmt.Errorf("acp handshake for %q: %w", name, hsErr)
 	if stderr != "" {
 		err = fmt.Errorf("acp handshake for %q: %w\nagent stderr:\n%s", name, hsErr, stderr)
 	}
-	if exitCode == runtime.ExitCodeTempFail {
+	switch exitCode {
+	case runtime.ExitCodeTempFail:
 		return &runtime.CapacityError{ExitCode: exitCode, Source: runtime.CapacitySourceExitStatus, Err: err}
+	case runtime.ExitCodeStartPostponed:
+		return &runtime.StartPostponedError{ExitCode: exitCode, Err: err}
 	}
 	return err
 }

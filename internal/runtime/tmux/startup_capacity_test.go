@@ -118,3 +118,59 @@ func TestCapacityErrorIsNotServerDegraded(t *testing.T) {
 		t.Fatalf("error = %v matches ErrServerDegraded; the failed start would not be cleaned up", err)
 	}
 }
+
+// A launcher that cleanly exits 81 during startup declares this session's
+// start postponed. The error stays the startup death it has always been (the
+// crash diagnostic is still written) while saying so structurally, and it is
+// never capacity: one session's hold is not endpoint evidence.
+func TestStartupDeadSessionError_ExitStartPostponedIsPostponed(t *testing.T) {
+	ops := deadPaneOps("pre-start hook holding the session until trust is granted", "81", "")
+
+	err := startupDeadSessionError(ops, "worker")
+
+	if !runtime.IsStartPostponed(err) {
+		t.Fatalf("error = %v, want a typed start postponement", err)
+	}
+	var postErr *runtime.StartPostponedError
+	if !errors.As(err, &postErr) || postErr.ExitCode != runtime.ExitCodeStartPostponed {
+		t.Fatalf("StartPostponedError = %+v, want ExitCode %d", postErr, runtime.ExitCodeStartPostponed)
+	}
+	if runtime.IsProviderCapacity(err) {
+		t.Fatalf("error = %v, want not capacity", err)
+	}
+	if !errors.Is(err, runtime.ErrSessionDiedDuringStartup) {
+		t.Fatalf("error = %v, want it to remain ErrSessionDiedDuringStartup", err)
+	}
+	if !strings.Contains(err.Error(), "holding the session") {
+		t.Fatalf("error = %v, want the pane diagnostic preserved", err)
+	}
+	if countCalls(ops, "recordStartCrash") != 1 {
+		t.Fatalf("calls = %+v, want one durable crash record", ops.calls)
+	}
+	for _, c := range ops.calls {
+		if c.method == "recordStartCrash" && (c.exitStatus != "81" || c.exitSignal != "") {
+			t.Fatalf("recordStartCrash got status=%q signal=%q, want the classified 81", c.exitStatus, c.exitSignal)
+		}
+	}
+}
+
+// Only a clean exit 81 postpones: a signal, or 81 arrived at with a signal's
+// exit facts, stays session-specific (a postponement declares the command's
+// own wait, never a kill).
+func TestStartupDeadSessionError_SignalIsNotStartPostponed(t *testing.T) {
+	for name, tc := range map[string]struct{ status, signal string }{
+		"signal with 81": {"81", "15"},
+		"signal only":    {"", "9"},
+		"other code":     {"1", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := startupDeadSessionError(deadPaneOps("boom", tc.status, tc.signal), "worker")
+			if runtime.IsStartPostponed(err) || runtime.IsProviderCapacity(err) {
+				t.Fatalf("status=%q signal=%q: error = %v, want session-specific", tc.status, tc.signal, err)
+			}
+			if !errors.Is(err, runtime.ErrSessionDiedDuringStartup) {
+				t.Fatalf("error = %v, want ErrSessionDiedDuringStartup", err)
+			}
+		})
+	}
+}

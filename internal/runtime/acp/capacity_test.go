@@ -39,3 +39,33 @@ func TestACPHandshakeStartError_ProcessExitTempFailIsCapacity(t *testing.T) {
 		}
 	}
 }
+
+// An ACP launcher that exits 81 before the handshake completes postponed this
+// session's start. The error stays the handshake failure it was, keeps its
+// message and stderr, and is never endpoint capacity.
+func TestACPHandshakeStartError_ProcessExitStartPostponedIsPostponed(t *testing.T) {
+	hsErr := errors.New("connection closed during initialize")
+
+	err := acpHandshakeStartError("worker", hsErr, runtime.ExitCodeStartPostponed, "pre-start gate holding\n")
+	if !runtime.IsStartPostponed(err) {
+		t.Fatalf("exit 81 = %v, want a typed postponement", err)
+	}
+	var postErr *runtime.StartPostponedError
+	if !errors.As(err, &postErr) || postErr.ExitCode != runtime.ExitCodeStartPostponed {
+		t.Fatalf("StartPostponedError = %+v, want ExitCode %d", postErr, runtime.ExitCodeStartPostponed)
+	}
+	if runtime.IsProviderCapacity(err) {
+		t.Fatalf("exit 81 = %v, want not capacity", err)
+	}
+	if !errors.Is(err, hsErr) {
+		t.Fatalf("exit 81 = %v, want the handshake cause preserved", err)
+	}
+	for _, want := range []string{`acp handshake for "worker"`, "connection closed during initialize", "agent stderr:\npre-start gate holding"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("exit 81 = %q, want substring %q", err, want)
+		}
+	}
+	if !runtime.IsDeclaredStartRefusal(err) {
+		t.Fatalf("exit 81 = %v, want a declared start refusal", err)
+	}
+}

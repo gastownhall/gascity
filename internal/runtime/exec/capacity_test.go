@@ -100,3 +100,49 @@ func TestClassifyExecExit_ProvisionCollisionIsSessionExists(t *testing.T) {
 		t.Errorf("launch collision = %v, want the plain adapter error", err)
 	}
 }
+
+// Exit 81 is a start postponement only from the start op: the launch command
+// declares this session's start must wait on something the command owns. On
+// any other op it is an ordinary failure, and it is never endpoint capacity.
+func TestClassifyExecExit_StartPostponedOnlyForStartOp(t *testing.T) {
+	base := errors.New("exec provider /pack start worker: waiting for trust grant")
+
+	err := classifyExecExit("start", runtime.ExitCodeStartPostponed, "waiting for trust grant", false, base)
+	if !runtime.IsStartPostponed(err) {
+		t.Fatalf("start+81 = %v, want a typed postponement", err)
+	}
+	var postErr *runtime.StartPostponedError
+	if !errors.As(err, &postErr) || postErr.ExitCode != runtime.ExitCodeStartPostponed {
+		t.Fatalf("start+81 StartPostponedError = %+v, want ExitCode %d", postErr, runtime.ExitCodeStartPostponed)
+	}
+	if runtime.IsProviderCapacity(err) {
+		t.Fatalf("start+81 = %v, want not capacity: one session's hold is not endpoint evidence", err)
+	}
+	if err.Error() != base.Error() || !errors.Is(err, base) {
+		t.Fatalf("start+81 = %q, want the formatted adapter error unchanged", err)
+	}
+	if !runtime.IsDeclaredStartRefusal(err) {
+		t.Fatalf("start+81 = %v, want a declared start refusal", err)
+	}
+
+	if err := classifyExecExit("stop", runtime.ExitCodeStartPostponed, "busy", false, base); err == nil || runtime.IsStartPostponed(err) {
+		t.Fatalf("stop+81 = %v, want a plain error", err)
+	}
+	if err := classifyExecExit("provision", runtime.ExitCodeStartPostponed, "busy", false, base); runtime.IsStartPostponed(err) || !errors.Is(err, base) {
+		t.Fatalf("provision+81 = %v, want the plain adapter error", err)
+	}
+}
+
+// A start collision wins over exit 81 exactly as over 75: ErrSessionExists
+// stops the teardown from destroying the live session that owns the name.
+func TestClassifyExecExit_CollisionBeatsStartPostponed(t *testing.T) {
+	base := errors.New(`exec provider /pack start x: session "x" already exists`)
+
+	err := classifyExecExit("start", runtime.ExitCodeStartPostponed, `session "x" already exists`, false, base)
+	if !errors.Is(err, runtime.ErrSessionExists) {
+		t.Fatalf("collision+81 = %v, want ErrSessionExists", err)
+	}
+	if runtime.IsStartPostponed(err) || runtime.IsProviderCapacity(err) {
+		t.Fatalf("collision+81 = %v, want neither postponement nor capacity", err)
+	}
+}
