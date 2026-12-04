@@ -745,17 +745,18 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 	// GC_DOLT_MANAGED_LOCAL marks a controller-local target, which
 	// projectedPodDoltEnv rewrites to the in-cluster service.
 	skip := map[string]bool{
-		"GC_BEADS":                 true,
-		"GC_RIG_PROJECTION_MARKER": true,
-		"GC_SESSION":               true,
-		"GC_EVENTS":                true,
-		"GC_K8S_DOLT_HOST":         true,
-		"GC_K8S_DOLT_PORT":         true,
-		"GC_DOLT_HOST":             true,
-		"GC_DOLT_PORT":             true,
-		"GC_DOLT_MANAGED_LOCAL":    true,
-		"BEADS_DOLT_SERVER_HOST":   true,
-		"BEADS_DOLT_SERVER_PORT":   true,
+		"GC_BEADS":                   true,
+		"GC_RIG_PROJECTION_MARKER":   true,
+		config.K8sWorkerPodMarkerEnv: true,
+		"GC_SESSION":                 true,
+		"GC_EVENTS":                  true,
+		"GC_K8S_DOLT_HOST":           true,
+		"GC_K8S_DOLT_PORT":           true,
+		"GC_DOLT_HOST":               true,
+		"GC_DOLT_PORT":               true,
+		"GC_DOLT_MANAGED_LOCAL":      true,
+		"BEADS_DOLT_SERVER_HOST":     true,
+		"BEADS_DOLT_SERVER_PORT":     true,
 	}
 	for key := range cfgEnv {
 		if strings.HasPrefix(key, "GC_K8S_CITY_") {
@@ -826,6 +827,10 @@ func buildPodEnvWithSecretEnv(cfgEnv map[string]string, podWorkDir, managedServi
 			},
 		})
 	}
+
+	// This marker is generated only by the controller-owned Kubernetes
+	// provider. It distinguishes agent Pods from local managed sessions.
+	env = append(env, corev1.EnvVar{Name: config.K8sWorkerPodMarkerEnv, Value: "true"})
 
 	return env, nil
 }

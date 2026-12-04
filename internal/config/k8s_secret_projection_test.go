@@ -40,6 +40,7 @@ func TestValidateK8sSecretProjectionRejectsMalformedEntries(t *testing.T) {
 		{"blank env secret", K8sConfig{SecretEnv: []K8sSecretEnv{{Name: "TOKEN", Key: "k"}}}, "non-blank"},
 		{"blank env key", K8sConfig{SecretEnv: []K8sSecretEnv{{Name: "TOKEN", Secret: "s"}}}, "non-blank"},
 		{"invalid env name", K8sConfig{SecretEnv: []K8sSecretEnv{{Name: "bad-name", Secret: "s", Key: "k"}}}, "environment variable"},
+		{"reserved worker marker", K8sConfig{SecretEnv: []K8sSecretEnv{{Name: K8sWorkerPodMarkerEnv, Secret: "s", Key: "k"}}}, "reserved"},
 		{"reserved session identity", K8sConfig{SecretEnv: []K8sSecretEnv{{Name: "GC_INSTANCE_TOKEN", Secret: "s", Key: "k"}}}, "reserved"},
 		{"reserved store identity", K8sConfig{SecretEnv: []K8sSecretEnv{{Name: "BEADS_DOLT_SERVER_DATABASE", Secret: "s", Key: "k"}}}, "reserved"},
 		{"duplicate env name", K8sConfig{SecretEnv: []K8sSecretEnv{{Name: "TOKEN", Secret: "s", Key: "k"}, {Name: "TOKEN", Secret: "s2", Key: "k"}}}, "duplicated"},
