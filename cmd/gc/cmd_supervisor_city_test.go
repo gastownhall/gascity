@@ -3195,3 +3195,13 @@ func TestRegisterCityWithSupervisorReloadsLiveSupervisorWithoutServiceRefresh(t 
 		})
 	}
 }
+
+func TestRegisterCityWithSupervisorStartStillRefreshesService(t *testing.T) {
+	ensures, reloads := registerLiveSupervisorCalls(t, "gc start")
+	if ensures != 1 {
+		t.Fatalf("ensureSupervisorRunningHook called %d times, want 1", ensures)
+	}
+	if reloads != 1 {
+		t.Fatalf("reloadSupervisorHook called %d times, want 1", reloads)
+	}
+}
