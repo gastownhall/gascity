@@ -2696,8 +2696,9 @@ func hookClaimLifecycleCandidate(bead beads.Bead, opts hookClaimOptions) bool {
 // either key and only from the claiming session's own checkout, which is the one
 // case where the bead has named no workspace for the branch to come from. A bead
 // that records a checkout keeps it, even an unusable one, because overwriting the
-// canonical key while the legacy key disagrees is a state worktreeSpecForBead
-// refuses outright.
+// canonical key while the legacy key disagrees is a state the patch must not
+// create: worktreeSpecForBead refuses it outright whenever the bead carries
+// ownership evidence.
 //
 // gc.claimed_at (OBS-001) is differently shaped from all of those: it is
 // WRITE-ONCE, stamped only when absent from the bead's current metadata and never
@@ -2736,7 +2737,9 @@ func hookClaimIdentityPatch(bead beads.Bead, opts hookClaimOptions, ops hookClai
 	// and stamping the session dir there would write a canonical gc.work_dir while
 	// the legacy key keeps the store path. worktreeSpecForBead
 	// (pool_desired_state.go) treats a canonical/legacy disagreement as a hard
-	// error, so that write would starve the bead of a session rather than help it;
+	// error when the bead carries ownership evidence, so that write would starve
+	// such a bead of a session rather than help it, and it is still a state this
+	// patch must not create for any bead;
 	// workDirStampWouldClobberEvidence (pool_slot_workdir.go) refuses the same
 	// manufactured conflict on the reconciler side for the same reason. A bead that
 	// recorded the store under both keys is therefore left alone: it is stamped with

@@ -49,19 +49,22 @@
 #       revalidate-then-force sequence, the interrupted-bootstrap reset)
 #       holds it exclusive, so a destructive step never lands on another
 #       initializer's in-flight migration (default:
-#       gc-beads-bd-init-locks-<uid> under $TMPDIR or /tmp, one directory
-#       per OS user, because a lock directory or file another user or a
-#       sudo run created is not writable by this one; initializers running
-#       as different OS users share a lock only when this names one
-#       directory they can all write to). Where flock is installed, an init
+#       /tmp/gc-beads-bd-init-locks-<uid>, one directory per OS user,
+#       because a lock directory or file another user or a sudo run created
+#       is not writable by this one). Where flock is installed, an init
 #       that takes the lock must be able to create its lock file here, and
 #       fails naming the file when it cannot. An init that only adopts an
 #       existing database that does not look like an interrupted bootstrap
-#       never takes it. Not under GC_CITY_PATH on purpose: two
-#       cities/worktrees that share one managed Dolt server can target the
-#       same dolt_database from different city paths, so the lock must
-#       resolve to the same file for both regardless of which city each
-#       process was invoked from.
+#       never takes it. Neither GC_CITY_PATH nor $TMPDIR is consulted, on
+#       purpose: two cities/worktrees that share one managed Dolt server can
+#       target the same dolt_database from different city paths or with
+#       different TMPDIRs, so the lock must resolve to the same file for
+#       both regardless of which city or environment each process was
+#       invoked from. Residual limits: initializers running as different OS
+#       users share a lock only when this names one directory they can all
+#       write to; and initializers whose /tmp is a private mount namespace
+#       (systemd PrivateTmp, a container) share no path at all, which only
+#       a server-side lock could fix.
 #   GC_DOLT_INIT_LOCK_TIMEOUT_MS — wait budget for that lock before op_init
 #       gives up on a concurrent initializer and fails closed instead of
 #       proceeding unprotected, in milliseconds (default: 60000).
@@ -93,11 +96,12 @@ DOLT_LOGLEVEL="${GC_DOLT_LOGLEVEL:-warning}"
 LSOF_TIMEOUT_SECONDS="${GC_LSOF_TIMEOUT_SECONDS:-2}"
 CONCURRENT_START_READY_TIMEOUT_MS="${GC_DOLT_CONCURRENT_START_READY_TIMEOUT_MS:-}"
 LOCK_RELEASE_TIMEOUT_MS="${GC_DOLT_LOCK_RELEASE_TIMEOUT_MS:-60000}"
-# Deliberately NOT derived from GC_CITY_PATH — see op_init's use of this for
-# why (two cities/worktrees sharing one managed Dolt server must resolve to
-# the same lock file despite having different city paths). The per-user
-# default is resolved by acquire_init_lock, so invocations that never take
-# the lock never run id(1).
+# Deliberately NOT derived from GC_CITY_PATH or TMPDIR — see op_init's use of
+# this for why (two cities/worktrees sharing one managed Dolt server must
+# resolve to the same lock file despite having different city paths or
+# TMPDIRs). The per-user default (/tmp/gc-beads-bd-init-locks-<uid>) is
+# resolved by acquire_init_lock, so invocations that never take the lock
+# never run id(1).
 INIT_LOCK_DIR="${GC_DOLT_INIT_LOCK_DIR:-}"
 INIT_LOCK_TIMEOUT_MS="${GC_DOLT_INIT_LOCK_TIMEOUT_MS:-60000}"
 BEADS_BACKEND="${GC_BEADS_BACKEND:-${BEADS_BACKEND:-dolt}}"
@@ -1194,7 +1198,7 @@ acquire_init_lock() {
         exclusive) mode_flag=-x ;;
         *) die "acquire_init_lock: unknown lock mode '$mode'" ;;
     esac
-    [ -n "$INIT_LOCK_DIR" ] || INIT_LOCK_DIR="${TMPDIR:-/tmp}/gc-beads-bd-init-locks-$(id -u)"
+    [ -n "$INIT_LOCK_DIR" ] || INIT_LOCK_DIR="/tmp/gc-beads-bd-init-locks-$(id -u)"
     local init_lock_file="$INIT_LOCK_DIR/$db.lock"
     case "$INIT_LOCK_TIMEOUT_MS" in
         ''|*[!0-9]*) INIT_LOCK_TIMEOUT_MS=60000 ;;
@@ -3070,7 +3074,12 @@ clean_stale_sockets() {
     done
 }
 
-# ensure_beads_role ensures beads.role is set in global git config.
+# ensure_beads_role ensures beads.role is set, reading the effective git config
+# (includes and conditional includes honored, as bd sees it) from the optional
+# directory argument. It writes the default to global git config only when git
+# reports the key missing (exit status 1). A blank value or any other read
+# failure is reported on stderr and left alone: the helper returns 0 and writes
+# nothing, as it always did when the key existed.
 # bd exits non-zero with "beads.role not configured" (gastownhall/beads#2950)
 # when this key is absent. That non-zero exit causes the `run_bd_pinned … ||
 # true` calls in op_init to fail silently, leaving issue_prefix and
@@ -3078,9 +3087,25 @@ clean_stale_sockets() {
 # bd-create call fail with "database not initialized". Defaulting to
 # "maintainer" matches the role that gc-managed agents use to create beads.
 ensure_beads_role() {
-    if git config --global beads.role >/dev/null 2>&1; then
-        return 0
-    fi
+    local role_dir="${1:-}" role="" rc=0 detail=""
+    [ -d "$role_dir" ] || role_dir=.
+    role=$(cd "$role_dir" 2>/dev/null || exit 128; git config --includes --get beads.role 2>/dev/null) || rc=$?
+    case "$rc" in
+        0)
+            if [ -n "$(printf '%s' "$role" | tr -d '[:space:]')" ]; then
+                return 0
+            fi
+            detail=$(cd "$role_dir" 2>/dev/null && git config --includes --show-origin --get beads.role 2>/dev/null | cut -f1) || true
+            echo "gc-beads-bd: warning: beads.role is blank in git config (${detail:-unknown location}); beads.role left unchanged" >&2
+            return 0
+            ;;
+        1) ;;
+        *)
+            detail=$(cd "$role_dir" 2>&1 && git config --includes --get beads.role 2>&1 | head -n 1) || true
+            echo "gc-beads-bd: warning: cannot read beads.role from git config (${detail:-exit status $rc}); beads.role left unchanged" >&2
+            return 0
+            ;;
+    esac
     echo "gc-beads-bd: setting git config --global beads.role maintainer" >&2
     git config --global beads.role maintainer || die "failed to set git config beads.role"
 }
@@ -4507,7 +4532,7 @@ op_init() {
     unset BEADS_DIR
     export BEADS_DIR="$beads_dir"
     ensure_beads_dir_permissions "$dir"
-    ensure_beads_role
+    ensure_beads_role "$dir"
 
     if [ -z "$dolt_database" ]; then
         # Compatibility fallback for direct gc-beads-bd invocations.

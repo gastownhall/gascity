@@ -216,8 +216,10 @@ gc agent resume <name> [flags]
 Suspend an agent by setting suspended=true in its durable config.
 
 Suspended agents are skipped by the reconciler — their sessions are not
-started or restarted. Existing sessions continue running but won't be
-replaced if they exit. Use "gc agent resume" to restore.
+started or restarted. The reconciler drains a live session unless it
+still holds open assigned work, and while suspended "gc hook --claim"
+claims nothing: it answers with a drain instead. Use "gc agent resume"
+to restore.
 
 ```
 gc agent suspend <name> [flags]
@@ -2741,7 +2743,7 @@ gc mail
 | [gc mail delete](#gc-mail-delete) | Delete one or more messages (closes the beads) |
 | [gc mail inbox](#gc-mail-inbox) | List unread messages (defaults to your inbox) |
 | [gc mail mark-read](#gc-mail-mark-read) | Mark one or more messages as read |
-| [gc mail mark-unread](#gc-mail-mark-unread) | Mark a message as unread |
+| [gc mail mark-unread](#gc-mail-mark-unread) | Mark one or more messages as unread |
 | [gc mail peek](#gc-mail-peek) | Show a message without marking it as read |
 | [gc mail read](#gc-mail-read) | Read a message and mark it as read |
 | [gc mail reply](#gc-mail-reply) | Reply to a message |
@@ -2863,10 +2865,10 @@ gc mail mark-read <id>... [flags]
 
 ## gc mail mark-unread
 
-Mark a message as unread. The message will appear again in inbox results.
+Mark one or more messages as unread, taking IDs like mark-read. They will appear again in inbox results.
 
 ```
-gc mail mark-unread <id> [flags]
+gc mail mark-unread <id>... [flags]
 ```
 
 | Flag | Type | Default | Description |
@@ -3351,6 +3353,9 @@ Closed order-tracking history is deleted after
 always retaining at least the latest 10 closed tracking beads per order.
 The manual command runs to completion; controller startup and watchdog sweeps
 use bounded cleanup to avoid spending an unbounded tick on stale work.
+--max-delete caps how many closed tracking beads one run deletes; the run then
+exits 0 and the next run continues with what is left. The cap counts
+deletions only; it does not bound how long a run takes.
 
 Use --include-wisps for operator recovery of abandoned order-run wisp
 subtrees whose open descendants are also older than --stale-after. Pass one
@@ -3371,6 +3376,7 @@ gc order sweep-tracking [order ...] [flags]
 | `--confirm` | bool |  | confirm bulk deletion when eligible count &gt; GC_BULK_DELETE_CONFIRM_THRESHOLD (default 20) |
 | `--dry-run` | bool |  | report stale order-tracking and order wisp beads without closing them |
 | `--include-wisps` | bool |  | also close stale order-run wisp subtrees with open descendants |
+| `--max-delete` | int |  | delete at most this many closed order-tracking beads in this run (0 = no limit) |
 | `--quiet` | bool |  | suppress success output |
 | `--stale-after` | duration | `10m0s` | minimum age for an open tracking bead to be closed |
 
@@ -5110,8 +5116,13 @@ gc session submit mayor "stop and do this instead" --intent interrupt_now
 
 ## gc session suspend
 
-Suspend an active session by stopping its runtime process.
-The session bead persists and can be resumed later.
+Suspend an active session. The session bead persists and can be resumed later.
+
+When a controller manages the city, suspend records an operator hold and
+returns without waiting: the controller stops the runtime process when it
+drains the hold, so the runtime can still be running when the command exits.
+A "gc session wake" before that stop cancels the suspend and the runtime keeps
+running. Without a controller, suspend stops the runtime process itself.
 
 Accepts a session ID (e.g., gc-42) or session alias (e.g., mayor).
 

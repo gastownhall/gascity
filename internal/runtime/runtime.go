@@ -28,6 +28,12 @@ var ErrSessionExists = errors.New("session already exists")
 // Callers should back off and retry rather than treating it as a failure.
 var ErrSessionInitializing = errors.New("session is initializing")
 
+// ErrExistingSessionInitializing is the narrower form of ErrSessionInitializing
+// returned when Start found infrastructure that already existed before the
+// attempt (for example, a young Kubernetes pod). Callers that minted identity
+// before Start can use it to restore the identity still carried by that pod.
+var ErrExistingSessionInitializing = errors.New("existing session is initializing")
+
 // ErrInteractionUnsupported reports that a provider does not implement the
 // structured pending/respond interaction capability for the requested session.
 var ErrInteractionUnsupported = errors.New("session interaction is unsupported")
@@ -1241,8 +1247,8 @@ type LiveRuntime struct {
 	// negative form cannot be made reliable: recognizing a reparent destination
 	// means knowing which pid is the child subreaper, and under a
 	// user@UID.service that is the `systemd --user` manager, which a caller can
-	// only DETECT (see pidutil.DetectUserSubreaperPID) by walking its OWN
-	// ancestry. When the caller's ancestry and the target's diverge — a
+	// only DETECT (see pidutil.DetectSubreapers) for its OWN orphans, by
+	// orphaning a probe. When the caller's ancestry and the target's diverge — a
 	// controller (re)started from an ssh shell or a system unit while the tmux
 	// server descends from the user manager — detection returns nothing and an
 	// orphan's large live ppid reads as a live owning parent.
@@ -1624,6 +1630,19 @@ type Config struct {
 	// fingerprint: capture is applied at the leaf, and arming or healing it
 	// never restarts the agent.
 	ProgramStatus ProgramStatusArm
+}
+
+// K8sSecretEnv projects a Kubernetes Secret key into a pod environment variable.
+type K8sSecretEnv struct {
+	Name   string
+	Secret string
+	Key    string
+}
+
+// K8sSecretMount projects a Kubernetes Secret into a pod filesystem path.
+type K8sSecretMount struct {
+	Secret    string
+	MountPath string
 }
 
 // OverlayProviderNames returns the effective provider overlay slots to stage for
