@@ -190,3 +190,83 @@ func TestInstallSupervisorLaunchdCarriedEnvUnchangedSkipsLaunchctl(t *testing.T)
 		t.Fatalf("stdout = %q, want install confirmation for %s", stdout.String(), plistPath)
 	}
 }
+
+// TestInstallSupervisorLaunchdRefusesUnparseableExistingPlist covers the
+// refuse half of the carry: a plist whose EnvironmentVariables gc cannot
+// read (here a binary bplist00 file) is never silently overwritten.
+// Without --force the install fails, the file stays byte-identical, no
+// launchctl command runs, and stderr names the path and a remedy. With
+// --force it is overwritten with a warning that the existing environment
+// was not kept.
+func TestInstallSupervisorLaunchdRefusesUnparseableExistingPlist(t *testing.T) {
+	homeDir := t.TempDir()
+	gcHome := filepath.Join(homeDir, ".gc")
+	currentBinary := filepath.Join(homeDir, "bin", "gc")
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", gcHome)
+
+	bplist := append([]byte("bplist00"), 0, 1, 2, 3, 0xff)
+	plistPath := supervisorLaunchdPlistPath()
+	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plistPath, bplist, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	oldRun := supervisorLaunchctlRun
+	oldAlive := supervisorAliveHook
+	var calls []string
+	supervisorLaunchctlRun = func(args ...string) error {
+		calls = append(calls, strings.Join(args, " "))
+		return nil
+	}
+	supervisorAliveHook = func() int { return 0 }
+	t.Cleanup(func() {
+		supervisorLaunchctlRun = oldRun
+		supervisorAliveHook = oldAlive
+	})
+
+	data := supervisorInstallGuardServiceData(gcHome, currentBinary)
+
+	setSupervisorInstallForceForTest(t, false)
+	var stdout, stderr bytes.Buffer
+	if code := installSupervisorLaunchd(data, &stdout, &stderr); code != 1 {
+		t.Fatalf("installSupervisorLaunchd code = %d, want 1; stderr=%q", code, stderr.String())
+	}
+	got, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", plistPath, err)
+	}
+	if !bytes.Equal(got, bplist) {
+		t.Fatalf("refused install rewrote the unparseable plist:\n got: %q\nwant: %q", got, bplist)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("launchctl calls = %v, want none when the existing plist is refused", calls)
+	}
+	for _, want := range []string{plistPath, "plutil -convert xml1", "--force"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr = %q, want it to name %q", stderr.String(), want)
+		}
+	}
+
+	setSupervisorInstallForceForTest(t, true)
+	calls = nil
+	stderr.Reset()
+	if code := installSupervisorLaunchd(data, &stdout, &stderr); code != 0 {
+		t.Fatalf("installSupervisorLaunchd --force code = %d; stderr=%q", code, stderr.String())
+	}
+	got, err = os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) after --force: %v", plistPath, err)
+	}
+	if _, err := launchdPlistEnvironment(got); err != nil {
+		t.Fatalf("forced install did not write a readable plist: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "without keeping") {
+		t.Fatalf("stderr = %q, want the not-kept warning", stderr.String())
+	}
+	if len(calls) == 0 {
+		t.Fatalf("launchctl calls = %v, want the reload after a forced install", calls)
+	}
+}
