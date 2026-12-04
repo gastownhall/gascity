@@ -106,6 +106,24 @@ func TestInstallSupervisorLaunchdCarriesOperatorEnv(t *testing.T) {
 	}
 }
 
+func TestInstallSupervisorLaunchdCarriedEnvUnchangedSkipsLaunchctl(t *testing.T) {
+	path, calls := supervisorEnvCarryLaunchdFixture(t, 4242)
+	data := supervisorEnvCarryServiceData(supervisorServiceEnvVar{Name: "USER", Value: "operator"})
+	installed := renderSupervisorEnvCarryLaunchd(t, data, supervisorServiceEnvVar{Name: "GC_BEADS", Value: "file"})
+	writeSupervisorEnvCarryFile(t, path, installed)
+
+	var stdout, stderr bytes.Buffer
+	if code := installSupervisorLaunchd(data, &stdout, &stderr); code != 0 {
+		t.Fatalf("installSupervisorLaunchd code = %d; stderr=%q", code, stderr.String())
+	}
+	if got := readSupervisorEnvCarryFile(t, path); !bytes.Equal(got, installed) {
+		t.Fatalf("plist changed for an unchanged merged render:\n--- before\n%s\n--- after\n%s", installed, got)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("launchctl calls = %v, want none for an unchanged live service", *calls)
+	}
+}
+
 func TestSupervisorServiceEnvCarry(t *testing.T) {
 	live := []supervisorServiceEnvVar{
 		{Name: execenv.UsageMetricsDisableEnv, Value: "1"},
