@@ -13,6 +13,8 @@ import (
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/mail"
 )
 
 // primeIdentityAgent is the qualified identity the guard fixtures run as: a
@@ -92,6 +94,13 @@ func newPrimeIdentityCity(t *testing.T, rigPaths map[string]string) primeIdentit
 	if err != nil {
 		t.Fatalf("openCityStoreAt: %v", err)
 	}
+	// A codex session takes its provider key from the hook payload, so the
+	// key write is a real side effect of every hook these fixtures run.
+	if err := store.SetMetadata(sessionID, "provider_kind", "codex"); err != nil {
+		t.Fatalf("SetMetadata(provider_kind): %v", err)
+	}
+	t.Setenv("GC_PROVIDER_SESSION_ID", "")
+	t.Setenv("GEMINI_SESSION_ID", "")
 
 	t.Setenv("GC_CITY", cityDir)
 	t.Setenv("GC_ALIAS", primeIdentityAgent)
@@ -120,6 +129,12 @@ func newPrimeIdentityCity(t *testing.T, rigPaths map[string]string) primeIdentit
 	t.Cleanup(func() { startNudgePoller = prevPoller })
 
 	return primeIdentityCity{cityDir: cityDir, rigDirs: rigDirs, sessionID: sessionID, store: store, pollers: pollers}
+}
+
+func (r *primeIdentityPollerRecorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
 }
 
 // mkdir creates a directory under the city and returns its absolute path.
@@ -210,6 +225,43 @@ func TestPrimeHookIdentityMismatchRefusesForeignRigCwd(t *testing.T) {
 	for _, want := range []string{`rig "alpha"`, `rig "bravo"`} {
 		if !strings.Contains(context, want) {
 			t.Fatalf("notice does not name scope %s:\n%s", want, context)
+		}
+	}
+}
+
+// TestPrimeHookIdentityMismatchWithholdsSessionSideEffects covers AC-2: on the
+// AC-1 mismatch, neither a SessionStart nor an event-less hook writes the
+// provider key onto the identity's session bead, consumes its handoff mail or
+// starts its nudge poller.
+func TestPrimeHookIdentityMismatchWithholdsSessionSideEffects(t *testing.T) {
+	c := newPrimeIdentityCity(t, map[string]string{"alpha": "rigs/alpha", "bravo": "rigs/bravo"})
+	t.Setenv("GC_DIR", c.rigDirs["alpha"])
+	bravoCwd := c.mkdir(t, "rigs/bravo/work")
+	handoff, ok := createHandoffMail(c.store, c.store, events.Discard, c.sessionID, c.sessionID,
+		[]string{"context cycle", "continue the durable task"}, "context cycle",
+		[]string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel}, &bytes.Buffer{})
+	if !ok {
+		t.Fatal("createHandoffMail(auto) failed")
+	}
+
+	for _, event := range []string{"SessionStart", ""} {
+		code, context, stderr := runPrimeIdentityHook(t, primeIdentityHookPayload(t, event, bravoCwd))
+		assertPrimeIdentityRefused(t, code, context, stderr, bravoCwd)
+		if strings.Contains(context, handoff.ID) {
+			t.Fatalf("event %q: hook injected %s's handoff %s:\n%s", event, primeIdentityAgent, handoff.ID, context)
+		}
+		if got := reloadSessionKey(t, c.cityDir, c.sessionID); got != "" {
+			t.Fatalf("event %q: session_key = %q, want empty: the foreign session's provider key was written onto %s's bead", event, got, primeIdentityAgent)
+		}
+		b, err := c.store.Get(handoff.ID)
+		if err != nil {
+			t.Fatalf("event %q: Get(handoff): %v", event, err)
+		}
+		if b.Status != "open" || b.Metadata[mail.ReadMetadataKey] == "true" {
+			t.Fatalf("event %q: handoff status=%q read=%q, want open and unread", event, b.Status, b.Metadata[mail.ReadMetadataKey])
+		}
+		if n := c.pollers.count(); n != 0 {
+			t.Fatalf("event %q: started %d nudge pollers, want none", event, n)
 		}
 	}
 }
