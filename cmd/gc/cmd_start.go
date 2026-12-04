@@ -9,7 +9,6 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
-	goruntime "runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -468,10 +467,7 @@ Use "gc supervisor run" for foreground operation.`,
 				fmt.Fprintln(stderr, "gc start: --json is only supported for supervisor-managed start") //nolint:errcheck // best-effort stderr
 				return errExit
 			}
-			if err := symlinkPreflight(goruntime.GOOS, os.Symlink); err != nil {
-				fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
-				return err
-			}
+			warnIfSymlinksUnavailable("start", symlinkProbe, stderr)
 			if doStartJSON(args, foregroundMode, jsonOut, stdout, stderr) != 0 {
 				return errExit
 			}
