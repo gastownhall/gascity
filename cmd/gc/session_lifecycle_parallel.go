@@ -302,6 +302,9 @@ type preparedStart struct {
 	// nil when the endpoint is unguarded. Every path that holds one resolves
 	// it exactly once (resolveStartCapacity / abandonCapacityTicket).
 	capacityTicket *capacityTicket
+	// postponeMemo paces this session's starts after a postponement; the
+	// commit notes or clears its record. Nil paces nothing.
+	postponeMemo *startPostponeMemo
 	// circuitBreakerBefore is the identity's breaker entry before this attempt
 	// was recorded. It travels with the prepared start so a completed store-only
 	// result can undo restart accounting when Provider.Start was not reached.
@@ -529,6 +532,9 @@ type startExecutionOptions struct {
 	// deferralSeen is the never-started pending creates the run's planning
 	// snapshot contained. Nil publishes nothing to the memo.
 	deferralSeen map[string]struct{}
+	// postponeMemo paces sessions whose launch command postponed their
+	// start. Nil paces nothing.
+	postponeMemo *startPostponeMemo
 	// onDeathGate holds names whose on_death hook is queued or running;
 	// their starts wait. Nil holds nothing.
 	onDeathGate *onDeathGate
@@ -2973,6 +2979,9 @@ func commitAsyncStartResultWithContext(
 // retries next tick.
 func settleUncommittedAsyncStart(result startResult, refresh asyncStartRefreshVerdict, sp runtime.Provider, sessFront *sessionpkg.Store, clk clock.Clock, stderr io.Writer) string {
 	restoreUnattemptedStartCircuitBreaker(result, sessFront, stderr)
+	if result.err != nil && result.startPostponed {
+		result.prepared.postponeMemo.note(result.prepared.candidate.info.ID, clk.Now())
+	}
 	if startResultRestoresPreWakeIdentity(result) {
 		restorePreWakeStateWithIdentity(result.prepared, sessFront, stderr, true, startResultRequiresFencedIdentityRestore(result))
 	}
@@ -3806,6 +3815,10 @@ func commitStartResultTraced(
 	name := result.prepared.candidate.name()
 	tp := result.prepared.candidate.tp
 	restoreUnattemptedStartCircuitBreaker(result, sessFront, stderr)
+	postponed := result.err != nil && result.startPostponed
+	if !postponed && !startOutcomeDefersCommit(result.outcome) && !startResultRequiresStoreOnlyCommit(result) {
+		result.prepared.postponeMemo.clear(info.ID)
+	}
 	// A capacity refusal is checked first, ahead of every failure arm
 	// including the terminal-error classifier: the endpoint refused, so
 	// nothing about this session is terminal or crash-looping.
@@ -3818,8 +3831,8 @@ func commitStartResultTraced(
 		commitCapacityRefusal(result, sessFront, wave, stderr)
 		return startCommitFailed
 	}
-	if result.err != nil && result.startPostponed {
-		commitStartPostponed(result, sessFront, wave, stderr, trace)
+	if postponed {
+		commitStartPostponed(result, sessFront, clk, wave, stderr, trace)
 		return startCommitFailed
 	}
 	// Session startup is not yet safe to decide — back off silently without
@@ -4079,16 +4092,18 @@ func commitCapacityRefusal(result startResult, sessFront *sessionpkg.Store, wave
 // postponed. Like a capacity refusal it undoes PreWake (restorePreWakeState)
 // and records no rollback, startup-health episode, wake failure or
 // conversation reset; unlike one it is no evidence about the endpoint.
-func commitStartPostponed(result startResult, sessFront *sessionpkg.Store, wave int, stderr io.Writer, trace *sessionReconcilerTraceCycle) {
+func commitStartPostponed(result startResult, sessFront *sessionpkg.Store, clk clock.Clock, wave int, stderr io.Writer, trace *sessionReconcilerTraceCycle) {
 	name := result.prepared.candidate.name()
 	tp := result.prepared.candidate.tp
-	fmt.Fprintf(stderr, "session reconciler: start of %s postponed by its launch command: %s\n", name, formatLifecycleError(result.err)) //nolint:errcheck
+	retryAfter := result.prepared.postponeMemo.note(result.prepared.candidate.info.ID, clk.Now())
+	fmt.Fprintf(stderr, "session reconciler: start of %s postponed by its launch command; retrying after %s: %s\n", name, retryAfter, formatLifecycleError(result.err)) //nolint:errcheck
 	telemetry.RecordAgentStart(context.Background(), name, tp.DisplayName(), result.err)
 	restorePreWakeState(result.prepared, sessFront, stderr)
 	if trace != nil {
 		fields := traceRecordPayload{
 			"template":     tp.TemplateName,
 			"session_name": name,
+			"retry_after":  retryAfter.String(),
 			"error":        formatLifecycleError(result.err),
 		}
 		var postponed *runtime.StartPostponedError
@@ -6030,6 +6045,7 @@ func executePlannedStartsTraced(
 					rec.Record(staleKeyConversationResetEvent(item.candidate.info, item.candidate.tp))
 				}
 				item.capacityTicket = ticket
+				item.postponeMemo = startOpts.postponeMemo
 				if ticket != nil && ticket.probe {
 					probed[endpoint] = true
 				}
