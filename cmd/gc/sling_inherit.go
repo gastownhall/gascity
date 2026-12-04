@@ -208,10 +208,12 @@ func resolveInheritedInitiator(src slingInheritSources, stderr io.Writer) string
 }
 
 // collectSlingInheritClaims returns the caller's claims, each with the store it
-// was read from: the session's current claim while the session still holds it
-// (claimedWorkStillHeldBy), then every in_progress bead assigned to one of its
+// was read from: the session's current claim until that claim has ended
+// (claimEndedReason), then every in_progress bead assigned to one of its
 // identities in each claim store. A current-claim pointer outlives a release
-// or a reclaim by another session until the session's next claim.
+// or a reclaim by another session until the session's next claim. The current
+// claim's assignee is not judged: it can carry a form the caller's identities
+// do not name (a pool seat's), so a claim the session handed on still counts.
 func collectSlingInheritClaims(src slingInheritSources) ([]slingInheritClaim, error) {
 	var claims []slingInheritClaim
 	seen := map[string]bool{}
@@ -232,7 +234,7 @@ func collectSlingInheritClaims(src slingInheritSources) ([]slingInheritClaim, er
 			if err != nil {
 				return nil, err
 			}
-			if found && claimedWorkStillHeldBy(b, src.sessionID) {
+			if found && claimEndedReason(b, src.sessionID) == "" {
 				add(b, home)
 			}
 		}

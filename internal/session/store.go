@@ -612,12 +612,12 @@ func (s *Store) RecordCurrentBead(id, beadID string) error {
 // `gc hook --claim` (beadmeta.CurrentClaimBeadIDMetadataKey) — or clears the
 // stamp when beadID is empty. It reports whether a write was actually issued.
 //
-// It is deliberately a different key from RecordCurrentBead's: that one records
-// a controller-side assignment the reconciler made at wake time, this one
-// records a claim the session made for itself, and a shared key would let the
-// two lanes overwrite each other. Callers must clear it on every path that takes
-// the work back off the session — a stale stamp names a bead the session no
-// longer owns.
+// It is deliberately a different key from RecordCurrentBead's, which records a
+// reconciler's wake-time assignment: a shared key would let the two lanes
+// overwrite each other. Callers clear it on every path of theirs that takes the
+// work back off the session, but a hand-off through bd (`gc bd update
+// --assignee`) clears nothing: a reader acting on ownership checks the stamp
+// against the bead it names (cmd/gc's sessionOwnsLiveClaim, gc hook current).
 //
 // The read is validatedBead, so the id is resolved EXACTLY (the bead store's
 // Get surfaces a prefix collision as beads.ErrIDCollision) and a non-session
@@ -647,8 +647,8 @@ func (s *Store) SetCurrentClaim(id, beadID string) (bool, error) {
 }
 
 // CurrentClaimBeadID returns the id of the work bead this session most recently
-// claimed through `gc hook --claim` ("" when unset). It is the read half of
-// SetCurrentClaim and the front door for `gc hook current`.
+// claimed through `gc hook --claim` ("" when unset): the read half of
+// SetCurrentClaim. The bead may have left the session since (SetCurrentClaim).
 //
 // It shares Get's validation and error contract (both route through
 // validatedBead): a present-but-non-session bead is ErrSessionNotFound and an
