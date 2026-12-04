@@ -463,7 +463,9 @@ func TestInstallSupervisorServiceLeavesAnUnreachableUserManagerToTheInstall(t *t
 // was.
 func launchdInstall(t *testing.T, next string) (int, string, []string, bool) {
 	t.Helper()
-	const installed = "old plist\n"
+	const installed = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>old plist</string></dict></plist>
+`
 	path := supervisorLaunchdPlistPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)

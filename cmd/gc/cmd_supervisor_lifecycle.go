@@ -2582,7 +2582,14 @@ func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Wri
 	var installedEnv map[string]string
 	installedEnvRead := false
 	if hadCurrent {
-		if env, err := launchdPlistEnvironment(existing); err == nil {
+		env, err := launchdPlistEnvironment(existing)
+		if err != nil {
+			if !supervisorInstallForce {
+				fmt.Fprintf(stderr, "gc supervisor install: cannot read the environment of existing plist %s: %v; refusing to overwrite it and lose that environment. Convert it to an XML plist with 'plutil -convert xml1 %s' and rerun, or run 'gc supervisor install --force' to overwrite it without keeping its environment.\n", path, err, path) //nolint:errcheck // best-effort stderr
+				return 1
+			}
+			warnSupervisorServiceEnvNotKept(stderr, "plist", path, err)
+		} else {
 			installedEnv, installedEnvRead = env, true
 		}
 	}
