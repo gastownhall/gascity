@@ -45,14 +45,20 @@ func (s primeHookScope) String() string {
 // whose checkout or worktree root (<root>/<rig>, for the configured worktrees
 // root and <city>/.gc/worktrees) holds dir by the longest match wins, so a rig
 // whose checkout is the city root cannot claim another rig's checkout or
-// worktrees. Otherwise dir inside cityPath is city scope, and anything else is
-// none. Every path is normalized with symlinks resolved, so one directory
+// worktrees. Next, a directory inside the city that a .beads redirect binds to
+// a rig is that rig's. Otherwise dir inside cityPath is city scope, and
+// anything else is none. Every path is normalized with symlinks resolved, so one directory
 // always classifies the same however it is spelled. cfg is not mutated: rig
 // paths are resolved on a copy.
 func primeHookDirScope(cfg *config.City, cityPath, dir string) primeHookScope {
 	cleanDir := normalizePathForCompare(dir)
 	if name, ok := primeHookEnclosingRig(cfg, cityPath, cleanDir); ok {
 		return primeHookScope{kind: primeHookScopeRig, rig: name}
+	}
+	// A redirect that cannot be attributed (an undeclared store, an unreadable
+	// file) binds dir to no rig; classification falls through to the city.
+	if rig, ok, err := rigFromRedirectedBeadsDir(cfg, cityPath, cleanDir); err == nil && ok {
+		return primeHookScope{kind: primeHookScopeRig, rig: rig.Name}
 	}
 	if pathWithinScope(cleanDir, normalizePathForCompare(cityPath)) {
 		return primeHookScope{kind: primeHookScopeCity}
