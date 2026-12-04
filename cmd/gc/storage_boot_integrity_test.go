@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
@@ -269,5 +270,70 @@ func TestOnlyTheControllerGateProbesAMarkedBinding(t *testing.T) {
 				t.Errorf("quick_check ran on %v, want none", *probed)
 			}
 		})
+	}
+}
+
+// TestCorruptBindingFailsTheStartFast is issue #9231 through the start path: a
+// supervisor building a corrupt city's runtime under start_ready_timeout=5m
+// records the refusal as an init failure, and `gc start`'s wait surfaces it at
+// once instead of waiting out the timeout. Nothing past the gate runs, so the
+// supervisor log carries no stale name-claim sweep or startup watchdog line.
+func TestCorruptBindingFailsTheStartFast(t *testing.T) {
+	t.Setenv("GC_BEADS", "bd")
+	request, target := corruptConvergedSplitCity(t)
+	cfg := request.Cfg
+	cfg.Daemon.StartReadyTimeout = "5m"
+	readyTimeout := cfg.Daemon.StartReadyTimeoutDuration()
+	if readyTimeout != 5*time.Minute {
+		t.Fatalf("precondition: start_ready_timeout = %s, want 5m", readyTimeout)
+	}
+	const restore = "gc storage snapshot restore <id> --binding --fleet-stopped"
+
+	started := time.Now()
+	var supervisorLog bytes.Buffer
+	cr, err := newCityRuntime(CityRuntimeParams{
+		CityPath: request.CityPath,
+		CityName: "test-city",
+		Cfg:      cfg,
+		Stdout:   io.Discard,
+		Stderr:   &supervisorLog,
+	})
+	if cr != nil {
+		t.Fatal("newCityRuntime built a runtime over a corrupt binding")
+	}
+	if err == nil {
+		t.Fatalf("newCityRuntime accepted the corrupt binding %s", target.Database)
+	}
+	initFailure := fmt.Sprintf("city runtime: %v", err)
+
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int { return 0 },
+		func(_, _ io.Writer) int { return 0 },
+		func() int { return 4242 },
+		func(string) (bool, string, bool) { return false, "init_failed", true },
+		readyTimeout,
+		time.Millisecond,
+	)
+	supervisorCityErrorHook = func(string) string { return initFailure }
+	waitErr := waitForSupervisorCity(request.CityPath, true, readyTimeout, io.Discard)
+	elapsed := time.Since(started)
+
+	if waitErr == nil {
+		t.Fatal("gc start's wait reported the corrupt city running")
+	}
+	if elapsed >= time.Minute {
+		t.Errorf("the start failed after %s, want well within 60s of a 5m start_ready_timeout", elapsed)
+	}
+	text := waitErr.Error()
+	for _, want := range []string{"city failed to start: city runtime: ", target.Database, restore} {
+		if !strings.Contains(text, want) {
+			t.Errorf("gc start's failure does not name %q:\n%s", want, text)
+		}
+	}
+	for _, unwanted := range []string{"stale name-claim sweep", "startup watchdog"} {
+		if strings.Contains(supervisorLog.String(), unwanted) {
+			t.Errorf("the supervisor log has a %q line for the refused attempt:\n%s", unwanted, supervisorLog.String())
+		}
 	}
 }
