@@ -3860,6 +3860,11 @@ type fencedInfrastructureRootSet struct {
 
 var fencedInfrastructureRoots = &fencedInfrastructureRootSet{}
 
+// sweepRootIsCityInfrastructure classifies a scanned root before the orphan
+// sweep reaps it. It is a variable so tests can supply a classification the
+// host does not produce under `go test`.
+var sweepRootIsCityInfrastructure = proctable.RootIsCityInfrastructure
+
 func (s *fencedInfrastructureRootSet) take(cityPath string) map[string]struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -3955,28 +3960,36 @@ func processRootIncarnationOver(live runtime.LiveRuntime, snapshot, store proces
 // processRootReapable is the orphan sweep's process guard (CONTRACT C4): the
 // root is not this controller, it carries a start identity the kill can bind
 // to, and it was reparented away from every tmux server, to init (PPID exactly
-// 1) or to the user subreaper, with no scanned tmux parent. An agent pane, or a
+// 1) or to the subreaper observed adopting this controller's orphans
+// (pidutil.DetectSubreapers), with no scanned tmux parent. An agent pane, or a
 // detached handoff in its own tmux session, still has its tmux server as
 // parent and is never reaped; a PPID of 0 is unreported and proves nothing.
-func processRootReapable(live runtime.LiveRuntime, selfPID, subreaperPID int) bool {
+func processRootReapable(live runtime.LiveRuntime, selfPID int, subreapers pidutil.Subreapers) bool {
 	return live.PID != selfPID && live.StartIdentity != "" &&
-		!live.ParentIsProviderInfrastructure && pidutil.IsReparentedOrphan(live.PPID, subreaperPID)
+		!live.ParentIsProviderInfrastructure && pidutil.IsReparentedOrphan(live.PPID, subreapers)
 }
 
 // processRootFence is why the sweep holds a reapable root's termination:
 // the root is city infrastructure by argv, or a detached foreign systemd
 // user service, reported with its unit, ppid and command name so a root
 // the fence spares can be identified from the log. "" means the root may
-// be reaped. The caller re-checks the fence every sweep and reports each
+// be reaped. A root the classifier cannot read (the scan's start identity
+// is missing, or its command line is unreadable) returns the error, and the
+// caller leaves it running: a root that cannot be classified is not
+// reaped. The caller re-checks the fence every sweep and reports each
 // fenced root once per process through the sweep's existing suppression.
-func processRootFence(live runtime.LiveRuntime) string {
-	if proctable.IsCityInfrastructureRoot(live.PID) {
-		return "city infrastructure (managed Dolt watchdog, bd proxy or nudge poller)"
+func processRootFence(live runtime.LiveRuntime) (string, error) {
+	infrastructure, err := sweepRootIsCityInfrastructure(live)
+	if err != nil {
+		return "", err
+	}
+	if infrastructure {
+		return "city infrastructure (managed Dolt watchdog, bd proxy or nudge poller)", nil
 	}
 	if unit := proctable.DetachedUserServiceUnit(live.PID); unit != "" {
-		return fmt.Sprintf("detached user service %s (ppid=%d name=%q)", unit, live.PPID, live.Name)
+		return fmt.Sprintf("detached user service %s (ppid=%d name=%q)", unit, live.PPID, live.Name), nil
 	}
-	return ""
+	return "", nil
 }
 
 // processScanErrorLogRepeat is how often the orphan sweep repeats a scan
@@ -3986,6 +3999,10 @@ const processScanErrorLogRepeat = 10 * time.Minute
 
 // processScanErrorLogs paces the orphan sweep's scan-error line per city.
 var processScanErrorLogs = &scanErrorLog{last: map[string]scanErrorLogged{}}
+
+// subreaperDetectErrorLogs paces the orphan sweep's line for a failed
+// orphan-adopter detection per city.
+var subreaperDetectErrorLogs = &scanErrorLog{last: map[string]scanErrorLogged{}}
 
 // scanErrorLog remembers, per city, the last scan error the sweep logged.
 type scanErrorLog struct {
@@ -4006,7 +4023,13 @@ func (l *scanErrorLog) report(city string, err error, now time.Time) bool {
 	if proctable.HasWholeScanFailure(err) {
 		return true
 	}
-	shape := proctable.ScanErrorShape(err)
+	return l.reportShape(city, proctable.ScanErrorShape(err), now)
+}
+
+// reportShape reports whether a failure of this shape is logged now: the
+// first time it is seen for city, and again once processScanErrorLogRepeat
+// has passed.
+func (l *scanErrorLog) reportShape(city, shape string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if prev, ok := l.last[city]; ok && prev.shape == shape && now.Sub(prev.at) < processScanErrorLogRepeat {
@@ -4072,7 +4095,12 @@ func sweepProcessTableOrphans(
 	fenced := make(map[string]struct{})
 	defer fencedInfrastructureRoots.put(cityPath, fenced)
 	selfPID := os.Getpid()
-	subreaperPID := pidutil.DetectUserSubreaperPID(selfPID)
+	// A failed detection leaves init as the only adopter: the sweep can then
+	// miss an orphan of a subreaper, never take an owned child for one.
+	subreapers, detectErr := pidutil.DetectSubreapers()
+	if detectErr != nil && subreaperDetectErrorLogs.reportShape(cityPath, "detect", time.Now()) {
+		fmt.Fprintf(stderr, "session reconciler: process-table orphan sweep counts only init as an orphan adopter: %v\n", detectErr) //nolint:errcheck
+	}
 	reaped := 0
 	for _, live := range found {
 		live.SessionID = strings.TrimSpace(live.SessionID)
@@ -4090,7 +4118,7 @@ func sweepProcessTableOrphans(
 		if cityPath != "" && normalizePathForCompare(strings.TrimSpace(live.City)) != cityPath {
 			continue
 		}
-		if !processRootReapable(live, selfPID, subreaperPID) {
+		if !processRootReapable(live, selfPID, subreapers) {
 			continue
 		}
 		// The second read must be independent of the snapshot, and a cached
@@ -4122,8 +4150,14 @@ func sweepProcessTableOrphans(
 		// environment carries the session's identity (inherited from the user
 		// manager's environment, or set with `systemd-run --user --setenv`).
 		// It is not this session's runtime, and a later incarnation's cleanup
-		// must not end it.
-		if reason := processRootFence(live); reason != "" {
+		// must not end it. A root that cannot be classified is left running
+		// and reported.
+		reason, err := processRootFence(live)
+		if err != nil {
+			fmt.Fprintf(stderr, "session reconciler: leaving process-table orphan pid=%d session=%s running: %v\n", live.PID, live.SessionID, err) //nolint:errcheck
+			continue
+		}
+		if reason != "" {
 			key := strconv.Itoa(live.PID) + ":" + proctable.RootStartIdentity(live.PID)
 			fenced[key] = struct{}{}
 			if _, reported := previouslyFenced[key]; !reported {

@@ -18,4 +18,4 @@ description = "Close stale order-tracking beads and prune expired tracking histo
 trigger = "cooldown"
 interval = "1m"
 timeout = "5m"
-exec = "gc order sweep-tracking --stale-after 10m --check-budget 3m --quiet --confirm"
+exec = "gc order sweep-tracking --stale-after 10m --check-budget 3m --max-delete 100 --quiet --confirm"

@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -35,6 +34,7 @@ import (
 	"github.com/gastownhall/gascity/internal/orderdiscovery"
 	"github.com/gastownhall/gascity/internal/orders"
 	"github.com/gastownhall/gascity/internal/processgroup"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
 
@@ -184,13 +184,21 @@ func tailForOrderFailureEvent(output string) string {
 	return "[output truncated] " + tail
 }
 
-// shellExecRunner is the production ExecRunner using os/exec.
+// shellExecRunner is the production ExecRunner using os/exec. command runs
+// through the platform's interpreter (runtime.ShellCommandContext), and one
+// the platform refuses (runtime.ShellCommandUnavailable) starts nothing.
 func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if reason := runtime.ShellCommandUnavailable(command); reason != "" {
+		return nil, fmt.Errorf("order command refused: %s", reason)
+	}
 
-	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd, err := runtime.ShellCommandContext(ctx, command)
+	if err != nil {
+		return nil, err
+	}
 	cmd.Dir = dir
 	cmd.Env = mergeOrderExecEnv(cmd.Environ(), env)
 	processgroup.StartCommandInNewGroup(cmd)
@@ -241,17 +249,16 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 	}
 	cmd.WaitDelay = shellExecPostCancelWaitDelay
 
-	if err := cmd.Start(); err != nil {
+	pgid, err := startOrderCommand(cmd)
+	if err != nil {
 		return output.Bytes(), err
 	}
+	defer releaseOrderCommand(cmd)
 	cleanupMu.Lock()
-	startedPGID = cmd.Process.Pid
-	if pgid, err := syscall.Getpgid(cmd.Process.Pid); err == nil {
-		startedPGID = pgid
-	}
+	startedPGID = pgid
 	cleanupMu.Unlock()
 
-	err := cmd.Wait()
+	err = cmd.Wait()
 	cleanupMu.Lock()
 	wasCanceled := canceled
 	cleanupMu.Unlock()
@@ -529,11 +536,20 @@ func buildOrderDispatcherFromOrderSet(routes *storageRoutes, cityPath string, cf
 
 	// Filter out manual- and webhook-trigger orders — they are never
 	// auto-dispatched (webhook orders fire only via the supervisor receiver).
+	// An exec order this platform refuses to run is left out too, named once
+	// per build, rather than failing on every tick.
 	var auto []orders.Order
 	for _, a := range allAA {
-		if a.Trigger != "manual" && a.Trigger != "webhook" {
-			auto = append(auto, a)
+		if a.Trigger == "manual" || a.Trigger == "webhook" {
+			continue
 		}
+		if a.IsExec() {
+			if reason := runtime.ShellCommandUnavailable(a.Exec); reason != "" {
+				logDispatchError(stderr, "order %s is not scheduled: %s", a.ScopedName(), reason)
+				continue
+			}
+		}
+		auto = append(auto, a)
 	}
 	if len(auto) == 0 {
 		return nil
@@ -1024,7 +1040,7 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 	cursorFn := orders.CursorAcross(orderFrontDoorsForStores(storesForGate))
 	var eventHead uint64
 	if a.Trigger == "event" {
-		cursor, err := bdCursorAcrossStores(a.ScopedName(), storesForGate...)
+		cursor, _, err := bdCursorAcrossStores(a.ScopedName(), nil, storesForGate...)
 		if err != nil {
 			logDispatchError(m.stderr, "gc: order dispatch: reading event cursor for %s: %v", a.ScopedName(), err)
 			return false
@@ -3773,14 +3789,26 @@ func sweepStaleOrderTrackingWithOptionsLimitMode(store beads.Store, now time.Tim
 	return result, nil
 }
 
-func sweepClosedOrderTrackingRetentionAcrossStores(stores []beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}) (orderTrackingRetentionSweepResult, error) {
+// sweepClosedOrderTrackingRetentionAcrossStores prunes expired closed
+// order-tracking beads in every store. limit is a deletion budget shared
+// across the stores; limit <= 0 means no budget. A store whose sweep stops on
+// the budget still counts as swept: the run made progress, and the next run
+// resumes from what is left because each run re-reads the eligible set.
+func sweepClosedOrderTrackingRetentionAcrossStores(stores []beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, limit int) (orderTrackingRetentionSweepResult, error) {
 	result := orderTrackingRetentionSweepResult{}
 	var errs []error
 	for i, store := range stores {
 		if store == nil {
 			continue
 		}
-		n, cutShort, err := sweepClosedOrderTrackingRetention(store, now, policy, onlyOrders)
+		remaining := 0
+		if limit > 0 {
+			remaining = limit - result.deleted
+			if remaining <= 0 {
+				break
+			}
+		}
+		n, cutShort, err := sweepClosedOrderTrackingRetention(store, now, policy, onlyOrders, remaining)
 		result.deleted += n
 		if cutShort {
 			result.cutShort = append(result.cutShort, orderTrackingSweepStoreLabel(store, i))
@@ -3830,8 +3858,12 @@ func sweepClosedOrderTrackingRetentionAcrossStoresBounded(stores []beads.Store, 
 // their stranding checks clear. It returns how many runs it deleted (also
 // alongside an error) and whether policy's check budget cut the sweep short:
 // ran out before every expired run was checked, leaving the rest for the
-// next sweep. A budget stop is not an error.
-func sweepClosedOrderTrackingRetention(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}) (int, bool, error) {
+// next sweep. A budget stop is not an error. limit caps how many of this
+// store's deletions this call may count toward; limit <= 0 means no cap.
+// Reaching the cap stops the sweep like a budget spend, but it is not
+// reported as cutShort: the caller (--max-delete) already knows it is
+// bounded and does not declare a partial exec outcome for it.
+func sweepClosedOrderTrackingRetention(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, limit int) (int, bool, error) {
 	if store == nil {
 		return 0, false, fmt.Errorf("bead store unavailable")
 	}
@@ -3879,9 +3911,17 @@ func sweepClosedOrderTrackingRetention(store beads.Store, now time.Time, policy 
 			cutShort = true
 			break
 		}
+		if limit > 0 && chunk.deleted+len(chunk.ids) >= limit {
+			break
+		}
 		if err := assertWorkflowDeleteLeavesNothingStranded(store, id, nil); err != nil {
 			if errors.Is(err, errWorkflowDeleteLiveDescendants) {
 				retained = append(retained, id)
+				continue
+			}
+			if errors.Is(err, beads.ErrNotFound) {
+				// Already gone (an orphaned row, or another sweeper got
+				// there first): nothing is left to prune.
 				continue
 			}
 			deleteErr = errors.Join(deleteErr, fmt.Errorf("deleting closed order-tracking bead %q: %w", id, err))
@@ -4036,6 +4076,11 @@ func sweepClosedOrderTrackingRetentionBounded(store beads.Store, now time.Time, 
 			if err := assertWorkflowDeleteLeavesNothingStranded(store, run.ID, nil); err != nil {
 				if errors.Is(err, errWorkflowDeleteLiveDescendants) {
 					retained = append(retained, run.ID)
+					continue
+				}
+				if errors.Is(err, beads.ErrNotFound) {
+					// Already gone (an orphaned row, or another sweeper got
+					// there first): nothing is left to prune.
 					continue
 				}
 				deleteErr = errors.Join(deleteErr, fmt.Errorf("deleting closed order-tracking bead %q: %w", run.ID, err))
