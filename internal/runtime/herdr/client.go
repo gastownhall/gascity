@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,7 +42,7 @@ type client struct {
 	settleDelay    time.Duration                                            // paste-fallback settle before the submit Enter (submitSettleDelay; shortened by tests against a fake herdr)
 	rejectDelay    time.Duration                                            // pause before re-prompting a startup turn the agent rejected as not ready (startupNotReadyRetryDelay; shortened by tests against a fake herdr)
 	notReadyBudget time.Duration                                            // longest re-prompting of a turn rejected as not ready runs from the first submit (startupNotReadyBudget; shortened by tests against a fake herdr)
-	serverMu       sync.Mutex                                               // serializes startServer: serverAlive → removeStaleSocket → launch → readiness
+	serverMu       sync.Mutex                                               // serializes startServer: probeServer → clearDeadSocket → launch → readiness
 	sockPath       string                                                   // test override for socketPath (unit tests point it at a fake server)
 	dialUnix       func(ctx context.Context, path string) (net.Conn, error) // test override for the socket connect (unit tests observe the context the dial runs under)
 	// unixListening is serverConfirmedDead's kernel listener check, a test
@@ -1397,7 +1398,11 @@ func (r endpointRefusal) Unwrap() error { return r.error }
 
 // startServer launches the headless herdr server for this session (detached)
 // and waits for it to accept connections. Idempotent — no-op if already live.
-// An endpoint the connect refuses fails it at once, launched or not.
+// An endpoint the connect refuses fails it at once, launched or not. A socket
+// that does not answer but whose server cannot be confirmed dead fails it with
+// runtime.ErrRuntimeUnavailable, which callers defer and retry: nothing is
+// unlinked or launched, so a live server that missed the probe is never
+// orphaned by a second one.
 //
 // It refuses a relative socket path before dialing, unlinking or launching
 // anything. Each process resolves such a path against its own working
@@ -1417,12 +1422,14 @@ func (c *client) startServer() error {
 	if alive {
 		return nil
 	}
-	// A prior server may have died leaving a stale socket inode; clear it before
-	// launch or herdr cannot bind — the exact failure that stranded provider
-	// swaps (agent list → ECONNREFUSED → swap aborted → pool polecats stuck
-	// start-pending). Only a confirmed-dead server's socket is cleared.
-	if err := c.clearDeadSocket(context.Background()); err != nil {
-		return err
+	// The probe only failed to reach a server. A prior server may have died
+	// leaving a stale socket inode, which must be cleared before launch or
+	// herdr cannot bind (the failure that stranded provider swaps: agent list →
+	// ECONNREFUSED → swap aborted → pool sessions stuck start-pending). A live
+	// server that missed the probe must not be replaced, so clearDeadSocket
+	// unlinks only a socket whose server is confirmed dead.
+	if err := c.clearDeadSocket(); err != nil {
+		return fmt.Errorf("herdr server for session %q: %w", c.session, err)
 	}
 	devnull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err != nil {
@@ -1437,7 +1444,7 @@ func (c *client) startServer() error {
 	// stranded ephemeral pool spawns in $HOME (unprimed, re-prompted for trust).
 	// Empty cityRoot (city-less construction) leaves cwd inherited, as before.
 	cmd.Dir = c.cityRoot
-	cmd.Env = serverEnv(os.Environ())
+	cmd.Env = serverEnv(execenv.Environ(), c.cityRoot)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("herdr server start: %w", err)
 	}
@@ -1455,34 +1462,22 @@ func (c *client) startServer() error {
 	return fmt.Errorf("herdr server for session %q did not become ready on %q", c.session, c.socketPath())
 }
 
-// serverIdentityEnv are the per-session and per-agent keys a process can carry
-// that must not reach the shared herdr server. Every pane inherits the server's
-// environment, and a pane herdr restores after a server restart gets nothing
-// else (its --env is not restored), so whichever process happens to start the
-// server would otherwise hand its own identity to other sessions' panes.
-// City-wide values (GC_CITY, GC_HOME, GC_BIN, ...) are the same for every pane
-// and stay.
-var serverIdentityEnv = map[string]bool{
-	"BEADS_ACTOR": true, "GC_AGENT": true, "GC_AGENT_SLICE": true, "GC_ALIAS": true,
-	"GC_CONTINUATION_EPOCH": true, "GC_INSTANCE_TOKEN": true, "GC_PROVIDER": true,
-	"GC_READY_PROMPT_PREFIX": true, "GC_RIG": true, "GC_RIG_ROOT": true,
-	"GC_RUNTIME_EPOCH": true, "GC_SESSION_ID": true, "GC_SESSION_NAME": true,
-	"GC_SESSION_ORIGIN": true, "GC_TEMPLATE": true, "GT_CREW": true,
-	"GT_PROCESS_NAMES": true, "GT_RIG": true, "GT_ROLE": true,
-}
-
-// serverEnv is environ without the caller's session identity and without its
-// HERDR_* values, which describe the caller's own pane and herdr session (gc
-// started from inside a herdr pane carries HERDR_PANE_ID, HERDR_SOCKET_PATH,
-// ...); herdr sets its own HERDR_* for each pane it creates.
-func serverEnv(environ []string) []string {
-	out := make([]string, 0, len(environ))
-	for _, kv := range environ {
-		key, _, _ := strings.Cut(kv, "=")
-		if serverIdentityEnv[key] || strings.HasPrefix(key, "HERDR_") {
-			continue
-		}
-		out = append(out, kv)
+// serverEnv is the environment the shared herdr server launches with: env
+// without the session identity (execenv.SessionScopedEnvKeys) or any HERDR_*
+// entry, and with PWD pinned to dir when dir is set. The server outlives the
+// gc that launches it and every pane, including one it restores after a
+// restart, inherits its environment, so a gc run from an agent's or a herdr
+// pane's shell must not hand that session's identity to the city's server.
+// herdr sets its own HERDR_* for each pane. os/exec adds PWD for cmd.Dir only
+// when cmd.Env is nil, so the pin keeps the server's PWD at its working
+// directory. Every other entry is kept verbatim and in order; env is not
+// modified.
+func serverEnv(env []string, dir string) []string {
+	out := slices.DeleteFunc(execenv.WithoutSessionIdentity(env), func(kv string) bool {
+		return strings.HasPrefix(kv, "HERDR_") || (dir != "" && strings.HasPrefix(kv, "PWD="))
+	})
+	if dir != "" {
+		out = append(out, "PWD="+dir)
 	}
 	return out
 }
