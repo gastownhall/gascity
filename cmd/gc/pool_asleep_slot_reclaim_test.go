@@ -1,0 +1,304 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
+)
+
+// asleepSlotTemplate is the pool template every asleep-slot reclaim fixture
+// configures.
+const asleepSlotTemplate = "worker"
+
+// asleepSlotEnv is a legacy controller over one bounded pool: an asleep
+// slot-1 row whose runtime is gone and one unassigned work bead routed to the
+// pool. Each tick runs the production legacy tick phases in order.
+type asleepSlotEnv struct {
+	t       *testing.T
+	cityDir string
+	cfg     *config.City
+	store   *beads.MemStore
+	fake    *runtime.Fake
+	cr      *CityRuntime
+	// buildErr captures the demand build's stderr.
+	buildErr *syncBuffer
+	row      beads.Bead
+	work     beads.Bead
+	// seeded holds the session rows the fixture created.
+	seeded map[string]bool
+	// seen counts the close-orphan decisions for the slot-1 row already
+	// returned by an earlier tick.
+	seen int
+}
+
+func newAsleepSlotEnv(t *testing.T, rowMeta map[string]string) *asleepSlotEnv {
+	t.Helper()
+	cityDir := t.TempDir()
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "reclaim-town"},
+		Session:   config.SessionConfig{Provider: "fake"},
+		Agents: []config.Agent{{
+			Name:              asleepSlotTemplate,
+			StartCommand:      "true",
+			MinActiveSessions: intPtr(0),
+			MaxActiveSessions: intPtr(1),
+		}},
+	}
+	store := beads.NewMemStore()
+	now := time.Now().UTC()
+	row := createCanonicalPoolSession(t, store, &cfg.Agents[0], now.Add(-time.Hour), 1)
+	meta := map[string]string{
+		"state":                     "asleep",
+		"sleep_reason":              string(sessionpkg.SleepReasonCityStop),
+		"slept_at":                  now.Add(-30 * time.Minute).Format(time.RFC3339),
+		"pending_create_claim":      "",
+		"pending_create_started_at": "",
+	}
+	for k, v := range rowMeta {
+		meta[k] = v
+	}
+	if err := store.SetMetadataBatch(row.ID, meta); err != nil {
+		t.Fatalf("setting asleep row metadata: %v", err)
+	}
+	row, err := store.Get(row.ID)
+	if err != nil {
+		t.Fatalf("reloading asleep row: %v", err)
+	}
+	work, err := store.Create(beads.Bead{
+		Title:    "routed work",
+		Type:     "task",
+		Status:   "open",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: asleepSlotTemplate},
+	})
+	if err != nil {
+		t.Fatalf("creating routed work: %v", err)
+	}
+
+	tracer := newSessionReconcilerTracer(cityDir, cfg.Workspace.Name, io.Discard)
+	if _, err := tracer.armStore.upsertArm(TraceArm{
+		ScopeType:      TraceArmScopeTemplate,
+		ScopeValue:     asleepSlotTemplate,
+		Source:         TraceArmSourceManual,
+		Level:          TraceModeDetail,
+		ArmedAt:        now,
+		ExpiresAt:      now.Add(time.Hour),
+		LastExtendedAt: now,
+		UpdatedAt:      now,
+	}); err != nil {
+		t.Fatalf("arming trace: %v", err)
+	}
+	t.Cleanup(func() { _ = tracer.Close() })
+
+	e := &asleepSlotEnv{
+		t:        t,
+		cityDir:  cityDir,
+		cfg:      cfg,
+		store:    store,
+		fake:     runtime.NewFake(),
+		buildErr: newSyncBuffer(),
+		row:      row,
+		work:     work,
+		seeded:   map[string]bool{row.ID: true},
+	}
+	build := standaloneBuildAgentsFnWithSessionBeads(cfg.Workspace.Name, cityDir, now, e.buildErr)
+	e.cr = &CityRuntime{
+		cityPath:                cityDir,
+		cityName:                cfg.Workspace.Name,
+		cfg:                     cfg,
+		sp:                      e.fake,
+		trace:                   tracer,
+		standaloneCityStore:     store,
+		sessionDrains:           newDrainTracker(),
+		wg:                      fixedWispGC{},
+		rec:                     events.Discard,
+		logPrefix:               "test",
+		stdout:                  io.Discard,
+		stderr:                  io.Discard,
+		buildFnWithSessionBeads: build,
+	}
+	return e
+}
+
+// tick runs one steady patrol tick through the production legacy phases.
+func (e *asleepSlotEnv) tick() {
+	e.t.Helper()
+	var dirty atomic.Bool
+	lastProviderName := "fake"
+	var prevPoolRunning map[string]bool
+	e.cr.tick(context.Background(), &dirty, &lastProviderName, e.cityDir, &prevPoolRunning, "patrol")
+	if !e.cr.waitForAsyncStarts() || !e.cr.waitForAsyncStops() {
+		e.t.Fatal("tick's async session starts or stops did not finish")
+	}
+}
+
+// rowBead reads the slot-1 row's current bead.
+func (e *asleepSlotEnv) rowBead() beads.Bead {
+	e.t.Helper()
+	got, err := e.store.Get(e.row.ID)
+	if err != nil {
+		e.t.Fatalf("reading slot-1 row: %v", err)
+	}
+	return got
+}
+
+// freshCreates returns the open pool rows the demand pass created: every
+// open worker row the fixture did not seed. A max_active_sessions=1 pool's
+// fresh row takes the template's canonical identity and stamps no pool_slot.
+func (e *asleepSlotEnv) freshCreates() []beads.Bead {
+	e.t.Helper()
+	rows, err := e.store.List(beads.ListQuery{Type: sessionBeadType})
+	if err != nil {
+		e.t.Fatalf("listing session rows: %v", err)
+	}
+	var fresh []beads.Bead
+	for _, b := range rows {
+		if e.seeded[b.ID] || b.Status == "closed" {
+			continue
+		}
+		if b.Metadata["template"] == asleepSlotTemplate {
+			fresh = append(fresh, b)
+		}
+	}
+	return fresh
+}
+
+// closeOrphanDecisions returns the close-orphan decisions recorded for the
+// slot-1 row since the previous call.
+func (e *asleepSlotEnv) closeOrphanDecisions() []SessionReconcilerTraceRecord {
+	e.t.Helper()
+	records, err := ReadTraceRecords(traceCityRuntimeDir(e.cityDir), TraceFilter{SiteCode: TraceSiteReconcilerCloseOrphan})
+	if err != nil {
+		e.t.Fatalf("reading trace records: %v", err)
+	}
+	name := e.row.Metadata["session_name"]
+	var mine []SessionReconcilerTraceRecord
+	for _, r := range records {
+		if r.SessionName == name {
+			mine = append(mine, r)
+		}
+	}
+	fresh := mine[e.seen:]
+	e.seen = len(mine)
+	return fresh
+}
+
+func outcomesOf(records []SessionReconcilerTraceRecord) []TraceOutcomeCode {
+	out := make([]TraceOutcomeCode, 0, len(records))
+	for _, r := range records {
+		out = append(out, r.OutcomeCode)
+	}
+	return out
+}
+
+// requireFreedUndesired asserts the tick just run closed the undesired
+// slot-1 row through the free-slot close of reap_stale_session_beads (the
+// gc_swept sweep), which runs before the tick's orphan close and leaves it
+// nothing to decide.
+func (e *asleepSlotEnv) requireFreedUndesired(tick string) {
+	e.t.Helper()
+	got := e.rowBead()
+	if got.Status != "closed" {
+		e.t.Fatalf("%s: slot-1 row status = %q, want closed", tick, got.Status)
+	}
+	if reason, want := got.Metadata["close_reason"], sessionpkg.CanonicalCloseReason("gc_swept"); reason != want {
+		e.t.Fatalf("%s: slot-1 close_reason = %q, want the undesired pool sweep's %q", tick, reason, want)
+	}
+	if decisions := e.closeOrphanDecisions(); len(decisions) != 0 {
+		e.t.Fatalf("%s: close-orphan decisions = %v, want none (the sweep already closed the row)", tick, outcomesOf(decisions))
+	}
+}
+
+// requireFreshCreates asserts the number of open fresh slot-1 rows.
+func (e *asleepSlotEnv) requireFreshCreates(tick string, want int) {
+	e.t.Helper()
+	if fresh := e.freshCreates(); len(fresh) != want {
+		rows, _ := e.store.List(beads.ListQuery{Type: sessionBeadType, IncludeClosed: true})
+		var desc []string
+		for _, b := range rows {
+			desc = append(desc, fmt.Sprintf("%s status=%s state=%s slot=%s template=%s reason=%q", b.ID, b.Status, b.Metadata["state"], b.Metadata["pool_slot"], b.Metadata["template"], b.Metadata["close_reason"])+fmt.Sprintf(" name=%s agent=%s managed=%s origin=%s", b.Metadata["session_name"], b.Metadata["agent_name"], b.Metadata["pool_managed"], b.Metadata["session_origin"]))
+		}
+		e.t.Fatalf("%s: fresh creates = %d, want %d; session rows:\n%s\ndemand stderr:\n%s", tick, len(fresh), want, strings.Join(desc, "\n"), e.buildErr.String())
+	}
+}
+
+// TestPoolAsleepSlotReclaimLegacyUndesiredCloseThenCreate covers AC-1: with
+// the pool template not desired, tick 1 closes the freeable asleep row (the
+// undesired pool sweep in reap_stale_session_beads closes it before the
+// orphan close in bead_reconcile_tick reaches it) and tick 2's demand pass
+// creates a fresh slot-1 session for the routed work. An operator's suspend
+// and rows the sweep never takes (a leased create, a manual row) keep the
+// slot; a row holding work resumes.
+func TestPoolAsleepSlotReclaimLegacyUndesiredCloseThenCreate(t *testing.T) {
+	sleptAt := time.Now().UTC().Add(-30 * time.Minute).Format(time.RFC3339)
+	freeable := []struct {
+		name string
+		meta map[string]string
+	}{
+		{"city-stop row", nil},
+		{"empty sleep_reason with slept_at", map[string]string{"sleep_reason": "", "slept_at": sleptAt}},
+		{"marker-less slot-named row", map[string]string{poolManagedMetadataKey: "", "pool_slot": "", "session_origin": ""}},
+	}
+	for _, f := range freeable {
+		t.Run(f.name+" closes then fresh create", func(t *testing.T) {
+			e := newAsleepSlotEnv(t, f.meta)
+			e.tick()
+			e.requireFreedUndesired("tick 1")
+			e.requireFreshCreates("tick 1", 0)
+			e.tick()
+			e.requireFreshCreates("tick 2", 1)
+		})
+	}
+
+	future := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
+	holds := []struct {
+		name string
+		meta map[string]string
+	}{
+		{"operator suspend", map[string]string{"sleep_reason": string(sessionpkg.SleepReasonUserHold), "sleep_intent": string(sessionpkg.SleepReasonUserHold)}},
+		{"operator suspend until a future held_until", map[string]string{"sleep_reason": string(sessionpkg.SleepReasonUserHold), "sleep_intent": string(sessionpkg.SleepReasonUserHold), "held_until": future}},
+		{"leased pending create claim", map[string]string{"pending_create_claim": "true", "pending_create_started_at": time.Now().UTC().Format(time.RFC3339)}},
+		{"manual row", map[string]string{"session_origin": "manual"}},
+	}
+	for _, h := range holds {
+		t.Run("hold keeps slot: "+h.name, func(t *testing.T) {
+			e := newAsleepSlotEnv(t, h.meta)
+			for _, tick := range []string{"tick 1", "tick 2"} {
+				e.tick()
+				if got := e.rowBead(); got.Status == "closed" {
+					t.Fatalf("%s: held slot-1 row closed (close_reason=%q), want it kept", tick, got.Metadata["close_reason"])
+				}
+				e.requireFreshCreates(tick, 0)
+			}
+		})
+	}
+
+	t.Run("row holding assigned work resumes", func(t *testing.T) {
+		e := newAsleepSlotEnv(t, nil)
+		if err := e.store.Update(e.work.ID, beads.UpdateOpts{
+			Status:   strPtr("in_progress"),
+			Assignee: strPtr(e.row.Metadata["session_name"]),
+		}); err != nil {
+			t.Fatalf("assigning work to the row: %v", err)
+		}
+		e.tick()
+		got := e.rowBead()
+		if got.Status == "closed" {
+			t.Fatalf("row holding work closed (close_reason=%q), want resumed", got.Metadata["close_reason"])
+		}
+		if !e.fake.IsRunning(got.Metadata["session_name"]) {
+			t.Fatalf("row holding work not resumed: runtime %q not running, state=%q", got.Metadata["session_name"], got.Metadata["state"])
+		}
+		e.requireFreshCreates("tick 1", 0)
+	})
+}
