@@ -2224,6 +2224,29 @@ export type ListBodyProviderResponse = {
     total: number;
 };
 
+export type ListBodyPublishTarget = {
+    /**
+     * The list of items.
+     */
+    items: Array<PublishTarget> | null;
+    /**
+     * Cursor for the next page of results.
+     */
+    next_cursor?: string;
+    /**
+     * True when one or more backends failed and the list is incomplete.
+     */
+    partial?: boolean;
+    /**
+     * Human-readable errors from backends that failed during aggregation.
+     */
+    partial_errors?: Array<string> | null;
+    /**
+     * Total number of items matching the query.
+     */
+    total: number;
+};
+
 export type ListBodyRigPatch = {
     /**
      * The list of items.
@@ -3287,6 +3310,16 @@ export type PublishReceipt = {
         [key: string]: string;
     };
     RetryAfter: number;
+};
+
+export type PublishTarget = {
+    BindingID: string;
+    Conversation: ConversationRef;
+    GroupID: string;
+    Handle: string;
+    ParticipantID: string;
+    Route: string;
+    SessionID: string;
 };
 
 export type ReadinessItem = {
@@ -15908,7 +15941,7 @@ export type GetV0CityByCityNameExtmsgBindingsData = {
     };
     query?: {
         /**
-         * Session bead ID, session name, or alias. Returns 1:1 bindings and group-participant conversations the selector can publish into.
+         * Session ID to list bindings for.
          */
         session_id?: string;
     };
@@ -16295,6 +16328,57 @@ export type PostV0CityByCityNameExtmsgParticipantsResponses = {
 };
 
 export type PostV0CityByCityNameExtmsgParticipantsResponse = PostV0CityByCityNameExtmsgParticipantsResponses[keyof PostV0CityByCityNameExtmsgParticipantsResponses];
+
+export type GetV0CityByCityNameExtmsgPublishTargetsData = {
+    body?: never;
+    path: {
+        /**
+         * City name.
+         */
+        cityName: string;
+    };
+    query: {
+        /**
+         * Session selector (bead ID, session name or alias) to list publish targets for.
+         */
+        session_id: string;
+    };
+    url: '/v0/city/{cityName}/extmsg/publish-targets';
+};
+
+export type GetV0CityByCityNameExtmsgPublishTargetsErrors = {
+    /**
+     * Bad Request
+     */
+    400: ErrorModel;
+    /**
+     * Not Found
+     */
+    404: ErrorModel;
+    /**
+     * Unprocessable Entity
+     */
+    422: ErrorModel;
+    /**
+     * Internal Server Error
+     */
+    500: ErrorModel;
+    /**
+     * Service Unavailable
+     */
+    503: ErrorModel;
+};
+
+export type GetV0CityByCityNameExtmsgPublishTargetsError = GetV0CityByCityNameExtmsgPublishTargetsErrors[keyof GetV0CityByCityNameExtmsgPublishTargetsErrors];
+
+export type GetV0CityByCityNameExtmsgPublishTargetsResponses = {
+    /**
+     * OK
+     */
+    200: ListBodyPublishTarget;
+};
+
+export type GetV0CityByCityNameExtmsgPublishTargetsResponse = GetV0CityByCityNameExtmsgPublishTargetsResponses[keyof GetV0CityByCityNameExtmsgPublishTargetsResponses];
 
 export type GetV0CityByCityNameExtmsgTranscriptData = {
     body?: never;

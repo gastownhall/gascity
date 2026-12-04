@@ -196,7 +196,7 @@ func (s *Server) humaHandleExtMsgBindingList(ctx context.Context, input *ExtMsgB
 		return nil, apierr.InvalidRequest.Msg("session_id query parameter is required")
 	}
 
-	bindings, err := svc.Bindings.ListPublishableBySession(ctx, input.SessionID)
+	bindings, err := svc.Bindings.ListBySession(ctx, input.SessionID)
 	if err != nil {
 		return nil, apierr.Internal.Msg(err.Error())
 	}
@@ -206,6 +206,33 @@ func (s *Server) humaHandleExtMsgBindingList(ctx context.Context, input *ExtMsgB
 	return &ListOutput[extmsg.SessionBindingRecord]{
 		Index: index,
 		Body:  ListBody[extmsg.SessionBindingRecord]{Items: bindings, Total: len(bindings)},
+	}, nil
+}
+
+// humaHandleExtMsgPublishTargetList is the Huma-typed handler for
+// GET /v0/extmsg/publish-targets: every conversation the session may publish
+// to, through its 1:1 bindings and the rooms it participates in under any of
+// its addresses.
+func (s *Server) humaHandleExtMsgPublishTargetList(ctx context.Context, input *ExtMsgPublishTargetListInput) (*ListOutput[extmsg.PublishTarget], error) {
+	index := s.latestIndex()
+	svc, err := s.humaExtmsgServices()
+	if err != nil {
+		return nil, err
+	}
+
+	targets, err := svc.Bindings.ListPublishTargets(ctx, input.SessionID)
+	if err != nil {
+		if errors.Is(err, extmsg.ErrInvalidInput) {
+			return nil, apierr.InvalidRequest.Msg(err.Error())
+		}
+		return nil, apierr.Internal.Msg(err.Error())
+	}
+	if targets == nil {
+		targets = []extmsg.PublishTarget{}
+	}
+	return &ListOutput[extmsg.PublishTarget]{
+		Index: index,
+		Body:  ListBody[extmsg.PublishTarget]{Items: targets, Total: len(targets)},
 	}, nil
 }
 
