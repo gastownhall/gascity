@@ -405,6 +405,13 @@ func (s *groupService) ResolveInbound(ctx context.Context, event ExternalInbound
 // boundary established by bind-room: any session that is a group participant
 // is authorized to publish on behalf of the conversation.
 //
+// Participant keys are read through the session-identity rule: the exact
+// selector matches first, and on a miss the selector resolves once to its
+// live session so a participant recorded under another address of that same
+// session (bead ID, session_name, alias, seat) still authorizes it. A
+// selector that does not resolve to the participant's session matches
+// nothing.
+//
 // Returns a decision with Match == GroupRouteParticipantMatch and the matching
 // participant when sessionID is a participant. Returns Match == GroupRouteNoMatch
 // when no group is bound or sessionID is not a participant.
@@ -431,11 +438,28 @@ func (s *groupService) ResolveOutbound(ctx context.Context, ref ConversationRef,
 	if err != nil {
 		return nil, err
 	}
+	overlaid := make([]ConversationGroupParticipant, 0, len(participants))
 	for _, participant := range participants {
 		if err := overlayLiveParticipantSessionID(s.sessions, &participant); err != nil {
 			return nil, newSafeOperationError("resolve outbound participant live session", err)
 		}
+		overlaid = append(overlaid, participant)
+	}
+	for _, participant := range overlaid {
 		if participant.SessionID == sessionID {
+			return &GroupOutboundDecision{
+				Match:       GroupRouteParticipantMatch,
+				GroupID:     group.ID,
+				Participant: participant,
+			}, nil
+		}
+	}
+	identity, err := resolveSessionIdentity(s.sessions, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	for _, participant := range overlaid {
+		if identity.matches(participant.SessionID) {
 			return &GroupOutboundDecision{
 				Match:       GroupRouteParticipantMatch,
 				GroupID:     group.ID,

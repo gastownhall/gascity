@@ -44,6 +44,7 @@ go_test(
         "binding_survival_test.go",
         "default_route_test.go",
         "extmsg_test.go",
+        "group_outbound_identity_test.go",
         "helpers_test.go",
         "http_adapter_test.go",
         "list_by_session_exact_test.go",
