@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -355,4 +356,198 @@ func TestInstallSupervisorLaunchdRefusesUnparseableExistingPlist(t *testing.T) {
 			t.Fatalf("stderr = %q, want a warning that the existing env of %s was not kept", stderr.String(), path)
 		}
 	})
+}
+
+// supervisorEnvCarrySystemdFixture points HOME and GC_HOME at a temp dir,
+// records systemctl calls, and reports the service as active or not. It
+// returns the unit path and the systemctl call log.
+func supervisorEnvCarrySystemdFixture(t *testing.T, active bool) (string, *[]string) {
+	t.Helper()
+	if goruntime.GOOS != "linux" {
+		t.Skip("systemd path only applies on linux")
+	}
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	setSupervisorInstallForceForTest(t, false)
+
+	oldRun := supervisorSystemctlRun
+	oldActive := supervisorSystemctlActive
+	calls := &[]string{}
+	supervisorSystemctlRun = func(args ...string) error {
+		*calls = append(*calls, strings.Join(args, " "))
+		return nil
+	}
+	supervisorSystemctlActive = func(string) bool { return active }
+	t.Cleanup(func() {
+		supervisorSystemctlRun = oldRun
+		supervisorSystemctlActive = oldActive
+	})
+	return supervisorSystemdServicePath(), calls
+}
+
+func TestInstallSupervisorSystemdCarriesOperatorEnvironmentLine(t *testing.T) {
+	t.Run("hand-added line survives regeneration", func(t *testing.T) {
+		path, calls := supervisorEnvCarrySystemdFixture(t, false)
+		data := supervisorEnvCarryServiceData()
+		stale := *data
+		stale.Path = "/opt/old/bin:/usr/bin"
+		rendered, err := renderSupervisorTemplate(supervisorSystemdTemplate, &stale)
+		if err != nil {
+			t.Fatal(err)
+		}
+		installed := strings.Replace(rendered, "\n[Install]", "Environment=GC_BEADS=file\n\n[Install]", 1)
+		writeSupervisorEnvCarryFile(t, path, []byte(installed))
+
+		var stdout, stderr bytes.Buffer
+		if code := installSupervisorSystemd(data, &stdout, &stderr); code != 0 {
+			t.Fatalf("installSupervisorSystemd code = %d; stderr=%q", code, stderr.String())
+		}
+		got := string(readSupervisorEnvCarryFile(t, path))
+		if !strings.Contains(got, "\nEnvironment=GC_BEADS=\"file\"\n") {
+			t.Fatalf("regenerated unit lacks Environment=GC_BEADS=\"file\":\n%s", got)
+		}
+		if !strings.Contains(got, `Environment=PATH="`+data.Path+`"`) {
+			t.Fatalf("regenerated unit has a stale PATH:\n%s", got)
+		}
+		if !strings.Contains(stderr.String(), "env kept from the existing file (not managed by gc): GC_BEADS") {
+			t.Fatalf("stderr = %q, want the kept GC_BEADS key named", stderr.String())
+		}
+		if !strings.Contains(strings.Join(*calls, "\n"), "--user start ") {
+			t.Fatalf("systemctl calls = %v, want a start of the inactive service", *calls)
+		}
+	})
+
+	t.Run("unreadable environment refuses without systemctl", func(t *testing.T) {
+		path, calls := supervisorEnvCarrySystemdFixture(t, false)
+		data := supervisorEnvCarryServiceData()
+		rendered, err := renderSupervisorTemplate(supervisorSystemdTemplate, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		installed := []byte(strings.Replace(rendered, "\n[Install]", "Environment=\"GC_BEADS=file\n\n[Install]", 1))
+		writeSupervisorEnvCarryFile(t, path, installed)
+
+		var stdout, stderr bytes.Buffer
+		if code := installSupervisorSystemd(data, &stdout, &stderr); code == 0 {
+			t.Fatalf("installSupervisorSystemd code = 0, want non-zero; stderr=%q", stderr.String())
+		}
+		if got := readSupervisorEnvCarryFile(t, path); !bytes.Equal(got, installed) {
+			t.Fatalf("unit with an unreadable environment was overwritten:\n%s", got)
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("systemctl calls = %v, want none when refusing", *calls)
+		}
+		if !strings.Contains(stderr.String(), path) || !strings.Contains(stderr.String(), "--force") {
+			t.Fatalf("stderr = %q, want the unit path and the --force remedy", stderr.String())
+		}
+	})
+}
+
+func TestSystemdUnitEnvironment(t *testing.T) {
+	tests := []struct {
+		name    string
+		unit    string
+		want    map[string]string
+		wantErr string
+	}{
+		{
+			name: "gc's own quoted form round-trips",
+			unit: "[Service]\nEnvironment=" + systemdEnv("TRICKY", "a \"b\" \\c\td\u00e9\x01") + "\n",
+			want: map[string]string{"TRICKY": "a \"b\" \\c\td\u00e9\x01"},
+		},
+		{
+			name: "bare assignment",
+			unit: "[Service]\nEnvironment=GC_BEADS=file\n",
+			want: map[string]string{"GC_BEADS": "file"},
+		},
+		{
+			name: "several assignments on one line",
+			unit: "[Service]\nEnvironment=A=1 B=\"two words\" 'C=three words'\n",
+			want: map[string]string{"A": "1", "B": "two words", "C": "three words"},
+		},
+		{
+			name: "whole-word double quoting",
+			unit: "[Service]\nEnvironment=\"GC_BEADS=file\" \"X=y z\"\n",
+			want: map[string]string{"GC_BEADS": "file", "X": "y z"},
+		},
+		{
+			name: "single quotes keep backslashes",
+			unit: "[Service]\nEnvironment='A=\\n'\n",
+			want: map[string]string{"A": "\\n"},
+		},
+		{
+			name: "last assignment wins across lines",
+			unit: "[Service]\nEnvironment=A=1\nEnvironment=B=2 A=3\n",
+			want: map[string]string{"A": "3", "B": "2"},
+		},
+		{
+			name: "empty Environment= resets the list",
+			unit: "[Service]\nEnvironment=A=1\nEnvironment=\nEnvironment=B=2\n",
+			want: map[string]string{"B": "2"},
+		},
+		{
+			name: "specifiers kept verbatim",
+			unit: "[Service]\nEnvironment=CFG=%h/.config\n",
+			want: map[string]string{"CFG": "%h/.config"},
+		},
+		{
+			name: "spacing around the directive and comments",
+			unit: "[Service]\n# Environment=IGNORED=1\n  Environment = A=1\n",
+			want: map[string]string{"A": "1"},
+		},
+		{
+			name: "Environment outside [Service] is ignored",
+			unit: "[Unit]\nEnvironment=A=1\n[Service]\nType=simple\n",
+			want: map[string]string{},
+		},
+		{
+			name: "empty value",
+			unit: "[Service]\nEnvironment=A=\n",
+			want: map[string]string{"A": ""},
+		},
+		{name: "unbalanced double quote", unit: "[Service]\nEnvironment=\"A=1\n", wantErr: "unbalanced double quote"},
+		{name: "unbalanced single quote", unit: "[Service]\nEnvironment='A=1\n", wantErr: "unbalanced single quote"},
+		{name: "word without KEY=", unit: "[Service]\nEnvironment=A=1 lonely\n", wantErr: "has no KEY="},
+		{name: "bad escape", unit: "[Service]\nEnvironment=\"A=\\q\"\n", wantErr: "invalid escape"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := systemdUnitEnvironment([]byte(tt.unit))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("err = %v, want it to contain %q (env %v)", err, tt.wantErr, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("systemdUnitEnvironment: %v", err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("env = %q, want %q", got, tt.want)
+			}
+		})
+	}
+
+	data := supervisorInstallGuardServiceData("/home/op/.gc", "/bin/gc")
+	data.XDGRuntimeDir = "/run/user/1000"
+	data.ExtraEnv = []supervisorServiceEnvVar{{Name: "GC_BEADS", Value: "file"}}
+	rendered, err := renderSupervisorTemplate(supervisorSystemdTemplate, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := systemdUnitEnvironment([]byte(rendered))
+	if err != nil {
+		t.Fatalf("rendered unit: %v", err)
+	}
+	want := map[string]string{
+		"GC_HOME":                             data.GCHome,
+		"XDG_RUNTIME_DIR":                     data.XDGRuntimeDir,
+		"PATH":                                data.Path,
+		supervisorPreserveSessionsOnSignalEnv: "1",
+		"GC_BEADS":                            "file",
+	}
+	if !reflect.DeepEqual(env, want) {
+		t.Fatalf("rendered unit env = %v, want %v", env, want)
+	}
 }
