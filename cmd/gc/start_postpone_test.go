@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/resilience"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
@@ -398,5 +399,55 @@ func TestReconcileSessionBeads_StartPostponedSkipsWakeWithoutBudget(t *testing.T
 	}
 	if got := m.until(a.info.ID); !got.IsZero() {
 		t.Fatalf("retry at = %s after a start that was not postponed, want the record cleared", got)
+	}
+}
+
+// Kills a v2 postponement settled as a start failure, or left unpaced: the
+// row's start (the tmux shape over an absent runtime, and the exec shape)
+// restores its PreWake with no wake-failure or startup-health accrual,
+// resolves its half-open ticket inconclusive, and backs its row off by
+// vetoBackoff under cause start-postponed until a landed start clears it.
+func TestStartPostponedIsPacedByTheRow(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+	}{
+		{"tmux", startPostponement("s-gc-1", "waiting for the workspace lease")},
+		{"exec", execStartPostponement("s-gc-1")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			now := gatherNow
+			guard := newEndpointCapacityGuard(func() time.Time { return now })
+			k0 := endpointKey("provider:test-agent")
+			trip, _ := guard.Admit(k0, "outside", "outside")
+			trip.Resolve(verdictCapacity)
+			now = now.Add(guard.breaker(k0).Status().BackoffCap)
+			k := failingLaunch(t, c.err, "asleep", "sleep_reason", "idle")
+			row := k.p.World.Census.Rows[k.it.Key]
+			tp := TemplateParams{TemplateName: "worker", ResolvedProvider: &config.ResolvedProvider{Name: "test-agent"}}
+			k.p.World.Templates = &templateMemo{entries: map[templateMemoKey]templateResolution{templateMemoKeyOf(row.Info): {TP: tp}}}
+			k.p.held.start.capacity, k.it.Endpoint = guard, k0
+			s := k.runKind()
+			if s.Cause != causeStartPostponed || s.Closed || k.meta("state") != "asleep" || k.meta("sleep_reason") != "idle" || k.meta("last_woke_at") != "" {
+				t.Fatalf("settlement %+v, state %q reason %q; want start-postponed with the PreWake restored", s, k.meta("state"), k.meta("sleep_reason"))
+			}
+			if k.meta("wake_attempts") != "" || k.meta(startupHealthActiveCountMetadataKey) != "" || len(k.sp.kills) != 0 {
+				t.Fatalf("wake_attempts %q, startup health %q, kills %+v; want no failure accounting", k.meta("wake_attempts"), k.meta(startupHealthActiveCountMetadataKey), k.sp.kills)
+			}
+			if st := guard.breaker(k0).Status(); st.State != resilience.StateHalfOpen || st.Trips != 1 {
+				t.Fatalf("breaker %v trips %d; want the probe released half-open with no verdict", st.State, st.Trips)
+			}
+			p := newPlanner(newFakePlannerClock(plannerT0), func() time.Duration { return time.Minute }, nil, newInflightMap(), nil, nil)
+			s.Key, s.Kind, s.At = k.it.Key, intentStart, plannerT0
+			p.backoffSettled(s)
+			rec := p.backoff.Record(rowBackoffKey(k.it.Key))
+			if rec.Cause != causeStartPostponed || !rec.Until.Equal(plannerT0.Add(vetoBackoff(1))) {
+				t.Fatalf("row backoff %+v; want start-postponed until %v", rec, plannerT0.Add(vetoBackoff(1)))
+			}
+			p.backoffSettled(settlement{Key: k.it.Key, Kind: intentStart, At: plannerT0.Add(time.Minute), Outcome: settledLanded})
+			if _, ok := p.backoff.Snapshot()[rowBackoffKey(k.it.Key)]; ok {
+				t.Fatal("a landed start kept the postponement's row backoff")
+			}
+		})
 	}
 }
