@@ -3,12 +3,14 @@ package extmsg
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 const (
@@ -20,6 +22,9 @@ const (
 type transcriptService struct {
 	store beads.MailStore
 	locks *bindingLockPool
+	// sessions resolves a reader's other addresses when ListBackfill or Ack
+	// misses on the exact stored membership key. Nil keeps readers exact-only.
+	sessions session.AddressDirectory
 }
 
 func newTranscriptService(store beads.MailStore, locks *bindingLockPool) *transcriptService {
@@ -550,8 +555,25 @@ func (s *transcriptService) ListBackfill(ctx context.Context, input ListBackfill
 		return nil, fmt.Errorf("%w: session_id required", ErrInvalidInput)
 	}
 	limit := clampTranscriptLimit(input.Limit)
+	out, err := s.listBackfillForKeys(ref, []string{sessionID}, limit)
+	if !errors.Is(err, ErrMembershipNotFound) {
+		return out, err
+	}
+	identity, err := resolveSessionIdentity(s.sessions, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if len(identity.alternates()) == 0 {
+		return nil, ErrMembershipNotFound
+	}
+	return s.listBackfillForKeys(ref, identity.alternates(), limit)
+}
+
+// listBackfillForKeys lists the backfill of the first active membership found
+// under keys, tried in order under one conversation lock.
+func (s *transcriptService) listBackfillForKeys(ref ConversationRef, keys []string, limit int) ([]ConversationTranscriptRecord, error) {
 	var out []ConversationTranscriptRecord
-	err = withBindingLock(s.locks, ref, func() error {
+	err := withBindingLock(s.locks, ref, func() error {
 		state, err := s.ensureStateLocked(ref)
 		if err != nil {
 			return err
@@ -559,12 +581,9 @@ func (s *transcriptService) ListBackfill(ctx context.Context, input ListBackfill
 		if state.HydrationStatus == HydrationPending {
 			return ErrHydrationPending
 		}
-		membership, err := s.findActiveMembershipLocked(ref, sessionID)
+		membership, err := s.findFirstActiveMembershipLocked(ref, keys)
 		if err != nil {
 			return err
-		}
-		if membership == nil {
-			return ErrMembershipNotFound
 		}
 		after := membership.LastReadSequence
 		if after == 0 && membership.BackfillPolicy == MembershipBackfillSinceJoin {
@@ -818,6 +837,21 @@ func (s *transcriptService) findTranscriptByProviderMessageLocked(ref Conversati
 		out = &rec
 	}
 	return out, nil
+}
+
+// findFirstActiveMembershipLocked returns the active membership stored under
+// the first of keys that has one, or ErrMembershipNotFound.
+func (s *transcriptService) findFirstActiveMembershipLocked(ref ConversationRef, keys []string) (*ConversationMembershipRecord, error) {
+	for _, key := range keys {
+		membership, err := s.findActiveMembershipLocked(ref, key)
+		if err != nil {
+			return nil, err
+		}
+		if membership != nil {
+			return membership, nil
+		}
+	}
+	return nil, ErrMembershipNotFound
 }
 
 func (s *transcriptService) findActiveMembershipLocked(ref ConversationRef, sessionID string) (*ConversationMembershipRecord, error) {
