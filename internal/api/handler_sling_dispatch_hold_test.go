@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -53,5 +56,58 @@ func TestSlingDispatchHoldHTTPWarnings(t *testing.T) {
 	}
 	if got := updated.Metadata[beadmeta.RoutedToMetadataKey]; got != "myrig/worker" {
 		t.Fatalf("gc.routed_to = %q, want myrig/worker (plain route proceeds)", got)
+	}
+}
+
+// TestSlingDispatchHoldHTTP: a non-forced formula launch over a held bead
+// through POST /sling is refused 409 conflict-wrong-state, the detail naming
+// the held input and its hold, and leaves no launch artifacts: no new bead
+// (molecule, wisp or workflow root) and the held bead untouched.
+func TestSlingDispatchHoldHTTP(t *testing.T) {
+	h, state := newSlingTestServer(t)
+	formulaDir := t.TempDir()
+	state.cfg.FormulaLayers.City = []string{formulaDir}
+	if err := os.WriteFile(filepath.Join(formulaDir, "hold-work.toml"), []byte(
+		"formula = \"hold-work\"\nversion = 1\n\n[[steps]]\nid = \"work\"\ntitle = \"Work\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := state.stores["myrig"]
+	b, err := store.Create(beads.Bead{Title: "held task", Type: "task", Labels: []string{beadmeta.HoldExternalLabel}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() []beads.Bead {
+		t.Helper()
+		all, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true, Sort: beads.SortCreatedAsc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return all
+	}
+	before := snapshot()
+
+	body := `{"target":"myrig/worker","formula":"hold-work","attached_bead_id":"` + b.ID + `"}`
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, newPostRequest(cityURL(state, "/sling"), strings.NewReader(body)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409; body = %s", rec.Code, rec.Body.String())
+	}
+	var problem struct {
+		Code   string `json:"code"`
+		Detail string `json:"detail"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&problem); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if problem.Code != "conflict-wrong-state" {
+		t.Fatalf("code = %q, want conflict-wrong-state", problem.Code)
+	}
+	for _, want := range []string{b.ID, beadmeta.HoldExternalLabel, "--force"} {
+		if !strings.Contains(problem.Detail, want) {
+			t.Errorf("detail %q does not name %q", problem.Detail, want)
+		}
+	}
+	if after := snapshot(); !reflect.DeepEqual(after, before) {
+		t.Fatalf("refused launch wrote to the store:\n before %+v\n after  %+v", before, after)
 	}
 }
