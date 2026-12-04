@@ -96,8 +96,10 @@ func TestIsStrictlyUnderDirDeepSubpath(t *testing.T) {
 }
 
 // TestReapClosedBeadWorktrees_UsesConfiguredWorktreesRoot verifies the reaper
-// discovers closed-bead worktrees under the configured worktrees root and
-// ignores the default <city>/.gc/worktrees tree while the override is set.
+// discovers closed-bead worktrees under the configured worktrees root, and
+// treats the default <city>/.gc/worktrees tree as outside its root while the
+// override is set: never a candidate on its name alone, it is kept as
+// ownership unproven.
 func TestReapClosedBeadWorktrees_UsesConfiguredWorktreesRoot(t *testing.T) {
 	cityPath, rigRoot := initReapRig(t)
 	configuredRoot := filepath.Join(t.TempDir(), "configured-worktrees")
@@ -129,7 +131,7 @@ func TestReapClosedBeadWorktrees_UsesConfiguredWorktreesRoot(t *testing.T) {
 		t.Fatalf("Reaped (would-reap) = %+v, want exactly ga-conf01\nstderr:\n%s", report.Reaped, stderr.String())
 	}
 	for _, d := range report.Protected {
-		if d.BeadID == "ga-dflt01" {
+		if d.BeadID == "ga-dflt01" && d.Reason != "ownership unproven" {
 			t.Fatalf("default-root worktree %s was a candidate while GC_WORKTREES_DIR is set: %+v", defaultWT, d)
 		}
 	}

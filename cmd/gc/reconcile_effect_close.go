@@ -447,9 +447,13 @@ type closeReleases struct {
 	stderr   io.Writer
 }
 
-// release is a work branch's release over the seat's legs, read live.
+// release is a work branch's release over the seat's legs, read live. The
+// seat's claims share one custody probe budget and resolve their work dirs
+// against the city. An orphan's release announces each claim it gave back as
+// legacy's does: bead.dead_assignee_reopened, then one
+// bead.worktree.salvage_required per at-risk work dir it stamped.
 func (c *closeReleases) release(r closeRelease) (closeReleased, error) {
-	out, err := ReleaseClaims(seatWorkFor(c.legs, r.scope), r.scope, r.seat, r.why, ReleaseOpts{})
+	out, err := ReleaseClaims(seatWorkFor(c.legs, r.scope), r.scope, r.seat, r.why, ReleaseOpts{CityPath: c.cityPath, Custody: &custodyBudget{}})
 	logRelease(c.stderr, "closing", r.seat.id, out, err)
 	done := closeReleased{why: r.why, out: out}
 	if r.why == releaseOrphan {
@@ -461,6 +465,7 @@ func (c *closeReleases) release(r closeRelease) (closeReleased, error) {
 				Message: formatDeadAssigneeReopenedMessage(b.ID, assignee, route),
 				Payload: api.BeadDeadAssigneeReopenedPayloadJSON(b.ID, assignee, route),
 			})
+			done.events = append(done.events, salvageRequiredEvents(b.ID, out.Salvage[b.ID], c.now)...)
 		}
 	}
 	return done, err

@@ -81,6 +81,9 @@ type releasePolicy struct {
 	// detached holds a claim carrying gc.detached until its probe attests the
 	// runtime dead (detachedProbeAllowsOrphanRelease).
 	detached bool
+	// custody probes the claim's work dirs before the release write and
+	// stamps a claim it gives back at risk for salvage (releaseCustody).
+	custody bool
 }
 
 var (
@@ -122,13 +125,17 @@ var (
 //     that is gone, and only the dead-assignee sweep would probe it again,
 //     on a pool route alone;
 //   - every release clears the gc.detached of the claim it gives back, in
-//     the same write (releaseServed), so no reopened claim carries a probe.
+//     the same write (releaseServed), so no reopened claim carries a probe;
+//   - both orphan releases probe the claim's work dirs first and give back a
+//     claim whose work dir is dirty, unpublished or unjudgeable stamped
+//     gc.salvage_required with the release (ReleaseOutcome.Salvage): the
+//     seat that held the work is gone, and nothing else records the tree.
 var releasePolicies = map[releaseWhy]releasePolicy{
 	releaseKilledSeat:     {statuses: openOrStarted, startedKeeps: true, lane: laneDirect, seatRoute: true},
 	releaseDrainAck:       {statuses: startedOnly, startedNamedKeeps: true, lane: laneCarried, seatRoute: true},
 	releaseCloseCascade:   {statuses: openOrStarted, lane: laneCarried, seatRoute: true},
 	releaseStrandedRepair: {statuses: openOrStarted, lane: laneCarried, seatRoute: true, detached: true},
-	releaseOrphan:         {statuses: openOrStarted, lane: laneDirect, pool: true, detached: true},
+	releaseOrphan:         {statuses: openOrStarted, lane: laneDirect, pool: true, detached: true, custody: true},
 	releaseRetired:        {statuses: openOrStarted, lane: laneCarried, seatRoute: true},
 	releaseLadder:         {statuses: startedOnly, lane: laneCarried, seatRoute: true},
 	releaseStalled:        {statuses: openOrStarted, lane: laneCarried, seatRoute: true},
@@ -268,6 +275,12 @@ type ReleaseOpts struct {
 	// released, and the outcome is Refused with those claims Kept. A seat's
 	// own drain-ack uses it: it must finish such work before it acks.
 	RefuseStarted bool
+	// CityPath resolves a city-relative work dir and names the city
+	// checkout for a custody probe (releasePolicy.custody).
+	CityPath string
+	// Custody is the custody probe budget this release shares with the rest
+	// of its sweep; nil gives the release its own.
+	Custody *custodyBudget
 }
 
 // ReleaseOutcome is what a release did with each claim.
@@ -276,6 +289,9 @@ type ReleaseOutcome struct {
 	Why                    map[string]string // by bead ID, for Kept and Failed
 	Route                  map[string]string // by bead ID, for a claim kept unserved: the route it would take
 	Refused                bool              // RefuseStarted refused the release: Kept are the started claims
+	// Salvage are the at-risk work dirs of each released claim a custody
+	// probe stamped, by bead ID.
+	Salvage map[string][]salvageRecord
 }
 
 // strandedClaim is one claim kept because no lane serves it.
@@ -360,6 +376,10 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 	if p.seatRoute {
 		fallback = seat.fallback
 	}
+	var checkouts custodyCheckouts
+	if p.custody {
+		checkouts = custodyCheckoutsFor(opts.CityPath, cfg)
+	}
 	for _, c := range mine {
 		if p.startedNamedKeeps && seat.keepsStarted(c.bead) {
 			keep(c, keptStarted)
@@ -379,7 +399,7 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 			out.Why[c.bead.ID] = failedBudget
 			continue
 		}
-		switch kept, err := releaseServed(c, workAssignmentForStore(beads.WorkStore{Store: c.store}), p, fallback); {
+		switch kept, salvage, err := releaseServed(c, workAssignmentForStore(beads.WorkStore{Store: c.store}), p, fallback, opts, checkouts); {
 		case kept != "":
 			keep(c, kept)
 		case err != nil:
@@ -387,6 +407,12 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 			out.Why[c.bead.ID] = err.Error()
 		default:
 			out.Released = append(out.Released, c)
+			if len(salvage) > 0 {
+				if out.Salvage == nil {
+					out.Salvage = map[string][]salvageRecord{}
+				}
+				out.Salvage[c.bead.ID] = salvage
+			}
 		}
 	}
 	return out
@@ -400,27 +426,34 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 // its probe attests the runtime dead. Every release clears the claim's
 // gc.detached in its one write: a probe left on the reopened bead would ride
 // into the claim's next assignment, where once its socket is gone it holds
-// the work for good.
-func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback string) (string, error) {
+// the work for good. Under p.custody the claim's work dirs are probed after
+// those gates and the salvage stamp rides the release; the records come
+// back only when the release landed.
+func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback string, opts ReleaseOpts, checkouts custodyCheckouts) (string, []salvageRecord, error) {
 	if p.pool && !liveWorkAssignmentStillReleasable(c.store, c.bead.ID, c.bead.Status, strings.TrimSpace(c.bead.Assignee)) {
-		return keptMoved, nil
+		return keptMoved, nil, nil
 	}
 	if p.detached {
 		if allowed, _ := detachedProbeAllowsOrphanRelease(c.bead); !allowed {
-			return keptDetachedHeld, nil
+			return keptDetachedHeld, nil, nil
 		}
+	}
+	var salvage []salvageRecord
+	if p.custody {
+		salvage = opts.Custody.probe(c.bead, opts.CityPath, checkouts, opts.Deadline)
 	}
 	clearDetached := strings.TrimSpace(c.bead.Metadata[detachedProbeMetadataKey]) != ""
 	if p.pool {
-		if !releaseOrphanedPoolAssignment(c.store, c.bead, clearDetached) {
-			return keptMoved, nil
+		extras := releaseExtras{clearDetached: clearDetached, metadata: salvageStampMetadata(salvage)}
+		if !releaseOrphanedPoolAssignment(c.store, c.bead, extras) {
+			return keptMoved, nil, nil
 		}
-		return "", nil
+		return "", salvage, nil
 	}
 	if clearDetached {
-		return "", wa.ReleaseDetachedWorkBead(c.bead, fallback)
+		return "", nil, wa.ReleaseDetachedWorkBead(c.bead, fallback)
 	}
-	return "", wa.ReleaseWorkBead(c.bead, fallback)
+	return "", nil, wa.ReleaseWorkBead(c.bead, fallback)
 }
 
 // releaseRoute is the lane a released claim is demanded and claimed through,

@@ -3107,7 +3107,10 @@ type DaemonConfig struct {
 	AutoRestartOnDrift *bool `toml:"auto_restart_on_drift,omitempty" jsonschema:"default=true"`
 	// AutoReapClosedBeadWorktrees controls whether the reconciler patrol
 	// automatically removes per-bead git worktrees once their associated
-	// work bead reaches closed status. Only worktrees with a clean working
+	// work bead reaches closed status. That includes worktrees a rig's
+	// repository registers outside the city's worktree root, such as an
+	// agent home's worktrees/<bead>, but only when the closed bead's own
+	// work-dir metadata names the tree. Only worktrees with a clean working
 	// tree and no commits that removal would orphan — commits
 	// reachable from no branch, tag, or remote-tracking ref — are removed;
 	// push state is deliberately not the test, since `git worktree remove`

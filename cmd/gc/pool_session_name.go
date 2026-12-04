@@ -78,6 +78,8 @@ func sessionBeadAssigneeIdentitiesForConfigInfo(i session.Info, cfg *config.City
 type releasedPoolAssignment struct {
 	ID    string
 	Index int
+	// Salvage are the at-risk work dirs the release stamped on the claim.
+	Salvage []salvageRecord
 }
 
 // PoolSessionName derives the bead-ID-scoped runtime session name for a pool
@@ -295,6 +297,8 @@ func releaseOrphanedPoolAssignments(
 	currentBeadKeepCount := 0
 
 	var released []releasedPoolAssignment
+	// One custody probe budget for the whole sweep (releaseCustodyBound).
+	custody := &custodyBudget{}
 	claimGate := newForeignClaimGate(cfg, sessionStore)
 	defer claimGate.log()
 	for i, wb := range assignedWorkBeads {
@@ -431,11 +435,12 @@ func releaseOrphanedPoolAssignments(
 		}
 		// The verb's route guard is the one this sweep's pre-filter lacks:
 		// an expanded workflow root's run_target is no lane (NEW-5).
-		if out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, releaseSeat{}, cfg, ReleaseOpts{}); len(out.Released) == 0 {
+		out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, releaseSeat{}, cfg, ReleaseOpts{CityPath: cityPath, Custody: custody})
+		if len(out.Released) == 0 {
 			keepLog.log(wb.ID, assignee, out.Why[wb.ID])
 			continue
 		}
-		released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i})
+		released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i, Salvage: out.Salvage[wb.ID]})
 	}
 	if recordPhase != nil {
 		recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.release_orphaned_pool_assignments.release_sweep", sweepStart, map[string]any{
@@ -517,8 +522,13 @@ func (l *deadAssigneeKeepLog) log(id, assignee, why string) bool {
 // beads are skipped entirely rather than routed-fallback resolved. Callers must
 // reject a misaligned slice before calling — see reconcileSessionBeads, which
 // nils it and logs the mismatch.
+//
+// custody is the custody probe budget of the caller's tick, which every
+// orphan session it closes shares; cityPath resolves the claims' work dirs.
 func releaseConfirmedOrphanSessionWork(
 	cfg *config.City,
+	cityPath string,
+	custody *custodyBudget,
 	store beads.Store,
 	rigStores map[string]beads.Store,
 	assignedWorkBeads []beads.Bead,
@@ -551,8 +561,8 @@ func releaseConfirmedOrphanSessionWork(
 			}
 			continue
 		}
-		if out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, seat, cfg, ReleaseOpts{}); len(out.Released) > 0 {
-			released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i})
+		if out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, seat, cfg, ReleaseOpts{CityPath: cityPath, Custody: custody}); len(out.Released) > 0 {
+			released = append(released, releasedPoolAssignment{ID: wb.ID, Index: i, Salvage: out.Salvage[wb.ID]})
 		}
 	}
 	return released
@@ -860,8 +870,9 @@ func isCanonicalWorkflowRoot(wb beads.Bead) bool {
 //  1. beads.ConditionalAssignmentReleaser.ReleaseIfCurrent when the store
 //     offers it for this snapshot shape (in_progress with a non-empty assignee
 //     — the verb's contract), the bead carries no active continuation-group
-//     routing vector (see beadHasActiveContinuationGroup), AND the release
-//     clears no dead gc.detached probe. On BdStore this runs bd's
+//     routing vector (see beadHasActiveContinuationGroup), the release
+//     clears no dead gc.detached probe, AND it writes no extra metadata (the
+//     salvage stamp). On BdStore this runs bd's
 //     conditional-release verb (`bd update --if-assignee --if-status`); a bd
 //     without it answers ErrConditionalReleaseUnsupported and the release
 //     falls through to 2.
@@ -872,20 +883,19 @@ func isCanonicalWorkflowRoot(wb beads.Bead) bool {
 //     continuation-group beads, whose group is never exposed on an open,
 //     unassigned bead, and for a dead gc.detached, which a failed second
 //     write would leave on the reopened bead: its next claim would inherit
-//     the dead probe, and once that probe's socket is gone, hold for good. A
-//     store that cannot fence the write is refused and logged rather than
-//     written blind.
-func releaseOrphanedPoolAssignment(store beads.Store, wb beads.Bead, clearDetached bool) bool {
+//     the dead probe, and once that probe's socket is gone, hold for good.
+//     Because the one write also sets the extra metadata, a salvage stamp
+//     lands with the release or not at all: a failed second write would give
+//     the claim back claimable with no custody record. A store that cannot
+//     fence the write is refused and logged rather than written blind.
+func releaseOrphanedPoolAssignment(store beads.Store, wb beads.Bead, extras releaseExtras) bool {
 	if store == nil || strings.TrimSpace(wb.ID) == "" {
 		return false
 	}
 	update := beads.UpdateOpts{
 		Assignee: stringPtr(""),
 		Status:   stringPtr("open"),
-		Metadata: clearedSessionAffinityMetadata(),
-	}
-	if clearDetached {
-		update.Metadata[detachedProbeMetadataKey] = ""
+		Metadata: extras.releaseMetadata(),
 	}
 	if released, handled, err := releaseWorkAssignmentIfRevisionMatches(store, wb, update); handled {
 		if err != nil {
@@ -894,12 +904,13 @@ func releaseOrphanedPoolAssignment(store beads.Store, wb beads.Bead, clearDetach
 		return released
 	}
 	// On the legacy path, ReleaseIfCurrent swaps only status/assignee, so the
-	// metadata clear rides a second write. A continuation-group bead and a
-	// dead gc.detached bypass it: a group left in that gap is exposed on a
-	// claimable bead, and a probe left by a failed second write rides into the
-	// next claim. The fenced fallback clears status, assignee, and metadata in
-	// one write.
-	if !beadHasActiveContinuationGroup(wb) && !clearDetached {
+	// metadata clear rides a second write. A continuation-group bead, a dead
+	// gc.detached and a salvage stamp bypass it: a group left in that gap is
+	// exposed on a claimable bead, a probe left by a failed second write rides
+	// into the next claim, and a stamp lost to one leaves a claimable bead no
+	// custody record. The fenced fallback writes status, assignee, and
+	// metadata in one write.
+	if !beadHasActiveContinuationGroup(wb) && !extras.clearDetached && len(extras.metadata) == 0 {
 		if released, handled := releasePoolAssignmentIfCurrent(store, wb); handled {
 			if !released {
 				return false
@@ -908,7 +919,28 @@ func releaseOrphanedPoolAssignment(store beads.Store, wb beads.Bead, clearDetach
 			return true
 		}
 	}
-	return releasePoolAssignmentWithRecheck(store, wb, clearDetached)
+	return releasePoolAssignmentWithRecheck(store, wb, extras)
+}
+
+// releaseExtras is what an orphan release writes beyond the assignment and
+// the session-affinity clear: the dead gc.detached it clears, and metadata
+// (the salvage stamp) it sets on the claim it gives back.
+type releaseExtras struct {
+	clearDetached bool
+	metadata      map[string]string
+}
+
+// releaseMetadata is the metadata of the release write: the affinity clear,
+// the gc.detached clear when asked, and the extra metadata.
+func (e releaseExtras) releaseMetadata() map[string]string {
+	metadata := clearedSessionAffinityMetadata()
+	if e.clearDetached {
+		metadata[detachedProbeMetadataKey] = ""
+	}
+	for k, v := range e.metadata {
+		metadata[k] = v
+	}
+	return metadata
 }
 
 // beadHasActiveContinuationGroup reports whether wb still advertises the active
@@ -973,8 +1005,8 @@ func releasePoolAssignmentIfCurrent(store beads.Store, wb beads.Bead) (released,
 // write because ReleaseIfCurrent only swaps status/assignee. A failure here
 // does not undo the release: stale affinity keys are overwritten on the next
 // assignment. Metadata a failed clear must not leave behind (a continuation
-// group, a dead gc.detached) never reaches this write: such releases take
-// releasePoolAssignmentWithRecheck.
+// group, a dead gc.detached), and a salvage stamp it must not lose, never
+// reach this write: such releases take releasePoolAssignmentWithRecheck.
 func clearReleasedPoolAssignmentMetadata(store beads.Store, id string) {
 	metadata := clearedSessionAffinityMetadata()
 	if err := store.Update(id, beads.UpdateOpts{Metadata: metadata}); err != nil {
@@ -985,26 +1017,23 @@ func clearReleasedPoolAssignmentMetadata(store beads.Store, id string) {
 // releasePoolAssignmentWithRecheck is the release for snapshots
 // ReleaseIfCurrent cannot take: open-status strands (#2793), assignee-less
 // in_progress recovery, continuation-group beads (beadHasActiveContinuationGroup),
-// releases that clear a dead gc.detached, and stores without the verb. It
-// writes status, assignee and the metadata as ONE write fenced on the
-// snapshot's (status, assignee) (releaseAssignmentFenced): bd's guarded update
-// on BdStore, otherwise an UpdateIfMatch on a live re-read's revision. A claim
-// that lands after the snapshot fails the fence and is kept; the next sweep
-// decides again.
+// releases that clear a dead gc.detached or write a salvage stamp, and stores
+// without the verb. It writes status, assignee and the metadata as ONE write
+// fenced on the snapshot's (status, assignee) (releaseAssignmentFenced): bd's
+// guarded update on BdStore, otherwise an UpdateIfMatch on a live re-read's
+// revision. A claim that lands after the snapshot fails the fence and is kept;
+// the next sweep decides again.
 //
 // A store that can fence neither way (a bd without --if-status/--if-assignee,
 // a legacy SQLite layout, the exec store) is refused and logged, never released
 // by an unconditional write: a clobbered claim reads back empty and leaves no
 // trace. Such a bead stays assigned until the store can fence or, for a release
 // that need not be one write, its snapshot fits ReleaseIfCurrent.
-func releasePoolAssignmentWithRecheck(store beads.Store, wb beads.Bead, clearDetached bool) bool {
+func releasePoolAssignmentWithRecheck(store beads.Store, wb beads.Bead, extras releaseExtras) bool {
 	opts := beads.UpdateOpts{
 		Assignee: stringPtr(""),
 		Status:   stringPtr("open"),
-		Metadata: clearedSessionAffinityMetadata(),
-	}
-	if clearDetached {
-		opts.Metadata[detachedProbeMetadataKey] = ""
+		Metadata: extras.releaseMetadata(),
 	}
 	outcome, err := releaseAssignmentFenced(store, wb, opts)
 	switch {

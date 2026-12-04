@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -352,6 +353,30 @@ func closeEffectCases(t *testing.T, bare bool) {
 		if got, _ := c.store.Get(claim.ID); got.Assignee != "" {
 			t.Fatalf("claim assignee %q, want released", got.Assignee)
 		}
+	})
+	t.Run("an orphaned orphan's release stamps and announces an at-risk work dir and spares a clean city-relative one (#5760)", func(t *testing.T) {
+		c := mk(t, livenessGone, desireDrain, "state", "asleep")
+		c.entry().DrainReason = drainOrphaned
+		clone := custodyClone(t)
+		dirty := custodyWorktree(t, clone, filepath.Join(t.TempDir(), "worktrees", "ga-dirty"))
+		writeCustodyFile(t, dirty, "wip.txt")
+		cleanRel := filepath.Join("wt", "clean")
+		custodyWorktree(t, clone, filepath.Join(c.w.CityPath, cleanRel))
+		withWorkDir := func(dir string) map[string]string {
+			meta := routedClaim()
+			meta[beadmeta.WorkDirMetadataKey] = dir
+			return meta
+		}
+		atRisk := c.work(t, "in_progress", withWorkDir(dirty))
+		clean := c.work(t, "in_progress", withWorkDir(cleanRel))
+		s := c.run(t, gone().tmux())
+		if s.Outcome != settledLanded || c.row(t).Status != "closed" {
+			t.Fatalf("settlement %+v, want the close landed", s)
+		}
+		got, _ := c.store.Get(atRisk.ID)
+		assertReleasedWithSalvage(t, got, salvageEventsIn(t, s.Facts.Events), dirty, "dirty")
+		spared, _ := c.store.Get(clean.ID)
+		assertReleasedClean(t, spared, nil)
 	})
 	t.Run("an orphaned orphan closes over a claim no lane serves, keeping it (O5)", func(t *testing.T) {
 		c := mk(t, livenessGone, desireDrain, "state", "asleep")

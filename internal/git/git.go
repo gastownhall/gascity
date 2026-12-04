@@ -362,6 +362,50 @@ func (g *Git) StatusPorcelainCtx(ctx context.Context) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
+// ErrNotRepository reports that a directory is not inside a git work tree.
+var ErrNotRepository = errors.New("not a git repository")
+
+// ToplevelCtx returns the absolute top-level directory of the work tree that
+// holds the Git's directory. It returns an error wrapping ErrNotRepository
+// when the directory is not inside a work tree.
+func (g *Git) ToplevelCtx(ctx context.Context) (string, error) {
+	out, err := g.runCtx(ctx, "rev-parse", "--show-toplevel")
+	if err != nil {
+		if strings.Contains(err.Error(), "not a git repository") {
+			return "", fmt.Errorf("resolving toplevel of %s: %w: %w", g.workDir, ErrNotRepository, err)
+		}
+		return "", fmt.Errorf("resolving toplevel of %s: %w", g.workDir, err)
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// HasUncommittedWorkCtx reports whether the work tree has staged, unstaged or
+// untracked changes, a submodule's own changes included. The repository's
+// status display settings (status.showUntrackedFiles, submodule.<name>.ignore,
+// diff.ignoreSubmodules) hide none of them. It reads without taking optional
+// locks, so it never rewrites the index of a work tree another process may be
+// using.
+func (g *Git) HasUncommittedWorkCtx(ctx context.Context) (bool, error) {
+	out, err := g.runCtxExtraEnv(ctx, []string{"GIT_OPTIONAL_LOCKS=0"},
+		"status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
+	if err != nil {
+		return false, fmt.Errorf("getting status: %w", err)
+	}
+	return strings.TrimSpace(out) != "", nil
+}
+
+// HasUnpublishedHeadCtx reports whether HEAD reaches a commit that no
+// remote-tracking ref reaches. A repository without remote-tracking refs
+// reports true for any commit. It reads local refs only and never fetches.
+// An unborn HEAD is an error.
+func (g *Git) HasUnpublishedHeadCtx(ctx context.Context) (bool, error) {
+	out, err := g.runCtx(ctx, "rev-list", "--max-count=1", "HEAD", "--not", "--remotes")
+	if err != nil {
+		return false, fmt.Errorf("listing unpublished commits: %w", err)
+	}
+	return strings.TrimSpace(out) != "", nil
+}
+
 // AheadBehind returns the number of commits ahead and behind the upstream
 // tracking branch. Returns (0, 0, err) if no upstream is configured.
 func (g *Git) AheadBehind() (ahead, behind int, err error) {

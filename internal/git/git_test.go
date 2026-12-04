@@ -633,6 +633,57 @@ func TestHasUncommittedWork_Dirty(t *testing.T) {
 	}
 }
 
+// initTestRepoWithSubmodule creates a repo whose second commit adds the
+// submodule "sub", cloned from another local repo and checked out.
+func initTestRepoWithSubmodule(t *testing.T) string {
+	t.Helper()
+	sub := initTestRepo(t)
+	repo := initTestRepo(t)
+	runGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub")
+	runGit(t, repo, "commit", "-q", "-m", "add submodule")
+	return repo
+}
+
+// HasUncommittedWorkCtx reports work that the repository's status display
+// settings hide from a plain git status: a custody probe must not judge a
+// work tree clean because of how its owner likes status to look.
+func TestHasUncommittedWorkCtx_SeesWorkStatusSettingsHide(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		repo       func(t *testing.T) string
+		key, value string // repository-local setting that hides the change
+		file       string // the change: a file written, relative to the repo
+		what       string // the change, as failure messages name it
+	}{
+		{"untracked file under status.showUntrackedFiles=no", initTestRepo, "status.showUntrackedFiles", "no", "untracked.txt", "an untracked file"},
+		{"submodule change under submodule.sub.ignore=all", initTestRepoWithSubmodule, "submodule.sub.ignore", "all", filepath.Join("sub", "wip.txt"), "a file inside the submodule"},
+		{"submodule change under diff.ignoreSubmodules=all", initTestRepoWithSubmodule, "diff.ignoreSubmodules", "all", filepath.Join("sub", "wip.txt"), "a file inside the submodule"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := tc.repo(t)
+			g := New(repo)
+			ctx := context.Background()
+			if dirty, err := g.HasUncommittedWorkCtx(ctx); err != nil || dirty {
+				t.Fatalf("HasUncommittedWorkCtx() on the clean repo = %v, %v; want false, nil", dirty, err)
+			}
+			runGit(t, repo, "config", tc.key, tc.value)
+			if err := os.WriteFile(filepath.Join(repo, tc.file), []byte("wip\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if out := runGit(t, repo, "status", "--porcelain"); strings.TrimSpace(out) != "" {
+				t.Fatalf("plain git status = %q, want it empty: %s=%s must hide %s for this case to test anything", out, tc.key, tc.value, tc.what)
+			}
+			dirty, err := g.HasUncommittedWorkCtx(ctx)
+			if err != nil {
+				t.Fatalf("HasUncommittedWorkCtx(): %v", err)
+			}
+			if !dirty {
+				t.Errorf("HasUncommittedWorkCtx() = false with %s under %s=%s, want true", tc.what, tc.key, tc.value)
+			}
+		})
+	}
+}
+
 func TestHasUnpushedCommits_NoneWhenClean(t *testing.T) {
 	// Create a bare remote and clone it so there's a tracking branch.
 	bare := t.TempDir()
