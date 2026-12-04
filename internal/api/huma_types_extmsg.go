@@ -55,6 +55,12 @@ type ExtMsgBindingListInput struct {
 	SessionID string `query:"session_id" required:"false" doc:"Session ID to list bindings for."`
 }
 
+// ExtMsgPublishTargetListInput is the Huma input for GET /v0/city/{cityName}/extmsg/publish-targets.
+type ExtMsgPublishTargetListInput struct {
+	CityScope
+	SessionID string `query:"session_id" required:"true" minLength:"1" doc:"Session selector (bead ID, session name or alias) to list publish targets for."`
+}
+
 // ExtMsgBindInput is the Huma input for POST /v0/city/{cityName}/extmsg/bind.
 //
 // Exactly one of SessionID and AgentName must be set. The schema cannot

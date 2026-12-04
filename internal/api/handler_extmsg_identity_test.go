@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -130,5 +131,29 @@ func TestHandleExtMsgTranscriptAckSeatKeyedMembershipByLiveBeadID(t *testing.T) 
 	after := listExtmsgMembershipBeads(t, room.fs.cityBeadStore)
 	if len(after) != len(before) {
 		t.Fatalf("membership beads = %d after ack, want %d (no membership created)", len(after), len(before))
+	}
+}
+
+func TestHandleExtMsgPublishTargetsFindsSeatKeyedRoomByLiveBeadID(t *testing.T) {
+	room := newExtmsgSeatRoom(t)
+
+	req := httptest.NewRequest(http.MethodGet, cityURL(room.fs, "/extmsg/publish-targets?session_id=")+url.QueryEscape(room.liveID), nil)
+	rec := httptest.NewRecorder()
+	room.srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("publish-targets status = %d, want 200; body: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Items []extmsg.PublishTarget `json:"items"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode publish-targets: %v", err)
+	}
+	if len(resp.Items) != 1 {
+		t.Fatalf("publish-targets items = %#v, want exactly one", resp.Items)
+	}
+	got := resp.Items[0]
+	if got.Route != extmsg.PublishRouteGroup || got.Conversation != room.ref || got.GroupID != room.group.ID || got.ParticipantID != room.participant.ID || got.Handle != room.participant.Handle {
+		t.Fatalf("publish target = %#v, want group route on %+v for participant %s (%s) in %s", got, room.ref, room.participant.ID, room.participant.Handle, room.group.ID)
 	}
 }
