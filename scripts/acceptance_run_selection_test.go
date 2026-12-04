@@ -371,10 +371,11 @@ func TestTopologyMatrixPhasesCoverEverySubtestOnce(t *testing.T) {
 // TestShortenedTimerTargetsHaveANightlyRealtimeTwin guards the trade the
 // timer-bound solo targets make (test/acceptance/BUILD.bazel SOLO_ENV): on
 // PRs they run with their timers shortened, so a bug only the real window
-// shows is caught by the REALTIME_TESTS twin, which the nightly fresh run
-// adds to the acceptance lane. This pins that every shortened target has a
-// twin running the same test, that no twin sets a timer variable, and that
-// bazel.yml's fresh branch really runs :acceptance_realtime_tests.
+// shows is caught by the REALTIME_TESTS twin, which bazel.yml's
+// acceptance-realtime lane runs nightly and on every dispatch. This pins
+// that every shortened target has a twin running the same test, that no twin
+// sets a timer variable, and that the acceptance-realtime lane really runs
+// :acceptance_realtime_tests.
 func TestShortenedTimerTargetsHaveANightlyRealtimeTwin(t *testing.T) {
 	root := repoRoot(t)
 	build := readRepoFile(t, root, "test/acceptance/BUILD.bazel")
@@ -417,12 +418,9 @@ func TestShortenedTimerTargetsHaveANightlyRealtimeTwin(t *testing.T) {
 		t.Errorf("the REALTIME_TESTS targets set an env; they must run at the real timers:\n%s", gen)
 	}
 
-	workflow := readRepoFile(t, root, ".github/workflows/bazel.yml")
-	fresh := regexp.MustCompile(`(?ms)if \[ "\$FRESH" = "true" \]; then\n(.*?)\n\s*fi\n`).FindStringSubmatch(workflow)
-	if fresh == nil {
-		t.Fatal("bazel.yml's Lanes step has no FRESH branch")
-	}
-	if !strings.Contains(fresh[1], "//test/acceptance:acceptance_realtime_tests") {
-		t.Errorf("bazel.yml's fresh (nightly) branch does not add //test/acceptance:acceptance_realtime_tests to the acceptance lane:\n%s", fresh[1])
+	// bazel.yml runs them in the acceptance-realtime lane, on the nightly
+	// schedule and every dispatch (TestBazelRealtimeLanesStartOnScheduleDispatchOrFresh).
+	if cmd := multiLaneCommands["acceptance-realtime"]; !strings.Contains(cmd, "//test/acceptance:acceptance_realtime_tests") {
+		t.Errorf("bazel.yml's acceptance-realtime lane runs %q, not //test/acceptance:acceptance_realtime_tests", cmd)
 	}
 }

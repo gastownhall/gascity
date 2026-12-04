@@ -121,9 +121,9 @@ SOLO_SUBTESTS = {
 #                                       fails the test).
 #
 # REALTIME_TESTS run the same tests with neither set, at their real timers,
-# in the nightly fresh run only (bazel.yml appends :acceptance_realtime_tests
-# to the acceptance lane under --config=fresh), so a bug that only a real
-# window shows still surfaces within a day.
+# in bazel.yml's acceptance-realtime lane (:acceptance_realtime_tests) on the
+# nightly schedule and on every dispatch, RC Gate's included, so a bug that
+# only a real window shows still surfaces within a day and before a release.
 TESTHOOKS_GC_ENV = {
     "GC_ACCEPTANCE_GC_BIN": "$(rootpath //cmd/gc:gc_testhooks)",
     "GC_TEST_BACKSTOP_SPEEDUP": "6",
