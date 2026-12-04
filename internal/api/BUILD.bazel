@@ -255,6 +255,7 @@ go_library(
         "//internal/session",
         "//internal/session/lanesubmit",
         "//internal/sessionlog",
+        "//internal/shellquote",
         "//internal/sling",
         "//internal/sourceworkflow",
         "//internal/ssrf",
