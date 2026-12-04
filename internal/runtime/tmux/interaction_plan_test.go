@@ -1,11 +1,14 @@
 package tmux
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // readPlanFixture reads one of the real pane captures under
@@ -122,5 +125,41 @@ func TestPlanApproval_RequestIDStable(t *testing.T) {
 	revised[i] = "   Plan: Write yesterday's date to date.txt"
 	if edited := idOf(revised); edited == id {
 		t.Errorf("request ID %q did not move when the plan was revised", id)
+	}
+}
+
+// Every delivery path refuses to type into a live plan-approval menu: Enter
+// picks the highlighted option, so the text would answer the plan. The
+// refusal is runtime.ErrPendingInteraction and sends no keys — on the
+// immediate path (NudgeNow), the idle-waiting one (Nudge) and the
+// under-the-lock session nudge (NudgeSession) — the same guard a permission
+// prompt has.
+func TestNudgeNow_RefusesToTypeIntoPlanMenu(t *testing.T) {
+	cases := []struct {
+		name  string
+		nudge func(fe *fakeExecutor) error
+	}{
+		{"NudgeNow", func(fe *fakeExecutor) error {
+			return (&Provider{tm: &Tmux{exec: fe}}).NudgeNow("s", runtime.TextContent("hello?"))
+		}},
+		{"Nudge", func(fe *fakeExecutor) error {
+			return (&Provider{tm: &Tmux{exec: fe}}).Nudge("s", runtime.TextContent("hello?"))
+		}},
+		{"NudgeSession", func(fe *fakeExecutor) error {
+			return (&Tmux{exec: fe}).NudgeSession("s", "hello?")
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fe := &fakeExecutor{agentPane: true, out: planModeApprovalPane}
+			if err := tc.nudge(fe); !errors.Is(err, runtime.ErrPendingInteraction) {
+				t.Fatalf("error = %v, want runtime.ErrPendingInteraction", err)
+			}
+			for _, call := range fe.calls {
+				if sendsKeys(call) {
+					t.Fatalf("keys were sent into a pending plan-approval menu: %v", call)
+				}
+			}
+		})
 	}
 }
