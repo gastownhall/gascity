@@ -141,6 +141,11 @@ func newAsleepSlotEnv(t *testing.T, rowMeta map[string]string, opts ...asleepSlo
 	return e
 }
 
+// withRuntime replaces the runtime provider the controller observes.
+func withRuntime(sp func(*runtime.Fake) runtime.Provider) asleepSlotOption {
+	return func(e *asleepSlotEnv) { e.cr.sp = sp(e.fake) }
+}
+
 // tick runs one steady patrol tick through the production legacy phases.
 func (e *asleepSlotEnv) tick() {
 	e.t.Helper()
@@ -359,6 +364,29 @@ func TestPoolAsleepSlotReclaimLegacyPoolReapThenCreate(t *testing.T) {
 
 	e.tick()
 	e.requireFreshCreates("tick 2", 1)
+}
+
+// TestPoolAsleepSlotReclaimLegacyLivenessErrorKeepsSlot covers AC-4: when the
+// liveness read for the asleep row fails with ErrRuntimeUnavailable, the
+// orphan close fails closed every tick and says so in the trace.
+func TestPoolAsleepSlotReclaimLegacyLivenessErrorKeepsSlot(t *testing.T) {
+	e := newAsleepSlotEnv(t, nil, withRuntime(func(f *runtime.Fake) runtime.Provider {
+		return &startUnavailableLivenessProvider{Fake: f}
+	}))
+	for _, tick := range []string{"tick 1", "tick 2", "tick 3"} {
+		e.tick()
+		if got := e.rowBead(); got.Status == "closed" {
+			t.Fatalf("%s: slot-1 row closed despite a liveness error", tick)
+		}
+		e.requireFreshCreates(tick, 0)
+		decisions := e.closeOrphanDecisions()
+		if len(decisions) != 1 || decisions[0].OutcomeCode != TraceOutcomeSkippedLivenessError {
+			t.Fatalf("%s: close-orphan decisions = %v, want one %q", tick, outcomesOf(decisions), TraceOutcomeSkippedLivenessError)
+		}
+		if msg, _ := decisions[0].Fields["liveness_error"].(string); !strings.Contains(msg, runtime.ErrRuntimeUnavailable.Error()) {
+			t.Fatalf("%s: liveness_error = %q, want it to name %q", tick, msg, runtime.ErrRuntimeUnavailable)
+		}
+	}
 }
 
 // TestPoolAsleepSlotReclaimV2CloseThenCreate covers AC-3: on the v2
