@@ -2331,23 +2331,12 @@ func launchdSupervisorHome(data []byte) (string, bool) {
 // launchdPlistEnvValue is the value the plist data holds sets key to in its
 // EnvironmentVariables, and whether it sets key there.
 func launchdPlistEnvValue(data []byte, key string) (string, bool) {
-	dec := xml.NewDecoder(bytes.NewReader(data))
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			return "", false
-		}
-		start, ok := tok.(xml.StartElement)
-		if !ok || start.Name.Local != "dict" {
-			continue
-		}
-		root, err := parsePlistDict(dec)
-		if err != nil {
-			return "", false
-		}
-		value, ok := root["EnvironmentVariables"].dict[key]
-		return value.text, ok
+	env, err := launchdPlistEnvironment(data)
+	if err != nil {
+		return "", false
 	}
+	value, ok := env[key]
+	return value, ok
 }
 
 func parsePlistDict(dec *xml.Decoder) (map[string]plistValue, error) {
@@ -2548,25 +2537,47 @@ func warnSupervisorSystemdWarmRefreshPreservedUnit(stderr io.Writer, service str
 
 func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Writer) int {
 	sweepStaleIsolatedSupervisorServices(stderr)
-	content, err := renderSupervisorTemplate(supervisorLaunchdTemplate, data)
-	if err != nil {
-		fmt.Fprintf(stderr, "gc supervisor install: rendering plist: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
-	}
-
 	path := supervisorLaunchdPlistPath()
 	legacyPresent := legacySupervisorTargetsCurrentHome(legacySupervisorLaunchdPlistPath())
 	existing, err := os.ReadFile(path)
 	hadCurrent := err == nil
-	contentUnchanged := hadCurrent && string(existing) == content
 	if err != nil && !os.IsNotExist(err) {
 		fmt.Fprintf(stderr, "gc supervisor install: reading existing plist: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
+	}
+	var installedEnv map[string]string
+	if hadCurrent {
+		if installedEnv, err = launchdPlistEnvironment(existing); err != nil {
+			// An environment gc cannot read cannot be carried; proceed with
+			// the plain render rather than failing on it.
+			installedEnv = nil
+		}
 	}
 	if hadCurrent && !supervisorInstallForce &&
 		!checkSupervisorInstallBinaryGuard("plist", path, supervisorLaunchdPlistGCPath(string(existing)), data.GCPath, stdout, stderr) {
 		return 1
 	}
+	content, err := renderSupervisorTemplate(supervisorLaunchdTemplate, data)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc supervisor install: rendering plist: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	if hadCurrent && installedEnv != nil {
+		renderedEnv, err := launchdPlistEnvironment([]byte(content))
+		if err != nil {
+			fmt.Fprintf(stderr, "gc supervisor install: reading rendered plist environment: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		merged, report := carrySupervisorServiceEnv(data, installedEnv, renderedEnv)
+		if len(report.Invalid) > 0 {
+			fmt.Fprintf(stderr, "gc supervisor install: warning: dropping environment keys whose names cannot be rendered: %s\n", strings.Join(report.Invalid, ", ")) //nolint:errcheck // best-effort stderr
+		}
+		if content, err = renderSupervisorTemplate(supervisorLaunchdTemplate, merged); err != nil {
+			fmt.Fprintf(stderr, "gc supervisor install: rendering plist: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+	}
+	contentUnchanged := hadCurrent && string(existing) == content
 	if contentUnchanged && supervisorAliveHook() != 0 {
 		fmt.Fprintf(stdout, "Installed launchd service: %s\n", path) //nolint:errcheck // best-effort stdout
 		return 0
