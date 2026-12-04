@@ -143,7 +143,7 @@ func TestSimFreshCycleDefersWhenWokenAfterPreviousClose(t *testing.T) {
 	s.noViolations(t)
 }
 
-// TestSimFreshCycleHoldsWhileASessionClaimIsHeld (ga-pvjbx3 Q1; F1, F2): a
+// TestSimFreshCycleHoldsWhileASessionClaimIsHeld (ga-pvjbx3 Q1; F1): a
 // session that holds an in_progress claim on a bead that is neither the
 // previous bead nor the anchor is not cycled, however many passes go by;
 // once the claim closes the cycle runs once, onto the new bead.

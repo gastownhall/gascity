@@ -157,6 +157,18 @@ type freshVerdict struct {
 	refused bool
 	step    txStep
 	err     error
+	// panicked: the probe or the decision panicked; err carries the value.
+	panicked bool
+}
+
+// noPanic fails the test if the verdict came from a panic, so a panic never
+// passes as a cycle that goes on; otherwise it returns the verdict.
+func noPanic(t testing.TB, why string, got freshVerdict) freshVerdict {
+	t.Helper()
+	if got.panicked {
+		t.Fatalf("%s: probe panicked: %v", why, got.err)
+	}
+	return got
 }
 
 // view is the transaction's view of the cycle, and the reads it makes.
@@ -181,7 +193,7 @@ func (f *freshWork) verdict() freshVerdict {
 func decideFresh(v txView, reads effectReads) (out freshVerdict) {
 	defer func() {
 		if r := recover(); r != nil {
-			out = freshVerdict{err: fmt.Errorf("panic: %v", r)}
+			out = freshVerdict{panicked: true, err: fmt.Errorf("panic: %v", r)}
 		}
 	}()
 	prev, err := freshCycleProbe(context.Background(), reads, v)
@@ -192,7 +204,7 @@ func decideFresh(v txView, reads effectReads) (out freshVerdict) {
 // wantRefused fails unless the cycle is refused with the fresh-cycle defer.
 func (f *freshWork) wantRefused(why string) {
 	f.t.Helper()
-	if got := f.verdict(); !got.refused {
+	if got := noPanic(f.t, why, f.verdict()); !got.refused {
 		f.t.Fatalf("%s: step %+v, probe err %v; want %s", why, got.step, got.err, causeFreshCycleDefer)
 	}
 }
@@ -202,7 +214,7 @@ func (f *freshWork) wantRefused(why string) {
 // decision, tested in reconcile_effect_stop_test.go and by the sims.
 func (f *freshWork) wantGoesOn(why string) {
 	f.t.Helper()
-	if got := f.verdict(); got.refused {
+	if got := noPanic(f.t, why, f.verdict()); got.refused {
 		f.t.Fatalf("%s: step %+v, probe err %v; want the cycle to go on", why, got.step, got.err)
 	}
 }
@@ -268,7 +280,7 @@ func TestFreshCycleClaimScanFailsClosed(t *testing.T) {
 	t.Run("the legs are unusable", func(t *testing.T) {
 		f := newFreshWork(t)
 		v, _ := f.view()
-		if got := decideFresh(v, effectReads{}); !got.refused {
+		if got := noPanic(t, "unusable legs", decideFresh(v, effectReads{})); !got.refused {
 			t.Fatalf("step %+v, probe err %v; want %s over unusable legs", got.step, got.err, causeFreshCycleDefer)
 		}
 	})
@@ -276,7 +288,7 @@ func TestFreshCycleClaimScanFailsClosed(t *testing.T) {
 		f := newFreshWork(t)
 		v, reads := f.view()
 		v.World = nil
-		if got := decideFresh(v, reads); !got.refused {
+		if got := noPanic(t, "no world", decideFresh(v, reads)); !got.refused {
 			t.Fatalf("step %+v, probe err %v; want %s with no world", got.step, got.err, causeFreshCycleDefer)
 		}
 	})
@@ -286,7 +298,7 @@ func TestFreshCycleClaimScanFailsClosed(t *testing.T) {
 		w := *v.World
 		w.Env = nil
 		v.World = &w
-		if got := decideFresh(v, reads); !got.refused {
+		if got := noPanic(t, "no environment", decideFresh(v, reads)); !got.refused {
 			t.Fatalf("step %+v, probe err %v; want %s with no environment", got.step, got.err, causeFreshCycleDefer)
 		}
 	})
@@ -376,18 +388,18 @@ func TestFreshCycleAnchor(t *testing.T) {
 			f := newFreshWork(t)
 			v, reads := f.view()
 			set(f)
-			if got := decideFresh(v, reads); !got.refused {
+			if got := noPanic(t, name, decideFresh(v, reads)); !got.refused {
 				t.Errorf("%s: step %+v, probe err %v; want %s", name, got.step, got.err, causeFreshCycleDefer)
 			}
 		}
 		f := newFreshWork(t)
 		v, reads := f.view()
 		v.Alloc = nil
-		if got := decideFresh(v, reads); !got.refused {
+		if got := noPanic(t, "no allocation", decideFresh(v, reads)); !got.refused {
 			t.Errorf("no allocation: step %+v, probe err %v; want %s", got.step, got.err, causeFreshCycleDefer)
 		}
 		v.Alloc = &allocDecision{}
-		if got := decideFresh(v, reads); !got.refused {
+		if got := noPanic(t, "no snapshot", decideFresh(v, reads)); !got.refused {
 			t.Errorf("no snapshot: step %+v, probe err %v; want %s", got.step, got.err, causeFreshCycleDefer)
 		}
 	})
@@ -564,12 +576,16 @@ func TestFreshCycleRefusalSettles(t *testing.T) {
 	f := newFreshWork(t)
 	f.add("in_progress", f.id())
 	sp := runtime.NewFake()
+	before := f.c.meta(t)
 	_, s := f.c.run(t, sp, nil)
 	if s.Outcome != settledRefused || s.Cause != causeFreshCycleDefer {
 		t.Fatalf("settlement %+v, want refused %s", s, causeFreshCycleDefer)
 	}
-	if got := f.c.meta(t)["session_key"]; got != "" && f.c.meta(t)["continuation_reset_pending"] != "" {
-		t.Fatalf("row %v written, want nothing written", f.c.meta(t))
+	after := f.c.meta(t)
+	for _, k := range []string{"session_key", "continuation_reset_pending", "state", "instance_token", session.CurrentBeadIDKey} {
+		if after[k] != before[k] {
+			t.Fatalf("row field %s written (%q -> %q): before %v, after %v; want nothing written", k, before[k], after[k], before, after)
+		}
 	}
 }
 
@@ -599,7 +615,7 @@ func TestFreshCycleClaimTakenAfterThePass(t *testing.T) {
 			v, reads := f.view()
 			probe := func(wantRefused bool, why string) {
 				t.Helper()
-				if got := decideFresh(v, reads); got.refused != wantRefused {
+				if got := noPanic(t, why, decideFresh(v, reads)); got.refused != wantRefused {
 					t.Fatalf("%s: refused %t (step %+v, probe err %v), want %t", why, got.refused, got.step, got.err, wantRefused)
 				}
 			}
