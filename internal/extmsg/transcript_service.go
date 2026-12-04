@@ -645,6 +645,13 @@ func (s *transcriptService) Ack(ctx context.Context, input AckMembershipInput) e
 	if input.Sequence < 0 {
 		return fmt.Errorf("%w: sequence must be non-negative", ErrInvalidInput)
 	}
+	membership, err := s.findActiveMembershipForRead(ctx, ref, sessionID)
+	if err != nil {
+		return err
+	}
+	if membership == nil {
+		return ErrMembershipNotFound
+	}
 	return withBindingLock(s.locks, ref, func() error {
 		state, err := s.ensureStateLocked(ref)
 		if err != nil {
@@ -654,17 +661,24 @@ func (s *transcriptService) Ack(ctx context.Context, input AckMembershipInput) e
 		if input.Sequence > maxSequence {
 			return fmt.Errorf("%w: ack sequence %d exceeds head %d", ErrInvalidInput, input.Sequence, maxSequence)
 		}
-		membership, err := s.findActiveMembershipLocked(ref, sessionID)
+		// Re-read the row under the lock: the cursor read by the identity
+		// pass may predate a concurrent ack, and this write must never
+		// regress it. A row closed in between reads as not-found.
+		item, err := s.store.Get(membership.ID)
+		if err != nil {
+			return fmt.Errorf("get membership %s: %w", membership.ID, err)
+		}
+		if item.Status == "closed" || !hasLabel(item, "gc:extmsg-membership") {
+			return ErrMembershipNotFound
+		}
+		record, err := decodeMembershipBead(item)
 		if err != nil {
 			return err
 		}
-		if membership == nil {
-			return ErrMembershipNotFound
-		}
-		if input.Sequence <= membership.LastReadSequence {
+		if input.Sequence <= record.LastReadSequence {
 			return nil
 		}
-		return s.store.SetMetadata(membership.ID, "last_read_sequence", strconv.FormatInt(input.Sequence, 10))
+		return s.store.SetMetadata(record.ID, "last_read_sequence", strconv.FormatInt(input.Sequence, 10))
 	})
 }
 
