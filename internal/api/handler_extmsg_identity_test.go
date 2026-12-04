@@ -157,3 +157,51 @@ func TestHandleExtMsgPublishTargetsFindsSeatKeyedRoomByLiveBeadID(t *testing.T) 
 		t.Fatalf("publish target = %#v, want group route on %+v for participant %s (%s) in %s", got, room.ref, room.participant.ID, room.participant.Handle, room.group.ID)
 	}
 }
+
+func TestHandleExtMsgBindingListStaysExactForRoomParticipants(t *testing.T) {
+	room := newExtmsgSeatRoom(t)
+	ownerID := createTestSessionBead(t, room.fs.cityBeadStore, map[string]string{
+		"session_name": "myrig/owner",
+	}, "owner session").ID
+	thread := extmsg.ConversationRef{
+		ScopeID:        "guild-1",
+		Provider:       "discord",
+		AccountID:      "acct-1",
+		ConversationID: "thread-1",
+		Kind:           extmsg.ConversationThread,
+	}
+	binding, err := room.services.Bindings.Bind(context.Background(), extmsg.Caller{Kind: extmsg.CallerController, ID: "test"}, extmsg.BindInput{
+		Conversation: thread,
+		SessionID:    ownerID,
+	})
+	if err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+
+	list := func(sessionID string) []extmsg.SessionBindingRecord {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, cityURL(room.fs, "/extmsg/bindings?session_id=")+url.QueryEscape(sessionID), nil)
+		rec := httptest.NewRecorder()
+		room.srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("bindings(%s) status = %d, want 200; body: %s", sessionID, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Items []extmsg.SessionBindingRecord `json:"items"`
+		}
+		if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+			t.Fatalf("decode bindings(%s): %v", sessionID, err)
+		}
+		if resp.Items == nil {
+			t.Fatalf("bindings(%s) items = null, want []", sessionID)
+		}
+		return resp.Items
+	}
+
+	if items := list(room.liveID); len(items) != 0 {
+		t.Fatalf("bindings(room participant) = %#v, want []", items)
+	}
+	if items := list(ownerID); len(items) != 1 || items[0].ID != binding.ID || items[0].Conversation != thread {
+		t.Fatalf("bindings(owner) = %#v, want exactly binding %s", items, binding.ID)
+	}
+}
