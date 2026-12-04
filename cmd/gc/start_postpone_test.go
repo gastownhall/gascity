@@ -488,3 +488,47 @@ func TestCommitStartResult_TmuxStartPostponedKeepsSessionKey(t *testing.T) {
 	}
 	requireNoStartFailureAccounting(t, e)
 }
+
+// Kills an exit-75 refusal taken for a postponement: on the legacy
+// reconciler it still trips the breaker through the capacity commit arm and
+// leaves no postponement record or trace; on v2 it still settles capacity,
+// paced by the breaker rather than the row.
+func TestCapacityRefusal_TakesNoStartPostponementPath(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) {
+		e := newCapacityEnv(t, true, "s")
+		memo := withPostponeMemo(e)
+		c := e.pendingCreate(t, "s", "e", map[string]string{"session_key": "conv-1"})
+		e.sp.StartErrors["s"] = capacityRefusal("s", "native broker tunnel is not listening")
+
+		e.start(context.Background(), c)
+
+		if st := e.breakerStatus("upstream:e"); st.State != resilience.StateOpen || st.Trips != 1 {
+			t.Fatalf("breaker = %v trips=%d, want open after one refusal", st.State, st.Trips)
+		}
+		if at := memo.until(c.info.ID); !at.IsZero() {
+			t.Fatalf("postponement record until %v, want none for a capacity refusal", at)
+		}
+		if log := e.log.String(); !strings.Contains(log, "endpoint refused") || strings.Contains(log, "postponed") {
+			t.Fatalf("stderr = %q, want the capacity refusal line and no postponement", log)
+		}
+		if recs := e.records(TraceSiteLifecycleStartPostponed); len(recs) != 0 {
+			t.Fatalf("start_postponed records = %v, want none", recs)
+		}
+	})
+	t.Run("v2", func(t *testing.T) {
+		now := gatherNow
+		guard := newEndpointCapacityGuard(func() time.Time { return now })
+		k := failingLaunch(t, &runtime.CapacityError{ExitCode: runtime.ExitCodeTempFail, Source: runtime.CapacitySourceExitStatus, Err: runtime.ErrSessionDiedDuringStartup}, "asleep")
+		row := k.p.World.Census.Rows[k.it.Key]
+		tp := TemplateParams{TemplateName: "worker", ResolvedProvider: &config.ResolvedProvider{Name: "test-agent"}}
+		k.p.World.Templates = &templateMemo{entries: map[templateMemoKey]templateResolution{templateMemoKeyOf(row.Info): {TP: tp}}}
+		k0 := endpointKey("provider:test-agent")
+		k.p.held.start.capacity, k.it.Endpoint = guard, k0
+		if s := k.runKind(); s.Cause != causeCapacity {
+			t.Fatalf("settlement %+v, want capacity", s)
+		}
+		if st := guard.breaker(k0).Status(); st.State != resilience.StateOpen || st.Trips != 1 {
+			t.Fatalf("breaker = %v trips=%d, want open after one refusal", st.State, st.Trips)
+		}
+	})
+}
