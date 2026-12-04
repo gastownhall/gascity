@@ -1,0 +1,229 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/execenv"
+)
+
+// supervisorEnvCarryLaunchdFixture points HOME and GC_HOME at a temp dir,
+// records launchctl calls and stubs supervisor liveness. It returns the
+// launchd plist path and the launchctl call log.
+func supervisorEnvCarryLaunchdFixture(t *testing.T, alivePID int) (string, *[]string) {
+	t.Helper()
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	setSupervisorInstallForceForTest(t, false)
+
+	oldRun := supervisorLaunchctlRun
+	oldAlive := supervisorAliveHook
+	calls := &[]string{}
+	supervisorLaunchctlRun = func(args ...string) error {
+		*calls = append(*calls, strings.Join(args, " "))
+		return nil
+	}
+	supervisorAliveHook = func() int { return alivePID }
+	t.Cleanup(func() {
+		supervisorLaunchctlRun = oldRun
+		supervisorAliveHook = oldAlive
+	})
+	return supervisorLaunchdPlistPath(), calls
+}
+
+// writeSupervisorEnvCarryFile installs content as the service file at path.
+func writeSupervisorEnvCarryFile(t *testing.T, path string, content []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// supervisorEnvCarryServiceData is service data for a fixture whose GC_HOME
+// is already set, with extra as its env-source ExtraEnv.
+func supervisorEnvCarryServiceData(extra ...supervisorServiceEnvVar) *supervisorServiceData {
+	gcHome := os.Getenv("GC_HOME")
+	data := supervisorInstallGuardServiceData(gcHome, filepath.Join(filepath.Dir(gcHome), "bin", "gc"))
+	data.ExtraEnv = extra
+	return data
+}
+
+// renderSupervisorEnvCarryLaunchd renders the launchd plist for data with
+// extra appended to its ExtraEnv, as an installed file holding those keys.
+func renderSupervisorEnvCarryLaunchd(t *testing.T, data *supervisorServiceData, extra ...supervisorServiceEnvVar) []byte {
+	t.Helper()
+	withExtra := *data
+	withExtra.ExtraEnv = append(append([]supervisorServiceEnvVar(nil), data.ExtraEnv...), extra...)
+	sort.Slice(withExtra.ExtraEnv, func(i, j int) bool { return withExtra.ExtraEnv[i].Name < withExtra.ExtraEnv[j].Name })
+	rendered, err := renderSupervisorTemplate(supervisorLaunchdTemplate, &withExtra)
+	if err != nil {
+		t.Fatalf("rendering plist: %v", err)
+	}
+	return []byte(rendered)
+}
+
+func readSupervisorEnvCarryFile(t *testing.T, path string) []byte {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", path, err)
+	}
+	return got
+}
+
+func TestInstallSupervisorLaunchdCarriesOperatorEnv(t *testing.T) {
+	path, _ := supervisorEnvCarryLaunchdFixture(t, 0)
+	data := supervisorEnvCarryServiceData()
+	// The installed plist predates a template change: its PATH differs, so
+	// the regenerated plist differs in other content too.
+	stale := *data
+	stale.Path = "/opt/old/bin:/usr/bin"
+	installed := renderSupervisorEnvCarryLaunchd(t, &stale, supervisorServiceEnvVar{Name: "GC_BEADS", Value: "file"})
+	writeSupervisorEnvCarryFile(t, path, installed)
+
+	var stdout, stderr bytes.Buffer
+	if code := installSupervisorLaunchd(data, &stdout, &stderr); code != 0 {
+		t.Fatalf("installSupervisorLaunchd code = %d; stderr=%q", code, stderr.String())
+	}
+	got := readSupervisorEnvCarryFile(t, path)
+	if bytes.Equal(got, installed) {
+		t.Fatalf("plist was not regenerated:\n%s", got)
+	}
+	if v, ok := launchdPlistEnvValue(got, "GC_BEADS"); !ok || v != "file" {
+		t.Fatalf("regenerated plist GC_BEADS = %q,%v; want file,true:\n%s", v, ok, got)
+	}
+	if v, _ := launchdPlistEnvValue(got, "PATH"); v != data.Path {
+		t.Fatalf("regenerated plist PATH = %q, want %q", v, data.Path)
+	}
+}
+
+func TestSupervisorServiceEnvCarry(t *testing.T) {
+	live := []supervisorServiceEnvVar{
+		{Name: execenv.UsageMetricsDisableEnv, Value: "1"},
+		{Name: "MY_OPT_IN", Value: "live"},
+		{Name: "USER", Value: "operator"},
+	}
+	tests := []struct {
+		name        string
+		omitCreds   bool
+		installed   map[string]string
+		wantEnv     []supervisorServiceEnvVar
+		wantKept    []string
+		wantInvalid []string
+	}{
+		{
+			name:      "operator-owned key is carried",
+			installed: map[string]string{"GC_BEADS": "file"},
+			wantEnv:   append(append([]supervisorServiceEnvVar(nil), live...), supervisorServiceEnvVar{Name: "GC_BEADS", Value: "file"}),
+			wantKept:  []string{"GC_BEADS"},
+		},
+		{
+			name:      "live source replaces the kept value",
+			installed: map[string]string{"MY_OPT_IN": "stale"},
+			wantEnv:   live,
+		},
+		{
+			name: "managed keys are never carried",
+			installed: map[string]string{
+				"GC_DOLT_PASSWORD":  "old-secret",
+				"PATH":              "/old/bin",
+				"GC_HOME":           "/old/home",
+				"ANTHROPIC_API_KEY": "sk-old",
+				"USER":              "old-user",
+			},
+			wantEnv: live,
+		},
+		{
+			name:      "provider credential stays managed when credentials are omitted",
+			omitCreds: true,
+			installed: map[string]string{"OPENAI_API_KEY": "sk-old"},
+			wantEnv:   live,
+		},
+		{
+			name:        "invalid names are dropped and reported",
+			installed:   map[string]string{"BAD-NAME": "x", "1LEADING": "y", "GOOD": "z"},
+			wantEnv:     append(append([]supervisorServiceEnvVar(nil), live...), supervisorServiceEnvVar{Name: "GOOD", Value: "z"}),
+			wantKept:    []string{"GOOD"},
+			wantInvalid: []string{"1LEADING", "BAD-NAME"},
+		},
+		{
+			name:    "a key deleted from the file is not resurrected",
+			wantEnv: live,
+		},
+		{
+			name:      "empty operator value is kept as written",
+			installed: map[string]string{"GC_EMPTY": ""},
+			wantEnv:   append(append([]supervisorServiceEnvVar(nil), live...), supervisorServiceEnvVar{Name: "GC_EMPTY", Value: ""}),
+			wantKept:  []string{"GC_EMPTY"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.omitCreds {
+				t.Setenv(supervisorOmitProviderCredsEnv, "1")
+			} else {
+				t.Setenv(supervisorOmitProviderCredsEnv, "")
+			}
+			data := &supervisorServiceData{GCPath: "/bin/gc", ExtraEnv: append([]supervisorServiceEnvVar(nil), live...)}
+			got := carryInstalledSupervisorServiceEnv(data, tt.installed)
+
+			want := append([]supervisorServiceEnvVar(nil), tt.wantEnv...)
+			sort.Slice(want, func(i, j int) bool { return want[i].Name < want[j].Name })
+			if !reflect.DeepEqual(got.data.ExtraEnv, want) {
+				t.Fatalf("ExtraEnv = %v, want %v", got.data.ExtraEnv, want)
+			}
+			if !reflect.DeepEqual(got.kept, tt.wantKept) {
+				t.Fatalf("kept = %v, want %v", got.kept, tt.wantKept)
+			}
+			if !reflect.DeepEqual(got.invalid, tt.wantInvalid) {
+				t.Fatalf("invalid = %v, want %v", got.invalid, tt.wantInvalid)
+			}
+			if !reflect.DeepEqual(data.ExtraEnv, live) {
+				t.Fatalf("input ExtraEnv mutated to %v", data.ExtraEnv)
+			}
+			if got.data.GCPath != data.GCPath {
+				t.Fatalf("merged GCPath = %q, want %q", got.data.GCPath, data.GCPath)
+			}
+		})
+	}
+}
+
+func TestLaunchdPlistEnvironment(t *testing.T) {
+	data := supervisorInstallGuardServiceData("/home/op/.gc", "/bin/gc")
+	data.ExtraEnv = []supervisorServiceEnvVar{{Name: "GC_BEADS", Value: "a<&>\"'b"}}
+	rendered, err := renderSupervisorTemplate(supervisorLaunchdTemplate, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := launchdPlistEnvironment([]byte(rendered))
+	if err != nil {
+		t.Fatalf("launchdPlistEnvironment: %v", err)
+	}
+	if env["GC_BEADS"] != "a<&>\"'b" || env["GC_HOME"] != "/home/op/.gc" || env["PATH"] != data.Path {
+		t.Fatalf("env = %v", env)
+	}
+
+	noEnv, err := launchdPlistEnvironment(supervisorInstallGuardLaunchdPlist("/bin/gc"))
+	if err != nil || len(noEnv) != 0 {
+		t.Fatalf("plist without EnvironmentVariables = %v, %v; want empty, nil", noEnv, err)
+	}
+
+	for name, bad := range map[string][]byte{
+		"binary":    []byte("bplist00\xd1\x01\x02\x03\x04\x00\x00\x08"),
+		"malformed": []byte("<?xml version=\"1.0\"?>\n<plist><dict><key>EnvironmentVariables</key><dict>"),
+		"empty":     nil,
+	} {
+		if env, err := launchdPlistEnvironment(bad); err == nil {
+			t.Fatalf("%s plist: env = %v, want an error", name, env)
+		}
+	}
+}
