@@ -822,7 +822,6 @@ cmd/gc/detached_orphan_lane.go	detachedOrphanLane.backstopPass	raw-param	2
 cmd/gc/detached_orphan_lane.go	detachedOrphanLane.backstopPassOnPlane	raw-param	2
 cmd/gc/detached_orphan_lane.go	detachedOrphanLane.deltaPass	raw-param	2
 cmd/gc/detached_orphan_lane.go	detachedOrphanRouteResolver	raw-field	2
-cmd/gc/detached_orphan_lane.go	restoreDetachedOrphanRoute	raw-param	1
 cmd/gc/dispatch_control_ready.go	controlReadyLegReady	raw-param	1
 cmd/gc/dispatch_control_ready.go	controlReadyLegSources	raw-result	2
 cmd/gc/dispatch_control_ready.go	controlReadyLegSourcesFn	raw-var	1

@@ -837,9 +837,8 @@ func (l *routeRecoveryLane) backstopPassOnPlane(plan storeref.ResolvedPlan, reas
 //
 //   - Live on the open List is what makes Status:"open" mean open (gc-4zb).
 //     mapBdStatus folds bd's blocked/deferred/review/testing into "open", so a
-//     blocked bead is indistinguishable from ready work in every beads.Bead this
-//     code can read; only the backing store's raw --status=open filter excludes
-//     it, and only a Live query reaches that filter.
+//     parked bead can have Status="open". The backing raw-open filter and
+//     the re-verify's SourceStatus check both preserve the stored exclusion.
 //   - The re-verify reads through the store's authoritative, cache-bypassing
 //     handle, because a plain read can return a cached bead that predates a
 //     cross-process claim (ga-bgu). A claim flips the bead to in_progress and
@@ -884,7 +883,7 @@ func (l *routeRecoveryLane) backstopLeg(leg planeLeg) routeRecoveryReport {
 		// Belt-and-braces with the Status:"open" query so the guarantee holds
 		// regardless of store-level filtering semantics: an assigned bead is
 		// already claimed and needs no route.
-		if carriedPoolRoute(b) == "" || b.Status != "open" || strings.TrimSpace(b.Assignee) != "" {
+		if carriedPoolRoute(b) == "" || !rawOpenRecoveryCandidate(b) || strings.TrimSpace(b.Assignee) != "" {
 			continue
 		}
 		ids = append(ids, b.ID)
@@ -963,7 +962,7 @@ func liveOpenCandidates(store beads.Store, ids []string) ([]beads.Bead, int, err
 			}
 			return nil, 1, err
 		}
-		if bead.Status != "open" {
+		if !rawOpenRecoveryCandidate(bead) {
 			return nil, 1, nil
 		}
 		return []beads.Bead{bead}, 1, nil
@@ -972,7 +971,21 @@ func liveOpenCandidates(store beads.Store, ids []string) ([]beads.Bead, int, err
 	if err != nil {
 		return nil, 1, err
 	}
-	return rows, 1, nil
+	var open []beads.Bead
+	for _, row := range rows {
+		if rawOpenRecoveryCandidate(row) {
+			open = append(open, row)
+		}
+	}
+	return open, 1, nil
+}
+
+// rawOpenRecoveryCandidate preserves the backing status when its display
+// projection collapses blocked, deferred or other parked states to open.
+// In-memory stores and event projections may have no SourceStatus.
+func rawOpenRecoveryCandidate(b beads.Bead) bool {
+	return b.Status == "open" && (b.SourceStatus == "" || b.SourceStatus == "open") &&
+		!beads.IsDeferred(b, time.Now())
 }
 
 // routeRestoreOutcome is what one candidate's re-verify decided.
@@ -994,7 +1007,7 @@ type routeRestoreOutcome struct {
 // ga-bgu).
 func (l *routeRecoveryLane) restoreRoute(store beads.Store, live beads.Bead, backstop bool) routeRestoreOutcome {
 	route := carriedPoolRoute(live)
-	if route == "" || live.Status != "open" || strings.TrimSpace(live.Assignee) != "" {
+	if route == "" || !rawOpenRecoveryCandidate(live) || strings.TrimSpace(live.Assignee) != "" {
 		if backstop {
 			marked, err := l.noteRecheckFailure(store, live.ID)
 			if marked {

@@ -1,65 +1,17 @@
 package main
 
-// The detached-handoff-orphan lane: events for freshness, a cadenced scan for
-// convergence — the third application of the split route recovery and the
-// completions reconcile already run.
-//
-// # What was wrong
-//
-// sweepDetachedHandoffOrphans repairs a work bead whose failed done sequence
-// cleared assignee and gc.routed_to together, leaving it invisible to pool
-// demand. That is a CONVERGENCE repair of a rare failure, and it was wired to
-// run at DELTA cadence: a cache-bypassing full live open-corpus scan of the city
-// work ledger AND every rig store, serially, on every controller tick.
-//
-// On maintainer-city that leg measured 180.8s of a 373s tick — 48.5% — dead
-// constant across ticks with restored_count=0 on every one (ga-l7jdg, post-S1/S2
-// profile). The variance is the tell, the same tell as its sibling: a fixed-size
-// scan of a corpus that does not change.
-//
-// The in-code note that "in steady state there are no candidates, so the
-// expensive session-index lookup is skipped entirely" is true and misses the
-// cost. The session-index lookup is skipped; the Live open scan that FINDS the
-// candidates is not, and that scan is the whole leg.
-//
-// route_recovery.go:71 already said the two were kin ("Mirrors
-// sweepDetachedHandoffOrphans"). This is that treatment, applied.
-//
-// # The split
-//
-//   - The DELTA pass runs in the tick. Its candidates are the beads the journal
-//     named whose snapshot carries the detached-orphan signature, and nothing
-//     else. A steady tick names nothing, builds no plan, and issues no read.
-//   - The BACKSTOP pass is the old scan, unchanged in what it repairs, demoted to
-//     a background lane on an hourly cadence — plus, immediately, on every way
-//     the event feed can lie: startup, a cursor gap, a watcher that could not
-//     start or restarted, a candidate overflow, and a leg that errored last pass.
-//
-// Unlike its route-recovery sibling there is no SYNCHRONOUS startup scan. The
-// sibling has one because ga-n2d.4's restart-recovery contract is a startup
-// backstop on the readiness path; this scan has no such contract and is the
-// 180.8s leg, so putting it on the boot path would trade a tick cost for a boot
-// cost. The startup pass runs on the background lane instead, within one poll
-// interval of the feed being armed.
-//
-// # Two things the pre-lane sweep could not reach, and now does
-//
-// The old sweep took the city store plus the rig store map. On a converged split
-// city that set does not include the class binding, so a binding-resident orphan
-// had no lane at all. The backstop plans over storeref.RoutedWork on the
-// reconcile plane, which reads every leg INCLUDING the binding — the plane
-// doctrine's asymmetry (planeReadsLeg): the runtime plane narrows for latency,
-// the reconcile plane never narrows, because a leg it skips is a leg nothing
-// converges.
-//
-// It also rebuilt the session route index once per scope. The index is now built
-// at most once per pass, lazily, and only when a candidate survives its live
-// re-check — so the ordinary pass that finds nothing pays for nothing.
+// Detached work is observed through journal deltas and a cadenced backstop.
+// Both paths recheck live candidates and report missing routing authority once
+// per bead per controller process. Neither may turn a session's historical
+// template into a current work route. Explicit routes carried by work itself
+// remain the separate route-recovery lane's responsibility.
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -153,6 +105,11 @@ type detachedOrphanLane struct {
 
 	pending map[string]struct{}
 
+	// The delta and backstop lanes share diagnostic suppression. Include the
+	// leg label because unrelated stores may contain the same bead ID.
+	unrouted map[string]struct{}
+	stderr   io.Writer
+
 	forced       bool
 	forcedReason string
 
@@ -185,6 +142,7 @@ func (cr *CityRuntime) detachedOrphanLaneOf() *detachedOrphanLane {
 	cr.detachedOrphanOnce.Do(func() {
 		lane := newDetachedOrphanLane()
 		lane.retiredRig = func(rig string) bool { return splitRigGraphRelicFree(cr.storageRoutes, rig) }
+		lane.stderr = cr.stderr
 		cr.detachedOrphan = lane
 	})
 	return cr.detachedOrphan
@@ -314,6 +272,7 @@ func (l *detachedOrphanLane) pollEvery() time.Duration {
 // convergence scan uses — so the two lanes cannot disagree about which session
 // bead answers for an orphan.
 type detachedOrphanRouteResolver struct {
+	note     func(beads.Bead, string)
 	store    beads.Store
 	sessions beads.Store
 	// sessionless marks a rig store proven relic-free (S4b): it holds no
@@ -325,7 +284,7 @@ type detachedOrphanRouteResolver struct {
 	err         error
 }
 
-// route resolves a candidate's pool route, building the leg's index on first use.
+// route resolves historical session evidence, building the index on first use.
 func (r *detachedOrphanRouteResolver) route(sessionID, sessionName string) (string, error) {
 	if !r.built {
 		r.built = true
@@ -349,7 +308,7 @@ func (l *detachedOrphanLane) rigRetired(label string) bool {
 	return ok && l.retiredRig(rig)
 }
 
-// deltaPass repairs only the beads the journal named since the last pass.
+// deltaPass inspects only the beads the journal named since the last pass.
 //
 // The steady-state property this whole slice exists for lives in the first two
 // lines: no candidates, no plan, no store read at all.
@@ -359,7 +318,6 @@ func (l *detachedOrphanLane) deltaPass(plan storeref.ResolvedPlan, sessions bead
 		return report
 	}
 	var errs []error
-	repaired := make(map[string]struct{}, len(candidates))
 	partial, walkErr := walkPlaneLegs(plan, runtimePlane, func(leg planeLeg) error {
 		report.legs++
 		rows, reads, err := liveOpenCandidates(leg.store, candidates)
@@ -367,7 +325,10 @@ func (l *detachedOrphanLane) deltaPass(plan storeref.ResolvedPlan, sessions bead
 		if err != nil {
 			return fmt.Errorf("re-reading %d detached-orphan candidate(s): %w", len(candidates), err)
 		}
-		resolver := &detachedOrphanRouteResolver{store: leg.store, sessions: sessions, sessionless: l.rigRetired(leg.label)}
+		resolver := &detachedOrphanRouteResolver{
+			store: leg.store, sessions: sessions, sessionless: l.rigRetired(leg.label),
+			note: func(b beads.Bead, historical string) { l.noteUnrouted(leg.label, b, historical) },
+		}
 		defer func() { report.legReads += resolver.reads }()
 		for _, row := range rows {
 			// The LIVE row decides, not the event snapshot: a claim atomically
@@ -377,26 +338,19 @@ func (l *detachedOrphanLane) deltaPass(plan storeref.ResolvedPlan, sessions bead
 			if !isDetachedHandoffOrphanCandidate(row) {
 				continue
 			}
-			outcome := restoreDetachedOrphanRoute(leg.store, row, resolver)
-			report.legReads += outcome.writes
-			if outcome.err != nil {
-				errs = append(errs, outcome.err)
-			}
-			if outcome.restored {
-				repaired[row.ID] = struct{}{}
-				report.restored++
+			if err := leaveDetachedOrphanUnrouted(row, resolver); err != nil {
+				errs = append(errs, err)
 			}
 		}
 		return nil
 	})
-	report.unresolved = len(candidates) - len(repaired)
+	report.unresolved = len(candidates)
 	report.partial = partial
 	report.err = errors.Join(append(errs, walkErr)...)
 	return report
 }
 
-// backstopPass is the authoritative convergence scan across every plan leg the
-// reconcile plane reads.
+// backstopPass inspects every work leg the reconcile plane reads.
 func (l *detachedOrphanLane) backstopPass(plan storeref.ResolvedPlan, sessions beads.Store, reason string) detachedOrphanReport {
 	return l.backstopPassOnPlane(plan, sessions, reason, reconcilePlane)
 }
@@ -405,15 +359,14 @@ func (l *detachedOrphanLane) backstopPass(plan storeref.ResolvedPlan, sessions b
 // convergence lane's plane is used in production; the parameter exists so the
 // invariant can be asserted from both sides of it.
 //
-// Each leg is the pre-lane sweep verbatim — the full live open-corpus read, the
-// gc-4zb Live filter, the ga-bgu cache-bypassing re-read before every write. The
-// lane changed WHEN it runs and WHICH legs it covers, not what it repairs.
+// Each leg scans live raw-open work and rechecks each candidate before
+// reporting missing routing authority. Session history is never written back.
 func (l *detachedOrphanLane) backstopPassOnPlane(plan storeref.ResolvedPlan, sessions beads.Store, reason string, plane storePlane) detachedOrphanReport {
 	report := detachedOrphanReport{lane: "backstop", reason: reason}
 	var errs []error
 	partial, walkErr := walkPlaneLegs(plan, plane, func(leg planeLeg) error {
 		report.legs++
-		result, err := sweepDetachedHandoffOrphansOnLeg(leg.store, sessions, !l.rigRetired(leg.label))
+		result, err := sweepDetachedHandoffOrphansOnLeg(leg.store, sessions, !l.rigRetired(leg.label), func(b beads.Bead, historical string) { l.noteUnrouted(leg.label, b, historical) })
 		report.candidates += result.candidates
 		report.restored += result.restored
 		report.legReads += result.reads
@@ -428,32 +381,39 @@ func (l *detachedOrphanLane) backstopPassOnPlane(plan storeref.ResolvedPlan, ses
 	return report
 }
 
-// detachedOrphanRestoreOutcome is what one candidate's repair decided.
-type detachedOrphanRestoreOutcome struct {
-	restored bool
-	writes   int
-	err      error
-}
-
-// restoreDetachedOrphanRoute re-stamps gc.routed_to from the route the LIVE row's
-// session bead declares. It is the only place the delta lane writes a route.
-func restoreDetachedOrphanRoute(store beads.Store, live beads.Bead, resolver *detachedOrphanRouteResolver) detachedOrphanRestoreOutcome {
+// leaveDetachedOrphanUnrouted explains why the historical route is not used.
+// No persisted field distinguishes a failed done sequence from a deliberate
+// release. A session template is therefore diagnostic evidence only. The
+// default sling target governs explicit targetless sling calls, not recovery.
+func leaveDetachedOrphanUnrouted(live beads.Bead, resolver *detachedOrphanRouteResolver) error {
 	sessionID := strings.TrimSpace(live.Metadata[beadmeta.SessionIDMetadataKey])
 	sessionName := strings.TrimSpace(live.Metadata[beadmeta.SessionNameMetadataKey])
-	route, err := resolver.route(sessionID, sessionName)
+	historical, err := resolver.route(sessionID, sessionName)
+	if resolver.note != nil {
+		resolver.note(live, historical)
+	} else {
+		log.Printf("detached work %s left unrouted: no configured recovery routing authority (historical session route=%q)", live.ID, historical)
+	}
 	if err != nil {
-		return detachedOrphanRestoreOutcome{err: fmt.Errorf("bead %s: %w", live.ID, err)}
+		return fmt.Errorf("bead %s: reading historical route: %w", live.ID, err)
 	}
-	if route == "" {
-		// No recoverable route: the session bead is gone, carries no template, or
-		// its name is ambiguous. Counted as unresolved rather than logged per
-		// tick — the convergence scan says so once, loudly, with its own line.
-		return detachedOrphanRestoreOutcome{}
+	return nil
+}
+
+func (l *detachedOrphanLane) noteUnrouted(leg string, b beads.Bead, historical string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	key := leg + "\x00" + b.ID
+	if _, noted := l.unrouted[key]; noted {
+		return
 	}
-	if setErr := store.SetMetadata(live.ID, beadmeta.RoutedToMetadataKey, route); setErr != nil {
-		return detachedOrphanRestoreOutcome{writes: 1, err: fmt.Errorf("bead %s: restoring gc.routed_to=%q: %w", live.ID, route, setErr)}
+	if l.unrouted == nil {
+		l.unrouted = make(map[string]struct{})
 	}
-	return detachedOrphanRestoreOutcome{restored: true, writes: 1}
+	l.unrouted[key] = struct{}{}
+	if l.stderr != nil {
+		fmt.Fprintf(l.stderr, "detached work %s (%s) left unrouted: no configured recovery routing authority; session history cannot authorize a route (historical route=%q)\n", b.ID, leg, historical) //nolint:errcheck // best-effort diagnostic
+	}
 }
 
 // detachedOrphanPlan resolves the work legs an orphan-repair pass reads.
