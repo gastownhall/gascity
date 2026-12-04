@@ -74,3 +74,65 @@ func warnSupervisorServiceEnvInvalid(stderr io.Writer, kind, path string, invali
 	}
 	fmt.Fprintf(stderr, "gc supervisor install: warning: dropping env from existing %s %q whose names are not valid environment variable names: %s\n", kind, path, strings.Join(invalid, ", ")) //nolint:errcheck // best-effort stderr
 }
+
+// supervisorServiceEnvChange names, by key only, how a rewrite changes the
+// environment of an existing service file.
+type supervisorServiceEnvChange struct {
+	added   []string
+	changed []string
+	kept    []string
+	removed []string
+}
+
+// diffSupervisorServiceEnv compares installed, the environment of the
+// service file being replaced, with rendered, the environment of its
+// replacement. carry supplies the kept keys and the invalid keys already
+// warned about, which are not reported as removed.
+func diffSupervisorServiceEnv(installed, rendered map[string]string, carry supervisorServiceEnvCarry) supervisorServiceEnvChange {
+	invalid := make(map[string]bool, len(carry.invalid))
+	for _, key := range carry.invalid {
+		invalid[key] = true
+	}
+	change := supervisorServiceEnvChange{kept: append([]string(nil), carry.kept...)}
+	for key, value := range rendered {
+		old, ok := installed[key]
+		switch {
+		case !ok:
+			change.added = append(change.added, key)
+		case old != value:
+			change.changed = append(change.changed, key)
+		}
+	}
+	for key := range installed {
+		if _, ok := rendered[key]; !ok && !invalid[key] {
+			change.removed = append(change.removed, key)
+		}
+	}
+	sort.Strings(change.added)
+	sort.Strings(change.changed)
+	sort.Strings(change.removed)
+	return change
+}
+
+// reportSupervisorServiceRewrite tells the operator on stderr that the
+// existing service file at path is being replaced and what then happens to
+// the supervisor (action, e.g. "restarting the supervisor"), and names the
+// environment keys the rewrite adds, changes, keeps and removes. It never
+// prints a value: the environment holds credentials. stderr is the channel
+// because JSON-mode callers buffer or discard stdout.
+func reportSupervisorServiceRewrite(stderr io.Writer, path, action string, change supervisorServiceEnvChange) {
+	const prefix = "gc supervisor install: "
+	fmt.Fprintf(stderr, "%supdating existing service file %s and %s\n", prefix, path, action) //nolint:errcheck // best-effort stderr
+	for _, line := range []struct {
+		label string
+		keys  []string
+	}{
+		{"env added", change.added},
+		{"env changed", change.changed},
+		{"env kept from the existing file (not managed by gc)", change.kept},
+	} {
+		if len(line.keys) > 0 {
+			fmt.Fprintf(stderr, "%s%s: %s\n", prefix, line.label, strings.Join(line.keys, ", ")) //nolint:errcheck // best-effort stderr
+		}
+	}
+}

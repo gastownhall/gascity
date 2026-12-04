@@ -245,3 +245,45 @@ func TestLaunchdPlistEnvironment(t *testing.T) {
 		}
 	}
 }
+
+func TestInstallSupervisorLaunchdReportsRewriteKeyNamesOnly(t *testing.T) {
+	path, _ := supervisorEnvCarryLaunchdFixture(t, 0)
+	secrets := []string{"kept-value-6120", "old-dolt-secret-6120", "new-dolt-secret-6120", "added-value-6120"}
+	installedData := supervisorEnvCarryServiceData(
+		supervisorServiceEnvVar{Name: "GC_DOLT_PASSWORD", Value: "old-dolt-secret-6120"},
+	)
+	installed := renderSupervisorEnvCarryLaunchd(t, installedData, supervisorServiceEnvVar{Name: "GC_BEADS", Value: "kept-value-6120"})
+	writeSupervisorEnvCarryFile(t, path, installed)
+	data := supervisorEnvCarryServiceData(
+		supervisorServiceEnvVar{Name: "GC_DOLT_PASSWORD", Value: "new-dolt-secret-6120"},
+		supervisorServiceEnvVar{Name: "MY_OPT_IN", Value: "added-value-6120"},
+	)
+
+	var stdout, stderr bytes.Buffer
+	if code := installSupervisorLaunchd(data, &stdout, &stderr); code != 0 {
+		t.Fatalf("installSupervisorLaunchd code = %d; stderr=%q", code, stderr.String())
+	}
+	errOut := stderr.String()
+	for _, want := range []string{
+		"updating existing service file " + path,
+		"restarting the supervisor",
+		"env added: MY_OPT_IN",
+		"env changed: GC_DOLT_PASSWORD",
+		"env kept from the existing file (not managed by gc): GC_BEADS",
+	} {
+		if !strings.Contains(errOut, want) {
+			t.Fatalf("stderr = %q, want it to contain %q", errOut, want)
+		}
+	}
+	if strings.Contains(errOut, "env removed") {
+		t.Fatalf("stderr = %q, want no removed line", errOut)
+	}
+	for _, secret := range secrets {
+		if strings.Contains(stdout.String(), secret) || strings.Contains(errOut, secret) {
+			t.Fatalf("env value %q leaked into output; stdout=%q stderr=%q", secret, stdout.String(), errOut)
+		}
+	}
+	if !strings.Contains(stdout.String(), "Installed launchd service: "+path) {
+		t.Fatalf("stdout = %q, want the install confirmation", stdout.String())
+	}
+}
