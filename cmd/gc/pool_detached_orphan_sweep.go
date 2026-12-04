@@ -23,8 +23,10 @@ import (
 //
 // The signature it matches is claim residue — gc.work_branch, gc.session_id and
 // gc.session_name — which is provenance, not evidence: the claim path
-// (hookClaimIdentityPatch) and the controller (stampRunSessionIdentity) stamp it,
-// so it shows where a claimer was and never that the work was done or pushed. The
+// (hookClaimIdentityPatch) stamps gc.work_branch, gc.session_id and, when its
+// env is present, gc.session_name, and the controller (stampRunSessionIdentity)
+// additionally stamps gc.session_name on in-progress assigned work, so it shows
+// where a claimer was and never that the work was done or pushed. The
 // sweep honors a park only as a bd status other than open, or a dispatch hold
 // label (hold:mayor, hold:external); a note-only park is not honored. Each
 // restore is logged with the bead, route, stamped session and lane.
@@ -143,8 +145,10 @@ func sweepDetachedHandoffOrphansOnLeg(store, routeStore beads.Store, ownSessions
 			errs = append(errs, fmt.Errorf("bead %s: re-reading before route restore: %w", c.id, getErr))
 			continue
 		}
+		liveSessionID := strings.TrimSpace(live.Metadata[beadmeta.SessionIDMetadataKey])
+		liveSessionName := strings.TrimSpace(live.Metadata[beadmeta.SessionNameMetadataKey])
 		if !isDetachedHandoffOrphanCandidate(live) ||
-			routeIndex.route(strings.TrimSpace(live.Metadata[beadmeta.SessionIDMetadataKey]), strings.TrimSpace(live.Metadata[beadmeta.SessionNameMetadataKey])) != route {
+			routeIndex.route(liveSessionID, liveSessionName) != route {
 			continue // claimed, closed, or re-routed since the snapshot — don't clobber
 		}
 		result.reads++
@@ -152,7 +156,7 @@ func sweepDetachedHandoffOrphansOnLeg(store, routeStore beads.Store, ownSessions
 			errs = append(errs, fmt.Errorf("bead %s: restoring gc.routed_to=%q: %w", c.id, route, setErr))
 			continue
 		}
-		log.Printf("sweepDetachedHandoffOrphans: restored gc.routed_to=%q on detached handoff orphan %s session_id=%q session_name=%q lane=backstop", route, c.id, c.sessionID, c.sessionName)
+		log.Printf("sweepDetachedHandoffOrphans: restored gc.routed_to=%q on detached handoff orphan %s session_id=%q session_name=%q lane=backstop", route, c.id, liveSessionID, liveSessionName)
 		result.restored++
 	}
 	return result, errors.Join(errs...)
@@ -211,9 +215,11 @@ func detachedOrphanRoutesForLeg(store, routeStore beads.Store, ownSessions bool)
 // can be recovered.
 //
 // The branch and the session stamps are claim residue: provenance, not evidence.
-// A claim stamps them (hookClaimIdentityPatch) and so does the controller
-// (stampRunSessionIdentity), and gc.work_branch is where the claimer was, not
-// proof that anything was pushed. The predicate cannot tell finished work from a
+// The claim path (hookClaimIdentityPatch) stamps gc.work_branch, gc.session_id
+// and, when its env is present, gc.session_name; the controller
+// (stampRunSessionIdentity) additionally stamps gc.session_name on in-progress
+// assigned work. gc.work_branch is where the claimer was, not proof that
+// anything was pushed. The predicate cannot tell finished work from a
 // claim that went nowhere, so it must not treat the residue as a reason to
 // re-route. What it does honor is a park: a bd status other than open (as far as
 // the caller's read can see one: Live.Get folds it into open), and a dispatch

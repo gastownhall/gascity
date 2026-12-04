@@ -667,3 +667,83 @@ func TestDetachedOrphanBackstopLogsEveryRestoreWithItsProvenance(t *testing.T) {
 		}
 	}
 }
+
+// restampedScanStore hands its open-bead scan a stale copy of one bead's session
+// stamps while Get returns the backing row: the shape of a bead re-stamped
+// between the backstop's scan and its live re-read.
+type restampedScanStore struct {
+	beads.Store
+	id, staleSessionID, staleSessionName string
+}
+
+func (s *restampedScanStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	rows, err := s.Store.List(q)
+	if err != nil {
+		return rows, err
+	}
+	for i := range rows {
+		if rows[i].ID != s.id {
+			continue
+		}
+		meta := make(map[string]string, len(rows[i].Metadata))
+		for k, v := range rows[i].Metadata {
+			meta[k] = v
+		}
+		meta[beadmeta.SessionIDMetadataKey] = s.staleSessionID
+		meta[beadmeta.SessionNameMetadataKey] = s.staleSessionName
+		rows[i].Metadata = meta
+	}
+	return rows, nil
+}
+
+// TestDetachedOrphanBackstopLogsTheLiveStampsItRevalidated pins that the
+// backstop's provenance line names the stamps on the row it re-read and wrote,
+// not the scan snapshot's. The two can differ while resolving to the same route
+// (two sessions of one template), and the re-check only compares routes.
+func TestDetachedOrphanBackstopLogsTheLiveStampsItRevalidated(t *testing.T) {
+	second := detachedOrphanSessionBead()
+	second.ID = "S-2"
+	second.Metadata = map[string]string{
+		"session_name": "sess-2",
+		"template":     detachedOrphanTestPool,
+	}
+	work := detachedOrphanWorkBead("D-1")
+	work.Metadata[beadmeta.SessionIDMetadataKey] = "S-2"
+	work.Metadata[beadmeta.SessionNameMetadataKey] = "sess-2"
+	store := &restampedScanStore{
+		Store:            beads.NewMemStoreFrom(0, []beads.Bead{detachedOrphanSessionBead(), second, work}, nil),
+		id:               "D-1",
+		staleSessionID:   "S-1",
+		staleSessionName: detachedOrphanTestSession,
+	}
+	cr := &CityRuntime{cityName: "city", standaloneCityStore: store, logPrefix: "gc", stderr: io.Discard}
+
+	var logBuf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	report := cr.runDetachedOrphanBackstop(backstopReasonCadence)
+	if report.restored != 1 {
+		t.Fatalf("backstop restored %d (err=%v), want 1; log:\n%s", report.restored, report.err, logBuf.String())
+	}
+
+	var restoreLines []string
+	for _, line := range strings.Split(logBuf.String(), "\n") {
+		if strings.Contains(line, "restored gc.routed_to") {
+			restoreLines = append(restoreLines, line)
+		}
+	}
+	if len(restoreLines) != 1 {
+		t.Fatalf("backstop logged %d restore line(s), want exactly 1; output:\n%s", len(restoreLines), logBuf.String())
+	}
+	line := restoreLines[0]
+	for _, want := range []string{`session_id="S-2"`, `session_name="sess-2"`} {
+		if !strings.Contains(line, want) {
+			t.Errorf("restore line %q does not contain live stamp %s", line, want)
+		}
+	}
+	if strings.Contains(line, `session_id="S-1"`) {
+		t.Errorf("restore line %q names the scan snapshot's stamp, want the live row's", line)
+	}
+}

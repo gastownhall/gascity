@@ -47,10 +47,12 @@ package main
 // Both passes decide a bead is a detached orphan from fields a claim left
 // behind: gc.work_branch, gc.session_id and gc.session_name. Those say where a
 // claimer was and which session it ran in; they do not say the work was done.
-// The claim path stamps them (hookClaimIdentityPatch), and so does the
-// controller (stampRunSessionIdentity), so a bead can carry all three having
-// never been worked. gc.work_branch in particular is the branch the claimer was
-// on, not proof that anything was pushed to it.
+// The claim path (hookClaimIdentityPatch) stamps gc.work_branch, gc.session_id
+// and, when its env is present, gc.session_name; the controller
+// (stampRunSessionIdentity) additionally stamps gc.session_name on in-progress
+// assigned work. So a bead can carry all three having never been worked.
+// gc.work_branch in particular is the branch the claimer was on, not proof that
+// anything was pushed to it.
 //
 // The sweep therefore re-routes only a bead nobody parked. The park vocabulary
 // it honors is a bd status other than open (blocked, deferred, review,
@@ -60,8 +62,9 @@ package main
 // detached. One gap is known: the backstop's scan and a multi-candidate delta
 // re-read filter on the raw bd status, but a single-candidate delta re-read goes
 // through Live.Get, which folds a bd status into open, so that path sees the hold
-// label and not the status (ga-o4ij4km). Every restore is logged per bead with the route, the stamped
-// session it came from and the lane, so a wrong one can be traced to its residue.
+// label and not the status (ga-o4ij4km). Every restore is logged per bead with
+// the route, the stamped session it came from and the lane, so a wrong one can
+// be traced to its residue.
 //
 // # Two things the pre-lane sweep could not reach, and now does
 //
