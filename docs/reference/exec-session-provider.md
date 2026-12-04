@@ -82,8 +82,9 @@ No shell invocation — the script is exec'd directly.
 | 1 | Failure (stderr contains error message) |
 | 2 | Unknown operation (treated as success — forward compatible). From `start`, and from an operation the script declares, it is not success; see below. |
 | 66 | `peek` only, from a v2-ready script (one that declares `observe.v1` and `report-attachment`): no screen. Nothing holds a screen for the name (no box, or a dead box whose screen is gone). See [`peek` under observe.v1](#peek-name-lines-under-observev1). On any other operation, or from a script that is not v2-ready, 66 is an ordinary failure. |
-| 75 | `start` only: temporary failure (`EX_TEMPFAIL`). The endpoint the agent launches against is at capacity or unavailable, so the start is retryable and not specific to this session. Gas City still tears the box down. On any other operation 75 is an ordinary failure. |
+| 75 | `start` only: temporary failure (`EX_TEMPFAIL`). The endpoint the agent launches against is at capacity or unavailable, so the start is retryable and not specific to this session. Gas City still tears the box down, and every session on the endpoint waits out the endpoint's backoff. Use 81 when the refusal concerns only this session. On any other operation 75 is an ordinary failure. |
 | 80 | `nudge`, `send-keys`, `interrupt` and `clear-scrollback` only, from a script that declares `input-outcome`: the input was not delivered, and stdout carries exactly one outcome line naming why. See [Typed input outcomes](#typed-input-outcomes-input-outcome). To a Gas City that does not read the token, and on any other operation, 80 is an ordinary failure. |
+| 81 | `start` only: postponed by this session's own launch command, which is waiting for something it owns. Gas City tears the box down, restores the session and retries only this session with a backoff (10s, doubling to 5m). The endpoint and other sessions are unaffected and no failure is recorded. On any other operation 81 is an ordinary failure. |
 
 Exit code 2 is the forward-compatibility mechanism. When Gas City adds new
 operations in the future, old scripts return exit 2 and the provider treats
