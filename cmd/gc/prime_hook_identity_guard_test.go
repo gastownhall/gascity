@@ -167,14 +167,15 @@ func primeIdentityHookPayload(t *testing.T, event, cwd string) string {
 }
 
 // runPrimeIdentityHook runs `gc prime --hook --hook-format codex` with one
-// payload and returns the exit code, the decoded additionalContext and stderr.
+// payload and returns the exit code, the decoded additionalContext (empty when
+// the hook wrote nothing) and stderr.
 func runPrimeIdentityHook(t *testing.T, payload string) (int, string, string) {
 	t.Helper()
 	resetHookBudgetProcessState(t)
 	withPrimeHookStdinPayload(t, payload)
 	var stdout, stderr bytes.Buffer
 	code := doPrimeWithHookFormat(nil, &stdout, &stderr, true, hookOutputFormatCodex, false)
-	if code != 0 {
+	if code != 0 || stdout.Len() == 0 {
 		return code, "", stderr.String()
 	}
 	var got struct {
@@ -302,19 +303,31 @@ func (c primeIdentityCity) runPrimeIdentityOutcome(t *testing.T, payload string)
 	}
 }
 
-// assertPrimeIdentityCwdInert checks that a hook whose payload cwd is cwd
-// behaves exactly like the same hook without a cwd field, and primes the
-// identity.
-func (c primeIdentityCity) assertPrimeIdentityCwdInert(t *testing.T, cwd string) {
+// assertPrimeIdentityCwdUnchanged checks that a hook whose payload cwd is cwd
+// behaves exactly like the same hook without a cwd field, as SessionStart and
+// as an event-less hook, and returns the outcomes it compared.
+func (c primeIdentityCity) assertPrimeIdentityCwdUnchanged(t *testing.T, cwd string) []primeIdentityOutcome {
 	t.Helper()
+	var outcomes []primeIdentityOutcome
 	for _, event := range []string{"SessionStart", ""} {
 		without := c.runPrimeIdentityOutcome(t, primeIdentityHookPayload(t, event, ""))
 		with := c.runPrimeIdentityOutcome(t, primeIdentityHookPayload(t, event, cwd))
 		if with != without {
 			t.Fatalf("event %q, cwd %s: outcome with cwd differs from the same hook without one:\nwith:    %+v\nwithout: %+v", event, cwd, with, without)
 		}
+		outcomes = append(outcomes, with)
+	}
+	return outcomes
+}
+
+// assertPrimeIdentityCwdInert checks that a hook whose payload cwd is cwd
+// behaves exactly like the same hook without a cwd field, and primes the
+// identity.
+func (c primeIdentityCity) assertPrimeIdentityCwdInert(t *testing.T, cwd string) {
+	t.Helper()
+	for _, with := range c.assertPrimeIdentityCwdUnchanged(t, cwd) {
 		if !strings.Contains(with.context, primeIdentityPrompt) || with.sessionKey != "prov-b" {
-			t.Fatalf("event %q, cwd %s: hook did not prime %s (session_key %q):\n%s", event, cwd, primeIdentityAgent, with.sessionKey, with.context)
+			t.Fatalf("cwd %s: hook did not prime %s (session_key %q):\n%s", cwd, primeIdentityAgent, with.sessionKey, with.context)
 		}
 	}
 }
@@ -428,5 +441,64 @@ func TestPrimeHookIdentityCityCwdRefusedForRigIdentity(t *testing.T) {
 			t.Fatalf("WriteFile(redirect): %v", err)
 		}
 		c.assertPrimeIdentityCwdInert(t, c.mkdir(t, "tools/helper"))
+	})
+}
+
+// TestPrimeHookIdentityGuardWithoutOpinionIsInert covers AC-7: without a
+// payload cwd, with a cwd outside the city and its rigs, with an empty GC_DIR,
+// or with a city that cannot be resolved or loaded, the hook behaves as it does
+// without the guard; explicit `gc prime` never consults the payload.
+func TestPrimeHookIdentityGuardWithoutOpinionIsInert(t *testing.T) {
+	rigs := map[string]string{"alpha": "rigs/alpha", "bravo": "rigs/bravo"}
+	t.Run("no payload cwd", func(t *testing.T) {
+		c := newPrimeIdentityCity(t, rigs)
+		t.Setenv("GC_DIR", c.rigDirs["alpha"])
+		code, context, stderr := runPrimeIdentityHook(t, primeIdentityHookPayload(t, "SessionStart", ""))
+		if code != 0 || !strings.Contains(context, primeIdentityPrompt) || strings.Contains(stderr, "identity mismatch") {
+			t.Fatalf("exit=%d stderr=%q: hook without a cwd did not prime %s:\n%s", code, stderr, primeIdentityAgent, context)
+		}
+	})
+	t.Run("cwd outside the city", func(t *testing.T) {
+		c := newPrimeIdentityCity(t, rigs)
+		t.Setenv("GC_DIR", c.rigDirs["alpha"])
+		c.assertPrimeIdentityCwdInert(t, t.TempDir())
+	})
+	t.Run("empty GC_DIR", func(t *testing.T) {
+		c := newPrimeIdentityCity(t, rigs)
+		t.Setenv("GC_DIR", "")
+		c.assertPrimeIdentityCwdInert(t, c.mkdir(t, "rigs/bravo/work"))
+	})
+	t.Run("city cannot be loaded", func(t *testing.T) {
+		c := newPrimeIdentityCity(t, rigs)
+		t.Setenv("GC_DIR", c.rigDirs["alpha"])
+		bravoCwd := c.mkdir(t, "rigs/bravo/work")
+		if err := os.WriteFile(filepath.Join(c.cityDir, "city.toml"), []byte("[workspace\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile(city.toml): %v", err)
+		}
+		c.assertPrimeIdentityCwdUnchanged(t, bravoCwd)
+	})
+	t.Run("city cannot be resolved", func(t *testing.T) {
+		c := newPrimeIdentityCity(t, rigs)
+		bravoCwd := c.mkdir(t, "rigs/bravo/work")
+		t.Setenv("GC_DIR", t.TempDir())
+		for _, key := range []string{"GC_CITY", "GC_CITY_PATH", "GC_CITY_ROOT", "GC_RIG", "GC_RIG_ROOT"} {
+			t.Setenv(key, "")
+		}
+		if resolved, err := resolveCity(); err == nil {
+			t.Fatalf("test requires city resolution to fail, resolved %q", resolved)
+		}
+		c.assertPrimeIdentityCwdUnchanged(t, bravoCwd)
+	})
+	t.Run("explicit gc prime", func(t *testing.T) {
+		c := newPrimeIdentityCity(t, rigs)
+		t.Setenv("GC_DIR", c.rigDirs["alpha"])
+		withPrimeHookStdinPayload(t, primeIdentityHookPayload(t, "SessionStart", c.mkdir(t, "rigs/bravo/work")))
+		var stdout, stderr bytes.Buffer
+		if code := doPrimeWithHookFormat(nil, &stdout, &stderr, false, "", false); code != 0 {
+			t.Fatalf("gc prime = %d; stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), primeIdentityPrompt) || strings.Contains(stderr.String(), "identity mismatch") {
+			t.Fatalf("explicit gc prime did not render %s's prompt; stderr=%q\n%s", primeIdentityAgent, stderr.String(), stdout.String())
+		}
 	})
 }
