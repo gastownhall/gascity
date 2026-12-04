@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestInstallSupervisorLaunchdCarriesOperatorEnv covers issue #6120: a plist
@@ -436,6 +438,73 @@ func TestSystemdUnitEnvironment(t *testing.T) {
 				if got[key] != want {
 					t.Fatalf("systemdUnitEnvironment(%q)[%q] = %q, want %q", tc.unit, key, got[key], want)
 				}
+			}
+		})
+	}
+}
+
+// newRegisterCarryTestCity creates a minimal city directory that survives
+// registerCityWithSupervisorNamed's pre-registration checks.
+func newRegisterCarryTestCity(t *testing.T) string {
+	t.Helper()
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"bright-lights\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return cityPath
+}
+
+// stubRegisterSupervisorHooks points registerCityWithSupervisorNamed's
+// lifecycle hooks at counters and no-op stubs, so a test observes which of
+// ensure (install/restart) and reload (graceful socket reload) it picks
+// without a real supervisor.
+func stubRegisterSupervisorHooks(t *testing.T) (ensureCalls, reloadCalls *int) {
+	t.Helper()
+	ensure, reload := 0, 0
+	oldEnsure, oldReload, oldAlive, oldRunning, oldWait, oldHook :=
+		ensureSupervisorRunningHook, reloadSupervisorHook, supervisorAliveHook,
+		supervisorCityRunningHook, waitForSupervisorCityHook, registerCityWithSupervisorTestHook
+	ensureSupervisorRunningHook = func(_, _ io.Writer) int { ensure++; return 0 }
+	reloadSupervisorHook = func(_, _ io.Writer) int { reload++; return 0 }
+	supervisorAliveHook = func() int { return 4242 }
+	supervisorCityRunningHook = func(string) (bool, string, bool) { return false, "", true }
+	waitForSupervisorCityHook = func(_ string, _ bool, _ time.Duration, _ io.Writer) error { return nil }
+	registerCityWithSupervisorTestHook = nil
+	t.Cleanup(func() {
+		ensureSupervisorRunningHook = oldEnsure
+		reloadSupervisorHook = oldReload
+		supervisorAliveHook = oldAlive
+		supervisorCityRunningHook = oldRunning
+		waitForSupervisorCityHook = oldWait
+		registerCityWithSupervisorTestHook = oldHook
+	})
+	return &ensure, &reload
+}
+
+// TestRegisterCityWithSupervisorReloadsLiveSupervisorWithoutServiceRefresh
+// covers the register half of issue #6120: with a supervisor answering on
+// its socket, gc register and gc init hand it the new registration through
+// the graceful socket reload; they never call ensureSupervisorRunning, which
+// reinstalls and restarts the service file.
+func TestRegisterCityWithSupervisorReloadsLiveSupervisorWithoutServiceRefresh(t *testing.T) {
+	for _, commandName := range []string{"gc register", "gc init"} {
+		t.Run(commandName, func(t *testing.T) {
+			t.Setenv("GC_HOME", t.TempDir())
+			cityPath := newRegisterCarryTestCity(t)
+			ensureCalls, reloadCalls := stubRegisterSupervisorHooks(t)
+
+			var stdout, stderr bytes.Buffer
+			if code := registerCityWithSupervisorNamed(cityPath, "", &stdout, &stderr, commandName, false); code != 0 {
+				t.Fatalf("registerCityWithSupervisorNamed code = %d, want 0: %s", code, stderr.String())
+			}
+			if *ensureCalls != 0 {
+				t.Fatalf("ensureSupervisorRunning called %d times, want 0: %s must not reinstall a live supervisor", *ensureCalls, commandName)
+			}
+			if *reloadCalls != 1 {
+				t.Fatalf("reloadSupervisor called %d times, want exactly 1", *reloadCalls)
 			}
 		})
 	}

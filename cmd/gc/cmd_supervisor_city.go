@@ -404,6 +404,14 @@ func supervisorInitializingCity(cityPath string) bool {
 	return known && !running && status != "" && status != "init_failed" && status != cityInitStatusQueued
 }
 
+// supervisorRegistryOnlyCommand reports whether commandName only records the
+// city in the supervisor registry — gc init and gc register. Such a command
+// must not reinstall or restart a supervisor that is already running; the
+// graceful socket reload that follows registration hands it the new entry.
+func supervisorRegistryOnlyCommand(commandName string) bool {
+	return commandName == "gc init" || commandName == "gc register"
+}
+
 func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stderr io.Writer, commandName string, showProgress bool) int {
 	cityPath = normalizePathForCompare(cityPath)
 	// Registering hands the city to a local supervisor, which would build its
@@ -417,7 +425,7 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 	// caller warn-and-proceed: the guard still prints the audit warning but
 	// never blocks, so a multi-city operator's routine start isn't held at an
 	// unbypassable prompt. See PR #2638 review.
-	promptOnImpact := commandName == "gc init" || commandName == "gc register"
+	promptOnImpact := supervisorRegistryOnlyCommand(commandName)
 	if !confirmCrossCitySupervisorImpact(cityPath, promptOnImpact, stderr) {
 		fmt.Fprintf(stderr, "%s: aborted by user (pass --yes to bypass the cross-city supervisor cycle check)\n", commandName) //nolint:errcheck // best-effort stderr
 		return 1
@@ -477,9 +485,18 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 
 	fmt.Fprintf(stdout, "Registered city '%s' (%s)\n", entry.EffectiveName(), entry.Path) //nolint:errcheck // best-effort stdout
 
-	if ensureSupervisorRunningHook(stdout, stderr) != 0 {
-		keepRegisteredCity(entry, stderr, commandName, "supervisor did not start")
-		return 1
+	// A supervisor that is already running serves every registered city; the
+	// registry-only commands hand it the new registration through the graceful
+	// socket reload below instead of reinstalling (and restarting) its service
+	// file, which would drop environment entries gc does not manage. The
+	// zombie fallback after the reload still starts a supervisor when none
+	// answers, so "the supervisor is started if needed" keeps holding.
+	skipServiceRefresh := supervisorRegistryOnlyCommand(commandName) && supervisorAliveHook() != 0
+	if !skipServiceRefresh {
+		if ensureSupervisorRunningHook(stdout, stderr) != 0 {
+			keepRegisteredCity(entry, stderr, commandName, "supervisor did not start")
+			return 1
+		}
 	}
 	if reloadSupervisorHook(io.Discard, io.Discard) != 0 {
 		// The supervisor may be a zombie from a recent "gc supervisor stop" —

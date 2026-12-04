@@ -30,7 +30,9 @@ When --name is omitted, the current effective city identity is used
 (site-bound workspace name if present, otherwise legacy workspace.name,
 otherwise the directory basename) — in every case city.toml is not modified.
 Registration is idempotent — registering the same city twice is a no-op.
-The supervisor is started if needed and immediately reconciles the city.`,
+The supervisor is started if needed and immediately reconciles the city.
+A supervisor that is already running is reloaded, not reinstalled, so its
+service file keeps environment entries gc does not manage.`,
 		Args:              cobra.MaximumNArgs(1),
 		ValidArgsFunction: completeCityNames,
 		RunE: func(_ *cobra.Command, args []string) error {

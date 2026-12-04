@@ -719,6 +719,13 @@ Apply the change by regenerating the service file:
 gc supervisor install  # rewrites the service file; restarts on change
 ```
 
+Regeneration keeps what you added: environment entries in the service file
+that `gc` does not manage — for example a `GC_BEADS` line you edited into the
+plist or unit by hand — survive every regeneration, and `gc register` / `gc
+init` don't rewrite the service file at all while a supervisor is already
+running. A key `gc` does manage still disappears when no source supplies it,
+and an entry you delete from the file stays deleted.
+
 ## A Custom Environment Variable Doesn't Reach Agent Sessions
 
 Symptom: a non-`GC_`-prefixed variable you've exported and confirmed is set
@@ -754,6 +761,18 @@ persisted into the generated service file the way `PATH`/`GC_HOME` are. If
 you rely on a managed service file, either list `GC_SUPERVISOR_ENV` among its
 own opted-in names (`GC_SUPERVISOR_ENV=GC_SUPERVISOR_ENV,MY_CUSTOM_VAR`) or
 set it directly in the unit's `Environment=` lines.
+
+Because regeneration keeps entries `gc` does not manage, one install makes a
+key durable without any opt-in:
+
+```bash
+GC_SUPERVISOR_ENV=MY_CUSTOM_VAR MY_CUSTOM_VAR=/path/to/thing gc supervisor install
+```
+
+persists `MY_CUSTOM_VAR` into the service file, and it survives later
+regenerations even though the next install's shell never exports it. Remove
+a kept key by deleting its line from the service file — regeneration does
+not resurrect it.
 
 For a value that's the same on every city, `[workspace.env]` in `city.toml` is
 usually simpler than an opt-in — it doesn't depend on the supervisor's own
