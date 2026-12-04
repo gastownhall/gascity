@@ -39,12 +39,25 @@ type freshCyclePrev struct {
 	claimed bool
 	// anchorLive: the allocation's anchor was read live and is not terminal.
 	anchorLive bool
+	// anchorOwned: that same live anchor row's trimmed, non-empty assignee is
+	// one of the session's ReleaseScope identities. False for a released or
+	// reassigned anchor and for any read that did not prove it.
+	anchorOwned bool
 }
 
 // freshCycleProbe reads the fresh cycle's work live over the pass's work legs
 // (readLive: the store that owns each bead by residency); any other stop
 // reads nothing. The claim scan is a live per-seat read of the session's
-// RefuseScope on every leg, never the tick's index.
+// RefuseScope on every leg, never the tick's index. The anchor row read last
+// is the single source of the anchor's status and assignee: the cycle goes on
+// only while it is open and assigned to one of the session's ReleaseScope
+// identities (the narrow set, because membership here permits the stop).
+//
+// For a configured-named seat whose persisted template reaches its backing
+// template only through agent_name or alias, or is empty, that set recognizes
+// the seat's own configured identity, which the allocator's template compare
+// does not. TestFreshCycleOwnerScopeCharacterizesLegacyBinding pins that
+// exception, and ga-9m2zz0dj tracks the allocator side.
 func freshCycleProbe(_ context.Context, r effectReads, v txView) (freshCyclePrev, error) {
 	if v.It.Reason != decideFreshCycle {
 		return freshCyclePrev{}, nil
@@ -67,7 +80,28 @@ func freshCycleProbe(_ context.Context, r effectReads, v txView) (freshCyclePrev
 	}
 	anchor, found, err := r.legs.readLive(freshCycleAnchorID(v))
 	prev.anchorLive = err == nil && found && !convoycore.IsTerminalStatus(anchor.Status)
+	prev.anchorOwned = prev.anchorLive && freshCycleAnchorOwned(anchor.Assignee, releaseScope(v.Row, v.World.Env.Cfg))
 	return prev, err
+}
+
+// freshCycleAnchorOwned reports whether the live anchor's assignee, trimmed,
+// is non-empty and one of the session's ReleaseScope identities. The owner
+// row's membership permits the stop, so it takes the narrow set: recognizing
+// an alias-history entry or a transient pool-slot label would read another
+// holder's claim as still this session's. The trim is the allocator's own, so
+// a padded assignee is the same owner on both sides and a blank one is a
+// released anchor.
+func freshCycleAnchorOwned(assignee string, scope ReleaseScope) bool {
+	assignee = strings.TrimSpace(assignee)
+	if assignee == "" {
+		return false
+	}
+	for _, own := range scope.scopeIDs() {
+		if strings.TrimSpace(own) == assignee {
+			return true
+		}
+	}
+	return false
 }
 
 // freshCyclePrevRead reads the row's previous bead live and whether the
@@ -111,9 +145,12 @@ func stopDecideAfterProbe(v txView, prev freshCyclePrev, err error) txStep {
 // freshCycleDefers is the defer, on the probe's answer. A read that failed,
 // expired included, defers: it proves nothing safe (the #7879 review). Then
 // the previous bead, the session's claims, and the anchor, each of which
-// defers unless the probe proved it safe; a zero answer defers.
+// defers unless the probe proved it safe: the anchor must be live and still
+// the session's, so one released or reassigned since the allocation chose it
+// defers and the session can finish its release-then-sling hand-back; a zero
+// answer defers.
 func freshCycleDefers(row session.Info, prev freshCyclePrev, err error) bool {
-	return err != nil || freshCyclePrevDefers(row, prev) || prev.claimed || !prev.anchorLive
+	return err != nil || freshCyclePrevDefers(row, prev) || prev.claimed || !prev.anchorLive || !prev.anchorOwned
 }
 
 // freshCyclePrevDefers is the previous bead's part of the defer: an open one

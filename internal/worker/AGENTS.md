@@ -245,6 +245,19 @@ reads first. Keep every gate before the kill or the stamp:
 A failed anchor read is "could not tell", and the cycle proceeds, since Q1
 already ruled out a claim a kill could cost. Do not turn that into a skip.
 
+The v2 fresh-cycle stop (`freshCycleProbe`, `freshCycleDefers` in
+`cmd/gc/reconcile_effect_fresh_cycle.go`) keeps the same gates, with two
+differences. A missing, unreadable or expired anchor read defers the cycle
+instead of proceeding, and the anchor is also an owner row: the one live anchor
+row must be open and assigned, trimmed and non-empty, to one of the session's
+`ReleaseScope` identities, or the cycle defers with the same cause and backoff
+and no stop, session patch or finalize. The row takes the narrow `ReleaseScope`
+and not Q1/Q3's wide `RefuseScope`, because its membership permits the stop:
+recognizing an alias-history entry or a transient pool-slot label would read
+another holder's claim as still the session's. A scope for any later row is
+chosen by that polarity. Status and assignee come from the one anchor read,
+never from the allocation snapshot or a cache.
+
 ## Worker sites
 
 A city directory holding `.gc/control-plane.toml` is a worker site: a box

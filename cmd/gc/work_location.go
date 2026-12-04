@@ -250,8 +250,12 @@ func (l WorkLegs) isWork(store beads.Store) bool {
 // workScope is the identity set a seat-work question matches assignees
 // against. Only the two polarity types implement it (pass-1 O4; the
 // worklegs analyzer refuses any other), so a question names which set is
-// safe for what it decides. refuses reports the wide polarity: a question
-// that gates ending a live runtime, which no snapshot may answer.
+// safe for what it decides. The rule is polarity: a question whose
+// membership refuses an act that ends a live runtime takes RefuseScope
+// (recognizing more identities only refuses more), and a question whose
+// membership permits such an act takes ReleaseScope (recognizing an extra
+// owner would permit it wrongly). refuses reports the wide polarity: a
+// question that gates ending a live runtime, which no snapshot may answer.
 type workScope interface {
 	scopeIDs() []string
 	refuses() bool
@@ -261,14 +265,18 @@ type workScope interface {
 // named identity, the stable alias, and a requalified named session's prior
 // bare identity and its named session's runtime name
 // (sessionAssignmentIdentifiersForConfig). It is the only set work is
-// released under, and it gates closing a seat whose runtime is dead. A
-// transient pool slot alias is never in it.
+// released under; it gates closing a seat whose runtime is dead, and it
+// answers any question whose membership permits an act that ends a live
+// runtime (the fresh cycle's live-anchor owner row). A transient pool slot
+// alias is never in it.
 type ReleaseScope struct{ ids []string }
 
 // RefuseScope is the wide set: ReleaseScope plus the current alias and the
-// alias history. It gates acts that end a live runtime (the drain-ack
-// escalation, the pool-slot retire): over-refusing wedges a row, under-
-// refusing ends a live agent's turn.
+// alias history. It answers questions whose membership refuses an act that
+// ends a live runtime (the drain-ack escalation, the pool-slot retire, the
+// fresh cycle's claim and previous-bead reads): over-refusing wedges a row,
+// under-refusing ends a live agent's turn. It is not for a question whose
+// membership permits the act; that takes ReleaseScope.
 type RefuseScope struct{ ids []string }
 
 func (s ReleaseScope) scopeIDs() []string { return s.ids }
