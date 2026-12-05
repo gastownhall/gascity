@@ -588,6 +588,9 @@ if [ "$mode" = "writer_race_with_mixed_same_count_hash_drift_diff_fails" ]; then
   mode="writer_race_with_mixed_same_count_hash_drift"
   mixed_notes_diff_nonadditive=1
 fi
+# ancestry_fault makes the commit_is_ancestor probe report a non-ancestor
+# (not_descendant), fail (probe_failure) or return a non-count (non_numeric).
+ancestry_fault=""
 count_file="${GC_FAKE_DOLT_COUNT_FILE:-}"
 state_file="${GC_FAKE_DOLT_STATE_FILE:-}"
 hash_state_file="${GC_FAKE_DOLT_HASH_STATE_FILE:-}"
@@ -836,6 +839,39 @@ case "$query" in
         ;;
       *)
         print_cell 0
+        ;;
+    esac
+    exit 0
+    ;;
+  *"SELECT 1 FROM DOLT_LOG('"*"') LIMIT 1) AS t"*)
+    # Ancestry probe (commit_is_ancestor): DOLT_LOG('<descendant>..<ancestor>')
+    # lists the ancestor's commits the descendant lacks, so zero rows means the
+    # ancestor is in the descendant's history. Must stay ordered before the
+    # "..HEAD')" commit-count arm below and the generic "SELECT COUNT(*) FROM"
+    # arms. ancestry_fault drives the unprovable-ancestry variants.
+    ancestry_range="${query#*DOLT_LOG(\'}"
+    ancestry_range="${ancestry_range%%%%\'*}"
+    case "$ancestry_fault" in
+      not_descendant)
+        print_cell 1
+        exit 0
+        ;;
+      probe_failure)
+        printf 'ancestry probe unavailable\n' >&2
+        exit 57
+        ;;
+      non_numeric)
+        print_cell not-a-count
+        exit 0
+        ;;
+    esac
+    case "$ancestry_range" in
+      writercommit..headcommit|writercommit..compactcommit)
+        print_cell 0
+        ;;
+      *)
+        printf 'unexpected ancestry query: %%s\n' "$query" >&2
+        exit 64
         ;;
     esac
     exit 0
@@ -1116,7 +1152,7 @@ case "$query" in
     # advances HEAD to compactcommit and verify still observes the gain+drift.
     # This advance lives in the HEAD-probe arm (not current_head) so the
     # "$(current_head)" gate-checks in other arms keep seeing the real state.
-    if { [ "$mode" = "writer_race_before_flatten" ] || [ "$mode" = "remote_writer_race_before_flatten" ]; } && [ "$(current_head)" = "headcommit" ]; then
+    if { [ "$mode" = "writer_race_before_flatten" ] || [ "$mode" = "remote_writer_race_before_flatten" ] || [ "$mode" = "writer_race_before_flatten_same_count_update" ]; } && [ "$(current_head)" = "headcommit" ]; then
       calls_file="$state_file.prereset-head-calls"
       calls=0
       if [ -f "$calls_file" ]; then
@@ -1241,7 +1277,7 @@ case "$query" in
       print_cell hash-beads-after-writer
       exit 0
     fi
-    if { [ "$mode" = "same_row_count_writer" ] || [ "$mode" = "writer_race_same_count_hash_drift_only" ] || [ "$mode" = "writer_race_same_count_hash_drift_diff_fails" ]; } && [ "$(current_head)" = "compactcommit" ]; then
+    if { [ "$mode" = "same_row_count_writer" ] || [ "$mode" = "writer_race_same_count_hash_drift_only" ] || [ "$mode" = "writer_race_same_count_hash_drift_diff_fails" ] || [ "$mode" = "writer_race_before_flatten_same_count_update" ]; } && [ "$(current_head)" = "compactcommit" ]; then
       print_cell hash-beads-after-writer
       exit 0
     fi
@@ -1472,6 +1508,16 @@ case "$query" in
         ;;
       writer_race_same_count_hash_drift_diff_fails)
         print_cell 1
+        ;;
+      writer_race_before_flatten_same_count_update)
+        # The writer's committed UPDATE landed before the reset, so the
+        # flatten commit absorbed it: diffed from the pre-flight snapshot the
+        # table shows that one modified row, while diffed from the pre-reset
+        # writer HEAD the flatten changed nothing.
+        case "$query" in
+          *"'writercommit'"*) print_cell 0 ;;
+          *) print_cell 1 ;;
+        esac
         ;;
       *)
         printf 'unexpected DOLT_DIFF query: %%s\n' "$query" >&2
@@ -3169,6 +3215,41 @@ func TestCompactScriptDefersWhenWriterCommitsBeforeFlatten(t *testing.T) {
 		t.Fatalf("defer message should report the pre-reset writer HEAD:\n%s", out)
 	}
 	assertCompactWriterRaceDeferred(t, fixture, out, err, "deferring, will retry next run")
+}
+
+// ga-daywc4 (#6245 path 2): a normal beads UPDATE committed inside the
+// flatten window, before the reset, leaves row counts flat and drifts the
+// table value hash. The writer is HEAD-proven (pre-reset HEAD moved) and
+// every pre-flight row is still present, only modified by the writer, so the
+// run must defer and retry rather than write the GC-blocking quarantine.
+func TestCompactScriptDefersWriterUpdateCommittedBeforeFlatten(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	out, err := fixture.run(t, "writer_race_before_flatten_same_count_update", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if !strings.Contains(out, "table=beads value hash changed after flatten without row-count increase") {
+		t.Fatalf("output missing the same-count hash-drift signal:\n%s", out)
+	}
+	if !strings.Contains(out, "pre_reset_HEAD=writercommit") {
+		t.Fatalf("defer message should report the pre-reset writer HEAD:\n%s", out)
+	}
+	if !strings.Contains(out, "DOLT_DIFF(writercommit..compactcommit)") {
+		t.Fatalf("defer must prove the flatten window from the pre-reset writer HEAD:\n%s", out)
+	}
+	assertCompactWriterRaceDeferred(t, fixture, out, err, "deferring, will retry next run")
+	logData, readErr := os.ReadFile(fixture.doltLog)
+	if readErr != nil {
+		t.Fatalf("read dolt log: %v", readErr)
+	}
+	log := string(logData)
+	if !strings.Contains(log, "DOLT_LOG('writercommit..headcommit')") {
+		t.Fatalf("defer must prove the pre-reset HEAD descends from the snapshot HEAD:\n%s", log)
+	}
+	if !strings.Contains(log, "DOLT_DIFF('writercommit', 'compactcommit', 'beads')") {
+		t.Fatalf("defer must diff the drifted table from the pre-reset writer HEAD:\n%s", log)
+	}
+	pendingGC := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-pending-gc", "beads")
+	if compactedFrom := compactMarkerValue(t, pendingGC, "compacted_from_head"); compactedFrom != "writercommit" {
+		t.Fatalf("pending-GC marker should record the pre-reset writer HEAD as the compaction source, got %q", compactedFrom)
+	}
 }
 
 // A writer that commits during/after the post-flatten verify moves HEAD past
