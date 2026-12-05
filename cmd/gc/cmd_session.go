@@ -2108,6 +2108,7 @@ func buildResumeCommand(cityPath string, cfg *config.City, info session.Info, se
 			Lifecycle:              runtime.Lifecycle(resolved.Lifecycle),
 			ReadyPromptPrefix:      resolved.ReadyPromptPrefix,
 			ReadyDelayMs:           resolved.ReadyDelayMs,
+			NotReadyMarkers:        resolved.NotReadyMarkers,
 			ProcessNames:           resolved.ProcessNames,
 			EmitsPermissionWarning: resolved.EmitsPermissionWarning,
 			AcceptStartupDialogs:   resolved.AcceptStartupDialogs,
@@ -2150,8 +2151,13 @@ func newSessionSuspendCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "suspend <session-id-or-alias>",
 		Short: "Suspend a session (save state, free resources)",
-		Long: `Suspend an active session by stopping its runtime process.
-The session bead persists and can be resumed later.
+		Long: `Suspend an active session. The session bead persists and can be resumed later.
+
+When a controller manages the city, suspend records an operator hold and
+returns without waiting: the controller stops the runtime process when it
+drains the hold, so the runtime can still be running when the command exits.
+A "gc session wake" before that stop cancels the suspend and the runtime keeps
+running. Without a controller, suspend stops the runtime process itself.
 
 Accepts a session ID (e.g., gc-42) or session alias (e.g., mayor).`,
 		Args: cobra.ExactArgs(1),
@@ -2260,19 +2266,33 @@ func cmdSessionSuspend(args []string, key string, stdout, stderr io.Writer, asJS
 
 // emitSessionSuspendResult prints a suspend's success output. mode is managed
 // or direct; a replay, which does not know which path ran, leaves it empty.
+// A managed suspend has only recorded the hold: its output says the runtime
+// stop is still pending, since the controller stops the runtime later.
 func emitSessionSuspendResult(stdout, stderr io.Writer, asJSON bool, sessionID, mode string, op *cliOp) int {
+	runtimeStop := ""
+	switch mode {
+	case "managed":
+		runtimeStop = "pending"
+	case "direct":
+		runtimeStop = "done"
+	}
 	if asJSON {
 		result := sessionActionResult{
-			Action:    "suspend",
-			SessionID: sessionID,
-			Mode:      mode,
-			State:     "suspended",
+			Action:      "suspend",
+			SessionID:   sessionID,
+			Mode:        mode,
+			State:       "suspended",
+			RuntimeStop: runtimeStop,
 		}
 		op.annotate(&result)
 		if err := writeSessionActionJSON(stdout, result); err != nil {
 			fmt.Fprintf(stderr, "gc session suspend: %v\n", err) //nolint:errcheck // best-effort stderr
 			return 1
 		}
+		return 0
+	}
+	if runtimeStop == "pending" {
+		fmt.Fprintf(stdout, "Session %s suspended; the controller stops its runtime when it drains the hold. Resume with: gc session wake %s\n", sessionID, sessionID) //nolint:errcheck // best-effort stdout
 		return 0
 	}
 	fmt.Fprintf(stdout, "Session %s suspended. Resume with: gc session wake %s\n", sessionID, sessionID) //nolint:errcheck // best-effort stdout
@@ -2287,6 +2307,19 @@ func newSessionCloseCmd(stdout, stderr io.Writer) *cobra.Command {
 		Use:   "close <session-id-or-alias>",
 		Short: "Close a session permanently",
 		Long: `End a conversation. Stops the runtime if active and closes the bead.
+
+Open and in-progress work assigned to the closed session (its ID or session
+name) is released: it reopens unassigned on the route it carries, and work
+with no route of its own takes the session's template as its route. Work whose
+route no agent serves stays assigned to the closed session and is reported as
+stranded (session.stranded_claims).
+
+A still-configured named session keeps the work assigned to its configured
+named identity and its runtime name: that work stays assigned, and the
+controller creates the session again to serve it. Once the named session is
+removed from config, a close releases that work too. To restart a named
+session and keep the same session bead and its assignments, use gc session
+kill.
 
 Accepts a session ID (e.g., gc-42) or session alias (e.g., mayor). A rerun
 with the same --key replays the close only when it names the session by its
@@ -2305,6 +2338,34 @@ its name), a rerun by the alias closes that session.`,
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "emit JSONL")
 	addOpKeyFlag(cmd, &key, cliOpKeyNoWithdrawnNote)
 	return cmd
+}
+
+// configuredNamedSessionStableAddresses names the assignees a close of b
+// leaves claimed: when b is a named-session bead whose identity and backing
+// template are still configured, the controller re-materializes that
+// identity under its configured runtime name, so work addressed to either
+// still has an owner. The identity must name its [[named_session]] entry
+// exactly: the re-materialized bead serves only the qualified form, so an
+// identity that resolves only through the bare-name fallback keeps nothing.
+// Any other bead, a removed identity's included, yields nil and its claims
+// release as usual.
+func configuredNamedSessionStableAddresses(b beads.Bead, cfg *config.City, cityName string) []string {
+	if cfg == nil || !isNamedSessionBead(b) {
+		return nil
+	}
+	identity := namedSessionIdentity(b)
+	if identity == "" {
+		return nil
+	}
+	spec, ok := findNamedSessionSpec(cfg, cityName, identity)
+	if !ok || spec.Named.QualifiedName() != identity {
+		return nil
+	}
+	addresses := []string{identity}
+	if runtimeName := strings.TrimSpace(spec.SessionName); runtimeName != "" && runtimeName != identity {
+		addresses = append(addresses, runtimeName)
+	}
+	return addresses
 }
 
 // cmdSessionClose is the CLI entry point for "gc session close", recorded
@@ -2405,8 +2466,11 @@ func cmdSessionClose(args []string, key string, stdout, stderr io.Writer, asJSON
 	// A routeless claim takes the seat's own route, as every controller-side
 	// retirement gives it; a claim no lane serves stays on the closed row and
 	// raises session.stranded_claims, which the controller's detector repeats.
+	// Work addressed to a still-configured named session's stable addresses
+	// is left untouched: the identity's next session serves it.
 	legs := workLegsFromCensus(cityPath, cfg, cityWorkLegOf(beads.WorkStore{Store: store}), rigStores)
-	out := unclaimWorkAssignedToRetiredSessionBeadVia(legs, sessStore, closedSessionBead, retiredSessionFallbackRoute(closedSessionBead), stderr)
+	preserve := configuredNamedSessionStableAddresses(closedSessionBead, cfg, loadedCityName(cfg, cityPath))
+	out := unclaimWorkAssignedToRetiredSessionBeadVia(legs, sessStore, closedSessionBead, retiredSessionFallbackRoute(closedSessionBead), preserve, stderr)
 	if cityErr == nil {
 		strand(&strandedClaimAlerts{rec: openCityRecorderAt(cityPath, stderr)}, releaseSeatOfBead(closedSessionBead), "manual", out, time.Now(), stderr)
 	}
