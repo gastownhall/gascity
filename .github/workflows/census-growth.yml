@@ -65,8 +65,10 @@ jobs:
         run: |
           report="$RUNNER_TEMP/census-growth.md"
           [ -s "$report" ] || exit 0
+          # Only a comment github-actions[bot] wrote is the sticky one: anyone can
+          # post the marker, and this token cannot edit someone else's comment.
           id=$(gh api "repos/$REPOSITORY/issues/$PR_NUMBER/comments" --paginate \
-            --jq "[.[] | select(.body | startswith(\"$MARKER\"))][0].id // empty" | head -n 1)
+            --jq "[.[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\")))][0].id // empty" | head -n 1)
           # Stay quiet on a clean PR, but still refresh a comment that already exists.
           if [ -z "$id" ] && ! grep -qE 'GROWTH|POLICY-ROW' "$report"; then exit 0; fi
           if [ -n "$id" ]; then

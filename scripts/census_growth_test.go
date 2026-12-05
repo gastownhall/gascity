@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/itchyny/gojq"
 	"gopkg.in/yaml.v3"
 )
 
@@ -116,6 +117,90 @@ func TestCensusGrowthStickyCommentIsSameRepoOnly(t *testing.T) {
 	}
 	if commentSteps == 0 {
 		t.Errorf("%s has no sticky-comment step", censusGrowthWorkflow)
+	}
+}
+
+// censusGrowthStickyLookup returns the jq filter the sticky-comment step
+// passes to gh api, with the shell quoting and $MARKER expanded.
+func censusGrowthStickyLookup(t *testing.T) string {
+	t.Helper()
+	raw := censusGrowthRead(t, ".github", "workflows", censusGrowthWorkflow)
+	var wf censusGrowthWorkflowFile
+	if err := yaml.Unmarshal([]byte(raw), &wf); err != nil {
+		t.Fatalf("parse %s: %v", censusGrowthWorkflow, err)
+	}
+	jqArg := regexp.MustCompile(`--jq "((?:[^"\\]|\\.)*)"`)
+	for _, job := range wf.Jobs {
+		for _, step := range job.Steps {
+			if !strings.Contains(step.Run, "/comments\" --paginate") {
+				continue
+			}
+			m := jqArg.FindStringSubmatch(step.Run)
+			if m == nil {
+				t.Fatalf("step %q looks up comments without a --jq filter", step.Name)
+			}
+			filter := strings.ReplaceAll(m[1], `\"`, `"`)
+			return strings.ReplaceAll(filter, "$MARKER", "<!-- census-growth-report -->")
+		}
+	}
+	t.Fatalf("%s has no sticky-comment lookup", censusGrowthWorkflow)
+	return ""
+}
+
+// TestCensusGrowthStickyCommentIsBotOwned runs the workflow's lookup filter
+// against comment lists: a marker comment someone else posted must never be
+// chosen, since the workflow token cannot edit it.
+func TestCensusGrowthStickyCommentIsBotOwned(t *testing.T) {
+	query, err := gojq.Parse(censusGrowthStickyLookup(t))
+	if err != nil {
+		t.Fatalf("parse the lookup filter: %v", err)
+	}
+	const marker = "<!-- census-growth-report -->\n## Resource census report\n"
+	comment := func(id int, login, body string) map[string]any {
+		return map[string]any{"id": id, "user": map[string]any{"login": login}, "body": body}
+	}
+	cases := []struct {
+		name     string
+		comments []any
+		want     any // nil when no comment is chosen
+	}{
+		{"user-authored marker before the bot comment", []any{
+			comment(1, "contributor", marker+"spoofed"),
+			comment(2, "github-actions[bot]", marker),
+		}, 2},
+		{"only a user-authored marker", []any{
+			comment(1, "contributor", marker),
+		}, nil},
+		{"bot comment without the marker", []any{
+			comment(1, "github-actions[bot]", "some other report"),
+		}, nil},
+		{"first bot marker comment wins", []any{
+			comment(3, "github-actions[bot]", marker),
+			comment(4, "github-actions[bot]", marker),
+		}, 3},
+		{"no comments", []any{}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			iter := query.Run(tc.comments)
+			var got []any
+			for {
+				v, ok := iter.Next()
+				if !ok {
+					break
+				}
+				if err, isErr := v.(error); isErr {
+					t.Fatalf("run the lookup filter: %v", err)
+				}
+				got = append(got, v)
+			}
+			switch {
+			case tc.want == nil && len(got) != 0:
+				t.Errorf("lookup chose %v, want no comment", got)
+			case tc.want != nil && (len(got) != 1 || got[0] != tc.want):
+				t.Errorf("lookup = %v, want [%v]", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -253,6 +253,7 @@ go_test(
         "//internal/testpolicy/timingsummary",
         "//internal/testutil",
         "@com_github_burntsushi_toml//:toml",
+        "@com_github_itchyny_gojq//:gojq",
         "@in_gopkg_yaml_v3//:yaml_v3",
     ],
 )
