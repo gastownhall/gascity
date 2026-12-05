@@ -15,13 +15,17 @@ import (
 // Linux subprocess helper. Production decisions belong in untagged helpers.
 func TestNativeBdInitArgvFollowsTheScript(t *testing.T) {
 	type row struct {
-		name, transport, target, idle, host, port, socket, proxyHost, proxyPort, proxySocket, prefix, database string
-		refuse, noDir                                                                                          bool
+		name, transport, target, idle, host, port, socket, proxyHost, proxyPort, proxySocket, prefix, database, user string
+		refuse, noDir                                                                                                bool
 	}
 	rows := []row{
 		{name: "direct local", transport: "direct", target: "local"},
 		{name: "direct external TCP", transport: "direct", target: "external", host: "::1", port: "3310"},
 		{name: "direct external socket wins", transport: "direct", target: "external", host: "ignored", port: "3310", socket: "/tmp/direct.sock"},
+		{name: "direct external TCP with a configured user", transport: "direct", target: "external", host: "::1", port: "3310", user: "cityuser"},
+		{name: "direct external socket with a configured user", transport: "direct", target: "external", host: "ignored", port: "3310", socket: "/tmp/direct.sock", user: "cityuser"},
+		{name: "direct local ignores a configured user", transport: "direct", target: "local", user: "cityuser"},
+		{name: "proxied external ignores a configured user", transport: "proxied", target: "external", idle: "45s", proxyHost: "db.example", proxyPort: "3311", user: "cityuser"},
 		{name: "proxied local", transport: "proxied", target: "local", idle: "45s"},
 		{name: "proxied external TCP", transport: "proxied", target: "external", idle: "45s", proxyHost: "db.example", proxyPort: "3311"},
 		{name: "proxied external socket wins", transport: "proxied", target: "external", idle: "45s", proxyHost: "ignored", proxyPort: "3311", proxySocket: "/tmp/proxy.sock"},
@@ -46,7 +50,7 @@ func TestNativeBdInitArgvFollowsTheScript(t *testing.T) {
 			mustMkdirAll(t, scope)
 			log := filepath.Join(t.TempDir(), "argv")
 			bd := writeNamedTestScript(t, "bd", "#!/bin/sh\nprintf '%s\\000' \"$@\" > "+shellSingleQuote(log)+"\n")
-			values := map[string]string{"GC_BEADS_TRANSPORT": row.transport, "GC_BEADS_TARGET": row.target, "GC_BEADS_PROXIED_IDLE_TIMEOUT": row.idle, "GC_DOLT_HOST": row.host, "GC_DOLT_PORT": row.port, "BEADS_DOLT_SERVER_SOCKET": row.socket, "GC_BEADS_PROXY_EXTERNAL_HOST": row.proxyHost, "GC_BEADS_PROXY_EXTERNAL_PORT": row.proxyPort, "GC_BEADS_PROXY_EXTERNAL_SOCKET": row.proxySocket}
+			values := map[string]string{"GC_BEADS_TRANSPORT": row.transport, "GC_BEADS_TARGET": row.target, "GC_BEADS_PROXIED_IDLE_TIMEOUT": row.idle, "GC_DOLT_HOST": row.host, "GC_DOLT_PORT": row.port, "GC_DOLT_USER": row.user, "BEADS_DOLT_SERVER_SOCKET": row.socket, "GC_BEADS_PROXY_EXTERNAL_HOST": row.proxyHost, "GC_BEADS_PROXY_EXTERNAL_PORT": row.proxyPort, "GC_BEADS_PROXY_EXTERNAL_SOCKET": row.proxySocket}
 			prefix, database := "fe", "fixture_db"
 			if row.prefix == "omit" {
 				prefix = ""
@@ -100,6 +104,17 @@ func TestNativeBdInitArgvFollowsTheScript(t *testing.T) {
 			}
 			if !slices.Equal(got, want) {
 				t.Errorf("init argv=%q; script=%q", got, want)
+			}
+			// Parity alone would pass with neither side passing the account, so
+			// pin it: a direct-external init hands bd the configured user, and
+			// nothing else does.
+			wantUser := row.user != "" && row.transport == "direct" && row.target == "external"
+			idx := slices.Index(want, "--server-user")
+			switch {
+			case wantUser && (idx < 0 || idx+1 >= len(want) || want[idx+1] != row.user):
+				t.Errorf("script argv=%q, want --server-user %s", want, row.user)
+			case !wantUser && idx >= 0:
+				t.Errorf("script argv=%q carries --server-user without a configured direct-external account", want)
 			}
 		})
 	}

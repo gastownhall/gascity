@@ -13714,6 +13714,10 @@ func TestGcBeadsBdProviderOwnedLifecycleUsesBdBoundary(t *testing.T) {
 		target    string
 		wantIdle  bool
 		wantArgs  []string
+		// user is the configured account (GC_DOLT_USER) the op runs under;
+		// notArgs are fragments the bd init command must not carry.
+		user    string
+		notArgs []string
 	}{
 		{name: "proxied local init pins the proxy resident", transport: "proxied", target: "local", wantIdle: true},
 		{
@@ -13729,6 +13733,22 @@ func TestGcBeadsBdProviderOwnedLifecycleUsesBdBoundary(t *testing.T) {
 			// Dolt it had just started next to itself.
 			name: "direct external init hands bd the upstream to persist", transport: "direct", target: "external",
 			wantArgs: []string{"--external", "--server-host upstream.example.invalid", "--server-port 3306"},
+			notArgs:  []string{"--server-user"},
+		},
+		{
+			// bd takes the account it connects as at init from --server-user
+			// alone. Without it bd connected as root, and the init failed with
+			// Access denied on a server that only knows the configured account.
+			name: "direct external init hands bd the configured account", transport: "direct", target: "external",
+			user:     "cityuser",
+			wantArgs: []string{"--external", "--server-host upstream.example.invalid", "--server-port 3306", "--server-user cityuser"},
+		},
+		{
+			// A local server is bd's own, started as root; the account is only
+			// for an upstream someone else runs.
+			name: "direct local init ignores a configured account", transport: "direct", target: "local",
+			user:    "cityuser",
+			notArgs: []string{"--server-user"},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -13751,6 +13771,9 @@ func TestGcBeadsBdProviderOwnedLifecycleUsesBdBoundary(t *testing.T) {
 				"GC_DOLT_HOST=upstream.example.invalid",
 				"GC_DOLT_PORT=3306",
 			)
+			if tt.user != "" {
+				cmd.Env = append(cmd.Env, "GC_DOLT_USER="+tt.user)
+			}
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("gc-beads-bd init: %v\n%s", err, out)
 			}
@@ -13759,6 +13782,11 @@ func TestGcBeadsBdProviderOwnedLifecycleUsesBdBoundary(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := strings.TrimSpace(string(data))
+			for _, notWant := range tt.notArgs {
+				if strings.Contains(got, notWant) {
+					t.Fatalf("bd init command = %q, must not carry %q", got, notWant)
+				}
+			}
 			if !strings.HasPrefix(got, "init --init-if-missing --quiet") {
 				t.Fatalf("bd init command = %q", got)
 			}

@@ -39,6 +39,12 @@ func nativeBdInitArgv(dir, prefix, database string, getenv func(string) string) 
 				}
 				argv = append(argv, "--server-host", host, "--server-port", port)
 			}
+			// Only a configured account is handed over: bd takes the account
+			// it connects as at init from --server-user alone and refuses an
+			// empty value.
+			if user := getenv("GC_DOLT_USER"); user != "" {
+				argv = append(argv, "--server-user", user)
+			}
 		}
 	case "proxied:local", "proxied:external":
 		idle, err := nativeBdRequireProxiedIdleTimeout(getenv)

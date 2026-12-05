@@ -492,6 +492,9 @@ esac
 			wantBDArgs := []string{
 				"init", "--init-if-missing", "--quiet", "--server", "--external",
 				"--server-host", host, "--server-port", port,
+				// The configured account is handed to bd, which persists it as
+				// dolt_server_user; without it bd connects as root.
+				"--server-user", user,
 				"-p", prefix, "--skip-hooks", "--skip-agents", "--database", database, scopeDir,
 			}
 			if got, want := strings.TrimSpace(string(bdArgs)), strings.Join(wantBDArgs, "\n"); got != want {
