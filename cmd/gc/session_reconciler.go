@@ -3563,6 +3563,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			if lastActivityErr != nil {
 				fmt.Fprintf(stderr, "session reconciler: reading last activity before progress-stall recycle for %s: %v\n", name, lastActivityErr) //nolint:errcheck
 			}
+			lastActivity = contentAwareLastActivity(it, name, infoByID[id].Provider, infoByID[id].Transport, sp, lastActivity, clk.Now())
 			if lastActivityErr == nil && !lastActivity.IsZero() && clk.Now().Sub(lastActivity) > gateThreshold {
 				exempt := pendingInteractionKeepsAwakeInfo(infoByID[id], sp, name, clk) ||
 					pendingCreateStartInFlightInfo(infoByID[id], clk, startupTimeout)
@@ -7278,7 +7279,8 @@ func launchIdleProbes(
 		}
 		go func(beadID, sessionName string, probe *idleProbeState) {
 			idle := runtime.ShadowIdleProof(ctx, sp, sessionName, func(ctx context.Context) bool {
-				return wp.WaitForIdle(ctx, sessionName, idleSleepProbeTimeoutFor(sp, sessionName)) == nil
+				return wp.WaitForIdle(ctx, sessionName, idleSleepProbeTimeoutFor(sp, sessionName)) == nil &&
+					!idleProofHeldByBackgroundWork(sp, sessionName)
 			})
 			dt.finishIdleProbe(beadID, probe, idle, clk.Now().UTC())
 		}(target.info.ID, name, probe)

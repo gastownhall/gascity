@@ -1279,7 +1279,24 @@ func (m *Manager) liveAgent(sessName string, processNames []string) bool {
 	return err == nil && live.Running && live.Alive
 }
 
-func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id string, inc Incarnation, b beads.Bead, sessName, resumeCommand string, hints runtime.Config) error {
+// StartRuntimeWitness is the session layer's evidence for how a runtime-only
+// start resolved. A caller can distinguish its own Provider.Start attempt
+// from an IsRunning reuse without inferring that fact from provider metadata.
+type StartRuntimeWitness uint8
+
+const (
+	// StartRuntimeWitnessUnknown means the start returned before its reuse or
+	// provider-start decision was made.
+	StartRuntimeWitnessUnknown StartRuntimeWitness = iota
+	// StartRuntimeWitnessReused means the locked running check found a runtime
+	// and Provider.Start was not called.
+	StartRuntimeWitnessReused
+	// StartRuntimeWitnessProviderStart means Provider.Start was attempted,
+	// whether or not the provider returned an error.
+	StartRuntimeWitnessProviderStart
+)
+
+func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id string, inc Incarnation, b beads.Bead, sessName, resumeCommand string, hints runtime.Config, witness *StartRuntimeWitness) error {
 	// It runs under its caller's lease (by.Lease) and takes none: without
 	// one it refuses rather than start outside the lease.
 	if by.Lease == nil {
@@ -1302,6 +1319,7 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id str
 		return runErr
 	}
 	if running {
+		*witness = StartRuntimeWitnessReused
 		return nil
 	}
 	if resumeCommand == "" {
@@ -1343,6 +1361,7 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, by Actor, id str
 		releaseRoute(unroute)
 		return fmt.Errorf("pre-start orphan cleanup: %w", orphanErr)
 	}
+	*witness = StartRuntimeWitnessProviderStart
 	if err := m.sp.Start(ctx, sessName, cfg); err != nil {
 		switch {
 		// A capacity refusal says nothing about the resume key; it takes the
@@ -1801,16 +1820,28 @@ func (m *Manager) Start(ctx context.Context, by Actor, id, resumeCommand string,
 // incarnation the caller's PreWake minted under that lease
 // (MintIncarnation).
 func (m *Manager) StartRuntimeOnly(ctx context.Context, by Actor, id string, inc Incarnation, resumeCommand string, hints runtime.Config) error {
+	_, err := m.StartRuntimeOnlyWithWitness(ctx, by, id, inc, resumeCommand, hints)
+	return err
+}
+
+// StartRuntimeOnlyWithWitness is StartRuntimeOnly and reports how its
+// session-layer start decision resolved. Reused means the locked IsRunning
+// check found an existing runtime and Provider.Start was not called;
+// ProviderStart means Provider.Start was attempted, even if it returned an
+// error. Unknown means the method returned before either decision.
+func (m *Manager) StartRuntimeOnlyWithWitness(ctx context.Context, by Actor, id string, inc Incarnation, resumeCommand string, hints runtime.Config) (StartRuntimeWitness, error) {
+	witness := StartRuntimeWitnessUnknown
 	if err := m.checkStarter(by); err != nil {
-		return err
+		return witness, err
 	}
-	return withSessionMutationLock(id, func() error {
+	err := withSessionMutationLock(id, func() error {
 		b, sessName, err := m.sessionBead(id)
 		if err != nil {
 			return err
 		}
-		return m.ensureRunningRuntimeOnly(ctx, by, id, inc, b, sessName, resumeCommand, hints)
+		return m.ensureRunningRuntimeOnly(ctx, by, id, inc, b, sessName, resumeCommand, hints, &witness)
 	})
+	return witness, err
 }
 
 // Send starts or resumes the session as its actor may, then nudges the
@@ -2309,14 +2340,34 @@ func (m *Manager) TranscriptPath(id string, searchPaths []string) (string, error
 // session key) from a transcript that simply has not been written yet use this
 // instead of TranscriptPath, whose empty path is overloaded across all three.
 func (m *Manager) TranscriptPathClassified(id string, searchPaths []string) (string, TranscriptLookup, error) {
+	return m.transcriptPathClassified(id, searchPaths, false)
+}
+
+// TranscriptPathClaudeLayout resolves the session's transcript by the Claude
+// layout alone: the session key, then the work-directory slug under the Claude
+// projects roots in searchPaths. It never reads the Codex or Pi session trees,
+// whatever provider the session bead records, so its cost does not grow with
+// the number of rollouts on disk. A caller that parses only Claude-format
+// records (the kill guard) uses it so a session with no Claude transcript
+// reports TranscriptAbsent instead of paying for a walk that cannot help.
+func (m *Manager) TranscriptPathClaudeLayout(id string, searchPaths []string) (string, TranscriptLookup, error) {
+	return m.transcriptPathClassified(id, searchPaths, true)
+}
+
+// transcriptPathClassified implements TranscriptPathClassified. With
+// claudeLayout set, every discovery step looks as a Claude session would,
+// while the same-workdir ambiguity check still uses the recorded provider.
+func (m *Manager) transcriptPathClassified(id string, searchPaths []string, claudeLayout bool) (string, TranscriptLookup, error) {
 	b, _, err := m.loadSessionBead(id, true)
 	if err != nil {
 		return "", TranscriptAbsent, err
 	}
 	workDir := b.Metadata["work_dir"]
 	if workDir == "" {
-		if path := m.acpCaptureTranscriptPath(b); path != "" {
-			return path, TranscriptFound, nil
+		if !claudeLayout {
+			if path := m.acpCaptureTranscriptPath(b); path != "" {
+				return path, TranscriptFound, nil
+			}
 		}
 		return "", TranscriptNoWorkDir, nil
 	}
@@ -2324,17 +2375,23 @@ func (m *Manager) TranscriptPathClassified(id string, searchPaths []string) (str
 	if provider == "" {
 		provider = strings.TrimSpace(b.Metadata["provider"])
 	}
+	discoverAs := provider
+	if claudeLayout {
+		discoverAs = "claude"
+	}
 	if len(searchPaths) == 0 {
 		searchPaths = sessionlog.DefaultSearchPaths()
 	}
-	if path := workertranscript.DiscoverKeyedPath(searchPaths, provider, workDir, b.Metadata["session_key"]); path != "" {
+	if path := workertranscript.DiscoverKeyedPath(searchPaths, discoverAs, workDir, b.Metadata["session_key"]); path != "" {
 		return path, TranscriptFound, nil
 	}
 	// An ACP session's transcript is the capture gc wrote itself. A keyed
 	// native transcript (above) still wins; the workdir fallbacks below could
 	// return an unrelated provider's file.
-	if path := m.acpCaptureTranscriptPath(b); path != "" {
-		return path, TranscriptFound, nil
+	if !claudeLayout {
+		if path := m.acpCaptureTranscriptPath(b); path != "" {
+			return path, TranscriptFound, nil
+		}
 	}
 	// zcode carries no session_key — no session-id flag, no hook plugin — so
 	// the keyed lookup above can never hit for it and the ambiguity guard below
@@ -2343,7 +2400,7 @@ func (m *Manager) TranscriptPathClassified(id string, searchPaths []string) (str
 	// seats can share a name and epoch), and its continuation epoch.
 	if path := workertranscript.DiscoverScopedPath(
 		searchPaths,
-		provider,
+		discoverAs,
 		workDir,
 		b.Metadata["session_name"],
 		b.ID,
@@ -2372,14 +2429,14 @@ func (m *Manager) TranscriptPathClassified(id string, searchPaths []string) (str
 		for _, s := range sameWorkDirSessions {
 			sameWorkDirInfos = append(sameWorkDirInfos, infoFromPersistedBead(s))
 		}
-		if path := ResolveCodexTranscriptBySessionOrder(searchPaths, provider, workDir, b.ID, sameWorkDirInfos); path != "" {
+		if path := ResolveCodexTranscriptBySessionOrder(searchPaths, discoverAs, workDir, b.ID, sameWorkDirInfos); path != "" {
 			return path, TranscriptFound, nil
 		}
 		// Without a stable session key, multiple sessions sharing the same
 		// workdir cannot be mapped safely to a single transcript.
 		return "", TranscriptAmbiguous, nil
 	}
-	if path := workertranscript.DiscoverPath(searchPaths, provider, workDir, b.Metadata["session_key"]); path != "" {
+	if path := workertranscript.DiscoverPath(searchPaths, discoverAs, workDir, b.Metadata["session_key"]); path != "" {
 		return path, TranscriptFound, nil
 	}
 	return "", TranscriptAbsent, nil
