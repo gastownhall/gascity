@@ -924,6 +924,11 @@ func isUnclaimedTrigger(cfg *config.City, w beads.Bead) bool {
 
 // claimNudgeFor resolves the slot's configured startup nudge (the worker's
 // `gc hook --claim` line) from the agent template behind this session bead.
+// It serves the legacy backstops only — the continuation backstop and the
+// unstarted branch of the execution backstop, which run under the legacy
+// reconciler or work_ladder = "off" — and resends that nudge verbatim,
+// sending nothing when it is empty; every other claim path sends its built-in
+// line instead (#9196 option a).
 func claimNudgeFor(cfg *config.City, session beads.Bead) string {
 	nudge, _ := configuredClaimNudgeFor(cfg, session)
 	return nudge
