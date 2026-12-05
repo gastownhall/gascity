@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -824,5 +825,75 @@ func TestEnsureProjectIDCmdFallsBackToRootWithoutRecordedAccount(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "p-real") {
 		t.Fatalf("ensure-project-id output = %q, want the database's p-real", stdout.String())
+	}
+}
+
+// writeGCClaimedExternalScope writes a scope whose config.yaml gc wrote for an
+// external server with an account: the shape the identity preflight reaches,
+// where the account is a dolt.user the scope records itself.
+func writeGCClaimedExternalScope(t *testing.T, scopeRoot, port, user string) {
+	t.Helper()
+	writeProjectIDMetadataFile(t, scopeRoot, "")
+	config := "issue_prefix: gc\n" +
+		"gc.endpoint_origin: city_canonical\n" +
+		"gc.endpoint_status: verified\n" +
+		"dolt.mode: server\n" +
+		"dolt.host: 127.0.0.1\n" +
+		"dolt.port: " + port + "\n" +
+		"dolt.auto-start: false\n"
+	if user != "" {
+		config += "dolt.user: " + user + "\n"
+	}
+	if err := os.WriteFile(filepath.Join(scopeRoot, ".beads", "config.yaml"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The identity preflight reads a gc-claimed external scope's project_id as the
+// scope's own dolt.user, with the password the scope keeps in .beads/.env.
+func TestPreflightDatabaseProjectIDReaderUsesTheScopesAccount(t *testing.T) {
+	port, cleanup := startCityUserDoltServer(t)
+	defer cleanup()
+	city := t.TempDir()
+	writeGCClaimedExternalScope(t, city, port, "cityuser")
+	writeScopeDoltPassword(t, city, "citypass")
+
+	projectID, ok, err := preflightDatabaseProjectIDReader(city)(city)
+	if err != nil || !ok || projectID != "p-real" {
+		t.Fatalf("database project_id = (%q, %v, %v), want p-real read as cityuser", projectID, ok, err)
+	}
+}
+
+// withScopeDoltConn, which the schema preflight runs through, connects as the
+// same account.
+func TestWithScopeDoltConnUsesTheScopesAccount(t *testing.T) {
+	port, cleanup := startCityUserDoltServer(t)
+	defer cleanup()
+	city := t.TempDir()
+	writeGCClaimedExternalScope(t, city, port, "cityuser")
+	writeScopeDoltPassword(t, city, "citypass")
+
+	var currentUser string
+	ran, err := withScopeDoltConn(city, city, func(ctx context.Context, conn *sql.Conn, _ contract.DoltConnectionTarget) error {
+		return conn.QueryRowContext(ctx, "SELECT SUBSTRING_INDEX(USER(), '@', 1)").Scan(&currentUser)
+	})
+	if err != nil || !ran {
+		t.Fatalf("withScopeDoltConn = (%v, %v), want it to run", ran, err)
+	}
+	if currentUser != "cityuser" {
+		t.Fatalf("connected as %q, want cityuser", currentUser)
+	}
+}
+
+// A scope that records no account is still reached as root.
+func TestPreflightDatabaseProjectIDReaderFallsBackToRootWithoutAnAccount(t *testing.T) {
+	port, cleanup := startCityUserDoltServer(t)
+	defer cleanup()
+	city := t.TempDir()
+	writeGCClaimedExternalScope(t, city, port, "")
+
+	projectID, ok, err := preflightDatabaseProjectIDReader(city)(city)
+	if err != nil || !ok || projectID != "p-real" {
+		t.Fatalf("database project_id = (%q, %v, %v), want p-real read as root", projectID, ok, err)
 	}
 }
