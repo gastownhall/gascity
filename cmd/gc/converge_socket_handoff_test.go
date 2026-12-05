@@ -2,13 +2,18 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
+	"reflect"
+	"strings"
 	"testing"
 	"testing/synctest"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/convergence"
 )
 
 const convergeTestCreatePayload = `{"command":"create","params":{"formula":"test-formula","target":"test-agent","max_iterations":"3"}}`
@@ -164,4 +169,135 @@ func TestConvergenceHandoffIsExclusive(t *testing.T) {
 			}
 		}
 	})
+}
+
+// createConvergenceLoop creates a manual-gate loop directly through the
+// handler and returns its create result.
+func createConvergenceLoop(t *testing.T, cr *CityRuntime) convergence.CreateResult {
+	t.Helper()
+	reply := sendAndReceive(t, cr, convergenceRequest{
+		Command: "create",
+		Params:  map[string]string{"formula": "test-formula", "target": "test-agent", "max_iterations": "5"},
+	})
+	if reply.Error != "" {
+		t.Fatalf("create: %s", reply.Error)
+	}
+	var created convergence.CreateResult
+	if err := json.Unmarshal(reply.Result, &created); err != nil {
+		t.Fatalf("decoding create result: %v", err)
+	}
+	return created
+}
+
+// snapshotConvergenceStore returns every bead in store, closed ones included.
+func snapshotConvergenceStore(t *testing.T, store beads.Store) []beads.Bead {
+	t.Helper()
+	all, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
+	if err != nil {
+		t.Fatalf("listing store: %v", err)
+	}
+	return all
+}
+
+// TestConvergenceAbandonedRequestNotRunForAnyCommand: a request abandoned at
+// the socket reply timeout is refused by both dequeue paths for every
+// command: the store is unchanged, the error log names the skipped command,
+// and exactly one refusal reply is buffered without blocking the drain. The
+// same request, not abandoned, does run, so each fixture is valid.
+func TestConvergenceAbandonedRequestNotRunForAnyCommand(t *testing.T) {
+	type fixture func(t *testing.T, cr *CityRuntime, store *beads.MemStore) convergenceRequest
+	waitingManual := func(t *testing.T, cr *CityRuntime, store *beads.MemStore) string {
+		created := createConvergenceLoop(t, cr)
+		if err := hqScope(t, cr).adapter.populateIndex(); err != nil {
+			t.Fatalf("populateIndex: %v", err)
+		}
+		if err := store.Close(created.FirstWispID); err != nil {
+			t.Fatalf("closing first wisp: %v", err)
+		}
+		cr.convergenceTick(context.Background())
+		return created.BeadID
+	}
+	commands := []struct {
+		name    string
+		fixture fixture
+	}{
+		{"create", func(*testing.T, *CityRuntime, *beads.MemStore) convergenceRequest {
+			return convergenceRequest{
+				Command: "create",
+				Params:  map[string]string{"formula": "test-formula", "target": "test-agent", "max_iterations": "3"},
+			}
+		}},
+		{"retry", func(t *testing.T, cr *CityRuntime, _ *beads.MemStore) convergenceRequest {
+			created := createConvergenceLoop(t, cr)
+			if r := sendAndReceive(t, cr, convergenceRequest{Command: "stop", BeadID: created.BeadID, User: "op"}); r.Error != "" {
+				t.Fatalf("stop: %s", r.Error)
+			}
+			return convergenceRequest{Command: "retry", BeadID: created.BeadID, User: "op"}
+		}},
+		{"approve", func(t *testing.T, cr *CityRuntime, store *beads.MemStore) convergenceRequest {
+			return convergenceRequest{Command: "approve", BeadID: waitingManual(t, cr, store), User: "op"}
+		}},
+		{"iterate", func(t *testing.T, cr *CityRuntime, store *beads.MemStore) convergenceRequest {
+			return convergenceRequest{Command: "iterate", BeadID: waitingManual(t, cr, store), User: "op"}
+		}},
+		{"stop", func(t *testing.T, cr *CityRuntime, _ *beads.MemStore) convergenceRequest {
+			return convergenceRequest{Command: "stop", BeadID: createConvergenceLoop(t, cr).BeadID, User: "op"}
+		}},
+	}
+	paths := []struct {
+		name     string
+		dispatch func(cr *CityRuntime, req convergenceRequest)
+	}{
+		{"tick drain", func(cr *CityRuntime, req convergenceRequest) {
+			cr.convergenceReqCh <- req
+			cr.processConvergenceRequests(context.Background())
+		}},
+		{"between ticks", func(cr *CityRuntime, req convergenceRequest) {
+			reply := cr.safeHandleConvergenceRequest(context.Background(), req)
+			req.replyCh <- reply
+		}},
+	}
+	for _, tc := range commands {
+		for _, path := range paths {
+			t.Run(tc.name+"/"+path.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					cr, store := setupConvergenceRuntime(t)
+					sent := tc.fixture(t, cr, store)
+					payload, err := json.Marshal(sent)
+					if err != nil {
+						t.Fatalf("encoding request: %v", err)
+					}
+					before := snapshotConvergenceStore(t, store)
+
+					if reply := convergeOverSocket(t, string(payload), cr.convergenceReqCh); !strings.Contains(reply.Error, "the request was not run") {
+						t.Fatalf("timeout reply = %+v, want the request reported not run", reply)
+					}
+					req := <-cr.convergenceReqCh
+					path.dispatch(cr, req)
+
+					if n := len(req.replyCh); n != 1 {
+						t.Fatalf("buffered replies after dispatch = %d, want 1", n)
+					}
+					refusal := <-req.replyCh
+					if !strings.Contains(refusal.Error, "no longer pending") || refusal.Result != nil {
+						t.Errorf("dispatch reply = %+v, want a refusal saying the request is no longer pending", refusal)
+					}
+					if after := snapshotConvergenceStore(t, store); !reflect.DeepEqual(after, before) {
+						t.Errorf("abandoned %s changed the store:\nbefore %+v\nafter  %+v", tc.name, before, after)
+					}
+					logged := cr.stderr.(*bytes.Buffer).String()
+					if want := fmt.Sprintf("gc test: convergence: %s %s: %s", tc.name, sent.BeadID, refusal.Error); !strings.Contains(logged, want) {
+						t.Errorf("stderr = %q, want it to log %q", logged, want)
+					}
+
+					if r := sendAndReceive(t, cr, sent); r.Error != "" {
+						t.Fatalf("the same %s not abandoned failed, so the fixture is invalid: %s", tc.name, r.Error)
+					}
+					if after := snapshotConvergenceStore(t, store); reflect.DeepEqual(after, before) {
+						t.Errorf("the same %s not abandoned left the store unchanged, so the fixture is invalid", tc.name)
+					}
+				})
+			})
+		}
+	}
 }
