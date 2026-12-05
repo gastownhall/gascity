@@ -145,6 +145,21 @@ func newKeyedPollerHarness(t *testing.T) *keyedPollerHarness {
 	}
 }
 
+// useSession gives a successor fence the persisted session row a delivery
+// observes, as well as the runtime name already served by this harness.
+func (h *keyedPollerHarness) useSession(title string) {
+	h.t.Helper()
+	store := openNudgeBeadStore(h.dir)
+	created, err := store.Create(beads.Bead{
+		Title: title, Type: "session", Labels: []string{"gc:session"},
+		Metadata: map[string]string{"session_name": h.target.sessionName, "template": "worker", "state": "active"},
+	})
+	if err != nil {
+		h.t.Fatalf("creating successor session: %v", err)
+	}
+	h.target.sessionID = created.ID
+}
+
 func (h *keyedPollerHarness) enqueue(message string) {
 	h.t.Helper()
 	if err := enqueueQueuedNudge(h.dir, newQueuedNudge("worker", message, time.Now().Add(-time.Minute))); err != nil {
@@ -321,8 +336,8 @@ func TestTryDeliverQueuedNudgesByPollerKeepsTheBatchAcrossLeaseExpiry(t *testing
 // then be acked without ever reaching the agent.
 func TestTryDeliverQueuedNudgesByPollerNeverSplitsAPinnedBatch(t *testing.T) {
 	h := newKeyedPollerHarness(t)
-	h.target.sessionID = "S2"
-	census := map[string]struct{}{"S2": {}}
+	h.useSession("S2")
+	census := map[string]struct{}{h.target.sessionID: {}}
 	old := liveNudgeFenceSessionIDs
 	liveNudgeFenceSessionIDs = func(string) map[string]struct{} { return census }
 	t.Cleanup(func() { liveNudgeFenceSessionIDs = old })
@@ -339,10 +354,10 @@ func TestTryDeliverQueuedNudgesByPollerNeverSplitsAPinnedBatch(t *testing.T) {
 	// S3 replaces S2 before the redelivery. The claim moved A onto S2's fence,
 	// so S3 may claim the batch only while the census vouches that S3 is live
 	// and S2 is not.
-	h.target.sessionID = "S3"
+	h.useSession("S3")
 	census = nil // the census read fails transiently
 	h.pass(nil)
-	census = map[string]struct{}{"S3": {}}
+	census = map[string]struct{}{h.target.sessionID: {}}
 	h.pass(nil)
 
 	got := h.deliveries()
@@ -375,21 +390,21 @@ func TestTryDeliverQueuedNudgesByPollerNeverSplitsAPinnedBatch(t *testing.T) {
 // items expired undelivered.
 func TestTryDeliverQueuedNudgesByPollerKeepsTheBatchWhenAFencedPredecessorWakes(t *testing.T) {
 	h := newKeyedPollerHarness(t)
-	h.target.sessionID = "S2"
-	census := map[string]struct{}{"S2": {}}
+	h.useSession("S2")
+	census := map[string]struct{}{h.target.sessionID: {}}
 	old := liveNudgeFenceSessionIDs
 	liveNudgeFenceSessionIDs = func(string) map[string]struct{} { return census }
 	t.Cleanup(func() { liveNudgeFenceSessionIDs = old })
 
-	for _, n := range []struct{ message, sessionID string }{{"nudge A", "S1"}, {"nudge B", "S2"}} {
+	for _, n := range []struct{ message, sessionID string }{{"nudge A", "S1"}, {"nudge B", h.target.sessionID}} {
 		item := newQueuedNudgeWithOptions("worker", n.message, "session", time.Now().Add(-time.Minute), queuedNudgeOptions{SessionID: n.sessionID})
 		if err := enqueueQueuedNudge(h.dir, item); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	h.pass(errors.New("read tcp: i/o timeout"))      // {A,B} under K to S2: unknown outcome
-	census = map[string]struct{}{"S1": {}, "S2": {}} // S1 wakes again
+	h.pass(errors.New("read tcp: i/o timeout"))                    // {A,B} under K to S2: unknown outcome
+	census = map[string]struct{}{"S1": {}, h.target.sessionID: {}} // S1 wakes again
 	predecessor := h.target
 	predecessor.sessionID = "S1"
 	claimed, err := claimDueQueuedNudgeBatchForTarget(h.dir, predecessor, nil, time.Now())
