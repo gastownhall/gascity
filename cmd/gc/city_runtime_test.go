@@ -2927,39 +2927,72 @@ func requireTrackingNotSwept(t *testing.T, store beads.Store, id, when string) {
 // controller's stale watchdog leaves the tracking bead of a still-running
 // dispatch open, however old it is. That bead is the order's single-flight
 // gate: closing it mid-run lets the next due tick fire a second run of the
-// order beside the first (ga-sqnjbg).
+// order beside the first (ga-sqnjbg). A run that outlives a dispatcher rebuild
+// whose drain timed out is held by the retired dispatcher and keeps its gate
+// too.
 func TestOrderTrackingSweepWatchdogSkipsTrackingOfAnInFlightDispatch(t *testing.T) {
+	rebuilds := []struct {
+		name    string
+		rebuild bool
+	}{
+		{name: "no rebuild"},
+		{name: "rebuilt, drain timed out", rebuild: true},
+	}
 	for _, pass := range staleWatchdogPasses {
-		t.Run(pass.name+"/no rebuild", func(t *testing.T) {
-			store := beads.NewMemStore()
-			execRun := newBlockingExecRun()
-			od := buildOrderDispatcherFromListExec([]orders.Order{longExecOrder()}, store, nil, execRun.run, nil)
-			if od == nil {
-				t.Fatal("expected non-nil dispatcher")
-			}
-			cr := newInFlightWatchdogRuntime(t, store, od, execRun)
-			ctx := context.Background()
+		for _, rb := range rebuilds {
+			t.Run(pass.name+"/"+rb.name, func(t *testing.T) {
+				testWatchdogSkipsInFlightDispatch(t, pass.read, rb.rebuild)
+			})
+		}
+	}
+}
 
-			od.dispatch(ctx, cr.cityPath, time.Now())
-			execRun.waitStart(t)
-			running := trackingBeads(t, store, "order-run:long-exec")
-			if len(running) != 1 {
-				t.Fatalf("tracking beads after the first dispatch = %d, want 1", len(running))
-			}
-			id := running[0].ID
-			stale := running[0].CreatedAt.Add(orderTrackingSweepWatchdogStaleAfter + time.Second)
+func testWatchdogSkipsInFlightDispatch(t *testing.T, read staleTrackingRead, rebuild bool) {
+	set := []orders.Order{longExecOrder()}
+	store := beads.NewMemStore()
+	execRun := newBlockingExecRun()
+	od := buildOrderDispatcherFromListExec(set, store, nil, execRun.run, nil)
+	if od == nil {
+		t.Fatal("expected non-nil dispatcher")
+	}
+	cr := newInFlightWatchdogRuntime(t, store, od, execRun)
+	ctx := context.Background()
 
-			runStaleWatchdogPass(cr, pass.read, stale)
-			requireTrackingNotSwept(t, store, id, "after the watchdog pass")
+	od.dispatch(ctx, cr.cityPath, time.Now())
+	execRun.waitStart(t)
+	running := trackingBeads(t, store, "order-run:long-exec")
+	if len(running) != 1 {
+		t.Fatalf("tracking beads after the first dispatch = %d, want 1", len(running))
+	}
+	id := running[0].ID
+	stale := running[0].CreatedAt.Add(orderTrackingSweepWatchdogStaleAfter + time.Second)
 
-			cr.od.dispatch(ctx, cr.cityPath, stale)
-			if n := len(trackingBeads(t, store, "order-run:long-exec")); n != 1 {
-				t.Errorf("tracking beads after the next due tick = %d, want 1: a second run fired beside the in-flight one", n)
-			}
-			if n := execRun.starts.Load(); n != 1 {
-				t.Errorf("exec starts after the next due tick = %d, want 1", n)
-			}
-		})
+	if rebuild {
+		next := buildOrderDispatcherFromListExec(set, store, nil, execRun.run, nil)
+		if next == nil {
+			t.Fatal("expected non-nil rebuilt dispatcher")
+		}
+		cr.stageOrderDispatcher(next, set, "rebuilt", stale)
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		cr.installPendingOrderDispatcherLocked(canceled)
+		if cr.od != next {
+			t.Fatal("rebuilt dispatcher was not installed")
+		}
+		if n := len(cr.retiredOrderDispatchers); n != 1 {
+			t.Fatalf("retired dispatchers after a timed-out drain = %d, want 1", n)
+		}
+	}
+
+	runStaleWatchdogPass(cr, read, stale)
+	requireTrackingNotSwept(t, store, id, "after the watchdog pass")
+
+	cr.od.dispatch(ctx, cr.cityPath, stale)
+	if n := len(trackingBeads(t, store, "order-run:long-exec")); n != 1 {
+		t.Errorf("tracking beads after the next due tick = %d, want 1: a second run fired beside the in-flight one", n)
+	}
+	if n := execRun.starts.Load(); n != 1 {
+		t.Errorf("exec starts after the next due tick = %d, want 1", n)
 	}
 }
 
