@@ -5040,6 +5040,26 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					if freshAnchorCycleSkippable(terminal, anchorAssignee, anchorErr, sessionAssignmentIdentifiersForConfigInfo(info, cfg)) {
 						continue
 					}
+					// The old anchor closing does not end this runtime's turn:
+					// a nudge may have started more work before this tick. Keep
+					// the divergence pending until a fresh idle observation.
+					leaf, _, known := runtime.ResolveBackend(sp, name)
+					if !known || leaf == nil {
+						continue
+					}
+					if snap, ok := leaf.(runtime.IdleSnapshotProvider); ok {
+						if content := boundedContent(ctx, snap, name); content != contentIdle {
+							if trace != nil {
+								trace.RecordDecision(TraceSiteReconcilerBeadReassignCycle, TraceReasonFreshCycle, TraceOutcomeDeferredBusy, target.tp.TemplateName, name, traceRecordPayload{
+									"idle_observation": content,
+								})
+							}
+							continue
+						}
+					}
+					if boundedBackgroundWork(ctx, leaf, name) {
+						continue
+					}
 					if ran, fold := cycleAliveSessionForFreshReassign(cityPath, rec, infoByID[target.info.ID], target.tp, sp, store, cfg, cb, name, decision.AssignedWorkBeadID, clk.Now(), stdout, stderr, trace); ran {
 						if fold != nil {
 							tick.apply(target.info.ID, fold)
