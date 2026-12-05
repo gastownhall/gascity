@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -436,8 +437,9 @@ func TestSweepStaleNudgeMail_NudgeTerminalMetadata(t *testing.T) {
 	if b.Metadata["terminal_at"] == "" {
 		t.Error("terminal_at should be set")
 	}
-	if b.Metadata["close_reason"] != nudgeMailSweepNudgeCloseReason {
-		t.Errorf("close_reason = %q, want %q", b.Metadata["close_reason"], nudgeMailSweepNudgeCloseReason)
+	const wantReason = "nudge gc-swept: not in the live nudge queue; age 10m1s past the 10m0s retention window"
+	if b.Metadata["close_reason"] != wantReason {
+		t.Errorf("close_reason = %q, want %q", b.Metadata["close_reason"], wantReason)
 	}
 	if b.Status != "closed" {
 		t.Errorf("status = %q, want closed", b.Status)
@@ -1274,5 +1276,206 @@ func TestRunNudgeMailSweepWatchdog_ExplicitZeroDisablesMailSweep(t *testing.T) {
 	}
 	if got.Status != "open" {
 		t.Errorf("mail-old status = %s, want open (explicit retention_ttl=0 must disable the mail-close phase)", got.Status)
+	}
+}
+
+// TestSweepStaleNudgeMail_CloseReasonNamesAgeAndThreshold pins the
+// self-diagnosing close_reason (gastownhall/gascity#4299): a swept nudge
+// records why it was swept, its age and the retention window it exceeded, so a
+// misfire can be diagnosed from the bead alone.
+func TestSweepStaleNudgeMail_CloseReasonNamesAgeAndThreshold(t *testing.T) {
+	now := time.Date(2026, 7, 10, 6, 0, 58, 0, time.UTC)
+	nudgeTTL := 10 * time.Minute
+
+	seed := []beads.Bead{
+		nudgeSeed("nudge-aged", "nudge-aged", now.Add(-(11*time.Minute + 4*time.Second))),
+		nudgeSeed("nudge-undated", "nudge-undated", time.Time{}),
+	}
+	store := beads.NewMemStoreFrom(100, seed, nil)
+
+	result, err := sweepStaleNudgeMail(beads.NudgesStore{Store: store}, beads.MailStore{Store: store}, &nudgequeue.State{}, now, nudgeTTL, 0, 0, 0)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.NudgeClosed != 2 {
+		t.Fatalf("NudgeClosed = %d, want 2", result.NudgeClosed)
+	}
+
+	aged, err := store.Get("nudge-aged")
+	if err != nil {
+		t.Fatalf("Get(nudge-aged): %v", err)
+	}
+	if aged.Metadata["state"] != "gc-swept" || aged.Status != "closed" {
+		t.Fatalf("nudge-aged state=%q status=%q, want gc-swept closed", aged.Metadata["state"], aged.Status)
+	}
+	reason := aged.Metadata["close_reason"]
+	if !strings.HasPrefix(reason, "nudge gc-swept:") {
+		t.Errorf("close_reason = %q, want prefix %q", reason, "nudge gc-swept:")
+	}
+	for _, want := range []string{"not in the live nudge queue", "age 11m4s", "10m0s"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("close_reason = %q, want it to contain %q", reason, want)
+		}
+	}
+
+	undated, err := store.Get("nudge-undated")
+	if err != nil {
+		t.Fatalf("Get(nudge-undated): %v", err)
+	}
+	undatedReason := undated.Metadata["close_reason"]
+	if !strings.Contains(undatedReason, "age unknown") {
+		t.Errorf("zero CreatedAt close_reason = %q, want it to contain %q", undatedReason, "age unknown")
+	}
+	// validation.on-close=error rejects a close_reason under 20 characters.
+	if len(undatedReason) < 20 {
+		t.Errorf("close_reason %q is %d chars, want >= 20", undatedReason, len(undatedReason))
+	}
+}
+
+// TestSweepStaleNudgeMail_StaleCacheDoesNotOverwriteTerminalShadow pins the
+// live candidate read (gastownhall/gascity#4299). In the controller the
+// nudges store sits under a CachingStore that can still list a shadow as open
+// state=queued after another process (a gc nudge deliver or drain paying its
+// own debt) has closed it in the backing store. The sweep writes from its
+// candidate list without re-checking, so the list must come from the backing
+// store; otherwise a delivered or failed nudge is relabelled gc-swept-stale.
+func TestSweepStaleNudgeMail_StaleCacheDoesNotOverwriteTerminalShadow(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, terminalReason, closeReason string
+	}{
+		{name: "failed", state: "failed", terminalReason: "dead-letter", closeReason: "nudge failed: dead-lettered after max attempts"},
+		{name: "injected", state: "injected", terminalReason: "provider-nudge-return", closeReason: "nudge injected: delivered to the session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 7, 10, 6, 0, 58, 0, time.UTC)
+			const beadID, nudgeID = "nudge-relabel", "nudge-relabel"
+			mem := beads.NewMemStoreFrom(100, []beads.Bead{nudgeSeed(beadID, nudgeID, now.Add(-11*time.Minute))}, nil)
+			cache := beads.NewCachingStore(mem, nil)
+			if err := cache.Prime(context.Background()); err != nil {
+				t.Fatalf("Prime: %v", err)
+			}
+
+			// Another process closes the shadow in the backing store; the
+			// cache is not told.
+			if err := mem.SetMetadataBatch(beadID, map[string]string{
+				"state":           tc.state,
+				"terminal_reason": tc.terminalReason,
+				"close_reason":    tc.closeReason,
+			}); err != nil {
+				t.Fatalf("SetMetadataBatch: %v", err)
+			}
+			if err := mem.Close(beadID); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			// Precondition: the cached view still lists the shadow open, so
+			// the sweep runs inside the stale-cache window this test pins.
+			cached, err := cache.List(beads.ListQuery{Label: nudgeBeadLabel})
+			if err != nil {
+				t.Fatalf("listing through the cache: %v", err)
+			}
+			if len(cached) != 1 || cached[0].Status != "open" {
+				t.Fatalf("cached shadows = %+v, want 1 open shadow (stale-cache precondition)", cached)
+			}
+
+			result, err := sweepStaleNudgeMail(beads.NudgesStore{Store: cache}, beads.MailStore{Store: cache}, &nudgequeue.State{}, now, nudgeMailSweepDefaultNudgeTTL, 0, 0, 0)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if result.NudgeClosed != 0 {
+				t.Errorf("NudgeClosed = %d, want 0", result.NudgeClosed)
+			}
+			got, err := mem.Get(beadID)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			for key, want := range map[string]string{
+				"state":           tc.state,
+				"terminal_reason": tc.terminalReason,
+				"close_reason":    tc.closeReason,
+			} {
+				if got.Metadata[key] != want {
+					t.Errorf("backing %s = %q, want %q", key, got.Metadata[key], want)
+				}
+			}
+		})
+	}
+}
+
+// TestSweepStaleNudgeMail_DeadLetterWithUnpaidDebtSurvives pins the gc 1.3.2
+// loss path of gastownhall/gascity#4299: a nudge dead-lettered while its
+// shadow store rejected writes keeps an open state=queued shadow and an unpaid
+// shadow debt. The sweep must treat it as live, so the debt's payer writes the
+// truthful failed record instead of the sweep writing gc-swept-stale.
+func TestSweepStaleNudgeMail_DeadLetterWithUnpaidDebtSurvives(t *testing.T) {
+	h := newNQCharHarness(t)
+	enqueueAndClaimForTest(t, h, "n-1")
+	h.failWrites = true
+	dead, err := recordQueuedNudgeFailureDetailed(h.city, h.shadow(), []string{"n-1"}, errNudgeManualDrop, time.Now())
+	h.failWrites = false
+	if err != nil || len(dead) != 1 {
+		t.Fatalf("dead-letter = %v, %v", nqCharItems(dead), err)
+	}
+	requireShadowStateForTest(t, h, "n-1", "queued")
+
+	sweepAt := time.Now().Add(11 * time.Minute)
+	state := loadNudgeStateForTest(t, h.city)
+	result, err := sweepStaleNudgeMail(h.shadow(), beads.MailStore{Store: h.store()}, &state, sweepAt,
+		nudgeMailSweepDefaultNudgeTTL, 0, 0, nudgeMailSweepWatchdogCloseBudget)
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if result.NudgeClosed != 0 {
+		t.Fatalf("NudgeClosed = %d, want 0: a dead letter with an unpaid debt was swept", result.NudgeClosed)
+	}
+	shadow, ok, err := nudgeFrontDoor(h.shadow()).FindIncludingTerminal("n-1")
+	if err != nil || !ok {
+		t.Fatalf("shadow of n-1: ok=%v err=%v", ok, err)
+	}
+	if !shadow.Open || shadow.State != "queued" {
+		t.Fatalf("shadow of n-1 after the sweep = state %q open %v, want open queued", shadow.State, shadow.Open)
+	}
+
+	if err := controllerPassForTest(h, sweepAt); err != nil {
+		t.Fatalf("controller pass: %v", err)
+	}
+	requireShadowStateForTest(t, h, "n-1", "failed")
+}
+
+// TestSweepStaleNudgeMail_QueuedNudgeBeforeExpirySurvivesUTCNegativeHost is
+// the reporter's scenario from gastownhall/gascity#4299: on a UTC-6 host a
+// nudge queued for a busy target that never claims it must survive the
+// watchdog's sweep 11 minutes later, still queued with its 24h expires_at. The
+// sweep compares time instants, so the host zone plays no part.
+func TestSweepStaleNudgeMail_QueuedNudgeBeforeExpirySurvivesUTCNegativeHost(t *testing.T) {
+	prevLocal := time.Local
+	time.Local = time.FixedZone("UTC-6", -6*3600)
+	t.Cleanup(func() { time.Local = prevLocal })
+
+	h := newNQCharHarness(t)
+	item := h.item("n-1", "alpha", 0, queuedNudgeOptions{})
+	if err := enqueueQueuedNudgeWithStore(h.city, h.shadow(), item); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	sweepAt := time.Now().Add(11 * time.Minute)
+	state := loadNudgeStateForTest(t, h.city)
+	result, err := sweepStaleNudgeMail(h.shadow(), beads.MailStore{Store: h.store()}, &state, sweepAt,
+		nudgeMailSweepDefaultNudgeTTL, nudgeMailSweepDefaultMailTTL, nudgeMailSweepDefaultUnreadMailTTL, nudgeMailSweepWatchdogCloseBudget)
+	if err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if result.NudgeClosed != 0 {
+		t.Fatalf("NudgeClosed = %d, want 0: a queued nudge was swept before its expiry", result.NudgeClosed)
+	}
+	shadow, ok, err := nudgeFrontDoor(h.shadow()).FindIncludingTerminal("n-1")
+	if err != nil || !ok {
+		t.Fatalf("shadow of n-1: ok=%v err=%v", ok, err)
+	}
+	if !shadow.Open || shadow.State != "queued" {
+		t.Fatalf("shadow of n-1 = state %q open %v, want open queued", shadow.State, shadow.Open)
+	}
+	if want := item.CreatedAt.Add(defaultQueuedNudgeTTL); !shadow.ExpiresAt.Equal(want) {
+		t.Errorf("shadow ExpiresAt = %s, want %s (24h after enqueue)", shadow.ExpiresAt, want)
 	}
 }
