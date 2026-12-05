@@ -2,6 +2,7 @@ package beads
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -497,4 +498,55 @@ func TestRaiseSQLiteSequenceFloorPastAWrappedRange(t *testing.T) {
 	if minted.ID != fmt.Sprintf("gcg-%d", wrapped+1) {
 		t.Fatalf("minted %s, want the id after the wrapped high-water", minted.ID)
 	}
+}
+
+// TestSQLiteQuickCheckLeavesALiveWALDatabaseUnchanged is the safety contract
+// the boot probe and the doctor check rest on (#9231): reading every page of
+// a WAL-mode database beside a live writer with an un-checkpointed WAL
+// answers nil — the committed frames in the WAL are read as part of the
+// database — and leaves the database file and its -wal byte-for-byte
+// unchanged, and the writer keeps committing afterwards.
+func TestSQLiteQuickCheckLeavesALiveWALDatabaseUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenSQLiteStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.(interface{ CloseStore() error }).CloseStore() //nolint:errcheck // test cleanup
+	for i := 0; i < 100; i++ {
+		if _, err := store.Create(Bead{Title: strings.Repeat("w", 200)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, sqliteStoreFilename)
+	walPath := path + "-wal"
+	if _, err := os.Stat(walPath); err != nil {
+		t.Fatalf("the fixture holds no un-checkpointed WAL: %v", err)
+	}
+
+	beforeDB := sqliteTestFileSHA256(t, path)
+	beforeWAL := sqliteTestFileSHA256(t, walPath)
+	if err := SQLiteQuickCheck(context.Background(), path); err != nil {
+		t.Fatalf("quick_check beside a live writer: %v", err)
+	}
+	if got := sqliteTestFileSHA256(t, path); got != beforeDB {
+		t.Fatal("the probe changed the database file")
+	}
+	if got := sqliteTestFileSHA256(t, walPath); got != beforeWAL {
+		t.Fatal("the probe changed the WAL, so it checkpointed or wrote")
+	}
+	if _, err := store.Create(Bead{Title: "after the check"}); err != nil {
+		t.Fatalf("the writer cannot commit after the probe: %v", err)
+	}
+}
+
+// sqliteTestFileSHA256 hashes the file at path, so a byte-for-byte comparison
+// can be stated as one.
+func sqliteTestFileSHA256(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
