@@ -2272,9 +2272,12 @@ func (cr *CityRuntime) runOrderTrackingSweepWatchdog(cfg *config.City, now time.
 	// order's tracking so that order could bootstrap and clean the rest — a
 	// single-point-of-failure: when slow reconciler cycles keep order-tracking-
 	// sweep from firing, every order's tracking jams and no order fires (#2168).
-	// The staleAfter cutoff still protects in-flight dispatches regardless of
-	// which order they belong to, so a direct all-orders sweep is safe and
-	// recovers the jam without depending on any single order being scheduled.
+	// The sweep skips the bead of every dispatch the controller's dispatchers
+	// still run (orderRunInFlight), whichever order it belongs to, so the
+	// staleAfter cutoff applies only to beads no running dispatch owns: a
+	// direct all-orders sweep is safe and recovers the jam without depending
+	// on any single order being scheduled, and a run longer than staleAfter
+	// keeps its order's single-flight gate shut until it returns.
 	// Closed-history retention is intentionally left to the maintenance exec
 	// order or the gc order sweep-tracking CLI; the watchdog only recovers
 	// stale tracking beads that are not closed.
@@ -2307,7 +2310,7 @@ func (cr *CityRuntime) runOrderTrackingSweepWatchdog(cfg *config.City, now time.
 	if !now.Before(cr.orderSweepWatchdogNotClosedDue) {
 		read = staleTrackingReadNotClosed
 	}
-	result, sweepErr := sweepStaleOrderTrackingAcrossStoresLimit(stores, nil, now, orderTrackingSweepWatchdogStaleAfter, nil, orderTrackingWatchdogMetadataInitiator, false, orderTrackingSweepCloseBudget, read)
+	result, sweepErr := sweepStaleOrderTrackingAcrossStoresLimit(stores, nil, now, orderTrackingSweepWatchdogStaleAfter, nil, orderTrackingWatchdogMetadataInitiator, false, orderTrackingSweepCloseBudget, read, cr.orderRunInFlight)
 	if read == staleTrackingReadNotClosed {
 		complete := storeErr == nil && sweepErr == nil && result.trackingClosed < orderTrackingSweepCloseBudget
 		cr.scheduleOrderSweepWatchdogNotClosed(now, complete)
@@ -2321,6 +2324,14 @@ func (cr *CityRuntime) runOrderTrackingSweepWatchdog(cfg *config.City, now time.
 	if n > 0 && cr.stderr != nil {
 		fmt.Fprintf(cr.stderr, "%s: order tracking sweep watchdog closed %d stale tracking bead(s)\n", cr.logPrefix, n) //nolint:errcheck // best-effort stderr
 	}
+}
+
+// orderRunInFlight reports whether the live order dispatcher is still running
+// the dispatch that owns tracking bead trackingID. The orders lane owns cr.od,
+// so callers hold its passMu.
+func (cr *CityRuntime) orderRunInFlight(trackingID string) bool {
+	od, ok := cr.od.(*memoryOrderDispatcher)
+	return ok && od.runInFlight(trackingID)
 }
 
 // scheduleOrderSweepWatchdogNotClosed sets when the stale watchdog next reads
