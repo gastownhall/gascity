@@ -254,6 +254,39 @@ func TestDoltStartDelegatesWhenRuntimeStateIsStale(t *testing.T) {
 	}
 }
 
+// TestRuntimeCommandWithoutStaleOptInStillExits78 is AC-4 of the #7294 fix:
+// GC_DOLT_STALE_STATE_HANDLED is an explicit opt-in, so a command that does
+// not set it — gc dolt status — keeps the pre-fix source-time failure on
+// stale state: exit 78 with the byte-identical cannot-resolve-runtime-port
+// template, before any command body runs.
+func TestRuntimeCommandWithoutStaleOptInStillExits78(t *testing.T) {
+	root := repoRoot(t)
+	cityPath, deadPID := writeStaleRuntimeStateCity(t)
+
+	cmd := exec.Command("sh", filepath.Join(root, "commands", "status", "run.sh"))
+	cmd.Env = append(filteredEnv("GC_CITY_PATH", "GC_PACK_DIR", "GC_DOLT_HOST", "GC_DOLT_PORT", "GC_DOLT_STATE_FILE", "GC_DOLT_DATA_DIR", "PATH"),
+		"GC_CITY_PATH="+cityPath,
+		"GC_PACK_DIR="+root,
+		"PATH="+os.Getenv("PATH"),
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	exitErr := &exec.ExitError{}
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 78 {
+		t.Fatalf("gc dolt status without the stale-state opt-in on stale state (dead pid %d) exit = %v, want 78\nstdout:\n%s\nstderr:\n%s", deadPID, err, stdout.String(), stderr.String())
+	}
+	stateFile := filepath.Join(cityPath, ".gc", "runtime", "packs", "dolt", "dolt-state.json")
+	want := expectedPortResolveErrorWithProvider(stateFile, cityPath, runtimeStateFileStatus(t, stateFile))
+	if stderr.String() != want {
+		t.Fatalf("stderr = %q, want the byte-identical template:\n%s", stderr.String(), want)
+	}
+	if stdout.String() != "" {
+		t.Fatalf("stdout = %q, want empty", stdout.String())
+	}
+}
+
 type portResolveCase struct {
 	stateFile           string
 	providerStateFile   string
@@ -347,6 +380,17 @@ func expectedPortResolveError(stateFile, cityPath, stateStatus string) string {
                GC_DOLT_PORT explicitly to an already-running
                server.
 `, stateFile, stateStatus, cityPath)
+}
+
+// runtimeStateFileStatus mirrors resolve_dolt_port_or_die's state-file
+// status line: "missing" when the file is absent, "present but not running"
+// when it exists.
+func runtimeStateFileStatus(t *testing.T, stateFile string) string {
+	t.Helper()
+	if _, err := os.Stat(stateFile); err != nil {
+		return "missing"
+	}
+	return "present but not running"
 }
 
 func expectedPortResolveErrorWithProvider(stateFile, cityPath, stateStatus string) string {
