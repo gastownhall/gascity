@@ -1,5 +1,3 @@
-//go:build windows
-
 package herdr
 
 import (
@@ -9,10 +7,11 @@ import (
 	"testing"
 )
 
-// TestAttachCommandFocusesTheSessionsTab pins Windows attach up to the client
-// it opens. herdr refuses direct attach on Windows, so attach looks up the tab
-// holding the session's pane, focuses it, and opens herdr's own client on the
-// session.
+// TestAttachCommandFocusesTheSessionsTab pins attach up to the client it opens.
+// `agent attach` is a bare terminal view where mouse selection and link clicks
+// do not work (and herdr refuses it on Windows), so attach looks up the tab
+// holding the session's pane, focuses it, and opens herdr's own full client on
+// the session.
 func TestAttachCommandFocusesTheSessionsTab(t *testing.T) {
 	p, state := newFakeHerdrProvider(t)
 	bindTestPane(t, p, "gastown__worker", bindModeShell)
@@ -31,7 +30,7 @@ func TestAttachCommandFocusesTheSessionsTab(t *testing.T) {
 		t.Errorf("attach did not look up the pane's tab and then focus it; calls:\n%s", calls)
 	}
 	if strings.Contains(calls, "agent attach") {
-		t.Errorf("attach used direct attach, which herdr refuses on Windows; calls:\n%s", calls)
+		t.Errorf("attach used direct attach, which has no mouse selection or link clicks; calls:\n%s", calls)
 	}
 }
 
@@ -58,5 +57,23 @@ func TestAttachRefusesAPaneWithoutATab(t *testing.T) {
 	}
 	if calls := fakeCalls(t, state); strings.Contains(calls, "tab focus") {
 		t.Errorf("attach focused a tab it had no id for; calls:\n%s", calls)
+	}
+}
+
+// TestAttachFocusesTheTabThenRunsTheClient pins Attach end to end against the
+// fake: the tab is focused, herdr's client runs, and direct attach never does.
+func TestAttachFocusesTheTabThenRunsTheClient(t *testing.T) {
+	p, state := newFakeHerdrProvider(t)
+	bindTestPane(t, p, "gastown__worker", bindModeShell)
+
+	if err := p.Attach("gastown__worker"); err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	calls := fakeCalls(t, state)
+	if !strings.Contains(calls, "tab focus t1") {
+		t.Errorf("Attach did not focus the session's tab; calls:\n%s", calls)
+	}
+	if strings.Contains(calls, "agent attach") {
+		t.Errorf("Attach used direct attach; calls:\n%s", calls)
 	}
 }
