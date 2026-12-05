@@ -2902,12 +2902,7 @@ func newInFlightWatchdogRuntime(t *testing.T, store beads.Store, od orderDispatc
 	}
 	t.Cleanup(func() {
 		execRun.releaseRuns()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		cr.drainOrderDispatchers(ctx)
-		if n := len(cr.retiredOrderDispatchers); n != 0 {
-			t.Errorf("dispatchers still running after the cleanup drain = %d, want 0", n)
-		}
+		drainOrderDispatchersWithin(t, cr)
 	})
 	return cr
 }
@@ -2934,7 +2929,8 @@ func requireTrackingNotSwept(t *testing.T, store beads.Store, id, when string) {
 // gate: closing it mid-run lets the next due tick fire a second run of the
 // order beside the first (ga-sqnjbg). A run that outlives a dispatcher rebuild
 // whose drain timed out is held by the retired dispatcher and keeps its gate
-// too.
+// too. Once the run finishes, its own close closes the bead and the order
+// fires again on its next due tick.
 func TestOrderTrackingSweepWatchdogSkipsTrackingOfAnInFlightDispatch(t *testing.T) {
 	rebuilds := []struct {
 		name    string
@@ -2998,6 +2994,44 @@ func testWatchdogSkipsInFlightDispatch(t *testing.T, read staleTrackingRead, reb
 	}
 	if n := execRun.starts.Load(); n != 1 {
 		t.Errorf("exec starts after the next due tick = %d, want 1", n)
+	}
+
+	execRun.releaseRuns()
+	drainOrderDispatchersWithin(t, cr)
+	got, err := store.Get(id)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", id, err)
+	}
+	if got.Status != "closed" {
+		t.Errorf("tracking bead %s after its run finished = %q, want closed by the run's own close", id, got.Status)
+	}
+	if by := got.Metadata["order_tracking_sweep_by"]; by != "" {
+		t.Errorf("tracking bead %s order_tracking_sweep_by = %q after its run finished, want unset", id, by)
+	}
+	if cr.orderRunInFlight(id) {
+		t.Errorf("orderRunInFlight(%s) after its run finished = true, want false", id)
+	}
+
+	cr.od.dispatch(ctx, cr.cityPath, stale.Add(11*time.Second))
+	execRun.waitStart(t)
+	if n := len(trackingBeads(t, store, "order-run:long-exec")); n != 2 {
+		t.Errorf("tracking beads after the due tick past the finished run = %d, want 2", n)
+	}
+	if n := execRun.starts.Load(); n != 2 {
+		t.Errorf("exec starts after the due tick past the finished run = %d, want 2", n)
+	}
+	drainOrderDispatchersWithin(t, cr)
+}
+
+// drainOrderDispatchersWithin drains every dispatcher cr holds and fails t if
+// any is still running after 10 s.
+func drainOrderDispatchersWithin(t *testing.T, cr *CityRuntime) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cr.drainOrderDispatchers(ctx)
+	if n := len(cr.retiredOrderDispatchers); n != 0 {
+		t.Fatalf("dispatchers still running after the drain = %d, want 0", n)
 	}
 }
 
