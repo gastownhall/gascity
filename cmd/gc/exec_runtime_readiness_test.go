@@ -121,7 +121,7 @@ func TestExecOptInIsAnnounced(t *testing.T) {
 	if err != nil || res.Mode != reconcilerV2 || res.Reason != reconcilerDefaultV2 {
 		t.Fatalf("resolution %+v, %v; want the default v2", res, err)
 	}
-	boot := strings.Join(reconcilerBootWarnings(cfg, nil, res), "\n")
+	boot := strings.Join(reconcilerBootWarnings(cfg, nil, res, nil), "\n")
 	if !strings.Contains(boot, "v2 by default on the exec session runtime") || !strings.Contains(boot, `session_reconciler = "v2"`) {
 		t.Fatalf("boot warnings %q, want the opt-in announced", boot)
 	}
@@ -134,7 +134,7 @@ func TestExecOptInIsAnnounced(t *testing.T) {
 	}
 	explicit := city("exec:"+fenced, "v2")
 	res, _ = resolveReconcilerMode(explicit, "", nil)
-	if boot := reconcilerBootWarnings(explicit, nil, res); len(boot) != 0 {
+	if boot := reconcilerBootWarnings(explicit, nil, res, nil); len(boot) != 0 {
 		t.Fatalf("explicit v2 on a fenced exec runtime: boot warnings %q, want none", boot)
 	}
 	if r := newSessionReconcilerDoctorCheck(explicit, nil).Run(&doctor.CheckContext{}); r.Status != doctor.StatusOK {

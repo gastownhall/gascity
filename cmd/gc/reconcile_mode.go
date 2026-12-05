@@ -151,11 +151,16 @@ func resolveReconcilerMode(cfg *config.City, cityPath string, lookupEnv func(str
 // reconcilerBootWarnings is what a controller logs once at boot about its
 // resolution: the fallback and its reasons, a default v2 that an exec
 // session runtime's handshake opted the city into (owner decision D6), and
-// under v2 each setting v2 ignores (v2IgnoredSettings).
-func reconcilerBootWarnings(cfg *config.City, lookupEnv func(string) (string, bool), r reconcilerResolution) []string {
+// under v2 each setting v2 ignores (v2IgnoredSettings). holds is
+// legacyHolds for an explicit legacy resolution (a pin or an alias), which
+// with no hold logs that legacy is deprecated; other resolutions ignore it.
+func reconcilerBootWarnings(cfg *config.City, lookupEnv func(string) (string, bool), r reconcilerResolution, holds []legacyHold) []string {
 	var out []string
 	if r.Reason == reconcilerFallbackLegacy {
 		out = append(out, "session reconciler: "+r.String()+"; "+reconcilerFallbackHint)
+	}
+	if r.Reason == reconcilerExplicit && r.Mode == reconcilerLegacy && len(holds) == 0 {
+		out = append(out, "session reconciler: "+r.String()+" "+legacyPinDeprecatedBoot)
 	}
 	if note := v2ExecOptInNote(cfg, lookupEnv, r); note != "" {
 		out = append(out, note+"; "+v2ExecOptInHint)

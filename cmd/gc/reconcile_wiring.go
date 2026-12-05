@@ -52,7 +52,11 @@ func newControllerWiringLoggingTo(cfg *config.City, cityPath string, lookupEnv f
 		return nil, err
 	}
 	mode := res.Mode
-	for _, w := range reconcilerBootWarnings(cfg, lookupEnv, res) {
+	var holds []legacyHold
+	if res.Reason == reconcilerExplicit && mode == reconcilerLegacy {
+		holds = legacyHolds(cfg, cityPath, lookupEnv)
+	}
+	for _, w := range reconcilerBootWarnings(cfg, lookupEnv, res, holds) {
 		fmt.Fprintf(bootLog, "warning: %s\n", w) //nolint:errcheck // best-effort log
 	}
 	w := &controllerWiring{

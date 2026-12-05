@@ -309,3 +309,47 @@ func TestDoctorAliasWithNoHoldHintsV2(t *testing.T) {
 		})
 	}
 }
+
+// wantLegacyPinBootLine is the boot line for a legacy pin or alias that no
+// legacy hold needs.
+const wantLegacyPinBootLine = `warning: session reconciler: legacy (set by [daemon] session_reconciler) is deprecated and will be removed: nothing in this config needs it; remove session_reconciler or set it to "v2"` + "\n"
+
+// TestBootWarnsOnLegacyPinWithNoHold pins the controller's boot log for a
+// legacy resolution: a pin or alias that no hold needs logs the deprecation
+// exactly once and still latches legacy; a held pin logs nothing; an unset
+// key on a hold-free city latches v2 and logs no deprecation.
+func TestBootWarnsOnLegacyPinWithNoHold(t *testing.T) {
+	cases := []struct {
+		name      string
+		cfg       *config.City
+		mode      reconcilerMode
+		wantLines int
+	}{
+		{name: "legacy pin, no hold", cfg: v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "legacy" }), mode: reconcilerLegacy, wantLines: 1},
+		{name: "alias, no hold", cfg: v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "auto" }), mode: reconcilerLegacy, wantLines: 1},
+		{name: "legacy pin, held", cfg: &config.City{Daemon: config.DaemonConfig{SessionReconciler: "legacy"}}, mode: reconcilerLegacy},
+		{name: "unset, no hold", cfg: v2DefaultCity(nil), mode: reconcilerV2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var boot bytes.Buffer
+			w, err := newControllerWiringLoggingTo(tc.cfg, "", noEnv, io.Discard, &boot)
+			if err != nil {
+				t.Fatalf("wiring: %v", err)
+			}
+			if w.v2 != nil {
+				t.Cleanup(w.v2.stop)
+			}
+			if w.mode != tc.mode {
+				t.Errorf("latched mode = %v, want %v", w.mode, tc.mode)
+			}
+			log := boot.String()
+			if got := strings.Count(log, "is deprecated and will be removed"); got != tc.wantLines {
+				t.Errorf("boot log %q has %d deprecation lines, want %d", log, got, tc.wantLines)
+			}
+			if tc.wantLines == 1 && !strings.Contains(log, wantLegacyPinBootLine) {
+				t.Errorf("boot log %q, want the line %q", log, wantLegacyPinBootLine)
+			}
+		})
+	}
+}
