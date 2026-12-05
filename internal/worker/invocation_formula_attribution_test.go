@@ -206,7 +206,7 @@ func newFormulaRig(t *testing.T, cfg FactoryConfig) *formulaRig {
 // front door the reconciler uses.
 func (r *formulaRig) point(beadID string) {
 	r.t.Helper()
-	if err := r.sessions.RecordCurrentBead(r.sessionID, beadID); err != nil {
+	if err := r.sessions.RecordCurrentBead(r.sessionID, beadID, time.Now()); err != nil {
 		r.t.Fatalf("RecordCurrentBead(%q, %q): %v", r.sessionID, beadID, err)
 	}
 }

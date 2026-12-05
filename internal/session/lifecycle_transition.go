@@ -103,6 +103,23 @@ func PromptHash(prompt string) string {
 // a sleep.
 const CurrentBeadIDKey = "currently_processing_bead_id"
 
+// CurrentBeadStampedAtKey is the RFC3339Nano instant the controller last
+// stamped CurrentBeadIDKey. Every pointer writer writes it with the pointer.
+// The dead-assignee sweep reads it as an ordering fact: a pointer stamped
+// before the work bead's last update (a hand-off to another session is one)
+// cannot show that this row continued the bead's current claim. A row stamped
+// before this key existed has no stamp, and its pointer is no such evidence.
+const CurrentBeadStampedAtKey = "currently_processing_bead_at"
+
+// CurrentBeadPatch is the patch that points a row at beadID: the pointer and
+// the instant it was stamped, which every pointer writer writes together.
+func CurrentBeadPatch(beadID string, at time.Time) MetadataPatch {
+	return MetadataPatch{
+		CurrentBeadIDKey:        beadID,
+		CurrentBeadStampedAtKey: at.UTC().Format(time.RFC3339Nano),
+	}
+}
+
 var freshWakeConversationResetKeys = []string{
 	"session_key",
 	"started_config_hash",

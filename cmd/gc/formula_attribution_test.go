@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -147,7 +148,7 @@ func TestLiveSweepFormulaAttributionFromRealSlingAndReconcilerPointer(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if patch := recordCurrentBeadIDOnWake(info, front, step.ID, io.Discard); patch == nil {
+	if patch := recordCurrentBeadIDOnWake(info, front, step.ID, time.Now(), io.Discard); patch == nil {
 		t.Fatalf("reconciler wake stamp wrote nothing for %s", step.ID)
 	}
 
@@ -220,7 +221,7 @@ func TestPromptOpFormulaAttributionFromRealSlingAndReconcilerPointer(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if patch := recordCurrentBeadIDOnWake(info, front, step.ID, io.Discard); patch == nil {
+	if patch := recordCurrentBeadIDOnWake(info, front, step.ID, time.Now(), io.Discard); patch == nil {
 		t.Fatalf("reconciler wake stamp wrote nothing for %s", step.ID)
 	}
 
@@ -299,7 +300,7 @@ func TestLiveSweepPointerIntoSuspendedRigIsUnattributedWithZeroReads(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	recordCurrentBeadIDOnWake(info, front, step.ID, io.Discard)
+	recordCurrentBeadIDOnWake(info, front, step.ID, time.Now(), io.Discard)
 
 	h.tick()
 	wantAllNamed(t, modelFactFormulaNames(t, h.sinkPath), "", 2)
@@ -358,7 +359,7 @@ func TestLiveSweepPointerIntoResumedRigRecoversAttribution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if patch := recordCurrentBeadIDOnWake(info, front, step.ID, io.Discard); patch == nil {
+	if patch := recordCurrentBeadIDOnWake(info, front, step.ID, time.Now(), io.Discard); patch == nil {
 		t.Fatalf("reconciler wake stamp wrote nothing for %s", step.ID)
 	}
 

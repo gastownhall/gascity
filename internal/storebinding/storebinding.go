@@ -224,7 +224,7 @@ type SessionsStore interface {
 	Sleep(string, string, time.Time) error
 	SetWaitHold(string, bool, string) error
 	SetMarker(string, string, string) error
-	RecordCurrentBead(string, string) error
+	RecordCurrentBead(string, string, time.Time) error
 	Close(session.Info, string, time.Time) (bool, error)
 	CloseWithoutReason(string) error
 	SetStatusOpen(string) error

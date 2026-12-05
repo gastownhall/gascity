@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -23,12 +24,12 @@ import (
 // survives session restart, so crash recovery can resume the same bead
 // instead of jumping to a sibling assignment.
 // recordCurrentBeadIDOnWake returns the metadata patch it applied (the
-// currently_processing_bead_id write) so the reconciler can fold it onto the
+// currently_processing_bead_id write and its stamp time, at) so the reconciler can fold it onto the
 // infoByID snapshot (write-returns-Info), or nil when it was a no-op. It reads
 // the session id and the currently-processing bead off the caller's coherent
 // typed Info (Info.ID / Info.CurrentlyProcessingBeadID, both verbatim raw
 // mirrors); the fold the caller applies keeps the snapshot in step.
-func recordCurrentBeadIDOnWake(info sessionpkg.Info, sessFront *sessionpkg.Store, beadID string, stderr io.Writer) sessionpkg.MetadataPatch {
+func recordCurrentBeadIDOnWake(info sessionpkg.Info, sessFront *sessionpkg.Store, beadID string, at time.Time, stderr io.Writer) sessionpkg.MetadataPatch {
 	if strings.TrimSpace(info.ID) == "" || sessFront == nil {
 		return nil
 	}
@@ -39,13 +40,13 @@ func recordCurrentBeadIDOnWake(info sessionpkg.Info, sessFront *sessionpkg.Store
 	if info.CurrentlyProcessingBeadID == beadID {
 		return nil
 	}
-	if err := sessFront.RecordCurrentBead(info.ID, beadID); err != nil {
+	if err := sessFront.RecordCurrentBead(info.ID, beadID, at); err != nil {
 		if stderr != nil {
 			fmt.Fprintf(stderr, "session reconciler: recording %s for %s: %v\n", sessionpkg.CurrentBeadIDKey, info.SessionNameMetadata, err) //nolint:errcheck
 		}
 		return nil
 	}
-	return sessionpkg.MetadataPatch{sessionpkg.CurrentBeadIDKey: beadID}
+	return sessionpkg.CurrentBeadPatch(beadID, at)
 }
 
 // prevAssignedBeadStatus looks up a single bead by id over the caller's
@@ -258,7 +259,7 @@ func cycleAliveSessionForFreshReassign(
 	// RestartRequestPatch above) wakes it again on the very next tick. See
 	// ga-2fpf9z.
 	batch["state"] = string(sessionpkg.StateAsleep)
-	batch[sessionpkg.CurrentBeadIDKey] = newBeadID
+	maps.Copy(batch, sessionpkg.CurrentBeadPatch(newBeadID, now))
 	if err := sessionFrontDoor(store).ApplyPatch(info.ID, batch); err != nil {
 		if stderr != nil {
 			fmt.Fprintf(stderr, "session reconciler: recording fresh-cycle handoff for %s: %v\n", name, err) //nolint:errcheck

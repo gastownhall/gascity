@@ -1200,7 +1200,6 @@ cmd/gc/pool_session_name.go	gcSweepSessionBeadsAt	raw-param	1
 cmd/gc/pool_session_name.go	liveOpenSessionAssignmentExists	raw-param	1
 cmd/gc/pool_session_name.go	liveSessionBeadExistsByIdentity	raw-param	1
 cmd/gc/pool_session_name.go	liveWorkAssignmentStillReleasable	raw-param	1
-cmd/gc/pool_session_name.go	makeOpenSessionStoreRefIndex	raw-param	1
 cmd/gc/pool_session_name.go	memoizedLiveOpenSessionAssignmentExists	raw-param	1
 cmd/gc/pool_session_name.go	releaseConfirmedOrphanSessionWork	raw-param	3
 cmd/gc/pool_session_name.go	releaseOrphanedPoolAssignment	raw-param	1

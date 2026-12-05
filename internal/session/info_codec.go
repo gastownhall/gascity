@@ -177,6 +177,7 @@ var infoKeyCodec = []infoKeySpec{
 	{"instance_token", func(i *Info, v string) { i.InstanceToken = v }},
 	{"detached_at", func(i *Info, v string) { i.DetachedAt = v }},
 	{CurrentBeadIDKey, func(i *Info, v string) { i.CurrentlyProcessingBeadID = v }},
+	{CurrentBeadStampedAtKey, func(i *Info, v string) { i.CurrentlyProcessingBeadAt = v }},
 	{beadmeta.CurrentClaimBeadIDMetadataKey, func(i *Info, v string) { i.CurrentClaimBeadID = v }},
 	{WorkStartedKey, func(i *Info, v string) { i.WorkStartedRaw = v }},
 	{WorkLadderKey, func(i *Info, v string) { i.WorkLadderRaw = v }},
