@@ -1656,6 +1656,18 @@ With the city stopped, and `--to` naming the directory the snapshot is in
 gc storage snapshot restore <id> --binding --fleet-stopped --to <dir>
 ```
 
+The whole sequence for a binding a boot refused as `binding-corrupt`, or one
+`gc doctor` reports damaged, with `--to` left out for the default directory
+and set to `<city>/.gc/runtime/packs/core/binding-archive` for a snapshot the
+`binding-snapshot` order wrote:
+
+```
+gc stop
+gc storage snapshot --verify <id> --to <dir>            # optional
+gc storage snapshot restore <id> --binding --fleet-stopped --to <dir>
+gc start
+```
+
 An id that is not in that directory is reported as missing, with the
 snapshots that are there.
 
@@ -2249,6 +2261,21 @@ proven-copy manifest.
 - A check that could not run is reported as a failed check, not as a city that
   never converged, and the boot refuses rather than serving from a binding it
   could not verify.
+- A controller boot also reads every page of the binding database with
+  `PRAGMA quick_check` before it serves. The check is read-only and takes time
+  in proportion to the database's size; the boot logs one line with the size,
+  the verdict and how long it took. A database with damaged pages is refused
+  as `binding-corrupt` (a `storage.binding.unconverged` event): the refusal
+  names the database, what SQLite found, the newest snapshots and the restore
+  command (see "Restoring the binding"), and `gc start` fails at once instead
+  of waiting out `[daemon].start_ready_timeout`. `gc` commands and the
+  periodic recheck do not run this probe.
+
+`gc doctor`'s `storage-binding-integrity` check runs the same probe without
+starting anything: it opens only the binding file, read-only, so it works on a
+stopped city and never starts the work store's proxy. It passes naming the
+database, size and duration, and reports damage as a blocking error with the
+restore command.
 
 The manifest also records which rules decided what counts as infrastructure
 when the copy ran, and every later check classifies the work store by those
