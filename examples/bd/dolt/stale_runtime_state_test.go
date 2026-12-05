@@ -3,6 +3,7 @@
 package dolt_test
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"os/exec"
@@ -111,5 +112,38 @@ func TestDoltStartOnStaleStateExitsWithProviderStatus(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if code := exitCode(t, err); code != 2 {
 		t.Fatalf("gc dolt start exited %d, want the provider's 2\n%s", code, out)
+	}
+}
+
+// TestRuntimeCommandsWithoutOptInStillExit78OnStaleState pins that a command
+// that does not handle stale state itself keeps the fatal port resolution and
+// its byte-identical error.
+func TestRuntimeCommandsWithoutOptInStillExit78OnStaleState(t *testing.T) {
+	root := repoRoot(t)
+	cityPath := t.TempDir()
+	stateFile := staleRuntimeStateCity(t, cityPath, 42534)
+
+	scriptsDir := filepath.Join(cityPath, ".gc", "scripts")
+	if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
+		t.Fatalf("mkdir fake gc-beads-bd dir: %v", err)
+	}
+	writeExecutable(t, filepath.Join(scriptsDir, "gc-beads-bd.sh"), "#!/bin/sh\nexit 0\n")
+
+	cmd := exec.Command("sh", filepath.Join(root, "commands", "status", "run.sh"))
+	cmd.Env = append(filteredEnv("PATH"),
+		"GC_CITY_PATH="+cityPath,
+		"GC_PACK_DIR="+root,
+		"GC_DOLT_STATE_FILE="+stateFile,
+		"PATH="+os.Getenv("PATH"),
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	code := exitCode(t, cmd.Run())
+	if code != 78 {
+		t.Fatalf("gc dolt status exited %d, want 78\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	if want := expectedPortResolveError(stateFile, cityPath, "present but not running"); stderr.String() != want {
+		t.Fatalf("gc dolt status stderr = %q, want %q", stderr.String(), want)
 	}
 }
