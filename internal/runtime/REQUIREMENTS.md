@@ -135,16 +135,30 @@ differs, fix code and prove the row with a test.
 
 ### Windows Known Gaps
 
-Formulas and skills require symbolic links; there is no copy fallback.
-`gc init` and `gc start` probe directory-symlink creation in a temporary
-directory before initializing or starting a city. Enable Windows Developer
-Mode or run `gc` in an elevated shell. Machines whose policy blocks Developer
-Mode need elevation or cannot run `gc`. The probe checks the current process's
-privilege, not every city's filesystem; destination filesystems must also
-support symbolic links.
+Without the symbolic-link privilege (no Developer Mode, no elevated shell)
+`gc` degrades instead of refusing, and never copies files. `gc init` and
+`gc start` probe directory-symlink creation once per process and print a
+one-line warning; the `windows-symlinks` doctor check (advisory) explains the
+cost. No new formula links are made in `.beads/formulas`, so external `bd`,
+including `gc bd` passthroughs (`gc bd formula show`, `gc bd mol wisp`),
+cannot name pack formulas, while `gc` resolves formulas itself. Links that
+still point at their winner are kept; stale links are still pruned and real
+files are left alone. Skills are linked with directory junctions, which the
+materializer and the dangling-sink check own like symlinks, junction aliases
+of an owned root included; replacing a junction is not atomic, and once
+symlinks work again a junction is replaced by a symlink. The probe checks the
+current process's privilege, not every city's filesystem.
 
 Evidence: `cmd/gc/symlink_preflight.go`, `TestSymlinkPreflight`,
-`TestSymlinkPreflightDoesNothingOnUnix`.
+`TestSymlinkPreflightDoesNothingOnUnix`,
+`TestInitAndStartWarnInsteadOfRefusingWithoutSymlinks`,
+`TestWindowsSymlinksCheck`,
+`TestResolveFormulas_WithoutSymlinksCreatesNothingAndWarnsOncePerTarget`,
+`TestRunLinksSkillsWithJunctionsWithoutSymlinkPrivilege`,
+`TestRunTreatsJunctionAliasesOfOwnedRootsAsOwned`,
+`TestRunReplacesJunctionWhenLinkCreationSucceeds`,
+`TestSkillDanglingSinkCheckHandlesJunctions`, `TestCreateDirJunction`,
+`TestResolveDirJunctions`.
 
 ### Windows Runtime Scanning
 

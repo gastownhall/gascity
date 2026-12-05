@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/gastownhall/gascity/internal/formula"
 )
@@ -22,6 +24,12 @@ import (
 // Idempotent: correct symlinks are left alone, stale ones are updated,
 // and symlinks for formulas no longer in any layer are removed. Real files
 // (non-symlinks) in the target directory are never overwritten.
+//
+// When this process cannot create symlinks (Windows without Developer Mode
+// or elevation), no links are created and nothing is copied: stale links
+// are still removed, and the first call for a targetDir returns an
+// errFormulaLinksSkipped warning. gc itself compiles formulas from the
+// layers, so only external bd loses sight of pack formulas.
 //
 // Per-name precedence (last-wins across layers, canonical-beats-legacy
 // within a layer) is delegated to formula.ResolveAll — the same source of
@@ -46,6 +54,10 @@ func ResolveFormulas(targetDir string, layers []string) error {
 
 	if len(winners) == 0 {
 		return cleanStaleFormulaSymlinks(symlinkDir, linkTargets)
+	}
+
+	if formulaSymlinkProbe() != nil {
+		return skipFormulaSymlinks(targetDir, symlinkDir, linkTargets)
 	}
 
 	// Ensure target symlink directory exists.
@@ -81,6 +93,49 @@ func ResolveFormulas(targetDir string, layers []string) error {
 	}
 
 	return cleanStaleFormulaSymlinks(symlinkDir, linkTargets)
+}
+
+// errFormulaLinksSkipped is ResolveFormulas reporting that it left a
+// target's formula links uncreated because symlinks are unavailable.
+var errFormulaLinksSkipped = errors.New("symbolic links are unavailable, so formula links were not created; gc still resolves formulas itself, but external bd, including gc bd, will not find pack formulas by name (see gc doctor)")
+
+// formulaSymlinkProbe reports why this process cannot create symlinks, or
+// nil when it can.
+var formulaSymlinkProbe = func() error { return symlinkProbe() }
+
+// formulaLinksSkippedReported records the target directories whose
+// errFormulaLinksSkipped warning this process has already returned, so
+// repeated starts and config reloads say it once per city or rig. It is
+// never cleared, so a city removed and re-added under the same path in one
+// supervisor does not warn again; the windows-symlinks doctor check still
+// reports the degraded mode.
+var formulaLinksSkippedReported sync.Map
+
+// skipFormulaSymlinks is ResolveFormulas without symlinks. It creates no
+// link and copies nothing. Links that no longer point at their winner are
+// removed rather than left naming a shadowed or deleted formula, and the
+// usual stale-link cleanup runs. Links that still point at their winner,
+// left by an earlier privileged run, are kept: they are correct, so bd may
+// see some pack formulas but never a wrong one. It returns errFormulaLinksSkipped the
+// first time it sees targetDir.
+func skipFormulaSymlinks(targetDir, symlinkDir string, linkTargets map[string]string) error {
+	for linkName, srcPath := range linkTargets {
+		linkPath := filepath.Join(symlinkDir, linkName)
+		fi, err := os.Lstat(linkPath)
+		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		if existing, readErr := os.Readlink(linkPath); readErr != nil || existing != srcPath {
+			os.Remove(linkPath) //nolint:errcheck // best-effort cleanup
+		}
+	}
+	if err := cleanStaleFormulaSymlinks(symlinkDir, linkTargets); err != nil {
+		return err
+	}
+	if _, reported := formulaLinksSkippedReported.LoadOrStore(filepath.Clean(targetDir), true); reported {
+		return nil
+	}
+	return errFormulaLinksSkipped
 }
 
 // cleanStaleFormulaSymlinks removes symlinks in symlinkDir that are not in
