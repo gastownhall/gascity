@@ -69,6 +69,7 @@ func stopNeeds(w *World, it intent) needs {
 	}
 	if it.Reason == decideFreshCycle {
 		n.Content = true
+		n.BackgroundWork = true
 	}
 	return n
 }

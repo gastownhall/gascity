@@ -35,7 +35,7 @@ func (t *tx) readFence(ctx context.Context) string {
 	if t.view.RT != nil {
 		leaf = t.view.RT.leaf // the leaf the runtime read used
 	}
-	if leaf == nil && (t.needs.Legs&(legAttach|legPending) != 0 || t.needs.Idle || t.needs.Activity || t.needs.Content) { // L5 alone needs no route
+	if leaf == nil && (t.needs.Legs&(legAttach|legPending) != 0 || t.needs.Idle || t.needs.Activity || t.needs.Content || t.needs.BackgroundWork) { // L5 alone needs no route
 		var known bool
 		if leaf, _, known = runtime.ResolveBackend(t.p.Runtime, t.name); t.p.Runtime == nil || !known || leaf == nil {
 			return causeRouteUnknown
@@ -96,7 +96,16 @@ func readLegs(ctx context.Context, leaf runtime.Provider, name string, n needs, 
 			f.Content = boundedContent(ctx, snap, name)
 		}
 	}
+	if n.BackgroundWork {
+		f.BackgroundWork = boundedBackgroundWork(ctx, leaf, name)
+	}
 	return f
+}
+
+// boundedBackgroundWork holds only on a successful positive provider report.
+func boundedBackgroundWork(ctx context.Context, leaf runtime.Provider, name string) bool {
+	held, ok := boundedProbe(ctx, func() bool { return idleProofHeldByBackgroundWork(leaf, name) })
+	return ok && held
 }
 
 // boundedContent is a pane snapshot read within ctx: idle, busy,
@@ -155,8 +164,10 @@ func (p *effectPass) readSignalWork(row session.Info, it intent) *txWork {
 }
 
 // provedIdle is legacy's idle probe (shouldBeginIdleDrainInfo) on leaf:
-// WaitForIdle succeeds, and the runtime reports no activity after the pass
-// began. It is recorded as an idle proof (runtime.ShadowIdleProof).
+// WaitForIdle succeeds, the leaf reports no work running outside the agent's
+// turn (idleProofHeldByBackgroundWork), and the runtime reports no activity
+// after the pass began. It is recorded as an idle proof
+// (runtime.ShadowIdleProof).
 func provedIdle(ctx context.Context, leaf runtime.Provider, name string, passNow time.Time) bool {
 	return runtime.ShadowIdleProof(ctx, leaf, name, func(ctx context.Context) bool {
 		return legacyProvedIdle(ctx, leaf, name, passNow)
@@ -167,6 +178,10 @@ func provedIdle(ctx context.Context, leaf runtime.Provider, name string, passNow
 func legacyProvedIdle(ctx context.Context, leaf runtime.Provider, name string, passNow time.Time) bool {
 	wp, ok := leaf.(runtime.IdleWaitProvider)
 	if !ok || wp.WaitForIdle(ctx, name, idleSleepProbeTimeoutFor(leaf, name)) != nil {
+		return false
+	}
+	held, ok := boundedProbe(ctx, func() bool { return idleProofHeldByBackgroundWork(leaf, name) })
+	if !ok || held {
 		return false
 	}
 	last, ok := boundedProbe(ctx, func() error {
