@@ -374,7 +374,12 @@ func singleStoreReadCount(command string) int {
 // the enrichment evolves: a change INSIDE the enrichment renormalizes away (it
 // is by definition part of the sanctioned difference), while any change outside
 // the two generators still fails, which is the property this test exists for.
-func renormalizeFederatedCommand(federated string) string {
+// The in-progress substitution fragments are built from the same BeadsConfig
+// the single-store side was generated with, so a flag the bd-1.0.5 single-store
+// read legitimately carries (`bd list --include-ephemeral`,
+// assignedInProgressRead) rides inside its own fragment instead of surfacing as
+// an unsanctioned difference.
+func renormalizeFederatedCommand(federated string, beads BeadsConfig) string {
 	// The generated script is embedded in the final command by shellquote.Join,
 	// which wraps it in single quotes and rewrites every inner ' as '\''. The
 	// fragments below are generated raw, so they must be escaped the same way to
@@ -391,11 +396,11 @@ func renormalizeFederatedCommand(federated string) string {
 		inProgressBlockedByEnrichmentScriptDeferringGraphAnchor(false, true))
 	for _, shellVar := range []string{"id", "cand"} {
 		federated = replaceFragment(federated,
-			assignedInProgressTierCommand(shellVar, QueryTopology{FederatedReady: true}),
-			assignedInProgressTierCommand(shellVar, QueryTopology{}))
+			assignedInProgressTierCommand(shellVar, QueryTopology{Beads: beads, FederatedReady: true}),
+			assignedInProgressTierCommand(shellVar, QueryTopology{Beads: beads}))
 		federated = replaceFragment(federated,
-			assignedInProgressCandidatesTierCommand(shellVar, QueryTopology{FederatedReady: true}),
-			assignedInProgressCandidatesTierCommand(shellVar, QueryTopology{}))
+			assignedInProgressCandidatesTierCommand(shellVar, QueryTopology{Beads: beads, FederatedReady: true}),
+			assignedInProgressCandidatesTierCommand(shellVar, QueryTopology{Beads: beads}))
 	}
 	// Both topologies fail a read the same way; only the reader the failure
 	// clause names differs.
@@ -429,7 +434,7 @@ func TestFederatedSwapChangesOnlyTheReader(t *testing.T) {
 			// Everything outside the reader words, their failure handling, and the
 			// crash-recovery presence key must be untouched. Normalizing the
 			// federated form back onto the single-store one is what proves it.
-			if renormalized := renormalizeFederatedCommand(federated); renormalized != single {
+			if renormalized := renormalizeFederatedCommand(federated, bd105); renormalized != single {
 				t.Errorf("%s/%s: the federated command differs from the single-store one by more than the reader, its failure clause, and the crash-recovery presence key\n federated(normalized)=%q\n      single-store=%q", shape.name, v.name, renormalized, single)
 			}
 		}

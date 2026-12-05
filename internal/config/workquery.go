@@ -38,8 +38,14 @@ type QueryTopology struct {
 	FederatedReady bool
 }
 
-// includeEphemeralReady reports whether generated ready reads may ask for the
-// wisp/ephemeral tier.
+// includeEphemeralReady reports whether generated reads may ask for the
+// wisp/ephemeral tier. It gates the ready reads AND the single-store
+// crash-recovery `bd list` read, from one predicate on purpose: the recovery
+// read must span every plane the claiming reads claim from. Under bd-1.0.5
+// semantics a claimed formula step is a no-history row of bd's wisp plane —
+// invisible to the plain list, with an `ephemeral` that reads null — so a
+// recovery read without the flag strands the very claim it exists to resume
+// (#9442).
 func (t QueryTopology) includeEphemeralReady() bool {
 	return t.Beads.UsesBD105ReadySemantics()
 }
@@ -60,7 +66,9 @@ const (
 	// It is a fifth swap site alongside the four `bd ready` ones: it reads a
 	// STATUS rather than the ready set, but it is just as blind to a claim
 	// living in a relocated class binding, which is what made a session unable
-	// to see work it already owned.
+	// to see work it already owned. Under bd-1.0.5 semantics the read carries
+	// --include-ephemeral (assignedInProgressRead): a claimed formula step is
+	// a no-history row of bd's wisp plane, which the plain list omits.
 	bdListInProgressCommand = "bd list --status in_progress"
 )
 
@@ -807,6 +815,19 @@ func servableInProgressRowsScript(limit int) string {
 // identity, with args after the assignee, bounded to limit rows. The failure
 // clause names the reader alone, whatever args the read carries.
 //
+// The single-store read spans every plane the claiming reads claim from: under
+// bd-1.0.5 semantics it carries --include-ephemeral, the ready reads' own
+// predicate (includeEphemeralReady), because a claimed formula step is stored
+// as a no-history row of bd's wisp plane. The plain list omits that plane, and
+// the step's `ephemeral` field reads null (Ephemeral=false is omitempty), so
+// the true-wisp probe behind this tier cannot match it either: without the
+// flag a restarted session drained with no_work while the claim it already
+// held stayed stranded (#9442). The flag is bd's plane-only knob — it admits
+// the wisps table and lifts no type exclusion, so infra-typed rows (message,
+// agent, role) in that plane stay hidden the way `bd list` already hides them.
+// A bd too old to register it fails this read loudly rather than letting the
+// query fall through to fresh work.
+//
 // The federated read drops mail itself (--exclude-type=message). It lists both
 // storage tiers, so it holds the session's mail wisps, and a --status read
 // applies no infra-type exclusion, unlike bd's ready path and `bd list`. The
@@ -819,6 +840,8 @@ func assignedInProgressRead(shellVar string, topo QueryTopology, args string, li
 	if topo.FederatedReady {
 		reader = gcReadyCommand + ` --status in_progress`
 		args = ` --exclude-type=` + mailMessageBeadType + args
+	} else {
+		args = bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) + args
 	}
 	return `r=$(` + reader + ` --assignee="$` + shellVar + `"` + args + ` --json --limit=` + strconv.Itoa(limit) + `)` +
 		workQueryReadFailure(reader) + `; ` +
