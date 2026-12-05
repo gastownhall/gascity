@@ -262,25 +262,41 @@ func builtinDefaultHome() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("gc-home-%d", os.Getpid()))
 }
 
-// accountHomeLookup is compile-only TDD scaffolding for account lookup.
-var accountHomeLookup func() (string, error)
+// accountHomeLookup resolves this process's account home directory from the
+// account database (passwd), not from $HOME. It is a package variable so tests
+// can pin the account; production code never reassigns it.
+var accountHomeLookup = func() (string, error) {
+	account, err := osuser.LookupId(strconv.Itoa(os.Getuid()))
+	if err != nil {
+		return "", err
+	}
+	return account.HomeDir, nil
+}
 
-// SetAccountHomeForTest is a compile-only TDD scaffold for the account fixture.
-func SetAccountHomeForTest(_ string) (restore func()) { return func() {} }
+// SetAccountHomeForTest pins the account home directory that
+// UsesIsolatedGCHomeOverride compares GC_HOME against and returns a function
+// that restores the previous lookup. Tests that call it must not run in
+// parallel and should defer the restore through t.Cleanup.
+func SetAccountHomeForTest(home string) (restore func()) {
+	prev := accountHomeLookup
+	accountHomeLookup = func() (string, error) { return home, nil }
+	return func() { accountHomeLookup = prev }
+}
 
 // accountDefaultHome returns the account's ~/.gc, read from the account
 // database rather than $HOME: a launcher that overrides HOME must still see the
-// same default home as the supervisor. When the account cannot be resolved it
-// returns builtinDefaultHome, the $HOME-derived default.
+// same default home as the supervisor. When the account cannot be resolved, or
+// its home is blank, it returns builtinDefaultHome, the $HOME-derived default.
 func accountDefaultHome() string {
-	if account, err := osuser.LookupId(strconv.Itoa(os.Getuid())); err == nil && strings.TrimSpace(account.HomeDir) != "" {
-		return filepath.Join(account.HomeDir, ".gc")
+	if home, err := accountHomeLookup(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".gc")
 	}
 	return builtinDefaultHome()
 }
 
-// UsesIsolatedGCHomeOverride reports whether GC_HOME points away from the
-// account's default ~/.gc, whatever HOME the caller was launched with.
+// UsesIsolatedGCHomeOverride reports whether GC_HOME names something other
+// than this account's default ~/.gc, whatever HOME the caller was launched
+// with. An unset or blank GC_HOME is never an override.
 func UsesIsolatedGCHomeOverride() bool {
 	gcHome := strings.TrimSpace(os.Getenv("GC_HOME"))
 	if gcHome == "" {
