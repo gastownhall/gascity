@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -333,5 +335,49 @@ func TestExplicitLegacyModeReadRunsNoProbe(t *testing.T) {
 	}
 	if probes != 0 {
 		t.Fatalf("exec probes = %d, want 0: the legacy mode read must not probe", probes)
+	}
+}
+
+// TestReconcilerV2DocPinsLegacyRetirement pins the doc half of the S1
+// inventory: engdocs/architecture/reconciler-v2.md's "Legacy retirement"
+// table carries exactly the catalog's hold IDs in order, the Summary no
+// longer calls v2 trace-only, the doctor table splits the legacy row into
+// held and deprecated, and the retired P2 skeleton's files are gone from
+// the page.
+func TestReconcilerV2DocPinsLegacyRetirement(t *testing.T) {
+	text, err := os.ReadFile(filepath.Join(repoRoot(t), "engdocs", "architecture", "reconciler-v2.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, ok := strings.Cut(string(text), "## Legacy retirement")
+	if !ok {
+		t.Fatal("the doc has no Legacy retirement section")
+	}
+	section, _, _ = strings.Cut(section, "\n## ")
+	var ids []string
+	for _, line := range strings.Split(section, "\n") {
+		if !strings.HasPrefix(line, "| ") || strings.HasPrefix(line, "| Hold") {
+			continue
+		}
+		parts := strings.Split(line, "|")
+		if len(parts) > 1 {
+			ids = append(ids, strings.Trim(strings.TrimSpace(parts[1]), "`"))
+		}
+	}
+	if !slices.Equal(ids, catalogRowIDs()) {
+		t.Errorf("doc hold IDs = %q, want the catalog's %q", ids, catalogRowIDs())
+	}
+	if summary, _, _ := strings.Cut(string(text), "## The switch"); strings.Contains(summary, "trace-only") {
+		t.Error("the Summary still calls v2 trace-only")
+	}
+	for _, gone := range []string{"internal/workqueue", "reconcile_router.go"} {
+		if strings.Contains(string(text), gone) {
+			t.Errorf("the doc still names the retired %s", gone)
+		}
+	}
+	for _, row := range []string{"| `legacy`, with a hold |", "| `legacy`, no hold |"} {
+		if !strings.Contains(string(text), row) {
+			t.Errorf("the doctor table lacks the row %q", row)
+		}
 	}
 }

@@ -361,6 +361,13 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# Reconciler v2 architecture doc pinned by //cmd/gc's legacy-retirement guard.
+filegroup(
+    name = "engdocs_reconciler_v2",
+    srcs = ["engdocs/architecture/reconciler-v2.md"],
+    visibility = ["//visibility:public"],
+)
+
 # --- repo trees (managed by tools/bazel/repo_tree.py) ---
 
 # repo_source_tree: every source package's files plus the root-level

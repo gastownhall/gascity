@@ -2786,6 +2786,7 @@ go_test(
         "//contrib:all_files",
         "//docs:reference/cli.md",
         "//docs:runbooks/split-storage-classes.md",
+        "//:engdocs_reconciler_v2",
         "//examples/bd:pack_files",
         "//examples/bd/dolt:pack_files",
         "//examples/gastown:pack_files",
