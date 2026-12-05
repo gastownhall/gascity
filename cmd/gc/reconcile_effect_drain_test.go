@@ -34,7 +34,7 @@ func admittedBeginOn(t *testing.T, meta []string, entry func(*selectionEntry), w
 		t.Fatal(err)
 	}
 	leaf := newFenceLeaf(runtime.ProfileTmux)
-	startRuntime(t, leaf.Fake, "s-gc-1", map[string]string{"GC_SESSION_ID": b.ID, "GC_INSTANCE_TOKEN": "tok-3"})
+	startRuntime(t, leaf.Fake, drainRowSessionName, map[string]string{"GC_SESSION_ID": b.ID, "GC_INSTANCE_TOKEN": "tok-3"})
 	k := rowKey{Leg: rowLeg, ID: b.ID}
 	w := &World{
 		Now: gatherNow, CityPath: t.TempDir(), Env: &reconcileEnv{SP: leaf.P, Cfg: &config.City{Agents: []config.Agent{{Name: "worker"}}}},
