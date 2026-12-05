@@ -5,6 +5,25 @@ import (
 	"testing"
 )
 
+// TmuxArgvArg escapes only a final ";", the one tmux's command parser reads
+// as a separator; a ";" anywhere else and a leading "-" are left alone.
+func TestTmuxArgvArg(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"", ""},
+		{"x", "x"},
+		{";", `\;`},
+		{"x;", `x\;`},
+		{`x\;`, `x\\;`},
+		{"x;;", `x;\;`},
+		{"a;b", "a;b"},
+		{"-x;", `-x\;`},
+	} {
+		if got := TmuxArgvArg(tc.in); got != tc.want {
+			t.Errorf("TmuxArgvArg(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 // TmuxLiteralArgs is what send-keys -l needs for tmux to type text byte for
 // byte (E5); TmuxLiteralText reads it back as tmux does and accepts nothing
 // else.
