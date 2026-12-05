@@ -267,29 +267,11 @@ func expandDrain(store beads.GraphStore, bead beads.Bead, opts ProcessOptions) (
 // Only same-root predecessors are judged; a blocker outside the workflow (or
 // not resolvable from this store) is not this workflow's verdict to read.
 func failedDrainPredecessor(store beads.GraphStore, drain beads.Bead, rootID string) (string, error) {
-	deps, err := store.DepList(drain.ID, "down")
-	if err != nil {
-		return "", fmt.Errorf("%s: listing drain predecessors: %w", drain.ID, err)
+	predecessor, found, err := failedBlockingPredecessor(store, drain, rootID, beadOutcomeFailed)
+	if err != nil || !found {
+		return "", err
 	}
-	for _, dep := range deps {
-		if dep.Type != "blocks" || dep.DependsOnID == "" || dep.DependsOnID == rootID {
-			continue
-		}
-		predecessor, err := store.Get(dep.DependsOnID)
-		if err != nil {
-			if errors.Is(err, beads.ErrNotFound) {
-				continue
-			}
-			return "", fmt.Errorf("%s: loading drain predecessor %s: %w", drain.ID, dep.DependsOnID, err)
-		}
-		if predecessor.Status != "closed" || strings.TrimSpace(predecessor.Metadata[beadmeta.RootBeadIDMetadataKey]) != rootID {
-			continue
-		}
-		if beadOutcomeFailed(predecessor) {
-			return predecessor.ID, nil
-		}
-	}
-	return "", nil
+	return predecessor.ID, nil
 }
 
 func loadOrBuildDrainManifest(store beads.GraphStore, bead beads.Bead, parentConvoyID, itemFormula string, opts ProcessOptions) (drainManifest, []beads.Bead, error) {

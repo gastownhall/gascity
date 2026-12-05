@@ -1302,6 +1302,10 @@
           "$ref": "#/$defs/MaintenanceConfig",
           "description": "Maintenance configures periodic store-maintenance loops."
         },
+        "workflows": {
+          "$ref": "#/$defs/WorkflowsConfig",
+          "description": "Workflows configures how graph workflows release the steps that need\na failed step."
+        },
         "service": {
           "items": {
             "$ref": "#/$defs/Service"
@@ -3714,6 +3718,17 @@
       "additionalProperties": false,
       "type": "object",
       "description": "WebhookVerify declares how an inbound delivery is authenticated."
+    },
+    "WorkflowsConfig": {
+      "properties": {
+        "fail_halts": {
+          "type": "boolean",
+          "description": "FailHalts makes a failed step halt the steps that need it. With it on,\na workflow step or fanout whose direct needs predecessor in the same\nworkflow closed gc.outcome=fail is closed gc.outcome=fail with\ngc.failure_reason=predecessor_failed instead of running, and\nworkflow-finalize fails the root over any terminal failed member. The\nteardown tail and the convergence controls (retry, ralph, check,\nscope-check, drain, workflow-finalize) still run. Default false: a\nclosed predecessor releases its dependents whatever its outcome."
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "description": "WorkflowsConfig holds city-wide graph workflow policy."
     },
     "Workspace": {
       "properties": {

@@ -296,6 +296,9 @@ type City struct {
 	Doctor DoctorConfig `toml:"doctor,omitempty"`
 	// Maintenance configures periodic store-maintenance loops.
 	Maintenance MaintenanceConfig `toml:"maintenance,omitempty"`
+	// Workflows configures how graph workflows release the steps that need
+	// a failed step.
+	Workflows WorkflowsConfig `toml:"workflows,omitempty"`
 	// Services declares workspace-owned HTTP services mounted on the
 	// controller edge under /svc/{name}.
 	Services []Service `toml:"service,omitempty"`
@@ -2885,6 +2888,19 @@ func (c ConvergenceConfig) MaxTotalOrDefault() int {
 		return 10
 	}
 	return c.MaxTotal
+}
+
+// WorkflowsConfig holds city-wide graph workflow policy.
+type WorkflowsConfig struct {
+	// FailHalts makes a failed step halt the steps that need it. With it on,
+	// a workflow step or fanout whose direct needs predecessor in the same
+	// workflow closed gc.outcome=fail is closed gc.outcome=fail with
+	// gc.failure_reason=predecessor_failed instead of running, and
+	// workflow-finalize fails the root over any terminal failed member. The
+	// teardown tail and the convergence controls (retry, ralph, check,
+	// scope-check, drain, workflow-finalize) still run. Default false: a
+	// closed predecessor releases its dependents whatever its outcome.
+	FailHalts bool `toml:"fail_halts,omitempty"`
 }
 
 // MaintenanceConfig groups periodic store-maintenance subsections.
