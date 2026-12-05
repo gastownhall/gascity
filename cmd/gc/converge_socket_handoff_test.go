@@ -1,0 +1,167 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net"
+	"testing"
+	"testing/synctest"
+
+	"github.com/gastownhall/gascity/internal/beads"
+)
+
+const convergeTestCreatePayload = `{"command":"create","params":{"formula":"test-formula","target":"test-agent","max_iterations":"3"}}`
+
+// convergeOverSocket runs handleConvergeSocketCmd for payload over an
+// in-memory connection and returns the single reply line it writes.
+func convergeOverSocket(t *testing.T, payload string, ch chan convergenceRequest) convergenceReply {
+	t.Helper()
+	server, client := net.Pipe()
+	defer client.Close() //nolint:errcheck // test cleanup
+	go func() {
+		handleConvergeSocketCmd(server, payload, ch)
+		server.Close() //nolint:errcheck // test cleanup
+	}()
+	line, err := bufio.NewReader(client).ReadString('\n')
+	if err != nil {
+		t.Fatalf("reading socket reply: %v", err)
+	}
+	var reply convergenceReply
+	if err := json.Unmarshal([]byte(line), &reply); err != nil {
+		t.Fatalf("decoding socket reply %q: %v", line, err)
+	}
+	return reply
+}
+
+// liveConvergenceRoots counts the convergence loop roots that are not closed.
+func liveConvergenceRoots(t *testing.T, store beads.Store) int {
+	t.Helper()
+	loops, err := store.List(beads.ListQuery{Type: "convergence"})
+	if err != nil {
+		t.Fatalf("listing convergence roots: %v", err)
+	}
+	live := 0
+	for _, b := range loops {
+		if b.Status != "closed" {
+			live++
+		}
+	}
+	return live
+}
+
+// serviceOneConvergenceRequest dequeues one request and handles it the way the
+// event loop's between-ticks arm does.
+func serviceOneConvergenceRequest(cr *CityRuntime) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req := <-cr.convergenceReqCh
+		reply := cr.safeHandleConvergenceRequest(context.Background(), req)
+		req.replyCh <- reply
+	}()
+	return done
+}
+
+// TestConvergeSocketCmdPendingTimeoutNotRun: a create that is still queued when
+// the socket reply wait expires is abandoned. The caller is told it was not
+// run, the later drain creates nothing, and a promptly serviced retry yields
+// exactly one live loop (gastownhall/gascity#8387).
+func TestConvergeSocketCmdPendingTimeoutNotRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cr, store := setupConvergenceRuntime(t)
+
+		// The event loop is inside a long tick and does not read the queue.
+		reply := convergeOverSocket(t, convergeTestCreatePayload, cr.convergenceReqCh)
+		const want = "controller did not respond in time; the request was not run"
+		if reply.Error != want || reply.Result != nil {
+			t.Fatalf("timeout reply = %+v, want error %q and no result", reply, want)
+		}
+
+		// The tick ends and drains the abandoned request.
+		cr.processConvergenceRequests(context.Background())
+		if n := liveConvergenceRoots(t, store); n != 0 {
+			t.Fatalf("live convergence roots after draining the abandoned create = %d, want 0", n)
+		}
+
+		// The caller retries; this time the event loop services it promptly.
+		done := serviceOneConvergenceRequest(cr)
+		retry := convergeOverSocket(t, convergeTestCreatePayload, cr.convergenceReqCh)
+		<-done
+		if retry.Error != "" || retry.Result == nil {
+			t.Fatalf("retry reply = %+v, want a create result", retry)
+		}
+		if n := liveConvergenceRoots(t, store); n != 1 {
+			t.Fatalf("live convergence roots after one abandoned create and one retry = %d, want 1", n)
+		}
+	})
+}
+
+// TestConvergenceHandoffIsExclusive: a request leaves pending exactly once,
+// to started or to abandoned, and a nil handoff always starts and never
+// abandons.
+func TestConvergenceHandoffIsExclusive(t *testing.T) {
+	t.Run("start first", func(t *testing.T) {
+		h := &convergenceHandoff{}
+		if !h.start() {
+			t.Fatal("start on a pending handoff = false, want true")
+		}
+		if h.abandon() {
+			t.Error("abandon after start = true, want false")
+		}
+		if h.start() {
+			t.Error("second start = true, want false")
+		}
+	})
+	t.Run("abandon first", func(t *testing.T) {
+		h := &convergenceHandoff{}
+		if !h.abandon() {
+			t.Fatal("abandon on a pending handoff = false, want true")
+		}
+		if h.start() {
+			t.Error("start after abandon = true, want false")
+		}
+		if h.abandon() {
+			t.Error("second abandon = true, want false")
+		}
+	})
+	t.Run("nil", func(t *testing.T) {
+		var h *convergenceHandoff
+		for i := 0; i < 2; i++ {
+			if !h.start() {
+				t.Errorf("start %d on a nil handoff = false, want true", i+1)
+			}
+		}
+		if h.abandon() {
+			t.Error("abandon on a nil handoff = true, want false")
+		}
+	})
+	t.Run("concurrent contenders", func(t *testing.T) {
+		const contenders = 64
+		for round := 0; round < 50; round++ {
+			h := &convergenceHandoff{}
+			release := make(chan struct{})
+			wins := make(chan bool, contenders)
+			for i := 0; i < contenders; i++ {
+				transition := h.start
+				if i%2 == 1 {
+					transition = h.abandon
+				}
+				go func() {
+					<-release
+					wins <- transition()
+				}()
+			}
+			close(release)
+			won := 0
+			for i := 0; i < contenders; i++ {
+				if <-wins {
+					won++
+				}
+			}
+			if won != 1 {
+				t.Fatalf("round %d: %d contenders won the handoff, want exactly 1", round, won)
+			}
+		}
+	})
+}
