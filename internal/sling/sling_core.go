@@ -2324,7 +2324,8 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 	// the one target, so the batch result carries the target warnings once.
 	// The counts run the live loop's per-child check, so a child the live
 	// batch would skip (already routed, or no longer open) is not counted as
-	// routed.
+	// routed, and a child it would route carries the check's warnings, as in
+	// the live loop.
 	if opts.DryRun {
 		batchResult := newTargetResult(opts, deps)
 		batchResult.DryRun = true
@@ -2343,6 +2344,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 				if skips.skip(check, &preview) {
 					continue
 				}
+				batchResult.BeadWarnings = append(batchResult.BeadWarnings, check.Warnings...)
 			}
 			routed++
 		}
