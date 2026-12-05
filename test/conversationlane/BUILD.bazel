@@ -133,38 +133,87 @@ go_test(
     ],
 )
 
+# Each target's test binary flags, from the two tables above, in one place:
+# a REALTIME_TWINS twin below runs exactly the tests its target runs.
+SOLO_ARGS = dict(
+    [
+        (
+            name,
+            ["-test.run=^(%s)$$" % tests],
+        )
+        for name, tests in INTEGRATION_SOLO_TESTS.items()
+    ] + [
+        (
+            name,
+            ["-test.run=^%s$$/^%s$$" % (test, subtest)] if subtest else [
+                "-test.run=^%s$$" % test,
+                "-test.skip=^%s$$/^(%s)$$" % (
+                    test,
+                    "|".join([s for s in parts.values() if s]),
+                ),
+            ],
+        )
+        for test, parts in INTEGRATION_SOLO_SPLIT_TESTS.items()
+        for name, subtest in parts.items()
+    ],
+)
+
 # The integration build's other five targets (INTEGRATION_SOLO_TESTS and
 # INTEGRATION_SOLO_SPLIT_TESTS above).
 [go_variant_test(
     name = name,
     size = "large",
-    args = ["-test.run=^(%s)$$" % tests],
+    args = args,
     tags = ["manual"],
     test = ":conversationlane_test",
-) for name, tests in INTEGRATION_SOLO_TESTS.items()]
-
-[go_variant_test(
-    name = name,
-    size = "large",
-    args = ["-test.run=^%s$$/^%s$$" % (test, subtest)] if subtest else [
-        "-test.run=^%s$$" % test,
-        "-test.skip=^%s$$/^(%s)$$" % (
-            test,
-            "|".join([s for s in parts.values() if s]),
-        ),
-    ],
-    tags = ["manual"],
-    test = ":conversationlane_test",
-) for test, parts in INTEGRATION_SOLO_SPLIT_TESTS.items() for name, subtest in parts.items()]
+) for name, args in SOLO_ARGS.items()]
 
 test_suite(
     name = "conversationlane_integration_solo_tests",
     tags = ["manual"],
-    tests = [":" + name for name in INTEGRATION_SOLO_TESTS] + [
-        ":" + name
-        for parts in INTEGRATION_SOLO_SPLIT_TESTS.values()
-        for name in parts
-    ],
+    tests = [":" + name for name in SOLO_ARGS],
+)
+
+# Nightly twins of the targets whose cells wait out the controller's 2 min
+# lane lease (opjournal.DefaultLeaseTTL plus skew): the X2 host matrix's two
+# store arms and X8. Each runs its target's SOLO_ARGS in the same binary and
+# sets no env, so it runs at the production lease whatever its target's env
+# says. Today the targets run at the production lease too; a later change
+# may shorten the lease on the pull-request targets only, and these twins
+# keep the real timers covered. X12 has no twin: it stays at real time on
+# pull requests.
+#
+# bazel.yml's integration-packages-realtime lane runs
+# :conversationlane_realtime_tests on the nightly schedule, on every dispatch
+# (RC Gate's included) and on fresh runs, never on a pull request, merge
+# group or push. Run them by hand with
+#
+#   bazel test --config=ci --config=integration-packages \
+#     //test/conversationlane:conversationlane_realtime_tests
+#
+# The suite's name must not end in _integration_solo_tests:
+# tools/bazel/integration_suite.py adds every suite so named to
+# //test:integration_packages, which would run the twins on every pull
+# request beside their targets. scripts/conversationlane_targets_test.go
+# (TestConversationLaneRealtimeTwins) keeps this so.
+REALTIME_TWINS = {
+    "conversationlane_x2_host_realtime_test": "conversationlane_x2_host_test",
+    "conversationlane_x2_host_sqlite_realtime_test": "conversationlane_x2_host_sqlite_test",
+    "conversationlane_x8_ladder_realtime_test": "conversationlane_x8_ladder_test",
+}
+
+[go_variant_test(
+    name = name,
+    size = "large",
+    args = SOLO_ARGS[target],
+    tags = ["manual"],
+    test = ":conversationlane_test",
+) for name, target in REALTIME_TWINS.items()]
+
+test_suite(
+    name = "conversationlane_realtime_tests",
+    tags = ["manual"],
+    tests = [":" + name for name in REALTIME_TWINS],
 )
 
 # X12's evidence (DES-O0API §15 OJ-8, G-X12) in two parts: the matrix part
