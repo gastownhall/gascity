@@ -981,7 +981,12 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		if hookClaimWorkflowStop(candidate, claimActor, opts, ops, dir, stderr) {
 			continue
 		}
-		// Each CAS mints its own reserved budget after the fence above, so the
+		// F-B: fence the CAS start itself; the stop gate above runs on its own
+		// budget and may have carried the invocation past the window.
+		if ops.claimWindowSpent() {
+			return refuseExpiredHookClaimWindow(candidate.ID, ops, stderr)
+		}
+		// Each CAS mints its own reserved budget after the fences above, so the
 		// stop gate's reads and earlier candidates cannot spend it (#9178).
 		claimCtx, cancelClaim := ops.claimMutationContext()
 		if claimCtx.Err() != nil { // only reachable with a non-positive configured budget
@@ -1194,7 +1199,12 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		if hookClaimWorkflowStop(candidate, opts.Assignee, opts, ops, dir, stderr) {
 			continue
 		}
-		// Each CAS mints its own reserved budget after the fence above, so the
+		// F-B: fence the CAS start itself; the stop gate above runs on its own
+		// budget and may have carried the invocation past the window.
+		if ops.claimWindowSpent() {
+			return refuseExpiredHookClaimWindow(candidate.ID, ops, stderr)
+		}
+		// Each CAS mints its own reserved budget after the fences above, so the
 		// stop gate's reads, a reclaim, and earlier candidates cannot spend it
 		// (#9178).
 		claimCtx, cancelClaim := ops.claimMutationContext()

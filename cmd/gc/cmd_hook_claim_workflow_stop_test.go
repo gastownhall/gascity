@@ -721,3 +721,92 @@ func TestHookClaimWorkflowRecheckDoesNotSpendTheLandingWindow(t *testing.T) {
 		}
 	}
 }
+
+// TestHookClaimFencesTheCASStartAfterTheStopGate pins that the claim window
+// fences when a claim may START, including when the stop gate is what carried
+// the invocation past it. The gate bounds its own reads, so a gate slow enough
+// to outrun the window must not hand a full-budget CAS a start after the
+// window closed: no CAS runs, the refusal is the spent-window one, and the
+// bead is left exactly as it was.
+func TestHookClaimFencesTheCASStartAfterTheStopGate(t *testing.T) {
+	const window = time.Minute
+	for _, tier := range []struct {
+		name     string
+		assignee string
+	}{
+		{name: "routed"},
+		{name: "ready assignment", assignee: "worker-1"},
+	} {
+		t.Run(tier.name, func(t *testing.T) {
+			f := newHookWorkflowStopFixture(t)
+			liveRoot := f.root("do-work", "")
+			live := f.step("implement", liveRoot.ID, nil)
+			if tier.assignee != "" {
+				assignee := tier.assignee
+				if err := f.store.Update(live.ID, beads.UpdateOpts{Assignee: &assignee}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.served = []string{live.ID}
+
+			invokedAt := time.Date(2026, 12, 5, 8, 0, 0, 0, time.UTC)
+			clock := invokedAt
+			claimRan := false
+			drainAcked := false
+			var expired []hookClaimWindowExpiry
+			ops := f.ops()
+			ops.Now = func() time.Time { return clock }
+			ops.InvokedAt = invokedAt
+			ops.ClaimWindow = window
+			ops.EmitClaimWindowExpired = func(e hookClaimWindowExpiry) { expired = append(expired, e) }
+			baseClaim := ops.Claim
+			ops.Claim = func(ctx context.Context, dir string, env []string, id, assignee string) (beads.Bead, bool, error) {
+				claimRan = true
+				return baseClaim(ctx, dir, env, id, assignee)
+			}
+			ops.WorkflowStore = func(context.Context, string, []string, string, string) beads.Store {
+				return slowWorkflowStore{Store: f.store, charge: func() {
+					// One ancestry read slow enough to carry the invocation a
+					// second past the whole claim window.
+					clock = invokedAt.Add(window + time.Second)
+				}}
+			}
+			baseAck := ops.DrainAck
+			ops.DrainAck = func(w io.Writer) error {
+				drainAcked = true
+				return baseAck(w)
+			}
+
+			var stdout, stderr bytes.Buffer
+			code := doHookClaim("query", t.TempDir(), hookClaimOptions{
+				Assignee:           "worker-1",
+				IdentityCandidates: []string{"worker-1"},
+				RouteTargets:       []string{"worker"},
+				DrainAck:           true,
+				JSON:               true,
+			}, ops, &stdout, &stderr)
+
+			if code != 1 {
+				t.Fatalf("claim = %d, want 1: a CAS may not start once the window is spent; stdout=%q stderr=%s", code, stdout.String(), stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "claim window is spent") {
+				t.Fatalf("stderr = %q, want the spent-window refusal", stderr.String())
+			}
+			if len(expired) != 1 || expired[0].BeadID != live.ID {
+				t.Fatalf("claim_window_expired events = %+v, want exactly one for %s", expired, live.ID)
+			}
+			if claimRan {
+				t.Fatal("the claim CAS ran although the window was spent before it started")
+			}
+			if drainAcked {
+				t.Fatal("a spent-window refusal must not acknowledge the session's drain")
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("stdout = %q, want no drain record: a spent window is not an idle store", stdout.String())
+			}
+			if got := f.get(live.ID); got.Status != "open" || got.Assignee != tier.assignee {
+				t.Fatalf("live step = status %q assignee %q, want left open with its %q assignee untouched", got.Status, got.Assignee, tier.assignee)
+			}
+		})
+	}
+}
