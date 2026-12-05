@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/config"
@@ -99,4 +103,60 @@ func TestCmdSuspendResumeDirectWriteWakesController(t *testing.T) {
 	if suspensionstate.IsCitySuspended(st) {
 		t.Fatal("city still suspended after gc resume")
 	}
+}
+
+// TestFinishDirectCitySuspensionOutcomes pins the outcome table of
+// finishDirectCitySuspension: a controller wake that finds no controller
+// (missing socket, refused connection) is silent, and any other wake
+// failure still exits 0 — the suspension is already saved — with a stderr
+// warning naming the failure and gc reload. A failed mutation's code is
+// returned unchanged and never wakes.
+func TestFinishDirectCitySuspensionOutcomes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		err        error
+		want       int
+		wantStderr string
+	}{
+		{name: "awake controller", err: nil, want: 0},
+		{name: "missing socket", err: controllerCommandError{op: "connecting to controller", err: fmt.Errorf("%w (is the controller running?)", &net.OpError{Op: "dial", Net: "unix", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ENOENT}}), unavailable: true}, want: 0},
+		{name: "stale socket", err: controllerCommandError{op: "connecting to controller", err: syscall.ECONNREFUSED, unavailable: true}, want: 0},
+		{name: "unresponsive", err: errControllerUnresponsive, want: 0, wantStderr: "run gc reload to apply now"},
+		{name: "unavailable", err: errControllerUnavailable, want: 0, wantStderr: "run gc reload to apply now"},
+		{name: "dial timeout", err: controllerCommandError{op: "connecting to controller", err: os.ErrDeadlineExceeded, unavailable: true}, want: 0, wantStderr: "run gc reload to apply now"},
+		{name: "generic", err: errors.New("socket misbehaved"), want: 0, wantStderr: "socket misbehaved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := citySuspensionWakeHook
+			t.Cleanup(func() { citySuspensionWakeHook = orig })
+			citySuspensionWakeHook = func(string) error { return tc.err }
+			var stderr bytes.Buffer
+			if code := finishDirectCitySuspension(t.TempDir(), "gc suspend", 0, &stderr); code != tc.want {
+				t.Fatalf("finishDirectCitySuspension = %d, want %d; stderr=%q", code, tc.want, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantStderr) {
+				t.Fatalf("stderr = %q, want %q", stderr.String(), tc.wantStderr)
+			}
+			if tc.wantStderr == "" && stderr.Len() > 0 {
+				t.Fatalf("stderr = %q, want empty", stderr.String())
+			}
+		})
+	}
+
+	t.Run("failed mutation skips wake", func(t *testing.T) {
+		orig := citySuspensionWakeHook
+		t.Cleanup(func() { citySuspensionWakeHook = orig })
+		called := false
+		citySuspensionWakeHook = func(string) error { called = true; return nil }
+		var stderr bytes.Buffer
+		if code := finishDirectCitySuspension(t.TempDir(), "gc suspend", 1, &stderr); code != 1 {
+			t.Fatalf("finishDirectCitySuspension = %d, want the incoming failure code 1", code)
+		}
+		if called {
+			t.Fatal("wake hook called for a failed mutation")
+		}
+		if stderr.Len() > 0 {
+			t.Fatalf("stderr = %q, want empty", stderr.String())
+		}
+	})
 }
