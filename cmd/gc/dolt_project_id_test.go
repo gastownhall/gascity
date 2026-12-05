@@ -643,11 +643,11 @@ func TestProjectIdentityL3AdapterContractAndManagedComposition(t *testing.T) {
 // a project_id and is reachable by the non-root account cityuser (password
 // citypass) as well as by a passwordless root. It clears every ambient source
 // of Dolt credentials so a test names the one it wants.
-func startCityUserDoltServer(t *testing.T) (port string, cleanup func()) {
+func startCityUserDoltServer(t *testing.T, extraQueries ...string) (port string, cleanup func()) {
 	t.Helper()
 	// Creating any account makes Dolt persist its privileges, which drops the
 	// implicit passwordless root, so root is created explicitly too.
-	queries := append(seedDatabaseProjectIDQueries("p-real"),
+	queries := append(append(seedDatabaseProjectIDQueries("p-real"), extraQueries...),
 		"CREATE USER 'root'@'%'",
 		"GRANT ALL ON *.* TO 'root'@'%'",
 		"CREATE USER 'cityuser'@'%' IDENTIFIED BY 'citypass'",

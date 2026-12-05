@@ -1912,3 +1912,73 @@ func TestSnapshotRigEndpointFilesRestoresSymlinkedCityToml(t *testing.T) {
 		t.Fatalf("repo city.toml = %q, want restored original %q", restored, original)
 	}
 }
+
+const verifyIssuesTableQuery = "CREATE TABLE IF NOT EXISTS issues (id VARCHAR(255) PRIMARY KEY)"
+
+// With no --user and no recorded dolt.user, the endpoint is verified as the
+// account GC_DOLT_USER names: the one the connections that follow will use. The
+// password comes from the scope's own .beads/.env, as it always has.
+func TestVerifyExternalDoltEndpointUsesGCDoltUserWhenNoUserIsRecorded(t *testing.T) {
+	skipSlowCmdGCTest(t, "requires a managed external dolt endpoint; run make test-cmd-gc-process for full coverage")
+	cityDir := t.TempDir()
+	writeProjectIDMetadataFile(t, cityDir, "p-real")
+	port, cleanup := startCityUserDoltServer(t, verifyIssuesTableQuery)
+	defer cleanup()
+	writeScopeDoltPassword(t, cityDir, "citypass")
+	t.Setenv("GC_DOLT_USER", "cityuser")
+
+	err := verifyExternalDoltEndpoint(contract.ConfigState{
+		IssuePrefix:    "gc",
+		EndpointOrigin: contract.EndpointOriginCityCanonical,
+		EndpointStatus: contract.EndpointStatusVerified,
+		DoltHost:       "127.0.0.1",
+		DoltPort:       port,
+	}, cityDir, cityDir)
+	if err != nil {
+		t.Fatalf("verifyExternalDoltEndpoint as GC_DOLT_USER=cityuser: %v", err)
+	}
+}
+
+// An explicit account outranks the environment for the verification: it is the
+// account about to be recorded, so it is the one that has to work.
+func TestVerifyExternalDoltEndpointPrefersTheExplicitUserOverTheEnvironment(t *testing.T) {
+	skipSlowCmdGCTest(t, "requires a managed external dolt endpoint; run make test-cmd-gc-process for full coverage")
+	cityDir := t.TempDir()
+	writeProjectIDMetadataFile(t, cityDir, "p-real")
+	port, cleanup := startCityUserDoltServer(t, verifyIssuesTableQuery)
+	defer cleanup()
+	writeScopeDoltPassword(t, cityDir, "citypass")
+	t.Setenv("GC_DOLT_USER", "nobody")
+
+	err := verifyExternalDoltEndpoint(contract.ConfigState{
+		IssuePrefix:    "gc",
+		EndpointOrigin: contract.EndpointOriginCityCanonical,
+		EndpointStatus: contract.EndpointStatusVerified,
+		DoltHost:       "127.0.0.1",
+		DoltPort:       port,
+		DoltUser:       "cityuser",
+	}, cityDir, cityDir)
+	if err != nil {
+		t.Fatalf("verifyExternalDoltEndpoint with an explicit cityuser: %v", err)
+	}
+}
+
+// Nothing configured is still root.
+func TestVerifyExternalDoltEndpointFallsBackToRootWhenNothingIsConfigured(t *testing.T) {
+	skipSlowCmdGCTest(t, "requires a managed external dolt endpoint; run make test-cmd-gc-process for full coverage")
+	cityDir := t.TempDir()
+	writeProjectIDMetadataFile(t, cityDir, "p-real")
+	port, cleanup := startCityUserDoltServer(t, verifyIssuesTableQuery)
+	defer cleanup()
+
+	err := verifyExternalDoltEndpoint(contract.ConfigState{
+		IssuePrefix:    "gc",
+		EndpointOrigin: contract.EndpointOriginCityCanonical,
+		EndpointStatus: contract.EndpointStatusVerified,
+		DoltHost:       "127.0.0.1",
+		DoltPort:       port,
+	}, cityDir, cityDir)
+	if err != nil {
+		t.Fatalf("verifyExternalDoltEndpoint as root: %v", err)
+	}
+}
