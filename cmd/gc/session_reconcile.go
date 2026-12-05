@@ -14,7 +14,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"maps"
 	"os"
@@ -748,15 +747,34 @@ func rateLimitQuarantineUntil(sessionID string, now time.Time) time.Time {
 // (key, now) with FNV-1a, the idiom of deterministicMaxSessionAgeOffset: stable
 // for one session and tick, different across sessions, with no shared RNG.
 // spread <= 0 returns 0.
+//
+// admit is //gc:pure and reaches this through rateLimitQuarantine, so the hash
+// is computed inline: a Write on a hash.Hash64 is an io.Writer call, which
+// v2purity resolves to every Write in scope. The bytes hashed and the result
+// are those of fnv.New64a over key, 0, now.UTC().Format(time.RFC3339Nano).
 func deterministicFullJitter(key string, now time.Time, spread time.Duration) time.Duration {
 	if spread <= 0 {
 		return 0
 	}
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(key))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(now.UTC().Format(time.RFC3339Nano)))
-	return time.Duration(h.Sum64() % uint64(spread))
+	h := fnv64aString(fnv64aOffset, key)
+	h = fnv64aString(h, "\x00")
+	h = fnv64aString(h, now.UTC().Format(time.RFC3339Nano))
+	return time.Duration(h % uint64(spread))
+}
+
+// FNV-1a 64-bit parameters (hash/fnv).
+const (
+	fnv64aOffset uint64 = 14695981039346656037
+	fnv64aPrime  uint64 = 1099511628211
+)
+
+// fnv64aString folds s into the FNV-1a 64-bit state h.
+func fnv64aString(h uint64, s string) uint64 {
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= fnv64aPrime
+	}
+	return h
 }
 
 // providerTerminalErrorPatch is the terminal-provider-error health/sleep

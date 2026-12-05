@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"hash/fnv"
 	"testing"
 	"time"
 
@@ -140,6 +141,35 @@ func rateLimitQuarantineAt(t *testing.T, id string, now time.Time) time.Time {
 		t.Fatalf("%s: quarantined_until %q: %v", id, class.Get("quarantined_until"), err)
 	}
 	return until
+}
+
+// TestDeterministicFullJitterIsFNV1a pins the inline hash admit's purity needs
+// (v2purity: a hash.Hash64 Write is an io.Writer call) to hash/fnv's FNV-1a over
+// key, 0 and the RFC3339Nano tick, so every offset is the one fnv.New64a gives.
+func TestDeterministicFullJitterIsFNV1a(t *testing.T) {
+	ticks := []time.Time{
+		time.Date(2026, 6, 9, 21, 39, 0, 0, time.UTC),
+		time.Date(2026, 12, 5, 3, 45, 23, 123456789, time.FixedZone("x", -5*3600)),
+	}
+	for _, key := range []string{"", "gc-1", "gc-2", "gc-sess-\u00e9\x00z"} {
+		for _, now := range ticks {
+			h := fnv.New64a()
+			_, _ = h.Write([]byte(key))
+			_, _ = h.Write([]byte{0})
+			_, _ = h.Write([]byte(now.UTC().Format(time.RFC3339Nano)))
+			sum := h.Sum64()
+			for _, spread := range []time.Duration{1, 7 * time.Second, rateLimitQuarantineJitter, time.Duration(1<<63 - 1)} {
+				if got, want := deterministicFullJitter(key, now, spread), time.Duration(sum%uint64(spread)); got != want {
+					t.Errorf("deterministicFullJitter(%q, %s, %s) = %s, want %s (fnv.New64a)", key, now.Format(time.RFC3339Nano), spread, got, want)
+				}
+			}
+		}
+	}
+	for _, spread := range []time.Duration{0, -time.Second} {
+		if got := deterministicFullJitter("gc-1", ticks[0], spread); got != 0 {
+			t.Errorf("deterministicFullJitter spread %s = %s, want 0", spread, got)
+		}
+	}
 }
 
 func TestCheckStability_RateLimitPendingCreateClearsStartedAt(t *testing.T) {
