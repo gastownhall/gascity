@@ -631,3 +631,127 @@ func TestPrimeHookCityCwdOutsideRigsMismatch(t *testing.T) {
 		})
 	}
 }
+
+// TestPrimeHookIdentityGuardNoOpCases covers AC-7: the rows where the guard
+// must have no opinion — no cwd in the payload, a cwd outside the city and
+// its rigs, no self-dir signal in the environment, an unresolvable or
+// unloadable city — plus the explicit gc prime invocation, which never runs
+// the guard. Behavior in every row is unchanged from before the guard
+// existed (non-regression criteria).
+func TestPrimeHookIdentityGuardNoOpCases(t *testing.T) {
+	t.Run("payload without a cwd primes normally", func(t *testing.T) {
+		f := newPrimeHookIdentityFixture(t)
+		t.Setenv("GC_DIR", filepath.Join(f.rigA, "work"))
+		t.Setenv("GC_HOOK_EVENT_NAME", "SessionStart")
+		withPrimeHookStdinPayload(t, `{"session_id":"prov-b"}`)
+		var stdout, stderr bytes.Buffer
+		context := decodePrimeHookCodexContext(t, &stdout, &stderr)
+		if !strings.Contains(context, "GUARD-CITY-WORKER-PROMPT") || !strings.Contains(context, "[guard-city]") {
+			t.Fatalf("additionalContext = %q, want the beacon and role prompt", context)
+		}
+		if strings.Contains(stderr.String(), "identity mismatch") {
+			t.Fatalf("stderr = %q, want no mismatch without a payload cwd", stderr.String())
+		}
+	})
+	t.Run("cwd outside the city and its rigs primes normally", func(t *testing.T) {
+		f := newPrimeHookIdentityFixture(t)
+		t.Setenv("GC_DIR", filepath.Join(f.rigA, "work"))
+		t.Setenv("GC_HOOK_EVENT_NAME", "SessionStart")
+		withPrimeHookStdinPayload(t, primeHookIdentityPayload(t, filepath.Join(t.TempDir(), "elsewhere")))
+		var stdout, stderr bytes.Buffer
+		context := decodePrimeHookCodexContext(t, &stdout, &stderr)
+		if !strings.Contains(context, "GUARD-CITY-WORKER-PROMPT") {
+			t.Fatalf("additionalContext = %q, want the role prompt", context)
+		}
+		if strings.Contains(stderr.String(), "identity mismatch") {
+			t.Fatalf("stderr = %q, want no mismatch for a cwd outside every root", stderr.String())
+		}
+	})
+	t.Run("no self-dir signal leaves the guard permissive", func(t *testing.T) {
+		// Neither GC_DIR nor GC_RIG_ROOT is set (the fixture clears both),
+		// so the environment offers no self scope to compare the cwd
+		// against. Documented permissive gap: identity pinning is opt-in
+		// through the launch template's environment.
+		f := newPrimeHookIdentityFixture(t)
+		t.Setenv("GC_HOOK_EVENT_NAME", "SessionStart")
+		withPrimeHookStdinPayload(t, primeHookIdentityPayload(t, filepath.Join(f.rigB, "work")))
+		var stdout, stderr bytes.Buffer
+		context := decodePrimeHookCodexContext(t, &stdout, &stderr)
+		if !strings.Contains(context, "GUARD-CITY-WORKER-PROMPT") {
+			t.Fatalf("additionalContext = %q, want the role prompt", context)
+		}
+		if strings.Contains(stderr.String(), "identity mismatch") {
+			t.Fatalf("stderr = %q, want no mismatch without a self-dir signal", stderr.String())
+		}
+	})
+	t.Run("explicit gc prime without --hook ignores the payload cwd", func(t *testing.T) {
+		f := newPrimeHookIdentityFixture(t)
+		t.Setenv("GC_DIR", filepath.Join(f.rigA, "work"))
+		withPrimeHookStdinPayload(t, primeHookIdentityPayload(t, filepath.Join(f.rigB, "work")))
+		var stdout, stderr bytes.Buffer
+		code := doPrimeWithHookFormat(nil, &stdout, &stderr, false, hookOutputFormatCodex, false)
+		if code != 0 {
+			t.Fatalf("doPrimeWithHookFormat(hookMode=false) = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "GUARD-CITY-WORKER-PROMPT") {
+			t.Fatalf("stdout = %q, want the role prompt printed for an explicit prime", stdout.String())
+		}
+		if strings.Contains(stderr.String(), "identity mismatch") {
+			t.Fatalf("stderr = %q, want no mismatch outside hook mode", stderr.String())
+		}
+	})
+	for _, tc := range []struct {
+		name      string
+		breakCity func(t *testing.T, f *primeHookIdentityFixture)
+	}{
+		{name: "unresolvable city", breakCity: func(t *testing.T, _ *primeHookIdentityFixture) {
+			// Drop the env pin and point the self dir at a tree with no
+			// city above it (below the test ceiling), so both the guard's
+			// and the prime flow's city resolution fail.
+			t.Setenv("GC_CITY", "")
+			nowhere := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(nowhere, "work"), 0o755); err != nil {
+				t.Fatalf("MkdirAll(%s): %v", nowhere, err)
+			}
+			t.Setenv("GC_DIR", filepath.Join(nowhere, "work"))
+		}},
+		{name: "unloadable city", breakCity: func(t *testing.T, f *primeHookIdentityFixture) {
+			writePrimeHookIdentityFile(t, filepath.Join(f.cityDir, "city.toml"), "not [ valid toml")
+		}},
+	} {
+		t.Run(tc.name+" changes nothing", func(t *testing.T) {
+			run := func(withCwd bool) (int, string, string, string, string) {
+				f := newPrimeHookIdentityFixture(t)
+				t.Setenv("GC_DIR", filepath.Join(f.rigA, "work"))
+				t.Setenv("GC_HOOK_EVENT_NAME", "SessionStart")
+				tc.breakCity(t, f)
+				payload := map[string]string{"session_id": "prov-b"}
+				if withCwd {
+					payload["cwd"] = filepath.Join(f.rigB, "work")
+				}
+				raw, err := json.Marshal(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				withPrimeHookStdinPayload(t, string(raw))
+				var stdout, stderr bytes.Buffer
+				code := doPrimeWithHookFormat(nil, &stdout, &stderr, true, hookOutputFormatCodex, false)
+				return code, stdout.String(), stderr.String(), f.cityDir, os.Getenv("GC_DIR")
+			}
+			norm := func(out, cityDir, selfDir string) string {
+				return strings.ReplaceAll(primeHookNormalizeHookOutput(out, cityDir), selfDir, "<self>")
+			}
+			withCode, withOut, withErr, withCity, withSelf := run(true)
+			withoutCode, withoutOut, withoutErr, withoutCity, withoutSelf := run(false)
+			if withCode != withoutCode {
+				t.Fatalf("exit code = %d with cwd vs %d without; the broken city must fail identically", withCode, withoutCode)
+			}
+			if got, want := norm(withOut, withCity, withSelf), norm(withoutOut, withoutCity, withoutSelf); got != want {
+				t.Fatalf("stdout with cwd differs from without:\nwith:    %q\nwithout: %q", got, want)
+			}
+			if got, want := norm(withErr, withCity, withSelf), norm(withoutErr, withoutCity, withoutSelf); got != want {
+				t.Fatalf("stderr with cwd differs from without:\nwith:    %q\nwithout: %q", got, want)
+			}
+		})
+	}
+}
