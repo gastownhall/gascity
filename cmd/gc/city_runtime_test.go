@@ -2834,6 +2834,8 @@ type blockingExecRun struct {
 	started     chan struct{}
 	release     chan struct{}
 	releaseOnce sync.Once
+	// panicOnRelease makes a released run panic instead of returning.
+	panicOnRelease bool
 }
 
 func newBlockingExecRun() *blockingExecRun {
@@ -2848,6 +2850,9 @@ func (r *blockingExecRun) run(ctx context.Context, _, _ string, _ []string) ([]b
 	}
 	select {
 	case <-r.release:
+		if r.panicOnRelease {
+			panic("exec run boom")
+		}
 		return []byte("ok\n"), nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -2993,6 +2998,92 @@ func testWatchdogSkipsInFlightDispatch(t *testing.T, read staleTrackingRead, reb
 	}
 	if n := execRun.starts.Load(); n != 1 {
 		t.Errorf("exec starts after the next due tick = %d, want 1", n)
+	}
+}
+
+// armedCloseAllStore fails every CloseAll while armed.
+type armedCloseAllStore struct {
+	beads.Store
+	armed atomic.Bool
+}
+
+func (s *armedCloseAllStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
+	if s.armed.Load() {
+		return 0, fmt.Errorf("close refused while armed")
+	}
+	return s.Store.CloseAll(ids, metadata)
+}
+
+// TestOrderTrackingSweepWatchdogClosesTrackingOfAFinishedDispatch pins that the
+// in-flight skip ends when the dispatch does: a dispatch that returned, or
+// panicked, after its own tracking-bead close failed leaves the bead open, and
+// the watchdog still closes it at the stale window.
+func TestOrderTrackingSweepWatchdogClosesTrackingOfAFinishedDispatch(t *testing.T) {
+	endings := []struct {
+		name  string
+		panic bool
+	}{
+		{name: "returned"},
+		{name: "panicked", panic: true},
+	}
+	for _, pass := range staleWatchdogPasses {
+		for _, ending := range endings {
+			t.Run(pass.name+"/"+ending.name, func(t *testing.T) {
+				store := &armedCloseAllStore{Store: beads.NewMemStore()}
+				execRun := newBlockingExecRun()
+				execRun.panicOnRelease = ending.panic
+				od := buildOrderDispatcherFromListExec([]orders.Order{longExecOrder()}, store, nil, execRun.run, nil)
+				if od == nil {
+					t.Fatal("expected non-nil dispatcher")
+				}
+				cr := newInFlightWatchdogRuntime(t, store, od, execRun)
+
+				od.dispatch(context.Background(), cr.cityPath, time.Now())
+				execRun.waitStart(t)
+				running := trackingBeads(t, store, "order-run:long-exec")
+				if len(running) != 1 {
+					t.Fatalf("tracking beads after the dispatch = %d, want 1", len(running))
+				}
+				id := running[0].ID
+				stale := running[0].CreatedAt.Add(orderTrackingSweepWatchdogStaleAfter + time.Second)
+
+				store.armed.Store(true)
+				execRun.releaseRuns()
+				drainCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				drained := od.drain(drainCtx)
+				cancel()
+				store.armed.Store(false)
+				if !drained {
+					t.Fatal("drain after the run ended = false, want true")
+				}
+				if od.(*memoryOrderDispatcher).runInFlight(id) {
+					t.Fatalf("runInFlight(%s) after the dispatch finished = true, want false", id)
+				}
+				if cr.orderRunInFlight(id) {
+					t.Fatalf("orderRunInFlight(%s) after the dispatch finished = true, want false", id)
+				}
+				got, err := store.Get(id)
+				if err != nil {
+					t.Fatalf("Get(%s): %v", id, err)
+				}
+				if got.Status == "closed" {
+					t.Fatalf("tracking bead %s = closed after its close was refused; the fixture no longer leaves it open", id)
+				}
+
+				runStaleWatchdogPass(cr, pass.read, stale)
+
+				got, err = store.Get(id)
+				if err != nil {
+					t.Fatalf("Get(%s): %v", id, err)
+				}
+				if got.Status != "closed" {
+					t.Errorf("tracking bead %s of the finished dispatch = %q after the watchdog pass, want closed", id, got.Status)
+				}
+				if by := got.Metadata["order_tracking_sweep_by"]; by != orderTrackingWatchdogMetadataInitiator {
+					t.Errorf("tracking bead %s order_tracking_sweep_by = %q, want %q", id, by, orderTrackingWatchdogMetadataInitiator)
+				}
+			})
+		}
 	}
 }
 
