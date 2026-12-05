@@ -889,3 +889,32 @@ func TestRunStartDriftCheck_UnreadableRegistryRefusesRestart(t *testing.T) {
 		t.Errorf("stderr missing the registry error:\n%s", stderr.String())
 	}
 }
+
+// TestRunStartDriftCheck_RestartsWhenTargetIsOnlyRegisteredCity pins that a
+// single-city host keeps today's drift auto-restart: the target's own
+// registration does not count as another city on the supervisor.
+func TestRunStartDriftCheck_RestartsWhenTargetIsOnlyRegisteredCity(t *testing.T) {
+	cityPath, setCommit := driftCheckEnv(t, "old-build-id")
+	setCommit("new-build-id")
+
+	oldDry, oldNoAR := dryRunMode, noAutoRestartMode
+	dryRunMode, noAutoRestartMode = false, false
+	t.Cleanup(func() { dryRunMode, noAutoRestartMode = oldDry, oldNoAR })
+
+	if err := supervisor.NewRegistry(supervisor.RegistryPath()).Register(cityPath, "target"); err != nil {
+		t.Fatalf("registering target city: %v", err)
+	}
+	killed, spawned, _ := countingRestartHelpers(t)
+
+	var stdout, stderr bytes.Buffer
+	exitCode, cont := runStartDriftCheck(cityPath, &stdout, &stderr)
+	if exitCode != 0 || !cont {
+		t.Fatalf("runStartDriftCheck = (%d, %v), want (0, true)\nstderr:\n%s", exitCode, cont, stderr.String())
+	}
+	if *killed != 1 || *spawned != 1 {
+		t.Fatalf("restart calls kill=%d spawn=%d, want 1 and 1 for a single-city host", *killed, *spawned)
+	}
+	if !strings.Contains(stdout.String(), "Restarting supervisor (direct)...") {
+		t.Errorf("stdout missing the restart line:\n%s", stdout.String())
+	}
+}
