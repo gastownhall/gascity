@@ -2049,3 +2049,73 @@ func TestConvergeSocketCmdStartedRequestMayStillComplete(t *testing.T) {
 		}
 	})
 }
+
+// TestConvergeSocketCmdRepliesBeforeDeadline: a request the event loop
+// services promptly returns its actual result — or its actual handler error
+// — before the reply deadline, unchanged by the handoff machinery
+// (gastownhall/gascity#8387).
+func TestConvergeSocketCmdRepliesBeforeDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cr, store := setupConvergenceRuntime(t)
+
+		service := func(payload string) (convergenceReply, time.Duration) {
+			t.Helper()
+			start := time.Now()
+			server, client := net.Pipe()
+			defer client.Close() //nolint:errcheck
+			go func() {
+				handleConvergeSocketCmd(server, payload, cr.convergenceReqCh)
+				server.Close() //nolint:errcheck
+			}()
+			// The request is enqueued and the socket handler parked on its
+			// reply wait before the event loop services it.
+			synctest.Wait()
+			cr.processConvergenceRequests(context.Background())
+			line, err := bufio.NewReader(client).ReadString('\n')
+			if err != nil {
+				t.Fatalf("reading reply: %v", err)
+			}
+			var reply convergenceReply
+			if err := json.Unmarshal([]byte(line), &reply); err != nil {
+				t.Fatalf("decoding reply %q: %v", line, err)
+			}
+			return reply, time.Since(start)
+		}
+
+		// A promptly serviced create returns its result well before the
+		// deadline, and the loop it reports exists.
+		created, elapsed := service(`{"command":"create","params":{"formula":"test-formula","target":"test-agent","max_iterations":"3"}}`)
+		if created.Error != "" {
+			t.Fatalf("prompt create failed: %q", created.Error)
+		}
+		if len(created.Result) == 0 {
+			t.Fatal("prompt create returned no result")
+		}
+		if elapsed >= convergeReplyTimeout {
+			t.Fatalf("prompt create replied after %v, want before the %v deadline", elapsed, convergeReplyTimeout)
+		}
+		loops, err := store.List(beads.ListQuery{Type: "convergence"})
+		if err != nil {
+			t.Fatalf("listing loops: %v", err)
+		}
+		if len(loops) != 1 {
+			t.Fatalf("%d loops after the prompt create, want 1", len(loops))
+		}
+
+		// An ordinary handler error is forwarded unchanged, also before the
+		// deadline: stopping a nonexistent loop is a domain error, not a
+		// timeout or a refusal.
+		failed, elapsed := service(`{"command":"stop","bead_id":"bd-nonexistent"}`)
+		if failed.Error == "" {
+			t.Fatalf("handler error was swallowed: %+v", failed)
+		}
+		if strings.Contains(failed.Error, "did not respond in time") ||
+			strings.Contains(failed.Error, "request abandoned") ||
+			strings.Contains(failed.Error, "may still complete") {
+			t.Fatalf("handler error misreported as a handoff outcome: %+v", failed)
+		}
+		if elapsed >= convergeReplyTimeout {
+			t.Fatalf("prompt error forwarded after %v, want before the %v deadline", elapsed, convergeReplyTimeout)
+		}
+	})
+}
