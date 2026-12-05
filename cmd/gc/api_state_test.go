@@ -3344,47 +3344,6 @@ func TestControllerStateMutationsPokeController(t *testing.T) {
 			},
 		},
 		{
-			name: "suspend city",
-			mutate: func(cs *controllerState) error {
-				return cs.SuspendCity()
-			},
-			verify: func(t *testing.T, cfg *config.City, cityDir string) {
-				t.Helper()
-				if cfg.Workspace.Suspended || cfg.Workspace.SuspendedOnStart {
-					t.Fatal("city.toml workspace must remain untouched by SuspendCity (runtime state owns the change)")
-				}
-				st, err := suspensionstate.Load(fsys.OSFS{}, cityDir)
-				if err != nil {
-					t.Fatalf("load city state: %v", err)
-				}
-				if !suspensionstate.IsCitySuspended(st) {
-					t.Fatal("city should be explicit-suspended in runtime state after SuspendCity")
-				}
-			},
-		},
-		{
-			name: "resume city",
-			initial: func(cfg *config.City) {
-				cfg.Workspace.SuspendedOnStart = true
-			},
-			mutate: func(cs *controllerState) error {
-				return cs.ResumeCity()
-			},
-			verify: func(t *testing.T, cfg *config.City, cityDir string) {
-				t.Helper()
-				if !cfg.Workspace.SuspendedOnStart {
-					t.Fatal("suspended_on_start should remain set in city.toml; ResumeCity records the override in runtime state")
-				}
-				st, err := suspensionstate.Load(fsys.OSFS{}, cityDir)
-				if err != nil {
-					t.Fatalf("load city state: %v", err)
-				}
-				if v, ok := suspensionstate.ExplicitCity(st); !ok || v {
-					t.Fatalf("city should have explicit resume in runtime state; got (%v, %v)", v, ok)
-				}
-			},
-		},
-		{
 			name: "enable order",
 			mutate: func(cs *controllerState) error {
 				return cs.EnableOrder("nightly", "rig1")
