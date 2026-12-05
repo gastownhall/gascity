@@ -417,6 +417,16 @@ func Validate(a Order) error {
 		if a.On == "" {
 			return fmt.Errorf("order %q: event trigger requires on (event type)", a.Name)
 		}
+		seen := make(map[string]struct{})
+		for _, t := range a.EventTypes() {
+			if t == "" {
+				return fmt.Errorf("order %q: on %q lists an empty event type", a.Name, a.On)
+			}
+			if _, dup := seen[t]; dup {
+				return fmt.Errorf("order %q: on %q lists event type %q twice", a.Name, a.On, t)
+			}
+			seen[t] = struct{}{}
+		}
 	case "manual":
 		// No additional fields required.
 	case "webhook":

@@ -2,6 +2,7 @@ package orders
 
 import (
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -854,6 +855,60 @@ func TestValidateCronBadTZ(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), `invalid tz "America/New_Yrok"`) {
 		t.Errorf("error = %q, want it to name the invalid tz", err)
+	}
+}
+
+// TestValidateEventOnList covers an event order's on field naming several
+// comma-separated event types: valid lists pass, and an empty or duplicate
+// element — including one introduced by a city override — fails validation
+// with an error naming the order and the on value.
+func TestValidateEventOnList(t *testing.T) {
+	tests := []struct {
+		name    string
+		on      string
+		wantErr string
+	}{
+		{name: "single type", on: "bead.closed"},
+		{name: "two types", on: "bead.created,bead.updated"},
+		{name: "two types with space", on: "bead.created, bead.updated"},
+		{name: "trailing comma", on: "bead.created,", wantErr: "lists an empty event type"},
+		{name: "leading comma", on: ",bead.created", wantErr: "lists an empty event type"},
+		{name: "empty middle element", on: "bead.created,,bead.updated", wantErr: "lists an empty event type"},
+		{name: "separators only", on: " , ", wantErr: "lists an empty event type"},
+		{name: "duplicate type", on: "bead.created,bead.created", wantErr: `lists event type "bead.created" twice`},
+		{name: "duplicate type with space", on: "bead.created, bead.created", wantErr: `lists event type "bead.created" twice`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := Order{Name: "convoy-check", Formula: "mol-convoy-check", Trigger: "event", On: tt.on}
+			err := Validate(a)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate(on=%q) = %v, want nil", tt.on, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Validate(on=%q) = nil, want error", tt.on)
+			}
+			if !strings.Contains(err.Error(), `"convoy-check"`) || !strings.Contains(err.Error(), strconv.Quote(tt.on)) {
+				t.Errorf("error %q does not name the order and the on value", err)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error %q does not contain %q", err, tt.wantErr)
+			}
+		})
+	}
+
+	// Overrides are applied before validation, so an override that breaks the
+	// list fails the same check.
+	aa := []Order{{Name: "convoy-check", Formula: "mol-convoy-check", Trigger: "event", On: "bead.created"}}
+	bad := "bead.updated,"
+	if err := ApplyOverrides(aa, []Override{{Name: "convoy-check", On: &bad}}); err != nil {
+		t.Fatalf("ApplyOverrides: %v", err)
+	}
+	if err := Validate(aa[0]); err == nil {
+		t.Error("Validate after an override to a trailing-comma on = nil, want error")
 	}
 }
 
