@@ -81,9 +81,10 @@ func assertEventExecOrder(t *testing.T, orderFile, eventType, scriptBase string)
 }
 
 // TestNudgeOnRouteOrder pins the nudge-on-route order's event contract: it wakes
-// on bead.updated and runs the nudge-on-route script.
+// on bead.created (routing stamped in the create payload) and bead.updated
+// (routing set or changed later) and runs the nudge-on-route script.
 func TestNudgeOnRouteOrder(t *testing.T) {
-	assertEventExecOrder(t, "nudge-on-route.toml", "bead.updated", "nudge-on-route.sh")
+	assertEventExecOrder(t, "nudge-on-route.toml", "bead.created,bead.updated", "nudge-on-route.sh")
 }
 
 // TestCascadeNudgeOnBlockerCloseOrder pins the cascade-nudge order's event

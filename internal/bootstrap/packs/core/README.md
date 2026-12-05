@@ -21,7 +21,7 @@ none requires per-city configuration.
 | `spawn-storm-detect` | cooldown | Detect beads repeatedly bouncing back to pool |
 | `prune-branches` | cooldown | Clean stale `gc/*` branches from all rigs |
 | `binding-snapshot` | cooldown 6h | Snapshot a split city's infrastructure binding (`gc storage snapshot --binding --keep 4` into the pack state dir); does nothing on a city with no binding |
-| **`nudge-on-route`** | **event `bead.updated`** | **Nudge the target session when a bead is routed to it** |
+| **`nudge-on-route`** | **event `bead.created,bead.updated`** | **Nudge the target session when a bead is routed to it** |
 | **`cascade-nudge-on-blocker-close`** | **event `bead.closed`** | **Nudge dependents' assignees or routed targets when a blocker bead closes** |
 | **`notify-on-human-gate-creation`** | **event `bead.created`** | **Mail + nudge the addressee when a human gate bead is created** |
 | **`renudge-stale-human-gates`** | **cooldown 5m** | **Re-mail + re-nudge the addressee of a human gate left open past a staleness threshold** |
@@ -39,9 +39,12 @@ set"*). Without that nudge, a bead whose `metadata.gc.routed_to` is newly set
 or changed sits unclaimed against any worker not currently in an active turn
 cycle. This order ships that workaround.
 
-**Event contract.** Triggers on `bead.updated`. For each event whose bead
-carries a non-empty `metadata.gc.routed_to`, nudges that target with
-`check for assigned work`.
+**Event contract.** Triggers on `bead.created` or `bead.updated`
+(`on = "bead.created,bead.updated"`). A bead whose `gc.routed_to` is stamped
+in its create payload (formula step beads, pours, `gc order run`) emits only
+`bead.created` until a session claims it; a routing set or changed later
+arrives as `bead.updated`. For each event whose bead carries a non-empty
+`metadata.gc.routed_to`, nudges that target with `check for assigned work`.
 
 `routed_to` may be a concrete session **or** a pool base. Sling collapses a
 multi-session slot to the pool base (`NormalizePoolRouteTarget`), so a

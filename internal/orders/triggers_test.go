@@ -1256,3 +1256,74 @@ func TestCheckEventStart(t *testing.T) {
 		t.Fatal("unreadable head: CheckEventStart returned no error")
 	}
 }
+
+// TestCheckTriggerEventMultipleTypes covers an event order whose on lists
+// several comma-separated event types: an event of any listed type makes it
+// due, and the reason names the declared on value.
+func TestCheckTriggerEventMultipleTypes(t *testing.T) {
+	regularPayload := mustMarshalLabels(t, []string{"work:some-bead"})
+
+	tests := []struct {
+		name       string
+		events     []events.Event
+		cursor     uint64
+		wantDue    bool
+		wantReason string
+	}{
+		{
+			name:       "created only",
+			events:     []events.Event{{Type: events.BeadCreated, Payload: regularPayload}},
+			wantDue:    true,
+			wantReason: "event: 1 %s event(s)",
+		},
+		{
+			name:       "updated only",
+			events:     []events.Event{{Type: events.BeadUpdated, Payload: regularPayload}},
+			wantDue:    true,
+			wantReason: "event: 1 %s event(s)",
+		},
+		{
+			name: "one of each",
+			events: []events.Event{
+				{Type: events.BeadCreated, Payload: regularPayload},
+				{Type: events.BeadUpdated, Payload: regularPayload},
+			},
+			wantDue:    true,
+			wantReason: "event: 2 %s event(s)",
+		},
+	}
+
+	for _, on := range []string{"bead.created,bead.updated", "bead.created, bead.updated"} {
+		for _, tt := range tests {
+			t.Run(on+"/"+tt.name, func(t *testing.T) {
+				ep := events.NewFake()
+				for _, e := range tt.events {
+					ep.Record(e)
+				}
+				a := Order{Name: "nudge-on-route", Trigger: "event", On: on}
+				result := CheckTrigger(a, time.Time{}, neverRan, ep, func(string) uint64 { return tt.cursor })
+				if result.Due != tt.wantDue {
+					t.Fatalf("Due = %v, want %v; reason: %s", result.Due, tt.wantDue, result.Reason)
+				}
+				if tt.wantReason != "" {
+					want := fmt.Sprintf(tt.wantReason, on)
+					if result.Reason != want {
+						t.Errorf("Reason = %q, want %q", result.Reason, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestCheckTriggerEventMultipleTypesFileRecorder runs a multi-type event
+// check over a real FileRecorder, whose reader pre-screens lines by the
+// filter's Types.
+func TestCheckTriggerEventMultipleTypesFileRecorder(t *testing.T) {
+	a := Order{Name: "nudge-on-route", Trigger: "event", On: "bead.created,bead.updated"}
+
+	created := newEventsProvider(t, []events.Event{{Type: events.BeadCreated}})
+	if result := CheckTrigger(a, time.Time{}, neverRan, created, nil); !result.Due {
+		t.Errorf("created only: Due = false, want true; reason: %s", result.Reason)
+	}
+}
