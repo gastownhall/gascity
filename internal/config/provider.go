@@ -244,10 +244,14 @@ type ResolvedProvider struct {
 	// Chain records the resolved ancestry from leaf (index 0) to root.
 	Chain []HopIdentity
 	// Provenance records per-field and per-map-key layer attribution.
-	Provenance             ProviderProvenance
-	Command                string
-	Lifecycle              string
-	Args                   []string
+	Provenance ProviderProvenance
+	Command    string
+	Lifecycle  string
+	Args       []string
+	// ArgsAppend holds the accumulated args_append across the provider chain.
+	// These are applied after any agent Args override to ensure provider-level
+	// args_append survives agent customization.
+	ArgsAppend             []string
 	PromptMode             string
 	PromptFlag             string
 	ReadyDelayMs           int
