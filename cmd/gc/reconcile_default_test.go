@@ -300,7 +300,12 @@ func TestDoctorSessionReconcilerReportsTheResolution(t *testing.T) {
 	}{
 		{name: "default v2", cfg: v2DefaultCity(nil), status: doctor.StatusOK, message: []string{"session reconciler: v2 (default: session_reconciler is unset)"}},
 		{name: "explicit v2", cfg: v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "v2" }), status: doctor.StatusOK, message: []string{"session reconciler: v2 (set by [daemon] session_reconciler)"}},
-		{name: "explicit legacy", cfg: v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "legacy" }), status: doctor.StatusOK, message: []string{"session reconciler: legacy (set by [daemon] session_reconciler)"}},
+		{
+			name: "explicit legacy, no hold", cfg: v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "legacy" }), status: doctor.StatusWarning,
+			message: []string{"session reconciler: legacy (set by [daemon] session_reconciler); legacy is deprecated and will be removed, and nothing in this config needs it"},
+			fix:     `remove session_reconciler (v2 is the default) or set session_reconciler = "v2"`,
+		},
+		{name: "explicit legacy, held", cfg: &config.City{Daemon: config.DaemonConfig{SessionReconciler: "legacy"}}, status: doctor.StatusOK, message: []string{"session reconciler: legacy (set by [daemon] session_reconciler)"}},
 		{
 			name:   "fallback",
 			cfg:    &config.City{Beads: config.BeadsConfig{ConditionalWrites: "off"}, ChatSessions: config.ChatSessionsConfig{IdleTimeout: "1h"}},
