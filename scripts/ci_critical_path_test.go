@@ -14,7 +14,17 @@ import (
 )
 
 type ciCriticalPathWorkflow struct {
-	Jobs map[string]ciCriticalPathJob `yaml:"jobs"`
+	Jobs     map[string]ciCriticalPathJob `yaml:"jobs"`
+	On       yaml.Node                    `yaml:"on"`
+	Env      map[string]string            `yaml:"env"`
+	Defaults ciCriticalPathDefaults       `yaml:"defaults"`
+}
+
+type ciCriticalPathDefaults struct {
+	Run struct {
+		WorkingDirectory string `yaml:"working-directory"`
+		Shell            string `yaml:"shell"`
+	} `yaml:"run"`
 }
 
 type ciCriticalPathJob struct {
@@ -26,6 +36,8 @@ type ciCriticalPathJob struct {
 	Steps           []ciCriticalPathStep      `yaml:"steps"`
 	Strategy        ciCriticalPathJobStrategy `yaml:"strategy"`
 	ContinueOnError bool                      `yaml:"continue-on-error"`
+	Env             map[string]string         `yaml:"env"`
+	Defaults        ciCriticalPathDefaults    `yaml:"defaults"`
 }
 
 type ciCriticalPathJobStrategy struct {
@@ -47,14 +59,16 @@ type ciCriticalPathMatrixEntry struct {
 type ciCriticalPathNeeds []string
 
 type ciCriticalPathStep struct {
-	Name            string            `yaml:"name"`
-	ID              string            `yaml:"id"`
-	If              string            `yaml:"if"`
-	Run             string            `yaml:"run"`
-	Uses            string            `yaml:"uses"`
-	ContinueOnError bool              `yaml:"continue-on-error"`
-	Env             map[string]string `yaml:"env"`
-	With            map[string]string `yaml:"with"`
+	Name             string            `yaml:"name"`
+	ID               string            `yaml:"id"`
+	If               string            `yaml:"if"`
+	Run              string            `yaml:"run"`
+	Uses             string            `yaml:"uses"`
+	ContinueOnError  bool              `yaml:"continue-on-error"`
+	Env              map[string]string `yaml:"env"`
+	With             map[string]string `yaml:"with"`
+	WorkingDirectory string            `yaml:"working-directory"`
+	Shell            string            `yaml:"shell"`
 }
 
 const cmdGCProcessExtraTestEnv = `GO_TEST_TIMING_FILE="$${GO_TEST_TIMING_FILE}" GO_TEST_TIMING_NAME="$${GO_TEST_TIMING_NAME}" GO_TEST_TIMING_VARIANT="$${GO_TEST_TIMING_VARIANT}" GO_TEST_RUNNER_LABEL="$${GO_TEST_RUNNER_LABEL}" GC_TEST_FAILURE_ARTIFACT_DIR="$${GC_TEST_FAILURE_ARTIFACT_DIR}" GITHUB_SHA="$${GITHUB_SHA}" GITHUB_WORKFLOW="$${GITHUB_WORKFLOW}" GITHUB_RUN_ID="$${GITHUB_RUN_ID}" GITHUB_RUN_ATTEMPT="$${GITHUB_RUN_ATTEMPT}" GITHUB_JOB="$${GITHUB_JOB}" RUNNER_NAME="$${RUNNER_NAME}" RUNNER_OS="$${RUNNER_OS}" RUNNER_ARCH="$${RUNNER_ARCH}"`
@@ -131,7 +145,7 @@ func TestProductMetricsTesthookProfileIsFocusedAndRequired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const owners = "TestProductMetricsTaggedBinaryProcessContracts|TestProductMetricsTesthookEndpointAcceptsOnlyLoopbackHTTPS|TestProductMetricsTaggedRunnerReadsInjectionOnlyAtInvocation|TestProductMetricsTesthookCAReadIsBounded|TestProductMetricsTaggedProcessFixtureIsEnabled|TestProductMetricsTestOnlyCensusEscapeIsNarrow"
+	const owners = "TestProductMetricsTaggedBinaryProcessContracts|TestProductMetricsTesthookEndpointAcceptsOnlyLoopbackHTTPS|TestProductMetricsTaggedRunnerReadsInjectionOnlyAtInvocation|TestProductMetricsTesthookCAReadIsBounded|TestProductMetricsTaggedProcessFixtureIsEnabled|TestProductMetricsTestOnlyCensusEscapeIsNarrow|TestProductMetricsControlPTYPeer"
 	focusedRecipe := regexp.MustCompile(`(?m)^test-productmetrics-testhook:\n\t([^\n]+)$`).FindStringSubmatch(string(makefile))
 	if len(focusedRecipe) != 2 {
 		t.Fatal("Makefile has no single-command test-productmetrics-testhook target")
