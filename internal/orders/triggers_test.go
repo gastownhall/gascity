@@ -1256,3 +1256,111 @@ func TestCheckEventStart(t *testing.T) {
 		t.Fatal("unreadable head: CheckEventStart returned no error")
 	}
 }
+
+// TestCheckTriggerEventMultipleTypes covers an event order whose on lists
+// several comma-separated event types: any listed type makes it due, an
+// unlisted type does not, the cursor still gates what is read, order-tracking
+// beads stay excluded, and whitespace around elements is trimmed.
+func TestCheckTriggerEventMultipleTypes(t *testing.T) {
+	trackingPayload := mustMarshalLabels(t, []string{"order-tracking"})
+	tests := []struct {
+		name       string
+		on         string
+		events     []events.Event
+		cursor     uint64
+		wantDue    bool
+		wantReason string
+	}{
+		{
+			name:       "created only",
+			on:         "bead.created,bead.updated",
+			events:     []events.Event{{Type: events.BeadCreated}},
+			wantDue:    true,
+			wantReason: "event: 1 bead.created,bead.updated event(s)",
+		},
+		{
+			name:       "updated only",
+			on:         "bead.created,bead.updated",
+			events:     []events.Event{{Type: events.BeadUpdated}},
+			wantDue:    true,
+			wantReason: "event: 1 bead.created,bead.updated event(s)",
+		},
+		{
+			name:       "one of each",
+			on:         "bead.created,bead.updated",
+			events:     []events.Event{{Type: events.BeadCreated}, {Type: events.BeadUpdated}},
+			wantDue:    true,
+			wantReason: "event: 2 bead.created,bead.updated event(s)",
+		},
+		{
+			name:       "unlisted type only",
+			on:         "bead.created,bead.updated",
+			events:     []events.Event{{Type: events.BeadClosed}},
+			wantDue:    false,
+			wantReason: "event: no matching events",
+		},
+		{
+			name:       "matches at or below the cursor",
+			on:         "bead.created,bead.updated",
+			events:     []events.Event{{Type: events.BeadCreated}},
+			cursor:     1,
+			wantDue:    false,
+			wantReason: "event: no matching events",
+		},
+		{
+			name:       "order-tracking events only",
+			on:         "bead.created,bead.updated",
+			events:     []events.Event{{Type: events.BeadCreated, Payload: trackingPayload}, {Type: events.BeadUpdated, Payload: trackingPayload}},
+			wantDue:    false,
+			wantReason: "event: no matching events",
+		},
+		{
+			name:       "one tracking event plus one real event",
+			on:         "bead.created,bead.updated",
+			events:     []events.Event{{Type: events.BeadCreated, Payload: trackingPayload}, {Type: events.BeadUpdated}},
+			wantDue:    true,
+			wantReason: "event: 1 bead.created,bead.updated event(s)",
+		},
+		{
+			name:       "whitespace around elements is trimmed",
+			on:         "bead.created, bead.updated",
+			events:     []events.Event{{Type: events.BeadCreated}},
+			wantDue:    true,
+			wantReason: "event: 1 bead.created, bead.updated event(s)",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ep := events.NewFake()
+			for _, e := range tt.events {
+				ep.Record(e)
+			}
+			a := Order{Name: "nudge-on-route", Trigger: "event", On: tt.on}
+			result := CheckTrigger(a, time.Time{}, neverRan, ep, func(string) uint64 { return tt.cursor })
+			if result.Due != tt.wantDue {
+				t.Errorf("Due = %v, want %v; reason: %s", result.Due, tt.wantDue, result.Reason)
+			}
+			if result.Reason != tt.wantReason {
+				t.Errorf("Reason = %q, want %q", result.Reason, tt.wantReason)
+			}
+		})
+	}
+}
+
+// TestCheckTriggerEventMultipleTypesFileRecorder runs the created-only and
+// unlisted-type-only cases against a real FileRecorder, exercising the Types
+// pre-screen in the reader's filtered scan rather than only the in-memory
+// Fake's filter.
+func TestCheckTriggerEventMultipleTypesFileRecorder(t *testing.T) {
+	a := Order{Name: "nudge-on-route", Trigger: "event", On: "bead.created,bead.updated"}
+
+	ep := newEventsProvider(t, []events.Event{{Type: events.BeadCreated}})
+	if result := CheckTrigger(a, time.Time{}, neverRan, ep, nil); !result.Due {
+		t.Errorf("created only: Due = false, want true; reason: %s", result.Reason)
+	}
+
+	ep = newEventsProvider(t, []events.Event{{Type: events.BeadClosed}})
+	if result := CheckTrigger(a, time.Time{}, neverRan, ep, nil); result.Due {
+		t.Errorf("closed only: Due = true, want false; reason: %s", result.Reason)
+	}
+}

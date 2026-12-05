@@ -69,3 +69,28 @@ func TestNudgeOnRouteOrderFiresOnUpdatedRouting(t *testing.T) {
 		t.Fatalf("nudge-on-route not due after a bead.updated carrying gc.routed_to (on=%q): %s", o.On, res.Reason)
 	}
 }
+
+// TestNudgeOnRouteOrderIgnoresItsOwnTrackingBead guards the self-firing
+// exclusion across both trigger events: the dispatcher's order-tracking
+// bookkeeping beads carry their label from the create call, so neither their
+// bead.created nor their bead.updated may make the order due (#3720).
+func TestNudgeOnRouteOrderIgnoresItsOwnTrackingBead(t *testing.T) {
+	o := readOrder(t, "nudge-on-route.toml")
+
+	payload, err := json.Marshal(map[string]any{
+		"id":     "gp-track",
+		"status": "open",
+		"labels": []string{"order-run:nudge-on-route", "order-tracking"},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	ep := events.NewFake()
+	ep.Record(events.Event{Type: events.BeadCreated, Actor: "gc", Subject: "gp-track", Payload: payload})
+	ep.Record(events.Event{Type: events.BeadUpdated, Actor: "gc", Subject: "gp-track", Payload: payload})
+
+	res := orders.CheckTrigger(o, time.Now(), nil, ep, func(string) uint64 { return 0 })
+	if res.Due {
+		t.Fatalf("nudge-on-route due on its own order-tracking bead events (on=%q): %s", o.On, res.Reason)
+	}
+}
