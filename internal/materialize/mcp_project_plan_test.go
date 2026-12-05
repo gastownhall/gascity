@@ -52,23 +52,25 @@ func treeSnapshot(t *testing.T, root string) map[string]string {
 // allows, other settings: gc adopts it without dropping anything it does not
 // manage, and rewrites it in its own format.
 var existingProviderConfig = map[string]string{
-	MCPProviderClaude:   `{"mcpServers":{"notes":{"command":"uvx"}}}`,
-	MCPProviderCodex:    "model = \"o3\"\n\n[mcp_servers.notes]\ncommand = \"uvx\"\n",
-	MCPProviderGemini:   `{"theme":"dark","mcpServers":{"notes":{"command":"uvx"}}}`,
-	MCPProviderOpenCode: `{"theme":"dark","mcp":{"notes":{"type":"local","command":["uvx"]}}}`,
-	MCPProviderMimoCode: `{"theme":"dark","mcp":{"notes":{"type":"local","command":["uvx"]}}}`,
-	MCPProviderCursor:   `{"theme":"dark","mcpServers":{"notes":{"command":"uvx"}}}`,
+	MCPProviderClaude:      `{"mcpServers":{"notes":{"command":"uvx"}}}`,
+	MCPProviderCodex:       "model = \"o3\"\n\n[mcp_servers.notes]\ncommand = \"uvx\"\n",
+	MCPProviderGemini:      `{"theme":"dark","mcpServers":{"notes":{"command":"uvx"}}}`,
+	MCPProviderOpenCode:    `{"theme":"dark","mcp":{"notes":{"type":"local","command":["uvx"]}}}`,
+	MCPProviderMimoCode:    `{"theme":"dark","mcp":{"notes":{"type":"local","command":["uvx"]}}}`,
+	MCPProviderCursor:      `{"theme":"dark","mcpServers":{"notes":{"command":"uvx"}}}`,
+	MCPProviderAntigravity: `{"theme":"dark","mcpServers":{"notes":{"command":"uvx"}}}`,
 }
 
 // teamProviderConfig is a hand-written provider-native file holding a server
 // of the user's own, "team", which no catalog projects.
 var teamProviderConfig = map[string]string{
-	MCPProviderClaude:   `{"mcpServers":{"team":{"command":"team-mcp"}}}`,
-	MCPProviderCodex:    "model = \"o3\"\n\n[mcp_servers.team]\ncommand = \"team-mcp\"\n",
-	MCPProviderGemini:   `{"theme":"dark","mcpServers":{"team":{"command":"team-mcp"}}}`,
-	MCPProviderOpenCode: `{"theme":"dark","mcp":{"team":{"type":"local","command":["team-mcp"]}}}`,
-	MCPProviderMimoCode: `{"theme":"dark","mcp":{"team":{"type":"local","command":["team-mcp"]}}}`,
-	MCPProviderCursor:   `{"theme":"dark","mcpServers":{"team":{"command":"team-mcp"}}}`,
+	MCPProviderClaude:      `{"mcpServers":{"team":{"command":"team-mcp"}}}`,
+	MCPProviderCodex:       "model = \"o3\"\n\n[mcp_servers.team]\ncommand = \"team-mcp\"\n",
+	MCPProviderGemini:      `{"theme":"dark","mcpServers":{"team":{"command":"team-mcp"}}}`,
+	MCPProviderOpenCode:    `{"theme":"dark","mcp":{"team":{"type":"local","command":["team-mcp"]}}}`,
+	MCPProviderMimoCode:    `{"theme":"dark","mcp":{"team":{"type":"local","command":["team-mcp"]}}}`,
+	MCPProviderCursor:      `{"theme":"dark","mcpServers":{"team":{"command":"team-mcp"}}}`,
+	MCPProviderAntigravity: `{"theme":"dark","mcpServers":{"team":{"command":"team-mcp"}}}`,
 }
 
 func TestMCPProjectionPlanWritesNothing(t *testing.T) {
