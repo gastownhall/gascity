@@ -154,18 +154,27 @@ func repairedManagedDoltRuntimeState(_ string, layout managedDoltRuntimeLayout, 
 	if !managedDoltPortReachableOrHeldBy(port, holderPID) {
 		return doltRuntimeState{}, false
 	}
-	repaired := state
-	repaired.Running = true
+	return adoptManagedDoltRuntimeHolder(state, holderPID, layout.DataDir, time.Now()), true
+}
+
+// adoptManagedDoltRuntimeHolder returns state rewritten to record holderPID as
+// the running managed server for dataDir. When the holder is a different
+// process than the recorded one, the recorded infra scope and started_at
+// belong to the old process, so the scope is cleared and started_at becomes
+// now. A missing started_at is also filled with now.
+func adoptManagedDoltRuntimeHolder(state doltRuntimeState, holderPID int, dataDir string, now time.Time) doltRuntimeState {
+	adopted := state
+	adopted.Running = true
 	if holderPID != state.PID {
-		// The recorded infra scope is the old PID's, not the holder's.
-		repaired.InfraScope = ""
+		adopted.InfraScope = ""
+		adopted.StartedAt = ""
 	}
-	repaired.PID = holderPID
-	repaired.DataDir = layout.DataDir
-	if strings.TrimSpace(repaired.StartedAt) == "" {
-		repaired.StartedAt = time.Now().UTC().Format(time.RFC3339)
+	adopted.PID = holderPID
+	adopted.DataDir = dataDir
+	if strings.TrimSpace(adopted.StartedAt) == "" {
+		adopted.StartedAt = now.UTC().Format(time.RFC3339)
 	}
-	return repaired, true
+	return adopted
 }
 
 func deterministicManagedDoltPortSeed(cityPath string) int {
