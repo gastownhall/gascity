@@ -5297,11 +5297,13 @@ func TestControllerStateReloadPublicationWaitsOutConfigTransaction(t *testing.T)
 	}
 }
 
-// An API suspend or resume holds the publication lock while its state write
-// waits on the suspension fence, which the controller holds while it stops a
-// suspended scope's store. Other API config edits and reload publication wait
-// behind it. That stall is accepted: the fence holder never waits for the
-// publication lock, so the stall ends when the fence is released.
+// An API city suspend or resume writes only the runtime suspension override
+// and takes no publication lock, so while its state write waits on the
+// suspension fence (held while a controller stops a scope's store) other API
+// config edits proceed; once the fence is released the city toggle returns
+// nil. Rig suspends are different: their flip is a store generation, so they
+// still run under mutateAndPoke and hold the publication lock across their
+// fence wait.
 func TestControllerStateSuspensionFenceWaitHoldsPublicationUntilFenceRelease(t *testing.T) {
 	cs, tomlPath := newControllerStateMutationHarness(t)
 	releaseFence, err := suspensionstate.Fence(cs.cityPath)
@@ -5312,29 +5314,37 @@ func TestControllerStateSuspensionFenceWaitHoldsPublicationUntilFenceRelease(t *
 
 	suspendDone := make(chan error, 1)
 	go func() { suspendDone <- cs.SuspendCity() }()
-	awaitCond(t, func() bool {
+	// Wait (bounded) for the city suspend to reach the fence. Before the
+	// runtime-only toggle it parks there holding the publication lock, which
+	// is observable; runtime-only it parks with no lock held, and this wait
+	// just expires while it settles.
+	for start := time.Now(); time.Since(start) < 500*time.Millisecond; {
 		if cs.publishMu.TryLock() {
 			cs.publishMu.Unlock()
-			return false
+			time.Sleep(5 * time.Millisecond)
+			continue
 		}
-		return true
-	}, "API suspend holding the publication lock while it waits on the suspension fence")
+		break
+	}
 	editDone := make(chan error, 1)
 	go func() { editDone <- cs.SuspendAgent("rig1/worker") }()
+	select {
+	case err := <-editDone:
+		if err != nil {
+			t.Fatalf("agent suspend while the fence was held: %v", err)
+		}
+	case <-time.After(hangBudget):
+		t.Fatal("API agent suspend did not complete while the suspension fence was held — the city suspend holds the publication lock across its fence wait")
+	}
 
 	releaseFence()
-	for _, w := range []struct {
-		name string
-		done <-chan error
-	}{{"city suspend", suspendDone}, {"agent suspend", editDone}} {
-		select {
-		case err := <-w.done:
-			if err != nil {
-				t.Fatalf("%s: %v", w.name, err)
-			}
-		case <-time.After(hangBudget):
-			t.Fatalf("%s did not finish after the suspension fence was released", w.name)
+	select {
+	case err := <-suspendDone:
+		if err != nil {
+			t.Fatalf("city suspend: %v", err)
 		}
+	case <-time.After(hangBudget):
+		t.Fatal("city suspend did not finish after the suspension fence was released")
 	}
 	st, err := suspensionstate.Load(fsys.OSFS{}, cs.cityPath)
 	if err != nil {
