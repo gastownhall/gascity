@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"io"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -169,5 +173,75 @@ func TestLegacyHoldOfLatchRefusal(t *testing.T) {
 				t.Errorf("%s: hold ID %s is not a legacyHoldCatalog row", tc.name, h.ID)
 			}
 		}
+	}
+}
+
+// TestUnsetKeyFallbackTextIsUnchangedByHolds pins the unset-key fallback's
+// operator text, byte for byte, as it read before the holds became typed:
+// each reason v2DefaultFallbacks gives for the configs
+// TestResolveReconcilerModeTable exercises, and the doctor message, fix and
+// boot line that carry them. Kills a hold whose Reason rewrites the text an
+// unset-key city has always logged.
+func TestUnsetKeyFallbackTextIsUnchangedByHolds(t *testing.T) {
+	const (
+		cwOff      = `[beads] conditional_writes = "off" turns conditional writes off, and v2 needs them`
+		workSplit  = `the sessions and graph class stores are on the "work" binding, and v2 needs them on a sqlite-beads binding: moving them there is a storage migration (configure [storage], then run gc storage migrate --from-work)`
+		dependsOn  = `agent depends_on on worker (dependency-gated wakes and floors) is not available under v2 until PAR-DEP`
+		chatIdle   = `[chat_sessions] idle_timeout (chat auto-suspend) is not available under v2 until PAR-CHAT`
+		fallbackFx = `to run v2, remove or change the settings named; or set session_reconciler = "legacy" to keep legacy and silence this warning`
+	)
+	for _, tc := range []struct {
+		name string
+		cfg  *config.City
+		env  map[string]string
+		want []string
+	}{
+		{name: "clean", cfg: v2DefaultCity(nil)},
+		{name: "conditional_writes off", cfg: v2DefaultCity(func(c *config.City) { c.Beads.ConditionalWrites = "off" }), want: []string{cwOff}},
+		{name: "env override off", cfg: v2DefaultCity(nil), env: map[string]string{"GC_BEADS_CONDITIONAL_WRITES": "off"}, want: []string{`GC_BEADS_CONDITIONAL_WRITES=off turns conditional writes off, and v2 needs them`}},
+		{name: "no [storage]", cfg: &config.City{}, want: []string{workSplit}},
+		{name: "graph on the work binding", cfg: v2DefaultCity(func(c *config.City) { c.Storage.Classes.Graph = config.StorageWorkBinding }), want: []string{
+			`the graph class store is on the "work" binding, and v2 needs it on a sqlite-beads binding: moving it there is a storage migration (configure [storage], then run gc storage migrate --from-work)`,
+		}},
+		{name: "unclassified binding", cfg: v2DefaultCity(func(c *config.City) {
+			c.Storage.Bindings["infra"] = config.StorageBindingConfig{Provider: config.StorageProviderBeadsWorkspace, ConfigRef: "infra"}
+		}), want: []string{`the sessions and graph class stores are on binding "infra" (provider "beads-workspace"), and v2 needs them on a sqlite-beads binding`}},
+		{name: "undefined binding", cfg: v2DefaultCity(func(c *config.City) { delete(c.Storage.Bindings, "infra") }), want: []string{
+			`the sessions and graph class stores are on binding "infra", which [storage.bindings] does not define, and v2 needs them on a sqlite-beads binding`,
+		}},
+		{name: "GC_SESSION herdr", cfg: v2DefaultCity(nil), env: map[string]string{"GC_SESSION": "herdr"}, want: []string{
+			`[session] provider = "herdr" (the herdr session runtime) is not available under v2 until PAR-HERDR`,
+		}},
+		{name: "every reason at once", cfg: &config.City{
+			Beads:        config.BeadsConfig{ConditionalWrites: "off"},
+			Agents:       []config.Agent{{Name: "worker", DependsOn: []string{"db"}}},
+			ChatSessions: config.ChatSessionsConfig{IdleTimeout: "1h"},
+		}, want: []string{dependsOn, chatIdle, cwOff, workSplit}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := envOf(tc.env)
+			if got := v2DefaultFallbacks(tc.cfg, "", env); !slices.Equal(got, tc.want) {
+				t.Fatalf("v2DefaultFallbacks =\n%q\nwant\n%q", got, tc.want)
+			}
+			if len(tc.want) == 0 {
+				return
+			}
+			if res, err := resolveReconcilerMode(tc.cfg, "", env); err != nil || res.Reason != reconcilerFallbackLegacy || !slices.Equal(res.Fallbacks, tc.want) {
+				t.Fatalf("resolve = %+v, %v; want the fallback with exactly these reasons", res, err)
+			}
+			message := "session reconciler: legacy (default fallback: session_reconciler is unset and v2 is not available: " + strings.Join(tc.want, "; ") + ")"
+			r := newSessionReconcilerDoctorCheck(tc.cfg, env).Run(&doctor.CheckContext{})
+			if r.Status != doctor.StatusWarning || r.Message != message || r.FixHint != fallbackFx {
+				t.Errorf("doctor = %v %q fix %q, want WARN %q fix %q", r.Status, r.Message, r.FixHint, message, fallbackFx)
+			}
+			var boot bytes.Buffer
+			w, err := newControllerWiringLoggingTo(tc.cfg, "", env, io.Discard, &boot)
+			if err != nil || w.mode != reconcilerLegacy {
+				t.Fatalf("wiring = %+v, %v; want legacy", w, err)
+			}
+			if got, want := boot.String(), "warning: "+message+"; "+fallbackFx+"\n"; got != want {
+				t.Errorf("boot log =\n%q\nwant\n%q", got, want)
+			}
+		})
 	}
 }
