@@ -1,0 +1,143 @@
+package main
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/runtime"
+)
+
+// catalogRowIDs is legacyHoldCatalog's IDs, in order.
+func catalogRowIDs() []string {
+	ids := make([]string, len(legacyHoldCatalog))
+	for i, row := range legacyHoldCatalog {
+		ids[i] = row.ID
+	}
+	return ids
+}
+
+// holdIDs is holds' IDs, in order.
+func holdIDs(holds []legacyHold) []string {
+	ids := make([]string, len(holds))
+	for i, h := range holds {
+		ids[i] = h.ID
+	}
+	return ids
+}
+
+// TestLegacyHoldsNameTheirCatalogRow pins the hold inventory (S1 of the
+// legacy retirement plan): one config per hold source names exactly that
+// source's hold, whose ID is a legacyHoldCatalog row, and every hold's
+// Reason is the line v2DefaultFallbacks prints for the same config, so the
+// inventory types the reasons without changing their text. Not parallel: the
+// env rows swap reconcilerModeLookupEnv.
+func TestLegacyHoldsNameTheirCatalogRow(t *testing.T) {
+	catalogIDs := catalogRowIDs()
+	gapped := writeRPPScript(t, `[ "$1" = protocol ] && { echo '{"version":0,"capabilities":["observe.v1"]}'; exit 0; }; exit 2
+`)
+	for _, tc := range []struct {
+		name string
+		cfg  func(*config.City)
+		env  map[string]string
+		want []string
+	}{
+		{"agent depends_on", func(c *config.City) { c.Agents = []config.Agent{{Name: "worker", DependsOn: []string{"db"}}} }, nil, []string{"PAR-DEP"}},
+		{"agent max_session_age", func(c *config.City) { c.Agents = []config.Agent{{Name: "a", MaxSessionAge: "5h"}} }, nil, []string{"PAR-AGE"}},
+		{"chat idle_timeout", func(c *config.City) { c.ChatSessions.IdleTimeout = "30m" }, nil, []string{"PAR-CHAT"}},
+		{"provider k8s", func(c *config.City) { c.Session.Provider = "k8s" }, nil, []string{"PAR-K8S"}},
+		{"provider hybrid", func(c *config.City) { c.Session.Provider = "hybrid" }, nil, []string{"PAR-K8S"}},
+		{"provider herdr", func(c *config.City) { c.Session.Provider = " herdr " }, nil, []string{"PAR-HERDR"}},
+		{"provider t3bridge", func(c *config.City) { c.Session.Provider = "t3bridge" }, nil, []string{"PAR-T3"}},
+		{"legacy t3bridge exec script", func(c *config.City) { c.Session.Provider = "exec:/opt/bin/gc-session-t3" }, nil, []string{"PAR-T3"}},
+		{"provider ssh", func(c *config.City) { c.Session.Provider = "ssh:ops@box:22" }, nil, []string{"PAR-SSH"}},
+		{"GC_SESSION=k8s over tmux", nil, map[string]string{"GC_SESSION": "k8s"}, []string{"PAR-K8S"}},
+		{"exec runtime not v2-ready", func(c *config.City) { c.Session.Provider = "exec:" + gapped }, nil, []string{"EXEC-READY"}},
+		{"exec runtime with surrounding whitespace", func(c *config.City) { c.Session.Provider = " exec:" + gapped }, nil, []string{"EXEC-READY"}},
+		{"conditional writes off in config", func(c *config.City) { c.Beads.ConditionalWrites = "off" }, nil, []string{"CW-OFF"}},
+		{"conditional writes off in env", nil, map[string]string{"GC_BEADS_CONDITIONAL_WRITES": "off"}, []string{"CW-OFF"}},
+		{"no [storage]", func(c *config.City) { c.Storage = nil }, nil, []string{"STORE-SPLIT"}},
+		{"sessions on sqlite-beads, graph on work", func(c *config.City) { c.Storage.Classes.Graph = config.StorageWorkBinding }, nil, []string{"STORE-SPLIT"}},
+		{"sessions and graph on two non-sqlite bindings", func(c *config.City) {
+			c.Storage.Classes.Sessions = "left"
+			c.Storage.Bindings["left"] = config.StorageBindingConfig{Provider: config.StorageProviderBeadsWorkspace, ConfigRef: "left"}
+			c.Storage.Classes.Graph = "right"
+			c.Storage.Bindings["right"] = config.StorageBindingConfig{Provider: config.StorageProviderBeadsWorkspace, ConfigRef: "right"}
+		}, nil, []string{"STORE-SPLIT", "STORE-SPLIT"}},
+		{"undefined binding", func(c *config.City) { delete(c.Storage.Bindings, "infra") }, nil, []string{"STORE-SPLIT"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lookup func(string) (string, bool)
+			if tc.env != nil {
+				saved := reconcilerModeLookupEnv
+				reconcilerModeLookupEnv = envOf(tc.env)
+				t.Cleanup(func() { reconcilerModeLookupEnv = saved })
+				lookup = reconcilerModeLookupEnv
+			}
+			// Every row but the store ones keeps the classes v2 admits, so
+			// the row names its source alone.
+			cfg := v2DefaultCity(tc.cfg)
+			holds := legacyHolds(cfg, "", lookup)
+			if got := holdIDs(holds); !slices.Equal(got, tc.want) {
+				t.Fatalf("legacyHolds = %v (%+v), want %v", got, holds, tc.want)
+			}
+			fallbacks := v2DefaultFallbacks(cfg, "", lookup)
+			if len(fallbacks) != len(holds) {
+				t.Fatalf("v2DefaultFallbacks = %q, want one line per hold (%+v)", fallbacks, holds)
+			}
+			for i, h := range holds {
+				if h.Reason != fallbacks[i] {
+					t.Errorf("hold %s reason = %q, want v2DefaultFallbacks[%d] = %q", h.ID, h.Reason, i, fallbacks[i])
+				}
+				if !slices.Contains(catalogIDs, h.ID) {
+					t.Errorf("hold ID %q is not a legacyHoldCatalog row", h.ID)
+				}
+			}
+		})
+	}
+	// A city v2 can run holds nothing.
+	if got := legacyHolds(v2DefaultCity(nil), "", noEnv); got != nil {
+		t.Errorf("legacyHolds(v2-ready city) = %+v, want nil", got)
+	}
+}
+
+// TestLegacyHoldOfLatchRefusal pins the ID each latch refusal maps to: its
+// parity PR; EXEC-READY for one whose fix is the operator's to apply (the
+// exec handshake, the whitespace name); RUNTIME-UNSUPPORTED for a runtime no
+// slice covers yet. Every ID is a catalog row.
+func TestLegacyHoldOfLatchRefusal(t *testing.T) {
+	catalogIDs := catalogRowIDs()
+	for _, tc := range []struct {
+		name string
+		r    latchRefusal
+		want string
+	}{
+		{"parity PR", latchRefusal{Feature: "max-age restarts", Config: "agent max_session_age on a", ParityPR: "PAR-AGE"}, "PAR-AGE"},
+		{"exec handshake fix", latchRefusal{Feature: "the exec session runtime /x", Config: `[session] provider = "exec:/x"`, Fix: "its handshake does not declare observe.v1 or report-attachment"}, "EXEC-READY"},
+		{"whitespace name fix", latchRefusal{Feature: "the exec session runtime /x", Config: `[session] provider = " exec:/x"`, Fix: "the name has surrounding whitespace"}, "EXEC-READY"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := holdIDOfRefusal(tc.r)
+			if got != tc.want || !slices.Contains(catalogIDs, got) {
+				t.Fatalf("holdIDOfRefusal(%+v) = %q, want %q in the catalog", tc.r, got, tc.want)
+			}
+		})
+	}
+	// A runtime some registry resolves but the allowlist does not know is
+	// held as unsupported, as TestV2LatchRuntimeAllowlist builds its own.
+	future := runtimeRegistry.Clone()
+	nop := func(string, config.SessionConfig, string, string) (runtime.Provider, error) {
+		return runtime.NewFake(), nil
+	}
+	if err := future.Register("nomad", nop); err != nil {
+		t.Fatal(err)
+	}
+	cfg := v2DefaultCity(func(c *config.City) { c.Session.Provider = "nomad" })
+	r, ok := v2SessionRuntimeRefusal(cfg, "", future, v2SessionRuntimeRawName(cfg, nil), v2SessionRuntimeName(cfg, nil))
+	if !ok || r.ParityPR != "" || r.Fix != "" {
+		t.Fatalf("nomad refusal = %+v, %v; want one with no parity PR and no fix", r, ok)
+	}
+	if got := holdIDOfRefusal(r); got != "RUNTIME-UNSUPPORTED" || !slices.Contains(catalogIDs, got) {
+		t.Fatalf("nomad hold ID = %q, want RUNTIME-UNSUPPORTED in the catalog", got)
+	}
+}
