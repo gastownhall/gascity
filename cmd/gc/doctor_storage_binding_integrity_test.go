@@ -79,3 +79,36 @@ func TestDoctorBlocksOnACorruptBindingWithoutStartingTheWorkStore(t *testing.T) 
 		t.Error("the work-store proxy is running after doctor checked the binding")
 	}
 }
+
+// TestDoctorPassesAHealthyBindingAndNamesIt: on a split city with a healthy
+// binding, storage-binding-integrity passes whether the city is stopped or
+// running, and names the database it checked.
+func TestDoctorPassesAHealthyBindingAndNamesIt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		running bool
+	}{
+		{name: "stopped", running: false},
+		{name: "running", running: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request, target := convergedSplitCity(t)
+			t.Setenv("GC_DOLT", "skip")
+			oldPreflight := doctorBeadStorePreflight
+			t.Cleanup(func() { doctorBeadStorePreflight = oldPreflight })
+			doctorBeadStorePreflight = func(string, func(string) (beads.Store, error)) error { return nil }
+
+			result, code := runStorageBindingIntegrityDoctor(t, request.CityPath, request.Cfg, tc.running)
+
+			if result.Status != doctor.StatusOK {
+				t.Errorf("storage-binding-integrity = status %v over a healthy binding: %s", result.Status, result.Message)
+			}
+			if code != 0 {
+				t.Errorf("doctor exits %d over a healthy binding", code)
+			}
+			if !strings.Contains(result.Message, target.Database) {
+				t.Errorf("storage-binding-integrity does not name the database %s it checked: %s", target.Database, result.Message)
+			}
+		})
+	}
+}
