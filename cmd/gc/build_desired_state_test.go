@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14799,5 +14800,189 @@ func TestRealizePoolDesiredSessionsSeatShellCarriesNoTriggerBeadID(t *testing.T)
 				}
 			}
 		})
+	}
+}
+
+// An unassigned prefix in the ready set must not use up the assigned-work
+// wake limit before the assignee predicate runs (#7209).
+func TestCollectAssignedWorkBeadsAppliesWakeLimitAfterAssignedPredicate(t *testing.T) {
+	store := beads.NewMemStore()
+	maxWakes := 1
+	cfg := &config.City{Daemon: config.DaemonConfig{MaxWakesPerTick: &maxWakes}}
+
+	if _, err := store.Create(beads.Bead{Title: "unassigned convoy row", Type: "task", Status: "open"}); err != nil {
+		t.Fatalf("create unassigned prefix row: %v", err)
+	}
+	assigned, err := store.Create(beads.Bead{
+		Title:    "assigned executable work beyond prefix",
+		Type:     "task",
+		Status:   "open",
+		Assignee: "worker-1",
+	})
+	if err != nil {
+		t.Fatalf("create assigned work: %v", err)
+	}
+
+	work, partial := collectAssignedWorkBeads(cfg, store)
+	if partial {
+		t.Fatal("collectAssignedWorkBeads reported partial results")
+	}
+	if got, want := len(work), 1; got != want {
+		t.Fatalf("assigned work count = %d, want %d; work=%#v", got, want, work)
+	}
+	if got := work[0].ID; got != assigned.ID {
+		t.Fatalf("assigned work ID = %q, want executable assignment %q beyond unassigned prefix", got, assigned.ID)
+	}
+}
+
+// The tick path filters the per-pass ready snapshot in memory; the limit must
+// apply after the assignee predicate there too.
+func TestCollectAssignedWorkBeadsCachedPassAppliesWakeLimitAfterAssignee(t *testing.T) {
+	store := beads.NewMemStore()
+	maxWakes := 1
+	cfg := &config.City{Daemon: config.DaemonConfig{MaxWakesPerTick: &maxWakes}}
+	if _, err := store.Create(beads.Bead{Title: "unassigned prefix", Type: "task", Status: "open"}); err != nil {
+		t.Fatalf("create unassigned prefix row: %v", err)
+	}
+	assigned, err := store.Create(beads.Bead{Title: "assigned work", Type: "task", Status: "open", Assignee: "worker-1"})
+	if err != nil {
+		t.Fatalf("create assigned work: %v", err)
+	}
+
+	got, _, _, readyAssigned, partial := collectAssignedWorkBeadsWithStores("", cfg, store, nil, nil, nil, newReadyDemandCache())
+	if partial {
+		t.Fatal("collectAssignedWorkBeadsWithStores reported partial results")
+	}
+	if len(got) != 1 || got[0].ID != assigned.ID {
+		t.Fatalf("got = %v, want [%s]", ids(got), assigned.ID)
+	}
+	if !readyAssigned[storeScopedBeadKey{ID: assigned.ID}] {
+		t.Fatalf("readyAssigned = %v, want %s marked ready", readyAssigned, assigned.ID)
+	}
+}
+
+// The wake limit still bounds the assigned rows, and keeps the store's order.
+func TestCollectAssignedWorkBeadsKeepsWakeLimitAndOrderAfterPrefix(t *testing.T) {
+	store := beads.NewMemStore()
+	for _, title := range []string{"unassigned one", "unassigned two"} {
+		if _, err := store.Create(beads.Bead{Title: title, Type: "task", Status: "open"}); err != nil {
+			t.Fatalf("create unassigned row: %v", err)
+		}
+	}
+	var want []string
+	for _, assignee := range []string{"worker-a", "worker-b"} {
+		b, err := store.Create(beads.Bead{Title: "work for " + assignee, Type: "task", Status: "open", Assignee: assignee})
+		if err != nil {
+			t.Fatalf("create assigned work: %v", err)
+		}
+		want = append(want, b.ID)
+	}
+	for _, tc := range []struct {
+		maxWakes int
+		want     []string
+	}{
+		{maxWakes: 1, want: want[:1]},
+		{maxWakes: 2, want: want},
+		{maxWakes: 3, want: want},
+	} {
+		maxWakes := tc.maxWakes
+		cfg := &config.City{Daemon: config.DaemonConfig{MaxWakesPerTick: &maxWakes}}
+		work, partial := collectAssignedWorkBeads(cfg, store)
+		if partial {
+			t.Fatalf("maxWakes=%d: partial results", maxWakes)
+		}
+		if got := ids(work); !slices.Equal(got, tc.want) {
+			t.Fatalf("maxWakes=%d: work = %v, want %v", maxWakes, got, tc.want)
+		}
+	}
+}
+
+// With no unassigned prefix the result is unchanged.
+func TestCollectAssignedWorkBeadsWithoutUnassignedPrefixUnchanged(t *testing.T) {
+	store := beads.NewMemStore()
+	maxWakes := 1
+	cfg := &config.City{Daemon: config.DaemonConfig{MaxWakesPerTick: &maxWakes}}
+	first, err := store.Create(beads.Bead{Title: "first assigned", Type: "task", Status: "open", Assignee: "worker-a"})
+	if err != nil {
+		t.Fatalf("create first: %v", err)
+	}
+	if _, err := store.Create(beads.Bead{Title: "second assigned", Type: "task", Status: "open", Assignee: "worker-b"}); err != nil {
+		t.Fatalf("create second: %v", err)
+	}
+	work, partial := collectAssignedWorkBeads(cfg, store)
+	if partial {
+		t.Fatal("partial results")
+	}
+	if got := ids(work); !slices.Equal(got, []string{first.ID}) {
+		t.Fatalf("work = %v, want [%s]", got, first.ID)
+	}
+}
+
+// When assignees are enumerated, each Ready read stays scoped to its assignee
+// and keeps the limit, so work assigned to anyone else is not collected.
+func TestCollectAssignedWorkBeadsPerAssigneeReadKeepsLimitAndScope(t *testing.T) {
+	store := &readyQueryRecordingStore{MemStore: beads.NewMemStore()}
+	session, err := store.Create(beads.Bead{
+		Title:  "ready worker session",
+		Type:   sessionBeadType,
+		Status: "open",
+		Metadata: map[string]string{
+			"session_name": "worker-ready",
+			"template":     "worker",
+			"state":        "asleep",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create session bead: %v", err)
+	}
+	if _, err := store.Create(beads.Bead{Title: "unassigned prefix", Type: "task", Status: "open"}); err != nil {
+		t.Fatalf("create unassigned row: %v", err)
+	}
+	foreign, err := store.Create(beads.Bead{Title: "foreign work", Type: "task", Status: "open", Assignee: "someone-else"})
+	if err != nil {
+		t.Fatalf("create foreign work: %v", err)
+	}
+	mine, err := store.Create(beads.Bead{Title: "ready work", Type: "task", Status: "open", Assignee: "worker-ready"})
+	if err != nil {
+		t.Fatalf("create ready work: %v", err)
+	}
+	maxWakes := 1
+	cfg := &config.City{Daemon: config.DaemonConfig{MaxWakesPerTick: &maxWakes}}
+
+	got, _, _, _, partial := collectAssignedWorkBeadsWithStores("", cfg, store, nil, nil, newSessionBeadSnapshot([]beads.Bead{session}))
+	if partial {
+		t.Fatal("partial results")
+	}
+	if gotIDs := ids(got); !slices.Equal(gotIDs, []string{mine.ID}) {
+		t.Fatalf("work = %v, want [%s] (not foreign %s)", gotIDs, mine.ID, foreign.ID)
+	}
+	if len(store.readyQueries) == 0 {
+		t.Fatal("no Ready read recorded")
+	}
+	for _, q := range store.readyQueries {
+		if q.Assignee == "" || q.Limit != maxWakes {
+			t.Fatalf("Ready queries = %#v, want each scoped to an assignee with Limit %d", store.readyQueries, maxWakes)
+		}
+	}
+}
+
+func TestFirstAssignedReadyCopiesAndBounds(t *testing.T) {
+	in := []beads.Bead{{ID: "u1"}, {ID: "a1", Assignee: "w"}, {ID: "u2", Assignee: "  "}, {ID: "a2", Assignee: "w"}}
+	before := slices.Clone(in)
+	for _, tc := range []struct {
+		limit int
+		want  []string
+	}{
+		{limit: 1, want: []string{"a1"}},
+		{limit: 0, want: []string{"a1", "a2"}},
+		{limit: -1, want: []string{"a1", "a2"}},
+		{limit: 5, want: []string{"a1", "a2"}},
+	} {
+		if got := ids(firstAssignedReady(in, tc.limit)); !slices.Equal(got, tc.want) {
+			t.Fatalf("limit=%d: got %v, want %v", tc.limit, got, tc.want)
+		}
+	}
+	if !reflect.DeepEqual(in, before) {
+		t.Fatalf("input modified: %#v", in)
 	}
 }
