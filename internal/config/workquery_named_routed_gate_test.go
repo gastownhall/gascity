@@ -244,3 +244,131 @@ func TestPoolDemandQueryHasNoOriginGate(t *testing.T) {
 		}
 	}
 }
+
+// TestNamedSingletonHolderSeesTemplateRoutedWork pins #9252. A canonical
+// singleton template (max_active_sessions = 1, no namepool) whose
+// [[named_session]] carries a name other than the template's is woken for work
+// routed to the template, and no pool standby is started for that work, so the
+// named session must see it. Its GC_ALIAS is its own name, not the probe target
+// (the template), so the self-target admit alone does not let it in.
+//
+// The controls keep the rest of the gate where it was: the same holder with no
+// origin, a holder named after its template, an ephemeral pool seat, a
+// named+pool hybrid (probes its pool), a named session on a multi-session
+// template (the standby, not the named session, serves that demand), and a
+// manual session of the singleton template.
+func TestNamedSingletonHolderSeesTemplateRoutedWork(t *testing.T) {
+	const cityTOML = `
+[workspace]
+name = "test-city"
+
+[[agent]]
+name = "worker"
+max_active_sessions = 1
+
+[[named_session]]
+template = "worker"
+name = "primary"
+mode = "on_demand"
+
+[[agent]]
+name = "olivia"
+max_active_sessions = 1
+
+[[named_session]]
+template = "olivia"
+mode = "on_demand"
+`
+	cfg, err := Parse([]byte(cityTOML))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if _, err := ValidateNamedSessions(cfg); err != nil {
+		t.Fatalf("ValidateNamedSessions: %v", err)
+	}
+	// namedHolder resolves a named session and its backing template and
+	// returns the env applyNamedTemplateOverrides launches it with.
+	namedHolder := func(t *testing.T, identity string) (Agent, map[string]string) {
+		t.Helper()
+		ns := FindNamedSession(cfg, identity)
+		if ns == nil {
+			t.Fatalf("named session %q not found", identity)
+		}
+		agent := FindAgent(cfg, ns.TemplateQualifiedName())
+		if agent == nil {
+			t.Fatalf("backing template %q not found", ns.TemplateQualifiedName())
+		}
+		if !agent.UsesCanonicalSingletonPoolIdentity() {
+			t.Fatalf("template %q is not a canonical singleton", agent.QualifiedName())
+		}
+		return *agent, map[string]string{
+			"GC_SESSION_ORIGIN": "named",
+			"GC_TEMPLATE":       ns.TemplateQualifiedName(),
+			"GC_ALIAS":          ns.QualifiedName(),
+			"GC_AGENT":          ns.QualifiedName(),
+		}
+	}
+	type gateCase struct {
+		name  string
+		setup func(t *testing.T) (Agent, map[string]string, string)
+		see   bool
+	}
+	cases := []gateCase{
+		{"distinct-name", func(t *testing.T) (Agent, map[string]string, string) {
+			a, env := namedHolder(t, "primary")
+			return a, env, "worker"
+		}, true},
+		{"control-distinct-name-origin-cleared", func(t *testing.T) (Agent, map[string]string, string) {
+			a, env := namedHolder(t, "primary")
+			env["GC_SESSION_ORIGIN"] = ""
+			return a, env, "worker"
+		}, true},
+		{"control-name-omitted", func(t *testing.T) (Agent, map[string]string, string) {
+			a, env := namedHolder(t, "olivia")
+			return a, env, "olivia"
+		}, true},
+		{"control-pool-ephemeral", func(_ *testing.T) (Agent, map[string]string, string) {
+			return Agent{Name: "worker", MaxActiveSessions: ptrInt(3)}, map[string]string{
+				"GC_SESSION_ORIGIN": "ephemeral",
+			}, "worker"
+		}, true},
+		{"control-named-pool-hybrid-gated", func(_ *testing.T) (Agent, map[string]string, string) {
+			return Agent{Name: "olivia", PoolName: "crew"}, map[string]string{
+				"GC_SESSION_ORIGIN": "named",
+				"GC_TEMPLATE":       "olivia",
+				"GC_ALIAS":          "olivia",
+			}, "crew"
+		}, false},
+		{"control-named-multi-session-template-gated", func(_ *testing.T) (Agent, map[string]string, string) {
+			return Agent{Name: "worker", MaxActiveSessions: ptrInt(3)}, map[string]string{
+				"GC_SESSION_ORIGIN": "named",
+				"GC_TEMPLATE":       "worker",
+				"GC_ALIAS":          "primary",
+			}, "worker"
+		}, false},
+		{"control-manual-singleton-session-gated", func(t *testing.T) (Agent, map[string]string, string) {
+			a, env := namedHolder(t, "primary")
+			env["GC_SESSION_ORIGIN"] = "manual"
+			return a, env, "worker"
+		}, false},
+	}
+	queries := []struct {
+		name  string
+		query func(Agent) string
+	}{
+		{"EffectiveWorkQuery", func(a Agent) string { return a.EffectiveWorkQuery() }},
+		{"EffectiveRoutedPoolQuery", func(a Agent) string { return a.EffectiveRoutedPoolQuery() }},
+	}
+	for _, q := range queries {
+		for _, c := range cases {
+			t.Run(q.name+"/"+c.name, func(t *testing.T) {
+				agent, env, route := c.setup(t)
+				out := runShellWithFakeBd(t, q.query(agent), env, fakeBDSelfRoutedFrontier(route, "routed-bead"))
+				if got := strings.Contains(out, "routed-bead"); got != c.see {
+					t.Errorf("agent %q with GC_SESSION_ORIGIN=%q GC_TEMPLATE=%q GC_ALIAS=%q: saw work routed to %q = %v, want %v\noutput = %q",
+						agent.QualifiedName(), env["GC_SESSION_ORIGIN"], env["GC_TEMPLATE"], env["GC_ALIAS"], route, got, c.see, out)
+				}
+			})
+		}
+	}
+}
