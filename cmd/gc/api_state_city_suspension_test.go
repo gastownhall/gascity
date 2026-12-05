@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/config"
@@ -115,4 +116,42 @@ func TestControllerStateCitySuspensionIsRuntimeOnly(t *testing.T) {
 	if cs.configDirty.Load() {
 		t.Fatal("city resume set configDirty")
 	}
+}
+
+// TestControllerStateSuspendCitySurvivesUnparsableCityConfig is AC-8 of PR
+// #5696: a running controller whose city.toml no longer loads still serves
+// the city suspend — the toggle is runtime-only, so it neither refreshes
+// the config snapshot nor rolls anything back. SuspendCity returns nil, the
+// runtime state records the suspension, the event is recorded, and the
+// controller wake fires.
+func TestControllerStateSuspendCitySurvivesUnparsableCityConfig(t *testing.T) {
+	cs, tomlPath := newControllerStateMutationHarness(t)
+	rec := events.NewFake()
+	cs.eventProv = rec
+	cfg, err := config.Load(fsys.OSFS{}, tomlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs.cfg = cfg // published generation
+
+	// The published config stops loading: an unparsable city.toml.
+	if err := os.WriteFile(tomlPath, []byte("workspace = { name = \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cs.SuspendCity(); err != nil {
+		t.Fatalf("SuspendCity = %v, want nil: the city toggle is runtime-only and must not need the city config to load", err)
+	}
+	st, err := suspensionstate.Load(fsys.OSFS{}, cs.cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !suspensionstate.IsCitySuspended(st) {
+		t.Fatal("city not suspended after SuspendCity")
+	}
+	evts := citySuspensionEvents(rec, events.CitySuspended)
+	if len(evts) != 1 || evts[0].Actor != "gc" {
+		t.Fatalf("city.suspended events = %+v, want one with actor gc", evts)
+	}
+	drainPoke(t, cs, "SuspendCity")
 }
