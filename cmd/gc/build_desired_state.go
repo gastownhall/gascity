@@ -3345,6 +3345,12 @@ type readyDemandCache struct {
 	// reads, so a blocker is read once per read point rather than once per
 	// gated snapshot (a store's live and cached snapshots are both gated).
 	gate *readywork.LegGate
+	// admission judges each snapshot row's workflow input
+	// (readywork.InputAdmission) after the cross-store gate, on every city,
+	// so a step whose input is held is not counted as demand. One admission
+	// serves the read point: a store's live and cached snapshots, and the
+	// backfill that merges them, share one judgment of each workflow.
+	admission *readywork.InputAdmission
 	// sessions is the session-class store the closed named-session index is
 	// built from, set by withSessionsStore for a pass led by a WORK store
 	// (gc doctor's demand-migration sweep). Unset, the pass's leading store
@@ -3374,7 +3380,19 @@ func (c *readyDemandCache) withCrossStoreGate(cityPath string, cfg *config.City,
 	if c == nil {
 		return c
 	}
-	return c.withGateLegs(crossStoreGateLegs(cityPath, cfg, cityStore, rigStores, suspendedRigPaths))
+	gate, ready := crossStoreGateLegs(cityPath, cfg, cityStore, rigStores, suspendedRigPaths)
+	return c.withGateLegs(gate).withInputAdmission(ready)
+}
+
+// withInputAdmission arms the cache with the workflow-input judgment over
+// legs, the city's ready legs (crossStoreGateLegs), and returns it; nil legs
+// leave every row admitted.
+func (c *readyDemandCache) withInputAdmission(legs []readywork.Leg) *readyDemandCache {
+	if c == nil || legs == nil {
+		return c
+	}
+	c.admission = readywork.NewInputAdmission(legs, time.Now)
+	return c
 }
 
 // withGateLegs arms the cache with legs, a split city's gate legs, and returns
@@ -3393,12 +3411,23 @@ func (c *readyDemandCache) withGateLegs(legs []readywork.Leg) *readyDemandCache 
 // one of the legs is left as read. A gate that cannot be evaluated in time
 // keeps the ungated rows and reports a partial result: demand must never be
 // under-counted from a read hiccup (see readyDemandCache).
+//
+// The rows it keeps are then judged for workflow input (admission): a row
+// whose input is held is dropped, and one whose judgment fails is kept, with
+// the snapshot marked partial. The judgment is bounded by the same deadline
+// (admitInputRows).
 func (c *readyDemandCache) gateSnapshot(store beads.Store, rows []beads.Bead, err error) ([]beads.Bead, error) {
-	if c == nil || len(c.gateLegs) == 0 {
+	if c == nil {
 		return rows, err
 	}
-	gated, gateErr := gateReadyRows(c.gate, crossStoreGateLeg(c.gateLegs, store), rows, err, crossStoreGateDeadline)
-	return gated, joinGateErr(err, gateErr)
+	if len(c.gateLegs) > 0 {
+		gated, gateErr := gateReadyRows(c.gate, crossStoreGateLeg(c.gateLegs, store), rows, err, crossStoreGateDeadline)
+		rows, err = gated, joinGateErr(err, gateErr)
+	}
+	if c.admission == nil {
+		return rows, err
+	}
+	return admitInputRows(c.admission, rows, err, crossStoreGateDeadline)
 }
 
 type readyDemandEntry struct {

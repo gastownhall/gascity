@@ -126,6 +126,19 @@ func MembersOn(leg beads.FederatedReader, convoyID string, includeClosed bool) (
 	})
 }
 
+// MembersThrough is MembersIn for a reader that owns the residence rule
+// itself: the convoy's membership edges are read through reads, the store
+// that holds the convoy, and each tracked member is resolved by resolve. A
+// resolve error wrapping beads.ErrNotFound or beads.ErrMetadataParse becomes
+// an unresolved placeholder, as MembersIn reports them; any other resolve
+// error fails the read unchanged, so a caller can tell its own errors apart.
+func MembersThrough(reads beads.LiveReader, convoyID string, includeClosed bool, resolve func(id string) (beads.Bead, error)) ([]beads.Bead, error) {
+	if reads == nil {
+		return nil, fmt.Errorf("listing members of convoy %s: %w", convoyID, ErrNoConvoyClass)
+	}
+	return membersFrom(reads, convoyID, includeClosed, resolve)
+}
+
 // convoyReads are the reads a convoy's own store answers for its membership.
 type convoyReads interface {
 	Get(id string) (beads.Bead, error)
