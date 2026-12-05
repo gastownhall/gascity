@@ -48,10 +48,10 @@ COPY contrib/events-scripts/gc-events-k8s /usr/local/bin/gc-events-k8s
 WORKDIR /city
 USER gcagent
 
-# gc does not harvest SIGCHLD, so bd/dolt/git processes that reparent to it
-# would pile up as <defunct> zombies. Run tini as PID 1 to reap those orphans
-# and forward signals to gc, which becomes tini's direct child via `exec gc` in
-# CMD below.
+# Run tini as PID 1 to reap the bd/dolt/git processes that reparent to it and
+# forward signals to gc, which becomes tini's direct child via `exec gc` in CMD
+# below. (gc started as PID 1 runs its own built-in init with the same job; with
+# tini in front, gc is not PID 1 and runs in-process.)
 #
 # tini ships in the base image (Dockerfile.base). Fail the build if the inherited
 # gc-agent layer predates that install, rather than shipping a controller image
