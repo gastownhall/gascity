@@ -289,10 +289,11 @@ func (*sessionReconcilerDoctorCheck) Fix(_ *doctor.CheckContext) error { return 
 // and for a v2 city that sets a key v2 ignores (v2IgnoredSettings); OK
 // otherwise. The message names the resolved mode and why: set explicitly, the
 // v2 default, or the legacy fallback. Resolution comes from the latch itself,
-// so doctor and controller start never disagree. Under every mode it also
-// lists, as Details, the v2 refusals the config would hit, a dry run of an
-// explicit v2; under v2, the last pass's age when the controller answers; and
-// each class store's C0.7 capabilities. C0.7 makes a latched v2 whose boot it
+// so doctor and controller start never disagree. When the city resolves
+// legacy (a pin, an alias, the unset-key fallback, or a refused value) it
+// lists, as Details, each legacy hold (legacyHolds) by ID; under v2, the
+// last pass's age when the controller answers; and each class store's C0.7
+// capabilities. C0.7 makes a latched v2 whose boot it
 // would refuse an error.
 func (c *sessionReconcilerDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult {
 	r := &doctor.CheckResult{Name: c.Name()}
@@ -350,8 +351,10 @@ func (c *sessionReconcilerDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.Che
 			r.FixHint = firstHint(r.FixHint, hint)
 		}
 	}
-	for _, refusal := range v2LatchRefusals(c.cfg, cityPathOf(ctx), c.lookupEnv) {
-		r.Details = append(r.Details, "v2 would refuse: "+refusal.String())
+	if mode == reconcilerLegacy {
+		for _, h := range legacyHolds(c.cfg, cityPathOf(ctx), c.lookupEnv) {
+			r.Details = append(r.Details, "legacy hold "+h.ID+": "+h.Reason)
+		}
 	}
 	if mode == reconcilerV2 && ctx != nil && ctx.CityPath != "" && c.queryPass != nil {
 		if st, qerr := c.queryPass(ctx.CityPath); qerr == nil && st.Passes > 0 {
