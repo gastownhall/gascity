@@ -55,8 +55,12 @@ type supervisorTrackedEnv struct {
 type supervisorWithheldEnv struct {
 	// Prefix is the provider prefix, for example "ANTHROPIC_".
 	Prefix string
-	// Dropped are the withheld names the service env does not carry, sorted.
+	// Dropped are the withheld names the service env does not carry, because
+	// secrets.env has no value for them, sorted.
 	Dropped []string
+	// Replaced are the withheld names that took a secrets.env value other
+	// than the shell's, sorted.
+	Replaced []string
 	// CredentialSources are the durable tiers that supplied the prefix's
 	// secret-class names, in source order.
 	CredentialSources []supervisorEnvSource
@@ -100,9 +104,12 @@ func (p *supervisorProviderTiers) withholdsShellRouting() bool {
 	return len(p.durable) > 0 && !p.shellSecret && len(p.shellRouting) > 0
 }
 
-// withhold withholds the prefix's shell routing names from env, and reports
-// the removed names.
-func (p *supervisorProviderTiers) withhold(prefix string, env map[string]supervisorTrackedEnv) supervisorWithheldEnv {
+// withhold withholds the prefix's shell routing names from env. A name takes
+// secrets' non-empty value for it when there is one (the value the
+// secrets.env tier would have filled had the shell not set it) and is
+// removed from env otherwise. It reports the removed names and the names
+// whose value changed.
+func (p *supervisorProviderTiers) withhold(prefix string, env map[string]supervisorTrackedEnv, secrets map[string]string) supervisorWithheldEnv {
 	group := supervisorWithheldEnv{Prefix: prefix}
 	for source := range p.durable {
 		group.CredentialSources = append(group.CredentialSources, source)
@@ -110,8 +117,16 @@ func (p *supervisorProviderTiers) withhold(prefix string, env map[string]supervi
 	slices.Sort(group.CredentialSources)
 	sort.Strings(p.shellRouting)
 	for _, name := range p.shellRouting {
-		delete(env, name)
-		group.Dropped = append(group.Dropped, name)
+		val := secrets[name]
+		if val == "" {
+			delete(env, name)
+			group.Dropped = append(group.Dropped, name)
+			continue
+		}
+		if val != env[name].Value {
+			group.Replaced = append(group.Replaced, name)
+		}
+		env[name] = supervisorTrackedEnv{Value: val, Source: supervisorEnvSourceSecretsFile}
 	}
 	return group
 }
@@ -121,10 +136,10 @@ func (p *supervisorProviderTiers) withhold(prefix string, env map[string]supervi
 // prefix whose secret-class names (processenv.ClassifyProviderEnv) all come
 // from secrets.env or launchctl, it withholds every routing-class name the
 // implicit shell scan supplied (supervisorProviderTiers.withhold) and reports
-// the names it dropped. Secret- and setting-class names and GC_SUPERVISOR_ENV
-// opt-ins are never touched, and a setting-class name never decides which
-// tier a prefix's credentials come from.
-func withholdShellRoutingBesideDurableCredentials(env map[string]supervisorTrackedEnv) []supervisorWithheldEnv {
+// the names it dropped or whose value it replaced. Secret- and setting-class
+// names and GC_SUPERVISOR_ENV opt-ins are never touched, and a setting-class
+// name never decides which tier a prefix's credentials come from.
+func withholdShellRoutingBesideDurableCredentials(env map[string]supervisorTrackedEnv, secrets map[string]string) []supervisorWithheldEnv {
 	byPrefix := make(map[string]*supervisorProviderTiers)
 	for name, entry := range env {
 		prefix, class := processenv.ClassifyProviderEnv(name)
@@ -143,7 +158,7 @@ func withholdShellRoutingBesideDurableCredentials(env map[string]supervisorTrack
 		if !p.withholdsShellRouting() {
 			continue
 		}
-		if group := p.withhold(prefix, env); len(group.Dropped) > 0 {
+		if group := p.withhold(prefix, env, secrets); len(group.Dropped)+len(group.Replaced) > 0 {
 			withheld = append(withheld, group)
 		}
 	}

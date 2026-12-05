@@ -310,3 +310,48 @@ func TestSupervisorServiceEnvPersistsExplicitShellRouting(t *testing.T) {
 		}
 	}
 }
+
+// TestSupervisorServiceEnvTakesWithheldRoutingFromSecretsFile pins AC-5: a
+// withheld shell routing name that secrets.env also sets persists with the
+// file's value and source, beside the file's credential. The install reports
+// the name as replaced only when the file's value differs from the shell's.
+func TestSupervisorServiceEnvTakesWithheldRoutingFromSecretsFile(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		fileValue    string
+		wantWithheld []supervisorWithheldEnv
+	}{
+		{
+			name:      "file value differs",
+			fileValue: "https://file.example.test",
+			wantWithheld: []supervisorWithheldEnv{{
+				Prefix:            "ANTHROPIC_",
+				Replaced:          []string{"ANTHROPIC_BASE_URL"},
+				CredentialSources: []supervisorEnvSource{supervisorEnvSourceSecretsFile},
+			}},
+		},
+		{
+			name:      "file value matches",
+			fileValue: "https://shell.example.test",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			isolateSupervisorRoutingEnv(t)
+			t.Setenv("ANTHROPIC_BASE_URL", "https://shell.example.test")
+			writeSupervisorSecretsEnvFile(t, "ANTHROPIC_AUTH_TOKEN=tok-file\nANTHROPIC_BASE_URL="+tt.fileValue+"\n")
+
+			data, err := buildSupervisorServiceData()
+			if err != nil {
+				t.Fatalf("buildSupervisorServiceData: %v", err)
+			}
+			got := supervisorServiceEnvByName(data.ExtraEnv)
+			want := supervisorServiceEnvVar{Name: "ANTHROPIC_BASE_URL", Value: tt.fileValue, Source: supervisorEnvSourceSecretsFile}
+			if got["ANTHROPIC_BASE_URL"] != want {
+				t.Fatalf("ExtraEnv[ANTHROPIC_BASE_URL] = %+v, want %+v", got["ANTHROPIC_BASE_URL"], want)
+			}
+			if !reflect.DeepEqual(data.WithheldEnv, tt.wantWithheld) {
+				t.Fatalf("WithheldEnv = %+v, want %+v", data.WithheldEnv, tt.wantWithheld)
+			}
+		})
+	}
+}
