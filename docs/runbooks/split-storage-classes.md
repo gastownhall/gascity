@@ -1528,8 +1528,11 @@ fails every hook with `running work query: exit status 1`.
 An agent's `work_query` and `scale_check` are shell text that `gc` runs for you.
 A custom one written before the split may read only the work ledger, or may
 lose a reader failure, and nothing in the split boot check notices. After the
-split such a query returns a short or empty list instead of an error, so work
-in the relocated classes is never picked up.
+split, `gc bd ready` and `gc bd list --ready` are refused on a split city. A
+query that hides that refusal (`2>/dev/null`, `|| printf '[]'`, a trailing
+pipeline stage) or sets `GC_BD_ALLOW_RELOCATED_CLASS_READ=1` gets a short or
+empty list instead of an error, so work in the relocated classes is never
+picked up.
 
 `gc config show --validate` reads each agent's resolved `work_query` and
 `scale_check` as text (imported packs, patches and overlays included) and prints

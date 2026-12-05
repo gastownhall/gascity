@@ -121,10 +121,11 @@ func splitBlindReaderAdvisory(masked string) []string {
 	for _, segment := range readyLintGCBd.FindAllString(masked, -1) {
 		fields := strings.Fields(segment)
 		for i := 2; i < len(fields); i++ {
-			if fields[i] == "ready" && !strings.HasPrefix(fields[i-1], "-") {
+			prev := fields[i-1]
+			if fields[i] == "ready" && (!strings.HasPrefix(prev, "-") || strings.Contains(prev, "=")) {
 				return []string{splitBlindMessage("gc bd ... ready")}
 			}
-			if fields[i] == "--ready" || strings.HasPrefix(fields[i], "--ready=") {
+			if bdRelocatedClassFrontierFlagIsOn(fields[i]) {
 				return []string{splitBlindMessage("gc bd ... list --ready")}
 			}
 		}
