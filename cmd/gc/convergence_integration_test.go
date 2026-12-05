@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1699,5 +1700,221 @@ func TestConvergenceHandoffIsExclusive(t *testing.T) {
 		if got := wins.Load(); got != 1 {
 			t.Fatalf("%d of %d concurrent starts won, want exactly 1", got, contenders)
 		}
+	})
+}
+
+// newAbandonedHandoff returns a handoff already withdrawn, as it would be
+// after the socket caller's reply wait expired before the event loop
+// dispatched the request.
+func newAbandonedHandoff(t *testing.T) *convergenceHandoff {
+	t.Helper()
+	h := &convergenceHandoff{}
+	if !h.abandon() {
+		t.Fatal("a fresh handoff must be abandonable")
+	}
+	return h
+}
+
+// convergenceStoreSnapshot renders the store's full bead listing for
+// before/after comparison: a refused request must not touch the store.
+func convergenceStoreSnapshot(t *testing.T, store *beads.MemStore) string {
+	t.Helper()
+	all, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
+	if err != nil {
+		t.Fatalf("listing store: %v", err)
+	}
+	parts := make([]string, 0, len(all))
+	for _, b := range all {
+		parts = append(parts, b.ID+" "+b.Status+" "+b.Title)
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "\n")
+}
+
+// wantRefusal asserts that reply is the dispatch refusal for command and
+// that nothing but the refusal was produced.
+func wantRefusal(t *testing.T, command string, reply convergenceReply) {
+	t.Helper()
+	if !strings.Contains(reply.Error, "request abandoned") ||
+		!strings.Contains(reply.Error, "not run") {
+		t.Errorf("%s: reply = %+v, want the abandoned-request refusal", command, reply)
+	}
+	if reply.Result != nil {
+		t.Errorf("%s: refused request returned a result %s", command, reply.Result)
+	}
+}
+
+// TestConvergenceAbandonedRequestNotRunForAnyCommand: a request abandoned
+// before processing starts is refused at dispatch for every convergence
+// command, on both dequeue paths — the event loop's tick drain and the
+// low-latency between-ticks arm — without touching the store, with the
+// skipped command named in the controller log, and with its single refusal
+// reply delivered without blocking the drain (gastownhall/gascity#8387).
+func TestConvergenceAbandonedRequestNotRunForAnyCommand(t *testing.T) {
+	cr, store := setupConvergenceRuntime(t)
+
+	// One live loop as the fixture the lifecycle commands target.
+	if r := cr.handleConvergenceRequest(context.Background(), convergenceRequest{
+		Command: "create",
+		Params:  map[string]string{"formula": "test-formula", "target": "test-agent"},
+	}); r.Error != "" {
+		t.Fatalf("fixture create failed: %q", r.Error)
+	}
+	loops, err := store.List(beads.ListQuery{Type: "convergence"})
+	if err != nil {
+		t.Fatalf("listing fixture loops: %v", err)
+	}
+	if len(loops) != 1 {
+		t.Fatalf("fixture created %d loops, want 1", len(loops))
+	}
+	rootID := loops[0].ID
+	before := convergenceStoreSnapshot(t, store)
+
+	commands := []struct {
+		command string
+		params  map[string]string
+		beadID  string
+	}{
+		{command: "create", params: map[string]string{"formula": "test-formula", "target": "test-agent", "max_iterations": "3"}},
+		{command: "retry", beadID: rootID},
+		{command: "approve", beadID: rootID},
+		{command: "iterate", beadID: rootID},
+		{command: "stop", beadID: rootID},
+	}
+	for _, tc := range commands {
+		t.Run(tc.command, func(t *testing.T) {
+			// Tick drain path: processConvergenceRequests dequeues and
+			// replies exactly as the event loop's tick does.
+			viaDrain := convergenceRequest{
+				Command: tc.command, BeadID: tc.beadID, Params: tc.params,
+				replyCh: make(chan convergenceReply, 1),
+				handoff: newAbandonedHandoff(t),
+			}
+			cr.convergenceReqCh <- viaDrain
+			cr.processConvergenceRequests(context.Background())
+			select {
+			case reply := <-viaDrain.replyCh:
+				wantRefusal(t, tc.command, reply)
+			default:
+				t.Fatalf("%s: tick drain delivered no refusal reply", tc.command)
+			}
+
+			// Between-ticks arm path: the low-latency select arm delegates
+			// to the same shared wrapper and sends its reply the same way.
+			viaArm := convergenceRequest{
+				Command: tc.command, BeadID: tc.beadID, Params: tc.params,
+				replyCh: make(chan convergenceReply, 1),
+				handoff: newAbandonedHandoff(t),
+			}
+			reply := cr.safeHandleConvergenceRequest(context.Background(), viaArm)
+			viaArm.replyCh <- reply
+			wantRefusal(t, tc.command, reply)
+
+			if logText := cr.stderr.(*bytes.Buffer).String(); !strings.Contains(logText, "convergence: "+tc.command) {
+				t.Errorf("controller log %q does not identify the skipped %s command", logText, tc.command)
+			}
+			if after := convergenceStoreSnapshot(t, store); after != before {
+				t.Errorf("store changed after refusing %s:\nbefore:\n%s\nafter:\n%s", tc.command, before, after)
+			}
+		})
+	}
+
+	t.Run("refusal reply never blocks a following valid request", func(t *testing.T) {
+		cr, _ := setupConvergenceRuntime(t)
+		params := map[string]string{"formula": "test-formula", "target": "test-agent"}
+		abandoned := convergenceRequest{
+			Command: "create", Params: params,
+			replyCh: make(chan convergenceReply, 1), handoff: newAbandonedHandoff(t),
+		}
+		valid := convergenceRequest{
+			Command: "create", Params: params,
+			replyCh: make(chan convergenceReply, 1),
+		}
+		cr.convergenceReqCh <- abandoned
+		cr.convergenceReqCh <- valid
+		// Nobody reads abandoned's reply; the drain must still complete.
+		cr.processConvergenceRequests(context.Background())
+		select {
+		case reply := <-abandoned.replyCh:
+			wantRefusal(t, "create", reply)
+		default:
+			t.Fatal("no refusal reply for the abandoned request")
+		}
+		select {
+		case reply := <-valid.replyCh:
+			if reply.Error != "" {
+				t.Fatalf("valid create after a refusal failed: %q", reply.Error)
+			}
+		default:
+			t.Fatal("the valid request after a refusal got no reply")
+		}
+	})
+
+	t.Run("nil and pending handoffs still run", func(t *testing.T) {
+		cr, store := setupConvergenceRuntime(t)
+		// A nil handoff: an in-process request with no socket caller.
+		var plain convergenceRequest
+		if err := json.Unmarshal([]byte(`{"command":"create","params":{"formula":"test-formula","target":"test-agent"}}`), &plain); err != nil {
+			t.Fatalf("decoding payload: %v", err)
+		}
+		if r := cr.handleConvergenceRequest(context.Background(), plain); r.Error != "" {
+			t.Fatalf("nil-handoff create failed: %q", r.Error)
+		}
+		// A pending handoff: allocated but neither started nor abandoned.
+		pending := convergenceRequest{
+			Command: "create",
+			Params:  map[string]string{"formula": "test-formula", "target": "other-agent"},
+			replyCh: make(chan convergenceReply, 1),
+			handoff: &convergenceHandoff{},
+		}
+		if r := cr.handleConvergenceRequest(context.Background(), pending); r.Error != "" {
+			t.Fatalf("pending-handoff create failed: %q", r.Error)
+		}
+		loops, err := store.List(beads.ListQuery{Type: "convergence"})
+		if err != nil {
+			t.Fatalf("listing loops: %v", err)
+		}
+		if len(loops) != 2 {
+			t.Fatalf("%d loops created, want 2 (one nil-handoff, one pending-handoff)", len(loops))
+		}
+	})
+
+	t.Run("full queue keeps the enqueue timeout without inserting", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cr, _ := setupConvergenceRuntime(t)
+			dummy := convergenceRequest{
+				Command: "create",
+				Params:  map[string]string{"formula": "test-formula", "target": "test-agent"},
+				replyCh: make(chan convergenceReply, 1),
+				handoff: &convergenceHandoff{},
+			}
+			for i := 0; i < cap(cr.convergenceReqCh); i++ {
+				cr.convergenceReqCh <- dummy
+			}
+			payload, err := json.Marshal(map[string]string{"command": "stop", "bead_id": "bd-nonexistent"})
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			server, client := net.Pipe()
+			defer client.Close() //nolint:errcheck
+			go func() {
+				handleConvergeSocketCmd(server, string(payload), cr.convergenceReqCh)
+				server.Close() //nolint:errcheck
+			}()
+			line, err := bufio.NewReader(client).ReadString('\n')
+			if err != nil {
+				t.Fatalf("reading reply: %v", err)
+			}
+			var reply convergenceReply
+			if err := json.Unmarshal([]byte(line), &reply); err != nil {
+				t.Fatalf("decoding reply %q: %v", line, err)
+			}
+			if !strings.Contains(reply.Error, "controller busy (request timeout)") {
+				t.Fatalf("reply = %+v, want the enqueue timeout error", reply)
+			}
+			if got := len(cr.convergenceReqCh); got != cap(cr.convergenceReqCh) {
+				t.Fatalf("queue holds %d after the refused enqueue, want %d (nothing inserted)", got, cap(cr.convergenceReqCh))
+			}
+		})
 	})
 }
