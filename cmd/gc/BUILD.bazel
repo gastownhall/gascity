@@ -2776,6 +2776,7 @@ go_test(
         "testdata/**",
         "*.go",
     ]) + [
+        "//:engdocs_reconciler_v2",
         "//:go.mod",
         "//:go_work_files",
         "//:repo_go_srcs",

@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -383,5 +385,98 @@ func TestExplicitLegacyModeReadRunsNoProbe(t *testing.T) {
 	cityRunsV2(cityPath, unset)
 	if probes.Load() == 0 {
 		t.Fatal("unset-key mode read on an exec city probed nothing; the probe counter is not wired")
+	}
+}
+
+// docSection is the body of doc's "## <heading>" section, up to the next
+// level-2 heading.
+func docSection(t *testing.T, doc, heading string) string {
+	t.Helper()
+	_, section, ok := strings.Cut(doc, "\n## "+heading+"\n")
+	if !ok {
+		t.Fatalf("engdocs/architecture/reconciler-v2.md has no %q section", "## "+heading)
+	}
+	if next := strings.Index(section, "\n## "); next >= 0 {
+		section = section[:next]
+	}
+	return section
+}
+
+// docTableRows is each body row of the first Markdown table in section, as
+// trimmed cells with backticks dropped.
+func docTableRows(section string) [][]string {
+	var rows [][]string
+	inTable := false
+	for _, line := range strings.Split(section, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "|") {
+			if inTable {
+				break
+			}
+			continue
+		}
+		if !inTable {
+			inTable = true // the header row
+			continue
+		}
+		if strings.HasPrefix(line, "|---") || strings.HasPrefix(line, "| ---") {
+			continue
+		}
+		var cells []string
+		for _, cell := range strings.Split(strings.Trim(line, "|"), "|") {
+			cells = append(cells, strings.TrimSpace(strings.ReplaceAll(cell, "`", "")))
+		}
+		rows = append(rows, cells)
+	}
+	return rows
+}
+
+// TestReconcilerV2DocPinsLegacyRetirement pins the plan of record to the
+// code: the "Legacy retirement" hold table lists legacyHoldCatalog's IDs in
+// order (a parity slice deletes both rows together), the summary no longer
+// calls v2 trace-only, the deleted keyed queue and router are not cited, and
+// the doctor table splits a legacy pin by whether a hold needs it.
+func TestReconcilerV2DocPinsLegacyRetirement(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), "engdocs", "architecture", "reconciler-v2.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(raw)
+
+	var holdIDs []string
+	for _, row := range docTableRows(docSection(t, doc, "Legacy retirement")) {
+		holdIDs = append(holdIDs, row[0])
+	}
+	if want := legacyHoldCatalogIDs(); !slices.Equal(holdIDs, want) {
+		t.Errorf("Legacy retirement hold table IDs = %q, want legacyHoldCatalog's %q", holdIDs, want)
+	}
+
+	if summary := docSection(t, doc, "Summary"); strings.Contains(strings.ToLower(summary), "trace-only") {
+		t.Errorf("## Summary still says trace-only:\n%s", summary)
+	}
+	for _, stale := range []string{"internal/workqueue", "reconcile_router.go"} {
+		if strings.Contains(doc, stale) {
+			t.Errorf("the doc cites %s, which no longer exists", stale)
+		}
+	}
+
+	_, doctorTable, ok := strings.Cut(doc, "has a `daemon-session-reconciler` check")
+	if !ok {
+		t.Fatal("the doc has no daemon-session-reconciler doctor table")
+	}
+	var heldOK, unheldWarn bool
+	for _, row := range docTableRows(doctorTable) {
+		if len(row) < 2 || !strings.HasPrefix(row[0], "legacy") {
+			continue
+		}
+		switch {
+		case strings.Contains(row[0], "no hold") && strings.HasPrefix(row[1], "WARN") && strings.Contains(row[1], "deprecated"):
+			unheldWarn = true
+		case strings.Contains(row[0], "hold") && strings.HasPrefix(row[1], "OK"):
+			heldOK = true
+		}
+	}
+	if !heldOK || !unheldWarn {
+		t.Errorf("doctor table legacy rows: with a hold OK = %v, no hold WARN deprecated = %v; want both", heldOK, unheldWarn)
 	}
 }
