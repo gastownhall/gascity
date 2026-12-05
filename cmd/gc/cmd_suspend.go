@@ -75,7 +75,12 @@ func cmdSuspend(args []string, jsonOut bool, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc suspend: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	if c := apiClient(cityPath); c != nil {
+	// The supervisor fallthrough route, not apiClient: a supervisor-managed
+	// city has a live controller socket of unknown hosting mode and no
+	// [api] port, the shape where the general route returns nil and the
+	// direct write below cannot poke the out-of-process controller. The
+	// reason string is unused: this command has the local fallback.
+	if c, _ := supervisorFallthroughMutationAPIClient(cityPath); c != nil {
 		err := c.SuspendCity()
 		if err == nil {
 			return writeCitySuspensionSuccess(stdout, stderr, cityPath, true, jsonOut)
@@ -96,7 +101,9 @@ func cmdResume(args []string, jsonOut bool, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc resume: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	if c := apiClient(cityPath); c != nil {
+	// Same supervisor fallthrough route as cmdSuspend: the supervisor hosts
+	// the controller for a city with no standalone [api] port.
+	if c, _ := supervisorFallthroughMutationAPIClient(cityPath); c != nil {
 		err := c.ResumeCity()
 		if err == nil {
 			return writeCitySuspensionSuccess(stdout, stderr, cityPath, false, jsonOut)
