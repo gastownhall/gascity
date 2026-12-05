@@ -934,15 +934,17 @@ func claimNudgeFor(cfg *config.City, session beads.Bead) string {
 	return nudge
 }
 
+// stalledPoolClaimNudgeFor is the claim text the stalled-claim backstop (and
+// a warm bind, through warmBindClaimText) sends a pool seat: the built-in
+// pool claim line for any known template, and "" when the template names no
+// configured agent (fail-closed). The agent's configured nudge is startup
+// text; claim recovery never resends it, so a seat that missed its startup
+// nudge is still told to claim (#9196 option a).
 func stalledPoolClaimNudgeFor(cfg *config.City, session beads.Bead) string {
-	nudge, known := configuredClaimNudgeFor(cfg, session)
-	if !known {
+	if _, known := configuredClaimNudgeFor(cfg, session); !known {
 		return ""
 	}
-	if nudge == "" {
-		return defaultPoolClaimNudge
-	}
-	return nudge
+	return defaultPoolClaimNudge
 }
 
 // heldClaimNudgeFor is stalledPoolClaimNudgeFor for a seat whose claim beadID
