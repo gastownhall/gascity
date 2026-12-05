@@ -1746,7 +1746,8 @@ type supervisorServiceData struct {
 	ExtraEnv      []supervisorServiceEnvVar
 	// WithheldEnv lists, per provider prefix, the calling shell's routing
 	// names the install did not persist because that provider's credentials
-	// come only from a durable tier.
+	// come only from a durable tier: those it dropped and those that took
+	// secrets.env's value instead.
 	WithheldEnv []supervisorWithheldEnv
 	// PortInUseExitCode is the exit code the supervisor returns on a duplicate
 	// API-port collision; the systemd unit lists it in RestartPreventExitStatus
@@ -1944,7 +1945,8 @@ func supervisorServiceExtraEnv() ([]supervisorServiceEnvVar, []supervisorWithhel
 	// entry must clear the same gate the other tiers use — the persist
 	// allowlist or an explicit opt-in — so a stray key cannot bloat the
 	// service env.
-	for key, val := range supervisorSecretsEnvFileEntries() {
+	secrets := supervisorSecretsEnvFileEntries()
+	for key, val := range secrets {
 		if val == "" {
 			continue
 		}
@@ -1957,7 +1959,7 @@ func supervisorServiceExtraEnv() ([]supervisorServiceEnvVar, []supervisorWithhel
 		env[key] = supervisorTrackedEnv{Value: val, Source: supervisorEnvSourceSecretsFile}
 	}
 	mergeSupervisorLaunchctlEnv(env, explicitEnvKeys)
-	withheld := withholdShellRoutingBesideDurableCredentials(env)
+	withheld := withholdShellRoutingBesideDurableCredentials(env, secrets)
 	// This process is a Gas City-owned recursive child. Assign the canonical
 	// fixed value after every inherited, explicit, secrets-file, and launchctl
 	// tier so none can re-enable product metrics in the service process.
