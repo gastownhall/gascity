@@ -485,3 +485,99 @@ func TestPrimeHookSymlinkedSelfDirNoMismatch(t *testing.T) {
 		})
 	}
 }
+
+// TestPrimeHookCitySelfDirForeignRigCwdMismatch covers AC-5: an environment
+// whose gc directory sits in a rig rooted at the city itself (a nested rig B
+// declaring a longer path wins the cwd's scope), or at the city root, must
+// refuse a hook whose cwd is inside rig B's checkout or one of rig B's
+// worktrees.
+func TestPrimeHookCitySelfDirForeignRigCwdMismatch(t *testing.T) {
+	t.Run("rig a rooted at the city, rig b nested inside", func(t *testing.T) {
+		f := newPrimeHookIdentityFixture(t)
+		// Rebind rig-a to the city root and rig-b to a nested checkout, the
+		// layout where one rig's checkout is the whole city.
+		writePrimeHookIdentityFile(t, filepath.Join(f.cityDir, ".gc", "site.toml"), `
+workspace_name = "guard-city"
+
+[[rig]]
+name = "rig-a"
+path = "."
+
+[[rig]]
+name = "rig-b"
+path = "./nested/rig-b"
+`)
+		for _, dir := range []string{
+			filepath.Join(f.cityDir, "nested", "rig-b", "w"),
+			filepath.Join(f.cityDir, "docs"),
+		} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%s): %v", dir, err)
+			}
+		}
+		selfDir := filepath.Join(f.cityDir, "docs")
+		foreign := filepath.Join(f.cityDir, "nested", "rig-b", "w")
+		t.Setenv("GC_DIR", selfDir)
+		t.Setenv("GC_HOOK_EVENT_NAME", "SessionStart")
+		withPrimeHookStdinPayload(t, primeHookIdentityPayload(t, foreign))
+
+		var stdout, stderr bytes.Buffer
+		context := decodePrimeHookCodexContext(t, &stdout, &stderr)
+		for _, want := range []string{
+			"withheld",
+			selfDir,
+			foreign,
+			`rig "rig-a"`,
+			`rig "rig-b"`,
+		} {
+			if !strings.Contains(context, want) {
+				t.Fatalf("additionalContext = %q, want substring %q", context, want)
+			}
+		}
+		if strings.Contains(context, "GUARD-CITY-WORKER-PROMPT") {
+			t.Fatalf("additionalContext = %q, want the role prompt withheld", context)
+		}
+		if !strings.Contains(stderr.String(), "identity mismatch") {
+			t.Fatalf("stderr = %q, want the mismatch diagnostic", stderr.String())
+		}
+	})
+	for _, tc := range []struct {
+		name    string
+		foreign func(f *primeHookIdentityFixture) string
+	}{
+		{name: "self at city root, cwd in rig b checkout", foreign: func(f *primeHookIdentityFixture) string {
+			return filepath.Join(f.rigB, "work")
+		}},
+		{name: "self at city root, cwd in rig b worktree", foreign: func(f *primeHookIdentityFixture) string {
+			return filepath.Join(f.cityDir, ".gc", "worktrees", "rig-b", "p1")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPrimeHookIdentityFixture(t)
+			foreign := tc.foreign(f)
+			t.Setenv("GC_DIR", f.cityDir)
+			t.Setenv("GC_HOOK_EVENT_NAME", "SessionStart")
+			withPrimeHookStdinPayload(t, primeHookIdentityPayload(t, foreign))
+
+			var stdout, stderr bytes.Buffer
+			context := decodePrimeHookCodexContext(t, &stdout, &stderr)
+			for _, want := range []string{
+				"withheld",
+				f.cityDir,
+				foreign,
+				"the city directory",
+				`rig "rig-b"`,
+			} {
+				if !strings.Contains(context, want) {
+					t.Fatalf("additionalContext = %q, want substring %q", context, want)
+				}
+			}
+			if strings.Contains(context, "GUARD-CITY-WORKER-PROMPT") {
+				t.Fatalf("additionalContext = %q, want the role prompt withheld", context)
+			}
+			if !strings.Contains(stderr.String(), "identity mismatch") {
+				t.Fatalf("stderr = %q, want the mismatch diagnostic", stderr.String())
+			}
+		})
+	}
+}
