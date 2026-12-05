@@ -53,12 +53,18 @@ type primeHookInput struct {
 	SessionID      string `json:"session_id"`
 	ConversationID string `json:"conversation_id"`
 	HookEventName  string `json:"hook_event_name"`
+	Cwd            string `json:"cwd"`
 }
 
 type primeHookContext struct {
 	Source            string
 	HookEventName     string
 	ProviderSessionID string
+	// Cwd is the provider-attested working directory from the hook payload —
+	// the one location signal that does not come from the process
+	// environment. The identity guard classifies it against the
+	// launch-pinned gc directory.
+	Cwd string
 }
 
 // newPrimeCmd creates the "gc prime [agent-name]" command.
@@ -316,6 +322,22 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 		// prompt still gets it.
 		if len(args) == 0 && !hookHasManagedIdentity() {
 			writePrimePromptWithFormat(stdout, "", "", "", hookMode, hookFormat, false, "", nil)
+			return 0, nil
+		}
+		// The environment identity is live and managed, but it may not be
+		// THIS session's: a provider daemon shared per config directory hands
+		// one agent's GC_* environment to another agent's background session.
+		// The payload's provider-attested cwd is the only location signal that
+		// did not come from that environment, so when it pins a different
+		// identity scope than the launch-pinned gc directory, withhold every
+		// identity-bound effect — the prompt, the provider-key write, the
+		// mail and step-reminder injection, the handoff archive and the nudge
+		// poller — and emit a notice instead. Runs before any of those side
+		// effects; has no opinion when the payload carries no cwd, no
+		// launch-pinned directory is set, or the city cannot be resolved or
+		// loaded (prime_hook_identity_guard.go).
+		if notice, refused := checkPrimeHookIdentity(hookContext.Cwd, agentName, stderr); refused {
+			writePrimePromptWithFormat(stdout, "", "", notice, hookMode, hookFormat, false, "", nil)
 			return 0, nil
 		}
 	}
@@ -821,6 +843,9 @@ func readPrimeHookContext() primeHookContext {
 		}
 		if providerSessionID != "" {
 			ctx.ProviderSessionID = providerSessionID
+		}
+		if cwd := strings.TrimSpace(input.Cwd); cwd != "" {
+			ctx.Cwd = cwd
 		}
 	}
 	return ctx
