@@ -14,6 +14,10 @@ PACK_DIR="${GC_PACK_DIR:-$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)}"
 # --json callers get a skip document rather than runtime.sh's plain line, so
 # this command handles the bd-owned proxied case itself (after flag parsing).
 GC_DOLT_PROXIED_HANDLED=1
+# This command also handles stale managed state itself: on a stale
+# running:true record it reports the outage against the recorded endpoint
+# instead of exiting 78 while sourcing runtime.sh (#7294).
+GC_DOLT_STALE_STATE_HANDLED=1
 . "$PACK_DIR/assets/scripts/runtime.sh"
 
 metadata_files() {
@@ -140,9 +144,17 @@ human_duration() {
 # not listen on 127.0.0.1, so do not let the local TCP precheck suppress the
 # real SQL ping to GC_DOLT_HOST:GC_DOLT_PORT. is_local_dolt_host is provided by
 # runtime.sh and shared with the status/logs commands.
+#
+# With stale managed state (no resolved port; runtime.sh exposed the recorded
+# one as GC_DOLT_RECORDED_PORT) nothing is probed: the managed server is down
+# by definition — its recorded pid is dead — and a listener on the recorded
+# port is not it. Probing there is exactly the #2930 failure mode: a squatter
+# answers the TCP check and the SQL ping, and the outage reads healthy. The
+# recorded port's holder is named in server.port_holder_pid instead.
 should_probe_sql=false
 is_external=false
-if is_local_dolt_host "$host"; then
+server_port_holder_pid=0
+if [ -n "$GC_DOLT_PORT" ] && is_local_dolt_host "$host"; then
   # The pid of a state file port resolution trusts names the server ahead
   # of a lower pid that also listens on the port.
   pid=$(managed_runtime_server_pid "$GC_DOLT_PORT" || true)
@@ -151,7 +163,7 @@ if is_local_dolt_host "$host"; then
     [ -n "$pid" ] && server_pid="$pid"
     should_probe_sql=true
   fi
-else
+elif [ -n "$GC_DOLT_PORT" ]; then
   # Configured external Dolt endpoint (non-local GC_DOLT_HOST). GC does not own
   # a local managed process here, so server.running / server.pid keep their
   # local-process defaults (false / 0). Reachability is decided by the SQL ping
@@ -160,6 +172,14 @@ else
   # (gastownhall/gascity su-deol8).
   is_external=true
   should_probe_sql=true
+else
+  # Stale managed state: runtime.sh resolved no live port and no GC_DOLT_PORT
+  # seed. Name whoever holds the recorded port — the proactive "nothing in gc
+  # noticed" signal #7294 asks for — without probing it.
+  if [ -n "${GC_DOLT_RECORDED_PORT:-}" ]; then
+    holder=$(managed_runtime_listener_pid "$GC_DOLT_RECORDED_PORT" || true)
+    [ -n "$holder" ] && server_port_holder_pid=$holder
+  fi
 fi
 
 if [ "$should_probe_sql" = true ]; then
@@ -704,7 +724,8 @@ if [ "$json_output" = true ]; then
     "reachable": $server_reachable,
     "external": $is_external,
     "pid": $server_pid,
-    "port": $GC_DOLT_PORT,
+    "port": ${GC_DOLT_PORT:-${GC_DOLT_RECORDED_PORT:-0}},
+    "port_holder_pid": $server_port_holder_pid,
     "latency_ms": $server_latency
   },
   "databases": [
@@ -793,6 +814,12 @@ elif [ "$is_external" = true ] && [ "$server_reachable" = true ]; then
   echo "Server: external endpoint reachable ($host:$GC_DOLT_PORT, latency ${server_latency}ms)"
 elif [ "$is_external" = true ]; then
   echo "Server: external endpoint unreachable ($host:$GC_DOLT_PORT)"
+elif [ -n "${GC_DOLT_RECORDED_PORT:-}" ]; then
+  if [ "$server_port_holder_pid" -gt 0 ]; then
+    echo "Server: not running (managed runtime state is stale; recorded port $GC_DOLT_RECORDED_PORT, held by pid $server_port_holder_pid)"
+  else
+    echo "Server: not running (managed runtime state is stale; recorded port $GC_DOLT_RECORDED_PORT)"
+  fi
 else
   echo "Server: not running"
 fi

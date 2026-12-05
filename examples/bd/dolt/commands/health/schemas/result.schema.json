@@ -26,6 +26,10 @@
         "port": {
           "type": "integer"
         },
+        "port_holder_pid": {
+          "type": "integer",
+          "description": "Optional. The pid holding the port the stale managed state recorded, 0 when nothing listens or the holder cannot be determined. Emitted only while the managed runtime state is stale (the recorded server is down); a live managed server reports 0 because its own pid is already in server.pid."
+        },
         "latency_ms": {
           "type": "integer"
         }
