@@ -499,7 +499,8 @@ validation error:
   `step.check.check: unsupported key "<key>" (expected mode, path, or
   timeout)`.
 - `retry`: `max_attempts` ≥ 1; `on_exhausted` must be `hard_fail` or
-  `soft_fail`.
+  `soft_fail`; `on_hard_fail` must be `fail` or `hold`
+  (`<step>.retry: unsupported on_hard_fail "<v>" (want fail or hold)`).
 - `drain`: see section 3.3 for field constraints and incompatibilities.
 - `timeout` must be a positive Go duration and requires `check`.
 - Loops (validated during control-flow expansion): `body` non-empty;
@@ -904,6 +905,7 @@ orchestrator classifies as transient failures.
 |---|---|
 | `max_attempts` | Total attempts including the first (≥ 1) |
 | `on_exhausted` | Terminal outcome when the budget is exhausted: `hard_fail` (default) or `soft_fail` |
+| `on_hard_fail` | What a hard-failed attempt does: `fail` (default) closes the control; `hold` keeps it open for an operator decision |
 
 ```toml
 formula = "retry-fetch"
@@ -936,13 +938,65 @@ The control bead keeps the original step ID (kind `retry`); attempts are
 - **pass** — the control closes `gc.outcome = pass`, copying the attempt's
   `gc.output_json` and non-`gc.*` metadata upward.
 - **hard** — the control closes `gc.outcome = fail` with
-  `gc.final_disposition = hard_fail`; no further attempts.
+  `gc.final_disposition = hard_fail`; no further attempts. With
+  `on_hard_fail = "hold"` the control stays open instead (see below).
 - **transient** — with budget left, the orchestrator spawns the next
   attempt; at `max_attempts`, exhaustion applies `on_exhausted`:
   `hard_fail` closes the control `gc.outcome = fail` and
   `gc.final_disposition = hard_fail`; `soft_fail` closes it
   `gc.outcome = pass` with `gc.final_disposition = soft_fail` so
   downstream work continues with degraded coverage.
+
+#### Holding a hard failure for an operator
+
+A hard failure usually means a person has to fix something, such as an
+approval that no longer matches the work. With `on_hard_fail = "hold"` the
+retry control does not close when an attempt fails hard. It stays open, so
+the steps that need it stay blocked, the workflow root stays open, and
+`workflow-finalize` keeps waiting. The control records the attempt as
+`gc.held_attempt = N`, and the control dispatcher reports it as pending with
+a reason that names the command that releases it, then the attempt's
+`gc.failure_reason`. That reason reaches `gc.control_pending_reason` and the
+`control.stalled` event, which both cut it at 512 bytes; a long
+`gc.failure_reason` is cut, the command is not.
+
+After fixing the cause, the operator records a decision:
+
+```bash
+gc convoy release <control-bead-id> --retry   # spawn attempt N+1
+gc convoy release <control-bead-id> --fail    # close the control as a hard failure
+```
+
+- `--retry` grants exactly one more attempt, even past `max_attempts`. That
+  attempt is classified as usual. If it fails hard, the control holds again.
+  If it fails transiently, the next attempt spawns only while the failed
+  attempt's number is below `max_attempts`; otherwise `on_exhausted` applies
+  as for any retry, and the control does not hold. With `max_attempts = 1`,
+  that is every released attempt.
+- `--fail` closes the control exactly as without the hold, and the run
+  settles through the finalizer.
+
+The command only records the decision, as `gc.hold_release.<N>` for held
+attempt N, and prints N (`Released <control-bead-id> attempt <N>: retry`);
+the control dispatcher carries it out. A held attempt takes one decision.
+The command refuses, and writes nothing, when the control is not
+holding its latest attempt, when the held attempt was already released, or
+when its workflow root is canceled or settled. Each attempt's decision has a
+key of its own and stays on the control, and the dispatcher stops reading it
+once a later attempt exists. So a release decides only the attempt it
+checked, even when its write lands after a later attempt exists. A held
+control under a canceled or closed root closes `canceled` or `skipped` like
+any other control. A control in the teardown tail never holds.
+
+Whether two releases of one held attempt issued at the same moment can both
+be recorded depends on the bead store's conditional writes
+(`[beads] conditional_writes`):
+
+| Bead store | Two releases issued at once | How the decision is written |
+|---|---|---|
+| Makes conditional writes (`auto` or `require` on a capable store) | The second is refused | In one write that lands only if the control is unchanged since the checks; if it changed, the command checks again, and refuses if the control now holds a later attempt |
+| Cannot make them (`off`, an `exec:` store, or a bd without `--if-revision`) | Both can report success; only one is carried out | In one write that lands even if the control changed since the checks |
+| `require` on a store that cannot make them | Both are refused, like every release | Not at all |
 
 `retry` must not be combined with `check`, `loop`, `on_complete`, `gate`,
 `expand`, or `children`.
