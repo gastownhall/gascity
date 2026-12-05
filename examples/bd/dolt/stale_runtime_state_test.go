@@ -307,3 +307,48 @@ func TestHealthScriptStaleStateWithoutRecordedPortReportsPortZero(t *testing.T) 
 			report.Server.Running, report.Server.Reachable, report.Server.Port, out)
 	}
 }
+
+// TestHealthScriptStaleStateNamesRecordedPortHolder pins that, while the
+// managed state is stale, a foreign listener on the recorded port is named
+// in the report and in the dolt-health order's failure message, and is never
+// SQL-probed: a squatter answering SELECT 1 would make the outage look
+// healthy.
+func TestHealthScriptStaleStateNamesRecordedPortHolder(t *testing.T) {
+	root := repoRoot(t)
+	cityPath := t.TempDir()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	port := ln.Addr().(*net.TCPAddr).Port
+	stateFile := staleRuntimeStateCity(t, cityPath, port)
+	env, doltCalls := staleHealthEnv(t, root, cityPath, stateFile)
+
+	out, report := runStaleHealthJSON(t, root, env)
+	server := report.Server
+	if server.Running || server.Reachable || server.Port != port {
+		t.Fatalf("server = running=%t reachable=%t port=%d, want running=false reachable=false port=%d\n%s",
+			server.Running, server.Reachable, server.Port, port, out)
+	}
+	if server.PortHolderPID == nil || *server.PortHolderPID != os.Getpid() {
+		t.Fatalf("server.port_holder_pid = %v, want the listener's pid %d\n%s", server.PortHolderPID, os.Getpid(), out)
+	}
+	if calls := readFileOrEmpty(t, doltCalls); strings.Contains(calls, fmt.Sprintf("--port %d", port)) {
+		t.Fatalf("health sent dolt to the recorded port of a stale state:\n%s", calls)
+	}
+
+	check := exec.Command("sh", filepath.Join(root, "commands", "health-check", "run.sh"))
+	check.Env = env
+	check.Stdin = bytes.NewReader(out)
+	var stderr bytes.Buffer
+	check.Stderr = &stderr
+	if code := exitCode(t, check.Run()); code != 1 {
+		t.Fatalf("health-check exited %d, want 1\nstderr:\n%s", code, stderr.String())
+	}
+	for _, want := range []string{fmt.Sprintf("port=%d", port), fmt.Sprintf("port_holder_pid=%d", os.Getpid())} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("health-check stderr missing %q:\n%s", want, stderr.String())
+		}
+	}
+}
