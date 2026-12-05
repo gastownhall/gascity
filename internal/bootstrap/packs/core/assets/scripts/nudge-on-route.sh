@@ -9,8 +9,8 @@
 # currently in an active turn cycle.
 #
 # This order is exactly that workaround, shipped. It subscribes to
-# bead.updated events; whenever a bead carries a gc.routed_to target it
-# runs `gc session nudge <target> "<message>"`. Idempotent: a given
+# bead.created and bead.updated events; for a bead carrying a gc.routed_to
+# target it runs `gc session nudge <target> "<message>"`. Idempotent: a given
 # (bead, routed_to) pair is nudged at most once. Dedup state lives in
 # $GC_PACK_STATE_DIR/nudge-on-route-state.json, so it is both city- and
 # pack-scoped — multi-city installs never cross-pollinate.

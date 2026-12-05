@@ -2,6 +2,7 @@ package orders
 
 import (
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -854,5 +855,28 @@ func TestValidateCronBadTZ(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), `invalid tz "America/New_Yrok"`) {
 		t.Errorf("error = %q, want it to name the invalid tz", err)
+	}
+}
+
+// TestOrderEventTypes covers the parser of an event order's on value: the
+// comma-separated types in declared order, each trimmed, and nil when on is
+// empty.
+func TestOrderEventTypes(t *testing.T) {
+	tests := []struct {
+		on   string
+		want []string
+	}{
+		{on: "", want: nil},
+		{on: "bead.closed", want: []string{"bead.closed"}},
+		{on: "bead.created,bead.updated", want: []string{"bead.created", "bead.updated"}},
+		{on: "bead.updated, bead.created", want: []string{"bead.updated", "bead.created"}},
+		{on: " bead.created ,\tbead.updated ", want: []string{"bead.created", "bead.updated"}},
+	}
+	for _, tt := range tests {
+		o := Order{On: tt.on}
+		got := o.EventTypes()
+		if !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("Order{On: %q}.EventTypes() = %#v, want %#v", tt.on, got, tt.want)
+		}
 	}
 }
