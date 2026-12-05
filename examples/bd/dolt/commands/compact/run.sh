@@ -3548,6 +3548,7 @@ writer_race_flatten_window_deferrable() {
   [ "${verify_counts_saw_probe_failure:-0}" != "1" ] || return 1
   if ! flatten_proof_base=$(resolve_flatten_proof_base "$_fw_db" "$head" "${head_before_reset:-}" "$(preflight_diff_from "$head")"); then
     flatten_proof_base=""
+    flatten_proof_failure="pre-reset HEAD does not descend from snapshot HEAD"
     return 1
   fi
   if ! gain_drift_is_additive_only "$_fw_db" "$flatten_proof_base" "$flatten_head" "$verify_counts_same_count_drift_tables"; then

@@ -593,7 +593,8 @@ fi
 ancestry_fault=""
 # Fault variants of the pre-reset same-count UPDATE race: diff_fault makes the
 # flatten-window DOLT_DIFF from the pre-reset HEAD report a modified row
-# (modified) or fail (probe_failure).
+# (modified) or fail (probe_failure); ancestry_fault makes the pre-reset HEAD
+# unprovable as a descendant of the snapshot HEAD.
 diff_fault=""
 case "$mode" in
   writer_race_before_flatten_same_count_update_flatten_modified)
@@ -603,6 +604,18 @@ case "$mode" in
   writer_race_before_flatten_same_count_update_diff_probe_failure)
     mode="writer_race_before_flatten_same_count_update"
     diff_fault="probe_failure"
+    ;;
+  writer_race_before_flatten_same_count_update_not_descendant)
+    mode="writer_race_before_flatten_same_count_update"
+    ancestry_fault="not_descendant"
+    ;;
+  writer_race_before_flatten_same_count_update_ancestry_probe_failure)
+    mode="writer_race_before_flatten_same_count_update"
+    ancestry_fault="probe_failure"
+    ;;
+  writer_race_before_flatten_same_count_update_ancestry_non_numeric)
+    mode="writer_race_before_flatten_same_count_update"
+    ancestry_fault="non_numeric"
     ;;
 esac
 count_file="${GC_FAKE_DOLT_COUNT_FILE:-}"
@@ -3317,6 +3330,59 @@ func TestCompactScriptQuarantinesWriterRaceWhenFlattenWindowProofFails(t *testin
 			pendingGC := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-pending-gc", "beads")
 			if _, statErr := os.Stat(pendingGC); !os.IsNotExist(statErr) {
 				t.Fatalf("a failed flatten-window proof must not write a pending-GC marker; stat=%v", statErr)
+			}
+		})
+	}
+}
+
+// ga-daywc4 (#6245): P is the pre-reset HEAD only when it provably descends
+// from the snapshot HEAD. A pre-reset HEAD on unrelated history (a reset or
+// force-push in the window), or an ancestry probe that fails or returns a
+// non-count, leaves the flatten window unprovable, so the same-count defer
+// is refused and the run quarantines.
+func TestCompactScriptQuarantinesWriterRaceWhenPreResetHeadNotDescendant(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode string
+	}{
+		{"not_descendant", "writer_race_before_flatten_same_count_update_not_descendant"},
+		{"ancestry_probe_failure", "writer_race_before_flatten_same_count_update_ancestry_probe_failure"},
+		{"ancestry_non_numeric", "writer_race_before_flatten_same_count_update_ancestry_non_numeric"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newCompactScriptFixture(t)
+			out, err := fixture.run(t, tc.mode, "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+			if err == nil {
+				t.Fatalf("compact succeeded although the pre-reset HEAD is not proven to descend from the snapshot:\n%s", out)
+			}
+			if !strings.Contains(out, "pre-reset HEAD does not descend from snapshot HEAD") {
+				t.Fatalf("output must name the unproven ancestry as the reason the defer was refused:\n%s", out)
+			}
+			if strings.Contains(out, "deferring, will retry next run") {
+				t.Fatalf("an unproven pre-reset HEAD must not defer:\n%s", out)
+			}
+			logData, readErr := os.ReadFile(fixture.doltLog)
+			if readErr != nil {
+				t.Fatalf("read dolt log: %v", readErr)
+			}
+			log := string(logData)
+			if !strings.Contains(log, "DOLT_LOG('writercommit..headcommit')") {
+				t.Fatalf("the defer must probe pre-reset HEAD ancestry:\n%s", log)
+			}
+			if strings.Contains(log, "DOLT_DIFF('writercommit'") {
+				t.Fatalf("an unproven pre-reset HEAD must never become the proof base:\n%s", log)
+			}
+			if strings.Contains(log, "DOLT_GC") {
+				t.Fatalf("an unproven pre-reset HEAD must block full GC:\n%s", log)
+			}
+			marker := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-quarantine", "beads")
+			assertCompactMarkerHasEvidence(t, marker,
+				"reason=post-flatten table value hash changed without row-count increase",
+				"flatten_pre_reset_head=writercommit",
+			)
+			pendingGC := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-pending-gc", "beads")
+			if _, statErr := os.Stat(pendingGC); !os.IsNotExist(statErr) {
+				t.Fatalf("an unproven pre-reset HEAD must not write a pending-GC marker; stat=%v", statErr)
 			}
 		})
 	}
