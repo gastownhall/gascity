@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -809,4 +810,92 @@ func TestHookClaimFencesTheCASStartAfterTheStopGate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHookClaimStopsAfterACASSpendsItsWholeBudget keeps the #3818 bound now
+// that every candidate's CAS mints its own budget: when a CAS runs out its
+// WHOLE reserved budget the store is hung, and the tier stops there — one
+// bead.claim_failed, no second candidate attempted, a claims_errored drain —
+// instead of letting each remaining candidate burn another full budget. A CAS
+// that fails fast still moves on to the next candidate.
+func TestHookClaimStopsAfterACASSpendsItsWholeBudget(t *testing.T) {
+	t.Run("hung store stops the tier after one budget", func(t *testing.T) {
+		const budget = 150 * time.Millisecond
+		oldTimeout := hookClaimMutationTimeout
+		hookClaimMutationTimeout = budget
+		t.Cleanup(func() { hookClaimMutationTimeout = oldTimeout })
+
+		f := newHookWorkflowStopFixture(t)
+		first := f.create(beads.Bead{Title: "first", Type: "task", Metadata: map[string]string{"gc.routed_to": "worker"}})
+		second := f.create(beads.Bead{Title: "second", Type: "task", Metadata: map[string]string{"gc.routed_to": "worker"}})
+		f.served = []string{first.ID, second.ID}
+
+		var attempts, failures []string
+		ops := f.ops()
+		ops.Claim = func(ctx context.Context, _ string, _ []string, id, _ string) (beads.Bead, bool, error) {
+			attempts = append(attempts, id)
+			<-ctx.Done() // the CAS hangs until its own whole budget is gone
+			return beads.Bead{}, false, ctx.Err()
+		}
+		ops.EmitClaimFailed = func(beadID string, _ hookClaimOptions, _ error) {
+			failures = append(failures, beadID)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := doHookClaim("query", t.TempDir(), hookClaimOptions{
+			Assignee:     "worker-1",
+			RouteTargets: []string{"worker"},
+			DrainAck:     true,
+			JSON:         true,
+		}, ops, &stdout, &stderr)
+
+		if len(attempts) != 1 || attempts[0] != first.ID {
+			t.Fatalf("claim attempts = %v, want exactly [%s]: a CAS that ran out its own whole budget means a hung store; the rest belongs to the next tick", attempts, first.ID)
+		}
+		if len(failures) != 1 || failures[0] != first.ID {
+			t.Fatalf("bead.claim_failed events = %v, want exactly one for %s", failures, first.ID)
+		}
+		var drain hookClaimJSONResult
+		if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &drain); err != nil {
+			t.Fatalf("stdout is not one JSON drain result: %v\nraw: %s", err, stdout.String())
+		}
+		if drain.Action != "drain" || drain.Reason != hookClaimReasonClaimsErrored {
+			t.Fatalf("drain = %+v, want action=drain reason=%s; stderr=%s", drain, hookClaimReasonClaimsErrored, stderr.String())
+		}
+		if code != 0 {
+			t.Fatalf("code = %d, want 0: the drain was acknowledged", code)
+		}
+	})
+
+	t.Run("fast CAS failure still moves on", func(t *testing.T) {
+		f := newHookWorkflowStopFixture(t)
+		first := f.create(beads.Bead{Title: "first", Type: "task", Metadata: map[string]string{"gc.routed_to": "worker"}})
+		second := f.create(beads.Bead{Title: "second", Type: "task", Metadata: map[string]string{"gc.routed_to": "worker"}})
+		f.served = []string{first.ID, second.ID}
+
+		var attempts []string
+		ops := f.ops()
+		baseClaim := ops.Claim
+		ops.Claim = func(ctx context.Context, dir string, env []string, id, assignee string) (beads.Bead, bool, error) {
+			attempts = append(attempts, id)
+			if id == first.ID {
+				return beads.Bead{}, false, errors.New("transient write failure")
+			}
+			return baseClaim(ctx, dir, env, id, assignee)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := doHookClaim("query", t.TempDir(), hookClaimOptions{
+			Assignee:     "worker-1",
+			RouteTargets: []string{"worker"},
+			JSON:         true,
+		}, ops, &stdout, &stderr)
+
+		if code != 0 || !strings.Contains(stdout.String(), second.ID) {
+			t.Fatalf("claim = %d, stdout=%q, want the second candidate handed out; stderr=%s", code, stdout.String(), stderr.String())
+		}
+		if len(attempts) != 2 || attempts[0] != first.ID || attempts[1] != second.ID {
+			t.Fatalf("claim attempts = %v, want both candidates tried in order", attempts)
+		}
+	})
 }
