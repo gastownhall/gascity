@@ -595,6 +595,15 @@ func (e *MoleculeAttachedError) Error() string {
 	return msg
 }
 
+// plainRouteSafe reports whether an implicit default formula may fall back to
+// a plain route past this attachment: only when it is an ordinary attached
+// molecule. Routing a bead whose attachment a worker holds, or whose subtree
+// could not be read, would hand the input to a second executor beside the
+// first and clear the takeover route its finalize resets (#8707).
+func (e *MoleculeAttachedError) plainRouteSafe() bool {
+	return len(e.ActiveSteps) == 0 && e.Unreadable == nil
+}
+
 // Unwrap reports an unreadable subtree as the AttachmentProbeError it also
 // is: a store fault kept the guard from deciding, which a retry can clear, so
 // a caller (the API) answers it as one rather than as a conflict. A refusal

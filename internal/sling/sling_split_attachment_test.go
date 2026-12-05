@@ -168,13 +168,19 @@ func TestSplitSlingOnAssignedSourceRefusesASecondMolecule(t *testing.T) {
 	for _, formula := range []string{splitAttachVaporA, splitAttachPouredA} {
 		t.Run(formula, func(t *testing.T) {
 			forEachSlingTopology(t, func(t *testing.T, env splitAttachEnv) {
-				src := env.source(t, "someone")
+				src := env.source(t, "")
 				first, err := env.sling(t, src.ID, formula)
 				if err != nil {
 					t.Fatalf("first sling: %v", err)
 				}
 				if first.WispRootID == "" {
 					t.Fatal("first sling poured no molecule")
+				}
+				// Claimed by another actor once its molecule is live: a fresh
+				// --on onto a foreign-owned bead is refused before it attaches.
+				someone := "someone"
+				if err := env.work.Update(src.ID, beads.UpdateOpts{Assignee: &someone}); err != nil {
+					t.Fatal(err)
 				}
 				_, err = env.sling(t, src.ID, formula)
 				var molErr *MoleculeAttachedError
