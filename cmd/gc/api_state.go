@@ -2731,43 +2731,54 @@ func (cs *controllerState) ResumeAgent(name string) error {
 	})
 }
 
-// SuspendRig writes suspended=true on the rig in city.toml.
+// SuspendRig records suspended=true for the rig in
+// .gc/runtime/suspension-state.json. The flip changes the rig's
+// background-refresh gate, so it is a store generation and runs through
+// mutateAndPoke like an authored-config mutation.
 func (cs *controllerState) SuspendRig(name string) error {
 	return cs.mutateAndPoke(func() error {
 		return cs.editor.SuspendRig(name)
 	})
 }
 
-// ResumeRig clears suspended on the rig in city.toml.
+// ResumeRig clears the rig's suspension in the runtime state file. Like
+// SuspendRig, it is a store generation and runs through mutateAndPoke.
 func (cs *controllerState) ResumeRig(name string) error {
 	return cs.mutateAndPoke(func() error {
 		return cs.editor.ResumeRig(name)
 	})
 }
 
-// SuspendCity sets workspace.suspended = true.
+// SuspendCity records the city's suspended override in the runtime state
+// file.
 func (cs *controllerState) SuspendCity() error {
-	if err := cs.mutateAndPoke(func() error {
-		return cs.editor.SuspendCity()
-	}); err != nil {
-		return err
-	}
-	if cs.eventProv != nil {
-		cs.eventProv.Record(events.Event{Type: events.CitySuspended, Actor: "gc"})
-	}
-	return nil
+	return cs.setCitySuspended(true)
 }
 
-// ResumeCity sets workspace.suspended = false.
+// ResumeCity records the city's resumed override in the runtime state file.
 func (cs *controllerState) ResumeCity() error {
-	if err := cs.mutateAndPoke(func() error {
-		return cs.editor.ResumeCity()
-	}); err != nil {
+	return cs.setCitySuspended(false)
+}
+
+// setCitySuspended records the city's runtime suspension override and wakes
+// the reconciler. It is not a config mutation: the override lives in
+// .gc/runtime/suspension-state.json, outside the config revision and the
+// store signature, and both reconcilers and the quiescence decision read it
+// fresh on every pass. suspensionstate.Update orders it across processes
+// with the suspension fence, so it takes no publication lock.
+func (cs *controllerState) setCitySuspended(suspend bool) error {
+	write, typ := cs.editor.ResumeCity, events.CityResumed
+	if suspend {
+		write, typ = cs.editor.SuspendCity, events.CitySuspended
+	}
+	if err := write(); err != nil {
 		return err
 	}
 	if cs.eventProv != nil {
-		cs.eventProv.Record(events.Event{Type: events.CityResumed, Actor: "gc"})
+		cs.eventProv.Record(events.Event{Type: typ, Actor: "gc"})
 	}
+	cs.Enqueue()                  // v2: planner.markDirty + wakeReads; legacy: pokeCh
+	cs.wakeOf().WakeMaintenance() // maintenance tick: quiescence, retirement, resumed-scope repair
 	return nil
 }
 
