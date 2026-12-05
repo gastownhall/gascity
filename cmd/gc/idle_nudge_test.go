@@ -97,13 +97,19 @@ func TestNudgeStalledPoolClaims_NudgesAfterGrace(t *testing.T) {
 	}
 }
 
-func TestNudgeStalledPoolClaims_UsesClaimFallbackWhenNudgeIsBlank(t *testing.T) {
+// TestNudgeStalledPoolClaims_SendsTheBuiltInClaimLine: the stalled-claim
+// backstop sends the built-in pool claim line whatever the agent's nudge says.
+// A procedure-worded nudge is startup text and never tells the seat to claim
+// (#9196), so it is not resent here.
+func TestNudgeStalledPoolClaims_SendsTheBuiltInClaimLine(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		nudge string
 	}{
 		{name: "empty", nudge: ""},
 		{name: "whitespace", nudge: " \t "},
+		{name: "procedure", nudge: "Check for merge-ready beads and merge them to main."},
+		{name: "own claim line", nudge: "gc hook --claim --json"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sp := runningIdleClaimFake(t, "session-a")
@@ -121,22 +127,22 @@ func TestNudgeStalledPoolClaims_UsesClaimFallbackWhenNudgeIsBlank(t *testing.T) 
 			for _, call := range sp.SnapshotCalls() {
 				if call.Method == "Nudge" && call.Name == "session-a" {
 					if got, want := call.Message, defaultPoolClaimNudge; got != want {
-						t.Fatalf("fallback nudge = %q, want %q", got, want)
+						t.Fatalf("claim nudge = %q, want %q", got, want)
 					}
 					return
 				}
 			}
-			t.Fatal("fallback nudge was not delivered")
+			t.Fatal("claim nudge was not delivered")
 		})
 	}
 }
 
-func TestPoolClaimBackstopContent_PreservesExplicitNudge(t *testing.T) {
+func TestPoolClaimBackstopContent_IgnoresConfiguredNudge(t *testing.T) {
 	cfg := idleClaimTestCfg()
-	cfg.Agents[0].Nudge = "  Use the configured wake text exactly.  "
+	cfg.Agents[0].Nudge = "  Check for merge-ready beads and merge them to main.  "
 
-	if got, want := (poolClaimBackstop{cfg: cfg}).content(idleClaimPoolSession()), "Use the configured wake text exactly."; got != want {
-		t.Fatalf("claim nudge = %q, want normalized configured value %q", got, want)
+	if got, want := (poolClaimBackstop{cfg: cfg}).content(idleClaimPoolSession()), defaultPoolClaimNudge; got != want {
+		t.Fatalf("claim nudge = %q, want the built-in claim line %q", got, want)
 	}
 }
 
