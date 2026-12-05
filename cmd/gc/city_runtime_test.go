@@ -2557,6 +2557,72 @@ func TestOrderTrackingSweepWatchdogClosesTrackingOfAFinishedDispatch(t *testing.
 	})
 }
 
+// TestOrderTrackingSweepWatchdogInFlightSkipDoesNotSpendCloseBudget pins that
+// skipping a running dispatch's bead costs no close budget: the watchdog's
+// budget bounds a pass's closes, and a pass whose skipped beads spent it would
+// report itself incomplete — retrying the not-closed read sooner and decoding
+// closed history for nothing — while an actually-abandoned bead behind the
+// running ones waited another pass (PR #9195).
+func TestOrderTrackingSweepWatchdogInFlightSkipDoesNotSpendCloseBudget(t *testing.T) {
+	store := beads.NewMemStore()
+	// orderTrackingSweepCloseBudget stale beads of running dispatches, created
+	// first so the oldest-first read reaches them ahead of the abandoned one.
+	mad := &memoryOrderDispatcher{}
+	inFlight := make([]beads.Bead, 0, orderTrackingSweepCloseBudget)
+	for i := 0; i < orderTrackingSweepCloseBudget; i++ {
+		name := fmt.Sprintf("long-run-%d", i)
+		b, err := store.Create(beads.Bead{
+			Title:  "order:" + name,
+			Labels: []string{"order-run:" + name, labelOrderTracking},
+		})
+		if err != nil {
+			t.Fatalf("Create(%s): %v", name, err)
+		}
+		mad.addInflight(b.ID)
+		inFlight = append(inFlight, b)
+	}
+	abandoned, err := store.Create(beads.Bead{
+		Title:  "order:abandoned",
+		Labels: []string{"order-run:abandoned", labelOrderTracking},
+	})
+	if err != nil {
+		t.Fatalf("Create(abandoned): %v", err)
+	}
+
+	cr := &CityRuntime{
+		cityPath:            t.TempDir(),
+		cityName:            "test-city",
+		cfg:                 &config.City{Workspace: config.Workspace{Name: "test-city"}},
+		standaloneCityStore: store,
+		stdout:              io.Discard,
+		stderr:              io.Discard,
+		logPrefix:           "gc test",
+		od:                  mad,
+	}
+	stale := abandoned.CreatedAt.Add(orderTrackingSweepWatchdogStaleAfter + time.Second)
+	runStaleWatchdogPass(cr, staleTrackingReadNotClosed, stale)
+
+	got, err := store.Get(abandoned.ID)
+	if err != nil {
+		t.Fatalf("Get(abandoned): %v", err)
+	}
+	if got.Status != "closed" {
+		t.Errorf("abandoned tracking bead = %q after the watchdog pass, want closed", got.Status)
+	}
+	if by := got.Metadata["order_tracking_sweep_by"]; by != orderTrackingWatchdogMetadataInitiator {
+		t.Errorf("order_tracking_sweep_by for the abandoned bead = %q, want %q", by, orderTrackingWatchdogMetadataInitiator)
+	}
+	for _, b := range inFlight {
+		got, err := store.Get(b.ID)
+		if err != nil {
+			t.Fatalf("Get(%s): %v", b.ID, err)
+		}
+		if got.Status == "closed" {
+			t.Errorf("tracking bead %s of a running dispatch = %q after the watchdog pass, want it left open", b.ID, got.Status)
+		}
+	}
+}
+
 // policyWrappedPrimedCache builds the production controller store stack: a
 // bead-policy wrapper over a CachingStore fully primed to its live snapshot.
 // Order-tracking beads the dispatcher writes through its uncached handle land
