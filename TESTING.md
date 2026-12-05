@@ -130,6 +130,29 @@ Bazel does not serve, such as the macOS jobs. Workflow jobs that still run a
 Go-native suite call these `-go` names explicitly, so each workflow says
 which engine it uses.
 
+`make check-affected` is the pre-flight sized to a branch. It diffs the
+working tree against the merge base with `AFFECTED_BASE` (default
+`origin/HEAD`), untracked files included, and runs:
+
+- `make check-go`'s shell guards, with formatting limited to the changed Go files;
+- nogo over the changed packages and every package that imports them (`make lint-targets`);
+- `go test` over the changed packages, test targets that list a changed file, importers while
+  there are at most `AFFECTED_MAX_RDEP_TESTS` (5), and test targets that read a changed file
+  through a filegroup, such as the repository-wide scanners, while there are at most
+  `AFFECTED_MAX_READER_TESTS` (5) (`make test-go-pkgs`); a selected test target that `go test`
+  cannot run goes to `make test-bazel-targets`.
+
+A diff that touches the Go module, Bazel's module or workspace configuration,
+a `.bzl` file, `tools/`, `third_party/`, the Makefile, the linter
+configuration, the root BUILD file, or a BUILD file outside a Go package runs
+the full `make check-go` instead. The same holds for a Go file outside every
+package and for any selection step that fails. A changed package without a
+BUILD file fails the run until `make bazel-sync` writes one.
+`make check-affected AFFECTED_ACTION=plan` prints the selection without
+running it. The selector is `scripts/affected-preflight`.
+`GO_TEST_BUDGET` (default `15m`) bounds the `go test` step, and a clone
+without an `origin/HEAD` symref should pass `AFFECTED_BASE=origin/main`.
+
 `//go:build integration` tests outside `test/integration` run in the
 `integration-packages` lane, the Bazel form of `go test -tags integration`
 with `GC_FAST_UNIT=0`:
@@ -1765,7 +1788,9 @@ all-source audit while staying outside untagged and Small debt.
 | Medium owner | `internal/runtime/exec` package `exec` | TestMain: tmux | ga-cp3hwi | runtime exec TestMain is the checked Medium owner that confines the exec op's tmux clients to a private socket root; TestMain points the binary at a private TMUX_TMPDIR and drops TMUX/TMUX_PANE before any test runs, so the tmux commands the exec provider sends over a host-run exec op never reach the developer's tmux server; TestExecOpTmuxClientsCannotReachTheHostServer guards it | P0.4c-tmux | 2026-12-31 |
 | Medium owner | `internal/runtime/herdr` package `herdr` | TestServerAliveDetectsLiveServer: net_listen | ga-cp3hwi | herdr live-server liveness regression is a checked Medium stream-listener owner; the Unix stream listener is confined to TestServerAliveDetectsLiveServer and closed by test cleanup | P0.4c-listener | 2026-12-31 |
 | Medium owner | `internal/runtime/herdr` package `herdr` | TestServerAliveRejectsStaleSocket: net_listen | ga-cp3hwi | herdr stale-socket liveness regression is a checked Medium stream-listener owner; the Unix stream listener is confined to TestServerAliveRejectsStaleSocket and closed before liveness detection | P0.4c-listener | 2026-12-31 |
+| Medium owner | `internal/runtime/k8s` package `k8s` | TestCredCopyAndClaudeConfigDirShareOneValue: subprocess | ga-dwj6o3el | credential copy and the adapter config pin share one destination through the emitted shell; one lexical CommandContext executes the generated entrypoint with private fake tools and owned path remapping; cp only records its destination and base64/su stop before launcher writes, with no live Secret or inherited environment | retain the real shell expansion boundary across default, dynamic, explicit and numeric-user HOME shapes | 2026-12-31 |
 | Medium owner | `internal/runtime/k8s` package `k8s` | TestDynamicUserWrapperPreservesCommand: subprocess | ga-cp3hwi | Kubernetes launch-command transport regression is a checked Medium subprocess owner; the /bin/sh executions are confined to TestDynamicUserWrapperPreservesCommand; test-owned su and tmux scripts receive a private PATH and temporary files, so a real shell verifies the decoded command reaches tmux as one argument | P0.4b | 2026-12-31 |
+| Medium owner | `internal/runtime/k8s` package `k8s` | TestPodClaudeTrustBeforeLaunch: subprocess | ga-61pa5gih.6 | pod trust preparation is a checked Medium shell and provider-state composition owner; only TestPodClaudeTrustBeforeLaunch starts shells; test-owned provider and tmux doubles observe actual work directories in private HOME, config and mount paths, with no real provider or Kubernetes process | retained shell/provider-state boundary | 2026-12-31 |
 | Medium owner | `internal/runtime/tmux` package `tmux` | TestMain: environment, tmux | ga-cp3hwi | runtime tmux TestMain is the checked Medium owner for isolated tmux process and socket cleanup; only declared environment and tmux calls lexically inside TestMain leave Small debt | P0.4c-tmux | 2026-12-31 |
 | Medium owner | `internal/session/sessiontest` package `sessiontest_test` | TestNoCityRefusalWithoutTheGateExits: subprocess | ga-cp3hwi | the no-city gate's unarmed self-test is a checked Medium subprocess owner; the probe process is confined to TestNoCityRefusalWithoutTheGateExits, which re-execs the test binary on its own probe: a refusal in a binary that does not run the gate exits that binary, so only a real child run shows it failing before its test can pass | P0.4b | 2026-12-31 |
 | Medium owner | `internal/session` package `session` | TestNoCityGateFailsTheRun: subprocess | ga-cp3hwi | the no-city gate's self-test is a checked Medium subprocess owner; the probe processes are confined to TestNoCityGateFailsTheRun, which re-execs the test binary on its own probe: the gate decides the exit code of a whole test binary after its last test, so only a real child run shows an undeclared refusal failing a run whose tests all pass | P0.4b | 2026-12-31 |
@@ -1781,6 +1806,8 @@ all-source audit while staying outside untagged and Small debt.
 | Medium owner | `scripts` package `scripts_test` | TestGoModVerifyCacheDetectsTamperedModules: subprocess | ga-cp3hwi | the CI Go module cache verification proof is a checked Medium subprocess owner; the go and bash subprocesses are confined to TestGoModVerifyCacheDetectsTamperedModules, which exists to run .github/scripts/go-mod-download-retry.sh and .github/scripts/go-mod-verify-cache.sh with the real go command against a file:// module proxy and an isolated module cache, then tamper with the cached zip: the claim under test is the go command's own trust of a cached .ziphash, so only the real go command can prove the verify step catches what it accepts | P0.4b | 2026-12-31 |
 | Medium owner | `scripts` package `scripts_test` | TestMakeInstallOapiCodegenRetriesTransientGoInstallFailure: subprocess | ga-6hg5mi | the install-oapi-codegen retry proof is a checked Medium subprocess owner; the make subprocess is confined to TestMakeInstallOapiCodegenRetriesTransientGoInstallFailure, which exists to exercise the install-oapi-codegen recipe end to end: a Make recipe is shell, so only a real make run against a PATH-injected fake go can prove the retry and fail-closed paths | P0.4b | 2026-12-31 |
 | Medium owner | `scripts` package `scripts_test` | TestProviderOverridesAndSuiteContractsCrossMakeIsolation: subprocess | ga-cp3hwi | Make/provider and suite-contract proof is a checked Medium owner; the six isolated Make invocations are confined to TestProviderOverridesAndSuiteContractsCrossMakeIsolation | P0.1 | 2026-12-31 |
+| Medium owner | `scripts` package `scripts_test` | TestWindowsCompileJobDiscoversAllPackagesAndPropagatesFailures: subprocess | ga-c6388sbg | the checked-in Windows compile job selects complete module package sets and propagates compiler failures; one lexical CommandContext runs the actual job shell in an owned module fixture with a private recording Go CLI double, synthetic inputs, bounded execution and no compiler/network/credential access | retain the real shell selection and exit-status boundary; real Windows Actions proof remains separate | 2026-12-31 |
+| Medium owner | `scripts` package `scripts_test` | TestWindowsRequiredAggregatesRejectNonSuccess: subprocess | ga-c6388sbg | the actual required aggregate scripts fail closed on every non-success Windows result; one lexical CommandContext executes each checked-in aggregate script with owned summary paths, synthetic NEEDS_JSON, a private environment and a bounded deadline; no live Actions or repository setting is changed | retain execution of the exact source aggregate rather than duplicating its decision algorithm | 2026-12-31 |
 | Medium owner | `tools/nogo/nolinttest` package `nolinttest_test` | TestNolintNeverSuppressesStoreclass: subprocess | ga-cp3hwi | the storeclass nolint-suppression proof is a checked Medium subprocess owner; the nogo subprocess per case is confined to TestNolintNeverSuppressesStoreclass, which exists to run the Bazel-built nogo binary over a fixture under every nolint spelling and placement: nolint handling lives in rules_go's patched nogo driver, not in the storeclass analyzer, so only a real nogo run can prove that no directive suppresses a storeclass finding | P0.4b | 2026-12-31 |
 | Small debt ratchet | `cmd/gc` untagged test source | cwd | ga-cp3hwi | untagged Small cmd/gc cwd call/file totals cannot grow; reductions are banked by regenerating test/test-resource-counts.toml; non-Medium lexical owners restore or eliminate every cwd mutation | D5/D6 | 2026-12-31 |
 | Small debt ratchet | `cmd/gc` untagged test source | environment | ga-cp3hwi | untagged Small cmd/gc environment call/file totals cannot grow; reductions are banked by regenerating test/test-resource-counts.toml; non-Medium lexical owners restore or eliminate every process-environment mutation | D5/D6/E6 | 2026-12-31 |
@@ -2031,6 +2058,21 @@ path/text exclusions from `.golangci.yml`; keep the two in step while the
 macOS job still runs golangci-lint. `unused` and `unparam` report only from
 compile units that include test files, because golangci-lint analyzes a tested
 package together with its tests; see `tools/nogo/analyzers/internal/testunit`.
+
+The analyzer modules in `tools/nogo/go.mod` equal what the golangci-lint
+release pinned in the Makefile (`GOLANGCI_LINT_VERSION`) compiles in. The
+bundle record `tools/nogo/golangci-lint-bundle.txt` lists those versions,
+including gofumpt's, which `MODULE.bazel` pins. It is generated, never edited
+by hand, and covers the pinned version only. `TestAnalyzerPinsMatchGolangciLintBundle`
+(`tools/nogo/bundle_test.go`) reads the record, the Makefile, `go.mod` and
+`MODULE.bazel` offline and fails on every disagreement, naming the file to
+edit; there is no waiver list. When Renovate or a person bumps
+`GOLANGCI_LINT_VERSION`, run `scripts/nogo-bundle-record.sh` to rewrite the
+record and print the `go mod edit` and `MODULE.bazel` edits it implies, apply
+them (then `go mod tidy` in `tools/nogo`), and fix what the newer analyzers
+now report. A reviewer re-derives the record online with
+`scripts/nogo-bundle-record.sh --check`. That script needs the network, so run
+it by hand and never under `bazel test`.
 
 `make test-ci-policy` runs the focused lint-placement and formatting-scope
 contracts. A self-binding test in the CI policy package rejects any Makefile
@@ -2843,7 +2885,7 @@ This table is rendered from `internal/testutil/providerledger` and checked by `b
 | `runtime.builtin.fake` | production_provider, reusable_double | `internal/runtime.Fake` | `runtime.Provider` | `internal/runtime.NewFake` | runtime.builtin/exact:fake; reusable: internal/runtime/fake.go | `runtime.Provider` | proved by internal/runtime/fake_conformance_test.go#TestFakeConformance |
 | `runtime.builtin.herdr` | production_provider | — | `runtime.Provider` | `internal/runtime/herdr.New` | runtime.builtin/exact:herdr | `runtime.Provider` | waived by ga-80po0c.3 through 2026-12-31: the full conformance run is an opt-in live journey (make test-herdr-live, or GC_FAST_UNIT=0) and skips in the unit lane, in short mode, and when the herdr executable is absent |
 | `runtime.builtin.hybrid` | production_provider | — | `runtime.Provider` | `cmd/gc.newHybridProvider` | runtime.builtin/exact:hybrid | `runtime.Provider` | waived by ga-80po0c.3 through 2026-12-26: cmd/gc.newHybridProvider is the selected registry construction boundary. It builds the K8s backend before it consults its routing predicate, so the shared runtime contract cannot run against the wrapper without a Kubernetes client configuration. Its tmux and K8s constructors are not claimed here; internal/runtime/hybrid.New is proved separately by runtime.composition.hybrid, and the wrapper's own conditional construction stays ungated. Renewed by owner decision 2026-10-05 to unblock gc 1.5.1 validation, and again on 2026-11-07; the underlying test gap must be fixed separately. |
-| `runtime.builtin.k8s` | production_provider | — | `runtime.Provider` | `internal/runtime/k8s.NewSeamBacked` | runtime.builtin/exact:k8s | `runtime.Provider` | waived by ga-80po0c.3 through 2026-12-16: no runnable harness proves NewSeamBacked() against a live Kubernetes API plus pod exec lifecycle; every k8s package test drives newProviderWithOps(fake) instead of the real constructor, and no kind/integration-tagged harness exists in internal/runtime/k8s. Renewed by owner decision 2026-11-07; the underlying test gap must be fixed separately. |
+| `runtime.builtin.k8s` | production_provider | — | `runtime.Provider` | `cmd/gc.k8sProviderFromSession` | runtime.builtin/exact:k8s | `runtime.Provider` | waived by ga-80po0c.3 through 2026-12-16: no runnable harness proves k8sProviderFromSession() against a live Kubernetes API plus pod exec lifecycle; focused secret-projection tests use fake K8s ops, and no kind/integration-tagged harness exists in internal/runtime/k8s. Renewed by owner decision 2026-11-07; the underlying test gap must be fixed separately. |
 | `runtime.builtin.ssh` | production_provider | — | `runtime.Provider` | `internal/runtime/ssh.NewSeamBacked` | runtime.builtin/prefix:ssh: | `runtime.Provider` | proved by internal/runtime/ssh/conformance_integration_test.go#TestSSHConformance (hermetic ssh-client boundary; real-client transport behavior (exit-255 collapse, BatchMode/known_hosts, interactive attach) not covered) |
 | `runtime.builtin.subprocess` | production_provider | — | `runtime.Provider` | `internal/runtime/subprocess.NewSeamBacked` | runtime.builtin/exact:subprocess | `runtime.Provider` | proved by internal/runtime/subprocess/seam_conformance_test.go#TestSubprocessDefaultDirSeamConformance |
 | `runtime.builtin.subprocess` | production_provider | — | `runtime.Provider` | `internal/runtime/subprocess.NewSeamBackedWithDir` | runtime.builtin/exact:subprocess | `runtime.Provider` | proved by internal/runtime/subprocess/seam_conformance_test.go#TestSubprocessSeamConformance |

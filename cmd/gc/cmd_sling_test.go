@@ -298,6 +298,34 @@ func testDeps(cfg *config.City, sp runtime.Provider, runner SlingRunner) (slingD
 	}, newSlingTestStore()), &stdout, &stderr
 }
 
+// slingNudgeTestCity returns a temp city path for a sling-nudge test whose
+// nudge enqueue opens the city nudges-class store at that path (deliverSlingNudge,
+// #9520). GC_BEADS=file keeps the open on a file store under the temp dir; the
+// default bd provider runs the managed-dolt lifecycle for the bare temp city, and
+// on macOS starts a dolt sql-server nothing stops (ga-7is17mto). The registered
+// cleanup fails the test if the managed-dolt lifecycle ran for the city anyway.
+func slingNudgeTestCity(t *testing.T) string {
+	t.Helper()
+	t.Setenv("GC_BEADS", "file")
+	dir := t.TempDir()
+	t.Cleanup(func() { assertNoManagedDoltLifecycle(t, dir) })
+	return dir
+}
+
+// assertNoManagedDoltLifecycle fails t when the bd provider's managed-dolt
+// lifecycle ran for cityPath: it materializes .gc/scripts/gc-beads-bd.sh and
+// .gc/runtime/packs/dolt/ there.
+func assertNoManagedDoltLifecycle(t *testing.T, cityPath string) {
+	t.Helper()
+	for _, rel := range []string{filepath.Join(".gc", "runtime", "packs", "dolt"), filepath.Join(".gc", "scripts", "gc-beads-bd.sh")} {
+		if _, err := os.Stat(filepath.Join(cityPath, rel)); err == nil {
+			t.Errorf("sling nudge ran the bd provider's managed-dolt lifecycle for test city %s (%s exists); its nudge store must stay on GC_BEADS=file", cityPath, rel)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("stat %s: %v", rel, err)
+		}
+	}
+}
+
 //nolint:unused // retained for future sling path-resolution scenarios
 func writeSlingTestCity(t *testing.T, cityDir, content string) {
 	t.Helper()
@@ -636,6 +664,75 @@ func TestSourceWorkflowCleanupCommandQuotesUntrustedArgs(t *testing.T) {
 		if args[i] != want[i] {
 			t.Fatalf("cleanup command arg[%d] = %q, want %q (command %q)", i, args[i], want[i], got)
 		}
+	}
+}
+
+// TestPrintSourceWorkflowConflictCleanupMatchesRootShape pins ga-x9hgdu: the
+// hint must name a remedy that clears the roots it lists. `gc workflow
+// delete-source` finds roots by gc.source_bead_id, which a convoy-first launch
+// never stamps, so a convoy-tracked root needs `gc workflow delete <root>
+// --force` (the bare delete only previews).
+func TestPrintSourceWorkflowConflictCleanupMatchesRootShape(t *testing.T) {
+	const sourceCleanup = "gc workflow delete-source ga-src --store-ref rig:demo --apply"
+	for _, tc := range []struct {
+		name         string
+		err          *sourceworkflow.ConflictError
+		wantContains []string
+		wantAbsent   []string
+	}{
+		{
+			name: "convoy-tracked root only",
+			err: &sourceworkflow.ConflictError{
+				SourceBeadID:             "ga-src",
+				WorkflowIDs:              []string{"wf-9"},
+				ConvoyTrackedWorkflowIDs: []string{"wf-9"},
+			},
+			wantContains: []string{
+				"already has live workflow(s): wf-9",
+				"use --force to override, or gc workflow delete wf-9 --force to clean up",
+			},
+			wantAbsent: []string{"delete-source"},
+		},
+		{
+			name: "source-bead root only",
+			err: &sourceworkflow.ConflictError{
+				SourceBeadID: "ga-src",
+				WorkflowIDs:  []string{"wf-1"},
+			},
+			wantContains: []string{
+				"already has live workflow(s): wf-1",
+				"use --force to override, or " + sourceCleanup + " to clean up",
+			},
+			wantAbsent: []string{"gc workflow delete wf-"},
+		},
+		{
+			name: "both shapes",
+			err: &sourceworkflow.ConflictError{
+				SourceBeadID:             "ga-src",
+				WorkflowIDs:              []string{"wf-1", "wf-9"},
+				ConvoyTrackedWorkflowIDs: []string{"wf-9"},
+			},
+			wantContains: []string{
+				"already has live workflow(s): wf-1,wf-9",
+				sourceCleanup + "; gc workflow delete wf-9 --force",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			printSourceWorkflowConflict(&stderr, tc.err, "rig:demo")
+			out := stderr.String()
+			for _, want := range tc.wantContains {
+				if !strings.Contains(out, want) {
+					t.Errorf("output missing %q:\n%s", want, out)
+				}
+			}
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(out, absent) {
+					t.Errorf("output must not contain %q:\n%s", absent, out)
+				}
+			}
+		})
 	}
 }
 
@@ -1061,7 +1158,7 @@ func TestDoSlingNudgeFixedAgent(t *testing.T) {
 	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir()
+	deps.CityPath = slingNudgeTestCity(t)
 	prev := startNudgePoller
 	startNudgePoller = func(_, _, _ string) error { return nil }
 	t.Cleanup(func() { startNudgePoller = prev })
@@ -1095,7 +1192,7 @@ func TestDoSlingNudgeNoSession(t *testing.T) {
 	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir() // isolated path so poke doesn't hit real socket
+	deps.CityPath = slingNudgeTestCity(t) // isolated path so poke doesn't hit real socket
 	opts := testOpts(a, "BL-1")
 	opts.Nudge = true
 	code := doSling(opts, deps, nil, stdout, stderr)
@@ -1149,7 +1246,7 @@ func TestDoSlingNudgePoolMember(t *testing.T) {
 	}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir()
+	deps.CityPath = slingNudgeTestCity(t)
 	prev := startNudgePoller
 	startNudgePoller = func(_, _, _ string) error { return nil }
 	t.Cleanup(func() { startNudgePoller = prev })
@@ -1255,7 +1352,7 @@ func TestDoSlingNudgePoolBeadDerivedSession(t *testing.T) {
 	}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir()
+	deps.CityPath = slingNudgeTestCity(t)
 	if _, err := deps.Store.Create(beads.Bead{
 		Title:  "gascity/workflows.ollama-claude-3",
 		Type:   sessionBeadType,
@@ -1313,7 +1410,7 @@ func TestDoSlingNudgePoolUsesCityStoreForSessionBeads(t *testing.T) {
 	}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir()
+	deps.CityPath = slingNudgeTestCity(t)
 	writeSlingTestCity(t, deps.CityPath, "[workspace]\nname = \"test-city\"\n")
 	cityStore := beads.NewMemStore()
 	if _, err := cityStore.Create(beads.Bead{
@@ -1390,7 +1487,7 @@ func TestDoSlingNudgePoolMemberBindingQualifiedCityScope(t *testing.T) {
 	}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir()
+	deps.CityPath = slingNudgeTestCity(t)
 	if _, err := deps.Store.Create(beads.Bead{
 		Title:  "testpack.worker-1",
 		Type:   sessionBeadType,
@@ -4251,7 +4348,7 @@ func TestDoSlingBatchNudgeOnceAfterAll(t *testing.T) {
 	}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir()
+	deps.CityPath = slingNudgeTestCity(t)
 	prev := startNudgePoller
 	startNudgePoller = func(_, _, _ string) error { return nil }
 	t.Cleanup(func() { startNudgePoller = prev })
@@ -6360,7 +6457,7 @@ func TestBatchOnNudgeOnce(t *testing.T) {
 	}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir()
+	deps.CityPath = slingNudgeTestCity(t)
 	prev := startNudgePoller
 	startNudgePoller = func(_, _, _ string) error { return nil }
 	t.Cleanup(func() { startNudgePoller = prev })
@@ -8219,11 +8316,58 @@ func TestDryRunRefusesCrossStoreRoute(t *testing.T) {
 	if code == 0 {
 		t.Fatalf("dry-run returned 0, want non-zero (cross-store refusal); stdout: %s", stdout.String())
 	}
-	if !strings.Contains(stderr.String(), "refusing cross-store route") {
-		t.Errorf("stderr = %q, want cross-store refusal", stderr.String())
+	for _, want := range []string{"refusing cross-store route", "bead FE-123 lives in city:test-city", fmt.Sprintf("target %q reads rig:hello-world", a.QualifiedName()), "re-file the bead in rig:hello-world"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr = %q, want %q", stderr.String(), want)
+		}
 	}
 	if len(runner.calls) != 0 {
 		t.Errorf("got %d runner calls, want 0: %v", len(runner.calls), runner.calls)
+	}
+}
+
+func TestDoSlingDryRunRefusesInferredInlineText(t *testing.T) {
+	runner := newFakeRunner()
+	sp := runtime.NewFake()
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Rigs:      []config.Rig{{Name: "frontend", Path: "/frontend", Prefix: "FE"}},
+	}
+	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
+	deps = slingDepsWithStore(deps, beads.NewMemStore())
+	text := "write \"operator's guide\""
+	// --stdin supplies a single-line title and a multiline description to this
+	// inference seam. Raw multiline title arguments are refused by the parser.
+	description := "include `gc sling`\nand $HOME"
+	finalBead, inlineText, errCode, errMsg := applySlingInlineBead(cfg, text, false, true,
+		existingSlingSourceBead{}, deps.Store, deps.StoreRef, description, stdout, stderr)
+	if errCode != "" || errMsg != "" || !inlineText || finalBead != text {
+		t.Fatalf("inline inference = (%q, %t, %q, %q), want unchanged preview text", finalBead, inlineText, errCode, errMsg)
+	}
+	opts := testOpts(config.Agent{Name: "worker", Dir: "frontend"}, finalBead)
+	opts.InlineText = inlineText
+	opts.DryRun = true
+	opts.Nudge = true
+
+	code := doSling(opts, deps, deps.Store, stdout, stderr)
+
+	if code != 1 {
+		t.Errorf("doSling returned %d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if len(runner.calls) != 0 || len(sp.SnapshotCalls()) != 0 || stdout.Len() != 0 {
+		t.Errorf("runner=%v runtime=%v stdout=%q, want refusal without effects or success preview", runner.calls, sp.SnapshotCalls(), stdout.String())
+	}
+	items, err := deps.Store.List(beads.ListQuery{AllowScan: true})
+	if err != nil || len(items) != 0 {
+		t.Errorf("store=%v error=%v, want empty store after refusal", items, err)
+	}
+	for _, want := range []string{"refusing cross-store route", "<new-bead-id>", "city:test-city", `target "frontend/worker" reads rig:frontend`, "re-file", "tr-6s7yx"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr = %q, want %q", stderr.String(), want)
+		}
+	}
+	if strings.Contains(stderr.String(), " lives in ") || strings.Contains(stderr.String(), "bead "+text) {
+		t.Errorf("stderr = %q, must identify a not-yet-created task preview", stderr.String())
 	}
 }
 

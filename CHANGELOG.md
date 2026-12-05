@@ -1417,6 +1417,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`gc hook --claim` no longer panics on Windows.** mvdan.cc/sh v3.13.1
+  translated the glob `*[![:space:]]*` in the generated work query into a
+  regexp with no closing bracket, so the work query's identity loop
+  panicked in `regexp.MustCompile`. mvdan.cc/sh is now v3.14.1, which fixes
+  bracket expressions holding character classes.
 - **`gc convoy create` ignored an explicit `--rig` (#8696).** The convoy
   landed in the first issue's store, or in the city store when no issues
   were given, so an empty convoy created with `--rig <rig>` could never
@@ -2099,8 +2104,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shows only when init fails. Init's migration steps also wait up to
   `GC_DOLT_INIT_LOCK_TIMEOUT_MS` for a concurrent initializer's reset or
   forced reinit to finish, and fail closed if it does not. That lock lives in
-  a per-user `gc-beads-bd-init-locks-<uid>` directory under `$TMPDIR` or
-  `/tmp` unless `GC_DOLT_INIT_LOCK_DIR` names another; where `flock` is
+  a per-user `gc-beads-bd-init-locks-<uid>` directory under `/tmp`, not
+  `$TMPDIR`, unless `GC_DOLT_INIT_LOCK_DIR` names another; where `flock` is
   installed, init fails naming the lock file when it cannot create it.
   Without `flock`, init refuses to reset an interrupted bootstrap and says
   how to install it (#5926).

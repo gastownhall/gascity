@@ -130,8 +130,21 @@ func preflight(opts SlingOpts, deps SlingDeps, querier BeadQuerier) (SlingResult
 		}
 	}
 	if shouldValidateBuiltInRouteStoreReachable(opts, deps) {
-		if err := validateBuiltInRouteStoreReachable(deps, opts.BeadOrFormula, a); err != nil {
+		routedID := opts.BeadOrFormula
+		if opts.InlineText {
+			routedID = NewBeadPreviewID
+		}
+		if err := validateBuiltInRouteStoreReachable(deps, routedID, a); err != nil {
 			return result, fmt.Errorf("%w", err)
+		}
+	}
+
+	// Refuse a formula launch whose base_branch resolves to no ref before
+	// anything is written: the reassign reopen below would otherwise leave a
+	// claimed bead open and unassigned by a sling that then fails.
+	if formulaName, beadID := slingLaunchFormula(opts, a); formulaName != "" {
+		if err := checkSlingBaseBranch(formulaName, beadID, opts, deps, a); err != nil {
+			return result, err
 		}
 	}
 
@@ -169,6 +182,36 @@ func preflight(opts SlingOpts, deps SlingDeps, querier BeadQuerier) (SlingResult
 	}
 
 	return result, nil
+}
+
+// checkBatchSlingBaseBranches runs checkSlingBaseBranch for every open child
+// of a container sling that launches formulaName, before any child is touched.
+// A plain-bead batch (formulaName == "") has no base_branch to check.
+func checkBatchSlingBaseBranches(formulaName string, open []beads.Bead, opts SlingOpts, deps SlingDeps, a config.Agent) error {
+	if formulaName == "" {
+		return nil
+	}
+	for _, child := range open {
+		if err := checkSlingBaseBranch(formulaName, child.ID, opts, deps, a); err != nil {
+			return fmt.Errorf("child %s: %w", child.ID, err)
+		}
+	}
+	return nil
+}
+
+// slingLaunchFormula names the formula DoSling will launch for opts and the
+// bead it attaches to ("" for a standalone formula), or "" when the sling
+// routes a plain bead. It mirrors DoSling's dispatch.
+func slingLaunchFormula(opts SlingOpts, a config.Agent) (formulaName, beadID string) {
+	switch {
+	case opts.IsFormula:
+		return opts.BeadOrFormula, ""
+	case opts.OnFormula != "":
+		return opts.OnFormula, opts.BeadOrFormula
+	case !opts.NoFormula && a.EffectiveDefaultSlingFormula() != "":
+		return a.EffectiveDefaultSlingFormula(), opts.BeadOrFormula
+	}
+	return "", ""
 }
 
 // resolveIdempotentShortCircuit runs the plain-bead pre-flight idempotency
@@ -1155,6 +1198,7 @@ func validateBuiltInRouteStoreReachable(deps SlingDeps, beadID string, a config.
 	}
 	return &CrossStoreRouteError{
 		BeadID:            beadID,
+		NewBead:           beadID == NewBeadPreviewID,
 		StoreRef:          deps.StoreRef,
 		Target:            a.QualifiedName(),
 		ReachableStoreRef: agentutil.AgentReachableStoreLabel(&a, deps.CityPath, deps.CityName, deps.Cfg),
@@ -2096,9 +2140,14 @@ func checkLegacySourceWorkflowConflict(deps SlingDeps, beadID, formulaName strin
 			return fmt.Errorf("list convoy-tracked live workflows for %s: %w", beadID, err)
 		}
 	}
+	// A root found only here carries no gc.source_bead_id, so `gc workflow
+	// delete-source` cannot clear it; the conflict records which roots those
+	// are so the hint names a remedy that works for each.
+	var convoyTracked []string
 	for _, root := range convoyRoots {
 		if !slices.Contains(ids, root.ID) {
 			ids = append(ids, root.ID)
+			convoyTracked = append(convoyTracked, root.ID)
 		}
 	}
 
@@ -2106,9 +2155,11 @@ func checkLegacySourceWorkflowConflict(deps SlingDeps, beadID, formulaName strin
 		return nil
 	}
 	slices.Sort(ids)
+	slices.Sort(convoyTracked)
 	return &sourceworkflow.ConflictError{
-		SourceBeadID: beadID,
-		WorkflowIDs:  ids,
+		SourceBeadID:             beadID,
+		WorkflowIDs:              ids,
+		ConvoyTrackedWorkflowIDs: convoyTracked,
 	}
 }
 
@@ -2261,6 +2312,12 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		if err := validateBuiltInRouteStoreReachable(deps, b.ID, a); err != nil {
 			return SlingResult{}, err
 		}
+	}
+
+	// Refuse an unresolvable base_branch for any child before the dry-run
+	// preview, so a convoy dry run reports what the real dispatch would do.
+	if err := checkBatchSlingBaseBranches(useFormula, open, opts, deps, a); err != nil {
+		return SlingResult{}, err
 	}
 
 	// Dry-run: return early with container preview info. Every child goes to

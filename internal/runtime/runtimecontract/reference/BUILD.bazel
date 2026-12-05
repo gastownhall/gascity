@@ -2,7 +2,10 @@ load("@rules_go//go:def.bzl", "go_library")
 
 go_library(
     name = "reference",
-    srcs = ["reference.go"],
+    srcs = [
+        "onfirstop_unix.go",
+        "reference.go",
+    ],
     importpath = "github.com/gastownhall/gascity/internal/runtime/runtimecontract/reference",
     visibility = ["//:__subpackages__"],
 )

@@ -3563,6 +3563,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			if lastActivityErr != nil {
 				fmt.Fprintf(stderr, "session reconciler: reading last activity before progress-stall recycle for %s: %v\n", name, lastActivityErr) //nolint:errcheck
 			}
+			lastActivity = contentAwareLastActivity(it, name, infoByID[id].Provider, infoByID[id].Transport, sp, lastActivity, clk.Now())
 			if lastActivityErr == nil && !lastActivity.IsZero() && clk.Now().Sub(lastActivity) > gateThreshold {
 				exempt := pendingInteractionKeepsAwakeInfo(infoByID[id], sp, name, clk) ||
 					pendingCreateStartInFlightInfo(infoByID[id], clk, startupTimeout)
@@ -5030,8 +5031,13 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					// that is already closed on a live read is pure loss, so
 					// re-check it before killing. Failing to read it falls through
 					// to the cycle: Q1 just established a complete scan with no
-					// claim, so the cycle costs no in-flight work.
-					if terminal, err := freshAnchorBeadTerminal(topo, decision.AssignedWorkBeadID); err == nil && terminal {
+					// claim, so the cycle costs no in-flight work. The same live
+					// row also decides ownership: an anchor that is now unassigned
+					// (blank assignee included) or owned outside this session's
+					// own identifiers was released or handed off since the stale
+					// snapshot, so there is nothing to cycle this session onto.
+					terminal, anchorAssignee, anchorErr := freshAnchorBeadTerminal(topo, decision.AssignedWorkBeadID)
+					if freshAnchorCycleSkippable(terminal, anchorAssignee, anchorErr, sessionAssignmentIdentifiersForConfigInfo(info, cfg)) {
 						continue
 					}
 					if ran, fold := cycleAliveSessionForFreshReassign(cityPath, rec, infoByID[target.info.ID], target.tp, sp, store, cfg, cb, name, decision.AssignedWorkBeadID, clk.Now(), stdout, stderr, trace); ran {
@@ -7273,7 +7279,8 @@ func launchIdleProbes(
 		}
 		go func(beadID, sessionName string, probe *idleProbeState) {
 			idle := runtime.ShadowIdleProof(ctx, sp, sessionName, func(ctx context.Context) bool {
-				return wp.WaitForIdle(ctx, sessionName, idleSleepProbeTimeoutFor(sp, sessionName)) == nil
+				return wp.WaitForIdle(ctx, sessionName, idleSleepProbeTimeoutFor(sp, sessionName)) == nil &&
+					!idleProofHeldByBackgroundWork(sp, sessionName)
 			})
 			dt.finishIdleProbe(beadID, probe, idle, clk.Now().UTC())
 		}(target.info.ID, name, probe)
