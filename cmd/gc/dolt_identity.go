@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 )
 
@@ -80,15 +81,19 @@ var managedDoltDataDirMismatchFn = managedDoltDataDirMismatch
 
 // managedDoltDataDirMismatch reports whether the managed Dolt server currently
 // bound to this city's port is serving a DIFFERENT data directory than gc
-// expects — i.e. a foreign/"squatter" Dolt has taken the port.
+// expects — i.e. a foreign/"squatter" Dolt has taken the port. When no live
+// port resolves because the managed state is stale (#7294), the port the stale
+// record names is probed instead: after a crash that port may be held by a
+// squatter, which is exactly the gate's condition.
 //
 // It returns true ONLY on a confirmed mismatch: a successful @@datadir read
 // whose value differs from the expected ${cityPath}/.beads/dolt. Any inability
-// to determine identity (not a bd-store city, no resolvable managed port, query
-// error, unparseable result) returns false — failing OPEN so a transient SQL
-// hiccup never wedges the fleet. Genuine store-unreachability is already handled
-// by the demand-read error path (storeQueryPartial); this check covers the case
-// the partial path cannot see: a *successful* read of the *wrong* store.
+// to determine identity (not a bd-store city, no resolvable managed port and no
+// reachable recorded port, query error, unparseable result) returns false —
+// failing OPEN so a transient SQL hiccup never wedges the fleet. Genuine
+// store-unreachability is already handled by the demand-read error path
+// (storeQueryPartial); this check covers the case the partial path cannot see:
+// a *successful* read of the *wrong* store.
 //
 // Probe errors are logged to stderr (best-effort) so a persistent fail-open is
 // observable rather than silent.
@@ -107,9 +112,50 @@ func managedDoltDataDirMismatch(ctx context.Context, cityPath string, stderr io.
 	}
 	port := strings.TrimSpace(currentResolvableManagedDoltPort(cityPath))
 	if port == "" {
-		return false
+		// Stale managed state (#7294): the recorded server is down, so no live
+		// port resolves — but the record still names the port it died on, and
+		// after the crash something else may be holding exactly that port. Fall
+		// back to the recorded port and let the TCP dial gate it: a vacant port
+		// means no squatter (gate stays open at the dial), and a listener there
+		// still has to survive the @@datadir read before anything holds.
+		port = recordedManagedDoltProbePort(cityPath, layout)
+		if port == "" || !doltPortReachable(port) {
+			return false
+		}
 	}
 	return managedDoltDataDirMismatchForConn(ctx, layout.DataDir, port, stderr)
+}
+
+// recordedManagedDoltProbePort returns the port a stale runtime-state record
+// names, as a last-known-endpoint hint for the identity gate. The published
+// state hint is preferred while the lifecycle is owned; otherwise the provider
+// record is read directly. Either record only counts when it can name THIS
+// layout's endpoint (see recordedStateProbePort).
+func recordedManagedDoltProbePort(cityPath string, layout managedDoltRuntimeLayout) string {
+	if hint, found, err := readPublishedDoltRuntimeStateHint(cityPath); err == nil && found {
+		if port := recordedStateProbePort(hint, layout); port != "" {
+			return port
+		}
+	}
+	state, err := readDoltRuntimeStateFile(providerManagedDoltStatePath(cityPath))
+	if err != nil {
+		return ""
+	}
+	return recordedStateProbePort(state, layout)
+}
+
+// recordedStateProbePort validates a stale record's port for the probe
+// fallback: the port must be a real TCP port, and the record's data dir, when
+// present, must be the layout's own — a record pointing at another city's data
+// dir must not steer the probe at that city's endpoint.
+func recordedStateProbePort(state doltRuntimeState, layout managedDoltRuntimeLayout) string {
+	if !validDoltPort(state.Port) {
+		return ""
+	}
+	if dataDir := strings.TrimSpace(state.DataDir); dataDir != "" && !samePath(dataDir, layout.DataDir) {
+		return ""
+	}
+	return strconv.Itoa(state.Port)
 }
 
 // managedDoltDataDirMismatchForConn is the seam-backed core: it reads the live

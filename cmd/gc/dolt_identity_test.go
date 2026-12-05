@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -165,5 +166,73 @@ func TestManagedDoltServingDataDirWithPasswordAgainstRealServer(t *testing.T) {
 	}
 	if invocations := doltInvocations(); invocations != "" {
 		t.Fatalf("dolt CLI ran with GC_DOLT_PASSWORD set: %s", invocations)
+	}
+}
+
+// scrubManagedDoltGateEnv empties every environment override the squatter
+// gate consults, so a test city's provider and layout resolve purely from
+// cityPath (env values left over from the host city would redirect them).
+func scrubManagedDoltGateEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"GC_BEADS", "GC_BEADS_SCOPE_ROOT", "GC_BEADS_BACKEND",
+		"GC_PACK_STATE_DIR", "GC_CITY_RUNTIME_DIR",
+		"GC_DOLT_STATE_FILE", "GC_DOLT_PORT", "GC_DOLT_DATA_DIR",
+	} {
+		t.Setenv(key, "")
+	}
+}
+
+// writeStaleProviderDoltState records a crashed managed server in the city's
+// provider state: running:true with a pid beyond any live process and the
+// given port (#7294).
+func writeStaleProviderDoltState(t *testing.T, cityPath, dataDir string, port int) {
+	t.Helper()
+	if err := writeDoltRuntimeStateFile(providerManagedDoltStatePath(cityPath), doltRuntimeState{
+		Running:   true,
+		PID:       999999,
+		Port:      port,
+		DataDir:   dataDir,
+		StartedAt: "2026-10-07T04:14:28Z",
+	}); err != nil {
+		t.Fatalf("write stale provider state: %v", err)
+	}
+}
+
+// TestStoreIdentityHoldProbesRecordedPortWhenStateIsStale is AC-5 of the
+// #7294 fix: after the managed server crashes, currentResolvableManagedDoltPort
+// returns "" (the record's pid is dead), which made the squatter gate a no-op
+// exactly when a foreign server could be sitting on the vacated recorded port.
+// The gate now falls back to the recorded port, TCP-gates it, and runs the
+// @@datadir mismatch read there: a foreign data dir still holds the drain.
+func TestStoreIdentityHoldProbesRecordedPortWhenStateIsStale(t *testing.T) {
+	scrubManagedDoltGateEnv(t)
+	cityPath := t.TempDir()
+	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
+	if err != nil {
+		t.Fatalf("resolveManagedDoltRuntimeLayout: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	port := ln.Addr().(*net.TCPAddr).Port
+	writeStaleProviderDoltState(t, cityPath, layout.DataDir, port)
+
+	restore := managedDoltServingDataDirFn
+	t.Cleanup(func() { managedDoltServingDataDirFn = restore })
+	var probedPort string
+	managedDoltServingDataDirFn = func(_ context.Context, port string) (string, error) {
+		probedPort = port
+		return filepath.Join(t.TempDir(), ".beads", "dolt"), nil // foreign squatter
+	}
+
+	if !storeIdentityHold(context.Background(), cityPath, true, nil) {
+		t.Fatal("storeIdentityHold on stale state with a squatter on the recorded port = false, want true (the drain must hold)")
+	}
+	if probedPort != strconv.Itoa(port) {
+		t.Fatalf("identity probe port = %q, want the recorded port %d", probedPort, port)
 	}
 }
