@@ -89,7 +89,11 @@ func v2DefaultBootRefusal(cityPath, cityName string, cfg *config.City, rec event
 		return nil // no verdict: the runtime reports its own open
 	}
 	defer closeBeadStoreHandle(work) //nolint:errcheck // best-effort close
-	routes, err := storageBootGate(cityPath, cfg, "gc v2 boot probe", rec, io.Discard)
+	// Zero opts, not storageBootGate's controller defaults (#9231): this probe
+	// runs on every reconcile cycle beside a runtime that already booted past
+	// the page probe, so re-reading every page here would tax the steady
+	// state for a fact the boot already proved.
+	routes, err := storageBootGateWith(cityPath, cfg, "gc v2 boot probe", rec, io.Discard, storageBootGateOpts{})
 	if err != nil {
 		return nil // no verdict: the runtime's own gate refuses, with the reason
 	}

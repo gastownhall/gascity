@@ -209,7 +209,14 @@ func putBackInfraRestoreRecord(target infraBindingTarget, prior []byte) error {
 }
 
 // snapshotRestoreInstruction is the command that restores snapshot id from to.
+// An empty to names the default the command itself falls back to (the city's
+// .gc/snapshots), so a refusal that read its candidates there prints the
+// command without a --to: the directory the operator already holds is the one
+// it names.
 func snapshotRestoreInstruction(id, to string) string {
+	if to == "" {
+		return "gc storage snapshot restore " + id + " --binding --" + storageFleetStoppedFlag
+	}
 	return "gc storage snapshot restore " + id + " --binding --" + storageFleetStoppedFlag + " --to " + to
 }
 

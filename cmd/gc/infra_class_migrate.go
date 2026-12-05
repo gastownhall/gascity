@@ -207,9 +207,11 @@ package main
 // in a binding no work-store reader will ever look at.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -342,6 +344,12 @@ const (
 	// Serving it would hand this city another work store's sessions, mail and
 	// workflows, so boot and the storage verbs refuse.
 	infraMigrationIdentityMismatch
+	// infraMigrationBindingCorrupt reports a converged binding whose database
+	// failed PRAGMA quick_check: its pages answer as damage, so serving it
+	// would boot a city whose best-effort reads fail quietly until the startup
+	// watchdog (#9231). The refusal names the snapshot restore, the one repair
+	// that does not lose the binding's rows.
+	infraMigrationBindingCorrupt
 )
 
 // String names the outcome for operator-visible diagnostics and test failures.
@@ -367,6 +375,8 @@ func (o infraMigrationOutcome) String() string {
 		return "retained-copies"
 	case infraMigrationIdentityMismatch:
 		return "identity-mismatch"
+	case infraMigrationBindingCorrupt:
+		return "binding-corrupt"
 	}
 	return fmt.Sprintf("infraMigrationOutcome(%d)", int(o))
 }
@@ -684,6 +694,15 @@ func infraMigrationOperatorAdvice(report infraMigrationReport, logPrefix string)
 	case infraMigrationIdentityMismatch:
 		situation = fmt.Sprintf("%s: binding %q (%s) belongs to a different work store than this city does: %v. Serving it would hand this city the sessions, messages and workflows of another work store. Restore the work store the binding was converged from, or archive %s and start fresh.",
 			logPrefix, report.Target.Binding, report.Target.MarkerPath(), report.Fault, report.Target.Root)
+	case infraMigrationBindingCorrupt:
+		// The marker is what makes the rows real: a binding this city
+		// converged on and has served since, whose pages now answer as
+		// damage, holds state nothing else has. That is why the remedy is a
+		// restore of the binding's own database rather than a revert — and
+		// why the shared tail below withholds the revert on the same
+		// evidence every other converged refusal does.
+		situation = fmt.Sprintf("%s: binding %q failed PRAGMA quick_check: %s holds damaged pages, so it cannot serve. The marker at %s records that this city converged on it, so the binding holds the city's real infrastructure state and the repair replaces the database whole rather than abandoning it: %s. `gc doctor` re-checks the pages on demand (`storage-binding-integrity`), and \"Snapshots and restoring the binding\" in docs/runbooks/split-storage-classes.md walks the repair.",
+			logPrefix, report.Target.Binding, report.Target.Database, report.Target.MarkerPath(), bindingCorruptRemedy(report.Target))
 	case infraMigrationBornSplitBlocked:
 		// This arm deliberately does NOT name the recovery command. That verb
 		// resolves its destination through resolveInfraBindingTarget, which
@@ -918,6 +937,9 @@ func infraStrandedIDList(ids []string) string {
 type infraBindingTarget struct {
 	// Binding is the [storage.bindings.<name>] key every infrastructure class selects.
 	Binding string
+	// CityPath is the city the target was resolved for, so a verdict about
+	// this binding can name city-relative remedies (the snapshot directory).
+	CityPath string
 	// Root is the canonical binding root, the configured path with every
 	// symlink resolved.
 	Root string
@@ -994,6 +1016,7 @@ func resolveInfraBindingTarget(cityPath string, cfg *config.City) (infraBindingT
 	dir := filepath.Dir(database)
 	return infraBindingTarget{
 		Binding:  name,
+		CityPath: cityPath,
 		Root:     filepath.Dir(dir),
 		Dir:      dir,
 		Database: database,
@@ -1074,6 +1097,21 @@ func inspectInfraConvergenceWith(cityPath string, target infraBindingTarget, log
 	}
 	switch state {
 	case infraConvergenceMarked:
+		// A marked binding is the one shape whose pages a boot is about to
+		// rely on in full, so the controller's gate (opts.proveBindingPages,
+		// #9231) reads every page before it re-proves convergence: a marker
+		// written over healthy pages says nothing about pages damaged since,
+		// and confirming convergence opens adapters whose best-effort reads
+		// fail quietly — the hang this probe exists to convert into a
+		// refusal. Unconverged and stale states never reach here: they are
+		// already refusals naming their own remedy, and the operator's money
+		// is better spent on that than on reading pages the city will not
+		// serve anyway.
+		if opts.proveBindingPages {
+			if report := proveInfraBindingPages(target, logPrefix, stderr); report != nil {
+				return *report
+			}
+		}
 		return confirmInfraConvergenceWith(cityPath, target, logPrefix, stderr, opts)
 	case infraConvergenceStale:
 		// A marker recording another work store holds first: the re-copy the
@@ -1129,6 +1167,89 @@ func inspectInfraConvergenceWith(cityPath string, target infraBindingTarget, log
 		return report
 	}
 	return infraMigrationReport{Outcome: infraMigrationGenesis}
+}
+
+// infraBindingQuickCheck is the page probe proveInfraBindingPages stands on
+// (#9231); a seam so a test can count and refuse probes without damaging a
+// database to do it.
+var infraBindingQuickCheck = beads.SQLiteQuickCheck
+
+// proveInfraBindingPages reads every page of the marked binding's database
+// (PRAGMA quick_check(1), WAL-aware and read-only) and returns the refusal a
+// damaged one is owed, or nil when the pages answer ok and convergence should
+// be confirmed.
+//
+// Damage is a STANDING refusal (infraMigrationBindingCorrupt, never transient,
+// never serving): the pages are a fact about the file, and no retry rewrites
+// them. Any other way the probe fails — a busy database, a permission fault, a
+// missing file, I/O — decided nothing about the pages, so it is an
+// uncheckable-convergence report naming the cause, exactly as a
+// stranded-write re-check that could not run already is.
+func proveInfraBindingPages(target infraBindingTarget, logPrefix string, stderr io.Writer) *infraMigrationReport {
+	started := time.Now()
+	err := infraBindingQuickCheck(context.Background(), target.Database)
+	elapsed := time.Since(started)
+	size := int64(-1)
+	if info, statErr := os.Stat(target.Database); statErr == nil {
+		size = info.Size()
+	}
+	if err == nil {
+		fmt.Fprintf(stderr, "%s: binding %q: PRAGMA quick_check of %s (%d bytes) ok in %s\n", //nolint:errcheck // best-effort stderr
+			logPrefix, target.Binding, target.Database, size, elapsed.Round(time.Millisecond))
+		return nil
+	}
+	fmt.Fprintf(stderr, "%s: binding %q: PRAGMA quick_check of %s (%d bytes) failed in %s: %v\n", //nolint:errcheck // best-effort stderr
+		logPrefix, target.Binding, target.Database, size, elapsed.Round(time.Millisecond), err)
+	if !errors.Is(err, beads.ErrSQLiteCorrupt) {
+		report := reportUncheckableConvergence(target, logPrefix, stderr, fmt.Errorf("proving the binding's pages: %w", err))
+		return &report
+	}
+	return &infraMigrationReport{
+		Outcome: infraMigrationBindingCorrupt,
+		Fault:   fmt.Errorf("binding %q at %s failed PRAGMA quick_check: %w. The city cannot serve from it until the database is replaced from a snapshot with:  %s", target.Binding, target.Database, err, bindingCorruptRemedy(target)),
+		// Standing, not transient: quick_check read the pages and they are
+		// damaged. Retrying reads the same bytes.
+		Transient: false,
+	}
+}
+
+// bindingCorruptRemedy names the one repair that does not lose the binding's
+// rows: restore the binding database from a snapshot, with the ids this city
+// actually holds. A corrupt binding with no snapshots to name is told so,
+// rather than being handed a command that cannot run.
+func bindingCorruptRemedy(target infraBindingTarget) string {
+	ids, err := newestCompleteSnapshotIDs(storageSnapshotDefaultDir(target.CityPath), 5)
+	if err != nil {
+		return "gc storage snapshot restore <id> --binding --" + storageFleetStoppedFlag + " — the snapshot directory " + storageSnapshotDefaultDir(target.CityPath) + " cannot be listed (" + err.Error() + "), so no id is named; `gc storage snapshot list` shows what exists"
+	}
+	if len(ids) == 0 {
+		return "restore it from a snapshot with `gc storage snapshot restore <id> --binding --" + storageFleetStoppedFlag + "` — this city holds no complete snapshot in " + storageSnapshotDefaultDir(target.CityPath) + ", so there is no id to name: take stock before removing anything (`gc storage snapshot list` shows every directory passed --to), and a database with damaged pages may still be partially readable read-only"
+	}
+	newest := ids[0]
+	if len(ids) > 1 {
+		return snapshotRestoreInstruction(newest, "") + " (the newest of " + strings.Join(ids, ", ") + ")"
+	}
+	return snapshotRestoreInstruction(newest, "")
+}
+
+// newestCompleteSnapshotIDs lists, newest first, at most limit complete
+// snapshot ids under dir, so the binding-corrupt refusal can name the ids an
+// operator may actually restore. A directory that does not exist is no ids,
+// not an error; a directory that cannot be read is reported, because "no
+// snapshots" and "cannot tell" are different instructions.
+func newestCompleteSnapshotIDs(dir string, limit int) ([]string, error) {
+	complete, _, err := snapshotIDs(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	sort.Slice(complete, func(i, j int) bool { return snapshotIDLess(complete[j], complete[i]) })
+	if len(complete) > limit {
+		complete = complete[:limit]
+	}
+	return complete, nil
 }
 
 // inspectInfraGenesis is the genesis the boot gate's inspection records: a

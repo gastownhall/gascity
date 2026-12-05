@@ -701,6 +701,17 @@ On a converged city `source:` reads 0 and `binding:` carries the count. On an
 unconverged city `binding:` reads zero without the database being created to
 learn it.
 
+A converged binding is proven page by page at every boot: `gc start` runs
+`PRAGMA quick_check` over the binding's SQLite database once convergence is
+confirmed. The read covers the whole file — on a large binding the boot log
+names its size and how long the read took. A binding damaged while the city
+was stopped (a full disk, a crash mid-write, a hand edit) refuses the boot at
+once as `binding-corrupt`, naming
+`gc storage snapshot restore <id> --binding --fleet-stopped` and the newest
+complete snapshot ids under `.gc/snapshots/`, instead of starting a city whose
+reads fail quietly until the startup watchdog times out. "Snapshots and
+restoring the binding" below walks the repair.
+
 A work row that blocks on a malformed `<type>:<id>` literal (such as
 `discovered-from:<id>`, a typed edge written as a `blocks` target) reads as
 ready on a single-store city, because bd reads the literal as no blocker. On a

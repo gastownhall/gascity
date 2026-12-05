@@ -387,6 +387,18 @@ type storageBootGateOpts struct {
 	// recheck itself, and every test that does not opt in explicitly —
 	// leaves it false and always runs the full check.
 	lease bool
+	// proveBindingPages, true only from controller boot (storageBootGate
+	// and the newCityRuntime chain, #9231), runs PRAGMA quick_check(1) over
+	// the binding database once convergence is confirmed, so a converged
+	// binding whose pages are damaged is refused at once with the snapshot
+	// restore named instead of booting a city whose reads fail quietly
+	// until the startup watchdog. The probe reads every page — O(size of
+	// the database) — so the frequent or already-served paths keep it off:
+	// the CLI funnel's per-command gate (a running controller has already
+	// booted past this probe), the v2 reconcile probe, and every
+	// operator-command caller that resolves its own evidence
+	// (checkInfraClassConvergenceWith's zero value).
+	proveBindingPages bool
 }
 
 // storageBootGate decides how this process serves each coordination class, and
@@ -397,8 +409,12 @@ type storageBootGateOpts struct {
 // or by authoring one that says so — and has never served them anywhere else.
 // A non-nil error is a refusal, already carrying the operator instruction; the
 // caller prints it and stops.
+//
+// This is the controller's gate: it proves the binding's pages
+// (proveBindingPages, #9231), because a boot is the one moment the whole
+// database is about to be relied on and the probe's cost is paid once.
 func storageBootGate(cityPath string, cfg *config.City, logPrefix string, rec events.Recorder, stderr io.Writer) (*storageRoutes, error) {
-	return storageBootGateWith(cityPath, cfg, logPrefix, rec, stderr, storageBootGateOpts{})
+	return storageBootGateWith(cityPath, cfg, logPrefix, rec, stderr, storageBootGateOpts{proveBindingPages: true})
 }
 
 // storageBootGateWith is storageBootGate, threading opts down to
@@ -950,6 +966,7 @@ var storageBindingEventTypes = map[infraMigrationOutcome]string{
 	infraMigrationGenesisBlocked:   events.StorageBindingUnconverged,
 	infraMigrationRetained:         events.StorageBindingUnconverged,
 	infraMigrationIdentityMismatch: events.StorageBindingUnconverged,
+	infraMigrationBindingCorrupt:   events.StorageBindingUnconverged,
 	infraMigrationUncheckable:      events.StorageBindingUncheckable,
 }
 
