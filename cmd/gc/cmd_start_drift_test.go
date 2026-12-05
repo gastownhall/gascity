@@ -192,6 +192,15 @@ func TestDecideDriftAction(t *testing.T) {
 			wantBinaryBit: true,
 			wantRefusal:   refusalTenantsUnknown,
 		},
+		{
+			name:          "other city kill-switch + --allow-supervisor-restart + drift",
+			localBuildID:  localID,
+			supervisorID:  driftedID,
+			flags:         driftFlags{OtherCities: []string{"a (/a)"}, OtherKillSwitches: []string{"a (/a)"}, AllowSharedRestart: true},
+			wantError:     true,
+			wantBinaryBit: true,
+			wantRefusal:   refusalKillSwitch,
+		},
 	}
 
 	for _, tc := range tests {
@@ -970,5 +979,45 @@ func TestRunStartDriftCheck_AllowSupervisorRestartRestartsSharedSupervisor(t *te
 	// The loop guard still counts the allowed restart.
 	if got := len(loadDriftRestartHistory(driftRestartHistoryPath())); got != 1 {
 		t.Errorf("drift restart history entries = %d, want 1", got)
+	}
+}
+
+// TestRunStartDriftCheck_OtherCityKillSwitchBlocksAllowedRestart pins that
+// another city's [daemon].auto_restart_on_drift = false blocks the restart
+// even with --allow-supervisor-restart: config beats every flag for every
+// city the restart would cycle.
+func TestRunStartDriftCheck_OtherCityKillSwitchBlocksAllowedRestart(t *testing.T) {
+	cityPath, setCommit := driftCheckEnv(t, "old-build-id")
+	setCommit("new-build-id")
+
+	oldDry, oldNoAR, oldAllow := dryRunMode, noAutoRestartMode, allowSupervisorRestart
+	dryRunMode, noAutoRestartMode, allowSupervisorRestart = false, false, true
+	t.Cleanup(func() { dryRunMode, noAutoRestartMode, allowSupervisorRestart = oldDry, oldNoAR, oldAllow })
+
+	productionCity := registerOtherDriftCity(t, "production",
+		"[workspace]\nname = \"production\"\n\n[daemon]\nauto_restart_on_drift = false\n")
+	restartHelpersHook = func() restartHelpers {
+		fail := func(what string) { t.Fatalf("restart helper %s called despite city production's kill switch", what) }
+		return restartHelpers{
+			Systemctl: func(...string) error { fail("Systemctl"); return nil },
+			Launchctl: func(...string) error { fail("Launchctl"); return nil },
+			Kill:      func(int) error { fail("Kill"); return nil },
+			WaitExit:  func(int) error { fail("WaitExit"); return nil },
+			Spawn:     func(string, ...string) error { fail("Spawn"); return nil },
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	exitCode, cont := runStartDriftCheck(cityPath, &stdout, &stderr)
+	if exitCode != 1 || cont {
+		t.Fatalf("runStartDriftCheck = (%d, %v), want (1, false)\nstdout:\n%s\nstderr:\n%s", exitCode, cont, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"production", productionCity, "auto_restart_on_drift"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr missing %q:\n%s", want, stderr.String())
+		}
+	}
+	if got := len(loadDriftRestartHistory(driftRestartHistoryPath())); got != 0 {
+		t.Errorf("drift restart history entries = %d, want 0: a refused restart must not spend the loop-guard budget", got)
 	}
 }
