@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -713,9 +714,14 @@ type kindHarnessFixture struct {
 }
 
 // kindHarnessHostSkipReason returns why the fixture tests cannot run on goos,
-// or "" when they can.
+// or "" when they can. The harness drives GNU stat, timeout, sha256sum and sed
+// and downloads linux/amd64 pinned kind and kubectl binaries, so only Linux
+// hosts run it.
 func kindHarnessHostSkipReason(goos string) string {
-	return ""
+	if goos == "linux" {
+		return ""
+	}
+	return "the kind harness fixture tests need GNU stat, timeout, sha256sum and sed and linux/amd64 pinned kind and kubectl, so they run on Linux hosts only, not " + goos
 }
 
 // TestKindHarnessHostSkipReason pins the host policy of the fixture tests
@@ -752,6 +758,9 @@ func TestKindHarnessHostSkipReason(t *testing.T) {
 
 func newKindHarnessFixture(t *testing.T) *kindHarnessFixture {
 	t.Helper()
+	if reason := kindHarnessHostSkipReason(runtime.GOOS); reason != "" {
+		t.Skip(reason)
+	}
 	f := &kindHarnessFixture{root: t.TempDir()}
 	f.source = filepath.Join(f.root, "source")
 	f.state = filepath.Join(f.root, "state")
