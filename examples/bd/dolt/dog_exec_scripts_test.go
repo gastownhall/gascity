@@ -623,10 +623,29 @@ esac
 # writercommit (a descendant of the marker's flatten head) and any
 # DOLT_DIFF_STAT reaching writercommit reports beads rows_modified=1, while the
 # recorded flatten window itself is preserved.
+# Its _not_descendant/_ancestry_probe_failure variants make flatten_head
+# unprovable as an ancestor of that HEAD; quarantine_autoclear_confined_
+# ancestry_not_descendant fails every ancestry probe of the confined proof.
 autoclear_writer_head=0
-if [ "$mode" = "quarantine_autoclear_after_writer_update" ]; then
-  autoclear_writer_head=1
-fi
+case "$mode" in
+  quarantine_autoclear_after_writer_update)
+    autoclear_writer_head=1
+    ;;
+  quarantine_autoclear_after_writer_update_not_descendant)
+    mode="quarantine_autoclear_after_writer_update"
+    autoclear_writer_head=1
+    ancestry_fault="not_descendant"
+    ;;
+  quarantine_autoclear_after_writer_update_ancestry_probe_failure)
+    mode="quarantine_autoclear_after_writer_update"
+    autoclear_writer_head=1
+    ancestry_fault="probe_failure"
+    ;;
+  quarantine_autoclear_confined_ancestry_not_descendant)
+    mode="quarantine_autoclear_confined"
+    ancestry_fault="not_descendant"
+    ;;
+esac
 # stable_head_same_count_drift_diff_preserved answers every probe like the
 # post-verify same-count UPDATE race, whose DOLT_DIFF proves preservation,
 # except that no writer ever moves HEAD.
@@ -5282,6 +5301,151 @@ func TestCompactScriptAutoClearsQuarantineDespiteLaterWriterUpdates(t *testing.T
 	}
 	if eventLines := compactGCLogLinesWithPrefix(gcLog, "gc event emit dolt.compact.quarantine"); len(eventLines) != 2 {
 		t.Fatalf("expected 2 cumulative quarantine events (create + auto-clear), got %d\nlog:\n%s", len(eventLines), gcLog)
+	}
+}
+
+// ga-daywc4 (#6245): every way the flatten-window auto-clear proof can fail
+// keeps the marker byte-for-byte, refuses with the existing hard-block report
+// and no GC, and names the cause: the recorded window shows a deleted or
+// modified row or its probe fails, flatten_head is not provably an ancestor
+// of the current HEAD, or the recorded pre-reset HEAD does not descend from
+// the recorded snapshot HEAD.
+func TestCompactScriptKeepsQuarantineWhenFlattenWindowAutoClearProofFails(t *testing.T) {
+	cases := []struct {
+		name         string
+		mode         string
+		preResetHead string
+		wantCause    []string
+		forbidInLog  string
+	}{
+		{
+			name:      "window_has_modified_row",
+			mode:      "quarantine_autoclear_content_not_preserved",
+			wantCause: []string{"flatten window DOLT_DIFF_STAT(", "..compactcommit) shows a deleted or modified row or its probe failed"},
+		},
+		{
+			name:      "window_probe_fails",
+			mode:      "table_discovery_failure",
+			wantCause: []string{"flatten window DOLT_DIFF_STAT(", "..compactcommit) shows a deleted or modified row or its probe failed"},
+		},
+		{
+			name:        "flatten_head_not_ancestor_of_current_head",
+			mode:        "quarantine_autoclear_after_writer_update_not_descendant",
+			wantCause:   []string{"flatten_HEAD=compactcommit is not provably an ancestor of current HEAD=writercommit"},
+			forbidInLog: "DOLT_DIFF_STAT",
+		},
+		{
+			name:        "flatten_head_ancestry_probe_fails",
+			mode:        "quarantine_autoclear_after_writer_update_ancestry_probe_failure",
+			wantCause:   []string{"flatten_HEAD=compactcommit is not provably an ancestor of current HEAD=writercommit"},
+			forbidInLog: "DOLT_DIFF_STAT",
+		},
+		{
+			name:         "pre_reset_head_not_descendant_of_snapshot",
+			mode:         "quarantine_autoclear_confined_ancestry_not_descendant",
+			preResetHead: "writercommit",
+			wantCause:    []string{"recorded pre-reset HEAD=writercommit does not provably descend from snapshot HEAD=headcommit"},
+			forbidInLog:  "DOLT_DIFF_STAT",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newCompactScriptFixture(t)
+			firstOut, err := fixture.run(t, "same_count_db_hash_drift", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+			if err == nil {
+				t.Fatalf("cycle 1 should have quarantined, but compact succeeded:\n%s", firstOut)
+			}
+			marker := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-quarantine", "beads")
+			if tc.preResetHead != "" {
+				replaceCompactMarkerField(t, marker, "flatten_pre_reset_head", tc.preResetHead)
+			}
+			markerBefore, err := os.ReadFile(marker)
+			if err != nil {
+				t.Fatalf("read cycle 1 marker: %v", err)
+			}
+			cycle1Log, err := os.ReadFile(fixture.doltLog)
+			if err != nil {
+				t.Fatalf("read dolt log: %v", err)
+			}
+
+			secondOut, err := fixture.run(t, tc.mode, "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+			if err == nil {
+				t.Fatalf("cycle 2 must not auto-clear when the flatten-window proof fails:\n%s", secondOut)
+			}
+			for _, want := range append([]string{"cannot auto-clear integrity quarantine marker", "integrity quarantine marker exists"}, tc.wantCause...) {
+				if !strings.Contains(secondOut, want) {
+					t.Fatalf("cycle 2 output missing %q:\n%s", want, secondOut)
+				}
+			}
+			if strings.Contains(secondOut, "quarantine marker auto-cleared") {
+				t.Fatalf("a failed flatten-window proof must never print the auto-clear notice:\n%s", secondOut)
+			}
+			markerAfter, err := os.ReadFile(marker)
+			if err != nil {
+				t.Fatalf("a failed flatten-window proof must keep the marker: %v", err)
+			}
+			if string(markerAfter) != string(markerBefore) {
+				t.Fatalf("a failed flatten-window proof must leave the marker unchanged:\nbefore:\n%s\nafter:\n%s", markerBefore, markerAfter)
+			}
+			logData, err := os.ReadFile(fixture.doltLog)
+			if err != nil {
+				t.Fatalf("read dolt log: %v", err)
+			}
+			cycle2Log := strings.TrimPrefix(string(logData), string(cycle1Log))
+			if strings.Contains(cycle2Log, "DOLT_GC") {
+				t.Fatalf("a failed flatten-window proof must not run full GC:\n%s", cycle2Log)
+			}
+			if tc.forbidInLog != "" && strings.Contains(cycle2Log, tc.forbidInLog) {
+				t.Fatalf("a proof that fails before the window diff must not run %s:\n%s", tc.forbidInLog, cycle2Log)
+			}
+		})
+	}
+}
+
+// ga-daywc4 (#6245): a marker written before flatten_head was recorded keeps
+// today's snapshot-to-current-HEAD proof unchanged: no ancestry probe runs,
+// and a later writer UPDATE still blocks the clear.
+func TestCompactScriptAutoClearKeepsLegacyProofForMarkerWithoutFlattenHead(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	firstOut, err := fixture.run(t, "same_count_db_hash_drift", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err == nil {
+		t.Fatalf("cycle 1 should have quarantined, but compact succeeded:\n%s", firstOut)
+	}
+	marker := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-quarantine", "beads")
+	replaceCompactMarkerField(t, marker, "flatten_head", "")
+	cycle1Log, err := os.ReadFile(fixture.doltLog)
+	if err != nil {
+		t.Fatalf("read dolt log: %v", err)
+	}
+
+	secondOut, err := fixture.run(t, "quarantine_autoclear_after_writer_update", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err == nil {
+		t.Fatalf("a legacy marker must keep the snapshot-to-current-HEAD proof, which a later UPDATE fails:\n%s", secondOut)
+	}
+	for _, want := range []string{
+		"cannot auto-clear integrity quarantine marker — preservation proof did not confirm drift is confined to content-preserved, verified tables",
+		"integrity quarantine marker exists",
+	} {
+		if !strings.Contains(secondOut, want) {
+			t.Fatalf("cycle 2 output missing %q:\n%s", want, secondOut)
+		}
+	}
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatalf("legacy proof failure must keep the marker: %v", statErr)
+	}
+	logData, err := os.ReadFile(fixture.doltLog)
+	if err != nil {
+		t.Fatalf("read dolt log: %v", err)
+	}
+	cycle2Log := strings.TrimPrefix(string(logData), string(cycle1Log))
+	if strings.Contains(cycle2Log, "SELECT 1 FROM DOLT_LOG(") {
+		t.Fatalf("a legacy marker must not take the flatten-window ancestry proof:\n%s", cycle2Log)
+	}
+	if !strings.Contains(cycle2Log, "'writercommit')") {
+		t.Fatalf("a legacy marker must diff to the current HEAD:\n%s", cycle2Log)
+	}
+	if strings.Contains(cycle2Log, "DOLT_GC") {
+		t.Fatalf("a legacy marker that fails its proof must not run full GC:\n%s", cycle2Log)
 	}
 }
 
