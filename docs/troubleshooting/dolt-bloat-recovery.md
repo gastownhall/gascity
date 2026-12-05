@@ -273,10 +273,22 @@ database by hand.
 
 > **Warning:** re-cloning from the remote discards every commit made to the
 > local database since the flatten. Those writes exist only locally. Before
-> you re-clone, take a copy of `.dolt`. Then export the local changes with
+> you re-clone, take a copy of `.dolt`, and keep that copy
+> outside the Dolt data directory: the managed server treats every directory
+> under it as a database, so a stray damaged copy crash-loops the server.
+> Then export the local changes with
 > `dolt diff <flatten-commit> HEAD`, where `<flatten-commit>` is the latest
 > `compaction: flatten history` commit, and re-apply them after the re-clone.
 > The `compacted_from_head` commit itself is gone after the full GC.
+
+A re-cloned database lacks bd's clone-local tables. `gc start` does not
+migrate an existing database; it prints a `bd schema:` notice naming the
+command to run. With the server running, run `gc bd migrate schema` (until you
+do, `gc bd list` reports `table not found: leases`). bd refuses to migrate a
+remote-backed database on its own; if it does, ask whoever owns the remote
+which clone migrates. The
+[journal corruption runbook](https://github.com/gastownhall/gascity/blob/main/examples/bd/dolt/docs/journal-corruption-recovery.md)
+covers the full sequence.
 
 To flatten a database that has a remote, first announce a compaction window to
 every clone of that history. Then run:
