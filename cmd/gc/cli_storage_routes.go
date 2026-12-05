@@ -374,7 +374,9 @@ func resolveCLIStorageRoutesFor(cityPath string, cfg *config.City) (routes *stor
 		// A nil cfg takes storageBootGateWith's "no [storage] section"
 		// branch before it ever reaches a lease-consuming check, so
 		// opts.lease can make no difference here; the zero value says so.
-		routes, err := storageBootGate(cityPath, nil, cliStorageLogPrefix, nil, &diagnostics)
+		// The zero value also says the funnel never proves pages (#9231):
+		// a one-shot command runs beside a controller that already did.
+		routes, err := storageBootGateWith(cityPath, nil, cliStorageLogPrefix, nil, &diagnostics, storageBootGateOpts{})
 		if err != nil {
 			printCLIStorageDiagnostics(&diagnostics)
 			printCLIStorageRefusal(err)

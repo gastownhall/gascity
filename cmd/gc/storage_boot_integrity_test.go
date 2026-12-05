@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"strings"
 	"testing"
@@ -178,4 +180,77 @@ func TestControllerStorageBootGateProvesHealthyPagesOnce(t *testing.T) {
 		t.Fatalf("the non-probing gate's event (%s %q serving=%v) differs from the probing gate's (%s %q serving=%v)",
 			plainEvent.Type, plainPayload.Outcome, plainPayload.Serving, probingEvent.Type, probingPayload.Outcome, probingPayload.Serving)
 	}
+}
+
+// TestNoQuickCheckOutsideControllerBoot is #9231's AC-4: the page probe is the
+// controller boot's alone. The zero-opts gate — what v2DefaultBootRefusal and
+// every operator command run — and the CLI funnel never run it, and a binding
+// in the Absent or Stale state is not probed even by the controller's own
+// prove=true entry point: those states are already refusals naming their own
+// remedy, and reading pages the city will not serve buys the operator nothing.
+// This pins an absence, so it cannot fail on base (nothing probed pages there
+// at all); it fails the moment a non-controller path grows the probe.
+func TestNoQuickCheckOutsideControllerBoot(t *testing.T) {
+	probed := countBindingQuickChecks(t)
+
+	t.Run("the zero-opts gate", func(t *testing.T) {
+		request, _ := convergedSplitCity(t)
+		routes, err := storageBootGateWith(request.CityPath, request.Cfg, "gc v2 boot probe", nil, io.Discard, storageBootGateOpts{})
+		if err != nil {
+			t.Fatalf("the zero-opts gate refused a healthy converged city: %v", err)
+		}
+		defer routes.close() //nolint:errcheck // test cleanup
+		if n := len(*probed); n != 0 {
+			t.Fatalf("the zero-opts gate ran the page probe %d time(s)", n)
+		}
+	})
+
+	t.Run("the CLI funnel", func(t *testing.T) {
+		request, _ := convergedSplitCity(t)
+		routes, unsettled := resolveCLIStorageRoutesFor(request.CityPath, request.Cfg)
+		if routes == nil || unsettled {
+			t.Fatalf("the CLI funnel refused a healthy converged city: routes=%v unsettled=%v", routes, unsettled)
+		}
+		defer routes.close() //nolint:errcheck // test cleanup
+		if n := len(*probed); n != 0 {
+			t.Fatalf("the CLI funnel ran the page probe %d time(s)", n)
+		}
+	})
+
+	t.Run("an absent binding is not probed", func(t *testing.T) {
+		request, _, _ := preflightReadyCity(t, 2)
+		probedSoFar := len(*probed)
+		routes, err := storageBootGate(request.CityPath, request.Cfg, "gc start", nil, io.Discard)
+		if routes != nil {
+			_ = routes.close()
+			t.Fatal("the controller's gate served a city that never migrated")
+		}
+		if err == nil || !strings.Contains(err.Error(), storageMigrationCommand) {
+			t.Fatalf("the absent-state refusal does not name the migration command: %v", err)
+		}
+		if got := len(*probed) - probedSoFar; got != 0 {
+			t.Fatalf("the absent state ran the page probe %d time(s)", got)
+		}
+	})
+
+	t.Run("a stale binding is not probed", func(t *testing.T) {
+		request, target := convergedSplitCity(t)
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			if err := os.Remove(target.Database + suffix); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("removing %s: %v", target.Database+suffix, err)
+			}
+		}
+		probedSoFar := len(*probed)
+		routes, err := storageBootGate(request.CityPath, request.Cfg, "gc start", nil, io.Discard)
+		if routes != nil {
+			_ = routes.close()
+			t.Fatal("the controller's gate served a stale binding")
+		}
+		if err == nil || !strings.Contains(err.Error(), "cannot serve until it is repaired") {
+			t.Fatalf("the stale-state refusal does not name its repair: %v", err)
+		}
+		if got := len(*probed) - probedSoFar; got != 0 {
+			t.Fatalf("the stale state ran the page probe %d time(s)", got)
+		}
+	})
 }
