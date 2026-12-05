@@ -22,10 +22,23 @@ package main
 // ParkedContinuation request), as long as the dir can still host it
 // (parkedWorkDirUsable).
 //
+// A seat parks the same way on an in_progress claim it started (its
+// work_started cell or execution_claim_started stamp names it, under no
+// dispatch hold) while a plain blocks edge ties the claim to an open gate its
+// store holds (beadHasUnmetResidentBlocksDep): the turn filed
+// `gc bd gate create --type=human --blocks <id>` and drain-acked. Such a
+// claim is not ready while it is blocked, as the awake
+// bridge reads it (IsBlocked, bd's projection or the assigned-work read's
+// dependency verdict); the close side's live read checks the edge itself.
+// Once the gate closes, the seat continues: assigned-work wakes it in its
+// kept work dir to finish the claim.
+//
 // Parked is derived each pass from persisted facts, never stored, so it
 // survives a controller restart unchanged and needs no marker of its own.
 // Anything that is not plainly parked keeps today's path: a seat holding
-// started work, a seat whose runtime died (runtime-missing), a seat past its
+// started work it has not parked on a gate (an ungated claim, one the seat
+// only holds a claim or wake stamp for, one under a dispatch hold), a seat
+// whose runtime died (runtime-missing), a seat past its
 // bound or whose slept_at sits ahead of the clock, a fresh-wake seat, and a
 // slot-bounded pool's oldest seats while its slots are full. A seat a pass
 // sent down the stranded path parks again once it is parked-shaped and
@@ -71,13 +84,14 @@ type parkVerdict struct {
 	// pool's oldest seats fall back first).
 	Eligible bool
 	// Parked: Eligible, and the pass's view of its assigned work is
-	// non-empty and all open, unstarted and not ready.
+	// non-empty, all parkable (parkableItem) and none of it ready: an open
+	// item by its readiness flag, a started claim unless a gate blocks it.
 	Parked bool
 	// Until is when the hold ends: slept_at plus parkedWorkMaxHold.
 	Until time.Time
 	// Continues: the row is parkable (parkableRow), whatever its pool's slot
 	// headroom, and the pass's view of its assigned work is non-empty and all
-	// open, unstarted and not deferred, ready or not. It is parked, or waking
+	// parkable (parkableItem), ready or not. It is parked, or waking
 	// from its park for that work, and its wake resumes its conversation: its
 	// binding keeps the work dir the conversation ran in
 	// (SessionRequest.ParkedContinuation).
@@ -279,12 +293,11 @@ func seatWorkIndexes(info sessionpkg.Info, byAssignee map[string][]int) []int {
 }
 
 // parkedWorkShape is the work half of the verdict: whether the row holds
-// work and every item is open, not started by the seat (its claim and wake
-// stamps, its work_started cell, its execution_claim_started stamp; an
-// unreadable cell reads every claim started) and not deferred (continues),
-// and whether none of it is ready either (parked). A deferred bead is no pool
-// demand (filterAssignedWorkBeadsForPoolDemandAt), so no request would keep
-// the seat selected: it closes as today.
+// work and every item is parkable (parkableItem; an unreadable work_started
+// cell parks nothing), which continues, and whether none of it is ready
+// either (parkItemReady), which parks. A deferred bead is no pool demand
+// (filterAssignedWorkBeadsForPoolDemandAt), so no request would keep the seat
+// selected: it closes as today.
 func parkedWorkShape(info sessionpkg.Info, work []beads.Bead, ready []bool, idx []int, now time.Time) (continues, parked bool) {
 	if len(idx) == 0 {
 		return false, false
@@ -298,17 +311,41 @@ func parkedWorkShape(info sessionpkg.Info, work []beads.Bead, ready []bool, idx 
 		if !parkableItem(work[i], seat, now) {
 			return false, false
 		}
-		if i < len(ready) && ready[i] {
+		if parkItemReady(work[i], ready, i) {
 			parked = false
 		}
 	}
 	return true, parked
 }
 
-// parkableItem reports whether one of a seat's work beads may be parked on:
-// open, not started by the seat, not deferred.
+// parkableItem reports whether one of a seat's work beads may be parked on,
+// not deferred: open and not started by the seat (its claim and wake stamps,
+// its started records), or in_progress and a claim the seat's started records
+// name, under no dispatch hold (keepsStarted), which parks while a gate
+// blocks it.
 func parkableItem(b beads.Bead, seat releaseSeat, now time.Time) bool {
-	return strings.TrimSpace(b.Status) == "open" && !seat.started[strings.TrimSpace(b.ID)] && !beads.IsDeferred(b, now)
+	if beads.IsDeferred(b, now) {
+		return false
+	}
+	switch strings.TrimSpace(b.Status) {
+	case "open":
+		return !seat.started[strings.TrimSpace(b.ID)]
+	case "in_progress":
+		return seat.keepsStarted(b)
+	}
+	return false
+}
+
+// parkItemReady reports whether the pass's view reads parkable item i of
+// work ready. A started claim is ready unless blocked: the assigned-work read
+// marks every in_progress row ready, so it reads IsBlocked, the verdict the
+// awake bridge reads. An open item reads its readiness flag (a missing flag
+// reads not ready).
+func parkItemReady(b beads.Bead, ready []bool, i int) bool {
+	if strings.TrimSpace(b.Status) == "in_progress" {
+		return b.IsBlocked == nil || !*b.IsBlocked
+	}
+	return i < len(ready) && ready[i]
 }
 
 // parkCountsAsWork is the work a seat can hold: no session bead and no mail,
@@ -425,7 +462,8 @@ func workDirRigName(cfg *config.City, cityPath, dir string) (string, error) {
 
 // liveParkedWork is the work half of the verdict over a live read of the
 // seat's work (collectSessionAssignedWorkInfo, readErr its error), with
-// readiness read live: every item open, unstarted and not deferred, and none
+// readiness read live: every item parkable (parkableItem), every started
+// claim parked on a gate its store holds (startedClaimParked), and no open item
 // ready to the store's ready query for its assignee on either tier (unheld
 // non-session work, as the wake reads it). A read that failed is no answer:
 // it returns the error, and the caller must neither park nor strand on it.
@@ -445,6 +483,12 @@ func liveParkedWork(work []strandedAssignedWork, readErr error, seat releaseSeat
 	for _, item := range work {
 		if !parkableItem(item.bead, seat, now) {
 			return false, nil
+		}
+		if strings.TrimSpace(item.bead.Status) == "in_progress" {
+			if parked, err := startedClaimParked(seatWorkHit{store: item.store, bead: item.bead}); !parked {
+				return false, err
+			}
+			continue
 		}
 		p := probe{store: item.store, assignee: strings.TrimSpace(item.bead.Assignee)}
 		if !seen[p] {

@@ -2026,6 +2026,7 @@ func collectAssignedWorkBeadsWithStores(
 					appendInProgressWorkUnique(cfg, &result, &resultStores, &resultStoreRefs, readyIDs, inProgress, seen, source.store, source.ref)
 				}
 			}
+			errs = append(errs, deriveInProgressGateBlocks(result, source.store)...)
 			// Open assigned molecule roots that count as wake demand. Whether an
 			// open assigned root is demand must be decided from the bead's RAW
 			// status, not the collapsed Bead.Status: mapBdStatus folds bd's
@@ -2176,6 +2177,39 @@ func collectAssignedWorkBeadsWithStores(
 		}
 	}
 	return result, resultStores, resultStoreRefs, readyAssigned, partial
+}
+
+// deriveInProgressGateBlocks fills in the blocked verdict of each in_progress
+// row in work whose store gave no is_blocked projection (IsBlocked nil, as on
+// native DoltLite snapshots and bd before 1.0.5), from the row's live
+// dependencies, read through store, the handle that read the row: whether a
+// plain blocks edge ties it to an unmet blocker that store holds, such as the
+// human gate a step's agent files before it parks the claim
+// (beadHasUnmetResidentBlocksDep). The wake side then reads the gate as it
+// reads bd's projection: a gated claim is not wake demand, and its close makes
+// it demand again. Only the row in work is written; the store's own rows are
+// not. A blocker the store does not hold (an "external:" ref, a cross-prefix,
+// relocated or dangling target) is no blocker and no failure, so such an edge
+// neither gates the row nor makes the pass partial. A read that fails leaves
+// the row unblocked, as before, and is returned, so the pass is logged and
+// partial.
+func deriveInProgressGateBlocks(work []beads.Bead, store beads.StoreReader) []error {
+	var errs []error
+	for i := range work {
+		b := &work[i]
+		if b.Status != "in_progress" || b.IsBlocked != nil {
+			continue
+		}
+		blocked, err := beadHasUnmetResidentBlocksDep(store, b.ID)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("reading blockers of in_progress %s: %w", b.ID, err))
+			continue
+		}
+		if blocked {
+			b.IsBlocked = &blocked
+		}
+	}
+	return errs
 }
 
 func assignedWorkReadyLimit(cfg *config.City) int {

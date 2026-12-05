@@ -190,7 +190,8 @@ func (l *startedLog) ops(output string, row *startedRow, record hookRecordWorkSt
 		ReadWorkMeta: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, error) {
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee}, nil
 		},
-		StoreRef: func(string) string { return startedStoreRef },
+		ConfirmGated: func(context.Context, string, []string, string, string) (bool, error) { return false, nil },
+		StoreRef:     func(string) string { return startedStoreRef },
 		EmitWorkStartedUnrecorded: func(_, _, beadID string, cause error) {
 			l.add("unrecorded:" + beadID)
 			l.unrecorded = append(l.unrecorded, beadID)
@@ -937,6 +938,8 @@ func TestDrainAckPassRefusesBeforeReleasingAnything(t *testing.T) {
 // end, over real stores: the seat's hook hands it a claim and records it as
 // started; the step then blocks on a gate, so the work query serves it no
 // more; the seat is nudged with a --drain-ack nudge and runs the hook. The
+// gate here is only the empty work query: no blocks edge parks the claim
+// (TestStartedGateParkedClaimAcksTheNudge is the parked case). The
 // hook answers started_claim_held and acks nothing, a direct
 // `gc runtime drain-ack` of its own would be refused (releaseDrainAckClaims), and
 // had an ack happened anyway the drain-ack release keeps the claim. It stays
@@ -1032,5 +1035,182 @@ func TestPlainHookPassesIdentitiesToTheDiscoveryDoor(t *testing.T) {
 	}
 	if got.Assignee == "" || !slices.Contains(got.IdentityCandidates, sessionID) || !slices.Contains(got.IdentityCandidates, "worker-1") {
 		t.Fatalf("discovery door options %+v; want the assignee and the seat's identities (%s, worker-1)", *got, sessionID)
+	}
+}
+
+// TestStartedGateParkedClaimAcksTheNudge (ga-k9lrit AC-2): the seat's
+// started claim waits on a person, declared by a human gate filed as a plain
+// blocks edge onto it, and the work query serves the seat nothing. Its
+// `gc hook --claim --drain-ack` does not answer started_claim_held: it
+// acknowledges the drain once, through the seat's own refusing drain-ack
+// release, and the claim stays in_progress on the seat for the gate's close
+// to wake it. Kills a hook door that ignores the park, and a runtime door
+// that refuses it.
+func TestStartedGateParkedClaimAcksTheNudge(t *testing.T) {
+	work := splittest.NewWorkStore(t, "gc")
+	claim, seat := gatedStartedSeat(t, work, func(claim beads.Bead) { addGate(t, work, claim, "open", "blocks") })
+	legs := testWorkLegs("", servingCity("worker"), work, nil)
+
+	l := &startedLog{}
+	ops := l.ops(`[]`, nil, nil)
+	ops.ReadWorkStarted = func(string) (string, error) { return seat.Metadata[session.WorkStartedKey], nil }
+	ops.ReadWorkMeta = func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
+		return work.Get(beadID)
+	}
+	ops.ConfirmGated = func(_ context.Context, _ string, _ []string, beadID, _ string) (bool, error) {
+		return beadHasUnmetResidentBlocksDep(work, beadID)
+	}
+	acks := 0
+	ops.DrainAck = func(w io.Writer) error {
+		acks++
+		l.acked = true
+		if held := releaseDrainAckClaims(legs, seat, true, drainAckReleaseBudget, w); len(held) > 0 {
+			return fmt.Errorf("drain-ack refused: holds %v", held)
+		}
+		return nil
+	}
+	stdout := &orderedWriter{l: l}
+	var stderr bytes.Buffer
+	code := doHookClaim("q", "/rig", startedOpts(startedEnv(startedToken, "7")), ops, stdout, &stderr)
+
+	got := decodeTurnBoundResult(t, stdout.buf.String())
+	if code != 0 || got.Reason == hookClaimWorkReasonStartedClaimHeld || got.Action != "drain" || !got.DrainAcknowledged || acks != 1 {
+		t.Fatalf("code %d, result %+v, acks %d; want the drain acknowledged once, not started_claim_held; stderr=%s", code, got, acks, stderr.String())
+	}
+	if status, assignee := drainAckBeadStatus(t, work, claim.ID); status != "in_progress" || assignee != "worker-1" {
+		t.Fatalf("parked claim is %s/%q after the ack; want it kept in_progress on worker-1; stderr=%s", status, assignee, stderr.String())
+	}
+}
+
+// TestDrainAckRefusalNamesTheParkRoute (ga-k9lrit AC-3): a started claim with
+// no unmet plain blocks gate is still the seat's to continue, so its own
+// drain-ack is refused through either door, as before, and each refusal now
+// names the park route for a claim that waits on a person. Rows: no edge at
+// all, a closed gate on a blocks edge, and parent-child, tracks or related
+// edges onto open beads. Kills a park predicate that reads any edge or any
+// gate, and a refusal that drops the park route.
+func TestDrainAckRefusalNamesTheParkRoute(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		status string // the gate's status, "" for no gate at all
+		kind   string
+	}{
+		{"no dependency", "", ""},
+		{"closed blocks gate", "closed", "blocks"},
+		{"parent-child onto an open bead", "open", "parent-child"},
+		{"tracks onto an open bead", "open", "tracks"},
+		{"related onto an open bead", "open", "related"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			seatRow := mustCreateDrainAckBead(t, store, beads.Bead{
+				ID: "worker-1", Title: "city/worker-1", Type: session.BeadType,
+				Metadata: map[string]string{"session_name": "worker-1", "template": "worker", "instance_token": "tok-1"},
+			}, "", "")
+			claim := mustCreateDrainAckBead(t, store, beads.Bead{Title: "started", Type: "task", Metadata: routedToWorker()}, "in_progress", "worker-1")
+			if c.status != "" {
+				addGate(t, store, claim, c.status, c.kind)
+			}
+			cell := startedCell(session.WorkStartedEntry{Bead: claim.ID})
+			casSetMeta(t, store, seatRow.ID, session.WorkStartedKey, cell)
+			parkRoute := "gc bd gate create --type=human --blocks " + claim.ID
+
+			var stderr bytes.Buffer
+			refusal := releaseUnexecutedClaimsForSessionStore("", servingCity("worker"), store, nil, "worker-1", drainAckCaller{}, &stderr)
+			if !strings.Contains(refusal, "this session holds "+claim.ID+", which it started and has not finished") || !strings.Contains(refusal, parkRoute) {
+				t.Fatalf("runtime door refusal %q; want it refused naming %q", refusal, parkRoute)
+			}
+
+			l := &startedLog{}
+			ops := l.ops(`[]`, nil, nil)
+			ops.ReadWorkStarted = func(string) (string, error) { return cell, nil }
+			ops.ReadWorkMeta = func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
+				return store.Get(beadID)
+			}
+			ops.ConfirmGated = func(_ context.Context, _ string, _ []string, beadID, _ string) (bool, error) {
+				return beadHasUnmetResidentBlocksDep(store, beadID)
+			}
+			stdout := &orderedWriter{l: l}
+			stderr.Reset()
+			doHookClaim("q", "/rig", startedOpts(startedEnv(startedToken, "7")), ops, stdout, &stderr)
+			got := decodeTurnBoundResult(t, stdout.buf.String())
+			if got.Reason != hookClaimWorkReasonStartedClaimHeld || l.acked || !strings.Contains(stderr.String(), "this session holds "+claim.ID+", which it started and has not finished") || !strings.Contains(stderr.String(), parkRoute) {
+				t.Fatalf("hook door: result %+v, acked %v, stderr %q; want started_claim_held, no ack, and the park route %q", got, l.acked, stderr.String(), parkRoute)
+			}
+			if status, assignee := drainAckBeadStatus(t, store, claim.ID); status != "in_progress" || assignee != "worker-1" {
+				t.Fatalf("claim is %s/%q; want it kept in_progress on worker-1", status, assignee)
+			}
+		})
+	}
+}
+
+// TestStartedClaimParkReadsOnlyBlockersItsStoreHolds: an "external:" ref on a
+// started claim is no blocker the claim's store holds, so it neither parks
+// the claim nor fails the park read, at either drain-ack door. Beside an open
+// gate, in either edge order, both doors let the ack through and keep the
+// claim on the seat; alone, both refuse the ack with the park route and no
+// read error, as for an ungated claim. Kills a park read that fails on the
+// ref, which refused the ack or let it through by edge order.
+func TestStartedClaimParkReadsOnlyBlockersItsStoreHolds(t *testing.T) {
+	const capability = "external:other-rig:capability"
+	for _, c := range []struct {
+		name    string
+		targets []string // the claim's blocks edges, in order (residentBlocker)
+		parked  bool
+	}{
+		{name: "gate before the ref", targets: []string{residentOpenGate, capability}, parked: true},
+		{name: "gate after the ref", targets: []string{capability, residentOpenGate}, parked: true},
+		{name: "the ref alone", targets: []string{capability}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			work := beads.NewMemStore()
+			claim, seat := gatedStartedSeat(t, work, func(claim beads.Bead) {
+				for _, target := range c.targets {
+					if err := work.DepAdd(claim.ID, residentBlocker(t, work, target), "blocks"); err != nil {
+						t.Fatalf("tying %s to %s: %v", claim.ID, target, err)
+					}
+				}
+			})
+			legs := testWorkLegs("", servingCity("worker"), work, nil)
+			parkRoute := "gc bd gate create --type=human --blocks " + claim.ID
+
+			var runtimeErr bytes.Buffer
+			if held := releaseDrainAckClaims(legs, seat, true, drainAckReleaseBudget, &runtimeErr); (len(held) == 0) != c.parked || strings.Contains(runtimeErr.String(), "reading blockers") {
+				t.Fatalf("runtime door held %v, stderr %q; want the ack let through = %v and no blocker read error", held, runtimeErr.String(), c.parked)
+			}
+
+			l := &startedLog{}
+			ops := l.ops(`[]`, nil, nil)
+			ops.ReadWorkStarted = func(string) (string, error) { return seat.Metadata[session.WorkStartedKey], nil }
+			ops.ReadWorkMeta = func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, error) {
+				return work.Get(beadID)
+			}
+			ops.ConfirmGated = func(_ context.Context, _ string, _ []string, beadID, _ string) (bool, error) {
+				return beadHasUnmetResidentBlocksDep(work, beadID)
+			}
+			ops.DrainAck = func(w io.Writer) error {
+				l.acked = true
+				if held := releaseDrainAckClaims(legs, seat, true, drainAckReleaseBudget, w); len(held) > 0 {
+					return fmt.Errorf("drain-ack refused: holds %v", held)
+				}
+				return nil
+			}
+			stdout := &orderedWriter{l: l}
+			var stderr bytes.Buffer
+			doHookClaim("q", "/rig", startedOpts(startedEnv(startedToken, "7")), ops, stdout, &stderr)
+			got := decodeTurnBoundResult(t, stdout.buf.String())
+			if strings.Contains(stderr.String(), "cannot tell whether") {
+				t.Fatalf("hook door stderr %q; want no blocker read error for the ref", stderr.String())
+			}
+			if c.parked && (got.Action != "drain" || !got.DrainAcknowledged) {
+				t.Fatalf("hook door: result %+v; want the drain acknowledged; stderr=%s", got, stderr.String())
+			}
+			if !c.parked && (got.Reason != hookClaimWorkReasonStartedClaimHeld || l.acked || !strings.Contains(stderr.String(), parkRoute)) {
+				t.Fatalf("hook door: result %+v, acked %v, stderr %q; want started_claim_held, no ack, and the park route %q", got, l.acked, stderr.String(), parkRoute)
+			}
+			if status, assignee := drainAckBeadStatus(t, work, claim.ID); status != "in_progress" || assignee != "worker-1" {
+				t.Fatalf("claim is %s/%q; want it kept in_progress on worker-1", status, assignee)
+			}
+		})
 	}
 }

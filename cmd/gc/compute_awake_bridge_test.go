@@ -1197,3 +1197,186 @@ func TestAwakeInputDefersLifecycleOnPendingUnknown(t *testing.T) {
 		t.Fatalf("observationErrors[s-worker] = %v, want an error wrapping ErrRuntimeUnavailable", err)
 	}
 }
+
+// TestBuildAwakeInputFromReconciler_GateBlockedInProgressWithoutProjectionDoesNotWake
+// (ga-k9lrit AC-4): an asleep seat's only work is an in_progress claim that a
+// plain blocks edge ties to an open human gate, read from a store that carries
+// no is_blocked projection (IsBlocked nil, as on native DoltLite snapshots and
+// bd before 1.0.5). The assigned-work read derives the gate from the claim's
+// dependencies, so the seat is not desired for assigned work while the person
+// decides; once the gate closes it is desired with reason assigned-work. It
+// runs over the raw store and over the primed CachingStore a controller reads
+// through, whose reconcile keeps no closed row, so the closed gate is a
+// backing read.
+func TestBuildAwakeInputFromReconciler_GateBlockedInProgressWithoutProjectionDoesNotWake(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cached=%v", cached), func(t *testing.T) {
+			mem := beads.NewMemStore()
+			claim := mustCreateDrainAckBead(t, mem, beads.Bead{Title: "step waiting on a person", Type: "task", Metadata: routedToWorker()}, "in_progress", "worker-1")
+			gate := mustCreateDrainAckBead(t, mem, beads.Bead{Title: "human gate", Type: "gate"}, "", "")
+			if err := mem.DepAdd(claim.ID, gate.ID, "blocks"); err != nil {
+				t.Fatalf("tying %s to gate %s: %v", claim.ID, gate.ID, err)
+			}
+			var store beads.Store = mem
+			if cached {
+				store = cachedWorkStore(t, mem)
+			}
+
+			if got := asleepSeatAssignedWorkDecision(t, store); got.ShouldWake || got.HasAssignedWork {
+				t.Fatalf("gate-blocked in_progress claim with no projection woke its seat; decision = %+v", got)
+			}
+			if err := store.Close(gate.ID); err != nil {
+				t.Fatalf("closing gate %s: %v", gate.ID, err)
+			}
+			if got := asleepSeatAssignedWorkDecision(t, store); !got.ShouldWake || got.Reason != "assigned-work" {
+				t.Fatalf("closed gate: decision = %+v; want the seat desired with reason assigned-work", got)
+			}
+		})
+	}
+}
+
+// asleepSeatAssignedWorkDecision is the awake decision for an asleep worker-1
+// seat over one assigned-work read of store, which must not be partial.
+func asleepSeatAssignedWorkDecision(t *testing.T, store beads.Store) AwakeDecision {
+	t.Helper()
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	seat := sessiontest.SeedBead(t, beads.Bead{
+		ID: "mc-session-1", Status: "open", Type: "session",
+		Metadata: map[string]string{"state": "asleep", "session_name": "worker-1", "template": "worker"},
+	})
+	work, _, refs, ready, partial := collectAssignedWorkBeadsWithStores("", cfg, store, nil, nil, nil)
+	if partial {
+		t.Fatal("assigned-work read reported partial")
+	}
+	input := buildAwakeInputFromReconciler(cfg, "", []session.Info{seat}, nil, nil, nil, nil, nil,
+		work, readyAssignedFlagsForBeads(ready, work, refs), nil, runtime.NewFake(), time.Now().UTC())
+	return ComputeAwakeSet(input)["worker-1"]
+}
+
+// TestCollectAssignedWorkGateDerivationReadsOnlyBlockersItsStoreHolds: the
+// assigned-work read's gate derivation answers as bd does for a blocks edge
+// whose target the claim's store does not hold (an "external:" ref, a
+// cross-prefix or relocated id) and for a pinned blocker: none of them gates
+// the claim, so it stays unblocked wake demand, and none fails the read, so
+// the pass is not partial. An open gate beside such a target gates the claim
+// in either edge order. Kills the derivation failing the whole pass on one
+// such edge (every tick retain-only, city-wide), a pinned blocker silencing a
+// runnable claim, and an edge-order verdict.
+func TestCollectAssignedWorkGateDerivationReadsOnlyBlockersItsStoreHolds(t *testing.T) {
+	const capability = "external:other-rig:capability"
+	for _, c := range []struct {
+		name    string
+		targets []string // the claim's blocks edges, in order (residentBlocker)
+		gated   bool
+	}{
+		{name: "external capability ref", targets: []string{capability}},
+		{name: "cross-prefix target", targets: []string{"zz-404"}},
+		{name: "relocated graph bead", targets: []string{"gcg-relocated-1"}},
+		{name: "pinned open blocker", targets: []string{residentPinned}},
+		{name: "gate before an external ref", targets: []string{residentOpenGate, capability}, gated: true},
+		{name: "gate after an external ref", targets: []string{capability, residentOpenGate}, gated: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			mem := beads.NewMemStore()
+			claim := mustCreateDrainAckBead(t, mem, beads.Bead{Title: "started", Type: "task", Metadata: routedToWorker()}, "in_progress", "worker-1")
+			for _, target := range c.targets {
+				id := residentBlocker(t, mem, target)
+				if err := mem.DepAdd(claim.ID, id, "blocks"); err != nil {
+					t.Fatalf("tying %s to %s: %v", claim.ID, id, err)
+				}
+			}
+
+			work, _, _, _, partial := collectAssignedWorkBeadsWithStores("", &config.City{}, mem, nil, nil, nil)
+			if partial {
+				t.Fatal("assigned-work read reported partial")
+			}
+			row := assignedWorkRow(t, work, claim.ID)
+			if blocked := row.IsBlocked != nil && *row.IsBlocked; blocked != c.gated {
+				t.Fatalf("claim %s derived blocked = %v; want %v", claim.ID, blocked, c.gated)
+			}
+			got := asleepSeatAssignedWorkDecision(t, mem)
+			if woke := got.ShouldWake && got.Reason == "assigned-work"; woke == c.gated {
+				t.Fatalf("decision = %+v; want the seat woken for assigned work = %v", got, !c.gated)
+			}
+		})
+	}
+}
+
+// TestCollectAssignedWorkDerivesEachClaimsGateInItsOwnStore (split city): each
+// in_progress claim's gate is read through the leg that read the claim. A
+// graph step the class binding holds, tied there to an open gate, is blocked.
+// A work-store claim whose blocks edge names that gate, a bead only the
+// binding holds, is not: its own store does not hold the target, which bd
+// never blocks on either, so the claim stays unblocked and the pass is not
+// partial. Kills a derivation that reads every row through one store, and one
+// that fails the pass on a target its row's store does not hold.
+func TestCollectAssignedWorkDerivesEachClaimsGateInItsOwnStore(t *testing.T) {
+	cityPath := t.TempDir()
+	cfg := &config.City{Workspace: config.Workspace{Name: "kill-town"}}
+	binding := newClaimRouteClassStore(t)
+	work := beads.NewMemStore()
+	registerWorkShapeWith(t, cityPath, "split", binding, work)
+
+	graphMeta := map[string]string{"gc.root_bead_id": "gcg-root", "gc.routed_to": "kill-town/worker"}
+	gate := mustCreateDrainAckBead(t, binding, beads.Bead{Title: "human gate", Type: "gate", Metadata: graphMeta}, "", "")
+	step := mustCreateDrainAckBead(t, binding, beads.Bead{Title: "graph step", Type: "task", Metadata: graphMeta}, "in_progress", "kill-town/worker-1")
+	if err := binding.DepAdd(step.ID, gate.ID, "blocks"); err != nil {
+		t.Fatalf("tying %s to gate %s: %v", step.ID, gate.ID, err)
+	}
+	claim := mustCreateDrainAckBead(t, work, beads.Bead{Title: "work claim", Type: "task", Metadata: routedToWorker()}, "in_progress", "kill-town/worker-1")
+	if err := work.DepAdd(claim.ID, gate.ID, "blocks"); err != nil {
+		t.Fatalf("tying %s to %s: %v", claim.ID, gate.ID, err)
+	}
+
+	rows, _, _, _, partial := collectAssignedWorkBeadsWithStores(cityPath, cfg, work, nil, nil, nil)
+	if partial {
+		t.Fatal("assigned-work read reported partial")
+	}
+	if got := assignedWorkRow(t, rows, step.ID); got.IsBlocked == nil || !*got.IsBlocked {
+		t.Fatalf("graph step %s IsBlocked = %v; want it derived blocked by its gate in the binding", step.ID, got.IsBlocked)
+	}
+	if got := assignedWorkRow(t, rows, claim.ID); got.IsBlocked != nil {
+		t.Fatalf("work claim %s IsBlocked = %v; want it left unset: its store does not hold %s", claim.ID, *got.IsBlocked, gate.ID)
+	}
+}
+
+// assignedWorkRow is the row of work with id.
+func assignedWorkRow(t *testing.T, work []beads.Bead, id string) beads.Bead {
+	t.Helper()
+	for _, b := range work {
+		if b.ID == id {
+			return b
+		}
+	}
+	t.Fatalf("%s missing from the assigned-work read %+v", id, work)
+	return beads.Bead{}
+}
+
+// gateReadFailingStore is a store whose dependency reads fail.
+type gateReadFailingStore struct{ beads.Store }
+
+func (gateReadFailingStore) DepList(string, string) ([]beads.Dep, error) {
+	return nil, errors.New("dependency read unavailable")
+}
+
+// TestCollectAssignedWorkGateCheckReadFailureIsPartial (ga-k9lrit AC-4): the
+// assigned-work read cannot read an in_progress claim's dependencies, so it
+// cannot tell whether a gate parks it. The claim stays unblocked wake demand,
+// as before, and the pass is partial so nothing downstream parks on it.
+func TestCollectAssignedWorkGateCheckReadFailureIsPartial(t *testing.T) {
+	mem := beads.NewMemStore()
+	claim := mustCreateDrainAckBead(t, mem, beads.Bead{Title: "started", Type: "task", Metadata: routedToWorker()}, "in_progress", "worker-1")
+	work, _, _, _, partial := collectAssignedWorkBeadsWithStores("", &config.City{}, gateReadFailingStore{Store: mem}, nil, nil, nil)
+	if !partial {
+		t.Fatal("a failed blocker read must mark the assigned-work pass partial")
+	}
+	for _, b := range work {
+		if b.ID == claim.ID {
+			if b.IsBlocked != nil {
+				t.Fatalf("claim %s IsBlocked = %v after a failed blocker read; want it left unset (unblocked)", b.ID, *b.IsBlocked)
+			}
+			return
+		}
+	}
+	t.Fatalf("claim %s missing from the assigned-work read %+v", claim.ID, work)
+}

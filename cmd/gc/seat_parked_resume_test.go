@@ -72,8 +72,9 @@ func fakeClaudeOnPath(t *testing.T) {
 // drain an hour ago, its conversation k-1 committed in the work dir place
 // names (given the city's and its rig's dirs), which it creates and files
 // k-1's transcript under. The seat's last trigger is the step it finished,
-// gs-1; it holds its pre-assigned pin gp-1, which gb-1 still blocks.
-func newParkedResume(t *testing.T, place func(cityPath, rigPath string) string) *parkedResume {
+// gs-1; it holds its pre-assigned pin gp-1, which gb-1 still blocks. shape,
+// when given, reshapes the fixture before either copy is seeded.
+func newParkedResume(t *testing.T, place func(cityPath, rigPath string) string, shape ...func(*parityFixture)) *parkedResume {
 	t.Helper()
 	fakeClaudeOnPath(t)
 	cityPath := t.TempDir()
@@ -100,6 +101,9 @@ func newParkedResume(t *testing.T, place func(cityPath, rigPath string) string) 
 			{ID: "gp-1", Title: "finalize", Type: "task", Status: "open", Assignee: "gc-1", Metadata: map[string]string{"gc.routed_to": "worker", "gc.continuation_group": "main"}},
 		},
 		Deps: []beads.Dep{{IssueID: "gp-1", DependsOnID: "gb-1", Type: "blocks"}},
+	}
+	for _, reshape := range shape {
+		reshape(&f)
 	}
 	rows := f.converged(t, cityPath)
 	r.lw = newLegacyWorld(t, f, cityPath, cloneDiffBeads(rows))
@@ -256,6 +260,60 @@ func TestParkedSeatResumesInItsRecordedWorkDirWhenItsPinTurnsReady(t *testing.T)
 			if got := c.seat.Metadata[key]; got != r.recorded {
 				t.Errorf("%s: woken seat's %s %q, want %s kept", c.name, key, got, r.recorded)
 			}
+		}
+	}
+}
+
+// startedOnGate reshapes a parked-resume fixture so the seat parks on a
+// claim it started: gp-1 is in_progress, the seat's execution_claim_started
+// stamp names it, and gb-1 is the human gate the turn filed onto it. Its
+// trigger stays gs-1, the step it was woken for, so its wake for gp-1 binds
+// it anew and the binding must keep the dir the conversation ran in.
+func startedOnGate(f *parityFixture) {
+	f.Rows[0].Metadata[executionClaimStartedKey] = "tok-gc-1|gp-1"
+	for i := range f.Work {
+		switch f.Work[i].ID {
+		case "gp-1":
+			f.Work[i].Status = "in_progress"
+		case "gb-1":
+			f.Work[i].Title, f.Work[i].Type = "approve the finalize", "gate"
+		}
+	}
+}
+
+// A seat parked on a started claim a human gate blocks is held asleep while
+// the gate is open, the claim still in_progress on it; once the gate closes,
+// both copies wake the same seat, resuming its saved conversation in the dir
+// it ran in, to finish the claim.
+func TestParkedSeatResumesItsStartedClaimWhenItsGateCloses(t *testing.T) {
+	r := newParkedResume(t, func(cityPath, _ string) string {
+		return filepath.Join(cityPath, ".gc", "worktrees", "gp-1-finalize")
+	}, startedOnGate)
+	if r.recorded == r.derived {
+		t.Fatalf("recorded %s is the derived dir: the case needs them apart", r.recorded)
+	}
+	r.settle(t, "parked")
+	r.checkParked(t)
+	for _, tw := range []twin{r.lw.twin(t), r.vw.twin(t)} {
+		st, _ := tw.row("gp-1")
+		claim, err := st.Get("gp-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if claim.Status != "in_progress" || claim.Assignee != "gc-1" {
+			t.Fatalf("parked claim %s/%q, want still in_progress on its seat", claim.Status, claim.Assignee)
+		}
+	}
+	r.closeBlocker(t)
+	r.settle(t, "woken")
+	starts := r.wake(t)
+	for _, c := range r.copies(t) {
+		start := starts[c.name]
+		if want := "--resume " + parkedResumeKey; !strings.Contains(start.Command, want) || strings.Contains(start.Command, "--session-id") {
+			t.Errorf("%s: launch %q, want the saved conversation resumed (%q), not a fresh one", c.name, start.Command, want)
+		}
+		if start.WorkDir != r.recorded {
+			t.Errorf("%s: launched in %q, want the recorded work dir %s, where its transcript is", c.name, start.WorkDir, r.recorded)
 		}
 	}
 }
