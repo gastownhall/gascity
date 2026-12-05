@@ -161,3 +161,33 @@ func citySuspensionEvents(t *testing.T, ep *events.Fake) []events.Event {
 	}
 	return out
 }
+
+// TestControllerStateCitySuspensionSucceedsWithUnloadableConfig pins that the
+// API city toggle does not depend on the city config loading: the toggle
+// reloads no config, so an operator can still suspend a city whose city.toml
+// is broken.
+func TestControllerStateCitySuspensionSucceedsWithUnloadableConfig(t *testing.T) {
+	cs, ep := newPublishedCitySuspensionState(t)
+	if err := os.WriteFile(filepath.Join(cs.cityPath, "city.toml"), []byte("[workspace\nname = \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := cs.SuspendCity(); err != nil {
+		t.Fatalf("SuspendCity with an unloadable city.toml: %v", err)
+	}
+	st, err := suspensionstate.Load(fsys.OSFS{}, cs.cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !suspensionstate.IsCitySuspended(st) {
+		t.Fatal("SuspendCity did not record the suspension in runtime state")
+	}
+	if got := citySuspensionEvents(t, ep); len(got) != 1 || got[0].Type != events.CitySuspended {
+		t.Fatalf("city suspension events = %+v, want one %s", got, events.CitySuspended)
+	}
+	select {
+	case <-cs.pokeCh:
+	default:
+		t.Fatal("SuspendCity did not wake the controller")
+	}
+}
