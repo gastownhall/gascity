@@ -3839,6 +3839,16 @@ calls = 11
 tagged = true
 
 [[count]]
+path = "test/dolttest/dolttest_test.go"
+resource = "fixed_sleep"
+calls = 1
+
+[[count]]
+path = "test/dolttest/dolttest_test.go"
+resource = "subprocess"
+calls = 2
+
+[[count]]
 path = "test/integration/bdstore_batch_delete_test.go"
 resource = "subprocess"
 calls = 1
