@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -106,5 +108,51 @@ func TestCmdSuspendResumeRouteThroughSupervisorWithoutStandaloneAPIPort(t *testi
 	}
 	if _, err := os.Stat(citylayout.SuspensionStateFile(dir)); !os.IsNotExist(err) {
 		t.Fatalf("runtime state file stat err = %v, want not-exist: the API path must not write it directly", err)
+	}
+}
+
+// TestCmdRigSuspendResumeRouteThroughSupervisorWithoutStandaloneAPIPort is the
+// rig form of the supervisor-managed shape: `gc rig suspend` and `gc rig
+// resume` reach the supervisor's rig actions instead of writing runtime state
+// directly and reloading the controller.
+func TestCmdRigSuspendResumeRouteThroughSupervisorWithoutStandaloneAPIPort(t *testing.T) {
+	t.Setenv("GC_NO_API", "")
+	dir := filepath.Join(t.TempDir(), "t")
+	rigDir := filepath.Join(dir, "frontend")
+	if err := os.MkdirAll(rigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeSchema2RigCity(t, dir, "t", "[workspace]\n\n[[rigs]]\nname = \"frontend\"\n",
+		"workspace_name = \"t\"\n\n[[rig]]\nname = \"frontend\"\npath = "+strconv.Quote(rigDir)+"\n")
+	t.Setenv("GC_CITY", dir)
+	sup := newSupervisorRouteRecorder(t)
+	stubUnknownHostingSupervisorRoute(t, sup.srv.URL, "t")
+
+	origReload := sendReloadControlRequestHook
+	t.Cleanup(func() { sendReloadControlRequestHook = origReload })
+	reloads := 0
+	sendReloadControlRequestHook = func(string, reloadControlRequest) (reloadControlReply, error) {
+		reloads++
+		return reloadControlReply{}, os.ErrNotExist
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdRigSuspend([]string{"frontend"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("cmdRigSuspend code = %d; stderr: %s", code, stderr.String())
+	}
+	if code := cmdRigResume([]string{"frontend"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("cmdRigResume code = %d; stderr: %s", code, stderr.String())
+	}
+
+	got := sup.got()
+	want := []string{
+		"POST /v0/city/t/rig/frontend/suspend ",
+		"POST /v0/city/t/rig/frontend/resume ",
+	}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("supervisor received %q, want %q — the CLI fell back to a direct runtime-state write", got, want)
+	}
+	if reloads != 0 {
+		t.Fatalf("controller reload requested %d times, want 0 on the API path", reloads)
 	}
 }
