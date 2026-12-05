@@ -79,3 +79,31 @@ func TestStartTestDoltServerSurvivesALostProbedPort(t *testing.T) {
 		t.Fatalf("USE beads on port %d: %v", port, err)
 	}
 }
+
+// holdLostPortWithClientSocket is a stub until the GREEN step: it holds nothing
+// and returns no port.
+func holdLostPortWithClientSocket(t *testing.T) int {
+	t.Helper()
+	return 0
+}
+
+// A lost port is a connect()'s source port, so the fixture lets the kernel
+// draw it. A port proven free by a listener probe is not one a plain client
+// socket can bind: the probe passes beside the TIME_WAIT sockets of an earlier
+// SO_REUSEADDR server, and the client bind then fails with "address already in
+// use" before dolt starts (ga-0moq3z9o).
+func TestHoldLostPortWithClientSocketTakesAKernelChosenPort(t *testing.T) {
+	for i := range 20 {
+		port := holdLostPortWithClientSocket(t)
+		if port < 1 || port > 65535 {
+			t.Fatalf("hold %d: port %d is not a TCP port", i, port)
+		}
+		if reservedDoltTestPorts[port] {
+			t.Fatalf("hold %d: port %d is one a test must never bind or reach", i, port)
+		}
+		if lis, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+			_ = lis.Close()
+			t.Fatalf("hold %d: a listener bound 127.0.0.1:%d, so no client socket holds it", i, port)
+		}
+	}
+}
