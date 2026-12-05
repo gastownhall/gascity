@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 	"testing"
@@ -257,5 +258,52 @@ func TestDoctorAliasWithNoHoldHintsV2(t *testing.T) {
 		if r.FixHint != legacyPinRemovalHint {
 			t.Errorf("%s: fix hint = %q, want %q", spelling, r.FixHint, legacyPinRemovalHint)
 		}
+	}
+}
+
+// TestBootWarnsOnLegacyPinWithNoHold pins the boot half of the S1
+// deprecation: a controller latching an explicit legacy pin (or alias,
+// which resolves the same way) on a city v2 can run logs one deprecation
+// line naming the fix, stays legacy, and builds no planner; a hold
+// silences the line; the unset fallback keeps its own line.
+func TestBootWarnsOnLegacyPinWithNoHold(t *testing.T) {
+	var stderr, boot bytes.Buffer
+	pin := v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "legacy" })
+	w, err := newControllerWiringLoggingTo(pin, "", noEnv, &stderr, &boot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "warning: session reconciler: legacy (set by [daemon] session_reconciler) is deprecated and will be removed: nothing in this config needs it; remove session_reconciler or set it to \"v2\"\n"; boot.String() != want {
+		t.Errorf("boot log = %q, want exactly %q", boot.String(), want)
+	}
+	if w.mode != reconcilerLegacy || w.v2 != nil {
+		t.Errorf("wiring = mode %v, planner %v; want legacy, no planner", w.mode, w.v2)
+	}
+
+	alias := v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "auto" })
+	boot.Reset()
+	if _, err := newControllerWiringLoggingTo(alias, "", noEnv, &stderr, &boot); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(boot.String(), "warning: session reconciler: legacy (set by [daemon] session_reconciler) is deprecated and will be removed:") {
+		t.Errorf("alias boot log = %q, want the same deprecation line", boot.String())
+	}
+
+	held := v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "legacy"; c.ChatSessions.IdleTimeout = "1h" })
+	boot.Reset()
+	if _, err := newControllerWiringLoggingTo(held, "", noEnv, &stderr, &boot); err != nil {
+		t.Fatal(err)
+	}
+	if boot.String() != "" {
+		t.Errorf("held boot log = %q, want no deprecation: the hold needs legacy", boot.String())
+	}
+
+	fallback := v2DefaultCity(func(c *config.City) { c.Storage = nil })
+	boot.Reset()
+	if _, err := newControllerWiringLoggingTo(fallback, "", noEnv, &stderr, &boot); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(boot.String(), "warning: session reconciler: legacy (default fallback:") || strings.Contains(boot.String(), "is deprecated") {
+		t.Errorf("fallback boot log = %q, want the fallback line, no deprecation", boot.String())
 	}
 }

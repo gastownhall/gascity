@@ -149,13 +149,18 @@ func resolveReconcilerMode(cfg *config.City, cityPath string, lookupEnv func(str
 }
 
 // reconcilerBootWarnings is what a controller logs once at boot about its
-// resolution: the fallback and its reasons, a default v2 that an exec
-// session runtime's handshake opted the city into (owner decision D6), and
-// under v2 each setting v2 ignores (v2IgnoredSettings).
-func reconcilerBootWarnings(cfg *config.City, lookupEnv func(string) (string, bool), r reconcilerResolution) []string {
+// resolution: the fallback and its reasons, the deprecation of a legacy pin
+// (or alias) no hold needs (holds, which the wiring computes because it
+// knows the city path), a default v2 that an exec session runtime's
+// handshake opted the city into (owner decision D6), and under v2 each
+// setting v2 ignores (v2IgnoredSettings).
+func reconcilerBootWarnings(cfg *config.City, lookupEnv func(string) (string, bool), r reconcilerResolution, holds []legacyHold) []string {
 	var out []string
 	if r.Reason == reconcilerFallbackLegacy {
 		out = append(out, "session reconciler: "+r.String()+"; "+reconcilerFallbackHint)
+	}
+	if r.Mode == reconcilerLegacy && r.Reason == reconcilerExplicit && len(holds) == 0 {
+		out = append(out, "session reconciler: "+r.String()+legacyPinBootLine)
 	}
 	if note := v2ExecOptInNote(cfg, lookupEnv, r); note != "" {
 		out = append(out, note+"; "+v2ExecOptInHint)
@@ -286,6 +291,11 @@ func (*sessionReconcilerDoctorCheck) Fix(_ *doctor.CheckContext) error { return 
 // legacyPinRemovalHint is the fix for a legacy pin no hold needs: v2 is the
 // default, so the pin is removable (S1 of the legacy retirement plan).
 const legacyPinRemovalHint = `remove session_reconciler (v2 is the default) or set session_reconciler = "v2"`
+
+// legacyPinBootLine is what the boot log says about a legacy pin (or alias,
+// which resolves the same way) no hold needs: it appends to the resolution
+// line ("session reconciler: " + res.String()).
+const legacyPinBootLine = ` is deprecated and will be removed: nothing in this config needs it; remove session_reconciler or set it to "v2"`
 
 // Run implements doctor.Check: an error for any value the controller latch
 // refuses (unknown, or an explicit v2 while inadmissible); a warning for an
