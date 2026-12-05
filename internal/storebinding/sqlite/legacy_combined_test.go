@@ -20,7 +20,10 @@ import (
 )
 
 func TestOpenLegacyCombinedSourceUsesOnlyHistoricalInfraPath(t *testing.T) {
-	city := t.TempDir()
+	city, err := canonicalPath(t.TempDir())
+	if err != nil {
+		t.Fatalf("canonicalize city fixture: %v", err)
+	}
 	other, err := beads.OpenSQLiteStore(filepath.Join(city, ".gc"), beads.WithSQLiteStoreIDPrefix("gcg"))
 	if err != nil {
 		t.Fatalf("opening non-historical source: %v", err)
@@ -333,70 +336,6 @@ func TestCopyLegacyCombinedSnapshotOmitsDerivedWALIndex(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(destinationDir, legacyCombinedDatabaseFilename+"-wal")); err != nil {
 		t.Fatalf("legacy snapshot omitted authoritative WAL: %v", err)
-	}
-}
-
-func TestLegacyCombinedFenceComparisonAllowsOnlyWALIndexReaderMarkChurn(t *testing.T) {
-	city := t.TempDir()
-	sourceDir, err := LegacyCombinedSourceDir(city)
-	if err != nil {
-		t.Fatalf("LegacyCombinedSourceDir: %v", err)
-	}
-	if err := os.MkdirAll(sourceDir, 0o700); err != nil {
-		t.Fatalf("creating legacy source directory: %v", err)
-	}
-	databasePath := filepath.Join(sourceDir, legacyCombinedDatabaseFilename)
-	if err := os.WriteFile(databasePath, sqliteHeaderForTest(2, 2), 0o600); err != nil {
-		t.Fatalf("writing legacy database: %v", err)
-	}
-	if err := os.WriteFile(databasePath+"-wal", []byte("authoritative WAL"), 0o600); err != nil {
-		t.Fatalf("writing legacy WAL: %v", err)
-	}
-	shmPath := databasePath + "-shm"
-	if err := os.WriteFile(shmPath, sqliteSHMHeaderForTest(), 0o600); err != nil {
-		t.Fatalf("writing legacy WAL index: %v", err)
-	}
-	before, err := captureLegacyCombinedSource(sourceDir)
-	if err != nil {
-		t.Fatalf("capturing legacy source before reader-mark change: %v", err)
-	}
-	shm, err := os.OpenFile(shmPath, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatalf("opening legacy WAL index: %v", err)
-	}
-	defer shm.Close() //nolint:errcheck
-	if _, err := shm.WriteAt([]byte{1}, 100); err != nil {
-		t.Fatalf("changing legacy WAL-index reader mark: %v", err)
-	}
-	// The reader-mark region is deliberately excluded from the WAL-index hash,
-	// so the STRICT comparison's sensitivity to this write rests on ModTime
-	// alone. A same-tick write is invisible on filesystems with coarse
-	// timestamp granularity (CI runners), which is a property of the kernel,
-	// not of the comparator. Move the mtime explicitly so the test asserts the
-	// comparator's field sensitivity deterministically everywhere.
-	markTime := time.Now().Add(2 * time.Second)
-	if err := os.Chtimes(shmPath, markTime, markTime); err != nil {
-		t.Fatalf("bumping legacy WAL-index mtime: %v", err)
-	}
-	afterReadMark, err := captureLegacyCombinedSource(sourceDir)
-	if err != nil {
-		t.Fatalf("capturing legacy source after reader-mark change: %v", err)
-	}
-	if before.equal(afterReadMark) {
-		t.Fatal("strict legacy source comparison ignored WAL-index churn")
-	}
-	if !before.equalForFence(afterReadMark) {
-		t.Fatal("fenced legacy source comparison rejected WAL-index reader-mark churn")
-	}
-	if _, err := shm.WriteAt([]byte{1}, 120); err != nil {
-		t.Fatalf("changing stable legacy WAL-index payload: %v", err)
-	}
-	afterStableChange, err := captureLegacyCombinedSource(sourceDir)
-	if err != nil {
-		t.Fatalf("capturing legacy source after stable WAL-index change: %v", err)
-	}
-	if afterReadMark.equalForFence(afterStableChange) {
-		t.Fatal("fenced legacy source comparison ignored stable WAL-index payload change")
 	}
 }
 

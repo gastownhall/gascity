@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -19,6 +20,29 @@ import (
 	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/storebinding"
 )
+
+func TestWorkspaceFileLocatorKeepsPOSIXSpelling(t *testing.T) {
+	const path = "/city dir/a#b%c/workspace"
+	const want = "file:///city%20dir/a%23b%25c/workspace"
+	if got := string(workspaceLocator(path)); got != want {
+		t.Errorf("workspaceLocator = %q, want %q", got, want)
+	}
+}
+
+func TestWorkspaceFileLocatorRendersWindowsDrivePaths(t *testing.T) {
+	for _, path := range []string{`C:\Users\A User\workspace`, "C:/Users/A User/workspace"} {
+		t.Run(path, func(t *testing.T) {
+			locator := string(workspaceLocator(path))
+			parsed, err := url.Parse(locator)
+			if err != nil {
+				t.Fatalf("parse locator %q: %v", locator, err)
+			}
+			if parsed.Scheme != "file" || parsed.Host != "" || parsed.Path != "/C:/Users/A User/workspace" {
+				t.Errorf("locator = %q, want file with empty authority and drive in path", locator)
+			}
+		})
+	}
+}
 
 // testConfigRef is the workspace every test in this package binds to.
 const testConfigRef = "infra"

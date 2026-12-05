@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/pathutil"
 )
 
 // liveSQLiteWALStore is a real WAL-mode SQLite database. Fence admission has to
@@ -27,7 +29,7 @@ func newLiveSQLiteWALStoreForTest(t *testing.T) *liveSQLiteWALStore {
 	query := url.Values{}
 	query.Set("mode", "rwc")
 	query.Add("_pragma", "busy_timeout(0)")
-	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: databasePath, RawQuery: query.Encode()}).String())
+	db, err := sql.Open("sqlite", pathutil.FileURI(databasePath, query))
 	if err != nil {
 		t.Fatalf("opening live SQLite WAL store: %v", err)
 	}
@@ -352,7 +354,8 @@ func TestSQLiteWriterReservationPlanRejectsCorruptionInsideCommittedPrefix(t *te
 			scenario.corrupt(t, source, source.frameOffset(t, corruptedFrame), wal)
 			source.writeWAL(t, wal)
 
-			source.requirePlanRejection(t,
+			source.requirePlanRejection(
+				t,
 				fmt.Sprintf("max frame %d is beyond the valid WAL chain", maxFrame),
 				fmt.Sprintf("frame %d %s", corruptedFrame, scenario.terminator),
 			)

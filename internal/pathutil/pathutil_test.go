@@ -1,11 +1,114 @@
 package pathutil
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
+
+func TestFileURIKeepsPathAndQueryIndependent(t *testing.T) {
+	for _, tc := range []struct{ name, path, uri string }{
+		{"windows_backslashes", `C:\Users\Jim Wordelman\city\.gc\store\graph\beads.sqlite`, "file:///C:/Users/Jim%20Wordelman/city/.gc/store/graph/beads.sqlite"},
+		{"windows_slashes", "C:/Users/Jim Wordelman/city/.gc/store/graph/beads.sqlite", "file:///C:/Users/Jim%20Wordelman/city/.gc/store/graph/beads.sqlite"},
+		{"lowercase_reserved", `c:\city dir\a#b?c%d\beads.sqlite`, "file:///c:/city%20dir/a%23b%3Fc%25d/beads.sqlite"},
+		{"posix_reserved", "/city dir/a#b?c%d/beads.sqlite", "file:///city%20dir/a%23b%3Fc%25d/beads.sqlite"},
+		{"posix_drive_directory", "/C:/directory/beads.sqlite", "file:///C:/directory/beads.sqlite"},
+	} {
+		for _, q := range []struct {
+			name  string
+			value url.Values
+		}{
+			{"nil_query", nil},
+			{"empty_query", url.Values{}},
+			{"encoded_query", url.Values{"mode": {"ro"}, "z": {"two words", "x&y"}}},
+		} {
+			t.Run(tc.name+"/"+q.name, func(t *testing.T) {
+				want := tc.uri
+				if query := q.value.Encode(); query != "" {
+					want += "?" + query
+				}
+				got := FileURI(tc.path, q.value)
+				if got != want {
+					t.Errorf("FileURI(%q, %v) = %q, want %q", tc.path, q.value, got, want)
+				}
+				parsed, err := url.Parse(got)
+				if err != nil {
+					t.Fatalf("parse %q: %v", got, err)
+				}
+				if parsed.Scheme != "file" || parsed.Host != "" || parsed.Fragment != "" || parsed.RawQuery != q.value.Encode() {
+					t.Errorf("URI split = %#v, want file, empty authority/fragment and independent query", parsed)
+				}
+			})
+		}
+	}
+}
+
+func TestFileURIKeepsUnsupportedPathsAtTheirExistingSpelling(t *testing.T) {
+	for _, path := range []string{"", "C:", `C:relative\db`, `1:\db`, `ab:\db`, `\\server\share\db`, `\\?\C:\db`} {
+		want := (&url.URL{Scheme: "file", Path: path}).String()
+		if got := FileURI(path, nil); got != want {
+			t.Errorf("FileURI(%q) = %q, want unchanged spelling %q", path, got, want)
+		}
+	}
+}
+
+func TestStripFileURIDrivePrefix(t *testing.T) {
+	for _, tc := range []struct{ path, want string }{
+		{"/C:/dir/db", "C:/dir/db"},
+		{"/c:/dir/db", "c:/dir/db"},
+		{"/Z:/other/db", "Z:/other/db"},
+		{"", ""},
+		{"/posix/dir", "/posix/dir"},
+		{"/C:", "/C:"},
+		{"/1:/dir", "/1:/dir"},
+		{"/AB:/dir", "/AB:/dir"},
+		{"//C:/dir", "//C:/dir"},
+		{"//server/share", "//server/share"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			if got := stripFileURIDrivePrefix(tc.path); got != tc.want {
+				t.Errorf("stripFileURIDrivePrefix(%q) = %q, want %q", tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFileURIWindowsRoundTripAtDriveCore(t *testing.T) {
+	for _, path := range []string{`C:\Users\A User\db.sqlite`, "C:/Users/A User/db.sqlite", `c:\city # % ?\db.sqlite`} {
+		parsed, err := url.Parse(FileURI(path, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := strings.ReplaceAll(path, `\`, "/")
+		if got := stripFileURIDrivePrefix(parsed.Path); got != want {
+			t.Errorf("build/parse %q = %q, want %q", path, got, want)
+		}
+	}
+}
+
+func TestFileURIPathStripsDriveOnlyWhenTheHostRecognizesItsVolume(t *testing.T) {
+	for _, tc := range []struct{ path, windows string }{
+		{"/C:/dir/db", "C:/dir/db"},
+		{"/c:/dir/db", "c:/dir/db"},
+		{"/Z:/other/db", "Z:/other/db"},
+		{"/posix/dir", "/posix/dir"},
+		{"/C:", "/C:"},
+		{"//server/share", "//server/share"},
+		{"//C:/dir", "//C:/dir"},
+		{"", ""},
+	} {
+		want := tc.path
+		if runtime.GOOS == "windows" {
+			want = tc.windows
+		}
+		if got := FileURIPath(tc.path); got != want {
+			t.Errorf("FileURIPath(%q) = %q, want %q on %s", tc.path, got, want, runtime.GOOS)
+		}
+	}
+}
 
 func TestNormalizePathForCompare(t *testing.T) {
 	dir := t.TempDir()

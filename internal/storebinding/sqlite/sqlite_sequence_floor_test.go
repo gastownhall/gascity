@@ -6,7 +6,10 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/platform/livefile"
 )
 
 func TestParseSQLiteSequenceFloorRequiresCanonicalInteger(t *testing.T) {
@@ -59,7 +62,7 @@ func TestCaptureSQLiteSequenceFloorCensusUsesPinnedDescriptorForValueAndHash(t *
 	if err := os.WriteFile(path, []byte(censused), 0o600); err != nil {
 		t.Fatalf("writing censused floor: %v", err)
 	}
-	file, err := os.Open(path)
+	file, err := livefile.Open(path)
 	if err != nil {
 		t.Fatalf("opening censused floor: %v", err)
 	}
@@ -181,6 +184,9 @@ func TestCaptureSQLiteSequenceFloorRejectsMalformedOrHardLinkedSource(t *testing
 			name: "hard linked",
 			setup: func(t *testing.T, directory string) {
 				t.Helper()
+				if runtime.GOOS == "windows" {
+					skipUnavailableSpelling(t, sourceSpelling{name: "hard-linked sequence floor", unavailable: hardLinkAliasesUnavailable})
+				}
 				floor := filepath.Join(directory, graphSequenceFloorFilename)
 				if err := os.WriteFile(floor, []byte("7\n"), 0o600); err != nil {
 					t.Fatalf("writing floor: %v", err)

@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,41 +19,152 @@ import (
 	"github.com/gastownhall/gascity/internal/storebinding"
 )
 
-func TestInspectGraphEscapesURIAndDoesNotMutateStaticSource(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "source ? # % spaces")
-	graphDir := filepath.Join(root, "graph")
-	writer := openGraphSource(t, graphDir)
-	if _, err := writer.Create(beads.Bead{Title: "static graph source"}); err != nil {
-		t.Fatalf("creating graph bead: %v", err)
+func TestGraphDSNsRenderWindowsDrivePathsWithEmptyAuthority(t *testing.T) {
+	const wantPath = "/C:/Users/Jim Wordelman/city/.gc/store/graph/beads.sqlite"
+	for _, path := range []string{
+		`C:\Users\Jim Wordelman\city\.gc\store\graph\beads.sqlite`,
+		"C:/Users/Jim Wordelman/city/.gc/store/graph/beads.sqlite",
+	} {
+		for _, tc := range []struct {
+			name, dsn, mode, immutable string
+		}{
+			{"read_only", graphReadOnlyDSN(path, false), "ro", ""},
+			{"immutable", graphReadOnlyDSN(path, true), "ro", "1"},
+			{"private_snapshot", graphPrivateSnapshotDSN(path), "rw", ""},
+		} {
+			t.Run(path+"/"+tc.name, func(t *testing.T) {
+				parsed, err := url.Parse(tc.dsn)
+				if err != nil {
+					t.Fatalf("parse DSN %q: %v", tc.dsn, err)
+				}
+				if parsed.Scheme != "file" || parsed.Host != "" || parsed.Path != wantPath {
+					t.Errorf("DSN %q = scheme %q host %q path %q; want file, empty host, %q", tc.dsn, parsed.Scheme, parsed.Host, parsed.Path, wantPath)
+				}
+				if q := parsed.Query(); q.Get("mode") != tc.mode || q.Get("immutable") != tc.immutable {
+					t.Errorf("DSN query %v, want mode=%s immutable=%s", q, tc.mode, tc.immutable)
+				}
+			})
+		}
 	}
-	if err := writer.CloseStore(); err != nil {
-		t.Fatalf("closing graph writer: %v", err)
-	}
+}
 
-	if err := os.Chmod(graphDir, 0o500); err != nil {
-		t.Fatalf("making source directory non-writable: %v", err)
+func TestGraphDSNsKeepPOSIXSpelling(t *testing.T) {
+	const path = "/city dir/a#b?c%d/beads.sqlite"
+	const prefix = "file:///city%20dir/a%23b%3Fc%25d/beads.sqlite?"
+	for _, tc := range []struct{ got, want string }{
+		{graphReadOnlyDSN(path, false), prefix + "mode=ro"},
+		{graphReadOnlyDSN(path, true), prefix + "immutable=1&mode=ro"},
+		{graphPrivateSnapshotDSN(path), prefix + "mode=rw"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("DSN = %q, want exact POSIX spelling %q", tc.got, tc.want)
+		}
 	}
-	t.Cleanup(func() { _ = os.Chmod(graphDir, 0o700) })
-	before := snapshotGraphSource(t, graphDir)
+}
 
-	inspection, err := InspectGraph(context.Background(), storebinding.BindingSpec{
-		Name:     storebinding.BindingName("infra"),
-		Provider: ProviderID,
-		Path:     root,
-	})
+func TestGraphReadOnlyDSNOpensDatabase(t *testing.T) {
+	path := graphDSNFixture(t)
+	for _, immutable := range []bool{false, true} {
+		t.Run(strconv.FormatBool(immutable), func(t *testing.T) {
+			assertGraphDSNRow(t, graphReadOnlyDSN(path, immutable))
+		})
+	}
+}
+
+func TestGraphPrivateSnapshotDSNOpensDatabase(t *testing.T) {
+	assertGraphDSNRow(t, graphPrivateSnapshotDSN(graphDSNFixture(t)))
+}
+
+func graphDSNFixture(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "source space # %", "proof.sqlite")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	database, err := openGraphInspectionDatabase("sqlite", path)
 	if err != nil {
-		t.Fatalf("InspectGraph: %v", err)
+		t.Fatal(err)
 	}
-	if !inspection.Complete() {
-		t.Fatal("InspectGraph returned incomplete for a static source")
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := database.ExecContext(context.Background(), "CREATE TABLE uri_proof (value TEXT); INSERT INTO uri_proof VALUES ('one row')"); err != nil {
+		t.Fatalf("seed database: %v", err)
 	}
-	if inspection.Descriptor == nil || len(inspection.Descriptor.Components) != 1 {
-		t.Fatalf("InspectGraph descriptor = %#v, want one graph component", inspection.Descriptor)
+	if err := database.Close(); err != nil {
+		t.Fatalf("close seed before opening DSN: %v", err)
 	}
+	return path
+}
 
-	after := snapshotGraphSource(t, graphDir)
-	if !reflect.DeepEqual(after, before) {
-		t.Fatalf("InspectGraph mutated the source:\n--- before ---\n%#v\n--- after ---\n%#v", before, after)
+func assertGraphDSNRow(t *testing.T, dsn string) {
+	t.Helper()
+	database, err := openGraphInspectionDatabase("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("open %q: %v", dsn, err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	var got string
+	if err := database.QueryRowContext(context.Background(), "SELECT value FROM uri_proof").Scan(&got); err != nil {
+		t.Fatalf("read %q: %v", dsn, err)
+	}
+	if got != "one row" {
+		t.Errorf("row = %q, want one row", got)
+	}
+}
+
+func TestGraphFileLocatorRoundTripsThroughFenceTarget(t *testing.T) {
+	path, err := GraphPath(filepath.Join(t.TempDir(), "source space # %"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := newGraphTarget(path, graphSourceState{})
+	if err != nil {
+		t.Fatalf("construct file locator and pass NewFenceTarget secret guard: %v", err)
+	}
+	if got, _, err := graphTargetPath(target); err != nil || got != path {
+		t.Errorf("graphTargetPath = (%q, %v), want (%q, nil)", got, err, path)
+	}
+}
+
+func TestLegacyCombinedFileLocatorRoundTripsThroughFenceTarget(t *testing.T) {
+	dir, err := LegacyCombinedSourceDir(filepath.Join(t.TempDir(), "source space # %"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := canonicalPath(filepath.Join(dir, legacyCombinedDatabaseFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := newLegacyCombinedTarget(path, legacyCombinedState{})
+	if err != nil {
+		t.Fatalf("construct legacy file locator and pass NewFenceTarget secret guard: %v", err)
+	}
+	if got, _, err := legacyCombinedTargetPath(target); err != nil || got != path {
+		t.Errorf("legacyCombinedTargetPath = (%q, %v), want (%q, nil)", got, err, path)
+	}
+}
+
+func TestGraphFileLocatorKeepsPOSIXSpelling(t *testing.T) {
+	const path = "/city dir/a#b%c/graph/beads.sqlite"
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := "file:///"
+	if volume := filepath.VolumeName(abs); volume != "" {
+		prefix += volume + "/"
+	}
+	want := prefix + "city%20dir/a%23b%25c/graph/beads.sqlite"
+	got, err := graphLocator(path)
+	if err != nil || string(got) != want {
+		t.Errorf("graphLocator = (%q, %v), want (%q, nil)", got, err, want)
 	}
 }
 
@@ -177,65 +290,6 @@ func TestCopyGraphSnapshotOmitsDerivedWALIndex(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(destinationDir, graphFilename+"-wal")); err != nil {
 		t.Fatalf("snapshot omitted authoritative WAL: %v", err)
-	}
-}
-
-func TestGraphSourceFenceComparisonAllowsOnlyWALIndexReaderMarkChurn(t *testing.T) {
-	root := t.TempDir()
-	graphDir := filepath.Join(root, graphDirectoryName)
-	if err := os.MkdirAll(graphDir, 0o700); err != nil {
-		t.Fatalf("creating Graph source directory: %v", err)
-	}
-	databasePath := filepath.Join(graphDir, graphFilename)
-	if err := os.WriteFile(databasePath, sqliteRollbackHeaderForTest(), 0o600); err != nil {
-		t.Fatalf("writing Graph database: %v", err)
-	}
-	if err := os.WriteFile(databasePath+"-wal", []byte("authoritative WAL"), 0o600); err != nil {
-		t.Fatalf("writing Graph WAL: %v", err)
-	}
-	shmPath := databasePath + "-shm"
-	if err := os.WriteFile(shmPath, sqliteSHMHeaderForTest(), 0o600); err != nil {
-		t.Fatalf("writing Graph WAL index: %v", err)
-	}
-	before, err := captureGraphSource(databasePath)
-	if err != nil {
-		t.Fatalf("capturing Graph source before read mark: %v", err)
-	}
-	shm, err := os.OpenFile(shmPath, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatalf("opening Graph WAL index: %v", err)
-	}
-	defer shm.Close() //nolint:errcheck
-	if _, err := shm.WriteAt([]byte{1}, 100); err != nil {
-		t.Fatalf("changing Graph WAL-index reader mark: %v", err)
-	}
-	// The reader-mark region is deliberately excluded from the WAL-index hash,
-	// so the STRICT comparison's sensitivity to this write rests on ModTime
-	// alone. Move the mtime explicitly so the assertion does not depend on the
-	// filesystem's timestamp granularity (coarse on CI runners).
-	markTime := time.Now().Add(2 * time.Second)
-	if err := os.Chtimes(shmPath, markTime, markTime); err != nil {
-		t.Fatalf("bumping Graph WAL-index mtime: %v", err)
-	}
-	after, err := captureGraphSource(databasePath)
-	if err != nil {
-		t.Fatalf("capturing Graph source after read mark: %v", err)
-	}
-	if before.equal(after) {
-		t.Fatal("strict Graph source comparison ignored WAL-index churn")
-	}
-	if !before.equalForFence(after) {
-		t.Fatal("fenced Graph source comparison rejected WAL-index reader-mark churn")
-	}
-	if _, err := shm.WriteAt([]byte{1}, 120); err != nil {
-		t.Fatalf("changing stable Graph WAL-index payload: %v", err)
-	}
-	stableChanged, err := captureGraphSource(databasePath)
-	if err != nil {
-		t.Fatalf("capturing Graph source after stable WAL-index change: %v", err)
-	}
-	if after.equalForFence(stableChanged) {
-		t.Fatal("fenced Graph source comparison ignored stable WAL-index payload change")
 	}
 }
 

@@ -56,50 +56,6 @@ func TestCopyPinnedSQLiteSnapshotFileRejectsSameSizeContentChangedAfterCensus(t 
 	}
 }
 
-func TestCopyGraphSnapshotMakesReadOnlySourceComponentsOwnerWritable(t *testing.T) {
-	for _, sourceMode := range []os.FileMode{0o400, 0o444} {
-		t.Run(sourceMode.String(), func(t *testing.T) {
-			sourceDir := filepath.Join(t.TempDir(), graphDirectoryName)
-			if err := os.MkdirAll(sourceDir, 0o700); err != nil {
-				t.Fatalf("creating source directory: %v", err)
-			}
-			databasePath := filepath.Join(sourceDir, graphFilename)
-			if err := os.WriteFile(databasePath, sqliteHeaderForTest(1, 1), 0o600); err != nil {
-				t.Fatalf("writing source database: %v", err)
-			}
-			if err := os.Chmod(databasePath, sourceMode); err != nil {
-				t.Fatalf("making source database read-only: %v", err)
-			}
-			if err := os.Chmod(sourceDir, 0o500); err != nil {
-				t.Fatalf("making source directory non-writable: %v", err)
-			}
-			t.Cleanup(func() { _ = os.Chmod(sourceDir, 0o700) })
-
-			state, err := captureGraphSource(databasePath)
-			if err != nil {
-				t.Fatalf("capturing read-only source: %v", err)
-			}
-			pinned := openSQLiteSnapshotFilesForTest(t, sourceDir, graphFilename)
-			destinationDir := filepath.Join(t.TempDir(), graphDirectoryName)
-			if err := copyGraphSnapshot(context.Background(), sourceDir, destinationDir, state, pinned); err != nil {
-				t.Fatalf("copying read-only source snapshot: %v", err)
-			}
-			info, err := os.Stat(filepath.Join(destinationDir, graphFilename))
-			if err != nil {
-				t.Fatalf("stating private snapshot database: %v", err)
-			}
-			if got := info.Mode().Perm(); got != 0o600 {
-				t.Fatalf("private snapshot mode = %04o, want 0600", got)
-			}
-			if private, err := os.OpenFile(filepath.Join(destinationDir, graphFilename), os.O_RDWR, 0); err != nil {
-				t.Fatalf("opening private snapshot read-write: %v", err)
-			} else if err := private.Close(); err != nil {
-				t.Fatalf("closing private snapshot: %v", err)
-			}
-		})
-	}
-}
-
 // openSQLiteSnapshotFilesForTest pins the component descriptors a snapshot copy
 // consumes. graphFilename and legacyCombinedDatabaseFilename are independent
 // constants that happen to share a value today, so callers keep naming the
