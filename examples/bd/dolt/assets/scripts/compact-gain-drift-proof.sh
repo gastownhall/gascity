@@ -31,7 +31,7 @@
 # globals such as `db` and `head`) and fails closed (non-zero) on a missing
 # argument, invalid input, a probe failure or a non-numeric result.
 #
-# Depends on `query_single_cell` and `valid_table_name` from run.sh.
+# Depends on `dolt_query`, `query_single_cell` and `valid_table_name` from run.sh.
 
 # commit_is_ancestor <db> <ancestor> <descendant>
 # Returns 0 iff <ancestor> is in <descendant>'s history. Both must be non-empty
@@ -126,5 +126,39 @@ gain_drift_is_additive_only() {
   done
   # An empty table list is not a proof of preservation.
   [ "$_gd_seen" = "1" ] || return 1
+  return 0
+}
+
+# flatten_window_preserved <db> <from> <to>
+# Returns 0 iff DOLT_DIFF_STAT('<from>', '<to>') shows no deleted and no
+# modified row in any table: every row at <from> survived to <to> unchanged.
+# An empty diff is preserved. <from> and <to> are interpolated into SQL and may
+# come from a marker file, so both must be non-empty [A-Za-z0-9_] refs. Sets
+# flatten_window_tables to the tables the diff names, for logging.
+flatten_window_preserved() {
+  _fp_db="$1"
+  _fp_from="$2"
+  _fp_to="$3"
+  flatten_window_tables=""
+  case "$_fp_from" in ''|*[!A-Za-z0-9_]*) return 1 ;; esac
+  case "$_fp_to" in ''|*[!A-Za-z0-9_]*) return 1 ;; esac
+  _fp_tmp=$(mktemp)
+  if ! dolt_query "$_fp_db" \
+    "SELECT table_name FROM DOLT_DIFF_STAT('$_fp_from', '$_fp_to')" \
+    > "$_fp_tmp" 2>/dev/null; then
+    rm -f "$_fp_tmp"
+    return 1
+  fi
+  _fp_tables=$(awk 'NR>=4 && /^\|/ {gsub(/^\| | \|$/, ""); gsub(/ /, ""); if ($0 != "") print}' "$_fp_tmp")
+  rm -f "$_fp_tmp"
+  for _fp_t in $_fp_tables; do
+    valid_table_name "$_fp_t" || return 1
+    flatten_window_tables="${flatten_window_tables:+$flatten_window_tables }$_fp_t"
+    for _fp_col in rows_deleted rows_modified; do
+      _fp_n=$(query_single_cell "$_fp_db" "flatten window $_fp_col probe failed for table=$_fp_t" \
+        "SELECT $_fp_col FROM DOLT_DIFF_STAT('$_fp_from', '$_fp_to', '$_fp_t')") || return 1
+      [ "$_fp_n" = "0" ] || return 1
+    done
+  done
   return 0
 }
