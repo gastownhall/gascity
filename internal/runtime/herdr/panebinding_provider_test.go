@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -364,6 +367,219 @@ func setState(t *testing.T, state, flag string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(state, flag), nil, 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func seedShellRoot(t *testing.T, p *Provider, name string, pid int, start string) {
+	t.Helper()
+	bindTestPane(t, p, name, bindModeShell)
+	for key, value := range map[string]string{
+		metaBoundName: name, metaBoundShellPID: strconv.Itoa(pid), metaBoundShellID: start,
+	} {
+		if err := p.SetMeta(name, key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func sidecarFiles(t *testing.T, p *Provider) map[string]string {
+	t.Helper()
+	dir := filepath.Join(p.metaDir, sanitize("fixture"))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make(map[string]string)
+	for _, entry := range entries {
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[entry.Name()] = string(data)
+	}
+	return files
+}
+
+func TestProcessAliveIgnoresRestoredShell(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		pid    int
+		wanted []string
+		want   bool
+	}{
+		{"mismatch_without_names", 4100, nil, false},
+		{"mismatch_matching_foreground", 4100, []string{"zsh"}, false},
+		{"owned", 4242, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newFakeHerdrProvider(t)
+			seedShellRoot(t, p, "fixture", tc.pid, "born")
+			stubProcessIdentity(t, func(int) (string, error) { return "born", nil })
+			if got := p.ProcessAlive("fixture", tc.wanted); got != tc.want {
+				t.Errorf("ProcessAlive = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProviderRestoredShellIsNotRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name, storedStart string
+		pid               int
+	}{
+		{"different_pid", "born", 4100},
+		{"reused_pid", "previous-birth", 4242},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, state := newFakeHerdrProvider(t)
+			seedShellRoot(t, p, "fixture", tc.pid, tc.storedStart)
+			stubProcessIdentity(t, func(pid int) (string, error) {
+				if tc.name == "reused_pid" && pid != 4242 {
+					t.Errorf("identity read for PID %d, want 4242", pid)
+				}
+				return "born", nil // different_pid deliberately answers the stored start for EVERY pid.
+			})
+			before := sidecarFiles(t, p)
+			if p.IsRunning("fixture") {
+				t.Error("restored shell adopted as running")
+			}
+			names, err := p.ListRunning("fixture")
+			if err != nil || slices.Contains(names, "fixture") {
+				t.Errorf("ListRunning = %v, %v; restored shell must be absent", names, err)
+			}
+			if got := p.ObserveLiveness("fixture", nil); got != (runtime.Liveness{}) {
+				t.Errorf("ObserveLiveness = %+v, want zero", got)
+			}
+			if got, err := runtime.ObserveLivenessWithError(p, "fixture", nil); err != nil || got != (runtime.Liveness{}) {
+				t.Errorf("worker observation = %+v, %v; want zero, nil", got, err)
+			}
+			if after := sidecarFiles(t, p); !maps.Equal(before, after) {
+				t.Errorf("observation changed sidecar: before=%v after=%v", before, after)
+			}
+			if calls := fakeCalls(t, state); strings.Contains(calls, " close ") || strings.Contains(calls, "kill") {
+				t.Errorf("observation performed destructive action:\n%s", calls)
+			}
+		})
+	}
+}
+
+func TestProviderLiveRawRootStaysRunning(t *testing.T) {
+	for _, flag := range []string{"idle", "rawcmd"} {
+		t.Run(flag, func(t *testing.T) {
+			p, state := newFakeHerdrProvider(t)
+			seedShellRoot(t, p, "fixture", 4242, "born")
+			stubProcessIdentity(t, func(int) (string, error) { return "born", nil })
+			if flag == "rawcmd" {
+				setState(t, state, flag)
+			}
+			if !p.IsRunning("fixture") || !p.ProcessAlive("fixture", nil) {
+				t.Error("valid Raw root is not running/alive")
+			}
+			if names, err := p.ListRunning("fixture"); err != nil || !slices.Contains(names, "fixture") {
+				t.Errorf("ListRunning = %v, %v; want fixture", names, err)
+			}
+			if got := p.ObserveLiveness("fixture", nil); !got.Running || !got.Alive {
+				t.Errorf("ObserveLiveness = %+v, want running and alive", got)
+			}
+		})
+	}
+	t.Run("probe_result_is_exactly_what_it_was", func(t *testing.T) {
+		p, state := newFakeHerdrProvider(t)
+		for _, tc := range []struct {
+			flag string
+			want paneProbe
+			pid  int
+		}{
+			{"", paneProbe{Exists: true}, 4242},
+			{"busy", paneProbe{Exists: true, Busy: true}, 4242},
+			{"rawcmd", paneProbe{Exists: true}, 4242},
+			{"pane_gone", paneProbe{}, 0},
+		} {
+			if tc.flag != "" {
+				setState(t, state, tc.flag)
+			}
+			if got, err := p.probePane(context.Background(), "%5"); err != nil || got != tc.want {
+				t.Errorf("%s probe = %+v, %v; want %+v, nil", tc.flag, got, err, tc.want)
+			}
+			got, pid, err := p.probePaneRoot(context.Background(), "%5")
+			if err != nil || got != tc.want || pid != tc.pid {
+				t.Errorf("%s root probe = %+v, %d, %v; want %+v, %d, nil", tc.flag, got, pid, err, tc.want, tc.pid)
+			}
+		}
+	})
+}
+
+func TestProviderRootIdentityUnknown(t *testing.T) {
+	p, state := newFakeHerdrProvider(t)
+	seedShellRoot(t, p, "fixture", 4242, "born")
+	stubProcessIdentity(t, func(int) (string, error) { return "", errors.New("identity denied") })
+	before := sidecarFiles(t, p)
+	if p.IsRunning("fixture") {
+		t.Error("unknown root identity reported as running")
+	}
+	err := p.start(context.Background(), "fixture", runtime.Config{})
+	if !errors.Is(err, runtime.ErrRuntimeUnavailable) || !errors.Is(err, errRootIdentityUnknown) {
+		t.Errorf("start = %v; want unavailable AND unknown root identity", err)
+	}
+	for _, forbidden := range []string{"tab close", "tab create", "workspace create", "pane run", "agent start"} {
+		if calls := fakeCalls(t, state); strings.Contains(calls, forbidden) {
+			t.Errorf("unknown identity issued %q:\n%s", forbidden, calls)
+		}
+	}
+	if after := sidecarFiles(t, p); !maps.Equal(before, after) {
+		t.Errorf("unknown identity changed sidecar: before=%v after=%v", before, after)
+	}
+}
+
+func TestProviderMissingIdentityKeepsLegacyVerdict(t *testing.T) {
+	for _, tc := range []struct{ name, pid, start string }{
+		{"none", "", ""}, {"pid_only", "4242", ""}, {"start_only", "", "born"}, {"unparseable_pid", "not-a-pid", "born"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := newFakeHerdrProvider(t)
+			bindTestPane(t, p, "fixture", bindModeShell)
+			for key, value := range map[string]string{metaBoundShellPID: tc.pid, metaBoundShellID: tc.start} {
+				if err := p.SetMeta("fixture", key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stubProcessIdentity(t, func(int) (string, error) {
+				t.Error("unverified pair consulted the host identity")
+				return "", errors.New("unexpected identity read")
+			})
+			before := sidecarFiles(t, p)
+			if !p.IsRunning("fixture") {
+				t.Error("legacy shell binding stopped being running")
+			}
+			if err := p.start(context.Background(), "fixture", runtime.Config{}); !errors.Is(err, runtime.ErrSessionExists) {
+				t.Errorf("start = %v, want ErrSessionExists", err)
+			}
+			if !maps.Equal(before, sidecarFiles(t, p)) {
+				t.Error("legacy observation backfilled or changed identity")
+			}
+		})
+	}
+}
+
+func TestStartReplacesRestoredShellPane(t *testing.T) {
+	p, state := newFakeHerdrProvider(t)
+	seedShellRoot(t, p, "gastown__witness", 4100, "born")
+	stubProcessIdentity(t, func(int) (string, error) { return "born", nil })
+	setState(t, state, "stale_tabs")
+	rewriteFake(t, p,
+		"workspace_list)\n  : > \"$STATE/placement_attempted\"\n  printf '%s' '{\"result\":{\"workspaces\":[]}}' ;;",
+		"workspace_list)\n  printf '%s' '{\"result\":{\"workspaces\":[{\"workspace_id\":\"w1\",\"label\":\"gastown\"}]}}' ;;")
+	if err := p.start(context.Background(), "gastown__witness", runtime.Config{Command: "claude"}); err != nil {
+		t.Fatalf("start restored binding = %v; want real replacement", err)
+	}
+	calls := fakeCalls(t, state)
+	for _, want := range []string{"tab close t-old1", "tab create", "agent start"} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("replacement missing %q:\n%s", want, calls)
+		}
+	}
+	if strings.Contains(calls, "tab close t-other") {
+		t.Errorf("replacement closed another session's tab:\n%s", calls)
 	}
 }
 

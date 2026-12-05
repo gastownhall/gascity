@@ -88,7 +88,10 @@ type paneLookupOps struct {
 	// probePane inspects the bound pane. A zero probe with nil error means
 	// herdr confirmed the pane gone; a non-nil error means the probe itself
 	// failed (transport), which proves nothing either way.
-	probePane func(paneID string) (paneProbe, error)
+	// The second result is the root PID from that same process-info read.
+	probePane func(paneID string) (paneProbe, int, error)
+	// ownership checks the incarnation of the root returned by probePane.
+	ownership func(rootPID int) (rootOwnership, error)
 	// clearBinding drops a binding whose pane herdr confirmed gone, so a
 	// recycled pane id can never resurrect a dead session.
 	clearBinding func()
@@ -120,7 +123,7 @@ func resolveBinding(ops paneLookupOps) (paneID string, running bool, err error) 
 	if pane == "" {
 		return "", false, nil
 	}
-	probe, err := ops.probePane(pane)
+	probe, _, err := ops.probePane(pane)
 	if err != nil {
 		return "", false, err
 	}
@@ -242,14 +245,21 @@ func readMetaFile(path string) (string, error) {
 // not-found is a confirmed-gone (zero probe, nil error); any other failure is
 // a transport error that proves nothing.
 func (p *Provider) probePane(ctx context.Context, paneID string) (paneProbe, error) {
+	probe, _, err := p.probePaneRoot(ctx, paneID)
+	return probe, err
+}
+
+// probePaneRoot returns the probe and its root PID from one process-info read.
+func (p *Provider) probePaneRoot(ctx context.Context, paneID string) (paneProbe, int, error) {
 	shellPID, fg, err := p.c.processInfo(ctx, paneID)
 	if err != nil {
 		if strings.Contains(err.Error(), "not_found") || strings.Contains(err.Error(), "not found") {
-			return paneProbe{}, nil
+			return paneProbe{}, 0, nil
 		}
-		return paneProbe{}, err
+		return paneProbe{}, 0, err
 	}
-	return p.shellProbe(shellPID, fg)
+	probe, err := p.shellProbe(shellPID, fg)
+	return probe, shellPID, err
 }
 
 // interactiveShells are the interactive shells a fresh pane idles in; a pane
@@ -328,7 +338,7 @@ func (p *Provider) lookupOps(ctx context.Context, name string) paneLookupOps {
 			}
 			return time.Since(time.Unix(ts, 0))
 		},
-		probePane:    func(paneID string) (paneProbe, error) { return p.probePane(ctx, paneID) },
+		probePane:    func(paneID string) (paneProbe, int, error) { return p.probePaneRoot(ctx, paneID) },
 		reapPane:     func(paneID string) error { return p.closeExitedPane(ctx, paneID) },
 		clearBinding: func() { p.clearPaneBinding(name) },
 	}

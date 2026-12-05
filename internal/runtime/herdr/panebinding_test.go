@@ -2,6 +2,7 @@ package herdr
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -40,7 +41,8 @@ func opsForRec(t *testing.T, agentHit bool, agentErr error, bound, mode string, 
 		boundPane:    func() string { return bound },
 		boundMode:    func() string { return mode },
 		boundAge:     func() time.Duration { return time.Hour }, // long past any launch window
-		probePane:    func(string) (paneProbe, error) { return probe, probeErr },
+		probePane:    func(string) (paneProbe, int, error) { return probe, 4242, probeErr },
+		ownership:    func(int) (rootOwnership, error) { return rootUnverified, nil },
 		reapPane:     func(paneID string) error { rec.reaped = paneID; return nil },
 		clearBinding: func() { rec.cleared = true },
 	}
@@ -60,7 +62,7 @@ func TestResolveBindingNameHitWinsAndRuns(t *testing.T) {
 	cleared := false
 	ops := opsFor(t, true, nil, "", "", paneProbe{}, nil, &cleared)
 	ops.boundPane = func() string { t.Fatal("bound pane must not be consulted on a name hit"); return "" }
-	ops.probePane = func(string) (paneProbe, error) { t.Fatal("no probe on a name hit"); return paneProbe{}, nil }
+	ops.probePane = func(string) (paneProbe, int, error) { t.Fatal("no probe on a name hit"); return paneProbe{}, 0, nil }
 	pane, running, err := resolveBinding(ops)
 	if err != nil || pane != "%5" || !running {
 		t.Fatalf("resolveBinding = %q, %v, %v; want %%5, true, nil", pane, running, err)
@@ -178,10 +180,101 @@ func TestResolveBindingProbeTransportErrorKeepsBinding(t *testing.T) {
 // No binding and no live name: genuinely absent.
 func TestResolveBindingAbsentWithoutBinding(t *testing.T) {
 	ops := opsFor(t, false, nil, "", "", paneProbe{}, nil, nil)
-	ops.probePane = func(string) (paneProbe, error) { t.Fatal("no binding, no probe"); return paneProbe{}, nil }
+	ops.probePane = func(string) (paneProbe, int, error) { t.Fatal("no binding, no probe"); return paneProbe{}, 0, nil }
 	pane, running, err := resolveBinding(ops)
 	if err != nil || pane != "" || running {
 		t.Fatalf("resolveBinding = %q, %v, %v; want absent", pane, running, err)
+	}
+}
+
+func TestClassifyBinding(t *testing.T) {
+	blip := errors.New("transport unavailable")
+	unknown := errors.Join(errRootIdentityUnknown, errors.New("identity denied"))
+	for _, tc := range []struct {
+		name, mode, bound, hitPane, wantPane, effects string
+		hit, busy, exists                             bool
+		age                                           time.Duration
+		own                                           rootOwnership
+		agentErr, probeErr, ownErr, reapErr, wantErr  error
+		want                                          bindingState
+		ownCalls                                      int
+	}{
+		{name: "registry_hit", hit: true, hitPane: "%8", wantPane: "%8", want: bindingLive},
+		{name: "registry_error", agentErr: blip, wantErr: blip},
+		{name: "no_binding"},
+		{name: "blank_binding", bound: " \t"},
+		{name: "empty_registry_pane_falls_back", hit: true, bound: "%5", mode: bindModeShell, exists: true, wantPane: "%5", want: bindingLive, ownCalls: 1},
+		{name: "probe_error", bound: "%5", probeErr: blip, wantErr: blip},
+		{name: "gone", bound: "%5", effects: "clear"},
+		{name: "agent_busy", bound: "%5", mode: bindModeAgent, exists: true, busy: true, wantPane: "%5", want: bindingLive},
+		{name: "agent_fresh", bound: "%5", mode: bindModeAgent, exists: true, age: time.Second, wantPane: "%5", want: bindingLaunching},
+		{name: "agent_grace_boundary", bound: "%5", mode: bindModeAgent, exists: true, age: bindingLaunchGrace, wantPane: "%5", want: bindingLaunching},
+		{name: "agent_expired", bound: "%5", mode: bindModeAgent, exists: true, age: bindingLaunchGrace + time.Nanosecond, effects: "reap,clear"},
+		{name: "agent_reap_error", bound: "%5", mode: bindModeAgent, exists: true, age: time.Hour, reapErr: blip, wantErr: blip, effects: "reap"},
+		{name: "legacy_mode_busy", bound: "%5", exists: true, busy: true, wantPane: "%5", want: bindingLive},
+		{name: "legacy_mode_launching", bound: "%5", exists: true, age: time.Second, wantPane: "%5", want: bindingLaunching},
+		{name: "legacy_mode_expired", bound: "%5", exists: true, age: time.Hour, effects: "reap,clear"},
+		{name: "shell_owned_idle", bound: "%5", mode: bindModeShell, exists: true, own: rootOwned, wantPane: "%5", want: bindingLive, ownCalls: 1},
+		{name: "shell_owned_busy", bound: "%5", mode: bindModeShell, exists: true, busy: true, own: rootOwned, wantPane: "%5", want: bindingLive, ownCalls: 1},
+		{name: "shell_unverified_idle", bound: "%5", mode: bindModeShell, exists: true, wantPane: "%5", want: bindingLive, ownCalls: 1},
+		{name: "shell_unverified_busy", bound: "%5", mode: bindModeShell, exists: true, busy: true, wantPane: "%5", want: bindingLive, ownCalls: 1},
+		{name: "shell_mismatch_idle", bound: "%5", mode: bindModeShell, exists: true, own: rootMismatch, wantPane: "%5", want: bindingMismatch, ownCalls: 1},
+		{name: "shell_mismatch_busy", bound: "%5", mode: bindModeShell, exists: true, busy: true, own: rootMismatch, wantPane: "%5", want: bindingMismatch, ownCalls: 1},
+		{name: "shell_unknown_idle", bound: "%5", mode: bindModeShell, exists: true, ownErr: unknown, wantErr: errRootIdentityUnknown, ownCalls: 1},
+		{name: "shell_unknown_busy", bound: "%5", mode: bindModeShell, exists: true, busy: true, ownErr: unknown, wantErr: errRootIdentityUnknown, ownCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var effects []string
+			ownershipCalls := 0
+			fastPath := tc.agentErr != nil || (tc.hit && tc.hitPane != "")
+			ops := paneLookupOps{
+				getAgent: func() (agentInfo, bool, error) {
+					return agentInfo{PaneID: tc.hitPane}, tc.hit, tc.agentErr
+				},
+				boundPane: func() string {
+					if fastPath {
+						t.Error("registry hit/error consulted binding")
+					}
+					return tc.bound
+				},
+				boundMode: func() string { return tc.mode },
+				boundAge:  func() time.Duration { return tc.age },
+				probePane: func(pane string) (paneProbe, int, error) {
+					if fastPath || strings.TrimSpace(tc.bound) == "" || pane != strings.TrimSpace(tc.bound) {
+						t.Errorf("unexpected probe of %q", pane)
+					}
+					return paneProbe{Exists: tc.exists, Busy: tc.busy}, 7001, tc.probeErr
+				},
+				ownership: func(pid int) (rootOwnership, error) {
+					ownershipCalls++
+					if pid != 7001 {
+						t.Errorf("ownership PID = %d, want same-probe sentinel 7001", pid)
+					}
+					return tc.own, tc.ownErr
+				},
+				reapPane: func(pane string) error {
+					if pane != "%5" {
+						t.Errorf("reaping unexpected pane %q", pane)
+					}
+					effects = append(effects, "reap")
+					return tc.reapErr
+				},
+				clearBinding: func() { effects = append(effects, "clear") },
+			}
+			pane, state, err := classifyBinding(ops)
+			if pane != tc.wantPane || state != tc.want {
+				t.Errorf("binding = (%q, %v), want (%q, %v)", pane, state, tc.wantPane, tc.want)
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("error = %v, want %v", err, tc.wantErr)
+			}
+			if got := strings.Join(effects, ","); got != tc.effects {
+				t.Errorf("effects = %q, want %q", got, tc.effects)
+			}
+			if ownershipCalls != tc.ownCalls {
+				t.Errorf("ownership calls = %d, want %d", ownershipCalls, tc.ownCalls)
+			}
+		})
 	}
 }
 
