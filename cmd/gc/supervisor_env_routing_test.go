@@ -189,6 +189,11 @@ func TestSupervisorServiceEnvWithholdsShellRoutingBesideLaunchctlCredential(t *t
 	if !reflect.DeepEqual(data.WithheldEnv, wantWithheld) {
 		t.Fatalf("WithheldEnv = %+v, want %+v", data.WithheldEnv, wantWithheld)
 	}
+	var stderr bytes.Buffer
+	warnSupervisorWithheldEnv(&stderr, data.WithheldEnv)
+	if want := "ANTHROPIC_ credentials come only from secrets.env and launchctl"; !strings.Contains(stderr.String(), want) {
+		t.Errorf("warning %q does not say %q", stderr.String(), want)
+	}
 }
 
 // TestSupervisorServiceEnvIgnoresNeutralProviderSettings pins that a provider
@@ -502,4 +507,105 @@ func TestSupervisorInstallReportsEnvSourcesWithoutValues(t *testing.T) {
 	if strings.Contains(stdout+stderr, "ANTHROPIC_MODEL") {
 		t.Errorf("failed install warned of withheld ANTHROPIC_MODEL:\nstdout=%s\nstderr=%s", stdout, stderr)
 	}
+}
+
+// stderrLinesNaming returns the lines of stderr that contain name.
+func stderrLinesNaming(stderr, name string) []string {
+	var lines []string
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.Contains(line, name) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// TestSupervisorInstallWarnsOfWithheldShellRouting pins AC-7. The #9257
+// install still succeeds, the written unit sets neither dropped name, and
+// stderr carries one ANTHROPIC_ warning naming both dropped names, the
+// credential tier, the secrets.env path, the GC_SUPERVISOR_ENV opt-in and gc
+// restart, with no value. A name that took a different secrets.env value gets
+// a note without the remedy, and a name whose two values match is not named.
+func TestSupervisorInstallWarnsOfWithheldShellRouting(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("systemd path only applies on linux")
+	}
+	t.Run("dropped names", func(t *testing.T) {
+		isolateSupervisorRoutingEnv(t)
+		setIncidentEnv(t)
+
+		data, err := buildSupervisorServiceData()
+		if err != nil {
+			t.Fatalf("buildSupervisorServiceData: %v", err)
+		}
+		code, stdout, stderr := installSupervisorServiceForTest(t, "linux", data)
+		if code != 0 {
+			t.Fatalf("install code = %d, want 0; stderr=%s", code, stderr)
+		}
+		unitBytes, err := os.ReadFile(supervisorSystemdServicePath())
+		if err != nil {
+			t.Fatalf("reading installed unit: %v", err)
+		}
+		unit := string(unitBytes)
+		for _, name := range incidentRoutingNames {
+			if strings.Contains(unit, "Environment="+name+"=") {
+				t.Errorf("installed unit sets withheld %s:\n%s", name, unit)
+			}
+		}
+
+		warnings := stderrLinesNaming(stderr, "ANTHROPIC_BASE_URL")
+		if len(warnings) != 1 {
+			t.Fatalf("stderr has %d lines naming ANTHROPIC_BASE_URL, want one warning:\n%s", len(warnings), stderr)
+		}
+		warning := warnings[0]
+		for _, want := range append([]string{"warning", "ANTHROPIC_ credentials come only from secrets.env", supervisorSecretsEnvFilePath(), "GC_SUPERVISOR_ENV", "gc restart"}, incidentRoutingNames...) {
+			if !strings.Contains(warning, want) {
+				t.Errorf("warning %q does not name %q", warning, want)
+			}
+		}
+		for _, value := range []string{"tok-file-1", "tok-file-zai", "shell-anthropic_base_url", "shell-anthropic_model"} {
+			if strings.Contains(stdout, value) || strings.Contains(stderr, value) {
+				t.Errorf("install output carries value %q", value)
+			}
+		}
+	})
+	t.Run("replaced and matching names", func(t *testing.T) {
+		isolateSupervisorRoutingEnv(t)
+		setIncidentEnv(t)
+		t.Setenv("ANTHROPIC_SMALL_FAST_MODEL", "same-model")
+		writeSupervisorSecretsEnvFile(t, "ANTHROPIC_AUTH_TOKEN=tok-file-1\nANTHROPIC_MODEL=file-model\nANTHROPIC_SMALL_FAST_MODEL=same-model\n")
+
+		data, err := buildSupervisorServiceData()
+		if err != nil {
+			t.Fatalf("buildSupervisorServiceData: %v", err)
+		}
+		code, stdout, stderr := installSupervisorServiceForTest(t, "linux", data)
+		if code != 0 {
+			t.Fatalf("install code = %d, want 0; stderr=%s", code, stderr)
+		}
+		unitBytes, err := os.ReadFile(supervisorSystemdServicePath())
+		if err != nil {
+			t.Fatalf("reading installed unit: %v", err)
+		}
+		if want := `Environment=ANTHROPIC_MODEL="file-model"`; !strings.Contains(string(unitBytes), want) {
+			t.Errorf("installed unit lacks %s:\n%s", want, unitBytes)
+		}
+		notes := stderrLinesNaming(stderr, "ANTHROPIC_MODEL")
+		if len(notes) != 1 || strings.Contains(notes[0], "ANTHROPIC_BASE_URL") {
+			t.Fatalf("stderr lines naming ANTHROPIC_MODEL = %q, want one note of its own:\n%s", notes, stderr)
+		}
+		for _, remedy := range []string{"warning", "GC_SUPERVISOR_ENV", supervisorSecretsEnvFilePath()} {
+			if strings.Contains(notes[0], remedy) {
+				t.Errorf("note %q carries the remedy text %q; the name already takes secrets.env's value", notes[0], remedy)
+			}
+		}
+		if strings.Contains(stderr, "ANTHROPIC_SMALL_FAST_MODEL") {
+			t.Errorf("stderr names ANTHROPIC_SMALL_FAST_MODEL, whose shell and secrets.env values match:\n%s", stderr)
+		}
+		for _, value := range []string{"file-model", "same-model", "shell-anthropic_model", "tok-file-1"} {
+			if strings.Contains(stdout, value) || strings.Contains(stderr, value) {
+				t.Errorf("install output carries value %q", value)
+			}
+		}
+	})
 }
