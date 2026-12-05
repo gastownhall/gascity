@@ -683,3 +683,35 @@ func TestRuntimeRegistryExecRuntimesCarryTheSetupBudget(t *testing.T) {
 		})
 	}
 }
+
+// The herdr runtime names its herdr session after the city. With no city name
+// it refuses to construct rather than fall back to herdr's "default" session,
+// which is the user's own: its socket and `herdr session stop` would address
+// it.
+func TestRuntimeRegistryHerdrRefusesEmptyCityName(t *testing.T) {
+	for _, tc := range []struct {
+		name, cityName, cityPath string
+	}{
+		{"empty name, no city path", "", ""},
+		{"whitespace name", "  \t", ""},
+		{"empty name with a city path", "", t.TempDir()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp, err := newSessionProviderForCityByName(nil, "herdr", config.SessionConfig{}, tc.cityName, tc.cityPath)
+			if err == nil {
+				t.Fatalf("newSessionProviderForCityByName(herdr, city %q) = %T, want an error", tc.cityName, sp)
+			}
+			if sp != nil {
+				t.Fatalf("provider = %T alongside error %v, want none", sp, err)
+			}
+			if !strings.Contains(err.Error(), "city name") {
+				t.Fatalf("error %q does not say the city name is missing", err)
+			}
+		})
+	}
+	sp, err := newSessionProviderForCityByName(nil, "herdr", config.SessionConfig{}, "city", t.TempDir())
+	if err != nil {
+		t.Fatalf("newSessionProviderForCityByName(herdr, city %q): %v", "city", err)
+	}
+	assertProviderPkg(t, sp, "herdr")
+}

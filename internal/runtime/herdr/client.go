@@ -1265,7 +1265,8 @@ func (c *client) tabClose(ctx context.Context, tabID string) error {
 // with the same label (left by a previous life of this session — e.g. an
 // exited agent whose pane sits at a shell prompt) is closed first, so every
 // Start gets a clean shell with the right cwd/env and dead panes never
-// accumulate across restarts.
+// accumulate across restarts. A stale tab herdr cannot close (any answer but
+// *_not_found) is an error, and no tab is created.
 func (c *client) ensurePlacement(ctx context.Context, wsLabel, tabLabel, cwd string, env map[string]string) (tabID, paneID string, err error) {
 	wsID, err := c.findWorkspace(ctx, wsLabel)
 	if err != nil {
@@ -1285,8 +1286,13 @@ func (c *client) ensurePlacement(ctx context.Context, wsLabel, tabLabel, cwd str
 		return "", "", err
 	}
 	for _, tb := range tabs {
-		if tb.Label == tabLabel {
-			_ = c.tabClose(ctx, tb.TabID) // best-effort: replaced below either way
+		if tb.Label != tabLabel {
+			continue
+		}
+		// A stale tab herdr cannot close fails placement: creating the new tab
+		// anyway would stack one more beside it on every retry.
+		if err := c.tabClose(ctx, tb.TabID); err != nil && !paneGone(err) {
+			return "", "", fmt.Errorf("recycling stale tab %s for %q: %w", tb.TabID, tabLabel, err)
 		}
 	}
 	return c.tabCreate(ctx, wsID, tabLabel, cwd, env)
@@ -1468,10 +1474,20 @@ func (c *client) relativeSocketError(sock string) error {
 		c.session, sock, serverDir, gcDir)
 }
 
-// stopServer stops this session's server (best-effort; tolerates not-running).
-// `session stop` targets the session by name and must bypass run() (which
-// prepends --session).
+// stopServer stops this session's server. `session stop` targets the session
+// by name and must bypass run() (which prepends --session). A stop that fails
+// is an error naming the session and herdr's output, unless the server no
+// longer accepts connections: down is what the stop is for, however herdr
+// words its answer about a server that is not running.
 func (c *client) stopServer() error {
-	_ = exec.Command(c.bin, "session", "stop", c.session).Run()
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), stopServerTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, c.bin, "session", "stop", c.session).CombinedOutput()
+	if err == nil || !c.serverAlive() {
+		return nil
+	}
+	return fmt.Errorf("herdr session stop %q: %w: %s", c.session, err, strings.TrimSpace(string(out)))
 }
+
+// stopServerTimeout bounds one `herdr session stop`.
+const stopServerTimeout = 30 * time.Second

@@ -28,7 +28,9 @@ import (
 // prompt_not_ready_always / prompt_not_ready_times and wait_times_out, and
 // enter_rejects_not_ready for a turn typed ahead of the TUI, and
 // marker_above_held_turn for a not-ready line drawn above a turn still in the
-// box; hang for a herdr that never answers; and the startup-dialog screens of
+// box; pane_run_fails for a raw launch herdr rejects; pane_close_fails /
+// pane_close_gone and tab_close_fails / tab_close_gone for a close herdr
+// cannot make or answers is already done; hang for a herdr that never answers; and the startup-dialog screens of
 // startup_dialogs_test.go), a "screen" file that `pane read` returns when no
 // startup-dialog screen applies, and
 // calls.log records every verb so
@@ -233,6 +235,10 @@ agent_prompt)
     printf '%s' '{"result":{"type":"agent_prompted"}}'
   fi ;;
 pane_run)
+  if [ -e "$STATE/pane_run_fails" ]; then
+    echo '{"error":{"code":"internal_error","message":"pane run failed"}}' >&2
+    exit 1
+  fi
   : > "$STATE/busy"
   printf '%s' "$4" | sed -e 's|^exec /bin/sh -c ||' -e "s/^'//" -e "s/'\$//" > "$STATE/rawcmd"
   exit 0 ;;
@@ -259,6 +265,29 @@ tab_list)
   fi ;;
 tab_create)
   printf '%s' '{"result":{"tab":{"tab_id":"t1"},"root_pane":{"pane_id":"%5"}}}' ;;
+pane_close)
+  # pane_close_fails: herdr cannot close the pane; pane_close_gone: the pane
+  # is already gone by the close.
+  if [ -e "$STATE/pane_close_fails" ]; then
+    echo '{"error":{"code":"internal_error","message":"pane close failed"}}' >&2
+    exit 1
+  elif [ -e "$STATE/pane_close_gone" ]; then
+    echo '{"error":{"code":"pane_not_found","message":"pane not found"}}' >&2
+    exit 1
+  fi
+  # The agent dies with its pane.
+  rm -f "$STATE/registered" "$STATE/busy"
+  exit 0 ;;
+tab_close)
+  # tab_close_fails / tab_close_gone: as pane_close, for the tab.
+  if [ -e "$STATE/tab_close_fails" ]; then
+    echo '{"error":{"code":"internal_error","message":"tab close failed"}}' >&2
+    exit 1
+  elif [ -e "$STATE/tab_close_gone" ]; then
+    echo '{"error":{"code":"tab_not_found","message":"tab not found"}}' >&2
+    exit 1
+  fi
+  exit 0 ;;
 pane_read)
   # Startup-dialog screens (startup_dialogs_test.go): the trust dialog holds
   # until an enter lands; trust_stuck pins the cursor on "No, exit" and
@@ -339,6 +368,8 @@ esac
 	// The not-ready retry delay waits for a real agent to finish loading;
 	// against a fake there is nothing to wait for.
 	p.c.rejectDelay = time.Millisecond
+	// Closing a failed Start's placement takes two fake verbs, not seconds.
+	p.failedStartCleanupTimeout = 5 * time.Second
 	return p, state
 }
 
@@ -743,4 +774,241 @@ func TestListRunningSkipsGonePanes(t *testing.T) {
 	if err != nil || len(got) != 0 {
 		t.Fatalf("ListRunning = %v, %v; want empty", got, err)
 	}
+}
+
+// A Start that fails after placing its tab closes the pane and the tab it
+// placed and leaves the session absent. Each reconcile tick re-Starts a session
+// whose Start failed, so a placement left behind is one more agentless shell
+// pane per tick (#4914, the unbounded pane spawn).
+func TestStartFailedLaunchClosesPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		flag     string
+		cmd      string
+		wantCode string // herdr's code on the returned error; "" checks only that Start failed
+	}{
+		{"kind launch rejected with no agent registered", "start_not_ready_unregistered", "claude", "agent_not_ready"},
+		{"raw launch rejected", "pane_run_fails", "sleep 3600", "internal_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, state := newFakeHerdrProvider(t)
+			listenHerdrSocket(t, p)
+			setState(t, state, tc.flag)
+			const name = "gastown__worker"
+
+			err := p.Start(context.Background(), name, runtime.Config{Command: tc.cmd, Nudge: "do work"})
+			if err == nil {
+				t.Fatal("test setup: Start succeeded, want the launch to fail")
+			}
+			if got := herdrCodeAnyShape(err); got != tc.wantCode {
+				t.Fatalf("Start = %v (code %q), want the launch failure %q unchanged", err, got, tc.wantCode)
+			}
+			assertFailedStartClosedPlacement(t, p, state, name)
+		})
+	}
+}
+
+// assertFailedStartClosedPlacement checks a failed Start's teardown: after the
+// launch, the fake recorded `pane close %5` and then `tab close t1`, the
+// session reads absent, and the sidecar holds no pane binding.
+func assertFailedStartClosedPlacement(t *testing.T, p *Provider, state, name string) {
+	t.Helper()
+	calls := fakeCalls(t, state)
+	launch := strings.LastIndex(calls, "agent start")
+	if raw := strings.LastIndex(calls, "pane run"); raw > launch {
+		launch = raw
+	}
+	paneClose := strings.Index(calls, "pane close %5")
+	tabClose := strings.Index(calls, "tab close t1")
+	if launch < 0 || paneClose < launch || tabClose < paneClose {
+		t.Fatalf("failed Start did not close its placed pane %%5 and then its tab t1 after the launch:\n%s", calls)
+	}
+	if p.IsRunning(name) {
+		t.Fatal("IsRunning = true after a failed Start; the reconciler reads it as a started session")
+	}
+	if pane, _ := p.GetMeta(name, metaBoundPane); pane != "" {
+		t.Fatalf("sidecar still binds pane %q after a failed Start", pane)
+	}
+}
+
+// A Start that fails before it places anything has no placement to tear down:
+// a Start for a session already running returns ErrSessionExists, and a
+// pre_start or placement failure fails Start, each without closing a pane or
+// tab, and the running session's binding is left as it was.
+func TestStartExistingSessionLeavesItUntouched(t *testing.T) {
+	const name = "gastown__worker"
+	t.Run("session already running", func(t *testing.T) {
+		p, state := newFakeHerdrProvider(t)
+		listenHerdrSocket(t, p)
+		setState(t, state, "busy")
+		bindTestPane(t, p, name, bindModeAgent)
+
+		err := p.Start(context.Background(), name, runtime.Config{Command: "claude"})
+		if !errors.Is(err, runtime.ErrSessionExists) {
+			t.Fatalf("Start = %v, want runtime.ErrSessionExists", err)
+		}
+		assertNoPlacementClosed(t, state)
+		if pane, _ := p.GetMeta(name, metaBoundPane); pane != "%5" {
+			t.Fatalf("binding = %q after Start of a running session, want %%5", pane)
+		}
+	})
+	t.Run("pre_start fails", func(t *testing.T) {
+		if goruntime.GOOS == "windows" {
+			t.Skip("pre_start runs through /bin/sh")
+		}
+		p, state := newFakeHerdrProvider(t)
+		listenHerdrSocket(t, p)
+
+		err := p.Start(context.Background(), name, runtime.Config{Command: "claude", PreStart: []string{"exit 3"}})
+		if err == nil {
+			t.Fatal("Start succeeded, want the pre_start failure")
+		}
+		assertNoPlacementClosed(t, state)
+	})
+	t.Run("placement fails", func(t *testing.T) {
+		if goruntime.GOOS == "windows" {
+			t.Skip("the Go fake herdr has no failing workspace create")
+		}
+		p, state := newFakeHerdrProvider(t)
+		listenHerdrSocket(t, p)
+		rewriteFake(t, p,
+			"workspace_create)\n  printf '%s' '{\"result\":{\"workspace\":{\"workspace_id\":\"w1\"},\"tab\":{\"tab_id\":\"t1\"},\"root_pane\":{\"pane_id\":\"%5\"}}}' ;;",
+			"workspace_create)\n  echo '{\"error\":{\"code\":\"internal_error\",\"message\":\"workspace create failed\"}}' >&2\n  exit 1 ;;")
+
+		if err := p.Start(context.Background(), name, runtime.Config{Command: "claude"}); err == nil {
+			t.Fatal("Start succeeded, want the placement failure")
+		}
+		assertNoPlacementClosed(t, state)
+	})
+}
+
+// assertNoPlacementClosed fails if the fake recorded any pane or tab close.
+func assertNoPlacementClosed(t *testing.T, state string) {
+	t.Helper()
+	calls := fakeCalls(t, state)
+	if strings.Contains(calls, "pane close") || strings.Contains(calls, "tab close") {
+		t.Fatalf("a Start that placed nothing closed a pane or tab:\n%s", calls)
+	}
+}
+
+// A failed Start whose own teardown cannot close its pane returns both
+// failures and cuts its sidecar back to the pane binding, marked as an agent
+// launch, so a later Stop still finds and closes the pane. Nothing else the
+// Start wrote survives: its seeded identity would have the start path take the
+// pane for the session's started runtime, and a raw session's bindModeShell
+// binding would read the pane's bare shell as the session running, so a retry
+// would get ErrSessionExists. A pane herdr answers is already gone is closed.
+func TestStartFailedCleanupKeepsBinding(t *testing.T) {
+	const name = "gastown__worker"
+	identity := map[string]string{"GC_SESSION_ID": "gc-1", "GC_INSTANCE_TOKEN": "tok-1", "GC_RUNTIME_EPOCH": "3"}
+	for _, tc := range []struct {
+		name, flag, cmd, launchFailure string
+	}{
+		{"kind launch, pane close fails", "start_not_ready_unregistered", "claude", "agent_not_ready"},
+		{"raw launch, pane close fails", "pane_run_fails", "sleep 3600", "pane run failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, state := newFakeHerdrProvider(t)
+			listenHerdrSocket(t, p)
+			setState(t, state, tc.flag)
+			setState(t, state, "pane_close_fails")
+
+			err := p.Start(context.Background(), name, runtime.Config{Command: tc.cmd, Nudge: "do work", Env: identity})
+			if err == nil {
+				t.Fatal("test setup: Start succeeded, want the launch to fail")
+			}
+			for _, want := range []string{tc.launchFailure, "closing placement of failed start", "pane close failed"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Start error %q does not carry %q", err, want)
+				}
+			}
+			if pane, _ := p.GetMeta(name, metaBoundPane); pane != "%5" {
+				t.Fatalf("binding = %q after a teardown that could not close its pane, want %%5 kept for Stop", pane)
+			}
+			if mode, _ := p.GetMeta(name, metaBoundMode); mode != bindModeAgent {
+				t.Errorf("binding mode = %q after the failed Start, want %q, under which the pane's bare shell is not the session", mode, bindModeAgent)
+			}
+			for key := range identity {
+				if v, _ := p.GetMeta(name, key); v != "" {
+					t.Errorf("sidecar keeps %s = %q after the failed Start; the start path would take the pane for the session's started runtime", key, v)
+				}
+			}
+			if p.IsRunning(name) {
+				t.Error("IsRunning = true after the failed Start; a retry would get ErrSessionExists")
+			}
+			if l := p.ObserveLiveness(name, nil); l.Running {
+				t.Errorf("ObserveLiveness = %+v after the failed Start, want not running", l)
+			}
+
+			if err := os.Remove(filepath.Join(state, "pane_close_fails")); err != nil {
+				t.Fatal(err)
+			}
+			before := strings.Count(fakeCalls(t, state), "pane close %5")
+			if err := p.Stop(name); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+			if after := strings.Count(fakeCalls(t, state), "pane close %5"); after <= before {
+				t.Fatalf("Stop did not close the kept pane %%5:\n%s", fakeCalls(t, state))
+			}
+			if pane, _ := p.GetMeta(name, metaBoundPane); pane != "" {
+				t.Fatalf("binding = %q after Stop, want it cleared", pane)
+			}
+		})
+	}
+	t.Run("pane already gone", func(t *testing.T) {
+		p, state := newFakeHerdrProvider(t)
+		listenHerdrSocket(t, p)
+		setState(t, state, "start_not_ready_unregistered")
+		setState(t, state, "pane_close_gone")
+
+		err := p.Start(context.Background(), name, runtime.Config{Command: "claude", Nudge: "do work"})
+		if herdrCodeAnyShape(err) != "agent_not_ready" || strings.Contains(fmt.Sprint(err), "closing placement") {
+			t.Fatalf("Start = %v, want only the agent_not_ready launch failure", err)
+		}
+		if pane, _ := p.GetMeta(name, metaBoundPane); pane != "" {
+			t.Fatalf("binding = %q after a teardown whose pane was already gone, want it cleared", pane)
+		}
+	})
+}
+
+// A stale same-label tab that herdr cannot close fails placement instead of
+// stacking a fresh tab beside it on every retry; a stale tab herdr answers is
+// already gone is recycled as usual.
+func TestStartRecycleCloseFailureFailsPlacement(t *testing.T) {
+	const name = "gastown__witness"
+	existingWorkspace := func(t *testing.T, p *Provider) {
+		t.Helper()
+		rewriteFake(t, p,
+			"workspace_list)\n  : > \"$STATE/placement_attempted\"\n  printf '%s' '{\"result\":{\"workspaces\":[]}}' ;;",
+			"workspace_list)\n  printf '%s' '{\"result\":{\"workspaces\":[{\"workspace_id\":\"w1\",\"label\":\"gastown\"}]}}' ;;")
+	}
+	t.Run("stale tab close fails", func(t *testing.T) {
+		p, state := newFakeHerdrProvider(t)
+		listenHerdrSocket(t, p)
+		setState(t, state, "stale_tabs")
+		setState(t, state, "tab_close_fails")
+		existingWorkspace(t, p)
+
+		err := p.Start(context.Background(), name, runtime.Config{Command: "claude"})
+		if err == nil || !strings.Contains(err.Error(), "t-old1") {
+			t.Fatalf("Start = %v, want a placement failure naming the stale tab t-old1", err)
+		}
+		if calls := fakeCalls(t, state); strings.Contains(calls, "tab create") {
+			t.Fatalf("Start created a tab beside the stale one it could not close:\n%s", calls)
+		}
+	})
+	t.Run("stale tab already gone", func(t *testing.T) {
+		p, state := newFakeHerdrProvider(t)
+		listenHerdrSocket(t, p)
+		setState(t, state, "stale_tabs")
+		setState(t, state, "tab_close_gone")
+		existingWorkspace(t, p)
+
+		if err := p.Start(context.Background(), name, runtime.Config{Command: "claude"}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if calls := fakeCalls(t, state); !strings.Contains(calls, "tab create") {
+			t.Fatalf("Start did not create its tab after the stale one was already gone:\n%s", calls)
+		}
+	})
 }

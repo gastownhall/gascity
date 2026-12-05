@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -87,4 +88,52 @@ func TestStartServerStopsWhenItsEndpointIsRefusedWhileWaiting(t *testing.T) {
 	if waited := time.Since(start); waited > 5*time.Second {
 		t.Errorf("startServer took %v; the refusal should end the wait", waited)
 	}
+}
+
+// TeardownServer reports a `herdr session stop` that fails while the
+// session's server still accepts connections, naming the session and herdr's
+// output; a failed stop whose server is down anyway has reached the goal and is
+// nil, as is a stop that succeeds.
+func TestTeardownServerReportsFailedStop(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("the session stop fake is a shell script")
+	}
+	stopScript := func(t *testing.T, p *Provider, body string) {
+		t.Helper()
+		script := filepath.Join(t.TempDir(), "herdr")
+		if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		p.c.bin = script
+	}
+	t.Run("server still up", func(t *testing.T) {
+		p, _ := newFakeHerdrProvider(t)
+		stopScript(t, p, "echo boom >&2; exit 1")
+		listenHerdrSocket(t, p)
+
+		err := p.TeardownServer()
+		if err == nil {
+			t.Fatal("TeardownServer = nil for a failed stop of a live server, want an error")
+		}
+		for _, want := range []string{p.c.session, "boom"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("TeardownServer error %q does not name %q", err, want)
+			}
+		}
+	})
+	t.Run("server down", func(t *testing.T) {
+		p, _ := newFakeHerdrProvider(t)
+		stopScript(t, p, "echo boom >&2; exit 1")
+		if err := p.TeardownServer(); err != nil {
+			t.Fatalf("TeardownServer = %v for a failed stop of a server that is down, want nil", err)
+		}
+	})
+	t.Run("stop succeeds", func(t *testing.T) {
+		p, _ := newFakeHerdrProvider(t)
+		stopScript(t, p, "exit 0")
+		listenHerdrSocket(t, p)
+		if err := p.TeardownServer(); err != nil {
+			t.Fatalf("TeardownServer = %v, want nil", err)
+		}
+	})
 }

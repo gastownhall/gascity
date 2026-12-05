@@ -180,6 +180,50 @@ func (p *Provider) clearPaneBinding(name string) {
 	_ = p.RemoveMeta(name, metaBoundAt)
 }
 
+// paneBindingKeys are the sidecar keys a pane binding is made of, the ones
+// bindPlacement writes and clearPaneBinding removes.
+var paneBindingKeys = []string{
+	metaBoundPane, metaBoundTab, metaBoundWorkspace, metaBoundShellPID,
+	metaBoundShellID, metaBoundMode, metaBoundName, metaBoundAt,
+}
+
+// keepOnlyPaneBinding cuts name's sidecar back to its pane binding and marks
+// the binding bindModeAgent, for a failed Start whose pane herdr did not
+// close. The binding is what a later Stop, or the reap of an exited agent's
+// pane once bindingLaunchGrace has passed (resolveBinding), needs to find and
+// close the pane. Nothing else stays: the identity the Start seeded
+// (GC_SESSION_ID, GC_INSTANCE_TOKEN, ...) would have the start path take the
+// pane for the session's started runtime, and under bindModeShell a pane that
+// still exists reads as the session running. A sidecar that does not exist has
+// nothing to cut.
+func (p *Provider) keepOnlyPaneBinding(name string) error {
+	dir := filepath.Join(p.metaDir, sanitize(name))
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	keep := make(map[string]bool, len(paneBindingKeys))
+	for _, key := range paneBindingKeys {
+		keep[sanitize(key)] = true
+	}
+	var errs []error
+	if err := p.SetMeta(name, metaBoundMode, bindModeAgent); err != nil {
+		errs = append(errs, err)
+	}
+	for _, e := range entries {
+		if keep[e.Name()] {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 type boundSession struct {
 	name string
 	pane string

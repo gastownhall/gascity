@@ -365,6 +365,9 @@ func (s fakeHerdrSpec) provider(argv []string, stdout, stderr io.Writer) int {
 			touch("submitted")
 		}
 	case "pane_run":
+		if has("pane_run_fails") {
+			return fail("1", "internal_error", "pane run failed")
+		}
 		touch("busy")
 		if interpreter, command, encoded, ok := decodePowerShellLaunch(positional(argv, 3)); ok {
 			_ = os.WriteFile(filepath.Join(s.State, "rawinterp"), []byte(interpreter), 0o644)
@@ -415,6 +418,23 @@ func (s fakeHerdrSpec) provider(argv []string, stdout, stderr io.Writer) int {
 		}
 	case "tab_create":
 		out(`{"result":{"tab":{"tab_id":"t1"},"root_pane":{"pane_id":"%5"}}}`)
+	case "pane_close":
+		switch {
+		case has("pane_close_fails"):
+			return fail("1", "internal_error", "pane close failed")
+		case has("pane_close_gone"):
+			return fail("1", "pane_not_found", "pane not found")
+		}
+		// The agent dies with its pane.
+		_ = os.Remove(filepath.Join(s.State, "registered"))
+		_ = os.Remove(filepath.Join(s.State, "busy"))
+	case "tab_close":
+		switch {
+		case has("tab_close_fails"):
+			return fail("1", "internal_error", "tab close failed")
+		case has("tab_close_gone"):
+			return fail("1", "tab_not_found", "tab not found")
+		}
 	// The script answers neither of these verbs: only Windows code calls them.
 	case "pane_get":
 		if has("pane_no_tab") {
