@@ -1053,3 +1053,161 @@ func TestGoTestObservableRetentionSourceGuard(t *testing.T) { // T17
 		t.Error("prune find must pass -ignore_readdir_race so a log a concurrent wrapper already removed counts as gone, not as a housekeeping failure")
 	}
 }
+
+// Go emits the Skipf text as output BEFORE the terminal skip event. Exercise
+// the real renderer script with that stream, rather than putting Output on skip.
+func TestGoTestObservableRendersSkipReasons(t *testing.T) {
+	const pkg = "github.com/gastownhall/gascity/internal/example"
+	const prefix = "2026-12-05T20:00:10Z skip TestSkipped"
+	for _, tc := range []struct {
+		name         string
+		output, want []string
+		noReason     bool
+	}{
+		{"reason precedes terminal skip", []string{"    skip_test.go:12: reason X\n"}, []string{"reason X"}, false},
+		{"multiline reason", []string{"    skip_test.go:12: reason first\r\n", "        reason second\n"}, []string{"reason first", "reason second"}, false},
+		{"long reason is bounded", []string{"    skip_test.go:12: long reason " + strings.Repeat("x", 20000) + "\n"}, []string{"long reason"}, false},
+		{"late reason survives earlier output", []string{"    skip_test.go:10: " + strings.Repeat("earlier log ", 3000) + "\n", "    skip_test.go:12: reason X\n"}, []string{"reason X"}, false},
+		{"no reason does not borrow other test output", nil, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := []observableSkipEvent{
+				{Time: "2026-12-05T20:00:00Z", Action: "start", Package: pkg},
+				{Time: "2026-12-05T20:00:01Z", Action: "run", Package: pkg, Test: "TestSkipped"},
+				{Time: "2026-12-05T20:00:02Z", Action: "run", Package: pkg, Test: "TestOther"},
+				{Time: "2026-12-05T20:00:03Z", Action: "output", Package: pkg, Test: "TestOther", Output: "    other_test.go:1: unrelated reason\n"},
+				{Time: "2026-12-05T20:00:04Z", Action: "pass", Package: pkg, Test: "TestOther", Elapsed: 0.1},
+			}
+			for _, output := range tc.output {
+				events = append(events, observableSkipEvent{Time: "2026-12-05T20:00:05Z", Action: "output", Package: pkg, Test: "TestSkipped", Output: output})
+			}
+			events = append(events,
+				observableSkipEvent{Time: "2026-12-05T20:00:09Z", Action: "output", Package: pkg, Test: "TestSkipped", Output: "--- SKIP: TestSkipped (0.00s)\n"},
+				observableSkipEvent{Time: "2026-12-05T20:00:10Z", Action: "skip", Package: pkg, Test: "TestSkipped"},
+				observableSkipEvent{Time: "2026-12-05T20:00:11Z", Action: "pass", Package: pkg, Elapsed: 0.1})
+			_, console := runObservableWithFakeGo(t, observableSkipJSON(t, events), 0)
+			line := observableProgressLine(t, string(console), prefix)
+			for _, want := range tc.want {
+				if !strings.Contains(line, want) {
+					t.Errorf("skip line %q lacks reason %q", line, want)
+				}
+			}
+			if strings.Contains(line, "unrelated reason") || strings.Contains(line, "--- SKIP:") {
+				t.Errorf("non-reason output leaked into skip reason: %q", line)
+			}
+			if strings.ContainsAny(line, "\r\n") || len(line) > 8192 {
+				t.Errorf("skip reason is not one bounded console line: length=%d", len(line))
+			}
+			if tc.noReason && strings.TrimSpace(line) != prefix {
+				t.Errorf("reasonless skip invented text: %q", line)
+			}
+		})
+	}
+	t.Run("same test name in different packages", func(t *testing.T) {
+		other := "github.com/gastownhall/gascity/internal/other"
+		events := []observableSkipEvent{
+			{Time: "2026-12-05T20:00:01Z", Action: "run", Package: pkg, Test: "TestShared"},
+			{Time: "2026-12-05T20:00:02Z", Action: "run", Package: other, Test: "TestShared"},
+			{Time: "2026-12-05T20:00:03Z", Action: "output", Package: pkg, Test: "TestShared", Output: "    a_test.go:1: alpha reason\n"},
+			{Time: "2026-12-05T20:00:04Z", Action: "output", Package: other, Test: "TestShared", Output: "    b_test.go:1: beta reason\n"},
+			{Time: "2026-12-05T20:00:04Z", Action: "output", Package: pkg, Test: "TestShared", Output: "--- SKIP: TestShared (0.00s)\n"},
+			{Time: "2026-12-05T20:00:04Z", Action: "output", Package: other, Test: "TestShared", Output: "--- SKIP: TestShared (0.00s)\n"},
+			{Time: "2026-12-05T20:00:05Z", Action: "skip", Package: pkg, Test: "TestShared"},
+			{Time: "2026-12-05T20:00:06Z", Action: "skip", Package: other, Test: "TestShared"},
+			{Time: "2026-12-05T20:00:07Z", Action: "pass", Package: pkg, Elapsed: 0.1},
+			{Time: "2026-12-05T20:00:08Z", Action: "pass", Package: other, Elapsed: 0.1},
+		}
+		_, console := runObservableWithFakeGo(t, observableSkipJSON(t, events), 0)
+		for _, tc := range []struct{ prefix, want, wrong string }{{"2026-12-05T20:00:05Z skip TestShared", "alpha reason", "beta reason"}, {"2026-12-05T20:00:06Z skip TestShared", "beta reason", "alpha reason"}} {
+			line := observableProgressLine(t, string(console), tc.prefix)
+			if !strings.Contains(line, tc.want) || strings.Contains(line, tc.wrong) {
+				t.Errorf("reason associated with wrong package/test: %q", line)
+			}
+		}
+	})
+}
+
+func TestGoTestObservableSkipReasonsPreserveOtherProgressAndStatus(t *testing.T) {
+	const pkg = "github.com/gastownhall/gascity/internal/example"
+	for _, status := range []int{0, 7} {
+		t.Run(fmt.Sprintf("product status %d", status), func(t *testing.T) {
+			terminal := "pass"
+			if status != 0 {
+				terminal = "fail"
+			}
+			events := []observableSkipEvent{
+				{Time: "2026-12-05T20:00:01Z", Action: "run", Package: pkg, Test: "TestFast"},
+				{Time: "2026-12-05T20:00:02Z", Action: "output", Package: pkg, Test: "TestFast", Output: "--- PASS: TestFast (0.10s)\n"},
+				{Time: "2026-12-05T20:00:02Z", Action: "pass", Package: pkg, Test: "TestFast", Elapsed: 0.1},
+				{Time: "2026-12-05T20:00:03Z", Action: "run", Package: pkg, Test: "TestSlow"},
+				{Time: "2026-12-05T20:00:04Z", Action: "output", Package: pkg, Test: "TestSlow", Output: "--- PASS: TestSlow (1.20s)\n"},
+				{Time: "2026-12-05T20:00:04Z", Action: "pass", Package: pkg, Test: "TestSlow", Elapsed: 1.2},
+				{Time: "2026-12-05T20:00:05Z", Action: "run", Package: pkg, Test: "TestSkipped"},
+				{Time: "2026-12-05T20:00:06Z", Action: "output", Package: pkg, Test: "TestSkipped", Output: "    skip_test.go:1: reason X\n"},
+				{Time: "2026-12-05T20:00:06Z", Action: "output", Package: pkg, Test: "TestSkipped", Output: "--- SKIP: TestSkipped (0.00s)\n"},
+				{Time: "2026-12-05T20:00:07Z", Action: "skip", Package: pkg, Test: "TestSkipped"},
+				{Time: "2026-12-05T20:00:08Z", Action: terminal, Package: pkg, Elapsed: 1.3},
+			}
+			_, console := runObservableWithFakeGo(t, observableSkipJSON(t, events), status)
+			output := string(console)
+			line := observableProgressLine(t, output, "2026-12-05T20:00:07Z skip TestSkipped")
+			if !strings.Contains(line, "reason X") {
+				t.Errorf("skip line lost its reason at product status%d: %q", status, line)
+			}
+			// A failing product already prints the raw output tail once; the
+			// progress renderer must not add passing-test Output to either mode.
+			wantTail := 0
+			if status != 0 {
+				wantTail = 1
+			}
+			for _, summary := range []string{"--- PASS: TestFast", "--- PASS: TestSlow"} {
+				if strings.Count(output, summary) != wantTail {
+					t.Errorf("passing-test output volume changed for %q", summary)
+				}
+			}
+			if strings.Contains(output, "2026-12-05T20:00:02Z pass TestFast") {
+				t.Error("short passing test gained console output")
+			}
+			for _, want := range []string{"2026-12-05T20:00:01Z run TestFast", "2026-12-05T20:00:03Z run TestSlow", "2026-12-05T20:00:04Z pass TestSlow", "2026-12-05T20:00:08Z " + terminal + " " + pkg} {
+				if strings.Count(output, want+"\n") != 1 {
+					t.Errorf("existing progress line %q changed volume:\n%s", want, output)
+				}
+			}
+		})
+	}
+}
+
+type observableSkipEvent struct {
+	Time, Action, Package string
+	Test                  string `json:",omitempty"`
+	Output                string `json:",omitempty"`
+	Elapsed               float64
+}
+
+func observableSkipJSON(t *testing.T, events []observableSkipEvent) string {
+	t.Helper()
+	var stream strings.Builder
+	for _, event := range events {
+		encoded, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream.Write(encoded)
+		stream.WriteByte('\n')
+	}
+	return stream.String()
+}
+
+func observableProgressLine(t *testing.T, console, prefix string) string {
+	t.Helper()
+	var found []string
+	for _, line := range strings.Split(console, "\n") {
+		if line == prefix || strings.HasPrefix(line, prefix+" ") {
+			found = append(found, line)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("got%d skip lines for %q, want one:\n%s", len(found), prefix, console)
+	}
+	return found[0]
+}
