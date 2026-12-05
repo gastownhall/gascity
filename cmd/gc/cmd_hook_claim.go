@@ -895,7 +895,9 @@ func (ops *hookClaimOps) claimLandingAge(landedAt time.Time) time.Duration {
 }
 
 // claimMutationContext bounds a claim-write child by the reserved mutation
-// budget, hookClaimMutationTimeout, measured from when the claim tier starts.
+// budget, hookClaimMutationTimeout. The budget is minted per claim write,
+// immediately after the start fence and before its CAS, so the workflow stop
+// gate's reads, a stale reclaim, and earlier candidates cannot spend it (#9178).
 //
 // The claim budget is deliberately SEPARATE from the read budget. It used to be
 // min(mutation timeout, what remains of the claim window), which let a slow
@@ -953,8 +955,6 @@ func refuseExpiredHookClaimWindow(candidateID string, ops hookClaimOps, stderr i
 // bead this session already owns, and claiming unrelated fresh work would
 // strand it.
 func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stdout, stderr io.Writer) hookClaimResult {
-	ctx, cancel := ops.claimMutationContext()
-	defer cancel()
 	claimsErrored := false
 	now := ops.nowOrWallClock()
 	for _, candidate := range candidates {
@@ -973,19 +973,24 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		if ops.claimWindowSpent() {
 			return refuseExpiredHookClaimWindow(candidate.ID, ops, stderr)
 		}
-		if ctx.Err() != nil {
-			fmt.Fprintf(stderr, "gc hook --claim: ready assignment %s claim deadline exhausted: %v\n", candidate.ID, ctx.Err()) //nolint:errcheck
-			return hookClaimResult{terminal: true, code: 1}
-		}
 		// Use the bead's current own-identity assignee as the claim actor.
 		// BEADS_ACTOR may be represented by the runtime name, session bead id,
 		// or alias; bd's idempotent --claim path requires the actor to match the
 		// existing assignee exactly.
 		claimActor := strings.TrimSpace(candidate.Assignee)
-		if hookClaimWorkflowStop(ctx, candidate, claimActor, opts, ops, dir, stderr) {
+		if hookClaimWorkflowStop(candidate, claimActor, opts, ops, dir, stderr) {
 			continue
 		}
-		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, claimActor)
+		// Each CAS mints its own reserved budget after the fence above, so the
+		// stop gate's reads and earlier candidates cannot spend it (#9178).
+		claimCtx, cancelClaim := ops.claimMutationContext()
+		if claimCtx.Err() != nil { // only reachable with a non-positive configured budget
+			cancelClaim()
+			fmt.Fprintf(stderr, "gc hook --claim: ready assignment %s claim deadline exhausted: %v\n", candidate.ID, claimCtx.Err()) //nolint:errcheck
+			return hookClaimResult{terminal: true, code: 1}
+		}
+		claimed, ok, err := ops.Claim(claimCtx, dir, opts.Env, candidate.ID, claimActor)
+		cancelClaim()
 		// The straddle fence asks when the CAS landed; stamp it before the
 		// re-stamp and the workflow re-check below spend any more store time.
 		landedAt := ops.nowOrWallClock()
@@ -1068,7 +1073,7 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		// The race window: the workflow can stop between the pre-claim check
 		// and the CAS landing. Re-check the claim just won rather than hand the
 		// worker a step under a root that settled in between.
-		if hookClaimWorkflowStop(ctx, claimed, claimed.Assignee, opts, ops, dir, stderr) {
+		if hookClaimWorkflowStop(claimed, claimed.Assignee, opts, ops, dir, stderr) {
 			continue
 		}
 		result := hookClaimJSONResult{
@@ -1118,8 +1123,6 @@ func hookClaimBeadIsElsewhere(err error) bool {
 // store before the shared no-work drain; the result's claimsErrored flag records
 // whether any skip was an error so that drain stays distinguishable from idle.
 func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stdout, stderr io.Writer) hookClaimResult {
-	ctx, cancel := ops.claimMutationContext()
-	defer cancel()
 	claimsErrored := false
 	now := ops.nowOrWallClock()
 	seatManaged := sync.OnceValue(func() bool {
@@ -1158,11 +1161,20 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 			if ops.claimWindowSpent() {
 				return refuseExpiredHookClaimWindow(candidate.ID, ops, stderr)
 			}
-			if ctx.Err() != nil {
-				break
-			}
-			reclaimed, previousOwner, err := ops.ReclaimStale(ctx, dir, opts.Env, candidate.ID)
+			// The reclaim mints its own budget, so it neither runs on time
+			// earlier candidates spent nor shortens the CAS that follows (#9178).
+			reclaimCtx, cancelReclaim := ops.claimMutationContext()
+			reclaimed, previousOwner, err := ops.ReclaimStale(reclaimCtx, dir, opts.Env, candidate.ID)
+			reclaimBudgetSpent := reclaimCtx.Err() != nil
+			cancelReclaim()
 			if err != nil || !reclaimed {
+				if reclaimBudgetSpent {
+					// This reclaim ran out its own whole reserved budget, so
+					// the store is hung; attempting the remaining candidates
+					// would only burn another full budget each. They are
+					// reclaimed next tick (NDI).
+					break
+				}
 				// Best-effort optimization, not a claim path of its own: any
 				// non-reclaim outcome leaves the candidate untouched (FR4) and
 				// the hook moves on to the next candidate.
@@ -1175,22 +1187,24 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		if ops.claimWindowSpent() {
 			return refuseExpiredHookClaimWindow(candidate.ID, ops, stderr)
 		}
-		if ctx.Err() != nil {
-			// The shared claim budget is spent (an earlier slow-failing claim
-			// consumed it). Stop rather than attempting the remaining candidates
-			// with an already-expired context, which would only manufacture
-			// deadline-exceeded skips on ids never really tried; they are reclaimed
-			// next tick (NDI).
-			break
-		}
 		// Neither the work query nor bd ready knows a workflow stopped: a step's
 		// only link to its root is a non-blocking tracks edge, so a step under a
 		// failed or canceled root stays ready. This gate is what keeps it from
 		// minting a new obligation.
-		if hookClaimWorkflowStop(ctx, candidate, opts.Assignee, opts, ops, dir, stderr) {
+		if hookClaimWorkflowStop(candidate, opts.Assignee, opts, ops, dir, stderr) {
 			continue
 		}
-		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, opts.Assignee)
+		// Each CAS mints its own reserved budget after the fence above, so the
+		// stop gate's reads, a reclaim, and earlier candidates cannot spend it
+		// (#9178).
+		claimCtx, cancelClaim := ops.claimMutationContext()
+		if claimCtx.Err() != nil { // only reachable with a non-positive configured budget
+			cancelClaim()
+			break
+		}
+		claimed, ok, err := ops.Claim(claimCtx, dir, opts.Env, candidate.ID, opts.Assignee)
+		casBudgetSpent := claimCtx.Err() != nil
+		cancelClaim()
 		// The straddle fence asks when the CAS landed; stamp it before the
 		// workflow re-check below spends any more store time.
 		landedAt := ops.nowOrWallClock()
@@ -1214,6 +1228,13 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 			// guard can withhold a bead from (claim_loop_guard.go).
 			ops.emitClaimFailed(candidate.ID, opts, err)
 			claimsErrored = true
+			if casBudgetSpent {
+				// This CAS ran out its own whole reserved budget, so the store
+				// is hung; attempting the remaining candidates would only
+				// manufacture another full-budget hang on ids never really
+				// tried. They are reclaimed next tick (NDI).
+				break
+			}
 			continue
 		}
 		if !ok {
@@ -1257,7 +1278,7 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		}
 		claimed = mergeHookClaimCandidateMetadata(candidate, claimed)
 		// Re-check across the CAS, as the ready tier does.
-		if hookClaimWorkflowStop(ctx, claimed, claimed.Assignee, opts, ops, dir, stderr) {
+		if hookClaimWorkflowStop(claimed, claimed.Assignee, opts, ops, dir, stderr) {
 			continue
 		}
 		result := hookClaimJSONResult{
@@ -1373,10 +1394,17 @@ func hookClaimWorkflowLinked(candidate beads.Bead) bool {
 // probe makes: one store hiccup must not idle every seat, and the claim CAS
 // that follows runs against the same store. A failed close still withholds the
 // bead; it stays visible to the next poll, which re-runs this gate.
-func hookClaimWorkflowStop(ctx context.Context, candidate beads.Bead, actor string, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
+//
+// The gate bounds its own reads and its close by hookClaimMutationTimeout,
+// minted here rather than borrowed from a caller: a slow ancestry walk must
+// spend the gate's budget, not the reserved budget of the claim CAS that
+// follows it (#9178).
+func hookClaimWorkflowStop(candidate beads.Bead, actor string, opts hookClaimOptions, ops hookClaimOps, dir string, stderr io.Writer) bool {
 	if !hookClaimWorkflowLinked(candidate) || ops.WorkflowStore == nil {
 		return false
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), hookClaimMutationTimeout)
+	defer cancel()
 	store := ops.WorkflowStore(ctx, dir, opts.Env, candidate.ID, actor)
 	// store may hold a graph or a v1 work molecule: a relabel until the T7 Molecule intent (typed-store T5a).
 	stop, err := molecule.WorkflowStopReason(beads.GraphMolecule(beads.GraphStore{Store: store}), candidate)
@@ -1409,9 +1437,7 @@ func hookClaimStoppedAdoption(bead beads.Bead, canonicalAssignee string, opts ho
 	if actor == "" {
 		actor = strings.TrimSpace(bead.Assignee)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), hookClaimMutationTimeout)
-	defer cancel()
-	return hookClaimWorkflowStop(ctx, bead, actor, opts, ops, dir, stderr)
+	return hookClaimWorkflowStop(bead, actor, opts, ops, dir, stderr)
 }
 
 // reportHookClaimRejected publishes a bead.claim_rejected event (ADR-0009) when a

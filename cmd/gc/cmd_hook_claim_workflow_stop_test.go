@@ -412,6 +412,140 @@ func (s slowWorkflowStore) Get(id string) (beads.Bead, error) {
 	return s.Store.Get(id)
 }
 
+// gateBudgetStore is what a workflow ancestry read looks like on a store slow
+// enough to spend a whole gate budget: it holds the read until the context the
+// store was opened with is done, then still answers from the ledger. Answering
+// (rather than erroring) keeps the gate's verdict driven by data, so the only
+// thing under test is where the time went.
+type gateBudgetStore struct {
+	beads.Store
+	ctx        context.Context
+	lastReadAt *time.Time
+}
+
+func (s *gateBudgetStore) Get(id string) (beads.Bead, error) {
+	<-s.ctx.Done()
+	b, err := s.Store.Get(id)
+	if now := time.Now(); now.After(*s.lastReadAt) {
+		*s.lastReadAt = now
+	}
+	return b, err
+}
+
+// hookClaimCASObservation is what one claim CAS saw at entry: the bead, its
+// context's state, when this CAS's own budget opened, and when the stop gate's
+// last read completed before it.
+type hookClaimCASObservation struct {
+	beadID         string
+	ctxErr         error
+	budgetOpenedAt time.Time
+	afterGateRead  time.Time
+}
+
+// TestHookClaimStopGateReadsDoNotSpendTheCASBudget pins #9178: a candidate that
+// passes the start fence gets the full mutation budget for its claim CAS,
+// whatever the workflow stop gate — for it, or for earlier candidates — spent
+// on ancestry reads. On a slow store those reads used to exhaust the single
+// context both the gate and the CAS shared, so bd failed the CAS with
+// `timed out after 0s (caller deadline)` (or the tier gave up with the live
+// candidate untried) although no CAS ever ran long.
+func TestHookClaimStopGateReadsDoNotSpendTheCASBudget(t *testing.T) {
+	const budget = 150 * time.Millisecond
+	oldTimeout := hookClaimMutationTimeout
+	hookClaimMutationTimeout = budget
+	t.Cleanup(func() { hookClaimMutationTimeout = oldTimeout })
+
+	// slowGateClaim installs a workflow store whose every gate read stalls for
+	// the gate's whole budget, a CAS that records what its context looked like
+	// at entry (failing with the ctx error the way bd does), and runs one hook
+	// claim.
+	slowGateClaim := func(t *testing.T, f *hookWorkflowStopFixture, opts hookClaimOptions) (cas []hookClaimCASObservation, code int, stdout, stderr string) {
+		t.Helper()
+		var lastGateRead time.Time
+		ops := f.ops()
+		ops.WorkflowStore = func(ctx context.Context, _ string, _ []string, _, _ string) beads.Store {
+			return &gateBudgetStore{Store: f.store, ctx: ctx, lastReadAt: &lastGateRead}
+		}
+		baseClaim := ops.Claim
+		ops.Claim = func(ctx context.Context, dir string, env []string, id, assignee string) (beads.Bead, bool, error) {
+			obs := hookClaimCASObservation{beadID: id, ctxErr: ctx.Err(), afterGateRead: lastGateRead}
+			if deadline, ok := ctx.Deadline(); ok {
+				obs.budgetOpenedAt = deadline.Add(-hookClaimMutationTimeout)
+			}
+			cas = append(cas, obs)
+			if obs.ctxErr != nil {
+				return beads.Bead{}, false, obs.ctxErr
+			}
+			return baseClaim(ctx, dir, env, id, assignee)
+		}
+		ops.EmitClaimFailed = func(string, hookClaimOptions, error) {}
+		var out, errBuf bytes.Buffer
+		code = doHookClaim("query", t.TempDir(), opts, ops, &out, &errBuf)
+		return cas, code, out.String(), errBuf.String()
+	}
+
+	// assertLiveCAS finds the live candidate's CAS entry and requires that it
+	// started on a live context whose budget opened after the gate's last read:
+	// the budget must be the CAS's own, not one the gate had already spent.
+	assertLiveCAS := func(t *testing.T, cas []hookClaimCASObservation, liveID string) {
+		t.Helper()
+		for _, obs := range cas {
+			if obs.beadID != liveID {
+				continue
+			}
+			if obs.ctxErr != nil {
+				t.Fatalf("CAS for %s entered with ctx err %v: the stop gate's reads spent the claim's mutation budget; cas=%+v", liveID, obs.ctxErr, cas)
+			}
+			if obs.budgetOpenedAt.Before(obs.afterGateRead) {
+				t.Fatalf("CAS budget for %s opened at %s, before the gate's last read at %s: gate reads and the CAS must not share a budget; cas=%+v", liveID, obs.budgetOpenedAt, obs.afterGateRead, cas)
+			}
+			return
+		}
+		t.Fatalf("the claim CAS never ran for the live candidate %s; cas=%+v", liveID, cas)
+	}
+
+	claimOpts := hookClaimOptions{
+		Assignee:           "worker-1",
+		IdentityCandidates: []string{"worker-1"},
+		RouteTargets:       []string{"worker"},
+		JSON:               true,
+	}
+	assign := func(t *testing.T, f *hookWorkflowStopFixture, ids ...string) {
+		t.Helper()
+		for _, id := range ids {
+			assignee := "worker-1"
+			if err := f.store.Update(id, beads.UpdateOpts{Assignee: &assignee}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	for _, tier := range []struct {
+		name     string
+		assignee bool
+	}{
+		{name: "routed"},
+		{name: "ready assignment", assignee: true},
+	} {
+		t.Run(tier.name+"/slow gate on the live candidate", func(t *testing.T) {
+			f := newHookWorkflowStopFixture(t)
+			liveRoot := f.root("other run", "")
+			live := f.step("next", liveRoot.ID, nil)
+			if tier.assignee {
+				assign(t, f, live.ID)
+			}
+			f.served = []string{live.ID}
+
+			cas, code, stdout, stderr := slowGateClaim(t, f, claimOpts)
+
+			if code != 0 || !strings.Contains(stdout, live.ID) {
+				t.Fatalf("claim = %d, stdout=%q, want the live step handed out; stderr=%s", code, stdout, stderr)
+			}
+			assertLiveCAS(t, cas, live.ID)
+		})
+	}
+}
+
 // TestHookClaimWorkflowRecheckDoesNotSpendTheLandingWindow pins what the
 // straddle fence measures: when the claim CAS returned, not how long the reads
 // after it took. A CAS that lands inside the claim window plus its reserved
