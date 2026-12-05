@@ -216,8 +216,10 @@ gc agent resume <name> [flags]
 Suspend an agent by setting suspended=true in its durable config.
 
 Suspended agents are skipped by the reconciler — their sessions are not
-started or restarted. Existing sessions continue running but won't be
-replaced if they exit. Use "gc agent resume" to restore.
+started or restarted. The reconciler drains a live session unless it
+still holds open assigned work, and while suspended "gc hook --claim"
+claims nothing: it answers with a drain instead. Use "gc agent resume"
+to restore.
 
 ```
 gc agent suspend <name> [flags]
@@ -264,6 +266,7 @@ gc analyze
 | Subcommand | Description |
 |------------|-------------|
 | [gc analyze reliability](#gc-analyze-reliability) | Correlate session-lifecycle events with model/version/rig |
+| [gc analyze work-record](#gc-analyze-work-record) | Report work-record close-gate coverage across closed beads |
 
 ## gc analyze reliability
 
@@ -298,6 +301,35 @@ gc analyze reliability [flags]
 | `--rig` | string |  | filter to a specific rig |
 | `--since` | string | `7d` | start of the analysis window — duration (1h, 7d) or RFC3339 timestamp |
 | `--until` | string |  | end of the analysis window — duration (0s = now, 30m = 30 minutes ago) or RFC3339 timestamp |
+
+## gc analyze work-record
+
+Work-record scans closed, worker-claimable beads and reports how
+many carry a valid gc.work_outcome (shipped, no-op, blocked, abandoned)
+versus how many are missing one, per the work-record close gate
+(ADR-0009, cmd/gc/work_record_gate.go). Control/structural beads (gc.kind
+workflow roots, scope/run/check/drain steps, etc.) and non-task beads are
+excluded — they are not subject to the gate.
+
+Scope: scans the city (HQ) bead store only; rig stores are not included.
+"Covered" means the bead carries a valid gc.work_outcome value; it does not
+re-check the rest of the close contract (e.g. commits for "shipped").
+
+--limit caps the newest closed rows read before eligibility filtering, so a
+bounded report covers only the gated beads among them; use --limit 0 for an
+exact report.
+
+Read-only: this command never writes beads.
+
+```
+gc analyze work-record [flags]
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--city` | string |  | city directory (default: discover from cwd) |
+| `--json` | bool |  | emit JSON instead of a table |
+| `--limit` | int | `500` | maximum number of closed beads to read before eligibility filtering (0 = scan every closed bead; use 0 for an exact report) |
 
 ## gc bd
 
@@ -2711,7 +2743,7 @@ gc mail
 | [gc mail delete](#gc-mail-delete) | Delete one or more messages (closes the beads) |
 | [gc mail inbox](#gc-mail-inbox) | List unread messages (defaults to your inbox) |
 | [gc mail mark-read](#gc-mail-mark-read) | Mark one or more messages as read |
-| [gc mail mark-unread](#gc-mail-mark-unread) | Mark a message as unread |
+| [gc mail mark-unread](#gc-mail-mark-unread) | Mark one or more messages as unread |
 | [gc mail peek](#gc-mail-peek) | Show a message without marking it as read |
 | [gc mail read](#gc-mail-read) | Read a message and mark it as read |
 | [gc mail reply](#gc-mail-reply) | Reply to a message |
@@ -2833,10 +2865,10 @@ gc mail mark-read <id>... [flags]
 
 ## gc mail mark-unread
 
-Mark a message as unread. The message will appear again in inbox results.
+Mark one or more messages as unread, taking IDs like mark-read. They will appear again in inbox results.
 
 ```
-gc mail mark-unread <id> [flags]
+gc mail mark-unread <id>... [flags]
 ```
 
 | Flag | Type | Default | Description |
@@ -3321,6 +3353,9 @@ Closed order-tracking history is deleted after
 always retaining at least the latest 10 closed tracking beads per order.
 The manual command runs to completion; controller startup and watchdog sweeps
 use bounded cleanup to avoid spending an unbounded tick on stale work.
+--max-delete caps how many closed tracking beads one run deletes; the run then
+exits 0 and the next run continues with what is left. The cap counts
+deletions only; it does not bound how long a run takes.
 
 Use --include-wisps for operator recovery of abandoned order-run wisp
 subtrees whose open descendants are also older than --stale-after. Pass one
@@ -3341,6 +3376,7 @@ gc order sweep-tracking [order ...] [flags]
 | `--confirm` | bool |  | confirm bulk deletion when eligible count &gt; GC_BULK_DELETE_CONFIRM_THRESHOLD (default 20) |
 | `--dry-run` | bool |  | report stale order-tracking and order wisp beads without closing them |
 | `--include-wisps` | bool |  | also close stale order-run wisp subtrees with open descendants |
+| `--max-delete` | int |  | delete at most this many closed order-tracking beads in this run (0 = no limit) |
 | `--quiet` | bool |  | suppress success output |
 | `--stale-after` | duration | `10m0s` | minimum age for an open tracking bead to be closed |
 
@@ -3907,8 +3943,9 @@ recorded config hash is updated to the hash the freshly reloaded
 config produces for it, the matching hash breakdown is refreshed, and
 any already queued config-drift drain for that session is canceled. The
 immediately-following reconcile tick sees no drift and no config-drift
-drains fire. Useful when editing a running city's .gc/settings.json
-without disrupting in-flight work. Sessions whose template no longer
+drains fire. Useful when editing a running city's .claude/settings.json
+without disrupting in-flight work. The .gc/settings.json file is generated
+from the selected settings source. Sessions whose template no longer
 maps to a configured agent are NOT updated; normal orphan/suspended
 drain handles them on the next tick.
 
@@ -4664,7 +4701,10 @@ gc session
 
 Attach to a running session or resume a suspended one.
 
-If the session is active with a live tmux session, reattaches.
+If the session is active with a live runtime session, reattaches: in
+tmux that is the tmux session; on the herdr provider it focuses the
+session's tab and opens herdr's full UI on this terminal, so mouse
+select, copy and link clicks work.
 If the session is not running while the city's controller runs,
 asks the controller to start it (as "gc session wake" does), waits
 up to --wait-timeout for it to run, then attaches; the runtime is
@@ -4673,7 +4713,7 @@ start it (its agent, rig or city is suspended, for one), attach
 exits non-zero with the reason. A session no configured agent runs
 (a provider session) is one the controller never starts, so it is
 resumed here. With no controller running, a suspended session or
-one whose tmux session died is resumed here using the provider's
+one whose runtime session died is resumed here using the provider's
 resume mechanism (if supported) or restarted.
 
 With --no-start, attach only to a running session: a session that
@@ -5079,8 +5119,13 @@ gc session submit mayor "stop and do this instead" --intent interrupt_now
 
 ## gc session suspend
 
-Suspend an active session by stopping its runtime process.
-The session bead persists and can be resumed later.
+Suspend an active session. The session bead persists and can be resumed later.
+
+When a controller manages the city, suspend records an operator hold and
+returns without waiting: the controller stops the runtime process when it
+drains the hold, so the runtime can still be running when the command exits.
+A "gc session wake" before that stop cancels the suspend and the runtime keeps
+running. Without a controller, suspend stops the runtime process itself.
 
 Accepts a session ID (e.g., gc-42) or session alias (e.g., mayor).
 

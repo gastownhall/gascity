@@ -17,6 +17,7 @@ go_test(
     name = "rppcheck_test",
     srcs = [
         "carrier_ops_test.go",
+        "rppcheck_onfirstop_unix_test.go",
         "rppcheck_test.go",
         "testenv_import_test.go",
     ],

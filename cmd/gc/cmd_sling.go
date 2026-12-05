@@ -23,6 +23,7 @@ import (
 	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/formula"
+	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/graphroute"
 	"github.com/gastownhall/gascity/internal/graphv2"
 	"github.com/gastownhall/gascity/internal/opjournal"
@@ -507,7 +508,14 @@ func cmdSlingWithJSON(args []string, isFormula, doNudge, force bool, title strin
 		return fail("session_provider_failed", fmt.Sprintf("gc sling: %v", err))
 	}
 
-	storeDir, store, errCode, errMsg := openSlingStore(cfg, cityPath, beadOrFormula, sourceBead, a)
+	// A formula name is not a bead ID (#9561): with --formula no source bead
+	// names the store, so the root's store follows the target agent instead
+	// of a rig whose prefix happens to match the formula name.
+	storeSource := beadOrFormula
+	if isFormula {
+		storeSource = ""
+	}
+	storeDir, store, errCode, errMsg := openSlingStore(cfg, cityPath, storeSource, sourceBead, a)
 	if errCode != "" {
 		return fail(errCode, errMsg)
 	}
@@ -885,6 +893,13 @@ type cliBranchResolver struct{}
 
 func (cliBranchResolver) DefaultBranch(dir string) string {
 	return defaultBranchFor(dir)
+}
+
+func (cliBranchResolver) BaseRefMissing(dir, ref string) bool {
+	if dir == "" {
+		return false
+	}
+	return git.New(dir).BaseRefMissing(ref)
 }
 
 // cliNotifier implements sling.Notifier using IPC.
@@ -1369,7 +1384,22 @@ func printSourceWorkflowConflict(stderr io.Writer, conflictErr *sourceworkflow.C
 		return
 	}
 	printSourceWorkflowConflictLines(stderr, conflictErr.SourceBeadID, conflictErr.WorkflowIDs,
-		sourceWorkflowCleanupCommand(conflictErr.SourceBeadID, storeRef))
+		sourceWorkflowConflictCleanup(conflictErr, storeRef))
+}
+
+// sourceWorkflowConflictCleanup returns the commands that clear a conflict's
+// blocking roots, joined with "; ". A convoy-tracked root has no
+// gc.source_bead_id, so delete-source cannot see it and it needs `gc workflow
+// delete <root> --force` (the bare delete only previews).
+func sourceWorkflowConflictCleanup(conflictErr *sourceworkflow.ConflictError, storeRef string) string {
+	var cmds []string
+	if conflictErr.HasSourceBeadRoots() {
+		cmds = append(cmds, sourceWorkflowCleanupCommand(conflictErr.SourceBeadID, storeRef))
+	}
+	for _, id := range conflictErr.ConvoyTrackedWorkflowIDs {
+		cmds = append(cmds, shellquote.Join([]string{"gc", "workflow", "delete", id, "--force"}))
+	}
+	return strings.Join(cmds, "; ")
 }
 
 // printSourceWorkflowConflictLines prints what gc sling shows for a source
@@ -2014,10 +2044,12 @@ func deliverSlingNudge(target nudgeTarget, sp runtime.Provider, store, city bead
 		return
 	}
 	// Session observation/handle and the last-nudge-delivered stamp route to the
-	// session coordination-class store (derived from the target's cfg+cityPath); the
-	// queued-nudge enqueue below stays on the passed store (nudges class). Identity
-	// today (cliSessionStore is the identity resolver; a nil target.cfg → identity
-	// too), so byte-identical until a [beads.classes.sessions] relocation lands.
+	// session coordination-class store (derived from the target's cfg+cityPath),
+	// which is identity until a [beads.classes.sessions] relocation lands. The
+	// queued-nudge enqueue below does not use store at all: store is the slung
+	// bead's work store, which may be a rig store, and every reader and closer of
+	// a nudge shadow holds the city store. The zero beads.NudgesStore makes the
+	// enqueue open and own the city nudges-class store itself.
 	sessStore := cliSessionStore(store, target.cfg, target.cityPath)
 	obs, err := workerObserveNudgeTarget(target, sessStore, sp)
 	running := err == nil && obs.Running
@@ -2050,7 +2082,7 @@ func deliverSlingNudge(target nudgeTarget, sp runtime.Provider, store, city bead
 		}
 	}
 
-	if err := enqueueQueuedNudgeWithStore(target.cityPath, cliNudgesStore(store, target.cfg, target.cityPath), newQueuedNudgeWithOptions(target.agent.QualifiedName(), msg, "sling", now, queuedNudgeOptionsFromTarget(target))); err != nil {
+	if err := enqueueQueuedNudgeWithStore(target.cityPath, beads.NudgesStore{}, newQueuedNudgeWithOptions(target.agent.QualifiedName(), msg, "sling", now, queuedNudgeOptionsFromTarget(target))); err != nil {
 		telemetry.RecordNudge(context.Background(), target.agent.QualifiedName(), err)
 		fmt.Fprintf(stderr, "warning: bead routed but nudge failed: %v\n", err) //nolint:errcheck // best-effort
 		return
@@ -2154,7 +2186,7 @@ func dryRunSingle(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, s
 		// ID a real run would attach to or route.
 		previewBeadID := opts.BeadOrFormula
 		if opts.InlineText {
-			previewBeadID = "<new-bead-id>"
+			previewBeadID = sling.NewBeadPreviewID
 		}
 		// A route-only bead gets no formula section: the live run attaches none.
 		if !routeOnly && opts.OnFormula != "" {

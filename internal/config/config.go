@@ -296,6 +296,8 @@ type City struct {
 	Doctor DoctorConfig `toml:"doctor,omitempty"`
 	// Maintenance configures periodic store-maintenance loops.
 	Maintenance MaintenanceConfig `toml:"maintenance,omitempty"`
+	// StalledBeads configures the stalled in_progress bead alarm.
+	StalledBeads StalledBeadsConfig `toml:"stalled_beads,omitempty"`
 	// Services declares workspace-owned HTTP services mounted on the
 	// controller edge under /svc/{name}.
 	Services []Service `toml:"service,omitempty"`
@@ -1199,6 +1201,12 @@ type PackCommandEntry struct {
 	// Script is the path to the script (relative to pack dir).
 	// Supports Go text/template variables: {{.CityRoot}}, {{.ConfigDir}}, etc.
 	Script string `toml:"script" jsonschema:"required"`
+	// NativeHelp opts the command into delegated help: when true,
+	// gc <pack> <command> --help runs the script with exactly "--help" and
+	// shows its stdout, instead of rendering Description and LongDescription.
+	// Set it only when the script's own --help is a safe, side-effect-free
+	// query that exits 0. Default false keeps the static rendering.
+	NativeHelp bool `toml:"native_help,omitempty"`
 }
 
 // PackGlobal defines commands a pack applies to all agents in scope.
@@ -1741,7 +1749,9 @@ type SessionConfig struct {
 	// Provider selects the session backend: "fake", "fail", "subprocess",
 	// "acp", "exec:<script>", "k8s", or "" (default: tmux).
 	Provider string `toml:"provider,omitempty"`
-	// K8s holds Kubernetes-specific settings for the native K8s provider.
+	// K8s holds Kubernetes-specific settings for the native K8s provider. Pods
+	// never inherit the controller's own HOME, PATH, USER, LOGNAME, XDG_*,
+	// GC_HOME or GC_BIN; set one for pods in [workspace.env] or [agent.env].
 	K8s K8sConfig `toml:"k8s,omitempty"`
 	// ACP holds settings for the ACP (Agent Client Protocol) session provider.
 	ACP ACPSessionConfig `toml:"acp,omitempty"`
@@ -1800,6 +1810,11 @@ type SessionConfig struct {
 	// deprecated and ignored under the v2 reconciler, whose work ladder
 	// replaces it.
 	ClaimHolderStallTimeout string `toml:"claim_holder_stall_timeout,omitempty"`
+	// EscalationTo is the mail address that receives one escalation per
+	// continuous stall episode (the stalled in_progress bead alarm). Optional:
+	// when empty the alarm is log-only and nothing is sent. It is never
+	// defaulted to a role.
+	EscalationTo string `toml:"escalation_to,omitempty"`
 	// Socket specifies the tmux socket name for per-city isolation.
 	// When set, tmux commands connect to a dedicated server: "tmux -L
 	// <socket>" normally, or "tmux -S <path>" with the path pinned from
@@ -1850,6 +1865,12 @@ func durationFloorOr(raw string, def, floor time.Duration) time.Duration {
 		return floor
 	}
 	return d
+}
+
+// EscalationRecipient returns the configured escalation address with
+// surrounding whitespace removed, or "" when unset (log-only mode).
+func (s *SessionConfig) EscalationRecipient() string {
+	return strings.TrimSpace(s.EscalationTo)
 }
 
 // SetupTimeoutDuration returns the setup timeout as a time.Duration.
@@ -2015,7 +2036,9 @@ func (a *ACPSessionConfig) OutputBufferLinesOrDefault() int {
 	return a.OutputBufferLines
 }
 
-// K8sConfig holds native K8s session provider settings.
+// K8sConfig holds native K8s session provider settings; identity fields
+// run_as_user, run_as_group, and fs_group cannot be combined with LINUX_USERNAME,
+// including through GC_K8S_* environment overrides.
 // Env vars (GC_K8S_*) override TOML values.
 type K8sConfig struct {
 	// Namespace is the K8s namespace for agent pods. Default: "gc".
@@ -2024,6 +2047,19 @@ type K8sConfig struct {
 	Image string `toml:"image,omitempty"`
 	// Context is the kubectl/kubeconfig context. Default: current.
 	Context string `toml:"context,omitempty"`
+	// RunAsUser is an optional numeric UID for generated agent pods. When unset,
+	// Kubernetes admission may assign a UID; otherwise the image's numeric
+	// non-root fallback is used. Gas City does not allocate UIDs.
+	RunAsUser *int64 `toml:"run_as_user,omitempty"`
+	// RunAsGroup is an optional primary GID for generated agent pods. When unset,
+	// the image or cluster policy supplies the group identity. For a nonzero
+	// value, generated pods also join supplementary group 0 so image-layer HOME
+	// and prebaked workspace paths remain writable without changing the primary
+	// GID.
+	RunAsGroup *int64 `toml:"run_as_group,omitempty"`
+	// FSGroup is an optional supplemental filesystem GID. It lets kubelet make
+	// mounted workspace volumes writable by the pod's non-root identity.
+	FSGroup *int64 `toml:"fs_group,omitempty"`
 	// CPURequest is the pod CPU request. Default: "500m".
 	CPURequest string `toml:"cpu_request,omitempty" jsonschema:"default=500m"`
 	// MemRequest is the pod memory request. Default: "1Gi".
@@ -2035,6 +2071,25 @@ type K8sConfig struct {
 	// Prebaked skips init container staging and EmptyDir volumes when true.
 	// Use with images built by `gc build-image` that have city content baked in.
 	Prebaked bool `toml:"prebaked,omitempty"`
+	// SecretEnv projects Kubernetes Secret keys into named container env vars.
+	// A non-empty list replaces the default GITHUB_TOKEN projection.
+	SecretEnv []K8sSecretEnv `toml:"secret_env,omitempty"`
+	// SecretMounts mounts Kubernetes Secrets read-only into the agent container.
+	// A non-empty list replaces the default claude-credentials mount.
+	SecretMounts []K8sSecretMount `toml:"secret_mounts,omitempty"`
+}
+
+// K8sSecretEnv describes a Secret key projected into a container environment variable.
+type K8sSecretEnv struct {
+	Name   string `toml:"name" jsonschema:"required"`
+	Secret string `toml:"secret" jsonschema:"required"`
+	Key    string `toml:"key" jsonschema:"required"`
+}
+
+// K8sSecretMount describes a Secret mounted read-only into an agent container.
+type K8sSecretMount struct {
+	Secret    string `toml:"secret" jsonschema:"required"`
+	MountPath string `toml:"mount_path" jsonschema:"required"`
 }
 
 // MailConfig holds mail provider settings.
@@ -2887,6 +2942,83 @@ func (d DoltMaintenance) IntervalOrDefault() time.Duration {
 // when unset or unparseable.
 func (d DoltMaintenance) GCTimeoutOrDefault() time.Duration {
 	return durationOr(d.GCTimeout, 10*time.Minute)
+}
+
+// StalledBeadsConfig configures the stalled in_progress bead alarm: how long
+// an in_progress bead may sit without its updated_at advancing before it is
+// stalled. The recipient of the alarm is [session].escalation_to.
+type StalledBeadsConfig struct {
+	// Thresholds maps a priority label ("P0", "P1", ...) to the stall
+	// threshold for in_progress beads of that priority. Duration strings
+	// (e.g., "90m"). Entries override the built-in defaults of P0=2h, P1=6h,
+	// P2=24h and P3=72h. Labels run P0 through P4, and one priority may be
+	// named once: "P1" together with "p1", or "P7", is rejected.
+	Thresholds map[string]string `toml:"thresholds,omitempty"`
+	// FallbackThreshold is the stall threshold for a bead whose priority has
+	// no entry (unset, or P4 and below). Duration string. Defaults to "24h".
+	FallbackThreshold string `toml:"fallback_threshold,omitempty" jsonschema:"default=24h"`
+}
+
+var stalledBeadPriorityKey = regexp.MustCompile(`^[Pp]([0-9]+)$`)
+
+// stalledBeadMaxPriority is the lowest priority a [stalled_beads] threshold
+// key may name; bead priorities run P0 through P4.
+const stalledBeadMaxPriority = 4
+
+// Overrides parses the configured thresholds into per-priority durations and
+// the fallback duration (0 when unset). An unknown priority label or a
+// duration that does not parse as positive, a priority above P4, or two keys
+// that name the same priority ("P1" and "p1") is an error naming the
+// offending key; ValidateDurations reports the same errors at load time.
+func (c StalledBeadsConfig) Overrides() (map[int]time.Duration, time.Duration, error) {
+	parse := func(field, raw string) (time.Duration, error) {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return 0, fmt.Errorf("[stalled_beads] %s = %q is not a valid duration: %w", field, raw, err)
+		}
+		if d <= 0 {
+			return 0, fmt.Errorf("[stalled_beads] %s = %q must be a positive duration", field, raw)
+		}
+		return d, nil
+	}
+	keys := make([]string, 0, len(c.Thresholds))
+	for k := range c.Thresholds {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	byPriority := make(map[int]time.Duration, len(keys))
+	keyFor := make(map[int]string, len(keys))
+	for _, k := range keys {
+		m := stalledBeadPriorityKey.FindStringSubmatch(k)
+		if m == nil {
+			return nil, 0, fmt.Errorf("[stalled_beads] thresholds key %q is not a priority label such as \"P0\"", k)
+		}
+		priority, err := strconv.Atoi(m[1])
+		if err != nil {
+			return nil, 0, fmt.Errorf("[stalled_beads] thresholds key %q: %w", k, err)
+		}
+		if priority > stalledBeadMaxPriority {
+			return nil, 0, fmt.Errorf("[stalled_beads] thresholds key %q names a priority above P%d", k, stalledBeadMaxPriority)
+		}
+		if first, dup := keyFor[priority]; dup {
+			return nil, 0, fmt.Errorf("[stalled_beads] thresholds key %q duplicates key %q: both name P%d", k, first, priority)
+		}
+		keyFor[priority] = k
+		d, err := parse("thresholds."+k, c.Thresholds[k])
+		if err != nil {
+			return nil, 0, err
+		}
+		byPriority[priority] = d
+	}
+	var fallback time.Duration
+	if c.FallbackThreshold != "" {
+		d, err := parse("fallback_threshold", c.FallbackThreshold)
+		if err != nil {
+			return nil, 0, err
+		}
+		fallback = d
+	}
+	return byPriority, fallback, nil
 }
 
 // DaemonConfig holds controller daemon settings.
@@ -4282,7 +4414,9 @@ type agentKey struct{ dir, name string }
 
 // InjectImplicitAgents adds implicit agent entries for configured providers
 // that lack an explicit [[agent]] entry, enabling auto-materialization of
-// sling targets without requiring manual agent declarations.
+// sling targets without requiring manual agent declarations. Implicit agents
+// carry no prompt_template: gc prime selects their builtin worker prompt as it
+// does for any agent without one.
 func InjectImplicitAgents(cfg *City) {
 	// Build set of existing agent keys (dir, name).
 	existing := make(map[agentKey]bool, len(cfg.Agents))
@@ -4299,15 +4433,6 @@ func InjectImplicitAgents(cfg *City) {
 	// then any custom providers in sorted order.
 	providers := configuredProviderOrder(configured)
 
-	// Implicit agents default to the core pack's pool-worker prompt when
-	// the core pack is composed (it resolves from the user-global cache,
-	// so the path is absolute). Without core the template stays empty and
-	// prompt rendering falls back to the embedded baseline.
-	promptTemplate := ""
-	if coreDir := cfg.PackDirByName("core"); coreDir != "" {
-		promptTemplate = filepath.Join(coreDir, "assets", "prompts", "pool-worker.template.md")
-	}
-
 	slingFormula := cfg.AgentDefaults.DefaultSlingFormula
 	if slingFormula == "" {
 		slingFormula = "mol-do-work"
@@ -4321,7 +4446,6 @@ func InjectImplicitAgents(cfg *City) {
 		cfg.Agents = append(cfg.Agents, Agent{
 			Name:                name,
 			Provider:            name,
-			PromptTemplate:      promptTemplate,
 			DefaultSlingFormula: &slingFormula,
 			Implicit:            true,
 		})
@@ -4337,7 +4461,6 @@ func InjectImplicitAgents(cfg *City) {
 				Name:                name,
 				Dir:                 rig.Name,
 				Provider:            name,
-				PromptTemplate:      promptTemplate,
 				DefaultSlingFormula: &slingFormula,
 				Implicit:            true,
 			})
