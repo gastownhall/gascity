@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"strconv"
 	"strings"
 )
 
@@ -82,10 +85,15 @@ var managedDoltDataDirMismatchFn = managedDoltDataDirMismatch
 // bound to this city's port is serving a DIFFERENT data directory than gc
 // expects — i.e. a foreign/"squatter" Dolt has taken the port.
 //
+// When no live managed port resolves because the managed record is stale (its
+// server died), the port the record last named is probed instead, provided
+// something listens there (see recordedManagedDoltProbePort).
+//
 // It returns true ONLY on a confirmed mismatch: a successful @@datadir read
 // whose value differs from the expected ${cityPath}/.beads/dolt. Any inability
-// to determine identity (not a bd-store city, no resolvable managed port, query
-// error, unparseable result) returns false — failing OPEN so a transient SQL
+// to determine identity (not a bd-store city, no live or recorded managed port,
+// nothing listening on the recorded port, query error, unparseable result)
+// returns false — failing OPEN so a transient SQL
 // hiccup never wedges the fleet. Genuine store-unreachability is already handled
 // by the demand-read error path (storeQueryPartial); this check covers the case
 // the partial path cannot see: a *successful* read of the *wrong* store.
@@ -107,9 +115,55 @@ func managedDoltDataDirMismatch(ctx context.Context, cityPath string, stderr io.
 	}
 	port := strings.TrimSpace(currentResolvableManagedDoltPort(cityPath))
 	if port == "" {
-		return false
+		// The managed record is stale (its server died), which is exactly when
+		// a squatter can take the port: probe whatever answers on the port the
+		// record last named. A vacant port is skipped, since demand reads
+		// against it fail as errors the partial-read path already refuses to
+		// drain on. The dial never binds, so it cannot steal the port from a
+		// concurrent managed start.
+		port = recordedManagedDoltProbePort(cityPath, layout, stderr)
+		if port == "" || !doltPortReachable(port) {
+			return false
+		}
 	}
 	return managedDoltDataDirMismatchForConn(ctx, layout.DataDir, port, stderr)
+}
+
+// recordedManagedDoltProbePort returns the port a managed runtime record last
+// named for layout's data dir, whether or not its server is still alive: the
+// published hint (present only for a gc-owned lifecycle), else the provider
+// record. It returns "" when neither names a port in 1-65535 for this data
+// dir. It never scans for a next-available port and never writes state.
+func recordedManagedDoltProbePort(cityPath string, layout managedDoltRuntimeLayout, stderr io.Writer) string {
+	hint, found, err := readPublishedDoltRuntimeStateHint(cityPath)
+	if err != nil && stderr != nil {
+		fmt.Fprintf(stderr, "managed dolt identity probe: %v\n", err) //nolint:errcheck // best-effort stderr
+	}
+	if found && recordedManagedDoltStateNamesDataDir(hint, layout.DataDir) {
+		return strconv.Itoa(hint.Port)
+	}
+	state, err := readDoltRuntimeStateFile(providerManagedDoltStatePath(cityPath))
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) && stderr != nil {
+			fmt.Fprintf(stderr, "managed dolt identity probe: read provider state: %v\n", err) //nolint:errcheck // best-effort stderr
+		}
+		return ""
+	}
+	if recordedManagedDoltStateNamesDataDir(state, layout.DataDir) {
+		return strconv.Itoa(state.Port)
+	}
+	return ""
+}
+
+// recordedManagedDoltStateNamesDataDir reports whether state records a valid
+// port for dataDir. An empty recorded data dir counts as the managed one, as
+// in repairedManagedDoltRuntimeState.
+func recordedManagedDoltStateNamesDataDir(state doltRuntimeState, dataDir string) bool {
+	if state.Port < 1 || state.Port > 65535 {
+		return false
+	}
+	recorded := strings.TrimSpace(state.DataDir)
+	return recorded == "" || samePath(recorded, dataDir)
 }
 
 // managedDoltDataDirMismatchForConn is the seam-backed core: it reads the live
