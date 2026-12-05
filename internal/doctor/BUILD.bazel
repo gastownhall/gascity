@@ -48,6 +48,7 @@ go_library(
         "pre_start_scripts_check.go",
         "proxied_provider.go",
         "select.go",
+        "session_registry.go",
         "skill_checks.go",
         "skill_dangling_sink_check.go",
         "stale_local_pack_dir_check.go",
@@ -139,6 +140,7 @@ go_test(
         "checks_rig_worktrees_test.go",
         "checks_semantic_test.go",
         "checks_service_secrets_test.go",
+        "checks_session_registry_test.go",
         "checks_ssh_keepalive_test.go",
         "checks_supervisor_binary_test.go",
         "checks_supervisor_http_test.go",
@@ -165,6 +167,7 @@ go_test(
     data = glob(["testdata/**"]),
     embed = [":doctor"],
     deps = [
+        "//internal/agent",
         "//internal/beads",
         "//internal/beads/beadstest",
         "//internal/beads/contract",

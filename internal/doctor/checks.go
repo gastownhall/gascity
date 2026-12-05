@@ -472,23 +472,6 @@ func (c *BinaryCheck) Fix(_ *CheckContext) error { return nil }
 
 // --- Session checks (skipped when controller is running) ---
 
-// SessionRegistry reads the open session rows from the store the city keeps
-// its sessions in and returns each row's runtime session name mapped to the
-// qualified name of the agent it runs. It leaves out a row whose agent or
-// named session is no longer configured, so that row's runtime stays an
-// orphan. The runtime names a pool instance or a bead-named session after its
-// session row, not after agent.SessionNameFor, so the session checks read the
-// registry to know which running sessions the city accounts for. A nil
-// SessionRegistry knows only the agent.SessionNameFor names.
-type SessionRegistry func() (map[string]string, error)
-
-func (r SessionRegistry) read() (map[string]string, error) {
-	if r == nil {
-		return nil, nil
-	}
-	return r()
-}
-
 // AgentSessionsCheck verifies non-suspended agents have running sessions.
 type AgentSessionsCheck struct {
 	cfg             *config.City
@@ -511,10 +494,10 @@ func (c *AgentSessionsCheck) Name() string { return "agent-sessions" }
 // Run checks that each non-suspended agent has a running session.
 func (c *AgentSessionsCheck) Run(_ *CheckContext) *CheckResult {
 	r := &CheckResult{Name: c.Name()}
-	registered, err := c.registry.read()
+	registered, err := readSessionRegistry(c.registry)
 	if err != nil {
-		r.Status = StatusWarning
-		r.Message = fmt.Sprintf("cannot tell which agents have sessions: reading the session registry: %v", err)
+		r.Status = StatusError
+		r.Message = fmt.Sprintf("cannot tell which agents have sessions: %v", err)
 		return r
 	}
 	byAgent := make(map[string][]string)
@@ -672,11 +655,12 @@ func NewOrphanSessionsCheck(cfg *config.City, cityName, sessionTemplate string, 
 // configured agent's agent.SessionNameFor name and each open registry row's
 // session name. It reads the registry afresh, so a caller that lists the
 // running sessions first never takes a session whose row was written meanwhile
-// for an orphan.
+// for an orphan; a registry that is nil or unreadable is an error, never a
+// legacy-names-only set.
 func (c *OrphanSessionsCheck) expectedSessions() (map[string]bool, error) {
-	registered, err := c.registry.read()
+	registered, err := readSessionRegistry(c.registry)
 	if err != nil {
-		return nil, fmt.Errorf("reading the session registry: %w", err)
+		return nil, err
 	}
 	expected := make(map[string]bool, len(c.cfg.Agents)+len(registered))
 	for _, a := range c.cfg.Agents {
@@ -707,8 +691,9 @@ func (c *OrphanSessionsCheck) Run(_ *CheckContext) *CheckResult {
 
 	expected, registryErr := c.expectedSessions()
 	if registryErr != nil {
-		r.Status = StatusWarning
+		r.Status = StatusError
 		r.Message = fmt.Sprintf("cannot tell which sessions are orphaned: %v", registryErr)
+		r.FixHint = "orphan detection needs the readable session store; gc doctor --fix will stop nothing until it is"
 		return r
 	}
 
@@ -746,9 +731,10 @@ func (c *OrphanSessionsCheck) CanFix() bool { return true }
 // (GH#5742): the controller's own health patrol already reconciles orphan
 // sessions, and an uncoordinated Stop here would race it. Like
 // ZombieSessionsCheck.Fix, it stops through runtime.StopForCleanup, so an
-// orphan whose tmux server died after the listing counts as removed. It stops
-// nothing when the session registry cannot be read: every bead-named session
-// would otherwise look orphaned.
+// orphan whose tmux server died after the listing counts as removed. It
+// refuses and stops nothing while the session registry is nil or cannot be
+// read: every bead-named session would otherwise look orphaned against the
+// agent.SessionNameFor names alone.
 func (c *OrphanSessionsCheck) Fix(ctx *CheckContext) error {
 	if IsControllerRunning(ctx.CityPath) {
 		return errControllerRunningFixSkipped
@@ -763,7 +749,7 @@ func (c *OrphanSessionsCheck) Fix(ctx *CheckContext) error {
 	}
 	expected, err := c.expectedSessions()
 	if err != nil {
-		return fmt.Errorf("stopping no session: %w", err)
+		return fmt.Errorf("refusing to stop sessions: %w", err)
 	}
 	for _, s := range running {
 		if !expected[s] {
