@@ -8,9 +8,12 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // damageSQLiteBindingPages applies issue #9231's damage pattern to the binding
@@ -253,4 +256,49 @@ func TestNoQuickCheckOutsideControllerBoot(t *testing.T) {
 			t.Fatalf("the stale state ran the page probe %d time(s)", got)
 		}
 	})
+}
+
+// TestNewCityRuntimeRefusesACorruptBindingFast is #9231's AC-2: the runtime
+// the supervisor builds under `building_city_runtime` — the same constructor
+// `gc start --foreground` uses — refuses a corrupt binding at the storage
+// gate, with the gate's own standing refusal, instead of building a city whose
+// best-effort reads fail quietly until the startup watchdog. The supervisor's
+// existing init-failure wiring turns that error into `init_failed` at once, so
+// `gc start` exits non-zero well inside start_ready_timeout; what is new here
+// is only that the runtime fails, and how fast.
+func TestNewCityRuntimeRefusesACorruptBindingFast(t *testing.T) {
+	disableManagedDoltRecoveryForTest(t)
+	t.Setenv("GC_BEADS", "bd")
+	stubManagedDoltStoreOpeners(t)
+
+	request, _ := corruptConvergedBinding(t)
+	sp := runtime.NewFake()
+
+	started := time.Now()
+	_, err := newCityRuntime(CityRuntimeParams{
+		CityPath: request.CityPath,
+		CityName: "test-city",
+		Cfg:      request.Cfg,
+		SP:       sp,
+		BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+			return DesiredStateResult{State: map[string]TemplateParams{}}
+		},
+		Dops:   newDrainOps(sp),
+		Rec:    events.NewFake(),
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	})
+	elapsed := time.Since(started)
+	if err == nil {
+		t.Fatal("the city runtime built on a corrupt binding")
+	}
+	if !strings.Contains(err.Error(), "gc storage snapshot restore") {
+		t.Fatalf("the runtime's refusal does not name the restore command: %v", err)
+	}
+	if isTransientStorageGateFault(err) {
+		t.Fatalf("the runtime's refusal is a transient fault the start would retry: %v", err)
+	}
+	if elapsed > 60*time.Second {
+		t.Fatalf("the refusal took %s; want it well inside the 5m startup timeout", elapsed)
+	}
 }
