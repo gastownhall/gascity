@@ -591,6 +591,20 @@ fi
 # ancestry_fault makes the commit_is_ancestor probe report a non-ancestor
 # (not_descendant), fail (probe_failure) or return a non-count (non_numeric).
 ancestry_fault=""
+# Fault variants of the pre-reset same-count UPDATE race: diff_fault makes the
+# flatten-window DOLT_DIFF from the pre-reset HEAD report a modified row
+# (modified) or fail (probe_failure).
+diff_fault=""
+case "$mode" in
+  writer_race_before_flatten_same_count_update_flatten_modified)
+    mode="writer_race_before_flatten_same_count_update"
+    diff_fault="modified"
+    ;;
+  writer_race_before_flatten_same_count_update_diff_probe_failure)
+    mode="writer_race_before_flatten_same_count_update"
+    diff_fault="probe_failure"
+    ;;
+esac
 count_file="${GC_FAKE_DOLT_COUNT_FILE:-}"
 state_file="${GC_FAKE_DOLT_STATE_FILE:-}"
 hash_state_file="${GC_FAKE_DOLT_HASH_STATE_FILE:-}"
@@ -1513,8 +1527,14 @@ case "$query" in
         # The writer's committed UPDATE landed before the reset, so the
         # flatten commit absorbed it: diffed from the pre-flight snapshot the
         # table shows that one modified row, while diffed from the pre-reset
-        # writer HEAD the flatten changed nothing.
-        case "$query" in
+        # writer HEAD the flatten changed nothing (unless diff_fault says the
+        # flatten itself rewrote a row or the probe fails).
+        case "$diff_fault:$query" in
+          probe_failure:*)
+            printf 'flatten-window diff unavailable\n' >&2
+            exit 58
+            ;;
+          modified:*) print_cell 1 ;;
           *"'writercommit'"*) print_cell 0 ;;
           *) print_cell 1 ;;
         esac
@@ -3249,6 +3269,56 @@ func TestCompactScriptDefersWriterUpdateCommittedBeforeFlatten(t *testing.T) {
 	pendingGC := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-pending-gc", "beads")
 	if compactedFrom := compactMarkerValue(t, pendingGC, "compacted_from_head"); compactedFrom != "writercommit" {
 		t.Fatalf("pending-GC marker should record the pre-reset writer HEAD as the compaction source, got %q", compactedFrom)
+	}
+}
+
+// ga-daywc4 (#6245): a HEAD-proven writer race does not by itself explain
+// same-count hash drift. When the flatten-window proof finds a removed or
+// modified row in DOLT_DIFF(P, flatten_head), or the diff probe fails, the run
+// quarantines with the unchanged reason and evidence, and the log names the
+// table whose proof failed.
+func TestCompactScriptQuarantinesWriterRaceWhenFlattenWindowProofFails(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode string
+	}{
+		{"post_verify_race_modified_row", "writer_race_same_count_hash_drift_diff_fails"},
+		{"pre_reset_race_flatten_modified_row", "writer_race_before_flatten_same_count_update_flatten_modified"},
+		{"pre_reset_race_diff_probe_fails", "writer_race_before_flatten_same_count_update_diff_probe_failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newCompactScriptFixture(t)
+			out, err := fixture.run(t, tc.mode, "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+			if err == nil {
+				t.Fatalf("compact succeeded despite a failed flatten-window proof:\n%s", out)
+			}
+			if !strings.Contains(out, "writer race detected during flatten") ||
+				!strings.Contains(out, "flatten-window proof failed for table=beads") {
+				t.Fatalf("output must name the table whose flatten-window proof failed:\n%s", out)
+			}
+			if strings.Contains(out, "deferring, will retry next run") {
+				t.Fatalf("a failed flatten-window proof must not defer:\n%s", out)
+			}
+			logData, readErr := os.ReadFile(fixture.doltLog)
+			if readErr != nil {
+				t.Fatalf("read dolt log: %v", readErr)
+			}
+			if strings.Contains(string(logData), "DOLT_GC") {
+				t.Fatalf("a failed flatten-window proof must block full GC:\n%s", logData)
+			}
+			marker := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-quarantine", "beads")
+			if _, statErr := os.Stat(marker); statErr != nil {
+				t.Fatalf("a failed flatten-window proof should write a quarantine marker: %v", statErr)
+			}
+			assertCompactMarkerHasEvidence(t, marker,
+				"reason=post-flatten table value hash changed without row-count increase",
+				"integrity_table_drift=table=beads,before_rows=10,after_rows=10,before_hash=hash-beads-before,after_hash=hash-beads-after-writer,category=same_row_count_hash_drift",
+			)
+			pendingGC := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-pending-gc", "beads")
+			if _, statErr := os.Stat(pendingGC); !os.IsNotExist(statErr) {
+				t.Fatalf("a failed flatten-window proof must not write a pending-GC marker; stat=%v", statErr)
+			}
+		})
 	}
 }
 
