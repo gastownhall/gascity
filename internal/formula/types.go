@@ -1193,6 +1193,9 @@ const (
 	opStepType            = "op"
 )
 
+// Compile-only contract seam for the stalled-episode parity RED test.
+const stalledBeadEpisodeStepType = ""
+
 // sessionVerbs names the session verbs that create a session row.
 const sessionVerbs = "gc session new, POST /v0/city/{cityName}/sessions"
 
