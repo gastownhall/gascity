@@ -2397,6 +2397,166 @@ func TestOrderTrackingSweepWatchdogSkipsTrackingOfAnInFlightDispatch(t *testing.
 	}
 }
 
+// TestOrderTrackingSweepWatchdogClosesTrackingOfAFinishedDispatch guards the
+// other side of the in-flight skip: a dispatch that has finished owns
+// nothing, so the tracking bead its own close failed to close — a transient
+// CloseAll conflict outliving the dispatch's bounded retries — is still
+// recovered by the watchdog at the stale window, exactly as before the skip
+// existed. The run's ID must leave the in-flight set when its goroutine
+// returns, including when the exec panics and runDispatchGuarded recovers it
+// (PR #9195).
+func TestOrderTrackingSweepWatchdogClosesTrackingOfAFinishedDispatch(t *testing.T) {
+	for _, pass := range staleWatchdogPasses {
+		t.Run(pass.name, func(t *testing.T) {
+			base := beads.NewMemStore()
+			// Enough failures to outlive every one of the dispatch's own
+			// bounded close attempts; disarmed once the dispatch is done so
+			// the watchdog's close goes through.
+			store := &flakyCloseAllStore{Store: base, failuresRemaining: 32}
+			release := make(chan struct{})
+			execStarted := make(chan struct{})
+			var startedOnce sync.Once
+			execRun := func(context.Context, string, string, []string) ([]byte, error) {
+				startedOnce.Do(func() { close(execStarted) })
+				<-release
+				return []byte("ok\n"), nil
+			}
+			aa := []orders.Order{{
+				Name:     "flaky-close",
+				Trigger:  "cooldown",
+				Interval: "10s",
+				Timeout:  "1m",
+				Exec:     "scripts/flaky.sh",
+			}}
+			ad := buildOrderDispatcherFromListExec(aa, store, nil, execRun, nil)
+			if ad == nil {
+				t.Fatal("expected non-nil dispatcher")
+			}
+			mad := ad.(*memoryOrderDispatcher)
+			cityPath := t.TempDir()
+			ctx := context.Background()
+			ad.dispatch(ctx, cityPath, time.Now())
+			awaitClose(t, execStarted, "the dispatch's exec starting")
+
+			running := trackingBeads(t, base, "order-run:flaky-close")
+			if len(running) != 1 {
+				t.Fatalf("tracking beads after the dispatch = %d, want 1", len(running))
+			}
+			trackingID := running[0].ID
+
+			close(release)
+			drainCtx, drainCancel := context.WithTimeout(ctx, 10*time.Second)
+			defer drainCancel()
+			if !ad.drain(drainCtx) {
+				t.Fatal("the finished dispatch did not drain")
+			}
+
+			got, err := base.Get(trackingID)
+			if err != nil {
+				t.Fatalf("Get(%s): %v", trackingID, err)
+			}
+			if got.Status == "closed" {
+				t.Fatalf("fixture setup: tracking bead %s closed by its dispatch despite the armed store", trackingID)
+			}
+			if mad.runInFlight(trackingID) {
+				t.Fatalf("runInFlight(%s) = true after the dispatch finished, want the ID released", trackingID)
+			}
+
+			store.failuresRemaining = 0
+			stale := got.CreatedAt.Add(orderTrackingSweepWatchdogStaleAfter + time.Second)
+			runStaleWatchdogPass(&CityRuntime{
+				cityPath:            cityPath,
+				cityName:            "test-city",
+				cfg:                 &config.City{Workspace: config.Workspace{Name: "test-city"}},
+				standaloneCityStore: store,
+				stdout:              io.Discard,
+				stderr:              io.Discard,
+				logPrefix:           "gc test",
+				od:                  ad,
+			}, pass.read, stale)
+
+			got, err = base.Get(trackingID)
+			if err != nil {
+				t.Fatalf("Get(%s) after the watchdog pass: %v", trackingID, err)
+			}
+			if got.Status != "closed" {
+				t.Errorf("tracking bead %s of the finished dispatch = %q after the watchdog pass, want closed", trackingID, got.Status)
+			}
+			if by := got.Metadata["order_tracking_sweep_by"]; by != orderTrackingWatchdogMetadataInitiator {
+				t.Errorf("order_tracking_sweep_by = %q, want %q", by, orderTrackingWatchdogMetadataInitiator)
+			}
+		})
+	}
+
+	// The panic variant: a panicking exec unwinds dispatchOne's defers — the
+	// tracking-bead close attempt and the in-flight ID release — before
+	// runDispatchGuarded recovers, so the run's ID is released and the drain
+	// completes even though the dispatch never returned normally.
+	t.Run("panic releases the in-flight id", func(t *testing.T) {
+		base := beads.NewMemStore()
+		store := &flakyCloseAllStore{Store: base, failuresRemaining: 32}
+		execStarted := make(chan struct{})
+		var startedOnce sync.Once
+		execRun := func(context.Context, string, string, []string) ([]byte, error) {
+			startedOnce.Do(func() { close(execStarted) })
+			panic("exec boom")
+		}
+		aa := []orders.Order{{
+			Name:     "panicking-exec",
+			Trigger:  "cooldown",
+			Interval: "10s",
+			Timeout:  "1m",
+			Exec:     "scripts/panic.sh",
+		}}
+		ad := buildOrderDispatcherFromListExec(aa, store, nil, execRun, nil)
+		if ad == nil {
+			t.Fatal("expected non-nil dispatcher")
+		}
+		mad := ad.(*memoryOrderDispatcher)
+		cityPath := t.TempDir()
+		ad.dispatch(context.Background(), cityPath, time.Now())
+		awaitClose(t, execStarted, "the panicking exec starting")
+
+		running := trackingBeads(t, base, "order-run:panicking-exec")
+		if len(running) != 1 {
+			t.Fatalf("tracking beads after the dispatch = %d, want 1", len(running))
+		}
+		trackingID := running[0].ID
+
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer drainCancel()
+		if !ad.drain(drainCtx) {
+			t.Fatal("drain after the recovered exec panic returned false, want the goroutine to have finished")
+		}
+		if mad.runInFlight(trackingID) {
+			t.Fatalf("runInFlight(%s) = true after the recovered panic, want the ID released", trackingID)
+		}
+
+		// The panic left the bead open (the armed store failed its close);
+		// the watchdog recovers it as an ordinary stale bead.
+		store.failuresRemaining = 0
+		stale := time.Now().Add(orderTrackingSweepWatchdogStaleAfter + time.Second)
+		cr := &CityRuntime{
+			cityPath:            cityPath,
+			cityName:            "test-city",
+			cfg:                 &config.City{Workspace: config.Workspace{Name: "test-city"}},
+			standaloneCityStore: store,
+			stdout:              io.Discard,
+			stderr:              io.Discard,
+			logPrefix:           "gc test",
+			od:                  ad,
+		}
+		cr.runOrderTrackingSweepWatchdog(cr.cfg, stale)
+		got, err := base.Get(trackingID)
+		if err != nil {
+			t.Fatalf("Get(%s) after the watchdog pass: %v", trackingID, err)
+		}
+		if got.Status != "closed" {
+			t.Errorf("tracking bead %s of the panicked dispatch = %q after the watchdog pass, want closed", trackingID, got.Status)
+		}
+	})
+}
+
 // policyWrappedPrimedCache builds the production controller store stack: a
 // bead-policy wrapper over a CachingStore fully primed to its live snapshot.
 // Order-tracking beads the dispatcher writes through its uncached handle land
