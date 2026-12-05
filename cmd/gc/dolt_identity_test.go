@@ -233,3 +233,51 @@ func TestStoreIdentityHoldProbesStaleRecordedPort(t *testing.T) {
 		t.Fatalf("identity probed ports = %v, want [%d]", got, port)
 	}
 }
+
+// TestStoreIdentityHoldStaleRecordedPortFailsOpen pins that the stale-record
+// fallback keeps the guard's fail-open policy: a vacant recorded port is never
+// probed, and a probe error never holds.
+func TestStoreIdentityHoldStaleRecordedPortFailsOpen(t *testing.T) {
+	t.Run("no listener on the recorded port", func(t *testing.T) {
+		ln := listenOnRandomPort(t)
+		port := ln.Addr().(*net.TCPAddr).Port
+		if err := ln.Close(); err != nil {
+			t.Fatalf("close listener: %v", err)
+		}
+		cityPath := staleProviderRecordCity(t, port, "")
+		probed := stubServingDataDir(t, "/private/tmp/rig/.beads/dolt", nil)
+
+		if storeIdentityHold(context.Background(), cityPath, true, io.Discard) {
+			t.Fatal("storeIdentityHold = true, want false with nothing on the recorded port")
+		}
+		if got := probed(); len(got) != 0 {
+			t.Fatalf("identity probed ports = %v, want no probe of a vacant port", got)
+		}
+	})
+	t.Run("identity probe errors", func(t *testing.T) {
+		ln := listenOnRandomPort(t)
+		port := ln.Addr().(*net.TCPAddr).Port
+		cityPath := staleProviderRecordCity(t, port, "")
+		probed := stubServingDataDir(t, "", errors.New("connection reset"))
+
+		if storeIdentityHold(context.Background(), cityPath, true, io.Discard) {
+			t.Fatal("storeIdentityHold = true, want false (fail open) when the probe errors")
+		}
+		if got := probed(); len(got) != 1 || got[0] != strconv.Itoa(port) {
+			t.Fatalf("identity probed ports = %v, want [%d]", got, port)
+		}
+	})
+	t.Run("record for a foreign data dir", func(t *testing.T) {
+		ln := listenOnRandomPort(t)
+		port := ln.Addr().(*net.TCPAddr).Port
+		cityPath := staleProviderRecordCity(t, port, filepath.Join(t.TempDir(), "other", ".beads", "dolt"))
+		probed := stubServingDataDir(t, "/private/tmp/rig/.beads/dolt", nil)
+
+		if storeIdentityHold(context.Background(), cityPath, true, io.Discard) {
+			t.Fatal("storeIdentityHold = true, want false for a record of another data dir")
+		}
+		if got := probed(); len(got) != 0 {
+			t.Fatalf("identity probed ports = %v, want no probe for a foreign record", got)
+		}
+	})
+}
