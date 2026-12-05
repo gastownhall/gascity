@@ -123,3 +123,58 @@ func TestBD105WorkQueryPrefersOwnedNoHistoryStepBehindGraphRoot(t *testing.T) {
 		})
 	}
 }
+
+// fakeBDListRejectsIncludeEphemeral is a `bd` whose `list` does not register
+// `--include-ephemeral`, as OSS bd v1.3.0 does, while the routed ready read
+// would serve a bead. Every other `list` is a healthy empty answer.
+const fakeBDListRejectsIncludeEphemeral = `#!/bin/sh
+case "$1" in
+  list)
+    case "$*" in
+      *"--include-ephemeral"*) printf 'Error: unknown flag: --include-ephemeral\n' >&2; exit 1 ;;
+      *) printf '[]' ;;
+    esac
+    ;;
+  ready)
+    case "$*" in
+      *"gc.routed_to="*) printf '[{"id":"routed-bead","status":"open","issue_type":"task","assignee":""}]' ;;
+      *) printf '[]' ;;
+    esac
+    ;;
+  *)
+    printf '[]'
+    ;;
+esac
+`
+
+// TestBD105WorkQueryFailsLoudlyWhenBDListLacksIncludeEphemeral is AC-4: a
+// bd-1.0.5 city on a `bd` that rejects `bd list --include-ephemeral` fails the
+// query loudly, naming the read and carrying bd's diagnostic, rather than
+// falling through to fresh work while its own claims are unreadable. The
+// bd-1.0.4 control never passes the flag and keeps answering.
+func TestBD105WorkQueryFailsLoudlyWhenBDListLacksIncludeEphemeral(t *testing.T) {
+	requireJQ(t)
+	for _, shape := range noHistoryAgentShapes() {
+		t.Run(shape.name+"/bd105", func(t *testing.T) {
+			res := runGeneratedQueryWithBD(t, shape.agent.EffectiveWorkQueryFor(singleStoreTopology()),
+				workerSessionEnv(), fakeGCReadyFails, fakeBDListRejectsIncludeEphemeral)
+			assertQueryFailedLoudly(t, res, "bd list --status in_progress failed")
+			if strings.Contains(res.stdout, "routed-bead") {
+				t.Errorf("work query printed %q: it served fresh work over a crash-recovery read that failed", res.stdout)
+			}
+			if !strings.Contains(res.stderr, "unknown flag: --include-ephemeral") {
+				t.Errorf("work query stderr = %q, want bd's unknown-flag diagnostic passed through", res.stderr)
+			}
+		})
+		t.Run(shape.name+"/bd104", func(t *testing.T) {
+			res := runGeneratedQueryWithBD(t, shape.agent.EffectiveWorkQueryFor(QueryTopology{}),
+				workerSessionEnv(), fakeGCReadyFails, fakeBDListRejectsIncludeEphemeral)
+			if res.exit != 0 {
+				t.Fatalf("bd-1.0.4 work query exited %d (stdout=%q stderr=%q); bd-1.0.4 must never pass --include-ephemeral to bd list", res.exit, res.stdout, res.stderr)
+			}
+			if !workQueryOutputIDs(t, strings.TrimSpace(res.stdout))["routed-bead"] {
+				t.Errorf("bd-1.0.4 work query = %q, want the routed bead", res.stdout)
+			}
+		})
+	}
+}
