@@ -311,7 +311,13 @@ type hookClaimOps struct {
 	// production reads do not carry). Diagnostics-only: the demand/claim
 	// divergence classifier calls it to settle a row it cannot classify from the
 	// bead alone. Nothing on the claim path reads it.
-	ConfirmBlocked           func(context.Context, string, []string, string, string) (bool, error)
+	ConfirmBlocked func(context.Context, string, []string, string, string) (bool, error)
+	// ConfirmGated reports whether a started claim is parked on a gate: a
+	// plain blocks edge ties it to a blocker its store holds and has not met
+	// (beadHasUnmetResidentBlocksDep), the verdict the runtime drain-ack and
+	// the controller read. The drain-ack fence calls it to tell a started
+	// claim parked on a gate from one still to continue.
+	ConfirmGated             func(context.Context, string, []string, string, string) (bool, error)
 	EmitExecutionStepStarted func(beads.Bead, string, []string, string)
 	// PublishRunMap writes best-effort session-to-run correlation without
 	// mutating the session bead after a successful work claim.
@@ -727,6 +733,9 @@ func (ops *hookClaimOps) applyDefaults() {
 	}
 	if ops.ConfirmBlocked == nil {
 		ops.ConfirmBlocked = hookConfirmBeadBlockedWithBdStore
+	}
+	if ops.ConfirmGated == nil {
+		ops.ConfirmGated = hookConfirmBeadGatedWithBdStore
 	}
 	if ops.EmitExecutionStepStarted == nil {
 		ops.EmitExecutionStepStarted = hookEmitExecutionStepStarted
@@ -2055,8 +2064,8 @@ func writeHookClaimDrainPending(label, sessionID string, opts hookClaimOptions, 
 // as started, and an ack the seat makes while it holds started work it has
 // not finished is how that work was lost (mc-ilr3b). For each claim this
 // session's work_started cell names, the work bead is read live; one still
-// in_progress under this seat's identity answers action=work,
-// reason=started_claim_held, and the ack is not made. A read that fails, of
+// in_progress under this seat's identity and not parked on a gate answers
+// action=work, reason=started_claim_held, and the ack is not made. A read that fails, of
 // the row, the cell or a bead, fails SAFE: the drain is answered without the
 // ack. fenced reports that the answer was written here; without --drain-ack,
 // or with no session row, the fence does nothing.
@@ -2069,7 +2078,10 @@ func fenceHookDrainAck(label, reason string, opts hookClaimOptions, ops hookClai
 	held, err := hookHeldStartedClaim(sessionID, opts, ops, dir)
 	switch {
 	case held.ID != "":
-		fmt.Fprintf(stderr, "%s: this session holds %s, which it started and has not finished; continue it (drain not acknowledged)\n", label, held.ID) //nolint:errcheck
+		if err != nil {
+			fmt.Fprintf(stderr, "%s: cannot tell whether %s is parked on a gate: %v\n", label, held.ID, err) //nolint:errcheck
+		}
+		fmt.Fprintf(stderr, "%s: this session holds %s, which it started and has not finished; %s (drain not acknowledged)\n", label, held.ID, startedClaimParkRoute([]string{held.ID})) //nolint:errcheck
 		result := hookClaimJSONResult{
 			SchemaVersion: "1",
 			OK:            true,
@@ -2098,11 +2110,16 @@ func fenceHookDrainAck(label, reason string, opts hookClaimOptions, ops hookClai
 }
 
 // hookHeldStartedClaim returns the first claim the session's work_started
-// cell names that is still in_progress under one of this seat's identities
-// and on no dispatch hold, read live through the hook's own bd context. A
-// held bead (hold:mayor, hold:external) is never work for the hook to serve
-// (gas-kg6), so it does not hold the ack either. err reports a read that
-// failed, when no held claim was found. Two reads are answers, not
+// cell names that is still in_progress under one of this seat's identities,
+// on no dispatch hold and not parked, read live through the hook's own bd
+// context. A held bead (hold:mayor, hold:external) is never work for the hook
+// to serve (gas-kg6), so it does not hold the ack either. A parked claim is
+// one a plain blocks edge ties to an unmet gate (ops.ConfirmGated), such as
+// the human gate its agent filed before acking: it waits on a person, and the
+// runtime drain-ack keeps it on the seat for the gate's close to wake. A
+// blocker read that fails counts as not parked: the claim is returned with
+// that error. Otherwise err reports a read that failed, when no held claim
+// was found. Two reads are answers, not
 // failures: a bead the store no longer has (beads.ErrNotFound) holds
 // nothing, and an entry naming a store this context cannot read, which is
 // neither its work leg nor the class binding its route reads through, is
@@ -2142,8 +2159,15 @@ func hookHeldStartedClaim(sessionID string, opts hookClaimOptions, ops hookClaim
 			readErr = errors.Join(readErr, fmt.Errorf("reading %s: %w", e.Bead, err))
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(b.Status), "in_progress") && hookClaimHasIdentity(b.Assignee, identities) &&
-			!beadmeta.HasDispatchHold(b.Labels) {
+		if !strings.EqualFold(strings.TrimSpace(b.Status), "in_progress") || !hookClaimHasIdentity(b.Assignee, identities) ||
+			beadmeta.HasDispatchHold(b.Labels) {
+			continue
+		}
+		parked, err := ops.ConfirmGated(ctx, dir, opts.Env, b.ID, opts.Assignee)
+		if err != nil {
+			return b, fmt.Errorf("reading blockers of %s: %w", b.ID, err)
+		}
+		if !parked {
 			return b, nil
 		}
 	}
@@ -3423,6 +3447,12 @@ func hookReadClaimedBeadWithBdStore(_ context.Context, dir string, env []string,
 // caller set.
 func hookConfirmBeadBlockedWithBdStore(ctx context.Context, dir string, env []string, beadID, assignee string) (bool, error) {
 	return beadHasUnmetPlainBlocksDep(hookClaimBdStoreContext(ctx, dir, env, assignee), beadID)
+}
+
+// hookConfirmBeadGatedWithBdStore is the production ConfirmGated seam. Its bd
+// children are bound to ctx, the fence's own deadline.
+func hookConfirmBeadGatedWithBdStore(ctx context.Context, dir string, env []string, beadID, assignee string) (bool, error) {
+	return beadHasUnmetResidentBlocksDep(hookClaimBdStoreContext(ctx, dir, env, assignee), beadID)
 }
 
 func hookEmitExecutionStepStarted(step beads.Bead, dir string, env []string, assignee string) {

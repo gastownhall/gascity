@@ -219,6 +219,96 @@ func TestHoldsParkedSeatAcceptsAPark(t *testing.T) {
 	}
 }
 
+// startedGatedSeatEnv is a desired, not-running pool seat asleep on its own
+// drain an hour ago whose only work is an in_progress claim it started (its
+// execution_claim_started stamp names it) that an open human gate blocks with
+// a plain blocks edge: the claim the drain-ack keeps once it is parked on a
+// gate.
+func startedGatedSeatEnv(t *testing.T) (env *reconcilerTestEnv, seat, claim beads.Bead, rec *capturingRecorder) {
+	t.Helper()
+	env = newReconcilerTestEnv(t)
+	env.cfg = &config.City{Agents: []config.Agent{{Name: "worker"}}}
+	env.addDesired("worker", "worker", false)
+	seat = env.createSessionBead("worker", "worker")
+	claim, err := env.store.Create(beads.Bead{
+		Title: "await approval", Type: "task", Status: "open", Assignee: seat.ID,
+		Metadata: map[string]string{"gc.routed_to": "worker"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inProgress := "in_progress"
+	if err := env.store.Update(claim.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
+		t.Fatal(err)
+	}
+	gate, err := env.store.Create(beads.Bead{Title: "approve the plan", Type: "gate", Status: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.store.DepAdd(claim.ID, gate.ID, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	env.setSessionMetadata(&seat, map[string]string{
+		"state":                  "asleep",
+		"sleep_reason":           "idle",
+		"slept_at":               env.clk.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+		poolManagedMetadataKey:   boolMetadata(true),
+		executionClaimStartedKey: "tok-1|" + claim.ID,
+	})
+	if claim, err = env.store.Get(claim.ID); err != nil {
+		t.Fatal(err)
+	}
+	rec = &capturingRecorder{}
+	env.rec = rec
+	return env, seat, claim, rec
+}
+
+// The pool-free branch's live check finds a seat whose only work is a started
+// claim a gate blocks parked: it holds the seat and accepts the park.
+func TestHoldsParkedSeatParksAStartedGatedClaim(t *testing.T) {
+	env, seat, _, _ := startedGatedSeatEnv(t)
+	info, err := sessionFrontDoor(env.store).Get(seat.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw := newSeatWork(testWorkLegs(env.city, env.cfg, env.store, nil))
+	if held, parked := holdsParkedSeat(sw, info, parkVerdict{Eligible: true}, env.clk.Now(), io.Discard); !held || !parked {
+		t.Fatalf("holdsParkedSeat = (held %t, parked %t), want the park accepted on a gated started claim", held, parked)
+	}
+}
+
+// A pool seat parked on a started claim a gate blocks is held, however long
+// the gate stays open inside its bound: no stranded marker, no
+// session.stranded, no repair, and the claim stays in_progress on the seat.
+// The pass's view carries the claim as the assigned-work read leaves it:
+// marked ready (every in_progress row is), blocked by its gate.
+func TestReconcileSessionBeads_StartedGatedClaimParksTheSeat(t *testing.T) {
+	env, seat, claim, rec := startedGatedSeatEnv(t)
+	blocked := true
+	claim.IsBlocked = &blocked
+	for tick := range 3 {
+		runParkedTick(t, env, seat.ID, []beads.Bead{claim}, []bool{true})
+		env.clk.Time = env.clk.Time.Add(strandedRepairConfirmGrace + time.Minute)
+		if got := len(rec.strandedEvents()); got != 0 {
+			t.Fatalf("tick %d: session.stranded events = %d, want none for a seat parked on a gate", tick, got)
+		}
+	}
+	got, _ := env.store.Get(seat.ID)
+	if got.Status == "closed" || got.Metadata[strandedEventEmittedKey] != "" {
+		t.Fatalf("session %s %v, want open and unmarked", got.Status, got.Metadata)
+	}
+	if c, _ := env.store.Get(claim.ID); c.Assignee != seat.ID || c.Status != "in_progress" {
+		t.Fatalf("claim %s/%q, want still in_progress on the seat", c.Status, c.Assignee)
+	}
+	info, err := sessionFrontDoor(env.store).Get(seat.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := parkRows(env.cfg, []session.Info{info}, []beads.Bead{claim}, []bool{true}, env.clk.Now().UTC())[seat.ID]; !v.Parked || !v.Continues {
+		t.Fatalf("verdict %+v, want parked and continuing: the planner counts it against no cap", v)
+	}
+}
+
 func TestReconcileSessionBeads_StrandsWhatIsNotParked(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

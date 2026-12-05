@@ -235,9 +235,42 @@ func (s *releaseSeat) nameWorkStarted(raw string) {
 // keepsStarted reports whether the drain-ack release keeps b as the seat's
 // started work: its started records name it, or may, and it is on no
 // dispatch hold (hold:mayor, hold:external), whose claim goes back as it
-// always has (gas-kg6).
+// always has (gas-kg6). Such a claim refuses the seat's own drain-ack unless
+// it is parked behind an unmet blocks gate (startedClaimParked).
 func (s releaseSeat) keepsStarted(b beads.Bead) bool {
 	return (s.recordedUnread || s.recorded[strings.TrimSpace(b.ID)]) && !beadmeta.HasDispatchHold(b.Labels)
+}
+
+// startedClaimParked reports whether a started claim is parked: a plain
+// blocks edge ties it to a blocker its own store holds and has not met, such
+// as the human gate `gc bd gate create --type=human --blocks <id>` files onto
+// it (beadHasUnmetResidentBlocksDep). A parked claim does not hold its seat's
+// own drain-ack: the release keeps it (keptStarted), and the gate's close
+// wakes the seat to continue it. A read that fails, when no edge proved the
+// claim blocked, counts as not parked, so the ack stays refused, and the error
+// names the claim.
+func startedClaimParked(c seatWorkHit) (bool, error) {
+	parked, err := beadHasUnmetResidentBlocksDep(c.store, c.bead.ID)
+	if err != nil {
+		return false, fmt.Errorf("reading blockers of started claim %s: %w", c.bead.ID, err)
+	}
+	return parked, nil
+}
+
+// startedClaimParkRoute names the park route a refused drain-ack offers for
+// the started claims it holds: continue them, or, for one that waits on a
+// person, file a human gate onto it and ack again. The route serves a claim
+// in a work store only. On a split city a formula step lives in the class
+// binding, and gc bd refuses a gate edge onto it (a dependency edge across
+// stores is never written), so the route says so rather than send the agent
+// to a command that cannot succeed there. Go names the option; the agent
+// decides which applies.
+func startedClaimParkRoute(ids []string) string {
+	target := "<id>"
+	if len(ids) == 1 {
+		target = ids[0]
+	}
+	return "continue it, or, if it waits on a person, park it: gc bd gate create --type=human --blocks " + target + " --reason <why>, then ack again (work-store beads only: a split city refuses the gate for a formula step, which lives in its class binding)"
 }
 
 // keepsNamedIdentity reports whether the drain-ack release keeps b because it
@@ -264,9 +297,11 @@ type ReleaseOpts struct {
 	Late     bool      // add the close-time re-read of the seat's legs (the cascade)
 	Deadline time.Time // zero: none; a write past it fails with failedBudget
 	// RefuseStarted refuses the whole release when the claims read include
-	// one the seat keeps as started (releaseSeat.keepsStarted): nothing is
+	// one the seat keeps as started (releaseSeat.keepsStarted) that is not
+	// parked behind an unmet blocks gate (startedClaimParked): nothing is
 	// released, and the outcome is Refused with those claims Kept. A seat's
-	// own drain-ack uses it: it must finish such work before it acks.
+	// own drain-ack uses it: it must finish such work, or park it on a gate,
+	// before it acks. A parked claim is kept as started by the release.
 	RefuseStarted bool
 }
 
@@ -321,7 +356,14 @@ func ReleaseClaims(sw *SeatWork, scope ReleaseScope, seat releaseSeat, why relea
 	if opts.RefuseStarted {
 		out := ReleaseOutcome{Why: map[string]string{}, Route: map[string]string{}}
 		for _, c := range claims {
-			if seat.keepsStarted(c.bead) {
+			if !seat.keepsStarted(c.bead) {
+				continue
+			}
+			parked, parkErr := startedClaimParked(c)
+			if parkErr != nil {
+				err = errors.Join(err, parkErr)
+			}
+			if !parked {
 				out.Kept, out.Why[c.bead.ID], out.Refused = append(out.Kept, c), keptStarted, true
 			}
 		}

@@ -35,6 +35,7 @@ package main
 // a cross-scope control row the two sides do not yet agree.
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -307,6 +308,52 @@ func beadHasUnmetPlainBlocksDep(store beads.Store, id string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// beadHasUnmetResidentBlocksDep reports whether a plain blocks edge ties id to
+// a blocker that store holds and has not met: the verdict a started claim
+// parks on, such as the human gate its agent filed with
+// `gc bd gate create --type=human --blocks <id>`. The wake side, both
+// drain-ack doors and the close side's live read all ask it. It reads the
+// edges beadHasUnmetPlainBlocksDep reads, by the same closed rule, but where
+// that settlement fails closed this one answers as bd does, so one edge
+// cannot change the verdict for a whole pass or for the claim's other edges:
+//
+//   - A target store does not hold is no blocker. That is an "external:" ref,
+//     which names a bead or a capability elsewhere and is not read, or an id
+//     store answers ErrNotFound for: a cross-prefix target, a bead relocated
+//     to a class binding, a dangling edge. bd never blocks on these either.
+//   - A blocker bd records as pinned is met, as bd's blocked state reads it.
+//     Only a read that keeps bd's raw status (Bead.SourceStatus) shows the
+//     pin; a cached row whose source status a later write cleared reads open
+//     and blocks.
+//   - One unmet blocker decides the answer, so edge order does not matter: a
+//     failed read of another blocker is not returned then. A read that
+//     failed is returned only when no edge proved the bead blocked, and every
+//     caller reads that answer as not parked.
+func beadHasUnmetResidentBlocksDep(store beads.StoreReader, id string) (bool, error) {
+	deps, err := store.DepList(id, "down")
+	if err != nil {
+		return false, err
+	}
+	var readErr error
+	for _, dep := range deps {
+		if dep.Type != "blocks" || strings.HasPrefix(strings.TrimSpace(dep.DependsOnID), "external:") {
+			continue
+		}
+		blocker, err := store.Get(dep.DependsOnID)
+		switch {
+		case errors.Is(err, beads.ErrNotFound):
+			continue
+		case err != nil:
+			readErr = errors.Join(readErr, fmt.Errorf("reading blocker %s: %w", dep.DependsOnID, err))
+			continue
+		}
+		if blocker.SourceStatus != "pinned" && !beads.DependencySatisfied(blocker.Status, beads.ReadinessWorkOutcome(blocker.Metadata)) {
+			return true, nil
+		}
+	}
+	return false, readErr
 }
 
 // routeCollapseRewriteTarget returns the canonical base route a slot-suffixed

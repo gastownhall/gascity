@@ -643,6 +643,42 @@ func TestWorkLadderHoldsUnderAGate(t *testing.T) {
 	}
 }
 
+// A seat parked on its started claim, a human gate blocking it, sleeps until
+// the gate closes. The ladder leaves it alone however long it sleeps: no
+// nudge, no recycle, no release and no escalation, and the claim stays the
+// seat's. The decider acts only on a seat whose runtime runs.
+func TestWorkLadderLeavesAGateParkedSeatAlone(t *testing.T) {
+	c := newLadderCity(t)
+	id := c.claim("waits on a person")
+	gate, err := c.work.Create(beads.Bead{Title: "approve the plan", Type: "gate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.work.DepAdd(id, gate.ID, "blocks"); err != nil {
+		t.Fatal(err)
+	}
+	key := workladder.ClaimKey{Store: "city", Bead: id}
+	agent := workladder.EncodeStarted(workladder.Started{V: 1, Claims: []workladder.StartedClaim{{Key: key, Gen: 7, Via: workladder.ViaClaim}}})
+	c.setRow(map[string]string{
+		session.WorkStartedKey: agent,
+		"state":                "asleep", "sleep_reason": "idle", "slept_at": c.now.Add(-time.Hour).Format(time.RFC3339),
+	})
+	if err := c.sp.Stop(ladderSeatName); err != nil {
+		t.Fatal(err)
+	}
+	c.run(6*time.Hour, time.Minute, nil)
+	if c.sp.CountCalls("Nudge", ladderSeatName) != 0 || len(c.posted) != 0 || len(c.events(events.WorkReleased)) != 0 || len(escalations(c)) != 0 {
+		t.Fatalf("a gate-parked seat: nudges %d, recycles %+v, releases %d, escalations %v; want none",
+			c.sp.CountCalls("Nudge", ladderSeatName), c.posted, len(c.events(events.WorkReleased)), escalations(c))
+	}
+	if b, _ := c.work.Get(id); b.Status != "in_progress" || b.Assignee != c.seat {
+		t.Fatalf("claim %q %q: the parked seat keeps it", b.Status, b.Assignee)
+	}
+	if g := c.row().Metadata["generation"]; g != "7" {
+		t.Fatalf("generation %q, want 7: no recycle", g)
+	}
+}
+
 // Residue of a past hold on a running row is no gate: a sleep_reason left
 // from a kill, a pending-create claim on an active row, a heartbeat hold
 // already past, a stop request of an earlier generation.

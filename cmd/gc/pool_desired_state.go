@@ -359,7 +359,8 @@ func computePoolDesiredStatesAt(
 // pass's parked seats (parkSeats): a parked seat's resume request is marked
 // Parked, accepted outside the nested caps (it takes no headroom from
 // anything, floors included) and left out of the pool's demand count. A seat
-// is parked here only when every request it makes is an open pin.
+// is parked here only when every request it makes is an open pin or a started
+// claim its own records name.
 //
 // ready is the store-scoped wake-demand readiness of assignedWorkBeads,
 // index-aligned (readyAssignedFlagsForBeads). A nil slice means the caller
@@ -391,7 +392,8 @@ func computePoolDesiredStatesParkedAt(
 	// wake_mode="fresh" agent must not resume one of these stale rows — see the
 	// resume-tier guard below.
 	asleepSessionBeadIDs := make(map[string]bool)
-	for _, sb := range sessionInfos {
+	sessionInfoIndex := make(map[string]int, len(sessionInfos))
+	for i, sb := range sessionInfos {
 		if sb.Closed {
 			continue
 		}
@@ -411,6 +413,7 @@ func computePoolDesiredStatesParkedAt(
 		if sb.State == sessionpkg.StateAsleep {
 			asleepSessionBeadIDs[sb.ID] = true
 		}
+		sessionInfoIndex[sb.ID] = i
 	}
 
 	aliasHeldTemplates := canonicalSingletonAliasHeldTemplates(cfg, sessionInfos)
@@ -423,9 +426,20 @@ func computePoolDesiredStatesParkedAt(
 	// routing does not depend on the agent, so it is resolved once and the
 	// beads bucketed by the template they route to, in order (A3).
 	routedWork := make(map[string][]int)
-	// unparkable are the seats holding work that is not an open pin: never
-	// parked, whatever the verdict says.
+	// unparkable are the seats holding work that is neither an open pin nor
+	// an in_progress claim the seat's own started records name under no
+	// dispatch hold (keepsStarted), the claim a seat parks on while a gate
+	// blocks it: never parked, whatever the verdict says.
 	unparkable := make(map[string]bool)
+	recordsOf := make(map[string]releaseSeat)
+	keepsStartedClaim := func(sessionBeadID string, wb beads.Bead) bool {
+		seat, ok := recordsOf[sessionBeadID]
+		if !ok {
+			seat = releaseSeatOfInfo(sessionInfos[sessionInfoIndex[sessionBeadID]])
+			recordsOf[sessionBeadID] = seat
+		}
+		return seat.keepsStarted(wb)
+	}
 	for i, wb := range assignedWorkBeads {
 		routedTo := routedToOrLegacyWorkflowTarget(wb)
 		if wb.Status != "in_progress" && wb.Status != "open" {
@@ -450,7 +464,7 @@ func computePoolDesiredStatesParkedAt(
 			}
 		}
 		routedWork[routedTo] = append(routedWork[routedTo], i)
-		if wb.Status != "open" && sessionBeadID != "" {
+		if wb.Status != "open" && sessionBeadID != "" && !keepsStartedClaim(sessionBeadID, wb) {
 			unparkable[sessionBeadID] = true
 		}
 	}

@@ -3,8 +3,10 @@ package main
 import (
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 // The planner's half of a parked seat (ga-ylpbsy.16, owner decision D1): a
@@ -67,18 +69,31 @@ func TestComputePoolDesiredStatesParkedSeatTakesNoCap(t *testing.T) {
 
 // A parked seat's resume is a parked continuation, while its pin is blocked
 // and once the pin is ready, so its binding keeps the work dir its
-// conversation ran in. A seat that also holds work in progress is not, and
-// neither is a seat the pass did not judge.
+// conversation ran in. So is a seat parked on a started claim its own records
+// name, while a gate blocks the claim and once the gate closes. A seat that
+// also holds other work in progress is not, and neither is a seat the pass
+// did not judge.
 func TestComputePoolDesiredStatesMarksAParkedContinuation(t *testing.T) {
 	cfg := &config.City{Agents: []config.Agent{poolAgent("claude", "", nil, 0)}}
 	sessions := sessionInfosFromBeads([]beads.Bead{sessionBead("sess-1", "open")})
+	startedSeat := sessionBead("sess-1", "open")
+	startedSeat.Metadata = map[string]string{executionClaimStartedKey: "tok-1|claim-1"}
+	startedSessions := sessionInfosFromBeads([]beads.Bead{startedSeat})
 	pinOnly := []beads.Bead{workBead("pin-1", "claude", "sess-1", "open", 2)}
+	claimOnly := []beads.Bead{workBead("claim-1", "claude", "sess-1", "in_progress", 2)}
+	heldClaim := workBead("claim-1", "claude", "sess-1", "in_progress", 2)
+	heldClaim.Labels = []string{beadmeta.HoldExternalLabel}
 	for _, tc := range []struct {
 		name                 string
 		work                 []beads.Bead
+		sessions             []session.Info
 		verdict              parkedSeats
 		wantParked, wantCont bool
 	}{
+		{name: "parked on its started claim a gate blocks", work: claimOnly, sessions: startedSessions, verdict: parkedSeats{"sess-1": {Eligible: true, Parked: true, Continues: true}}, wantParked: true, wantCont: true},
+		{name: "waking for its started claim once the gate closes", work: claimOnly, sessions: startedSessions, verdict: parkedSeats{"sess-1": {Eligible: true, Continues: true}}, wantCont: true},
+		{name: "holding a started claim under a dispatch hold", work: []beads.Bead{heldClaim}, sessions: startedSessions, verdict: parkedSeats{"sess-1": {Eligible: true, Parked: true, Continues: true}}},
+		{name: "holding work in progress its records do not name", work: claimOnly, verdict: parkedSeats{"sess-1": {Eligible: true, Continues: true}}},
 		{name: "parked on a blocked pin", work: pinOnly, verdict: parkedSeats{"sess-1": {Eligible: true, Parked: true, Continues: true}}, wantParked: true, wantCont: true},
 		{name: "waking for its ready pin", work: pinOnly, verdict: parkedSeats{"sess-1": {Eligible: true, Continues: true}}, wantCont: true},
 		{name: "unparked by its pool's slots, waking for its pin", work: pinOnly, verdict: parkedSeats{"sess-1": {Continues: true}}, wantCont: true},
@@ -86,7 +101,11 @@ func TestComputePoolDesiredStatesMarksAParkedContinuation(t *testing.T) {
 		{name: "no verdict", work: pinOnly},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			states := computePoolDesiredStatesParkedAt(cfg, tc.work, nil, sessions, nil, nil, parkNow, tc.verdict, nil)
+			rows := sessions
+			if tc.sessions != nil {
+				rows = tc.sessions
+			}
+			states := computePoolDesiredStatesParkedAt(cfg, tc.work, nil, rows, nil, nil, parkNow, tc.verdict, nil)
 			var seat []SessionRequest
 			for _, s := range states {
 				for _, r := range s.Requests {

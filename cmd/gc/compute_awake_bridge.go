@@ -196,8 +196,9 @@ func newAwakeInputFromSnapshot(
 			// Blocked mirrors #4726's hook-side fix on the wake side: an
 			// in_progress bead's IsBlocked projection (bd's denormalized
 			// ready-work verdict, which folds in open blocking dependencies
-			// and gates) tells WakeWork not to fire on a bead the hook would
-			// not dispatch. Only meaningful for in_progress -- open work's
+			// and gates, or the assigned-work read's derivation from plain
+			// blocks edges where the store gives none) tells WakeWork not to
+			// fire on a bead the hook would not dispatch. Only meaningful for in_progress -- open work's
 			// blocker state is already folded into `ready` above.
 			blocked := wb.Status == "in_progress" && wb.IsBlocked != nil && *wb.IsBlocked
 			input.WorkBeads = append(input.WorkBeads, AwakeWorkBead{
