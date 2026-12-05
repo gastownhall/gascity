@@ -477,7 +477,7 @@ func TestStartFailsWhenAStartupDialogAnswerEndsTheAgent(t *testing.T) {
 				t.Fatalf("test setup: the dialog was not answered:\n%s", calls)
 			}
 			for _, verb := range []string{"agent prompt", "pane run"} {
-				if strings.Contains(calls, verb) {
+				if strings.Contains(callsWithoutRestoration(calls), verb) {
 					t.Fatalf("Start went on to the first turn (%s) after the dialog answer ended the agent:\n%s", verb, calls)
 				}
 			}
@@ -504,7 +504,7 @@ func TestStartBlockedLaunchWithoutRegisteredAgentFails(t *testing.T) {
 		t.Fatalf("the blocked launch was not checked against herdr's registry:\n%s", calls)
 	}
 	for _, verb := range []string{"pane read", "agent prompt", "pane run"} {
-		if strings.Contains(calls, verb) {
+		if strings.Contains(callsWithoutRestoration(calls), verb) {
 			t.Fatalf("an unconfirmed launch still ran %q:\n%s", verb, calls)
 		}
 	}

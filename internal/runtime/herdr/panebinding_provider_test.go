@@ -233,6 +233,7 @@ agent_prompt)
     printf '%s' '{"result":{"type":"agent_prompted"}}'
   fi ;;
 pane_run)
+  case "$4" in "unset HISTFILE"*) exit 0 ;; esac
   : > "$STATE/busy"
   printf '%s' "$4" | sed -e 's|^exec /bin/sh -c ||' -e "s/^'//" -e "s/'\$//" > "$STATE/rawcmd"
   exit 0 ;;
@@ -751,4 +752,17 @@ func TestListRunningSkipsGonePanes(t *testing.T) {
 	if err != nil || len(got) != 0 {
 		t.Fatalf("ListRunning = %v, %v; want empty", got, err)
 	}
+}
+
+// Restoration precedes launch; every other pane input remains significant.
+func callsWithoutRestoration(calls string) string {
+	var kept []string
+	for _, line := range strings.Split(calls, "\n") {
+		fields := strings.SplitN(line, " ", 4)
+		if len(fields) == 4 && fields[0] == "pane" && fields[1] == "run" && strings.HasPrefix(fields[3], "unset HISTFILE") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
 }

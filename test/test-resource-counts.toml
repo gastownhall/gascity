@@ -2723,6 +2723,16 @@ calls = 2
 tagged = true
 
 [[count]]
+path = "internal/runtime/herdr/shellbootstrap_other_test.go"
+resource = "net_listen"
+calls = 1
+
+[[count]]
+path = "internal/runtime/herdr/shellbootstrap_other_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
 path = "internal/runtime/herdr/staleserver_test.go"
 resource = "net_listen"
 calls = 2
