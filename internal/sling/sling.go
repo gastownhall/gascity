@@ -1559,6 +1559,13 @@ func materializeCompiledSlingFormula(ctx context.Context, recipe *formula.Recipe
 				return existing, nil
 			}
 		}
+		// The input is read only for a root this call creates: a live root
+		// already carries its input's exclusions, and the read must refuse
+		// before a forced replace closes the live root.
+		if err := graphv2.StampInputExclusions(recipe, deps.Store, opts.Vars); err != nil {
+			SlingTracef("instantiate exclusions-error formula=%s err=%v", formulaName, err)
+			return nil, err
+		}
 	}
 	instantiateStart := time.Now()
 	var replacedSnapshots []sourceworkflow.WorkflowBeadSnapshot

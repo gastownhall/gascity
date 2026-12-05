@@ -15,6 +15,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite" // pure-Go SQLite driver, CGO_ENABLED=0 safe
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
 )
 
 // DoltliteReadStore serves hot read paths in-process for bd/doltlite stores.
@@ -1615,6 +1617,12 @@ func parseMetadata(raw string) map[string]string {
 	}
 	out := make(map[string]string, len(decoded))
 	for k, v := range decoded {
+		if k == beadmeta.ExcludeClaimantsMetadataKey {
+			if text, ok := excludeClaimantsFromJSON(v); ok {
+				out[k] = text
+			}
+			continue
+		}
 		var s string
 		if err := json.Unmarshal(v, &s); err == nil {
 			out[k] = s

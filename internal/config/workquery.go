@@ -236,16 +236,33 @@ func jqMeta(key string) string {
 	return `(.metadata["` + key + `"] // "")`
 }
 
+// excludesEveryClaimantJQ renders the jq boolean that is true when no claimant
+// may take the row in scope. It mirrors beadmeta.ExcludesEveryClaimant over the
+// value the store read edges render: a gc.exclude_claimants that is neither a
+// string nor null reads as beadmeta.ExcludeEveryClaimant, and a string excludes
+// everyone when one of its trimmed members is that member. It reads no
+// identity, so it drops the row on the reconciler's identity-free runs and from
+// the pool-demand count too: no seat could be served it.
+func excludesEveryClaimantJQ() string {
+	return `((.metadata | objects | .["` + beadmeta.ExcludeClaimantsMetadataKey + `"] | ` +
+		`if type == "string" then (split(",") | any(.[]; gsub("^\\s+|\\s+$"; "") == "` + beadmeta.ExcludeEveryClaimant + `")) ` +
+		`else type != "null" end) // false)`
+}
+
 // excludedClaimantJQPredicate renders the jq boolean that is true when the row
-// in scope names this claimant in gc.exclude_claimants. It mirrors
+// in scope excludes this claimant in gc.exclude_claimants. It mirrors
 // beadmeta.ExcludesClaimant: comma-separated members, each trimmed, empties
 // dropped, exact match. The claimant is read from the query environment
 // (GC_SESSION_ID, GC_SESSION_NAME, GC_ALIAS, GC_AGENT), so the predicate needs
-// no per-tier variable and is inert on the reconciler's identity-free runs: an
-// excluded bead is still demand for its pool, because another seat can claim it.
+// no per-tier variable and its identity half is inert on the reconciler's
+// identity-free runs: a bead excluding named identities is still demand for its
+// pool, because another seat can claim it. A bead no claimant may take
+// (excludesEveryClaimantJQ) is excluded for every run.
 func excludedClaimantJQPredicate() string {
-	return `((` + jqMeta(beadmeta.ExcludeClaimantsMetadataKey) + ` | tostring | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $gc_ex | ` +
-		`[$ENV.GC_SESSION_ID, $ENV.GC_SESSION_NAME, $ENV.GC_ALIAS, $ENV.GC_AGENT] | any(.[]; (. // "") as $gc_id | $gc_id != "" and any($gc_ex[]; . == $gc_id)))`
+	key := beadmeta.ExcludeClaimantsMetadataKey
+	return `(` + excludesEveryClaimantJQ() + ` or ` +
+		`((` + jqMeta(key) + ` | tostring | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $gc_ex | ` +
+		`[$ENV.GC_SESSION_ID, $ENV.GC_SESSION_NAME, $ENV.GC_ALIAS, $ENV.GC_AGENT] | any(.[]; (. // "") as $gc_id | $gc_id != "" and any($gc_ex[]; . == $gc_id))))`
 }
 
 // excludeClaimantsJQClause returns a jq select(...) clause dropping rows that
@@ -607,7 +624,7 @@ func routedReadyTierCommand(topo QueryTopology) string {
 // TestPoolDemandCountFailsWhenTheEphemeralScanFails) — the same discipline
 // workQueryReadFailure gives the worker-side tiers.
 func poolDemandCountShell(target string, topo QueryTopology) string {
-	countFilter := `(add // []) | unique_by(.id) | map(` + executableWorkflowTopologyJQ() + `) | length`
+	countFilter := `(add // []) | unique_by(.id) | map(` + executableWorkflowTopologyJQ() + ` | select(` + excludesEveryClaimantJQ() + ` | not)) | length`
 	script := `target="$1"; ` +
 		`ready_json=$(` + bdReadyPoolDemandShell("--limit 0", topo) + `) || exit $?; ` +
 		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit 0", topo) + `) || exit $?; ` +
