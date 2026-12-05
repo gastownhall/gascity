@@ -23,10 +23,12 @@ const (
 
 // legacyPinDeprecatedNote is what doctor adds to a "legacy" pin that no
 // legacy hold needs, and legacyPinDeprecatedHint its fix: the pin only keeps
-// the city off v2, and legacy is being retired.
+// the city off v2, and legacy is being retired. legacyPinDeprecatedBoot is
+// the boot log's form, after the resolution.
 const (
 	legacyPinDeprecatedNote = "legacy is deprecated and will be removed, and nothing in this config needs it"
 	legacyPinDeprecatedHint = `remove session_reconciler (v2 is the default) or set session_reconciler = "v2"`
+	legacyPinDeprecatedBoot = `is deprecated and will be removed: nothing in this config needs it; remove session_reconciler or set it to "v2"`
 )
 
 // legacyHoldCatalog is every hold ID legacyHolds can return, in the order of
