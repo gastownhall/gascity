@@ -1512,6 +1512,13 @@ case "$query" in
       writer_race_same_count_hash_drift_only|same_count_hash_drift_with_writer_race)
         print_cell 0
         ;;
+      same_row_count_writer)
+        # Control for the flatten-window defer gate: HEAD never moved in this
+        # mode, so the proof should never be asked — but if a regression ever
+        # asks, the window IS provable (additive-only), so the gate, not the
+        # diff, is what must keep this case a quarantine.
+        print_cell 0
+        ;;
       writer_race_same_count_hash_drift_diff_fails)
         print_cell 1
         ;;
@@ -4307,6 +4314,21 @@ func TestCompactScriptQuarantinesSameRowCountWriterBeforeFullGC(t *testing.T) {
 	log := string(logData)
 	if !strings.Contains(log, "DOLT_HASHOF_DB") {
 		t.Fatalf("same-row-count writer test should probe database value hash:\n%s", log)
+	}
+	// Control for the flatten-window defer gate (#6245): the fake answers the
+	// pre-flight → flatten beads diff additive-only, so the window is
+	// provable — but HEAD never moved, no concurrent writer is proven, and
+	// the gate must not even issue the proof query. The drift stays a hard
+	// quarantine with no defer.
+	if strings.Contains(log, "DOLT_DIFF(") {
+		t.Fatalf("no writer proven: the flatten-window proof must not run:\n%s", log)
+	}
+	if strings.Contains(out, "deferring, will retry next run") {
+		t.Fatalf("no writer proven: same-count drift must not defer:\n%s", out)
+	}
+	pendingGC := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-pending-gc", "beads")
+	if _, statErr := os.Stat(pendingGC); !os.IsNotExist(statErr) {
+		t.Fatalf("no writer proven: no pending-GC retry marker may be written; stat=%v", statErr)
 	}
 	if strings.Contains(log, "DOLT_GC") {
 		t.Fatalf("same-row-count value-hash drift must block full GC:\n%s", log)
