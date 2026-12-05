@@ -543,7 +543,88 @@ func TestHookClaimStopGateReadsDoNotSpendTheCASBudget(t *testing.T) {
 			}
 			assertLiveCAS(t, cas, live.ID)
 		})
+
+		t.Run(tier.name+"/stranded chain ahead of the live candidate", func(t *testing.T) {
+			f := newHookWorkflowStopFixture(t)
+			failed := f.root("do-work", "")
+			stranded := f.step("implement", failed.ID, nil)
+			liveRoot := f.root("other run", "")
+			live := f.step("next", liveRoot.ID, nil)
+			if tier.assignee {
+				assign(t, f, stranded.ID, live.ID)
+			}
+			f.closeAs(failed.ID, "fail", nil)
+			f.served = []string{stranded.ID, live.ID}
+
+			cas, code, stdout, stderr := slowGateClaim(t, f, claimOpts)
+
+			if code != 0 || !strings.Contains(stdout, live.ID) {
+				t.Fatalf("claim = %d, stdout=%q, want the live step handed out after the stranded one; stderr=%s", code, stdout, stderr)
+			}
+			assertLiveCAS(t, cas, live.ID)
+			f.wantClosed(stranded.ID, "skipped")
+			f.wantNeverClaimed(stranded.ID)
+		})
 	}
+
+	t.Run("routed/reclaim after slow gate reads", func(t *testing.T) {
+		f := newHookWorkflowStopFixture(t)
+		liveRoot := f.root("other run", "")
+		stale := f.step("next", liveRoot.ID, nil)
+		deadWorker := "dead-worker"
+		if err := f.store.Update(stale.ID, beads.UpdateOpts{Assignee: &deadWorker}); err != nil {
+			t.Fatal(err)
+		}
+		f.served = []string{stale.ID}
+
+		var reclaimCtxErr error
+		var lastGateRead time.Time
+		var cas []hookClaimCASObservation
+		ops := f.ops()
+		ops.WorkflowStore = func(ctx context.Context, _ string, _ []string, _, _ string) beads.Store {
+			return &gateBudgetStore{Store: f.store, ctx: ctx, lastReadAt: &lastGateRead}
+		}
+		// A reclaim that succeeds reverts the stale lease, as bd's does, so the
+		// claim CAS that follows can take the bead.
+		ops.ReclaimStale = func(ctx context.Context, _ string, _ []string, id string) (bool, string, error) {
+			reclaimCtxErr = ctx.Err()
+			unassigned := ""
+			if err := f.store.Update(id, beads.UpdateOpts{Assignee: &unassigned}); err != nil {
+				return false, "", err
+			}
+			return true, deadWorker, nil
+		}
+		baseClaim := ops.Claim
+		ops.Claim = func(ctx context.Context, dir string, env []string, id, assignee string) (beads.Bead, bool, error) {
+			obs := hookClaimCASObservation{beadID: id, ctxErr: ctx.Err(), afterGateRead: lastGateRead}
+			if deadline, ok := ctx.Deadline(); ok {
+				obs.budgetOpenedAt = deadline.Add(-hookClaimMutationTimeout)
+			}
+			cas = append(cas, obs)
+			if obs.ctxErr != nil {
+				return beads.Bead{}, false, obs.ctxErr
+			}
+			return baseClaim(ctx, dir, env, id, assignee)
+		}
+		ops.EmitClaimFailed = func(string, hookClaimOptions, error) {}
+
+		var stdout, stderr bytes.Buffer
+		code := doHookClaim("query", t.TempDir(), hookClaimOptions{
+			Assignee:               "worker-1",
+			IdentityCandidates:     []string{"worker-1"},
+			RouteTargets:           []string{"worker"},
+			AutoReclaimStaleClaims: true,
+			JSON:                   true,
+		}, ops, &stdout, &stderr)
+
+		if code != 0 || !strings.Contains(stdout.String(), stale.ID) {
+			t.Fatalf("claim = %d, stdout=%q, want the reclaimed step handed out; stderr=%s", code, stdout.String(), stderr.String())
+		}
+		if reclaimCtxErr != nil {
+			t.Fatalf("ReclaimStale ran with ctx err %v: the reclaim must get its own budget, not the gate's leftovers", reclaimCtxErr)
+		}
+		assertLiveCAS(t, cas, stale.ID)
+	})
 }
 
 // TestHookClaimWorkflowRecheckDoesNotSpendTheLandingWindow pins what the
