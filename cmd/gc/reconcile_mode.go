@@ -285,7 +285,8 @@ func (*sessionReconcilerDoctorCheck) Fix(_ *doctor.CheckContext) error { return 
 
 // Run implements doctor.Check: an error for any value the controller latch
 // refuses (unknown, or an explicit v2 while inadmissible); a warning for an
-// alias, for an unset key that falls back to legacy (naming every reason),
+// alias (whose fix drops the key or names v2 when no legacy hold needs it),
+// for an unset key that falls back to legacy (naming every reason),
 // for a "legacy" pin that no legacy hold needs (legacy is deprecated), and
 // for a v2 city that sets a key v2 ignores (v2IgnoredSettings); OK
 // otherwise. The message names the resolved mode and why: set explicitly, the
@@ -318,6 +319,9 @@ func (c *sessionReconcilerDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.Che
 		r.Status = doctor.StatusWarning
 		r.Message = fmt.Sprintf("[daemon] session_reconciler = %q is a deprecated alias for legacy; session reconciler: %s", raw, res)
 		r.FixHint = `set session_reconciler = "legacy"`
+		if len(holds) == 0 {
+			r.FixHint = legacyPinDeprecatedHint
+		}
 	case res.Reason == reconcilerFallbackLegacy:
 		r.Status = doctor.StatusWarning
 		r.Message = "session reconciler: " + res.String()
