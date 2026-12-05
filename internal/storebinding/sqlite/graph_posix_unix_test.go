@@ -8,6 +8,8 @@ package sqlite
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/platform/livefile"
 	"github.com/gastownhall/gascity/internal/storebinding"
 )
 
@@ -220,5 +223,39 @@ func TestCopyGraphSnapshotMakesReadOnlySourceComponentsOwnerWritable(t *testing.
 				t.Fatalf("closing private snapshot: %v", err)
 			}
 		})
+	}
+}
+
+func TestCaptureSQLiteSequenceFloorCensusUsesPinnedDescriptorForValueAndHash(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, graphSequenceFloorFilename)
+	const censused = "7\n"
+	if err := os.WriteFile(path, []byte(censused), 0o600); err != nil {
+		t.Fatalf("writing censused floor: %v", err)
+	}
+	file, err := livefile.Open(path)
+	if err != nil {
+		t.Fatalf("opening censused floor: %v", err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+
+	replacement := filepath.Join(directory, "replacement")
+	if err := os.WriteFile(replacement, []byte("8\n"), 0o600); err != nil {
+		t.Fatalf("writing replacement floor: %v", err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatalf("replacing floor path: %v", err)
+	}
+
+	state, hash, err := captureSQLiteSequenceFloorCensusFromFile(context.Background(), file)
+	if err != nil {
+		t.Fatalf("capturing pinned sequence floor census: %v", err)
+	}
+	if !state.present || state.value != 7 {
+		t.Fatalf("pinned sequence floor state = %#v, want present value 7", state)
+	}
+	wantHash := sha256.Sum256([]byte(censused))
+	if hash != hex.EncodeToString(wantHash[:]) {
+		t.Fatalf("pinned sequence floor hash = %q, want %x", hash, wantHash)
 	}
 }

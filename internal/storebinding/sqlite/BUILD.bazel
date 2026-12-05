@@ -111,46 +111,56 @@ go_test(
         "//internal/beads",
         "//internal/coordclass",
         "//internal/pathutil",
-        "//internal/platform/livefile",
         "//internal/storebinding",
         "//internal/storebinding/storebindingtest",
         "//internal/testenv",
     ] + select({
         "@rules_go//go/platform:aix": [
+            "//internal/platform/livefile",
             "@org_modernc_sqlite//:sqlite",
         ],
         "@rules_go//go/platform:android": [
+            "//internal/platform/livefile",
             "//internal/testutil",
             "@org_golang_x_sys//unix",
             "@org_modernc_sqlite//:sqlite",
         ],
         "@rules_go//go/platform:darwin": [
+            "//internal/platform/livefile",
             "@org_modernc_sqlite//:sqlite",
         ],
         "@rules_go//go/platform:dragonfly": [
+            "//internal/platform/livefile",
             "@org_modernc_sqlite//:sqlite",
         ],
         "@rules_go//go/platform:freebsd": [
+            "//internal/platform/livefile",
             "@org_modernc_sqlite//:sqlite",
         ],
         "@rules_go//go/platform:illumos": [
+            "//internal/platform/livefile",
             "@org_modernc_sqlite//:sqlite",
         ],
         "@rules_go//go/platform:ios": [
+            "//internal/platform/livefile",
             "@org_modernc_sqlite//:sqlite",
         ],
         "@rules_go//go/platform:linux": [
+            "//internal/platform/livefile",
             "//internal/testutil",
             "@org_golang_x_sys//unix",
             "@org_modernc_sqlite//:sqlite",
         ],
         "@rules_go//go/platform:netbsd": [
+            "//internal/platform/livefile",
             "@org_modernc_sqlite//:sqlite",
         ],
         "@rules_go//go/platform:openbsd": [
+            "//internal/platform/livefile",
             "@org_modernc_sqlite//:sqlite",
         ],
         "@rules_go//go/platform:solaris": [
+            "//internal/platform/livefile",
             "@org_modernc_sqlite//:sqlite",
         ],
         "//conditions:default": [],

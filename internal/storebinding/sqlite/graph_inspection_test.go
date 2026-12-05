@@ -368,6 +368,9 @@ func TestGraphFenceCompletesInspectionFromTemporarySnapshot(t *testing.T) {
 }
 
 func TestAcquireGraphFenceRejectsTargetMovedAfterInspection(t *testing.T) {
+	if !sqliteWriterFencingSupported() {
+		t.Skip("SQLite writer fencing is only available on Linux")
+	}
 	root := t.TempDir()
 	graphDir := filepath.Join(root, "graph")
 	writer := openGraphSource(t, graphDir)
