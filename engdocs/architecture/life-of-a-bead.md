@@ -152,7 +152,9 @@ probes its legacy `workflow-control` identity), and runs these tiers in
 order, stopping at the first one that returns work:
 
 1. **Assigned, in progress** (crash recovery): `bd list --status in_progress`
-   for beads whose assignee is one of the session's identities. The tier
+   for beads whose assignee is one of the session's identities. Under
+   `bd_compatibility = "bd-1.0.5"` the read adds `--include-ephemeral`, so it
+   finds a claim stored on bd's wisp plane. The tier
    loops over `$GC_SESSION_ID`, `$GC_SESSION_NAME` and `$GC_ALIAS` in that
    order, skipping empty and repeated values, so work is found whichever
    identifier assigned it. A candidate that is blocked or parked on a

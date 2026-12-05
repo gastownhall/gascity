@@ -2148,6 +2148,57 @@ esac
 	}
 }
 
+// TestBD105CrashRecoverySurfacesClaimedNoHistoryWisp pins that under bd-1.0.5
+// compatibility a session finds an in_progress claim stored on bd's wisp plane
+// with no ephemeral key: bd-1.0.5 workflow beads default to no_history storage,
+// which bd places in the wisps table with ephemeral unset, so `bd list` admits
+// the row only with --include-ephemeral and the `ephemeral=true` probe never
+// matches it. Before the read carried the flag the claim was invisible and the
+// query printed "[]". The bd-1.0.4 rows are the control for both query kinds:
+// their read never asks for the plane, so the same bd state yields no claim.
+func TestBD105CrashRecoverySurfacesClaimedNoHistoryWisp(t *testing.T) {
+	a := Agent{Name: "worker", Dir: "rig"}
+	env := map[string]string{"GC_SESSION_NAME": "rig/worker"}
+	// The fake matches by argument presence, not position, so the test pins
+	// that the read asks for the plane, not where the flag sits.
+	fakeBd := `#!/bin/sh
+set -eu
+if [ "$1" = list ]; then
+  status=; plane=; assignee=
+  for arg in "$@"; do
+    case "$arg" in
+      in_progress) status=1 ;;
+      --include-ephemeral) plane=1 ;;
+      --assignee=rig/worker) assignee=1 ;;
+    esac
+  done
+  if [ -n "$status" ] && [ -n "$plane" ] && [ -n "$assignee" ]; then
+    printf '[{"id":"ga-claimed-wisp","issue_type":"task","assignee":"rig/worker","status":"in_progress","no_history":true}]'
+    exit 0
+  fi
+fi
+printf '[]'
+`
+	bd105 := QueryTopology{Beads: BeadsConfig{BDCompatibility: BeadsBDCompatibility105}}
+	for _, tc := range []struct {
+		name    string
+		command string
+		want    bool
+	}{
+		{"work query bd-1.0.5", a.EffectiveWorkQueryFor(bd105), true},
+		{"assigned-in-progress query bd-1.0.5", a.EffectiveAssignedInProgressQueryFor(bd105), true},
+		{"work query bd-1.0.4", a.EffectiveWorkQueryFor(QueryTopology{}), false},
+		{"assigned-in-progress query bd-1.0.4", a.EffectiveAssignedInProgressQueryFor(QueryTopology{}), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := runShellWithFakeBd(t, tc.command, env, fakeBd)
+			if got := strings.Contains(out, "ga-claimed-wisp"); got != tc.want {
+				t.Fatalf("surfaced claimed no_history wisp = %v, want %v; output %q", got, tc.want, out)
+			}
+		})
+	}
+}
+
 func TestEffectiveWorkQueryCustom(t *testing.T) {
 	a := Agent{Name: "mayor", WorkQuery: "bd ready --label=pool:polecats"}
 	got := a.EffectiveWorkQuery()
