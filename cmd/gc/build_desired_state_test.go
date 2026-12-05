@@ -14668,13 +14668,14 @@ func TestBuildDesiredState_RigDispatcherOnLegacyCityStillProbesRigStore(t *testi
 }
 
 // SESSION-RECON-015: an API-created agent session bead carries
-// session_origin=ephemeral with agent_name set and no pool markers
-// (pool_managed / pool_slot). On a multi-session template that bead is
-// user-created capacity, not controller-created pool capacity, so
-// desired-state construction must keep it — including when the same backing
-// template also carries a configured [[named_session]], which owns the
-// template's canonical identity but must not evict the separate ad-hoc
-// session bead.
+// session_origin=ephemeral with agent_name set, the api_created marker and no
+// pool markers (pool_managed / pool_slot). On a multi-session template that
+// bead is user-created capacity, not controller-created pool capacity, so
+// desired-state construction must keep it as a user-owned, non-manual session
+// — including when the same backing template also carries a configured
+// [[named_session]], which owns the template's canonical identity but must not
+// evict the separate ad-hoc session bead. Its unmarked twin, a row from before
+// the marker, stays desired as a legacy manual session.
 func TestBuildDesiredState_APICreatedAgentSessionBeadStaysDesired(t *testing.T) {
 	const (
 		sessionName = "test-city--worker-adhoc"
@@ -14711,39 +14712,53 @@ func TestBuildDesiredState_APICreatedAgentSessionBeadStaysDesired(t *testing.T) 
 			},
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cityPath := t.TempDir()
-			store := beads.NewMemStore()
-			if _, err := store.Create(beads.Bead{
-				Title:  "adhoc worker",
-				Type:   sessionBeadType,
-				Labels: []string{sessionBeadLabel, "template:worker"},
-				Metadata: map[string]string{
+		for _, marked := range []bool{true, false} {
+			name := tc.name + "/marked"
+			if !marked {
+				name = tc.name + "/unmarked"
+			}
+			t.Run(name, func(t *testing.T) {
+				cityPath := t.TempDir()
+				store := beads.NewMemStore()
+				meta := map[string]string{
 					"template":       "worker",
 					"session_name":   sessionName,
 					"agent_name":     agentName,
 					"state":          "active",
 					"session_origin": "ephemeral",
-				},
-			}); err != nil {
-				t.Fatal(err)
-			}
+				}
+				if marked {
+					meta["api_created"] = "true"
+				}
+				if _, err := store.Create(beads.Bead{
+					Title:    "adhoc worker",
+					Type:     sessionBeadType,
+					Labels:   []string{sessionBeadLabel, "template:worker"},
+					Metadata: meta,
+				}); err != nil {
+					t.Fatal(err)
+				}
 
-			var stderr bytes.Buffer
-			dsResult := buildDesiredState("test-city", cityPath, time.Now().UTC(), tc.cfg, runtime.NewFake(), store, &stderr)
-			tp, ok := dsResult.State[sessionName]
-			if !ok {
-				t.Fatalf("API-created agent session %q missing from desired state, got keys %v; stderr=%s",
-					sessionName, mapKeys(dsResult.State), stderr.String())
-			}
-			if tp.TemplateName != "worker" {
-				t.Fatalf("desired[%q].TemplateName = %q, want worker", sessionName, tp.TemplateName)
-			}
-			if tp.ConfiguredNamedIdentity != "" {
-				t.Fatalf("desired[%q].ConfiguredNamedIdentity = %q, want empty — the ad-hoc bead must not adopt the named session identity",
-					sessionName, tp.ConfiguredNamedIdentity)
-			}
-		})
+				var stderr bytes.Buffer
+				dsResult := buildDesiredState("test-city", cityPath, time.Now().UTC(), tc.cfg, runtime.NewFake(), store, &stderr)
+				tp, ok := dsResult.State[sessionName]
+				if !ok {
+					t.Fatalf("API-created agent session %q missing from desired state, got keys %v; stderr=%s",
+						sessionName, mapKeys(dsResult.State), stderr.String())
+				}
+				if tp.TemplateName != "worker" {
+					t.Fatalf("desired[%q].TemplateName = %q, want worker", sessionName, tp.TemplateName)
+				}
+				if tp.ConfiguredNamedIdentity != "" {
+					t.Fatalf("desired[%q].ConfiguredNamedIdentity = %q, want empty — the ad-hoc bead must not adopt the named session identity",
+						sessionName, tp.ConfiguredNamedIdentity)
+				}
+				if tp.ManualSession == marked || tp.APICreated != marked {
+					t.Fatalf("desired[%q] ManualSession=%v APICreated=%v, want ManualSession=%v APICreated=%v",
+						sessionName, tp.ManualSession, tp.APICreated, !marked, marked)
+				}
+			})
+		}
 	}
 }
 

@@ -2467,6 +2467,7 @@ go_test(
         "session_model_phase2_pin_spec_test.go",
         "session_name_lookup_test.go",
         "session_observation_uncertainty_test.go",
+        "session_origin_api_created_test.go",
         "session_overrides_test.go",
         "session_ownership_test.go",
         "session_pending_create_fence_test.go",
