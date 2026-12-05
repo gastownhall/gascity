@@ -149,6 +149,34 @@ func TestPoolClaimBackstopContent_IgnoresConfiguredNudge(t *testing.T) {
 	}
 }
 
+// TestHeldClaimNudgeFor: a started seat of a known template gets the
+// built-in held-claim line naming its claim, whatever its nudge says; a seat
+// whose template names no configured agent gets none.
+func TestHeldClaimNudgeFor(t *testing.T) {
+	want := fmt.Sprintf(defaultHeldClaimNudge, "ga-1")
+	for name, nudge := range map[string]string{
+		"empty":       "",
+		"procedure":   "Check for merge-ready beads and merge them to main.",
+		"claim line":  "gc hook --claim --json",
+		"--drain-ack": "gc hook --claim --drain-ack --json",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := idleClaimTestCfg()
+			cfg.Agents[0].Nudge = nudge
+			if got := heldClaimNudgeFor(cfg, idleClaimPoolSession(), " ga-1 "); got != want {
+				t.Fatalf("held claim nudge = %q, want %q", got, want)
+			}
+		})
+	}
+	t.Run("unknown template", func(t *testing.T) {
+		session := idleClaimPoolSession()
+		session.Metadata["template"] = "unknown-agent"
+		if got := heldClaimNudgeFor(idleClaimTestCfg(), session, "ga-1"); got != "" {
+			t.Fatalf("held claim nudge for unknown template = %q, want empty", got)
+		}
+	})
+}
+
 func TestPoolClaimBackstopContent_FailsClosedForUnknownTemplate(t *testing.T) {
 	cfg := idleClaimTestCfg()
 	session := idleClaimPoolSession()
