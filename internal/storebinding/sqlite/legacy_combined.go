@@ -16,6 +16,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/coordclass"
+	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/storebinding"
 )
 
@@ -307,7 +308,7 @@ func legacyCombinedTargetPath(target storebinding.FenceTarget) (string, storebin
 	if err != nil || parsed.Scheme != "file" || parsed.Host != "" || parsed.RawQuery != "" || parsed.Path == "" {
 		return "", storebinding.FenceComponentTarget{}, fmt.Errorf("opening legacy combined source: invalid fence target")
 	}
-	path := filepath.Clean(parsed.Path)
+	path := filepath.Clean(pathutil.FileURIPath(parsed.Path))
 	if !filepath.IsAbs(path) || filepath.Base(path) != legacyCombinedDatabaseFilename || filepath.Base(filepath.Dir(path)) != ".beads" || filepath.Base(filepath.Dir(filepath.Dir(path))) != "infra" || filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(path)))) != ".gc" {
 		return "", storebinding.FenceComponentTarget{}, fmt.Errorf("opening legacy combined source: invalid fence target")
 	}
