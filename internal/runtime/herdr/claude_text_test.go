@@ -56,7 +56,7 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 	}{
 		{
 			name:    "fresh claude launch",
-			cfg:     runtime.Config{Command: "claude --effort medium", PromptSuffix: shellquote.Quote(primed), Nudge: claim},
+			cfg:     runtime.Config{Command: "claude --effort medium", ProviderName: claudeKind, PromptSuffix: shellquote.Quote(primed), Nudge: claim},
 			startup: primed + "\n\n" + claim,
 			claude:  true,
 			args:    "--effort medium ",
@@ -66,7 +66,7 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 			// gc's restart of a session with a resume key: no prime, and the
 			// whole restart text in the nudge.
 			name:    "resumed claude launch",
-			cfg:     runtime.Config{Command: "claude --resume 7f3c2a1e", Nudge: primed + "\n\n---\n\n" + claim},
+			cfg:     runtime.Config{Command: "claude --resume 7f3c2a1e", ProviderName: claudeKind, Nudge: primed + "\n\n---\n\n" + claim},
 			startup: primed + "\n\n---\n\n" + claim,
 			claude:  true,
 			args:    "--resume 7f3c2a1e ",
@@ -74,7 +74,7 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 		},
 		{
 			name:    "claude prime without a beacon",
-			cfg:     runtime.Config{Command: "claude", PromptSuffix: shellquote.Quote(role)},
+			cfg:     runtime.Config{Command: "claude", ProviderName: claudeKind, PromptSuffix: shellquote.Quote(role)},
 			startup: role,
 			claude:  true,
 		},
@@ -164,7 +164,7 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 				if strings.Contains(calls, "agent start ") {
 					t.Fatalf("a wrapper launch was swapped for herdr's canonical agent:\n%s", calls)
 				}
-				if want := strings.ReplaceAll(tc.rawRun, "%FLAG%", "--append-system-prompt-file "+path); !strings.Contains(calls, want) {
+				if want := strings.ReplaceAll(tc.rawRun, "%FLAG%", shellquote.Join([]string{"--append-system-prompt-file", path})); !strings.Contains(calls, want) {
 					t.Fatalf("the wrapper launch was not kept as %q:\n%s", want, calls)
 				}
 				if !strings.Contains(tc.rawRun, "%FLAG%") && strings.Contains(calls, "--append-system-prompt-file") {
