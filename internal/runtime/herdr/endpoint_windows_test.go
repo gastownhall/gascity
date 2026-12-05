@@ -705,9 +705,11 @@ func TestServerAliveFollowsThePipeNotThePointerFile(t *testing.T) {
 	if c.serverAlive() {
 		t.Fatal("serverAlive() = true with only herdr's pointer file and no pipe; want false")
 	}
-	c.removeStaleSocket()
+	if err := c.clearDeadSocket(); err != nil {
+		t.Fatalf("clearDeadSocket() = %v; want nil", err)
+	}
 	if b, err := os.ReadFile(sock); err != nil || string(b) != pointer {
-		t.Fatalf("removeStaleSocket changed herdr's pointer file: %q, %v", b, err)
+		t.Fatalf("clearDeadSocket changed herdr's pointer file: %q, %v", b, err)
 	}
 
 	ln, err := listenHerdrEndpoint(sock)
