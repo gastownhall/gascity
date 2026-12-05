@@ -15,6 +15,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/test/dolttest"
 )
@@ -635,5 +636,119 @@ func TestProjectIdentityL3AdapterContractAndManagedComposition(t *testing.T) {
 	}
 	if !l1OK || !l3OK || l1 != "composition-id" || l2 != "composition-id" || l3 != "composition-id" {
 		t.Fatalf("composition state = (L1:%q/%v L2:%q L3:%q/%v), want composition-id in all layers", l1, l1OK, l2, l3, l3OK)
+	}
+}
+
+// startCityUserDoltServer starts a real Dolt server whose database "hq" holds
+// a project_id and is reachable by the non-root account cityuser (password
+// citypass) as well as by a passwordless root. It clears every ambient source
+// of Dolt credentials so a test names the one it wants.
+func startCityUserDoltServer(t *testing.T) (port string, cleanup func()) {
+	t.Helper()
+	// Creating any account makes Dolt persist its privileges, which drops the
+	// implicit passwordless root, so root is created explicitly too.
+	queries := append(seedDatabaseProjectIDQueries("p-real"),
+		"CREATE USER 'root'@'%'",
+		"GRANT ALL ON *.* TO 'root'@'%'",
+		"CREATE USER 'cityuser'@'%' IDENTIFIED BY 'citypass'",
+		"GRANT ALL ON hq.* TO 'cityuser'@'%'",
+	)
+	repoDir := filepath.Join(t.TempDir(), "hq")
+	_, serverPort, _, stop := startRealDoltServer(t, repoDir, "", queries...)
+	t.Setenv("GC_DOLT_USER", "")
+	t.Setenv("GC_DOLT_PASSWORD", "")
+	t.Setenv("BEADS_DOLT_PASSWORD", "")
+	t.Setenv("BEADS_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "no-credentials"))
+	return fmt.Sprintf("%d", serverPort), stop
+}
+
+// writeScopeDoltPassword stores password where bd keeps a scope's own Dolt
+// password.
+func writeScopeDoltPassword(t *testing.T, scopeRoot, password string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(scopeRoot, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	content := "BEADS_DOLT_PASSWORD=" + password + "\n"
+	if err := os.WriteFile(filepath.Join(scopeRoot, ".beads", ".env"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An external server's non-root account reaches ensure-project-id as the scope
+// resolves it: the user on the target, and the password from the scope's own
+// .beads/.env when GC_DOLT_PASSWORD is not set.
+func TestEnsureManagedDoltProjectIDAtTargetUsesScopeAccountOnExternalServer(t *testing.T) {
+	port, cleanup := startCityUserDoltServer(t)
+	defer cleanup()
+	city := t.TempDir()
+	metadataPath := writeProjectIDMetadataFile(t, city, "")
+	writeScopeDoltPassword(t, city, "citypass")
+
+	target := contract.DoltConnectionTarget{Host: "127.0.0.1", Port: port, User: "cityuser", Database: "hq", External: true}
+	report, err := ensureManagedDoltProjectIDAtTarget(metadataPath, target, city, events.Discard)
+	if err != nil {
+		t.Fatalf("ensureManagedDoltProjectIDAtTarget as cityuser: %v", err)
+	}
+	if report.ProjectID != "p-real" {
+		t.Fatalf("database project_id = %q, want p-real", report.ProjectID)
+	}
+}
+
+// GC_DOLT_USER names the account when the target carries none, the same order
+// doltauth gives every other gc connection.
+func TestEnsureManagedDoltProjectIDAtTargetReadsAccountFromEnvironment(t *testing.T) {
+	port, cleanup := startCityUserDoltServer(t)
+	defer cleanup()
+	city := t.TempDir()
+	metadataPath := writeProjectIDMetadataFile(t, city, "")
+	t.Setenv("GC_DOLT_USER", "cityuser")
+	t.Setenv("GC_DOLT_PASSWORD", "citypass")
+
+	target := contract.DoltConnectionTarget{Host: "127.0.0.1", Port: port, Database: "hq", External: true}
+	report, err := ensureManagedDoltProjectIDAtTarget(metadataPath, target, city, events.Discard)
+	if err != nil {
+		t.Fatalf("ensureManagedDoltProjectIDAtTarget with GC_DOLT_USER: %v", err)
+	}
+	if report.ProjectID != "p-real" {
+		t.Fatalf("database project_id = %q, want p-real", report.ProjectID)
+	}
+}
+
+// Nothing configured still means root: an external target with no user and no
+// password reaches a passwordless root.
+func TestEnsureManagedDoltProjectIDAtTargetFallsBackToRootWhenNothingConfigured(t *testing.T) {
+	port, cleanup := startCityUserDoltServer(t)
+	defer cleanup()
+	city := t.TempDir()
+	metadataPath := writeProjectIDMetadataFile(t, city, "")
+
+	target := contract.DoltConnectionTarget{Host: "127.0.0.1", Port: port, Database: "hq", External: true}
+	report, err := ensureManagedDoltProjectIDAtTarget(metadataPath, target, city, events.Discard)
+	if err != nil {
+		t.Fatalf("ensureManagedDoltProjectIDAtTarget as root: %v", err)
+	}
+	if report.ProjectID != "p-real" {
+		t.Fatalf("database project_id = %q, want p-real", report.ProjectID)
+	}
+}
+
+// A managed local Dolt keeps its account: an ambient GC_DOLT_USER that was
+// ignored by these helpers before must not redirect the connection now. An
+// account the server does not know would fail if it did.
+func TestEnsureManagedDoltProjectIDAtTargetIgnoresAmbientUserOnManagedServer(t *testing.T) {
+	port, cleanup := startCityUserDoltServer(t)
+	defer cleanup()
+	city := t.TempDir()
+	metadataPath := writeProjectIDMetadataFile(t, city, "")
+	t.Setenv("GC_DOLT_USER", "nobody")
+
+	target := contract.DoltConnectionTarget{Host: "127.0.0.1", Port: port, Database: "hq"}
+	report, err := ensureManagedDoltProjectIDAtTarget(metadataPath, target, city, events.Discard)
+	if err != nil {
+		t.Fatalf("ensureManagedDoltProjectIDAtTarget on a managed target: %v", err)
+	}
+	if report.ProjectID != "p-real" {
+		t.Fatalf("database project_id = %q, want p-real", report.ProjectID)
 	}
 }
