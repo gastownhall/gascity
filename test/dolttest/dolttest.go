@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -52,9 +53,12 @@ func reap(root string) {
 // --config or --data-dir path lives under such a run dir (see reap's doc for
 // why both are checked), the owner pid is parsed from the run-dir name and the
 // process is reaped only if that pid is no longer alive — sparing live
-// concurrent runs. Because SIGKILL is uncatchable in-process, a next-run
-// startup sweep is the only reaper for those orphans; call this at suite
-// startup, before the run spawns any dolt of its own.
+// concurrent runs. The owner pid is a number from the run's own PID namespace,
+// so it is judged only for a server in the sweeper's PID namespace: a server in
+// another one (a Bazel sandbox action, a container) is never reaped here, and
+// dies with that namespace's init. Because SIGKILL is uncatchable in-process, a
+// next-run startup sweep is the only reaper for those orphans; call this at
+// suite startup, before the run spawns any dolt of its own.
 func SweepStale(parent, prefix string) {
 	if parent == "" || prefix == "" {
 		return
@@ -62,7 +66,7 @@ func SweepStale(parent, prefix string) {
 	parent = filepath.Clean(parent)
 	var stale []int
 	for pid, cmd := range scanDoltSQLServers() {
-		if staleRunDirServer(pid, cmd, parent, prefix, nil, pidAlive) {
+		if staleRunDirServer(pid, cmd, parent, prefix, samePIDNamespaceAsSelf, pidAlive) {
 			stale = append(stale, pid)
 		}
 	}
@@ -70,8 +74,11 @@ func SweepStale(parent, prefix string) {
 }
 
 // staleRunDirServer reports whether the dolt server pid (command line cmd)
-// belongs to a run dir under parent whose owner has exited.
-func staleRunDirServer(_ int, cmd, parent, prefix string, _, alive func(int) bool) bool {
+// belongs to a run dir "<parent>/<prefix><owner>-<rand>" whose owner has
+// exited. The owner is probed with alive only when samePIDNamespace(pid) holds:
+// the owner pid is in the run's PID namespace, so a verdict from another one
+// would reap a live server or spare a dead one by luck.
+func staleRunDirServer(pid int, cmd, parent, prefix string, samePIDNamespace, alive func(int) bool) bool {
 	runDir, ok := runDirUnder(doltConfigPath(cmd), parent, prefix)
 	if !ok {
 		runDir, ok = runDirUnder(doltDataDirPath(cmd), parent, prefix)
@@ -80,11 +87,25 @@ func staleRunDirServer(_ int, cmd, parent, prefix string, _, alive func(int) boo
 		return false
 	}
 	owner, ok := ownerPIDFromRunDir(filepath.Base(runDir), prefix)
-	return ok && !alive(owner)
+	return ok && samePIDNamespace(pid) && !alive(owner)
 }
 
-// samePIDNamespaceAsSelf reports whether pid runs in this process's PID namespace.
-func samePIDNamespaceAsSelf(int) bool { return true }
+// samePIDNamespaceAsSelf reports whether pid runs in this process's PID
+// namespace. A host without /proc namespaces has only one; on Linux, any read
+// failure reports false, so an unobservable server is spared. It mirrors
+// cmd/gc's helper of the same name, which package main keeps this package from
+// importing.
+func samePIDNamespaceAsSelf(pid int) bool {
+	if runtime.GOOS != "linux" {
+		return true
+	}
+	self, err := os.Readlink("/proc/self/ns/pid")
+	if err != nil {
+		return false
+	}
+	other, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "ns", "pid"))
+	return err == nil && other == self
+}
 
 // SweepOrphanStoreDirs runs the symptom-based fallback sweep
 // (internal/doltorphan.Sweep) over root, removing stray dolt store
