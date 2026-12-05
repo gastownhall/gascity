@@ -1,6 +1,7 @@
 package main
 
 import (
+	"maps"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/session"
@@ -77,6 +78,6 @@ func freshCycleClearKey(f finalizeFacts) finalizeChoice {
 // handoff, so the next pass's divergence check does not cycle it again.
 func anchorFreshCycle(patch session.MetadataPatch, f finalizeFacts) {
 	if f.AssignedBead != "" {
-		patch[session.CurrentBeadIDKey] = f.AssignedBead
+		maps.Copy(patch, session.CurrentBeadPatch(f.AssignedBead, f.Now))
 	}
 }

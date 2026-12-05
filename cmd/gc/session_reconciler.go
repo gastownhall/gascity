@@ -4951,7 +4951,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					"should_wake": shouldWake,
 				})
 			}
-			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, stderr); fold != nil {
+			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, clk.Now(), stderr); fold != nil {
 				tick.apply(target.info.ID, fold)
 			}
 			// Capture-at-append: the recordCurrentBeadIDOnWake fold above lands on
@@ -5063,7 +5063,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// stale sibling bead instead of the session's actual current
 			// assignment (Finding 4/#3835 review). Idempotent —
 			// recordCurrentBeadIDOnWake no-ops when the bead ID is unchanged.
-			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, stderr); fold != nil {
+			if fold := recordCurrentBeadIDOnWake(target.info, sessFront, decision.AssignedWorkBeadID, clk.Now(), stderr); fold != nil {
 				tick.apply(target.info.ID, fold)
 			}
 			beganIdleRespawn, idleRespawnFold, observationErr := beginIdleRespawnDrainIfIdle(info, eval, dt, sp, sessFront, clk)

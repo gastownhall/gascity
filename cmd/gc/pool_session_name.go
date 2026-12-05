@@ -276,7 +276,13 @@ func releaseOrphanedPoolAssignments(
 	memoizedProbeCount := 0
 	fallbackProbeCount := 0
 
-	openIdentifiers := makeOpenSessionStoreRefIndex(cityPath, cfg, store, openSessionInfos, storeRefAware)
+	// Both indexes read one claim-ref answer, so a row's identities and its
+	// current-bead pointer reach the same stores.
+	var claimRefs []string
+	if storeRefAware {
+		claimRefs = assignedWorkClaimRefs(cityPath, cfg, store)
+	}
+	openIdentifiers := makeOpenSessionStoreRefIndex(cityPath, cfg, claimRefs, openSessionInfos, storeRefAware)
 	legacyOpenIdentifiers := make(map[string]struct{}, len(openSessionInfos)*5)
 	for _, info := range openSessionInfos {
 		if info.Closed {
@@ -287,11 +293,7 @@ func releaseOrphanedPoolAssignments(
 		}
 	}
 
-	var currentBeadClaimRefs []string
-	if storeRefAware {
-		currentBeadClaimRefs = assignedWorkClaimRefs(cityPath, cfg, store)
-	}
-	currentBeads := makeCurrentBeadReporters(cityPath, cfg, currentBeadClaimRefs, openSessionInfos, storeRefAware)
+	currentBeads := makeCurrentBeadReporters(cityPath, cfg, claimRefs, openSessionInfos, storeRefAware)
 	currentBeadKeepCount := 0
 
 	var released []releasedPoolAssignment
@@ -364,14 +366,14 @@ func releaseOrphanedPoolAssignments(
 			if liveEphemeralSessionForTemplate(openSessionInfos, cfg, cityPath, agentCfg, assignee, template, workStoreRef, storeRefAware) {
 				continue
 			}
-			// A replacement pool session can run work whose claim still names
-			// its drained predecessor: it continued the work without
-			// re-claiming, so no assignee spelling maps to it (#6362). Its own
-			// currently_processing_bead_id is then the only evidence that the
-			// work is alive, and holders accepts that evidence only from rows
-			// that can be running the work (see currentBeadReporters). The
-			// gate only retains: it rewrites neither the claim nor the session
-			// row.
+			// An awake pool row's currently_processing_bead_id can vouch for
+			// work whose claim no open session answers to, but only while no
+			// write has touched the work since the row stamped its pointer
+			// (see currentBeadReporters). That does not cover #6362: a claim
+			// rewritten to name the drained predecessor after the
+			// replacement's stamp is released here, as a dead hand-off is,
+			// and #6362 stays open. The gate only retains: it rewrites
+			// neither the claim nor the session row.
 			if holders := currentBeads.holders(wb, agentCfg, workStoreRef, storeRefAware); len(holders) > 0 {
 				currentBeadKeepCount++
 				keepLog.log(wb.ID, assignee, currentBeadKeepReason(holders))
@@ -499,12 +501,15 @@ func (l *deadAssigneeKeepLog) log(id, assignee, why string) bool {
 //
 // Every per-bead gate from releaseOrphanedPoolAssignments applies unchanged,
 // including the live re-read in liveWorkAssignmentStillReleasable — the tick
-// snapshot names candidates but never by itself justifies a release. The one
-// exception is the foreign-claim gate, which this site does not consult: every
-// identifier it releases under is read off this city's own orphaned session
-// bead or derived from its roster for that bead, so it already carries the
-// provenance that gate looks for (see the package comment in
-// pool_orphan_foreign_identity.go).
+// snapshot names candidates but never by itself justifies a release. There
+// are two exceptions. This site does not consult the foreign-claim gate:
+// every identifier it releases under is read off this city's own orphaned
+// session bead or derived from its roster for that bead, so it already
+// carries the provenance that gate looks for (see the package comment in
+// pool_orphan_foreign_identity.go). Nor does it consult the current-bead gate
+// (currentBeadReporters): this site releases only work claimed by the one
+// orphaned seat it was handed, and does not read the other rows' pointers, so
+// an awake replacement reporting such work does not keep it here.
 //
 // assignedWorkStores is the index-aligned snapshot of the legs the census read
 // assignedWorkBeads through, and it is how a binding-resident row is released at
@@ -628,13 +633,15 @@ const unresolvedOpenSessionStoreRef = "\x00unresolved"
 // The \x00 prefix cannot collide with a real rig name.
 const crossStoreOpenSessionStoreRef = "\x00crossstore"
 
-func makeOpenSessionStoreRefIndex(cityPath string, cfg *config.City, leading beads.Store, openSessionInfos []session.Info, storeRefAware bool) map[string]map[string]struct{} {
+// makeOpenSessionStoreRefIndex indexes the open rows' assignee identities by
+// the store refs each row reaches. claimRefs is the city-level
+// assignedWorkClaimRefs answer, a property of the CITY that the caller
+// resolves once and shares with makeCurrentBeadReporters.
+func makeOpenSessionStoreRefIndex(cityPath string, cfg *config.City, claimRefs []string, openSessionInfos []session.Info, storeRefAware bool) map[string]map[string]struct{} {
 	index := make(map[string]map[string]struct{}, len(openSessionInfos)*5)
 	if !storeRefAware {
 		return index
 	}
-	// A property of the CITY, so it is resolved once rather than per session.
-	claimRefs := assignedWorkClaimRefs(cityPath, cfg, leading)
 	for _, info := range openSessionInfos {
 		if info.Closed {
 			continue
@@ -662,9 +669,26 @@ func makeOpenSessionStoreRefIndex(cityPath string, cfg *config.City, leading bea
 // The pointer is weak evidence. Every writer stamps work whose assignee
 // matched the row on that tick, and nothing clears it: it changes only when
 // the row is anchored to other assigned work. So a row whose bead was handed
-// to another session keeps naming it, and once that session dies the claim
-// looks exactly like #6362: an awake row names a bead claimed by a closed row.
-// The filters admit the pointer only where #6362 can happen:
+// to another session keeps naming it, and once that session dies an awake row
+// names a bead claimed by a closed row. The pointer is not cleared on
+// hand-off, because wake_mode=fresh reads the old pointer to see that a row
+// was given new work (RequiresFreshCycle). Instead the sweep orders it
+// against the work bead: a pointer stamped before the bead's last update
+// (session.CurrentBeadStampedAtKey) cannot show that the row continued the
+// current claim.
+//
+// That ordering cannot tell a dead hand-off from #6362's claim-rewrite shape,
+// a claim rewritten to name the replacement's drained predecessor after the
+// replacement stamped the work. Both rewrite the claim after the stamp, so
+// both are released, and the gate does not fix #6362. Since the stamp
+// records only work the row's own identities matched, and the identity gates
+// above already keep that work while its claim is unchanged, a claim reaches
+// this gate unchanged since the stamp only through two gaps: a hand-off that
+// lands between the tick's assigned-work snapshot and the stamp write (the
+// legacy writers stamp write time, not the time the snapshot was read), and
+// skew between the controller clock and the store clock. The keep is
+// therefore rare, and every keep is logged. The filters below narrow it
+// further:
 //
 //   - awake rows only: a row in any other state (asleep, drained, draining,
 //     creating, suspended, quarantined) keeps its last pointer without
@@ -679,16 +703,18 @@ func makeOpenSessionStoreRefIndex(cityPath string, cfg *config.City, leading bea
 //     is isManualSessionInfoForAgent, the pairing poolSlotRetireOwnsSeat uses;
 //   - a row whose agent does not resolve counts for nothing, although the
 //     identity index lets such a row match every store;
+//   - a row with no parseable stamp time counts for nothing: its pointer
+//     cannot be ordered against the claim;
 //   - holders adds the per-claim filters: in_progress work, the work's own
-//     routed agent, and a store the row reaches.
+//     routed agent, a store the row reaches, and a stamp later than the work
+//     bead's last update. A pool session that handed its bead to another
+//     session of the same agent, which then died holding it, therefore no
+//     longer keeps the dead claim, however long it stays awake
+//     (TestReleaseOrphanedPoolAssignments_HandedOffPointerReleasesThroughRealStamp).
+//     The cost is that a replacement's pointer stops vouching once anything
+//     updates the work bead after the stamp, and the claim is released as it
+//     was before the gate existed.
 //
-// One case remains, because it cannot be told apart from #6362: an awake pool
-// session hands its bead to another session of the same agent, which dies
-// holding it. The first session still reports the bead, so while it has no
-// assigned work of its own the sweep keeps the dead claim. The keep lasts
-// until that session leaves the awake state or is anchored to other work,
-// which restamps its pointer
-// (TestReleaseOrphanedPoolAssignments_HandedOffPointerKeepsUntilTheRowMovesOn).
 // Every keep is logged, once per reason when the caller passes a keep log.
 // Only a caller that passes a phase recorder, the legacy controller tick,
 // also counts keeps (current_bead_keep_count); under the v2 reconciler and
@@ -704,6 +730,9 @@ type currentBeadReporter struct {
 	// (openSessionReachableStoreRefInfo), nil when the sweep is not store-ref
 	// aware.
 	storeRefs []string
+	// stampedAt is when the row's pointer was stamped
+	// (session.CurrentBeadStampedAtKey).
+	stampedAt time.Time
 }
 
 // makeCurrentBeadReporters builds currentBeadReporters from the sweep's open
@@ -720,7 +749,11 @@ func makeCurrentBeadReporters(cityPath string, cfg *config.City, claimRefs []str
 		if agentCfg == nil || !isEphemeralSessionInfoForAgent(info, agentCfg) || isManualSessionInfoForAgent(info, agentCfg) {
 			continue
 		}
-		reporter := currentBeadReporter{rowID: info.ID, agent: agentCfg.QualifiedName()}
+		stampedAt, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(info.CurrentlyProcessingBeadAt))
+		if err != nil {
+			continue
+		}
+		reporter := currentBeadReporter{rowID: info.ID, agent: agentCfg.QualifiedName(), stampedAt: stampedAt}
 		if storeRefAware {
 			reporter.storeRefs = openSessionReachableStoreRefInfo(cityPath, cfg, claimRefs, info)
 		}
@@ -737,14 +770,21 @@ func makeCurrentBeadReporters(cityPath string, cfg *config.City, claimRefs []str
 // assignee identities do. Only in_progress work has a holder: a session runs
 // work it claimed, and an open bead left on a dead assignee (the #2793
 // graph.v2 step shape) is no session's current work.
+//
+// A row holds wb only when it stamped its pointer after wb's last update, so
+// the pointer postdates the current claim (see currentBeadReporters). A store
+// may truncate UpdatedAt to whole seconds, so the bound is rounded up to the
+// next second, and work with no UpdatedAt has no holder: neither can show the
+// stamp came after the claim.
 func (r currentBeadReporters) holders(wb beads.Bead, agentCfg *config.Agent, workStoreRef string, storeRefAware bool) []string {
-	if agentCfg == nil || wb.Status != "in_progress" {
+	if agentCfg == nil || wb.Status != "in_progress" || wb.UpdatedAt.IsZero() {
 		return nil
 	}
+	claimBound := wb.UpdatedAt.Truncate(time.Second).Add(time.Second)
 	agent := agentCfg.QualifiedName()
 	var rows []string
 	for _, reporter := range r[wb.ID] {
-		if reporter.agent != agent {
+		if reporter.agent != agent || reporter.stampedAt.Before(claimBound) {
 			continue
 		}
 		if storeRefAware && !slices.Contains(reporter.storeRefs, crossStoreOpenSessionStoreRef) && !slices.Contains(reporter.storeRefs, workStoreRef) {

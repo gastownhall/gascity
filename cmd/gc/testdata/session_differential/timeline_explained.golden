@@ -79,6 +79,7 @@ row:gc-1:synced_at legacy="T+0s" v2="T+10s" [§12.2#51 a7-lag]
 ## 0 seed (+20s)
 @ +0s
 provider:RemoveMeta s-gc-1 legacy="5" v2="" [§12.2#38 start-meta-clears]
+row:gc-1:currently_processing_bead_at legacy="<set>" v2="" [§12.2#37 current-bead-lag]
 row:gc-1:currently_processing_bead_id legacy="gw-1" v2="" [§12.2#37 current-bead-lag]
 row:gc-1:effective_sleep_after_idle legacy="off" v2="" [sleep-policy-keys]
 row:gc-1:requested_sleep_after_idle legacy="off" v2="" [sleep-policy-keys]
@@ -88,6 +89,7 @@ row:gc-1:sleep_policy_source legacy="legacy_off" v2="" [sleep-policy-keys]
 row:gc-1:state legacy="active" v2="awake" [§12.2#39 commit-writes-awake]
 @ +10s
 provider:RemoveMeta s-gc-1 resolved
+row:gc-1:currently_processing_bead_at resolved
 row:gc-1:currently_processing_bead_id resolved
 row:gc-1:state resolved
 ## 1 the live hash drifts (+1m40s)
@@ -106,8 +108,10 @@ row:gc-1:sleep_policy_source legacy="legacy_off" v2="" [sleep-policy-keys]
 @ +39s
 provider:RemoveMeta s-gc-1 resolved
 provider:SetMeta s-gc-1 resolved
+row:gc-1:currently_processing_bead_at legacy="<set>" v2="" [§12.2#37 current-bead-lag]
 row:gc-1:currently_processing_bead_id legacy="gw-1" v2="" [§12.2#37 current-bead-lag]
 @ +49s
+row:gc-1:currently_processing_bead_at resolved
 row:gc-1:currently_processing_bead_id resolved
 === a live quarantined row 31s after wake
 ## 0 seed (+0s)
@@ -123,8 +127,10 @@ row:gc-1:sleep_policy_source legacy="legacy_off" v2="" [sleep-policy-keys]
 @ +30s
 provider:RemoveMeta s-gc-1 resolved
 provider:SetMeta s-gc-1 resolved
+row:gc-1:currently_processing_bead_at legacy="<set>" v2="" [§12.2#37 current-bead-lag]
 row:gc-1:currently_processing_bead_id legacy="gw-1" v2="" [§12.2#37 current-bead-lag]
 @ +31s
+row:gc-1:currently_processing_bead_at resolved
 row:gc-1:currently_processing_bead_id resolved
 ## 2 settled (+1m21s)
 === a managed suspend drains, then wake
@@ -245,6 +251,7 @@ row:gc-1:wake_attempts legacy="0" v2="" [§12.2#35 fenced-timer-heal]
 @ +5m0s
 provider:RemoveMeta s-gc-1 legacy="5" v2="" [§12.2#38 start-meta-clears]
 row:gc-1:churn_count resolved
+row:gc-1:currently_processing_bead_at legacy="<set>" v2="" [§12.2#37 current-bead-lag]
 row:gc-1:currently_processing_bead_id legacy="gw-1" v2="" [§12.2#37 current-bead-lag]
 row:gc-1:effective_sleep_after_idle legacy="off" v2="" [sleep-policy-keys]
 row:gc-1:quarantined_until resolved
@@ -256,6 +263,7 @@ row:gc-1:state legacy="active" v2="awake" [§12.2#39 commit-writes-awake]
 row:gc-1:wake_attempts resolved
 @ +5m10s
 provider:RemoveMeta s-gc-1 resolved
+row:gc-1:currently_processing_bead_at resolved
 row:gc-1:currently_processing_bead_id resolved
 row:gc-1:state resolved
 @ +5m20s
@@ -753,6 +761,7 @@ row:gc-1:config_wake_suppressed legacy="true" v2="" [sleep-policy-keys]
 ## 0 seed (+20s)
 @ +0s
 provider:RemoveMeta s-gc-1 legacy="5" v2="" [§12.2#38 start-meta-clears]
+row:gc-1:currently_processing_bead_at legacy="<set>" v2="" [§12.2#37 current-bead-lag]
 row:gc-1:currently_processing_bead_id legacy="gw-1" v2="" [§12.2#37 current-bead-lag]
 row:gc-1:effective_sleep_after_idle legacy="off" v2="" [sleep-policy-keys]
 row:gc-1:requested_sleep_after_idle legacy="off" v2="" [sleep-policy-keys]
@@ -762,6 +771,7 @@ row:gc-1:sleep_policy_source legacy="legacy_off" v2="" [sleep-policy-keys]
 row:gc-1:state legacy="active" v2="awake" [§12.2#39 commit-writes-awake]
 @ +10s
 provider:RemoveMeta s-gc-1 resolved
+row:gc-1:currently_processing_bead_at resolved
 row:gc-1:currently_processing_bead_id resolved
 row:gc-1:state resolved
 ## 1 deferral keys left on the converged seat (+1m40s)

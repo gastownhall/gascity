@@ -411,6 +411,9 @@ type Info struct {
 	// (CurrentBeadIDKey). compute_awake_bridge maps it (trimmed) onto
 	// LifecycleInput.CurrentlyProcessingBeadID.
 	CurrentlyProcessingBeadID string // currently_processing_bead_id (raw)
+	// CurrentlyProcessingBeadAt is the RAW currently_processing_bead_at
+	// metadata (CurrentBeadStampedAtKey).
+	CurrentlyProcessingBeadAt string // currently_processing_bead_at (raw)
 	// CurrentClaimBeadID is the RAW current_claim_bead_id metadata
 	// (beadmeta.CurrentClaimBeadIDMetadataKey): the work the session claimed
 	// for itself (SetCurrentClaim), which CurrentClaimBeadID reads live.

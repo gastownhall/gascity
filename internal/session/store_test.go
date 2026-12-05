@@ -337,23 +337,28 @@ func TestSetMarkerEmptyValueClears(t *testing.T) {
 	}
 }
 
-// TestRecordCurrentBeadEmitsSingleKeySetMetadata proves RecordCurrentBead emits
-// a single-key SetMetadata of CurrentBeadIDKey — byte-identical to
-// recordCurrentBeadIDOnWake's raw store.SetMetadata write (NOT a batch).
-func TestRecordCurrentBeadEmitsSingleKeySetMetadata(t *testing.T) {
+// TestRecordCurrentBeadStampsPointerAndTimeInOneBatch proves RecordCurrentBead
+// writes the pointer and its stamp time (CurrentBeadPatch) in one
+// SetMetadataBatch, so no reader sees a pointer with another stamp's time.
+func TestRecordCurrentBeadStampsPointerAndTimeInOneBatch(t *testing.T) {
 	b := sessionBeadFixture("s-1", "open", nil)
 	is, rec := recordingStore(t, b)
+	at := time.Date(2026, time.November, 29, 9, 0, 0, 123, time.FixedZone("x", 3600))
 
-	if err := is.RecordCurrentBead("s-1", "gcg-42"); err != nil {
+	if err := is.RecordCurrentBead("s-1", "gcg-42", at); err != nil {
 		t.Fatalf("RecordCurrentBead: %v", err)
 	}
 	gotOps := opsOf(rec.Calls())
-	if !reflect.DeepEqual(gotOps, []string{"SetMetadata"}) {
-		t.Fatalf("RecordCurrentBead ops = %v, want [SetMetadata]", gotOps)
+	if !reflect.DeepEqual(gotOps, []string{"SetMetadataBatch"}) {
+		t.Fatalf("RecordCurrentBead ops = %v, want [SetMetadataBatch]", gotOps)
 	}
-	c := rec.CallsForOp("SetMetadata")[0]
-	if c.ID != "s-1" || c.Key != CurrentBeadIDKey || c.Value != "gcg-42" {
-		t.Errorf("RecordCurrentBead call = (%q,%q,%q), want (s-1,%q,gcg-42)", c.ID, c.Key, c.Value, CurrentBeadIDKey)
+	c := rec.CallsForOp("SetMetadataBatch")[0]
+	want := map[string]string{
+		CurrentBeadIDKey:        "gcg-42",
+		CurrentBeadStampedAtKey: "2026-11-29T08:00:00.000000123Z",
+	}
+	if c.ID != "s-1" || !reflect.DeepEqual(c.Metadata, want) {
+		t.Errorf("RecordCurrentBead call = (%q,%v), want (s-1,%v)", c.ID, c.Metadata, want)
 	}
 }
 

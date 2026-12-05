@@ -18,8 +18,8 @@ import (
 	"github.com/gastownhall/gascity/internal/session"
 )
 
-// currentBeadPredecessor is the drained predecessor row the claim still names
-// (#6362): closed, so no open session answers to the claim's assignee.
+// currentBeadPredecessor is the drained predecessor row the claim names:
+// closed, so no open session answers to the claim's assignee.
 func currentBeadPredecessor() session.Info {
 	return session.Info{
 		ID:            "sess-predecessor",
@@ -34,8 +34,18 @@ func currentBeadPredecessor() session.Info {
 	}
 }
 
+// currentBeadStampAfterWork is a pointer stamp time later than any work
+// bead a test creates, so a fixture row's pointer postdates the claim. The
+// table fixtures use it to exercise holders' other filters with the
+// ordering satisfied; no controller writer stamps a future time (see
+// TestReleaseOrphanedPoolAssignments_HandedOffPointerReleasesThroughRealStamp).
+func currentBeadStampAfterWork() string {
+	return time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano)
+}
+
 // currentBeadReplacement is an ephemeral pool row of template that reports
-// bead as its currently_processing_bead_id without ever re-claiming it.
+// bead as its currently_processing_bead_id without ever re-claiming it, and
+// stamped that pointer after the work's last update.
 func currentBeadReplacement(id, template string, state session.State, bead string) session.Info {
 	return session.Info{
 		ID:                        id,
@@ -47,6 +57,7 @@ func currentBeadReplacement(id, template string, state session.State, bead strin
 		PoolManaged:               true,
 		PoolSlot:                  "2",
 		CurrentlyProcessingBeadID: bead,
+		CurrentlyProcessingBeadAt: currentBeadStampAfterWork(),
 	}
 }
 
@@ -142,9 +153,11 @@ func currentBeadKeepLines(logs, id string) []string {
 }
 
 // AC-1: an awake replacement pool session of the routed agent that reports
-// the claimed bead as its currently_processing_bead_id is still executing it,
-// so the dead-assignee sweep keeps the claim although no open session answers
-// to its assignee. Covers the flat (not store-ref-aware) sweep, the
+// the claimed bead as its currently_processing_bead_id, stamped after the
+// work's last update, keeps the claim in the dead-assignee sweep although no
+// open session answers to its assignee. The fixture's stamp is synthetic
+// (currentBeadStampAfterWork); this pins holders' filters, not a path the
+// controller's writers reach. Covers the flat (not store-ref-aware) sweep, the
 // store-ref-aware city-store sweep, and a store-ref-aware sweep over
 // rig-store work the replacement can reach.
 func TestReleaseOrphanedPoolAssignments_KeepsAwakeSessionCurrentBead(t *testing.T) {
@@ -841,17 +854,93 @@ func TestReleaseOrphanedPoolAssignments_CountsCurrentBeadKeeps(t *testing.T) {
 	}
 }
 
-// The pointer keep cannot tell #6362 from a stale pointer, so this test pins
-// the case it accepts, reached through the real wake stamp. The stamp records
-// only work whose assignee matches the row, so through it an awake row comes
-// to name a bead claimed by a closed row only after the claim moved off the
-// row: the hand-off here, or, in #6362's shape, a claim that names the
-// drained predecessor again. The row runs X under its own claim and the
-// reconciler stamps X. X is then handed to another session of the same
-// agent, which dies holding it. The sweep keeps the dead claim while the row
-// stays awake with no assigned work of its own. Once the row is anchored to
-// other work, the stamp moves its pointer and the next sweep releases X.
-func TestReleaseOrphanedPoolAssignments_HandedOffPointerKeepsUntilTheRowMovesOn(t *testing.T) {
+// The pointer is ordered against the claim. A row whose pointer was stamped
+// before the work bead's last update cannot show it continued the current
+// claim, and neither can a row with no parseable stamp, or work with no
+// UpdatedAt. A store may truncate UpdatedAt to whole seconds, so a stamp in
+// the same second as the update does not count either. A stamp after the
+// update's second keeps the claim, the positive control.
+func TestReleaseOrphanedPoolAssignments_CurrentBeadOrderedAgainstClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		updatedAt func(stamp time.Time) time.Time
+		stamp     func(stamp time.Time) string
+		keep      bool
+	}{
+		{
+			name:      "stamp after the update's second keeps",
+			updatedAt: func(at time.Time) time.Time { return at.Add(-1100 * time.Millisecond) },
+			stamp:     func(at time.Time) string { return at.Format(time.RFC3339Nano) },
+			keep:      true,
+		},
+		{
+			name:      "stamp before the update releases",
+			updatedAt: func(at time.Time) time.Time { return at.Add(time.Minute) },
+			stamp:     func(at time.Time) string { return at.Format(time.RFC3339Nano) },
+		},
+		{
+			name:      "stamp in the update's second releases",
+			updatedAt: func(at time.Time) time.Time { return at.Add(-time.Millisecond) },
+			stamp:     func(at time.Time) string { return at.Format(time.RFC3339Nano) },
+		},
+		{
+			name:      "row with no stamp releases",
+			updatedAt: func(at time.Time) time.Time { return at.Add(-time.Hour) },
+			stamp:     func(time.Time) string { return "" },
+		},
+		{
+			name:      "row with an unparseable stamp releases",
+			updatedAt: func(at time.Time) time.Time { return at.Add(-time.Hour) },
+			stamp:     func(time.Time) string { return "yesterday" },
+		},
+		{
+			name:      "work with no UpdatedAt releases",
+			updatedAt: func(time.Time) time.Time { return time.Time{} },
+			stamp:     func(at time.Time) string { return at.Format(time.RFC3339Nano) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			work := seedCurrentBeadWork(t, store, "worker")
+			at := time.Date(2026, time.November, 29, 9, 0, 0, 500_000_000, time.UTC)
+			work.UpdatedAt = tc.updatedAt(at)
+			row := currentBeadReplacement("sess-replacement", "worker", session.StateActive, work.ID)
+			row.CurrentlyProcessingBeadAt = tc.stamp(at)
+
+			released := releaseOrphanedPoolAssignments(
+				store, beads.SessionStore{Store: store}, testPoolReleaseConfig(), "", []session.Info{currentBeadPredecessor(), row},
+				[]beads.Bead{work}, []beads.Store{store}, nil, nil,
+				nil, nil, nil,
+			)
+			if tc.keep {
+				requireCurrentBeadClaimKept(t, store, work.ID, released)
+				return
+			}
+			requireCurrentBeadClaimReleased(t, store, work.ID, released)
+		})
+	}
+}
+
+// The handed-off pointer, reached through the real wake stamp: the row runs
+// X under its own claim and the reconciler stamps X with the tick's time. X's
+// claim is then rewritten to name another, closed session of the same agent.
+// The row stays awake with no assigned work of its own, so nothing restamps
+// its pointer, and it keeps reporting X indefinitely. Because the rewrite
+// updated X after the stamp, the pointer cannot vouch for the dead claim, and
+// the sweep releases X at once.
+//
+// The rewrite is both a hand-off to a peer that then died and #6362's
+// claim-rewrite shape, a claim rewritten to name the replacement's drained
+// predecessor: the store holds the same facts for both, so the gate releases
+// both and does not fix #6362.
+//
+// The keep is pinned only with the ordering forged: the sweep's snapshot
+// carries an UpdatedAt two seconds before the stamp, the ordering a real
+// claim reaches only through a hand-off that races the tick's snapshot or
+// through clock skew (see currentBeadReporters). MemStore stamps UpdatedAt
+// from the wall clock while the reconciler reads the fake clock, so every
+// ordering here is set through the snapshot.
+func TestReleaseOrphanedPoolAssignments_HandedOffPointerReleasesThroughRealStamp(t *testing.T) {
 	now := time.Date(2026, 3, 8, 12, 0, 0, 0, time.UTC)
 	cityDir := t.TempDir()
 	writeCityTOML(t, cityDir, "stamp-town", "worker")
@@ -883,21 +972,6 @@ func TestReleaseOrphanedPoolAssignments_HandedOffPointerKeepsUntilTheRowMovesOn(
 		}
 		return b
 	}
-	createWork := func(title, assignee string) beads.Bead {
-		t.Helper()
-		work, err := store.Create(beads.Bead{
-			Title: title, Type: "task", Assignee: assignee,
-			Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "repo/worker"},
-		})
-		if err != nil {
-			t.Fatalf("create %s: %v", title, err)
-		}
-		inProgress := "in_progress"
-		if err := store.Update(work.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
-			t.Fatalf("set %s in_progress: %v", title, err)
-		}
-		return reload(work.ID)
-	}
 	// tick runs one legacy reconcile pass over the row, with assigned as the
 	// tick's assigned-work snapshot: the pass that stamps the pointer.
 	tick := func(assigned ...beads.Bead) {
@@ -911,56 +985,67 @@ func TestReleaseOrphanedPoolAssignments_HandedOffPointerKeepsUntilTheRowMovesOn(
 		)
 		waitAsyncStopsForTest(t, stops)
 	}
-	// sweep runs the dead-assignee sweep over the store's open session rows.
-	sweep := func(work ...beads.Bead) []releasedPoolAssignment {
+	// sweep runs the dead-assignee sweep over the store's open session rows,
+	// with work's snapshot UpdatedAt set to updatedAt.
+	sweep := func(work beads.Bead, updatedAt time.Time) []releasedPoolAssignment {
 		t.Helper()
 		snapshot, err := loadSessionBeadSnapshot(store)
 		if err != nil {
 			t.Fatalf("load session snapshot: %v", err)
 		}
-		stores := make([]beads.Store, len(work))
-		for i := range stores {
-			stores[i] = store
-		}
+		work.UpdatedAt = updatedAt
 		return releaseOrphanedPoolAssignments(
 			store, beads.SessionStore{Store: store}, cfg, cityDir, snapshot.OpenInfos(),
-			work, stores, nil, nil, nil, nil, nil,
+			[]beads.Bead{work}, []beads.Store{store}, nil, nil, nil, nil, nil,
 		)
 	}
-	pointer := func() string {
-		t.Helper()
-		return reload(row.ID).Metadata[session.CurrentBeadIDKey]
+
+	work, err := store.Create(beads.Bead{
+		Title: "handed-off work", Type: "task", Assignee: row.ID,
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "repo/worker"},
+	})
+	if err != nil {
+		t.Fatalf("create work: %v", err)
+	}
+	inProgress := "in_progress"
+	if err := store.Update(work.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
+		t.Fatalf("set work in_progress: %v", err)
+	}
+	tick(reload(work.ID))
+	meta := reload(row.ID).Metadata
+	if got := meta[session.CurrentBeadIDKey]; got != work.ID {
+		t.Fatalf("%s = %q after the row's wake, want %s stamped", session.CurrentBeadIDKey, got, work.ID)
+	}
+	if got, want := meta[session.CurrentBeadStampedAtKey], now.Format(time.RFC3339Nano); got != want {
+		t.Fatalf("%s = %q after the row's wake, want the tick's time %s", session.CurrentBeadStampedAtKey, got, want)
 	}
 
-	x := createWork("handed-off work", row.ID)
-	tick(x)
-	if got := pointer(); got != x.ID {
-		t.Fatalf("%s = %q after the row's wake, want %s stamped", session.CurrentBeadIDKey, got, x.ID)
+	if err := store.Update(work.ID, beads.UpdateOpts{Assignee: stringPtr(peer.ID)}); err != nil {
+		t.Fatalf("hand the work to the peer: %v", err)
+	}
+	// The row stays awake with no assigned work, and its pointer stays put.
+	tick()
+	meta = reload(row.ID).Metadata
+	if meta[session.CurrentBeadIDKey] != work.ID || meta[session.CurrentBeadStampedAtKey] != now.Format(time.RFC3339Nano) {
+		t.Fatalf("row pointer = %q at %q after a workless tick, want %s still stamped at %s",
+			meta[session.CurrentBeadIDKey], meta[session.CurrentBeadStampedAtKey], work.ID, now.Format(time.RFC3339Nano))
+	}
+	if state := meta["state"]; state != string(session.StateAwake) {
+		t.Fatalf("row state = %q, want it still awake", state)
 	}
 
-	if err := store.Update(x.ID, beads.UpdateOpts{Assignee: stringPtr(peer.ID)}); err != nil {
-		t.Fatalf("hand X to the peer: %v", err)
+	if released := sweep(reload(work.ID), now.Add(-2*time.Second)); len(released) != 0 {
+		t.Fatalf("released %v, want a claim the snapshot places before the stamp kept", released)
 	}
-	if released := sweep(reload(x.ID)); len(released) != 0 {
-		t.Fatalf("released %v, want the handed-off claim kept while the row still reports X", released)
-	}
-	if got := reload(x.ID); got.Status != "in_progress" || got.Assignee != peer.ID {
-		t.Fatalf("X = status %q assignee %q, want in_progress/%s", got.Status, got.Assignee, peer.ID)
+	if got := reload(work.ID); got.Status != "in_progress" || got.Assignee != peer.ID {
+		t.Fatalf("work = status %q assignee %q, want in_progress/%s", got.Status, got.Assignee, peer.ID)
 	}
 
-	y := createWork("the row's next work", row.ID)
-	tick(reload(x.ID), y)
-	if got := pointer(); got != y.ID {
-		t.Fatalf("%s = %q after the row took Y, want %s stamped", session.CurrentBeadIDKey, got, y.ID)
+	released := sweep(reload(work.ID), now.Add(2*time.Second))
+	if len(released) != 1 || released[0].ID != work.ID {
+		t.Fatalf("released = %v, want exactly the handed-off dead claim on %s", released, work.ID)
 	}
-	released := sweep(reload(x.ID), reload(y.ID))
-	if len(released) != 1 || released[0].ID != x.ID {
-		t.Fatalf("released = %v, want exactly the dead claim on %s", released, x.ID)
-	}
-	if got := reload(x.ID); got.Status != "open" || got.Assignee != "" {
-		t.Fatalf("X = status %q assignee %q, want open/unassigned", got.Status, got.Assignee)
-	}
-	if got := reload(y.ID); got.Status != "in_progress" || got.Assignee != row.ID {
-		t.Fatalf("Y = status %q assignee %q, want in_progress/%s", got.Status, got.Assignee, row.ID)
+	if got := reload(work.ID); got.Status != "open" || got.Assignee != "" {
+		t.Fatalf("work = status %q assignee %q, want open/unassigned", got.Status, got.Assignee)
 	}
 }
