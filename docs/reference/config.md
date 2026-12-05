@@ -42,6 +42,7 @@ City is the top-level configuration for a Gas City instance.
 | `convergence` | ConvergenceConfig |  |  | Convergence configures convergence loop limits. |
 | `doctor` | DoctorConfig |  |  | Doctor configures gc doctor thresholds and policy toggles (worktree size warnings, nested-worktree auto-prune). |
 | `maintenance` | MaintenanceConfig |  |  | Maintenance configures periodic store-maintenance loops. |
+| `workflows` | WorkflowsConfig |  |  | Workflows configures how graph workflows release the steps that need a failed step. |
 | `service` | []Service |  |  | Services declares workspace-owned HTTP services mounted on the controller edge under /svc/&#123;name&#125;. |
 | `webhook` | []Webhook |  |  | Webhooks declares inbound HTTP receivers mounted on the supervisor edge under /hook/&#123;name&#125;. Composed like Services (pack concatenation + SourceDir provenance + the default-closed public pack-guard). |
 | `webhooks` | WebhookPolicyConfig |  |  | WebhookPolicy holds city-level webhook governance (the [webhooks] table, notably allow_public grants). Authored only in the root city.toml; never merged from packs or fragments so a pack cannot grant itself exposure. |
@@ -1117,6 +1118,14 @@ WebhookVerify declares how an inbound delivery is authenticated.
 | `audience` | string |  |  |  |
 | `bearer_env` | string |  |  | BearerEnv optionally names an env var holding an additional per-source bearer token checked alongside the signature. |
 | `allowed_cidrs` | []string |  |  | AllowedCIDRs optionally restricts accepted source addresses (e.g. the GitHub webhook CIDR allowlist). |
+
+## WorkflowsConfig
+
+WorkflowsConfig holds city-wide graph workflow policy.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `fail_halts` | boolean |  |  | FailHalts makes a failed step halt the steps that need it. With it on, a workflow step or fanout whose direct needs predecessor in the same workflow closed gc.outcome=fail is closed gc.outcome=fail with gc.failure_reason=predecessor_failed instead of running, and workflow-finalize fails the root over any terminal failed member. The teardown tail and the convergence controls (retry, ralph, check, scope-check, drain, workflow-finalize) still run. Default false: a closed predecessor releases its dependents whatever its outcome. |
 
 ## Workspace
 

@@ -25,6 +25,10 @@ type hookWorkflowStopFixture struct {
 	// afterClaim runs inside the claim CAS, after it commits: the window in
 	// which a workflow root can settle under a claim already in flight.
 	afterClaim func(id string)
+	// failHalts is the [workflows] fail_halts switch the claim runs with.
+	failHalts bool
+	// workflowStore, when set, wraps the store the stop gate reads.
+	workflowStore func(beads.Store) beads.Store
 }
 
 func newHookWorkflowStopFixture(t *testing.T) *hookWorkflowStopFixture {
@@ -137,6 +141,9 @@ func (f *hookWorkflowStopFixture) ops() hookClaimOps {
 			return f.store.Update(id, beads.UpdateOpts{Assignee: &assignee})
 		},
 		WorkflowStore: func(context.Context, string, []string, string, string) beads.Store {
+			if f.workflowStore != nil {
+				return f.workflowStore(f.store)
+			}
 			return f.store
 		},
 		StampWorkMeta:            func(context.Context, string, []string, string, string, map[string]string) error { return nil },
@@ -162,6 +169,7 @@ func (f *hookWorkflowStopFixture) run() (string, string) {
 		RouteTargets:       []string{"worker"},
 		DrainAck:           true,
 		JSON:               true,
+		FailHalts:          f.failHalts,
 	}, f.ops(), &stdout, &stderr)
 	if code != 0 {
 		f.t.Fatalf("doHookClaim = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())

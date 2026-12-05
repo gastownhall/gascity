@@ -617,7 +617,8 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 			// queryEnv has GC_INSTANCE_TOKEN filtered out.
 			StartedFence: hookStartedFenceOf(os.Environ()),
 			// The fenced row, so the worktree check costs no extra read.
-			PoolSeat: hookClaimPoolSeatFor(cityPath, cityName, cfg.Rigs, fencedSession, &a),
+			PoolSeat:  hookClaimPoolSeatFor(cityPath, cityName, cfg.Rigs, fencedSession, &a),
+			FailHalts: cfg.Workflows.FailHalts,
 		}
 		var provisionWorktree hookProvisionWorktreeFunc
 		if opts.Worktree {

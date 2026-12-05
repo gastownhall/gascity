@@ -20,6 +20,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/convoy"
+	"github.com/gastownhall/gascity/internal/dispatch"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
 	"github.com/gastownhall/gascity/internal/git"
@@ -214,6 +215,10 @@ type hookClaimOptions struct {
 	// fence did not read the row, which turns the seat checks of the
 	// fresh-claim tier off (hookClaimSeatLeaves).
 	PoolSeat hookPoolSeat
+	// FailHalts is the city's [workflows] fail_halts switch. On, the stop
+	// gate also closes a workflow step whose direct needs predecessor failed
+	// (hookClaimHaltBehindFailedPredecessor) instead of serving it.
+	FailHalts bool
 }
 
 // continuationPinAssignee returns the identity a continuation sibling is pinned
@@ -1373,13 +1378,14 @@ func hookClaimWorkflowStop(ctx context.Context, candidate beads.Bead, actor stri
 	}
 	store := ops.WorkflowStore(ctx, dir, opts.Env, candidate.ID, actor)
 	// store may hold a graph or a v1 work molecule: a relabel until the T7 Molecule intent (typed-store T5a).
-	stop, err := molecule.WorkflowStopReason(beads.GraphMolecule(beads.GraphStore{Store: store}), candidate)
+	graph := beads.GraphStore{Store: store}
+	stop, err := molecule.WorkflowStopReason(beads.GraphMolecule(graph), candidate)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc hook --claim: workflow stop check unavailable for %s: %v; proceeding\n", candidate.ID, err) //nolint:errcheck
 		return false
 	}
 	if !stop.Stopped() {
-		return false
+		return opts.FailHalts && hookClaimHaltBehindFailedPredecessor(candidate, graph, stderr)
 	}
 	reason := fmt.Sprintf("workflow root %s settled before this step started", stop.RootID)
 	if stop.Canceled {
@@ -1393,6 +1399,35 @@ func hookClaimWorkflowStop(ctx context.Context, candidate beads.Bead, actor stri
 		return true
 	}
 	fmt.Fprintf(stderr, "gc hook --claim: closed %s as %s: %s\n", candidate.ID, stop.Outcome(), reason) //nolint:errcheck
+	return true
+}
+
+// hookClaimHaltBehindFailedPredecessor is the [workflows] fail_halts arm of
+// the stop gate. It reports whether candidate needs a step of its workflow that
+// closed with a terminal failed outcome (dispatch.FailedPredecessor), and
+// closes such a candidate with the drain's predecessor_failed verdict
+// (dispatch.HaltCloseMetadata) so it is never served and its own dependents
+// halt in turn when they reach a claim. The teardown tail is exempt, as it is
+// from the root-stop check: it runs after a failure by contract, and
+// dispatch.FailedPredecessor reports no halting predecessor for it.
+//
+// A failed read fails open, as the root-stop check does: the claim stands, and
+// workflow-finalize still fails the root over the failed step. A failed close
+// still withholds the bead; the next poll re-runs this gate.
+func hookClaimHaltBehindFailedPredecessor(candidate beads.Bead, store beads.GraphStore, stderr io.Writer) bool {
+	failed, found, err := dispatch.FailedPredecessor(store, candidate)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc hook --claim: failed-predecessor check unavailable for %s: %v; proceeding\n", candidate.ID, err) //nolint:errcheck
+		return false
+	}
+	if !found {
+		return false
+	}
+	if _, err := store.CloseAll([]string{candidate.ID}, dispatch.HaltCloseMetadata(failed)); err != nil {
+		fmt.Fprintf(stderr, "gc hook --claim: not serving %s: needed step %s failed; closing it failed: %v\n", candidate.ID, failed.ID, err) //nolint:errcheck
+		return true
+	}
+	fmt.Fprintf(stderr, "gc hook --claim: closed %s as %s: needed step %s failed\n", candidate.ID, beadmeta.OutcomeFail, failed.ID) //nolint:errcheck
 	return true
 }
 

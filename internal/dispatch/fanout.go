@@ -20,6 +20,11 @@ import (
 
 var fanoutVarPattern = regexp.MustCompile(`\{([^}]+)\}`)
 
+// fanoutPredecessorFailedAction is the ControlResult action of a fanout closed
+// under [workflows] fail_halts, without spawning, because a direct needs
+// predecessor failed.
+const fanoutPredecessorFailedAction = "fanout-predecessor-failed"
+
 func processFanout(store beads.GraphStore, bead beads.Bead, opts ProcessOptions) (ControlResult, error) {
 	switch bead.Metadata[beadmeta.FanoutStateMetadataKey] {
 	case beadmeta.SpawnStateSpawned:
@@ -44,6 +49,21 @@ func processFanout(store beads.GraphStore, bead beads.Bead, opts ProcessOptions)
 	rootID := bead.Metadata[beadmeta.RootBeadIDMetadataKey]
 	if rootID == "" {
 		return ControlResult{}, fmt.Errorf("%s: missing gc.root_bead_id", bead.ID)
+	}
+	if opts.FailHalts && strings.TrimSpace(bead.Metadata[beadmeta.FanoutStateMetadataKey]) == "" {
+		// Under [workflows] fail_halts a fanout serves new work over every
+		// direct needs predecessor, not only its source: one that failed halts
+		// it before it spawns, unless the fanout belongs to the teardown tail
+		// (FailedPredecessor). A fanout already spawning passed this check
+		// before its first fragment, so it finishes what it started.
+		failed, found, err := FailedPredecessor(store, bead)
+		if err != nil {
+			return ControlResult{}, err
+		}
+		if found {
+			opts.tracef("process-control bead=%s kind=fanout close reason=%s predecessor=%s", bead.ID, drainPredecessorFailedReason, failed.ID)
+			return closeScopedControl(store, bead.ID, HaltCloseMetadata(failed), fanoutPredecessorFailedAction, opts)
+		}
 	}
 	workflowBeads, err := beads.DirectMembers(store, rootID)
 	if err != nil {
