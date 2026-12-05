@@ -307,3 +307,31 @@ func TestBootWarnsOnLegacyPinWithNoHold(t *testing.T) {
 		t.Errorf("fallback boot log = %q, want the fallback line, no deprecation", boot.String())
 	}
 }
+
+// TestExplicitLegacyModeReadRunsNoProbe guards the S1 design: reading a
+// city's mode for an explicit legacy pin — the gc hook path, cityRunsV2
+// with no controller to ask — falls to the config latch, which early-returns
+// before any refusal computation, so it never pays the exec admission
+// probe. Not parallel: both seams are globals.
+func TestExplicitLegacyModeReadRunsNoProbe(t *testing.T) {
+	probes := 0
+	probe, latched := probeExecHandshake, controllerLatchedReconcilerMode
+	t.Cleanup(func() { probeExecHandshake, controllerLatchedReconcilerMode = probe, latched })
+	probeExecHandshake = func(path, cityName, cityPath string) (runtime.ProtocolInfo, []string, error) {
+		probes++
+		return probe(path, cityName, cityPath)
+	}
+	controllerLatchedReconcilerMode = func(string, *config.City) (reconcilerMode, bool) {
+		return reconcilerLegacy, false
+	}
+	cfg := v2DefaultCity(func(c *config.City) {
+		c.Daemon.SessionReconciler = "legacy"
+		c.Session.Provider = "exec:/nonexistent/gc-runner"
+	})
+	if cityRunsV2(t.TempDir(), cfg) {
+		t.Fatal("cityRunsV2 = true, want false: the pin latches legacy")
+	}
+	if probes != 0 {
+		t.Fatalf("exec probes = %d, want 0: the legacy mode read must not probe", probes)
+	}
+}
