@@ -2246,6 +2246,22 @@ func orderSetChangeSummary(oldOrders, newOrders []orders.Order) string {
 	return strings.Join(parts, "; ")
 }
 
+// orderRunInFlight reports whether a dispatch goroutine one of the
+// controller's dispatchers launched still owns trackingID. The stale tracking
+// watchdog passes it to the sweep so a running dispatch keeps the open
+// tracking bead that gates its order's re-fire, however old the bead is. The
+// ID leaves the dispatcher's set when the goroutine returns — after its own
+// tracking-bead close was attempted — so a bead a finished dispatch failed to
+// close is not protected and is still recovered at the stale window. The
+// orders lane owns cr.od, so callers hold its passMu; the watchdog runs inside
+// a lane pass.
+func (cr *CityRuntime) orderRunInFlight(trackingID string) bool {
+	if m, ok := cr.od.(*memoryOrderDispatcher); ok {
+		return m.runInFlight(trackingID)
+	}
+	return false
+}
+
 // runOrderTrackingSweepWatchdog closes stale open and in_progress
 // order-tracking beads, at most once every orderTrackingSweepWatchdogInterval,
 // and every stale not-closed one, a tracking bead parked by hand included, on
@@ -2272,9 +2288,13 @@ func (cr *CityRuntime) runOrderTrackingSweepWatchdog(cfg *config.City, now time.
 	// order's tracking so that order could bootstrap and clean the rest — a
 	// single-point-of-failure: when slow reconciler cycles keep order-tracking-
 	// sweep from firing, every order's tracking jams and no order fires (#2168).
-	// The staleAfter cutoff still protects in-flight dispatches regardless of
-	// which order they belong to, so a direct all-orders sweep is safe and
-	// recovers the jam without depending on any single order being scheduled.
+	// A dispatch that is still running keeps its tracking bead whatever its
+	// age: the sweep asks the controller's dispatchers (orderRunInFlight) and
+	// skips the beads of live runs, because that open bead is the order's
+	// single-flight gate and an exec run can outlive staleAfter by its whole
+	// timeout. The cutoff therefore applies to beads whose dispatch is no
+	// longer running, and a direct all-orders sweep stays safe and recovers
+	// the jam without depending on any single order being scheduled.
 	// Closed-history retention is intentionally left to the maintenance exec
 	// order or the gc order sweep-tracking CLI; the watchdog only recovers
 	// stale tracking beads that are not closed.
@@ -2307,7 +2327,7 @@ func (cr *CityRuntime) runOrderTrackingSweepWatchdog(cfg *config.City, now time.
 	if !now.Before(cr.orderSweepWatchdogNotClosedDue) {
 		read = staleTrackingReadNotClosed
 	}
-	result, sweepErr := sweepStaleOrderTrackingAcrossStoresLimit(stores, nil, now, orderTrackingSweepWatchdogStaleAfter, nil, orderTrackingWatchdogMetadataInitiator, false, orderTrackingSweepCloseBudget, read)
+	result, sweepErr := sweepStaleOrderTrackingAcrossStoresLimit(stores, nil, now, orderTrackingSweepWatchdogStaleAfter, nil, orderTrackingWatchdogMetadataInitiator, false, orderTrackingSweepCloseBudget, read, cr.orderRunInFlight)
 	if read == staleTrackingReadNotClosed {
 		complete := storeErr == nil && sweepErr == nil && result.trackingClosed < orderTrackingSweepCloseBudget
 		cr.scheduleOrderSweepWatchdogNotClosed(now, complete)

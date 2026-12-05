@@ -11995,3 +11995,74 @@ func TestOrderFormulaVars(t *testing.T) {
 		}
 	})
 }
+
+// TestOrderTrackingSweepWatchdogLeavesInFlightDispatchTrackingOpen pins that
+// the controller's stale watchdog does not close the tracking bead of a
+// dispatch that is still running: that bead is the order's single-flight
+// gate, so closing it while the exec runs lets the next due tick fire a
+// second run beside the first (ga-sqnjbg, PR #9195). The exec blocks on a
+// channel until the watchdog pass has run, so the interleaving is forced.
+func TestOrderTrackingSweepWatchdogLeavesInFlightDispatchTrackingOpen(t *testing.T) {
+	store := beads.NewMemStore()
+	release := make(chan struct{})
+	execStarted := make(chan struct{})
+	var startedOnce sync.Once
+	fakeExec := func(_ context.Context, _, _ string, _ []string) ([]byte, error) {
+		startedOnce.Do(func() { close(execStarted) })
+		<-release
+		return []byte("ok\n"), nil
+	}
+
+	aa := []orders.Order{{
+		Name:     "long-exec",
+		Trigger:  "cooldown",
+		Interval: "10s",
+		Timeout:  "10m",
+		Exec:     "scripts/long.sh",
+	}}
+	ad := buildOrderDispatcherFromListExec(aa, store, nil, fakeExec, nil)
+	if ad == nil {
+		t.Fatal("expected non-nil dispatcher")
+	}
+	defer func() {
+		close(release)
+		ad.drain(context.Background())
+	}()
+
+	cityPath := t.TempDir()
+	start := time.Now()
+	ad.dispatch(context.Background(), cityPath, start)
+	<-execStarted
+
+	running := trackingBeads(t, store, "order-run:long-exec")
+	if len(running) != 1 {
+		t.Fatalf("tracking beads after first dispatch = %d, want 1", len(running))
+	}
+	trackingID := running[0].ID
+
+	cr := &CityRuntime{
+		cityPath:            cityPath,
+		cityName:            "test-city",
+		cfg:                 &config.City{Workspace: config.Workspace{Name: "test-city"}},
+		standaloneCityStore: store,
+		stdout:              io.Discard,
+		stderr:              io.Discard,
+		logPrefix:           "gc test",
+		od:                  ad,
+	}
+	sweepAt := running[0].CreatedAt.Add(orderTrackingSweepWatchdogStaleAfter + time.Second)
+	cr.runOrderTrackingSweepWatchdog(cr.cfg, sweepAt)
+
+	got, err := store.Get(trackingID)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", trackingID, err)
+	}
+	if got.Status == "closed" {
+		t.Errorf("tracking bead %s of the running dispatch = %q after the watchdog pass, want it left open while the run is in flight", trackingID, got.Status)
+	}
+
+	ad.dispatch(context.Background(), cityPath, sweepAt.Add(time.Second))
+	if n := len(trackingBeads(t, store, "order-run:long-exec")); n != 1 {
+		t.Errorf("tracking beads after the next due tick = %d, want 1: a second run of the order fired beside the in-flight one", n)
+	}
+}
