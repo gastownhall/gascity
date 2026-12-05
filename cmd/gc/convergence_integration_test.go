@@ -1430,6 +1430,119 @@ func TestConvergenceStop_PreservesClosedWispDescendants(t *testing.T) {
 	}
 }
 
+// TestConvergenceStore_FindByIdempotencyKeySkipsFailedPartialWisp pins the
+// idempotency lookup to live wisps. A pour that aborts partway leaves its root
+// marked molecule_failed with the iteration key already stamped, and every
+// adopt path — the handler's pour-failure fallback, the reconciler's
+// active_wisp repair, the manual-resume retry — asks this lookup whether a
+// wisp for the key exists. Adopting the corpse re-activates every child of a
+// workflow that cannot progress, and those steps are hidden from every hook
+// (ga-68bpqu / #5833), so the loop would wait on a wisp nobody can close.
+// Not found is the answer that sends the handler to waiting_manual and the
+// reconciler to a fresh pour; a live root under the same key — that fresh
+// pour — is still found, on both the parent-scoped path and the full-scan
+// fallback.
+func TestConvergenceStore_FindByIdempotencyKeySkipsFailedPartialWisp(t *testing.T) {
+	store := beads.NewMemStore()
+	adapter := newConvergenceStoreAdapter(store, nil, false)
+	parent, err := store.Create(beads.Bead{Title: "root", Type: "convergence"})
+	if err != nil {
+		t.Fatalf("creating parent: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		key  string
+	}{
+		{name: "parent-scoped lookup", key: convergence.IdempotencyKey(parent.ID, 2)},
+		{name: "full-scan fallback", key: "custom:" + parent.ID + ":2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failed, err := store.Create(beads.Bead{
+				Title: "partial wisp", Type: "task", ParentID: parent.ID,
+				Metadata: map[string]string{
+					"idempotency_key":                  tc.key,
+					beadmeta.MoleculeFailedMetadataKey: "true",
+				},
+			})
+			if err != nil {
+				t.Fatalf("creating failed wisp: %v", err)
+			}
+			if id, found, err := adapter.FindByIdempotencyKey(tc.key); err != nil || found {
+				t.Fatalf("FindByIdempotencyKey(%q) = (%q, %v, %v), want not found: root %s is marked molecule_failed and is not the wisp for its key", tc.key, id, found, err, failed.ID)
+			}
+
+			live, err := store.Create(beads.Bead{
+				Title: "retried wisp", Type: "task", ParentID: parent.ID,
+				Metadata: map[string]string{"idempotency_key": tc.key},
+			})
+			if err != nil {
+				t.Fatalf("creating live wisp: %v", err)
+			}
+			id, found, err := adapter.FindByIdempotencyKey(tc.key)
+			if err != nil {
+				t.Fatalf("FindByIdempotencyKey(%q): %v", tc.key, err)
+			}
+			if !found || id != live.ID {
+				t.Fatalf("FindByIdempotencyKey(%q) = (%q, %v), want the live root %s", tc.key, id, found, live.ID)
+			}
+		})
+	}
+}
+
+// TestConvergenceStore_PourWispPastFailedRootPoursFreshWisp exercises the same
+// exclusion through the pour path: pourWisp's idempotency check adopts an
+// existing root by key, so a pour retried after an abort must NOT adopt the
+// molecule_failed corpse — it pours a fresh root under the same key.
+func TestConvergenceStore_PourWispPastFailedRootPoursFreshWisp(t *testing.T) {
+	dir := t.TempDir()
+	formulaText := `formula = "assigned-flow"
+version = 1
+
+[[steps]]
+id = "work"
+title = "Work"
+assignee = "worker"
+metadata = { "gc.routed_to" = "pool/worker", "gc.execution_routed_to" = "pool/worker" }
+`
+	if err := os.WriteFile(filepath.Join(dir, "assigned-flow.toml"), []byte(formulaText), 0o644); err != nil {
+		t.Fatalf("writing formula: %v", err)
+	}
+
+	store := beads.NewMemStore()
+	adapter := newConvergenceStoreAdapter(store, []string{dir}, false)
+	parent, err := store.Create(beads.Bead{Title: "root", Type: "convergence"})
+	if err != nil {
+		t.Fatalf("creating parent: %v", err)
+	}
+	key := convergence.IdempotencyKey(parent.ID, 1)
+	failed, err := store.Create(beads.Bead{
+		Title: "partial wisp", Type: "task", ParentID: parent.ID,
+		Metadata: map[string]string{
+			"idempotency_key":                  key,
+			beadmeta.MoleculeFailedMetadataKey: "true",
+		},
+	})
+	if err != nil {
+		t.Fatalf("creating failed wisp: %v", err)
+	}
+
+	poured, err := adapter.PourWisp(parent.ID, "assigned-flow", key, nil, "")
+	if err != nil {
+		t.Fatalf("PourWisp: %v", err)
+	}
+	if poured == failed.ID {
+		t.Fatalf("PourWisp returned the molecule_failed root %s, want a fresh pour", poured)
+	}
+	fresh, err := store.Get(poured)
+	if err != nil {
+		t.Fatalf("poured wisp %s should exist: %v", poured, err)
+	}
+	if beadmeta.MoleculeFailed(fresh.Metadata[beadmeta.MoleculeFailedMetadataKey]) {
+		t.Fatalf("poured wisp %s carries molecule_failed", poured)
+	}
+}
+
 func TestConvergenceStoreRejectsGraphV2Wisp(t *testing.T) {
 	dir := t.TempDir()
 	formulaText := `formula = "graph-flow"
