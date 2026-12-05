@@ -3531,11 +3531,14 @@ writer_race_gain_drift_deferrable() {
 # resolve_flatten_proof_base). P replaces the snapshot as the base, so a
 # writer UPDATE absorbed into the flatten is compared against the writer's
 # own values rather than read as a flatten mutation. Sets flatten_proof_base
-# for the defer log. Reads the verify_counts_* flags, writer_race_detected,
-# head, head_before_reset and flatten_head set by flatten_database.
+# for the defer log and, when an attempted proof fails, flatten_proof_failure
+# naming the cause for the quarantine log. Reads the verify_counts_* flags,
+# writer_race_detected, head, head_before_reset and flatten_head set by
+# flatten_database.
 writer_race_flatten_window_deferrable() {
   _fw_db="$1"
   flatten_proof_base=""
+  flatten_proof_failure=""
   [ "$writer_race_detected" = "1" ] || return 1
   [ "${verify_counts_saw_same_count_hash_drift:-0}" = "1" ] || return 1
   [ "${verify_counts_saw_gain:-0}" != "1" ] || return 1
@@ -3547,7 +3550,11 @@ writer_race_flatten_window_deferrable() {
     flatten_proof_base=""
     return 1
   fi
-  gain_drift_is_additive_only "$_fw_db" "$flatten_proof_base" "$flatten_head" "$verify_counts_same_count_drift_tables"
+  if ! gain_drift_is_additive_only "$_fw_db" "$flatten_proof_base" "$flatten_head" "$verify_counts_same_count_drift_tables"; then
+    flatten_proof_failure="flatten-window proof failed for table=${gain_drift_failed_table:-<none>} via DOLT_DIFF($flatten_proof_base..$flatten_head)"
+    return 1
+  fi
+  return 0
 }
 
 flatten_database() {
@@ -3573,6 +3580,7 @@ flatten_database() {
   postflight_hash=""
   writer_race_detected=0
   flatten_proof_base=""
+  flatten_proof_failure=""
   preflight_excluded_tables=""
   integrity_defer_blocked_by=""
 
@@ -4300,9 +4308,16 @@ flatten_database() {
         integrity_defer_blocked_by="$integrity_defer_blocked_by row_decrease_with_gain_drift"
       [ "${verify_counts_saw_gain:-0}" != "1" ] && \
         integrity_defer_blocked_by="$integrity_defer_blocked_by missing_row_gain"
+      [ -n "$flatten_proof_failure" ] && \
+        integrity_defer_blocked_by="$integrity_defer_blocked_by flatten_window_proof"
       integrity_defer_blocked_by=${integrity_defer_blocked_by# }
-      printf 'compact: db=%s writer race detected during flatten (snapshot_HEAD=%s pre_reset_HEAD=%s flatten_HEAD=%s post_verify_HEAD=%s), but additional integrity failure category prevents defer blocked_by=%s; quarantine unchanged\n' \
-        "$db" "$head" "${head_before_reset:-<empty>}" "$flatten_head" "${post_verify_head:-<empty>}" "${integrity_defer_blocked_by:-unspecified}" >&2
+      if [ -n "$flatten_proof_failure" ]; then
+        printf 'compact: db=%s writer race detected during flatten (snapshot_HEAD=%s pre_reset_HEAD=%s flatten_HEAD=%s post_verify_HEAD=%s), but %s; quarantine unchanged\n' \
+          "$db" "$head" "${head_before_reset:-<empty>}" "$flatten_head" "${post_verify_head:-<empty>}" "$flatten_proof_failure" >&2
+      else
+        printf 'compact: db=%s writer race detected during flatten (snapshot_HEAD=%s pre_reset_HEAD=%s flatten_HEAD=%s post_verify_HEAD=%s), but additional integrity failure category prevents defer blocked_by=%s; quarantine unchanged\n' \
+          "$db" "$head" "${head_before_reset:-<empty>}" "$flatten_head" "${post_verify_head:-<empty>}" "${integrity_defer_blocked_by:-unspecified}" >&2
+      fi
     fi
     printf 'compact: db=%s post-flatten INTEGRITY check failed — escalate (%s)\n' \
       "$db" "$integrity_guidance" >&2

@@ -108,16 +108,21 @@ diff_is_additive_only() {
 # gain_drift_is_additive_only <db> <from_head> <to_head> <space-separated tables>
 # Returns 0 iff every listed table's <from>..<to> content diff contains only
 # `added` rows. Returns non-zero (fail closed) if the table list is empty or
-# any table fails diff_is_additive_only.
+# any table fails diff_is_additive_only. Records the first failing table in
+# gain_drift_failed_table (empty otherwise) for logging only.
 gain_drift_is_additive_only() {
   _gd_db="$1"
   _gd_from="$2"
   _gd_to="$3"
   _gd_tables="$4"
   _gd_seen=0
+  gain_drift_failed_table=""
   for _gd_t in $_gd_tables; do
     _gd_seen=1
-    diff_is_additive_only "$_gd_db" "$_gd_from" "$_gd_to" "$_gd_t" || return 1
+    if ! diff_is_additive_only "$_gd_db" "$_gd_from" "$_gd_to" "$_gd_t"; then
+      gain_drift_failed_table="$_gd_t"
+      return 1
+    fi
   done
   # An empty table list is not a proof of preservation.
   [ "$_gd_seen" = "1" ] || return 1
