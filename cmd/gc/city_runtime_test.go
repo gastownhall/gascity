@@ -2392,6 +2392,33 @@ func TestOrderTrackingSweepWatchdogSkipsTrackingOfAnInFlightDispatch(t *testing.
 				if n := len(trackingBeads(t, store, "order-run:long-exec")); n != 1 {
 					t.Errorf("tracking beads after the due tick = %d, want 1: a second run of the order fired beside the in-flight one", n)
 				}
+
+				// The run finishes normally: its own close — not the sweep —
+				// closes the bead, the ID leaves the in-flight set, and the
+				// order fires again on its next due tick.
+				releaseRun()
+				finishCtx, finishCancel := context.WithTimeout(ctx, 10*time.Second)
+				defer finishCancel()
+				cr.drainOrderDispatchers(finishCtx)
+				got, err = store.Get(trackingID)
+				if err != nil {
+					t.Fatalf("Get(%s) after the run finished: %v", trackingID, err)
+				}
+				if got.Status != "closed" {
+					t.Errorf("tracking bead %s = %q after the run finished, want its own close to close it", trackingID, got.Status)
+				}
+				if by, swept := got.Metadata["order_tracking_sweep_by"]; swept {
+					t.Errorf("tracking bead %s stamped order_tracking_sweep_by = %q, want the run's own close, not a sweep", trackingID, by)
+				}
+				if cr.orderRunInFlight(trackingID) {
+					t.Errorf("orderRunInFlight(%s) = true after the run finished, want the ID released", trackingID)
+				}
+
+				cr.od.dispatch(ctx, cityPath, stale.Add(11*time.Second))
+				awaitCond(t, func() bool { return starts.Load() == 2 }, "the order firing again on its next due tick")
+				if n := len(trackingBeads(t, store, "order-run:long-exec")); n != 2 {
+					t.Errorf("tracking beads after the next due tick = %d, want 2: the order must fire again once the gate reopened", n)
+				}
 			})
 		}
 	}
