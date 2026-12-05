@@ -618,6 +618,14 @@ case "$mode" in
     ancestry_fault="non_numeric"
     ;;
 esac
+# stable_head_same_count_drift_diff_preserved answers every probe like the
+# post-verify same-count UPDATE race, whose DOLT_DIFF proves preservation,
+# except that no writer ever moves HEAD.
+no_writer_head=0
+if [ "$mode" = "stable_head_same_count_drift_diff_preserved" ]; then
+  mode="writer_race_same_count_hash_drift_only"
+  no_writer_head=1
+fi
 count_file="${GC_FAKE_DOLT_COUNT_FILE:-}"
 state_file="${GC_FAKE_DOLT_STATE_FILE:-}"
 hash_state_file="${GC_FAKE_DOLT_HASH_STATE_FILE:-}"
@@ -1198,7 +1206,7 @@ case "$query" in
     # probe, which reports writercommit so HEAD has moved past the flatten's own
     # commit. verify_counts still sees compactcommit (gain+drift) because it does
     # not probe HEAD and the "$(current_head)" gates read the real state.
-    if { [ "$mode" = "writer_race_during_verify" ] || [ "$mode" = "writer_race_db_hash_during_verify" ] || [ "$mode" = "writer_race_with_mixed_same_count_hash_drift" ] || [ "$mode" = "row_count_decreases_with_writer_race" ] || [ "$mode" = "same_count_hash_drift_with_writer_race" ] || [ "$mode" = "writer_race_same_count_hash_drift_only" ] || [ "$mode" = "writer_race_same_count_hash_drift_diff_fails" ] || [ "$mode" = "writer_race_after_db_hash" ]; } && [ "$(current_head)" = "compactcommit" ]; then
+    if { [ "$mode" = "writer_race_during_verify" ] || [ "$mode" = "writer_race_db_hash_during_verify" ] || [ "$mode" = "writer_race_with_mixed_same_count_hash_drift" ] || [ "$mode" = "row_count_decreases_with_writer_race" ] || [ "$mode" = "same_count_hash_drift_with_writer_race" ] || [ "$mode" = "writer_race_same_count_hash_drift_only" ] || [ "$mode" = "writer_race_same_count_hash_drift_diff_fails" ] || [ "$mode" = "writer_race_after_db_hash" ]; } && [ "$no_writer_head" != "1" ] && [ "$(current_head)" = "compactcommit" ]; then
       calls_file="$state_file.postverify-head-calls"
       calls=0
       if [ -f "$calls_file" ]; then
@@ -4371,6 +4379,47 @@ func TestCompactScriptQuarantinesSameRowCountWriterBeforeFullGC(t *testing.T) {
 		"decision=preserve_marker_manual_review_required",
 		"clear_decision=clear_only_after_clean_worktree_reachable_server_healthy_bead_queries_and_diff_hash_evidence_proves_no_loss",
 	)
+}
+
+// ga-daywc4 (#6245): the flatten-window defer needs a HEAD-proven writer.
+// With HEAD stable across pre-flight, the pre-reset probe and post-verify,
+// same-count hash drift quarantines exactly as before, even when a diff would
+// show the table preserved: the proof is never consulted.
+func TestCompactScriptQuarantinesStableHeadSameCountDriftWithoutDiffProof(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	out, err := fixture.run(t, "stable_head_same_count_drift_diff_preserved", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err == nil {
+		t.Fatalf("compact succeeded despite same-count drift with no HEAD-proven writer:\n%s", out)
+	}
+	if !strings.Contains(out, "table=beads value hash changed after flatten without row-count increase") {
+		t.Fatalf("output missing the same-count hash-drift signal:\n%s", out)
+	}
+	if strings.Contains(out, "writer race detected") || strings.Contains(out, "deferring, will retry next run") {
+		t.Fatalf("a stable HEAD must not be treated as a writer race:\n%s", out)
+	}
+	logData, readErr := os.ReadFile(fixture.doltLog)
+	if readErr != nil {
+		t.Fatalf("read dolt log: %v", readErr)
+	}
+	log := string(logData)
+	for _, forbidden := range []string{"DOLT_DIFF(", "SELECT 1 FROM DOLT_LOG(", "DOLT_GC"} {
+		if strings.Contains(log, forbidden) {
+			t.Fatalf("stable-HEAD same-count drift must quarantine without %s:\n%s", forbidden, log)
+		}
+	}
+	marker := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-quarantine", "beads")
+	assertCompactMarkerHasEvidence(t, marker,
+		"reason=post-flatten table value hash changed without row-count increase",
+		"integrity_table_drift=table=beads,before_rows=10,after_rows=10,before_hash=hash-beads-before,after_hash=hash-beads-after-writer,category=same_row_count_hash_drift",
+		"flatten_preflight_head=headcommit",
+		"flatten_pre_reset_head=headcommit",
+		"flatten_head=compactcommit",
+		"flatten_post_verify_head=compactcommit",
+	)
+	pendingGC := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-pending-gc", "beads")
+	if _, statErr := os.Stat(pendingGC); !os.IsNotExist(statErr) {
+		t.Fatalf("stable-HEAD same-count drift must not write a pending-GC marker; stat=%v", statErr)
+	}
 }
 
 func TestCompactScriptFailsOnEmptyPreflightValueHash(t *testing.T) {
