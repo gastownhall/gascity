@@ -222,3 +222,55 @@ func TestSupervisorServiceEnvIgnoresNeutralProviderSettings(t *testing.T) {
 		}
 	})
 }
+
+// TestSupervisorServiceEnvKeepsShellRoutingWithoutDurableOnlyCredentials pins
+// AC-3: shell routing persists as it always has when no credential under the
+// prefix comes from a durable tier, or when the shell itself supplies one.
+func TestSupervisorServiceEnvKeepsShellRoutingWithoutDurableOnlyCredentials(t *testing.T) {
+	t.Run("no secrets.env", func(t *testing.T) {
+		isolateSupervisorRoutingEnv(t)
+		t.Setenv("ANTHROPIC_BASE_URL", "https://shell.example.test")
+		t.Setenv("OLLAMA_HOST", "http://127.0.0.1:11434")
+
+		data, err := buildSupervisorServiceData()
+		if err != nil {
+			t.Fatalf("buildSupervisorServiceData: %v", err)
+		}
+		got := supervisorServiceEnvByName(data.ExtraEnv)
+		for _, want := range []supervisorServiceEnvVar{
+			{Name: "ANTHROPIC_BASE_URL", Value: "https://shell.example.test", Source: supervisorEnvSourceShell},
+			{Name: "OLLAMA_HOST", Value: "http://127.0.0.1:11434", Source: supervisorEnvSourceShell},
+		} {
+			if got[want.Name] != want {
+				t.Errorf("ExtraEnv[%s] = %+v, want %+v", want.Name, got[want.Name], want)
+			}
+		}
+		if len(data.WithheldEnv) != 0 {
+			t.Errorf("WithheldEnv = %+v, want none", data.WithheldEnv)
+		}
+	})
+	t.Run("shell supplies a credential", func(t *testing.T) {
+		isolateSupervisorRoutingEnv(t)
+		t.Setenv("ANTHROPIC_AUTH_TOKEN", "tok-shell")
+		t.Setenv("ANTHROPIC_BASE_URL", "https://shell.example.test")
+		writeSupervisorSecretsEnvFile(t, "ANTHROPIC_AUTH_TOKEN_ZAI=tok-file-zai\n")
+
+		data, err := buildSupervisorServiceData()
+		if err != nil {
+			t.Fatalf("buildSupervisorServiceData: %v", err)
+		}
+		got := supervisorServiceEnvMap(data.ExtraEnv)
+		for name, want := range map[string]string{
+			"ANTHROPIC_AUTH_TOKEN":     "tok-shell",
+			"ANTHROPIC_BASE_URL":       "https://shell.example.test",
+			"ANTHROPIC_AUTH_TOKEN_ZAI": "tok-file-zai",
+		} {
+			if got[name] != want {
+				t.Errorf("ExtraEnv[%s] = %q, want %q", name, got[name], want)
+			}
+		}
+		if len(data.WithheldEnv) != 0 {
+			t.Errorf("WithheldEnv = %+v, want none", data.WithheldEnv)
+		}
+	})
+}
