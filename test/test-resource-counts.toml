@@ -979,6 +979,11 @@ resource = "subprocess"
 calls = 2
 
 [[count]]
+path = "cmd/gc/gc_beads_bd_pinned_rig_init_port_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
 path = "cmd/gc/gc_beads_bd_server_reachable_test.go"
 resource = "subprocess"
 calls = 1
