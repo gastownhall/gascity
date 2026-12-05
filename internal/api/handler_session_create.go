@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -170,6 +171,7 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	// is appended to the prompt on first start only.
 	extraMeta := sessionTemplateOverridesMetadata(body.Options, body.Message)
 	extraMeta = agentSessionCreateMetadata(extraMeta, createCtx.Identity)
+	extraMeta = withSessionCreateMetadata(extraMeta, body.ProjectID, optMeta)
 	if transport == "acp" {
 		extraMeta, err = session.WithStoredMCPMetadata(extraMeta, createCtx.Identity, mcpServers)
 		if err != nil {
@@ -223,12 +225,6 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Persist kind, option metadata, and project_id on the bead.
-	// NOTE: template_overrides (options + initial_message) is already set via
-	// extraMeta on the deferred handle.Create (Manager.CreateSession) above.
-	// Do NOT overwrite it here — the old code clobbered initial_message by
-	// writing only the options portion.
-	s.persistSessionMeta(store, info.ID, body.ProjectID, optMeta)
 	s.state.Enqueue(reconcilekey.Session(info.ID)) // wake reconciler to start the agent
 
 	// Auto-generate a title from the user's message if no explicit title was provided.
@@ -366,6 +362,7 @@ func (s *Server) createProviderSession(w http.ResponseWriter, r *http.Request, s
 		extraMeta = make(map[string]string)
 	}
 	extraMeta["session_origin"] = "manual"
+	extraMeta = withSessionCreateMetadata(extraMeta, body.ProjectID, optMeta)
 	if transport == "acp" {
 		extraMeta, err = session.WithStoredMCPMetadata(extraMeta, mcpIdentity, mcpServers)
 		if err != nil {
@@ -402,8 +399,6 @@ func (s *Server) createProviderSession(w http.ResponseWriter, r *http.Request, s
 		return
 	}
 
-	// Persist kind, option metadata, and project_id on the bead.
-	s.persistSessionMeta(store, info.ID, body.ProjectID, optMeta)
 	if body.Async {
 		s.state.Enqueue(reconcilekey.Session(info.ID))
 	}
@@ -477,18 +472,20 @@ func (s *Server) rollbackCreatedSession(store beads.SessionStore, sessionID stri
 	return nil
 }
 
-// persistSessionMeta writes option metadata and project_id to the session bead.
-func (s *Server) persistSessionMeta(store beads.SessionStore, sessionID, projectID string, optMeta map[string]string) {
-	batch := make(map[string]string)
-	for k, v := range optMeta {
-		batch[k] = v
+// withSessionCreateMetadata is meta with a create's resolved provider option
+// keys (opt_*) and its project_id added, so they land in the one store write
+// that creates the session bead. project_id is applied last and wins over a
+// client-supplied key of the same name. meta itself is never modified; it is
+// returned as is when there is nothing to add.
+func withSessionCreateMetadata(meta map[string]string, projectID string, optMeta map[string]string) map[string]string {
+	if projectID == "" && len(optMeta) == 0 {
+		return meta
 	}
+	out := make(map[string]string)
+	maps.Copy(out, meta)
+	maps.Copy(out, optMeta)
 	if projectID != "" {
-		batch["real_world_app_project_id"] = projectID
+		out["real_world_app_project_id"] = projectID
 	}
-	if len(batch) > 0 {
-		if err := store.SetMetadataBatch(sessionID, batch); err != nil {
-			log.Printf("persistSessionMeta: session %s: %v", sessionID, err)
-		}
-	}
+	return out
 }
