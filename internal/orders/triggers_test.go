@@ -1261,6 +1261,7 @@ func TestCheckEventStart(t *testing.T) {
 // several comma-separated event types: an event of any listed type makes it
 // due, and the reason names the declared on value.
 func TestCheckTriggerEventMultipleTypes(t *testing.T) {
+	trackingPayload := mustMarshalLabels(t, []string{"order-run:nudge-on-route", "order-tracking"})
 	regularPayload := mustMarshalLabels(t, []string{"work:some-bead"})
 
 	tests := []struct {
@@ -1291,6 +1292,41 @@ func TestCheckTriggerEventMultipleTypes(t *testing.T) {
 			wantDue:    true,
 			wantReason: "event: 2 %s event(s)",
 		},
+		{
+			name:       "unlisted type only",
+			events:     []events.Event{{Type: events.BeadClosed, Payload: regularPayload}},
+			wantDue:    false,
+			wantReason: "event: no matching events",
+		},
+		{
+			name: "matches only at or below the cursor",
+			events: []events.Event{
+				{Type: events.BeadCreated, Payload: regularPayload},
+				{Type: events.BeadUpdated, Payload: regularPayload},
+				{Type: events.BeadClosed, Payload: regularPayload},
+			},
+			cursor:     2,
+			wantDue:    false,
+			wantReason: "event: no matching events",
+		},
+		{
+			name: "tracking-bead events only",
+			events: []events.Event{
+				{Type: events.BeadCreated, Payload: trackingPayload},
+				{Type: events.BeadUpdated, Payload: trackingPayload},
+			},
+			wantDue:    false,
+			wantReason: "event: no matching events",
+		},
+		{
+			name: "one tracking event plus one real event",
+			events: []events.Event{
+				{Type: events.BeadCreated, Payload: trackingPayload},
+				{Type: events.BeadUpdated, Payload: regularPayload},
+			},
+			wantDue:    true,
+			wantReason: "event: 1 %s event(s)",
+		},
 	}
 
 	for _, on := range []string{"bead.created,bead.updated", "bead.created, bead.updated"} {
@@ -1305,11 +1341,12 @@ func TestCheckTriggerEventMultipleTypes(t *testing.T) {
 				if result.Due != tt.wantDue {
 					t.Fatalf("Due = %v, want %v; reason: %s", result.Due, tt.wantDue, result.Reason)
 				}
-				if tt.wantReason != "" {
-					want := fmt.Sprintf(tt.wantReason, on)
-					if result.Reason != want {
-						t.Errorf("Reason = %q, want %q", result.Reason, want)
-					}
+				want := tt.wantReason
+				if tt.wantDue {
+					want = fmt.Sprintf(tt.wantReason, on)
+				}
+				if result.Reason != want {
+					t.Errorf("Reason = %q, want %q", result.Reason, want)
 				}
 			})
 		}
@@ -1325,5 +1362,10 @@ func TestCheckTriggerEventMultipleTypesFileRecorder(t *testing.T) {
 	created := newEventsProvider(t, []events.Event{{Type: events.BeadCreated}})
 	if result := CheckTrigger(a, time.Time{}, neverRan, created, nil); !result.Due {
 		t.Errorf("created only: Due = false, want true; reason: %s", result.Reason)
+	}
+
+	closed := newEventsProvider(t, []events.Event{{Type: events.BeadClosed}})
+	if result := CheckTrigger(a, time.Time{}, neverRan, closed, nil); result.Due {
+		t.Errorf("closed only: Due = true, want false; reason: %s", result.Reason)
 	}
 }
