@@ -107,6 +107,8 @@ func TestClaimExact_EachPreconditionFieldMismatchesIndependently(t *testing.T) {
 		{"routed_to", ClaimExactPreconditions{RoutedTo: strp("session-bravo")}},
 		{"root_bead_id", ClaimExactPreconditions{RootBeadID: strp("root-99")}},
 		{"continuation_group", ClaimExactPreconditions{ContinuationGroup: strp("cg-99")}},
+		{"step_id", ClaimExactPreconditions{StepID: strp("test")}},
+		{"assignee", ClaimExactPreconditions{Assignee: strp("old-worker")}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -425,5 +427,323 @@ func TestClaimExact_MaxInt64GenerationFailsClosed(t *testing.T) {
 	}
 	if got.Metadata[beadmeta.ClaimGenerationMetadataKey] != strconv.FormatInt(math.MaxInt64, 10) {
 		t.Fatalf("generation mutated: got %q", got.Metadata[beadmeta.ClaimGenerationMetadataKey])
+	}
+}
+
+// TestClaimExact_MovedStepOrAssigneeIsRefused is the #8960 repro: a claim built
+// from an observation whose step and assignee have since moved must be refused
+// before any write, so the newer owner and step survive and no generation lands.
+func TestClaimExact_MovedStepOrAssigneeIsRefused(t *testing.T) {
+	store := beads.NewMemStore()
+	observed, err := store.Create(beads.Bead{
+		Title: "step", Type: "task", Status: "open", Assignee: "old-worker",
+		Metadata: map[string]string{
+			beadmeta.RootBeadIDMetadataKey: "root-1",
+			beadmeta.StepIDMetadataKey:     "build",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create bead: %v", err)
+	}
+	if err := store.Update(observed.ID, beads.UpdateOpts{
+		Assignee: strp("new-worker"),
+		Metadata: map[string]string{beadmeta.StepIDMetadataKey: "test"},
+	}); err != nil {
+		t.Fatalf("moving the step: %v", err)
+	}
+
+	want, from := ObservedClaimPreconditions(observed)
+	got, outcome, err := ClaimExact(beadstest.GraphMolecule(store), observed.ID, want, from,
+		beads.UpdateOpts{Status: strp("in_progress"), Assignee: strp("old-worker")})
+	if err != nil {
+		t.Fatalf("ClaimExact: %v", err)
+	}
+	if outcome != ClaimExactPreconditionFailed {
+		t.Fatalf("outcome = %q, want %q", outcome, ClaimExactPreconditionFailed)
+	}
+	current, err := store.Get(observed.ID)
+	if err != nil {
+		t.Fatalf("re-reading the bead: %v", err)
+	}
+	for _, b := range []beads.Bead{got, current} {
+		if b.Assignee != "new-worker" || b.Metadata[beadmeta.StepIDMetadataKey] != "test" || b.Status != "open" {
+			t.Fatalf("bead = status %q assignee %q step %q, want open new-worker test (unwritten)",
+				b.Status, b.Assignee, b.Metadata[beadmeta.StepIDMetadataKey])
+		}
+		if gen, ok := b.Metadata[beadmeta.ClaimGenerationMetadataKey]; ok {
+			t.Fatalf("claim generation %q written on a refused claim", gen)
+		}
+	}
+}
+
+// TestClaimExact_NilStepAndAssigneeAreDontCare keeps the nil-field contract for
+// the two new preconditions: callers that do not set them claim as before.
+func TestClaimExact_NilStepAndAssigneeAreDontCare(t *testing.T) {
+	store := beads.NewMemStore()
+	b := mustCreateExactClaimBead(t, store)
+	if err := store.Update(b.ID, beads.UpdateOpts{Assignee: strp("someone"), Metadata: map[string]string{beadmeta.StepIDMetadataKey: "x"}}); err != nil {
+		t.Fatalf("seeding: %v", err)
+	}
+	_, outcome, err := ClaimExact(beadstest.GraphMolecule(store), b.ID, ClaimExactPreconditions{Status: strp("open")}, "",
+		beads.UpdateOpts{Status: strp("in_progress"), Assignee: strp("worker-9")})
+	if err != nil || outcome != ClaimExactClaimed {
+		t.Fatalf("ClaimExact = (%q, %v), want claimed", outcome, err)
+	}
+}
+
+// TestObservedClaimPreconditions_FencesObservedFields pins which observed facts
+// fence a claim: absent keys fence absence and the generation comes back as
+// the from-generation.
+func TestObservedClaimPreconditions_FencesObservedFields(t *testing.T) {
+	observed := beads.Bead{
+		ID: "b-1", Status: "open", Assignee: "worker-1",
+		Metadata: map[string]string{
+			beadmeta.StepIDMetadataKey:          "build",
+			beadmeta.RootBeadIDMetadataKey:      "root-1",
+			beadmeta.ClaimGenerationMetadataKey: "4",
+		},
+	}
+	want, from := ObservedClaimPreconditions(observed)
+	if from != "4" {
+		t.Fatalf("fromGeneration = %q, want 4", from)
+	}
+	checks := []struct {
+		name string
+		got  *string
+		want string
+	}{
+		{"status", want.Status, "open"},
+		{"assignee", want.Assignee, "worker-1"},
+		{"step_id", want.StepID, "build"},
+		{"root_bead_id", want.RootBeadID, "root-1"},
+		{"routed_to", want.RoutedTo, ""},
+		{"continuation_group", want.ContinuationGroup, ""},
+	}
+	for _, c := range checks {
+		if c.got == nil {
+			t.Fatalf("%s precondition is nil; an observed claim must fence every field", c.name)
+		}
+		if *c.got != c.want {
+			t.Fatalf("%s precondition = %q, want %q", c.name, *c.got, c.want)
+		}
+	}
+	if _, from := ObservedClaimPreconditions(beads.Bead{ID: "b-2", Status: "open"}); from != "" {
+		t.Fatalf("fromGeneration for an unclaimed bead = %q, want empty", from)
+	}
+}
+
+// guardOnlyClaimTarget is a store with no revision fence whose only conditional
+// write is the status/assignee-guarded update, the shape of a released bd
+// without --if-revision. beforeWrite runs between the claim's read and its
+// guarded write.
+type guardOnlyClaimTarget struct {
+	store       *beads.MemStore
+	beforeWrite func()
+	guarded     int
+}
+
+func (g *guardOnlyClaimTarget) Get(id string) (beads.Bead, error) { return g.store.Get(id) }
+
+func (g *guardOnlyClaimTarget) UpdateIfMatch(string, int64, beads.UpdateOpts) error {
+	return beads.ErrConditionalWriteUnsupported
+}
+
+func (g *guardOnlyClaimTarget) UpdateIfAssignment(id, expectedStatus, expectedAssignee string, opts beads.UpdateOpts) (bool, error) {
+	if g.beforeWrite != nil {
+		g.beforeWrite()
+	}
+	cur, err := g.store.Get(id)
+	if err != nil {
+		return false, err
+	}
+	if cur.Status != expectedStatus || cur.Assignee != expectedAssignee {
+		return false, nil
+	}
+	g.guarded++
+	return true, g.store.Update(id, opts)
+}
+
+func TestClaimExact_AssignmentGuardTier(t *testing.T) {
+	open := ClaimExactPreconditions{Status: strp("open"), Assignee: strp("")}
+	onSuccess := beads.UpdateOpts{Status: strp("in_progress"), Assignee: strp("worker-9")}
+
+	t.Run("guard-only store claims and writes the generation", func(t *testing.T) {
+		store := beads.NewMemStore()
+		b := mustCreateExactClaimBead(t, store)
+		target := &guardOnlyClaimTarget{store: store}
+
+		got, outcome, err := ClaimExactOn(target, b.ID, open, "", onSuccess)
+		if err != nil || outcome != ClaimExactClaimed {
+			t.Fatalf("ClaimExactOn = (%q, %v), want claimed", outcome, err)
+		}
+		if target.guarded != 1 {
+			t.Fatalf("guarded writes = %d, want 1", target.guarded)
+		}
+		if got.Assignee != "worker-9" || got.Metadata[beadmeta.ClaimGenerationMetadataKey] != "1" {
+			t.Fatalf("claimed = assignee %q generation %q, want worker-9 and 1", got.Assignee, got.Metadata[beadmeta.ClaimGenerationMetadataKey])
+		}
+	})
+	t.Run("assignee moved before the write is stale with no write", func(t *testing.T) {
+		store := beads.NewMemStore()
+		b := mustCreateExactClaimBead(t, store)
+		target := &guardOnlyClaimTarget{store: store, beforeWrite: func() {
+			if err := store.Update(b.ID, beads.UpdateOpts{Status: strp("in_progress"), Assignee: strp("rival")}); err != nil {
+				t.Fatalf("rival claim: %v", err)
+			}
+		}}
+
+		got, outcome, err := ClaimExactOn(target, b.ID, open, "", onSuccess)
+		if err != nil || outcome != ClaimExactStale {
+			t.Fatalf("ClaimExactOn = (%q, %v), want stale", outcome, err)
+		}
+		if target.guarded != 0 || got.Assignee != "rival" || got.Metadata[beadmeta.ClaimGenerationMetadataKey] != "" {
+			t.Fatalf("guarded=%d assignee=%q generation=%q, want no write over the rival", target.guarded, got.Assignee, got.Metadata[beadmeta.ClaimGenerationMetadataKey])
+		}
+	})
+	t.Run("no status or assignee to guard on keeps the unsupported error", func(t *testing.T) {
+		store := beads.NewMemStore()
+		b := mustCreateExactClaimBead(t, store)
+		target := &guardOnlyClaimTarget{store: store}
+
+		_, _, err := ClaimExactOn(target, b.ID, ClaimExactPreconditions{Status: strp("open")}, "", onSuccess)
+		if !beads.IsConditionalWriteUnsupported(err) {
+			t.Fatalf("error = %v, want conditional writes unsupported", err)
+		}
+		if target.guarded != 0 {
+			t.Fatalf("guarded writes = %d, want 0", target.guarded)
+		}
+	})
+}
+
+// readbackFailingTarget is a ClaimTarget whose read fails once the claim write
+// has committed: the pre-claim Get answers, the fenced update succeeds, and the
+// post-claim re-read — the one that confirms the claim's final state — fails.
+type readbackFailingTarget struct {
+	bead beads.Bead
+	// failReadsAfter is the number of Gets that answer; reads past it fail.
+	failReadsAfter int
+	reads          int
+}
+
+func (t *readbackFailingTarget) Get(string) (beads.Bead, error) {
+	t.reads++
+	if t.reads > t.failReadsAfter {
+		return beads.Bead{}, errors.New("ledger readback: connection reset by peer")
+	}
+	return t.bead, nil
+}
+
+func (t *readbackFailingTarget) UpdateIfMatch(string, int64, beads.UpdateOpts) error {
+	// The write committed; the bead it produced is gone from this target's view.
+	t.bead = beads.Bead{}
+	return nil
+}
+
+// TestClaimExact_ReadbackFailureWrapsSentinel pins the outcome contract of the
+// one unrecoverable error a claim can hit: the fenced write committed, but the
+// read that would confirm the claim's final state failed. That error must carry
+// ErrClaimReadbackFailed so callers such as `gc hook --claim` stop terminally
+// instead of retrying into a race with their own committed claim, and the
+// returned bead must be the pre-write snapshot this call last held.
+func TestClaimExact_ReadbackFailureWrapsSentinel(t *testing.T) {
+	observed := beads.Bead{ID: "gcg-readback-1", Status: "open", Revision: 3}
+	want, fromGeneration := ObservedClaimPreconditions(observed)
+	target := &readbackFailingTarget{
+		bead:           observed,
+		failReadsAfter: 1,
+	}
+
+	inProgress := "in_progress"
+	final, outcome, err := ClaimExactOn(target, observed.ID, want, fromGeneration,
+		beads.UpdateOpts{Status: &inProgress, Assignee: strp("worker-9")})
+	if err == nil {
+		t.Fatal("ClaimExactOn err = nil, want the post-claim read failure wrapped")
+	}
+	if !errors.Is(err, ErrClaimReadbackFailed) {
+		t.Fatalf("ClaimExactOn err = %v, want it to wrap ErrClaimReadbackFailed", err)
+	}
+	if outcome != "" {
+		t.Fatalf("outcome = %q, want empty: a readback failure is not a claim and not a refusal", outcome)
+	}
+	if final.ID != observed.ID || final.Status != "open" || final.Revision != 3 {
+		t.Fatalf("returned bead = %+v, want the pre-write snapshot this call last held", final)
+	}
+}
+
+// TestClaimExact_ConcurrentSameObservation is #8960's race at the primitive: two
+// claimants build their fences from the SAME observation of an open, unassigned
+// bead. Exactly one fenced write can commit the generation transition; the
+// loser must be refused without writing, and the bead must end up owned by the
+// winner at generation 1 with no trace of the loser.
+func TestClaimExact_ConcurrentSameObservation(t *testing.T) {
+	store := beads.NewMemStore()
+	created, err := store.Create(beads.Bead{
+		Title: "raced claim target",
+		Type:  "task",
+		Metadata: map[string]string{
+			beadmeta.StepIDMetadataKey: "step-build",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create bead: %v", err)
+	}
+	observed, err := store.Get(created.ID)
+	if err != nil {
+		t.Fatalf("observe bead: %v", err)
+	}
+	want, fromGeneration := ObservedClaimPreconditions(observed)
+
+	const claimants = 2
+	var wg sync.WaitGroup
+	type result struct {
+		actor   string
+		outcome ClaimExactOutcome
+		err     error
+	}
+	results := make(chan result, claimants)
+	for i := range claimants {
+		actor := fmt.Sprintf("worker-%d", i+1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			inProgress := "in_progress"
+			_, outcome, err := ClaimExact(beadstest.GraphMolecule(store), observed.ID, want, fromGeneration,
+				beads.UpdateOpts{Status: &inProgress, Assignee: &actor})
+			results <- result{actor: actor, outcome: outcome, err: err}
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	winners := 0
+	winner := ""
+	for r := range results {
+		if r.err != nil {
+			t.Fatalf("claim by %s errored: %v", r.actor, r.err)
+		}
+		switch r.outcome {
+		case ClaimExactClaimed:
+			winners++
+			winner = r.actor
+		case ClaimExactPreconditionFailed, ClaimExactStale:
+			// The refused claimant: no write ran, nothing to assert beyond the
+			// final state below.
+		default:
+			t.Fatalf("claim by %s outcome = %q, want a definitive claimed or refused verdict", r.actor, r.outcome)
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("claims won = %d, want exactly one winner of the same observation", winners)
+	}
+
+	final, err := store.Get(created.ID)
+	if err != nil {
+		t.Fatalf("re-read claimed bead: %v", err)
+	}
+	if final.Status != "in_progress" || final.Assignee != winner {
+		t.Fatalf("final bead = status %q assignee %q, want in_progress owned by the winner %q", final.Status, final.Assignee, winner)
+	}
+	if gen := final.Metadata[beadmeta.ClaimGenerationMetadataKey]; gen != "1" {
+		t.Fatalf("claim generation = %q, want exactly one committed transition to 1", gen)
 	}
 }
