@@ -922,8 +922,10 @@ func isUnclaimedTrigger(cfg *config.City, w beads.Bead) bool {
 	return assignee == "" || isKnownPoolTemplate(assignee, cfg)
 }
 
-// claimNudgeFor resolves the slot's configured startup nudge (the worker's
-// `gc hook --claim` line) from the agent template behind this session bead.
+// claimNudgeFor resolves the slot's configured startup nudge from the agent
+// template behind this session bead. Only the legacy continuation backstop and
+// the execution backstop's unstarted seat resend it; they send nothing when it
+// is empty.
 func claimNudgeFor(cfg *config.City, session beads.Bead) string {
 	nudge, _ := configuredClaimNudgeFor(cfg, session)
 	return nudge
@@ -942,18 +944,16 @@ func stalledPoolClaimNudgeFor(cfg *config.City, session beads.Bead) string {
 }
 
 // heldClaimNudgeFor is stalledPoolClaimNudgeFor for a seat whose claim beadID
-// has started: its configured nudge, else defaultHeldClaimNudge naming the
-// claim, and "" when its template names no configured agent. A configured
-// nudge that carries --drain-ack is not sent to a started seat either: the
-// default stands in for it, since an ack on the nudge's no-work answer is how
-// started work was lost (mc-ilr3b), and the hook's fence holds only a claim
-// whose start was recorded.
+// has started: always defaultHeldClaimNudge naming the claim, whatever the
+// agent's configured nudge says, and "" when its template names no configured
+// agent. The started text never carries --drain-ack: an ack on the nudge's
+// no-work answer is how started work was lost (mc-ilr3b), and the hook's
+// fence holds only a claim whose start was recorded.
 func heldClaimNudgeFor(cfg *config.City, session beads.Bead, beadID string) string {
-	nudge, known := configuredClaimNudgeFor(cfg, session)
-	if known && (nudge == "" || strings.Contains(nudge, "--drain-ack")) {
-		return fmt.Sprintf(defaultHeldClaimNudge, strings.TrimSpace(beadID))
+	if _, known := configuredClaimNudgeFor(cfg, session); !known {
+		return ""
 	}
-	return nudge
+	return fmt.Sprintf(defaultHeldClaimNudge, strings.TrimSpace(beadID))
 }
 
 func configuredClaimNudgeFor(cfg *config.City, session beads.Bead) (string, bool) {
