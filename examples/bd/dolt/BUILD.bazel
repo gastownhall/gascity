@@ -139,6 +139,7 @@ go_test(
         "sql_test.go",
         "stale_db_close_reason_real_bd_test.go",
         "stale_db_formula_test.go",
+        "stale_runtime_state_test.go",
         "status_test.go",
         "sync_ffclassify_test.go",
         "sync_proxied_test.go",
