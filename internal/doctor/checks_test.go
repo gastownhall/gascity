@@ -2088,6 +2088,75 @@ func TestDoltServerCheck_ManagedCityUsesRuntimeState(t *testing.T) {
 	}
 }
 
+// gc's runtime writer publishes the symlink-resolved <city>/.beads/dolt, so a
+// city root spelled through a symlink must still match its own live runtime.
+func TestDoltServerCheckManagedCityResolvedDataDir(t *testing.T) {
+	t.Setenv(contract.ManagedCityHostEnv, "")
+	evalSymlinks := func(t *testing.T, path string) string {
+		t.Helper()
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			t.Fatalf("EvalSymlinks(%s): %v", path, err)
+		}
+		return resolved
+	}
+	symlink := func(t *testing.T, target, link string) {
+		t.Helper()
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("cannot create symlink %s -> %s: %v", link, target, err)
+		}
+	}
+	fixtures := map[string]func(t *testing.T) (cityRoot, resolvedDataDir string){
+		"symlinked city root": func(t *testing.T) (string, string) {
+			realRoot := evalSymlinks(t, setupCity(t, "[workspace]\nname = \"test\"\n"))
+			link := filepath.Join(t.TempDir(), "city")
+			symlink(t, realRoot, link)
+			return link, filepath.Join(realRoot, ".beads", "dolt")
+		},
+		"normalized city root with symlinked data dir": func(t *testing.T) (string, string) {
+			city := evalSymlinks(t, setupCity(t, "[workspace]\nname = \"test\"\n"))
+			if err := os.MkdirAll(filepath.Join(city, ".beads"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			dataTarget := filepath.Join(evalSymlinks(t, t.TempDir()), "dolt-data")
+			if err := os.MkdirAll(dataTarget, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, dataTarget, filepath.Join(city, ".beads", "dolt"))
+			return city, dataTarget
+		},
+	}
+	for name, setup := range fixtures {
+		t.Run(name, func(t *testing.T) {
+			dir, resolvedDataDir := setup(t)
+			fs := fsys.OSFS{}
+			writeDoctorCanonicalConfig(t, fs, dir, contract.ConfigState{
+				IssuePrefix:    "gc",
+				EndpointOrigin: contract.EndpointOriginManagedCity,
+				EndpointStatus: contract.EndpointStatusVerified,
+			})
+			writeDoctorCanonicalMetadata(t, fs, dir, "hq")
+			port := listenLoopbackPort(t)
+			runtimeDir := filepath.Join(dir, ".gc", "runtime", "packs", "dolt")
+			if err := fs.MkdirAll(runtimeDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			state := fmt.Sprintf(`{"running":true,"pid":%d,"port":%s,"data_dir":%q}`, os.Getpid(), port, resolvedDataDir)
+			if err := fs.WriteFile(filepath.Join(runtimeDir, "dolt-state.json"), []byte(state), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			r := NewDoltServerCheck(dir, false).Run(&CheckContext{})
+			if r.Status != StatusOK {
+				t.Fatalf("status = %d, want OK; msg = %s", r.Status, r.Message)
+			}
+			if want := "reachable on 127.0.0.1:" + port; r.Message != want {
+				t.Fatalf("message = %q, want %q", r.Message, want)
+			}
+		})
+	}
+}
+
 // socketCityDir returns a city root short enough that a Unix socket created
 // inside it stays under the platform sun_path limit. t.TempDir() is not: on
 // macOS it lands under /var/folders/<...>/T/<TestName><digits>/001, which spends

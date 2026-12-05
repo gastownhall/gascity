@@ -1,9 +1,12 @@
 package main
 
 import (
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
@@ -74,5 +77,86 @@ func TestDesiredRigDoltConfigStateKeepsAModeWithoutInventingAnEndpoint(t *testin
 	}
 	if rigState.EndpointOrigin != contract.EndpointOriginInheritedCity {
 		t.Errorf("rig origin = %q, want inherited_city", rigState.EndpointOrigin)
+	}
+}
+
+// gc's runtime writer publishes the symlink-resolved <city>/.beads/dolt, so
+// the native-store preflight's no-recovery lookup for an inherited_city rig
+// must accept that runtime when the city root reaches it through a symlink.
+func TestCanonicalScopeDoltTargetInheritedRigResolvedDataDir(t *testing.T) {
+	t.Setenv(contract.ManagedCityHostEnv, "")
+	evalSymlinks := func(t *testing.T, path string) string {
+		t.Helper()
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			t.Fatalf("EvalSymlinks(%s): %v", path, err)
+		}
+		return resolved
+	}
+	symlink := func(t *testing.T, target, link string) {
+		t.Helper()
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("cannot create symlink %s -> %s: %v", link, target, err)
+		}
+	}
+	fixtures := map[string]func(t *testing.T) (cityRoot, resolvedDataDir string){
+		"symlinked city root": func(t *testing.T) (string, string) {
+			realRoot := evalSymlinks(t, t.TempDir())
+			link := filepath.Join(t.TempDir(), "city")
+			symlink(t, realRoot, link)
+			return link, filepath.Join(realRoot, ".beads", "dolt")
+		},
+		"normalized city root with symlinked data dir": func(t *testing.T) (string, string) {
+			city := evalSymlinks(t, t.TempDir())
+			mustMkdirAll(t, filepath.Join(city, ".beads"))
+			dataTarget := filepath.Join(evalSymlinks(t, t.TempDir()), "dolt-data")
+			mustMkdirAll(t, dataTarget)
+			symlink(t, dataTarget, filepath.Join(city, ".beads", "dolt"))
+			return city, dataTarget
+		},
+	}
+	for name, setup := range fixtures {
+		t.Run(name, func(t *testing.T) {
+			cityPath, resolvedDataDir := setup(t)
+			writeCanonicalScopeConfig(t, cityPath, contract.ConfigState{
+				IssuePrefix:    "gc",
+				EndpointOrigin: contract.EndpointOriginManagedCity,
+				EndpointStatus: contract.EndpointStatusVerified,
+			})
+			rigPath := filepath.Join(t.TempDir(), "frontend")
+			writeCanonicalScopeConfig(t, rigPath, contract.ConfigState{
+				IssuePrefix:    "fe",
+				EndpointOrigin: contract.EndpointOriginInheritedCity,
+				EndpointStatus: contract.EndpointStatusVerified,
+			})
+			writeRigMetadataWithMode(t, rigPath, "server")
+
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+			port := ln.Addr().(*net.TCPAddr).Port
+			if err := writeDoltState(cityPath, doltRuntimeState{
+				Running:   true,
+				PID:       os.Getpid(),
+				Port:      port,
+				DataDir:   resolvedDataDir,
+				StartedAt: time.Now().UTC().Format(time.RFC3339),
+			}); err != nil {
+				t.Fatalf("writeDoltState: %v", err)
+			}
+
+			target, ok, err := canonicalScopeDoltTarget(cityPath, rigPath)
+			if err != nil {
+				t.Fatalf("canonicalScopeDoltTarget(%s, %s) error = %v", cityPath, rigPath, err)
+			}
+			if !ok {
+				t.Fatalf("canonicalScopeDoltTarget(%s, %s) ok = false, want true", cityPath, rigPath)
+			}
+			if target.External || target.Host != "127.0.0.1" || target.Port != strconv.Itoa(port) || target.Database != "fe" {
+				t.Fatalf("target = %+v, want managed 127.0.0.1:%d database fe", target, port)
+			}
+		})
 	}
 }
