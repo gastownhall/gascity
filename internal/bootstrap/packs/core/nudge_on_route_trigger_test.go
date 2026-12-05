@@ -46,3 +46,23 @@ func TestNudgeOnRouteOrderFiresOnCreationStampedRouting(t *testing.T) {
 		t.Fatalf("nudge-on-route not due after a bead.created carrying gc.routed_to (on=%q): %s", o.On, res.Reason)
 	}
 }
+
+// TestNudgeOnRouteOrderFiresOnUpdatedRouting guards the routing that is set or
+// changed after creation (sling onto an existing bead): it arrives as
+// bead.updated, and the nudge-on-route order must still be due on it.
+func TestNudgeOnRouteOrderFiresOnUpdatedRouting(t *testing.T) {
+	o := readOrder(t, "nudge-on-route.toml")
+
+	ep := events.NewFake()
+	ep.Record(events.Event{
+		Type:    events.BeadUpdated,
+		Actor:   "gc",
+		Subject: "gp-qqr3a",
+		Payload: routedBeadPayload(t, "gp-qqr3a", "rig/gc.run-operator"),
+	})
+
+	res := orders.CheckTrigger(o, time.Now(), nil, ep, func(string) uint64 { return 0 })
+	if !res.Due {
+		t.Fatalf("nudge-on-route not due after a bead.updated carrying gc.routed_to (on=%q): %s", o.On, res.Reason)
+	}
+}
