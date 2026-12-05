@@ -371,7 +371,7 @@ suspended_backup_needs_sync() {
     [ -n "$rig_path" ] || return 0
     state="$rig_path/.beads/dolt-backup-state.json"
     if rig_is_proxied_dolt "$rig_path"; then
-        echo "backup: rig:$rig_name suspended; proxied scope has no bd backup; left cold" >&2
+        echo "backup: rig:$rig_name suspended; proxied scope does not support backups; left cold" >&2
         SUSPENDED_COLD_LOGGED=1
         return 1
     fi

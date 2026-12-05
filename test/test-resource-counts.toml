@@ -501,7 +501,7 @@ calls = 2
 [[count]]
 path = "cmd/gc/cmd_rig_test.go"
 resource = "http_test_server"
-calls = 6
+calls = 7
 
 [[count]]
 path = "cmd/gc/cmd_rig_test.go"

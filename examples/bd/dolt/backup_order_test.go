@@ -1135,7 +1135,7 @@ func TestBackupOrderLeavesSuspendedProxiedRigCold(t *testing.T) {
 	if strings.Contains(gc.log(t), "--rig daytripper") {
 		t.Fatalf("proxied suspended rig was touched through bd:\n%s", gc.log(t))
 	}
-	if !strings.Contains(out, "proxied scope has no bd backup; left cold") {
+	if !strings.Contains(out, "proxied scope does not support backups; left cold") {
 		t.Fatalf("output should say the proxied rig was left cold:\n%s", out)
 	}
 }

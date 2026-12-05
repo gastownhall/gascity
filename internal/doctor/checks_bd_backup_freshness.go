@@ -318,10 +318,10 @@ func applySuspendedFreshness(label, store, finding string, warn bool, synced tim
 	}
 	if synced.Before(suspendedAt) {
 		return fmt.Sprintf("%s: %s: last sync %s predates suspension %s — writes before suspension are not backed up",
-			label, store, synced.UTC().Format(time.RFC3339), suspendedAt.UTC().Format(time.RFC3339)), true, ""
+			label, store, synced.UTC().Format(time.RFC3339Nano), suspendedAt.UTC().Format(time.RFC3339Nano)), true, ""
 	}
 	return "", false, fmt.Sprintf("%s: suspended; %s last sync %s is at or after suspension %s",
-		label, store, synced.UTC().Format(time.RFC3339), suspendedAt.UTC().Format(time.RFC3339))
+		label, store, synced.UTC().Format(time.RFC3339Nano), suspendedAt.UTC().Format(time.RFC3339Nano))
 }
 
 func readDoltBackupLastSync(beadsDir string) (time.Time, bool) {
