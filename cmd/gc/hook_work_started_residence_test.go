@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/workladder"
@@ -279,12 +282,22 @@ func TestHookFenceMatchesTheLaddersReleaseAcrossSpellings(t *testing.T) {
 // binding when the route proved it; the work leg, resident, for a minted
 // claim, for an adoption whose readback found it there, and for any claim on
 // a city with no route; the leg unproven for an adoption whose readback found
-// it in no store, on a city whose route opened or degraded; and no store at
-// all when the leg is unknown.
+// it in no store, on a city whose route opened or degraded, and for any claim
+// or adoption of an id the leg's routes.jsonl can serve from another scope;
+// and no store at all when the leg is unknown.
 func TestHookStartedKeyForIsTheResidence(t *testing.T) {
 	route := newClaimRouteFor(t, newClaimRouteClassStore(t))
 	route.resident["gcg-1"] = true
 	leg := func(string) string { return "rig:gascity" }
+	// The city's prefix is mc: the rig leg's routes.jsonl sends mc- ids to
+	// the city's store when the rig's own store lacks them.
+	routesOut := func(dir, beadID string) bool {
+		if dir != "/rig" {
+			t.Errorf("LegRoutesOut asked about dir %q, want the leg's /rig", dir)
+		}
+		return strings.HasPrefix(beadID, "mc-")
+	}
+	always := func(string, string) bool { return true }
 	for _, c := range []struct {
 		name    string
 		ops     hookClaimOps
@@ -302,10 +315,94 @@ func TestHookStartedKeyForIsTheResidence(t *testing.T) {
 		{"adopted on a city whose route degraded, no route could ask the binding", hookClaimOps{StoreRef: leg, ClassesRelocated: true}, "gcg-1", hookAdoptionUnverified, hookStartedKey{Store: "rig:gascity", Bead: "gcg-1"}},
 		{"minted on a city whose route degraded", hookClaimOps{StoreRef: leg, ClassesRelocated: true}, "ga-1", hookClaimMinted, hookStartedKey{Store: "rig:gascity", Bead: "ga-1", Resident: true}},
 		{"unknown leg", hookClaimOps{StoreRef: func(string) string { return "" }}, " ga-1 ", hookClaimMinted, hookStartedKey{Bead: "ga-1"}},
+		{"minted, an id the leg routes to another scope", hookClaimOps{StoreRef: leg, LegRoutesOut: routesOut}, " mc-1 ", hookClaimMinted, hookStartedKey{Store: "rig:gascity", Bead: "mc-1"}},
+		{"adopted and read back, an id the leg routes to another scope", hookClaimOps{StoreRef: leg, LegRoutesOut: routesOut}, "mc-1", hookAdoptionOwned, hookStartedKey{Store: "rig:gascity", Bead: "mc-1"}},
+		{"adopted on a city with no route, an id the leg routes to another scope", hookClaimOps{StoreRef: leg, LegRoutesOut: routesOut}, "mc-1", hookAdoptionUnverified, hookStartedKey{Store: "rig:gascity", Bead: "mc-1"}},
+		{"minted on a split city, an id the leg routes to another scope", hookClaimOps{StoreRef: leg, ClassRoute: route, LegRoutesOut: routesOut}, "mc-1", hookClaimMinted, hookStartedKey{Store: "rig:gascity", Bead: "mc-1"}},
+		{"minted, an id the leg's routes keep", hookClaimOps{StoreRef: leg, LegRoutesOut: routesOut}, "ga-1", hookClaimMinted, hookStartedKey{Store: "rig:gascity", Bead: "ga-1", Resident: true}},
+		// The route claims a binding-resident bead through the binding's own
+		// contract, never a bd subprocess, so no prefix route takes part.
+		{"binding claim, whatever the leg's routes", hookClaimOps{StoreRef: leg, ClassRoute: route, LegRoutesOut: always}, "gcg-1", hookClaimMinted, hookStartedKey{Store: "city", Bead: "gcg-1", Resident: true}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if got := hookStartedKeyFor(c.ops, "/rig", c.bead, c.verdict); got != c.want {
 				t.Fatalf("hookStartedKeyFor = %+v, want %+v", got, c.want)
+			}
+		})
+	}
+}
+
+// TestHookFederatedLegClaimOfAnotherScopesIDIsUnmarked: gc writes
+// routes.jsonl in bd's spelling, so bd follows a prefix route when an id is
+// not in the store it runs against. A rig seat on a federated city queries one
+// leg, its rig, whose city-wide reader serves the city's bead mc-1. The claim,
+// a bd subprocess in the rig, does not find mc-1 there, and bd claims the
+// city's row through the mc- route (bd v1.3.4 does). bd's answer does not say
+// which store it claimed in, so the hook records the leg's spelling unmarked,
+// and the ladder, which keys the claim by its census residence (city), reads
+// it started at its generation. The seat's own id fx-1 stays resident in its
+// leg. The leg's store ref and routes are the production seams over the
+// city's config (hookCity.claimOps). Kills a hook that marks every minted
+// claim resident in its leg: the ladder then reads the city's claim as never
+// started, and may release work the seat holds.
+func TestHookFederatedLegClaimOfAnotherScopesIDIsUnmarked(t *testing.T) {
+	dir := t.TempDir()
+	cityDir := filepath.Join(dir, "city")
+	fxDir := filepath.Join(dir, "rigs", "fx")
+	for _, d := range []string{cityDir, fxDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "mc", Prefix: "mc"},
+		Rigs:      []config.Rig{{Name: "fx", Path: fxDir, Prefix: "fx"}},
+	}
+	prod := newHookCity(cityDir, cfg).claimOps()
+	for _, c := range []struct {
+		bead string
+		// residence is the census's key for the claim (claimStoreRef), which
+		// the ladder reads the cell by.
+		residence string
+		resident  bool
+	}{
+		{bead: "mc-1", residence: "city", resident: false},
+		{bead: "fx-1", residence: "rig:fx", resident: true},
+	} {
+		t.Run(c.bead, func(t *testing.T) {
+			row := newStartedRow(t, nil)
+			l := &startedLog{}
+			ops := l.ops("", row, nil)
+			ops.StoreRef, ops.LegRoutesOut = prod.StoreRef, prod.LegRoutesOut
+			served := fmt.Sprintf(`[{"id":%q,"status":"open","metadata":{"gc.routed_to":"worker"}}]`, c.bead)
+			run := func(_, legDir string, _ []string) (string, error) {
+				if legDir != fxDir {
+					t.Fatalf("work query ran in %q, want the one leg %q", legDir, fxDir)
+				}
+				return served, nil
+			}
+			env := startedEnv(startedToken, "7")
+			stores := []hookStore{{dir: fxDir, env: env, rig: "fx", storeRef: "rig:fx"}}
+			stdout := &orderedWriter{l: l}
+			var stderr bytes.Buffer
+			if code := claimHookWorkWithRunner("gc ready --json", fxDir, env, stores, startedOpts(env), ops, run, func(string, error) {}, stdout, &stderr); code != 0 {
+				t.Fatalf("exit %d; stderr %s", code, stderr.String())
+			}
+			if got := decodeTurnBoundResult(t, stdout.buf.String()); got.Action != "work" || got.BeadID != c.bead {
+				t.Fatalf("result %+v, want %s handed out", got, c.bead)
+			}
+			cell := row.cell(t)
+			if len(cell.Claims) != 1 {
+				t.Fatalf("cell %+v, want one entry", cell.Claims)
+			}
+			if e := cell.Claims[0]; e.Store != "rig:fx" || e.Bead != c.bead || e.Gen != 7 || e.Via != session.WorkStartedViaClaim || e.Resident != c.resident {
+				t.Fatalf("entry %+v: want the leg rig:fx at generation 7, resident=%v", e, c.resident)
+			}
+			key := workladder.ClaimKey{Store: c.residence, Bead: c.bead}
+			meta := map[string]string{session.WorkStartedKey: row.meta(t, session.WorkStartedKey)}
+			started, readable := ladderStarted(meta, workladder.Record{V: 1, Gen: 7}, 7, []ladderTarget{{work: workladder.Work{Key: key, Kind: workladder.KindClaim}}})
+			if !readable || started[key] != workladder.SrcAgent {
+				t.Fatalf("the ladder reads the claim keyed %+v as %v (cell readable %v), want started by the agent", key, started[key], readable)
 			}
 		})
 	}

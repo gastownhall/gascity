@@ -514,6 +514,35 @@ func claimStoreRefAt(cityPath string, cfg *config.City, dir string) string {
 	return claimStoreRef(ref)
 }
 
+// hookClaimLegRoutesOutForDir is the production LegRoutesOut seam:
+// claimLegRoutesOutAt in the city this invocation resolves, false when the
+// city cannot be resolved (hookClaimStoreRefForDir then names no leg, so no
+// entry is marked resident either).
+func hookClaimLegRoutesOutForDir(dir, beadID string) bool {
+	cityPath, err := resolveCity()
+	if err != nil {
+		return false
+	}
+	cfg, _ := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+	if cfg != nil {
+		resolveRigPaths(cityPath, cfg.Rigs)
+	}
+	return claimLegRoutesOutAt(cityPath, cfg, dir, beadID)
+}
+
+// claimLegRoutesOutAt reports whether bd, run in the work leg at dir of the
+// city at cityPath, loaded as cfg with its rig paths resolved
+// (resolveRigPaths), can serve beadID from another scope's store: the
+// routes.jsonl gc writes for the leg routes the id out of it (routesOutOf
+// over collectRigRoutes). A nil cfg has no routes to read (claimStoreRefAt
+// then names no leg).
+func claimLegRoutesOutAt(cityPath string, cfg *config.City, dir, beadID string) bool {
+	if cfg == nil {
+		return false
+	}
+	return routesOutOf(collectRigRoutes(cityPath, cfg), dir, beadID)
+}
+
 // emitWorkStartedUnrecorded is the production EmitWorkStartedUnrecorded seam:
 // a claim was delivered without a work_started record. Best-effort, like
 // emitDrainFenceUnavailable, whose posture it shares: the hook failed open,
