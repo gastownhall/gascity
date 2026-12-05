@@ -20,7 +20,10 @@ import (
 // and named by a one-line kickoff keeping the beacon; the kickoff must name the
 // file because a resumed Claude keeps the system prompt of the life it
 // resumes. A multi-line nudge goes to a file named by one line. A one-line
-// nudge, and any text for another agent kind, is delivered as it is.
+// nudge, and any text for another agent kind, is delivered as it is. The agent
+// kind is the launch's resolved provider family (Config.ProviderName), not the
+// launch basename: a wrapper that keeps its own launch chain is a Claude
+// session too, and keeps that chain.
 func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 	const (
 		name   = "gastown__worker"
@@ -43,6 +46,13 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 		claude bool
 		args   string
 		lead   string
+		// rawRun, for a session launched through the pane shell, is the
+		// command text the pane must run: %FLAG% stands for the appended
+		// system-prompt-file flag, and a command without it must get none.
+		rawRun string
+		// startOnly checks the startup turn alone: the fake herdr cannot take
+		// a multi-line paste into a raw pane and still answer a pane probe.
+		startOnly bool
 	}{
 		{
 			name:    "fresh claude launch",
@@ -69,6 +79,28 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 			claude:  true,
 		},
 		{
+			name:    "raw claude wrapper",
+			cfg:     runtime.Config{Command: "/opt/gc/bin/claude-rotate --effort medium", ProviderName: claudeKind, PromptSuffix: shellquote.Quote(primed), Nudge: claim},
+			startup: primed + "\n\n" + claim,
+			claude:  true,
+			lead:    beacon + " ",
+			rawRun:  "/opt/gc/bin/claude-rotate --effort medium %FLAG%",
+		},
+		{
+			name:    "raw claude shell chain",
+			cfg:     runtime.Config{Command: "CLAUDE_CONFIG_DIR=/tmp/acct claude-rotate --effort medium | tee /dev/null", ProviderName: claudeKind, PromptSuffix: shellquote.Quote(primed), Nudge: claim},
+			startup: primed + "\n\n" + claim,
+			claude:  true,
+			lead:    beacon + " ",
+			rawRun:  "CLAUDE_CONFIG_DIR=/tmp/acct claude-rotate --effort medium | tee /dev/null",
+		},
+		{
+			name:      "codex wrapper unchanged",
+			cfg:       runtime.Config{Command: "/opt/gc/bin/codex-rotate", ProviderName: "codex", PromptSuffix: shellquote.Quote(primed)},
+			startup:   primed,
+			startOnly: true,
+		},
+		{
 			name:    "codex launch",
 			cfg:     runtime.Config{Command: "codex", PromptSuffix: shellquote.Quote(primed)},
 			startup: primed,
@@ -91,20 +123,31 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 			if err := p.Start(context.Background(), name, tc.cfg); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
-			for _, text := range []string{nudge, "You have mail."} {
+			wantKind := ""
+			if tc.claude {
+				wantKind = claudeKind
+			}
+			if kind, err := p.GetMeta(name, metaAgentKind); err != nil || kind != wantKind {
+				t.Fatalf("agent kind marker = %q, %v; want %q", kind, err, wantKind)
+			}
+			nudges := []string{nudge, "You have mail."}
+			if tc.startOnly {
+				nudges = nil
+			}
+			for _, text := range nudges {
 				if err := p.Nudge(name, runtime.TextContent(text)); err != nil {
 					t.Fatalf("Nudge(%q): %v", text, err)
 				}
 			}
 			calls := fakeCalls(t, state)
-			if !strings.Contains(calls, "agent prompt %5 You have mail.\n") {
+			if !tc.startOnly && !strings.Contains(calls, "agent prompt %5 You have mail.\n") {
 				t.Fatalf("one-line nudge was not delivered as it is:\n%s", calls)
 			}
 			if !tc.claude {
 				if strings.Contains(calls, "--append-system-prompt-file") || !strings.Contains(calls, "agent prompt %5 "+tc.startup+" --wait") {
 					t.Fatalf("%s startup text was not delivered as it is:\n%s", tc.cfg.Command, calls)
 				}
-				if !strings.Contains(calls, "agent prompt %5 "+nudge+"\n") {
+				if !tc.startOnly && !strings.Contains(calls, "agent prompt %5 "+nudge+"\n") {
 					t.Fatalf("%s multi-line nudge was not delivered as it is:\n%s", tc.cfg.Command, calls)
 				}
 				return
@@ -113,8 +156,20 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 				t.Fatalf("multi-line text reached the Claude pane:\n%s", calls)
 			}
 			path := filepath.Join(p.metaDir, sanitize(name), claudeStartupPromptKey)
-			if !regexp.MustCompile(`(?m)^agent start \S+ --kind claude .* -- ` + regexp.QuoteMeta(tc.args+"--append-system-prompt-file "+path) + `$`).MatchString(calls) {
-				t.Fatalf("claude was not launched with the startup text as a system-prompt file %s:\n%s", path, calls)
+			if tc.rawRun == "" {
+				if !regexp.MustCompile(`(?m)^agent start \S+ --kind claude .* -- ` + regexp.QuoteMeta(tc.args+"--append-system-prompt-file "+path) + `$`).MatchString(calls) {
+					t.Fatalf("claude was not launched with the startup text as a system-prompt file %s:\n%s", path, calls)
+				}
+			} else {
+				if strings.Contains(calls, "agent start ") {
+					t.Fatalf("a wrapper launch was swapped for herdr's canonical agent:\n%s", calls)
+				}
+				if want := strings.ReplaceAll(tc.rawRun, "%FLAG%", "--append-system-prompt-file "+path); !strings.Contains(calls, want) {
+					t.Fatalf("the wrapper launch was not kept as %q:\n%s", want, calls)
+				}
+				if !strings.Contains(tc.rawRun, "%FLAG%") && strings.Contains(calls, "--append-system-prompt-file") {
+					t.Fatalf("a compound command was given a system-prompt-file flag:\n%s", calls)
+				}
 			}
 			if b, err := os.ReadFile(path); err != nil || string(b) != tc.startup {
 				t.Fatalf("startup file = %q, %v; want %q", b, err, tc.startup)
