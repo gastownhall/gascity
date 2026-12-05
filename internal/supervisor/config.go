@@ -262,6 +262,12 @@ func builtinDefaultHome() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("gc-home-%d", os.Getpid()))
 }
 
+// accountHomeLookup is compile-only TDD scaffolding for account lookup.
+var accountHomeLookup func() (string, error)
+
+// SetAccountHomeForTest is a compile-only TDD scaffold for the account fixture.
+func SetAccountHomeForTest(_ string) (restore func()) { return func() {} }
+
 // accountDefaultHome returns the account's ~/.gc, read from the account
 // database rather than $HOME: a launcher that overrides HOME must still see the
 // same default home as the supervisor. When the account cannot be resolved it

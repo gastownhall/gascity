@@ -1176,6 +1176,7 @@ func TestSupervisorLaunchctlGetenvStripsDarwinOutputNewline(t *testing.T) {
 
 func TestBuildSupervisorServiceDataExpandsUserManagedPath(t *testing.T) {
 	homeDir := t.TempDir()
+	t.Cleanup(supervisor.SetAccountHomeForTest(homeDir))
 	nvmBin := filepath.Join(homeDir, ".nvm", "versions", "node", "v22.14.0", "bin")
 	if err := os.MkdirAll(nvmBin, 0o755); err != nil {
 		t.Fatalf("mkdir nvm bin: %v", err)
@@ -1194,6 +1195,29 @@ func TestBuildSupervisorServiceDataExpandsUserManagedPath(t *testing.T) {
 	}
 	if data.XDGRuntimeDir != "/tmp/gc-run" {
 		t.Fatalf("buildSupervisorServiceData XDGRuntimeDir = %q, want /tmp/gc-run", data.XDGRuntimeDir)
+	}
+}
+
+func TestSupervisorServiceNamesUseAccountDefaultAcrossLauncherHOME(t *testing.T) {
+	accountHome, xdg := t.TempDir(), t.TempDir()
+	t.Cleanup(supervisor.SetAccountHomeForTest(accountHome))
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GC_HOME", filepath.Join(accountHome, ".gc"))
+	t.Setenv("XDG_RUNTIME_DIR", xdg)
+	if supervisor.UsesIsolatedGCHomeOverride() {
+		t.Error("account-default GC_HOME must not be isolated under launcher HOME")
+	}
+	if got := supervisor.RuntimeDir(); got != filepath.Join(xdg, "gc") {
+		t.Errorf("RuntimeDir() = %q, want %q", got, filepath.Join(xdg, "gc"))
+	}
+	if got := supervisorServiceSuffix(); got != "" {
+		t.Errorf("supervisorServiceSuffix() = %q, want empty", got)
+	}
+	if got := supervisorSystemdServiceName(); got != defaultSupervisorSystemdUnit {
+		t.Errorf("supervisorSystemdServiceName() = %q, want %q", got, defaultSupervisorSystemdUnit)
+	}
+	if got := supervisorLaunchdLabel(); got != defaultSupervisorLaunchdLabel {
+		t.Errorf("supervisorLaunchdLabel() = %q, want %q", got, defaultSupervisorLaunchdLabel)
 	}
 }
 
@@ -1470,14 +1494,14 @@ func TestInstallSupervisorSystemdWarmRefreshGracefullySignalsMainPIDWhenUnitChan
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	data := &supervisorServiceData{
 		GCPath:        "/tmp/gc-new",
-		LogPath:       "/tmp/gc-home/supervisor.log",
-		GCHome:        "/tmp/gc-home",
+		LogPath:       filepath.Join(homeDir, ".gc", "supervisor.log"),
+		GCHome:        filepath.Join(homeDir, ".gc"),
 		XDGRuntimeDir: "/tmp/gc-run",
 		Path:          "/usr/local/bin:/usr/bin:/bin",
 	}
@@ -1497,8 +1521,8 @@ func TestInstallSupervisorSystemdWarmRefreshGracefullySignalsMainPIDWhenUnitChan
 		calls = append(calls, call)
 		return nil
 	}
-	supervisorSystemctlActive = func(service string) bool {
-		if service != "gascity-supervisor.service" {
+	supervisorSystemctlActive = func(name string) bool {
+		if name != service {
 			return false
 		}
 		for _, call := range calls {
@@ -1521,16 +1545,16 @@ func TestInstallSupervisorSystemdWarmRefreshGracefullySignalsMainPIDWhenUnitChan
 	joined := strings.Join(calls, "\n")
 	for _, want := range []string{
 		"--user daemon-reload",
-		"--user enable gascity-supervisor.service",
-		"--user kill --kill-who=main --signal=SIGTERM gascity-supervisor.service",
-		"--user reset-failed gascity-supervisor.service",
-		"--user start gascity-supervisor.service",
+		"--user enable " + service,
+		"--user kill --kill-who=main --signal=SIGTERM " + service,
+		"--user reset-failed " + service,
+		"--user start " + service,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("systemctl calls = %v, want %q", calls, want)
 		}
 	}
-	if strings.Contains(joined, "--user restart gascity-supervisor.service") {
+	if strings.Contains(joined, "--user restart "+service) {
 		t.Fatalf("systemctl calls = %v, should signal the old main PID before starting the refreshed unit", calls)
 	}
 	if strings.Contains(joined, "--signal=SIGKILL") {
@@ -1549,14 +1573,14 @@ func TestInstallSupervisorSystemdWarmRefreshRefusesActivePrePreserveSupervisor(t
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	data := &supervisorServiceData{
 		GCPath:        "/tmp/gc-new",
-		LogPath:       "/tmp/gc-home/supervisor.log",
-		GCHome:        "/tmp/gc-home",
+		LogPath:       filepath.Join(homeDir, ".gc", "supervisor.log"),
+		GCHome:        filepath.Join(homeDir, ".gc"),
 		XDGRuntimeDir: "/tmp/gc-run",
 		Path:          "/usr/local/bin:/usr/bin:/bin",
 	}
@@ -1576,8 +1600,8 @@ func TestInstallSupervisorSystemdWarmRefreshRefusesActivePrePreserveSupervisor(t
 		calls = append(calls, strings.Join(args, " "))
 		return nil
 	}
-	supervisorSystemctlActive = func(service string) bool {
-		return service == "gascity-supervisor.service"
+	supervisorSystemctlActive = func(name string) bool {
+		return name == service
 	}
 	// Bypass the systemd-user availability probe so it doesn't appear in
 	// the recorded call list; this test asserts no side-effecting
@@ -2110,14 +2134,14 @@ func TestInstallSupervisorSystemdStartsInactiveService(t *testing.T) {
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	data := &supervisorServiceData{
 		GCPath:        "/tmp/gc-new",
-		LogPath:       "/tmp/gc-home/supervisor.log",
-		GCHome:        "/tmp/gc-home",
+		LogPath:       filepath.Join(homeDir, ".gc", "supervisor.log"),
+		GCHome:        filepath.Join(homeDir, ".gc"),
 		XDGRuntimeDir: "/tmp/gc-run",
 		Path:          "/usr/local/bin:/usr/bin:/bin",
 	}
@@ -2142,10 +2166,10 @@ func TestInstallSupervisorSystemdStartsInactiveService(t *testing.T) {
 		t.Fatalf("installSupervisorSystemd code = %d, want 0; stderr=%q", code, stderr.String())
 	}
 	joined := strings.Join(calls, "\n")
-	if !strings.Contains(joined, "--user start gascity-supervisor.service") {
+	if !strings.Contains(joined, "--user start "+service) {
 		t.Fatalf("systemctl calls = %v, want start for inactive service", calls)
 	}
-	if strings.Contains(joined, "--user restart gascity-supervisor.service") {
+	if strings.Contains(joined, "--user restart "+service) {
 		t.Fatalf("systemctl calls = %v, should not restart inactive service", calls)
 	}
 }
@@ -6722,9 +6746,9 @@ func TestInstallSupervisorSystemdRefreshesStaleTmpExecStart(t *testing.T) {
 	if goruntime.GOOS != "linux" {
 		t.Skip("systemd path only applies on linux")
 	}
-	homeDir := t.TempDir()
-	t.Setenv("HOME", homeDir)
-	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+	tmuxHome(t)
+	homeDir := os.Getenv("HOME")
+	service := supervisorSystemdServiceName()
 
 	runningExe, err := os.Executable()
 	if err != nil {
@@ -6766,8 +6790,8 @@ func TestInstallSupervisorSystemdRefreshesStaleTmpExecStart(t *testing.T) {
 		calls = append(calls, call)
 		return nil
 	}
-	supervisorSystemctlActive = func(service string) bool {
-		if service != "gascity-supervisor.service" {
+	supervisorSystemctlActive = func(name string) bool {
+		if name != service {
 			return false
 		}
 		for _, call := range calls {
@@ -6802,8 +6826,8 @@ func TestInstallSupervisorSystemdRefreshesStaleTmpExecStart(t *testing.T) {
 	joined := strings.Join(calls, "\n")
 	for _, want := range []string{
 		"--user daemon-reload",
-		"--user kill --kill-who=main --signal=SIGTERM gascity-supervisor.service",
-		"--user start gascity-supervisor.service",
+		"--user kill --kill-who=main --signal=SIGTERM " + service,
+		"--user start " + service,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("systemctl calls = %v, want %q (warm-refresh path)", calls, want)
