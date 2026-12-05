@@ -154,18 +154,31 @@ func repairedManagedDoltRuntimeState(_ string, layout managedDoltRuntimeLayout, 
 	if !managedDoltPortReachableOrHeldBy(port, holderPID) {
 		return doltRuntimeState{}, false
 	}
-	repaired := state
-	repaired.Running = true
+	return adoptManagedDoltRuntimeHolder(state, holderPID, layout.DataDir, time.Now()), true
+}
+
+// adoptManagedDoltRuntimeHolder rewrites a runtime-state record for the live
+// port holder: running again, pid and data dir replaced. When the holder is a
+// NEW process rather than the one the record was written for, the record is by
+// definition stale (#7294): its started_at describes a server that died, and
+// keeping it makes age-based health math see an impossible old-but-running
+// server — so started_at is reset alongside the infra scope, which is the old
+// PID's for the same reason. An empty started_at is still filled in.
+func adoptManagedDoltRuntimeHolder(state doltRuntimeState, holderPID int, dataDir string, now time.Time) doltRuntimeState {
+	adopted := state
+	adopted.Running = true
 	if holderPID != state.PID {
-		// The recorded infra scope is the old PID's, not the holder's.
-		repaired.InfraScope = ""
+		// The recorded infra scope and start time are the old PID's, not the
+		// holder's.
+		adopted.InfraScope = ""
+		adopted.StartedAt = now.UTC().Format(time.RFC3339)
 	}
-	repaired.PID = holderPID
-	repaired.DataDir = layout.DataDir
-	if strings.TrimSpace(repaired.StartedAt) == "" {
-		repaired.StartedAt = time.Now().UTC().Format(time.RFC3339)
+	adopted.PID = holderPID
+	adopted.DataDir = dataDir
+	if strings.TrimSpace(adopted.StartedAt) == "" {
+		adopted.StartedAt = now.UTC().Format(time.RFC3339)
 	}
-	return repaired, true
+	return adopted
 }
 
 func deterministicManagedDoltPortSeed(cityPath string) int {

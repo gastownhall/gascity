@@ -3998,6 +3998,64 @@ func TestRepairedManagedDoltRuntimeStateKeepsInfraScopeOnlyForItsPID(t *testing.
 	}
 }
 
+// TestRepairedManagedDoltRuntimeStateResetsStartedAtForNewHolder is AC-7 of
+// the #7294 fix: when repair rewrites a stale record for the live port holder,
+// the dead server's started_at must not survive — the holder is a different
+// process that started later, and age-based health math on an inherited start
+// time sees an impossible old-but-running server. A record already naming the
+// holder keeps its started_at.
+func TestRepairedManagedDoltRuntimeStateResetsStartedAtForNewHolder(t *testing.T) {
+	cityPath := t.TempDir()
+	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
+	if err != nil {
+		t.Fatalf("resolveManagedDoltRuntimeLayout: %v", err)
+	}
+	port := reserveRandomTCPPort(t)
+	listener := startTCPListenerProcessInDir(t, port, layout.DataDir)
+	const staleStartedAt = "2026-10-07T04:14:28Z"
+
+	for _, tc := range []struct {
+		name          string
+		recordedPID   int
+		keepStartedAt bool
+	}{
+		{name: "recorded for a stale pid", recordedPID: 999999, keepStartedAt: false},
+		{name: "recorded for the port holder", recordedPID: listener.Process.Pid, keepStartedAt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repaired, ok := repairedManagedDoltRuntimeState(cityPath, layout, doltRuntimeState{
+				Running:   true,
+				PID:       tc.recordedPID,
+				Port:      port,
+				DataDir:   layout.DataDir,
+				StartedAt: staleStartedAt,
+			})
+			if !ok {
+				t.Fatal("repairedManagedDoltRuntimeState = not ok, want ok")
+			}
+			if repaired.PID != listener.Process.Pid {
+				t.Fatalf("repaired pid=%d, want the holder pid=%d", repaired.PID, listener.Process.Pid)
+			}
+			if tc.keepStartedAt {
+				if repaired.StartedAt != staleStartedAt {
+					t.Fatalf("repaired started_at=%q, want the recorded %q kept for the same pid", repaired.StartedAt, staleStartedAt)
+				}
+				return
+			}
+			if repaired.StartedAt == staleStartedAt {
+				t.Fatalf("repaired started_at kept the dead server's %q", staleStartedAt)
+			}
+			started, err := time.Parse(time.RFC3339, repaired.StartedAt)
+			if err != nil {
+				t.Fatalf("repaired started_at %q does not parse: %v", repaired.StartedAt, err)
+			}
+			if drift := time.Since(started); drift < -2*time.Second || drift > 2*time.Second {
+				t.Fatalf("repaired started_at %s drifts %s from now, want a fresh timestamp", repaired.StartedAt, drift)
+			}
+		})
+	}
+}
+
 // TestRecoverManagedDoltHealthyPortRepairKeepsTheHoldersInfraScope: the
 // healthy-port repair rebuilds the provider state for the live port holder
 // from the requested port alone. The infra scope the provider state recorded
