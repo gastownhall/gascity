@@ -1897,7 +1897,11 @@ func wakeDemandOverridesSleepSuppression(
 	if poolDesired[template] > 0 && policy.Class == config.SessionSleepNonInteractive {
 		return true
 	}
-	return decision.Reason == "min-active" && containsWakeReason(eval.Reasons, WakeConfig)
+	// A city-stop revival (min-active, or the canonical singleton holder's
+	// scaled:city-stop) restores a seat the stop put down, not one its idle
+	// window put to sleep.
+	return (decision.Reason == "min-active" || decision.Reason == "scaled:city-stop") &&
+		containsWakeReason(eval.Reasons, WakeConfig)
 }
 
 func reconcileSessionBeadsAtPathWithNamedDemand(

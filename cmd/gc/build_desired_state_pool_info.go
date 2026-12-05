@@ -227,19 +227,25 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 		// max-session-age/killed without an honored kill fence — see
 		// isPoolSessionSlotFreeableInfo) one_shot exit carries no deliberate
 		// hold, so it is reused instead: the ordinary wake path retires the
-		// exit and remints the identity in place. Persistent pools keep
-		// today's behavior (a genuine crash gets a fresh identity rather than
-		// resuming a possibly-corrupt conversation); their freeable rows are
-		// closed by the reconciler's pool-slot close instead. A restart
-		// handoff (restartHandedOffInfo) is neither a crash nor a sleep: its
-		// reset-pending wake starts a fresh conversation, so reusing the row
-		// keeps the identity without resuming anything, and nothing else
-		// frees the runtime name it holds until the session sweep.
+		// exit and remints the identity in place. Other persistent pool
+		// sleepers stay excluded (a genuine crash gets a fresh identity
+		// rather than resuming a possibly-corrupt conversation); only the
+		// orphan close frees their rows, and a partial read withholds it.
+		// A persistent canonical-singleton pool's city-stop sleeper
+		// (persistentCanonicalCityStopHolderInfo) is a deliberate stop, not a
+		// crash, and the canonical claim refuses every fresh create while it
+		// stays open, so it is reused the same way and woken by demand
+		// (scaled:city-stop). A restart handoff (restartHandedOffInfo) is
+		// neither a crash nor a sleep: its reset-pending wake starts a fresh
+		// conversation, so reusing the row keeps the identity without
+		// resuming anything, and nothing else frees the runtime name it holds
+		// until the session sweep.
 		if !restartHandedOffInfo(info) &&
+			!persistentCanonicalCityStopHolderInfo(cfgAgent, info, bp.now()) &&
 			(cfgAgent.Lifecycle != config.AgentLifecycleOneShot || !isPoolSessionSlotFreeableInfo(info, bp.now())) {
 			return false
 		}
-		// A one_shot exit that still holds an open/in-progress assigned work
+		// An exit that still holds an open/in-progress assigned work
 		// bead under any of its identities is not a clean exit: the bounded
 		// unit of work never finished, so waking/reusing it here hands the
 		// step no real execution turn — the reused session drains and lands
@@ -268,6 +274,21 @@ func reusablePoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, templ
 		return false
 	}
 	return resolvedSessionTemplateInfo(info, reuseTemplateConfig(bp)) == template
+}
+
+// persistentCanonicalCityStopHolderInfo reports whether info is a canonical
+// singleton pool's freeable city-stop sleeper that identifies as cfgAgent's
+// canonical identity and holds no deliberate hold at now: the row the
+// canonical fresh claim (claimFreshPoolSlotInfo) refuses every create on
+// while it stays open. A deliberate hold (an operator suspend, a wait, or a
+// live or unreadable timer: Disposition.HoldsDeliberately) keeps the row out
+// until it lifts.
+func persistentCanonicalCityStopHolderInfo(cfgAgent *config.Agent, info session.Info, now time.Time) bool {
+	return cfgAgent.UsesCanonicalSingletonPoolIdentity() &&
+		strings.TrimSpace(info.SleepReason) == string(session.SleepReasonCityStop) &&
+		infoIdentifiesAsCanonical(info, cfgAgent.QualifiedName()) &&
+		isPoolSessionSlotFreeableInfo(info, now) &&
+		!session.DispositionOfInfo(info).HoldsDeliberately(now)
 }
 
 // restartHandedOffInfo reports whether info is a restart handoff still
