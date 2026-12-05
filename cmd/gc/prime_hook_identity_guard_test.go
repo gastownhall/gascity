@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -344,4 +345,91 @@ func openMessageIDs(t *testing.T, cityDir string) []string {
 		}
 	}
 	return ids
+}
+
+// primeHookBeaconTimestampRe matches the timestamp in the prime beacon line,
+// the only legitimately volatile part of two otherwise equal hook outputs.
+var primeHookBeaconTimestampRe = regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}`)
+
+// primeHookNormalizeHookOutput scrubs the beacon timestamp and one fixture's
+// city directory so hook outputs from two fixtures can be compared.
+func primeHookNormalizeHookOutput(out, cityDir string) string {
+	normalized := primeHookBeaconTimestampRe.ReplaceAllString(out, "<ts>")
+	return strings.ReplaceAll(normalized, cityDir, "<city>")
+}
+
+// TestPrimeHookMatchingCwdPrimesLikeNoCwd covers AC-3: a payload cwd equal to
+// the environment's GC_DIR — inside a rig checkout, under a rig worktree
+// root, at the city root, or outside the city and its rigs — must prime
+// exactly as the same invocation without a cwd field: same output (beacon
+// timestamp and fixture paths aside), the provider session key persisted, and
+// no mismatch diagnostic. A non-regression criterion: it pins today's
+// behavior against a guard that compares paths naively instead of scopes.
+func TestPrimeHookMatchingCwdPrimesLikeNoCwd(t *testing.T) {
+	for _, tc := range []struct{ name string }{
+		{name: "rig checkout"},
+		{name: "rig worktree"},
+		{name: "city root"},
+		{name: "outside the city and its rigs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := func(withCwd bool) (context, stderrOut, sessionKey, cityDir string) {
+				f := newPrimeHookIdentityFixture(t)
+				var dir string
+				switch tc.name {
+				case "rig checkout":
+					dir = filepath.Join(f.rigA, "work")
+				case "rig worktree":
+					dir = filepath.Join(f.cityDir, ".gc", "worktrees", "rig-b", "p1")
+				case "city root":
+					dir = f.cityDir
+				default:
+					dir = t.TempDir()
+				}
+				t.Setenv("GC_DIR", dir)
+				t.Setenv("GC_HOOK_EVENT_NAME", "SessionStart")
+				payload := map[string]string{"session_id": "prov-b"}
+				if withCwd {
+					payload["cwd"] = dir
+				}
+				raw, err := json.Marshal(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				withPrimeHookStdinPayload(t, string(raw))
+				var stdout, stderr bytes.Buffer
+				context = decodePrimeHookCodexContext(t, &stdout, &stderr)
+				stderrOut = stderr.String()
+				store, err := openCityStoreAt(f.cityDir)
+				if err != nil {
+					t.Fatalf("openCityStoreAt(%s): %v", f.cityDir, err)
+				}
+				bead, err := store.Get(f.sessionID)
+				if err != nil {
+					t.Fatalf("Get(%s): %v", f.sessionID, err)
+				}
+				return context, stderrOut, strings.TrimSpace(bead.Metadata["session_key"]), f.cityDir
+			}
+			withCtx, withErr, withKey, withCity := run(true)
+			withoutCtx, withoutErr, withoutKey, withoutCity := run(false)
+
+			if !strings.Contains(withCtx, "GUARD-CITY-WORKER-PROMPT") {
+				t.Fatalf("additionalContext = %q, want the role prompt (primed normally)", withCtx)
+			}
+			for _, side := range []struct {
+				name   string
+				stderr string
+			}{{"with", withErr}, {"without", withoutErr}} {
+				if strings.Contains(side.stderr, "identity mismatch") {
+					t.Fatalf("%s-cwd stderr = %q, want no mismatch for a matching cwd", side.name, side.stderr)
+				}
+			}
+			if withKey != "prov-b" || withoutKey != "prov-b" {
+				t.Fatalf("session_key = %q (with cwd) / %q (without), want prov-b persisted both times", withKey, withoutKey)
+			}
+			if got, want := primeHookNormalizeHookOutput(withCtx, withCity), primeHookNormalizeHookOutput(withoutCtx, withoutCity); got != want {
+				t.Fatalf("hook output with a matching cwd differs from the same invocation without one:\nwith:    %q\nwithout: %q", got, want)
+			}
+		})
+	}
 }
