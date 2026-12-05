@@ -26,13 +26,16 @@ import (
 // The remaining fields describe the other cities a restart of the shared
 // machine-wide supervisor would cycle. OtherCities names every other
 // registered city; TenantsUnknown means the registry could not be read, so
-// the set of affected cities is unknown.
+// the set of affected cities is unknown. AllowSharedRestart is the
+// `--allow-supervisor-restart` flag, which permits restarting a supervisor
+// that serves other cities.
 type driftFlags struct {
-	DryRun           bool
-	NoAutoRestart    bool
-	KillSwitchActive bool
-	OtherCities      []string
-	TenantsUnknown   bool
+	DryRun             bool
+	NoAutoRestart      bool
+	KillSwitchActive   bool
+	OtherCities        []string
+	TenantsUnknown     bool
+	AllowSharedRestart bool
 }
 
 // driftRefusal names why drift handling refuses to restart the supervisor.
@@ -50,7 +53,8 @@ const (
 	// the cities a restart would cycle are unknown.
 	refusalTenantsUnknown
 	// refusalSharedSupervisor means the supervisor also serves other
-	// registered cities and the operator did not allow restarting it.
+	// registered cities and the operator did not pass
+	// --allow-supervisor-restart.
 	refusalSharedSupervisor
 )
 
@@ -64,7 +68,7 @@ func driftRestartRefusal(flags driftFlags) driftRefusal {
 		return refusalKillSwitch
 	case flags.TenantsUnknown:
 		return refusalTenantsUnknown
-	case len(flags.OtherCities) > 0:
+	case len(flags.OtherCities) > 0 && !flags.AllowSharedRestart:
 		return refusalSharedSupervisor
 	}
 	return refusalNone
@@ -335,9 +339,10 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 	printSupervisorIdentity(stdout, identity, now)
 
 	flags := driftFlags{
-		DryRun:           dryRunMode,
-		NoAutoRestart:    noAutoRestartMode,
-		KillSwitchActive: !readDaemonAutoRestart(cityPath),
+		DryRun:             dryRunMode,
+		NoAutoRestart:      noAutoRestartMode,
+		KillSwitchActive:   !readDaemonAutoRestart(cityPath),
+		AllowSharedRestart: allowSupervisorRestart,
 	}
 	var tenantsErr error
 	if detectGCBinaryDrift(localGCBinaryIdentity(), status) {

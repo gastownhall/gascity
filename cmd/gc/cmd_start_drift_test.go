@@ -166,6 +166,32 @@ func TestDecideDriftAction(t *testing.T) {
 			wantBinaryBit: true,
 			wantRefusal:   refusalNoAutoRestart,
 		},
+		{
+			name:          "other cities + --allow-supervisor-restart + drift",
+			localBuildID:  localID,
+			supervisorID:  driftedID,
+			flags:         driftFlags{OtherCities: []string{"a (/a)"}, AllowSharedRestart: true},
+			wantRestart:   true,
+			wantBinaryBit: true,
+		},
+		{
+			name:          "--no-auto-restart + --allow-supervisor-restart + drift",
+			localBuildID:  localID,
+			supervisorID:  driftedID,
+			flags:         driftFlags{NoAutoRestart: true, OtherCities: []string{"a (/a)"}, AllowSharedRestart: true},
+			wantError:     true,
+			wantBinaryBit: true,
+			wantRefusal:   refusalNoAutoRestart,
+		},
+		{
+			name:          "unreadable registry + --allow-supervisor-restart + drift (still fails closed)",
+			localBuildID:  localID,
+			supervisorID:  driftedID,
+			flags:         driftFlags{TenantsUnknown: true, AllowSharedRestart: true},
+			wantError:     true,
+			wantBinaryBit: true,
+			wantRefusal:   refusalTenantsUnknown,
+		},
 	}
 
 	for _, tc := range tests {
@@ -916,5 +942,33 @@ func TestRunStartDriftCheck_RestartsWhenTargetIsOnlyRegisteredCity(t *testing.T)
 	}
 	if !strings.Contains(stdout.String(), "Restarting supervisor (direct)...") {
 		t.Errorf("stdout missing the restart line:\n%s", stdout.String())
+	}
+}
+
+// TestRunStartDriftCheck_AllowSupervisorRestartRestartsSharedSupervisor pins
+// that --allow-supervisor-restart lets gc start restart a drifted supervisor
+// that also serves other cities, through the existing restart path.
+func TestRunStartDriftCheck_AllowSupervisorRestartRestartsSharedSupervisor(t *testing.T) {
+	cityPath, setCommit := driftCheckEnv(t, "old-build-id")
+	setCommit("new-build-id")
+
+	oldDry, oldNoAR, oldAllow := dryRunMode, noAutoRestartMode, allowSupervisorRestart
+	dryRunMode, noAutoRestartMode, allowSupervisorRestart = false, false, true
+	t.Cleanup(func() { dryRunMode, noAutoRestartMode, allowSupervisorRestart = oldDry, oldNoAR, oldAllow })
+
+	registerOtherDriftCity(t, "production", "")
+	killed, spawned, _ := countingRestartHelpers(t)
+
+	var stdout, stderr bytes.Buffer
+	exitCode, cont := runStartDriftCheck(cityPath, &stdout, &stderr)
+	if exitCode != 0 || !cont {
+		t.Fatalf("runStartDriftCheck = (%d, %v), want (0, true)\nstderr:\n%s", exitCode, cont, stderr.String())
+	}
+	if *killed != 1 || *spawned != 1 {
+		t.Fatalf("restart calls kill=%d spawn=%d, want 1 and 1 with --allow-supervisor-restart", *killed, *spawned)
+	}
+	// The loop guard still counts the allowed restart.
+	if got := len(loadDriftRestartHistory(driftRestartHistoryPath())); got != 1 {
+		t.Errorf("drift restart history entries = %d, want 1", got)
 	}
 }

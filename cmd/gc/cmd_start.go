@@ -210,9 +210,13 @@ var dryRunMode bool
 // so CI scripts can pin "supervisor is on the build I just produced."
 var noAutoRestartMode bool
 
-// allowSupervisorRestartFlag lets `gc start` and `gc restart` restart the
-// shared machine-wide supervisor while it also serves other registered
-// cities.
+// allowSupervisorRestart is the --allow-supervisor-restart flag shared by
+// `gc start` and `gc restart`: it lets the command restart the shared
+// machine-wide supervisor while that supervisor also serves other registered
+// cities. It never overrides --dry-run, --no-auto-restart or any city's
+// [daemon].auto_restart_on_drift kill switch.
+var allowSupervisorRestart bool
+
 const allowSupervisorRestartFlag = "allow-supervisor-restart"
 
 // startVerboseMode disables gc start warning deduplication.
@@ -501,6 +505,8 @@ Use "gc supervisor run" for foreground operation.`,
 		"detect supervisor binary drift but do not auto-restart; exits non-zero on drift")
 	cmd.Flags().BoolVar(&allowSupervisorMismatch, allowSupervisorMismatchFlag, false,
 		"start even when the running supervisor is a different gc installation than this binary")
+	cmd.Flags().BoolVar(&allowSupervisorRestart, allowSupervisorRestartFlag, false,
+		"allow restarting the shared supervisor even when it also runs other registered cities (cycles them)")
 	cmd.Flags().BoolVar(&startVerboseMode, "verbose", false,
 		"disable warning deduplication and print every supervisor warning")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit JSONL summary")
