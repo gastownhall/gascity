@@ -558,12 +558,20 @@ func handleConvergeSocketCmd(conn net.Conn, payload string, ch chan convergenceR
 
 // convergeTimeoutReply answers a convergence request whose reply wait
 // expired. A request still pending is abandoned, so the event loop refuses
-// it when it is dequeued and it is reported as not run.
+// it when it is dequeued and it is reported as not run. A request the event
+// loop already started is left to finish: its reply is forwarded if it is
+// already buffered, and otherwise the caller is told it may still complete.
 func convergeTimeoutReply(req convergenceRequest) convergenceReply {
 	if req.handoff.abandon() {
 		return convergenceReply{Error: "controller did not respond in time; the request was not run"}
 	}
-	return convergenceReply{Error: "controller did not respond in time"}
+	select {
+	case reply := <-req.replyCh:
+		return reply
+	default:
+		return convergenceReply{Error: "controller started the request but did not finish in time; it may still complete. " +
+			"Check `gc converge list` or `gc converge status` before retrying"}
+	}
 }
 
 // writeJSONLine marshals v as JSON and writes it as a single line to w.

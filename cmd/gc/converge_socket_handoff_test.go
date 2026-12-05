@@ -9,6 +9,7 @@ import (
 	"net"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -373,4 +374,90 @@ func newAbandonedHandoff(t *testing.T) *convergenceHandoff {
 		t.Fatal("a fresh handoff must be abandonable")
 	}
 	return h
+}
+
+// blockingCreateStore holds its first Create until release is closed, after
+// signaling entered.
+type blockingCreateStore struct {
+	*beads.MemStore
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingCreateStore) Create(b beads.Bead) (beads.Bead, error) {
+	s.once.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	return s.MemStore.Create(b)
+}
+
+// TestConvergeSocketCmdStartedRequestMayStillComplete: a create the event loop
+// has started but not finished when the reply wait expires is reported as
+// possibly still completing, and that single invocation then finishes
+// normally with one loop.
+func TestConvergeSocketCmdStartedRequestMayStillComplete(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cr, _ := setupConvergenceRuntime(t)
+		store := &blockingCreateStore{
+			MemStore: beads.NewMemStore(),
+			entered:  make(chan struct{}),
+			release:  make(chan struct{}),
+		}
+		cr.convScopes[""] = cr.newConvergenceScope("", store, cr.cityPath, []string{sharedTestFormulaDir}, false)
+		var releaseOnce sync.Once
+		releaseCreate := func() { releaseOnce.Do(func() { close(store.release) }) }
+		defer releaseCreate()
+
+		replies := make(chan convergenceReply, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			req := <-cr.convergenceReqCh
+			reply := cr.safeHandleConvergenceRequest(context.Background(), req)
+			req.replyCh <- reply
+			replies <- reply
+		}()
+
+		reply := convergeOverSocket(t, convergeTestCreatePayload, cr.convergenceReqCh)
+		select {
+		case <-store.entered:
+		default:
+			t.Fatal("the reply wait expired before the create reached the store")
+		}
+		if !strings.Contains(reply.Error, "may still complete") || reply.Result != nil {
+			t.Fatalf("timeout reply = %+v, want it to say the started request may still complete", reply)
+		}
+		if strings.Contains(reply.Error, "was not run") {
+			t.Errorf("timeout reply = %q, must not claim a started request was not run", reply.Error)
+		}
+
+		releaseCreate()
+		<-done
+		if finished := <-replies; finished.Error != "" || finished.Result == nil {
+			t.Fatalf("started create finished with %+v, want a create result", finished)
+		}
+		if n := liveConvergenceRoots(t, store); n != 1 {
+			t.Fatalf("live convergence roots after the started create finished = %d, want 1", n)
+		}
+	})
+}
+
+// TestConvergeTimeoutReplyForwardsBufferedReply: when the reply wait expires
+// after the event loop started the request and already buffered its reply,
+// the caller gets that reply instead of a timeout error.
+func TestConvergeTimeoutReplyForwardsBufferedReply(t *testing.T) {
+	req := convergenceRequest{handoff: &convergenceHandoff{}, replyCh: make(chan convergenceReply, 1)}
+	if !req.handoff.start() {
+		t.Fatal("start on a pending handoff = false, want true")
+	}
+	want := convergenceReply{Result: json.RawMessage(`{"bead_id":"gc-1"}`)}
+	req.replyCh <- want
+	if got := convergeTimeoutReply(req); !reflect.DeepEqual(got, want) {
+		t.Fatalf("timeout reply = %+v, want the buffered reply %+v", got, want)
+	}
+	if n := len(req.replyCh); n != 0 {
+		t.Errorf("replies left buffered = %d, want 0", n)
+	}
 }
