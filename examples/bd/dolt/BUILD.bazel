@@ -185,6 +185,7 @@ go_test(
             "//internal/testutil",
             "//test/dolttest",
             "//test/toolhome",
+            "@com_github_santhosh_tekuri_jsonschema_v6//:jsonschema",
         ],
         "@rules_go//go/platform:android": [
             "//internal/formula",
@@ -192,6 +193,7 @@ go_test(
             "//internal/testutil",
             "//test/dolttest",
             "//test/toolhome",
+            "@com_github_santhosh_tekuri_jsonschema_v6//:jsonschema",
         ],
         "@rules_go//go/platform:darwin": [
             "//internal/formula",
@@ -199,6 +201,7 @@ go_test(
             "//internal/testutil",
             "//test/dolttest",
             "//test/toolhome",
+            "@com_github_santhosh_tekuri_jsonschema_v6//:jsonschema",
         ],
         "@rules_go//go/platform:dragonfly": [
             "//internal/formula",
@@ -206,6 +209,7 @@ go_test(
             "//internal/testutil",
             "//test/dolttest",
             "//test/toolhome",
+            "@com_github_santhosh_tekuri_jsonschema_v6//:jsonschema",
         ],
         "@rules_go//go/platform:freebsd": [
             "//internal/formula",
@@ -213,6 +217,7 @@ go_test(
             "//internal/testutil",
             "//test/dolttest",
             "//test/toolhome",
+            "@com_github_santhosh_tekuri_jsonschema_v6//:jsonschema",
         ],
         "@rules_go//go/platform:illumos": [
             "//internal/formula",
@@ -220,6 +225,7 @@ go_test(
             "//internal/testutil",
             "//test/dolttest",
             "//test/toolhome",
+            "@com_github_santhosh_tekuri_jsonschema_v6//:jsonschema",
         ],
         "@rules_go//go/platform:ios": [
             "//internal/formula",
@@ -227,6 +233,7 @@ go_test(
             "//internal/testutil",
             "//test/dolttest",
             "//test/toolhome",
+            "@com_github_santhosh_tekuri_jsonschema_v6//:jsonschema",
         ],
         "@rules_go//go/platform:linux": [
             "//internal/formula",
@@ -234,6 +241,7 @@ go_test(
             "//internal/testutil",
             "//test/dolttest",
             "//test/toolhome",
+            "@com_github_santhosh_tekuri_jsonschema_v6//:jsonschema",
         ],
         "@rules_go//go/platform:netbsd": [
             "//internal/formula",
@@ -241,6 +249,7 @@ go_test(
             "//internal/testutil",
             "//test/dolttest",
             "//test/toolhome",
+            "@com_github_santhosh_tekuri_jsonschema_v6//:jsonschema",
         ],
         "@rules_go//go/platform:openbsd": [
             "//internal/formula",
@@ -248,6 +257,7 @@ go_test(
             "//internal/testutil",
             "//test/dolttest",
             "//test/toolhome",
+            "@com_github_santhosh_tekuri_jsonschema_v6//:jsonschema",
         ],
         "@rules_go//go/platform:solaris": [
             "//internal/formula",
@@ -255,6 +265,7 @@ go_test(
             "//internal/testutil",
             "//test/dolttest",
             "//test/toolhome",
+            "@com_github_santhosh_tekuri_jsonschema_v6//:jsonschema",
         ],
         "//conditions:default": [],
     }),
