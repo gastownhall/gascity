@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -116,5 +117,62 @@ func TestBD105WorkQueryPrefersOwnedNoHistoryStepBehindGraphRoot(t *testing.T) {
 	}
 	if ids["routed-bead"] {
 		t.Fatalf("work_query printed %q, which serves fresh routed work over a claim the session already holds", res.stdout)
+	}
+}
+
+// fakeBDListRejectsIncludeEphemeral models an installed bd old enough not to
+// register `bd list --include-ephemeral` (OSS bd v1.3.0): that one call fails
+// with bd's own unknown-flag diagnostic, while every other read is healthy and
+// the routed `bd ready` read would serve a bead.
+const fakeBDListRejectsIncludeEphemeral = `#!/bin/sh
+set -eu
+case "$1" in
+  list)
+    case "$*" in
+      *--include-ephemeral*) printf 'Error: unknown flag: --include-ephemeral\n' >&2; exit 1 ;;
+      *) printf '[]' ;;
+    esac
+    ;;
+  ready)
+    case "$*" in
+      *gc.routed_to=*) printf '[{"id":"routed-bead","status":"open","issue_type":"task","assignee":""}]' ;;
+      *) printf '[]' ;;
+    esac
+    ;;
+  *) printf '[]' ;;
+esac
+`
+
+// TestBD105WorkQueryFailsLoudlyWhenBDListLacksIncludeEphemeral pins what such
+// a bd does to a bd-1.0.5 city once the crash-recovery read carries the flag:
+// the query fails through the read's failure clause — it must not fall through
+// to fresh work, which is the multiple-claims accumulation, nor answer "[]",
+// which is the drain-as-idle answer. bd's own diagnostic passes through, so
+// the operator sees the actual cause: the installed bd is too old.
+func TestBD105WorkQueryFailsLoudlyWhenBDListLacksIncludeEphemeral(t *testing.T) {
+	a := &Agent{Name: "worker"}
+	res := runGeneratedQueryWithBD(t,
+		a.EffectiveWorkQueryFor(singleStoreTopology()),
+		workerSessionEnv(), fakeGCReadyFails, fakeBDListRejectsIncludeEphemeral)
+	assertQueryFailedLoudly(t, res, "bd list --status in_progress failed")
+	if !strings.Contains(res.stderr, "unknown flag: --include-ephemeral") {
+		t.Errorf("work_query stderr = %q, want bd's own unknown-flag diagnostic passed through", res.stderr)
+	}
+}
+
+// TestBD104WorkQueryStillAnswersWhenBDListLacksIncludeEphemeral is the
+// control: bd-1.0.4 semantics never add the flag, so the same bd answers the
+// same city shape normally — the requirement the constant's doc states is a
+// bd-1.0.5 requirement only.
+func TestBD104WorkQueryStillAnswersWhenBDListLacksIncludeEphemeral(t *testing.T) {
+	a := &Agent{Name: "worker"}
+	res := runGeneratedQueryWithBD(t,
+		a.EffectiveWorkQueryFor(QueryTopology{}),
+		workerSessionEnv(), fakeGCReadyFails, fakeBDListRejectsIncludeEphemeral)
+	if res.exit != 0 {
+		t.Fatalf("bd-1.0.4 work_query exited %d over a bd that lacks the flag it never passes (stderr=%q)", res.exit, res.stderr)
+	}
+	if !strings.Contains(res.stdout, "routed-bead") {
+		t.Fatalf("bd-1.0.4 work_query printed %q, want the routed bead it serves today", res.stdout)
 	}
 }
