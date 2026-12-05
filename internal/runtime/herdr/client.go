@@ -1267,6 +1267,7 @@ func (c *client) tabClose(ctx context.Context, tabID string) error {
 // Start gets a clean shell with the right cwd/env and dead panes never
 // accumulate across restarts.
 func (c *client) ensurePlacement(ctx context.Context, wsLabel, tabLabel, cwd string, env map[string]string) (tabID, paneID string, err error) {
+	env = paneCreateEnv(env)
 	wsID, err := c.findWorkspace(ctx, wsLabel)
 	if err != nil {
 		return "", "", err
@@ -1429,6 +1430,9 @@ func (c *client) startServer() error {
 	defer func() { _ = devnull.Close() }()
 	cmd := exec.Command(c.bin, "--session", c.session, "server")
 	cmd.Stdout, cmd.Stderr = devnull, devnull
+	// Panes boot a neutral /bin/sh; the agent's SHELL and ENV are typed back
+	// per launch (shellbootstrap_other.go).
+	cmd.Env = neutralBootstrapEnv(execenv.Environ())
 	// Launch the shared daemon in the city root, not the inherited cwd (which is
 	// often $HOME when gc is invoked from a login shell). Sessions whose --cwd is
 	// empty/nonexistent fall back to this server cwd, so a $HOME-rooted server

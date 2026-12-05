@@ -175,6 +175,22 @@ live state rather than trusting an event. The delay is bounded by the reconcile
 interval only while the controller keeps up: ticks run one at a time, so a busy
 controller stretches it. That is the thing to watch during a pilot.
 
+## Shell environment
+
+An operator's login shell can load rc files and share its command history with every agent a pane starts. gc starts its own herdr server with `SHELL=/bin/sh` and `ENV` removed, and keeps `SHELL` and `ENV` out of the per-pane environment, so each pane boots a bare `/bin/sh` that reads no startup files and writes no history.
+
+Before an agent launches, gc types one restoration line into its pane:
+
+```sh
+unset HISTFILE; export SHELL='/usr/bin/zsh'; export ENV='/home/me/.shrc'
+```
+
+The values come from the agent's configured environment, else from the environment gc itself runs in. A session whose pane shell is the session also runs `exec` on that shell. The line is visible in the pane's scrollback, so it carries `SHELL` and `ENV` only, never a secret. A value containing a line break or NUL stops the start.
+
+- **Running servers keep their old environment.** A server started before this change still loads the operator's shell until it is replaced, which stops every agent in its session.
+- **herdr's `terminal.default_shell` setting overrides `SHELL`.** If you set it, panes use that shell regardless.
+- **Panes you create by hand** in a gc-owned server also start `/bin/sh`.
+
 ## Layout
 
 Within the single per-city herdr session-server, gc places agents so the

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"os"
@@ -172,17 +173,41 @@ func TestBareShellLine(t *testing.T) {
 // Every Tier P shell is real and bounded, with this single subprocess site.
 func bootstrapProcess(t *testing.T, env map[string]string, program string, args []string, input string) {
 	t.Helper()
+	bootstrapProcessReader(t, env, program, args, strings.NewReader(input))
+}
+
+func bootstrapProcessReader(t *testing.T, env map[string]string, program string, args []string, stdin io.Reader) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, program, args...)
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
-	cmd.Stdin = strings.NewReader(input)
+	cmd.Stdin = stdin
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("fixture process %s: %v; output %s", program, err, out)
 	}
+}
+
+// bootstrapTypeSlowly types lines into a shell's piped stdin one at a time,
+// like keystrokes on a tty. A dash that has already read the whole script into
+// its buffer loses the lines that follow an `exec`; typing them after a pause
+// lets the exec'd shell read them, as it does on a pane's tty.
+func bootstrapTypeSlowly(t *testing.T, env map[string]string, program string, args, lines []string) {
+	t.Helper()
+	reader, writer := io.Pipe()
+	go func() {
+		for _, line := range lines {
+			if _, err := io.WriteString(writer, line+"\n"); err != nil {
+				return
+			}
+			<-time.After(400 * time.Millisecond)
+		}
+		_ = writer.Close()
+	}()
+	bootstrapProcessReader(t, env, program, args, reader)
 }
 
 type bootstrapFixture struct {
@@ -680,7 +705,7 @@ func TestAgentLaunchRestoresShell(t *testing.T) {
 		pane := bootstrapPaneEnv(t, server, fakeCalls(t, state))
 		output := filepath.Join(f.home, "bare-env")
 		lines := append(bootstrapTypedLines(fakeCalls(t, state)), "/usr/bin/env > "+shellquote.Quote(output), "exit")
-		bootstrapProcess(t, pane, "/bin/sh", []string{"-i"}, strings.Join(lines, "\n")+"\n")
+		bootstrapTypeSlowly(t, pane, "/bin/sh", []string{"-i"}, lines)
 		env := bootstrapEnvMap(bootstrapRead(t, output))
 		bootstrapAssertClean(t, env)
 		if env["SHELL"] != f.tool || env["GC_F5_TOOL_SELECTED"] != "yes" {
