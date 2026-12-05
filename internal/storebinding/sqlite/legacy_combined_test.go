@@ -20,6 +20,9 @@ import (
 )
 
 func TestOpenLegacyCombinedSourceUsesOnlyHistoricalInfraPath(t *testing.T) {
+	if !sqliteWriterFencingSupported() {
+		t.Skip("SQLite writer fencing is only available on Linux")
+	}
 	city, err := canonicalPath(t.TempDir())
 	if err != nil {
 		t.Fatalf("canonicalize city fixture: %v", err)
