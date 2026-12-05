@@ -2331,11 +2331,26 @@ func launchdSupervisorHome(data []byte) (string, bool) {
 // launchdPlistEnvValue is the value the plist data holds sets key to in its
 // EnvironmentVariables, and whether it sets key there.
 func launchdPlistEnvValue(data []byte, key string) (string, bool) {
+	env, err := launchdPlistEnvironment(data)
+	if err != nil {
+		return "", false
+	}
+	value, ok := env[key]
+	return value, ok
+}
+
+// launchdPlistEnvironment is the EnvironmentVariables dict of the XML plist
+// data. A plist without that dict has an empty environment. Data that is not
+// an XML plist dict (a binary bplist00 file, malformed XML) is an error.
+func launchdPlistEnvironment(data []byte) (map[string]string, error) {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	for {
 		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return nil, errors.New("no XML plist <dict> found")
+		}
 		if err != nil {
-			return "", false
+			return nil, fmt.Errorf("parsing plist XML: %w", err)
 		}
 		start, ok := tok.(xml.StartElement)
 		if !ok || start.Name.Local != "dict" {
@@ -2343,10 +2358,14 @@ func launchdPlistEnvValue(data []byte, key string) (string, bool) {
 		}
 		root, err := parsePlistDict(dec)
 		if err != nil {
-			return "", false
+			return nil, fmt.Errorf("parsing plist dict: %w", err)
 		}
-		value, ok := root["EnvironmentVariables"].dict[key]
-		return value.text, ok
+		envDict := root["EnvironmentVariables"].dict
+		env := make(map[string]string, len(envDict))
+		for key, value := range envDict {
+			env[key] = value.text
+		}
+		return env, nil
 	}
 }
 
@@ -2548,17 +2567,10 @@ func warnSupervisorSystemdWarmRefreshPreservedUnit(stderr io.Writer, service str
 
 func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Writer) int {
 	sweepStaleIsolatedSupervisorServices(stderr)
-	content, err := renderSupervisorTemplate(supervisorLaunchdTemplate, data)
-	if err != nil {
-		fmt.Fprintf(stderr, "gc supervisor install: rendering plist: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
-	}
-
 	path := supervisorLaunchdPlistPath()
 	legacyPresent := legacySupervisorTargetsCurrentHome(legacySupervisorLaunchdPlistPath())
 	existing, err := os.ReadFile(path)
 	hadCurrent := err == nil
-	contentUnchanged := hadCurrent && string(existing) == content
 	if err != nil && !os.IsNotExist(err) {
 		fmt.Fprintf(stderr, "gc supervisor install: reading existing plist: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -2567,9 +2579,39 @@ func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Wri
 		!checkSupervisorInstallBinaryGuard("plist", path, supervisorLaunchdPlistGCPath(string(existing)), data.GCPath, stdout, stderr) {
 		return 1
 	}
+	var installedEnv map[string]string
+	installedEnvRead := false
+	if hadCurrent {
+		env, err := launchdPlistEnvironment(existing)
+		if err != nil {
+			if !supervisorInstallForce {
+				fmt.Fprintf(stderr, "gc supervisor install: cannot read the environment of existing plist %s: %v; refusing to overwrite it and lose that environment. Convert it to an XML plist with 'plutil -convert xml1 %s' and rerun, or run 'gc supervisor install --force' to overwrite it without keeping its environment.\n", path, err, path) //nolint:errcheck // best-effort stderr
+				return 1
+			}
+			warnSupervisorServiceEnvNotKept(stderr, "plist", path, err)
+		} else {
+			installedEnv, installedEnvRead = env, true
+		}
+	}
+	carry := carryInstalledSupervisorServiceEnv(data, installedEnv)
+	warnSupervisorServiceEnvInvalid(stderr, "plist", path, carry.invalid)
+	content, err := renderSupervisorTemplate(supervisorLaunchdTemplate, carry.data)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc supervisor install: rendering plist: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	contentUnchanged := hadCurrent && string(existing) == content
 	if contentUnchanged && supervisorAliveHook() != 0 {
 		fmt.Fprintf(stdout, "Installed launchd service: %s\n", path) //nolint:errcheck // best-effort stdout
 		return 0
+	}
+	if installedEnvRead && !contentUnchanged {
+		renderedEnv, err := launchdPlistEnvironment([]byte(content))
+		if err != nil {
+			fmt.Fprintf(stderr, "gc supervisor install: reading rendered plist environment: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		reportSupervisorServiceRewrite(stderr, path, "restarting the supervisor", diffSupervisorServiceEnv(installedEnv, renderedEnv, carry))
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -2703,6 +2745,21 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 		!checkSupervisorInstallBinaryGuard("unit", path, supervisorSystemdExecStartBinary(string(existing)), data.GCPath, stdout, stderr) {
 		return 1
 	}
+	var installedEnv map[string]string
+	installedEnvRead := false
+	if hadCurrent {
+		env, err := systemdUnitEnvironment(existing)
+		if err != nil {
+			if !supervisorInstallForce {
+				fmt.Fprintf(stderr, "gc supervisor install: cannot read the environment of existing unit %s: %v; refusing to overwrite it and lose that environment. Fix its Environment= lines and rerun, or run 'gc supervisor install --force' to overwrite it without keeping its environment.\n", path, err) //nolint:errcheck // best-effort stderr
+				return 1
+			}
+			warnSupervisorServiceEnvNotKept(stderr, "unit", path, err)
+		} else {
+			installedEnv, installedEnvRead = env, true
+		}
+	}
+	carry := carryInstalledSupervisorServiceEnv(data, installedEnv)
 
 	// Bail out before we touch the unit file when there is no per-user
 	// systemd manager to load it. Otherwise daemon-reload + enable both
@@ -2722,7 +2779,8 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 		return 1
 	}
 
-	content, err := renderSupervisorTemplate(supervisorSystemdTemplate, data)
+	warnSupervisorServiceEnvInvalid(stderr, "unit", path, carry.invalid)
+	content, err := renderSupervisorTemplate(supervisorSystemdTemplate, carry.data)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: rendering unit: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -2750,6 +2808,18 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 			fmt.Fprintf(stderr, "gc supervisor install: active supervisor pid %d does not have %s=1. Refusing systemd warm refresh because this first post-upgrade install would stop managed sessions. Stop or drain agents intentionally with 'gc supervisor stop --wait', then rerun 'gc supervisor install'.\n", pid, supervisorPreserveSessionsOnSignalEnv) //nolint:errcheck // best-effort stderr
 			return 1
 		}
+	}
+	if installedEnvRead && contentChanged {
+		renderedEnv, err := systemdUnitEnvironment([]byte(content))
+		if err != nil {
+			fmt.Fprintf(stderr, "gc supervisor install: reading rendered unit environment: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		action := "starting the supervisor"
+		if active {
+			action = "warm-refreshing (restarting) the supervisor"
+		}
+		reportSupervisorServiceRewrite(stderr, path, action, diffSupervisorServiceEnv(installedEnv, renderedEnv, carry))
 	}
 	if err := writeSupervisorServiceFile(path, []byte(content)); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: writing unit: %v\n", err) //nolint:errcheck // best-effort stderr

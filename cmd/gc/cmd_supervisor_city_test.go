@@ -444,8 +444,10 @@ func TestRegisterCityWithSupervisorFailsFastWhenSupervisorStopsDuringWait(t *tes
 		func(_, _ io.Writer) int { return 0 },
 		func(_, _ io.Writer) int { return 0 },
 		func() int {
+			// gc register probes once before reloading (a live supervisor
+			// is reloaded, not reinstalled) and once before waiting.
 			aliveChecks++
-			if aliveChecks <= 1 {
+			if aliveChecks <= 2 {
 				waitStarted = time.Now()
 				return 4242
 			}
@@ -3572,5 +3574,67 @@ func TestSessionStartAwaitsSupervisor(t *testing.T) {
 				t.Fatalf("socket dials = %d, want 0", dials.Load())
 			}
 		})
+	}
+}
+
+// registerLiveSupervisorCalls runs registerCityWithSupervisorNamed for
+// commandName against a supervisor that answers on its socket and already
+// runs every city, and returns how often ensureSupervisorRunningHook and
+// reloadSupervisorHook ran.
+func registerLiveSupervisorCalls(t *testing.T, commandName string) (ensures, reloads int) {
+	t.Helper()
+	t.Setenv("GC_HOME", t.TempDir())
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	if err := os.MkdirAll(cityPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"bright-lights\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int {
+			ensures++
+			return 0
+		},
+		func(_, _ io.Writer) int {
+			reloads++
+			return 0
+		},
+		func() int { return 4242 },
+		func(string) (bool, string, bool) { return true, "", true },
+		time.Second,
+		time.Millisecond,
+	)
+	waitForSupervisorCityHook = func(string, bool, time.Duration, io.Writer) error { return nil }
+
+	var stdout, stderr bytes.Buffer
+	if code := registerCityWithSupervisorNamed(cityPath, "", &stdout, &stderr, commandName, false); code != 0 {
+		t.Fatalf("%s: registerCityWithSupervisorNamed code = %d; stderr=%q", commandName, code, stderr.String())
+	}
+	return ensures, reloads
+}
+
+func TestRegisterCityWithSupervisorReloadsLiveSupervisorWithoutServiceRefresh(t *testing.T) {
+	for _, commandName := range []string{"gc register", "gc init"} {
+		t.Run(commandName, func(t *testing.T) {
+			ensures, reloads := registerLiveSupervisorCalls(t, commandName)
+			if ensures != 0 {
+				t.Fatalf("ensureSupervisorRunningHook called %d times, want 0: a live supervisor must not be reinstalled", ensures)
+			}
+			if reloads != 1 {
+				t.Fatalf("reloadSupervisorHook called %d times, want 1", reloads)
+			}
+		})
+	}
+}
+
+func TestRegisterCityWithSupervisorStartStillRefreshesService(t *testing.T) {
+	ensures, reloads := registerLiveSupervisorCalls(t, "gc start")
+	if ensures != 1 {
+		t.Fatalf("ensureSupervisorRunningHook called %d times, want 1", ensures)
+	}
+	if reloads != 1 {
+		t.Fatalf("reloadSupervisorHook called %d times, want 1", reloads)
 	}
 }

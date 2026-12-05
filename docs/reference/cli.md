@@ -3917,6 +3917,9 @@ When --name is omitted, the current effective city identity is used
 otherwise the directory basename) — in every case city.toml is not modified.
 Registration is idempotent — registering the same city twice is a no-op.
 The supervisor is started if needed and immediately reconciles the city.
+A supervisor that is already running is reloaded, not reinstalled: its
+service file and environment are left as they are (use
+'gc supervisor install' to rewrite them).
 
 ```
 gc register [path] [flags]
