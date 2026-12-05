@@ -1659,6 +1659,24 @@ gc storage snapshot --verify <id> --to <city>/.gc/runtime/packs/core/binding-arc
 
 ### Restoring the binding
 
+A boot that refuses the binding as corrupt — the refusal names
+`PRAGMA quick_check` and this command — and a `gc doctor`
+`storage-binding-integrity` failure both end here: the binding's pages are
+damaged, and the repair replaces the database whole:
+
+```
+gc stop
+gc storage snapshot --verify <id> [--to <dir>]
+gc storage snapshot restore <id> --binding --fleet-stopped [--to <dir>]
+gc start
+```
+
+Verifying first is optional; it re-reads the snapshot against its manifest
+and writes nothing. The ids a corrupt-binding refusal names are the newest
+complete snapshots in `<city>/.gc/snapshots`. A city whose default directory
+holds none may still have the core `binding-snapshot` order's archive (just
+above): pass its directory as `--to` to verify or restore from it.
+
 With the city stopped, and `--to` naming the directory the snapshot is in
 (`.gc/snapshots` when it is left out):
 

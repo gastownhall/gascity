@@ -701,8 +701,8 @@ func infraMigrationOperatorAdvice(report infraMigrationReport, logPrefix string)
 		// restore of the binding's own database rather than a revert — and
 		// why the shared tail below withholds the revert on the same
 		// evidence every other converged refusal does.
-		situation = fmt.Sprintf("%s: binding %q failed PRAGMA quick_check: %s holds damaged pages, so it cannot serve. The marker at %s records that this city converged on it, so the binding holds the city's real infrastructure state and the repair replaces the database whole rather than abandoning it: %s. `gc doctor` re-checks the pages on demand (`storage-binding-integrity`), and \"Snapshots and restoring the binding\" in docs/runbooks/split-storage-classes.md walks the repair.",
-			logPrefix, report.Target.Binding, report.Target.Database, report.Target.MarkerPath(), bindingCorruptRemedy(report.Target))
+		situation = fmt.Sprintf("%s: %s `gc doctor` re-checks the pages on demand (`storage-binding-integrity`), and \"Snapshots and restoring the binding\" in docs/runbooks/split-storage-classes.md walks the repair.",
+			logPrefix, bindingCorruptSituation(report.Target, report.Fault))
 	case infraMigrationBornSplitBlocked:
 		// This arm deliberately does NOT name the recovery command. That verb
 		// resolves its destination through resolveInfraBindingTarget, which
@@ -1206,11 +1206,28 @@ func proveInfraBindingPages(target infraBindingTarget, logPrefix string, stderr 
 	}
 	return &infraMigrationReport{
 		Outcome: infraMigrationBindingCorrupt,
-		Fault:   fmt.Errorf("binding %q at %s failed PRAGMA quick_check: %w. The city cannot serve from it until the database is replaced from a snapshot with:  %s", target.Binding, target.Database, err, bindingCorruptRemedy(target)),
+		// The finding itself: the probe's error already names the pragma,
+		// the path and the first finding, and bindingCorruptSituation
+		// carries it into the sentence every reader of this outcome sees.
+		Fault: err,
 		// Standing, not transient: quick_check read the pages and they are
 		// damaged. Retrying reads the same bytes.
 		Transient: false,
 	}
+}
+
+// bindingCorruptSituation renders the one sentence the boot gate's refusal and
+// doctor's storage-binding-integrity error both carry: what failed, the
+// finding quick_check answered with, why the marker makes the rows real, and
+// the repair that replaces the database whole. finding is the probe's error;
+// nil omits it (every producer of this outcome sets it today).
+func bindingCorruptSituation(target infraBindingTarget, finding error) string {
+	damaged := "holds damaged pages"
+	if finding != nil {
+		damaged = fmt.Sprintf("holds damaged pages (%v)", finding)
+	}
+	return fmt.Sprintf("binding %q failed PRAGMA quick_check: %s %s, so it cannot serve. The marker at %s records that this city converged on it, so the binding holds the city's real infrastructure state and the repair replaces the database whole rather than abandoning it: %s.",
+		target.Binding, target.Database, damaged, target.MarkerPath(), bindingCorruptRemedy(target))
 }
 
 // bindingCorruptRemedy names the one repair that does not lose the binding's

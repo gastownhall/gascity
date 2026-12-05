@@ -502,6 +502,11 @@ func buildDoctorChecks(cityPath string, cfg *config.City, cfgErr error, opts bui
 	// Data checks.
 	if cfgErr == nil && cfg != nil {
 		register(doctor.NewBDSplitStoreCheck(cityPath))
+		// The binding's pages are read directly and start no server, so this
+		// check runs ungated (#9231): on a stopped city, where every store
+		// check stands in as "not checked: store not running", it is the one
+		// verdict doctor can still give.
+		register(newStorageBindingIntegrityCheck(cfg, cityPath))
 		if storeOK {
 			registerCityStoreCheck(doctor.NewBeadsStoreCheck(cityPath, openStoreResultForCity(cityPath)))
 			registerCityStoreCheck(newV2RoutedToNamespaceCheck(cfg, cityPath, storeFactory))
