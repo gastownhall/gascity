@@ -4037,6 +4037,10 @@ func providerLifecycleProcessEnvFromBase(cityPath, provider string, env []string
 func applyPendingProviderExternalEndpoint(cityPath string, intent providerScopeIntent, env map[string]string) {
 	host, port := "", ""
 	socket := ""
+	// user is the Dolt account given for the upstream that host and port end up
+	// naming. It travels with the endpoint it was given for: a retry that
+	// corrects the upstream through the environment does not inherit it.
+	user := ""
 	// A selector registration is the active init process's one-shot binding.
 	// It predates any provider metadata, so it must outrank the legacy city
 	// config cache which can still contain a prior [dolt] endpoint.
@@ -4044,6 +4048,7 @@ func applyPendingProviderExternalEndpoint(cityPath string, intent providerScopeI
 		if opts, ok := value.(hostedDoltInitOptions); ok && strings.EqualFold(strings.TrimSpace(opts.Target), "external") {
 			host = strings.TrimSpace(opts.Host)
 			port = strings.TrimSpace(opts.Port)
+			user = strings.TrimSpace(opts.User)
 		}
 	}
 	if host == "" || port == "" {
@@ -4065,7 +4070,7 @@ func applyPendingProviderExternalEndpoint(cityPath string, intent providerScopeI
 		// input so an operator can still correct a wrong upstream, and above
 		// the legacy city cache because it names this scope specifically.
 		if journaled := pendingProviderScopeEndpoint(cityPath, cityPath); journaled.Host != "" && journaled.Port != "" {
-			host, port = journaled.Host, journaled.Port
+			host, port, user = journaled.Host, journaled.Port, journaled.User
 		}
 	}
 	if socket == "" && (host == "" || port == "") {
@@ -4122,6 +4127,13 @@ func applyPendingProviderExternalEndpoint(cityPath string, intent providerScopeI
 	env["GC_DOLT_PORT"] = port
 	env["BEADS_DOLT_SERVER_HOST"] = host
 	env["BEADS_DOLT_SERVER_PORT"] = port
+	// The account follows doltauth's order: an environment that already names
+	// one wins, and only then the account recorded for this upstream. With
+	// neither, nothing is written, so an ambient BEADS_DOLT_SERVER_USER stays.
+	if user != "" && strings.TrimSpace(env["GC_DOLT_USER"]) == "" {
+		env["GC_DOLT_USER"] = user
+		env["BEADS_DOLT_SERVER_USER"] = user
+	}
 }
 
 func runtimeEnvEntriesToMap(environ []string) map[string]string {
