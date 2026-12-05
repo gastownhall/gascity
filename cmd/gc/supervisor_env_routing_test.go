@@ -167,6 +167,11 @@ func TestSupervisorServiceEnvWithholdsShellRoutingBesideLaunchctlCredential(t *t
 	if !reflect.DeepEqual(data.WithheldEnv, wantWithheld) {
 		t.Fatalf("WithheldEnv = %+v, want %+v", data.WithheldEnv, wantWithheld)
 	}
+	var stderr bytes.Buffer
+	warnSupervisorWithheldEnv(&stderr, data.WithheldEnv)
+	if want := "ANTHROPIC_ credentials come only from secrets.env and launchctl"; !strings.Contains(stderr.String(), want) {
+		t.Errorf("warning %q does not say %q", stderr.String(), want)
+	}
 }
 
 // TestSupervisorServiceEnvIgnoresNeutralProviderSettings pins that a provider
@@ -477,5 +482,79 @@ func TestSupervisorInstallReportsEnvSourcesWithoutValues(t *testing.T) {
 	}
 	if strings.Contains(stdout, supervisorEnvSourcesReportHeader) {
 		t.Fatalf("failed install printed the sources report:\n%s", stdout)
+	}
+}
+
+// stderrLineNaming returns the first line of stderr that contains name, or "".
+func stderrLineNaming(stderr, name string) string {
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.Contains(line, name) {
+			return line
+		}
+	}
+	return ""
+}
+
+// TestSupervisorInstallWarnsOfWithheldShellRouting pins AC-7 and its two
+// outcomes. The #9257 install still succeeds. The written unit sets no dropped
+// name and sets secrets.env's value for a name the file also has. stderr warns
+// of the dropped names with the prefix, the credential source, that running
+// agent sessions keep their values until gc restart, the secrets.env path and
+// the GC_SUPERVISOR_ENV opt-in, notes a name that took a different
+// secrets.env value without that remedy, says nothing of a name whose two
+// values match, and prints no value.
+func TestSupervisorInstallWarnsOfWithheldShellRouting(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("systemd path only applies on linux")
+	}
+	isolateSupervisorRoutingEnv(t)
+	setIncidentEnv(t)
+	writeSupervisorSecretsEnvFile(t, "ANTHROPIC_AUTH_TOKEN=tok-file-1\nANTHROPIC_MODEL=file-model\nANTHROPIC_SMALL_FAST_MODEL=shell-anthropic_small_fast_model\n")
+	dropped := []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_DEFAULT_OPUS_MODEL"}
+
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	code, stdout, stderr := installSupervisorServiceForTest(t, "linux", data)
+	if code != 0 {
+		t.Fatalf("install code = %d, want 0; stderr=%s", code, stderr)
+	}
+	unitBytes, err := os.ReadFile(supervisorSystemdServicePath())
+	if err != nil {
+		t.Fatalf("reading installed unit: %v", err)
+	}
+	unit := string(unitBytes)
+	for _, name := range dropped {
+		if strings.Contains(unit, "Environment="+name+"=") {
+			t.Errorf("installed unit sets withheld %s:\n%s", name, unit)
+		}
+	}
+	if want := `Environment=ANTHROPIC_MODEL="file-model"`; !strings.Contains(unit, want) {
+		t.Errorf("installed unit lacks %s:\n%s", want, unit)
+	}
+
+	warning := stderrLineNaming(stderr, "ANTHROPIC_BASE_URL")
+	for _, want := range append([]string{"warning", "ANTHROPIC_ credentials", "secrets.env", "running ones keep their values until gc restart", supervisorSecretsEnvFilePath(), "GC_SUPERVISOR_ENV"}, dropped...) {
+		if !strings.Contains(warning, want) {
+			t.Errorf("warning %q does not name %q; stderr:\n%s", warning, want, stderr)
+		}
+	}
+	note := stderrLineNaming(stderr, "ANTHROPIC_MODEL")
+	if note == "" || note == warning {
+		t.Errorf("stderr has no line of its own for ANTHROPIC_MODEL, which took a different secrets.env value:\n%s", stderr)
+	}
+	for _, remedy := range []string{"warning", "GC_SUPERVISOR_ENV", supervisorSecretsEnvFilePath()} {
+		if strings.Contains(note, remedy) {
+			t.Errorf("note %q carries the remedy text %q; the name already takes secrets.env's value", note, remedy)
+		}
+	}
+	if strings.Contains(stderr, "ANTHROPIC_SMALL_FAST_MODEL") {
+		t.Errorf("stderr names ANTHROPIC_SMALL_FAST_MODEL, whose shell and secrets.env values match:\n%s", stderr)
+	}
+	for _, value := range []string{"shell-anthropic_base_url", "shell-anthropic_default_opus_model", "shell-anthropic_model", "shell-anthropic_small_fast_model", "file-model", "tok-file-1"} {
+		if strings.Contains(stdout, value) || strings.Contains(stderr, value) {
+			t.Errorf("install output carries value %q", value)
+		}
 	}
 }
