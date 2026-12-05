@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	goruntime "runtime"
 	"strings"
 	"testing"
@@ -1367,5 +1368,44 @@ func TestCheckTriggerEventMultipleTypesFileRecorder(t *testing.T) {
 	closed := newEventsProvider(t, []events.Event{{Type: events.BeadClosed}})
 	if result := CheckTrigger(a, time.Time{}, neverRan, closed, nil); result.Due {
 		t.Errorf("closed only: Due = true, want false; reason: %s", result.Reason)
+	}
+}
+
+// filterSpyProvider records every Filter its List receives.
+type filterSpyProvider struct {
+	*events.Fake
+	filters []events.Filter
+}
+
+func (p *filterSpyProvider) List(filter events.Filter) ([]events.Event, error) {
+	p.filters = append(p.filters, filter)
+	return p.Fake.List(filter)
+}
+
+// TestCheckTriggerEventFilterShape pins the filter an event check reads: a
+// single-type on reads Filter{Type, AfterSeq} with Types nil, so providers
+// that match only Type (exec events providers) see it unchanged, and a
+// multi-type on reads Filter{Types, AfterSeq} with Type empty.
+func TestCheckTriggerEventFilterShape(t *testing.T) {
+	tests := []struct {
+		on   string
+		want events.Filter
+	}{
+		{on: "bead.closed", want: events.Filter{Type: "bead.closed", AfterSeq: 7}},
+		{
+			on:   "bead.created,bead.updated",
+			want: events.Filter{Types: []string{"bead.created", "bead.updated"}, AfterSeq: 7},
+		},
+	}
+	for _, tt := range tests {
+		ep := &filterSpyProvider{Fake: events.NewFake()}
+		a := Order{Name: "watch", Trigger: "event", On: tt.on}
+		CheckTrigger(a, time.Time{}, neverRan, ep, func(string) uint64 { return 7 })
+		if len(ep.filters) != 1 {
+			t.Fatalf("on=%q: List called %d times, want 1", tt.on, len(ep.filters))
+		}
+		if got := ep.filters[0]; !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("on=%q: List filter = %#v, want %#v", tt.on, got, tt.want)
+		}
 	}
 }
