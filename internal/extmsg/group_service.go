@@ -28,7 +28,10 @@ type groupTranscriptSync interface {
 // with identity reads from the sessions directory over sessions.
 func NewGroupService(store beads.MailStore, sessions beads.SessionStore) GroupService {
 	locks := sharedBindingLockPool(store)
-	return newGroupServiceWithSessionDirectory(store, session.NewStore(sessions), locks, newTranscriptService(store, locks))
+	directory := session.NewStore(sessions)
+	transcript := newTranscriptService(store, locks)
+	transcript.sessions = directory
+	return newGroupServiceWithSessionDirectory(store, directory, locks, transcript)
 }
 
 func newGroupService(store beads.MailStore, sessions beads.SessionStore, locks *bindingLockPool, transcript groupTranscriptSync) GroupService {
@@ -405,6 +408,10 @@ func (s *groupService) ResolveInbound(ctx context.Context, event ExternalInbound
 // boundary established by bind-room: any session that is a group participant
 // is authorized to publish on behalf of the conversation.
 //
+// A participant matches when its (live-overlaid) session ID equals sessionID
+// exactly or, failing that, is another address the session directory confirms
+// belongs to the same live session as sessionID (see resolveSessionIdentity).
+//
 // Returns a decision with Match == GroupRouteParticipantMatch and the matching
 // participant when sessionID is a participant. Returns Match == GroupRouteNoMatch
 // when no group is bound or sessionID is not a participant.
@@ -431,11 +438,29 @@ func (s *groupService) ResolveOutbound(ctx context.Context, ref ConversationRef,
 	if err != nil {
 		return nil, err
 	}
+	overlaid := make([]ConversationGroupParticipant, 0, len(participants))
 	for _, participant := range participants {
 		if err := overlayLiveParticipantSessionID(s.sessions, &participant); err != nil {
 			return nil, newSafeOperationError("resolve outbound participant live session", err)
 		}
 		if participant.SessionID == sessionID {
+			return &GroupOutboundDecision{
+				Match:       GroupRouteParticipantMatch,
+				GroupID:     group.ID,
+				Participant: participant,
+			}, nil
+		}
+		overlaid = append(overlaid, participant)
+	}
+	// No participant is stored under the exact caller key. The caller may be
+	// presenting another address of the same live session (typically its bead
+	// ID for a participant stored under a seat or session name).
+	identity, err := resolveSessionIdentity(s.sessions, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	for _, participant := range overlaid {
+		if identity.matches(participant.SessionID) {
 			return &GroupOutboundDecision{
 				Match:       GroupRouteParticipantMatch,
 				GroupID:     group.ID,
