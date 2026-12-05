@@ -618,6 +618,15 @@ case "$mode" in
     ancestry_fault="non_numeric"
     ;;
 esac
+# quarantine_autoclear_after_writer_update: a writer committed an UPDATE after
+# the quarantined flatten, so the auto-clear's current-HEAD probe sees
+# writercommit (a descendant of the marker's flatten head) and any
+# DOLT_DIFF_STAT reaching writercommit reports beads rows_modified=1, while the
+# recorded flatten window itself is preserved.
+autoclear_writer_head=0
+if [ "$mode" = "quarantine_autoclear_after_writer_update" ]; then
+  autoclear_writer_head=1
+fi
 # stable_head_same_count_drift_diff_preserved answers every probe like the
 # post-verify same-count UPDATE race, whose DOLT_DIFF proves preservation,
 # except that no writer ever moves HEAD.
@@ -900,6 +909,17 @@ case "$query" in
         exit 0
         ;;
     esac
+    # The pending-GC marker-disappears fixtures rewind the fake HEAD to
+    # headcommit only to replay a flatten; the quarantined flatten commit they
+    # set up stays in history, so auto-clear's ancestry check holds.
+    case "$mode" in
+      pending_gc_marker_disappears|pending_gc_marker_disappears_remote)
+        if [ "$ancestry_range" = "headcommit..compactcommit" ]; then
+          print_cell 0
+          exit 0
+        fi
+        ;;
+    esac
     case "$ancestry_range" in
       writercommit..headcommit|writercommit..compactcommit)
         print_cell 0
@@ -1134,6 +1154,19 @@ case "$query" in
     exit 0
     ;;
   *"SELECT HASHOF('HEAD')"*)
+    if [ "$autoclear_writer_head" = "1" ]; then
+      calls_file="$state_file.autoclear-head-calls"
+      calls=0
+      if [ -f "$calls_file" ]; then
+        calls="$(cat "$calls_file")"
+      fi
+      calls=$((calls + 1))
+      printf '%%s\n' "$calls" > "$calls_file"
+      if [ "$calls" -eq 1 ]; then
+        print_cell writercommit
+        exit 0
+      fi
+    fi
     if { [ "$mode" = "pending_gc_marker_disappears" ] || [ "$mode" = "pending_gc_marker_disappears_remote" ]; } && [ -n "$pending_gc_marker" ]; then
       rm -f "$pending_gc_marker"
     fi
@@ -1665,6 +1698,20 @@ case "$query" in
     esac
     if [ "$mode" = "quarantine_autoclear_confined" ] || [ "$mode" = "pending_gc_marker_disappears" ] || [ "$mode" = "pending_gc_marker_disappears_remote" ]; then
       case "$query" in
+        *"rows_deleted"*|*"rows_modified"*)
+          print_cell 0
+          ;;
+        *)
+          print_cell beads
+          ;;
+      esac
+      exit 0
+    fi
+    if [ "$mode" = "quarantine_autoclear_after_writer_update" ]; then
+      case "$query" in
+        *"rows_modified"*"'writercommit'"*)
+          print_cell 1
+          ;;
         *"rows_deleted"*|*"rows_modified"*)
           print_cell 0
           ;;
@@ -5177,6 +5224,130 @@ func TestCompactScriptAutoClearsRaceClassQuarantineWhenDriftConfinedToKnownTable
 			eventLines := compactGCLogLinesWithPrefix(gcLog, "gc event emit dolt.compact.quarantine")
 			if len(eventLines) != 2 {
 				t.Fatalf("expected 2 cumulative quarantine events (create + auto-clear), got %d\nlog:\n%s", len(eventLines), gcLog)
+			}
+		})
+	}
+}
+
+// ga-daywc4 (#6245): auto-clear proves the recorded flatten window
+// DOLT_DIFF_STAT(P, flatten_head), not P..current HEAD. A writer UPDATE
+// committed after the quarantined flatten modifies rows between flatten_head
+// and the current HEAD; that later traffic must not wedge the marker once
+// flatten_head is proven an ancestor of the current HEAD.
+func TestCompactScriptAutoClearsQuarantineDespiteLaterWriterUpdates(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	firstOut, err := fixture.run(t, "same_count_db_hash_drift", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err == nil {
+		t.Fatalf("cycle 1 should have quarantined, but compact succeeded:\n%s", firstOut)
+	}
+	marker := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-quarantine", "beads")
+	if got := compactMarkerValue(t, marker, "flatten_head"); got != "compactcommit" {
+		t.Fatalf("cycle 1 marker flatten_head=%q, want compactcommit", got)
+	}
+	cycle1Log, err := os.ReadFile(fixture.doltLog)
+	if err != nil {
+		t.Fatalf("read dolt log: %v", err)
+	}
+
+	secondOut, err := fixture.run(t, "quarantine_autoclear_after_writer_update", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err != nil {
+		t.Fatalf("cycle 2 should auto-clear a quarantine whose flatten window is preserved despite later writer updates: %v\n%s", err, secondOut)
+	}
+	if !strings.Contains(secondOut, "integrity quarantine marker auto-cleared") {
+		t.Fatalf("output missing auto-clear notice:\n%s", secondOut)
+	}
+	wantWindow := "DOLT_DIFF_STAT(" + compactPreflightEvidenceRefBeads + "..compactcommit)"
+	if !strings.Contains(secondOut, wantWindow) {
+		t.Fatalf("auto-clear notice must name the flatten window %s:\n%s", wantWindow, secondOut)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("auto-clear should remove the quarantine marker; stat err=%v", statErr)
+	}
+	logData, err := os.ReadFile(fixture.doltLog)
+	if err != nil {
+		t.Fatalf("read dolt log: %v", err)
+	}
+	cycle2Log := strings.TrimPrefix(string(logData), string(cycle1Log))
+	if !strings.Contains(cycle2Log, "DOLT_LOG('writercommit..compactcommit')") {
+		t.Fatalf("auto-clear must prove flatten_head is an ancestor of the current HEAD:\n%s", cycle2Log)
+	}
+	if strings.Contains(cycle2Log, "DOLT_DIFF_STAT") && strings.Contains(cycle2Log, "'writercommit')") {
+		t.Fatalf("auto-clear must not diff to the current HEAD past flatten_head:\n%s", cycle2Log)
+	}
+	if !strings.Contains(cycle2Log, "DOLT_GC") {
+		t.Fatalf("auto-cleared quarantine should let flatten+GC proceed in the same cycle:\n%s", cycle2Log)
+	}
+	gcLog := readCompactGCLog(t, fixture)
+	if mailLines := compactGCLogLinesWithPrefix(gcLog, "gc mail send "); len(mailLines) != 2 {
+		t.Fatalf("expected 2 cumulative quarantine mail alerts (create + auto-clear), got %d\nlog:\n%s", len(mailLines), gcLog)
+	}
+	if eventLines := compactGCLogLinesWithPrefix(gcLog, "gc event emit dolt.compact.quarantine"); len(eventLines) != 2 {
+		t.Fatalf("expected 2 cumulative quarantine events (create + auto-clear), got %d\nlog:\n%s", len(eventLines), gcLog)
+	}
+}
+
+// ga-daywc4 (#6245): valid_database_name allows '-', so the pinned evidence
+// ref of a database such as my-db is __gc_compact_preflight_my-db. A
+// post-verify-race marker resolves its proof base P to that ref, so
+// flatten_window_preserved must accept it or the marker can never auto-clear.
+// SQL metacharacters in a marker-supplied ref are still refused before any
+// query runs.
+func TestFlattenWindowPreservedAcceptsHyphenatedEvidenceRef(t *testing.T) {
+	t.Parallel()
+	proofLib := filepath.Join(repoRoot(t), "assets", "scripts", "compact-gain-drift-proof.sh")
+	for _, tc := range []struct {
+		name      string
+		from      string
+		wantRC    string
+		wantQuery bool
+	}{
+		{name: "hyphenated evidence ref", from: "__gc_compact_preflight_my-db", wantRC: "0", wantQuery: true},
+		{name: "quote in ref", from: "__gc_compact_preflight_my'db", wantRC: "1", wantQuery: false},
+		{name: "empty ref", from: "", wantRC: "1", wantQuery: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			queryLog := filepath.Join(t.TempDir(), "queries")
+			driver := fmt.Sprintf(`
+dolt_query() {
+  printf '%%s\n' "$2" >> "$QUERY_LOG"
+  printf '+------------+\n| table_name |\n+------------+\n| beads      |\n+------------+\n'
+}
+query_single_cell() {
+  printf '%%s\n' "$3" >> "$QUERY_LOG"
+  printf '0'
+}
+valid_table_name() { [ "$1" = "beads" ]; }
+. %s
+rc=0
+flatten_window_preserved my-db "$FROM_REF" compactcommit || rc=$?
+printf 'rc=%%s tables=%%s\n' "$rc" "$flatten_window_tables"
+`, shellQuote(proofLib))
+			cmd := exec.Command("sh", "-c", driver)
+			cmd.Env = append(filteredEnv("QUERY_LOG", "FROM_REF"), "QUERY_LOG="+queryLog, "FROM_REF="+tc.from)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("driver failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), "rc="+tc.wantRC+" ") {
+				t.Fatalf("flatten_window_preserved(%q) output %q, want rc=%s", tc.from, out, tc.wantRC)
+			}
+			queries, readErr := os.ReadFile(queryLog)
+			if readErr != nil && !os.IsNotExist(readErr) {
+				t.Fatalf("read query log: %v", readErr)
+			}
+			if !tc.wantQuery {
+				if len(queries) != 0 {
+					t.Fatalf("an invalid ref must be refused before any query; got:\n%s", queries)
+				}
+				return
+			}
+			wantStat := "DOLT_DIFF_STAT('" + tc.from + "', 'compactcommit')"
+			if !strings.Contains(string(queries), wantStat) {
+				t.Fatalf("flatten window probe must diff from the hyphenated ref %s; got:\n%s", wantStat, queries)
+			}
+			if !strings.Contains(string(out), "tables=beads") {
+				t.Fatalf("flatten_window_tables should name beads; output %q", out)
 			}
 		})
 	}
