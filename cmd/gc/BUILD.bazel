@@ -2143,6 +2143,7 @@ go_test(
         "prepared_start_priming_test.go",
         "prepared_workdir_split_test.go",
         "prime_hook_identity_guard_test.go",
+        "prime_hook_scope_test.go",
         "prime_inbox_test.go",
         "prime_mail_step_overlap_test.go",
         "prime_manual_provider_session_test.go",
