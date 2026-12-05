@@ -121,7 +121,7 @@
         },
         "nudge": {
           "type": "string",
-          "description": "Nudge is text typed into the agent's session after startup.\nUsed for CLI agents that don't accept command-line prompts. For a known\npool session whose trigger remains unclaimed after the 90-second recovery\ngrace period, an empty or whitespace-only Nudge does not opt out: it sends\n\"Run gc hook --claim --drain-ack --json now; if it returns work, execute\nit immediately.\" This fallback applies only to the initial stalled-claim\nrecovery; continuation-claim recovery remains configured-only. Unknown\ntemplates receive no fallback."
+          "description": "Nudge is text typed into the agent's session after startup.\nUsed for CLI agents that don't accept command-line prompts. Nudge is\nstartup text only: claim recovery does not resend it. The stalled-claim\nbackstop, a warm reuse, the work ladder's nudges and the execution\nbackstop's started seat send a built-in \"gc hook --claim\" line whatever\nNudge says, and none to a session whose template names no configured\nagent. The exception is the two older backstops that run under the\nlegacy reconciler or with [daemon] work_ladder = \"off\": the continuation\nbackstop and the execution backstop's unstarted seat still resend Nudge,\nand send nothing when it is empty."
         },
         "session": {
           "type": "string",
