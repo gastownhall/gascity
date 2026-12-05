@@ -360,6 +360,90 @@ func TestHealthOrphansFromCleanupAuthority(t *testing.T) {
 	}
 }
 
+// TestHealthOrphansFallBackWhenCleanupDryRunFails pins #7681: a cleanup dry
+// run that could not scan (errors_total > 0) or carries a force blocker still
+// exits 0 with a dropped.names array, but that list is not authoritative, so
+// health takes the metadata fallback in JSON and human output alike. No
+// metadata.json names gco, so its presence shows the fallback ran.
+func TestHealthOrphansFallBackWhenCleanupDryRunFails(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not installed; skipping")
+	}
+	if _, errT := exec.LookPath("timeout"); errT != nil {
+		if _, errG := exec.LookPath("gtimeout"); errG != nil {
+			t.Skip("neither timeout nor gtimeout installed; skipping")
+		}
+	}
+	fallback := []string{"gco", "orphan_x"}
+	for _, tc := range []struct {
+		name, cleanup string
+		want          []string
+	}{
+		{"clean", `{"force_blockers":[],"dropped":{"count":1,"names":["orphan_x"]},"summary":{"errors_total":0},"errors":[]}`, []string{"orphan_x"}},
+		{"failed", `{"force_blockers":[],"dropped":{"count":0,"names":[]},"summary":{"errors_total":1},"errors":[{"stage":"drop","error":"dial tcp 127.0.0.1:1: connect: connection refused"}]}`, fallback},
+		{"force blocker", `{"force_blockers":[{"kind":"legacy-fallback-port","error":"x"}],"dropped":{"count":0,"names":[]},"summary":{"errors_total":0},"errors":[]}`, fallback},
+		{"nonzero no output", "", fallback},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath, dataDir, binDir := t.TempDir(), t.TempDir(), t.TempDir()
+			if err := os.MkdirAll(filepath.Join(cityPath, ".beads"), 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cityPath, ".beads", "metadata.json"), []byte(`{"database":"dolt","backend":"dolt","dolt_database":"hq"}`), 0o644); err != nil {
+				t.Fatalf("write metadata: %v", err)
+			}
+			for _, db := range []string{"hq", "gco", "orphan_x"} {
+				if err := os.MkdirAll(filepath.Join(dataDir, db, ".dolt"), 0o755); err != nil {
+					t.Fatalf("mkdir db %s: %v", db, err)
+				}
+			}
+			cleanup := "exit 1"
+			if tc.cleanup != "" {
+				cleanup = "printf '%s' '" + tc.cleanup + "'; exit 0"
+			}
+			writeExecutable(t, filepath.Join(binDir, "gc"), "#!/bin/sh\nif [ \"${1:-}\" = \"dolt-cleanup\" ]; then\n  "+cleanup+"\nfi\nexit 1\n")
+			writeExecutable(t, filepath.Join(binDir, "nc"), "#!/bin/sh\nexit 1\n")
+			writeExecutable(t, filepath.Join(binDir, "dolt"), "#!/bin/sh\nexit 1\n")
+			env := append(filteredEnv("GC_DOLT_PORT", "PATH", "GC_DOLT_DATA_DIR"),
+				"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"GC_CITY_PATH="+cityPath, "GC_PACK_DIR="+repoRoot(t), "GC_DOLT_DATA_DIR="+dataDir,
+				"GC_DOLT_HOST=127.0.0.1", "GC_DOLT_PORT=3306", "GC_DOLT_USER=root", "GC_DOLT_PASSWORD=",
+				"GC_HEALTH_SKIP_ZOMBIE_SCAN=1", fakeLsofEnv(t, binDir, "#!/bin/sh\nexit 1\n"))
+
+			out, err := newHealthScriptCmd(repoRoot(t), env, "--json").Output()
+			var report struct {
+				Orphans []struct {
+					Name string `json:"name"`
+				} `json:"orphans"`
+			}
+			if err != nil || json.Unmarshal(out, &report) != nil {
+				t.Fatalf("health.sh --json: err=%v\n%s", err, out)
+			}
+			var gotJSON, gotHuman []string
+			for _, o := range report.Orphans {
+				gotJSON = append(gotJSON, o.Name)
+			}
+			human, err := newHealthScriptCmd(repoRoot(t), env).Output()
+			var exitErr *exec.ExitError
+			if err != nil && !errors.As(err, &exitErr) {
+				t.Fatalf("health.sh: %v\n%s", err, human)
+			}
+			if m := regexp.MustCompile(`(?m)^Orphans: (\d+)\n((?:  \S+ \(.*\)\n)*)`).FindSubmatch(human); m != nil {
+				for _, line := range strings.Split(strings.TrimSpace(string(m[2])), "\n") {
+					gotHuman = append(gotHuman, strings.Fields(line)[0])
+				}
+				if string(m[1]) != strconv.Itoa(len(gotHuman)) {
+					t.Errorf("human Orphans: %s lists %v", m[1], gotHuman)
+				}
+			}
+			want := strings.Join(tc.want, ",")
+			if strings.Join(gotJSON, ",") != want || strings.Join(gotHuman, ",") != want {
+				t.Errorf("orphans json=%v text=%v, want %v\n%s", gotJSON, gotHuman, tc.want, human)
+			}
+		})
+	}
+}
+
 // TestHealthScriptToleratesSlowRigListDiscovery pins the health half of
 // gascity#2740: `gc rig list --json` regularly takes longer than the old 5s
 // discovery bound on busy hosts. When the bound expires, metadata_files
