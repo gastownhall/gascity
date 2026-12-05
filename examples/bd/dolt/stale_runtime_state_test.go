@@ -4,12 +4,17 @@ package dolt_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 // Gastownhall/gascity#7294: after the managed Dolt server dies, its runtime
@@ -145,5 +150,160 @@ func TestRuntimeCommandsWithoutOptInStillExit78OnStaleState(t *testing.T) {
 	}
 	if want := expectedPortResolveError(stateFile, cityPath, "present but not running"); stderr.String() != want {
 		t.Fatalf("gc dolt status stderr = %q, want %q", stderr.String(), want)
+	}
+}
+
+// staleHealthReport is the server section of `gc dolt health --json` that
+// the stale-state tests read.
+type staleHealthReport struct {
+	Server struct {
+		Running       bool `json:"running"`
+		Reachable     bool `json:"reachable"`
+		External      bool `json:"external"`
+		PID           int  `json:"pid"`
+		Port          int  `json:"port"`
+		LatencyMS     int  `json:"latency_ms"`
+		PortHolderPID *int `json:"port_holder_pid"`
+	} `json:"server"`
+}
+
+// staleHealthEnv returns the environment for running the health command
+// against cityPath's stale state file, with a gc that fails (so rig
+// discovery falls back to the filesystem) and a dolt that logs every
+// invocation to the returned file and fails.
+func staleHealthEnv(t *testing.T, root, cityPath, stateFile string) ([]string, string) {
+	t.Helper()
+	binDir := t.TempDir()
+	doltCalls := filepath.Join(t.TempDir(), "dolt-calls.log")
+	writeExecutable(t, filepath.Join(binDir, "gc"), "#!/bin/sh\nexit 1\n")
+	writeExecutable(t, filepath.Join(binDir, "dolt"),
+		"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '"+doltCalls+"'\nexit 1\n")
+	env := append(filteredEnv("PATH"),
+		"GC_CITY_PATH="+cityPath,
+		"GC_PACK_DIR="+root,
+		"GC_DOLT_STATE_FILE="+stateFile,
+		"GC_HEALTH_SKIP_ZOMBIE_SCAN=1",
+		"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+	)
+	return env, doltCalls
+}
+
+// closedLoopbackPort returns a loopback port nothing listens on.
+func closedLoopbackPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
+	}
+	return port
+}
+
+// runStaleHealthJSON runs `gc dolt health --json`, requires exit 0 and a
+// report that validates against the command's result schema, and returns
+// the raw report with its server section.
+func runStaleHealthJSON(t *testing.T, root string, env []string) ([]byte, staleHealthReport) {
+	t.Helper()
+	cmd := newHealthScriptCmd(root, env, "--json")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if code := exitCode(t, err); code != 0 {
+		t.Fatalf("gc dolt health --json on stale state exited %d, want 0\nstdout:\n%s\nstderr:\n%s", code, out, stderr.String())
+	}
+	validateHealthReportSchema(t, root, out)
+	var report staleHealthReport
+	if err := json.Unmarshal(out, &report); err != nil {
+		t.Fatalf("parse health JSON: %v\n%s", err, out)
+	}
+	return out, report
+}
+
+// validateHealthReportSchema validates a `gc dolt health --json` report
+// against commands/health/schemas/result.schema.json.
+func validateHealthReportSchema(t *testing.T, root string, report []byte) {
+	t.Helper()
+	schemaRaw, err := os.ReadFile(filepath.Join(root, "commands", "health", "schemas", "result.schema.json"))
+	if err != nil {
+		t.Fatalf("read health result schema: %v", err)
+	}
+	schemaDoc, err := jsonschema.UnmarshalJSON(bytes.NewReader(schemaRaw))
+	if err != nil {
+		t.Fatalf("parse health result schema: %v", err)
+	}
+	instance, err := jsonschema.UnmarshalJSON(bytes.NewReader(report))
+	if err != nil {
+		t.Fatalf("parse health report: %v\n%s", err, report)
+	}
+	compiler := jsonschema.NewCompiler()
+	const schemaURL = "dolt/health/result.schema.json"
+	if err := compiler.AddResource(schemaURL, schemaDoc); err != nil {
+		t.Fatalf("add health result schema: %v", err)
+	}
+	compiled, err := compiler.Compile(schemaURL)
+	if err != nil {
+		t.Fatalf("compile health result schema: %v", err)
+	}
+	if err := compiled.Validate(instance); err != nil {
+		t.Fatalf("health report does not validate: %v\n%s", err, report)
+	}
+}
+
+// TestHealthScriptReportsStaleRuntimeStateAsUnreachable pins that
+// `gc dolt health` reports a dead managed server against the port its stale
+// state records, instead of exiting 78 before the dolt-health order gets a
+// report.
+func TestHealthScriptReportsStaleRuntimeStateAsUnreachable(t *testing.T) {
+	root := repoRoot(t)
+	cityPath := t.TempDir()
+	port := closedLoopbackPort(t)
+	stateFile := staleRuntimeStateCity(t, cityPath, port)
+	env, doltCalls := staleHealthEnv(t, root, cityPath, stateFile)
+
+	out, report := runStaleHealthJSON(t, root, env)
+	if calls := readFileOrEmpty(t, doltCalls); strings.Contains(calls, fmt.Sprintf("--port %d", port)) {
+		t.Fatalf("health sent dolt to the recorded port of a stale state:\n%s", calls)
+	}
+	server := report.Server
+	if server.Running || server.Reachable || server.PID != 0 || server.Port != port {
+		t.Fatalf("server = running=%t reachable=%t pid=%d port=%d, want running=false reachable=false pid=0 port=%d\n%s",
+			server.Running, server.Reachable, server.PID, server.Port, port, out)
+	}
+	if server.PortHolderPID == nil || *server.PortHolderPID != 0 {
+		t.Fatalf("server.port_holder_pid = %v, want 0 with nothing on the recorded port\n%s", server.PortHolderPID, out)
+	}
+
+	human := newHealthScriptCmd(root, env)
+	humanOut, err := human.CombinedOutput()
+	if code := exitCode(t, err); code != 1 {
+		t.Fatalf("gc dolt health on stale state exited %d, want 1\n%s", code, humanOut)
+	}
+	want := fmt.Sprintf("Server: not running (managed runtime state is stale; recorded port %d)\n", port)
+	if !strings.Contains(string(humanOut), want) {
+		t.Fatalf("gc dolt health output missing %q:\n%s", want, humanOut)
+	}
+}
+
+// TestHealthScriptStaleStateWithoutRecordedPortReportsPortZero pins that a
+// stale state the command cannot take a port from still yields a report.
+func TestHealthScriptStaleStateWithoutRecordedPortReportsPortZero(t *testing.T) {
+	root := repoRoot(t)
+	cityPath := t.TempDir()
+	stateFile := filepath.Join(t.TempDir(), "dolt-state.json")
+	writeRuntimeStateFileForScript(t, cityPath, "dolt-state.json", runtimeStateForScript{running: true, pid: reapedPID(t), port: 42534})
+	if err := os.WriteFile(stateFile, []byte(fmt.Sprintf(
+		`{"running":true,"pid":%d,"port":42534,"data_dir":%q}`, reapedPID(t), filepath.Join(t.TempDir(), "foreign"),
+	)), 0o644); err != nil {
+		t.Fatalf("write foreign stale state: %v", err)
+	}
+	env, _ := staleHealthEnv(t, root, cityPath, stateFile)
+
+	out, report := runStaleHealthJSON(t, root, env)
+	if report.Server.Running || report.Server.Reachable || report.Server.Port != 0 {
+		t.Fatalf("server = running=%t reachable=%t port=%d, want running=false reachable=false port=0\n%s",
+			report.Server.Running, report.Server.Reachable, report.Server.Port, out)
 	}
 }
