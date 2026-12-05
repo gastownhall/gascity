@@ -539,7 +539,7 @@ func handleConvergeSocketCmd(conn net.Conn, payload string, ch chan convergenceR
 		return
 	}
 	req.replyCh = make(chan convergenceReply, 1)
-	req.canceled = &atomic.Bool{}
+	req.handoff = &convergenceHandoff{}
 	// Send to event loop with a timeout to prevent hanging if the loop is stuck.
 	select {
 	case ch <- req:
@@ -552,13 +552,19 @@ func handleConvergeSocketCmd(conn net.Conn, payload string, ch chan convergenceR
 	case reply := <-req.replyCh:
 		writeJSONLine(conn, reply)
 	case <-time.After(convergeReplyTimeout):
-		// Mark the request abandoned so the event loop skips it instead of
-		// running it behind this caller's back once its tick ends — the
-		// enqueued copy shares this pointer, so the Store is visible to
-		// whichever goroutine dequeues it (gastownhall/gascity#8387).
-		req.canceled.Store(true)
-		writeJSONLine(conn, convergenceReply{Error: "controller did not respond in time"})
+		writeJSONLine(conn, convergeTimeoutReply(req))
 	}
+}
+
+// convergeTimeoutReply is the socket handler's reply when its bounded reply
+// wait expires: a request it withdrew in time reports that it was not run,
+// while one the event loop already admitted reports the plain timeout —
+// that single in-flight invocation is left to finish normally.
+func convergeTimeoutReply(req convergenceRequest) convergenceReply {
+	if req.handoff.abandon() {
+		return convergenceReply{Error: "controller did not respond in time; the request was not run"}
+	}
+	return convergenceReply{Error: "controller did not respond in time"}
 }
 
 // writeJSONLine marshals v as JSON and writes it as a single line to w.

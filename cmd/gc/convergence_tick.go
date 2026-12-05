@@ -23,13 +23,51 @@ type convergenceRequest struct {
 	User    string            `json:"user,omitempty"` // resolved client-side for audit attribution
 	Params  map[string]string `json:"params"`         // command-specific parameters
 	replyCh chan convergenceReply
-	// canceled is set by handleConvergeSocketCmd when its 60s reply wait
-	// expires, so the event loop can skip a request whose caller already
-	// gave up on (gastownhall/gascity#8387) instead of still running it: the
-	// value sent on the channel is a copy of this struct, but the pointer is
-	// shared, so a late Store(true) on the sender's side is visible to
-	// whichever side eventually dequeues and processes the request.
-	canceled *atomic.Bool
+	// handoff arbitrates admission of this request between the socket
+	// caller's bounded reply wait and the event loop's dispatch: the value
+	// sent on the channel is a copy of this struct, but the pointer is
+	// shared, so a late abandon() on the sender's side is visible to
+	// whichever side eventually dequeues the request
+	// (gastownhall/gascity#8387). Nil for requests built in-process, which
+	// have no socket caller to abandon them and always run.
+	handoff *convergenceHandoff
+}
+
+// convergenceHandoff states. Only transitions away from pending exist, so
+// once a request has started it cannot be withdrawn, and once it has been
+// abandoned it cannot start.
+const (
+	convergenceHandoffPending int32 = iota
+	convergenceHandoffStarted
+	convergenceHandoffAbandoned
+)
+
+// convergenceHandoff decides whether a queued convergence request may still
+// start (gastownhall/gascity#8387). The socket handler that enqueued the
+// request waits for its reply for a bounded time; when that wait expires it
+// races abandon() against the event loop's start(), and exactly one side
+// wins: a request the handler withdrew never runs behind its caller's back,
+// while a request the loop already admitted is left to finish normally.
+type convergenceHandoff struct {
+	state atomic.Int32
+}
+
+// start reports whether the request may run, admitting it when it does. A
+// nil handoff always permits the request to run.
+func (h *convergenceHandoff) start() bool {
+	if h == nil {
+		return true
+	}
+	return h.state.CompareAndSwap(convergenceHandoffPending, convergenceHandoffStarted)
+}
+
+// abandon reports whether the request was withdrawn before it started. A
+// nil handoff cannot be abandoned.
+func (h *convergenceHandoff) abandon() bool {
+	if h == nil {
+		return false
+	}
+	return h.state.CompareAndSwap(convergenceHandoffPending, convergenceHandoffAbandoned)
 }
 
 // convergenceReply is the response from the event loop to a socket command.
@@ -425,15 +463,15 @@ func (cr *CityRuntime) safeHandleConvergenceRequest(ctx context.Context, req con
 // handleConvergenceRequest dispatches a single convergence command to the
 // scope selected by the request's "rig" parameter.
 func (cr *CityRuntime) handleConvergenceRequest(ctx context.Context, req convergenceRequest) convergenceReply {
+	// Admission comes before any scope lookup or domain work: a request
+	// whose caller's reply wait already expired must not run behind that
+	// caller's back and, on a retry, create a second loop for the same work
+	// (gastownhall/gascity#8387).
+	if !req.handoff.start() {
+		return convergenceReply{Error: "request abandoned: not run because the caller's reply wait expired before processing started"}
+	}
 	if cr.convScopes == nil {
 		return convergenceReply{Error: "convergence not available (no bead store)"}
-	}
-	// The socket handler gave up waiting on req.replyCh and already told its
-	// caller this request failed; running it now would silently succeed
-	// behind that caller's back and, on a retry, create a second loop for
-	// the same work (gastownhall/gascity#8387). Skip it instead.
-	if req.canceled != nil && req.canceled.Load() {
-		return convergenceReply{Error: "request abandoned: caller's reply wait already expired"}
 	}
 
 	// Use client-supplied username for audit attribution; fall back to

@@ -39,8 +39,9 @@ func TestConvergeCreateTimedOutRequestIsSkipped(t *testing.T) {
 	if err := json.Unmarshal([]byte(line), &first); err != nil {
 		t.Fatalf("decoding attempt 1 reply %q: %v", line, err)
 	}
-	if first.Error != "controller did not respond in time" {
-		t.Fatalf("attempt 1 error = %q, want %q", first.Error, "controller did not respond in time")
+	if !strings.Contains(first.Error, "controller did not respond in time") ||
+		!strings.Contains(first.Error, "the request was not run") {
+		t.Fatalf("attempt 1 error = %q, want the controller timeout plus an explicit statement that the request was not run", first.Error)
 	}
 
 	// The tick ends; the event loop drains the queue it was given and must

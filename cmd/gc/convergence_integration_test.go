@@ -1,15 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -1548,4 +1553,151 @@ func TestConvergenceIndex_MaintainedOnStateTransitions(t *testing.T) {
 	if closed.Status != "closed" {
 		t.Errorf("status = %q, want closed", closed.Status)
 	}
+}
+
+// TestReproConvergeCreateTimeoutStillCreates: once handleConvergeSocketCmd
+// reports the reply timeout to the caller, the queued create must not still
+// run when the event loop drains the request later, and the timeout reply
+// must say the request was not run (gastownhall/gascity#8387). A caller that
+// heeds the failure and retries — serviced promptly this time — then ends up
+// with exactly one live loop, not two.
+func TestReproConvergeCreateTimeoutStillCreates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cr, store := setupConvergenceRuntime(t)
+
+		params := map[string]string{
+			"formula":        "test-formula",
+			"target":         "test-agent",
+			"max_iterations": "3",
+		}
+		payload, err := json.Marshal(convergenceRequest{Command: "create", Params: params})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+
+		server, client := net.Pipe()
+		defer client.Close() //nolint:errcheck
+		go func() {
+			handleConvergeSocketCmd(server, string(payload), cr.convergenceReqCh)
+			server.Close() //nolint:errcheck
+		}()
+
+		// The event loop is busy in a long tick: nobody drains the request
+		// until the caller's 60s wait has expired.
+		line, err := bufio.NewReader(client).ReadString('\n')
+		if err != nil {
+			t.Fatalf("reading reply: %v", err)
+		}
+		var reply convergenceReply
+		if err := json.Unmarshal([]byte(line), &reply); err != nil {
+			t.Fatalf("decoding reply %q: %v", line, err)
+		}
+		if !strings.Contains(reply.Error, "did not respond in time") {
+			t.Fatalf("reply = %+v, want controller timeout error", reply)
+		}
+		if !strings.Contains(reply.Error, "the request was not run") {
+			t.Fatalf("reply = %+v, want an explicit statement that the request was not run", reply)
+		}
+
+		// The tick ends and drains the queued request: it must be refused, not
+		// run, and the skip must be visible in the controller log.
+		cr.processConvergenceRequests(context.Background())
+		if logText := cr.stderr.(*bytes.Buffer).String(); !strings.Contains(logText, "convergence: create") {
+			t.Fatalf("controller log %q does not identify the skipped create command", logText)
+		}
+
+		all, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true})
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		if len(all) != 0 {
+			ids := make([]string, 0, len(all))
+			for _, b := range all {
+				ids = append(ids, b.ID+":"+b.Title)
+			}
+			t.Fatalf("create reported as timed out to the caller still ran after the wait expired: store has %d beads %v", len(all), ids)
+		}
+
+		// The caller retries the create it was told was not run, and this
+		// attempt is serviced promptly.
+		var retry convergenceRequest
+		if err := json.Unmarshal(payload, &retry); err != nil {
+			t.Fatalf("decoding retry payload: %v", err)
+		}
+		if r := cr.handleConvergenceRequest(context.Background(), retry); r.Error != "" {
+			t.Fatalf("retry create failed: %q", r.Error)
+		}
+		loops, err := store.List(beads.ListQuery{Type: "convergence"})
+		if err != nil {
+			t.Fatalf("listing loops: %v", err)
+		}
+		active := 0
+		for _, b := range loops {
+			if b.Status != "closed" {
+				active++
+			}
+		}
+		if active != 1 {
+			t.Fatalf("one timed-out create was refused and one retry was serviced, but %d live loops exist", active)
+		}
+	})
+}
+
+// TestConvergenceHandoffIsExclusive: the handoff's two transitions are
+// exclusive and one-way — start and abandon each win at most once, only one
+// of them can win at all, and a nil handoff (an in-process request with no
+// socket caller) always permits the request to run.
+func TestConvergenceHandoffIsExclusive(t *testing.T) {
+	t.Run("start wins then abandon loses", func(t *testing.T) {
+		h := &convergenceHandoff{}
+		if !h.start() {
+			t.Fatal("first start must win")
+		}
+		if h.start() {
+			t.Fatal("second start must lose")
+		}
+		if h.abandon() {
+			t.Fatal("abandon after start must lose")
+		}
+	})
+	t.Run("abandon wins then start loses", func(t *testing.T) {
+		h := &convergenceHandoff{}
+		if !h.abandon() {
+			t.Fatal("first abandon must win")
+		}
+		if h.abandon() {
+			t.Fatal("second abandon must lose")
+		}
+		if h.start() {
+			t.Fatal("start after abandon must lose")
+		}
+	})
+	t.Run("nil handoff always permits and is never abandoned", func(t *testing.T) {
+		var h *convergenceHandoff
+		if !h.start() {
+			t.Fatal("nil handoff must permit the request to run")
+		}
+		if h.abandon() {
+			t.Fatal("nil handoff must not be abandonable")
+		}
+	})
+	t.Run("concurrent contenders yield exactly one winner", func(t *testing.T) {
+		const contenders = 16
+		h := &convergenceHandoff{}
+		var wins atomic.Int32
+		var wg sync.WaitGroup
+		for i := 0; i < contenders; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if h.start() {
+					wins.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		if got := wins.Load(); got != 1 {
+			t.Fatalf("%d of %d concurrent starts won, want exactly 1", got, contenders)
+		}
+	})
 }
