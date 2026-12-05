@@ -8,6 +8,7 @@ package molecule
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,6 +70,10 @@ type Options struct {
 
 	nativeStepTopologyPrepared bool
 	stampAttachRootID          bool
+	// instantiationID is minted once per Instantiate call that takes the
+	// graph-apply path and stamped on the root of every attempt, so a
+	// retry can find an earlier attempt that landed despite its error.
+	instantiationID string
 }
 
 const (
@@ -134,10 +139,14 @@ type Result struct {
 	// workflow head instead of a legacy molecule root.
 	GraphWorkflow bool
 
-	// IDMapping maps recipe step IDs to store-assigned bead IDs.
+	// IDMapping maps recipe step IDs to store-assigned bead IDs. When
+	// Instantiate adopts a graph apply that landed despite an error, it maps
+	// the root and only the steps whose gc.root_bead_id names that root:
+	// legacy recipe steps and attached sub-DAG steps are left out.
 	IDMapping map[string]string
 
-	// Created is the total number of beads created.
+	// Created is the total number of beads created. An adopted graph apply
+	// counts every bead of the landed plan, mapped or not.
 	Created int
 }
 
@@ -855,6 +864,19 @@ func attachStepRefs(step formula.RecipeStep) []string {
 	return refs
 }
 
+// waitGraphApplyTransientRetryDelay waits graphApplyTransientRetryDelay, or
+// returns ctx's error if ctx ends first.
+func waitGraphApplyTransientRetryDelay(ctx context.Context) error {
+	timer := time.NewTimer(graphApplyTransientRetryDelay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Instantiate creates beads from a pre-compiled Recipe. Use this when
 // you need to inspect or modify the Recipe before instantiation.
 //
@@ -878,7 +900,8 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 	}
 	if !opts.DeferAssignees && IsGraphApplyEnabled() {
 		if applier, ok := beads.As[beads.GraphApplyStore](store); ok {
-			result, err := instantiateViaGraphApply(ctx, applier, recipe, opts)
+			opts.instantiationID = rand.Text()
+			result, attempt, err := instantiateViaGraphApply(ctx, applier, recipe, opts)
 			if err == nil {
 				return result, nil
 			}
@@ -886,14 +909,13 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 				return nil, err
 			}
 			graphApplyTracef("graph-apply transient-error retry recipe=%s err=%v", recipe.Name, err)
-			timer := time.NewTimer(graphApplyTransientRetryDelay)
-			defer timer.Stop()
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				return nil, fmt.Errorf("retrying graph apply for recipe %q: %w", recipe.Name, ctx.Err())
+			if err := waitGraphApplyTransientRetryDelay(ctx); err != nil {
+				return nil, fmt.Errorf("retrying graph apply for recipe %q: %w", recipe.Name, err)
 			}
-			result, retryErr := instantiateViaGraphApply(ctx, applier, recipe, opts)
+			if landed, landedErr := adoptLandedGraphApplyAttempt(store, recipe, attempt, opts.instantiationID, err); landed != nil || landedErr != nil {
+				return landed, landedErr
+			}
+			result, retryAttempt, retryErr := instantiateViaGraphApply(ctx, applier, recipe, opts)
 			if retryErr == nil {
 				return result, nil
 			}
@@ -901,6 +923,12 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 				return nil, retryErr
 			}
 			graphApplyTracef("graph-apply transient-error fallback recipe=%s first_err=%v retry_err=%v", recipe.Name, err, retryErr)
+			if err := waitGraphApplyTransientRetryDelay(ctx); err != nil {
+				return nil, fmt.Errorf("falling back to sequential instantiation for recipe %q: %w", recipe.Name, err)
+			}
+			if landed, landedErr := adoptLandedGraphApplyAttempt(store, recipe, retryAttempt, opts.instantiationID, retryErr); landed != nil || landedErr != nil {
+				return landed, landedErr
+			}
 		} else {
 			graphApplyTracef("graph-apply unavailable recipe=%s store=%s", recipe.Name, beads.PhysicalStoreKey(store))
 		}
@@ -990,6 +1018,12 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 			}
 			stampFormulaVars(vars, &b)
 			b.Metadata = withRootMetadata(b.Metadata, opts.RootMetadata)
+			if opts.instantiationID != "" {
+				if b.Metadata == nil {
+					b.Metadata = make(map[string]string, 1)
+				}
+				b.Metadata[beadmeta.InstantiationIDMetadataKey] = opts.instantiationID
+			}
 		} else {
 			// graph.v2 workflows and their retry/Ralph attempt sub-recipes
 			// use step beads as independently routable actionable work, not
