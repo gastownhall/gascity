@@ -1564,6 +1564,10 @@ const (
 	// 1.0.4, where ready filtering is reliable only for history-backed rows.
 	BeadsBDCompatibility104 = "bd-1.0.4"
 	// BeadsBDCompatibility105 opts into bd 1.0.5 CLI/storage semantics.
+	// Generated work queries then pass --include-ephemeral to `bd list` as
+	// well as `bd ready`, so the installed bd must register
+	// `bd list --include-ephemeral`; on one that does not, the work query
+	// fails loudly rather than answering no work.
 	BeadsBDCompatibility105 = "bd-1.0.5"
 )
 
