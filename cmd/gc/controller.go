@@ -527,8 +527,8 @@ func handleReloadSocketCmd(conn net.Conn, payload string, ch chan reloadRequest)
 }
 
 // convergeReplyTimeout bounds how long handleConvergeSocketCmd waits for the
-// event loop to reply to an enqueued convergence request. Tests override it.
-var convergeReplyTimeout = 60 * time.Second
+// event loop to reply to an enqueued convergence request.
+const convergeReplyTimeout = 60 * time.Second
 
 // handleConvergeSocketCmd parses a convergence JSON request, enqueues it
 // to the event loop, and writes the reply back to the connection.
@@ -539,7 +539,7 @@ func handleConvergeSocketCmd(conn net.Conn, payload string, ch chan convergenceR
 		return
 	}
 	req.replyCh = make(chan convergenceReply, 1)
-	req.canceled = &atomic.Bool{}
+	req.handoff = &convergenceHandoff{}
 	// Send to event loop with a timeout to prevent hanging if the loop is stuck.
 	select {
 	case ch <- req:
@@ -552,12 +552,25 @@ func handleConvergeSocketCmd(conn net.Conn, payload string, ch chan convergenceR
 	case reply := <-req.replyCh:
 		writeJSONLine(conn, reply)
 	case <-time.After(convergeReplyTimeout):
-		// Mark the request abandoned so the event loop skips it instead of
-		// running it behind this caller's back once its tick ends — the
-		// enqueued copy shares this pointer, so the Store is visible to
-		// whichever goroutine dequeues it (gastownhall/gascity#8387).
-		req.canceled.Store(true)
-		writeJSONLine(conn, convergenceReply{Error: "controller did not respond in time"})
+		writeJSONLine(conn, convergeTimeoutReply(req))
+	}
+}
+
+// convergeTimeoutReply answers a convergence request whose reply wait
+// expired. A request still pending is abandoned, so the event loop refuses
+// it when it is dequeued and it is reported as not run. A request the event
+// loop already started is left to finish: its reply is forwarded if it is
+// already buffered, and otherwise the caller is told it may still complete.
+func convergeTimeoutReply(req convergenceRequest) convergenceReply {
+	if req.handoff.abandon() {
+		return convergenceReply{Error: "controller did not respond in time; the request was not run"}
+	}
+	select {
+	case reply := <-req.replyCh:
+		return reply
+	default:
+		return convergenceReply{Error: "controller started the request but did not finish in time; it may still complete. " +
+			"Check `gc converge list` or `gc converge status` before retrying"}
 	}
 }
 
