@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -775,6 +776,85 @@ func TestHookClaimFencesTheCASStartAfterTheStopGate(t *testing.T) {
 			}
 			if got := f.get(next.ID); got.Status != "open" || got.Assignee != tier.assignee {
 				t.Fatalf("%s = status %q assignee %q, want it left open as it was (assignee %q)", next.ID, got.Status, got.Assignee, tier.assignee)
+			}
+		})
+	}
+}
+
+// TestHookClaimStopsAfterACASSpendsItsWholeBudget pins the hung-store bound
+// the per-write budget must keep: a routed CAS that runs out its own whole
+// budget means the store is hung, so the hook stops there rather than burn a
+// fresh full budget on every remaining candidate, and drains claims_errored.
+// A CAS that fails fast still moves on to the next candidate.
+func TestHookClaimStopsAfterACASSpendsItsWholeBudget(t *testing.T) {
+	oldTimeout := hookClaimMutationTimeout
+	hookClaimMutationTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { hookClaimMutationTimeout = oldTimeout })
+
+	for _, tc := range []struct {
+		name     string
+		hung     bool
+		wantWork bool
+	}{
+		{name: "hung store", hung: true},
+		{name: "fast failure", wantWork: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHookWorkflowStopFixture(t)
+			first := f.create(beads.Bead{Title: "first", Type: "task", Metadata: map[string]string{"gc.routed_to": "worker"}})
+			second := f.create(beads.Bead{Title: "second", Type: "task", Metadata: map[string]string{"gc.routed_to": "worker"}})
+			f.served = []string{first.ID, second.ID}
+
+			var attempts []string
+			ops := f.ops()
+			baseClaim := ops.Claim
+			ops.Claim = func(ctx context.Context, dir string, env []string, id, assignee string) (beads.Bead, bool, error) {
+				attempts = append(attempts, id)
+				if id != first.ID {
+					return baseClaim(ctx, dir, env, id, assignee)
+				}
+				if tc.hung {
+					if _, ok := ctx.Deadline(); !ok {
+						t.Fatalf("claim CAS for %s ran on an unbounded context", id)
+					}
+					<-ctx.Done()
+					return beads.Bead{}, false, ctx.Err()
+				}
+				return beads.Bead{}, false, errors.New("bd: transient write failure")
+			}
+			var failed []string
+			ops.EmitClaimFailed = func(id string, _ hookClaimOptions, _ error) { failed = append(failed, id) }
+
+			var stdout, stderr bytes.Buffer
+			code := doHookClaim("query", t.TempDir(), hookClaimOptions{
+				Assignee:           "worker-1",
+				IdentityCandidates: []string{"worker-1"},
+				RouteTargets:       []string{"worker"},
+				DrainAck:           true,
+				JSON:               true,
+			}, ops, &stdout, &stderr)
+
+			if code != 0 {
+				t.Fatalf("doHookClaim = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+			}
+			if len(failed) != 1 || failed[0] != first.ID {
+				t.Fatalf("bead.claim_failed = %v, want exactly one for %s", failed, first.ID)
+			}
+			results := decodeHookClaimLines(t, stdout.String())
+			if len(results) != 1 {
+				t.Fatalf("stdout = %s, want one result line", stdout.String())
+			}
+			if tc.wantWork {
+				if len(attempts) != 2 || results[0].Action != "work" || results[0].BeadID != second.ID {
+					t.Fatalf("attempts = %v, result = %+v; want the fast failure to move on and claim %s", attempts, results[0], second.ID)
+				}
+				return
+			}
+			if len(attempts) != 1 {
+				t.Fatalf("claim CAS attempts = %v, want only %s once its CAS ran out its whole budget", attempts, first.ID)
+			}
+			if results[0].Action != "drain" || results[0].Reason != hookClaimReasonClaimsErrored {
+				t.Fatalf("result = %+v, want a claims_errored drain", results[0])
 			}
 		})
 	}
