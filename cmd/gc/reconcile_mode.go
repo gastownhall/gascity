@@ -289,11 +289,12 @@ func (*sessionReconcilerDoctorCheck) Fix(_ *doctor.CheckContext) error { return 
 // and for a v2 city that sets a key v2 ignores (v2IgnoredSettings); OK
 // otherwise. The message names the resolved mode and why: set explicitly, the
 // v2 default, or the legacy fallback. Resolution comes from the latch itself,
-// so doctor and controller start never disagree. Under every mode it also
-// lists, as Details, the v2 refusals the config would hit, a dry run of an
-// explicit v2; under v2, the last pass's age when the controller answers; and
-// each class store's C0.7 capabilities. C0.7 makes a latched v2 whose boot it
-// would refuse an error.
+// so doctor and controller start never disagree. Under legacy it also
+// lists, as Details, the legacy holds (legacyHolds) that keep the city
+// there — a refused explicit v2 lands on the same list, since its error
+// forces legacy; under v2, the last pass's age when the controller answers;
+// and each class store's C0.7 capabilities. C0.7 makes a latched v2 whose
+// boot it would refuse an error.
 func (c *sessionReconcilerDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.CheckResult {
 	r := &doctor.CheckResult{Name: c.Name()}
 	raw := c.cfg.Daemon.SessionReconciler
@@ -350,8 +351,14 @@ func (c *sessionReconcilerDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.Che
 			r.FixHint = firstHint(r.FixHint, hint)
 		}
 	}
-	for _, refusal := range v2LatchRefusals(c.cfg, cityPathOf(ctx), c.lookupEnv) {
-		r.Details = append(r.Details, "v2 would refuse: "+refusal.String())
+	// The legacy retirement inventory: what holds this city on the legacy
+	// reconciler (legacyHolds). Listed only under legacy — an error above
+	// forces mode to legacy, so a refused explicit v2 still sees its holds —
+	// while a city running v2 has none by construction.
+	if mode == reconcilerLegacy {
+		for _, h := range legacyHolds(c.cfg, cityPathOf(ctx), c.lookupEnv) {
+			r.Details = append(r.Details, "legacy hold "+h.ID+": "+h.Reason)
+		}
 	}
 	if mode == reconcilerV2 && ctx != nil && ctx.CityPath != "" && c.queryPass != nil {
 		if st, qerr := c.queryPass(ctx.CityPath); qerr == nil && st.Passes > 0 {

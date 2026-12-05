@@ -10,8 +10,6 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/config"
-	"github.com/gastownhall/gascity/internal/doctor"
-	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/acp"
 	"github.com/gastownhall/gascity/internal/runtime/herdr"
@@ -154,34 +152,6 @@ func TestV2LatchRuntimeAllowlist(t *testing.T) {
 	cfg.Session.Provider = "tmux"
 	if _, ok := v2SessionRuntimeRefusal(cfg, "", future, v2SessionRuntimeRawName(cfg, nil), v2SessionRuntimeName(cfg, nil)); ok {
 		t.Error("tmux refused by a registry that resolves it, want admitted")
-	}
-}
-
-// TestDoctorListsLatchRefusalsUnderLegacy pins the dry run: doctor lists the
-// refusals a legacy city would hit on switching to v2, from the composed
-// config (a pack agent's max_session_age), without changing the status, and
-// no longer lists the pack agent's custom scale_check (PAR-SC).
-func TestDoctorListsLatchRefusalsUnderLegacy(t *testing.T) {
-	fs := fsys.NewFake()
-	fs.Files["/city/city.toml"] = []byte("[workspace]\nname = \"test\"\n\n[daemon]\nsession_reconciler = \"legacy\"\n\n[imports.local]\nsource = \"packs/local\"\n\n[chat_sessions]\nidle_timeout = \"1h\"\n")
-	fs.Files["/city/packs/local/pack.toml"] = []byte("[pack]\nname = \"local\"\nschema = 2\n")
-	fs.Files["/city/packs/local/agents/witness/agent.toml"] = []byte("max_session_age = \"5h\"\nscale_check = \"echo 2\"\n")
-	cfg, _, err := config.LoadWithIncludes(fs, "/city/city.toml")
-	if err != nil {
-		t.Fatalf("LoadWithIncludes: %v", err)
-	}
-	r := newSessionReconcilerDoctorCheck(cfg, nil).Run(&doctor.CheckContext{})
-	if r.Status != doctor.StatusOK {
-		t.Errorf("status = %v (%s), want OK: the dry run is informational", r.Status, r.Message)
-	}
-	details := strings.Join(r.Details, "\n")
-	for _, want := range []string{"v2 would refuse: agent max_session_age on local.witness", "v2 would refuse: [chat_sessions] idle_timeout"} {
-		if !strings.Contains(details, want) {
-			t.Errorf("details = %q, want a line containing %q", r.Details, want)
-		}
-	}
-	if len(r.Details) != 2 || strings.Contains(details, "scale_check") {
-		t.Errorf("details = %q, want exactly two refusals, none for scale_check", r.Details)
 	}
 }
 

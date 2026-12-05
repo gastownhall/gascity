@@ -2,9 +2,12 @@ package main
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doctor"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -139,5 +142,57 @@ func TestLegacyHoldOfLatchRefusal(t *testing.T) {
 	}
 	if got := holdIDOfRefusal(r); got != "RUNTIME-UNSUPPORTED" || !slices.Contains(catalogIDs, got) {
 		t.Fatalf("nomad hold ID = %q, want RUNTIME-UNSUPPORTED in the catalog", got)
+	}
+}
+
+// TestDoctorListsLegacyHoldsUnderLegacy pins the doctor half of the S1
+// inventory: the check reports each hold as a "legacy hold <ID>: <reason>"
+// Detail — under a legacy pin (an otherwise healthy city), under a
+// deprecated alias (on top of its warning), and for a refused explicit v2,
+// whose error forces the legacy arm. Kills the retired "v2 would refuse:"
+// dry-run spelling and a hold list that leaks into a running v2.
+func TestDoctorListsLegacyHoldsUnderLegacy(t *testing.T) {
+	fs := fsys.NewFake()
+	fs.Files["/city/packs/local/pack.toml"] = []byte("[pack]\nname = \"local\"\nschema = 2\n")
+	fs.Files["/city/packs/local/agents/witness/agent.toml"] = []byte("max_session_age = \"5h\"\nscale_check = \"echo 2\"\n")
+	for _, tc := range []struct {
+		name    string
+		setting string
+		status  doctor.CheckStatus
+		message string
+		fix     string
+	}{
+		{"legacy pin", "legacy", doctor.StatusOK, "", ""},
+		{"deprecated alias", "auto", doctor.StatusWarning, `session_reconciler = "auto" is a deprecated alias for legacy`, `set session_reconciler = "legacy"`},
+		{"refused explicit v2", "v2", doctor.StatusError, "the controller refuses to start", `set session_reconciler = "legacy" to run the legacy reconciler`},
+	} {
+		fs.Files["/city/city.toml"] = []byte("[workspace]\nname = \"test\"\n\n[daemon]\nsession_reconciler = \"" + tc.setting + "\"\n\n[imports.local]\nsource = \"packs/local\"\n\n[chat_sessions]\nidle_timeout = \"1h\"\n")
+		cfg, _, err := config.LoadWithIncludes(fs, "/city/city.toml")
+		if err != nil {
+			t.Fatalf("%s: LoadWithIncludes: %v", tc.name, err)
+		}
+		r := newSessionReconcilerDoctorCheck(cfg, nil).Run(&doctor.CheckContext{})
+		if r.Status != tc.status {
+			t.Errorf("%s: status = %v (%s), want %v", tc.name, r.Status, r.Message, tc.status)
+		}
+		if tc.message != "" && !strings.Contains(r.Message, tc.message) {
+			t.Errorf("%s: message = %q, want one containing %q", tc.name, r.Message, tc.message)
+		}
+		if tc.fix != "" && r.FixHint != tc.fix {
+			t.Errorf("%s: fix hint = %q, want %q", tc.name, r.FixHint, tc.fix)
+		}
+		details := strings.Join(r.Details, "\n")
+		for _, want := range []string{
+			"legacy hold PAR-AGE: agent max_session_age on local.witness",
+			"legacy hold PAR-CHAT: [chat_sessions] idle_timeout",
+			`legacy hold STORE-SPLIT: the sessions and graph class stores are on the "work" binding`,
+		} {
+			if !strings.Contains(details, want) {
+				t.Errorf("%s: details = %q, want a line containing %q", tc.name, r.Details, want)
+			}
+		}
+		if len(r.Details) != 3 || strings.Contains(details, "v2 would refuse:") || strings.Contains(details, "scale_check") {
+			t.Errorf("%s: details = %q, want exactly the three holds, no dry-run lines, no scale_check", tc.name, r.Details)
+		}
 	}
 }
