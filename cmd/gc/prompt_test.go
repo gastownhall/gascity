@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -1658,4 +1659,282 @@ func TestRenderPromptCityRootFragmentsAbsentNoEffect(t *testing.T) {
 	if got != want {
 		t.Errorf("renderPrompt(no city-root fragments) = %q, want %q", got, want)
 	}
+}
+
+// renderCorePoolWorkerPrompt renders the shipped core pool-worker prompt with
+// the core pack on the pack-dir list, the way a composed city does, and
+// returns it with every whitespace run collapsed to one space so wording
+// checks do not depend on where the Markdown wraps.
+func renderCorePoolWorkerPrompt(t *testing.T) string {
+	t.Helper()
+	chdirToRealPackageDir(t)
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("filepath.Abs(repo root): %v", err)
+	}
+	coreDir := filepath.Join(repoRoot, "internal", "bootstrap", "packs", "core")
+	promptPath := filepath.Join(coreDir, "assets", "prompts", "pool-worker.template.md")
+	var stderr strings.Builder
+	got := renderPrompt(fsys.OSFS{}, t.TempDir(), "", promptPath, PromptContext{AgentName: "claude"}, "", &stderr,
+		[]string{coreDir}, nil, nil)
+	if stderr.Len() != 0 {
+		t.Fatalf("renderPrompt(pool-worker) wrote to stderr: %s", stderr.String())
+	}
+	return normalizePromptWhitespace(got)
+}
+
+func normalizePromptWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// normalizedPromptSection returns the body of the "## <heading>" section of a
+// whitespace-normalized prompt, up to the next level-two heading.
+func normalizedPromptSection(t *testing.T, prompt, heading string) string {
+	t.Helper()
+	marker := "## " + heading + " "
+	start := strings.Index(prompt, marker)
+	if start < 0 {
+		t.Fatalf("rendered prompt has no %q section:\n%s", "## "+heading, prompt)
+	}
+	section := prompt[start+len(marker):]
+	if end := strings.Index(section, " ## "); end >= 0 {
+		section = section[:end]
+	}
+	return section
+}
+
+// requirePromptPhrases fails for every phrase missing from text.
+func requirePromptPhrases(t *testing.T, where, text string, phrases ...string) {
+	t.Helper()
+	for _, phrase := range phrases {
+		if !strings.Contains(text, phrase) {
+			t.Errorf("%s missing %q:\n%s", where, phrase, text)
+		}
+	}
+}
+
+// requirePromptOrder fails unless each phrase occurs in text after the one
+// before it.
+func requirePromptOrder(t *testing.T, where, text string, phrases ...string) {
+	t.Helper()
+	last := -1
+	for _, phrase := range phrases {
+		at := strings.Index(text, phrase)
+		if at < 0 {
+			t.Errorf("%s missing %q", where, phrase)
+			return
+		}
+		if at < last {
+			t.Errorf("%s: %q must come after the phrases before it in %v", where, phrase, phrases)
+			return
+		}
+		last = at
+	}
+}
+
+// promptSpan returns text from the first occurrence of from up to the first
+// later occurrence of to, or to the end of text when to is empty.
+func promptSpan(t *testing.T, where, text, from, to string) string {
+	t.Helper()
+	start := strings.Index(text, from)
+	if start < 0 {
+		t.Fatalf("%s missing %q:\n%s", where, from, text)
+	}
+	if to == "" {
+		return text[start:]
+	}
+	end := strings.Index(text[start:], to)
+	if end < 0 {
+		t.Fatalf("%s missing %q after %q:\n%s", where, to, from, text)
+	}
+	return text[start : start+end]
+}
+
+// poolWorkerDispatchHeading is the pool-worker section that decides, from the
+// claimed bead's metadata, which execution path the worker follows.
+const poolWorkerDispatchHeading = "Which Work You Claimed"
+
+// TestPoolWorkerPromptDistinguishesGraphStepsFromLegacyMolecules pins the
+// graph-step contract of the shared pool-worker prompt (#8446). graph.v2
+// materializes every step as a claimable bead; a worker told that steps are
+// not beads runs them inline and leaves the step beads open for a second
+// claimant. The rendered prompt must dispatch a bead carrying gc.root_bead_id
+// to exactly that bead before any molecule handling, forbid running or
+// choosing its siblings, and never assert unconditionally that formula steps
+// are not materialized — in the dispatch or in any later section.
+func TestPoolWorkerPromptDistinguishesGraphStepsFromLegacyMolecules(t *testing.T) {
+	prompt := renderCorePoolWorkerPrompt(t)
+
+	if loc := regexp.MustCompile(`(?i)steps (are|were) not materialized`).FindStringIndex(prompt); loc != nil {
+		t.Errorf("rendered pool-worker prompt says formula steps are not materialized, contradicting graph.v2 step beads: %q", prompt[loc[0]:loc[1]])
+	}
+
+	dispatch := normalizedPromptSection(t, prompt, poolWorkerDispatchHeading)
+	// The graph-step branch is checked first and wins over molecule_id.
+	requirePromptOrder(t, "dispatch", dispatch, "`gc.root_bead_id` is set", "`molecule_id` is set")
+	graphBranch := promptSpan(t, "dispatch", dispatch, "`gc.root_bead_id` is set", "`molecule_id` is set")
+	requirePromptPhrases(t, "graph-step branch", graphBranch,
+		"materialize every step as its own bead",
+		"Execute exactly this bead's description",
+		"Do not execute its sibling steps inline",
+		"do not use `gc bd mol current` to choose them",
+		"takes precedence over `molecule_id`",
+		"Closing a Bead",
+	)
+	// Expanded roots and latches are not worker work, but an unexpanded
+	// (root-only) workflow root is.
+	requirePromptPhrases(t, "dispatch", dispatch,
+		"`gc.workflow_expanded=true`",
+		"`gc.kind=scope`",
+		"`gc.kind=spec`",
+		"workflow-finalize",
+		"without `gc.workflow_expanded=true` is a root-only workflow and is ordinary work",
+	)
+
+	// A later section must not reintroduce an unconditional molecule rule.
+	molecules := normalizedPromptSection(t, prompt, "Molecules")
+	requirePromptPhrases(t, "Molecules", molecules,
+		"only when \"Which Work You Claimed\" sends you here",
+		"Never use it for a bead with `gc.root_bead_id`",
+	)
+	if strings.Contains(molecules, "If it contains `molecule_id`, your work is governed by that molecule's steps") {
+		t.Errorf("Molecules section still governs every bead with molecule_id, overriding the graph-step branch:\n%s", molecules)
+	}
+	howTo := normalizedPromptSection(t, prompt, "How to Work")
+	requirePromptPhrases(t, "How to Work", howTo, "\"Which Work You Claimed\"")
+	if strings.Contains(howTo, "If molecule exists") {
+		t.Errorf("How to Work still branches on molecule_id alone, bypassing the graph-step branch:\n%s", howTo)
+	}
+	exhaustion := normalizedPromptSection(t, prompt, "Context Exhaustion")
+	requirePromptPhrases(t, "Context Exhaustion", exhaustion, "gc hook --claim --drain-ack --json", "\"Which Work You Claimed\"")
+}
+
+// TestPoolWorkerPromptKeepsNonGraphExecutionPaths pins the supported
+// non-graph shapes the pool-worker prompt still serves (#8446): an attached
+// molecule_id is interpreted by reading the attached root, a materialized
+// in-session molecule keeps its per-step loop, a root-only formula (a
+// gc.kind=wisp root or an unexpanded workflow root, attached or claimed
+// directly) is executed from its formula definition, a zero-step recipe runs
+// its root description, and a plain bead runs its description — each with
+// the existing outcome contract. Missing formula identity is escalated, never
+// guessed.
+func TestPoolWorkerPromptKeepsNonGraphExecutionPaths(t *testing.T) {
+	prompt := renderCorePoolWorkerPrompt(t)
+	dispatch := normalizedPromptSection(t, prompt, poolWorkerDispatchHeading)
+
+	requirePromptOrder(t, "dispatch", dispatch,
+		"`gc.root_bead_id` is set",
+		"`molecule_id` is set",
+		"`gc.formula_name` is set",
+		"a plain bead",
+	)
+	moleculeBranch := promptSpan(t, "molecule_id branch", dispatch, "`molecule_id` is set", "`gc.formula_name` is set")
+	requirePromptPhrases(t, "molecule_id branch", moleculeBranch,
+		"`gc bd show <molecule-id>`",
+		"`gc.kind=wisp`",
+		"without `gc.workflow_expanded=true`",
+		"\"Root-Only Formulas\"",
+		"\"Molecules\"",
+		"stays your work item",
+		"never claimed as more work",
+	)
+	directBranch := promptSpan(t, "directly claimed root-only branch", dispatch, "`gc.formula_name` is set", "a plain bead")
+	requirePromptPhrases(t, "directly claimed root-only branch", directBranch, "\"Root-Only Formulas\"")
+	plainBranch := promptSpan(t, "plain-bead branch", dispatch, "a plain bead", "")
+	requirePromptPhrases(t, "plain-bead branch", plainBranch,
+		"Execute the work from its description",
+		"do not guess a formula",
+		"\"Escalation\"",
+	)
+
+	rootOnly := normalizedPromptSection(t, prompt, "Root-Only Formulas")
+	requirePromptPhrases(t, "Root-Only Formulas", rootOnly,
+		"`gc.kind=wisp`",
+		"without `gc.workflow_expanded=true`",
+		"exist only in the formula definition",
+		"gc formula show <formula-name>",
+		"`gc.formula_name`",
+		"If the formula has no steps, the root's description is the work",
+		"Do not create beads for the steps",
+		"Execute one step at a time. Verify completion. Move to next.",
+		"Do NOT skip ahead.",
+		"On crash or restart, re-read the formula steps and determine where you left off",
+		formulaFilesystemSearchGuidance,
+	)
+
+	molecules := normalizedPromptSection(t, prompt, "Molecules")
+	requirePromptPhrases(t, "Molecules", molecules,
+		"gc bd mol current <molecule-id>",
+		"gc bd show <step-id>",
+		"gc bd update <step-id> --set-metadata gc.outcome=pass",
+		"gc bd close <step-id> --reason",
+		"Do NOT skip steps.",
+	)
+
+	howTo := normalizedPromptSection(t, prompt, "How to Work")
+	requirePromptOrder(t, "How to Work", howTo,
+		"gc bd update <id> --set-metadata gc.outcome=pass",
+		"gc bd close <id> --reason",
+	)
+	requirePromptPhrases(t, "Your Tools", normalizedPromptSection(t, prompt, "Your Tools"), "gc formula show <formula-name>")
+}
+
+// TestPoolWorkerGraphRecheckMatchesGraphWorker pins what a pool worker does
+// after closing a workflow step (#8446): it looks for the next step through
+// `gc hook --claim --json` under the same bounded re-check policy the core
+// graph-worker prompt states, and only then acknowledges drain explicitly
+// with `gc runtime drain-ack`. The shared startup fragment must also make
+// clear that the drain acknowledgement belongs to the --drain-ack startup
+// command, not to a later claim without that flag.
+func TestPoolWorkerGraphRecheckMatchesGraphWorker(t *testing.T) {
+	prompt := renderCorePoolWorkerPrompt(t)
+
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("filepath.Abs(repo root): %v", err)
+	}
+	graphData, err := os.ReadFile(filepath.Join(repoRoot, "internal", "bootstrap", "packs", "core", "assets", "prompts", "graph-worker.md"))
+	if err != nil {
+		t.Fatalf("ReadFile(graph-worker.md): %v", err)
+	}
+	graphRecheck := normalizedPromptSection(t, normalizePromptWhitespace(string(graphData)), "Re-checking Before Drain")
+	// The policy text the two prompts must share verbatim.
+	sharedPolicy := []string{
+		"do NOT drain on the first empty answer. The workflow controller may need a few seconds to process control beads and unlock your next step.",
+		"one hook invocation per tool call",
+		"If you have re-checked fewer than three times, re-check once more in a new tool call.",
+	}
+	const loopEnd = "The wait between re-checks is the turn boundary itself, not a `sleep`."
+	loopPolicy := promptSpan(t, "graph-worker.md Re-checking Before Drain", graphRecheck,
+		"**Never wrap the claim in a `sleep`/retry loop inside one tool call.**", loopEnd) + loopEnd
+	sharedPolicy = append(sharedPolicy, loopPolicy)
+	requirePromptPhrases(t, "graph-worker.md Re-checking Before Drain", graphRecheck, sharedPolicy...)
+
+	after := normalizedPromptSection(t, prompt, "After a Workflow Step")
+	requirePromptPhrases(t, "pool-worker After a Workflow Step", after, sharedPolicy...)
+	requirePromptOrder(t, "pool-worker After a Workflow Step", after,
+		"gc hook --claim --json",
+		"has not acknowledged drain",
+		"\"action\":\"work\"",
+		"\"Which Work You Claimed\"",
+		"\"action\":\"drain\"",
+		"gc runtime drain-ack",
+	)
+	if strings.Contains(after, "--drain-ack --json") {
+		t.Errorf("After a Workflow Step re-checks with --drain-ack, which acknowledges drain on the first empty answer:\n%s", after)
+	}
+
+	howTo := normalizedPromptSection(t, prompt, "How to Work")
+	requirePromptOrder(t, "How to Work", howTo,
+		"gc bd close <id> --reason",
+		"If you closed a workflow step",
+		"\"After a Workflow Step\"",
+		"gc runtime drain-ack",
+	)
+
+	startup := normalizedPromptSection(t, prompt, "Startup Protocol")
+	requirePromptPhrases(t, "rendered Startup Protocol", startup,
+		"That acknowledgement belongs to this startup command and its `--drain-ack` flag.",
+		"A later `gc hook --claim --json` run without `--drain-ack` that answers `drain` has acknowledged nothing",
+	)
 }

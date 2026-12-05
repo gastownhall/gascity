@@ -17,7 +17,11 @@ gc hook --claim --drain-ack --json
 
 If the result action is `work`, read the returned `bead_id` with
 `gc bd show <id>`. If the result action is `drain`, the drain was
-acknowledged for you: your session is done — exit.
+acknowledged for you: your session is done — exit. That acknowledgement
+belongs to this startup command and its `--drain-ack` flag. A later
+`gc hook --claim --json` run without `--drain-ack` that answers `drain` has
+acknowledged nothing: it only reports that no work is ready, and your
+session is not done until you acknowledge drain as your instructions say.
 
 **Never look for your work with `gc bd list --assignee=<your alias>` or
 `gc bd ready`.** Pool work is invisible to those queries twice over: an
