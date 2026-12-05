@@ -87,3 +87,34 @@ func TestBD105WorkQueryResumesClaimedNoHistoryStep(t *testing.T) {
 		})
 	}
 }
+
+// TestBD105WorkQueryPrefersOwnedNoHistoryStepBehindGraphRoot mirrors
+// TestEffectiveWorkQueryPrefersOwnedInProgressStepWhenGraphRootSortsFirst on
+// the no-history plane: the session's first in-progress row is its graph.v2
+// workflow root and its owned step sorts behind it, both visible only with
+// --include-ephemeral. The query must serve the owned step — not the root,
+// not a ready bead. A fix that flags only the one-row read fails here: the
+// root is remembered as the anchor, but the candidates read behind it stays
+// plane-blind and the step is never seen.
+func TestBD105WorkQueryPrefersOwnedNoHistoryStepBehindGraphRoot(t *testing.T) {
+	root := `{"id":"workflow-root","status":"in_progress","assignee":"gc-sess-1","metadata":{"gc.kind":"workflow","gc.formula_contract":"graph.v2","gc.routed_to":"worker"}}`
+	step := `{"id":"owned-step","status":"in_progress","assignee":"gc-sess-1","metadata":{"gc.kind":"task","gc.root_bead_id":"workflow-root","gc.routed_to":"worker"}}`
+	a := &Agent{Name: "worker"}
+	res := runGeneratedQueryWithBD(t,
+		a.EffectiveWorkQueryFor(singleStoreTopology()),
+		workerSessionEnv(), fakeGCReadyFails,
+		planeSensitiveFakeBD("gc-sess-1", `[`+root+`]`, `[`+root+`,`+step+`]`))
+	if res.exit != 0 {
+		t.Fatalf("work_query exited %d (stderr=%q); a healthy store with a claimed step must not fail", res.exit, res.stderr)
+	}
+	ids := workQueryOutputIDs(t, res.stdout)
+	if !ids["owned-step"] {
+		t.Fatalf("work_query printed %q, want the owned step behind the graph root", res.stdout)
+	}
+	if ids["workflow-root"] {
+		t.Fatalf("work_query printed %q; the workflow root is the anchor, not servable work", res.stdout)
+	}
+	if ids["routed-bead"] {
+		t.Fatalf("work_query printed %q, which serves fresh routed work over a claim the session already holds", res.stdout)
+	}
+}
