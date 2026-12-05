@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -99,6 +102,9 @@ func TestFinishDirectCitySuspensionOutcomes(t *testing.T) {
 		{name: "missing socket", err: missingSocket},
 		{name: "bare not-exist", err: os.ErrNotExist},
 		{name: "stale socket refuses", err: refused},
+		{name: "unresponsive controller", err: controllerCommandError{op: "reading response", err: io.ErrUnexpectedEOF, unresponsive: true}, wantWarning: true},
+		{name: "unavailable controller", err: controllerCommandError{op: "connecting to controller", err: os.ErrDeadlineExceeded, unavailable: true}, wantWarning: true},
+		{name: "generic error", err: errors.New("sending command: broken pipe"), wantWarning: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			old := citySuspensionWakeHook
@@ -117,6 +123,13 @@ func TestFinishDirectCitySuspensionOutcomes(t *testing.T) {
 			}
 			if gotWarning := stderr.Len() != 0; gotWarning != tc.wantWarning {
 				t.Fatalf("stderr = %q, want warning=%t", stderr.String(), tc.wantWarning)
+			}
+			if tc.wantWarning {
+				for _, want := range []string{"gc suspend: city suspension saved, but waking the controller failed", tc.err.Error(), "gc reload"} {
+					if !strings.Contains(stderr.String(), want) {
+						t.Fatalf("stderr = %q, want it to contain %q", stderr.String(), want)
+					}
+				}
 			}
 		})
 	}
@@ -190,5 +203,40 @@ func TestCmdSuspendResumeWithoutControllerIsQuiet(t *testing.T) {
 				t.Fatalf("stderr = %q, want no wake warning without a listening controller", stderr.String())
 			}
 		})
+	}
+}
+
+// TestCmdSuspendWakeFailureWarns pins that a controller which accepts the wake
+// but never answers leaves the suspension saved and the command successful,
+// with a stderr warning naming the failure and gc reload; with --json, stdout
+// still carries only the success object.
+func TestCmdSuspendWakeFailureWarns(t *testing.T) {
+	t.Setenv("GC_NO_API", "1")
+	dir := newRealCityDir(t, "unresponsive")
+	// An empty reply closes the connection without answering.
+	startFakeUnixSocket(t, controllerSocketPath(dir), func(string) string { return "" })
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdSuspend([]string{dir}, true, &stdout, &stderr); code != 0 {
+		t.Fatalf("cmdSuspend code = %d; stderr: %s", code, stderr.String())
+	}
+	st, err := suspensionstate.Load(fsys.OSFS{}, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !suspensionstate.IsCitySuspended(st) {
+		t.Fatal("gc suspend did not record the suspension in runtime state")
+	}
+	for _, want := range []string{"waking the controller failed", "controller", "gc reload"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr = %q, want it to contain %q", stderr.String(), want)
+		}
+	}
+	var obj lifecycleActionJSON
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &obj); err != nil {
+		t.Fatalf("stdout = %q, want only the JSON success object: %v", stdout.String(), err)
+	}
+	if !obj.OK || obj.Action != "suspend" {
+		t.Fatalf("stdout JSON = %+v, want an ok suspend object", obj)
 	}
 }
