@@ -100,6 +100,7 @@ func TestDecideDriftAction(t *testing.T) {
 			flags:         driftFlags{DryRun: true, NoAutoRestart: true},
 			wantDryRun:    true,
 			wantBinaryBit: true,
+			wantRefusal:   refusalNoAutoRestart,
 		},
 		{
 			name:         "kill-switch + no drift",
@@ -131,6 +132,7 @@ func TestDecideDriftAction(t *testing.T) {
 			flags:         driftFlags{KillSwitchActive: true, DryRun: true},
 			wantDryRun:    true,
 			wantBinaryBit: true,
+			wantRefusal:   refusalKillSwitch,
 		},
 		{
 			name:         "other cities + no drift",
@@ -200,6 +202,15 @@ func TestDecideDriftAction(t *testing.T) {
 			wantError:     true,
 			wantBinaryBit: true,
 			wantRefusal:   refusalKillSwitch,
+		},
+		{
+			name:          "--dry-run + other cities + drift (reports the refusal)",
+			localBuildID:  localID,
+			supervisorID:  driftedID,
+			flags:         driftFlags{DryRun: true, OtherCities: []string{"a (/a)"}},
+			wantDryRun:    true,
+			wantBinaryBit: true,
+			wantRefusal:   refusalSharedSupervisor,
 		},
 	}
 
@@ -831,16 +842,16 @@ func TestSpawnDetachedSupervisorScrubsSessionIdentity(t *testing.T) {
 	}
 }
 
-// registerOtherDriftCity registers a city other than the drift-check target
-// in the isolated GC_HOME registry and returns its path.
-func registerOtherDriftCity(t *testing.T, name, cityToml string) string {
+// registerOtherDriftCity registers a city named "production", other than the
+// drift-check target, in the isolated GC_HOME registry and returns its path.
+func registerOtherDriftCity(t *testing.T, cityToml string) string {
 	t.Helper()
 	dir := t.TempDir()
 	if cityToml != "" {
 		writeCityToml(t, dir, cityToml)
 	}
-	if err := supervisor.NewRegistry(supervisor.RegistryPath()).Register(dir, name); err != nil {
-		t.Fatalf("registering city %s: %v", name, err)
+	if err := supervisor.NewRegistry(supervisor.RegistryPath()).Register(dir, "production"); err != nil {
+		t.Fatalf("registering city production: %v", err)
 	}
 	return dir
 }
@@ -875,7 +886,7 @@ func TestRunStartDriftCheck_DoesNotCycleSupervisorServingOtherCities(t *testing.
 	t.Cleanup(func() { dryRunMode, noAutoRestartMode = oldDry, oldNoAR })
 
 	// A production city, unrelated to the target, lives under the supervisor.
-	productionCity := registerOtherDriftCity(t, "production", "")
+	productionCity := registerOtherDriftCity(t, "")
 	killed, spawned, systemctl := countingRestartHelpers(t)
 
 	var stdout, stderr bytes.Buffer
@@ -965,7 +976,7 @@ func TestRunStartDriftCheck_AllowSupervisorRestartRestartsSharedSupervisor(t *te
 	dryRunMode, noAutoRestartMode, allowSupervisorRestart = false, false, true
 	t.Cleanup(func() { dryRunMode, noAutoRestartMode, allowSupervisorRestart = oldDry, oldNoAR, oldAllow })
 
-	registerOtherDriftCity(t, "production", "")
+	registerOtherDriftCity(t, "")
 	killed, spawned, _ := countingRestartHelpers(t)
 
 	var stdout, stderr bytes.Buffer
@@ -994,7 +1005,7 @@ func TestRunStartDriftCheck_OtherCityKillSwitchBlocksAllowedRestart(t *testing.T
 	dryRunMode, noAutoRestartMode, allowSupervisorRestart = false, false, true
 	t.Cleanup(func() { dryRunMode, noAutoRestartMode, allowSupervisorRestart = oldDry, oldNoAR, oldAllow })
 
-	productionCity := registerOtherDriftCity(t, "production",
+	productionCity := registerOtherDriftCity(t,
 		"[workspace]\nname = \"production\"\n\n[daemon]\nauto_restart_on_drift = false\n")
 	restartHelpersHook = func() restartHelpers {
 		fail := func(what string) { t.Fatalf("restart helper %s called despite city production's kill switch", what) }
@@ -1019,5 +1030,38 @@ func TestRunStartDriftCheck_OtherCityKillSwitchBlocksAllowedRestart(t *testing.T
 	}
 	if got := len(loadDriftRestartHistory(driftRestartHistoryPath())); got != 0 {
 		t.Errorf("drift restart history entries = %d, want 0: a refused restart must not spend the loop-guard budget", got)
+	}
+}
+
+// TestRunStartDriftCheck_DryRunReportsSharedSupervisorRefusal pins that
+// --dry-run with drift and other registered cities says a real run would
+// refuse, lists the cities a restart would cycle, and acts on nothing.
+func TestRunStartDriftCheck_DryRunReportsSharedSupervisorRefusal(t *testing.T) {
+	cityPath, setCommit := driftCheckEnv(t, "old-build-id")
+	setCommit("new-build-id")
+
+	oldDry, oldNoAR := dryRunMode, noAutoRestartMode
+	dryRunMode, noAutoRestartMode = true, false
+	t.Cleanup(func() { dryRunMode, noAutoRestartMode = oldDry, oldNoAR })
+
+	productionCity := registerOtherDriftCity(t, "")
+	killed, spawned, systemctl := countingRestartHelpers(t)
+
+	var stdout, stderr bytes.Buffer
+	exitCode, cont := runStartDriftCheck(cityPath, &stdout, &stderr)
+	if exitCode != 0 || cont {
+		t.Fatalf("runStartDriftCheck = (%d, %v), want (0, false) on --dry-run", exitCode, cont)
+	}
+	if *killed != 0 || *spawned != 0 || *systemctl != 0 {
+		t.Fatalf("--dry-run restarted the supervisor (kill=%d spawn=%d systemctl=%d)", *killed, *spawned, *systemctl)
+	}
+	out := stdout.String()
+	for _, want := range []string{"Drift detected:", "would refuse", "production", productionCity, "--dry-run"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "(would auto-restart; --dry-run)") {
+		t.Errorf("stdout claims a real run would auto-restart:\n%s", out)
 	}
 }
