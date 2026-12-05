@@ -2326,12 +2326,23 @@ func (cr *CityRuntime) runOrderTrackingSweepWatchdog(cfg *config.City, now time.
 	}
 }
 
-// orderRunInFlight reports whether the live order dispatcher is still running
-// the dispatch that owns tracking bead trackingID. The orders lane owns cr.od,
-// so callers hold its passMu.
+// orderRunInFlight reports whether a dispatcher the controller still holds is
+// running the dispatch that owns tracking bead trackingID: the live one, or a
+// retired one whose drain timed out on a reload or rescan. A rebuild drains
+// the outgoing dispatcher first, so these hold every dispatch this process can
+// still be running, and nothing has to be carried across the rebuild. The
+// orders lane owns cr.od and cr.retiredOrderDispatchers, so callers hold its
+// passMu.
 func (cr *CityRuntime) orderRunInFlight(trackingID string) bool {
-	od, ok := cr.od.(*memoryOrderDispatcher)
-	return ok && od.runInFlight(trackingID)
+	if od, ok := cr.od.(*memoryOrderDispatcher); ok && od.runInFlight(trackingID) {
+		return true
+	}
+	for _, retired := range cr.retiredOrderDispatchers {
+		if od, ok := retired.(*memoryOrderDispatcher); ok && od.runInFlight(trackingID) {
+			return true
+		}
+	}
+	return false
 }
 
 // scheduleOrderSweepWatchdogNotClosed sets when the stale watchdog next reads
