@@ -239,3 +239,23 @@ func TestDoctorWarnsOnLegacyPinWithNoHold(t *testing.T) {
 		t.Errorf("held city: message = %q, want no deprecation: the hold needs legacy", r.Message)
 	}
 }
+
+// TestDoctorAliasWithNoHoldHintsV2 pins AC-3: a deprecated alias (off,
+// auto, require) on a city v2 can run keeps its alias warning but its fix
+// is the removal hint — setting legacy is the one direction the retirement
+// closes — not set legacy.
+func TestDoctorAliasWithNoHoldHintsV2(t *testing.T) {
+	for _, spelling := range []string{"off", "auto", "require"} {
+		cfg := v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = spelling })
+		r := newSessionReconcilerDoctorCheck(cfg, noEnv).Run(&doctor.CheckContext{})
+		if r.Status != doctor.StatusWarning {
+			t.Errorf("%s: status = %v (%s), want warning", spelling, r.Status, r.Message)
+		}
+		if !strings.Contains(r.Message, "is a deprecated alias for legacy") {
+			t.Errorf("%s: message = %q, want the alias warning", spelling, r.Message)
+		}
+		if r.FixHint != legacyPinRemovalHint {
+			t.Errorf("%s: fix hint = %q, want %q", spelling, r.FixHint, legacyPinRemovalHint)
+		}
+	}
+}

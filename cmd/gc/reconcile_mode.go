@@ -360,16 +360,20 @@ func (c *sessionReconcilerDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.Che
 	// reconciler (legacyHolds). Listed only under legacy — an error above
 	// forces mode to legacy, so a refused explicit v2 still sees its holds —
 	// while a city running v2 has none by construction. A pin no hold needs
-	// is pure lag: warn, with the removal hint (aliases get AC-3's spelling).
+	// is pure lag: warn, with the removal hint; an alias keeps its own
+	// warning and takes the same hint, since setting legacy is the one
+	// direction the retirement closes.
 	if mode == reconcilerLegacy {
 		holds := legacyHolds(c.cfg, cityPathOf(ctx), c.lookupEnv)
 		for _, h := range holds {
 			r.Details = append(r.Details, "legacy hold "+h.ID+": "+h.Reason)
 		}
-		if err == nil && len(holds) == 0 && !alias && res.Reason == reconcilerExplicit {
-			r.Status = doctor.StatusWarning
-			r.Message += " is deprecated and will be removed, and nothing in this config needs it"
+		if err == nil && len(holds) == 0 {
 			r.FixHint = legacyPinRemovalHint
+			if !alias && res.Reason == reconcilerExplicit {
+				r.Status = doctor.StatusWarning
+				r.Message += " is deprecated and will be removed, and nothing in this config needs it"
+			}
 		}
 	}
 	if mode == reconcilerV2 && ctx != nil && ctx.CityPath != "" && c.queryPass != nil {
