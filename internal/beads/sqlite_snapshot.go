@@ -10,6 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // VacuumSQLiteInto writes an exact copy of the SQLite database at src to dst
@@ -49,19 +52,9 @@ func VacuumSQLiteInto(ctx context.Context, src, dst string) error {
 func SQLiteIntegrityCheck(ctx context.Context, path string) error {
 	var problems []string
 	err := withImmutableSQLite(path, func(db *sql.DB) error {
-		rows, err := db.QueryContext(ctx, "PRAGMA integrity_check")
-		if err != nil {
-			return err
-		}
-		defer rows.Close() //nolint:errcheck // read-only cursor
-		for rows.Next() {
-			var line string
-			if err := rows.Scan(&line); err != nil {
-				return err
-			}
-			problems = append(problems, line)
-		}
-		return rows.Err()
+		var err error
+		problems, err = sqlitePragmaRows(ctx, db, "PRAGMA integrity_check")
+		return err
 	})
 	if err != nil {
 		return fmt.Errorf("integrity check: %w", err)
@@ -73,6 +66,91 @@ func SQLiteIntegrityCheck(ctx context.Context, path string) error {
 		return fmt.Errorf("integrity check of %s: no answer", path)
 	}
 	return fmt.Errorf("integrity check of %s failed: %s", path, strings.Join(problems, "; "))
+}
+
+// sqlitePragmaRows runs one PRAGMA that answers rows and collects every line
+// it answers, so integrity_check and quick_check share one collector.
+func sqlitePragmaRows(ctx context.Context, db *sql.DB, pragma string) ([]string, error) {
+	rows, err := db.QueryContext(ctx, pragma)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close() //nolint:errcheck // read-only cursor
+	var lines []string
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			return nil, err
+		}
+		lines = append(lines, line)
+	}
+	return lines, rows.Err()
+}
+
+// ErrSQLiteCorrupt is SQLiteQuickCheck's refusal when the database it was
+// asked about is corrupt: its pages, or the header that names them, answered
+// as damage rather than as a database.
+var ErrSQLiteCorrupt = errors.New("sqlite database is corrupt")
+
+// SQLiteQuickCheck runs PRAGMA quick_check(1) on the database at path and
+// returns ErrSQLiteCorrupt when it reports damage, stopping at the first
+// finding.
+//
+// It reads every page — O(size of the database) — and never writes and never
+// checkpoints: one mode=ro connection over the snapshot source DSN, so it
+// reads a live WAL database through its WAL, beside a writer, and leaves the
+// database file and its -wal byte-for-byte unchanged. Unlike
+// SQLiteIntegrityCheck it does not open immutable, which would ignore the WAL
+// of a database another process is serving; and mmap is off, so a damaged
+// page is an error rather than a SIGBUS.
+//
+// A missing file is an error wrapping fs.ErrNotExist — never corruption —
+// and nothing is created. A busy database, a permission fault, an I/O error
+// or a canceled context is returned wrapped with context and is NOT
+// corruption: only a quick_check finding, or an open or query error whose
+// primary SQLite result code is CORRUPT or NOTADB, answers ErrSQLiteCorrupt.
+func SQLiteQuickCheck(ctx context.Context, path string) error {
+	if _, err := os.Stat(path); err != nil {
+		return fmt.Errorf("checking %s: %w", path, err)
+	}
+	db, err := sql.Open("sqlite", sqliteSnapshotSourceDSN(path))
+	if err != nil {
+		return fmt.Errorf("checking %s: %w", path, err)
+	}
+	defer db.Close() //nolint:errcheck // read-only handle
+	db.SetMaxOpenConns(1)
+	lines, err := sqlitePragmaRows(ctx, db, "PRAGMA quick_check(1)")
+	if err != nil {
+		if sqlitePrimaryCodeIs(err, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB) {
+			return fmt.Errorf("%w: opening or reading %s: %w", ErrSQLiteCorrupt, path, err)
+		}
+		return fmt.Errorf("checking %s: %w", path, err)
+	}
+	switch {
+	case len(lines) == 1 && lines[0] == "ok":
+		return nil
+	case len(lines) == 0:
+		return fmt.Errorf("checking %s: PRAGMA quick_check answered nothing", path)
+	default:
+		return fmt.Errorf("%w: PRAGMA quick_check of %s: %s", ErrSQLiteCorrupt, path, strings.Join(lines, "; "))
+	}
+}
+
+// sqlitePrimaryCodeIs reports whether err is a driver error whose primary
+// SQLite result code — the low 8 bits, below the extended-code flags — is one
+// of codes. The driver types its errors; no message text is matched.
+func sqlitePrimaryCodeIs(err error, codes ...int) bool {
+	var serr *sqlite.Error
+	if !errors.As(err, &serr) {
+		return false
+	}
+	primary := serr.Code() & 0xff
+	for _, code := range codes {
+		if primary == code {
+			return true
+		}
+	}
+	return false
 }
 
 // sqliteSnapshotSourceDSN is the read-only DSN a snapshot reads its source
