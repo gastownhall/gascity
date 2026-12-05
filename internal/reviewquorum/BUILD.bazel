@@ -6,6 +6,7 @@ go_library(
         "classify.go",
         "finalize.go",
         "mutations.go",
+        "scope.go",
         "types.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/reviewquorum",

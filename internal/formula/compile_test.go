@@ -1192,6 +1192,7 @@ func TestCompileReviewQuorumCoreFormula(t *testing.T) {
 				"lane_id",
 				"provider",
 				"model",
+				"scope",
 				"verdict",
 				"findings_count",
 				"evidence",
@@ -1213,53 +1214,34 @@ func TestCompileReviewQuorumCoreFormula(t *testing.T) {
 					t.Fatalf("%s description missing success metadata-boundary instruction %q", step.ID, required)
 				}
 			}
-			if !strings.Contains(step.Description, "{{base_ref}}") {
-				t.Fatalf("%s description missing base_ref prompt placeholder", step.ID)
+			for _, required := range []string{
+				"`git diff --name-only -z --no-renames {{base_ref}} {{head_ref}} --`",
+				"without any path arguments",
+				"`git_diff`",
+				"`{{base_ref}}..{{head_ref}}`",
+				"runtime restricts repository writes",
+				"staged and unstaged patch digests",
+				"untracked-file content digests",
+				"`git for-each-ref`",
+			} {
+				if !strings.Contains(step.Description, required) {
+					t.Fatalf("%s description missing pinned diff instruction %q", step.ID, required)
+				}
+			}
+			for _, variable := range []string{"{{base_ref}}", "{{head_ref}}", "{{review_paths}}"} {
+				if !strings.Contains(step.Description, variable) {
+					t.Fatalf("%s description missing scope placeholder %s", step.ID, variable)
+				}
 			}
 		}
 	}
 	if got, want := strings.Join(reviewerLanes, ","), "{{lane_one_id}},{{lane_two_id}}"; got != want {
 		t.Fatalf("reviewer lanes = %q, want %q", got, want)
 	}
-	var synthesisPrompts int
-	for _, step := range parsed.Steps {
-		if step.Metadata["gc.review_quorum_role"] != "synthesis" {
-			continue
-		}
-		synthesisPrompts++
-		for _, required := range []string{
-			"subject",
-			"base_ref",
-			"lanes",
-			"verdict",
-			"summary",
-			"findings_count",
-			"findings",
-			"evidence",
-			"usage",
-			"read_only_enforcement",
-			"mutations_delta",
-			"failure_class",
-			"failure_reason",
-			"lane=<lane_id> reason=<stable_reason>",
-		} {
-			if !strings.Contains(step.Description, required) {
-				t.Fatalf("%s description missing synthesis contract key %q", step.ID, required)
-			}
-		}
-		for _, required := range []string{
-			"Do not set `gc.failure_class`",
-			"retry-control metadata",
-		} {
-			if !strings.Contains(step.Description, required) {
-				t.Fatalf("%s description missing success metadata-boundary instruction %q", step.ID, required)
-			}
-		}
-	}
-	if synthesisPrompts != 1 {
-		t.Fatalf("synthesis prompt count = %d, want 1", synthesisPrompts)
-	}
 	for _, name := range []string{
+		"base_ref",
+		"head_ref",
+		"review_paths",
 		"lane_one_id",
 		"lane_one_provider",
 		"lane_one_model",
@@ -1268,15 +1250,17 @@ func TestCompileReviewQuorumCoreFormula(t *testing.T) {
 		"lane_two_provider",
 		"lane_two_model",
 		"lane_two_target",
-		"synthesis_target",
 	} {
-		if !parsed.Vars[name].Required {
+		if parsed.Vars[name] == nil || !parsed.Vars[name].Required {
 			t.Fatalf("%s required = false, want true", name)
 		}
 	}
 
 	recipe, err := Compile(context.Background(), "mol-review-quorum", []string{searchDir}, map[string]string{
 		"subject":           "PR-123",
+		"base_ref":          strings.Repeat("a", 40),
+		"head_ref":          strings.Repeat("b", 40),
+		"review_paths":      `["a.go","path with spaces/b.go"]`,
 		"lane_one_id":       "primary",
 		"lane_one_provider": "provider-a",
 		"lane_one_model":    "model-a",
@@ -1285,7 +1269,6 @@ func TestCompileReviewQuorumCoreFormula(t *testing.T) {
 		"lane_two_provider": "provider-b",
 		"lane_two_model":    "model-b",
 		"lane_two_target":   "target-b",
-		"synthesis_target":  "custom-review-synthesis",
 	})
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
@@ -1331,16 +1314,23 @@ func TestCompileReviewQuorumCoreFormula(t *testing.T) {
 		t.Fatal("synthesis step missing")
 	}
 	if got := synthesis.Metadata["gc.output_json"]; got != "" {
-		t.Fatalf("synthesis gc.output_json = %q, want empty until worker writes JSON", got)
+		t.Fatalf("synthesis gc.output_json = %q, want empty until controller writes JSON", got)
 	}
 	if got := synthesis.Metadata["gc.output_json_schema"]; got != "review-quorum.summary.v1" {
 		t.Fatalf("synthesis gc.output_json_schema = %q, want review-quorum.summary.v1", got)
 	}
-	if got := synthesis.Metadata["gc.run_target"]; got != "{{synthesis_target}}" {
-		t.Fatalf("synthesis gc.run_target = %q, want {{synthesis_target}}", got)
+	if got := synthesis.Metadata[beadmeta.KindMetadataKey]; got != "review-quorum-finalize" {
+		t.Fatalf("synthesis kind = %q, want review-quorum-finalize", got)
+	}
+	if got := synthesis.Metadata[beadmeta.RunTargetMetadataKey]; got != "" {
+		t.Fatalf("synthesis has a worker target %q", got)
+	}
+	finalizer := recipe.StepByID("mol-review-quorum.workflow-finalize")
+	if finalizer == nil || !hasBlockingRecipeDep(recipe.Deps, finalizer.ID, synthesis.ID) {
+		t.Fatal("workflow finalizer must wait on validated synthesis")
 	}
 	for _, dep := range []string{"mol-review-quorum.review-lane-one", "mol-review-quorum.review-lane-two"} {
-		if !hasRecipeDep(recipe.Deps, synthesis.ID, dep, "blocks") {
+		if !hasBlockingRecipeDep(recipe.Deps, synthesis.ID, dep) {
 			t.Fatalf("synthesis missing blocks dep on %s", dep)
 		}
 	}

@@ -228,6 +228,11 @@ func cloneLaneOutputs(outputs []LaneOutput) []LaneOutput {
 }
 
 func cloneLaneOutput(output LaneOutput) LaneOutput {
+	if output.Scope != nil {
+		scope := *output.Scope
+		scope.Paths = append([]string(nil), scope.Paths...)
+		output.Scope = &scope
+	}
 	output.Findings = cloneFindings(output.Findings)
 	output.Evidence = cloneEvidence(output.Evidence)
 	output.Usage = cloneUsage(output.Usage)
