@@ -236,3 +236,76 @@ func TestStoreIdentityHoldProbesRecordedPortWhenStateIsStale(t *testing.T) {
 		t.Fatalf("identity probe port = %q, want the recorded port %d", probedPort, port)
 	}
 }
+
+// TestStoreIdentityHoldFailsOpenWhenRecordedPortIsVacantOrProbesError is AC-6
+// of the #7294 fix: the stale-state fallback must not manufacture a hold.
+// When nothing listens on the recorded port there is no squatter to name and
+// the probe must not run at all; when the probe runs on a live listener but
+// errors, the gate fails open exactly like the live-path probe does.
+func TestStoreIdentityHoldFailsOpenWhenRecordedPortIsVacantOrProbesError(t *testing.T) {
+	t.Run("vacant recorded port skips the probe", func(t *testing.T) {
+		scrubManagedDoltGateEnv(t)
+		cityPath := t.TempDir()
+		layout, err := resolveManagedDoltRuntimeLayout(cityPath)
+		if err != nil {
+			t.Fatalf("resolveManagedDoltRuntimeLayout: %v", err)
+		}
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		if err := ln.Close(); err != nil {
+			t.Fatalf("close listener: %v", err)
+		}
+		writeStaleProviderDoltState(t, cityPath, layout.DataDir, port)
+
+		restore := managedDoltServingDataDirFn
+		t.Cleanup(func() { managedDoltServingDataDirFn = restore })
+		probed := false
+		managedDoltServingDataDirFn = func(_ context.Context, _ string) (string, error) {
+			probed = true
+			return "/some/other/dolt", nil
+		}
+
+		if storeIdentityHold(context.Background(), cityPath, true, nil) {
+			t.Fatal("storeIdentityHold on a vacant recorded port = true, want false (nothing is squatting)")
+		}
+		if probed {
+			t.Fatal("identity probe ran against a vacant recorded port; the TCP gate should have stopped it")
+		}
+	})
+
+	t.Run("probe error on the recorded port fails open", func(t *testing.T) {
+		scrubManagedDoltGateEnv(t)
+		cityPath := t.TempDir()
+		layout, err := resolveManagedDoltRuntimeLayout(cityPath)
+		if err != nil {
+			t.Fatalf("resolveManagedDoltRuntimeLayout: %v", err)
+		}
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		port := ln.Addr().(*net.TCPAddr).Port
+		writeStaleProviderDoltState(t, cityPath, layout.DataDir, port)
+
+		restore := managedDoltServingDataDirFn
+		t.Cleanup(func() { managedDoltServingDataDirFn = restore })
+		var probedPort string
+		managedDoltServingDataDirFn = func(_ context.Context, port string) (string, error) {
+			probedPort = port
+			return "", errors.New("connection refused")
+		}
+
+		if storeIdentityHold(context.Background(), cityPath, true, nil) {
+			t.Fatal("storeIdentityHold with a failing probe on the recorded port = true, want false (fail open)")
+		}
+		if probedPort != strconv.Itoa(port) {
+			t.Fatalf("identity probe port = %q, want the recorded port %d (the listener gates it through)", probedPort, port)
+		}
+	})
+}
