@@ -145,6 +145,115 @@ func TestRuntimeShUsesPortResolve(t *testing.T) {
 	assertScriptSourcesPortResolveOnce(t, filepath.Join(root, "assets", "scripts", "runtime.sh"))
 }
 
+// writeStaleRuntimeStateCity creates a city whose dolt-state.json records
+// running:true with an already-reaped pid, port 42534 and the city's managed
+// data dir — the state a crashed managed server leaves behind (#7294).
+func writeStaleRuntimeStateCity(t *testing.T) (cityPath string, deadPID int) {
+	t.Helper()
+	cityPath = t.TempDir()
+	stateDir := filepath.Join(cityPath, ".gc", "runtime", "packs", "dolt")
+	dataDir := filepath.Join(cityPath, ".beads", "dolt")
+	scriptsDir := filepath.Join(cityPath, ".gc", "scripts")
+	for _, dir := range []string{stateDir, dataDir, scriptsDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	dead := exec.Command("true")
+	if err := dead.Run(); err != nil {
+		t.Fatalf("run short-lived process: %v", err)
+	}
+	deadPID = dead.Process.Pid
+	state := fmt.Sprintf(`{"running":true,"pid":%d,"port":42534,"data_dir":%q,"started_at":"2026-10-07T04:14:28Z"}`, deadPID, dataDir)
+	if err := os.WriteFile(filepath.Join(stateDir, "dolt-state.json"), []byte(state), 0o644); err != nil {
+		t.Fatalf("write stale state: %v", err)
+	}
+	return cityPath, deadPID
+}
+
+// TestDoltStartReachesProviderOnStaleRunningState pins gastownhall/gascity#7294
+// root cause 2: after the managed server dies, dolt-state.json still says
+// running:true with the dead pid. `gc dolt start` is the operator's recovery
+// command, so it must still delegate to the provider's start op (which handles
+// stale state) instead of exiting 78 while sourcing runtime.sh.
+func TestDoltStartReachesProviderOnStaleRunningState(t *testing.T) {
+	root := repoRoot(t)
+	cityPath := t.TempDir()
+	stateDir := filepath.Join(cityPath, ".gc", "runtime", "packs", "dolt")
+	dataDir := filepath.Join(cityPath, ".beads", "dolt")
+	scriptsDir := filepath.Join(cityPath, ".gc", "scripts")
+	for _, dir := range []string{stateDir, dataDir, scriptsDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	dead := exec.Command("true")
+	if err := dead.Run(); err != nil {
+		t.Fatalf("run short-lived process: %v", err)
+	}
+	deadPID := dead.Process.Pid
+	state := fmt.Sprintf(`{"running":true,"pid":%d,"port":42534,"data_dir":%q,"started_at":"2026-10-07T04:14:28Z"}`, deadPID, dataDir)
+	if err := os.WriteFile(filepath.Join(stateDir, "dolt-state.json"), []byte(state), 0o644); err != nil {
+		t.Fatalf("write stale state: %v", err)
+	}
+
+	seen := filepath.Join(cityPath, "provider-calls.log")
+	writeExecutable(t, filepath.Join(scriptsDir, "gc-beads-bd.sh"),
+		"#!/bin/sh\nprintf '%s\\n' \"$1\" >> '"+seen+"'\n")
+
+	cmd := exec.Command("sh", filepath.Join(root, "commands", "start", "run.sh"))
+	cmd.Env = append(filteredEnv("GC_CITY_PATH", "GC_PACK_DIR", "GC_DOLT_HOST", "GC_DOLT_PORT", "GC_DOLT_STATE_FILE", "GC_DOLT_DATA_DIR", "PATH"),
+		"GC_CITY_PATH="+cityPath,
+		"GC_PACK_DIR="+root,
+		"PATH="+os.Getenv("PATH"),
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("gc dolt start on stale running:true state (dead pid %d) failed: %v\n%s", deadPID, err, out)
+	}
+	if got := strings.TrimSpace(readFileOrEmpty(t, seen)); got != "start" {
+		t.Fatalf("provider calls = %q, want %q\n%s", got, "start", out)
+	}
+}
+
+// TestDoltStartDelegatesWhenRuntimeStateIsStale is AC-1 of the #7294 fix:
+// gc dolt start opts into handling stale managed state itself, so on a stale
+// running:true record with no GC_DOLT_PORT it reaches gc-beads-bd start with
+// the no-limit journal-restore timeout and exits with the provider's status
+// instead of dying in runtime.sh's source-time port resolution.
+func TestDoltStartDelegatesWhenRuntimeStateIsStale(t *testing.T) {
+	root := repoRoot(t)
+	cityPath, deadPID := writeStaleRuntimeStateCity(t)
+
+	seen := filepath.Join(cityPath, "provider-calls.log")
+	writeExecutable(t, filepath.Join(cityPath, ".gc", "scripts", "gc-beads-bd.sh"),
+		"#!/bin/sh\nprintf '%s %s\\n' \"$1\" \"${GC_DOLT_JOURNAL_RESTORE_TIMEOUT_SECONDS-unset}\" >> '"+seen+"'\nexit 3\n")
+
+	cmd := exec.Command("sh", filepath.Join(root, "commands", "start", "run.sh"))
+	cmd.Env = append(filteredEnv("GC_CITY_PATH", "GC_PACK_DIR", "GC_DOLT_HOST", "GC_DOLT_PORT", "GC_DOLT_STATE_FILE", "GC_DOLT_DATA_DIR", "PATH"),
+		"GC_CITY_PATH="+cityPath,
+		"GC_PACK_DIR="+root,
+		"PATH="+os.Getenv("PATH"),
+	)
+	out, err := cmd.CombinedOutput()
+	exitErr := &exec.ExitError{}
+	if errors.As(err, &exitErr) {
+		if exitErr.ExitCode() != 3 {
+			t.Fatalf("gc dolt start on stale state (dead pid %d) exited %d, want the provider's status 3\n%s", deadPID, exitErr.ExitCode(), out)
+		}
+	} else {
+		t.Fatalf("gc dolt start on stale running:true state (dead pid %d) failed: %v\n%s", deadPID, err, out)
+	}
+	if got := strings.TrimSpace(readFileOrEmpty(t, seen)); got != "start 0" {
+		t.Fatalf("provider calls = %q, want %q\n%s", got, "start 0", out)
+	}
+	if strings.Contains(string(out), "cannot resolve runtime port") {
+		t.Fatalf("gc dolt start printed the fatal port-resolution error on stale state:\n%s", out)
+	}
+}
+
 type portResolveCase struct {
 	stateFile           string
 	providerStateFile   string

@@ -375,6 +375,42 @@ managed_runtime_port() (
   printf '%s\n' "$port"
 )
 
+# managed_runtime_recorded_port prints the port DOLT_STATE_FILE records, or
+# DOLT_PROVIDER_STATE_FILE's when GC_DOLT_STATE_FILE does not pin the state
+# file — the same file order resolve_dolt_port_or_die consults — as a
+# last-known-endpoint hint. Unlike managed_runtime_live_state it ignores
+# running and pid: after the managed server dies, the record still names the
+# port it served, and a command that handles stale state itself can report
+# against that endpoint. The record's data_dir must match DOLT_DATA_DIR and
+# the port must be an integer in 1-65535; a missing or corrupt file, a
+# foreign data_dir or an invalid port prints nothing. The hint is read-only:
+# no state is written here, and .beads/dolt-server.port is never consulted.
+managed_runtime_recorded_port() (
+  set -- "$DOLT_STATE_FILE"
+  if [ -z "${GC_DOLT_STATE_FILE:-}" ]; then
+    set -- "$@" "$DOLT_PROVIDER_STATE_FILE"
+  fi
+  for state_file in "$@"; do
+    [ -f "$state_file" ] || continue
+    data_dir=$(read_runtime_state_string "$state_file" data_dir)
+    [ -n "$data_dir" ] || continue
+    same_path "$data_dir" "$DOLT_DATA_DIR" || continue
+    port=$(read_runtime_state_number "$state_file" port)
+    case "$port" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    # A TCP port is at most five digits; anything longer is corruption, not
+    # an endpoint, and would overflow the numeric tests below.
+    [ "${#port}" -le 5 ] || continue
+    if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+      continue
+    fi
+    printf '%s\n' "$port"
+    return 0
+  done
+  return 0
+)
+
 # managed_runtime_server_pid PORT prints the PID of the managed server
 # holding a LISTEN socket on PORT. Its candidates are the pids of the state
 # files port resolution consults, in its order — DOLT_STATE_FILE, then
@@ -429,10 +465,23 @@ if bd_owns_proxied_scope; then
   GC_DOLT_PORT=""
 else
   GC_DOLT_SCOPE_BD_PROXIED=0
-  # Resolve GC_DOLT_PORT. The shared helper prefers validated live managed
-  # runtime state over stale inherited env, then falls back to GC_DOLT_PORT as
-  # an operator seed, and exits 78 if neither yields a port.
-  GC_DOLT_PORT=$(resolve_dolt_port_or_die "$DOLT_STATE_FILE" "$DOLT_PROVIDER_STATE_FILE" "$DOLT_DATA_DIR" "$GC_CITY_PATH") || exit $?
+  if [ "${GC_DOLT_STALE_STATE_HANDLED:-0}" = "1" ]; then
+    # This command handles stale managed state itself, the same opt-in
+    # pattern as GC_DOLT_PROXIED_HANDLED. resolve_dolt_port_or_die still
+    # runs, but inside a command-substitution subshell whose exit 78 only
+    # ends the subshell (its stderr is discarded): precedence is unchanged —
+    # a validated live endpoint or an operator GC_DOLT_PORT seed still wins —
+    # and a stale record's port is exposed as GC_DOLT_RECORDED_PORT for
+    # commands that report against the last-known endpoint (#7294).
+    GC_DOLT_PORT=$(resolve_dolt_port_or_die "$DOLT_STATE_FILE" "$DOLT_PROVIDER_STATE_FILE" "$DOLT_DATA_DIR" "$GC_CITY_PATH" 2>/dev/null) || GC_DOLT_PORT=""
+    GC_DOLT_RECORDED_PORT=""
+    [ -n "$GC_DOLT_PORT" ] || GC_DOLT_RECORDED_PORT=$(managed_runtime_recorded_port)
+  else
+    # Resolve GC_DOLT_PORT. The shared helper prefers validated live managed
+    # runtime state over stale inherited env, then falls back to GC_DOLT_PORT as
+    # an operator seed, and exits 78 if neither yields a port.
+    GC_DOLT_PORT=$(resolve_dolt_port_or_die "$DOLT_STATE_FILE" "$DOLT_PROVIDER_STATE_FILE" "$DOLT_DATA_DIR" "$GC_CITY_PATH") || exit $?
+  fi
 fi
 
 . "${GC_PACK_DIR:-${PACK_DIR:-${GC_SYSTEM_PACKS_DIR:-$GC_CITY_PATH/.gc/system/packs}/dolt}}/assets/scripts/_bounded.sh"

@@ -11,6 +11,11 @@ set -e
 
 : "${GC_CITY_PATH:?GC_CITY_PATH must be set}"
 PACK_DIR="${GC_PACK_DIR:-$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)}"
+# gc-beads-bd start handles stale managed state itself (existing-managed,
+# chooseManagedDoltPort), so this command opts out of runtime.sh's fatal
+# source-time port resolution: on a stale running:true record with no
+# GC_DOLT_PORT seed, the provider picks the port instead of exit 78 (#7294).
+GC_DOLT_STALE_STATE_HANDLED=1
 . "$PACK_DIR/assets/scripts/runtime.sh"
 
 if [ ! -x "$GC_BEADS_BD_SCRIPT" ]; then
