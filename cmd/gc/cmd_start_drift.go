@@ -26,7 +26,9 @@ import (
 // The remaining fields describe the other cities a restart of the shared
 // machine-wide supervisor would cycle. OtherCities names every other
 // registered city; TenantsUnknown means the registry could not be read, so
-// the set of affected cities is unknown. AllowSharedRestart is the
+// the set of affected cities is unknown. OtherKillSwitches names the other
+// cities whose own `[daemon].auto_restart_on_drift = false` kill switch
+// forbids the restart. AllowSharedRestart is the
 // `--allow-supervisor-restart` flag, which permits restarting a supervisor
 // that serves other cities.
 type driftFlags struct {
@@ -34,6 +36,7 @@ type driftFlags struct {
 	NoAutoRestart      bool
 	KillSwitchActive   bool
 	OtherCities        []string
+	OtherKillSwitches  []string
 	TenantsUnknown     bool
 	AllowSharedRestart bool
 }
@@ -64,7 +67,7 @@ func driftRestartRefusal(flags driftFlags) driftRefusal {
 	switch {
 	case flags.NoAutoRestart:
 		return refusalNoAutoRestart
-	case flags.KillSwitchActive:
+	case flags.KillSwitchActive || len(flags.OtherKillSwitches) > 0:
 		return refusalKillSwitch
 	case flags.TenantsUnknown:
 		return refusalTenantsUnknown
@@ -348,7 +351,7 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 	if detectGCBinaryDrift(localGCBinaryIdentity(), status) {
 		// Only a drifted supervisor can be restarted, so the other cities
 		// it serves are read only once drift is known.
-		flags.OtherCities, tenantsErr = driftRestartTenants(cityPath)
+		flags.OtherCities, flags.OtherKillSwitches, tenantsErr = driftRestartTenants(cityPath)
 		flags.TenantsUnknown = tenantsErr != nil
 	}
 	res := decideDriftAction(localGCBinaryIdentity(), status, nil, flags)
@@ -510,17 +513,22 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 }
 
 // driftRestartTenants lists, as "name (path)", the registered cities other
-// than cityPath that a restart of the shared supervisor would cycle.
-func driftRestartTenants(cityPath string) ([]string, error) {
+// than cityPath that a restart of the shared supervisor would cycle, and the
+// subset whose [daemon].auto_restart_on_drift kill switch forbids it.
+func driftRestartTenants(cityPath string) (cities, killSwitches []string, err error) {
 	others, err := otherRegisteredCities(cityPath)
 	if err != nil {
-		return nil, fmt.Errorf("reading the city registry: %w", err)
+		return nil, nil, fmt.Errorf("reading the city registry: %w", err)
 	}
-	cities := make([]string, 0, len(others))
+	cities = make([]string, 0, len(others))
 	for _, e := range others {
-		cities = append(cities, fmt.Sprintf("%s (%s)", e.EffectiveName(), e.Path))
+		label := fmt.Sprintf("%s (%s)", e.EffectiveName(), e.Path)
+		cities = append(cities, label)
+		if !readDaemonAutoRestart(e.Path) {
+			killSwitches = append(killSwitches, label)
+		}
 	}
-	return cities, nil
+	return cities, killSwitches, nil
 }
 
 // printDriftRefusal writes the operator-facing error for a drift restart
@@ -530,7 +538,16 @@ func printDriftRefusal(w io.Writer, refusal driftRefusal, flags driftFlags, tena
 	guidance := supervisorRestartGuidance()
 	switch refusal {
 	case refusalKillSwitch:
-		fmt.Fprintf(w, "error: supervisor binary drift; auto-restart disabled by [daemon].auto_restart_on_drift in city.toml. Restart manually with '%s'.\n", guidance) //nolint:errcheck // best-effort stderr
+		if flags.KillSwitchActive {
+			fmt.Fprintf(w, "error: supervisor binary drift; auto-restart disabled by [daemon].auto_restart_on_drift in city.toml. Restart manually with '%s'.\n", guidance) //nolint:errcheck // best-effort stderr
+		}
+		if len(flags.OtherKillSwitches) > 0 {
+			fmt.Fprintln(w, "error: supervisor binary drift; auto-restart disabled by [daemon].auto_restart_on_drift = false in the city.toml of other cities the shared supervisor serves:") //nolint:errcheck // best-effort stderr
+			for _, city := range flags.OtherKillSwitches {
+				fmt.Fprintf(w, "  - %s\n", city) //nolint:errcheck // best-effort stderr
+			}
+			fmt.Fprintf(w, "Restart manually with '%s'.\n", guidance) //nolint:errcheck // best-effort stderr
+		}
 	case refusalTenantsUnknown:
 		fmt.Fprintf(w, "error: supervisor binary drift; cannot tell which other cities the shared supervisor serves (%v), so it will not be restarted from a city-scoped command. Restart it explicitly with '%s'.\n", tenantsErr, guidance) //nolint:errcheck // best-effort stderr
 	case refusalSharedSupervisor:
