@@ -3624,12 +3624,19 @@ flatten_database() {
         # from the snapshot to the current HEAD.
         autoclear_flatten_head=$(compact_marker_value "$quarantine_dir" "$db" flatten_head || true)
         autoclear_proven=0
+        autoclear_refusal="preservation proof did not confirm drift is confined to content-preserved, verified tables"
         if [ -n "$autoclear_flatten_head" ]; then
           autoclear_pre_reset_head=$(compact_marker_value "$quarantine_dir" "$db" flatten_pre_reset_head || true)
-          if autoclear_proof_base=$(resolve_flatten_proof_base "$db" "$autoclear_preflight_head" "$autoclear_pre_reset_head" "$autoclear_diff_from") && \
-             autoclear_current_head=$(head_commit "$db") && [ -n "$autoclear_current_head" ] && \
-             commit_is_ancestor "$db" "$autoclear_flatten_head" "$autoclear_current_head" && \
-             flatten_window_preserved "$db" "$autoclear_proof_base" "$autoclear_flatten_head"; then
+          autoclear_current_head=""
+          if ! autoclear_proof_base=$(resolve_flatten_proof_base "$db" "$autoclear_preflight_head" "$autoclear_pre_reset_head" "$autoclear_diff_from"); then
+            autoclear_refusal="recorded pre-reset HEAD=${autoclear_pre_reset_head:-<empty>} does not provably descend from snapshot HEAD=${autoclear_preflight_head:-<empty>}"
+          elif ! autoclear_current_head=$(head_commit "$db") || [ -z "$autoclear_current_head" ]; then
+            autoclear_refusal="current HEAD probe failed"
+          elif ! commit_is_ancestor "$db" "$autoclear_flatten_head" "$autoclear_current_head"; then
+            autoclear_refusal="flatten_HEAD=$autoclear_flatten_head is not provably an ancestor of current HEAD=$autoclear_current_head"
+          elif ! flatten_window_preserved "$db" "$autoclear_proof_base" "$autoclear_flatten_head"; then
+            autoclear_refusal="flatten window DOLT_DIFF_STAT($autoclear_proof_base..$autoclear_flatten_head) shows a deleted or modified row or its probe failed"
+          else
             autoclear_proven=1
             autoclear_proof="flatten window DOLT_DIFF_STAT($autoclear_proof_base..$autoclear_flatten_head) has no deleted or modified rows in table(s) [${flatten_window_tables:-}] and flatten_HEAD=$autoclear_flatten_head is an ancestor of current HEAD=$autoclear_current_head"
           fi
@@ -3653,8 +3660,8 @@ flatten_database() {
           # drop it so it stops holding the orphaned pre-flatten graph.
           unpin_preflight_evidence "$db"
         else
-          printf 'compact: db=%s cannot auto-clear integrity quarantine marker — preservation proof did not confirm drift is confined to content-preserved, verified tables (reason=%s)\n' \
-            "$db" "${quarantine_reason:-<unknown>}" >&2
+          printf 'compact: db=%s cannot auto-clear integrity quarantine marker — %s (reason=%s)\n' \
+            "$db" "$autoclear_refusal" "${quarantine_reason:-<unknown>}" >&2
           report_existing_quarantine "$db"
           return 1
         fi
