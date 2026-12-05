@@ -752,3 +752,77 @@ func TestEnsureManagedDoltProjectIDAtTargetIgnoresAmbientUserOnManagedServer(t *
 		t.Fatalf("database project_id = %q, want p-real", report.ProjectID)
 	}
 }
+
+// writeBdBoundScope writes a scope bd bound to a direct external server: the
+// endpoint, and the account when user is not empty, live only in metadata.json.
+func writeBdBoundScope(t *testing.T, scopeRoot, port, user string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(scopeRoot, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	meta := map[string]any{
+		"database": "dolt", "backend": "dolt", "dolt_mode": "server", "dolt_database": "hq",
+		"dolt_server_host": "127.0.0.1", "dolt_server_port": json.Number(port),
+	}
+	if user != "" {
+		meta["dolt_server_user"] = user
+	}
+	encoded, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scopeRoot, ".beads", "config.yaml"), []byte("issue_prefix: gc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scopeRoot, ".beads", "metadata.json"), append(encoded, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ensure-project-id with no --port resolves the scope from the binding bd
+// persisted, which is where the account lives for a scope bd owns. It connects
+// as that account, with the password the scope keeps, when nothing in the
+// process environment names either.
+func TestEnsureProjectIDCmdUsesAccountBdRecordedInBinding(t *testing.T) {
+	port, cleanup := startCityUserDoltServer(t)
+	defer cleanup()
+	city := t.TempDir()
+	writeBdBoundScope(t, city, port, "cityuser")
+	writeScopeDoltPassword(t, city, "citypass")
+
+	var stdout, stderr bytes.Buffer
+	cmd := newEnsureProjectIDCmd(&stdout, &stderr)
+	cmd.SetArgs([]string{
+		"--city", city,
+		"--metadata", filepath.Join(city, ".beads", "metadata.json"),
+		"--database", "hq",
+	})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("ensure-project-id from the persisted binding: %v\nstderr: %s", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "p-real") {
+		t.Fatalf("ensure-project-id output = %q, want the database's p-real", stdout.String())
+	}
+}
+
+// A binding that records no account is still read as root.
+func TestEnsureProjectIDCmdFallsBackToRootWithoutRecordedAccount(t *testing.T) {
+	port, cleanup := startCityUserDoltServer(t)
+	defer cleanup()
+	city := t.TempDir()
+	writeBdBoundScope(t, city, port, "")
+
+	var stdout, stderr bytes.Buffer
+	cmd := newEnsureProjectIDCmd(&stdout, &stderr)
+	cmd.SetArgs([]string{
+		"--city", city,
+		"--metadata", filepath.Join(city, ".beads", "metadata.json"),
+		"--database", "hq",
+	})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("ensure-project-id from a binding without an account: %v\nstderr: %s", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "p-real") {
+		t.Fatalf("ensure-project-id output = %q, want the database's p-real", stdout.String())
+	}
+}
