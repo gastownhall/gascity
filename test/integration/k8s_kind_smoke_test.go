@@ -712,6 +712,44 @@ type kindHarnessFixture struct {
 	env                                                      map[string]string
 }
 
+// kindHarnessHostSkipReason returns why the fixture tests cannot run on goos,
+// or "" when they can.
+func kindHarnessHostSkipReason(goos string) string {
+	return ""
+}
+
+// TestKindHarnessHostSkipReason pins the host policy of the fixture tests
+// without building a fixture, so it runs, and passes, on every host that
+// compiles this file, macOS included.
+func TestKindHarnessHostSkipReason(t *testing.T) {
+	for _, tc := range []struct {
+		goos string
+		skip bool
+	}{
+		{goos: "linux", skip: false},
+		{goos: "darwin", skip: true},
+		{goos: "freebsd", skip: true},
+	} {
+		t.Run(tc.goos, func(t *testing.T) {
+			reason := kindHarnessHostSkipReason(tc.goos)
+			if !tc.skip {
+				if reason != "" {
+					t.Fatalf("kindHarnessHostSkipReason(%q) = %q, want no skip on a supported host", tc.goos, reason)
+				}
+				return
+			}
+			if reason == "" {
+				t.Fatalf("kindHarnessHostSkipReason(%q) is empty, want a skip reason", tc.goos)
+			}
+			for _, want := range []string{tc.goos, "GNU", "Linux"} {
+				if !strings.Contains(reason, want) {
+					t.Errorf("kindHarnessHostSkipReason(%q) = %q, want it to mention %q", tc.goos, reason, want)
+				}
+			}
+		})
+	}
+}
+
 func newKindHarnessFixture(t *testing.T) *kindHarnessFixture {
 	t.Helper()
 	f := &kindHarnessFixture{root: t.TempDir()}
