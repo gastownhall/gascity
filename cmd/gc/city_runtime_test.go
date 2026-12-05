@@ -3087,6 +3087,80 @@ func TestOrderTrackingSweepWatchdogClosesTrackingOfAFinishedDispatch(t *testing.
 	}
 }
 
+// TestOrderTrackingSweepWatchdogInFlightSkipDoesNotSpendCloseBudget pins that
+// the watchdog skips running dispatches' beads before it counts its close
+// budget: a full budget of them read ahead of an abandoned bead must not starve
+// that bead's recovery.
+func TestOrderTrackingSweepWatchdogInFlightSkipDoesNotSpendCloseBudget(t *testing.T) {
+	for _, pass := range staleWatchdogPasses {
+		t.Run(pass.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			od := buildOrderDispatcherFromListExec([]orders.Order{longExecOrder()}, store, nil, nil, nil)
+			if od == nil {
+				t.Fatal("expected non-nil dispatcher")
+			}
+			mem := od.(*memoryOrderDispatcher)
+			running := make([]string, 0, orderTrackingSweepCloseBudget)
+			for i := range orderTrackingSweepCloseBudget {
+				b, err := store.Create(beads.Bead{
+					Title:     fmt.Sprintf("order:running-%d", i),
+					Labels:    []string{fmt.Sprintf("order-run:running-%d", i), labelOrderTracking},
+					Ephemeral: true,
+				})
+				if err != nil {
+					t.Fatalf("Create(running-%d): %v", i, err)
+				}
+				mem.addInflight(b.ID)
+				running = append(running, b.ID)
+			}
+			t.Cleanup(func() {
+				for _, id := range running {
+					mem.doneInflight(id)
+				}
+			})
+			abandoned, err := store.Create(beads.Bead{
+				Title:     "order:abandoned",
+				Labels:    []string{"order-run:abandoned", labelOrderTracking},
+				Ephemeral: true,
+			})
+			if err != nil {
+				t.Fatalf("Create(abandoned): %v", err)
+			}
+
+			now := time.Now().Add(orderTrackingSweepWatchdogStaleAfter + time.Second)
+			listed, err := pass.read.runs(orders.NewStore(beads.OrdersStore{Store: store}), now.Add(-orderTrackingSweepWatchdogStaleAfter))
+			if err != nil {
+				t.Fatalf("listing stale runs: %v", err)
+			}
+			if len(listed) != orderTrackingSweepCloseBudget+1 || listed[len(listed)-1].ID != abandoned.ID {
+				t.Fatalf("stale runs = %v, want the %d running beads read ahead of %s", listed, orderTrackingSweepCloseBudget, abandoned.ID)
+			}
+
+			cr := &CityRuntime{
+				cityName:            "test-city",
+				cfg:                 &config.City{Workspace: config.Workspace{Name: "test-city"}},
+				standaloneCityStore: store,
+				stdout:              io.Discard,
+				stderr:              io.Discard,
+				logPrefix:           "gc test",
+				od:                  od,
+			}
+			runStaleWatchdogPass(cr, pass.read, now)
+
+			got, err := store.Get(abandoned.ID)
+			if err != nil {
+				t.Fatalf("Get(%s): %v", abandoned.ID, err)
+			}
+			if got.Status != "closed" {
+				t.Errorf("abandoned tracking bead %s = %q after the watchdog pass, want closed", abandoned.ID, got.Status)
+			}
+			for _, id := range running {
+				requireTrackingNotSwept(t, store, id, "after the watchdog pass")
+			}
+		})
+	}
+}
+
 func TestOrderTrackingSweepWatchdogAllowsSweepOrderToCleanStaleTracking(t *testing.T) {
 	store := beads.NewMemStore()
 	sweepTracking, err := store.Create(beads.Bead{
