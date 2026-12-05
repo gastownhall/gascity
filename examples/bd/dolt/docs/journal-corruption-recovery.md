@@ -422,7 +422,9 @@ rig, so you usually do not run it by hand. Run it yourself when:
 - bd ran against the restored store before `gc start`, for example after only `gc dolt start`.
 - `gc start` warned `pending bd schema migrations for '<db>' were not applied (remote-backed
   scope; ...)`. bd refuses to migrate a remote-backed database on its own.
-- bd is older than 1.0.5, where `gc start` skips the migration with a warning.
+
+bd older than 1.0.5 has no `bd migrate schema`; `gc start` skips the step with a warning on
+those versions. Upgrade bd to 1.0.5 or newer, then run the commands below.
 
 ```bash
 # The managed server must be up, as it is during gc start. Do not run this between
