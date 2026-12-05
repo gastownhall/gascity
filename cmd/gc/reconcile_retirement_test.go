@@ -289,3 +289,23 @@ func TestDoctorWarnsOnLegacyPinWithNoHold(t *testing.T) {
 		})
 	}
 }
+
+// TestDoctorAliasWithNoHoldHintsV2 pins the alias fix for a city nothing
+// holds on legacy: each alias (off, auto, require) still warns that it is a
+// deprecated alias for legacy, and the fix drops the key or names v2 rather
+// than steering the operator into a silent "legacy" pin.
+func TestDoctorAliasWithNoHoldHintsV2(t *testing.T) {
+	for _, alias := range []string{"off", "auto", "require"} {
+		t.Run(alias, func(t *testing.T) {
+			cfg := v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = alias })
+			r := newSessionReconcilerDoctorCheck(cfg, noEnv).Run(&doctor.CheckContext{})
+			wantMsg := `[daemon] session_reconciler = "` + alias + `" is a deprecated alias for legacy; session reconciler: legacy (set by [daemon] session_reconciler)`
+			if r.Status != doctor.StatusWarning || !strings.HasPrefix(r.Message, wantMsg) {
+				t.Errorf("doctor = %v %q, want WARN starting %q", r.Status, r.Message, wantMsg)
+			}
+			if r.FixHint != wantLegacyPinFixHint {
+				t.Errorf("fix hint = %q, want %q", r.FixHint, wantLegacyPinFixHint)
+			}
+		})
+	}
+}

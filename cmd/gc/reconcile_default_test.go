@@ -330,7 +330,7 @@ func TestDoctorSessionReconcilerReportsTheResolution(t *testing.T) {
 			cfg:     v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "auto" }),
 			status:  doctor.StatusWarning,
 			message: []string{`[daemon] session_reconciler = "auto" is a deprecated alias for legacy; session reconciler: legacy (set by [daemon] session_reconciler)`},
-			fix:     `set session_reconciler = "legacy"`,
+			fix:     `remove session_reconciler (v2 is the default) or set session_reconciler = "v2"`,
 		},
 		{
 			name:    "default v2 with ignored keys",
