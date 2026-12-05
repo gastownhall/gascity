@@ -210,6 +210,13 @@ func TestArmCloseDecides(t *testing.T) {
 			},
 		},
 		{name: "an undesired pool row under a user hold keeps its slot (§12.2 #27)", liveness: livenessGone, desired: desireDrain, drain: drainOrphaned, meta: []string{"state", "asleep", "sleep_intent", "user-hold"}},
+		// #8364's canonical singleton holder parked by a city stop, under an
+		// unexpired user hold: the row the demand revival targets is still a
+		// held row — a KeepsSlot disposition is not slot-freeable, and a
+		// deliberate hold refuses the orphan close — so nothing retires the
+		// identity while the operator's hold stands.
+		{name: "a city-stopped canonical holder under a user hold frees no slot (#8364)", liveness: livenessGone, desired: desireSleep, meta: []string{"state", "asleep", "sleep_reason", "city-stop", "slept_at", at(-time.Hour), "sleep_intent", "user-hold", "held_until", at(time.Hour), "agent_name", "worker", "pool_slot", ""}},
+		{name: "a city-stopped canonical holder under a user hold is never orphan-closed (#8364)", liveness: livenessGone, desired: desireDrain, drain: drainOrphaned, meta: []string{"state", "asleep", "sleep_reason", "city-stop", "slept_at", at(-time.Hour), "sleep_intent", "user-hold", "held_until", at(time.Hour), "agent_name", "worker", "pool_slot", ""}},
 		{name: "an undesired pool row under a wait hold keeps its slot", liveness: livenessGone, desired: desireDrain, drain: drainOrphaned, meta: []string{"state", "asleep", "wait_hold", "w-1"}},
 		{name: "an undesired pool row under a quarantine keeps its slot", liveness: livenessGone, desired: desireDrain, drain: drainOrphaned, meta: []string{"state", "asleep", "quarantined_until", at(time.Hour)}},
 		{name: "an undesired pool row under a hold timer keeps its slot", liveness: livenessGone, desired: desireDrain, drain: drainOrphaned, meta: []string{"state", "suspended", "held_until", at(time.Hour)}},

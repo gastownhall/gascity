@@ -150,6 +150,12 @@ type AwakeSessionBead struct {
 	// controller starts the explicit wakes the wake verdict
 	// (wakeWillNotStart) does not refuse on agent or rig.
 	ExplicitWakeStartable bool
+	// CanonicalCityStopHolder is true for a canonical singleton pool's
+	// freeable city-stop sleeper that identifies as its agent's canonical
+	// identity (persistentCanonicalCityStopHolderInfo): the pool's only
+	// seat, which a fresh create of that identity cannot replace while the
+	// row stays open, so the scaled pass wakes it in place.
+	CanonicalCityStopHolder bool
 }
 
 // AwakeWorkBead represents a work bead with an assignee.
@@ -419,6 +425,25 @@ func computeAwakeSetKeyed(input AwakeInput, keyBy awakeKey) map[string]AwakeDeci
 			desired[key(bead)] = "scaled:creating"
 			filled++
 		}
+		// A canonical singleton pool's city-stop sleeper is the pool's only
+		// seat: demand left unfilled wakes it in place, since a fresh create
+		// of its identity is refused while it stays open.
+		for _, bead := range cityStopPoolBeads(input.SessionBeads, template) {
+			if filled >= count {
+				break
+			}
+			if !bead.CanonicalCityStopHolder || minActiveHardBlocked(bead, input.Now) {
+				continue
+			}
+			if _, already := desired[key(bead)]; already {
+				continue
+			}
+			if sessionHasAssignedWork(input.workIndex.candidates(input.WorkBeads, input.NamedSessions, bead), input.NamedSessions, bead) {
+				continue
+			}
+			desired[key(bead)] = "scaled:city-stop"
+			filled++
+		}
 	}
 
 	// WorkSet: defense-in-depth wake signal from work_query.
@@ -676,11 +701,17 @@ func computeAwakeSetKeyed(input AwakeInput, keyBy awakeKey) map[string]AwakeDeci
 		// specific session, so an idle window that predates it (e.g. from a
 		// supervisor-restart re-projection) must not silently cancel it. See
 		// #5739.
+		//
+		// A canonical singleton pool's city-stop revival ("scaled:city-stop")
+		// is exempt as the min-active revival is: its idle reference predates
+		// the stop, and re-sleeping it would leave the pool's only seat down
+		// while its demand waits.
 		agent, hasAgent := lookupAgent(bead.Template)
 		holdsClaimedWork := hasAgent && !agent.Suspended && sessionHasClaimedInProgressWork(input.workIndex.candidates(input.WorkBeads, input.NamedSessions, bead), input.NamedSessions, bead)
 		if decision.ShouldWake && !input.AttachedSessions[name] && !input.PendingSessions[name] && !bead.Pinned && !holdsClaimedWork && !bead.IdleSince.IsZero() &&
 			!isAlwaysNamedSession(input.NamedSessions, bead) &&
 			desired[name] != "assigned-work" && desired[name] != "min-active" &&
+			desired[name] != "scaled:city-stop" &&
 			desired[name] != "reset-pending" &&
 			desired[name] != "named-demand" && desired[name] != "routed-demand" &&
 			desired[name] != "work-query" && desired[name] != "explicit-wake" &&

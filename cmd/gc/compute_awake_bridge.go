@@ -254,6 +254,9 @@ func newAwakeInputFromSnapshot(
 		}
 		bead.ExplicitWakeStartable = bead.ExplicitWake &&
 			sessionAgentCanStart(findSessionAgentByTemplate(cfg, bead.Template), agentSuspended)
+		// Resolve the agent the way the session was built so a rig-stamped
+		// copy of a generic scope="rig" pool still projects its holder flag.
+		bead.CanonicalCityStopHolder = persistentCanonicalCityStopHolderInfo(findSessionAgentByTemplate(cfg, bead.Template), info, clk)
 		bead.HeldUntil = lifecycle.HeldUntil
 		bead.QuarantinedUntil = lifecycle.QuarantinedUntil
 		bead.CreatedAt = info.CreatedAt
