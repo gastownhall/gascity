@@ -287,11 +287,12 @@ pack's `docs/journal-corruption-recovery.md`).
    bd list --json --limit 1
    ```
 
-   A restored store lacks bd's clone-local tables. `gc start` normally
-   recreates them by running `bd migrate schema`. If `bd list` reports
-   `table not found: leases`, run `gc bd migrate schema` with the managed
-   server up (not between `gc stop` and `gc start`). `Schema already at v<N>`
-   is the expected output when nothing is missing. A remote-backed scope is
+   A restored store lacks bd's clone-local tables. `gc start` does not
+   migrate a restored database; it prints a `bd schema:` notice (also
+   `gc doctor --check bd-schema`). Run `gc bd migrate schema` after
+   `gc start`; `bd list` reports `table not found: leases` until you do.
+   `Schema already at v<N>` is the expected output when nothing is missing.
+   A remote-backed scope is
    refused; see "Step 4 (after a fresh clone)" in the dolt pack's
    `docs/journal-corruption-recovery.md` before going further.
 

@@ -848,6 +848,7 @@ func TestDoltRecoveryDocsCarryDataDirAndSchemaRules(t *testing.T) {
 			"gc bd migrate schema",
 			"Schema already at v<N>",
 			"remote-backed",
+			"gc doctor --check bd-schema",
 		},
 		"docs/troubleshooting/dolt-bloat-recovery.md": {
 			"outside the Dolt data directory",
@@ -859,6 +860,7 @@ func TestDoltRecoveryDocsCarryDataDirAndSchemaRules(t *testing.T) {
 			"outside `<data_dir>`",
 			"gc bd migrate schema",
 			"table not found: leases",
+			"journal-corruption-recovery.md",
 		},
 	}
 	for rel, phrases := range required {

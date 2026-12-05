@@ -281,12 +281,12 @@ database by hand.
 > `compaction: flatten history` commit, and re-apply them after the re-clone.
 > The `compacted_from_head` commit itself is gone after the full GC.
 
-A re-cloned database lacks bd's clone-local tables. `gc start` recreates them
-by running `bd migrate schema`. If `gc bd list` still reports
-`table not found: leases`, or the start warns that the migration was not
-applied to a remote-backed scope, run `gc bd migrate schema` with the server
-running. bd refuses to migrate a remote-backed database on its own, so ask
-whoever owns the remote which clone does it. The
+A re-cloned database lacks bd's clone-local tables. `gc start` does not
+migrate an existing database; it prints a `bd schema:` notice naming the
+command to run. With the server running, run `gc bd migrate schema` (until you
+do, `gc bd list` reports `table not found: leases`). bd refuses to migrate a
+remote-backed database on its own; if it does, ask whoever owns the remote
+which clone migrates. The
 [journal corruption runbook](https://github.com/gastownhall/gascity/blob/main/examples/bd/dolt/docs/journal-corruption-recovery.md)
 covers the full sequence.
 

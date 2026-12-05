@@ -159,8 +159,8 @@ gc bd backup init <backup_url>
 
 ```bash
 # 5. Start the city and verify
-#    (gc start finishes bd's schema migrations; if bd still reports
-#    "table not found: leases", see "Step 4 (after a fresh clone)")
+#    (after a restore, gc start prints a `bd schema:` notice instead of migrating;
+#    run gc bd migrate schema — see "Step 4 (after a fresh clone)")
 gc start
 gc dolt status
 gc doctor
@@ -416,20 +416,20 @@ clone-local tables bd keeps out of Dolt history (they are dolt-ignored). bd's or
 does not recreate them. The symptom is `table not found: leases` from `gc bd list`, and the
 supervisor cannot load session beads.
 
-`bd migrate schema` recreates them. `gc start` (Step 5) already runs it for the city and every
-rig, so you usually do not run it by hand. Run it yourself when:
+`bd migrate schema` recreates the tables. `gc start` runs it only on a database it creates
+itself. A restored or re-cloned database already exists, so `gc start` leaves its schema
+alone. Instead it prints a `bd schema: <scope> database "<db>" ... is at schema ...` notice
+that names the command to run (`gc bd --city <city> [--rig <rig>] migrate schema`), and
+`gc doctor --check bd-schema` lists the same gap. After any restore or clone, run
+`gc bd migrate schema` once per scope.
 
-- bd ran against the restored store before `gc start`, for example after only `gc dolt start`.
-- `gc start` warned `pending bd schema migrations for '<db>' were not applied (remote-backed
-  scope; ...)`. bd refuses to migrate a remote-backed database on its own.
-
-bd older than 1.0.5 has no `bd migrate schema`; `gc start` skips the step with a warning on
-those versions. Upgrade bd to 1.0.5 or newer, then run the commands below.
+bd older than 1.0.5 has no `bd migrate schema`: the command does not exist there. Upgrade bd
+to 1.0.5 or newer, then run the commands below.
 
 ```bash
-# The managed server must be up, as it is during gc start. Do not run this between
-# gc stop and gc start.
-gc dolt start
+# Run this after gc start, while the managed server is up. If the city is still
+# stopped, bring the server up with gc dolt restart: gc dolt start cannot find a
+# stopped server's port.
 gc bd migrate schema            # city scope
 gc bd --rig <rig> migrate schema   # a rig scope, one per rig
 ```
