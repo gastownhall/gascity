@@ -39,3 +39,24 @@ func TestACPHandshakeStartError_ProcessExitTempFailIsCapacity(t *testing.T) {
 		}
 	}
 }
+
+// An ACP launcher that exits 81 before the handshake completes postpones only
+// its own session: a typed postponement, never capacity.
+func TestACPHandshakeStartError_ProcessExit81IsPostponed(t *testing.T) {
+	hsErr := errors.New("connection closed during initialize")
+
+	err := acpHandshakeStartError("worker", hsErr, runtime.ExitCodeStartPostponed, "waiting for lease\n")
+	if !runtime.IsStartPostponed(err) || runtime.IsProviderCapacity(err) {
+		t.Fatalf("exit 81 = %v, want a postponement that is not capacity", err)
+	}
+	var postponed *runtime.StartPostponedError
+	if !errors.As(err, &postponed) || postponed.ExitCode != runtime.ExitCodeStartPostponed {
+		t.Fatalf("StartPostponedError = %+v, want ExitCode 81", postponed)
+	}
+	if !errors.Is(err, hsErr) || !strings.Contains(err.Error(), "agent stderr:\nwaiting for lease") {
+		t.Fatalf("exit 81 = %q, want the handshake cause and stderr preserved", err)
+	}
+	if err := acpHandshakeStartError("worker", hsErr, -1, ""); runtime.IsStartPostponed(err) {
+		t.Fatalf("signaled = %v, want the plain handshake error", err)
+	}
+}

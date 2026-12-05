@@ -77,6 +77,7 @@ var startOutcomeClassification = map[string]startOutcomeClass{
 	"stale_async_start":             {reason: "post-attempt: an async start whose prepared state went stale"},
 	"commit_unavailable":            {reason: "post-attempt: the async start's commit phase passed its bound or was refused (SESSION-RUNTIME-035)"},
 	"capacity_refused":              {reason: "post-attempt: the endpoint refused a start that was attempted"},
+	"start_postponed":               {reason: "post-attempt: the session's launch command postponed a start that was attempted"},
 	"circuit_metadata_failed":       {reason: "post-attempt: the breaker's restart accounting failed (clause c: it writes)"},
 	"failed":                        {reason: "post-attempt: the start or its runtime record failed"},
 	"metadata_batch_failed":         {reason: "post-attempt: the start commit's metadata write failed"},
