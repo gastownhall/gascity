@@ -298,3 +298,37 @@ func TestSupervisorServiceEnvKeepsShellRoutingWithoutDurableOnlyCredentials(t *t
 		}
 	})
 }
+
+// TestSupervisorServiceEnvPersistsExplicitShellRouting pins AC-4: a routing
+// name listed in GC_SUPERVISOR_ENV persists with the shell value and source
+// GC_SUPERVISOR_ENV, while the prefix's other shell routing names are still
+// withheld.
+func TestSupervisorServiceEnvPersistsExplicitShellRouting(t *testing.T) {
+	isolateSupervisorRoutingEnv(t)
+	setIncidentEnv(t)
+	t.Setenv("GC_SUPERVISOR_ENV", "ANTHROPIC_BASE_URL")
+
+	data, err := buildSupervisorServiceData()
+	if err != nil {
+		t.Fatalf("buildSupervisorServiceData: %v", err)
+	}
+	got := supervisorServiceEnvByName(data.ExtraEnv)
+	want := supervisorServiceEnvVar{Name: "ANTHROPIC_BASE_URL", Value: "shell-anthropic_base_url", Source: supervisorEnvSourceExplicit}
+	if got["ANTHROPIC_BASE_URL"] != want {
+		t.Errorf("ExtraEnv[ANTHROPIC_BASE_URL] = %+v, want %+v", got["ANTHROPIC_BASE_URL"], want)
+	}
+	if src := got["ANTHROPIC_AUTH_TOKEN"].Source; src != supervisorEnvSourceSecretsFile {
+		t.Errorf("ExtraEnv[ANTHROPIC_AUTH_TOKEN].Source = %v, want %v", src, supervisorEnvSourceSecretsFile)
+	}
+	if v, ok := got["ANTHROPIC_MODEL"]; ok {
+		t.Errorf("ExtraEnv persisted withheld ANTHROPIC_MODEL=%q", v.Value)
+	}
+	wantWithheld := []supervisorWithheldEnv{{
+		Prefix:            "ANTHROPIC_",
+		Dropped:           []string{"ANTHROPIC_MODEL"},
+		CredentialSources: []supervisorEnvSource{supervisorEnvSourceSecretsFile},
+	}}
+	if !reflect.DeepEqual(data.WithheldEnv, wantWithheld) {
+		t.Fatalf("WithheldEnv = %+v, want %+v", data.WithheldEnv, wantWithheld)
+	}
+}
