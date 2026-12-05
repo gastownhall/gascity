@@ -1191,7 +1191,10 @@ case "$query" in
     # the quarantine auto-clear HEAD check — reports writercommit; the run's
     # own pre-flight/flatten/post-verify cycle then proceeds from the real
     # state, exactly like a clean run.
-    if [ "$mode" = "quarantine_autoclear_later_writer_updates" ]; then
+    # quarantine_autoclear_flatten_head_not_ancestor: same first-probe shape,
+    # but the ancestry arm answers that writercommit does NOT descend from
+    # the flatten commit — history was rebuilt past it.
+    if { [ "$mode" = "quarantine_autoclear_later_writer_updates" ] || [ "$mode" = "quarantine_autoclear_flatten_head_not_ancestor" ]; } then
       calls_file="$state_file.autoclear-head-calls"
       calls=0
       if [ -f "$calls_file" ]; then
@@ -5226,6 +5229,107 @@ func TestCompactScriptAutoClearsQuarantineDespiteLaterWriterUpdates(t *testing.T
 	eventLines := compactGCLogLinesWithPrefix(gcLog, "gc event emit dolt.compact.quarantine")
 	if len(eventLines) != 2 {
 		t.Fatalf("expected 2 cumulative quarantine events (create + auto-clear), got %d\nlog:\n%s", len(eventLines), gcLog)
+	}
+}
+
+// ga-daywc4 (#6245): the flatten-window auto-clear may only trust the
+// marker's recorded flatten commit after proving that commit is still an
+// ancestor of the current HEAD. When history was rebuilt past the flatten
+// (restore from backup, force-push recovery), the recorded window describes
+// commits the store no longer contains; clearing on it would discard a
+// marker whose evidence no longer matches reality. The refusal must come
+// from the ancestry probe itself — a proof that never asks cannot claim to
+// have checked.
+func TestCompactScriptQuarantineAutoClearRequiresFlattenHeadAncestor(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	firstOut, err := fixture.run(t, "same_count_db_hash_drift", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err == nil {
+		t.Fatalf("cycle 1 should have quarantined, but compact succeeded:\n%s", firstOut)
+	}
+	marker := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-quarantine", "beads")
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatalf("cycle 1 should have written quarantine marker: %v", statErr)
+	}
+	cycleOneLog, err := os.ReadFile(fixture.doltLog)
+	if err != nil {
+		t.Fatalf("read dolt log: %v", err)
+	}
+
+	secondOut, err := fixture.run(t, "quarantine_autoclear_flatten_head_not_ancestor", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err == nil {
+		t.Fatalf("cycle 2 must not auto-clear when the flatten commit is not an ancestor of the current HEAD:\n%s", secondOut)
+	}
+	if !strings.Contains(secondOut, "cannot auto-clear") {
+		t.Fatalf("output missing ancestry-refusal explanation:\n%s", secondOut)
+	}
+	if !strings.Contains(secondOut, "integrity quarantine marker exists") {
+		t.Fatalf("ancestry refusal must still report the existing quarantine:\n%s", secondOut)
+	}
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatalf("ancestry refusal must not remove the quarantine marker: %v", statErr)
+	}
+	data, err := os.ReadFile(fixture.doltLog)
+	if err != nil {
+		t.Fatalf("read dolt log: %v", err)
+	}
+	cycleTwoLog := strings.TrimPrefix(string(data), string(cycleOneLog))
+	if !strings.Contains(cycleTwoLog, "DOLT_LOG('writercommit..compactcommit')") {
+		t.Fatalf("auto-clear must probe that the flatten commit descends into the current HEAD before trusting the window:\n%s", cycleTwoLog)
+	}
+	if strings.Contains(string(data), "DOLT_GC") {
+		t.Fatalf("a quarantine whose flatten HEAD is not an ancestor must not run full GC:\n%s", data)
+	}
+}
+
+// ga-daywc4 (#6245): the flatten-window proof base is the marker's
+// pre-reset HEAD only when that HEAD descends from the pre-flight snapshot.
+// A pre-reset HEAD on a diverged history is not a writer race the proof can
+// judge — the base resolution itself must refuse, before any window query,
+// and keep the marker for an operator.
+func TestCompactScriptQuarantineAutoClearRequiresPreResetDescendant(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	firstOut, err := fixture.run(t, "writer_race_before_flatten_same_count_update_diff_fails", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err == nil {
+		t.Fatalf("cycle 1 should have quarantined, but compact succeeded:\n%s", firstOut)
+	}
+	marker := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-quarantine", "beads")
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatalf("cycle 1 should have written quarantine marker: %v", statErr)
+	}
+	if got := compactMarkerValue(t, marker, "flatten_pre_reset_head"); got != "writercommit" {
+		t.Fatalf("marker flatten_pre_reset_head = %q, want writercommit", got)
+	}
+	cycleOneLog, err := os.ReadFile(fixture.doltLog)
+	if err != nil {
+		t.Fatalf("read dolt log: %v", err)
+	}
+
+	secondOut, err := fixture.run(t, "quarantine_autoclear_pre_reset_not_descendant", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err == nil {
+		t.Fatalf("cycle 2 must not auto-clear when the recorded pre-reset HEAD does not descend from the pre-flight snapshot:\n%s", secondOut)
+	}
+	if !strings.Contains(secondOut, "cannot auto-clear") {
+		t.Fatalf("output missing base-resolution refusal explanation:\n%s", secondOut)
+	}
+	if !strings.Contains(secondOut, "integrity quarantine marker exists") {
+		t.Fatalf("base-resolution refusal must still report the existing quarantine:\n%s", secondOut)
+	}
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatalf("base-resolution refusal must not remove the quarantine marker: %v", statErr)
+	}
+	data, err := os.ReadFile(fixture.doltLog)
+	if err != nil {
+		t.Fatalf("read dolt log: %v", err)
+	}
+	cycleTwoLog := strings.TrimPrefix(string(data), string(cycleOneLog))
+	if !strings.Contains(cycleTwoLog, "DOLT_LOG('writercommit..headcommit')") {
+		t.Fatalf("auto-clear must probe that the pre-reset HEAD descends from the pre-flight snapshot before using it as the window base:\n%s", cycleTwoLog)
+	}
+	if strings.Contains(cycleTwoLog, "DOLT_DIFF_STAT(") {
+		t.Fatalf("when base resolution refuses, no window query may run:\n%s", cycleTwoLog)
+	}
+	if strings.Contains(string(data), "DOLT_GC") {
+		t.Fatalf("a quarantine whose proof base cannot be resolved must not run full GC:\n%s", data)
 	}
 }
 

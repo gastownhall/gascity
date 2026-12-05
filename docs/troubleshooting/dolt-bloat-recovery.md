@@ -668,7 +668,13 @@ Safe marker-clear procedure:
    `DOLT_DIFF` / `DOLT_DIFF_STAT` against `flatten_preflight_ref` (fall back
    to `flatten_preflight_head` only if that commit is still resolvable); only
    clear when the diff proves preflight rows are still reachable and no
-   unexpected table disappeared.
+   unexpected table disappeared. For a marker that records `flatten_head`,
+   review the same window the auto-clear judges: confirm the flatten commit is
+   still an ancestor of the current HEAD, then run
+   `gc dolt sql --db <database> -q "SELECT * FROM DOLT_DIFF('<P>', '<flatten_head>', '<table>') WHERE diff_type <> 'added'"`
+   for each drifted table, where `<P>` is `flatten_pre_reset_head` when it
+   descends from `flatten_preflight_head`, else `flatten_preflight_head`; the
+   query must return no rows.
 5. When the evidence proves no data loss, remove only that database's marker:
    `rm .gc/runtime/packs/dolt/compact-quarantine/<database>`.
 6. Retry reclaim with `gc dolt compact --gc-only --only-db <database>`. If the
