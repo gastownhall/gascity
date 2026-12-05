@@ -286,7 +286,8 @@ func (*sessionReconcilerDoctorCheck) Fix(_ *doctor.CheckContext) error { return 
 // Run implements doctor.Check: an error for any value the controller latch
 // refuses (unknown, or an explicit v2 while inadmissible); a warning for an
 // alias, for an unset key that falls back to legacy (naming every reason),
-// and for a v2 city that sets a key v2 ignores (v2IgnoredSettings); OK
+// for a "legacy" pin that no legacy hold needs (legacy is deprecated), and
+// for a v2 city that sets a key v2 ignores (v2IgnoredSettings); OK
 // otherwise. The message names the resolved mode and why: set explicitly, the
 // v2 default, or the legacy fallback. Resolution comes from the latch itself,
 // so doctor and controller start never disagree. When the city resolves
@@ -301,9 +302,15 @@ func (c *sessionReconcilerDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.Che
 	_, alias, _ := c.cfg.Daemon.SessionReconcilerMode()
 	res, err := resolveReconcilerMode(c.cfg, cityPathOf(ctx), c.lookupEnv)
 	mode := res.Mode
+	if err != nil {
+		mode = reconcilerLegacy
+	}
+	var holds []legacyHold
+	if mode == reconcilerLegacy {
+		holds = legacyHolds(c.cfg, cityPathOf(ctx), c.lookupEnv)
+	}
 	switch {
 	case err != nil:
-		mode = reconcilerLegacy
 		r.Status = doctor.StatusError
 		r.Message = err.Error() + "; the controller refuses to start"
 		r.FixHint = `set session_reconciler = "legacy" to run the legacy reconciler`
@@ -315,6 +322,10 @@ func (c *sessionReconcilerDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.Che
 		r.Status = doctor.StatusWarning
 		r.Message = "session reconciler: " + res.String()
 		r.FixHint = reconcilerFallbackHint
+	case mode == reconcilerLegacy && len(holds) == 0:
+		r.Status = doctor.StatusWarning
+		r.Message = "session reconciler: " + res.String() + "; " + legacyPinDeprecatedNote
+		r.FixHint = legacyPinDeprecatedHint
 	default:
 		r.Status = doctor.StatusOK
 		r.Message = "session reconciler: " + res.String()
@@ -351,10 +362,8 @@ func (c *sessionReconcilerDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.Che
 			r.FixHint = firstHint(r.FixHint, hint)
 		}
 	}
-	if mode == reconcilerLegacy {
-		for _, h := range legacyHolds(c.cfg, cityPathOf(ctx), c.lookupEnv) {
-			r.Details = append(r.Details, "legacy hold "+h.ID+": "+h.Reason)
-		}
+	for _, h := range holds {
+		r.Details = append(r.Details, "legacy hold "+h.ID+": "+h.Reason)
 	}
 	if mode == reconcilerV2 && ctx != nil && ctx.CityPath != "" && c.queryPass != nil {
 		if st, qerr := c.queryPass(ctx.CityPath); qerr == nil && st.Passes > 0 {

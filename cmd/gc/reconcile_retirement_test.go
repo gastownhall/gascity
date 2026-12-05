@@ -245,3 +245,47 @@ func TestUnsetKeyFallbackTextIsUnchangedByHolds(t *testing.T) {
 		})
 	}
 }
+
+// wantLegacyPinFixHint is the fix doctor gives a hold-free legacy pin or
+// alias.
+const wantLegacyPinFixHint = `remove session_reconciler (v2 is the default) or set session_reconciler = "v2"`
+
+// TestDoctorWarnsOnLegacyPinWithNoHold pins the deprecation of a voluntary
+// legacy pin: a city pinned to "legacy" that nothing in its config needs
+// legacy for (tmux, conditional writes on, sessions and graph on a
+// sqlite-beads binding, no depends_on, max_session_age or chat idle_timeout)
+// warns that legacy is deprecated, with the fix to drop the pin. A setting v2
+// ignores (session_circuit_breaker) is not a hold, so it still warns.
+func TestDoctorWarnsOnLegacyPinWithNoHold(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  func(*config.City)
+	}{
+		{name: "hold-free pin"},
+		{name: "hold-free pin with an ignored setting", cfg: func(c *config.City) { c.Daemon.SessionCircuitBreaker = true }},
+		{name: "hold-free pin on tmux", cfg: func(c *config.City) { c.Session.Provider = "tmux"; c.Beads.ConditionalWrites = "require" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := v2DefaultCity(func(c *config.City) {
+				c.Daemon.SessionReconciler = config.SessionReconcilerLegacy
+				if tc.cfg != nil {
+					tc.cfg(c)
+				}
+			})
+			if holds := legacyHolds(cfg, "", noEnv); len(holds) != 0 {
+				t.Fatalf("fixture holds %+v, want hold-free", holds)
+			}
+			r := newSessionReconcilerDoctorCheck(cfg, noEnv).Run(&doctor.CheckContext{})
+			want := "session reconciler: legacy (set by [daemon] session_reconciler); legacy is deprecated and will be removed, and nothing in this config needs it"
+			if r.Status != doctor.StatusWarning || r.Message != want {
+				t.Errorf("doctor = %v %q, want WARN %q", r.Status, r.Message, want)
+			}
+			if r.FixHint != wantLegacyPinFixHint {
+				t.Errorf("fix hint = %q, want %q", r.FixHint, wantLegacyPinFixHint)
+			}
+			if len(r.Details) != 0 {
+				t.Errorf("details = %q, want none: nothing holds legacy", r.Details)
+			}
+		})
+	}
+}

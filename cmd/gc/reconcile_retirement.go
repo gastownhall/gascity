@@ -21,6 +21,14 @@ const (
 	legacyHoldStoreSplit         = "STORE-SPLIT"
 )
 
+// legacyPinDeprecatedNote is what doctor adds to a "legacy" pin that no
+// legacy hold needs, and legacyPinDeprecatedHint its fix: the pin only keeps
+// the city off v2, and legacy is being retired.
+const (
+	legacyPinDeprecatedNote = "legacy is deprecated and will be removed, and nothing in this config needs it"
+	legacyPinDeprecatedHint = `remove session_reconciler (v2 is the default) or set session_reconciler = "v2"`
+)
+
 // legacyHoldCatalog is every hold ID legacyHolds can return, in the order of
 // the doc's hold table, with what lifts it: a parity slice (PAR-*) that
 // teaches v2 the feature, or an operator change. Legacy is deleted once no
