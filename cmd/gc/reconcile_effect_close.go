@@ -435,8 +435,10 @@ func closeWorthRunning(a aroundCaps) bool {
 }
 
 // closeReleases are what a close's releases write through: the pass's raw
-// work legs and leg stores, which only the close holds (capRelease), for its
-// Call's release before the close and its around's cascade after it.
+// work legs and leg stores, which capRelease grants, for its Call's release
+// before the close and its around's cascade after it. A signaled request's
+// stop holds them too, for the claims its confirmed stop gives back
+// (releaseStalledClaim, releaseHeldClaims).
 type closeReleases struct {
 	legs     WorkLegs
 	stores   map[string]beads.Store // by census leg

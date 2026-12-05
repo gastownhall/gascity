@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionauto "github.com/gastownhall/gascity/internal/runtime/auto"
 	sessionhybrid "github.com/gastownhall/gascity/internal/runtime/hybrid"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/pkg/eventexport"
 )
 
@@ -120,13 +121,27 @@ func newExecutionBackstopFixture(t *testing.T) *executionBackstopFixture {
 // tick runs one reconcile tick of the backstop at the fixture's current clock.
 func (f *executionBackstopFixture) tick(t *testing.T) {
 	t.Helper()
-	sessions, err := loadSessionBeads(f.store)
-	if err != nil {
-		t.Fatalf("loading session beads: %v", err)
-	}
+	f.tickOver(t, f.inProgressWork(t))
+}
+
+// inProgressWork is the assigned-work snapshot a tick reads now.
+func (f *executionBackstopFixture) inProgressWork(t *testing.T) []beads.Bead {
+	t.Helper()
 	work, err := f.store.List(beads.ListQuery{Status: "in_progress"})
 	if err != nil {
 		t.Fatalf("listing work: %v", err)
+	}
+	return work
+}
+
+// tickOver runs one reconcile tick of the backstop at the fixture's current
+// clock with work as its assigned-work snapshot: one read before a later
+// write is the snapshot of a tick that write landed in.
+func (f *executionBackstopFixture) tickOver(t *testing.T, work []beads.Bead) {
+	t.Helper()
+	sessions, err := loadSessionBeads(f.store)
+	if err != nil {
+		t.Fatalf("loading session beads: %v", err)
 	}
 	stores := make([]beads.Store, len(work))
 	refs := make([]string, len(work))
@@ -1919,5 +1934,194 @@ func TestExecutionBackstopANewClaimStartsWithoutTheOldLatch(t *testing.T) {
 	}
 	if got := f.sessionMeta(t, executionClaimNudgeStalledTokenKey); got != "incarnation-1" {
 		t.Fatalf("latch token after B's escalation = %q, want incarnation-1", got)
+	}
+}
+
+// The claims a drain-ack gave up.
+//
+// Under the legacy reconciler a seat's drain-ack leaves each unexecuted claim
+// in progress and assigned, marked gc.release_on_stop, until the seat's runtime
+// is confirmed stopped (holdDrainAckClaimsForStop). That is the very shape this
+// backstop exists for: a pool seat holding an in-progress claim it never
+// executed. But while the seat's stop is pending the claim is the stop's to
+// release, not work the seat owes, and the seat is the one being stopped. The
+// rows below hold the backstop to exactly that exclusion: no wider (a seat that
+// lives on, or a claim it never gave up, is covered as before) and no narrower.
+
+// giveUpClaim marks the fixture's claim as the seat's drain-ack does
+// (holdForStop): for release at the seat's stop.
+func (f *executionBackstopFixture) giveUpClaim(t *testing.T) {
+	t.Helper()
+	if err := f.store.SetMetadata(f.work.ID, beadmeta.ReleaseOnStopMetadataKey, f.session.ID); err != nil {
+		t.Fatalf("marking the claim for release at the seat's stop: %v", err)
+	}
+}
+
+// parkStopPending parks the fixture's seat as the reconciler parks a
+// drain-acked seat whose stop it has queued (markDrainAckStopPending).
+func (f *executionBackstopFixture) parkStopPending(t *testing.T) {
+	t.Helper()
+	f.setSessionMeta(t, sessionpkg.DrainAckStopPendingPatch(f.now))
+}
+
+// mustStaySilent fails unless the backstop has done nothing about the seat
+// since delivered nudges were counted: no nudge, no stalled event, no drain.
+func (f *executionBackstopFixture) mustStaySilent(t *testing.T, delivered int, why string) {
+	t.Helper()
+	if got := f.nudgesDelivered(); len(got) != delivered {
+		t.Fatalf("nudges delivered = %q, want %d: %s", got, delivered, why)
+	}
+	if got := f.stalledEvents(); got != 0 {
+		t.Fatalf("execution.step_stalled events = %d, want 0: %s", got, why)
+	}
+	if len(f.drained) != 0 {
+		t.Fatalf("drain requests = %v, want none: %s", f.drained, why)
+	}
+}
+
+// TestExecutionBackstopLeavesAClaimHeldForAPendingStop is the wedged seat of
+// the remote-runtime incident: it acked its drain holding a claim, its stop
+// does not land, and it sits quiet for hours. The backstop never tells it to
+// execute the claim it gave up, never reports the claim stalled and asks for
+// no drain of a seat that is already being stopped. The drain reminder and the
+// stop's escalation own that seat.
+func TestExecutionBackstopLeavesAClaimHeldForAPendingStop(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	f.giveUpClaim(t)
+	f.parkStopPending(t)
+
+	f.tickStale(t)
+
+	f.mustStaySilent(t, 0, "the seat's stop is pending and it gave the claim up")
+	for _, key := range []string{executionClaimNudgeWorkKey, executionClaimNudgeStalledKey, executionClaimHoldKey} {
+		if got := f.sessionMeta(t, key); got != "" {
+			t.Errorf("%s = %q, want unset: the backstop paces a claim it does not hold the seat to", key, got)
+		}
+	}
+}
+
+// TestExecutionBackstopForgetsAClaimOnceItsSeatsStopIsPending: a seat the
+// backstop was already nudging acks its drain. From the tick that finds it
+// parked, the pacing is gone (cleared, as when a claim is released, so its open
+// notices are withdrawn with it) and nothing more is sent.
+func TestExecutionBackstopForgetsAClaimOnceItsSeatsStopIsPending(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t)
+	f.now = f.now.Add(idleClaimNudgeGrace + time.Second)
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t)
+	if got := f.nudgesDelivered(); len(got) != 1 {
+		t.Fatalf("precondition: nudges before the ack = %q, want 1", got)
+	}
+
+	f.giveUpClaim(t)
+	f.parkStopPending(t)
+	f.now = f.now.Add(time.Second)
+	f.tick(t)
+	for _, key := range []string{executionClaimNudgeWorkKey, executionClaimNudgeCountKey, executionClaimNudgeAtKey} {
+		if got := f.sessionMeta(t, key); got != "" {
+			t.Fatalf("%s = %q after the seat was parked, want its pacing cleared", key, got)
+		}
+	}
+
+	f.tickStale(t)
+	f.mustStaySilent(t, 1, "the seat acked after its first nudge and its stop is pending")
+}
+
+// Control: the mark alone excludes nothing. An ack the reconciler canceled (a
+// min_active_sessions floor seat is kept warm), or one that never landed,
+// leaves the seat alive holding a claim that still carries the mark. Nothing
+// but this backstop brings that seat back to its claim, so it is nudged, and
+// escalated, like any other.
+func TestExecutionBackstopStillCoversAGivenUpClaimWhenNoStopIsPending(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	f.giveUpClaim(t)
+
+	f.tickStale(t)
+
+	if got := f.nudgesDelivered(); len(got) != idleClaimNudgeMaxAttempts {
+		t.Fatalf("nudges delivered = %q, want the %d of any unexecuted claim: a seat that lives on would hold the claim forever", got, idleClaimNudgeMaxAttempts)
+	}
+	if len(f.drained) != 1 || f.stalledEvents() != 1 {
+		t.Fatalf("drain requests = %v, stalled events = %d; want one of each once the nudges are spent", f.drained, f.stalledEvents())
+	}
+}
+
+// Control: a pending stop alone excludes nothing either. A parked seat is
+// still nudged for a claim it never gave up (the controller acked for it, so
+// no claim pass ran) and for one that carries another session's mark. Its
+// stop will not release that claim, so the nudge is what sends a live agent
+// back to it, to take it up or to give it up.
+func TestExecutionBackstopStillCoversAClaimAParkedSeatNeverGaveUp(t *testing.T) {
+	for name, mark := range map[string]string{
+		"no mark":                "",
+		"another session's mark": "some-other-session",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newExecutionBackstopFixture(t)
+			if mark != "" {
+				if err := f.store.SetMetadata(f.work.ID, beadmeta.ReleaseOnStopMetadataKey, mark); err != nil {
+					t.Fatalf("marking the claim: %v", err)
+				}
+			}
+			f.parkStopPending(t)
+
+			f.idleFor(t, 10*time.Minute)
+			f.tick(t)
+			f.now = f.now.Add(idleClaimNudgeGrace + time.Second)
+			f.idleFor(t, 10*time.Minute)
+			f.tick(t)
+
+			if got := f.nudgesDelivered(); len(got) != 1 {
+				t.Fatalf("nudges delivered = %q, want 1: the parked seat still holds this claim as its own", got)
+			}
+		})
+	}
+}
+
+// A claim the seat gave up and then started is its work again: the release at
+// the stop keeps it on the seat (releaseSeat.keepsStarted), so the backstop
+// counts it too, under its started-claim rules (nudged, never drained).
+func TestExecutionBackstopCountsAGivenUpClaimTheSeatStartedSince(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	f.giveUpClaim(t)
+	f.startedSinceWake(t)
+	f.parkStopPending(t)
+
+	f.tickStale(t)
+
+	nudges := f.nudgesDelivered()
+	if len(nudges) == 0 {
+		t.Fatalf("no nudge for a given-up claim the seat started since; stdout=%s", f.stdout.String())
+	}
+	if !strings.Contains(nudges[0], f.work.ID) {
+		t.Errorf("nudge = %q, want the held-claim text naming %s", nudges[0], f.work.ID)
+	}
+	if len(f.drained) != 0 {
+		t.Fatalf("drain requests = %v, want none: a started claim is never escalated", f.drained)
+	}
+}
+
+// TestExecutionBackstopSeesAnAckThatLandedAfterItsSnapshot: an operator acks
+// the quiet seat's drain from another terminal, so its pane stays quiet, and
+// the reconciler parks it, all after this tick read its work. The snapshot
+// still shows the claim unmarked and a nudge is due; the live read before the
+// delivery sees the mark, and nothing is sent.
+func TestExecutionBackstopSeesAnAckThatLandedAfterItsSnapshot(t *testing.T) {
+	f := newExecutionBackstopFixture(t)
+	f.idleFor(t, 10*time.Minute)
+	f.tick(t)
+	f.now = f.now.Add(idleClaimNudgeGrace + time.Second)
+	f.idleFor(t, 10*time.Minute)
+
+	snapshot := f.inProgressWork(t)
+	f.giveUpClaim(t)
+	f.parkStopPending(t)
+	f.tickOver(t, snapshot)
+
+	f.mustStaySilent(t, 0, "the claim was given up after the tick's snapshot and before its delivery")
+	if got := f.sessionMeta(t, executionClaimNudgeWorkKey); got != "" {
+		t.Errorf("%s = %q, want the pacing cleared with the claim", executionClaimNudgeWorkKey, got)
 	}
 }

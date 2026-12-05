@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
@@ -1937,4 +1939,209 @@ func TestSimWakeOverARequestedDrainCancelsIt(t *testing.T) {
 			s.noViolations(t)
 		})
 	}
+}
+
+// simHeldAck is the agent of pool seat gc-1 (token tok-gc-1) running `gc
+// runtime drain-ack` in a v2 city: the claim pass, which holds for the stop
+// (TestRuntimeDrainAckV2AsksForTheHold), then the row ack, each with the
+// census told of its write.
+func (s *sim) simHeldAck(t *testing.T) {
+	t.Helper()
+	var out bytes.Buffer
+	queued := len(s.legs[0].events)
+	if refusal := releaseUnexecutedClaimsForSessionStore(s.env.CityPath, s.cfg, s.legs[0].backing, nil, "s-gc-1", drainAckCaller{holdForStop: true}, &out); refusal != "" {
+		t.Fatalf("the ack's claim pass refused: %s", refusal)
+	}
+	s.audit("drain-ack claims")
+	for _, ev := range s.legs[0].events[queued:] {
+		s.legs[0].cache.ApplyEvent("bead.updated", ev)
+	}
+	if !s.simAck("gc-1", "tok-gc-1") {
+		t.Fatalf("the agent's row ack did not land; claim pass:\n%s", out.String())
+	}
+}
+
+// Scenario SESSION-WORK-006 under the v2 planner, THE PIN's twin (legacy's
+// is TestDrainingSeatKeepsItsClaimUntilItsRuntimeHasStopped). A pool seat
+// holding a claim it never started acks its drain, and the provider's stop
+// then fails, pass after pass. The claim the ack gave up stays in progress
+// and assigned to the seat, marked gc.release_on_stop, with no move written
+// on it, and the row stays open, for as long as the stop fails. The stop
+// effect's confirmed stop is what moves it: open and unassigned,
+// gc.released_from the seat, gc.released_at the pass that stopped it, the
+// mark gone, and the seat closes, free of it. The ack is honored whoever
+// asked for the drain: the seat alone (a bare ack), an operator, or the
+// controller. The seat's assigned claim does not cancel a controller drain
+// the seat has acked, as it cancels legacy's own
+// (TestDrainAckCanceledForAssignedWorkLeavesTheSeatToTheBackstop).
+// Meanwhile nothing holds the seat to the claim it gave up
+// (SESSION-WORK-008): the work ladder's gate is held from the row ack on, and
+// the execution backstop leaves the claim out once the request is signaled.
+// Kills: a v2 ack whose claim moves under a running seat, a stop that
+// releases before it is confirmed, a stop that never releases (the seat
+// left asleep holding the claim it gave up, and woken on it again), and a
+// lane that nudges a seat being stopped to run what it gave up.
+func TestSimAckedSeatKeepsItsClaimUntilItsStopIsConfirmed(t *testing.T) {
+	for _, request := range []string{"bare", "operator", "controller"} {
+		t.Run(request, func(t *testing.T) {
+			s := scripted(t, []string{"gc-1"}, poolRow("gc-1", "worker", 1, "active", "instance_token", "tok-gc-1", "last_woke_at", rowAt(-time.Hour)), gc1Work())
+			var journal synchronizedBuffer
+			s.p.stderr = &journal
+			s.settle()
+			bead := func(id string) beads.Bead {
+				t.Helper()
+				b, err := s.legs[0].backing.Get(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}
+			trace := func() string { return journal.String() + strings.Join(s.schedule, "\n") }
+			held := func(when string) {
+				t.Helper()
+				got := bead("gw-gc-1")
+				mustStillBeHeldBy(t, s.cfg, got, "gc-1", when, trace())
+				if mark := got.Metadata[beadmeta.ReleaseOnStopMetadataKey]; mark != "gc-1" {
+					t.Fatalf("%s: claim %s carries %s=%q, want the seat gc-1; trace:\n%s", when, got.ID, beadmeta.ReleaseOnStopMetadataKey, mark, trace())
+				}
+			}
+
+			switch request {
+			case "operator":
+				s.simOperatorDrain(true)
+			case "controller":
+				s.operator("gc-1", session.DrainIntentReasonKey, reasonNoWake, session.DrainIntentAtKey, s.rel(0), session.DrainIntentIncarnationKey, "1")
+				s.legs[0].cache.ApplyEvent("bead.updated", s.legs[0].events[len(s.legs[0].events)-1])
+			}
+			s.simHeldAck(t)
+			held("after the ack")
+			// stopHolds reports what keeps the lanes off the seat: the work
+			// ladder's gate, held for the stop request, and the execution
+			// backstop's exclusion of the claim the pending stop releases.
+			stopHolds := func() (ladder, backstop bool) {
+				row := bead("gc-1")
+				gate := ladderGate(sessionInfoFromBead(row), row.Metadata, s.clk.Now())
+				return gate.Held && gate.Reason == "stop_requested", pendingStopReleases(row, bead("gw-gc-1"))
+			}
+			if ladder, _ := stopHolds(); !ladder {
+				t.Fatalf("after the ack the work ladder's gate is open on gc-1 %v: it would nudge a seat that asked to be stopped; trace:\n%s", bead("gc-1").Metadata, trace())
+			}
+
+			// The provider's stop does not land: the request stays signaled,
+			// and its stop is tried again each time its backoff runs out.
+			s.sp.mu.Lock()
+			s.sp.stopErr = map[string]error{"s-gc-1": errors.New("the host service did not release the box: no answer in time")}
+			s.sp.mu.Unlock()
+			failed := 0
+			for pass := 1; pass <= 40 && failed < 4; pass++ {
+				s.advance(simPatrol)
+				s.inventory()
+				s.pass()
+				for len(s.parked) > 0 {
+					stop := s.parked[0].it.Kind == intentStop && s.parked[0].it.Key.ID == "gc-1"
+					s.release(0)
+					if res := s.round[len(s.round)-1].res; stop {
+						if res.Outcome != settledRefused || res.Cause != fenceStopFailed {
+							t.Fatalf("pass %d: the stop settled %d %q, want it refused as %s; trace:\n%s", pass, res.Outcome, res.Cause, fenceStopFailed, trace())
+						}
+						failed++
+					}
+				}
+				s.audit("v2")
+				when := fmt.Sprintf("pass %d, after %d failed stops", pass, failed)
+				held(when)
+				if row := bead("gc-1"); row.Status == "closed" || !s.livePane(row) {
+					t.Fatalf("%s: row %s %v, live pane %t; want the seat's row open over its live runtime; trace:\n%s", when, row.Status, row.Metadata, s.livePane(row), trace())
+				}
+				if ladder, backstop := stopHolds(); failed > 0 && (!ladder || !backstop) {
+					t.Fatalf("%s: ladder gate held %t, backstop leaves the claim out %t; want both while the signaled stop is pending; row %v; trace:\n%s", when, ladder, backstop, bead("gc-1").Metadata, trace())
+				}
+			}
+			if failed < 4 {
+				t.Fatalf("the stop was tried and failed %d times, want 4; trace:\n%s", failed, trace())
+			}
+
+			// The stop lands, and only now does the claim move.
+			s.sp.mu.Lock()
+			delete(s.sp.stopErr, "s-gc-1")
+			s.sp.mu.Unlock()
+			var stoppedAt time.Time
+			for pass := 1; pass <= 40 && stoppedAt.IsZero(); pass++ {
+				s.advance(simPatrol)
+				at := s.clk.Now()
+				s.settle()
+				if s.stoppedRow("s-gc-1") {
+					stoppedAt = at
+					break
+				}
+				held(fmt.Sprintf("pass %d after the provider recovered, the stop not yet tried again", pass))
+			}
+			if stoppedAt.IsZero() {
+				t.Fatalf("the stop never landed; trace:\n%s", trace())
+			}
+
+			got := bead("gw-gc-1")
+			if got.Status != "open" || got.Assignee != "" {
+				t.Fatalf("after the confirmed stop the claim is status=%q assignee=%q, want open and unassigned; trace:\n%s", got.Status, got.Assignee, trace())
+			}
+			if from := got.Metadata[beadmeta.ReleasedFromMetadataKey]; from != "gc-1" {
+				t.Errorf("%s = %q, want the seat gc-1: the move is not written on the bead", beadmeta.ReleasedFromMetadataKey, from)
+			}
+			if at := got.Metadata[beadmeta.ReleasedAtMetadataKey]; at != stoppedAt.UTC().Format(time.RFC3339) {
+				t.Errorf("%s = %q, want the pass that confirmed the stop, %s", beadmeta.ReleasedAtMetadataKey, at, stoppedAt.UTC().Format(time.RFC3339))
+			}
+			if mark := got.Metadata[beadmeta.ReleaseOnStopMetadataKey]; mark != "" {
+				t.Errorf("the released claim still carries %s=%q; it would ride into the next claim", beadmeta.ReleaseOnStopMetadataKey, mark)
+			}
+			if _, servable := demandServableForTemplates(s.cfg, got, map[string]struct{}{"worker": {}}); !servable {
+				t.Error("the released claim is not demand for its pool: no fresh seat would take it")
+			}
+			if !hookClaimMatchesRoute(got, hookClaimRouteTargets("worker")) {
+				t.Error("the released claim is not claimable by a worker of its pool")
+			}
+			if row := bead("gc-1"); row.Status != "closed" {
+				t.Errorf("the seat's row is %s %v after its stop and the release, want closed: it still counts against the pool; trace:\n%s", row.Status, row.Metadata, trace())
+			}
+			if !strings.Contains(journal.String(), "released claim gw-gc-1 from session gc-1") {
+				t.Errorf("the controller's journal does not name the move; journal:\n%s", journal.String())
+			}
+			s.noViolations(t)
+		})
+	}
+}
+
+// Scenario DRAIN-010 with a held claim: a min_active_sessions floor seat acks
+// its own idle drain while it holds a claim it never started. The floor
+// cancels the bare ack, so no stop is coming, and the claim the ack marked
+// stays the live seat's, in progress and assigned, with no move written on
+// it: nothing in the planner gives back work whose seat still runs. The
+// work ladder, or with it off the execution backstop, is what brings that
+// seat back to its claim. Kills: a canceled ack that releases its held claim
+// under the running seat.
+func TestSimCanceledFloorAckLeavesItsHeldClaimOnTheLiveSeat(t *testing.T) {
+	s := scripted(t, []string{"gc-1"}, poolRow("gc-1", "worker", 1, "active", "instance_token", "tok-gc-1", "last_woke_at", rowAt(-time.Hour)), gc1Work())
+	s.cfg.Agents[0].MinActiveSessions = intPtr(1) // gc-1 the floor's member
+	s.settle()
+	s.simHeldAck(t)
+	for range 8 {
+		s.advance(simPatrol)
+		s.settle()
+	}
+	row, err := s.legs[0].backing.Get("gc-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := s.legs[0].backing.Get("gw-gc-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	trace := strings.Join(s.schedule, "\n")
+	if s.stoppedRow("s-gc-1") || row.Status != "open" || !s.livePane(row) || row.Metadata[session.DrainAckIncarnationKey] != "" {
+		t.Fatalf("row %s %v, stopped %t; want the floor seat warm and its ack canceled; schedule:\n%s", row.Status, row.Metadata, s.stoppedRow("s-gc-1"), trace)
+	}
+	mustStillBeHeldBy(t, s.cfg, claim, "gc-1", "after the floor canceled the ack", trace)
+	if mark := claim.Metadata[beadmeta.ReleaseOnStopMetadataKey]; mark != "gc-1" {
+		t.Errorf("claim %s carries %s=%q, want the seat's mark kept: a later drain's stop still gives the claim back", claim.ID, beadmeta.ReleaseOnStopMetadataKey, mark)
+	}
+	s.noViolations(t)
 }
