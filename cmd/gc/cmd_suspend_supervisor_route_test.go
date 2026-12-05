@@ -55,6 +55,15 @@ func TestCmdSuspendResumeRouteThroughSupervisorWithoutStandaloneAPIPort(t *testi
 	apiRouteSupervisorGrantsHook = func() bool { return false }
 	apiRouteSupervisorWriteGrantsHook = func() bool { return false }
 
+	// The API path pokes the controller itself: the direct-write wake hook
+	// must never fire.
+	origWake := citySuspensionWakeHook
+	t.Cleanup(func() { citySuspensionWakeHook = origWake })
+	citySuspensionWakeHook = func(string) error {
+		t.Error("city suspension wake hook called on the API path")
+		return nil
+	}
+
 	var stdout, stderr bytes.Buffer
 	if code := cmdSuspend([]string{dir}, false, &stdout, &stderr); code != 0 {
 		t.Fatalf("cmdSuspend code = %d; stderr: %s", code, stderr.String())

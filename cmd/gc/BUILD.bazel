@@ -1624,6 +1624,7 @@ go_test(
         "cmd_supervisor_writeauth_reload_test.go",
         "cmd_suspend_supervisor_route_test.go",
         "cmd_suspend_test.go",
+        "cmd_suspend_wake_test.go",
         "cmd_trace_test.go",
         "cmd_version_test.go",
         "cmd_wait_family_test.go",

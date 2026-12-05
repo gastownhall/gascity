@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/config"
@@ -91,7 +94,7 @@ func cmdSuspend(args []string, jsonOut bool, stdout, stderr io.Writer) int {
 		}
 		// Connection error — fall through to direct mutation.
 	}
-	return doSuspendCity(fsys.OSFS{}, cityPath, true, jsonOut, stdout, stderr)
+	return finishDirectCitySuspension(cityPath, "gc suspend", doSuspendCity(fsys.OSFS{}, cityPath, true, jsonOut, stdout, stderr), stderr)
 }
 
 // cmdResume is the CLI entry point for resuming the city.
@@ -114,7 +117,45 @@ func cmdResume(args []string, jsonOut bool, stdout, stderr io.Writer) int {
 		}
 		// Connection error — fall through to direct mutation.
 	}
-	return doSuspendCity(fsys.OSFS{}, cityPath, false, jsonOut, stdout, stderr)
+	return finishDirectCitySuspension(cityPath, "gc resume", doSuspendCity(fsys.OSFS{}, cityPath, false, jsonOut, stdout, stderr), stderr)
+}
+
+// citySuspensionWakeHook sends the bare "reload" verb to the city's
+// controller socket: it sets the reload-due flag and wakes the maintenance
+// tick, the same wake an API config mutation gives. Tests replace it.
+var citySuspensionWakeHook = func(cityPath string) error {
+	_, err := sendControllerCommandWithTimeouts(cityPath, "reload", 2*time.Second, 2*time.Second, 5*time.Second)
+	return err
+}
+
+// finishDirectCitySuspension wakes a running controller after a direct
+// runtime-state write, which the config watcher never sees (it skips .gc/):
+// without the wake, quiescence, suspended-scope retirement and resumed-scope
+// repair wait for the patrol interval. The state is already saved when it
+// runs, so a failed wake never fails the command — the suspension applies at
+// the controller's next patrol tick, and the warning names gc reload as the
+// immediate remedy.
+func finishDirectCitySuspension(cityPath, cmdName string, code int, stderr io.Writer) int {
+	if code != 0 {
+		return code
+	}
+	// A worker site hosts no controller for this city; its runtime belongs
+	// to the remote controller that owns it.
+	if onWorkerSite(cityPath) {
+		return 0
+	}
+	err := citySuspensionWakeHook(cityPath)
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ECONNREFUSED):
+		// No controller is listening: a later controller start reads the
+		// saved state. controllerCommandError wraps the dial error with %w.
+		return 0
+	default:
+		fmt.Fprintf(stderr, "%s: city suspension saved, but waking the controller failed: %v; it applies at the controller's next patrol tick (run gc reload to apply now)\n", cmdName, err) //nolint:errcheck // best-effort stderr
+		return 0
+	}
 }
 
 // resolveSuspendDir resolves the city directory from args or the current city.
