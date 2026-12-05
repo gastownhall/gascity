@@ -33,6 +33,25 @@ func TestStorageBindingIntegrityReportsACorruptBinding(t *testing.T) {
 	}
 }
 
+// TestStorageBindingIntegrityPassesAHealthyBinding is #9231's AC-6: a healthy
+// binding passes on a stopped or running city alike, and the passing line
+// names the database it checked, so a green doctor run is a statement about a
+// file, not about nothing.
+func TestStorageBindingIntegrityPassesAHealthyBinding(t *testing.T) {
+	request, target := convergedSplitCity(t)
+
+	r := newStorageBindingIntegrityCheck(request.Cfg, request.CityPath).Run(&doctor.CheckContext{CityPath: request.CityPath})
+	if r.Status != doctor.StatusOK {
+		t.Fatalf("a healthy binding reported %v: %+v", r.Status, r)
+	}
+	if !strings.Contains(r.Message, target.Database) {
+		t.Errorf("the passing line does not name the database it checked: %s", r.Message)
+	}
+	if !strings.Contains(r.Message, "quick_check") {
+		t.Errorf("the passing line does not say what it ran: %s", r.Message)
+	}
+}
+
 // TestStorageBindingIntegrityStaysQuietWhereItDoesNotApply walks the legs
 // that must never alarm: a city with no split at all, and a split city whose
 // binding database has not been created yet (the state an unconverged city is
