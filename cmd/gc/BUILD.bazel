@@ -1174,6 +1174,7 @@ go_test(
         "api_contract_workflow_test.go",
         "api_kill_fence_test.go",
         "api_state_cache_reconcile_snapshot_test.go",
+        "api_state_city_suspension_fence_linux_test.go",
         "api_state_city_suspension_test.go",
         "api_state_dolt_drop_port_test.go",
         "api_state_event_identity_test.go",

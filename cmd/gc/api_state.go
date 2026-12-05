@@ -2766,17 +2766,16 @@ func (cs *controllerState) ResumeCity() error {
 // .gc/runtime/suspension-state.json, outside the config revision and the
 // store signature, and both reconcilers and the quiescence decision read it
 // fresh on every pass. So it publishes no config: no snapshot, refresh,
-// pending mark, freshness change or dirty flag. It holds the publication lock
-// so the toggle orders with config publication.
+// pending mark, freshness change or dirty flag. suspensionstate.Update orders
+// the write across processes with the suspension fence, so it takes no
+// publication lock: other API config edits never wait out a fence holder's
+// store stop behind a city toggle.
 func (cs *controllerState) setCitySuspended(suspend bool) error {
 	write, typ := cs.editor.ResumeCity, events.CityResumed
 	if suspend {
 		write, typ = cs.editor.SuspendCity, events.CitySuspended
 	}
-	cs.publishMu.Lock()
-	err := write()
-	cs.publishMu.Unlock()
-	if err != nil {
+	if err := write(); err != nil {
 		return err
 	}
 	if cs.eventProv != nil {
