@@ -7,6 +7,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/gastownhall/gascity/internal/platform/livefile"
 )
 
 // fileBasicInfo mirrors the Win32 FILE_BASIC_INFO that
@@ -37,13 +39,15 @@ var (
 // Dolt server, a writer of the cleared note) does not make the stat fail;
 // FILE_FLAG_BACKUP_SEMANTICS lets a directory (the database stamp) open. An
 // open or query failure is a *fs.PathError, so errors.Is(err, fs.ErrNotExist)
-// holds for a missing path, as it does for the unix stat.
+// holds for a missing path, as it does for the unix stat. A path of 248 or
+// more characters opens in the extended-length form; the *fs.PathError keeps
+// the caller's own path.
 //
 // The times are LastWriteTime and ChangeTime. CreationTime is not used: it
 // does not move when a file is rewritten, which the change-sensitive stamp
 // exists to catch.
 func statContainmentFile(path string) (containmentFileStat, error) {
-	name, err := windows.UTF16PtrFromString(path)
+	name, err := windows.UTF16PtrFromString(livefile.ExtendedLengthPath(path))
 	if err != nil {
 		return containmentFileStat{}, &fs.PathError{Op: "stat", Path: path, Err: err}
 	}

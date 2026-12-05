@@ -1065,6 +1065,7 @@ go_library(
         ],
         "@rules_go//go/platform:windows": [
             "//internal/genshell",
+            "//internal/platform/livefile",
             "@org_golang_x_sys//windows",
         ],
         "//conditions:default": [],

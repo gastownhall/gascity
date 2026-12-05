@@ -89,7 +89,7 @@ func openFile(path string, flag int, perm os.FileMode) (*os.File, error) {
 }
 
 func createFile(path string, access, createMode, attrs uint32) (*os.File, error) {
-	name, err := windows.UTF16PtrFromString(extendedLengthPath(path))
+	name, err := windows.UTF16PtrFromString(ExtendedLengthPath(path))
 	if err != nil {
 		return nil, err
 	}
@@ -100,12 +100,13 @@ func createFile(path string, access, createMode, attrs uint32) (*os.File, error)
 	return os.NewFile(uintptr(handle), path), nil
 }
 
-// extendedLengthPath returns path in the \\?\ form when its absolute form is
+// ExtendedLengthPath returns path in the \\?\ form when its absolute form is
 // extendedLengthFrom bytes or longer, as os.OpenFile does, so a long path opens
 // whether or not the system enables long paths. A UNC path takes the
 // \\?\UNC\ form. Shorter paths, and paths already in an extended-length or
-// device form, are returned unchanged.
-func extendedLengthPath(path string) string {
+// device form, are returned unchanged. Code outside this package that opens a
+// path with a raw CreateFile may use it.
+func ExtendedLengthPath(path string) string {
 	if hasExtendedOrDevicePrefix(path) {
 		return path
 	}
