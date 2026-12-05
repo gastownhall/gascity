@@ -432,7 +432,17 @@ else
   # Resolve GC_DOLT_PORT. The shared helper prefers validated live managed
   # runtime state over stale inherited env, then falls back to GC_DOLT_PORT as
   # an operator seed, and exits 78 if neither yields a port.
-  GC_DOLT_PORT=$(resolve_dolt_port_or_die "$DOLT_STATE_FILE" "$DOLT_PROVIDER_STATE_FILE" "$DOLT_DATA_DIR" "$GC_CITY_PATH") || exit $?
+  #
+  # A command that handles stale managed state itself (a state file that
+  # still says running:true for a server that has died) sets
+  # GC_DOLT_STALE_STATE_HANDLED=1 before sourcing this file. It then gets an
+  # empty GC_DOLT_PORT instead of the exit: start hands the stale state to the
+  # gc-beads-bd start op, and health reports the outage.
+  if [ "${GC_DOLT_STALE_STATE_HANDLED:-0}" = "1" ]; then
+    GC_DOLT_PORT=$(resolve_dolt_port_or_die "$DOLT_STATE_FILE" "$DOLT_PROVIDER_STATE_FILE" "$DOLT_DATA_DIR" "$GC_CITY_PATH" 2>/dev/null) || GC_DOLT_PORT=""
+  else
+    GC_DOLT_PORT=$(resolve_dolt_port_or_die "$DOLT_STATE_FILE" "$DOLT_PROVIDER_STATE_FILE" "$DOLT_DATA_DIR" "$GC_CITY_PATH") || exit $?
+  fi
 fi
 
 . "${GC_PACK_DIR:-${PACK_DIR:-${GC_SYSTEM_PACKS_DIR:-$GC_CITY_PATH/.gc/system/packs}/dolt}}/assets/scripts/_bounded.sh"
