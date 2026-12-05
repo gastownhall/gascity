@@ -2253,11 +2253,23 @@ func orderSetChangeSummary(oldOrders, newOrders []orders.Order) string {
 // ID leaves the dispatcher's set when the goroutine returns — after its own
 // tracking-bead close was attempted — so a bead a finished dispatch failed to
 // close is not protected and is still recovered at the stale window. The
-// orders lane owns cr.od, so callers hold its passMu; the watchdog runs inside
-// a lane pass.
+// orders lane owns cr.od and retiredOrderDispatchers, so callers hold its
+// passMu; the watchdog runs inside a lane pass.
+//
+// A run that outlives a reload or rescan is still covered: the live
+// dispatcher answers for the runs it launched, and every retired dispatcher —
+// one whose drain timed out at install, pruned only by the shutdown drain —
+// answers for the runs still finishing on it. A retired dispatcher's
+// goroutines remove their own IDs as they finish, so the union never names a
+// finished run.
 func (cr *CityRuntime) orderRunInFlight(trackingID string) bool {
-	if m, ok := cr.od.(*memoryOrderDispatcher); ok {
-		return m.runInFlight(trackingID)
+	if m, ok := cr.od.(*memoryOrderDispatcher); ok && m.runInFlight(trackingID) {
+		return true
+	}
+	for _, od := range cr.retiredOrderDispatchers {
+		if m, ok := od.(*memoryOrderDispatcher); ok && m.runInFlight(trackingID) {
+			return true
+		}
 	}
 	return false
 }

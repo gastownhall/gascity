@@ -2296,6 +2296,7 @@ func TestOrderTrackingSweepWatchdogSkipsTrackingOfAnInFlightDispatch(t *testing.
 			rebuild bool
 		}{
 			{name: "no rebuild", rebuild: false},
+			{name: "rebuilt, drain timed out", rebuild: true},
 		} {
 			t.Run(pass.name+"/"+variant.name, func(t *testing.T) {
 				store := beads.NewMemStore()
@@ -2350,6 +2351,27 @@ func TestOrderTrackingSweepWatchdogSkipsTrackingOfAnInFlightDispatch(t *testing.
 					defer drainCancel()
 					cr.drainOrderDispatchers(drainCtx)
 				})
+
+				if variant.rebuild {
+					// A reload or rescan installed a new dispatcher while the
+					// run was in flight, and the outgoing dispatcher's drain
+					// timed out, so it is kept as retired — its goroutine
+					// still owns the run.
+					next := buildOrderDispatcherFromListExec(aa, store, nil, execRun, nil)
+					if next == nil {
+						t.Fatal("expected non-nil replacement dispatcher")
+					}
+					cr.stageOrderDispatcher(next, aa, "rebuilt", stale)
+					installCtx, installCancel := context.WithCancel(context.Background())
+					installCancel()
+					cr.installPendingOrderDispatcherLocked(installCtx)
+					if len(cr.retiredOrderDispatchers) != 1 {
+						t.Fatalf("retired dispatchers after the timed-out drain = %d, want 1", len(cr.retiredOrderDispatchers))
+					}
+					if cr.od != next {
+						t.Fatal("cr.od was not replaced by the staged dispatcher")
+					}
+				}
 
 				runStaleWatchdogPass(cr, pass.read, stale)
 				got, err := store.Get(trackingID)
