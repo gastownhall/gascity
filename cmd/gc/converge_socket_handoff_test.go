@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/convergence"
@@ -387,4 +388,71 @@ func TestConvergeTimeoutReplyForwardsBufferedReply(t *testing.T) {
 	if n := len(req.replyCh); n != 0 {
 		t.Errorf("replies left buffered = %d, want 0", n)
 	}
+}
+
+// TestConvergeSocketCmdRepliesBeforeDeadline: a request the event loop
+// services before the reply timeout returns its result or error unchanged,
+// without waiting for the deadline.
+func TestConvergeSocketCmdRepliesBeforeDeadline(t *testing.T) {
+	t.Run("result", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cr, store := setupConvergenceRuntime(t)
+			start := time.Now()
+			done := serviceOneConvergenceRequest(cr)
+			reply := convergeOverSocket(t, convergeTestCreatePayload, cr.convergenceReqCh)
+			<-done
+			if elapsed := time.Since(start); elapsed >= convergeReplyTimeout {
+				t.Errorf("reply took %v of virtual time, want it before the %v deadline", elapsed, convergeReplyTimeout)
+			}
+			if reply.Error != "" {
+				t.Fatalf("reply error = %q, want a create result", reply.Error)
+			}
+			var created convergence.CreateResult
+			if err := json.Unmarshal(reply.Result, &created); err != nil {
+				t.Fatalf("decoding create result: %v", err)
+			}
+			if _, err := store.Get(created.BeadID); err != nil {
+				t.Errorf("reply names loop %q, which is not in the store: %v", created.BeadID, err)
+			}
+		})
+	})
+	t.Run("handler error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cr, _ := setupConvergenceRuntime(t)
+			start := time.Now()
+			done := serviceOneConvergenceRequest(cr)
+			reply := convergeOverSocket(t, `{"command":"bogus"}`, cr.convergenceReqCh)
+			<-done
+			if elapsed := time.Since(start); elapsed >= convergeReplyTimeout {
+				t.Errorf("reply took %v of virtual time, want it before the %v deadline", elapsed, convergeReplyTimeout)
+			}
+			want := convergenceReply{Error: `unknown convergence command: "bogus"`}
+			if !reflect.DeepEqual(reply, want) {
+				t.Errorf("reply = %+v, want the handler error unchanged %+v", reply, want)
+			}
+		})
+	})
+}
+
+// TestConvergeSocketCmdFullQueueKeepsEnqueueTimeout: when the request queue
+// stays full, the caller gets the enqueue timeout and nothing is queued.
+func TestConvergeSocketCmdFullQueueKeepsEnqueueTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cr, _ := setupConvergenceRuntime(t)
+		for i := 0; i < cap(cr.convergenceReqCh); i++ {
+			cr.convergenceReqCh <- convergenceRequest{Command: "stop", replyCh: make(chan convergenceReply, 1)}
+		}
+		reply := convergeOverSocket(t, convergeTestCreatePayload, cr.convergenceReqCh)
+		if want := "controller busy (request timeout)"; reply.Error != want {
+			t.Errorf("reply error = %q, want %q", reply.Error, want)
+		}
+		if n := len(cr.convergenceReqCh); n != cap(cr.convergenceReqCh) {
+			t.Fatalf("queued requests = %d, want the %d already queued", n, cap(cr.convergenceReqCh))
+		}
+		for i := 0; i < cap(cr.convergenceReqCh); i++ {
+			if req := <-cr.convergenceReqCh; req.Command != "stop" {
+				t.Errorf("queued request %d command = %q, want only the pre-filled stops", i, req.Command)
+			}
+		}
+	})
 }
