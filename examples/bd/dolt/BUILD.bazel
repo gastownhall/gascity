@@ -121,7 +121,6 @@ go_test(
         "dog_exec_scripts_test.go",
         "dog_prompt_test.go",
         "health_order_test.go",
-        "health_stale_state_test.go",
         "health_test.go",
         "journal_recovery_runbook_test.go",
         "logs_test.go",

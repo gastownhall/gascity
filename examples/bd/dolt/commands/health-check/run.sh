@@ -44,20 +44,11 @@ running=$(json_field ".server.running")
 pid=$(json_field ".server.pid")
 port=$(json_field ".server.port")
 latency=$(json_field ".server.latency_ms")
-port_holder=$(json_field ".server.port_holder_pid")
 
 case "$reachable" in
   true) exit 0 ;;
   false)
-    # port_holder_pid is set only while the managed state is stale and
-    # something else holds the recorded port (#7294): naming it turns the
-    # order.failed message into the "who is squatting the endpoint" signal.
-    message="Dolt server unreachable: running=${running:-unknown} pid=${pid:-0} port=${port:-unknown} latency_ms=${latency:-0}"
-    case "$port_holder" in
-      ''|0) ;;
-      *) message="$message port_holder_pid=$port_holder" ;;
-    esac
-    echo "$message" >&2
+    echo "Dolt server unreachable: running=${running:-unknown} pid=${pid:-0} port=${port:-unknown} latency_ms=${latency:-0}" >&2
     exit 1
     ;;
   *)
