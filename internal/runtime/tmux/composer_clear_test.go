@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -143,6 +144,17 @@ type fakeClaudePane struct {
 	// straight to the terminal (see claudeRuntimeErrorPromptRows). No key
 	// changes it, and it is gone once Claude repaints the row for typed text.
 	stray string
+	// runtimeText is the runtime's red error text drawn on the prompt row
+	// after the draft's first row (or the placeholder). Under capture-pane
+	// -e its closing code lands at the start of the next row. Unlike stray,
+	// no key and no typed text removes it.
+	runtimeText string
+	// caretOverRuntime is the character Claude's cursor shows when, with the
+	// input box empty, Claude repaints only the cursor's cell, over the first
+	// character of runtimeText: drawn reverse video, the red text resuming
+	// after it. Typed text moves the cursor away; it is back over the red
+	// text once the input box is empty again.
+	caretOverRuntime string
 
 	// prompt is a full pane capture of a permission prompt. The pane shows
 	// it from the promptOnCapture'th capture-pane (1-based) on, or right
@@ -268,10 +280,14 @@ func (f *fakeClaudePane) render() []string {
 }
 
 // renderStyled renders the pane; escapes adds the SGR sequences
-// capture-pane -e would include around the dim placeholder.
+// capture-pane -e would include around the styled cells: the dim placeholder,
+// the runtime's red text and Claude's reverse-video cursor over it.
 func (f *fakeClaudePane) renderStyled(escapes bool) []string {
 	lines := append([]string(nil), f.header...)
 	lines = append(lines, strings.Repeat("─", 80))
+	// closing is the SGR code that ends the runtime's red text, carried to
+	// the start of the row after the prompt row.
+	closing := ""
 	for i, row := range f.inputRows() {
 		if i == 0 {
 			if f.draft == "" && f.stray != "" {
@@ -287,12 +303,31 @@ func (f *fakeClaudePane) renderStyled(escapes bool) []string {
 					row = f.placeholder
 				}
 			}
+			if f.runtimeText != "" {
+				text := f.runtimeText
+				if f.draft == "" && f.caretOverRuntime != "" {
+					_, first := utf8.DecodeRuneInString(text)
+					text = text[first:]
+					if escapes {
+						row += "\x1b[7m" + f.caretOverRuntime + "\x1b[0m"
+					} else {
+						row += f.caretOverRuntime
+					}
+				}
+				if escapes {
+					row += "\x1b[31m" + text
+					closing = "\x1b[39m"
+				} else {
+					row += text
+				}
+			}
 			lines = append(lines, "❯ "+row)
 			continue
 		}
-		lines = append(lines, "  "+row)
+		lines = append(lines, closing+"  "+row)
+		closing = ""
 	}
-	lines = append(lines, strings.Repeat("─", 80))
+	lines = append(lines, closing+strings.Repeat("─", 80))
 	footer := "  ⏵⏵ don't ask on (shift+tab to cycle)"
 	if f.busy {
 		footer += " · esc to interrupt"
@@ -750,6 +785,40 @@ func TestClaudeInputKeepsTypedTextClaudeColors(t *testing.T) {
 	}
 }
 
+// Only basic red (SGR 31) is the runtime's: any other foreground, in either the
+// ";" or the ":" parameter form, replaces it, and a parameter or sub-parameter
+// that merely equals 31 is not red.
+func TestStripDimTextRedForeground(t *testing.T) {
+	for _, raw := range []string{
+		"\x1b[31mx\x1b[39m",
+		"\x1b[1;31mx",
+		"\x1b[1m\x1b[31mx",
+		"\x1b[31m\x1b[2mx\x1b[22my",
+		"\x1b[0;2m\x1b[31mx\x1b[0m\x1b[31my",
+	} {
+		if got := stripDimText(raw); got != "" {
+			t.Errorf("stripDimText(%q) = %q, want \"\": the text is basic red", raw, got)
+		}
+	}
+	for _, code := range []string{
+		"\x1b[39m", "\x1b[m", "\x1b[0m", "\x1b[30m", "\x1b[32m", "\x1b[37m", "\x1b[90m", "\x1b[91m", "\x1b[97m",
+		"\x1b[38;5;196m", "\x1b[38;2;255;0;0m", "\x1b[38:5:196m", "\x1b[38:2::255:0:0m",
+	} {
+		if raw, got := "\x1b[31mred"+code+"ok", stripDimText("\x1b[31mred"+code+"ok"); got != "ok" {
+			t.Errorf("stripDimText(%q) = %q, want \"ok\": %q replaces the red foreground", raw, got, code)
+		}
+	}
+	for _, code := range []string{
+		"\x1b[39m", "\x1b[33m", "\x1b[91m", "\x1b[38;5;1m", "\x1b[38;5;31m", "\x1b[38:5:31m",
+		"\x1b[38;2;31;0;0m", "\x1b[38:2::31:0:0m", "\x1b[41m", "\x1b[48;5;31m", "\x1b[48:5:31m",
+		"\x1b[4:3m\x1b[58:5:31m", "\x1b[4:3m\x1b[58;5;31m",
+	} {
+		if raw, got := code+"x", stripDimText(code+"x"); got != "x" {
+			t.Errorf("stripDimText(%q) = %q, want \"x\": the text is not basic red", raw, got)
+		}
+	}
+}
+
 // A nudge to a session whose prompt row shows the runtime's error goes out:
 // nothing to clear, the message is pasted into the empty input box behind it.
 func TestNudgeSessionDeliversOverRuntimeErrorInPromptRow(t *testing.T) {
@@ -766,6 +835,104 @@ func TestNudgeSessionDeliversOverRuntimeErrorInPromptRow(t *testing.T) {
 	}
 	if n := pane.keyCount("C-u"); n != 0 {
 		t.Fatalf("sent %d Ctrl-U over the runtime's error text, want none (keys %q)", n, pane.keys)
+	}
+}
+
+// The runtime's basic-red error is not a draft wherever its closing code
+// falls, and the reverse-video cell Claude's cursor paints over its first
+// character goes with it. Typed text before the red run still reads.
+func TestClaudeInputIgnoresRedRuntimeError(t *testing.T) {
+	rule := "\x1b[38;5;244m" + strings.Repeat("─", 80) + "\x1b[39m"
+	for name, tc := range map[string]struct {
+		rows []string
+		want string
+	}{
+		"closed on the next row": {
+			rows: []string{rule, "\x1b[39m❯ \x1b[31mDecompression error: ZlibError", "\x1b[39m" + rule},
+		},
+		"closed on its own row": {
+			rows: []string{rule, "\x1b[39m❯ \x1b[31mDecompression error: ZlibError\x1b[39m", rule},
+		},
+		"cursor repainted over the first character": {
+			rows: []string{rule, "\x1b[39m❯ \x1b[7mT\x1b[0m\x1b[31mecompression error: ZlibError", "\x1b[39m" + rule},
+		},
+		"after a typed draft": {
+			rows: []string{rule, "\x1b[39m❯ hi\x1b[31mDecompression error: ZlibError", "\x1b[39m" + rule},
+			want: "hi",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lines := make([]string, len(tc.rows))
+			for i, row := range tc.rows {
+				lines[i] = stripDimText(row)
+			}
+			in, ok := readClaudeInput(lines)
+			if !ok || in.text() != tc.want {
+				t.Fatalf("input box = %q (found %v), want %q", in.rows, ok, tc.want)
+			}
+		})
+	}
+}
+
+// A nudge to a detached session whose empty input box shows the runtime's red
+// error, which no key removes, with Claude's cursor repainted over its first
+// character, goes out with no Ctrl-U: neither the red text nor the cursor cell
+// is a draft.
+func TestNudgeSessionIgnoresRedRuntimeErrorInClaudeInput(t *testing.T) {
+	pane := newFakeClaudePane("")
+	pane.runtimeText = "Decompression error: ZlibError"
+	pane.caretOverRuntime = "T" // the first letter of Claude's "Try ..." placeholder
+	tm := newFakeClaudeTmux(pane)
+	const msg = "Work slung. Check your hook."
+
+	if err := tm.NudgeSession(pane.sessionName, msg); err != nil {
+		t.Fatalf("NudgeSession: %v", err)
+	}
+	if !slices.Equal(pane.submitted, []string{msg}) {
+		t.Fatalf("Claude received %q, want only %q", pane.submitted, msg)
+	}
+	if n := pane.keyCount("C-u"); n != 0 {
+		t.Fatalf("sent %d Ctrl-U over the runtime's red text, want none (keys %q)", n, pane.keys)
+	}
+}
+
+// The stop-time clear of a detached session whose empty input box shows the
+// runtime's red error, Claude's cursor repainted over its first character, has
+// nothing to clear: it sends no keys.
+func TestClearInputIgnoresRedRuntimeErrorInClaudeInput(t *testing.T) {
+	pane := newFakeClaudePane("")
+	pane.runtimeText = "Decompression error: ZlibError"
+	pane.caretOverRuntime = "T" // the first letter of Claude's "Try ..." placeholder
+	tm := newFakeClaudeTmux(pane)
+
+	if err := tm.ClearInput(context.Background(), pane.sessionName, 300*time.Millisecond); err != nil {
+		t.Fatalf("ClearInput: %v", err)
+	}
+	if len(pane.keys) != 0 {
+		t.Fatalf("keys = %q, want none: the runtime's red text is not a draft", pane.keys)
+	}
+}
+
+// A typed draft beside the runtime's red error is cleared and replaced by the
+// nudge, though the red text stays on screen: once the draft is gone the input
+// box reads empty rather than stalling on text no key removes.
+func TestNudgeSessionClearsDraftBesideRedRuntimeError(t *testing.T) {
+	pane := newFakeClaudePane("hello world typed")
+	pane.runtimeText = "Decompression error: ZlibError"
+	tm := newFakeClaudeTmux(pane)
+	const msg = "Work slung. Check your hook."
+
+	if err := tm.NudgeSession(pane.sessionName, msg); err != nil {
+		t.Fatalf("NudgeSession: %v", err)
+	}
+	if !slices.Equal(pane.submitted, []string{msg}) {
+		t.Fatalf("Claude received %q, want only %q", pane.submitted, msg)
+	}
+	if pane.keyCount("C-u") == 0 {
+		t.Fatalf("keys = %q, want the draft cleared with Ctrl-U", pane.keys)
+	}
+	if pane.runtimeText == "" {
+		t.Fatal("the fake pane lost the runtime's red text; the test no longer covers it")
 	}
 }
 
