@@ -1148,7 +1148,7 @@ case "$query" in
     # advances HEAD to compactcommit and verify still observes the gain+drift.
     # This advance lives in the HEAD-probe arm (not current_head) so the
     # "$(current_head)" gate-checks in other arms keep seeing the real state.
-    if { [ "$mode" = "writer_race_before_flatten" ] || [ "$mode" = "remote_writer_race_before_flatten" ] || [ "$mode" = "writer_race_before_flatten_same_count_update" ]; } && [ "$(current_head)" = "headcommit" ]; then
+    if { [ "$mode" = "writer_race_before_flatten" ] || [ "$mode" = "remote_writer_race_before_flatten" ] || [ "$mode" = "writer_race_before_flatten_same_count_update" ] || [ "$mode" = "writer_race_before_flatten_mixed_insert_update" ]; } && [ "$(current_head)" = "headcommit" ]; then
       calls_file="$state_file.prereset-head-calls"
       calls=0
       if [ -f "$calls_file" ]; then
@@ -1269,7 +1269,7 @@ case "$query" in
       print_cell ""
       exit 0
     fi
-    if { [ "$mode" = "row_count_and_hash_diverges" ] || [ "$mode" = "same_table_replacement_with_row_gain" ] || [ "$mode" = "mixed_row_count_gain_and_same_count_hash_drift" ] || [ "$mode" = "writer_race_before_flatten" ] || [ "$mode" = "remote_writer_race_before_flatten" ] || [ "$mode" = "writer_race_during_verify" ] || [ "$mode" = "writer_race_with_mixed_same_count_hash_drift" ] || [ "$mode" = "row_count_decreases_with_writer_race" ] || [ "$mode" = "row_count_decreases_with_hash_change" ] || [ "$mode" = "same_count_hash_drift_with_writer_race" ]; } && [ "$(current_head)" = "compactcommit" ]; then
+    if { [ "$mode" = "row_count_and_hash_diverges" ] || [ "$mode" = "same_table_replacement_with_row_gain" ] || [ "$mode" = "mixed_row_count_gain_and_same_count_hash_drift" ] || [ "$mode" = "writer_race_before_flatten" ] || [ "$mode" = "remote_writer_race_before_flatten" ] || [ "$mode" = "writer_race_during_verify" ] || [ "$mode" = "writer_race_with_mixed_same_count_hash_drift" ] || [ "$mode" = "row_count_decreases_with_writer_race" ] || [ "$mode" = "row_count_decreases_with_hash_change" ] || [ "$mode" = "same_count_hash_drift_with_writer_race" ] || [ "$mode" = "writer_race_before_flatten_mixed_insert_update" ]; } && [ "$(current_head)" = "compactcommit" ]; then
       print_cell hash-beads-after-writer
       exit 0
     fi
@@ -1281,7 +1281,7 @@ case "$query" in
     exit 0
     ;;
   *"DOLT_HASHOF_TABLE('notes')"*)
-    if { [ "$mode" = "mixed_row_count_gain_and_same_count_hash_drift" ] || [ "$mode" = "writer_race_with_mixed_same_count_hash_drift" ] || [ "$mode" = "same_count_hash_drift_then_probe_failure" ] || [ "$mode" = "probe_failure_then_same_count_hash_drift" ]; } && [ "$(current_head)" = "compactcommit" ]; then
+    if { [ "$mode" = "mixed_row_count_gain_and_same_count_hash_drift" ] || [ "$mode" = "writer_race_with_mixed_same_count_hash_drift" ] || [ "$mode" = "same_count_hash_drift_then_probe_failure" ] || [ "$mode" = "probe_failure_then_same_count_hash_drift" ] || [ "$mode" = "writer_race_before_flatten_mixed_insert_update" ]; } && [ "$(current_head)" = "compactcommit" ]; then
       print_cell hash-notes-after-writer
       exit 0
     fi
@@ -1419,7 +1419,7 @@ case "$query" in
       print_cell blocked_issues
       exit 0
     fi
-    if [ "$mode" = "mixed_row_count_gain_and_same_count_hash_drift" ] || [ "$mode" = "writer_race_with_mixed_same_count_hash_drift" ]; then
+    if [ "$mode" = "mixed_row_count_gain_and_same_count_hash_drift" ] || [ "$mode" = "writer_race_with_mixed_same_count_hash_drift" ] || [ "$mode" = "writer_race_before_flatten_mixed_insert_update" ]; then
       print_cells beads notes
       exit 0
     fi
@@ -1482,6 +1482,16 @@ case "$query" in
           print_cell 0
         fi
         ;;
+      writer_race_before_flatten_mixed_insert_update)
+        # The writer's committed UPDATE of notes landed before the reset, so
+        # the flatten commit absorbed it: diffed from the pre-flight snapshot
+        # the table shows that one modified row, while diffed from the
+        # pre-reset writer HEAD the flatten changed nothing.
+        case "$query" in
+          *"'writercommit'"*) print_cell 0 ;;
+          *) print_cell 1 ;;
+        esac
+        ;;
       *)
         printf 'unexpected DOLT_DIFF query: %%s\n' "$query" >&2
         exit 64
@@ -1504,6 +1514,14 @@ case "$query" in
         ;;
       writer_race_same_count_hash_drift_diff_fails)
         print_cell 1
+        ;;
+      writer_race_with_mixed_same_count_hash_drift|writer_race_before_flatten_mixed_insert_update)
+        # The writer's INSERT either landed after the flatten commit (diffed
+        # from the pre-flight snapshot the flatten itself never touched the
+        # table) or was absorbed by it (diffed from any base an INSERT only
+        # ever shows as added rows) — additive-only from the proof base
+        # either way.
+        print_cell 0
         ;;
       writer_race_before_flatten_same_count_update)
         # The writer's committed UPDATE landed before the reset, so the
@@ -1559,7 +1577,7 @@ case "$query" in
       printf 'row count exploded after flatten\n' >&2
       exit 47
     fi
-    if { [ "$mode" = "row_count_gain_with_stable_hashes" ] || [ "$mode" = "row_count_gain_with_db_hash_drift" ] || [ "$mode" = "row_count_and_hash_diverges" ] || [ "$mode" = "same_table_replacement_with_row_gain" ] || [ "$mode" = "mixed_row_count_gain_and_same_count_hash_drift" ] || [ "$mode" = "writer_race_before_flatten" ] || [ "$mode" = "remote_writer_race_before_flatten" ] || [ "$mode" = "writer_race_during_verify" ] || [ "$mode" = "writer_race_db_hash_during_verify" ] || [ "$mode" = "writer_race_with_mixed_same_count_hash_drift" ]; } && [ "$calls" -gt 1 ]; then
+    if { [ "$mode" = "row_count_gain_with_stable_hashes" ] || [ "$mode" = "row_count_gain_with_db_hash_drift" ] || [ "$mode" = "row_count_and_hash_diverges" ] || [ "$mode" = "same_table_replacement_with_row_gain" ] || [ "$mode" = "mixed_row_count_gain_and_same_count_hash_drift" ] || [ "$mode" = "writer_race_before_flatten" ] || [ "$mode" = "remote_writer_race_before_flatten" ] || [ "$mode" = "writer_race_during_verify" ] || [ "$mode" = "writer_race_db_hash_during_verify" ] || [ "$mode" = "writer_race_with_mixed_same_count_hash_drift" ] || [ "$mode" = "writer_race_before_flatten_mixed_insert_update" ]; } && [ "$calls" -gt 1 ]; then
       print_cell 11
     elif { [ "$mode" = "row_count_decreases" ] || [ "$mode" = "row_count_decreases_with_writer_race" ] || [ "$mode" = "row_count_decreases_with_hash_change" ]; } && [ "$calls" -gt 1 ]; then
       print_cell 9
@@ -3103,10 +3121,11 @@ func TestCompactScriptQuarantinesMixedRowGainAndSameCountHashDriftBeforeFullGC(t
 // that quarantined hq (ga-mku / bo-89f4d7): events appended and issues rows
 // updated while writers kept committing. HEAD movement past the flatten
 // commit proves the writer; the mixed INSERT+UPDATE is concurrent-writer
-// data, not corruption, so the run must defer rather than hard-quarantine.
-// Mixed signals without a proven writer still quarantine (see
+// data, not corruption, so the run must defer rather than hard-quarantine,
+// naming the mixed category and both proven table sets. Mixed signals
+// without a proven writer still quarantine (see
 // TestCompactScriptQuarantinesMixedRowGainAndSameCountHashDriftBeforeFullGC).
-func TestCompactScriptDefersMixedSignalsWhenWriterRace(t *testing.T) {
+func TestCompactScriptDefersProvenWriterMixedInsertUpdate(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
 	out, err := fixture.run(t, "writer_race_with_mixed_same_count_hash_drift", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if !strings.Contains(out, "table=beads gained rows during flatten") ||
@@ -3119,7 +3138,42 @@ func TestCompactScriptDefersMixedSignalsWhenWriterRace(t *testing.T) {
 	if !strings.Contains(out, "mixed row-count gain+hash drift with same-count hash drift is concurrent-writer INSERT+UPDATE") {
 		t.Fatalf("output missing mixed INSERT+UPDATE defer message:\n%s", out)
 	}
+	if !strings.Contains(out, "inserted tables [beads] and updated tables [notes]") {
+		t.Fatalf("mixed defer message must name both proven table sets:\n%s", out)
+	}
 	assertCompactWriterRaceDeferred(t, fixture, out, err, "deferring, will retry next run")
+}
+
+// ga-daywc4 (#6245 path 2, mixed): a writer commits both an INSERT to beads
+// and an UPDATE to notes inside the flatten window, before the reset, so the
+// flatten commit absorbs both. Diffing the drifted tables from the pre-flight
+// snapshot shows the writer's own UPDATE as a modified row — the old mixed
+// proof refused the defer on exactly that. The flatten-window proof diffs
+// both the inserted and the updated table from the pre-reset writer HEAD,
+// proving the flatten itself never modified either, so the mixed race defers.
+func TestCompactScriptDefersPreResetWriterMixedInsertUpdate(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	out, err := fixture.run(t, "writer_race_before_flatten_mixed_insert_update", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if !strings.Contains(out, "table=beads gained rows during flatten") ||
+		!strings.Contains(out, "table=notes value hash changed after flatten without row-count increase") {
+		t.Fatalf("output missing mixed integrity signals:\n%s", out)
+	}
+	if !strings.Contains(out, "pre_reset_HEAD=writercommit") {
+		t.Fatalf("defer message should report the pre-reset writer HEAD:\n%s", out)
+	}
+	if !strings.Contains(out, "inserted tables [beads] and updated tables [notes]") {
+		t.Fatalf("mixed defer message must name both proven table sets:\n%s", out)
+	}
+	assertCompactWriterRaceDeferred(t, fixture, out, err, "deferring, will retry next run")
+	logData, readErr := os.ReadFile(fixture.doltLog)
+	if readErr != nil {
+		t.Fatalf("read dolt log: %v", readErr)
+	}
+	log := string(logData)
+	if !strings.Contains(log, "DOLT_DIFF('writercommit', 'compactcommit', 'beads')") ||
+		!strings.Contains(log, "DOLT_DIFF('writercommit', 'compactcommit', 'notes')") {
+		t.Fatalf("mixed defer proof must diff both tables from the pre-reset writer HEAD:\n%s", log)
+	}
 }
 
 // A proven writer does not by itself explain same-count hash drift: a real
@@ -3137,7 +3191,7 @@ func TestCompactScriptQuarantinesMixedSignalsWhenSameCountDiffProofFails(t *test
 		!strings.Contains(out, "table=notes value hash changed after flatten without row-count increase") {
 		t.Fatalf("output missing mixed integrity signals:\n%s", out)
 	}
-	if !strings.Contains(out, "same-count hash drift for tables [notes] is not proven additive-only") {
+	if !strings.Contains(out, "flatten-window proof failed for table=notes") {
 		t.Fatalf("output missing refused mixed-defer proof:\n%s", out)
 	}
 	if strings.Contains(out, "concurrent-writer INSERT+UPDATE, not corruption") {
