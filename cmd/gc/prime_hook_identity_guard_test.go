@@ -433,3 +433,55 @@ func TestPrimeHookMatchingCwdPrimesLikeNoCwd(t *testing.T) {
 		})
 	}
 }
+
+// TestPrimeHookSymlinkedSelfDirNoMismatch covers AC-4: GC_DIR spelled through
+// a symlinked path prefix with a payload cwd that is the physical path of the
+// same directory — or the reverse — must not report an identity mismatch and
+// must prime the agent normally. Non-regression criterion, like AC-3: the
+// guard classifies scopes, not path spellings.
+func TestPrimeHookSymlinkedSelfDirNoMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		selfLink bool
+	}{
+		{name: "self through symlink, cwd physical", selfLink: true},
+		{name: "self physical, cwd through symlink", selfLink: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPrimeHookIdentityFixture(t)
+			physical := filepath.Join(f.rigA, "work")
+			linkRoot := t.TempDir()
+			link := filepath.Join(linkRoot, "rig-a-link")
+			if err := os.Symlink(f.rigA, link); err != nil {
+				t.Skipf("symlink: %v", err)
+			}
+			t.Setenv("GC_HOOK_EVENT_NAME", "SessionStart")
+			if tc.selfLink {
+				t.Setenv("GC_DIR", filepath.Join(link, "work"))
+				withPrimeHookStdinPayload(t, primeHookIdentityPayload(t, physical))
+			} else {
+				t.Setenv("GC_DIR", physical)
+				withPrimeHookStdinPayload(t, primeHookIdentityPayload(t, filepath.Join(link, "work")))
+			}
+			var stdout, stderr bytes.Buffer
+			context := decodePrimeHookCodexContext(t, &stdout, &stderr)
+			if !strings.Contains(context, "GUARD-CITY-WORKER-PROMPT") {
+				t.Fatalf("additionalContext = %q, want the agent primed normally", context)
+			}
+			if strings.Contains(stderr.String(), "identity mismatch") {
+				t.Fatalf("stderr = %q, want no mismatch for symlink spellings of one directory", stderr.String())
+			}
+			store, err := openCityStoreAt(f.cityDir)
+			if err != nil {
+				t.Fatalf("openCityStoreAt(%s): %v", f.cityDir, err)
+			}
+			bead, err := store.Get(f.sessionID)
+			if err != nil {
+				t.Fatalf("Get(%s): %v", f.sessionID, err)
+			}
+			if key := strings.TrimSpace(bead.Metadata["session_key"]); key != "prov-b" {
+				t.Fatalf("session bead session_key = %q, want the provider key persisted", key)
+			}
+		})
+	}
+}
