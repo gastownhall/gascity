@@ -558,13 +558,19 @@ func handleConvergeSocketCmd(conn net.Conn, payload string, ch chan convergenceR
 
 // convergeTimeoutReply is the socket handler's reply when its bounded reply
 // wait expires: a request it withdrew in time reports that it was not run,
-// while one the event loop already admitted reports the plain timeout —
-// that single in-flight invocation is left to finish normally.
+// while one the event loop already admitted reports an uncertain outcome —
+// that single in-flight invocation is left to finish normally, and a reply
+// that arrived after the wait expired is forwarded rather than dropped.
 func convergeTimeoutReply(req convergenceRequest) convergenceReply {
 	if req.handoff.abandon() {
 		return convergenceReply{Error: "controller did not respond in time; the request was not run"}
 	}
-	return convergenceReply{Error: "controller did not respond in time"}
+	select {
+	case reply := <-req.replyCh:
+		return reply
+	default:
+		return convergenceReply{Error: "controller started the request but did not finish in time; it may still complete"}
+	}
 }
 
 // writeJSONLine marshals v as JSON and writes it as a single line to w.

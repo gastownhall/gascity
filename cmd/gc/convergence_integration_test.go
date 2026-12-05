@@ -1701,6 +1701,34 @@ func TestConvergenceHandoffIsExclusive(t *testing.T) {
 			t.Fatalf("%d of %d concurrent starts won, want exactly 1", got, contenders)
 		}
 	})
+	t.Run("timeout reply decision", func(t *testing.T) {
+		// A request still pending at the timeout was withdrawn and not run.
+		pending := convergenceRequest{replyCh: make(chan convergenceReply, 1), handoff: &convergenceHandoff{}}
+		if got := convergeTimeoutReply(pending); !strings.Contains(got.Error, "the request was not run") {
+			t.Errorf("pending request timeout reply = %+v, want the not-run statement", got)
+		}
+		// A request the event loop already started, whose reply has not
+		// arrived: the outcome is uncertain, not a claim it was not run.
+		started := convergenceRequest{replyCh: make(chan convergenceReply, 1), handoff: &convergenceHandoff{}}
+		started.handoff.start()
+		if got := convergeTimeoutReply(started); !strings.Contains(got.Error, "may still complete") {
+			t.Errorf("started request timeout reply = %+v, want the may-still-complete statement", got)
+		}
+		// A started request whose reply arrived right after the wait
+		// expired: the buffered reply is forwarded unchanged.
+		buffered := convergenceRequest{replyCh: make(chan convergenceReply, 1), handoff: &convergenceHandoff{}}
+		buffered.handoff.start()
+		buffered.replyCh <- convergenceReply{Result: json.RawMessage(`{"late":true}`)}
+		if got := convergeTimeoutReply(buffered); string(got.Result) != `{"late":true}` || got.Error != "" {
+			t.Errorf("started request with buffered reply: got %+v, want the buffered reply forwarded", got)
+		}
+		// A nil handoff (an in-process request) can never be withdrawn, so
+		// its timeout reply uses the started-request wording.
+		noHandoff := convergenceRequest{replyCh: make(chan convergenceReply, 1)}
+		if got := convergeTimeoutReply(noHandoff); !strings.Contains(got.Error, "may still complete") {
+			t.Errorf("nil-handoff timeout reply = %+v, want the started-request wording", got)
+		}
+	})
 }
 
 // newAbandonedHandoff returns a handoff already withdrawn, as it would be
@@ -1916,5 +1944,108 @@ func TestConvergenceAbandonedRequestNotRunForAnyCommand(t *testing.T) {
 				t.Fatalf("queue holds %d after the refused enqueue, want %d (nothing inserted)", got, cap(cr.convergenceReqCh))
 			}
 		})
+	})
+}
+
+// blockingCreateStore wraps a bead store and blocks the first Create after
+// signaling entry, so a test can hold a convergence create mid-flight.
+type blockingCreateStore struct {
+	beads.Store
+	entered chan struct{}
+	release chan struct{}
+	creates atomic.Int32
+}
+
+func (b *blockingCreateStore) Create(bead beads.Bead) (beads.Bead, error) {
+	if b.creates.Add(1) == 1 {
+		close(b.entered)
+		<-b.release
+	}
+	return b.Store.Create(bead)
+}
+
+// TestConvergeSocketCmdStartedRequestMayStillComplete: when the reply wait
+// expires after the event loop already admitted the request, the timeout
+// reply reports an uncertain outcome instead of claiming the request was
+// not run, and that single in-flight invocation is left to finish normally
+// (gastownhall/gascity#8387).
+func TestConvergeSocketCmdStartedRequestMayStillComplete(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cr, store := setupConvergenceRuntime(t)
+
+		// Bind the blocking wrapper through newConvergenceScope so both the
+		// adapter and the handler see it, not just the scope's own handle.
+		wrap := &blockingCreateStore{
+			Store:   store,
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		cr.convScopes[""] = cr.newConvergenceScope("", wrap, cr.cityPath, []string{sharedTestFormulaDir}, false)
+
+		payload, err := json.Marshal(convergenceRequest{
+			Command: "create",
+			Params: map[string]string{
+				"formula":        "test-formula",
+				"target":         "test-agent",
+				"max_iterations": "3",
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+
+		server, client := net.Pipe()
+		defer client.Close() //nolint:errcheck
+		go func() {
+			handleConvergeSocketCmd(server, string(payload), cr.convergenceReqCh)
+			server.Close() //nolint:errcheck
+		}()
+
+		// The event loop dequeues the request between ticks; its create is
+		// admitted and then blocks inside the store. Wait until the socket
+		// handler has enqueued before starting the drain, or the drain's
+		// non-empty check could race the enqueue and find nothing.
+		synctest.Wait()
+		drainDone := make(chan struct{})
+		go func() {
+			defer close(drainDone)
+			cr.processConvergenceRequests(context.Background())
+		}()
+		<-wrap.entered
+
+		line, err := bufio.NewReader(client).ReadString('\n')
+		if err != nil {
+			t.Fatalf("reading reply: %v", err)
+		}
+		var reply convergenceReply
+		if err := json.Unmarshal([]byte(line), &reply); err != nil {
+			t.Fatalf("decoding reply %q: %v", line, err)
+		}
+		if !strings.Contains(reply.Error, "did not finish in time") ||
+			!strings.Contains(reply.Error, "may still complete") {
+			t.Fatalf("reply = %+v, want the uncertain started-request timeout", reply)
+		}
+		if strings.Contains(reply.Error, "the request was not run") {
+			t.Fatalf("reply = %+v, wrongly claims an admitted request was not run", reply)
+		}
+
+		// Release the blocked write: the invocation completes normally and
+		// leaves exactly one live loop, not zero and not two.
+		close(wrap.release)
+		<-drainDone
+
+		loops, err := store.List(beads.ListQuery{Type: "convergence"})
+		if err != nil {
+			t.Fatalf("listing loops: %v", err)
+		}
+		active := 0
+		for _, b := range loops {
+			if b.Status != "closed" {
+				active++
+			}
+		}
+		if active != 1 {
+			t.Fatalf("%d live loops after the started request finished, want exactly 1", active)
+		}
 	})
 }

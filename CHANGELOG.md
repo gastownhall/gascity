@@ -2178,6 +2178,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operator, idle or `gc stop` suspend no longer counts as a rapid crash or
   churn that cleared `session_key`, so the next wake resumes. (thanks @csells)
 
+- **Pending `gc converge` requests that time out are now refused when
+  dequeued** instead of running after the caller sees a failure. Timeout
+  replies distinguish a request that was not run from one that already
+  started and may still complete.
+
 ## [1.5.1] - 2026-10-24
 
 ### Upgrading Notes
