@@ -1364,3 +1364,44 @@ func TestCheckTriggerEventMultipleTypesFileRecorder(t *testing.T) {
 		t.Errorf("closed only: Due = true, want false; reason: %s", result.Reason)
 	}
 }
+
+// filterRecordingProvider records every Filter it is read with.
+type filterRecordingProvider struct {
+	*events.Fake
+	filters []events.Filter
+}
+
+func (p *filterRecordingProvider) List(filter events.Filter) ([]events.Event, error) {
+	p.filters = append(p.filters, filter)
+	return p.Fake.List(filter)
+}
+
+// TestCheckTriggerEventFilterShape pins the shape of the provider read: a
+// single-type on keeps the exact base filter — Type set, Types nil — so
+// providers that key on Type keep receiving it, while a multi-type on reads
+// through Types with Type empty.
+func TestCheckTriggerEventFilterShape(t *testing.T) {
+	single := &filterRecordingProvider{Fake: events.NewFake()}
+	aSingle := Order{Name: "convoy-check", Trigger: "event", On: "bead.closed"}
+	CheckTrigger(aSingle, time.Time{}, neverRan, single, func(string) uint64 { return 7 })
+	if len(single.filters) != 1 {
+		t.Fatalf("single-type reads = %d, want 1", len(single.filters))
+	}
+	if got := single.filters[0]; got.Type != "bead.closed" || len(got.Types) != 0 || got.AfterSeq != 7 {
+		t.Errorf("single-type filter = %+v, want Type=%q Types=nil AfterSeq=7", got, "bead.closed")
+	}
+
+	multi := &filterRecordingProvider{Fake: events.NewFake()}
+	aMulti := Order{Name: "nudge-on-route", Trigger: "event", On: "bead.created,bead.updated"}
+	CheckTrigger(aMulti, time.Time{}, neverRan, multi, func(string) uint64 { return 0 })
+	if len(multi.filters) != 1 {
+		t.Fatalf("multi-type reads = %d, want 1", len(multi.filters))
+	}
+	got := multi.filters[0]
+	if got.Type != "" || len(got.Types) != 2 || got.Types[0] != "bead.created" || got.Types[1] != "bead.updated" {
+		t.Errorf("multi-type filter Type = %q, Types = %v, want empty Type and [bead.created bead.updated]", got.Type, got.Types)
+	}
+	if got.AfterSeq != 0 {
+		t.Errorf("multi-type AfterSeq = %d, want 0", got.AfterSeq)
+	}
+}
