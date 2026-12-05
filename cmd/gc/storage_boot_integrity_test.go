@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -98,5 +99,83 @@ func TestControllerStorageBootGateRefusesCorruptBinding(t *testing.T) {
 	}
 	if !strings.Contains(payload.Invariant, "gc storage snapshot restore") {
 		t.Errorf("the event's invariant does not name the restore command: %q", payload.Invariant)
+	}
+}
+
+// countBindingQuickChecks swaps the page probe's seam for one that records
+// every path it is asked about and still runs the real probe, and returns the
+// recording slice's pointer.
+func countBindingQuickChecks(t *testing.T) *[]string {
+	t.Helper()
+	orig := infraBindingQuickCheck
+	probed := &[]string{}
+	infraBindingQuickCheck = func(ctx context.Context, path string) error {
+		*probed = append(*probed, path)
+		return orig(ctx, path)
+	}
+	t.Cleanup(func() { infraBindingQuickCheck = orig })
+	return probed
+}
+
+// TestControllerStorageBootGateProvesHealthyPagesOnce is #9231's AC-3: on a
+// healthy converged binding the controller's gate runs the page probe exactly
+// once, on the binding's database, and serves the same verdict, the same
+// routes' target and the same event as the gate every non-controller caller
+// gets (storageBootGateWith at zero opts — the plain storageBootGate of the
+// design, which the controller's entry point now wraps; see the AC-1
+// deviation).
+func TestControllerStorageBootGateProvesHealthyPagesOnce(t *testing.T) {
+	probed := countBindingQuickChecks(t)
+	request, target := convergedSplitCity(t)
+
+	rec := events.NewFake()
+	var stderr strings.Builder
+	routes, err := storageBootGate(request.CityPath, request.Cfg, "gc start", rec, &stderr)
+	if err != nil {
+		t.Fatalf("the controller's gate refused a healthy converged city: %v", err)
+	}
+	defer routes.close() //nolint:errcheck // test cleanup
+	if len(*probed) != 1 || (*probed)[0] != target.Database {
+		t.Fatalf("the probe ran %d time(s) on %v; want exactly once on %s", len(*probed), *probed, target.Database)
+	}
+	if routes.bootVerdict.Outcome != infraMigrationConverged {
+		t.Fatalf("the probing gate's verdict is %s; want converged", routes.bootVerdict.Outcome)
+	}
+	if !strings.Contains(stderr.String(), "PRAGMA quick_check") || !strings.Contains(stderr.String(), "ok in") {
+		t.Errorf("the probe logged no ok line: %q", stderr.String())
+	}
+	probingEvent, probingPayload := decodeStorageBindingOutcome(t, rec)
+	if probingEvent.Type != events.StorageBindingConverged {
+		t.Fatalf("the probing gate published %s; want %s", probingEvent.Type, events.StorageBindingConverged)
+	}
+	if probingPayload.Outcome != "converged" || probingPayload.Serving == nil || !*probingPayload.Serving {
+		t.Fatalf("the probing gate's event is %q serving=%v; want converged serving=true", probingPayload.Outcome, probingPayload.Serving)
+	}
+
+	// The same city through the non-probing gate — what the CLI funnel and the
+	// v2 reconcile probe run — answers the same verdict and event without
+	// touching a page.
+	before := len(*probed)
+	rec2 := events.NewFake()
+	routes2, err := storageBootGateWith(request.CityPath, request.Cfg, "gc start", rec2, io.Discard, storageBootGateOpts{})
+	if err != nil {
+		t.Fatalf("the non-probing gate refused the healthy converged city: %v", err)
+	}
+	defer routes2.close() //nolint:errcheck // test cleanup
+	if got := len(*probed) - before; got != 0 {
+		t.Fatalf("the non-probing gate ran the page probe %d time(s)", got)
+	}
+	if routes2.bootVerdict.Outcome != infraMigrationConverged {
+		t.Fatalf("the non-probing gate's verdict is %s; want converged", routes2.bootVerdict.Outcome)
+	}
+	if routes2.target.Database != routes.target.Database {
+		t.Fatalf("the gates serve different databases: %s and %s", routes.target.Database, routes2.target.Database)
+	}
+	plainEvent, plainPayload := decodeStorageBindingOutcome(t, rec2)
+	if plainEvent.Type != probingEvent.Type || plainPayload.Outcome != probingPayload.Outcome ||
+		(plainPayload.Serving == nil) != (probingPayload.Serving == nil) ||
+		(plainPayload.Serving != nil && *plainPayload.Serving != *probingPayload.Serving) {
+		t.Fatalf("the non-probing gate's event (%s %q serving=%v) differs from the probing gate's (%s %q serving=%v)",
+			plainEvent.Type, plainPayload.Outcome, plainPayload.Serving, probingEvent.Type, probingPayload.Outcome, probingPayload.Serving)
 	}
 }
