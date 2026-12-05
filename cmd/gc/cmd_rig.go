@@ -1179,7 +1179,12 @@ func cmdRigSuspend(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	cityPath := ctx.CityPath
-	if c := apiClient(cityPath); c != nil {
+	// The supervisor fallthrough route, not apiClient: a supervisor-managed
+	// city has a live controller socket of unknown hosting mode and no
+	// [api] port, the shape where the general route returns nil and the
+	// direct write below cannot poke the out-of-process controller. The
+	// reason string is unused: this command has the local fallback.
+	if c, _ := supervisorFallthroughMutationAPIClient(cityPath); c != nil {
 		err := c.SuspendRig(rigName)
 		if err == nil {
 			fmt.Fprintf(stdout, "Suspended rig '%s'\n", rigName) //nolint:errcheck // best-effort stdout
@@ -1348,7 +1353,9 @@ func cmdRigResume(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	cityPath := ctx.CityPath
-	if c := apiClient(cityPath); c != nil {
+	// Same supervisor fallthrough route as cmdRigSuspend: the supervisor
+	// hosts the controller for a city with no standalone [api] port.
+	if c, _ := supervisorFallthroughMutationAPIClient(cityPath); c != nil {
 		err := c.ResumeRig(rigName)
 		if err == nil {
 			fmt.Fprintf(stdout, "Resumed rig '%s'\n", rigName) //nolint:errcheck // best-effort stdout
