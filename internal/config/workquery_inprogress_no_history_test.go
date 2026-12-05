@@ -55,6 +55,10 @@ esac
 // `ephemeral` field, because a no-history row's Ephemeral=false is omitempty.
 const noHistoryStepRow = `{"id":"nh-step","issue_type":"task","status":"in_progress","assignee":"gc-sess-1","metadata":{"gc.kind":"task","gc.root_bead_id":"nh-root"}}`
 
+// noHistoryRootRow is the session's graph.v2 workflow root, also a no-history
+// row, which sorts ahead of its step.
+const noHistoryRootRow = `{"id":"nh-root","issue_type":"task","status":"in_progress","assignee":"gc-sess-1","metadata":{"gc.kind":"workflow","gc.formula_contract":"graph.v2"}}`
+
 // noHistoryAgentShapes are the agent shapes whose work query carries the
 // crash-recovery tier: a plain agent, a pool agent, and the legacy
 // control-dispatcher shape whose tier loops over `$cand`.
@@ -90,6 +94,31 @@ func TestBD105WorkQueryResumesClaimedNoHistoryStep(t *testing.T) {
 			}
 			if ids["routed-bead"] {
 				t.Fatalf("work query = %q served fresh routed work while the session's own claim was stranded", res.stdout)
+			}
+		})
+	}
+}
+
+// TestBD105WorkQueryPrefersOwnedNoHistoryStepBehindGraphRoot is AC-2: when the
+// session's first in-progress row is its graph.v2 root and its owned step
+// sorts behind it, both visible only with `--include-ephemeral`, the tier's
+// candidates read behind the graph anchor also reaches that plane and serves
+// the step, not the root and not fresh work.
+func TestBD105WorkQueryPrefersOwnedNoHistoryStepBehindGraphRoot(t *testing.T) {
+	requireJQ(t)
+	for _, shape := range noHistoryAgentShapes() {
+		t.Run(shape.name, func(t *testing.T) {
+			res := runGeneratedQueryWithBD(t, shape.agent.EffectiveWorkQueryFor(singleStoreTopology()),
+				noHistoryEnv("["+noHistoryRootRow+","+noHistoryStepRow+"]"), fakeGCReadyFails, fakeBDNoHistoryClaim)
+			if res.exit != 0 {
+				t.Fatalf("work query exited %d (stdout=%q stderr=%q)", res.exit, res.stdout, res.stderr)
+			}
+			ids := workQueryOutputIDs(t, strings.TrimSpace(res.stdout))
+			if !ids["nh-step"] {
+				t.Fatalf("work query = %q, want the owned no-history step nh-step", res.stdout)
+			}
+			if ids["nh-root"] || ids["routed-bead"] {
+				t.Fatalf("work query = %q, the owned step must win over the graph root and fresh work", res.stdout)
 			}
 		})
 	}
