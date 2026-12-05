@@ -196,3 +196,46 @@ func TestDoctorListsLegacyHoldsUnderLegacy(t *testing.T) {
 		}
 	}
 }
+
+// TestDoctorWarnsOnLegacyPinWithNoHold pins the S1 deprecation: an explicit
+// legacy pin on a city v2 can run is a warning naming the removal, with the
+// removal hint and no holds; a hold (chat idle_timeout) keeps it OK with
+// that hold listed. The alias spellings keep their own warning (AC-3).
+func TestDoctorWarnsOnLegacyPinWithNoHold(t *testing.T) {
+	pin := v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "legacy" })
+	r := newSessionReconcilerDoctorCheck(pin, noEnv).Run(&doctor.CheckContext{})
+	if r.Status != doctor.StatusWarning {
+		t.Errorf("status = %v (%s), want warning", r.Status, r.Message)
+	}
+	for _, want := range []string{
+		"session reconciler: legacy (set by [daemon] session_reconciler)",
+		"is deprecated and will be removed, and nothing in this config needs it",
+	} {
+		if !strings.Contains(r.Message, want) {
+			t.Errorf("message = %q, want one containing %q", r.Message, want)
+		}
+	}
+	if r.FixHint != legacyPinRemovalHint {
+		t.Errorf("fix hint = %q, want %q", r.FixHint, legacyPinRemovalHint)
+	}
+	if len(r.Details) != 0 {
+		t.Errorf("details = %q, want none: nothing holds this city on legacy", r.Details)
+	}
+
+	breaker := v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "legacy"; c.Daemon.SessionCircuitBreaker = true })
+	if r = newSessionReconcilerDoctorCheck(breaker, noEnv).Run(&doctor.CheckContext{}); r.Status != doctor.StatusWarning || !strings.Contains(r.Message, "is deprecated and will be removed") {
+		t.Errorf("breaker city: %v %q, want the same deprecation warning", r.Status, r.Message)
+	}
+
+	held := v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "legacy"; c.ChatSessions.IdleTimeout = "1h" })
+	r = newSessionReconcilerDoctorCheck(held, noEnv).Run(&doctor.CheckContext{})
+	if r.Status != doctor.StatusOK {
+		t.Errorf("held city: status = %v (%s), want OK: the hold earns legacy", r.Status, r.Message)
+	}
+	if len(r.Details) != 1 || !strings.HasPrefix(r.Details[0], "legacy hold PAR-CHAT: ") {
+		t.Errorf("held city: details = %q, want one PAR-CHAT hold", r.Details)
+	}
+	if strings.Contains(r.Message, "is deprecated") {
+		t.Errorf("held city: message = %q, want no deprecation: the hold needs legacy", r.Message)
+	}
+}

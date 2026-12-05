@@ -283,10 +283,15 @@ func (*sessionReconcilerDoctorCheck) WarmupEligible() bool { return false }
 // Fix implements doctor.Check.
 func (*sessionReconcilerDoctorCheck) Fix(_ *doctor.CheckContext) error { return nil }
 
+// legacyPinRemovalHint is the fix for a legacy pin no hold needs: v2 is the
+// default, so the pin is removable (S1 of the legacy retirement plan).
+const legacyPinRemovalHint = `remove session_reconciler (v2 is the default) or set session_reconciler = "v2"`
+
 // Run implements doctor.Check: an error for any value the controller latch
 // refuses (unknown, or an explicit v2 while inadmissible); a warning for an
 // alias, for an unset key that falls back to legacy (naming every reason),
-// and for a v2 city that sets a key v2 ignores (v2IgnoredSettings); OK
+// for a legacy pin no hold needs (deprecated, with the removal hint), and
+// for a v2 city that sets a key v2 ignores (v2IgnoredSettings); OK
 // otherwise. The message names the resolved mode and why: set explicitly, the
 // v2 default, or the legacy fallback. Resolution comes from the latch itself,
 // so doctor and controller start never disagree. Under legacy it also
@@ -354,10 +359,17 @@ func (c *sessionReconcilerDoctorCheck) Run(ctx *doctor.CheckContext) *doctor.Che
 	// The legacy retirement inventory: what holds this city on the legacy
 	// reconciler (legacyHolds). Listed only under legacy — an error above
 	// forces mode to legacy, so a refused explicit v2 still sees its holds —
-	// while a city running v2 has none by construction.
+	// while a city running v2 has none by construction. A pin no hold needs
+	// is pure lag: warn, with the removal hint (aliases get AC-3's spelling).
 	if mode == reconcilerLegacy {
-		for _, h := range legacyHolds(c.cfg, cityPathOf(ctx), c.lookupEnv) {
+		holds := legacyHolds(c.cfg, cityPathOf(ctx), c.lookupEnv)
+		for _, h := range holds {
 			r.Details = append(r.Details, "legacy hold "+h.ID+": "+h.Reason)
+		}
+		if err == nil && len(holds) == 0 && !alias && res.Reason == reconcilerExplicit {
+			r.Status = doctor.StatusWarning
+			r.Message += " is deprecated and will be removed, and nothing in this config needs it"
+			r.FixHint = legacyPinRemovalHint
 		}
 	}
 	if mode == reconcilerV2 && ctx != nil && ctx.CityPath != "" && c.queryPass != nil {
