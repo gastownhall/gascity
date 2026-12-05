@@ -62,21 +62,29 @@ func SweepStale(parent, prefix string) {
 	parent = filepath.Clean(parent)
 	var stale []int
 	for pid, cmd := range scanDoltSQLServers() {
-		runDir, ok := runDirUnder(doltConfigPath(cmd), parent, prefix)
-		if !ok {
-			runDir, ok = runDirUnder(doltDataDirPath(cmd), parent, prefix)
+		if staleRunDirServer(pid, cmd, parent, prefix, nil, pidAlive) {
+			stale = append(stale, pid)
 		}
-		if !ok {
-			continue
-		}
-		owner, ok := ownerPIDFromRunDir(filepath.Base(runDir), prefix)
-		if !ok || pidAlive(owner) {
-			continue
-		}
-		stale = append(stale, pid)
 	}
 	reapPIDs(stale)
 }
+
+// staleRunDirServer reports whether the dolt server pid (command line cmd)
+// belongs to a run dir under parent whose owner has exited.
+func staleRunDirServer(_ int, cmd, parent, prefix string, _, alive func(int) bool) bool {
+	runDir, ok := runDirUnder(doltConfigPath(cmd), parent, prefix)
+	if !ok {
+		runDir, ok = runDirUnder(doltDataDirPath(cmd), parent, prefix)
+	}
+	if !ok {
+		return false
+	}
+	owner, ok := ownerPIDFromRunDir(filepath.Base(runDir), prefix)
+	return ok && !alive(owner)
+}
+
+// samePIDNamespaceAsSelf reports whether pid runs in this process's PID namespace.
+func samePIDNamespaceAsSelf(int) bool { return true }
 
 // SweepOrphanStoreDirs runs the symptom-based fallback sweep
 // (internal/doltorphan.Sweep) over root, removing stray dolt store
