@@ -464,7 +464,7 @@ func (cr *CityRuntime) handleConvergenceRequest(ctx context.Context, req converg
 	// behind that caller's back and, on a retry, create a second loop for
 	// the same work (gastownhall/gascity#8387).
 	if !req.handoff.start() {
-		return convergenceReply{Error: "request abandoned: caller's reply wait already expired"}
+		return convergenceReply{Error: fmt.Sprintf("%s request not started: it is no longer pending because the caller's reply wait expired", req.Command)}
 	}
 	if cr.convScopes == nil {
 		return convergenceReply{Error: "convergence not available (no bead store)"}
