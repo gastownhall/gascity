@@ -599,6 +599,8 @@ func TestHookClaimStopGateReadsLeaveTheCASItsFullBudget(t *testing.T) {
 			reclaim  bool // the live step holds a stale lease the opt-in reclaim frees
 		}{
 			{name: "single candidate"},
+			{name: "behind a stranded step", stranded: true},
+			{name: "stale lease behind a stranded step", stranded: true, reclaim: true},
 		} {
 			if tc.reclaim && tier.assignee != "" {
 				continue // the stale-lease reclaim is a routed-tier lane
