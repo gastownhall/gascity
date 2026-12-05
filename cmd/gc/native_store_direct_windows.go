@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -28,9 +27,10 @@ import (
 // keeps the canonical target as the only one probed.
 //
 // bd writes such a scope's config, so it never resolves as canonical, and the
-// identity check would otherwise have no endpoint to read the database's
-// project_id from. The check is not relaxed: the project_id is still read from
-// this server and compared with the scope's metadata.
+// identity and schema checks would otherwise have no endpoint to read the
+// database's project_id and migration cursors from. Neither check is relaxed:
+// the project_id is still read from this server and compared with the scope's
+// metadata, and the cursors with the linked library's.
 func providerOwnedDirectProbeTarget(cityPath, scope string) (contract.DoltConnectionTarget, bool) {
 	entry, owned, err := providerOwnedScopeState(cityPath, scope)
 	if err != nil || !owned || entry.State != providerScopeReady {
@@ -69,26 +69,6 @@ func providerOwnedDirectServerRecordMatches(scope, host, port string) bool {
 		return false
 	}
 	return providerOwnedDirectListenerOwnedByPID(host, port, pid)
-}
-
-func readProviderOwnedDirectServerRecord(scope string) (int, string, bool) {
-	pidRaw, err := os.ReadFile(filepath.Join(scope, ".beads", "dolt-server.pid"))
-	if err != nil {
-		return 0, "", false
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
-	if err != nil || pid <= 0 {
-		return 0, "", false
-	}
-	portRaw, err := os.ReadFile(filepath.Join(scope, ".beads", "dolt-server.port"))
-	if err != nil {
-		return 0, "", false
-	}
-	port := strings.TrimSpace(string(portRaw))
-	if value, err := strconv.Atoi(port); err != nil || value <= 0 {
-		return 0, "", false
-	}
-	return pid, port, true
 }
 
 func providerOwnedDirectProcessImageIsDolt(handle windows.Handle) bool {
