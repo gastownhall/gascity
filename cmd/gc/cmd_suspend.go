@@ -75,7 +75,9 @@ func cmdSuspend(args []string, jsonOut bool, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc suspend: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	if c := apiClient(cityPath); c != nil {
+	// The mutation route reaches a supervisor-managed city that has no
+	// standalone [api] port; a nil client takes the direct write below.
+	if c, _ := supervisorFallthroughMutationAPIClient(cityPath); c != nil {
 		err := c.SuspendCity()
 		if err == nil {
 			return writeCitySuspensionSuccess(stdout, stderr, cityPath, true, jsonOut)
@@ -96,7 +98,9 @@ func cmdResume(args []string, jsonOut bool, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc resume: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	if c := apiClient(cityPath); c != nil {
+	// The mutation route reaches a supervisor-managed city that has no
+	// standalone [api] port; a nil client takes the direct write below.
+	if c, _ := supervisorFallthroughMutationAPIClient(cityPath); c != nil {
 		err := c.ResumeCity()
 		if err == nil {
 			return writeCitySuspensionSuccess(stdout, stderr, cityPath, false, jsonOut)
