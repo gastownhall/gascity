@@ -26,7 +26,8 @@
 # otherwise the snapshot itself — and commit_is_ancestor is the ancestry
 # check that decision fail-closes on.
 #
-# Depends on `query_single_cell` and `valid_table_name` from run.sh.
+# Depends on `query_single_cell`, `valid_table_name` and `dolt_query` from
+# run.sh.
 
 # diff_is_additive_only <db> <from_head> <to_head> <table>
 # Returns 0 iff the table's <from>..<to> content diff contains only `added`
@@ -129,5 +130,57 @@ resolve_flatten_proof_base() {
   fi
   commit_is_ancestor "$_rf_db" "$_rf_preflight" "$_rf_pre_reset" || return 1
   printf '%s' "$_rf_pre_reset"
+  return 0
+}
+
+# flatten_window_preserved <db> <from_head> <to_head> — prove the flatten
+# window itself is content-preserving: every table DOLT_DIFF_STAT reports
+# between the two heads has rows_deleted=0 AND rows_modified=0, so the window
+# only ever added rows. The quarantine auto-clear path (#6245 path 2) judges
+# exactly this window — the base resolved by resolve_flatten_proof_base to
+# the flatten commit the marker recorded — because writers that commit AFTER
+# the flatten commit dirty every window ending at the current HEAD forever,
+# and a proof anchored there can never confirm again no matter how benign the
+# race was. An empty drifted-table list is preserved (the window changed
+# nothing), unlike diff_stat_preserved_tables where an empty list is no
+# proof. Sets flatten_window_tables to the space-joined list of drifted
+# tables proven clean (empty when none drifted). Fails closed (non-zero,
+# flatten_window_tables empty) on a missing/invalid endpoint (both are
+# quarantine-marker file input interpolated into SQL, so they must be plain
+# alphanumeric hashes), a table-list probe failure, an invalid table name,
+# a per-table probe failure, a non-numeric result, or any deleted/modified
+# row count above zero.
+flatten_window_preserved() {
+  _fw_db="$1"
+  _fw_from="$2"
+  _fw_to="$3"
+  flatten_window_tables=""
+  [ -n "$_fw_from" ] && [ -n "$_fw_to" ] || return 1
+  case "$_fw_from" in ''|*[!A-Za-z0-9]*) return 1 ;; esac
+  case "$_fw_to" in ''|*[!A-Za-z0-9]*) return 1 ;; esac
+  _fw_stat_tmp=$(mktemp)
+  if ! dolt_query "$_fw_db" \
+    "SELECT table_name FROM DOLT_DIFF_STAT('$_fw_from', '$_fw_to')" \
+    > "$_fw_stat_tmp" 2>/dev/null; then
+    rm -f "$_fw_stat_tmp"
+    return 1
+  fi
+  _fw_tables=$(awk 'NR>=4 && /^\|/ {gsub(/^\| | \|$/, ""); gsub(/ /, ""); if ($0 != "") print}' "$_fw_stat_tmp")
+  rm -f "$_fw_stat_tmp"
+  for _fw_t in $_fw_tables; do
+    valid_table_name "$_fw_t" || return 1
+    _fw_deleted=$(query_single_cell "$_fw_db" "flatten window rows_deleted probe failed for table=$_fw_t" \
+      "SELECT rows_deleted FROM DOLT_DIFF_STAT('$_fw_from', '$_fw_to', '$_fw_t')") || return 1
+    case "$_fw_deleted" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    _fw_modified=$(query_single_cell "$_fw_db" "flatten window rows_modified probe failed for table=$_fw_t" \
+      "SELECT rows_modified FROM DOLT_DIFF_STAT('$_fw_from', '$_fw_to', '$_fw_t')") || return 1
+    case "$_fw_modified" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$_fw_deleted" -eq 0 ] && [ "$_fw_modified" -eq 0 ] || return 1
+    flatten_window_tables="$flatten_window_tables $_fw_t"
+  done
   return 0
 }

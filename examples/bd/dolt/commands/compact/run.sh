@@ -3562,36 +3562,73 @@ flatten_database() {
     quarantine_created_at=$(compact_marker_value "$quarantine_dir" "$db" created_at || true)
     case "${quarantine_reason:-}" in
       "post-flatten table value hash changed without row-count increase"|"post-flatten value hash changed without row-count increase"|"post-flatten table value hash changed with row-count increase"|"post-flatten value hash changed with row-count increase")
-        autoclear_preflight_head=$(compact_marker_value "$quarantine_dir" "$db" flatten_preflight_head || true)
-        # Prove preservation from the pinned evidence branch when the marker
-        # names it: flatten orphaned the raw preflight commit, and auto-GC may
-        # already have collected it (ga-f5n). Only the exact branch this
-        # script pins for $db is trusted; anything else falls back to the hash.
-        autoclear_diff_from="$autoclear_preflight_head"
-        autoclear_marker_ref=$(compact_marker_value "$quarantine_dir" "$db" flatten_preflight_ref || true)
-        if [ -n "$autoclear_marker_ref" ] && \
-           [ "$autoclear_marker_ref" = "$(preflight_evidence_ref "$db" || true)" ]; then
-          autoclear_diff_from="$autoclear_marker_ref"
-        fi
-        autoclear_preserved_tables_tmp=$(mktemp)
-        if autoclear_current_head=$(head_commit "$db") && [ -n "$autoclear_current_head" ] && \
-           diff_stat_preserved_tables "$db" "$autoclear_diff_from" "$autoclear_current_head" > "$autoclear_preserved_tables_tmp" && \
-           db_root_drift_within_verified_tables "$db" "$autoclear_diff_from" "$autoclear_current_head" "$autoclear_preserved_tables_tmp"; then
-          rm -f "$autoclear_preserved_tables_tmp"
-          printf 'compact: db=%s integrity quarantine marker auto-cleared — drift confined to content-preserved table(s) [%s] via DOLT_DIFF_STAT(%s..%s), reason=%s created_at=%s\n' \
-            "$db" "${db_root_drift_proven_tables:-}" "${autoclear_diff_from:-<empty>}" "$autoclear_current_head" "${quarantine_reason:-<unknown>}" "${quarantine_created_at:-<unknown>}" >&2
-          emit_compact_quarantine_event "$db" "compact-quarantine-autoclear" "$quarantine_marker" "${quarantine_reason:-<unknown>}" "${quarantine_created_at:-<unknown>}"
-          mail_compact_quarantine_alert "$db" "compact-quarantine-autoclear" "$quarantine_marker" "${quarantine_reason:-<unknown>}" "${quarantine_created_at:-<unknown>}" || true
-          rm -f "$quarantine_marker"
-          # Preservation is proven, so the evidence branch has done its job;
-          # drop it so it stops holding the orphaned pre-flatten graph.
-          unpin_preflight_evidence "$db"
+        autoclear_flatten_head=$(compact_marker_value "$quarantine_dir" "$db" flatten_head || true)
+        if [ -n "$autoclear_flatten_head" ]; then
+          # ga-daywc4 (#6245 path 2): markers that record the flatten commit
+          # are judged by the flatten-window proof. The window the flatten
+          # created is base..flatten_HEAD where base comes from the marker's
+          # own recorded heads (resolve_flatten_proof_base), and flatten_HEAD
+          # must still be an ancestor of the current HEAD. Writers that
+          # committed after the flatten land OUTSIDE that window, so they can
+          # no longer hold a benign quarantine closed — under the pre-flight →
+          # current-HEAD window they dirtied it permanently and the marker
+          # blocked GC of a busy store for good. No pinned-ref swap: while the
+          # marker exists, the evidence branch pinned at quarantine time keeps
+          # the pre-flatten commits reachable by hash. No fallback to the
+          # legacy window either — a marker that fails this proof needs an
+          # operator, not a second opinion.
+          autoclear_preflight_head=$(compact_marker_value "$quarantine_dir" "$db" flatten_preflight_head || true)
+          autoclear_pre_reset_head=$(compact_marker_value "$quarantine_dir" "$db" flatten_pre_reset_head || true)
+          if autoclear_proof_base=$(resolve_flatten_proof_base "$db" "$autoclear_preflight_head" "$autoclear_pre_reset_head") && \
+             autoclear_current_head=$(head_commit "$db") && [ -n "$autoclear_current_head" ] && \
+             commit_is_ancestor "$db" "$autoclear_flatten_head" "$autoclear_current_head" && \
+             flatten_window_preserved "$db" "$autoclear_proof_base" "$autoclear_flatten_head"; then
+            printf 'compact: db=%s integrity quarantine marker auto-cleared — flatten window DOLT_DIFF_STAT(%s..%s) proven content-preserved for table(s) [%s], flatten_HEAD=%s is an ancestor of current HEAD=%s so commits after the flatten do not reopen the window, reason=%s created_at=%s\n' \
+              "$db" "$autoclear_proof_base" "$autoclear_flatten_head" "${flatten_window_tables# }" "$autoclear_flatten_head" "$autoclear_current_head" "${quarantine_reason:-<unknown>}" "${quarantine_created_at:-<unknown>}" >&2
+            emit_compact_quarantine_event "$db" "compact-quarantine-autoclear" "$quarantine_marker" "${quarantine_reason:-<unknown>}" "${quarantine_created_at:-<unknown>}"
+            mail_compact_quarantine_alert "$db" "compact-quarantine-autoclear" "$quarantine_marker" "${quarantine_reason:-<unknown>}" "${quarantine_created_at:-<unknown>}" || true
+            rm -f "$quarantine_marker"
+            # Preservation is proven, so the evidence branch has done its job;
+            # drop it so it stops holding the orphaned pre-flatten graph.
+            unpin_preflight_evidence "$db"
+          else
+            printf 'compact: db=%s cannot auto-clear integrity quarantine marker — flatten-window preservation proof did not confirm (window base resolution, flatten_HEAD ancestry, or DOLT_DIFF_STAT(%s..%s) preservation failed; reason=%s)\n' \
+              "$db" "${autoclear_proof_base:-<unresolved>}" "$autoclear_flatten_head" "${quarantine_reason:-<unknown>}" >&2
+            report_existing_quarantine "$db"
+            return 1
+          fi
         else
-          rm -f "$autoclear_preserved_tables_tmp"
-          printf 'compact: db=%s cannot auto-clear integrity quarantine marker — preservation proof did not confirm drift is confined to content-preserved, verified tables (reason=%s)\n' \
-            "$db" "${quarantine_reason:-<unknown>}" >&2
-          report_existing_quarantine "$db"
-          return 1
+          autoclear_preflight_head=$(compact_marker_value "$quarantine_dir" "$db" flatten_preflight_head || true)
+          # Prove preservation from the pinned evidence branch when the marker
+          # names it: flatten orphaned the raw preflight commit, and auto-GC may
+          # already have collected it (ga-f5n). Only the exact branch this
+          # script pins for $db is trusted; anything else falls back to the hash.
+          autoclear_diff_from="$autoclear_preflight_head"
+          autoclear_marker_ref=$(compact_marker_value "$quarantine_dir" "$db" flatten_preflight_ref || true)
+          if [ -n "$autoclear_marker_ref" ] && \
+             [ "$autoclear_marker_ref" = "$(preflight_evidence_ref "$db" || true)" ]; then
+            autoclear_diff_from="$autoclear_marker_ref"
+          fi
+          autoclear_preserved_tables_tmp=$(mktemp)
+          if autoclear_current_head=$(head_commit "$db") && [ -n "$autoclear_current_head" ] && \
+             diff_stat_preserved_tables "$db" "$autoclear_diff_from" "$autoclear_current_head" > "$autoclear_preserved_tables_tmp" && \
+             db_root_drift_within_verified_tables "$db" "$autoclear_diff_from" "$autoclear_current_head" "$autoclear_preserved_tables_tmp"; then
+            rm -f "$autoclear_preserved_tables_tmp"
+            printf 'compact: db=%s integrity quarantine marker auto-cleared — drift confined to content-preserved table(s) [%s] via DOLT_DIFF_STAT(%s..%s), reason=%s created_at=%s\n' \
+              "$db" "${db_root_drift_proven_tables:-}" "${autoclear_diff_from:-<empty>}" "$autoclear_current_head" "${quarantine_reason:-<unknown>}" "${quarantine_created_at:-<unknown>}" >&2
+            emit_compact_quarantine_event "$db" "compact-quarantine-autoclear" "$quarantine_marker" "${quarantine_reason:-<unknown>}" "${quarantine_created_at:-<unknown>}"
+            mail_compact_quarantine_alert "$db" "compact-quarantine-autoclear" "$quarantine_marker" "${quarantine_reason:-<unknown>}" "${quarantine_created_at:-<unknown>}" || true
+            rm -f "$quarantine_marker"
+            # Preservation is proven, so the evidence branch has done its job;
+            # drop it so it stops holding the orphaned pre-flatten graph.
+            unpin_preflight_evidence "$db"
+          else
+            rm -f "$autoclear_preserved_tables_tmp"
+            printf 'compact: db=%s cannot auto-clear integrity quarantine marker — preservation proof did not confirm drift is confined to content-preserved, verified tables (reason=%s)\n' \
+              "$db" "${quarantine_reason:-<unknown>}" >&2
+            report_existing_quarantine "$db"
+            return 1
+          fi
         fi
         ;;
       *)

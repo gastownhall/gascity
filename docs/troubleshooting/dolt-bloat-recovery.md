@@ -575,14 +575,24 @@ should treat these strings as the current vocabulary:
 
 Four of these reasons are known writer-race false positives and are
 **auto-clearable**. On its next scheduled run, `gc dolt compact`'s flatten
-path re-proves content preservation with a fresh
-`DOLT_DIFF_STAT(<marker flatten_preflight_head>, <current HEAD>)`: every
-drifted table must report `rows_deleted=0` and `rows_modified=0`, and the
-drift must stay confined to that proved set. On success compact removes the
-marker, emits the usual alert and event, and continues through flatten and
-full GC in the same cycle. Any probe failure, deleted or modified row, drift
-outside the proved set, or any other reason keeps the marker and blocks GC.
-You do not need to clear these by hand — check the compactor log first.
+path re-proves content preservation and, on success, removes the marker,
+emits the usual alert and event, and continues through flatten and full GC in
+the same cycle. You do not need to clear these by hand — check the compactor
+log first.
+
+Markers written by current compact record the flatten commit
+(`flatten_head`) and are judged on the flatten window: compact resolves the
+proof base from the marker's recorded pre-flight and pre-reset HEADs, proves
+the flatten commit is still an ancestor of the current HEAD, and requires
+`DOLT_DIFF_STAT(<proof base>, <flatten_head>)` to report `rows_deleted=0`
+and `rows_modified=0` for every drifted table. The window ends at the
+flatten commit, so writers that keep committing after the race cannot hold
+the quarantine closed — their changes are outside the window it judges.
+Markers from older runs without `flatten_head` keep the earlier proof
+instead: a fresh `DOLT_DIFF_STAT` from the pinned evidence branch (or the
+recorded pre-flight HEAD) to the current HEAD, with the drift confined to
+the proved set. Any probe failure, deleted or modified row, unproven
+ancestry, or any other reason keeps the marker and blocks GC.
 
 When flatten verify sees a concurrent writer (HEAD moved across the flatten
 window), those table-hash reasons are not written. Compact defers full GC to
@@ -608,9 +618,11 @@ branch if it quarantines. Use the branch, not the raw hash, for
 `DOLT_DIFF_STAT` / `DOLT_DIFF`. If the marker has no `flatten_preflight_ref`
 and the recorded preflight hash is not resolvable (`target commit not found`),
 row preservation cannot be proven — **leave the marker in place**. The
-race-class auto-clear proves preservation from the same branch, and compact
-drops the branch itself once preservation is proven (auto-clear, or the next
-flatten whose integrity check passes), so full GC can reclaim the old history.
+race-class auto-clear relies on that branch too: markers that record
+`flatten_head` prove their window by raw hash, which stays resolvable because
+the branch pins it, and compact drops the branch itself once preservation is
+proven (auto-clear, or the next flatten whose integrity check passes), so
+full GC can reclaim the old history.
 
 Alert-cadence bookkeeping is deliberately separate from that evidence. The
 compactor stores `seen_count`, `notify_count`, and last-notified fields under

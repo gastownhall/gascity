@@ -1184,6 +1184,26 @@ case "$query" in
         exit 0
       fi
     fi
+    # quarantine_autoclear_later_writer_updates: cycle 2 of the auto-clear
+    # pair. Writers committed AFTER the flatten commit (cycle 1's
+    # compactcommit), so the current HEAD is writercommit while the state
+    # file still says compactcommit. Only the first HEAD probe of the run —
+    # the quarantine auto-clear HEAD check — reports writercommit; the run's
+    # own pre-flight/flatten/post-verify cycle then proceeds from the real
+    # state, exactly like a clean run.
+    if [ "$mode" = "quarantine_autoclear_later_writer_updates" ]; then
+      calls_file="$state_file.autoclear-head-calls"
+      calls=0
+      if [ -f "$calls_file" ]; then
+        calls="$(cat "$calls_file")"
+      fi
+      calls=$((calls + 1))
+      printf '%%s\n' "$calls" > "$calls_file"
+      if [ "$calls" -eq 1 ]; then
+        print_cell writercommit
+        exit 0
+      fi
+    fi
     print_cell "$(current_head)"
     exit 0
     ;;
@@ -1675,6 +1695,26 @@ case "$query" in
       esac
       exit 0
     fi
+    if [ "$mode" = "quarantine_autoclear_later_writer_updates" ]; then
+      # The later writers' commits landed after the flatten commit, so any
+      # window ENDING at the current HEAD (writercommit) shows their
+      # modifications: beads rows_modified=1. The flatten window itself
+      # (snapshot → flatten commit) is clean — 0 deleted, 0 modified. A
+      # proof that judges the pre-flight → current-HEAD window can never
+      # confirm again; only the flatten window can.
+      case "$query" in
+        *"rows_modified"*"'writercommit'"*)
+          print_cell 1
+          ;;
+        *"rows_deleted"*|*"rows_modified"*)
+          print_cell 0
+          ;;
+        *)
+          print_cell beads
+          ;;
+      esac
+      exit 0
+    fi
     printf 'unexpected DOLT_DIFF_STAT query: %%s\n' "$query" >&2
     exit 64
     ;;
@@ -1964,6 +2004,21 @@ func TestCompactScriptAutoClearDiffsFromPinnedPreflightRef(t *testing.T) {
 			if got := compactMarkerValue(t, marker, "flatten_preflight_head"); got != "headcommit" {
 				t.Fatalf("marker flatten_preflight_head = %q, want headcommit", got)
 			}
+			// Markers that record flatten_head are judged by the flatten-window
+			// proof (ga-daywc4 #6245), which never consults the pinned ref.
+			// This test pins the LEGACY behavior, so strip flatten_head and
+			// keep the marker in the shape older compact runs wrote.
+			data, err := os.ReadFile(marker)
+			if err != nil {
+				t.Fatalf("read marker: %v", err)
+			}
+			rewritten := strings.Replace(string(data), "flatten_head=compactcommit\n", "", 1)
+			if rewritten == string(data) {
+				t.Fatalf("expected marker to contain flatten_head=compactcommit:\n%s", data)
+			}
+			if err := os.WriteFile(marker, []byte(rewritten), 0o644); err != nil {
+				t.Fatalf("strip flatten_head from marker: %v", err)
+			}
 			if tc.markerRef != "" {
 				data, err := os.ReadFile(marker)
 				if err != nil {
@@ -1988,7 +2043,7 @@ func TestCompactScriptAutoClearDiffsFromPinnedPreflightRef(t *testing.T) {
 			if !strings.Contains(secondOut, "quarantine marker auto-cleared") {
 				t.Fatalf("output missing auto-clear notice:\n%s", secondOut)
 			}
-			data, err := os.ReadFile(fixture.doltLog)
+			data, err = os.ReadFile(fixture.doltLog)
 			if err != nil {
 				t.Fatalf("read dolt log: %v", err)
 			}
@@ -5106,6 +5161,71 @@ func TestCompactScriptAutoClearsRaceClassQuarantineWhenDriftConfinedToKnownTable
 				t.Fatalf("expected 2 cumulative quarantine events (create + auto-clear), got %d\nlog:\n%s", len(eventLines), gcLog)
 			}
 		})
+	}
+}
+
+// ga-daywc4 (#6245 path 2): a race-class quarantine marker outlives the race
+// it recorded. Writers keep committing after the flatten commit F, and their
+// later modifications dirty the pre-flight → current-HEAD window forever, so
+// the old auto-clear proof could never confirm again and the marker blocked
+// GC of a busy store for good. The flatten-window proof judges only the
+// window the flatten created — P (resolved from the marker's recorded heads)
+// to F, with F proven an ancestor of the current HEAD — so later commits no
+// longer block clearing.
+func TestCompactScriptAutoClearsQuarantineDespiteLaterWriterUpdates(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	firstOut, err := fixture.run(t, "same_count_db_hash_drift", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err == nil {
+		t.Fatalf("cycle 1 should have quarantined, but compact succeeded:\n%s", firstOut)
+	}
+	marker := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-quarantine", "beads")
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatalf("cycle 1 should have written quarantine marker: %v", statErr)
+	}
+	cycleOneLog, err := os.ReadFile(fixture.doltLog)
+	if err != nil {
+		t.Fatalf("read dolt log: %v", err)
+	}
+
+	secondOut, err := fixture.run(t, "quarantine_autoclear_later_writer_updates", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err != nil {
+		t.Fatalf("cycle 2 should auto-clear despite commits after the flatten commit: %v\n%s", err, secondOut)
+	}
+	if !strings.Contains(secondOut, "quarantine marker auto-cleared") {
+		t.Fatalf("output missing auto-clear notice:\n%s", secondOut)
+	}
+	if !strings.Contains(secondOut, "DOLT_DIFF_STAT(headcommit..compactcommit)") {
+		t.Fatalf("auto-clear notice should name the flatten window it proved:\n%s", secondOut)
+	}
+	if strings.Contains(secondOut, "integrity quarantine marker exists") {
+		t.Fatalf("auto-clear success must not also print the hard-block existing-quarantine notice:\n%s", secondOut)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("auto-clear should remove the quarantine marker; stat err=%v", statErr)
+	}
+	data, err := os.ReadFile(fixture.doltLog)
+	if err != nil {
+		t.Fatalf("read dolt log: %v", err)
+	}
+	cycleTwoLog := strings.TrimPrefix(string(data), string(cycleOneLog))
+	if !strings.Contains(cycleTwoLog, "DOLT_LOG('writercommit..compactcommit')") {
+		t.Fatalf("auto-clear must prove the flatten commit is an ancestor of the current HEAD:\n%s", cycleTwoLog)
+	}
+	if strings.Contains(cycleTwoLog, "DOLT_DIFF_STAT('headcommit', 'writercommit'") {
+		t.Fatalf("auto-clear must judge the flatten window, not the pre-flight to current-HEAD window:\n%s", cycleTwoLog)
+	}
+	if !strings.Contains(cycleTwoLog, "DOLT_GC") {
+		t.Fatalf("auto-cleared quarantine should let flatten+GC proceed in the same cycle:\n%s", cycleTwoLog)
+	}
+
+	gcLog := readCompactGCLog(t, fixture)
+	mailLines := compactGCLogLinesWithPrefix(gcLog, "gc mail send ")
+	if len(mailLines) != 2 {
+		t.Fatalf("expected 2 cumulative quarantine mail alerts (create + auto-clear), got %d\nlog:\n%s", len(mailLines), gcLog)
+	}
+	eventLines := compactGCLogLinesWithPrefix(gcLog, "gc event emit dolt.compact.quarantine")
+	if len(eventLines) != 2 {
+		t.Fatalf("expected 2 cumulative quarantine events (create + auto-clear), got %d\nlog:\n%s", len(eventLines), gcLog)
 	}
 }
 
