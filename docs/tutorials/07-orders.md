@@ -157,7 +157,7 @@ from `[order]`:
 | `cooldown`  | `interval` elapsed since last run   | `interval` (Go duration) | `interval = "5m"`      |
 | `cron`      | wall-clock matches the schedule     | `schedule` (5-field cron) | `schedule = "0 3 * * *"` |
 | `condition` | a shell command exits 0             | `check`                | `check = "test -f /tmp/deploy-flag"` |
-| `event`     | a named event hits the event bus    | `on`                   | `on = "bead.closed"`     |
+| `event`     | a named event hits the event bus    | `on` (type or comma-separated list) | `on = "bead.closed"` |
 | `manual`    | never — only `gc order run`         | _(none)_               | —                        |
 
 ```toml
@@ -190,7 +190,10 @@ Notes per trigger:
   tick — keep it fast, or raise `check_timeout` when a check must query a slow
   store (a check killed by its deadline never proves its condition, so the order
   would otherwise silently never fire).
-- **`event`** — fires whenever the named event appears on the bus. Cursor-based
+- **`event`** — fires whenever the named event appears on the bus. An `on`
+  value may list several comma-separated event types — `on = "bead.created,bead.updated"`
+  fires on either — with surrounding whitespace trimmed; an empty or duplicate
+  entry is a load error. Cursor-based
   tracking advances a sequence marker per firing, so the same event isn't
   processed twice. An order that has never run fires only on events recorded
   after the orchestrator started (or, for an order a reload adds, after that

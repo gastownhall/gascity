@@ -42,8 +42,9 @@ tailing, and audit logging without coupling producers to consumers.
   `internal/events/events.go`.
 
 - **Filter**: A query predicate for `List` and `ReadFiltered`. Supports
-  filtering by Type (exact match), Actor (exact match), Since
-  (`time.Time` lower bound), and AfterSeq (`uint64` sequence cursor).
+  filtering by Type (exact match) or Types (a list matched any-of), Actor
+  (exact match), Since (`time.Time` lower bound), and AfterSeq (`uint64`
+  sequence cursor).
   Zero-valued fields are ignored. Multiple non-zero fields are ANDed.
   Defined in `internal/events/reader.go`.
 
@@ -89,7 +90,7 @@ Record(Event{Type, Actor, Subject, Message, Payload})
   --> provider writes one JSON line to .gc/events.jsonl (FileRecorder)
   --> errors logged to stderr, never returned (best-effort)
 
-List(Filter{Type, Actor, Since, AfterSeq})
+List(Filter{Type or Types, Actor, Since, AfterSeq})
   --> reads all events from .gc/events.jsonl
   --> applies filter predicates (AND semantics)
   --> returns matching events as []Event
@@ -236,7 +237,7 @@ are enforced by the conformance suite in
 | `cmd/gc/cmd_suspend.go` | Records `city.suspended` and `city.resumed` events |
 | `cmd/gc/cmd_mail.go` | Records CLI `mail.*` events for send, read, archive, reply, mark-read/unread, and delete operations |
 | `cmd/gc/cmd_convoy.go` | Records `convoy.created` and `convoy.closed` events |
-| `internal/orders/triggers.go` | Event triggers query the Provider via `List(Filter{Type, AfterSeq})` to check if matching events exist since the last cursor position |
+| `internal/orders/triggers.go` | Event triggers query the Provider via `List(Filter{Type or Types, AfterSeq})` to check if matching events exist since the last cursor position |
 
 ## Code Map
 

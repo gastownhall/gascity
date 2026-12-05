@@ -50,7 +50,9 @@ type Order struct {
 	TZ string `toml:"tz,omitempty"`
 	// Check is a shell command that returns exit 0 when the formula should run (for condition triggers).
 	Check string `toml:"check,omitempty"`
-	// On is the event type to match (for event triggers). E.g., "bead.closed".
+	// On is the event type an event trigger matches, or a comma-separated
+	// list of event types any of which matches (for event triggers). E.g.,
+	// "bead.closed" or "bead.created,bead.updated".
 	On string `toml:"on,omitempty"`
 	// Pool is the target agent/pool for dispatching the wisp.
 	Pool string `toml:"pool,omitempty"`
@@ -305,6 +307,22 @@ func validateRequiresBackend(a Order) error {
 		}
 	}
 	return nil
+}
+
+// EventTypes returns the event types an event trigger's On field matches: a
+// single type ("bead.closed") or each element of a comma-separated list
+// ("bead.created,bead.updated"), with surrounding whitespace trimmed and the
+// declared order kept. It returns nil when On is empty. It is the single
+// parser for On; Validate and CheckTrigger both read the list through it.
+func (a Order) EventTypes() []string {
+	if a.On == "" {
+		return nil
+	}
+	types := make([]string, 0, strings.Count(a.On, ",")+1)
+	for _, t := range strings.Split(a.On, ",") {
+		types = append(types, strings.TrimSpace(t))
+	}
+	return types
 }
 
 // Validate checks an Order for structural correctness based on its trigger type.

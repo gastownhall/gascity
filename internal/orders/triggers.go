@@ -482,6 +482,18 @@ func mergeConditionEnv(environ, extra []string) []string {
 	return execenv.MergeEntries(environ, extra)
 }
 
+// eventFilter builds the provider read for an event trigger past cursor. A
+// single declared type keeps the exact single-type shape — Type set, Types
+// nil — so providers that key on Type keep receiving it; a list reads
+// through Types, which every provider honors.
+func eventFilter(a Order, cursor uint64) events.Filter {
+	types := a.EventTypes()
+	if len(types) == 1 {
+		return events.Filter{Type: types[0], AfterSeq: cursor}
+	}
+	return events.Filter{Types: types, AfterSeq: cursor}
+}
+
 // checkEvent checks if matching events exist after the last cursor position.
 // Events emitted by order-tracking beads (controller bookkeeping) are excluded
 // to prevent event orders from self-firing on their own tracking-bead lifecycle.
@@ -494,10 +506,7 @@ func checkEvent(a Order, ep events.Provider, cursorFn CursorFunc) TriggerResult 
 		cursor = cursorFn(a.ScopedName())
 	}
 
-	matched, err := listEventsWithInFlight(ep, events.Filter{
-		Type:     a.On,
-		AfterSeq: cursor,
-	})
+	matched, err := listEventsWithInFlight(ep, eventFilter(a, cursor))
 	if err != nil {
 		return TriggerResult{Due: false, ReadFailed: true, Reason: fmt.Sprintf("event: read error: %v", err)}
 	}

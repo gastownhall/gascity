@@ -21,7 +21,7 @@ none requires per-city configuration.
 | `spawn-storm-detect` | cooldown | Detect beads repeatedly bouncing back to pool |
 | `prune-branches` | cooldown | Clean stale `gc/*` branches from all rigs |
 | `binding-snapshot` | cooldown 6h | Snapshot a split city's infrastructure binding (`gc storage snapshot --binding --keep 4` into the pack state dir); does nothing on a city with no binding |
-| **`nudge-on-route`** | **event `bead.updated`** | **Nudge the target session when a bead is routed to it** |
+| **`nudge-on-route`** | **event `bead.created,bead.updated`** | **Nudge the target session when a bead is routed to it** |
 | **`cascade-nudge-on-blocker-close`** | **event `bead.closed`** | **Nudge dependents' assignees or routed targets when a blocker bead closes** |
 | **`notify-on-human-gate-creation`** | **event `bead.created`** | **Mail + nudge the addressee when a human gate bead is created** |
 | **`renudge-stale-human-gates`** | **cooldown 5m** | **Re-mail + re-nudge the addressee of a human gate left open past a staleness threshold** |
@@ -39,9 +39,13 @@ set"*). Without that nudge, a bead whose `metadata.gc.routed_to` is newly set
 or changed sits unclaimed against any worker not currently in an active turn
 cycle. This order ships that workaround.
 
-**Event contract.** Triggers on `bead.updated`. For each event whose bead
-carries a non-empty `metadata.gc.routed_to`, nudges that target with
-`check for assigned work`.
+**Event contract.** Triggers on `bead.created` and `bead.updated`. Routing is
+often stamped in the create payload (`gc order run`, formula pours, poured
+step beads), so such a bead's only lifecycle event before a session claims it
+is `bead.created` (#4382); watching `bead.updated` alone left those beads
+unclaimed until unrelated update traffic happened to fire the order. For each
+event whose bead carries a non-empty `metadata.gc.routed_to`, nudges that
+target with `check for assigned work`.
 
 `routed_to` may be a concrete session **or** a pool base. Sling collapses a
 multi-session slot to the pool base (`NormalizePoolRouteTarget`), so a

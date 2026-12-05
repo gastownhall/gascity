@@ -856,3 +856,34 @@ func TestValidateCronBadTZ(t *testing.T) {
 		t.Errorf("error = %q, want it to name the invalid tz", err)
 	}
 }
+
+// TestOrderEventTypes covers the single parser for an event order's on
+// field: splitting a comma-separated list, trimming each element, keeping
+// the declared order, and returning nil for an empty on.
+func TestOrderEventTypes(t *testing.T) {
+	tests := []struct {
+		name string
+		on   string
+		want []string
+	}{
+		{name: "empty", on: "", want: nil},
+		{name: "single type", on: "bead.closed", want: []string{"bead.closed"}},
+		{name: "two types", on: "bead.created,bead.updated", want: []string{"bead.created", "bead.updated"}},
+		{name: "trims whitespace", on: "bead.created, bead.updated", want: []string{"bead.created", "bead.updated"}},
+		{name: "three types keep declared order", on: "bead.closed,bead.created,bead.updated", want: []string{"bead.closed", "bead.created", "bead.updated"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := Order{Name: "convoy-check", Trigger: "event", On: tt.on}
+			got := a.EventTypes()
+			if len(got) != len(tt.want) {
+				t.Fatalf("EventTypes(on=%q) = %v, want %v", tt.on, got, tt.want)
+			}
+			for i := range got {
+				if got[i] != tt.want[i] {
+					t.Errorf("EventTypes(on=%q)[%d] = %q, want %q", tt.on, i, got[i], tt.want[i])
+				}
+			}
+		})
+	}
+}
