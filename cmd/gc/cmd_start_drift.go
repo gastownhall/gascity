@@ -92,7 +92,8 @@ type driftCheckResult struct {
 	// Refusal). Caller must print a remediation message and exit non-zero.
 	Error bool
 
-	// Refusal names why a restart is refused. It is set with Error.
+	// Refusal names why a restart is refused. It is set with Error, and
+	// with DryRun when a real run would refuse.
 	Refusal driftRefusal
 
 	// DryRun means drift was detected but the operator passed
@@ -134,8 +135,10 @@ func decideDriftAction(local gcBinaryIdentity, sv SupervisorStatus, packDrift []
 	switch {
 	case flags.DryRun:
 		// Dry-run wins over every other flag. The whole point is to
-		// observe state without acting.
+		// observe state without acting; Refusal reports what a real run
+		// would do.
 		res.DryRun = true
+		res.Refusal = refusal
 	case refusal != refusalNone:
 		res.Error = true
 		res.Refusal = refusal
@@ -422,7 +425,7 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 			SupervisorVersion: status.Version,
 			PackDrifted:       res.PackDrift,
 		})
-		fmt.Fprintln(stdout, "(would auto-restart; --dry-run)") //nolint:errcheck // best-effort stdout
+		printDriftDryRunOutcome(stdout, res.Refusal, flags, tenantsErr)
 		return 0, false
 	case res.Error:
 		printStartDriftRefusal(stderr, probe)
@@ -604,6 +607,33 @@ func printDriftRefusal(w io.Writer, refusal driftRefusal, flags driftFlags, tena
 		fmt.Fprintf(w, "Restarting it would cycle every city above, so a city-scoped command will not do it. Restart it explicitly with '%s', or rerun with --%s.\n", guidance, allowSupervisorRestartFlag) //nolint:errcheck // best-effort stderr
 	default:
 		fmt.Fprintf(w, "error: supervisor binary drift; rerun 'gc start' (or '%s') to apply changes.\n", guidance) //nolint:errcheck // best-effort stderr
+	}
+}
+
+// printDriftDryRunOutcome writes what a real `gc start` would do about the
+// drift: auto-restart, or refuse for refusal, and which other cities a
+// restart would cycle.
+func printDriftDryRunOutcome(w io.Writer, refusal driftRefusal, flags driftFlags, tenantsErr error) {
+	switch refusal {
+	case refusalNone:
+		fmt.Fprintln(w, "(would auto-restart; --dry-run)") //nolint:errcheck // best-effort stdout
+	case refusalNoAutoRestart:
+		fmt.Fprintln(w, "(would refuse to auto-restart: --no-auto-restart; --dry-run)") //nolint:errcheck // best-effort stdout
+	case refusalKillSwitch:
+		fmt.Fprintln(w, "(would refuse to auto-restart: [daemon].auto_restart_on_drift = false; --dry-run)") //nolint:errcheck // best-effort stdout
+		for _, city := range flags.OtherKillSwitches {
+			fmt.Fprintf(w, "  kill switch set by: %s\n", city) //nolint:errcheck // best-effort stdout
+		}
+	case refusalTenantsUnknown:
+		fmt.Fprintf(w, "(would refuse to auto-restart: cannot tell which other cities the shared supervisor serves (%v); --dry-run)\n", tenantsErr) //nolint:errcheck // best-effort stdout
+	case refusalSharedSupervisor:
+		fmt.Fprintf(w, "(would refuse to auto-restart: the shared supervisor also serves other cities; pass --%s to allow it; --dry-run)\n", allowSupervisorRestartFlag) //nolint:errcheck // best-effort stdout
+	}
+	if len(flags.OtherCities) > 0 {
+		fmt.Fprintf(w, "A supervisor restart would cycle %s:\n", pluralCities(len(flags.OtherCities))) //nolint:errcheck // best-effort stdout
+		for _, city := range flags.OtherCities {
+			fmt.Fprintf(w, "  - %s\n", city) //nolint:errcheck // best-effort stdout
+		}
 	}
 }
 
