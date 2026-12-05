@@ -353,3 +353,35 @@ func TestBootWarnsOnLegacyPinWithNoHold(t *testing.T) {
 		})
 	}
 }
+
+// TestExplicitLegacyModeReadRunsNoProbe guards keeping legacy holds out of
+// the mode resolution: a CLI mode read (cityRunsV2, as gc hook and drain-ack
+// make) on an explicit legacy exec city with no controller answers legacy
+// without probing the exec script's handshake. The unset key on the same
+// script does probe, so the counter is live.
+func TestExplicitLegacyModeReadRunsNoProbe(t *testing.T) {
+	savedMode, savedEnv := controllerLatchedReconcilerMode, reconcilerModeLookupEnv
+	t.Cleanup(func() { controllerLatchedReconcilerMode, reconcilerModeLookupEnv = savedMode, savedEnv })
+	controllerLatchedReconcilerMode = func(string, *config.City) (reconcilerMode, bool) { return reconcilerLegacy, false }
+	reconcilerModeLookupEnv = noEnv
+	probes := countProbes(t)
+	script := writeRPPScript(t, `[ "$1" = protocol ] && { echo '{"version":0,"capabilities":["observe.v1"]}'; exit 0; }; exit 2
+`)
+	cityPath := t.TempDir()
+
+	pinned := v2DefaultCity(func(c *config.City) {
+		c.Session.Provider, c.Daemon.SessionReconciler = "exec:"+script, "legacy"
+	})
+	if cityRunsV2(cityPath, pinned) {
+		t.Fatal("cityRunsV2(explicit legacy) = true, want false")
+	}
+	if n := probes.Load(); n != 0 {
+		t.Fatalf("explicit legacy mode read probed the exec handshake %d times, want 0", n)
+	}
+
+	unset := v2DefaultCity(func(c *config.City) { c.Session.Provider = "exec:" + script })
+	cityRunsV2(cityPath, unset)
+	if probes.Load() == 0 {
+		t.Fatal("unset-key mode read on an exec city probed nothing; the probe counter is not wired")
+	}
+}
