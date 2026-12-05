@@ -2575,6 +2575,11 @@ func (s *BdStore) runBDTransientWriteOutputWhen(shouldRetry func(error) bool, ar
 			recordWriteBudget(operation, id, attempt, bdTransientWriteAttempts, err, err != nil && shouldRetry(err))
 			return out, err
 		}
+		if isBdCallerDeadlineError(err) {
+			// The caller's deadline has passed: a replay fails at once and its
+			// "timed out after 0s" would replace this error's real budget.
+			return out, err
+		}
 		time.Sleep(time.Duration(attempt) * 25 * time.Millisecond)
 	}
 	return out, err
@@ -2698,6 +2703,13 @@ func isBdSqliteBusyError(msg string) bool {
 	lower := strings.ToLower(msg)
 	return strings.Contains(lower, "sqlite_busy") ||
 		strings.Contains(lower, "sqlite_locked")
+}
+
+// isBdCallerDeadlineError reports whether err is a bd command cut short by the
+// caller's own deadline rather than the per-command timeout (see
+// bdExecTimeoutError). That deadline has already passed.
+func isBdCallerDeadlineError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "(caller deadline)")
 }
 
 func isBdAmbiguousWriteError(err error) bool {

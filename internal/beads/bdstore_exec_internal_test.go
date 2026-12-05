@@ -427,3 +427,85 @@ func beadsLogValueStringSlice(value attribute.Value) []string {
 	}
 	return out
 }
+
+// TestRepro9254 pins gastownhall/gascity#9254: a bd write whose caller
+// deadline has passed is not replayed, so the first error, which carries the
+// real budget, is what the caller sees. Other retry classes are unchanged.
+func TestRepro9254(t *testing.T) {
+	const claimOut = `[{"id":"bd-42","title":"Do it","status":"in_progress","assignee":"worker-1","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}]`
+	scripted := func(calls *int, errs ...error) CommandRunner {
+		return func(_, _ string, _ ...string) ([]byte, error) {
+			*calls++
+			if *calls <= len(errs) && errs[*calls-1] != nil {
+				return nil, errs[*calls-1]
+			}
+			return []byte(claimOut), nil
+		}
+	}
+
+	t.Run("expired caller deadline is not retried", func(t *testing.T) {
+		calls := 0
+		s := NewBdStore("/city", scripted(&calls,
+			errors.New("timed out after 10s (caller deadline)"),
+			errors.New("timed out after 0s (caller deadline)"),
+			errors.New("timed out after 0s (caller deadline)")))
+		_, _, err := s.Claim("bd-42")
+		if calls != 1 {
+			t.Errorf("runner calls = %d, want 1: a spent caller deadline must not be replayed", calls)
+		}
+		if err == nil || !strings.Contains(err.Error(), "timed out after 10s (caller deadline)") {
+			t.Errorf("Claim error = %v, want the first attempt's 10s caller-deadline budget", err)
+		}
+	})
+
+	t.Run("serialization failure is still retried", func(t *testing.T) {
+		calls := 0
+		s := NewBdStore("/city", scripted(&calls,
+			errors.New("Error 1213 (40001): serialization failure"),
+			errors.New("Error 1213 (40001): serialization failure")))
+		_, ok, err := s.Claim("bd-42")
+		if err != nil || !ok {
+			t.Fatalf("Claim = ok %t, err %v; want the third attempt to land", ok, err)
+		}
+		if calls != 3 {
+			t.Fatalf("runner calls = %d, want 3", calls)
+		}
+	})
+
+	t.Run("per-command timeout is still retried", func(t *testing.T) {
+		calls := 0
+		s := NewBdStore("/city", scripted(&calls, errors.New("timed out after 2m0s")))
+		if _, ok, err := s.Claim("bd-42"); err != nil || !ok {
+			t.Fatalf("Claim = ok %t, err %v; want the second attempt to land", ok, err)
+		}
+		if calls != 2 {
+			t.Fatalf("runner calls = %d, want 2", calls)
+		}
+	})
+
+	t.Run("caller deadline after a retried conflict stops the loop", func(t *testing.T) {
+		calls := 0
+		s := NewBdStore("/city", scripted(&calls,
+			errors.New("Error 1213 (40001): serialization failure"),
+			errors.New("timed out after 4s (caller deadline)"),
+			errors.New("timed out after 0s (caller deadline)")))
+		_, _, err := s.Claim("bd-42")
+		if calls != 2 {
+			t.Errorf("runner calls = %d, want 2", calls)
+		}
+		if err == nil || !strings.Contains(err.Error(), "timed out after 4s (caller deadline)") {
+			t.Errorf("Claim error = %v, want the 4s caller-deadline budget", err)
+		}
+	})
+
+	t.Run("unrelated error is not retried", func(t *testing.T) {
+		calls := 0
+		s := NewBdStore("/city", scripted(&calls, errors.New("exit status 1: Error: invalid field")))
+		if _, _, err := s.Claim("bd-42"); err == nil {
+			t.Fatal("Claim error = nil, want the unrelated failure")
+		}
+		if calls != 1 {
+			t.Fatalf("runner calls = %d, want 1", calls)
+		}
+	})
+}
