@@ -583,6 +583,12 @@ func (p MCPProjection) isManaged(fs fsys.FS) bool {
 	return err == nil
 }
 
+// IsManaged reports whether gc manages p's target: Apply wrote it and its
+// marker, so applying an empty projection removes both.
+func (p MCPProjection) IsManaged(fs fsys.FS) bool {
+	return p.isManaged(fs)
+}
+
 func (p MCPProjection) writeManagedMarker(fs fsys.FS) error {
 	if err := fs.MkdirAll(filepath.Dir(p.markerPath()), 0o755); err != nil {
 		return fmt.Errorf("creating %s: %w", filepath.Dir(p.markerPath()), err)
