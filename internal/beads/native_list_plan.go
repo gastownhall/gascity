@@ -83,9 +83,10 @@ func nativeListFanOutAssignees(query ListQuery) []string {
 }
 
 // nativeListPushableStatus reports whether a gc status maps one-to-one onto a
-// bd status. mapBdStatus folds every other bd status into gc's "open".
+// bd status. mapBdStatus folds every other bd status (deferred, review,
+// testing, hooked, pinned, custom) into gc's "open".
 func nativeListPushableStatus(status string) bool {
-	return status == "in_progress" || status == "closed"
+	return status == "in_progress" || status == "closed" || status == "blocked"
 }
 
 // nativeListPushesRawOpen reports whether query's "open" is pushed to the
@@ -114,9 +115,9 @@ func nativeListPushableStatus(status string) bool {
 // BdStore's behavior, accepted here as parity; ga-7uf6c7 tracks moving parked
 // work as well.
 //
-// A non-Live read keeps the folded answer while CachingStore serves it from
-// the cache: PrimeActive lists without Live, so the cache holds blocked rows
-// as "open". The cache's fallback re-issues the read Live, though, so a cold
+// A non-Live read keeps the open-set answer while CachingStore serves it from
+// the cache: PrimeActive lists without Live, so the cache holds blocked rows,
+// which a non-Live "open" matches, and deferred rows folded to "open". The cache's fallback re-issues the read Live, though, so a cold
 // or degraded cache, more than dirtyOverlayMaxGets dirty rows, or a failed
 // overlay read returns the raw answer (ga-4w9wpf). Count declines the open
 // shape (nativeDoltCountSupported); callers keep the folded answer through the

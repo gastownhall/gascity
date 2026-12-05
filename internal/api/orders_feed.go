@@ -308,13 +308,14 @@ var activeWorkflowProjectionStatuses = []string{"in_progress", "open"}
 func listActiveWorkflowProjectionBeads(store beads.FederatedReader) ([]beads.Bead, error) {
 	// One Live, status-scoped read per active status, unioned by ID.
 	//
-	// The old raw scan could not gate status at all (gc-4zb): mapBdStatus folds
-	// bd's blocked/deferred/review/testing into Gas City's three statuses, so a
-	// scanned blocked root arrives with Status "open" and is indistinguishable
-	// from ready work. Filtering the snapshot on b.Status keeps every one of
-	// them for the same reason. Only the backing store filters on the raw
-	// status, by passing --status to bd, and only a Live query reaches it — a
-	// cached read matches on the collapsed status.
+	// The old raw scan could not gate status at all (gc-4zb): the read model
+	// folds bd's deferred/review/testing into Status "open" and blocked rides
+	// in a cached Status:"open" List as an open-set member, so a scanned
+	// blocked root is indistinguishable from ready work. Filtering the
+	// snapshot on b.Status keeps every one of them for the same reason. Only
+	// the backing store filters on the raw status, by passing --status to bd,
+	// and only a Live query reaches it — a cached read matches on the open-set
+	// status.
 	//
 	// This matters because the workflow-root spawn path selects on gc.routed_to
 	// without re-checking status: a blocked root that still carries a route is

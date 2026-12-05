@@ -75,10 +75,10 @@ func sweepDetachedHandoffOrphansOnLeg(store, routeStore beads.Store, ownSessions
 		return result, nil
 	}
 	// Scan open beads for detached handoff orphans. Live is what makes
-	// Status:"open" mean open: mapBdStatus folds bd's blocked/deferred/review/
-	// testing into Gas City's three statuses, so such a bead decodes with Status
-	// "open", and a cached List (which filters the collapsed status via
-	// ListQuery.Matches) hands it back as if it were ready. Only the backing store
+	// Status:"open" mean raw open: mapBdStatus folds bd's deferred/review/
+	// testing into "open", so such a bead decodes with Status "open", and a
+	// cached List (which filters the folded status via ListQuery.Matches)
+	// hands it back as if it were ready. Only the backing store
 	// filters on the raw status, so without Live a bead parked in bd review/
 	// testing with a pushed branch and a consumed gc.routed_to — an ordinary
 	// post-work state — is re-stamped every tick and respawns a worker that drains
@@ -136,9 +136,10 @@ func sweepDetachedHandoffOrphansOnLeg(store, routeStore beads.Store, ownSessions
 		// would resurrect gc.routed_to on the now-claimed bead and hand the
 		// dispatcher a phantom pool-demand bead that flaps open<->in_progress
 		// (ga-bgu). Skip unless the live bead is still a detached-orphan candidate
-		// resolving to the same recovered route. (A block collapses to "open" on
-		// this Get too, so the Live candidate List above — not this re-read — is
-		// what excludes blocked/review/testing work; gc-4zb.)
+		// resolving to the same recovered route. (bd's review/testing fold to
+		// "open" on this Get too, so the Live candidate List above — not this
+		// re-read — is what excludes them; gc-4zb. A blocked bead reads as
+		// "blocked" and fails the candidate check.)
 		live, getErr := handles.Live.Get(c.id)
 		result.reads++
 		if getErr != nil {

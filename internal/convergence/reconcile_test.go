@@ -960,3 +960,30 @@ func (e *recoveryCapturingEmitter) Emit(eventType, eventID, beadID string, paylo
 		e.capture(eventType, recovery)
 	}
 }
+
+// TestReconcileKeepsBlockedWispRunning pins that a wisp its store records as
+// blocked is still running work: it read "open" before bd's blocked status
+// reached the read model, and reconcile must keep answering as it did then.
+func TestReconcileKeepsBlockedWispRunning(t *testing.T) {
+	rec, store, _ := setupReconciler(t)
+
+	store.addBead("root-1", "in_progress", "", "", map[string]string{
+		FieldState:      StateActive,
+		FieldActiveWisp: "wisp-iter-1",
+		FieldFormula:    "test-formula",
+	})
+	store.addBead("wisp-iter-1", "blocked", "root-1", IdempotencyKey("root-1", 1), nil)
+
+	report, err := rec.ReconcileBeads(context.Background(), []string{"root-1"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	d := report.Details[0]
+	if d.Error != nil {
+		t.Fatalf("reconcile error = %v, want none for a blocked (still running) wisp", d.Error)
+	}
+	if d.Action != ActionNoAction {
+		t.Errorf("Action = %q, want %q (a blocked wisp is still running)", d.Action, ActionNoAction)
+	}
+}

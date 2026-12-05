@@ -409,11 +409,12 @@ func (p *ladderPass) carriedRecheck(row beads.Bead, w workladder.Work) func() ba
 		case !found || !slices.Contains(currentSessionAssigneeIdentities(row), strings.TrimSpace(b.Assignee)) || beadmeta.HasDispatchHold(b.Labels):
 			return backstopResolutionClear
 		}
-		status := "in_progress"
+		status := strings.ToLower(strings.TrimSpace(b.Status))
+		held := status == "in_progress"
 		if w.Kind == workladder.KindContinuation {
-			status = "open"
+			held = beads.IsOpenStatus(status)
 		}
-		if !strings.EqualFold(strings.TrimSpace(b.Status), status) {
+		if !held {
 			return backstopResolutionClear
 		}
 		if w.Kind == workladder.KindClaim {

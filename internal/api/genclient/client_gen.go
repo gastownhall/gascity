@@ -12994,7 +12994,7 @@ type GetV0CityByCityNameBeadsParams struct {
 	// Limit Maximum number of results to return. Omitted or 0 = server default (100). Values above 1000 are rejected.
 	Limit *int64 `form:"limit,omitempty" json:"limit,omitempty"`
 
-	// Status Filter by bead status.
+	// Status Filter by bead status. "open" is the open set: open and blocked beads. "blocked" matches blocked beads exactly.
 	Status *string `form:"status,omitempty" json:"status,omitempty"`
 
 	// Type Filter by bead type.

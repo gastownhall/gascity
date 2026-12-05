@@ -685,31 +685,33 @@ func TestSweepDetachedHandoffOrphansAcrossStores_RigOrphanCityStoredSession(t *t
 	}
 }
 
-// A candidate that is blocked in the backing store (bd blocked/review/testing,
-// which mapBdStatus collapses to "open" on every decoded read) must NOT be
-// re-stamped. The cached candidate List returns it as ready; only a Live query
-// reaches bd's raw-status filter and correctly omits it. This is the gc-4zb
-// class the sibling restoreCarriedWorkRoutes already guards — the MemStore-only
-// suite could not reproduce it because MemStore stores the literal status. The
+// A candidate that is blocked in the backing store (bd's blocked status,
+// which the read model carries through) must NOT be re-stamped. The cached
+// candidate List returns it as an open-set member; only a Live query reaches
+// bd's raw-status filter and correctly omits it. This is the gc-4zb class the
+// sibling restoreCarriedWorkRoutes already guards — the MemStore-only suite
+// could not reproduce it because MemStore stores the literal status. The
 // closing session bead lives in a distinct plain routeStore so the route IS
 // recoverable and the only thing standing between the sweep and a re-stamp is
 // the Live candidate List. Fails against a non-Live candidate List (restored=1);
-// passes with Live (collapsedBlockedStatusStore serves nil to a Live query).
+// passes with Live (blockedStatusStore serves nil to a Live query).
 func TestSweepDetachedHandoffOrphans_SkipsBlockedCollapsedCandidate(t *testing.T) {
 	const sessionName = "gastown__polecat-th-blk"
-	// Backing store: the candidate is blocked in bd but decodes as "open"
-	// (mapBdStatus), carrying the full detached-orphan signature with an
+	// Backing store: the candidate is blocked in bd and the read model
+	// carries that through, with the full detached-orphan signature and an
 	// already-consumed (empty) gc.routed_to.
 	live := beads.NewMemStoreFrom(0, []beads.Bead{
-		{ID: "EB-blk", Title: "finalize", Type: "task", Status: "open", Metadata: map[string]string{
+		{ID: "EB-blk", Title: "finalize", Type: "task", Status: "blocked", Metadata: map[string]string{
 			beadmeta.WorkBranchMetadataKey:  "polecat/ga-blk",
 			beadmeta.SessionNameMetadataKey: sessionName,
 		}},
 	}, nil)
-	store := collapsedBlockedStatusStore{
+	store := blockedStatusStore{
 		Store: live,
+		// The cache hands the blocked candidate back on a non-Live
+		// Status:"open" read: blocked is a member of the open set.
 		cachedSnapshot: []beads.Bead{
-			{ID: "EB-blk", Title: "finalize", Type: "task", Status: "open", Metadata: map[string]string{
+			{ID: "EB-blk", Title: "finalize", Type: "task", Status: "blocked", Metadata: map[string]string{
 				beadmeta.WorkBranchMetadataKey:  "polecat/ga-blk",
 				beadmeta.SessionNameMetadataKey: sessionName,
 			}},
