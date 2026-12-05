@@ -24,8 +24,8 @@ func TestExtendedLengthPath(t *testing.T) {
 		{name: "device namespace", path: `\\.\pipe\` + strings.Repeat("p", 300), want: `\\.\pipe\` + strings.Repeat("p", 300)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := extendedLengthPath(tc.path); got != tc.want {
-				t.Fatalf("extendedLengthPath(%q)\n got %q\nwant %q", tc.path, got, tc.want)
+			if got := ExtendedLengthPath(tc.path); got != tc.want {
+				t.Fatalf("ExtendedLengthPath(%q)\n got %q\nwant %q", tc.path, got, tc.want)
 			}
 		})
 	}
