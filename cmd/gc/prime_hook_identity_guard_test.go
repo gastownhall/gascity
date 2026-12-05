@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -259,4 +260,88 @@ func TestPrimeHookIdentityMismatchWithholdsForeignIdentity(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPrimeHookIdentityMismatchWithholdsSessionSideEffects covers AC-2: given
+// the AC-1 mismatch, an empty session_key on A's session bead and an unread
+// auto-handoff addressed to A, the hook — run as SessionStart and again as an
+// event-less hook — must leave the bead's session_key empty, neither inject
+// nor archive the handoff, and start no nudge poller.
+func TestPrimeHookIdentityMismatchWithholdsSessionSideEffects(t *testing.T) {
+	for _, shape := range []struct {
+		name  string
+		event string
+	}{
+		{name: "session_start", event: "SessionStart"},
+		{name: "eventless", event: ""},
+	} {
+		t.Run(shape.name, func(t *testing.T) {
+			f := newPrimeHookIdentityFixture(t)
+			t.Setenv("GC_DIR", filepath.Join(f.rigA, "work"))
+			if shape.event != "" {
+				t.Setenv("GC_HOOK_EVENT_NAME", shape.event)
+			}
+
+			// An unread durable auto-handoff addressed to the environment
+			// identity, the way a recycled successor would find one.
+			var hOut, hErr bytes.Buffer
+			if code := handoffForTest([]string{"context cycle"}, "", true, &hOut, &hErr); code != 0 {
+				t.Fatalf("gc handoff --auto = %d; stderr=%s", code, hErr.String())
+			}
+			handoffIDs := openMessageIDs(t, f.cityDir)
+			if len(handoffIDs) == 0 {
+				t.Fatal("seeding the auto-handoff created no open message bead")
+			}
+			resetHookBudgetProcessState(t)
+
+			foreign := filepath.Join(f.rigB, "work")
+			withPrimeHookStdinPayload(t, primeHookIdentityPayload(t, foreign))
+			var stdout, stderr bytes.Buffer
+			context := decodePrimeHookCodexContext(t, &stdout, &stderr)
+			if strings.Contains(context, "context cycle") {
+				t.Fatalf("additionalContext = %q, want the withheld handoff body absent", context)
+			}
+
+			if got := f.poller.count(); got != 0 {
+				t.Fatalf("nudge poller started %d time(s) for a refused hook, want 0", got)
+			}
+			store, err := openCityStoreAt(f.cityDir)
+			if err != nil {
+				t.Fatalf("openCityStoreAt(%s): %v", f.cityDir, err)
+			}
+			bead, err := store.Get(f.sessionID)
+			if err != nil {
+				t.Fatalf("Get(%s): %v", f.sessionID, err)
+			}
+			if key := strings.TrimSpace(bead.Metadata["session_key"]); key != "" {
+				t.Fatalf("session bead session_key = %q, want it left empty", key)
+			}
+			stillOpen := openMessageIDs(t, f.cityDir)
+			for _, id := range handoffIDs {
+				if !slices.Contains(stillOpen, id) {
+					t.Fatalf("auto-handoff %s was archived by a refused hook; want it neither injected nor archived", id)
+				}
+			}
+		})
+	}
+}
+
+// openMessageIDs lists the ids of the city store's open message beads.
+func openMessageIDs(t *testing.T, cityDir string) []string {
+	t.Helper()
+	store, err := openCityStoreAt(cityDir)
+	if err != nil {
+		t.Fatalf("openCityStoreAt(%s): %v", cityDir, err)
+	}
+	all, err := store.List(beads.ListQuery{Status: "open", TierMode: beads.TierBoth, AllowScan: true})
+	if err != nil {
+		t.Fatalf("List open beads: %v", err)
+	}
+	var ids []string
+	for _, b := range all {
+		if b.Type == "message" {
+			ids = append(ids, b.ID)
+		}
+	}
+	return ids
 }
