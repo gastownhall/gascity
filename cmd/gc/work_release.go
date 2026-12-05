@@ -81,6 +81,10 @@ type releasePolicy struct {
 	// detached holds a claim carrying gc.detached until its probe attests the
 	// runtime dead (detachedProbeAllowsOrphanRelease).
 	detached bool
+	// blocked gives back the claims the store records blocked too, which no
+	// status-filtered read returns (SeatWork.storeBlocked): the claim stays
+	// blocked, and only its holder and session ties are cleared.
+	blocked bool
 }
 
 var (
@@ -122,14 +126,20 @@ var (
 //     that is gone, and only the dead-assignee sweep would probe it again,
 //     on a pool route alone;
 //   - every release clears the gc.detached of the claim it gives back, in
-//     the same write (releaseServed), so no reopened claim carries a probe.
+//     the same write (releaseServed), so no reopened claim carries a probe;
+//   - the paths whose seat is gone (the killed seat, the cascade, the
+//     stranded repair, both orphan releases and the retired-session sweep)
+//     give back store-blocked claims too, still blocked, under the same
+//     guards: nothing else ever frees a dead seat's blocked claim. Drain-ack,
+//     the work ladder and the execution-stalled stop keep them: their seat
+//     lives, and a blocked claim is its continuation.
 var releasePolicies = map[releaseWhy]releasePolicy{
-	releaseKilledSeat:     {statuses: openOrStarted, startedKeeps: true, lane: laneDirect, seatRoute: true},
+	releaseKilledSeat:     {statuses: openOrStarted, startedKeeps: true, lane: laneDirect, seatRoute: true, blocked: true},
 	releaseDrainAck:       {statuses: startedOnly, startedNamedKeeps: true, lane: laneCarried, seatRoute: true},
-	releaseCloseCascade:   {statuses: openOrStarted, lane: laneCarried, seatRoute: true},
-	releaseStrandedRepair: {statuses: openOrStarted, lane: laneCarried, seatRoute: true, detached: true},
-	releaseOrphan:         {statuses: openOrStarted, lane: laneDirect, pool: true, detached: true},
-	releaseRetired:        {statuses: openOrStarted, lane: laneCarried, seatRoute: true},
+	releaseCloseCascade:   {statuses: openOrStarted, lane: laneCarried, seatRoute: true, blocked: true},
+	releaseStrandedRepair: {statuses: openOrStarted, lane: laneCarried, seatRoute: true, detached: true, blocked: true},
+	releaseOrphan:         {statuses: openOrStarted, lane: laneDirect, pool: true, detached: true, blocked: true},
+	releaseRetired:        {statuses: openOrStarted, lane: laneCarried, seatRoute: true, blocked: true},
 	releaseLadder:         {statuses: startedOnly, lane: laneCarried, seatRoute: true},
 	releaseStalled:        {statuses: openOrStarted, lane: laneCarried, seatRoute: true},
 }
@@ -316,6 +326,10 @@ func ReleaseClaims(sw *SeatWork, scope ReleaseScope, seat releaseSeat, why relea
 		late, lateErr := lateSeatWork(sw.Legs(), scope, p.statuses, nil)
 		claims, err = appendUniqueSeatWork(claims, late), errors.Join(err, lateErr)
 	}
+	if p.blocked && sw.Legs().unusable() == nil {
+		blocked, blockedErr := sw.storeBlocked(scope)
+		claims, err = appendUniqueSeatWork(blocked, claims), errors.Join(err, blockedErr)
+	}
 	// The refusal needs no config: it releases nothing, so a seat whose
 	// config did not load is still refused, not acked past its started work.
 	if opts.RefuseStarted {
@@ -346,7 +360,7 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 	keep := func(c seatWorkHit, why string) { out.Kept = append(out.Kept, c); out.Why[c.bead.ID] = why }
 	var mine []seatWorkHit
 	for _, c := range claims {
-		if slices.Contains(p.statuses, c.bead.Status) {
+		if p.admits(c.bead) {
 			mine = append(mine, c)
 		}
 	}
@@ -402,6 +416,9 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 // into the claim's next assignment, where once its socket is gone it holds
 // the work for good.
 func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback string) (string, error) {
+	if storeBlocked(c.bead) {
+		return releaseServedStoreBlocked(c, wa, p, fallback)
+	}
 	if p.pool && !liveWorkAssignmentStillReleasable(c.store, c.bead.ID, c.bead.Status, strings.TrimSpace(c.bead.Assignee)) {
 		return keptMoved, nil
 	}
