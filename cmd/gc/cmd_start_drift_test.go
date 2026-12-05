@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,12 +14,15 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/supervisor"
 )
 
 // TestDecideDriftAction exercises the flag×outcome matrix from the
 // designer brief (§ "Flag-combination matrix"). Six flag combinations
-// times {no drift, drift detected} = twelve cells. Each cell pins a
-// single decision so the operator-facing UX is locked behind a test.
+// times {no drift, drift detected} = twelve cells, plus the cells for the
+// other cities a restart of the shared supervisor would cycle. Each cell
+// pins a single decision so the operator-facing UX is locked behind a test.
 func TestDecideDriftAction(t *testing.T) {
 	const localID = "abc12345"
 	const svID = "abc12345"
@@ -34,6 +38,7 @@ func TestDecideDriftAction(t *testing.T) {
 		wantError     bool
 		wantDryRun    bool
 		wantBinaryBit bool
+		wantRefusal   driftRefusal
 	}{
 		{
 			name:         "no flags + no drift",
@@ -79,6 +84,7 @@ func TestDecideDriftAction(t *testing.T) {
 			flags:         driftFlags{NoAutoRestart: true},
 			wantError:     true,
 			wantBinaryBit: true,
+			wantRefusal:   refusalNoAutoRestart,
 		},
 		{
 			name:         "--dry-run --no-auto-restart + no drift",
@@ -109,6 +115,7 @@ func TestDecideDriftAction(t *testing.T) {
 			flags:         driftFlags{KillSwitchActive: true},
 			wantError:     true,
 			wantBinaryBit: true,
+			wantRefusal:   refusalKillSwitch,
 		},
 		{
 			name:         "kill-switch + --dry-run + no drift",
@@ -124,6 +131,40 @@ func TestDecideDriftAction(t *testing.T) {
 			flags:         driftFlags{KillSwitchActive: true, DryRun: true},
 			wantDryRun:    true,
 			wantBinaryBit: true,
+		},
+		{
+			name:         "other cities + no drift",
+			localBuildID: localID,
+			supervisorID: svID,
+			flags:        driftFlags{OtherCities: []string{"a (/a)"}},
+			wantProceed:  true,
+		},
+		{
+			name:          "other cities + drift (shared supervisor refused)",
+			localBuildID:  localID,
+			supervisorID:  driftedID,
+			flags:         driftFlags{OtherCities: []string{"a (/a)"}},
+			wantError:     true,
+			wantBinaryBit: true,
+			wantRefusal:   refusalSharedSupervisor,
+		},
+		{
+			name:          "unreadable registry + drift (fails closed)",
+			localBuildID:  localID,
+			supervisorID:  driftedID,
+			flags:         driftFlags{TenantsUnknown: true},
+			wantError:     true,
+			wantBinaryBit: true,
+			wantRefusal:   refusalTenantsUnknown,
+		},
+		{
+			name:          "--no-auto-restart + other cities + drift (flag named first)",
+			localBuildID:  localID,
+			supervisorID:  driftedID,
+			flags:         driftFlags{NoAutoRestart: true, OtherCities: []string{"a (/a)"}},
+			wantError:     true,
+			wantBinaryBit: true,
+			wantRefusal:   refusalNoAutoRestart,
 		},
 	}
 
@@ -145,6 +186,9 @@ func TestDecideDriftAction(t *testing.T) {
 			}
 			if got.BinaryDrift != tc.wantBinaryBit {
 				t.Errorf("BinaryDrift = %v, want %v", got.BinaryDrift, tc.wantBinaryBit)
+			}
+			if got.Refusal != tc.wantRefusal {
+				t.Errorf("Refusal = %v, want %v", got.Refusal, tc.wantRefusal)
 			}
 		})
 	}
@@ -749,5 +793,99 @@ func TestSpawnDetachedSupervisorScrubsSessionIdentity(t *testing.T) {
 	}
 	if env["GC_TEST_SUPERVISOR_ENV_CONTROL"] != "kept" {
 		t.Errorf("detached supervisor lost unrelated env; GC_TEST_SUPERVISOR_ENV_CONTROL=%q", env["GC_TEST_SUPERVISOR_ENV_CONTROL"])
+	}
+}
+
+// registerOtherDriftCity registers a city other than the drift-check target
+// in the isolated GC_HOME registry and returns its path.
+func registerOtherDriftCity(t *testing.T, name, cityToml string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if cityToml != "" {
+		writeCityToml(t, dir, cityToml)
+	}
+	if err := supervisor.NewRegistry(supervisor.RegistryPath()).Register(dir, name); err != nil {
+		t.Fatalf("registering city %s: %v", name, err)
+	}
+	return dir
+}
+
+// countingRestartHelpers installs restartHelpersHook stubs that count every
+// kill, spawn and systemctl call the drift restart arm makes.
+func countingRestartHelpers(t *testing.T) (killed, spawned, systemctl *int) {
+	t.Helper()
+	var k, s, sc int
+	restartHelpersHook = func() restartHelpers {
+		return restartHelpers{
+			Systemctl: func(...string) error { sc++; return nil },
+			Launchctl: func(...string) error { sc++; return nil },
+			Kill:      func(int) error { k++; return nil },
+			WaitExit:  func(int) error { return nil },
+			Spawn:     func(string, ...string) error { s++; return nil },
+		}
+	}
+	return &k, &s, &sc
+}
+
+// TestRunStartDriftCheck_DoesNotCycleSupervisorServingOtherCities pins
+// issue #6798: `gc start`/`gc restart` targets one city, so it must not
+// kill-and-respawn the machine-wide supervisor while that supervisor is
+// serving other, unrelated registered cities.
+func TestRunStartDriftCheck_DoesNotCycleSupervisorServingOtherCities(t *testing.T) {
+	cityPath, setCommit := driftCheckEnv(t, "old-build-id")
+	setCommit("new-build-id") // binary drift between local gc and the live supervisor
+
+	oldDry, oldNoAR := dryRunMode, noAutoRestartMode
+	dryRunMode, noAutoRestartMode = false, false
+	t.Cleanup(func() { dryRunMode, noAutoRestartMode = oldDry, oldNoAR })
+
+	// A production city, unrelated to the target, lives under the supervisor.
+	productionCity := registerOtherDriftCity(t, "production", "")
+	killed, spawned, systemctl := countingRestartHelpers(t)
+
+	var stdout, stderr bytes.Buffer
+	exitCode, cont := runStartDriftCheck(cityPath, &stdout, &stderr)
+	if *killed != 0 || *spawned != 0 || *systemctl != 0 {
+		t.Fatalf("starting city %s cycled the shared supervisor serving unrelated city %s (kill=%d spawn=%d systemctl=%d)\nstdout:\n%s\nstderr:\n%s",
+			cityPath, productionCity, *killed, *spawned, *systemctl, stdout.String(), stderr.String())
+	}
+	if exitCode != 1 || cont {
+		t.Fatalf("runStartDriftCheck = (%d, %v), want (1, false): the refusal must stop gc start before registration", exitCode, cont)
+	}
+	for _, want := range []string{"production", productionCity, "--allow-supervisor-restart", supervisorRestartGuidance()} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr missing %q:\n%s", want, stderr.String())
+		}
+	}
+}
+
+// TestRunStartDriftCheck_UnreadableRegistryRefusesRestart pins that the
+// drift restart fails closed when the registry cannot say which other
+// cities the shared supervisor serves.
+func TestRunStartDriftCheck_UnreadableRegistryRefusesRestart(t *testing.T) {
+	cityPath, setCommit := driftCheckEnv(t, "old-build-id")
+	setCommit("new-build-id")
+
+	oldDry, oldNoAR := dryRunMode, noAutoRestartMode
+	dryRunMode, noAutoRestartMode = false, false
+	t.Cleanup(func() { dryRunMode, noAutoRestartMode = oldDry, oldNoAR })
+
+	oldRegistry := newSupervisorRegistry
+	newSupervisorRegistry = func() supervisorRegistry {
+		return &fakeSupervisorRegistry{listErr: errors.New("registry boom")}
+	}
+	t.Cleanup(func() { newSupervisorRegistry = oldRegistry })
+	killed, spawned, systemctl := countingRestartHelpers(t)
+
+	var stdout, stderr bytes.Buffer
+	exitCode, cont := runStartDriftCheck(cityPath, &stdout, &stderr)
+	if *killed != 0 || *spawned != 0 || *systemctl != 0 {
+		t.Fatalf("restart attempted with an unreadable registry (kill=%d spawn=%d systemctl=%d)", *killed, *spawned, *systemctl)
+	}
+	if exitCode != 1 || cont {
+		t.Fatalf("runStartDriftCheck = (%d, %v), want (1, false)", exitCode, cont)
+	}
+	if !strings.Contains(stderr.String(), "registry boom") {
+		t.Errorf("stderr missing the registry error:\n%s", stderr.String())
 	}
 }

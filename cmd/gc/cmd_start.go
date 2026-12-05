@@ -210,6 +210,11 @@ var dryRunMode bool
 // so CI scripts can pin "supervisor is on the build I just produced."
 var noAutoRestartMode bool
 
+// allowSupervisorRestartFlag lets `gc start` and `gc restart` restart the
+// shared machine-wide supervisor while it also serves other registered
+// cities.
+const allowSupervisorRestartFlag = "allow-supervisor-restart"
+
 // startVerboseMode disables gc start warning deduplication.
 var startVerboseMode bool
 
