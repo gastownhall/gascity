@@ -712,3 +712,70 @@ func TestHookClaimStopGateReadsLeaveTheCASItsFullBudget(t *testing.T) {
 		}
 	}
 }
+
+// TestHookClaimFencesTheCASStartAfterTheStopGate pins F-B across the stop
+// gate: the window fences when a claim may START, and the CAS no longer starts
+// on a budget the gate's reads already shrank, so a gate that runs past the
+// window must not let the CAS start after it. Without the fence the claim
+// would land inside window + reserve and be kept.
+func TestHookClaimFencesTheCASStartAfterTheStopGate(t *testing.T) {
+	const window = time.Minute
+	for _, tier := range []struct {
+		name     string
+		assignee string
+	}{
+		{name: "routed"},
+		{name: "ready assignment", assignee: "worker-1"},
+	} {
+		t.Run(tier.name, func(t *testing.T) {
+			f := newHookWorkflowStopFixture(t)
+			live := f.root("other run", "")
+			next := f.step("next", live.ID, nil)
+			if tier.assignee != "" {
+				assignee := tier.assignee
+				if err := f.store.Update(next.ID, beads.UpdateOpts{Assignee: &assignee}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.served = []string{next.ID}
+
+			invokedAt := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+			clock := invokedAt
+			ops := f.ops()
+			ops.Now = func() time.Time { return clock }
+			ops.InvokedAt = invokedAt
+			ops.ClaimWindow = window
+			ops.WorkflowStore = func(context.Context, string, []string, string, string) beads.Store {
+				// The gate's read is what carries the invocation past the window.
+				return slowWorkflowStore{Store: f.store, charge: func() { clock = invokedAt.Add(window + time.Second) }}
+			}
+			var expired []hookClaimWindowExpiry
+			ops.EmitClaimWindowExpired = func(e hookClaimWindowExpiry) { expired = append(expired, e) }
+
+			var stdout, stderr bytes.Buffer
+			code := doHookClaim("query", t.TempDir(), hookClaimOptions{
+				Assignee:           "worker-1",
+				IdentityCandidates: []string{"worker-1"},
+				RouteTargets:       []string{"worker"},
+				DrainAck:           true,
+				JSON:               true,
+			}, ops, &stdout, &stderr)
+
+			if code != 1 || !strings.Contains(stderr.String(), "claim window is spent") {
+				t.Fatalf("doHookClaim = %d, want 1 with the spent-window refusal; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+			}
+			f.wantNeverClaimed(next.ID)
+			if len(expired) != 1 || expired[0].BeadID != next.ID {
+				t.Fatalf("claim_window_expired = %+v, want exactly one for %s", expired, next.ID)
+			}
+			for _, result := range decodeHookClaimLines(t, stdout.String()) {
+				if result.Action == "drain" || result.Action == "work" {
+					t.Fatalf("stdout carries a %s line %+v; a spent window writes no drain and hands nothing out", result.Action, result)
+				}
+			}
+			if got := f.get(next.ID); got.Status != "open" || got.Assignee != tier.assignee {
+				t.Fatalf("%s = status %q assignee %q, want it left open as it was (assignee %q)", next.ID, got.Status, got.Assignee, tier.assignee)
+			}
+		})
+	}
+}
