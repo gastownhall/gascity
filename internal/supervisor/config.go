@@ -3,7 +3,9 @@ package supervisor
 import (
 	"fmt"
 	"os"
+	osuser "os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -260,13 +262,25 @@ func builtinDefaultHome() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("gc-home-%d", os.Getpid()))
 }
 
-// UsesIsolatedGCHomeOverride reports whether GC_HOME points away from the builtin ~/.gc default.
+// accountDefaultHome returns the account's ~/.gc, read from the account
+// database rather than $HOME: a launcher that overrides HOME must still see the
+// same default home as the supervisor. When the account cannot be resolved it
+// returns builtinDefaultHome, the $HOME-derived default.
+func accountDefaultHome() string {
+	if account, err := osuser.LookupId(strconv.Itoa(os.Getuid())); err == nil && strings.TrimSpace(account.HomeDir) != "" {
+		return filepath.Join(account.HomeDir, ".gc")
+	}
+	return builtinDefaultHome()
+}
+
+// UsesIsolatedGCHomeOverride reports whether GC_HOME points away from the
+// account's default ~/.gc, whatever HOME the caller was launched with.
 func UsesIsolatedGCHomeOverride() bool {
 	gcHome := strings.TrimSpace(os.Getenv("GC_HOME"))
 	if gcHome == "" {
 		return false
 	}
-	return pathutil.NormalizePathForCompare(gcHome) != pathutil.NormalizePathForCompare(builtinDefaultHome())
+	return pathutil.NormalizePathForCompare(gcHome) != pathutil.NormalizePathForCompare(accountDefaultHome())
 }
 
 // RuntimeDir returns the directory for ephemeral runtime files (lock,
