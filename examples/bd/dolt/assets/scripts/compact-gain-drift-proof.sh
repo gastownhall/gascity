@@ -1,6 +1,6 @@
 #!/bin/sh
-# compact-gain-drift-proof.sh — Option A row-preservation proof for the
-# post-flatten gain+drift case (gastownhall/gascity#2846).
+# compact-gain-drift-proof.sh — row-preservation proofs for the post-flatten
+# integrity defers (gastownhall/gascity#2846, #6245).
 #
 # When verify_counts sees a table gain rows AND its value hash drift, the
 # safety property at stake ("pre-flight rows remain reachable") cannot be
@@ -9,13 +9,22 @@
 # misses it and a benign race is hard-quarantined — which then blocks all
 # future GC of a busy DB (the memory-exhaustion failure the code calls out).
 #
-# This proves preservation DIRECTLY: for each gained+drifted table, diff the
-# pre-flight snapshot HEAD against the flatten commit. If the only change is
-# `added` rows (no `removed`/`modified`), every pre-flight row survived and the
-# gain is concurrent-writer data — defer, exactly as the HEAD-proven path does.
-# It is strictly more rigorous than the HEAD proxy: it proves reachability
-# instead of inferring it. Any removed/modified row, or any probe failure,
-# fails closed and falls through to quarantine.
+# diff_is_additive_only proves preservation DIRECTLY: for each drifted table,
+# diff one commit against another. If the only change is `added` rows (no
+# `removed`/`modified`), every <from> row survived and the change is
+# concurrent-writer data — defer, exactly as the HEAD-proven path does. It is
+# strictly more rigorous than the HEAD proxy: it proves reachability instead
+# of inferring it. Any removed/modified row, or any probe failure, fails
+# closed and falls through to quarantine.
+#
+# Which commits the proof should diff is itself load-bearing (#6245 path 2):
+# a writer whose commit landed between the pre-flight snapshot and the
+# pre-reset HEAD probe had its UPDATE absorbed into the flatten commit, so
+# diffing from the pre-flight snapshot shows the writer's own rows as
+# modifications and fails a benign race. resolve_flatten_proof_base picks the
+# correct base — the pre-reset HEAD when it descends from the snapshot,
+# otherwise the snapshot itself — and commit_is_ancestor is the ancestry
+# check that decision fail-closes on.
 #
 # Depends on `query_single_cell` and `valid_table_name` from run.sh.
 
@@ -52,18 +61,73 @@ diff_is_additive_only() {
 # gain_drift_is_additive_only <db> <from_head> <to_head> <space-separated tables>
 # Returns 0 iff every listed table's <from>..<to> content diff contains only
 # `added` rows. Returns non-zero (fail closed) if the table list is empty or
-# any table fails diff_is_additive_only.
+# any table fails diff_is_additive_only. Records the first failing table in
+# gain_drift_failed_table for logging; the value is empty when the proof
+# succeeds or the list itself was empty.
 gain_drift_is_additive_only() {
   _gd_db="$1"
   _gd_from="$2"
   _gd_to="$3"
   _gd_tables="$4"
   _gd_seen=0
+  gain_drift_failed_table=""
   for _gd_t in $_gd_tables; do
     _gd_seen=1
-    diff_is_additive_only "$_gd_db" "$_gd_from" "$_gd_to" "$_gd_t" || return 1
+    if ! diff_is_additive_only "$_gd_db" "$_gd_from" "$_gd_to" "$_gd_t"; then
+      gain_drift_failed_table="$_gd_t"
+      return 1
+    fi
   done
   # An empty table list is not a proof of preservation.
   [ "$_gd_seen" = "1" ] || return 1
+  return 0
+}
+
+# commit_is_ancestor <db> <ancestor> <descendant>
+# Returns 0 iff <ancestor> is an ancestor of (or equals) <descendant> in
+# <db>'s commit graph. Both arguments must be non-empty alphanumeric commit
+# hashes — this rejects SQL metacharacters before interpolation, which
+# matters because quarantine-marker values are file input. Equal hashes are
+# ancestors without a query. Otherwise the bounded two-dot
+# DOLT_LOG('<descendant>..<ancestor>') count must be 0: no commit is then
+# reachable from <ancestor> but not <descendant>. A probe failure, a
+# non-numeric result, or any non-zero count fails closed (non-zero return).
+commit_is_ancestor() {
+  _ca_db="$1"
+  _ca_ancestor="$2"
+  _ca_descendant="$3"
+  [ -n "$_ca_ancestor" ] && [ -n "$_ca_descendant" ] || return 1
+  case "$_ca_ancestor" in ''|*[!A-Za-z0-9]*) return 1 ;; esac
+  case "$_ca_descendant" in ''|*[!A-Za-z0-9]*) return 1 ;; esac
+  [ "$_ca_ancestor" = "$_ca_descendant" ] && return 0
+  _ca_count=$(query_single_cell "$_ca_db" "ancestry probe failed for $_ca_ancestor..$_ca_descendant" \
+    "SELECT COUNT(*) FROM (SELECT 1 FROM DOLT_LOG('$_ca_descendant..$_ca_ancestor') LIMIT 1) AS t") || return 1
+  case "$_ca_count" in
+    0) return 0 ;;
+    *) return 1 ;;             # non-empty, non-numeric or non-zero — not a proven ancestor
+  esac
+}
+
+# resolve_flatten_proof_base <db> <preflight> <pre_reset> — print the commit
+# the flatten-window preservation proof must diff from: the pre-reset HEAD
+# when a writer moved HEAD between the pre-flight snapshot and the pre-reset
+# probe (the writer's own commits are then the baseline the flatten is judged
+# against — its absorbed UPDATE must not count against the proof), otherwise
+# the pre-flight snapshot itself. An empty pre_reset (failed probe) means no
+# proven movement and falls back to the snapshot. Fails closed (non-zero, no
+# output) on an empty preflight, or when a moved pre-reset HEAD does not
+# descend from the snapshot: a diverged history is not a writer race this
+# proof can judge.
+resolve_flatten_proof_base() {
+  _rf_db="$1"
+  _rf_preflight="$2"
+  _rf_pre_reset="$3"
+  [ -n "$_rf_preflight" ] || return 1
+  if [ -z "$_rf_pre_reset" ] || [ "$_rf_pre_reset" = "$_rf_preflight" ]; then
+    printf '%s' "$_rf_preflight"
+    return 0
+  fi
+  commit_is_ancestor "$_rf_db" "$_rf_preflight" "$_rf_pre_reset" || return 1
+  printf '%s' "$_rf_pre_reset"
   return 0
 }

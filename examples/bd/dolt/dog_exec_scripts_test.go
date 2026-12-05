@@ -857,6 +857,38 @@ case "$query" in
     esac
     exit 0
     ;;
+  *"SELECT 1 FROM DOLT_LOG('"*".."*"')"*"LIMIT 1)"*)
+    # Two-dot ancestry probe (commit_is_ancestor in
+    # compact-gain-drift-proof.sh): DOLT_LOG('<descendant>..<ancestor>')
+    # counts commits reachable from <ancestor> but not <descendant>; 0 proves
+    # <ancestor> is an ancestor of <descendant>. Deliberately does not match
+    # the commits_since_base arm above (that one ends ..HEAD' with LIMIT
+    # 200000; this one ends ..<hash>' with LIMIT 1).
+    case "$query" in
+      *"DOLT_LOG('writercommit..headcommit')"*)
+        case "$mode" in
+          writer_race_before_flatten_same_count_update_ancestry_fails|quarantine_autoclear_pre_reset_not_descendant)
+            print_cell 1
+            ;;
+          *)
+            print_cell 0
+            ;;
+        esac
+        ;;
+      *"DOLT_LOG('writercommit..compactcommit')"*)
+        if [ "$mode" = "quarantine_autoclear_flatten_head_not_ancestor" ]; then
+          print_cell 1
+        else
+          print_cell 0
+        fi
+        ;;
+      *)
+        printf 'unexpected ancestry query: %%s\n' "$query" >&2
+        exit 64
+        ;;
+    esac
+    exit 0
+    ;;
   *"SELECT COUNT(*) FROM dolt_log WHERE commit_hash = 'rootcommit'"*|*"SELECT COUNT(*) FROM dolt_log WHERE commit_hash = 'basecommit'"*)
     if [ "$mode" = "watermark_not_ancestor" ]; then
       print_cell 0
@@ -1116,7 +1148,7 @@ case "$query" in
     # advances HEAD to compactcommit and verify still observes the gain+drift.
     # This advance lives in the HEAD-probe arm (not current_head) so the
     # "$(current_head)" gate-checks in other arms keep seeing the real state.
-    if { [ "$mode" = "writer_race_before_flatten" ] || [ "$mode" = "remote_writer_race_before_flatten" ]; } && [ "$(current_head)" = "headcommit" ]; then
+    if { [ "$mode" = "writer_race_before_flatten" ] || [ "$mode" = "remote_writer_race_before_flatten" ] || [ "$mode" = "writer_race_before_flatten_same_count_update" ]; } && [ "$(current_head)" = "headcommit" ]; then
       calls_file="$state_file.prereset-head-calls"
       calls=0
       if [ -f "$calls_file" ]; then
@@ -1241,7 +1273,7 @@ case "$query" in
       print_cell hash-beads-after-writer
       exit 0
     fi
-    if { [ "$mode" = "same_row_count_writer" ] || [ "$mode" = "writer_race_same_count_hash_drift_only" ] || [ "$mode" = "writer_race_same_count_hash_drift_diff_fails" ]; } && [ "$(current_head)" = "compactcommit" ]; then
+    if { [ "$mode" = "same_row_count_writer" ] || [ "$mode" = "writer_race_same_count_hash_drift_only" ] || [ "$mode" = "writer_race_same_count_hash_drift_diff_fails" ] || [ "$mode" = "writer_race_before_flatten_same_count_update" ]; } && [ "$(current_head)" = "compactcommit" ]; then
       print_cell hash-beads-after-writer
       exit 0
     fi
@@ -1472,6 +1504,16 @@ case "$query" in
         ;;
       writer_race_same_count_hash_drift_diff_fails)
         print_cell 1
+        ;;
+      writer_race_before_flatten_same_count_update)
+        # The writer's committed UPDATE landed before the reset, so the
+        # flatten commit absorbed it: diffed from the pre-flight snapshot the
+        # table shows that one modified row, while diffed from the pre-reset
+        # writer HEAD the flatten changed nothing.
+        case "$query" in
+          *"'writercommit'"*) print_cell 0 ;;
+          *) print_cell 1 ;;
+        esac
         ;;
       *)
         printf 'unexpected DOLT_DIFF query: %%s\n' "$query" >&2
@@ -3169,6 +3211,39 @@ func TestCompactScriptDefersWhenWriterCommitsBeforeFlatten(t *testing.T) {
 		t.Fatalf("defer message should report the pre-reset writer HEAD:\n%s", out)
 	}
 	assertCompactWriterRaceDeferred(t, fixture, out, err, "deferring, will retry next run")
+}
+
+// ga-daywc4 (#6245 path 2): a normal beads UPDATE committed inside the
+// flatten window, before the reset, leaves row counts flat and drifts the
+// table value hash. The writer is HEAD-proven (pre-reset HEAD moved) and
+// every pre-flight row is still present, only modified by the writer, so the
+// run must defer and retry rather than write the GC-blocking quarantine.
+// Diffing from the pre-flight snapshot shows the writer's own UPDATE as a
+// modified row, so the proof must diff from the pre-reset writer HEAD.
+func TestCompactScriptDefersWriterUpdateCommittedBeforeFlatten(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	out, err := fixture.run(t, "writer_race_before_flatten_same_count_update", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if !strings.Contains(out, "table=beads value hash changed after flatten without row-count increase") {
+		t.Fatalf("output missing the same-count hash-drift signal:\n%s", out)
+	}
+	if err != nil {
+		t.Fatalf("a proven concurrent UPDATE must defer (exit 0), not fail: %v\n%s", err, out)
+	}
+	quarantine := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-quarantine", "beads")
+	if _, statErr := os.Stat(quarantine); !os.IsNotExist(statErr) {
+		data, _ := os.ReadFile(quarantine)
+		t.Fatalf("a proven concurrent UPDATE must NOT write a quarantine marker; stat=%v marker:\n%s\noutput:\n%s", statErr, data, out)
+	}
+	logData, readErr := os.ReadFile(fixture.doltLog)
+	if readErr != nil {
+		t.Fatalf("read dolt log: %v", readErr)
+	}
+	if !strings.Contains(string(logData), "DOLT_DIFF('writercommit', 'compactcommit', 'beads')") {
+		t.Fatalf("defer proof must diff the drifted table from the pre-reset writer HEAD:\n%s", logData)
+	}
+	if strings.Contains(string(logData), "DOLT_GC") {
+		t.Fatalf("a deferred run must skip GC this run:\n%s", logData)
+	}
 }
 
 // A writer that commits during/after the post-flatten verify moves HEAD past
