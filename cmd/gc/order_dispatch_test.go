@@ -4520,7 +4520,7 @@ func TestOrderTrackingRetentionBatchesThroughSweepScopedStore(t *testing.T) {
 				deleted, err = sweepClosedOrderTrackingRetentionAcrossStoresBounded(stores, now, policy, nil, 100)
 			} else {
 				var result orderTrackingRetentionSweepResult
-				result, err = sweepClosedOrderTrackingRetentionAcrossStores(stores, now, policy, nil)
+				result, err = sweepClosedOrderTrackingRetentionAcrossStores(stores, now, policy, nil, 0)
 				deleted = result.deleted
 			}
 			if err != nil || deleted != 3 {
@@ -4538,7 +4538,7 @@ func TestOrderTrackingRetentionSweepScopedStoreFallsBackWithoutBatch(t *testing.
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
 	store := newOrderTrackingRetentionDeleteStore(now, minClosedOrderTrackingRetained+3, "")
 	stores := []beads.Store{orderTrackingSweepScopedStore{Store: store, label: "city", key: "city"}}
-	result, err := sweepClosedOrderTrackingRetentionAcrossStores(stores, now, orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour}, nil)
+	result, err := sweepClosedOrderTrackingRetentionAcrossStores(stores, now, orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour}, nil, 0)
 	if err != nil || result.deleted != 3 || store.deleteCalls != 3 {
 		t.Fatalf("sweep = (%d, %v), Delete calls = %d, want (3, nil) and 3", result.deleted, err, store.deleteCalls)
 	}
