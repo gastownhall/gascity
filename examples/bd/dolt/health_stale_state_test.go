@@ -5,6 +5,7 @@ package dolt_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -150,5 +151,80 @@ func TestHealthScriptReportsStaleRuntimeStateAsUnreachable(t *testing.T) {
 	want := fmt.Sprintf("Server: not running (managed runtime state is stale; recorded port %d)", port)
 	if !strings.Contains(string(out), want) {
 		t.Fatalf("human report missing %q:\n%s", want, out)
+	}
+}
+
+// TestHealthScriptStaleStateNamesRecordedPortHolder is AC-3 of the #7294
+// fix: with stale state and a foreign process on the recorded port, the
+// report names that process in port_holder_pid, sends no SQL probe to the
+// port, and gc dolt health-check exits 1 with an unreachable line naming
+// both the recorded port and the holder pid — the dolt-health order's
+// order.failed message then says what squat on the endpoint.
+func TestHealthScriptStaleStateNamesRecordedPortHolder(t *testing.T) {
+	skipUnlessProcNetTCPReadable(t)
+	root := repoRoot(t)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	port := ln.Addr().(*net.TCPAddr).Port
+	cityPath := staleRuntimeStateCity(t, port)
+
+	// A fake dolt records every invocation: in stale state the report must
+	// not send even a SELECT 1 to the recorded port.
+	bin := t.TempDir()
+	doltLog := filepath.Join(bin, "dolt-invocations")
+	writeExecutable(t, filepath.Join(bin, "dolt"),
+		"#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+shellQuote(doltLog)+"\nexit 1\n")
+
+	env := healthStaleEnv(t, root, cityPath)
+	for i, entry := range env {
+		if strings.HasPrefix(entry, "PATH=") {
+			env[i] = "PATH=" + bin + string(os.PathListSeparator) + strings.TrimPrefix(entry, "PATH=")
+		}
+	}
+
+	cmd := exec.Command("sh", filepath.Join(root, healthScript), "--json")
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("gc dolt health --json on stale state failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+	validateHealthReportAgainstSchema(t, stdout.Bytes())
+	running, reachable, _, _, gotPort, holderPID, _ := healthServerSection(t, stdout.Bytes())
+	if running || reachable {
+		t.Fatalf("stale-state server section = running=%v reachable=%v, want false/false with a holder on the recorded port\n%s", running, reachable, stdout.String())
+	}
+	if gotPort != port {
+		t.Fatalf("stale-state server.port = %d, want the recorded port %d\n%s", gotPort, port, stdout.String())
+	}
+	if holderPID != os.Getpid() {
+		t.Fatalf("stale-state server.port_holder_pid = %d, want this test's pid %d (it holds the recorded port)\n%s", holderPID, os.Getpid(), stdout.String())
+	}
+	if _, err := os.Stat(doltLog); !os.IsNotExist(err) {
+		t.Fatalf("dolt CLI was invoked against the recorded port:\n%s", readFileOrEmpty(t, doltLog))
+	}
+
+	// The dolt-health order's pipeline names the port and its holder.
+	pipeline := exec.Command("sh", "-c", //nolint:gosec // fixed pack script paths
+		"sh "+shellQuote(filepath.Join(root, healthScript))+" --json | sh "+shellQuote(filepath.Join(root, "commands", "health-check", "run.sh")))
+	pipeline.Env = env
+	out, err := pipeline.CombinedOutput()
+	exitErr := &exec.ExitError{}
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("health-check pipeline exit = %v, want 1 for an unreachable server\n%s", err, out)
+	}
+	for _, want := range []string{
+		"Dolt server unreachable",
+		fmt.Sprintf("port=%d", port),
+		fmt.Sprintf("port_holder_pid=%d", os.Getpid()),
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("health-check output missing %q:\n%s", want, out)
+		}
 	}
 }
