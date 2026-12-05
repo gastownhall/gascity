@@ -59,9 +59,12 @@ transaction (pack import, rig provisioning) takes the publication lock before
 the Editor lock and publishes through `mutateAndPokeLocked`; taking the Editor
 lock first deadlocks against a plain edit, which holds the publication lock
 when it takes the Editor lock. The publication lock stays held across a
-transaction's pack fetch or rig provisioning, and across an API city or rig
-suspend or resume while it waits on the suspension fence; reload publication
-and other API edits wait out those bounded stalls.
+transaction's pack fetch or rig provisioning, and across an API rig suspend
+or resume while it waits on the suspension fence; reload publication and
+other API edits wait out those bounded stalls. An API city suspend or resume
+takes no publication lock at all: it writes only the runtime suspension
+override, ordered across processes by the suspension fence itself, and wakes
+the reconciler and the maintenance tick directly.
 
 ## Worker boundary exception
 
