@@ -102,6 +102,29 @@ func cityAnchoredSessionEnv(cityPath string, workspaceEnv, providerEnv map[strin
 	return convergence.ScrubTokenEnv(out)
 }
 
+// withOperatorEnv sets hints.OperatorEnv to the operator-authored layers an API
+// start merges into its session env: workspace env, then provider env, expanded
+// like the baseline. Generated plumbing (city anchors, GC_BIN) and the
+// program-status forced env are not operator-authored and stay out. The API
+// baseline is launch-only, so this moves no stored or desired fingerprint.
+func withOperatorEnv(hints runtime.Config, workspaceEnv map[string]string, resolved *config.ResolvedProvider) runtime.Config {
+	var providerEnv map[string]string
+	if resolved != nil {
+		providerEnv = resolved.Env
+	}
+	if len(workspaceEnv)+len(providerEnv) == 0 {
+		return hints
+	}
+	operator := make(map[string]string, len(workspaceEnv)+len(providerEnv))
+	for _, layer := range []map[string]string{workspaceEnv, providerEnv} {
+		for k, v := range layer {
+			operator[k] = processenv.ExpandSessionEnvValue(v)
+		}
+	}
+	hints.OperatorEnv = operator
+	return hints
+}
+
 func configuredWorkspaceSessionEnv(cfg *config.City) map[string]string {
 	if cfg == nil {
 		return nil
@@ -155,6 +178,7 @@ func sessionCreateHints(resolved *config.ResolvedProvider, sessionEnv map[string
 		Lifecycle:              runtime.Lifecycle(resolved.Lifecycle),
 		ReadyPromptPrefix:      resolved.ReadyPromptPrefix,
 		ReadyDelayMs:           resolved.ReadyDelayMs,
+		NotReadyMarkers:        resolved.NotReadyMarkers,
 		ProcessNames:           resolved.ProcessNames,
 		EmitsPermissionWarning: resolved.EmitsPermissionWarning,
 		AcceptStartupDialogs:   resolved.AcceptStartupDialogs,
@@ -200,6 +224,7 @@ func sessionResumeHints(resolved *config.ResolvedProvider, workDir string, sessi
 		Lifecycle:              runtime.Lifecycle(resolved.Lifecycle),
 		ReadyPromptPrefix:      resolved.ReadyPromptPrefix,
 		ReadyDelayMs:           resolved.ReadyDelayMs,
+		NotReadyMarkers:        resolved.NotReadyMarkers,
 		ProcessNames:           resolved.ProcessNames,
 		EmitsPermissionWarning: resolved.EmitsPermissionWarning,
 		AcceptStartupDialogs:   resolved.AcceptStartupDialogs,
@@ -439,7 +464,7 @@ func (s *Server) buildSessionResume(info session.Info) (string, runtime.Config, 
 	resolvedInfo.ResumeCommand = resumeCommand
 	programStatusArm, providerEnv := sessionProgramStatus(configuredProgramStatusMode(s.state.Config()), resolved, transport)
 	sessionEnv := cityAnchoredSessionEnv(s.state.CityPath(), configuredWorkspaceSessionEnv(s.state.Config()), providerEnv)
-	return session.BuildResumeCommand(resolvedInfo), sessionResumeHints(resolved, workDir, sessionEnv, mcpServers, sessionResumeInteractive(metadata), programStatusArm), nil
+	return session.BuildResumeCommand(resolvedInfo), withOperatorEnv(sessionResumeHints(resolved, workDir, sessionEnv, mcpServers, sessionResumeInteractive(metadata), programStatusArm), configuredWorkspaceSessionEnv(s.state.Config()), resolved), nil
 }
 
 func (s *Server) resolvedSessionRuntimeCommand(resolved *config.ResolvedProvider, transport, storedCommand string, metadata map[string]string) (string, error) {
@@ -563,7 +588,7 @@ func (s *Server) resolveWorkerSessionRuntimeWithMetadata(info session.Info, _ st
 	// marker, the SessionStart hook is the only carrier and the provider
 	// truncates a large prompt (ga-4k4zfk).
 	hints, err := s.state.ApplyStartupPrompt(info, resolved, transport,
-		sessionResumeHints(resolved, firstNonEmptyString(workDir, info.WorkDir), sessionEnv, mcpServers, sessionResumeInteractive(metadata), programStatusArm))
+		withOperatorEnv(sessionResumeHints(resolved, firstNonEmptyString(workDir, info.WorkDir), sessionEnv, mcpServers, sessionResumeInteractive(metadata), programStatusArm), configuredWorkspaceSessionEnv(s.state.Config()), resolved))
 	if err != nil {
 		return nil, err
 	}
