@@ -564,7 +564,7 @@ func newCityRuntime(p CityRuntimeParams) (*CityRuntime, error) {
 	// for use. A city that authors no [storage] short-circuits inside the gate
 	// without constructing a registry or a plan; a city whose config and data
 	// disagree stops here rather than serving from the wrong side of a cutover.
-	routes, err := storageBootGate(p.CityPath, p.Cfg, logPrefix, p.Rec, p.Stderr)
+	routes, err := controllerStorageBootGate(p.CityPath, p.Cfg, logPrefix, p.Rec, p.Stderr)
 	if err != nil {
 		return nil, err
 	}
