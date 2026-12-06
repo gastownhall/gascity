@@ -1,8 +1,9 @@
 # F7: Raw herdr activity and event contract decisions
 
 Work `ga-8yic28h4`, P2 bug, programme `gm-cq7md9`. Decision condition
-`ga-35hcjnjp`. This plan records the architect's proposal and the approvals
-still required. It authorizes no test, implementation or live experiment.
+`ga-35hcjnjp`. This plan records the mayor's two decisions and the concrete
+architecture revision now required. It authorizes no test, implementation
+or live experiment.
 
 ## User outcome and current disposition
 
@@ -21,8 +22,9 @@ The architect returned this same bead at 05:14Z on December 6, 2026. Its
 durable NOTES 1-6 contain the evidence, both-site walk, case table K1-K13,
 terminal-frame correction and bounded test/mutation map. NOTE 6's revision
 supersedes NOTE 5's verdict split and separate breaker. These are proposal
-inputs; PM has not adopted the weaker contract or lifted the authoring stop
-`gcg-25416705`.
+inputs. Mayor `gcg-25596929` approves the narrow terminal-frame amendment
+and rejects the status-replay exception. The authoring stop `gcg-25416705`
+remains until a compliant design and the actual start conditions hold.
 
 ## Evidence and its limits
 
@@ -51,16 +53,19 @@ RED/GREEN, mutation or timing results. The investigator's earlier prototype
 and Go-native repro packet remain references; validator Bazel evidence must
 be produced independently after authorization.
 
-## Explicit decision request
+## Verified mayor decisions
 
-The mayor is the recorded decision owner. An operator-reserved amendment
-requires the operator's direct authority, relayed with its source quoted.
-No reply or silence is interpreted as approval.
+PM read mayor `gcg-25596929` in full and matched it to request
+`gcg-25592833`, condition `ga-35hcjnjp` and plan commit `1db5f9a97ea`.
+The mayor explicitly identifies this narrow amendment as mayor-owned,
+quoting the operator's standing authority: "you approve things that manage
+the city. escalate if you're really not sure". The operator-reserved D7
+cutover remains separate.
 
-| Item | Concrete choice and consequence | PM recommendation |
+| Item | Concrete consequence | Disposition |
 | --- | --- | --- |
-| D-F7-4: Raw terminal frames | Architect option A keeps Raw exit/closed frames unattributed. Original R3/R4 retain owned status positives but change exit legs to empty session. A Raw unplanned death receives no immediate attributed poke; the existing resync/patrol discovers it. This changes the promised exit-attribution positive. | Approve the narrow A amendment explicitly while retaining fail-closed ownership. Do not describe a 30-second default patrol as an end-to-end latency bound. |
-| D-F7-5: status replay | The proposed fresh proof still accepts an earlier occupant's status frame if a pane id is reused within one server lifetime and that frame is replayed or delivered late after the current root starts. Both conditions together are unproven; current ownership alone cannot date a frame. Accepting it is a new wrong-session exception under D-F7-3. | Keep the existing no-transfer criterion until the mayor explicitly decides otherwise. Request an explicit accept/reject; PM grants no exception. A rejection returns the same bead for a revised architectural proposal. |
+| D-F7-4: Raw terminal frames | Raw exit/closed frames stay unattributed. R3/R4 retain owned status positives and change exit legs to empty session. An unplanned Raw death receives no immediate attributed poke; existing resync/patrol supplies recovery. Ownership stays fail-closed. | APPROVED option A as a narrow amendment. The D7 cutover brief must plainly state that Raw exits are not attributed. No plan, documentation or cutover brief may describe the default 30-second patrol as an end-to-end latency bound. |
+| D-F7-5: status replay | The proposed fresh proof can still accept an earlier occupant's status frame if a pane id is reused within one server lifetime and the frame is replayed or delivered late after the current root starts. The conjunction is unproven; current ownership alone cannot date a frame. | REJECTED. Original no-transfer acceptance remains unchanged for status frames. Neither an absent present consumer nor an inherited named-pane exposure authorizes extending that exposure to F7. |
 
 PM accepts the additional frame-proof effort conditionally within the existing
 three-file envelope after an approved event contract. This is an effort
@@ -71,13 +76,37 @@ one debounced relist. Require call-count, duration, timeout, unknown and
 starvation observations in authorized validation. No throughput, CPU, fleet
 cap, timing PASS, new resource allowance or lab authority is implied.
 
-Architect option B requests a future owned-lab observation of reuse, event
-order, exited-pane process info and replay. It carries no execution grant;
-one observation cannot establish a universal ordering guarantee. Option C
-uses the last successful proof for exit attribution and reopens the
-wrong-session window already rejected by D-F7-3; PM does not recommend it.
+Option B's lab observation is not authorized and one observation cannot
+establish a universal ordering guarantee. Option C's last-proof exit
+attribution remains rejected because it reopens wrong-session transfer.
 
-## Proposed work envelope, conditional on the ruling
+## One concrete architecture revision
+
+Return the same `ga-8yic28h4` to the architect for one written proposal,
+not a new survey. The mayor offers two forms of evidence as guidance, not
+approval of an algorithm:
+
+1. Prove from pinned herdr source that pane ids cannot be reused within one
+   server lifetime, or that status frames cannot be replayed or delivered
+   after a later occupant starts. Name the source revision, the invariant
+   and how the plan preserves it when the herdr version changes.
+2. Give a contract that holds or drops a status frame whose placement in
+   the current occupant's lifetime cannot be established.
+
+The deliverable updates the bounded file/test/mutation map and names the
+evidence that closes the reuse-plus-replay counterexample. Keep meaningful
+owned-status positives, seed/idle behavior, both listing sites, name
+precedence and the original controls. Raw terminal legs use the approved
+empty-session result. If neither form fits the envelope, return one concrete
+scope/contract proposal with its counterexample and tradeoff. Any remaining
+wrong-session status allowance needs a new explicit decision with proof.
+PM selects no mechanism and authorizes no lab, source edit or test authoring.
+
+## Work envelope awaiting the revised map
+
+NOTE 6's status gate is not approved as a complete design because D-F7-5
+rejects its residual. The table below records its boundaries for the
+architect's revision; it is not permission to implement that rejected gate.
 
 Keep one implementation scope on `ga-8yic28h4`. No parallel test/build bead
 or duplicate F6 identity implementation is created.
@@ -90,13 +119,14 @@ or duplicate F6 identity implementation is created.
 | Tests and guidance | One new herdr test file, generated BUILD synchronization, and the existing herdr design note. NOTE 6 provides the detailed map. |
 
 The proposed map preserves R1/R2, G1-G5, named/unbound controls, ownership,
-listing-race, stale-sole-claimant and hang checks. It amends R3/R4 exit legs
-only if D-F7-4 is approved. New frame cases cover reuse without lifecycle
+listing-race, stale-sole-claimant and hang checks. D-F7-4 authorizes the
+R3/R4 exit-leg amendment. New frame cases cover reuse without lifecycle
 hints, rebound/cleared sidecars, replayed terminal frames preserving a live
 fill, status proof per frame, recovery and stalls. NOTE 6 names 25 compiling
-post-GREEN mutants: 14 preserved and 11 new. These are required future
-experiments, not completed kills. Any different decision requires the
-architect to revise this map before validator handoff.
+post-GREEN mutants: 14 preserved and 11 new. These are proposed future
+experiments, not completed kills. The architect must account for retained,
+superseded and newly needed cases in a revised map around the retained
+status no-transfer criterion before validator handoff.
 
 An extra production file, exported surface, provider interface, event kind,
 configuration, memo/cache, consumer change or side effect needs a concrete
@@ -105,17 +135,19 @@ pump or upstream-transport work.
 
 ## Dependencies, release and validation
 
-`ga-35hcjnjp` is an open, unassigned, unrouted same-store decision record;
-the F7 source has a real blocking edge to it. It is never slung. The mayor
-returns explicit dispositions by mail to `gascity/pm --notify`. PM reads the
-ruling, records its exact authority, updates this plan, and closes the
-condition only when both acceptance dispositions are explicit. PM releases
-the source claim while waiting, preserving its `needs-pm` label and route.
+`ga-35hcjnjp` records both explicit rulings. The mayor authorizes PM to
+close it on the verified read; the plan must first be committed and verified
+clean. This releases decision coordination only. The source returns open,
+unassigned and labeled `needs-architecture` to `gascity/architect` for the
+single revision above, with route and claimability read back independently.
+The condition stays unrouted and is never slung. Earlier `ga-dpzn57px`
+remains closed on D-F7-3; neither closure authorizes test/build work.
 
 F6 actual-main landing remains a separate prerequisite for any F7 RED/build.
 Tracker `ga-chydi5kl` already records that landing condition. F6
-`ga-bfxv8q21` currently reads closed with `gc.work_outcome=blocked`; neither
-that closure nor its candidate commit proves landing. At the surveyed main
+`ga-bfxv8q21` read closed with `gc.work_outcome=blocked` during the decision
+packet's preparation; neither that closure nor its candidate commit proves
+landing. At the surveyed main
 the required F6 symbols are absent. PM rechecks W1-W3 on the eventual exact
 base: actual landing ancestry, the required non-test ownership symbols, and
 literal named Bazel PASS evidence for F6's binding/unknown/restored-shell
@@ -140,6 +172,7 @@ deleted still-live function. Measurement failure proves nothing. Never edit
 
 P10 still requires actual merge, deployment and authorized lab Phase C,
 including idle-timeout behavior and the programme's progress observation.
+The D7 cutover brief must state plainly that Raw exits are not attributed.
 Capture actual sidecar/list tab-id correspondence there. Lab operations need
 their separate fresh mayor execution window, ownership checks and existing
 backstop/teardown authority. No native Windows, live herdr, main-city action,
