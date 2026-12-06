@@ -9332,6 +9332,89 @@ func TestJsonlExportArchivesEveryDurableRecordClassFromTheDurablePlane(t *testin
 	}
 }
 
+// TestJsonlExportFallsBackToAllWhenBdLacksDurablePlane pins the fallback for
+// a scope whose bd predates --durable-plane: the scope is re-exported once
+// with plain --all, the jq filter drops the wisps plane, the snapshot matches
+// the durable-plane one byte for byte, and the scope counts as exported. The
+// fallback is per scope: a rig whose bd accepts the selector keeps it.
+func TestJsonlExportFallsBackToAllWhenBdLacksDurablePlane(t *testing.T) {
+	run := func(t *testing.T, noDurablePlaneScopes string) (archiveRepo, gcLog, out string) {
+		t.Helper()
+		cityDir := t.TempDir()
+		binDir := t.TempDir()
+		stateDir := t.TempDir()
+		gcLog = filepath.Join(t.TempDir(), "gc.log")
+		mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+		archiveRepo = filepath.Join(cityDir, "archive")
+
+		initSeedArchive(t, archiveRepo, 4)
+		writeIssueRowsDoltStub(t, binDir, durablePlaneSeedRows())
+		writeJsonlExportGCStub(t, binDir)
+
+		env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+		env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api","hq":false}]}`
+		env["FAKE_SCOPE_DBS"] = "rig:api=apidb"
+		env["FAKE_NO_DURABLE_PLANE_SCOPES"] = noDurablePlaneScopes
+		data, err := runScriptResult(t, coreScriptPath("jsonl-export.sh"), env)
+		if err != nil {
+			t.Fatalf("jsonl-export.sh failed: %v\n%s", err, data)
+		}
+		return archiveRepo, gcLog, string(data)
+	}
+
+	fallbackArchive, fallbackLog, out := run(t, "city")
+
+	var cityCalls, rigCalls []string
+	for _, call := range jsonlExportCalls(t, fallbackLog) {
+		if strings.Contains(call, " --rig api ") {
+			rigCalls = append(rigCalls, call)
+		} else {
+			cityCalls = append(cityCalls, call)
+		}
+	}
+	if len(cityCalls) != 2 ||
+		!strings.Contains(cityCalls[0], " export --all --durable-plane -o ") ||
+		!strings.Contains(cityCalls[1], " export --all -o ") ||
+		strings.Contains(cityCalls[1], "--durable-plane") {
+		t.Fatalf("city export calls = %q, want the durable-plane call then one plain --all call", cityCalls)
+	}
+	if len(rigCalls) != 1 || !strings.Contains(rigCalls[0], " export --all --durable-plane -o ") {
+		t.Fatalf("rig:api export calls = %q, want one durable-plane call (fallback is per scope)", rigCalls)
+	}
+
+	assertDurablePlaneArchive(t, fallbackArchive)
+
+	const fallbackLine = "jsonl-export: bd for city has no --durable-plane; exporting --all and dropping the wisps plane here"
+	if got := strings.Count(out, fallbackLine); got != 1 {
+		t.Fatalf("fallback line count = %d, want 1:\n%s", got, out)
+	}
+	if strings.Contains(out, "bd for rig:api has no --durable-plane") {
+		t.Fatalf("rig:api accepted the selector but reported a fallback:\n%s", out)
+	}
+	gcData, err := os.ReadFile(fallbackLog)
+	if err != nil {
+		t.Fatalf("ReadFile(gc log): %v", err)
+	}
+	if !strings.Contains(string(gcData), "jsonl — exported 2/2") || strings.Contains(string(gcData), "failed:") {
+		t.Fatalf("want both scopes exported and none failed; gc log:\n%s", gcData)
+	}
+
+	selectorArchive, _, _ := run(t, "")
+	for _, rel := range []string{filepath.Join("beads", "issues.jsonl"), "beads.jsonl"} {
+		fallbackData, err := os.ReadFile(filepath.Join(fallbackArchive, rel))
+		if err != nil {
+			t.Fatalf("ReadFile(fallback %s): %v", rel, err)
+		}
+		selectorData, err := os.ReadFile(filepath.Join(selectorArchive, rel))
+		if err != nil {
+			t.Fatalf("ReadFile(selector %s): %v", rel, err)
+		}
+		if string(fallbackData) != string(selectorData) {
+			t.Fatalf("fallback %s differs from the durable-plane snapshot:\nfallback:\n%s\nselector:\n%s", rel, fallbackData, selectorData)
+		}
+	}
+}
+
 func TestJsonlExportHaltCommitAdvancesBaselineWithoutLocalGitIdentity(t *testing.T) {
 	cityDir := t.TempDir()
 	binDir := t.TempDir()

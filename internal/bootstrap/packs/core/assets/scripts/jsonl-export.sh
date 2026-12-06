@@ -1191,9 +1191,23 @@ export_scope() {
     mkdir -p "$db_dir"
 
     # Step 1: gc bd export of the scope's durable plane, every record class
-    # (read-only; one consistent snapshot).
+    # (read-only; one consistent snapshot). A bd without EXPORT_PLANE_FLAG
+    # rejects it before opening the store; that scope is exported once more
+    # with plain --all and Step 2 drops the wisps plane.
     raw_tmp=$(mktemp "$db_dir/export.jsonl.tmp.XXXXXX")
+    local exported=true
     if ! out=$(scope_bd export --all "$EXPORT_PLANE_FLAG" -o "$raw_tmp" 2>&1); then
+        exported=false
+        case "$out" in
+            *"unknown flag: $EXPORT_PLANE_FLAG"*)
+                echo "jsonl-export: bd for $SCOPE_LABEL has no $EXPORT_PLANE_FLAG; exporting --all and dropping the wisps plane here" >&2
+                if out=$(scope_bd export --all -o "$raw_tmp" 2>&1); then
+                    exported=true
+                fi
+                ;;
+        esac
+    fi
+    if [ "$exported" != true ]; then
         echo "jsonl-export: gc bd export failed for $SCOPE_LABEL ($DB): $out" >&2
         rm -f "$raw_tmp"
         discard_failed_db_outputs "$DB"
