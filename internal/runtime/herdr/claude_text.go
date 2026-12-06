@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/shellquote"
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // Claude Code wraps multi-line input that arrives as a terminal paste in
@@ -58,7 +58,7 @@ func (p *Provider) prepareStartupTurn(name string, spec *launchSpec, providerNam
 	if err := p.RemoveMeta(name, metaAgentKind); err != nil {
 		fmt.Fprintf(os.Stderr, "herdr: clearing prior-life agent kind for %q failed: %v\n", name, err) //nolint:errcheck // best-effort diagnostic
 	}
-	if providerName != claudeKind {
+	if !claudeSession(providerName, *spec) {
 		return startupText, nil
 	}
 	if err := p.SetMeta(name, metaAgentKind, claudeKind); err != nil {
@@ -71,12 +71,11 @@ func (p *Provider) prepareStartupTurn(name string, spec *launchSpec, providerNam
 	if err != nil {
 		return "", fmt.Errorf("herdr: write startup prompt for %q: %w", name, err)
 	}
-	const flag = "--append-system-prompt-file"
 	switch {
 	case spec.Kind != "":
-		spec.Args = append(spec.Args, flag, path)
+		spec.Args = append(spec.Args, systemPromptFileFlag, path)
 	case spec.Raw != "" && !strings.ContainsAny(spec.Raw, launchShellMetachars) && launchSyntaxPortable(spec.Raw):
-		spec.Raw += " " + shellquote.Join([]string{flag, path})
+		spec.Raw = withSystemPromptFile(spec.Raw, path)
 	}
 	return claudeStartupKickoff(startupText, path), nil
 }
@@ -138,8 +137,28 @@ func (p *Provider) pruneNudgeFiles(name string, now time.Time) {
 	}
 }
 
-// claudeSession is a compile-only seam for the family contract's RED tests.
-func claudeSession(string, launchSpec) bool { return false }
+// systemPromptFileFlag is the Claude flag that appends a file to the system
+// prompt.
+const systemPromptFileFlag = "--append-system-prompt-file"
 
-// withSystemPromptFile is a compile-only seam for the shell contract's RED tests.
-func withSystemPromptFile(raw, _ string) string { return raw }
+// claudeSession reports whether a launch is a Claude session. The resolved
+// provider family decides: a claude family is one whatever the launch is (a
+// wrapper keeps its own chain) unless the command is another registered kind,
+// and a registered non-Claude family never is, even behind a claude
+// executable. A custom family, or none, falls back to the launch's own kind,
+// so plain Claude stays safe.
+func claudeSession(family string, spec launchSpec) bool {
+	switch {
+	case family == claudeKind:
+		return spec.Kind == "" || spec.Kind == claudeKind
+	case family == "" || !herdrAgentKinds[family]:
+		return spec.Kind == claudeKind
+	}
+	return false
+}
+
+// withSystemPromptFile appends the system-prompt-file flag to a raw launch
+// command, quoting the path for the shell the pane runs it in.
+func withSystemPromptFile(raw, path string) string {
+	return raw + " " + systemPromptFileFlag + " " + runtime.ShellQuote(path)
+}
