@@ -30,7 +30,7 @@ type LookPathFunc func(string) (string, error)
 //  4. Merge agent-level overrides: non-zero agent fields replace base spec fields
 //     (env merges additively — agent env adds to/overrides base env)
 //     4b. workspace.StartCommand overrides command (preserves provider settings,
-//     clears Args/OptionsSchema/EffectiveDefaults)
+//     clears Args/OptionsSchema/EffectiveDefaults/ProgramStatus/RequiresTerminal)
 //  5. Default prompt_mode to "arg" if still empty
 func ResolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]ProviderSpec, lookPath LookPathFunc) (*ResolvedProvider, error) {
 	// Step 1: agent.StartCommand is the escape hatch.
@@ -114,9 +114,10 @@ func ResolveProvider(agent *Agent, ws *Workspace, cityProviders map[string]Provi
 		resolved.ACPOmittedArgs = nil
 		resolved.OptionsSchema = nil
 		resolved.EffectiveDefaults = nil
-		// The provider's program-status declaration describes the provider's
-		// program, not the operator's replacement command line.
+		// The provider's program-status and terminal declarations describe
+		// the provider's program, not the operator's replacement command line.
 		resolved.ProgramStatus = ProgramStatusBinding{}
+		resolved.RequiresTerminal = false
 	}
 
 	// Step 5: default prompt_mode.
@@ -244,7 +245,8 @@ func lookupProviderLayers(name string, cityProviders map[string]ProviderSpec, lo
 // when non-nil. Map fields (Env, PermissionModes) merge additively (city keys
 // override base keys).
 //
-// Capability bools (EmitsPermissionWarning, SupportsACP, SupportsHooks)
+// Capability bools (EmitsPermissionWarning, SupportsACP, SupportsHooks,
+// RequiresTerminal)
 // are tri-state *bool: nil = inherit base, &true = enable, &false =
 // explicit disable. A child that sets `supports_hooks = false` now
 // suppresses the feature even when inherited from a built-in with &true.
@@ -295,6 +297,9 @@ func MergeProviderOverBuiltin(base, city ProviderSpec) ProviderSpec {
 	}
 	if city.SupportsACP != nil {
 		result.SupportsACP = city.SupportsACP
+	}
+	if city.RequiresTerminal != nil {
+		result.RequiresTerminal = city.RequiresTerminal
 	}
 	if city.SupportsHooks != nil {
 		result.SupportsHooks = city.SupportsHooks
@@ -646,6 +651,7 @@ func specToResolved(name string, spec *ProviderSpec) *ResolvedProvider {
 		AcceptStartupDialogs:   cloneBoolPtr(spec.AcceptStartupDialogs),
 		SupportsACP:            derefBool(spec.SupportsACP),
 		SupportsHooks:          derefBool(spec.SupportsHooks),
+		RequiresTerminal:       derefBool(spec.RequiresTerminal),
 		InstructionsFile:       spec.InstructionsFile,
 		ResumeFlag:             spec.ResumeFlag,
 		ResumeStyle:            spec.ResumeStyle,
@@ -922,6 +928,10 @@ func resolvedChainToSpec(r ResolvedProvider, leaf ProviderSpec) ProviderSpec {
 	if leaf.SupportsHooks == nil && providerBoolFieldSet(r, "supports_hooks") {
 		v := r.SupportsHooks
 		out.SupportsHooks = &v
+	}
+	if leaf.RequiresTerminal == nil && providerBoolFieldSet(r, "requires_terminal") {
+		v := r.RequiresTerminal
+		out.RequiresTerminal = &v
 	}
 	if r.InstructionsFile != "" {
 		out.InstructionsFile = r.InstructionsFile

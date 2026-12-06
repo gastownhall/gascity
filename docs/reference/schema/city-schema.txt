@@ -2804,6 +2804,10 @@
           "type": "boolean",
           "description": "SupportsHooks indicates the provider has an executable hook mechanism\n(settings.json, plugins, etc.) for lifecycle events."
         },
+        "requires_terminal": {
+          "type": "boolean",
+          "description": "RequiresTerminal declares that the provider's command-line launch (not\nits ACP form) is an interactive terminal UI. Such a provider is refused\non a session runtime that starts sessions with no terminal (subprocess)\nunless the agent uses session = \"acp\". Unset inherits from the base\nprovider (builtin codex sets it); false declares a headless launch."
+        },
         "instructions_file": {
           "type": "string",
           "description": "InstructionsFile is the filename the provider reads for project instructions\n(e.g., \"CLAUDE.md\", \"AGENTS.md\"). Empty defaults to \"AGENTS.md\"."

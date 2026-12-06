@@ -185,6 +185,12 @@ type agentBuildParams struct {
 	sessionProvider string
 }
 
+// launchRuntime is the session runtime the build's agents launch on: the
+// city-level [session] provider.
+func (p *agentBuildParams) launchRuntime() sessionLaunchRuntime {
+	return sessionLaunchRuntime{city: p.city, cityName: p.cityName, cityPath: p.cityPath, name: p.sessionProvider}
+}
+
 // hasCompleteSessionSnapshot reports whether a store-backed build has a
 // complete session census. Storeless legacy builds do not allocate persistent
 // session rows and therefore do not require the bead snapshot. The inference
