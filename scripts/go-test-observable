@@ -299,14 +299,39 @@ print_progress() {
     cat "$log"
     return
   fi
-  jq -r '
-      select(
-        .Action == "run" or
-        .Action == "fail" or
-        .Action == "skip" or
-        (.Action == "pass" and (.Test == null or (.Elapsed // 0) >= 1))
-      ) |
-      "\(.Time // "") \(.Action) \(.Test // .Package)"' "$log"
+  # go test -json reports a t.Skip/t.Skipf reason as Output events of the test
+  # that come BEFORE its terminal skip event, never on the skip event itself.
+  # So the last few output lines of each (package, test) are kept until that
+  # test's terminal event and printed on its skip line, each capped and joined
+  # onto one line. Go's own "=== RUN" and "--- SKIP:" markers are not reasons,
+  # and a skip with no text prints no reason.
+  jq -rn '
+      def reason_lines:
+        (.Output // "") | split("\n")[]
+        | gsub("\r"; "") | gsub("^\\s+|\\s+$"; "")
+        | select(. != "" and (startswith("=== ") | not) and (startswith("--- ") | not))
+        | if length > 240 then .[:240] + "..." else . end;
+      foreach inputs as $e ({m: {}, line: null};
+        ("\($e.Package // "")|\($e.Test // "")") as $k
+        | .line = null
+        | if $e.Action == "output" and $e.Test != null then
+            .m[$k] = (((.m[$k] // []) + [$e | reason_lines])[-5:])
+          else . end
+        | if $e.Test != null and ($e.Action == "pass" or $e.Action == "fail" or $e.Action == "skip") then
+            (.m[$k] // []) as $reason | del(.m[$k])
+            | if $e.Action == "skip" and ($reason | length) > 0 then
+                .line = "\($e.Time // "") skip \($e.Test) (reason: \($reason | join(" | ")))"
+              else . end
+          else . end
+        | if .line == null and (
+            $e.Action == "run" or
+            $e.Action == "fail" or
+            $e.Action == "skip" or
+            ($e.Action == "pass" and ($e.Test == null or ($e.Elapsed // 0) >= 1))
+          ) then
+            .line = "\($e.Time // "") \($e.Action) \($e.Test // $e.Package)"
+          else . end;
+        .line | select(. != null))' "$log"
 }
 
 # Capture the product process directly so a failed renderer can never close a
