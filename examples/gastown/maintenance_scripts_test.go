@@ -9480,6 +9480,79 @@ func TestJsonlExportFallsBackToAllWhenBdLacksDurablePlane(t *testing.T) {
 	}
 }
 
+// TestJsonlExportDoesNotRetryAFailedDurablePlaneExport pins the failure
+// contract once the selector is in the call: an export that fails for any
+// reason other than the unknown flag gets exactly one attempt — the
+// durable-plane call itself, no --all retry — with bd's output in the error
+// line, the scope's archive outputs restored to HEAD, and the scope listed
+// under failed:.
+func TestJsonlExportDoesNotRetryAFailedDurablePlaneExport(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+
+	initSeedArchive(t, archiveRepo, 12)
+	headBefore, err := exec.Command("git", "-C", archiveRepo, "rev-parse", "HEAD").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git rev-parse before the run: %v\n%s", err, headBefore)
+	}
+
+	writeIssuesExportFailureDoltStub(t, binDir)
+	writeJsonlExportGCStub(t, binDir)
+
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+	out, err := runScriptResult(t, coreScriptPath("jsonl-export.sh"), env)
+	if err != nil {
+		t.Fatalf("jsonl-export.sh failed: %v\n%s", err, out)
+	}
+
+	gcData, err := os.ReadFile(gcLog)
+	if err != nil {
+		t.Fatalf("ReadFile(gc log): %v", err)
+	}
+	var exports []string
+	for _, line := range strings.Split(string(gcData), "\n") {
+		if strings.HasPrefix(line, "bd ") && strings.Contains(" "+line+" ", " export ") {
+			exports = append(exports, line)
+		}
+	}
+	if len(exports) != 1 {
+		t.Fatalf("a non-flag export failure must get exactly one attempt, got %d export calls:\n%s", len(exports), gcData)
+	}
+	if padded := " " + exports[0] + " "; !strings.Contains(padded, " --all ") || !strings.Contains(padded, " --durable-plane ") {
+		t.Fatalf("the one attempt must be the durable-plane call, got %q", exports[0])
+	}
+	for _, want := range []string{
+		"failed: beads",
+		"simulated issues export failure",
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("expected the run output to contain %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(string(out), "has no --durable-plane") {
+		t.Fatalf("a non-flag failure must not trigger the --all fallback:\n%s", out)
+	}
+
+	headAfter, err := exec.Command("git", "-C", archiveRepo, "rev-parse", "HEAD").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git rev-parse after the run: %v\n%s", err, headAfter)
+	}
+	if strings.TrimSpace(string(headAfter)) != strings.TrimSpace(string(headBefore)) {
+		t.Fatalf("the failed scope must not move archive HEAD: before %s after %s", headBefore, headAfter)
+	}
+	statusOut, err := exec.Command("git", "-C", archiveRepo, "status", "--short").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git status: %v\n%s", err, statusOut)
+	}
+	if strings.TrimSpace(string(statusOut)) != "" {
+		t.Fatalf("the failed scope must leave the archive worktree restored to HEAD, got:\n%s", statusOut)
+	}
+}
+
 func TestJsonlExportHaltCommitAdvancesBaselineWithoutLocalGitIdentity(t *testing.T) {
 	cityDir := t.TempDir()
 	binDir := t.TempDir()
