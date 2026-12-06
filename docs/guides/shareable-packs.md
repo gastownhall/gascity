@@ -251,8 +251,8 @@ backend-delivery/
 ```
 
 This keeps the imported pack upgradeable. Use unique formula and agent names for
-new behavior; use patches when you intentionally want to change an imported
-definition.
+new behavior; use [patches](#customizing-imported-agents) when you
+intentionally want to change an imported definition.
 
 Work composition follows the same rule: choose the smallest grouping that has a
 single lifecycle.
@@ -272,10 +272,11 @@ gc convoy create backend-docs --owned --target integration/backend-docs
 bd dep add <docs-convoy-or-bead> <api-convoy-or-bead> --type related
 ```
 
-For formulas, prefer a wisp when the workflow is short-lived and one agent can
-drive it from the source bead. Prefer a molecule when individual steps need
-their own beads for independent routing, review, recovery, or dashboard
-visibility.
+For the formula itself, choose the contract by how its steps are worked. A v1
+formula is worked end to end by the one agent it is slung to. A v2 formula
+gives each step its own bead, so steps can route to different agents or pools
+and be reviewed, recovered, and watched independently. See
+[Choosing a Compiler Contract](/guides/understanding-formulas#choosing-a-compiler-contract).
 
 If upstream work changes after a workflow already ran, clean up the old workflow
 for the source bead, reopen the source, and sling it again:
