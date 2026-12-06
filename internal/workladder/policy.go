@@ -21,6 +21,7 @@ const (
 	// for and still has not claimed it a Base later is not slow to start.
 	DefaultTriggerAlertThreshold = 1
 	DefaultContinuationThreshold = 6 // continuation/assigned: then alert (keep nudging at Cap)
+	DefaultRoutedThreshold       = 3 // routed/assigned: then alert (keep nudging at Cap)
 	DefaultClaimedThreshold      = 3 // claim/claimed: then release
 	DefaultStartedThreshold      = 6 // claim/started: then recycle, or escalate
 
@@ -53,6 +54,7 @@ func DefaultPolicy() Policy {
 		Threshold: map[Kind]map[Rung]int{
 			KindTrigger:      {RungAssigned: DefaultTriggerThreshold},
 			KindContinuation: {RungAssigned: DefaultContinuationThreshold},
+			KindRouted:       {RungAssigned: DefaultRoutedThreshold},
 			KindClaim:        {RungClaimed: DefaultClaimedThreshold, RungStarted: DefaultStartedThreshold},
 		},
 		MaxRecycles:             DefaultMaxRecycles,

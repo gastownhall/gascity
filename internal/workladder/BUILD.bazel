@@ -26,6 +26,7 @@ go_test(
         "purity_test.go",
         "ratelimit_property_test.go",
         "ratelimit_test.go",
+        "routed_test.go",
         "table_test.go",
         "testenv_import_test.go",
     ],

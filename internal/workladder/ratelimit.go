@@ -63,6 +63,10 @@ const (
 	RateLimitCauseServed              RateLimitCause = "served"               // closed: the provider served the seat
 	RateLimitCauseStale               RateLimitCause = "stale"                // closed: no answered refusal for RateLimitEvidenceMaxAge
 	RateLimitCauseConversationChanged RateLimitCause = "conversation_changed" // closed: someone else changed the conversation
+
+	// RateLimitCauseNamedSession: held, the seat is a configured named
+	// session's, which the ladder never restarts fresh.
+	RateLimitCauseNamedSession RateLimitCause = "named_session"
 )
 
 // IsZero reports whether rl holds neither an episode nor a fresh restart.
@@ -218,8 +222,11 @@ func (p Policy) confirmed(d *Decision, obs Observation, alert func(string) bool,
 		move(RateLimitTransitionExhausted, RateLimitCauseAgain)
 	case obs.RestartHold != RestartHoldNone:
 		cause := RateLimitCauseAttached
-		if obs.RestartHold == RestartHoldAwaitingHuman {
+		switch obs.RestartHold {
+		case RestartHoldAwaitingHuman:
 			cause = RateLimitCauseAwaitingHuman
+		case RestartHoldNamedSession:
+			cause = RateLimitCauseNamedSession
 		}
 		if alert(AlertRateLimitedHeld) {
 			move(RateLimitTransitionHeld, cause)
