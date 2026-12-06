@@ -1063,3 +1063,52 @@ func TestRunStartDriftCheck_RegistryReadErrorRefuses(t *testing.T) {
 		t.Errorf("stderr missing the registry error:\n%s", stderr.String())
 	}
 }
+
+// TestRunStartDriftCheck_DryRunPreviewsSharedSupervisorRefusal pins AC-8:
+// with drift and other registered cities, `gc start --dry-run` exits 0,
+// restarts nothing, and its report says a real run would refuse, naming
+// the cities a restart would cycle.
+func TestRunStartDriftCheck_DryRunPreviewsSharedSupervisorRefusal(t *testing.T) {
+	cityPath, setCommit := driftCheckEnv(t, "old-build-id")
+	setCommit("new-build-id")
+
+	oldDry, oldNoAR := dryRunMode, noAutoRestartMode
+	dryRunMode, noAutoRestartMode = true, false
+	t.Cleanup(func() { dryRunMode, noAutoRestartMode = oldDry, oldNoAR })
+
+	productionCity := t.TempDir()
+	if err := os.WriteFile(filepath.Join(productionCity, "city.toml"), []byte("[workspace]\nname = \"production\"\n"), 0o644); err != nil {
+		t.Fatalf("writing production city.toml: %v", err)
+	}
+	if err := supervisor.NewRegistry(supervisor.RegistryPath()).Register(productionCity, "production"); err != nil {
+		t.Fatalf("registering production city: %v", err)
+	}
+
+	kills, spawns := 0, 0
+	restartHelpersHook = func() restartHelpers {
+		return restartHelpers{
+			Systemctl: func(...string) error { return nil },
+			Kill:      func(int) error { kills++; return nil },
+			WaitExit:  func(int) error { return nil },
+			Spawn:     func(string, ...string) error { spawns++; return nil },
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	exitCode, cont := runStartDriftCheck(cityPath, &stdout, &stderr)
+	if exitCode != 0 || cont {
+		t.Fatalf("runStartDriftCheck = (%d, %v), want (0, false) under --dry-run\nstdout:\n%s\nstderr:\n%s",
+			exitCode, cont, stdout.String(), stderr.String())
+	}
+	if kills != 0 || spawns != 0 {
+		t.Fatalf("kill=%d spawn=%d under --dry-run, want none", kills, spawns)
+	}
+	for _, want := range []string{"would refuse", "production", "--dry-run"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("stdout missing %q:\n%s", want, stdout.String())
+		}
+	}
+	if strings.Contains(stdout.String(), "would auto-restart") {
+		t.Errorf("stdout claims a real run would auto-restart:\n%s", stdout.String())
+	}
+}

@@ -76,8 +76,10 @@ type driftCheckResult struct {
 	Error bool
 
 	// DryRun means drift was detected but the operator passed
-	// `--dry-run`. Caller prints "(would auto-restart; --dry-run)" and
-	// exits 0 — the supervisor stays put.
+	// `--dry-run`. Caller prints what a real run would do — "(would
+	// auto-restart; --dry-run)" or a would-refuse summary naming the
+	// cities a restart would cycle — and exits 0. The supervisor stays
+	// put.
 	DryRun bool
 
 	// Refusal is set exactly when Error is true; it names the refusal
@@ -417,7 +419,7 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 			SupervisorVersion: st.status.Version,
 			PackDrifted:       st.res.PackDrift,
 		})
-		fmt.Fprintln(stdout, "(would auto-restart; --dry-run)") //nolint:errcheck // best-effort stdout
+		fmt.Fprintf(stdout, "(%s; --dry-run)\n", dryRunPreviewLine(st)) //nolint:errcheck // best-effort stdout
 		return 0, false
 	case st.res.Error:
 		printDriftReport(stderr, st.driftReport())
@@ -428,6 +430,37 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 	}
 	// Unreachable; decideDriftAction always sets exactly one disposition.
 	return 0, true
+}
+
+// dryRunPreviewLine reports what runStartDriftCheck would do without
+// --dry-run, so the dry-run report previews the real run: "would
+// auto-restart", or the summary of the refusal a real run would print —
+// naming the cities a supervisor restart would cycle. It recomputes the
+// decision with DryRun cleared and prints nothing.
+func dryRunPreviewLine(st startDriftState) string {
+	liveFlags := st.flags
+	liveFlags.DryRun = false
+	live := decideDriftAction(localGCBinaryIdentity(), st.status, st.res.PackDrift, liveFlags)
+	if !live.Error {
+		return "would auto-restart"
+	}
+	switch live.Refusal {
+	case refusalNoAutoRestart:
+		return "would refuse: --no-auto-restart is set"
+	case refusalKillSwitch:
+		if len(liveFlags.OtherKillSwitches) > 0 {
+			return fmt.Sprintf("would refuse: auto-restart disabled by [daemon].auto_restart_on_drift = false in city.toml for %s", quotedNameList(liveFlags.OtherKillSwitches))
+		}
+		return "would refuse: auto-restart disabled by [daemon].auto_restart_on_drift in city.toml"
+	case refusalTenantsUnknown:
+		return fmt.Sprintf("would refuse: the supervisor city registry cannot be read (%v)", st.tenantsErr)
+	default: // refusalSharedSupervisor
+		noun := "city"
+		if len(liveFlags.OtherCities) != 1 {
+			noun = "cities"
+		}
+		return fmt.Sprintf("would refuse: restarting the supervisor would cycle %d other registered %s (%s)", len(liveFlags.OtherCities), noun, quotedNameList(liveFlags.OtherCities))
+	}
 }
 
 // driftReport renders the drift-report payload for a probed state.
