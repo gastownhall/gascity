@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/supervisor"
+	"github.com/spf13/cobra"
 )
 
 // TestDecideDriftAction exercises the flag×outcome matrix from the
@@ -908,6 +909,68 @@ func TestRunStartDriftCheck_DoesNotCycleSupervisorServingOtherCities(t *testing.
 		if !strings.Contains(stderr.String(), want) {
 			t.Errorf("stderr missing %q:\n%s", want, stderr.String())
 		}
+	}
+}
+
+// TestAllowSupervisorRestartFlagExistsOnStartAndRestart pins the operator
+// escape hatch for the cross-city guard: both `gc start` and `gc restart`
+// expose --allow-supervisor-restart, since both can hit binary drift
+// against a shared supervisor.
+func TestAllowSupervisorRestartFlagExistsOnStartAndRestart(t *testing.T) {
+	for name, cmd := range map[string]*cobra.Command{
+		"gc start":   newStartCmd(io.Discard, io.Discard),
+		"gc restart": newRestartCmd(io.Discard, io.Discard),
+	} {
+		f := cmd.Flags().Lookup("allow-supervisor-restart")
+		if f == nil {
+			t.Errorf("%s is missing --allow-supervisor-restart", name)
+			continue
+		}
+		if f.Value.Type() != "bool" {
+			t.Errorf("%s --allow-supervisor-restart type = %q, want bool", name, f.Value.Type())
+		}
+	}
+}
+
+// TestRunStartDriftCheck_AllowSharedRestartRestartsWithOtherCities pins
+// AC-3: with --allow-supervisor-restart, binary drift restarts the shared
+// supervisor through the existing restart path even while another
+// registered city rides it, and the start continues.
+func TestRunStartDriftCheck_AllowSharedRestartRestartsWithOtherCities(t *testing.T) {
+	cityPath, setCommit := driftCheckEnv(t, "old-build-id")
+	setCommit("new-build-id")
+
+	oldDry, oldNoAR := dryRunMode, noAutoRestartMode
+	dryRunMode, noAutoRestartMode = false, false
+	t.Cleanup(func() { dryRunMode, noAutoRestartMode = oldDry, oldNoAR })
+	oldAllow := allowSupervisorRestartMode
+	allowSupervisorRestartMode = true
+	t.Cleanup(func() { allowSupervisorRestartMode = oldAllow })
+
+	productionCity := t.TempDir()
+	if err := supervisor.NewRegistry(supervisor.RegistryPath()).Register(productionCity, "production"); err != nil {
+		t.Fatalf("registering production city: %v", err)
+	}
+
+	var killed, spawned int
+	restartHelpersHook = func() restartHelpers {
+		return restartHelpers{
+			Systemctl: func(...string) error { return nil },
+			Kill:      func(int) error { killed++; return nil },
+			WaitExit:  func(int) error { return nil },
+			Spawn:     func(string, ...string) error { spawned++; return nil },
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	exitCode, cont := runStartDriftCheck(cityPath, &stdout, &stderr)
+	if exitCode != 0 || !cont {
+		t.Fatalf("runStartDriftCheck = (%d, %v), want (0, true) with --allow-supervisor-restart\nstdout:\n%s\nstderr:\n%s",
+			exitCode, cont, stdout.String(), stderr.String())
+	}
+	if killed != 1 || spawned != 1 {
+		t.Fatalf("restart helper counts = (kill=%d spawn=%d), want (1, 1)\nstdout:\n%s\nstderr:\n%s",
+			killed, spawned, stdout.String(), stderr.String())
 	}
 }
 

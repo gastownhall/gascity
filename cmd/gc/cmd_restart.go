@@ -32,6 +32,8 @@ immediate reconcile.`,
 		},
 	}
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit JSONL summary")
+	cmd.Flags().BoolVar(&allowSupervisorRestartMode, allowSupervisorRestartFlag, false,
+		"allow the drift auto-restart to cycle the shared supervisor serving other registered cities")
 	return cmd
 }
 

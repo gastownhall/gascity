@@ -218,6 +218,9 @@ var noAutoRestartMode bool
 // [daemon].auto_restart_on_drift kill switch.
 var allowSupervisorRestartMode bool
 
+// allowSupervisorRestartFlag is the flag name for allowSupervisorRestartMode.
+const allowSupervisorRestartFlag = "allow-supervisor-restart"
+
 // startVerboseMode disables gc start warning deduplication.
 var startVerboseMode bool
 
@@ -502,6 +505,8 @@ Use "gc supervisor run" for foreground operation.`,
 		"preview the agents that would start and the MCP config, skill links, and .gitignore entries gc would write, without starting or writing them")
 	cmd.Flags().BoolVar(&noAutoRestartMode, "no-auto-restart", false,
 		"detect supervisor binary drift but do not auto-restart; exits non-zero on drift")
+	cmd.Flags().BoolVar(&allowSupervisorRestartMode, allowSupervisorRestartFlag, false,
+		"allow the drift auto-restart to cycle the shared supervisor serving other registered cities")
 	cmd.Flags().BoolVar(&allowSupervisorMismatch, allowSupervisorMismatchFlag, false,
 		"start even when the running supervisor is a different gc installation than this binary")
 	cmd.Flags().BoolVar(&startVerboseMode, "verbose", false,
