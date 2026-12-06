@@ -254,7 +254,22 @@ func TestCompoundSubcommandFlagSets(t *testing.T) {
 // one of them (help aside, which the global set carries), so the by-id door's
 // argv walks cannot step over a value differently from bd.
 func TestCommentFlagSetsMatchThePinnedInventories(t *testing.T) {
-	for _, sub := range []string{"comment", "comments", "comments add"} {
+	assertFlagSetsMatchPinnedInventories(t, "comment", "comments", "comments add")
+}
+
+// TestNestedFlagSetsMatchThePinnedInventories: subcommands nested more than
+// two words deep are transcribed from the pinned inventories, so gc lint's
+// longest-prefix match judges their flags exactly as bd does.
+func TestNestedFlagSetsMatchThePinnedInventories(t *testing.T) {
+	assertFlagSetsMatchPinnedInventories(t, "mol wisp gc")
+}
+
+// assertFlagSetsMatchPinnedInventories fails unless each sub's value and bool
+// manifests equal its local and persistent flags in every pinned inventory,
+// help aside (the global set carries it).
+func assertFlagSetsMatchPinnedInventories(t *testing.T, subs ...string) {
+	t.Helper()
+	for _, sub := range subs {
 		for _, inv := range Inventories() {
 			wantValue, wantBool := map[string]bool{}, map[string]bool{}
 			c := inv.Command(sub)

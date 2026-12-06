@@ -145,9 +145,11 @@ var valueFlagsBySub = map[string]map[string]bool{
 	"mol wisp": {
 		"--var": true,
 	},
-	// bd v1.1.0 exposes gc as a command below "mol wisp". Keep these flags
-	// pinned even though discovery can read them from `bd mol wisp gc --help`:
-	// discovery deliberately falls back to this table when bd is unavailable.
+	// gc is a command nested below "mol wisp", transcribed from the pinned
+	// inventories (identical in bd 1.3.4, 1.3.2 and 1.3.0 Enterprise;
+	// TestNestedFlagSetsMatchThePinnedInventories). Discovery can read them
+	// from `bd mol wisp gc --help` but falls back to this table when bd is
+	// unavailable, so they stay pinned here.
 	"mol wisp gc": {
 		"--age": true, "--exclude-type": true,
 	},
