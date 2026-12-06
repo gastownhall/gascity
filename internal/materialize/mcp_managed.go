@@ -31,6 +31,26 @@ func mcpRelTarget(providerKind string) string {
 	}
 }
 
+// mcpProviders lists every provider kind mcpRelTarget maps to a file.
+var mcpProviders = []string{
+	MCPProviderClaude,
+	MCPProviderCodex,
+	MCPProviderGemini,
+	MCPProviderOpenCode,
+	MCPProviderMimoCode,
+	MCPProviderCursor,
+}
+
+// MCPTargetRelPaths returns the slash-relative path of every provider-native
+// MCP config file gc can project into a workdir, one per supported provider.
+func MCPTargetRelPaths() []string {
+	out := make([]string, 0, len(mcpProviders))
+	for _, provider := range mcpProviders {
+		out = append(out, mcpRelTarget(provider))
+	}
+	return out
+}
+
 // ManagedMCPTarget is one provider-native MCP file gc has adopted in a
 // worktree, as recorded by the managed marker gc writes beside it.
 type ManagedMCPTarget struct {

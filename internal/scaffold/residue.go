@@ -12,11 +12,13 @@
 // Residue subtracts only scaffolding gc can PROVE it owns, from records gc
 // itself wrote at injection time:
 //
-//   - skill symlinks — named in the sink's ".gc-skill-ownership.json"
+//   - skill symlinks — named in the sink's ".gc-skill-ownership.json", and
+//     only while the link still points at the target recorded there
 //   - MCP config — marked in ".gc/mcp-managed/<provider>.json", and only
 //     when the file still hashes to what gc last wrote
-//   - ".gitignore" — only when removing gc's own "# Gas City" blocks
-//     restores the committed content exactly
+//   - ".gitignore" — only when removing gc's own "# Gas City" blocks, line
+//     by line against the entries gc writes, restores the committed content
+//     exactly
 //
 // Everything else is residue. The subtraction is deliberately one-directional:
 // an unprovable case stays residue, so the failure mode is a worktree that
@@ -33,6 +35,7 @@ import (
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/materialize"
+	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/reviewquorum"
 )
 
@@ -59,13 +62,20 @@ type HeadFileFunc func(rel string) ([]byte, error)
 // worktree is the absolute path to the working tree the entries came from.
 // headFile reads committed content for the ".gitignore" comparison; a nil
 // headFile disables that one subtraction rather than failing the whole pass.
-func Residue(worktree string, entries []reviewquorum.StatusEntry, headFile HeadFileFunc) []reviewquorum.StatusEntry {
+// gitignoreEntries lists the lines gc writes inside its "# Gas City" blocks;
+// a block line outside that list ends the block, so an entry someone appended
+// after gc's block stays residue.
+func Residue(worktree string, entries []reviewquorum.StatusEntry, headFile HeadFileFunc, gitignoreEntries []string) []reviewquorum.StatusEntry {
 	managed := managedMCPHashes(worktree)
 	manifests := newManifestCache(worktree)
+	known := make(map[string]bool, len(gitignoreEntries))
+	for _, e := range gitignoreEntries {
+		known[e] = true
+	}
 
 	var residue []reviewquorum.StatusEntry
 	for _, entry := range entries {
-		if isScaffolding(worktree, entry, managed, manifests, headFile) {
+		if isScaffolding(worktree, entry, managed, manifests, headFile, known) {
 			continue
 		}
 		residue = append(residue, entry)
@@ -76,8 +86,8 @@ func Residue(worktree string, entries []reviewquorum.StatusEntry, headFile HeadF
 // HasRealWork reports whether porcelain output from worktree contains any
 // change that is not gc scaffolding. It is the drop-in replacement for a bare
 // `strings.TrimSpace(porcelain) != ""` disposal gate.
-func HasRealWork(worktree, porcelain string, headFile HeadFileFunc) bool {
-	return len(Residue(worktree, reviewquorum.ParseStatusPorcelain(porcelain), headFile)) > 0
+func HasRealWork(worktree, porcelain string, headFile HeadFileFunc, gitignoreEntries []string) bool {
+	return len(Residue(worktree, reviewquorum.ParseStatusPorcelain(porcelain), headFile, gitignoreEntries)) > 0
 }
 
 func isScaffolding(
@@ -86,6 +96,7 @@ func isScaffolding(
 	managed map[string]string,
 	manifests *manifestCache,
 	headFile HeadFileFunc,
+	knownIgnore map[string]bool,
 ) bool {
 	// git reports untracked directories with a trailing slash; the skill sink
 	// holds symlinks, but normalize so either shape matches its manifest key.
@@ -107,7 +118,7 @@ func isScaffolding(
 		return mcpTargetUnmodified(filepath.Join(worktree, filepath.FromSlash(rel)), want)
 	}
 	if rel == ".gitignore" {
-		return gitignoreHoldsOnlyGasCityBlocks(worktree, headFile)
+		return gitignoreHoldsOnlyGasCityBlocks(worktree, headFile, knownIgnore)
 	}
 	return false
 }
@@ -174,8 +185,31 @@ func (c *manifestCache) owns(rel string) bool {
 	if base == ownershipManifestFile {
 		return true
 	}
-	_, owned := targets[base]
-	return owned
+	recorded, ok := targets[base]
+	if !ok {
+		return false
+	}
+	return symlinkMatchesRecord(filepath.Join(c.worktree, filepath.FromSlash(rel)), recorded)
+}
+
+// symlinkMatchesRecord reports whether absPath is still the symlink the
+// materializer recorded: a link with an absolute target whose canonical form
+// equals the manifest entry. A name match alone is not proof — a regular file
+// or a relinked symlink in place of gc's link is a change gc did not make.
+// The comparison mirrors the materializer's own ownership check.
+func symlinkMatchesRecord(absPath, recorded string) bool {
+	if recorded == "" {
+		return false
+	}
+	info, err := os.Lstat(absPath)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	target, err := os.Readlink(absPath)
+	if err != nil || !filepath.IsAbs(target) {
+		return false
+	}
+	return pathutil.NormalizePathForCompare(target) == recorded
 }
 
 // loadOwnershipTargets returns the manifest's entry names, or nil when the
@@ -203,7 +237,7 @@ func loadOwnershipTargets(manifestPath string) map[string]string {
 // Path-ignoring would drop an agent's legitimate edit to a shared, tracked
 // file and classify a worktree holding only that edit as disposable, which is
 // the destructive direction this whole gate exists to prevent.
-func gitignoreHoldsOnlyGasCityBlocks(worktree string, headFile HeadFileFunc) bool {
+func gitignoreHoldsOnlyGasCityBlocks(worktree string, headFile HeadFileFunc, knownIgnore map[string]bool) bool {
 	if headFile == nil {
 		return false
 	}
@@ -215,7 +249,7 @@ func gitignoreHoldsOnlyGasCityBlocks(worktree string, headFile HeadFileFunc) boo
 	if err != nil {
 		return false
 	}
-	stripped := stripGasCityBlocks(string(current))
+	stripped := stripGasCityBlocks(string(current), knownIgnore)
 	// Trailing newlines are normalized: the injector inserts a blank
 	// separator line before its block, and restoring that exactly would mean
 	// guessing how many newlines HEAD ended with.
@@ -223,10 +257,15 @@ func gitignoreHoldsOnlyGasCityBlocks(worktree string, headFile HeadFileFunc) boo
 }
 
 // stripGasCityBlocks removes every "# Gas City" section from a .gitignore.
-// A section runs from its marker line to the next blank line or EOF, matching
-// how ensureGitignoreEntries appends one (and it may append more than one, as
-// later calls add newly-managed paths).
-func stripGasCityBlocks(content string) string {
+// A section is its marker line plus the contiguous lines after it that are
+// entries gc writes (known), matching how ensureGitignoreEntries appends one
+// (and it may append more than one, as later calls add newly-managed paths).
+//
+// The section ends at the first line that is not a known entry, not only at a
+// blank line: the injector appends at EOF with no trailing blank line, so an
+// entry appended afterwards sits directly under gc's block and must stay in
+// the content rather than be stripped with it.
+func stripGasCityBlocks(content string, known map[string]bool) string {
 	lines := strings.Split(content, "\n")
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
@@ -234,8 +273,8 @@ func stripGasCityBlocks(content string) string {
 			out = append(out, lines[i])
 			continue
 		}
-		// Skip the marker and its contiguous entries.
-		for i+1 < len(lines) && strings.TrimSpace(lines[i+1]) != "" {
+		// Skip the marker and its contiguous gc-written entries.
+		for i+1 < len(lines) && known[strings.TrimSpace(lines[i+1])] {
 			i++
 		}
 	}

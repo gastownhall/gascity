@@ -481,10 +481,6 @@ func computeWorktreeAge(worktreePath string) (age time.Duration, ok bool) {
 	return time.Since(info.ModTime()), true
 }
 
-// scanBorrowVetoReferences issues one batched beads.Store.List query and
-// returns, for each candidate's worktree path, the IDs of any non-terminal
-// beads — in any molecule — whose gc.work_dir or legacy work_dir metadata
-// still points at that path (FR-1/FR-2/FR-3). Terminal status is decided by
 // worktreeHasUnsalvagedWork reports whether the worktree holds uncommitted
 // changes that are not gc's own injected scaffolding.
 //
@@ -502,9 +498,13 @@ func worktreeHasUnsalvagedWork(wg *git.Git, worktreePath string) (bool, error) {
 	if err != nil {
 		return true, err
 	}
-	return scaffold.HasRealWork(worktreePath, porcelain, wg.ShowAtHead), nil
+	return scaffold.HasRealWork(worktreePath, porcelain, wg.ShowAtHead, gcWrittenGitignoreEntries()), nil
 }
 
+// scanBorrowVetoReferences issues one batched beads.Store.List query and
+// returns, for each candidate's worktree path, the IDs of any non-terminal
+// beads — in any molecule — whose gc.work_dir or legacy work_dir metadata
+// still points at that path (FR-1/FR-2/FR-3). Terminal status is decided by
 // convoycore.IsTerminalStatus, not a bare "!= closed" check, so a tombstoned
 // reference does not veto. Path matching is symlink/alias-normalized on both
 // sides via pathutil.NormalizePathForCompare, matching the liveness gate, so a

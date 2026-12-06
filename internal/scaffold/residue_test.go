@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/reviewquorum"
 )
 
@@ -19,6 +20,10 @@ const headGitignore = "node_modules/\n.beads/proxieddb/\n"
 // differ per worktree in the field, which is why the implementation parses
 // the marker instead of matching fixed text.
 const gasCityBlock = "\n# Gas City\n.mcp.json\n.gemini/settings.json\nopencode.json\n"
+
+// gcIgnoreEntries stands in for the lines gc writes inside its "# Gas City"
+// blocks; the reaper passes the real list from cmd/gc.
+var gcIgnoreEntries = []string{".mcp.json", ".gemini/settings.json", "opencode.json", ".beads/*", "!.beads/identity.toml"}
 
 func parse(porcelain string) []reviewquorum.StatusEntry {
 	return reviewquorum.ParseStatusPorcelain(porcelain)
@@ -64,6 +69,24 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
+// symlinkSkill makes sinkDir/name a symlink to a fresh skill directory, the
+// way the materializer does, and returns the canonical target the
+// materializer would record for it in the ownership manifest.
+func symlinkSkill(t *testing.T, sinkDir, name string) string {
+	t.Helper()
+	target := filepath.Join(t.TempDir(), name)
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", target, err)
+	}
+	if err := os.MkdirAll(sinkDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", sinkDir, err)
+	}
+	if err := os.Symlink(target, filepath.Join(sinkDir, name)); err != nil {
+		t.Fatalf("symlink %s: %v", name, err)
+	}
+	return pathutil.NormalizePathForCompare(target)
+}
+
 func sha256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
@@ -90,18 +113,17 @@ func newScaffoldedWorktree(t *testing.T) string {
 	}
 	writeFile(t, filepath.Join(dir, ".gc", "mcp-managed", "claude.json"), string(marker))
 
+	sink := filepath.Join(dir, ".claude", "skills")
 	manifest, err := json.Marshal(map[string]any{
 		"targets": map[string]string{
-			"core.gc-mail": "/cache/packs/core/skills/gc-mail",
-			"core.gc-work": "/cache/packs/core/skills/gc-work",
+			"core.gc-mail": symlinkSkill(t, sink, "core.gc-mail"),
+			"core.gc-work": symlinkSkill(t, sink, "core.gc-work"),
 		},
 	})
 	if err != nil {
 		t.Fatalf("marshal manifest: %v", err)
 	}
-	writeFile(t, filepath.Join(dir, ".claude", "skills", ownershipManifestFile), string(manifest))
-	writeFile(t, filepath.Join(dir, ".claude", "skills", "core.gc-mail"), "symlink-stand-in")
-	writeFile(t, filepath.Join(dir, ".claude", "skills", "core.gc-work"), "symlink-stand-in")
+	writeFile(t, filepath.Join(sink, ownershipManifestFile), string(manifest))
 
 	return dir
 }
@@ -119,8 +141,8 @@ func TestResidueEmptyForPureScaffolding(t *testing.T) {
 	dir := newScaffoldedWorktree(t)
 	head := headFileFor(map[string]string{".gitignore": headGitignore})
 
-	if got := HasRealWork(dir, fullScaffoldPorcelain, head); got {
-		residue := Residue(dir, parse(fullScaffoldPorcelain), head)
+	if got := HasRealWork(dir, fullScaffoldPorcelain, head, gcIgnoreEntries); got {
+		residue := Residue(dir, parse(fullScaffoldPorcelain), head, gcIgnoreEntries)
 		t.Fatalf("pure gc scaffolding classified as real work; residue = %v", paths(residue))
 	}
 }
@@ -130,7 +152,7 @@ func TestResidueKeepsRealWork(t *testing.T) {
 	head := headFileFor(map[string]string{".gitignore": headGitignore})
 	porcelain := fullScaffoldPorcelain + " M internal/git/git.go\n?? notes.md\n"
 
-	residue := Residue(dir, parse(porcelain), head)
+	residue := Residue(dir, parse(porcelain), head, gcIgnoreEntries)
 	if got := paths(residue); len(got) != 2 {
 		t.Fatalf("residue = %v, want exactly the two non-gc paths", got)
 	}
@@ -146,7 +168,7 @@ func TestResidueKeepsUnmanifestedSinkEntry(t *testing.T) {
 	writeFile(t, filepath.Join(dir, ".claude", "skills", "my-own-skill"), "mine")
 	porcelain := fullScaffoldPorcelain + "?? .claude/skills/my-own-skill\n"
 
-	residue := Residue(dir, parse(porcelain), head)
+	residue := Residue(dir, parse(porcelain), head, gcIgnoreEntries)
 	assertContains(t, residue, ".claude/skills/my-own-skill")
 	if len(residue) != 1 {
 		t.Fatalf("residue = %v, want only the hand-placed skill", paths(residue))
@@ -160,7 +182,7 @@ func TestResidueKeepsGitignoreEditBesideGasCityBlock(t *testing.T) {
 	writeFile(t, filepath.Join(dir, ".gitignore"), headGitignore+"coverage.out\n"+gasCityBlock)
 	head := headFileFor(map[string]string{".gitignore": headGitignore})
 
-	residue := Residue(dir, parse(fullScaffoldPorcelain), head)
+	residue := Residue(dir, parse(fullScaffoldPorcelain), head, gcIgnoreEntries)
 	assertContains(t, residue, ".gitignore")
 }
 
@@ -169,7 +191,7 @@ func TestResidueKeepsEditedMCPConfig(t *testing.T) {
 	writeFile(t, filepath.Join(dir, ".mcp.json"), `{"mcpServers":{"hand-edited":{}}}`+"\n")
 	head := headFileFor(map[string]string{".gitignore": headGitignore})
 
-	residue := Residue(dir, parse(fullScaffoldPorcelain), head)
+	residue := Residue(dir, parse(fullScaffoldPorcelain), head, gcIgnoreEntries)
 	assertContains(t, residue, ".mcp.json")
 }
 
@@ -181,7 +203,7 @@ func TestResidueKeepsMCPConfigWhenMarkerHasNoHash(t *testing.T) {
 		`{"managed_by":"gc","provider":"claude"}`)
 	head := headFileFor(map[string]string{".gitignore": headGitignore})
 
-	residue := Residue(dir, parse(fullScaffoldPorcelain), head)
+	residue := Residue(dir, parse(fullScaffoldPorcelain), head, gcIgnoreEntries)
 	assertContains(t, residue, ".mcp.json")
 }
 
@@ -191,7 +213,7 @@ func TestResidueKeepsDeletedScaffolding(t *testing.T) {
 	dir := newScaffoldedWorktree(t)
 	head := headFileFor(map[string]string{".gitignore": headGitignore})
 
-	residue := Residue(dir, parse(" D .mcp.json\n"), head)
+	residue := Residue(dir, parse(" D .mcp.json\n"), head, gcIgnoreEntries)
 	assertContains(t, residue, ".mcp.json")
 }
 
@@ -204,7 +226,7 @@ func TestResidueWithoutOwnershipRecordsKeepsEverythingProvableOnlyByRecord(t *te
 	writeFile(t, filepath.Join(dir, ".gitignore"), headGitignore+gasCityBlock)
 	head := headFileFor(map[string]string{".gitignore": headGitignore})
 
-	residue := Residue(dir, parse(fullScaffoldPorcelain), head)
+	residue := Residue(dir, parse(fullScaffoldPorcelain), head, gcIgnoreEntries)
 	want := []string{
 		".claude/skills/.gc-skill-ownership.json",
 		".claude/skills/core.gc-mail",
@@ -223,7 +245,7 @@ func TestResidueWithoutOwnershipRecordsKeepsEverythingProvableOnlyByRecord(t *te
 func TestResidueWithNilHeadFileKeepsGitignore(t *testing.T) {
 	dir := newScaffoldedWorktree(t)
 
-	residue := Residue(dir, parse(fullScaffoldPorcelain), nil)
+	residue := Residue(dir, parse(fullScaffoldPorcelain), nil, gcIgnoreEntries)
 	if got := paths(residue); len(got) != 1 || got[0] != ".gitignore" {
 		t.Fatalf("residue = %v, want only .gitignore", got)
 	}
@@ -231,7 +253,7 @@ func TestResidueWithNilHeadFileKeepsGitignore(t *testing.T) {
 
 func TestStripGasCityBlocksRemovesEveryBlock(t *testing.T) {
 	content := headGitignore + gasCityBlock + "\n# Gas City\n.beads/*\n!.beads/identity.toml\n"
-	if got := stripGasCityBlocks(content); trimTrailing(got) != trimTrailing(headGitignore) {
+	if got := stripGasCityBlocks(content, knownSet()); trimTrailing(got) != trimTrailing(headGitignore) {
 		t.Fatalf("stripGasCityBlocks = %q, want %q", got, headGitignore)
 	}
 }
@@ -241,7 +263,83 @@ func TestStripGasCityBlocksRemovesEveryBlock(t *testing.T) {
 func TestStripGasCityBlocksStopsAtBlankLine(t *testing.T) {
 	content := "# Gas City\n.mcp.json\n\nkeep-me/\n"
 	want := "\nkeep-me/\n"
-	if got := stripGasCityBlocks(content); got != want {
+	if got := stripGasCityBlocks(content, knownSet()); got != want {
 		t.Fatalf("stripGasCityBlocks = %q, want %q", got, want)
+	}
+}
+
+func knownSet() map[string]bool {
+	known := make(map[string]bool, len(gcIgnoreEntries))
+	for _, e := range gcIgnoreEntries {
+		known[e] = true
+	}
+	return known
+}
+
+// ensureGitignoreEntries appends its block at EOF with no trailing blank
+// line, so an entry appended afterwards lands directly under gc's block. It
+// is not one of gc's entries, so it ends the block and stays in the content.
+func TestStripGasCityBlocksStopsAtUnknownEntry(t *testing.T) {
+	content := headGitignore + gasCityBlock + "coverage.out\n"
+	want := headGitignore + "\ncoverage.out\n"
+	if got := stripGasCityBlocks(content, knownSet()); got != want {
+		t.Fatalf("stripGasCityBlocks = %q, want %q", got, want)
+	}
+}
+
+func TestResidueKeepsEntryAppendedAfterGasCityBlock(t *testing.T) {
+	dir := newScaffoldedWorktree(t)
+	writeFile(t, filepath.Join(dir, ".gitignore"), headGitignore+gasCityBlock+"coverage.out\n")
+	head := headFileFor(map[string]string{".gitignore": headGitignore})
+
+	residue := Residue(dir, parse(fullScaffoldPorcelain), head, gcIgnoreEntries)
+	assertContains(t, residue, ".gitignore")
+}
+
+// Without the list of entries gc writes, no block line is provably gc's, so
+// the .gitignore subtraction fails closed.
+func TestResidueWithoutKnownEntriesKeepsGitignore(t *testing.T) {
+	dir := newScaffoldedWorktree(t)
+	head := headFileFor(map[string]string{".gitignore": headGitignore})
+
+	residue := Residue(dir, parse(fullScaffoldPorcelain), head, nil)
+	if got := paths(residue); len(got) != 1 || got[0] != ".gitignore" {
+		t.Fatalf("residue = %v, want only .gitignore", got)
+	}
+}
+
+// The manifest names the entry, but a regular file now sits where gc's
+// symlink was: that is a change gc did not make, so it is work.
+func TestResidueKeepsRegularFileReplacingManifestedSymlink(t *testing.T) {
+	dir := newScaffoldedWorktree(t)
+	path := filepath.Join(dir, ".claude", "skills", "core.gc-work")
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove symlink: %v", err)
+	}
+	writeFile(t, path, "hand-written skill\n")
+	head := headFileFor(map[string]string{".gitignore": headGitignore})
+
+	residue := Residue(dir, parse(fullScaffoldPorcelain), head, gcIgnoreEntries)
+	if got := paths(residue); len(got) != 1 || got[0] != ".claude/skills/core.gc-work" {
+		t.Fatalf("residue = %v, want only the replaced skill", got)
+	}
+}
+
+// A symlink repointed away from the target the manifest recorded is not the
+// link gc wrote.
+func TestResidueKeepsRelinkedManifestedSymlink(t *testing.T) {
+	dir := newScaffoldedWorktree(t)
+	path := filepath.Join(dir, ".claude", "skills", "core.gc-mail")
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove symlink: %v", err)
+	}
+	if err := os.Symlink(t.TempDir(), path); err != nil {
+		t.Fatalf("relink: %v", err)
+	}
+	head := headFileFor(map[string]string{".gitignore": headGitignore})
+
+	residue := Residue(dir, parse(fullScaffoldPorcelain), head, gcIgnoreEntries)
+	if got := paths(residue); len(got) != 1 || got[0] != ".claude/skills/core.gc-mail" {
+		t.Fatalf("residue = %v, want only the relinked skill", got)
 	}
 }

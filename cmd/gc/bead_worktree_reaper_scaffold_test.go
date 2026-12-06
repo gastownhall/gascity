@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/git"
+	"github.com/gastownhall/gascity/internal/pathutil"
 )
 
 // scaffoldRepo builds a real git repo shaped like a live gc worktree: the
@@ -52,14 +53,20 @@ func scaffoldRepo(t *testing.T) string {
 	}
 	writeRepoFile(t, repo, filepath.Join(".gc", "mcp-managed", "claude.json"), string(marker))
 
+	skillTarget := filepath.Join(t.TempDir(), "gc-work")
+	if err := os.MkdirAll(skillTarget, 0o755); err != nil {
+		t.Fatalf("mkdir skill target: %v", err)
+	}
+	if err := os.Symlink(skillTarget, filepath.Join(repo, ".claude", "skills", "core.gc-work")); err != nil {
+		t.Fatalf("symlinking skill: %v", err)
+	}
 	manifest, err := json.Marshal(map[string]any{
-		"targets": map[string]string{"core.gc-work": "/cache/skills/gc-work"},
+		"targets": map[string]string{"core.gc-work": pathutil.NormalizePathForCompare(skillTarget)},
 	})
 	if err != nil {
 		t.Fatalf("marshaling manifest: %v", err)
 	}
 	writeRepoFile(t, repo, filepath.Join(".claude", "skills", ".gc-skill-ownership.json"), string(manifest))
-	writeRepoFile(t, repo, filepath.Join(".claude", "skills", "core.gc-work"), "symlink-stand-in")
 
 	return repo
 }
@@ -122,6 +129,16 @@ func TestWorktreeHasUnsalvagedWorkProtectsRealEdits(t *testing.T) {
 		}},
 		{"gc-managed MCP config edited by hand", func(t *testing.T, repo string) {
 			writeRepoFile(t, repo, ".mcp.json", `{"mcpServers":{"mine":{}}}`+"\n")
+		}},
+		{"entry appended directly under the Gas City block", func(t *testing.T, repo string) {
+			writeRepoFile(t, repo, ".gitignore", "node_modules/\n.gc/\n\n# Gas City\n.mcp.json\nopencode.json\ncoverage.out\n")
+		}},
+		{"regular file in place of gc's skill symlink", func(t *testing.T, repo string) {
+			path := filepath.Join(repo, ".claude", "skills", "core.gc-work")
+			if err := os.Remove(path); err != nil {
+				t.Fatalf("removing skill symlink: %v", err)
+			}
+			writeRepoFile(t, repo, filepath.Join(".claude", "skills", "core.gc-work"), "hand-written\n")
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
