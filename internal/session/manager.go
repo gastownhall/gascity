@@ -802,6 +802,11 @@ func (m *Manager) persistTransport(id, provider, transport string) {
 // elevation fence is about the city, and nothing here tells where a provider
 // runs its processes, so no provider is exempt from it.
 //
+// Off Windows, before any scan, a provider that can scan the process table
+// also refuses, terminating nothing, while a runtime another uid recorded for
+// the session in this boot is still alive (checkRuntimeOwner): the scan skips
+// other uids' processes, so it cannot see that runtime (SESSION-START-029).
+//
 // Where terminating a root can leave a descendant the termination could not
 // reach (proctable.RescanAfterTermination), that descendant still carries the
 // session's identity and is reported as a root by any scan made after it lost
@@ -815,6 +820,9 @@ func (m *Manager) killExistingOrphans(ctx context.Context, sessionID string) err
 	scanner, ok := runtime.AsProcessTableScanner(m.sp)
 	if !ok || sessionID == "" {
 		return recordElevatedSessionStart(m.cityPath)
+	}
+	if err := m.checkRuntimeOwner(sessionID); err != nil {
+		return err
 	}
 	cityPath := pathutil.NormalizePathForCompare(strings.TrimSpace(m.cityPath))
 	for pass := 1; ; pass++ {
@@ -1246,6 +1254,7 @@ func (m *Manager) createStarted(ctx context.Context, spec CreateOptions) (Info, 
 		}
 		if err := m.sp.Start(ctx, sessName, cfg); err != nil {
 			if runtimeSessionMatchesBead(m.sp, sessName, b.ID, inc.token) {
+				m.recordRuntimeOwner(b.ID)
 				if metaErr := m.confirmStartedRuntimeMetadata(inc, sessName, &b); metaErr != nil {
 					return metaErr
 				}
@@ -1263,6 +1272,7 @@ func (m *Manager) createStarted(ctx context.Context, spec CreateOptions) (Info, 
 			}
 			return fmt.Errorf("starting session: %w", err)
 		}
+		m.recordRuntimeOwner(b.ID)
 		turn := m.takeStartupTurn(sessName, inc.Fence().Token)
 		if metaErr := m.confirmStartedRuntimeMetadata(inc, sessName, &b); metaErr != nil {
 			if errors.Is(metaErr, ErrMintSuperseded) {
