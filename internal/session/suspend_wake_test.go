@@ -82,6 +82,7 @@ func TestOperatorSuspendHoldsTheRow(t *testing.T) {
 	}{
 		"operator":                    {state: StateActive, suspend: operatorSuspend, held: true},
 		"operator on sweep-suspended": {state: StateSuspended, suspend: operatorSuspend, held: true},
+		"operator on drained":         {state: StateDrained, suspend: operatorSuspend, held: true},
 		"shutdown":                    {state: StateActive, suspend: sweepSuspend},
 		"chat idle":                   {state: StateActive, suspend: idleSuspend},
 		"chat idle on suspended":      {state: StateSuspended, suspend: idleSuspend},
@@ -104,6 +105,33 @@ func TestOperatorSuspendHoldsTheRow(t *testing.T) {
 				got.Metadata["suspended_at"] == now.Format(time.RFC3339)
 			if got.Metadata["held_until"] != "" && !held || held != tc.held || got.Metadata["state"] != string(StateSuspended) {
 				t.Fatalf("state=%q held_until=%q sleep_intent=%q, want suspended held=%v", got.Metadata["state"], got.Metadata["held_until"], got.Metadata["sleep_intent"], tc.held)
+			}
+		})
+	}
+}
+
+// TestOnlyTheOperatorSuspendsADrainedRow: an operator's suspend holds a
+// drained row (TestOperatorSuspendHoldsTheRow), but the shutdown sweep and
+// the idle auto-suspend write no hold, so they leave a drained row to its
+// drain: they still refuse it, and the row stays drained.
+func TestOnlyTheOperatorSuspendsADrainedRow(t *testing.T) {
+	for name, suspend := range map[string]func(m *Manager, id string) error{
+		"shutdown":  sweepSuspend,
+		"chat idle": idleSuspend,
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			mgr := newTestManager(t, store, runtime.NewFake())
+			b := wakeRow(t, store)
+			if err := store.SetMetadata(b.ID, "state", string(StateDrained)); err != nil {
+				t.Fatal(err)
+			}
+			var illegal *IllegalTransitionError
+			if err := suspend(mgr, b.ID); !errors.As(err, &illegal) {
+				t.Fatalf("suspend of a drained row = %v, want an illegal transition", err)
+			}
+			if got := mustGet(t, store, b.ID).Metadata; got["state"] != string(StateDrained) || got["held_until"] != "" {
+				t.Fatalf("state=%q held_until=%q, want the row left drained", got["state"], got["held_until"])
 			}
 		})
 	}
@@ -285,6 +313,46 @@ func TestApplySleepKeepsTheHolds(t *testing.T) {
 		}
 		if !maps.Equal(patch, SleepPatch(now, "idle")) {
 			t.Errorf("intent %q: ApplySleep mutated its input", intent)
+		}
+	}
+}
+
+// TestApplySleepWritesAUserHoldReasonOnlyWhileHeld (gastownhall/gascity#8411):
+// a sleep decided on an older read with reason user-hold keeps that reason
+// only when the fresh row still carries the operator's suspend; on a row a
+// wake released (no intent, or a soft suspend) the reason is cleared. Other
+// reasons are untouched, and a quarantine in force still keeps its own.
+func TestApplySleepWritesAUserHoldReasonOnlyWhileHeld(t *testing.T) {
+	now := time.Date(2026, 10, 9, 12, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name   string
+		row    map[string]string
+		reason string
+		want   string
+	}{
+		{"held", map[string]string{"sleep_intent": "user-hold", "held_until": now.Add(time.Hour).Format(time.RFC3339)}, "user-hold", "user-hold"},
+		{"released", map[string]string{"sleep_intent": ""}, "user-hold", ""},
+		{"released, a stale label", map[string]string{"sleep_intent": "", "sleep_reason": "user-hold"}, "user-hold", ""},
+		{"soft suspend", map[string]string{"state": string(StateSuspended)}, "user-hold", ""},
+		{"wait hold", map[string]string{"sleep_intent": "wait-hold"}, "user-hold", ""},
+		{"another reason", map[string]string{"sleep_intent": ""}, "idle", "idle"},
+		{"a live quarantine", map[string]string{"sleep_reason": "quarantine", "quarantined_until": now.Add(time.Hour).Format(time.RFC3339)}, "user-hold", "quarantine"},
+	} {
+		store := beads.NewMemStore()
+		b := wakeRow(t, store)
+		if err := store.SetMetadataBatch(b.ID, c.row); err != nil {
+			t.Fatal(err)
+		}
+		patch := SleepPatch(now, c.reason)
+		if _, err := NewStore(beads.SessionStore{Store: store}).ApplySleep(b.ID, patch); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := store.Get(b.ID)
+		if got.Metadata["sleep_reason"] != c.want || got.Metadata["state"] != string(StateAsleep) {
+			t.Errorf("%s: state=%q sleep_reason=%q, want asleep with %q", c.name, got.Metadata["state"], got.Metadata["sleep_reason"], c.want)
+		}
+		if !maps.Equal(patch, SleepPatch(now, c.reason)) {
+			t.Errorf("%s: ApplySleep mutated its input", c.name)
 		}
 	}
 }

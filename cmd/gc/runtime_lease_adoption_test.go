@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -136,8 +137,9 @@ func TestLegacyStartDefersOnAHeldRuntimeLease(t *testing.T) {
 	if !f.sp.watched[0] {
 		t.Fatal("the legacy start's provider call did not run on its lease's Watch")
 	}
-	if f.sp.ttls[0] != "120" {
-		t.Fatalf("lease TTL at Start = %q, want 120 (the 1m startup timeout plus the margin)", f.sp.ttls[0])
+	wantTTL := strconv.FormatInt(int64(startRuntimeLeaseTTL(time.Minute, defaultStartPrepareBudget)/time.Second), 10)
+	if f.sp.ttls[0] != wantTTL {
+		t.Fatalf("lease TTL at Start = %q, want %s from the preparation and wave window", f.sp.ttls[0], wantTTL)
 	}
 	if meta[sessionpkg.RuntimeLeaseHolderKey] != "" || meta[sessionpkg.RuntimeLeaseEpochKey] != "2" {
 		t.Fatalf("record after the commit = %v, want epoch 2 released", meta)
@@ -171,7 +173,7 @@ func TestPreWakeIsACompareAndSwap(t *testing.T) {
 	if err := store.SetMetadataBatch(f.cand.info.ID, map[string]string{"state": string(sessionpkg.StateSuspended)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := preWakeCommitUnder(f.cand.info, front, clk, nil); !errors.Is(err, errPreWakeSuperseded) {
+	if _, _, err := preWakeCommitUnder(f.cand.info, front, clk, nil); !errors.Is(err, errPreWakeSuperseded) {
 		t.Fatalf("PreWake over a moved row = %v, want errPreWakeSuperseded", err)
 	}
 	fresh, err := front.Get(f.cand.info.ID)
@@ -180,7 +182,7 @@ func TestPreWakeIsACompareAndSwap(t *testing.T) {
 	}
 	stale := f.hold(t)
 	stale.Release()
-	if _, _, _, err := preWakeCommitUnder(fresh, front, clk, stale); !errors.Is(err, errPreWakeSuperseded) {
+	if _, _, err := preWakeCommitUnder(fresh, front, clk, stale); !errors.Is(err, errPreWakeSuperseded) {
 		t.Fatalf("PreWake under a released lease = %v, want errPreWakeSuperseded", err)
 	}
 	if gen := mustGetBead(t, store, f.cand.info.ID).Metadata["generation"]; gen != "1" {
@@ -188,7 +190,7 @@ func TestPreWakeIsACompareAndSwap(t *testing.T) {
 	}
 	held := f.hold(t)
 	defer held.Release()
-	if _, _, _, err := preWakeCommitUnder(fresh, front, clk, held); err != nil {
+	if _, _, err := preWakeCommitUnder(fresh, front, clk, held); err != nil {
 		t.Fatalf("PreWake under the lease: %v", err)
 	}
 }
@@ -481,7 +483,7 @@ func TestPreWakeRetriesALostFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	clk := &clock.Fake{Time: time.Date(2026, 10, 9, 12, 0, 0, 0, time.UTC)}
-	if _, _, _, err := preWakeCommitUnder(info, front, clk, nil); err != nil || !store.lost {
+	if _, _, err := preWakeCommitUnder(info, front, clk, nil); err != nil || !store.lost {
 		t.Fatalf("PreWake over one lost fence = %v (lost %v), want it to land on the retry", err, store.lost)
 	}
 	if gen := mustGetBead(t, backing, f.cand.info.ID).Metadata["generation"]; gen != "2" {

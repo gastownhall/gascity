@@ -10,6 +10,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/worker"
 )
 
 // Session handler shared helpers. Handler methods now live in
@@ -62,6 +63,10 @@ func humaSessionManagerError(err error) error {
 		// Not retryable as is: the kept conversation's resume failed, and the
 		// message names the explicit reset that starts the session fresh.
 		return apierr.SessionConflict.Msg("conversation_retained: " + err.Error())
+	case errors.As(err, new(*worker.LiveSubagentsError)):
+		// Not retryable as is: the kill would destroy live background
+		// subagents; force overrides the refusal.
+		return apierr.SessionConflict.Msg("live_subagents: " + err.Error())
 	case errors.Is(err, session.ErrSessionClosed), errors.Is(err, session.ErrResumeRequired), errors.Is(err, session.ErrSessionKillPending):
 		return apierr.SessionConflict.Msg("conflict: " + err.Error())
 	case errors.Is(err, session.ErrSessionActive), errors.Is(err, session.ErrSessionInactive):
@@ -93,13 +98,24 @@ func humaStoreError(err error) error {
 	if errors.Is(err, beads.ErrNotFound) {
 		return apierr.SessionNotFound.Msg("not_found: " + err.Error())
 	}
-	// A store write that lost a serialization race and exhausted the store's
-	// bounded retry is transient, not a server fault: the transaction never
-	// committed and the same request succeeds on a retry. Surfacing it as 500
+	// A store write that lost a serialization race, or ran its metadata
+	// compare-and-set out of attempts, and exhausted the store's bounded retry
+	// is transient, not a server fault: the transaction never committed and
+	// the same request succeeds on a retry (beads.IsRetryableConflict names
+	// exactly that class; ambiguous connection failures are not in it, because
+	// the write may have landed). Surfacing it as 500
 	// both misreports the cause and is undeclared on these routes, which
 	// declare 503 (internal/api/supervisor_city_routes.go).
-	if isRetryableStoreConflict(err) {
+	if beads.IsRetryableConflict(err) {
 		return apierr.StoreUnavailable.Msg("store_conflict: " + err.Error())
+	}
+	// A write the store committed but could not read back in time is not a
+	// server fault either, and not a failure: it may have landed. Callers
+	// that can settle it by a re-read (session close) already have; what
+	// reaches here is unsettled, so answer the declared, retryable 503 and
+	// let the client re-read or retry an idempotent request.
+	if errors.Is(err, beads.ErrWriteUnconfirmed) {
+		return apierr.StoreUnavailable.Msg("write_unconfirmed: " + err.Error())
 	}
 	return apierr.Internal.Msg("internal: " + err.Error())
 }

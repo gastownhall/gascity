@@ -118,6 +118,15 @@ const (
 	controlCloseRoot       controlCloseTarget = "storage-root"
 )
 
+// finalDisableStateWait is the bound on DisableAndPurge's post-uploader state
+// lock wait: disableFinalStateWait when set, else the initial wait.
+func (service *Service) finalDisableStateWait(initial time.Duration) time.Duration {
+	if service.deps.disableFinalStateWait > 0 {
+		return service.deps.disableFinalStateWait
+	}
+	return initial
+}
+
 // DisableAndPurge durably opts out, crosses the uploader barrier, and proves
 // exact local cleanup before returning a successful result.
 func (service *Service) DisableAndPurge(ctx context.Context) (result PurgeResult, returnErr error) {
@@ -225,7 +234,7 @@ func (service *Service) DisableAndPurge(ctx context.Context) (result PurgeResult
 		}
 	}()
 	incompletePhase = PurgeIncompleteLocalCleanup
-	stateContext, cancelState := context.WithTimeout(ctx, stateWait)
+	stateContext, cancelState := context.WithTimeout(ctx, service.finalDisableStateWait(stateWait))
 	state, err := uploader.lockState(stateContext, service)
 	cancelState()
 	if err != nil {

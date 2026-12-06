@@ -311,7 +311,101 @@ const (
 	// gets `token: ''`, so pull requests diff with git instead of calling the
 	// pulls/files API on the shared github.token budget. Reviewed delta: one
 	// `with` input; no new job, step command or permission.
-	expectedCIExecutionHash     = "094fa149515765ad86669145929368481d2c8112e58396b4083a6947b6ec2564"
+	//
+	// Bumped again (MCP mail conformance on lock bumps): the changes job's
+	// mail filter adds .github/requirements/mcp-agent-mail.in, .overrides.txt
+	// and .txt. The mcp-mail job installs mcp_agent_mail from that lock and
+	// runs TestMCPMailConformanceLive, the only live gc <-> mcp_agent_mail
+	// test, yet #8307 (GitPython, filelock, fastmcp and opentelemetry-api
+	// bumps) merged without it running. requiredFilterPaths pins the three
+	// paths. Reviewed delta: three filter paths; no new job, step command or
+	// permission.
+	//
+	// Bumped again (eMudhra CA follow-up): the mcp-mail job's setup-python
+	// python-version moves from '3.12' to the patched '3.12.16'. Reviewed
+	// delta: one `with` input; no new job, step command or permission.
+	//
+	// Bumped again (ga-ylpbsy.55, advisory probes in their own workflow): the
+	// contract-radar-bd-head and mcp-mail jobs move, steps unchanged, to
+	// advisory-probes.yml, with the changes job's beads and mail filters and
+	// outputs that only they read. Neither was in the needs of Check or
+	// CI / required, whose needs are unchanged. Reviewed delta: two jobs, two
+	// filters and two outputs removed; no new job, trigger, step command or
+	// permission.
+	//
+	// Bumped again (#8977, Windows lane): two new jobs. windows-lane
+	// (runner_16vcpu, needs runner-policy, timeout 30m): GOOS=windows build
+	// of .github/windows-lane/build.txt, GOOS=windows test compile
+	// (-vet=off -run '^$' -exec /bin/true) of test-build.txt, the same for
+	// tools/nogo ./analyzers/..., and GOOS=darwin build plus test compile of
+	// ./.... windows-lane-test (runner_windows, needs runner-policy,
+	// timeout 30m): go test -count=1 over test.txt. Neither is path-gated;
+	// both join the needs of Check and CI / required, whose allow_skipped is
+	// unchanged. Reviewed delta: two jobs and four needs entries; no new
+	// trigger or permission.
+	//
+	// Bumped again (by-name Windows evidence, ga-1gujgibq): a Windows-only
+	// owned test is accounted by name from a native run's -v text, and a
+	// package "ok" line is not that result. All three native go test
+	// commands (windows-lane-test, and credential-provider-windows's unit
+	// and integration steps) now pass -v and write their merged stdout and
+	// stderr to a workspace file through Tee-Object, each file headed by the
+	// PR head SHA (passed in through a step env, PR_HEAD_SHA, because a merge
+	// group has no pull_request event), GITHUB_SHA, the go version and
+	// GOFLAGS. Each job gains one
+	// actions/upload-artifact step (the pin bazel.yml already uses) that runs
+	// unless the run is canceled, fails if the log is missing, and names the artifact
+	// by job, PR head SHA (github.sha off pull_request events) and run
+	// attempt. Reviewed delta: three step commands changed (-v, a kept
+	// file, a header) and two upload steps added; no new job, trigger, needs
+	// entry or permission (permissions stay contents: read), and the
+	// selectors, -count=1, filters and timeouts are unchanged.
+	//
+	// Bumped again (native lane release mode, ga-c9fooii1 ruling): one job-level
+	// env var (CGO_ENABLED=0) on windows-lane-test, plus one header field
+	// (cgo=$(go env CGO_ENABLED)) in its allowlist step; no new job, trigger,
+	// needs entry or permission.
+	//
+	// Bumped again (Windows-only native list, ga-1gujgibq): the
+	// windows-lane-test job gains one step, "Test the Windows-only list",
+	// after "Test the Windows allowlist" and before the log upload. It runs
+	// unless the run is canceled (so an allowlist failure does not hide it),
+	// under pwsh: `go run ./scripts/windows-only-tests select` prints one
+	// package and anchored -run pattern per line of
+	// .github/windows-lane/test-windows-only.txt, and for each, `go test -v
+	// -count=1 -run <pattern> <package>` appends to the same windows-native.log
+	// and `windows-only-tests verify` then needs a top-level `--- PASS:` line
+	// for every selected name; each native exit code fails the job. Reviewed
+	// delta: one step added to an existing job; no new job, trigger, needs
+	// entry, permission, secret or action, and the allowlist step, its
+	// unfiltered go test, the upload and the 30m timeout are unchanged.
+	//
+	// Bumped again (empty-list notice, ga-84x6sjmw review round 1): that same
+	// step gains one branch. When the selector prints nothing (the list is
+	// empty) it appends the line "windows-only-tests: the Windows-only list is
+	// empty; nothing to run" to windows-native.log through Tee-Object, so the
+	// job log and the retained artifact say the step ran and selected nothing
+	// instead of leaving no trace. Reviewed delta: one `if` block in an
+	// existing step's run script; no new step, job, trigger, needs entry,
+	// permission, secret or action, and the selector, verifier, go test flags
+	// and timeout are unchanged.
+	//
+	// Rehashed for the merge of both bumps above: the job-level CGO_ENABLED=0
+	// env also covers the Windows-only list step; neither delta alters the other.
+	//
+	// Bumped again (ga-c6388sbg, whole-module Windows compile): windows-lane's
+	// two Windows steps become GOOS=windows go build ./... and the same
+	// -vet=off -run '^$' -exec /bin/true test compile of ./..., so build.txt
+	// and test-build.txt are retired; the nogo and darwin steps and
+	// windows-lane-test are unchanged. Check and CI / required now also fail
+	// when windows-lane or windows-lane-test is absent from their needs
+	// snapshot. Reviewed delta: two step commands and one set-difference in
+	// each of two summary scripts; no new job, trigger, permission or needs
+	// entry.
+	//
+	// Rehashed for the merge of the whole-module compile bump above with the
+	// Windows evidence, release-mode and Windows-only-list bumps; none alters another.
+	expectedCIExecutionHash     = "adef254c2799fde52c4c78c527aca6a1ce215f1055b615d2972465e43e1a62bf"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,
@@ -345,24 +439,33 @@ const (
 	// It selected GC_BEADS=sqlite, a provider #3151 removed (gc now
 	// hard-errors on it), so it failed every night; no job may select a
 	// provider now. Reviewed delta: one job removed; no new job, trigger or
-	// permission.
-	expectedNightlyExecutionHash = "cb54a44e7bfc392a047849ab6cfe695dcbffec56e127b5a84d427e3c1d4bef8c"
+	// permission. Then Beads v1.3.1 -> v1.3.2 (the v1.5.1 pin, merged back
+	// from hotfix/1.5.1): BD_VERSION env value only. Then Dolt 2.2.0 -> 2.6.0
+	// (the first patched Dolt release for the eMudhra CA distrust):
+	// the workflow DOLT_VERSION env value only. Then Beads v1.3.2 -> v1.3.3:
+	// the workflow BD_VERSION env value only. Then Beads v1.3.3 -> v1.3.4:
+	// the workflow BD_VERSION env value only. Then (ga-hd99jq D5) one new
+	// job, nightly-summary: ubuntu-latest, timeout-minutes 5, `if: always()`,
+	// needs every other Nightly job, one python3 step fed by a dedicated
+	// needs.<job>.result env var per dependency that fails closed on anything
+	// but "success"; no new trigger, permission or secret.
+	expectedNightlyExecutionHash = "adfd68dfb5d2c4285bb6cf2ecf5a81ea1446fa54e2bf2a39aa5dd4e4581153cf"
 	// Setup action: reviewed delta (Go module fetch resilience) is setup-go
 	// `cache: false` and one step right after it,
-	// `uses: ./.github/actions/go-mod-download`.
-	expectedSetupActionHash = "910f005f48c629c9bf76c69a007b60c4132a76859183e59c0fe99d642bf6141f"
+	// `uses: ./.github/actions/go-mod-download`. Then the claude-version
+	// input default moves 2.1.123 -> 2.1.283 (Opus 5.5 needs >= 2.1.280);
+	// install-claude-native.sh pins its per-platform SHA-256s. No new step,
+	// input, permission or secret.
+	// Bumped again (eMudhra CA follow-up): 2.1.283 -> 2.1.308, the first
+	// stable Claude Code that rejects the compromised eMudhra intermediates.
+	// Reviewed delta: one input default; no new step, command, permission or
+	// secret.
+	expectedSetupActionHash = "2894a52d9e9e5fc4ae62402076003c6e7ee8f6ad74f53c14126ceda00b3dae70"
 )
 
+// requiredFilterPaths pins the paths each of ci.yml's changes filters must
+// keep. scripts/advisory_probes_workflow_test.go pins advisory-probes.yml's.
 var requiredFilterPaths = map[string][]string{
-	"mail": {"internal/mail/**", "contrib/mail-scripts/**"},
-	"beads": {
-		"go.mod",
-		"internal/beads/**",
-		"test/acceptance/beads_cli_contract_test.go",
-		"deps.env",
-		".github/scripts/install-bd-archive.sh",
-		"cmd/gc/init_provider_readiness.go",
-	},
 	"packs": {
 		"examples/gastown/**",
 		"internal/config/pack.go",

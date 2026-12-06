@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -483,13 +484,13 @@ func TestRequireNoLeakedDoltAfterReportsStillAlivePIDAsCleanupFailure(t *testing
 func TestIsStaleCmdGCTestConfigPathSkipsActiveRoot(t *testing.T) {
 	activeRoot := filepath.Join("/tmp", "gctest-active")
 	activeConfig := filepath.Join(activeRoot, "TestCase", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
-	if isStaleCmdGCTestConfigPath(activeConfig, []string{activeRoot}, "/tmp") {
+	if isStaleCmdGCTestConfigPath(os.Getpid(), activeConfig, []string{activeRoot}, "/tmp") {
 		t.Fatalf("active config path %q classified as stale", activeConfig)
 	}
 
 	staleRoot := filepath.Join("/tmp", fmt.Sprintf("%s%d-stale", testCmdGCTempRootPrefix, nonLivePID(t)))
 	staleConfig := filepath.Join(staleRoot, "TestCase", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
-	if !isStaleCmdGCTestConfigPath(staleConfig, []string{activeRoot}, "/tmp") {
+	if !isStaleCmdGCTestConfigPath(os.Getpid(), staleConfig, []string{activeRoot}, "/tmp") {
 		t.Fatalf("stale config path %q not classified as stale", staleConfig)
 	}
 }
@@ -498,7 +499,7 @@ func TestIsStaleCmdGCTestConfigPathSkipsActiveSiblingRoot(t *testing.T) {
 	activeRoot := filepath.Join("/tmp", "gctest-sibling")
 	activeConfig := filepath.Join(activeRoot, "TestCase", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
 
-	if isStaleCmdGCTestConfigPath(activeConfig, []string{activeRoot}, "/tmp") {
+	if isStaleCmdGCTestConfigPath(os.Getpid(), activeConfig, []string{activeRoot}, "/tmp") {
 		t.Fatalf("active sibling config path %q classified as stale", activeConfig)
 	}
 }
@@ -507,7 +508,7 @@ func TestIsStaleCmdGCTestConfigPathSkipsLivePeerOwnerPIDRoot(t *testing.T) {
 	peerRoot := filepath.Join("/tmp", fmt.Sprintf("%s%d-peer", testCmdGCTempRootPrefix, os.Getpid()))
 	peerConfig := filepath.Join(peerRoot, "TestCase", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
 
-	if isStaleCmdGCTestConfigPath(peerConfig, nil, "/tmp") {
+	if isStaleCmdGCTestConfigPath(os.Getpid(), peerConfig, nil, "/tmp") {
 		t.Fatalf("live peer config path %q classified as stale", peerConfig)
 	}
 }
@@ -517,7 +518,7 @@ func TestIsStaleCmdGCTestConfigPathUsesCurrentGCTOwnerPID(t *testing.T) {
 	root := filepath.Join("/tmp", fmt.Sprintf("%s%d-current", testCmdGCTempRootPrefix, ownerPID))
 	configPath := filepath.Join(root, "TestCase", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
 
-	if isStaleCmdGCTestConfigPathWithPIDCheck(configPath, nil, "/tmp", func(pid int) bool {
+	if isStaleCmdGCTestConfigPathWithPIDCheck(os.Getpid(), configPath, nil, "/tmp", func(pid int) bool {
 		if pid != ownerPID {
 			t.Fatalf("pidAlive called with pid %d, want %d", pid, ownerPID)
 		}
@@ -525,7 +526,7 @@ func TestIsStaleCmdGCTestConfigPathUsesCurrentGCTOwnerPID(t *testing.T) {
 	}) {
 		t.Fatalf("live current gct owner config path %q classified as stale", configPath)
 	}
-	if !isStaleCmdGCTestConfigPathWithPIDCheck(configPath, nil, "/tmp", func(pid int) bool {
+	if !isStaleCmdGCTestConfigPathWithPIDCheck(os.Getpid(), configPath, nil, "/tmp", func(pid int) bool {
 		if pid != ownerPID {
 			t.Fatalf("pidAlive called with pid %d, want %d", pid, ownerPID)
 		}
@@ -540,7 +541,7 @@ func TestIsStaleCmdGCTestConfigPathUsesShardOwnerPID(t *testing.T) {
 	root := filepath.Join("/tmp", fmt.Sprintf("%s%d-current", testCmdGCShardTempRootPrefix, ownerPID))
 	configPath := filepath.Join(root, "TestCase", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
 
-	if isStaleCmdGCTestConfigPathWithPIDCheck(configPath, nil, "/tmp", func(pid int) bool {
+	if isStaleCmdGCTestConfigPathWithPIDCheck(os.Getpid(), configPath, nil, "/tmp", func(pid int) bool {
 		if pid != ownerPID {
 			t.Fatalf("pidAlive called with pid %d, want %d", pid, ownerPID)
 		}
@@ -548,7 +549,7 @@ func TestIsStaleCmdGCTestConfigPathUsesShardOwnerPID(t *testing.T) {
 	}) {
 		t.Fatalf("live shard cmd/gc owner config path %q classified as stale", configPath)
 	}
-	if !isStaleCmdGCTestConfigPathWithPIDCheck(configPath, nil, "/tmp", func(pid int) bool {
+	if !isStaleCmdGCTestConfigPathWithPIDCheck(os.Getpid(), configPath, nil, "/tmp", func(pid int) bool {
 		if pid != ownerPID {
 			t.Fatalf("pidAlive called with pid %d, want %d", pid, ownerPID)
 		}
@@ -573,7 +574,7 @@ func TestIsTestConfigPathRetainsLegacyGCTestAllowlistOnly(t *testing.T) {
 func TestIsStaleCmdGCTestConfigPathSkipsLegacyUnownedRoot(t *testing.T) {
 	legacyConfig := filepath.Join("/tmp", "gctest-legacy", "TestCase", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
 
-	if isStaleCmdGCTestConfigPath(legacyConfig, nil, "/tmp") {
+	if isStaleCmdGCTestConfigPath(os.Getpid(), legacyConfig, nil, "/tmp") {
 		t.Fatalf("legacy unowned config path %q classified as stale", legacyConfig)
 	}
 }
@@ -589,7 +590,7 @@ func TestIsStaleCmdGCTestConfigPathReapsAbandonedGoTempDirRoot(t *testing.T) {
 	tempParent := t.TempDir()
 
 	goneConfig := filepath.Join(tempParent, "TestAbandoned1234", "001", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
-	if !isStaleCmdGCTestConfigPath(goneConfig, nil, tempParent) {
+	if !isStaleCmdGCTestConfigPath(os.Getpid(), goneConfig, nil, tempParent) {
 		t.Fatalf("abandoned go tempdir config path %q (file gone) not classified as stale", goneConfig)
 	}
 
@@ -600,7 +601,7 @@ func TestIsStaleCmdGCTestConfigPathReapsAbandonedGoTempDirRoot(t *testing.T) {
 	if err := os.WriteFile(liveConfig, []byte("listener:\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if isStaleCmdGCTestConfigPath(liveConfig, nil, tempParent) {
+	if isStaleCmdGCTestConfigPath(os.Getpid(), liveConfig, nil, tempParent) {
 		t.Fatalf("live go tempdir config path %q (file on disk) classified as stale", liveConfig)
 	}
 }
@@ -704,6 +705,8 @@ func TestDoltLeakGuardedTestingMFinalSnapshotRunsBeforeRegistryReap(t *testing.T
 		return []DoltProcInfo{leaked}, nil
 	}
 	g := newDoltLeakGuardedTestingM(nil, tempRoot)
+	var diag bytes.Buffer
+	g.diag = &diag
 
 	code := g.runWith(
 		func() int { return 0 },
@@ -724,6 +727,11 @@ func TestDoltLeakGuardedTestingMFinalSnapshotRunsBeforeRegistryReap(t *testing.T
 	}
 	if !registeredReaped {
 		t.Fatal("registered process reaper was not called after leak detection")
+	}
+	// The report goes to the guard's diagnostics writer, not the test
+	// binary's stderr, where it would read as a real leak in a CI log.
+	if got := diag.String(); !strings.Contains(got, "leaked 1 dolt sql-server process(es)") || !strings.Contains(got, fmt.Sprintf("pid=%d", leaked.PID)) {
+		t.Fatalf("guard diagnostics = %q, want the leak report for PID %d", got, leaked.PID)
 	}
 }
 
@@ -849,6 +857,8 @@ func TestDoltLeakGuardedTestingMRunWithFailsOnFinalScanError(t *testing.T) {
 		return nil, scanErr // every final-scan poll fails
 	}
 	g := newDoltLeakGuardedTestingM(nil, tempRoot)
+	var diag bytes.Buffer
+	g.diag = &diag
 
 	var reapedLeaks []DoltProcInfo
 	code := g.runWith(
@@ -867,6 +877,11 @@ func TestDoltLeakGuardedTestingMRunWithFailsOnFinalScanError(t *testing.T) {
 	}
 	if len(reapedLeaks) != 0 {
 		t.Fatalf("reaped leaks = %#v, want none: an enumeration failure carries no process list to reap", reapedLeaks)
+	}
+	// The injected failure is reported to the guard's diagnostics writer,
+	// not the test binary's stderr, where it reads as a real scan failure.
+	if got, want := diag.String(), "cmd/gc test dolt leak guard: final scan failed: reading /proc: permission denied\n"; got != want {
+		t.Fatalf("guard diagnostics = %q, want %q", got, want)
 	}
 }
 

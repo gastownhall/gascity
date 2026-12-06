@@ -133,7 +133,7 @@ func (s *Server) humaHandleSling(ctx context.Context, input *SlingInput) (*Sling
 		// them and adds the stable type/code.
 		if conflict != nil && status == http.StatusConflict {
 			storeRef := s.slingStoreRef(body.Rig, agentCfg, slingStoreBeadID(body))
-			hint := sourceWorkflowCleanupHint(conflict.SourceBeadID, storeRef)
+			hint := sourceWorkflowCleanupHint(conflict, storeRef)
 			return nil, apierr.SlingSourceWorkflowConflict.With(message,
 				&huma.ErrorDetail{Location: "body.source_bead_id", Value: conflict.SourceBeadID},
 				&huma.ErrorDetail{Location: "body.blocking_workflow_ids", Value: conflict.WorkflowIDs},
@@ -142,6 +142,11 @@ func (s *Server) humaHandleSling(ctx context.Context, input *SlingInput) (*Sling
 		}
 		if status >= http.StatusInternalServerError {
 			return nil, apierr.Internal.Msg(message)
+		}
+		if code == "molecule_attached" {
+			// The bead already carries a live molecule another formula poured;
+			// attaching would double up on work in progress.
+			return nil, apierr.ConflictWrongState.Msg(message)
 		}
 		if code == "missing_bead" {
 			return nil, apierr.SlingMissingBead.Msg(message)

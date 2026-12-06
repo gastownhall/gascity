@@ -1858,8 +1858,15 @@ func TestControllerStateSchema2CreateRollsBackFreshConventionScaffoldWhenAgentTO
 			t.Fatalf("expanded agents include ghost helper after failed create: %+v", agent)
 		}
 	}
-	if cs.configDirty.Load() {
-		t.Fatal("CreateAgent should not mark config dirty after failed agent.toml write")
+	// The scaffold rollback removes agents/helper but not the agents/ directory
+	// it created, so disk no longer matches the pre-write snapshot and the
+	// failed write marks the reload pending, as the config watcher would on
+	// seeing agents/ appear.
+	if _, statErr := os.Stat(filepath.Join(cityDir, "agents")); statErr != nil {
+		t.Fatalf("agents dir stat err = %v, want the created agents/ left behind", statErr)
+	}
+	if !cs.configDirty.Load() {
+		t.Fatal("CreateAgent should mark config dirty when its failed write left agents/ behind")
 	}
 }
 
@@ -2411,6 +2418,41 @@ func TestControllerStateUpdateClosesReplacedRigStores(t *testing.T) {
 		t.Fatal("frontend rig store was not replaced")
 	}
 	waitForCloseStoreSpy(t, oldStore)
+}
+
+func TestReplacedBeadStoreCloseRequestsKeepPhysicalHandleOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		retiredKey uintptr
+		keptKey    uintptr
+		wantClosed int
+	}{
+		{name: "shared retired handle closes once", retiredKey: 1, wantClosed: 1},
+		{name: "kept handle stays open", retiredKey: 1, keptKey: 1},
+		{name: "distinct kept handle", retiredKey: 1, keptKey: 2, wantClosed: 1},
+		{name: "unkeyed handles stay distinct", wantClosed: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			closed := 0
+			closeHandle := func() error {
+				closed++
+				return nil
+			}
+			retired := map[string]beadStoreCloseRequest{
+				"frontend": newBeadStoreCloseRequest("frontend", closeHandle, nil, tc.retiredKey),
+				"backend":  newBeadStoreCloseRequest("backend", closeHandle, nil, tc.retiredKey),
+			}
+			kept := map[string]beadStoreCloseRequest{
+				"current": newBeadStoreCloseRequest("current", closeHandle, nil, tc.keptKey),
+			}
+			for _, request := range replacedBeadStoreCloseRequests(nil, retired, kept) {
+				request.run("previous")
+			}
+			if closed != tc.wantClosed {
+				t.Fatalf("CloseStore calls = %d, want %d", closed, tc.wantClosed)
+			}
+		})
+	}
 }
 
 func TestCloseBeadStoreHandleUnwrapsPolicyWrappedCachingStore(t *testing.T) {
@@ -3736,6 +3778,34 @@ func TestControllerStateMutationErrorDoesNotPokeController(t *testing.T) {
 	}
 }
 
+// TestControllerStateMutationErrorAfterADiskChangePokesController pins a failed
+// mutation that changed a config file before it failed: disk no longer holds
+// the config the controller published, so the mutation marks the reload
+// pending and pokes the reconciler, whose reload brings the controller to disk,
+// as an applied mutation does.
+func TestControllerStateMutationErrorAfterADiskChangePokesController(t *testing.T) {
+	cs, _ := newControllerStateMutationHarness(t)
+	errPartway := errors.New("persisting the rig binding failed")
+	sitePath := filepath.Join(cs.cityPath, ".gc", "site.toml")
+	err := cs.mutateAndPoke(func() error {
+		if err := writeFileMkdir(sitePath, "# rebound\n"); err != nil {
+			return err
+		}
+		return errPartway
+	})
+	if !errors.Is(err, errPartway) {
+		t.Fatalf("mutateAndPoke = %v, want %v", err, errPartway)
+	}
+	if !cs.configDirty.Load() {
+		t.Fatal("a failed mutation that changed disk did not mark the reload pending")
+	}
+	select {
+	case <-cs.pokeCh:
+	default:
+		t.Fatal("a failed mutation that changed disk did not poke the reconciler")
+	}
+}
+
 func TestControllerStateEstablishesBeadEventCursorBeforePrimingStores(t *testing.T) {
 	ep := newBlockingLatestEventProvider()
 	var storeOpened atomic.Bool
@@ -4731,7 +4801,9 @@ func TestBeadEventStoresResolveRelocatedClassPrefixes(t *testing.T) {
 	binding := &beads.MemStore{IDPrefix: "gcg"}
 	work := beads.NewMemStore()
 
-	root, err := binding.Create(beads.Bead{Title: "Formula: mol-relocated", Type: "molecule"})
+	// A binding-resident root is graph class; the wisp marker makes the
+	// fixture match the production path (a relocated molecule root).
+	root, err := binding.Create(beads.Bead{Title: "Formula: mol-relocated", Type: "molecule", Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWisp}})
 	if err != nil {
 		t.Fatalf("Create molecule root in the binding: %v", err)
 	}
@@ -4789,7 +4861,7 @@ func TestBeadEventStoresIgnoreReservedPrefixesWithoutARelocation(t *testing.T) {
 		beadStores:    map[string]beads.Store{},
 		storageRoutes: nil, // no [storage] section
 	}
-	if store, known := cs.beadEventConfiguredStoreLocked("gcg-1"); known {
+	if store, _, _, known := cs.beadEventConfiguredStoreLocked("gcg-1"); known {
 		t.Errorf("a city that relocates nothing claimed to own %q (store=%v); the reserved-prefix arm must be gated on an actual relocation", "gcg-1", store)
 	}
 }

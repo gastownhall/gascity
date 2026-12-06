@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -48,9 +50,10 @@ type fakeBdLedger struct {
 	// bd/Postgres work store answers exactly this (ga-7i7ts), which is why the
 	// completeness verdict cannot be built on DepListBatch.
 	depListRefusal string
-	// closedReadRefusal, when set, is how a `bd list` or `bd query` that asks
-	// for closed rows fails while the active-set reads keep answering: the
-	// work-outcome veto's blocker read breaking on its own.
+	// closedReadRefusal, when set, is how the work-outcome veto's blocker read
+	// fails while the active-set reads keep answering: a `bd list` or `bd query`
+	// that asks for closed rows, and the batched `bd show --json -- <ids>` that
+	// BdStore.blockerStatuses resolves its blockers with.
 	closedReadRefusal string
 	// truncateDeps drops these ids' inline edges while leaving their
 	// dependency_count intact, modeling a bd whose list JSON is short.
@@ -59,10 +62,13 @@ type fakeBdLedger struct {
 	// that cannot testify about its own projection.
 	omitDependencyCount bool
 
+	mu    sync.Mutex // serializes run: a two-tier List runs its two bd reads at once
 	calls [][]string
 }
 
 func (f *fakeBdLedger) run(_, name string, args ...string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, append([]string{name}, args...))
 	joined := strings.Join(args, " ")
 	// bd's list and query hide closed rows unless asked for all of them.
@@ -72,8 +78,26 @@ func (f *fakeBdLedger) run(_, name string, args ...string) ([]byte, error) {
 		return []byte("bd version 1.1.0\n"), nil
 	case all && f.closedReadRefusal != "" && (args[0] == "list" || args[0] == "query"):
 		return nil, errors.New(f.closedReadRefusal)
+	case isBlockerLookup(append([]string{name}, args...)) && f.closedReadRefusal != "":
+		return nil, errors.New(f.closedReadRefusal)
 	case args[0] == "list":
 		return f.renderRows(func(r bdLedgerRow) bool { return !r.ephemeral && (all || !r.closed) && !r.offscope })
+	case args[0] == "query" && len(args) > 2 && strings.HasPrefix(args[2], `ephemeral=true AND id="`):
+		// The wisp-tier exact-ID clause BdStore.blockerStatuses confirms a
+		// blocker with when the unqualified form returned nothing.
+		id, err := strconv.Unquote(strings.TrimPrefix(args[2], "ephemeral=true AND id="))
+		if err != nil {
+			return nil, fmt.Errorf("fake bd query: bad id clause %q: %w", args[2], err)
+		}
+		return f.renderRows(func(r bdLedgerRow) bool { return r.ephemeral && r.id == id && (all || !r.closed) && !r.offscope })
+	case args[0] == "query" && len(args) > 2 && strings.HasPrefix(args[2], `id="`):
+		// The unqualified exact-ID clause is not assumed to reach the wisp
+		// tier, so it matches issues-table rows only.
+		id, err := strconv.Unquote(strings.TrimPrefix(args[2], "id="))
+		if err != nil {
+			return nil, fmt.Errorf("fake bd query: bad id clause %q: %w", args[2], err)
+		}
+		return f.renderRows(func(r bdLedgerRow) bool { return !r.ephemeral && r.id == id && (all || !r.closed) && !r.offscope })
 	case args[0] == "query":
 		return f.renderRows(func(r bdLedgerRow) bool { return r.ephemeral && (all || !r.closed) && !r.offscope })
 	case args[0] == "ready":
@@ -88,7 +112,14 @@ func (f *fakeBdLedger) run(_, name string, args ...string) ([]byte, error) {
 		// So every row a Get refresh installs arrives with IsBlocked nil, no
 		// matter how healthy bd is. That is the whole mechanism behind
 		// ga-cfhgr: renderRows never emits the key either.
-		return f.renderRows(func(r bdLedgerRow) bool { return r.id == args[len(args)-1] })
+		//
+		// It answers every id named after `--` (the batched blocker lookup
+		// passes several) and omits an id bd does not hold, as bd does.
+		ids := args[1:]
+		if i := slices.Index(args, "--"); i >= 0 {
+			ids = args[i+1:]
+		}
+		return f.renderRows(func(r bdLedgerRow) bool { return slices.Contains(ids, r.id) })
 	case args[0] == "update":
 		return f.applyUpdate(args[2:])
 	case args[0] == "close":
@@ -282,10 +313,31 @@ func (f *fakeBdLedger) renderBlocked() ([]byte, error) {
 	return json.Marshal(out)
 }
 
-func (f *fakeBdLedger) renderDepRecords(ids []string) ([]byte, error) {
+// renderDepRecords answers `bd dep list` as real bd does: several ids print
+// the raw dependency records, one id prints the depended-on beads' rows, each
+// carrying its dependency_type.
+func (f *fakeBdLedger) renderDepRecords(args []string) ([]byte, error) {
+	var ids []string
+	for _, arg := range args {
+		if !strings.HasPrefix(arg, "-") {
+			ids = append(ids, arg)
+		}
+	}
 	wanted := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		wanted[strings.TrimPrefix(id, "--")] = true
+		wanted[id] = true
+	}
+	if len(ids) == 1 {
+		rows := make([]map[string]string, 0)
+		for _, row := range f.rows {
+			if !wanted[row.id] {
+				continue
+			}
+			for _, dep := range row.deps {
+				rows = append(rows, map[string]string{"id": dep.DependsOnID, "dependency_type": dep.Type})
+			}
+		}
+		return json.Marshal(rows)
 	}
 	out := make([]map[string]string, 0)
 	for _, row := range f.rows {
@@ -710,11 +762,60 @@ func TestCachedReadyOverBdBackingHonorsAnEvictedBlockersWorkOutcome(t *testing.T
 			}
 			stage.assertStillAnswers("after a healthy reconcile")
 
-			// The cost: the reconcile spends the one closed read the backing's
-			// own Ready spends, a `bd list --all` and its wisp-tier `bd query`.
-			reads := closedInclusiveReads(ledger.calls[before:reconciled])
-			if len(reads) != 2 || reads[0][1] != "list" || reads[1][1] != "query" {
-				t.Fatalf("the reconcile spent closed reads %v, want one `bd list --all` and one `bd query --all`", reads)
+			// The cost: the reconcile spends the one blocker lookup the backing's
+			// own Ready spends, a single batched `bd show`, and no closed-history
+			// scan (ga-ntr7gn: that scan is what made gc ready slow).
+			spent := ledger.calls[before:reconciled]
+			if reads := closedInclusiveReads(spent); len(reads) != 0 {
+				t.Fatalf("the reconcile spent closed-history reads %v, want none", reads)
+			}
+			if lookups := blockerLookups(spent); len(lookups) != 1 {
+				t.Fatalf("the reconcile spent blocker lookups %v, want one batched `bd show`", lookups)
+			}
+		})
+	}
+}
+
+// isBlockerLookup reports whether call is BdStore.blockerStatuses's batched
+// `bd show --json -- <ids>`: the only bd show that names its ids after "--".
+func isBlockerLookup(call []string) bool {
+	return len(call) > 1 && call[1] == "show" && slices.Contains(call, "--")
+}
+
+// blockerLookups returns the calls that are batched blocker lookups.
+func blockerLookups(calls [][]string) [][]string {
+	var found [][]string
+	for _, call := range calls {
+		if isBlockerLookup(call) {
+			found = append(found, call)
+		}
+	}
+	return found
+}
+
+// TestBlockerLookupsPicksOnlyTheBatchedShow pins the cost invariant the
+// cached-ready reconcile test asserts: a Get-style `bd show` of one id and the
+// closed-history reads are not blocker lookups, so the budget counts only the
+// batched call.
+func TestBlockerLookupsPicksOnlyTheBatchedShow(t *testing.T) {
+	batched := []string{"bd", "show", "--json", "--", "bd-1", "bd-2"}
+	get := []string{"bd", "show", "--json", "bd-1"}
+	list := []string{"bd", "list", "--json", "--status=closed", "--all", "--limit=0"}
+	cases := []struct {
+		name  string
+		calls [][]string
+		want  int
+	}{
+		{"no calls", nil, 0},
+		{"batched show", [][]string{batched}, 1},
+		{"get is not a lookup", [][]string{get}, 0},
+		{"list is not a lookup", [][]string{list}, 0},
+		{"two batched shows", [][]string{batched, get, batched}, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := len(blockerLookups(tc.calls)); got != tc.want {
+				t.Errorf("blockerLookups(%v) = %d calls, want %d", tc.calls, got, tc.want)
 			}
 		})
 	}
