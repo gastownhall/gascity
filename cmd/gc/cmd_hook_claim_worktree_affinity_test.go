@@ -66,10 +66,10 @@ func affinityClaimOps(t *testing.T, candidates []beads.Bead, claimed, reclaimed 
 	}
 	return hookClaimOps{
 		Runner: func(string, string) (string, error) { return string(output), nil },
-		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			*claimed = append(*claimed, beadID)
 			return beads.Bead{ID: beadID, Assignee: assignee, Status: "in_progress"}, true, nil
-		},
+		}),
 		ReclaimStale: func(_ context.Context, _ string, _ []string, beadID string) (bool, string, error) {
 			*reclaimed = append(*reclaimed, beadID)
 			return true, "dead-seat", nil

@@ -42,11 +42,11 @@ func (r *turnBoundClaimRecorder) ops(t *testing.T, output string) hookClaimOps {
 	t.Helper()
 	return hookClaimOps{
 		Runner: func(string, string) (string, error) { return output, nil },
-		Claim: func(ctx context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
+		Claim: hookClaimByID(func(ctx context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			r.claims = append(r.claims, beadID)
 			r.claimCtx = append(r.claimCtx, ctx)
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee}, true, nil
-		},
+		}),
 		Release: func(_ context.Context, _ string, _ []string, beadID, _ string) (bool, error) {
 			r.releases = append(r.releases, beadID)
 			return true, nil
@@ -403,7 +403,7 @@ func TestHookClaimWriteChildGetsReservedBudgetAtWindowEdge(t *testing.T) {
 
 // TestHookClaimFoundBeadStaysClaimableWhenReadSpendsTheWindow reproduces the
 // claims_errored specimen end to end: the work query returns routed work with
-// 1ms of the claim window left. The claim op behaves like BdStore.Claim — it
+// 1ms of the claim window left. The claim op behaves like the fenced BdStore claim — it
 // fails with the caller-deadline error when its context has no time left — so
 // under the old leftover-window budget the only candidate errored and the seat
 // drained claims_errored. With the reserved budget the found bead is claimed.
@@ -420,14 +420,15 @@ func TestHookClaimFoundBeadStaysClaimableWhenReadSpendsTheWindow(t *testing.T) {
 		return turnBoundRoutedWork, nil
 	}
 	baseClaim := ops.Claim
-	ops.Claim = func(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
+	ops.Claim = func(ctx context.Context, dir string, env []string, req hookClaimRequest) (beads.Bead, bool, error) {
+		beadID := req.Observed.ID
 		// A healthy CAS takes a moment of real time; one that starts with an
 		// all-but-expired context is refused by the bd runner exactly as in the
 		// supervisor evidence.
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < time.Second {
 			return beads.Bead{}, false, errors.New(`claiming bead "` + beadID + `": timed out after 0s (caller deadline)`)
 		}
-		return baseClaim(ctx, dir, env, beadID, assignee)
+		return baseClaim(ctx, dir, env, req)
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -560,11 +561,11 @@ func TestHookClaimStraddleUnwinds(t *testing.T) {
 	ops.InvokedAt = clock
 	ops.ClaimWindow = 40 * time.Second
 	baseClaim := ops.Claim
-	ops.Claim = func(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
+	ops.Claim = func(ctx context.Context, dir string, env []string, req hookClaimRequest) (beads.Bead, bool, error) {
 		// The CAS commits, but only after the invoking process's window is spent —
 		// the bd child carries its own ceiling, so this is the straddle.
 		clock = clock.Add(80 * time.Second)
-		return baseClaim(ctx, dir, env, beadID, assignee)
+		return baseClaim(ctx, dir, env, req)
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -598,10 +599,10 @@ func TestHookClaimSlowButInsideWindowStands(t *testing.T) {
 	ops.InvokedAt = clock
 	ops.ClaimWindow = 30 * time.Second
 	baseClaim := ops.Claim
-	ops.Claim = func(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
+	ops.Claim = func(ctx context.Context, dir string, env []string, req hookClaimRequest) (beads.Bead, bool, error) {
 		// Slow, but still comfortably inside the window.
 		clock = clock.Add(5 * time.Second)
-		return baseClaim(ctx, dir, env, beadID, assignee)
+		return baseClaim(ctx, dir, env, req)
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -632,9 +633,9 @@ func TestHookClaimLandingInsideReserveStands(t *testing.T) {
 	ops.InvokedAt = clock.Add(-(40*time.Second - time.Millisecond))
 	ops.ClaimWindow = 40 * time.Second
 	baseClaim := ops.Claim
-	ops.Claim = func(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
+	ops.Claim = func(ctx context.Context, dir string, env []string, req hookClaimRequest) (beads.Bead, bool, error) {
 		clock = clock.Add(hookClaimMutationTimeout / 2)
-		return baseClaim(ctx, dir, env, beadID, assignee)
+		return baseClaim(ctx, dir, env, req)
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -765,10 +766,10 @@ func TestHookClaimStraddleLeavesSessionClaimUntouched(t *testing.T) {
 	ops.InvokedAt = clock
 	ops.ClaimWindow = 40 * time.Second
 	baseClaim := ops.Claim
-	ops.Claim = func(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
+	ops.Claim = func(ctx context.Context, dir string, env []string, req hookClaimRequest) (beads.Bead, bool, error) {
 		// The CAS commits after the invoking process's window is spent — the straddle.
 		clock = clock.Add(80 * time.Second)
-		return baseClaim(ctx, dir, env, beadID, assignee)
+		return baseClaim(ctx, dir, env, req)
 	}
 
 	var stdout, stderr bytes.Buffer

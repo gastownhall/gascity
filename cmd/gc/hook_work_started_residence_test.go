@@ -47,9 +47,9 @@ func newResidenceHook(t *testing.T, workQuery string, cell string, legRead func(
 	row := newStartedRow(t, meta)
 	l := &startedLog{}
 	base := l.ops(workQuery, row, nil)
-	base.Claim = func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
+	base.Claim = hookClaimByID(func(context.Context, string, []string, string, string) (beads.Bead, bool, error) {
 		return beads.Bead{}, false, beads.ErrNotFound // the rig leg does not hold a graph step
-	}
+	})
 	if legRead == nil {
 		legRead = func(string) (beads.Bead, error) { return beads.Bead{}, beads.ErrNotFound }
 	}

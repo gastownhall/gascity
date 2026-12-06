@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/molecule"
 )
 
 // The receipt invariant, pinned at every layer that can emit one.
@@ -20,12 +21,12 @@ import (
 
 // ownershipClaimResult is what a rigged Claim op hands back: a "successful"
 // mutation whose readback disagrees about who owns the bead. Production ops
-// cannot produce this — hookClaimThroughStore collapses it to ok=false — so
+// cannot produce this — hookClaimExact collapses it to ok=false — so
 // these cases are exactly the regression each tier's own check exists to catch.
 func ownershipClaimOp(status, assignee string) hookClaimFunc {
-	return func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
+	return hookClaimByID(func(_ context.Context, _ string, _ []string, beadID, _ string) (beads.Bead, bool, error) {
 		return beads.Bead{ID: beadID, Status: status, Assignee: assignee}, true, nil
-	}
+	})
 }
 
 // Tier 1: the ready-assignment promoter. It promotes a bead this session already
@@ -120,36 +121,22 @@ func TestHookClaimEligibleTierReportsAnOwnedClaim(t *testing.T) {
 	}
 }
 
-// Layer 3: the shared post-mutation classifier every production op funnels
-// through. This is where the eligible tier's ownership guarantee actually comes
-// from, and it screens BOTH reads — the mutation's own projection and the
-// canonical re-read — because either one can be the stale side of a lost race.
-func TestHookClaimThroughStoreRefusesForeignOwnershipOnEitherRead(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		mutated   string
-		canonical string
-	}{
-		{"mutation projection names another seat", "other-seat", "worker-1"},
-		{"canonical readback names another seat", "worker-1", "other-seat"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			claimed, ok, err := hookClaimThroughStore("work-1", "worker-1",
-				func() (beads.Bead, bool, error) {
-					return beads.Bead{ID: "work-1", Status: "in_progress", Assignee: tc.mutated}, true, nil
-				},
-				func(string) (beads.Bead, error) {
-					return beads.Bead{ID: "work-1", Status: "in_progress", Assignee: tc.canonical}, nil
-				})
-			if err != nil {
-				t.Fatalf("hookClaimThroughStore: %v", err)
-			}
-			if ok {
-				t.Fatalf("ok = true for a bead owned by %q/%q, want a non-claim", tc.mutated, tc.canonical)
-			}
-			if strings.TrimSpace(claimed.Assignee) == "worker-1" {
-				t.Errorf("returned bead = %+v, want the foreign owner surfaced for the rejection event", claimed)
-			}
+// Layer 3: the shared claim every production op funnels through. A fenced
+// write that landed is still screened against the canonical readback, because
+// ownership can move between the write and the read.
+func TestHookClaimExactRefusesForeignOwnershipOnReadback(t *testing.T) {
+	observed := beads.Bead{ID: "work-1", Status: "open", Metadata: map[string]string{}}
+	claimed, ok, err := hookClaimExact(hookClaimRequest{Observed: observed, Actor: "worker-1"},
+		func(string, molecule.ClaimExactPreconditions, string, beads.UpdateOpts) (beads.Bead, molecule.ClaimExactOutcome, error) {
+			return beads.Bead{ID: "work-1", Status: "in_progress", Assignee: "other-seat"}, molecule.ClaimExactClaimed, nil
 		})
+	if err != nil {
+		t.Fatalf("hookClaimExact: %v", err)
+	}
+	if ok {
+		t.Fatal("ok = true for a bead the readback names other-seat as owner, want a non-claim")
+	}
+	if strings.TrimSpace(claimed.Assignee) != "other-seat" {
+		t.Errorf("returned bead = %+v, want the foreign owner surfaced for the rejection event", claimed)
 	}
 }
