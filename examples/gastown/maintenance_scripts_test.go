@@ -8119,8 +8119,12 @@ const maintenanceBdAppliedIDsJSON = `    if [ -n "${BD_CLOSE_FAIL:-}" ]; then
 //     (a stub, or a real dolt sql-server at GC_DOLT_HOST/GC_DOLT_PORT in the
 //     dolt_integration tests), which plays the scope's store, so the
 //     store-content fixtures read the exact queries the scripts send through bd;
-//   - serves `export --all -o FILE` from the same store, converting the
-//     stub's issues rows into bd export JSONL (one record per line);
+//   - serves `export --all [--durable-plane] -o FILE` from the same store,
+//     converting the stub's issues rows into bd export JSONL (one record per
+//     line); with --durable-plane it leaves out ephemeral and wisp_plane rows
+//     the way bd lists only the issues table, and scopes listed in
+//     FAKE_NO_DURABLE_PLANE_SCOPES ("city rig:api") reject the flag the way a
+//     bd without it does;
 //   - refuses scopes listed in FAKE_NOT_BD_SCOPES the way gc refuses a
 //     non-bd beads provider, and rigs listed in FAKE_UNBOUND_SCOPES
 //     ("rig:api") the way gc refuses a rig with no path binding;
@@ -8251,17 +8255,31 @@ if [ "${1:-}" = "bd" ]; then
       ;;
     export)
       fake_out=""
+      fake_durable_plane=""
       while [ $# -gt 0 ]; do
-        if [ "$1" = "-o" ]; then
-          fake_out="$2"
-          shift
-        fi
+        case "$1" in
+          -o)
+            fake_out="$2"
+            shift
+            ;;
+          --durable-plane) fake_durable_plane=1 ;;
+        esac
         shift
       done
+      fake_rows='(.rows // [])[]'
+      if [ -n "$fake_durable_plane" ]; then
+        case " ${FAKE_NO_DURABLE_PLANE_SCOPES:-} " in
+          *" $fake_scope "*)
+            echo "Error: unknown flag: --durable-plane" >&2
+            exit 1
+            ;;
+        esac
+        fake_rows='(.rows // [])[] | select(((.ephemeral // false) or (.wisp_plane // false)) | not)'
+      fi
       fake_payload=$(DOLT_CLI_PASSWORD="${GC_DOLT_PASSWORD:-}" dolt --host "${GC_DOLT_HOST:-127.0.0.1}" --port "${GC_DOLT_PORT:-3307}" --user "${GC_DOLT_USER:-root}" --no-tls sql -r json -q "SELECT * FROM \` + "`" + `$fake_db\` + "`" + `.issues") || exit 1
       if [ -z "$fake_payload" ]; then
         : > "$fake_out"
-      elif ! printf '%s\n' "$fake_payload" | jq -c '(.rows // [])[]' > "$fake_out" 2>/dev/null; then
+      elif ! printf '%s\n' "$fake_payload" | jq -c "$fake_rows" > "$fake_out" 2>/dev/null; then
         printf '%s\n' "$fake_payload" > "$fake_out"
       fi
       exit 0
@@ -9176,6 +9194,82 @@ func TestJsonlExportScrubTrueFiltersRowsWithoutDroppingWholePayload(t *testing.T
 	}
 	if !strings.Contains(string(gcData), "records: 12") {
 		t.Fatalf("expected MAINTENANCE_DONE summary to report the scrubbed record count, got:\n%s", gcData)
+	}
+}
+
+// durablePlaneSeedRows is a scope's issues table for the durable-plane tests:
+// a task, a template, a role bead and a memory record beside five ephemeral
+// and five no-history (wisp_plane) wisps.
+func durablePlaneSeedRows() []string {
+	rows := []string{
+		`{"id":"prod-1","title":"durable task","issue_type":"task"}`,
+		`{"id":"prod-tmpl","title":"durable template","issue_type":"task","is_template":true}`,
+		`{"id":"prod-role","title":"durable role","issue_type":"role"}`,
+		`{"_type":"memory","key":"prod-memory","value":"remember this"}`,
+	}
+	for i := 1; i <= 5; i++ {
+		rows = append(rows,
+			fmt.Sprintf(`{"id":"wisp-%d","title":"transient %d","issue_type":"task","ephemeral":true}`, i, i),
+			fmt.Sprintf(`{"id":"plane-%d","title":"wisp plane %d","issue_type":"task","wisp_plane":true}`, i, i),
+		)
+	}
+	return rows
+}
+
+// jsonlExportCalls returns the `gc bd ... export ...` calls in the gc call log,
+// in order.
+func jsonlExportCalls(t *testing.T, gcLog string) []string {
+	t.Helper()
+	data, err := os.ReadFile(gcLog)
+	if err != nil {
+		t.Fatalf("ReadFile(gc log): %v", err)
+	}
+	var calls []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "bd ") && strings.Contains(" "+line+" ", " export ") {
+			calls = append(calls, line)
+		}
+	}
+	return calls
+}
+
+// TestJsonlExportAsksBdForTheDurablePlaneOnly pins ga-nsf1bv (#7541): each
+// scope is exported with one `gc bd export --all --durable-plane` call, so bd
+// never lists the wisps plane or loads relations for the transient records
+// the archive drops. --all stays as the record-class selector.
+func TestJsonlExportAsksBdForTheDurablePlaneOnly(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+
+	writeIssueRowsDoltStub(t, binDir, durablePlaneSeedRows())
+	writeJsonlExportGCStub(t, binDir)
+
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+	env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api","hq":false}]}`
+	env["FAKE_SCOPE_DBS"] = "rig:api=apidb"
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+	calls := jsonlExportCalls(t, gcLog)
+	if len(calls) != 2 {
+		t.Fatalf("export calls = %d, want one per scope (city, rig:api):\n%s", len(calls), strings.Join(calls, "\n"))
+	}
+	cityCalls, rigCalls := 0, 0
+	for _, call := range calls {
+		if !strings.Contains(call, " export --all --durable-plane -o ") {
+			t.Fatalf("export call %q does not ask bd for the durable plane only", call)
+		}
+		if strings.Contains(call, " --rig api ") {
+			rigCalls++
+		} else {
+			cityCalls++
+		}
+	}
+	if cityCalls != 1 || rigCalls != 1 {
+		t.Fatalf("export calls per scope: city=%d rig:api=%d, want 1 each:\n%s", cityCalls, rigCalls, strings.Join(calls, "\n"))
 	}
 }
 
