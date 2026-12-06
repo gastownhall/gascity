@@ -9417,6 +9417,64 @@ func TestJsonlExportFallsBackToAllWhenBdLacksDurablePlane(t *testing.T) {
 	}
 }
 
+// TestJsonlExportDoesNotRetryAFailedDurablePlaneExport pins that only bd's
+// unknown-flag refusal triggers the --all fallback: any other durable-plane
+// export failure fails the scope as before, with bd's output reported and the
+// scope's archive outputs restored to HEAD.
+func TestJsonlExportDoesNotRetryAFailedDurablePlaneExport(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+
+	seedHead := initSeedArchive(t, archiveRepo, 4)
+	writeIssuesExportFailureDoltStub(t, binDir)
+	writeJsonlExportGCStub(t, binDir)
+
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+	data, err := runScriptResult(t, coreScriptPath("jsonl-export.sh"), env)
+	out := string(data)
+	if err != nil {
+		t.Fatalf("jsonl-export.sh failed: %v\n%s", err, out)
+	}
+
+	calls := jsonlExportCalls(t, gcLog)
+	if len(calls) != 1 || !strings.Contains(calls[0], " export --all --durable-plane -o ") {
+		t.Fatalf("export calls = %q, want exactly one durable-plane call and no --all retry", calls)
+	}
+	if !strings.Contains(out, "jsonl-export: gc bd export failed for city (beads):") ||
+		!strings.Contains(out, "simulated issues export failure") {
+		t.Fatalf("want the export error line with bd's output:\n%s", out)
+	}
+	if strings.Contains(out, "has no --durable-plane") {
+		t.Fatalf("a non-flag failure reported the unknown-flag fallback:\n%s", out)
+	}
+
+	head, err := exec.Command("git", "-C", archiveRepo, "rev-parse", "HEAD").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD: %v\n%s", err, head)
+	}
+	if got := strings.TrimSpace(string(head)); got != seedHead {
+		t.Fatalf("archive HEAD = %s, want unchanged %s", got, seedHead)
+	}
+	status, err := exec.Command("git", "-C", archiveRepo, "status", "--short").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git status: %v\n%s", err, status)
+	}
+	if strings.TrimSpace(string(status)) != "" {
+		t.Fatalf("failed scope must leave the archive worktree at HEAD, got:\n%s", status)
+	}
+	gcData, err := os.ReadFile(gcLog)
+	if err != nil {
+		t.Fatalf("ReadFile(gc log): %v", err)
+	}
+	if !strings.Contains(string(gcData), "failed: beads") {
+		t.Fatalf("want the scope listed under failed:; gc log:\n%s", gcData)
+	}
+}
+
 func TestJsonlExportHaltCommitAdvancesBaselineWithoutLocalGitIdentity(t *testing.T) {
 	cityDir := t.TempDir()
 	binDir := t.TempDir()
