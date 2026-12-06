@@ -656,7 +656,13 @@ type Manager struct {
 	staleKeyDetectionWaiter StaleKeyDetectionWaiter
 	leaseTTL                time.Duration       // the runtime lease records' TTL (WithRuntimeLeaseTTL)
 	deferredSubmits         DeferredSubmitQueue // injected deferred-submit queue (WithDeferredSubmitQueue)
+	orphanScanBudget        time.Duration       // longest the pre-start orphan scan may run before the start is deferred
 }
+
+// defaultOrphanScanBudget is how long a start waits for its pre-start orphan
+// scan. A healthy /proc walk takes milliseconds; one that has not finished by
+// then is wedged on a hung read.
+const defaultOrphanScanBudget = 10 * time.Second
 
 // PruneResult reports which sessions were pruned and which queued wait nudges
 // should be eagerly withdrawn afterward.
@@ -807,8 +813,14 @@ func (m *Manager) persistTransport(id, provider, transport string) {
 // session's identity and is reported as a root by any scan made after it lost
 // its parent. The gate scans again until a pass terminates nothing, and
 // refuses if the orphans keep coming after maxOrphanPasses.
+//
+// Each scan is bounded by the shorter of ctx and the manager's orphan-scan
+// budget. A scan that does not finish says nothing about what is running, so
+// nothing is terminated and the error wraps runtime.ErrRuntimeUnavailable: the
+// caller defers the start instead of failing it. Termination of an in-flight
+// root cannot be interrupted, but ctx is checked between roots; roots left
+// untouched when it is done are reported the same way.
 func (m *Manager) killExistingOrphans(ctx context.Context, sessionID string) error {
-	_ = ctx
 	if err := checkElevatedSessions(m.cityPath); err != nil {
 		return err
 	}
@@ -818,7 +830,7 @@ func (m *Manager) killExistingOrphans(ctx context.Context, sessionID string) err
 	}
 	cityPath := pathutil.NormalizePathForCompare(strings.TrimSpace(m.cityPath))
 	for pass := 1; ; pass++ {
-		terminated, err := m.killOrphanPass(scanner, scanner.TerminateRuntime, sessionID, cityPath)
+		terminated, err := m.killOrphanPass(ctx, scanner, scanner.TerminateRuntime, sessionID, cityPath)
 		if err != nil {
 			return err
 		}
@@ -840,8 +852,15 @@ const maxOrphanPasses = 3
 // terminates each with terminate, reporting how many it terminated.
 // killExistingOrphans passes the scanner's TerminateRuntime, so the runtime
 // verb is referenced, and lease-checked, in killExistingOrphans itself.
-func (m *Manager) killOrphanPass(scanner runtime.ProcessTableScanner, terminate func(runtime.LiveRuntime) error, sessionID, cityPath string) (int, error) {
-	found, scanErr := scanner.FindRuntimesBySessionID(sessionID)
+func (m *Manager) killOrphanPass(ctx context.Context, scanner runtime.ProcessTableScanner, terminate func(runtime.LiveRuntime) error, sessionID, cityPath string) (int, error) {
+	// Its own key space: it must not collide with the latch keys other bounded
+	// calls take for the same city and session.
+	scanKey := "orphan-scan\x00" + cityPath + "\x00" + sessionID
+	found, scanErr := runtime.FindRuntimesBySessionIDBounded(ctx, scanner, scanKey, sessionID, m.orphanScanBudget)
+	if errors.Is(scanErr, runtime.ErrProcessTableScanUnavailable) {
+		log.Printf("session: orphan scan for %s did not finish; deferring start: %v", sessionID, scanErr)
+		return 0, fmt.Errorf("orphan scan for %s: %w", sessionID, scanErr)
+	}
 	if scanErr != nil && !orphanScanErrorsRefuseStart {
 		log.Printf("session: scanning for orphaned runtimes for %s (failing closed): %s", sessionID, proctable.SummarizeScanError(scanErr))
 	}
@@ -897,15 +916,11 @@ func (m *Manager) killOrphanPass(scanner runtime.ProcessTableScanner, terminate 
 		}
 		orphans = append(orphans, live)
 	}
-	terminated := 0
-	for _, live := range orphans {
-		if err := terminate(live); err != nil {
-			log.Printf("session: terminating orphaned runtime for %s pid=%d provider_name=%q: %v", sessionID, live.PID, live.ProviderName, err)
-			termErrs = append(termErrs, fmt.Errorf("orphan pid=%d provider_name=%q: %w", live.PID, live.ProviderName, err))
-			continue
-		}
-		terminated++
+	terminated, failed, deferred := terminateOrphans(ctx, terminate, sessionID, orphans)
+	if deferred != nil {
+		return terminated, deferred
 	}
+	termErrs = append(termErrs, failed...)
 	if len(termErrs) > 0 {
 		unconfirmed := fmt.Errorf("%d orphaned runtime(s) not confirmed dead: %w", len(termErrs), errors.Join(termErrs...))
 		if scanErr != nil && orphanScanErrorsRefuseStart {
@@ -917,6 +932,27 @@ func (m *Manager) killOrphanPass(scanner runtime.ProcessTableScanner, terminate 
 		return terminated, fmt.Errorf("scanning for orphaned runtimes for %s: %w", sessionID, scanErr)
 	}
 	return terminated, nil
+}
+
+// terminateOrphans terminates each root of orphans with terminate, checking ctx
+// before each one, and reports how many it terminated and the error of each
+// root it could not terminate. A termination already under way cannot be
+// interrupted. When ctx ends first, deferred reports the roots left
+// untouched, wrapping runtime.ErrRuntimeUnavailable so the caller defers the
+// start instead of failing it.
+func terminateOrphans(ctx context.Context, terminate func(runtime.LiveRuntime) error, sessionID string, orphans []runtime.LiveRuntime) (terminated int, failed []error, deferred error) {
+	for i, live := range orphans {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return terminated, failed, fmt.Errorf("%d orphaned runtime(s) not terminated: %w: %w", len(orphans)-i, runtime.ErrRuntimeUnavailable, ctxErr)
+		}
+		if err := terminate(live); err != nil {
+			log.Printf("session: terminating orphaned runtime for %s pid=%d provider_name=%q: %v", sessionID, live.PID, live.ProviderName, err)
+			failed = append(failed, fmt.Errorf("orphan pid=%d provider_name=%q: %w", live.PID, live.ProviderName, err))
+			continue
+		}
+		terminated++
+	}
+	return terminated, failed, nil
 }
 
 // refuseLiveUnlisted logs and returns killExistingOrphans' refusal to start
@@ -1022,7 +1058,7 @@ func WithClock(clk clock.Clock) ManagerOption {
 // session provider, applying any capability options. It is the canonical
 // constructor; the named NewManager* variants below are one-line presets.
 func NewManagerWithOptions(store beads.SessionStore, sp runtime.Provider, opts ...ManagerOption) *Manager {
-	m := &Manager{store: store, sp: sp, staleKeyDetectionWaiter: waitForStaleKeyDetection}
+	m := &Manager{store: store, sp: sp, staleKeyDetectionWaiter: waitForStaleKeyDetection, orphanScanBudget: defaultOrphanScanBudget}
 	for _, opt := range opts {
 		opt(m)
 	}
