@@ -88,6 +88,7 @@ var mcpProviderKinds = []string{
 	materialize.MCPProviderOpenCode,
 	materialize.MCPProviderMimoCode,
 	materialize.MCPProviderCursor,
+	materialize.MCPProviderAntigravity,
 }
 
 func supportsMCPProviderKind(kind string) bool {

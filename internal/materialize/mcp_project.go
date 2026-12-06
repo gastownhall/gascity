@@ -33,6 +33,10 @@ const (
 	MCPProviderMimoCode = "mimocode"
 	// MCPProviderCursor projects to Cursor Agent's project-native MCP file.
 	MCPProviderCursor = "cursor"
+	// MCPProviderAntigravity projects to the Antigravity CLI's workspace
+	// customization root (<workdir>/.agents/mcp_config.json), which agy loads
+	// alongside, and in preference to, the user-level ~/.gemini/config file.
+	MCPProviderAntigravity = "antigravity"
 )
 
 // MCPProjection is one provider-native MCP payload for a single target file.
@@ -55,6 +59,7 @@ func BuildMCPProjection(providerKind, workdir string, servers []MCPServer) (MCPP
 	case MCPProviderOpenCode:
 	case MCPProviderMimoCode:
 	case MCPProviderCursor:
+	case MCPProviderAntigravity:
 	default:
 		return MCPProjection{}, fmt.Errorf("unsupported MCP provider %q", providerKind)
 	}
@@ -79,6 +84,8 @@ func BuildMCPProjection(providerKind, workdir string, servers []MCPServer) (MCPP
 		out.Target = filepath.Join(workdir, "mimocode.json")
 	case MCPProviderCursor:
 		out.Target = filepath.Join(workdir, ".cursor", "mcp.json")
+	case MCPProviderAntigravity:
+		out.Target = filepath.Join(workdir, ".agents", "mcp_config.json")
 	}
 	return out, nil
 }
@@ -105,8 +112,8 @@ func (p MCPProjection) Hash() string {
 // marker, or snapshot. Once gc manages a target, it owns its MCP servers,
 // and out-of-band edits to them are drift it reverts.
 //
-// Claude owns the whole file; Gemini, Codex, Cursor, OpenCode, and MiMo Code
-// preserve unrelated config while replacing the MCP subtree.
+// Claude owns the whole file; Gemini, Codex, Cursor, Antigravity, OpenCode,
+// and MiMo Code preserve unrelated config while replacing the MCP subtree.
 //
 // Apply is safe against concurrent writers for the same target: when the
 // backing FS is the real OS filesystem, the read-validate-write sequence
@@ -338,6 +345,8 @@ func (p MCPProjection) serversDoc() (string, map[string]any, error) {
 		return key, p.opencodeServersDoc(), nil
 	case MCPProviderCursor:
 		return key, p.cursorServersDoc(), nil
+	case MCPProviderAntigravity:
+		return key, p.antigravityServersDoc(), nil
 	default:
 		return "", nil, fmt.Errorf("unsupported MCP provider %q", p.Provider)
 	}
@@ -389,7 +398,7 @@ func (p MCPProjection) normalizedBytes() []byte {
 // through instead of writing a config block the provider would ignore.
 func MCPProjectionSupportsTransport(providerKind string, transport MCPTransport) bool {
 	switch providerKind {
-	case MCPProviderClaude, MCPProviderCodex, MCPProviderGemini, MCPProviderOpenCode, MCPProviderMimoCode:
+	case MCPProviderClaude, MCPProviderCodex, MCPProviderGemini, MCPProviderOpenCode, MCPProviderMimoCode, MCPProviderAntigravity:
 		return transport == MCPTransportStdio || transport == MCPTransportHTTP
 	case MCPProviderCursor:
 		return transport == MCPTransportStdio
@@ -407,6 +416,12 @@ func (p MCPProjection) validateProviderContract() error {
 			return fmt.Errorf(
 				"cursor MCP projection does not support %s server %q: Cursor's HTTP/SSE mcpServers wire contract is not verified",
 				server.Transport,
+				server.Name,
+			)
+		}
+		if p.Provider == MCPProviderAntigravity && server.Transport == MCPTransportSSE {
+			return fmt.Errorf(
+				"antigravity MCP projection does not support sse server %q: Antigravity supports only stdio and Streamable HTTP; point the server at its Streamable HTTP endpoint or bridge it over stdio",
 				server.Name,
 			)
 		}
@@ -451,6 +466,32 @@ func (p MCPProjection) cursorServersDoc() map[string]any {
 			}
 			if len(server.Env) > 0 {
 				entry["env"] = cloneStringMap(server.Env)
+			}
+		}
+		out[server.Name] = entry
+	}
+	return out
+}
+
+// antigravityServersDoc renders agy's mcpServers entries: stdio servers by
+// command, Streamable HTTP servers by serverUrl.
+func (p MCPProjection) antigravityServersDoc() map[string]any {
+	out := make(map[string]any, len(p.Servers))
+	for _, server := range p.Servers {
+		entry := map[string]any{}
+		switch server.Transport {
+		case MCPTransportStdio:
+			entry["command"] = server.Command
+			if len(server.Args) > 0 {
+				entry["args"] = append([]string(nil), server.Args...)
+			}
+			if len(server.Env) > 0 {
+				entry["env"] = cloneStringMap(server.Env)
+			}
+		case MCPTransportHTTP:
+			entry["serverUrl"] = server.URL
+			if len(server.Headers) > 0 {
+				entry["headers"] = cloneStringMap(server.Headers)
 			}
 		}
 		out[server.Name] = entry
