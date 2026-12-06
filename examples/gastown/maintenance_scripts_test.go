@@ -8122,7 +8122,9 @@ const maintenanceBdAppliedIDsJSON = `    if [ -n "${BD_CLOSE_FAIL:-}" ]; then
 //   - serves `export --all [--durable-plane] -o FILE` from the same store,
 //     converting the stub's issues rows into bd export JSONL (one record per
 //     line); with --durable-plane it drops the ephemeral and wisp-plane rows
-//     itself, the way bd's plane selector lists no wisps-table row;
+//     itself, the way bd's plane selector lists no wisps-table row, and
+//     FAKE_EXPORT_NO_DURABLE_PLANE refuses the flag the way a bd that
+//     predates it does;
 //   - refuses scopes listed in FAKE_NOT_BD_SCOPES the way gc refuses a
 //     non-bd beads provider, and rigs listed in FAKE_UNBOUND_SCOPES
 //     ("rig:api") the way gc refuses a rig with no path binding;
@@ -8263,6 +8265,12 @@ if [ "${1:-}" = "bd" ]; then
         fi
         shift
       done
+      if [ "$fake_durable" -eq 1 ] && [ -n "${FAKE_EXPORT_NO_DURABLE_PLANE:-}" ]; then
+        # A bd that predates the plane selector: cobra rejects the unknown
+        # flag before the store is opened, so -o is never touched.
+        printf 'Error: unknown flag: --durable-plane\n' >&2
+        exit 1
+      fi
       fake_payload=$(DOLT_CLI_PASSWORD="${GC_DOLT_PASSWORD:-}" dolt --host "${GC_DOLT_HOST:-127.0.0.1}" --port "${GC_DOLT_PORT:-3307}" --user "${GC_DOLT_USER:-root}" --no-tls sql -r json -q "SELECT * FROM \` + "`" + `$fake_db\` + "`" + `.issues") || exit 1
       if [ -z "$fake_payload" ]; then
         : > "$fake_out"
@@ -9308,6 +9316,166 @@ func TestJsonlExportAsksBdForTheDurablePlaneOnly(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// TestJsonlExportFallsBackToAllWhenBdLacksDurablePlane covers the bd that
+// predates the plane selector: it refuses the flag before its store is
+// opened, each scope retries once with today's --all call, the run still
+// counts the scope as exported, and every refusal prints one stderr line
+// naming its scope. On the same seed the fallback run's snapshot must be
+// byte-identical to the selector run's (bd drops the transient plane there,
+// select_archived_records drops it here), the pre-switch {"rows":[...]}
+// baseline must leave the spike decision identical on both paths, and the
+// scrub rules must keep the role bead archived on both.
+func TestJsonlExportFallsBackToAllWhenBdLacksDurablePlane(t *testing.T) {
+	seedRows := func() []string {
+		rows := []string{
+			`{"id":"prod-1","title":"durable task","issue_type":"task"}`,
+			`{"id":"prod-tmpl","title":"durable template","issue_type":"task","is_template":true}`,
+			`{"id":"prod-role","title":"operator role","issue_type":"role"}`,
+			`{"_type":"memory","id":"prod-memory","title":"city memory"}`,
+		}
+		for i := 1; i <= 5; i++ {
+			rows = append(rows,
+				fmt.Sprintf(`{"id":"wisp-%d","title":"ephemeral %d","issue_type":"task","ephemeral":true}`, i, i),
+				fmt.Sprintf(`{"id":"plane-%d","title":"wisp plane %d","issue_type":"task","wisp_plane":true}`, i, i),
+			)
+		}
+		return rows
+	}
+	durableIDs := []string{`"id":"prod-1"`, `"id":"prod-tmpl"`, `"id":"prod-role"`, `"id":"prod-memory"`}
+
+	// runExport runs the order over both scopes against the seeded store and
+	// returns the logged export calls, the combined output and the archive.
+	runExport := func(refuseDurablePlane bool) (exports []string, out []byte, archiveRepo string) {
+		cityDir := t.TempDir()
+		binDir := t.TempDir()
+		stateDir := t.TempDir()
+		gcLog := filepath.Join(t.TempDir(), "gc.log")
+		mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+		archiveRepo = filepath.Join(cityDir, "archive")
+
+		initSeedArchive(t, archiveRepo, 12)
+		writeIssueRowsTwoDbDoltStub(t, binDir, seedRows())
+		writeJsonlExportGCStub(t, binDir)
+
+		env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+		env["GC_JSONL_SCRUB"] = "true"
+		env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"rig-a","hq":false}]}`
+		env["FAKE_SCOPE_DBS"] = "city=beads rig:rig-a=rigdb"
+		if refuseDurablePlane {
+			env["FAKE_EXPORT_NO_DURABLE_PLANE"] = "1"
+		}
+
+		var err error
+		out, err = runScriptResult(t, coreScriptPath("jsonl-export.sh"), env)
+		if err != nil {
+			t.Fatalf("jsonl-export.sh failed: %v\n%s", err, out)
+		}
+
+		gcData, err := os.ReadFile(gcLog)
+		if err != nil {
+			t.Fatalf("ReadFile(gc log): %v", err)
+		}
+		for _, line := range strings.Split(string(gcData), "\n") {
+			if strings.HasPrefix(line, "bd ") && strings.Contains(" "+line+" ", " export ") {
+				exports = append(exports, line)
+			}
+		}
+		return exports, out, archiveRepo
+	}
+
+	selectorExports, selectorOut, selectorArchive := runExport(false)
+	if len(selectorExports) != 2 {
+		t.Fatalf("expected exactly one export call per scope while bd accepts the selector, got %d:\n%s", len(selectorExports), strings.Join(selectorExports, "\n"))
+	}
+	for _, call := range selectorExports {
+		if !strings.Contains(" "+call+" ", " --durable-plane ") {
+			t.Fatalf("no export call may drop the selector while bd accepts it, got %q", call)
+		}
+	}
+	if strings.Contains(string(selectorOut), "has no --durable-plane") {
+		t.Fatalf("no fallback line may appear while bd accepts the selector:\n%s", selectorOut)
+	}
+	if strings.Contains(string(selectorOut), "HALTED") {
+		t.Fatalf("the pre-switch baseline must leave the selector run free of spikes:\n%s", selectorOut)
+	}
+
+	fallbackExports, fallbackOut, fallbackArchive := runExport(true)
+	// The fallback is decided per scope: each scope tries the selector first
+	// and retries once with today's --all call.
+	wantCalls := []struct {
+		scope       string
+		hasSelector bool
+	}{
+		{"city", true},
+		{"city", false},
+		{"rig:rig-a", true},
+		{"rig:rig-a", false},
+	}
+	if len(fallbackExports) != len(wantCalls) {
+		t.Fatalf("expected a selector try and one --all retry per scope, got %d export calls:\n%s", len(fallbackExports), strings.Join(fallbackExports, "\n"))
+	}
+	for i, want := range wantCalls {
+		padded := " " + fallbackExports[i] + " "
+		gotScope := "city"
+		if strings.Contains(padded, " --rig rig-a ") {
+			gotScope = "rig:rig-a"
+		}
+		if gotScope != want.scope {
+			t.Fatalf("export call %d belongs to scope %s, want %s: %q", i, gotScope, want.scope, fallbackExports[i])
+		}
+		if got := strings.Contains(padded, " --durable-plane "); got != want.hasSelector {
+			t.Fatalf("export call %d (scope %s) has selector %t, want %t: %q", i, want.scope, got, want.hasSelector, fallbackExports[i])
+		}
+		if !strings.Contains(padded, " --all ") {
+			t.Fatalf("export call %d must keep --all: %q", i, fallbackExports[i])
+		}
+	}
+
+	for _, db := range []string{"beads", "rigdb"} {
+		selectorData, err := os.ReadFile(filepath.Join(selectorArchive, db, "issues.jsonl"))
+		if err != nil {
+			t.Fatalf("ReadFile(%s/issues.jsonl): %v", db, err)
+		}
+		fallbackData, err := os.ReadFile(filepath.Join(fallbackArchive, db, "issues.jsonl"))
+		if err != nil {
+			t.Fatalf("ReadFile(%s/issues.jsonl): %v", db, err)
+		}
+		if !bytes.Equal(selectorData, fallbackData) {
+			t.Fatalf("%s/issues.jsonl differs between the selector run and the fallback run\nselector:\n%s\nfallback:\n%s", db, selectorData, fallbackData)
+		}
+		for _, want := range durableIDs {
+			if !strings.Contains(string(fallbackData), want) {
+				t.Fatalf("%s/issues.jsonl lost durable record %s on the fallback path:\n%s", db, want, fallbackData)
+			}
+		}
+		for i := 1; i <= 5; i++ {
+			for _, transient := range []string{fmt.Sprintf(`"id":"wisp-%d"`, i), fmt.Sprintf(`"id":"plane-%d"`, i)} {
+				if strings.Contains(string(fallbackData), transient) {
+					t.Fatalf("%s/issues.jsonl archived transient record %s on the fallback path:\n%s", db, transient, fallbackData)
+				}
+			}
+		}
+	}
+
+	if !strings.Contains(string(fallbackOut), "exported 2/2") {
+		t.Fatalf("the fallback must count both scopes as exported, not failed:\n%s", fallbackOut)
+	}
+	if strings.Contains(string(fallbackOut), "failed:") {
+		t.Fatalf("the fallback is a successful export, not a scope failure:\n%s", fallbackOut)
+	}
+	if strings.Contains(string(fallbackOut), "HALTED") {
+		t.Fatalf("the pre-switch baseline must leave the fallback run free of spikes:\n%s", fallbackOut)
+	}
+	for _, line := range []string{
+		"jsonl-export: bd for city has no --durable-plane; exporting --all and dropping the wisps plane here",
+		"jsonl-export: bd for rig:rig-a has no --durable-plane; exporting --all and dropping the wisps plane here",
+	} {
+		if got := strings.Count(string(fallbackOut), line); got != 1 {
+			t.Fatalf("expected exactly one fallback line naming %s and the missing selector, got %d:\n%s", strings.TrimPrefix(strings.TrimPrefix(line, "jsonl-export: bd for "), "rig:"), got, fallbackOut)
 		}
 	}
 }

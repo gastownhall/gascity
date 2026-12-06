@@ -1182,6 +1182,7 @@ export_scope() {
     local raw_tmp
     local out
     local filtered_tmp
+    local export_ok
 
     if ! move_legacy_snapshot_files "$DB"; then
         echo "jsonl-export: moving the legacy snapshot of $DB to $DB/legacy/ failed" >&2
@@ -1193,9 +1194,27 @@ export_scope() {
     # Step 1: gc bd export of the scope (read-only; one consistent snapshot).
     # --all stays the record-class selector (templates, roles and memories
     # ride along); the plane selector keeps bd from listing — and loading
-    # relations for — the transient rows the archive discards anyway.
+    # relations for — the transient rows the archive discards anyway. A bd
+    # that predates the selector refuses it with an unknown-flag error before
+    # its store is opened; that one case retries once with today's --all call
+    # and leaves the wisps-plane drop to select_archived_records, so archive
+    # correctness never depends on bd honoring the selector. Any other
+    # failure fails the scope exactly as before.
     raw_tmp=$(mktemp "$db_dir/export.jsonl.tmp.XXXXXX")
-    if ! out=$(scope_bd export --all "$EXPORT_PLANE_FLAG" -o "$raw_tmp" 2>&1); then
+    export_ok=0
+    if out=$(scope_bd export --all "$EXPORT_PLANE_FLAG" -o "$raw_tmp" 2>&1); then
+        export_ok=1
+    else
+        case "$out" in
+            *"unknown flag: $EXPORT_PLANE_FLAG"*)
+                echo "jsonl-export: bd for $SCOPE_LABEL has no $EXPORT_PLANE_FLAG; exporting --all and dropping the wisps plane here" >&2
+                if out=$(scope_bd export --all -o "$raw_tmp" 2>&1); then
+                    export_ok=1
+                fi
+                ;;
+        esac
+    fi
+    if [ "$export_ok" -ne 1 ]; then
         echo "jsonl-export: gc bd export failed for $SCOPE_LABEL ($DB): $out" >&2
         rm -f "$raw_tmp"
         discard_failed_db_outputs "$DB"
