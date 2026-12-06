@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -295,6 +296,15 @@ func releaseOrphanedPoolAssignments(
 	currentBeadKeepCount := 0
 
 	var released []releasedPoolAssignment
+	// The binding a root attached to a claim may be poured into, for the
+	// workflow-held keep: the process's registered routes over store. A
+	// store whose dynamic type is not comparable cannot key the class
+	// plane's placement; it keeps the zero binding, which reads the claim's
+	// own store.
+	var graph beads.GraphStore
+	if !beads.IsNilStore(store) && reflect.TypeOf(store).Comparable() {
+		graph = cliGraphStore(store, cfg, cityPath)
+	}
 	claimGate := newForeignClaimGate(cfg, sessionStore)
 	defer claimGate.log()
 	for i, wb := range assignedWorkBeads {
@@ -431,7 +441,7 @@ func releaseOrphanedPoolAssignments(
 		}
 		// The verb's route guard is the one this sweep's pre-filter lacks:
 		// an expanded workflow root's run_target is no lane (NEW-5).
-		if out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, releaseSeat{}, cfg, ReleaseOpts{}); len(out.Released) == 0 {
+		if out := releaseListed([]seatWorkHit{{store: ownerStore, bead: wb}}, releaseOrphan, releaseSeat{}, cfg, ReleaseOpts{Graph: graph}); len(out.Released) == 0 {
 			keepLog.log(wb.ID, assignee, out.Why[wb.ID])
 			continue
 		}

@@ -5913,7 +5913,7 @@ func TestOnFormulaSkipsClosedMolecule(t *testing.T) {
 	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
 
 	q := newFakeChildQuerier()
-	q.beadsByID["BL-42"] = beads.Bead{ID: "BL-42", Type: "task", Status: "open", Assignee: "other-agent"}
+	q.beadsByID["BL-42"] = beads.Bead{ID: "BL-42", Type: "task", Status: "open"}
 	q.childrenOf["BL-42"] = []beads.Bead{
 		{ID: "MOL-1", Type: "molecule", Status: "closed"}, // closed — should be skipped
 	}

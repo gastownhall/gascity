@@ -301,6 +301,9 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 		if errors.As(err, &attachedErr) {
 			return nil, http.StatusConflict, "molecule_attached", err.Error(), nil
 		}
+		if code, ok := slingGuardConflict(err); ok {
+			return nil, http.StatusConflict, code, err.Error(), nil
+		}
 		var lookupErr *sling.BeadLookupError
 		if errors.As(err, &lookupErr) {
 			fmt.Fprintf(apiSlingStderr(), "gc api sling: %v\n", lookupErr) //nolint:errcheck
@@ -717,4 +720,23 @@ func (r apiBeadRouter) Route(_ context.Context, req sling.RouteRequest) error {
 		return fmt.Errorf("setting gc.routed_to on %s: %w", req.BeadID, err)
 	}
 	return nil
+}
+
+// slingGuardConflict returns the 409 code of a sling guard refusal: the
+// bead's state (a dispatch hold, an owner outside the target, a worker holding
+// the workflow a --force would replace) refuses the launch, and the request
+// itself is well formed.
+func slingGuardConflict(err error) (string, bool) {
+	var heldErr *sling.WorkflowReplacementHeldError
+	var ownerErr *sling.ForeignOwnerError
+	var holdErr *sling.DispatchHoldError
+	switch {
+	case errors.As(err, &heldErr):
+		return "workflow_held", true
+	case errors.As(err, &ownerErr):
+		return "foreign_owner", true
+	case errors.As(err, &holdErr):
+		return "dispatch_hold", true
+	}
+	return "", false
 }

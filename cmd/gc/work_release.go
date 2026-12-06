@@ -35,6 +35,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/sling"
 )
 
 // releaseWhy names the path a release runs for: its releasePolicies row.
@@ -141,7 +142,11 @@ const (
 	keptUnservedRoute = "unserved-route"
 	keptMoved         = "moved"
 	keptDetachedHeld  = "detached-held" // its gc.detached probe did not attest the runtime dead
-	failedBudget      = "budget"
+	// keptWorkflowHeld prefixes the keep of a pool-routed claim a live
+	// attached workflow holds; the holding root IDs follow it
+	// (workflowHeldWhy).
+	keptWorkflowHeld = "workflow-held"
+	failedBudget     = "budget"
 )
 
 // errReleaseNoConfig defers a release of the claims a seat holds: without the
@@ -268,14 +273,20 @@ type ReleaseOpts struct {
 	// released, and the outcome is Refused with those claims Kept. A seat's
 	// own drain-ack uses it: it must finish such work before it acks.
 	RefuseStarted bool
+	// Graph is the graph binding a root attached to a claim may be poured
+	// into; the workflow-held keep reads it, then the claim's own store. Zero
+	// reads the claim's own store alone, which is the graph store of a city
+	// that relocates nothing.
+	Graph beads.GraphStore
 }
 
 // ReleaseOutcome is what a release did with each claim.
 type ReleaseOutcome struct {
 	Released, Kept, Failed []seatWorkHit
-	Why                    map[string]string // by bead ID, for Kept and Failed
-	Route                  map[string]string // by bead ID, for a claim kept unserved: the route it would take
-	Refused                bool              // RefuseStarted refused the release: Kept are the started claims
+	Why                    map[string]string   // by bead ID, for Kept and Failed
+	Route                  map[string]string   // by bead ID, for a claim kept unserved: the route it would take
+	Holders                map[string][]string // by bead ID, for a claim kept workflow-held: its live holding roots
+	Refused                bool                // RefuseStarted refused the release: Kept are the started claims
 }
 
 // strandedClaim is one claim kept because no lane serves it.
@@ -379,7 +390,20 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 			out.Why[c.bead.ID] = failedBudget
 			continue
 		}
-		switch kept, err := releaseServed(c, workAssignmentForStore(beads.WorkStore{Store: c.store}), p, fallback); {
+		wa := beads.WorkStore{Store: c.store}
+		if roots, err := workflowHeldRoots(c.bead, wa, cfg, opts.Graph); err != nil {
+			out.Failed = append(out.Failed, c)
+			out.Why[c.bead.ID] = err.Error()
+			continue
+		} else if len(roots) > 0 {
+			keep(c, workflowHeldWhy(roots))
+			if out.Holders == nil {
+				out.Holders = map[string][]string{}
+			}
+			out.Holders[c.bead.ID] = roots
+			continue
+		}
+		switch kept, err := releaseServed(c, workAssignmentForStore(wa), p, fallback); {
 		case kept != "":
 			keep(c, kept)
 		case err != nil:
@@ -390,6 +414,37 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 		}
 	}
 	return out
+}
+
+// workflowHeldRoots returns the live attached roots that hold b, a claim
+// whose own gc.routed_to names an agent running generic ephemeral sessions
+// (a pool): released, such a claim reopens for a second pool session while
+// the workflow's steps still run against it, one unit of work driven twice
+// (#8707). Only those claims are held, and only by a non-terminal root
+// (sling.LiveWorkflowHolders): once the last root ends, the next release
+// (the dead-assignee sweep's, every tick) gives the claim back as before. A
+// workflow root or a workflow step (gc.root_bead_id) is never held, so a dead
+// holder's step and a routeless or named-session claim are released as they
+// were. A probe that cannot read the roots returns an error and the claim is
+// not released.
+func workflowHeldRoots(b beads.Bead, work beads.WorkStore, cfg *config.City, graph beads.GraphStore) ([]string, error) {
+	if work == (beads.WorkStore{}) || sling.IsAttachedRoot(b) || strings.TrimSpace(b.Metadata[beadmeta.RootBeadIDMetadataKey]) != "" {
+		return nil, nil
+	}
+	route := strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
+	if route == "" || !findAgentByTemplate(cfg, route).SupportsGenericEphemeralSessions() {
+		return nil, nil
+	}
+	holders, err := sling.LiveWorkflowHolders(b, sling.WorkflowHolderScope{Work: work, Graph: graph})
+	if err != nil {
+		return nil, fmt.Errorf("%s: probing attached workflows: %w", keptWorkflowHeld, err)
+	}
+	return sling.BeadIDs(holders), nil
+}
+
+// workflowHeldWhy is the keep reason of a claim roots hold.
+func workflowHeldWhy(roots []string) string {
+	return keptWorkflowHeld + ": " + strings.Join(roots, ",")
 }
 
 // releaseServed gives back one claim a lane serves, as p says: why it was

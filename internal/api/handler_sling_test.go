@@ -1451,7 +1451,7 @@ func TestSlingOnAssignedSourceWithALiveMoleculeIsAConflict(t *testing.T) {
 		}
 	}
 	store := state.stores["myrig"]
-	source, err := store.Create(beads.Bead{ID: "BL-77", Title: "task", Type: "task", Assignee: "someone"})
+	source, err := store.Create(beads.Bead{ID: "BL-77", Title: "task", Type: "task"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1463,6 +1463,12 @@ func TestSlingOnAssignedSourceWithALiveMoleculeIsAConflict(t *testing.T) {
 	}
 	if rec := post("first-work"); rec.Code >= 300 {
 		t.Fatalf("first --on: status %d body %s", rec.Code, rec.Body.String())
+	}
+	// Claimed by another actor once its molecule is live: a fresh --on onto
+	// a foreign-owned bead is refused before it attaches.
+	someone := "someone"
+	if err := store.Update(source.ID, beads.UpdateOpts{Assignee: &someone}); err != nil {
+		t.Fatal(err)
 	}
 	rec := post("second-work")
 	if rec.Code != http.StatusConflict {
