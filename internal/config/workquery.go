@@ -38,8 +38,8 @@ type QueryTopology struct {
 	FederatedReady bool
 }
 
-// includeEphemeralReady reports whether generated ready reads may ask for the
-// wisp/ephemeral tier.
+// includeEphemeralReady reports whether generated ready reads and the
+// single-store in_progress read may ask for the wisp/ephemeral tier.
 func (t QueryTopology) includeEphemeralReady() bool {
 	return t.Beads.UsesBD105ReadySemantics()
 }
@@ -60,7 +60,8 @@ const (
 	// It is a fifth swap site alongside the four `bd ready` ones: it reads a
 	// STATUS rather than the ready set, but it is just as blind to a claim
 	// living in a relocated class binding, which is what made a session unable
-	// to see work it already owned.
+	// to see work it already owned. Under bd-1.0.5 compatibility the read also
+	// spans the wisp plane (assignedInProgressRead).
 	bdListInProgressCommand = "bd list --status in_progress"
 )
 
@@ -807,6 +808,16 @@ func servableInProgressRowsScript(limit int) string {
 // identity, with args after the assignee, bounded to limit rows. The failure
 // clause names the reader alone, whatever args the read carries.
 //
+// Under bd-1.0.5 compatibility the single-store read carries
+// --include-ephemeral, in the same place every generated `bd ready` read does.
+// bd-1.0.5 workflow beads default to no_history storage, which bd keeps on the
+// wisp plane with ephemeral unset: `bd list` skips that plane without the flag,
+// and the `ephemeral=true` probe never matches such a row, so a session could
+// claim one through `bd ready` and then never find it again. The flag admits
+// the plane but keeps bd's infra-type exclusions, so claimed mail stays out.
+// `bd list --include-ephemeral` exists from bd v1.3.1; an older bd rejects it
+// and the read fails the query rather than reporting no claim.
+//
 // The federated read drops mail itself (--exclude-type=message). It lists both
 // storage tiers, so it holds the session's mail wisps, and a --status read
 // applies no infra-type exclusion, unlike bd's ready path and `bd list`. The
@@ -816,11 +827,13 @@ func servableInProgressRowsScript(limit int) string {
 // claim behind it would never be read (#5815).
 func assignedInProgressRead(shellVar string, topo QueryTopology, args string, limit int) string {
 	reader := bdListInProgressCommand
+	plane := bdReadyIncludeEphemeralArg(topo.includeEphemeralReady())
 	if topo.FederatedReady {
 		reader = gcReadyCommand + ` --status in_progress`
+		plane = "" // gc ready already lists both storage tiers.
 		args = ` --exclude-type=` + mailMessageBeadType + args
 	}
-	return `r=$(` + reader + ` --assignee="$` + shellVar + `"` + args + ` --json --limit=` + strconv.Itoa(limit) + `)` +
+	return `r=$(` + reader + plane + ` --assignee="$` + shellVar + `"` + args + ` --json --limit=` + strconv.Itoa(limit) + `)` +
 		workQueryReadFailure(reader) + `; ` +
 		excludeClaimantsFilterScript("r")
 }
