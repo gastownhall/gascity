@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/nudgequeue"
+	"github.com/gastownhall/gascity/internal/reconcilekey"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/worker"
 )
@@ -171,5 +172,147 @@ func TestQueuedNudgeRechecksDrainAckAfterClaim(t *testing.T) {
 	}
 	if pending[0].DeliveryBatch == "" || pending[0].Attempts != 0 {
 		t.Fatalf("item was not claimed and returned uncharged: %#v", pending[0])
+	}
+}
+
+// A drained row over a runtime that is already gone is a finished drain, not
+// one in progress: nothing is stopping, so a retry never succeeds (only a wake
+// clears the row). The nudge queues, and wait-idle asks the controller for the
+// wake, exactly as for any other stopped session.
+func TestSessionNudgeToStoppedDrainedSessionQueuesAndRequestsWake(t *testing.T) {
+	for _, mode := range []nudgeDeliveryMode{nudgeDeliveryQueue, nudgeDeliveryWaitIdle} {
+		t.Run(string(mode), func(t *testing.T) {
+			f := newBusyQueuedNudgeFixture(t)
+			pokes := 0
+			prevManaged, prevPoke := nudgeCityUsesManagedReconciler, nudgePokeController
+			nudgeCityUsesManagedReconciler = func(cityPath string) bool { return cityPath == f.dir }
+			nudgePokeController = func(string, reconcilekey.Key) error { pokes++; return nil }
+			t.Cleanup(func() { nudgeCityUsesManagedReconciler, nudgePokeController = prevManaged, prevPoke })
+			stopAndCompleteDrainForTest(t, f)
+
+			var stdout, stderr bytes.Buffer
+			code := deliverSessionNudgeKeyed(f.target, f.store.Store, f.sp, "check for assigned work", mode, "", false, &stdout, &stderr)
+			if code != 0 || strings.Contains(stderr.String(), "acknowledged its drain") {
+				t.Fatalf("nudge = %d, stdout=%q stderr=%q; want queued, not a drain refusal", code, stdout.String(), stderr.String())
+			}
+			pending, inFlight, dead, err := listQueuedNudgesForTarget(f.dir, f.target, time.Now())
+			if err != nil || len(pending) != 1 || len(inFlight)+len(dead) != 0 {
+				t.Fatalf("queue = %d/%d/%d, %v; want one pending nudge", len(pending), len(inFlight), len(dead), err)
+			}
+			if len(f.sends()) != 0 {
+				t.Fatal("nudge was typed into a stopped runtime")
+			}
+			if mode != nudgeDeliveryWaitIdle {
+				return
+			}
+			row, err := f.store.Get(f.target.sessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := row.Metadata["wake_request"]; got != string(session.WakeCauseExplicit) {
+				t.Fatalf("wake_request = %q, want %q", got, session.WakeCauseExplicit)
+			}
+			if pokes != 1 {
+				t.Fatalf("controller pokes = %d, want 1", pokes)
+			}
+		})
+	}
+}
+
+// stopAndCompleteDrainForTest leaves f's session as the reconciler leaves it
+// once a drained runtime is gone: the runtime stopped and the row asleep with
+// sleep_reason=drained.
+func stopAndCompleteDrainForTest(t *testing.T, f busyQueuedNudgeFixture) {
+	t.Helper()
+	if err := f.fake.Stop(f.target.sessionName); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.SetMetadataBatch(f.target.sessionID, session.CompleteDrainPatch(time.Now(), "drained", false)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// dispatchOnlyForTest runs one supervisor dispatch pass over f's session with
+// a due reminder queued. It never calls the poller itself, so what it records
+// is the dispatcher's own decision.
+func dispatchOnlyForTest(t *testing.T, f busyQueuedNudgeFixture) (delivered int, debug string, state nudgequeue.State, err error) {
+	t.Helper()
+	t.Setenv("GC_DEBUG", "1")
+	f.enqueue(t, newQueuedNudgeWithOptions("worker", "check for assigned work", "session", time.Now().Add(-time.Minute), queuedNudgeOptionsFromTarget(f.target)))
+	snapshot, snapErr := loadSessionBeadSnapshot(f.store.Store)
+	if snapErr != nil {
+		t.Fatal(snapErr)
+	}
+	var debugOut strings.Builder
+	delivered, err = dispatchAllQueuedNudges(f.dir, supervisorCfg(), f.store.Store, f.store.Store, f.sp, snapshot, &debugOut)
+	state, stateErr := nudgequeue.LoadState(f.dir)
+	if stateErr != nil {
+		t.Fatal(stateErr)
+	}
+	return delivered, debugOut.String(), state, err
+}
+
+// The dispatcher refuses a drain-acked generation on its own read, before it
+// observes the target or reaches the poller's pre-claim read: it records the
+// drain-acked skip and leaves the reminder pending and unclaimed for a later
+// incarnation. Without the dispatcher's read the poller still declines, which
+// is why the skip reason, not the absence of a send, is what pins it.
+func TestDispatchQueuedNudgesSkipsDrainAckedGeneration(t *testing.T) {
+	for _, ack := range []string{"runtime", "stop-pending", "drained"} {
+		t.Run(ack, func(t *testing.T) {
+			f := newBusyQueuedNudgeFixture(t)
+			setNudgeDrainAckForTest(t, f, ack)
+			delivered, debug, state, err := dispatchOnlyForTest(t, f)
+			if err != nil || delivered != 0 || len(f.sends()) != 0 {
+				t.Fatalf("dispatch = %d, %v; sends=%v; want no delivery after ack", delivered, err, f.sends())
+			}
+			if !strings.Contains(debug, "route=skip reason=drain-acked") || !strings.Contains(debug, "session="+f.target.sessionName) {
+				t.Fatalf("debug output = %q, want a drain-acked skip line for %s", debug, f.target.sessionName)
+			}
+			if got := state.DispatchSkips["drain-acked"]; got != 1 {
+				t.Fatalf("DispatchSkips[drain-acked] = %d, want 1 (full map: %#v)", got, state.DispatchSkips)
+			}
+			if len(state.Pending) != 1 || len(state.InFlight)+len(state.Dead) != 0 || state.Pending[0].Attempts != 0 || state.Pending[0].DeliveryBatch != "" {
+				t.Fatalf("queue = %d/%d/%d; want one pending item, unclaimed and uncharged", len(state.Pending), len(state.InFlight), len(state.Dead))
+			}
+		})
+	}
+}
+
+// An ack the dispatcher cannot read leaves delivery unproven: the pass reports
+// the error, counts the drain-ack-error skip and holds the reminder.
+func TestDispatchQueuedNudgesRecordsDrainAckReadFailure(t *testing.T) {
+	f := newBusyQueuedNudgeFixture(t)
+	unavailable := errors.New("ack metadata unavailable")
+	f.fake.GetMetaErrors[f.target.sessionName] = map[string]error{"GC_DRAIN_ACK": unavailable}
+	delivered, debug, state, err := dispatchOnlyForTest(t, f)
+	if !errors.Is(err, unavailable) || delivered != 0 || len(f.sends()) != 0 {
+		t.Fatalf("dispatch = %d, %v; sends=%v; want the ack read failure and no delivery", delivered, err, f.sends())
+	}
+	if !strings.Contains(debug, "route=skip reason=drain-ack-error") || !strings.Contains(debug, unavailable.Error()) {
+		t.Fatalf("debug output = %q, want a drain-ack-error skip line naming the failure", debug)
+	}
+	if got := state.DispatchSkips["drain-ack-error"]; got != 1 {
+		t.Fatalf("DispatchSkips[drain-ack-error] = %d, want 1 (full map: %#v)", got, state.DispatchSkips)
+	}
+	if len(state.Pending) != 1 || len(state.InFlight)+len(state.Dead) != 0 || state.Pending[0].Attempts != 0 || state.Pending[0].DeliveryBatch != "" {
+		t.Fatalf("queue = %d/%d/%d; want one pending item, unclaimed and uncharged", len(state.Pending), len(state.InFlight), len(state.Dead))
+	}
+}
+
+// The dispatcher does not read a drained row over a gone runtime as an ack
+// either: the target is simply not running, as for any stopped session.
+func TestDispatchQueuedNudgesDoesNotTreatStoppedDrainedSessionAsAcked(t *testing.T) {
+	f := newBusyQueuedNudgeFixture(t)
+	stopAndCompleteDrainForTest(t, f)
+	delivered, debug, state, err := dispatchOnlyForTest(t, f)
+	if err != nil || delivered != 0 {
+		t.Fatalf("dispatch = %d, %v; want no delivery and no error", delivered, err)
+	}
+	if !strings.Contains(debug, "route=skip reason=not-running") {
+		t.Fatalf("debug output = %q, want a not-running skip line", debug)
+	}
+	if state.DispatchSkips["drain-acked"] != 0 || state.DispatchSkips["not-running"] != 1 {
+		t.Fatalf("DispatchSkips = %#v, want not-running=1 and no drain-acked", state.DispatchSkips)
 	}
 }

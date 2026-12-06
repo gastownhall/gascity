@@ -54,6 +54,9 @@ evidence from tests, source, an issue, or a commit.
   fence. Check the runtime ack before the controller marks stop-pending, and
   re-read lifecycle state before queue delivery; a dispatch snapshot can be
   older than the ack. Keep the supervisor and legacy poller gates aligned.
+  A drained row counts only while its runtime still runs: once the runtime is
+  gone nothing is stopping, so the nudge queues and wakes as for any stopped
+  session.
 - Deferred submits go through the Manager's `DeferredSubmitQueue`
   (`WithDeferredSubmitQueue`); no non-test session file touches the
   state.json nudge queue directly. Enforced by

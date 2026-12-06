@@ -2093,15 +2093,21 @@ func queueSessionNudgeWithNote(target nudgeTarget, store beads.Store, sp runtime
 // nudgeTargetDrainAcked reads the target's current row and runtime ack. The
 // runtime flag closes the interval before the controller persists stop-pending;
 // the row keeps the gate closed while the acknowledged runtime is stopping or
-// has drained. A missing runtime has no ack to read. Other read failures leave
-// delivery unproven and are returned to the caller.
+// has drained but still runs. A drained row over a runtime that is gone is a
+// finished drain: nothing is stopping, only a wake clears the row, and refusing
+// it would never succeed on retry, so it counts as stopped, not acknowledged. A
+// missing runtime has no ack to read. Other read failures leave delivery
+// unproven and are returned to the caller.
 func nudgeTargetDrainAcked(target nudgeTarget, sessFront *session.Store, sp runtime.Provider) (bool, error) {
 	if sessFront != nil && target.sessionID != "" {
 		info, err := sessFront.Get(target.sessionID)
 		if err != nil {
 			return false, fmt.Errorf("checking drain acknowledgment for %s: %w", target.agentKey(), err)
 		}
-		if isDrainAckStopPendingInfo(info) || isDrainedSessionInfo(info) {
+		if isDrainAckStopPendingInfo(info) {
+			return true, nil
+		}
+		if isDrainedSessionInfo(info) && sp != nil && target.sessionName != "" && sp.IsRunning(target.sessionName) {
 			return true, nil
 		}
 	}
