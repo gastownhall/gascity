@@ -106,31 +106,41 @@ func withScopeDoltConn(cityPath, scope string, fn func(ctx context.Context, conn
 	if target.DoltMode == "proxied-server" {
 		return false, nil
 	}
+	if err := withDoltTargetConn(target, fn); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// withDoltTargetConn runs fn over a pinned, pinged connection to target's
+// database, on the pooled handle the managed-Dolt open family shares, within
+// scopeDoltConnTimeout.
+func withDoltTargetConn(target contract.DoltConnectionTarget, fn func(ctx context.Context, conn *sql.Conn, target contract.DoltConnectionTarget) error) error {
 	// Pooled handle owned by internal/doltpool; do not Close.
-	var db *sql.DB
+	var (
+		db  *sql.DB
+		err error
+	)
 	if target.Socket != "" {
 		db, err = managedDoltOpenDatabaseSocket(target.Socket, target.User, target.Database)
 	} else {
 		db, err = managedDoltOpenDatabase(target.Host, target.Port, target.User, target.Database)
 	}
 	if err != nil {
-		return false, err
+		return err
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), scopeDoltConnTimeout)
 	defer cancel()
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer conn.Close() //nolint:errcheck // best-effort release of a pooled handle
 	if err := conn.PingContext(ctx); err != nil {
-		return false, err
+		return err
 	}
-	if err := fn(ctx, conn, target); err != nil {
-		return false, err
-	}
-	return true, nil
+	return fn(ctx, conn, target)
 }
 
 // preflightSchemaCursorsFromReport maps a raw proxyendpoint.CursorReport onto
