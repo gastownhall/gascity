@@ -2348,10 +2348,6 @@ exec = "true"
 // and reflog write fired a reload that was guaranteed to be a no-op, and each
 // reload rebuilds the watcher over the whole tree again.
 func TestWatchConfigDirs_RecursiveRootIgnoresGitSubtree(t *testing.T) {
-	old := debounceDelay
-	debounceDelay = 5 * time.Millisecond
-	t.Cleanup(func() { debounceDelay = old })
-
 	dir := t.TempDir()
 	packFile := filepath.Join(dir, "pack.toml")
 	if err := os.WriteFile(packFile, []byte("name = \"sample\"\n"), 0o644); err != nil {
@@ -2383,7 +2379,7 @@ func TestWatchConfigDirs_RecursiveRootIgnoresGitSubtree(t *testing.T) {
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := watchConfigTargets([]config.WatchTarget{{Path: dir, Recursive: true}}, &dirty, pokeCh, &stderr)
+	cleanup := watchConfigTargets([]config.WatchTarget{{Path: dir, Recursive: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	select {
