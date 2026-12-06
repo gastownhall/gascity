@@ -1,8 +1,12 @@
 package scripts_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -244,6 +248,7 @@ var mergeQueueEventExprs = map[string]string{
 	"bazel.yml jobs.rrc-seed.if":                                                           "false",                      // seeds on push to main only
 	"bazel.yml jobs.rrc-verify.if":                                                         "false",                      // nightly and dispatch only
 	"bazel.yml jobs.split-strict-alert.if":                                                 "false",                      // nightly only
+	"bazel.yml jobs.realtime-alert.if":                                                     "false",                      // nightly only (TestRealtimeAlertRunsOnTheNightlyOnly)
 	"bazel.yml jobs.rbe.steps[base].if":                                                    "false",                      // the queue ref is already the merge
 	"bazel.yml jobs.rbe.steps[splitpaths].if":                                              "true",                       // the stopgap: judges the entry's own diff instead of a PR's files
 	"bazel.yml jobs.rbe.steps[splitpaths].env.EVENT":                                       "merge_group",
@@ -407,5 +412,227 @@ func TestMergeQueueRunsOnTheSameRepoPath(t *testing.T) {
 		if evalGHIf(t, s.If, mergeGroupCtx(nil)) {
 			t.Errorf("fresh-merge step %q runs on merge_group (if %q); the queue ref is already the merge", s.Name, s.If)
 		}
+	}
+}
+
+// TestRealtimeAlertRunsOnTheNightlyOnly: bazel.yml's realtime-alert job
+// files the realtime-nightly issue for a red scheduled run only. A merge
+// group (whose own red lanes already eject the entry, and which never runs
+// the realtime lanes), a pull request, a push and a dispatch (someone is
+// already looking; RC Gate fails on the lanes itself) must skip it; so must
+// a canceled run or one whose rbe job failed.
+func TestRealtimeAlertRunsOnTheNightlyOnly(t *testing.T) {
+	job, ok := readMergeQueueWorkflow(t, bazelMultiLaneWorkflow).Jobs["realtime-alert"]
+	if !ok {
+		t.Fatalf("%s has no realtime-alert job", bazelMultiLaneWorkflow)
+	}
+	if got := job.needs(t); !slices.Equal(got, []string{"rbe", "lane"}) {
+		t.Errorf("realtime-alert needs %v, want [rbe lane] (the lane list and the lanes' conclusions)", got)
+	}
+	for _, event := range []string{"schedule", "merge_group", "pull_request", "push", "workflow_dispatch", "workflow_call"} {
+		for _, rbe := range []string{"success", "failure"} {
+			ctx := mergeGroupCtx(map[string]string{"github.event_name": event, "needs.rbe.result": rbe})
+			want := event == "schedule" && rbe == "success"
+			if got := evalGHIf(t, job.If, ctx); got != want {
+				t.Errorf("realtime-alert if %q on %s (rbe %s) = %v, want %v", job.If, event, rbe, got, want)
+			}
+		}
+	}
+	if !strings.Contains(job.If, "!cancelled()") { //nolint:misspell // GitHub Actions status function
+		t.Errorf("realtime-alert if %q: a canceled nightly must not file an issue", job.If)
+	}
+}
+
+// realtimeAlertGHStub stands in for gh in the realtime-alert step: the jobs
+// API answers from $GH_JOBS through jq (as gh --jq does), the issue list from
+// $GH_ISSUES, the run list from $GH_PREV_SHA; issue create and comment record
+// their arguments in $GH_DIR, and every call is logged to $GH_LOG.
+const realtimeAlertGHStub = `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"$GH_LOG"
+jqexpr=
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+	case "${args[$i]}" in --jq | -q) jqexpr=${args[$((i + 1))]} ;; esac
+done
+case "$1 $2" in
+"api "*)
+	case "$*" in */actions/runs/*/attempts/*/jobs*) jq -r "$jqexpr" "$GH_JOBS" ;; *) exit 9 ;; esac ;;
+"run list") jq -rn --arg s "$GH_PREV_SHA" '[if $s == "" then empty else {headSha: $s} end]' | jq -r "$jqexpr" ;;
+"label create") ;;
+"issue list") jq -r "$jqexpr" "$GH_ISSUES" ;;
+"issue create" | "issue comment")
+	n=$(ls "$GH_DIR" | grep -c '^call-' || true)
+	printf '%s\0' "$@" >"$GH_DIR/call-$n" ;;
+*) echo "unexpected gh $*" >&2; exit 9 ;;
+esac
+`
+
+// TestRealtimeAlertMatchesTheRealtimeLanes runs realtime-alert's step against
+// a stub gh: it reads the conclusions of the acceptance-realtime and
+// integration-packages-realtime legs by their job names (bare, or under the
+// caller's job name as bazel-nightly.yml's workflow_call renders them), and
+// files or comments on the realtime-nightly issue for those alone. A red
+// split-strict, acceptance or integration-packages leg is someone else's
+// alert (or the required check's), and a realtime lane the Lanes step left
+// out of a nightly is itself red.
+func TestRealtimeAlertMatchesTheRealtimeLanes(t *testing.T) {
+	for _, tool := range []string{"bash", "jq"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not on PATH", tool)
+		}
+	}
+	job, ok := readMultiLaneWorkflow(t).Jobs["realtime-alert"]
+	if !ok || len(job.Steps) != 1 {
+		t.Fatalf("%s: want a realtime-alert job with one step", bazelMultiLaneWorkflow)
+	}
+	step := job.Steps[0]
+	if strings.Contains(step.Run, "${{") {
+		t.Errorf("realtime-alert interpolates an expression into its script; pass it through env")
+	}
+	if strings.Contains(step.Run, "split-strict") {
+		t.Errorf("realtime-alert's script mentions split-strict; it reports the realtime lanes only")
+	}
+	const prev = "3333333333333333333333333333333333333333"
+	const head = "4444444444444444444444444444444444444444"
+	allLanes := `[{"lane":"unit"},{"lane":"acceptance"},{"lane":"integration-packages"},{"lane":"split-strict"},{"lane":"acceptance-realtime"},{"lane":"integration-packages-realtime"}]`
+	jobsJSON := func(conclusions map[string]string, prefix string) string {
+		var jobs []map[string]string
+		for _, lane := range slices.Sorted(maps.Keys(conclusions)) {
+			jobs = append(jobs, map[string]string{"name": prefix + "bazel / " + lane, "conclusion": conclusions[lane]})
+		}
+		b, err := json.Marshal(map[string]any{"jobs": jobs})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	green := map[string]string{
+		"unit": "success", "acceptance": "success", "integration-packages": "success", "split-strict": "success",
+		"acceptance-realtime": "success", "integration-packages-realtime": "success",
+	}
+	with := func(over map[string]string) map[string]string {
+		m := maps.Clone(green)
+		maps.Copy(m, over)
+		return m
+	}
+	for _, tc := range []struct {
+		name, lanes, prefix, issues string
+		conclusions                 map[string]string
+		wantCall                    string // "", "create" or "comment"
+		wantInBody                  []string
+	}{
+		{name: "all green", lanes: allLanes, conclusions: green},
+		{name: "red split-strict only", lanes: allLanes, conclusions: with(map[string]string{"split-strict": "failure"})},
+		{name: "red acceptance and integration-packages only", lanes: allLanes, conclusions: with(map[string]string{"acceptance": "failure", "integration-packages": "failure"})},
+		{
+			name: "red acceptance-realtime", lanes: allLanes, conclusions: with(map[string]string{"acceptance-realtime": "failure"}),
+			wantCall: "create", wantInBody: []string{"acceptance-realtime: failure", "/compare/" + prev + "..." + head},
+		},
+		{
+			name: "red integration-packages-realtime under workflow_call", lanes: allLanes, prefix: "bazel (nightly: integration + coverage) / ",
+			conclusions: with(map[string]string{"integration-packages-realtime": "failure"}),
+			wantCall:    "create", wantInBody: []string{"integration-packages-realtime: failure"},
+		},
+		{
+			name: "red realtime with an open issue", lanes: allLanes, issues: `[{"number":77}]`,
+			conclusions: with(map[string]string{"integration-packages-realtime": "timed_out"}),
+			wantCall:    "comment", wantInBody: []string{"integration-packages-realtime: timed_out"},
+		},
+		{
+			name: "realtime lane missing from the lane list", lanes: `[{"lane":"unit"},{"lane":"acceptance"},{"lane":"acceptance-realtime"}]`,
+			conclusions: green, wantCall: "create", wantInBody: []string{"integration-packages-realtime: not started"},
+		},
+		{
+			name: "realtime leg that never reported", lanes: allLanes,
+			conclusions: map[string]string{"unit": "success", "integration-packages-realtime": "success"},
+			wantCall:    "create", wantInBody: []string{"acceptance-realtime: missing"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			ghDir := filepath.Join(dir, "gh")
+			for _, d := range []string{bin, ghDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(realtimeAlertGHStub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			issues := tc.issues
+			if issues == "" {
+				issues = "[]"
+			}
+			files := map[string]string{"jobs.json": jobsJSON(tc.conclusions, tc.prefix), "issues.json": issues}
+			for name, content := range files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := map[string]string{
+				"github.token": "t", "github.run_id": mergeQueueRunID, "github.run_attempt": "1",
+				"github.server_url": "https://github.com", "github.repository": mergeQueueRepo,
+				"github.sha": head, "needs.rbe.outputs.lanes": tc.lanes,
+			}
+			env := map[string]string{}
+			for k, v := range step.Env {
+				env[k] = interpolateGH(t, v, ctx)
+			}
+			maps.Copy(env, map[string]string{
+				"PATH":                bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"GH_DIR":              ghDir,
+				"GH_LOG":              filepath.Join(dir, "gh.log"),
+				"GH_JOBS":             filepath.Join(dir, "jobs.json"),
+				"GH_ISSUES":           filepath.Join(dir, "issues.json"),
+				"GH_PREV_SHA":         prev,
+				"GITHUB_REPOSITORY":   mergeQueueRepo,
+				"GITHUB_STEP_SUMMARY": filepath.Join(dir, "summary"),
+			})
+			out, err := runWorkflowStepScript(t, dir, step.Run, env)
+			if err != nil {
+				t.Fatalf("the alert step failed: %v\n%s", err, out)
+			}
+			calls, _ := filepath.Glob(filepath.Join(ghDir, "call-*"))
+			if tc.wantCall == "" {
+				if len(calls) != 0 {
+					t.Fatalf("the alert filed %d issue calls for a run whose realtime lanes are green\n%s", len(calls), out)
+				}
+				return
+			}
+			if len(calls) != 1 {
+				t.Fatalf("the alert made %d issue calls, want one %s\n%s", len(calls), tc.wantCall, out)
+			}
+			raw, err := os.ReadFile(calls[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			argv := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+			if len(argv) < 2 || argv[0] != "issue" || argv[1] != tc.wantCall {
+				t.Fatalf("gh %q, want gh issue %s", argv, tc.wantCall)
+			}
+			joined := strings.Join(argv, "\n")
+			switch tc.wantCall {
+			case "create":
+				if !slices.Contains(argv, "realtime-nightly") {
+					t.Errorf("gh issue create %q does not label the issue realtime-nightly", argv)
+				}
+			case "comment":
+				if len(argv) < 3 || argv[2] != "77" {
+					t.Errorf("gh issue comment %q, want a comment on the open issue #77", argv)
+				}
+			}
+			for _, want := range append(tc.wantInBody, "https://github.com/"+mergeQueueRepo+"/actions/runs/"+mergeQueueRunID) {
+				if !strings.Contains(joined, want) {
+					t.Errorf("gh issue %s does not say %q:\n%s", tc.wantCall, want, joined)
+				}
+			}
+			for _, lane := range []string{"split-strict", "bazel / acceptance\n", "integration-packages:"} {
+				if strings.Contains(joined, lane) {
+					t.Errorf("gh issue %s mentions %q, a lane this alert does not report", tc.wantCall, lane)
+				}
+			}
+		})
 	}
 }
