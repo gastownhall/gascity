@@ -61,10 +61,15 @@ func paneTarget(name string) string {
 // Kubernetes provider uses. One host runs many sessions, each its own tmux
 // session named by the session name (which is the carrier's tmux target).
 //
-// Every verb that takes no context is cut at a per-verb bound,
-// [defaultVerbTimeout] (30 seconds) unless a test sets verbTimeout: a verb that
-// exceeds it returns an error wrapping both [runtime.ErrRuntimeUnavailable]
-// and [context.DeadlineExceeded]. Verbs that take a context (Start, Relaunch,
+// Every verb that takes no context and talks to the box is cut at a per-verb
+// bound, [defaultVerbTimeout] (30 seconds) unless a test sets verbTimeout, and
+// reports the cut in the shape its own doc gives: an error wrapping both
+// [runtime.ErrRuntimeUnavailable] and [context.DeadlineExceeded] from the verbs
+// that return one (Stop, Peek, SetMeta, GetMeta, RemoveMeta, ListRunning and
+// the *WithError probes); a could-not-tell answer from the bool verbs (false
+// from IsRunning and IsAttached, true from ProcessAlive); the zero time from
+// GetLastActivity; and nothing from the best-effort writes (Nudge, SendKeys,
+// Interrupt, ClearScrollback). Verbs that take a context (Start, Relaunch,
 // Exec) run under the caller's deadline instead. [Provider.Attach] is exempt
 // from the bound: it is interactive and long-lived.
 //
