@@ -70,7 +70,7 @@ func TestSocketPathMatchesHerdrLive(t *testing.T) {
 // a real herdr on its Windows transport: ConfigureServer launches the server and
 // waits for it through the pipe, the event connect reaches it, an unclean exit
 // reads as dead, and a second ConfigureServer starts a new server over the
-// pointer file the dead one left, which removeStaleSocket deliberately keeps.
+// pointer file the dead one left, which clearDeadSocket deliberately keeps.
 func TestServerLifecycleOverPipeLive(t *testing.T) {
 	requireLiveHerdr(t)
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())

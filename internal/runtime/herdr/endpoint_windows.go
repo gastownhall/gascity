@@ -347,8 +347,8 @@ func tokenPipeOwners(token windows.Token) ([]*windows.SID, error) {
 	return append(owners, owned), nil
 }
 
-// removeStaleSocket has nothing to clear on Windows. herdr serves the socket
+// clearDeadSocket has nothing to clear on Windows. herdr serves the socket
 // path as a named pipe, a kernel object that disappears with its server. The
 // pointer file it leaves at the path after an unclean exit does not stop a new
 // server from starting: the new server overwrites it.
-func (c *client) removeStaleSocket() {}
+func (c *client) clearDeadSocket() error { return nil }
