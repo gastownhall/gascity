@@ -641,3 +641,94 @@ func TestPodInformerAccessorPreservesFailureFacts(t *testing.T) {
 		t.Fatal("caller mutated cached pod facts")
 	}
 }
+
+// A supervisor opts in once per city it runs. Their informers are one shared
+// set whose lifetime is the union of the opt-ins: ending all but the last
+// leaves the cache serving, ending the last stops it so reads go direct, and a
+// later opt-in starts a fresh informer instead of reviving the stopped one.
+// Each opt-in is ended by calling the release that EnablePodInformer schedules
+// for the end of its context, so the count changes on this goroutine and
+// nothing here waits for elapsed time.
+func TestPodInformerOptInsShareOneRegistryUntilTheLastEnds(t *testing.T) {
+	ctx, _ := informerContext(t)
+	current := newInformerSource(t, informerPod("pod-probe", corev1.PodRunning))
+	oldSource := podInformerListWatcher
+	t.Cleanup(func() { podInformerListWatcher = oldSource })
+	podInformerListWatcher = func(*realK8sOps) cache.ListerWatcher { return current.listWatch() }
+	// Leave no opt-in behind when an assertion below ends the test early.
+	t.Cleanup(func() {
+		for {
+			processPodInformers.mu.Lock()
+			active := processPodInformers.active
+			processPodInformers.mu.Unlock()
+			if active == 0 {
+				return
+			}
+			releasePodInformerOptIn()
+		}
+	})
+	attach := func() *Provider {
+		p := newProviderWithOps(newFakeK8sOps())
+		attachPodInformer(p, nil)
+		return p
+	}
+	state := func() (active int, live, registered bool) {
+		processPodInformers.mu.Lock()
+		defer processPodInformers.mu.Unlock()
+		live = processPodInformers.ctx != nil && processPodInformers.ctx.Err() == nil
+		return processPodInformers.active, live, processPodInformers.registry != nil
+	}
+
+	// A context that never ends keeps each opt-in's own release from firing.
+	EnablePodInformer(context.Background())
+	first := attach()
+	EnablePodInformer(context.Background())
+	second := attach()
+	shared := first.podInformer()
+	if shared == nil || second.podInformer() != shared {
+		t.Fatal("two opt-ins did not share one informer")
+	}
+	syncInformer(ctx, t, shared)
+	awaitInformerWatch(ctx, t, current)
+	if l, w := current.counts(); l != 1 || w != 1 {
+		t.Errorf("two opt-ins LIST/WATCH = %d/%d, want 1/1", l, w)
+	}
+
+	releasePodInformerOptIn() // the first opt-in ends
+	if active, live, registered := state(); active != 1 || !live || !registered {
+		t.Fatalf("after the first opt-in ended: active=%d live=%t registered=%t, want 1 true true", active, live, registered)
+	}
+	direct := newFakeK8sOps() // no pod: only the cache can answer
+	second.ops = direct
+	if !second.IsRunning("probe") {
+		t.Fatal("the cache stopped serving while an opt-in was still live")
+	}
+	if got := countInformerCalls(direct, "listPods"); got != 0 {
+		t.Errorf("reads while an opt-in was live added %d direct LISTs, want 0", got)
+	}
+
+	releasePodInformerOptIn() // the last opt-in ends
+	if active, live, registered := state(); active != 0 || live || registered {
+		t.Fatalf("after the last opt-in ended: active=%d live=%t registered=%t, want 0 false false", active, live, registered)
+	}
+	awaitInformerDone(t, shared.done())
+	direct = newFakeK8sOps()
+	direct.pods["live"] = ptrInformerPod(informerPod("live", corev1.PodRunning))
+	second.ops = direct
+	if !second.IsRunning("probe") {
+		t.Fatal("a stopped informer hid the direct running pod")
+	}
+	if got := countInformerCalls(direct, "listPods"); got != 1 {
+		t.Errorf("reads after the last opt-in ended = %d direct LISTs, want 1", got)
+	}
+
+	current = newInformerSource(t, informerPod("pod-probe", corev1.PodRunning))
+	EnablePodInformer(context.Background())
+	third := attach().podInformer()
+	if third == nil || third == shared || third.stopped() {
+		t.Fatal("a later opt-in did not start a fresh informer")
+	}
+	syncInformer(ctx, t, third)
+	releasePodInformerOptIn()
+	awaitInformerDone(t, third.done())
+}

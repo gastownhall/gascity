@@ -9,11 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionk8s "github.com/gastownhall/gascity/internal/runtime/k8s"
 	"github.com/gastownhall/gascity/internal/supervisor"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // T11 crosses the actual start entry points and the existing K8s constructor
@@ -91,5 +93,44 @@ func TestK8sPodInformerControllerOptInAndCLIDirect(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A controller that starts successfully hands the informer's lifetime to its
+// own context: the deferred release that stops it on every early return must
+// then do nothing, and the informer must end with its owner. A lease that is
+// not enabled opts nothing in.
+func TestLeaseK8sPodInformerAdoptHandsLifetimeToTheOwner(t *testing.T) {
+	var optIn context.Context
+	oldEnable := enableK8sPodInformer
+	t.Cleanup(func() { enableK8sPodInformer = oldEnable })
+	enableK8sPodInformer = func(ctx context.Context) { optIn = ctx }
+
+	adopt, release := leaseK8sPodInformer(false)
+	adopt(context.Background())
+	release()
+	if optIn != nil {
+		t.Fatal("a lease that is not enabled opted in")
+	}
+
+	_, release = leaseK8sPodInformer(true)
+	release()
+	if optIn == nil || optIn.Err() == nil {
+		t.Fatal("release left an unadopted opt-in alive")
+	}
+
+	owner, endOwner := context.WithCancel(context.Background())
+	t.Cleanup(endOwner)
+	adopt, release = leaseK8sPodInformer(true)
+	adopt(owner)
+	release()
+	if optIn.Err() != nil {
+		t.Fatal("release ended an adopted opt-in before its owner did")
+	}
+	endOwner()
+	select {
+	case <-optIn.Done():
+	case <-time.After(testutil.GoroutineRaceTimeout):
+		t.Fatal("ending the owner did not end the adopted opt-in")
 	}
 }
