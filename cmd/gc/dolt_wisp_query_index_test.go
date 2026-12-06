@@ -72,7 +72,6 @@ func TestWispQueryIndexesCommitOnlyIndexesAndPreserveUnrelatedWorkingChange(t *t
 	port, cleanup := startProjectIDTestServer(t, wispQueryIndexTestSchema)
 	defer cleanup()
 	db := openWispQueryIndexTestDB(t, port)
-	defer func() { _ = db.Close() }()
 
 	if _, err := db.Exec("INSERT INTO unrelated VALUES (1, 'keep working')"); err != nil {
 		t.Fatalf("insert unrelated WORKING row: %v", err)
@@ -111,7 +110,6 @@ func TestWispQueryIndexesTransactionPreservesConcurrentTargetWorkingChange(t *te
 	port, cleanup := startProjectIDTestServer(t, wispQueryIndexTestSchema)
 	defer cleanup()
 	db := openWispQueryIndexTestDB(t, port)
-	defer func() { _ = db.Close() }()
 
 	headBefore := wispQueryIndexTestHead(t, db)
 	var stderr bytes.Buffer
@@ -142,7 +140,6 @@ func TestWispQueryIndexesSkipPreexistingStagedChange(t *testing.T) {
 	port, cleanup := startProjectIDTestServer(t, wispQueryIndexTestSchema)
 	defer cleanup()
 	db := openWispQueryIndexTestDB(t, port)
-	defer func() { _ = db.Close() }()
 
 	if _, err := db.Exec("INSERT INTO unrelated VALUES (1, 'already staged')"); err != nil {
 		t.Fatalf("insert unrelated row: %v", err)
@@ -171,7 +168,6 @@ func TestWispQueryIndexesSkipDirtyTargetTable(t *testing.T) {
 	port, cleanup := startProjectIDTestServer(t, wispQueryIndexTestSchema)
 	defer cleanup()
 	db := openWispQueryIndexTestDB(t, port)
-	defer func() { _ = db.Close() }()
 
 	if _, err := db.Exec("INSERT INTO wisps VALUES ('w1', 'open', 'message')"); err != nil {
 		t.Fatalf("insert target WORKING row: %v", err)
@@ -192,6 +188,8 @@ func TestWispQueryIndexesSkipDirtyTargetTable(t *testing.T) {
 	assertWispQueryIndexTestModifiedStatus(t, db, "wisps", false)
 }
 
+// openWispQueryIndexTestDB returns the shared doltpool handle for the test
+// server. Like production callers, tests must never Close it.
 func openWispQueryIndexTestDB(t *testing.T, port string) *sql.DB {
 	t.Helper()
 	db, err := managedDoltOpenDatabase("127.0.0.1", port, "root", "hq")
@@ -199,7 +197,6 @@ func openWispQueryIndexTestDB(t *testing.T, port string) *sql.DB {
 		t.Fatalf("managedDoltOpenDatabase: %v", err)
 	}
 	if err := db.Ping(); err != nil {
-		_ = db.Close()
 		t.Fatalf("ping test Dolt: %v", err)
 	}
 	return db

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"io"
 	"sort"
@@ -136,7 +137,16 @@ func applyWispQueryIndexesToDBWithHook(
 	if err != nil {
 		return fmt.Errorf("reserve dolt connection: %w", err)
 	}
-	defer conn.Close() //nolint:errcheck
+	// conn returns to the shared pool on Close. If rollback or lock release
+	// fails, the session may still hold an open transaction or the advisory
+	// lock, so discard it instead of handing it to the next pool user.
+	discardConn := false
+	defer func() {
+		if discardConn {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+		conn.Close() //nolint:errcheck
+	}()
 	if err := conn.PingContext(ctx); err != nil {
 		return fmt.Errorf("ping dolt: %w", err)
 	}
@@ -155,6 +165,7 @@ func applyWispQueryIndexesToDBWithHook(
 		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer releaseCancel()
 		if _, releaseErr := conn.ExecContext(releaseCtx, "SELECT RELEASE_LOCK(?)", lockName); releaseErr != nil {
+			discardConn = true
 			fmt.Fprintf(stderr, "wisp-query-index: release advisory lock: %v\n", releaseErr) //nolint:errcheck
 		}
 	}()
@@ -170,6 +181,7 @@ func applyWispQueryIndexesToDBWithHook(
 		rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer rollbackCancel()
 		if _, rollbackErr := conn.ExecContext(rollbackCtx, "ROLLBACK"); rollbackErr != nil {
+			discardConn = true
 			fmt.Fprintf(stderr, "wisp-query-index: rollback migration transaction: %v\n", rollbackErr) //nolint:errcheck
 		}
 	}()
