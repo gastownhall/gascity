@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -181,6 +182,18 @@ func stubInitDoltAuthorIdentity(t *testing.T, values map[string]string) {
 		return value, nil
 	}
 	t.Cleanup(func() { initRunDoltConfigGet = old })
+	// Keep git identity hermetic too; tests that want a detected git
+	// identity call stubInitGitIdentity after this.
+	stubInitGitIdentity(t, map[string]string{})
+}
+
+func stubInitGitIdentity(t *testing.T, values map[string]string) {
+	t.Helper()
+	old := initRunGitConfigGet
+	initRunGitConfigGet = func(_ context.Context, key string) (string, error) {
+		return values[key], nil
+	}
+	t.Cleanup(func() { initRunGitConfigGet = old })
 }
 
 func writeBootstrappedManagedBdCity(t *testing.T) string {
@@ -1888,6 +1901,96 @@ func TestFinalizeInitBlocksManagedBdWhenDoltIdentityMissing(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Fatalf("stderr missing %q:\n%s", want, text)
 		}
+	}
+}
+
+func TestFinalizeInitPrefillsDoltIdentityCommandsFromGit(t *testing.T) {
+	configureIsolatedRuntimeEnv(t)
+	t.Setenv("GC_BEADS", "bd")
+	t.Setenv("GC_DOLT", "")
+	disableBootstrapForTests(t)
+	stubInitDependencyChecks(t)
+	stubInitDoltAuthorIdentity(t, map[string]string{})
+	stubInitGitIdentity(t, map[string]string{
+		"user.name":  "Ada O'Lovelace",
+		"user.email": "ada@example.com",
+	})
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	var initStdout, initStderr bytes.Buffer
+	code := doInit(fsys.OSFS{}, cityPath, wizardConfig{
+		configName: "minimal",
+		provider:   "claude",
+	}, "", &initStdout, &initStderr, false)
+	if code != 0 {
+		t.Fatalf("doInit = %d, want 0: %s", code, initStderr.String())
+	}
+
+	oldProbe := initProbeProvidersReadiness
+	initProbeProvidersReadiness = func(context.Context, []string, bool) (map[string]api.ReadinessItem, error) {
+		t.Fatal("provider readiness should not run before Dolt identity is configured")
+		return nil, nil
+	}
+	t.Cleanup(func() { initProbeProvidersReadiness = oldProbe })
+
+	var stdout, stderr bytes.Buffer
+	code = finalizeInit(cityPath, &stdout, &stderr, initFinalizeOptions{commandName: "gc init"})
+	if code != 1 {
+		t.Fatalf("finalizeInit = %d, want 1", code)
+	}
+	text := stderr.String()
+	for _, want := range []string{
+		"startup is blocked by Dolt author identity",
+		"values prefilled from your git config",
+		`dolt config --global --add user.name 'Ada O'\''Lovelace'`,
+		`dolt config --global --add user.email 'ada@example.com'`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("stderr missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestCheckDoltAuthorIdentityDetectsGitIdentityForMissingKeysOnly(t *testing.T) {
+	cityPath := writeBootstrappedManagedBdCity(t)
+	stubInitDependencyChecks(t)
+	stubInitDoltAuthorIdentity(t, map[string]string{"user.name": "Dolt User"})
+	var queried []string
+	old := initRunGitConfigGet
+	initRunGitConfigGet = func(_ context.Context, key string) (string, error) {
+		queried = append(queried, key)
+		return "git@example.com", nil
+	}
+	t.Cleanup(func() { initRunGitConfigGet = old })
+
+	status := checkDoltAuthorIdentity(cityPath)
+	if !status.blocked() {
+		t.Fatalf("checkDoltAuthorIdentity should block when user.email is missing, got %+v", status)
+	}
+	if want := []string{"user.email"}; !reflect.DeepEqual(queried, want) {
+		t.Fatalf("git keys queried = %v, want %v", queried, want)
+	}
+	if got := status.gitIdentity; !reflect.DeepEqual(got, map[string]string{"user.email": "git@example.com"}) {
+		t.Fatalf("gitIdentity = %v", got)
+	}
+}
+
+func TestCheckDoltAuthorIdentitySkipsGitWhenDoltIdentitySet(t *testing.T) {
+	cityPath := writeBootstrappedManagedBdCity(t)
+	stubInitDependencyChecks(t)
+	stubInitDoltAuthorIdentity(t, map[string]string{
+		"user.name":  "Dolt User",
+		"user.email": "dolt@example.com",
+	})
+	old := initRunGitConfigGet
+	initRunGitConfigGet = func(context.Context, string) (string, error) {
+		t.Fatal("git config should not be read when Dolt identity is set")
+		return "", nil
+	}
+	t.Cleanup(func() { initRunGitConfigGet = old })
+
+	if status := checkDoltAuthorIdentity(cityPath); status.blocked() {
+		t.Fatalf("checkDoltAuthorIdentity blocked with Dolt identity set: %+v", status)
 	}
 }
 
