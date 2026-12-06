@@ -20,12 +20,61 @@ import (
 
 // driftFlags captures the operator-visible inputs that influence drift
 // handling. DryRun and NoAutoRestart are the `--dry-run` and
-// `--no-auto-restart` CLI flags; KillSwitchActive reflects the
-// `[daemon].auto_restart_on_drift = false` config kill switch.
+// `--no-auto-restart` CLI flags; KillSwitchActive reflects the target
+// city's `[daemon].auto_restart_on_drift = false` config kill switch.
+//
+// The remaining fields describe the other cities a restart of the shared
+// machine-wide supervisor would cycle. OtherCities names every other
+// registered city; TenantsUnknown means the registry could not be read, so
+// the set of affected cities is unknown. OtherKillSwitches names the other
+// cities whose own `[daemon].auto_restart_on_drift = false` kill switch
+// forbids the restart. AllowSharedRestart is the
+// `--allow-supervisor-restart` flag, which permits restarting a supervisor
+// that serves other cities.
 type driftFlags struct {
-	DryRun           bool
-	NoAutoRestart    bool
-	KillSwitchActive bool
+	DryRun             bool
+	NoAutoRestart      bool
+	KillSwitchActive   bool
+	OtherCities        []string
+	OtherKillSwitches  []string
+	TenantsUnknown     bool
+	AllowSharedRestart bool
+}
+
+// driftRefusal names why drift handling refuses to restart the supervisor.
+type driftRefusal int
+
+const (
+	// refusalNone means nothing blocks a restart.
+	refusalNone driftRefusal = iota
+	// refusalNoAutoRestart is the operator's `--no-auto-restart` flag.
+	refusalNoAutoRestart
+	// refusalKillSwitch is a `[daemon].auto_restart_on_drift = false`
+	// kill switch in a city the restart would cycle.
+	refusalKillSwitch
+	// refusalTenantsUnknown means the city registry could not be read, so
+	// the cities a restart would cycle are unknown.
+	refusalTenantsUnknown
+	// refusalSharedSupervisor means the supervisor also serves other
+	// registered cities and the operator did not pass
+	// --allow-supervisor-restart.
+	refusalSharedSupervisor
+)
+
+// driftRestartRefusal returns the first reason in precedence order that
+// blocks a supervisor restart for flags, or refusalNone.
+func driftRestartRefusal(flags driftFlags) driftRefusal {
+	switch {
+	case flags.NoAutoRestart:
+		return refusalNoAutoRestart
+	case flags.KillSwitchActive || len(flags.OtherKillSwitches) > 0:
+		return refusalKillSwitch
+	case flags.TenantsUnknown:
+		return refusalTenantsUnknown
+	case len(flags.OtherCities) > 0 && !flags.AllowSharedRestart:
+		return refusalSharedSupervisor
+	}
+	return refusalNone
 }
 
 // driftCheckResult describes the action `gc start` should take for a
@@ -39,10 +88,13 @@ type driftCheckResult struct {
 	// auto-restart. Caller must invoke restartSupervisor + PollReady.
 	Restart bool
 
-	// Error means drift was detected and the operator opted out of
-	// auto-restart (or the kill switch was active). Caller must print
-	// a remediation message and exit non-zero.
+	// Error means drift was detected and a restart is refused (see
+	// Refusal). Caller must print a remediation message and exit non-zero.
 	Error bool
+
+	// Refusal names why a restart is refused. It is set with Error, and
+	// with DryRun when a real run would refuse.
+	Refusal driftRefusal
 
 	// DryRun means drift was detected but the operator passed
 	// `--dry-run`. Caller prints "(would auto-restart; --dry-run)" and
@@ -66,9 +118,9 @@ type driftCheckResult struct {
 // returns the single action the caller should take.
 //
 // The function is intentionally pure: no I/O, no clocks, no globals.
-// All twelve flag×outcome combinations from the designer brief
-// (§ "Flag-combination matrix") are pinned by table tests, so
-// behavioral changes here will surface as test diffs.
+// The twelve flag×outcome combinations from the designer brief
+// (§ "Flag-combination matrix") and the other-city refusals are pinned by
+// table tests, so behavioral changes here will surface as test diffs.
 func decideDriftAction(local gcBinaryIdentity, sv SupervisorStatus, packDrift []string, flags driftFlags) driftCheckResult {
 	binaryDrift := detectGCBinaryDrift(local, sv)
 	hasDrift := binaryDrift || len(packDrift) > 0
@@ -79,13 +131,17 @@ func decideDriftAction(local gcBinaryIdentity, sv SupervisorStatus, packDrift []
 		BinaryDrift: binaryDrift,
 		PackDrift:   packDrift,
 	}
+	refusal := driftRestartRefusal(flags)
 	switch {
 	case flags.DryRun:
 		// Dry-run wins over every other flag. The whole point is to
-		// observe state without acting.
+		// observe state without acting; Refusal reports what a real run
+		// would do.
 		res.DryRun = true
-	case flags.NoAutoRestart || flags.KillSwitchActive:
+		res.Refusal = refusal
+	case refusal != refusalNone:
 		res.Error = true
+		res.Refusal = refusal
 	default:
 		res.Restart = true
 	}
@@ -237,6 +293,105 @@ const (
 	driftRestartLoopWindow = 60 * time.Second
 )
 
+// startDriftProbe is what probeStartDrift learned about the live
+// supervisor: its identity, its /health status, the restart guards that
+// apply, and the resulting drift decision.
+type startDriftProbe struct {
+	PID        int
+	ExePath    string
+	ExeErr     error
+	BaseURL    string
+	Now        time.Time
+	Identity   supervisorIdentity
+	Status     SupervisorStatus
+	Flags      driftFlags
+	TenantsErr error
+	Result     driftCheckResult
+}
+
+// probeStartDrift queries the live supervisor and decides what gc start
+// would do about binary drift for cityPath, without printing or acting.
+// It returns false when there is no supervisor to compare against or it
+// cannot be reached; gc start then proceeds without a drift check.
+func probeStartDrift(cityPath string) (startDriftProbe, bool) {
+	pid := supervisorAliveHook()
+	if pid == 0 {
+		// No supervisor running. There's nothing to be stale relative
+		// to; the registration step will spawn a fresh one.
+		return startDriftProbe{}, false
+	}
+
+	exePath, exeErr := readSupervisorExePathHook(pid)
+	baseURL, urlErr := supervisorAPIBaseURLHook()
+	if urlErr != nil {
+		// Without a base URL we can't query /health. Don't block
+		// startup — just continue silently. (The operator's `gc start`
+		// today doesn't do drift detection, so we prefer fail-open.)
+		return startDriftProbe{}, false
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client := newHTTPSupervisorClient(baseURL)
+	status, statusErr := client.Status(ctx)
+	if statusErr != nil {
+		// Supervisor is alive (PID exists) but /health didn't respond.
+		// Don't block startup; the registration step has its own retry.
+		return startDriftProbe{}, false
+	}
+
+	now := time.Now()
+	identity := supervisorIdentity{
+		PID:     pid,
+		ExePath: exePath,
+		BuildID: status.BuildID,
+		Started: now.Add(-time.Duration(status.UptimeSec) * time.Second),
+	}
+	if exeErr != nil {
+		identity.ExePath = "(unreadable)"
+	}
+
+	flags := driftFlags{
+		DryRun:             dryRunMode,
+		NoAutoRestart:      noAutoRestartMode,
+		KillSwitchActive:   !readDaemonAutoRestart(cityPath),
+		AllowSharedRestart: allowSupervisorRestart,
+	}
+	var tenantsErr error
+	if detectGCBinaryDrift(localGCBinaryIdentity(), status) {
+		// Only a drifted supervisor can be restarted, so the other cities
+		// it serves are read only once drift is known.
+		flags.OtherCities, flags.OtherKillSwitches, tenantsErr = driftRestartTenants(cityPath)
+		flags.TenantsUnknown = tenantsErr != nil
+	}
+	return startDriftProbe{
+		PID:        pid,
+		ExePath:    exePath,
+		ExeErr:     exeErr,
+		BaseURL:    baseURL,
+		Now:        now,
+		Identity:   identity,
+		Status:     status,
+		Flags:      flags,
+		TenantsErr: tenantsErr,
+		Result:     decideDriftAction(localGCBinaryIdentity(), status, nil, flags),
+	}, true
+}
+
+// printStartDriftRefusal writes the drift report and the reason gc start
+// refuses to restart the supervisor.
+func printStartDriftRefusal(w io.Writer, probe startDriftProbe) {
+	printDriftReport(w, driftReport{
+		BinaryDrift:       probe.Result.BinaryDrift,
+		LocalBuildID:      commit,
+		SupervisorID:      probe.Status.BuildID,
+		LocalVersion:      version,
+		SupervisorVersion: probe.Status.Version,
+		PackDrifted:       probe.Result.PackDrift,
+	})
+	printDriftRefusal(w, probe.Result.Refusal, probe.Flags, probe.TenantsErr)
+}
+
 // runStartDriftCheck performs supervisor binary-drift detection and
 // optionally auto-restarts the supervisor. It is called from
 // `gc start` after the city path has been resolved but before the
@@ -250,50 +405,13 @@ const (
 // should `return exitCode` immediately. continue=true means no terminal
 // drift action happened and the caller should proceed with normal start.
 func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
-	pid := supervisorAliveHook()
-	if pid == 0 {
-		// No supervisor running. There's nothing to be stale relative
-		// to; the registration step will spawn a fresh one.
+	probe, ok := probeStartDrift(cityPath)
+	if !ok {
 		return 0, true
 	}
-
-	exePath, exeErr := readSupervisorExePathHook(pid)
-	baseURL, urlErr := supervisorAPIBaseURLHook()
-	if urlErr != nil {
-		// Without a base URL we can't query /health. Don't block
-		// startup — just continue silently. (The operator's `gc start`
-		// today doesn't do drift detection, so we prefer fail-open.)
-		return 0, true
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	client := newHTTPSupervisorClient(baseURL)
-	status, statusErr := client.Status(ctx)
-	if statusErr != nil {
-		// Supervisor is alive (PID exists) but /health didn't respond.
-		// Don't block startup; the registration step has its own retry.
-		return 0, true
-	}
-
-	now := time.Now()
-	identity := supervisorIdentity{
-		PID:     pid,
-		ExePath: exePath,
-		BuildID: status.BuildID,
-		Started: now.Add(-time.Duration(status.UptimeSec) * time.Second),
-	}
-	if exeErr != nil {
-		identity.ExePath = "(unreadable)"
-	}
-	printSupervisorIdentity(stdout, identity, now)
-
-	flags := driftFlags{
-		DryRun:           dryRunMode,
-		NoAutoRestart:    noAutoRestartMode,
-		KillSwitchActive: !readDaemonAutoRestart(cityPath),
-	}
-	res := decideDriftAction(localGCBinaryIdentity(), status, nil, flags)
+	printSupervisorIdentity(stdout, probe.Identity, probe.Now)
+	pid, exePath, exeErr, baseURL, now := probe.PID, probe.ExePath, probe.ExeErr, probe.BaseURL, probe.Now
+	status, flags, tenantsErr, res := probe.Status, probe.Flags, probe.TenantsErr, probe.Result
 
 	switch {
 	case res.ProceedNormally:
@@ -307,22 +425,10 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 			SupervisorVersion: status.Version,
 			PackDrifted:       res.PackDrift,
 		})
-		fmt.Fprintln(stdout, "(would auto-restart; --dry-run)") //nolint:errcheck // best-effort stdout
+		printDriftDryRunOutcome(stdout, res.Refusal, flags, tenantsErr)
 		return 0, false
 	case res.Error:
-		printDriftReport(stderr, driftReport{
-			BinaryDrift:       res.BinaryDrift,
-			LocalBuildID:      commit,
-			SupervisorID:      status.BuildID,
-			LocalVersion:      version,
-			SupervisorVersion: status.Version,
-			PackDrifted:       res.PackDrift,
-		})
-		if flags.KillSwitchActive {
-			fmt.Fprintf(stderr, "error: supervisor binary drift; auto-restart disabled by [daemon].auto_restart_on_drift in city.toml. Restart manually with '%s'.\n", supervisorRestartGuidance()) //nolint:errcheck // best-effort stderr
-		} else {
-			fmt.Fprintf(stderr, "error: supervisor binary drift; rerun 'gc start' (or '%s') to apply changes.\n", supervisorRestartGuidance()) //nolint:errcheck // best-effort stderr
-		}
+		printStartDriftRefusal(stderr, probe)
 		return 1, false
 	case res.Restart:
 		printDriftReport(stdout, driftReport{
@@ -453,6 +559,90 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 	}
 	// Unreachable; decideDriftAction always sets exactly one disposition.
 	return 0, true
+}
+
+// driftRestartTenants lists, as "name (path)", the registered cities other
+// than cityPath that a restart of the shared supervisor would cycle, and the
+// subset whose [daemon].auto_restart_on_drift kill switch forbids it.
+func driftRestartTenants(cityPath string) (cities, killSwitches []string, err error) {
+	others, err := otherRegisteredCities(cityPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading the city registry: %w", err)
+	}
+	cities = make([]string, 0, len(others))
+	for _, e := range others {
+		label := fmt.Sprintf("%s (%s)", e.EffectiveName(), e.Path)
+		cities = append(cities, label)
+		if !readDaemonAutoRestart(e.Path) {
+			killSwitches = append(killSwitches, label)
+		}
+	}
+	return cities, killSwitches, nil
+}
+
+// printDriftRefusal writes the operator-facing error for a drift restart
+// refused for refusal. tenantsErr is the registry read error behind
+// refusalTenantsUnknown.
+func printDriftRefusal(w io.Writer, refusal driftRefusal, flags driftFlags, tenantsErr error) {
+	guidance := supervisorRestartGuidance()
+	switch refusal {
+	case refusalKillSwitch:
+		if flags.KillSwitchActive {
+			fmt.Fprintf(w, "error: supervisor binary drift; auto-restart disabled by [daemon].auto_restart_on_drift in city.toml. Restart manually with '%s'.\n", guidance) //nolint:errcheck // best-effort stderr
+		}
+		if len(flags.OtherKillSwitches) > 0 {
+			fmt.Fprintln(w, "error: supervisor binary drift; auto-restart disabled by [daemon].auto_restart_on_drift = false in the city.toml of other cities the shared supervisor serves:") //nolint:errcheck // best-effort stderr
+			for _, city := range flags.OtherKillSwitches {
+				fmt.Fprintf(w, "  - %s\n", city) //nolint:errcheck // best-effort stderr
+			}
+			fmt.Fprintf(w, "Restart manually with '%s'.\n", guidance) //nolint:errcheck // best-effort stderr
+		}
+	case refusalTenantsUnknown:
+		fmt.Fprintf(w, "error: supervisor binary drift; cannot tell which other cities the shared supervisor serves (%v), so it will not be restarted from a city-scoped command. Restart it explicitly with '%s'.\n", tenantsErr, guidance) //nolint:errcheck // best-effort stderr
+	case refusalSharedSupervisor:
+		fmt.Fprintf(w, "error: supervisor binary drift; the shared supervisor also serves %s:\n", pluralCities(len(flags.OtherCities))) //nolint:errcheck // best-effort stderr
+		for _, city := range flags.OtherCities {
+			fmt.Fprintf(w, "  - %s\n", city) //nolint:errcheck // best-effort stderr
+		}
+		fmt.Fprintf(w, "Restarting it would cycle every city above, so a city-scoped command will not do it. Restart it explicitly with '%s', or rerun with --%s.\n", guidance, allowSupervisorRestartFlag) //nolint:errcheck // best-effort stderr
+	default:
+		fmt.Fprintf(w, "error: supervisor binary drift; rerun 'gc start' (or '%s') to apply changes.\n", guidance) //nolint:errcheck // best-effort stderr
+	}
+}
+
+// printDriftDryRunOutcome writes what a real `gc start` would do about the
+// drift: auto-restart, or refuse for refusal, and which other cities a
+// restart would cycle.
+func printDriftDryRunOutcome(w io.Writer, refusal driftRefusal, flags driftFlags, tenantsErr error) {
+	switch refusal {
+	case refusalNone:
+		fmt.Fprintln(w, "(would auto-restart; --dry-run)") //nolint:errcheck // best-effort stdout
+	case refusalNoAutoRestart:
+		fmt.Fprintln(w, "(would refuse to auto-restart: --no-auto-restart; --dry-run)") //nolint:errcheck // best-effort stdout
+	case refusalKillSwitch:
+		fmt.Fprintln(w, "(would refuse to auto-restart: [daemon].auto_restart_on_drift = false; --dry-run)") //nolint:errcheck // best-effort stdout
+		for _, city := range flags.OtherKillSwitches {
+			fmt.Fprintf(w, "  kill switch set by: %s\n", city) //nolint:errcheck // best-effort stdout
+		}
+	case refusalTenantsUnknown:
+		fmt.Fprintf(w, "(would refuse to auto-restart: cannot tell which other cities the shared supervisor serves (%v); --dry-run)\n", tenantsErr) //nolint:errcheck // best-effort stdout
+	case refusalSharedSupervisor:
+		fmt.Fprintf(w, "(would refuse to auto-restart: the shared supervisor also serves other cities; pass --%s to allow it; --dry-run)\n", allowSupervisorRestartFlag) //nolint:errcheck // best-effort stdout
+	}
+	if len(flags.OtherCities) > 0 {
+		fmt.Fprintf(w, "A supervisor restart would cycle %s:\n", pluralCities(len(flags.OtherCities))) //nolint:errcheck // best-effort stdout
+		for _, city := range flags.OtherCities {
+			fmt.Fprintf(w, "  - %s\n", city) //nolint:errcheck // best-effort stdout
+		}
+	}
+}
+
+// pluralCities renders "1 other registered city" / "N other registered cities".
+func pluralCities(n int) string {
+	if n == 1 {
+		return "1 other registered city"
+	}
+	return fmt.Sprintf("%d other registered cities", n)
 }
 
 // pollDelegatedRestartVerified polls the supervisor API after a delegated
