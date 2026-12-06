@@ -2008,8 +2008,8 @@ func TestWarmBindNoticeGivesUpPastItsEpisodeBound(t *testing.T) {
 // TestWarmReuseRemindsWithTheClaimInstructionNotTheReprimePayload: the start
 // config of a resumed or prompt-less launch carries the startup prompt ahead
 // of the nudge, to re-prime it. A warm reuse of a running slot reminds it
-// with the claim instruction alone, through the lane or directly: its
-// template's nudge, or the pool default when the template configures none.
+// with the built-in claim instruction alone, through the lane or directly,
+// whatever nudge the template configures.
 func TestWarmReuseRemindsWithTheClaimInstructionNotTheReprimePayload(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -2017,8 +2017,8 @@ func TestWarmReuseRemindsWithTheClaimInstructionNotTheReprimePayload(t *testing.
 		nudge string // the template's configured nudge
 		want  string
 	}{
-		{"lane", []string{"message"}, warmClaimText, warmClaimText},
-		{"direct", nil, warmClaimText, warmClaimText},
+		{"lane", []string{"message"}, warmClaimText, defaultPoolClaimNudge},
+		{"direct", nil, warmClaimText, defaultPoolClaimNudge},
 		{"lane, no configured nudge", []string{"message"}, "", defaultPoolClaimNudge},
 		{"direct, no configured nudge", nil, "", defaultPoolClaimNudge},
 	} {

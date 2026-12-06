@@ -97,13 +97,20 @@ func TestNudgeStalledPoolClaims_NudgesAfterGrace(t *testing.T) {
 	}
 }
 
-func TestNudgeStalledPoolClaims_UsesClaimFallbackWhenNudgeIsBlank(t *testing.T) {
+// TestNudgeStalledPoolClaims_SendsTheBuiltInClaimLine: the stalled-claim
+// backstop sends the built-in pool claim line whatever nudge the agent
+// configures (#9196 option a) — an empty or procedure-worded nudge alike never
+// reaches the claim path, so a seat that missed its startup nudge is still told
+// to claim.
+func TestNudgeStalledPoolClaims_SendsTheBuiltInClaimLine(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		nudge string
 	}{
 		{name: "empty", nudge: ""},
 		{name: "whitespace", nudge: " \t "},
+		{name: "procedure", nudge: "Check for merge-ready beads and merge them to main."},
+		{name: "own claim line", nudge: "gc hook --claim --json"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sp := runningIdleClaimFake(t, "session-a")
@@ -121,23 +128,53 @@ func TestNudgeStalledPoolClaims_UsesClaimFallbackWhenNudgeIsBlank(t *testing.T) 
 			for _, call := range sp.SnapshotCalls() {
 				if call.Method == "Nudge" && call.Name == "session-a" {
 					if got, want := call.Message, defaultPoolClaimNudge; got != want {
-						t.Fatalf("fallback nudge = %q, want %q", got, want)
+						t.Fatalf("claim nudge = %q, want the built-in %q", got, want)
 					}
 					return
 				}
 			}
-			t.Fatal("fallback nudge was not delivered")
+			t.Fatal("the built-in claim nudge was not delivered")
 		})
 	}
 }
 
-func TestPoolClaimBackstopContent_PreservesExplicitNudge(t *testing.T) {
+// The stalled-claim backstop's content ignores a configured nudge: it is
+// startup text, and the claim backstop always sends the built-in line.
+func TestPoolClaimBackstopContent_IgnoresConfiguredNudge(t *testing.T) {
 	cfg := idleClaimTestCfg()
 	cfg.Agents[0].Nudge = "  Use the configured wake text exactly.  "
 
-	if got, want := (poolClaimBackstop{cfg: cfg}).content(idleClaimPoolSession()), "Use the configured wake text exactly."; got != want {
-		t.Fatalf("claim nudge = %q, want normalized configured value %q", got, want)
+	if got, want := (poolClaimBackstop{cfg: cfg}).content(idleClaimPoolSession()), defaultPoolClaimNudge; got != want {
+		t.Fatalf("claim nudge = %q, want the built-in %q", got, want)
 	}
+}
+
+// TestHeldClaimNudgeFor: a started seat of a known template gets the
+// built-in held-claim line naming its claim, whatever its nudge says; a seat
+// whose template names no configured agent gets none.
+func TestHeldClaimNudgeFor(t *testing.T) {
+	want := fmt.Sprintf(defaultHeldClaimNudge, "ga-1")
+	for name, nudge := range map[string]string{
+		"empty":       "",
+		"procedure":   "Check for merge-ready beads and merge them to main.",
+		"claim line":  "gc hook --claim --json",
+		"--drain-ack": "gc hook --claim --drain-ack --json",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := idleClaimTestCfg()
+			cfg.Agents[0].Nudge = nudge
+			if got := heldClaimNudgeFor(cfg, idleClaimPoolSession(), " ga-1 "); got != want {
+				t.Fatalf("held claim nudge = %q, want %q", got, want)
+			}
+		})
+	}
+	t.Run("unknown template", func(t *testing.T) {
+		session := idleClaimPoolSession()
+		session.Metadata["template"] = "unknown-agent"
+		if got := heldClaimNudgeFor(idleClaimTestCfg(), session, "ga-1"); got != "" {
+			t.Fatalf("held claim nudge for unknown template = %q, want empty", got)
+		}
+	})
 }
 
 func TestPoolClaimBackstopContent_FailsClosedForUnknownTemplate(t *testing.T) {
