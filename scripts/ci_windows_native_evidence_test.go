@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -686,4 +687,237 @@ func nativeWindowsEvidenceFixture(capture string) (ciCriticalPathJob, map[string
 			"go test -v -count=1 @(Get-Content .github/windows-lane/test.txt) " + capture},
 		{Uses: pin, If: ghNotCancelled, With: maps.Clone(upload)},
 	}}, map[string]bool{pin: true}
+}
+
+// nativeWindowsRawSteps keeps every authored key, including empty and future keys.
+func nativeWindowsRawSteps(t *testing.T, file string) map[string][]map[string]yaml.Node {
+	t.Helper()
+	var raw struct {
+		Jobs map[string]struct {
+			Steps []map[string]yaml.Node `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal([]byte(readFile(t, repoRoot(t), ".github/workflows/"+file)), &raw); err != nil {
+		t.Fatalf("read raw steps of %s: %v", file, err)
+	}
+	steps := map[string][]map[string]yaml.Node{}
+	for name, job := range raw.Jobs {
+		steps[name] = job.Steps
+	}
+	return steps
+}
+
+func nativeWindowsPromptRaw(job ciCriticalPathJob) []map[string]yaml.Node {
+	raw := make([]map[string]yaml.Node, len(job.Steps))
+	for i, step := range job.Steps {
+		raw[i] = map[string]yaml.Node{"name": {}, "if": {}, "shell": {}, "run": {Value: step.Run}}
+	}
+	return raw
+}
+
+func nativeWindowsPromptFixture() (ciCriticalPathJob, map[string]bool) {
+	job, pins := nativeWindowsEvidenceFixture(`2>&1 | Tee-Object -FilePath $log -Append`)
+	prompt := ciCriticalPathStep{Name: "Test Claude prompt suffix through the Windows launch shell", If: ghNotCancelled, Shell: "pwsh", Run: "go test -v -count=1 -run '^TestClaudeSystemPromptFileSuffixSurvivesTheLaunchShell$' ./internal/runtime/herdr 2>&1 | Tee-Object -FilePath windows-native.log -Append\nexit $LASTEXITCODE"}
+	job.Steps = []ciCriticalPathStep{job.Steps[0], prompt, job.Steps[1]}
+	return job, pins
+}
+
+// F1 flips this test's literal false when its prompt step lands.
+func TestWindowsNativePromptStepContract(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join(repoRoot(t), ".github", "workflows", "*.y*ml"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("glob workflows: %v (%d files)", err, len(files))
+	}
+	for _, match := range files {
+		file := filepath.Base(match)
+		var typed map[string]ciCriticalPathJob
+		if file == "ci.yml" {
+			typed = readCriticalPathWorkflow(t, file).Jobs
+		}
+		for _, problem := range nativeWindowsPromptWorkflowProblems(file, typed, nativeWindowsRawSteps(t, file), false) {
+			t.Error(problem)
+		}
+	}
+}
+
+// Compile-only declaration for RED; GREEN replaces it with the approved guard.
+func nativeWindowsPromptWorkflowProblems(string, map[string]ciCriticalPathJob, map[string][]map[string]yaml.Node, bool) []string {
+	return nil
+}
+
+func TestWindowsNativePromptStepPolicyControls(t *testing.T) {
+	check := func(t *testing.T, name string, job ciCriticalPathJob, raw []map[string]yaml.Node, want string, modes ...bool) {
+		t.Helper()
+		if len(modes) == 0 {
+			modes = []bool{false, true}
+		}
+		_, pins := nativeWindowsPromptFixture()
+		for _, required := range modes {
+			problems := append(nativeWindowsInvocationProblems(name, job, ""), nativeWindowsLogProblems(name, job, pins)...)
+			problems = append(problems, nativeWindowsPromptWorkflowProblems("ci.yml", map[string]ciCriticalPathJob{name: job}, map[string][]map[string]yaml.Node{name: raw}, required)...)
+			got := strings.Join(problems, "; ")
+			if (want == "") != (got == "") || !strings.Contains(got, want) {
+				t.Errorf("required=%t: want %q, got %q", required, want, got)
+			}
+		}
+	}
+	for _, tc := range []struct{ name, from, to, want string }{
+		{"package_with_ellipsis", "herdr 2>&1", "herdr/... 2>&1", "found 2 direct go test invocations; preserve the existing 1"},
+		{"other_package", "./internal/runtime/herdr", "./internal/runtime/tmux", "found 2 direct go test invocations; preserve the existing 1"},
+		{"two_packages", "herdr 2>&1", "herdr ./internal/runtime/tmux 2>&1", "found 2 direct go test invocations; preserve the existing 1"},
+		{"selector_unanchored_head", "'^Test", "'Test", "found 2 direct go test invocations; preserve the existing 1"},
+		{"selector_unanchored_tail", "Shell$'", "Shell'", "found 2 direct go test invocations; preserve the existing 1"},
+		{"selector_other_test", "Survives", "Survived", "found 2 direct go test invocations; preserve the existing 1"},
+		{"selector_alternation", "Shell$'", "Shell|TestOther$'", "found 2 direct go test invocations; preserve the existing 1"},
+		{"selector_is_the_allowlist_list", " ./internal/runtime/herdr ", " @(Get-Content .github/windows-lane/test.txt) ", "found 2 direct go test invocations; preserve the existing 1"},
+		{"v_missing", " -v", "", "C3:"},
+		{"v_false", " -v ", " -v=false ", "C3:"},
+		{"v_numeric_true", " -v ", " -v=1 ", "C3:"},
+		{"count_missing", " -count=1", "", "C3:"},
+		{"count_two", "-count=1", "-count=2", "C3:"},
+		{"short_added", " -run", " -short -run", "C3:"},
+		{"json_added", " -run", " -json -run", "C3:"},
+		{"tags_added", " -run", " -tags=integration -run", "C3:"},
+		{"timeout_added", " -run", " -timeout=45s -run", "C3:"},
+		{"other_flag_added", " -run", " -race -run", "C3:"},
+		{"block_comment_in_the_step", "exit $LASTEXITCODE", "exit $LASTEXITCODE <# note #>", "C3:"},
+		{"exit_zero", "exit $LASTEXITCODE", "exit 0", "C4:"},
+		{"exit_missing", "\nexit $LASTEXITCODE", "", "C4:"},
+		{"exit_not_last", "exit $LASTEXITCODE", "exit $LASTEXITCODE\nWrite-Host done", "C4:"},
+		{"exit_code_reset", "\nexit $LASTEXITCODE", "\n$LASTEXITCODE = 0\nexit $LASTEXITCODE", "C4:"},
+		{"other_log_file", "windows-native.log", "other.log", "C5:"},
+		{"tee_without_append", " -Append", "", "C5:"},
+		{"tee_positional_path", "-FilePath ", "", "C5:"},
+		{"tee_lowercase", "Tee-Object", "tee-object", "C5:"},
+		{"overwrite_redirect", "2>&1 | Tee-Object -FilePath windows-native.log -Append", "> windows-native.log", "C5:"},
+		{"append_redirect", "2>&1 | Tee-Object -FilePath windows-native.log -Append", ">> windows-native.log", "C5:"},
+		{"out_null", "Tee-Object -FilePath windows-native.log -Append", "Out-Null", "C5:"},
+		{"stderr_to_null", "2>&1", "2>$null", "C5:"},
+		{"no_stderr_merge", " 2>&1", "", "C5:"},
+		{"failure_swallowed", "-Append", "-Append || $true", "C5:"},
+		{"log_variable_unbound", "-FilePath windows-native.log", "-FilePath $log", "C5:"},
+		{"header_written_by_the_step", "go test", "\"head=x\" | Set-Content windows-native.log\ngo test", "C6:"},
+		{"log_variable_set_by_the_step", "go test", "$log = 'windows-native.log'\ngo test", "C6:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job, _ := nativeWindowsPromptFixture()
+			run := job.Steps[1].Run
+			job.Steps[1].Run = strings.Replace(run, tc.from, tc.to, 1)
+			if job.Steps[1].Run == run {
+				t.Fatal("vacuous prompt-step edit")
+			}
+			check(t, "windows-lane-test", job, nativeWindowsPromptRaw(job), tc.want)
+		})
+	}
+	for _, tc := range []struct {
+		name, want string
+		required   []bool
+	}{
+		{"positive_fixture", "", nil}, {"optional_zero_passes", "", []bool{false}}, {"required_zero_fails", "C2:", []bool{true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job, _ := nativeWindowsPromptFixture()
+			if tc.required != nil {
+				job.Steps = append(job.Steps[:1], job.Steps[2:]...)
+			}
+			check(t, "windows-lane-test", job, nativeWindowsPromptRaw(job), tc.want, tc.required...)
+		})
+	}
+	t.Run("prompt_step_in_the_credential_job", func(t *testing.T) {
+		job, _ := nativeWindowsCredentialFixture()
+		prompt, _ := nativeWindowsPromptFixture()
+		job.Steps = append(job.Steps[:2], append([]ciCriticalPathStep{prompt.Steps[1]}, job.Steps[2:]...)...)
+		check(t, "credential-provider-windows", job, nativeWindowsPromptRaw(job), "C2:")
+	})
+	for _, tc := range []struct {
+		name, want string
+		change     func(*ciCriticalPathJob)
+	}{
+		{"second_prompt_step", "C2:", func(j *ciCriticalPathJob) {
+			j.Steps = append(j.Steps[:2], append([]ciCriticalPathStep{j.Steps[1]}, j.Steps[2:]...)...)
+		}},
+		{"second_go_test_in_the_step", "C2:", func(j *ciCriticalPathJob) {
+			j.Steps[1].Run = strings.SplitN(j.Steps[1].Run, "\n", 2)[0] + "\n" + j.Steps[1].Run
+		}},
+		{"step_continue_on_error", "C4:", func(j *ciCriticalPathJob) { j.Steps[1].ContinueOnError = true }},
+		{"job_continue_on_error", "C4:", func(j *ciCriticalPathJob) { j.ContinueOnError = true }},
+		{"before_the_allowlist_step", "C6:", func(j *ciCriticalPathJob) { j.Steps[0], j.Steps[1] = j.Steps[1], j.Steps[0] }},
+		{"after_the_upload_step", "C6:", func(j *ciCriticalPathJob) { j.Steps[1], j.Steps[2] = j.Steps[2], j.Steps[1] }},
+		{"upload_after_it_is_another_file", "C6:", func(j *ciCriticalPathJob) {
+			j.Steps[1], j.Steps[2] = j.Steps[2], j.Steps[1]
+			upload := j.Steps[1]
+			upload.With = maps.Clone(upload.With)
+			upload.With["path"] = "other.log"
+			j.Steps = append(j.Steps, upload)
+		}},
+		{"step_after_it_is_not_an_upload", "C6:", func(j *ciCriticalPathJob) {
+			j.Steps[1], j.Steps[2] = j.Steps[2], j.Steps[1]
+			j.Steps = append(j.Steps, ciCriticalPathStep{Uses: "actions/cache@fixture", With: map[string]string{"path": "windows-native.log"}})
+		}},
+		{"windows_only_step_before_it", "", func(j *ciCriticalPathJob) {
+			step := ciCriticalPathStep{Run: "go test -run TestWindows @(Get-Content " + windowsOnlyListPath + ")"}
+			j.Steps = append(j.Steps[:1], append([]ciCriticalPathStep{step}, j.Steps[1:]...)...)
+		}},
+		{"windows_only_step_after_it", "", func(j *ciCriticalPathJob) {
+			step := ciCriticalPathStep{Run: "go test -run TestWindows @(Get-Content " + windowsOnlyListPath + ")"}
+			j.Steps = append(j.Steps[:2], append([]ciCriticalPathStep{step}, j.Steps[2:]...)...)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job, _ := nativeWindowsPromptFixture()
+			tc.change(&job)
+			check(t, "windows-lane-test", job, nativeWindowsPromptRaw(job), tc.want)
+		})
+	}
+	for _, key := range []string{"env", "with", "working-directory", "uses", "id", "timeout-minutes", "continue-on-error", "future-step-key"} {
+		t.Run("extra_key_"+key, func(t *testing.T) {
+			job, _ := nativeWindowsPromptFixture()
+			raw := nativeWindowsPromptRaw(job)
+			raw[1][key] = yaml.Node{}
+			check(t, "windows-lane-test", job, raw, "C7:")
+		})
+	}
+	for _, key := range []string{"name", "if", "shell", "run"} {
+		t.Run("missing_key_"+key, func(t *testing.T) {
+			job, _ := nativeWindowsPromptFixture()
+			raw := nativeWindowsPromptRaw(job)
+			delete(raw[1], key)
+			check(t, "windows-lane-test", job, raw, "C7:")
+		})
+	}
+	for _, tc := range []struct{ name, condition, shell string }{
+		{"if_always", "${{ always() }}", "pwsh"},
+		{"if_failure", "${{ failure() }}", "pwsh"},
+		{"if_removed", "", "pwsh"},
+		{"shell_bash", ghNotCancelled, "bash"},
+		{"shell_cmd", ghNotCancelled, "cmd"},
+		{"shell_removed", ghNotCancelled, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job, _ := nativeWindowsPromptFixture()
+			job.Steps[1].If, job.Steps[1].Shell = tc.condition, tc.shell
+			check(t, "windows-lane-test", job, nativeWindowsPromptRaw(job), "C7:")
+		})
+	}
+	t.Run("raw_projection_out_of_step", func(t *testing.T) {
+		job, _ := nativeWindowsPromptFixture()
+		check(t, "windows-lane-test", job, nativeWindowsPromptRaw(job)[:1], "C7:")
+	})
+	prompt, _ := nativeWindowsPromptFixture()
+	for _, tc := range []struct{ name, file, job, run, want string }{
+		{"prompt_step_in_a_third_ci_job", "ci.yml", "lint", prompt.Steps[1].Run, "lint: C2:"},
+		{"prompt_step_in_another_workflow", "other.yml", "lint", prompt.Steps[1].Run, "other.yml:lint: C2:"},
+		{"prompt_step_in_another_workflows_windows_lane_test", "other.yml", "windows-lane-test", prompt.Steps[1].Run, "other.yml:windows-lane-test: C2:"},
+		{"other_workflows_pass_even_with_a_windows_lane_test", "other.yml", "windows-lane-test", "go test ./internal/config", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := map[string][]map[string]yaml.Node{"build": {{"run": {Value: "go test ./internal/config"}}}, tc.job: {{"run": {Value: tc.run}}}}
+			for _, required := range []bool{false, true} {
+				got := strings.Join(nativeWindowsPromptWorkflowProblems(tc.file, nil, raw, required), "; ")
+				if (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+					t.Errorf("required=%t: want %q, got %q", required, tc.want, got)
+				}
+			}
+		})
+	}
 }
