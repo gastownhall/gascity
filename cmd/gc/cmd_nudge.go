@@ -1531,6 +1531,13 @@ func sessionNudgeOpPolicy(mode nudgeDeliveryMode) opjournal.Policy {
 // its notes and warnings go to stderr, and a refusal is a cliMessageRefusal.
 func deliverSessionNudgeLegacy(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, stderr io.Writer) (sessionNudgeResult, error) {
 	programShadowDecideForTarget(target)
+	var ackFront *session.Store
+	if store != nil {
+		ackFront = cliSessionFrontDoor(store, target.cfg, target.cityPath)
+	}
+	if err := refuseDrainAckedNudge(target, ackFront, sp); err != nil {
+		return sessionNudgeResult{}, err
+	}
 	if mode == nudgeDeliveryQueue {
 		return queueSessionNudgeWithWorker(target, store, sp, message, "")
 	}
@@ -2063,6 +2070,15 @@ func queueSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp runti
 // queueSessionNudgeWithNote is queueSessionNudgeWithWorker with note, the
 // downgrade wording that replaces the one undelivered names ("" keeps it).
 func queueSessionNudgeWithNote(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, undelivered worker.NudgeUndeliveredReason, note string) (sessionNudgeResult, error) {
+	// Recheck here as well: a live attempt can fall back to the queue after
+	// the target acknowledged its drain during that attempt.
+	var ackFront *session.Store
+	if store != nil {
+		ackFront = cliSessionFrontDoor(store, target.cfg, target.cityPath)
+	}
+	if err := refuseDrainAckedNudge(target, ackFront, sp); err != nil {
+		return sessionNudgeResult{}, err
+	}
 	if err := enqueueQueuedNudge(target.cityPath, newQueuedNudgeWithOptions(target.agentKey(), message, "session", time.Now(), queuedNudgeOptionsFromTarget(target))); err != nil {
 		return sessionNudgeResult{}, err
 	}
@@ -2072,6 +2088,53 @@ func queueSessionNudgeWithNote(target nudgeTarget, store beads.Store, sp runtime
 		maybeStartNudgePoller(target)
 	}
 	return sessionNudgeResult{queued: true, undelivered: undelivered, note: note}, nil
+}
+
+// nudgeTargetDrainAcked reads the target's current row and runtime ack. The
+// runtime flag closes the interval before the controller persists stop-pending;
+// the row keeps the gate closed while the acknowledged runtime is stopping or
+// has drained but still runs. A drained row over a runtime that is gone is a
+// finished drain: nothing is stopping, only a wake clears the row, and refusing
+// it would never succeed on retry, so it counts as stopped, not acknowledged. A
+// missing runtime has no ack to read. Other read failures leave delivery
+// unproven and are returned to the caller.
+func nudgeTargetDrainAcked(target nudgeTarget, sessFront *session.Store, sp runtime.Provider) (bool, error) {
+	if sessFront != nil && target.sessionID != "" {
+		info, err := sessFront.Get(target.sessionID)
+		if err != nil {
+			return false, fmt.Errorf("checking drain acknowledgment for %s: %w", target.agentKey(), err)
+		}
+		if isDrainAckStopPendingInfo(info) {
+			return true, nil
+		}
+		if isDrainedSessionInfo(info) && sp != nil && target.sessionName != "" && sp.IsRunning(target.sessionName) {
+			return true, nil
+		}
+	}
+	if sp == nil || target.sessionName == "" {
+		return false, nil
+	}
+	acked, err := (&providerDrainOps{sp: sp}).isDrainAcked(target.sessionName)
+	if runtime.IsSessionGone(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("checking drain acknowledgment for %s: %w", target.agentKey(), err)
+	}
+	return acked, nil
+}
+
+// refuseDrainAckedNudge returns a visible refusal before a new session nudge
+// can be delivered or queued for an acknowledged generation.
+func refuseDrainAckedNudge(target nudgeTarget, sessFront *session.Store, sp runtime.Provider) error {
+	acked, err := nudgeTargetDrainAcked(target, sessFront, sp)
+	if err != nil {
+		return err
+	}
+	if acked {
+		return fmt.Errorf("%s has acknowledged its drain; nudge refused: %w", target.agentKey(), session.ErrSessionStopping)
+	}
+	return nil
 }
 
 // writeQueuedSessionNudgeResult reports a queued nudge truthfully: WHERE it was
@@ -2702,6 +2765,13 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	if !obs.Alive {
 		return false, nil
 	}
+	var ackFront *session.Store
+	if sessStore != nil {
+		ackFront = sessionFrontDoor(sessStore)
+	}
+	if acked, err := nudgeTargetDrainAcked(target, ackFront, sp); err != nil || acked {
+		return false, err
+	}
 	matches, err := nudgeTargetLiveGenerationMatches(target, obs, sp)
 	if err != nil || !matches {
 		return false, err
@@ -2833,6 +2903,15 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 		// back uncharged, for the next claim to judge.
 		relErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(items))
 		return false, errors.Join(bookkeepErr, relErr)
+	}
+	// The ack can land while the batch is claimed or its delivery gate is
+	// observed. Return the batch uncharged if this generation drained meanwhile.
+	if handleSessStore != nil {
+		ackFront = sessionFrontDoor(handleSessStore)
+	}
+	if acked, err := nudgeTargetDrainAcked(target, ackFront, sp); err != nil || acked {
+		relErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(items))
+		return false, errors.Join(bookkeepErr, err, relErr)
 	}
 	result, err := handle.Nudge(context.Background(), sessionActor(session.ActorAgent, target.cityPath), worker.NudgeRequest{
 		Text:          msg,

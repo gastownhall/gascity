@@ -2027,6 +2027,7 @@ go_test(
         "native_store_direct_windows_test.go",
         "nudge_claim_census_test.go",
         "nudge_dispatcher_test.go",
+        "nudge_drain_ack_test.go",
         "nudge_file_queue_characterization_test.go",
         "nudge_file_queue_characterization_unix_test.go",
         "nudge_file_queue_test.go",
