@@ -12,6 +12,26 @@ import (
 )
 
 // newRestartCmd creates the top-level "gc restart" command.
+// restartStopHook lets tests intercept the stop leg of gc restart without
+// running a real city shutdown.
+var restartStopHook = cmdStop
+
+// restartDriftPreflight runs gc start's drift probe for gc restart's start
+// leg up front, surfacing exactly the refusals the start leg's drift check
+// would raise — but before the stop leg has torn the target city down. The
+// probe's fail-open arms (no supervisor, unreachable /health) proceed, as
+// does any non-refused drift (including an authorized restart): the start
+// leg re-probes and owns those decisions.
+func restartDriftPreflight(cityPath string, stdout, stderr io.Writer) (int, bool) {
+	st, drift := probeStartDrift(cityPath, stdout)
+	if !drift || st.res.ProceedNormally || !st.res.Error {
+		return 0, true
+	}
+	printDriftReport(stderr, st.driftReport())
+	st.printDriftRefusal(stderr)
+	return 1, false
+}
+
 func newRestartCmd(stdout, stderr io.Writer) *cobra.Command {
 	var jsonOut bool
 	cmd := &cobra.Command{
@@ -52,7 +72,14 @@ func cmdRestartJSON(args []string, stdout, stderr io.Writer, jsonOut bool) int {
 	if jsonOut {
 		restartStdout = io.Discard
 	}
-	if code := cmdStop(resolvedArgs, restartStdout, stderr, 0, false); code != 0 {
+	// Drift preflight: the start leg's drift check refuses to cycle a
+	// shared supervisor serving other registered cities, but by then the
+	// stop leg has already torn the target city down. Surface that
+	// refusal BEFORE anything stops.
+	if code, ok := restartDriftPreflight(cityPath, restartStdout, stderr); !ok {
+		return code
+	}
+	if code := restartStopHook(resolvedArgs, restartStdout, stderr, 0, false); code != 0 {
 		return code
 	}
 	code := doStartWithNameOverride(resolvedArgs, false /*controllerMode*/, restartStdout, stderr, nameOverride)

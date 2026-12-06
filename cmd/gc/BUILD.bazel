@@ -1542,6 +1542,7 @@ go_test(
         "cmd_registry_requests_test.go",
         "cmd_registry_test.go",
         "cmd_reload_test.go",
+        "cmd_restart_drift_test.go",
         "cmd_restart_test.go",
         "cmd_restart_worker_boundary_test.go",
         "cmd_rig_endpoint_test.go",
