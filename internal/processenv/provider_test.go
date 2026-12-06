@@ -205,3 +205,65 @@ func TestProviderProcessPassthroughEnvOmitsUnsetTZ(t *testing.T) {
 		t.Errorf(`m["TZ"] = %q present, want absent when host TZ is unset`, v)
 	}
 }
+
+func TestClassifyProviderEnv(t *testing.T) {
+	for _, tt := range []struct {
+		key            string
+		wantPrefix     string
+		wantClass      ProviderEnvClass
+		wantCredential bool
+	}{
+		{"ANTHROPIC_BASE_URL", "ANTHROPIC_", ProviderEnvRouting, true},
+		{"ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_", ProviderEnvRouting, true},
+		{"ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION", "ANTHROPIC_", ProviderEnvRouting, true},
+		{"OPENAI_API_BASE", "OPENAI_", ProviderEnvRouting, true},
+		{"OPENAI_BASE_URL", "OPENAI_", ProviderEnvRouting, true},
+		{"AZURE_OPENAI_ENDPOINT", "AZURE_", ProviderEnvRouting, true},
+		{"GOOGLE_GEMINI_BASE_URL", "GOOGLE_", ProviderEnvRouting, true},
+		{"ZCODE_MODEL", "ZCODE_", ProviderEnvRouting, true},
+		{"OLLAMA_HOST", "OLLAMA_", ProviderEnvRouting, true},
+		// A trailing digit run is trimmed before the routing-word match.
+		{"OPENAI_BASE_URL2", "OPENAI_", ProviderEnvRouting, true},
+		// A secret word makes a name secret-class, as written or digit-trimmed.
+		{"ANTHROPIC_AUTH_TOKEN2", "ANTHROPIC_", ProviderEnvSecret, true},
+		{"ANTHROPIC_AUTH_TOKEN_ZAI", "ANTHROPIC_", ProviderEnvSecret, true},
+		{"ANTHROPIC_API_KEY", "ANTHROPIC_", ProviderEnvSecret, true},
+		{"OPENROUTER_API_KEY", "OPENROUTER_", ProviderEnvSecret, true},
+		{"GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_", ProviderEnvSecret, true},
+		{"AZURE_CLIENT_SECRET", "AZURE_", ProviderEnvSecret, true},
+		// Gateways take their key in a header.
+		{"ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_", ProviderEnvSecret, true},
+		// A secret word vetoes a routing word in the same name.
+		{"OPENAI_PROXY_API_KEY", "OPENAI_", ProviderEnvSecret, true},
+		{"ANTHROPIC_BASE_URL_TOKEN3", "ANTHROPIC_", ProviderEnvSecret, true},
+		{"GOOGLE_CERT_BASE64", "GOOGLE_", ProviderEnvSecret, true},
+		// Any other provider name is a setting that neither carries a
+		// credential nor routes a call.
+		{"OPENAI_ORG_ID", "OPENAI_", ProviderEnvSetting, true},
+		{"ANTHROPIC_BETAS", "ANTHROPIC_", ProviderEnvSetting, true},
+		{"GOOGLE_CLOUD_PROJECT", "GOOGLE_", ProviderEnvSetting, true},
+		// Whole words only: MODELS and HOSTNAMES are not routing words.
+		{"OLLAMA_MODELS", "OLLAMA_", ProviderEnvSetting, true},
+		{"OLLAMA_HOSTNAMES", "OLLAMA_", ProviderEnvSetting, true},
+		// The bare prefix has no words.
+		{"ANTHROPIC_", "ANTHROPIC_", ProviderEnvSetting, true},
+		// Exact-name keys and non-provider names have no provider prefix.
+		{"AWS_ENDPOINT_URL", "", ProviderEnvNone, true},
+		{"AWS_ACCESS_KEY_ID", "", ProviderEnvNone, true},
+		{"HTTPS_PROXY", "", ProviderEnvNone, false},
+		{"", "", ProviderEnvNone, false},
+	} {
+		prefix, class := ClassifyProviderEnv(tt.key)
+		if prefix != tt.wantPrefix || class != tt.wantClass {
+			t.Errorf("ClassifyProviderEnv(%q) = (%q, %v), want (%q, %v)", tt.key, prefix, class, tt.wantPrefix, tt.wantClass)
+		}
+		if got, want := IsProviderRoutingEnv(tt.key), tt.wantClass == ProviderEnvRouting; got != want {
+			t.Errorf("IsProviderRoutingEnv(%q) = %v, want %v", tt.key, got, want)
+		}
+		// The classifier only partitions names the curated allowlist already
+		// admits; it never changes which names the allowlist admits.
+		if got := IsProviderCredentialEnv(tt.key); got != tt.wantCredential {
+			t.Errorf("IsProviderCredentialEnv(%q) = %v, want %v", tt.key, got, tt.wantCredential)
+		}
+	}
+}
