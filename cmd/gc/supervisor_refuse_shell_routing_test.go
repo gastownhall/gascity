@@ -1,6 +1,12 @@
 package main
 
-import "testing"
+import (
+	"bytes"
+	goruntime "runtime"
+	"slices"
+	"strings"
+	"testing"
+)
 
 // A routing-class provider name (base URL or model selector) that exists only
 // in the calling shell must not be persisted into the supervisor service env.
@@ -56,7 +62,31 @@ func TestSupervisorServiceDataReportsRefusedShellRoutingNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildSupervisorServiceData: %v", err)
 	}
-	if len(data.RefusedRoutingEnv) != 1 || data.RefusedRoutingEnv[0] != "ANTHROPIC_BASE_URL" {
-		t.Fatalf("RefusedRoutingEnv = %v, want [ANTHROPIC_BASE_URL]", data.RefusedRoutingEnv)
+	// The list holds every routing name in the caller's shell, so check that
+	// this one is present instead of requiring the list to be exactly it.
+	if !slices.Contains(data.RefusedRoutingEnv, "ANTHROPIC_BASE_URL") {
+		t.Fatalf("RefusedRoutingEnv = %v, want it to contain ANTHROPIC_BASE_URL", data.RefusedRoutingEnv)
+	}
+}
+
+func TestSupervisorInstallPrintsRefusedRoutingNoticeOnStderr(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("install stubs below are linux-only")
+	}
+	t.Setenv("GC_HOME", t.TempDir())
+	t.Setenv("GC_SUPERVISOR_ENV", "")
+	t.Setenv("ANTHROPIC_BASE_URL", "https://routing.example.test")
+	oldAlive := supervisorAliveHook
+	supervisorAliveHook = func() int { return 0 }
+	t.Cleanup(func() { supervisorAliveHook = oldAlive })
+	stubSupervisorSystemctlUserAvailable(t, false)
+
+	var stdout, stderr bytes.Buffer
+	code := doSupervisorInstall(&stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("doSupervisorInstall code = %d, want 1 (no user systemd)", code)
+	}
+	if !strings.Contains(stderr.String(), "not saving ANTHROPIC_BASE_URL from the calling shell") {
+		t.Fatalf("install stderr missing the unsaved-routing notice:\n%s", stderr.String())
 	}
 }
