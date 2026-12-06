@@ -856,8 +856,11 @@ func RunSessionTests(t *testing.T, sp runtime.Provider, cfg runtime.Config, name
 	})
 
 	t.Run("Nudge_RunningSession", func(t *testing.T) {
-		// A delivery whose turn start went unobserved is still a delivery.
-		if err := sp.Nudge(name, runtime.TextContent("hello")); !runtime.NudgeDelivered(err) {
+		// A delivery whose turn start went unobserved is still a delivery. A
+		// provider with no input channel answers ErrNudgeUnsupported, since
+		// nil would read as delivered.
+		err := sp.Nudge(name, runtime.TextContent("hello"))
+		if !runtime.NudgeDelivered(err) && !errors.Is(err, runtime.ErrNudgeUnsupported) {
 			t.Errorf("Nudge: %v", err)
 		}
 	})
