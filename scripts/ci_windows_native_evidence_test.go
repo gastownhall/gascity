@@ -161,11 +161,13 @@ func nativeWindowsInvocations(job ciCriticalPathJob) []nativeWindowsInvocation {
 // transitional Windows-only step (ga-4cdgrbt6). That step is a second, filtered
 // go test that appends to the allowlist's raw log, so the one-invocation,
 // unfiltered and own-file rules here do not describe it; windowsOnlyStepProblems
-// owns its checks.
+// owns its checks. It also drops the one filtered Claude prompt step
+// (nativeWindowsPromptInvocation, ga-ddrr0428); nativeWindowsPromptStepProblems
+// owns that step's contract, and a near miss stays counted here.
 func nativeWindowsAllowlistInvocations(job ciCriticalPathJob) []nativeWindowsInvocation {
 	var kept []nativeWindowsInvocation
 	for _, inv := range nativeWindowsInvocations(job) {
-		if !strings.Contains(nativeWindowsScriptWithoutComments(job.Steps[inv.step].Run), windowsOnlyListPath) {
+		if !strings.Contains(nativeWindowsScriptWithoutComments(job.Steps[inv.step].Run), windowsOnlyListPath) && !nativeWindowsPromptInvocation(inv) {
 			kept = append(kept, inv)
 		}
 	}
@@ -740,9 +742,98 @@ func TestWindowsNativePromptStepContract(t *testing.T) {
 	}
 }
 
-// Compile-only declaration for RED; GREEN replaces it with the approved guard.
-func nativeWindowsPromptWorkflowProblems(string, map[string]ciCriticalPathJob, map[string][]map[string]yaml.Node, bool) []string {
-	return nil
+// nativeWindowsPromptInvocation reports the one filtered go test the Windows
+// lane runs for the Claude system-prompt suffix (ga-ddrr0428): the exact
+// anchored selector over the exact package. A near miss is not this step.
+func nativeWindowsPromptInvocation(inv nativeWindowsInvocation) bool {
+	return inv.flags["run"] == "^TestClaudeSystemPromptFileSuffixSurvivesTheLaunchShell$" &&
+		slices.Equal(inv.selectors, []string{"./internal/runtime/herdr"})
+}
+
+var nativeWindowsPromptCapture = regexp.MustCompile(`^2>&1 \| Tee-Object -FilePath [^\s]+ -Append$`)
+
+// nativeWindowsPromptStepProblems enforces contract clauses C2-C7 on that
+// step. raw holds the job's steps with every key as written: the typed step
+// drops any key it does not model (timeout-minutes, a future key). In required
+// mode a missing step is a problem; otherwise none is allowed, and two or more,
+// or one in any job but ci.yml's windows-lane-test, never are.
+func nativeWindowsPromptStepProblems(name string, job ciCriticalPathJob, raw []map[string]yaml.Node, required bool) []string {
+	var found []nativeWindowsInvocation
+	for _, inv := range nativeWindowsInvocations(job) {
+		if nativeWindowsPromptInvocation(inv) {
+			found = append(found, inv)
+		}
+	}
+	if name != "windows-lane-test" {
+		if len(found) > 0 {
+			return []string{"C2: the Claude prompt step belongs only in ci.yml's windows-lane-test"}
+		}
+		return nil
+	}
+	if len(found) > 1 || (len(found) == 0 && required) {
+		return []string{fmt.Sprintf("C2: found %d Claude prompt steps; need exactly one", len(found))}
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	inv, step := found[0], job.Steps[found[0].step]
+	var problems []string
+	if inv.parseError != "" || len(inv.flags) != 3 || inv.flags["v"] != "true" || inv.flags["count"] != "1" {
+		problems = append(problems, "C3: need exactly -v, -count=1 and the -run selector, and no other flag")
+	}
+	if job.ContinueOnError || step.ContinueOnError || strings.TrimSpace(inv.suffix) != "exit $LASTEXITCODE" {
+		problems = append(problems, "C4: go test must be followed by exit $LASTEXITCODE alone and tolerate no failure")
+	}
+	file, _, err := nativeWindowsRawLog(inv)
+	identity := nativeWindowsLogIdentity(file)
+	shared, before := false, false
+	for _, allow := range nativeWindowsAllowlistInvocations(job) {
+		allowFile, _, allowErr := nativeWindowsRawLog(allow)
+		shared = shared || (allowErr == nil && nativeWindowsLogIdentity(allowFile) == identity)
+		before = before || allow.step < inv.step
+	}
+	if err != nil || !nativeWindowsPromptCapture.MatchString(inv.capture) || !shared {
+		problems = append(problems, "C5: append with 2>&1 | Tee-Object -FilePath <literal path> -Append to the allowlist's raw log")
+	}
+	after := false
+	for i, upload := range job.Steps {
+		for _, uploaded := range strings.Fields(upload.With["path"]) {
+			after = after || (i > inv.step && strings.HasPrefix(upload.Uses, "actions/upload-artifact@") && nativeWindowsLogIdentity(uploaded) == identity)
+		}
+	}
+	if strings.TrimSpace(inv.prefix) != "" || !before || !after {
+		problems = append(problems, "C6: no header or setup of its own; run after the allowlist step and before the raw log's upload")
+	}
+	if len(raw) != len(job.Steps) || !slices.Equal(slices.Sorted(maps.Keys(raw[inv.step])), []string{"if", "name", "run", "shell"}) ||
+		step.If != ghNotCancelled || step.Shell != "pwsh" {
+		problems = append(problems, "C7: set only name, if (${{ !cancelled() }}), shell (pwsh) and run") //nolint:misspell // GitHub Actions spells it cancelled()
+	}
+	return problems
+}
+
+// nativeWindowsPromptWorkflowProblems applies that contract to every job of one
+// workflow file; a job is named job in ci.yml and file:job elsewhere, so only
+// ci.yml's windows-lane-test may carry the step. typed holds the shared reader's
+// jobs, which cannot parse every workflow (bazel.yml has expression-valued
+// fields): a job it has none for is read for its run text alone.
+func nativeWindowsPromptWorkflowProblems(file string, typed map[string]ciCriticalPathJob, raw map[string][]map[string]yaml.Node, required bool) []string {
+	var problems []string
+	for _, name := range slices.Sorted(maps.Keys(raw)) {
+		id := name
+		if file != "ci.yml" {
+			id = file + ":" + name
+		}
+		job, ok := typed[name]
+		if !ok {
+			for _, step := range raw[name] {
+				job.Steps = append(job.Steps, ciCriticalPathStep{Run: step["run"].Value})
+			}
+		}
+		for _, problem := range nativeWindowsPromptStepProblems(id, job, raw[name], required) {
+			problems = append(problems, id+": "+problem)
+		}
+	}
+	return problems
 }
 
 func TestWindowsNativePromptStepPolicyControls(t *testing.T) {
