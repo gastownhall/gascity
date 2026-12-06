@@ -916,18 +916,11 @@ func (m *Manager) killOrphanPass(ctx context.Context, scanner runtime.ProcessTab
 		}
 		orphans = append(orphans, live)
 	}
-	terminated := 0
-	for i, live := range orphans {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return terminated, fmt.Errorf("%d orphaned runtime(s) not terminated: %w: %w", len(orphans)-i, runtime.ErrRuntimeUnavailable, ctxErr)
-		}
-		if err := terminate(live); err != nil {
-			log.Printf("session: terminating orphaned runtime for %s pid=%d provider_name=%q: %v", sessionID, live.PID, live.ProviderName, err)
-			termErrs = append(termErrs, fmt.Errorf("orphan pid=%d provider_name=%q: %w", live.PID, live.ProviderName, err))
-			continue
-		}
-		terminated++
+	terminated, failed, deferred := terminateOrphans(ctx, terminate, sessionID, orphans)
+	if deferred != nil {
+		return terminated, deferred
 	}
+	termErrs = append(termErrs, failed...)
 	if len(termErrs) > 0 {
 		unconfirmed := fmt.Errorf("%d orphaned runtime(s) not confirmed dead: %w", len(termErrs), errors.Join(termErrs...))
 		if scanErr != nil && orphanScanErrorsRefuseStart {
@@ -939,6 +932,27 @@ func (m *Manager) killOrphanPass(ctx context.Context, scanner runtime.ProcessTab
 		return terminated, fmt.Errorf("scanning for orphaned runtimes for %s: %w", sessionID, scanErr)
 	}
 	return terminated, nil
+}
+
+// terminateOrphans terminates each root of orphans with terminate, checking ctx
+// before each one, and reports how many it terminated and the error of each
+// root it could not terminate. A termination already under way cannot be
+// interrupted. When ctx ends first, deferred reports the roots left
+// untouched, wrapping runtime.ErrRuntimeUnavailable so the caller defers the
+// start instead of failing it.
+func terminateOrphans(ctx context.Context, terminate func(runtime.LiveRuntime) error, sessionID string, orphans []runtime.LiveRuntime) (terminated int, failed []error, deferred error) {
+	for i, live := range orphans {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return terminated, failed, fmt.Errorf("%d orphaned runtime(s) not terminated: %w: %w", len(orphans)-i, runtime.ErrRuntimeUnavailable, ctxErr)
+		}
+		if err := terminate(live); err != nil {
+			log.Printf("session: terminating orphaned runtime for %s pid=%d provider_name=%q: %v", sessionID, live.PID, live.ProviderName, err)
+			failed = append(failed, fmt.Errorf("orphan pid=%d provider_name=%q: %w", live.PID, live.ProviderName, err))
+			continue
+		}
+		terminated++
+	}
+	return terminated, failed, nil
 }
 
 // refuseLiveUnlisted logs and returns killExistingOrphans' refusal to start
