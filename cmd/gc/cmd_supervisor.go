@@ -2483,6 +2483,17 @@ func startOneCity(
 			cityName, cfg.API.Port)
 	}
 
+	// The city's K8s pod informer lives as long as the city: until its context
+	// ends, or until this function gives up before the city goroutine owns it.
+	informerCtx, cancelInformer := context.WithCancel(context.Background())
+	informerHandedOff := false
+	defer func() {
+		if !informerHandedOff {
+			cancelInformer()
+		}
+	}()
+	enableK8sPodInformer(informerCtx)
+
 	var sp runtime.Provider
 	spErr := runPostPrepareStep("creating_session_provider", func() error {
 		providerName := effectiveProviderName(cfg.Session.Provider)
@@ -2534,6 +2545,8 @@ func startOneCity(
 	configRev := config.Revision(fsys.OSFS{}, prov, cfg, path)
 	forceShutdown := &atomic.Bool{}
 	cityCtx, cityCancel := context.WithCancel(context.Background())
+	context.AfterFunc(cityCtx, cancelInformer)
+	informerHandedOff = true
 	done := make(chan struct{})
 	mc := &managedCity{name: cityName, cancel: cityCancel, done: done, closer: fr}
 
