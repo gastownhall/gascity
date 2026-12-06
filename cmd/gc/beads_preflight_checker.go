@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -68,14 +70,18 @@ func preflightBDContextReader(cityPath string) func(scope string) (contract.Pref
 }
 
 // preflightDatabaseSchemaCursorsReader reads the beads database's own
-// migration cursors directly over SQL — the authoritative schema signal — by
-// reusing the same connection-acquisition path as
-// preflightDatabaseProjectIDReader and the proxied lane's mature cursor
-// reader (internal/beads/proxyendpoint.ReadCursorReportOverConn).
+// migration cursors directly over SQL — the authoritative schema signal — from
+// the endpoint preflightDatabaseProjectIDReader probes (preflightProbeTarget),
+// with the proxied lane's mature cursor reader
+// (internal/beads/proxyendpoint.ReadCursorReportOverConn).
 func preflightDatabaseSchemaCursorsReader(cityPath string) func(scope string) (contract.PreflightSchemaCursors, bool, error) {
 	return func(scope string) (contract.PreflightSchemaCursors, bool, error) {
 		var report proxyendpoint.CursorReport
-		ok, err := withScopeDoltConn(cityPath, scope, func(ctx context.Context, conn *sql.Conn, _ contract.DoltConnectionTarget) error {
+		target, ok, err := preflightProbeTarget(cityPath, scope)
+		if err != nil || !ok {
+			return contract.PreflightSchemaCursors{}, false, err
+		}
+		ok, err = withDoltTargetConn(target, func(ctx context.Context, conn *sql.Conn, _ contract.DoltConnectionTarget) error {
 			var readErr error
 			report, readErr = proxyendpoint.ReadCursorReportOverConn(ctx, conn)
 			return readErr
@@ -91,23 +97,32 @@ func preflightDatabaseSchemaCursorsReader(cityPath string) func(scope string) (c
 // the dial, the ping, and whatever the caller reads over the connection.
 const scopeDoltConnTimeout = 5 * time.Second
 
-// withScopeDoltConn runs fn over a pinned, pinged connection to the database
-// scope's canonical Dolt target names, on the pooled handle the managed-Dolt
-// open family shares. It reports false, running nothing, for a scope with no
-// direct SQL endpoint to read: a scope config that is not authoritative, or
-// a proxied-server scope, whose proxied lane gates its own schema
-// compatibility (internal/beads.CursorsMatchPinned) before gc ever opens the
-// linked library against it.
+// withScopeDoltConn runs fn over a connection to the database scope's canonical
+// Dolt target names (withDoltTargetConn). It reports false, running nothing,
+// for a scope with no direct SQL endpoint to read: a scope config that is not
+// authoritative, or a proxied-server scope.
 func withScopeDoltConn(cityPath, scope string, fn func(ctx context.Context, conn *sql.Conn, target contract.DoltConnectionTarget) error) (bool, error) {
 	target, ok, err := canonicalScopeDoltTarget(cityPath, scope)
 	if err != nil || !ok {
 		return false, err
 	}
+	return withDoltTargetConn(target, fn)
+}
+
+// withDoltTargetConn runs fn over a pinned, pinged connection to the database
+// target names, on the pooled handle the managed-Dolt open family shares. It
+// reports false, running nothing, for a proxied-server target, whose proxied
+// lane gates its own schema compatibility (internal/beads.CursorsMatchPinned)
+// before gc ever opens the linked library against it.
+func withDoltTargetConn(target contract.DoltConnectionTarget, fn func(ctx context.Context, conn *sql.Conn, target contract.DoltConnectionTarget) error) (bool, error) {
 	if target.DoltMode == "proxied-server" {
 		return false, nil
 	}
 	// Pooled handle owned by internal/doltpool; do not Close.
-	var db *sql.DB
+	var (
+		db  *sql.DB
+		err error
+	)
 	if target.Socket != "" {
 		db, err = managedDoltOpenDatabaseSocket(target.Socket, target.User, target.Database)
 	} else {
@@ -277,9 +292,9 @@ func preflightDatabaseProjectIDReader(cityPath string) func(scope string) (strin
 	}
 }
 
-// preflightProbeTarget returns the Dolt endpoint the identity check reads a
-// scope's project_id from: the scope's canonical target or, where the platform
-// supplies one, the server bd runs for a provider-owned direct scope
+// preflightProbeTarget returns the Dolt endpoint the identity and schema checks
+// read a scope's database from: the scope's canonical target or, where the
+// platform supplies one, the server bd runs for a provider-owned direct scope
 // (providerOwnedDirectProbeTarget). ok is false when there is no endpoint to
 // probe.
 func preflightProbeTarget(cityPath, scope string) (contract.DoltConnectionTarget, bool, error) {
@@ -289,4 +304,27 @@ func preflightProbeTarget(cityPath, scope string) (contract.DoltConnectionTarget
 	}
 	target, ok = providerOwnedDirectProbeTarget(cityPath, scope)
 	return target, ok, nil
+}
+
+// readProviderOwnedDirectServerRecord returns the pid and port of the Dolt server
+// bd recorded in scope's own .beads/dolt-server.pid and .port. It reads the
+// record only; the caller checks that the server it names is live.
+func readProviderOwnedDirectServerRecord(scope string) (int, string, bool) {
+	pidRaw, err := os.ReadFile(filepath.Join(scope, ".beads", "dolt-server.pid"))
+	if err != nil {
+		return 0, "", false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+	if err != nil || pid <= 0 {
+		return 0, "", false
+	}
+	portRaw, err := os.ReadFile(filepath.Join(scope, ".beads", "dolt-server.port"))
+	if err != nil {
+		return 0, "", false
+	}
+	port := strings.TrimSpace(string(portRaw))
+	if value, err := strconv.Atoi(port); err != nil || value <= 0 {
+		return 0, "", false
+	}
+	return pid, port, true
 }

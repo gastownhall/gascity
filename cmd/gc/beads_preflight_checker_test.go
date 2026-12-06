@@ -2,13 +2,20 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
 	"github.com/gastownhall/gascity/internal/config"
 )
@@ -245,4 +252,268 @@ func TestCityAllowSchemaBehindMigrateWithoutConfigInHand(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A bd-owned direct scope is what `gc init --beads-transport direct
+// --beads-target local` and a plain `gc rig add` beside it leave: bd's own
+// .beads/config.yaml, empty, which names no gc endpoint and so resolves as
+// ScopeConfigLegacyMinimal, plus the server bd started, recorded in the
+// scope's .beads/dolt-server.pid and .port. The identity preflight has to probe
+// that server. Without that, the reader answers "could not be confirmed"
+// without dialing anything, and every such scope falls back to the bd CLI
+// under gate=identity_match although its _project_id row matches.
+//
+// The test drives the real reader and resolver over a temp scope. The listener
+// stands in for bd's server: it sends a MySQL greeting and counts the peers
+// that answer it with a handshake response, which only a SQL client does (the
+// resolver's own reachability dial connects and closes). The assertion is that
+// the probe logs in to the endpoint bd recorded, and that it writes nothing.
+func TestPreflightDatabaseProjectIDReaderProbesBdOwnedServer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Windows record checks want a dolt.exe process, which this stand-in is not")
+	}
+	for _, tc := range []struct {
+		name string
+		rig  bool
+	}{
+		{name: "city", rig: false},
+		{name: "rig", rig: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logins atomic.Int32
+			cityPath, scope, port := newBdOwnedDirectScope(t, tc.rig, &logins)
+
+			_, _, _ = preflightDatabaseProjectIDReader(cityPath)(scope)
+
+			if logins.Load() == 0 {
+				t.Fatalf("identity probe never logged in to the server bd recorded at 127.0.0.1:%s for a scope with an empty config.yaml", port)
+			}
+			requireBdConfigsEmpty(t, cityPath, scope)
+		})
+	}
+}
+
+// newBdOwnedDirectScope builds a bd-owned direct scope whose recorded server is
+// a listener in this process that counts SQL logins. The city is the scope
+// unless rig is set. It returns the recorded port.
+func newBdOwnedDirectScope(t *testing.T, rig bool, logins *atomic.Int32) (cityPath, scope, port string) {
+	t.Helper()
+	t.Setenv(contract.ManagedCityHostEnv, "")
+	cityPath = t.TempDir()
+	scope = cityPath
+	if rig {
+		scope = t.TempDir()
+	}
+	writeEmptyBdConfig(t, cityPath)
+	writeEmptyBdConfig(t, scope)
+	writeBdMetadata(t, scope)
+	// The ownership record gc init and gc rig add leave.
+	if err := persistProviderScopeOwnership(cityPath, scope, providerScopeIntent{Transport: "direct", Target: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := markProviderScopeOwnershipReady(cityPath, scope); err != nil {
+		t.Fatal(err)
+	}
+
+	port = listenCountingSQLLogins(t, logins)
+	beadsDir := filepath.Join(scope, ".beads")
+	if err := os.WriteFile(filepath.Join(beadsDir, "dolt-server.pid"), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(beadsDir, "dolt-server.port"), []byte(port), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return cityPath, scope, port
+}
+
+func requireBdConfigsEmpty(t *testing.T, dirs ...string) {
+	t.Helper()
+	for _, dir := range dirs {
+		info, err := os.Stat(filepath.Join(dir, ".beads", "config.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() != 0 {
+			t.Fatalf("%s/.beads/config.yaml was written (%d bytes); the scope must stay bd's", dir, info.Size())
+		}
+	}
+}
+
+// The schema cursor check reads the same database as the identity check, so it
+// has to reach the same server. If it resolves no endpoint for a bd-owned
+// direct scope, the scope passes identity_match and still falls back to the bd
+// CLI under gate=version_compat. The listener never completes the login, so
+// the assertion is the login attempt, not the cursors.
+func TestPreflightDatabaseSchemaCursorsReaderProbesBdOwnedServer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Windows record checks want a dolt.exe process, which this stand-in is not")
+	}
+	for _, tc := range []struct {
+		name string
+		rig  bool
+	}{
+		{name: "city", rig: false},
+		{name: "rig", rig: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logins atomic.Int32
+			cityPath, scope, port := newBdOwnedDirectScope(t, tc.rig, &logins)
+
+			_, _, _ = preflightDatabaseSchemaCursorsReader(cityPath)(scope)
+
+			if logins.Load() == 0 {
+				t.Fatalf("schema probe never logged in to the server bd recorded at 127.0.0.1:%s for a scope with an empty config.yaml", port)
+			}
+			requireBdConfigsEmpty(t, cityPath, scope)
+		})
+	}
+}
+
+// The schema gap notice shares the schema reader's connection helper but is
+// about the databases gc manages. It must not start reading bd's server.
+func TestReadBdScopeSchemaGapLeavesBdOwnedServerAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rig  bool
+	}{
+		{name: "city", rig: false},
+		{name: "rig", rig: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logins atomic.Int32
+			cityPath, scope, _ := newBdOwnedDirectScope(t, tc.rig, &logins)
+
+			_, found, err := readBdScopeSchemaGap(cityPath, bdSchemaScope{label: tc.name, root: scope})
+
+			if !errors.Is(err, errBdSchemaNoEndpoint) || found {
+				t.Fatalf("readBdScopeSchemaGap = found %v, err %v; want errBdSchemaNoEndpoint", found, err)
+			}
+			if got := logins.Load(); got != 0 {
+				t.Fatalf("readBdScopeSchemaGap logged in to bd's server %d times; want 0", got)
+			}
+			requireBdConfigsEmpty(t, cityPath, scope)
+		})
+	}
+}
+
+// Each case takes a scope whose recorded server is probed and breaks one thing.
+func TestProviderOwnedDirectProbeTargetRefusesUnverifiedServer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Windows record checks have their own tests")
+	}
+	recordPID := func(pid func(*testing.T) int) func(*testing.T, string, string) {
+		return func(t *testing.T, _, scope string) {
+			t.Helper()
+			path := filepath.Join(scope, ".beads", "dolt-server.pid")
+			if err := os.WriteFile(path, []byte(strconv.Itoa(pid(t))), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(t *testing.T, cityPath, scope string)
+	}{
+		{name: "ownership record not ready", change: func(t *testing.T, cityPath, _ string) {
+			t.Helper()
+			journal, _, err := loadProviderScopeOwnershipJournal(cityPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for key, entry := range journal.Scopes {
+				entry.State = providerScopeInitializing
+				entry.Intent = providerScopeIntent{Transport: "direct", Target: "local"}
+				journal.Scopes[key] = entry
+			}
+			if err := writeProviderScopeOwnershipJournal(cityPath, journal); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "dead pid", change: recordPID(deadPID)},
+		{name: "port held by another process", change: recordPID(func(*testing.T) int { return os.Getppid() })},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logins atomic.Int32
+			cityPath, scope, port := newBdOwnedDirectScope(t, false, &logins)
+			if target, ok := providerOwnedDirectProbeTarget(cityPath, scope); !ok || target.Port != port {
+				t.Fatalf("before the change: target %+v, ok %v; want ok on port %s", target, ok, port)
+			}
+
+			tc.change(t, cityPath, scope)
+
+			if target, ok := providerOwnedDirectProbeTarget(cityPath, scope); ok {
+				t.Fatalf("providerOwnedDirectProbeTarget accepted %+v", target)
+			}
+		})
+	}
+}
+
+func writeEmptyBdConfig(t *testing.T, scope string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(scope, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scope, ".beads", "config.yaml"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeBdMetadata(t *testing.T, scope string) {
+	t.Helper()
+	meta := `{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"probe","project_id":"00000000-0000-4000-8000-000000000001"}`
+	if err := os.WriteFile(filepath.Join(scope, ".beads", "metadata.json"), []byte(meta), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// listenCountingSQLLogins opens a loopback listener that greets each
+// connection as a MySQL server would and counts the peers that send a
+// handshake response back. It then closes the connection. It returns the port.
+func listenCountingSQLLogins(t *testing.T, logins *atomic.Int32) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close() //nolint:errcheck // test stand-in
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				if _, err := conn.Write(mysqlGreetingPacket()); err != nil {
+					return
+				}
+				buf := make([]byte, 4)
+				if _, err := io.ReadFull(conn, buf); err == nil {
+					logins.Add(1)
+				}
+			}(conn)
+		}
+	}()
+	return strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+}
+
+// mysqlGreetingPacket is a minimal protocol-41 HandshakeV10 packet. It names
+// no auth plugin, so the client answers with its default one.
+func mysqlGreetingPacket() []byte {
+	salt := []byte("abcdefghijklmnopqrst")
+	payload := []byte{0x0a}
+	payload = append(payload, []byte("8.0.33\x00")...)
+	payload = append(payload, 1, 0, 0, 0)
+	payload = append(payload, salt[:8]...)
+	payload = append(payload, 0)
+	payload = append(payload, 0x09, 0xa2) // capability flags, lower half: protocol 4.1 with a 20-byte scramble
+	payload = append(payload, 0x21, 0x02, 0x00)
+	payload = append(payload, 0x00, 0x00) // capability flags, upper half: none
+	payload = append(payload, 0)
+	payload = append(payload, make([]byte, 10)...)
+	payload = append(payload, salt[8:]...)
+	payload = append(payload, 0)
+	n := len(payload)
+	return append([]byte{byte(n), byte(n >> 8), byte(n >> 16), 0}, payload...)
 }
