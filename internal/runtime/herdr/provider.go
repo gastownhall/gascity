@@ -1004,7 +1004,7 @@ func (p *Provider) Capabilities() runtime.ProviderCapabilities {
 		CanReportAttachment: false, // no clean IsAttached query
 		CanReportActivity:   true,  // tracker-backed GetLastActivity (activity.go)
 		CanStream:           true,  // push session-event stream via SubscribeSessionEvents (events.subscribe socket API)
-		CanAttachTTY:        true,  // agent attach
+		CanAttachTTY:        true,  // the full herdr client, focused on the session's tab
 		// Reporting activity must not turn off the stalled-claim nudge
 		// backstop: a swallowed startup paste still has no relaunch/respawn
 		// redelivery path here (Relaunch is deliberately unimplemented —

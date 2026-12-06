@@ -1787,7 +1787,10 @@ func newSessionAttachCmd(stdout, stderr io.Writer) *cobra.Command {
 		Short: "Attach to (or resume) a chat session",
 		Long: `Attach to a running session or resume a suspended one.
 
-If the session is active with a live tmux session, reattaches.
+If the session is active with a live runtime session, reattaches: in
+tmux that is the tmux session; on the herdr provider it focuses the
+session's tab and opens herdr's full UI on this terminal, so mouse
+select, copy and link clicks work.
 If the session is not running while the city's controller runs,
 asks the controller to start it (as "gc session wake" does), waits
 up to --wait-timeout for it to run, then attaches; the runtime is
@@ -1796,7 +1799,7 @@ start it (its agent, rig or city is suspended, for one), attach
 exits non-zero with the reason. A session no configured agent runs
 (a provider session) is one the controller never starts, so it is
 resumed here. With no controller running, a suspended session or
-one whose tmux session died is resumed here using the provider's
+one whose runtime session died is resumed here using the provider's
 resume mechanism (if supported) or restarted.
 
 With --no-start, attach only to a running session: a session that

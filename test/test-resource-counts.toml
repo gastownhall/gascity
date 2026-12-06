@@ -501,7 +501,7 @@ calls = 2
 [[count]]
 path = "cmd/gc/cmd_rig_test.go"
 resource = "http_test_server"
-calls = 6
+calls = 7
 
 [[count]]
 path = "cmd/gc/cmd_rig_test.go"
@@ -1487,6 +1487,11 @@ calls = 1
 path = "cmd/gc/supervisor_systemd_delegate_test.go"
 resource = "http_test_server"
 calls = 3
+
+[[count]]
+path = "cmd/gc/supervisor_systemd_delegate_test.go"
+resource = "subprocess"
+calls = 1
 
 [[count]]
 path = "cmd/gc/supervisor_tmux_sockets_test.go"
@@ -2746,6 +2751,12 @@ medium = 1
 
 [[count]]
 path = "internal/runtime/k8s/pod_prompt_test.go"
+resource = "subprocess"
+calls = 1
+medium = 1
+
+[[count]]
+path = "internal/runtime/k8s/pod_trust_test.go"
 resource = "subprocess"
 calls = 1
 medium = 1

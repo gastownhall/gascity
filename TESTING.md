@@ -1790,6 +1790,7 @@ all-source audit while staying outside untagged and Small debt.
 | Medium owner | `internal/runtime/herdr` package `herdr` | TestServerAliveRejectsStaleSocket: net_listen | ga-cp3hwi | herdr stale-socket liveness regression is a checked Medium stream-listener owner; the Unix stream listener is confined to TestServerAliveRejectsStaleSocket and closed before liveness detection | P0.4c-listener | 2026-12-31 |
 | Medium owner | `internal/runtime/k8s` package `k8s` | TestCredCopyAndClaudeConfigDirShareOneValue: subprocess | ga-dwj6o3el | credential copy and the adapter config pin share one destination through the emitted shell; one lexical CommandContext executes the generated entrypoint with private fake tools and owned path remapping; cp only records its destination and base64/su stop before launcher writes, with no live Secret or inherited environment | retain the real shell expansion boundary across default, dynamic, explicit and numeric-user HOME shapes | 2026-12-31 |
 | Medium owner | `internal/runtime/k8s` package `k8s` | TestDynamicUserWrapperPreservesCommand: subprocess | ga-cp3hwi | Kubernetes launch-command transport regression is a checked Medium subprocess owner; the /bin/sh executions are confined to TestDynamicUserWrapperPreservesCommand; test-owned su and tmux scripts receive a private PATH and temporary files, so a real shell verifies the decoded command reaches tmux as one argument | P0.4b | 2026-12-31 |
+| Medium owner | `internal/runtime/k8s` package `k8s` | TestPodClaudeTrustBeforeLaunch: subprocess | ga-61pa5gih.6 | pod trust preparation is a checked Medium shell and provider-state composition owner; only TestPodClaudeTrustBeforeLaunch starts shells; test-owned provider and tmux doubles observe actual work directories in private HOME, config and mount paths, with no real provider or Kubernetes process | retained shell/provider-state boundary | 2026-12-31 |
 | Medium owner | `internal/runtime/tmux` package `tmux` | TestMain: environment, tmux | ga-cp3hwi | runtime tmux TestMain is the checked Medium owner for isolated tmux process and socket cleanup; only declared environment and tmux calls lexically inside TestMain leave Small debt | P0.4c-tmux | 2026-12-31 |
 | Medium owner | `internal/session/sessiontest` package `sessiontest_test` | TestNoCityRefusalWithoutTheGateExits: subprocess | ga-cp3hwi | the no-city gate's unarmed self-test is a checked Medium subprocess owner; the probe process is confined to TestNoCityRefusalWithoutTheGateExits, which re-execs the test binary on its own probe: a refusal in a binary that does not run the gate exits that binary, so only a real child run shows it failing before its test can pass | P0.4b | 2026-12-31 |
 | Medium owner | `internal/session` package `session` | TestNoCityGateFailsTheRun: subprocess | ga-cp3hwi | the no-city gate's self-test is a checked Medium subprocess owner; the probe processes are confined to TestNoCityGateFailsTheRun, which re-execs the test binary on its own probe: the gate decides the exit code of a whole test binary after its last test, so only a real child run shows an undeclared refusal failing a run whose tests all pass | P0.4b | 2026-12-31 |
@@ -1889,6 +1890,19 @@ merge conflict:
 A ledger that still carries a leftover per-row count from before policy version
 3 fails to parse with a message naming the key. Delete the key and regenerate;
 the count it held now lives in the counts file.
+
+Every pull request gets a census growth report, produced by
+`scripts/census-growth.go` from the base and head copies of the counts file and
+`test/test-resources.toml` and written to the job summary (same-repo pull
+requests also get one updatable comment). For each counted policy row it shows
+the aggregate and Small calls and files before and after, then the changed
+records, and labels a decrease matched by an equal increase of the same resource
+elsewhere as moved. **GROWTH** means a figure increased or a record was added;
+**POLICY-ROW** means any policy row was added, removed or changed, including
+`expires` and `owner_bead`, which the counts do not cover. The workflow is
+report-only: it never fails a run for growth and decides nothing. To make it blocking, add
+`--enforce` to the command in `.github/workflows/census-growth.yml`; a maintainer
+then clears a flagged pull request with the `ledger-growth-approved` label.
 
 ## Five test categories, clear boundaries
 
@@ -2057,6 +2071,21 @@ path/text exclusions from `.golangci.yml`; keep the two in step while the
 macOS job still runs golangci-lint. `unused` and `unparam` report only from
 compile units that include test files, because golangci-lint analyzes a tested
 package together with its tests; see `tools/nogo/analyzers/internal/testunit`.
+
+The analyzer modules in `tools/nogo/go.mod` equal what the golangci-lint
+release pinned in the Makefile (`GOLANGCI_LINT_VERSION`) compiles in. The
+bundle record `tools/nogo/golangci-lint-bundle.txt` lists those versions,
+including gofumpt's, which `MODULE.bazel` pins. It is generated, never edited
+by hand, and covers the pinned version only. `TestAnalyzerPinsMatchGolangciLintBundle`
+(`tools/nogo/bundle_test.go`) reads the record, the Makefile, `go.mod` and
+`MODULE.bazel` offline and fails on every disagreement, naming the file to
+edit; there is no waiver list. When Renovate or a person bumps
+`GOLANGCI_LINT_VERSION`, run `scripts/nogo-bundle-record.sh` to rewrite the
+record and print the `go mod edit` and `MODULE.bazel` edits it implies, apply
+them (then `go mod tidy` in `tools/nogo`), and fix what the newer analyzers
+now report. A reviewer re-derives the record online with
+`scripts/nogo-bundle-record.sh --check`. That script needs the network, so run
+it by hand and never under `bazel test`.
 
 `make test-ci-policy` runs the focused lint-placement and formatting-scope
 contracts. A self-binding test in the CI policy package rejects any Makefile
