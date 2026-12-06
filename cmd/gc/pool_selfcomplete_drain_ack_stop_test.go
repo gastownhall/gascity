@@ -191,10 +191,14 @@ func TestPoolSeatSelfCompleteDrainAckStopsACPRuntimeBehindAutoRouter(t *testing.
 			tracker := &asyncStartTracker{}
 			clk := &clock.Fake{Time: now}
 			var out strings.Builder
+			closedWhileRunning := false
 			for tick := 0; tick < 6; tick++ {
 				drainAckRewakeTick(t, cityPath, cfg, sp, store, dops, dt, tracker, clk, &out)
 				settleAsyncDrainAckStops(t, &tracker)
 				dumpDrainAckRewakeState(t, store, acpFake, tick)
+				if got, err := store.Get(seat.ID); err == nil && got.Status == "closed" && acpFake.IsRunning(name) {
+					closedWhileRunning = true
+				}
 				clk.Advance(30 * time.Second)
 			}
 
@@ -218,6 +222,9 @@ func TestPoolSeatSelfCompleteDrainAckStopsACPRuntimeBehindAutoRouter(t *testing.
 				if got.Status != "closed" {
 					t.Errorf("pool seat bead %s status=%s state=%s, want closed (slot released)", seat.ID, got.Status, got.Metadata["state"])
 				}
+			}
+			if closedWhileRunning {
+				t.Errorf("pool seat bead %s closed on a tick where the ACP leg still reported %s running\n%s", seat.ID, name, out.String())
 			}
 		})
 	}
