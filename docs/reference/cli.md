@@ -2939,6 +2939,13 @@ Use --to as an alternative to the positional &lt;to&gt; argument.
 Use -s/--subject for the summary line and -m/--message for the body text.
 Use --all to broadcast to all live sessions (excluding sender and "human").
 
+After sending to one session address, gc mail send reads the persisted state
+of the session that owns the address. When that state does not claim a live
+runtime (for example asleep or suspended), or no open session owns the
+address, it warns on stderr, names the sessions of the same template whose
+state does, and still exits 0. With --json the result carries a "recipient"
+object with the owning session's ID, state, liveness and those live siblings.
+
 Use --dedup &lt;key&gt; for repeating notifications (patrol and cooldown orders
 that re-detect the same condition every run): the send is suppressed while
 a previous message with the same key is still live (un-archived) in the same

@@ -13,6 +13,28 @@
         "reply_to": { "type": "string" }
       },
       "additionalProperties": false
+    },
+    "recipient_session": {
+      "type": "object",
+      "required": ["session_id", "session_name", "address", "state"],
+      "properties": {
+        "session_id": { "type": "string", "minLength": 1 },
+        "session_name": { "type": "string" },
+        "address": { "type": "string", "minLength": 1 },
+        "state": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "recipient": {
+      "type": "object",
+      "required": ["session_id", "state", "live", "live_siblings"],
+      "properties": {
+        "session_id": { "type": "string" },
+        "state": { "type": "string" },
+        "live": { "type": "boolean" },
+        "live_siblings": { "type": "array", "items": { "$ref": "#/$defs/recipient_session" } }
+      },
+      "additionalProperties": false
     }
   },
   "type": "object",
@@ -27,7 +49,8 @@
     "messages": { "type": "array", "items": { "$ref": "#/$defs/message" } },
     "count": { "type": "integer", "minimum": 0 },
     "notified": { "type": "boolean" },
-    "notify_op_ids": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+    "notify_op_ids": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "recipient": { "$ref": "#/$defs/recipient" }
   },
   "additionalProperties": true
 }

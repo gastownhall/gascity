@@ -86,6 +86,9 @@ type mailActionResult struct {
 	// was recorded (DES-O0API §8.4).
 	NotifyOpIDs []string `json:"notify_op_ids,omitempty"`
 	DryRun      bool     `json:"dry_run,omitempty"`
+	// Recipient reports the state of the session owning a single-recipient
+	// send's address; it is absent when the lookup was not made or failed.
+	Recipient *mailRecipientReport `json:"recipient,omitempty"`
 }
 
 type mailMessageSummary struct {
@@ -1886,6 +1889,13 @@ Use --to as an alternative to the positional <to> argument.
 Use -s/--subject for the summary line and -m/--message for the body text.
 Use --all to broadcast to all live sessions (excluding sender and "human").
 
+After sending to one session address, gc mail send reads the persisted state
+of the session that owns the address. When that state does not claim a live
+runtime (for example asleep or suspended), or no open session owns the
+address, it warns on stderr, names the sessions of the same template whose
+state does, and still exits 0. With --json the result carries a "recipient"
+object with the owning session's ID, state, liveness and those live siblings.
+
 Use --dedup <key> for repeating notifications (patrol and cooldown orders
 that re-detect the same condition every run): the send is suppressed while
 a previous message with the same key is still live (un-archived) in the same
@@ -2291,8 +2301,12 @@ func cmdMailSendJSON(args []string, notify bool, all bool, from string, to strin
 		return doMailSendAllJSON(mp, rec, validRecipients, sender, args, nf, jsonOut, stdout, stderr)
 	}
 
+	var describe mailRecipientDescriber
+	if store != nil && len(args) > 0 && args[0] != "human" {
+		describe = mailRecipientDescriberFor(sessionFrontDoor(sessStore))
+	}
 	rec := openCityRecorder(stderr)
-	return doMailSendJSON(mp, rec, validRecipients, sender, args, nf, dedupKey, jsonOut, stdout, stderr)
+	return doMailSendJSONWithRecipient(mp, rec, validRecipients, sender, args, nf, describe, dedupKey, jsonOut, stdout, stderr)
 }
 
 // doMailSend creates a message addressed to a recipient. args is [to, subject, body]
@@ -2307,6 +2321,14 @@ func doMailSend(mp mail.Provider, rec events.Recorder, validRecipients map[strin
 // capability; providers without it fall back to a plain send (fail-open, since
 // a duplicate notification beats a silently dropped one).
 func doMailSendJSON(mp mail.Provider, rec events.Recorder, validRecipients map[string]bool, sender string, args []string, nudgeFn nudgeFunc, dedupKey string, jsonOut bool, stdout, stderr io.Writer) int {
+	return doMailSendJSONWithRecipient(mp, rec, validRecipients, sender, args, nudgeFn, nil, dedupKey, jsonOut, stdout, stderr)
+}
+
+// doMailSendJSONWithRecipient is doMailSendJSON with the recipient report
+// exposed. When describe is non-nil, a send that created a message (not one
+// dedup suppressed) to a recipient other than "human" looks up the session
+// owning the address after the notify attempt and reports its state.
+func doMailSendJSONWithRecipient(mp mail.Provider, rec events.Recorder, validRecipients map[string]bool, sender string, args []string, nudgeFn nudgeFunc, describe mailRecipientDescriber, dedupKey string, jsonOut bool, stdout, stderr io.Writer) int {
 	if len(args) < 2 {
 		fmt.Fprintln(stderr, "gc mail send: usage: gc mail send <to> <body>  OR  gc mail send <to> -s <subject> [-m <body>]") //nolint:errcheck // best-effort stderr
 		return 1
@@ -2373,17 +2395,24 @@ func doMailSendJSON(mp mail.Provider, rec events.Recorder, validRecipients map[s
 	// Nudge recipient if requested and recipient is not human.
 	notified := false
 	var notifyOps []string
+	notifyOutcome := mailNotifyNotRequested
 	if nudgeFn != nil && to != "human" {
 		if opID, err := nudgeFn(to, m.ID); err != nil {
 			fmt.Fprintf(stderr, "gc mail send: nudge failed: %v\n", err) //nolint:errcheck // best-effort stderr
+			notifyOutcome = mailNotifyFailed
 		} else {
 			notified = true
 			notifyOps = appendNotifyOp(notifyOps, opID)
+			notifyOutcome = mailNotifyRecorded
 		}
+	}
+	var recipient *mailRecipientReport
+	if describe != nil && to != "human" {
+		recipient = reportMailRecipient(describe, to, notifyOutcome, stderr)
 	}
 	if jsonOut {
 		summary := summarizeMailMessage(m)
-		return writeCLIJSONLineOrExit(stdout, stderr, "gc mail send", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.send", Action: "send", ID: m.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1), Notified: notified, NotifyOpIDs: notifyOps})
+		return writeCLIJSONLineOrExit(stdout, stderr, "gc mail send", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.send", Action: "send", ID: m.ID, Message: &summary, Messages: []mailMessageSummary{summary}, Count: intRef(1), Notified: notified, NotifyOpIDs: notifyOps, Recipient: recipient})
 	}
 	return 0
 }
