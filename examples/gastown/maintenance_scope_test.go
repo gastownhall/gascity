@@ -962,7 +962,7 @@ func TestJsonlExportArchivesEveryScopeInBdExportFormat(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(f.read(t, f.gcLog), "bd --city "+f.cityDir+" --rig api export --all -o ") {
+	if !strings.Contains(f.read(t, f.gcLog), "bd --city "+f.cityDir+" --rig api export --all --durable-plane -o ") {
 		t.Fatalf("jsonl-export did not export the rig through gc bd:\n%s", f.read(t, f.gcLog))
 	}
 }

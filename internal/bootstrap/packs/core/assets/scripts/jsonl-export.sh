@@ -48,6 +48,10 @@ MAX_PUSH_FAILURES="${GC_JSONL_MAX_PUSH_FAILURES:-3}"
 PUSH_RETRY_DELAY_MIN="${GC_JSONL_PUSH_RETRY_DELAY_MIN:-1}"
 PUSH_RETRY_DELAY_SPAN="${GC_JSONL_PUSH_RETRY_DELAY_SPAN:-4}"
 SCRUB="${GC_JSONL_SCRUB:-true}"
+# bd's plane selector for `bd export`: list only the issues table, so bd never
+# lists the wisps plane or loads relations for the transient records the
+# archive drops. bd's flag name, not an operator knob.
+EXPORT_PLANE_FLAG="--durable-plane"
 ARCHIVE_REPO="${GC_JSONL_ARCHIVE_REPO:-$PACK_STATE_DIR/jsonl-archive}"
 # Re-log the archive mode at least this often (seconds) even without a mode
 # transition, so operators who missed the first line still see the current
@@ -1183,7 +1187,7 @@ export_scope() {
 
     # Step 1: gc bd export of the whole scope (read-only; one consistent snapshot).
     raw_tmp=$(mktemp "$db_dir/export.jsonl.tmp.XXXXXX")
-    if ! out=$(scope_bd export --all -o "$raw_tmp" 2>&1); then
+    if ! out=$(scope_bd export --all "$EXPORT_PLANE_FLAG" -o "$raw_tmp" 2>&1); then
         echo "jsonl-export: gc bd export failed for $SCOPE_LABEL ($DB): $out" >&2
         rm -f "$raw_tmp"
         discard_failed_db_outputs "$DB"
