@@ -8119,8 +8119,10 @@ const maintenanceBdAppliedIDsJSON = `    if [ -n "${BD_CLOSE_FAIL:-}" ]; then
 //     (a stub, or a real dolt sql-server at GC_DOLT_HOST/GC_DOLT_PORT in the
 //     dolt_integration tests), which plays the scope's store, so the
 //     store-content fixtures read the exact queries the scripts send through bd;
-//   - serves `export --all -o FILE` from the same store, converting the
-//     stub's issues rows into bd export JSONL (one record per line);
+//   - serves `export --all [--durable-plane] -o FILE` from the same store,
+//     converting the stub's issues rows into bd export JSONL (one record per
+//     line); with --durable-plane it drops the ephemeral and wisp-plane rows
+//     itself, the way bd's plane selector lists no wisps-table row;
 //   - refuses scopes listed in FAKE_NOT_BD_SCOPES the way gc refuses a
 //     non-bd beads provider, and rigs listed in FAKE_UNBOUND_SCOPES
 //     ("rig:api") the way gc refuses a rig with no path binding;
@@ -8251,16 +8253,25 @@ if [ "${1:-}" = "bd" ]; then
       ;;
     export)
       fake_out=""
+      fake_durable=0
       while [ $# -gt 0 ]; do
         if [ "$1" = "-o" ]; then
           fake_out="$2"
           shift
+        elif [ "$1" = "--durable-plane" ]; then
+          fake_durable=1
         fi
         shift
       done
       fake_payload=$(DOLT_CLI_PASSWORD="${GC_DOLT_PASSWORD:-}" dolt --host "${GC_DOLT_HOST:-127.0.0.1}" --port "${GC_DOLT_PORT:-3307}" --user "${GC_DOLT_USER:-root}" --no-tls sql -r json -q "SELECT * FROM \` + "`" + `$fake_db\` + "`" + `.issues") || exit 1
       if [ -z "$fake_payload" ]; then
         : > "$fake_out"
+      elif [ "$fake_durable" -eq 1 ]; then
+        # What bd's plane selector does: it lists no wisps-table row, so the
+        # ephemeral and wisp-plane rows never reach the export stream.
+        if ! printf '%s\n' "$fake_payload" | jq -c '(.rows // [])[] | select(((.ephemeral // false) | not) and ((.wisp_plane // false) | not))' > "$fake_out" 2>/dev/null; then
+          printf '%s\n' "$fake_payload" > "$fake_out"
+        fi
       elif ! printf '%s\n' "$fake_payload" | jq -c '(.rows // [])[]' > "$fake_out" 2>/dev/null; then
         printf '%s\n' "$fake_payload" > "$fake_out"
       fi
@@ -9211,7 +9222,11 @@ func TestJsonlExportScrubTrueFiltersRowsWithoutDroppingWholePayload(t *testing.T
 // templates and roles) and adds the durable-plane selector, so bd never lists
 // the transient population — nor loads its labels, comments and dependencies —
 // that select_archived_records discards afterwards. The city scope and a rig
-// scope both go through the same call.
+// scope both go through the same call, and both snapshot files of both scopes
+// still hold every durable record class — the task, the template, the role
+// bead and the memory line — and none of the transient rows, with the fake bd
+// already dropping the transient rows the way the plane selector makes the
+// real one drop them.
 func TestJsonlExportAsksBdForTheDurablePlaneOnly(t *testing.T) {
 	cityDir := t.TempDir()
 	binDir := t.TempDir()
@@ -9223,6 +9238,8 @@ func TestJsonlExportAsksBdForTheDurablePlaneOnly(t *testing.T) {
 	rows := []string{
 		`{"id":"prod-1","title":"durable task","issue_type":"task"}`,
 		`{"id":"prod-tmpl","title":"durable template","issue_type":"task","is_template":true}`,
+		`{"id":"prod-role","title":"operator role","issue_type":"role"}`,
+		`{"_type":"memory","id":"prod-memory","title":"city memory"}`,
 	}
 	for i := 1; i <= 5; i++ {
 		rows = append(rows,
@@ -9264,6 +9281,34 @@ func TestJsonlExportAsksBdForTheDurablePlaneOnly(t *testing.T) {
 	}
 	if rigCalls != 1 {
 		t.Fatalf("expected the rig scope's export call to carry the selector too, got %d rig export calls:\n%s", rigCalls, gcData)
+	}
+
+	durableIDs := []string{`"id":"prod-1"`, `"id":"prod-tmpl"`, `"id":"prod-role"`, `"id":"prod-memory"`}
+	for _, db := range []string{"beads", "rigdb"} {
+		for _, path := range []string{
+			filepath.Join(archiveRepo, db, "issues.jsonl"),
+			filepath.Join(archiveRepo, db+".jsonl"),
+		} {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("ReadFile(%s): %v", path, err)
+			}
+			if got := strings.Count(string(data), "\n"); got != len(durableIDs) {
+				t.Fatalf("%s holds %d records, want exactly the %d durable ones:\n%s", path, got, len(durableIDs), data)
+			}
+			for _, want := range durableIDs {
+				if !strings.Contains(string(data), want) {
+					t.Fatalf("%s lost durable record %s:\n%s", path, want, data)
+				}
+			}
+			for i := 1; i <= 5; i++ {
+				for _, transient := range []string{fmt.Sprintf(`"id":"wisp-%d"`, i), fmt.Sprintf(`"id":"plane-%d"`, i)} {
+					if strings.Contains(string(data), transient) {
+						t.Fatalf("%s archived transient record %s:\n%s", path, transient, data)
+					}
+				}
+			}
+		}
 	}
 }
 
