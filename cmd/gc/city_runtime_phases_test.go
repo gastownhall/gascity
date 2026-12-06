@@ -428,6 +428,7 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"controller.tick.phase auto_suspend_chat_sessions",
 				"controller.tick.phase process_convergence_requests",
 				"controller.tick.phase convergence_tick",
+				"controller.tick.phase bd_read_counts",
 			},
 			wantStore: []string{
 				"List status=open type=session label= metadata= include_closed=false live=false",
@@ -456,8 +457,6 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"SetMetadataBatch gc-1 effective_sleep_after_idle,requested_sleep_after_idle,sleep_capability,sleep_policy_source",
 				"Get gc-1",
 				"Get gc-1",
-				"List status=open type=session label= metadata= include_closed=false live=false",
-				"List status=open type= label=gc:session metadata= include_closed=false live=false",
 				"List status=open type= label=session:gc-1 metadata= include_closed=false live=false",
 				"List status= type=session label= metadata= include_closed=false live=false",
 				"List status= type= label=gc:session metadata= include_closed=false live=false",
@@ -521,6 +520,7 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"controller.tick.phase workspace_service_tick",
 				"controller.tick.phase process_convergence_requests",
 				"controller.tick.phase convergence_tick",
+				"controller.tick.phase bd_read_counts",
 			},
 			wantStore: []string{
 				"List status=open type=session label= metadata= include_closed=false live=false",
@@ -547,8 +547,6 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"SetMetadataBatch gc-1 effective_sleep_after_idle,requested_sleep_after_idle,sleep_capability,sleep_policy_source",
 				"Get gc-1",
 				"Get gc-1",
-				"List status=open type=session label= metadata= include_closed=false live=false",
-				"List status=open type= label=gc:session metadata= include_closed=false live=false",
 				"List status=open type= label=session:gc-1 metadata= include_closed=false live=false",
 				"List status= type=session label= metadata= include_closed=false live=false",
 				"List status= type= label=gc:session metadata= include_closed=false live=false",
@@ -729,6 +727,12 @@ func TestCityRuntimeTickCancelledMidPassAborts(t *testing.T) {
 			runFixtureTickCtx(ctx, cr, tc.trigger)
 			records := closeTrace(t, cr)
 			ops := operationRecords(records)
+			// The interval summary flushes on abort too. It is telemetry, not
+			// another executed phase after the cancellation boundary.
+			if len(ops) == 0 || ops[len(ops)-1] != "controller.tick.phase bd_read_counts" {
+				t.Fatalf("canceled tick did not flush its read-count summary: %v", ops)
+			}
+			ops = ops[:len(ops)-1]
 			if len(ops) == 0 || ops[len(ops)-1] != tc.lastRecord {
 				t.Errorf("a canceled tick recorded past the phase that stopped it, want last %q:\n\t%s", tc.lastRecord, strings.Join(ops, "\n\t"))
 			}
