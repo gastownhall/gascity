@@ -39,7 +39,7 @@ const (
 	planClarify   = "mc-3oj8r"
 	planDecompose = "mc-2fhfx"
 	planDecision  = "mc-rpte74"
-	planGate      = "mc-gate1"
+	planGateBead  = "mc-gate1"
 	noReminder    = "<none>"
 )
 
@@ -153,7 +153,7 @@ func assertStepReminder(t *testing.T, p *planBreakdown, want string) {
 			rec = beadstest.NewOpRecordingStore(work)
 			work, graph = rec, rec
 		}
-		got, err := resolveActiveWispStep(work, graph, planIdentities)
+		got, err := resolveActiveWispStep(work, testStores(work, graph), planIdentities)
 		if err != nil {
 			t.Fatalf("split=%v: resolveActiveWispStep: %v", split, err)
 		}
@@ -296,8 +296,8 @@ func TestStepReminderEntryStepIsTheFirstUnblockedStep(t *testing.T) {
 func TestStepReminderNamesNoStepWhileEveryOpenStepIsBlocked(t *testing.T) {
 	p := newPlanBreakdown()
 	p.claim(t, planRoot)
-	p.graph = append(p.graph, beads.Bead{ID: planGate, Title: "DP1 decision gate", Type: "gate", Status: "open", CreatedAt: time.Date(2026, 10, 9, 19, 44, 3, 0, time.UTC)})
-	p.graphDeps = append(p.graphDeps, beads.Dep{IssueID: planIntake, DependsOnID: planGate, Type: "blocks"})
+	p.graph = append(p.graph, beads.Bead{ID: planGateBead, Title: "DP1 decision gate", Type: "gate", Status: "open", CreatedAt: time.Date(2026, 10, 9, 19, 44, 3, 0, time.UTC)})
+	p.graphDeps = append(p.graphDeps, beads.Dep{IssueID: planIntake, DependsOnID: planGateBead, Type: "blocks"})
 	assertStepReminder(t, p, noReminder)
 }
 
@@ -309,7 +309,7 @@ func TestStepReminderReadsEntryStepEdgesInOneBatch(t *testing.T) {
 	p.row(t, planIntake).Status = "closed"
 	store, _ := p.stores(false)
 	rec := beadstest.NewOpRecordingStore(store)
-	got, err := resolveActiveWispStep(rec, rec, planIdentities)
+	got, err := resolveActiveWispStep(rec, testStores(rec, rec), planIdentities)
 	if err != nil {
 		t.Fatalf("resolveActiveWispStep: %v", err)
 	}
@@ -382,7 +382,7 @@ func assertStepReminderOver(t *testing.T, p *planBreakdown, wrap func(beads.Stor
 		} else {
 			graph = work
 		}
-		got, err := resolveActiveWispStep(work, graph, planIdentities)
+		got, err := resolveActiveWispStep(work, testStores(work, graph), planIdentities)
 		if err != nil {
 			t.Fatalf("split=%v: resolveActiveWispStep: %v", split, err)
 		}
@@ -429,10 +429,10 @@ func TestStepReminderTreatsABlockerItCannotReadAsUnsatisfied(t *testing.T) {
 		{name: "routed bead before the claim", blocker: planBlocker, reach: func(t *testing.T, p *planBreakdown) {
 			p.row(t, planBlocker).Status = "closed"
 		}},
-		{name: "claimed molecule root", blocker: planGate, reach: func(t *testing.T, p *planBreakdown) {
+		{name: "claimed molecule root", blocker: planGateBead, reach: func(t *testing.T, p *planBreakdown) {
 			p.claim(t, planRoot)
-			p.graph = append(p.graph, beads.Bead{ID: planGate, Title: "DP1 decision gate", Type: "gate", Status: "closed", CreatedAt: time.Date(2026, 10, 9, 19, 44, 3, 0, time.UTC)})
-			p.graphDeps = append(p.graphDeps, beads.Dep{IssueID: planIntake, DependsOnID: planGate, Type: "blocks"})
+			p.graph = append(p.graph, beads.Bead{ID: planGateBead, Title: "DP1 decision gate", Type: "gate", Status: "closed", CreatedAt: time.Date(2026, 10, 9, 19, 44, 3, 0, time.UTC)})
+			p.graphDeps = append(p.graphDeps, beads.Dep{IssueID: planIntake, DependsOnID: planGateBead, Type: "blocks"})
 		}},
 	}
 	for _, path := range paths {
