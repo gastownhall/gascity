@@ -2007,6 +2007,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	// residual. Same underlying store, so every session bead write is
 	// byte-identical.
 	sessFront := sessionpkg.NewStore(sessStore)
+	// The wake loop's startup-health episode reads, served from one store read
+	// per call and taken lazily at the first down candidate. Local to this call
+	// on purpose: the next tick must see the episodes the commit phase writes.
+	episodeIndex := newStartupHealthEpisodeIndex(sessFront)
 	// Every tick counts as a cycle, including ticks aborted by context
 	// cancellation after real work (e.g. starts) already executed — the
 	// counter means "cycles", not "cycles that ran to completion". started
@@ -4850,9 +4854,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			if sessionIsQuarantinedInfo(info, clk) {
 				continue // crash-loop protection
 			}
-			// LoadStartupHealthEpisode returns the zero episode alongside an
+			// lookup answers from the tick's one batch read and, like
+			// LoadStartupHealthEpisode, returns the zero episode alongside an
 			// error, so the hold check below is a no-op on the fail-open path.
-			startupEpisode, startupEpisodeErr := sessFront.LoadStartupHealthEpisode(startupHealthEpisodeKey(info, name))
+			startupEpisode, startupEpisodeErr := episodeIndex.lookup(startupHealthEpisodeKey(info, name))
 			if startupEpisodeErr != nil {
 				// Fail open: proceed as if no quarantine episode exists rather
 				// than block every session start on a transient store-read
