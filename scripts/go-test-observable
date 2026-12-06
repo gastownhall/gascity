@@ -304,14 +304,16 @@ print_progress() {
   # So the last few output lines of each (package, test) are kept until that
   # test's terminal event and printed on its skip line, each capped and joined
   # onto one line. Go's own "=== RUN" and "--- SKIP:" markers are not reasons,
-  # and a skip with no text prints no reason.
+  # and a skip with no text prints no reason. jq never reclaims the slots of a
+  # deleted key, and every copy of the state copies the whole slot table, so the
+  # state is rebuilt every 64 finished tests to keep a long log linear.
   jq -rn '
       def reason_lines:
         (.Output // "") | split("\n")[]
         | gsub("\r"; "") | gsub("^\\s+|\\s+$"; "")
         | select(. != "" and (startswith("=== ") | not) and (startswith("--- ") | not))
         | if length > 240 then .[:240] + "..." else . end;
-      foreach inputs as $e ({m: {}, line: null};
+      foreach inputs as $e ({m: {}, line: null, d: 0};
         ("\($e.Package // "")|\($e.Test // "")") as $k
         | .line = null
         | if $e.Action == "output" and $e.Test != null then
@@ -319,6 +321,7 @@ print_progress() {
           else . end
         | if $e.Test != null and ($e.Action == "pass" or $e.Action == "fail" or $e.Action == "skip") then
             (.m[$k] // []) as $reason | del(.m[$k])
+            | .d += 1 | if .d >= 64 then .m |= (to_entries | from_entries) | .d = 0 else . end
             | if $e.Action == "skip" and ($reason | length) > 0 then
                 .line = "\($e.Time // "") skip \($e.Test) (reason: \($reason | join(" | ")))"
               else . end
