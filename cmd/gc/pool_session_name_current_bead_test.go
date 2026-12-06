@@ -964,3 +964,144 @@ func TestReleaseOrphanedPoolAssignments_HandedOffPointerKeepsUntilTheRowMovesOn(
 		t.Fatalf("Y = status %q assignee %q, want in_progress/%s", got.Status, got.Assignee, row.ID)
 	}
 }
+
+// #6362 through the production decode: the claim names a closed, drained
+// pool predecessor by its session bead ID, and a replacement session bead of
+// the same agent reports the claimed bead as its currently_processing_bead_id
+// without holding a claim of its own. The rows reach the sweep through
+// loadSessionBeadSnapshot, so each case is a shape a stored bead decodes to,
+// not a hand-built session.Info. Only a replacement whose stored state
+// projects to awake keeps the claim, in the flat and the store-ref-aware
+// sweep alike.
+func TestReleaseOrphanedPoolAssignments_DecodedPoolReplacementCurrentBead(t *testing.T) {
+	cases := []struct {
+		name        string
+		state       session.State
+		sleepReason string
+		keep        bool
+	}{
+		{name: "awake", state: session.StateAwake, keep: true},
+		{name: "active", state: session.StateActive, keep: true},
+	}
+	sweeps := []struct {
+		name string
+		refs []string
+	}{
+		{name: "flat", refs: nil},
+		{name: "store-ref aware", refs: []string{""}},
+	}
+	for _, tc := range cases {
+		for _, sw := range sweeps {
+			t.Run(tc.name+" "+sw.name, func(t *testing.T) {
+				store := beads.NewMemStore()
+				predecessor, err := store.Create(beads.Bead{
+					Title:  "drained predecessor session",
+					Type:   sessionBeadType,
+					Status: "open",
+					Metadata: map[string]string{
+						"template":             "worker",
+						"session_name":         "worker-mc-predecessor",
+						"state":                string(session.StateAsleep),
+						"sleep_reason":         "drained",
+						"session_origin":       "ephemeral",
+						poolManagedMetadataKey: boolMetadata(true),
+						"pool_slot":            "1",
+					},
+				})
+				if err != nil {
+					t.Fatalf("create predecessor session: %v", err)
+				}
+				if err := store.Close(predecessor.ID); err != nil {
+					t.Fatalf("close predecessor session: %v", err)
+				}
+
+				work, err := store.Create(beads.Bead{
+					Title:    "work the replacement continued",
+					Assignee: predecessor.ID,
+					Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+				})
+				if err != nil {
+					t.Fatalf("create work: %v", err)
+				}
+				inProgress := "in_progress"
+				if err := store.Update(work.ID, beads.UpdateOpts{Status: &inProgress}); err != nil {
+					t.Fatalf("set work in_progress: %v", err)
+				}
+				work, err = store.Get(work.ID)
+				if err != nil {
+					t.Fatalf("re-read work: %v", err)
+				}
+
+				replacementMeta := map[string]string{
+					"template":               "worker",
+					"session_name":           "worker-mc-replacement",
+					"state":                  string(tc.state),
+					"session_origin":         "ephemeral",
+					poolManagedMetadataKey:   boolMetadata(true),
+					"pool_slot":              "2",
+					session.CurrentBeadIDKey: work.ID,
+				}
+				if tc.sleepReason != "" {
+					replacementMeta["sleep_reason"] = tc.sleepReason
+				}
+				replacement, err := store.Create(beads.Bead{
+					Title:    "replacement session",
+					Type:     sessionBeadType,
+					Status:   "open",
+					Metadata: replacementMeta,
+				})
+				if err != nil {
+					t.Fatalf("create replacement session: %v", err)
+				}
+
+				snapshot, err := loadSessionBeadSnapshot(store)
+				if err != nil {
+					t.Fatalf("load session snapshot: %v", err)
+				}
+				infos := snapshot.OpenInfos()
+				if len(infos) != 1 || infos[0].ID != replacement.ID || infos[0].CurrentlyProcessingBeadID != work.ID {
+					t.Fatalf("open rows = %+v, want only the replacement %s reporting %s", infos, replacement.ID, work.ID)
+				}
+
+				var logs bytes.Buffer
+				restore := captureLogOutput(&logs)
+				released := releaseOrphanedPoolAssignments(
+					store, beads.SessionStore{Store: store}, testPoolReleaseConfig(), "", infos,
+					[]beads.Bead{work}, []beads.Store{store}, sw.refs, nil,
+					nil, nil, &deadAssigneeKeepLog{},
+				)
+				restore()
+
+				got, err := store.Get(work.ID)
+				if err != nil {
+					t.Fatalf("re-read work: %v", err)
+				}
+				if tc.keep {
+					if len(released) != 0 {
+						t.Fatalf("released %v, want the claim on %s kept for the awake replacement", released, work.ID)
+					}
+					if got.Status != "in_progress" || got.Assignee != predecessor.ID {
+						t.Fatalf("work = status %q assignee %q, want in_progress/%s", got.Status, got.Assignee, predecessor.ID)
+					}
+					if !maps.Equal(work.Metadata, got.Metadata) {
+						t.Fatalf("claim metadata rewritten: got %v, want %v", got.Metadata, work.Metadata)
+					}
+					keeps := currentBeadKeepLines(logs.String(), work.ID)
+					if len(keeps) != 1 || !strings.Contains(keeps[0], replacement.ID) || !strings.Contains(keeps[0], session.CurrentBeadIDKey) {
+						t.Fatalf("keep log lines for %s = %q, want one naming %s and %s\nfull log:\n%s", work.ID, keeps, replacement.ID, session.CurrentBeadIDKey, logs.String())
+					}
+					return
+				}
+				if len(released) != 1 || released[0].ID != work.ID {
+					t.Fatalf("released = %v, want exactly %s", released, work.ID)
+				}
+				if got.Status != "open" || got.Assignee != "" {
+					t.Fatalf("work = status %q assignee %q, want open/unassigned", got.Status, got.Assignee)
+				}
+				if currentBeadKeepLogged(logs.String()) {
+					t.Fatalf("a current-bead keep was logged for a replacement that is not awake:\n%s", logs.String())
+				}
+			})
+		}
+	}
+}
