@@ -9216,6 +9216,13 @@ func durablePlaneSeedRows() []string {
 	return rows
 }
 
+// durablePlaneRecordMarkers and transientRecordMarkers identify the seed's
+// records in an archived snapshot.
+var (
+	durablePlaneRecordMarkers = []string{`"id":"prod-1"`, `"id":"prod-tmpl"`, `"id":"prod-role"`, `"key":"prod-memory"`}
+	transientRecordMarkers    = []string{"wisp-1", "wisp-2", "wisp-3", "wisp-4", "wisp-5", "plane-1", "plane-2", "plane-3", "plane-4", "plane-5"}
+)
+
 // jsonlExportCalls returns the `gc bd ... export ...` calls in the gc call log,
 // in order.
 func jsonlExportCalls(t *testing.T, gcLog string) []string {
@@ -9231,6 +9238,28 @@ func jsonlExportCalls(t *testing.T, gcLog string) []string {
 		}
 	}
 	return calls
+}
+
+// assertDurablePlaneArchive checks both archive files of the beads database
+// hold every durable seed record and none of the transient ones.
+func assertDurablePlaneArchive(t *testing.T, archiveRepo string) {
+	t.Helper()
+	for _, rel := range []string{filepath.Join("beads", "issues.jsonl"), "beads.jsonl"} {
+		data, err := os.ReadFile(filepath.Join(archiveRepo, rel))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", rel, err)
+		}
+		for _, want := range durablePlaneRecordMarkers {
+			if !strings.Contains(string(data), want) {
+				t.Fatalf("%s lost durable record %s:\n%s", rel, want, data)
+			}
+		}
+		for _, unwanted := range transientRecordMarkers {
+			if strings.Contains(string(data), `"`+unwanted+`"`) {
+				t.Fatalf("%s archived transient record %s:\n%s", rel, unwanted, data)
+			}
+		}
+	}
 }
 
 // TestJsonlExportAsksBdForTheDurablePlaneOnly pins ga-nsf1bv (#7541): each
@@ -9270,6 +9299,36 @@ func TestJsonlExportAsksBdForTheDurablePlaneOnly(t *testing.T) {
 	}
 	if cityCalls != 1 || rigCalls != 1 {
 		t.Fatalf("export calls per scope: city=%d rig:api=%d, want 1 each:\n%s", cityCalls, rigCalls, strings.Join(calls, "\n"))
+	}
+}
+
+// TestJsonlExportArchivesEveryDurableRecordClassFromTheDurablePlane pins
+// that the durable-plane export keeps templates, roles and memories in both
+// archive files, with and without scrub, while no transient record lands in
+// the archive.
+func TestJsonlExportArchivesEveryDurableRecordClassFromTheDurablePlane(t *testing.T) {
+	for _, scrub := range []string{"false", "true"} {
+		t.Run("scrub="+scrub, func(t *testing.T) {
+			cityDir := t.TempDir()
+			binDir := t.TempDir()
+			stateDir := t.TempDir()
+			gcLog := filepath.Join(t.TempDir(), "gc.log")
+			mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+			archiveRepo := filepath.Join(cityDir, "archive")
+
+			writeIssueRowsDoltStub(t, binDir, durablePlaneSeedRows())
+			writeJsonlExportGCStub(t, binDir)
+
+			env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+			env["GC_JSONL_SCRUB"] = scrub
+			runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+			calls := jsonlExportCalls(t, gcLog)
+			if len(calls) != 1 || !strings.Contains(calls[0], " --durable-plane ") {
+				t.Fatalf("want one durable-plane export call, got:\n%s", strings.Join(calls, "\n"))
+			}
+			assertDurablePlaneArchive(t, archiveRepo)
+		})
 	}
 }
 

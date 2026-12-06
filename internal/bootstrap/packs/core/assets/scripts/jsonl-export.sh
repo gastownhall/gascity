@@ -8,7 +8,10 @@
 #
 # The archive holds bd's native export format, one issue per line with its
 # labels, dependencies and comments embedded, so a snapshot restores with
-# `gc bd import <file>`.
+# `gc bd import <file>`. The export asks bd for the durable plane only
+# (EXPORT_PLANE_FLAG), so bd never loads relations for the transient records
+# the archive discards; select_archived_records still drops the wisps plane on
+# every bd.
 #
 # Runs as an exec order (no LLM, no agent, no wisp).
 set -euo pipefail
@@ -171,7 +174,9 @@ push_retry_delay_seconds() {
 # archive keeps. `--all` is used because plain `gc bd export` also drops role
 # beads and templates, which the archive has always carried. Always dropped:
 # wisps-plane rows (ephemeral, or no-history wisps stamped "wisp_plane"),
-# which never belonged to the durable issue archive. Memory records
+# which never belonged to the durable issue archive. A bd that honors
+# EXPORT_PLANE_FLAG lists none of them; this filter is the archive's guarantee
+# on every bd. Memory records
 # ("_type":"memory") are always kept. With scrub=true, issue records are also
 # filtered by the archive's scrub rules: test pollution, system issue types
 # (message, event, wisp, agent), gc:/order: system titles and sling
@@ -1185,7 +1190,8 @@ export_scope() {
     fi
     mkdir -p "$db_dir"
 
-    # Step 1: gc bd export of the whole scope (read-only; one consistent snapshot).
+    # Step 1: gc bd export of the scope's durable plane, every record class
+    # (read-only; one consistent snapshot).
     raw_tmp=$(mktemp "$db_dir/export.jsonl.tmp.XXXXXX")
     if ! out=$(scope_bd export --all "$EXPORT_PLANE_FLAG" -o "$raw_tmp" 2>&1); then
         echo "jsonl-export: gc bd export failed for $SCOPE_LABEL ($DB): $out" >&2
