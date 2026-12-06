@@ -184,7 +184,12 @@ still be resumable. Wisps (ephemeral beads) need reads of their own: the
 in-progress tier always adds a `bd query` read of them, and the
 assigned-ready and pool-demand tiers add one only in the default
 `bd_compatibility = "bd-1.0.4"` mode; under `"bd-1.0.5"` the ready reads
-pass `bd ready --include-ephemeral` instead. On a city that serves a
+pass `bd ready --include-ephemeral` instead. Under `"bd-1.0.5"` the
+in-progress tier's `bd list --status in_progress` read also passes
+`--include-ephemeral`, because that mode stores formula roots and steps as
+no-history rows in the wisps table, which plain `bd list` and the
+`ephemeral=true` probe never return; without it a session could not see the
+step it claimed. On a city that serves a
 coordination class from a store `bd` cannot reach from the work directory,
 the topology swaps the `bd ready` and `bd list` reads for the federated
 reader `gc ready`. When the reconciler runs the query with no session

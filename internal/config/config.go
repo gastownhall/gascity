@@ -1566,6 +1566,11 @@ const (
 	// 1.0.4, where ready filtering is reliable only for history-backed rows.
 	BeadsBDCompatibility104 = "bd-1.0.4"
 	// BeadsBDCompatibility105 opts into bd 1.0.5 CLI/storage semantics.
+	// The generated work queries then pass `bd list --include-ephemeral` on
+	// the crash-recovery read, so the installed bd must register that flag on
+	// `list` (bd 1.3.2 does; OSS bd v1.3.0 does not). An older bd fails the
+	// read loudly instead of answering no-work; a city pinned to such a bd
+	// must set bd-1.0.4 instead.
 	BeadsBDCompatibility105 = "bd-1.0.5"
 )
 
