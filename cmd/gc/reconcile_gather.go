@@ -438,13 +438,14 @@ func censusDemandEnv(c *sessionCensus, store beads.Store, rigs map[string]beads.
 // templateMemoKey is what one row's template resolution reads off the row:
 // the row's ID (the session bead ID and pool-name ownership), the template
 // and identity fields its kind's path reads (rowTemplateResolver), the
+// work-scoped marker (keepsOwnSessionIdentity, TemplateParams.WorkScoped), the
 // trigger fields resolveTemplateForSessionBeadInfo stamps, and whether a
 // pool seat's unassigned alias defers (poolRuntimeAliasIsDeferredInfo, which
 // the realize path reads off the state, the claim and an alias conflict).
 type templateMemoKey struct {
 	ID, Template, CommonName, SessionName, SessionNameExplicit, AgentName, Alias string
 	Origin, ManualMetadata, PoolSlot, NamedIdentity                              string
-	Named, PoolManaged, DependencyOnly                                           bool
+	Named, PoolManaged, DependencyOnly, WorkScoped                               bool
 	TriggerBeadID, TriggerStoreRef, Pack                                         string
 	AliasDeferred                                                                bool
 }
@@ -455,8 +456,8 @@ func templateMemoKeyOf(info session.Info) templateMemoKey {
 		SessionNameExplicit: info.SessionNameExplicit, AgentName: session.AgentNameInfo(info), Alias: info.Alias,
 		Origin: info.SessionOrigin, ManualMetadata: info.ManualSessionMetadata, PoolSlot: info.PoolSlot,
 		NamedIdentity: info.ConfiguredNamedIdentity, Named: info.ConfiguredNamedSession, PoolManaged: info.PoolManaged,
-		DependencyOnly: info.DependencyOnly,
-		TriggerBeadID:  info.TriggerBeadID, TriggerStoreRef: info.TriggerBeadStoreRef, Pack: info.Pack,
+		DependencyOnly: info.DependencyOnly, WorkScoped: info.WorkScoped,
+		TriggerBeadID: info.TriggerBeadID, TriggerStoreRef: info.TriggerBeadStoreRef, Pack: info.Pack,
 		AliasDeferred: poolRuntimeAliasIsDeferredInfo(info),
 	}
 }
