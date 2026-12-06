@@ -6552,7 +6552,7 @@ func assertRateLimitScrollbackQuarantinesBeforeHeal(t *testing.T, peekOutput str
 	if err != nil {
 		t.Fatalf("quarantined_until parse: %v", err)
 	}
-	if want := env.clk.Now().Add(defaultRateLimitQuarantineDuration); !qUntil.Equal(want) {
+	if want := rateLimitQuarantineAt(t, got.ID, env.clk.Now()); !qUntil.Equal(want) {
 		t.Fatalf("quarantined_until = %s, want %s", qUntil.Format(time.RFC3339), want.Format(time.RFC3339))
 	}
 	if got.Metadata["session_key"] != "keep-session" {

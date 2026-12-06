@@ -245,7 +245,7 @@ func TestDeadRuntimeAccrualNeverShortensAQuarantine(t *testing.T) {
 		}
 	}
 	// So does v2's rate-limit quarantine (the abandon and recycle paths').
-	for existing, want := range map[string]string{at(time.Minute): at(defaultRateLimitQuarantineDuration), at(24 * time.Hour): at(24 * time.Hour)} {
+	for existing, want := range map[string]string{at(time.Minute): rateLimitQuarantineAt(t, "gc-1", gatherNow).Format(time.RFC3339), at(24 * time.Hour): at(24 * time.Hour)} {
 		row := session.Info{ID: "gc-1", QuarantinedUntil: existing}
 		_, class := rateLimitQuarantine(row, gatherNow)
 		got, wrote := class.Into(row.ID, nil)["quarantined_until"]
