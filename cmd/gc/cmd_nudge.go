@@ -475,7 +475,7 @@ func cmdNudgeStatus(args []string, jsonOutput bool, stdout, stderr io.Writer) in
 	}
 
 	now := time.Now()
-	pending, inFlight, dead, err := listQueuedNudgesForTarget(target.cityPath, target, now)
+	pending, inFlight, dead, err := listQueuedNudgesForStatus(target, now)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc nudge status: %v\n", err) //nolint:errcheck
 		return 1
@@ -1465,11 +1465,14 @@ type sessionNudgeResult struct {
 // under key (empty mints one), as DES-O0API §8.4 has it, before its legacy
 // path (deliverSessionNudgeLegacy) runs, and closes the op from that path's
 // result before it reports: delivered, queued (succeeded{via:
-// legacy.queued}), or refused. A same-key rerun replays the first run's
-// outcome without delivering again. The delivered text is the message,
-// unchanged in every ops.content mode. When [ops] authoritative lists message
-// and a lane host can type into the session, the nudge is a conversation-lane
-// op instead (deliverSessionNudgeLane), which ops.content does not govern.
+// legacy.queued}), or refused. A nudge to a retired session that no seat
+// would serve is refused as undeliverable before the legacy path runs, in
+// every mode, so nothing is queued or typed (refuseNudgeToRetiredSession). A
+// same-key rerun replays the first run's outcome without delivering again.
+// The delivered text is the message, unchanged in every ops.content mode.
+// When [ops] authoritative lists message and a lane host can type into the
+// session, the nudge is a conversation-lane op instead
+// (deliverSessionNudgeLane), which ops.content does not govern.
 func deliverSessionNudgeKeyed(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, key string, jsonOutput bool, stdout, stderr io.Writer) int {
 	if handled, code := deliverSessionNudgeLane(target, store, sp, message, mode, key, jsonOutput, stdout, stderr); handled {
 		return code
@@ -1482,9 +1485,19 @@ func deliverSessionNudgeKeyed(target nudgeTarget, store beads.Store, sp runtime.
 		return writeSessionNudgeResult(target, mode, jsonOutput, sessionNudgeResult{queued: op.replayedQueued()}, op, stdout, stderr)
 	}
 	defer op.end()
-	res, err := deliverSessionNudgeLegacy(target, store, sp, message, mode, stderr)
+	var res sessionNudgeResult
+	var err error
+	if store != nil {
+		err = refuseNudgeToRetiredSession(target, cliSessionFrontDoor(store, target.cfg, target.cityPath))
+	}
+	if err == nil {
+		res, err = deliverSessionNudgeLegacy(target, store, sp, message, mode, stderr)
+	}
 	op.finishMessage(res.queued, err)
 	if err != nil {
+		if code, ok := writeUndeliverableSessionNudge(target, mode, jsonOutput, err, op, stdout, stderr); ok {
+			return code
+		}
 		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck
 		return 1
 	}
@@ -1825,15 +1838,21 @@ func queueManagedSessionNudgeWake(target nudgeTarget, store beads.Store, message
 	item := newQueuedNudgeWithOptions(target.agentKey(), message, "session", time.Now(), queuedNudgeOptionsFromTarget(target))
 	outcome, err := enqueueManagedNudgeThenWake(target, store, item)
 	if err != nil {
-		return sessionNudgeResult{}, err
+		return sessionNudgeResult{}, undeliverableWakeConflict(err)
 	}
 	var undelivered worker.NudgeUndeliveredReason
+	note := ""
 	if outcome == session.WakeHeld {
 		undelivered = worker.NudgeQueuedHeld
-	} else if err := nudgePokeController(target.cityPath, reconcilekey.Session(target.sessionID)); err != nil {
-		fmt.Fprintf(stderr, "gc session nudge: warning: poke failed: %v\n", err) //nolint:errcheck
+	} else {
+		if outcome == session.WakeNotDormant {
+			note = notDormantSessionNudgeNote(target, cliSessionFrontDoor(store, target.cfg, target.cityPath), stderr)
+		}
+		if err := nudgePokeController(target.cityPath, reconcilekey.Session(target.sessionID)); err != nil {
+			fmt.Fprintf(stderr, "gc session nudge: warning: poke failed: %v\n", err) //nolint:errcheck
+		}
 	}
-	return sessionNudgeResult{queued: true, undelivered: undelivered}, nil
+	return sessionNudgeResult{queued: true, undelivered: undelivered, note: note}, nil
 }
 
 func enqueueManagedNudgeThenWake(target nudgeTarget, store beads.Store, item queuedNudge) (session.WakeRequestOutcome, error) {
@@ -1848,8 +1867,24 @@ func enqueueManagedNudgeThenWake(target nudgeTarget, store beads.Store, item que
 	}
 	outcome, err := requestManagedNudgeWake(target, cliSessionFrontDoor(store, target.cfg, target.cityPath))
 	if err != nil {
-		if rollbackErr := rollbackQueuedNudge(target.cityPath, nudges, item, "managed wake failed: "+err.Error()); rollbackErr != nil {
+		// A closing or archived-without-continuity conflict means the session
+		// will not run this nudge: it is dead-lettered as session-terminated
+		// and reported as nudgeSessionTerminatedError. A closed row's conflict
+		// stays the raw wake failure: a closed row is not always retired (a
+		// configured named row the reconciler may reopen), and gc session
+		// nudge refuses an orphaned one before it queues anything
+		// (refuseNudgeToRetiredSession).
+		var conflict *session.WakeConflictError
+		reason := "managed wake failed: " + err.Error()
+		terminated := errors.As(err, &conflict) && conflict.State != string(session.BaseStateClosed)
+		if terminated {
+			reason = nudgeDeadReasonSessionTerminated
+		}
+		if rollbackErr := rollbackQueuedNudge(target.cityPath, nudges, item, reason); rollbackErr != nil {
 			return 0, managedWakeRollbackError(item.ID, err, rollbackErr)
+		}
+		if terminated {
+			return 0, &nudgeSessionTerminatedError{conflict: conflict}
 		}
 		return 0, err
 	}
@@ -3877,13 +3912,24 @@ func claimDueQueuedNudgeBatchForTarget(cityPath string, target nudgeTarget, laun
 // mirrored: it depends on the bead store, and treating a not-yet-swept dead
 // letter as still dead is harmless for a liveness check.
 func listQueuedNudgesForTargetSnapshot(cityPath string, target nudgeTarget, now time.Time) ([]queuedNudge, []queuedNudge, []queuedNudge, error) {
+	return listQueuedNudgesSnapshotMatching(cityPath, func(item queuedNudge) bool {
+		return target.matchesQueueAgent(item.Agent)
+	}, now)
+}
+
+// listQueuedNudgesSnapshotMatching is the bucket walk behind
+// listQueuedNudgesForTargetSnapshot with the keep-rule as a predicate, so the
+// status view (listQueuedNudgesForStatus) can select by fence
+// (item.SessionID) as well as by the target's queue keys (#4534). The same
+// mirroring of the recover/prune passes and the same lock-free read apply.
+func listQueuedNudgesSnapshotMatching(cityPath string, match func(queuedNudge) bool, now time.Time) ([]queuedNudge, []queuedNudge, []queuedNudge, error) {
 	state, err := openNudgeQueue(cityPath, beads.NudgesStore{}).Queue.Snapshot()
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	var pending, inFlight, dead []queuedNudge
 	add := func(bucket *[]queuedNudge, item queuedNudge) {
-		if target.matchesQueueAgent(item.Agent) {
+		if match(item) {
 			*bucket = append(*bucket, item)
 		}
 	}
@@ -3923,8 +3969,32 @@ func listQueuedNudgesForTargetSnapshot(cityPath string, target nudgeTarget, now 
 }
 
 func listQueuedNudgesForTarget(cityPath string, target nudgeTarget, now time.Time) ([]queuedNudge, []queuedNudge, []queuedNudge, error) {
+	sweepRetiredSessionNudgesFromList(cityPath, target.cfg, now)
 	return openNudgeQueue(cityPath, beads.NudgesStore{}).Queue.ListFor(target.claimTarget(cityPath, nil), now)
 }
+
+// listQueuedNudgesForStatus is the queue view gc nudge status reports for
+// target. It runs the maintaining list first (maintenance and the
+// retired-session sweep), then selects from one lock-free snapshot the items
+// addressed to any of target's queue keys or fenced to its session (#4534):
+// an item fenced to the session whose key the session no longer serves (a
+// moved identity, a renamed alias) is still this session's nudge in the
+// operator's view. One snapshot partitioned once lists each item in exactly
+// one bucket, even one claimed or dead-lettered while status reads.
+func listQueuedNudgesForStatus(target nudgeTarget, now time.Time) ([]queuedNudge, []queuedNudge, []queuedNudge, error) {
+	if _, _, _, err := listQueuedNudgesForTarget(target.cityPath, target, now); err != nil {
+		return nil, nil, nil, err
+	}
+	nudgeStatusBeforeSnapshot()
+	return listQueuedNudgesSnapshotMatching(target.cityPath, func(item queuedNudge) bool {
+		return target.matchesQueueAgent(item.Agent) || (target.sessionID != "" && item.SessionID == target.sessionID)
+	}, now)
+}
+
+// nudgeStatusBeforeSnapshot runs between the status view's maintaining list
+// and the snapshot it reports. Tests replace it to move an item in that
+// window.
+var nudgeStatusBeforeSnapshot = func() {}
 
 func enqueueQueuedNudge(cityPath string, item queuedNudge) error {
 	return enqueueQueuedNudgeWithStore(cityPath, beads.NudgesStore{}, item)
