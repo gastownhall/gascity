@@ -974,6 +974,54 @@ func TestRunStartDriftCheck_AllowSharedRestartRestartsWithOtherCities(t *testing
 	}
 }
 
+// TestRunStartDriftCheck_OtherCityKillSwitchBlocksDespiteAllow pins AC-4:
+// another registered city's [daemon].auto_restart_on_drift = false blocks
+// the shared-supervisor restart even when the operator passes
+// --allow-supervisor-restart. Config beats flags, and the refusal names
+// the city whose kill switch fired.
+func TestRunStartDriftCheck_OtherCityKillSwitchBlocksDespiteAllow(t *testing.T) {
+	cityPath, setCommit := driftCheckEnv(t, "old-build-id")
+	setCommit("new-build-id")
+
+	oldDry, oldNoAR := dryRunMode, noAutoRestartMode
+	dryRunMode, noAutoRestartMode = false, false
+	t.Cleanup(func() { dryRunMode, noAutoRestartMode = oldDry, oldNoAR })
+	oldAllow := allowSupervisorRestartMode
+	allowSupervisorRestartMode = true
+	t.Cleanup(func() { allowSupervisorRestartMode = oldAllow })
+
+	productionCity := t.TempDir()
+	cityToml := "[workspace]\nname = \"production\"\n\n[daemon]\nauto_restart_on_drift = false\n"
+	if err := os.WriteFile(filepath.Join(productionCity, "city.toml"), []byte(cityToml), 0o644); err != nil {
+		t.Fatalf("writing production city.toml: %v", err)
+	}
+	if err := supervisor.NewRegistry(supervisor.RegistryPath()).Register(productionCity, "production"); err != nil {
+		t.Fatalf("registering production city: %v", err)
+	}
+
+	// No restart side effect may fire: any helper call is a bug.
+	restartHelpersHook = func() restartHelpers {
+		return restartHelpers{
+			Systemctl: func(...string) error { t.Fatal("systemctl restart attempted despite kill switch"); return nil },
+			Kill:      func(int) error { t.Fatal("kill attempted despite kill switch"); return nil },
+			WaitExit:  func(int) error { return nil },
+			Spawn:     func(string, ...string) error { t.Fatal("spawn attempted despite kill switch"); return nil },
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	exitCode, cont := runStartDriftCheck(cityPath, &stdout, &stderr)
+	if exitCode != 1 || cont {
+		t.Fatalf("runStartDriftCheck = (%d, %v), want (1, false) despite --allow-supervisor-restart\nstdout:\n%s\nstderr:\n%s",
+			exitCode, cont, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"production", "auto_restart_on_drift"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr missing %q:\n%s", want, stderr.String())
+		}
+	}
+}
+
 // TestRunStartDriftCheck_RegistryReadErrorRefuses pins the fail-closed
 // registry arm: when the restart decision needs to know whether other
 // cities ride the shared supervisor and the registry cannot be read, the

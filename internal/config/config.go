@@ -3193,7 +3193,10 @@ type DaemonConfig struct {
 	// pack snapshot has drifted from on-disk state. Nil (unset) defaults
 	// to true — operators get the correct-by-default behavior. Set to
 	// false as a global kill switch (e.g., for production cities where a
-	// rebuild on the host should not auto-restart the supervisor).
+	// rebuild on the host should not auto-restart the supervisor). The
+	// setting is honored for every city a restart would cycle: another
+	// registered city's false blocks a shared-supervisor restart even
+	// when the operator passes --allow-supervisor-restart.
 	AutoRestartOnDrift *bool `toml:"auto_restart_on_drift,omitempty" jsonschema:"default=true"`
 	// AutoReapClosedBeadWorktrees controls whether the reconciler patrol
 	// automatically removes per-bead git worktrees once their associated
