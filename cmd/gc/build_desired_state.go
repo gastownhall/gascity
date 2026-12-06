@@ -3697,12 +3697,14 @@ func appendOpenAssignedMoleculeWorkUnique(dst *[]beads.Bead, stores *[]beads.Sto
 // session that drain-acked no_work and was re-woken every tick. The bead stays
 // in the assigned-work snapshot — orphan release, pool accounting and crash
 // recovery still see the assignment (ga-5736js) — it just carries no wake
-// readiness. assignedOpenWorkHeld is the shared predicate.
+// readiness. OPEN steps of a partially-instantiated workflow (molecule_failed)
+// are skipped for the same reason: the hook never serves them.
+// assignedOpenWorkUnservable is the shared predicate.
 func markReadyAssigned(readyIDs map[string]bool, b beads.Bead) {
 	if readyIDs == nil {
 		return
 	}
-	if assignedOpenWorkHeld(b) {
+	if assignedOpenWorkUnservable(b) {
 		return
 	}
 	readyIDs[b.ID] = true
