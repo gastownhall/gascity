@@ -63,15 +63,15 @@ func TestWarnUnauthenticatedReadPlaneUnverified(t *testing.T) {
 	}
 }
 
-// When a read-auth verifier is installed, city-scoped /v0/city reads are
-// grant-gated, but the aggregate event feed (/v0/events*) and the /api dashboard
-// plane are NOT covered by city-scoped read-auth and stay open on the same
-// listener. The warning must be NARROWED — naming exactly those still-open
-// surfaces — not suppressed wholesale (which would misreport the bind as fully
-// hardened). Regression for the F2 over-suppression finding. The read-plane
-// enumeration is posture-independent, but the warning still reports the write
-// posture, which differs per grantGated (S1: read-auth branch must not drop the
-// mutation-auth signal).
+// When a read-auth verifier is installed, per-city /v0/city and /api/city reads
+// are grant-gated, but the aggregate event feed (/v0/events*) and the dashboard
+// plane's host-level /api routes are NOT covered by city-scoped read-auth and
+// stay open on the same listener. The warning must be NARROWED — naming exactly
+// those still-open surfaces — not suppressed wholesale (which would misreport
+// the bind as fully hardened). Regression for the F2 over-suppression finding.
+// The read-plane enumeration is posture-independent, but the warning still
+// reports the write posture, which differs per grantGated (S1: read-auth branch
+// must not drop the mutation-auth signal).
 func TestWarnUnauthenticatedReadPlaneNarrowedWhenReadAuthInstalled(t *testing.T) {
 	for _, grantGated := range []bool{true, false} {
 		var buf bytes.Buffer
@@ -97,6 +97,11 @@ func TestWarnUnauthenticatedReadPlaneNarrowedWhenReadAuthInstalled(t *testing.T)
 		// entire read plane is unauthenticated.
 		if !strings.Contains(out, "X-GC-City-Read") {
 			t.Errorf("narrowed warning (grantGated=%v) must name the city-read grant:\n%s", grantGated, out)
+		}
+		// The dashboard's per-city routes are gated too, so the warning must not
+		// list them among the open surfaces.
+		if !strings.Contains(out, "/api/city/{city}") || strings.Contains(out, "per-city samplers") {
+			t.Errorf("narrowed warning (grantGated=%v) must count /api/city reads as gated:\n%s", grantGated, out)
 		}
 		// The write posture must still be reported even when read-auth is installed:
 		// grant-gated names the X-GC-City-Write grant, otherwise it is UNVERIFIED.

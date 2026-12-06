@@ -49,10 +49,10 @@ type Deps struct {
 	// own /v0/city/{name}/... routes. The supervisor supplies an in-process
 	// transport (SupervisorMux.LoopbackTransport) that dispatches these trusted
 	// self-reads against its un-gated inner handler, so they keep working when
-	// read-auth is enabled — the /api/* plane is outside the read-auth gate by
-	// design, but its data source /v0/city/{name}/status is gated, so a networked
-	// self-read would 401. Nil falls back to the default network transport, which
-	// the package tests rely on.
+	// read-auth is enabled: what the plane reads is served only on
+	// /api/city/{name} requests that read-auth has already admitted, and a
+	// networked self-read carries no grant and would 401. Nil falls back to the
+	// default network transport, which the package tests rely on.
 	SelfReadTransport http.RoundTripper
 
 	// Runtime-config projection inputs. Neutral defaults are supplied by the
