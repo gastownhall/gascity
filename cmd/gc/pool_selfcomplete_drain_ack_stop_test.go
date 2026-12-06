@@ -116,6 +116,7 @@ func TestPoolSeatSelfCompleteDrainAckStopsACPRuntimeBehindAutoRouter(t *testing.
 		queuedWork bool
 	}{
 		{name: "route_seeded_work_queued", routeSeeded: true, queuedWork: true},
+		{name: "route_stale_work_queued", routeSeeded: false, queuedWork: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
