@@ -38,7 +38,10 @@ new rig — both authenticated by a fresh, request-bound grant your machine mint
   only. Anyone who can reach the port can read every bead payload, all mail,
   session peeks and transcripts, and the entire event stream — **including the
   202 rig-provisioning progress**. A network/TLS front (reverse proxy, private
-  network, or firewall) is **REQUIRED**, not optional. In-band read auth is later work.
+  network, or firewall) is **REQUIRED**, not optional. `read_auth_verify_key`
+  gates per-city reads (`/v0/city/{city}` and the dashboard's
+  `/api/city/{city}`) on a signed read grant, but not the event stream or the
+  other supervisor-wide routes, so the front stays required.
 - **TLS.** `gc` refuses a plain-`http` non-loopback URL at context validation.
   Terminate TLS in front of the city and, if the cert is private, pass its CA to
   the context with `--ca-file`.
@@ -257,6 +260,9 @@ The CLI prints these recipes itself; here is what each means.
 
 - **SPA 401 by design.** The dashboard loads fine but **401s on every
   mutation** — it mints no grant. Operate writes through `gc` with the grant.
+  With `read_auth_verify_key` set it also gets 401 on its city reads, its
+  `/api/city/{city}/config` fetch included, and shows a "config unavailable"
+  banner; serve it through a front that mints read grants.
 
 - **401 on `gc` mutations.** The context lacks a `grant_command`, the kid/key
   mismatches the server, or the epoch floor moved. Check the server audit log;

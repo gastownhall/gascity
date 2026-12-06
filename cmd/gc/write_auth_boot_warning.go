@@ -18,17 +18,18 @@ import (
 // operator to put a network/TLS boundary in front of the port.
 //
 // readAuthInstalled reports whether InstallReadAuth put a read-grant verifier on
-// the mux. Read-auth gates ONLY the typed per-city routes (/v0/city/{city}); it
-// deliberately does NOT cover the supervisor-scope aggregate event feed
-// (/v0/events, /v0/events/stream) nor the default-on /api/* dashboard plane, all
-// served on the same listener. So when it is installed the warning is NARROWED —
-// not suppressed: suppressing it wholesale would misreport a partially-hardened
-// bind as fully authenticated and re-open the exact silent-hardened-bind gap this
-// warning exists to prevent. The narrowed form states that city-scoped reads are
-// grant-gated, names the aggregate/dashboard surfaces that still require a
-// network/TLS front, and still reports the write posture so mutation auth stays
-// visible even when read-auth is installed. (The write posture is separately
-// enforced fail-closed at boot by InstallWriteAuth's G10 gate.)
+// the mux. Read-auth gates ONLY the per-city routes (/v0/city/{city} and the
+// dashboard's /api/city/{city}); it deliberately does NOT cover the
+// supervisor-scope aggregate event feed (/v0/events, /v0/events/stream) nor the
+// dashboard plane's host-level /api/* routes, all served on the same listener.
+// So when it is installed the warning is NARROWED — not suppressed: suppressing
+// it wholesale would misreport a partially-hardened bind as fully authenticated
+// and re-open the exact silent-hardened-bind gap this warning exists to
+// prevent. The narrowed form states that city-scoped reads are grant-gated,
+// names the aggregate/dashboard surfaces that still require a network/TLS
+// front, and still reports the write posture so mutation auth stays visible
+// even when read-auth is installed. (The write posture is separately enforced
+// fail-closed at boot by InstallWriteAuth's G10 gate.)
 //
 // It is a projection-layer print: no domain logic and no change to boot control
 // flow. Both serve seams call this one helper so the warning string is
@@ -43,14 +44,14 @@ func warnUnauthenticatedReadPlane(w io.Writer, bind string, grantGated, readAuth
 	}
 	if readAuthInstalled {
 		// City-scoped reads are grant-gated, but the aggregate event feed and the
-		// /api dashboard plane are NOT covered by city-scoped read-auth and remain
-		// open on the same listener. Name exactly those surfaces so the operator
-		// does not read an installed read-auth key as "the whole read plane is
-		// authenticated".
+		// dashboard plane's host-level /api routes are NOT covered by city-scoped
+		// read-auth and remain open on the same listener. Name exactly those
+		// surfaces so the operator does not read an installed read-auth key as
+		// "the whole read plane is authenticated".
 		_, _ = fmt.Fprintf(w, `WARNING: %s is a non-loopback bind with mutations enabled — city-scoped reads are grant-gated, but part of the READ plane is still UNAUTHENTICATED.
-  Typed /v0/city/{city} reads require a signed X-GC-City-Read grant, but these surfaces do NOT and anyone who can reach this port can read them with no credential:
+  Per-city reads (/v0/city/{city} and the dashboard's /api/city/{city}) require a signed X-GC-City-Read grant, but these surfaces do NOT and anyone who can reach this port can read them with no credential:
     - the aggregate event stream (/v0/events, /v0/events/stream), including 202 rig-provisioning progress across every city
-    - the /api/* dashboard plane (per-city samplers, run detail/diff, and config reads)
+    - the dashboard plane's host-level /api/* routes (health, builds, git commits)
   Write-auth gates MUTATIONS only (posture: %s).
   A network/TLS front (reverse proxy, private network, or firewall) is still REQUIRED for those surfaces, not optional.
 `, bind, posture)

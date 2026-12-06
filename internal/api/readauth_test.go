@@ -7,9 +7,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/api/dashboardbff"
 	"github.com/gastownhall/gascity/internal/citywriteauth"
 )
 
@@ -182,12 +184,12 @@ func TestWriteAuthMiddleware_RejectsReadAudienceGrant(t *testing.T) {
 	}
 }
 
-// v1 scope boundary: read-auth gates only the typed /v0/city/{name} reads.
-// Supervisor-scope reads, the aggregate event feed, the dashboard host /api/*
-// plane (a parallel per-city read surface), static, and the /svc/ pass-through
-// all fall through ungated in v1 — pinned here so the boundary is explicit and a
-// future narrowing/widening of the grammar is caught. Gating /api/* and
-// /v0/events is tracked follow-up under the supervisor-scope grant.
+// Scope boundary: read-auth gates only the per-city reads under /v0/city/{name}
+// and /api/city/{name}. Supervisor-scope reads, the aggregate event feed, the
+// dashboard plane's host-level /api routes, static, and the /svc/ pass-through
+// fall through ungated — pinned here so the boundary is explicit and a future
+// narrowing/widening of the grammar is caught. Gating /v0/events is tracked
+// follow-up under the supervisor-scope grant.
 func TestReadAuthMiddleware_PassesThroughNonCityPaths(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	pub, _ := mustKeypair(t)
@@ -195,10 +197,11 @@ func TestReadAuthMiddleware_PassesThroughNonCityPaths(t *testing.T) {
 		"/v0/cities",
 		"/health",
 		"/openapi.json",
-		"/v0/events",                       // supervisor-scope aggregate feed (deferred)
-		"/v0/events/stream",                // supervisor-scope aggregate SSE (deferred)
-		"/api/city/acme/supervisor-status", // dashboard host plane per-city read (deferred)
-		"/api/city/acme/runs/r-1/detail",   // dashboard host plane per-city read (deferred)
+		"/v0/events",        // supervisor-scope aggregate feed (deferred)
+		"/v0/events/stream", // supervisor-scope aggregate SSE (deferred)
+		"/api/health",       // dashboard host-level route
+		"/api/git/commits",  // dashboard host-level route
+		"/api/city/",        // no city name
 		"/v0/city/acme/svc/foo",
 		"/v0/city/acme/", // empty sub-resource
 		"/v0/city",
@@ -615,5 +618,114 @@ func TestSupervisorMux_ReadAuthPassesInReadOnlyMode(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		t.Fatalf("read in read-only mode must clear the gate, got %d", resp.StatusCode)
+	}
+}
+
+// dashboardCities resolves the dashboard plane's city names to their roots.
+type dashboardCities map[string]string
+
+func (c dashboardCities) CityPath(name string) (string, bool) {
+	root, ok := c[name]
+	return root, ok
+}
+
+// newDashboardSupervisor serves the full supervisor chain with the real
+// dashboard plane mounted for city "acme", gated by read-auth when v is set.
+func newDashboardSupervisor(t *testing.T, v *citywriteauth.Verifier) *httptest.Server {
+	t.Helper()
+	sm := NewSupervisorMux(nil, nil, false, "test", "", time.Now()).WithAnyHostAllowed()
+	if v != nil {
+		sm.WithReadAuth(v)
+	}
+	plane := dashboardbff.New(dashboardbff.Deps{Resolver: dashboardCities{"acme": "/srv/acme"}})
+	sm.WithAPIPlane(plane.Handler())
+	srv := httptest.NewServer(sm.Handler())
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// dashboardRead sends a read to srv, with grant as X-GC-City-Read when set, and
+// returns the status and body.
+func dashboardRead(t *testing.T, srv *httptest.Server, method, path, grant string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(method, srv.URL+path, nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if grant != "" {
+		req.Header.Set(readAuthHeader, grant)
+	}
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
+}
+
+// With read-auth installed, the dashboard plane's per-city routes take the same
+// grant as /v0/city reads, end to end through the supervisor chain: no grant is
+// 401 before the plane runs, a grant for another city or a replayed grant is
+// 403, and a valid grant reads the city's real dashboard config.
+func TestSupervisorMux_ReadAuthGatesDashboardCityReads(t *testing.T) {
+	now := time.Now()
+	pub, priv := mustKeypair(t)
+	srv := newDashboardSupervisor(t, newTestReadVerifier(t, pub, now))
+	const configPath = "/api/city/acme/config"
+
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, configPath},
+		{http.MethodHead, configPath},
+		{http.MethodGet, "/api/city/acme/supervisor-status"},
+		{http.MethodGet, "/api/city/acme/runs/summary"},
+		{http.MethodGet, "/api/city/acme/runs/r-1/detail"},
+		{http.MethodGet, "/api/city/acme/runs/r-1/detail/stream"},
+	} {
+		t.Run("no grant "+tc.method+" "+tc.path, func(t *testing.T) {
+			code, body := dashboardRead(t, srv, tc.method, tc.path, "")
+			if code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401 (body: %s)", code, body)
+			}
+			if strings.Contains(body, "/srv/acme") {
+				t.Fatalf("rejected read leaked city data: %s", body)
+			}
+		})
+	}
+
+	t.Run("grant for another city", func(t *testing.T) {
+		grant := mintToken(t, priv, readGrant(now, "other", http.MethodGet, configPath, "", "dash-other"))
+		if code, body := dashboardRead(t, srv, http.MethodGet, configPath, grant); code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403 (body: %s)", code, body)
+		}
+	})
+
+	t.Run("valid grant reads the config once", func(t *testing.T) {
+		grant := mintToken(t, priv, readGrant(now, "acme", http.MethodGet, configPath, "", "dash-acme"))
+		code, body := dashboardRead(t, srv, http.MethodGet, configPath, grant)
+		if code != http.StatusOK || !strings.Contains(body, `"cityRoot":"/srv/acme"`) {
+			t.Fatalf("status = %d, want 200 with the city's config (body: %s)", code, body)
+		}
+		if code, body := dashboardRead(t, srv, http.MethodGet, configPath, grant); code != http.StatusForbidden {
+			t.Fatalf("replayed grant: status = %d, want 403 (body: %s)", code, body)
+		}
+	})
+
+	t.Run("host-level route stays outside the gate", func(t *testing.T) {
+		if code, body := dashboardRead(t, srv, http.MethodGet, "/api/health", ""); code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body: %s)", code, body)
+		}
+	})
+}
+
+// With no read-auth key, the dashboard plane's per-city routes serve as before,
+// and a stray X-GC-City-Read header is ignored.
+func TestSupervisorMux_NoReadAuthServesDashboardCityReads(t *testing.T) {
+	srv := newDashboardSupervisor(t, nil)
+	for _, grant := range []string{"", "not-a-grant"} {
+		code, body := dashboardRead(t, srv, http.MethodGet, "/api/city/acme/config", grant)
+		if code != http.StatusOK || !strings.Contains(body, `"cityRoot":"/srv/acme"`) {
+			t.Fatalf("grant %q: status = %d, want 200 with the city's config (body: %s)", grant, code, body)
+		}
 	}
 }
