@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	ensureSupervisorRunningHook              = ensureSupervisorRunning
+	ensureSupervisorRunningHook              = ensureSupervisorRunningWithPolicy
 	reloadSupervisorHook                     = reloadSupervisor
 	supervisorAliveHook                      = supervisorAlive
 	unloadSupervisorServiceHook              = unloadSupervisorService
@@ -1116,7 +1116,16 @@ func supervisorProcessDescendsFrom(pid, ancestor int) (bool, error) {
 	}
 }
 
+// ensureSupervisorRunning is the zero-policy wrapper used by callers with
+// no registration context; the registration path threads a
+// supervisorRefreshPolicy through ensureSupervisorRunningWithPolicy so an
+// out-of-date service unit is not rewritten (and its supervisor cycled)
+// while other registered cities ride it.
 func ensureSupervisorRunning(stdout, stderr io.Writer) int {
+	return ensureSupervisorRunningWithPolicy(stdout, stderr, supervisorRefreshPolicy{})
+}
+
+func ensureSupervisorRunningWithPolicy(stdout, stderr io.Writer, refreshPolicy supervisorRefreshPolicy) int {
 	delegation, delegated, err := supervisorSystemdDelegation()
 	if err != nil {
 		fmt.Fprintf(stderr, "gc: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -1179,7 +1188,7 @@ func ensureSupervisorRunning(stdout, stderr io.Writer) int {
 	}
 	// Always regenerate the service file so upgrades pick up template
 	// changes (e.g. PATH captured from the user's shell).
-	if doSupervisorInstall(stdout, stderr) != 0 {
+	if doSupervisorInstallWithPolicy(stdout, stderr, refreshPolicy) != 0 {
 		if supervisorAlive() != 0 {
 			return 0
 		}
@@ -1632,7 +1641,15 @@ starts on login.`,
 	return cmd
 }
 
+// doSupervisorInstall is the zero-policy wrapper: the deliberate
+// `gc supervisor install` command (and other policy-less callers) always
+// rewrite an out-of-date unit. Registration threads a
+// supervisorRefreshPolicy through doSupervisorInstallWithPolicy.
 func doSupervisorInstall(stdout, stderr io.Writer) int {
+	return doSupervisorInstallWithPolicy(stdout, stderr, supervisorRefreshPolicy{})
+}
+
+func doSupervisorInstallWithPolicy(stdout, stderr io.Writer, refreshPolicy supervisorRefreshPolicy) int {
 	if err := refuseSupervisorOnWorkerSite(); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -1658,7 +1675,7 @@ func doSupervisorInstall(stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc supervisor install: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	return installSupervisorService(goruntime.GOOS, data, stdout, stderr)
+	return installSupervisorServiceWithPolicy(goruntime.GOOS, data, stdout, stderr, refreshPolicy)
 }
 
 func newSupervisorUninstallCmd(stdout, stderr io.Writer) *cobra.Command {
@@ -2546,7 +2563,13 @@ func warnSupervisorSystemdWarmRefreshPreservedUnit(stderr io.Writer, service str
 	fmt.Fprintf(stderr, "gc supervisor install: leaving refreshed systemd unit %s in place after warm-refresh failure; not restoring the previous unit because it may lack KillMode=process. Resolve the error, then run 'systemctl --user start %s' or rerun 'gc supervisor install'.\n", service, service) //nolint:errcheck // best-effort stderr
 }
 
+// installSupervisorLaunchd is the zero-policy wrapper; registration
+// threads a supervisorRefreshPolicy through installSupervisorLaunchdWithPolicy.
 func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Writer) int {
+	return installSupervisorLaunchdWithPolicy(data, stdout, stderr, supervisorRefreshPolicy{})
+}
+
+func installSupervisorLaunchdWithPolicy(data *supervisorServiceData, stdout, stderr io.Writer, refreshPolicy supervisorRefreshPolicy) int {
 	sweepStaleIsolatedSupervisorServices(stderr)
 	content, err := renderSupervisorTemplate(supervisorLaunchdTemplate, data)
 	if err != nil {
@@ -2566,6 +2589,15 @@ func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Wri
 	if hadCurrent && !supervisorInstallForce &&
 		!checkSupervisorInstallBinaryGuard("plist", path, supervisorLaunchdPlistGCPath(string(existing)), data.GCPath, stdout, stderr) {
 		return 1
+	}
+	// An out-of-date plist with a live supervisor: rewriting it would
+	// boot the job out and back (a supervisor cycle) — refuse that
+	// blast radius on behalf of the other registered cities unless the
+	// operator authorized it, leaving the file and the supervisor alone.
+	// Success keeps the caller on the graceful-reload path.
+	if hadCurrent && !contentUnchanged && supervisorAliveHook() != 0 && refreshPolicy.blocksSharedRefresh() {
+		refreshPolicy.printSharedRefreshNotice(stderr, "launchd job", path)
+		return 0
 	}
 	if contentUnchanged && supervisorAliveHook() != 0 {
 		fmt.Fprintf(stdout, "Installed launchd service: %s\n", path) //nolint:errcheck // best-effort stdout
@@ -2687,7 +2719,13 @@ func stopSupervisorSystemdForWarmRefresh(service string) ([]string, error) {
 	return killArgs, nil
 }
 
+// installSupervisorSystemd is the zero-policy wrapper; registration
+// threads a supervisorRefreshPolicy through installSupervisorSystemdWithPolicy.
 func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Writer) int {
+	return installSupervisorSystemdWithPolicy(data, stdout, stderr, supervisorRefreshPolicy{})
+}
+
+func installSupervisorSystemdWithPolicy(data *supervisorServiceData, stdout, stderr io.Writer, refreshPolicy supervisorRefreshPolicy) int {
 	sweepStaleIsolatedSupervisorServices(stderr)
 	// Check the binary guard before probing systemd so a refused install
 	// emits no systemctl calls for the install itself (the stale-service
@@ -2740,6 +2778,16 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 	}
 	contentChanged := string(existing) != content
 	active := supervisorSystemctlActive(service)
+	// An out-of-date unit with an active supervisor: rewriting it leads
+	// to the daemon-reload + warm-refresh stop/start below — a supervisor
+	// cycle. Refuse that blast radius on behalf of the other registered
+	// cities unless the operator authorized it, leaving the file and the
+	// supervisor alone. Success keeps the caller on the
+	// graceful-reload path.
+	if contentChanged && active && refreshPolicy.blocksSharedRefresh() {
+		refreshPolicy.printSharedRefreshNotice(stderr, "service unit", path)
+		return 0
+	}
 	if contentChanged && active {
 		pid, ready, err := supervisorRunningPreserveSignalReady()
 		if err != nil {

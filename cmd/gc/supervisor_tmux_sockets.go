@@ -272,18 +272,24 @@ func supervisorIdleTmuxSocketDirMove(svc supervisorTmuxService, installed []byte
 // installSupervisorService installs data as goos's platform service, unless
 // the install would move the supervisor's tmux sockets away from the
 // sessions it preserves (refuseSupervisorInstallTmuxSocketDirMove).
+// installSupervisorService is the zero-policy wrapper; registration
+// threads a supervisorRefreshPolicy through installSupervisorServiceWithPolicy.
 func installSupervisorService(goos string, data *supervisorServiceData, stdout, stderr io.Writer) int {
+	return installSupervisorServiceWithPolicy(goos, data, stdout, stderr, supervisorRefreshPolicy{})
+}
+
+func installSupervisorServiceWithPolicy(goos string, data *supervisorServiceData, stdout, stderr io.Writer, refreshPolicy supervisorRefreshPolicy) int {
 	switch goos {
 	case "darwin":
 		if refuseSupervisorInstallTmuxSocketDirMove(launchdTmuxService(), supervisorLaunchdTemplate, data, stderr) {
 			return 1
 		}
-		return installSupervisorLaunchd(data, stdout, stderr)
+		return installSupervisorLaunchdWithPolicy(data, stdout, stderr, refreshPolicy)
 	case "linux":
 		if refuseSupervisorInstallTmuxSocketDirMove(systemdTmuxService(), supervisorSystemdTemplate, data, stderr) {
 			return 1
 		}
-		return installSupervisorSystemd(data, stdout, stderr)
+		return installSupervisorSystemdWithPolicy(data, stdout, stderr, refreshPolicy)
 	default:
 		fmt.Fprintf(stderr, "gc supervisor install: %v\n", &supervisorServiceManagerUnsupportedError{GOOS: goos, Op: "gc supervisor install"}) //nolint:errcheck // best-effort stderr
 		return 1

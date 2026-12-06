@@ -187,7 +187,12 @@ func withSupervisorTestHooks(t *testing.T, ensure func(stdout, stderr io.Writer)
 	oldTimeout := supervisorCityReadyTimeout
 	oldPoll := supervisorCityPollInterval
 
-	ensureSupervisorRunningHook = ensure
+	// The ensure stub keeps its policy-free shape: tests that stub the
+	// ensure step do not exercise the shared-refresh gate, so the policy
+	// is accepted and dropped.
+	ensureSupervisorRunningHook = func(stdout, stderr io.Writer, _ supervisorRefreshPolicy) int {
+		return ensure(stdout, stderr)
+	}
 	reloadSupervisorHook = reload
 	supervisorAliveHook = alive
 	supervisorCityRunningHook = running

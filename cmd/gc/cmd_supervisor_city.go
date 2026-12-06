@@ -355,8 +355,9 @@ func confirmCrossCitySupervisorImpact(cityPath string, promptOnImpact bool, stde
 	for _, e := range others {
 		fmt.Fprintf(stderr, "  - %s (%s)\n", e.EffectiveName(), e.Path) //nolint:errcheck // best-effort stderr
 	}
-	fmt.Fprintln(stderr, "Reload normally uses a graceful socket reload (same supervisor PID), but escalates to a non-graceful kill-and-respawn") //nolint:errcheck // best-effort stderr
-	fmt.Fprintln(stderr, "if the supervisor is absent, drifted, or in a zombie state — which cycles those cities' in-flight work.")               //nolint:errcheck // best-effort stderr
+	fmt.Fprintln(stderr, "Reload normally uses a graceful socket reload (same supervisor PID). A non-graceful restart of a live, drifted")      //nolint:errcheck // best-effort stderr
+	fmt.Fprintln(stderr, "supervisor now needs --allow-supervisor-restart (or a deliberate supervisor restart); replacing an absent or zombie") //nolint:errcheck // best-effort stderr
+	fmt.Fprintln(stderr, "supervisor still happens, and cycles those cities' in-flight work.")                                                  //nolint:errcheck // best-effort stderr
 	if assumeYesForSupervisorCycle {
 		fmt.Fprintln(stderr, "Continuing (--yes).") //nolint:errcheck // best-effort stderr
 		return true
@@ -477,7 +478,10 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 
 	fmt.Fprintf(stdout, "Registered city '%s' (%s)\n", entry.EffectiveName(), entry.Path) //nolint:errcheck // best-effort stdout
 
-	if ensureSupervisorRunningHook(stdout, stderr) != 0 {
+	// Gathered once, before the first ensure call, so both the initial
+	// attempt and the zombie-retry see the same shared-refresh policy.
+	refreshPolicy := supervisorRefreshPolicyFor(cityPath, commandName)
+	if ensureSupervisorRunningHook(stdout, stderr, refreshPolicy) != 0 {
 		keepRegisteredCity(entry, stderr, commandName, "supervisor did not start")
 		return 1
 	}
@@ -490,7 +494,7 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 		for supervisorAliveHook() != 0 && time.Now().Before(deadline) {
 			time.Sleep(250 * time.Millisecond)
 		}
-		if ensureSupervisorRunningHook(stdout, stderr) != 0 {
+		if ensureSupervisorRunningHook(stdout, stderr, refreshPolicy) != 0 {
 			keepRegisteredCity(entry, stderr, commandName, "supervisor did not start after retry")
 			return 1
 		}
