@@ -29,9 +29,11 @@ type scanResult struct {
 // goroutine and waits for it no longer than budget (or ctx) allows. A /proc
 // walk stuck on a hung read cannot be canceled, so on expiry the scan is
 // abandoned and the caller gets no roots and an error wrapping
-// [ErrProcessTableScanUnavailable] and the reason the wait ended. A scan that
-// returns by the deadline, including at the instant it expires, is honored: its
-// roots and error pass through unchanged.
+// [ErrProcessTableScanUnavailable] and the reason the wait ended. A scan whose
+// result has been delivered by the time the wait ends is honored, including one
+// observed only after the deadline fires: its roots and error pass through
+// unchanged. A scan returning at the same instant as expiry may be reported as
+// unavailable.
 //
 // At most one scan per key is in flight. While one is, a new call under that
 // key returns the same error at once without starting another. The key is
