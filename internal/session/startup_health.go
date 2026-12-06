@@ -242,6 +242,12 @@ func (s *Store) SaveStartupHealthEpisode(ep StartupHealthEpisode) error {
 	return nil
 }
 
+// OpenStartupHealthEpisodes is a RED-phase stub so the tests compile and fail
+// on behavior; the GREEN commit replaces it with the one-read implementation.
+func (s *Store) OpenStartupHealthEpisodes() (map[string]StartupHealthEpisode, error) {
+	return map[string]StartupHealthEpisode{}, nil
+}
+
 // ListStartupHealthEpisodes returns every persisted startup-health episode,
 // including ones behind a closed bead: a doctor check surfacing active
 // episodes must not silently miss one because some other path already closed
