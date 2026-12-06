@@ -69,8 +69,8 @@ func TestSeamsLifecycle(t *testing.T) {
 	if _, err := att.Peek(ctx, 10); err != nil {
 		t.Fatalf("Peek: %v", err)
 	}
-	if err := att.Nudge(ctx, runtime.TextContent("x")); err != nil {
-		t.Fatalf("Nudge: %v", err)
+	if err := att.Nudge(ctx, runtime.TextContent("x")); !errors.Is(err, runtime.ErrNudgeUnsupported) {
+		t.Fatalf("Nudge = %v, want runtime.ErrNudgeUnsupported", err)
 	}
 	if err := att.SendKeys(ctx, "Enter"); err != nil {
 		t.Fatalf("SendKeys: %v", err)
