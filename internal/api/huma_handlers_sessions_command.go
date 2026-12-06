@@ -401,8 +401,22 @@ func (s *Server) humaCreateProviderSession(_ context.Context, store beads.Sessio
 			s.emitSessionCreateFailed(reqID, "create_failed", createErr.Error())
 			return
 		}
+		// keepSession finishes a session the create keeps: its metadata and title.
+		keepSession := func() {
+			s.persistSessionMeta(store, info.ID, body.ProjectID, optMeta)
+			titleProvider := s.resolveTitleProvider()
+			MaybeGenerateTitleAsync(store, info.ID, body.Title, body.Message, titleProvider, info.WorkDir, func(format string, args ...any) {
+				fmt.Fprintf(os.Stderr, "session %s: "+format+"\n", append([]any{info.ID}, args...)...)
+			})
+		}
 		if msg := strings.TrimSpace(body.Message); msg != "" {
 			if sendErr := s.deliverInitialMessage(context.Background(), store, info.ID, msg); sendErr != nil {
+				if errors.Is(sendErr, runtime.ErrNudgeUnsupported) {
+					keepSession()
+					s.emitSessionCreateFailedFor(reqID, info.ID, messageDeliveryUnsupportedCode,
+						fmt.Sprintf("session %s was created, but its initial message was not delivered: %v", info.ID, sendErr))
+					return
+				}
 				if rollbackErr := s.rollbackCreatedSession(store, info.ID); rollbackErr != nil {
 					s.emitSessionCreateFailedFor(reqID, info.ID, "message_delivery_failed",
 						fmt.Sprintf("initial message delivery failed: %v (rollback failed: %v)", sendErr, rollbackErr))
@@ -415,11 +429,7 @@ func (s *Server) humaCreateProviderSession(_ context.Context, store beads.Sessio
 		resp := sessionToResponse(info, s.state.Config())
 		asProviderSession(&resp)
 		s.emitSessionCreateSucceeded(reqID, resp)
-		s.persistSessionMeta(store, info.ID, body.ProjectID, optMeta)
-		titleProvider := s.resolveTitleProvider()
-		MaybeGenerateTitleAsync(store, info.ID, body.Title, body.Message, titleProvider, info.WorkDir, func(format string, args ...any) {
-			fmt.Fprintf(os.Stderr, "session %s: "+format+"\n", append([]any{info.ID}, args...)...)
-		})
+		keepSession()
 	}()
 
 	out := &SessionCreateOutput{Status: http.StatusAccepted}
@@ -1132,7 +1142,10 @@ func (s *Server) sendMessage(ctx context.Context, d messageDelivery, send *messa
 	outcome, err := s.submitMessageToSessionFor(ctx, d.store, id, message, session.SubmitIntentDefault, resume, opDeliveryOf(d.adm))
 	if err != nil {
 		code := "message_failed"
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		switch {
+		case errors.Is(err, runtime.ErrNudgeUnsupported):
+			code = messageDeliveryUnsupportedCode
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
 			code = "timeout"
 		}
 		send.post(messageResult{sessionID: id, errorCode: code, err: err})

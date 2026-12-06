@@ -37,6 +37,8 @@ type Refusal struct {
 type Sentinels struct {
 	// Unsupported closes failed{unsupported}.
 	Unsupported []error
+	// InputUnsupported closes a message failed{input_unsupported}.
+	InputUnsupported []error
 	// Stale closes skipped{stale} (sync verbs).
 	Stale []error
 	// NotNeeded closes a kill skipped{not_needed}.
@@ -77,6 +79,8 @@ func (s Sentinels) MessageResult(queued bool, err error) Result {
 		return Result{Outcome: succeeded(ViaLegacyDelivered)}
 	case matches(err, s.Unsupported):
 		return Result{Outcome: failed(opjournal.ReasonUnsupported)}
+	case matches(err, s.InputUnsupported):
+		return Result{Outcome: failed(opjournal.ReasonInputUnsupported)}
 	case matches(err, s.ConversationClosed):
 		return Result{Outcome: skipped(opjournal.ReasonConversationClosed)}
 	case matches(err, s.SessionGone):

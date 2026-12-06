@@ -1213,6 +1213,7 @@ func TestCLIMessageOpResult(t *testing.T) {
 		{name: "failed interrupt records no degradation", err: errors.New("x"), interrupt: unfenced, arm: opjournal.ArmFailed, reason: opjournal.ReasonOther},
 		{name: "refusal", err: &cliMessageRefusal{why: cliOpRefusedPendingInteraction, err: errors.New("prompt")}, arm: opjournal.ArmFailed, reason: opjournal.RefusedReasonPrefix + cliOpRefusedPendingInteraction},
 		{name: "unsupported", err: session.ErrTurnInterruptUnsupported, arm: opjournal.ArmFailed, reason: opjournal.ReasonUnsupported},
+		{name: "no input channel", err: fmt.Errorf("subprocess: %w", runtime.ErrNudgeUnsupported), arm: opjournal.ArmFailed, reason: opjournal.ReasonInputUnsupported},
 		{name: "closed", err: session.ErrSessionClosed, arm: opjournal.ArmSkipped, reason: opjournal.ReasonConversationClosed},
 		{name: "session not found", err: session.ErrSessionNotFound, arm: opjournal.ArmFailed, reason: opjournal.ReasonSessionGone},
 		{name: "runtime session not found", err: fmt.Errorf("nudging: %w", runtime.ErrSessionNotFound), arm: opjournal.ArmFailed, reason: opjournal.ReasonSessionGone},

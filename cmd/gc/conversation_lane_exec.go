@@ -957,9 +957,11 @@ func laneWaitStarted(ops []opjournal.Op, at time.Time) time.Time {
 // nudge refused on a pending interaction, whichever runtime refused it, one
 // the runtime reports never sent, or one it deferred because the session was
 // running a turn its submit would interrupt (runtime.ErrSessionBusy, nothing
-// left typed), is a transient miss, which counts no failure. Any other error
-// may have come after input reached the session, so it is Unknown too: a
-// retake under a fresh key would deliver it twice.
+// left typed), is a transient miss, which counts no failure. A runtime with
+// no input channel (runtime.ErrNudgeUnsupported) sent nothing and never will,
+// so the op closes failed{input_unsupported}. Any other error may have come
+// after input reached the session, so it is Unknown too: a retake under a
+// fresh key would deliver it twice.
 func laneDeliveryResult(res worker.NudgeResult, err error, at time.Time, unfencedReq, steer bool) opjournal.DeliveryResult {
 	via := laneViaLive
 	switch {
@@ -990,6 +992,8 @@ func laneDeliveryResult(res worker.NudgeResult, err error, at time.Time, unfence
 		return delivered(opjournal.AckDeliveredUnobserved, laneDegradationTurnStartUnobserved)
 	case errors.Is(err, runtime.ErrNudgeRejected):
 		return opjournal.Rejected{KeyRejected: true, Reason: err.Error()}
+	case errors.Is(err, runtime.ErrNudgeUnsupported):
+		return opjournal.Rejected{Arm: opjournal.ArmFailed, Reason: opjournal.ReasonInputUnsupported, Cause: err}
 	case errors.Is(err, runtime.ErrSessionBusy):
 		return opjournal.NotDelivered{Transient: true, Cause: err}
 	case errors.Is(err, runtime.ErrNudgeDeliveryUnconfirmed), errors.As(err, &miss) && miss.Partial:

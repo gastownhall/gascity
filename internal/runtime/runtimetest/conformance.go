@@ -47,6 +47,13 @@ type Options struct {
 	// restarts. When true, Start_DuplicateReturnsError instead asserts the
 	// second Start succeeds and the session is still reported running.
 	DuplicateStartReconnects bool
+
+	// NudgeUnsupported declares that this provider has no input channel
+	// (subprocess). Nudge_RunningSession and FencedInput_MatchingFenceDelivers
+	// then require runtime.ErrNudgeUnsupported instead of a delivery, because
+	// a nil answer would read as delivered. Every other provider leaves it
+	// false and is held to real delivery.
+	NudgeUnsupported bool
 }
 
 // RunProviderTests runs the full conformance suite against a Provider.
@@ -68,7 +75,7 @@ func RunProviderTestsWithOptions(t *testing.T, newSession Factory, opts Options)
 	t.Run("SharedSession", func(t *testing.T) {
 		sp, cfg, name := newSession(t)
 		startOrSkip(t, opts, sp, name, cfg, "Start shared session")
-		RunSessionTests(t, sp, cfg, name)
+		runSessionTests(t, sp, cfg, name, opts)
 	})
 }
 
@@ -568,7 +575,13 @@ func runFencedInputTests(t *testing.T, newSession Factory, opts Options) {
 		fp := sp.(runtime.FencedInputProvider)
 		ctx := context.Background()
 		text := "fenced-in-" + name
-		if err := fp.NudgeFenced(ctx, name, runtime.TextContent(text), runtime.FencedNudge{Fence: fence, Immediate: true}); err != nil {
+		err := fp.NudgeFenced(ctx, name, runtime.TextContent(text), runtime.FencedNudge{Fence: fence, Immediate: true})
+		switch {
+		case opts.NudgeUnsupported:
+			if !errors.Is(err, runtime.ErrNudgeUnsupported) {
+				t.Errorf("NudgeFenced under the session's fence = %v, want runtime.ErrNudgeUnsupported from a provider with no input channel", err)
+			}
+		case err != nil:
 			t.Errorf("NudgeFenced under the session's fence: %v", err)
 		}
 		if err := fp.SendKeysFenced(ctx, name, fence, "Enter"); err != nil {
@@ -671,6 +684,13 @@ func handleStartError(t *testing.T, opts Options, err error, label string) {
 // The caller is responsible for starting the session before calling this
 // function and stopping it afterward.
 func RunSessionTests(t *testing.T, sp runtime.Provider, cfg runtime.Config, name string) {
+	t.Helper()
+
+	runSessionTests(t, sp, cfg, name, Options{})
+}
+
+// runSessionTests is RunSessionTests under opts.
+func runSessionTests(t *testing.T, sp runtime.Provider, cfg runtime.Config, name string, opts Options) {
 	t.Helper()
 	_ = cfg // reserved for future use
 
@@ -856,8 +876,16 @@ func RunSessionTests(t *testing.T, sp runtime.Provider, cfg runtime.Config, name
 	})
 
 	t.Run("Nudge_RunningSession", func(t *testing.T) {
-		// A delivery whose turn start went unobserved is still a delivery.
-		if err := sp.Nudge(name, runtime.TextContent("hello")); !runtime.NudgeDelivered(err) {
+		err := sp.Nudge(name, runtime.TextContent("hello"))
+		switch {
+		case opts.NudgeUnsupported:
+			// Nil would read as delivered, so a provider with no input
+			// channel must say so.
+			if !errors.Is(err, runtime.ErrNudgeUnsupported) {
+				t.Errorf("Nudge = %v, want runtime.ErrNudgeUnsupported from a provider with no input channel", err)
+			}
+		case !runtime.NudgeDelivered(err):
+			// A delivery whose turn start went unobserved is still a delivery.
 			t.Errorf("Nudge: %v", err)
 		}
 	})

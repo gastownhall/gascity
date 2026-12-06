@@ -7,6 +7,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -172,7 +173,16 @@ func validateProofOptionsArg(arg ast.Expr, opts ProofOptions, imports map[string
 		return fmt.Errorf("contract runner options argument must be an inline %s composite literal", renderSymbolRef(runtimetestOptionsType))
 	}
 
-	sawDuplicateStartReconnects := false
+	// The bool fields ProofOptions declares, each with the value the ledger wants.
+	type boolField struct {
+		name string
+		want bool
+	}
+	fields := []boolField{
+		{"DuplicateStartReconnects", opts.DuplicateStartReconnects},
+		{"NudgeUnsupported", opts.NudgeUnsupported},
+	}
+	saw := make(map[string]bool, len(fields))
 	for _, elt := range lit.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
 		if !ok {
@@ -182,22 +192,23 @@ func validateProofOptionsArg(arg ast.Expr, opts ProofOptions, imports map[string
 		if !ok {
 			return fmt.Errorf("options literal has a non-identifier field key")
 		}
-		switch key.Name {
-		case "DuplicateStartReconnects":
-			sawDuplicateStartReconnects = true
-			value, ok := unparen(kv.Value).(*ast.Ident)
-			if !ok || (value.Name != "true" && value.Name != "false") {
-				return fmt.Errorf("options field DuplicateStartReconnects must be a literal bool")
-			}
-			if got := value.Name == "true"; got != opts.DuplicateStartReconnects {
-				return fmt.Errorf("options field DuplicateStartReconnects is %t, want %t", got, opts.DuplicateStartReconnects)
-			}
-		default:
+		i := slices.IndexFunc(fields, func(f boolField) bool { return f.name == key.Name })
+		if i < 0 {
 			return fmt.Errorf("options literal field %s is not allowed", key.Name)
 		}
+		saw[key.Name] = true
+		value, ok := unparen(kv.Value).(*ast.Ident)
+		if !ok || (value.Name != "true" && value.Name != "false") {
+			return fmt.Errorf("options field %s must be a literal bool", key.Name)
+		}
+		if got := value.Name == "true"; got != fields[i].want {
+			return fmt.Errorf("options field %s is %t, want %t", key.Name, got, fields[i].want)
+		}
 	}
-	if opts.DuplicateStartReconnects && !sawDuplicateStartReconnects {
-		return fmt.Errorf("options literal must set DuplicateStartReconnects: true explicitly")
+	for _, f := range fields {
+		if f.want && !saw[f.name] {
+			return fmt.Errorf("options literal must set %s: true explicitly", f.name)
+		}
 	}
 	return nil
 }

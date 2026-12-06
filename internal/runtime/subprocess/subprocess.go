@@ -557,9 +557,10 @@ func envValue(env []string, key string) string {
 }
 
 // Nudge is not supported by the subprocess provider — there is no
-// interactive terminal to send messages to. Returns nil (best-effort).
+// interactive terminal to send messages to. Returns ErrNudgeUnsupported so
+// callers do not count an undelivered no-op as delivered.
 func (p *Provider) Nudge(_ string, _ []runtime.ContentBlock) error {
-	return nil
+	return runtime.ErrNudgeUnsupported
 }
 
 // SendKeys is not supported by the subprocess provider — there is no

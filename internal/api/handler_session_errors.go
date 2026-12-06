@@ -14,11 +14,22 @@ import (
 // and the async request.failed result of an interrupt_now submit.
 const turnInterruptUnsupportedCode = "turn_interrupt_unsupported"
 
+// messageDeliveryUnsupportedCode is the error code of a message the
+// session's runtime cannot take at all (runtime.ErrNudgeUnsupported, a
+// subprocess session): a /submit, a /messages, or a create's initial
+// message. A create keeps the session and names it: the session runs without
+// the message, and a retry would only create another session that cannot
+// take it either.
+const messageDeliveryUnsupportedCode = "message_delivery_unsupported"
+
 // sessionSubmitFailureCode is the request.failed error code for an async
 // submit that failed with err.
 func sessionSubmitFailureCode(err error) string {
 	if errors.Is(err, session.ErrTurnInterruptUnsupported) {
 		return turnInterruptUnsupportedCode
+	}
+	if errors.Is(err, runtime.ErrNudgeUnsupported) {
+		return messageDeliveryUnsupportedCode
 	}
 	return "submit_failed"
 }

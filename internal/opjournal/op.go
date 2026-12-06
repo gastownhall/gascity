@@ -64,7 +64,12 @@ const (
 	// with the runtime, and the session has none until a start brings one
 	// back. Older builds read it as failed{other}.
 	ReasonRestartNotStarted = "restart_not_started"
-	RefusedReasonPrefix     = "refused:"
+	// ReasonInputUnsupported is a message the session's runtime can never
+	// take: it has no input channel. unsupported, by contrast, is one way
+	// of delivering (steer, interrupt, respond) the runtime cannot perform.
+	// Older builds read it as failed{other}.
+	ReasonInputUnsupported = "input_unsupported"
+	RefusedReasonPrefix    = "refused:"
 	// ReasonRefusedAction closes a respond whose action the pending prompt
 	// does not offer, or whose answer the runtime refused as invalid.
 	ReasonRefusedAction = RefusedReasonPrefix + "action"
@@ -89,7 +94,7 @@ var knownFailedReasons = []string{
 	ReasonExpiredBeforeStart, ReasonDeadlineInFlight, ReasonNoBoundary, ReasonProviderUnavailable,
 	ReasonAmbiguousDelivery, ReasonPoison, ReasonUnsupported, ReasonUnauthorized, ReasonCreateFailed,
 	ReasonHeld, ReasonSessionGone, ReasonClosedExternally, ReasonOther, ReasonReplacementNotPrepared,
-	ReasonRestartNotStarted,
+	ReasonRestartNotStarted, ReasonInputUnsupported,
 }
 
 var knownSkippedReasons = []string{

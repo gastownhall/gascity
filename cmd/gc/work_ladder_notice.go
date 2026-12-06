@@ -263,8 +263,8 @@ func ladderNoticeOpID(st *opjournal.Store, row beads.Bead, key workladder.ClaimK
 // ladderNoticeFate reads mark m's op (op, or the read's err) at now. A
 // notice that never reached the seat in its window is settled failed and
 // undelivered, for its caller to classify by cause; one the lane closed
-// provider_unavailable is refused: the lane recorded the runtime
-// unavailable.
+// provider_unavailable or input_unsupported is refused: the lane recorded
+// the runtime unavailable, or a runtime with no input channel.
 func ladderNoticeFate(op opjournal.Op, err error, m workladder.NoticeMark, now time.Time) ladderNoticeResult {
 	r := ladderNoticeResult{op: m.Op}
 	if err == nil {
@@ -310,7 +310,7 @@ func ladderNoticeFate(op opjournal.Op, err error, m workladder.NoticeMark, now t
 			why += ": " + op.LastError
 		}
 		switch reason {
-		case opjournal.ReasonProviderUnavailable:
+		case opjournal.ReasonProviderUnavailable, opjournal.ReasonInputUnsupported:
 			return settled(workladder.NoticeRefused, why)
 		case opjournal.ReasonExpiredBeforeStart:
 			return undelivered(why)

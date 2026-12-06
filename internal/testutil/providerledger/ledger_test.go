@@ -524,6 +524,12 @@ func TestCatalogBindsFakeAndBothSubprocessConstructors(t *testing.T) {
 			if claim.Waiver != nil && claim.Waiver.Owner != runtimeContractWaiverOwner {
 				t.Errorf("waiver owner drifted from runtimeContractWaiverOwner: got %q on %s", claim.Waiver.Owner, renderSymbolRef(claim.Constructor))
 			}
+			// Only subprocess has no input channel; every other provider is
+			// held to real nudge delivery.
+			noInput := claim.Proof != nil && claim.Proof.Options != nil && claim.Proof.Options.NudgeUnsupported
+			if noInput != (entry.ID == "runtime.builtin.subprocess" && claim.Disposition == DispositionProved) {
+				t.Errorf("%s proof declares NudgeUnsupported = %t, want it on the subprocess proofs only", renderSymbolRef(claim.Constructor), noInput)
+			}
 		}
 	}
 	if fakeProof == nil {
@@ -2038,6 +2044,7 @@ func TestValidateProofRefsChecksContractRunnerOptions(t *testing.T) {
 )
 `
 	reconnects := &ProofOptions{DuplicateStartReconnects: true}
+	noInput := &ProofOptions{NudgeUnsupported: true}
 	noKnob := &ProofOptions{}
 	tests := []struct {
 		name     string
@@ -2156,6 +2163,30 @@ func TestValidateProofRefsChecksContractRunnerOptions(t *testing.T) {
 			options:  reconnects,
 			trailing: `, contractalias.Options{}`,
 			want:     "options literal must set DuplicateStartReconnects: true explicitly",
+		},
+		{
+			name:     "no input channel matching the ledger",
+			options:  noInput,
+			trailing: `, contractalias.Options{NudgeUnsupported: true}`,
+		},
+		{
+			name:     "no input channel where the ledger declares none",
+			options:  noKnob,
+			trailing: `, contractalias.Options{NudgeUnsupported: true}`,
+			want:     "options field NudgeUnsupported is true, want false",
+		},
+		{
+			name:     "no input channel omitted where the ledger declares it",
+			options:  noInput,
+			trailing: `, contractalias.Options{}`,
+			want:     "options literal must set NudgeUnsupported: true explicitly",
+		},
+		{
+			name:     "no input channel set from a variable",
+			options:  noInput,
+			preamble: "var unsupported bool\n",
+			trailing: `, contractalias.Options{NudgeUnsupported: unsupported}`,
+			want:     "options field NudgeUnsupported must be a literal bool",
 		},
 	}
 
