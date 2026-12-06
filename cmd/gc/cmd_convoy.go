@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"text/tabwriter"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -1627,13 +1629,81 @@ func renderConvoyStatusFromAPI(cr api.CachedRead[api.ConvoyStatusView], jsonOut 
 	return 0
 }
 
-// doConvoyStatusFallback is the direct-bd path for "gc convoy status".
-func doConvoyStatusFallback(cityPath, convoyID string, jsonOut bool, stdout, stderr io.Writer) int {
-	store, code := openConvoyStoreByIDAt(convoyID, cityPath, stderr, "gc convoy status")
+// convoyStatusLocalReadTimeout bounds the local read of "gc convoy status":
+// the city config load, the by-id store open and resolution probe, the convoy
+// Get and the member listing. beads.Store takes no context, so a stalled
+// store call would otherwise hang the command and every formula step that
+// calls it. 2m sits above the native store's 90s read-retry budget
+// (nativeReadRetryBudget), so a read that rides out a managed Dolt restart
+// still completes. It is a var so tests can shorten it.
+var convoyStatusLocalReadTimeout = 2 * time.Minute
+
+// convoyStatusLocalResult is the outcome of the local convoy status read.
+// A non-zero code means the store open already wrote its message (and the
+// gc doctor hint) to the diagnostics writer; err is a read error the caller
+// prints as "gc convoy status: <err>".
+type convoyStatusLocalResult struct {
+	convoy   beads.Bead
+	children []beads.Bead
+	code     int
+	err      error
+}
+
+// convoyStatusLocalRead is the test seam for the bounded local read.
+var convoyStatusLocalRead = readConvoyStatusLocal
+
+// readConvoyStatusLocal opens the store that owns convoyID and reads the
+// convoy and its members. Open diagnostics go to diag.
+func readConvoyStatusLocal(cityPath, convoyID string, diag io.Writer) convoyStatusLocalResult {
+	store, code := openConvoyStoreByIDAt(convoyID, cityPath, diag, "gc convoy status")
 	if store == nil {
-		return code
+		return convoyStatusLocalResult{code: code}
 	}
-	return doConvoyStatusWithJSON(store, []string{convoyID}, jsonOut, stdout, stderr)
+	convoy, children, err := readConvoyStatus(convoyID, store.Get, func(id string) ([]beads.Bead, error) {
+		return listConvoyChildren(store, id, true)
+	})
+	return convoyStatusLocalResult{convoy: convoy, children: children, err: err}
+}
+
+// doConvoyStatusFallback is the direct-bd path for "gc convoy status". The
+// read runs under convoyStatusLocalReadTimeout on its own goroutine writing
+// to a private buffer; rendering happens here on the caller's writers. When
+// the bound expires it reports the convoy, city and bound with the gc doctor
+// hint and returns 1; the abandoned read's late output is dropped.
+func doConvoyStatusFallback(cityPath, convoyID string, jsonOut bool, stdout, stderr io.Writer) int {
+	type readOutcome struct {
+		result convoyStatusLocalResult
+		diag   *bytes.Buffer
+	}
+	// Read the seam and the bound before spawning: an abandoned read can
+	// outlive the caller, and with it a test's restore of the package vars.
+	read := convoyStatusLocalRead
+	bound := convoyStatusLocalReadTimeout
+	done := make(chan readOutcome, 1)
+	go func() {
+		var diag bytes.Buffer
+		result := read(cityPath, convoyID, &diag)
+		done <- readOutcome{result: result, diag: &diag}
+	}()
+
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case out := <-done:
+		stderr.Write(out.diag.Bytes()) //nolint:errcheck // best-effort stderr
+		if out.result.code != 0 {
+			return out.result.code
+		}
+		if out.result.err != nil {
+			fmt.Fprintf(stderr, "gc convoy status: %v\n", out.result.err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		return renderConvoyStatus(out.result.convoy, out.result.children, jsonOut, stdout, stderr)
+	case <-timer.C:
+		fmt.Fprintf(stderr, "gc convoy status: local store read of convoy %s in %s did not finish within %s\n", convoyID, cityPath, bound) //nolint:errcheck // best-effort stderr
+		fmt.Fprintln(stderr, "hint: run \"gc doctor\" for diagnostics")                                                                    //nolint:errcheck // best-effort stderr
+		return 1
+	}
 }
 
 // doConvoyStatus shows detailed status of a convoy and its children.
@@ -1646,26 +1716,39 @@ func doConvoyStatusWithJSON(store beads.Store, args []string, jsonOut bool, stdo
 		fmt.Fprintln(stderr, "gc convoy status: missing convoy ID") //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	id := args[0]
-
-	convoy, err := store.Get(id)
+	convoy, children, err := readConvoyStatus(args[0], store.Get, func(id string) ([]beads.Bead, error) {
+		return listConvoyChildren(store, id, true)
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "gc convoy status: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
+	}
+	return renderConvoyStatus(convoy, children, jsonOut, stdout, stderr)
+}
+
+// readConvoyStatus reads convoy id through get and its members (closed ones
+// included) through members. It fails when the bead is not a convoy. The
+// reads are passed as functions, not a store, so the bounded local route and
+// doConvoyStatusWithJSON share it without another raw-store parameter.
+func readConvoyStatus(id string, get func(string) (beads.Bead, error), members func(string) ([]beads.Bead, error)) (beads.Bead, []beads.Bead, error) {
+	convoy, err := get(id)
+	if err != nil {
+		return beads.Bead{}, nil, err
 	}
 	if convoy.Type != "convoy" {
-		fmt.Fprintf(stderr, "gc convoy status: bead %s is not a convoy\n", id) //nolint:errcheck // best-effort stderr
-		return 1
+		return beads.Bead{}, nil, fmt.Errorf("bead %s is not a convoy", id)
 	}
-
-	children, err := listConvoyChildren(store, id, true)
+	children, err := members(id)
 	if err != nil {
-		fmt.Fprintf(stderr, "gc convoy status: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
+		return beads.Bead{}, nil, err
 	}
+	return convoy, children, nil
+}
 
+// renderConvoyStatus writes gc convoy status's text or JSON output for a
+// convoy and its members and returns the exit code.
+func renderConvoyStatus(convoy beads.Bead, children []beads.Bead, jsonOut bool, stdout, stderr io.Writer) int {
 	progress := convoyProgressFromChildren(children)
-
 	if jsonOut {
 		return writeConvoyStatusJSON(convoy, children, progress, stdout, stderr)
 	}

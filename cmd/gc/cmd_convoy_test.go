@@ -17,7 +17,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -30,6 +32,7 @@ import (
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/storeref"
 	"github.com/gastownhall/gascity/internal/suspensionstate"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // --- gc convoy create ---
@@ -4865,5 +4868,316 @@ func TestConvoyCreateWithoutRigFlagKeepsDefaultPlacement(t *testing.T) {
 				requireConvoyTrack(t, convoyRigFlagStore(t, cityDir, tc.wantScope), convoyID, issueID)
 			}
 		})
+	}
+}
+
+// --- gc convoy status local read bound ---
+
+// convoyStatusLocalStallCity writes a file-store city with no API port (so
+// `gc convoy status` takes the local route) holding convoy tc-1 and one member.
+func convoyStatusLocalStallCity(t *testing.T) string {
+	t.Helper()
+	cityDir := t.TempDir()
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+	t.Setenv("GC_CITY", cityDir)
+	t.Setenv("GC_CITY_PATH", "")
+	t.Setenv("GC_CITY_ROOT", "")
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	store, err := openCityStoreAt(cityDir)
+	if err != nil {
+		t.Fatalf("openCityStoreAt: %v", err)
+	}
+	convoy, err := store.Create(beads.Bead{Title: "release train", Type: "convoy"})
+	if err != nil {
+		t.Fatalf("create convoy: %v", err)
+	}
+	if _, err := store.Create(beads.Bead{Title: "ship docs", ParentID: convoy.ID}); err != nil {
+		t.Fatalf("create member: %v", err)
+	}
+	if convoy.ID != "tc-1" {
+		t.Fatalf("convoy id = %q, want tc-1", convoy.ID)
+	}
+	return cityDir
+}
+
+// convoyStatusStall decides which store call blocks: shared by every store
+// the command opens, so "the nth Get of the convoy" counts across opens.
+type convoyStatusStall struct {
+	convoyID string
+	getN     int64 // block the getN-th Get(convoyID); 0 = never
+	list     bool  // block List with ParentID == convoyID
+	gets     atomic.Int64
+	once     sync.Once
+	entered  chan struct{}
+	release  chan struct{}
+}
+
+func (s *convoyStatusStall) block() {
+	s.once.Do(func() { close(s.entered) })
+	<-s.release
+}
+
+type convoyStatusStallStore struct {
+	beads.Store
+	stall *convoyStatusStall
+}
+
+func (s convoyStatusStallStore) Get(id string) (beads.Bead, error) {
+	if id == s.stall.convoyID && s.stall.gets.Add(1) == s.stall.getN {
+		s.stall.block()
+	}
+	return s.Store.Get(id)
+}
+
+func (s convoyStatusStallStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if s.stall.list && q.ParentID == s.stall.convoyID {
+		s.stall.block()
+	}
+	return s.Store.List(q)
+}
+
+// TestConvoyStatusLocalReadTimesOut pins AC-1: a local store read that never
+// returns, wherever it stalls, ends `gc convoy status` with exit 1 and a
+// stderr line naming the convoy, the city and the bound, plus the gc doctor
+// hint, in text and --json mode.
+func TestConvoyStatusLocalReadTimesOut(t *testing.T) {
+	cases := []struct {
+		name string
+		getN int64
+		list bool
+	}{
+		{name: "resolution probe Get", getN: 1},
+		{name: "status Get", getN: 2},
+		{name: "member listing", list: true},
+	}
+	for _, tc := range cases {
+		for _, jsonOut := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s json=%v", tc.name, jsonOut), func(t *testing.T) {
+				cityDir := convoyStatusLocalStallCity(t)
+				stall := &convoyStatusStall{
+					convoyID: "tc-1",
+					getN:     tc.getN,
+					list:     tc.list,
+					entered:  make(chan struct{}),
+					release:  make(chan struct{}),
+				}
+				var reads sync.WaitGroup
+				prevObserve, prevRead, prevBound, prevClient := observeOpenedStore, convoyStatusLocalRead, convoyStatusLocalReadTimeout, convoyStatusAPIClient
+				t.Cleanup(func() {
+					close(stall.release)
+					reads.Wait()
+					observeOpenedStore, convoyStatusLocalRead, convoyStatusLocalReadTimeout, convoyStatusAPIClient = prevObserve, prevRead, prevBound, prevClient
+				})
+				observeOpenedStore = func(_ string, s beads.Store) beads.Store {
+					return convoyStatusStallStore{Store: s, stall: stall}
+				}
+				convoyStatusLocalRead = func(cityPath, convoyID string, diag io.Writer) convoyStatusLocalResult {
+					reads.Add(1)
+					defer reads.Done()
+					return readConvoyStatusLocal(cityPath, convoyID, diag)
+				}
+				convoyStatusAPIClient = func(string) (*api.Client, string) { return nil, "test: local route" }
+				convoyStatusLocalReadTimeout = 50 * time.Millisecond
+
+				args := []string{"convoy", "status", "tc-1"}
+				if jsonOut {
+					args = append(args, "--json")
+				}
+				var stdout, stderr bytes.Buffer
+				done := make(chan int, 1)
+				go func() { done <- run(args, &stdout, &stderr) }()
+				var code int
+				select {
+				case code = <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("gc convoy status did not return within 10s on a stalled local read: unbounded hang")
+				}
+
+				if code != 1 {
+					t.Fatalf("exit = %d, want 1; stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+				}
+				select {
+				case <-stall.entered:
+				default:
+					t.Fatalf("the stalled call was never reached; stderr=%q", stderr.String())
+				}
+				if jsonOut {
+					var doc jsonSchemaErrorPayload
+					if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+						t.Fatalf("--json stdout is not the failure document: %v\n%s", err, stdout.String())
+					}
+					if doc.OK || doc.Error.Code != "command_failed" || doc.Error.ExitCode != 1 {
+						t.Fatalf("--json stdout = %+v, want ok:false command_failed exit_code 1", doc)
+					}
+				} else if stdout.Len() != 0 {
+					t.Fatalf("stdout = %q, want empty", stdout.String())
+				}
+				errText := stderr.String()
+				wantLine := regexp.MustCompile(`gc convoy status: local store read of convoy tc-1 in (\S+) did not finish within 50ms\n` +
+					regexp.QuoteMeta(`hint: run "gc doctor" for diagnostics`) + "\n")
+				m := wantLine.FindStringSubmatch(errText)
+				if m == nil {
+					t.Fatalf("stderr = %q, want the timeout line followed by the gc doctor hint", errText)
+				}
+				resolved, err := filepath.EvalSymlinks(cityDir)
+				if err != nil {
+					t.Fatalf("EvalSymlinks: %v", err)
+				}
+				if m[1] != cityDir && m[1] != resolved {
+					t.Fatalf("timeout line names city %q, want %q", m[1], cityDir)
+				}
+			})
+		}
+	}
+}
+
+// TestConvoyStatusLocalReadDropsLateOutput pins AC-3: once the bound has
+// expired, the abandoned read's late diagnostics and result never reach the
+// command's writers, and the timeout result stands.
+func TestConvoyStatusLocalReadDropsLateOutput(t *testing.T) {
+	const sentinel = "LATE-DIAGNOSTIC-SENTINEL"
+	release := make(chan struct{})
+	readDone := make(chan struct{})
+	prevRead, prevBound := convoyStatusLocalRead, convoyStatusLocalReadTimeout
+	t.Cleanup(func() { convoyStatusLocalRead, convoyStatusLocalReadTimeout = prevRead, prevBound })
+	convoyStatusLocalRead = func(_, convoyID string, diag io.Writer) convoyStatusLocalResult {
+		defer close(readDone)
+		<-release
+		fmt.Fprintln(diag, sentinel) //nolint:errcheck // test writer
+		return convoyStatusLocalResult{
+			convoy:   beads.Bead{ID: convoyID, Title: sentinel, Type: "convoy", Status: "open"},
+			children: []beads.Bead{{ID: "tc-2", Title: sentinel, Status: "open"}},
+		}
+	}
+	convoyStatusLocalReadTimeout = 20 * time.Millisecond
+
+	cityDir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	code := doConvoyStatusFallback(cityDir, "tc-1", false, &stdout, &stderr)
+	wantErr := fmt.Sprintf("gc convoy status: local store read of convoy tc-1 in %s did not finish within 20ms\n"+
+		"hint: run \"gc doctor\" for diagnostics\n", cityDir)
+	if code != 1 || stdout.Len() != 0 || stderr.String() != wantErr {
+		t.Fatalf("timeout = (%d, stdout %q, stderr %q), want (1, \"\", %q)", code, stdout.String(), stderr.String(), wantErr)
+	}
+
+	close(release)
+	select {
+	case <-readDone:
+	case <-time.After(testutil.GoroutineRaceTimeout):
+		t.Fatal("abandoned read did not finish after release")
+	}
+	if stdout.Len() != 0 || stderr.String() != wantErr || strings.Contains(stdout.String()+stderr.String(), sentinel) {
+		t.Fatalf("late read leaked into the command's writers: stdout %q, stderr %q", stdout.String(), stderr.String())
+	}
+}
+
+// TestConvoyStatusLocalReadOnTimeMatchesUnbounded pins AC-2: a local read that
+// finishes within the bound prints exactly what the unbounded open +
+// doConvoyStatusWithJSON prints, in text and --json, for a convoy with
+// members, an unknown id, a non-convoy bead, a config-load failure and a
+// store-open failure with its gc doctor hint.
+func TestConvoyStatusLocalReadOnTimeMatchesUnbounded(t *testing.T) {
+	cityDir := convoyStatusLocalStallCity(t)
+	store, err := openCityStoreAt(cityDir)
+	if err != nil {
+		t.Fatalf("openCityStoreAt: %v", err)
+	}
+	rich, err := store.Create(beads.Bead{
+		Title:    "rich convoy",
+		Type:     "convoy",
+		Labels:   []string{"owned"},
+		Metadata: map[string]string{"target": "integration/rich", "owner": "someone", "notify": "ops", "merge": "direct"},
+	})
+	if err != nil {
+		t.Fatalf("create convoy: %v", err)
+	}
+	if _, err := store.Create(beads.Bead{Title: "open member", ParentID: rich.ID, Assignee: "worker-1"}); err != nil {
+		t.Fatalf("create member: %v", err)
+	}
+	closed, err := store.Create(beads.Bead{Title: "closed member", ParentID: rich.ID})
+	if err != nil {
+		t.Fatalf("create member: %v", err)
+	}
+	if err := store.Close(closed.ID); err != nil {
+		t.Fatalf("close member: %v", err)
+	}
+	task, err := store.Create(beads.Bead{Title: "plain task"})
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+	// A city whose city.toml does not parse, so the config load fails.
+	badConfigCity := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badConfigCity, "city.toml"), []byte("[workspace\n"), 0o644); err != nil {
+		t.Fatalf("write broken city.toml: %v", err)
+	}
+	// A city whose city.toml is valid but whose store cannot be opened:
+	// .beads is a plain file, so the by-id store open itself fails and
+	// prints its gc doctor hint.
+	brokenStoreCity := t.TempDir()
+	if err := os.WriteFile(filepath.Join(brokenStoreCity, "city.toml"), []byte("[workspace]\nname = \"broken-city\"\n"), 0o644); err != nil {
+		t.Fatalf("write broken-store city.toml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenStoreCity, ".beads"), []byte("not a directory"), 0o644); err != nil {
+		t.Fatalf("break broken-store city store: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		cityPath string
+		id       string
+		wantCode int
+	}{
+		{name: "convoy with members", cityPath: cityDir, id: "tc-1", wantCode: 0},
+		{name: "convoy with fields and closed member", cityPath: cityDir, id: rich.ID, wantCode: 0},
+		{name: "unknown id", cityPath: cityDir, id: "tc-999", wantCode: 1},
+		{name: "non-convoy bead", cityPath: cityDir, id: task.ID, wantCode: 1},
+		{name: "config-load failure", cityPath: badConfigCity, id: "tc-1", wantCode: 1},
+		{name: "store-open failure", cityPath: brokenStoreCity, id: "tc-1", wantCode: 1},
+	}
+	for _, tc := range cases {
+		for _, jsonOut := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s json=%v", tc.name, jsonOut), func(t *testing.T) {
+				var wantOut, wantErr bytes.Buffer
+				wantCode := func() int {
+					s, code := openConvoyStoreByIDAt(tc.id, tc.cityPath, &wantErr, "gc convoy status")
+					if s == nil {
+						return code
+					}
+					return doConvoyStatusWithJSON(s, []string{tc.id}, jsonOut, &wantOut, &wantErr)
+				}()
+				var gotOut, gotErr bytes.Buffer
+				gotCode := doConvoyStatusFallback(tc.cityPath, tc.id, jsonOut, &gotOut, &gotErr)
+
+				if wantCode != tc.wantCode {
+					t.Fatalf("unbounded exit = %d, want %d; stderr %q", wantCode, tc.wantCode, wantErr.String())
+				}
+				if gotCode != wantCode || gotOut.String() != wantOut.String() || gotErr.String() != wantErr.String() {
+					t.Fatalf("bounded = (%d, stdout %q, stderr %q)\nunbounded = (%d, stdout %q, stderr %q)",
+						gotCode, gotOut.String(), gotErr.String(), wantCode, wantOut.String(), wantErr.String())
+				}
+				if tc.wantCode == 0 && gotOut.Len() == 0 {
+					t.Fatal("stdout is empty, want the convoy status")
+				}
+				if (tc.name == "unknown id" || tc.name == "store-open failure") && !strings.Contains(gotErr.String(), `hint: run "gc doctor" for diagnostics`) {
+					t.Fatalf("stderr = %q, want the gc doctor hint", gotErr.String())
+				}
+			})
+		}
+	}
+}
+
+// TestConvoyStatusLocalReadTimeoutDefault pins AC-4: the production bound is
+// 2m, above the native store's 90s read-retry budget (nativeReadRetryBudget in
+// internal/beads), so a read that rides out a managed Dolt restart completes.
+func TestConvoyStatusLocalReadTimeoutDefault(t *testing.T) {
+	const nativeReadRetryBudget = 90 * time.Second
+	if convoyStatusLocalReadTimeout != 2*time.Minute {
+		t.Fatalf("convoyStatusLocalReadTimeout = %s, want 2m", convoyStatusLocalReadTimeout)
+	}
+	if convoyStatusLocalReadTimeout <= nativeReadRetryBudget {
+		t.Fatalf("convoyStatusLocalReadTimeout = %s, want above the native read-retry budget %s", convoyStatusLocalReadTimeout, nativeReadRetryBudget)
 	}
 }
