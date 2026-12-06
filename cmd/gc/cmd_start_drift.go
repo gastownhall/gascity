@@ -22,11 +22,42 @@ import (
 // handling. DryRun and NoAutoRestart are the `--dry-run` and
 // `--no-auto-restart` CLI flags; KillSwitchActive reflects the
 // `[daemon].auto_restart_on_drift = false` config kill switch.
+//
+// The remaining fields describe the other registered cities that ride the
+// shared machine-wide supervisor (#6798): OtherCities lists their names,
+// OtherKillSwitches the subset whose own kill switch is active,
+// TenantsUnknown marks a registry that could not be read (the restart
+// decision then fails closed), and AllowSharedRestart is the
+// `--allow-supervisor-restart` flag authorizing a restart that would cycle
+// them anyway.
 type driftFlags struct {
-	DryRun           bool
-	NoAutoRestart    bool
-	KillSwitchActive bool
+	DryRun             bool
+	NoAutoRestart      bool
+	KillSwitchActive   bool
+	OtherCities        []string
+	OtherKillSwitches  []string
+	TenantsUnknown     bool
+	AllowSharedRestart bool
 }
+
+// driftRefusal names why a drift check refused to auto-restart, so callers
+// print the right remediation without re-deriving the decision.
+type driftRefusal int
+
+const (
+	refusalNone driftRefusal = iota
+	// refusalNoAutoRestart: the operator passed --no-auto-restart.
+	refusalNoAutoRestart
+	// refusalKillSwitch: the target city's or another registered city's
+	// [daemon].auto_restart_on_drift = false blocked the restart.
+	refusalKillSwitch
+	// refusalTenantsUnknown: the city registry could not be read, so the
+	// restart cannot know which cities it would cycle.
+	refusalTenantsUnknown
+	// refusalSharedSupervisor: other registered cities ride the shared
+	// supervisor and the operator did not pass --allow-supervisor-restart.
+	refusalSharedSupervisor
+)
 
 // driftCheckResult describes the action `gc start` should take for a
 // given (drift state, flags) combination. Exactly one of the four
@@ -49,6 +80,10 @@ type driftCheckResult struct {
 	// exits 0 — the supervisor stays put.
 	DryRun bool
 
+	// Refusal is set exactly when Error is true; it names the refusal
+	// kind so the caller prints the right remediation message.
+	Refusal driftRefusal
+
 	// BinaryDrift is true when the supervisor's reported buildID
 	// differs from the local gc binary's. Surfaced separately so
 	// callers can tailor the drift report.
@@ -66,9 +101,15 @@ type driftCheckResult struct {
 // returns the single action the caller should take.
 //
 // The function is intentionally pure: no I/O, no clocks, no globals.
-// All twelve flag×outcome combinations from the designer brief
-// (§ "Flag-combination matrix") are pinned by table tests, so
-// behavioral changes here will surface as test diffs.
+// The flag×outcome combinations from the designer brief
+// (§ "Flag-combination matrix") — including the shared-supervisor cells —
+// are pinned by table tests, so behavioral changes here will surface as
+// test diffs.
+//
+// Precedence on drift: --dry-run wins; then --no-auto-restart; then any
+// city's [daemon].auto_restart_on_drift kill switch (config beats flags);
+// then an unreadable registry; then other registered cities without
+// --allow-supervisor-restart. Only then may the shared supervisor restart.
 func decideDriftAction(local gcBinaryIdentity, sv SupervisorStatus, packDrift []string, flags driftFlags) driftCheckResult {
 	binaryDrift := detectGCBinaryDrift(local, sv)
 	hasDrift := binaryDrift || len(packDrift) > 0
@@ -84,8 +125,18 @@ func decideDriftAction(local gcBinaryIdentity, sv SupervisorStatus, packDrift []
 		// Dry-run wins over every other flag. The whole point is to
 		// observe state without acting.
 		res.DryRun = true
-	case flags.NoAutoRestart || flags.KillSwitchActive:
+	case flags.NoAutoRestart:
 		res.Error = true
+		res.Refusal = refusalNoAutoRestart
+	case flags.KillSwitchActive || len(flags.OtherKillSwitches) > 0:
+		res.Error = true
+		res.Refusal = refusalKillSwitch
+	case flags.TenantsUnknown:
+		res.Error = true
+		res.Refusal = refusalTenantsUnknown
+	case len(flags.OtherCities) > 0 && !flags.AllowSharedRestart:
+		res.Error = true
+		res.Refusal = refusalSharedSupervisor
 	default:
 		res.Restart = true
 	}
@@ -237,24 +288,40 @@ const (
 	driftRestartLoopWindow = 60 * time.Second
 )
 
-// runStartDriftCheck performs supervisor binary-drift detection and
-// optionally auto-restarts the supervisor. It is called from
-// `gc start` after the city path has been resolved but before the
-// supervisor handshake — at that point we know:
+// startDriftState is the probed drift state of the live supervisor plus
+// the decision about what to do with it. It carries everything the acting
+// callers (runStartDriftCheck, restartDriftPreflight) need so the probe
+// itself stays free of supervisor-state side effects.
+type startDriftState struct {
+	pid     int
+	exePath string
+	exeErr  error
+	baseURL string
+	status  SupervisorStatus
+	flags   driftFlags
+	res     driftCheckResult
+	// tenantsErr is the registry read error behind flags.TenantsUnknown,
+	// surfaced in the refusal message.
+	tenantsErr error
+}
+
+// probeStartDrift probes the live supervisor and decides the drift action
+// without performing it: no restart, no loop-guard write, no registration.
+// It prints only the Supervisor: identity line. ok=false covers the
+// fail-open arms (no supervisor, no base URL, unreachable /health): the
+// caller proceeds with the start and the registration step handles liveness.
 //
-//   - whether a supervisor is already running (supervisorAlive)
-//   - the kill-switch state (city.toml [daemon].auto_restart_on_drift)
-//   - the operator's flags (--no-auto-restart, --dry-run)
-//
-// Returns (exitCode, continue) where continue=false means the caller
-// should `return exitCode` immediately. continue=true means no terminal
-// drift action happened and the caller should proceed with normal start.
-func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
+// City inputs (the target's kill switch, the other registered cities, and
+// their kill switches) are gathered only after drift has been detected, so
+// the common no-drift start does no registry or city.toml reads. A registry
+// read error fails closed: TenantsUnknown marks it and the decision refuses
+// rather than guessing at the blast radius.
+func probeStartDrift(cityPath string, stdout io.Writer) (startDriftState, bool) {
 	pid := supervisorAliveHook()
 	if pid == 0 {
 		// No supervisor running. There's nothing to be stale relative
 		// to; the registration step will spawn a fresh one.
-		return 0, true
+		return startDriftState{}, false
 	}
 
 	exePath, exeErr := readSupervisorExePathHook(pid)
@@ -263,7 +330,7 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 		// Without a base URL we can't query /health. Don't block
 		// startup — just continue silently. (The operator's `gc start`
 		// today doesn't do drift detection, so we prefer fail-open.)
-		return 0, true
+		return startDriftState{}, false
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -273,7 +340,7 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 	if statusErr != nil {
 		// Supervisor is alive (PID exists) but /health didn't respond.
 		// Don't block startup; the registration step has its own retry.
-		return 0, true
+		return startDriftState{}, false
 	}
 
 	now := time.Now()
@@ -288,170 +355,251 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 	}
 	printSupervisorIdentity(stdout, identity, now)
 
-	flags := driftFlags{
-		DryRun:           dryRunMode,
-		NoAutoRestart:    noAutoRestartMode,
-		KillSwitchActive: !readDaemonAutoRestart(cityPath),
+	st := startDriftState{
+		pid:     pid,
+		exePath: exePath,
+		exeErr:  exeErr,
+		baseURL: baseURL,
+		status:  status,
+		flags: driftFlags{
+			DryRun:             dryRunMode,
+			NoAutoRestart:      noAutoRestartMode,
+			AllowSharedRestart: allowSupervisorRestartMode,
+		},
 	}
-	res := decideDriftAction(localGCBinaryIdentity(), status, nil, flags)
+	if !detectGCBinaryDrift(localGCBinaryIdentity(), status) {
+		st.res = driftCheckResult{ProceedNormally: true}
+		return st, true
+	}
+	st.flags.KillSwitchActive = !readDaemonAutoRestart(cityPath)
+	others, err := otherRegisteredCities(cityPath)
+	if err != nil {
+		st.flags.TenantsUnknown = true
+		st.tenantsErr = err
+	} else {
+		for _, e := range others {
+			st.flags.OtherCities = append(st.flags.OtherCities, e.EffectiveName())
+			if !readDaemonAutoRestart(e.Path) {
+				st.flags.OtherKillSwitches = append(st.flags.OtherKillSwitches, e.EffectiveName())
+			}
+		}
+	}
+	st.res = decideDriftAction(localGCBinaryIdentity(), status, nil, st.flags)
+	return st, true
+}
+
+// runStartDriftCheck performs supervisor binary-drift detection and
+// optionally auto-restarts the supervisor. It is called from
+// `gc start` after the city path has been resolved but before the
+// supervisor handshake — at that point we know:
+//
+//   - whether a supervisor is already running (supervisorAlive)
+//   - the kill-switch state (city.toml [daemon].auto_restart_on_drift)
+//   - the operator's flags (--no-auto-restart, --dry-run,
+//     --allow-supervisor-restart)
+//
+// Returns (exitCode, continue) where continue=false means the caller
+// should `return exitCode` immediately. continue=true means no terminal
+// drift action happened and the caller should proceed with normal start.
+func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
+	st, ok := probeStartDrift(cityPath, stdout)
+	if !ok || st.res.ProceedNormally {
+		return 0, true
+	}
 
 	switch {
-	case res.ProceedNormally:
-		return 0, true
-	case res.DryRun:
+	case st.res.DryRun:
 		printDriftReport(stdout, driftReport{
-			BinaryDrift:       res.BinaryDrift,
+			BinaryDrift:       st.res.BinaryDrift,
 			LocalBuildID:      commit,
-			SupervisorID:      status.BuildID,
+			SupervisorID:      st.status.BuildID,
 			LocalVersion:      version,
-			SupervisorVersion: status.Version,
-			PackDrifted:       res.PackDrift,
+			SupervisorVersion: st.status.Version,
+			PackDrifted:       st.res.PackDrift,
 		})
 		fmt.Fprintln(stdout, "(would auto-restart; --dry-run)") //nolint:errcheck // best-effort stdout
 		return 0, false
-	case res.Error:
-		printDriftReport(stderr, driftReport{
-			BinaryDrift:       res.BinaryDrift,
-			LocalBuildID:      commit,
-			SupervisorID:      status.BuildID,
-			LocalVersion:      version,
-			SupervisorVersion: status.Version,
-			PackDrifted:       res.PackDrift,
-		})
-		if flags.KillSwitchActive {
-			fmt.Fprintf(stderr, "error: supervisor binary drift; auto-restart disabled by [daemon].auto_restart_on_drift in city.toml. Restart manually with '%s'.\n", supervisorRestartGuidance()) //nolint:errcheck // best-effort stderr
-		} else {
-			fmt.Fprintf(stderr, "error: supervisor binary drift; rerun 'gc start' (or '%s') to apply changes.\n", supervisorRestartGuidance()) //nolint:errcheck // best-effort stderr
-		}
+	case st.res.Error:
+		printDriftReport(stderr, st.driftReport())
+		st.printDriftRefusal(stderr)
 		return 1, false
-	case res.Restart:
-		printDriftReport(stdout, driftReport{
-			BinaryDrift:       res.BinaryDrift,
-			LocalBuildID:      commit,
-			SupervisorID:      status.BuildID,
-			LocalVersion:      version,
-			SupervisorVersion: status.Version,
-			PackDrifted:       res.PackDrift,
-		})
-		delegation, delegated, derr := supervisorSystemdDelegation()
-		if derr != nil {
-			fmt.Fprintf(stderr, "error: cannot auto-restart supervisor: %v\n", derr) //nolint:errcheck // best-effort stderr
-			return 1, false
-		}
-		serviceName := supervisorSystemdServiceName()
-		systemdManaged := !delegated && supervisorSystemctlActive(serviceName)
-		launchdLabel := supervisorLaunchdLabel()
-		launchdManaged := !delegated && supervisorRuntimeGOOS == "darwin" && supervisorLaunchdActive(launchdLabel)
-		if exeErr != nil && !delegated && !systemdManaged && !launchdManaged {
-			// We can't safely auto-restart a supervisor whose
-			// /proc/<pid>/exe we can't read — the kernel readlink is
-			// the only reliable way to learn which binary to spawn,
-			// and falling back to os.Executable() would launch the
-			// caller's gc, not necessarily the supervisor's. The
-			// usual cause is a uid mismatch between the operator
-			// running gc start and the supervisor itself. Surface a
-			// descriptive error rather than the silent
-			// `(unreadable)` fallback so the operator can fix the
-			// uid or opt out via --no-auto-restart.
-			printUnreadableSupervisorRestartError(stderr, pid, exeErr)
-			return 1, false
-		}
-		if !recordDriftRestartAttempt(driftRestartHistoryPath(), driftRestartLoopMax, driftRestartLoopWindow, now) {
-			fmt.Fprintln(stderr, "error: supervisor restart loop detected (3 restarts in 60s); refusing further restarts. Investigate the stale state with 'gc trace' and consider 'gc stop --force'.") //nolint:errcheck // best-effort stderr
-			return 1, false
-		}
-		spec := restartSpec{
-			SystemdManaged: systemdManaged,
-			LaunchdManaged: launchdManaged,
-			PID:            pid,
-			ExePath:        exePath,
-			Argv:           []string{"supervisor", "run"},
-			ServiceName:    serviceName,
-			LaunchdLabel:   launchdLabel,
-		}
-		mode := "direct"
-		switch {
-		case delegated:
-			mode = "systemd-delegated"
-		case systemdManaged:
-			mode = "systemd-managed"
-		case launchdManaged:
-			mode = "launchd-managed"
-		}
-		fmt.Fprintf(stdout, "Restarting supervisor (%s)...", mode) //nolint:errcheck // best-effort stdout
-		t0 := time.Now()
-		var restartErr error
-		if delegated {
-			// try-restart: restart only if the unit is running. The drift
-			// path only fires when a supervisor is alive, and a stopped
-			// delegated unit must stay stopped — its operator owns starts.
-			restartErr = runDelegatedSystemctlTimeout(delegation, "try-restart", delegatedSystemctlJobTimeout)
-		} else {
-			restartErr = restartSupervisor(spec, restartHelpersHook())
-		}
-		// A bounded delegated try-restart timeout is not terminal: the
-		// restart job can still complete inside systemd after the CLI stops
-		// waiting, so fall through to PollReady and the post-restart drift
-		// verification below, which confirm whether the supervisor was
-		// actually replaced. Ordinary restart failures stay terminal.
-		if restartErr != nil && !isDelegatedSystemctlTimeout(restartErr) {
-			fmt.Fprintln(stdout)                                                      //nolint:errcheck // best-effort stdout
-			fmt.Fprintf(stderr, "error: supervisor restart failed: %v\n", restartErr) //nolint:errcheck // best-effort stderr
-			return 1, false
-		}
-		if delegated {
-			// A delegated try-restart can fall through a bounded CLI timeout
-			// (or restart the unit asynchronously) with systemd's restart job
-			// still in flight, so the OLD supervisor may keep answering
-			// /health for a moment. A single early probe — or PollReady, which
-			// answers from whatever serves /health — would then misreport "was
-			// not replaced" before the late replacement lands. Poll for genuine
-			// replacement *and* drift-clearance evidence until it is observed
-			// or driftReadyTimeout expires, then surface the last obstacle.
-			if msg := pollDelegatedRestartVerified(baseURL, pid, status.BuildID, commit, delegation, driftReadyTimeout); msg != "" {
-				fmt.Fprintln(stdout)             //nolint:errcheck // best-effort stdout
-				fmt.Fprintf(stderr, "%s\n", msg) //nolint:errcheck // best-effort stderr
-				return 1, false
-			}
-		} else {
-			// Wait for the new supervisor to come up.
-			if err := PollReady(newHTTPSupervisorClient(baseURL), driftReadyTimeout); err != nil {
-				fmt.Fprintln(stdout)                                                                                                                                                  //nolint:errcheck // best-effort stdout
-				fmt.Fprintf(stderr, "error: supervisor restart timed out after %s; check '%s' for details. Last known pid=%d.\n", driftReadyTimeout, supervisorStatusGuidance(), pid) //nolint:errcheck // best-effort stderr
-				return 1, false
-			}
-		}
-		fmt.Fprintf(stdout, " ready (%s).\n", humanizeReadyDuration(time.Since(t0))) //nolint:errcheck // best-effort stdout
-
-		// Re-print the Supervisor: line so the operator's last memory
-		// is of the post-restart state, not the drift report.
-		newPID, newStatus, identityErr := awaitRestartedSupervisorIdentity(baseURL, driftReadyTimeout)
-		if newPID != 0 {
-			// Record the just-restarted PID so the downstream
-			// registerCityWithSupervisorNamed → ensureNoStandaloneController
-			// check doesn't misclassify our own new supervisor as a
-			// competing standalone during the brief window before the
-			// registry catches up.
-			justRestartedSupervisorPID = newPID
-		}
-		if identityErr != nil {
-			fmt.Fprintf(stderr, "gc start: warning: restarted supervisor not confirmed within %s: %v; skipping the post-restart Supervisor: line\n", driftReadyTimeout, identityErr) //nolint:errcheck // best-effort stderr
-		} else {
-			newExe, _ := readSupervisorExePathHook(newPID)
-			printSupervisorIdentity(stdout, supervisorIdentity{
-				PID:     newPID,
-				ExePath: newExe,
-				BuildID: newStatus.BuildID,
-				Started: time.Now().Add(-time.Duration(newStatus.UptimeSec) * time.Second),
-			}, time.Now())
-		}
-		// Successful auto-restart is non-terminal: the caller continues
-		// into normal supervisor registration / start so the requested
-		// city actually comes up. Returning false here would leave the
-		// restarted supervisor running but the city un-registered.
-		return 0, true
+	case st.res.Restart:
+		return runStartDriftRestart(st, stdout, stderr)
 	}
 	// Unreachable; decideDriftAction always sets exactly one disposition.
+	return 0, true
+}
+
+// driftReport renders the drift-report payload for a probed state.
+func (st startDriftState) driftReport() driftReport {
+	return driftReport{
+		BinaryDrift:       st.res.BinaryDrift,
+		LocalBuildID:      commit,
+		SupervisorID:      st.status.BuildID,
+		LocalVersion:      version,
+		SupervisorVersion: st.status.Version,
+		PackDrifted:       st.res.PackDrift,
+	}
+}
+
+// printDriftRefusal prints the remediation message for a refused drift
+// restart. The refusal kind picks the wording; every arm names the manual
+// supervisor restart command, and the shared-supervisor arms name the flag
+// that would authorize the restart.
+func (st startDriftState) printDriftRefusal(w io.Writer) {
+	switch st.res.Refusal {
+	case refusalNoAutoRestart:
+		fmt.Fprintf(w, "error: supervisor binary drift; rerun 'gc start' (or '%s') to apply changes.\n", supervisorRestartGuidance()) //nolint:errcheck // best-effort stderr
+	case refusalKillSwitch:
+		if len(st.flags.OtherKillSwitches) > 0 {
+			fmt.Fprintf(w, "error: supervisor binary drift; auto-restart disabled by [daemon].auto_restart_on_drift = false in city.toml for %s. Restart manually with '%s'.\n", quotedNameList(st.flags.OtherKillSwitches), supervisorRestartGuidance()) //nolint:errcheck // best-effort stderr
+		} else {
+			fmt.Fprintf(w, "error: supervisor binary drift; auto-restart disabled by [daemon].auto_restart_on_drift in city.toml. Restart manually with '%s'.\n", supervisorRestartGuidance()) //nolint:errcheck // best-effort stderr
+		}
+	case refusalTenantsUnknown:
+		fmt.Fprintf(w, "error: supervisor binary drift; the supervisor city registry cannot be read (%v), so gc will not restart the shared supervisor without knowing which cities it serves. Rerun with --allow-supervisor-restart, or restart manually with '%s'.\n", st.tenantsErr, supervisorRestartGuidance()) //nolint:errcheck // best-effort stderr
+	case refusalSharedSupervisor:
+		noun := "city"
+		if len(st.flags.OtherCities) != 1 {
+			noun = "cities"
+		}
+		fmt.Fprintf(w, "error: supervisor binary drift; restarting the supervisor would cycle %d other registered %s (%s). Rerun with --allow-supervisor-restart to restart it anyway, or restart it deliberately with '%s'.\n", len(st.flags.OtherCities), noun, quotedNameList(st.flags.OtherCities), supervisorRestartGuidance()) //nolint:errcheck // best-effort stderr
+	}
+}
+
+// quotedNameList renders city names as a comma-separated quoted list for
+// operator-facing refusal and notice messages.
+func quotedNameList(names []string) string {
+	quoted := make([]string, len(names))
+	for i, n := range names {
+		quoted[i] = "'" + n + "'"
+	}
+	return strings.Join(quoted, ", ")
+}
+
+// runStartDriftRestart executes the authorized drift restart: the loop
+// guard, all four restart modes, readiness verification, and the
+// post-restart Supervisor: identity line. It returns (exitCode, continue);
+// a successful restart is non-terminal so the caller proceeds into city
+// registration.
+func runStartDriftRestart(st startDriftState, stdout, stderr io.Writer) (int, bool) {
+	printDriftReport(stdout, st.driftReport())
+	delegation, delegated, derr := supervisorSystemdDelegation()
+	if derr != nil {
+		fmt.Fprintf(stderr, "error: cannot auto-restart supervisor: %v\n", derr) //nolint:errcheck // best-effort stderr
+		return 1, false
+	}
+	serviceName := supervisorSystemdServiceName()
+	systemdManaged := !delegated && supervisorSystemctlActive(serviceName)
+	launchdLabel := supervisorLaunchdLabel()
+	launchdManaged := !delegated && supervisorRuntimeGOOS == "darwin" && supervisorLaunchdActive(launchdLabel)
+	if st.exeErr != nil && !delegated && !systemdManaged && !launchdManaged {
+		// We can't safely auto-restart a supervisor whose
+		// /proc/<pid>/exe we can't read — the kernel readlink is
+		// the only reliable way to learn which binary to spawn,
+		// and falling back to os.Executable() would launch the
+		// caller's gc, not necessarily the supervisor's. The
+		// usual cause is a uid mismatch between the operator
+		// running gc start and the supervisor itself. Surface a
+		// descriptive error rather than the silent
+		// `(unreadable)` fallback so the operator can fix the
+		// uid or opt out via --no-auto-restart.
+		printUnreadableSupervisorRestartError(stderr, st.pid, st.exeErr)
+		return 1, false
+	}
+	if !recordDriftRestartAttempt(driftRestartHistoryPath(), driftRestartLoopMax, driftRestartLoopWindow, time.Now()) {
+		fmt.Fprintln(stderr, "error: supervisor restart loop detected (3 restarts in 60s); refusing further restarts. Investigate the stale state with 'gc trace' and consider 'gc stop --force'.") //nolint:errcheck // best-effort stderr
+		return 1, false
+	}
+	spec := restartSpec{
+		SystemdManaged: systemdManaged,
+		LaunchdManaged: launchdManaged,
+		PID:            st.pid,
+		ExePath:        st.exePath,
+		Argv:           []string{"supervisor", "run"},
+		ServiceName:    serviceName,
+		LaunchdLabel:   launchdLabel,
+	}
+	mode := "direct"
+	switch {
+	case delegated:
+		mode = "systemd-delegated"
+	case systemdManaged:
+		mode = "systemd-managed"
+	case launchdManaged:
+		mode = "launchd-managed"
+	}
+	fmt.Fprintf(stdout, "Restarting supervisor (%s)...", mode) //nolint:errcheck // best-effort stdout
+	t0 := time.Now()
+	var restartErr error
+	if delegated {
+		// try-restart: restart only if the unit is running. The drift
+		// path only fires when a supervisor is alive, and a stopped
+		// delegated unit must stay stopped — its operator owns starts.
+		restartErr = runDelegatedSystemctlTimeout(delegation, "try-restart", delegatedSystemctlJobTimeout)
+	} else {
+		restartErr = restartSupervisor(spec, restartHelpersHook())
+	}
+	// A bounded delegated try-restart timeout is not terminal: the
+	// restart job can still complete inside systemd after the CLI stops
+	// waiting, so fall through to PollReady and the post-restart drift
+	// verification below, which confirm whether the supervisor was
+	// actually replaced. Ordinary restart failures stay terminal.
+	if restartErr != nil && !isDelegatedSystemctlTimeout(restartErr) {
+		fmt.Fprintln(stdout)                                                      //nolint:errcheck // best-effort stdout
+		fmt.Fprintf(stderr, "error: supervisor restart failed: %v\n", restartErr) //nolint:errcheck // best-effort stderr
+		return 1, false
+	}
+	if delegated {
+		// A delegated try-restart can fall through a bounded CLI timeout
+		// (or restart the unit asynchronously) with systemd's restart job
+		// still in flight, so the OLD supervisor may keep answering
+		// /health for a moment. A single early probe — or PollReady, which
+		// answers from whatever serves /health — would then misreport "was
+		// not replaced" before the late replacement lands. Poll for genuine
+		// replacement *and* drift-clearance evidence until it is observed
+		// or driftReadyTimeout expires, then surface the last obstacle.
+		if msg := pollDelegatedRestartVerified(st.baseURL, st.pid, st.status.BuildID, commit, delegation, driftReadyTimeout); msg != "" {
+			fmt.Fprintln(stdout)             //nolint:errcheck // best-effort stdout
+			fmt.Fprintf(stderr, "%s\n", msg) //nolint:errcheck // best-effort stderr
+			return 1, false
+		}
+	} else {
+		// Wait for the new supervisor to come up.
+		if err := PollReady(newHTTPSupervisorClient(st.baseURL), driftReadyTimeout); err != nil {
+			fmt.Fprintln(stdout)                                                                                                                                                     //nolint:errcheck // best-effort stdout
+			fmt.Fprintf(stderr, "error: supervisor restart timed out after %s; check '%s' for details. Last known pid=%d.\n", driftReadyTimeout, supervisorStatusGuidance(), st.pid) //nolint:errcheck // best-effort stderr
+			return 1, false
+		}
+	}
+	fmt.Fprintf(stdout, " ready (%s).\n", humanizeReadyDuration(time.Since(t0))) //nolint:errcheck // best-effort stdout
+
+	// Re-print the Supervisor: line so the operator's last memory
+	// is of the post-restart state, not the drift report.
+	newPID, newStatus, identityErr := awaitRestartedSupervisorIdentity(st.baseURL, driftReadyTimeout)
+	if newPID != 0 {
+		// Record the just-restarted PID so the downstream
+		// registerCityWithSupervisorNamed → ensureNoStandaloneController
+		// check doesn't misclassify our own new supervisor as a
+		// competing standalone during the brief window before the
+		// registry catches up.
+		justRestartedSupervisorPID = newPID
+	}
+	if identityErr != nil {
+		fmt.Fprintf(stderr, "gc start: warning: restarted supervisor not confirmed within %s: %v; skipping the post-restart Supervisor: line\n", driftReadyTimeout, identityErr) //nolint:errcheck // best-effort stderr
+	} else {
+		newExe, _ := readSupervisorExePathHook(newPID)
+		printSupervisorIdentity(stdout, supervisorIdentity{
+			PID:     newPID,
+			ExePath: newExe,
+			BuildID: newStatus.BuildID,
+			Started: time.Now().Add(-time.Duration(newStatus.UptimeSec) * time.Second),
+		}, time.Now())
+	}
+	// Successful auto-restart is non-terminal: the caller continues
+	// into normal supervisor registration / start so the requested
+	// city actually comes up. Returning false here would leave the
+	// restarted supervisor running but the city un-registered.
 	return 0, true
 }
 

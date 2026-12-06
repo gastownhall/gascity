@@ -210,6 +210,14 @@ var dryRunMode bool
 // so CI scripts can pin "supervisor is on the build I just produced."
 var noAutoRestartMode bool
 
+// allowSupervisorRestartMode is the --allow-supervisor-restart flag on
+// `gc start` and `gc restart`: it authorizes the drift auto-restart (and
+// the service-unit warm refresh) to cycle the shared machine-wide
+// supervisor even while other registered cities are hosted under it. It
+// never overrides --dry-run, --no-auto-restart, or any city's
+// [daemon].auto_restart_on_drift kill switch.
+var allowSupervisorRestartMode bool
+
 // startVerboseMode disables gc start warning deduplication.
 var startVerboseMode bool
 
