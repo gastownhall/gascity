@@ -1040,6 +1040,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them (see Fixed). Correct or delete the entry, and check that the overrides
   below it, such as an `enabled = false`, still say what you want.
 
+- **A Kubernetes agent image whose `USER` is a name now fails to start until
+  you rebuild it or set `run_as_user`.** Agent pods now run with
+  `runAsNonRoot`, and Kubernetes cannot check a named user against it, so a
+  pod from an image that ends in `USER gcagent` (any older Gas City agent
+  image does) stays in `CreateContainerConfigError` and never starts. Before
+  you upgrade, either rebuild the image with a numeric `USER` (`gc build-image`
+  now writes `USER 1001:0`), or set `run_as_user` under `[session.k8s]` (or
+  `GC_K8S_RUN_AS_USER`) to the image's UID. `run_as_group` and `fs_group` are
+  new beside it, for clusters that require specific non-root UIDs, GIDs and
+  filesystem groups. `LINUX_USERNAME` still works for a deployment that allows
+  root initialization, but pod creation now refuses it together with
+  `run_as_user`, `run_as_group` or `fs_group` (or their `GC_K8S_*`
+  overrides) (#7568; thanks @chris-sanders).
+
 ### Added
 
 - **Config: `[beads] migrate_command` names the migrator in `bd schema:`
