@@ -713,7 +713,7 @@ func blockersSatisfied(store activeStepReader, deps []beads.Dep, satisfied map[s
 // answers a batch it refuses with an empty map (sourceDepReader.prefetch).
 func downEdges(store activeStepReader, ids []string) (map[string][]beads.Dep, error) {
 	edges := make(map[string][]beads.Dep, len(ids))
-	if batch, ok := store.(beads.DependencyBatchLister); ok && len(ids) > 0 {
+	if batch, ok := depBatchOf(store); ok && len(ids) > 0 {
 		got, err := batch.DepListBatch(ids)
 		if err != nil && !errors.Is(err, beads.ErrDepListBatchUnsupported) {
 			return nil, err
@@ -733,6 +733,19 @@ func downEdges(store activeStepReader, ids []string) (map[string][]beads.Dep, er
 		edges[id] = deps
 	}
 	return edges, nil
+}
+
+// depBatchOf is store's batched dependency read, when it has one. A live reader
+// carries the batch itself; a plan leg (beads.FederatedReader) hands it out
+// through beads.ReaderAs, which reads below the leg layer.
+func depBatchOf(store activeStepReader) (beads.DependencyBatchLister, bool) {
+	if batch, ok := store.(beads.DependencyBatchLister); ok {
+		return batch, true
+	}
+	if leg, ok := store.(beads.FederatedReader); ok {
+		return beads.ReaderAs[beads.DependencyBatchLister](leg)
+	}
+	return nil, false
 }
 
 // beadWithDescription returns the first in-progress bead assigned to any of
