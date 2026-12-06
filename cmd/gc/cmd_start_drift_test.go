@@ -824,6 +824,46 @@ func TestSpawnDetachedSupervisorScrubsSessionIdentity(t *testing.T) {
 	}
 }
 
+// TestRunStartDriftCheck_SingleCityDriftStillAutoRestarts pins the
+// single-city half of the shared-supervisor guard (#6798): when the target
+// is the only registered city (here: an empty registry under an isolated
+// GC_HOME), binary drift auto-restarts the supervisor exactly as before —
+// the cross-city refusal must not bleed into the blast-radius-free case.
+// The restart helpers count the kill and spawn so the test pins that the
+// restart really happened, not just that the caller continued.
+func TestRunStartDriftCheck_SingleCityDriftStillAutoRestarts(t *testing.T) {
+	cityPath, setCommit := driftCheckEnv(t, "old-build-id")
+	setCommit("new-build-id")
+
+	oldDry, oldNoAR := dryRunMode, noAutoRestartMode
+	dryRunMode, noAutoRestartMode = false, false
+	t.Cleanup(func() { dryRunMode, noAutoRestartMode = oldDry, oldNoAR })
+
+	var killed, spawned int
+	restartHelpersHook = func() restartHelpers {
+		return restartHelpers{
+			Systemctl: func(...string) error { return nil },
+			Kill:      func(int) error { killed++; return nil },
+			WaitExit:  func(int) error { return nil },
+			Spawn:     func(string, ...string) error { spawned++; return nil },
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	exitCode, cont := runStartDriftCheck(cityPath, &stdout, &stderr)
+	if exitCode != 0 || !cont {
+		t.Fatalf("runStartDriftCheck = (%d, %v), want (0, true): single-city drift must auto-restart and continue\nstdout:\n%s\nstderr:\n%s",
+			exitCode, cont, stdout.String(), stderr.String())
+	}
+	if killed != 1 || spawned != 1 {
+		t.Fatalf("restart helper counts = (kill=%d spawn=%d), want (1, 1)\nstdout:\n%s\nstderr:\n%s",
+			killed, spawned, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Restarting supervisor") {
+		t.Errorf("stdout missing the restart announcement:\n%s", stdout.String())
+	}
+}
+
 // TestRunStartDriftCheck_DoesNotCycleSupervisorServingOtherCities pins
 // issue #6798: `gc start`/`gc restart` targets one city, so it must not
 // kill-and-respawn the machine-wide supervisor while that supervisor is
