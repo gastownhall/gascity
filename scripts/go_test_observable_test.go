@@ -1103,6 +1103,25 @@ func TestGoTestObservableRendersSkipReasons(t *testing.T) {
 			}
 		})
 	}
+	t.Run("window keeps the last five reason lines, drops markers, caps long lines", func(t *testing.T) {
+		long := "long-" + strings.Repeat("y", 300)
+		capped := long[:240] + "..."
+		var events []observableSkipEvent
+		events = append(events, observableSkipEvent{Time: "2026-12-05T20:00:01Z", Action: "run", Package: pkg, Test: "TestSkipped"})
+		for _, out := range []string{"first-1\n", "first-2\n", "mid-3\n", "=== RUN   TestSkipped\n", "mid-4\n", long + "\n", "tail-6\n", "tail-7\n"} {
+			events = append(events, observableSkipEvent{Time: "2026-12-05T20:00:05Z", Action: "output", Package: pkg, Test: "TestSkipped", Output: out})
+		}
+		events = append(events,
+			observableSkipEvent{Time: "2026-12-05T20:00:09Z", Action: "output", Package: pkg, Test: "TestSkipped", Output: "--- SKIP: TestSkipped (0.00s)\n"},
+			observableSkipEvent{Time: "2026-12-05T20:00:10Z", Action: "skip", Package: pkg, Test: "TestSkipped"},
+			observableSkipEvent{Time: "2026-12-05T20:00:11Z", Action: "pass", Package: pkg, Elapsed: 0.1})
+		_, console := runObservableWithFakeGo(t, observableSkipJSON(t, events), 0)
+		line := observableProgressLine(t, string(console), prefix)
+		want := prefix + " (reason: mid-3 | mid-4 | " + capped + " | tail-6 | tail-7)"
+		if line != want {
+			t.Errorf("skip line = %q, want the last five non-marker lines, the long one cut at 240 characters: %q", line, want)
+		}
+	})
 	t.Run("same test name in different packages", func(t *testing.T) {
 		other := "github.com/gastownhall/gascity/internal/other"
 		events := []observableSkipEvent{
@@ -1174,6 +1193,41 @@ func TestGoTestObservableSkipReasonsPreserveOtherProgressAndStatus(t *testing.T)
 				}
 			}
 		})
+	}
+}
+
+// The renderer runs once over the whole log, so its cost must stay linear in
+// the number of finished tests: make test-mac emits tens of thousands. A ratio
+// of two runs, not an absolute bound, keeps this independent of host speed:
+// four times the tests costs about four times as long when linear, and about
+// eight times as long (eleven for the renderer alone) when each
+// finished test makes later events slower. Each size is the best of two runs
+// so one run's contention does not decide the verdict.
+func TestGoTestObservableRenderTimeIsLinearInFinishedTests(t *testing.T) {
+	render := func(tests int) time.Duration {
+		events := make([]observableSkipEvent, 0, tests*4)
+		for i := range tests {
+			pkg := fmt.Sprintf("example.test/p%d", i%300)
+			name := fmt.Sprintf("TestScale%d", i)
+			events = append(events,
+				observableSkipEvent{Time: "2026-12-06T08:00:00Z", Action: "run", Package: pkg, Test: name},
+				observableSkipEvent{Time: "2026-12-06T08:00:00Z", Action: "output", Package: pkg, Test: name, Output: "=== RUN   " + name + "\n"},
+				observableSkipEvent{Time: "2026-12-06T08:00:00Z", Action: "output", Package: pkg, Test: name, Output: "--- PASS: " + name + " (0.00s)\n"},
+				observableSkipEvent{Time: "2026-12-06T08:00:00Z", Action: "pass", Package: pkg, Test: name})
+		}
+		stream := observableSkipJSON(t, events)
+		best := time.Duration(1<<63 - 1)
+		for range 2 {
+			start := time.Now()
+			runObservableWithFakeGo(t, stream, 0)
+			best = min(best, time.Since(start))
+		}
+		return best
+	}
+	const small, large = 10000, 40000
+	smallTime, largeTime := render(small), render(large)
+	if ratio := float64(largeTime) / float64(smallTime); ratio > 6 {
+		t.Errorf("%d tests took %v and %d tests took %v (ratio %.1f): render time must grow about linearly (4x), not with the square of the finished tests", small, smallTime, large, largeTime, ratio)
 	}
 }
 
