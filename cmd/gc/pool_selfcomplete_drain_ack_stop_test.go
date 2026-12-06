@@ -110,6 +110,9 @@ func TestPoolSeatSelfCompleteDrainAckStopsACPRuntimeBehindAutoRouter(t *testing.
 		// The v1.4.0 leak shape: a live ACP seat missing from the route
 		// table while it is still desired.
 		{name: "stale_route_queued_work", queuedWork: true},
+		// The repro shape (orphan arm) behind the auto router.
+		{name: "stale_route_no_work"},
+		{name: "seeded_route_no_work", routeSeeded: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -188,6 +191,15 @@ func TestPoolSeatSelfCompleteDrainAckStopsACPRuntimeBehindAutoRouter(t *testing.
 			}
 			if acpFake.IsRunning(name) {
 				t.Errorf("ACP runtime %s still running after drain-ack (leaked provider process)\n%s", name, out.String())
+			}
+			if !tc.queuedWork {
+				got, err := store.Get(seat.ID)
+				if err != nil {
+					t.Fatalf("Get(%s): %v", seat.ID, err)
+				}
+				if got.Status != "closed" {
+					t.Errorf("pool seat bead %s status=%s state=%s, want closed (slot released)", seat.ID, got.Status, got.Metadata["state"])
+				}
 			}
 		})
 	}
