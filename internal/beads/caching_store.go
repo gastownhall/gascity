@@ -43,6 +43,9 @@ type CachingStore struct {
 	// reconcileGate, when set, is asked before each periodic reconcile; a
 	// false answer skips that cycle (WithReconcileGate).
 	reconcileGate func() bool
+	// storeWork, when set, counts each of the cache's own background reads as
+	// its owner's store work (WithStoreWork).
+	storeWork func() (end func())
 	// now is the clock every window and due time reads (WithClock); nil
 	// reads the real one. Read it through clockNow.
 	now func() time.Time
@@ -193,6 +196,7 @@ type CachingStore struct {
 	stats          CacheStats
 	onChange       func(source ChangeSource, eventType, beadID, runID, sessionID, stepID string, dependsOnStepIDs *[]string, payload json.RawMessage)
 	problemf       func(string)
+	logger         *log.Logger
 	problemLog     map[string]cacheProblemLogState
 
 	// lastReconcileLogAt rate-limits the per-reconcile success log line
@@ -628,6 +632,36 @@ func WithReconcileGate(allowed func() bool) CachingStoreOption {
 	}
 }
 
+// WithStoreWork makes the cache count its own background reads (PrimeActive,
+// Prime, and each reconcile cycle, from before it asks its reconcile gate) as
+// its owner's store work: begin is called as the read starts and the func it
+// returns as the read ends.
+func WithStoreWork(begin func() (end func())) CachingStoreOption {
+	return func(c *CachingStore) {
+		c.storeWork = begin
+	}
+}
+
+// JoinCachingStoreOptions applies opts, in order, as one option.
+func JoinCachingStoreOptions(opts ...CachingStoreOption) CachingStoreOption {
+	return func(c *CachingStore) {
+		for _, opt := range opts {
+			if opt != nil {
+				opt(c)
+			}
+		}
+	}
+}
+
+// beginStoreWork counts one background read as the owner's store work
+// (WithStoreWork) and returns the func that ends it.
+func (c *CachingStore) beginStoreWork() func() {
+	if c.storeWork == nil {
+		return func() {}
+	}
+	return c.storeWork()
+}
+
 // WithClock sets the clock the cache's windows and due times read: the
 // recent-local-write and write-verify windows, fence retention, the lazy
 // full-Prime retry, the reconcile due time and its problem backoff, and the
@@ -650,6 +684,25 @@ func WithClock(now func() time.Time) CachingStoreOption {
 	return func(c *CachingStore) {
 		c.now = now
 	}
+}
+
+// WithLogger sends the cache's log lines (its reconcile heartbeat, cadence
+// changes, stagger and problems) to logger instead of the standard logger.
+// A nil logger keeps the default. No production cache injects a logger.
+func WithLogger(logger *log.Logger) CachingStoreOption {
+	return func(c *CachingStore) {
+		c.logger = logger
+	}
+}
+
+// logf writes one log line to the cache's logger (WithLogger), the standard
+// logger by default.
+func (c *CachingStore) logf(format string, args ...any) {
+	if c.logger != nil {
+		c.logger.Printf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
 }
 
 // NewCachingStoreForTest wraps any Store for testing without production prefix
@@ -706,7 +759,7 @@ func (c *CachingStore) SetPrimeRetryDelayForTest(fn func(attempt int) time.Durat
 }
 
 func newCachingStore(backing Store, idPrefix string, onChange func(source ChangeSource, eventType, beadID, runID, sessionID, stepID string, dependsOnStepIDs *[]string, payload json.RawMessage)) *CachingStore {
-	return &CachingStore{
+	c := &CachingStore{
 		backing:             backing,
 		idPrefix:            normalizeIDPrefix(idPrefix),
 		epoch:               cacheEpochs.Add(1),
@@ -722,13 +775,14 @@ func newCachingStore(backing Store, idPrefix string, onChange func(source Change
 		readyProjectionLost: make(map[string]struct{}),
 		problemLog:          make(map[string]cacheProblemLogState),
 		onChange:            onChange,
-		problemf: func(msg string) {
-			log.Printf("beads cache: %s", msg)
-		},
-		primeRetryDelay: defaultCachePrimeRetryDelay,
-		stopCh:          make(chan struct{}),
-		reconcileKick:   make(chan struct{}, 1),
+		primeRetryDelay:     defaultCachePrimeRetryDelay,
+		stopCh:              make(chan struct{}),
+		reconcileKick:       make(chan struct{}, 1),
 	}
+	c.problemf = func(msg string) {
+		c.logf("beads cache: %s", msg)
+	}
+	return c
 }
 
 // clockNow reads the cache's clock (WithClock), the real one by default.
@@ -1505,6 +1559,7 @@ func (c *CachingStore) fetchDirtyOverlay(todo []string, suppressed map[string]st
 // cachePartial state: filtered active queries and Get hit cache for primed
 // beads, while closed-bead queries still delegate to the backing store.
 func (c *CachingStore) PrimeActive() error {
+	defer c.beginStoreWork()()
 	c.mu.RLock()
 	startSeq, startScan := c.mutationSeq, c.scanGen
 	c.mu.RUnlock()
@@ -1589,6 +1644,7 @@ func (c *CachingStore) PrimeActive() error {
 // Retries up to 3 times on failure since bd list can time out under
 // concurrent dolt load.
 func (c *CachingStore) Prime(ctx context.Context) error {
+	defer c.beginStoreWork()()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1983,7 +2039,7 @@ func (c *CachingStore) StartReconciler(ctx context.Context, stagger StaggerOptio
 	c.stats.StaggerOffsetMs = offset.Milliseconds()
 	c.mu.Unlock()
 
-	log.Printf("beads cache: stagger=%dms agent=%s", offset.Milliseconds(), agentID)
+	c.logf("beads cache: stagger=%dms agent=%s", offset.Milliseconds(), agentID)
 
 	go func() {
 		defer c.lifecycleWG.Done()

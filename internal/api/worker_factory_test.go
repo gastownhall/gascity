@@ -1164,6 +1164,39 @@ func TestWorkerFactoryHandleForTargetUsesResolvedTemplateRuntimeForSessionMeta(t
 	}
 }
 
+func TestResolvedSessionConfigAliasHandleStartsWithFamilyGCProvider(t *testing.T) {
+	fs := newSessionFakeState(t)
+	cfg, err := resolvedSessionConfigForProvider(fs.cityPath, nil, runtime.ProgramStatusOff, "worker", "worker-named", "myrig/worker", "Worker Named", "", nil, &config.ResolvedProvider{Name: "claude-max", BuiltinAncestor: "claude", Command: "/bin/echo"}, "", fs.cityPath, nil)
+	if err != nil {
+		t.Fatalf("resolvedSessionConfigForProvider: %v", err)
+	}
+	srv := New(fs)
+	handle, err := srv.newResolvedWorkerSessionHandle(beadstest.Sessions(fs.cityBeadStore), cfg)
+	if err != nil {
+		t.Fatalf("newResolvedWorkerSessionHandle: %v", err)
+	}
+	info, err := handle.Create(context.Background(), worker.CreateModeStarted)
+	if err != nil {
+		t.Fatalf("Create(started): %v", err)
+	}
+	start := fs.sp.LastStartConfig(info.SessionName)
+	if start == nil {
+		t.Fatal("LastStartConfig() = nil")
+	}
+	if got := start.Env["GC_PROVIDER"]; got != "claude" {
+		t.Errorf("GC_PROVIDER = %q, want claude", got)
+	}
+	if got := info.Provider; got != "claude-max" {
+		t.Errorf("Provider = %q, want claude-max", got)
+	}
+	if got := info.ProviderKind; got != "claude" {
+		t.Errorf("ProviderKind = %q, want claude", got)
+	}
+	if got := info.BuiltinAncestor; got != "claude" {
+		t.Errorf("BuiltinAncestor = %q, want claude", got)
+	}
+}
+
 func TestNewResolvedWorkerSessionHandleStartsResolvedSession(t *testing.T) {
 	fs := newSessionFakeState(t)
 	srv := New(fs)

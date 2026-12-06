@@ -47,6 +47,7 @@ func (p Profile) String() string {
 type ProfileBackend interface {
 	Provider
 	AttachmentObserverWithError
+	BackgroundWorkObserver
 	BackgroundWorkStopper
 	DeadRuntimeSessionChecker
 	DialogProvider
@@ -101,6 +102,7 @@ func NewFakeProfile(p Profile, b ProfileBackend) Provider {
 		return tmuxProfile{
 			Provider:                      core,
 			AttachmentObserverWithError:   b,
+			BackgroundWorkObserver:        b,
 			BackgroundWorkStopper:         b,
 			DeadRuntimeSessionChecker:     b,
 			DialogProvider:                b,
@@ -146,9 +148,9 @@ func NewFakeProfile(p Profile, b ProfileBackend) Provider {
 	case ProfileHerdr:
 		return herdrProfile{core, b, b, b, b, b, localTranscriptTrait{}}
 	case ProfileK8s:
-		return k8sProfile{core, b, b, timed, sharedListingTrait{}}
+		return k8sProfile{core, b, b, b, timed, sharedListingTrait{}}
 	case ProfileExec, ProfileExecV2:
-		return execProfile{core, b, b, b, b, b, b, timed, probeBudgetTrait{}, execObserveTrait{core, b, p == ProfileExecV2}, execHostFSTrait{}}
+		return execProfile{core, b, b, b, b, b, b, b, timed, probeBudgetTrait{}, execObserveTrait{core, b, p == ProfileExecV2}, execHostFSTrait{}}
 	case ProfileSSH:
 		return sshProfile{core, b, b, b, timed}
 	case ProfileT3Bridge:
@@ -170,9 +172,10 @@ type (
 	// localTranscriptTrait is tmux's, acp's, subprocess's and herdr's: the
 	// agent runs on this host.
 	localTranscriptTrait struct{}
-	// execHostFSTrait is exec's local-transcript answer, which its pack's
-	// handshake decides (fs.host with locality local): the profiled pack
-	// declares neither, so its transcripts are not local.
+	// execHostFSTrait is exec's local-transcript answer and its
+	// process-table scanner, both of which its pack's handshake decides
+	// (fs.host with locality local): the profiled pack declares neither, so
+	// its transcripts are not local and it cannot scan.
 	execHostFSTrait struct{}
 )
 
@@ -189,6 +192,25 @@ func (freshTrait) LivenessReadsFresh() bool { return true }
 func (localTranscriptTrait) LocalTranscripts() bool { return true }
 
 func (execHostFSTrait) LocalTranscripts() bool { return false }
+
+// CanScanProcessTable is the profiled pack's answer: it does not share the
+// host, so [AsProcessTableScanner] reads it as having no scanner.
+func (execHostFSTrait) CanScanProcessTable() bool { return false }
+
+// FindRuntimesBySessionID finds nothing, as exec's scanner does for a pack
+// that cannot scan.
+func (execHostFSTrait) FindRuntimesBySessionID(string) ([]LiveRuntime, error) { return nil, nil }
+
+// FencesTmuxSubtrees is the profiled pack's answer: it declares proc.exec
+// without carrier.ops, so its agent runs in its box's tmux and its scan
+// would not fence. It cannot scan, so no composite reads the answer.
+func (execHostFSTrait) FencesTmuxSubtrees() bool { return false }
+
+// TerminateRuntime refuses, as exec's scanner does for a pack that cannot
+// scan.
+func (execHostFSTrait) TerminateRuntime(r LiveRuntime) error {
+	return fmt.Errorf("exec profile: refusing to terminate PID %d for session %s: the pack's boxes do not share this host", r.PID, r.SessionID)
+}
 
 func (sidecarTrait) LocalIdentitySidecar() bool { return true }
 
@@ -224,6 +246,7 @@ type (
 	tmuxProfile struct {
 		Provider
 		AttachmentObserverWithError
+		BackgroundWorkObserver
 		BackgroundWorkStopper
 		DeadRuntimeSessionChecker
 		DialogProvider
@@ -305,6 +328,7 @@ type (
 		Provider
 		ListingAttestation
 		RelaunchProvider
+		LivenessObserverWithError
 		sleepTrait
 		sharedListingTrait
 	}
@@ -316,6 +340,7 @@ type (
 		IdleWaitProvider
 		RelaunchProvider
 		ServerLifecycleProvider
+		StartupNudgeHandbackProvider
 		sleepTrait
 		probeBudgetTrait
 		execObserveTrait
@@ -695,6 +720,18 @@ func (f FullFake) FreshActivity(name string) (time.Time, error) {
 		return at, nil
 	}
 	return f.Activity[name], nil
+}
+
+// HasBackgroundWork implements [BackgroundWorkObserver]: a running session has no
+// background work, and a session that is not running cannot be looked at.
+func (f FullFake) HasBackgroundWork(name string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Calls = append(f.Calls, Call{Method: "HasBackgroundWork", Name: name})
+	if _, running := f.sessions[name]; !running {
+		return false, fmt.Errorf("background work of %q: %w", name, ErrSessionNotFound)
+	}
+	return false, nil
 }
 
 // RuntimeInventory implements [InventoryProvider]: every running session,
