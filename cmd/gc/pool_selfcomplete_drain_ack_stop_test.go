@@ -117,6 +117,8 @@ func TestPoolSeatSelfCompleteDrainAckStopsACPRuntimeBehindAutoRouter(t *testing.
 	}{
 		{name: "route_seeded_work_queued", routeSeeded: true, queuedWork: true},
 		{name: "route_stale_work_queued", routeSeeded: false, queuedWork: true},
+		{name: "route_stale_no_work", routeSeeded: false, queuedWork: false},
+		{name: "route_seeded_no_work", routeSeeded: true, queuedWork: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -207,6 +209,15 @@ func TestPoolSeatSelfCompleteDrainAckStopsACPRuntimeBehindAutoRouter(t *testing.
 			}
 			if acpFake.IsRunning(name) {
 				t.Errorf("pool seat runtime %s still running on the ACP leg after drain-ack (leaked provider process)\n%s", name, out.String())
+			}
+			if !tc.queuedWork {
+				got, err := store.Get(seat.ID)
+				if err != nil {
+					t.Fatalf("Get(%s): %v", seat.ID, err)
+				}
+				if got.Status != "closed" {
+					t.Errorf("pool seat bead %s status=%s state=%s, want closed (slot released)", seat.ID, got.Status, got.Metadata["state"])
+				}
 			}
 		})
 	}
