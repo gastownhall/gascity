@@ -2426,6 +2426,18 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "internal/pid1/pid1_linux_test.go"
+resource = "fixed_sleep"
+calls = 3
+tagged = true
+
+[[count]]
+path = "internal/pid1/pid1_linux_test.go"
+resource = "subprocess"
+calls = 3
+tagged = true
+
+[[count]]
 path = "internal/pidutil/cmdline_portable_test.go"
 resource = "fixed_sleep"
 calls = 1

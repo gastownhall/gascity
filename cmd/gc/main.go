@@ -38,6 +38,12 @@ func main() {
 // the exit-bypass census to be nothing but the os.Exit around this call, so any
 // work that must happen before dispatch belongs here rather than there.
 func mainExitCode(args []string, stdout, stderr io.Writer) int {
+	// First of all: as PID 1, gc becomes an init that re-executes this same
+	// command as its worker and reaps the orphans PID 1 adopts. It changes no
+	// process state first, because the worker inherits it.
+	if gcRunsAsPID1() {
+		return runPID1Init(append([]string{os.Args[0]}, args...), stderr)
+	}
 	// Before any dispatch: a closed stdout/stderr must surface as an EPIPE the
 	// command can handle, not as a signal that kills gc mid-write. The claim
 	// path's delivery unwind depends on surviving that write.
