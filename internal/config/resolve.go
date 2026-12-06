@@ -686,6 +686,10 @@ func specToResolved(name string, spec *ProviderSpec) *ResolvedProvider {
 		rp.Args = make([]string, len(spec.Args))
 		copy(rp.Args, spec.Args)
 	}
+	if spec.ArgsAppend != nil {
+		rp.ArgsAppend = make([]string, len(spec.ArgsAppend))
+		copy(rp.ArgsAppend, spec.ArgsAppend)
+	}
 
 	// Strip schema-managed flags from Args. This handles backward compatibility:
 	// if a city.toml still has schema-managed flags in args (e.g.,
@@ -782,6 +786,12 @@ func mergeAgentOverrides(rp *ResolvedProvider, agent *Agent) {
 	agentDefaults := cloneStringMap(agent.OptionDefaults)
 	if len(agent.Args) > 0 {
 		rp.Args, agentDefaults = normalizeAgentArgs(rp.OptionsSchema, agent.Args, agentDefaults)
+		// Preserve provider's args_append by appending it to the agent's args.
+		// This ensures provider-level args_append (e.g. security flags) survives
+		// agent-level args customization.
+		if len(rp.ArgsAppend) > 0 {
+			rp.Args = append(append([]string(nil), rp.Args...), rp.ArgsAppend...)
+		}
 	}
 	if agent.PromptMode != "" {
 		rp.PromptMode = agent.PromptMode
