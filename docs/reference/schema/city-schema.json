@@ -1189,12 +1189,12 @@
         },
         "max_inflight_per_scope": {
           "type": "integer",
-          "description": "MaxInflightPerScope bounds concurrent bd subprocesses per scope. The\nadmission semaphore blocks the (n+1)th bd call for a scope until one\nin flight returns, capping the subprocess amplifier (plan item 1.9).\nDefaults to 4. Non-positive disables the per-scope cap.",
+          "description": "MaxInflightPerScope bounds concurrent bd subprocesses per scope. The\nadmission semaphore blocks the (n+1)th bd call for a scope until one\nin flight returns, capping the subprocess amplifier (plan item 1.9).\nOmitted or 0 uses the default of 4; a negative value disables the\nper-scope cap; a positive value is the cap.",
           "default": 4
         },
         "max_inflight_global": {
           "type": "integer",
-          "description": "MaxInflightGlobal bounds concurrent bd subprocesses across all scopes\nin the city. Defaults to 16. Non-positive disables the global cap.",
+          "description": "MaxInflightGlobal bounds concurrent bd subprocesses across all scopes\nin the city. Omitted or 0 uses the default of 16; a negative value\ndisables the global cap; a positive value is the cap.",
           "default": 16
         },
         "max_admission_wait": {

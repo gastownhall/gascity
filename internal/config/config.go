@@ -1582,10 +1582,12 @@ type BeadsResilienceConfig struct {
 	// MaxInflightPerScope bounds concurrent bd subprocesses per scope. The
 	// admission semaphore blocks the (n+1)th bd call for a scope until one
 	// in flight returns, capping the subprocess amplifier (plan item 1.9).
-	// Defaults to 4. Non-positive disables the per-scope cap.
+	// Omitted or 0 uses the default of 4; a negative value disables the
+	// per-scope cap; a positive value is the cap.
 	MaxInflightPerScope int `toml:"max_inflight_per_scope,omitempty" jsonschema:"default=4"`
 	// MaxInflightGlobal bounds concurrent bd subprocesses across all scopes
-	// in the city. Defaults to 16. Non-positive disables the global cap.
+	// in the city. Omitted or 0 uses the default of 16; a negative value
+	// disables the global cap; a positive value is the cap.
 	MaxInflightGlobal int `toml:"max_inflight_global,omitempty" jsonschema:"default=16"`
 	// MaxAdmissionWait bounds how long the admission semaphore waits for a
 	// free slot before failing fast, as a duration string. When the caps are
@@ -1632,8 +1634,8 @@ func (r BeadsResilienceConfig) HalfOpenIntervalOrDefault() time.Duration {
 }
 
 // MaxInflightPerScopeOrDefault returns the per-scope bd admission limit,
-// falling back to 4 when unset. A negative value disables the cap (returns
-// 0); an explicit 0 also disables it.
+// falling back to 4 when unset or 0. A negative value disables the cap
+// (returns 0).
 func (r BeadsResilienceConfig) MaxInflightPerScopeOrDefault() int {
 	if r.MaxInflightPerScope < 0 {
 		return 0
@@ -1645,8 +1647,8 @@ func (r BeadsResilienceConfig) MaxInflightPerScopeOrDefault() int {
 }
 
 // MaxInflightGlobalOrDefault returns the global bd admission limit, falling
-// back to 16 when unset. A negative value disables the cap (returns 0); an
-// explicit 0 also disables it.
+// back to 16 when unset or 0. A negative value disables the cap (returns
+// 0).
 func (r BeadsResilienceConfig) MaxInflightGlobalOrDefault() int {
 	if r.MaxInflightGlobal < 0 {
 		return 0
