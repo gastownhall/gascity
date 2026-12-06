@@ -852,6 +852,14 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 				qualifiedName, workDir, p.sessionProvider,
 			)
 		}
+	} else if mcpProjection.Provider != "" && p.fs != nil &&
+		isStage2EligibleSession(materializationRT, cfgAgent) && canonWorkDir != scopeRoot &&
+		mcpProjection.IsManaged(p.fs) {
+		// The effective catalog is empty, but this stage-2 workdir still holds
+		// the target gc projected from an earlier one. The same PreStart
+		// removes the target and its marker before the session starts.
+		projectAgent := templateNameFor(cfgAgent, qualifiedName)
+		expandedPreStart = appendProjectMCPPreStart(expandedPreStart, projectAgent, qualifiedName, workDir)
 	}
 	var mcpServers []runtime.MCPServerConfig
 	if mcpInBand {
