@@ -1762,6 +1762,7 @@ go_test(
         "doctor_routed_to_checks_test.go",
         "doctor_run_target_backfill_test.go",
         "doctor_session_model_test.go",
+        "doctor_session_registry_test.go",
         "doctor_startup_health_test.go",
         "doctor_storage_split_test.go",
         "doctor_store_gate_test.go",
