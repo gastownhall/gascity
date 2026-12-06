@@ -1438,7 +1438,9 @@ func (c *client) startServer() error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("herdr server start: %w", err)
 	}
-	_ = cmd.Process.Release() // detach; herdr owns the daemon lifetime
+	// herdr owns the daemon lifetime; reap the child when it exits so a server
+	// that dies (a restart, a SIGTERM) does not linger as a zombie of gc.
+	go func() { _ = cmd.Wait() }()
 	for i := 0; i < 40; i++ {
 		alive, err := c.probeServer()
 		if err != nil {

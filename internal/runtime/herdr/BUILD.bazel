@@ -24,8 +24,6 @@ go_library(
         "pane_close_other.go",
         "pane_close_windows.go",
         "pane_identity.go",
-        "pane_identity_other.go",
-        "pane_identity_windows.go",
         "panebinding.go",
         "panebinding_other.go",
         "panebinding_windows.go",
