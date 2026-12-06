@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -177,7 +178,7 @@ func TestHookClaimPoolSeatOutsideEveryVerifiedWorktreeTakesOnlyUnboundWork(t *te
 	})
 }
 
-// A claimant with no pool-seat directory (a named or manual session, a
+// A claimant with no seat directory (a named or unmarked manual session, a
 // session-less hook, or a row the fence could not read) keeps the behavior from
 // before the check: it claims the first routed candidate.
 func TestHookClaimWorktreeCheckIsOffWithoutPoolSeatWorkDir(t *testing.T) {
@@ -311,7 +312,8 @@ func TestHookClaimWorktreeHeldElsewhereComparesResolvedPaths(t *testing.T) {
 	}
 }
 
-// Only a pool seat's own row turns the check on. Manual is read for the
+// Only a pool seat's own row is a pool seat, to the controller's live-seat
+// placement (poolSeatPlacedElsewhere) as to the claim. Manual is read for the
 // session's agent, as the controller reads it.
 func TestHookClaimPoolSeatWorkDirReadsOnlyAPoolSeatsRow(t *testing.T) {
 	three, one := 3, 1
@@ -334,10 +336,103 @@ func TestHookClaimPoolSeatWorkDirReadsOnlyAPoolSeatsRow(t *testing.T) {
 		{"legacy manual row of a multi-session agent", &session.Info{SessionOrigin: "ephemeral", WorkDirCanonical: "/home/me"}, pool, ""},
 		{"ephemeral row of a single-session agent", &session.Info{SessionOrigin: "ephemeral", WorkDirCanonical: "/agents/dev"}, single, "/agents/dev"},
 		{"not a pool seat", &session.Info{WorkDirCanonical: "/agents/dev"}, pool, ""},
+		// The claims_routed_work marker admits a manual session to routed
+		// work (hookClaimSeatWorkDir) but makes it no pool seat.
+		{"manual session claiming routed work", &session.Info{SessionOrigin: "manual", ClaimsRoutedWork: true, WorkDir: "/rigs/r1/api-seat"}, pool, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := hookClaimPoolSeatWorkDir(tc.info, tc.agent); got != tc.want {
 				t.Fatalf("hookClaimPoolSeatWorkDir() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A session the claims_routed_work marker admits to its agent's routed pool
+// work (#5009) gets the seat checks at the directory its row records, as a
+// pool seat does, whatever its origin: manual after a controller pass, or the
+// API create's ephemeral before one. A named row stays off, and so does an
+// unmarked manual one, which the origin gate keeps out of the routed tier.
+func TestHookClaimSeatWorkDirAddsAMarkedSessionsRow(t *testing.T) {
+	three := 3
+	pool := &config.Agent{Name: "dev", MaxActiveSessions: &three}
+	for _, tc := range []struct {
+		name string
+		info *session.Info
+		want string
+	}{
+		{"no fenced row", nil, ""},
+		{"pool seat", &session.Info{PoolSlot: "3", WorkDirCanonical: "/slots/dev-3"}, "/slots/dev-3"},
+		{"marked manual session", &session.Info{SessionOrigin: "manual", ClaimsRoutedWork: true, WorkDir: "/rigs/r1/api-seat"}, "/rigs/r1/api-seat"},
+		{"marked manual session with the canonical key", &session.Info{SessionOrigin: "manual", ClaimsRoutedWork: true, WorkDirCanonical: "/rigs/r1/api-seat", WorkDir: "/rigs/r1/legacy"}, "/rigs/r1/api-seat"},
+		{"marked row before the first controller pass", &session.Info{SessionOrigin: "ephemeral", ClaimsRoutedWork: true, WorkDir: "/rigs/r1/api-seat"}, "/rigs/r1/api-seat"},
+		{"marked named session", &session.Info{ConfiguredNamedSession: true, ClaimsRoutedWork: true, WorkDir: "/agents/dev"}, ""},
+		{"unmarked manual session", &session.Info{SessionOrigin: "manual", WorkDir: "/home/me"}, ""},
+		{"marked session recording no directory", &session.Info{SessionOrigin: "manual", ClaimsRoutedWork: true}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hookClaimSeatWorkDir(tc.info, pool); got != tc.want {
+				t.Fatalf("hookClaimSeatWorkDir() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A configured-agent API seat (#5009) is manual capacity, so the controller
+// never places it, but the origin gate admits it to its agent's routed pool
+// queue, where the controller starts a seat inside each bound bead's verified
+// worktree. After a controller pass, the seat's claim must leave a bead bound
+// to another worktree to that seat, as a pool seat at the same directory does,
+// and name it, while it still takes work bound to its own checkout and work
+// bound to none.
+func TestHookClaimSyncedAPIAgentSeatLeavesWorkBoundToAnotherWorktree(t *testing.T) {
+	const seatDir = "/rigs/r1/api-seat"
+	fx := newAPICreatedAgentSessionFixture(t, "")
+	cityPath := t.TempDir()
+	store := beads.NewMemStore()
+	b := fx.seed(t, store, map[string]string{session.ClaimsRoutedWorkMetadataKey: "true", "work_dir": seatDir})
+	_, desired, synced := fx.tick(t, cityPath, store, b.ID)
+	if !desired {
+		t.Fatalf("API seat %q missing from desired state", fx.sessionName)
+	}
+	info := sessionInfoFromBead(synced)
+	if !isManualSessionInfo(info) || !info.ClaimsRoutedWork {
+		t.Fatalf("synced API seat: origin %q manual=%v marker=%v, want a manual seat carrying the marker", info.SessionOrigin, isManualSessionInfo(info), info.ClaimsRoutedWork)
+	}
+	seat := hookClaimPoolSeatFor(cityPath, "test-city", fx.cfg.Rigs, &info, &fx.cfg.Agents[0])
+	if seat.WorkDir != seatDir {
+		t.Fatalf("hookClaimPoolSeatFor().WorkDir = %q, want the seat's own %q", seat.WorkDir, seatDir)
+	}
+	for _, tc := range []struct {
+		name      string
+		candidate beads.Bead
+		wantLeft  string
+	}{
+		{name: "bound to another worktree", candidate: managedWorktreeCandidate("r1-a", "/wt/r1/r1-a"), wantLeft: "left r1-a to a session in its managed worktree /wt/r1/r1-a; this session's work dir is " + seatDir},
+		{name: "bound to the seat's own checkout", candidate: managedWorktreeCandidate("r1-own", seatDir)},
+		{name: "bound to no worktree", candidate: unboundRoutedCandidate("r1-u")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var claimed, reclaimed []string
+			ops := affinityClaimOps(t, []beads.Bead{tc.candidate}, &claimed, &reclaimed)
+			opts := affinitySeatOpts("")
+			opts.PoolSeat = seat
+			var stdout, stderr bytes.Buffer
+			code := doHookClaim("query", "/rigs/r1", opts, ops, &stdout, &stderr)
+			if tc.wantLeft == "" {
+				if code != 0 || strings.Join(claimed, ",") != tc.candidate.ID {
+					t.Fatalf("doHookClaim() = %d, claim CAS attempted on %v; want %s claimed; stdout=%s stderr=%s", code, claimed, tc.candidate.ID, stdout.String(), stderr.String())
+				}
+				return
+			}
+			if len(claimed) != 0 || len(reclaimed) != 0 {
+				t.Fatalf("claim CAS attempted on %v, reclaim on %v; want neither for a bead bound to another worktree", claimed, reclaimed)
+			}
+			if !strings.Contains(stdout.String(), `"action":"drain"`) || !strings.Contains(stdout.String(), `"reason":"no_work"`) {
+				t.Fatalf("result = %s, want a no_work drain", stdout.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantLeft) {
+				t.Fatalf("stderr = %q, want it to name the bead it left: %q", stderr.String(), tc.wantLeft)
 			}
 		})
 	}
@@ -870,6 +965,119 @@ func TestHookDiscoveryPoolSeatReadsTheFencedRow(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A manual session the origin gate admits to its agent's routed pool work
+// (GC_CLAIMS_ROUTED_WORK=true, exactly as the gate tests it) is not skipped by
+// origin: the discovery door reads its row, as the claim door does, and turns
+// the seat checks on for the directory a marked row records. Any other manual
+// session, and every named one, is still skipped without a read.
+func TestHookDiscoveryPoolSeatReadsAMarkedManualSessionsRow(t *testing.T) {
+	three := 3
+	pool := &config.Agent{Name: "dev", MaxActiveSessions: &three}
+	row := func(meta map[string]string) beads.Bead {
+		b := beads.Bead{
+			ID:     "s-2",
+			Type:   session.BeadType,
+			Status: "open",
+			Title:  "dev",
+			Labels: []string{session.LabelSession},
+			Metadata: map[string]string{
+				"state":          string(session.StateActive),
+				"instance_token": "live-token",
+				"session_origin": "manual",
+				"work_dir":       "/rigs/r1/api-seat",
+			},
+		}
+		maps.Copy(b.Metadata, meta)
+		return b
+	}
+	marked := map[string]string{session.ClaimsRoutedWorkMetadataKey: "true"}
+	for _, tc := range []struct {
+		name, origin, claims string
+		meta                 map[string]string
+		wantDir              string
+		wantReads            int
+	}{
+		{name: "marked manual session", origin: "manual", claims: "true", meta: marked, wantDir: "/rigs/r1/api-seat", wantReads: 1},
+		{name: "manual session without the variable", origin: "manual", meta: marked},
+		{name: "manual session with any other value", origin: "manual", claims: "1", meta: marked},
+		{name: "variable set over an unmarked row", origin: "manual", claims: "true", wantReads: 1},
+		{name: "named session with the variable", origin: "named", claims: "true", meta: marked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearGCEnv(t)
+			t.Setenv("GC_SESSION_ID", "s-2")
+			t.Setenv("GC_SESSION_ORIGIN", tc.origin)
+			t.Setenv("GC_INSTANCE_TOKEN", "live-token")
+			t.Setenv(session.ClaimsRoutedWorkEnv, tc.claims)
+			seatRow := row(tc.meta)
+			reads := 0
+			front := func() (*session.Store, error) {
+				reads++
+				return session.NewStore(beads.SessionStore{Store: beads.NewMemStoreFrom(1, []beads.Bead{seatRow}, nil)}), nil
+			}
+			var stderr bytes.Buffer
+			if got := hookDiscoveryPoolSeat(front, "/city", "fixture", nil, pool, &stderr).WorkDir; got != tc.wantDir {
+				t.Fatalf("hookDiscoveryPoolSeat().WorkDir = %q, want %q; stderr=%s", got, tc.wantDir, stderr.String())
+			}
+			if reads != tc.wantReads {
+				t.Fatalf("session front opened %d times, want %d", reads, tc.wantReads)
+			}
+		})
+	}
+}
+
+// End to end through both doors: a manual session carrying the
+// claims_routed_work marker, as a configured-agent API seat is after a
+// controller pass, leaves work bound to another managed worktree on
+// `gc hook --claim` and plain `gc hook` alike, and both still serve it work
+// bound to none. Without the marker a manual session keeps the checks off.
+func TestHookDoorsLeaveWorkBoundToAnotherWorktreeForAMarkedManualSeat(t *testing.T) {
+	markedSeat := func(t *testing.T, candidates []beads.Bead, claims string) {
+		t.Helper()
+		meta := map[string]string{"session_origin": "manual", "work_dir": t.TempDir()}
+		if claims == "true" {
+			meta[session.ClaimsRoutedWorkMetadataKey] = "true"
+		}
+		affinityHookCity(t, candidates, meta)
+		t.Setenv("GC_SESSION_ORIGIN", "manual")
+		t.Setenv(session.ClaimsRoutedWorkEnv, claims)
+	}
+	runDiscovery := func(t *testing.T) (int, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := cmdHookWithOptions(nil, hookCommandOptions{}, &stdout, &stderr)
+		return code, stdout.String(), stderr.String()
+	}
+	t.Run("claim leaves bound work", func(t *testing.T) {
+		markedSeat(t, []beads.Bead{managedWorktreeCandidate("r1-a", "/wt/r1/r1-a")}, "true")
+		result, stderr := runHookClaimCommand(t)
+		if result.Action != "drain" || result.Reason != hookClaimReasonNoWork || !strings.Contains(stderr, "left r1-a to a session in its managed worktree /wt/r1/r1-a") {
+			t.Fatalf("result = %+v, want a no_work drain naming r1-a as left to the session in its worktree; stderr=%s", result, stderr)
+		}
+	})
+	t.Run("claim takes unbound work", func(t *testing.T) {
+		markedSeat(t, []beads.Bead{unboundRoutedCandidate("r1-u")}, "true")
+		result, stderr := runHookClaimCommand(t)
+		if result.Reason == hookClaimReasonNoWork || strings.Contains(stderr, "left r1-u") {
+			t.Fatalf("result = %+v; want the claim of r1-u attempted; stderr=%s", result, stderr)
+		}
+	})
+	t.Run("discovery lists what the claim takes", func(t *testing.T) {
+		markedSeat(t, []beads.Bead{managedWorktreeCandidate("r1-a", "/wt/r1/r1-a"), unboundRoutedCandidate("r1-u")}, "true")
+		code, stdout, stderr := runDiscovery(t)
+		if code != 0 || listedHookIDs(t, stdout) != "r1-u" {
+			t.Fatalf("discovery = exit %d stdout %s; want exit 0 listing only r1-u; stderr=%s", code, stdout, stderr)
+		}
+	})
+	t.Run("unmarked manual seat keeps the checks off", func(t *testing.T) {
+		markedSeat(t, []beads.Bead{managedWorktreeCandidate("r1-a", "/wt/r1/r1-a"), unboundRoutedCandidate("r1-u")}, "")
+		code, stdout, stderr := runDiscovery(t)
+		if code != 0 || listedHookIDs(t, stdout) != "r1-a,r1-u" {
+			t.Fatalf("discovery = exit %d stdout %s; want exit 0 listing r1-a and r1-u; stderr=%s", code, stdout, stderr)
+		}
+	})
 }
 
 // The command proves the discovery door reads the seat's row: the seat in

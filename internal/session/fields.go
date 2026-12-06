@@ -449,6 +449,11 @@ var registry = slices.Concat([]Field{
 	{Key: aliasHistoryMetadataKey, Class: ClassAssignmentIdentity, Writers: sites(legacy("internal/session/alias.go", "UpdatedAliasMetadata"))},
 	{Key: "common_name", Class: ClassLaunchConfig, NoWriter: "retired: no production writer; name lookups still query it"},
 	{Key: "work_dir", Class: ClassLaunchConfig, Writers: sites(legacyCreate, v2("cmd/gc/allocator_create.go", "createEffects.verifiedMetadata"))},
+	// Whether the session claims its agent's routed pool work, session_origin's
+	// companion in the work query's origin gate: server-stamped by the
+	// configured-agent API create, projected into GC_CLAIMS_ROUTED_WORK at
+	// every start (RuntimeEnvWithSessionContext).
+	{Key: ClaimsRoutedWorkMetadataKey, Class: ClassAssignmentIdentity, Writers: sites(op("internal/api/session_create_agent.go", "agentSessionCreateMetadata"))},
 	{Key: beadmeta.WorkDirMetadataKey, Class: ClassLaunchConfig, Writers: sites(legacy("cmd/gc/build_desired_state.go", "computePoolTriggerBindingPatch"), v2("cmd/gc/allocator_create.go", "createEffects.verifiedMetadata"))},
 	{Key: "continuation_epoch", Class: ClassLaunchConfig, Writers: sites(legacyPreWake, opMint, opUnmint)},
 	{Key: "transport", Class: ClassLaunchConfig, Writers: sites(op(srcManager, "Manager.persistTransport"))},
