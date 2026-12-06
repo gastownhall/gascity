@@ -275,19 +275,37 @@ func TestMaterializeProviderOverlays_SkipsMergeableCodexHook(t *testing.T) {
 	}
 }
 
-// TestMaterializeProviderOverlays_StagesUninstalledMergeableCodexHook is the
-// other half of the single-writer rule: when install_agent_hooks does not name
-// codex, hooks.Install never writes .codex/hooks.json, so the staging pass is
-// its only tick writer and must stage it before the fingerprint. Skipping it
-// left session-start staging as its first writer, after the fingerprint, and
-// the next tick drained the fresh session for config drift.
-func TestMaterializeProviderOverlays_StagesUninstalledMergeableCodexHook(t *testing.T) {
+// TestMaterializeProviderOverlays_SkipsFamilyCodexHookWithoutInstallConfig
+// covers a codex-family agent whose install_agent_hooks does not name codex.
+// prepareTemplateResolution still installs the launch family's managed hooks
+// (ensureFamilyInstallHooks), so hooks.Install is the tick writer of
+// .codex/hooks.json and staging must leave it alone — otherwise the two
+// writers' disagreeing matchers re-create the codex-hooks-drift hybrid.
+func TestMaterializeProviderOverlays_SkipsFamilyCodexHookWithoutInstallConfig(t *testing.T) {
 	workDir := materializeCodexOverlayForTest(t, nil)
-	if _, err := os.Stat(filepath.Join(workDir, ".codex", "hooks.json")); err != nil {
-		t.Fatalf("staging skipped .codex/hooks.json that no installer writes on the tick: %v", err)
+	if _, err := os.Stat(filepath.Join(workDir, ".codex", "hooks.json")); !os.IsNotExist(err) {
+		t.Fatalf("staging wrote .codex/hooks.json that the family hook installer owns (err=%v)", err)
 	}
 	if _, err := os.Stat(filepath.Join(workDir, "AGENTS.codex.md")); err != nil {
 		t.Fatalf("non-mergeable codex overlay sibling not staged: %v", err)
+	}
+}
+
+// TestPrepareTemplateResolution_InstallsFamilyCodexHookBeforeFingerprint is
+// the other half of the single-writer rule: with install_agent_hooks unset,
+// the full prepareTemplateResolution pass must still leave a converged,
+// city-bound .codex/hooks.json in the work dir before resolveTemplate
+// fingerprints CopyFiles. If nothing wrote it on the tick, session-start
+// staging became its first writer after the fingerprint and the next tick
+// drained the fresh session for config drift.
+func TestPrepareTemplateResolution_InstallsFamilyCodexHookBeforeFingerprint(t *testing.T) {
+	bp, cfgAgent, workDir := codexOverlayAgentForTest(t, nil)
+	prepareTemplateResolution(bp, cfgAgent, "myrig/polecat", io.Discard)
+	hooksPath := filepath.Join(workDir, ".codex", "hooks.json")
+	matchers := codexSessionStartMatchers(t, hooksPath)
+	if len(matchers) != 1 || matchers[0] != "startup" {
+		data, _ := os.ReadFile(hooksPath)
+		t.Fatalf("SessionStart matchers = %v, want exactly [startup] (installer-written, converged)\n%s", matchers, data)
 	}
 }
 
@@ -295,6 +313,24 @@ func TestMaterializeProviderOverlays_StagesUninstalledMergeableCodexHook(t *test
 // prepareTemplateResolution for a rig-scoped codex agent with the given
 // install_agent_hooks and returns its work dir.
 func materializeCodexOverlayForTest(t *testing.T, installHooks []string) string {
+	t.Helper()
+	bp, cfgAgent, workDir := codexOverlayAgentForTest(t, installHooks)
+	resolved, err := config.ResolveProvider(cfgAgent, bp.workspace, bp.providers, bp.lookPath)
+	if err != nil {
+		t.Fatalf("ResolveProvider: %v", err)
+	}
+	rigName := sessionSetupContextForAgent(bp.cityPath, bp.cityName, "myrig/polecat", cfgAgent, bp.rigs).Rig
+
+	// Staging only — hooks.Install is a separate step in prepareTemplateResolution.
+	materializeProviderOverlaysBeforeFingerprint(bp, cfgAgent, resolved, "myrig/polecat", rigName, workDir, io.Discard)
+	return workDir
+}
+
+// codexOverlayAgentForTest builds a city with a rig-scoped codex agent (with
+// the given install_agent_hooks) whose rig overlay ships a mergeable
+// .codex/hooks.json and a non-mergeable sibling. It returns the build params,
+// the agent config, and the agent's work dir.
+func codexOverlayAgentForTest(t *testing.T, installHooks []string) (*agentBuildParams, *config.Agent, string) {
 	t.Helper()
 	cityDir := t.TempDir()
 	rigDir := filepath.Join(cityDir, "myrig")
@@ -335,17 +371,9 @@ func materializeCodexOverlayForTest(t *testing.T, installHooks []string) string 
 
 	bp := newAgentBuildParams("test-city", cityDir, cfg, runtime.NewFake(), time.Now().UTC(), nil, io.Discard)
 	cfgAgent := &cfg.Agents[0]
-	resolved, err := config.ResolveProvider(cfgAgent, bp.workspace, bp.providers, bp.lookPath)
-	if err != nil {
-		t.Fatalf("ResolveProvider: %v", err)
-	}
 	workDir, err := resolveConfiguredWorkDir(bp.cityPath, bp.cityName, "myrig/polecat", cfgAgent, bp.rigs)
 	if err != nil {
 		t.Fatalf("resolveConfiguredWorkDir: %v", err)
 	}
-	rigName := sessionSetupContextForAgent(bp.cityPath, bp.cityName, "myrig/polecat", cfgAgent, bp.rigs).Rig
-
-	// Staging only — hooks.Install is a separate step in prepareTemplateResolution.
-	materializeProviderOverlaysBeforeFingerprint(bp, cfgAgent, resolved, "myrig/polecat", rigName, workDir, io.Discard)
-	return workDir
+	return bp, cfgAgent, workDir
 }

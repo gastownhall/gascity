@@ -8282,7 +8282,9 @@ func materializeProviderOverlaysBeforeFingerprint(
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	installHooks := config.ResolveInstallHooks(cfgAgent, bp.workspace)
+	// Use the same effective list prepareTemplateResolution installs, so the
+	// installer-owned skip set below matches what hooks.Install writes.
+	installHooks := ensureFamilyInstallHooks(config.ResolveInstallHooks(cfgAgent, bp.workspace), resolved)
 	packDirs := effectiveOverlayDirs(bp.packOverlayDirs, bp.rigOverlayDirs, rigName)
 	overlayDir := resolveOverlayDir(cfgAgent.OverlayDir, bp.cityPath)
 	overlayProviders := runtime.EffectiveOverlayProviderNames(runtime.Config{
@@ -8301,8 +8303,9 @@ func materializeProviderOverlaysBeforeFingerprint(
 	// sole writer.
 	//
 	// Only the files hooks.Install actually writes are skipped. A mergeable file
-	// no installer owns — a codex agent's .codex/hooks.json when install_agent_hooks
-	// does not name codex — is staged here like any other overlay file. Skipping
+	// no installer owns — one whose provider is neither the agent's hooks-bearing
+	// launch family nor named in install_agent_hooks — is staged here like any
+	// other overlay file. Skipping
 	// it left session-start staging as its first writer, AFTER this tick's
 	// fingerprint: the next tick's CopyFiles probe then found a hook file GC had
 	// generated itself, and the reconciler drained the freshly started worker
