@@ -103,9 +103,13 @@ env:
 # exactly one of those booleans via `needs.gate.outputs.*` instead of
 # duplicating the trigger expression, and no tier needs another, so a red
 # smoke tier cannot skip (and hide) the integration tiers.
-# mac-regression-summary always runs (bare `always()`) and fails closed:
-# every tier the gate selected must succeed, so an all-skipped or partly
-# skipped run can never report green (fleet rule D5, ga-hd99jq).
+# mac-regression-summary fails closed: it runs whenever the gate did not
+# succeed or selected any tier, and every selected tier must succeed, so an
+# all-skipped or partly skipped run can never report green (fleet rule D5,
+# ga-hd99jq). It is job-level skipped only when the gate succeeded and
+# selected no tier, so coverage nobody asked for shows as skipped rather
+# than as a passing Mac suite (ga-ismqdw.4). The gate's step summary always
+# says why, and which revision a run covers.
 
 jobs:
   runner-policy:
@@ -177,6 +181,9 @@ jobs:
           NEEDS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'needs-mac') }}
           FILTER_OUTCOME: ${{ steps.filter.outcome }}
           CODE_CHANGED: ${{ steps.filter.outputs.code }}
+          WORKFLOW_SHA: ${{ github.sha }}
+          HEAD_SHA_INPUT: ${{ inputs.head_sha }}
+          PR_NUMBER_INPUT: ${{ inputs.pr_number }}
         run: |
           run_smoke=false
           run_full=false
@@ -228,6 +235,37 @@ jobs:
             echo "run_review_formulas=$run_review_formulas"
             echo "reason=$reason"
           } >>"$GITHUB_OUTPUT"
+
+          # Say what was decided and which revision it covers, for every
+          # trigger. The checkout above uses inputs.head_sha before
+          # github.sha, so the raw head wins here too.
+          if [[ -n "${HEAD_SHA_INPUT:-}" ]]; then
+            revision_kind="raw head of the dispatched pull request"
+            if [[ -n "${PR_NUMBER_INPUT:-}" ]]; then
+              revision_kind="${revision_kind} (PR ${PR_NUMBER_INPUT})"
+            fi
+            revision_sha="$HEAD_SHA_INPUT"
+          else
+            revision_sha="${WORKFLOW_SHA:-}"
+            case "$EVENT_NAME" in
+              pull_request) revision_kind="PR merge ref" ;;
+              schedule) revision_kind="main HEAD" ;;
+              merge_group) revision_kind="merge-group commit" ;;
+              *) revision_kind="workflow ref commit" ;;
+            esac
+          fi
+          {
+            echo "## Mac regression gate"
+            echo
+            if [[ "$run_smoke" != "true" && "$run_full" != "true" && "$run_review_formulas" != "true" ]]; then
+              printf 'Not run: %s\n' "$reason"
+            else
+              printf 'Selected: %s\n' "$reason"
+              printf 'Tiers: smoke=%s full=%s review-formulas=%s\n' "$run_smoke" "$run_full" "$run_review_formulas"
+            fi
+            echo
+            printf 'Revision under test: %s `%s`\n' "$revision_kind" "$revision_sha"
+          } >>"$GITHUB_STEP_SUMMARY"
 
   # Fast quality gates that Linux runs on every PR. Keep these cheap so a
   # Mac-parity loop stays interactive.
@@ -624,16 +662,21 @@ jobs:
         run: make test-integration-review-formulas
 
   # Aggregate summary so a single check reports Mac parity status on the
-  # PR. This job always runs (bare `always()`) and reads the gate job's
-  # own result/outputs: it fails closed if the gate did not succeed, and
-  # reports "Not run: <reason>" when the gate decided no tier applies —
-  # so an all-skipped run can never appear green (fleet rule D5). Every
-  # tier the gate selected must succeed: a skipped, cancelled or failed
-  # selected tier fails the summary, which is what lets it be a required
-  # check.
+  # PR. This job reads the gate job's own result/outputs: it runs, and
+  # fails closed, if the gate did not succeed or selected any tier, so an
+  # all-skipped run can never appear green (fleet rule D5). It is skipped
+  # at job level only when the gate succeeded and selected no tier; the
+  # gate's step summary then holds the not-run reason. Every tier the gate
+  # selected must succeed: a skipped, cancelled or failed selected tier
+  # fails the summary, which is what lets it be a required check.
   mac-regression-summary:
     name: Mac regression summary
-    if: always()
+    if: >-
+      always() && (
+      needs.gate.result != 'success' ||
+      needs.gate.outputs.run_smoke == 'true' ||
+      needs.gate.outputs.run_full == 'true' ||
+      needs.gate.outputs.run_review_formulas == 'true')
     needs:
       - runner-policy
       - gate
@@ -665,9 +708,8 @@ jobs:
           INT_REST: ${{ needs.mac-integration-rest.result }}
           REVIEW_FORMULAS: ${{ needs.mac-integration-review-formulas.result }}
         run: |
-          # This job always runs (if: always(), above) so an all-skipped
-          # workflow run can never report green. Read the gate job's own
-          # result and outputs here rather than re-deriving the trigger —
+          # Read the gate job's own result and outputs here rather than
+          # re-deriving the trigger —
           # never trust the workflow run's top-level conclusion (fleet rule
           # D5, ga-hd99jq).
           if [[ "${GATE_RESULT}" != "success" ]]; then
@@ -680,14 +722,17 @@ jobs:
             exit 1
           fi
 
+          # The job's if: skips this job when the gate succeeded and selected
+          # no tier, so reaching this point with none selected means the
+          # condition and this script have drifted apart: fail closed.
           if [[ "${RUN_SMOKE}" != "true" && "${RUN_FULL}" != "true" && "${RUN_REVIEW_FORMULAS}" != "true" ]]; then
-            echo "Mac Regression: not requested (${REASON})"
+            echo "Mac Regression: the gate succeeded but selected no tier (${REASON:-no reason}), yet the summary ran" >&2
             cat >>"$GITHUB_STEP_SUMMARY" <<EOF
           ## Mac Regression
 
-          Not run: ${REASON}
+          Gate selected no tier (\`${REASON:-no reason}\`) but the summary ran — condition drift.
           EOF
-            exit 0
+            exit 1
           fi
 
           # Fail closed: every tier the gate selected must report success.
