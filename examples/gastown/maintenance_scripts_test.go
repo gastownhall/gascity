@@ -8476,6 +8476,33 @@ func writeIssueRowsDoltStub(t *testing.T, binDir string, rows []string) {
 	writeIssuesPayloadDoltStub(t, binDir, `{"rows":[`+strings.Join(rows, ",")+`]}`)
 }
 
+// writeIssueRowsTwoDbDoltStub seeds the same issue rows for both scope
+// databases a two-scope run resolves (the city's beads and the rig's rigdb),
+// so each scope exports real rows. The single-db writeIssueRowsDoltStub
+// answers only `FROM `beads`.issues`; the rig scope's query would fall
+// through to the empty-rows case.
+func writeIssueRowsTwoDbDoltStub(t *testing.T, binDir string, rows []string) {
+	t.Helper()
+	payload := `{"rows":[` + strings.Join(rows, ",") + `]}`
+	body := "#!/bin/sh\n" +
+		"case \"$*\" in\n" +
+		"  *\"SHOW TABLES FROM\"*\"LIKE 'wisps'\"*)\n" +
+		"    printf 'Tables_in_db\\nwisps\\n'\n" +
+		"    ;;\n" +
+		"  *\"SHOW DATABASES\"*)\n" +
+		"    printf 'Database\\nbeads\\n'\n" +
+		"    ;;\n" +
+		"  *\"FROM \\`beads\\`.issues\"* | *\"FROM \\`rigdb\\`.issues\"*)\n" +
+		"    printf '%s\\n' '" + payload + "'\n" +
+		"    ;;\n" +
+		"  *\"SELECT *\"*)\n" +
+		"    printf '{\"rows\":[]}\\n'\n" +
+		"    ;;\n" +
+		"esac\n" +
+		"exit 0\n"
+	writeExecutable(t, filepath.Join(binDir, "dolt"), body)
+}
+
 // writeUnreachableScopesStub makes every bead scope unreachable through the
 // fake `gc bd` route (the run exports nothing), by listing the city scope in
 // the binDir marker the fake gc reads.
@@ -9176,6 +9203,67 @@ func TestJsonlExportScrubTrueFiltersRowsWithoutDroppingWholePayload(t *testing.T
 	}
 	if !strings.Contains(string(gcData), "records: 12") {
 		t.Fatalf("expected MAINTENANCE_DONE summary to report the scrubbed record count, got:\n%s", gcData)
+	}
+}
+
+// TestJsonlExportAsksBdForTheDurablePlaneOnly pins the #7541 fix's ask: every
+// scope's export call keeps --all (the record-class selector that carries
+// templates and roles) and adds the durable-plane selector, so bd never lists
+// the transient population — nor loads its labels, comments and dependencies —
+// that select_archived_records discards afterwards. The city scope and a rig
+// scope both go through the same call.
+func TestJsonlExportAsksBdForTheDurablePlaneOnly(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+
+	rows := []string{
+		`{"id":"prod-1","title":"durable task","issue_type":"task"}`,
+		`{"id":"prod-tmpl","title":"durable template","issue_type":"task","is_template":true}`,
+	}
+	for i := 1; i <= 5; i++ {
+		rows = append(rows,
+			fmt.Sprintf(`{"id":"wisp-%d","title":"ephemeral %d","issue_type":"task","ephemeral":true}`, i, i),
+			fmt.Sprintf(`{"id":"plane-%d","title":"wisp plane %d","issue_type":"task","wisp_plane":true}`, i, i),
+		)
+	}
+	writeIssueRowsTwoDbDoltStub(t, binDir, rows)
+	writeJsonlExportGCStub(t, binDir)
+
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+	env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"rig-a","hq":false}]}`
+	env["FAKE_SCOPE_DBS"] = "city=beads rig:rig-a=rigdb"
+
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+	gcData, err := os.ReadFile(gcLog)
+	if err != nil {
+		t.Fatalf("ReadFile(gc log): %v", err)
+	}
+	var exports []string
+	for _, line := range strings.Split(string(gcData), "\n") {
+		if strings.HasPrefix(line, "bd ") && strings.Contains(" "+line+" ", " export ") {
+			exports = append(exports, line)
+		}
+	}
+	if len(exports) != 2 {
+		t.Fatalf("expected exactly one export call per scope (city and rig:rig-a), got %d:\n%s", len(exports), gcData)
+	}
+	rigCalls := 0
+	for _, call := range exports {
+		padded := " " + call + " "
+		if !strings.Contains(padded, " --all ") || !strings.Contains(padded, " --durable-plane ") {
+			t.Fatalf("every export call must keep --all and ask for the durable plane, got %q", call)
+		}
+		if strings.Contains(padded, " --rig rig-a ") {
+			rigCalls++
+		}
+	}
+	if rigCalls != 1 {
+		t.Fatalf("expected the rig scope's export call to carry the selector too, got %d rig export calls:\n%s", rigCalls, gcData)
 	}
 }
 

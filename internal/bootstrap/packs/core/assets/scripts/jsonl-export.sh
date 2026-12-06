@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # jsonl-export — export every bead scope to JSONL and push to a git archive.
 #
-# Core exec order. All operations are deterministic: `gc bd export` per scope
-# (the city and each rig, reached through `gc bd`, so bd picks the transport),
-# jq record-count comparisons against the spike threshold, git
-# add/commit/push. No LLM judgment needed.
+# Core exec order. All operations are deterministic: `gc bd export --all
+# --durable-plane` per scope (the city and each rig, reached through `gc bd`,
+# so bd picks the transport), jq record-count comparisons against the spike
+# threshold, git add/commit/push. No LLM judgment needed.
 #
 # The archive holds bd's native export format, one issue per line with its
 # labels, dependencies and comments embedded, so a snapshot restores with
@@ -69,6 +69,12 @@ GC_WINDOW_MEMORY="${GC_JSONL_GC_WINDOW_MEMORY:-256m}"
 # of the whole archive, the repack leaves the largest pack out. 0 disables the
 # check.
 GC_MIN_FREE_KB="${GC_JSONL_GC_MIN_FREE_KB:-512000}"
+
+# The plane selector the export asks bd for: with it bd lists only the durable
+# plane, so it never loads relations for the wisp and ephemeral rows this
+# archive discards anyway (the #7541 deadline overruns). This is bd's flag
+# name, not an operator knob, so it carries no environment override.
+EXPORT_PLANE_FLAG="--durable-plane"
 
 # Cached archive mode ("push" or "local-only"). Resolved once on the first
 # get_archive_mode call and reused thereafter so every push checkpoint in a
@@ -163,9 +169,12 @@ push_retry_delay_seconds() {
         'BEGIN{srand(seed); printf "%.2f", min + rand() * span}'
 }
 
-# select_archived_records filters a `gc bd export --all` stream down to what the
-# archive keeps. `--all` is used because plain `gc bd export` also drops role
-# beads and templates, which the archive has always carried. Always dropped:
+# select_archived_records filters a gc bd export stream down to what the
+# archive keeps. The export asks bd for the durable plane, but this filter —
+# not bd's selector — is the guarantee that the wisps plane never reaches the
+# archive: it holds on every bd. `--all` stays in the call because plain
+# `gc bd export` also drops role beads and templates, which the archive has
+# always carried. Always dropped:
 # wisps-plane rows (ephemeral, or no-history wisps stamped "wisp_plane"),
 # which never belonged to the durable issue archive. Memory records
 # ("_type":"memory") are always kept. With scrub=true, issue records are also
@@ -1181,9 +1190,12 @@ export_scope() {
     fi
     mkdir -p "$db_dir"
 
-    # Step 1: gc bd export of the whole scope (read-only; one consistent snapshot).
+    # Step 1: gc bd export of the scope (read-only; one consistent snapshot).
+    # --all stays the record-class selector (templates, roles and memories
+    # ride along); the plane selector keeps bd from listing — and loading
+    # relations for — the transient rows the archive discards anyway.
     raw_tmp=$(mktemp "$db_dir/export.jsonl.tmp.XXXXXX")
-    if ! out=$(scope_bd export --all -o "$raw_tmp" 2>&1); then
+    if ! out=$(scope_bd export --all "$EXPORT_PLANE_FLAG" -o "$raw_tmp" 2>&1); then
         echo "jsonl-export: gc bd export failed for $SCOPE_LABEL ($DB): $out" >&2
         rm -f "$raw_tmp"
         discard_failed_db_outputs "$DB"
