@@ -621,6 +621,12 @@ func IsKnownMergeStrategy(s string) bool {
 // key-shape rule only covers the gc. namespace.
 const OptionMetadataPrefix = "opt_"
 
+// InstantiationIDMetadataKey is stamped on the root bead of each
+// molecule.Instantiate call; one random value per call, shared by that call's
+// graph-apply attempts and its sequential fallback; read by Instantiate's
+// landed-attempt lookup.
+const InstantiationIDMetadataKey = "gc.instantiation_id"
+
 // KnownMetadataKeys lists every engine-owned bead-metadata key this package
 // declares. The guard test asserts every gc.* metadata literal used in non-test
 // Go resolves to a member of this slice (or a KnownMetadataPrefixes entry).
@@ -718,6 +724,7 @@ var KnownMetadataKeys = []string{
 	InitiatorMetadataKey,
 	InputConvoyIDMetadataKey,
 	InstantiatingMetadataKey,
+	InstantiationIDMetadataKey,
 	IterationMetadataKey,
 	ItemRootKeyMetadataKey,
 	KindMetadataKey,
