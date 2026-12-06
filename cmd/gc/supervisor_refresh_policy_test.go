@@ -124,6 +124,31 @@ func TestInstallSupervisorSystemdWithPolicyAllowRestartStillWarmRefreshes(t *tes
 	}
 }
 
+// TestInstallSupervisorSystemdWithPolicySoleCityWarmRefreshes pins that the
+// gate leaves single-city hosts on today's warm refresh.
+func TestInstallSupervisorSystemdWithPolicySoleCityWarmRefreshes(t *testing.T) {
+	data, path, calls := staleSystemdUnitFixture(t)
+
+	var stdout, stderr bytes.Buffer
+	policy := supervisorRefreshPolicy{Command: "gc start"}
+	if code := installSupervisorSystemdWithPolicy(policy, data, &stdout, &stderr); code != 0 {
+		t.Fatalf("installSupervisorSystemdWithPolicy = %d, want 0; stderr=%q", code, stderr.String())
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) == "old unit\n" {
+		t.Fatalf("installed unit = %q (err %v), want it rewritten", got, err)
+	}
+	joined := strings.Join(*calls, "\n")
+	for _, want := range []string{
+		"--user daemon-reload",
+		"--user kill --kill-who=main --signal=SIGTERM gascity-supervisor.service",
+		"--user start gascity-supervisor.service",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("systemctl calls = %v, want %q", *calls, want)
+		}
+	}
+}
+
 // TestInstallSupervisorLaunchdWithPolicySharedTenantSkipsReload pins the
 // launchd twin: a changed plist under a live supervisor serving another
 // city is neither rewritten nor unloaded, loaded or kickstarted.
