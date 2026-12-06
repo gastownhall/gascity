@@ -20,22 +20,34 @@ Commit portable and intentional files such as:
 - `agents/`, `commands/`, `doctor/`, `formulas/`, `orders/`, and
   `template-fragments/`
 - `packs/` when the city vendors or authors reusable packs
-- scripts, docs, hooks, and assets that are part of the city definition
+- `overlays/`, `assets/`, scripts, and docs that are part of the city definition
+- `.beads/identity.toml`, the city bead store's project identity
 
 Ignore generated or machine-local files such as:
 
 - `.gc/`, including `.gc/site.toml`, session state, services state, and managed
   agent work directories
-- `.beads/`, including the local bead database and generated `routes.jsonl`
+- everything else under `.beads/`, including the local bead database and
+  generated `routes.jsonl`
+- `hooks/`, where Gas City writes the generated provider hook settings
 - `worktrees/` when your city config uses a top-level worktree directory
 - local logs, sockets, editor files, and OS metadata
+
+`gc init` writes the Gas City entries into the city's `.gitignore` for you, and
+`gc rig add` writes the `.beads` entries into the rig's. Both use `.beads/*`
+rather than `.beads/`: Git cannot re-include `identity.toml` once its parent
+directory is ignored, so a blanket `.beads/` rule drops the identity file. If an
+older `.gitignore` still has a `.beads/` line, replace it with the two `.beads`
+entries below.
 
 For a private running city, start with:
 
 ```gitignore
 # Gas City machine-local state
 .gc/
-.beads/
+.beads/*
+!.beads/identity.toml
+hooks/
 
 # Agent or workflow worktrees, when configured outside .gc/
 worktrees/
@@ -73,9 +85,13 @@ Commit intentional project files such as:
 - rig-specific pack references or overrides when they are meant to travel with
   the project
 
+Commit `.beads/identity.toml` too: it holds the rig bead store's project
+identity and is meant to travel with the repository.
+
 Ignore generated or machine-local files such as:
 
-- `.beads/`, including the rig bead database and generated `routes.jsonl`
+- everything else under `.beads/`, including the rig bead database and
+  generated `routes.jsonl`
 - `.gc/` if a workflow writes rig-local Gas City state there
 - `worktrees/` when the rig config or local scripts create disposable worktrees
 - provider transcripts, logs, sockets, and editor files that should stay local
@@ -84,7 +100,8 @@ For a rig repository, start with:
 
 ```gitignore
 # Gas City rig-local state
-.beads/
+.beads/*
+!.beads/identity.toml
 .gc/
 
 # Disposable agent worktrees, when configured at the rig root
