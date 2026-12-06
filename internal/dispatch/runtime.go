@@ -491,8 +491,11 @@ func processScopeCheck(store beads.GraphStore, bead beads.Bead, opts ProcessOpti
 	scopeRef := bead.Metadata[beadmeta.ScopeRefMetadataKey]
 	opts.tracef("scope-check bead=%s begin root=%s scope=%s", bead.ID, rootID, scopeRef)
 
+	var allBlockers []beads.Bead
 	subjectID, err := tracePhase(opts, bead.ID, "resolve-subject-id", func() (string, error) {
-		return resolveScopeCheckSubjectID(store, bead)
+		id, loaded, err := resolveScopeCheckControl(store, bead)
+		allBlockers = loaded
+		return id, err
 	})
 	if err != nil {
 		return ControlResult{}, fmt.Errorf("%s: resolving subject: %w", bead.ID, err)
@@ -520,8 +523,8 @@ func processScopeCheck(store beads.GraphStore, bead beads.Bead, opts ProcessOpti
 	}
 
 	if isRetryAttemptSubject(subject) {
-		if subject.Status != "closed" {
-			opts.tracef("scope-check bead=%s subject=%s pending status=%s", bead.ID, subject.ID, subject.Status)
+		if pending, ok := firstPendingScopeCheckBlocker(subject, allBlockers); ok {
+			opts.tracef("scope-check bead=%s subject=%s blocker=%s pending status=%s", bead.ID, subject.ID, pending.ID, pending.Status)
 			return ControlResult{}, ErrControlPending
 		}
 		remainingOpen, err := tracePhase(opts, bead.ID, "check-open-members", func() (bool, error) {
@@ -554,12 +557,10 @@ func processScopeCheck(store beads.GraphStore, bead beads.Bead, opts ProcessOpti
 		return ControlResult{Processed: true, Action: "continue"}, nil
 	}
 
-	// Subject must be closed before scope-check can pass. If the subject
-	// is still open (e.g., a retry control waiting for its attempt), the
-	// scope-check is pending. This prevents passing when the attempt bead
-	// is missing or hasn't completed yet.
-	if subject.Status != "closed" {
-		opts.tracef("scope-check bead=%s subject=%s pending status=%s", bead.ID, subject.ID, subject.Status)
+	// All blockers of the control (its subject plus any readiness gate or
+	// external hold) must be closed before scope-check can evaluate or close.
+	if pending, ok := firstPendingScopeCheckBlocker(subject, allBlockers); ok {
+		opts.tracef("scope-check bead=%s subject=%s blocker=%s pending status=%s", bead.ID, subject.ID, pending.ID, pending.Status)
 		return ControlResult{}, ErrControlPending
 	}
 
@@ -1881,25 +1882,42 @@ func resolveBlockingSubjectID(store beads.GraphStore, control beads.Bead) (strin
 // subject is the first same-root blocker that is not a fanout control,
 // independent of dependency order.
 func resolveScopeCheckSubjectID(store beads.GraphStore, control beads.Bead) (string, error) {
-	blockers, err := controlSubjectBlockers(store, control)
+	subjectID, _, err := resolveScopeCheckControl(store, control)
+	return subjectID, err
+}
+
+func resolveScopeCheckControl(store beads.GraphStore, control beads.Bead) (string, []beads.Bead, error) {
+	all, candidates, err := loadControlBlockers(store, control)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	switch len(blockers) {
+	switch len(candidates) {
 	case 0:
-		return "", fmt.Errorf("no blocking dependency")
+		return "", all, fmt.Errorf("no blocking dependency")
 	case 1:
-		return blockers[0].ID, nil
+		return candidates[0].ID, all, nil
 	}
-	ids := make([]string, 0, len(blockers))
-	for _, blocker := range blockers {
+	ids := make([]string, 0, len(candidates))
+	for _, blocker := range candidates {
 		if blocker.Metadata[beadmeta.KindMetadataKey] == beadmeta.KindFanout {
 			ids = append(ids, blocker.ID)
 			continue
 		}
-		return blocker.ID, nil
+		return blocker.ID, all, nil
 	}
-	return "", fmt.Errorf("no non-fanout blocking dependency among %v", ids)
+	return "", all, fmt.Errorf("no non-fanout blocking dependency among %v", ids)
+}
+
+func firstPendingScopeCheckBlocker(subject beads.Bead, allBlockers []beads.Bead) (beads.Bead, bool) {
+	if subject.Status != "closed" {
+		return subject, true
+	}
+	for _, blocker := range allBlockers {
+		if blocker.Status != "closed" {
+			return blocker, true
+		}
+	}
+	return beads.Bead{}, false
 }
 
 // controlSubjectBlockers returns the beads a control blocks on that can be its
@@ -1913,9 +1931,14 @@ func resolveScopeCheckSubjectID(store beads.GraphStore, control beads.Bead) (str
 // qualify. A single blocker is the subject without a read, and a control whose
 // blockers carry no same-root stamp keeps every blocker, as before.
 func controlSubjectBlockers(store beads.GraphStore, control beads.Bead) ([]beads.Bead, error) {
+	_, candidates, err := loadControlBlockers(store, control)
+	return candidates, err
+}
+
+func loadControlBlockers(store beads.GraphStore, control beads.Bead) ([]beads.Bead, []beads.Bead, error) {
 	deps, err := store.DepList(control.ID, "down")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var ids []string
 	for _, dep := range deps {
@@ -1924,19 +1947,19 @@ func controlSubjectBlockers(store beads.GraphStore, control beads.Bead) ([]beads
 		}
 	}
 	if len(ids) == 1 {
-		return []beads.Bead{{ID: ids[0]}}, nil
+		return nil, []beads.Bead{{ID: ids[0]}}, nil
 	}
 	all := make([]beads.Bead, 0, len(ids))
 	for _, id := range ids {
 		blocker, err := store.Get(id)
 		if err != nil {
-			return nil, fmt.Errorf("loading blocker %s: %w", id, err)
+			return nil, nil, fmt.Errorf("loading blocker %s: %w", id, err)
 		}
 		all = append(all, blocker)
 	}
 	rootID := strings.TrimSpace(control.Metadata[beadmeta.RootBeadIDMetadataKey])
 	if rootID == "" {
-		return all, nil
+		return all, all, nil
 	}
 	sameRoot := make([]beads.Bead, 0, len(all))
 	for _, blocker := range all {
@@ -1945,9 +1968,9 @@ func controlSubjectBlockers(store beads.GraphStore, control beads.Bead) ([]beads
 		}
 	}
 	if len(sameRoot) == 0 {
-		return all, nil
+		return all, all, nil
 	}
-	return sameRoot, nil
+	return all, sameRoot, nil
 }
 
 func resolveScopeBody(store beads.GraphStore, rootID, scopeRef, traceID string, opts ProcessOptions) (beads.Bead, error) {
