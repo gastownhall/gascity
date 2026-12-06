@@ -52,11 +52,16 @@ func TestDogPromptNamesTheHookClaimCommand(t *testing.T) {
 		t.Fatalf("ReadFile prompt: %v", err)
 	}
 	prompt := string(promptData)
+	// Phrases may wrap across lines in the Markdown source.
+	flowed := strings.Join(strings.Fields(prompt), " ")
 	for _, want := range []string{
 		"gc hook --claim --drain-ack --json",
 		"41 hours without running",
+		// Drain is acknowledged by the --drain-ack startup command only; a
+		// later claim without the flag that answers drain acknowledged nothing.
+		"A later `gc hook --claim --json` run without `--drain-ack` that answers `drain` has acknowledged nothing",
 	} {
-		if !strings.Contains(prompt, want) {
+		if !strings.Contains(flowed, want) {
 			t.Errorf("dog prompt missing %q", want)
 		}
 	}
