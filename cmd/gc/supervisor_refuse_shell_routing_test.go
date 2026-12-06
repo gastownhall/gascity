@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"os/user"
 	goruntime "runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -73,6 +76,12 @@ func TestSupervisorInstallPrintsRefusedRoutingNoticeOnStderr(t *testing.T) {
 	if goruntime.GOOS != "linux" {
 		t.Skip("install stubs below are linux-only")
 	}
+	// Install refuses a HOME that differs from the user's real home, so use it.
+	lookup, err := user.LookupId(strconv.Itoa(os.Getuid()))
+	if err != nil || strings.TrimSpace(lookup.HomeDir) == "" {
+		t.Skip("user lookup home unavailable")
+	}
+	t.Setenv("HOME", lookup.HomeDir)
 	t.Setenv("GC_HOME", t.TempDir())
 	t.Setenv("GC_SUPERVISOR_ENV", "")
 	t.Setenv("ANTHROPIC_BASE_URL", "https://routing.example.test")
