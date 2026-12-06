@@ -592,3 +592,48 @@ func TestQueueChangedResolvedProviderSessionMetadataNilGuards(t *testing.T) {
 		t.Fatalf("nil resolution queued %v, want nothing", queued)
 	}
 }
+
+// TestDesiredRowIdentityAPICreatedKeepsEphemeralOrigin pins SESSION-RECON-015
+// on the v2 identity refresh (#6095): an API-created agent row's desired
+// identity, as one sync tick leaves the row and its desired entry, rewrites
+// neither its session_origin nor gives it pool ownership, and it is not a
+// managed pool instance.
+func TestDesiredRowIdentityAPICreatedKeepsEphemeralOrigin(t *testing.T) {
+	for _, tc := range apiCreatedTickCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			tick := runAPICreatedSyncTick(t, tc)
+			id := desiredRowIdentity(tc.cfg, tick.after, tick.info, readRefreshKeys(tick.row.Metadata))
+			for _, key := range []string{"session_origin", poolManagedMetadataKey, "pool_slot"} {
+				if v, ok := id.Meta[key]; ok {
+					t.Errorf("identity refresh writes %s=%q on an API-created row, want no write", key, v)
+				}
+			}
+			if id.ManagedPool {
+				t.Errorf("identity refresh treats an API-created row as a managed pool instance")
+			}
+		})
+	}
+	// SESS-719: a stale pool_slot on an API-created row never follows an
+	// allocation slot the row does not own, and the write, applied, converges.
+	t.Run("never follows a stale allocation slot", func(t *testing.T) {
+		cfg := identityCity()
+		tp := TemplateParams{TemplateName: "worker", InstanceName: "worker-adhoc", Alias: "worker-adhoc", PoolSlot: 2, APICreated: true}
+		info := session.Info{Template: "worker", SessionOrigin: "ephemeral", APICreated: true, AgentName: "worker-adhoc", Alias: "worker-adhoc", PoolSlot: "5"}
+		raw := rowRefreshKeys{"continuation_epoch": "1"}
+		id := desiredRowIdentity(cfg, tp, info, raw)
+		for _, key := range []string{"session_origin", poolManagedMetadataKey, "pool_slot"} {
+			if v, ok := id.Meta[key]; ok {
+				t.Errorf("identity refresh writes %s=%q on an API-created row, want no write", key, v)
+			}
+		}
+		if id.ManagedPool {
+			t.Errorf("identity refresh treats an API-created row as a managed pool instance")
+		}
+		noRebaseline := func() session.MetadataPatch { return nil }
+		next := info.ApplyPatch(identityPatch(id, info, false, nil, noRebaseline, "T"))
+		again := desiredRowIdentity(cfg, tp, next, raw)
+		if patch := identityPatch(again, next, false, nil, noRebaseline, "T"); len(patch) != 0 || again.AliasWork {
+			t.Errorf("identity refresh not converged after its write: patch %v, identity %+v", patch, again)
+		}
+	})
+}

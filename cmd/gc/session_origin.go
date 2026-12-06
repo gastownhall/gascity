@@ -41,8 +41,21 @@ func sessionOrigin(bead beads.Bead) string {
 	return ""
 }
 
+// isEphemeralSessionBead reports controller pool ownership. An API-created
+// agent row keeps its ephemeral origin but is user-owned, never a pool seat.
 func isEphemeralSessionBead(bead beads.Bead) bool {
-	return sessionOrigin(bead) == "ephemeral"
+	return sessionOrigin(bead) == "ephemeral" && !isAPICreatedSessionBead(bead)
+}
+
+// isAPICreatedSessionBead reports the immutable api_created marker the API
+// create projections stamp on an agent session of a multi-session template.
+func isAPICreatedSessionBead(bead beads.Bead) bool {
+	return strings.TrimSpace(bead.Metadata[sessionpkg.APICreatedMetadataKey]) == boolMetadata(true)
+}
+
+// isAPICreatedSessionInfo is the session.Info mirror of isAPICreatedSessionBead.
+func isAPICreatedSessionInfo(i sessionpkg.Info) bool {
+	return i.APICreated
 }
 
 // sessionOriginInfo is the session.Info mirror of sessionOrigin: a
@@ -81,16 +94,20 @@ func sessionOriginInfo(i sessionpkg.Info) string {
 
 // isEphemeralSessionInfo is the session.Info mirror of isEphemeralSessionBead.
 func isEphemeralSessionInfo(i sessionpkg.Info) bool {
-	return sessionOriginInfo(i) == "ephemeral"
+	return sessionOriginInfo(i) == "ephemeral" && !isAPICreatedSessionInfo(i)
 }
 
 // Legacy pooled sessions created before manual-session origin backfill were
 // persisted as session_origin="ephemeral" even though they were user-created.
 // Pool-managed controller beads always stamp pool_managed/pool_slot, so a
 // multi-session bead with ephemeral origin but without those markers is the
-// upgrade shape we need to preserve and migrate.
+// upgrade shape we need to preserve and migrate. An API-created row carries
+// the api_created marker instead and keeps its ephemeral origin.
 func isLegacyManualSessionBeadForAgent(bead beads.Bead, cfgAgent *config.Agent) bool {
 	if cfgAgent == nil || !cfgAgent.SupportsMultipleSessions() {
+		return false
+	}
+	if isAPICreatedSessionBead(bead) {
 		return false
 	}
 	if strings.TrimSpace(bead.Metadata["session_origin"]) != "ephemeral" {
@@ -148,6 +165,9 @@ func isLegacyManualSessionInfoForAgent(info sessionpkg.Info, cfgAgent *config.Ag
 	if cfgAgent == nil || !cfgAgent.SupportsMultipleSessions() {
 		return false
 	}
+	if isAPICreatedSessionInfo(info) {
+		return false
+	}
 	if strings.TrimSpace(info.SessionOrigin) != "ephemeral" {
 		return false
 	}
@@ -167,6 +187,28 @@ func isLegacyManualSessionInfoForAgent(info sessionpkg.Info, cfgAgent *config.Ag
 // isManualSessionBeadForAgent. Equivalence-proven.
 func isManualSessionInfoForAgent(info sessionpkg.Info, cfgAgent *config.Agent) bool {
 	return isManualSessionInfo(info) || isLegacyManualSessionInfoForAgent(info, cfgAgent)
+}
+
+// isManualOriginSessionInfoForAgent reports whether info's origin is, or
+// migrates to, manual: a manual origin, the manual_session marker, or the
+// legacy pre-backfill shape. An API-created row is user-owned
+// (isManualSessionInfoForAgent) but keeps its ephemeral origin, so it is never
+// a manual origin.
+func isManualOriginSessionInfoForAgent(info sessionpkg.Info, cfgAgent *config.Agent) bool {
+	return !isAPICreatedSessionInfo(info) && isManualSessionInfoForAgent(info, cfgAgent)
+}
+
+// userOwned reports whether tp's session belongs to its creator rather than
+// to controller pool capacity: a manual origin or an API-created row.
+func (tp TemplateParams) userOwned() bool {
+	return tp.ManualSession || tp.APICreated
+}
+
+// templateParamsManagedPool reports whether tp's session is controller pool
+// capacity, the one rule both reconcilers use to stamp pool_managed. An
+// API-created row keeps its ephemeral origin but is never pool-managed.
+func templateParamsManagedPool(tp TemplateParams) bool {
+	return templateParamsSessionOrigin(tp) == "ephemeral" && !tp.userOwned()
 }
 
 func templateParamsSessionOrigin(tp TemplateParams) string {
