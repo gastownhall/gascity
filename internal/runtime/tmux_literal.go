@@ -5,6 +5,18 @@ import (
 	"strings"
 )
 
+// TmuxArgvArg returns s as a tmux argv argument that tmux reads back as s.
+// tmux's command parser reads an argument ending in ";" as a command separator
+// and turns a trailing "\;" into ";", so a final ";" gets a "\" before it.
+// Only arguments tmux parses as argv need it: inside a tmux command file read
+// by source-file, a single-quoted ";" is already literal.
+func TmuxArgvArg(s string) string {
+	if strings.HasSuffix(s, ";") {
+		return s[:len(s)-1] + `\;`
+	}
+	return s
+}
+
 // TmuxLiteralArgs returns the arguments that follow "send-keys -l" for tmux
 // to type text byte for byte (E5). Every send-keys -l that carries caller
 // text builds its arguments here.
@@ -14,9 +26,7 @@ import (
 // before it. Its flag parser reads a leading "-" as flags, so text starting
 // with "-" follows a "--".
 func TmuxLiteralArgs(text string) []string {
-	if strings.HasSuffix(text, ";") {
-		text = text[:len(text)-1] + `\;`
-	}
+	text = TmuxArgvArg(text)
 	if strings.HasPrefix(text, "-") {
 		return []string{"--", text}
 	}
