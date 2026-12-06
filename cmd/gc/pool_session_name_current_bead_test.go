@@ -982,6 +982,8 @@ func TestReleaseOrphanedPoolAssignments_DecodedPoolReplacementCurrentBead(t *tes
 	}{
 		{name: "awake", state: session.StateAwake, keep: true},
 		{name: "active", state: session.StateActive, keep: true},
+		{name: "asleep drained", state: session.StateAsleep, sleepReason: "drained"},
+		{name: "creating", state: session.StateCreating},
 	}
 	sweeps := []struct {
 		name string
