@@ -183,7 +183,7 @@ func TestResolveReconcilerModeEachTrueGapFallsBack(t *testing.T) {
 			if len(res.Fallbacks) != 1 || !strings.Contains(res.Fallbacks[0], tc.config) || !strings.Contains(res.Fallbacks[0], tc.pr) {
 				t.Fatalf("fallbacks = %q, want one naming %q and %s", res.Fallbacks, tc.config, tc.pr)
 			}
-			boot := reconcilerBootWarnings(cfg, nil, res)
+			boot := reconcilerBootWarnings(cfg, nil, res, nil)
 			if len(boot) != 1 || !strings.Contains(boot[0], "legacy (default fallback: ") || !strings.Contains(boot[0], tc.config) || !strings.Contains(boot[0], `set session_reconciler = "legacy"`) {
 				t.Errorf("boot warnings = %q, want the fallback naming %q and the fix", boot, tc.config)
 			}
@@ -300,7 +300,12 @@ func TestDoctorSessionReconcilerReportsTheResolution(t *testing.T) {
 	}{
 		{name: "default v2", cfg: v2DefaultCity(nil), status: doctor.StatusOK, message: []string{"session reconciler: v2 (default: session_reconciler is unset)"}},
 		{name: "explicit v2", cfg: v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "v2" }), status: doctor.StatusOK, message: []string{"session reconciler: v2 (set by [daemon] session_reconciler)"}},
-		{name: "explicit legacy", cfg: v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "legacy" }), status: doctor.StatusOK, message: []string{"session reconciler: legacy (set by [daemon] session_reconciler)"}},
+		{
+			name: "explicit legacy, no hold", cfg: v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "legacy" }), status: doctor.StatusWarning,
+			message: []string{"session reconciler: legacy (set by [daemon] session_reconciler); legacy is deprecated and will be removed, and nothing in this config needs it"},
+			fix:     `remove session_reconciler (v2 is the default) or set session_reconciler = "v2"`,
+		},
+		{name: "explicit legacy, held", cfg: &config.City{Daemon: config.DaemonConfig{SessionReconciler: "legacy"}}, status: doctor.StatusOK, message: []string{"session reconciler: legacy (set by [daemon] session_reconciler)"}},
 		{
 			name:   "fallback",
 			cfg:    &config.City{Beads: config.BeadsConfig{ConditionalWrites: "off"}, ChatSessions: config.ChatSessionsConfig{IdleTimeout: "1h"}},
@@ -325,7 +330,7 @@ func TestDoctorSessionReconcilerReportsTheResolution(t *testing.T) {
 			cfg:     v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "auto" }),
 			status:  doctor.StatusWarning,
 			message: []string{`[daemon] session_reconciler = "auto" is a deprecated alias for legacy; session reconciler: legacy (set by [daemon] session_reconciler)`},
-			fix:     `set session_reconciler = "legacy"`,
+			fix:     `remove session_reconciler (v2 is the default) or set session_reconciler = "v2"`,
 		},
 		{
 			name:    "default v2 with ignored keys",

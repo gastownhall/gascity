@@ -179,8 +179,8 @@ func (h execHandshake) fencesInput() bool {
 
 // execRuntimeDoctorDetail is the session reconciler check's line about the
 // exec session runtime the city runs: v2-ready; "" for any other runtime,
-// and for one that is not v2-ready, which the check's "v2 would refuse"
-// line already names with its fix. warn and hint come from the same
+// and for one that is not v2-ready, which the check's EXEC-READY legacy
+// hold line already names with its fix. warn and hint come from the same
 // handshake read, when v2 runs on the runtime without fenced input (owner
 // decision D2: not required, so v2 runs, but input gc fences to one
 // incarnation, a fenced turn stop or nudge, is refused on it rather than

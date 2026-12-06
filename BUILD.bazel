@@ -361,6 +361,14 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
+# Session reconciler v2 plan of record, pinned to the legacy hold catalog by
+# //cmd/gc's TestReconcilerV2DocPinsLegacyRetirement.
+filegroup(
+    name = "engdocs_reconciler_v2",
+    srcs = ["engdocs/architecture/reconciler-v2.md"],
+    visibility = ["//visibility:public"],
+)
+
 # --- repo trees (managed by tools/bazel/repo_tree.py) ---
 
 # repo_source_tree: every source package's files plus the root-level
