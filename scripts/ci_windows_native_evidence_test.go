@@ -724,7 +724,7 @@ func nativeWindowsPromptFixture() (ciCriticalPathJob, map[string]bool) {
 	return job, pins
 }
 
-// F1 flips this test's literal false when its prompt step lands.
+// The F1 prompt step is required alongside the existing Windows evidence.
 func TestWindowsNativePromptStepContract(t *testing.T) {
 	files, err := filepath.Glob(filepath.Join(repoRoot(t), ".github", "workflows", "*.y*ml"))
 	if err != nil || len(files) == 0 {
@@ -736,7 +736,7 @@ func TestWindowsNativePromptStepContract(t *testing.T) {
 		if file == "ci.yml" {
 			typed = readCriticalPathWorkflow(t, file).Jobs
 		}
-		for _, problem := range nativeWindowsPromptWorkflowProblems(file, typed, nativeWindowsRawSteps(t, file), false) {
+		for _, problem := range nativeWindowsPromptWorkflowProblems(file, typed, nativeWindowsRawSteps(t, file), true) {
 			t.Error(problem)
 		}
 	}
