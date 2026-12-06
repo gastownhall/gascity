@@ -138,6 +138,12 @@ type DesiredStateResult struct {
 	// ContinuationClaimQueryPartial preserves existing pacing markers when an
 	// exact candidate/root read was incomplete or internally contradictory.
 	ContinuationClaimQueryPartial bool
+	// RetiredPoolSeats holds, by session bead ID, the pool seats legacy
+	// realization retired to free a slot of a full pool
+	// (poolSeatsElsewhere.freeSlot). The session overlay leaves them out of
+	// the desired set, the refresh's overlay included, so the reconciler
+	// drains and closes them.
+	RetiredPoolSeats map[string]bool
 	// StoreQueryPartial is true when one or more bead store work queries
 	// failed. When set, the reconciler must NOT drain sessions based on the
 	// incomplete desired state — a transient failure would cause running
@@ -213,6 +219,10 @@ type defaultScaleCheckTarget struct {
 	storeKey string
 	store    beads.Store
 	err      error
+	// classBinding marks a relocated class binding read under the city key. It
+	// holds every scope's rows, so storeKey says where a row lives, not who
+	// owns it: the row's gc.root_store_ref does (rootStoreRefMatchesCandidate).
+	classBinding bool
 }
 
 type scaleCheckDemand struct {
@@ -224,10 +234,18 @@ type scaleCheckDemand struct {
 	StoreRefs      map[string]string
 	WorktreeSpecs  map[string]*worktree.Spec
 	WorktreeErrors map[string]string
+	// BindingResident marks the work beads read from a relocated class
+	// binding. Their StoreRefs entry is the city key the binding is grouped
+	// under, which says where the row lives, not who owns it.
+	BindingResident map[string]bool
 	// ParentSIDs maps work-bead id → gc.brain_parent_sid, carrying the fork
 	// parent through to the new pool session bead so the launch path can fork
 	// the warm arm off its pre-built brain.
 	ParentSIDs map[string]string
+	// NameOnly reports that WorkBeadIDs only name the seats a custom
+	// scale_check count places (demandTargets.nameOnlyTemplates), so a
+	// request carrying one is SessionRequest.NameOnly.
+	NameOnly bool
 }
 
 var (
@@ -235,6 +253,61 @@ var (
 	errPoolSessionCreatePartial         = errors.New("pool session create skipped: demand read partial")
 	errPoolSessionCreateProviderRed     = errors.New("pool session create skipped: provider red")
 )
+
+const (
+	// poolTerminalCreateCooldown is how long a fresh ephemeral create stays
+	// suppressed after a terminal provider error was recorded for the same
+	// (template, resolved work dir). It is deliberately not configurable: it
+	// bounds the failed-create bead flood a persistent terminal error would
+	// otherwise produce on every reconciler tick.
+	poolTerminalCreateCooldown = 5 * time.Minute
+
+	// poolTerminalCreateClockSkew is how far past the decision time a recorded
+	// failure may be stamped and still count (writers on another clock). A
+	// stamp beyond it cannot be a real past failure and is ignored, so it
+	// cannot hold a create out indefinitely.
+	poolTerminalCreateClockSkew = time.Minute
+)
+
+// poolTerminalCreateCooldownActive reports whether a fresh ephemeral create
+// for template should be suppressed because a terminal provider error was
+// recorded for the same (template, work dir) within poolTerminalCreateCooldown
+// of decisionTime. The work dir key is plannedWorkDir, the plan's routed work
+// dir (pack, workspace or verified worktree) as stamped on the row it would
+// create; when that is empty it falls back to qualifiedInstance's configured
+// work dir. The window is measured on the tick's decision time, never on
+// bp.beaconTime, which is frozen at controller start.
+//
+// It fails open (returns false, allowing the create) whenever it cannot
+// establish a clear, current match, and says so on bp.stderr where the cause is
+// an error: the build is plan-only (no store reads, so no history to consult),
+// the configured fallback work dir cannot be resolved, the history read fails, or the
+// matching rows lack a usable timestamp (see
+// session.Store.LatestEphemeralTerminalFailure). The work dir is resolved
+// without creating it, so evaluating the gate has no filesystem effect.
+func poolTerminalCreateCooldownActive(bp *agentBuildParams, cfgAgent *config.Agent, template, qualifiedInstance, plannedWorkDir string, decisionTime time.Time) bool {
+	if bp.planOnly {
+		return false
+	}
+	workDir := strings.TrimSpace(plannedWorkDir)
+	if workDir == "" {
+		resolved, err := resolveConfiguredWorkDirPath(bp.cityPath, bp.cityName, qualifiedInstance, cfgAgent, bp.rigs)
+		if err != nil {
+			fmt.Fprintf(bp.stderr, "buildDesiredState: pool %q: terminal-cooldown work dir unresolved: %v (fail-open, fresh create allowed)\n", qualifiedInstance, err) //nolint:errcheck
+			return false
+		}
+		workDir = resolved
+	}
+	if strings.TrimSpace(workDir) == "" {
+		return false
+	}
+	failedAt, found, err := sessionFrontDoor(bp.beadStore).LatestEphemeralTerminalFailure(template, workDir, decisionTime.Add(poolTerminalCreateClockSkew))
+	if err != nil {
+		fmt.Fprintf(bp.stderr, "buildDesiredState: pool %q: terminal-cooldown history query failed: %v (fail-open, fresh create allowed)\n", qualifiedInstance, err) //nolint:errcheck
+		return false
+	}
+	return found && decisionTime.Sub(failedAt) < poolTerminalCreateCooldown
+}
 
 // poolSessionCreateFairShareCounter rotates scarce create tokens across
 // contending pools so stable template sort order does not always win.
@@ -634,6 +707,34 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			"beads":   len(assignedWorkBeads),
 			"partial": storePartial,
 		})
+		if !storePartial {
+			readerForIndex := func(index int) beads.LiveReader {
+				if index >= len(assignedWorkStores) || assignedWorkStores[index] == nil {
+					return nil
+				}
+				return beads.LiveFor(assignedWorkStores[index])
+			}
+			var assignedWorkIndexes []int
+			assignedWorkBeads, assignedWorkIndexes, assignedWorkStoreRefs, readyAssigned = refreshDrainAckedOrExitedClaimedWorkForDemand(
+				cfg,
+				sp,
+				assignedWorkBeads,
+				readerForIndex,
+				assignedWorkStoreRefs,
+				readyAssigned,
+				sessionBeads,
+				stderr,
+			)
+			if assignedWorkIndexes != nil {
+				refreshedStores := make([]beads.Store, len(assignedWorkIndexes))
+				for i, index := range assignedWorkIndexes {
+					if index < len(assignedWorkStores) {
+						refreshedStores[i] = assignedWorkStores[index]
+					}
+				}
+				assignedWorkStores = refreshedStores
+			}
+		}
 		if storePartial {
 			fmt.Fprintf(stderr, "assignedWorkBeads: PARTIAL — store query failed, drain decisions suppressed\n") //nolint:errcheck
 		}
@@ -729,6 +830,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			UnassignedRoutedPartial: unassignedRoutedPartial,
 			ColdWakeTemplates:       targets.coldWakeTemplates,
 			NamedOnDemandTemplates:  targets.namedOnDemandTemplates,
+			NameOnlyTemplates:       targets.nameOnlyTemplates,
 		}
 		subPhaseStart = trace.demandNow()
 		collected.CustomCounts, collected.CustomPartials = evaluatePendingPoolsMap(cfg, targets.pendingPools, stderr, trace)
@@ -743,6 +845,9 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			// A bead whose claims keep failing the same way is not spawn demand
 			// (claim_loop_guard.go).
 			collected.DefaultCounts, collected.DefaultDemand = claimLoopGuardFor(cityPath).withhold(collected.DefaultCounts, collected.DefaultDemand)
+			// Nor is the work of a template whose seats stopped claiming
+			// (claim_stall_guard.go).
+			collected.DefaultCounts, collected.DefaultDemand = claimStallGuardFor(cityPath).withhold(collected.DefaultCounts, collected.DefaultDemand)
 			recordDemandSubPhase(trace, "demand_snapshot.default_scale_demand", subPhaseStart, map[string]any{
 				"targets": len(targets.defaultScaleTargets),
 			})
@@ -775,18 +880,26 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		if len(scaleCheckPartialTemplates) > 0 {
 			fmt.Fprintf(stderr, "scaleCheck: PARTIAL — scale_check failed for %s, retaining affected sessions\n", strings.Join(sortedBoolMapKeys(scaleCheckPartialTemplates), ",")) //nolint:errcheck
 		}
+		for _, refused := range merged.NameRefusals {
+			fmt.Fprintf(stderr, "buildDesiredState: pool %q trigger bead %s: %v (naming no seat for it)\n", refused.Template, refused.WorkBeadID, refused.err()) //nolint:errcheck
+		}
 		subPhaseStart = trace.demandNow()
-		poolWorkBeads := filterAssignedWorkBeadsForPoolDemand(cfg, cityPath, store, sessionBeads.OpenInfos(), assignedWorkBeads, assignedWorkStoreRefs)
+		poolWorkBeads, poolWorkRefs := filterAssignedWorkBeadsForPoolDemand(cfg, cityPath, store, sessionBeads.OpenInfos(), assignedWorkBeads, assignedWorkStoreRefs)
 		bp.assignedWorkBeads = poolWorkBeads
 		bp.poolScaleCheckPartialTemplates = poolScaleCheckPartialTemplates
 		bp.providerHealthSnapshot = loadProviderHealthSnapshot(cityPath)
-		poolDesiredStates := ComputePoolDesiredStatesWithDemandTracedAt(
+		// A seat parked on pre-assigned blocked work stays desired but takes
+		// no cap headroom (ga-ylpbsy.16). A partial work read parks nothing.
+		parked := parkSeatsForDemand(cfg, [][]session.Info{sessionBeads.OpenInfos()}, assignedWorkBeads, assignedWorkStoreRefs, readyAssigned, storePartial, poolDecisionTime.UTC())
+		poolDesiredStates := computePoolDesiredStatesParkedAt(
 			cfg,
 			poolWorkBeads,
+			readyAssignedFlagsForBeads(readyAssigned, poolWorkBeads, poolWorkRefs),
 			sessionBeads.OpenInfos(),
 			scaleCheckCounts,
 			scaleCheckDemandByTemplate,
 			poolDecisionTime,
+			parked,
 			trace,
 		)
 		bp.configurePoolSessionCreateFairShare(poolDesiredStates)
@@ -797,9 +910,9 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// Realization is where the demand pass writes: fresh pool session-bead
 		// creates, trigger-bead bindings, and template resolution per request.
 		subPhaseStart = trace.demandNow()
-		var realized poolRealizeStats
-		probe := &poolRealizeProbe{now: trace.demandNow}
+		probe := newPoolRealizeProbe(trace.demandNow)
 		bp.realizeProbe = probe
+		targets := make([]poolRealizeTarget, 0, len(poolDesiredStates))
 		for _, poolState := range poolDesiredStates {
 			cfgAgent := findAgentByTemplate(cfg, poolState.Template)
 			if cfgAgent == nil {
@@ -809,14 +922,16 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			if agentInSuspendedRig(cityPath, cfgAgent, cfg.Rigs, suspendedRigPaths) {
 				continue
 			}
-			realized.add(realizePoolDesiredSessionsAt(bp, cfgAgent, poolState, poolDecisionTime, desired, stderr))
+			targets = append(targets, poolRealizeTarget{cfgAgent: cfgAgent, state: poolState})
 		}
+		realized := realizePoolsDesiredSessionsAt(bp, targets, poolDecisionTime, desired, stderr)
 		bp.realizeProbe = nil
-		recordDemandSubPhase(trace, "demand_snapshot.realize_pools", subPhaseStart, map[string]any{
+		realizeFields := map[string]any{
 			"pools":             len(poolDesiredStates),
 			"requests":          realized.requests,
 			"creates":           realized.creates,
 			"create_errors":     realized.createErrors,
+			"create_waves":      realized.waves,
 			"bind_attempts":     realized.bindAttempts,
 			"bind_writes":       probe.bindWrites.Load(),
 			"bind_errors":       realized.bindErrors,
@@ -827,7 +942,9 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			"bind_ms":           realized.bind.Milliseconds(),
 			"resolve_ms":        realized.resolve.Milliseconds(),
 			"side_effects_ms":   realized.sideEffects.Milliseconds(),
-		})
+		}
+		probe.segments.recordFields(realizeFields)
+		recordDemandSubPhase(trace, "demand_snapshot.realize_pools", subPhaseStart, realizeFields)
 	} else {
 		// No store — use scale_check counts directly.
 		scaleCheckCounts, _ = evaluatePendingPoolsMap(cfg, targets.pendingPools, stderr, trace)
@@ -861,7 +978,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 	// canonical bead or direct assigned work.
 	subPhaseStart = trace.demandNow()
 	namedMaterialized := 0
-	named := computeNamedSessionDemand(cityName, cityPath, cfg, store, suspendedRigPaths, namedDefaultDemand, assignedWorkBeads, assignedWorkStoreRefs, readyAssigned, scaleCheckCounts, stderr)
+	named := computeNamedSessionDemand(cityName, cityPath, cfg, store, bp.sessionBeads, suspendedRigPaths, namedDefaultDemand, assignedWorkBeads, assignedWorkStoreRefs, readyAssigned, scaleCheckCounts, stderr)
 	for identity, spec := range named.specs {
 		canonicalInfo, hasCanonical := findCanonicalNamedSessionInfo(bp.sessionBeads, spec)
 		if !hasCanonical {
@@ -940,6 +1057,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		PoolScaleCheckPartialTemplates:     poolScaleCheckPartialTemplates,
 		PoolPartialRetentionTemplates:      poolPartialRetentionTemplates,
 		NamedScaleCheckPartialTemplates:    namedScaleCheckPartialTemplates,
+		RetiredPoolSeats:                   bp.retiredPoolSeats,
 		AssignedWorkBeads:                  assignedWorkBeads,
 		AssignedWorkStores:                 assignedWorkStores,
 		AssignedWorkStoreRefs:              assignedWorkStoreRefs,
@@ -976,11 +1094,13 @@ type namedSessionDemand struct {
 }
 
 // computeNamedSessionDemand derives named-session demand from the demand
-// pass's collected work and scale-check counts.
+// pass's collected work and scale-check counts. sessionBeads holds the open
+// rows a named session's canonical row is looked up in.
 func computeNamedSessionDemand(
 	cityName, cityPath string,
 	cfg *config.City,
 	store beads.Store,
+	sessionBeads *sessionBeadSnapshot,
 	suspendedRigPaths map[string]bool,
 	namedDefaultDemand map[string]bool,
 	assignedWorkBeads []beads.Bead,
@@ -990,17 +1110,22 @@ func computeNamedSessionDemand(
 	stderr io.Writer,
 ) namedSessionDemand {
 	claimRefs := func() []string { return assignedWorkRelocatedClaimRefs(cityPath, cfg, store) }
-	return computeNamedSessionDemandOn(cityName, cityPath, cfg, claimRefs, suspendedRigPaths, namedDefaultDemand, assignedWorkBeads, assignedWorkStoreRefs, readyAssigned, scaleCheckCounts, stderr)
+	canonical := func(spec namedSessionSpec) (session.Info, bool) {
+		return findCanonicalNamedSessionInfo(sessionBeads, spec)
+	}
+	return computeNamedSessionDemandOn(cityName, cityPath, cfg, claimRefs, canonical, suspendedRigPaths, namedDefaultDemand, assignedWorkBeads, assignedWorkStoreRefs, readyAssigned, scaleCheckCounts, stderr)
 }
 
 // computeNamedSessionDemandOn is computeNamedSessionDemand with the claim-ref
-// lookup supplied: claimRefs runs only when there is work to match and a named
-// spec to match it, as before. The v2 allocator passes refs it resolved
-// outside its pure pass.
+// and canonical-row lookups supplied: claimRefs runs only when there is work
+// to match and a named spec to match it, as before, and canonical only for a
+// claim under a requalified session's bare leaf (namedBareClaimOwner). The v2
+// allocator passes refs it resolved outside its pure pass and its own rows.
 func computeNamedSessionDemandOn(
 	cityName, cityPath string,
 	cfg *config.City,
 	claimRefs func() []string,
+	canonical func(namedSessionSpec) (session.Info, bool),
 	suspendedRigPaths map[string]bool,
 	namedDefaultDemand map[string]bool,
 	assignedWorkBeads []beads.Bead,
@@ -1055,6 +1180,7 @@ func computeNamedSessionDemandOn(
 		namedClaimRefs = claimRefs()
 	}
 	for identity, spec := range namedSpecs {
+		ownsBareClaim := namedBareClaimOwner(cfg, spec, canonical)
 		for i, wb := range assignedWorkBeads {
 			// in_progress work is always actionable; open work is direct named
 			// demand only when it passed the store's readiness/deps gate. Without
@@ -1075,7 +1201,7 @@ func computeNamedSessionDemandOn(
 				continue
 			}
 			assignee := strings.TrimSpace(wb.Assignee)
-			if !namedSessionAssigneeMatchesSpec(spec, identity, assignee) {
+			if !namedSessionAssigneeMatchesSpec(spec, identity, assignee) && !ownsBareClaim(assignee) {
 				continue
 			}
 			// ga-i1d0tr Candidate B: a bare-template Assignee used to be
@@ -1145,6 +1271,13 @@ type demandTargets struct {
 	// Their pool demand is clamped to 1 at the merge so one pool slot wakes the
 	// session without over-spawning {name}-N phantoms when N routed beads arrive.
 	namedOnDemandTemplates map[string]bool
+	// nameOnlyTemplates marks warm custom-scale_check pools that claim with
+	// the generated work query, whose default probe only names work: the
+	// merge takes their routed ready rows in claim order as the work bead ids
+	// of the custom count's seats, so a seat for a row bound to a managed
+	// worktree starts in that worktree. The probe never changes their count
+	// or partial retention.
+	nameOnlyTemplates map[string]bool
 }
 
 // probeEnvFunc builds a custom scale_check pool's probe env
@@ -1208,13 +1341,16 @@ func buildDemandTargets(
 	var defaultNamedScaleTargets []defaultScaleCheckTarget
 	coldWakeTemplates := map[string]bool{}
 	namedOnDemandTemplates := map[string]bool{}
-	// activeStores is the set of stores a cold custom-scale_check pool is probed
+	nameOnlyTemplates := map[string]bool{}
+	// activeStores is the set of stores a custom-scale_check pool is probed
 	// against (city + every non-suspended rig store), so routed demand a sleeping
 	// rig pool can't see locally — e.g. work queued in the city store — still
-	// wakes it. Only consulted for the clamped cold-wake probe.
+	// wakes it. Only consulted for the clamped cold-wake probe and the warm
+	// pool's name-only probe (nameOnlyTemplates).
 	type activeStore struct {
-		store beads.Store
-		ref   string
+		store        beads.Store
+		ref          string
+		classBinding bool
 	}
 	// cityLegs is every store a city-scope route's default probe reads past the
 	// leading handle: on a split, the work ledger AND the binding in
@@ -1248,7 +1384,7 @@ func buildDemandTargets(
 		}
 		out := make([]defaultScaleCheckTarget, 0, len(cityLegs))
 		for _, leg := range cityLegs {
-			out = append(out, defaultScaleCheckTarget{template: template, store: leg.store, storeKey: "city"})
+			out = append(out, defaultScaleCheckTarget{template: template, store: leg.store, storeKey: "city", classBinding: storeref.IsClassRef(leg.ref)})
 		}
 		return out
 	}
@@ -1263,7 +1399,7 @@ func buildDemandTargets(
 	}
 	var activeStores []activeStore
 	for _, target := range cityTargets("") {
-		activeStores = append(activeStores, activeStore{store: target.store, ref: target.storeKey})
+		activeStores = append(activeStores, activeStore{store: target.store, ref: target.storeKey, classBinding: target.classBinding})
 	}
 	for _, rig := range cfg.Rigs {
 		if suspendedRigPaths[filepath.Clean(rig.Path)] {
@@ -1380,7 +1516,7 @@ func buildDemandTargets(
 			}
 			if store != nil && isCold && !storeScopedControlDispatcher {
 				for _, source := range activeStores {
-					target := defaultScaleCheckTarget{template: template, store: source.store, storeKey: source.ref}
+					target := defaultScaleCheckTarget{template: template, store: source.store, storeKey: source.ref, classBinding: source.classBinding}
 					// Mirror the generic-pool cold-wake probe below (vp-s37 /
 					// #3078): a custom scale_check that is cold and asleep
 					// cannot see routed demand, so probe every active store
@@ -1478,18 +1614,32 @@ func buildDemandTargets(
 			}
 			continue
 		}
-		// Custom-scale_check pools deliberately KEEP the cold-only probe (unlike
+		// Custom-scale_check pools deliberately KEEP the cold-only count (unlike
 		// the default-probe branches above, which count cross-store demand warm
 		// or cold): the custom check is the authoritative count while the pool
-		// is awake, and this probe is clamped to 1 (coldWakeTemplates) so it can
-		// only wake a sleeping pool, never override the custom count. A custom
-		// scale_check that should scale on cross-store routed demand must count
-		// it itself, or the pool will churn at the warm/cold boundary.
-		if store != nil && isCold && !storeScopedControlDispatcher {
+		// is awake, and the cold probe is clamped to 1 (coldWakeTemplates) so it
+		// can only wake a sleeping pool, never override the custom count. A
+		// custom scale_check that should scale on cross-store routed demand
+		// must count it itself, or the pool will churn at the warm/cold
+		// boundary. A warm pool's probe only names the work its custom count's
+		// seats start for (nameOnlyTemplates): without a name a seat starts in
+		// the pool's own directory and leaves every row bound to a managed
+		// worktree, so such work would advance only through cold wakes. It
+		// names them only for a pool whose seats claim with the generated
+		// work query, whose routed tier the probe reads: a custom work_query
+		// selects its own work, and a seat named for a row it does not select
+		// would start in that row's worktree, where the unbound work the query
+		// does select is not claimable.
+		claimsGeneratedQuery := cfg.Agents[i].WorkQuery == ""
+		if store != nil && !storeScopedControlDispatcher && (isCold || claimsGeneratedQuery) {
 			for _, source := range activeStores {
-				defaultScaleTargets = append(defaultScaleTargets, defaultScaleCheckTarget{template: template, store: source.store, storeKey: source.ref})
+				defaultScaleTargets = append(defaultScaleTargets, defaultScaleCheckTarget{template: template, store: source.store, storeKey: source.ref, classBinding: source.classBinding})
 			}
-			coldWakeTemplates[template] = true
+			if isCold {
+				coldWakeTemplates[template] = true
+			} else {
+				nameOnlyTemplates[template] = true
+			}
 		}
 		env, err := queryEnv(cityPath, cfg, &cfg.Agents[i])
 		if err != nil {
@@ -1504,6 +1654,7 @@ func buildDemandTargets(
 		defaultNamedScaleTargets: defaultNamedScaleTargets,
 		coldWakeTemplates:        coldWakeTemplates,
 		namedOnDemandTemplates:   namedOnDemandTemplates,
+		nameOnlyTemplates:        nameOnlyTemplates,
 	}
 }
 
@@ -1749,6 +1900,7 @@ func refreshDesiredStateWithSessionBeads(
 	bp.sessionSnapshotCompletenessKnown = true
 	bp.sessionSnapshotComplete = false
 	bp.sessionOccupancyInfos = sessionOccupancyInfosForRefresh(result, sessionBeads)
+	bp.retiredPoolSeats = result.RetiredPoolSeats
 	applySessionBeadDesiredOverlay(bp, cfg, refreshed.State, buildSuspendedRigPathsForCity(cfg, cityPath), effectivePoolPartialRetentionTemplates(result), result.NamedScaleCheckPartialTemplates, stderr)
 	return refreshed
 }
@@ -2115,7 +2267,7 @@ func readyAssignedWorkAssignees(cfg *config.City, sessionsStore beads.Store, ses
 			if info.Closed {
 				continue
 			}
-			for _, id := range sessionBeadAssigneeIdentitiesInfo(info) {
+			for _, id := range sessionBeadAssigneeIdentitiesForConfigInfo(info, cfg) {
 				add(id)
 			}
 		}
@@ -2235,6 +2387,8 @@ func ownScaleCheckTarget(
 			template: agentCfg.QualifiedName(),
 			storeKey: "city",
 			store:    controlBinding,
+			// The binding serves every scope's control rows.
+			classBinding: true,
 		}
 	}
 	return defaultScaleCheckTargetForAgent(cityPath, cfg, agentCfg, cityStore, rigStores)
@@ -2293,9 +2447,10 @@ func defaultScaleCheckCountsAndDemand(cfg *config.City, targets []defaultScaleCh
 	}
 
 	type scaleStoreGroup struct {
-		store     beads.Store
-		storeKey  string
-		templates map[string]struct{}
+		store        beads.Store
+		storeKey     string
+		classBinding bool
+		templates    map[string]struct{}
 		// byTemplate is the group's ready rows bucketed by the template each one
 		// is servable to, in the store's own order.
 		byTemplate map[string][]beads.Bead
@@ -2339,7 +2494,7 @@ func defaultScaleCheckCountsAndDemand(cfg *config.City, targets []defaultScaleCh
 		gk := scaleStoreGroupKey{key: key, store: target.store}
 		group := groups[gk]
 		if group == nil {
-			group = &scaleStoreGroup{store: target.store, storeKey: key, templates: make(map[string]struct{})}
+			group = &scaleStoreGroup{store: target.store, storeKey: key, classBinding: target.classBinding, templates: make(map[string]struct{})}
 			groups[gk] = group
 			groupOrder = append(groupOrder, group)
 		}
@@ -2396,56 +2551,87 @@ func defaultScaleCheckCountsAndDemand(cfg *config.City, targets []defaultScaleCh
 	}
 	for _, template := range templateOrder {
 		seen := make(map[string]struct{})
+		var rows []beads.Bead
+		rowStoreKeys := make(map[string]string)
+		rowBindingResident := make(map[string]bool)
 		for _, group := range templateGroups[template] {
 			for _, b := range group.byTemplate[template] {
 				if _, dup := seen[b.ID]; dup {
 					continue
 				}
 				seen[b.ID] = struct{}{}
-				counts[template]++
-				entry := demand[template]
-				entry.Count++
-				entry.WorkBeadIDs = append(entry.WorkBeadIDs, b.ID)
-				if entry.Titles == nil {
-					entry.Titles = make(map[string]string)
-				}
-				entry.Titles[b.ID] = b.Title
-				if pack := strings.TrimSpace(b.Metadata[beadmeta.PackMetadataKey]); pack != "" {
-					if entry.Packs == nil {
-						entry.Packs = make(map[string]string)
-					}
-					entry.Packs[b.ID] = pack
-				}
-				if workspace := strings.TrimSpace(b.Metadata[beadmeta.PackWorkspaceMetadataKey]); workspace != "" {
-					if entry.Workspaces == nil {
-						entry.Workspaces = make(map[string]string)
-					}
-					entry.Workspaces[b.ID] = workspace
-				}
-				if entry.StoreRefs == nil {
-					entry.StoreRefs = make(map[string]string)
-				}
-				entry.StoreRefs[b.ID] = group.storeKey
-				spec, specErr := worktreeSpecForBead(b, group.storeKey)
-				if specErr != nil {
-					if entry.WorktreeErrors == nil {
-						entry.WorktreeErrors = make(map[string]string)
-					}
-					entry.WorktreeErrors[b.ID] = specErr.Error()
-				} else if spec != nil {
-					if entry.WorktreeSpecs == nil {
-						entry.WorktreeSpecs = make(map[string]*worktree.Spec)
-					}
-					entry.WorktreeSpecs[b.ID] = spec
-				}
-				if parentSID := strings.TrimSpace(b.Metadata[beadmeta.BrainParentSIDMetadataKey]); parentSID != "" {
-					if entry.ParentSIDs == nil {
-						entry.ParentSIDs = make(map[string]string)
-					}
-					entry.ParentSIDs[b.ID] = parentSID
-				}
-				demand[template] = entry
+				rows = append(rows, b)
+				rowStoreKeys[b.ID] = group.storeKey
+				rowBindingResident[b.ID] = group.classBinding
 			}
+		}
+		// The claim reader merges these legs and serves them in the canonical
+		// ready order, bounded (routedReadyTierCommand); a concatenation of the
+		// legs is not that order. Name demand in the order the claim window
+		// serves it, so the seat placed for a bead finds it in its window.
+		beads.SortBeadsReadyOrder(rows)
+		for rank, b := range rows {
+			storeKey := rowStoreKeys[b.ID]
+			spec, specErr := worktreeSpecForBead(b, storeKey)
+			// A seat for a row bound to a managed worktree starts in that
+			// worktree and takes only that row, so it is useful only while
+			// the row is inside the claim window the seat reads. Behind the
+			// window it would be served only rows bound elsewhere, drain
+			// no_work, and be placed again next pass. Such a row is demand
+			// once claims advance the window to it. A row bound to no
+			// worktree stays demand at any rank: any seat in the pool's own
+			// directory can claim it.
+			if specErr == nil && spec != nil && rank >= config.RoutedReadyClaimWindow {
+				continue
+			}
+			counts[template]++
+			entry := demand[template]
+			entry.Count++
+			entry.WorkBeadIDs = append(entry.WorkBeadIDs, b.ID)
+			if entry.Titles == nil {
+				entry.Titles = make(map[string]string)
+			}
+			entry.Titles[b.ID] = b.Title
+			if pack := strings.TrimSpace(b.Metadata[beadmeta.PackMetadataKey]); pack != "" {
+				if entry.Packs == nil {
+					entry.Packs = make(map[string]string)
+				}
+				entry.Packs[b.ID] = pack
+			}
+			if workspace := strings.TrimSpace(b.Metadata[beadmeta.PackWorkspaceMetadataKey]); workspace != "" {
+				if entry.Workspaces == nil {
+					entry.Workspaces = make(map[string]string)
+				}
+				entry.Workspaces[b.ID] = workspace
+			}
+			if entry.StoreRefs == nil {
+				entry.StoreRefs = make(map[string]string)
+			}
+			entry.StoreRefs[b.ID] = storeKey
+			if rowBindingResident[b.ID] {
+				if entry.BindingResident == nil {
+					entry.BindingResident = make(map[string]bool)
+				}
+				entry.BindingResident[b.ID] = true
+			}
+			if specErr != nil {
+				if entry.WorktreeErrors == nil {
+					entry.WorktreeErrors = make(map[string]string)
+				}
+				entry.WorktreeErrors[b.ID] = specErr.Error()
+			} else if spec != nil {
+				if entry.WorktreeSpecs == nil {
+					entry.WorktreeSpecs = make(map[string]*worktree.Spec)
+				}
+				entry.WorktreeSpecs[b.ID] = spec
+			}
+			if parentSID := strings.TrimSpace(b.Metadata[beadmeta.BrainParentSIDMetadataKey]); parentSID != "" {
+				if entry.ParentSIDs == nil {
+					entry.ParentSIDs = make(map[string]string)
+				}
+				entry.ParentSIDs[b.ID] = parentSID
+			}
+			demand[template] = entry
 		}
 	}
 	return counts, demand, partialTemplates, errs
@@ -2471,6 +2657,9 @@ type collectedDemand struct {
 	// (demandTargets).
 	ColdWakeTemplates      map[string]bool
 	NamedOnDemandTemplates map[string]bool
+	// NameOnlyTemplates take default demand only as the work bead ids of
+	// their custom count's seats (demandTargets.nameOnlyTemplates).
+	NameOnlyTemplates map[string]bool
 	// UnassignedRouted, UnassignedRoutedRefs and UnassignedRoutedPartial are
 	// collectOpenUnassignedRoutedWork's index-aligned rows, after the route
 	// repairs the caller applies.
@@ -2482,8 +2671,8 @@ type collectedDemand struct {
 }
 
 // mergedDemand is one pass's demand: the merged scale-check counts and
-// demand provenance, each partial-template set, and the ready unassigned
-// routed work the counts selected.
+// demand provenance, each partial-template set, the ready unassigned routed
+// work the counts selected, and the rows it names no seat for.
 type mergedDemand struct {
 	ScaleCheckCounts          map[string]int
 	ScaleCheckDemand          map[string]scaleCheckDemand
@@ -2493,6 +2682,48 @@ type mergedDemand struct {
 	ScaleCheckPartial         map[string]bool
 	ReadyUnassignedRouted     []beads.Bead
 	ReadyUnassignedRoutedRefs []string
+	// NameRefusals are the rows a name-only template's seats are not named
+	// for because their worktree evidence is unusable, by template and in
+	// claim order (withoutUnplaceableNames). Each pass reports them as
+	// realization reports a named request whose evidence it refuses.
+	NameRefusals []unplaceableName
+}
+
+// unplaceableName is a row of a name-only template whose worktree evidence is
+// unusable (scaleCheckDemand.WorktreeErrors): a seat named for it could not
+// be placed, so the merge names none for it (mergedDemand.NameRefusals).
+type unplaceableName struct {
+	Template      string
+	WorkBeadID    string
+	WorktreeError string
+}
+
+// err is the refusal realization reports for a request naming the row
+// (verifiedPoolTriggerWorkDir).
+func (u unplaceableName) err() error {
+	return fmt.Errorf("%w invalid: %s", errPoolTriggerWorktreeEvidence, u.WorktreeError)
+}
+
+// withoutUnplaceableNames returns template's demand d without the rows whose
+// worktree evidence the probe found unusable (WorktreeErrors), and those rows:
+// a seat named for one could not be placed, so a name-only template names the
+// next row instead. A row whose worktree fails verification at realization
+// keeps its name; its seat then starts unnamed (nameOnlyFallback).
+func withoutUnplaceableNames(template string, d scaleCheckDemand) (scaleCheckDemand, []unplaceableName) {
+	if len(d.WorktreeErrors) == 0 {
+		return d, nil
+	}
+	var refused []unplaceableName
+	kept := make([]string, 0, len(d.WorkBeadIDs))
+	for _, id := range d.WorkBeadIDs {
+		if worktreeErr := strings.TrimSpace(d.WorktreeErrors[id]); worktreeErr != "" {
+			refused = append(refused, unplaceableName{Template: template, WorkBeadID: id, WorktreeError: worktreeErr})
+			continue
+		}
+		kept = append(kept, id)
+	}
+	d.WorkBeadIDs, d.Count = kept, len(kept)
+	return d, refused
 }
 
 // mergeCollectedDemand merges one pass's collected demand. It does no I/O and
@@ -2502,18 +2733,84 @@ func mergeCollectedDemand(cfg *config.City, in collectedDemand) mergedDemand {
 	scaleCheckCounts := maps.Clone(in.CustomCounts)
 	poolScaleCheckPartialTemplates := maps.Clone(in.CustomPartials)
 	var scaleCheckDemandByTemplate map[string]scaleCheckDemand
+	var nameRefusals []unplaceableName
+	// Templates that both DECLARED their custom scale_check authoritative and
+	// produced a clean answer on THIS pass. A template qualifies only if its
+	// check ran to completion: a partial (non-zero exit, timeout, unbuildable
+	// env) is explicitly NOT a clean zero, and keeps falling through to the
+	// cold-wake probe.
+	authoritativeScaleCheck := make(map[string]bool, len(in.CustomCounts))
+	for template := range in.CustomCounts {
+		if in.CustomPartials[template] {
+			continue
+		}
+		if agent := findAgentByTemplate(cfg, template); agent != nil && agent.ScaleCheckAuthoritative {
+			authoritativeScaleCheck[template] = true
+		}
+	}
 	if in.DefaultProbed {
-		poolScaleCheckPartialTemplates = mergeScaleCheckPartialTemplates(poolScaleCheckPartialTemplates, in.DefaultPartials)
+		defaultPartials := in.DefaultPartials
+		if len(in.NameOnlyTemplates) > 0 {
+			defaultPartials = maps.Clone(defaultPartials)
+			maps.DeleteFunc(defaultPartials, func(template string, _ bool) bool { return in.NameOnlyTemplates[template] })
+		}
+		poolScaleCheckPartialTemplates = mergeScaleCheckPartialTemplates(poolScaleCheckPartialTemplates, defaultPartials)
 		if scaleCheckCounts == nil {
 			scaleCheckCounts = make(map[string]int)
 		}
 		scaleCheckDemandByTemplate = make(map[string]scaleCheckDemand)
 		for template, count := range in.DefaultCounts {
+			if in.NameOnlyTemplates[template] {
+				// The custom count is authoritative; the probe's rows, in
+				// claim order, only name the work of that many seats, and
+				// only rows a seat can be placed for.
+				placeable, refused := withoutUnplaceableNames(template, in.DefaultDemand[template])
+				named := mergeScaleCheckDemand(scaleCheckDemandByTemplate[template], placeable, scaleCheckCounts[template])
+				named.NameOnly = true
+				scaleCheckDemandByTemplate[template] = named
+				nameRefusals = append(nameRefusals, refused...)
+				continue
+			}
 			// A cold-pool wake probe only wakes the pool from zero; clamp its
 			// contribution to 1 so it never overrides a custom scale_check's
 			// authoritative count for the same template.
+			//
+			// Clamping alone does not deliver that promise. The merge below is
+			// a max(), so clamping to 1 stops the probe overriding a custom
+			// count of 2+ but NOT a custom count of 0: max(0,1) is 1. A custom
+			// check could therefore never answer "no demand" while its pool was
+			// cold, which is the only time this probe runs. The pool drained to
+			// zero, the next pass's probe woke it again, and the woken worker
+			// found the work its own check had already judged unactionable and
+			// drained: in production, 43 spawn/drain cycles in 40 minutes, about
+			// one cold start every 30s, for as long as the work stayed parked.
+			// The probe counts Ready() work matched on gc.routed_to, so it
+			// cannot see the pool-specific state the custom check exists to
+			// read.
+			//
+			// The probe is NOT wrong to raise a zero in general: a rig-scoped
+			// check cannot see work routed to it that lives in the city store,
+			// and without the probe such a pool would never wake at all
+			// (TestBuildDesiredState_ScaleFromZero_CrossRig). The two cases are
+			// told apart by whether the check reads the store the work is in,
+			// which only the city declaring the pool can know, so this is
+			// opt-in per agent via scale_check_authoritative, and every pool
+			// that does not set it keeps the previous behavior.
+			//
+			// A check that failed is still not a zero: it stays partial, falls
+			// through to the probe, and reports the probe's demand exactly as
+			// before (the existing partial-demand guard still decides whether a
+			// fresh session is created). Suppressing a wake on a count we do not
+			// trust would strand routed work with no claimant.
 			if in.ColdWakeTemplates[template] && count > 1 {
 				count = 1
+			}
+			// An authoritative check's count is the last word: the probe may name
+			// work for at most that many seats and never raises the count, so a clean
+			// 0 contributes nothing (mergeScaleCheckDemand ignores count <= 0) while a
+			// positive answer still carries the probe's work/worktree provenance.
+			if in.ColdWakeTemplates[template] && authoritativeScaleCheck[template] && count > scaleCheckCounts[template] {
+				count = scaleCheckCounts[template]
 			}
 			// An on_demand named-session backing template is a singleton: one pool
 			// slot is enough to drain N queued routed tasks sequentially. Clamp to
@@ -2551,6 +2848,7 @@ func mergeCollectedDemand(cfg *config.City, in collectedDemand) mergedDemand {
 	namedScaleCheckPartialTemplates := mergeScaleCheckPartialTemplates(nil, in.NamedPartials)
 	scaleCheckPartialTemplates := mergeScaleCheckPartialTemplates(nil, poolPartialRetentionTemplates)
 	scaleCheckPartialTemplates = mergeScaleCheckPartialTemplates(scaleCheckPartialTemplates, namedScaleCheckPartialTemplates)
+	sort.SliceStable(nameRefusals, func(i, j int) bool { return nameRefusals[i].Template < nameRefusals[j].Template })
 	return mergedDemand{
 		ScaleCheckCounts:          scaleCheckCounts,
 		ScaleCheckDemand:          scaleCheckDemandByTemplate,
@@ -2560,6 +2858,7 @@ func mergeCollectedDemand(cfg *config.City, in collectedDemand) mergedDemand {
 		ScaleCheckPartial:         scaleCheckPartialTemplates,
 		ReadyUnassignedRouted:     ready,
 		ReadyUnassignedRoutedRefs: readyRefs,
+		NameRefusals:              nameRefusals,
 	}
 }
 
@@ -2586,6 +2885,9 @@ func mergeScaleCheckDemand(existing, incoming scaleCheckDemand, count int) scale
 	if existing.ParentSIDs == nil && len(incoming.ParentSIDs) > 0 {
 		existing.ParentSIDs = make(map[string]string, len(incoming.ParentSIDs))
 	}
+	if existing.BindingResident == nil && len(incoming.BindingResident) > 0 {
+		existing.BindingResident = make(map[string]bool, len(incoming.BindingResident))
+	}
 	if existing.WorktreeSpecs == nil && len(incoming.WorktreeSpecs) > 0 {
 		existing.WorktreeSpecs = make(map[string]*worktree.Spec, len(incoming.WorktreeSpecs))
 	}
@@ -2608,6 +2910,9 @@ func mergeScaleCheckDemand(existing, incoming scaleCheckDemand, count int) scale
 		}
 		if incoming.StoreRefs != nil {
 			existing.StoreRefs[id] = incoming.StoreRefs[id]
+		}
+		if incoming.BindingResident[id] {
+			existing.BindingResident[id] = true
 		}
 		if incoming.ParentSIDs != nil {
 			if sid := incoming.ParentSIDs[id]; sid != "" {
@@ -2763,6 +3068,14 @@ func openControlDispatcherDemand(cfg *config.City, workBeads []beads.Bead) map[s
 	}
 	for _, wb := range workBeads {
 		if wb.Status != "open" || strings.TrimSpace(wb.Assignee) != "" {
+			continue
+		}
+		// A row the routed-ready query excludes (waiting on a person, or under
+		// a dispatch hold) is served to no dispatcher, so it must not wake a
+		// cold seat; a clean row alongside it still does. This uses the
+		// dispatcher's own serve predicate, so a row it would be served always
+		// still wakes it.
+		if controlReadyLabelExcluded(wb.Labels) {
 			continue
 		}
 		for _, candidate := range controllerDemandRouteCandidates(wb) {
@@ -2932,9 +3245,7 @@ func readyForControllerDemandQuery(store beads.Store, query beads.ReadyQuery) ([
 	if errors.Is(err, beads.ErrCacheUnavailable) {
 		return handles.Live.Ready(query)
 	}
-	if _, hasExplicitHandles := store.(interface {
-		Handles() beads.StoreHandles
-	}); !hasExplicitHandles {
+	if !beads.HasExplicitHandles(store) {
 		return rows, err
 	}
 	if err != nil && !beads.IsPartialResult(err) {
@@ -3198,9 +3509,7 @@ func (c *readyDemandCache) controllerDemandReady(store beads.Store, leg string) 
 	if errors.Is(err, beads.ErrCacheUnavailable) {
 		return c.liveSnapshot(store, leg)
 	}
-	if _, hasExplicitHandles := store.(interface {
-		Handles() beads.StoreHandles
-	}); !hasExplicitHandles {
+	if !beads.HasExplicitHandles(store) {
 		return rows, err
 	}
 	if err != nil && !beads.IsPartialResult(err) {
@@ -3357,8 +3666,18 @@ func appendAssignedUnique(dst *[]beads.Bead, stores *[]beads.Store, storeRefs *[
 // beads contribute to readyIDs (their assigned turn is genuinely actionable),
 // unlike the open-routed orphan-release pass.
 func appendOpenAssignedMoleculeWorkUnique(dst *[]beads.Bead, stores *[]beads.Store, storeRefs *[]string, readyIDs map[string]bool, beadList []beads.Bead, seen map[string]struct{}, store beads.Store, storeRef string) {
+	now := time.Now()
 	for _, b := range beadList {
 		if !isOpenAssignedMoleculeWork(b) {
+			continue
+		}
+		// A root hidden by a deferral (future defer_until, or an indefinite
+		// defer) is not an actionable turn. The hook already refuses a
+		// future defer_until (isFutureDeferredHookCandidate), and an
+		// indefinite defer is not claimable either, so counting it here as
+		// ready wake demand wakes the session for work it cannot claim
+		// (#7080).
+		if beads.IsDeferred(b, now) {
 			continue
 		}
 		if appendWorkUnique(dst, stores, storeRefs, b, seen, store, storeRef) {
@@ -3505,7 +3824,7 @@ func discoverSessionBeadsWithRoots(
 		if v.root {
 			roots[v.template] = true
 		}
-		if !v.include {
+		if !v.include || bp.retiredPoolSeats[info.ID] {
 			continue
 		}
 		sn, template, cfgAgent := info.SessionNameMetadata, v.template, v.agent
@@ -3891,20 +4210,20 @@ func desiredHasCanonicalNonExpandingPoolSession(desired map[string]TemplateParam
 }
 
 // poolRealizeParallelism caps the number of concurrent pool session bead
-// creates inside realizePoolDesiredSessions. Each create acquires per-identity
-// session locks + commits to dolt; with N>cap pending creates the work pool
-// drains in O(ceil(N/cap) × commit-latency) wall time instead of the prior
-// O(N × commit-latency). The cap is intentionally modest: dolt commit
-// contention and per-city identity-lock churn put a ceiling on useful
-// parallelism even when many distinct identities are pending. See
-// gastownhall/gascity#2319.
+// creates in one realization wave, across every pool in it. Each create
+// acquires per-identity session locks, re-reads the session census live and
+// commits to dolt; with N>cap pending creates the wave drains in
+// O(ceil(N/cap) × create latency) wall time instead of O(N × create latency).
+// The cap is intentionally modest: dolt commit contention and per-city
+// identity-lock churn put a ceiling on useful parallelism even when many
+// distinct identities are pending. See gastownhall/gascity#2319.
 const poolRealizeParallelism = 8
 
-// poolRealizeStats counts and times what realizePoolDesiredSessionsAt did,
+// poolRealizeStats counts and times what realizePoolsDesiredSessionsAt did,
 // for the demand_snapshot.realize_pools trace record. The durations split the
 // realization pipeline by segment: Phase A selection and planning (plan),
-// Phase B's parallel creates as wall time (create), and Phase C's trigger
-// binding, template resolution and hook installation (bind, resolve,
+// Phase B's parallel create waves as wall time (create), and Phase C's
+// trigger binding, template resolution and hook installation (bind, resolve,
 // sideEffects).
 type poolRealizeStats struct {
 	requests     int // pool requests considered
@@ -3913,6 +4232,7 @@ type poolRealizeStats struct {
 	bindAttempts int // trigger-bead binding calls, including no-op ones
 	bindErrors   int
 	realized     int // sessions placed in desired state
+	waves        int // Phase B create waves run
 
 	plan, create, bind, resolve, sideEffects time.Duration
 }
@@ -3924,6 +4244,7 @@ func (s *poolRealizeStats) add(o poolRealizeStats) {
 	s.bindAttempts += o.bindAttempts
 	s.bindErrors += o.bindErrors
 	s.realized += o.realized
+	s.waves += o.waves
 	s.plan += o.plan
 	s.create += o.create
 	s.bind += o.bind
@@ -3937,6 +4258,13 @@ type poolRealizeProbe struct {
 	now              func() time.Time
 	worktreeVerifies atomic.Int64 // worktree.Verify calls
 	bindWrites       atomic.Int64 // trigger bindings with a non-empty patch
+	segments         poolCreateSegments
+}
+
+func newPoolRealizeProbe(now func() time.Time) *poolRealizeProbe {
+	probe := &poolRealizeProbe{now: now}
+	probe.segments.now = now
+	return probe
 }
 
 // realizeNow is the clock realization segments are timed with.
@@ -3947,9 +4275,76 @@ func (bp *agentBuildParams) realizeNow() time.Time {
 	return bp.realizeProbe.now()
 }
 
+// poolCreateSegment names one segment of a guarded pool create
+// (createPoolSessionBeadWithGuardedAliasUsingLock).
+type poolCreateSegment int
+
+const (
+	// poolCreateSegmentPreLock is transport validation, tmux_alias and
+	// identifier derivation, and the canonical-singleton runtime probe.
+	poolCreateSegmentPreLock poolCreateSegment = iota
+	// poolCreateSegmentLockWait is acquiring the city identifier locks.
+	poolCreateSegmentLockWait
+	// poolCreateSegmentCensus is the live session census read under the locks.
+	poolCreateSegmentCensus
+	// poolCreateSegmentAlias is the public alias reservation checks.
+	poolCreateSegmentAlias
+	// poolCreateSegmentAvailability is the runtime-name and identity-lease checks.
+	poolCreateSegmentAvailability
+	// poolCreateSegmentWrite is the row write and its post-create session_name update.
+	poolCreateSegmentWrite
+	poolCreateSegmentCount
+)
+
+// poolCreateSegmentFields are the realize_pools trace fields, by segment.
+var poolCreateSegmentFields = [poolCreateSegmentCount]string{
+	"create_pre_lock_ms",
+	"create_lock_wait_ms",
+	"create_census_ms",
+	"create_alias_ms",
+	"create_availability_ms",
+	"create_write_ms",
+}
+
+// poolCreateSegments sums, over every guarded create of one realization, the
+// time the creates spent in each segment. Creates run in parallel, so each sum
+// is busy time and the sums together can exceed the create wall time; what
+// they attribute is whether a create's cost is lock waits, store reads or the
+// write. A nil *poolCreateSegments records nothing and reads no clock.
+type poolCreateSegments struct {
+	now   func() time.Time
+	total [poolCreateSegmentCount]atomic.Int64 // nanoseconds
+}
+
+// mark starts a segment.
+func (s *poolCreateSegments) mark() time.Time {
+	if s == nil || s.now == nil {
+		return time.Time{}
+	}
+	return s.now()
+}
+
+// since adds the time from start to now to segment and returns now, the
+// start of the next segment.
+func (s *poolCreateSegments) since(segment poolCreateSegment, start time.Time) time.Time {
+	if s == nil || s.now == nil {
+		return time.Time{}
+	}
+	end := s.now()
+	s.total[segment].Add(int64(end.Sub(start)))
+	return end
+}
+
+// recordFields adds each segment's sum, in milliseconds, to fields.
+func (s *poolCreateSegments) recordFields(fields map[string]any) {
+	for segment, name := range poolCreateSegmentFields {
+		fields[name] = time.Duration(s.total[segment].Load()).Milliseconds()
+	}
+}
+
 // poolRealizeWorkItem holds the per-request state threaded across the
-// three-phase realizePoolDesiredSessions pipeline. Phase A (serial) populates
-// either sessionInfo+slot (reuse path) or plan+slot (create path); Phase B
+// three-phase realization pipeline. Phase A (serial) populates either
+// sessionInfo+slot (reuse path) or plan+slot (create path); Phase B
 // (parallel-bounded) materializes plans into sessionInfo/createErr; Phase C
 // (serial) resolves the template and installs side effects. sessionInfo is the
 // typed session.Info the create/reuse path now returns directly (W-pool), so the
@@ -3963,6 +4358,45 @@ type poolRealizeWorkItem struct {
 	createErr   error
 }
 
+// poolRealizeTarget is one pool a realization materializes: its configured
+// agent and its desired state.
+type poolRealizeTarget struct {
+	cfgAgent *config.Agent
+	state    PoolDesiredState
+}
+
+// poolRealization is one pool's state across the waves of
+// realizePoolsDesiredSessionsAt. used and usedSlots persist across waves, so
+// a refund retry never reclaims a session or slot the pool already holds.
+type poolRealization struct {
+	order         int // the pool's position among the realization's targets
+	cfgAgent      *config.Agent
+	qualifiedName string
+	// template is the pool's desired-state template, the key of its terminal
+	// create cooldown.
+	template  string
+	used      map[string]bool
+	usedSlots map[int]bool
+	// seatsElsewhere observes each of the pool's live seats at most once across
+	// its waves. Nil for a pool whose planning never ran.
+	seatsElsewhere *poolSeatsElsewhere
+	items          []poolRealizeWorkItem // the current wave's items
+	deferred       []SessionRequest      // fresh creates the create budget deferred
+	failed         bool                  // a create of the last wave failed and returned its token
+	stats          poolRealizeStats
+}
+
+func newPoolRealization(order int, cfgAgent *config.Agent, requests int) *poolRealization {
+	return &poolRealization{
+		order:         order,
+		cfgAgent:      cfgAgent,
+		qualifiedName: cfgAgent.QualifiedName(),
+		used:          make(map[string]bool),
+		usedSlots:     make(map[int]bool),
+		stats:         poolRealizeStats{requests: requests},
+	}
+}
+
 func realizePoolDesiredSessions(
 	bp *agentBuildParams,
 	cfgAgent *config.Agent,
@@ -3973,6 +4407,7 @@ func realizePoolDesiredSessions(
 	realizePoolDesiredSessionsAt(bp, cfgAgent, poolState, time.Now(), desired, stderr)
 }
 
+// realizePoolDesiredSessionsAt realizes one pool.
 func realizePoolDesiredSessionsAt(
 	bp *agentBuildParams,
 	cfgAgent *config.Agent,
@@ -3980,22 +4415,138 @@ func realizePoolDesiredSessionsAt(
 	poolDecisionTime time.Time,
 	desired map[string]TemplateParams,
 	stderr io.Writer,
-) poolRealizeStats {
-	stats := poolRealizeStats{requests: len(poolState.Requests)}
-	qualifiedName := cfgAgent.QualifiedName()
-	if err := validateAgentSessionTransportForBuild(bp, cfgAgent, qualifiedName); err != nil {
-		fmt.Fprintf(stderr, "buildDesiredState: pool %q: %v (skipping)\n", qualifiedName, err) //nolint:errcheck
-		return stats
-	}
-	segmentStart := bp.realizeNow()
-	used := make(map[string]bool)
-	usedSlots := make(map[int]bool)
+) {
+	realizePoolsDesiredSessionsAt(bp, []poolRealizeTarget{{cfgAgent: cfgAgent, state: poolState}}, poolDecisionTime, desired, stderr)
+}
 
-	// Phase A (serial, fast): select an existing session bead to reuse OR
-	// reserve an (alias, slot) for a fresh create. Mutates used/usedSlots
-	// under serial control so dedup and slot allocation remain deterministic.
-	items := make([]poolRealizeWorkItem, 0, len(poolState.Requests))
-	for _, request := range poolState.Requests {
+// realizePoolsDesiredSessionsAt materializes every target pool's requests
+// into desired, in target order, through the three-phase pipeline: Phase A
+// selects a session to reuse or plans a fresh create, Phase B runs the
+// planned creates, Phase C binds, resolves and installs each result.
+//
+// Phases A and C run serially, pool after pool. Phase B runs as a common
+// wave: the planned creates of consecutive pools run together, bounded by
+// poolRealizeParallelism, so a city with many one-create pools pays about one
+// create's latency per wave rather than one per pool. The wave keeps the
+// outcome of realizing the pools one after another:
+//
+//   - A pool whose planning could read a row the wave has planned but not
+//     yet written (wavePlanningDependsOn) plans only after the wave lands, so
+//     slot allocation, singleton exclusion and reuse see what they would have.
+//   - Creates whose identifier lock sets intersect run in one lane, in plan
+//     order (poolCreateLanes), so the earlier pool wins a contested name.
+//   - A failed create returns its budget token. Fresh creates the budget
+//     deferred in later pools are planned again in a follow-up wave, which
+//     is where the serial loop let them claim it. A dependency flush settles
+//     earlier pools' refunds before the next pool plans, so a refund never
+//     skips past an earlier pool's deferred create.
+//
+// Every create keeps its own lock-time availability proof
+// (createPoolSessionBeadWithGuardedAliasUsingLock); the wave changes only
+// which creates may overlap.
+func realizePoolsDesiredSessionsAt(
+	bp *agentBuildParams,
+	targets []poolRealizeTarget,
+	poolDecisionTime time.Time,
+	desired map[string]TemplateParams,
+	stderr io.Writer,
+) poolRealizeStats {
+	var total poolRealizeStats
+	pools := make([]*poolRealization, 0, len(targets))
+	var wave []*poolRealization
+	flush := func() {
+		if len(wave) == 0 {
+			return
+		}
+		total.waves++
+		total.create += executePoolRealizationWave(bp, wave, stderr)
+		for _, pr := range wave {
+			finalizePoolRealization(bp, pr, desired, stderr)
+		}
+		wave = nil
+	}
+	var settleRefunds func(limit int)
+	plan := func(pr *poolRealization, requests []SessionRequest) {
+		if wavePlanningDependsOn(bp, wave, pr.cfgAgent) {
+			flush()
+			// A token the flushed wave refunded belongs to an earlier pool's
+			// deferred create before this pool may claim it.
+			settleRefunds(pr.order)
+			if wavePlanningDependsOn(bp, wave, pr.cfgAgent) {
+				flush()
+			}
+		}
+		planPoolRealization(bp, pr, requests, poolDecisionTime, stderr)
+		wave = append(wave, pr)
+	}
+	// settleRefunds runs refund follow-ups for pools ordered before limit.
+	// Each one runs only after a create failed, and plans only budget-deferred
+	// requests, each of which a create attempt consumes, so it ends.
+	settleRefunds = func(limit int) {
+		for {
+			firstFailed := -1
+			for _, pr := range pools {
+				if pr.failed && firstFailed < 0 {
+					firstFailed = pr.order
+				}
+				pr.failed = false
+			}
+			if firstFailed < 0 {
+				return
+			}
+			for _, pr := range pools {
+				if pr.order <= firstFailed || pr.order >= limit || len(pr.deferred) == 0 {
+					continue
+				}
+				requests := pr.deferred
+				pr.deferred = nil
+				plan(pr, requests)
+			}
+			if len(wave) == 0 {
+				return
+			}
+			flush()
+		}
+	}
+	for order, target := range targets {
+		pr := newPoolRealization(order, target.cfgAgent, len(target.state.Requests))
+		pr.template = target.state.Template
+		pools = append(pools, pr)
+		if err := validateAgentSessionTransportForBuild(bp, pr.cfgAgent, pr.qualifiedName); err != nil {
+			fmt.Fprintf(stderr, "buildDesiredState: pool %q: %v (skipping)\n", pr.qualifiedName, err) //nolint:errcheck
+			continue
+		}
+		pr.seatsElsewhere = newPoolSeatsElsewhere(bp, pr.cfgAgent, pr.qualifiedName)
+		plan(pr, target.state.Requests)
+	}
+	flush()
+	settleRefunds(len(targets))
+	for _, pr := range pools {
+		for range pr.deferred {
+			fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (fresh create deferred)\n", pr.qualifiedName, errPoolSessionCreateBudgetExhausted) //nolint:errcheck
+		}
+		total.add(pr.stats)
+	}
+	return total
+}
+
+// planPoolRealization is Phase A for requests of one pool (serial, fast):
+// select an existing session bead to reuse OR reserve an (alias, slot) for a
+// fresh create. It mutates pr.used/pr.usedSlots under serial control so dedup
+// and slot allocation remain deterministic, and replaces pr.items with the
+// wave's items. A fresh create the create budget refuses is held in
+// pr.deferred rather than reported, since a later refund may still serve it.
+func planPoolRealization(
+	bp *agentBuildParams,
+	pr *poolRealization,
+	requests []SessionRequest,
+	poolDecisionTime time.Time,
+	stderr io.Writer,
+) {
+	cfgAgent, qualifiedName := pr.cfgAgent, pr.qualifiedName
+	segmentStart := bp.realizeNow()
+	items := make([]poolRealizeWorkItem, 0, len(requests))
+	for _, request := range requests {
 		// planItem runs the per-request selection and returns the work item;
 		// any early-out (skip path) sets item.skip and returns. The single
 		// append below keeps slice growth in one place.
@@ -4016,11 +4567,18 @@ func realizePoolDesiredSessionsAt(
 					prefer = &candidate
 				}
 			}
-			sessionInfo, slot, plan, err := selectOrPlanPoolSessionBead(bp, cfgAgent, qualifiedName, prefer, request, poolDecisionTime, used, usedSlots)
+			sessionInfo, slot, plan, err := pr.seatsElsewhere.selectOrPlan(prefer, request, poolDecisionTime, pr.used, pr.usedSlots)
+			if unnamed, ok := nameOnlyFallback(request, err); ok {
+				fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (starting the seat unnamed)\n", qualifiedName, err) //nolint:errcheck
+				item.request = unnamed
+				sessionInfo, slot, plan, err = pr.seatsElsewhere.selectOrPlan(prefer, unnamed, poolDecisionTime, pr.used, pr.usedSlots)
+			}
 			if err != nil {
 				switch {
+				case errors.Is(err, errPoolSeatRunsElsewhere):
+					fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (retrying next tick)\n", qualifiedName, err) //nolint:errcheck
 				case errors.Is(err, errPoolSessionCreateBudgetExhausted):
-					fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (fresh create deferred)\n", qualifiedName, err) //nolint:errcheck
+					pr.deferred = append(pr.deferred, item.request)
 				case errors.Is(err, errPoolSessionCreatePartial):
 					fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (partial demand read, fresh create blocked)\n", qualifiedName, err) //nolint:errcheck
 				case errors.Is(err, errPoolSessionCreateProviderRed):
@@ -4040,97 +4598,244 @@ func realizePoolDesiredSessionsAt(
 				return item
 			}
 			if plan != nil {
+				if poolTerminalCreateCooldownActive(bp, cfgAgent, pr.template, plan.qualifiedInstance, plan.metadata[beadmeta.LegacyWorkDirMetadataKey], poolDecisionTime) {
+					// The plan already claimed a slot and a create-budget
+					// token; give both back so this tick's other requests
+					// can use them.
+					bp.releasePoolSessionCreate()
+					delete(pr.usedSlots, plan.slot)
+					fmt.Fprintf(stderr, "buildDesiredState: pool %q request: pool session create skipped: terminal cooldown active (fresh create blocked)\n", qualifiedName) //nolint:errcheck
+					item.skip = true
+					return item
+				}
 				item.plan = plan
 				item.slot = plan.poolSlot
 				return item
 			}
-			if used[sessionInfo.ID] {
+			if pr.used[sessionInfo.ID] {
 				item.skip = true
 				return item
 			}
-			used[sessionInfo.ID] = true
+			pr.used[sessionInfo.ID] = true
 			item.sessionInfo = sessionInfo
 			item.slot = slot
 			return item
 		}
-		items = append(items, planItem())
+		item := planItem()
+		if item.plan != nil {
+			pr.stats.creates++
+		}
+		items = append(items, item)
 	}
-	stats.plan = bp.realizeNow().Sub(segmentStart)
+	pr.items = items
+	pr.stats.plan += bp.realizeNow().Sub(segmentStart)
+}
 
-	// Phase B (parallel, bounded): materialize planned creates. Per-identity
-	// session locks serialize calls that share either the public alias or the
-	// resolved tmux_alias session name; distinct identities proceed in parallel
-	// up to poolRealizeParallelism workers. The store write and alias-conflict
-	// bookkeeping happen here.
-	pending := make([]int, 0, len(items))
-	for idx := range items {
-		if items[idx].plan != nil {
-			pending = append(pending, idx)
+// wavePlanningDependsOn reports whether planning cfgAgent's pool could read a
+// row the wave has planned but not yet written: a row of an equivalent
+// template (reuse), a row the pool's slot allocator would count as one of its
+// own slots, or one that identifies as its canonical singleton. Each planned
+// row is judged by the identity it will carry, with its alias assumed
+// persisted, which can only over-report. Planning such a pool after the wave
+// lands keeps the decision the serial loop made.
+func wavePlanningDependsOn(bp *agentBuildParams, wave []*poolRealization, cfgAgent *config.Agent) bool {
+	template := cfgAgent.QualifiedName()
+	canonical := cfgAgent.UsesCanonicalSingletonPoolIdentity()
+	for _, pr := range wave {
+		for i := range pr.items {
+			plan := pr.items[i].plan
+			if plan == nil {
+				continue
+			}
+			if storedTemplateMatchesPoolTemplate(pr.qualifiedName, template, bp.city) {
+				return true
+			}
+			row := plannedPoolRowInfo(pr.qualifiedName, *plan)
+			if existingPoolSlotWithConfigInfo(bp.city, cfgAgent, row) > 0 {
+				return true
+			}
+			if canonical && infoIdentifiesAsCanonical(row, template) {
+				return true
+			}
 		}
 	}
-	stats.creates = len(pending)
-	segmentStart = bp.realizeNow()
-	if len(pending) > 0 {
-		workerCount := poolRealizeParallelism
-		if workerCount > len(pending) {
-			workerCount = len(pending)
+	return false
+}
+
+// plannedPoolRowInfo is the identity a planned fresh pool row of template
+// will carry once created.
+func plannedPoolRowInfo(template string, plan poolSessionCreatePlan) session.Info {
+	agentName := strings.TrimSpace(plan.qualifiedInstance)
+	if agentName == "" {
+		agentName = template
+	}
+	info := session.Info{
+		Title:         agentName,
+		Template:      template,
+		AgentName:     agentName,
+		Alias:         agentName,
+		MetadataState: string(session.StateStartPending),
+	}
+	if plan.slot > 0 {
+		info.PoolSlot = strconv.Itoa(plan.slot)
+	}
+	return info
+}
+
+// poolCreateRef is one planned create of a wave.
+type poolCreateRef struct {
+	pr  *poolRealization
+	idx int
+}
+
+// poolCreateLanes partitions a wave's planned creates into lanes: creates
+// whose identifier lock sets intersect, directly or through other creates,
+// share a lane in wave order, and every other create runs in a lane of its
+// own. Contending creates would serialize on their locks anyway; a lane fixes
+// the order to the serial loop's. A create whose lock set cannot be derived
+// gets its own lane, where the create reports the same error.
+func poolCreateLanes(bp *agentBuildParams, wave []*poolRealization) [][]poolCreateRef {
+	var refs []poolCreateRef
+	for _, pr := range wave {
+		for idx := range pr.items {
+			if pr.items[idx].plan != nil {
+				refs = append(refs, poolCreateRef{pr: pr, idx: idx})
+			}
 		}
-		jobs := make(chan int)
+	}
+	parent := make([]int, len(refs))
+	for i := range parent {
+		parent[i] = i
+	}
+	find := func(i int) int {
+		for parent[i] != i {
+			parent[i] = parent[parent[i]]
+			i = parent[i]
+		}
+		return i
+	}
+	owner := make(map[string]int)
+	for i, ref := range refs {
+		lockIDs, err := plannedPoolCreateLockIdentifiers(bp, ref.pr.cfgAgent, ref.pr.qualifiedName, *ref.pr.items[ref.idx].plan)
+		if err != nil {
+			continue
+		}
+		for _, id := range lockIDs {
+			first, seen := owner[id]
+			if !seen {
+				owner[id] = i
+				continue
+			}
+			// Union toward the earlier root so each lane's root is its first create.
+			a, b := find(first), find(i)
+			if a > b {
+				a, b = b, a
+			}
+			parent[b] = a
+		}
+	}
+	laneOf := make(map[int]int)
+	var lanes [][]poolCreateRef
+	for i, ref := range refs {
+		root := find(i)
+		lane, ok := laneOf[root]
+		if !ok {
+			lane = len(lanes)
+			laneOf[root] = lane
+			lanes = append(lanes, nil)
+		}
+		lanes[lane] = append(lanes[lane], ref)
+	}
+	return lanes
+}
+
+// plannedPoolCreateLockIdentifiers is the lock set the guarded create of plan
+// will take.
+func plannedPoolCreateLockIdentifiers(bp *agentBuildParams, cfgAgent *config.Agent, template string, plan poolSessionCreatePlan) ([]string, error) {
+	resolvedTmuxAlias, err := bp.resolveTmuxAliasForAgent(cfgAgent)
+	if err != nil {
+		return nil, err
+	}
+	resolvedTmuxAlias, err = validateResolvedPoolTmuxAlias(template, resolvedTmuxAlias)
+	if err != nil {
+		return nil, err
+	}
+	_, _, lockIDs, err := poolCreateLockPlan(bp.city, cfgAgent, template, plan.qualifiedInstance, plan.slot, plan.metadata, resolvedTmuxAlias)
+	return lockIDs, err
+}
+
+// executePoolRealizationWave is Phase B (parallel, bounded) for a wave: it
+// materializes every planned create of the wave's pools, lane by lane, on up
+// to poolRealizeParallelism workers, and returns the wave's wall time. The
+// store write and alias-conflict bookkeeping happen here.
+func executePoolRealizationWave(bp *agentBuildParams, wave []*poolRealization, stderr io.Writer) time.Duration {
+	start := bp.realizeNow()
+	lanes := poolCreateLanes(bp, wave)
+	if len(lanes) > 0 {
+		workerCount := poolRealizeParallelism
+		if workerCount > len(lanes) {
+			workerCount = len(lanes)
+		}
+		jobs := make(chan []poolCreateRef)
 		var wg sync.WaitGroup
 		for w := 0; w < workerCount; w++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for idx := range jobs {
-					// Recover per job: a dead worker would leave the
-					// sender blocked on jobs.
-					func() {
-						defer recoverLeg(&items[idx].createErr, "pool "+qualifiedName+" create", stderr)
-						plan := *items[idx].plan
-						info, err := executePlannedPoolSessionBeadCreate(bp, cfgAgent, qualifiedName, plan)
-						if err != nil {
-							items[idx].createErr = err
-							return
-						}
-						items[idx].sessionInfo = info
-					}()
+				for lane := range jobs {
+					for _, ref := range lane {
+						// Recover per create: a dead worker would leave the
+						// sender blocked on jobs.
+						func() {
+							item := &ref.pr.items[ref.idx]
+							defer recoverLeg(&item.createErr, "pool "+ref.pr.qualifiedName+" create", stderr)
+							info, err := executePlannedPoolSessionBeadCreate(bp, ref.pr.cfgAgent, ref.pr.qualifiedName, *item.plan)
+							if err != nil {
+								item.createErr = err
+								return
+							}
+							item.sessionInfo = info
+						}()
+					}
 				}
 			}()
 		}
-		for _, idx := range pending {
-			jobs <- idx
+		for _, lane := range lanes {
+			jobs <- lane
 		}
 		close(jobs)
 		wg.Wait()
 	}
-	stats.create = bp.realizeNow().Sub(segmentStart)
+	return bp.realizeNow().Sub(start)
+}
 
-	// Phase C (serial, fast): finalize results in original request order.
-	// Failed creates release their reserved slot here, at end-of-cycle —
-	// unlike the original serial loop, which freed a failed slot before the
-	// next request was planned, letting a same-tick later request reclaim it.
-	// With Phase A planning all requests up front, that intra-tick reuse no
-	// longer happens: a failed create leaves a slot gap for this cycle and the
-	// slot is reclaimed on the next build tick. The pool's active-session
-	// count converges identically; only the transient slot numbering differs.
-	// Template resolution + installAgentSideEffects (hooks.InstallWithResolver
-	// + autoSP.RouteACP) remain serial pending an audit of their thread-safety.
-	for i := range items {
-		item := &items[i]
+// finalizePoolRealization is Phase C (serial, fast) for one pool's wave items:
+// finalize results in original request order. Failed creates release their
+// reserved slot here, at end-of-wave — so a failed slot is not reclaimed by
+// another request planned in the same wave; it is reclaimed by a later wave or
+// the next build tick. The pool's active-session count converges identically;
+// only the transient slot numbering differs. Template resolution +
+// installAgentSideEffects (hooks.InstallWithResolver + autoSP.RouteACP) remain
+// serial pending an audit of their thread-safety.
+func finalizePoolRealization(bp *agentBuildParams, pr *poolRealization, desired map[string]TemplateParams, stderr io.Writer) {
+	cfgAgent, qualifiedName, stats := pr.cfgAgent, pr.qualifiedName, &pr.stats
+	for i := range pr.items {
+		item := &pr.items[i]
 		if item.skip {
 			continue
 		}
 		if item.plan != nil {
 			if item.createErr != nil {
 				stats.createErrors++
+				pr.failed = true
 				fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (skipping)\n", qualifiedName, item.createErr) //nolint:errcheck
-				delete(usedSlots, item.plan.slot)
+				delete(pr.usedSlots, item.plan.slot)
 				continue
 			}
-			if used[item.sessionInfo.ID] {
+			if pr.used[item.sessionInfo.ID] {
 				continue
 			}
-			used[item.sessionInfo.ID] = true
+			pr.used[item.sessionInfo.ID] = true
 		}
 		// item.sessionInfo is the typed session.Info the create/reuse path returns
 		// directly (W-pool), so the former raw pool-loop projection is gone; the
@@ -4149,16 +4854,26 @@ func realizePoolDesiredSessionsAt(
 		} else {
 			resolveAgent, qualifiedInstance, poolSlot = poolDesiredRequestIdentity(cfgAgent, slot)
 		}
-		// Bind using this item's own per-slot qualifiedInstance, not the base
-		// qualifiedName resolved once above the Phase A/B/C pipeline: the work
-		// dir template expands per-request identity (e.g. {{.AgentBase}}), and
-		// qualifiedName is loop-invariant across every item in this pipeline.
-		// cfgAgent (not resolveAgent) matches the Phase A create-time call
-		// (poolTriggerMetadata via selectOrPlanPoolSessionBead), which also
+		// Bind using this item's own per-slot qualifiedInstance, not the pool's
+		// base qualifiedName: the work dir template expands per-request identity
+		// (e.g. {{.AgentBase}}), and qualifiedName is the same for every item of
+		// the pool. cfgAgent (not resolveAgent) matches the Phase A create-time
+		// call (poolTriggerMetadata via selectOrPlanPoolSessionBead), which also
 		// resolves the work dir off the base agent plus the per-slot name.
 		stats.bindAttempts++
-		segmentStart = bp.realizeNow()
+		segmentStart := bp.realizeNow()
 		bound, err := bindPoolSessionTriggerBead(bp, cfgAgent, qualifiedInstance, sbInfo, item.request)
+		if unnamed, ok := nameOnlyFallback(item.request, err); ok && item.plan == nil {
+			// A reused seat binds unnamed: a live one where it runs, and one
+			// that is not alive in the pool's own directory
+			// (poolTriggerBindWorkDir). A seat this pass created was created
+			// in the work's worktree, so its refusal skips it below.
+			stats.bindErrors++
+			fmt.Fprintf(stderr, "buildDesiredState: pool %q session %s trigger bead %s: %v (binding the seat unnamed)\n", qualifiedName, sbInfo.ID, item.request.WorkBeadID, err) //nolint:errcheck
+			item.request = unnamed
+			stats.bindAttempts++
+			bound, err = bindPoolSessionTriggerBead(bp, cfgAgent, qualifiedInstance, sbInfo, unnamed)
+		}
 		stats.bind += bp.realizeNow().Sub(segmentStart)
 		if err != nil {
 			stats.bindErrors++
@@ -4204,7 +4919,7 @@ func realizePoolDesiredSessionsAt(
 		desired[tp.SessionName] = tp
 		stats.realized++
 	}
-	return stats
+	pr.items = nil
 }
 
 // applyPoolInstanceIdentity gives tp, a non-manual pool row's template, its
@@ -4278,7 +4993,11 @@ func computePoolTriggerBindingPatch(info session.Info, request SessionRequest, w
 	// fresh, or otherwise reusable session that will start in a newly derived
 	// worktree. currently_processing_bead_id is deliberately not required here:
 	// that secondary marker can lag the live process and must not authorize a cwd
-	// metadata rewrite while the process is still running.
+	// metadata rewrite while the process is still running. A parked seat waking
+	// for its pre-assigned work (parkedResumeContinuation) is asleep, but it
+	// resumes its conversation, whose transcript is filed under the dir it ran
+	// in, so it keeps that dir too; where the binding applies, a recorded dir
+	// that cannot host the resume is re-derived (parkedWorkDirKept).
 	if workDir != "" {
 		targetWorkDir := workDir
 		existingWorkDir := strings.TrimSpace(info.WorkDirCanonical)
@@ -4290,7 +5009,7 @@ func computePoolTriggerBindingPatch(info session.Info, request SessionRequest, w
 			request.SessionBeadID == info.ID &&
 			info.State == session.StateActive &&
 			info.WakeMode != "fresh"
-		if existingWorkDir != "" && (oldWorkBeadID == workBeadID || liveResumeContinuation) {
+		if existingWorkDir != "" && (oldWorkBeadID == workBeadID || liveResumeContinuation || parkedResumeContinuation(info, request)) {
 			targetWorkDir = existingWorkDir
 		}
 		if strings.TrimSpace(info.WorkDirCanonical) != targetWorkDir {
@@ -4301,6 +5020,25 @@ func computePoolTriggerBindingPatch(info session.Info, request SessionRequest, w
 		}
 	}
 	return metadata
+}
+
+// poolSeatBindingPatch is the binding of the pool seat info for request over
+// workDir, as legacy's bind writes it and v2's start-candidate binding carries
+// it: computePoolTriggerBindingPatch, except that a seat whose name was
+// refused (SessionRequest.NameRefused) and that records a directory moves to
+// workDir, the pool's own directory. The unnamed request's clear alone keeps
+// the directory the seat's last binding recorded, such as that work's managed
+// worktree, where the seat would start and leave the pool's unbound work
+// (hookClaimUnboundWorkOutsideSeat). A seat that records none starts in the
+// pool's own directory already, as a fresh unnamed seat does, and no workDir
+// keeps the seat where it is: legacy passes none for a live seat
+// (poolTriggerBindWorkDir).
+func poolSeatBindingPatch(info session.Info, request SessionRequest, workDir string) session.MetadataPatch {
+	patch := computePoolTriggerBindingPatch(info, request, workDir)
+	if !request.NameRefused || workDir == "" || preparedStartSessionWorkDir(info) == "" {
+		return patch
+	}
+	return withRederivedWorkDir(patch, info, workDir)
 }
 
 // bindPoolSessionTriggerBead reconciles a pool session bead's trigger/pack/
@@ -4324,11 +5062,28 @@ func bindPoolSessionTriggerBead(bp *agentBuildParams, cfgAgent *config.Agent, qu
 	if info.ID == "" {
 		return info, nil
 	}
-	workDir, err := verifiedPoolTriggerWorkDir(bp, cfgAgent, qualifiedName, request)
+	workDir, err := poolTriggerBindWorkDir(bp, cfgAgent, qualifiedName, info, request)
 	if err != nil {
 		return info, err
 	}
-	patch := computePoolTriggerBindingPatch(info, request, workDir)
+	patch := poolSeatBindingPatch(info, request, workDir)
+	cityPath := ""
+	if bp != nil {
+		cityPath = bp.cityPath
+	}
+	if sameTriggerWorkDirStale(cityPath, info, request, workDir) && !poolSeatAlive(bp, cfgAgent, info) {
+		if bp != nil && bp.stderr != nil {
+			fmt.Fprintf(bp.stderr, "buildDesiredState: pool %q session %s: trigger bead %s runs in its managed worktree %s, not the recorded work dir %s; binding the worktree\n", qualifiedName, info.ID, request.WorkBeadID, workDir, preparedStartSessionWorkDir(info)) //nolint:errcheck // best-effort stderr
+		}
+		patch = withRederivedWorkDir(patch, info, workDir)
+	} else if kept := parkedWorkDirKept(info, request, workDir); kept != "" && bp != nil && !bp.planOnly {
+		if err := parkedWorkDirUsable(bp.city, bp.cityPath, cfgAgent, kept, workDir); err != nil {
+			if bp.stderr != nil {
+				fmt.Fprintf(bp.stderr, "buildDesiredState: pool %q session %s: not resuming in its recorded work dir: %v; binding %s, where it starts fresh\n", qualifiedName, info.ID, err, workDir) //nolint:errcheck // best-effort stderr
+			}
+			patch = withRederivedWorkDir(patch, info, workDir)
+		}
+	}
 	if len(patch) == 0 {
 		return info, nil
 	}
@@ -4348,15 +5103,17 @@ func bindPoolSessionTriggerBead(bp *agentBuildParams, cfgAgent *config.Agent, qu
 	return boundInfo, nil
 }
 
-// bindWriteFailure marks a failed binding write on a managed-worktree
-// request. The verified workspace never reached the session bead, so the
-// stamped binding still names the previous bead's work dir and the caller
-// must skip the item rather than reuse it.
+// bindWriteFailure marks a failed binding write that was to place the seat
+// in a directory (errPoolTriggerBindWriteFailed): a managed-worktree
+// request's verified workspace, or the pool's own directory for a refused
+// name (SessionRequest.NameRefused). The directory never reached the session
+// bead, so the stamped binding still names the previous bead's work dir and
+// the caller must skip the item rather than reuse it.
 func bindWriteFailure(request SessionRequest, err error) error {
-	if request.WorktreeSpec == nil {
+	if request.WorktreeSpec == nil && !request.NameRefused {
 		return err
 	}
-	return fmt.Errorf("%w: binding write failed: %w", errPoolTriggerWorktreeEvidence, err)
+	return fmt.Errorf("%w: %w", errPoolTriggerBindWriteFailed, err)
 }
 
 // namedTriggerRefIsSameStore reports whether a named session's stamped
@@ -4447,6 +5204,25 @@ func bindNamedSessionTriggerBead(store beads.Store, info session.Info, cityName 
 // against whatever work dir its previous binding left behind.
 var errPoolTriggerWorktreeEvidence = errors.New("pool trigger worktree evidence")
 
+// errPoolTriggerBindWriteFailed marks a failed binding write that was to
+// place the seat in a directory (bindWriteFailure). It is
+// errPoolTriggerWorktreeEvidence, so the caller skips the item, but it
+// refuses no evidence, so no unnamed bind retries it (nameOnlyFallback).
+var errPoolTriggerBindWriteFailed = fmt.Errorf("%w: binding write failed", errPoolTriggerWorktreeEvidence)
+
+// nameOnlyFallback returns request unnamed (unnamedPoolRequest) and true when
+// it only names its seat (SessionRequest.NameOnly) and err refused its work's
+// worktree evidence (errPoolTriggerWorktreeEvidence): the custom count still
+// places the seat, which no longer starts in that work's worktree. A failed
+// binding write (errPoolTriggerBindWriteFailed) refuses no evidence: it skips
+// the seat, as it skips a named request's.
+func nameOnlyFallback(request SessionRequest, err error) (SessionRequest, bool) {
+	if !request.NameOnly || !errors.Is(err, errPoolTriggerWorktreeEvidence) || errors.Is(err, errPoolTriggerBindWriteFailed) {
+		return request, false
+	}
+	return unnamedPoolRequest(request), true
+}
+
 // errPlanOnlyEffect refuses an effect attempted with planOnly build params.
 var errPlanOnlyEffect = errors.New("plan-only build params refuse effects")
 
@@ -4462,8 +5238,13 @@ func verifiedPoolTriggerWorkDir(bp *agentBuildParams, cfgAgent *config.Agent, qu
 	if workID == "" || strings.TrimSpace(spec.BeadID) != workID {
 		return "", fmt.Errorf("%w: bead %q does not match request bead %q", errPoolTriggerWorktreeEvidence, spec.BeadID, workID)
 	}
+	// A row read from a relocated class binding is grouped under the city key,
+	// which says where it lives, not who owns it. Its owner is the row's own
+	// gc.root_store_ref, which the spec already carries (worktreeSpecForBead),
+	// so there is no second store to compare; worktree.Verify still proves the
+	// on-disk provenance names that bead and owner.
 	storeRef := strings.TrimSpace(request.WorkStoreRef)
-	if storeRef != "" && canonicalEvidenceStoreRef(spec.StoreRef) != canonicalEvidenceStoreRef(storeRef) {
+	if storeRef != "" && !request.WorkBindingResident && canonicalEvidenceStoreRef(spec.StoreRef) != canonicalEvidenceStoreRef(storeRef) {
 		return "", fmt.Errorf("%w: store %q does not match request store %q", errPoolTriggerWorktreeEvidence, spec.StoreRef, storeRef)
 	}
 	if bp != nil && bp.planOnly {
@@ -4520,8 +5301,13 @@ func canonicalEvidenceStoreRef(storeRef string) string {
 	}
 }
 
+// poolTriggerWorkDir is the directory a seat runs request's work in when that
+// work is bound to no managed worktree: the pool's own configured directory
+// for qualifiedName, routed by pack and workspace (poolWorkDirUnder). A
+// request with no work has none, except a refused name's
+// (SessionRequest.NameRefused): its seat runs in the pool's own directory.
 func poolTriggerWorkDir(bp *agentBuildParams, cfgAgent *config.Agent, qualifiedName string, request SessionRequest) string {
-	if bp == nil || cfgAgent == nil || strings.TrimSpace(request.WorkBeadID) == "" {
+	if bp == nil || cfgAgent == nil || (strings.TrimSpace(request.WorkBeadID) == "" && !request.NameRefused) {
 		return ""
 	}
 	// Pure path computation: this feeds a metadata patch, so it must never
@@ -4536,6 +5322,15 @@ func poolTriggerWorkDir(bp *agentBuildParams, cfgAgent *config.Agent, qualifiedN
 	if err != nil || strings.TrimSpace(base) == "" {
 		return ""
 	}
+	return poolWorkDirUnder(base, request)
+}
+
+// poolWorkDirUnder routes request's work under base, the pool session's
+// configured directory: a pack's work to the pack's directory beside base, and
+// an explicit workspace to its own subdirectory. `gc hook --claim` routes a
+// candidate the same way to tell whether the controller starts that work's
+// session in the claiming seat's directory (hookPoolSeat.unboundWorkDir).
+func poolWorkDirUnder(base string, request SessionRequest) string {
 	if pack := strings.TrimSpace(request.WorkPack); pack != "" {
 		packDir := filepath.Join(filepath.Dir(base), pack)
 		if workspace := packWorkspaceSlug(request); workspace != "" {
@@ -4668,11 +5463,14 @@ func setTemplateEnvIdentity(tp *TemplateParams, identity string) {
 }
 
 // resolveTemplateForSessionBeadInfo resolves the TemplateParams for a session bead
-// from its session.Info. It reads only session_name, the two trigger keys, and
-// pack — all verbatim raw mirrors on session.Info. Its callers hold the Info
-// directly (from the typed snapshot via FindInfoByID, or a single boundary
-// projection at the raw dependency-floor / pool-create seams); the former raw
-// resolveTemplateForSessionBead wrapper was retired in WI-5 W4.
+// from its session.Info. It reads only session_name, the trigger stamp, and
+// pack — all verbatim raw mirrors on session.Info. A stamped row gets only the
+// presence-only demand marker (sessionDemandSpawnEnv), never the trigger id: the
+// stamp is controller-side demand bookkeeping, not the bead the session claims.
+// Its callers hold the Info directly (from the typed snapshot via FindInfoByID,
+// or a single boundary projection at the raw dependency-floor / pool-create
+// seams); the former raw resolveTemplateForSessionBead wrapper was retired in
+// WI-5 W4.
 func resolveTemplateForSessionBeadInfo(
 	bp *agentBuildParams,
 	cfgAgent *config.Agent,
@@ -4686,23 +5484,11 @@ func resolveTemplateForSessionBeadInfo(
 	if err != nil {
 		return tp, err
 	}
-	if triggerID := strings.TrimSpace(info.TriggerBeadID); triggerID != "" {
+	if demand := sessionDemandSpawnEnv(info); demand != nil {
 		if tp.Env == nil {
 			tp.Env = make(map[string]string)
 		}
-		// A POOL-LEVEL marker, presence only: this seat exists because the
-		// controller counted demand. Nothing on the claim path may read the
-		// trigger id to decide what to claim — the pool is pull, and the
-		// controller does not choose the bead — but a seat that drains no_work
-		// is worth telling apart from one started for any other reason, which is
-		// what the divergence diagnostics key on (demand_divergence.go).
-		tp.Env["GC_SPAWN_ORIGIN"] = "demand"
-		tp.Env["GC_TRIGGER_BEAD_ID"] = triggerID
-		tp.Env["GC_TRIGGER_WORK_BEAD_ID"] = triggerID
-		if storeRef := strings.TrimSpace(info.TriggerBeadStoreRef); storeRef != "" {
-			tp.Env["GC_TRIGGER_BEAD_STORE_REF"] = storeRef
-			tp.Env["GC_TRIGGER_WORK_STORE_REF"] = storeRef
-		}
+		maps.Copy(tp.Env, demand)
 		if pack := strings.TrimSpace(info.Pack); pack != "" {
 			tp.Env["GC_PACKER_PACK"] = pack
 		}
@@ -5241,48 +6027,72 @@ func selectOrPlanPoolSessionBead(
 	used map[string]bool,
 	usedSlots map[int]bool,
 ) (session.Info, int, *poolSessionCreatePlan, error) {
+	return selectOrPlanPoolSessionBeadAvoiding(bp, cfgAgent, template, preferred, request, decisionTime, used, usedSlots, nil)
+}
+
+// selectOrPlanPoolSessionBeadAvoiding is selectOrPlanPoolSessionBead that
+// passes over the live seats in elsewhere, by session ID: seats running
+// outside the directory the controller places the request's work in
+// (poolSeatsElsewhere.forRequest). Re-pointing one would not restart it, and
+// its claim leaves work bound to another managed worktree, so the work goes to
+// a fresh session in its own directory. When none can start, work bound to a
+// managed worktree waits (poolSeatRunsElsewhereError), and in a full pool a
+// seat retires so that one can (poolSeatsElsewhere.freeSlot); work bound to
+// none goes to the first seat passed over, whose claim may still take it.
+// Legacy realization alone computes elsewhere: the v2 allocator binds no live
+// row.
+func selectOrPlanPoolSessionBeadAvoiding(
+	bp *agentBuildParams,
+	cfgAgent *config.Agent,
+	template string,
+	preferred *session.Info,
+	request SessionRequest,
+	decisionTime time.Time,
+	used map[string]bool,
+	usedSlots map[int]bool,
+	elsewhere map[string]poolSeatElsewhere,
+) (session.Info, int, *poolSessionCreatePlan, error) {
 	if cfgAgent == nil {
 		cfgAgent = findAgentByTemplate(&config.City{Agents: bp.agents}, template)
 	}
 	if cfgAgent == nil {
 		return session.Info{}, 0, nil, fmt.Errorf("pool template %q has no configured agent", template)
 	}
+	var passed *poolSeatPassedOver
 	// Resume tier: reuse the session that has in-progress work assigned.
 	if preferred != nil && preferred.ID != "" && !used[preferred.ID] && !isFailedCreateSessionInfo(*preferred) {
-		preserveAboveCapacity := poolRequestResumesAssignedWorkInfo(
-			request,
-			bp.assignedWorkBeads,
-			*preferred,
-		)
-		slot := claimPreferredPoolSlotWithConfigInfo(
-			bp.city,
-			cfgAgent,
-			*preferred,
-			preserveAboveCapacity,
-			usedSlots,
-		)
-		if slot == 0 && !cfgAgent.UsesCanonicalSingletonPoolIdentity() {
-			return session.Info{}, 0, nil, fmt.Errorf("pool session %s concrete slot already claimed", preferred.ID)
+		at, runsElsewhere := elsewhere[preferred.ID]
+		if !runsElsewhere {
+			return selectPreferredPoolSessionInfo(bp, cfgAgent, *preferred, request, usedSlots)
 		}
-		if isManualSessionInfoForAgent(*preferred, cfgAgent) {
-			return *preferred, slot, nil, nil
-		}
-		info, err := normalizeNonExpandingPoolSessionInfoForSelection(bp, cfgAgent, *preferred)
-		return info, slot, nil, err
+		passed = &poolSeatPassedOver{info: *preferred, at: at, preferred: true}
 	}
 	if canonical, ok := findReusableCanonicalNonExpandingPoolSessionInfoForRequest(bp, cfgAgent, template, request, decisionTime, used); ok {
-		slot := claimDesiredPoolSlotInfo(bp.city, cfgAgent, canonical, usedSlots)
-		info, err := normalizeNonExpandingPoolSessionInfoForSelection(bp, cfgAgent, canonical)
-		return info, slot, nil, err
+		at, runsElsewhere := elsewhere[canonical.ID]
+		if !runsElsewhere {
+			slot := claimDesiredPoolSlotInfo(bp.city, cfgAgent, canonical, usedSlots)
+			info, err := normalizeNonExpandingPoolSessionInfoForSelection(bp, cfgAgent, canonical)
+			return info, slot, nil, err
+		}
+		if passed == nil {
+			passed = &poolSeatPassedOver{info: canonical, at: at}
+		}
 	}
 	// Reuse an existing active/creating session bead. Skip drained and
-	// closed. Asleep is skipped too, with one carve-out: a
-	// lifecycle=one_shot session whose sleep reason is freeable and which
-	// holds no assigned work is reused through the wake path — see
-	// reusablePoolSessionInfo. Nothing in the reconciler closes orphaned
-	// asleep beads; an earlier version of this comment claimed it did.
+	// closed. Asleep is skipped too, with two carve-outs, each only when the
+	// row holds no assigned work: a lifecycle=one_shot session whose sleep
+	// reason is freeable, and a restart handoff still waiting for its fresh
+	// start, are reused through the wake path — see reusablePoolSessionInfo.
+	// Nothing in the reconciler closes orphaned asleep beads; an earlier
+	// version of this comment claimed it did.
 	for _, candidate := range reusablePoolSessionInfosForRequest(bp, cfgAgent, template, request, decisionTime, used) {
 		if desiredName := strings.TrimSpace(candidate.SessionNameMetadata); desiredName != "" {
+			if at, runsElsewhere := elsewhere[candidate.ID]; runsElsewhere {
+				if passed == nil {
+					passed = &poolSeatPassedOver{info: candidate, at: at}
+				}
+				continue
+			}
 			slot := claimDesiredPoolSlotInfo(bp.city, cfgAgent, candidate, usedSlots)
 			if slot == 0 && !cfgAgent.UsesCanonicalSingletonPoolIdentity() {
 				continue
@@ -5291,23 +6101,79 @@ func selectOrPlanPoolSessionBead(
 			return info, slot, nil, err
 		}
 	}
+	plan, err := planFreshPoolSessionBead(bp, cfgAgent, template, request, usedSlots)
+	if err == nil || passed == nil {
+		return session.Info{}, 0, plan, err
+	}
+	if passed.at.Managed {
+		return session.Info{}, 0, nil, &poolSeatRunsElsewhereError{seat: passed.info, at: passed.at, workID: request.WorkBeadID, cause: err}
+	}
+	if passed.preferred {
+		return selectPreferredPoolSessionInfo(bp, cfgAgent, passed.info, request, usedSlots)
+	}
+	slot := claimDesiredPoolSlotInfo(bp.city, cfgAgent, passed.info, usedSlots)
+	if slot == 0 && !cfgAgent.UsesCanonicalSingletonPoolIdentity() {
+		return session.Info{}, 0, nil, err
+	}
+	info, normErr := normalizeNonExpandingPoolSessionInfoForSelection(bp, cfgAgent, passed.info)
+	return info, slot, nil, normErr
+}
+
+// poolSeatPassedOver is a live seat selectOrPlanPoolSessionBeadAvoiding passed
+// over because it runs elsewhere; preferred reports that it was the session
+// the request names.
+type poolSeatPassedOver struct {
+	info      session.Info
+	at        poolSeatElsewhere
+	preferred bool
+}
+
+// selectPreferredPoolSessionInfo selects the session a request names
+// (SessionBeadID) in its concrete slot, which a resume of work assigned to it
+// keeps even above capacity.
+func selectPreferredPoolSessionInfo(bp *agentBuildParams, cfgAgent *config.Agent, preferred session.Info, request SessionRequest, usedSlots map[int]bool) (session.Info, int, *poolSessionCreatePlan, error) {
+	preserveAboveCapacity := poolRequestResumesAssignedWorkInfo(
+		request,
+		bp.assignedWorkBeads,
+		preferred,
+	)
+	slot := claimPreferredPoolSlotWithConfigInfo(
+		bp.city,
+		cfgAgent,
+		preferred,
+		preserveAboveCapacity,
+		usedSlots,
+	)
+	if slot == 0 && !cfgAgent.UsesCanonicalSingletonPoolIdentity() {
+		return session.Info{}, 0, nil, fmt.Errorf("pool session %s concrete slot already claimed", preferred.ID)
+	}
+	if isManualSessionInfoForAgent(preferred, cfgAgent) {
+		return preferred, slot, nil, nil
+	}
+	info, err := normalizeNonExpandingPoolSessionInfoForSelection(bp, cfgAgent, preferred)
+	return info, slot, nil, err
+}
+
+// planFreshPoolSessionBead reserves a fresh slot for request and returns the
+// create plan, or the reason no fresh session can start this tick.
+func planFreshPoolSessionBead(bp *agentBuildParams, cfgAgent *config.Agent, template string, request SessionRequest, usedSlots map[int]bool) (*poolSessionCreatePlan, error) {
 	if !bp.hasCompleteSessionSnapshot() {
-		return session.Info{}, 0, nil, errPoolSessionCreatePartial
+		return nil, errPoolSessionCreatePartial
 	}
 	slot, err := claimFreshPoolSlotInfo(bp, cfgAgent, usedSlots)
 	if err != nil {
-		return session.Info{}, 0, nil, err
+		return nil, err
 	}
 	_, qualifiedInstance, poolSlot := poolDesiredRequestIdentity(cfgAgent, slot)
 	metadata, err := poolTriggerMetadata(bp, cfgAgent, qualifiedInstance, request)
 	if err != nil {
 		delete(usedSlots, slot)
-		return session.Info{}, 0, nil, err
+		return nil, err
 	}
 
 	if bp.poolScaleCheckPartialTemplates[template] {
 		delete(usedSlots, slot)
-		return session.Info{}, 0, nil, errPoolSessionCreatePartial
+		return nil, errPoolSessionCreatePartial
 	}
 
 	// Provider-health gate: refuse new creates when the registry reports this
@@ -5324,12 +6190,12 @@ func selectOrPlanPoolSessionBead(
 	}
 	if healthy, present := bp.providerHealthSnapshot.check(provName); present && !healthy {
 		delete(usedSlots, slot)
-		return session.Info{}, 0, nil, errPoolSessionCreateProviderRed
+		return nil, errPoolSessionCreateProviderRed
 	}
 
 	if !bp.tryClaimPoolSessionCreate(template) {
 		delete(usedSlots, slot)
-		return session.Info{}, 0, nil, errPoolSessionCreateBudgetExhausted
+		return nil, errPoolSessionCreateBudgetExhausted
 	}
 
 	plan := &poolSessionCreatePlan{
@@ -5342,7 +6208,7 @@ func selectOrPlanPoolSessionBead(
 		spec := *request.WorktreeSpec
 		plan.worktreeSpec = &spec
 	}
-	return session.Info{}, 0, plan, nil
+	return plan, nil
 }
 
 // freshPoolSlotUpperBound returns the highest concrete numbered slot a fresh
@@ -5485,6 +6351,11 @@ func poolAliasCollisionFromInfos(infos []session.Info, alias string) error {
 	return nil
 }
 
+// errPoolSessionNoFreeSlot reports that every concrete slot a pool can hold
+// is taken, so a fresh session waits for one to free. claimFreshPoolSlotInfo
+// returns it wrapped with errPoolSessionNameUnavailable.
+var errPoolSessionNoFreeSlot = errors.New("no free concrete slot")
+
 // claimFreshPoolSlotInfo selects the lowest free in-cap concrete slot for a
 // fresh pool row. Snapshot holders contribute to a local occupied union only:
 // adding them to the shared request-order usedSlots map would let an anonymous
@@ -5517,7 +6388,7 @@ func claimFreshPoolSlotInfo(bp *agentBuildParams, cfgAgent *config.Agent, usedSl
 			if slot, ok := bp.realizeMemo.claimFreshSlot(held, usedSlots, upper, unlimited); ok {
 				return slot, nil
 			}
-			return 0, fmt.Errorf("%w: pool template %q has no free concrete slot", errPoolSessionNameUnavailable, cfgAgent.QualifiedName())
+			return 0, fmt.Errorf("%w: pool template %q has %w", errPoolSessionNameUnavailable, cfgAgent.QualifiedName(), errPoolSessionNoFreeSlot)
 		}
 	}
 	occupied := make(map[int]bool, len(usedSlots))
@@ -5549,7 +6420,7 @@ func claimFreshPoolSlotInfo(bp *agentBuildParams, cfgAgent *config.Agent, usedSl
 		usedSlots[slot] = true
 		return slot, nil
 	}
-	return 0, fmt.Errorf("%w: pool template %q has no free concrete slot", errPoolSessionNameUnavailable, cfgAgent.QualifiedName())
+	return 0, fmt.Errorf("%w: pool template %q has %w", errPoolSessionNameUnavailable, cfgAgent.QualifiedName(), errPoolSessionNoFreeSlot)
 }
 
 func poolTriggerMetadata(bp *agentBuildParams, cfgAgent *config.Agent, qualifiedName string, request SessionRequest) (map[string]string, error) {
@@ -5719,6 +6590,9 @@ type poolCreateView struct {
 	// write. The allocator's effect uses it to tell a panic before the write
 	// from one after it, and to check its context last.
 	beforeWrite func(rowID string) error
+	// segments, when set, times the create's segments for the realize_pools
+	// trace record.
+	segments *poolCreateSegments
 }
 
 // poolCreateViewOf is legacy's view: its build params, unchanged.
@@ -5740,7 +6614,45 @@ func poolCreateViewOf(bp *agentBuildParams) poolCreateView {
 	if bp.sp != nil {
 		v.runtimeOccupied = bp.sp.IsRunning
 	}
+	if bp.realizeProbe != nil {
+		v.segments = &bp.realizeProbe.segments
+	}
 	return v
+}
+
+// poolCreateLockPlan derives what a guarded pool create of qualifiedInstance
+// in slot locks: its create identity, its runtime identifiers and the sorted
+// city lock set. It reads only config and the plan, so a realization can tell
+// which creates contend before running any. resolvedTmuxAlias must already be
+// validated.
+func poolCreateLockPlan(
+	city *config.City,
+	cfgAgent *config.Agent,
+	template string,
+	qualifiedInstance string,
+	slot int,
+	metadata map[string]string,
+	resolvedTmuxAlias string,
+) (poolSessionCreateIdentity, poolSessionIdentifiers, []string, error) {
+	// A transient slot is a rebinding chair, not an occupant identity: its
+	// runtime session_name must step aside from the bare slot (TransientSlot,
+	// consumed in derivePoolSessionName).
+	qualifiedInstance = strings.TrimSpace(qualifiedInstance)
+	identityAgentName := qualifiedInstance
+	if identityAgentName == "" {
+		identityAgentName = template
+	}
+	identity := poolSessionCreateIdentity{
+		AgentName:     identityAgentName,
+		Slot:          slot,
+		Metadata:      metadata,
+		TransientSlot: usesTransientPoolSlotIdentity(cfgAgent),
+	}
+	identifiers, err := derivePoolSessionIdentifiers(city, template, identity, resolvedTmuxAlias)
+	if err != nil {
+		return poolSessionCreateIdentity{}, poolSessionIdentifiers{}, nil, err
+	}
+	return identity, identifiers, poolSessionCreateLockIdentifiers(identifiers, qualifiedInstance, resolvedTmuxAlias), nil
 }
 
 func createPoolSessionBeadWithGuardedAliasUsingLock(
@@ -5755,6 +6667,15 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 	if withLocks == nil {
 		return session.Info{}, fmt.Errorf("creating pool session for %q: identifier locker unavailable", template)
 	}
+	seg := v.segments
+	segStart := seg.mark()
+	lockStart := time.Time{}
+	defer func() {
+		if lockStart.IsZero() {
+			// Refused before the locks: the whole create was pre-lock work.
+			seg.since(poolCreateSegmentPreLock, segStart)
+		}
+	}()
 	if err := v.validateTransport(cfgAgent, qualifiedInstance); err != nil {
 		return session.Info{}, err
 	}
@@ -5767,23 +6688,16 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 		return session.Info{}, err
 	}
 	// A transient slot is a rebinding chair, not an occupant identity. It drives
-	// two decisions here: its runtime session_name must step aside from the bare
-	// slot (TransientSlot, consumed in derivePoolSessionName), and it is never
-	// persisted as an alias (persistAlias below).
-	transientSlot := usesTransientPoolSlotIdentity(cfgAgent)
+	// two decisions: its runtime session_name must step aside from the bare
+	// slot (poolCreateLockPlan), and it is never persisted as an alias
+	// (persistAlias below).
+	identity, identifiers, lockIDs, err := poolCreateLockPlan(v.city, cfgAgent, template, qualifiedInstance, slot, metadata, resolvedTmuxAlias)
+	if err != nil {
+		return session.Info{}, err
+	}
 	qualifiedInstance = strings.TrimSpace(qualifiedInstance)
-	identityAgentName := qualifiedInstance
-	if identityAgentName == "" {
-		identityAgentName = template
-	}
-	identity := poolSessionCreateIdentity{
-		AgentName:     identityAgentName,
-		Slot:          slot,
-		Metadata:      metadata,
-		TransientSlot: transientSlot,
-		InstanceToken: v.instanceToken,
-		BeforeWrite:   v.beforeWrite,
-	}
+	identity.InstanceToken = v.instanceToken
+	identity.BeforeWrite = v.beforeWrite
 	// A transient slot is never reserved as an alias: it is not an identity, so
 	// there is nothing to guard against collision and nothing to persist. The
 	// resolvedTmuxAlias lock lane below is unaffected — that one guards a
@@ -5796,12 +6710,8 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 	// the exclusion still applies and the persistence does not.
 	alias := qualifiedInstance
 	persistAlias := alias
-	if transientSlot {
+	if identity.TransientSlot {
 		persistAlias = ""
-	}
-	identifiers, err := derivePoolSessionIdentifiers(v.city, template, identity, resolvedTmuxAlias)
-	if err != nil {
-		return session.Info{}, err
 	}
 	// A retired bead can leave its runtime occupying the canonical singleton
 	// name. Do not mint a fresh bead on every demand tick while it remains.
@@ -5822,16 +6732,19 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 	if v.store == nil {
 		return createPoolSessionBeadWithIdentifiers(v.store, template, v.city, v.primary, v.primary, v.startedAt(), identity, identifiers)
 	}
-	lockIDs := poolSessionCreateLockIdentifiers(identifiers, alias, resolvedTmuxAlias)
 
 	var info session.Info
+	lockStart = seg.since(poolCreateSegmentPreLock, segStart)
 	lockErr := withLocks(v.cityPath, lockIDs, func() error {
+		lockedStart := seg.since(poolCreateSegmentLockWait, lockStart)
 		createIdentity := identity
+		createIdentity.Segments = seg
 		// The exact identifier locks fence compliant creators across every store,
 		// but the pre-lock planning census is not current enough to prove absence.
 		// Re-read the full session topology under the lock. Any partial leg makes
 		// both alias and runtime-name answers unprovable, so fail before mutation.
 		availabilityInfos, availabilityErr := freshPoolAvailabilityInfos(v)
+		lockedStart = seg.since(poolCreateSegmentCensus, lockedStart)
 		if availabilityErr != nil {
 			return fmt.Errorf("checking locked pool availability for template %q: %w", template, availabilityErr)
 		}
@@ -5840,10 +6753,11 @@ func createPoolSessionBeadWithGuardedAliasUsingLock(
 			// the pool bead is created without a public alias and sync records
 			// pool_alias_conflict. An unanswerable reservation query is different:
 			// it is not proof of a collision and must fail the entire create closed.
-			aliasErr := session.EnsureAliasAvailableWithConfig(v.store, v.city, alias, "")
+			aliasErr := session.EnsureAliasAvailableWithConfig(beads.SessionStore{Store: v.store}, v.city, alias, "")
 			if aliasErr == nil {
 				aliasErr = poolAliasCollisionFromInfos(availabilityInfos, alias)
 			}
+			seg.since(poolCreateSegmentAlias, lockedStart)
 			switch {
 			case aliasErr == nil:
 				createIdentity.Alias = persistAlias
@@ -6088,7 +7002,7 @@ func stampRunSessionIdentity(cfg *config.City, workBeads []beads.Bead, workStore
 			patch[beadmeta.SessionNameMetadataKey] = sessionName
 		}
 		if workDir != "" && strings.TrimSpace(wb.Metadata[beadmeta.WorkDirMetadataKey]) != workDir &&
-			(!sbInfo.PoolManaged || workDirStampHasOwnershipEvidence(wb.Metadata, workDir)) &&
+			(!isPoolManagedSessionInfo(sbInfo) || workDirStampHasOwnershipEvidence(wb.Metadata, workDir)) &&
 			!workDirStampWouldClobberEvidence(cfg, wb.Metadata, workDir) {
 			patch[beadmeta.WorkDirMetadataKey] = workDir
 		}
@@ -6102,7 +7016,7 @@ func stampRunSessionIdentity(cfg *config.City, workBeads []beads.Bead, workStore
 		// workBeads and route-time stamping skips it for pool agents. The
 		// dashboard's root-only snapshot reads the root's own metadata, so a
 		// worked step back-fills its root via gc.root_bead_id. (#2843)
-		stampRunRootFromStep(cfg, store, wb, sessionName, workDir, !sbInfo.PoolManaged, stampedRoots, stderr)
+		stampRunRootFromStep(cfg, store, wb, sessionName, workDir, !isPoolManagedSessionInfo(sbInfo), stampedRoots, stderr)
 	}
 }
 
