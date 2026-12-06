@@ -551,10 +551,10 @@ const (
 	// for itself, and the two lanes must not clobber each other's value.
 	//
 	// A stale stamp is dangerous for the same reason a stale session-affinity
-	// key is (see SessionAffinityMetadataKeys): a session that has released its
-	// work would otherwise keep naming a bead it no longer owns, and the next
-	// step to ask `gc hook current` would close somebody else's bead. Every path
-	// that takes work off a session clears it.
+	// key is (see SessionAffinityMetadataKeys): a step that asks `gc hook
+	// current` would close a bead the session no longer owns. gc clears it on
+	// every path by which gc takes work off a session; a hand-off through bd
+	// clears nothing, so its ownership readers check it against the bead.
 	CurrentClaimBeadIDMetadataKey = "current_claim_bead_id"
 )
 

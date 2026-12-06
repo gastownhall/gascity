@@ -63,14 +63,28 @@ func liveClaimVetoApplies(cityPath string, cfg *config.City, info sessionpkg.Inf
 //
 // It reads the session bead's current_claim_bead_id LIVE (not the tick
 // snapshot, not the cache), then reads that work bead LIVE through the same
-// residency legs the assigned-work guards use. The claim is held when the
-// work bead exists and is not closed, unless the bead itself says the claim is
-// gone:
+// residency legs the assigned-work guards use. The claim is held while the
+// work bead exists and its own record does not say the claim has left the
+// session (claimLeftReason): it is not closed, not released back to the
+// queue, not claimed by another session since, and not assigned to an
+// identity that is none of the session's own.
 //
-//   - it was released back to the queue (status open, no assignee), or
-//   - another session claimed it since (gc.session_id names a different
-//     session) — the stale-stamp fence for a release path that could not clear
-//     this session's stamp.
+// The stamp is judged here, when it is read, rather than cleared when the
+// claim leaves the session, because a claim can leave through a write gc never
+// sees. A worker hands its bead on with `gc bd update <bead> --status=open
+// --assignee=<other>`, which passes through to bd, and bd knows nothing of
+// sessions: neither this stamp nor the bead's gc.session_id moves, and only
+// the assignee says the bead is someone else's now. gc's own release paths do
+// clear the stamp (clearSessionCurrentClaim), but no writer can clear it for a
+// write it does not make. The work bead is the record of who holds it, and the
+// stamp only points at it, so a reader that acts on ownership checks the
+// pointer against the bead. `gc hook current` judges the stamp the same way
+// (doHookCurrent).
+//
+// The assignee is compared with every form the session answers to, as the
+// caller saw the session (info) and as its bead reads now (claimOwnAssignees).
+// A form left out would read the session's own claim as handed off, and a
+// demand drain would then stop a session that is working.
 //
 // Any read error reports the claim as held (owns=true with the error): a
 // transient store failure must never be the reason a working session dies.
@@ -118,22 +132,101 @@ func sessionOwnsLiveClaim(
 	if err != nil {
 		return true, claimID, fmt.Errorf("reading claimed bead %s: %w", claimID, err)
 	}
-	held := claimedWorkStillHeldBy(work, info.ID)
-	return held, claimID, nil
+	own := claimOwnAssignees(info, cfg)
+	own = append(own, claimOwnAssignees(sessionInfoFromBead(sessionBead), cfg)...)
+	return claimedWorkStillHeldBy(work, info.ID, own), claimID, nil
 }
 
-// claimedWorkStillHeldBy is the per-bead half of sessionOwnsLiveClaim.
-func claimedWorkStillHeldBy(work beads.Bead, sessionID string) bool {
-	if work.Status == "closed" {
-		return false
+// claimedWorkStillHeldBy is the per-bead half of sessionOwnsLiveClaim: whether
+// work, the bead sessionID claimed, is still that session's claim. own lists
+// the assignees the session answers to (claimOwnAssignees).
+func claimedWorkStillHeldBy(work beads.Bead, sessionID string, own []string) bool {
+	return claimLeftReason(work, sessionID, own) == ""
+}
+
+// claimLeftReason says why work, a bead sessionID claimed, is no longer that
+// session's claim, or returns "" while it still is. The bead's own record
+// decides: the claim ended (claimEndedReason), or the bead is assigned to an
+// identity that is none of the session's own. That second case is a hand-off,
+// which leaves the bead's status and gc.session_id as they were.
+//
+// own lists the assignees the session answers to (claimOwnAssignees); the
+// session's bead id is one of them whether or not own names it. An assignee is
+// matched whole and after trimming. In progress with no assignee is still the
+// session's claim.
+func claimLeftReason(work beads.Bead, sessionID string, own []string) string {
+	if why := claimEndedReason(work, sessionID); why != "" {
+		return why
 	}
-	if work.Status == "open" && strings.TrimSpace(work.Assignee) == "" {
-		return false
+	if assignee := strings.TrimSpace(work.Assignee); assignee != "" && assignee != sessionID && !hookClaimHasIdentity(assignee, own) {
+		return fmt.Sprintf("it is assigned to %s, which is none of this session's identities", assignee)
 	}
+	return ""
+}
+
+// claimEndedReason says why work, a bead sessionID claimed, is no longer that
+// session's claim by its status and gc.session_id alone, or returns "":
+//
+//   - it is closed;
+//   - it was released back to the queue (status open, no assignee);
+//   - another session claimed it since (gc.session_id names a different
+//     session: claimTakenReason), the stale-stamp fence for a release path
+//     that could not clear this session's stamp.
+//
+// It does not judge the assignee, so a bead handed to another identity has not
+// ended here (claimLeftReason judges that). A reader that cannot name every
+// form the session answers to, as in-session `gc sling` cannot
+// (collectSlingInheritClaims), asks only this.
+func claimEndedReason(work beads.Bead, sessionID string) string {
+	switch {
+	case work.Status == "closed":
+		return "it is closed"
+	case work.Status == "open" && strings.TrimSpace(work.Assignee) == "":
+		return "it was released to the queue (open, with no assignee)"
+	}
+	return claimTakenReason(work, sessionID)
+}
+
+// claimTakenReason says why work, a bead sessionID claimed, has been claimed
+// by another session since: its gc.session_id names a different session. It
+// returns "" while gc.session_id names sessionID or no session. It holds
+// whatever the bead's status, so it also tells a closed claim the session
+// finished itself from one it handed on, whose new holder claimed and closed
+// it (doHookCurrent).
+func claimTakenReason(work beads.Bead, sessionID string) string {
 	if owner := strings.TrimSpace(work.Metadata[beadmeta.SessionIDMetadataKey]); owner != "" && owner != sessionID {
-		return false
+		return fmt.Sprintf("session %s has claimed it since (its gc.session_id)", owner)
 	}
-	return true
+	return ""
+}
+
+// claimOwnAssignees lists every assignee a claim of info's session can carry:
+// its bead id, its session name (as recorded and as Info derives it), its alias
+// and the aliases it had, its configured named identity, its agent name, its
+// template as recorded and as config names that agent now, and every identity
+// the assigned-work guards match (sessionAssignmentIdentifiersForConfigInfo),
+// each with the legacy workflow-control spelling of a control-dispatcher name
+// (hookClaimIdentityCandidates). cfg may be nil; the forms config supplies are
+// then left out.
+//
+// It is wide on purpose, wider than the identities `gc hook --claim` adopts
+// work under: a claim can carry a form an earlier build recorded (the pool
+// template name, before the claim was recorded under the session's bead id) or
+// that the session had before a rename, and a form left out here reads the
+// session's own claim as handed off. The cost runs the other way: a bead
+// handed to one of these forms (the template's own name, say) still reads as
+// the session's.
+func claimOwnAssignees(info sessionpkg.Info, cfg *config.City) []string {
+	values := []string{info.ID, info.SessionNameMetadata, info.SessionName, info.Alias}
+	values = append(values, info.AliasHistory...)
+	values = append(values, info.ConfiguredNamedIdentity, info.AgentName, info.Template)
+	if agent := sessionAgentConfigInfo(cfg, info); agent != nil {
+		values = append(values, agent.QualifiedName())
+	}
+	if cfg != nil {
+		values = append(values, sessionAssignmentIdentifiersForConfigInfo(info, cfg)...)
+	}
+	return hookClaimIdentityCandidates(values...)
 }
 
 // liveBeadRead reads one bead through the store's authoritative live handle,
