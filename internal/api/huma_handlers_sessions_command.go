@@ -170,9 +170,10 @@ func (s *Server) acceptSessionCreate(ctx context.Context, input *SessionCreateIn
 	}
 	extraMeta := sessionTemplateOverridesMetadata(body.Options, body.Message)
 	extraMeta = agentSessionCreateMetadata(extraMeta, workDirQualifiedName)
-	// The client's keys land with the create, before the controller can see
-	// the row.
+	// The client's keys and project_id land with the create, before the
+	// controller can see the row.
 	extraMeta = withClientMetadata(extraMeta, body.Metadata)
+	extraMeta = withSessionCreateMetadata(extraMeta, body.ProjectID, nil)
 	mcpServers, err := s.sessionMCPServers(template, resolved.Name, workDirQualifiedName, workDir, transport, kind, nil)
 	if err != nil {
 		return nil, apierr.Internal.Msg(err.Error())
@@ -262,7 +263,6 @@ func (s *Server) acceptSessionCreate(ctx context.Context, input *SessionCreateIn
 		resp := sessionToResponse(info, s.state.Config())
 		resp.Kind = "agent"
 		s.emitSessionCreateSucceeded(reqID, resp)
-		s.persistSessionMeta(store, info.ID, body.ProjectID, nil)
 		if !waitForCommandable {
 			s.state.Enqueue(reconcilekey.Session(info.ID))
 		}
@@ -362,8 +362,10 @@ func (s *Server) humaCreateProviderSession(_ context.Context, store beads.Sessio
 		extraMeta = make(map[string]string)
 	}
 	extraMeta["session_origin"] = "manual"
-	// The client's keys land with the create.
+	// The client's keys, the resolved options and project_id land with the
+	// create.
 	extraMeta = withClientMetadata(extraMeta, body.Metadata)
+	extraMeta = withSessionCreateMetadata(extraMeta, body.ProjectID, optMeta)
 	if transport == "acp" {
 		extraMeta, err = session.WithStoredMCPMetadata(extraMeta, mcpIdentity, mcpServers)
 		if err != nil {
@@ -415,7 +417,6 @@ func (s *Server) humaCreateProviderSession(_ context.Context, store beads.Sessio
 		resp := sessionToResponse(info, s.state.Config())
 		asProviderSession(&resp)
 		s.emitSessionCreateSucceeded(reqID, resp)
-		s.persistSessionMeta(store, info.ID, body.ProjectID, optMeta)
 		titleProvider := s.resolveTitleProvider()
 		MaybeGenerateTitleAsync(store, info.ID, body.Title, body.Message, titleProvider, info.WorkDir, func(format string, args ...any) {
 			fmt.Fprintf(os.Stderr, "session %s: "+format+"\n", append([]any{info.ID}, args...)...)
