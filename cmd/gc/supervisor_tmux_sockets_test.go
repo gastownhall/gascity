@@ -241,7 +241,7 @@ func systemdInstallReaching(t *testing.T, installed, next string, reachable bool
 	supervisorLingerEnabled = func(string) bool { return true }
 
 	var stdout, stderr bytes.Buffer
-	code := installSupervisorService("linux", tmuxServiceData(os.Getenv("GC_HOME"), next), &stdout, &stderr)
+	code := installSupervisorService("linux", supervisorRefreshPolicy{}, tmuxServiceData(os.Getenv("GC_HOME"), next), &stdout, &stderr)
 	got, err := os.ReadFile(path)
 	unchanged := installed == "" && errors.Is(err, os.ErrNotExist) || err == nil && string(got) == installed
 	return code, stderr.String(), calls, unchanged
@@ -479,7 +479,7 @@ func launchdInstall(t *testing.T, next string) (int, string, []string, bool) {
 		return nil
 	}
 	var stdout, stderr bytes.Buffer
-	code := installSupervisorService("darwin", tmuxServiceData(os.Getenv("GC_HOME"), next), &stdout, &stderr)
+	code := installSupervisorService("darwin", supervisorRefreshPolicy{}, tmuxServiceData(os.Getenv("GC_HOME"), next), &stdout, &stderr)
 	got, err := os.ReadFile(path)
 	return code, stderr.String(), calls, err == nil && string(got) == installed
 }

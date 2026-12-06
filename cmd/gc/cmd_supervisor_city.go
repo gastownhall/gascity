@@ -477,7 +477,10 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 
 	fmt.Fprintf(stdout, "Registered city '%s' (%s)\n", entry.EffectiveName(), entry.Path) //nolint:errcheck // best-effort stdout
 
-	if ensureSupervisorRunningHook(stdout, stderr) != 0 {
+	// gc init and gc register gate cross-city impact with their own prompt;
+	// only the start verbs carry --allow-supervisor-restart.
+	refreshPolicy := newSupervisorRefreshPolicy(cityPath, commandName, !promptOnImpact && allowSupervisorRestart)
+	if ensureSupervisorRunningHook(refreshPolicy, stdout, stderr) != 0 {
 		keepRegisteredCity(entry, stderr, commandName, "supervisor did not start")
 		return 1
 	}
@@ -490,7 +493,7 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 		for supervisorAliveHook() != 0 && time.Now().Before(deadline) {
 			time.Sleep(250 * time.Millisecond)
 		}
-		if ensureSupervisorRunningHook(stdout, stderr) != 0 {
+		if ensureSupervisorRunningHook(refreshPolicy, stdout, stderr) != 0 {
 			keepRegisteredCity(entry, stderr, commandName, "supervisor did not start after retry")
 			return 1
 		}
