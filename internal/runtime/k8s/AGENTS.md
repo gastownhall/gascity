@@ -50,7 +50,8 @@ or a completeness claim lists directly.
 - **A cache-served negative is confirmed.** When the cached answer is not
   positive for the caller (no pod, or no running pod for the sites that need
   one), one direct list decides before the caller acts. A failed confirming
-  list is `ErrRuntimeUnavailable`, never absence.
+  list is an error, never absence (wrapped in `ErrRuntimeUnavailable` at the
+  two observation sites).
 - **An unusable informer falls back, counted.** Not synced, initial sync failed
   or stopped each read directly, increment `fallbackCounts()[reason]`, and log
   the reason once to the provider's stderr writer.
