@@ -43,6 +43,7 @@ func TestDesiredRigDoltConfigStateKeepsInheritedWhenTargetMirrorsCity(t *testing
 		DoltHost:       "192.168.4.230",
 		DoltPort:       "3308",
 		DoltUser:       "root",
+		DoltMode:       "server",
 	}
 
 	t.Run("matching target stays inherited and preserves user", func(t *testing.T) {
@@ -61,6 +62,9 @@ func TestDesiredRigDoltConfigStateKeepsInheritedWhenTargetMirrorsCity(t *testing
 		if got.DoltHost != "192.168.4.230" || got.DoltPort != "3308" {
 			t.Fatalf("endpoint = %s:%s, want 192.168.4.230:3308", got.DoltHost, got.DoltPort)
 		}
+		if got.DoltMode != "server" {
+			t.Fatalf("DoltMode = %q, want %q (mirror must stay server-backed like the explicit path)", got.DoltMode, "server")
+		}
 	})
 
 	t.Run("genuinely different target stays explicit", func(t *testing.T) {
@@ -75,6 +79,9 @@ func TestDesiredRigDoltConfigStateKeepsInheritedWhenTargetMirrorsCity(t *testing
 		}
 		if got.DoltHost != "10.0.0.9" || got.DoltPort != "3309" {
 			t.Fatalf("endpoint = %s:%s, want 10.0.0.9:3309", got.DoltHost, got.DoltPort)
+		}
+		if got.DoltMode != "server" {
+			t.Fatalf("DoltMode = %q, want %q", got.DoltMode, "server")
 		}
 	})
 }
