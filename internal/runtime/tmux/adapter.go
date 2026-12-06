@@ -2137,6 +2137,11 @@ func startupDeadSessionError(ops startOps, name string) error {
 	if signal == "" && status == strconv.Itoa(runtime.ExitCodeTempFail) {
 		return &runtime.CapacityError{ExitCode: runtime.ExitCodeTempFail, Source: runtime.CapacitySourceExitStatus, Err: died}
 	}
+	// A clean exit with ExitCodeStartPostponed is the launcher postponing only
+	// this session's start.
+	if signal == "" && status == strconv.Itoa(runtime.ExitCodeStartPostponed) {
+		return &runtime.StartPostponedError{ExitCode: runtime.ExitCodeStartPostponed, Err: died}
+	}
 	return died
 }
 

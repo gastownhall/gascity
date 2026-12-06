@@ -118,3 +118,34 @@ func TestCapacityErrorIsNotServerDegraded(t *testing.T) {
 		t.Fatalf("error = %v matches ErrServerDegraded; the failed start would not be cleaned up", err)
 	}
 }
+
+// A launcher that exits 81 during startup postpones only its own session.
+// The error is a typed postponement that still is the startup death it has
+// always been, never capacity, and a signal-ended pane never postpones.
+func TestStartupDeadSessionError_Exit81IsPostponed(t *testing.T) {
+	ops := deadPaneOps("waiting for the workspace lease", "81", "")
+
+	err := startupDeadSessionError(ops, "worker")
+
+	if !runtime.IsStartPostponed(err) || runtime.IsProviderCapacity(err) {
+		t.Fatalf("error = %v, want a postponement that is not capacity", err)
+	}
+	var postponed *runtime.StartPostponedError
+	if !errors.As(err, &postponed) || postponed.ExitCode != runtime.ExitCodeStartPostponed {
+		t.Fatalf("StartPostponedError = %+v, want ExitCode 81", postponed)
+	}
+	if !errors.Is(err, runtime.ErrSessionDiedDuringStartup) {
+		t.Fatalf("error = %v, want it to remain ErrSessionDiedDuringStartup", err)
+	}
+	if !strings.Contains(err.Error(), "waiting for the workspace lease") {
+		t.Fatalf("error = %v, want the pane diagnostic preserved", err)
+	}
+	if countCalls(ops, "recordStartCrash") != 1 {
+		t.Fatalf("calls = %+v, want one durable crash record", ops.calls)
+	}
+
+	signaled := startupDeadSessionError(deadPaneOps("killed", "81", "15"), "worker")
+	if runtime.IsStartPostponed(signaled) || !errors.Is(signaled, runtime.ErrSessionDiedDuringStartup) {
+		t.Fatalf("signaled error = %v, want a plain startup death", signaled)
+	}
+}
