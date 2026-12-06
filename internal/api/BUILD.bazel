@@ -300,6 +300,7 @@ go_test(
         "bead_owner_legs_reference_test.go",
         "bead_reopen_lease_test.go",
         "beads_ready_cross_store_test.go",
+        "beads_ready_input_admission_test.go",
         "blocked_request_wait_test.go",
         "blocking_test.go",
         "blocking_validation_test.go",

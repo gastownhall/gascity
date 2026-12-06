@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"slices"
 
@@ -151,13 +152,13 @@ func readyRead(q beads.ReadyQuery) legRead {
 
 // readReadyCandidates reads the ready arm: each leg asked with the pushed
 // predicates and, where it is exact, a pushed limit.
-func readReadyCandidates(ctx context.Context, legs []Leg, c compiled, cs *crossStore) ([]beads.Bead, map[string]int, error) {
+func readReadyCandidates(ctx context.Context, legs []Leg, c compiled, cs *crossStore, admission *InputAdmission) ([]beads.Bead, map[string]int, error) {
 	plain := readyRead(beads.ReadyQuery{TierMode: beads.FederatedReadTier})
 	q := readyReadQuery(c)
 	order, bounded := boundedOrder(c)
 	switch {
 	case bounded:
-		return readNarrowed(ctx, legs, c, boundedRead(c, q, order, cs), plain)
+		return readNarrowed(ctx, legs, c, boundedRead(c, q, order, cs, admission), plain)
 	case predicatesPushed(q):
 		return readNarrowed(ctx, legs, c, readyRead(q), plain)
 	default:
@@ -208,10 +209,11 @@ func readNarrowed(ctx context.Context, legs []Leg, c compiled, narrowed, plain l
 // set.
 //
 // On a split city a row a cross-store blocker holds is not a row in hand either
-// (crossstore.go), so it does not count toward the limit: a leg whose top rows
-// are held widens its own cut, step by step, until enough of its rows can be
-// served, and no leg's whole ready set is re-read for it.
-func boundedRead(c compiled, q beads.ReadyQuery, order beads.ReadyOrder, cs *crossStore) legRead {
+// (crossstore.go), and on every city neither is a row its workflow's input
+// withholds (InputAdmission), so neither counts toward the limit: a leg whose
+// top rows are held widens its own cut, step by step, until enough of its rows
+// can be served, and no leg's whole ready set is re-read for it.
+func boundedRead(c compiled, q beads.ReadyQuery, order beads.ReadyOrder, cs *crossStore, admission *InputAdmission) legRead {
 	limit := c.query.Limit
 	return func(ctx context.Context, leg Leg) legResult {
 		want := limit + boundedSlack
@@ -231,20 +233,21 @@ func boundedRead(c compiled, q beads.ReadyQuery, order beads.ReadyOrder, cs *cro
 					usable = append(usable, b)
 				}
 			}
-			kept := len(usable)
-			if cs != nil && kept >= limit {
-				blocked, err := cs.blockedRows(ctx, cs.legIndex(leg.Store), usable)
+			if len(usable) >= limit {
+				var blocked map[string]bool
+				if cs != nil {
+					blocked, err = cs.blockedRows(ctx, cs.legIndex(leg.Store), usable)
+					if err != nil {
+						return legResult{err: err}
+					}
+				}
+				served, err := admittedRows(ctx, admission, usable, blocked, limit)
 				if err != nil {
 					return legResult{err: err}
 				}
-				for _, b := range usable {
-					if blocked[b.ID] {
-						kept--
-					}
+				if served >= limit {
+					return legResult{rows: rows}
 				}
-			}
-			if kept >= limit {
-				return legResult{rows: rows}
 			}
 			if err := ctx.Err(); err != nil {
 				return legResult{err: err}
@@ -252,6 +255,29 @@ func boundedRead(c compiled, q beads.ReadyQuery, order beads.ReadyOrder, cs *cro
 			want *= 4
 		}
 	}
+}
+
+// admittedRows counts the rows of usable, in order, that neither blocked holds
+// nor admission withholds, judging only until limit of them are counted, so a
+// row past the cut is never read for its input.
+func admittedRows(ctx context.Context, admission *InputAdmission, usable []beads.Bead, blocked map[string]bool, limit int) (int, error) {
+	served := 0
+	for _, b := range usable {
+		if served >= limit {
+			break
+		}
+		if blocked[b.ID] {
+			continue
+		}
+		verdict, err := admission.Judge(ctx, b)
+		if err != nil {
+			return served, fmt.Errorf("judging the workflow input of %s: %w", b.ID, err)
+		}
+		if !verdict.Withheld {
+			served++
+		}
+	}
+	return served, nil
 }
 
 // narrowedAnswerIsExact reports whether a narrowed read's answer is the plain

@@ -677,6 +677,26 @@ func (s *Server) humaHandleBeadReady(ctx context.Context, input *BeadReadyInput)
 			legs[i].rows = gated
 		}
 	}
+	// Every city's rows are then judged for workflow input
+	// (readywork.InputAdmission): a native step reaches its input only through
+	// its root, so its own edges cannot tell that input is held. A held step
+	// is not served. One whose input could not be judged is not served
+	// either, and the response says it is short.
+	admission := readywork.NewInputAdmission(federated, time.Now)
+	for i := range legs {
+		kept := legs[i].rows[:0:0]
+		for _, row := range legs[i].rows {
+			verdict, err := admission.Judge(ctx, row)
+			if err != nil {
+				pa.record(legs[i].leg.Label, fmt.Errorf("workflow input of %s: %w", row.ID, err))
+				continue
+			}
+			if !verdict.Withheld {
+				kept = append(kept, row)
+			}
+		}
+		legs[i].rows = kept
+	}
 	var all []beads.Bead
 	seen := make(map[string]bool)
 	for _, l := range legs {

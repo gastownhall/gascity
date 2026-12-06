@@ -26,6 +26,7 @@ import (
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/opjournal"
 	"github.com/gastownhall/gascity/internal/pathutil"
+	"github.com/gastownhall/gascity/internal/readywork"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/worktree"
@@ -274,6 +275,11 @@ type hookClaimOps struct {
 	// ProveInputAbsent proves workflow input ids absent from every store of
 	// the city. Nil proves nothing, so no input is ever read as purged.
 	ProveInputAbsent workflowInputAbsenceProver
+	// InputAdmission opens the read-only judge of a candidate's workflow
+	// input (readywork.InputAdmission) over the stores this invocation claims
+	// from. Each claim tier opens one and consults it pre-CAS, so a step whose
+	// input is held is skipped rather than claimed. Nil judges nothing.
+	InputAdmission hookInputAdmissionFunc
 	// EmitClaimRejected publishes a bead.claim_rejected event when a claim is
 	// lost to a different live claimant (ADR-0009). Best-effort.
 	EmitClaimRejected hookEmitClaimRejectedFunc
@@ -421,6 +427,7 @@ type (
 	hookDrainPendingFunc          func(sessionID string) (bool, error)
 	hookInputVerdictFunc          func(ctx context.Context, dir string, env []string, candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error)
 	hookRetireWorkflowFunc        func(ctx context.Context, dir string, env []string, verdict workflowInputVerdict) error
+	hookInputAdmissionFunc        func(ctx context.Context, dir string, env []string) *readywork.InputAdmission
 	hookEmitClaimRejectedFunc     func(beadID, existingClaimant, attemptedClaimant string)
 	hookResolveWorkBranchFunc     func(tree hookClaimWorkTree) string
 	hookResolveSessionWorkDirFunc func(sessionID string) string
@@ -698,6 +705,9 @@ func (ops *hookClaimOps) applyDefaults() {
 	if ops.InputVerdict == nil {
 		ops.InputVerdict = hookInputDoneWithBdStore
 	}
+	if ops.InputAdmission == nil {
+		ops.InputAdmission = hookInputAdmissionWithBdStore
+	}
 	if ops.RetireWorkflow == nil {
 		ops.RetireWorkflow = hookRetireWorkflowWithBdStore
 	}
@@ -955,6 +965,7 @@ func refuseExpiredHookClaimWindow(candidateID string, ops hookClaimOps, stderr i
 func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stdout, stderr io.Writer) hookClaimResult {
 	ctx, cancel := ops.claimMutationContext()
 	defer cancel()
+	admission := ops.inputAdmission(ctx, dir, opts.Env)
 	claimsErrored := false
 	now := ops.nowOrWallClock()
 	for _, candidate := range candidates {
@@ -983,6 +994,10 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		// existing assignee exactly.
 		claimActor := strings.TrimSpace(candidate.Assignee)
 		if hookClaimWorkflowStop(ctx, candidate, claimActor, opts, ops, dir, stderr) {
+			continue
+		}
+		if withheld, errored := hookClaimInputWithheld(ctx, admission, candidate, stderr); withheld {
+			claimsErrored = claimsErrored || errored
 			continue
 		}
 		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, claimActor)
@@ -1120,6 +1135,7 @@ func hookClaimBeadIsElsewhere(err error) bool {
 func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOptions, ops hookClaimOps, dir string, stdout, stderr io.Writer) hookClaimResult {
 	ctx, cancel := ops.claimMutationContext()
 	defer cancel()
+	admission := ops.inputAdmission(ctx, dir, opts.Env)
 	claimsErrored := false
 	now := ops.nowOrWallClock()
 	seatManaged := sync.OnceValue(func() bool {
@@ -1188,6 +1204,13 @@ func claimFirstEligibleHookCandidate(candidates []beads.Bead, opts hookClaimOpti
 		// failed or canceled root stays ready. This gate is what keeps it from
 		// minting a new obligation.
 		if hookClaimWorkflowStop(ctx, candidate, opts.Assignee, opts, ops, dir, stderr) {
+			continue
+		}
+		// Nor does either know a step's workflow input is held: the step
+		// reaches its input only through its root's metadata. A held input
+		// withholds the step until the hold lifts.
+		if withheld, errored := hookClaimInputWithheld(ctx, admission, candidate, stderr); withheld {
+			claimsErrored = claimsErrored || errored
 			continue
 		}
 		claimed, ok, err := ops.Claim(ctx, dir, opts.Env, candidate.ID, opts.Assignee)
@@ -1400,6 +1423,35 @@ func hookClaimWorkflowStop(ctx context.Context, candidate beads.Bead, actor stri
 	}
 	fmt.Fprintf(stderr, "gc hook --claim: closed %s as %s: %s\n", candidate.ID, stop.Outcome(), reason) //nolint:errcheck
 	return true
+}
+
+// inputAdmission opens the tier's workflow-input judge, or nil (which admits
+// every candidate) when no InputAdmission seam is installed. One judge serves
+// one tier, so its per-root reads are shared by that tier's candidates.
+func (ops hookClaimOps) inputAdmission(ctx context.Context, dir string, env []string) *readywork.InputAdmission {
+	if ops.InputAdmission == nil {
+		return nil
+	}
+	return ops.InputAdmission(ctx, dir, env)
+}
+
+// hookClaimInputWithheld is the claim-time input gate. It reports whether
+// candidate must be skipped because its workflow's input is held
+// (readywork.InputAdmission), naming the root, member and reason on stderr.
+// A candidate whose input could not be judged is skipped too, as errored:
+// claiming it would hand out a step whose input may be held, and the caller's
+// claimsErrored keeps the skip from reading as an idle store.
+func hookClaimInputWithheld(ctx context.Context, admission *readywork.InputAdmission, candidate beads.Bead, stderr io.Writer) (withheld, errored bool) {
+	verdict, err := admission.Judge(ctx, candidate)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc hook --claim: not claiming %s: workflow input check failed: %v\n", candidate.ID, err) //nolint:errcheck
+		return true, true
+	}
+	if verdict.Withheld {
+		fmt.Fprintf(stderr, "gc hook --claim: not claiming %s: %s\n", candidate.ID, verdict) //nolint:errcheck
+		return true, false
+	}
+	return false, false
 }
 
 // hookClaimStoppedAdoption runs the stop gate over a bead offered for
@@ -2406,13 +2458,7 @@ func workflowInputDone(ctx context.Context, store beads.WorkStore, candidate bea
 // It returns "" for a candidate that is not part of a workflow (no root, or its
 // own root without an input convoy).
 func workflowRootIDForInputCheck(candidate beads.Bead) string {
-	if rootID := strings.TrimSpace(candidate.Metadata[beadmeta.RootBeadIDMetadataKey]); rootID != "" && rootID != candidate.ID {
-		return rootID
-	}
-	if strings.TrimSpace(candidate.Metadata[beadmeta.InputConvoyIDMetadataKey]) != "" {
-		return candidate.ID
-	}
-	return ""
+	return readywork.WorkflowRootID(candidate)
 }
 
 // workflowInputDoneAcross is workflowInputDone with the workflow's two halves
@@ -2547,6 +2593,13 @@ func skipDoneWorkflow(store beads.Store, rootID string) error {
 }
 
 const hookSkipDoneWorkflowCloseReason = "hook --claim: input convoy work already terminal; nothing to do"
+
+// hookInputAdmissionWithBdStore is the default InputAdmission seam: the
+// workflow-input judge over the hook's own bd store, which holds the root,
+// its input convoy and the convoy's members on a city that relocates nothing.
+func hookInputAdmissionWithBdStore(ctx context.Context, dir string, env []string) *readywork.InputAdmission {
+	return readywork.NewInputAdmission([]readywork.Leg{{Label: "work", Store: hookClaimBdStoreContext(ctx, dir, env, "")}}, time.Now)
+}
 
 // hookInputDoneWithBdStore is the default InputVerdict seam: workflowInputDone
 // over the bd store at dir.
