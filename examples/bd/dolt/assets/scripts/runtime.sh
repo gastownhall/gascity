@@ -404,6 +404,35 @@ managed_runtime_server_pid() (
   managed_runtime_listener_pid "$port" $candidates
 )
 
+# managed_runtime_recorded_port prints the port the managed runtime state
+# last recorded for DOLT_DATA_DIR, whether or not the server it names is
+# still alive: a hint for reporting a dead server, never an endpoint to
+# connect to. It reads the state files port resolution consults, in its
+# order (DOLT_STATE_FILE, then DOLT_PROVIDER_STATE_FILE unless
+# GC_DOLT_STATE_FILE pins the state file), ignores their running and pid
+# fields, and prints nothing for a missing or corrupt file, a foreign
+# data_dir or a port outside 1-65535. It never writes state.
+managed_runtime_recorded_port() (
+  set -- "$DOLT_STATE_FILE"
+  if [ -z "${GC_DOLT_STATE_FILE:-}" ]; then
+    set -- "$@" "$DOLT_PROVIDER_STATE_FILE"
+  fi
+
+  for state_file in "$@"; do
+    [ -f "$state_file" ] || continue
+    port=$(read_runtime_state_number "$state_file" port)
+    case "$port" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || continue
+    data_dir=$(read_runtime_state_string "$state_file" data_dir)
+    [ -n "$data_dir" ] || continue
+    same_path "$data_dir" "$DOLT_DATA_DIR" || continue
+    printf '%s\n' "$port"
+    return 0
+  done
+)
+
 . "${GC_PACK_DIR:-${PACK_DIR:-${GC_SYSTEM_PACKS_DIR:-$GC_CITY_PATH/.gc/system/packs}/dolt}}/assets/scripts/port_resolve.sh"
 . "${GC_PACK_DIR:-${PACK_DIR:-${GC_SYSTEM_PACKS_DIR:-$GC_CITY_PATH/.gc/system/packs}/dolt}}/assets/scripts/proxied_scope.sh"
 
@@ -432,7 +461,20 @@ else
   # Resolve GC_DOLT_PORT. The shared helper prefers validated live managed
   # runtime state over stale inherited env, then falls back to GC_DOLT_PORT as
   # an operator seed, and exits 78 if neither yields a port.
-  GC_DOLT_PORT=$(resolve_dolt_port_or_die "$DOLT_STATE_FILE" "$DOLT_PROVIDER_STATE_FILE" "$DOLT_DATA_DIR" "$GC_CITY_PATH") || exit $?
+  #
+  # A command that handles stale managed state itself (a state file that
+  # still says running:true for a server that has died) sets
+  # GC_DOLT_STALE_STATE_HANDLED=1 before sourcing this file. It then gets an
+  # empty GC_DOLT_PORT instead of the exit, and GC_DOLT_RECORDED_PORT names
+  # the port the stale state last recorded (empty when none): start hands the
+  # stale state to the gc-beads-bd start op, and health reports the outage.
+  GC_DOLT_RECORDED_PORT=""
+  if [ "${GC_DOLT_STALE_STATE_HANDLED:-0}" = "1" ]; then
+    GC_DOLT_PORT=$(resolve_dolt_port_or_die "$DOLT_STATE_FILE" "$DOLT_PROVIDER_STATE_FILE" "$DOLT_DATA_DIR" "$GC_CITY_PATH" 2>/dev/null) || GC_DOLT_PORT=""
+    [ -n "$GC_DOLT_PORT" ] || GC_DOLT_RECORDED_PORT=$(managed_runtime_recorded_port)
+  else
+    GC_DOLT_PORT=$(resolve_dolt_port_or_die "$DOLT_STATE_FILE" "$DOLT_PROVIDER_STATE_FILE" "$DOLT_DATA_DIR" "$GC_CITY_PATH") || exit $?
+  fi
 fi
 
 . "${GC_PACK_DIR:-${PACK_DIR:-${GC_SYSTEM_PACKS_DIR:-$GC_CITY_PATH/.gc/system/packs}/dolt}}/assets/scripts/_bounded.sh"

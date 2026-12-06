@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -166,4 +167,117 @@ func TestManagedDoltServingDataDirWithPasswordAgainstRealServer(t *testing.T) {
 	if invocations := doltInvocations(); invocations != "" {
 		t.Fatalf("dolt CLI ran with GC_DOLT_PASSWORD set: %s", invocations)
 	}
+}
+
+// staleProviderRecordCity returns a bd-store-contract city with no live
+// managed port whose provider record names port for the city data dir with
+// a pid that has exited, the record a managed Dolt crash leaves behind.
+func staleProviderRecordCity(t *testing.T, port int, dataDir string) string {
+	t.Helper()
+	t.Setenv("GC_BEADS", "bd")
+	cityPath := t.TempDir()
+	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
+	if err != nil {
+		t.Fatalf("resolveManagedDoltRuntimeLayout: %v", err)
+	}
+	if dataDir == "" {
+		dataDir = layout.DataDir
+	}
+	dead := exec.Command("true")
+	if err := dead.Run(); err != nil {
+		t.Fatalf("run short-lived process: %v", err)
+	}
+	if err := writeDoltRuntimeStateFile(providerManagedDoltStatePath(cityPath), doltRuntimeState{
+		Running:   true,
+		PID:       dead.Process.Pid,
+		Port:      port,
+		DataDir:   dataDir,
+		StartedAt: "2026-10-07T04:14:28Z",
+	}); err != nil {
+		t.Fatalf("write provider record: %v", err)
+	}
+	if got := currentResolvableManagedDoltPort(cityPath); got != "" {
+		t.Fatalf("currentResolvableManagedDoltPort = %q, want none for a dead pid", got)
+	}
+	return cityPath
+}
+
+// stubServingDataDir replaces the @@datadir read for the test and returns a
+// func reporting the ports it was asked about.
+func stubServingDataDir(t *testing.T, serving string, err error) func() []string {
+	t.Helper()
+	restore := managedDoltServingDataDirFn
+	t.Cleanup(func() { managedDoltServingDataDirFn = restore })
+	var ports []string
+	managedDoltServingDataDirFn = func(_ context.Context, port string) (string, error) {
+		ports = append(ports, port)
+		return serving, err
+	}
+	return func() []string { return ports }
+}
+
+// TestStoreIdentityHoldProbesStaleRecordedPort pins gastownhall/gascity#7294
+// cause 4: while the managed record is stale (dead pid), a foreign server on
+// the recorded port must still be caught, or the reconciler drains the fleet
+// from the wrong store exactly as in #2930.
+func TestStoreIdentityHoldProbesStaleRecordedPort(t *testing.T) {
+	ln := listenOnRandomPort(t)
+	port := ln.Addr().(*net.TCPAddr).Port
+	cityPath := staleProviderRecordCity(t, port, "")
+	probed := stubServingDataDir(t, "/private/tmp/rig/.beads/dolt", nil)
+
+	if !storeIdentityHold(context.Background(), cityPath, true, io.Discard) {
+		t.Fatal("storeIdentityHold = false, want a hold for a foreign server on the stale record's port")
+	}
+	if got := probed(); len(got) != 1 || got[0] != strconv.Itoa(port) {
+		t.Fatalf("identity probed ports = %v, want [%d]", got, port)
+	}
+}
+
+// TestStoreIdentityHoldStaleRecordedPortFailsOpen pins that the stale-record
+// fallback keeps the guard's fail-open policy: a vacant recorded port is never
+// probed, and a probe error never holds.
+func TestStoreIdentityHoldStaleRecordedPortFailsOpen(t *testing.T) {
+	t.Run("no listener on the recorded port", func(t *testing.T) {
+		ln := listenOnRandomPort(t)
+		port := ln.Addr().(*net.TCPAddr).Port
+		if err := ln.Close(); err != nil {
+			t.Fatalf("close listener: %v", err)
+		}
+		cityPath := staleProviderRecordCity(t, port, "")
+		probed := stubServingDataDir(t, "/private/tmp/rig/.beads/dolt", nil)
+
+		if storeIdentityHold(context.Background(), cityPath, true, io.Discard) {
+			t.Fatal("storeIdentityHold = true, want false with nothing on the recorded port")
+		}
+		if got := probed(); len(got) != 0 {
+			t.Fatalf("identity probed ports = %v, want no probe of a vacant port", got)
+		}
+	})
+	t.Run("identity probe errors", func(t *testing.T) {
+		ln := listenOnRandomPort(t)
+		port := ln.Addr().(*net.TCPAddr).Port
+		cityPath := staleProviderRecordCity(t, port, "")
+		probed := stubServingDataDir(t, "", errors.New("connection reset"))
+
+		if storeIdentityHold(context.Background(), cityPath, true, io.Discard) {
+			t.Fatal("storeIdentityHold = true, want false (fail open) when the probe errors")
+		}
+		if got := probed(); len(got) != 1 || got[0] != strconv.Itoa(port) {
+			t.Fatalf("identity probed ports = %v, want [%d]", got, port)
+		}
+	})
+	t.Run("record for a foreign data dir", func(t *testing.T) {
+		ln := listenOnRandomPort(t)
+		port := ln.Addr().(*net.TCPAddr).Port
+		cityPath := staleProviderRecordCity(t, port, filepath.Join(t.TempDir(), "other", ".beads", "dolt"))
+		probed := stubServingDataDir(t, "/private/tmp/rig/.beads/dolt", nil)
+
+		if storeIdentityHold(context.Background(), cityPath, true, io.Discard) {
+			t.Fatal("storeIdentityHold = true, want false for a record of another data dir")
+		}
+		if got := probed(); len(got) != 0 {
+			t.Fatalf("identity probed ports = %v, want no probe for a foreign record", got)
+		}
+	})
 }
