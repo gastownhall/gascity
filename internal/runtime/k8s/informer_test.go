@@ -447,6 +447,67 @@ func TestPodInformerConfirmsNegativesDirectly(t *testing.T) {
 	}
 }
 
+// A cached running pod whose agent container status says it is not running
+// makes probeTmuxLiveness answer a definitive negative without exec, so a
+// lagging watch must not decide it: liveness confirms it with one direct list.
+func TestPodInformerConfirmsStaleContainerStatusDirectly(t *testing.T) {
+	for _, stale := range []struct {
+		name  string
+		state corev1.ContainerState
+	}{
+		{"terminated", corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}},
+		{"waiting", corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+	} {
+		for _, outcome := range []string{"recovered", "confirmation-fails", "really-crashed"} {
+			t.Run(stale.name+"/"+outcome, func(t *testing.T) {
+				cached := informerPod("cached", corev1.PodRunning)
+				cached.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "agent", State: stale.state}}
+				p, f, _, _ := informerProvider(t, cached)
+				direct := informerPod("cached", corev1.PodRunning)
+				switch outcome {
+				case "recovered":
+					direct.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "agent", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+				case "confirmation-fails":
+					f.listErr = errors.New("apiserver unavailable")
+				case "really-crashed":
+					direct.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "agent", State: stale.state}}
+				}
+				f.pods["cached"] = &direct
+				got, err := p.ObserveLivenessWithError("probe", nil)
+				switch outcome {
+				case "recovered":
+					if err != nil || !got.Running {
+						t.Fatalf("liveness = %+v, %v, want running from the direct list", got, err)
+					}
+					execs := 0
+					for _, call := range f.calls {
+						if call.method == "execInPod" {
+							execs++
+							if call.pod != "cached" {
+								t.Errorf("exec pod = %q, want cached", call.pod)
+							}
+						}
+					}
+					if execs == 0 {
+						t.Error("recovered pod was not probed by exec")
+					}
+				case "confirmation-fails":
+					if !errors.Is(err, runtime.ErrRuntimeUnavailable) || !errors.Is(err, f.listErr) {
+						t.Fatalf("confirmation error = %v, want unavailable and original cause", err)
+					}
+				case "really-crashed":
+					if err != nil || got != (runtime.Liveness{}) {
+						t.Fatalf("liveness = %+v, %v, want definitive stopped", got, err)
+					}
+				}
+				if n := countInformerCalls(f, "listPods"); n != 1 {
+					t.Errorf("direct lists = %d, want 1", n)
+				}
+			})
+		}
+	}
+}
+
 func TestPodInformerNegativeReadFailureIsUncertain(t *testing.T) {
 	p, f, _, _ := informerProvider(t)
 	f.listErr = errors.New("apiserver unavailable")

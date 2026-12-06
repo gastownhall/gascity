@@ -678,7 +678,19 @@ func (p *Provider) ObserveLivenessWithError(name string, processNames []string) 
 	defer cancel()
 
 	label := SanitizeLabel(name)
-	pods, err := p.servePods(ctx, "gc-session="+label, "", func(pods []corev1.Pod) bool { return firstRunningPod(pods) != nil })
+	pods, err := p.servePods(ctx, "gc-session="+label, "", func(pods []corev1.Pod) bool {
+		pod := firstRunningPod(pods)
+		if pod == nil {
+			return false
+		}
+		// A cached "agent container not running" status makes probeTmuxLiveness
+		// answer a definitive negative without exec; confirm it directly so a
+		// lagging watch cannot report a live session stopped.
+		if running, known := agentContainerRunning(pod); known && !running {
+			return false
+		}
+		return true
+	})
 	if err != nil {
 		return runtime.Liveness{}, fmt.Errorf("observing k8s session %q: listing pods: %w: %w", name, runtime.ErrRuntimeUnavailable, err)
 	}

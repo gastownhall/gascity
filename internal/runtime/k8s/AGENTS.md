@@ -51,7 +51,10 @@ or a completeness claim lists directly.
   positive for the caller (no pod, or no running pod for the sites that need
   one), one direct list decides before the caller acts. A failed confirming
   list is an error, never absence (wrapped in `ErrRuntimeUnavailable` at the
-  two observation sites).
+  two observation sites). For liveness, a cached running pod whose `agent`
+  container status is known not running is also a negative, because
+  `probeTmuxLiveness` treats it as definitive without exec, so it is confirmed
+  directly.
 - **An unusable informer falls back, counted.** Not synced, initial sync failed
   or stopped each read directly, increment `fallbackCounts()[reason]`, and log
   the reason once to the provider's stderr writer.
