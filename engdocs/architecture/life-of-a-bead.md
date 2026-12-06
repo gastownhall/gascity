@@ -439,17 +439,22 @@ The controller runs a periodic wisp GC, `memoryWispGC.runGC()` in
 `wisp_ttl`, and by `[mail] retention_ttl` for its mail arm. `newWispGC()`
 returns nil (GC disabled) when `interval <= 0` or when both `wisp_ttl` and
 the mail retention TTL are zero or negative; a nil GC is never run, so
-`wisp_ttl` alone, or an explicit `[mail] retention_ttl` alone, is enough to
-turn it on. One pass runs these arms:
+with a positive `wisp_gc_interval`, either a positive `wisp_ttl` or an
+explicit positive `[mail] retention_ttl` is enough to turn it on. One pass runs these arms:
 
 1. **Graph closure purge** (only when `wisp_ttl > 0`):
    `purgeExpiredBeadClosuresWith` deletes closed workflow and molecule roots
    with their descendants once the root's CreatedAt is older than the TTL
-   cutoff (the clock is CreatedAt, not close time). The same pass closes
-   abandoned open roots first.
+   cutoff (the clock is CreatedAt, not close time). The same pass first
+   handles abandoned open roots. By default it only logs and counts them
+   (dry-run); they are actually closed only when
+   `GC_WISP_GC_CLOSE_ABANDONED` is truthy.
 2. **Orphaned closed wisps** (only when `wisp_ttl > 0`):
-   `reapOrphanedClosedWisps` reaps closed wisp-tier descendants whose owning
-   root is gone. It skips beads without a `root_bead_id` and message beads.
+   `reapOrphanedClosedWisps` targets closed wisp-tier descendants whose
+   owning root is gone or terminal, plus rootless plain-task leaves (no
+   parent, no children). It skips any other rootless row, so a rootless
+   message bead is never selected. By default it only counts and logs
+   (dry-run); it deletes only when `GC_WISP_GC_REAP_ORPHANS` is truthy.
 3. **Closed infra-session purge** (only when `wisp_ttl > 0` and the city has a
    relocated SQLite sessions ledger): closed agent-session rows older than
    `GC_INFRA_SESSION_PURGE_AGE`.
