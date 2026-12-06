@@ -1,7 +1,9 @@
 package orders
 
 import (
+	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -854,5 +856,82 @@ func TestValidateCronBadTZ(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), `invalid tz "America/New_Yrok"`) {
 		t.Errorf("error = %q, want it to name the invalid tz", err)
+	}
+}
+
+// TestOrderEventTypes covers the parser of an event order's on value: the
+// comma-separated types in declared order, each trimmed, and nil when on is
+// empty.
+func TestOrderEventTypes(t *testing.T) {
+	tests := []struct {
+		on   string
+		want []string
+	}{
+		{on: "", want: nil},
+		{on: "bead.closed", want: []string{"bead.closed"}},
+		{on: "bead.created,bead.updated", want: []string{"bead.created", "bead.updated"}},
+		{on: "bead.updated, bead.created", want: []string{"bead.updated", "bead.created"}},
+		{on: " bead.created ,\tbead.updated ", want: []string{"bead.created", "bead.updated"}},
+	}
+	for _, tt := range tests {
+		o := Order{On: tt.on}
+		got := o.EventTypes()
+		if !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("Order{On: %q}.EventTypes() = %#v, want %#v", tt.on, got, tt.want)
+		}
+	}
+}
+
+// TestValidateEventOnList covers validation of an event order's on list: one
+// type or several comma-separated types pass, an empty element or a type
+// listed twice fails with an error naming the order and the on value, and an
+// override that sets such an on fails the same way.
+func TestValidateEventOnList(t *testing.T) {
+	eventOrder := func(on string) Order {
+		return Order{Name: "route-watch", Exec: "scripts/watch.sh", Trigger: "event", On: on}
+	}
+
+	for _, on := range []string{"bead.closed", "bead.created,bead.updated", "bead.created, bead.updated"} {
+		if err := Validate(eventOrder(on)); err != nil {
+			t.Errorf("Validate(on=%q) = %v, want nil", on, err)
+		}
+	}
+
+	invalid := []struct {
+		on      string
+		wantSub string
+	}{
+		{on: "bead.created,", wantSub: "lists an empty event type"},
+		{on: ",bead.created", wantSub: "lists an empty event type"},
+		{on: "bead.created,,bead.updated", wantSub: "lists an empty event type"},
+		{on: " , ", wantSub: "lists an empty event type"},
+		{on: "bead.created,bead.created", wantSub: `lists event type "bead.created" twice`},
+		{on: "bead.created, bead.created", wantSub: `lists event type "bead.created" twice`},
+	}
+	for _, tt := range invalid {
+		err := Validate(eventOrder(tt.on))
+		if err == nil {
+			t.Errorf("Validate(on=%q) = nil, want error", tt.on)
+			continue
+		}
+		for _, want := range []string{`order "route-watch"`, fmt.Sprintf("on %q", tt.on), tt.wantSub} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("Validate(on=%q) = %q, want it to contain %q", tt.on, err, want)
+			}
+		}
+	}
+
+	err := Validate(eventOrder(""))
+	if err == nil || err.Error() != `order "route-watch": event trigger requires on (event type)` {
+		t.Errorf("Validate(on=\"\") = %v, want the requires-on error", err)
+	}
+
+	aa := []Order{eventOrder("bead.updated")}
+	if err := ApplyOverrides(aa, []Override{{Name: "route-watch", On: strPtr("bead.updated,")}}); err != nil {
+		t.Fatalf("ApplyOverrides: %v", err)
+	}
+	err = Validate(aa[0])
+	if err == nil || !strings.Contains(err.Error(), `on "bead.updated,"`) {
+		t.Errorf("Validate after override = %v, want an error naming on %q", err, "bead.updated,")
 	}
 }
