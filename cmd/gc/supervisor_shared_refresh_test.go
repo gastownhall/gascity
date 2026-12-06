@@ -362,3 +362,79 @@ func TestRegisterCityWithSupervisorThreadsRefreshPolicy(t *testing.T) {
 		})
 	}
 }
+
+// TestInstallSupervisorSystemdWithPolicyNoOtherCitiesStillWarmRefreshes pins
+// AC-6: with no other registered cities, the policy path rewrites an
+// out-of-date unit and warm-refreshes the supervisor exactly as it did
+// before the shared-refresh gate — the gate only ever protects other
+// cities.
+func TestInstallSupervisorSystemdWithPolicyNoOtherCitiesStillWarmRefreshes(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("GC_HOME", filepath.Join(homeDir, ".gc"))
+
+	data := &supervisorServiceData{
+		GCPath:        "/tmp/gc-new",
+		LogPath:       "/tmp/gc-home/supervisor.log",
+		GCHome:        "/tmp/gc-home",
+		XDGRuntimeDir: "/tmp/gc-run",
+		Path:          "/usr/local/bin:/usr/bin:/bin",
+	}
+	path := supervisorSystemdServicePath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("old unit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	oldRun := supervisorSystemctlRun
+	var calls []string
+	supervisorSystemctlRun = func(args ...string) error {
+		calls = append(calls, strings.Join(args, " "))
+		return nil
+	}
+	oldActive := supervisorSystemctlActive
+	supervisorSystemctlActive = func(service string) bool {
+		if service != "gascity-supervisor.service" {
+			return false
+		}
+		for _, call := range calls {
+			if call == "--user kill --kill-who=main --signal=SIGTERM "+service {
+				return false
+			}
+		}
+		return true
+	}
+	stubSupervisorSystemctlUserAvailable(t, true)
+	stubSupervisorRunningPreserveSignalReady(t, true)
+	t.Cleanup(func() {
+		supervisorSystemctlRun = oldRun
+		supervisorSystemctlActive = oldActive
+	})
+
+	// B is the only city: no other registered cities, no operator flag.
+	policy := supervisorRefreshPolicy{Command: "gc start"}
+	var stdout, stderr bytes.Buffer
+	code := installSupervisorSystemdWithPolicy(data, &stdout, &stderr, policy)
+	if code != 0 {
+		t.Fatalf("installSupervisorSystemdWithPolicy code = %d, want 0; stderr=%q", code, stderr.String())
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) == "old unit\n" {
+		t.Fatalf("unit left unchanged on a single-city host; want rewritten")
+	}
+	joined := strings.Join(calls, "\n")
+	for _, want := range []string{
+		"--user daemon-reload",
+		"--user kill --kill-who=main --signal=SIGTERM gascity-supervisor.service",
+		"--user start gascity-supervisor.service",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("systemctl calls = %v, want %q", calls, want)
+		}
+	}
+}
