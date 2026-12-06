@@ -983,6 +983,8 @@ func TestReleaseOrphanedPoolAssignments_DecodedPoolReplacementCurrentBead(t *tes
 	}{
 		{name: "awake replacement keeps", state: string(session.StateAwake), keep: true},
 		{name: "active replacement keeps", state: string(session.StateActive), keep: true},
+		{name: "drained replacement releases", state: string(session.StateAsleep), sleepReason: "drained"},
+		{name: "creating replacement releases", state: string(session.StateCreating)},
 	}
 	modes := []struct {
 		name string
