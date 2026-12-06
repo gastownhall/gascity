@@ -187,7 +187,7 @@ func withSupervisorTestHooks(t *testing.T, ensure func(stdout, stderr io.Writer)
 	oldTimeout := supervisorCityReadyTimeout
 	oldPoll := supervisorCityPollInterval
 
-	ensureSupervisorRunningHook = ensure
+	ensureSupervisorRunningHook = func(_ supervisorRefreshPolicy, stdout, stderr io.Writer) int { return ensure(stdout, stderr) }
 	reloadSupervisorHook = reload
 	supervisorAliveHook = alive
 	supervisorCityRunningHook = running
