@@ -798,6 +798,12 @@ type RetrySpec struct {
 	// OnExhausted controls the terminal outcome when a transient failure
 	// exhausts the attempt budget. Supported values: "hard_fail", "soft_fail".
 	OnExhausted string `json:"on_exhausted,omitempty" toml:"on_exhausted,omitempty"`
+
+	// OnHardFail controls what a hard-classified attempt does to the retry
+	// control. Supported values: "fail" (the default: the control closes
+	// gc.outcome=fail) and "hold" (the control stays open, blocking its
+	// dependents, until an operator releases it with gc convoy release).
+	OnHardFail string `json:"on_hard_fail,omitempty" toml:"on_hard_fail,omitempty"`
 }
 
 // LoopSpec defines iteration over a body of steps.
@@ -1752,6 +1758,11 @@ func validateRetry(spec *RetrySpec, errs *[]string, prefix string, step *Step) {
 	case "", "hard_fail", "soft_fail":
 	default:
 		*errs = append(*errs, fmt.Sprintf("%s.retry: unsupported on_exhausted %q (want hard_fail or soft_fail)", prefix, spec.OnExhausted))
+	}
+	switch spec.OnHardFail {
+	case "", beadmeta.OnHardFailFail, beadmeta.OnHardFailHold:
+	default:
+		*errs = append(*errs, fmt.Sprintf("%s.retry: unsupported on_hard_fail %q (want fail or hold)", prefix, spec.OnHardFail))
 	}
 
 	if step.Ralph != nil {
