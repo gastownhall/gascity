@@ -290,24 +290,32 @@ const (
 	driftRestartLoopWindow = 60 * time.Second
 )
 
-// runStartDriftCheck performs supervisor binary-drift detection and
-// optionally auto-restarts the supervisor. It is called from
-// `gc start` after the city path has been resolved but before the
-// supervisor handshake — at that point we know:
-//
-//   - whether a supervisor is already running (supervisorAlive)
-//   - the kill-switch state (city.toml [daemon].auto_restart_on_drift)
-//   - the operator's flags (--no-auto-restart, --dry-run)
-//
-// Returns (exitCode, continue) where continue=false means the caller
-// should `return exitCode` immediately. continue=true means no terminal
-// drift action happened and the caller should proceed with normal start.
-func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
+// startDriftProbe is what probeStartDrift learned about the live
+// supervisor: its identity, its /health status, the restart guards that
+// apply, and the resulting drift decision.
+type startDriftProbe struct {
+	PID        int
+	ExePath    string
+	ExeErr     error
+	BaseURL    string
+	Now        time.Time
+	Identity   supervisorIdentity
+	Status     SupervisorStatus
+	Flags      driftFlags
+	TenantsErr error
+	Result     driftCheckResult
+}
+
+// probeStartDrift queries the live supervisor and decides what gc start
+// would do about binary drift for cityPath, without printing or acting.
+// It returns false when there is no supervisor to compare against or it
+// cannot be reached; gc start then proceeds without a drift check.
+func probeStartDrift(cityPath string) (startDriftProbe, bool) {
 	pid := supervisorAliveHook()
 	if pid == 0 {
 		// No supervisor running. There's nothing to be stale relative
 		// to; the registration step will spawn a fresh one.
-		return 0, true
+		return startDriftProbe{}, false
 	}
 
 	exePath, exeErr := readSupervisorExePathHook(pid)
@@ -316,7 +324,7 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 		// Without a base URL we can't query /health. Don't block
 		// startup — just continue silently. (The operator's `gc start`
 		// today doesn't do drift detection, so we prefer fail-open.)
-		return 0, true
+		return startDriftProbe{}, false
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -326,7 +334,7 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 	if statusErr != nil {
 		// Supervisor is alive (PID exists) but /health didn't respond.
 		// Don't block startup; the registration step has its own retry.
-		return 0, true
+		return startDriftProbe{}, false
 	}
 
 	now := time.Now()
@@ -339,7 +347,6 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 	if exeErr != nil {
 		identity.ExePath = "(unreadable)"
 	}
-	printSupervisorIdentity(stdout, identity, now)
 
 	flags := driftFlags{
 		DryRun:             dryRunMode,
@@ -354,7 +361,54 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 		flags.OtherCities, flags.OtherKillSwitches, tenantsErr = driftRestartTenants(cityPath)
 		flags.TenantsUnknown = tenantsErr != nil
 	}
-	res := decideDriftAction(localGCBinaryIdentity(), status, nil, flags)
+	return startDriftProbe{
+		PID:        pid,
+		ExePath:    exePath,
+		ExeErr:     exeErr,
+		BaseURL:    baseURL,
+		Now:        now,
+		Identity:   identity,
+		Status:     status,
+		Flags:      flags,
+		TenantsErr: tenantsErr,
+		Result:     decideDriftAction(localGCBinaryIdentity(), status, nil, flags),
+	}, true
+}
+
+// printStartDriftRefusal writes the drift report and the reason gc start
+// refuses to restart the supervisor.
+func printStartDriftRefusal(w io.Writer, probe startDriftProbe) {
+	printDriftReport(w, driftReport{
+		BinaryDrift:       probe.Result.BinaryDrift,
+		LocalBuildID:      commit,
+		SupervisorID:      probe.Status.BuildID,
+		LocalVersion:      version,
+		SupervisorVersion: probe.Status.Version,
+		PackDrifted:       probe.Result.PackDrift,
+	})
+	printDriftRefusal(w, probe.Result.Refusal, probe.Flags, probe.TenantsErr)
+}
+
+// runStartDriftCheck performs supervisor binary-drift detection and
+// optionally auto-restarts the supervisor. It is called from
+// `gc start` after the city path has been resolved but before the
+// supervisor handshake — at that point we know:
+//
+//   - whether a supervisor is already running (supervisorAlive)
+//   - the kill-switch state (city.toml [daemon].auto_restart_on_drift)
+//   - the operator's flags (--no-auto-restart, --dry-run)
+//
+// Returns (exitCode, continue) where continue=false means the caller
+// should `return exitCode` immediately. continue=true means no terminal
+// drift action happened and the caller should proceed with normal start.
+func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
+	probe, ok := probeStartDrift(cityPath)
+	if !ok {
+		return 0, true
+	}
+	printSupervisorIdentity(stdout, probe.Identity, probe.Now)
+	pid, exePath, exeErr, baseURL, now := probe.PID, probe.ExePath, probe.ExeErr, probe.BaseURL, probe.Now
+	status, flags, tenantsErr, res := probe.Status, probe.Flags, probe.TenantsErr, probe.Result
 
 	switch {
 	case res.ProceedNormally:
@@ -371,15 +425,7 @@ func runStartDriftCheck(cityPath string, stdout, stderr io.Writer) (int, bool) {
 		fmt.Fprintln(stdout, "(would auto-restart; --dry-run)") //nolint:errcheck // best-effort stdout
 		return 0, false
 	case res.Error:
-		printDriftReport(stderr, driftReport{
-			BinaryDrift:       res.BinaryDrift,
-			LocalBuildID:      commit,
-			SupervisorID:      status.BuildID,
-			LocalVersion:      version,
-			SupervisorVersion: status.Version,
-			PackDrifted:       res.PackDrift,
-		})
-		printDriftRefusal(stderr, res.Refusal, flags, tenantsErr)
+		printStartDriftRefusal(stderr, probe)
 		return 1, false
 	case res.Restart:
 		printDriftReport(stdout, driftReport{
