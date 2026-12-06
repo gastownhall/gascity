@@ -29,35 +29,46 @@ rig names and paths.
 ## Rig-Local Custom Workers
 
 Custom workers that combine `start_command`, `work_query`, and `work_dir`
-must query the same bead store where routed work is created. A common failure
-looks like "No routed work found" even though a bead has
-`gc.routed_to=<worker>`: the worker is running `bd` from the city root, so it is
-looking in the city `.beads/` database instead of the rig `.beads/` database.
+must read the bead store that holds their routed work. A common failure looks
+like "No routed work found" even though a bead has `gc.routed_to=<worker>`:
+the query reads a single store through raw bd, and the bead lives in a
+different store (the city store instead of the rig store, or the reverse).
 
-Prefer one of these patterns for rig-scoped workers:
+Raw `bd` reads exactly one store: the one `BEADS_DIR` names, otherwise the one
+it discovers from the working directory. For an agent with `dir = "<rig>"`,
+Gas City sets `GC_RIG`, `GC_RIG_ROOT`, and `BEADS_DIR=<rig-root>/.beads` in
+the session environment, and `gc hook` runs `work_query` from the rig root
+with the rig store's environment, whatever `work_dir` is. The query reads the
+wrong store when the agent has no rig `dir`, when its `env` overrides
+`BEADS_DIR`, when `start_command` runs `bd` outside that environment, or when
+the work was created in another store (for example, slung from the city).
 
-```
-# Run the worker from the rig root so plain `bd ...` discovers the rig DB.
-dir = "frontend"
-work_dir = "{{.RigRoot}}"
-start_command = "scripts/custom-worker.sh"
-work_query = "bd ready --metadata-field gc.routed_to={{.Rig}}/{{.AgentBase}} --unassigned --json --limit=1"
-```
+Read routed work by route with `gc ready`, which reads the city store and
+every rig store, so the answer does not depend on where the bead was created:
 
-```
-# Or keep another working directory but force bd to the rig path.
+```toml
+[[agent]]
+name = "custom-worker"
 dir = "frontend"
 work_dir = ".gc/worktrees/{{.Rig}}/{{.AgentBase}}"
 start_command = "scripts/custom-worker.sh"
-work_query = "bd ready --dir {{.RigRoot}} --metadata-field gc.routed_to={{.Rig}}/{{.AgentBase}} --unassigned --json --limit=1"
+work_query = "gc ready --metadata-field gc.routed_to={{.Rig}}/{{.AgentBase}} --unassigned --json --limit=1"
 ```
+
+If a script started by `start_command` reads or updates beads itself, route
+it through `gc bd --rig <rig-name> ...` rather than relying on raw `bd` and its
+working directory.
 
 When debugging a custom worker lane:
 
-- run `gc rig list` to confirm the rig path and prefix
-- create or inspect rig work with `gc bd --rig <rig> ...` or `bd --dir <rig-path> ...`
-- make `work_query` use `{{.RigRoot}}` when it shells out from a city or worktree path
-- keep `sling_query` and `work_query` pointed at the same rig database
+- run `gc rig list` to confirm the rig name, path, and prefix
+- run `gc bd show <bead-id>` to check the bead's `gc.routed_to`; the bead ID
+  prefix tells you which store it lives in
+- run `gc hook <agent>` to execute the agent's `work_query` the way the
+  worker will
+- run `gc config show --validate` to lint `work_query` shapes
+- keep a custom `sling_query` stamping the same `gc.routed_to` value that
+  `work_query` selects on
 
 ## Convention
 
