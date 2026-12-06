@@ -223,9 +223,13 @@ go_test(
         },
         "//conditions:default": {},
     }),
-    # ~590 tests, ~90 s on one worker in the integration build
-    # (//test:integration_packages); 3 shards keep each under 40 s.
-    shard_count = 3,
+    # Integration build (//test:integration_packages): ~330 s of tests on one
+    # worker. rules_go shards round-robin in source order, so the slowest
+    # shard depends on where the 10-28 s tests land, not only on the count:
+    # at 3 shards it ran 130/138 s p50/p90 on rbe-west, the lane's floor
+    # after the timer-bound conversationlane targets; 6 cuts the slowest
+    # shard by about a third (owner decision 2026-11-21).
+    shard_count = 6,
     deps = [
         "//internal/beads",
         "//internal/beads/beadstest",
