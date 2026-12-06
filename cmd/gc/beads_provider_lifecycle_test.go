@@ -260,13 +260,12 @@ func TestProviderLifecycleProcessEnvProjectsCanonicalDoltPaths(t *testing.T) {
 	t.Setenv("GC_DOLT_PID_FILE", "/tmp/wrong-pid")
 	t.Setenv("GC_DOLT_LOCK_FILE", "/tmp/wrong-lock")
 	t.Setenv("GC_DOLT_CONFIG_FILE", "/tmp/wrong-config")
-	// The absence assertion below must not depend on the ambient environment:
-	// a ready lifecycle env passes inherited shared-server keys through.
+	// The shared-server assertion below must not depend on the ambient
+	// environment. A ready lifecycle env passes inherited shared-server keys
+	// through, so pin each key to a sentinel no init opt-out value can equal.
+	const sharedServerSentinel = "ambient-sentinel"
 	for _, key := range []string{"BD_DOLT_SHARED_SERVER", "BEADS_DOLT_SHARED_SERVER"} {
-		t.Setenv(key, "")
-		if err := os.Unsetenv(key); err != nil {
-			t.Fatal(err)
-		}
+		t.Setenv(key, sharedServerSentinel)
 	}
 
 	envEntries := mustProviderLifecycleProcessEnv(t, cityPath, "exec:"+gcBeadsBdScriptPath(cityPath))
@@ -294,10 +293,12 @@ func TestProviderLifecycleProcessEnvProjectsCanonicalDoltPaths(t *testing.T) {
 		}
 	}
 	// The shared-server opt-out belongs to the bd init paths only; a ready
-	// server-mode scope's steady-state env must not gain it.
+	// server-mode scope's steady-state env must not gain it, so the inherited
+	// sentinel reaches the provider unchanged rather than being overwritten
+	// with the opt-out value.
 	for _, key := range []string{"BD_DOLT_SHARED_SERVER", "BEADS_DOLT_SHARED_SERVER"} {
-		if got, ok := env[key]; ok {
-			t.Fatalf("providerLifecycleProcessEnv()[%s] = %q, want it absent for a ready server-mode scope", key, got)
+		if got := env[key]; got != sharedServerSentinel {
+			t.Fatalf("providerLifecycleProcessEnv()[%s] = %q, want inherited %q (no init-only shared-server opt-out for a ready server-mode scope)", key, got, sharedServerSentinel)
 		}
 	}
 }
