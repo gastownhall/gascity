@@ -67,6 +67,30 @@ package main
 // hold never touches the pacing: it delays the next action by at most one
 // grace window and cannot reset or spend the attempts.
 //
+// # A claim held for a pending stop is not this backstop's
+//
+// A seat's drain-ack leaves each unexecuted claim in progress and assigned,
+// marked gc.release_on_stop, until the seat's runtime is confirmed stopped
+// (holdDrainAckClaimsForStop). That is the shape this predicate looks for, on
+// a seat that is being stopped: the seat gave the claim up, its stop releases
+// it (releaseHeldForStop), and a stop that does not land is the drain
+// reminder's and the stop escalation's to report. So while the seat's stop is
+// pending such a claim is not counted (pendingStopReleases): the seat is not
+// nudged to execute it, the claim is not reported stalled, and no second
+// drain is requested. A pending stop is the stop-pending row state, which
+// both reconcilers write: the legacy one when it parks an acked seat, the v2
+// one when it signals an acked request (A11).
+//
+// Both halves of that condition are needed. The mark alone excludes nothing:
+// an ack the reconciler canceled (a min_active_sessions floor seat, a drain
+// canceled for assigned work), or one that never landed, leaves a live seat
+// holding a marked claim, and only this backstop brings that seat back to it.
+// The pending stop alone excludes nothing either: a claim a parked seat never
+// gave up (the controller acknowledged for it, so no claim pass ran, or the
+// mark could not be written) stays the seat's when its runtime stops. Until
+// then this backstop is what sends a live agent back to it, to take it up or
+// to give it up, and what reports it stalled.
+//
 // # Exhaustion hands the session to a lane that already converges
 //
 // At the attempt cap the stall becomes a typed event and the session is handed
@@ -91,6 +115,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -238,6 +263,9 @@ type executionClaim struct {
 	// that asked a person about it and waits on their decision
 	// (beadmeta.AwaitsHuman).
 	AwaitingHuman string
+	// Bead is the claim as the assigned-work snapshot read it: what
+	// pendingStopReleases judges.
+	Bead beads.Bead
 }
 
 // executionLifecycleCandidate reports whether claim can carry a step_started
@@ -283,6 +311,7 @@ func newExecutionClaimSnapshot(work []beads.Bead, stores []beads.Store, storeRef
 			SessionName:   strings.TrimSpace(wb.Metadata[beadmeta.SessionNameMetadataKey]),
 			Kind:          strings.TrimSpace(wb.Metadata[beadmeta.KindMetadataKey]),
 			AwaitingHuman: strings.TrimSpace(wb.Metadata[beadmeta.AwaitingHumanMetadataKey]),
+			Bead:          wb,
 		}
 		if i < len(storeRefs) {
 			claim.StoreRef = claimStoreRef(storeRefs[i])
@@ -339,19 +368,43 @@ func (p poolExecutionBackstop) governs(s beads.Bead) bool {
 	return strings.TrimSpace(s.Metadata["pool_managed"]) == "true"
 }
 
+// pendingStopReleases reports whether claim is one that session s's pending
+// stop releases, and so not one this backstop holds s to: s is parked for its
+// drain-ack stop, and claim is one its drain-ack gave up and it has not
+// started since (releaseSeat.gaveUp). Either half alone excludes nothing; the
+// file comment says why.
+func pendingStopReleases(s, claim beads.Bead) bool {
+	if !heldForStopBy(s.ID)(claim) {
+		return false // the common case, answered without projecting the row
+	}
+	return isDrainAckStopPendingInfo(sessionInfoFromBead(s)) && releaseSeatOfBead(s).gaveUp(claim)
+}
+
+// owed is the in-progress claims session s holds under its current identities
+// and is held to: every one but those its pending stop releases
+// (pendingStopReleases).
+func (p poolExecutionBackstop) owed(s beads.Bead) []executionClaim {
+	claims := p.claims.forIdentities(currentSessionAssigneeIdentities(s))
+	return slices.DeleteFunc(claims, func(c executionClaim) bool { return pendingStopReleases(s, c.Bead) })
+}
+
 // resolve reports an outstanding stall only when all of it holds: the session
-// holds exactly ONE in-progress claim under a current identity, and the runtime
-// says the session has been quiet for at least the grace window (quietHold)
-// with no heartbeat hold in force (held_until). A seat with execution evidence
-// is held as executing instead whenever the engine's next action would
-// escalate it (escalatesNext); its nudges go out.
+// is held to exactly ONE in-progress claim under a current identity (owed),
+// and the runtime says the session has been quiet for at least the grace
+// window (quietHold) with no heartbeat hold in force (held_until). A seat
+// with execution evidence is held as executing instead whenever the engine's
+// next action would escalate it (escalatesNext); its nudges go out.
 //
 // Exactly one, because the pacing state names a single bead: a session juggling
 // several claims is demonstrably doing something, and picking one of them to
 // nudge about would make the persisted marker a lie. Ambiguity holds rather than
 // clears, so a transient multi-claim tick cannot reset a window already running.
+//
+// None clears, as a released claim does: the pacing is wiped and the notices
+// still open for it are withdrawn. That is also how a seat leaves the backstop
+// once it is parked for a stop that releases its claim.
 func (p poolExecutionBackstop) resolve(s beads.Bead, _ map[string]beads.Bead, sessName string) (backstopTarget, backstopResolution) {
-	claims := p.claims.forIdentities(currentSessionAssigneeIdentities(s))
+	claims := p.owed(s)
 	switch len(claims) {
 	case 0:
 		return backstopTarget{}, backstopResolutionClear
@@ -549,8 +602,16 @@ func (p poolExecutionBackstop) content(s beads.Bead) string {
 // seconds ago. A failed read HOLDS: it is not proof the claim went away. The
 // session itself needs no second look here: resolve already proved it quiet
 // (quietHold) on this tick.
-func (p poolExecutionBackstop) revalidate(_ beads.Bead, _ string, target backstopTarget) (backstopResolution, string) {
-	res, _ := revalidateExecutionClaim(target)
+//
+// The live claim is also judged against the seat's pending stop
+// (pendingStopReleases), as resolve judged the snapshot's: a drain-ack that
+// marked the claim after this tick read its work, on a seat the reconcile has
+// since parked, clears instead of delivering.
+func (p poolExecutionBackstop) revalidate(s beads.Bead, _ string, target backstopTarget) (backstopResolution, string) {
+	res, live := revalidateExecutionClaim(target)
+	if res == backstopResolutionOutstanding && pendingStopReleases(s, live) {
+		return backstopResolutionClear, ""
+	}
 	return res, ""
 }
 
@@ -691,14 +752,16 @@ func (p poolExecutionBackstop) reserve(store beads.Store, s *beads.Bead, target 
 
 // observeHold records which gate held s. It writes only when the reason
 // changes, so a standing hold costs one write rather than one per tick. A
-// session whose runtime is not running is a hold only while it holds a claim:
-// an asleep slot with nothing claimed is not something the backstop would act
-// on, and naming it would cost a write per sleep for every pool slot.
+// session whose runtime is not running is a hold only while it is held to a
+// claim (owed): an asleep slot with nothing claimed is not something the
+// backstop would act on, and naming it would cost a write per sleep for every
+// pool slot. Neither is a stopped seat whose only claims wait for the tick
+// that confirms its stop.
 func (p poolExecutionBackstop) observeHold(store beads.Store, s *beads.Bead, reason string, stdout io.Writer) {
 	if store == nil || s == nil || reason == "" {
 		return
 	}
-	if reason == backstopHoldRuntimeNotRunning && len(p.claims.forIdentities(currentSessionAssigneeIdentities(*s))) == 0 {
+	if reason == backstopHoldRuntimeNotRunning && len(p.owed(*s)) == 0 {
 		p.clearHold(store, s, stdout)
 		return
 	}

@@ -233,7 +233,10 @@ func (p *planner) submit(w *World, a *allocDecision, admitted []intent) {
 	}
 	for _, it := range admitted {
 		e := inflightEntry{Kind: it.Kind, Key: it.Key, Endpoint: it.Endpoint}
-		if (it.Kind == intentClose || it.Kind == intentStop && stopReason(it) == executionStalledDrainReason) && pass.held.release == nil {
+		// The release handles: a close's, and a signaled request's stop's,
+		// which gives back the claims its seat's drain-ack held for the stop
+		// and an execution-stalled drain's claim.
+		if (it.Kind == intentClose || signaledStop(it)) && pass.held.release == nil {
 			pass.held.release = newCloseReleases(w, p.stranded, p.stderr)
 		}
 		if it.Kind == intentCreate {
