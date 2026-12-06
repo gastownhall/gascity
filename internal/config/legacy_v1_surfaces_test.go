@@ -239,8 +239,9 @@ name = "fragment-worker"
 	}
 	for _, want := range []string{
 		"PackV1 config surfaces are no longer supported",
-		"/city/fragments/legacy.toml:2: unsupported PackV1 [[agent]] tables",
-		"move each agent to agents/<name>/agent.toml",
+		"/city/fragments/legacy.toml:2: unsupported PackV1 [[agent]] table",
+		"agents/fragment-worker/agent.toml",
+		"drop the `name` key",
 		packV1MigrationDocsURL,
 	} {
 		if !strings.Contains(err.Error(), want) {
@@ -310,7 +311,9 @@ schema = 2
 		t.Fatal("LoadWithIncludes succeeded, want hard error for schema-2 city legacy surfaces")
 	}
 	for _, want := range []string{
-		"/city/city.toml:7: unsupported PackV1 [[agent]] tables",
+		"/city/city.toml:7: unsupported PackV1 [[agent]] table",
+		"agents/worker/agent.toml",
+		"drop the `name` key",
 		"/city/city.toml:10: unsupported PackV1 [packs] entries",
 		"/city/city.toml:4: unsupported PackV1 workspace.includes",
 		"/city/city.toml:5: unsupported PackV1 workspace.default_rig_includes",
@@ -403,7 +406,8 @@ source = "./pack"
 	}
 	for _, want := range []string{
 		"PackV1 config surfaces are no longer supported",
-		"city.toml:5: unsupported PackV1 [[agent]] tables",
+		"city.toml:5: unsupported PackV1 [[agent]] table",
+		"agents/a/agent.toml",
 		"city.toml:8: unsupported PackV1 [packs] entries",
 		"city.toml:2: unsupported PackV1 workspace.includes",
 		"city.toml:3: unsupported PackV1 workspace.default_rig_includes",
@@ -460,5 +464,75 @@ func TestLegacyV1Surfaces_BuiltinSystemPackIncludesExempt(t *testing.T) {
 	}
 	if errs := LegacyV1SurfaceErrors(mixed, "city.toml"); len(errs) != 1 {
 		t.Fatalf("LegacyV1SurfaceErrors = %v, want 1 error for mixed includes", errs)
+	}
+}
+
+// TestLegacyInlineAgentSurfaceErrors_ActionableMessage verifies that the error
+// message for inline [[agent]] tables is actionable: it names the agents,
+// explains the migration path, and points at `gc doctor --fix`.
+func TestLegacyInlineAgentSurfaceErrors_ActionableMessage(t *testing.T) {
+	cases := []struct {
+		name     string
+		agents   []Agent
+		contains []string // each error must contain these substrings
+	}{
+		{
+			name:   "single agent",
+			agents: []Agent{{Name: "pilot"}},
+			contains: []string{
+				"\"pilot\"",
+				"agents/pilot/agent.toml",
+				"drop the `name` key",
+				"directory name becomes the agent name",
+				"gc doctor --fix",
+			},
+		},
+		{
+			name:   "two agents",
+			agents: []Agent{{Name: "mayor"}, {Name: "pilot"}},
+			contains: []string{
+				"\"mayor\" and \"pilot\"",
+				"agents/<name>/agent.toml",
+				"drop the `name` key",
+				"directory name becomes the agent name",
+				"gc doctor --fix",
+			},
+		},
+		{
+			name:   "three agents",
+			agents: []Agent{{Name: "deacon"}, {Name: "mayor"}, {Name: "pilot"}},
+			contains: []string{
+				"\"deacon\", \"mayor\", and \"pilot\"",
+				"agents/<name>/agent.toml",
+				"drop the `name` key",
+				"directory name becomes the agent name",
+				"gc doctor --fix",
+			},
+		},
+		{
+			name:   "agent without name",
+			agents: []Agent{{Name: ""}},
+			contains: []string{
+				"agents/<name>/agent.toml",
+				"drop the `name` key",
+				"directory name becomes the agent name",
+				"gc doctor --fix",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &City{Agents: tc.agents}
+			errs := LegacyInlineAgentSurfaceErrors(cfg, "city.toml")
+			if len(errs) != 1 {
+				t.Fatalf("got %d errors, want 1: %v", len(errs), errs)
+			}
+			for _, want := range tc.contains {
+				if !strings.Contains(errs[0], want) {
+					t.Errorf("error = %q, want substring %q", errs[0], want)
+				}
+			}
+		})
 	}
 }
