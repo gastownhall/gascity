@@ -37,11 +37,13 @@ import (
 // acknowledgement's trigger work.
 
 // drainAckRewakeTick runs one controller tick in CityRuntime.tick order.
+// sp is the city's session provider: a bare provider for simple cases, or a
+// composite (e.g. the auto ACP router) when a test drives routed sessions.
 func drainAckRewakeTick(
 	t *testing.T,
 	cityPath string,
 	cfg *config.City,
-	sp *runtime.Fake,
+	sp runtime.Provider,
 	store beads.Store,
 	dops drainOps,
 	dt *drainTracker,
