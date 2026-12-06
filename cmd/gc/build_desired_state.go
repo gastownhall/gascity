@@ -2140,10 +2140,13 @@ func collectAssignedWorkBeadsWithStores(
 			var err error
 			var errs []error
 			if len(assignees) == 0 {
-				ready, err = cache.liveReady(source.store, label, beads.ReadyQuery{Limit: reads.ReadyLimit(cfg)})
+				// Apply the wake limit after the assignee predicate: a limited
+				// unfiltered read lets an unassigned prefix hide assigned work.
+				ready, err = cache.liveReady(source.store, label, beads.ReadyQuery{})
 				if err != nil {
 					errs = append(errs, fmt.Errorf("Ready(): %w", err))
 				}
+				ready = firstAssignedReady(ready, reads.ReadyLimit(cfg))
 			} else {
 				for _, assignee := range assignees {
 					part, partErr := cache.liveReady(source.store, label, beads.ReadyQuery{Assignee: assignee, Limit: reads.ReadyLimit(cfg)})
@@ -2176,6 +2179,22 @@ func collectAssignedWorkBeadsWithStores(
 		}
 	}
 	return result, resultStores, resultStoreRefs, readyAssigned, partial
+}
+
+// firstAssignedReady returns, in order, the first limit beads that carry an
+// assignee (every one when limit <= 0). It copies, so the shared per-pass
+// ready snapshot it may be handed is never modified.
+func firstAssignedReady(ready []beads.Bead, limit int) []beads.Bead {
+	var out []beads.Bead
+	for _, b := range ready {
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+		if strings.TrimSpace(b.Assignee) != "" {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 func assignedWorkReadyLimit(cfg *config.City) int {
@@ -3556,8 +3575,8 @@ func filterReadySnapshot(rows []beads.Bead, query beads.ReadyQuery) []beads.Bead
 		// No selector: the whole snapshot is the result. Return the shared
 		// per-pass memo by reference, matching controllerDemandReady's live path,
 		// so demand reads stay allocation-free. The result is read-only per the
-		// readyDemandCache contract; no production caller passes an empty query
-		// (every liveReady call carries an Assignee or a Limit).
+		// readyDemandCache contract; the one empty-query caller, the
+		// assigned-work fallback, copies through firstAssignedReady.
 		return rows
 	}
 	out := make([]beads.Bead, 0, len(rows))
