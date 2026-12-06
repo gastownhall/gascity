@@ -855,6 +855,37 @@ func TestFinalizeUnknownVerdictFailsWithHardContractFailure(t *testing.T) {
 	}
 }
 
+func TestFinalizeUnknownVerdictContributesNoFindingsEvidenceOrUsage(t *testing.T) {
+	got := finalize([]LaneOutput{
+		{
+			LaneID:        lanePrimary,
+			Verdict:       "approve",
+			FindingsCount: 1,
+			Findings: []Finding{
+				{Title: "bug", File: "main.go", Start: 12},
+			},
+			Evidence:            []Evidence{{Kind: "file", Path: "main.go"}},
+			Usage:               &Usage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15},
+			ReadOnlyEnforcement: ReadOnlyEnforcement{Observed: true, Enabled: true, Passed: true},
+		},
+	})
+	if got.Verdict != VerdictFail {
+		t.Fatalf("Verdict = %q, want fail", got.Verdict)
+	}
+	if got.FailureReason != "lane=primary reason=unknown_verdict_value" {
+		t.Fatalf("FailureReason = %q, want lane=primary reason=unknown_verdict_value", got.FailureReason)
+	}
+	if got.FindingsCount != 0 || len(got.Findings) != 0 {
+		t.Fatalf("Findings = %#v (count %d), want none from unknown-verdict lane", got.Findings, got.FindingsCount)
+	}
+	if len(got.Evidence) != 0 {
+		t.Fatalf("Evidence = %#v, want none from unknown-verdict lane", got.Evidence)
+	}
+	if got.Usage != nil {
+		t.Fatalf("Usage = %#v, want nil from unknown-verdict lane", got.Usage)
+	}
+}
+
 func TestFinalizeTransientFailureOutranksFindings(t *testing.T) {
 	got := finalize([]LaneOutput{
 		{

@@ -111,8 +111,6 @@ func Finalize(subject, baseRef string, outputs []LaneOutput) Summary {
 			summary.Verdict = VerdictPassWithFindings
 		case VerdictFail:
 			hardFailures = append(hardFailures, formatLaneFailure(lane.LaneID, "lane_failed"))
-		default:
-			hardFailures = append(hardFailures, formatLaneFailure(lane.LaneID, "unknown_verdict_value"))
 		}
 	}
 
