@@ -298,7 +298,7 @@ func releaseOrphanedPoolAssignments(
 	claimGate := newForeignClaimGate(cfg, sessionStore)
 	defer claimGate.log()
 	for i, wb := range assignedWorkBeads {
-		if wb.Status != "open" && wb.Status != "in_progress" {
+		if wb.Status != "open" && wb.Status != "in_progress" && !storeBlocked(wb) {
 			continue
 		}
 		// A bead carrying bd's human label waits on a person. Route-scoped
@@ -1006,7 +1006,7 @@ func releasePoolAssignmentWithRecheck(store beads.Store, wb beads.Bead, clearDet
 	if clearDetached {
 		opts.Metadata[detachedProbeMetadataKey] = ""
 	}
-	outcome, err := releaseAssignmentFenced(store, wb, opts)
+	outcome, err := releaseAssignmentFenced(store, wb, opts, beadStatus)
 	switch {
 	case err != nil:
 		log.Printf("releaseOrphanedPoolAssignments: releasing orphaned pool assignment %s: %v", wb.ID, err)
