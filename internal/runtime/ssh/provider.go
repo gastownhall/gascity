@@ -61,6 +61,13 @@ func paneTarget(name string) string {
 // Kubernetes provider uses. One host runs many sessions, each its own tmux
 // session named by the session name (which is the carrier's tmux target).
 //
+// Every verb that takes no context is cut at a per-verb bound,
+// [defaultVerbTimeout] (30 seconds) unless a test sets verbTimeout: a verb that
+// exceeds it returns an error wrapping both [runtime.ErrRuntimeUnavailable]
+// and [context.DeadlineExceeded]. Verbs that take a context (Start, Relaunch,
+// Exec) run under the caller's deadline instead. [Provider.Attach] is exempt
+// from the bound: it is interactive and long-lived.
+//
 // v0 scope: lifecycle (start/stop/is-running/list), the driving verbs, meta,
 // activity, attach, and startup orchestration (PreStart / SessionSetup /
 // SessionSetupScript / SessionLive / post-start liveness / initial Nudge). Still
@@ -90,11 +97,13 @@ var (
 // suffices to catch an agent that dies immediately, e.g. a stale --resume key).
 const defaultPostStartSettle = time.Second
 
-// defaultVerbTimeout bounds every Provider method that takes no context
-// (Stop, IsRunning, the meta and driving verbs, the probes): the remote calls
-// of one such verb share this deadline, so a box that stops answering
-// mid-call fails the verb with runtime.ErrRuntimeUnavailable instead of
-// hanging its caller.
+// defaultVerbTimeout bounds each Provider method that runs its remote calls
+// under [Provider.verbContext] (Stop, IsRunning, the meta and driving verbs,
+// the probes): the remote calls of one such verb share this deadline, so a box
+// that stops answering mid-call fails the verb with
+// runtime.ErrRuntimeUnavailable instead of hanging its caller. It does not
+// bound [Provider.Attach], which takes no context but is interactive and
+// long-lived, nor the methods that take a context (Start, Relaunch, Exec).
 const defaultVerbTimeout = 30 * time.Second
 
 // verbContext returns the deadline-bound context a context-free verb runs its
@@ -618,6 +627,8 @@ func (p *Provider) IsAttachedWithError(name string) (bool, error) {
 }
 
 // Attach connects the local terminal to the remote tmux session over ssh -t.
+// It is exempt from [defaultVerbTimeout]: an attach is interactive and
+// long-lived, so it runs until the user detaches.
 func (p *Provider) Attach(name string) error {
 	if err := checkName(name); err != nil {
 		return fmt.Errorf("ssh attach: %w", err)
