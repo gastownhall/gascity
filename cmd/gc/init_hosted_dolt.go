@@ -282,6 +282,7 @@ func (o hostedDoltInitOptions) providerScopeEndpoint(intent providerScopeIntent)
 		Host:     strings.TrimSpace(o.Host),
 		Port:     strings.TrimSpace(o.Port),
 		Database: strings.TrimSpace(o.Database),
+		User:     strings.TrimSpace(o.User),
 	}
 }
 

@@ -1315,27 +1315,14 @@ esac
 	}
 }
 
-// TestGcBeadsBdInitVerifiedEmptyStoreInitializesWithoutForce pins the fix for
-// ga-h8haz6 / ga-k8l7y9: once op_init's post-lock revalidation confirms the
-// target database is genuinely empty (bd_runtime_store_holds_bd_tables
-// answers bdTablesAbsent, not merely "undetermined"), the fall-through init
-// must not run `bd init --force`. --force is bd's --reinit-local, and
-// --reinit-local runs a writable, 5-second-bounded countExistingIssues
-// preflight that migrates a cursor-0 database and can be cut mid-migration on
-// a loaded host -- the #5920 shared-store gate then refuses bd's own main
-// open on the resulting partial schema (a random vNN < v66). There is
-// nothing on a verified-empty store for --force to protect: bd's own
-// local-data guard is the only thing --force was getting past, and it is gc's
-// own pre-seeded metadata.json stub that trips that guard. Setting the stub
-// aside before a PLAIN bd init clears the guard without ever invoking the
-// destructive reinit preflight.
-//
-// Fails today: op_init still runs the fall-through `run_bd_init_pinned`
-// unconditionally with the force flag the classification set, so the
-// recorded invocation shows metadata.json still present ("metadata=yes") and
-// argv carrying --force, not the plain "init --quiet --server -p gc
-// --database hq" this test requires.
-func TestGcBeadsBdInitVerifiedEmptyStoreInitializesWithoutForce(t *testing.T) {
+// runGcBeadsBdLegacyInitOverEmptyStore drives the script's init op against a
+// registered, genuinely empty database with a fake bd and dolt, and returns what
+// the fake bd recorded for its init invocation. seedMetadata chooses between a
+// scope gc already stubbed (the verified-empty plain-init path) and a fresh one
+// (the fall-through run_bd_init_pinned); extraEnv is added to the op's
+// environment.
+func runGcBeadsBdLegacyInitOverEmptyStore(t *testing.T, seedMetadata bool, extraEnv ...string) string {
+	t.Helper()
 	cityPath := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
 		t.Fatal(err)
@@ -1343,9 +1330,11 @@ func TestGcBeadsBdInitVerifiedEmptyStoreInitializesWithoutForce(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(cityPath, ".beads"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cityPath, ".beads", "metadata.json"),
-		[]byte(`{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"hq"}`), 0o644); err != nil {
-		t.Fatal(err)
+	if seedMetadata {
+		if err := os.WriteFile(filepath.Join(cityPath, ".beads", "metadata.json"),
+			[]byte(`{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"hq"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	materializeBuiltinPacksForTest(t, cityPath)
@@ -1434,11 +1423,11 @@ esac
 		t.Fatal(err)
 	}
 
-	stdout, stderr, err := runGCBeadsBdCommand(t, sanitizedBaseEnv(append(gcBeadsBdTestHomeEnv(t),
+	stdout, stderr, err := runGCBeadsBdCommand(t, sanitizedBaseEnv(append(append(gcBeadsBdTestHomeEnv(t),
 		"GC_CITY_PATH="+cityPath,
 		"GC_DOLT_INIT_LOCK_DIR="+t.TempDir(),
 		"PATH="+strings.Join([]string{binDir, os.Getenv("PATH")}, string(os.PathListSeparator)),
-	)...), script, "init", cityPath, "gc", "hq")
+	), extraEnv...)...), script, "init", cityPath, "gc", "hq")
 	out := stdout + stderr
 	if err != nil {
 		t.Fatalf("init on a verified-empty store should succeed, got error %v:\n%s", err, out)
@@ -1448,7 +1437,34 @@ esac
 	if readErr != nil {
 		t.Fatalf("read init state: %v", readErr)
 	}
-	gotState := string(stateData)
+	if _, statErr := os.Stat(filepath.Join(cityPath, ".beads", "metadata.json.gc-init-stub")); statErr == nil {
+		t.Fatalf("metadata.json.gc-init-stub left behind after a successful plain init; it must be removed once bd init succeeds")
+	}
+	return string(stateData)
+}
+
+// TestGcBeadsBdInitVerifiedEmptyStoreInitializesWithoutForce pins the fix for
+// ga-h8haz6 / ga-k8l7y9: once op_init's post-lock revalidation confirms the
+// target database is genuinely empty (bd_runtime_store_holds_bd_tables
+// answers bdTablesAbsent, not merely "undetermined"), the fall-through init
+// must not run `bd init --force`. --force is bd's --reinit-local, and
+// --reinit-local runs a writable, 5-second-bounded countExistingIssues
+// preflight that migrates a cursor-0 database and can be cut mid-migration on
+// a loaded host -- the #5920 shared-store gate then refuses bd's own main
+// open on the resulting partial schema (a random vNN < v66). There is
+// nothing on a verified-empty store for --force to protect: bd's own
+// local-data guard is the only thing --force was getting past, and it is gc's
+// own pre-seeded metadata.json stub that trips that guard. Setting the stub
+// aside before a PLAIN bd init clears the guard without ever invoking the
+// destructive reinit preflight.
+//
+// Fails today: op_init still runs the fall-through `run_bd_init_pinned`
+// unconditionally with the force flag the classification set, so the
+// recorded invocation shows metadata.json still present ("metadata=yes") and
+// argv carrying --force, not the plain "init --quiet --server -p gc
+// --database hq" this test requires.
+func TestGcBeadsBdInitVerifiedEmptyStoreInitializesWithoutForce(t *testing.T) {
+	gotState := runGcBeadsBdLegacyInitOverEmptyStore(t, true)
 	if !strings.Contains(gotState, "metadata=no") {
 		t.Fatalf("bd init ran with metadata.json still present; the stub must be set aside before a plain init on a verified-empty store:\n%s", gotState)
 	}
@@ -1458,9 +1474,50 @@ esac
 	if strings.Contains(gotState, "--force") || strings.Contains(gotState, "--reinit-local") {
 		t.Fatalf("bd init ran with --force/--reinit-local against a verified-empty store; there is nothing there for --force to protect, and --reinit-local is what triggers bd's 5s writable countExistingIssues preflight (#5920):\n%s", gotState)
 	}
+	if strings.Contains(gotState, "--server-user") {
+		t.Fatalf("bd init was handed --server-user although no account is configured; a scope with none must keep the metadata bd has always written:\n%s", gotState)
+	}
+}
 
-	if _, statErr := os.Stat(filepath.Join(cityPath, ".beads", "metadata.json.gc-init-stub")); statErr == nil {
-		t.Fatalf("metadata.json.gc-init-stub left behind after a successful plain init; it must be removed once bd init succeeds")
+// The configured account reaches bd's init in both legacy arms, so bd connects
+// and persists dolt_server_user as that account instead of root. The test is on
+// GC_DOLT_USER, not on the script's DOLT_USER, which defaults to root.
+func TestGcBeadsBdLegacyInitHandsBdTheConfiguredUser(t *testing.T) {
+	for _, arm := range []struct {
+		name         string
+		seedMetadata bool
+	}{
+		{name: "plain init over a verified-empty store", seedMetadata: true},
+		{name: "init of a fresh scope", seedMetadata: false},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			got := runGcBeadsBdLegacyInitOverEmptyStore(t, arm.seedMetadata, "GC_DOLT_USER=cityuser")
+			if !strings.Contains(got, "--server-user cityuser") {
+				t.Fatalf("bd init was not handed the configured account:\n%s", got)
+			}
+		})
+	}
+}
+
+// With nothing configured neither arm passes --server-user: DOLT_USER's root
+// default must not leak into bd's argv or into dolt_server_user.
+func TestGcBeadsBdLegacyInitPassesNoUserWhenNoneConfigured(t *testing.T) {
+	for _, arm := range []struct {
+		name         string
+		seedMetadata bool
+	}{
+		{name: "plain init over a verified-empty store", seedMetadata: true},
+		{name: "init of a fresh scope", seedMetadata: false},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			got := runGcBeadsBdLegacyInitOverEmptyStore(t, arm.seedMetadata)
+			if !strings.Contains(got, "args=init") {
+				t.Fatalf("bd init did not run:\n%s", got)
+			}
+			if strings.Contains(got, "--server-user") {
+				t.Fatalf("bd init was handed --server-user although no account is configured:\n%s", got)
+			}
+		})
 	}
 }
 

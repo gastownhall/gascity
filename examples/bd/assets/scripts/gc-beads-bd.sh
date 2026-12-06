@@ -4244,11 +4244,19 @@ run_bd_init_pinned() {
     if [ "$force_init" = "true" ]; then
         set -- "$@" --force
     fi
-    run_bd_pinned "$dir" "$@" --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
-        --server-host "$host" --server-port "$DOLT_PORT" "$dir" 8>&- || {
-            dump_bd_init_forensics "$dolt_database"
-            die "bd init failed for $dir"
-        }
+    set -- "$@" --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
+        --server-host "$host" --server-port "$DOLT_PORT"
+    # Test the configured account (GC_DOLT_USER), not DOLT_USER: DOLT_USER
+    # defaults to root, and run_bd_pinned re-exports it, so only the
+    # environment this op was given says whether an account was configured.
+    # bd persists the account it is handed as dolt_server_user.
+    if [ -n "${GC_DOLT_USER:-}" ]; then
+        set -- "$@" --server-user "$GC_DOLT_USER"
+    fi
+    run_bd_pinned "$dir" "$@" "$dir" 8>&- || {
+        dump_bd_init_forensics "$dolt_database"
+        die "bd init failed for $dir"
+    }
 }
 
 # run_bd_init_pinned_over_verified_empty runs a PLAIN bd init (no --force)
@@ -4266,7 +4274,8 @@ run_bd_init_pinned() {
 # next open (ga-k8l7y9, ga-h8haz6, gastownhall/beads#6746).
 #
 # The plain-init argv below intentionally mirrors run_bd_init_pinned's
-# non-force branch; change both together if either changes.
+# non-force branch, --server-user included; change both together if either
+# changes.
 run_bd_init_pinned_over_verified_empty() {
     local dir="$1"
     local prefix="$2"
@@ -4277,8 +4286,12 @@ run_bd_init_pinned_over_verified_empty() {
     if [ -f "$metadata_path" ]; then
         mv -f "$metadata_path" "$stub_aside" || die "could not set aside metadata stub for $dir before a plain bd init over a verified-empty store"
     fi
-    if ! run_bd_pinned "$dir" init --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
-        --server-host "$host" --server-port "$DOLT_PORT" "$dir" 8>&-; then
+    set -- init --quiet --server -p "$prefix" --database "$dolt_database" --skip-hooks --skip-agents \
+        --server-host "$host" --server-port "$DOLT_PORT"
+    if [ -n "${GC_DOLT_USER:-}" ]; then
+        set -- "$@" --server-user "$GC_DOLT_USER"
+    fi
+    if ! run_bd_pinned "$dir" "$@" "$dir" 8>&-; then
         if [ -f "$stub_aside" ]; then
             mv -f "$stub_aside" "$metadata_path" || die "bd init failed for $dir, and could not restore the metadata stub set aside at $stub_aside; restore it manually before retrying"
         fi
@@ -5502,6 +5515,15 @@ op_provider_owned_init() {
                 else
                     [ -n "${GC_DOLT_HOST:-}" ] && [ -n "${GC_DOLT_PORT:-}" ] || die "direct-external init requires GC_DOLT_HOST and GC_DOLT_PORT"
                     set -- "$@" --server-host "$GC_DOLT_HOST" --server-port "$GC_DOLT_PORT"
+                fi
+                # bd takes the account it connects as at init from
+                # --server-user alone, and persists it as dolt_server_user in
+                # metadata.json. Without the flag it connects as root even when
+                # the server only knows another account. Only a configured
+                # account is handed over: bd refuses an empty value, and a
+                # city with none keeps the metadata bd has always written.
+                if [ -n "${GC_DOLT_USER:-}" ]; then
+                    set -- "$@" --server-user "$GC_DOLT_USER"
                 fi
             fi
             ;;
