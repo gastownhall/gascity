@@ -107,6 +107,9 @@ func TestPoolSeatSelfCompleteDrainAckStopsACPRuntimeBehindAutoRouter(t *testing.
 		queuedWork bool
 	}{
 		{name: "seeded_route_queued_work", routeSeeded: true, queuedWork: true},
+		// The v1.4.0 leak shape: a live ACP seat missing from the route
+		// table while it is still desired.
+		{name: "stale_route_queued_work", queuedWork: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
