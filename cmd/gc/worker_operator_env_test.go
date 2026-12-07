@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -65,7 +66,8 @@ func workerOperatorEnvWant() map[string]string {
 		"HOME":           "/configured/provider-home",
 		"GC_HOME":        "/configured/workspace-state",
 		"PATH":           "/configured/provider-bin",
-		"ENV_PRECEDENCE": "provider",
+		"ENV_PRECEDENCE": "agent",
+		"AGENT_ONLY":     "agent",
 		"WORKSPACE_ONLY": "workspace",
 		"PROVIDER_ONLY":  "provider",
 	}
@@ -93,6 +95,9 @@ provider = "file"
 [[agent]]
 name = "runner"
 provider = "fixture"
+[agent.env]
+ENV_PRECEDENCE = "agent"
+AGENT_ONLY = "agent"
 [providers.fixture]
 command = %q
 prompt_mode = "none"
@@ -119,7 +124,9 @@ PROVIDER_ONLY = "provider"
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyWorkerCreateRuntimeInputs(&resolvedCfg, cfg, cityPath, "runner", "", resolved)
+	if err := applyWorkerCreateRuntimeInputs(&resolvedCfg, cfg, cityPath, "runner", "", "", resolved); err != nil {
+		t.Fatal(err)
+	}
 	handle, err := factory.SessionForResolvedRuntime(resolvedCfg)
 	if err != nil {
 		t.Fatal(err)
@@ -161,8 +168,11 @@ PROVIDER_ONLY = "provider"
 		t.Fatal("fixture did not carry its unconfigured native USER to Provider.Start")
 	}
 	for key, want := range workerOperatorEnvWant() {
-		if start.Env[key] != want {
-			t.Fatalf("fixture failed to reach Provider.Start with configured Env[%s]", key)
+		if key == "PATH" {
+			want = filepath.Dir(exe) + string(os.PathListSeparator) + want
+		}
+		if got := start.Env[key]; got != want {
+			t.Fatalf("Provider.Start Env[%s] = %q, want %q", key, got, want)
 		}
 	}
 	bead, err := store.Get(info.ID)

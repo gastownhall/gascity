@@ -324,7 +324,9 @@ func newWorkerSessionHandleForResolvedRuntimeWithConfig(
 	if err != nil {
 		return nil, err
 	}
-	applyWorkerCreateRuntimeInputs(&sessionCfg, cfg, cityPath, template, transport, resolved)
+	if err := applyWorkerCreateRuntimeInputs(&sessionCfg, cfg, cityPath, template, alias, transport, resolved); err != nil {
+		return nil, err
+	}
 	return factory.SessionForResolvedRuntime(sessionCfg)
 }
 
@@ -332,20 +334,24 @@ func newWorkerSessionHandleForResolvedRuntimeWithConfig(
 // direct CLI create's runtime: the session environment, the provider-overlay
 // staging hints, and the program-status capture arm. Direct creates build
 // runtime.Config here rather than through resolveTemplate.
-func applyWorkerCreateRuntimeInputs(sessionCfg *worker.ResolvedSessionConfig, cfg *config.City, cityPath, template, transport string, resolved *config.ResolvedProvider) {
+func applyWorkerCreateRuntimeInputs(sessionCfg *worker.ResolvedSessionConfig, cfg *config.City, cityPath, template, alias, transport string, resolved *config.ResolvedProvider) error {
 	// Project the workspace environment here before handing the runtime to the
 	// worker factory. In particular, workspace.env BD_BIN must follow the same
 	// schema-compatible executable as the controller and resumed sessions.
-	sessionEnv := resolvedWorkerSessionEnvWithConfig(cityPath, cfg, resolved, transport)
+	sessionEnv, err := resolvedWorkerSessionEnvWithConfig(cityPath, cfg, resolved, template, alias, transport)
+	if err != nil {
+		return err
+	}
 	sessionCfg.Runtime.SessionEnv = sessionEnv
 	sessionCfg.Runtime.Hints.Env = sessionEnv
-	sessionCfg.Runtime.Hints.OperatorEnv = workerOperatorEnv(cfg, resolved)
+	sessionCfg.Runtime.Hints.OperatorEnv = workerOperatorEnv(cfg, resolved, template)
 	sessionCfg.Runtime.Hints.ProgramStatus, _ = config.ProgramStatusLaunchFor(cfg, resolved, transport)
 	// Stage provider-overlay hooks on the CLI create path the same way the
 	// reconciler create path does; resolvedWorkerSessionConfigWithConfig builds
 	// runtime.Config directly and never routes through resolveTemplate
 	// (gc-6bw8o).
 	applyWorkerOverlayHints(&sessionCfg.Runtime.Hints, cfg, cityPath, template, resolved)
+	return nil
 }
 
 func resolvedWorkerSessionConfigWithConfig(
@@ -395,8 +401,8 @@ func resolvedWorkerSessionConfigWithConfig(
 	// for the CLI create-mode path. Without this, `gc session` /
 	// `gc session start` style direct creates land with SessionEnv
 	// lacking GC_CITY / GC_CITY_PATH / GC_CITY_RUNTIME_DIR, and the
-	// spawned shell cannot locate its city. Rig-scoped env remains a
-	// create-time contract owned by template_resolve.go. Matches the resume-path
+	// spawned shell cannot locate its city. Scope is projected by the caller
+	// once the configured template and rig are known. Matches the resume-path
 	// reseed at resolvedWorkerRuntimeWithConfigAndMetadata and the
 	// API-side seeding in internal/api/session_resolved_config.go.
 	// Regression for upstream gastownhall/gascity#101 (re-opened).
@@ -441,46 +447,65 @@ func resolvedWorkerSessionConfigWithConfig(
 // create and resume paths. Workspace environment belongs between the ambient
 // provider process context and provider-authored values, matching the
 // canonical resolveTemplate layering. The program-status env (empty unless
-// armed for transport) follows the provider env, as on the template launch
+// armed for transport) follows the provider and agent env, as on the template launch
 // path (applyTemplateProgramStatus). Identity and controller-only overlays
 // remain authoritative at the end.
-func resolvedWorkerSessionEnvWithConfig(cityPath string, cfg *config.City, resolved *config.ResolvedProvider, transport string) map[string]string {
+func resolvedWorkerSessionEnvWithConfig(cityPath string, cfg *config.City, resolved *config.ResolvedProvider, template, qualifiedName, transport string) (map[string]string, error) {
 	if resolved == nil {
-		return nil
+		return nil, nil
 	}
-	var workspaceEnv map[string]string
+	var workspaceEnv, agentEnv, scopeEnv map[string]string
 	if cfg != nil {
 		workspaceEnv = cfg.Workspace.Env
+		if agentCfg := findSessionAgentByTemplate(cfg, template); agentCfg != nil && strings.TrimSpace(cityPath) != "" {
+			agentEnv = agentCfg.Env
+			qualifiedName = firstNonEmptyGCString(qualifiedName, agentCfg.QualifiedName(), template)
+			ctx := sessionSetupContextForAgent(cityPath, cfg.EffectiveCityName(), qualifiedName, agentCfg, cfg.Rigs)
+			var err error
+			scopeEnv, err = sessionScopeEnv(cityPath, ctx.Rig, ctx.RigRoot, ctx.RigRoot, cfg.Rigs)
+			if err != nil {
+				return nil, fmt.Errorf("agent %q: building session backend env: %w", qualifiedName, err)
+			}
+			if beadsDir, ok := agentCfg.Env["BEADS_DIR"]; ok {
+				scopeEnv["BEADS_DIR"] = processenv.ExpandSessionEnvValue(beadsDir)
+			}
+		}
 	}
 	_, programStatusEnv := config.ProgramStatusLaunchFor(cfg, resolved, transport)
 	sessionEnv := mergeEnv(
 		providerProcessPassthroughEnv(),
 		expandEnvMap(workspaceEnv),
 		expandEnvMap(resolved.Env),
+		expandEnvMap(agentEnv),
 		expandEnvMap(programStatusEnv),
+		scopeEnv,
 		processenv.ControllerOnlyEnvOverlay(),
 	)
 	if strings.TrimSpace(cityPath) != "" {
 		sessionEnv = mergeEnv(sessionEnv, cityIdentityAnchorsForCity(cityPath))
 	}
-	return sessionEnv
+	processenv.PrependGCBinDirToPATH(sessionEnv, sessionEnv["GC_BIN"])
+	return sessionEnv, nil
 }
 
 // workerOperatorEnv returns the operator-authored environment a worker create
-// or resume start merges into the session env: workspace env, then provider
+// or resume start merges into the session env: workspace, provider, and agent
 // env, expanded as resolvedWorkerSessionEnvWithConfig expands them. It is what
 // the start hands to Provider.Start as Config.OperatorEnv, so an adapter can
 // tell configured values from the controller's inherited process context. The
 // controller never hashes this config, so filling it moves no fingerprint.
-func workerOperatorEnv(cfg *config.City, resolved *config.ResolvedProvider) map[string]string {
+func workerOperatorEnv(cfg *config.City, resolved *config.ResolvedProvider, template string) map[string]string {
 	if resolved == nil {
 		return nil
 	}
-	var workspaceEnv map[string]string
+	var workspaceEnv, agentEnv map[string]string
 	if cfg != nil {
 		workspaceEnv = cfg.Workspace.Env
+		if agentCfg := findSessionAgentByTemplate(cfg, template); agentCfg != nil {
+			agentEnv = agentCfg.Env
+		}
 	}
-	return mergeEnv(expandEnvMap(workspaceEnv), expandEnvMap(resolved.Env))
+	return mergeEnv(expandEnvMap(workspaceEnv), expandEnvMap(resolved.Env), expandEnvMap(agentEnv))
 }
 
 func workerHandleForSessionWithConfig(cityPath string, store beads.Store, sp runtime.Provider, cfg *config.City, id string) (worker.Handle, error) {
@@ -776,15 +801,18 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 	// Reseed the city-anchored identity vars (GC_CITY, GC_CITY_PATH,
 	// GC_CITY_RUNTIME_DIR) on top of the provider env. Without this,
 	// session restart paths drop the city anchor and the spawned shell
-	// cannot locate its city. Rig-scoped env remains a create-time
-	// contract owned by template_resolve.go.
+	// cannot locate its city. Restore the same storage scope as template
+	// creation so a fresh runtime routes to the correct bead store.
 	// Regression for upstream gastownhall/gascity#101 (re-opened).
 	//
 	// Identity-only (no GC_CONTROL_DISPATCHER_TRACE_DEFAULT): the
 	// dispatcher trace path is per-dispatcher-qualified and must not be
 	// overwritten with the city-uniform default here. template_resolve.go
 	// owns the qualified override for the CLI create path.
-	sessionEnv := resolvedWorkerSessionEnvWithConfig(cityPath, cfg, resolved, transport)
+	sessionEnv, err := resolvedWorkerSessionEnvWithConfig(cityPath, cfg, resolved, info.Template, firstNonEmptyGCString(info.AgentName, info.Template), transport)
+	if err != nil {
+		return nil, err
+	}
 	programStatusArm, _ := config.ProgramStatusLaunchFor(cfg, resolved, transport)
 	// Resolve session_live so resumed sessions get re-themed (status bar,
 	// keybindings) the same way reconciler-started sessions do. Without this,
@@ -820,7 +848,7 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 	}.ToRuntimeConfig()
 	runtimeHints.WorkDir = workDir
 	runtimeHints.Env = sessionEnv
-	runtimeHints.OperatorEnv = workerOperatorEnv(cfg, resolved)
+	runtimeHints.OperatorEnv = workerOperatorEnv(cfg, resolved, info.Template)
 	runtimeHints.MCPServers = mcpServers
 	// Stage provider-overlay hooks on resume the same way the reconciler create
 	// path does; this resume resolver builds runtime.Config directly and never
