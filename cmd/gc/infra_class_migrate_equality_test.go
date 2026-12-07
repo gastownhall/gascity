@@ -340,6 +340,27 @@ func TestInfraMigrationRowPreservesClass(t *testing.T) {
 	}
 }
 
+// TestInfraMigrationRowStripsStatusDetail pins the strip the equality stage's
+// StatusDetail exemption only tolerates: StatusDetail is the wire projection of
+// what reading the source produced, and it is not json:"-", so a copy that kept
+// it would be persisted by SQLiteStore through bead_json and served back after
+// the binding's own Status moved on.
+func TestInfraMigrationRowStripsStatusDetail(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bead beads.Bead
+	}{
+		{"not parked", beads.Bead{ID: "gc-1", Title: "t", Type: "session", Status: "in_progress", SourceStatus: "in_progress", StatusDetail: "in_progress"}},
+		{"parked", beads.Bead{ID: "gc-2", Title: "t", Type: "session", Status: "open", SourceStatus: "review", StatusDetail: "review"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := infraMigrationRow(tc.bead).StatusDetail; got != "" {
+				t.Fatalf("infraMigrationRow kept StatusDetail = %q, want empty: SQLiteStore would otherwise persist the source status %q through bead_json and serve it after the binding's Status moved on", got, tc.bead.StatusDetail)
+			}
+		})
+	}
+}
+
 // infraEqualityDestination opens the deployed SQLite destination at a temporary
 // binding root, through the production opener, and returns the opener the
 // equality stage takes alongside the writing handle. The destination is never
