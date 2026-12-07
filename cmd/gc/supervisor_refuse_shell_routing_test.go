@@ -89,6 +89,11 @@ func TestSupervisorInstallPrintsRefusedRoutingNoticeOnStderr(t *testing.T) {
 	supervisorAliveHook = func() int { return 0 }
 	t.Cleanup(func() { supervisorAliveHook = oldAlive })
 	stubSupervisorSystemctlUserAvailable(t, false)
+	// Install's stale-unit sweep runs under the real home and would act on
+	// real gascity-supervisor units. A non-platform GOOS skips that path.
+	oldGOOS := supervisorRuntimeGOOS
+	supervisorRuntimeGOOS = "test-nonplatform"
+	t.Cleanup(func() { supervisorRuntimeGOOS = oldGOOS })
 
 	var stdout, stderr bytes.Buffer
 	code := doSupervisorInstall(&stdout, &stderr)
