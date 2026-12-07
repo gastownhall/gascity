@@ -29,10 +29,6 @@ import (
 // The watch walk is the one that does not, so the exclusion added for
 // gastownhall/gascity#2954 (pack content hashing, #3063) never reached it.
 func TestWatchConfigDirs_RecursiveRootIgnoresRuntimeDirs(t *testing.T) {
-	old := debounceDelay
-	debounceDelay = 5 * time.Millisecond
-	t.Cleanup(func() { debounceDelay = old })
-
 	root := t.TempDir()
 	packFile := filepath.Join(root, "pack.toml")
 	if err := os.WriteFile(packFile, []byte("[pack]\nname = \"p\"\nschema = 1\n"), 0o644); err != nil {
@@ -70,7 +66,7 @@ func TestWatchConfigDirs_RecursiveRootIgnoresRuntimeDirs(t *testing.T) {
 	var dirty atomic.Bool
 	pokeCh := make(chan struct{}, 1)
 	var stderr bytes.Buffer
-	cleanup := watchConfigTargets([]config.WatchTarget{{Path: root, Recursive: true}}, &dirty, pokeCh, &stderr)
+	cleanup := watchConfigTargets([]config.WatchTarget{{Path: root, Recursive: true}}, testConfigDebounce, &dirty, newLegacyWake(pokeCh, nil), &stderr)
 	defer cleanup()
 
 	// Behavioral: writes inside the runtime subtrees must not poke the
