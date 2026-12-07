@@ -27,6 +27,7 @@ func TestConvergeCommentsDescribeDeliveredFlagAsAttemptNotReceipt(t *testing.T) 
 	for _, overstated := range []string{
 		"the prompt was delivered this runtime",
 		"the prompt already landed this incarnation",
+		"runtime already got the prompt",
 	} {
 		if strings.Contains(text, overstated) {
 			t.Errorf("session_level_converge.go comments still say %q; the flag means attempted, not received", overstated)

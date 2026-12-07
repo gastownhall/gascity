@@ -246,8 +246,8 @@ func deriveConvergeActions(d durableFacts, r runtimeFacts) []sessConvergeAction 
 	if r.observed && r.live && d.promptConfigured && d.primedAt == "" {
 		switch {
 		case r.primedEnv:
-			// The runtime already got the prompt this incarnation; persist the
-			// confirmation without re-nudging.
+			// A startup delivery was already attempted this incarnation (not
+			// confirmed receipt); stamp primed_at from the flag without re-nudging.
 			actions = append(actions, actionStampPrimedFromRuntime)
 		case attemptEligible(d):
 			actions = append(actions, actionAttemptPrime)
