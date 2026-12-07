@@ -63,8 +63,6 @@ TestHandleOrdersFeedCachesUntilIndexChanges	fails under the gate: city ListByLab
 TestHandleOrdersFeedIncludesLegacyIssuesTierTrackingBeads	fails under the gate: len(items) = 0, want legacy tracking item: []
 TestHandleOrdersFeedIncludesRigStoreTrackingBeads	fails under the gate: len(items) = 0, want 1
 TestHandleOrdersFeedReturnsWorkflowAndScheduledOrderRuns	fails under the gate: len(items) = 1, want 2
-TestHandleOrdersFeedRootOnlyUsesRootTerminalOutcome	fails under the gate: items = [], want single wf-failed-root item
-TestHandleOrdersFeedSkipsPerRootChildHistoryQueries	fails under the gate: items = [], want single wf-rootonly item
 TestHandleSessionNoCityStore	fails under the gate: got status 200, want 503
 TestHandleStatusCounterFailureReportsPartialWithoutListRetry	fails under the gate: List called on Counter-capable store, want Count path
 TestHandleStatusDegradesWhenReadModelStoreStalls	fails under the gate: status handler did not return while the read model was stalled; degrade timeout not honored

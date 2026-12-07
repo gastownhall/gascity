@@ -402,6 +402,23 @@ func TestHandleOrderDisableThenEnableResolvesFilteredOrder(t *testing.T) {
 	}
 }
 
+// rootOnlyFeedFixture returns a fake state whose city and rig myrig are one
+// store that fails per-root child-history Lists, and the MemStore under it
+// to seed rows in. One store serving both is the shape newFakeState has under
+// GC_TEST_SPLIT_STRICT=1, so the graph class reads the workflow root from the
+// city store in both gate modes. A root seeded in a rig-only store is reached
+// only through the rig's relic leg, which the gate reads as empty, as a split
+// city does.
+func rootOnlyFeedFixture(t *testing.T) (*fakeState, *beads.MemStore) {
+	t.Helper()
+	fs := newFakeState(t)
+	mem := beads.NewMemStore()
+	store := &workflowProjectionStore{MemStore: mem}
+	fs.cityBeadStore = store
+	fs.stores = map[string]beads.Store{"myrig": store}
+	return fs, mem
+}
+
 // TestHandleOrdersFeedSkipsPerRootChildHistoryQueries pins the root-only
 // projection switch: a feed rebuild must not issue per-root child-history
 // Lists (Metadata gc.root_bead_id + IncludeClosed), so a store that fails
@@ -409,10 +426,7 @@ func TestHandleOrderDisableThenEnableResolvesFilteredOrder(t *testing.T) {
 // the switch this surfaced as partial_errors ("workflow history
 // incomplete") on every rebuild against such a store.
 func TestHandleOrdersFeedSkipsPerRootChildHistoryQueries(t *testing.T) {
-	fs := newFakeState(t)
-	fs.cityBeadStore = beads.NewMemStore()
-	mem := beads.NewMemStore()
-	fs.stores = map[string]beads.Store{"myrig": &workflowProjectionStore{MemStore: mem}}
+	fs, mem := rootOnlyFeedFixture(t)
 
 	root, err := mem.Create(beads.Bead{
 		Title: "Deploy",
@@ -473,10 +487,7 @@ func TestHandleOrdersFeedSkipsPerRootChildHistoryQueries(t *testing.T) {
 }
 
 func TestHandleOrdersFeedRootOnlyUsesRootTerminalOutcome(t *testing.T) {
-	fs := newFakeState(t)
-	fs.cityBeadStore = beads.NewMemStore()
-	mem := beads.NewMemStore()
-	fs.stores = map[string]beads.Store{"myrig": &workflowProjectionStore{MemStore: mem}}
+	fs, mem := rootOnlyFeedFixture(t)
 
 	root, err := mem.Create(beads.Bead{
 		Title: "Deploy",
