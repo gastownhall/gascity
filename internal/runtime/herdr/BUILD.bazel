@@ -10,6 +10,7 @@ go_library(
         "agentname.go",
         "attach.go",
         "capabilities.go",
+        "claude_clear.go",
         "claude_text.go",
         "client.go",
         "endpoint_other.go",

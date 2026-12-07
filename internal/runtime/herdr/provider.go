@@ -922,7 +922,7 @@ func (p *Provider) Nudge(name string, content []runtime.ContentBlock) error {
 	if err != nil {
 		return err
 	}
-	return p.c.deliverNudge(ctx, pid, text)
+	return p.deliverNudgeClearing(ctx, name, pid, text)
 }
 
 // Peek reads the current rendered screen ("visible") — the liveness/fingerprint
