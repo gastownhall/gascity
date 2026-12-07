@@ -851,6 +851,84 @@ func TestDeliverSessionNudgeToHeldSessionQueuesWithoutWake(t *testing.T) {
 	}
 }
 
+// TestDeliverSessionNudgeToSuspendedOrZeroCapacityAgentQueuesWithoutStart:
+// a suspended agent, or one allowed zero active sessions, cannot be woken by
+// the controller. A nudge to its stopped session queues and leaves the start
+// to the controller instead of starting it from the caller, which would
+// bypass the controller's ownership of starts. Immediate and wait-idle both.
+func TestDeliverSessionNudgeToSuspendedOrZeroCapacityAgentQueuesWithoutStart(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		suspended bool
+		max       *int
+	}{
+		{"suspended", true, nil},
+		{"zero capacity", false, intPtrNudge(0)},
+	} {
+		for _, mode := range []nudgeDeliveryMode{nudgeDeliveryImmediate, nudgeDeliveryWaitIdle} {
+			t.Run(fmt.Sprintf("%s/%s", tc.name, mode), func(t *testing.T) {
+				t.Setenv("GC_BEADS", "file")
+				dir := t.TempDir()
+				store := openNudgeBeadStore(dir)
+				fake := runtime.NewFake()
+				mgr := newSessionManagerWithConfig(dir, store, fake, nil)
+				info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "worker", Title: "Worker", Command: "claude", WorkDir: dir, Provider: "claude", ExtraMeta: map[string]string{"session_origin": "manual"}})
+				if err != nil {
+					t.Fatalf("Create: %v", err)
+				}
+				if err := mgr.Suspend(context.Background(), testActorIn(t, session.ActorOperator, dir), info.ID, false); err != nil {
+					t.Fatalf("Suspend: %v", err)
+				}
+				sleepUnheld(t, store, info.ID)
+
+				agent := config.Agent{Name: "worker", Provider: "claude", Suspended: tc.suspended, MaxActiveSessions: tc.max}
+				target := nudgeTarget{
+					cityPath:    dir,
+					cfg:         &config.City{Agents: []config.Agent{agent}},
+					sessionID:   info.ID,
+					sessionName: info.SessionName,
+					identity:    "worker",
+					agent:       agent,
+				}
+				prevManaged, prevPoke := nudgeCityUsesManagedReconciler, nudgePokeController
+				nudgeCityUsesManagedReconciler = func(string) bool { return true }
+				pokes := 0
+				nudgePokeController = func(string, reconcilekey.Key) error { pokes++; return nil }
+				t.Cleanup(func() { nudgeCityUsesManagedReconciler, nudgePokeController = prevManaged, prevPoke })
+
+				startsBefore := fake.CountCalls("Start", info.SessionName)
+				var stdout, stderr bytes.Buffer
+				if code := deliverSessionNudgeWithWorker(target, store, fake, mode, &stdout, &stderr); code != 0 {
+					t.Fatalf("deliverSessionNudgeWithWorker = %d, want 0; stderr: %s", code, stderr.String())
+				}
+				if n := fake.CountCalls("Start", info.SessionName); n != startsBefore {
+					t.Fatalf("Start calls = %d, want none; a suspended or zero-capacity agent's session is the controller's to start", n-startsBefore)
+				}
+				if !strings.Contains(stdout.String(), "Queued nudge for "+info.ID) {
+					t.Fatalf("stdout = %q, want a queued confirmation", stdout.String())
+				}
+				got, err := store.Get(info.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Metadata["state"] != "asleep" {
+					t.Fatalf("state = %q, want asleep", got.Metadata["state"])
+				}
+				if got.Metadata["wake_request"] != "" || got.Metadata["wake_requested_at"] != "" {
+					t.Fatalf("row = %v, want no wake request", got.Metadata)
+				}
+				if pokes != 0 {
+					t.Fatalf("pokes = %d, want none", pokes)
+				}
+				pending, _, _, err := listQueuedNudgesForTarget(dir, target, time.Now())
+				if err != nil || len(pending) != 1 {
+					t.Fatalf("pending = %d (%v), want the nudge queued", len(pending), err)
+				}
+			})
+		}
+	}
+}
+
 func TestDeliverSessionNudgeWithWorkerImmediateResumesUnheldSession(t *testing.T) {
 	t.Setenv("GC_BEADS", "file")
 	dir := t.TempDir()
