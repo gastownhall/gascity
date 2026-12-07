@@ -219,6 +219,7 @@ const (
 	DrainUnprojectedBlockersMetadataKey  = "gc.drain_unprojected_blockers"
 	DurationMsMetadataKey                = "gc.duration_ms"
 	DynamicFragmentMetadataKey           = "gc.dynamic_fragment"
+	ExcludeClaimantsMetadataKey          = "gc.exclude_claimants"
 	ExclusiveDrainReservationMetadataKey = "gc.exclusive_drain_reservation"
 	ExecutionRigContextMetadataKey       = "gc.execution_rig_context"
 	ExecutionRoutedToMetadataKey         = "gc.execution_routed_to"
@@ -399,6 +400,15 @@ const (
 	// blocks literal it removed because only the binding holds <id>; there
 	// the entry, payload included, is the only trace of that edge.
 	MigratedCrossEdgesMetadataKey = "gc.migrated_cross_edges"
+	// MigratedParkedHoldMetadataKey records, on a bead a storage migration
+	// carried into a class binding, the hold bd parked it with in its
+	// source store and the binding cannot record (an undated deferral, or a
+	// status such as blocked, pinned or hooked): a JSON object
+	// {status, defer_until}. The binding holds such a bead with a defer_until
+	// far in the future instead, so it stays out of every ready view, and
+	// the reverse migration (`gc storage migrate --to-work`) restores the
+	// recorded status and defer_until from it.
+	MigratedParkedHoldMetadataKey = "gc.migrated_parked_hold"
 	// TriggerBeadStoreRefMetadataKey records the store ref of the bead named by
 	// TriggerBeadIDMetadataKey. Like that key it is controller demand
 	// bookkeeping and never reaches the session's shell.
@@ -407,6 +417,7 @@ const (
 	WorkBranchMetadataKey          = "gc.work_branch"
 	WorkCommitMetadataKey          = "gc.work_commit"
 	WorkDirMetadataKey             = "gc.work_dir"
+	WorkDirReleasedAtMetadataKey   = "gc.work_dir_released_at"
 	WorkOutcomeMetadataKey         = "gc.work_outcome"
 	WorkVerificationMetadataKey    = "gc.work_verification"
 	WorktreeBaseRefMetadataKey     = "gc.worktree_base_ref"
@@ -483,6 +494,12 @@ const OwnerNamespaceMetadataKey = "gc.owner_namespace"
 //
 // The set of valid WorkOutcomeMetadataKey values and the "shipped requires a
 // commit on the branch" rule live with the close gate in cmd/gc.
+
+// WorkDirReleasedAtMetadataKey ("gc.work_dir_released_at") is a best-effort
+// RFC3339 timestamp stamped onto a workflow root by workflow-finalize when the
+// workflow's outcome is Pass and the root carries WorkDirMetadataKey. It is a
+// voluntary end-of-use hint for the borrow-veto reaper scan, never
+// authoritative on its own — a write failure here must not abort finalize.
 
 // FormulaVarPrefix is the dynamic key prefix under which formula-supplied
 // variables are written as gc.var.<name>. The suffix is open-world (a
@@ -683,6 +700,7 @@ var KnownMetadataKeys = []string{
 	DrainUnprojectedBlockersMetadataKey,
 	DurationMsMetadataKey,
 	DynamicFragmentMetadataKey,
+	ExcludeClaimantsMetadataKey,
 	ExclusiveDrainReservationMetadataKey,
 	ExecutionRigContextMetadataKey,
 	ExecutionRoutedToMetadataKey,
@@ -791,11 +809,13 @@ var KnownMetadataKeys = []string{
 	InfraMigratedFromMetadataKey,
 	InfraReversedFromMetadataKey,
 	MigratedCrossEdgesMetadataKey,
+	MigratedParkedHoldMetadataKey,
 	TriggerBeadStoreRefMetadataKey,
 	TruncatedMetadataKey,
 	WorkBranchMetadataKey,
 	WorkCommitMetadataKey,
 	WorkDirMetadataKey,
+	WorkDirReleasedAtMetadataKey,
 	WorkOutcomeMetadataKey,
 	WorkVerificationMetadataKey,
 	WorktreeBaseRefMetadataKey,
