@@ -27,6 +27,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +45,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/testutil"
+	"github.com/gastownhall/gascity/internal/worker/builtin"
 	"github.com/gastownhall/gascity/test/dolttest"
 	"github.com/gastownhall/gascity/test/tmuxtest"
 	"github.com/gastownhall/gascity/test/toolhome"
@@ -745,6 +747,91 @@ func cleanupIntegrationDoltSQLServersUnderRoot(root string) {
 		return
 	}
 	terminateIntegrationPIDs(integrationDoltSQLServerKillSet(procs, root))
+}
+
+// stopIntegrationOwnedProcesses terminates every process still running inside
+// one of roots (by working directory or command line) and waits for each to be
+// reaped, so a fixture removes its directories only after its clients are gone.
+// A bd client the supervisor started for a canceled order escapes the
+// supervisor's parent-death signal, and its db-proxy-child can rewrite
+// .beads/dolt after Dolt stopped. It returns a description of every process
+// that survived, so a failed stop is reported instead of racing RemoveAll.
+func stopIntegrationOwnedProcesses(roots ...string) []string {
+	return stopIntegrationOwnedProcessesWith(readProcessSnapshot, integrationProcessCwd, os.Getpid(), terminateIntegrationPIDs, roots...)
+}
+
+// unreadableProcessSnapshotSurvivor is the cleanup failure reported when the
+// process table cannot be read: readProcessSnapshot returns nil (never an empty
+// map) when both /proc and ps fail, and without a table nobody can say the
+// fixture's writers are gone.
+const unreadableProcessSnapshotSurvivor = "process snapshot unreadable (/proc and ps both failed): fixture writer quiescence unknown"
+
+// stopIntegrationOwnedProcessesWith is stopIntegrationOwnedProcesses over an
+// injectable process table, cwd lookup, identity and terminator, so the
+// survivor path can be exercised without a real unkillable process.
+func stopIntegrationOwnedProcessesWith(snapshot func() map[int]procSnapshot, cwdOf func(int) string, self int, terminate func(map[int]bool), roots ...string) []string {
+	const passes = 3 // a killed client can race one last spawn; the set shrinks to empty
+	for range passes {
+		procs := snapshot()
+		if procs == nil {
+			return []string{unreadableProcessSnapshotSurvivor}
+		}
+		killSet := integrationOwnedProcessKillSet(procs, cwdOf, self, roots...)
+		if len(killSet) == 0 {
+			return nil
+		}
+		terminate(killSet)
+	}
+	procs := snapshot()
+	if procs == nil {
+		return []string{unreadableProcessSnapshotSurvivor}
+	}
+	var survivors []string
+	for pid := range integrationOwnedProcessKillSet(procs, cwdOf, self, roots...) {
+		survivors = append(survivors, fmt.Sprintf("pid=%d ppid=%d cmd=%s", pid, procs[pid].ppid, procs[pid].cmd))
+	}
+	slices.Sort(survivors)
+	return survivors
+}
+
+// integrationOwnedProcessKillSet selects the processes that belong to roots: a
+// working directory within a root or a command line naming a path inside one.
+// A root matches only at a path-separator boundary, so a sibling city whose
+// name merely starts with an owned root's name is never selected; self is never
+// selected either.
+func integrationOwnedProcessKillSet(procs map[int]procSnapshot, cwdOf func(pid int) string, self int, roots ...string) map[int]bool {
+	killSet := make(map[int]bool)
+	for pid, info := range procs {
+		if pid == self {
+			continue
+		}
+		cwd := cwdOf(pid)
+		for _, root := range roots {
+			if pathWithinIntegrationRoot(root, cwd) || integrationCommandNamesPathUnder(info.cmd, root) {
+				killSet[pid] = true
+				break
+			}
+		}
+	}
+	return killSet
+}
+
+func integrationCommandNamesPathUnder(cmd, root string) bool {
+	cleanRoot := filepath.Clean(root)
+	if root == "" || cleanRoot == "." || cleanRoot == string(os.PathSeparator) {
+		return false
+	}
+	return strings.Contains(cmd, cleanRoot+string(os.PathSeparator))
+}
+
+// integrationProcessCwd returns pid's working directory, or "" where the
+// platform cannot report it (no /proc) or the process is gone.
+func integrationProcessCwd(pid int) string {
+	cwd, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
+	if err != nil {
+		return ""
+	}
+	return cwd
 }
 
 func integrationDoltSQLServerKillSet(procs map[int]procSnapshot, root string) map[int]bool {
@@ -1463,6 +1550,26 @@ func filterEnv(env []string, name string) []string {
 	return result
 }
 
+// filterProviderCredentialEnv strips every provider credential env var --
+// each builtin provider's UpstreamAPIKeyEnv/UpstreamAuthTokenEnv, plus the
+// legacy GOOGLE_API_KEY alias some Gemini tooling also honors -- from env.
+// Derived from builtin.BuiltinProviders() rather than a hardcoded list so
+// this can't independently drift from the provider catalog it mirrors
+// (ga-5cokvb.1: a hand-transcribed copy of this same list already drifted
+// once, missing GitHub Copilot's COPILOT_GITHUB_TOKEN).
+func filterProviderCredentialEnv(env []string) []string {
+	env = filterEnv(env, "GOOGLE_API_KEY")
+	for _, spec := range builtin.BuiltinProviders() {
+		if spec.UpstreamAPIKeyEnv != "" {
+			env = filterEnv(env, spec.UpstreamAPIKeyEnv)
+		}
+		if spec.UpstreamAuthTokenEnv != "" {
+			env = filterEnv(env, spec.UpstreamAuthTokenEnv)
+		}
+	}
+	return env
+}
+
 // integrationEnv is the env of the suite's shared GC_HOME, testGCHome; TestMain
 // checks that one for a leaked platform supervisor unit after m.Run.
 func integrationEnv() []string {
@@ -1535,18 +1642,41 @@ func buildIntegrationEnv(gcHome, runtimeDir string, useDolt bool) []string {
 	env = filterEnv(env, integrationDoltBinaryEnv)
 	env = filterEnv(env, "BEADS_DOLT_AUTO_START")
 	env = filterEnv(env, "GC_DOLT_INIT_LOCK_DIR")
+	env = filterEnv(env, "CODEX_HOME")
+	env = filterEnv(env, "CLAUDE_CONFIG_DIR")
+	env = filterProviderCredentialEnv(env)
 	if !useDolt {
 		env = append(env, "GC_DOLT=skip")
 	}
 	env = append(env, "GC_HOME="+gcHome)
 	// gc-beads-bd.sh serializes forced reinits on a per-database flock under
-	// $TMPDIR by default, shared by every process on the host. Every test city
+	// /tmp by default, shared by every process on the host. Every test city
 	// initializes the same "hq" database on its own Dolt server, so concurrent
 	// test actions on one worker would queue on one lock (and fail after its
 	// 60s budget under load). Cities that share a Dolt server share a GC_HOME,
 	// so a lock directory under it keeps the serialization the lock exists for.
 	env = append(env, "GC_DOLT_INIT_LOCK_DIR="+filepath.Join(gcHome, "dolt-init-locks"))
 	env = append(env, "XDG_RUNTIME_DIR="+runtimeDir)
+	// Isolated, unauthenticated per-test provider homes (ga-5cokvb.1): every
+	// integration test gets its own empty CODEX_HOME/CLAUDE_CONFIG_DIR under
+	// gcHome rather than inheriting the real host's ~/.codex or ~/.claude, so
+	// a test that launches codex or claude can never read or write the
+	// operator's actual credentials. Left empty by default -- no auth.json
+	// seeded -- callers that need authenticated state opt in explicitly
+	// rather than relying on ambient host credentials. Fails closed (panics,
+	// matching findModuleRoot's convention in this file above) rather than
+	// silently falling through to an unset var, which would let the CLI
+	// default back to the real host directory.
+	codexHome := filepath.Join(gcHome, ".codex")
+	if err := os.MkdirAll(codexHome, 0o700); err != nil {
+		panic("integration: creating isolated CODEX_HOME: " + err.Error())
+	}
+	env = append(env, "CODEX_HOME="+codexHome)
+	claudeConfigDir := filepath.Join(gcHome, ".claude")
+	if err := os.MkdirAll(claudeConfigDir, 0o700); err != nil {
+		panic("integration: creating isolated CLAUDE_CONFIG_DIR: " + err.Error())
+	}
+	env = append(env, "CLAUDE_CONFIG_DIR="+claudeConfigDir)
 	env = append(env, managedDoltTestModeEnv+"=1")
 	env = append(env, managedDoltTestParentEnv+"="+strconv.Itoa(os.Getpid()))
 	env = append(env, integrationRealBDBinaryEnv+"="+realBDBinary)
@@ -1616,6 +1746,22 @@ func isolateGCHomeEnv(env []string, gcHome string) []string {
 	}
 	env = replaceEnv(env, "HOME", home)
 	return replaceEnv(env, supervisorIsolatedHomeEnv, "1")
+}
+
+// realHomeDir returns the home directory the passwd database records for the
+// current uid, never $HOME: os.UserHomeDir() returns $HOME, which a test
+// process may already have pointed at an isolated directory (integrationEnvFor
+// does so for gc's own HOME, see isolateGCHomeEnv). It fails closed -- an
+// isolation assertion must not compare against a guessed path.
+func realHomeDir() (string, error) {
+	lu, err := user.LookupId(strconv.Itoa(os.Getuid()))
+	if err != nil {
+		return "", fmt.Errorf("looking up passwd entry for uid %d: %w", os.Getuid(), err)
+	}
+	if strings.TrimSpace(lu.HomeDir) == "" {
+		return "", fmt.Errorf("passwd entry for uid %d has no home directory", os.Getuid())
+	}
+	return lu.HomeDir, nil
 }
 
 func prependPath(paths ...string) string {

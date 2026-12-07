@@ -417,6 +417,7 @@ const (
 	WorkBranchMetadataKey          = "gc.work_branch"
 	WorkCommitMetadataKey          = "gc.work_commit"
 	WorkDirMetadataKey             = "gc.work_dir"
+	WorkDirReleasedAtMetadataKey   = "gc.work_dir_released_at"
 	WorkOutcomeMetadataKey         = "gc.work_outcome"
 	WorkVerificationMetadataKey    = "gc.work_verification"
 	WorktreeBaseRefMetadataKey     = "gc.worktree_base_ref"
@@ -437,6 +438,11 @@ const (
 	// through any route, an explicit RoutedToMetadataKey included — see
 	// workflowTopologyIsNonExecutable in cmd/gc (#5900).
 	WorkflowExpandedMetadataKey = "gc.workflow_expanded"
+	// HandoffBeadIDMetadataKey is the optional successor pointer a closer may
+	// stamp alongside WorkOutcomeMetadataKey = "blocked": the bead that now
+	// carries the blocked work. It is read-only information (`gc graph` shows
+	// it next to the blocker); nothing rewires dependents from it.
+	HandoffBeadIDMetadataKey = "gc.handoff_bead_id"
 )
 
 // InitiatorMetadataKey records who launched a piece of work: the key id (kid)
@@ -481,9 +487,19 @@ const OwnerNamespaceMetadataKey = "gc.owner_namespace"
 //     (not a bare "gc.commit") to avoid collision with future commit concepts.
 //   - WorkVerificationMetadataKey ("gc.work_verification") — the verification
 //     record (gate result, "manual", or a link) backing a shipped outcome.
+//   - HandoffBeadIDMetadataKey ("gc.handoff_bead_id") — optional; on a
+//     "blocked" close, the successor bead carrying the work. Never required by
+//     the close gate and never acted on automatically: dependents stay wired to
+//     the blocked bead until an agent re-points them.
 //
 // The set of valid WorkOutcomeMetadataKey values and the "shipped requires a
 // commit on the branch" rule live with the close gate in cmd/gc.
+
+// WorkDirReleasedAtMetadataKey ("gc.work_dir_released_at") is a best-effort
+// RFC3339 timestamp stamped onto a workflow root by workflow-finalize when the
+// workflow's outcome is Pass and the root carries WorkDirMetadataKey. It is a
+// voluntary end-of-use hint for the borrow-veto reaper scan, never
+// authoritative on its own — a write failure here must not abort finalize.
 
 // FormulaVarPrefix is the dynamic key prefix under which formula-supplied
 // variables are written as gc.var.<name>. The suffix is open-world (a
@@ -707,6 +723,7 @@ var KnownMetadataKeys = []string{
 	GateTypeMetadataKey,
 	GCExemptMetadataKey,
 	Graphv2RootKeyMetadataKey,
+	HandoffBeadIDMetadataKey,
 	IdempotencyKeyMetadataKey,
 	InitiatorMetadataKey,
 	InputConvoyIDMetadataKey,
@@ -798,6 +815,7 @@ var KnownMetadataKeys = []string{
 	WorkBranchMetadataKey,
 	WorkCommitMetadataKey,
 	WorkDirMetadataKey,
+	WorkDirReleasedAtMetadataKey,
 	WorkOutcomeMetadataKey,
 	WorkVerificationMetadataKey,
 	WorktreeBaseRefMetadataKey,

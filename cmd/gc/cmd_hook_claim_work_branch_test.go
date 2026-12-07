@@ -180,8 +180,9 @@ func TestHookClaimIdentityPatchResolvesWorkerBranchNotStoreBranch(t *testing.T) 
 				}
 
 				// And it must never manufacture a canonical/legacy disagreement:
-				// worktreeSpecForBead treats that as a hard error and the bead is
-				// then starved of a session entirely.
+				// worktreeSpecForBead treats that as a hard error when the bead
+				// carries ownership evidence, and the bead is then starved of a
+				// session entirely.
 				assertNoWorkDirConflict(t, bead, patch)
 			})
 		}
@@ -195,10 +196,12 @@ const hookClaimWorkBranchSessionDir = "/worktrees/claiming-session"
 
 // assertNoWorkDirConflict fails when applying patch to bead would leave the
 // canonical and legacy work-dir keys naming different trees. That combination is
-// not merely untidy: worktreeSpecForBead (pool_desired_state.go) returns an error
-// for it rather than picking a side, which surfaces as a pool trigger refusal and
-// leaves the bead without a session. workDirStampWouldClobberEvidence refuses to
-// create the same shape on the reconciler side.
+// not merely untidy: when the bead carries ownership evidence,
+// worktreeSpecForBead (pool_desired_state.go) returns an error for it rather than
+// picking a side, which surfaces as a pool trigger refusal and leaves the bead
+// without a session. Creating the shape is a defect either way.
+// workDirStampWouldClobberEvidence refuses to create the same shape on the
+// reconciler side.
 func assertNoWorkDirConflict(t *testing.T, bead beads.Bead, patch map[string]string) {
 	t.Helper()
 	conflict := func(canonical, legacy string) bool {
