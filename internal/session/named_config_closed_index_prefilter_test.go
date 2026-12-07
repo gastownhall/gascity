@@ -65,7 +65,7 @@ func closedIndexFixture(t *testing.T) *beads.MemStore {
 func TestBuildClosedNamedSessionBeadIndexPrefiltersBothLegsByIdentityKey(t *testing.T) {
 	rec := &listRecorder{Store: closedIndexFixture(t)}
 
-	if _, err := BuildClosedNamedSessionBeadIndex(rec); err != nil {
+	if _, err := BuildClosedNamedSessionBeadIndex(beads.SessionStore{Store: rec}); err != nil {
 		t.Fatalf("BuildClosedNamedSessionBeadIndex: %v", err)
 	}
 
@@ -85,11 +85,11 @@ func TestBuildClosedNamedSessionBeadIndexPrefiltersBothLegsByIdentityKey(t *test
 func TestBuildClosedNamedSessionBeadIndexIgnoredPrefilterBuildsSameIndex(t *testing.T) {
 	store := closedIndexFixture(t)
 
-	honoring, err := BuildClosedNamedSessionBeadIndex(&listRecorder{Store: store})
+	honoring, err := BuildClosedNamedSessionBeadIndex(beads.SessionStore{Store: &listRecorder{Store: store}})
 	if err != nil {
 		t.Fatalf("honoring store: %v", err)
 	}
-	ignoring, err := BuildClosedNamedSessionBeadIndex(&listRecorder{Store: store, ignoreHasMetadataKey: true})
+	ignoring, err := BuildClosedNamedSessionBeadIndex(beads.SessionStore{Store: &listRecorder{Store: store, ignoreHasMetadataKey: true}})
 	if err != nil {
 		t.Fatalf("ignoring store: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestBuildClosedNamedSessionBeadIndexIgnoredPrefilterBuildsSameIndex(t *test
 func TestBuildClosedNamedSessionBeadIndexExcludesEmptyValuedIdentityRows(t *testing.T) {
 	for _, ignore := range []bool{false, true} {
 		rec := &listRecorder{Store: closedIndexFixture(t), ignoreHasMetadataKey: ignore}
-		idx, err := BuildClosedNamedSessionBeadIndex(rec)
+		idx, err := BuildClosedNamedSessionBeadIndex(beads.SessionStore{Store: rec})
 		if err != nil {
 			t.Fatalf("ignore=%v: %v", ignore, err)
 		}
@@ -131,7 +131,7 @@ func TestBuildClosedNamedSessionBeadIndexPartialLegStillFoldsRows(t *testing.T) 
 	partial := &beads.PartialResultError{Op: "bd list", Err: errors.New("bad row")}
 	rec := &listRecorder{Store: closedIndexFixture(t), listErr: map[int]error{0: partial}}
 
-	idx, err := BuildClosedNamedSessionBeadIndex(rec)
+	idx, err := BuildClosedNamedSessionBeadIndex(beads.SessionStore{Store: rec})
 	if !beads.IsPartialResult(err) {
 		t.Fatalf("err = %v, want the leg's PartialResultError", err)
 	}
@@ -146,7 +146,7 @@ func TestBuildClosedNamedSessionBeadIndexHardErrorReturnsZeroIndex(t *testing.T)
 	boom := errors.New("store down")
 	rec := &listRecorder{Store: closedIndexFixture(t), listErr: map[int]error{1: boom}}
 
-	idx, err := BuildClosedNamedSessionBeadIndex(rec)
+	idx, err := BuildClosedNamedSessionBeadIndex(beads.SessionStore{Store: rec})
 	if !errors.Is(err, boom) {
 		t.Fatalf("err = %v, want it to wrap the label-leg failure", err)
 	}
