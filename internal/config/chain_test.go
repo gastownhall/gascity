@@ -503,10 +503,11 @@ func TestResolveProviderChain_OpenCodeDeepSeekV4Override(t *testing.T) {
 		},
 		OptionsSchema: []ProviderOption{
 			{
-				Key:     "model",
-				Label:   "Model",
-				Type:    "select",
-				Default: "deepseek/deepseek-v4-pro",
+				Key:          "model",
+				Label:        "Model",
+				Type:         "select",
+				Default:      "deepseek/deepseek-v4-pro",
+				FlagTemplate: []string{"--model", OptionValuePlaceholder},
 				Choices: []OptionChoice{
 					{
 						Value:    "deepseek/deepseek-v4-pro",
@@ -564,5 +565,17 @@ func TestResolveProviderChain_OpenCodeDeepSeekV4Override(t *testing.T) {
 	}
 	if want := "opencode acp --model deepseek/deepseek-v4-flash"; flashLaunch.Command != want {
 		t.Fatalf("override launch command = %q, want %q", flashLaunch.Command, want)
+	}
+
+	// flag_template keeps the replaced option open: an id the curated
+	// choices have not caught up to still reaches the CLI.
+	unlistedLaunch, err := BuildProviderLaunchCommand("", &resolved, map[string]string{
+		"model": "deepseek/deepseek-v4-next",
+	}, "acp")
+	if err != nil {
+		t.Fatalf("BuildProviderLaunchCommand unlisted: %v", err)
+	}
+	if want := "opencode acp --model deepseek/deepseek-v4-next"; unlistedLaunch.Command != want {
+		t.Fatalf("unlisted launch command = %q, want %q", unlistedLaunch.Command, want)
 	}
 }
