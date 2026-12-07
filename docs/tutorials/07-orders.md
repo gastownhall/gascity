@@ -215,6 +215,18 @@ check flags any order whose interval sits below that worst-case estimate; raise
 `orders.max_dispatches_per_tick`, lengthen the interval, or suspend orders to
 clear it.
 
+The rotation keeps its place when the orchestrator reloads config or rescans
+orders, so a stable set of `N` such orders at budget `B` reaches every order
+within `ceil(N / B)` passes, reloads included. A smaller budget makes orders
+wait longer; it does not on its own keep any order from firing. When a pass
+spends its budget, the orchestrator logs a sample of the orders it did not
+reach and the order the next pass resumes at. There is no fixed bound when
+orders keep being added or reordered, or when the orchestrator process
+restarts, so an order left unreached for twice the largest `ceil(N / B)` seen
+since it was last reached raises an `order.starved` event, repeated at most once
+an hour while it stays unreached. That threshold counts passes, not time: how
+long it takes depends on how quickly passes actually run.
+
 ![Cooldown vs cron timing on two timelines: cooldown fires a fixed interval after each run ends, so its wall-clock times drift later as runs take longer; cron fires at fixed clock times no matter how long runs take.](/diagrams/excalidraw-rendered/cooldown-vs-cron.svg)
 
 <Accordion title="Cron catch-up after a missed minute">

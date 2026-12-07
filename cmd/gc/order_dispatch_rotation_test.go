@@ -619,3 +619,75 @@ func budgetExclusionStreak(m *memoryOrderDispatcher, scoped string) int {
 	defer m.cacheMu.Unlock()
 	return m.budgetExclusion[scoped].consecutive
 }
+
+// budgetSpentLine returns the one budget-spent diagnostic a pass wrote.
+func budgetSpentLine(t *testing.T, stderr string) string {
+	t.Helper()
+	var found []string
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.Contains(line, "per-tick budget") {
+			found = append(found, line)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("budget-spent lines = %q, want exactly one; stderr:\n%s", found, stderr)
+	}
+	return found[0]
+}
+
+// TestOrderUnreachedLogResumePoint pins the budget-spent diagnostic: beside
+// the bounded sample of unreached orders it names the scoped order the next
+// pass resumes at, wrapping round the ring when the budget ran out at its end.
+func TestOrderUnreachedLogResumePoint(t *testing.T) {
+	t.Run("bounded sample and resume point", func(t *testing.T) {
+		names := make([]string, 0, 12)
+		for i := 0; i < 12; i++ {
+			names = append(names, fmt.Sprintf("o%02d", i))
+		}
+		f := newStarvationFixture(t, cursorOrders(names...), 2)
+		f.passFromHead(time.Now().UTC())
+		line := budgetSpentLine(t, f.stderr.String())
+		for _, want := range []string{
+			"did not reach 10 more order(s) this tick (due-ness not evaluated)",
+			"o02, o03, o04, o05, o06, o07, o08, o09, (+2 more)",
+		} {
+			if !strings.Contains(line, want) {
+				t.Fatalf("line %q is missing %q", line, want)
+			}
+		}
+		if strings.Contains(line, "o10") || strings.Contains(line, "o11") {
+			t.Fatalf("line %q names orders past the %d-name sample cap", line, maxUnreachedOrderNames)
+		}
+		if !strings.HasSuffix(line, "; next pass resumes at o02") {
+			t.Fatalf("line %q does not name the next resume point o02", line)
+		}
+	})
+
+	scopedRing := func() []orders.Order {
+		return []orders.Order{
+			cursorOrder("sweep", ""),
+			cursorOrder("sweep", "api"),
+			cursorOrder("x", ""),
+			cursorOrder("y", ""),
+			cursorOrder("z", ""),
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		start  int
+		resume string
+	}{
+		{name: "wraps past the end to a rig-scoped order", start: 4, resume: "sweep:rig:api"},
+		{name: "spends the ring's end and resumes at its start", start: 3, resume: "sweep"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStarvationFixture(t, scopedRing(), 2)
+			f.m.nextDispatchStart = tc.start
+			f.pass(time.Now().UTC())
+			line := budgetSpentLine(t, f.stderr.String())
+			if !strings.HasSuffix(line, "; next pass resumes at "+tc.resume) {
+				t.Fatalf("line %q does not name the next resume point %q", line, tc.resume)
+			}
+		})
+	}
+}
