@@ -40,6 +40,11 @@ func TestWakeFairnessTimeRanksAFailedStartNoEarlierThanItsFailure(t *testing.T) 
 		{"failure with no other time", session.Info{LastStartFailedAt: at(-time.Minute)}, now.Add(-time.Minute)},
 		{"unparseable failure", session.Info{SleptAt: at(-2 * time.Hour), LastStartFailedAt: "garbage"}, now.Add(-2 * time.Hour)},
 		{"no failure", session.Info{SleptAt: at(-2 * time.Hour)}, now.Add(-2 * time.Hour)},
+		// A pending reset's commit is a tier of the chain (SESSION-RECON-024),
+		// so the later-of rule compares the failure with the commit, not with
+		// the older sleep behind it.
+		{"failure after a pending reset's commit", session.Info{ContinuationResetPending: "true", ResetCommittedAt: at(-2 * time.Hour), SleptAt: at(-3 * time.Hour), LastStartFailedAt: at(-time.Minute)}, now.Add(-time.Minute)},
+		{"failure before a pending reset's commit", session.Info{ContinuationResetPending: "true", ResetCommittedAt: at(-time.Minute), SleptAt: at(-3 * time.Hour), LastStartFailedAt: at(-2 * time.Hour)}, now.Add(-time.Minute)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := wakeFairnessTime(startCandidate{info: tc.info}); !got.Equal(tc.want) {
@@ -129,6 +134,47 @@ func TestLegacyStartFailureStampsLastStartFailedAt(t *testing.T) {
 		if slices.ContainsFunc(e.sp.Calls, func(c runtime.Call) bool { return c.Method == "Start" }) {
 			t.Fatalf("provider calls %+v, want no Start after a failed prepare", e.sp.Calls)
 		}
+	})
+
+	// A failure whose attribution proved the prior runtime alive restores the
+	// prior incarnation's identity with its PreWake undo; the stamp rides the
+	// same fenced write.
+	t.Run("prior-identity restore", func(t *testing.T) {
+		env := newReconcilerTestEnv(t)
+		enableConditionalWritesForStartTest(t, env)
+		candidate, bead, _ := identityPlannerCandidate(t, env, "asleep")
+		lease, release, err := tryRuntimeLease(env.store, env.city, candidate.name(), bead.ID, startRuntimeLeaseTTL(time.Minute, 0))
+		if err != nil {
+			t.Fatalf("taking runtime lease: %v", err)
+		}
+		defer release()
+		sessFront := sessionFrontDoor(env.store)
+		before, persisted, err := sessFront.GetPersistedResponse(bead.ID)
+		if err != nil {
+			t.Fatalf("loading pre-wake session: %v", err)
+		}
+		_, fold, err := preWakeCommitUnder(before, sessFront, env.clk, lease)
+		if err != nil {
+			t.Fatalf("pre-waking session under lease: %v", err)
+		}
+		attempted := before.ApplyPatch(fold)
+		undo := newPreWakeUndo(before, persisted.Metadata, fold)
+		undo.token = attempted.InstanceToken
+		candidate.info = attempted
+		candidate.lease = lease
+
+		commitStartFailure(startResult{
+			prepared:               preparedStart{candidate: candidate, preWakeUndo: undo},
+			err:                    boom,
+			outcome:                TraceOutcomeProviderError,
+			restorePreWakeIdentity: true,
+		}, sessFront, env.clk, events.Discard, 0, io.Discard, nil)
+
+		got := mustGetBead(t, env.store, bead.ID)
+		if got.Metadata["generation"] != before.Generation || got.Metadata["instance_token"] != before.InstanceToken {
+			t.Fatalf("identity (%q, %q), want the prior incarnation (%q, %q) restored", got.Metadata["generation"], got.Metadata["instance_token"], before.Generation, before.InstanceToken)
+		}
+		requireStartFailedStamp(t, got, env.clk.Now())
 	})
 }
 
