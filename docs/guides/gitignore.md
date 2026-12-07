@@ -20,7 +20,7 @@ Commit portable and intentional files such as:
 - `agents/`, `commands/`, `doctor/`, `formulas/`, `orders/`, and
   `template-fragments/`
 - `packs/` when the city vendors or authors reusable packs
-- `overlays/`, `assets/`, scripts, and docs that are part of the city definition
+- `overlay/`, `assets/`, scripts, and docs that are part of the city definition
 - `.beads/identity.toml`, the city bead store's project identity
 
 Ignore generated or machine-local files such as:
