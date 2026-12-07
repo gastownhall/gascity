@@ -683,6 +683,7 @@ export type SynopsisBucket =
   | 'idle'
   | 'stopped'
   | 'quarantined'
+  | 'blocked'
   | 'detached'
   | 'rate-limited'
   | 'stuck'
@@ -705,6 +706,8 @@ function stateBucket(agent: SupervisorAgent): SynopsisBucket {
       return 'stopped';
     case 'quarantined':
       return 'quarantined';
+    case 'blocked':
+      return 'blocked';
     case 'detached':
       return 'detached';
     case 'rate-limited':
@@ -713,6 +716,7 @@ function stateBucket(agent: SupervisorAgent): SynopsisBucket {
       return 'rate-limited';
     case 'failed':
     case 'closed':
+    case 'error':
     case 'errored':
     case 'stuck':
       return 'stuck';
@@ -734,6 +738,7 @@ export function buildAgentSynopsis(rows: ReadonlyArray<SupervisorAgent>): string
   const idle = counts.get('idle') ?? 0;
   const stopped = counts.get('stopped') ?? 0;
   const quarantined = counts.get('quarantined') ?? 0;
+  const blocked = counts.get('blocked') ?? 0;
   const detached = counts.get('detached') ?? 0;
   const rateLimited = counts.get('rate-limited') ?? 0;
   const stuck = counts.get('stuck') ?? 0;
@@ -744,6 +749,7 @@ export function buildAgentSynopsis(rows: ReadonlyArray<SupervisorAgent>): string
   if (idle > 0) parts.push(`${idle} idle`);
   if (stopped > 0) parts.push(`${stopped} stopped`);
   if (quarantined > 0) parts.push(`${quarantined} quarantined`);
+  if (blocked > 0) parts.push(`${blocked} blocked`);
   if (detached > 0) parts.push(`${detached} detached`);
   if (rateLimited > 0) parts.push(`${rateLimited} rate-limited`);
   if (stuck > 0) parts.push(`${stuck} stuck`);
