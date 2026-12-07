@@ -285,6 +285,12 @@ const (
 	// timeout. Operators use the typed payload to correlate the stuck
 	// session, template, reset timestamp, and elapsed wait.
 	SessionResetStalled = "session.reset_stalled"
+	// SessionDialogDismissed fires when the session reconciler dismisses a
+	// known blocking mid-session dialog (such as the provider session-limit
+	// chooser) on a progress-stalled session instead of recycling it. The
+	// dismissal types into a live session, possibly one holding a claim, so
+	// operators can see why a stalled session started moving again.
+	SessionDialogDismissed = "session.dialog_dismissed"
 	// SessionWorkQueryFailed fires when the current managed session's
 	// work-discovery query FAILED — killed by an external signal, aborted by the
 	// runner-imposed timeout, or exited non-zero — before producing output.
@@ -753,6 +759,7 @@ var KnownEventTypes = []string{
 	SessionConfigDriftDeferred,
 	SessionWakeRefused,
 	SessionResetStalled,
+	SessionDialogDismissed,
 	SessionWorkQueryFailed,
 	SessionDrainFenceUnavailable,
 	WorkStartedUnrecorded,
