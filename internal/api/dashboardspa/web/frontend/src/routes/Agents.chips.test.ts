@@ -175,6 +175,16 @@ describe('buildAgentSynopsis', () => {
     expect(synopsis).toContain('1 idle');
   });
 
+  it('buckets the program states blocked and error as known states, not unknown', () => {
+    // computeAgentState (internal/api/handler_agents.go) reports 'blocked'
+    // and 'error' when the agent's program decides its state.
+    const rows: AgentResponse[] = [mkAgent('blocked'), mkAgent('error')];
+    const synopsis = buildAgentSynopsis(rows);
+    expect(synopsis).toContain('1 blocked');
+    expect(synopsis).toContain('1 stuck');
+    expect(synopsis).not.toContain('unknown');
+  });
+
   it('buckets an unrecognized future state as unknown, not idle', () => {
     // gastownhall/gascity gtm-c7c: a genuinely wedged agent reporting some
     // future/unexpected state string must never silently read as a normal
