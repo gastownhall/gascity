@@ -391,6 +391,13 @@ type memoryOrderDispatcher struct {
 	// run. Guarded by cacheMu; memory only, carried across rebuilds by
 	// carryEventFloorsFrom.
 	eventSeeds map[string]uint64
+	// budgetExclusions holds, per scoped order, its run of consecutive
+	// completed passes that left it unreached by an exhausted per-tick
+	// budget (#8740). Guarded by cacheMu; memory only, carried across
+	// rebuilds by carryBudgetExclusionsFrom. A pass that reaches the order,
+	// or excludes it for any reason other than budget exhaustion, removes
+	// its entry (see noteBudgetExhausted).
+	budgetExclusions map[string]orderBudgetExclusion
 
 	dispatchCtx    context.Context
 	dispatchCancel context.CancelFunc
@@ -871,6 +878,7 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 			continue
 		}
 		if spendDispatchBudget(cand.idx) {
+			m.noteBudgetExhausted(budgeted[i+1:], now)
 			m.logUnreachedCandidates(budgeted[i+1:])
 			return
 		}
@@ -1988,6 +1996,123 @@ func (m *memoryOrderDispatcher) carryOpenWorkSuppressionFrom(prev *memoryOrderDi
 		if _, ok := m.openWorkSuppression[key]; !ok {
 			m.openWorkSuppression[key] = state
 		}
+	}
+}
+
+// orderBudgetExclusion is one scoped order's run of consecutive completed
+// passes that left it unreached by an exhausted per-tick dispatch budget.
+// firstUnreached anchors the run; lastAlert is what the repeat bound in
+// noteBudgetExhausted measures against; maxRotationPasses is the largest
+// rotation bound ceil(N/B) observed during the streak, which sets the
+// alert threshold (orderBudgetExclusionAlertFactor × it) and explains
+// itself after a size or budget change mid-streak.
+type orderBudgetExclusion struct {
+	consecutive       int
+	firstUnreached    time.Time
+	lastAlert         time.Time
+	maxRotationPasses int
+}
+
+// noteBudgetExhausted records one completed fire phase's budget-exclusion
+// outcome and emits order.starved for streaks that crossed the alert
+// threshold. unreached is the non-condition candidates the exhausted budget
+// did not reach — the budgeted[i+1:] remainder of the fire loop — or nil for
+// a phase that ran to its end, which excludes nobody and therefore ends
+// every streak.
+//
+// This specifically observes repeated exclusion from the budgeted fire
+// phase, so a candidate the loop reached clears its streak even when it was
+// not due, gated, or errored, and an order filtered before the fire phase
+// (suspended rig, inapplicable backend, store or gate failure) clears too:
+// none of those is the budget holding the order back. Condition orders never
+// count: their checks were already evaluated by the parallel prefetch —
+// including false and error verdicts that stay in the budgeted slice — so
+// they are never unevaluated by the budget (#5990).
+//
+// The threshold is orderBudgetExclusionAlertFactor × the largest rotation
+// bound ceil(N/B) seen during the streak: a stable ring sweeps every order
+// once per bound, so twice the bound is one sweep of slack before the
+// streak proves the rotation is stuck rather than merely busy. Repeats
+// within a continuing streak wait orderBudgetExclusionRepeat, bounding the
+// stream a permanently starved order can produce.
+//
+// Like the suppression streak, this OBSERVES; it never acts. Nothing here
+// raises a budget, reorders the ring, or dispatches the order — the event
+// is evidence for whoever reads the bus, and recovery stays a decision of
+// whoever receives it. Events and diagnostics are emitted after the state
+// lock is released.
+func (m *memoryOrderDispatcher) noteBudgetExhausted(unreached []*orderDispatchCandidate, now time.Time) {
+	if m.maxDispatchesPerTick <= 0 {
+		// An unlimited dispatcher exhausts no budget, so it has no
+		// budget-exclusion streaks to advance or clear.
+		return
+	}
+	excluded := make(map[string]struct{}, len(unreached))
+	for _, cand := range unreached {
+		if cand.order.Trigger == "condition" {
+			continue
+		}
+		excluded[cand.scoped] = struct{}{}
+	}
+	rotation := (len(m.aa) + m.maxDispatchesPerTick - 1) / m.maxDispatchesPerTick
+	if rotation < 1 {
+		rotation = 1
+	}
+
+	type starvedAlert struct {
+		scoped  string
+		payload events.OrderStarvedPayload
+	}
+	var alerts []starvedAlert
+	m.cacheMu.Lock()
+	for name := range excluded {
+		state := m.budgetExclusions[name]
+		if state.firstUnreached.IsZero() {
+			state.firstUnreached = now
+		}
+		state.consecutive++
+		if rotation > state.maxRotationPasses {
+			state.maxRotationPasses = rotation
+		}
+		threshold := orderBudgetExclusionAlertFactor * state.maxRotationPasses
+		if state.consecutive >= threshold &&
+			(state.lastAlert.IsZero() || !now.Before(state.lastAlert.Add(orderBudgetExclusionRepeat))) {
+			state.lastAlert = now
+			alerts = append(alerts, starvedAlert{scoped: name, payload: events.OrderStarvedPayload{
+				OrderName:            name,
+				Consecutive:          state.consecutive,
+				FirstUnreached:       state.firstUnreached.UTC().Format(time.RFC3339),
+				UnreachedForMS:       now.Sub(state.firstUnreached).Milliseconds(),
+				MaxDispatchesPerTick: m.maxDispatchesPerTick,
+				OrderCount:           len(m.aa),
+				RotationPasses:       state.maxRotationPasses,
+			}})
+		}
+		if m.budgetExclusions == nil {
+			m.budgetExclusions = make(map[string]orderBudgetExclusion, len(excluded))
+		}
+		m.budgetExclusions[name] = state
+	}
+	for name := range m.budgetExclusions {
+		if _, ok := excluded[name]; !ok {
+			delete(m.budgetExclusions, name)
+		}
+	}
+	m.cacheMu.Unlock()
+
+	for _, alert := range alerts {
+		m.rec.Record(events.Event{
+			Type:    events.OrderStarved,
+			Actor:   "controller",
+			Subject: alert.scoped,
+			Message: fmt.Sprintf("left unreached by an exhausted per-tick dispatch budget for %d consecutive passes since %s (budget %d, %d orders, rotation bound %d passes)",
+				alert.payload.Consecutive, alert.payload.FirstUnreached, alert.payload.MaxDispatchesPerTick,
+				alert.payload.OrderCount, alert.payload.RotationPasses),
+			Payload: events.OrderStarvedPayloadJSON(alert.payload),
+		})
+		logDispatchError(m.stderr, "gc: order dispatch: %s left unreached by an exhausted per-tick budget for %d consecutive passes since %s (budget %d, %d orders, rotation bound %d passes) — the rotation is not reaching this order",
+			alert.scoped, alert.payload.Consecutive, alert.payload.FirstUnreached,
+			alert.payload.MaxDispatchesPerTick, alert.payload.OrderCount, alert.payload.RotationPasses)
 	}
 }
 
@@ -3372,6 +3497,22 @@ const (
 	// describes a genuine fresh streak — and the rate is still bounded below
 	// one event per orderOpenWorkSuppressionAlertAfter ticks per order.
 	orderOpenWorkSuppressionRepeat = time.Hour
+
+	// orderBudgetExclusionAlertFactor is how many times the observed rotation
+	// bound an order must be left unreached by an exhausted per-tick budget,
+	// in consecutive completed passes, before the first order.starved event.
+	// A stable ring of N orders under budget B reaches every order within
+	// ceil(N/B) passes, so twice that bound allows one full sweep of slack:
+	// an alert means the rotation has stopped making progress, not that a
+	// particular pass was busy (#8740).
+	orderBudgetExclusionAlertFactor = 2
+
+	// orderBudgetExclusionRepeat is the minimum wall-clock gap between
+	// order.starved events for the same order WITHIN ONE STREAK, matching
+	// orderOpenWorkSuppressionRepeat's role: a permanently starved order is
+	// unreached on every pass forever, and this — not the pass count — is
+	// what bounds the event stream.
+	orderBudgetExclusionRepeat = time.Hour
 )
 
 // errGateTimeout marks an open-work gate error caused by the per-order

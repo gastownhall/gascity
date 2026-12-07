@@ -65,6 +65,67 @@ func TestOrderSuppressedPayloadRoundTrips(t *testing.T) {
 	}
 }
 
+// TestOrderStarvedIsAKnownEventTypeWithATypedPayload pins both halves of the
+// registration for the budget-starvation detector (#8740), exactly as the
+// suppressed sibling does: KnownEventTypes membership and the typed payload.
+func TestOrderStarvedIsAKnownEventTypeWithATypedPayload(t *testing.T) {
+	t.Parallel()
+
+	if !slices.Contains(KnownEventTypes, OrderStarved) {
+		t.Fatalf("%q is missing from KnownEventTypes; the SSE projection would carry it untyped", OrderStarved)
+	}
+	sample, ok := LookupPayload(OrderStarved)
+	if !ok {
+		t.Fatalf("%q has no registered payload", OrderStarved)
+	}
+	if _, ok := sample.(OrderStarvedPayload); !ok {
+		t.Fatalf("%q registered payload is %T, want OrderStarvedPayload", OrderStarved, sample)
+	}
+}
+
+func TestOrderStarvedPayloadRoundTrips(t *testing.T) {
+	t.Parallel()
+
+	want := OrderStarvedPayload{
+		OrderName:            "core.triage-sweep",
+		Consecutive:          24,
+		FirstUnreached:       "2026-11-02T13:37:00Z",
+		UnreachedForMS:       14_442_000,
+		MaxDispatchesPerTick: 4,
+		OrderCount:           21,
+		RotationPasses:       6,
+	}
+	raw := OrderStarvedPayloadJSON(want)
+
+	decoded, typed, err := DecodePayload(OrderStarved, raw)
+	if err != nil {
+		t.Fatalf("DecodePayload: %v", err)
+	}
+	if !typed {
+		t.Fatal("DecodePayload reported no registered type for order.starved")
+	}
+	got, ok := decoded.(OrderStarvedPayload)
+	if !ok {
+		t.Fatalf("DecodePayload returned %T, want OrderStarvedPayload", decoded)
+	}
+	if got != want {
+		t.Fatalf("round-trip = %+v, want %+v", got, want)
+	}
+
+	var shape map[string]any
+	if err := json.Unmarshal(raw, &shape); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	for _, key := range []string{
+		"order_name", "consecutive", "first_unreached", "unreached_for_ms",
+		"max_dispatches_per_tick", "order_count", "rotation_passes",
+	} {
+		if _, ok := shape[key]; !ok {
+			t.Fatalf("payload JSON is missing %q: %s", key, raw)
+		}
+	}
+}
+
 func TestOrderSkippedIsAKnownEventTypeWithATypedPayload(t *testing.T) {
 	t.Parallel()
 

@@ -486,6 +486,14 @@ const (
 	// Rate-bounded at the emit site (see cmd/gc/order_dispatch.go) — a
 	// permanently wedged order cannot turn this into a per-tick stream.
 	OrderSuppressed = "order.suppressed"
+	// OrderStarved reports that an order was left unreached by an exhausted
+	// per-tick dispatch budget for twice the rotation bound or more, measured
+	// in consecutive completed passes. A stable ring reaches every order within
+	// ceil(N/B) passes, so a streak past twice that bound is a rotation that
+	// has stopped making progress (#8740). Observe-only: the event changes no
+	// scheduling. Rate-bounded at the emit site (see cmd/gc/order_dispatch.go)
+	// — a permanently starved order repeats at most once per hour.
+	OrderStarved = "order.starved"
 	// OrderSkipped reports that an exec order finished (exit 0) but declared
 	// that some or all of its work did not run: a bead scope it could not
 	// reach, or a safety gate that held a step back. It accompanies the run's
@@ -787,7 +795,7 @@ var KnownEventTypes = []string{
 	RequestResultSessionSubmit, RequestResultRigCreate, RequestFailed,
 	RequestAccepted, RigProvisionProgress,
 	CityCreated, CityUnregisterRequested,
-	OrderFired, OrderCompleted, OrderFailed, OrderSuppressed, OrderSkipped, OrderInapplicable,
+	OrderFired, OrderCompleted, OrderFailed, OrderSuppressed, OrderStarved, OrderSkipped, OrderInapplicable,
 	ProviderSwapped, WorkerOperation, ProjectIdentityStamped, SupervisorFSPressureSkippedTick,
 	MoleculeResolved,
 	SupervisorStarted, SupervisorShutdownRequested, SupervisorRequest,
