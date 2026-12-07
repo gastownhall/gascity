@@ -76,7 +76,7 @@ func TestOrderRotationStarvationObservation(t *testing.T) {
 		unreached := starvedTailCandidates(m)
 		now := start
 		for i := 0; i < threshold-1; i++ {
-			m.noteBudgetExhausted(unreached, now)
+			m.noteBudgetExhausted(context.Background(), unreached, now)
 			now = now.Add(30 * time.Second)
 		}
 		if got := len(rec.starvedEvents()); got != 0 {
@@ -91,7 +91,7 @@ func TestOrderRotationStarvationObservation(t *testing.T) {
 		unreached := starvedTailCandidates(m)
 		now := start
 		for i := 0; i < threshold; i++ {
-			m.noteBudgetExhausted(unreached, now)
+			m.noteBudgetExhausted(context.Background(), unreached, now)
 			if i < threshold-1 {
 				now = now.Add(30 * time.Second)
 			}
@@ -155,20 +155,20 @@ func TestOrderRotationStarvationObservation(t *testing.T) {
 		unreached := starvedTailCandidates(m)
 		now := start
 		for i := 0; i < threshold; i++ {
-			m.noteBudgetExhausted(unreached, now)
+			m.noteBudgetExhausted(context.Background(), unreached, now)
 			now = now.Add(30 * time.Second)
 		}
 		alertAt := now.Add(-30 * time.Second) // the timestamp of the alerting pass
 
-		m.noteBudgetExhausted(unreached, alertAt.Add(30*time.Second)) // pass 7, well inside the window
+		m.noteBudgetExhausted(context.Background(), unreached, alertAt.Add(30*time.Second)) // pass 7, well inside the window
 		if got := len(rec.starvedEvents()); got != 3 {
 			t.Fatalf("order.starved events inside the repeat window = %d, want 3", got)
 		}
-		m.noteBudgetExhausted(unreached, alertAt.Add(orderBudgetExclusionRepeat-time.Second))
+		m.noteBudgetExhausted(context.Background(), unreached, alertAt.Add(orderBudgetExclusionRepeat-time.Second))
 		if got := len(rec.starvedEvents()); got != 3 {
 			t.Fatalf("order.starved events one second short of the repeat bound = %d, want 3", got)
 		}
-		m.noteBudgetExhausted(unreached, alertAt.Add(orderBudgetExclusionRepeat))
+		m.noteBudgetExhausted(context.Background(), unreached, alertAt.Add(orderBudgetExclusionRepeat))
 		got := rec.starvedEvents()
 		if len(got) != 6 {
 			t.Fatalf("order.starved events at exactly the repeat bound = %d, want 6 (3 first alerts + 3 repeats)", len(got))
@@ -190,7 +190,7 @@ func TestOrderRotationStarvationObservation(t *testing.T) {
 		unreached := starvedTailCandidates(m)
 		now := start
 		for i := 0; i < threshold; i++ {
-			m.noteBudgetExhausted(unreached, now)
+			m.noteBudgetExhausted(context.Background(), unreached, now)
 			now = now.Add(30 * time.Second)
 		}
 		if got := len(rec.starvedEvents()); got != 3 {
@@ -198,18 +198,18 @@ func TestOrderRotationStarvationObservation(t *testing.T) {
 		}
 
 		// A completed pass that reaches the end excludes nobody: the episode ends.
-		m.noteBudgetExhausted(nil, now)
+		m.noteBudgetExhausted(context.Background(), nil, now)
 		now = now.Add(time.Hour)
 
 		secondEpisode := now
 		for i := 0; i < threshold-1; i++ {
-			m.noteBudgetExhausted(unreached, now)
+			m.noteBudgetExhausted(context.Background(), unreached, now)
 			now = now.Add(30 * time.Second)
 		}
 		if got := len(rec.starvedEvents()); got != 3 {
 			t.Fatalf("order.starved events in a second episode short of the threshold = %d, want 3 (the streak must restart, not resume)", got)
 		}
-		m.noteBudgetExhausted(unreached, now)
+		m.noteBudgetExhausted(context.Background(), unreached, now)
 		got := rec.starvedEvents()
 		if len(got) != 6 {
 			t.Fatalf("order.starved events once the second episode reaches the threshold = %d, want 6", len(got))
@@ -232,7 +232,7 @@ func TestOrderRotationStarvationObservation(t *testing.T) {
 		unreached := starvedTailCandidates(m)
 		now := start
 		for i := 0; i < threshold-1; i++ { // 5 exclusions under bound 3
-			m.noteBudgetExhausted(unreached, now)
+			m.noteBudgetExhausted(context.Background(), unreached, now)
 			now = now.Add(30 * time.Second)
 		}
 		// The ring grows to 9 under the same budget: bound ceil(9/2)=5,
@@ -240,13 +240,13 @@ func TestOrderRotationStarvationObservation(t *testing.T) {
 		// bound and must not now.
 		m.aa = rotationFixtureOrders(9)
 		for i := 0; i < 4; i++ { // exclusions 6..9
-			m.noteBudgetExhausted(unreached, now)
+			m.noteBudgetExhausted(context.Background(), unreached, now)
 			now = now.Add(30 * time.Second)
 		}
 		if got := len(rec.starvedEvents()); got != 0 {
 			t.Fatalf("order.starved events after the ring grew = %d, want 0 (threshold follows the new bound)", got)
 		}
-		m.noteBudgetExhausted(unreached, now) // 10th exclusion
+		m.noteBudgetExhausted(context.Background(), unreached, now) // 10th exclusion
 		got := rec.starvedEvents()
 		if len(got) != 3 {
 			t.Fatalf("order.starved events at the raised threshold = %d, want 3", len(got))

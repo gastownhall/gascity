@@ -878,11 +878,15 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 			continue
 		}
 		if spendDispatchBudget(cand.idx) {
-			m.noteBudgetExhausted(budgeted[i+1:], now)
+			m.noteBudgetExhausted(ctx, budgeted[i+1:], now)
 			m.logUnreachedCandidates(budgeted[i+1:])
 			return
 		}
 	}
+	// The loop ran to its end with budget left: every candidate was reached,
+	// so this pass excluded nobody and every live streak ends with it —
+	// nil is the completed-pass spelling of noteBudgetExhausted.
+	m.noteBudgetExhausted(ctx, nil, now)
 }
 
 // dueConditionCandidate reports whether a candidate is a condition-triggered
@@ -2020,6 +2024,10 @@ type orderBudgetExclusion struct {
 // a phase that ran to its end, which excludes nobody and therefore ends
 // every streak.
 //
+// A tick whose context is done is not a completed pass — a shutdown, reload
+// or cancellation can abort the fire loop mid-flight — so it observes
+// nothing in either direction: no streak advances and none ends.
+//
 // This specifically observes repeated exclusion from the budgeted fire
 // phase, so a candidate the loop reached clears its streak even when it was
 // not due, gated, or errored, and an order filtered before the fire phase
@@ -2041,7 +2049,10 @@ type orderBudgetExclusion struct {
 // is evidence for whoever reads the bus, and recovery stays a decision of
 // whoever receives it. Events and diagnostics are emitted after the state
 // lock is released.
-func (m *memoryOrderDispatcher) noteBudgetExhausted(unreached []*orderDispatchCandidate, now time.Time) {
+func (m *memoryOrderDispatcher) noteBudgetExhausted(ctx context.Context, unreached []*orderDispatchCandidate, now time.Time) {
+	if ctx.Err() != nil {
+		return
+	}
 	if m.maxDispatchesPerTick <= 0 {
 		// An unlimited dispatcher exhausts no budget, so it has no
 		// budget-exclusion streaks to advance or clear.
