@@ -199,7 +199,6 @@ func filterReadyByAssignee(ready []beads.Bead, assignee string, limit int) []bea
 // filterReadyByAssignee (Tier 1/2, assignee-scoped) stays transparent to both
 // by design and must not gain this filter.
 func filterReadyByRoute(ready []beads.Bead, metadataKey, route string) []beads.Bead {
-	excludedLabels := config.PoolDemandServeRulesForQuery().ExcludeLabels
 	var matched []beads.Bead
 	for _, b := range ready {
 		if b.Assignee != "" || b.Type == controlReadyExcludeType {
@@ -208,14 +207,7 @@ func filterReadyByRoute(ready []beads.Bead, metadataKey, route string) []beads.B
 		if b.Metadata[metadataKey] != route {
 			continue
 		}
-		excluded := false
-		for _, label := range excludedLabels {
-			if beadLabelsContain(b.Labels, label) {
-				excluded = true
-				break
-			}
-		}
-		if excluded {
+		if controlReadyLabelExcluded(b.Labels) {
 			continue
 		}
 		matched = append(matched, b)
@@ -225,6 +217,19 @@ func filterReadyByRoute(ready []beads.Bead, metadataKey, route string) []beads.B
 		matched = matched[:workflowServeScanLimit]
 	}
 	return matched
+}
+
+// controlReadyLabelExcluded reports whether the route-scoped ready filter
+// withholds a row for its labels. It compares exactly, like bd's
+// --exclude-label; the control dispatcher has no hook post-filter, so this
+// is the last word on what it is served.
+func controlReadyLabelExcluded(labels []string) bool {
+	for _, label := range config.PoolDemandServeRulesForQuery().ExcludeLabels {
+		if beadLabelsContain(labels, label) {
+			return true
+		}
+	}
+	return false
 }
 
 // mergeControlReadyGroups flattens the per-candidate/per-route result groups
@@ -301,7 +306,7 @@ func beadsToHookBeads(items []beads.Bead) []hookBead {
 func controlReadyFallbackReady(dir, cityPath string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
 	binding, relocated := controlGraphBinding(cityPath, dir)
 	if !relocated {
-		return controlReadyScopeShellReady(dir, env, includeEphemeral)
+		return controlReadyScopeShellReady(dir, cityPath, env, includeEphemeral)
 	}
 	graphRows, err := controlReadyLegReady(dir, binding, includeEphemeral)
 	if err != nil {
@@ -310,7 +315,7 @@ func controlReadyFallbackReady(dir, cityPath string, env map[string]string, incl
 	if !controlGraphRelicLeg(cityPath, dir) {
 		return graphRows, nil
 	}
-	scoped, err := controlReadyScopeShellReady(dir, env, includeEphemeral)
+	scoped, err := controlReadyScopeShellReady(dir, cityPath, env, includeEphemeral)
 	if err != nil {
 		return nil, err
 	}
@@ -343,9 +348,19 @@ func mergeControlReadyLegs(legs ...[]beads.Bead) []beads.Bead {
 }
 
 // controlReadyScopeShellReady is the scope leg: the batched ready scan taken by
-// shelling `bd` in the scope directory, exactly as it always was.
-func controlReadyScopeShellReady(dir string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
-	query := fmt.Sprintf("bd --readonly --sandbox ready --json --exclude-type=%s --limit=%d", controlReadyExcludeType, controlReadyFallbackLimit)
+// shelling `bd` in the scope directory.
+//
+// The read runs `bd --readonly --sandbox` except on a scope the shared
+// classifier (scopeUsesProxiedDoltMode) puts on a Dolt proxied-server, where bd
+// refuses strict --readonly (proxy.readonly.unsupported) and the read runs with
+// --sandbox alone. Such a read may start the workspace proxy or run bd's
+// maintenance, as any ordinary proxied bd read can.
+func controlReadyScopeShellReady(dir, cityPath string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
+	globalFlags := "--readonly --sandbox"
+	if scopeUsesProxiedDoltMode(cityPath, resolveStoreScopeRoot(cityPath, dir)) {
+		globalFlags = "--sandbox"
+	}
+	query := fmt.Sprintf("bd %s ready --json --exclude-type=%s --limit=%d", globalFlags, controlReadyExcludeType, controlReadyFallbackLimit)
 	if includeEphemeral {
 		query += " --include-ephemeral"
 	}
