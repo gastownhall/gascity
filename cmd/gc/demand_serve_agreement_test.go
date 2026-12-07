@@ -579,6 +579,51 @@ func TestGoPredicateAndGeneratedQueryAgreeRowByRow(t *testing.T) {
 	}
 }
 
+// TestGoPredicateAndGeneratedQueryAgreeOnRouteLabels is the agreement property
+// for a label-gated template: the routed tier passes --label/--label-any
+// (config.Agent.PoolDemandServeRules), so the controller must count exactly the
+// rows carrying every route_label and one route_label_any — and a bead stamped
+// by built-in sling (SlingClaimLabels) must be one of them.
+func TestGoPredicateAndGeneratedQueryAgreeOnRouteLabels(t *testing.T) {
+	cfg := agreementConfig()
+	cfg.Agents[0].RouteLabel = []string{"needs-review"}
+	cfg.Agents[0].RouteLabelAny = []string{"urgent", "vip"}
+	agent := cfg.Agents[0]
+	templates := map[string]struct{}{agreementTemplate: {}}
+	query := unescapeShellSingleQuotes(agent.EffectiveWorkQueryFor(config.QueryTopology{}))
+	matches := parseReadyArgsForTest(t, tierThreeReaderArgs(t, query, agreementTemplate))
+
+	routed := func(id string, labels ...string) beads.Bead {
+		return beads.Bead{
+			ID: id, Status: "open", Type: "task", Labels: labels,
+			Metadata: map[string]string{beadmeta.RoutedToMetadataKey: agreementTemplate},
+		}
+	}
+	for _, tt := range []struct {
+		name string
+		bead beads.Bead
+		want bool
+	}{
+		{name: "no labels", bead: routed("l-1"), want: false},
+		{name: "route_label only", bead: routed("l-2", "needs-review"), want: false},
+		{name: "route_label_any only", bead: routed("l-3", "urgent"), want: false},
+		{name: "route_label and one route_label_any", bead: routed("l-4", "needs-review", "vip"), want: true},
+		{name: "route_label and every route_label_any", bead: routed("l-5", "needs-review", "urgent", "vip"), want: true},
+		{name: "built-in sling stamp", bead: routed("l-6", agent.SlingClaimLabels()...), want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, counted := demandServableForTemplates(cfg, tt.bead, templates)
+			served := workerIsServed(tt.bead, matches)
+			if counted != served {
+				t.Fatalf("AGREEMENT VIOLATED for %s: the Go demand predicate says %v, the generated query says %v", tt.bead.ID, counted, served)
+			}
+			if counted != tt.want {
+				t.Fatalf("both representations say %v, want %v", counted, tt.want)
+			}
+		})
+	}
+}
+
 // legacyWorkflowTierServes evaluates the generated query's LEGACY workflow-root
 // tier: its own reader flags plus the jq post-filter the builder pipes the
 // result through. That filter keeps only rows whose gc.routed_to is empty and
@@ -697,13 +742,15 @@ func readerArgsForMarker(t *testing.T, query, marker, target string) []string {
 	return splitShellWords(strings.ReplaceAll(rest[:end], "$target", target))
 }
 
-// splitShellWords is the minimal double-quote-aware tokenizer the generated
-// query's flag section needs (the builders quote metadata and label values and
-// nothing else).
+// splitShellWords is the minimal quote-aware tokenizer the generated query's
+// flag section needs: the builders double-quote metadata and exclude-label
+// values and single-quote route-label values (shellquote.Quote), and quote
+// nothing else. Callers undo the sh -c wrapper's '\” escaping first
+// (unescapeShellSingleQuotes) when the section carries route labels.
 func splitShellWords(s string) []string {
 	var out []string
 	var cur strings.Builder
-	quoted := false
+	var quote rune
 	flush := func() {
 		if cur.Len() > 0 {
 			out = append(out, cur.String())
@@ -712,9 +759,11 @@ func splitShellWords(s string) []string {
 	}
 	for _, r := range s {
 		switch {
-		case r == '"':
-			quoted = !quoted
-		case r == ' ' && !quoted:
+		case quote == 0 && (r == '"' || r == '\''):
+			quote = r
+		case r == quote:
+			quote = 0
+		case r == ' ' && quote == 0:
 			flush()
 		default:
 			cur.WriteRune(r)
