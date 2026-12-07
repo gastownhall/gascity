@@ -3258,12 +3258,9 @@ func assertWaitStillOpen(t *testing.T, store beads.Store, wantState string) {
 // pass-level-fault behavior for the city work leg that the "dark serving rig"
 // row of TestPrepareWaitWakeState_ResolvesRigDependencyBeads pins for a rig
 // leg: the by-id plan makes every leg fatal on an ordinary read error, with
-// no city-work-vs-rig distinction. (An earlier version of this comment
-// claimed a rig leg degrading let the pass continue; that was never actually
-// implemented — the rig-leg row's own comment and assertion say the
-// opposite.) Without this row, a reader that aborted only on a city-store
-// fault, and silently swallowed a rig-store fault instead, would still
-// satisfy every other test here.
+// no city-work-vs-rig distinction. Without this row, a reader that swallowed
+// city-store faults and aborted only on rig-store faults would still satisfy
+// the rig row.
 func TestPrepareWaitWakeState_DarkCityWorkLegStillAbortsThePass(t *testing.T) {
 	now := time.Date(2026, time.July, 15, 12, 0, 0, 0, time.UTC)
 	const depID = "ga-dep-1"

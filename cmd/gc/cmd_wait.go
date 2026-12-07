@@ -1280,7 +1280,9 @@ func prepareWaitWakeStateHooked(sessFront *sessionpkg.Store, dependencies waitDe
 			// makes every leg fatal (TestPrepareWaitWakeState_DarkCityWorkLegStillAbortsThePass,
 			// the "dark serving rig" row of TestPrepareWaitWakeState_ResolvesRigDependencyBeads),
 			// and both callers additionally re-zero the ready-wait set on any
-			// error from this function, so a failed pass publishes nothing ready
+			// error from this function, so a failed pass contributes no wake
+			// demand from this pass; a wait already marked ready earlier in the
+			// pass keeps that state and is still nudged
 			// (city_runtime.go, reconcile_steps_waits.go). There is today no
 			// signal here that distinguishes "this one dependency's read failed
 			// for an isolated reason" from "the store this plan depends on is
