@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,9 +110,33 @@ func TestGCShadowCheck_NoSnapshotDirOK(t *testing.T) {
 	}
 }
 
-func TestGCShadowCheck_EmptyHomeSkips(t *testing.T) {
+func TestGCShadowCheck_EmptyHomeWarns(t *testing.T) {
 	r := (&gcShadowCheck{homeDir: ""}).Run(nil)
-	if r.Status != doctor.StatusOK {
-		t.Fatalf("status = %v, want StatusOK when home dir is unknown", r.Status)
+	if r.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want StatusWarning when home dir is unknown (must not report OK)", r.Status)
+	}
+	if !strings.Contains(r.Message, "home directory") {
+		t.Fatalf("message should explain the home directory problem, got %q", r.Message)
+	}
+}
+
+func TestGCShadowCheck_HomeDirErrorSurfaces(t *testing.T) {
+	r := (&gcShadowCheck{homeErr: errors.New("$HOME is not defined")}).Run(nil)
+	if r.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want StatusWarning when os.UserHomeDir fails", r.Status)
+	}
+	if r.Severity != doctor.SeverityAdvisory {
+		t.Fatalf("severity = %v, want SeverityAdvisory", r.Severity)
+	}
+	if !strings.Contains(r.Message, "$HOME is not defined") {
+		t.Fatalf("message should carry the underlying error, got %q", r.Message)
+	}
+}
+
+func TestNewGCShadowCheck_UnsetHomeSurfaces(t *testing.T) {
+	t.Setenv("HOME", "")
+	r := newGCShadowCheck().Run(nil)
+	if r.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want StatusWarning with HOME unset; message %q", r.Status, r.Message)
 	}
 }

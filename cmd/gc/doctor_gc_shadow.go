@@ -30,14 +30,14 @@ type gcShadowCheck struct {
 	// homeDir is the operator home directory scanned for shell snapshots and
 	// rc files. Injectable for tests.
 	homeDir string
+	// homeErr records why the home directory could not be determined, so
+	// Run reports the skipped scan instead of a false "not shadowed".
+	homeErr error
 }
 
 func newGCShadowCheck() *gcShadowCheck {
 	home, err := os.UserHomeDir()
-	if err != nil {
-		home = ""
-	}
-	return &gcShadowCheck{homeDir: home}
+	return &gcShadowCheck{homeDir: home, homeErr: err}
 }
 
 func (c *gcShadowCheck) Name() string                     { return "gc-shell-alias-shadow" }
@@ -92,6 +92,17 @@ func findGCShadowFiles(homeDir string) (snapshots, rcFiles []string) {
 
 func (c *gcShadowCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 	res := &doctor.CheckResult{Name: c.Name(), Severity: doctor.SeverityAdvisory}
+
+	if c.homeErr != nil || strings.TrimSpace(c.homeDir) == "" {
+		cause := "home directory is empty"
+		if c.homeErr != nil {
+			cause = c.homeErr.Error()
+		}
+		res.Status = doctor.StatusWarning
+		res.Message = fmt.Sprintf("cannot check for a gc shell alias: determining home directory: %s", cause)
+		res.FixHint = "set HOME so gc doctor can scan shell snapshots and rc files for a gc alias"
+		return res
+	}
 
 	snapshots, rcFiles := findGCShadowFiles(c.homeDir)
 	if len(snapshots) == 0 && len(rcFiles) == 0 {
