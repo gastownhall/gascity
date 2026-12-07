@@ -24,6 +24,7 @@ go_test(
         "conformance_test.go",
         "consumed_test.go",
         "handoff_archive_test.go",
+        "handoff_self_address_test.go",
         "handoff_test.go",
         "inbox_test.go",
         "reply_self_address_test.go",

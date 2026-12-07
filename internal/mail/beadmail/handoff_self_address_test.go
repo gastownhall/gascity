@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -71,10 +72,10 @@ var (
 // fields.
 func TestSendHandoffSelfAddressedPersistsOneAddress(t *testing.T) {
 	store := beads.NewMemStore()
-	p := NewWithSessionDirectory(store, fleetDirectory)
+	p := NewWithSessionDirectory(beadstest.Mail(store), fleetDirectory)
 
 	const selfAddress = "gm-wisp-gpenji"
-	msg, err := p.SendHandoff(mail.HandoffIntent{
+	msg, _, err := p.SendHandoff(mail.HandoffIntent{
 		From:        selfAddress,
 		To:          selfAddress,
 		Subject:     "context cycle",
@@ -109,9 +110,9 @@ func TestSendHandoffSelfAddressedPersistsOneAddress(t *testing.T) {
 // session that sent it, and is invisible to every other mailbox.
 func TestSelfHandoffFromPooledSessionStaysInItsOwnInbox(t *testing.T) {
 	store := beads.NewMemStore()
-	p := NewWithSessionDirectory(store, fleetDirectory)
+	p := NewWithSessionDirectory(beadstest.Mail(store), fleetDirectory)
 
-	msg, err := p.SendHandoff(mail.HandoffIntent{
+	msg, _, err := p.SendHandoff(mail.HandoffIntent{
 		From:        pooledBuilder.ID,
 		To:          pooledBuilder.ID,
 		Subject:     "context cycle",
@@ -141,5 +142,77 @@ func TestSelfHandoffFromPooledSessionStaysInItsOwnInbox(t *testing.T) {
 	}
 	if len(others) != 0 {
 		t.Errorf("Inbox(mayor) = %d message(s), want 0; a self-addressed compaction marker leaked into another agent's inbox", len(others))
+	}
+}
+
+func pooledSelfHandoffIntent() mail.HandoffIntent {
+	return mail.HandoffIntent{
+		From:        pooledBuilder.ID,
+		To:          pooledBuilder.ID,
+		Subject:     "context cycle",
+		ThreadID:    "thread-deadbeef",
+		DedupKey:    "precompact:" + pooledBuilder.ID,
+		ExtraLabels: []string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel},
+	}
+}
+
+// TestSendHandoffSelfAddressedDedupUsesNormalizedRecipient proves the dedup
+// probe and the stored assignee agree on the recipient: a repeat self-handoff
+// from an aliasless pool member is suppressed while the first is pending, and
+// the marker it finds is the one stored under the normalized address.
+func TestSendHandoffSelfAddressedDedupUsesNormalizedRecipient(t *testing.T) {
+	store := beads.NewMemStore()
+	p := NewWithSessionDirectory(beadstest.Mail(store), fleetDirectory)
+
+	first, suppressed, err := p.SendHandoff(pooledSelfHandoffIntent())
+	if err != nil || suppressed {
+		t.Fatalf("first SendHandoff = suppressed %v, err %v; want created", suppressed, err)
+	}
+	if first.To != pooledBuilder.SessionNameMetadata {
+		t.Fatalf("first handoff To = %q, want normalized %q", first.To, pooledBuilder.SessionNameMetadata)
+	}
+
+	second, suppressed, err := p.SendHandoff(pooledSelfHandoffIntent())
+	if err != nil {
+		t.Fatalf("second SendHandoff: %v", err)
+	}
+	if !suppressed {
+		t.Fatal("repeat self-handoff while the first is unread not suppressed; want suppressed")
+	}
+	if second.ID != first.ID {
+		t.Fatalf("suppressed send returned %s, want the pending %s", second.ID, first.ID)
+	}
+}
+
+// TestSendHandoffSelfAddressedDedupFindsLegacyRawIDMarker proves the
+// normalized recipient still suppresses against a pending marker written
+// before normalization, whose assignee is the raw session ID.
+func TestSendHandoffSelfAddressedDedupFindsLegacyRawIDMarker(t *testing.T) {
+	store := beads.NewMemStore()
+	p := NewWithSessionDirectory(beadstest.Mail(store), fleetDirectory)
+
+	intent := pooledSelfHandoffIntent()
+	legacy, err := store.Create(beads.Bead{
+		Title:     intent.Subject,
+		Type:      messageBeadType,
+		Assignee:  pooledBuilder.ID,
+		From:      pooledBuilder.SessionNameMetadata,
+		Labels:    append([]string{"thread:" + intent.ThreadID}, intent.ExtraLabels...),
+		Metadata:  map[string]string{mail.DedupKeyMetadataKey: intent.DedupKey},
+		Ephemeral: true,
+	})
+	if err != nil {
+		t.Fatalf("seeding legacy marker: %v", err)
+	}
+
+	got, suppressed, err := p.SendHandoff(intent)
+	if err != nil {
+		t.Fatalf("SendHandoff: %v", err)
+	}
+	if !suppressed {
+		t.Fatal("self-handoff with a pending raw-ID marker not suppressed; want suppressed")
+	}
+	if got.ID != legacy.ID {
+		t.Fatalf("suppressed send returned %s, want the legacy marker %s", got.ID, legacy.ID)
 	}
 }
