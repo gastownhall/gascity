@@ -2169,6 +2169,7 @@ func (cr *CityRuntime) replaceOrderDispatcher(next orderDispatcher) {
 			nextMem.carryEventFloorsFrom(prev)
 			nextMem.carryInapplicableReportsFrom(prev)
 			nextMem.carryDispatchCursorFrom(prev)
+			nextMem.carryBudgetExclusionFrom(prev)
 		}
 	}
 	cr.od = next
