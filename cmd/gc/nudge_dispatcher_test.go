@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -981,110 +982,164 @@ func TestDispatchAllQueuedNudgesNilCfg(t *testing.T) {
 }
 
 // TestDispatchAllQueuedNudgesWakesDormantSession is the regression guard for
-// issue #1543: a managed pool session that has gone dormant (process gone,
-// obs.Running == false) but that has a due queued nudge must be WOKEN by the
-// supervisor dispatcher, not silently skipped. Prior to the fix the dispatcher
-// hit the `!obs.Running` branch and `continue`d, so the queued item stranded
-// forever and routed work handed to an idle/dormant pool session was never
-// picked up. The fix routes the dormant case through the SAME managed-wake
-// primitive the direct `gc session nudge` path uses
-// (requestManagedNudgeWake -> session.WakeSession), which stamps
-// wake_request=explicit so the reconciler restarts the session; the queued
-// item stays Pending and is delivered exactly once after restart.
+// issue #1543: a managed session that is dormant (no runtime, asleep and
+// unheld) with a due queued nudge is asked to wake by the supervisor
+// dispatcher instead of being skipped forever. The wake is a request on the
+// session bead only: the queued item stays pending for the woken session's
+// drain, nothing is typed into a runtime, and the controller is not poked,
+// because the dispatcher runs inside the controller's own tick. A second pass
+// over the still-dormant session coalesces onto the pending wake: it writes
+// nothing and still pokes nothing, so a session that cannot start does not
+// drive the controller into back-to-back ticks.
 func TestDispatchAllQueuedNudgesWakesDormantSession(t *testing.T) {
+	f := newDormantNudgeDispatchFixture(t)
+	sleepUnheld(t, f.store.Store, f.id)
+
+	f.dispatch(t)
+	updated := f.bead(t)
+	if got := updated.Metadata["wake_request"]; got != string(session.WakeCauseExplicit) {
+		t.Fatalf("wake_request = %q, want %q (a dormant session with a due nudge must be woken, #1543)", got, session.WakeCauseExplicit)
+	}
+	requestedAt := updated.Metadata["wake_requested_at"]
+	if requestedAt == "" {
+		t.Fatal("wake_requested_at is empty, want the wake's timestamp")
+	}
+	f.requireQueuedUndelivered(t)
+
+	f.dispatch(t)
+	if got := f.bead(t).Metadata["wake_requested_at"]; got != requestedAt {
+		t.Fatalf("second pass rewrote wake_requested_at %q -> %q, want the pending wake coalesced", requestedAt, got)
+	}
+	f.requireQueuedUndelivered(t)
+	if f.pokes != 0 {
+		t.Fatalf("controller pokes = %d over two passes, want 0 (the dispatcher runs inside the controller tick)", f.pokes)
+	}
+	state, err := nudgequeue.LoadState(f.dir)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	if got := state.DispatchSkips["not-running"]; got != 2 {
+		t.Fatalf("DispatchSkips[not-running] = %d, want 2 (full map: %#v)", got, state.DispatchSkips)
+	}
+}
+
+// TestDispatchAllQueuedNudgesDoesNotWakeHeldSession: an operator's suspend
+// holds the session, so a due queued nudge stays queued and the dispatcher
+// records no wake over the hold (CONTRACT v5.9 D8).
+func TestDispatchAllQueuedNudgesDoesNotWakeHeldSession(t *testing.T) {
+	f := newDormantNudgeDispatchFixture(t)
+
+	f.dispatch(t)
+	if got := f.bead(t).Metadata["wake_request"]; got != "" {
+		t.Fatalf("wake_request = %q on a held session, want none", got)
+	}
+	f.requireQueuedUndelivered(t)
+}
+
+// TestDispatchAllQueuedNudgesSwallowsWakeConflictOnClosingSession: a closing
+// session refuses the wake with a *session.WakeConflictError. The pass skips
+// it without reporting an error, so one terminal target does not fail the
+// tick, and its nudge is left to the queue's own expiry.
+func TestDispatchAllQueuedNudgesSwallowsWakeConflictOnClosingSession(t *testing.T) {
+	f := newDormantNudgeDispatchFixture(t)
+	if err := f.store.SetMetadata(f.id, "state", "closing"); err != nil {
+		t.Fatalf("SetMetadata(state): %v", err)
+	}
+
+	t.Setenv("GC_DEBUG", "1")
+	var debugOut strings.Builder
+	f.debugOut = &debugOut
+	f.dispatch(t)
+	if got := f.bead(t).Metadata["wake_request"]; got != "" {
+		t.Fatalf("wake_request = %q on a closing session, want none", got)
+	}
+	if !strings.Contains(debugOut.String(), "is closing") {
+		t.Fatalf("debug output does not name the refused wake, got: %q", debugOut.String())
+	}
+	f.requireQueuedUndelivered(t)
+}
+
+// dormantNudgeDispatchFixture is a city with one managed session that has no
+// runtime and an operator's suspend on its row, and one due queued nudge for
+// it.
+type dormantNudgeDispatchFixture struct {
+	dir      string
+	store    beads.NudgesStore
+	fake     *runtime.Fake
+	id       string
+	pokes    int
+	debugOut io.Writer
+}
+
+func newDormantNudgeDispatchFixture(t *testing.T) *dormantNudgeDispatchFixture {
+	t.Helper()
 	clearGCEnv(t)
 	disableManagedDoltRecoveryForTest(t)
 	clearInheritedCityRoutingEnv(t)
 	t.Setenv("GC_BEADS", "file")
-	dir := t.TempDir()
-
-	// Create a managed session, then Suspend it so obs.Running == false while
-	// the session bead remains in a wakeable (non-terminal) lifecycle state.
-	store := openNudgeBeadStore(dir)
-	fake := runtime.NewFake()
-	mgr := newSessionManagerWithConfig(dir, store.Store, fake, nil)
-	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "worker", Title: "Worker", Command: "claude", WorkDir: dir, Provider: "claude", Hints: runtime.Config{WorkDir: dir}, ExtraMeta: map[string]string{"session_origin": "manual"}})
+	f := &dormantNudgeDispatchFixture{dir: t.TempDir(), fake: runtime.NewFake()}
+	f.store = openNudgeBeadStore(f.dir)
+	mgr := newSessionManagerWithConfig(f.dir, f.store.Store, f.fake, nil)
+	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{Template: "worker", Title: "Worker", Command: "codex", WorkDir: f.dir, Provider: "codex", Hints: runtime.Config{WorkDir: f.dir}, ExtraMeta: map[string]string{"session_origin": "manual"}})
 	if err != nil {
-		t.Fatalf("Create: %v", err)
+		t.Fatalf("CreateSession: %v", err)
 	}
-	if err := mgr.Suspend(context.Background(), testActorIn(t, session.ActorOperator, dir), info.ID, false); err != nil {
+	f.id = info.ID
+	if err := mgr.Suspend(context.Background(), testActorIn(t, session.ActorOperator, f.dir), info.ID, false); err != nil {
 		t.Fatalf("Suspend: %v", err)
 	}
-	// An operator suspend holds the row and a held row is never woken by a
-	// background nudge; an unheld sleep is the dormant state this guards.
-	sleepUnheld(t, store.Store, info.ID)
 
-	// Consider the managed reconciler active for this city and count controller
-	// pokes so we can assert the dispatcher kicks the reconciler tick promptly.
-	prevManaged := nudgeCityUsesManagedReconciler
 	prevPoke := nudgePokeController
-	pokes := 0
-	nudgeCityUsesManagedReconciler = func(cityPath string) bool { return cityPath == dir }
-	nudgePokeController = func(cityPath string, _ reconcilekey.Key) error {
-		if cityPath != dir {
-			t.Fatalf("poke cityPath = %q, want %q", cityPath, dir)
-		}
-		pokes++
-		return nil
-	}
-	t.Cleanup(func() {
-		nudgeCityUsesManagedReconciler = prevManaged
-		nudgePokeController = prevPoke
-	})
+	nudgePokeController = func(string, reconcilekey.Key) error { f.pokes++; return nil }
+	t.Cleanup(func() { nudgePokeController = prevPoke })
 
-	if err := enqueueQueuedNudge(dir, newQueuedNudge("worker", "review the deploy logs", time.Now().Add(-time.Minute))); err != nil {
+	if err := enqueueQueuedNudge(f.dir, newQueuedNudge("worker", "review the deploy logs", time.Now().Add(-time.Minute))); err != nil {
 		t.Fatalf("enqueueQueuedNudge: %v", err)
 	}
+	return f
+}
 
-	snapshot, err := loadSessionBeadSnapshot(store.Store)
+// dispatch runs one dispatcher pass over a fresh session snapshot and
+// requires it to deliver nothing and report no error.
+func (f *dormantNudgeDispatchFixture) dispatch(t *testing.T) {
+	t.Helper()
+	snapshot, err := loadSessionBeadSnapshot(f.store.Store)
 	if err != nil {
 		t.Fatalf("loadSessionBeadSnapshot: %v", err)
 	}
-
-	delivered, err := dispatchAllQueuedNudges(dir, supervisorCfg(), store.Store, store.Store, fake, snapshot, nil)
+	delivered, err := dispatchAllQueuedNudges(f.dir, supervisorCfg(), f.store.Store, f.store.Store, f.fake, snapshot, f.debugOut)
 	if err != nil {
 		t.Fatalf("dispatchAllQueuedNudges: %v", err)
 	}
-
-	// Core assertion: the dormant session bead is stamped with an explicit wake
-	// request so the reconciler will restart it. RED before the fix (dispatcher
-	// just `continue`s → no wake), GREEN after.
-	updated, err := store.Get(info.ID)
-	if err != nil {
-		t.Fatalf("Get: %v", err)
-	}
-	if got := updated.Metadata["wake_request"]; got != string(session.WakeCauseExplicit) {
-		t.Fatalf("wake_request = %q, want %q (dormant session must be woken for issue #1543)", got, string(session.WakeCauseExplicit))
-	}
-	if got := updated.Metadata["wake_requested_at"]; got == "" {
-		t.Fatal("wake_requested_at = empty, want timestamp after dormant wake")
-	}
-
-	// The controller must be poked so the reconciler tick runs promptly.
-	if pokes != 1 {
-		t.Fatalf("pokes = %d, want 1 (controller must be kicked to restart the dormant session)", pokes)
-	}
-
-	// A wake is NOT a live delivery: the dispatcher must not send-keys to a
-	// stopped pane, and must not count the wake as a delivery (preserves the
-	// existing delivered-count contract). Guards against an over-eager fix.
 	if delivered != 0 {
-		t.Fatalf("delivered = %d, want 0 (waking a dormant session is not a live delivery)", delivered)
+		t.Fatalf("delivered = %d, want 0 (a dormant session takes no live delivery)", delivered)
 	}
-	for _, call := range fake.Calls {
+}
+
+func (f *dormantNudgeDispatchFixture) bead(t *testing.T) beads.Bead {
+	t.Helper()
+	b, err := f.store.Get(f.id)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", f.id, err)
+	}
+	return b
+}
+
+// requireQueuedUndelivered requires the nudge still pending and no runtime
+// call that would type it into a session.
+func (f *dormantNudgeDispatchFixture) requireQueuedUndelivered(t *testing.T) {
+	t.Helper()
+	for _, call := range f.fake.Calls {
 		if call.Method == "Nudge" || call.Method == "NudgeNow" {
-			t.Fatalf("dispatcher delivered to a stopped session; saw runtime call %+v", call)
+			t.Fatalf("dispatcher typed into a dormant session: %+v", call)
 		}
 	}
-
-	// The queued item is preserved (still Pending) so the woken session's
-	// start-hook drain / next dispatcher tick delivers it once it is running.
-	pending, inFlight, dead, err := listQueuedNudges(dir, "worker", time.Now())
+	pending, inFlight, dead, err := listQueuedNudges(f.dir, "worker", time.Now())
 	if err != nil {
 		t.Fatalf("listQueuedNudges: %v", err)
 	}
 	if len(pending) != 1 || len(inFlight) != 0 || len(dead) != 0 {
-		t.Fatalf("queue not preserved for post-wake delivery: pending=%d inFlight=%d dead=%d, want 1/0/0", len(pending), len(inFlight), len(dead))
+		t.Fatalf("queue = pending %d, inFlight %d, dead %d; want the nudge still pending", len(pending), len(inFlight), len(dead))
 	}
 }
 
