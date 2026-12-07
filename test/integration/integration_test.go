@@ -759,20 +759,33 @@ func stopIntegrationOwnedProcesses(roots ...string) []string {
 	return stopIntegrationOwnedProcessesWith(readProcessSnapshot, integrationProcessCwd, os.Getpid(), terminateIntegrationPIDs, roots...)
 }
 
+// unreadableProcessSnapshotSurvivor is the cleanup failure reported when the
+// process table cannot be read: readProcessSnapshot returns nil (never an empty
+// map) when both /proc and ps fail, and without a table nobody can say the
+// fixture's writers are gone.
+const unreadableProcessSnapshotSurvivor = "process snapshot unreadable (/proc and ps both failed): fixture writer quiescence unknown"
+
 // stopIntegrationOwnedProcessesWith is stopIntegrationOwnedProcesses over an
 // injectable process table, cwd lookup, identity and terminator, so the
 // survivor path can be exercised without a real unkillable process.
 func stopIntegrationOwnedProcessesWith(snapshot func() map[int]procSnapshot, cwdOf func(int) string, self int, terminate func(map[int]bool), roots ...string) []string {
 	const passes = 3 // a killed client can race one last spawn; the set shrinks to empty
 	for range passes {
-		killSet := integrationOwnedProcessKillSet(snapshot(), cwdOf, self, roots...)
+		procs := snapshot()
+		if procs == nil {
+			return []string{unreadableProcessSnapshotSurvivor}
+		}
+		killSet := integrationOwnedProcessKillSet(procs, cwdOf, self, roots...)
 		if len(killSet) == 0 {
 			return nil
 		}
 		terminate(killSet)
 	}
-	var survivors []string
 	procs := snapshot()
+	if procs == nil {
+		return []string{unreadableProcessSnapshotSurvivor}
+	}
+	var survivors []string
 	for pid := range integrationOwnedProcessKillSet(procs, cwdOf, self, roots...) {
 		survivors = append(survivors, fmt.Sprintf("pid=%d ppid=%d cmd=%s", pid, procs[pid].ppid, procs[pid].cmd))
 	}
