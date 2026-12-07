@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,15 +13,14 @@ import (
 // TestRouteLabelPredicateSharedWithWorkQuery is the structural counterpart to
 // TestPoolDemandPredicateSharedWithWorkQuery, scoped to the new RouteLabel/
 // RouteLabelAny fields (ga-i4lcx1). buildWorkQuery, buildRoutedPoolQuery, and
-// buildPoolDemandQuery each construct routeLabelFilter{label: a.RouteLabel,
-// labelAny: a.RouteLabelAny} independently from the same agent fields, so a
-// future edit that reads the fields into one tier's filter but not the
+// buildPoolDemandQuery each read Agent.PoolDemandServeRules independently, so
+// a future edit that threads the agent's rules into one tier but not the
 // other's would silently reintroduce the ga-ut74jh divergence. The flag name
 // and label text are asserted as separate substrings (rather than the fully
 // quoted --label='...' fragment) because the final EffectiveWorkQuery/
 // EffectivePoolDemandQuery output is itself shellquote-wrapped by
 // shellquote.Join, which re-escapes any single quotes already present in the
-// inner script — including the ones routeLabelFilter.shellArgs adds around
+// inner script — including the ones PoolDemandServeRules.ShellArgs adds around
 // the label text. The flag name and label text contain no quote characters,
 // so they survive that outer wrap unchanged and are safe to assert on
 // directly; TestRouteLabelQuotesShellMetacharacters below covers the escaping
@@ -186,5 +186,39 @@ func TestRouteLabelQuotesShellMetacharacters(t *testing.T) {
 	// than as a silent hole discovered only via the canary above.
 	if q := shellquote.Quote(malicious); !strings.Contains(q, "'") {
 		t.Fatalf("shellquote.Quote(%q) = %q, expected single-quote wrapping", malicious, q)
+	}
+}
+
+// TestRouteLabelNarrowsLegacyEphemeralTier covers the jq-filtered ephemeral
+// tier (the bd-1.0.4 wisp scan), which has no bd-side --label flag: a
+// label-gated agent's rules must narrow it the same way --label/--label-any
+// narrow the bd ready tiers, or that tier serves rows the controller does not
+// count as demand.
+func TestRouteLabelNarrowsLegacyEphemeralTier(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not installed")
+	}
+	a := Agent{Name: "reviewer", Dir: "cairn", RouteLabel: []string{"needs-review"}, RouteLabelAny: []string{"urgent", `v"ip`}}
+	rules := a.PoolDemandServeRules()
+	rows := `[
+		{"id":"e-1","labels":["needs-review","urgent"],"metadata":{"gc.routed_to":"cairn/reviewer"}},
+		{"id":"e-2","labels":["needs-review","v\"ip"],"metadata":{"gc.routed_to":"cairn/reviewer"}},
+		{"id":"e-3","labels":["needs-review"],"metadata":{"gc.routed_to":"cairn/reviewer"}},
+		{"id":"e-4","labels":["urgent"],"metadata":{"gc.routed_to":"cairn/reviewer"}},
+		{"id":"e-5","metadata":{"gc.routed_to":"cairn/reviewer"}}
+	]`
+	cmd := exec.Command("jq", "-c", "--arg", "target", "cairn/reviewer", legacyEphemeralPoolDemandFilterJQ(0, rules)+" | map(.id)")
+	cmd.Stdin = strings.NewReader(rows)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("jq: %v\n%s", err, out)
+	}
+	if got, want := strings.TrimSpace(string(out)), `["e-1","e-2"]`; got != want {
+		t.Errorf("legacy ephemeral tier served %s, want %s", got, want)
+	}
+
+	unlabeled := Agent{Name: "reviewer", Dir: "cairn"}
+	if got, want := legacyEphemeralPoolDemandFilterJQ(0, unlabeled.PoolDemandServeRules()), legacyEphemeralPoolDemandFilterJQ(0, PoolDemandServeRulesForQuery()); got != want {
+		t.Errorf("an agent without route labels must render the unnarrowed filter:\n got %s\nwant %s", got, want)
 	}
 }

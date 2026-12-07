@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2016,7 +2017,7 @@ esac
 // contracts to this one. The served bytes stay pinned by the workquery
 // goldens.
 func TestEffectiveWorkQueryRoutedTierServesCanonicalPriorityOrder(t *testing.T) {
-	mk := routedReadyTierCommand
+	mk := func(topo QueryTopology) string { return routedReadyTierCommand(topo, PoolDemandServeRulesForQuery()) }
 	for name, got := range map[string]string{
 		"default":   mk(QueryTopology{}),
 		"bd105":     mk(QueryTopology{Beads: BeadsConfig{BDCompatibility: BeadsBDCompatibility105}}),
@@ -2377,14 +2378,45 @@ func TestEffectiveSlingQueryCustom(t *testing.T) {
 // TestEffectiveSlingQueryRouteLabelStampsClaimLabel covers ga-18johz: a
 // label-gated agent's claim work_query (narrowed by RouteLabel, ga-0av489)
 // cannot claim a bead that DefaultSlingQuery only routed via gc.routed_to.
-// RouteLabel also takes precedence over RouteLabelAny when both are set —
-// only one claim label is stamped, not every candidate.
+// The routed tier requires ALL RouteLabel entries and ONE RouteLabelAny
+// entry, so sling stamps every RouteLabel entry plus the first
+// RouteLabelAny entry.
 func TestEffectiveSlingQueryRouteLabelStampsClaimLabel(t *testing.T) {
 	a := Agent{Name: "worker", RouteLabel: []string{"ready-to-build", "reviewed"}, RouteLabelAny: []string{"urgent"}}
 	got := a.EffectiveSlingQuery()
-	want := "bd update {} --set-metadata gc.routed_to=worker --add-label=" + shellquote.Quote("ready-to-build")
+	want := "bd update {} --set-metadata gc.routed_to=worker --add-label=" + shellquote.Quote("ready-to-build") +
+		" --add-label=" + shellquote.Quote("reviewed") + " --add-label=" + shellquote.Quote("urgent")
 	if got != want {
 		t.Errorf("EffectiveSlingQuery() = %q, want %q", got, want)
+	}
+}
+
+// TestSlingClaimLabelsSatisfyServeRules holds the sling stamp to the routed
+// tier's own label predicate: a bead carrying exactly SlingClaimLabels must
+// match the agent's PoolDemandServeRules, or a slung bead is routed demand no
+// worker can claim.
+func TestSlingClaimLabelsSatisfyServeRules(t *testing.T) {
+	tests := []struct {
+		name string
+		a    Agent
+		want []string
+	}{
+		{name: "not label-gated", a: Agent{Name: "w"}, want: nil},
+		{name: "and only", a: Agent{Name: "w", RouteLabel: []string{"a", "b"}}, want: []string{"a", "b"}},
+		{name: "any only", a: Agent{Name: "w", RouteLabelAny: []string{"x", "y"}}, want: []string{"x"}},
+		{name: "both", a: Agent{Name: "w", RouteLabel: []string{"a"}, RouteLabelAny: []string{"x", "y"}}, want: []string{"a", "x"}},
+		{name: "any already satisfied by and", a: Agent{Name: "w", RouteLabel: []string{"a", "y"}, RouteLabelAny: []string{"x", "y"}}, want: []string{"a", "y"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := tt.a.SlingClaimLabels()
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("SlingClaimLabels() = %v, want %v", got, tt.want)
+			}
+			if !tt.a.PoolDemandServeRules().MatchesLabels(got) {
+				t.Errorf("a bead stamped with %v does not satisfy the agent's serve rules %+v", got, tt.a.PoolDemandServeRules())
+			}
+		})
 	}
 }
 
@@ -3047,11 +3079,11 @@ func TestPoolDemandPredicateSharedWithWorkQuery(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			wq := tt.agent.EffectiveWorkQuery()
 			demand := tt.agent.EffectivePoolDemandQuery()
-			workPredicate := bdReadyPoolDemandShell("--limit=20", QueryTopology{})
+			workPredicate := bdReadyPoolDemandShell("--limit=20", QueryTopology{}, PoolDemandServeRulesForQuery())
 			if !strings.Contains(wq, workPredicate) {
 				t.Errorf("EffectiveWorkQuery() missing shared predicate %q in %q", workPredicate, wq)
 			}
-			migrationWorkPredicate := bdReadyPoolDemandMigrationShell("--limit=20", QueryTopology{})
+			migrationWorkPredicate := bdReadyPoolDemandMigrationShell("--limit=20", QueryTopology{}, PoolDemandServeRulesForQuery())
 			if !strings.Contains(wq, migrationWorkPredicate) {
 				t.Errorf("EffectiveWorkQuery() missing shared migration predicate %q in %q", migrationWorkPredicate, wq)
 			}
@@ -3060,11 +3092,11 @@ func TestPoolDemandPredicateSharedWithWorkQuery(t *testing.T) {
 					t.Errorf("EffectiveWorkQuery() missing migration filter fragment %q in %q", want, wq)
 				}
 			}
-			countPredicate := bdReadyPoolDemandShell("--limit 0", QueryTopology{})
+			countPredicate := bdReadyPoolDemandShell("--limit 0", QueryTopology{}, PoolDemandServeRulesForQuery())
 			if !strings.Contains(demand, countPredicate) {
 				t.Errorf("EffectivePoolDemandQuery() missing shared predicate %q in %q", countPredicate, demand)
 			}
-			migrationCountPredicate := bdReadyPoolDemandMigrationShell("--limit 0", QueryTopology{})
+			migrationCountPredicate := bdReadyPoolDemandMigrationShell("--limit 0", QueryTopology{}, PoolDemandServeRulesForQuery())
 			if !strings.Contains(demand, migrationCountPredicate) {
 				t.Errorf("EffectivePoolDemandQuery() missing shared migration predicate %q in %q", migrationCountPredicate, demand)
 			}

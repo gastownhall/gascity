@@ -1,7 +1,9 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -299,6 +301,13 @@ type PoolDemandServeRules struct {
 	// holds, and bd's native human label, that a worker is deliberately
 	// forbidden to claim through.
 	ExcludeLabels []string
+	// RequireLabels mirrors --label (AND: a row must carry ALL of them). It is
+	// the agent's route_label, empty for an agent that sets none.
+	RequireLabels []string
+	// RequireAnyLabels mirrors --label-any (OR: a row must carry AT LEAST ONE
+	// of them). It is the agent's route_label_any, empty for an agent that
+	// sets none.
+	RequireAnyLabels []string
 }
 
 // PoolDemandServeRulesForQuery returns the serving rules of the generated
@@ -312,10 +321,51 @@ func PoolDemandServeRulesForQuery() PoolDemandServeRules {
 	}
 }
 
+// PoolDemandServeRules returns the serving rules of this agent's generated
+// routed pool-demand tier: the agent-independent rules of
+// PoolDemandServeRulesForQuery, narrowed by the agent's route_label and
+// route_label_any. The claim tier (EffectiveWorkQuery), the shell demand
+// count (EffectivePoolDemandQuery) and the controller's Go-side demand census
+// all read this one value, so a label-narrowed agent's claim and demand
+// predicates cannot diverge.
+func (a *Agent) PoolDemandServeRules() PoolDemandServeRules {
+	rules := PoolDemandServeRulesForQuery()
+	rules.RequireLabels = append([]string(nil), a.RouteLabel...)
+	rules.RequireAnyLabels = append([]string(nil), a.RouteLabelAny...)
+	return rules
+}
+
+// MatchesLabels reports whether a row carrying labels satisfies the rules'
+// required labels: every RequireLabels entry, and at least one
+// RequireAnyLabels entry when any are set. Both compare exactly, as
+// `bd ready --label/--label-any` does. Exclusions are not consulted here.
+func (r PoolDemandServeRules) MatchesLabels(labels []string) bool {
+	for _, want := range r.RequireLabels {
+		if !slices.Contains(labels, want) {
+			return false
+		}
+	}
+	if len(r.RequireAnyLabels) == 0 {
+		return true
+	}
+	for _, want := range r.RequireAnyLabels {
+		if slices.Contains(labels, want) {
+			return true
+		}
+	}
+	return false
+}
+
 // ShellArgs renders the rules as the bd flag string a routed pool-demand tier
 // carries. It is the single rendering path — every generated demand query, in
 // this package and in the control dispatcher's own probe, is built from it, so
 // the descriptor and the queries cannot drift.
+//
+// Required labels are comma-joined into one --label / --label-any occurrence,
+// matching the string-slice parsing both readers apply, and shell-quoted so a
+// configured label carrying shell metacharacters stays inert data. Rules with
+// no required labels render exactly the flags they rendered before route
+// labels existed.
 func (r PoolDemandServeRules) ShellArgs() string {
 	var args string
 	if r.RequireUnassigned {
@@ -324,7 +374,14 @@ func (r PoolDemandServeRules) ShellArgs() string {
 	for _, typ := range r.ExcludeTypes {
 		args += " --exclude-type=" + typ
 	}
-	return args + excludeLabelArgs(r.ExcludeLabels)
+	args += excludeLabelArgs(r.ExcludeLabels)
+	if len(r.RequireLabels) > 0 {
+		args += " --label=" + shellquote.Quote(strings.Join(r.RequireLabels, ","))
+	}
+	if len(r.RequireAnyLabels) > 0 {
+		args += " --label-any=" + shellquote.Quote(strings.Join(r.RequireAnyLabels, ","))
+	}
+	return args
 }
 
 // excludeLabelArgs renders labels as the repeated --exclude-label flags both
@@ -337,8 +394,8 @@ func excludeLabelArgs(labels []string) string {
 	return args
 }
 
-func bdReadyPoolDemandShell(limitFlag string, topo QueryTopology) string {
-	return readyReaderCommand(topo.FederatedReady) + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) + ` --metadata-field "` + beadmeta.RoutedToMetadataKey + `=$target"` + PoolDemandServeRulesForQuery().ShellArgs() + ` --json ` + limitFlag
+func bdReadyPoolDemandShell(limitFlag string, topo QueryTopology, rules PoolDemandServeRules) string {
+	return readyReaderCommand(topo.FederatedReady) + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) + ` --metadata-field "` + beadmeta.RoutedToMetadataKey + `=$target"` + rules.ShellArgs() + ` --json ` + limitFlag
 }
 
 // bdReadyPoolDemandMigrationShell is a temporary raw compatibility probe for
@@ -351,8 +408,8 @@ func bdReadyPoolDemandShell(limitFlag string, topo QueryTopology) string {
 // retirement-window fallback
 // requires jq in the default worker/reconciler environment; remove it with the
 // Go-side legacy candidates after the backfill completion tracked by ga-dhf44.
-func bdReadyPoolDemandMigrationShell(limitFlag string, topo QueryTopology) string {
-	return readyReaderCommand(topo.FederatedReady) + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) + ` --metadata-field "` + beadmeta.RunTargetMetadataKey + `=$target" --metadata-field "` + beadmeta.KindMetadataKey + `=` + beadmeta.KindWorkflow + `"` + PoolDemandServeRulesForQuery().ShellArgs() + ` --json --sort oldest ` + limitFlag
+func bdReadyPoolDemandMigrationShell(limitFlag string, topo QueryTopology, rules PoolDemandServeRules) string {
+	return readyReaderCommand(topo.FederatedReady) + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) + ` --metadata-field "` + beadmeta.RunTargetMetadataKey + `=$target" --metadata-field "` + beadmeta.KindMetadataKey + `=` + beadmeta.KindWorkflow + `"` + rules.ShellArgs() + ` --json --sort oldest ` + limitFlag
 }
 
 func poolDemandMigrationFilterJQ(limit int) string {
@@ -462,14 +519,44 @@ func ephemeralReadyDependencyCandidateFilterJQ(selector string, limit int, exclu
 // workflow run target. A structural workflow latch is dropped whichever route
 // names it (executableWorkflowTopologyJQ) before the worker tier takes its
 // first row, so an older latch cannot displace a routed wisp step.
-func legacyEphemeralPoolDemandFilterJQ(limit int) string {
+func legacyEphemeralPoolDemandFilterJQ(limit int, rules PoolDemandServeRules) string {
 	return legacyEphemeralReadyFilterJQ(
 		`select((.assignee // "") == "")`+
 			` | select((`+jqMeta(beadmeta.RoutedToMetadataKey)+` == $target) or ((`+jqMeta(beadmeta.RoutedToMetadataKey)+` == "") and (`+jqMeta(beadmeta.RunTargetMetadataKey)+` == $target) and (`+jqMeta(beadmeta.KindMetadataKey)+` == "`+beadmeta.KindWorkflow+`") and (`+jqMeta(beadmeta.WorkflowExpandedMetadataKey)+` != "true")))`+
+			requireLabelsJQClause(rules)+
 			` | `+executableWorkflowTopologyJQ(),
 		limit,
 		true,
 	)
+}
+
+// requireLabelsJQClause renders the rules' required labels as jq select(...)
+// clauses — every RequireLabels entry, and one of the RequireAnyLabels entries
+// — for the jq-filtered ephemeral tier, which has no bd-side --label flag to
+// lean on. Labels are emitted as JSON string literals, which jq parses as its
+// own, so a configured label cannot break out of the filter. Rules with no
+// required labels render "".
+func requireLabelsJQClause(rules PoolDemandServeRules) string {
+	var clause string
+	for _, label := range rules.RequireLabels {
+		clause += ` | select((.labels // []) | any(. == ` + jqStringLiteral(label) + `))`
+	}
+	if len(rules.RequireAnyLabels) > 0 {
+		conds := make([]string, len(rules.RequireAnyLabels))
+		for i, label := range rules.RequireAnyLabels {
+			conds[i] = `. == ` + jqStringLiteral(label)
+		}
+		clause += ` | select((.labels // []) | any(` + strings.Join(conds, " or ") + `))`
+	}
+	return clause
+}
+
+// jqStringLiteral renders s as a jq string literal. Every JSON string is a
+// valid jq string literal, and json.Marshal escapes the backslash, so a label
+// cannot open a jq interpolation. Marshaling a Go string cannot fail.
+func jqStringLiteral(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
 
 // legacyEphemeralPoolDemandShell assigns legacy_ephemeral_json the count-form's
@@ -477,11 +564,11 @@ func legacyEphemeralPoolDemandFilterJQ(limit int) string {
 // statements, each exiting with its own status on failure: piped together, the
 // pipeline's status was jq's, and jq over the empty output of a failed `bd
 // query` succeeds with nothing — a broken scan counted as zero ephemeral demand.
-func legacyEphemeralPoolDemandShell(limit int, topo QueryTopology) string {
+func legacyEphemeralPoolDemandShell(limit int, topo QueryTopology, rules PoolDemandServeRules) string {
 	if topo.includeEphemeralReady() {
 		return `legacy_ephemeral_json="[]"; `
 	}
-	filter := legacyEphemeralPoolDemandFilterJQ(limit)
+	filter := legacyEphemeralPoolDemandFilterJQ(limit, rules)
 	return `legacy_ephemeral_raw=$(` + bdQueryEphemeralStatusShell("open") + `) || exit $?; ` +
 		`legacy_ephemeral_json=$(printf "%s" "$legacy_ephemeral_raw" | jq --arg target "$target" ` + shellquote.Quote(filter) + `) || exit $?; `
 }
@@ -503,11 +590,11 @@ func legacyEphemeralPoolDemandShell(limit int, topo QueryTopology) string {
 // already makes between identities, and both are safe: a work query is a
 // point-in-time probe the caller re-runs, and a stale candidate is settled by
 // the claim that follows it, not by this read.
-func legacyEphemeralPoolDemandFromSnapshotShell(shellVar string, limit int, topo QueryTopology) string {
+func legacyEphemeralPoolDemandFromSnapshotShell(shellVar string, limit int, topo QueryTopology, rules PoolDemandServeRules) string {
 	if topo.includeEphemeralReady() {
 		return shellVar + `=$(printf "[]"); `
 	}
-	filter := legacyEphemeralPoolDemandFilterJQ(limit)
+	filter := legacyEphemeralPoolDemandFilterJQ(limit, rules)
 	return ephemeralStatusSnapshotShell("open_ephemeral", "open") +
 		shellVar + `=$({ printf "%s" "$open_ephemeral" | jq --arg target "$target" ` + shellquote.Quote(filter) + ` 2>/dev/null; } || printf "[]"); `
 }
@@ -516,28 +603,28 @@ func legacyEphemeralPoolDemandFromSnapshotShell(shellVar string, limit int, topo
 // reads the first ready, unassigned, routed bead for the supplied target,
 // prints it, and exits 0. The caller appends a terminal fallthrough
 // (printf "[]") for the empty case.
-func poolDemandFirstRowFunctionScript(topo QueryTopology) string {
+func poolDemandFirstRowFunctionScript(topo QueryTopology, rules PoolDemandServeRules) string {
 	reader := readyReaderCommand(topo.FederatedReady)
 	return `probe_pool_demand() { ` +
 		`target="$1"; ` +
 		`[ -z "$target" ] && return 1; ` +
-		`r=$(` + routedReadyTierCommand(topo) + `)` + workQueryReadFailure(reader) + `; ` +
+		`r=$(` + routedReadyTierCommand(topo, rules) + `)` + workQueryReadFailure(reader) + `; ` +
 		`gc_routed_window="$r"; ` +
 		excludeClaimantsFilterScript("r") +
 		// A full window that filtered to nothing may still have allowed work
 		// past it, so re-read the queue unbounded. Only this case pays for it.
 		`if [ "$r" = "[]" ] && [ "$gc_routed_window" != "[]" ] && ` +
 		`[ "$(printf "%s" "$gc_routed_window" | jq length 2>/dev/null)" = "` + strconv.Itoa(RoutedReadyClaimWindow) + `" ]; then ` +
-		`r=$(` + bdReadyPoolDemandShell("--limit=0", topo) + `)` + workQueryReadFailure(reader) + `; ` +
+		`r=$(` + bdReadyPoolDemandShell("--limit=0", topo, rules) + `)` + workQueryReadFailure(reader) + `; ` +
 		excludeClaimantsFilterScript("r") +
 		`fi; ` +
 		preferExecutablePoolDemandScript() +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
-		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit=20", topo) + `)` + workQueryReadFailure(reader) + `; ` +
+		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit=20", topo, rules) + `)` + workQueryReadFailure(reader) + `; ` +
 		excludeClaimantsFilterScript("legacy_candidates") +
 		`r=$(printf "%s" "$legacy_candidates" | ` + poolDemandMigrationFilterJQ(1) + ` 2>/dev/null); ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
-		legacyEphemeralPoolDemandFromSnapshotShell("legacy_ephemeral_candidates", 20, topo) +
+		legacyEphemeralPoolDemandFromSnapshotShell("legacy_ephemeral_candidates", 20, topo, rules) +
 		excludeClaimantsFilterScript("legacy_ephemeral_candidates") +
 		`r=$(printf "%s" "$legacy_ephemeral_candidates" | jq '.[0:1]' 2>/dev/null); ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
@@ -573,7 +660,7 @@ func preferExecutablePoolDemandScript() string {
 // none of its own work.
 const RoutedReadyClaimWindow = 20
 
-func routedReadyTierCommand(topo QueryTopology) string {
+func routedReadyTierCommand(topo QueryTopology, rules PoolDemandServeRules) string {
 	// The shared predicate stays order-free so the count-form does no wasted
 	// sorting; the worker first-row path rides the reader's canonical
 	// (priority, created_at, id) default order — both readers default to it
@@ -590,7 +677,7 @@ func routedReadyTierCommand(topo QueryTopology) string {
 	// routed work behind it to fall through to instead of idle-exiting; the
 	// hook layer (filterUnreadyHookCandidates) strips the blocked head from
 	// the result.
-	return bdReadyPoolDemandShell("--limit="+strconv.Itoa(RoutedReadyClaimWindow), topo)
+	return bdReadyPoolDemandShell("--limit="+strconv.Itoa(RoutedReadyClaimWindow), topo, rules)
 }
 
 // poolDemandCountShell emits the reconciler count-form for target: it counts
@@ -606,13 +693,13 @@ func routedReadyTierCommand(topo QueryTopology) string {
 // (TestEffectiveScaleCheckUsesReadyOnly,
 // TestPoolDemandCountFailsWhenTheEphemeralScanFails) — the same discipline
 // workQueryReadFailure gives the worker-side tiers.
-func poolDemandCountShell(target string, topo QueryTopology) string {
+func poolDemandCountShell(target string, topo QueryTopology, rules PoolDemandServeRules) string {
 	countFilter := `(add // []) | unique_by(.id) | map(` + executableWorkflowTopologyJQ() + `) | length`
 	script := `target="$1"; ` +
-		`ready_json=$(` + bdReadyPoolDemandShell("--limit 0", topo) + `) || exit $?; ` +
-		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit 0", topo) + `) || exit $?; ` +
+		`ready_json=$(` + bdReadyPoolDemandShell("--limit 0", topo, rules) + `) || exit $?; ` +
+		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell("--limit 0", topo, rules) + `) || exit $?; ` +
 		`legacy_json=$(printf "%s" "$legacy_candidates" | ` + poolDemandMigrationFilterJQ(0) + `) || exit $?; ` +
-		legacyEphemeralPoolDemandShell(0, topo) +
+		legacyEphemeralPoolDemandShell(0, topo, rules) +
 		`printf "%s\n%s\n%s\n" "$ready_json" "$legacy_json" "$legacy_ephemeral_json" | ` + shellquote.Join([]string{"jq", "-s", countFilter})
 	return shellquote.Join([]string{"sh", "-c", script, "--", target})
 }
@@ -1232,16 +1319,16 @@ func graphWorkflowAnchorFallbackBeforeFreshPoolScript() string {
 		`printf "%s" "$gc_assigned_workflow_anchor_json"; exit 0; fi; `
 }
 
-func routedPoolWorkQueryProbeScript(topo QueryTopology, targetCount int) string {
-	script := poolDemandOriginGateScript() + poolDemandFirstRowFunctionScript(topo)
+func routedPoolWorkQueryProbeScript(topo QueryTopology, rules PoolDemandServeRules, targetCount int) string {
+	script := poolDemandOriginGateScript() + poolDemandFirstRowFunctionScript(topo, rules)
 	for i := 1; i <= targetCount; i++ {
 		script += fmt.Sprintf(`probe_pool_demand "$%d"; `, i)
 	}
 	return script + `printf "[]"`
 }
 
-func routedPoolWorkQueryCommand(topo QueryTopology, targets ...string) string {
-	args := []string{"sh", "-c", routedPoolWorkQueryProbeScript(topo, len(targets)), "--"}
+func routedPoolWorkQueryCommand(topo QueryTopology, rules PoolDemandServeRules, targets ...string) string {
+	args := []string{"sh", "-c", routedPoolWorkQueryProbeScript(topo, rules, len(targets)), "--"}
 	args = append(args, targets...)
 	return shellquote.Join(args)
 }
@@ -1359,6 +1446,7 @@ func (a *Agent) EffectiveWorkQueryFor(topo QueryTopology) string {
 }
 
 func buildWorkQuery(a *Agent, topo QueryTopology) string {
+	rules := a.PoolDemandServeRules()
 	target := a.poolDemandTarget()
 	legacyTarget := legacyWorkflowControlQualifiedName(target)
 	if legacyTarget == "" {
@@ -1368,7 +1456,7 @@ func buildWorkQuery(a *Agent, topo QueryTopology) string {
 			// Besides keeping the generated tiers easy to identify mechanically,
 			// function definition order does not change their invocation order:
 			// the anchor probe below still runs first.
-			poolDemandFirstRowFunctionScript(topo) +
+			poolDemandFirstRowFunctionScript(topo, rules) +
 			assignedGraphWorkflowAnchorReadyFunctionScript(topo) +
 			`probe_assigned_graph_anchor_ready "$1"; ` +
 			graphWorkflowAnchorFallbackBeforeFreshPoolScript() +
@@ -1378,7 +1466,7 @@ func buildWorkQuery(a *Agent, topo QueryTopology) string {
 	}
 	script := legacyControlAssignedWorkQueryScript(topo) +
 		poolDemandOriginGateScriptWithGraphAnchorFallback() +
-		poolDemandFirstRowFunctionScript(topo) +
+		poolDemandFirstRowFunctionScript(topo, rules) +
 		assignedGraphWorkflowAnchorReadyFunctionScript(topo) +
 		`probe_assigned_graph_anchor_ready "$1"; ` +
 		`probe_assigned_graph_anchor_ready "$2"; ` +
@@ -1452,9 +1540,9 @@ func buildRoutedPoolQuery(a *Agent, topo QueryTopology) string {
 	target := a.poolDemandTarget()
 	legacyTarget := legacyWorkflowControlQualifiedName(target)
 	if legacyTarget == "" {
-		return routedPoolWorkQueryCommand(topo, target)
+		return routedPoolWorkQueryCommand(topo, a.PoolDemandServeRules(), target)
 	}
-	return routedPoolWorkQueryCommand(topo, target, legacyTarget)
+	return routedPoolWorkQueryCommand(topo, a.PoolDemandServeRules(), target, legacyTarget)
 }
 
 func legacyWorkflowControlQualifiedName(target string) string {
@@ -1500,28 +1588,29 @@ func (a *Agent) DefaultSlingQuery() string {
 		route = a.PoolName
 	}
 	labelArg := ""
-	if label := a.slingClaimLabel(); label != "" {
-		labelArg = " --add-label=" + shellquote.Quote(label)
+	for _, label := range a.SlingClaimLabels() {
+		labelArg += " --add-label=" + shellquote.Quote(label)
 	}
 	return "bd update {} --set-metadata " + beadmeta.RoutedToMetadataKey + "=" + route + labelArg
 }
 
-// slingClaimLabel returns the single label DefaultSlingQuery must stamp on a
-// slung bead so it satisfies this agent's label-gated work_query tiers.
-// RouteLabel (AND semantics) takes precedence: a bead must carry it to be
-// claimable, so its first entry is necessary. RouteLabelAny (OR semantics)
-// needs only one member satisfied, so its first entry is sufficient. Empty
-// when the agent is not label-gated at all — routing alone already suffices
-// for it, and stamping a label here would be a regression for the 82 routed
-// gascity beads with no RouteLabel/RouteLabelAny today.
-func (a *Agent) slingClaimLabel() string {
-	if len(a.RouteLabel) > 0 {
-		return a.RouteLabel[0]
+// SlingClaimLabels returns the labels built-in routing must stamp on a slung
+// bead so it satisfies this agent's label-gated routed tier
+// (PoolDemandServeRules): every RouteLabel entry, since the tier requires ALL
+// of them, plus the first RouteLabelAny entry when the agent sets
+// route_label_any and none of its entries is already among the RouteLabel
+// labels, since ONE of them suffices. Nil when the agent is not label-gated —
+// routing alone already makes the bead claimable, and its routing stays
+// byte-identical to before route labels existed.
+func (a *Agent) SlingClaimLabels() []string {
+	labels := append([]string(nil), a.RouteLabel...)
+	if len(a.RouteLabelAny) > 0 && !slices.ContainsFunc(a.RouteLabelAny, func(l string) bool { return slices.Contains(labels, l) }) {
+		labels = append(labels, a.RouteLabelAny[0])
 	}
-	if len(a.RouteLabelAny) > 0 {
-		return a.RouteLabelAny[0]
+	if len(labels) == 0 {
+		return nil
 	}
-	return ""
+	return labels
 }
 
 // EffectivePoolDemandQuery returns the count-form pool-demand query the
@@ -1554,7 +1643,7 @@ func (a *Agent) EffectivePoolDemandQueryFor(topo QueryTopology) string {
 
 func buildPoolDemandQuery(a *Agent, topo QueryTopology) string {
 	target := a.poolDemandTarget()
-	return poolDemandCountShell(target, topo)
+	return poolDemandCountShell(target, topo, a.PoolDemandServeRules())
 }
 
 // Query-override names as they are spelled in pack.toml / city.toml, for
