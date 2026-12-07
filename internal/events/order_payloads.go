@@ -28,6 +28,34 @@ func OrderSuppressedPayloadJSON(p OrderSuppressedPayload) json.RawMessage {
 	return b
 }
 
+// OrderStarvedPayload is the typed payload for order.starved events: which
+// scoped order the per-tick dispatch budget keeps leaving unreached, for how
+// many consecutive completed passes, and since when.
+//
+// FirstUnreached is the streak anchor (RFC3339) and UnreachedForMS the gap to
+// this pass. MaxDispatchesPerTick and OrderCount are the budget and ring size
+// on this pass; RotationPasses is the largest rotation bound ceil(orders/budget)
+// seen during the streak, whose double is the threshold the streak crossed.
+type OrderStarvedPayload struct {
+	OrderName            string `json:"order_name"`
+	Consecutive          int    `json:"consecutive"`
+	FirstUnreached       string `json:"first_unreached"`
+	UnreachedForMS       int64  `json:"unreached_for_ms"`
+	MaxDispatchesPerTick int    `json:"max_dispatches_per_tick"`
+	OrderCount           int    `json:"order_count"`
+	RotationPasses       int    `json:"rotation_passes"`
+}
+
+// IsEventPayload marks OrderStarvedPayload as an events.Payload variant.
+func (OrderStarvedPayload) IsEventPayload() {}
+
+// OrderStarvedPayloadJSON builds the JSON wire form for attachment to an
+// Event.Payload field.
+func OrderStarvedPayloadJSON(p OrderStarvedPayload) json.RawMessage {
+	b, _ := json.Marshal(p) //nolint:errcheck // a struct of scalars cannot fail to marshal
+	return b
+}
+
 // OrderSkippedPayload is the typed payload for order.skipped events: which
 // order declared it, whether nothing ("skipped") or only some ("partial") of
 // its work ran, and the scopes or steps that did not run.
@@ -84,5 +112,6 @@ func OrderInapplicablePayloadJSON(p OrderInapplicablePayload) json.RawMessage {
 func init() {
 	RegisterPayload(OrderSuppressed, OrderSuppressedPayload{})
 	RegisterPayload(OrderSkipped, OrderSkippedPayload{})
+	RegisterPayload(OrderStarved, OrderStarvedPayload{})
 	RegisterPayload(OrderInapplicable, OrderInapplicablePayload{})
 }

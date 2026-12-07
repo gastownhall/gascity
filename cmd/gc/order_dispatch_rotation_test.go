@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -214,4 +217,169 @@ func TestReplaceOrderDispatcherCarriesDispatchCursor(t *testing.T) {
 			t.Fatalf("first order attempted = %q, want p", got)
 		}
 	})
+}
+
+// starvedPayload is the order.starved wire shape the tests read back.
+type starvedPayload struct {
+	OrderName            string `json:"order_name"`
+	Consecutive          int    `json:"consecutive"`
+	FirstUnreached       string `json:"first_unreached"`
+	UnreachedForMS       int64  `json:"unreached_for_ms"`
+	MaxDispatchesPerTick int    `json:"max_dispatches_per_tick"`
+	OrderCount           int    `json:"order_count"`
+	RotationPasses       int    `json:"rotation_passes"`
+}
+
+// starvedEvents returns the recorded order.starved events by subject, decoding
+// each payload.
+func starvedEvents(t *testing.T, rec *memRecorder) map[string][]starvedPayload {
+	t.Helper()
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	out := make(map[string][]starvedPayload)
+	for _, e := range rec.events {
+		if e.Type != "order.starved" {
+			continue
+		}
+		var p starvedPayload
+		if err := json.Unmarshal(e.Payload, &p); err != nil {
+			t.Fatalf("decode order.starved payload %s: %v", e.Payload, err)
+		}
+		if p.OrderName != e.Subject {
+			t.Fatalf("order.starved subject %q carries payload for %q", e.Subject, p.OrderName)
+		}
+		out[e.Subject] = append(out[e.Subject], p)
+	}
+	return out
+}
+
+// starvationFixture is a stable dispatcher whose cursor the test can force back
+// to the head before a pass, standing in for the rebuild churn that leaves the
+// same orders unreached pass after pass.
+type starvationFixture struct {
+	t        *testing.T
+	m        *memoryOrderDispatcher
+	rec      *memRecorder
+	stderr   *bytes.Buffer
+	store    beads.Store
+	cityPath string
+}
+
+func newStarvationFixture(t *testing.T, aa []orders.Order, budget int) *starvationFixture {
+	t.Helper()
+	rec := &memRecorder{}
+	store := beads.NewMemStore()
+	ad := buildOrderDispatcherFromListExec(aa, store, nil, successfulExec, rec)
+	if ad == nil {
+		t.Fatal("expected non-nil dispatcher")
+	}
+	m := ad.(*memoryOrderDispatcher)
+	m.maxDispatchesPerTick = budget
+	var stderr bytes.Buffer
+	m.stderr = lockedStderr(&stderr)
+	t.Cleanup(func() { m.dispatchCancel() })
+	return &starvationFixture{t: t, m: m, rec: rec, stderr: &stderr, store: store, cityPath: t.TempDir()}
+}
+
+// passFromHead runs one completed pass starting at the ring's head.
+func (f *starvationFixture) passFromHead(now time.Time) {
+	f.t.Helper()
+	f.m.nextDispatchStart = 0
+	f.pass(now)
+}
+
+// pass runs one completed pass from wherever the cursor is.
+func (f *starvationFixture) pass(now time.Time) {
+	f.t.Helper()
+	f.m.dispatch(context.Background(), f.cityPath, now)
+	drainOrderDispatch(f.t, f.m)
+}
+
+// TestOrderRotationStarvationObservation pins the order.starved event: with
+// the ring reset to its head before every pass, a 3-order ring at budget 1
+// (rotation bound 3) leaves b and c unreached, and the event fires on exactly
+// the sixth consecutive exclusion, then not again until an hour has passed.
+func TestOrderRotationStarvationObservation(t *testing.T) {
+	f := newStarvationFixture(t, cursorOrders("a", "b", "c"), 1)
+	start := time.Now().UTC()
+	now := start
+	for pass := 1; pass <= 5; pass++ {
+		f.passFromHead(now)
+		if got := starvedEvents(t, f.rec); len(got) != 0 {
+			t.Fatalf("pass %d (threshold 6): order.starved emitted early: %+v", pass, got)
+		}
+		now = now.Add(31 * time.Second)
+	}
+	sixth := now
+	f.passFromHead(sixth)
+	got := starvedEvents(t, f.rec)
+	if len(got) != 2 || len(got["b"]) != 1 || len(got["c"]) != 1 {
+		t.Fatalf("after the sixth exclusion order.starved = %+v, want exactly one each for b and c", got)
+	}
+	if _, ok := got["a"]; ok {
+		t.Fatal("order a fired every pass and must not be reported starved")
+	}
+	want := starvedPayload{
+		OrderName:            "b",
+		Consecutive:          6,
+		FirstUnreached:       start.Format(time.RFC3339),
+		UnreachedForMS:       sixth.Sub(start).Milliseconds(),
+		MaxDispatchesPerTick: 1,
+		OrderCount:           3,
+		RotationPasses:       3,
+	}
+	if got["b"][0] != want {
+		t.Fatalf("order.starved payload = %+v, want %+v", got["b"][0], want)
+	}
+	for _, name := range []string{"b", "c"} {
+		if !strings.Contains(f.stderr.String(), "order "+name+" starved") {
+			t.Fatalf("stderr carries no starvation diagnostic for %s:\n%s", name, f.stderr.String())
+		}
+	}
+
+	// The streak continues on rapid passes without repeating the alert.
+	f.passFromHead(sixth.Add(31 * time.Second))
+	f.passFromHead(sixth.Add(time.Hour - time.Second))
+	if got := starvedEvents(t, f.rec); len(got["b"]) != 1 {
+		t.Fatalf("order.starved repeated within the hour: %d events for b", len(got["b"]))
+	}
+	// Exactly one hour after the last alert, the continuing streak alerts again.
+	f.passFromHead(sixth.Add(time.Hour))
+	got = starvedEvents(t, f.rec)
+	if len(got["b"]) != 2 {
+		t.Fatalf("order.starved for b after an hour = %d events, want 2", len(got["b"]))
+	}
+	if got["b"][1].Consecutive != 9 {
+		t.Fatalf("repeat alert consecutive = %d, want 9", got["b"][1].Consecutive)
+	}
+}
+
+// TestOrderRotationStarvationThresholdKeepsTheLargestBound pins that a budget
+// change mid-streak cannot shrink the threshold: the streak keeps the largest
+// rotation bound it has seen, and reports it.
+func TestOrderRotationStarvationThresholdKeepsTheLargestBound(t *testing.T) {
+	f := newStarvationFixture(t, cursorOrders("a", "b", "c", "d"), 1)
+	now := time.Now().UTC()
+	// Budget 1: bound ceil(4/1)=4; b, c and d are excluded twice.
+	for pass := 1; pass <= 2; pass++ {
+		f.passFromHead(now)
+		now = now.Add(31 * time.Second)
+	}
+	// Budget 2: bound ceil(4/2)=2, but c and d keep the bound 4 they saw.
+	f.m.maxDispatchesPerTick = 2
+	for pass := 3; pass <= 7; pass++ {
+		f.passFromHead(now)
+		if got := starvedEvents(t, f.rec); len(got) != 0 {
+			t.Fatalf("pass %d: order.starved below the retained threshold 8: %+v", pass, got)
+		}
+		now = now.Add(31 * time.Second)
+	}
+	f.passFromHead(now)
+	got := starvedEvents(t, f.rec)
+	if len(got) != 2 || len(got["c"]) != 1 || len(got["d"]) != 1 {
+		t.Fatalf("pass 8: order.starved = %+v, want one each for c and d", got)
+	}
+	if p := got["c"][0]; p.Consecutive != 8 || p.RotationPasses != 4 || p.MaxDispatchesPerTick != 2 || p.OrderCount != 4 {
+		t.Fatalf("order.starved payload = %+v, want consecutive 8, rotation_passes 4, budget 2, order_count 4", p)
+	}
 }

@@ -144,3 +144,39 @@ func TestOrderInapplicableIsAKnownEventTypeWithATypedPayload(t *testing.T) {
 		t.Fatalf("round-trip = %+v, want %+v", got, want)
 	}
 }
+
+// TestOrderStarvedIsAKnownEventTypeWithATypedPayload pins the registration and
+// the wire round-trip of order.starved.
+func TestOrderStarvedIsAKnownEventTypeWithATypedPayload(t *testing.T) {
+	t.Parallel()
+
+	if !slices.Contains(KnownEventTypes, OrderStarved) {
+		t.Fatalf("%q is missing from KnownEventTypes; the SSE projection would carry it untyped", OrderStarved)
+	}
+	want := OrderStarvedPayload{
+		OrderName:            "rig:triage-sweep",
+		Consecutive:          12,
+		FirstUnreached:       "2026-11-02T13:37:00Z",
+		UnreachedForMS:       360_000,
+		MaxDispatchesPerTick: 4,
+		OrderCount:           21,
+		RotationPasses:       6,
+	}
+	decoded, typed, err := DecodePayload(OrderStarved, OrderStarvedPayloadJSON(want))
+	if err != nil {
+		t.Fatalf("DecodePayload: %v", err)
+	}
+	if !typed {
+		t.Fatal("DecodePayload reported no registered type for order.starved")
+	}
+	got, ok := decoded.(OrderStarvedPayload)
+	if !ok {
+		t.Fatalf("DecodePayload returned %T, want OrderStarvedPayload", decoded)
+	}
+	if got != want {
+		t.Fatalf("round-trip = %+v, want %+v", got, want)
+	}
+	if AuthorshipOf(OrderStarved) != AuthorController {
+		t.Fatalf("order.starved author = %v, want controller", AuthorshipOf(OrderStarved))
+	}
+}
