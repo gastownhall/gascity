@@ -871,7 +871,7 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 			if live >= limit {
 				return live, nil
 			}
-			if graph != scopeStore {
+			if !beads.SameStore(graph, scopeStore) {
 				// A relocated graph store is the city's one binding: every
 				// other scope resolves to it too.
 				return live, nil
