@@ -94,6 +94,7 @@ go_test(
         "pack_prompt_bead_ids_test.go",
         "pack_scripts_unix_test.go",
         "testenv_import_test.go",
+        "worker_authority_guard_test.go",
     ],
     data = glob(
         ["**"],
