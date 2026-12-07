@@ -13,7 +13,6 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/platform/localsocket"
-	"github.com/gastownhall/gascity/internal/reconcilekey"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
@@ -223,29 +222,26 @@ func dispatchQueuedNudges(queue nudgeQueueHandle, cityPath string, cfg *config.C
 			continue
 		}
 		if !obs.Running {
-			// A dormant session (process gone) with a due queued nudge must be
-			// woken so the managed reconciler restarts it and the drain/dispatch
-			// path can then deliver; otherwise the item strands forever
-			// (issue #1543). Mirror the direct `gc session nudge` path
-			// (queueManagedSessionNudgeWake -> requestManagedNudgeWake): stamp an
-			// explicit wake request and poke the controller. We deliberately do
-			// NOT send-keys to the dead pane and do NOT increment delivered — a
-			// wake is not a live delivery, and the queued item stays Pending until
-			// the woken session drains it exactly once (atomic claim guards
-			// against double-delivery). A *session.WakeConflictError is
-			// swallowed so a closed/closing session is not resurrected and does
-			// not fail the whole tick.
-			if canRequestManagedNudgeWake(target, sessStore) {
-				if _, wErr := requestManagedNudgeWake(target, sessionFrontDoor(sessStore)); wErr != nil {
-					if _, conflict := sessionpkg.WakeConflictState(wErr); !conflict && firstErr == nil {
-						firstErr = wErr
-					}
-				} else if pErr := nudgePokeController(cityPath, reconcilekey.Session(target.sessionID)); pErr != nil && firstErr == nil {
-					firstErr = pErr
+			// A dormant session holding a due queued nudge is asked to wake,
+			// or the item strands until something else starts it (#1543). The
+			// wake only records an explicit wake request on the session bead;
+			// this dispatcher runs inside the controller's tick, so the
+			// session reconciler serves it on a following tick without a
+			// poke (a poke from here would re-arm the tick that runs this
+			// pass and spin while the session cannot start). The wake never
+			// overrides an operator hold, coalesces onto a wake already
+			// pending, and is refused for a closed or closing session. The
+			// item stays queued: the woken session's drain or a later pass
+			// claims it, and a wake is not counted as a delivery.
+			detail := ""
+			if wErr := requestDispatcherNudgeWake(target, sessStore, now); wErr != nil {
+				detail = "wake: " + wErr.Error()
+				if _, conflict := sessionpkg.WakeConflictState(wErr); !conflict && firstErr == nil {
+					firstErr = wErr
 				}
 			}
 			skipCounts["not-running"]++
-			logNudgeDispatchSkip(debugOut, "not-running", target.agentKey(), target.sessionName, "")
+			logNudgeDispatchSkip(debugOut, "not-running", target.agentKey(), target.sessionName, detail)
 			continue
 		}
 		// The pass's snapshot census only lets the target skip: when, judged
@@ -333,6 +329,24 @@ func nudgeTargetMayClaimPerSnapshot(queue nudgeQueueHandle, target nudgeTarget, 
 // silently-skipped target from the dispatchAllQueuedNudges loop. w may be
 // nil, in which case this is a no-op (callers that don't have a debug sink,
 // e.g. most existing tests, pass nil).
+// requestDispatcherNudgeWake records an explicit wake request on the session
+// bead of a dormant target that has a due queued nudge, never over an
+// operator's hold. It writes nothing for a target without a session bead or
+// when no session store backs the pass.
+func requestDispatcherNudgeWake(target nudgeTarget, sessStore beads.Store, now time.Time) error {
+	if sessStore == nil || target.sessionID == "" {
+		return nil
+	}
+	sessFront := sessionFrontDoor(sessStore)
+	if !sessFront.Backed() {
+		return nil
+	}
+	if _, err := sessFront.RequestWakeUnlessHeld(target.sessionID, false, now.UTC()); err != nil {
+		return fmt.Errorf("requesting wake for session %q with queued nudges: %w", target.sessionID, err)
+	}
+	return nil
+}
+
 func logNudgeDispatchSkip(w io.Writer, reason, agent, session, detail string) {
 	if w == nil {
 		return
