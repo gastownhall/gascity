@@ -921,7 +921,9 @@ const maxUnreachedOrderNames = 8
 // event-cursor reads the budget exists to avoid (#3201, ga-l7jdg). So the line
 // claims only what the tick already knows for free — that these orders were not
 // reached — and leaves the operator to judge whether the ones they expected to
-// fire are among them before reaching for orders.max_dispatches_per_tick.
+// fire are among them before reaching for orders.max_dispatches_per_tick. It
+// also names the scoped order the next pass resumes at, the rotation cursor a
+// dispatcher replacement carries forward.
 func (m *memoryOrderDispatcher) logUnreachedCandidates(unreached []*orderDispatchCandidate) {
 	if len(unreached) == 0 {
 		return
@@ -934,8 +936,8 @@ func (m *memoryOrderDispatcher) logUnreachedCandidates(unreached []*orderDispatc
 		}
 		names = append(names, cand.scoped)
 	}
-	logDispatchError(m.stderr, "gc: order dispatch: per-tick budget %d spent; the rotation did not reach %d more order(s) this tick (due-ness not evaluated): %s",
-		m.maxDispatchesPerTick, len(unreached), strings.Join(names, ", "))
+	logDispatchError(m.stderr, "gc: order dispatch: per-tick budget %d spent; the rotation did not reach %d more order(s) this tick (due-ness not evaluated): %s; next pass resumes at %s",
+		m.maxDispatchesPerTick, len(unreached), strings.Join(names, ", "), m.aa[m.nextDispatchStart%len(m.aa)].ScopedName())
 }
 
 // observeBudgetExclusions records one completed fire phase's budget
