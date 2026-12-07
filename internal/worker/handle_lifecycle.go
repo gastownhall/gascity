@@ -811,16 +811,6 @@ func (h *SessionHandle) createDeferredLocked() (sessionpkg.Info, error) {
 }
 
 func (h *SessionHandle) createStartedLocked(ctx context.Context) (sessionpkg.Info, error) {
-	env := cloneStringMap(h.session.Env)
-	hints := cloneRuntimeConfig(h.session.Hints)
-	if h.session.FinalizeStartEnv != nil {
-		started, err := h.startHints()
-		if err != nil {
-			return sessionpkg.Info{}, err
-		}
-		env = cloneStringMap(started.Env)
-		hints.Env = started.Env
-	}
 	info, err := h.manager.CreateSession(ctx, sessionpkg.CreateOptions{
 		Alias:        h.session.Alias,
 		ExplicitName: h.session.ExplicitName,
@@ -830,9 +820,9 @@ func (h *SessionHandle) createStartedLocked(ctx context.Context) (sessionpkg.Inf
 		WorkDir:      h.session.WorkDir,
 		Provider:     h.session.Provider,
 		Transport:    h.session.Transport,
-		Env:          env,
+		Env:          cloneStringMap(h.session.Env),
 		Resume:       h.session.Resume,
-		Hints:        hints,
+		Hints:        cloneRuntimeConfig(h.session.Hints),
 		ExtraMeta:    cloneStringMap(h.session.Metadata),
 	})
 	if err != nil {

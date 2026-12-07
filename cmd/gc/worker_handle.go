@@ -834,8 +834,9 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 	// GC_CITY_RUNTIME_DIR) on top of the provider env. Without this,
 	// session restart paths drop the city anchor and the spawned shell
 	// cannot locate its city. The agent's storage scope, which template
-	// creation projects, is restored by finalizeStartEnv when an operation
-	// starts the runtime, so a fresh runtime routes to the correct bead store.
+	// creation projects, is restored by worker.ResolvedRuntime.FinalizeStartEnv
+	// when an operation starts the runtime, so a fresh runtime routes to the
+	// correct bead store.
 	// Regression for upstream gastownhall/gascity#101 (re-opened).
 	//
 	// Identity-only (no GC_CONTROL_DISPATCHER_TRACE_DEFAULT): the

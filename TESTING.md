@@ -1626,9 +1626,10 @@ reviewed-hermetic guarantee for the wait-registration use case.
 `TestCmdSessionWait_AllowsRigDependencyBeads` remains the singular
 CLI/config/file-store split-store composition proof for wait, while
 `TestManagedBdRigProviderStoreRecoversAfterHardKillPortRebind` owns the real
-managed-provider hard-kill/port-rebind boundary. Likewise,
-`TestCmdSessionWake_PokesManagedControllerAndRequestsSuspendedStart` remains the
-singular CLI/config/file-store/controller-socket composition proof for wake.
+managed-provider hard-kill/port-rebind boundary.
+`TestCmdSessionWake_PokesManagedControllerAndRequestsSuspendedStart` is the
+CLI/config/file-store/controller-socket composition proof for wake; the census
+no longer pins it, because its wake body reaches the storage scope projection.
 `TestDoMailInbox_RendersMessagesFromReader` owns inbox rendering through the
 consumer's one-method reader port, while
 `TestCmdMailInbox_NormalizesCanonicalManagedProviderEnvAndReadsInbox` remains

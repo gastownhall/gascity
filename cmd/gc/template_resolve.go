@@ -425,12 +425,6 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		agentEnv["GC_K8S_CITY_DOLT_PORT"] = cityPort
 		agentEnv["GC_K8S_CITY_DOLT_MANAGED_LOCAL"] = strings.TrimSpace(cityBackendEnv["GC_DOLT_MANAGED_LOCAL"])
 	}
-	if rigName != "" {
-		agentEnv["GC_RIG"] = rigName
-		agentEnv["GC_RIG_ROOT"] = rigRoot
-		agentEnv["BEADS_DIR"] = filepath.Join(rigRoot, ".beads")
-		agentEnv["GC_BEADS_SCOPE_ROOT"] = rigRoot
-	}
 	if podSession {
 		agentEnv["GC_BEADS_SCOPE_ROOT"] = storeScopeRoot
 		agentEnv["GC_STORE_ROOT"] = storeScopeRoot
