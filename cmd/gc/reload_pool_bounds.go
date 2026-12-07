@@ -153,10 +153,10 @@ func (cr *CityRuntime) countActiveSessionsByTemplate(cfg *config.City) map[strin
 		return counts
 	}
 	store := cr.sessionsBeadStore()
-	if store.Store == nil {
+	if noSessionStore(store) {
 		return counts
 	}
-	infos, err := sessionFrontDoor(store.Store).ListAll(sessionpkg.ListAllOptions{})
+	infos, err := sessionpkg.NewStore(store).ListAll(sessionpkg.ListAllOptions{})
 	if err != nil {
 		return counts
 	}
