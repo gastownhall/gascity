@@ -593,11 +593,7 @@ func renderCityStatusText(snapshot cityStatusSnapshot, dops drainOps, stdout io.
 			if row.ScaleLabel != "" {
 				fmt.Fprintf(stdout, "  %s%s\n", padStatusName(row.GroupName, statusNameColumnWidth), row.ScaleLabel) //nolint:errcheck // best-effort stdout
 			}
-			// snapshot.Partial is a city-wide degraded-read signal (e.g. a
-			// stalled beads/mail read); row.Agent.Partial is set only when
-			// this specific agent's own runtime probe timed out. Either
-			// condition marks the row "unknown" rather than "stopped".
-			status := agentStatusLineWithPartial(row.Agent.Running, dops, row.SessionName, row.Agent.Suspended, snapshot.Partial || row.Agent.Partial)
+			status := agentStatusLineWithPartial(row.Agent.Running, dops, row.SessionName, row.Agent.Suspended, snapshot.Partial)
 			if row.Expanded {
 				fmt.Fprintf(stdout, "    %s%s\n", padStatusName(row.Agent.QualifiedName, statusNameColumnWidth-2), status) //nolint:errcheck // best-effort stdout
 			} else {

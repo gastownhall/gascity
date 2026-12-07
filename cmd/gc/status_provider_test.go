@@ -7,7 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/worker"
 )
 
 type statusProbeProvider struct {
@@ -244,5 +247,66 @@ func TestStatusProviderTimeoutMarksOnlyTheTimedOutName(t *testing.T) {
 	// key on the broader signal.
 	if !statusProviderPartial(wrapped) {
 		t.Fatal("statusProviderPartial = false, want true after any probe timed out")
+	}
+}
+
+type slowListProvider struct {
+	runtime.Provider
+	delay time.Duration
+}
+
+func (p *slowListProvider) ListRunning(string) ([]string, error) {
+	time.Sleep(p.delay)
+	return nil, nil
+}
+
+// A timed-out prefix listing cannot be tied to one session, so it leaves every
+// session's state unknown, as the city-wide flag alone did.
+func TestStatusProviderUnattributedTimeoutMarksEveryName(t *testing.T) {
+	origTimeout := statusProviderCallTimeout
+	origWarn := statusProviderTimeoutWarning
+	t.Cleanup(func() {
+		statusProviderCallTimeout = origTimeout
+		statusProviderTimeoutWarning = origWarn
+	})
+	statusProviderCallTimeout = 10 * time.Millisecond
+	statusProviderTimeoutWarning = func() {}
+
+	wrapped := newBoundedStatusProvider(&slowListProvider{Provider: runtime.NewFake(), delay: 100 * time.Millisecond})
+	if _, err := wrapped.ListRunning("city--"); err != nil {
+		t.Fatalf("ListRunning error = %v, want timeout fallback", err)
+	}
+	if !statusProviderPartialForName(wrapped, "any-agent") {
+		t.Fatal("statusProviderPartialForName(any-agent) = false, want true after an unattributed timeout")
+	}
+}
+
+// The outer per-target observation bound marks only that target unknown.
+func TestObserveSessionTargetTimeoutMarksOnlyThatTarget(t *testing.T) {
+	origObserveTimeout := statusObservationTimeout
+	origObserve := observeSessionTargetForStatus
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		close(release)
+		statusObservationTimeout = origObserveTimeout
+		observeSessionTargetForStatus = origObserve
+	})
+	statusObservationTimeout = 10 * time.Millisecond
+	observeSessionTargetForStatus = func(string, beads.Store, runtime.Provider, *config.City, string) (worker.LiveObservation, error) {
+		<-release
+		return worker.LiveObservation{}, nil
+	}
+
+	sp := newBoundedStatusProvider(runtime.NewFake())
+	observeSessionTargetWithWarning("gc status", "", nil, sp, nil, statusObservationTarget{runtimeSessionName: "stuck"}, nil)
+
+	if !statusProviderPartialForName(sp, "stuck") {
+		t.Fatal("statusProviderPartialForName(stuck) = false, want true after its observation timed out")
+	}
+	if statusProviderPartialForName(sp, "other") {
+		t.Fatal("statusProviderPartialForName(other) = true, want false: its state was never in doubt")
+	}
+	if !statusProviderPartial(sp) {
+		t.Fatal("statusProviderPartial = false, want true after any observation timed out")
 	}
 }
