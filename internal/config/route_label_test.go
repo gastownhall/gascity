@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -220,5 +221,36 @@ func TestRouteLabelNarrowsLegacyEphemeralTier(t *testing.T) {
 	unlabeled := Agent{Name: "reviewer", Dir: "cairn"}
 	if got, want := legacyEphemeralPoolDemandFilterJQ(0, unlabeled.PoolDemandServeRules()), legacyEphemeralPoolDemandFilterJQ(0, PoolDemandServeRulesForQuery()); got != want {
 		t.Errorf("an agent without route labels must render the unnarrowed filter:\n got %s\nwant %s", got, want)
+	}
+}
+
+// TestJQStringLiteralIsAClosedJSONString pins jqStringLiteral's escaping
+// without a jq binary: every rendered literal is one JSON string (which jq
+// parses as its own string literal) that decodes back to the input, so a
+// label cannot close the literal or open a \( interpolation.
+func TestJQStringLiteralIsAClosedJSONString(t *testing.T) {
+	for _, label := range []string{
+		"",
+		"needs-review",
+		`v"ip`,
+		`back\slash`,
+		`\(env.HOME)`,
+		`" | halt_error | "`,
+		"line\nbreak\ttab\r\x00\x1f\x7f",
+		"caf\u00e9 \u2028 <&>",
+		"'single'",
+	} {
+		lit := jqStringLiteral(label)
+		var got string
+		if err := json.Unmarshal([]byte(lit), &got); err != nil {
+			t.Errorf("jqStringLiteral(%q) = %s, not a JSON string: %v", label, lit, err)
+			continue
+		}
+		if got != label {
+			t.Errorf("jqStringLiteral(%q) = %s decodes to %q", label, lit, got)
+		}
+	}
+	if got, want := jqStringLiteral("bad\xffutf8"), "\"bad\uFFFDutf8\""; got != want {
+		t.Errorf("jqStringLiteral(invalid UTF-8) = %s, want %s", got, want)
 	}
 }
