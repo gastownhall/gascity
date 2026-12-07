@@ -326,14 +326,14 @@ func TestBdCreateFileSelectionUsesTheFinalOccurrence(t *testing.T) {
 		{"inline empty graph", "create", []string{"--graph", "infra.json", "--graph="}, fileCreateGraph, ""},
 		{"separated empty graph", "create", []string{"--graph", "infra.json", "--graph", ""}, fileCreateGraph, ""},
 		{"missing final graph operand", "create", []string{"--graph", "infra.json", "--graph"}, fileCreateGraph, ""},
-		{"bulk replaces graph", "create", []string{"--graph", "work.json", "--file", "issues.md"}, fileCreateBulk, "issues.md"},
-		{"inline bulk replaces graph", "create", []string{"--graph", "work.json", "--file=issues.md"}, fileCreateBulk, "issues.md"},
-		{"attached bulk replaces graph", "create", []string{"--graph", "work.json", "-fissues.md"}, fileCreateBulk, "issues.md"},
-		{"short bulk replaces graph", "create", []string{"--graph", "work.json", "-f", "issues.md"}, fileCreateBulk, "issues.md"},
-		{"graph replaces bulk", "create", []string{"-fold.md", "--graph=work.json"}, fileCreateGraph, "work.json"},
+		{"bulk wins over earlier graph", "create", []string{"--graph", "work.json", "--file", "issues.md"}, fileCreateBulk, "issues.md"},
+		{"inline bulk wins over earlier graph", "create", []string{"--graph", "work.json", "--file=issues.md"}, fileCreateBulk, "issues.md"},
+		{"attached bulk wins over earlier graph", "create", []string{"--graph", "work.json", "-fissues.md"}, fileCreateBulk, "issues.md"},
+		{"short bulk wins over earlier graph", "create", []string{"--graph", "work.json", "-f", "issues.md"}, fileCreateBulk, "issues.md"},
+		{"bulk survives a later graph", "create", []string{"-fold.md", "--graph=work.json"}, fileCreateBulk, "old.md"},
 		{"bulk replaces bulk", "create", []string{"--file", "old.md", "-fnew.md"}, fileCreateBulk, "new.md"},
 		{"graph operand resembles bulk flag", "create", []string{"--graph", "old.json", "--graph", "--file"}, fileCreateGraph, "--file"},
-		{"bulk operand resembles graph flag", "create", []string{"--file", "--graph", "--graph=work.json"}, fileCreateGraph, "work.json"},
+		{"bulk operand resembles graph flag", "create", []string{"--file", "--graph", "--graph=work.json"}, fileCreateBulk, "--graph"},
 		{"title operand resembles graph flag", "create", []string{"--graph=work.json", "--title", "--graph"}, fileCreateGraph, "work.json"},
 		{"title operand resembles bulk flag", "create", []string{"--title", "-f", "--graph=work.json"}, fileCreateGraph, "work.json"},
 		{"verb has no file form", "q", []string{"--graph", "work.json", "--file=issues.md", "-fmore.md"}, fileCreateNone, ""},
@@ -425,6 +425,20 @@ func TestGcBdSplitCreateGraphRefusesTheFinalSessionNode(t *testing.T) {
 	}
 	if _, err := os.Stat(capture); !os.IsNotExist(err) {
 		t.Errorf("bd was invoked for a refused plan: stat %q: %v", capture, err)
+	}
+}
+
+// TestGcBdSplitCreateMixedBulkAndGraphFailsClosed keeps a later --graph from
+// masking an earlier -f/--file: pflag keeps both, so bd would still read the
+// bulk payload, and the create is refused before bd runs.
+func TestGcBdSplitCreateMixedBulkAndGraphFailsClosed(t *testing.T) {
+	capture, _ := finalGraphFlagCity(t)
+	var stdout, stderr bytes.Buffer
+	if code := doBd([]string{"create", "-f", "issues.md", "--graph", "work.json"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("mixed bulk and graph create: exit %d, want 1; stderr=%q", code, stderr.String())
+	}
+	if _, err := os.Stat(capture); !os.IsNotExist(err) {
+		t.Errorf("bd was invoked for a mixed bulk and graph create: stat %q: %v", capture, err)
 	}
 }
 

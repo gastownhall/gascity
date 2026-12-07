@@ -670,14 +670,16 @@ const (
 // (`-fplan`). A file flag with no value is reported with an empty path; bd
 // rejects it and mints nothing, so the caller's graph arm falls through safely.
 //
-// The FINAL file occurrence decides: pflag keeps the last value of a repeated
-// value flag, so a later occurrence of either file flag supersedes an earlier
-// one, an empty or missing final value included. A separated file flag's value
+// The FINAL occurrence of each file flag decides: pflag keeps the last value of
+// a repeated value flag, an empty or missing final value included. `--file` and
+// `--graph` are distinct flags, so neither supersedes the other; any `-f/--file`
+// makes this a bulk create, which fails closed here as it does in
+// judgeBdCreate. A separated file flag's value
 // is consumed as a value even when it spells a flag (`--graph --file` names a
 // plan called `--file`), exactly as any other separated value flag's is.
 func bdRelocatedClassCreateFileForm(manifest string, verbArgs []string) (fileCreateForm, string) {
 	values := bdflags.ValueFlags(manifest)
-	selected, selectedPath := fileCreateNone, ""
+	last := map[fileCreateForm]string{}
 	for i := 0; i < len(verbArgs); i++ {
 		name, value, stated := bdRelocatedClassCreateFlagValue(verbArgs[i])
 		// A flag names a file form only when the verb actually takes it as a
@@ -694,10 +696,15 @@ func bdRelocatedClassCreateFileForm(manifest string, verbArgs []string) (fileCre
 			}
 		}
 		if form != fileCreateNone {
-			selected, selectedPath = form, value
+			last[form] = value
 		}
 	}
-	return selected, selectedPath
+	for _, form := range []fileCreateForm{fileCreateBulk, fileCreateGraph} {
+		if path, seen := last[form]; seen {
+			return form, path
+		}
+	}
+	return fileCreateNone, ""
 }
 
 // fileCreateFormForFlag maps a create flag to the file form it introduces, or
