@@ -20,7 +20,7 @@ import (
 // agent running `gc hook --claim --json` actually executes
 // `git commit --verbose hook --claim --json` (exit 129, "error: unknown
 // option 'claim'"), reports "No hooked work", and idles until manually
-// nudged. The town looks dispatch-broken; the cause is operator shell config.
+// nudged. The city looks dispatch-broken; the cause is operator shell config.
 //
 // Pure observability (SeverityAdvisory): it reads snapshot and rc files only,
 // never mutates anything, and never gates. Detection is deterministic file
@@ -107,7 +107,7 @@ func (c *gcShadowCheck) Run(_ *doctor.CheckContext) *doctor.CheckResult {
 		"A shell alias or function named `gc` (commonly oh-my-zsh's git plugin: alias gc='git commit --verbose')",
 		"shadows the gc binary in agent sessions: Claude Code agent shells source the operator's shell snapshots,",
 		"so `gc hook --claim --json` becomes `git commit --verbose hook --claim --json` (exit 129). Agents then",
-		"report \"No hooked work\" and idle — polecats/refinery look dispatch-broken when the cause is shell config.",
+		"report \"No hooked work\" and idle — the city looks dispatch-broken when the cause is shell config.",
 	}
 	for _, path := range snapshots {
 		res.Details = append(res.Details, "shadowed in agent-inherited snapshot: "+path)
