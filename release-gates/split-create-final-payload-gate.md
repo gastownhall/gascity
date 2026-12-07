@@ -23,7 +23,7 @@ gate_base_kind: current-tip
 merge_validation: canonical merge built, vetted and tested; MPR requires current-head CI and mergeability at merge time.
 heavy_mode: none
 waiver_ref: none
-failure_attribution: none
+failure_attribution: canonical suite none; pre-push API failure attributed below
 
 ## Source tests and fast lane
 
@@ -125,3 +125,9 @@ Pinned-base controls (runtime and comparison exit 0 for every row):
 The comparison reader initially rejected raw Bazel output prefixed with byte 0x16. The passing runtime result was retained; comparison used a derived copy with that byte removed, the official evidence-reader convention. Raw bytes, both hashes, the initial diagnostic and the normalized comparison remain archived. No runtime test was rerun for this correction.
 
 Wrapper receipts: fresh-tree jobs passed through isolated-test-run.sh, which reported PASS-THROUGH for temporary paths and retained two gate-control environment names. The source farm/floor runners establish their own test environments; no claim of a fully stripped host environment is made for the CI helper commands.
+
+## Pre-push attribution
+
+Pre-push hook at 715f8a1aef867f6ffc7d84d6fec6a578a4fdf1e4: ordinary full Bazel //... failed only //internal/api:api_test shard3, TestSessionStreamStructuredHistoryStallEmitsPending/legacy, missing initial history snapshot at handler_sessions_test.go:7860. Source canonical merge gate remains PASS. failure_attribution: this test -> ga-0d41gbi4. Clause1 not diff-owned (neither API source nor tests touched). Clause2 no existing tracker after open162/closed144 searches; newly created verified tracker used under gm-sf3238 only because proof(a) landed. Clause3 MECHANISM measured 123-directory API test import closure excludes changed cmd/gc; this test uses API stream handler, not CLI subprocesses. Clause4 no package/path overlap. No claimed pre-existence from the new tracker; no claimed load causation. Attribution authorizes no-verify push for the recorded, record-only publication head under non-diff-owned-gate-failure. Restore identity, beads chain, ownership, source ancestry and record guards manually; do not rerun the failed suite. Raw log/XML plus import closure, searches and complete push output retained at /home/jaword/projects/gc-management/.gc/artifacts/gascity/ga-986m3oba/gate-20261207.zc6d6jcg/publication.
+
+prepush_hook_result: FAIL (attributed); canonical criterion-3 suite PASS. The subsequent publication changes only this record.
