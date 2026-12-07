@@ -53,6 +53,7 @@ build_fixture_runner() {
   cp -f "$REPO_ROOT/scripts/lib/inner-parallelism.sh" "$fixture/scripts/lib/inner-parallelism.sh"
   cp -f "$REPO_ROOT/scripts/lib/harness-reap.sh" "$fixture/scripts/lib/harness-reap.sh"
   cp -f "$REPO_ROOT/scripts/push-gate-lock-lib.sh" "$fixture/scripts/push-gate-lock-lib.sh"
+  cp -f "$REPO_ROOT/scripts/test-gitconfig-path" "$fixture/scripts/test-gitconfig-path"
 
   awk -v events_q="$events_q" '
     /^case "\$mode" in$/ {
@@ -84,8 +85,9 @@ build_fixture_runner() {
 }
 
 run_fixture() {
-  local fixture="$1" mode="$2" jobs="$3" out="$4"
-  mkdir -p "$fixture/logs-$mode"
+  local fixture="$1" mode="$2" jobs="$3" fail_fast="$4" out="$5"
+  local logs="$fixture/logs-$mode-ff$fail_fast"
+  mkdir -p "$logs"
   local runner=("$fixture/scripts/test-local-parallel")
   if [[ -n "${GC_TEST_LOCAL_PARALLEL_BASH:-}" ]]; then
     runner=("$GC_TEST_LOCAL_PARALLEL_BASH" "$fixture/scripts/test-local-parallel")
@@ -96,7 +98,8 @@ run_fixture() {
     GC_PUSH_GATE_NO_CAP=1 \
     GC_TEST_NO_ORPHAN_SWEEP=1 \
     LOCAL_TEST_JOBS="$jobs" \
-    LOCAL_TEST_LOG_DIR="$fixture/logs-$mode" \
+    LOCAL_TEST_FAIL_FAST="$fail_fast" \
+    LOCAL_TEST_LOG_DIR="$logs" \
     "${runner[@]}" "$mode" >"$out" 2>&1
   local status=$?
   set -e
@@ -113,29 +116,61 @@ FIXTURE="$WORK/fixture"
 mkdir -p "$FIXTURE"
 build_fixture_runner "$FIXTURE" "$EVENTS_Q"
 
-SERIAL_OUT="$WORK/serial.out"
+# Default (LOCAL_TEST_FAIL_FAST unset/0): every queued job still runs, and the
+# runner exits with the failing job's own status, never xargs' 123.
+OUT="$WORK/serial-default.out"
 : >"$EVENTS"
-serial_status="$(run_fixture "$FIXTURE" serial-fail-fast 1 "$SERIAL_OUT")"
-serial_events="$(cat "$EVENTS")"
-serial_output="$(cat "$SERIAL_OUT")"
-assert_eq "serial.exit_status_preserves_failure" "$serial_status" "42"
-assert_contains "serial.started_failing_job" "$serial_events" "serial-fails-first"
-assert_not_contains "serial.did_not_start_queued_job_after_failure" "$serial_events" "serial-queued-after-failure"
-assert_contains "serial.progress_is_top_level" "$serial_output" "test-local-progress "
-assert_contains "serial.progress_reports_skipped_count" "$serial_output" "skipped=1"
+status="$(run_fixture "$FIXTURE" serial-fail-fast 1 0 "$OUT")"
+events="$(cat "$EVENTS")"
+output="$(cat "$OUT")"
+assert_eq "default.serial.exit_status_preserves_failure" "$status" "42"
+assert_contains "default.serial.started_failing_job" "$events" "serial-fails-first"
+assert_contains "default.serial.runs_queued_job_after_failure" "$events" "serial-queued-after-failure"
+assert_contains "default.serial.progress_is_top_level" "$output" "test-local-progress "
+assert_contains "default.serial.progress_reports_no_skips" "$output" "completed=2 failed=1 skipped=0"
+assert_contains "default.serial.names_failed_job" "$output" "=== FAILED JOBS ==="
 
-PARALLEL_OUT="$WORK/parallel.out"
+OUT="$WORK/parallel-default.out"
 : >"$EVENTS"
-parallel_status="$(run_fixture "$FIXTURE" parallel-fail-fast 2 "$PARALLEL_OUT")"
-parallel_events="$(cat "$EVENTS")"
-parallel_output="$(cat "$PARALLEL_OUT")"
-assert_eq "parallel.exit_status_preserves_first_failure" "$parallel_status" "42"
-assert_contains "parallel.started_failing_job" "$parallel_events" "parallel-fails-first"
-assert_contains "parallel_preserves_already_running_job" "$parallel_events" "parallel-already-running"
-assert_contains "parallel.drains_already_running_job" "$parallel_events" "parallel-already-running-done"
-assert_not_contains "parallel.did_not_start_queued_job_after_failure" "$parallel_events" "parallel-queued-after-failure"
-assert_contains "parallel.progress_is_top_level" "$parallel_output" "test-local-progress "
-assert_contains "parallel.progress_reports_skipped_count" "$parallel_output" "skipped=1"
+status="$(run_fixture "$FIXTURE" parallel-fail-fast 2 0 "$OUT")"
+events="$(cat "$EVENTS")"
+output="$(cat "$OUT")"
+assert_eq "default.parallel.exit_status_preserves_failure" "$status" "42"
+assert_contains "default.parallel.drains_already_running_job" "$events" "parallel-already-running-done"
+assert_contains "default.parallel.runs_queued_job_after_failure" "$events" "parallel-queued-after-failure"
+assert_contains "default.parallel.progress_reports_no_skips" "$output" "completed=3 failed=1 skipped=0"
+
+# LOCAL_TEST_FAIL_FAST=1: no queued job starts after the first failure; jobs
+# already running are drained.
+OUT="$WORK/serial-fail-fast.out"
+: >"$EVENTS"
+status="$(run_fixture "$FIXTURE" serial-fail-fast 1 1 "$OUT")"
+events="$(cat "$EVENTS")"
+output="$(cat "$OUT")"
+assert_eq "failfast.serial.exit_status_preserves_failure" "$status" "42"
+assert_contains "failfast.serial.started_failing_job" "$events" "serial-fails-first"
+assert_not_contains "failfast.serial.did_not_start_queued_job_after_failure" "$events" "serial-queued-after-failure"
+assert_contains "failfast.serial.progress_is_top_level" "$output" "test-local-progress "
+assert_contains "failfast.serial.progress_reports_skipped_count" "$output" "skipped=1"
+assert_contains "failfast.serial.names_failed_job" "$output" "=== FAILED JOBS ==="
+
+OUT="$WORK/parallel-fail-fast.out"
+: >"$EVENTS"
+status="$(run_fixture "$FIXTURE" parallel-fail-fast 2 1 "$OUT")"
+events="$(cat "$EVENTS")"
+output="$(cat "$OUT")"
+assert_eq "failfast.parallel.exit_status_preserves_first_failure" "$status" "42"
+assert_contains "failfast.parallel.started_failing_job" "$events" "parallel-fails-first"
+assert_contains "failfast.parallel.preserves_already_running_job" "$events" "parallel-already-running"
+assert_contains "failfast.parallel.drains_already_running_job" "$events" "parallel-already-running-done"
+assert_not_contains "failfast.parallel.did_not_start_queued_job_after_failure" "$events" "parallel-queued-after-failure"
+assert_contains "failfast.parallel.progress_is_top_level" "$output" "test-local-progress "
+assert_contains "failfast.parallel.progress_reports_skipped_count" "$output" "skipped=1"
+
+OUT="$WORK/invalid.out"
+status="$(run_fixture "$FIXTURE" serial-fail-fast 1 yes "$OUT")"
+assert_eq "invalid_fail_fast_value_is_rejected" "$status" "1"
+assert_contains "invalid_fail_fast_value_names_the_variable" "$(cat "$OUT")" "LOCAL_TEST_FAIL_FAST must be 0 or 1"
 
 echo
 echo "local-fail-fast tests: $pass passed, $fail failed"

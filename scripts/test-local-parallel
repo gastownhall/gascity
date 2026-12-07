@@ -12,6 +12,9 @@ Environment:
   GC_TEST_INNER_P        override the per-job GOFLAGS=-p= value (default:
                          outer job budget divided across concurrent jobs)
   GO_TEST_TIMEOUT       per-package go test budget, <n>s|m|h (default: 20m)
+  LOCAL_TEST_FAIL_FAST  1 stops launching queued jobs after the first failure
+                         and drains the jobs already running (default: 0,
+                         run every job)
 USAGE
 }
 
@@ -26,8 +29,8 @@ cd "$repo_root"
 
 # One shared seeded gitconfig for every nested test env; resolved once so the
 # env -i block below cannot drift from the Makefile (scripts/test-gitconfig-path).
-# Exported because the xargs fan-out worker (run_fan_out) expands it in a child
-# process, which inherits only the environment (ga-cesmzs).
+# Exported so run_fan_out's jobs see it however they are launched: a job that
+# runs in a fresh process inherits only the environment (ga-cesmzs).
 gc_test_gitconfig="$("$repo_root/scripts/test-gitconfig-path")"
 export gc_test_gitconfig
 # shellcheck source=lib/test-slice.sh
@@ -58,8 +61,8 @@ if ! push_gate_acquire_slot "$gate_slot_dir" gate_fd "$gate_label"; then
 fi
 
 # This invocation owns every process it fans out (gas-px0). The fan-out runs as
-# one supervised process group so a signal here tears down xargs, every shard
-# runner, and every test binary beneath them, instead of leaving the tree to
+# one supervised process group so a signal here tears down the scheduler, every
+# shard runner, and every test binary beneath them, instead of leaving the tree to
 # init. The shard runners drain their own nested groups on the way out, so this
 # outer drain window is deliberately wider than theirs.
 # shellcheck source=lib/harness-reap.sh
@@ -103,6 +106,7 @@ cmd_gc_total="${CMD_GC_PROCESS_TOTAL:-6}"
 # jobspecs, so scripts/test-integration-shard keeps its own 30m default.
 # Adding it there would silently cut that budget from 30m to 20m.
 go_test_timeout="${GO_TEST_TIMEOUT:-20m}"
+fail_fast="${LOCAL_TEST_FAIL_FAST:-0}"
 
 if ! [[ "$local_jobs" =~ ^[0-9]+$ && "$local_jobs" -gt 0 ]]; then
   echo "LOCAL_TEST_JOBS must be a positive integer" >&2
@@ -110,6 +114,10 @@ if ! [[ "$local_jobs" =~ ^[0-9]+$ && "$local_jobs" -gt 0 ]]; then
 fi
 if ! [[ "$cmd_gc_total" =~ ^[0-9]+$ && "$cmd_gc_total" -gt 0 ]]; then
   echo "CMD_GC_PROCESS_TOTAL must be a positive integer" >&2
+  exit 1
+fi
+if ! [[ "$fail_fast" == 0 || "$fail_fast" == 1 ]]; then
+  echo "LOCAL_TEST_FAIL_FAST must be 0 or 1" >&2
   exit 1
 fi
 if ! [[ "$go_test_timeout" =~ ^[0-9]+[smh]$ ]]; then
@@ -295,7 +303,7 @@ export TEST_LOCAL_NICE="$nice_prefix"
 sweep_min_age_seconds="$(gc_harness_duration_seconds "$go_test_timeout")" || sweep_min_age_seconds=3600
 gc_harness_sweep_stale_orphans "$sweep_min_age_seconds"
 
-echo "Running ${#jobspecs[@]} ${mode} job(s) with LOCAL_TEST_JOBS=${local_jobs} inner_p=${inner_p}"
+echo "Running ${#jobspecs[@]} ${mode} job(s) with LOCAL_TEST_JOBS=${local_jobs} inner_p=${inner_p} LOCAL_TEST_FAIL_FAST=${fail_fast}"
 
 set +e
 # Sever gate-FD inheritance at the fan-out boundary (ga-owh20p): the slot FD
@@ -405,9 +413,13 @@ run_fan_out() {
     done
   }
 
+  # The scheduler waits on its own jobs rather than piping through xargs, so
+  # the runner exits with the first failing job's own status instead of
+  # xargs' blanket 123. With LOCAL_TEST_FAIL_FAST=1 it also stops launching
+  # queued jobs after that failure and drains only what is already running.
   gc_local_parallel_report_progress
-  while (( started < total )); do
-    while (( ${#running_pids[@]} < local_jobs && started < total )); do
+  while (( started < total || ${#running_pids[@]} > 0 )); do
+    while (( skipped == 0 && ${#running_pids[@]} < local_jobs && started < total )); do
       spec="${jobspecs[$started]}"
       gc_local_parallel_start_job "$spec" &
       running_pids+=("$!")
@@ -427,21 +439,9 @@ run_fan_out() {
       if (( first_status == 0 )); then
         first_status="$wait_status"
       fi
-      skipped=$((total - started))
-      gc_local_parallel_report_progress
-      break
-    fi
-    gc_local_parallel_report_progress
-  done
-
-  while (( ${#running_pids[@]} > 0 )); do
-    wait_status=0
-    gc_local_parallel_wait_one || wait_status=$?
-    completed=$((completed + 1))
-    if (( wait_status != 0 )); then
-      failed=$((failed + 1))
-      if (( first_status == 0 )); then
-        first_status="$wait_status"
+      if [[ "${fail_fast:-0}" == 1 ]] && (( skipped == 0 && started < total )); then
+        skipped=$((total - started))
+        echo "LOCAL_TEST_FAIL_FAST=1: not starting ${skipped} queued job(s); draining ${#running_pids[@]} running" >&2
       fi
     fi
     gc_local_parallel_report_progress
