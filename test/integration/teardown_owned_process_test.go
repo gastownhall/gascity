@@ -165,3 +165,32 @@ func TestStopIntegrationOwnedProcessesReportsUnreadableSnapshot(t *testing.T) {
 		})
 	}
 }
+
+// TestStopIntegrationOwnedProcessesReportsUnreadableFinalSnapshot pins the third
+// place stopIntegrationOwnedProcessesWith reads the process table. Every pass
+// finds an owned process that the terminator cannot remove, so the survivor scan
+// after the last pass is the only read left. A table that cannot be read there is
+// a cleanup failure, not a clean teardown.
+func TestStopIntegrationOwnedProcessesReportsUnreadableFinalSnapshot(t *testing.T) {
+	const passes = 3 // stopIntegrationOwnedProcessesWith's pass count
+	reads, stops := 0, 0
+	got := stopIntegrationOwnedProcessesWith(
+		func() map[int]procSnapshot {
+			reads++
+			if stops < passes {
+				return map[int]procSnapshot{42: {pid: 42, ppid: 1, cmd: "bd /owned/city/config"}}
+			}
+			return nil // readProcessSnapshot returns nil if both /proc and ps fail.
+		},
+		func(int) string { return "" },
+		99,
+		func(map[int]bool) { stops++ }, // removes nothing, so every pass is spent
+		"/owned/city",
+	)
+	if stops != passes || reads != passes+1 {
+		t.Fatalf("scenario drifted: stop attempts = %d, snapshot reads = %d, want %d and %d; keep passes in step with stopIntegrationOwnedProcessesWith", stops, reads, passes, passes+1)
+	}
+	if !slices.Equal(got, []string{unreadableProcessSnapshotSurvivor}) {
+		t.Fatalf("cleanup after an unreadable final process snapshot = %q, want %q: fixture writer quiescence is unknown", got, []string{unreadableProcessSnapshotSurvivor})
+	}
+}
