@@ -100,6 +100,8 @@ func TestCityScopedRequestToNonStartingCityKeeps404(t *testing.T) {
 		{"unknown", "ghost", nil},
 		{"registered but stopped", "parked", []CityInfo{{Name: "parked", Path: "/tmp/parked"}}},
 		{"init failed", "broken", []CityInfo{{Name: "broken", Path: "/tmp/broken", Status: "init_failed", Error: "boom"}}},
+		{"init failed without error", "broken2", []CityInfo{{Name: "broken2", Path: "/tmp/broken2", Status: "init_failed"}}},
+		{"startup phase with error", "errored", []CityInfo{{Name: "errored", Path: "/tmp/errored", Status: "adopting_sessions", Error: "boom"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sm := newMuxListing(t, tc.info...)
