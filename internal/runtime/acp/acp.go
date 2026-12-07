@@ -22,6 +22,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/execenv"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/platform/localsocket"
 	"github.com/gastownhall/gascity/internal/processgroup"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -31,7 +32,10 @@ import (
 // and the socket round trip.
 const stopSocketReplyMargin = 2 * time.Second
 
-const socketPathLimit = 100
+// fallbackSocketDirName namespaces the short directory that holds control
+// sockets whose canonical path under the provider directory would exceed
+// [localsocket.PathLimit].
+const fallbackSocketDirName = "gascity-acp"
 
 // Config holds ACP provider settings.
 type Config struct {
@@ -141,13 +145,17 @@ func NewProviderWithDir(dir string, cfg Config) *Provider {
 	// report a squatted directory, and failing silently at construction would
 	// hand back a Provider that writes anyway.
 	_ = runtime.EnsurePrivateDir(dir)
-	return &Provider{
+	p := &Provider{
 		dir:      dir,
 		conns:    make(map[string]*sessionConn),
 		workDirs: make(map[string]string),
 		cfg:      cfg,
 		events:   newSessionEventHub(),
 	}
+	if sd := p.socketDir(); sd != dir {
+		_ = p.ensureSocketDir(sd)
+	}
+	return p
 }
 
 // SupportsTransport reports whether this provider can host the requested
@@ -1203,8 +1211,17 @@ func (p *Provider) CopyTo(name, src, relDst string) error {
 // back with a [runtime.PartialListError] rather than as a complete list.
 func (p *Provider) ListRunning(prefix string) ([]string, error) {
 	dirs := []string{p.dir}
-	if fallback := p.fallbackDir(); fallback != p.dir {
-		dirs = append(dirs, fallback)
+	if sd := p.socketDir(); sd != p.dir {
+		// Legacy name-based sockets stay under p.dir; hashed ones may live in
+		// the fallback, which is only trusted once it proves private.
+		if _, err := os.Lstat(sd); err == nil {
+			if err := p.ensureSocketDir(sd); err != nil {
+				return nil, err
+			}
+			dirs = append(dirs, sd)
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
 	}
 	seen := make(map[string]bool)
 	var (
@@ -1293,17 +1310,48 @@ func (p *Provider) sockKey(name string) string {
 	return "s" + hex.EncodeToString(sum[:4])
 }
 
-func (p *Provider) fallbackDir() string {
-	sum := sha256.Sum256([]byte(filepath.Clean(p.dir)))
-	return filepath.Join(os.TempDir(), "gascity-acp", hex.EncodeToString(sum[:8]))
+// fallbackSocketRoot is the owner-only root holding this user's hashed
+// fallback socket directories. The effective uid keeps two users on one host
+// from contending for the same root; Windows reports -1 and already gets a
+// per-user temporary directory from [localsocket.FallbackDir].
+func fallbackSocketRoot() string {
+	ns := fallbackSocketDirName
+	if euid := os.Geteuid(); euid >= 0 {
+		ns = fmt.Sprintf("%s-%d", ns, euid)
+	}
+	return localsocket.FallbackDir(ns)
 }
 
+// fallbackDir is the short directory for this provider's control sockets when
+// the canonical directory is too long to bind under.
+func (p *Provider) fallbackDir() string {
+	sum := sha256.Sum256([]byte(filepath.Clean(p.dir)))
+	return filepath.Join(fallbackSocketRoot(), hex.EncodeToString(sum[:8]))
+}
+
+// socketDir is where hashed control sockets for this provider live: p.dir when
+// a socket path there fits [localsocket.PathLimit], else fallbackDir. Every
+// Provider built over the same directory computes the same answer, so the
+// socket stays discoverable cross-process.
 func (p *Provider) socketDir() string {
 	candidate := filepath.Join(p.dir, p.sockKey("probe")+".sock")
-	if len(candidate) <= socketPathLimit {
+	if len(candidate) <= localsocket.PathLimit {
 		return p.dir
 	}
 	return p.fallbackDir()
+}
+
+// ensureSocketDir creates dir as owner-only state and verifies it. The
+// fallback lives under a predictable shared temporary path, so its root is
+// verified as well: a directory another user created first must fail closed
+// rather than receive the control socket.
+func (p *Provider) ensureSocketDir(dir string) error {
+	if dir != p.dir {
+		if err := runtime.EnsurePrivateDir(filepath.Dir(dir)); err != nil {
+			return err
+		}
+	}
+	return runtime.EnsurePrivateDir(dir)
 }
 
 func (p *Provider) sockPath(name string) string {
@@ -1344,7 +1392,7 @@ func (p *Provider) ownedInterrupt(name string, owned *atomic.Pointer[sessionConn
 func (p *Provider) startControlSocket(name string, cmd *exec.Cmd, pgid int, done <-chan struct{}, owner controlCommands) (net.Listener, error) {
 	sp := p.sockPath(name)
 	namePath := p.sockNamePath(name)
-	if err := os.MkdirAll(filepath.Dir(sp), 0o755); err != nil {
+	if err := p.ensureSocketDir(filepath.Dir(sp)); err != nil {
 		return nil, err
 	}
 	os.Remove(sp) //nolint:errcheck
