@@ -45,7 +45,7 @@ func TestDoSlingNudgeNamepoolInstanceReachesRunningSession(t *testing.T) {
 	}
 
 	deps, stdout, stderr := testDeps(cfg, sp, runner.run)
-	deps.CityPath = t.TempDir()
+	deps.CityPath = slingNudgeTestCity(t)
 	if _, err := deps.Store.Create(beads.Bead{
 		Title:  "gascity/gastown.furiosa",
 		Type:   sessionBeadType,

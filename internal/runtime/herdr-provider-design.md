@@ -174,7 +174,7 @@ this supersedes the doc-derived guesses in the tables below.
   (what `fingerprint.go` needs); `recent`/`recent-unwrapped` are **scrollback only** (returned empty
   until lines scroll off). Full history = `recent-unwrapped` + `visible`.
 - `WaitForIdle` ← `agent wait <name> --status idle --timeout MS` (native).
-- `Attach` ← `agent attach <name> [--takeover]`.
+- `Attach` ← `pane get` (the session's tab), `tab focus`, then the full client `herdr --session <city>` (not `agent attach`, which has no mouse select or link clicks).
 
 **New finding — startup ordering:** a named session's **server must be running before any
 subcommand can reach its socket** (`herdr --session <name> <cmd>` → `NotFound` otherwise). So

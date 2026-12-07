@@ -1,0 +1,5 @@
+# Native execution coverage at 0d4388bcb772fbe05abd3c1fefde48ca2ce17569.
+# This is a preservation oracle, never a build/test-compilation selector.
+./internal/credentialprovider
+./internal/genshell/...
+./internal/processgroup

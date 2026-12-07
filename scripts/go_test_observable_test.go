@@ -1,3 +1,5 @@
+//go:build unix
+
 package scripts_test
 
 import (
@@ -16,37 +18,6 @@ import (
 	"testing"
 	"time"
 )
-
-type observableTimingArtifact struct {
-	Schema     int                    `json:"schema"`
-	ShardID    string                 `json:"shard_id"`
-	Variant    string                 `json:"variant"`
-	CommitSHA  string                 `json:"commit_sha"`
-	Workflow   string                 `json:"workflow"`
-	RunID      string                 `json:"run_id"`
-	RunAttempt string                 `json:"run_attempt"`
-	Job        string                 `json:"job"`
-	Runner     observableTimingRunner `json:"runner"`
-	Units      []observableTimingUnit `json:"units"`
-}
-
-type observableTimingRunner struct {
-	Label    string `json:"label"`
-	Name     string `json:"name"`
-	OS       string `json:"os"`
-	Arch     string `json:"arch"`
-	CPUCount int    `json:"cpu_count"`
-}
-
-type observableTimingUnit struct {
-	UnitID          string  `json:"unit_id"`
-	Kind            string  `json:"kind"`
-	Package         string  `json:"package"`
-	Test            string  `json:"test"`
-	Subtest         string  `json:"subtest"`
-	Outcome         string  `json:"outcome"`
-	DurationSeconds float64 `json:"duration_seconds"`
-}
 
 func TestGoTestObservableDefaultLogPathIsUnique(t *testing.T) {
 	repoRoot := repoRoot(t)
@@ -335,19 +306,17 @@ exit 99
 	return exitErr.ExitCode(), out
 }
 
-func replaceScriptEnv(env []string, key, value string) []string {
-	prefix := key + "="
-	result := env[:0]
-	for _, entry := range env {
-		if !strings.HasPrefix(entry, prefix) {
-			result = append(result, entry)
-		}
-	}
-	return append(result, key+"="+value)
-}
-
 func scriptCommand(repoRoot, name string, args ...string) *exec.Cmd {
 	return exec.Command(filepath.Join(repoRoot, "scripts", name), args...)
+}
+
+func goEnvValue(t *testing.T, key string) string {
+	t.Helper()
+	out, err := exec.Command("go", "env", key).Output()
+	if err != nil {
+		t.Fatalf("go env %s: %v", key, err)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func runObservableTestLogPath(t *testing.T, repoRoot, tmpDir string) string {
@@ -416,15 +385,6 @@ func goTestScriptEnv(t *testing.T, tmpDir string) []string {
 		}
 	}
 	return env
-}
-
-func goEnvValue(t *testing.T, key string) string {
-	t.Helper()
-	out, err := exec.Command("go", "env", key).Output()
-	if err != nil {
-		t.Fatalf("go env %s: %v", key, err)
-	}
-	return strings.TrimSpace(string(out))
 }
 
 // observableLogFixture runs the public wrapper with a fake go binary. Each
@@ -1083,5 +1043,13 @@ func TestGoTestObservableRetentionSourceGuard(t *testing.T) { // T17
 	}
 	if !regexp.MustCompile(`-maxdepth[[:space:]]+1[[:space:]]+-type[[:space:]]+f[[:space:]]+-mmin`).MatchString(text) {
 		t.Error("prune must select only direct regular files by modification age")
+	}
+	// Concurrent wrappers share the owned directory (T14). Without this flag,
+	// a log another run prunes after this find has read its name but before
+	// it stats it is reported as "No such file or directory" and fails the
+	// housekeeping. Only a ptrace-delayed find shows that window every time,
+	// so the flag is pinned here.
+	if !regexp.MustCompile(`find[[:space:]]+"\$log_dir"[[:space:]]+-ignore_readdir_race[[:space:]]`).MatchString(text) {
+		t.Error("prune find must pass -ignore_readdir_race so a log a concurrent wrapper already removed counts as gone, not as a housekeeping failure")
 	}
 }

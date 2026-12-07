@@ -85,6 +85,7 @@ var defaultWorkDirExportExcludes = []string{
 	"**/.gc/beads.json.pre-restore-*",
 	"**/.beads/dolt.pre-restore-*/**",
 	".gc/scope-ownership.json",
+	".gc/dolt-database-id",
 	// gc bd's trust state for this host's bd binaries: the verdict cache,
 	// its lock, the walks' scratch dirs, and the operator's vouches.
 	".gc/bd-inventory-vouch.json",

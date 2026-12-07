@@ -20,7 +20,10 @@ import (
 // and named by a one-line kickoff keeping the beacon; the kickoff must name the
 // file because a resumed Claude keeps the system prompt of the life it
 // resumes. A multi-line nudge goes to a file named by one line. A one-line
-// nudge, and any text for another agent kind, is delivered as it is.
+// nudge, and any text for another agent kind, is delivered as it is. The agent
+// kind is the launch's resolved provider family (Config.ProviderName), not the
+// launch basename: a wrapper that keeps its own launch chain is a Claude
+// session too, and keeps that chain.
 func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 	const (
 		name   = "gastown__worker"
@@ -30,9 +33,10 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 		nudge  = "Blocker closed.\n\nContinue your bead."
 	)
 	primed := beacon + "\n\n" + role
-	for _, tc := range []struct {
-		name string
-		cfg  runtime.Config
+	cases := []struct {
+		name     string
+		cfg      runtime.Config
+		metaName string
 		// priorKind is the agent-kind marker a crashed prior life left behind.
 		priorKind string
 		// startup is the text the session must be able to read at startup.
@@ -43,6 +47,13 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 		claude bool
 		args   string
 		lead   string
+		// rawRun, for a session launched through the pane shell, is the
+		// command text the pane must run: %FLAG% stands for the appended
+		// system-prompt-file flag, and a command without it must get none.
+		rawRun string
+		// startOnly checks the startup turn alone: the fake herdr cannot take
+		// a multi-line paste into a raw pane and still answer a pane probe.
+		startOnly bool
 	}{
 		{
 			name:    "fresh claude launch",
@@ -69,6 +80,50 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 			claude:  true,
 		},
 		{
+			name:    "raw claude wrapper",
+			cfg:     runtime.Config{Command: "/opt/gc/bin/claude-rotate --effort medium", ProviderName: claudeKind, PromptSuffix: shellquote.Quote(primed), Nudge: claim},
+			startup: primed + "\n\n" + claim,
+			claude:  true,
+			lead:    beacon + " ",
+			rawRun:  "/opt/gc/bin/claude-rotate --effort medium %FLAG%",
+		},
+		{
+			// GUARD on Linux: POSIX quoting already handles this special path.
+			name:     "raw claude wrapper, metadata directory with a space and an apostrophe",
+			cfg:      runtime.Config{Command: "/opt/gc/bin/claude-rotate --effort medium", ProviderName: claudeKind, PromptSuffix: shellquote.Quote(primed), Nudge: claim},
+			metaName: "O'Neil Files", startup: primed + "\n\n" + claim, claude: true, lead: beacon + " ",
+			rawRun: "/opt/gc/bin/claude-rotate --effort medium %FLAG%",
+		},
+		{
+			name:    "codex family with a claude executable",
+			cfg:     runtime.Config{Command: "claude --effort medium", ProviderName: "codex", PromptSuffix: shellquote.Quote(primed), Nudge: claim},
+			startup: primed + "\n\n" + claim,
+		},
+		{
+			name:    "unknown custom family with a claude executable",
+			cfg:     runtime.Config{Command: "claude --effort medium", ProviderName: "myclaude", PromptSuffix: shellquote.Quote(primed), Nudge: claim},
+			startup: primed + "\n\n" + claim, claude: true, args: "--effort medium ", lead: beacon + " ",
+		},
+		{
+			name:    "claude family with a registered other kind",
+			cfg:     runtime.Config{Command: "codex", ProviderName: claudeKind, PromptSuffix: shellquote.Quote(primed), Nudge: claim},
+			startup: primed + "\n\n" + claim,
+		},
+		{
+			name:    "raw claude shell chain",
+			cfg:     runtime.Config{Command: "CLAUDE_CONFIG_DIR=/tmp/acct claude-rotate --effort medium | tee /dev/null", ProviderName: claudeKind, PromptSuffix: shellquote.Quote(primed), Nudge: claim},
+			startup: primed + "\n\n" + claim,
+			claude:  true,
+			lead:    beacon + " ",
+			rawRun:  "CLAUDE_CONFIG_DIR=/tmp/acct claude-rotate --effort medium | tee /dev/null",
+		},
+		{
+			name:      "codex wrapper unchanged",
+			cfg:       runtime.Config{Command: "/opt/gc/bin/codex-rotate", ProviderName: "codex", PromptSuffix: shellquote.Quote(primed)},
+			startup:   primed,
+			startOnly: true,
+		},
+		{
 			name:    "codex launch",
 			cfg:     runtime.Config{Command: "codex", PromptSuffix: shellquote.Quote(primed)},
 			startup: primed,
@@ -79,9 +134,18 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 			priorKind: claudeKind,
 			startup:   primed,
 		},
-	} {
+	}
+	for _, original := range cases[:3] {
+		original.name += " with an explicit claude family"
+		original.cfg.ProviderName = claudeKind
+		cases = append(cases, original)
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p, state := newFakeHerdrProvider(t)
+			if tc.metaName != "" {
+				p.metaDir = filepath.Join(t.TempDir(), tc.metaName)
+			}
 			listenHerdrSocket(t, p)
 			if tc.priorKind != "" {
 				if err := p.SetMeta(name, metaAgentKind, tc.priorKind); err != nil {
@@ -91,20 +155,31 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 			if err := p.Start(context.Background(), name, tc.cfg); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
-			for _, text := range []string{nudge, "You have mail."} {
+			wantKind := ""
+			if tc.claude {
+				wantKind = claudeKind
+			}
+			if kind, err := p.GetMeta(name, metaAgentKind); err != nil || kind != wantKind {
+				t.Fatalf("agent kind marker = %q, %v; want %q", kind, err, wantKind)
+			}
+			nudges := []string{nudge, "You have mail."}
+			if tc.startOnly {
+				nudges = nil
+			}
+			for _, text := range nudges {
 				if err := p.Nudge(name, runtime.TextContent(text)); err != nil {
 					t.Fatalf("Nudge(%q): %v", text, err)
 				}
 			}
 			calls := fakeCalls(t, state)
-			if !strings.Contains(calls, "agent prompt %5 You have mail.\n") {
+			if !tc.startOnly && !strings.Contains(calls, "agent prompt %5 You have mail.\n") {
 				t.Fatalf("one-line nudge was not delivered as it is:\n%s", calls)
 			}
 			if !tc.claude {
 				if strings.Contains(calls, "--append-system-prompt-file") || !strings.Contains(calls, "agent prompt %5 "+tc.startup+" --wait") {
 					t.Fatalf("%s startup text was not delivered as it is:\n%s", tc.cfg.Command, calls)
 				}
-				if !strings.Contains(calls, "agent prompt %5 "+nudge+"\n") {
+				if !tc.startOnly && !strings.Contains(calls, "agent prompt %5 "+nudge+"\n") {
 					t.Fatalf("%s multi-line nudge was not delivered as it is:\n%s", tc.cfg.Command, calls)
 				}
 				return
@@ -113,8 +188,19 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 				t.Fatalf("multi-line text reached the Claude pane:\n%s", calls)
 			}
 			path := filepath.Join(p.metaDir, sanitize(name), claudeStartupPromptKey)
-			if !regexp.MustCompile(`(?m)^agent start \S+ --kind claude .* -- ` + regexp.QuoteMeta(tc.args+"--append-system-prompt-file "+path) + `$`).MatchString(calls) {
-				t.Fatalf("claude was not launched with the startup text as a system-prompt file %s:\n%s", path, calls)
+			if tc.rawRun == "" {
+				if !regexp.MustCompile(`(?m)^agent start \S+ --kind claude .* -- ` + regexp.QuoteMeta(tc.args+"--append-system-prompt-file "+path) + `$`).MatchString(calls) {
+					t.Fatalf("claude was not launched with the startup text as a system-prompt file %s:\n%s", path, calls)
+				}
+			} else {
+				if strings.Contains(calls, "agent start ") {
+					t.Fatalf("a wrapper launch was swapped for herdr's canonical agent:\n%s", calls)
+				}
+				want := strings.ReplaceAll(tc.rawRun, "%FLAG%", "--append-system-prompt-file "+runtime.ShellQuote(path))
+				assertRawLaunchCommand(t, state, calls, want)
+				if !strings.Contains(tc.rawRun, "%FLAG%") && strings.Contains(calls, "--append-system-prompt-file") {
+					t.Fatalf("a compound command was given a system-prompt-file flag:\n%s", calls)
+				}
 			}
 			if b, err := os.ReadFile(path); err != nil || string(b) != tc.startup {
 				t.Fatalf("startup file = %q, %v; want %q", b, err, tc.startup)
@@ -123,7 +209,7 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 			if !regexp.MustCompile(`(?m)^agent prompt %5 ` + regexp.QuoteMeta(kickoff) + ` --wait `).MatchString(calls) {
 				t.Fatalf("first turn is not the one-line kickoff naming the startup file:\n%s", calls)
 			}
-			pointer := regexp.MustCompile(`(?m)^agent prompt %5 Gas City sent you a message for this session in (\S+)\. Read that file and act on it now\.$`).FindStringSubmatch(calls)
+			pointer := regexp.MustCompile(`(?m)^agent prompt %5 Gas City sent you a message for this session in (.+)\. Read that file and act on it now\.$`).FindStringSubmatch(calls)
 			if pointer == nil {
 				t.Fatalf("multi-line nudge was not replaced by a one-line pointer:\n%s", calls)
 			}
@@ -189,11 +275,39 @@ func TestClaudeSafeNudgePrunesOnlyExpiredNudgeFiles(t *testing.T) {
 			t.Errorf("%s present = %v (%v); want %v", key, present, err, want)
 		}
 	}
-	pointer := regexp.MustCompile(`in (\S+)\. Read that file`).FindStringSubmatch(got)
+	pointer := regexp.MustCompile(`in (.+)\. Read that file`).FindStringSubmatch(got)
 	if pointer == nil {
 		t.Fatalf("claudeSafeNudge = %q; want a pointer to the nudge file", got)
 	}
 	if _, err := os.Stat(pointer[1]); err != nil {
 		t.Fatalf("the nudge just written was pruned: %v", err)
+	}
+}
+
+func TestClaudeSessionFollowsTheResolvedFamily(t *testing.T) {
+	for _, tc := range []struct {
+		name, family string
+		spec         launchSpec
+		want         bool
+	}{
+		{"empty family, claude kind", "", launchSpec{Kind: "claude"}, true},
+		{"claude family, claude kind", "claude", launchSpec{Kind: "claude"}, true},
+		{"claude family, wrapper", "claude", launchSpec{Raw: "/opt/gc/bin/claude-rotate --effort medium"}, true},
+		{"claude family, chain", "claude", launchSpec{Raw: "CLAUDE_CONFIG_DIR=/tmp/acct claude-rotate --effort medium | tee /dev/null"}, true},
+		{"codex family, claude kind", "codex", launchSpec{Kind: "claude"}, false},
+		{"gemini family, claude kind", "gemini", launchSpec{Kind: "claude"}, false},
+		{"custom family, claude kind", "myclaude", launchSpec{Kind: "claude"}, true},
+		{"custom family, wrapper", "myclaude", launchSpec{Raw: "/opt/gc/bin/claude-rotate"}, false},
+		{"codex family, wrapper", "codex", launchSpec{Raw: "/opt/gc/bin/codex-rotate"}, false},
+		{"codex family, codex kind", "codex", launchSpec{Kind: "codex"}, false},
+		{"empty family, wrapper", "", launchSpec{Raw: "/opt/gc/bin/claude-rotate"}, false},
+		{"empty family, codex kind", "", launchSpec{Kind: "codex"}, false},
+		{"claude family, codex kind", "claude", launchSpec{Kind: "codex"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := claudeSession(tc.family, tc.spec); got != tc.want {
+				t.Errorf("claudeSession(%q, %+v) = %v, want %v", tc.family, tc.spec, got, tc.want)
+			}
+		})
 	}
 }

@@ -919,7 +919,7 @@ ensure_bd_runtime_issue_prefix() {
 # beads (#1039). Must match doctor.RequiredCustomTypes.
 # GC_BEADS_CUSTOM_TYPES overrides the default SDK set.
 gc_custom_types() {
-    printf '%s\n' "${GC_BEADS_CUSTOM_TYPES:-molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step,startup-health-episode,op}"
+    printf '%s\n' "${GC_BEADS_CUSTOM_TYPES:-molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step,startup-health-episode,op,stalled-bead-episode}"
 }
 
 valid_custom_types_value() {
@@ -3074,7 +3074,12 @@ clean_stale_sockets() {
     done
 }
 
-# ensure_beads_role ensures beads.role is set in global git config.
+# ensure_beads_role ensures beads.role is set, reading the effective git config
+# (includes and conditional includes honored, as bd sees it) from the optional
+# directory argument. It writes the default to global git config only when git
+# reports the key missing (exit status 1). A blank value or any other read
+# failure is reported on stderr and left alone: the helper returns 0 and writes
+# nothing, as it always did when the key existed.
 # bd exits non-zero with "beads.role not configured" (gastownhall/beads#2950)
 # when this key is absent. That non-zero exit causes the `run_bd_pinned … ||
 # true` calls in op_init to fail silently, leaving issue_prefix and
@@ -3082,9 +3087,25 @@ clean_stale_sockets() {
 # bd-create call fail with "database not initialized". Defaulting to
 # "maintainer" matches the role that gc-managed agents use to create beads.
 ensure_beads_role() {
-    if git config --global beads.role >/dev/null 2>&1; then
-        return 0
-    fi
+    local role_dir="${1:-}" role="" rc=0 detail=""
+    [ -d "$role_dir" ] || role_dir=.
+    role=$(cd "$role_dir" 2>/dev/null || exit 128; git config --includes --get beads.role 2>/dev/null) || rc=$?
+    case "$rc" in
+        0)
+            if [ -n "$(printf '%s' "$role" | tr -d '[:space:]')" ]; then
+                return 0
+            fi
+            detail=$(cd "$role_dir" 2>/dev/null && git config --includes --show-origin --get beads.role 2>/dev/null | cut -f1) || true
+            echo "gc-beads-bd: warning: beads.role is blank in git config (${detail:-unknown location}); beads.role left unchanged" >&2
+            return 0
+            ;;
+        1) ;;
+        *)
+            detail=$(cd "$role_dir" 2>&1 && git config --includes --get beads.role 2>&1 | head -n 1) || true
+            echo "gc-beads-bd: warning: cannot read beads.role from git config (${detail:-exit status $rc}); beads.role left unchanged" >&2
+            return 0
+            ;;
+    esac
     echo "gc-beads-bd: setting git config --global beads.role maintainer" >&2
     git config --global beads.role maintainer || die "failed to set git config beads.role"
 }
@@ -4511,7 +4532,7 @@ op_init() {
     unset BEADS_DIR
     export BEADS_DIR="$beads_dir"
     ensure_beads_dir_permissions "$dir"
-    ensure_beads_role
+    ensure_beads_role "$dir"
 
     if [ -z "$dolt_database" ]; then
         # Compatibility fallback for direct gc-beads-bd invocations.

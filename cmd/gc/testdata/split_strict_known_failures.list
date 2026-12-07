@@ -254,6 +254,7 @@ TestStorageSplitDemandRepairsRunAfterTheSnapshot	fails under the gate: the bindi
 TestStoreOpensWithoutTheMemoStayOwned	fails under the gate: store 0 closed 0 times, want 1
 TestSweepOrderTrackingCommandClosesAllStaleTracking	fails under the gate: Get(gcg-1): bead "gcg-1" is not in this store: bead not found
 TestSweepOrderTrackingCommandIncludeWispsRequiresOrderBeforePruning	fails under the gate: gcg-1 should be preserved after invalid command: bead "gcg-1" is not in this store: bead not found
+TestSweepOrderTrackingCommandMaxDeleteStopsAfterBudget	fails under the gate: remaining after first run = 0, want 13: the fixture of TestSweepOrderTrackingCommandPrunesClosedTrackingWithConfiguredPolicy (seeded and read back through openStoreAtForCity): under the gate every open, the command's included, is the work view of a fresh projection, which hides order-tracking rows, so the command's relic-leg retention read lists none and deletes none, and every Get of a seeded id misses
 TestSweepOrderTrackingCommandPrunesClosedTrackingWithConfiguredPolicy	fails under the gate: remaining closed tracking beads = 0, want 10
 TestWaitInspectJSONFailuresUseCommandFailureEnvelope	fails under the gate: stderr = "gc wait inspect: bead \"wj-1\" is not in this store: bead not found\n", want "is not a wait"
 TestWaitNudgeWithdrawalClosesTheWorkStoreAfterUsingItOnAnUnrelocatedCity	fails under the gate: fixture is relocated: the nudges route did not hand back the work store

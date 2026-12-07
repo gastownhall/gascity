@@ -42,7 +42,7 @@ checks for a passing run. It is also the only workflow that checks the bundled
 pack pin (`BundledPackImportVersion`) against the content the release embeds.
 
 The RC Release workflow creates the annotated RC tag if needed, builds
-GoReleaser archives for linux/darwin × amd64/arm64, and creates a GitHub
+GoReleaser archives for linux/darwin × amd64/arm64 (tar.gz) and windows × amd64/arm64 (zip; gc.exe and gc-write-mint.exe), and creates a GitHub
 **draft prerelease** with generated GoReleaser notes and downloadable assets.
 It does not update the Homebrew tap, create attestations, or mark the release
 latest.
@@ -153,7 +153,7 @@ runs, in order:
 
 1. **Reject `replace` directives in `go.mod`** — they break `go install ...@latest` and bottle builds in homebrew-core.
 2. **`make check-version-tag`** — asserts the tag is a clean `vMAJOR.MINOR.PATCH` with no pre-release suffix. RC/beta tags are handled by `rc-release.yml` instead.
-3. **GoReleaser** — builds binaries for linux/darwin × amd64/arm64 and creates the GitHub Release with grouped changelog (`feat:` → Features, `fix:` → Bug Fixes, others → Others).
+3. **GoReleaser** — builds binaries for linux/darwin × amd64/arm64 (tar.gz) and windows × amd64/arm64 (zip; gc.exe and gc-write-mint.exe only) and creates the GitHub Release with grouped changelog (`feat:` → Features, `fix:` → Bug Fixes, others → Others).
 4. **Release attestations** — downloads the published checksum manifest, uploads an SPDX SBOM asset, and creates GitHub artifact attestations for the release archives.
 5. **Homebrew tap update** — downloads the published checksums and writes an asset-based formula to `gastownhall/homebrew-gascity`.
 

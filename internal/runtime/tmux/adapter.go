@@ -473,6 +473,11 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 // FindRuntimesBySessionID implements [runtime.ProcessTableScanner].
 func (p *Provider) FindRuntimesBySessionID(id string) ([]runtime.LiveRuntime, error) {
 	found, scanErr := proctable.ScanBySessionID(id)
+	if len(found) == 0 {
+		// Nothing to classify: tracking can only mark entries already in found,
+		// so skip the tmux round-trips (a list plus a meta read per session).
+		return found, scanErr
+	}
 	running, listErr := p.ListRunning("")
 	if runtime.IsRuntimeServerAbsent(listErr) {
 		// No tmux server means no session can be gc-tracked, so every scanned
@@ -795,6 +800,13 @@ func (p *Provider) WaitForInterruptBoundary(ctx context.Context, name string, si
 // [runtime.BackgroundWorkStopper]; see [Tmux.StopBackgroundWork].
 func (p *Provider) StopBackgroundWork(ctx context.Context, name string) error {
 	return p.tm.StopBackgroundWork(ctx, name)
+}
+
+// HasBackgroundWork reports whether a Codex or Claude session has background
+// terminals or shells running outside its turn. It implements
+// [runtime.BackgroundWorkObserver]; see [Tmux.HasBackgroundWork].
+func (p *Provider) HasBackgroundWork(name string) (bool, error) {
+	return p.tm.HasBackgroundWork(name)
 }
 
 // ResetInterruptedTurn discards the just-interrupted Gemini user turn without

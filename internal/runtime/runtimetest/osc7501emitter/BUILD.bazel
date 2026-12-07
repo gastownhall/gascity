@@ -5,10 +5,25 @@ go_library(
     srcs = ["main.go"],
     importpath = "github.com/gastownhall/gascity/internal/runtime/runtimetest/osc7501emitter",
     visibility = ["//visibility:private"],
-    deps = [
-        "//internal/runtime/runtimetest/osc7501emitter/emit",
-        "@org_golang_x_term//:term",
-    ],
+    deps = select({
+        "@rules_go//go/platform:android": [
+            "//internal/runtime/runtimetest/osc7501emitter/emit",
+            "@org_golang_x_term//:term",
+        ],
+        "@rules_go//go/platform:darwin": [
+            "//internal/runtime/runtimetest/osc7501emitter/emit",
+            "@org_golang_x_term//:term",
+        ],
+        "@rules_go//go/platform:ios": [
+            "//internal/runtime/runtimetest/osc7501emitter/emit",
+            "@org_golang_x_term//:term",
+        ],
+        "@rules_go//go/platform:linux": [
+            "//internal/runtime/runtimetest/osc7501emitter/emit",
+            "@org_golang_x_term//:term",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 go_binary(
@@ -56,7 +71,20 @@ go_test(
     ],
     embed = [":osc7501emitter_lib"],
     deps = [
-        "//internal/runtime/runtimetest/osc7501emitter/emit",
         "//internal/testenv",
-    ],
+    ] + select({
+        "@rules_go//go/platform:android": [
+            "//internal/runtime/runtimetest/osc7501emitter/emit",
+        ],
+        "@rules_go//go/platform:darwin": [
+            "//internal/runtime/runtimetest/osc7501emitter/emit",
+        ],
+        "@rules_go//go/platform:ios": [
+            "//internal/runtime/runtimetest/osc7501emitter/emit",
+        ],
+        "@rules_go//go/platform:linux": [
+            "//internal/runtime/runtimetest/osc7501emitter/emit",
+        ],
+        "//conditions:default": [],
+    }),
 )

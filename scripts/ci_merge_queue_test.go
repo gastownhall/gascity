@@ -275,6 +275,14 @@ var mergeQueueEventExprs = map[string]string{
 	"ci.yml jobs.runner-policy.steps[policy].env.PR_AUTHOR":  "", // runner_policy.py ignores it
 	"ci.yml jobs.changes.steps[filter].with.base":            mergeQueueBaseSHA,
 	"ci.yml jobs.changes.steps[filter].with.ref":             mergeQueueHeadSHA,
+	// The native Windows logs (ga-a9fk0bph): the log header and the artifact name read
+	// the PR head SHA with a github.sha fallback, so a merge group uses its own run's
+	// SHA; the model context leaves both SHAs empty, hence "" and the bare "--1".
+	"ci.yml jobs.windows-lane-test.steps[Test the Windows allowlist].env.PR_HEAD_SHA":                           "",
+	"ci.yml jobs.credential-provider-windows.steps[Test credential-provider unit contract].env.PR_HEAD_SHA":     "",
+	"ci.yml jobs.credential-provider-windows.steps[Test Windows Job Object descendant cleanup].env.PR_HEAD_SHA": "",
+	"ci.yml jobs.windows-lane-test.steps[Retain the native Windows test log].with.name":                         "windows-lane-test--1",
+	"ci.yml jobs.credential-provider-windows.steps[Retain the credential-provider Windows test logs].with.name": "credential-provider-windows--1",
 	// codeql.yml: a merge group reports the required Analyze checks from
 	// the merge-group step alone, on the 2 vCPU runner
 	// (codeql_merge_group_test.go).

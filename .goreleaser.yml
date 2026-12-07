@@ -17,12 +17,15 @@ builds:
     goos:
       - linux
       - darwin
+      - windows
     goarch:
       - amd64
       - arm64
   # gc-osc7501, the OSC 7501 capture companion, ships in the same archive and
-  # is installed next to gc. The gc build above keeps the default id: release
-  # workflows read dist/gascity_linux_amd64_v1/gc.
+  # is installed next to gc. Linux and darwin only: its main.go is
+  # `//go:build linux || darwin` (a PTY companion), so the Windows archives
+  # carry gc.exe and gc-write-mint.exe alone. The gc build above keeps the
+  # default id: release workflows read dist/gascity_linux_amd64_v1/gc.
   - id: gc-osc7501
     main: ./cmd/gc-osc7501
     binary: gc-osc7501
@@ -49,6 +52,7 @@ builds:
     goos:
       - linux
       - darwin
+      - windows
     goarch:
       - amd64
       - arm64
@@ -56,6 +60,15 @@ builds:
 archives:
   - id: gc-archive
     formats: [tar.gz]
+    # Windows users unpack zips; Linux/darwin keep the tar.gz names the Homebrew
+    # formula and edge publisher match.
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    # Windows archives carry gc.exe and gc-write-mint.exe; Linux/darwin add
+    # gc-osc7501, which GoReleaser otherwise refuses as a per-platform count
+    # mismatch.
+    allow_different_binary_count: true
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
 
 checksum:

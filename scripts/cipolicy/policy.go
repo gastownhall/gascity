@@ -343,7 +343,71 @@ const (
 	// both join the needs of Check and CI / required, whose allow_skipped is
 	// unchanged. Reviewed delta: two jobs and four needs entries; no new
 	// trigger or permission.
-	expectedCIExecutionHash     = "2c0db5f4a5ba7390f63fccfcee565f6936801bee8f51f2f2ebae8c75688ed5f4"
+	//
+	// Bumped again (by-name Windows evidence, ga-1gujgibq): a Windows-only
+	// owned test is accounted by name from a native run's -v text, and a
+	// package "ok" line is not that result. All three native go test
+	// commands (windows-lane-test, and credential-provider-windows's unit
+	// and integration steps) now pass -v and write their merged stdout and
+	// stderr to a workspace file through Tee-Object, each file headed by the
+	// PR head SHA (passed in through a step env, PR_HEAD_SHA, because a merge
+	// group has no pull_request event), GITHUB_SHA, the go version and
+	// GOFLAGS. Each job gains one
+	// actions/upload-artifact step (the pin bazel.yml already uses) that runs
+	// unless the run is canceled, fails if the log is missing, and names the artifact
+	// by job, PR head SHA (github.sha off pull_request events) and run
+	// attempt. Reviewed delta: three step commands changed (-v, a kept
+	// file, a header) and two upload steps added; no new job, trigger, needs
+	// entry or permission (permissions stay contents: read), and the
+	// selectors, -count=1, filters and timeouts are unchanged.
+	//
+	// Bumped again (native lane release mode, ga-c9fooii1 ruling): one job-level
+	// env var (CGO_ENABLED=0) on windows-lane-test, plus one header field
+	// (cgo=$(go env CGO_ENABLED)) in its allowlist step; no new job, trigger,
+	// needs entry or permission.
+	//
+	// Bumped again (Windows-only native list, ga-1gujgibq): the
+	// windows-lane-test job gains one step, "Test the Windows-only list",
+	// after "Test the Windows allowlist" and before the log upload. It runs
+	// unless the run is canceled (so an allowlist failure does not hide it),
+	// under pwsh: `go run ./scripts/windows-only-tests select` prints one
+	// package and anchored -run pattern per line of
+	// .github/windows-lane/test-windows-only.txt, and for each, `go test -v
+	// -count=1 -run <pattern> <package>` appends to the same windows-native.log
+	// and `windows-only-tests verify` then needs a top-level `--- PASS:` line
+	// for every selected name; each native exit code fails the job. Reviewed
+	// delta: one step added to an existing job; no new job, trigger, needs
+	// entry, permission, secret or action, and the allowlist step, its
+	// unfiltered go test, the upload and the 30m timeout are unchanged.
+	//
+	// Bumped again (empty-list notice, ga-84x6sjmw review round 1): that same
+	// step gains one branch. When the selector prints nothing (the list is
+	// empty) it appends the line "windows-only-tests: the Windows-only list is
+	// empty; nothing to run" to windows-native.log through Tee-Object, so the
+	// job log and the retained artifact say the step ran and selected nothing
+	// instead of leaving no trace. Reviewed delta: one `if` block in an
+	// existing step's run script; no new step, job, trigger, needs entry,
+	// permission, secret or action, and the selector, verifier, go test flags
+	// and timeout are unchanged.
+	//
+	// Rehashed for the merge of both bumps above: the job-level CGO_ENABLED=0
+	// env also covers the Windows-only list step; neither delta alters the other.
+	//
+	// Bumped again (ga-c6388sbg, whole-module Windows compile): windows-lane's
+	// two Windows steps become GOOS=windows go build ./... and the same
+	// -vet=off -run '^$' -exec /bin/true test compile of ./..., so build.txt
+	// and test-build.txt are retired; the nogo and darwin steps and
+	// windows-lane-test are unchanged. Check and CI / required now also fail
+	// when windows-lane or windows-lane-test is absent from their needs
+	// snapshot. Reviewed delta: two step commands and one set-difference in
+	// each of two summary scripts; no new job, trigger, permission or needs
+	// entry.
+	//
+	// Rehashed for the merge of the whole-module compile bump above with the
+	// Windows evidence, release-mode and Windows-only-list bumps; none alters another.
+	// F1: one named herdr prompt-suffix test in the existing native Windows job,
+	// retaining its verbose output and exit status in windows-native.log.
+	expectedCIExecutionHash     = "6ab2e94864d73d99224acfdfff38fcd87fae6b4a169ebe8bf0ddf136986ff325"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,

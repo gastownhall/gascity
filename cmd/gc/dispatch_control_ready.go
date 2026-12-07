@@ -199,7 +199,6 @@ func filterReadyByAssignee(ready []beads.Bead, assignee string, limit int) []bea
 // filterReadyByAssignee (Tier 1/2, assignee-scoped) stays transparent to both
 // by design and must not gain this filter.
 func filterReadyByRoute(ready []beads.Bead, metadataKey, route string) []beads.Bead {
-	excludedLabels := config.PoolDemandServeRulesForQuery().ExcludeLabels
 	var matched []beads.Bead
 	for _, b := range ready {
 		if b.Assignee != "" || b.Type == controlReadyExcludeType {
@@ -208,14 +207,7 @@ func filterReadyByRoute(ready []beads.Bead, metadataKey, route string) []beads.B
 		if b.Metadata[metadataKey] != route {
 			continue
 		}
-		excluded := false
-		for _, label := range excludedLabels {
-			if beadLabelsContain(b.Labels, label) {
-				excluded = true
-				break
-			}
-		}
-		if excluded {
+		if controlReadyLabelExcluded(b.Labels) {
 			continue
 		}
 		matched = append(matched, b)
@@ -225,6 +217,19 @@ func filterReadyByRoute(ready []beads.Bead, metadataKey, route string) []beads.B
 		matched = matched[:workflowServeScanLimit]
 	}
 	return matched
+}
+
+// controlReadyLabelExcluded reports whether the route-scoped ready filter
+// withholds a row for its labels. It compares exactly, like bd's
+// --exclude-label; the control dispatcher has no hook post-filter, so this
+// is the last word on what it is served.
+func controlReadyLabelExcluded(labels []string) bool {
+	for _, label := range config.PoolDemandServeRulesForQuery().ExcludeLabels {
+		if beadLabelsContain(labels, label) {
+			return true
+		}
+	}
+	return false
 }
 
 // mergeControlReadyGroups flattens the per-candidate/per-route result groups
