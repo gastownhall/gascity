@@ -511,3 +511,81 @@ func TestOrderRotationStarvationExclusions(t *testing.T) {
 		}
 	})
 }
+
+// replaceWith installs a fresh dispatcher over aa through the runtime's
+// replacement path, sharing the fixture's store, recorder and stderr.
+func (f *starvationFixture) replaceWith(cr *CityRuntime, aa []orders.Order, budget int) {
+	f.t.Helper()
+	ad := buildOrderDispatcherFromListExec(aa, f.store, nil, successfulExec, f.rec)
+	if ad == nil {
+		f.t.Fatal("expected non-nil dispatcher")
+	}
+	m := ad.(*memoryOrderDispatcher)
+	m.maxDispatchesPerTick = budget
+	m.stderr = f.m.stderr
+	f.t.Cleanup(func() { m.dispatchCancel() })
+	cr.replaceOrderDispatcher(m)
+	f.m = m
+}
+
+// TestOrderRotationStarvationCarry pins that a dispatcher replacement keeps the
+// budget-exclusion streaks of the orders it still carries — count, anchor,
+// alert time and largest rotation bound — and drops those of removed orders.
+func TestOrderRotationStarvationCarry(t *testing.T) {
+	f := newStarvationFixture(t, cursorOrders("a", "b", "c", "x"), 1)
+	cr := &CityRuntime{od: f.m}
+	start := time.Now().UTC()
+	now := start
+	// Ring of 4 at budget 1: bound 4, threshold 8. b, c and x are excluded 5 times.
+	for pass := 1; pass <= 5; pass++ {
+		f.passFromHead(now)
+		now = now.Add(31 * time.Second)
+	}
+
+	// Drop x. The ring of 3 has bound 3, but b and c keep the bound 4 they saw.
+	f.replaceWith(cr, cursorOrders("a", "b", "c"), 1)
+	for pass := 6; pass <= 7; pass++ {
+		f.passFromHead(now)
+		if got := starvedEvents(t, f.rec); len(got) != 0 {
+			t.Fatalf("pass %d: order.starved below the carried threshold 8: %+v", pass, got)
+		}
+		now = now.Add(31 * time.Second)
+	}
+	eighth := now
+	f.passFromHead(eighth)
+	got := starvedEvents(t, f.rec)
+	if len(got["b"]) != 1 || len(got["c"]) != 1 {
+		t.Fatalf("pass 8: order.starved = %+v, want one each for b and c: the replacement restarted their streaks", got)
+	}
+	want := starvedPayload{
+		OrderName:            "b",
+		Consecutive:          8,
+		FirstUnreached:       start.Format(time.RFC3339),
+		UnreachedForMS:       eighth.Sub(start).Milliseconds(),
+		MaxDispatchesPerTick: 1,
+		OrderCount:           3,
+		RotationPasses:       4,
+	}
+	if got["b"][0] != want {
+		t.Fatalf("carried order.starved payload = %+v, want %+v", got["b"][0], want)
+	}
+	now = now.Add(31 * time.Second)
+
+	// Restore x. Its old streak was pruned with it, so it starts at zero, and
+	// b's carried alert time still bounds its repeat.
+	f.replaceWith(cr, cursorOrders("a", "b", "c", "x"), 1)
+	for pass := 1; pass <= 7; pass++ {
+		f.passFromHead(now)
+		if n := len(starvedEvents(t, f.rec)["x"]); n != 0 {
+			t.Fatalf("x reported starved %d pass(es) after it returned: its removed streak was retained", pass)
+		}
+		now = now.Add(31 * time.Second)
+	}
+	if n := len(starvedEvents(t, f.rec)["b"]); n != 1 {
+		t.Fatalf("b order.starved = %d within the hour after a replacement, want 1: the alert time was not carried", n)
+	}
+	f.passFromHead(now)
+	if n := len(starvedEvents(t, f.rec)["x"]); n != 1 {
+		t.Fatalf("x order.starved after a full fresh streak = %d, want 1", n)
+	}
+}

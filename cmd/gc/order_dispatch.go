@@ -2136,6 +2136,41 @@ func (m *memoryOrderDispatcher) carryOpenWorkSuppressionFrom(prev *memoryOrderDi
 	}
 }
 
+// carryBudgetExclusionFrom copies budget-exclusion streaks from a previous
+// dispatcher so a reload/rescan-triggered rebuild keeps their count, anchor,
+// alert time and largest rotation bound; restarting them at zero would hide
+// starvation behind exactly the rebuild churn that can cause it. Only streaks
+// for orders this dispatcher still carries survive, so a removed, renamed or
+// rescoped order leaves nothing behind. Only call after draining the previous
+// dispatcher.
+func (m *memoryOrderDispatcher) carryBudgetExclusionFrom(prev *memoryOrderDispatcher) {
+	if m == nil || prev == nil {
+		return
+	}
+	prev.cacheMu.Lock()
+	defer prev.cacheMu.Unlock()
+	if len(prev.budgetExclusion) == 0 {
+		return
+	}
+	live := make(map[string]struct{}, len(m.aa))
+	for i := range m.aa {
+		live[m.aa[i].ScopedName()] = struct{}{}
+	}
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if m.budgetExclusion == nil {
+		m.budgetExclusion = make(map[string]orderBudgetExclusion, len(prev.budgetExclusion))
+	}
+	for key, state := range prev.budgetExclusion {
+		if _, ok := live[key]; !ok {
+			continue
+		}
+		if _, ok := m.budgetExclusion[key]; !ok {
+			m.budgetExclusion[key] = state
+		}
+	}
+}
+
 func orderHistoryCacheKey(orderName string, storeKeys []string) string {
 	return orderName + "\x00" + strings.Join(storeKeys, "\x00")
 }
