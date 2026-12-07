@@ -1887,6 +1887,43 @@ func (m *memoryOrderDispatcher) carryGateBackoffFrom(prev *memoryOrderDispatcher
 	}
 }
 
+// carryDispatchCursorFrom resumes the budget rotation where prev left it, so a
+// reload/rescan-triggered rebuild does not restart the ring at its head. A
+// fresh cursor of zero would hand every replacement's budget to the same
+// always-due orders at the front of the ring, and a city that rebuilds its
+// dispatcher more often than a full rotation would never reach its tail
+// (ga-dx3bq0).
+//
+// Identity is the scoped order name, never the index: the new ring may insert,
+// remove or reorder orders. Walking prev's ring once from its cursor picks the
+// next order prev would have tried, or its first surviving successor when that
+// order is gone. A ring with no surviving identity keeps the zero cursor. Only
+// call after draining the previous dispatcher; the orders lane's passMu
+// serializes this with dispatch.
+func (m *memoryOrderDispatcher) carryDispatchCursorFrom(prev *memoryOrderDispatcher) {
+	if m == nil || prev == nil || len(prev.aa) == 0 || len(m.aa) == 0 {
+		return
+	}
+	next := make(map[string]int, len(m.aa))
+	for i := range m.aa {
+		scoped := m.aa[i].ScopedName()
+		if _, ok := next[scoped]; !ok {
+			next[scoped] = i
+		}
+	}
+	total := len(prev.aa)
+	start := prev.nextDispatchStart % total
+	if start < 0 {
+		start += total
+	}
+	for offset := 0; offset < total; offset++ {
+		if idx, ok := next[prev.aa[(start+offset)%total].ScopedName()]; ok {
+			m.nextDispatchStart = idx
+			return
+		}
+	}
+}
+
 // orderOpenWorkSuppression is one scoped order's run of consecutive open-work
 // gate refusals. since anchors the run; lastAlert is what the repeat bound in
 // noteOpenWorkSuppressed measures against.
