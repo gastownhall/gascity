@@ -1465,8 +1465,8 @@ func buildPreparedStartWithTranscript(
 	}
 	if wd := resolvePreparedTaskWorkDir(candidate, cityPath, cfg, store, workDirResolver, dispatchSources.trigger); wd != "" {
 		agentCfg.WorkDir = wd
-	} else if wd := preparedStartSessionWorkDir(candidate.info); wd != "" {
-		agentCfg.WorkDir = resolveWorkDirAgainstCity(cityPath, wd)
+	} else if wd := preparedStartRecordedWorkDir(candidate.info, cityPath, cfg, agentCfg.WorkDir); wd != "" {
+		agentCfg.WorkDir = wd
 	}
 	if err := validateConcretePoolPreparedWorkDir(candidate, cityPath, cfg, agentCfg.WorkDir); err != nil {
 		return nil, candidate.info, err
@@ -1694,6 +1694,26 @@ func (p *preparedStart) provisionMatches(stored string) bool {
 // (runtime.LaunchHashMatches): the agent needs no relaunch.
 func (p *preparedStart) launchMatches(stored string) bool {
 	return stored == p.launchHash || stored == p.prePolicyLaunchHash
+}
+
+// preparedStartRecordedWorkDir is the work dir recorded on the session bead
+// that the launch runs in when no task work dir applies, resolved against the
+// city, or "" when the launch keeps configuredWorkDir. A configured named
+// session (configured_named_identity with a matching [[named_session]]) runs
+// in its configured work dir: config is the authority for it, so a changed
+// work_dir takes effect on its next start instead of the bead's stale dir.
+// Every other session (pool, parked and allocator-bound seats) keeps the dir
+// it recorded.
+func preparedStartRecordedWorkDir(info sessionpkg.Info, cityPath string, cfg *config.City, configuredWorkDir string) string {
+	wd := preparedStartSessionWorkDir(info)
+	if wd == "" {
+		return ""
+	}
+	if strings.TrimSpace(configuredWorkDir) != "" && cfg != nil &&
+		configuredNamedSessionBeadHasSpecInfo(info, cfg, config.EffectiveCityName(cfg, "")) {
+		return ""
+	}
+	return resolveWorkDirAgainstCity(cityPath, wd)
 }
 
 func preparedStartSessionWorkDir(info sessionpkg.Info) string {

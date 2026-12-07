@@ -103,13 +103,14 @@ func transcriptOf(r effectReads, w *World, row session.Info, tp TemplateParams) 
 }
 
 // launchWorkDir is the work dir prepare launches row in: the task's, the
-// row's, the template's.
+// row's, the template's. A configured named session skips its row's dir for
+// the template's (preparedStartRecordedWorkDir), as prepare does.
 func launchWorkDir(r effectReads, w *World, row session.Info, tp TemplateParams) string {
 	if dir := resolvePreparedTaskWorkDir(startCandidate{info: row, tp: tp}, w.CityPath, w.Env.Cfg, r.city, taskWorkDirs(w), legsTriggerResolver(r.legs)); dir != "" {
 		return dir
 	}
-	if dir := preparedStartSessionWorkDir(row); dir != "" {
-		return resolveWorkDirAgainstCity(w.CityPath, dir)
+	if dir := preparedStartRecordedWorkDir(row, w.CityPath, w.Env.Cfg, tp.WorkDir); dir != "" {
+		return dir
 	}
 	return tp.WorkDir
 }
