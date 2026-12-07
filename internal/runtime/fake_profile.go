@@ -70,6 +70,7 @@ type ProfileBackend interface {
 	ListingAttestation
 	LivenessObserver
 	LivenessObserverWithError
+	MidSessionDialogDismisser
 	ProcessTableScanner
 	ProgramCaptureHealer
 	ProgramStatusHoldProvider
@@ -124,6 +125,7 @@ func NewFakeProfile(p Profile, b ProfileBackend) Provider {
 			ListingAttestation:            b,
 			LivenessObserver:              b,
 			LivenessObserverWithError:     b,
+			MidSessionDialogDismisser:     b,
 			ProcessTableScanner:           b,
 			ProgramCaptureHealer:          b,
 			ProgramStatusHoldProvider:     b,
@@ -268,6 +270,7 @@ type (
 		ListingAttestation
 		LivenessObserver
 		LivenessObserverWithError
+		MidSessionDialogDismisser
 		ProcessTableScanner
 		ProgramCaptureHealer
 		ProgramStatusHoldProvider

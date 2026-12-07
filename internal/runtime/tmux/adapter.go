@@ -64,6 +64,7 @@ var (
 	_ runtime.InterruptBoundaryWaitProvider = (*Provider)(nil)
 	_ runtime.InterruptedTurnResetProvider  = (*Provider)(nil)
 	_ runtime.InputClearProvider            = (*Provider)(nil)
+	_ runtime.MidSessionDialogDismisser     = (*Provider)(nil)
 	_ runtime.BackgroundWorkStopper         = (*Provider)(nil)
 	_ runtime.ProcessTableScanner           = (*Provider)(nil)
 	_ runtime.ServerLifecycleProvider       = (*Provider)(nil)
@@ -877,6 +878,25 @@ func (p *Provider) DismissKnownDialogs(ctx context.Context, name string, timeout
 	return p.fencedCtx(ctx, name, func(ctx context.Context) error {
 		return p.tm.DismissKnownDialogs(ctx, name, timeout)
 	})
+}
+
+// DismissMidSessionDialog implements [runtime.MidSessionDialogDismisser]: it
+// clears a known blocking mid-session dialog on the session's agent pane
+// under the session's nudge lock, as a nudge clears one before its idle wait.
+// Under a runtime input fence in ctx every key it sends is fenced. A screen
+// with no such dialog costs one capture and no fence check, so a caller may
+// ask on every look at an idle session.
+func (p *Provider) DismissMidSessionDialog(ctx context.Context, name string) (bool, error) {
+	if showing, err := p.tm.midSessionDialogShowing(name); err != nil || !showing {
+		return false, err
+	}
+	dismissed := false
+	err := p.fencedCtx(ctx, name, func(ctx context.Context) error {
+		var err error
+		dismissed, err = p.tm.dismissMidSessionDialogLocked(ctx, name)
+		return err
+	})
+	return dismissed && err == nil, err
 }
 
 // Nudge sends a message to the named session to wake or redirect the agent.
