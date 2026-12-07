@@ -383,6 +383,10 @@
                 "type": "integer"
               }
             }
+          },
+          "partial": {
+            "type": "boolean",
+            "description": "True when this agent's runtime state is unknown because its own probe or observation was incomplete. Emitted only by the local status path."
           }
         }
       }

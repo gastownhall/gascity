@@ -500,3 +500,43 @@ func TestRouteRigStatus_CacheAgeFooterOnStderr(t *testing.T) {
 	}
 	assertCacheAgeFooterOnStderr(t, stdout.String(), stderr.String())
 }
+
+// One agent's incomplete observation must not turn an unrelated agent that was
+// observed not running into "unknown": only the affected row loses its state.
+func TestDoRigStatusMarksOnlyTheIncompleteRowUnknown(t *testing.T) {
+	dops := newFakeDrainOps()
+	oldObserve := observeSessionTargetForStatus
+	observeSessionTargetForStatus = func(_ string, _ beads.Store, _ runtime.Provider, _ *config.City, sessionName string) (worker.LiveObservation, error) {
+		if sessionName == "frontend--slow" {
+			return worker.LiveObservation{}, errors.New("status observation unavailable")
+		}
+		return worker.LiveObservation{}, nil
+	}
+	t.Cleanup(func() { observeSessionTargetForStatus = oldObserve })
+	rig := config.Rig{Name: "frontend", Path: "/tmp/frontend"}
+	agents := []config.Agent{
+		{Name: "slow", Dir: "frontend", MaxActiveSessions: intPtr(1)},
+		{Name: "idle", Dir: "frontend", MaxActiveSessions: intPtr(1)},
+	}
+
+	var stdout, stderr bytes.Buffer
+	sp := newBoundedStatusProvider(runtime.NewFake())
+	if code := runDoRigStatus(sp, dops, rig, agents, "", &stdout, &stderr); code != 0 {
+		t.Fatalf("code = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	rows := map[string]string{}
+	for _, line := range strings.Split(stdout.String(), "\n") {
+		line = strings.TrimSpace(line)
+		for _, name := range []string{"frontend/slow", "frontend/idle"} {
+			if rest, ok := strings.CutPrefix(line, name); ok {
+				rows[name] = strings.TrimSpace(rest)
+			}
+		}
+	}
+	if got := rows["frontend/slow"]; !strings.HasPrefix(got, "unknown") {
+		t.Errorf("frontend/slow row = %q, want unknown after its observation failed\n%s", got, stdout.String())
+	}
+	if got := rows["frontend/idle"]; got != "stopped" {
+		t.Errorf("frontend/idle row = %q, want stopped: its own observation answered\n%s", got, stdout.String())
+	}
+}

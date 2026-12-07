@@ -71,10 +71,10 @@ type StatusAgentJSON struct {
 	Running       bool      `json:"running"`
 	Suspended     bool      `json:"suspended"`
 	Pool          *PoolJSON `json:"pool,omitempty"`
-	// Partial is true when this specific agent's own runtime probe timed
-	// out (as opposed to the city-wide cityStatusSnapshot.Partial flag,
-	// which can be set by unrelated degraded reads elsewhere in the
-	// status response). Populated on the local/fallback path only.
+	// Partial is true when this agent's runtime state is unknown because its
+	// own probe or observation was incomplete (or an incomplete read could not
+	// be attributed to one agent). The top-level partial flag is set when any
+	// row's read was incomplete. Populated on the local path only.
 	Partial bool `json:"partial,omitempty"`
 }
 
@@ -477,14 +477,14 @@ func observeSessionTargetWithWarning(
 	select {
 	case result := <-done:
 		if result.err != nil {
-			markStatusProviderPartial(sp)
+			markStatusProviderPartialForName(sp, target.runtimeSessionName)
 			if stderr != nil {
 				fmt.Fprintf(stderr, "%s: observing %q: %v\n", cmdName, target.runtimeSessionName, result.err) //nolint:errcheck // best-effort stderr
 			}
 		}
 		return result.observation
 	case <-time.After(statusObservationTimeout):
-		markStatusProviderPartial(sp)
+		markStatusProviderPartialForName(sp, target.runtimeSessionName)
 		if stderr != nil {
 			fmt.Fprintf(stderr, "%s: observing %q timed out after %s\n", cmdName, target.runtimeSessionName, statusObservationTimeout) //nolint:errcheck // best-effort stderr
 		}

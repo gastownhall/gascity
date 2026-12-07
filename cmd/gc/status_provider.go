@@ -12,15 +12,7 @@ import (
 )
 
 var (
-	// statusProviderCallTimeout bounds a single runtime probe (tmux
-	// list-panes plus, on Darwin, up to two ps subprocess calls). A full
-	// agent observation can chain up to four of these sub-probes
-	// (IsRunning, ProcessAlive, and conditionally IsAttached,
-	// GetLastActivity) inside cmd_citystatus.go's outer
-	// statusObservationTimeout (750ms) budget, so each sub-probe gets a
-	// quarter of that wall-clock allowance rather than a value tuned
-	// independently of it.
-	statusProviderCallTimeout    = 400 * time.Millisecond
+	statusProviderCallTimeout    = statusProviderCallTimeoutDefault
 	statusProviderTimeoutWarning = func() {
 		fmt.Fprintln(os.Stderr, "gc status: runtime status probe timed out; using partial status")
 	}
@@ -29,13 +21,15 @@ var (
 type statusProvider struct {
 	base     runtime.Provider
 	warnOnce sync.Once
-	partial  atomic.Bool
-	// partialNames records, per session/agent name, whether that specific
-	// name's own probe timed out. Renderers use this to mark only the
-	// affected row "unknown" instead of every non-running row citywide
-	// (see markStatusProviderPartial/statusProviderPartial for the older,
-	// city-wide-only signal this augments).
-	partialNames sync.Map // map[string]bool
+	// partial is set by any incomplete runtime read on this provider.
+	partial atomic.Bool
+	// unattributed is set when an incomplete read cannot be tied to one
+	// session (a prefix ListRunning, or a probe with no name). Every row is
+	// then unknown, exactly as when only the city-wide flag existed.
+	unattributed atomic.Bool
+	// partialNames holds the session names whose own probe or observation
+	// was incomplete, so a renderer can mark only those rows unknown.
+	partialNames sync.Map // map[string]struct{}
 }
 
 var (
@@ -49,24 +43,41 @@ func statusProviderPartial(sp any) bool {
 	return ok && p.partial.Load()
 }
 
-// statusProviderPartialForName reports whether the given session/agent
-// name's own runtime probe timed out on this statusProvider. Unlike
-// statusProviderPartial (city-wide), this lets a renderer distinguish a row
-// whose probe genuinely timed out from an unrelated row that is simply not
-// running.
+// statusProviderPartialForName reports whether the runtime state of the named
+// session is unknown: its own probe or observation was incomplete, or an
+// incomplete read could not be attributed to any single session. Unlike
+// statusProviderPartial (city-wide), it lets a renderer tell a row whose probe
+// timed out from an unrelated row that was observed not running.
 func statusProviderPartialForName(sp any, name string) bool {
 	p, ok := sp.(*statusProvider)
-	if !ok || name == "" {
+	if !ok {
 		return false
 	}
-	v, ok := p.partialNames.Load(name)
-	return ok && v.(bool)
+	if p.unattributed.Load() {
+		return true
+	}
+	if name == "" {
+		return false
+	}
+	_, found := p.partialNames.Load(name)
+	return found
 }
 
-func markStatusProviderPartial(sp any) {
+// markStatusProviderPartialForName records an incomplete read of the named
+// session. An empty name marks every session unknown.
+func markStatusProviderPartialForName(sp any, name string) {
 	if p, ok := sp.(*statusProvider); ok {
-		p.partial.Store(true)
+		p.markPartial(name)
 	}
+}
+
+func (p *statusProvider) markPartial(name string) {
+	p.partial.Store(true)
+	if name == "" {
+		p.unattributed.Store(true)
+		return
+	}
+	p.partialNames.Store(name, struct{}{})
 }
 
 func (p *statusProvider) StatusPartial() bool {
@@ -80,6 +91,8 @@ func newBoundedStatusProvider(base runtime.Provider) runtime.Provider {
 	return &statusProvider{base: base}
 }
 
+// boundedStatusCall runs fn against statusProviderCallTimeout. On timeout it
+// returns fallback and marks name partial; an empty name marks every session.
 func boundedStatusCall[T any](p *statusProvider, name string, fallback T, fn func() T) T {
 	if statusProviderCallTimeout <= 0 {
 		return fn()
@@ -92,10 +105,7 @@ func boundedStatusCall[T any](p *statusProvider, name string, fallback T, fn fun
 	case result := <-resultCh:
 		return result
 	case <-time.After(statusProviderCallTimeout):
-		p.partial.Store(true)
-		if name != "" {
-			p.partialNames.Store(name, true)
-		}
+		p.markPartial(name)
 		p.warnOnce.Do(statusProviderTimeoutWarning)
 		return fallback
 	}
@@ -216,8 +226,8 @@ func (p *statusProvider) Peek(name string, lines int) (string, error) {
 }
 
 func (p *statusProvider) ListRunning(prefix string) ([]string, error) {
-	// No single per-row name applies here (a prefix listing spans many
-	// sessions), so only the city-wide partial flag is set on timeout.
+	// A prefix listing spans many sessions, so a timeout here leaves every
+	// session's state unknown.
 	result := boundedStatusCall(p, "", struct {
 		value []string
 		err   error
