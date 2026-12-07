@@ -1178,12 +1178,13 @@ func ensureSupervisorRunning(stdout, stderr io.Writer) int {
 		return doSupervisorStart(stdout, stderr)
 	}
 	// A supervisor that already serves this home keeps serving it with or
-	// without a service file. Where a service manager can host one, fall
-	// through so the install below refreshes the unit on upgrades. Where
-	// none can — a foreground supervisor under a container init, or a shell
-	// without a user-systemd session — the install could only fail, and its
-	// error would tell the user to fix something that is not broken.
-	if supervisorAliveHook() != 0 && !supervisorServiceManagerAvailable() {
+	// without a service file. Where the platform's service manager is
+	// reachable, fall through so the install below refreshes the unit on
+	// upgrades. Where it is not — a foreground supervisor under a container
+	// init, or a shell without a user-systemd session — the install could
+	// only fail, and its error would tell the user to fix something that is
+	// not broken.
+	if supervisorAliveHook() != 0 && !supervisorServiceManagerReachable() {
 		return 0
 	}
 	// Always regenerate the service file so upgrades pick up template
@@ -1201,10 +1202,12 @@ func ensureSupervisorRunning(stdout, stderr io.Writer) int {
 	return waitForSupervisorReady(stderr)
 }
 
-// supervisorServiceManagerAvailable reports whether gc could install its
+// supervisorServiceManagerReachable reports whether gc could install its
 // own supervisor service on this host right now: a reachable per-user
-// systemd manager on Linux, launchd on macOS, nothing elsewhere.
-func supervisorServiceManagerAvailable() bool {
+// systemd manager on Linux, launchd on macOS, nothing elsewhere. Unlike
+// supervisorServiceManagerAvailable, which only asks whether the platform
+// has a service manager at all, this probes the Linux user manager.
+func supervisorServiceManagerReachable() bool {
 	switch supervisorRuntimeGOOS {
 	case "linux":
 		return supervisorSystemctlUserAvailable()
