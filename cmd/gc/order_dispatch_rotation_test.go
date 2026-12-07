@@ -92,3 +92,126 @@ func TestDispatchBudgetRotationReachesTheTailAcrossDispatcherRebuilds(t *testing
 		})
 	}
 }
+
+// rotationStubDispatcher is an orderDispatcher that is not the memory
+// dispatcher, standing in for a predecessor with no rotation to carry.
+type rotationStubDispatcher struct{}
+
+func (rotationStubDispatcher) dispatch(context.Context, string, time.Time) {}
+func (rotationStubDispatcher) drain(context.Context) bool                  { return true }
+
+func cursorOrder(name, rig string) orders.Order {
+	return orders.Order{Name: name, Rig: rig, Trigger: "cooldown", Interval: "30s", Exec: "true"}
+}
+
+func cursorOrders(names ...string) []orders.Order {
+	aa := make([]orders.Order, 0, len(names))
+	for _, name := range names {
+		aa = append(aa, cursorOrder(name, ""))
+	}
+	return aa
+}
+
+// firstAttemptAfterReplace installs a budget-1 dispatcher over next through
+// replaceOrderDispatcher (prev is whatever cr.od already holds) and reports
+// the one order its first pass fired.
+func firstAttemptAfterReplace(t *testing.T, cr *CityRuntime, next []orders.Order) string {
+	t.Helper()
+	store := beads.NewMemStore()
+	m := newRotationDispatcher(t, next, store, 1)
+	cr.replaceOrderDispatcher(m)
+	m.dispatch(context.Background(), t.TempDir(), time.Now())
+	drainOrderDispatch(t, m)
+	var fired []string
+	for _, a := range next {
+		if runCountFor(t, store, a.ScopedName()) > 0 {
+			fired = append(fired, a.ScopedName())
+		}
+	}
+	if len(fired) != 1 {
+		t.Fatalf("budget-1 pass fired %v, want exactly one order", fired)
+	}
+	return fired[0]
+}
+
+// TestReplaceOrderDispatcherCarriesDispatchCursor pins the resume point by the
+// order a replacement actually attempts first, not by a copied integer: the
+// next scoped order of the outgoing ring when it survives, else its first
+// surviving successor, else the new ring's start.
+func TestReplaceOrderDispatcherCarriesDispatchCursor(t *testing.T) {
+	scopedName := func(name, rig string) string {
+		a := cursorOrder(name, rig)
+		return a.ScopedName()
+	}
+	for _, tc := range []struct {
+		name   string
+		prev   []orders.Order
+		cursor int
+		next   []orders.Order
+		want   string
+	}{
+		{
+			name: "insertion before the cursor", prev: cursorOrders("a", "b", "c", "d"), cursor: 2,
+			next: cursorOrders("z", "a", "b", "c", "d"), want: "c",
+		},
+		{
+			name: "reordered ring", prev: cursorOrders("a", "b", "c", "d"), cursor: 2,
+			next: cursorOrders("d", "a", "c", "b"), want: "c",
+		},
+		{
+			name: "cursor order removed", prev: cursorOrders("a", "b", "c", "d"), cursor: 2,
+			next: cursorOrders("a", "b", "d"), want: "d",
+		},
+		{
+			name: "several removed successors", prev: cursorOrders("a", "b", "c", "d", "e"), cursor: 2,
+			next: cursorOrders("a", "b", "e"), want: "e",
+		},
+		{
+			name: "successor search wraps the outgoing ring", prev: cursorOrders("a", "b", "c", "d"), cursor: 3,
+			next: cursorOrders("c", "b"), want: "b",
+		},
+		{
+			name: "cursor beyond the ring is taken modulo its length", prev: cursorOrders("a", "b", "c", "d"), cursor: 6,
+			next: cursorOrders("z", "c", "a"), want: "c",
+		},
+		{
+			name:   "same local name on separate rigs keeps its scope",
+			prev:   []orders.Order{cursorOrder("x", "rig-a"), cursorOrder("x", "rig-b"), cursorOrder("y", "")},
+			cursor: 1,
+			next:   []orders.Order{cursorOrder("y", ""), cursorOrder("x", "rig-b"), cursorOrder("x", "rig-a")},
+			want:   scopedName("x", "rig-b"),
+		},
+		{
+			name: "disjoint ring falls back to its start", prev: cursorOrders("a", "b"), cursor: 1,
+			next: cursorOrders("p", "q"), want: "p",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := newRotationDispatcher(t, tc.prev, beads.NewMemStore(), 1)
+			prev.nextDispatchStart = tc.cursor
+			cr := &CityRuntime{od: prev}
+			if got := firstAttemptAfterReplace(t, cr, tc.next); got != tc.want {
+				t.Fatalf("first order attempted after replacement = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("empty outgoing ring falls back to the start", func(t *testing.T) {
+		cr := &CityRuntime{od: &memoryOrderDispatcher{nextDispatchStart: 3}}
+		if got := firstAttemptAfterReplace(t, cr, cursorOrders("p", "q")); got != "p" {
+			t.Fatalf("first order attempted = %q, want p", got)
+		}
+	})
+	t.Run("no predecessor starts at the head", func(t *testing.T) {
+		cr := &CityRuntime{}
+		if got := firstAttemptAfterReplace(t, cr, cursorOrders("p", "q")); got != "p" {
+			t.Fatalf("first order attempted = %q, want p", got)
+		}
+	})
+	t.Run("non-memory predecessor starts at the head", func(t *testing.T) {
+		cr := &CityRuntime{od: rotationStubDispatcher{}}
+		if got := firstAttemptAfterReplace(t, cr, cursorOrders("p", "q")); got != "p" {
+			t.Fatalf("first order attempted = %q, want p", got)
+		}
+	})
+}
