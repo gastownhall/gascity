@@ -374,7 +374,7 @@ func writeSyncFakeDoltPushTipUnmoved(t *testing.T, dir string) string {
 printf '%s\n' "$*" >> "` + logPath + `"
 case "$*" in
   *"SELECT name, url FROM dolt_remotes"*)
-    printf 'name,url\norigin,https://example.invalid/repo\n'
+    printf 'name,url\norigin,file:///example.invalid/repo\n'
     ;;
   *"CALL DOLT_FETCH("*)
     :
@@ -2173,7 +2173,7 @@ func TestSyncCLIPushReportsSuccessButRemoteTipUnmoved(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dbDir, ".dolt"), 0o755); err != nil {
 		t.Fatalf("mkdir db: %v", err)
 	}
-	remotes := `{"remotes":[{"name":"origin","url":"https://example.invalid/repo"}]}`
+	remotes := `{"remotes":[{"name":"origin","url":"file:///example.invalid/repo"}]}`
 	if err := os.WriteFile(filepath.Join(dbDir, ".dolt", "remotes.json"), []byte(remotes), 0o644); err != nil {
 		t.Fatalf("write remotes: %v", err)
 	}

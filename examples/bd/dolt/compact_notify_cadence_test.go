@@ -32,7 +32,7 @@ func TestCompactScriptStalePendingPushMarkerDoesNotRemailEveryCycle(t *testing.T
 
 	// Spend the one automatic retry the strand gate owes a stale marker; it
 	// fails again, so the marker survives and every later cycle is stranded.
-	retryOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	retryOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err != nil {
 		t.Fatalf("the one automatic retry should defer like any failed push: %v\n%s", err, retryOut)
 	}

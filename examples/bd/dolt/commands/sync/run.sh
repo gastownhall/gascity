@@ -418,7 +418,7 @@ find_remote_sql() {
 # `dolt sql` inside the database directory because no server is up in CLI
 # mode. Both stay under the metadata ceiling: a tip probe is a local read.
 branch_tip_sql() {
-  bt_out=$(dolt_sql "USE \`$1\`; $2") || return 1
+  bt_out=$(db_sql "$1" "$2") || return 1
   printf '%s\n' "$bt_out" | awk 'NR == 2 { gsub(/^"|"$/, ""); print; exit }'
 }
 

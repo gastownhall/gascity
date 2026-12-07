@@ -2693,7 +2693,7 @@ func TestCompactScriptBlocksStalePendingPushRetryAfterOneFailedAutomaticRetry(t 
 		t.Fatalf("failed automatic retry must preserve marker age, got created_at=%s", got)
 	}
 
-	thirdOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	thirdOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err == nil {
 		t.Fatalf("stale pending-push retry succeeded after its one automatic retry without manual review:\n%s", thirdOut)
 	}
@@ -2744,7 +2744,7 @@ func TestCompactScriptStalePendingPushMarkerAlertsDefaultMayorOnceAfterFailedAut
 	}
 	assertCompactStaleMarkerAlertedOnce(t, fixture, "mayor", pendingPush, "compact-pending-push", "pending_push marker is stale", 1)
 
-	fourthOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	fourthOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err == nil {
 		t.Fatalf("stranded marker must keep failing the run until an operator acts:\n%s", fourthOut)
 	}
@@ -2785,7 +2785,7 @@ func TestCompactScriptDryRunReportsStalePendingPushMarker(t *testing.T) {
 		t.Fatalf("dry-run must not consume the automatic retry (stat err=%v)", err)
 	}
 
-	secondOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	secondOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err != nil {
 		t.Fatalf("automatic retry should defer on push failure: %v\n%s", err, secondOut)
 	}
@@ -2793,7 +2793,7 @@ func TestCompactScriptDryRunReportsStalePendingPushMarker(t *testing.T) {
 		t.Fatalf("real run should record the consumed automatic retry: %v", err)
 	}
 
-	dryRunOut, err = fixture.run(t, "remote_success",
+	dryRunOut, err = fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1",
 		"GC_DOLT_COMPACT_THRESHOLD_COMMITS=500",
 		"GC_DOLT_COMPACT_DRY_RUN=1",
 	)

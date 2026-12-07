@@ -21,7 +21,7 @@ func compactPendingPushMarkerPath(fixture compactScriptFixture) string {
 // (after DOLT_PUSH, in the same run) and matches the local tip.
 func TestCompactScriptVerifiesRemoteTipAfterPush(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
-	out, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	out, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err != nil {
 		t.Fatalf("compact failed: %v\n%s", err, out)
 	}
@@ -56,7 +56,7 @@ func TestCompactScriptVerifiesRemoteTipAfterPush(t *testing.T) {
 // written, both hashes are logged, and the run fails.
 func TestCompactScriptKeepsPendingPushWhenPushReportsSuccessButRemoteTipDoesNotMove(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
-	out, err := fixture.run(t, "remote_push_tip_unmoved", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	out, err := fixture.run(t, "remote_push_tip_unmoved", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err == nil {
 		t.Fatalf("a push whose remote tip did not move must fail the run:\n%s", out)
 	}
@@ -101,14 +101,14 @@ func TestCompactScriptKeepsPendingPushWhenPushReportsSuccessButRemoteTipDoesNotM
 // drives a successful retry once the push really lands.
 func TestCompactScriptRetryKeepsPendingPushWhenRemoteTipDoesNotMove(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
-	firstOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	firstOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err != nil {
 		t.Fatalf("initial compact should defer the push: %v\n%s", err, firstOut)
 	}
 	marker := compactPendingPushMarkerPath(fixture)
 	createdAt := compactMarkerValue(t, marker, "created_at")
 
-	secondOut, err := fixture.run(t, "remote_push_tip_unmoved", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	secondOut, err := fixture.run(t, "remote_push_tip_unmoved", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err == nil {
 		t.Fatalf("retry whose remote tip did not move must fail the run:\n%s", secondOut)
 	}
@@ -120,7 +120,7 @@ func TestCompactScriptRetryKeepsPendingPushWhenRemoteTipDoesNotMove(t *testing.T
 		t.Fatalf("unverified retry must preserve marker age: before=%s after=%s", createdAt, got)
 	}
 
-	thirdOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	thirdOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err != nil {
 		t.Fatalf("retry should succeed once the push lands: %v\n%s", err, thirdOut)
 	}
@@ -165,7 +165,7 @@ func assertCompactStaleMarkerAlertedOnce(t *testing.T, fixture compactScriptFixt
 // lands is cleared together with its bookkeeping sidecar, and nobody is paged.
 func TestCompactScriptStalePendingPushMarkerGetsOneAutomaticRetry(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
-	firstOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	firstOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err != nil {
 		t.Fatalf("initial compact should defer the push: %v\n%s", err, firstOut)
 	}
@@ -173,7 +173,7 @@ func TestCompactScriptStalePendingPushMarkerGetsOneAutomaticRetry(t *testing.T) 
 	replaceCompactMarkerCreatedAt(t, marker, "1970-01-01T00:00:00Z")
 	resetCompactGCLog(t, fixture)
 
-	secondOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	secondOut, err := fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err != nil {
 		t.Fatalf("stale marker should get one automatic retry and self-heal: %v\n%s", err, secondOut)
 	}
@@ -198,7 +198,7 @@ func TestCompactScriptStalePendingPushMarkerGetsOneAutomaticRetry(t *testing.T) 
 // more automatic retry, which lands and clears everything.
 func TestCompactScriptStalePendingPushEscalatesOnceThenResetsWhenSidecarRemoved(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
-	firstOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	firstOut, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err != nil {
 		t.Fatalf("initial compact should defer the push: %v\n%s", err, firstOut)
 	}
@@ -208,7 +208,7 @@ func TestCompactScriptStalePendingPushEscalatesOnceThenResetsWhenSidecarRemoved(
 	resetCompactGCLog(t, fixture)
 
 	// Cycle 1 past the gate: the one automatic retry, which fails again.
-	out, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	out, err := fixture.run(t, "remote_push_failure", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err != nil {
 		t.Fatalf("automatic retry should defer on push failure: %v\n%s", err, out)
 	}
@@ -220,20 +220,21 @@ func TestCompactScriptStalePendingPushEscalatesOnceThenResetsWhenSidecarRemoved(
 	}
 
 	// Cycle 2: escalate exactly once.
-	out, err = fixture.run(t, "remote_success", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	out, err = fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err == nil {
 		t.Fatalf("stranded marker must fail the run:\n%s", out)
 	}
 	assertCompactStaleMarkerAlertedOnce(t, fixture, "mayor", marker, "compact-pending-push", "pending_push marker is stale", 1)
-	if got := compactMarkerValue(t, marker, "notify_count"); got != "1" {
-		t.Fatalf("marker should record the single escalation, got notify_count=%q", got)
+	notifyState := filepath.Join(fixture.cityPath, ".gc", "runtime", "packs", "dolt", "compact-notify-state", "compact-pending-push", "beads")
+	if got := compactMarkerValue(t, notifyState, "notify_count"); got != "1" {
+		t.Fatalf("notify state should record the single escalation, got notify_count=%q", got)
 	}
-	if got := compactMarkerValue(t, marker, "last_notified_reason"); got != "pending_push marker is stale" {
-		t.Fatalf("marker should record the escalated reason, got %q", got)
+	if got := compactMarkerValue(t, notifyState, "last_notified_reason"); got != "pending_push marker is stale" {
+		t.Fatalf("notify state should record the escalated reason, got %q", got)
 	}
 
 	// Cycle 3: silent.
-	out, err = fixture.run(t, "remote_success", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	out, err = fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err == nil {
 		t.Fatalf("stranded marker must keep failing the run:\n%s", out)
 	}
@@ -253,7 +254,7 @@ func TestCompactScriptStalePendingPushEscalatesOnceThenResetsWhenSidecarRemoved(
 	if err := os.Remove(sidecar); err != nil {
 		t.Fatalf("remove sidecar: %v", err)
 	}
-	out, err = fixture.run(t, "remote_success", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	out, err = fixture.run(t, "remote_success", "GC_DOLT_COMPACT_ALLOW_FEDERATED=1", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
 	if err != nil {
 		t.Fatalf("removing the sidecar should grant another automatic retry: %v\n%s", err, out)
 	}
