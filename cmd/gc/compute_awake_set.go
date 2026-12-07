@@ -163,7 +163,7 @@ type AwakeWorkBead struct {
 	// WakeBackoffUntil suppresses this bead's awake demand until the given
 	// time, mirroring AwakeSessionBead.QuarantinedUntil. Zero means no
 	// backoff is in effect. Set by agent judgment (bd update
-	// --set-metadata backoff_until=...) when a bead is externally blocked
+	// --set-metadata gc.backoff_until=...) when a bead is externally blocked
 	// and re-verification found no state change; invalidated by the bridge
 	// the moment a genuine external update is observed. See ga-7fldxz.2.
 	WakeBackoffUntil time.Time
