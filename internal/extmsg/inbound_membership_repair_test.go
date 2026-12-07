@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 )
 
 // These tests pin the hq-ar4 recurrence: a conversation whose binding is
@@ -16,7 +17,7 @@ import (
 func TestHandleInboundNormalizedRepairsMissingAgentBindingMembership(t *testing.T) {
 	freezeTestClock(t)
 	store := beads.NewMemStore()
-	fabric := NewServices(store)
+	fabric := NewServices(beadstest.Mail(store), beadstest.Sessions(store))
 	ref := testConversationRef()
 
 	if _, err := fabric.Bindings.Bind(context.Background(), testControllerCaller(), BindInput{
@@ -72,7 +73,7 @@ func TestHandleInboundNormalizedRepairsMissingAgentBindingMembership(t *testing.
 func TestHandleInboundNormalizedRepairsMissingSessionBindingMembership(t *testing.T) {
 	freezeTestClock(t)
 	store := beads.NewMemStore()
-	fabric := NewServices(store)
+	fabric := NewServices(beadstest.Mail(store), beadstest.Sessions(store))
 	ref := testConversationRef()
 
 	if _, err := fabric.Bindings.Bind(context.Background(), testControllerCaller(), BindInput{
@@ -120,7 +121,7 @@ func TestHandleInboundNormalizedRepairsMissingSessionBindingMembership(t *testin
 func TestHandleInboundNormalizedLeavesIntactMembershipAlone(t *testing.T) {
 	freezeTestClock(t)
 	store := beads.NewMemStore()
-	fabric := NewServices(store)
+	fabric := NewServices(beadstest.Mail(store), beadstest.Sessions(store))
 	ref := testConversationRef()
 
 	if _, err := fabric.Bindings.Bind(context.Background(), testControllerCaller(), BindInput{

@@ -155,7 +155,7 @@ func (s *Server) extmsgNotifyMembers(
 		// with no bound/participating sessions, but when it happens on a bound
 		// conversation it is the hq-ar4 black hole — make it observable either
 		// way instead of returning in silence.
-		log.Printf("extmsg: no transcript members for %s/%s — nobody notified (actor=%q)", conv.Provider, conv.ConversationID, b.ActorDisplay)
+		log.Printf("extmsg: no transcript members for %s/%s — nobody notified (actor=%q)", conv.Provider, conv.ConversationID, actorDisplayName)
 		return
 	}
 
