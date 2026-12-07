@@ -2464,6 +2464,10 @@
           "type": "integer",
           "description": "MaxDispatchesPerTick caps how many clock-driven orders (cooldown, cron\nand event triggers) the supervisor dispatches per orders-lane pass, in\na rotation that resumes where the previous pass stopped. The key keeps\nits historical name from when order dispatch ran once per controller\ntick. Unset keeps the built-in default of 4; set to 1 to drain overdue\ncooldown orders one per pass at cold start instead of firing several\nconcurrent goroutines at once. Condition-triggered orders are outside\nthis budget: a passing check means work is pending right now, so they\ndispatch on the pass that observes it. The open-tracking and open-work\ngates still run for them (unless the order sets no_work_gate), but\nthose gates are keyed per order and only hold back a redispatch of an\norder whose previous run is still moving, so they do not bound the pass\nas a whole: a pass launches at most this budget plus one dispatch per\ncondition order whose check passed on that pass. That second term grows\nwith how many condition orders a city defines, not with this setting,\nand at cold start, before any tracking bead exists, neither gate holds\na simultaneously-due set back."
         },
+        "strict_pool_route_visibility": {
+          "type": "boolean",
+          "description": "StrictPoolRouteVisibility makes the controller fail a pool order whose\nformula root is a molecule container (not Ready-visible work) when the\ntarget pool scales from zero (min_active_sessions = 0). Such a pool\nnever wakes for the wisp, so instead of logging a warning and leaving\nthe work stranded, the dispatch records order.failed and marks the\ntracking bead wisp-failed. Pools with a session floor keep the warning\nonly. Default false: the warning is logged and dispatch continues."
+        },
         "overrides": {
           "items": {
             "$ref": "#/$defs/OrderOverride"

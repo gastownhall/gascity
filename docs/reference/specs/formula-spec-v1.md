@@ -817,6 +817,13 @@ Order dispatch applies the same predicate but only warns for pool orders:
 warning: pool order "<order>" uses formula "<name>" whose root is a molecule container, not Ready-visible work; scale-from-zero pools will not wake for this wisp. Convert the formula to phase="vapor"/root-only or formulas v2 before routing it to a pool.
 ```
 
+A city can opt in to failing these dispatches instead with
+`[orders] strict_pool_route_visibility = true`. When the target pool scales
+from zero (`min_active_sessions = 0`), the orchestrator then records
+`order.failed` and marks the order's tracking bead `wisp-failed` rather than
+creating work the pool will never wake for. Pools with a session floor keep
+the warning only, and `gc order run` always warns.
+
 Root-only v1 wisps (`phase = "vapor"` without `pour`) pass the predicate:
 the root bead is itself Ready-visible work and may be routed to pools.
 

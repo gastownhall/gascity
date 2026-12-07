@@ -431,9 +431,7 @@ description = "Do the cleanup."
 	}
 }
 
-func TestOrderDispatchPoolLegacyFormulaFailsFastWhenScaleFromZeroRootIsNotReadyVisible(t *testing.T) {
-	formulaDir := t.TempDir()
-	writeFile(t, filepath.Join(formulaDir, "mol-legacy-cleanup.toml"), `
+const legacyPoolOrderFormula = `
 formula = "mol-legacy-cleanup"
 version = 1
 
@@ -441,19 +439,37 @@ version = 1
 id = "work"
 title = "Do legacy cleanup"
 description = "Do the cleanup."
-`)
+`
+
+const rootOnlyPoolOrderFormula = `
+formula = "root-only-cleanup"
+version = 1
+phase = "vapor"
+
+[[steps]]
+id = "work"
+title = "Do root-only cleanup"
+description = "Do the cleanup."
+`
+
+// dispatchPoolOrderForRouteVisibility dispatches one cooldown order for
+// formulaName (defined by formulaTOML) to a "dog" pool with the given session
+// floor, with [orders] strict_pool_route_visibility set to strict.
+func dispatchPoolOrderForRouteVisibility(t *testing.T, orderName, formulaName, formulaTOML string, minActive int, strict bool) (*beads.MemStore, *memRecorder, *bytes.Buffer) {
+	t.Helper()
+	formulaDir := t.TempDir()
+	writeFile(t, filepath.Join(formulaDir, formulaName+".toml"), formulaTOML)
 	store := beads.NewMemStore()
-	var rec memRecorder
-	var stderr bytes.Buffer
-	minZero := 0
+	rec := &memRecorder{}
+	stderr := &bytes.Buffer{}
 	maxOne := 1
 
 	m := &memoryOrderDispatcher{
 		aa: []orders.Order{{
-			Name:         "legacy-cleanup",
+			Name:         orderName,
 			Trigger:      "cooldown",
 			Interval:     "5m",
-			Formula:      "mol-legacy-cleanup",
+			Formula:      formulaName,
 			Pool:         "dog",
 			FormulaLayer: formulaDir,
 		}},
@@ -461,17 +477,25 @@ description = "Do the cleanup."
 			return store, nil
 		},
 		execRun: shellExecRunner,
-		rec:     &rec,
-		stderr:  &stderr,
-		cfg: &config.City{Agents: []config.Agent{{
-			Name:              "dog",
-			MinActiveSessions: &minZero,
-			MaxActiveSessions: &maxOne,
-		}}},
+		rec:     rec,
+		stderr:  stderr,
+		cfg: &config.City{
+			Orders: config.OrdersConfig{StrictPoolRouteVisibility: strict},
+			Agents: []config.Agent{{
+				Name:              "dog",
+				MinActiveSessions: &minActive,
+				MaxActiveSessions: &maxOne,
+			}},
+		},
 	}
 
 	m.dispatch(context.Background(), t.TempDir(), time.Now())
 	m.drain(context.Background())
+	return store, rec, stderr
+}
+
+func TestOrderDispatchPoolLegacyFormulaFailsFastWhenStrictScaleFromZeroRootIsNotReadyVisible(t *testing.T) {
+	store, rec, _ := dispatchPoolOrderForRouteVisibility(t, "legacy-cleanup", "mol-legacy-cleanup", legacyPoolOrderFormula, 0, true)
 
 	if !rec.hasType(events.OrderFailed) {
 		t.Fatal("missing order.failed event for scale-from-zero pool route visibility failure")
@@ -488,47 +512,23 @@ description = "Do the cleanup."
 	}
 }
 
-func TestOrderDispatchPoolLegacyFormulaStillWarnsWhenFloorPoolRootIsNotReadyVisible(t *testing.T) {
-	formulaDir := t.TempDir()
-	writeFile(t, filepath.Join(formulaDir, "mol-legacy-cleanup.toml"), `
-formula = "mol-legacy-cleanup"
-version = 1
+func TestOrderDispatchPoolLegacyFormulaOnlyWarnsForScaleFromZeroPoolByDefault(t *testing.T) {
+	store, rec, stderr := dispatchPoolOrderForRouteVisibility(t, "legacy-cleanup", "mol-legacy-cleanup", legacyPoolOrderFormula, 0, false)
 
-[[steps]]
-id = "work"
-title = "Do legacy cleanup"
-description = "Do the cleanup."
-`)
-	store := beads.NewMemStore()
-	var rec memRecorder
-	var stderr bytes.Buffer
-	minOne := 1
-	maxOne := 1
-
-	m := &memoryOrderDispatcher{
-		aa: []orders.Order{{
-			Name:         "legacy-cleanup",
-			Trigger:      "cooldown",
-			Interval:     "5m",
-			Formula:      "mol-legacy-cleanup",
-			Pool:         "dog",
-			FormulaLayer: formulaDir,
-		}},
-		storeFn: func(_ execStoreTarget) (beads.Store, error) {
-			return store, nil
-		},
-		execRun: shellExecRunner,
-		rec:     &rec,
-		stderr:  &stderr,
-		cfg: &config.City{Agents: []config.Agent{{
-			Name:              "dog",
-			MinActiveSessions: &minOne,
-			MaxActiveSessions: &maxOne,
-		}}},
+	if rec.hasType(events.OrderFailed) {
+		t.Fatal("unexpected order.failed event without strict_pool_route_visibility")
 	}
+	if !strings.Contains(stderr.String(), "scale-from-zero pools will not wake") {
+		t.Fatalf("stderr = %q, want pool visibility warning", stderr.String())
+	}
+	work := workBeadByOrderLabel(t, store, "order-run:legacy-cleanup")
+	if work.Type != "molecule" {
+		t.Fatalf("legacy root Type = %q, want molecule", work.Type)
+	}
+}
 
-	m.dispatch(context.Background(), t.TempDir(), time.Now())
-	m.drain(context.Background())
+func TestOrderDispatchPoolLegacyFormulaStillWarnsWhenStrictFloorPoolRootIsNotReadyVisible(t *testing.T) {
+	store, rec, stderr := dispatchPoolOrderForRouteVisibility(t, "legacy-cleanup", "mol-legacy-cleanup", legacyPoolOrderFormula, 1, true)
 
 	if rec.hasType(events.OrderFailed) {
 		t.Fatal("unexpected order.failed event for floor pool route visibility warning")
@@ -542,48 +542,8 @@ description = "Do the cleanup."
 	}
 }
 
-func TestOrderDispatchPoolRootOnlyFormulaDoesNotWarnOrFailForScaleFromZeroPool(t *testing.T) {
-	formulaDir := t.TempDir()
-	writeFile(t, filepath.Join(formulaDir, "root-only-cleanup.toml"), `
-formula = "root-only-cleanup"
-version = 1
-phase = "vapor"
-
-[[steps]]
-id = "work"
-title = "Do root-only cleanup"
-description = "Do the cleanup."
-`)
-	store := beads.NewMemStore()
-	var rec memRecorder
-	var stderr bytes.Buffer
-	minZero := 0
-	maxOne := 1
-
-	m := &memoryOrderDispatcher{
-		aa: []orders.Order{{
-			Name:         "root-only-cleanup",
-			Trigger:      "cooldown",
-			Interval:     "5m",
-			Formula:      "root-only-cleanup",
-			Pool:         "dog",
-			FormulaLayer: formulaDir,
-		}},
-		storeFn: func(_ execStoreTarget) (beads.Store, error) {
-			return store, nil
-		},
-		execRun: shellExecRunner,
-		rec:     &rec,
-		stderr:  &stderr,
-		cfg: &config.City{Agents: []config.Agent{{
-			Name:              "dog",
-			MinActiveSessions: &minZero,
-			MaxActiveSessions: &maxOne,
-		}}},
-	}
-
-	m.dispatch(context.Background(), t.TempDir(), time.Now())
-	m.drain(context.Background())
+func TestOrderDispatchPoolRootOnlyFormulaDoesNotWarnOrFailForStrictScaleFromZeroPool(t *testing.T) {
+	store, rec, stderr := dispatchPoolOrderForRouteVisibility(t, "root-only-cleanup", "root-only-cleanup", rootOnlyPoolOrderFormula, 0, true)
 
 	if rec.hasType(events.OrderFailed) {
 		t.Fatal("unexpected order.failed event for Ready-visible formula")

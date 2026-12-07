@@ -2433,8 +2433,12 @@ func poolOrderRouteVisibilityWarning(a orders.Order, recipe *formula.Recipe) str
 	return fmt.Sprintf("warning: pool order %q uses formula %q whose root is a molecule container, not Ready-visible work; scale-from-zero pools will not wake for this wisp. Convert the formula to phase=\"vapor\"/root-only or formulas v2 before routing it to a pool.", a.ScopedName(), a.Formula)
 }
 
+// poolOrderRouteVisibilityFailFast reports whether a pool order whose root is
+// not Ready-visible must fail instead of warning. It applies only when the
+// city opts in with [orders] strict_pool_route_visibility and the target pool
+// scales from zero, because such a pool never wakes for the wisp.
 func poolOrderRouteVisibilityFailFast(a orders.Order, recipe *formula.Recipe, cfg *config.City) bool {
-	if poolOrderRouteVisibilityWarning(a, recipe) == "" || cfg == nil {
+	if cfg == nil || !cfg.Orders.StrictPoolRouteVisibility || poolOrderRouteVisibilityWarning(a, recipe) == "" {
 		return false
 	}
 	qualified, err := qualifyOrderPool(a, cfg)
