@@ -58,9 +58,10 @@ const mysqlUnknownDatabaseErrno = 1049
 // empty, and nothing in `gc doctor` caught it. RigStoreBindingCheck always
 // queries the resolved database directly, regardless of endpoint origin.
 type RigStoreBindingCheck struct {
-	cityPath string
-	rig      config.Rig
-	skip     bool
+	cityPath    string
+	rig         config.Rig
+	skip        bool
+	archiveRepo string
 }
 
 // NewRigStoreBindingCheck creates a per-rig store-binding check. skip
@@ -70,6 +71,15 @@ type RigStoreBindingCheck struct {
 // disabled.
 func NewRigStoreBindingCheck(cityPath string, rig config.Rig, skip bool) *RigStoreBindingCheck {
 	return &RigStoreBindingCheck{cityPath: cityPath, rig: rig, skip: skip}
+}
+
+// WithArchiveRepo sets the JSONL archive repository the core exporter
+// writes to (<archiveRepo>/<database>/issues.jsonl). When set and the
+// rig's archive file exists, it is preferred over the legacy
+// .beads-jsonl-export/<rig>/ baseline.
+func (c *RigStoreBindingCheck) WithArchiveRepo(p string) *RigStoreBindingCheck {
+	c.archiveRepo = p
+	return c
 }
 
 // Name returns the check identifier ("rig:<name>:store-binding").
@@ -98,12 +108,41 @@ func (c *RigStoreBindingCheck) Run(_ *CheckContext) *CheckResult {
 		return pending
 	}
 
-	target, err := contract.ResolveDoltConnectionTarget(fsys.OSFS{}, c.cityPath, rigPath)
+	target, done := c.resolveTarget(r, rigPath)
+	if done {
+		return r
+	}
+	return c.probe(r, rigPath, target)
+}
+
+// resolveTarget validates the rig's endpoint configuration and resolves its
+// Dolt connection target. It reports done=true when r already holds the
+// final result (an error, or a reason the store cannot be probed here).
+func (c *RigStoreBindingCheck) resolveTarget(r *CheckResult, rigPath string) (contract.DoltConnectionTarget, bool) {
+	if err := contract.ValidateInheritedCityEndpointMirror(fsys.OSFS{}, c.cityPath, rigPath); err != nil {
+		r.Status = StatusError
+		r.Message = fmt.Sprintf("inherited city endpoint drift: %v", err)
+		r.FixHint = "reconcile the inherited city endpoint mirror"
+		return contract.DoltConnectionTarget{}, true
+	}
+	explicit, err := contract.ScopeUsesExplicitEndpoint(fsys.OSFS{}, c.cityPath, rigPath)
 	if err != nil {
 		r.Status = StatusError
 		r.Message = fmt.Sprintf("rig %q: resolve dolt target: %v", c.rig.Name, err)
 		r.FixHint = "reconcile the canonical external Dolt endpoint"
-		return r
+		return contract.DoltConnectionTarget{}, true
+	}
+	target, err := contract.ResolveDoltConnectionTarget(fsys.OSFS{}, c.cityPath, rigPath)
+	if err != nil {
+		if !explicit && contract.IsManagedRuntimeUnavailable(err) {
+			r.Status = StatusOK
+			r.Message = "not checked (city dolt runtime not running)"
+			return target, true
+		}
+		r.Status = StatusError
+		r.Message = fmt.Sprintf("rig %q: resolve dolt target: %v", c.rig.Name, err)
+		r.FixHint = "reconcile the canonical external Dolt endpoint"
+		return target, true
 	}
 	// A bd-owned local proxied store has no gc-resolvable SQL endpoint: bd
 	// starts the proxy and its Dolt child, and the target carries no port.
@@ -111,20 +150,37 @@ func (c *RigStoreBindingCheck) Run(_ *CheckContext) *CheckResult {
 	if targetIsProviderOwnedProxied(target) {
 		r.Status = StatusOK
 		r.Message = "not required (bd backend=dolt proxied-server)"
-		return r
+		return target, true
 	}
+	return target, false
+}
 
-	portNum, err := strconv.Atoi(strings.TrimSpace(target.Port))
+// rigStoreBindingEndpoint returns the network, address and numeric port
+// (0 for a Unix socket) used to reach target.
+func rigStoreBindingEndpoint(target contract.DoltConnectionTarget) (network, addr string, port int, err error) {
+	if socket := strings.TrimSpace(target.Socket); socket != "" {
+		return "unix", socket, 0, nil
+	}
+	port, err = strconv.Atoi(strings.TrimSpace(target.Port))
+	if err != nil {
+		return "", "", 0, fmt.Errorf("invalid dolt port %q: %w", target.Port, err)
+	}
+	return "tcp", net.JoinHostPort(target.Host, target.Port), port, nil
+}
+
+// probe connects to the resolved target, reads the live store's issue
+// count and freshness, and compares them to the export baseline.
+func (c *RigStoreBindingCheck) probe(r *CheckResult, rigPath string, target contract.DoltConnectionTarget) *CheckResult {
+	network, addr, portNum, err := rigStoreBindingEndpoint(target)
 	if err != nil {
 		r.Status = StatusError
-		r.Message = fmt.Sprintf("rig %q: invalid dolt port %q: %v", c.rig.Name, target.Port, err)
+		r.Message = fmt.Sprintf("rig %q: %v", c.rig.Name, err)
 		return r
 	}
 	authScope := doltauth.AuthScopeRoot(c.cityPath, rigPath, target)
 	auth := doltauth.Resolve(authScope, target.User, target.Host, portNum)
-	addr := net.JoinHostPort(target.Host, target.Port)
 
-	db, err := openRigStoreBindingConn(target.Host, target.Port, auth.User, auth.Password, target.Database)
+	db, err := openRigStoreBindingConn(network, addr, auth.User, auth.Password, target.Database)
 	if err != nil {
 		r.Status = StatusError
 		r.Message = fmt.Sprintf("rig %q: open dolt connection to %s: %v", c.rig.Name, addr, err)
@@ -158,7 +214,13 @@ func (c *RigStoreBindingCheck) Run(_ *CheckContext) *CheckResult {
 		return r
 	}
 
-	exportPath, err := latestAcceptedRigExport(c.cityPath, c.rig.Name)
+	return c.compareToBaseline(r, target.Database, addr, liveCount, liveNewest)
+}
+
+// compareToBaseline compares the live store's issue count and newest
+// created_at against the rig's export baseline, if one exists.
+func (c *RigStoreBindingCheck) compareToBaseline(r *CheckResult, database, addr string, liveCount int, liveNewest sql.NullTime) *CheckResult {
+	exportPath, err := c.resolveExportBaseline(database)
 	if err != nil {
 		r.Status = StatusError
 		r.Message = fmt.Sprintf("rig %q: read export baseline: %v", c.rig.Name, err)
@@ -166,7 +228,20 @@ func (c *RigStoreBindingCheck) Run(_ *CheckContext) *CheckResult {
 	}
 	if exportPath == "" {
 		r.Status = StatusOK
-		r.Message = fmt.Sprintf("rig %q: database %q on %s has %d issues (no export baseline to compare)", c.rig.Name, target.Database, addr, liveCount)
+		r.Message = fmt.Sprintf("rig %q: database %q on %s has %d issues (no export baseline to compare)", c.rig.Name, database, addr, liveCount)
+		return r
+	}
+
+	legacy, err := rigExportIsLegacyRows(exportPath)
+	if err != nil {
+		r.Status = StatusError
+		r.Message = fmt.Sprintf("rig %q: read export baseline %s: %v", c.rig.Name, exportPath, err)
+		return r
+	}
+	if legacy {
+		r.Status = StatusOK
+		r.Message = fmt.Sprintf("rig %q: database %q on %s has %d issues", c.rig.Name, database, addr, liveCount)
+		r.Details = append(r.Details, fmt.Sprintf("export baseline %s uses the legacy {\"rows\":[...]} format; comparison skipped", exportPath))
 		return r
 	}
 
@@ -176,29 +251,85 @@ func (c *RigStoreBindingCheck) Run(_ *CheckContext) *CheckResult {
 		r.Message = fmt.Sprintf("rig %q: read export baseline %s: %v", c.rig.Name, exportPath, err)
 		return r
 	}
-	r.Details = append(r.Details, fmt.Sprintf("export baseline: %s (%d issues)", filepath.Base(exportPath), stats.lines))
+	r.Details = append(r.Details, fmt.Sprintf("export baseline: %s (%d issues)", exportPath, stats.lines))
 
 	if rigStoreCollapsed(liveCount, stats.lines) {
 		r.Status = StatusError
 		if liveCount == 0 {
-			r.Message = fmt.Sprintf("rig %q: database %q on %s has an empty issues table but the last accepted export (%s) has %d issues", c.rig.Name, target.Database, addr, filepath.Base(exportPath), stats.lines)
+			r.Message = fmt.Sprintf("rig %q: database %q on %s has an empty issues table but the last accepted export (%s) has %d issues", c.rig.Name, database, addr, filepath.Base(exportPath), stats.lines)
 		} else {
-			r.Message = fmt.Sprintf("rig %q: database %q on %s has %d issues, below %d%% of the last accepted export's %d (%s)", c.rig.Name, target.Database, addr, liveCount, rigStoreBindingMinRetentionPct, stats.lines, filepath.Base(exportPath))
+			r.Message = fmt.Sprintf("rig %q: database %q on %s has %d issues, below %d%% of the last accepted export's %d (%s)", c.rig.Name, database, addr, liveCount, rigStoreBindingMinRetentionPct, stats.lines, filepath.Base(exportPath))
 		}
 		r.FixHint = "restore the database from backup or investigate the store collapse before trusting doctor OK"
 		return r
 	}
 
-	if !stats.newest.IsZero() && !liveNewest.Time.After(stats.newest) {
+	if rigStoreFrozen(liveNewest, stats.newest) {
 		r.Status = StatusWarning
-		r.Message = fmt.Sprintf("rig %q: database %q on %s has not advanced past the last accepted export (%s, newest %s); live store looks frozen", c.rig.Name, target.Database, addr, filepath.Base(exportPath), stats.newest.Format(time.RFC3339))
+		r.Message = fmt.Sprintf("rig %q: database %q on %s has fallen behind the last accepted export (%s, newest %s); live store looks frozen", c.rig.Name, database, addr, filepath.Base(exportPath), stats.newest.Format(time.RFC3339))
 		r.FixHint = "confirm writes are actually reaching this rig's live store, not silently landing elsewhere"
 		return r
 	}
 
 	r.Status = StatusOK
-	r.Message = fmt.Sprintf("rig %q: database %q on %s has %d issues (export baseline %d)", c.rig.Name, target.Database, addr, liveCount, stats.lines)
+	r.Message = fmt.Sprintf("rig %q: database %q on %s has %d issues (export baseline %d)", c.rig.Name, database, addr, liveCount, stats.lines)
 	return r
+}
+
+// rigStoreFrozen reports whether the live store's newest created_at is
+// older than the export baseline's newest, compared at second precision
+// (Dolt DATETIME has no sub-second part). Equal times are healthy: a quiet
+// rig just after an export has exactly the export's newest row.
+func rigStoreFrozen(liveNewest sql.NullTime, exportNewest time.Time) bool {
+	if exportNewest.IsZero() {
+		return false
+	}
+	if !liveNewest.Valid {
+		return true
+	}
+	return liveNewest.Time.Truncate(time.Second).Before(exportNewest.Truncate(time.Second))
+}
+
+// resolveExportBaseline returns the export file to compare the live store
+// against: the core exporter's <archiveRepo>/<database>/issues.jsonl when
+// it exists, else the legacy .beads-jsonl-export/<rig>/ lookup.
+func (c *RigStoreBindingCheck) resolveExportBaseline(database string) (string, error) {
+	if c.archiveRepo != "" && strings.TrimSpace(database) != "" {
+		p := filepath.Join(c.archiveRepo, database, "issues.jsonl")
+		info, err := os.Stat(p)
+		switch {
+		case err == nil && !info.IsDir():
+			return p, nil
+		case err != nil && !errors.Is(err, fs.ErrNotExist):
+			return "", err
+		}
+	}
+	return latestAcceptedRigExport(c.cityPath, c.rig.Name)
+}
+
+// rigExportIsLegacyRows reports whether path holds the legacy
+// {"rows":[...]} export format, whose first non-blank line starts with
+// {"rows". That format carries no per-issue lines to count.
+func rigExportIsLegacyRows(path string) (bool, error) {
+	f, err := os.Open(path) //nolint:gosec // path is derived from the city's own export directory
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		return bytes.HasPrefix(line, []byte(`{"rows"`)), nil
+	}
+	if err := scanner.Err(); err != nil && !errors.Is(err, bufio.ErrTooLong) {
+		return false, err
+	}
+	return false, nil
 }
 
 // rigStoreCollapsed reports whether a live issue count has collapsed
@@ -243,16 +374,17 @@ func (c *RigStoreBindingCheck) CanFix() bool { return false }
 func (c *RigStoreBindingCheck) Fix(_ *CheckContext) error { return nil }
 
 // openRigStoreBindingConn opens a lazy (unconnected) *sql.DB against a
-// Dolt sql-server endpoint. The caller must Ping to force connection.
-func openRigStoreBindingConn(host, port, user, password, database string) (*sql.DB, error) {
+// Dolt sql-server endpoint; network is "tcp" or "unix". The caller must
+// Ping to force connection.
+func openRigStoreBindingConn(network, addr, user, password, database string) (*sql.DB, error) {
 	cfg := mysql.NewConfig()
 	cfg.User = strings.TrimSpace(user)
 	if cfg.User == "" {
 		cfg.User = "root"
 	}
 	cfg.Passwd = password
-	cfg.Net = "tcp"
-	cfg.Addr = net.JoinHostPort(host, port)
+	cfg.Net = network
+	cfg.Addr = addr
 	cfg.DBName = database
 	cfg.Timeout = rigStoreBindingQueryTimeout
 	cfg.ReadTimeout = rigStoreBindingQueryTimeout
@@ -303,7 +435,9 @@ func latestAcceptedRigExport(cityPath, rigName string) (string, error) {
 }
 
 // readRigExportStats counts issue lines and finds the newest created_at in
-// a JSONL export.
+// a JSONL export. Records whose _type is set to anything other than
+// "issue" (for example memory records) are skipped, matching the
+// exporter's own (._type // "issue") == "issue" count.
 func readRigExportStats(path string) (rigExportStats, error) {
 	f, err := os.Open(path) //nolint:gosec // path is derived from the city's own export directory
 	if err != nil {
@@ -319,11 +453,16 @@ func readRigExportStats(path string) (rigExportStats, error) {
 		if len(line) == 0 {
 			continue
 		}
-		stats.lines++
 		var rec struct {
+			Type      string `json:"_type"`
 			CreatedAt string `json:"created_at"`
 		}
-		if err := json.Unmarshal(line, &rec); err == nil && rec.CreatedAt != "" {
+		decodeErr := json.Unmarshal(line, &rec)
+		if decodeErr == nil && rec.Type != "" && rec.Type != "issue" {
+			continue
+		}
+		stats.lines++
+		if decodeErr == nil && rec.CreatedAt != "" {
 			if t, err := time.Parse(time.RFC3339, rec.CreatedAt); err == nil && t.After(stats.newest) {
 				stats.newest = t
 			}
