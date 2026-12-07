@@ -9492,7 +9492,7 @@ func TestReconcileSessionBeads_ConvergesPendingCreateWhenRuntimeMatchesBead(t *t
 }
 
 func TestReconcileSessionBeads_PendingCreateBypassesSessionSleepSuppression(t *testing.T) {
-	env := newReconcilerTestEnv()
+	env := newReconcilerTestEnv(t)
 	env.cfg = &config.City{
 		Workspace: config.Workspace{Name: "test-city"},
 		SessionSleep: config.SessionSleepConfig{
