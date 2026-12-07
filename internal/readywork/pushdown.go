@@ -36,8 +36,9 @@ import (
 //     the Go string comparison for a stored JSON string; for a value that is a
 //     JSON literal (true, 42, null, an object) the two can disagree, and a key
 //     outside the grammar is refused by the backend rather than matched.
-//   - --exclude-type (bd expands type aliases), --exclude-label (bd normalizes
-//     labels) and bare-key --metadata-field are never pushed.
+//   - --exclude-type (bd expands type aliases), --exclude-label, --label and
+//     --label-any (bd normalizes labels) and bare-key --metadata-field are
+//     never pushed.
 //
 // # The limit is pushed only where it is the same top N
 //

@@ -62,6 +62,12 @@ type Query struct {
 	ExcludeTypes []string
 	// ExcludeLabels drops beads carrying any of these labels.
 	ExcludeLabels []string
+	// Labels keeps only beads carrying ALL of these labels, as
+	// `bd ready --label` matches.
+	Labels []string
+	// LabelsAny keeps only beads carrying AT LEAST ONE of these labels, as
+	// `bd ready --label-any` matches. Empty keeps every bead.
+	LabelsAny []string
 	// Sort is "" for the canonical ready order (priority, created_at, id),
 	// SortOldest, or SortNewest.
 	Sort string
@@ -83,6 +89,8 @@ type compiled struct {
 	assignee      string
 	excludeTypes  map[string]bool
 	excludeLabels []string
+	labels        []string
+	labelsAny     []string
 	metadata      []metadataFieldFilter
 	status        string
 	sort          string
@@ -125,16 +133,27 @@ func compile(q Query) (compiled, error) {
 			c.excludeTypes[t] = true
 		}
 	}
-	for _, label := range q.ExcludeLabels {
-		if label = strings.TrimSpace(label); label != "" {
-			c.excludeLabels = append(c.excludeLabels, label)
-		}
-	}
+	c.excludeLabels = trimmedLabels(q.ExcludeLabels)
+	c.labels = trimmedLabels(q.Labels)
+	c.labelsAny = trimmedLabels(q.LabelsAny)
 	return c, nil
 }
 
+// trimmedLabels returns labels with surrounding whitespace trimmed and empty
+// entries dropped.
+func trimmedLabels(labels []string) []string {
+	var out []string
+	for _, label := range labels {
+		if label = strings.TrimSpace(label); label != "" {
+			out = append(out, label)
+		}
+	}
+	return out
+}
+
 // Matcher returns the row predicate of q: --assignee, --unassigned,
-// --exclude-type, --exclude-label and --metadata-field, the predicates a work
+// --exclude-type, --exclude-label, --label, --label-any and
+// --metadata-field, the predicates a work
 // query's tier applies to every candidate. It is what the merged set is filtered
 // by, and it is exported for the reader-agreement checks that hold the
 // controller's demand census to the same predicate a seat claims through.
@@ -165,6 +184,14 @@ func (c compiled) matches(b beads.Bead) bool {
 		if slices.Contains(b.Labels, label) {
 			return false
 		}
+	}
+	for _, label := range c.labels {
+		if !slices.Contains(b.Labels, label) {
+			return false
+		}
+	}
+	if len(c.labelsAny) > 0 && !slices.ContainsFunc(c.labelsAny, func(label string) bool { return slices.Contains(b.Labels, label) }) {
+		return false
 	}
 	return beadMatchesMetadata(b, c.metadata)
 }
