@@ -387,10 +387,20 @@ func TestHookClaimAnnouncementFoldsIdempotentlyWithSupervisorAnnouncement(t *tes
 // stamp write, so whenever the stamp lands in the next wall-clock second the
 // hook's updated_at trails the supervisor's by one. The fold's idempotence is
 // about status, assignee, metadata and run membership, all still compared.
+//
+// The same two reads disagree on status_detail: BdStore records bd's raw
+// status there on every read, while a MemStore read records none (a
+// supervisor whose cache sits on a bd-backed store records it as well). A
+// status_detail equal to status tells a consumer nothing status does not,
+// since consumers prefer status_detail when present and fall back to status,
+// so it is dropped here; one that differs from status is still compared.
 func projectedForm(t *testing.T, b beads.Bead) string {
 	t.Helper()
 	b.CreatedAt = b.CreatedAt.UTC().Truncate(time.Second)
 	b.UpdatedAt = time.Time{}
+	if b.StatusDetail == b.Status {
+		b.StatusDetail = ""
+	}
 	out, err := json.Marshal(b)
 	if err != nil {
 		t.Fatal(err)
