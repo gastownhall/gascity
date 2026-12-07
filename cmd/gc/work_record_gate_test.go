@@ -35,8 +35,8 @@ func TestValidateWorkRecordOnClose(t *testing.T) {
 		{
 			name: "blocked close with a handoff pointer passes",
 			meta: map[string]string{
-				beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeBlocked,
-				"gc.handoff_bead_id":            "gc-9",
+				beadmeta.WorkOutcomeMetadataKey:   beadmeta.WorkOutcomeBlocked,
+				beadmeta.HandoffBeadIDMetadataKey: "gc-9",
 			},
 			wantViol: "",
 		},

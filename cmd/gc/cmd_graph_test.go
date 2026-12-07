@@ -310,9 +310,6 @@ func TestGraphClosedBlockerIsReady(t *testing.T) {
 	}
 }
 
-// handoffKey is the optional successor pointer a blocked close may stamp.
-const handoffKey = "gc.handoff_bead_id"
-
 // closeWithWorkOutcome closes gc-1 after stamping gc.work_outcome and, when
 // handoff is non-empty, the gc.handoff_bead_id successor pointer.
 func closeWithWorkOutcome(t *testing.T, store beads.Store, outcome, handoff string) {
@@ -322,7 +319,7 @@ func closeWithWorkOutcome(t *testing.T, store beads.Store, outcome, handoff stri
 		t.Fatalf("SetMetadata(%s, work_outcome): %v", id, err)
 	}
 	if handoff != "" {
-		if err := store.SetMetadata(id, handoffKey, handoff); err != nil {
+		if err := store.SetMetadata(id, beadmeta.HandoffBeadIDMetadataKey, handoff); err != nil {
 			t.Fatalf("SetMetadata(%s, handoff): %v", id, err)
 		}
 	}
