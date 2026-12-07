@@ -150,6 +150,7 @@ func workerSessionCreateHints(resolved *config.ResolvedProvider) runtime.Config 
 		Lifecycle:              runtime.Lifecycle(resolved.Lifecycle),
 		ReadyPromptPrefix:      resolved.ReadyPromptPrefix,
 		ReadyDelayMs:           resolved.ReadyDelayMs,
+		NotReadyMarkers:        resolved.NotReadyMarkers,
 		ProcessNames:           resolved.ProcessNames,
 		EmitsPermissionWarning: resolved.EmitsPermissionWarning,
 		AcceptStartupDialogs:   resolved.AcceptStartupDialogs,
@@ -338,6 +339,7 @@ func applyWorkerCreateRuntimeInputs(sessionCfg *worker.ResolvedSessionConfig, cf
 	sessionEnv := resolvedWorkerSessionEnvWithConfig(cityPath, cfg, resolved, transport)
 	sessionCfg.Runtime.SessionEnv = sessionEnv
 	sessionCfg.Runtime.Hints.Env = sessionEnv
+	sessionCfg.Runtime.Hints.OperatorEnv = workerOperatorEnv(cfg, resolved)
 	sessionCfg.Runtime.Hints.ProgramStatus, _ = config.ProgramStatusLaunchFor(cfg, resolved, transport)
 	// Stage provider-overlay hooks on the CLI create path the same way the
 	// reconciler create path does; resolvedWorkerSessionConfigWithConfig builds
@@ -464,6 +466,23 @@ func resolvedWorkerSessionEnvWithConfig(cityPath string, cfg *config.City, resol
 	return sessionEnv
 }
 
+// workerOperatorEnv returns the operator-authored environment a worker create
+// or resume start merges into the session env: workspace env, then provider
+// env, expanded as resolvedWorkerSessionEnvWithConfig expands them. It is what
+// the start hands to Provider.Start as Config.OperatorEnv, so an adapter can
+// tell configured values from the controller's inherited process context. The
+// controller never hashes this config, so filling it moves no fingerprint.
+func workerOperatorEnv(cfg *config.City, resolved *config.ResolvedProvider) map[string]string {
+	if resolved == nil {
+		return nil
+	}
+	var workspaceEnv map[string]string
+	if cfg != nil {
+		workspaceEnv = cfg.Workspace.Env
+	}
+	return mergeEnv(expandEnvMap(workspaceEnv), expandEnvMap(resolved.Env))
+}
+
 func workerHandleForSessionWithConfig(cityPath string, store beads.Store, sp runtime.Provider, cfg *config.City, id string) (worker.Handle, error) {
 	return workerHandleForSessionWithStaleKeyDetectionWaiter(cityPath, store, sp, cfg, id, nil)
 }
@@ -498,10 +517,21 @@ func workerHandleForSessionTargetWithRuntimeHintsWithConfig(cityPath string, sto
 		return nil, err
 	}
 	if store != nil {
-		if info, pr, err := session.ResolveSessionRecordByExactID(sessions, target); err == nil {
+		info, pr, exactErr := session.ResolveSessionRecordByExactID(sessions, target)
+		if exactErr == nil {
 			return factory.SessionByRecord(info, pr)
 		}
-		if id, err := session.ResolveSessionID(sessions, target); err == nil {
+		// target is not an exact bead ID: the name preference falls back to
+		// live session_name/alias matches directly, without a second exact-id
+		// probe (ResolveSessionID would otherwise repeat the Get above). Any
+		// other exact-id error (a hard store failure, say) keeps the original
+		// ResolveSessionID path, which carries its own exact-id probe and
+		// error wrapping.
+		if errors.Is(exactErr, session.ErrSessionNotFound) {
+			if id, err := session.ResolveLiveSessionIDByName(sessions, target); err == nil {
+				return factory.SessionByID(id)
+			}
+		} else if id, err := session.ResolveSessionID(sessions, target); err == nil {
 			return factory.SessionByID(id)
 		}
 		if sp != nil {
@@ -781,6 +811,7 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 		Lifecycle:              runtime.Lifecycle(resolved.Lifecycle),
 		ReadyPromptPrefix:      resolved.ReadyPromptPrefix,
 		ReadyDelayMs:           resolved.ReadyDelayMs,
+		NotReadyMarkers:        resolved.NotReadyMarkers,
 		ProcessNames:           resolved.ProcessNames,
 		EmitsPermissionWarning: resolved.EmitsPermissionWarning,
 		AcceptStartupDialogs:   resolved.AcceptStartupDialogs,
@@ -789,6 +820,7 @@ func resolvedWorkerRuntimeWithConfigAndMetadata(cityPath string, cfg *config.Cit
 	}.ToRuntimeConfig()
 	runtimeHints.WorkDir = workDir
 	runtimeHints.Env = sessionEnv
+	runtimeHints.OperatorEnv = workerOperatorEnv(cfg, resolved)
 	runtimeHints.MCPServers = mcpServers
 	// Stage provider-overlay hooks on resume the same way the reconciler create
 	// path does; this resume resolver builds runtime.Config directly and never
