@@ -7745,7 +7745,7 @@ func TestEnsureSupervisorRunningAliveWithoutServiceManagerStaysQuiet(t *testing.
 	}
 }
 
-func TestSupervisorServiceManagerAvailable(t *testing.T) {
+func TestSupervisorServiceManagerReachable(t *testing.T) {
 	oldGOOS := supervisorRuntimeGOOS
 	oldAvailable := supervisorSystemctlUserAvailable
 	t.Cleanup(func() {
@@ -7764,7 +7764,7 @@ func TestSupervisorServiceManagerAvailable(t *testing.T) {
 	} {
 		supervisorRuntimeGOOS = tc.goos
 		supervisorSystemctlUserAvailable = func() bool { return tc.userManager }
-		if got := supervisorServiceManagerAvailable(); got != tc.want {
+		if got := supervisorServiceManagerReachable(); got != tc.want {
 			t.Errorf("%s with user manager %v: got %v, want %v", tc.goos, tc.userManager, got, tc.want)
 		}
 	}
