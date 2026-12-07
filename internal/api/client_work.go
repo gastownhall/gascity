@@ -82,19 +82,20 @@ func (c *Client) ReadyWork(ctx context.Context, q readywork.Query) ([]readywork.
 // marshals to exactly the bytes the server's row did.
 func readyBeadFromGen(g genclient.ReadyBead) readywork.ReadyBead {
 	row := readywork.ReadyBead{
-		ID:          g.Id,
-		Title:       g.Title,
-		Status:      g.Status,
-		Type:        g.IssueType,
-		CreatedAt:   g.CreatedAt,
-		Assignee:    derefStr(g.Assignee),
-		From:        derefStr(g.From),
-		ParentID:    derefStr(g.Parent),
-		Ref:         derefStr(g.Ref),
-		Description: derefStr(g.Description),
-		CloseReason: derefStr(g.CloseReason),
-		DeferUntil:  g.DeferUntil,
-		IsBlocked:   g.IsBlocked,
+		ID:           g.Id,
+		Title:        g.Title,
+		Status:       g.Status,
+		Type:         g.IssueType,
+		CreatedAt:    g.CreatedAt,
+		Assignee:     derefStr(g.Assignee),
+		From:         derefStr(g.From),
+		ParentID:     derefStr(g.Parent),
+		Ref:          derefStr(g.Ref),
+		Description:  derefStr(g.Description),
+		CloseReason:  derefStr(g.CloseReason),
+		StatusDetail: derefStr(g.StatusDetail),
+		DeferUntil:   g.DeferUntil,
+		IsBlocked:    g.IsBlocked,
 	}
 	if g.Priority != nil {
 		p := int(*g.Priority)

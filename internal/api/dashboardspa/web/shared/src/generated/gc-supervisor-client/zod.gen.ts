@@ -685,6 +685,7 @@ export const zBead = z.object({
     priority: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }).optional(),
     ref: z.string().optional(),
     status: z.string(),
+    status_detail: z.string().optional(),
     title: z.string(),
     updated_at: z.iso.datetime().optional()
 });
@@ -1737,6 +1738,7 @@ export const zReadyBead = z.object({
     priority: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }).optional(),
     ref: z.string().optional(),
     status: z.string(),
+    status_detail: z.string().optional(),
     title: z.string(),
     updated_at: z.iso.datetime().optional()
 });

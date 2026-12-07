@@ -396,7 +396,7 @@ func TestReadyWireFieldSetIsPinnedToTheHTTPBeadShape(t *testing.T) {
 		"assignee", "blocked_by", "close_reason", "created_at", "defer_until", "dependencies",
 		"description", "ephemeral", "from", "id", "is_blocked", "issue_type",
 		"labels", "metadata", "needs", "no_history", "parent", "priority",
-		"ref", "status", "title", "updated_at",
+		"ref", "status", "status_detail", "title", "updated_at",
 	}
 	got := jsonFieldNames(reflect.TypeOf(readywork.ReadyBead{}))
 	if !reflect.DeepEqual(got, want) {
@@ -419,12 +419,13 @@ func TestReadyWireFieldSetIsPinnedToTheHTTPBeadShape(t *testing.T) {
 func TestReadyRowMarshalsUnderBdWireTags(t *testing.T) {
 	created := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
 	row := readywork.ToReadyBead(beads.Bead{
-		ID:        "gcg-1",
-		Title:     "graph step",
-		Status:    "open",
-		Type:      "task",
-		ParentID:  "gcg-root",
-		CreatedAt: created,
+		ID:           "gcg-1",
+		Title:        "graph step",
+		Status:       "open",
+		StatusDetail: "open",
+		Type:         "task",
+		ParentID:     "gcg-root",
+		CreatedAt:    created,
 	})
 	data, err := json.Marshal(row)
 	if err != nil {
@@ -448,8 +449,8 @@ func TestReadyRowMarshalsUnderBdWireTags(t *testing.T) {
 	if err := json.Unmarshal(data, &back); err != nil {
 		t.Fatalf("decode into beads.Bead: %v", err)
 	}
-	if back.Type != "task" || back.ParentID != "gcg-root" {
-		t.Fatalf("decoded beads.Bead = %+v, want type=task parent=gcg-root", back)
+	if back.Type != "task" || back.ParentID != "gcg-root" || back.StatusDetail != "open" {
+		t.Fatalf("decoded beads.Bead = %+v, want type=task parent=gcg-root status_detail=open", back)
 	}
 }
 
