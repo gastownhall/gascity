@@ -31,10 +31,18 @@ direct `session.Manager.CreateSession` call sites outside the worker boundary.
 
 ## Session environment scope
 
-When worker create or resume resolves a configured agent, project the same
-city/rig bead-provider and session-backend environment as template creation.
-Rig scope must follow the agent's resolved rig, and city sessions must clear
-inherited rig keys. Keep controller-only and city identity overlays authoritative.
+When worker create or resume resolves a configured agent, project its city or
+rig storage scope (bead provider, scope root and session backend) the way
+template creation does for a session outside a pod. Rig scope follows the
+agent's resolved rig, and city sessions clear inherited rig keys with explicit
+empty values. Worker create and resume use the agent's rig root and add no pod
+store identity (`GC_STORE_ROOT`, `GC_K8S_CITY_*`). Keep controller-only and
+city identity overlays authoritative over the scope.
+
+A handle rebuilt from a session row defers that projection to the operations
+that can start the runtime (`ResolvedRuntime.FinalizeStartEnv`). It reads the
+storage binding and may probe a managed Dolt server, so building, observing
+or killing a handle and live-only deliveries never pay for it or fail on it.
 
 ## Bounded observation
 

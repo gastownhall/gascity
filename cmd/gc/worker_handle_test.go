@@ -331,7 +331,7 @@ func TestResolvedWorkerRuntimeWithConfigIncludesProviderAuthPassthrough(t *testi
 			t.Errorf("Hints.Env[%s] = %q, want %q", key, got, want)
 		}
 	}
-	for _, key := range []string{"GC_SESSION_NAME"} {
+	for _, key := range []string{"GC_RIG", "GC_SESSION_NAME"} {
 		if got, ok := resolved.SessionEnv[key]; ok {
 			t.Errorf("SessionEnv[%s] = %q, want absent caller context", key, got)
 		}
@@ -339,10 +339,15 @@ func TestResolvedWorkerRuntimeWithConfigIncludesProviderAuthPassthrough(t *testi
 			t.Errorf("Hints.Env[%s] = %q, want absent caller context", key, got)
 		}
 	}
-	for _, env := range []map[string]string{resolved.SessionEnv, resolved.Hints.Env} {
-		if value, ok := env["GC_RIG"]; !ok || value != "" {
-			t.Errorf("GC_RIG = %q, present %v; want explicit empty scope", value, ok)
-		}
+	if resolved.FinalizeStartEnv == nil {
+		t.Fatal("FinalizeStartEnv = nil, want the configured agent's scope projection")
+	}
+	started, err := resolved.FinalizeStartEnv(resolved.SessionEnv)
+	if err != nil {
+		t.Fatalf("FinalizeStartEnv: %v", err)
+	}
+	if value, ok := started["GC_RIG"]; !ok || value != "" {
+		t.Errorf("start GC_RIG = %q, present %v; want explicit empty scope over the caller's rig", value, ok)
 	}
 	if got := resolved.SessionEnv["GC_CITY"]; got != cityDir {
 		t.Errorf("SessionEnv[GC_CITY] = %q, want %q", got, cityDir)
@@ -3092,16 +3097,38 @@ func TestResolvedWorkerRuntimeDropsStaleResumeCommandAfterProviderSwitch(t *test
 func TestWorkerResumeScopeEnvMatchesTemplate(t *testing.T) {
 	cityDir := t.TempDir()
 	rigDir := filepath.Join(cityDir, "rigs", "project")
-	cfg := &config.City{Workspace: config.Workspace{Name: "city"}, Rigs: []config.Rig{{Name: "project", Path: rigDir}}, Providers: config.BuiltinProviders()}
-	for _, tc := range []struct{ name, dir, scope, template string }{{"rig", "project", "", "project/worker"}, {"generic rig", "", "rig", "project/worker"}, {"city", "", "", "worker"}} {
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "city"},
+		Rigs:      []config.Rig{{Name: "project", Path: rigDir}},
+		Providers: config.BuiltinProviders(),
+	}
+	lookPath := func(name string) (string, error) { return "/bin/" + name, nil }
+	scopeKeys := []string{"GC_RIG", "GC_RIG_ROOT", "BEADS_DIR", "GC_BEADS_SCOPE_ROOT", "GC_BEADS", "GC_BIN", "GT_ROOT", "BEADS_DOLT_AUTO_START"}
+	for _, tc := range []struct {
+		name, dir, scope, template string
+		env                        map[string]string
+	}{
+		{name: "rig", dir: "project", template: "project/worker"},
+		{name: "generic rig", scope: "rig", template: "project/worker"},
+		{name: "rig with agent BEADS_DIR", dir: "project", template: "project/worker", env: map[string]string{"BEADS_DIR": "/custom/beads"}},
+		{name: "city", template: "worker"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a := config.Agent{Name: "worker", Dir: tc.dir, Scope: tc.scope, Provider: "claude", Env: map[string]string{"GC_RIG": "wrong", "GC_BEADS_SCOPE_ROOT": "wrong"}}
+			env := map[string]string{"GC_RIG": "wrong", "GC_BEADS_SCOPE_ROOT": "wrong"}
+			for key, value := range tc.env {
+				env[key] = value
+			}
+			a := config.Agent{Name: "worker", Dir: tc.dir, Scope: tc.scope, Provider: "claude", Env: env}
 			cfg.Agents = []config.Agent{a}
 			name := tc.template
 			if tc.scope == "rig" {
 				a = *config.FindAgent(cfg, name)
 			}
-			bp := &agentBuildParams{cityName: "city", cityPath: cityDir, workspace: &cfg.Workspace, providers: cfg.Providers, lookPath: func(name string) (string, error) { return "/bin/" + name, nil }, fs: fsys.OSFS{}, rigs: cfg.Rigs, beaconTime: testBeaconTime, beadNames: map[string]string{}, stderr: io.Discard}
+			bp := &agentBuildParams{
+				cityName: "city", cityPath: cityDir, workspace: &cfg.Workspace, providers: cfg.Providers,
+				lookPath: lookPath, fs: fsys.OSFS{}, rigs: cfg.Rigs, beaconTime: testBeaconTime,
+				beadNames: map[string]string{}, stderr: io.Discard,
+			}
 			template, err := resolveTemplate(bp, &a, name, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -3110,18 +3137,18 @@ func TestWorkerResumeScopeEnvMatchesTemplate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if resumed == nil {
-				t.Fatal("nil runtime")
+			if resumed == nil || resumed.FinalizeStartEnv == nil {
+				t.Fatalf("resumed runtime = %+v, want a start-env finalizer", resumed)
 			}
-			for _, key := range []string{"GC_RIG", "GC_RIG_ROOT", "BEADS_DIR", "GC_BEADS_SCOPE_ROOT", "GC_BEADS", "GC_BIN", "GT_ROOT", "BEADS_DOLT_AUTO_START"} {
-				if got, want := resumed.SessionEnv[key], template.Env[key]; got != want {
-					t.Errorf("%s = %q, template = %q", key, got, want)
-				}
-				if got, want := resumed.Hints.Env[key], template.Env[key]; got != want {
-					t.Errorf("Hints.Env[%s] = %q, template = %q", key, got, want)
-				}
+			startEnv, err := resumed.FinalizeStartEnv(resumed.SessionEnv)
+			if err != nil {
+				t.Fatal(err)
 			}
-			provider, err := config.ResolveProvider(&a, &cfg.Workspace, cfg.Providers, func(name string) (string, error) { return "/bin/" + name, nil })
+			hintsEnv, err := resumed.FinalizeStartEnv(resumed.Hints.Env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			provider, err := config.ResolveProvider(&a, &cfg.Workspace, cfg.Providers, lookPath)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3129,19 +3156,92 @@ func TestWorkerResumeScopeEnvMatchesTemplate(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, key := range []string{"GC_RIG", "GC_RIG_ROOT", "BEADS_DIR", "GC_BEADS_SCOPE_ROOT", "GC_BEADS", "BEADS_DOLT_AUTO_START"} {
-				if got, want := createEnv[key], template.Env[key]; got != want {
-					t.Errorf("create environment %s = %q, template = %q", key, got, want)
+			for label, got := range map[string]map[string]string{"resume": startEnv, "resume hints": hintsEnv, "create": createEnv} {
+				for _, key := range scopeKeys {
+					value, ok := got[key]
+					want, wantOK := template.Env[key]
+					if ok != wantOK || value != want {
+						t.Errorf("%s %s = %q (present %v), template = %q (present %v)", label, key, value, ok, want, wantOK)
+					}
+				}
+				if first, want := strings.Split(got["PATH"], string(os.PathListSeparator))[0], filepath.Dir(got["GC_BIN"]); first != want {
+					t.Errorf("%s PATH begins with %q, want gc binary directory %q", label, first, want)
 				}
 			}
-			for _, env := range []map[string]string{resumed.SessionEnv, createEnv} {
-				if got, want := strings.Split(env["PATH"], string(os.PathListSeparator))[0], filepath.Dir(env["GC_BIN"]); got != want {
-					t.Errorf("PATH begins with %q, want gc binary directory %q", got, want)
-				}
+			if beadsDir, ok := tc.env["BEADS_DIR"]; ok && startEnv["BEADS_DIR"] != beadsDir {
+				t.Errorf("resume BEADS_DIR = %q, want agent override %q", startEnv["BEADS_DIR"], beadsDir)
 			}
-			if tc.name == "city" && (resumed.SessionEnv["GC_RIG"] != "" || resumed.SessionEnv["BEADS_DIR"] != "") {
-				t.Error("city session has rig scope")
+			if tc.name == "city" {
+				for _, key := range []string{"GC_RIG", "GC_RIG_ROOT", "BEADS_DIR"} {
+					if value, ok := startEnv[key]; !ok || value != "" {
+						t.Errorf("city session %s = %q (present %v), want explicit empty", key, value, ok)
+					}
+				}
+				if value, ok := startEnv["GC_BEADS_SCOPE_ROOT"]; !ok || value != cityDir {
+					t.Errorf("city session GC_BEADS_SCOPE_ROOT = %q (present %v), want %q", value, ok, cityDir)
+				}
 			}
 		})
+	}
+}
+
+// TestWorkerResumeResolvesGenericRigAgent pins that the resume path finds a
+// generic scope="rig" agent (Dir="") addressed as <rig>/<name> wherever it
+// reads agent config: provider-overlay staging, MCP and session_live, as the
+// session environment already does (findSessionAgentByTemplate).
+func TestWorkerResumeResolvesGenericRigAgent(t *testing.T) {
+	cityDir := t.TempDir()
+	rigOverlay := filepath.Join(cityDir, "rig-overlay")
+	mcpDir := filepath.Join(cityDir, "agent-mcp")
+	writeMCPSource(t, filepath.Join(mcpDir, "notes.toml"), "name = \"notes\"\ncommand = \"uvx\"\nargs = [\"notes-mcp\"]\n")
+	cfg := &config.City{
+		Workspace:      config.Workspace{Name: "city"},
+		Rigs:           []config.Rig{{Name: "project", Path: filepath.Join(cityDir, "rigs", "project")}},
+		Providers:      config.BuiltinProviders(),
+		RigOverlayDirs: map[string][]string{"project": {rigOverlay}},
+		Agents: []config.Agent{{
+			Name:              "worker",
+			Scope:             "rig",
+			Provider:          "claude",
+			InstallAgentHooks: []string{"claude"},
+			MCPDir:            mcpDir,
+			SessionLive:       []string{"echo {{.Rig}}"},
+		}},
+	}
+	const template = "project/worker"
+	if findAgentByTemplate(cfg, template) != nil {
+		t.Fatal("fixture: findAgentByTemplate resolves the generic rig agent; the parity case is gone")
+	}
+	resolved, err := config.ResolveProvider(&cfg.Agents[0], &cfg.Workspace, cfg.Providers, func(name string) (string, error) { return "/bin/" + name, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hints runtime.Config
+	applyWorkerOverlayHints(&hints, cfg, cityDir, template, resolved)
+	if !reflect.DeepEqual(hints.InstallAgentHooks, []string{"claude"}) {
+		t.Errorf("overlay InstallAgentHooks = %v, want the agent's [claude]", hints.InstallAgentHooks)
+	}
+	if !reflect.DeepEqual(hints.PackOverlayDirs, []string{rigOverlay}) {
+		t.Errorf("overlay PackOverlayDirs = %v, want the rig's %v", hints.PackOverlayDirs, []string{rigOverlay})
+	}
+
+	servers, err := resolvedRuntimeMCPServersWithConfig(cityDir, cfg, template, template, "claude", cityDir, "acp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 1 || servers[0].Name != "notes" {
+		t.Errorf("MCP servers = %+v, want the agent's notes server", servers)
+	}
+
+	resumed, err := resolvedWorkerRuntimeWithConfig(cityDir, cfg, session.Info{Template: template, AgentName: template, SessionName: "project--worker", WorkDir: cityDir}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed == nil {
+		t.Fatal("resumed runtime = nil")
+	}
+	if !reflect.DeepEqual(resumed.Hints.SessionLive, []string{"echo project"}) {
+		t.Errorf("session_live = %v, want the agent's command expanded for rig project", resumed.Hints.SessionLive)
 	}
 }

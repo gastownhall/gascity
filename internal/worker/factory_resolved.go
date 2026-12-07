@@ -8,6 +8,11 @@ import (
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
+// SessionEnvFinalizer completes a session environment for a runtime start. It
+// receives a copy of the environment a handle would launch with and returns
+// the environment to launch with instead.
+type SessionEnvFinalizer func(env map[string]string) (map[string]string, error)
+
 // ResolvedRuntime captures worker-owned launch inputs after a caller has
 // resolved provider-specific runtime configuration.
 type ResolvedRuntime struct {
@@ -17,6 +22,12 @@ type ResolvedRuntime struct {
 	SessionEnv map[string]string
 	Resume     sessionpkg.ProviderResume
 	Hints      runtime.Config
+	// FinalizeStartEnv, when set, completes the environment only for handle
+	// operations that can start or resume the runtime (Start, Attach, Message,
+	// interrupt restarts and waking deliveries). Building a handle, observing
+	// it, killing it and live-only deliveries never call it, so neither its
+	// cost nor its error reaches them. Nil launches with SessionEnv as is.
+	FinalizeStartEnv SessionEnvFinalizer
 }
 
 // ResolvedSessionConfig describes a new session-backed worker handle whose
@@ -99,6 +110,8 @@ func SessionSpecForResolvedRuntime(cfg ResolvedSessionConfig) (SessionSpec, erro
 		Resume:       cfg.Runtime.Resume,
 		Hints:        cfg.Runtime.Hints,
 		Metadata:     cfg.Metadata,
+
+		FinalizeStartEnv: cfg.Runtime.FinalizeStartEnv,
 	}, nil
 }
 
@@ -121,6 +134,7 @@ func applyResolvedRuntimeToSessionSpec(spec *SessionSpec, runtime *ResolvedRunti
 	spec.Env = normalized.SessionEnv
 	spec.Resume = normalized.Resume
 	spec.Hints = normalized.Hints
+	spec.FinalizeStartEnv = normalized.FinalizeStartEnv
 	if strings.TrimSpace(spec.Hints.WorkDir) == "" {
 		spec.Hints.WorkDir = strings.TrimSpace(spec.WorkDir)
 	}

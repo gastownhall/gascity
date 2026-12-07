@@ -1619,9 +1619,9 @@ files in the same package, and terminates safely on cycles.
 This is intentionally not a universal hermeticity proof. Cross-package calls,
 method and interface dispatch, package-level callback indirection, and
 resources absent from the catalog remain manual-review boundaries. In
-particular, `TestPrepareWaitWakeState_ResolvesRigDependencyBeads` has a
-reviewed hermetic body but still runs as Medium because `cmd/gc` owns a
-process-mutating `TestMain`. `TestDoSessionWait_RegistersReadyWaitForRigDependency` has the same
+particular, `TestPrepareWaitWakeState_ResolvesRigDependencyBeads` has a reviewed
+hermetic body but still runs as Medium because `cmd/gc` owns a process-mutating
+`TestMain`. `TestDoSessionWait_RegistersReadyWaitForRigDependency` has the same
 reviewed-hermetic guarantee for the wait-registration use case.
 `TestCmdSessionWait_AllowsRigDependencyBeads` remains the singular
 CLI/config/file-store split-store composition proof for wait, while
