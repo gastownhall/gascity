@@ -91,11 +91,26 @@ func (c *RigStoreBindingCheck) Run(_ *CheckContext) *CheckResult {
 		return r
 	}
 
+	if backend, ok := scopeNonDoltBackend(rigPath); ok {
+		return nonDoltScopeResult(c.Name(), backend)
+	}
+	if pending := pendingScopeInitResult(c.Name(), c.cityPath, rigPath); pending != nil {
+		return pending
+	}
+
 	target, err := contract.ResolveDoltConnectionTarget(fsys.OSFS{}, c.cityPath, rigPath)
 	if err != nil {
 		r.Status = StatusError
 		r.Message = fmt.Sprintf("rig %q: resolve dolt target: %v", c.rig.Name, err)
 		r.FixHint = "reconcile the canonical external Dolt endpoint"
+		return r
+	}
+	// A bd-owned local proxied store has no gc-resolvable SQL endpoint: bd
+	// starts the proxy and its Dolt child, and the target carries no port.
+	// The rig's beads check reaches that store through the bd CLI instead.
+	if targetIsProviderOwnedProxied(target) {
+		r.Status = StatusOK
+		r.Message = "not required (bd backend=dolt proxied-server)"
 		return r
 	}
 

@@ -1,6 +1,29 @@
 package doctor
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/config"
+)
+
+// TestRigStoreBindingCheckSkipsProxiedLocalRig: a bd-owned local proxied
+// rig resolves to no SQL port, so the check must not try to dial it (it
+// used to fail with `invalid dolt port ""` on every proxied city).
+func TestRigStoreBindingCheckSkipsProxiedLocalRig(t *testing.T) {
+	clearInheritedBeadsEnv(t)
+	cityDir := t.TempDir()
+	rigDir := filepath.Join(cityDir, "demo")
+	buildProxiedLocalRig(t, cityDir, rigDir)
+
+	r := NewRigStoreBindingCheck(cityDir, config.Rig{Name: "demo", Path: rigDir}, false).Run(&CheckContext{})
+	if r.Status != StatusOK {
+		t.Fatalf("status = %d, want OK; msg = %s", r.Status, r.Message)
+	}
+	if r.Message != "not required (bd backend=dolt proxied-server)" {
+		t.Errorf("message = %q, want the proxied-server skip", r.Message)
+	}
+}
 
 func TestRigStoreCollapsed(t *testing.T) {
 	tests := []struct {
