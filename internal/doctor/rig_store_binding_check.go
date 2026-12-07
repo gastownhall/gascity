@@ -27,8 +27,16 @@ import (
 // rigStoreBindingMinRetentionPct is the minimum percentage of the most
 // recent accepted JSONL export's issue count that the live store must
 // retain before RigStoreBindingCheck fails it as collapsed. It mirrors the
-// export pack's own GC_BEADS_JSONL_MAX_SHRINK_PCT default (20% max shrink).
+// core pack's jsonl-export.sh GC_JSONL_SPIKE_THRESHOLD default (a 20%
+// record-count delta is a spike).
 const rigStoreBindingMinRetentionPct = 80
+
+// rigStoreBindingMinBaselineIssues is the smallest export baseline the
+// percentage retention test applies to; below it, small-N percentages are
+// noise (a 4-issue rig losing one is not a collapse). It mirrors
+// jsonl-export.sh's GC_JSONL_MIN_PREV_FOR_SPIKE default. An empty live
+// store under any non-empty baseline still fails.
+const rigStoreBindingMinBaselineIssues = 100
 
 // rigStoreBindingQueryTimeout bounds each SQL round-trip the check makes.
 const rigStoreBindingQueryTimeout = 5 * time.Second
@@ -101,9 +109,6 @@ func (c *RigStoreBindingCheck) Run(_ *CheckContext) *CheckResult {
 	auth := doltauth.Resolve(authScope, target.User, target.Host, portNum)
 	addr := net.JoinHostPort(target.Host, target.Port)
 
-	ctx, cancel := context.WithTimeout(context.Background(), rigStoreBindingQueryTimeout)
-	defer cancel()
-
 	db, err := openRigStoreBindingConn(target.Host, target.Port, auth.User, auth.Password, target.Database)
 	if err != nil {
 		r.Status = StatusError
@@ -112,7 +117,7 @@ func (c *RigStoreBindingCheck) Run(_ *CheckContext) *CheckResult {
 	}
 	defer func() { _ = db.Close() }()
 
-	if err := db.PingContext(ctx); err != nil {
+	if err := pingRigStoreBinding(db); err != nil {
 		var mysqlErr *mysql.MySQLError
 		if errors.As(err, &mysqlErr) && mysqlErr.Number == mysqlUnknownDatabaseErrno {
 			r.Status = StatusError
@@ -126,13 +131,13 @@ func (c *RigStoreBindingCheck) Run(_ *CheckContext) *CheckResult {
 	}
 
 	var liveCount int
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM issues").Scan(&liveCount); err != nil {
+	if err := queryRigStoreBindingRow(db, "SELECT COUNT(*) FROM issues", &liveCount); err != nil {
 		r.Status = StatusError
 		r.Message = fmt.Sprintf("rig %q: query issues count on %s/%s: %v", c.rig.Name, addr, target.Database, err)
 		return r
 	}
 	var liveNewest sql.NullTime
-	if err := db.QueryRowContext(ctx, "SELECT MAX(created_at) FROM issues").Scan(&liveNewest); err != nil {
+	if err := queryRigStoreBindingRow(db, "SELECT MAX(created_at) FROM issues", &liveNewest); err != nil {
 		r.Status = StatusError
 		r.Message = fmt.Sprintf("rig %q: query issues freshness on %s/%s: %v", c.rig.Name, addr, target.Database, err)
 		return r
@@ -158,7 +163,7 @@ func (c *RigStoreBindingCheck) Run(_ *CheckContext) *CheckResult {
 	}
 	r.Details = append(r.Details, fmt.Sprintf("export baseline: %s (%d issues)", filepath.Base(exportPath), stats.lines))
 
-	if stats.lines > 0 && liveCount*100 < stats.lines*rigStoreBindingMinRetentionPct {
+	if rigStoreCollapsed(liveCount, stats.lines) {
 		r.Status = StatusError
 		if liveCount == 0 {
 			r.Message = fmt.Sprintf("rig %q: database %q on %s has an empty issues table but the last accepted export (%s) has %d issues", c.rig.Name, target.Database, addr, filepath.Base(exportPath), stats.lines)
@@ -179,6 +184,39 @@ func (c *RigStoreBindingCheck) Run(_ *CheckContext) *CheckResult {
 	r.Status = StatusOK
 	r.Message = fmt.Sprintf("rig %q: database %q on %s has %d issues (export baseline %d)", c.rig.Name, target.Database, addr, liveCount, stats.lines)
 	return r
+}
+
+// rigStoreCollapsed reports whether a live issue count has collapsed
+// relative to an export baseline: an empty store under any non-empty
+// baseline, or (for baselines of at least rigStoreBindingMinBaselineIssues)
+// fewer than rigStoreBindingMinRetentionPct percent of the baseline.
+func rigStoreCollapsed(liveCount, baseline int) bool {
+	if baseline <= 0 {
+		return false
+	}
+	if liveCount == 0 {
+		return true
+	}
+	if baseline < rigStoreBindingMinBaselineIssues {
+		return false
+	}
+	return liveCount*100 < baseline*rigStoreBindingMinRetentionPct
+}
+
+// pingRigStoreBinding forces a connection, bounded by its own
+// rigStoreBindingQueryTimeout.
+func pingRigStoreBinding(db *sql.DB) error {
+	ctx, cancel := context.WithTimeout(context.Background(), rigStoreBindingQueryTimeout)
+	defer cancel()
+	return db.PingContext(ctx)
+}
+
+// queryRigStoreBindingRow runs a single-row query, bounded by its own
+// rigStoreBindingQueryTimeout, and scans the result into dest.
+func queryRigStoreBindingRow(db *sql.DB, query string, dest any) error {
+	ctx, cancel := context.WithTimeout(context.Background(), rigStoreBindingQueryTimeout)
+	defer cancel()
+	return db.QueryRowContext(ctx, query).Scan(dest)
 }
 
 // CanFix returns false. Restoring a collapsed or missing database is an
