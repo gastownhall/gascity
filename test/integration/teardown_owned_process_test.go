@@ -134,3 +134,34 @@ func TestStopIntegrationOwnedProcessesReportsSurvivors(t *testing.T) {
 		})
 	}
 }
+
+// TestStopIntegrationOwnedProcessesReportsUnreadableSnapshot verifies that failure to observe
+// the fixture's writers cannot be reported as successful teardown.
+func TestStopIntegrationOwnedProcessesReportsUnreadableSnapshot(t *testing.T) {
+	for _, afterStop := range []bool{false, true} {
+		name := "initial_snapshot_unreadable"
+		if afterStop {
+			name = "post_stop_snapshot_unreadable"
+		}
+		t.Run(name, func(t *testing.T) {
+			reads := 0
+			stops := 0
+			got := stopIntegrationOwnedProcessesWith(
+				func() map[int]procSnapshot {
+					reads++
+					if afterStop && reads == 1 {
+						return map[int]procSnapshot{42: {pid: 42, ppid: 1, cmd: "bd /owned/city/config"}}
+					}
+					return nil // readProcessSnapshot returns nil if both /proc and ps fail.
+				},
+				func(int) string { return "" },
+				99,
+				func(map[int]bool) { stops++ },
+				"/owned/city",
+			)
+			if len(got) == 0 {
+				t.Fatalf("cleanup reported success after unreadable process snapshot: reads=%d stop_calls=%d; fixture writer quiescence is unknown", reads, stops)
+			}
+		})
+	}
+}
