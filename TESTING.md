@@ -237,13 +237,17 @@ linking, or `darwin_amd64`: a file named `*_darwin_amd64.go` or behind a
 (`dist_in_sync_test` keeps it identical to the Bazel-built bundle) because the
 Vite build does not run under a darwin target platform.
 
-**Not in `make lint`.** `make lint` and `make lint-changed` build the
-`nogo_fix` output group, which `go_darwin_check_test` does not forward: an
-`aquery` of that group over `//tools/darwincheck:darwin_check_test` returns 6
-actions, none of them in a darwin configuration. The darwin check runs only
-through `bazel test` (the unit lane, `make test`, the pre-push hook). It is
-the Linux-hosted substitute for the macOS job's golangci-lint and `go vet`, not
-a replacement for them, so `.golangci.yml` and `tools/nogo/config.json` still
+**In `make lint`, not in `make lint-changed`.** `make lint` requests the darwin
+validations: with `time.Unix(tv.Sec,` changed to `time.Unix(int64(tv.Sec),` at
+`internal/hostboot/hostboot_darwin.go:21` it exits 2 with `unnecessary
+conversion (unconvert)`, and `bazel build --output_groups=nogo_fix
+//tools/darwincheck:darwin_check_test` fails the same way in seconds.
+`make lint-changed` does not: it builds `//<dir>:all` for the directory of each
+changed Go file, and no Go file lives in `tools/darwincheck/`, so a change that
+touches only a darwin file is not seen by it. For such a change run `make lint`,
+`bazel test //tools/darwincheck:darwin_check_test`, or the unit lane (`make
+test`, the pre-push hook). The darwin check is the Linux-hosted substitute for
+the macOS job's golangci-lint and `go vet`, not a replacement for them, so `.golangci.yml` and `tools/nogo/config.json` still
 have to be kept in step with each other as before. When you reproduce a
 golangci-lint result for a darwin file by hand
 (`GOOS=darwin GOARCH=arm64 golangci-lint run ./...`), give it a fresh cache,
@@ -258,7 +262,7 @@ darwin C toolchain. `third_party/patches/beads_pure.patch` (listed in
 on rules_go's `pure` flag, dropped in pure mode and kept everywhere else, so
 Linux builds are unchanged. A beads bump that moves the patched lines makes the
 patch fail to apply, which fails the whole Bazel build of the bump PR at
-repository fetch; that is intended (Bazel tolerates a moved hunk and a changed context line,
+repository fetch; that is intended (Bazel tolerates a moved hunk and a changed outer context line,
 but not a removed `-` line that no longer exists, which is what a bump that
 touches the `embeddeddolt` dep does), and the fix is to regenerate the patch:
 

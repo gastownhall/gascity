@@ -19,6 +19,7 @@ load("//tools/bazel/rules:go_darwin_check.bzl", "go_darwin_check_test")
 #   //internal/runtime/runtimetest/osc7501emitter:osc7501emitter_lib
 #   //internal/worker/fakecmd:fakecmd_lib
 #   //scripts/prwatchdog/cmd/watchdog:watchdog_lib
+#   //scripts/windows-only-tests:windows-only-tests_lib
 #   //test/conversationlane/fakeclaude:fakeclaude_lib
 #   //test/conversationlane/fakeruntime:fakeruntime_lib
 #   //test/dashport/cmd/fakesupervisor:fakesupervisor_lib
@@ -94,6 +95,8 @@ go_darwin_check_test(
         "//internal/beads/splittest:splittest_test",
         "//internal/beads:beads",
         "//internal/beads:beads_test",
+        "//internal/beadstall:beadstall",
+        "//internal/beadstall:beadstall_test",
         "//internal/bootstrap/packs/core:core",
         "//internal/bootstrap/packs/core:core_test",
         "//internal/bootstrap:bootstrap",
@@ -188,6 +191,10 @@ go_darwin_check_test(
         "//internal/fsys:fsys_test",
         "//internal/gchome:gchome",
         "//internal/gchome:gchome_test",
+        "//internal/genshell/genshelltest:genshelltest",
+        "//internal/genshell/genshelltest:genshelltest_test",
+        "//internal/genshell:genshell",
+        "//internal/genshell:genshell_test",
         "//internal/git:git",
         "//internal/git:git_test",
         "//internal/gitcred:gitcred",
@@ -321,6 +328,7 @@ go_darwin_check_test(
         "//internal/runtime/rppcheck:rppcheck_test",
         "//internal/runtime/runtimecapability:runtimecapability",
         "//internal/runtime/runtimecapability:runtimecapability_test",
+        "//internal/runtime/runtimecontract/privatecity:privatecity",
         "//internal/runtime/runtimecontract/reference:reference",
         "//internal/runtime/runtimecontract:runtimecontract",
         "//internal/runtime/runtimecontract:runtimecontract_test",
@@ -390,6 +398,10 @@ go_darwin_check_test(
         "//internal/testpolicy/bazelhermetic:bazelhermetic_test",
         "//internal/testpolicy/bepsummary:bepsummary",
         "//internal/testpolicy/bepsummary:bepsummary_test",
+        "//internal/testpolicy/censusgrowth:censusgrowth",
+        "//internal/testpolicy/censusgrowth:censusgrowth_test",
+        "//internal/testpolicy/censusgrowthcli:censusgrowthcli",
+        "//internal/testpolicy/censusgrowthcli:censusgrowthcli_test",
         "//internal/testpolicy/resourcecensus:resourcecensus",
         "//internal/testpolicy/resourcecensus:resourcecensus_test",
         "//internal/testpolicy/shardbudget:shardbudget",
@@ -411,6 +423,8 @@ go_darwin_check_test(
         "//internal/transcriptmeta:transcriptmeta_test",
         "//internal/usage:usage",
         "//internal/usage:usage_test",
+        "//internal/userscope:userscope",
+        "//internal/userscope:userscope_test",
         "//internal/validation:validation",
         "//internal/validation:validation_test",
         "//internal/warmup:warmup",
@@ -454,6 +468,8 @@ go_darwin_check_test(
         "//scripts/prwatchdog:prwatchdog_test",
         "//scripts/testdata/test-go-test-shard/env_required:env_required_test",
         "//scripts/testdata/test-go-test-shard/no_extra_env:no_extra_env_test",
+        "//scripts/windows-only-tests:windows-only-tests",
+        "//scripts/windows-only-tests:windows-only-tests_test",
         "//scripts:scripts_test",
         "//test/acceptance/helpers:helpers",
         "//test/acceptance/helpers:helpers_test",
@@ -479,6 +495,8 @@ go_darwin_check_test(
         "//test/integration:integration_test",
         "//test/integration:integration_unsharded_test",
         "//test/packlint:packlint_test",
+        "//test/processfloor:processfloor",
+        "//test/processfloor:processfloor_test",
         "//test/qualification:qualification_test",
         "//test/tmuxtest:tmuxtest",
         "//test/tmuxtest:tmuxtest_test",

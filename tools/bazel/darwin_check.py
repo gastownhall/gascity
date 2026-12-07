@@ -16,9 +16,10 @@ something listed already builds them:
   - a listed target depends on it (a go_binary's embedded *_lib library, a
     nogo analyzer's test-only internals), so the darwin build of that target
     compiles and checks it too; or
-  - it is a cmd/gc test variant (COVERED_BY) and //cmd/gc:gc is listed: the
-    variant differs from the plain build only by test files or build tags that
-    //cmd/gc:gc_test already covers.
+  - it is a cmd/gc test variant (COVERED_BY) and //cmd/gc:gc is listed:
+    gc_testhooks, gc_drift_old and gc_drift_new embed the same :gc_lib as
+    //cmd/gc:gc (cmd/gc/BUILD.bazel) and differ from it only by link-time
+    x_defs (a stamp), which this check never links.
 
 Any other restricted target would silently drop out of the check, so the
 script exits 1 naming it. Make its visibility include //tools/darwincheck:
