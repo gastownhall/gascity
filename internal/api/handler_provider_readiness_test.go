@@ -46,13 +46,13 @@ func TestReadinessRegistrySync(t *testing.T) {
 		}
 	}
 
-	wantProviderKeys := []string{"antigravity", "claude", "codex", "gemini", "mimocode", "pi", "zcode"}
+	wantProviderKeys := []string{"antigravity", "claude", "codex", "gemini", "mimocode", "opencode", "pi", "zcode"}
 	if got := slices.Sorted(maps.Keys(supportedProviderReadiness)); !slices.Equal(got, wantProviderKeys) {
 		t.Fatalf("supportedProviderReadiness keys = %v, want %v", got, wantProviderKeys)
 	}
-	// Order follows BuiltinProviderOrder, where zcode sits after mimocode and
-	// before pi.
-	wantProviderOrder := []string{"claude", "codex", "gemini", "mimocode", "zcode", "pi", "antigravity"}
+	// Order follows BuiltinProviderOrder, where opencode sits before mimocode
+	// and zcode sits after mimocode and before pi.
+	wantProviderOrder := []string{"claude", "codex", "gemini", "opencode", "mimocode", "zcode", "pi", "antigravity"}
 	if got := ProviderReadinessNames(); !slices.Equal(got, wantProviderOrder) {
 		t.Fatalf("ProviderReadinessNames() = %v, want %v", got, wantProviderOrder)
 	}
@@ -1738,4 +1738,102 @@ func unsetGitHubCLITokenEnv(t *testing.T) {
 	// to the HOME-based default path.
 	t.Setenv("GH_CONFIG_DIR", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
+}
+
+// stageOpenCodeProbeBinary installs a stub opencode executable into
+// homeDir's ~/.local/bin so findProbeBinary resolves it.
+func stageOpenCodeProbeBinary(t *testing.T, homeDir string) {
+	t.Helper()
+	userBin := filepath.Join(homeDir, ".local", "bin")
+	if err := os.MkdirAll(userBin, 0o755); err != nil {
+		t.Fatalf("mkdir user bin: %v", err)
+	}
+	writeExecutable(t, userBin, "opencode", "#!/bin/sh\nexit 0\n")
+}
+
+func writeOpenCodeAuth(t *testing.T, dataRoot, body string) {
+	t.Helper()
+	authDir := filepath.Join(dataRoot, "opencode")
+	if err := os.MkdirAll(authDir, 0o755); err != nil {
+		t.Fatalf("mkdir opencode auth dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(authDir, "auth.json"), []byte(body), 0o600); err != nil {
+		t.Fatalf("write opencode auth.json: %v", err)
+	}
+}
+
+func TestProbeOpenCodeNotInstalled(t *testing.T) {
+	homeDir := t.TempDir()
+	pinProbeSearchPath(t, homeDir)
+	t.Setenv("XDG_DATA_HOME", "")
+
+	result := probeOpenCode(homeDir)
+	if result.status != probeStatusNotInstalled {
+		t.Fatalf("probeOpenCode status = %q, want %q (%s)", result.status, probeStatusNotInstalled, result.detail)
+	}
+}
+
+func TestProbeOpenCodeNeedsAuthWithoutCredentials(t *testing.T) {
+	homeDir := t.TempDir()
+	pinProbeSearchPath(t, homeDir)
+	stageOpenCodeProbeBinary(t, homeDir)
+	t.Setenv("XDG_DATA_HOME", "")
+
+	result := probeOpenCode(homeDir)
+	if result.status != probeStatusNeedsAuth {
+		t.Fatalf("probeOpenCode status = %q, want %q (%s)", result.status, probeStatusNeedsAuth, result.detail)
+	}
+}
+
+func TestProbeOpenCodeAuthFileConfigured(t *testing.T) {
+	homeDir := t.TempDir()
+	pinProbeSearchPath(t, homeDir)
+	stageOpenCodeProbeBinary(t, homeDir)
+	t.Setenv("XDG_DATA_HOME", "")
+	writeOpenCodeAuth(t, filepath.Join(homeDir, ".local", "share"), `{"openrouter":{"type":"api","key":"sk-test"}}`)
+
+	result := probeOpenCode(homeDir)
+	if result.status != probeStatusConfigured {
+		t.Fatalf("probeOpenCode status = %q, want %q (%s)", result.status, probeStatusConfigured, result.detail)
+	}
+}
+
+func TestProbeOpenCodeEmptyAuthFileNeedsAuth(t *testing.T) {
+	homeDir := t.TempDir()
+	pinProbeSearchPath(t, homeDir)
+	stageOpenCodeProbeBinary(t, homeDir)
+	t.Setenv("XDG_DATA_HOME", "")
+	writeOpenCodeAuth(t, filepath.Join(homeDir, ".local", "share"), `{}`)
+
+	result := probeOpenCode(homeDir)
+	if result.status != probeStatusNeedsAuth {
+		t.Fatalf("probeOpenCode status = %q, want %q (%s)", result.status, probeStatusNeedsAuth, result.detail)
+	}
+}
+
+func TestProbeOpenCodeInvalidAuthFileIsProbeError(t *testing.T) {
+	homeDir := t.TempDir()
+	pinProbeSearchPath(t, homeDir)
+	stageOpenCodeProbeBinary(t, homeDir)
+	t.Setenv("XDG_DATA_HOME", "")
+	writeOpenCodeAuth(t, filepath.Join(homeDir, ".local", "share"), `not json`)
+
+	result := probeOpenCode(homeDir)
+	if result.status != probeStatusProbeError {
+		t.Fatalf("probeOpenCode status = %q, want %q (%s)", result.status, probeStatusProbeError, result.detail)
+	}
+}
+
+func TestProbeOpenCodeAuthFileConfiguredUnderXDGDataHome(t *testing.T) {
+	homeDir := t.TempDir()
+	pinProbeSearchPath(t, homeDir)
+	stageOpenCodeProbeBinary(t, homeDir)
+	xdgDataHome := filepath.Join(t.TempDir(), "xdg-data")
+	t.Setenv("XDG_DATA_HOME", xdgDataHome)
+	writeOpenCodeAuth(t, xdgDataHome, `{"anthropic":{"type":"oauth"}}`)
+
+	result := probeOpenCode(homeDir)
+	if result.status != probeStatusConfigured {
+		t.Fatalf("probeOpenCode status = %q, want %q (%s)", result.status, probeStatusConfigured, result.detail)
+	}
 }
