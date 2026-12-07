@@ -1,7 +1,6 @@
 package config
 
 import (
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -551,12 +550,27 @@ func requireLabelsJQClause(rules PoolDemandServeRules) string {
 	return clause
 }
 
-// jqStringLiteral renders s as a jq string literal. Every JSON string is a
-// valid jq string literal, and json.Marshal escapes the backslash, so a label
-// cannot open a jq interpolation. Marshaling a Go string cannot fail.
+// jqStringLiteral renders s as a double-quoted jq string literal. It escapes
+// the double quote and the backslash, so a label can neither close the literal
+// nor open a jq interpolation, and writes control characters as \uXXXX
+// escapes. Invalid UTF-8 becomes U+FFFD, as encoding/json renders it.
 func jqStringLiteral(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch {
+		case r == '"' || r == '\\':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 // legacyEphemeralPoolDemandShell assigns legacy_ephemeral_json the count-form's
