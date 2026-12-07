@@ -234,7 +234,11 @@ func dispatchQueuedNudges(queue nudgeQueueHandle, cityPath string, cfg *config.C
 			// item stays queued: the woken session's drain or a later pass
 			// claims it, and a wake is not counted as a delivery.
 			detail := ""
-			if wErr := requestDispatcherNudgeWake(target, sessStore, now); wErr != nil {
+			var sessFront *sessionpkg.Store
+			if sessStore != nil {
+				sessFront = sessionFrontDoor(sessStore)
+			}
+			if wErr := requestDispatcherNudgeWake(target, sessFront, now); wErr != nil {
 				detail = "wake: " + wErr.Error()
 				if _, conflict := sessionpkg.WakeConflictState(wErr); !conflict && firstErr == nil {
 					firstErr = wErr
@@ -333,11 +337,10 @@ func nudgeTargetMayClaimPerSnapshot(queue nudgeQueueHandle, target nudgeTarget, 
 // bead of a dormant target that has a due queued nudge, never over an
 // operator's hold. It writes nothing for a target without a session bead or
 // when no session store backs the pass.
-func requestDispatcherNudgeWake(target nudgeTarget, sessStore beads.Store, now time.Time) error {
-	if sessStore == nil || target.sessionID == "" {
+func requestDispatcherNudgeWake(target nudgeTarget, sessFront *sessionpkg.Store, now time.Time) error {
+	if sessFront == nil || target.sessionID == "" {
 		return nil
 	}
-	sessFront := sessionFrontDoor(sessStore)
 	if !sessFront.Backed() {
 		return nil
 	}
