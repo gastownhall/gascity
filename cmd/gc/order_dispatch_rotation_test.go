@@ -383,3 +383,131 @@ func TestOrderRotationStarvationThresholdKeepsTheLargestBound(t *testing.T) {
 		t.Fatalf("order.starved payload = %+v, want consecutive 8, rotation_passes 4, budget 2, order_count 4", p)
 	}
 }
+
+// starvedCountB returns how many order.starved events name order b, the
+// middle of the three-order fixtures below.
+func starvedCountB(t *testing.T, rec *memRecorder) int {
+	t.Helper()
+	return len(starvedEvents(t, rec)["b"])
+}
+
+// TestOrderRotationStarvationExclusions pins what does and does not count as a
+// budget exclusion: reaching an order or filtering it for any other reason
+// ends its streak, so a later episode must meet the full threshold again; a
+// stable rotation, an evaluated condition order, a canceled pass and an
+// unlimited budget never produce one.
+func TestOrderRotationStarvationExclusions(t *testing.T) {
+	t.Run("reaching the order clears its streak", func(t *testing.T) {
+		f := newStarvationFixture(t, cursorOrders("a", "b", "c"), 1)
+		now := time.Now().UTC()
+		for pass := 1; pass <= 5; pass++ {
+			f.passFromHead(now)
+			now = now.Add(31 * time.Second)
+		}
+		// The cursor sits at b after a fired, so this pass reaches b.
+		f.pass(now)
+		now = now.Add(31 * time.Second)
+		for pass := 1; pass <= 5; pass++ {
+			f.passFromHead(now)
+			if got := starvedCountB(t, f.rec); got != 0 {
+				t.Fatalf("b reported starved %d time(s) %d pass(es) into a fresh streak: reaching it did not clear the old one", got, pass)
+			}
+			now = now.Add(31 * time.Second)
+		}
+		f.passFromHead(now)
+		if got := starvedCountB(t, f.rec); got != 1 {
+			t.Fatalf("b order.starved after a full fresh streak = %d, want 1", got)
+		}
+	})
+
+	t.Run("filtering the order for another reason clears its streak", func(t *testing.T) {
+		f := newStarvationFixture(t, cursorOrders("a", "b", "c"), 1)
+		now := time.Now().UTC()
+		for pass := 1; pass <= 5; pass++ {
+			f.passFromHead(now)
+			now = now.Add(31 * time.Second)
+		}
+		// A gate backoff takes b out of the pass before the budget is spent.
+		f.m.setGateBackoff("b", now.Add(time.Minute))
+		f.passFromHead(now)
+		if got := starvedCountB(t, f.rec); got != 0 {
+			t.Fatalf("b reported starved while a gate backoff, not the budget, held it: %d event(s)", got)
+		}
+		now = now.Add(2 * time.Minute)
+		for pass := 1; pass <= 5; pass++ {
+			f.passFromHead(now)
+			if got := starvedCountB(t, f.rec); got != 0 {
+				t.Fatalf("b reported starved %d pass(es) after the backoff: the gate exclusion did not clear its streak", pass)
+			}
+			now = now.Add(31 * time.Second)
+		}
+		f.passFromHead(now)
+		if got := starvedCountB(t, f.rec); got != 1 {
+			t.Fatalf("b order.starved after a full fresh streak = %d, want 1", got)
+		}
+	})
+
+	t.Run("a canceled pass neither advances nor clears a streak", func(t *testing.T) {
+		f := newStarvationFixture(t, cursorOrders("a", "b", "c"), 1)
+		now := time.Now().UTC()
+		for pass := 1; pass <= 5; pass++ {
+			f.passFromHead(now)
+			now = now.Add(31 * time.Second)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		f.m.nextDispatchStart = 0
+		f.m.dispatch(ctx, f.cityPath, now)
+		drainOrderDispatch(t, f.m)
+		if got := starvedCountB(t, f.rec); got != 0 {
+			t.Fatalf("a canceled pass advanced b's streak to the threshold: %d event(s)", got)
+		}
+		now = now.Add(31 * time.Second)
+		f.passFromHead(now)
+		got := starvedEvents(t, f.rec)["b"]
+		if len(got) != 1 || got[0].Consecutive != 6 {
+			t.Fatalf("b order.starved after the next completed pass = %+v, want one event at consecutive 6", got)
+		}
+	})
+
+	t.Run("a stable rotation never reports starvation", func(t *testing.T) {
+		f := newStarvationFixture(t, cursorOrders("a", "b", "c", "d", "e"), 1)
+		now := time.Now().UTC()
+		for pass := 1; pass <= 30; pass++ {
+			f.pass(now)
+			now = now.Add(31 * time.Second)
+		}
+		if got := starvedEvents(t, f.rec); len(got) != 0 {
+			t.Fatalf("a progressing rotation reported starvation: %+v", got)
+		}
+	})
+
+	t.Run("an evaluated condition order is not starved", func(t *testing.T) {
+		aa := []orders.Order{cursorOrder("a", ""), conditionBudgetOrder("exit 1"), cursorOrder("c", "")}
+		f := newStarvationFixture(t, aa, 1)
+		now := time.Now().UTC()
+		for pass := 1; pass <= 6; pass++ {
+			f.passFromHead(now)
+			now = now.Add(31 * time.Second)
+		}
+		got := starvedEvents(t, f.rec)
+		if _, ok := got[aa[1].ScopedName()]; ok {
+			t.Fatalf("condition order %s, whose check ran every pass, was reported starved", aa[1].ScopedName())
+		}
+		if len(got["c"]) != 1 {
+			t.Fatalf("c order.starved = %d, want 1 (control: the fixture does starve its budgeted tail)", len(got["c"]))
+		}
+	})
+
+	t.Run("an unlimited budget excludes nothing", func(t *testing.T) {
+		f := newStarvationFixture(t, cursorOrders("a", "b", "c"), 0)
+		now := time.Now().UTC()
+		for pass := 1; pass <= 10; pass++ {
+			f.passFromHead(now)
+			now = now.Add(31 * time.Second)
+		}
+		if got := starvedEvents(t, f.rec); len(got) != 0 {
+			t.Fatalf("an unlimited budget reported starvation: %+v", got)
+		}
+	})
+}
