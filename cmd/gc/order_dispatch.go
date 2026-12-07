@@ -1991,6 +1991,48 @@ func (m *memoryOrderDispatcher) carryOpenWorkSuppressionFrom(prev *memoryOrderDi
 	}
 }
 
+// carryDispatchCursorFrom hands this dispatcher the previous one's rotation
+// position, so a reload/rescan-triggered rebuild resumes the budgeted pass
+// where the outgoing dispatcher left it instead of restarting at the ring's
+// start (#8740). Without the carry, any order-set change resets fairness to
+// the head of the ring: with H always-due head orders and a budget B < H, a
+// rebuild before every completed pass leaves the tail permanently unreached.
+//
+// Identity is the scoped name, so equal local names on different rigs never
+// collide. Starting at the outgoing cursor modulo the outgoing ring length,
+// the old ring is walked once and the first name the new ring still carries
+// wins: that preserves the exact next order when it survives, and its first
+// surviving successor when it does not. Empty or disjoint rings leave the
+// incoming dispatcher's cursor at its zero default.
+//
+// Like nextDispatchStart itself, the cursor is plain state guarded by the
+// orders lane's pass lock: dispatch runs under passMu, and the replacement
+// path installs a new dispatcher under the same lock after draining the old
+// one (orders_lane.go), so no cursor mutex is needed here.
+func (m *memoryOrderDispatcher) carryDispatchCursorFrom(prev *memoryOrderDispatcher) {
+	if m == nil || prev == nil {
+		return
+	}
+	if len(prev.aa) == 0 || len(m.aa) == 0 {
+		return
+	}
+	index := make(map[string]int, len(m.aa))
+	for i := range m.aa {
+		index[m.aa[i].ScopedName()] = i
+	}
+	start := prev.nextDispatchStart % len(prev.aa)
+	if start < 0 {
+		start += len(prev.aa)
+	}
+	for offset := 0; offset < len(prev.aa); offset++ {
+		name := prev.aa[(start+offset)%len(prev.aa)].ScopedName()
+		if idx, ok := index[name]; ok {
+			m.nextDispatchStart = idx
+			return
+		}
+	}
+}
+
 func orderHistoryCacheKey(orderName string, storeKeys []string) string {
 	return orderName + "\x00" + strings.Join(storeKeys, "\x00")
 }

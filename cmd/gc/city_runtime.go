@@ -2157,8 +2157,9 @@ func (cr *CityRuntime) rescanOrderDispatcherIfDue(cityRoot string, cfg *config.C
 
 // replaceOrderDispatcher installs next as the active order dispatcher, carrying
 // warm last-run data, active gate-backoff state, open-work suppression
-// streaks, event floors and starts, and already-reported inapplicable orders from the outgoing dispatcher so a rebuild (reload or rescan) reuses
-// them instead of cold-starting (#3201).
+// streaks, event floors and starts, already-reported inapplicable orders, and
+// the budget rotation cursor from the outgoing dispatcher so a rebuild (reload
+// or rescan) reuses them instead of cold-starting (#3201, #8740).
 // Call after draining the outgoing dispatcher.
 func (cr *CityRuntime) replaceOrderDispatcher(next orderDispatcher) {
 	if prev, ok := cr.od.(*memoryOrderDispatcher); ok {
@@ -2168,6 +2169,7 @@ func (cr *CityRuntime) replaceOrderDispatcher(next orderDispatcher) {
 			nextMem.carryOpenWorkSuppressionFrom(prev)
 			nextMem.carryEventFloorsFrom(prev)
 			nextMem.carryInapplicableReportsFrom(prev)
+			nextMem.carryDispatchCursorFrom(prev)
 		}
 	}
 	cr.od = next
