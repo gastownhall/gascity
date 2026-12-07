@@ -6648,9 +6648,10 @@ func TestBdStoreClaimNonRefusalFailureStaysAnError(t *testing.T) {
 }
 
 // bdStoreControlReadyRunner serves a bd ready frontier whose rows all block on
-// one closed gc.work_outcome=blocked step, recording every blocker lookup.
+// one closed gc.work_outcome=blocked step, recording every blocker lookup: the
+// batched "bd show" BdStore.blockerStatuses resolves blockers with.
 func bdStoreControlReadyRunner(readyRows string) (beads.CommandRunner, *[]string) {
-	listArgs := &[]string{}
+	showArgs := &[]string{}
 	blockerRows := []byte(`[
 		{"id":"bd-step","title":"step","status":"closed","issue_type":"task","created_at":"2025-01-15T10:00:00Z",
 		 "metadata":{"gc.step_ref":"wf.step","gc.outcome":"fail","gc.work_outcome":"blocked"}}
@@ -6662,15 +6663,17 @@ func bdStoreControlReadyRunner(readyRows string) (beads.CommandRunner, *[]string
 		switch args[0] {
 		case "ready":
 			return []byte(readyRows), nil
-		case "list":
-			*listArgs = append(*listArgs, strings.Join(args, " "))
+		case "show":
+			*showArgs = append(*showArgs, strings.Join(args, " "))
 			return blockerRows, nil
 		case "query":
+			// The wisp-tier fallback for a blocker bd show did not resolve;
+			// the blocker is not ephemeral, so it has nothing to add.
 			return []byte(`[]`), nil
 		}
 		return nil, fmt.Errorf("unexpected command: %s %s", name, strings.Join(args, " "))
 	}
-	return runner, listArgs
+	return runner, showArgs
 }
 
 func bdStoreControlReadyRow(id, created, kind string) string {
@@ -6688,7 +6691,7 @@ func bdStoreControlReadyRow(id, created, kind string) string {
 // gc.work_outcome=blocked, the control rows keep their place in bd's order and
 // the ordinary work rows are still removed.
 func TestBdStoreReadyKeepsControlBehindBlockedStep(t *testing.T) {
-	runner, listArgs := bdStoreControlReadyRunner(`[` +
+	runner, showArgs := bdStoreControlReadyRunner(`[` +
 		bdStoreControlReadyRow("bd-work", "2025-01-15T10:30:00Z", "") + `,` +
 		bdStoreControlReadyRow("bd-finalize", "2025-01-15T10:31:00Z", "workflow-finalize") + `,` +
 		bdStoreControlReadyRow("bd-task", "2025-01-15T10:32:00Z", "task") + `,` +
@@ -6705,7 +6708,7 @@ func TestBdStoreReadyKeepsControlBehindBlockedStep(t *testing.T) {
 	if strings.Join(ids, ",") != "bd-finalize,bd-retry" {
 		t.Fatalf("Ready() ids = %v, want [bd-finalize bd-retry]: controls behind a blocked step are offered in order, ordinary work is not", ids)
 	}
-	if len(*listArgs) == 0 {
+	if len(*showArgs) == 0 {
 		t.Fatal("Ready() never issued the blocker lookup: the ordinary work rows still need the veto")
 	}
 }
@@ -6714,7 +6717,7 @@ func TestBdStoreReadyKeepsControlBehindBlockedStep(t *testing.T) {
 // only control rows spends no blocker lookup: the veto cannot apply to any of
 // them.
 func TestBdStoreReadyAllControlFrontierSkipsBlockerLookup(t *testing.T) {
-	runner, listArgs := bdStoreControlReadyRunner(`[` +
+	runner, showArgs := bdStoreControlReadyRunner(`[` +
 		bdStoreControlReadyRow("bd-drain", "2025-01-15T10:30:00Z", "drain") + `,` +
 		bdStoreControlReadyRow("bd-scope-check", "2025-01-15T10:31:00Z", "scope-check") + `]`)
 	s := beads.NewBdStore("/city", runner)
@@ -6725,7 +6728,7 @@ func TestBdStoreReadyAllControlFrontierSkipsBlockerLookup(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("Ready() = %+v, want both control rows", got)
 	}
-	if len(*listArgs) != 0 {
-		t.Fatalf("Ready() issued blocker lookups %v, want none for an all-control frontier", *listArgs)
+	if len(*showArgs) != 0 {
+		t.Fatalf("Ready() issued blocker lookups %v, want none for an all-control frontier", *showArgs)
 	}
 }
