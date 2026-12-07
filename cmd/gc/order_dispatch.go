@@ -927,6 +927,16 @@ const maxUnreachedOrderNames = 8
 // claims only what the tick already knows for free — that these orders were not
 // reached — and leaves the operator to judge whether the ones they expected to
 // fire are among them before reaching for orders.max_dispatches_per_tick.
+//
+// The line closes with the resume point: the scoped order the rotation
+// continues from on the next tick, read off the cursor the just-spent fires
+// advanced. Resume point and unreached names answer different questions —
+// "the budget did not get here" versus "the rotation continues from here" —
+// and can differ: a gate can hold an order out of the pass entirely (it spends
+// no budget, so it never appears unreached) while the cursor still lands on
+// it. The cursor survives dispatcher rebuilds by scoped identity
+// (carryDispatchCursorFrom) but a controller restart cold-starts it, which is
+// the caveat an operator weighing this line should hold.
 func (m *memoryOrderDispatcher) logUnreachedCandidates(unreached []*orderDispatchCandidate) {
 	if len(unreached) == 0 {
 		return
@@ -939,8 +949,12 @@ func (m *memoryOrderDispatcher) logUnreachedCandidates(unreached []*orderDispatc
 		}
 		names = append(names, cand.scoped)
 	}
-	logDispatchError(m.stderr, "gc: order dispatch: per-tick budget %d spent; the rotation did not reach %d more order(s) this tick (due-ness not evaluated): %s",
-		m.maxDispatchesPerTick, len(unreached), strings.Join(names, ", "))
+	resume := ""
+	if len(m.aa) > 0 {
+		resume = m.aa[m.nextDispatchStart%len(m.aa)].ScopedName()
+	}
+	logDispatchError(m.stderr, "gc: order dispatch: per-tick budget %d spent; the rotation did not reach %d more order(s) this tick (due-ness not evaluated): %s; the next pass resumes the rotation at %s",
+		m.maxDispatchesPerTick, len(unreached), strings.Join(names, ", "), resume)
 }
 
 // openWorkGateShut reports whether the wisp-aware open-work gate (#2921) is

@@ -2544,6 +2544,16 @@ type OrdersConfig struct {
 	// with how many condition orders a city defines, not with this setting,
 	// and at cold start, before any tracking bead exists, neither gate holds
 	// a simultaneously-due set back.
+	//
+	// The rotation's cursor is what keeps the budget fair: it survives
+	// reloads, rescans and dispatcher rebuilds by scoped-name identity, so
+	// churn does not restart the rotation — only a controller restart
+	// cold-starts it, and an always-due head can monopolize a freshly
+	// restarted city's first ceil(N/budget) passes. If an order still goes
+	// unreached for twice that rotation bound's worth of completed passes,
+	// the dispatcher emits an order.starved event (repeating at most hourly
+	// per order) and the spent-budget line names where the next pass
+	// resumes, so tail starvation is observable rather than silent.
 	MaxDispatchesPerTick *int `toml:"max_dispatches_per_tick,omitempty"`
 	// Overrides apply per-order field overrides after scanning.
 	// Each override targets an order by name and optionally by rig.

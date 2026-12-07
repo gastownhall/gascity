@@ -215,6 +215,24 @@ check flags any order whose interval sits below that worst-case estimate; raise
 `orders.max_dispatches_per_tick`, lengthen the interval, or suspend orders to
 clear it.
 
+That fairness comes from the rotation itself: each pass resumes where the last
+one stopped, and the resume point survives reloads and rebuilds — only an
+orchestrator restart starts the rotation over. When a pass spends the whole
+budget, the orchestrator logs the orders it did not reach (a bounded sample)
+and where the next pass picks up:
+
+```text
+gc: order dispatch: per-tick budget 4 spent; the rotation did not reach 6 more order(s) this tick (due-ness not evaluated): nightly-sweep, mirror-sync, health-patrol (+3 more); the next pass resumes the rotation at nightly-sweep
+```
+
+The resume point can name an order the sample doesn't: one held back by the
+open-work gate spends no budget, so it was never "unreached" — the rotation
+simply continues from it. And if an order keeps going unreached for twice the
+rotation bound (`2 × ceil(N / budget)` completed passes), the orchestrator
+fires an `order.starved` event for it, repeating at most once an hour — so a
+starving tail shows up in `gc events --type order.starved` instead of staying
+invisible.
+
 ![Cooldown vs cron timing on two timelines: cooldown fires a fixed interval after each run ends, so its wall-clock times drift later as runs take longer; cron fires at fixed clock times no matter how long runs take.](/diagrams/excalidraw-rendered/cooldown-vs-cron.svg)
 
 <Accordion title="Cron catch-up after a missed minute">
