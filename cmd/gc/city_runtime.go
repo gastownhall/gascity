@@ -2992,6 +2992,17 @@ func (cr *CityRuntime) reloadConfigTraced(
 		appendWarning(fmt.Sprintf("config reload: pruning legacy %s scripts: %v", scope, err))
 	})
 
+	// Diff pool bounds against the still-current config before the swap
+	// below (#2897 FR-PM.3). Count active sessions from the store the old
+	// config ran against, before a standalone city store is reopened.
+	// Session counting is only needed for drain warnings (finite
+	// decreases); skip store work on no-op and increase-only reloads.
+	poolBoundChanges := poolMaxActiveSessionChanges(cr.cfg, nextCfg)
+	var poolActiveCounts map[string]int
+	if poolBoundChangesNeedActiveCounts(poolBoundChanges) {
+		poolActiveCounts = cr.countActiveSessionsByTemplate(cr.cfg)
+	}
+
 	// A provider swap stops the runtimes the new provider cannot reach, which
 	// cannot be undone: refuse a candidate that is already stale before doing it.
 	if providerChanged && cr.cs != nil && !cr.cs.runtimeUpdateWouldBeAccepted(nextCfg, result.Revision) {
@@ -3067,15 +3078,6 @@ func (cr *CityRuntime) reloadConfigTraced(
 				return swapFailed(fmt.Errorf("provider swap: %w", err))
 			}
 		}
-	}
-
-	// Diff pool bounds against the still-current config before the swap
-	// below (#2897 FR-PM.3). Session counting is only needed for drain
-	// warnings (finite decreases); skip store work on no-op and increase-only reloads.
-	poolBoundChanges := poolMaxActiveSessionChanges(cr.cfg, nextCfg)
-	var poolActiveCounts map[string]int
-	if poolBoundChangesNeedActiveCounts(poolBoundChanges) {
-		poolActiveCounts = cr.countActiveSessionsByTemplate(cr.cfg)
 	}
 
 	// Publish to the controller state first and to the loop only if it
