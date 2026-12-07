@@ -174,6 +174,7 @@ func TestBeadFromGenRoundTripsEveryBeadJSONField(t *testing.T) {
 		ID:           "gc-1",
 		Title:        "every field",
 		Status:       "closed",
+		StatusDetail: "closed",
 		Type:         "task",
 		Priority:     &priority,
 		CreatedAt:    created,

@@ -25,11 +25,11 @@ import (
 // here — never silently unwitnessed.
 //
 // The reasons matter as much as the names. An exemption is normally a promise that
-// a copy which changed this field is still a faithful copy, and two of these six
+// a copy which changed this field is still a faithful copy, and two of these seven
 // are only true because something else witnesses the same state.
-// IndefinitelyDeferred and SourceStatus are the two exemptions that do not carry
-// that promise: the destination cannot hold them, so bd's richer status genuinely
-// does not cross. They are exempt because comparing them would refuse every copy
+// IndefinitelyDeferred, SourceStatus and its wire projection StatusDetail are the
+// three exemptions that do not carry that promise: the destination does not hold
+// them, so bd's richer status genuinely does not cross. They are exempt because comparing them would refuse every copy
 // of an infra row bd records as deferred, blocked or any other folded status
 // without preserving anything — not because the copy stays faithful. Do not cite
 // them as precedent for exempting a field the destination could hold.
@@ -54,6 +54,10 @@ var beadCopyExemptFields = map[string]string{
 		"agree on the Status this stage does compare, and the field itself is json:\"-\" while SQLiteStore persists " +
 		"beads through bead_json — so comparing it would refuse EVERY copy of an infra row bd records as anything but " +
 		"open, in_progress or closed, identically on each retry. What does not cross is bd's richer status itself.",
+	"StatusDetail": "the wire projection of SourceStatus, with the same reason: it is what READING the source produced, " +
+		"not a property of the copy. infraMigrationRow strips it because, unlike SourceStatus, it is not json:\"-\" and " +
+		"SQLiteStore would otherwise persist it through bead_json and serve the source's status after the binding's " +
+		"Status moved on.",
 }
 
 // infraEqualityFixture is a source row with every durable field populated to a
@@ -95,6 +99,7 @@ func infraEqualityFixture() beads.Bead {
 		// inventing one.
 		IndefinitelyDeferred: true,
 		SourceStatus:         "deferred",
+		StatusDetail:         "deferred",
 	}
 }
 
@@ -157,6 +162,7 @@ func beadCopyExemptMutations() map[string]func(beads.Bead) beads.Bead {
 		// the mutation that must NOT be refused, or the migration wedges.
 		"IndefinitelyDeferred": func(b beads.Bead) beads.Bead { b.IndefinitelyDeferred = false; return b },
 		"SourceStatus":         func(b beads.Bead) beads.Bead { b.SourceStatus = ""; return b },
+		"StatusDetail":         func(b beads.Bead) beads.Bead { b.StatusDetail = ""; return b },
 	}
 }
 

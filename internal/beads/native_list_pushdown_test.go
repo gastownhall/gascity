@@ -1043,10 +1043,30 @@ func TestCachingStoreOverNativeLiveOpenSkipsParkedRows(t *testing.T) {
 // the indefinite deferral.
 func TestSetBeadStatusClearsSourceStatus(t *testing.T) {
 	t.Parallel()
-	b := Bead{ID: "gc-1", Status: "open", SourceStatus: "blocked"}
+	b := Bead{ID: "gc-1", Status: "open", SourceStatus: "blocked", StatusDetail: "blocked"}
 	setBeadStatus(&b, "open")
 	if b.SourceStatus != "" {
 		t.Fatalf("SourceStatus after setBeadStatus(open) = %q, want empty", b.SourceStatus)
+	}
+	if b.StatusDetail != "" {
+		t.Fatalf("StatusDetail after setBeadStatus(open) = %q, want empty: the wire must not report a superseded status", b.StatusDetail)
+	}
+}
+
+// An event that carries a status replaces the wire status_detail with the
+// event's own (empty when it carries none); an event without a status keeps it.
+func TestMergeCacheEventPatchStatusDetail(t *testing.T) {
+	t.Parallel()
+	base := Bead{ID: "gc-1", Title: "task", Status: "open", SourceStatus: "blocked", StatusDetail: "blocked"}
+	for _, tt := range []struct{ name, payload, want string }{
+		{"status without detail", `{"id":"gc-1","status":"closed"}`, ""},
+		{"status with detail", `{"id":"gc-1","status":"open","status_detail":"review"}`, "review"},
+		{"no status", `{"id":"gc-1","title":"renamed"}`, "blocked"},
+	} {
+		patch, fields := decodeCloseReasonPatch(t, json.RawMessage(tt.payload))
+		if got := mergeCacheEventPatch(base, patch, fields).StatusDetail; got != tt.want {
+			t.Errorf("%s: merged StatusDetail = %q, want %q", tt.name, got, tt.want)
+		}
 	}
 }
 
