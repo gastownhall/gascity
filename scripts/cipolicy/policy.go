@@ -405,6 +405,8 @@ const (
 	//
 	// Rehashed for the merge of the whole-module compile bump above with the
 	// Windows evidence, release-mode and Windows-only-list bumps; none alters another.
+	// F1: one named herdr prompt-suffix test in the existing native Windows job,
+	// retaining its verbose output and exit status in windows-native.log.
 	//
 	// Bumped again (ci-speed-review-2026-11-20.md right-sizing): CodeQL's
 	// actions/javascript-typescript/python analyze legs (build-mode none,
@@ -422,7 +424,10 @@ const (
 	// trigger. Reviewed delta: four runs-on changes, one trigger and one
 	// step removed, one decision branch narrowed; no new job, step command
 	// or permission.
-	expectedCIExecutionHash     = "5012c26c0c7827214f055935a33c797d6bd6720fd14d0e9b8f701d8aa688c1c0"
+	//
+	// Rehashed for the merge of the right-sizing bump above with F1's herdr
+	// step; neither alters the other.
+	expectedCIExecutionHash     = "24f49984d8236a270422985f3a4e7f0aa8d22e7e7a184669981f07eddd675a7d"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,

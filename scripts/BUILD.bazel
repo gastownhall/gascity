@@ -89,6 +89,7 @@ go_test(
         "affected_preflight_test.go",
         "bazel_bep_summary_workflow_test.go",
         "bazel_callers_permissions_test.go",
+        "bazel_darwin_check_test.go",
         "bazel_fork_cache_test.go",
         "bazel_fresh_merge_test.go",
         "bazel_go_repository_tools_test.go",
@@ -109,6 +110,7 @@ go_test(
         "bd_contract_pins_test.go",
         "bd_version_pin_test.go",
         "build_provenance_test.go",
+        "census_growth_test.go",
         "check_core_boundary_test.go",
         "check_embedded_pins_test.go",
         "check_routed_test_rows_test.go",
@@ -252,6 +254,7 @@ go_test(
         "//internal/testpolicy/timingsummary",
         "//internal/testutil",
         "@com_github_burntsushi_toml//:toml",
+        "@com_github_itchyny_gojq//:gojq",
         "@in_gopkg_yaml_v3//:yaml_v3",
     ],
 )

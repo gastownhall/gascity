@@ -175,6 +175,7 @@ func sessionProgramStatus(mode runtime.ProgramStatusMode, resolved *config.Resol
 
 func sessionCreateHints(resolved *config.ResolvedProvider, sessionEnv map[string]string, mcpServers []runtime.MCPServerConfig, programStatus runtime.ProgramStatusArm) runtime.Config {
 	return runtime.Config{
+		ProviderName:           config.ProviderLaunchFamily(resolved),
 		Lifecycle:              runtime.Lifecycle(resolved.Lifecycle),
 		ReadyPromptPrefix:      resolved.ReadyPromptPrefix,
 		ReadyDelayMs:           resolved.ReadyDelayMs,
@@ -220,6 +221,7 @@ func legacySessionKind(metadata map[string]string) string {
 // -safety invariant (regression ga-g7go).
 func sessionResumeHints(resolved *config.ResolvedProvider, workDir string, sessionEnv map[string]string, mcpServers []runtime.MCPServerConfig, interactive bool, programStatus runtime.ProgramStatusArm) runtime.Config {
 	return runtime.Config{
+		ProviderName:           config.ProviderLaunchFamily(resolved),
 		WorkDir:                workDir,
 		Lifecycle:              runtime.Lifecycle(resolved.Lifecycle),
 		ReadyPromptPrefix:      resolved.ReadyPromptPrefix,
