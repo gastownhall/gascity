@@ -549,6 +549,7 @@ func compactGCLogLinesWithPrefix(log, prefix string) []string {
 	return matches
 }
 
+//nolint:unparam // marker type stays a parameter so the alert shape is explicit at each call site
 func assertCompactBeadsQuarantineAlert(t *testing.T, fixture compactScriptFixture, recipient, markerPath, markerType, reason string) {
 	t.Helper()
 	log := readCompactGCLog(t, fixture)

@@ -139,6 +139,8 @@ func TestCompactScriptRetryKeepsPendingPushWhenRemoteTipDoesNotMove(t *testing.T
 // once, but under the shared marker notification cadence (upstream #5624) the
 // dolt.compact.quarantine EVENT still fires on every cycle the marker is
 // stranded, so the event count is asserted separately from the mail count.
+//
+//nolint:unparam // keeps the alert shape explicit at each call site
 func assertCompactStaleMarkerAlertedOnce(t *testing.T, fixture compactScriptFixture, recipient, markerPath, markerType, reason string, wantEvents int) {
 	t.Helper()
 	log := readCompactGCLog(t, fixture)
