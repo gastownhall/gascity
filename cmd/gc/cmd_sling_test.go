@@ -848,6 +848,66 @@ func TestCliBeadRouterAllowsSameStoreRoute(t *testing.T) {
 	}
 }
 
+// TestCliBeadRouterStampsRouteLabelsForLabelGatedTarget covers the built-in
+// routing half of ga-18johz: a target whose routed tier is narrowed by
+// route_label/route_label_any only claims beads carrying those labels, so
+// built-in sling must stamp them alongside gc.routed_to (and keep the bead's
+// existing labels), or it routes demand its own target cannot claim.
+func TestCliBeadRouterStampsRouteLabelsForLabelGatedTarget(t *testing.T) {
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Agents: []config.Agent{{
+			Name:              "reviewer",
+			MaxActiveSessions: intPtr(3),
+			RouteLabel:        []string{"needs-review"},
+			RouteLabelAny:     []string{"urgent", "vip"},
+		}, {
+			Name:              "builder",
+			MaxActiveSessions: intPtr(3),
+		}},
+	}
+	store := newSlingTestStore()
+	var ids []string
+	for range 2 {
+		b, err := store.Create(beads.Bead{Title: "work", Type: "task", Status: "open", Labels: []string{"existing"}})
+		if err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+		ids = append(ids, b.ID)
+	}
+	deps := ptr(slingDepsWithStore(slingDeps{
+		CityName: "test-city",
+		CityPath: t.TempDir(),
+		Cfg:      cfg,
+		StoreRef: "city:test-city",
+	}, store))
+	router := cliBeadRouter{deps: deps}
+
+	for _, tt := range []struct {
+		beadID, target string
+		wantLabels     []string
+	}{
+		{beadID: ids[0], target: "reviewer", wantLabels: []string{"existing", "needs-review", "urgent"}},
+		{beadID: ids[1], target: "builder", wantLabels: []string{"existing"}},
+	} {
+		if err := router.Route(context.Background(), sling.RouteRequest{BeadID: tt.beadID, Target: tt.target}); err != nil {
+			t.Fatalf("route %s -> %s: %v", tt.beadID, tt.target, err)
+		}
+		bead, err := store.Get(tt.beadID)
+		if err != nil {
+			t.Fatalf("store.Get(%s): %v", tt.beadID, err)
+		}
+		if bead.Metadata["gc.routed_to"] != tt.target {
+			t.Errorf("%s: gc.routed_to = %q, want %q", tt.beadID, bead.Metadata["gc.routed_to"], tt.target)
+		}
+		got := slices.Clone(bead.Labels)
+		slices.Sort(got)
+		if !slices.Equal(got, tt.wantLabels) {
+			t.Errorf("%s: labels = %v, want %v", tt.beadID, got, tt.wantLabels)
+		}
+	}
+}
+
 func TestCliBeadRouterAllowsCityTargetFromCityStore(t *testing.T) {
 	cityPath := t.TempDir()
 	cfg := &config.City{
