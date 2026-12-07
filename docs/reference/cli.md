@@ -3900,6 +3900,8 @@ gc ready [flags]
 | `--exclude-type` | stringArray |  | drop beads of this issue type (repeatable) |
 | `--include-ephemeral` | bool |  | accept --include-ephemeral for bd-ready parity (every leg already spans the wisp tier) |
 | `--json` | bool | `true` | accept --json for bd-ready parity (output is always a JSON array) |
+| `--label` | stringSlice |  | only beads carrying ALL of these labels (comma-separated or repeatable) |
+| `--label-any` | stringSlice |  | only beads carrying AT LEAST ONE of these labels (comma-separated or repeatable) |
 | `--limit` | int |  | max beads to return (0 = unlimited) |
 | `--metadata-field` | stringArray |  | require metadata "key=value", or bare "key" for any non-empty value (repeatable) |
 | `--sort` | string |  | sort order: oldest\|newest (default: canonical ready order) |

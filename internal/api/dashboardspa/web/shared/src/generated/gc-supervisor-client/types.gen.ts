@@ -125,6 +125,8 @@ export type AgentPatch = {
     Provider: string | null;
     ResumeCommand: string | null;
     Rig: string;
+    RouteLabel: Array<string> | null;
+    RouteLabelAny: Array<string> | null;
     ScaleCheck: string | null;
     ScaleCheckAuthoritative: boolean | null;
     Scope: string | null;
@@ -22715,6 +22717,14 @@ export type GetV0CityByCityNameWorkReadyData = {
          * Drop beads carrying this label. Repeatable.
          */
         exclude_label?: Array<string> | null;
+        /**
+         * Keep only beads carrying this label. Repeatable; every one must be present.
+         */
+        label?: Array<string> | null;
+        /**
+         * Keep only beads carrying at least one of these labels. Repeatable.
+         */
+        label_any?: Array<string> | null;
         /**
          * Order: oldest or newest by created_at. Omitted is the canonical ready order (priority, created_at, id).
          */
