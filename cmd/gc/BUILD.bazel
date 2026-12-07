@@ -2070,6 +2070,7 @@ go_test(
         "order_dispatch_reserved_test.go",
         "order_dispatch_rotation_rebuild_test.go",
         "order_dispatch_seam_test.go",
+        "order_dispatch_starvation_carry_test.go",
         "order_dispatch_starvation_exclusions_test.go",
         "order_dispatch_starvation_test.go",
         "order_dispatch_suppression_test.go",

@@ -2127,6 +2127,45 @@ func (m *memoryOrderDispatcher) noteBudgetExhausted(ctx context.Context, unreach
 	}
 }
 
+// carryBudgetExclusionsFrom copies budget-exclusion streaks from a previous
+// dispatcher so a reload/rescan-triggered rebuild does not restart them at
+// zero — which would reset the one signal that notices the churn #8740 is
+// about: a rebuild cadence faster than the alert threshold would silence a
+// starved order forever. Only call after draining the previous dispatcher.
+//
+// Only streaks for orders THIS dispatcher still carries survive the copy,
+// which bounds the map the same way the suppression carry is bounded: an
+// order that is removed, renamed, rescoped or disabled leaves its streak
+// behind. Copied entries are values, so the two dispatchers never share map
+// state.
+func (m *memoryOrderDispatcher) carryBudgetExclusionsFrom(prev *memoryOrderDispatcher) {
+	if m == nil || prev == nil {
+		return
+	}
+	prev.cacheMu.Lock()
+	defer prev.cacheMu.Unlock()
+	if len(prev.budgetExclusions) == 0 {
+		return
+	}
+	live := make(map[string]struct{}, len(m.aa))
+	for i := range m.aa {
+		live[m.aa[i].ScopedName()] = struct{}{}
+	}
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if m.budgetExclusions == nil {
+		m.budgetExclusions = make(map[string]orderBudgetExclusion, len(prev.budgetExclusions))
+	}
+	for key, state := range prev.budgetExclusions {
+		if _, ok := live[key]; !ok {
+			continue
+		}
+		if _, ok := m.budgetExclusions[key]; !ok {
+			m.budgetExclusions[key] = state
+		}
+	}
+}
+
 // carryDispatchCursorFrom hands this dispatcher the previous one's rotation
 // position, so a reload/rescan-triggered rebuild resumes the budgeted pass
 // where the outgoing dispatcher left it instead of restarting at the ring's
