@@ -384,6 +384,77 @@ func TestFinalizeSoftFailsTransientLaneWithoutReadOnlyProof(t *testing.T) {
 	}
 }
 
+func TestFinalizeTransientLaneWithObservedMutationHardFails(t *testing.T) {
+	got := finalize([]LaneOutput{
+		{
+			LaneID:         lanePrimary,
+			Verdict:        VerdictBlocked,
+			FailureClass:   FailureClassTransient,
+			FailureReason:  "provider_timeout",
+			MutationsDelta: MutationsDelta{Changed: []StatusEntry{{Path: "main.go", Status: "M"}}},
+		},
+	})
+
+	if got.Verdict != VerdictFail {
+		t.Fatalf("Verdict = %q, want %q", got.Verdict, VerdictFail)
+	}
+	if got.FailureClass != FailureClassHard {
+		t.Fatalf("FailureClass = %q, want hard", got.FailureClass)
+	}
+	if !strings.Contains(got.FailureReason, "lane=primary reason=read_only_mutation_detected") {
+		t.Fatalf("FailureReason = %q, want lane=primary reason=read_only_mutation_detected", got.FailureReason)
+	}
+}
+
+func TestFinalizeTransientLaneWithFailedReadOnlyProofHardFailsWithCleanPeer(t *testing.T) {
+	got := finalize([]LaneOutput{
+		{
+			LaneID:              lanePrimary,
+			Verdict:             VerdictBlocked,
+			FailureClass:        FailureClassTransient,
+			FailureReason:       "provider_timeout",
+			ReadOnlyEnforcement: ReadOnlyEnforcement{Observed: true, Enabled: true, Passed: false},
+		},
+		{
+			LaneID:              laneSecondary,
+			Verdict:             VerdictPass,
+			ReadOnlyEnforcement: ReadOnlyEnforcement{Observed: true, Enabled: true, Passed: true},
+		},
+	})
+
+	if got.Verdict != VerdictFail {
+		t.Fatalf("Verdict = %q, want %q", got.Verdict, VerdictFail)
+	}
+	if got.FailureClass != FailureClassHard {
+		t.Fatalf("FailureClass = %q, want hard", got.FailureClass)
+	}
+	if !strings.Contains(got.FailureReason, "lane=primary reason=read_only_mutation_detected") {
+		t.Fatalf("FailureReason = %q, want lane=primary reason=read_only_mutation_detected", got.FailureReason)
+	}
+	if got.ReadOnlyEnforcement.Passed {
+		t.Fatalf("ReadOnlyEnforcement.Passed = true, want false when a lane observed a mutation")
+	}
+}
+
+func TestFinalizeTransientLaneUsageStillCounted(t *testing.T) {
+	got := finalize([]LaneOutput{
+		{
+			LaneID:        lanePrimary,
+			Verdict:       VerdictBlocked,
+			FailureClass:  FailureClassTransient,
+			FailureReason: "provider_rate_limited",
+			Usage:         &Usage{TotalTokens: 7},
+		},
+	})
+
+	if got.Verdict != VerdictBlocked {
+		t.Fatalf("Verdict = %q, want %q", got.Verdict, VerdictBlocked)
+	}
+	if got.Usage == nil || got.Usage.TotalTokens != 7 {
+		t.Fatalf("Usage = %#v, want TotalTokens 7", got.Usage)
+	}
+}
+
 func TestFinalizeFindingsRequestChanges(t *testing.T) {
 	got := finalize([]LaneOutput{
 		{
