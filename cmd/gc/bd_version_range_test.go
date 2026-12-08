@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -344,5 +346,73 @@ func TestBDVersionRangeDoctorReport(t *testing.T) {
 				t.Fatalf("result = %+v, want status %v with message containing %q", res, tt.wantStatus, tt.wantMsg)
 			}
 		})
+	}
+}
+
+// stubOutOfRangeBdForCommands answers bd 1.5.0 and fails the test if the Dolt
+// identity probe runs, which would mean the range refusal was skipped.
+func stubOutOfRangeBdForCommands(t *testing.T) {
+	t.Helper()
+	t.Setenv(bdVersionGuardEnv, "")
+	oldLookPath := initLookPath
+	initLookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+	t.Cleanup(func() { initLookPath = oldLookPath })
+	oldRunVersion := initRunVersion
+	initRunVersion = func(binary string) (string, error) {
+		switch binary {
+		case "bd":
+			return "bd version 1.5.0 (x)", nil
+		case "dolt":
+			return "dolt version 2.8.0", nil
+		default:
+			return binary + " version", nil
+		}
+	}
+	t.Cleanup(func() { initRunVersion = oldRunVersion })
+	oldDoltConfigGet := initRunDoltConfigGet
+	initRunDoltConfigGet = func(context.Context, string) (string, error) {
+		t.Fatal("Dolt identity probed: the bd range refusal did not stop the command")
+		return "", nil
+	}
+	t.Cleanup(func() { initRunDoltConfigGet = oldDoltConfigGet })
+}
+
+const wantBd150RefusalLine = "  - bd (found v1.5.0; this gc supports bd >= 1.3.0 and < 1.5.0)\n    Install: " + bdOutOfRangeInstallHint
+
+func TestDoStartRefusesOutOfRangeBd(t *testing.T) {
+	clearInheritedBeadsEnv(t)
+	configureIsolatedRuntimeEnv(t)
+	t.Setenv("GC_BEADS", "")
+	t.Setenv("GC_DOLT", "")
+	stubOutOfRangeBdForCommands(t)
+	cityPath := writeBootstrappedManagedBdCity(t)
+
+	var stdout, stderr bytes.Buffer
+	if code := doStart([]string{cityPath}, true, &stdout, &stderr); code != 1 {
+		t.Fatalf("doStart code = %d, want 1; stderr=%q", code, stderr.String())
+	}
+	text := stderr.String()
+	for _, want := range []string{"gc start: missing required dependencies:", wantBd150RefusalLine} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("stderr missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestFinalizeInitRefusesOutOfRangeBd(t *testing.T) {
+	configureIsolatedRuntimeEnv(t)
+	t.Setenv("GC_BEADS", "bd")
+	stubOutOfRangeBdForCommands(t)
+	cityPath := writeBootstrappedManagedBdCity(t)
+
+	var stdout, stderr bytes.Buffer
+	if code := finalizeInit(cityPath, &stdout, &stderr, initFinalizeOptions{commandName: "gc init", noStart: true}); code != 1 {
+		t.Fatalf("finalizeInit = %d, want 1; stderr=%q", code, stderr.String())
+	}
+	text := stderr.String()
+	for _, want := range []string{"gc init: missing required dependencies:", wantBd150RefusalLine} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("stderr missing %q:\n%s", want, text)
+		}
 	}
 }

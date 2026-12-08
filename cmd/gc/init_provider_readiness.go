@@ -661,11 +661,9 @@ var initRunVersion = func(binary string) (string, error) {
 // Minimum versions for beads-provider binaries.
 const (
 	doltMinVersion = doltversion.ManagedMin // sql-server features used by gc-beads-bd
-	bdMinVersion   = "1.0.4"                // BdStore shell-out interface, including bd create --id
-	// Fresh provider-owned scopes use bd's persisted ownership and transport
-	// contract, introduced with the 1.3 release candidate. Existing ready
-	// stores retain the established compatibility floor.
-	bdFreshProviderMinVersion = "1.3.0"
+	// bd's floor is the bottom of the supported range (bd_version_range.go)
+	// for every scope; the range's ceiling is bdSupportedMaxExclusive.
+	bdMinVersion = bdSupportedMin
 )
 
 // checkHardDependencies verifies that all required binaries are available
@@ -675,20 +673,36 @@ const (
 // sees the actual error.
 func checkHardDependencies(cityPath string) []missingDep {
 	type dep struct {
-		name        string
-		installHint string
-		minVersion  string      // empty = no version check
-		condition   func() bool // if non-nil, only checked when true
-		available   func() bool // if non-nil, custom availability probe
+		name                string
+		installHint         string
+		minVersion          string      // empty = no version check
+		maxVersionExclusive string      // empty = no ceiling
+		condition           func() bool // if non-nil, only checked when true
+		available           func() bool // if non-nil, custom availability probe
 	}
 
 	needsBd := initNeedsBdTooling(cityPath)
-	bdRequiredVersion := bdMinVersion
-	if pending, err := providerScopeOwnershipHasInitializingEntry(cityPath); err != nil || pending {
-		// A corrupt journal must not silently lower the dependency floor to
-		// legacy compatibility. Normal ownership admission will surface the
-		// journal error before lifecycle work begins.
-		bdRequiredVersion = bdFreshProviderMinVersion
+	// Each `<binary> version` runs at most once per check: bd's verdict also
+	// picks the Dolt floor below.
+	versionLines := map[string]string{}
+	readVersion := func(binary string) (string, error) {
+		if line, ok := versionLines[binary]; ok {
+			return line, nil
+		}
+		line, err := initRunVersion(binary)
+		if err == nil {
+			versionLines[binary] = line
+		}
+		return line, err
+	}
+	doltRequiredVersion := doltMinVersion
+	if needsBd {
+		if _, err := initLookPath("bd"); err == nil {
+			if line, err := readVersion("bd"); err == nil && bdNeedsDolt26(classifyBDVersionLine(line)) &&
+				compareVersions(doltRequiredVersion, bd14DoltMinVersion) < 0 {
+				doltRequiredVersion = bd14DoltMinVersion
+			}
+		}
 	}
 
 	deps := []dep{
@@ -707,14 +721,15 @@ func checkHardDependencies(cityPath string) []missingDep {
 		{
 			name:        "dolt",
 			installHint: "https://github.com/dolthub/dolt/releases",
-			minVersion:  doltMinVersion,
+			minVersion:  doltRequiredVersion,
 			condition:   func() bool { return needsBd },
 		},
 		{
-			name:        "bd",
-			installHint: "https://github.com/gastownhall/beads/releases",
-			minVersion:  bdRequiredVersion,
-			condition:   func() bool { return needsBd },
+			name:                "bd",
+			installHint:         "https://github.com/gastownhall/beads/releases",
+			minVersion:          bdMinVersion,
+			maxVersionExclusive: bdSupportedMaxExclusive,
+			condition:           func() bool { return needsBd },
 		},
 		{
 			name:        "flock",
@@ -761,12 +776,34 @@ func checkHardDependencies(cityPath string) []missingDep {
 			continue
 		}
 		if d.minVersion != "" {
-			if ver, ok := depMeetsMinVersion(d.name, d.minVersion); ver != "" && !ok {
+			line, err := readVersion(d.name)
+			if err != nil {
+				continue
+			}
+			ver, ok, reason := depVersionInRange(d.name, line, d.minVersion, d.maxVersionExclusive)
+			if ver == "" || ok {
+				continue
+			}
+			if d.maxVersionExclusive == "" {
 				missing = append(missing, missingDep{
-					name:        fmt.Sprintf("%s (found v%s, need v%s+)", d.name, ver, d.minVersion),
+					name:        fmt.Sprintf("%s (found v%s, %s)", d.name, ver, reason),
 					installHint: d.installHint,
 				})
+				continue
 			}
+			if d.name == "bd" && bdVersionGuardWarnOnly() {
+				bdVersionGuardWarn(fmt.Sprintf("bd v%s is outside the supported range (%s); continuing because %s",
+					ver, reason, bdVersionGuardOverrideText()))
+				continue
+			}
+			installHint := d.installHint
+			if d.name == "bd" {
+				installHint = bdOutOfRangeInstallHint
+			}
+			missing = append(missing, missingDep{
+				name:        fmt.Sprintf("%s (found v%s; %s)", d.name, ver, reason),
+				installHint: installHint,
+			})
 		}
 	}
 	return missing
@@ -957,26 +994,31 @@ func initConfigForBdTooling(cityPath string) (*config.City, bool) {
 	return cfg, true
 }
 
-func depMeetsMinVersion(binary, minVersion string) (string, bool) {
-	line, err := initRunVersion(binary)
-	if err != nil {
-		return "", true
-	}
+// depVersionInRange checks one `<binary> version` line against a floor and an
+// optional exclusive ceiling. found is empty when the version could not be
+// parsed, which never refuses. reason explains a refusal.
+func depVersionInRange(binary, line, minVersion, maxExclusive string) (found string, ok bool, reason string) {
 	if binary == "dolt" {
 		info, err := doltversion.CheckFinalMinimum(line, minVersion)
 		if errors.Is(err, doltversion.ErrPreRelease) || errors.Is(err, doltversion.ErrBelowMinimum) {
-			return info.Raw, false
+			return info.Raw, false, fmt.Sprintf("need v%s+", minVersion)
 		}
 		if err != nil {
-			return "", true
+			return "", true, ""
 		}
-		return info.Raw, true
+		return info.Raw, true, ""
 	}
-	ver := parseDepVersionLine(line)
-	if ver == "" {
-		return "", true
+	v := classifyVersionLineInRange(line, minVersion, maxExclusive)
+	if !v.Parsed {
+		return "", true, ""
 	}
-	return ver, compareVersions(ver, minVersion) >= 0
+	if v.Supported() {
+		return v.Version, true, ""
+	}
+	if maxExclusive == "" {
+		return v.Version, false, fmt.Sprintf("need v%s+", minVersion)
+	}
+	return v.Version, false, supportedRangeText(binary, minVersion, maxExclusive)
 }
 
 func parseDepVersionLine(line string) string {
