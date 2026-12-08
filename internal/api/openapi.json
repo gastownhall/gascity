@@ -458,6 +458,24 @@
           "Rig": {
             "type": "string"
           },
+          "RouteLabel": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "RouteLabelAny": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "ScaleCheck": {
             "type": [
               "string",
@@ -636,7 +654,9 @@
           "MaxActiveSessions",
           "MinActiveSessions",
           "ScaleCheck",
-          "ScaleCheckAuthoritative"
+          "ScaleCheckAuthoritative",
+          "RouteLabel",
+          "RouteLabelAny"
         ],
         "type": "object"
       },
@@ -59999,6 +60019,38 @@
             "name": "exclude_label",
             "schema": {
               "description": "Drop beads carrying this label. Repeatable.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Keep only beads carrying this label. Repeatable; every one must be present.",
+            "explode": true,
+            "in": "query",
+            "name": "label",
+            "schema": {
+              "description": "Keep only beads carrying this label. Repeatable; every one must be present.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Keep only beads carrying at least one of these labels. Repeatable.",
+            "explode": true,
+            "in": "query",
+            "name": "label_any",
+            "schema": {
+              "description": "Keep only beads carrying at least one of these labels. Repeatable.",
               "items": {
                 "type": "string"
               },

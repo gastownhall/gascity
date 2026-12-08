@@ -1478,6 +1478,8 @@ export const zAgentPatch = z.object({
     Provider: z.string().nullable(),
     ResumeCommand: z.string().nullable(),
     Rig: z.string(),
+    RouteLabel: z.array(z.string()).nullable(),
+    RouteLabelAny: z.array(z.string()).nullable(),
     ScaleCheck: z.string().nullable(),
     ScaleCheckAuthoritative: z.boolean().nullable(),
     Scope: z.string().nullable(),
@@ -12251,6 +12253,8 @@ export const zGetV0CityByCityNameWorkReadyQuery = z.object({
     metadata_field: z.array(z.string()).nullish(),
     exclude_type: z.array(z.string()).nullish(),
     exclude_label: z.array(z.string()).nullish(),
+    label: z.array(z.string()).nullish(),
+    label_any: z.array(z.string()).nullish(),
     sort: z.enum(['oldest', 'newest']).optional(),
     limit: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }).optional(),
     status: z.enum([

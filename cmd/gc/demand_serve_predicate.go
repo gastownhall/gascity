@@ -63,11 +63,28 @@ func demandServableForTemplates(cfg *config.City, b beads.Bead, templates map[st
 	}
 	for _, candidate := range controllerDemandRouteCandidates(b) {
 		normalized := agentutil.NormalizePoolRouteTarget(cfg, candidate)
-		if _, ok := templates[normalized]; ok && controlRowServableByTemplate(cfg, b, normalized) {
+		if _, ok := templates[normalized]; ok && controlRowServableByTemplate(cfg, b, normalized) && routeLabelsServableByTemplate(cfg, b, normalized) {
 			return normalized, true
 		}
 	}
 	return "", false
+}
+
+// routeLabelsServableByTemplate applies the template's route_label and
+// route_label_any narrowing to one row. A label-gated template's routed tier
+// passes --label/--label-any (config.Agent.PoolDemandServeRules), so a routed
+// row missing those labels is served to none of its workers; counting it would
+// spawn a seat that reads empty and drains, every tick. A template that sets
+// no route labels, an unresolvable template, and a nil cfg pass.
+func routeLabelsServableByTemplate(cfg *config.City, b beads.Bead, template string) bool {
+	if cfg == nil {
+		return true
+	}
+	agentCfg, ok := findAgentByQualified(cfg, template)
+	if !ok {
+		return true
+	}
+	return agentCfg.PoolDemandServeRules().MatchesLabels(b.Labels)
 }
 
 // controlRowServableByTemplate applies the control-dispatcher ownership rule to

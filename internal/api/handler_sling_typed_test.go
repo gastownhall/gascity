@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/beads/splittest"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/sling"
@@ -81,6 +83,39 @@ func TestAPIBeadRouterWithNoStoreRefuses(t *testing.T) {
 	err := r.Route(t.Context(), sling.RouteRequest{BeadID: "gc-1", Target: "myrig/worker"})
 	if err == nil || !strings.Contains(err.Error(), "requires a store") {
 		t.Fatalf("Route with no store = %v, want the requires-a-store refusal", err)
+	}
+}
+
+// TestAPIBeadRouterStampsRouteLabelsForLabelGatedTarget pins the API's
+// built-in routing to the same claim-label stamp as the CLI: a target whose
+// routed tier is narrowed by route_label/route_label_any gets a bead carrying
+// those labels, so the route never creates demand its own workers cannot claim.
+func TestAPIBeadRouterStampsRouteLabelsForLabelGatedTarget(t *testing.T) {
+	state := newFakeState(t)
+	state.cfg.Agents = append(state.cfg.Agents, config.Agent{
+		Name: "reviewer", Dir: "myrig", MaxActiveSessions: intPtr(3),
+		RouteLabel: []string{"needs-review"}, RouteLabelAny: []string{"urgent", "vip"},
+	})
+	rig := beads.NewMemStore()
+	b, err := rig.Create(beads.Bead{Title: "review me", Type: "task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := apiBeadRouter{server: New(state), store: beadstest.Work(rig)}
+	if err := r.Route(t.Context(), sling.RouteRequest{BeadID: b.ID, Target: "myrig/reviewer"}); err != nil {
+		t.Fatalf("route: %v", err)
+	}
+	got, err := rig.Get(b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Metadata["gc.routed_to"] != "myrig/reviewer" {
+		t.Errorf("gc.routed_to = %q, want myrig/reviewer", got.Metadata["gc.routed_to"])
+	}
+	labels := slices.Clone(got.Labels)
+	slices.Sort(labels)
+	if want := []string{"needs-review", "urgent"}; !slices.Equal(labels, want) {
+		t.Errorf("labels = %v, want %v", labels, want)
 	}
 }
 

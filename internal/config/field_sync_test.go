@@ -222,6 +222,8 @@ func TestApplyAgentPatchCoversAllFields(t *testing.T) {
 		MinActiveSessions:       intVal(1),
 		ScaleCheck:              strVal("echo 3"),
 		ScaleCheckAuthoritative: boolPtr(true),
+		RouteLabel:              []string{"needs-review"},
+		RouteLabelAny:           []string{"urgent", "escalated"},
 		OptionDefaults:          map[string]string{"model": "sonnet"},
 	}
 
@@ -381,6 +383,8 @@ func TestApplyAgentOverrideCoversAllFields(t *testing.T) {
 		MinActiveSessions:       intVal(1),
 		ScaleCheck:              strVal("echo 3"),
 		ScaleCheckAuthoritative: boolPtr(true),
+		RouteLabel:              []string{"needs-review"},
+		RouteLabelAny:           []string{"urgent", "escalated"},
 		OptionDefaults:          map[string]string{"model": "sonnet"},
 	}
 
