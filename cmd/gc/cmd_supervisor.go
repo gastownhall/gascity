@@ -1880,6 +1880,60 @@ func initFailureBDChanged(cityPath string, recorded bdBinaryFingerprint) bool {
 	return now.Path != recorded.Path || now.Size != recorded.Size || !now.ModTime.Equal(recorded.ModTime)
 }
 
+// initFailureBDSeries is the series of the bd on PATH ("1.3", "1.4"; ""
+// when unread), for classifying an init failure. A variable so tests pin it.
+var initFailureBDSeries = func() string {
+	v, err := cachedBDVersion("bd")
+	if err != nil || !v.Parsed {
+		return ""
+	}
+	return v.Series
+}
+
+// initFailureScopeProxied reports whether the bd scope an init failure names
+// is on bd's proxied-server path: the rig of an "init rig %q beads" step, the
+// city for "init city beads", and otherwise any scope of the city. A
+// variable so tests choose the topology.
+var initFailureScopeProxied = func(cityPath, msg string) bool {
+	cfg, err := loadCityConfig(cityPath, io.Discard)
+	if err != nil {
+		cfg = nil
+	}
+	scopes := schemaMigrationScopes(cityPath, cfg)
+	for _, s := range scopes {
+		if s.Kind == "rig" && strings.Contains(msg, fmt.Sprintf("init rig %q beads:", s.Name)) {
+			return s.Proxied
+		}
+	}
+	for _, s := range scopes {
+		if s.Kind == "city" && strings.Contains(msg, "init city beads:") {
+			return s.Proxied
+		}
+	}
+	for _, s := range scopes {
+		if s.Proxied {
+			return true
+		}
+	}
+	return false
+}
+
+// noteInitFailureStoreAheadOfBD13 marks an init failure of the city at
+// cityPath as a store ahead of bd 1.3.x (noteStoreAheadOfBD13) when bd 1.3.x
+// is on PATH and the failing scope is proxied, so classifyInitFailureMessage
+// gives it the store-ahead class. It reads the scope topology only for a
+// failure that carries bd13ProxiedOpenRefusedRE.
+func noteInitFailureStoreAheadOfBD13(cityPath, msg string) string {
+	if !bd13ProxiedOpenRefusedRE.MatchString(msg) || strings.Contains(msg, storeOpenedByNewerBDNote) {
+		return msg
+	}
+	series := initFailureBDSeries()
+	if series != "1.3" {
+		return msg
+	}
+	return noteStoreAheadOfBD13(msg, initFailureScopeProxied(cityPath, msg), series)
+}
+
 // supervisorPrepareCity is the supervisor's critical city initialization. A
 // variable so tests can fail it with a chosen message.
 var supervisorPrepareCity = prepareCityForSupervisor
@@ -2203,6 +2257,7 @@ func startOneCity(
 	// it (the pre-runtime branches, and publishManagedCity for everything
 	// after it) or needs it cleared, so the delete belongs here, once.
 	recordInitFailure := func(cityName, msg string) {
+		msg = noteInitFailureStoreAheadOfBD13(path, msg)
 		fmt.Fprintln(stderr, logutil.FormatFatalLine(msg))                              //nolint:errcheck // best-effort stderr
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': %s (skipping)\n", cityName, msg) //nolint:errcheck
 		var configMod time.Time
@@ -2246,7 +2301,7 @@ func startOneCity(
 			case class == initFailureMigrationPending:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending, next check in %s\n", cityName, delay) //nolint:errcheck
 			case class == initFailureStoreAhead && prevClass != initFailureStoreAhead:
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd: it was migrated to a schema %s does not know, and bd refuses it: %s. Run `gc start %s` for every store. Re-checking every %s, and at once when the bd binary changes.\n", cityName, cityBDLabel(bdFingerprint), storeAheadRemedy, path, delay) //nolint:errcheck
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd: a newer bd has migrated or opened it, and %s refuses it: %s. Run `gc start %s` for every store. Re-checking every %s, and at once when the bd binary changes.\n", cityName, cityBDLabel(bdFingerprint), storeAheadRemedy, path, delay) //nolint:errcheck
 			case class == initFailureStoreAhead:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd, next check in %s\n", cityName, delay) //nolint:errcheck
 			case class == initFailureStructural && isBDOutOfRangeMessage(msg):

@@ -96,6 +96,37 @@ type bdSchemaRefusal struct {
 	DBVersion     int
 	BinaryVersion int
 	Remedy        migrateRemedy
+	// OpenedByNewerBD is a store ahead of bd 1.3.x that bd 1.3.x could not
+	// open at all, so neither schema version is known (see
+	// noteStoreAheadOfBD13).
+	OpenedByNewerBD bool
+}
+
+// bd13ProxiedOpenRefusedRE matches the MySQL error text with which bd 1.3.x
+// can fail to open a proxied store that a newer bd has already opened: bd
+// 1.3.x starts its own server on the store and its login fails before any
+// schema check, so the refusal never carries the "knows up to" skew text.
+var bd13ProxiedOpenRefusedRE = regexp.MustCompile(`Access denied for user 'root'`)
+
+// storeOpenedByNewerBDNote is the note noteStoreAheadOfBD13 appends. It is
+// gc's own text, so classifyBDSchemaRefusal can recognise the classified
+// failure later from the message alone (the supervisor re-classifies the
+// message it recorded).
+const storeOpenedByNewerBDNote = "gc: bd 1.3.x cannot open this proxied store: a newer bd has opened it"
+
+// noteStoreAheadOfBD13 marks text as a store ahead of bd 1.3.x when bd 1.3.x
+// on PATH failed to open a proxied scope with bd13ProxiedOpenRefusedRE. Only
+// that combination is classified: the same text from a scope that is not
+// proxied, or under another bd series, is some other failure and text is
+// returned unchanged. bdSeries is the bd on PATH ("1.3", "1.4"; "" unknown).
+func noteStoreAheadOfBD13(text string, proxied bool, bdSeries string) string {
+	if !proxied || bdSeries != "1.3" || strings.Contains(text, storeOpenedByNewerBDNote) {
+		return text
+	}
+	if _, ok := classifyBDSchemaRefusal(text); ok || !bd13ProxiedOpenRefusedRE.MatchString(text) {
+		return text
+	}
+	return text + " (" + storeOpenedByNewerBDNote + ")"
 }
 
 // bdSchemaMismatchRE matches bd's schema refusals in both directions:
@@ -121,6 +152,9 @@ func classifyBDSchemaRefusal(text string) (bdSchemaRefusal, bool) {
 	if m == nil {
 		c := bdMigrateConsentRE.FindStringSubmatch(text)
 		if c == nil {
+			if strings.Contains(text, storeOpenedByNewerBDNote) {
+				return bdSchemaRefusal{State: schemaAhead, OpenedByNewerBD: true}, true
+			}
 			return bdSchemaRefusal{}, false
 		}
 		dbS, binS := c[1], c[2]
@@ -167,13 +201,17 @@ func isMigrationPendingRefusal(text string) bool {
 
 // isStoreAheadOfBD13Refusal reports whether text is a bd 1.3.x refusing a
 // store already migrated past the bd 1.3 schema (the schema this gc's beads
-// library links), i.e. by bd 1.4 (owner scenario D4). Installing bd 1.4 fixes
-// it. Any other "knows up to" refusal (an older skew, or a store past bd
-// 1.4's schema) is not this case.
+// library links), i.e. by bd 1.4 (owner scenario D4), or a proxied store a
+// newer bd has opened (noteStoreAheadOfBD13). Installing bd 1.4 fixes it. Any
+// other "knows up to" refusal (an older skew, or a store past bd 1.4's
+// schema) is not this case.
 func isStoreAheadOfBD13Refusal(text string) bool {
 	r, ok := classifyBDSchemaRefusal(text)
 	if !ok || r.State != schemaAhead {
 		return false
+	}
+	if r.OpenedByNewerBD {
+		return true
 	}
 	bd13Main, _ := beads.PinnedSchemaCursors()
 	return r.BinaryVersion <= bd13Main && r.DBVersion > bd13Main
@@ -190,6 +228,9 @@ type scopeSchemaState struct {
 	// BinaryMain is the schema the city's bd expects (or knows up to).
 	BinaryMain int
 	Remedy     migrateRemedy
+	// OpenedByNewerBD is an ahead scope bd 1.3.x could not open at all (a
+	// proxied store a newer bd has opened): DBMain and BinaryMain are unknown.
+	OpenedByNewerBD bool
 	// ViaGC is a scope on gc's managed Dolt sql-server (direct transport): a
 	// plain bd cannot reach it while the city is stopped, so the operator
 	// migrates it through `gc bd`, which starts that server.
@@ -470,12 +511,13 @@ func probeCitySchemaStates(cityPath string, cfg *config.City, opts schemaProbeOp
 			res.Scopes[i] = st
 			return
 		}
-		text := readErr.Error() + "\n" + string(out)
+		text := noteStoreAheadOfBD13(readErr.Error()+"\n"+string(out), scope.Proxied, v.Series)
 		if r, ok := classifyBDSchemaRefusal(text); ok && (r.State == schemaAhead || !res.AheadOnly) {
 			st.State = r.State
 			st.DBMain = r.DBVersion
 			st.BinaryMain = r.BinaryVersion
 			st.Remedy = r.Remedy
+			st.OpenedByNewerBD = r.OpenedByNewerBD
 		} else {
 			st.State = schemaUnknown
 			st.Detail = schemaProbeDetail(readErr.Error())
@@ -632,9 +674,11 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 		line("     BD_ALLOW_MIGRATE, and migrate every store listed before starting the city.")
 		line("  4. gc start %s", city)
 		line("")
-		line("To stay on bd 1.3.x instead: run `bd dolt stop` with bd 1.4 in each store's")
-		line("directory first, then install bd 1.3.4 (a bd 1.3 cannot replace a proxy that bd")
-		line("1.4 started; it times out after 15s).")
+		line("To stay on bd 1.3.x instead: do not run bd 1.4, or gc start with bd 1.4")
+		line("installed, against this city at all. bd 1.3.x may refuse a store that any bd")
+		line("1.4.x has opened, this check included. If that has happened: run `bd dolt stop`")
+		line("with bd 1.4 in each store's directory, install bd 1.3.4, and restore each store")
+		line("from a backup taken before bd 1.4 first ran.")
 	}
 	if len(ahead) > 0 {
 		if len(pending) > 0 {
@@ -644,6 +688,10 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 		line("and bd %s refuses every read and write on them:", bdVersion)
 		line("")
 		for _, s := range ahead {
+			if s.OpenedByNewerBD {
+				line("  %s   a newer bd has opened this store; bd %s cannot open it", scopeRow(s), bdVersion)
+				continue
+			}
 			line("  %s   schema v%d, bd %s knows up to v%d", scopeRow(s), s.DBMain, bdVersion, s.BinaryMain)
 		}
 		line("")
@@ -733,12 +781,13 @@ func beadsSchemaMigrationReport(cityPath string, res schemaProbeResult) doctor.B
 	rep := doctor.BeadsSchemaMigrationReport{BDVersion: res.BDVersion, Probed: res.Probed, AheadOnly: res.AheadOnly}
 	for _, s := range res.Scopes {
 		sc := doctor.BeadsSchemaScope{
-			Label:         s.Label(),
-			Root:          s.Root,
-			State:         string(s.State),
-			DBVersion:     s.DBMain,
-			BinaryVersion: s.BinaryMain,
-			Detail:        s.Detail,
+			Label:           s.Label(),
+			Root:            s.Root,
+			State:           string(s.State),
+			DBVersion:       s.DBMain,
+			BinaryVersion:   s.BinaryMain,
+			OpenedByNewerBD: s.OpenedByNewerBD,
+			Detail:          s.Detail,
 		}
 		if s.State == schemaPending {
 			sc.Command = migrationCommandFor(s)

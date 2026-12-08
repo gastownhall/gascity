@@ -18,6 +18,9 @@ type BeadsSchemaScope struct {
 	// city's bd expects (pending) or knows up to (ahead).
 	DBVersion     int
 	BinaryVersion int
+	// OpenedByNewerBD is an ahead scope the bd on PATH could not open at all
+	// (a newer bd has opened it), so neither version is known.
+	OpenedByNewerBD bool
 	// Command is the exact operator command for a pending scope.
 	Command string
 	// Detail is an unclassified failure, or why the scope was not checked.
@@ -99,8 +102,13 @@ func (c *BeadsSchemaMigrationCheck) Run(_ *CheckContext) *CheckResult {
 		r.FixHint = strings.Join(guidanceLines(rep.Guidance), "\n      ")
 	case len(ahead) > 0:
 		r.Status = StatusError
-		r.Message = fmt.Sprintf("beads store %s is at schema v%d, newer than bd %s knows (v%d): the store needs bd >= 1.4",
-			scopeLabels(ahead), ahead[0].DBVersion, rep.BDVersion, ahead[0].BinaryVersion)
+		if ahead[0].OpenedByNewerBD {
+			r.Message = fmt.Sprintf("beads store %s was opened by a newer bd, and bd %s cannot open it: the store needs bd >= 1.4",
+				scopeLabels(ahead), rep.BDVersion)
+		} else {
+			r.Message = fmt.Sprintf("beads store %s is at schema v%d, newer than bd %s knows (v%d): the store needs bd >= 1.4",
+				scopeLabels(ahead), ahead[0].DBVersion, rep.BDVersion, ahead[0].BinaryVersion)
+		}
 		r.Details = guidanceLines(rep.Guidance)
 		r.FixHint = strings.Join(guidanceLines(rep.Guidance), "\n      ")
 	case rep.AheadOnly && len(unknown) == 0:
