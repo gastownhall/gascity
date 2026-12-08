@@ -136,9 +136,19 @@ func bdPinnedAt(binary string) string {
 }
 
 // bdVersionGuardWarnOnly reports whether the operator downgraded the range
-// guard to a warning.
+// guard to a warning. Only the exact value "warn" does: any other non-empty
+// value (" warn", "WARN", "off") leaves the guard on, and gc says so once per
+// process so a near-miss spelling is not silently ignored.
 func bdVersionGuardWarnOnly() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv(bdVersionGuardEnv)), "warn")
+	v := os.Getenv(bdVersionGuardEnv)
+	if v == "warn" {
+		return true
+	}
+	if v != "" && bdVersionNoticeFirst(&bdVersionCache.guardWarned, v) {
+		bdVersionGuardWarn(fmt.Sprintf("%s=%q is not recognized and is ignored; only %s relaxes the bd version guard",
+			bdVersionGuardEnv, v, bdVersionGuardOverrideText()))
+	}
+	return false
 }
 
 // bdVersionGuardWarn reports an out-of-range bd allowed by the override.
@@ -218,22 +228,79 @@ func cityBDLabel(fp bdBinaryFingerprint) string {
 	return "the city's bd (" + fp.Path + ")"
 }
 
-// bdVersionCache holds one verdict per bd executable, keyed by its resolved
-// path, so cities that pin different bds keep their own verdicts.
-var bdVersionCache struct {
-	mu      sync.Mutex
-	entries map[string]bdVersionCacheEntry
-}
+// bdVersionFailureRetryAfter is how long a failed `bd version` read is
+// remembered for an unchanged binary. A short-lived command (gc start, gc
+// init, gc doctor) reads bd at most once; a long-lived supervisor retries a
+// hung or failing bd no more often than this, rather than stalling every city
+// start on the probe's retry budget. A changed binary is re-read at once.
+var bdVersionFailureRetryAfter = 10 * time.Minute
 
-type bdVersionCacheEntry struct {
+// bdVersionNow is time.Now; tests replace it.
+var bdVersionNow = time.Now
+
+// bdVersionRead is the remembered `<binary> version` read of one bd
+// executable.
+type bdVersionRead struct {
+	// mu is held across the read, so concurrent callers asking about the
+	// same binary share one read.
+	mu          sync.Mutex
+	valid       bool
 	fingerprint bdBinaryFingerprint
 	verdict     bdVersionVerdict
+	err         error
+	readAt      time.Time
+}
+
+// bdVersionCache holds one read per bd executable, keyed by its resolved
+// path, so cities that pin different bds keep their own verdicts and never
+// evict each other's. It also remembers the notices gc gives once per
+// process.
+var bdVersionCache struct {
+	mu          sync.Mutex
+	reads       map[string]*bdVersionRead
+	notices     sync.Mutex
+	warned      map[string]bool
+	guardWarned map[string]bool
 }
 
 func resetBDVersionCache() {
 	bdVersionCache.mu.Lock()
+	bdVersionCache.reads = nil
+	bdVersionCache.mu.Unlock()
+	bdVersionCache.notices.Lock()
+	bdVersionCache.warned = nil
+	bdVersionCache.guardWarned = nil
+	bdVersionCache.notices.Unlock()
+}
+
+// bdVersionNoticeFirst reports whether this is the first time this process
+// sees key in set, and records it.
+func bdVersionNoticeFirst(set *map[string]bool, key string) bool {
+	bdVersionCache.notices.Lock()
+	defer bdVersionCache.notices.Unlock()
+	if *set == nil {
+		*set = map[string]bool{}
+	}
+	if (*set)[key] {
+		return false
+	}
+	(*set)[key] = true
+	return true
+}
+
+// bdVersionReadFor returns the cache slot of the bd executable at path.
+func bdVersionReadFor(path string) *bdVersionRead {
+	bdVersionCache.mu.Lock()
 	defer bdVersionCache.mu.Unlock()
-	bdVersionCache.entries = nil
+	if bdVersionCache.reads == nil {
+		bdVersionCache.reads = map[string]*bdVersionRead{}
+	}
+	slot := bdVersionCache.reads[path]
+	if slot == nil {
+		slot = &bdVersionRead{}
+		bdVersionCache.reads[path] = slot
+	}
+	return slot
 }
 
 // bdVersionTextFlag pins the text form of `bd version`. Without --json on
@@ -275,35 +342,62 @@ func readDepVersionLine(name, binary string) (string, error) {
 
 // cachedBDVersion classifies the bd executable binary ("bd" from PATH, or a
 // city's absolute pin), reading its version (readBDVersionLine) at most once
-// per binary fingerprint. A binary that cannot be stat'ed is read uncached; a
-// failed read is never cached.
+// per binary fingerprint, whatever the outcome: a failed read (a hung bd that
+// exhausts the probe's retry budget) is remembered too, for
+// bdVersionFailureRetryAfter, so gc start's dependency check, its store
+// schema probe and the supervisor's range check never each pay that budget
+// again. A binary that cannot be stat'ed is read uncached. Concurrent callers
+// asking about one binary share one read.
 func cachedBDVersion(binary string) (bdVersionVerdict, error) {
 	key, statErr := currentBDBinaryFingerprint(binary)
 	if statErr != nil && key.Path == "" {
 		return bdVersionVerdict{}, fmt.Errorf("bd not found: %w", statErr)
 	}
-	if statErr == nil {
-		bdVersionCache.mu.Lock()
-		entry, ok := bdVersionCache.entries[key.Path]
-		bdVersionCache.mu.Unlock()
-		if ok && entry.fingerprint == key {
-			return entry.verdict, nil
+	if statErr != nil {
+		line, err := readBDVersionLine(binary)
+		if err != nil {
+			return bdVersionVerdict{}, err
+		}
+		return classifyBDVersionLine(line), nil
+	}
+	slot := bdVersionReadFor(key.Path)
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	if slot.valid && slot.fingerprint == key {
+		if slot.err == nil {
+			return slot.verdict, nil
+		}
+		if bdVersionNow().Sub(slot.readAt) < bdVersionFailureRetryAfter {
+			return bdVersionVerdict{}, slot.err
 		}
 	}
 	line, err := readBDVersionLine(binary)
-	if err != nil {
-		return bdVersionVerdict{}, err
+	v := bdVersionVerdict{}
+	if err == nil {
+		v = classifyBDVersionLine(line)
 	}
-	v := classifyBDVersionLine(line)
-	if statErr == nil {
-		bdVersionCache.mu.Lock()
-		if bdVersionCache.entries == nil {
-			bdVersionCache.entries = make(map[string]bdVersionCacheEntry)
-		}
-		bdVersionCache.entries[key.Path] = bdVersionCacheEntry{fingerprint: key, verdict: v}
-		bdVersionCache.mu.Unlock()
-	}
-	return v, nil
+	slot.valid = true
+	slot.fingerprint = key
+	slot.verdict = v
+	slot.err = err
+	slot.readAt = bdVersionNow()
+	return v, err
+}
+
+// bdVersionUnreadableMessage says that `bd version` did not answer and what
+// gc skipped because of it. An unreadable bd is treated like an unrecognized
+// one (a dev build): allowed, with a warning.
+func bdVersionUnreadableMessage(err error) string {
+	return fmt.Sprintf("could not read the bd version (%v); skipping the bd version range check (%s) and the beads store schema check",
+		err, bdSupportedRangeText())
+}
+
+// bdVersionUnreadableFirstReport reports whether this process has not yet
+// warned about an unreadable `<binary> version` for the bd executable binary
+// names now, and records that it has.
+func bdVersionUnreadableFirstReport(binary string) bool {
+	key, _ := currentBDBinaryFingerprint(binary)
+	return bdVersionNoticeFirst(&bdVersionCache.warned, fmt.Sprintf("%s|%d|%d", key.Path, key.Size, key.ModTime.UnixNano()))
 }
 
 // bdVersionRangeDoctorReport projects the verdict on binary into doctor's
@@ -358,15 +452,24 @@ func isBDOutOfRangeMessage(msg string) bool {
 // service file carries over from the `gc start` that installed it
 // (supervisorServiceEnvKeys). A city that does not use bd, a bd that cannot
 // be found (the beads lifecycle reports that; a pin that does not resolve is
-// judged as bd on PATH, as by gc start), and an unparsed version (a dev
-// build) all pass.
+// judged as bd on PATH, as by gc start), an unparsed version (a dev build) and
+// a `bd version` that cannot be read (warned once per binary) all pass.
 func supervisorCheckBDRange(cityPath, cityName string, stderr io.Writer) error {
 	if !initNeedsBdTooling(cityPath) {
 		return nil
 	}
 	binary := cityBDBinary(cityPath)
+	if _, err := initLookPath(binary); err != nil {
+		return nil
+	}
 	v, err := cachedBDVersion(binary)
-	if err != nil || !v.Parsed || v.Supported() {
+	if err != nil {
+		if bdVersionUnreadableFirstReport(binary) {
+			fmt.Fprintf(stderr, "gc supervisor: city '%s': warning: %s\n", cityName, bdVersionUnreadableMessage(err)) //nolint:errcheck // best-effort stderr
+		}
+		return nil
+	}
+	if !v.Parsed || v.Supported() {
 		return nil
 	}
 	if bdVersionGuardWarnOnly() {

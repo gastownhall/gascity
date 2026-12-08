@@ -713,7 +713,7 @@ func probeCitySchemaStates(cityPath string, cfg *config.City, opts schemaProbeOp
 		if cursorRead {
 			read = schemaProbeCursorRead
 		}
-		out, readErr := read(cityPath, cfg, scope, opts.noRecovery)
+		out, readErr := schemaProbeReadBounded(read, cityPath, cfg, scope, opts.noRecovery)
 		if readErr == nil {
 			st.State = schemaCurrent
 			if cursorRead {
@@ -1298,7 +1298,7 @@ func storeAheadCheckFailure(bdVersion string, res schemaProbeResult) error {
 // starts no store; the dry run names each store the probe did not read,
 // prints the guidance and continues.
 func refuseStartForPendingMigration(cityPath string, stderr io.Writer, dryRun bool) bool {
-	res := startSchemaProbe(cityPath, dryRun)
+	res := withSchemaProbeSlowNotice(stderr, func() schemaProbeResult { return startSchemaProbe(cityPath, dryRun) })
 	if dryRun {
 		reportSchemaScopesNotChecked(stderr, res)
 	}

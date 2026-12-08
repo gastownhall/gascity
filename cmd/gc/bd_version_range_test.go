@@ -286,8 +286,8 @@ func TestCheckHardDependenciesReadsThePinnedBdVersionAsText(t *testing.T) {
 // refuses gc's `bd version --json=false` as an unknown flag. gc reads such a
 // bd again without the flag: gc start's floor check and the supervisor's
 // range gate still refuse it, as they did before gc passed the flag. A text
-// read that fails any other way is not read again (its error stands, and is
-// never cached).
+// read that fails any other way is not read again (its error stands), and gc
+// start's dependency check runs it once.
 func TestBdVersionReadRetriesABdWithoutRootJSONFlag(t *testing.T) {
 	production := initRunVersion
 	for _, tt := range []struct {
@@ -345,8 +345,8 @@ echo 'bd version 0.20.0 (dev)'
 				if len(missing) != 0 {
 					t.Fatalf("missing = %#v, want none (an unread bd version skips the floor)", missing)
 				}
-				if got := runs(); strings.Join(got, "|") != "version --json=false|version --json=false" {
-					t.Fatalf("bd runs = %q, want only text reads", got)
+				if got := runs(); strings.Join(got, "|") != "version --json=false" {
+					t.Fatalf("bd runs = %q, want one text read", got)
 				}
 			} else {
 				if len(missing) != 1 || missing[0].name != tt.wantMissing {

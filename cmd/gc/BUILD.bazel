@@ -355,6 +355,7 @@ go_library(
         "route_recovery_lane.go",
         "runtime_registry.go",
         "scaffold_fs.go",
+        "schema_probe_deadline.go",
         "scoped_store.go",
         "script_resolve.go",
         "seat_work.go",
