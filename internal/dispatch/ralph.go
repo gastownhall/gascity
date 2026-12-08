@@ -277,12 +277,21 @@ func settleLogicalBead(store beads.GraphStore, logicalID string, metadata map[st
 }
 
 func runRalphCheck(store beads.GraphStore, bead, subject beads.Bead, attempt int, opts ProcessOptions) (convergence.GateResult, error) {
-	if subject.Metadata[beadmeta.OutcomeMetadataKey] == beadmeta.OutcomeFail {
+	// A subject that failed, or that its worker closed blocked without an
+	// explicit pass, skipped or canceled outcome (closedBlocked), gives the gate
+	// nothing to grade. Fail it without running the script, so a passing gate
+	// cannot settle an attempt that never finished.
+	failed := subject.Metadata[beadmeta.OutcomeMetadataKey] == beadmeta.OutcomeFail
+	if failed || closedBlocked(subject) {
+		state := "already failed"
+		if !failed {
+			state = "closed blocked"
+		}
 		exitCode := 1
 		return convergence.GateResult{
 			Outcome:   convergence.GateFail,
 			ExitCode:  &exitCode,
-			Stderr:    fmt.Sprintf("attempt subject %s already failed", subject.ID),
+			Stderr:    fmt.Sprintf("attempt subject %s %s", subject.ID, state),
 			Truncated: false,
 		}, nil
 	}

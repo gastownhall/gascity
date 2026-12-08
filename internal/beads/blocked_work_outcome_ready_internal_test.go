@@ -167,3 +167,33 @@ func TestBdStoreReadyOffersControlBehindBlockedClose(t *testing.T) {
 		t.Fatalf("CachedReady over bd = %v, want the control offered and the work withheld", titlesOfReady(cached))
 	}
 }
+
+// TestCachedBeadReadyLayersBlockedVetoOverTrustedFalse pins the cache's
+// trusted-verdict branch directly: a dependent whose projection carries bd's
+// is_blocked=false beside a resident blocker that closed. The cache trusts
+// the false verdict and layers only the gc.work_outcome=blocked veto on top
+// of it, and that veto exempts a control dependent.
+func TestCachedBeadReadyLayersBlockedVetoOverTrustedFalse(t *testing.T) {
+	notBlocked := false
+	control := map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflowFinalize}
+	for _, tc := range []struct {
+		name        string
+		metadata    map[string]string
+		workOutcome string
+		want        bool
+	}{
+		{name: "work behind a blocked close is held", workOutcome: beadmeta.WorkOutcomeBlocked, want: false},
+		{name: "control behind a blocked close is offered", metadata: control, workOutcome: beadmeta.WorkOutcomeBlocked, want: true},
+		{name: "work behind a close with no work outcome is offered", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dependent := Bead{ID: "dependent", Status: "open", IsBlocked: &notBlocked, Metadata: tc.metadata}
+			statusByID := map[string]string{"step": "closed"}
+			workOutcomeByID := map[string]string{"step": tc.workOutcome}
+			deps := []Dep{{IssueID: dependent.ID, DependsOnID: "step", Type: "blocks"}}
+			if got := cachedBeadReady(dependent, statusByID, workOutcomeByID, deps); got != tc.want {
+				t.Fatalf("cachedBeadReady = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

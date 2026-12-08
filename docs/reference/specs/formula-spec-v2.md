@@ -787,8 +787,13 @@ The step `timeout` applies as a general bound on the check script; a
 bead, or, for a check step with `children`, the member whose hard failure
 aborted the iteration scope — the orchestrator closes the check step failed in
 that iteration without running the check script: `gc.failure_class = hard`, the
-member's `gc.failure_reason`, and `gc.final_disposition = hard_fail`. A
-transient or missing class leaves the loop to iterate while attempts remain.
+member's `gc.failure_reason`, and `gc.final_disposition = hard_fail`. A close
+with `gc.work_outcome = blocked` is a hard failure too, whatever its class,
+unless it carries an explicit `pass`, `skipped` or `canceled` outcome: its
+worker stopped without finishing, and another iteration would stop at the same
+point. A blocked close that names no `gc.failure_reason` records
+`work_outcome_blocked`. Any other transient or missing class leaves the loop
+to iterate while attempts remain.
 
 `check` must not be combined with `loop`, `on_complete`, `gate`, `expand`,
 `assignee`, or `retry`.
@@ -936,7 +941,12 @@ The control bead keeps the original step ID (kind `retry`); attempts are
 - **pass** — the control closes `gc.outcome = pass`, copying the attempt's
   `gc.output_json` and non-`gc.*` metadata upward.
 - **hard** — the control closes `gc.outcome = fail` with
-  `gc.final_disposition = hard_fail`; no further attempts.
+  `gc.final_disposition = hard_fail`; no further attempts, and
+  `on_exhausted` does not apply. An attempt closed with
+  `gc.work_outcome = blocked` is hard whatever its class, unless it carries
+  an explicit `pass`, `skipped` or `canceled` outcome: another attempt would
+  stop at the same point. The control records the attempt's
+  `gc.failure_reason`, or `work_outcome_blocked` when it names none.
 - **transient** — with budget left, the orchestrator spawns the next
   attempt; at `max_attempts`, exhaustion applies `on_exhausted`:
   `hard_fail` closes the control `gc.outcome = fail` and
@@ -1094,7 +1104,11 @@ onto the scope body (so diagnostics survive), and closes the body with
 is **fail-closed**: a member that closes with `gc.outcome = fail` counts
 as failed, and so does a member that declared `abort_scope` and closed
 with a missing or unknown `gc.outcome` — only `pass` and `skipped` do not
-abort the scope. Retry-managed attempt subjects are exempt; their contract
+abort the scope. A member closed with `gc.work_outcome = blocked` is a hard
+failure whatever it declared and whatever its class, unless it carries an
+explicit `pass`, `skipped` or `canceled` outcome: it aborts the scope, and the
+body keeps its failure record, with `work_outcome_blocked` as the reason when
+the member named none. Retry-managed attempt subjects are exempt; their contract
 violations are classified by retry evaluation as transient retries instead.
 The compiler writes `gc.on_fail = "abort_scope"` by default on check body
 members and nested retry children.

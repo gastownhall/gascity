@@ -2,12 +2,12 @@ package dispatch
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
-	"github.com/gastownhall/gascity/internal/formulatest"
 )
 
 // A worker that stops without finishing closes its step with
@@ -16,9 +16,9 @@ import (
 // blocked close as a failure that settles the workflow: never as success, and
 // never as a repairable failure to try again.
 
-// blockedClose returns the close metadata of a step its worker closed blocked,
-// with the given gc.outcome (none when empty) and gc.failure_class (none when
-// empty).
+// blockedClose returns the close metadata of a step its worker closed blocked
+// with gc.failure_reason=needs_operator, the given gc.outcome (none when
+// empty) and gc.failure_class (none when empty).
 func blockedClose(outcome, class string) map[string]string {
 	meta := map[string]string{
 		beadmeta.WorkOutcomeMetadataKey:   beadmeta.WorkOutcomeBlocked,
@@ -42,6 +42,14 @@ func withMetadata(base, extra map[string]string) map[string]string {
 	for k, v := range extra {
 		out[k] = v
 	}
+	return out
+}
+
+// withoutFailureReason returns meta without its gc.failure_reason, as a fresh
+// map: a blocked close whose worker named no reason.
+func withoutFailureReason(meta map[string]string) map[string]string {
+	out := withMetadata(meta, nil)
+	delete(out, beadmeta.FailureReasonMetadataKey)
 	return out
 }
 
@@ -82,15 +90,18 @@ func serveReadyControls(t *testing.T, store *beads.MemStore, opts ProcessOptions
 // step closed blocked, with gc.outcome=fail or with no gc.outcome at all,
 // settles its workflow failed when only the controls Ready offers run. The
 // scope-check aborts the scope, the scope body keeps the step's record as its
-// failure subject, and the finalizer closes the root failed.
+// failure subject (work_outcome_blocked when the step named no reason), and
+// the finalizer closes the root failed.
 func TestBlockedStepWorkflowSettlesFailed(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name  string
-		close map[string]string
+		name       string
+		close      map[string]string
+		wantReason string
 	}{
-		{"explicit fail, transient class", blockedClose(beadmeta.OutcomeFail, beadmeta.FailureClassTransient)},
-		{"no outcome", blockedClose("", "")},
+		{"explicit fail, transient class", blockedClose(beadmeta.OutcomeFail, beadmeta.FailureClassTransient), "needs_operator"},
+		{"no outcome", blockedClose("", ""), "needs_operator"},
+		{"no outcome, no reason", withoutFailureReason(blockedClose("", "")), workOutcomeBlockedReason},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -157,7 +168,7 @@ func TestBlockedStepWorkflowSettlesFailed(t *testing.T) {
 			for key, want := range map[string]string{
 				beadmeta.OutcomeMetadataKey:        beadmeta.OutcomeFail,
 				beadmeta.FailureClassMetadataKey:   beadmeta.FailureClassHard,
-				beadmeta.FailureReasonMetadataKey:  "needs_operator",
+				beadmeta.FailureReasonMetadataKey:  tc.wantReason,
 				beadmeta.FailureSubjectMetadataKey: step.ID,
 			} {
 				if got := bodyAfter.Metadata[key]; got != want {
@@ -230,49 +241,6 @@ func TestFanoutBehindBlockedSourceFailsWithoutExpanding(t *testing.T) {
 	}
 	if len(after) != len(before) {
 		t.Fatalf("fanout behind a blocked source created %d beads", len(after)-len(before))
-	}
-}
-
-// TestDrainBehindBlockedPredecessorFailsWithoutMintingWork pins that a drain
-// behind a same-workflow predecessor closed blocked with no gc.outcome closes
-// failed, naming the predecessor, and mints no unit convoys, item roots or
-// member reservations.
-func TestDrainBehindBlockedPredecessorFailsWithoutMintingWork(t *testing.T) {
-	formulatest.EnableV2ForTest(t)
-	dir := t.TempDir()
-	writeDrainItemFormula(t, dir)
-	fx := seedDrainBehindPredecessor(t, blockedClose("", ""))
-
-	result, err := ProcessControl(beadstest.Graph(fx.store), mustGetBead(t, fx.store, fx.drain.ID), ProcessOptions{Work: beadstest.Work(fx.store), FormulaSearchPaths: []string{dir}})
-	if err != nil {
-		t.Fatalf("ProcessControl(drain behind blocked predecessor): %v", err)
-	}
-	if result.Action != drainPredecessorFailedAction || result.Created != 0 {
-		t.Fatalf("result = %+v, want %s with nothing created", result, drainPredecessorFailedAction)
-	}
-	minted, err := fx.store.ListByMetadata(map[string]string{"gc.drain_control_id": fx.drain.ID}, 0, beads.IncludeClosed)
-	if err != nil {
-		t.Fatalf("ListByMetadata(gc.drain_control_id): %v", err)
-	}
-	if len(minted) != 0 {
-		t.Fatalf("drain minted %d unit convoys/item roots behind a blocked predecessor", len(minted))
-	}
-	for _, memberID := range fx.memberIDs {
-		if got := mustGetBead(t, fx.store, memberID).Metadata["gc.exclusive_drain_reservation"]; got != "" {
-			t.Fatalf("member %s reservation = %q, want none", memberID, got)
-		}
-	}
-	drain := mustGetBead(t, fx.store, fx.drain.ID)
-	if drain.Status != "closed" {
-		t.Fatalf("drain status = %q, want closed", drain.Status)
-	}
-	for key, want := range map[string]string{
-		beadmeta.OutcomeMetadataKey:        beadmeta.OutcomeFail,
-		beadmeta.FailureSubjectMetadataKey: fx.predecessor.ID,
-	} {
-		if got := drain.Metadata[key]; got != want {
-			t.Errorf("drain %s = %q, want %q", key, got, want)
-		}
 	}
 }
 
@@ -410,8 +378,10 @@ title = "Work"
 `
 
 // TestRalphIterationClosedBlockedHardFails covers AC-6: a ralph iteration whose
-// worker closed it blocked, failed without a hard class, settles the loop hard
-// in that iteration instead of spawning the next one.
+// worker closed it blocked, failed or with no gc.outcome, and without a hard
+// class, settles the loop hard in that iteration instead of spawning the next
+// one. The failure reason is the worker's, or work_outcome_blocked when it
+// named none.
 func TestRalphIterationClosedBlockedHardFails(t *testing.T) {
 	t.Parallel()
 
@@ -422,11 +392,14 @@ func TestRalphIterationClosedBlockedHardFails(t *testing.T) {
 		ralph   string
 		step    string
 		close   map[string]string
+		reason  string
 	}{
-		{name: "simple transient", formula: compiledSimpleRalphFormula, file: "simple-ralph-hard-fail", ralph: "implement", step: "implement", close: blockedClose(beadmeta.OutcomeFail, beadmeta.FailureClassTransient)},
-		{name: "simple no class", formula: compiledSimpleRalphFormula, file: "simple-ralph-hard-fail", ralph: "implement", step: "implement", close: blockedClose(beadmeta.OutcomeFail, "")},
-		{name: "simple no outcome", formula: compiledSimpleRalphFormula, file: "simple-ralph-hard-fail", ralph: "implement", step: "implement", close: blockedClose("", "")},
-		{name: "scoped transient", formula: compiledScopedRalphFormula, file: "scoped-ralph-blocked", ralph: "loop", step: "work", close: blockedClose(beadmeta.OutcomeFail, beadmeta.FailureClassTransient)},
+		{name: "simple transient", formula: compiledSimpleRalphFormula, file: "simple-ralph-hard-fail", ralph: "implement", step: "implement", close: blockedClose(beadmeta.OutcomeFail, beadmeta.FailureClassTransient), reason: "needs_operator"},
+		{name: "simple no class", formula: compiledSimpleRalphFormula, file: "simple-ralph-hard-fail", ralph: "implement", step: "implement", close: blockedClose(beadmeta.OutcomeFail, ""), reason: "needs_operator"},
+		{name: "simple no outcome", formula: compiledSimpleRalphFormula, file: "simple-ralph-hard-fail", ralph: "implement", step: "implement", close: blockedClose("", ""), reason: "needs_operator"},
+		{name: "simple no outcome, no reason", formula: compiledSimpleRalphFormula, file: "simple-ralph-hard-fail", ralph: "implement", step: "implement", close: withoutFailureReason(blockedClose("", "")), reason: workOutcomeBlockedReason},
+		{name: "scoped transient", formula: compiledScopedRalphFormula, file: "scoped-ralph-blocked", ralph: "loop", step: "work", close: blockedClose(beadmeta.OutcomeFail, beadmeta.FailureClassTransient), reason: "needs_operator"},
+		{name: "scoped no outcome, no reason", formula: compiledScopedRalphFormula, file: "scoped-ralph-blocked", ralph: "loop", step: "work", close: withoutFailureReason(blockedClose("", "")), reason: workOutcomeBlockedReason},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -441,40 +414,58 @@ func TestRalphIterationClosedBlockedHardFails(t *testing.T) {
 			serveCompiledRalph(t, fx)
 			ledger := snapshotLedger(t, fx.ledger)
 
-			requireRalphHardFailed(t, ledger, tc.ralph, 1, "needs_operator")
+			requireRalphHardFailed(t, ledger, tc.ralph, 1, tc.reason)
 			requireClosedWithOutcome(t, ledger, 0, fx.rootID, beadmeta.OutcomeFail)
 		})
 	}
 
-	t.Run("check driven with failing gate", func(t *testing.T) {
-		t.Parallel()
-		cityPath := t.TempDir()
-		checkPath := writeCheckScript(t, cityPath, "check.sh", "#!/bin/bash\nexit 1\n")
-		store, logical, run1, check1 := newSimpleRalphLoop(t, "implement", checkPath, 5)
-		if err := store.SetMetadataBatch(run1.ID, blockedClose(beadmeta.OutcomeFail, beadmeta.FailureClassTransient)); err != nil {
-			t.Fatalf("stamp blocked close: %v", err)
-		}
-		if err := store.Close(run1.ID); err != nil {
-			t.Fatalf("close run1: %v", err)
-		}
+	// The check-driven loop settles a subject its worker closed blocked
+	// without running the check script, so a gate that would pass cannot
+	// settle an attempt that never finished, whether or not it failed.
+	const gateRan = "check-script-ran"
+	for _, tc := range []struct {
+		name   string
+		exit   string
+		close  map[string]string
+		reason string
+	}{
+		{name: "check driven with failing gate", exit: "1", close: blockedClose(beadmeta.OutcomeFail, beadmeta.FailureClassTransient), reason: "needs_operator"},
+		{name: "check driven with passing gate", exit: "0", close: blockedClose("", beadmeta.FailureClassTransient), reason: "needs_operator"},
+		{name: "check driven with passing gate, no reason", exit: "0", close: withoutFailureReason(blockedClose("", "")), reason: workOutcomeBlockedReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cityPath := t.TempDir()
+			checkPath := writeCheckScript(t, cityPath, "check.sh", "#!/bin/bash\necho "+gateRan+"\nexit "+tc.exit+"\n")
+			store, logical, run1, check1 := newSimpleRalphLoop(t, "implement", checkPath, 5)
+			if err := store.SetMetadataBatch(run1.ID, tc.close); err != nil {
+				t.Fatalf("stamp blocked close: %v", err)
+			}
+			if err := store.Close(run1.ID); err != nil {
+				t.Fatalf("close run1: %v", err)
+			}
 
-		result, err := ProcessControl(beadstest.Graph(store), check1, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath})
-		if err != nil {
-			t.Fatalf("ProcessControl(check1): %v", err)
-		}
-		if !result.Processed || result.Action != "hard-fail" {
-			t.Fatalf("result = %+v, want processed hard-fail", result)
-		}
-		requireSettledHard(t, mustGetBead(t, store, logical.ID), "needs_operator")
-		if got := mustGetBead(t, store, logical.ID).Metadata[beadmeta.FailedAttemptMetadataKey]; got != "1" {
-			t.Errorf("logical %s = %q, want 1", beadmeta.FailedAttemptMetadataKey, got)
-		}
-		check := mustGetBead(t, store, check1.ID)
-		if check.Status != "closed" || check.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
-			t.Fatalf("check = status %q outcome %q, want closed/fail", check.Status, check.Metadata[beadmeta.OutcomeMetadataKey])
-		}
-		requireNoSecondAttempt(t, store)
-	})
+			result, err := ProcessControl(beadstest.Graph(store), check1, ProcessOptions{Work: beadstest.Work(store), CityPath: cityPath})
+			if err != nil {
+				t.Fatalf("ProcessControl(check1): %v", err)
+			}
+			if !result.Processed || result.Action != "hard-fail" {
+				t.Fatalf("result = %+v, want processed hard-fail", result)
+			}
+			requireSettledHard(t, mustGetBead(t, store, logical.ID), tc.reason)
+			if got := mustGetBead(t, store, logical.ID).Metadata[beadmeta.FailedAttemptMetadataKey]; got != "1" {
+				t.Errorf("logical %s = %q, want 1", beadmeta.FailedAttemptMetadataKey, got)
+			}
+			check := mustGetBead(t, store, check1.ID)
+			if check.Status != "closed" || check.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
+				t.Fatalf("check = status %q outcome %q, want closed/fail", check.Status, check.Metadata[beadmeta.OutcomeMetadataKey])
+			}
+			if stdout := check.Metadata[beadmeta.StdoutMetadataKey]; strings.Contains(stdout, gateRan) {
+				t.Errorf("check script ran for a subject closed blocked (stdout %q), want it skipped", stdout)
+			}
+			requireNoSecondAttempt(t, store)
+		})
+	}
 }
 
 // TestBlockedWorkOutcomeKeepsExplicitNonFailureOutcomes covers AC-7: an

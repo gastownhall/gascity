@@ -2046,6 +2046,49 @@ func TestProcessDrainBehindFailedPredecessorAbortsEnclosingScope(t *testing.T) {
 	}
 }
 
+// TestDrainBehindBlockedPredecessorFailsWithoutMintingWork pins that a drain
+// behind a same-workflow predecessor closed blocked with no gc.outcome closes
+// failed, naming the predecessor, and mints no unit convoys, item roots or
+// member reservations.
+func TestDrainBehindBlockedPredecessorFailsWithoutMintingWork(t *testing.T) {
+	formulatest.EnableV2ForTest(t)
+	dir := t.TempDir()
+	writeDrainItemFormula(t, dir)
+	fx := seedDrainBehindPredecessor(t, blockedClose("", ""))
+
+	result, err := ProcessControl(beadstest.Graph(fx.store), mustGetBead(t, fx.store, fx.drain.ID), ProcessOptions{Work: beadstest.Work(fx.store), FormulaSearchPaths: []string{dir}})
+	if err != nil {
+		t.Fatalf("ProcessControl(drain behind blocked predecessor): %v", err)
+	}
+	if result.Action != drainPredecessorFailedAction || result.Created != 0 {
+		t.Fatalf("result = %+v, want %s with nothing created", result, drainPredecessorFailedAction)
+	}
+	minted, err := fx.store.ListByMetadata(map[string]string{"gc.drain_control_id": fx.drain.ID}, 0, beads.IncludeClosed)
+	if err != nil {
+		t.Fatalf("ListByMetadata(gc.drain_control_id): %v", err)
+	}
+	if len(minted) != 0 {
+		t.Fatalf("drain minted %d unit convoys/item roots behind a blocked predecessor", len(minted))
+	}
+	for _, memberID := range fx.memberIDs {
+		if got := mustGetBead(t, fx.store, memberID).Metadata["gc.exclusive_drain_reservation"]; got != "" {
+			t.Fatalf("member %s reservation = %q, want none", memberID, got)
+		}
+	}
+	drain := mustGetBead(t, fx.store, fx.drain.ID)
+	if drain.Status != "closed" {
+		t.Fatalf("drain status = %q, want closed", drain.Status)
+	}
+	for key, want := range map[string]string{
+		beadmeta.OutcomeMetadataKey:        beadmeta.OutcomeFail,
+		beadmeta.FailureSubjectMetadataKey: fx.predecessor.ID,
+	} {
+		if got := drain.Metadata[key]; got != want {
+			t.Errorf("drain %s = %q, want %q", key, got, want)
+		}
+	}
+}
+
 // TestProcessDrainExpandsWhenBlockingPredecessorSucceeded is the gate's
 // positive control: a predecessor that closed pass, or closed with no
 // gc.outcome at all, leaves expansion exactly as before.

@@ -385,8 +385,9 @@ func typedDeliverableCloseFor(subject beads.Bead) bool {
 	return true
 }
 
-// workOutcomeBlockedReason is the hard-failure reason recorded for an attempt
-// closed with gc.work_outcome=blocked that names no gc.failure_reason.
+// workOutcomeBlockedReason is the hard-failure reason recorded for a bead
+// closed with gc.work_outcome=blocked that names no gc.failure_reason (see
+// retryFailureReason).
 const workOutcomeBlockedReason = "work_outcome_blocked"
 
 func classifyRetryAttempt(subject beads.Bead) retryEvalResult {
@@ -397,11 +398,7 @@ func classifyRetryAttempt(subject beads.Bead) retryEvalResult {
 	if outcome != beadmeta.OutcomePass && closedBlocked(subject) {
 		// A worker that closed its attempt blocked could not finish it; another
 		// attempt would stop at the same point, whatever class it stamped.
-		reason := strings.TrimSpace(subject.Metadata[beadmeta.FailureReasonMetadataKey])
-		if reason == "" {
-			reason = workOutcomeBlockedReason
-		}
-		return retryEvalResult{Outcome: "hard", Reason: reason}
+		return retryEvalResult{Outcome: "hard", Reason: retryFailureReason(subject)}
 	}
 	switch outcome {
 	case beadmeta.OutcomePass:
@@ -745,12 +742,17 @@ func resolveRequiredArtifactSourceBead(store beads.GraphStore, root beads.Bead, 
 	return owner.Bead, true, nil
 }
 
+// retryFailureReason is the failure reason a control records for a failed
+// subject: the subject's own gc.failure_reason, else workOutcomeBlockedReason
+// when its worker closed it blocked (closedBlocked), else "unspecified".
 func retryFailureReason(subject beads.Bead) string {
-	reason := strings.TrimSpace(subject.Metadata[beadmeta.FailureReasonMetadataKey])
-	if reason == "" {
-		return "unspecified"
+	if reason := strings.TrimSpace(subject.Metadata[beadmeta.FailureReasonMetadataKey]); reason != "" {
+		return reason
 	}
-	return reason
+	if closedBlocked(subject) {
+		return workOutcomeBlockedReason
+	}
+	return "unspecified"
 }
 
 func persistRetryEvalResult(store beads.GraphStore, beadID string, result retryEvalResult) error {
