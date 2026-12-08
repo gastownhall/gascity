@@ -1,0 +1,251 @@
+package main
+
+import (
+	"errors"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/runtime"
+)
+
+var errStatusProbeBoom = errors.New("status probe boom")
+
+// countingStatusProvider answers every status probe from fixed values and
+// counts base entries per method. gate, when set, holds every probe until it
+// is closed; delay sleeps every probe; err is the error-bearing probes' error.
+type countingStatusProvider struct {
+	runtime.Provider
+	gate  <-chan struct{}
+	delay time.Duration
+	err   error
+
+	mu    sync.Mutex
+	calls map[string]int
+}
+
+func newCountingStatusProvider() *countingStatusProvider {
+	return &countingStatusProvider{Provider: runtime.NewFake(), calls: map[string]int{}}
+}
+
+func (c *countingStatusProvider) enter(method string) {
+	c.mu.Lock()
+	c.calls[method]++
+	c.mu.Unlock()
+	if c.gate != nil {
+		<-c.gate
+	}
+	if c.delay > 0 {
+		time.Sleep(c.delay)
+	}
+}
+
+func (c *countingStatusProvider) count(method string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls[method]
+}
+
+func (c *countingStatusProvider) IsRunning(string) bool {
+	c.enter("IsRunning")
+	return true
+}
+
+func (c *countingStatusProvider) IsAttached(string) bool {
+	c.enter("IsAttached")
+	return true
+}
+
+func (c *countingStatusProvider) IsAttachedWithError(string) (bool, error) {
+	c.enter("IsAttachedWithError")
+	return c.err == nil, c.err
+}
+
+func (c *countingStatusProvider) ProcessAlive(string, []string) bool {
+	c.enter("ProcessAlive")
+	return true
+}
+
+func (c *countingStatusProvider) ObserveLiveness(string, []string) runtime.Liveness {
+	c.enter("ObserveLiveness")
+	return runtime.Liveness{Running: true, Alive: true}
+}
+
+func (c *countingStatusProvider) ObserveLivenessWithError(string, []string) (runtime.Liveness, error) {
+	c.enter("ObserveLivenessWithError")
+	if c.err != nil {
+		return runtime.Liveness{}, c.err
+	}
+	return runtime.Liveness{Running: true, Alive: true}, nil
+}
+
+func (c *countingStatusProvider) GetMeta(name, key string) (string, error) {
+	c.enter("GetMeta")
+	if c.err != nil {
+		return "", c.err
+	}
+	return name + "=" + key, nil
+}
+
+func (c *countingStatusProvider) ListRunning(prefix string) ([]string, error) {
+	c.enter("ListRunning")
+	if c.err != nil {
+		return nil, c.err
+	}
+	return []string{prefix + "one", prefix + "two"}, nil
+}
+
+func (c *countingStatusProvider) GetLastActivity(string) (time.Time, error) {
+	c.enter("GetLastActivity")
+	if c.err != nil {
+		return time.Time{}, c.err
+	}
+	return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), nil
+}
+
+// statusProbeCall issues one memoized probe through a wrapper and returns its
+// answer and error (nil for the bool-only probes).
+type statusProbeCall func(sp runtime.Provider) (any, error)
+
+type statusProbeCase struct {
+	method string
+	// errorBearing marks probes that return the base error.
+	errorBearing bool
+	call         statusProbeCall
+	// other is the same method with different arguments.
+	other statusProbeCall
+}
+
+func memoizedStatusProbeCases() []statusProbeCase {
+	return []statusProbeCase{
+		{
+			method: "IsRunning",
+			call:   func(sp runtime.Provider) (any, error) { return sp.IsRunning("a"), nil },
+			other:  func(sp runtime.Provider) (any, error) { return sp.IsRunning("b"), nil },
+		},
+		{
+			method: "IsAttached",
+			call:   func(sp runtime.Provider) (any, error) { return sp.IsAttached("a"), nil },
+			other:  func(sp runtime.Provider) (any, error) { return sp.IsAttached("b"), nil },
+		},
+		{
+			method:       "IsAttachedWithError",
+			errorBearing: true,
+			call:         func(sp runtime.Provider) (any, error) { return runtime.IsAttachedWithError(sp, "a") },
+			other:        func(sp runtime.Provider) (any, error) { return runtime.IsAttachedWithError(sp, "b") },
+		},
+		{
+			method: "ProcessAlive",
+			call:   func(sp runtime.Provider) (any, error) { return sp.ProcessAlive("a", []string{"x", "y"}), nil },
+			other:  func(sp runtime.Provider) (any, error) { return sp.ProcessAlive("a", []string{"xy"}), nil },
+		},
+		{
+			method: "ObserveLiveness",
+			call:   func(sp runtime.Provider) (any, error) { return runtime.ObserveLiveness(sp, "a", []string{"x"}), nil },
+			other:  func(sp runtime.Provider) (any, error) { return runtime.ObserveLiveness(sp, "a", []string{"y"}), nil },
+		},
+		{
+			method:       "ObserveLivenessWithError",
+			errorBearing: true,
+			call: func(sp runtime.Provider) (any, error) {
+				return runtime.ObserveLivenessWithError(sp, "a", []string{"x"})
+			},
+			other: func(sp runtime.Provider) (any, error) {
+				return runtime.ObserveLivenessWithError(sp, "b", []string{"x"})
+			},
+		},
+		{
+			method:       "GetMeta",
+			errorBearing: true,
+			call:         func(sp runtime.Provider) (any, error) { return sp.GetMeta("a", "k") },
+			other:        func(sp runtime.Provider) (any, error) { return sp.GetMeta("a", "other") },
+		},
+		{
+			method:       "ListRunning",
+			errorBearing: true,
+			call:         func(sp runtime.Provider) (any, error) { return sp.ListRunning("") },
+			other:        func(sp runtime.Provider) (any, error) { return sp.ListRunning("p-") },
+		},
+		{
+			method:       "GetLastActivity",
+			errorBearing: true,
+			call:         func(sp runtime.Provider) (any, error) { return sp.GetLastActivity("a") },
+			other:        func(sp runtime.Provider) (any, error) { return sp.GetLastActivity("b") },
+		},
+	}
+}
+
+func TestStatusProviderMemoizesEachReadOnlyProbe(t *testing.T) {
+	for _, tc := range memoizedStatusProbeCases() {
+		t.Run(tc.method, func(t *testing.T) {
+			base := newCountingStatusProvider()
+			sp := newBoundedStatusProvider(base)
+
+			first, firstErr := tc.call(sp)
+			second, secondErr := tc.call(sp)
+			if firstErr != nil || secondErr != nil {
+				t.Fatalf("errors = (%v, %v), want none", firstErr, secondErr)
+			}
+			if !reflect.DeepEqual(first, second) {
+				t.Fatalf("repeat answer = %#v, want %#v", second, first)
+			}
+			if got := base.count(tc.method); got != 1 {
+				t.Fatalf("base %s calls after a repeat = %d, want 1", tc.method, got)
+			}
+			if _, err := tc.other(sp); err != nil {
+				t.Fatalf("other-argument probe: %v", err)
+			}
+			if got := base.count(tc.method); got != 2 {
+				t.Fatalf("base %s calls after a different argument = %d, want 2", tc.method, got)
+			}
+		})
+		if !tc.errorBearing {
+			continue
+		}
+		t.Run(tc.method+"/error", func(t *testing.T) {
+			base := newCountingStatusProvider()
+			base.err = errStatusProbeBoom
+			sp := newBoundedStatusProvider(base)
+
+			for i := 0; i < 2; i++ {
+				if _, err := tc.call(sp); !errors.Is(err, errStatusProbeBoom) {
+					t.Fatalf("call #%d error = %v, want %v", i, err, errStatusProbeBoom)
+				}
+			}
+			if got := base.count(tc.method); got != 1 {
+				t.Fatalf("base %s calls after a repeated failing probe = %d, want 1", tc.method, got)
+			}
+		})
+	}
+}
+
+func TestStatusProviderListRunningAnswerIsNotSharedMutably(t *testing.T) {
+	sp := newBoundedStatusProvider(newCountingStatusProvider())
+	first, err := sp.ListRunning("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first[0] = "mutated"
+	second, err := sp.ListRunning("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second[0] != "one" {
+		t.Fatalf("second ListRunning = %v, want the runtime's answer unaffected by a caller's edit", second)
+	}
+}
+
+func setStatusProviderCallTimeoutForTest(t *testing.T, d time.Duration) {
+	t.Helper()
+	orig := statusProviderCallTimeout
+	t.Cleanup(func() { statusProviderCallTimeout = orig })
+	statusProviderCallTimeout = d
+}
+
+func setStatusProviderTimeoutWarningForTest(t *testing.T, warn func()) {
+	t.Helper()
+	orig := statusProviderTimeoutWarning
+	t.Cleanup(func() { statusProviderTimeoutWarning = orig })
+	statusProviderTimeoutWarning = warn
+}
