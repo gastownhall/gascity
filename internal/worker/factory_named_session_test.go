@@ -11,7 +11,7 @@ import (
 )
 
 // TestFactoryCityConfigStampsConfiguredNamedSession pins the NewFactory
-// wiring of FactoryConfig.CityConfig into the session.Manager (SESSION-ID-014,
+// wiring of FactoryConfig.CityConfig into the session.Manager (SESSION-ID-015,
 // ga-m42o8w): a session created through a factory handle for a configured
 // named session's canonical alias is stamped from the city config whether the
 // caller omits the claim or sends a false one. Without the wiring the Manager

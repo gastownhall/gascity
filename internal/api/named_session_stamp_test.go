@@ -43,7 +43,7 @@ func assertMayorStamped(t *testing.T, fs *fakeState, id string) {
 
 // TestSessionManagerStampsConfiguredNamedSession pins the
 // session.WithCityConfig wiring in Server.sessionManager's cfg != nil branch
-// (SESSION-ID-014, ga-m42o8w).
+// (SESSION-ID-015, ga-m42o8w).
 func TestSessionManagerStampsConfiguredNamedSession(t *testing.T) {
 	for name, extra := range namedStampClaims() {
 		t.Run(name, func(t *testing.T) {
@@ -71,7 +71,7 @@ func TestSessionManagerStampsConfiguredNamedSession(t *testing.T) {
 }
 
 // TestWorkerFactoryStampsConfiguredNamedSession pins the
-// FactoryConfig.CityConfig wiring in Server.workerFactory (SESSION-ID-014).
+// FactoryConfig.CityConfig wiring in Server.workerFactory (SESSION-ID-015).
 func TestWorkerFactoryStampsConfiguredNamedSession(t *testing.T) {
 	for name, metadata := range namedStampClaims() {
 		t.Run(name, func(t *testing.T) {

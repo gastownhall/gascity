@@ -2269,7 +2269,7 @@ func TestCreateBeadOnly_DerivesConfiguredNamedSessionFromCityConfig(t *testing.T
 	assertNamedStamp(t, meta, "gastown.mayor")
 }
 
-// TestCreate_BoundCityStampsOnlyCanonicalAlias pins SESSION-ID-014 in a
+// TestCreate_BoundCityStampsOnlyCanonicalAlias pins SESSION-ID-015 in a
 // V2-bound city (canonical identity "gastown.mayor"): the stamp is written
 // only when the alias IS the canonical identity, and its identity value is
 // the canonical one. The bare alias "mayor" is an ordinary alias, and any
@@ -2316,6 +2316,22 @@ func TestCreate_UnboundCityStampsBareCanonicalAlias(t *testing.T) {
 			"configured_named_session": "false", "configured_named_identity": "other",
 		})
 		assertNamedStamp(t, meta, "mayor")
+	}
+}
+
+// TestCreate_ExtraMetaAliasOverrideGetsNoStamp pins SESSION-ID-015: when
+// ExtraMeta replaces the persisted alias with one other than the reserved
+// canonical alias, the row is not stamped as the configured named session.
+// Both creation paths.
+func TestCreate_ExtraMetaAliasOverrideGetsNoStamp(t *testing.T) {
+	for _, beadOnly := range []bool{false, true} {
+		meta := createNamedStampMeta(t, namedSessionCityConfigFixture(), beadOnly, "gastown.mayor", map[string]string{
+			"alias": "other",
+		})
+		if got := meta["alias"]; got != "other" {
+			t.Fatalf("beadOnly=%v: alias = %q, want other (ExtraMeta merge order unchanged)", beadOnly, got)
+		}
+		assertNamedStamp(t, meta, "")
 	}
 }
 

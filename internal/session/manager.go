@@ -1122,7 +1122,8 @@ func (m *Manager) resolveConfiguredNamedSessionIdentity(alias string, extraMeta 
 // configured_named_identity agree with the city config. It runs after the
 // caller's ExtraMeta has been merged into meta, so it overrides a claim in
 // either direction: it stamps the canonical named session that omitted or
-// denied the claim, and deletes a claim made for any other alias. A Manager
+// denied the claim, and deletes a claim made for any other alias, including
+// when ExtraMeta replaced the persisted alias with a different one. A Manager
 // without a city config leaves meta as the caller wrote it.
 func (m *Manager) stampConfiguredNamedSession(meta map[string]string, alias string) {
 	if m.cityConfig == nil {
@@ -1130,7 +1131,12 @@ func (m *Manager) stampConfiguredNamedSession(meta map[string]string, alias stri
 	}
 	claimed := meta[NamedSessionMetadataKey] != "" || meta[NamedSessionIdentityMetadata] != ""
 	wasSession, wasIdentity := meta[NamedSessionMetadataKey], meta[NamedSessionIdentityMetadata]
-	identity, ok := m.resolveConfiguredNamedSessionIdentity(alias, meta)
+	// ExtraMeta can replace the alias that is persisted; only the alias that
+	// was reserved and will be stored can carry the named-session stamp.
+	identity, ok := "", false
+	if persisted := strings.TrimSpace(meta["alias"]); persisted == alias {
+		identity, ok = m.resolveConfiguredNamedSessionIdentity(alias, meta)
+	}
 	if ok {
 		meta[NamedSessionMetadataKey] = "true"
 		meta[NamedSessionIdentityMetadata] = identity

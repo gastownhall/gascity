@@ -13,7 +13,7 @@ import (
 
 // TestWorkerFactoryWithAttributionStampsConfiguredNamedSession pins the
 // FactoryConfig.CityConfig wiring in workerFactoryWithAttribution
-// (SESSION-ID-014, ga-m42o8w): a session created through the CLI's factory for
+// (SESSION-ID-015, ga-m42o8w): a session created through the CLI's factory for
 // a configured named session's canonical alias is stamped from the city
 // config whether the caller omits the claim or sends a false one.
 func TestWorkerFactoryWithAttributionStampsConfiguredNamedSession(t *testing.T) {
