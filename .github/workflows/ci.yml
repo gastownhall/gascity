@@ -627,6 +627,11 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Build bd from beads main HEAD
+        # setup-go exports GOTOOLCHAIN=local; beads main's go.mod can require a
+        # newer toolchain than ours, so let this one build fetch it (backport of
+        # main's #8647). The gc contract steps below keep the pinned toolchain.
+        env:
+          GOTOOLCHAIN: auto
         run: |
           set -euo pipefail
           src="${RUNNER_TEMP}/beads-src"
@@ -1522,11 +1527,26 @@ jobs:
       # examples/gastown import. This check fails when any pin drifts from
       # the latest registry release; every in-repo test stays green after
       # such a drift, so this is the only automated guard.
+      #
+      # [release-only] This hotfix line ships v1.5.1's pack pins (gastown
+      # 0.1.10, gascity 0.1.6), so the check reads the registry as it stood at
+      # GASCITY_PACKS_REGISTRY_REF -- the last registry commit before gastown
+      # 0.1.11 -- instead of registry HEAD, which has moved on (0.1.13 /
+      # 0.1.7) and would fail every go.mod-touching PR into this line. Same
+      # script, same --check, same content-hash verification; only the
+      # registry snapshot is fixed. Do not forward-port this to main.
       - name: Bundled gastown pack pin check
         timeout-minutes: 10
+        env:
+          GASCITY_PACKS_REGISTRY_REF: 520e95cb22992a8a1017f7a60da267f203497c7e
         run: |
+          src="${RUNNER_TEMP}/gascity-packs"
+          registry="${RUNNER_TEMP}/gascity-packs-registry.toml"
           for attempt in 1 2 3; do
-            if scripts/update-bundled-gastown-pack --check; then
+            rm -rf "$src"
+            if git clone --quiet https://github.com/gastownhall/gascity-packs.git "$src" \
+              && git -C "$src" show "${GASCITY_PACKS_REGISTRY_REF}:registry.toml" > "$registry" \
+              && scripts/update-bundled-gastown-pack --check --repo "$src" --registry "$registry"; then
               exit 0
             fi
             if [ "$attempt" = "3" ]; then

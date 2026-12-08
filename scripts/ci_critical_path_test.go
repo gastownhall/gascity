@@ -1322,3 +1322,73 @@ func TestNotifyImageRebuildsRunsOnlyInCanonicalRepository(t *testing.T) {
 		t.Fatalf("notify job if = %q, want %q", got, want)
 	}
 }
+
+// TestContractRadarBuildsBDWithItsOwnToolchain: setup-go exports
+// GOTOOLCHAIN=local, and beads main's go.mod can require a newer Go than
+// ours (beads main requires go 1.27.3; this line pins 1.26.x), so the radar's
+// Build bd step must let that one build fetch the toolchain it needs. The env
+// is on that step alone: the gc contract steps after it keep the pinned
+// toolchain. Backport of main's #8647 (which carried #8305) to ci.yml, where
+// the radar still lives on this line.
+func TestContractRadarBuildsBDWithItsOwnToolchain(t *testing.T) {
+	const buildStep = "Build bd from beads main HEAD"
+	job, ok := readCriticalPathWorkflow(t, "ci.yml").Jobs["contract-radar-bd-head"]
+	if !ok {
+		t.Fatal("ci.yml has no contract-radar-bd-head job")
+	}
+	found := false
+	for _, step := range job.Steps {
+		got, set := step.Env["GOTOOLCHAIN"]
+		if step.Name != buildStep {
+			if set {
+				t.Errorf("contract-radar-bd-head step %q sets GOTOOLCHAIN=%q; only %q may", step.Name, got, buildStep)
+			}
+			continue
+		}
+		found = true
+		if got != "auto" {
+			t.Errorf("contract-radar-bd-head step %q env GOTOOLCHAIN = %q, want %q", buildStep, got, "auto")
+		}
+	}
+	if !found {
+		t.Errorf("contract-radar-bd-head has no %q step", buildStep)
+	}
+}
+
+// TestPackGatePinCheckReadsTheFrozenRegistry: a release line ships the pack
+// pins it was cut with, so its bundled-pin check must compare them against
+// the gascity-packs registry as it stood at a pinned commit, not against
+// registry HEAD (which moves on with every gastown release and would turn
+// every go.mod-touching PR into this line red with no change of its own).
+// The check itself is unchanged: same script, same --check, same content
+// hashes; only the registry snapshot is fixed.
+func TestPackGatePinCheckReadsTheFrozenRegistry(t *testing.T) {
+	job, ok := readCriticalPathWorkflow(t, "ci.yml").Jobs["pack-gate"]
+	if !ok {
+		t.Fatal("ci.yml has no pack-gate job")
+	}
+	sha := regexp.MustCompile(`^[0-9a-f]{40}$`)
+	found := false
+	for _, step := range job.Steps {
+		if !strings.Contains(step.Run, "update-bundled-gastown-pack --check") {
+			continue
+		}
+		found = true
+		ref := step.Env["GASCITY_PACKS_REGISTRY_REF"]
+		if !sha.MatchString(ref) {
+			t.Errorf("pack-gate step %q env GASCITY_PACKS_REGISTRY_REF = %q, want a full gascity-packs commit sha", step.Name, ref)
+		}
+		for _, want := range []string{
+			`"${GASCITY_PACKS_REGISTRY_REF}:registry.toml"`,
+			"--registry ",
+			"--repo ",
+		} {
+			if !strings.Contains(step.Run, want) {
+				t.Errorf("pack-gate step %q run does not contain %q; it must check against the frozen registry snapshot", step.Name, want)
+			}
+		}
+	}
+	if !found {
+		t.Error("pack-gate has no bundled-pack pin check step")
+	}
+}
