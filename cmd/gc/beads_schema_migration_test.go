@@ -204,7 +204,9 @@ func TestProbeCitySchemaStatesSkipsBd13(t *testing.T) {
 func TestProbeCitySchemaStatesSkippedScopeRunsNoBd(t *testing.T) {
 	census := stubSchemaProbe(t, "bd version 1.4.0 (x)", nil, map[string]string{"/srv/city": bd14ProxiedRead})
 	res := probeCitySchemaStates("/srv/city", twoRigCity(), schemaProbeOptions{
-		skip: func(root string) (string, bool) { return doctor.StoreNotRunningMessage, root != "/srv/rigs/backend" },
+		skip: func(scope schemaProbeScope) (string, bool) {
+			return doctor.StoreNotRunningMessage, scope.Root != "/srv/rigs/backend"
+		},
 	})
 	var states []string
 	for _, s := range res.Scopes {
@@ -418,5 +420,34 @@ func TestBeadsSchemaMigrationDoctorReport(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("details must carry the rig's command line: %q", res.Details)
+	}
+}
+
+// Doctor never starts a server: a scope on gc's managed Dolt server is not
+// read while the city is stopped (gc's runner would restart that server), and
+// a stopped proxied store is not read either.
+func TestBeadsSchemaMigrationDoctorCheckNeverStartsAStore(t *testing.T) {
+	census := stubSchemaProbe(t, "bd version 1.4.0 (x)",
+		map[string]bool{"/srv/city": true, "/srv/rigs/frontend": true},
+		map[string]string{"/srv/rigs/backend": bd14ProxiedRead})
+	oldStopped := doctorProxiedStoreNotRunning
+	doctorProxiedStoreNotRunning = func(string) bool { return false }
+	t.Cleanup(func() { doctorProxiedStoreNotRunning = oldStopped })
+
+	res := newBeadsSchemaMigrationDoctorCheck("/srv/city", twoRigCity(), nil, newDoctorStoreGate(false)).Run(&doctor.CheckContext{})
+	if res.Status != doctor.StatusError || !strings.Contains(res.Message, "rig backend") {
+		t.Fatalf("the running proxied rig must still be reported pending: %+v", res)
+	}
+	calls := census.all()
+	if len(calls) != 1 || !strings.HasPrefix(calls[0], "/srv/rigs/backend:") {
+		t.Fatalf("doctor read %q, want only the proxied rig (managed scopes of a stopped city are not read)", calls)
+	}
+
+	// A running city's managed scopes are read.
+	census = stubSchemaProbe(t, "bd version 1.4.0 (x)",
+		map[string]bool{"/srv/city": true, "/srv/rigs/frontend": true}, nil)
+	newBeadsSchemaMigrationDoctorCheck("/srv/city", twoRigCity(), nil, newDoctorStoreGate(true)).Run(&doctor.CheckContext{})
+	if got := len(census.all()); got != 3 {
+		t.Fatalf("running city: %d reads, want 3", got)
 	}
 }

@@ -9,6 +9,7 @@ go_library(
         "checks_bd_backup_size.go",
         "checks_bd_backup_state.go",
         "checks_bd_version_range.go",
+        "checks_beads_schema_migration.go",
         "checks_beads_role.go",
         "checks_custom_types.go",
         "checks_dolt_backup.go",

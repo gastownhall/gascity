@@ -32,6 +32,7 @@ go_library(
         "beads_preflight_checker.go",
         "beads_provider_dirty_tables.go",
         "beads_provider_lifecycle.go",
+        "beads_schema_migration.go",
         "beads_scope_ownership.go",
         "beads_shared_server.go",
         "build_desired_state.go",
