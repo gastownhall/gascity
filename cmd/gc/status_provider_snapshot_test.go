@@ -484,3 +484,32 @@ func TestStatusProviderPassBudgetBoundsHungRuntime(t *testing.T) {
 		}
 	})
 }
+
+func TestStatusProviderPassBudgetStartsAtFirstOverrun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		setStatusProviderCallTimeoutForTest(t, 20*time.Millisecond)
+		setStatusPassTimeoutForTest(t, 60*time.Millisecond)
+		setStatusProviderTimeoutWarningForTest(t, func() {})
+
+		base := newCountingStatusProvider()
+		base.delay = 10 * time.Millisecond
+		sp := newBoundedStatusProvider(base)
+
+		start := time.Now()
+		const probes = 20
+		for i := 0; i < probes; i++ {
+			if !sp.IsRunning(fmt.Sprintf("s%d", i)) {
+				t.Fatalf("IsRunning(s%d) = false, want the base's answer", i)
+			}
+		}
+		if elapsed := time.Since(start); elapsed <= statusPassTimeout {
+			t.Fatalf("pass took %s, want longer than the pass budget %s", elapsed, statusPassTimeout)
+		}
+		if got := base.count("IsRunning"); got != probes {
+			t.Fatalf("base IsRunning entries = %d, want %d", got, probes)
+		}
+		if statusProviderPartial(sp) {
+			t.Fatal("pass marked partial, want complete: no probe overran its limit")
+		}
+	})
+}
