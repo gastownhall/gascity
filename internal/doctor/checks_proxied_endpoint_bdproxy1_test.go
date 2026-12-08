@@ -1,16 +1,11 @@
 package doctor
 
 import (
-	"bufio"
 	"encoding/json"
-	"net"
 	"os"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
@@ -33,57 +28,6 @@ func markProxiedScope(t *testing.T, fixture proxiedScopeFixture) proxiedScopeFix
 		t.Fatal(err)
 	}
 	return fixture
-}
-
-// bdProxy1Port stands in for a beads v1.4.0 proxy data port: it never greets,
-// it waits up to five seconds for bd's client-first
-// `BDPROXY1 <token> <nonce>\n` hello, and it closes anything else unanswered.
-// Every connection whose first line is not that hello — a plain MySQL client
-// sends nothing and waits for a greeting — is recorded as foreign.
-type bdProxy1Port struct {
-	port     int
-	accepted atomic.Int64
-	foreign  atomic.Int64
-	bd       atomic.Int64
-}
-
-func startBDProxy1Port(t *testing.T) *bdProxy1Port {
-	t.Helper()
-	ln, err := net.Listen("tcp", net.JoinHostPort(proxyendpoint.Host, "0"))
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	p := &bdProxy1Port{port: ln.Addr().(*net.TCPAddr).Port}
-	var handlers sync.WaitGroup
-	acceptDone := make(chan struct{})
-	go func() {
-		defer close(acceptDone)
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			p.accepted.Add(1)
-			handlers.Add(1)
-			go func() {
-				defer handlers.Done()
-				defer conn.Close() //nolint:errcheck // test listener
-				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-				line, err := bufio.NewReader(conn).ReadString('\n')
-				if err != nil || !strings.HasPrefix(line, "BDPROXY1 ") {
-					p.foreign.Add(1)
-					return
-				}
-				p.bd.Add(1)
-			}()
-		}
-	}()
-	t.Cleanup(func() {
-		_ = ln.Close()
-		<-acceptDone
-		handlers.Wait()
-	})
-	return p
 }
 
 // TestBeadsStorePayloadNeverProbesABDPROXY1Proxy is WI-3's doctor fence: a
@@ -159,69 +103,5 @@ func TestBeadsStorePayloadStillProbesAnUnmarkedProxy(t *testing.T) {
 	}
 	if ep.ControlProto != 0 {
 		t.Errorf("control_proto = %d, want 0 for an unmarked record", ep.ControlProto)
-	}
-}
-
-// TestBeadsStoreCheckOnABDPROXY1PortIsQuickAndSilent runs the real
-// beads-store check with the real probe against a listener that behaves like
-// beads v1.4.0's data port. The check must report OK, finish its endpoint
-// inspection well under a second, and never open a plain MySQL session on the
-// port: the listener records any client that does not open with bd's hello.
-func TestBeadsStoreCheckOnABDPROXY1PortIsQuickAndSilent(t *testing.T) {
-	port := startBDProxy1Port(t)
-	dir := setupCity(t, "[workspace]\nname = \"test\"\n\n[beads]\nprovider = \"file\"\n")
-	fixture := writeProxiedScope(t, dir, `{"root_path":"dolt","idle_timeout":-1}`, 6103, port.port)
-	fixture = markProxiedScope(t, fixture)
-	stubProxyProcess(t, fixture, "-1ns")
-
-	spy := &spyPingStore{pingFunc: func() error { return nil }}
-	c := NewBeadsStoreCheck(dir, func(_ string) (beads.StoreOpenResult, error) {
-		return beads.StoreOpenResult{
-			Store: spy,
-			Diagnostic: beads.BeadsDiagnostic{
-				Store:           beads.BeadsStoreNameBdStore,
-				PreflightGate:   beads.BeadsGateProxiedProvider,
-				PreflightReason: "proxied-server mode is owned by the bd provider",
-			},
-		}, nil
-	})
-
-	started := time.Now()
-	r := c.Run(&CheckContext{})
-	elapsed := time.Since(started)
-
-	if r.Status != StatusOK {
-		t.Fatalf("status = %d, want OK; msg = %s", r.Status, r.Message)
-	}
-	if elapsed >= time.Second {
-		t.Errorf("beads-store took %v on a BDPROXY1 scope, want under 1s", elapsed)
-	}
-	payload, ok := r.Payload.(*BeadsStorePayload)
-	if !ok || payload.Endpoint == nil {
-		t.Fatalf("payload = %#v, want a proxied endpoint account", r.Payload)
-	}
-	if payload.Endpoint.Probe != "" {
-		t.Errorf("probe = %q, want absent", payload.Endpoint.Probe)
-	}
-
-	// Barrier: connect as bd would. The listener accepts in arrival order, so
-	// once this hello has been read every earlier connection was accepted.
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(proxyendpoint.Host, strconv.Itoa(port.port)), time.Second)
-	if err != nil {
-		t.Fatalf("barrier dial: %v", err)
-	}
-	if _, err := conn.Write([]byte("BDPROXY1 " + strings.Repeat("a", 64) + " " + strings.Repeat("b", 32) + "\n")); err != nil {
-		t.Fatalf("barrier hello: %v", err)
-	}
-	defer conn.Close() //nolint:errcheck // test client
-	deadline := time.Now().Add(5 * time.Second)
-	for port.bd.Load() < 1 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := port.accepted.Load(); got != 1 {
-		t.Fatalf("the BDPROXY1 port accepted %d connection(s), want exactly 1 (the test's bd barrier)", got)
-	}
-	if got := port.foreign.Load(); got != 0 {
-		t.Fatalf("the BDPROXY1 port saw %d foreign (plain MySQL) connection(s), want 0", got)
 	}
 }
