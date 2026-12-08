@@ -3419,6 +3419,7 @@ func beadFromNativeIssue(issue *beadslib.Issue) (Bead, error) {
 		CloseReason:          bdCloseReason(status, issue.CloseReason),
 		IndefinitelyDeferred: indefinitelyDeferred,
 		SourceStatus:         string(issue.Status),
+		StatusDetail:         string(issue.Status),
 		Revision:             issue.RowVersion,
 	}
 	for _, dep := range issue.Dependencies {

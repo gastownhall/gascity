@@ -299,6 +299,9 @@ func TestNativeDoltStoreMapsUpstreamStatusesToGasCityContract(t *testing.T) {
 			if bead.SourceStatus != string(tt.upstream) {
 				t.Fatalf("SourceStatus = %q, want bd's %q", bead.SourceStatus, tt.upstream)
 			}
+			if bead.StatusDetail != string(tt.upstream) {
+				t.Fatalf("StatusDetail = %q, want exact upstream status %q", bead.StatusDetail, tt.upstream)
+			}
 		})
 	}
 }

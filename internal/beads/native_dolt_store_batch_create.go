@@ -218,5 +218,6 @@ func (s *NativeDoltStore) CreatedForm(b Bead) (Bead, error) {
 	}
 	got.ParentID = parent
 	got.SourceStatus = ""
+	got.StatusDetail = ""
 	return got, nil
 }

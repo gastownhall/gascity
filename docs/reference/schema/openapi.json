@@ -1077,6 +1077,9 @@
           "status": {
             "type": "string"
           },
+          "status_detail": {
+            "type": "string"
+          },
           "title": {
             "type": "string"
           },
@@ -7970,6 +7973,9 @@
             "type": "string"
           },
           "status": {
+            "type": "string"
+          },
+          "status_detail": {
             "type": "string"
           },
           "title": {

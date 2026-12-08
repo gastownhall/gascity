@@ -125,12 +125,22 @@ var ErrBDSilentFallback = errors.New("bd silent fallback to on-disk auto-import"
 // Bead is a single unit of work in Gas City. Everything is a bead: tasks,
 // mail, molecules, convoys.
 type Bead struct {
-	ID        string    `json:"id"`
-	Title     string    `json:"title"`
-	Status    string    `json:"status"`     // "open", "in_progress", "closed"
-	Type      string    `json:"issue_type"` // "task" default; matches bd wire format
-	Priority  *int      `json:"priority,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Status string `json:"status"` // compatibility lifecycle: "open", "in_progress", "closed"
+	// StatusDetail preserves the store's exact lifecycle status when it is
+	// more specific than Gas City's compatibility lifecycle (for example
+	// "blocked", "review", or "testing" from bd). Consumers that need truthful
+	// workflow state should prefer StatusDetail when present and fall back to
+	// Status. Gas City orchestration continues to use Status so this additive
+	// wire field does not change existing scheduling behavior. It is the wire
+	// projection of SourceStatus: stores set both from the same read, and every
+	// site that clears SourceStatus clears it too, so it never reports a
+	// status an explicit transition has superseded.
+	StatusDetail string    `json:"status_detail,omitempty"`
+	Type         string    `json:"issue_type"` // "task" default; matches bd wire format
+	Priority     *int      `json:"priority,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
 	// UpdatedAt is zero for legacy beads; UpdatedBefore falls back to CreatedAt.
 	UpdatedAt time.Time `json:"updated_at,omitempty,omitzero"`
 	Assignee  string    `json:"assignee,omitempty"`
@@ -235,16 +245,16 @@ type Bead struct {
 	// status="deferred" on the event wire so another process can reconstruct
 	// it; other JSON surfaces remain unchanged.
 	//
-	// No read surface exposes it, so the two projections of the same bead
-	// disagree by design: a direct .gc/events.jsonl reader sees the
+	// No read surface exposes this flag itself, so the two projections of the
+	// same bead disagree by design: a direct .gc/events.jsonl reader sees the
 	// status="deferred" EncodeBeadEventPayload wrote, while the HTTP, SSE and
 	// --json surfaces re-project through this struct and report status="open"
 	// and is_blocked=false, with a defer_until that is null (a dateless
 	// deferral) or already past (a dated one the store has not woken) — signals
-	// that all read as "ready" for a bead ready deliberately excludes. An
-	// operator asking why a bead is not being picked up has nothing to read;
-	// giving the exclusion a derived read-only representation is a wire-design
-	// decision, not a consequence of this tag.
+	// that all read as "ready" for a bead ready deliberately excludes. A
+	// bd-backed read does carry status_detail="deferred" (StatusDetail), which
+	// is the one wire signal an operator can read for why such a bead is not
+	// being picked up.
 	IndefinitelyDeferred bool `json:"-"`
 	// SourceStatus is the status the backing store recorded, as read, before
 	// Status folded it into Gas City's three-state model: bd's blocked,
@@ -971,6 +981,7 @@ func setBeadStatus(b *Bead, status string) {
 	b.Status = status
 	b.IndefinitelyDeferred = false
 	b.SourceStatus = ""
+	b.StatusDetail = ""
 	if status != "closed" {
 		b.CloseReason = ""
 	}

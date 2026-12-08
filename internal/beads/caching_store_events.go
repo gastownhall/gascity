@@ -673,6 +673,7 @@ func mergeCacheEventPatch(base, patch Bead, fields map[string]json.RawMessage) B
 		// deferred) or gc's folded one, so it does not say what the store
 		// recorded; the next backing read does.
 		merged.SourceStatus = ""
+		merged.StatusDetail = patch.StatusDetail
 	}
 	if hasCacheEventField(fields, "issue_type") || hasCacheEventField(fields, "type") {
 		merged.Type = patch.Type

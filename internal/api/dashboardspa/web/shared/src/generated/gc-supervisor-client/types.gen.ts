@@ -358,6 +358,7 @@ export type Bead = {
     priority?: number;
     ref?: string;
     status: string;
+    status_detail?: string;
     title: string;
     updated_at?: string;
 };
@@ -3326,6 +3327,7 @@ export type ReadyBead = {
     priority?: number;
     ref?: string;
     status: string;
+    status_detail?: string;
     title: string;
     updated_at?: string;
 };

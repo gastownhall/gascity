@@ -65,6 +65,10 @@ type ReadyBead struct {
 	// needs nothing: the store's own Ready already applied readiness, so a row it
 	// returned is by construction unblocked.
 	BlockedBy []ReadyBeadBlocker `json:"blocked_by,omitempty"`
+	// StatusDetail follows beads.Bead onto the wire so the field set stays the
+	// HTTP Bead shape: the exact backend status a bd-backed read recorded
+	// before Status folded it into Gas City's three states.
+	StatusDetail string `json:"status_detail,omitempty"`
 }
 
 // ReadyBeadDep is the wire shape of one dependency edge, for the same reason
@@ -131,6 +135,7 @@ func ToReadyBead(b beads.Bead) ReadyBead {
 		DeferUntil:   b.DeferUntil,
 		IsBlocked:    b.IsBlocked,
 		CloseReason:  b.CloseReason,
+		StatusDetail: b.StatusDetail,
 	}
 }
 

@@ -23,6 +23,10 @@
       "status": {
         "type": "string"
       },
+      "status_detail": {
+        "type": "string",
+        "description": "The backing store's exact lifecycle status as read (for example bd's blocked, review or testing), before status folded it into Gas City's open, in_progress and closed. Absent when the store reports none; prefer it when present and fall back to status."
+      },
       "issue_type": {
         "type": "string"
       },

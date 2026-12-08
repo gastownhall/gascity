@@ -25,11 +25,11 @@ import (
 // here — never silently unwitnessed.
 //
 // The reasons matter as much as the names. An exemption is normally a promise that
-// a copy which changed this field is still a faithful copy, and two of these six
+// a copy which changed this field is still a faithful copy, and two of these seven
 // are only true because something else witnesses the same state.
-// IndefinitelyDeferred and SourceStatus are the two exemptions that do not carry
-// that promise: the destination cannot hold them, so bd's richer status genuinely
-// does not cross. They are exempt because comparing them would refuse every copy
+// IndefinitelyDeferred, SourceStatus and its wire projection StatusDetail are the
+// three exemptions that do not carry that promise: the destination does not hold
+// them, so bd's richer status genuinely does not cross. They are exempt because comparing them would refuse every copy
 // of an infra row bd records as deferred, blocked or any other folded status
 // without preserving anything — not because the copy stays faithful. Do not cite
 // them as precedent for exempting a field the destination could hold.
@@ -54,6 +54,10 @@ var beadCopyExemptFields = map[string]string{
 		"agree on the Status this stage does compare, and the field itself is json:\"-\" while SQLiteStore persists " +
 		"beads through bead_json — so comparing it would refuse EVERY copy of an infra row bd records as anything but " +
 		"open, in_progress or closed, identically on each retry. What does not cross is bd's richer status itself.",
+	"StatusDetail": "the wire projection of SourceStatus, with the same reason: it is what READING the source produced, " +
+		"not a property of the copy. infraMigrationRow strips it because, unlike SourceStatus, it is not json:\"-\" and " +
+		"SQLiteStore would otherwise persist it through bead_json and serve the source's status after the binding's " +
+		"Status moved on.",
 }
 
 // infraEqualityFixture is a source row with every durable field populated to a
@@ -95,6 +99,7 @@ func infraEqualityFixture() beads.Bead {
 		// inventing one.
 		IndefinitelyDeferred: true,
 		SourceStatus:         "deferred",
+		StatusDetail:         "deferred",
 	}
 }
 
@@ -157,6 +162,7 @@ func beadCopyExemptMutations() map[string]func(beads.Bead) beads.Bead {
 		// the mutation that must NOT be refused, or the migration wedges.
 		"IndefinitelyDeferred": func(b beads.Bead) beads.Bead { b.IndefinitelyDeferred = false; return b },
 		"SourceStatus":         func(b beads.Bead) beads.Bead { b.SourceStatus = ""; return b },
+		"StatusDetail":         func(b beads.Bead) beads.Bead { b.StatusDetail = ""; return b },
 	}
 }
 
@@ -329,6 +335,27 @@ func TestInfraMigrationRowPreservesClass(t *testing.T) {
 			}
 			if got := coordclass.Classify(infraMigrationRow(tc.bead)); got != tc.want {
 				t.Fatalf("the provenance stamp reclassified the bead to %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestInfraMigrationRowStripsStatusDetail pins the strip the equality stage's
+// StatusDetail exemption only tolerates: StatusDetail is the wire projection of
+// what reading the source produced, and it is not json:"-", so a copy that kept
+// it would be persisted by SQLiteStore through bead_json and served back after
+// the binding's own Status moved on.
+func TestInfraMigrationRowStripsStatusDetail(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bead beads.Bead
+	}{
+		{"not parked", beads.Bead{ID: "gc-1", Title: "t", Type: "session", Status: "in_progress", SourceStatus: "in_progress", StatusDetail: "in_progress"}},
+		{"parked", beads.Bead{ID: "gc-2", Title: "t", Type: "session", Status: "open", SourceStatus: "review", StatusDetail: "review"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := infraMigrationRow(tc.bead).StatusDetail; got != "" {
+				t.Fatalf("infraMigrationRow kept StatusDetail = %q, want empty: SQLiteStore would otherwise persist the source status %q through bead_json and serve it after the binding's Status moved on", got, tc.bead.StatusDetail)
 			}
 		})
 	}

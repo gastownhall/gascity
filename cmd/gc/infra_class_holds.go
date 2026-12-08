@@ -148,6 +148,7 @@ func infraCarryParkedHold(b beads.Bead) beads.Bead {
 	b.DeferUntil = &until
 	b.IndefinitelyDeferred = false
 	b.SourceStatus = ""
+	b.StatusDetail = ""
 	return b
 }
 

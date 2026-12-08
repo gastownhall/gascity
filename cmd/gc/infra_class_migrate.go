@@ -3186,6 +3186,12 @@ func infraMigrationRow(b beads.Bead) beads.Bead {
 	// to dependency-derived readiness" (beads.Bead.IsBlocked), and the dep rows
 	// that fallback reads ARE witnessed bidirectionally by verifyInfraCopy.
 	b.IsBlocked = nil
+	// StatusDetail is stripped for the same reason SourceStatus does not cross:
+	// it is the wire projection of what READING the source produced. Unlike
+	// SourceStatus it is not json:"-", so SQLiteStore would persist it through
+	// bead_json and serve the source's status back after the binding's own
+	// Status moved on.
+	b.StatusDetail = ""
 	// A hold bd keeps in the status crosses as a parked hold.
 	return infraCarryParkedHold(b)
 }
