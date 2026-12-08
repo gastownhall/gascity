@@ -102,7 +102,7 @@ type bdSchemaRefusal struct {
 var bd13ProxiedOpenRefusedRE = regexp.MustCompile(`Access denied for user 'root'`)
 
 // storeOpenedByNewerBDNote is the note noteStoreAheadOfBD13 appends. It is
-// gc's own text, so classifyBDSchemaRefusal can recognise the classified
+// gc's own text, so classifyBDSchemaRefusal can recognize the classified
 // failure later from the message alone (the supervisor re-classifies the
 // message it recorded).
 const storeOpenedByNewerBDNote = "gc: bd 1.3.x cannot open this proxied store: a newer bd has opened it"
@@ -953,7 +953,7 @@ func refuseStartForPendingMigration(cityPath string, stderr io.Writer, dryRun bo
 		fmt.Fprintln(stderr, "gc start: --dry-run: a real start refuses until every store listed is migrated") //nolint:errcheck // best-effort stderr
 		return false
 	}
-	fmt.Fprintln(stderr)                                                                               //nolint:errcheck // best-effort stderr
+	fmt.Fprintln(stderr)                                                                                       //nolint:errcheck // best-effort stderr
 	fmt.Fprintln(stderr, "gc start: refusing to start: the beads stores listed above need the operator first") //nolint:errcheck // best-effort stderr
 	return true
 }
