@@ -759,6 +759,7 @@ cmd_guard_warn() {
   check "warn-mode-created-the-store" required ".beads/metadata.json exists" test -e "$CITY/.beads/metadata.json"
   gc supervisor stop --wait >/dev/null 2>&1 || true
   run_step "gc-start-warn-mode" env GC_BD_VERSION_GUARD=warn gc start "$CITY"
+  check "start-succeeds-in-warn-mode" required "gc start exit $STEP_RC" test "$STEP_RC" -eq 0
   check "start-prints-guard-warning" required "gc start (exit $STEP_RC) warns" \
     grep -Eq -- "$GATE_GUARD_WARN_REGEX" "$STEP_LOG"
   gc_stop_all "$CITY"

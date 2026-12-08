@@ -351,7 +351,13 @@ sentinel_stop_and_judge() { # KIND [--require-judged]
   local kind="${1:-required}" require="${2:-}"
   kill "$GATE_POLL_PID" 2>/dev/null || true
   if [[ -z "$GATE_TCPDUMP_PID" ]]; then
-    record "no-plain-mysql-dial-of-bdproxy1-port" info observe "sentinel unavailable (no tcpdump or passwordless sudo)"
+    # A required (or --require-judged) sentinel that never ran proved nothing:
+    # fail closed instead of passing silently.
+    if [[ "$kind" == required || -n "$require" ]]; then
+      record "no-plain-mysql-dial-of-bdproxy1-port" fail "$kind" "sentinel unavailable (no tcpdump or passwordless sudo)"
+    else
+      record "no-plain-mysql-dial-of-bdproxy1-port" info observe "sentinel unavailable (no tcpdump or passwordless sudo)"
+    fi
     return
   fi
   sleep 1
