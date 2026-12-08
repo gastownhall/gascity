@@ -48,17 +48,20 @@ migrated, gc refuses to start it too.
 
 ### Upgrading Notes
 
-- **gc now requires bd >= 1.3.0 and < 1.5.0 on PATH.** `gc init`, `gc start`
-  and the supervisor's city start refuse a bd outside that range with
-  `bd (found vX; this gc supports bd >= 1.3.0 and < 1.5.0)`, and `gc doctor`
-  reports it as the `bd-version-range` error. The floor for an existing store
-  rises from 1.0.4 to 1.3.0, so a city that 1.5.1 accepted on bd 1.0.4-1.2.x
-  is refused until bd is upgraded. A prerelease counts as its release
-  (`1.5.0-rc.1` is refused, `1.4.0-rc.4` is accepted). An unrecognized
-  version (a `dev` build) is still allowed, with a doctor warning. So is a bd
-  whose `bd version` does not answer: gc reads it once per run and warns once
-  that it skipped the range check and the store schema check. A supervisor
-  that refused a city on an unsupported bd retries as soon as the bd binary
+- **gc now requires bd >= 1.3.0 and < 1.5.0 on PATH.** `gc init` and
+  `gc start` refuse a bd outside that range with
+  `bd (found vX; this gc supports bd >= 1.3.0 and < 1.5.0)`. The supervisor
+  refuses to start the city with
+  `bd vX is not supported: this gc supports bd >= 1.3.0 and < 1.5.0; ...`
+  and logs it as a structural init failure. `gc doctor` reports it as the
+  `bd-version-range` error. The floor for an existing store rises from 1.0.4
+  to 1.3.0, so a city that 1.5.1 accepted on bd 1.0.4-1.2.x is refused until
+  bd is upgraded. A prerelease counts as its release (`1.5.0-rc.1` is
+  refused, `1.4.0-rc.4` is accepted). An unrecognized version (a `dev`
+  build) is still allowed, with a doctor warning. So is a bd whose
+  `bd version` does not answer: gc reads it once per run and warns once that
+  it skipped the range check and the store schema check. A supervisor that
+  refused a city on an unsupported bd retries as soon as the bd binary
   changes (#9884, #9892, #9900).
 - **`GC_BD_VERSION_GUARD=warn` is the escape hatch for an unsupported bd.**
   Only that exact value counts; any other value (`WARN`, ` warn`, `off`) is
@@ -82,30 +85,44 @@ migrated, gc refuses to start it too.
   every rig store and, if one is still at v66, prints the steps and exits 1
   before registering the city (`--dry-run` prints them and continues). The
   procedure, in one sitting for every store of the city:
-  1. Upgrade gc to 1.5.2 first.
-  2. Install bd 1.4 and Dolt 2.6.0 or newer.
-  3. `gc stop <city>`. For a supervisor-managed city, also
-     `gc supervisor stop`, so the supervisor does not restart a store's Dolt
-     server during the copy. For each `--beads-transport direct` store, whose
-     Dolt server bd runs and `gc stop` leaves running, run
-     `cd <store> && bd dolt stop`, then check that no `dolt sql-server` still
-     runs for the city's stores.
-  4. Back up every store while the city is stopped: a cold copy of each
-     scope's `.beads/dolt` directory (or its `dolt_data_dir`; a rig on the
-     legacy gc-managed Dolt server lives in the city's copy), outside
-     `.beads/`.
-  5. Run the command `gc start` printed for each store:
-     `cd <store> && bd migrate schema` for a proxied, embedded or
-     split-storage store; `cd <city> && gc bd migrate schema` (for a rig,
-     `gc bd --rig <name> migrate schema`) for a `--beads-transport direct`
-     store or one on the legacy gc-managed Dolt server. A store whose
-     database syncs with a Dolt remote takes `--force`, on ONE clone of that
-     remote only. A gateway-owned schema is migrated by the gateway's
-     administrator.
+  1. Upgrade gc to 1.5.2 first. Keep bd 1.3.x and your Dolt until step 4.
+     On Homebrew, `brew upgrade gascity` can also upgrade beads (to bd 1.4,
+     once Homebrew has it) and dolt: do steps 2 and 3 with the gc you have
+     before you run it, then continue at step 4.
+  2. `gc stop <city>`. For a supervisor-managed city, also
+     `gc supervisor stop` (it stops every city it manages), so the
+     supervisor does not restart a store's Dolt server during the copy.
+     `gc stop` can leave running the Dolt server bd runs for a
+     `--beads-transport direct` store: run `cd <store> && bd dolt stop` for
+     each (bd's "dolt server is not running" means it is already stopped),
+     then check that no `dolt sql-server` still runs for the city's stores.
+  3. Back up every store while the city is stopped: a cold copy, outside
+     `.beads/`, of each store's Dolt data directory. That is `.beads/dolt`
+     unless the store's `metadata.json` sets `dolt_data_dir` or bd runs
+     with `BEADS_DOLT_DATA_DIR` or in shared-server mode; a rig on the
+     legacy gc-managed Dolt server lives in the city's copy. Check that
+     every database is in the copy: it is the only way back to bd 1.3.x and
+     Dolt 2.2. Do not run `gc start`, even with `--dry-run`, before the copy
+     is done: its store check starts each stopped proxied store's bd proxy.
+  4. Install bd 1.4 and Dolt 2.6.0 or newer.
+  5. `gc start <city>`. It refuses and prints the steps for each store.
+     Follow them: they stop the city again, since the check itself ran bd
+     1.4 in every store, and take a second backup. That one comes after the
+     check, so it can only undo a failed migration: keep the step-3 copy as
+     the way back to bd 1.3.x and Dolt 2.2. The command printed for
+     each store is `cd <store> && bd migrate schema` for a proxied, embedded
+     or split-storage store, or `cd <city> && gc bd migrate schema` (for a
+     rig, `gc bd --rig <name> migrate schema`) for a
+     `--beads-transport direct` store or one on the legacy gc-managed Dolt
+     server. A store whose database syncs with a Dolt remote takes
+     `--force`, on ONE clone of that remote only. A gateway-owned schema is
+     migrated by the gateway's administrator.
   6. `gc start <city>`.
 
-  Do not set `BD_IGNORE_SCHEMA_SKEW` or `BD_ALLOW_MIGRATE` to get past a
-  refusal (#9890, #9899).
+  If bd 1.4 is already installed, still follow every step, the gc upgrade in
+  step 1 included: the backup then postdates bd 1.4 and cannot take the
+  stores back to bd 1.3.x. Do not set `BD_IGNORE_SCHEMA_SKEW` or
+  `BD_ALLOW_MIGRATE` to get past a refusal (#9890, #9899).
 - **A store that is already migrated, with bd 1.3.x on PATH, refuses to
   start.** `gc start` and `gc doctor` now read every store on bd 1.3.x
   cities too: one read per store, `bd count --json`, or for a proxied store
@@ -138,10 +155,12 @@ migrated, gc refuses to start it too.
   bd 1.3.x the Dolt floor (2.1.0) is unchanged (#9884).
 - **Dolt 2.6.0 is the pinned Dolt.** `deps.env`, CI, the devcontainer, the
   agent base image (`contrib/k8s/Dockerfile.base`, whose Dolt build stage now
-  uses Go 1.27.4, which Dolt 2.6.0 needs) and
-  `contrib/k8s/dolt-statefulset.yaml` move from Dolt 2.2.0 to 2.6.0. bd 1.3.x
-  keeps working on it; `main` has run bd 1.3.4 on Dolt 2.6.0 since October.
-  `BD_VERSION` stays v1.3.2, so the k8s images still ship bd 1.3.2. Treat the
+  uses Go 1.27, as Dolt 2.6.0 needs Go 1.27.3 or newer) and
+  `contrib/k8s/dolt-statefulset.yaml` move from Dolt 2.2.0 to 2.6.0, the
+  first Dolt release patched for the eMudhra CA distrust. bd 1.3.x keeps
+  working on it; `main` has run bd 1.3.x on Dolt 2.6.0 since late October
+  (bd 1.3.4 since November). `BD_VERSION` stays v1.3.2, so the k8s images
+  still ship bd 1.3.2. Treat the
   move from 2.2 to 2.6 as one-way: back up each Dolt data directory (for
   `dolt-statefulset.yaml`, the data volume) first, and roll back by
   restoring that backup, not by reinstalling an older Dolt or reverting the
@@ -158,11 +177,25 @@ migrated, gc refuses to start it too.
     silently. Pull and push through a single remote are unaffected.
 
   (#9885)
+- **gc's managed Dolt server refuses to start when gc cannot verify its
+  `dolt-sql-files` directory** (see Security). gc creates that directory
+  beside the managed `dolt-config.yaml` (by default
+  `.gc/runtime/packs/dolt/dolt-sql-files`) and checks it before every
+  managed start. The start fails with
+  `refusing secure_file_priv directory <dir>: <reason>` when the directory
+  is a symlink or not a directory, is owned by another user, lies inside
+  the Dolt data directory, or sits below a group- or other-writable
+  directory without the sticky bit (unless a directory above that one is
+  private to the user). Fix the path the error names (for such an ancestor,
+  remove its group and other write permission) and start again (#9902).
 - **Homebrew cannot hold bd back for you.** The `gascity` formula's
   `depends_on "beads"` carries no version, so `brew upgrade` moves bd to 1.4
-  as soon as Homebrew has it, whether or not gc is ready. Upgrade gascity to
-  1.5.2 before beads, then follow the procedure above. To stay on bd 1.3.x,
-  run `brew pin beads` while it is still on 1.3.x.
+  as soon as Homebrew has it, whether or not gc is ready, and
+  `brew upgrade gascity` can upgrade beads and dolt along with gc. Run steps
+  2 and 3 above (stop the city, back up every store) before either command.
+  To stay on bd 1.3.x, run `brew pin beads` once gascity is on 1.5.2 and bd
+  is still on 1.3.x. While the pinned beads is older than Homebrew's,
+  `brew upgrade gascity` fails until you run `brew unpin beads`.
 - **Do not mix bd 1.3 and bd 1.4 clients on one store.** A bd 1.3 (an agent
   shell with an old PATH, or the k8s agent image's bd 1.3.2) cannot use a
   proxy that bd 1.4 started, and must never be used on a migrated store.
@@ -244,6 +277,16 @@ migrated, gc refuses to start it too.
   storage), reopens the city and rig stores on the bd CLI, and does not go
   back to the native store until both checks pass again. A schema-skew error
   on a native read or reconnect is terminal, not retried (#9893).
+
+### Security
+
+- **gc's managed Dolt server confines SQL file access.** Its
+  `secure_file_priv` now names a private directory, `dolt-sql-files` (mode
+  0700, beside the managed `dolt-config.yaml`), so `LOAD_FILE`,
+  `LOAD DATA INFILE` and `SELECT ... INTO OUTFILE`/`DUMPFILE` cannot reach
+  other paths. A running server picks it up at its next managed start, and
+  that start fails closed when gc cannot verify the directory (see Upgrading
+  Notes) (#9902).
 
 ### Known Issues
 
