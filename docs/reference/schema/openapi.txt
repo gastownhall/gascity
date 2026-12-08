@@ -1330,6 +1330,28 @@
         ],
         "type": "object"
       },
+      "BeadsSchemaMigrationPendingPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "binary_schema": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "command": {
+            "type": "string"
+          },
+          "db_schema": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "db_schema",
+          "binary_schema",
+          "command"
+        ],
+        "type": "object"
+      },
       "BindingStatus": {
         "description": "Lifecycle state of a session binding.",
         "enum": [
@@ -2627,6 +2649,9 @@
           },
           {
             "$ref": "#/components/schemas/BeadWorktreeReapedPayload"
+          },
+          {
+            "$ref": "#/components/schemas/BeadsSchemaMigrationPendingPayload"
           },
           {
             "$ref": "#/components/schemas/BlockedRecomputedPayload"
@@ -12520,6 +12545,7 @@
             "bead.worktree.reaped": "#/components/schemas/TypedEventStreamEnvelopeBeadWorktreeReaped",
             "beads.blocked.recomputed": "#/components/schemas/TypedEventStreamEnvelopeBeadsBlockedRecomputed",
             "beads.conditional_writes.degraded": "#/components/schemas/TypedEventStreamEnvelopeBeadsConditionalWritesDegraded",
+            "beads.schema.migration_pending": "#/components/schemas/TypedEventStreamEnvelopeBeadsSchemaMigrationPending",
             "city.created": "#/components/schemas/TypedEventStreamEnvelopeCityCreated",
             "city.resumed": "#/components/schemas/TypedEventStreamEnvelopeCityResumed",
             "city.suspended": "#/components/schemas/TypedEventStreamEnvelopeCitySuspended",
@@ -12649,6 +12675,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeBeadsConditionalWritesDegraded"
+          },
+          {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopeBeadsSchemaMigrationPending"
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeCityCreated"
@@ -13610,6 +13639,63 @@
         "title": "TypedEventStreamEnvelope beads.conditional_writes.degraded",
         "type": "object"
       },
+      "TypedEventStreamEnvelopeBeadsSchemaMigrationPending": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/BeadsSchemaMigrationPendingPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "beads.schema.migration_pending",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope beads.schema.migration_pending",
+        "type": "object"
+      },
       "TypedEventStreamEnvelopeCityCreated": {
         "additionalProperties": false,
         "properties": {
@@ -14374,6 +14460,7 @@
                 "emergency.acked",
                 "beads.conditional_writes.degraded",
                 "beads.blocked.recomputed",
+                "beads.schema.migration_pending",
                 "storage.binding.converged",
                 "storage.binding.genesis",
                 "storage.binding.unconverged",
@@ -18916,6 +19003,7 @@
             "bead.worktree.reaped": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadWorktreeReaped",
             "beads.blocked.recomputed": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadsBlockedRecomputed",
             "beads.conditional_writes.degraded": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadsConditionalWritesDegraded",
+            "beads.schema.migration_pending": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending",
             "city.created": "#/components/schemas/TypedTaggedEventStreamEnvelopeCityCreated",
             "city.resumed": "#/components/schemas/TypedTaggedEventStreamEnvelopeCityResumed",
             "city.suspended": "#/components/schemas/TypedTaggedEventStreamEnvelopeCitySuspended",
@@ -19045,6 +19133,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadsConditionalWritesDegraded"
+          },
+          {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending"
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeCityCreated"
@@ -20054,6 +20145,67 @@
         "title": "TypedTaggedEventStreamEnvelope beads.conditional_writes.degraded",
         "type": "object"
       },
+      "TypedTaggedEventStreamEnvelopeBeadsSchemaMigrationPending": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/BeadsSchemaMigrationPendingPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "beads.schema.migration_pending",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope beads.schema.migration_pending",
+        "type": "object"
+      },
       "TypedTaggedEventStreamEnvelopeCityCreated": {
         "additionalProperties": false,
         "properties": {
@@ -20865,6 +21017,7 @@
                 "emergency.acked",
                 "beads.conditional_writes.degraded",
                 "beads.blocked.recomputed",
+                "beads.schema.migration_pending",
                 "storage.binding.converged",
                 "storage.binding.genesis",
                 "storage.binding.unconverged",
