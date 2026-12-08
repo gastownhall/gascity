@@ -408,7 +408,7 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 	}
 	var b strings.Builder
 	line := func(format string, args ...any) {
-		b.WriteString(fmt.Sprintf(format, args...))
+		fmt.Fprintf(&b, format, args...) //nolint:errcheck // a strings.Builder write cannot fail
 		b.WriteByte('\n')
 	}
 	city := shellQuoteIfNeeded(cityPath)
