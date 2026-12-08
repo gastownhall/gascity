@@ -276,6 +276,12 @@ func TestMigrationGuidanceStopsBdServedStoresBeforeTheBackup(t *testing.T) {
 	city := strings.Index(text, "cd /srv/city && bd dolt stop")
 	rig := strings.Index(text, "cd /srv/rigs/rig3 && bd dolt stop")
 	check := strings.Index(text, "no dolt sql-server is still running for these stores")
+	if !strings.Contains(text, `"dolt server is not running"`) {
+		t.Fatalf("the stop lines must say an already-stopped server is fine:\n%s", text)
+	}
+	if sup := strings.Index(text, "`gc supervisor stop`"); sup < stop || sup > backup {
+		t.Fatalf("want the supervisor stop line in step 1:\n%s", text)
+	}
 	backup := strings.Index(text, "  2. Back up")
 	if stop < 0 || city < stop || rig < stop || check < rig || backup < check {
 		t.Fatalf("want gc stop, then each store's bd dolt stop and the check, before the backup:\n%s", text)

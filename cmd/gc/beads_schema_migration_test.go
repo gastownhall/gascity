@@ -497,6 +497,7 @@ on a migrated store: going back means restoring the backup from step 2. Gas City
 1.5.2 supports migrated stores (it uses the bd CLI for them).
 
   1. gc stop /srv/city
+     If a supervisor manages the city, also run ` + "`gc supervisor stop`" + ` (it stops every city it manages).
   2. Back up every store listed while the city is stopped (a cold copy, outside .beads/):
        BACKUP="$HOME/gc-beads-backup-$(date +%Y%m%d-%H%M%S)" && mkdir -p "$BACKUP"
        cp -a /srv/city/.beads/dolt "$BACKUP/city-dolt"
