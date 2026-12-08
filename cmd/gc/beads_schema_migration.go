@@ -1367,19 +1367,81 @@ func newBeadsSchemaMigrationDoctorCheck(cityPath string, cfg *config.City, cfgEr
 	})
 }
 
+// migrationEventScopeRE finds the scope an init failure names: the beads
+// lifecycle wraps each scope's failure as `init city beads: ...` or
+// `init rig "<name>" beads: ...` (the rig name Go-quoted).
+var migrationEventScopeRE = regexp.MustCompile(`init (?:city|rig ("(?:[^"\\]|\\.)*")) beads: `)
+
+// migrationEventScopeFromMessage returns the scope an init failure names:
+// kind "city" or "rig" with the rig's name, or ok=false when it names none.
+func migrationEventScopeFromMessage(msg string) (kind, name string, ok bool) {
+	m := migrationEventScopeRE.FindStringSubmatch(msg)
+	if m == nil {
+		return "", "", false
+	}
+	if m[1] == "" {
+		return "city", "", true
+	}
+	name, err := strconv.Unquote(m[1])
+	if err != nil || strings.TrimSpace(name) == "" {
+		return "", "", false
+	}
+	return "rig", name, true
+}
+
+// migrationEventScopes lists the city's scopes with their topology for the
+// migration_pending payload. Best-effort: a city config that cannot be loaded
+// still yields the city scope. A variable so tests choose the topology.
+var migrationEventScopes = func(cityPath string) []schemaProbeScope {
+	cfg, err := loadCityConfig(cityPath, io.Discard)
+	if err != nil {
+		cfg = nil
+	}
+	return schemaMigrationScopes(cityPath, cfg)
+}
+
 // migrationPendingEventPayload projects a pending-migration init failure into
-// the beads.schema.migration_pending payload. bdBinary is the city's bd
-// (cityBDBinary), which the command names when it is a pin.
-func migrationPendingEventPayload(msg, bdBinary string) events.BeadsSchemaMigrationPendingPayload {
+// the beads.schema.migration_pending payload. Scope is the scope the failure
+// names ("city" or the rig's name); Command is the per-scope command gc start
+// prints for it, or, when the scope is not identified or not found among the
+// city's scopes, the bare bd command run with bdBinary, the city's bd
+// (cityBDBinary), which it names when it is a pin.
+func migrationPendingEventPayload(cityPath, msg, bdBinary string) events.BeadsSchemaMigrationPendingPayload {
 	r, _ := classifyBDSchemaRefusal(msg)
 	command := bdMigrateSchemaCommand
 	if r.Remedy == remedyForceOneClone {
 		command = bdMigrateSchemaForceCommand
 	}
+	command = operatorBDBinary(bdBinary) + " " + bdSubcommand(command)
+	kind, name, identified := migrationEventScopeFromMessage(msg)
+	label := ""
+	if identified {
+		label = scopeSchemaState{Kind: kind, Name: name}.Label()
+	}
+	switch {
+	case r.Remedy == remedyGatewayAdmin:
+		command = migrationCommandFor(scopeSchemaState{Remedy: r.Remedy})
+	case identified:
+		for _, sc := range migrationEventScopes(cityPath) {
+			if sc.Kind != kind || sc.Name != name {
+				continue
+			}
+			command = migrationCommandFor(scopeSchemaState{
+				Kind:     sc.Kind,
+				Name:     sc.Name,
+				Root:     sc.Root,
+				ViaGC:    sc.ViaGC,
+				CityPath: cityPath,
+				Remedy:   r.Remedy,
+			})
+			break
+		}
+	}
 	return events.BeadsSchemaMigrationPendingPayload{
 		DBSchema:     r.DBVersion,
 		BinarySchema: r.BinaryVersion,
-		Command:      operatorBDBinary(bdBinary) + " " + bdSubcommand(command),
+		Scope:        label,
+		Command:      command,
 	}
 }
 
@@ -1388,7 +1450,7 @@ func migrationPendingEventPayload(msg, bdBinary string) events.BeadsSchemaMigrat
 // the pending class, never per re-check. Best-effort: a log that cannot be
 // opened is a warning.
 func recordMigrationPendingEvent(cityPath, cityName, msg string, stderr io.Writer) {
-	payload, err := json.Marshal(migrationPendingEventPayload(msg, cityBDBinary(cityPath)))
+	payload, err := json.Marshal(migrationPendingEventPayload(cityPath, msg, cityBDBinary(cityPath)))
 	if err != nil {
 		return
 	}

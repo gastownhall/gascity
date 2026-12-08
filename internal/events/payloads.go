@@ -253,13 +253,20 @@ type BeadsSchemaMigrationPendingPayload struct {
 	DBSchema int `json:"db_schema"`
 	// BinarySchema is the schema the city's bd expects (74 for bd 1.4).
 	BinarySchema int `json:"binary_schema"`
-	// Command is the per-store migration verb, run with the city's bd: "bd
-	// migrate schema", or "bd migrate schema --force" for a store that syncs
-	// with a Dolt remote (run on one clone of that remote only). A city that
-	// pins its bd gets the pinned binary's path in place of "bd". It names no
-	// store, so it is not a command to run as it stands: run from a shell that
-	// exports BEADS_DIR, it acts on the store BEADS_DIR names. The refusal of
-	// gc start prints each store's full command. gc never runs it.
+	// Scope is the store bd refused: "city" or the rig's name. Empty when
+	// the init failure does not identify the scope.
+	Scope string `json:"scope"`
+	// Command is the operator's migration command for that scope, as gc
+	// start prints it: "cd <scope> && BEADS_DIR=<scope>/.beads bd migrate
+	// schema" for a store bd reaches itself, "cd <city> && gc bd --city <city>
+	// migrate schema" or "cd <city> && gc bd --city <city> --rig <name> migrate
+	// schema" for a store on gc's managed Dolt server, with --force for a
+	// store that syncs with a Dolt remote (run on one clone of that remote
+	// only). When the scope is not identified, the bare per-store verb run
+	// with the city's bd: "bd migrate schema" (or --force), with a pinned
+	// bd's path in place of "bd". That form names no store, so it is not a
+	// command to run as it stands: run from a shell that exports BEADS_DIR,
+	// it acts on the store BEADS_DIR names. gc never runs it.
 	Command string `json:"command"`
 }
 
