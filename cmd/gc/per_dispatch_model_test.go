@@ -352,7 +352,7 @@ func assignInProgressWork(t *testing.T, store beads.Store, assignee string, work
 }
 
 // useBuiltinClaude points the candidate at the builtin claude provider with
-// the command its default args (including --effort max) produce.
+// the command its default args produce.
 func useBuiltinClaude(t *testing.T, candidate *startCandidate) {
 	t.Helper()
 	resolved := claudeEffortResolvedProvider()
@@ -362,8 +362,8 @@ func useBuiltinClaude(t *testing.T, candidate *startCandidate) {
 	}
 	candidate.tp.ResolvedProvider = resolved
 	candidate.tp.Command = "claude " + shellquote.Join(defaultArgs) + " --settings /tmp/city/.gc/settings.json"
-	if !strings.Contains(candidate.tp.Command, "--effort max") {
-		t.Fatalf("builtin claude base command = %q, want default --effort max", candidate.tp.Command)
+	if strings.Contains(candidate.tp.Command, "--effort") {
+		t.Fatalf("builtin claude base command = %q, want no effort flag (no default)", candidate.tp.Command)
 	}
 }
 
@@ -383,7 +383,7 @@ func TestBuildPreparedStartAppliesTriggerBeadOptionsBeforeClaim(t *testing.T) {
 		t.Fatalf("prepared command = %q, want trigger opt_effort --effort low", prepared.cfg.Command)
 	}
 	if strings.Contains(prepared.cfg.Command, "--effort max") {
-		t.Fatalf("prepared command = %q, provider default --effort max should be replaced", prepared.cfg.Command)
+		t.Fatalf("prepared command = %q, provider default effort should be replaced", prepared.cfg.Command)
 	}
 	if !strings.Contains(prepared.cfg.Command, "--model claude-sonnet-5") {
 		t.Fatalf("prepared command = %q, want trigger opt_model sonnet --model flag", prepared.cfg.Command)
