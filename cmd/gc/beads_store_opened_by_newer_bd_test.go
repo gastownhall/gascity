@@ -15,10 +15,10 @@ import (
 // bd 1.3.x opening a proxied store that a newer bd has already opened fails
 // at its MySQL login, before any schema check, so its error never carries the
 // "knows up to" skew text. As gc's bd runner reports it:
-const bd13ProxiedNewerBDOpened = "bd count --json: exit status 1: Error: failed to open uow provider: open proxied store: Error 1045 (28000): Access denied for user 'root'@'localhost' (using password: NO)"
+const bd13ProxiedNewerBDOpened = "bd count --json: exit status 1: Error: failed to open uow provider: open proxied store: Access denied for user 'root'@'localhost'"
 
 // The same refusal as the supervisor's init step reports it.
-const bd13ProxiedNewerBDOpenedInit = "init city beads: bd list: exit status 1: Error: failed to open uow provider: Error 1045 (28000): Access denied for user 'root'@'localhost' (using password: NO)"
+const bd13ProxiedNewerBDOpenedInit = "init city beads: bd list: exit status 1: Error: failed to open uow provider: Access denied for user 'root'@'localhost'"
 
 func TestNoteStoreAheadOfBD13(t *testing.T) {
 	tests := []struct {
