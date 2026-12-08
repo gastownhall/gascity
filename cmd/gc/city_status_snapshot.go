@@ -293,6 +293,7 @@ func collectCityStatusSnapshotFromStoreSnapshot(
 		obs := observations[i]
 		p.row.Agent.Running = obs.Running
 		p.row.Agent.Suspended = p.suspended || obs.Suspended || p.target.suspended
+		p.row.Agent.Partial = statusProviderPartialForName(sp, p.target.runtimeSessionName)
 		snapshot.Agents = append(snapshot.Agents, p.row)
 		snapshot.Summary.TotalAgents++
 		if obs.Running {
