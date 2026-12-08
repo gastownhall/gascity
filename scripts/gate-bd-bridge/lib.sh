@@ -45,6 +45,10 @@ GATE_DOLT_PINNED="${GATE_DOLT_PINNED:-$(sed -n 's/^DOLT_VERSION=//p' "$GATE_REPO
 : "${GATE_GUARD_REGEX:=this gc supports bd >= 1\.3\.0 and < 1\.5\.0}"
 : "${GATE_GUARD_WARN_REGEX:=gc: warning: bd v[0-9][^ ]* is outside the supported range.*continuing because GC_BD_VERSION_GUARD=warn}"
 : "${GATE_MIGRATION_GUIDANCE_REGEX:=(bd migrate schema|gc beads migrate|migrat)}"
+# D4: a store migrated to bd 1.4's schema, with bd 1.3 back on PATH, makes
+# gc start refuse with this remedy (cmd/gc/beads_schema_migration.go
+# storeAheadRemedy).
+: "${GATE_STORE_AHEAD_REGEX:=store needs bd >= 1\.4}"
 
 GATE_ROOT="${GATE_ROOT:-${RUNNER_TEMP:-/tmp}/bd-bridge-gate}"
 GATE_CELL="${GATE_CELL:-unnamed}"

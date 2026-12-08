@@ -16,6 +16,8 @@
 #   c-upgrade   v1.5.1+bd 1.3.4 city -> gc hotfix -> bd 1.4 -> guidance, no
 #               silent migration (bd 1.3.4 oracle) -> backup -> migrate -> all
 #               items readable/writable, readers and doctor clean
+#   d4-store-ahead  a store at bd 1.4's schema with bd 1.3.4 back on PATH:
+#               gc start refuses "store needs bd >= 1.4", the store reads back
 #   neg-*       bd 1.2.2 and a fake bd 1.5.0 refused with the guard message
 #
 # Runs from RC Gate (rc-gate.yml, `scope: bridge|full`) on the dispatched ref.
@@ -100,6 +102,7 @@ jobs:
           - { id: b-split, args: "drill b-split BD_NEXT DOLT_NEXT split" }
           - { id: b-dolt-pinned, args: "drill b-dolt-pinned BD_NEXT DOLT_PINNED proxied" }
           - { id: c-upgrade, args: "upgrade c-upgrade" }
+          - { id: d4-store-ahead, args: "store-ahead d4-store-ahead" }
           - { id: neg-bd-old, args: "guard neg-bd-old old" }
           - { id: neg-bd-fake-1.5.0, args: "guard neg-bd-fake-1.5.0 fake" }
           - { id: neg-bd-fake-1.5.0-warn, args: "guard-warn neg-bd-fake-1.5.0-warn" }
@@ -172,6 +175,7 @@ jobs:
             {"id": "b-split", "title": "bd 1.4: split-store city"},
             {"id": "b-dolt-pinned", "title": "bd 1.4 on deps.env Dolt (advisory: is a Dolt bump required?)", "advisory": true},
             {"id": "c-upgrade", "title": "upgrade drill v1.5.1+bd 1.3.4 -> hotfix -> bd 1.4 -> migrate"},
+            {"id": "d4-store-ahead", "title": "D4: bd 1.4 store under bd 1.3.4 -> gc start refuses (store needs bd >= 1.4)"},
             {"id": "neg-bd-old", "title": "bd 1.2.2 refused"},
             {"id": "neg-bd-fake-1.5.0", "title": "fake bd 1.5.0 refused"},
             {"id": "neg-bd-fake-1.5.0-warn", "title": "GC_BD_VERSION_GUARD=warn: fake bd 1.5.0 allowed with the warning"}

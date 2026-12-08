@@ -4,6 +4,7 @@
 # Usage (CI; see .github/workflows/bd-bridge-gate.yml):
 #   GC_HOTFIX_BIN=/path/to/gc run-cell.sh drill    <cell> <bd-version> <dolt-version> <topology>
 #   GC_HOTFIX_BIN=/path/to/gc run-cell.sh upgrade  <cell>
+#   GC_HOTFIX_BIN=/path/to/gc run-cell.sh store-ahead <cell>
 #   GC_HOTFIX_BIN=/path/to/gc run-cell.sh guard    <cell> <old|fake>
 #
 #   topology: proxied (the default `gc init`), direct (bd-owned server mode,
@@ -407,6 +408,14 @@ cmd_upgrade() {
   doctor_clean p3 required
   stop_city p3
 
+  # D4: bd 1.3 back on PATH over the migrated store. gc start must refuse
+  # with the store-ahead remedy, not start a city bd cannot read.
+  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_new"
+  gc supervisor stop --wait >/dev/null 2>&1 || true
+  expect_refused "gc-start-refuses-migrated-store-under-bd-${GATE_BD_CONTROL#v}" required \
+    "$GATE_STORE_AHEAD_REGEX" gc start "$CITY"
+  gc_stop_all "$CITY"
+
   # One-way, as documented: the old bd now refuses (recorded, not judged).
   use_tools "$GC_HOTFIX" "$bd_old" "$dolt_old"
   # Run 47971935410 (v1.5.1 base) saw bd 1.3.4 read a v74 store with exit 0,
@@ -420,6 +429,50 @@ cmd_upgrade() {
 
   sentinel_stop_and_judge required --require-judged
   finish "upgrade drill: gc $GATE_GC_BASE_VERSION+bd $GATE_BD_CONTROL -> gc hotfix -> bd $GATE_BD_NEXT -> migrate"
+}
+
+# D4: a store already at bd 1.4's schema, then bd 1.3 back on PATH (a brew
+# downgrade, or a second machine on the old bd). gc start must refuse with the
+# store-ahead remedy, and the store must come through untouched. The store is
+# created by bd 1.4 here, which puts it at the same schema `bd migrate schema`
+# reaches; c-upgrade asserts the same refusal over a store it migrated.
+cmd_store_ahead() {
+  setup_env
+  install_gcity
+  local bd_old bd_new dolt_new
+  bd_old="$(install_bd "$GATE_BD_CONTROL")"
+  bd_new="$(install_bd "$GATE_BD_NEXT")"
+  dolt_new="$(install_dolt "$GATE_DOLT_NEXT")"
+  sentinel_start "$GATE_ROOT/w-$GATE_CELL" "$GC_HOME" "$XDG_RUNTIME_DIR"
+
+  use_tools "$GC_HOTFIX" "$bd_new" "$dolt_new"
+  record "phase-new" info observe "gc hotfix + bd $GATE_BD_NEXT + dolt $GATE_DOLT_NEXT"
+  init_city proxied required
+  start_city new required
+  work_loop new required
+  write_manifest
+  stop_city new
+
+  # Keep the 1.4-capable Dolt: only bd moves back, so the refusal is about
+  # the store's schema, not about Dolt.
+  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_new"
+  record "phase-old-bd" info observe "gc hotfix + bd $GATE_BD_CONTROL + dolt $GATE_DOLT_NEXT over a bd 1.4 store"
+  gc supervisor stop --wait >/dev/null 2>&1 || true
+  expect_refused "gc-start-refuses-store-ahead" required "$GATE_STORE_AHEAD_REGEX" gc start "$CITY"
+  check "store-ahead-refusal-names-gc-start" required "the refusal is gc start's own line" \
+    grep -Fq 'gc start: refusing to start' "$STEP_LOG"
+  observe "doctor-store-ahead" gcity doctor --json --check-timeout 120s
+  observe "gc-bd-list-store-ahead" gcity bd list --json
+  gc_stop_all "$CITY"
+
+  # The refusal changed nothing: bd 1.4 reads every item back.
+  use_tools "$GC_HOTFIX" "$bd_new" "$dolt_new"
+  start_city back required
+  verify_manifest_readonly back required
+  stop_city back
+
+  sentinel_stop_and_judge required --require-judged
+  finish "D4 store ahead: a bd $GATE_BD_NEXT store under bd $GATE_BD_CONTROL -> gc start refuses"
 }
 
 write_manifest_after_p1() {
@@ -584,6 +637,7 @@ case "$mode" in
   guard-warn) cmd_guard_warn ;;
   drill) cmd_drill "${3:?bd version}" "${4:?dolt version}" "${5:?topology}" ;;
   upgrade) cmd_upgrade ;;
+  store-ahead) cmd_store_ahead ;;
   guard) cmd_guard "${3:?old|fake}" ;;
   *)
     echo "unknown mode $mode" >&2
