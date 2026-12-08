@@ -437,6 +437,13 @@ const (
 	// and from gc's ready projection; the payload counts the rows corrected.
 	BeadsBlockedRecomputed = "beads.blocked.recomputed"
 
+	// BeadsSchemaMigrationPending fires when the supervisor's city init is
+	// refused because bd 1.4 will not open a store still at the bd 1.3 schema
+	// until the operator runs `bd migrate schema` in it. gc never migrates; it
+	// re-checks every minute. Emitted once per transition into that state, not
+	// per re-check; the payload names the schemas and the command.
+	BeadsSchemaMigrationPending = "beads.schema.migration_pending"
+
 	// Storage-class binding outcomes. Emitted once per controller boot by the
 	// storage gate, and once per run by `gc storage migrate`, for a city whose
 	// [storage.classes] relocate the infrastructure classes to a binding.
@@ -520,6 +527,7 @@ var KnownEventTypes = []string{
 	BackendCredentialResolved,
 	EmergencySignaled, EmergencyAcked,
 	BeadsConditionalWritesDegraded, BeadsBlockedRecomputed,
+	BeadsSchemaMigrationPending,
 	StorageBindingConverged, StorageBindingGenesis,
 	StorageBindingUnconverged, StorageBindingUncheckable,
 	StorageBindingNotConfigured,
