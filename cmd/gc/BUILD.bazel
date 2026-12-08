@@ -1467,6 +1467,7 @@ go_test(
         "strict_warnings_test.go",
         "subagent_kill_guard_test.go",
         "suggest_test.go",
+        "supervisor_bd_range_test.go",
         "supervisor_binary_mismatch_test.go",
         "supervisor_boot_phases_test.go",
         "supervisor_boot_schedule_test.go",
