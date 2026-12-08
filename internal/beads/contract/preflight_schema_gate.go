@@ -191,6 +191,13 @@ func (c PreflightChecker) checkBDSeries() (result PreflightCheckResult, bdAbsent
 	}
 }
 
+// CheckSchemaCompat runs the schema_compat check on its own for scope. It is
+// exported so a holder of a live native handle (WI-5's stand-down) re-runs the
+// exact decision preflight makes, rather than a copy of it.
+func (c PreflightChecker) CheckSchemaCompat(scope string) PreflightCheckResult {
+	return c.checkSchemaCompat(scope)
+}
+
 // checkSchemaCompat is an ahead-only backport of main's checkSchemaCompat: it
 // FAILs when either schema lane is ahead of the linked library's ceiling, WARNs
 // when the cursors cannot be read, and PASSes (deferred) for an external

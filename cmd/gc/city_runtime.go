@@ -155,7 +155,12 @@ type CityRuntime struct {
 
 	rec events.Recorder
 	cs  *controllerState // nil when controller-managed bead stores are unavailable
-	svc *workspacesvc.Manager
+	// nativeStandDown is the WI-5 native stand-down monitor for cs, rebuilt
+	// when cs is replaced (nativeStandDownOwner). Only the tick goroutine
+	// touches it.
+	nativeStandDown      *nativeStandDownMonitor
+	nativeStandDownOwner *controllerState
+	svc                  *workspacesvc.Manager
 
 	poolSessions      map[string]time.Duration
 	poolDeathHandlers map[string]poolDeathInfo
@@ -1242,6 +1247,15 @@ func (cr *CityRuntime) tick(
 	phaseStart := time.Now()
 	cr.ensureManagedDoltPublishedForTick()
 	recordPhase(TraceSiteControllerTickPhase, "managed_dolt_preflight", phaseStart, nil)
+	if ctx.Err() != nil {
+		return
+	}
+
+	// WI-5: stand live native beads handles down to the bd CLI when bd changed
+	// release series or a store moved ahead of the linked library mid-run.
+	phaseStart = time.Now()
+	cr.nativeStandDownTick()
+	recordPhase(TraceSiteControllerTickPhase, "native_standdown", phaseStart, nil)
 	if ctx.Err() != nil {
 		return
 	}
@@ -3592,6 +3606,26 @@ func ensureManagedDoltPublishedForRuntime(
 	if err := healthFn(cityPath); err != nil {
 		fmt.Fprintf(stderr, "%s: managed dolt health preflight: %v\n", logPrefix, err) //nolint:errcheck // best-effort stderr
 	}
+}
+
+// nativeStandDownTick runs the native stand-down monitor (WI-5) against the
+// controller's current stores. The monitor is bound to one controllerState;
+// a replaced state gets a fresh monitor.
+func (cr *CityRuntime) nativeStandDownTick() {
+	if cr.cs == nil {
+		return
+	}
+	if cr.nativeStandDown == nil || cr.nativeStandDownOwner != cr.cs {
+		stderr, prefix := cr.stderr, cr.logPrefix
+		cr.nativeStandDown = newControllerNativeStandDownMonitor(cr.cs, func(format string, args ...any) {
+			if stderr == nil {
+				return
+			}
+			fmt.Fprintf(stderr, "%s: %s", prefix, fmt.Sprintf(format, args...)) //nolint:errcheck // best-effort stderr
+		})
+		cr.nativeStandDownOwner = cr.cs
+	}
+	cr.nativeStandDown.tick()
 }
 
 // syncBeadsAndUpdateIndex runs syncSessionBeads.

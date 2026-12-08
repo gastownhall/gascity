@@ -151,8 +151,8 @@ func TestNativeStandDownMonitorBDSeriesChangeStandsDownOnce(t *testing.T) {
 		t.Fatalf("bd_series checks after the bd change = %d, want 2", h.checker.seriesCalls)
 	}
 	for _, store := range h.all {
-		if !store.StoodDown() {
-			t.Fatalf("native store for %s was not fenced", store.ScopeRoot())
+		if !beads.NativeDoltStoreStoodDown(store) {
+			t.Fatalf("native store for %s was not fenced", beads.NativeDoltStoreScope(store))
 		}
 		if _, err := store.Create(beads.Bead{Title: "x", Type: "task"}); !errors.Is(err, beads.ErrNativeStoodDown) {
 			t.Fatalf("Create through the stood-down handle = %v, want ErrNativeStoodDown", err)
@@ -191,8 +191,8 @@ func TestNativeStandDownMonitorSameSeriesBDChangeReopensNothing(t *testing.T) {
 	if h.checker.seriesCalls != 2 {
 		t.Fatalf("bd_series checks = %d, want a re-check on the fingerprint change", h.checker.seriesCalls)
 	}
-	if h.reopens != 0 || h.held[0].StoodDown() || len(h.standDownEvents()) != 0 {
-		t.Fatalf("same-series bd change stood down: reopens=%d fenced=%v events=%d", h.reopens, h.held[0].StoodDown(), len(h.standDownEvents()))
+	if h.reopens != 0 || beads.NativeDoltStoreStoodDown(h.held[0]) || len(h.standDownEvents()) != 0 {
+		t.Fatalf("same-series bd change stood down: reopens=%d fenced=%v events=%d", h.reopens, beads.NativeDoltStoreStoodDown(h.held[0]), len(h.standDownEvents()))
 	}
 	if _, ok, _ := beads.ReadNativeStandDownMarker(h.city); ok {
 		t.Fatal("marker written without a stand-down")
@@ -209,7 +209,7 @@ func TestNativeStandDownMonitorSchemaAheadFencesBeforeReopen(t *testing.T) {
 	h.checker.schema[filepath.Clean(scope)] = contract.PreflightCheckFail
 	store := h.held[0]
 	h.onReopen = func() {
-		if !store.StoodDown() {
+		if !beads.NativeDoltStoreStoodDown(store) {
 			t.Fatal("reopen started while the native handle could still take writes")
 		}
 		_, err := store.Create(beads.Bead{Title: "x", Type: "task"})
@@ -344,8 +344,8 @@ func TestControllerStateNativeStandDownSwapsCityAndRigStoresToBdCLI(t *testing.T
 	monitor.checker = func() nativeStandDownChecker { return checker }
 	monitor.tick()
 
-	if !nativeCity.StoodDown() || !nativeRig.StoodDown() {
-		t.Fatalf("fenced city=%v rig=%v, want both", nativeCity.StoodDown(), nativeRig.StoodDown())
+	if !beads.NativeDoltStoreStoodDown(nativeCity) || !beads.NativeDoltStoreStoodDown(nativeRig) {
+		t.Fatalf("fenced city=%v rig=%v, want both", beads.NativeDoltStoreStoodDown(nativeCity), beads.NativeDoltStoreStoodDown(nativeRig))
 	}
 	if held := cs.heldNativeStores(); len(held) != 0 {
 		t.Fatalf("controller still holds %d native stores after the stand-down", len(held))

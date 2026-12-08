@@ -110,8 +110,8 @@ func TestStandDownNativeScopeLeavesOtherScopesNative(t *testing.T) {
 	if _, err := other.Create(Bead{Title: "x", Type: "task"}); err != nil {
 		t.Fatalf("other scope Create = %v, want it untouched", err)
 	}
-	if !down.StoodDown() || other.StoodDown() {
-		t.Fatalf("StoodDown = %v/%v, want true/false", down.StoodDown(), other.StoodDown())
+	if !NativeDoltStoreStoodDown(down) || NativeDoltStoreStoodDown(other) {
+		t.Fatalf("StoodDown = %v/%v, want true/false", NativeDoltStoreStoodDown(down), NativeDoltStoreStoodDown(other))
 	}
 }
 

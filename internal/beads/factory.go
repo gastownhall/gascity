@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -232,6 +233,30 @@ func OpenStoreAtForCity(ctx context.Context, opts StoreOpenOptions) (StoreOpenRe
 			logNativeUnavailable(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
 		}
 		return opts.openBdFallback(provider, diag)
+	}
+
+	// A scope whose native store stood down in this process (WI-5) opens
+	// natively again only when the two checks that stand it down both PASS
+	// outright. A verdict that is ELIGIBLE only because preflight promoted a
+	// WARN (bd or the cursors could not be read) keeps it on the bd CLI.
+	if standDown, stoodDown := NativeStandDownFor(opts.ScopeRoot); stoodDown {
+		if !standDownChecksPass(result) {
+			diag := BeadsDiagnostic{
+				Store:               storeNameBdStore,
+				NativeStoreEligible: false,
+				PreflightGate:       BeadsGateNativeStoodDown,
+				PreflightReason: fmt.Sprintf("native store stood down at %s (%s: %s); it returns only when bd_series and schema_compat both pass again",
+					standDown.At.Format(time.RFC3339), standDown.Gate, standDown.Reason),
+			}
+			logNativeUnavailable(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+			return opts.openBdFallback(provider, diag)
+		}
+		clearNativeStandDown(opts.ScopeRoot)
+		if opts.Logger != nil {
+			opts.Logger.Info(nativeStoreRestoredMessage,
+				slog.String("scope", opts.ScopeRoot),
+				slog.String("stood_down_gate", standDown.Gate))
+		}
 	}
 
 	if scopeHasExecutableBdHooks(opts.ScopeRoot) {
@@ -464,6 +489,22 @@ func isGCStampedHook(content []byte) bool {
 func forceNativeFallback() bool {
 	value := strings.TrimSpace(os.Getenv(nativeForceFallbackEnv))
 	return value == "1" || strings.EqualFold(value, "true")
+}
+
+// standDownChecksPass reports whether bd_series and schema_compat are both
+// present and PASS in a preflight result: the bar a stood-down scope must
+// clear to open natively again in the same process.
+func standDownChecksPass(result contract.PreflightResult) bool {
+	series, schema := false, false
+	for _, check := range result.Checks {
+		switch check.ID {
+		case contract.PreflightCheckBDSeries:
+			series = check.State == contract.PreflightCheckPass
+		case contract.PreflightCheckSchemaCompat:
+			schema = check.State == contract.PreflightCheckPass
+		}
+	}
+	return series && schema
 }
 
 // expectedBdFallbackCheck reports whether a FAILing preflight check means the

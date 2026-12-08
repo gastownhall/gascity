@@ -444,6 +444,14 @@ const (
 	// per re-check; the payload names the schemas and the command.
 	BeadsSchemaMigrationPending = "beads.schema.migration_pending"
 
+	// BeadsStoreNativeStoodDown fires once per scope when a running controller
+	// stands a native beads store down to the bd CLI (gc v1.5.2 bridge, WI-5):
+	// bd moved to a newer release series, or the store's schema moved ahead of
+	// the linked beads library, while the city ran. Intentionally omitted from
+	// KnownEventTypes (like ProviderHealthGateAlert): it rides the custom-event
+	// envelope so the bridge release adds no OpenAPI or generated-client change.
+	BeadsStoreNativeStoodDown = "beads.store.native_stood_down"
+
 	// Storage-class binding outcomes. Emitted once per controller boot by the
 	// storage gate, and once per run by `gc storage migrate`, for a city whose
 	// [storage.classes] relocate the infrastructure classes to a binding.
@@ -531,6 +539,7 @@ var KnownEventTypes = []string{
 	StorageBindingConverged, StorageBindingGenesis,
 	StorageBindingUnconverged, StorageBindingUncheckable,
 	StorageBindingNotConfigured,
+	// BeadsStoreNativeStoodDown is intentionally omitted too (see its doc).
 	// ProviderHealthGateAlert is intentionally omitted from KnownEventTypes.
 	// The event is emitted by the reconciler but its typed SSE payload is not
 	// yet registered in internal/api (the payload registration lives in a

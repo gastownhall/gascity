@@ -29,6 +29,7 @@ go_library(
         "bead_worktree_reaper.go",
         "beads_blocked_repair.go",
         "beads_dir.go",
+        "beads_native_standdown.go",
         "beads_preflight_checker.go",
         "beads_provider_dirty_tables.go",
         "beads_provider_lifecycle.go",
