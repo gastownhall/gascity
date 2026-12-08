@@ -39,6 +39,195 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unsupported bd anyway, set `GC_BD_VERSION_GUARD=warn`: gc then prints a
   warning instead of refusing. That combination is untested and unsupported.
 
+Gas City 1.5.2 is a bridge release on the 1.5.1 line. It keeps linking the
+beads v1.3.2 library and runs with **either bd 1.3.x or bd 1.4.x** on PATH.
+It never migrates a beads store itself. When bd 1.4 is installed and a store
+still has the bd 1.3 schema, gc refuses to start the city and prints the
+steps for every store.
+
+### Upgrading Notes
+
+- **gc now requires bd >= 1.3.0 and < 1.5.0 on PATH.** `gc init`, `gc start`
+  and the supervisor's city start refuse a bd outside that range with
+  `bd (found vX; this gc supports bd >= 1.3.0 and < 1.5.0)`, and `gc doctor`
+  reports it as the `bd-version-range` error. The floor for an existing store
+  rises from 1.0.4 to 1.3.0, so a city that 1.5.1 accepted on bd 1.0.4-1.2.x
+  is refused until bd is upgraded. A prerelease counts as its release
+  (`1.5.0-rc.1` is refused, `1.4.0-rc.4` is accepted). An unrecognized version
+  (a `dev` build) is still allowed, with a doctor warning. A supervisor that
+  refused a city on an unsupported bd retries as soon as the bd binary
+  changes. To keep going on an unsupported bd anyway, set
+  `GC_BD_VERSION_GUARD=warn` (only that exact value): gc then prints a
+  warning instead of refusing. That combination is untested and unsupported
+  (#9884, #9892).
+- **Upgrading to bd 1.4 is a one-way store migration that you run.** bd 1.4
+  moves every beads store from the bd 1.3 schema (v66) to v74 and refuses
+  every read and write on a store until `bd migrate schema` has run in it.
+  After the migration, bd 1.3.x and every Gas City release before 1.5.2
+  cannot use the store. gc never runs the migration and never sets
+  `BD_ALLOW_MIGRATE` or `BD_ALLOW_REMOTE_MIGRATE`; a test guard keeps it that
+  way (#9881). With bd 1.4 on PATH, `gc start` checks the city and every rig
+  store (one `bd count --json` each; bd 1.3 cities run no extra bd call), and
+  if one is still at v66 it prints the steps and exits 1 before registering
+  the city (`--dry-run` prints them and continues). The procedure, in one
+  sitting for every store of the city:
+  1. Upgrade gc to 1.5.2 first.
+  2. Install bd 1.4 and Dolt 2.6.0 or newer.
+  3. `gc stop <city>`.
+  4. Back up every store while the city is stopped: a cold copy of each
+     scope's `.beads/dolt` directory (or its `dolt_data_dir`), outside
+     `.beads/`.
+  5. Run the command `gc start` printed for each store, in that store's
+     directory: `bd migrate schema`, or `gc bd migrate schema` (for a rig,
+     `gc bd --rig <name> migrate schema`, run from the city) for a store on
+     the legacy gc-managed Dolt server, which a plain bd cannot reach while
+     the city is stopped. A store whose database syncs with a Dolt remote
+     takes `bd migrate schema --force`, on ONE clone of that remote only. A
+     gateway-owned schema is migrated by the gateway's administrator.
+  6. `gc start <city>`.
+
+  Do not set `BD_IGNORE_SCHEMA_SKEW` or `BD_ALLOW_MIGRATE` to get past a
+  refusal. To stay on bd 1.3.x instead, keep bd 1.3.4; if bd 1.4 already ran
+  against a store, run `bd dolt stop` with bd 1.4 in each store's directory
+  before going back, because a bd 1.3 cannot replace a proxy that bd 1.4
+  started (it times out after 15s) (#9890).
+- **With bd 1.4.x on PATH, every store goes through the bd CLI.** gc no longer
+  opens a direct-mode store natively while bd 1.4 is installed (the new
+  `bd_series` preflight gate), nor a store whose schema is ahead of the linked
+  beads v1.3.2 library (`schema_compat`), nor any store while
+  `BD_IGNORE_SCHEMA_SKEW` is set in gc's environment. A direct-mode city is
+  slower on the bd CLI but correct; proxied cities, the default since 1.5.0,
+  already used it. `gc doctor` reports the expected cases as `beads-store` OK
+  (`beads store on the bd CLI (expected: <reason>)`). A `beads-workspace`
+  storage binding, which has no bd fallback, refuses to open in these cases:
+  move it to the bd provider, or stay on bd 1.3.x (#9883).
+- **With bd 1.4.x on PATH, gc requires Dolt >= 2.6.0**, the floor bd 1.4
+  enforces outside embedded mode (`dolt (found v2.2.0, need v2.6.0+)`). With
+  bd 1.3.x the Dolt floor is unchanged (#9884).
+- **Dolt 2.6.0 is the pinned Dolt.** `deps.env`, CI, the devcontainer, the
+  agent base image (`contrib/k8s/Dockerfile.base`, whose Dolt build stage now
+  uses Go 1.27.3, which Dolt 2.6.0 requires) and
+  `contrib/k8s/dolt-statefulset.yaml` move from Dolt 2.2.0 to 2.6.0. bd 1.3.x
+  keeps working on it; `main` has run bd 1.3.4 on Dolt 2.6.0 since October.
+  `BD_VERSION` stays v1.3.2, so the k8s images still ship bd 1.3.2. Dolt
+  2.6.0 changes behaviour in three ways:
+  - A Dolt 2.6.0 server may migrate its on-disk storage on first start, and
+    that migration is forward-only. Back up the data directory before you
+    upgrade a server. Rolling back means restoring that backup, not reverting
+    the image; for `dolt-statefulset.yaml`, back up the data volume before
+    rolling the new image.
+  - The default `sql_mode` is MySQL 8.0 strict (`NO_ZERO_IN_DATE`,
+    `NO_ZERO_DATE`, `ERROR_FOR_DIVISION_BY_ZERO`).
+  - `dolt_merge()` walks the full commit graph, so merging criss-cross
+    histories can now report conflicts that 2.2.0 resolved silently. Pull and
+    push through a single remote are unaffected.
+
+  The minimum supported Dolt (2.1.0) is unchanged for bd 1.3.x (#9885).
+- **Homebrew cannot hold bd back for you.** The `gascity` formula's
+  `depends_on "beads"` carries no version, so `brew upgrade` moves bd to 1.4
+  as soon as Homebrew has it, whether or not gc is ready. Upgrade gascity to
+  1.5.2 before beads, then follow the procedure above. To stay on bd 1.3.x,
+  run `brew pin beads` while it is still on 1.3.x.
+- **Do not mix bd 1.3 and bd 1.4 clients on one store.** A bd 1.3 (an agent
+  shell with an old PATH, or the k8s agent image's bd 1.3.2) cannot use a
+  proxy that bd 1.4 started, and cannot open a migrated store. Upgrade every
+  client of a store before you migrate it.
+
+### Added
+
+- **`gc doctor` check `bd-version-range`**: ERROR outside bd >= 1.3.0, < 1.5.0;
+  WARNING for an unrecognized version, a failed read or a
+  `GC_BD_VERSION_GUARD=warn` override; OK `bd 1.4.x (supported; uses the bd
+  CLI for all stores)` (#9884).
+- **`gc doctor` check `beads-schema-migration`**: with bd 1.4 on PATH, ERROR
+  when a store needs `bd migrate schema` (the hint carries the steps) or is
+  ahead of bd; OK when every store is at v74. It never migrates (`--fix` does
+  nothing) and never starts a store: a stopped proxied store, or a store on
+  the gc-managed Dolt server of a stopped city, reports WARNING
+  `not checked` (#9890).
+- **`gc doctor` check `beads-native-standdown`**: WARNING while the running
+  controller has stood a scope down from its native store (see Fixed), with
+  the scope, the reason, the capabilities lost and the restart procedure
+  (#9893).
+- **City event `beads.schema.migration_pending`**: a supervisor-run city
+  whose store bd 1.4 refuses until `bd migrate schema` runs records it once
+  each time it enters that state, not on every re-check. The payload carries
+  `db_schema`, `binary_schema` and the operator's `command`; gc never runs
+  it (#9892).
+- **Log event `beads.store.native_stood_down`**, recorded once per scope when
+  the controller stands a native store down. It is not in the API's known
+  event types (#9893).
+- **`gc doctor` `beads-store` payload field `control_proto`** for a bd 1.4
+  proxied store (#9882).
+
+### Changed
+
+- **The supervisor re-checks a city with a pending store migration every 60
+  seconds** instead of parking it for an hour as a structural init failure,
+  so the city starts within a minute of the last store being migrated. It
+  logs the pointer to `gc start` / `gc doctor` once per transition. A store
+  ahead of bd, or a gateway-owned schema, stays structural (1h). Any change
+  to the bd binary (`brew upgrade beads`, a downgrade, a reinstall) clears
+  any init backoff at once (#9890).
+- **Dependencies:** Go 1.26.11, OpenTelemetry v1.47.0,
+  `klauspost/compress` v1.20.2, `golang.org/x/net` v0.62.0 and
+  `go-jose/v4` v4.1.6 (#9889, #9891).
+
+### Fixed
+
+- **`gc doctor` no longer stalls about 2s per live bd 1.4 proxied store.** bd
+  1.4's proxy data port accepts only bd's `BDPROXY1` handshake, and doctor
+  used to open a plain MySQL session to it, wait out its probe budget and
+  report `probe: "unknown"`. A bd 1.4 proxy is no longer probed; the
+  `beads-store` detail reads `bd 1.4 proxy: the data port accepts only bd's
+  BDPROXY1 handshake; not probed` (#9882).
+- **`gc dolt-cleanup` no longer treats bd's own Dolt child as an orphan.** It
+  recognized bd's child only by a `config.yaml` config file; bd 1.3.3+ and
+  1.4 launch it with `proxy-child.runtime-config.yaml` or
+  `proxy-child.launch-config.yaml`, so a live child could be reaped (#9882).
+- **A direct-mode city no longer half-works after bd moves to 1.4.** On 1.5.1
+  gc kept reading and writing a v66 store natively while bd 1.4 refused every
+  agent's call, and kept writing v66-shaped rows into a store migrated under
+  it. Now, when the controller sees the bd binary change to a newer series,
+  or a store's schema move ahead of the linked library, it fences the native
+  handles (in-flight operations finish, later ones fail without touching
+  storage), reopens the city and rig stores on the bd CLI, and does not go
+  back to the native store until both checks pass again. A schema-skew error
+  on a native read or reconnect is terminal, not retried (#9893).
+
+### Known Issues
+
+- **A native store stood down mid-run loses native-only capabilities until
+  gc restarts.** Dependency edge-payload reads refuse (the bd CLI has no
+  equivalent); atomic conditional close and multi-write transactions run as
+  separate bd writes, as on proxied cities; counts fall back to list scans.
+  This applies to every direct-mode city that runs on the bd CLI under bd
+  1.4. The stand-down log and `beads-native-standdown` name them (#9893).
+- **Upgrading and migrating within one controller tick can still slip a
+  write past the stand-down.** `gc stop` before `bd migrate schema` is the
+  supported procedure; the stand-down bounds the damage when it is skipped.
+- **`gc doctor` cannot tell whether a stopped city's stores need migrating.**
+  It reports them `not checked` rather than start them. `gc start` checks
+  them.
+- **`gc start` with bd 1.4 starts each stopped proxied store's bd proxy** to
+  run its check, even when it then refuses or runs with `--dry-run`. Before
+  going back to bd 1.3, run `bd dolt stop` with bd 1.4 in each store's
+  directory.
+- **gc on bd 1.3 does not name a store that is already at v74.** If you go
+  back to bd 1.3 after migrating, `gc start` does not print guidance; the
+  city fails to start with bd's own `binary knows up to v66` refusal, and the
+  supervisor parks it for an hour (or until the bd binary changes).
+  Reinstall bd 1.4, or restore the backup.
+- **`gc bd` rejects flags that only bd 1.4 has.** Its flag table comes from bd
+  1.3.2; run `bd` directly for those.
+- **Builds of `main` (edge, `brew install --HEAD`) from 2026-10-07 to
+  2026-11-18 ran `bd migrate schema` on every start and reload**, with
+  whatever bd was on PATH. A store such a build started with a bd 1.4
+  prerelease is already at v74 and needs bd 1.4.
+- **The 1.5.1 known issue about `gc doctor` marking a proxied store
+  `not checked: store not running` as passing when it cannot read the
+  proxy's process details is not fixed in 1.5.2.**
+
 ## [1.5.1] - 2026-10-24
 
 ### Upgrading Notes
