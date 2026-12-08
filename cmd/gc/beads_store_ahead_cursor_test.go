@@ -248,3 +248,78 @@ func stubSchemaProbeGuardWarn(t *testing.T, warn bool) {
 	schemaProbeGuardWarn = func() bool { return warn }
 	t.Cleanup(func() { schemaProbeGuardWarn = old })
 }
+
+// A store bd serves with its own Dolt sql-server (`--beads-transport
+// direct`) keeps running after `gc stop`, so the backup would not be cold:
+// the guidance stops each such server with `bd dolt stop` in the store's
+// directory, and asks the operator to check before copying.
+func TestMigrationGuidanceStopsBdServedStoresBeforeTheBackup(t *testing.T) {
+	scopes := []scopeSchemaState{
+		{Kind: "city", Root: "/srv/city", CityPath: "/srv/city", State: schemaPending, DBMain: 66, BinaryMain: 74, Remedy: remedyPlain, ViaGC: true, BdServer: true},
+		{Kind: "rig", Name: "rig3", Root: "/srv/rigs/rig3", CityPath: "/srv/city", State: schemaPending, DBMain: 66, BinaryMain: 74, Remedy: remedyPlain, ViaGC: true, BdServer: true},
+	}
+	text := migrationGuidanceText("/srv/city", "1.4.0", scopes)
+	stop := strings.Index(text, "  1. gc stop /srv/city")
+	city := strings.Index(text, "cd /srv/city && bd dolt stop")
+	rig := strings.Index(text, "cd /srv/rigs/rig3 && bd dolt stop")
+	check := strings.Index(text, "no dolt sql-server is still running for these stores")
+	backup := strings.Index(text, "  2. Back up")
+	if stop < 0 || city < stop || rig < stop || check < rig || backup < check {
+		t.Fatalf("want gc stop, then each store's bd dolt stop and the check, before the backup:\n%s", text)
+	}
+	// Without a bd-served store the steps are unchanged.
+	if plain := migrationGuidanceText("/srv/city", "1.4.0", scopes[:0]); strings.Contains(plain, "bd dolt stop") {
+		t.Fatalf("unexpected stop lines:\n%s", plain)
+	}
+}
+
+// A rig on gc's legacy managed Dolt server keeps its database inside the
+// city's Dolt data dir; its own .beads/dolt is empty. Its backup is the
+// city's data dir, copied once.
+func TestMigrationGuidanceBacksUpASharedCityDataDirOnce(t *testing.T) {
+	pending := func(kind, name, root string, shares bool) scopeSchemaState {
+		return scopeSchemaState{Kind: kind, Name: name, Root: root, CityPath: "/srv/city", State: schemaPending, DBMain: 66, BinaryMain: 74, Remedy: remedyPlain, ViaGC: true, SharesCityDataDir: shares}
+	}
+	text := migrationGuidanceText("/srv/city", "1.4.0", []scopeSchemaState{
+		pending("city", "", "/srv/city", false),
+		pending("rig", "backend", "/srv/rigs/backend", true),
+	})
+	if n := strings.Count(text, `cp -a /srv/city/.beads/dolt "$BACKUP/city-dolt"`); n != 1 {
+		t.Fatalf("city data dir copied %d times, want once:\n%s", n, text)
+	}
+	if strings.Contains(text, "/srv/rigs/backend/.beads/dolt") {
+		t.Fatalf("backup copies the rig's empty .beads/dolt:\n%s", text)
+	}
+	if !strings.Contains(text, "rig backend's database is inside the city copy") {
+		t.Fatalf("backup must say where the rig's database is:\n%s", text)
+	}
+	// Only the rig pending: the city's data dir is still the copy.
+	text = migrationGuidanceText("/srv/city", "1.4.0", []scopeSchemaState{pending("rig", "backend", "/srv/rigs/backend", true)})
+	if !strings.Contains(text, `cp -a /srv/city/.beads/dolt "$BACKUP/city-dolt"`) {
+		t.Fatalf("rig-only backup must copy the city's data dir:\n%s", text)
+	}
+}
+
+// The probe records both facts per scope.
+func TestProbeCitySchemaStatesRecordsServerAndDataDirTopology(t *testing.T) {
+	stubSchemaProbe(t, "bd version 1.4.0 (x)", map[string]bool{"/srv/city": true, "/srv/rigs/frontend": true, "/srv/rigs/backend": true}, nil)
+	oldBd, oldShares := schemaScopeBdServer, schemaScopeSharesCityDataDir
+	schemaScopeBdServer = func(_, root string) bool { return root == "/srv/rigs/frontend" }
+	schemaScopeSharesCityDataDir = func(_, root string) bool { return root == "/srv/rigs/backend" }
+	t.Cleanup(func() { schemaScopeBdServer, schemaScopeSharesCityDataDir = oldBd, oldShares })
+	res := probeCitySchemaStates("/srv/city", twoRigCity(), schemaProbeOptions{})
+	got := []string{}
+	for _, s := range res.Scopes {
+		got = append(got, s.Label()+":"+boolWord(s.BdServer)+"/"+boolWord(s.SharesCityDataDir))
+	}
+	if strings.Join(got, ",") != "city:no/no,frontend:yes/no,backend:no/yes" {
+		t.Fatalf("topology = %v", got)
+	}
+}
+
+func boolWord(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "no"
+}

@@ -112,6 +112,10 @@ func stubSchemaProbe(t *testing.T, bdLine string, viaGC map[string]bool, replies
 	oldWarn := schemaProbeGuardWarn
 	schemaProbeGuardWarn = func() bool { return false }
 	t.Cleanup(func() { schemaProbeGuardWarn = oldWarn })
+	oldBdServer, oldShares := schemaScopeBdServer, schemaScopeSharesCityDataDir
+	schemaScopeBdServer = func(string, string) bool { return false }
+	schemaScopeSharesCityDataDir = func(string, string) bool { return false }
+	t.Cleanup(func() { schemaScopeBdServer, schemaScopeSharesCityDataDir = oldBdServer, oldShares })
 	census := &probeCensus{}
 	oldRunner := schemaProbeRunner
 	schemaProbeRunner = func(_ string, _ *config.City, _ schemaProbeScope, noRecovery bool) beads.CommandRunner {
