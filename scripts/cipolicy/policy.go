@@ -75,7 +75,9 @@ const (
 	// reads the gascity-packs registry at a pinned commit
 	// (GASCITY_PACKS_REGISTRY_REF) instead of registry HEAD. Reviewed delta:
 	// one step env and one step's shell text; no new job, trigger or permission.
-	expectedCIExecutionHash     = "0b4a74d2b568b491e6534e08c6fafcbe99402f72a38cabf2b081a49ddb8bbf2c"
+	// Then Dolt 2.2.0 -> 2.6.0 for the 1.5.2 bd bridge (bd 1.4 requires Dolt
+	// >= 2.6.0; backport of #8287): job DOLT_VERSION env values only.
+	expectedCIExecutionHash     = "f41a56a64f9903675695c07d5e54e93a0cf08a6f8d817fb1436d02ea4de73aff"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (v1.5.0 Tier C
 	// first-run drain) the tier-c job's -run selector gained
@@ -88,8 +90,9 @@ const (
 	// `scripts/check-embedded-pins --skip-bundled`. No new job, trigger or
 	// permission. Then Beads v1.3.1 -> v1.3.2 for 1.5.1
 	// (after the v1.3.2-rc.2 and -rc.3 validation pins): BD_VERSION env values
-	// only.
-	expectedNightlyExecutionHash = "85679bbab57c18732d42e263b82955a3495c72df4c6f4d775f3b0ce14cfc669b"
+	// only. Then Dolt 2.2.0 -> 2.6.0 for the 1.5.2 bd bridge (backport of
+	// #8287): DOLT_VERSION env values only.
+	expectedNightlyExecutionHash = "bc915ad05f6afc7b97370da76b9eefa0416a7f2147ad291143b6f5f7814f6d97"
 	expectedSetupActionHash      = "8f2d6b3a57f11d4f33a41211b1d3d5362d1437ba40c7b6db068abb98e731e5ac"
 )
 

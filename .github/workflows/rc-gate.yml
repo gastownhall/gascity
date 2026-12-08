@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 env:
-  DOLT_VERSION: "2.2.0"
+  DOLT_VERSION: "2.6.0"
   BD_VERSION: "v1.3.2"
   # Bypass the systemd gascity-test.slice re-exec on CI runners. The Blacksmith
   # runners' user systemd cannot reliably create a transient --scope for the
@@ -92,7 +92,8 @@ jobs:
 
   # Release-time pin guard: the bundled core/bd/dolt pin must name an
   # ancestor commit with the content this ref embeds, and DOLT_VERSION must be
-  # the Dolt the pinned beads release qualifies (scripts/check-embedded-pins).
+  # at least the Dolt the pinned beads release qualifies
+  # (scripts/check-embedded-pins).
   ubuntu_embedded_pins:
     name: ubuntu / embedded pins are the latest releases
     runs-on: blacksmith-2vcpu-ubuntu-2404
