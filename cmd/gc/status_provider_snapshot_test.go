@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"reflect"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -233,6 +235,27 @@ func TestStatusProviderListRunningAnswerIsNotSharedMutably(t *testing.T) {
 	}
 	if second[0] != "one" {
 		t.Fatalf("second ListRunning = %v, want the runtime's answer unaffected by a caller's edit", second)
+	}
+}
+
+func TestCityStatusSnapshotListsRunningOncePerPass(t *testing.T) {
+	base := newCountingStatusProvider()
+	sp := newBoundedStatusProvider(base)
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "city"},
+		Agents: []config.Agent{
+			{Name: "alpha", MaxActiveSessions: intPtr(-1)},
+			{Name: "beta", MaxActiveSessions: intPtr(-1)},
+			{Name: "gamma", MaxActiveSessions: intPtr(1), MinActiveSessions: intPtr(1)},
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := doCityStatusWithStoreAndSnapshot(sp, newFakeDrainOps(), cfg, "", nil, newSessionBeadSnapshot(nil), &stdout, &stderr); code != 0 {
+		t.Fatalf("code = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if got := base.count("ListRunning"); got != 1 {
+		t.Fatalf("base ListRunning calls in one status pass = %d, want 1", got)
 	}
 }
 
