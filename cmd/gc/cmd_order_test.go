@@ -1035,11 +1035,19 @@ func TestOrderCheckWithStoresResolverUsesLegacyCityStore(t *testing.T) {
 func TestOrderCheckConditionUsesCityScope(t *testing.T) {
 	cityDir := t.TempDir()
 	orderDir := filepath.Join(cityDir, "packs", "workflows", "orders")
-	check := fmt.Sprintf(
-		`test "$GC_CITY_PATH" = '%s' && test "$GC_STORE_ROOT" = '%s' && test "$GC_STORE_SCOPE" = city && test "$ORDER_DIR" = '%s'`,
-		cityDir,
-		cityDir,
-		orderDir,
+	check := platformCommand(
+		fmt.Sprintf(
+			`test "$GC_CITY_PATH" = '%s' && test "$GC_STORE_ROOT" = '%s' && test "$GC_STORE_SCOPE" = city && test "$ORDER_DIR" = '%s'`,
+			cityDir,
+			cityDir,
+			orderDir,
+		),
+		fmt.Sprintf(
+			`if ($env:GC_CITY_PATH -eq %s -and $env:GC_STORE_ROOT -eq %s -and $env:GC_STORE_SCOPE -eq 'city' -and $env:ORDER_DIR -eq %s) { exit 0 }; exit 1`,
+			psLiteral(cityDir),
+			psLiteral(cityDir),
+			psLiteral(orderDir),
+		),
 	)
 	aa := []orders.Order{{
 		Name:    "pr-review-router",
@@ -1354,7 +1362,7 @@ name = "test-city"
 		Name:    "release-exec",
 		Trigger: "event",
 		On:      events.BeadClosed,
-		Exec:    "printf ok",
+		Exec:    platformCommand("printf ok", "[Console]::Out.Write('ok')"),
 	}}
 
 	var stdout, stderr bytes.Buffer
@@ -1399,7 +1407,7 @@ name = "test-city"
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(cityDir, "orders", "release-exec.toml"), `[order]
-exec = "printf ok"
+exec = "`+platformCommand("printf ok", "[Console]::Out.Write('ok')")+`"
 trigger = "event"
 on = "bead.closed"
 `)
@@ -1492,7 +1500,7 @@ prefix = "fe"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, []string{"rig-digest:rig:frontend"}, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, 0, []string{"rig-digest:rig:frontend"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTracking = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1558,7 +1566,7 @@ prefix = "fe"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, 0, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTracking = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1622,7 +1630,7 @@ prefix = "ct"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, 0, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTracking = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1696,7 +1704,7 @@ delete_after_close = "1ns"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Hour, false, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Hour, false, false, false, false, 0, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTracking = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1779,7 +1787,7 @@ delete_after_close = "1ns"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Hour, true, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Hour, true, false, false, false, 0, nil, &stdout, &stderr)
 	if code == 0 {
 		t.Fatalf("cmdOrderSweepTracking = 0, want failure")
 	}
@@ -1843,7 +1851,7 @@ prefix = "fe"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, []string{"cleanup"}, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, 0, []string{"cleanup"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTracking = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1903,7 +1911,7 @@ prefix = "ct"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, true, false, false, []string{"cleanup"}, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, true, false, false, 0, []string{"cleanup"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTrackingWithOptions = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1977,7 +1985,7 @@ prefix = "ct"
 	}
 
 	var stdout, stderr bytes.Buffer
-	if code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, true, false, false, nil, &stdout, &stderr); code != 0 {
+	if code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, true, false, false, 0, nil, &stdout, &stderr); code != 0 {
 		t.Fatalf("cmdOrderSweepTrackingWithOptions(dry run) = %d, want 0; stderr: %s", code, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "would close 1 stale order-tracking bead") {
@@ -1989,7 +1997,7 @@ prefix = "ct"
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, true, nil, &stdout, &stderr); code != 0 {
+	if code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, true, 0, nil, &stdout, &stderr); code != 0 {
 		t.Fatalf("cmdOrderSweepTrackingWithOptions = %d, want 0; stderr: %s", code, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "closed 1 stale order-tracking bead") {
@@ -2033,7 +2041,7 @@ prefix = "fe"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, []string{"rig-digest:rig:frontend"}, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, 0, []string{"rig-digest:rig:frontend"}, &stdout, &stderr)
 	if code == 0 {
 		t.Fatalf("cmdOrderSweepTracking = 0, want failure; stdout: %s stderr: %s", stdout.String(), stderr.String())
 	}
@@ -3035,7 +3043,7 @@ prefix = "ct"
 		Name:     "poll",
 		Trigger:  "cooldown",
 		Interval: "1m",
-		Exec:     fmt.Sprintf(`printf '%%s\n%%s\n%%s\n' "$GC_DOLT_HOST" "$GC_DOLT_PORT" "$GC_DOLT_USER" > %q`, outPath),
+		Exec:     platformCommand(fmt.Sprintf(`printf '%%s\n%%s\n%%s\n' "$GC_DOLT_HOST" "$GC_DOLT_PORT" "$GC_DOLT_USER" > %q`, outPath), fmt.Sprintf("[IO.File]::WriteAllText(%s, \"${env:GC_DOLT_HOST}`n${env:GC_DOLT_PORT}`n${env:GC_DOLT_USER}`n\")", psLiteral(outPath))),
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -3182,7 +3190,7 @@ prefix = "ct"
 		Name:     "dolt-test-cooldown",
 		Trigger:  "cooldown",
 		Interval: "1m",
-		Exec:     fmt.Sprintf(`printf 'managed=<%%s>\nhost=<%%s>\nport=<%%s>\npack_state=<%%s>\ndata=<%%s>\nconfig=<%%s>\nstate=<%%s>\n' "$GC_DOLT_MANAGED_LOCAL" "$GC_DOLT_HOST" "$GC_DOLT_PORT" "$GC_PACK_STATE_DIR" "$GC_DOLT_DATA_DIR" "$GC_DOLT_CONFIG_FILE" "$GC_DOLT_STATE_FILE" > %q`, outPath),
+		Exec:     platformCommand(fmt.Sprintf(`printf 'managed=<%%s>\nhost=<%%s>\nport=<%%s>\npack_state=<%%s>\ndata=<%%s>\nconfig=<%%s>\nstate=<%%s>\n' "$GC_DOLT_MANAGED_LOCAL" "$GC_DOLT_HOST" "$GC_DOLT_PORT" "$GC_PACK_STATE_DIR" "$GC_DOLT_DATA_DIR" "$GC_DOLT_CONFIG_FILE" "$GC_DOLT_STATE_FILE" > %q`, outPath), fmt.Sprintf("[IO.File]::WriteAllText(%s, \"managed=<${env:GC_DOLT_MANAGED_LOCAL}>`nhost=<${env:GC_DOLT_HOST}>`nport=<${env:GC_DOLT_PORT}>`npack_state=<${env:GC_PACK_STATE_DIR}>`ndata=<${env:GC_DOLT_DATA_DIR}>`nconfig=<${env:GC_DOLT_CONFIG_FILE}>`nstate=<${env:GC_DOLT_STATE_FILE}>`n\")", psLiteral(outPath))),
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -3382,7 +3390,7 @@ prefix = "fe"
 		Rig:      "frontend",
 		Trigger:  "cooldown",
 		Interval: "1m",
-		Exec:     "true",
+		Exec:     "exit 0",
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -3465,7 +3473,7 @@ prefix = "ct"
 		Name:     "leaky",
 		Trigger:  "cooldown",
 		Interval: "1m",
-		Exec:     `printf '%s\n' "$GITHUB_TOKEN"; exit 1`,
+		Exec:     platformCommand(`printf '%s\n' "$GITHUB_TOKEN"; exit 1`, `[Console]::Out.WriteLine($env:GITHUB_TOKEN); exit 1`),
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -3513,7 +3521,7 @@ prefix = "ct"
 		Name:     "leaky",
 		Trigger:  "cooldown",
 		Interval: "1m",
-		Exec:     `printf '%s\n' "$GITHUB_TOKEN"`,
+		Exec:     platformCommand(`printf '%s\n' "$GITHUB_TOKEN"`, `[Console]::Out.WriteLine($env:GITHUB_TOKEN)`),
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -3781,7 +3789,7 @@ func TestBdCursorUsesRowsFromPartialTierError(t *testing.T) {
 		err: fmt.Errorf("wisps tier unavailable"),
 	}
 
-	got, err := bdCursor(store, "digest")
+	got, _, err := bdCursorAcrossStores("digest", nil, store)
 	if err != nil {
 		t.Fatalf("bdCursor: %v", err)
 	}
@@ -4428,7 +4436,7 @@ prefix = "ct"
 
 	var stdout, stderr bytes.Buffer
 	// confirm=false: should return 1 and print descriptive message.
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, 0, nil, &stdout, &stderr)
 	if code != 1 {
 		t.Fatalf("cmdOrderSweepTrackingWithOptions (no confirm) = %d, want 1; stderr: %s stdout: %s", code, stderr.String(), stdout.String())
 	}
@@ -4491,7 +4499,7 @@ prefix = "ct"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, 0, nil, &stdout, &stderr)
 	if code != 1 {
 		t.Fatalf("cmdOrderSweepTrackingWithOptions (count error) = %d, want 1; stderr: %s stdout: %s", code, stderr.String(), stdout.String())
 	}
@@ -4596,7 +4604,7 @@ prefix = "ct"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, true, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, true, 0, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTrackingWithOptions (confirm) = %d, want 0; stderr: %s stdout: %s", code, stderr.String(), stdout.String())
 	}

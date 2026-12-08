@@ -28,6 +28,12 @@ var ErrSessionExists = errors.New("session already exists")
 // Callers should back off and retry rather than treating it as a failure.
 var ErrSessionInitializing = errors.New("session is initializing")
 
+// ErrExistingSessionInitializing is the narrower form of ErrSessionInitializing
+// returned when Start found infrastructure that already existed before the
+// attempt (for example, a young Kubernetes pod). Callers that minted identity
+// before Start can use it to restore the identity still carried by that pod.
+var ErrExistingSessionInitializing = errors.New("existing session is initializing")
+
 // ErrInteractionUnsupported reports that a provider does not implement the
 // structured pending/respond interaction capability for the requested session.
 var ErrInteractionUnsupported = errors.New("session interaction is unsupported")
@@ -93,6 +99,11 @@ const ExitCodeNoScreen = 66
 // token it is an ordinary failure.
 const ExitCodeInputOutcome = 80
 
+// ExitCodeFreshCollision is sysexits.h EX_CANTCREAT: a fresh_only `start`,
+// `provision` or `launch` refusing a name a box or an agent already holds,
+// live or dead, rather than recycling, killing or reusing it.
+const ExitCodeFreshCollision = 73
+
 // CapacitySourceExitStatus is the [CapacityError.Source] of a refusal observed
 // as the launched command's exit status.
 const CapacitySourceExitStatus = "exit_status"
@@ -127,6 +138,16 @@ func IsProviderCapacity(err error) bool { return errors.Is(err, ErrProviderCapac
 // internal "not found" conditions with this sentinel so callers can
 // dispatch with errors.Is.
 var ErrSessionNotFound = errors.New("session not found")
+
+// ErrAgentBlocked reports that the runtime refused to deliver input because
+// the agent is waiting on interactive input of its own: a question to the
+// user, a permission or trust dialog. Typing into the session then would
+// answer that prompt, so the refusal is correct, and it lasts until someone
+// answers. Callers holding the input should keep it and retry later instead of
+// treating the refusal as a delivery failure. Providers wrap their own
+// "blocked" condition with this sentinel so callers can dispatch with
+// errors.Is.
+var ErrAgentBlocked = errors.New("agent is blocked on interactive input")
 
 // ErrProcessNotConfirmedDead reports that a provider-managed process was sent
 // SIGKILL but had not left the run/ready set when the bounded reap wait ran
@@ -1162,6 +1183,18 @@ type BackgroundWorkStopper interface {
 	StopBackgroundWork(ctx context.Context, name string) error
 }
 
+// BackgroundWorkObserver is an optional extension for runtimes that can report
+// whether a session's agent has work running outside its turn: the shells a
+// Claude Code turn left running in the background, or a Codex turn's background
+// terminals. Such an agent is idle for input, so WaitForIdle succeeds, but
+// stopping its session kills that work. The idle sleep asks it after a
+// successful idle proof and does not drain while it reports work.
+// HasBackgroundWork returns [ErrInteractionUnsupported] for sessions whose
+// provider it cannot read this from.
+type BackgroundWorkObserver interface {
+	HasBackgroundWork(name string) (bool, error)
+}
+
 // RelaunchProvider is an optional extension for runtimes that can re-launch the
 // agent inside an already-provisioned (warm) box WITHOUT re-provisioning it — the
 // runtime/transport un-weld payoff. The reconciler calls Relaunch on a launch-only
@@ -1226,8 +1259,8 @@ type LiveRuntime struct {
 	// negative form cannot be made reliable: recognizing a reparent destination
 	// means knowing which pid is the child subreaper, and under a
 	// user@UID.service that is the `systemd --user` manager, which a caller can
-	// only DETECT (see pidutil.DetectUserSubreaperPID) by walking its OWN
-	// ancestry. When the caller's ancestry and the target's diverge — a
+	// only DETECT (see pidutil.DetectSubreapers) for its OWN orphans, by
+	// orphaning a probe. When the caller's ancestry and the target's diverge — a
 	// controller (re)started from an ssh shell or a system unit while the tmux
 	// server descends from the user manager — detection returns nothing and an
 	// orphan's large live ppid reads as a live owning parent.
@@ -1498,6 +1531,13 @@ type Config struct {
 	// ReadyDelayMs is a fallback fixed delay when no prompt prefix is available.
 	ReadyDelayMs int
 
+	// NotReadyMarkers are text the agent prints when it discards a submitted
+	// prompt because it is not ready for input yet, even though its input
+	// prompt is showing (e.g. Copilot's "policy is still loading"). A marker
+	// that appears after a startup turn is submitted means the turn was
+	// dropped, so the runtime may submit it again.
+	NotReadyMarkers []string
+
 	// ProcessNames lists expected process names for liveness checks.
 	ProcessNames []string
 
@@ -1523,7 +1563,8 @@ type Config struct {
 	PreStart []string
 
 	// SessionSetup is a list of shell commands run after session creation,
-	// between verify-alive and nudge. Commands run in gc's process via sh -c.
+	// between verify-alive and nudge. Commands run in gc's process through the
+	// platform's command interpreter (see [ShellCommandContext]).
 	SessionSetup []string
 
 	// SessionSetupScript is a script path run after session_setup commands.
@@ -1576,7 +1617,9 @@ type Config struct {
 	// PromptSuffix is the shell-quoted prompt text appended to Command
 	// when starting the session. Excluded from CoreFingerprint because
 	// it contains beacon text with timestamps or other volatile data
-	// that should not trigger restarts.
+	// that should not trigger restarts. On Windows the ACP provider
+	// refuses it: no prompt text may reach a command line there (see
+	// [ShellQuote]), so an ACP agent's prompts ride Nudge instead.
 	PromptSuffix string
 
 	// PromptFlag is the CLI flag (e.g., "--prompt") prepended to
@@ -1599,6 +1642,19 @@ type Config struct {
 	// fingerprint: capture is applied at the leaf, and arming or healing it
 	// never restarts the agent.
 	ProgramStatus ProgramStatusArm
+}
+
+// K8sSecretEnv projects a Kubernetes Secret key into a pod environment variable.
+type K8sSecretEnv struct {
+	Name   string
+	Secret string
+	Key    string
+}
+
+// K8sSecretMount projects a Kubernetes Secret into a pod filesystem path.
+type K8sSecretMount struct {
+	Secret    string
+	MountPath string
 }
 
 // OverlayProviderNames returns the effective provider overlay slots to stage for

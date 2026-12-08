@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	goruntime "runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -164,6 +165,7 @@ func computePoolDeathHandlers(cfg *config.City, cityName, cityPath string, sp ru
 			fmt.Fprintf(stderr, "on_death %s env: %v\n", a.QualifiedName(), err) //nolint:errcheck // best-effort stderr
 			continue
 		}
+		reported := false
 		for _, qualifiedInstance := range discoverPoolInstances(a.Name, a.Dir, sp0, &a, cityName, st, sp) {
 			_, instanceName := config.ParseQualifiedName(qualifiedInstance)
 			instance := deepCopyAgent(&a, instanceName, a.Dir)
@@ -172,6 +174,15 @@ func computePoolDeathHandlers(cfg *config.City, cityName, cityPath string, sp ru
 				continue
 			}
 			cmd = expandAgentCommandTemplate(cityPath, cityName, &instance, cfg.Rigs, "on_death", cmd, stderr)
+			if a.OnDeathIsGenerated() {
+				if reason := generatedHookUnavailable(cmd); reason != "" {
+					if stderr != nil && !reported {
+						fmt.Fprintf(stderr, "on_death %s: not run: %s\n", a.QualifiedName(), reason) //nolint:errcheck // best-effort stderr
+					}
+					reported = true
+					continue
+				}
+			}
 			dir := agentCommandDir(cityPath, &a, cfg.Rigs)
 			sn := startupSessionName(cityName, qualifiedInstance, st)
 			handlers[sn] = poolDeathInfo{Command: cmd, Dir: dir, Env: agentEnv}
@@ -220,7 +231,12 @@ var startVerboseMode bool
 //     template lookup when the per-name lookup misses, so canonical and
 //     namepool members keep their per-name hit while bead-derived names
 //     pick up the template's timeout.
+//
+// The tracker also carries the progress-stall content anchor, so it is built
+// whenever a progress or claim-holder stall timeout is set, even with no
+// idle_timeout registered.
 func buildIdleTracker(cfg *config.City, cityName, _ string, sp runtime.Provider) idleTracker {
+	stall := cfg.Session.ProgressStallTimeoutDuration() > 0 || cfg.Session.ClaimHolderStallTimeoutDuration() > 0
 	var hasAny bool
 	st := cfg.Workspace.SessionTemplate
 	for _, a := range cfg.Agents {
@@ -230,7 +246,10 @@ func buildIdleTracker(cfg *config.City, cityName, _ string, sp runtime.Provider)
 		}
 	}
 	if !hasAny {
-		return nil
+		if !stall {
+			return nil
+		}
+		return newIdleTracker()
 	}
 	it := newIdleTracker()
 	var registeredAny bool
@@ -290,7 +309,7 @@ func buildIdleTracker(cfg *config.City, cityName, _ string, sp runtime.Provider)
 		it.setTimeout(sn, timeout)
 		registeredAny = true
 	}
-	if !registeredAny {
+	if !registeredAny && !stall {
 		return nil
 	}
 	return it
@@ -448,6 +467,10 @@ Use "gc supervisor run" for foreground operation.`,
 			if jsonOut && (foregroundMode || dryRunMode) {
 				fmt.Fprintln(stderr, "gc start: --json is only supported for supervisor-managed start") //nolint:errcheck // best-effort stderr
 				return errExit
+			}
+			if err := symlinkPreflight(goruntime.GOOS, os.Symlink); err != nil {
+				fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
+				return err
 			}
 			if doStartJSON(args, foregroundMode, jsonOut, stdout, stderr) != 0 {
 				return errExit
@@ -616,11 +639,20 @@ func doStartWithNameOverrideJSON(args []string, controllerMode bool, stdout, std
 		printDoltAuthorIdentityBlock(stderr, "gc start", status)
 		return 1
 	}
+	if w := startBdBatchFileWarning(cityPath); w != "" {
+		fmt.Fprintf(stderr, "gc start: warning: %s\n", w) //nolint:errcheck // best-effort stderr
+	}
 	startStdout := stdout
 	if jsonOut {
 		startStdout = io.Discard
 	}
-	if code := registerCityWithSupervisorNamed(cityPath, nameOverride, startStdout, stderr, "gc start", true); code != 0 {
+	code := registerCityWithSupervisorNamed(cityPath, nameOverride, startStdout, stderr, "gc start", true)
+	// The supervisor ran the bead lifecycle, so its notices for databases left
+	// for an operator to migrate went to its log; repeat them here, whether
+	// or not the city came up (a city store the pinned bd cannot open is one
+	// way it does not).
+	printBdSchemaStartWarnings(cityPath, stderr)
+	if code != 0 {
 		return code
 	}
 	warnStage1MCPSkips(cityPath, exec.LookPath, stderr)
@@ -661,6 +693,18 @@ func printRigFederationStartWarnings(cityPath string, stderr io.Writer) {
 	for _, w := range config.RigFederationWarnings(cfg.Rigs) {
 		fmt.Fprintf(stderr, "gc start: warning: %s\n", w) //nolint:errcheck // best-effort stderr
 	}
+}
+
+// printBdSchemaStartWarnings writes gc start's warning for each bd database
+// whose schema differs from the linked beads library's (bdSchemaNotices). A
+// config that does not load says nothing here; the start reports it.
+func printBdSchemaStartWarnings(cityPath string, stderr io.Writer) {
+	cfg, err := loadCityConfigFS(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"), io.Discard)
+	if err != nil {
+		return
+	}
+	resolveRigPaths(cityPath, cfg.Rigs)
+	writeBdSchemaNotices(stderr, "gc start: warning: ", bdSchemaNoticesFor(cityPath, cfg))
 }
 
 // resolveStartDir resolves the city directory for start/restart. The
@@ -883,6 +927,9 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 	if !dryRunMode {
 		ensureInitArtifacts(cityPath, stderr, "gc start")
 	}
+	if w := startBdBatchFileWarning(cityPath); w != "" {
+		fmt.Fprintf(stderr, "gc start: warning: %s\n", w) //nolint:errcheck // best-effort stderr
+	}
 
 	// Resolve rig paths and run the full bead store lifecycle:
 	// probe → init+hooks(city) → init+hooks(rigs) → routes.
@@ -987,6 +1034,10 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 		}
 	}
 
+	// The controller outlives every provider it builds, so its pod informer
+	// lives until this function returns.
+	_, releaseInformer := leaseK8sPodInformer(controllerMode)
+	defer releaseInformer()
 	sp, err := newSessionProviderForCity(cfg, cityPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -1166,7 +1217,7 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 
 	dt := newDrainTracker()
 	openInfos := sessionBeads.OpenInfos()
-	poolWorkBeads := filterAssignedWorkBeadsForPoolDemand(cfg, cityPath, oneShotStore, openInfos, dsResult.AssignedWorkBeads, dsResult.AssignedWorkStoreRefs)
+	poolWorkBeads, poolWorkRefs := filterAssignedWorkBeadsForPoolDemand(cfg, cityPath, oneShotStore, openInfos, dsResult.AssignedWorkBeads, dsResult.AssignedWorkStoreRefs)
 	poolDecisionTime := time.Now()
 	// The pass's park verdicts, decided once: the pool counts and the
 	// reconciler's hold read the same set.
@@ -1174,7 +1225,7 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 	poolDesired := retainScaleCheckPartialPoolDesired(
 		cfg,
 		PoolDesiredCounts(computePoolDesiredStatesParkedAt(
-			cfg, poolWorkBeads, openInfos, dsResult.ScaleCheckCounts, nil, poolDecisionTime, parked, nil)),
+			cfg, poolWorkBeads, readyAssignedFlagsForBeads(dsResult.ReadyAssigned, poolWorkBeads, poolWorkRefs), openInfos, dsResult.ScaleCheckCounts, nil, poolDecisionTime, parked, nil)),
 		sessionBeads,
 		effectivePoolPartialRetentionTemplates(dsResult),
 	)

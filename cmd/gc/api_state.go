@@ -82,6 +82,12 @@ type controllerState struct {
 	// work that passed its quiescence check before the city went quiescent is
 	// still reading, and its next read would restart a pair retired under it.
 	storeWork atomic.Int64
+	// beadEventsApplied is the seq of the last event the bead event watcher
+	// finished with, and beadEventWatcherLive is true while its tail runs
+	// (startBeadEventWatcher). The quiescence retire waits until the watcher
+	// has applied every event the log held (beadEventsPending).
+	beadEventsApplied    atomic.Uint64
+	beadEventWatcherLive atomic.Bool
 	// suspendedRigs is the set of rigs the city runtime last saw suspended,
 	// published every tick. A suspended rig's cache skips its periodic
 	// reconcile from the next tick on, with no reload: any bd read restarts
@@ -320,7 +326,21 @@ func newControllerStateWithRoutes(
 	// A split city's binding gets the CachingStore its work ledger has, before
 	// the class-routed services below are built over it (class_store_cache.go).
 	beadsQuiescent := new(atomic.Bool)
-	routes = routes.withControllerCache(ctx, ep, reconcileGateFor(beadsQuiescent))
+	// The binding's cache is built before the controller state it counts its
+	// background reads on, so it reaches the state through this pointer, set
+	// once the state exists. A read that starts before then (the async full
+	// prime) stays uncounted for its whole duration; the retire's
+	// stop-whenever-running convergence bounds that gap.
+	var owner atomic.Pointer[controllerState]
+	routes = routes.withControllerCache(ctx, ep, beads.JoinCachingStoreOptions(
+		reconcileGateFor(beadsQuiescent),
+		beads.WithStoreWork(func() func() {
+			if cs := owner.Load(); cs != nil {
+				return cs.beginStoreWork()
+			}
+			return func() {}
+		}),
+	))
 	// Latch the rollout-gate snapshot ONCE from the boot config. A resolve error
 	// (nil cfg or an out-of-enum config value) is warn-and-continue: the zero
 	// Flags is degraded-safe (legacy paths), and this constructor returns no
@@ -351,6 +371,7 @@ func newControllerStateWithRoutes(
 		rolloutFlags:        rolloutFlags,
 		nativeTransport:     nativeTransport,
 	}
+	owner.Store(cs)
 	cs.ledgerFeeds = newLedgerFeedSet(cityPath, ledgerFeedHooks{
 		work: cs.beginStoreWork,
 		deferClose: func(id string) {
@@ -559,7 +580,7 @@ func rigStoreBackgroundRefresh(suspState suspensionstate.State, rig config.Rig) 
 // reconcileGate is the CachingStoreOption every cache this state owns carries:
 // it pauses the cache's periodic reconcile while the city is quiescent.
 func (cs *controllerState) reconcileGate() beads.CachingStoreOption {
-	return beads.WithReconcileGate(cs.cityScopeGate())
+	return beads.JoinCachingStoreOptions(beads.WithReconcileGate(cs.cityScopeGate()), beads.WithStoreWork(cs.beginStoreWork))
 }
 
 // cityScopeGate admits store reads of the city scope: false while the city
@@ -590,7 +611,7 @@ func quiescenceGate(quiescent *atomic.Bool) func() bool {
 // rigReconcileGate is reconcileGate for one rig's cache: it also pauses while
 // that rig is suspended (suspendedRigs).
 func (cs *controllerState) rigReconcileGate(rigName string) beads.CachingStoreOption {
-	return beads.WithReconcileGate(cs.rigScopeGate(rigName))
+	return beads.JoinCachingStoreOptions(beads.WithReconcileGate(cs.rigScopeGate(rigName)), beads.WithStoreWork(cs.beginStoreWork))
 }
 
 // rigSuspended reports whether the city runtime last saw rigName suspended.
@@ -656,6 +677,25 @@ func (cs *controllerState) trackStoreWork(fn func()) func() {
 		defer end()
 		fn()
 	}
+}
+
+// beadEventsPending reports whether the bead event watcher has yet to finish
+// an event the log already holds: applying one can read the stores (the
+// session-list confirmation read, a cache's event check, a close's effects).
+// It is false while no watcher tail runs.
+func (cs *controllerState) beadEventsPending() bool {
+	if cs == nil || !cs.beadEventWatcherLive.Load() {
+		return false
+	}
+	ep := cs.EventProvider()
+	if ep == nil {
+		return false
+	}
+	head, err := ep.LatestSeq()
+	if err != nil {
+		return true
+	}
+	return cs.beadEventsApplied.Load() < head
 }
 
 // storeWorkInFlight reports whether any store work is in flight.
@@ -831,9 +871,12 @@ func (cs *controllerState) startBeadEventWatcher(ctx context.Context) {
 				}
 			}
 			advanced := false // read past the cursor it watched from
+			cs.beadEventsApplied.Store(seq)
+			cs.beadEventWatcherLive.Store(true)
 			for {
 				evt, err := watcher.Next()
 				if err != nil {
+					cs.beadEventWatcherLive.Store(false)
 					_ = watcher.Close()
 					break
 				}
@@ -846,6 +889,7 @@ func (cs *controllerState) startBeadEventWatcher(ctx context.Context) {
 				case events.BeadCreated, events.BeadUpdated, events.BeadClosed, events.BeadDeleted:
 					cs.applyBeadEventToStores(evt)
 				}
+				cs.beadEventsApplied.Store(evt.Seq)
 			}
 			if ctx.Err() != nil {
 				return
@@ -1654,6 +1698,10 @@ func (cs *controllerState) update(cfg *config.City, sp runtime.Provider) {
 	cs.updateMu.Lock()
 	defer cs.updateMu.Unlock()
 
+	if !controllerStateStoreUpdateAllowed(cs) {
+		return
+	}
+
 	// The beads CAS gate is boot-latched: a reload that would change it only
 	// records a pending-restart notice, it does not flip the process mid-run.
 	cs.noteRolloutDrift(cfg)
@@ -1684,11 +1732,45 @@ func (cs *controllerState) update(cfg *config.City, sp runtime.Provider) {
 		cityMailProv = newCityMailProvider(cs.storageRoutes, cityStore, cfg, cs.cityPath, cs.eventProv)
 		extSvc = newCityExtMsgServices(cs.storageRoutes, cityStore, cs.cityPath)
 	}
+	var cityCloseRequest beadStoreCloseRequest
+	if cityStore != nil {
+		key, _ := storePointerKey(cityStore)
+		stopper, _ := beads.As[interface{ StopReconciler() }](cityStore)
+		cityCloseRequest = newBeadStoreCloseRequest("city bead store", func() error { return closeBeadStoreHandle(cityStore) }, stopper, key)
+	}
+	storeCloseRequests := make(map[string]beadStoreCloseRequest, len(stores))
+	for name, store := range stores {
+		if store == nil {
+			continue
+		}
+		key, _ := storePointerKey(store)
+		stopper, _ := beads.As[interface{ StopReconciler() }](store)
+		storeCloseRequests[name] = newBeadStoreCloseRequest(fmt.Sprintf("rig bead store %q", name), func() error { return closeBeadStoreHandle(store) }, stopper, key)
+	}
+	// closeUnpublished releases stores built for a swap that will not happen.
+	// The city store is kept out of the rig requests so a rig entry sharing
+	// its handle is closed once.
+	closeUnpublished := func() {
+		requests := []beadStoreCloseRequest{cityCloseRequest}
+		requests = append(requests, replacedBeadStoreCloseRequests(nil, storeCloseRequests, map[string]beadStoreCloseRequest{"": cityCloseRequest})...)
+		for _, request := range requests {
+			request.run("unpublished")
+		}
+	}
+	if !controllerStateStoreUpdateAllowed(cs) {
+		closeUnpublished()
+		return
+	}
 
 	// Swap under short critical section.
-	var oldCityStore beads.Store
 	var oldRigStores map[string]beads.Store
+	var closeRequests []beadStoreCloseRequest
 	cs.mu.Lock()
+	if !controllerStateStoreUpdateAllowed(cs) {
+		cs.mu.Unlock()
+		closeUnpublished()
+		return
+	}
 	cs.cfg = cfg
 	if rawCfg != nil {
 		cs.rawCfg = rawCfg
@@ -1699,37 +1781,85 @@ func (cs *controllerState) update(cfg *config.City, sp runtime.Provider) {
 	cs.beadStores = stores
 	cs.rigStoresGen++ // the store epoch keys on it (city_stores.go)
 	if cityStore != nil {
-		oldCityStore = cs.cityBeadStore
+		oldCityStore := cs.cityBeadStore
 		cs.cityBeadStore = cityStore
 		cs.cityBeadsDiagnostic = cityBeadsDiagnostic
 		cs.cityMailProv = cityMailProv
 		cs.storeMetadataSignature = storeSignature
+		if oldCityStore != nil && oldCityStore != cityStore {
+			key, _ := storePointerKey(oldCityStore)
+			stopper, _ := beads.As[interface{ StopReconciler() }](oldCityStore)
+			request := newBeadStoreCloseRequest("city bead store", func() error { return closeBeadStoreHandle(oldCityStore) }, stopper, key)
+			request.untrackRetiring = trackRetiringBeadStoreHandle(cs, request.reconciler)
+			closeRequests = append(closeRequests, request)
+		}
 	}
 	if extSvc != nil {
 		cs.extmsgSvc = extSvc
 	}
+	retiredCloseRequests := make(map[string]beadStoreCloseRequest, len(oldRigStores))
+	for name, store := range oldRigStores {
+		if store == nil {
+			continue
+		}
+		key, _ := storePointerKey(store)
+		stopper, _ := beads.As[interface{ StopReconciler() }](store)
+		retiredCloseRequests[name] = newBeadStoreCloseRequest(fmt.Sprintf("rig bead store %q", name), func() error { return closeBeadStoreHandle(store) }, stopper, key)
+	}
+	closeRequests = append(closeRequests, replacedBeadStoreCloseRequests(cs, retiredCloseRequests, storeCloseRequests)...)
 	// Keep prior non-nil store/provider if reopen fails.
 	cs.mu.Unlock()
-	if cityStore != nil && oldCityStore != nil && oldCityStore != cityStore {
-		scheduleCloseBeadStoreHandle("city bead store", oldCityStore)
+	afterControllerStateStoreSwapForTest()
+	for _, request := range closeRequests {
+		request.schedule()
 	}
-	scheduleCloseReplacedBeadStoreHandles(oldRigStores, stores)
 }
 
-func scheduleCloseBeadStoreHandle(label string, store beads.Store) {
-	if store == nil {
+// beadStoreCloseRequest closes one retired bead store handle. update builds
+// it while cs.mu still holds the swap, so quiesce tracking covers the handle
+// from the moment it stops being published, and schedules it after unlocking.
+type beadStoreCloseRequest struct {
+	label           string
+	close           func() error
+	reconciler      interface{ StopReconciler() }
+	handleKey       uintptr
+	untrackRetiring func()
+}
+
+// schedule closes the handle after controllerStateStoreCloseDelay, giving
+// readers that loaded it before the swap time to finish.
+func (r beadStoreCloseRequest) schedule() {
+	if r.close == nil {
 		return
-	}
-	closeFn := func() {
-		if err := closeBeadStoreHandle(store); err != nil {
-			log.Printf("api: close previous %s: %v", label, err)
-		}
 	}
 	if controllerStateStoreCloseDelay <= 0 {
-		closeFn()
+		r.run("previous")
 		return
 	}
-	time.AfterFunc(controllerStateStoreCloseDelay, closeFn)
+	time.AfterFunc(controllerStateStoreCloseDelay, func() { r.run("previous") })
+}
+
+func (r beadStoreCloseRequest) run(kind string) {
+	if r.close == nil {
+		return
+	}
+	if r.untrackRetiring != nil {
+		defer r.untrackRetiring()
+	}
+	if err := r.close(); err != nil {
+		log.Printf("api: close %s %s: %v", kind, r.label, err)
+	}
+}
+
+// newBeadStoreCloseRequest retains the close and reconciler capabilities of
+// one physical handle, without handing lifecycle code a bead store.
+func newBeadStoreCloseRequest(label string, closeHandle func() error, reconciler interface{ StopReconciler() }, handleKey uintptr) beadStoreCloseRequest {
+	return beadStoreCloseRequest{
+		label:      label,
+		close:      closeHandle,
+		reconciler: reconciler,
+		handleKey:  handleKey,
+	}
 }
 
 func closeBeadStoreHandle(store beads.Store) error {
@@ -1754,20 +1884,23 @@ func closeBeadStoreHandle(store beads.Store) error {
 	return closer.CloseStore()
 }
 
-func scheduleCloseReplacedBeadStoreHandles(oldStores, newStores map[string]beads.Store) {
-	if len(oldStores) == 0 {
-		return
+// replacedBeadStoreCloseRequests returns close requests for the rig stores in
+// retired that kept does not hold, one per distinct handle.
+func replacedBeadStoreCloseRequests(cs *controllerState, retired, kept map[string]beadStoreCloseRequest) []beadStoreCloseRequest {
+	if len(retired) == 0 {
+		return nil
 	}
-	newKeys := make(map[uintptr]struct{}, len(newStores))
-	for _, store := range newStores {
-		if key, ok := storePointerKey(store); ok {
-			newKeys[key] = struct{}{}
+	requests := make([]beadStoreCloseRequest, 0, len(retired))
+	keptKeys := make(map[uintptr]struct{}, len(kept))
+	for _, request := range kept {
+		if request.handleKey != 0 {
+			keptKeys[request.handleKey] = struct{}{}
 		}
 	}
-	closed := make(map[uintptr]struct{}, len(oldStores))
-	for name, store := range oldStores {
-		if key, ok := storePointerKey(store); ok {
-			if _, reused := newKeys[key]; reused {
+	closed := make(map[uintptr]struct{}, len(retired))
+	for _, request := range retired {
+		if key := request.handleKey; key != 0 {
+			if _, reused := keptKeys[key]; reused {
 				continue
 			}
 			if _, seen := closed[key]; seen {
@@ -1775,8 +1908,10 @@ func scheduleCloseReplacedBeadStoreHandles(oldStores, newStores map[string]beads
 			}
 			closed[key] = struct{}{}
 		}
-		scheduleCloseBeadStoreHandle(fmt.Sprintf("rig bead store %q", name), store)
+		request.untrackRetiring = trackRetiringBeadStoreHandle(cs, request.reconciler)
+		requests = append(requests, request)
 	}
+	return requests
 }
 
 func storePointerKey(store beads.Store) (uintptr, bool) {
@@ -2761,6 +2896,16 @@ func (cs *controllerState) DeleteAgent(name string) error {
 // staying byte-identical. The error wraps configedit.ErrValidation so the async
 // failure mapper renders invalid_request and the sync mapper renders a 4xx rather
 // than a 500.
+//
+// Residual (accepted, same-user): this is a check-then-use guard, so the creation
+// paths keep a TOCTOU. Between this check and the later path-string
+// MkdirAll (rig.Provision) or git clone, an actor who can already write inside the
+// city root can swap an ancestor directory for a symlink out of it. The
+// re-checks right before MkdirAll (rig.Deps.BeforeMkdir) and right before the
+// clone narrow that window; they do not close it. Closing it needs an os.Root
+// backed fsys.FS and a post-clone containment re-verification. The destructive
+// path, TeardownPartialRig, is closed: its removal runs through an os.Root.
+//
 // The two passes are separate functions so each can be pinned on its own: a
 // test that only ever calls assertRigPathWithinCity cannot tell which pass
 // rejected, so a pass could rot to a no-op without reddening anything (ga-qe7qm).
@@ -2799,15 +2944,16 @@ func lexicalContainment(cityPath, resolved string) error {
 // first pass accepts; this pass refuses. TestSymlinkAwareContainmentIsLoadBearing
 // pins exactly those inputs.
 func symlinkAwareContainment(cityPath, resolved string) error {
-	realCity, err := filepath.EvalSymlinks(cityPath)
-	if err != nil {
-		realCity = filepath.Clean(cityPath)
-	}
+	realCity := pathutil.NormalizePathForCompare(cityPath)
 	realTarget, err := realPathForContainment(resolved)
 	if err != nil {
 		return fmt.Errorf("%w: resolving rig path %s: %w", configedit.ErrValidation, resolved, err)
 	}
-	return relWithinCity(realCity, realTarget)
+	// Both operands go through one canonicalizer: realCity is already collapsed
+	// by NormalizePathForCompare (darwin /private/var -> /var), so realTarget,
+	// a bare symlink resolution, must be collapsed the same way or every
+	// in-city rig on a /var or /tmp city reads as escaping it.
+	return relWithinCity(realCity, pathutil.NormalizePathForCompare(realTarget))
 }
 
 // relWithinCity reports the containment error if target is not lexically under
@@ -2945,6 +3091,12 @@ func (cs *controllerState) ProvisionRigFromGit(ctx context.Context, r config.Rig
 		// fence validated, defeating a DNS rebind between the fence and the fetch.
 		cloneOpts.ResolveOverrides = []string{resolveOverride}
 	}
+	// Re-assert containment immediately before the clone. This narrows the window
+	// between the CreateRig/ProvisionRigFromGit check and git's own path-based
+	// mkdir; it does not close it (see assertRigPathWithinCity).
+	if err := assertRigPathWithinCity(cs.cityPath, r.Path); err != nil {
+		return config.Rig{}, err
+	}
 	if err := rigCloneGit(ctx, gitURL, r.Path, cloneOpts); err != nil {
 		// Wrap with rig.ErrCloneFailed so the async failure mapper classifies it
 		// as clone_failed (distinct from provision_failed). git.Clone already
@@ -3004,12 +3156,20 @@ func (cs *controllerState) provisionedManagedDoltDatabase(rigPath string) string
 }
 
 // assertDroppableManagedDoltDatabase refuses to drop a managed Dolt database
-// name that collides with a reserved system database, the city's own database,
-// or any OTHER rig's managed database. The teardown's DoltDB comes from the
-// cloned repo's .beads/metadata.json (provisionedManagedDoltDatabase), so a
-// crafted repo could name "hq" or a cross-tenant DB; a mismatch is a hard error,
-// never a silent drop, so the caller leaves the record in_flight rather than
-// marking it clean over a database it must not have touched.
+// name that collides with a reserved system database, the legacy shared
+// database "hq", the city's own database, or any OTHER rig's managed database.
+// The teardown's DoltDB comes from the cloned repo's .beads/metadata.json
+// (provisionedManagedDoltDatabase), so a crafted repo could name "hq" or a
+// cross-tenant DB; a mismatch is a hard error, never a silent drop, so the
+// caller leaves the record in_flight rather than marking it clean over a
+// database it must not have touched.
+//
+// "hq" stays protected in every city, including one that minted a per-city id
+// (city_<8hex>): the legacy name is the shared database that other cities on
+// the same Dolt server may still own, so it is never this rig's to drop, and
+// the city's own canonical name no longer covers it once the city has an id.
+// The guard checks the literal here, not through isReservedManagedDoltDatabase,
+// which six other call sites share.
 //
 // TODO(remote-gc C4c): prefer deriving the managed DB name deterministically
 // from (city, prefix) for a fresh git_url add instead of trusting the cloned
@@ -3021,6 +3181,9 @@ func (cs *controllerState) assertDroppableManagedDoltDatabase(rigName, dbName st
 	}
 	if isReservedManagedDoltDatabase(db) {
 		return fmt.Errorf("%w: refusing to drop reserved dolt database %q during rig %q teardown", configedit.ErrValidation, db, rigName)
+	}
+	if strings.EqualFold(db, legacySharedDoltDatabase) {
+		return fmt.Errorf("%w: refusing to drop dolt database %q during rig %q teardown: it is the legacy shared city database", configedit.ErrValidation, db, rigName)
 	}
 	cfg := cs.Config()
 	cityDB := canonicalScopeDoltDatabase(cs.cityPath, cs.cityPath, config.EffectiveHQPrefix(cfg))
@@ -3124,10 +3287,12 @@ func (cs *controllerState) TeardownPartialRig(ctx context.Context, m api.RigProv
 		// Re-assert city-root containment before the RemoveAll. CreatedDir is read
 		// back from the durable idempotency record by the boot sweep and the
 		// re-clone pre-drop, so a poisoned record (or a future non-contained writer)
-		// must never be able to drive an RemoveAll outside the city root.
+		// must never be able to drive an RemoveAll outside the city root. The removal
+		// itself is confined to an os.Root at the city, so an ancestor swapped for a
+		// symlink after this check cannot redirect it either.
 		if err := assertRigPathWithinCity(cs.cityPath, m.CreatedDir); err != nil {
 			errs = errors.Join(errs, fmt.Errorf("refusing to remove rig dir: %w", err))
-		} else if err := os.RemoveAll(m.CreatedDir); err != nil {
+		} else if err := removeRigDirConfined(cs.cityPath, m.CreatedDir); err != nil {
 			errs = errors.Join(errs, fmt.Errorf("removing rig dir %s: %w", m.CreatedDir, err))
 		}
 	}
@@ -3150,6 +3315,48 @@ func (cs *controllerState) TeardownPartialRig(ctx context.Context, m api.RigProv
 		log.Printf("api: rig teardown %q: regenerating routes: %v", m.RigName, err)
 	}
 	return errs
+}
+
+// rigDirRemoveHook runs inside removeRigDirConfined after the path is validated and
+// the city root is open, before the removal. It is a no-op in production; a test
+// swaps a path component for a symlink there to inject the race deterministically.
+var rigDirRemoveHook = func() {}
+
+// removeRigDirConfined removes createdDir through an os.Root anchored at the city
+// root, so no path component is re-resolved by the kernel outside the root: an
+// ancestor swapped for a symlink that escapes the city after
+// assertRigPathWithinCity ran is refused instead of followed. An ancestor that is
+// a symlink to another directory inside the city is followed, by this removal and
+// by the os.RemoveAll it replaced alike; the root confines, it does not forbid
+// links. The rig dir's own final component is never followed: a link there is
+// unlinked and its target is left alone, as os.RemoveAll did. A missing target is
+// a no-op (matching os.RemoveAll), and the city root itself is never removable.
+// Both paths are normalized first because CreatedDir is stored symlink-resolved
+// while cityPath may be the raw linked path; only the parent of createdDir is
+// resolved, so the final component keeps its own identity.
+func removeRigDirConfined(cityPath, createdDir string) error {
+	city := pathutil.NormalizePathForCompare(cityPath)
+	created := filepath.Clean(createdDir)
+	rel, err := filepath.Rel(city, filepath.Join(pathutil.NormalizePathForCompare(filepath.Dir(created)), filepath.Base(created)))
+	if err != nil {
+		return fmt.Errorf("%w: rig path %s is not under the city root: %w", configedit.ErrValidation, createdDir, err)
+	}
+	if rel == "." {
+		return fmt.Errorf("%w: refusing to remove the city root %s", configedit.ErrValidation, city)
+	}
+	root, err := os.OpenRoot(city)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("opening city root %s: %w", city, err)
+	}
+	defer root.Close() //nolint:errcheck // read-only handle; nothing to flush
+	rigDirRemoveHook()
+	if err := root.RemoveAll(rel); err != nil {
+		return fmt.Errorf("removing %s under %s: %w", rel, city, err)
+	}
+	return nil
 }
 
 // regenerateRoutesBestEffort rewrites every rig's routes.jsonl from the current
@@ -3321,9 +3528,12 @@ func (cs *controllerState) provisionRigWrite(r config.Rig, depOnStep func(rig.Pr
 // unchanged.
 func (cs *controllerState) rigProvisionDeps(editCfg *config.City, r config.Rig, depOnStep func(rig.ProvisionStep)) rig.Deps {
 	return rig.Deps{
-		FS:           fsys.OSFS{},
-		CityPath:     cs.cityPath,
-		Cfg:          editCfg,
+		FS:       fsys.OSFS{},
+		CityPath: cs.cityPath,
+		Cfg:      editCfg,
+		// Re-assert containment right before the rig directory is created; narrows
+		// the check-to-MkdirAll window without closing it.
+		BeforeMkdir:  func(p string) error { return assertRigPathWithinCity(cs.cityPath, p) },
 		InitStore:    controllerStateInitRigDirIfReady,
 		InitAndHook:  initAndHookDir,
 		ComposePacks: ensureBundledRigImportsInstalled,

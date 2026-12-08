@@ -224,3 +224,131 @@ func readFile(path string) string {
 	data, _ := os.ReadFile(path)
 	return string(data)
 }
+
+// TestEnsureBeadsRoleReadsEffectiveConfig guards ensure_beads_role: a
+// beads.role set only through include.path (which `git config --global`
+// ignores) must leave the global file untouched, and the default is written
+// only when git reports the key missing. A blank value or a read failure is
+// reported as one warning on stderr, writes nothing and still succeeds, the
+// control flow the helper had when `git config --global` found the key.
+func TestEnsureBeadsRoleReadsEffectiveConfig(t *testing.T) {
+	t.Parallel()
+
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	root := repoRootForLint(t)
+	scriptBytes, err := os.ReadFile(filepath.Join(root, "examples", "bd", "assets", "scripts", "gc-beads-bd.sh"))
+	if err != nil {
+		t.Fatalf("read script: %v", err)
+	}
+	fnSrc := extractShellFunction(t, string(scriptBytes), "ensure_beads_role")
+
+	includeOnly := "[include]\n\tpath = .gitconfig.local\n"
+	contributor := "[beads]\n\trole = contributor\n"
+	cases := []struct {
+		name         string
+		global       string
+		local        string // contents of the included file; empty = no included file
+		repoConfig   string // local config of the directory argument; empty = plain directory
+		unsearchable bool   // directory argument exists but cannot be entered
+		wantWrite    bool
+		wantWarn     string // substring of the single stderr warning; empty = no warning
+	}{
+		{name: "absent", global: "", wantWrite: true},
+		{name: "direct", global: contributor},
+		{name: "included", global: includeOnly, local: "[beads]\n\trole = maintainer\n"},
+		{name: "included_empty", global: includeOnly, local: "[beads]\n\trole =\n", wantWarn: "beads.role is blank in git config"},
+		{name: "included_whitespace", global: includeOnly, local: "[beads]\n\trole = \" \"\n", wantWarn: "beads.role is blank in git config"},
+		{name: "malformed_repo_config", global: contributor, repoConfig: "not valid\n", wantWarn: "cannot read beads.role"},
+		{name: "blank_repo_override", global: contributor, repoConfig: "[beads]\n\trole =\n", wantWarn: "blank in git config (file:.git/config)"},
+		{name: "unsearchable_dir", global: contributor, unsearchable: true, wantWarn: "cannot read beads.role"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if tc.unsearchable && os.Geteuid() == 0 {
+				t.Skip("root bypasses directory permissions")
+			}
+			home := t.TempDir()
+			cfg := filepath.Join(home, ".gitconfig")
+			if err := os.WriteFile(cfg, []byte(tc.global), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.local != "" {
+				if err := os.WriteFile(filepath.Join(home, ".gitconfig.local"), []byte(tc.local), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir := home
+			if tc.repoConfig != "" {
+				dir = filepath.Join(home, "city")
+				gitDir := filepath.Join(dir, ".git")
+				for _, d := range []string{"objects", "refs"} {
+					if err := os.MkdirAll(filepath.Join(gitDir, d), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(gitDir, "config"), []byte(tc.repoConfig), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.unsearchable {
+				dir = filepath.Join(home, "city")
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dir, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+			}
+			script := "set -e\ndie() { echo \"$*\" >&2; exit 1; }\n" + fnSrc + "\nensure_beads_role \"$1\"\n"
+			// t.TempDir does not stop git from discovering a parent
+			// repository when TMPDIR sits inside one; cap discovery at the
+			// fixture's parent.
+			ceiling, err := filepath.EvalSymlinks(filepath.Dir(home))
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := []string{
+				"PATH=" + os.Getenv("PATH"),
+				"HOME=" + home,
+				"GIT_CONFIG_GLOBAL=" + cfg,
+				"GIT_CONFIG_NOSYSTEM=1",
+				"GIT_CEILING_DIRECTORIES=" + ceiling,
+			}
+			_, stderr, runErr := runGCBeadsBdCommand(t, env, "sh", "-c", script, "sh", dir)
+			if runErr != nil {
+				t.Fatalf("ensure_beads_role failed: %v\nstderr: %s", runErr, stderr)
+			}
+			warnings := 0
+			for _, line := range strings.Split(stderr, "\n") {
+				if strings.Contains(line, "warning:") {
+					warnings++
+					if !strings.Contains(line, tc.wantWarn) {
+						t.Errorf("warning %q does not contain %q", line, tc.wantWarn)
+					}
+				}
+			}
+			wantWarnings := 0
+			if tc.wantWarn != "" {
+				wantWarnings = 1
+			}
+			if warnings != wantWarnings {
+				t.Errorf("warning lines = %d, want %d; stderr:\n%s", warnings, wantWarnings, stderr)
+			}
+			got, err := os.ReadFile(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wrote := string(got) != tc.global
+			if wrote != tc.wantWrite {
+				t.Errorf("wrote default = %v, want %v; global config:\n%s", wrote, tc.wantWrite, got)
+			}
+		})
+	}
+}

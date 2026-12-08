@@ -28,8 +28,10 @@ const wakeBackoffInvalidationGrace = 5 * time.Minute
 // recorded forces an immediate reset independent of agent judgment. The grace
 // window keeps the write that records backoff_last_set from immediately defeating
 // its own suppression (that write's UpdatedAt lands at ~backoff_last_set, not
-// strictly before it). A backoff with no valid backoff_last_set anchor has no
-// invalidation net at all, so it fails open: without a trustworthy anchor the
+// strictly before it), so an update that lands within
+// wakeBackoffInvalidationGrace of backoff_last_set does not clear the backoff;
+// it then lasts until backoff_until. A backoff with no valid backoff_last_set
+// anchor has no invalidation net at all, so it fails open: without a trustworthy anchor the
 // bridge cannot tell a stale window from a fresh one, and suppressing would risk
 // hiding genuinely-ready work until backoff_until elapsed. Clearing
 // WakeBackoffUntil keeps the worst case at extra wake activity, never hidden work.
