@@ -11,7 +11,8 @@ import (
 // <root>/{config.yaml,proxy.pid,...}, where root defaults to
 // <scope>/.beads/dolt but follows BEADS_PROXIED_SERVER_ROOT_PATH or the
 // sidecar's root_path when either is set. The sql-server child is launched
-// with --config pointing at that config.yaml, and proxy.pid is the proxy's own
+// with --config pointing at a config in that root (config.yaml, or on newer bd
+// one of the proxy-child.*-config.yaml files), and proxy.pid is the proxy's own
 // liveness record.
 //
 // The layout, the record schema and the supervisor's argv shape are read by
@@ -33,6 +34,31 @@ import (
 // decoder and unprotect a live proxy over a field the reaper never consults.
 const bdProxyConfigFileName = proxyendpoint.ConfigFileName
 
+// bdProxyChildConfigFileNames are the --config basenames bd launches its
+// proxy's Dolt child with: the root's config.yaml (bd <= 1.3.2), the runtime
+// config bd 1.3.3+ writes after a port move, and the launch-config snapshot
+// bd 1.4 starts every attempt from. All three sit in the proxy root, beside
+// proxy.pid, so the ownership proof below is the same for each. A rule that
+// knew only config.yaml read a live bd 1.4 child as an ordinary sql-server and
+// let the reaper kill it through the test allowlist or a deleted working
+// directory.
+var bdProxyChildConfigFileNames = []string{
+	bdProxyConfigFileName,
+	proxyendpoint.ChildLaunchConfigFileName,
+	proxyendpoint.ChildRuntimeConfigFileName,
+}
+
+// isBdProxyChildConfigName reports whether base is one of the --config names
+// bd launches its proxy's Dolt child with.
+func isBdProxyChildConfigName(base string) bool {
+	for _, name := range bdProxyChildConfigFileNames {
+		if base == name {
+			return true
+		}
+	}
+	return false
+}
+
 // bdProxyPIDAlive and bdProxyProcessArgv are the process-table reads that
 // decide whether a proxy.pid record still describes bd's proxy. Both are
 // injectable so reaper tests can drive every branch from a fabricated process
@@ -42,8 +68,9 @@ var (
 	bdProxyProcessArgv = pidutil.Cmdline
 )
 
-// bdOwnedProxyDoltConfig reports whether configPath is the sql-server config
-// of a bd proxy root whose proxy.pid names a live `bd db-proxy-child` for that
+// bdOwnedProxyDoltConfig reports whether configPath is a sql-server config (any
+// of bdProxyChildConfigFileNames) in a bd proxy root whose proxy.pid names a
+// live `bd db-proxy-child` for that
 // same root, and returns that proxy's PID. Such a record is proof that bd —
 // not gc — owns the sql-server child, so the reaper must never kill it. This
 // holds under
@@ -84,11 +111,11 @@ var (
 // (proxiedScopeProviderRoot) would answer a question the reaper never asks: it
 // classifies processes, and a shared root has one process, not one per scope.
 //
-// Uncovered: a config_path override that puts config.yaml somewhere other than
+// Uncovered: a config_path override that puts the config somewhere other than
 // the proxy root — bd allows it, and gc then sees no proxy.pid sibling and
 // falls through to the ordinary rules.
 func bdOwnedProxyDoltConfig(configPath string) (int, bool) {
-	if configPath == "" || filepath.Base(configPath) != bdProxyConfigFileName {
+	if configPath == "" || !isBdProxyChildConfigName(filepath.Base(configPath)) {
 		return 0, false
 	}
 	root := filepath.Dir(filepath.Clean(configPath))
