@@ -212,7 +212,7 @@ verify_manifest() {
   expect_ok "read-mail-$sfx" "$kind" gcity mail inbox --json
   check "mail-intact-$sfx" "$kind" "inbox holds $m" log_contains "$STEP_LOG" "$m"
   # Writes after the fact: close the claimed item, create a fresh one.
-  expect_ok "write-close-claimed-$sfx" "$kind" gcity bd close "$c" --json
+  expect_ok "write-close-claimed-$sfx" "$kind" env BEADS_ACTOR=gate-worker gcity bd close "$c" --json
   expect_ok "write-create-$sfx" "$kind" gcity bd create "gate post-$sfx" --json
   expect_ok "write-rig-create-$sfx" "$kind" gcity bd --rig "$RIG_NAME" create "gate rig post-$sfx" --json
 }
@@ -398,7 +398,7 @@ verify_manifest_after_migration() { # SUFFIX KIND
   local o
   o="$(manifest_get open)"
   expect_ok "write-claim-open-$sfx" "$kind" gcity bd update "$o" --assignee=gate-worker --status=in_progress --json
-  expect_ok "write-close-open-$sfx" "$kind" gcity bd close "$o" --json
+  expect_ok "write-close-open-$sfx" "$kind" env BEADS_ACTOR=gate-worker gcity bd close "$o" --json
   expect_ok "write-create-$sfx" "$kind" gcity bd create "gate post-migration" --json
   expect_ok "write-rig-create-$sfx" "$kind" gcity bd --rig "$RIG_NAME" create "gate rig post-migration" --json
   expect_ok "mail-send-$sfx" "$kind" gcity mail send --to human -s "gate-mail-post-migration" -m "after migrate"
