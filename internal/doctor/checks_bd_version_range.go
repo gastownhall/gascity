@@ -2,10 +2,10 @@ package doctor
 
 import "fmt"
 
-// BDVersionRangeReport is the caller's verdict on the bd binary on PATH. The
-// version policy (the supported range and its messages) lives in the gc
-// command, which reads `bd version`; doctor only renders the verdict, so this
-// package never executes bd itself.
+// BDVersionRangeReport is the caller's verdict on the bd binary the city runs
+// (its workspace pin, else bd on PATH). The version policy (the supported
+// range and its messages) lives in the gc command, which reads `bd version`;
+// doctor only renders the verdict, so this package never executes bd itself.
 type BDVersionRangeReport struct {
 	// Raw is the first line of `bd version` as read.
 	Raw string
@@ -27,7 +27,7 @@ type BDVersionRangeReport struct {
 	GuardOverride string
 }
 
-// BDVersionRangeCheck reports whether the bd on PATH is inside the range this
+// BDVersionRangeCheck reports whether the city's bd is inside the range this
 // gc supports.
 type BDVersionRangeCheck struct {
 	read func() (BDVersionRangeReport, error)

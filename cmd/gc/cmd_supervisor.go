@@ -1765,9 +1765,10 @@ type initFailRecord struct {
 	configMod time.Time // mtime of city.toml at last failure
 	lastError string    // last error message for user-facing feedback
 	dirAbsent int       // consecutive failures where the city directory is gone
-	// bdFingerprint is the bd binary on PATH at the last failure. A changed
-	// bd (a `brew upgrade beads`, or a downgrade) clears any backoff,
-	// structural included: the failure may have been bd's.
+	// bdFingerprint is the city's bd binary (cityBDBinary) at the last
+	// failure. A changed bd (a `brew upgrade beads`, a downgrade, or a
+	// replaced pinned binary) clears any backoff, structural included: the
+	// failure may have been bd's.
 	bdFingerprint bdBinaryFingerprint
 }
 
@@ -1845,21 +1846,22 @@ func initFailureBackoffDelay(count int, msg string) time.Duration {
 	return delay
 }
 
-// supervisorBDFingerprint identifies the bd binary on PATH for the init
-// backoff. A variable so tests can model a `brew upgrade beads`.
-var supervisorBDFingerprint = func() bdBinaryFingerprint {
-	fp, _ := currentBDBinaryFingerprint()
+// supervisorBDFingerprint identifies the bd binary a city runs
+// (cityBDBinary) for the init backoff. A variable so tests can model a
+// `brew upgrade beads`.
+var supervisorBDFingerprint = func(cityPath string) bdBinaryFingerprint {
+	fp, _ := currentBDBinaryFingerprint(cityBDBinary(cityPath))
 	return fp
 }
 
-// initFailureBDChanged reports whether the bd binary on PATH differs from the
-// one recorded at the last init failure. An unrecorded or unreadable binary
+// initFailureBDChanged reports whether the city's bd binary differs from the
+// one recorded at its last init failure. An unrecorded or unreadable binary
 // is not a change.
-func initFailureBDChanged(recorded bdBinaryFingerprint) bool {
+func initFailureBDChanged(cityPath string, recorded bdBinaryFingerprint) bool {
 	if recorded.Path == "" {
 		return false
 	}
-	now := supervisorBDFingerprint()
+	now := supervisorBDFingerprint(cityPath)
 	if now.Path == "" {
 		return false
 	}
@@ -2154,7 +2156,7 @@ func startOneCity(
 		// A changed bd binary may have been the failure (a bd upgrade that
 		// needs a migration, a downgrade below a migrated store, or the fix
 		// for either), so it retries now, whatever the class.
-		bdChanged := !configChanged && initFailureBDChanged(ifr.bdFingerprint)
+		bdChanged := !configChanged && initFailureBDChanged(path, ifr.bdFingerprint)
 		if !configChanged && !bdChanged {
 			return
 		}
@@ -2195,7 +2197,7 @@ func startOneCity(
 		if info, stErr := os.Stat(tomlPath); stErr == nil {
 			configMod = info.ModTime()
 		}
-		bdFingerprint := supervisorBDFingerprint()
+		bdFingerprint := supervisorBDFingerprint(path)
 		class := classifyInitFailureMessage(msg)
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,

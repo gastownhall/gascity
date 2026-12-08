@@ -76,7 +76,7 @@ func stubSupervisorPrepare(t *testing.T, fail func(call int) error) *int {
 func stubSupervisorBDFingerprint(t *testing.T, fp *bdBinaryFingerprint) {
 	t.Helper()
 	old := supervisorBDFingerprint
-	supervisorBDFingerprint = func() bdBinaryFingerprint { return *fp }
+	supervisorBDFingerprint = func(string) bdBinaryFingerprint { return *fp }
 	t.Cleanup(func() { supervisorBDFingerprint = old })
 }
 
@@ -206,17 +206,58 @@ func TestReconcileCitiesBDChangeClearsStructuralBackoff(t *testing.T) {
 func TestInitFailureBDChanged(t *testing.T) {
 	now := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(10, 0)}
 	stubSupervisorBDFingerprint(t, &now)
-	if initFailureBDChanged(bdBinaryFingerprint{}) {
+	const city = "/srv/city"
+	if initFailureBDChanged(city, bdBinaryFingerprint{}) {
 		t.Fatal("an unrecorded fingerprint is not a change")
 	}
-	if initFailureBDChanged(now) {
+	if initFailureBDChanged(city, now) {
 		t.Fatal("the same binary is not a change")
 	}
-	if !initFailureBDChanged(bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(9, 0)}) {
+	if !initFailureBDChanged(city, bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(9, 0)}) {
 		t.Fatal("a new mtime is a change")
 	}
 	now = bdBinaryFingerprint{}
-	if initFailureBDChanged(bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1}) {
+	if initFailureBDChanged(city, bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1}) {
 		t.Fatal("an unreadable bd now is not a change")
+	}
+}
+
+// A supervised city that pins bd runs that bd, so its init failures are the
+// pin's: the backoff records the pinned binary, a new bd on PATH leaves a
+// structural park alone, and replacing the pinned binary clears it at once.
+func TestReconcileCitiesParksAPinnedCityUntilItsPinChanges(t *testing.T) {
+	reg, cityPath := newWedgedInitCity(t)
+	cr := newCityRegistry()
+	key := canonicalTestPath(cityPath)
+	p := stubBDPair(t, "bd version 1.4.0", "bd version 1.3.4")
+	p.pinIn(t, cityPath)
+	calls := stubSupervisorPrepare(t, func(int) error {
+		return errors.New("beads lifecycle: init city beads: bd list: exit status 1: schema version mismatch: database is at v74, binary knows up to v66 (8 migrations ahead)")
+	})
+
+	var stdout, stderr bytes.Buffer
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	rec := initFailureRecordFor(cr, key)
+	if rec == nil || *calls != 1 || !strings.Contains(stderr.String(), "STRUCTURAL") {
+		t.Fatalf("first pass: record=%+v calls=%d, want one structural park (stderr: %s)", rec, *calls, stderr.String())
+	}
+	if rec.bdFingerprint.Path != p.pinBD {
+		t.Fatalf("the park records bd %q, want the city's pinned %q", rec.bdFingerprint.Path, p.pinBD)
+	}
+
+	writeExecutable(t, p.pathBD, "#!/bin/sh\n# a newer bd on PATH\nexit 1\n")
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 1 {
+		t.Fatalf("a new bd on PATH cleared the park of a city that pins another bd (calls=%d)", *calls)
+	}
+
+	writeExecutable(t, p.pinBD, "#!/bin/sh\n# the replaced pin, a newer bd\nexit 1\n")
+	stderr.Reset()
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 2 {
+		t.Fatalf("replacing the pinned bd did not clear the park (calls=%d; stderr: %s)", *calls, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "bd binary changed since the last init failure") {
+		t.Fatalf("missing the bd-change retry line:\n%s", stderr.String())
 	}
 }

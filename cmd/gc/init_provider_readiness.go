@@ -680,6 +680,7 @@ const (
 func checkHardDependencies(cityPath string) []missingDep {
 	type dep struct {
 		name                string
+		executable          string // looked up and asked for its version; empty = name
 		installHint         string
 		minVersion          string      // empty = no version check
 		maxVersionExclusive string      // empty = no ceiling
@@ -688,6 +689,11 @@ func checkHardDependencies(cityPath string) []missingDep {
 	}
 
 	needsBd := initNeedsBdTooling(cityPath)
+	// The bd the city's stores run: its workspace pin, else bd on PATH.
+	bdBinary := "bd"
+	if needsBd {
+		bdBinary = cityBDBinary(cityPath)
+	}
 	// Each `<binary> version` runs at most once per check: bd's verdict also
 	// picks the Dolt floor below.
 	versionLines := map[string]string{}
@@ -703,8 +709,8 @@ func checkHardDependencies(cityPath string) []missingDep {
 	}
 	doltRequiredVersion := doltMinVersion
 	if needsBd {
-		if _, err := initLookPath("bd"); err == nil {
-			if line, err := readVersion("bd"); err == nil && bdNeedsDolt26(classifyBDVersionLine(line)) &&
+		if _, err := initLookPath(bdBinary); err == nil {
+			if line, err := readVersion(bdBinary); err == nil && bdNeedsDolt26(classifyBDVersionLine(line)) &&
 				compareVersions(doltRequiredVersion, bd14DoltMinVersion) < 0 {
 				doltRequiredVersion = bd14DoltMinVersion
 			}
@@ -732,6 +738,7 @@ func checkHardDependencies(cityPath string) []missingDep {
 		},
 		{
 			name:                "bd",
+			executable:          bdBinary,
 			installHint:         "https://github.com/gastownhall/beads/releases",
 			minVersion:          bdMinVersion,
 			maxVersionExclusive: bdSupportedMaxExclusive,
@@ -774,7 +781,11 @@ func checkHardDependencies(cityPath string) []missingDep {
 			}
 			continue
 		}
-		if _, err := initLookPath(d.name); err != nil {
+		executable := d.name
+		if d.executable != "" {
+			executable = d.executable
+		}
+		if _, err := initLookPath(executable); err != nil {
 			missing = append(missing, missingDep{
 				name:        d.name,
 				installHint: d.installHint,
@@ -782,7 +793,7 @@ func checkHardDependencies(cityPath string) []missingDep {
 			continue
 		}
 		if d.minVersion != "" {
-			line, err := readVersion(d.name)
+			line, err := readVersion(executable)
 			if err != nil {
 				continue
 			}
@@ -804,7 +815,7 @@ func checkHardDependencies(cityPath string) []missingDep {
 			}
 			installHint := d.installHint
 			if d.name == "bd" {
-				installHint = bdOutOfRangeInstallHint
+				installHint = bdOutOfRangeFixHint(bdBinary)
 			}
 			missing = append(missing, missingDep{
 				name:        fmt.Sprintf("%s (found v%s; %s)", d.name, ver, reason),
