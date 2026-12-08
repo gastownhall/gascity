@@ -31,6 +31,10 @@ GATE_REPO_ROOT="$(cd "$GATE_LIB_DIR/../.." && pwd)"
 # to 2.6.0. GATE_DOLT_PINNED is the hotfix line's own deps.env pin.
 : "${GATE_DOLT_NEXT:=2.6.0}"
 GATE_DOLT_PINNED="${GATE_DOLT_PINNED:-$(sed -n 's/^DOLT_VERSION=//p' "$GATE_REPO_ROOT/deps.env")}"
+# The Dolt v1.5.1 users run today (deps.env before the bridge bumped it to
+# 2.6.0): the a-control-dolt22 cell proves bd 1.3 on it still works under the
+# gc build. Pinned by SHA-256 in .github/scripts/install-dolt-archive.sh.
+: "${GATE_DOLT_FLOOR:=2.2.0}"
 : "${GATE_DOLT_CONTROL:=$GATE_DOLT_PINNED}"
 # The released gc the upgrade drill starts from, and its tarball SHA-256s
 # (gascity_1.5.1_checksums.txt on the v1.5.1 release).

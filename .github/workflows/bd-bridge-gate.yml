@@ -6,6 +6,8 @@
 #   a-drill-*   control: bd 1.3.4 through the same drill as B (the harness's
 #               own control; the full existing suite with bd 1.3.4 is the
 #               RC Gate's legacy jobs, see rc-gate.yml `bd-version`)
+#   a-control-dolt22  control: bd 1.3.4 on Dolt 2.2.0 (input dolt-floor), the
+#               pair v1.5.1 users run today, now that deps.env pins 2.6.0
 #   b-*         bd 1.4 on PATH (input bd-next = RC Gate's bd14-version,
 #               default v1.4.0-rc.4): init/start/work loop/mail/sessions/
 #               doctor/restart per topology, with the foreign-handshake sentinel
@@ -34,6 +36,12 @@ on:
       dolt-next:
         type: string
         default: "2.6.0"
+      dolt-floor:
+        description: >-
+          The Dolt v1.5.1 users run today, for the a-control-dolt22 cell. Must
+          be pinned in .github/scripts/install-dolt-archive.sh.
+        type: string
+        default: "2.2.0"
       guard-regex:
         description: Override the expected version-guard refusal (extended regex).
         type: string
@@ -85,6 +93,7 @@ jobs:
           - { id: a-drill-split, args: "drill a-drill-split BD_CONTROL DOLT_PINNED split" }
           - { id: a-drill-direct, args: "drill a-drill-direct BD_CONTROL DOLT_PINNED direct" }
           - { id: a-drill-embedded, args: "drill a-drill-embedded BD_CONTROL DOLT_PINNED embedded" }
+          - { id: a-control-dolt22, args: "drill a-control-dolt22 BD_CONTROL DOLT_FLOOR proxied" }
           - { id: b-proxied, args: "drill b-proxied BD_NEXT DOLT_NEXT proxied" }
           - { id: b-direct, args: "drill b-direct BD_NEXT DOLT_NEXT direct" }
           - { id: b-embedded, args: "drill b-embedded BD_NEXT DOLT_NEXT embedded" }
@@ -98,6 +107,7 @@ jobs:
       GATE_BD_CONTROL: ${{ inputs.bd-control }}
       GATE_BD_NEXT: ${{ inputs.bd-next }}
       GATE_DOLT_NEXT: ${{ inputs.dolt-next }}
+      GATE_DOLT_FLOOR: ${{ inputs.dolt-floor }}
       GATE_MIGRATE_CMD: ${{ inputs.migrate-cmd }}
       GATE_GUARD_REGEX_OVERRIDE: ${{ inputs.guard-regex }}
     steps:
@@ -122,6 +132,7 @@ jobs:
           args="${args//BD_NEXT/$GATE_BD_NEXT}"
           args="${args//DOLT_NEXT/$GATE_DOLT_NEXT}"
           args="${args//DOLT_PINNED/$dolt_pinned}"
+          args="${args//DOLT_FLOOR/$GATE_DOLT_FLOOR}"
           # shellcheck disable=SC2086
           scripts/gate-bd-bridge/run-cell.sh $args
       - name: Upload cell result
@@ -154,6 +165,7 @@ jobs:
             {"id": "a-drill-split", "title": "control: bd 1.3.4, split-store city"},
             {"id": "a-drill-direct", "title": "control: bd 1.3.4, bd-owned server mode"},
             {"id": "a-drill-embedded", "title": "control: bd 1.3.4, adopted embedded workspace"},
+            {"id": "a-control-dolt22", "title": "control: bd 1.3.4 + Dolt 2.2.0 (what v1.5.1 users run), proxied city"},
             {"id": "b-proxied", "title": "bd 1.4: default proxied city"},
             {"id": "b-direct", "title": "bd 1.4: bd-owned server mode (--beads-transport direct)"},
             {"id": "b-embedded", "title": "bd 1.4: adopted embedded workspace"},
