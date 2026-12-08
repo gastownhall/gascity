@@ -28,7 +28,14 @@ Each TCP connection to a judged port is classified:
   tcp_probe                 no client payload, the client closed first
                             within --silent-client-secs (a bare
                             liveness dial)                             reported
-  open                      capture ended mid-connection               reported
+  refused                   the server reset the client's SYN with no
+                            SYN-ACK: nothing listened on the port, so
+                            no connection was made                     reported
+  open                      no close was captured                      reported
+A four-tuple can carry more than one connection: a client SYN starts a new
+one when the last one closed or carried data, or when its ISN is new (a
+retransmitted SYN repeats its ISN). Each connection is judged on its own, so
+a valid handshake never hides an earlier foreign one on the same ports.
 Exit 1 when any connection is foreign, 3 with --require-judged when no
 BDPROXY1 handshake was seen at all, 0 otherwise, 2 on bad input.
 """
@@ -42,8 +49,10 @@ MAGIC = b"BDPROXY1 "
 # A bare liveness dial (gc's ProbeDialTimeout is 500ms) connects and closes at
 # once; a client still silent after this long was waiting for a greeting.
 SILENT_CLIENT_SECS = 1.0
+CLASSES = ("bdproxy1", "foreign_payload", "silent_until_server_close",
+           "silent_until_client_gave_up", "tcp_probe", "refused", "open")
 FOREIGN = ("foreign_payload", "silent_until_server_close", "silent_until_client_gave_up")
-FIN, SYN, RST = 0x01, 0x02, 0x04
+FIN, SYN, RST, ACK = 0x01, 0x02, 0x04, 0x10
 
 
 def judged_ports(records_path):
@@ -71,7 +80,7 @@ def judged_ports(records_path):
 
 
 def packets(pcap_path):
-    """Yields (ts, src, sport, dst, dport, flags, payload)."""
+    """Yields (ts, src, sport, dst, dport, flags, seq, payload)."""
     with open(pcap_path, "rb") as f:
         hdr = f.read(24)
         if len(hdr) < 24:
@@ -130,55 +139,89 @@ def _decode(linktype, frame):
         return None
     if len(tcp) < 20:
         return None
-    sport, dport = struct.unpack("!HH", tcp[:4])
+    sport, dport, seq = struct.unpack("!HHI", tcp[:8])
     doff = (tcp[12] >> 4) * 4
     flags = tcp[13]
-    return (src.hex(), sport, dst.hex(), dport, flags, tcp[doff:])
+    return (src.hex(), sport, dst.hex(), dport, flags, seq, tcp[doff:])
 
 
-def judge(pcap_path, records_path, silent_client_secs=SILENT_CLIENT_SECS):
-    ports = judged_ports(records_path)
-    conns = {}
-    for ts, src, sport, dst, dport, flags, payload in packets(pcap_path):
+class Conn:
+    """One TCP connection to a judged port, from its first packet on."""
+
+    def __init__(self, port, client_port, start, isn):
+        self.port, self.client_port, self.start, self.isn = port, client_port, start, isn
+        self.first_payload = None  # (sender, first bytes)
+        self.accepted = False  # the server answered with a SYN-ACK
+        self.closer = None
+        self.reset = False  # the first close was a RST
+        self.end = start
+
+    def reopened_by(self, seq):
+        """Whether a client SYN with this sequence number starts a new
+        connection on the same four-tuple."""
+        return self.closer is not None or self.first_payload is not None or seq != self.isn
+
+    def observe(self, ts, from_client, flags, payload):
+        sender = "client" if from_client else "server"
+        if not from_client and flags & SYN and flags & ACK:
+            self.accepted = True
+        if payload and self.first_payload is None:
+            self.first_payload = (sender, payload[:16])
+        if flags & (FIN | RST) and self.closer is None:
+            self.closer, self.end, self.reset = sender, ts, bool(flags & RST)
+
+    def classify(self, silent_client_secs):
+        if self.first_payload:
+            # The proxy never speaks first to a BDPROXY1 client.
+            sender, first = self.first_payload
+            return "bdproxy1" if sender == "client" and first.startswith(MAGIC) else "foreign_payload"
+        if self.closer == "server":
+            # The kernel resets a SYN to a port nothing listens on, with no
+            # SYN-ACK: no connection was made, so nothing waited for a
+            # greeting. Without the client's SYN in the capture, a RST does
+            # not show that the dial was refused.
+            refused = self.isn is not None and self.reset and not self.accepted
+            return "refused" if refused else "silent_until_server_close"
+        if self.closer == "client":
+            gave_up = self.end - self.start >= silent_client_secs
+            return "silent_until_client_gave_up" if gave_up else "tcp_probe"
+        return "open"
+
+    def report(self, cls):
+        return {"class": cls, "port": self.port, "client_port": self.client_port,
+                "start": self.start, "duration": round(self.end - self.start, 3),
+                "first_bytes": self.first_payload[1].hex() if self.first_payload else ""}
+
+
+def connections(pcap_path, ports):
+    """Every connection to a judged port, in capture order."""
+    conns, live = [], {}
+    for ts, src, sport, dst, dport, flags, seq, payload in packets(pcap_path):
         if dport in ports:
             key, from_client = (src, sport, dst, dport), True
         elif sport in ports:
             key, from_client = (dst, dport, src, sport), False
         else:
             continue
-        c = conns.get(key)
-        if c is None or (from_client and flags & SYN and not flags & 0x10 and c.get("closed")):
-            c = conns[key] = {"port": key[3], "client_port": key[1], "start": ts,
-                              "first_payload": None, "closer": None, "closed": False}
-        if payload and c["first_payload"] is None:
-            c["first_payload"] = ("client" if from_client else "server", payload[:16])
-        if flags & (FIN | RST) and c["closer"] is None:
-            c["closer"] = "client" if from_client else "server"
-            c["closed"] = True
-            c["end"] = ts
+        # A client's SYN opens a connection; the proxy's SYN-ACK carries ACK.
+        opening = from_client and flags & SYN and not flags & ACK
+        c = live.get(key)
+        if c is None or (opening and c.reopened_by(seq)):
+            c = live[key] = Conn(key[3], key[1], ts, seq if opening else None)
+            conns.append(c)
+        c.observe(ts, from_client, flags, payload)
+    return conns
 
-    counts = {"bdproxy1": 0, "foreign_payload": 0, "silent_until_server_close": 0,
-              "silent_until_client_gave_up": 0, "tcp_probe": 0, "open": 0}
+
+def judge(pcap_path, records_path, silent_client_secs=SILENT_CLIENT_SECS):
+    ports = judged_ports(records_path)
+    counts = dict.fromkeys(CLASSES, 0)
     foreign = []
-    for c in conns.values():
-        fp = c["first_payload"]
-        if fp and fp[0] == "client":
-            cls = "bdproxy1" if fp[1].startswith(MAGIC) else "foreign_payload"
-        elif fp and fp[0] == "server":
-            # The proxy never speaks first to a BDPROXY1 client.
-            cls = "foreign_payload"
-        elif c["closer"] == "server":
-            cls = "silent_until_server_close"
-        elif c["closer"] == "client":
-            silent = c.get("end", c["start"]) - c["start"]
-            cls = "silent_until_client_gave_up" if silent >= silent_client_secs else "tcp_probe"
-        else:
-            cls = "open"
+    for c in connections(pcap_path, ports):
+        cls = c.classify(silent_client_secs)
         counts[cls] += 1
         if cls in FOREIGN:
-            foreign.append({"class": cls, "port": c["port"], "client_port": c["client_port"],
-                            "start": c["start"], "duration": round(c.get("end", c["start"]) - c["start"], 3),
-                            "first_bytes": fp[1].hex() if fp else ""})
+            foreign.append(c.report(cls))
     return {"judged_ports": sorted(ports), "counts": counts, "foreign": foreign}
 
 

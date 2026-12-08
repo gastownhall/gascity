@@ -48,7 +48,7 @@ GATE_DOLT_PINNED="${GATE_DOLT_PINNED:-$(sed -n 's/^DOLT_VERSION=//p' "$GATE_REPO
 # warn-mode line under GC_BD_VERSION_GUARD=warn.
 : "${GATE_GUARD_REGEX:=this gc supports bd >= 1\.3\.0 and < 1\.5\.0}"
 : "${GATE_GUARD_WARN_REGEX:=gc: warning: bd v[0-9][^ ]* is outside the supported range.*continuing because GC_BD_VERSION_GUARD=warn}"
-: "${GATE_MIGRATION_GUIDANCE_REGEX:=(bd migrate schema|gc beads migrate|migrat)}"
+: "${GATE_MIGRATION_GUIDANCE_REGEX:=(bd migrate schema|gc beads migrate)}"
 # WI-4's gc start refusal line (#9899 wording; migration_guidance.py REFUSAL,
 # held equal by test_migration_guidance.py).
 : "${GATE_START_REFUSAL:=gc start: refusing to start: the beads stores listed above need the operator first}"
@@ -133,6 +133,16 @@ expect_refused() {
   else
     record "$name" pass "$kind" "refused (exit $STEP_RC)" "$STEP_LOG"
   fi
+}
+
+# judge_step NAME KIND CMD... : CMD is a judge (exit 0 = pass); the end of its
+# output is the record's detail either way.
+judge_step() {
+  local name="$1" kind="$2" status=pass
+  shift 2
+  run_step "$name" "$@"
+  [[ "$STEP_RC" -eq 0 ]] || status=fail
+  record "$name" "$status" "$kind" "$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
 }
 
 # observe NAME CMD... : run and record the outcome without judging it.

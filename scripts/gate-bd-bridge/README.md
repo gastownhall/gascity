@@ -56,10 +56,12 @@ The upgrade drill (`c-upgrade`) runs these phases:
 
 1. Make a city with gc v1.5.1, bd 1.3.4 and Dolt 2.2.0 (`GATE_DOLT_FLOOR`),
    which is what v1.5.1 users run.
-2. Swap in the gc build.
+2. Swap in the gc build. With the city stopped, take a cold copy of each
+   store's `.beads/dolt`: the backup from before bd 1.4 first ran that the
+   way back to bd 1.3.x (phase 9) restores.
 3. Swap bd and Dolt to 1.4 / 2.6.0 together, as the release notes instruct
    (bd 1.4 refuses Dolt below 2.6.0). From here on Dolt stays on 2.6.0, the
-   bd 1.3.4 read-backs included. Dolt 2.6.0's storage migration is
+   bd 1.3.4 phases included. Dolt 2.6.0's storage migration is
    forward-only, so 2.6.0 is the Dolt a user who puts bd 1.3.4 back still has.
 4. Before any migration, require (WI-4, #9890):
    - `gc start` exits 1 and prints
@@ -70,19 +72,37 @@ The upgrade drill (`c-upgrade`) runs these phases:
      per-mode command below;
    - no silent one-way migration (bd 1.4 still reports the store below v74);
    - once registered, the supervisor logs `beads store migration pending`,
-     re-checks within about 60s and never logs a STRUCTURAL park;
-   - bd 1.3.4 still reads every item.
+     re-checks within about 60s and never logs a STRUCTURAL park.
 5. Follow steps 1 and 2 of gc's guidance exactly as printed
-   (`migration_guidance.py step1` / `backup`). Step 1 is `gc stop <city>`,
+   (`migration_guidance.py step1` / `backup`), on the stores gc printed it
+   for: phase 4's bd 1.4 checks have opened them, as `gc start`'s check
+   opens every operator's store. Step 1 is `gc stop <city>`,
    `gc supervisor stop`, and `cd <store> && bd dolt stop` for each store bd
    serves itself (direct). bd's "dolt server is not running" counts as
-   stopped. Step 2's `cp -a` cold copies must all succeed. Then take the
-   gate's own verified tar backup as a safety net.
+   stopped. Step 2's `cp -a` cold copies must all succeed and must cover
+   every store (`migration_guidance.py backup-covers`): each scope's own data
+   dir, or the city's for a rig that step 2 says is inside the city copy and
+   whose database really is in the city's data dir. Then take the gate's own
+   verified tar backup as a safety net. The tar holds every store whatever
+   step 2 printed, so it cannot stand in for the coverage check.
 6. Run each scope's migrate command with the city stopped, or `GATE_MIGRATE_CMD`.
 7. Require that every item reads and writes, readers work and doctor is clean.
 8. Put bd 1.3.4 back (Dolt 2.6.0 kept) and require that `gc start` refuses
    with `store needs bd >= 1.4` (D4, `GATE_STORE_AHEAD_REGEX`). The old bd's
    own reads and writes after that are recorded, not judged.
+9. Go back to bd 1.3.4 the way the v1.5.2 release notes say (#9899): run
+   `bd dolt stop` with bd 1.4 in each store's directory, put bd 1.3.4 back,
+   and restore each store from the phase 2 copy, the backup taken before the
+   upgrade. `gc start` must then start, and every item must read back in the
+   state phase 2 left; the restore drops what phases 7 and 8 wrote. The
+   release does not promise that bd 1.3.x reads a store bd 1.4 has opened,
+   so no phase requires it to without the restore.
+
+Every read-back judges each bead's own `status` and `assignee`, parsed from
+bd's JSON (`bead_state.py`), never a grep of the log. The open item must read
+open, the closed one closed and the rig's open. The claimed one must read
+`in_progress` and assigned to `gate-worker`; in c-upgrade, phase 2 closes it
+as its assignee, so from then on it must read closed and still assigned.
 
 `c-upgrade-managed` runs the same upgrade over gc's managed Dolt sql-server
 (`dolt_mode: server`, `dolt.auto-start: false`), which only a pre-journal gc
@@ -90,7 +110,8 @@ creates. gc v1.3.1 makes the city and the gc build adds the rig, as the
 acceptance suite's M5 shape does. Under bd 1.4, `gc start` must refuse and
 route both scopes through `gc bd [--rig <name>] migrate schema`. Step 2 must
 back the rig up inside the city's data dir copy (`(rig gaterig's database is
-inside the city copy ...)`, no copy of the rig's own `.beads/dolt`). The drill
+inside the city copy ...)`, no copy of the rig's own `.beads/dolt`), and the
+rig's `dolt_database` must really be in the city's data dir. The drill
 follows steps 1 and 2 as printed, the `gc bd` commands migrate the scopes, and
 every item must read and write back. The cell is
 advisory until its legacy fixture has a green run.
@@ -119,6 +140,16 @@ fails a cell when any connection to a BDPROXY1 data port (a `proxy.pid` with
   closes it. This is a MySQL client whose own budget is shorter than the
   proxy's 5s, such as gc doctor's 2s probe. A bare TCP liveness dial closes at
   once and is only reported.
+
+A dial the kernel refuses made no connection, so it is only reported
+(`refused`): the client's SYN is answered with a RST and no SYN-ACK, because
+nothing listens on the port any more. A RST after the proxy's SYN-ACK, or
+one whose SYN the capture lacks, still fails the cell.
+
+When the kernel reuses a four-tuple, each connection on it is judged on its
+own. A client SYN starts a new connection when the previous one closed or
+carried data, or when the SYN has a new ISN. So a later valid handshake never
+hides an earlier foreign one.
 
 The wire is not the only witness. On a bd 1.4 proxied or split city,
 `doctor_endpoint.py bdproxy1` reads gc doctor's own `beads-store` payload
@@ -158,9 +189,11 @@ These are workflow inputs on `bd-bridge-gate.yml`, or env vars for
 - `GATE_MIGRATE_CMD`: the hotfix's own migration command. For example,
   `gc beads migrate --all --yes`. When it is empty, the drill runs the
   per-mode command above for each scope.
-- `GATE_MIGRATE_FORCE_SCOPES`: scope labels (`city`, `rig <name>`) whose
-  database syncs with a Dolt remote, so their command gets `--force`. The
-  gate's own scopes have no remote, so the default is empty.
+- `GATE_MIGRATE_FORCE_SCOPES`: comma-separated scope labels (`city`,
+  `rig <name>`) whose database syncs with a Dolt remote, so their command gets
+  `--force`. For example, `city,rig gaterig`. A label holds a space, so do not
+  put spaces around the commas. The gate's own scopes have no remote, so the
+  default is empty.
 - `GATE_SUPERVISOR_WAIT`: how long c-upgrade waits for the supervisor's first
   re-check, in seconds. The default is 150.
 

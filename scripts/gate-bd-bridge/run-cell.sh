@@ -26,6 +26,9 @@ CITY="$GATE_ROOT/w-$GATE_CELL/city"
 RIG="$GATE_ROOT/w-$GATE_CELL/gaterig"
 RIG_NAME=gaterig
 MANIFEST="$GATE_OUT/manifest.json"
+# The work loop's claimant: the claimed item's assignee and the actor that
+# closes it. The manifest records it for bead_state.py.
+GATE_WORKER=gate-worker
 
 export GATE_CITY="$CITY"
 
@@ -79,21 +82,50 @@ PY
 
 GATE_GUIDANCE="$GATE_LIB_DIR/migration_guidance.py"
 
+# GATE_MIGRATE_FORCE_SCOPES: comma-separated scope labels ("city",
+# "rig <name>") whose database syncs with a Dolt remote. A label holds a
+# space, so it is split on commas, once, and migrate_cmd_for and the guidance
+# rows read the same list.
+IFS=, read -ra GATE_FORCE_LABELS <<<"${GATE_MIGRATE_FORCE_SCOPES:-}"
+
 # migrate_cmd_for KIND NAME ROOT: WI-4's per-mode command for one scope
-# (migration_guidance.py command). A scope whose label ("city" or
-# "rig <name>") is in GATE_MIGRATE_FORCE_SCOPES syncs with a Dolt remote and
-# gets --force (on ONE clone only); the gate's own scopes have no remote.
+# (migration_guidance.py command). A scope whose label is in
+# GATE_FORCE_LABELS gets --force (on ONE clone only); the gate's own scopes
+# have no remote.
 migrate_cmd_for() {
-  local kind="$1" name="$2" root="$3" label=city force=()
+  local kind="$1" name="$2" root="$3" label=city force=() l
   [[ "$kind" == rig ]] && label="rig $name"
-  if [[ " ${GATE_MIGRATE_FORCE_SCOPES:-} " == *" $label "* ]]; then force=(--force); fi
+  for l in "${GATE_FORCE_LABELS[@]}"; do
+    if [[ "$l" == "$label" ]]; then force=(--force); fi
+  done
   python3 "$GATE_GUIDANCE" command --kind "$kind" --name "$name" --root "$root" --city "$CITY" "${force[@]}"
+}
+
+# guidance_rows NAME START_LOG: gc's guidance has one row per scope, each with
+# that scope's exact command (migration_guidance.py rows).
+guidance_rows() {
+  local label force_args=()
+  for label in "${GATE_FORCE_LABELS[@]}"; do force_args+=(--force "$label"); done
+  judge_step "$1" required python3 "$GATE_GUIDANCE" rows --log "$2" --city "$CITY" \
+    --scope "city:$CITY" --scope "rig:$RIG_NAME:$RIG" "${force_args[@]}"
+}
+
+# dolt_stop NAME CMD: run a `cd <store> && bd dolt stop` command. bd answering
+# "dolt server is not running" (bd 1.4.0-rc.4 exits 1 there) means the server
+# is already stopped, which gc's guidance says is fine.
+dolt_stop() {
+  local name="$1" cmd="$2"
+  run_step "$name" bash -c "$cmd"
+  if [[ "$STEP_RC" -eq 0 ]] || grep -q 'dolt server is not running' "$STEP_LOG"; then
+    record "$name" pass required "$cmd" "$STEP_LOG"
+  else
+    record "$name" fail required "$cmd: exit $STEP_RC: $(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+  fi
 }
 
 # follow_step1 SUFFIX START_LOG: run step 1 of gc's own guidance, as printed:
 # `gc stop <city>`, `gc supervisor stop`, then `cd <store> && bd dolt stop` for
-# each store bd serves itself (direct). bd answering "dolt server is not
-# running" means it is already stopped, which the guidance says is fine.
+# each store bd serves itself (direct).
 follow_step1() {
   local sfx="$1" start_log="$2" cmd i=0 cmds=()
   mapfile -t cmds < <(python3 "$GATE_GUIDANCE" step1 --log "$start_log" || true)
@@ -102,11 +134,13 @@ follow_step1() {
     bash -c "printf '%s\n' \"\$@\" | grep -q '^gc stop ' && printf '%s\n' \"\$@\" | grep -qx 'gc supervisor stop'" _ "${cmds[@]}"
   for cmd in "${cmds[@]}"; do
     i=$((i + 1))
+    if [[ "$cmd" == *"bd dolt stop" ]]; then
+      dolt_stop "guidance-step1-$sfx-$i" "$cmd"
+      continue
+    fi
     run_step "guidance-step1-$sfx-$i" bash -c "$cmd"
-    if [[ "$STEP_RC" -eq 0 ]] || { [[ "$cmd" == *"bd dolt stop" ]] && grep -q 'dolt server is not running' "$STEP_LOG"; }; then
+    if [[ "$STEP_RC" -eq 0 ]]; then
       record "guidance-step1-$sfx-$i" pass required "$cmd" "$STEP_LOG"
-    elif [[ "$cmd" == *"bd dolt stop" ]]; then
-      record "guidance-step1-$sfx-$i" fail required "$cmd: exit $STEP_RC: $(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
     else
       # gc stop / gc supervisor stop on what is already stopped: recorded.
       record "guidance-step1-$sfx-$i" info observe "$cmd: exit $STEP_RC: $(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
@@ -115,29 +149,47 @@ follow_step1() {
 }
 
 # follow_step2 SUFFIX START_LOG: take the cold copies step 2 of gc's guidance
-# prints, into the gate's own $BACKUP. Every copy must succeed and there must
-# be at least one.
+# prints, into the gate's own backup dir. Every copy must succeed, and the
+# copies must cover every store (migration_guidance.py backup-covers): each
+# scope's own data dir, or the city's for a rig that step 2 says is inside
+# the city copy and whose database really lives there. The gate's own tar
+# backup holds every store either way, so it cannot stand in for this check.
 follow_step2() {
-  local sfx="$1" start_log="$2" src name n=0
+  local sfx="$1" start_log="$2" src name
   local backup_dir="$GATE_ROOT/gc-backup-$GATE_CELL-$sfx"
   mkdir -p "$backup_dir"
   while IFS=$'\t' read -r src name; do
     [[ -n "$src" ]] || continue
-    n=$((n + 1))
     expect_ok "guidance-backup-$sfx-$name" required cp -a "$src" "$backup_dir/$name"
   done < <(python3 "$GATE_GUIDANCE" backup --log "$start_log" || true)
-  check "guidance-step2-copies-$sfx" required "step 2 printed $n cold cop(ies) into $backup_dir" test "$n" -gt 0
+  judge_step "guidance-step2-copies-every-store-$sfx" required python3 "$GATE_GUIDANCE" backup-covers \
+    --log "$start_log" --scope "city:$CITY" --scope "rig:$RIG_NAME:$RIG"
+}
+
+# copy_stores DIR: a cold copy of each store's Dolt data dir into DIR, the
+# store backup the release notes define. The city must be stopped.
+copy_stores() {
+  mkdir -p "$1"
+  expect_ok "copy-store-city" required cp -a "$CITY/.beads/dolt" "$1/city-dolt"
+  expect_ok "copy-store-rig-$RIG_NAME" required cp -a "$RIG/.beads/dolt" "$1/rig-$RIG_NAME-dolt"
+}
+
+# restore_stores DIR: put each store's Dolt data dir back from copy_stores' DIR.
+restore_stores() {
+  expect_ok "restore-store-city" required \
+    bash -c "rm -rf '$CITY/.beads/dolt' && cp -a '$1/city-dolt' '$CITY/.beads/dolt'"
+  expect_ok "restore-store-rig-$RIG_NAME" required \
+    bash -c "rm -rf '$RIG/.beads/dolt' && cp -a '$1/rig-$RIG_NAME-dolt' '$RIG/.beads/dolt'"
 }
 
 log_contains() { [[ -n "$2" ]] && grep -Fq -- "$2" "$1"; }
 
-# contains_all LOG ID...: every ID is non-empty and appears in LOG.
-contains_all() {
-  local f="$1" id
-  shift
-  for id in "$@"; do
-    [[ -n "$id" ]] && grep -Fq -- "$id" "$f" || return 1
-  done
+# bead_state NAME KIND ARGS...: the beads in the last step's bd JSON are in the
+# state ARGS want, read field by field (bead_state.py), never grepped.
+bead_state() {
+  local name="$1" kind="$2" log="$STEP_LOG"
+  shift 2
+  judge_step "$name" "$kind" python3 "$GATE_LIB_DIR/bead_state.py" --log "$log" "$@"
 }
 
 stop_city() {
@@ -215,11 +267,10 @@ work_loop() {
   check "bead-ids-returned-$sfx" "$kind" "open=$BEAD_OPEN claimed=$BEAD_CLAIMED closed=$BEAD_CLOSED rig=$BEAD_RIG" \
     test -n "$BEAD_OPEN" -a -n "$BEAD_CLAIMED" -a -n "$BEAD_CLOSED" -a -n "$BEAD_RIG"
 
-  expect_ok "bd-claim-$sfx" "$kind" gcity bd update "$BEAD_CLAIMED" --assignee=gate-worker --status=in_progress --json
+  expect_ok "bd-claim-$sfx" "$kind" gcity bd update "$BEAD_CLAIMED" --assignee="$GATE_WORKER" --status=in_progress --json
   expect_ok "bd-close-$sfx" "$kind" gcity bd close "$BEAD_CLOSED" --json
   expect_ok "bd-show-claimed-$sfx" "$kind" gcity bd show "$BEAD_CLAIMED" --json
-  check "claim-persisted-$sfx" "$kind" "show reports in_progress + gate-worker" \
-    bash -c "grep -q in_progress '$STEP_LOG' && grep -q gate-worker '$STEP_LOG'"
+  bead_state "claim-persisted-$sfx" "$kind" --want "$BEAD_CLAIMED=in_progress:$GATE_WORKER"
   if [[ "${TOPOLOGY:-}" == split ]]; then
     # gc bd refuses `ready` on a split city by design (relocated classes).
     observe "bd-ready-$sfx" gcity bd ready --json
@@ -227,8 +278,8 @@ work_loop() {
     expect_ok "bd-ready-$sfx" "$kind" gcity bd ready --json
   fi
   expect_ok "bd-list-all-$sfx" "$kind" gcity bd list --all --json
-  check "list-sees-every-city-bead-$sfx" "$kind" "list contains open/claimed/closed" \
-    contains_all "$STEP_LOG" "$BEAD_OPEN" "$BEAD_CLAIMED" "$BEAD_CLOSED"
+  bead_state "list-sees-every-city-bead-$sfx" "$kind" --want "$BEAD_OPEN=open" \
+    --want "$BEAD_CLAIMED=in_progress:$GATE_WORKER" --want "$BEAD_CLOSED=closed"
 
   MAIL_SUBJECT="gate-mail-$GATE_CELL-$sfx"
   expect_ok "mail-send-$sfx" "$kind" gcity mail send --to human -s "$MAIL_SUBJECT" -m "bridge gate body $sfx"
@@ -237,36 +288,27 @@ work_loop() {
 }
 
 write_manifest() {
-  python3 - "$MANIFEST" "$BEAD_OPEN" "$BEAD_CLAIMED" "$BEAD_CLOSED" "$BEAD_RIG" "$MAIL_SUBJECT" <<'PY'
+  python3 - "$MANIFEST" "$BEAD_OPEN" "$BEAD_CLAIMED" "$BEAD_CLOSED" "$BEAD_RIG" "$MAIL_SUBJECT" "$GATE_WORKER" <<'PY'
 import json, sys
-p, o, c, x, r, m = sys.argv[1:]
-json.dump({"open": o, "claimed": c, "closed": x, "rig": r, "mail_subject": m}, open(p, "w"), indent=2)
+p, o, c, x, r, m, w = sys.argv[1:]
+json.dump({"open": o, "claimed": c, "closed": x, "rig": r, "mail_subject": m, "worker": w},
+          open(p, "w"), indent=2)
 PY
 }
 
-# verify_manifest SUFFIX KIND: every item from the manifest reads back with its
-# state, and the store still takes writes.
+# verify_manifest SUFFIX KIND: right after a restart, every item from the
+# manifest reads back in the state the work loop left (verify_manifest_readonly
+# plus single-bead reads), and the store still takes writes.
 verify_manifest() {
-  local sfx="$1" kind="$2"
-  local o c x r m
-  o="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["open"])' "$MANIFEST")"
-  c="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["claimed"])' "$MANIFEST")"
-  x="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["closed"])' "$MANIFEST")"
-  r="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["rig"])' "$MANIFEST")"
-  m="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mail_subject"])' "$MANIFEST")"
-  expect_ok "read-list-$sfx" "$kind" gcity bd list --all --json
-  check "read-all-city-items-$sfx" "$kind" "open=$o claimed=$c closed=$x" \
-    contains_all "$STEP_LOG" "$o" "$c" "$x"
+  local sfx="$1" kind="$2" c x
+  c="$(manifest_get claimed)" x="$(manifest_get closed)"
+  verify_manifest_readonly "$sfx" "$kind"
   expect_ok "read-claimed-$sfx" "$kind" gcity bd show "$c" --json
-  check "claimed-state-intact-$sfx" "$kind" "in_progress/gate-worker" \
-    bash -c "grep -q in_progress '$STEP_LOG' && grep -q gate-worker '$STEP_LOG'"
+  bead_state "claimed-state-intact-$sfx" "$kind" --want "$c=in_progress:$GATE_WORKER"
   expect_ok "read-closed-$sfx" "$kind" gcity bd show "$x" --json
-  check "closed-state-intact-$sfx" "$kind" "closed" bash -c "grep -q closed '$STEP_LOG'"
-  expect_ok "read-rig-$sfx" "$kind" gcity bd --rig "$RIG_NAME" show "$r" --json
-  expect_ok "read-mail-$sfx" "$kind" gcity mail inbox --json
-  check "mail-intact-$sfx" "$kind" "inbox holds $m" log_contains "$STEP_LOG" "$m"
-  # Writes after the fact: close the claimed item, create a fresh one.
-  expect_ok "write-close-claimed-$sfx" "$kind" env BEADS_ACTOR=gate-worker gcity bd close "$c" --json
+  bead_state "closed-state-intact-$sfx" "$kind" --want "$x=closed"
+  # Writes after the fact: the claimant closes the claimed item; fresh items.
+  expect_ok "write-close-claimed-$sfx" "$kind" env BEADS_ACTOR="$GATE_WORKER" gcity bd close "$c" --json
   expect_ok "write-create-$sfx" "$kind" gcity bd create "gate post-$sfx" --json
   expect_ok "write-rig-create-$sfx" "$kind" gcity bd --rig "$RIG_NAME" create "gate rig post-$sfx" --json
 }
@@ -354,7 +396,7 @@ cmd_drill() {
 # then `brew upgrade beads dolt` swaps bd 1.4 and Dolt 2.6.0 underneath the
 # city together (release notes, upgrade step 2: bd 1.4 refuses Dolt < 2.6.0).
 # Dolt 2.6.0 may migrate its own storage forward-only, so once the city has
-# met it, every later phase keeps 2.6.0, the bd 1.3.4 oracles included: that
+# met it, every later phase keeps 2.6.0, the bd 1.3.4 phases included: that
 # is the Dolt a user who puts bd 1.3.4 back still has.
 cmd_upgrade() {
   setup_env
@@ -384,6 +426,11 @@ cmd_upgrade() {
   write_manifest_after_p1
   doctor_clean p1 required
   stop_city p1
+  # The backup taken before the upgrade, which the way back to bd 1.3.x
+  # restores at the end of the drill: each store, copied cold before bd 1.4
+  # first runs against the city.
+  local pre_bd14="$GATE_ROOT/pre-bd14-stores-$GATE_CELL"
+  copy_stores "$pre_bd14"
 
   # Phase 2: bd and Dolt move to 1.4 / 2.6.0 together under the city. gc must
   # explain the migration and must not perform it on its own.
@@ -408,15 +455,7 @@ cmd_upgrade() {
     "gc start exits 1 (got $(grep -Eo '\[exit [0-9]+\]' "$start_log" | tail -1)) with \`$GATE_START_REFUSAL\`" \
     bash -c "grep -q '^\[exit 1\]\$' '$start_log' && grep -Fq -- '$GATE_START_REFUSAL' '$start_log'"
   PREMIGRATION_START_LOG="$start_log"
-  local force_args=() label
-  for label in ${GATE_MIGRATE_FORCE_SCOPES:-}; do force_args+=(--force "$label"); done
-  run_step "premigration-guidance-rows" python3 "$GATE_GUIDANCE" rows --log "$start_log" --city "$CITY" \
-    --scope "city:$CITY" --scope "rig:$RIG_NAME:$RIG" "${force_args[@]}"
-  if [[ "$STEP_RC" -eq 0 ]]; then
-    record "premigration-guidance-names-every-scope" pass required "$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
-  else
-    record "premigration-guidance-names-every-scope" fail required "$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
-  fi
+  guidance_rows "premigration-guidance-names-every-scope" "$start_log"
   check "premigration-doctor-has-migration-check" observe \
     "gc doctor reports WI-4's beads-schema-migration check (a stopped store may be \"not checked\")" \
     grep -q 'beads-schema-migration' "$doctor_log"
@@ -433,17 +472,10 @@ cmd_upgrade() {
   supervisor_retries_pending p2
   stop_city p2
 
-  # Nothing was corrupted by the 1.4 exposure: bd 1.3.4 still reads every item.
-  # Dolt stays on 2.6.0: its storage migration is forward-only, so a user who
-  # puts bd 1.3.4 back keeps the Dolt the release notes moved them to.
-  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_new"
-  record "phase-2-oracle" info observe "bd $GATE_BD_CONTROL + dolt $GATE_DOLT_NEXT reads the store after the 1.4 exposure"
-  start_city oracle required
-  verify_manifest_readonly oracle required
-  stop_city oracle
-
-  # Phase 3: the documented operator migration, after a verified backup.
-  # Steps 1 and 2 are gc's own, as printed; the tar is the gate's safety net.
+  # Phase 3: the documented operator migration, after a verified backup, on
+  # the store gc printed its guidance for. bd 1.4 has opened it in phase 2,
+  # as `gc start`'s check opens every operator's store. Steps 1 and 2 are
+  # gc's own, as printed; the tar is the gate's safety net.
   use_tools "$GC_HOTFIX" "$bd_new" "$dolt_new"
   local backup="$GATE_ROOT/backup-$GATE_CELL.tgz"
   follow_step1 p3 "$PREMIGRATION_START_LOG"
@@ -476,7 +508,27 @@ cmd_upgrade() {
   gc_stop_all "$CITY"
   use_tools "$GC_HOTFIX" "$bd_new" "$dolt_new"
   observe "new-bd-reads-after-old-write" bash -c "cd '$CITY' && bd list --all --json"
-  gc_stop_all "$CITY"
+  # Nothing may still run in a store's directory when the way back restores it.
+  stop_city old-bd
+
+  # The way back to bd 1.3.x, as the v1.5.2 release notes give it: a migrated
+  # store goes back by restoring the backup taken before the upgrade, and a
+  # city bd 1.4 has opened by `bd dolt stop` with bd 1.4 in each store's
+  # directory, bd 1.3.4 back on PATH, and each store restored from a backup
+  # taken before bd 1.4 first ran (#9899). It comes last, so that phase 3
+  # migrates the store gc's refusal left. bd 1.3.4 must then read every item
+  # in the state phase 1 left; the restore drops what phase 3 and the old bd
+  # wrote. The release does not promise that bd 1.3.x reads a store bd 1.4
+  # has opened, so no phase requires it to without the restore. Dolt stays on
+  # 2.6.0, as above.
+  dolt_stop "way-back-bd-dolt-stop-city" "cd $CITY && bd dolt stop"
+  dolt_stop "way-back-bd-dolt-stop-rig-$RIG_NAME" "cd $RIG && bd dolt stop"
+  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_new"
+  restore_stores "$pre_bd14"
+  record "way-back" info observe "bd $GATE_BD_CONTROL + dolt $GATE_DOLT_NEXT over each store restored from before bd $GATE_BD_NEXT ran"
+  start_city way-back required
+  verify_manifest_readonly way-back required
+  stop_city way-back
 
   sentinel_stop_and_judge required --require-judged
   finish "upgrade drill: gc $GATE_GC_BASE_VERSION+bd $GATE_BD_CONTROL -> gc hotfix -> bd $GATE_BD_NEXT -> migrate"
@@ -573,11 +625,7 @@ cmd_upgrade_managed() {
   gc supervisor stop --wait >/dev/null 2>&1 || true
   expect_refused "gc-start-premigration" required "$GATE_START_REFUSAL" gc start "$CITY"
   local start_log="$STEP_LOG"
-  run_step "premigration-guidance-rows" python3 "$GATE_GUIDANCE" rows --log "$start_log" --city "$CITY" \
-    --scope "city:$CITY" --scope "rig:$RIG_NAME:$RIG"
-  local status=pass
-  [[ "$STEP_RC" -eq 0 ]] || status=fail
-  record "premigration-guidance-routes-through-gc-bd" "$status" required "$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+  guidance_rows "premigration-guidance-routes-through-gc-bd" "$start_log"
   gc_stop_all "$CITY"
 
   # Phase 3: gc's steps 1 and 2 as printed (the rig's database lives in the
@@ -609,7 +657,7 @@ cmd_upgrade_managed() {
 
 write_manifest_after_p1() {
   # verify_manifest closed the claimed item; the manifest's claimed item is now
-  # closed, so later phases check it as closed.
+  # closed, so later phases check it as closed (bead_state.py manifest_wants).
   python3 - "$MANIFEST" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))
@@ -620,14 +668,16 @@ PY
 
 manifest_get() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$MANIFEST" "$1"; }
 
-verify_manifest_readonly() { # SUFFIX KIND
-  local sfx="$1" kind="$2"
-  local o c x r m
-  o="$(manifest_get open)" c="$(manifest_get claimed)" x="$(manifest_get closed)" r="$(manifest_get rig)" m="$(manifest_get mail_subject)"
+# verify_manifest_readonly SUFFIX KIND: every item from the manifest reads back,
+# each bead with the status and assignee the manifest records for it
+# (bead_state.py --manifest), and the mail is still in the inbox.
+verify_manifest_readonly() {
+  local sfx="$1" kind="$2" r m
+  r="$(manifest_get rig)" m="$(manifest_get mail_subject)"
   expect_ok "read-list-$sfx" "$kind" gcity bd list --all --json
-  check "read-all-city-items-$sfx" "$kind" "open=$o claimed=$c closed=$x" \
-    contains_all "$STEP_LOG" "$o" "$c" "$x"
+  bead_state "city-items-state-intact-$sfx" "$kind" --manifest "$MANIFEST" --scope city
   expect_ok "read-rig-$sfx" "$kind" gcity bd --rig "$RIG_NAME" show "$r" --json
+  bead_state "rig-item-state-intact-$sfx" "$kind" --manifest "$MANIFEST" --scope rig
   expect_ok "read-mail-$sfx" "$kind" gcity mail inbox --json
   check "mail-intact-$sfx" "$kind" "inbox holds $m" log_contains "$STEP_LOG" "$m"
 }
@@ -637,8 +687,8 @@ verify_manifest_after_migration() { # SUFFIX KIND
   verify_manifest_readonly "$sfx" "$kind"
   local o
   o="$(manifest_get open)"
-  expect_ok "write-claim-open-$sfx" "$kind" gcity bd update "$o" --assignee=gate-worker --status=in_progress --json
-  expect_ok "write-close-open-$sfx" "$kind" env BEADS_ACTOR=gate-worker gcity bd close "$o" --json
+  expect_ok "write-claim-open-$sfx" "$kind" gcity bd update "$o" --assignee="$GATE_WORKER" --status=in_progress --json
+  expect_ok "write-close-open-$sfx" "$kind" env BEADS_ACTOR="$GATE_WORKER" gcity bd close "$o" --json
   expect_ok "write-create-$sfx" "$kind" gcity bd create "gate post-migration" --json
   expect_ok "write-rig-create-$sfx" "$kind" gcity bd --rig "$RIG_NAME" create "gate rig post-migration" --json
   expect_ok "mail-send-$sfx" "$kind" gcity mail send --to human -s "gate-mail-post-migration" -m "after migrate"
@@ -712,14 +762,18 @@ cmd_guard() {
       exit 2
       ;;
   esac
-  local label_re="${label//./\\.}"
+  # gc names the offending bd in its own sentence (WI-1 bdUnsupportedMessage).
+  # A bare version would match without it: the step log starts with the
+  # command line, whose city path holds the cell id, and the supported range
+  # itself reads "< 1.5.0".
+  local named_re="bd v${label//./\\.} is not supported"
 
   use_tools "$GC_HOTFIX" "$bad" "$dolt"
   mkdir -p "$(dirname "$CITY")"
   expect_refused "gc-init-refuses-bd-$label" required "$GATE_GUARD_REGEX" \
     gc init --skip-provider-readiness --no-start --provider claude "$CITY"
-  check "init-refusal-names-bd-$label" required "the refusal names the offending version" \
-    grep -Eq -- "$label_re" "$STEP_LOG"
+  check "init-refusal-names-bd-$label" required "the refusal says \`bd v$label is not supported\`" \
+    grep -Eq -- "$named_re" "$STEP_LOG"
   check "init-wrote-no-store" required "no .beads/metadata.json after a refused init" \
     test ! -e "$CITY/.beads/metadata.json"
   rm -rf "$CITY"
@@ -732,8 +786,8 @@ cmd_guard() {
   use_tools "$GC_HOTFIX" "$bad" "$dolt"
   gc supervisor stop --wait >/dev/null 2>&1 || true
   expect_refused "gc-start-refuses-bd-$label" required "$GATE_GUARD_REGEX" gc start "$CITY"
-  check "start-refusal-names-bd-$label" required "the refusal names the offending version" \
-    grep -Eq -- "$label_re" "$STEP_LOG"
+  check "start-refusal-names-bd-$label" required "the refusal says \`bd v$label is not supported\`" \
+    grep -Eq -- "$named_re" "$STEP_LOG"
   observe "gc-bd-list-under-bd-$label" gcity bd list --json
   observe "gc-doctor-under-bd-$label" gcity doctor --json --check-timeout 60s
   gc_stop_all "$CITY"

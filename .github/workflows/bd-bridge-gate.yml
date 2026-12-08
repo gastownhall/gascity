@@ -12,9 +12,11 @@
 #               default v1.4.0-rc.4): init/start/work loop/mail/sessions/
 #               doctor/restart per topology, with the foreign-handshake sentinel
 #   c-upgrade   v1.5.1+bd 1.3.4+Dolt 2.2.0 city -> gc hotfix -> bd 1.4 and
-#               Dolt 2.6.0 together -> guidance, no
-#               silent migration (bd 1.3.4 oracle) -> backup -> migrate -> all
-#               items readable/writable, readers and doctor clean
+#               Dolt 2.6.0 together -> guidance, no silent migration (bd 1.4
+#               reports the store below v74) -> backup -> migrate -> all
+#               items readable/writable, readers and doctor clean -> bd 1.3.4
+#               refused (D4) -> the way back: the pre-bd-1.4 copy restored,
+#               bd 1.3.4 reads every item
 #   c-upgrade-managed  ADVISORY: the gc-managed Dolt upgrade (gc v1.3.1 makes
 #               the city): guidance routes each scope through
 #               `gc bd [--rig <name>] migrate schema`, which then migrates it

@@ -36,11 +36,11 @@ SYN, ACK, PSH, FIN, RST = 0x02, 0x10, 0x08, 0x01, 0x04
 
 
 def write_pcap(path, packets):
-    """packets: list of (ts, sport, dport, flags, payload)."""
+    """packets: list of (ts, sport, dport, flags, payload[, seq])."""
     with open(path, "wb") as f:
         f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 192, 1))
-        for ts, sport, dport, flags, payload in packets:
-            frame = _eth(_ipv4(_tcp(sport, dport, flags, payload)))
+        for ts, sport, dport, flags, payload, *seq in packets:
+            frame = _eth(_ipv4(_tcp(sport, dport, flags, payload, *seq)))
             sec = int(ts)
             usec = int((ts - sec) * 1e6)
             f.write(struct.pack("<IIII", sec, usec, len(frame), len(frame)))
@@ -138,6 +138,116 @@ class SentinelTest(unittest.TestCase):
             (5.0, CONTROL_PORT, 50005, FIN | ACK, b""),
         ])
         self.assertEqual(rep["foreign"], [])
+
+    def test_reused_four_tuple_judges_each_connection(self):
+        # A plain MySQL dial the proxy closes, then a valid bd client that the
+        # kernel gives the same source port: the valid handshake must not
+        # erase the foreign connection before it is judged.
+        rep = self.judge([
+            (0.0, 50008, PROXY_PORT, SYN, b"", 100),
+            (0.0, PROXY_PORT, 50008, SYN | ACK, b""),
+            (5.0, PROXY_PORT, 50008, FIN | ACK, b""),
+            (5.0, 50008, PROXY_PORT, FIN | ACK, b""),
+            (6.0, 50008, PROXY_PORT, SYN, b"", 900),
+            (6.0, PROXY_PORT, 50008, SYN | ACK, b""),
+            (6.01, 50008, PROXY_PORT, PSH | ACK, b"BDPROXY1 " + b"a" * 64 + b"\n"),
+        ])
+        self.assertEqual(rep["counts"]["bdproxy1"], 1)
+        self.assertEqual(rep["counts"]["silent_until_server_close"], 1)
+        self.assertEqual([c["class"] for c in rep["foreign"]], ["silent_until_server_close"])
+        self.assertEqual(rep["foreign"][0]["start"], 0.0)
+
+    def test_reused_four_tuple_fails_the_cli_even_with_require_judged(self):
+        write_pcap(self.pcap, [
+            (0.0, 50009, PROXY_PORT, SYN, b"", 100),
+            (5.0, PROXY_PORT, 50009, FIN | ACK, b""),
+            (6.0, 50009, PROXY_PORT, SYN, b"", 900),
+            (6.01, 50009, PROXY_PORT, PSH | ACK, b"BDPROXY1 x\n"),
+        ])
+        write_records(self.records)
+        out = os.path.join(self.dir, "out.json")
+        self.assertEqual(hs.main(["--pcap", self.pcap, "--records", self.records, "--json", out,
+                                  "--require-judged"]), 1)
+
+    def test_new_isn_on_a_tuple_whose_close_was_not_captured_is_a_new_connection(self):
+        # tcpdump dropped the first connection's close: a SYN with a new ISN
+        # still starts a new connection, so the silent one is reported on its
+        # own instead of borrowing the later BDPROXY1 handshake.
+        rep = self.judge([
+            (0.0, 50010, PROXY_PORT, SYN, b"", 100),
+            (6.0, 50010, PROXY_PORT, SYN, b"", 900),
+            (6.01, 50010, PROXY_PORT, PSH | ACK, b"BDPROXY1 x\n"),
+        ])
+        self.assertEqual(rep["counts"]["bdproxy1"], 1)
+        self.assertEqual(rep["counts"]["open"], 1)
+
+    def test_data_after_a_missed_close_cannot_hide_a_foreign_payload(self):
+        rep = self.judge([
+            (0.0, 50011, PROXY_PORT, SYN, b"", 100),
+            (0.01, 50011, PROXY_PORT, PSH | ACK, b"BDPROXY1 x\n"),
+            (6.0, 50011, PROXY_PORT, SYN, b"", 100),
+            (6.01, 50011, PROXY_PORT, PSH | ACK, b"\x20\x00\x00\x01\x85\xa6"),
+        ])
+        self.assertEqual(rep["counts"]["bdproxy1"], 1)
+        self.assertEqual([c["class"] for c in rep["foreign"]], ["foreign_payload"])
+
+    def test_retransmitted_syn_is_the_same_connection(self):
+        rep = self.judge([
+            (0.0, 50012, PROXY_PORT, SYN, b"", 100),
+            (1.0, 50012, PROXY_PORT, SYN, b"", 100),
+            (1.0, PROXY_PORT, 50012, SYN | ACK, b""),
+            (1.01, 50012, PROXY_PORT, PSH | ACK, b"BDPROXY1 x\n"),
+        ])
+        self.assertEqual(rep["counts"], {"bdproxy1": 1, "foreign_payload": 0, "silent_until_server_close": 0,
+                                         "silent_until_client_gave_up": 0, "tcp_probe": 0, "refused": 0,
+                                         "open": 0})
+
+    def test_refused_syn_is_reported_not_failed(self):
+        # A dial of a judged port nothing listens on any more (its proxy has
+        # stopped): the kernel answers the SYN with RST|ACK and no SYN-ACK.
+        # No connection was made, so nothing waited for a greeting.
+        rep = self.judge([
+            (0.0, 50013, PROXY_PORT, SYN, b""),
+            (0.0, PROXY_PORT, 50013, RST | ACK, b""),
+        ])
+        self.assertEqual(rep["foreign"], [])
+        self.assertEqual(rep["counts"]["refused"], 1)
+
+    def test_valid_handshake_then_refused_syn_on_the_same_port_passes_the_cli(self):
+        write_pcap(self.pcap, [
+            (0.0, 50014, PROXY_PORT, SYN, b""),
+            (0.0, PROXY_PORT, 50014, SYN | ACK, b""),
+            (0.01, 50014, PROXY_PORT, PSH | ACK, b"BDPROXY1 " + b"a" * 64 + b"\n"),
+            (0.02, 50014, PROXY_PORT, FIN | ACK, b""),
+            (0.02, PROXY_PORT, 50014, FIN | ACK, b""),
+            (9.0, 50015, PROXY_PORT, SYN, b""),
+            (9.0, PROXY_PORT, 50015, RST | ACK, b""),
+        ])
+        write_records(self.records)
+        out = os.path.join(self.dir, "out.json")
+        self.assertEqual(hs.main(["--pcap", self.pcap, "--records", self.records, "--json", out,
+                                  "--require-judged"]), 0)
+        with open(out) as f:
+            counts = json.load(f)["counts"]
+        self.assertEqual((counts["bdproxy1"], counts["refused"]), (1, 1))
+
+    def test_server_reset_after_its_syn_ack_is_foreign(self):
+        # The proxy accepted the dial, so a silent client was waiting for a
+        # greeting however the connection ended.
+        rep = self.judge([
+            (0.0, 50016, PROXY_PORT, SYN, b""),
+            (0.0, PROXY_PORT, 50016, SYN | ACK, b""),
+            (5.0, PROXY_PORT, 50016, RST | ACK, b""),
+        ])
+        self.assertEqual([c["class"] for c in rep["foreign"]], ["silent_until_server_close"])
+
+    def test_server_reset_without_the_clients_syn_is_foreign(self):
+        # Without the client's SYN in the capture, a RST does not show that
+        # the dial was refused.
+        rep = self.judge([
+            (5.0, PROXY_PORT, 50017, RST | ACK, b""),
+        ])
+        self.assertEqual([c["class"] for c in rep["foreign"]], ["silent_until_server_close"])
 
     def test_main_exit_codes(self):
         write_pcap(self.pcap, [

@@ -176,6 +176,88 @@ class StepsTest(unittest.TestCase):
         self.assertEqual(mg.main(["backup", "--log", log]), 1)
 
 
+class BackupCoverageTest(unittest.TestCase):
+    """Step 2 must copy every store, not merely print some copy."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.city = os.path.join(self.dir, "city")
+        self.rig = os.path.join(self.dir, "gaterig")
+        self.scopes = [mg.parse_scope(f"city:{self.city}"), mg.parse_scope(f"rig:gaterig:{self.rig}")]
+
+    def steps(self, template):
+        return template.replace("/w/city", self.city).replace("/w/gaterig", self.rig)
+
+    def shared_rig_database(self, inside_city):
+        """A rig whose metadata names database gr, kept inside the city's
+        data dir (gc's legacy managed server) or in its own."""
+        scope(self.city, "server", auto_start_false=True)
+        scope(self.rig, "server", auto_start_false=True)
+        with open(os.path.join(self.rig, ".beads", "metadata.json"), "w") as f:
+            json.dump({"dolt_mode": "server", "dolt_database": "gr"}, f)
+        home = self.city if inside_city else self.rig
+        os.makedirs(os.path.join(home, ".beads", "dolt", "gr", ".dolt"))
+
+    def test_proxied_steps_copy_every_store(self):
+        self.assertEqual(mg.missing_backups(self.steps(START_LOG), self.scopes), [])
+
+    def test_a_dropped_rig_copy_is_reported(self):
+        text = "\n".join(l for l in self.steps(START_LOG).splitlines() if "rig-gaterig-dolt" not in l)
+        miss = mg.missing_backups(text, self.scopes)
+        self.assertEqual(len(miss), 1)
+        self.assertIn("rig gaterig", miss[0])
+        self.assertIn(os.path.join(self.rig, ".beads", "dolt"), miss[0])
+
+    def test_a_dropped_city_copy_is_reported(self):
+        text = "\n".join(l for l in self.steps(START_LOG).splitlines() if '"$BACKUP/city-dolt"' not in l)
+        miss = mg.missing_backups(text, self.scopes)
+        self.assertEqual(len(miss), 1)
+        self.assertIn("city", miss[0])
+
+    def test_a_copy_outside_step_2_does_not_count(self):
+        lines = [l for l in self.steps(START_LOG).splitlines() if "rig-gaterig-dolt" not in l]
+        lines.append(f'       cp -a {self.rig}/.beads/dolt "$BACKUP/rig-gaterig-dolt"')
+        self.assertEqual(len(mg.missing_backups("\n".join(lines), self.scopes)), 1)
+
+    def test_a_rig_inside_the_city_data_dir_is_covered_by_the_city_copy(self):
+        self.shared_rig_database(inside_city=True)
+        self.assertEqual(mg.missing_backups(self.steps(SHARED_DATA_DIR_STEPS), self.scopes), [])
+
+    def test_a_shared_claim_for_a_rig_with_its_own_store_is_reported(self):
+        self.shared_rig_database(inside_city=False)
+        miss = mg.missing_backups(self.steps(SHARED_DATA_DIR_STEPS), self.scopes)
+        self.assertEqual(len(miss), 1)
+        self.assertIn("rig gaterig", miss[0])
+
+    def test_a_rig_inside_the_city_data_dir_still_needs_the_city_copy(self):
+        self.shared_rig_database(inside_city=True)
+        text = "\n".join(l for l in self.steps(SHARED_DATA_DIR_STEPS).splitlines() if "cp -a" not in l)
+        self.assertEqual(len(mg.missing_backups(text, self.scopes)), 2)
+
+    def test_data_dir_follows_metadata_dolt_data_dir(self):
+        scope(self.city, "proxied-server")
+        self.assertEqual(mg.data_dir(self.city), os.path.join(self.city, ".beads", "dolt"))
+        meta = os.path.join(self.city, ".beads", "metadata.json")
+        with open(meta, "w") as f:
+            json.dump({"dolt_mode": "proxied-server", "dolt_data_dir": "data"}, f)
+        self.assertEqual(mg.data_dir(self.city), os.path.join(self.city, ".beads", "data"))
+        with open(meta, "w") as f:
+            json.dump({"dolt_mode": "proxied-server", "dolt_data_dir": "/srv/dolt"}, f)
+        self.assertEqual(mg.data_dir(self.city), "/srv/dolt")
+
+    def test_backup_covers_exit_codes(self):
+        log = os.path.join(self.dir, "start.log")
+        args = ["backup-covers", "--log", log, "--scope", f"city:{self.city}", "--scope", f"rig:gaterig:{self.rig}"]
+        with open(log, "w") as f:
+            f.write(self.steps(START_LOG))
+        self.assertEqual(mg.main(args), 0)
+        with open(log, "w") as f:
+            f.write("\n".join(l for l in self.steps(START_LOG).splitlines() if "rig-gaterig-dolt" not in l))
+        self.assertEqual(mg.main(args), 1)
+
+
 class ViaGCTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
