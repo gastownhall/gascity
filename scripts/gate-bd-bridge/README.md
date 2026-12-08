@@ -63,7 +63,8 @@ The upgrade drill (`c-upgrade`) runs these phases:
    forward-only, so 2.6.0 is the Dolt a user who puts bd 1.3.4 back still has.
 4. Before any migration, require (WI-4, #9890):
    - `gc start` exits 1 and prints
-     `gc start: refusing to start: bd would refuse the beads stores listed above`;
+     `gc start: refusing to start: the beads stores listed above need the operator first`
+     (#9899's wording, `GATE_START_REFUSAL`);
    - one guidance row per scope, `city  <path>   schema vN -> vM   <command>`
      and `rig gaterig  <path>   schema vN -> vM   <command>`, with the exact
      per-mode command below;
@@ -71,7 +72,12 @@ The upgrade drill (`c-upgrade`) runs these phases:
    - once registered, the supervisor logs `beads store migration pending`,
      re-checks within about 60s and never logs a STRUCTURAL park;
    - bd 1.3.4 still reads every item.
-5. Take a verified tar backup.
+5. Follow steps 1 and 2 of gc's guidance exactly as printed
+   (`migration_guidance.py step1` / `backup`). Step 1 is `gc stop <city>`,
+   `gc supervisor stop`, and `cd <store> && bd dolt stop` for each store bd
+   serves itself (direct). bd's "dolt server is not running" counts as
+   stopped. Step 2's `cp -a` cold copies must all succeed. Then take the
+   gate's own verified tar backup as a safety net.
 6. Run each scope's migrate command with the city stopped, or `GATE_MIGRATE_CMD`.
 7. Require that every item reads and writes, readers work and doctor is clean.
 8. Put bd 1.3.4 back (Dolt 2.6.0 kept) and require that `gc start` refuses
@@ -82,8 +88,11 @@ The upgrade drill (`c-upgrade`) runs these phases:
 (`dolt_mode: server`, `dolt.auto-start: false`), which only a pre-journal gc
 creates. gc v1.3.1 makes the city and the gc build adds the rig, as the
 acceptance suite's M5 shape does. Under bd 1.4, `gc start` must refuse and
-route both scopes through `gc bd [--rig <name>] migrate schema`. Those commands
-then migrate the scopes and every item must read and write back. The cell is
+route both scopes through `gc bd [--rig <name>] migrate schema`. Step 2 must
+back the rig up inside the city's data dir copy (`(rig gaterig's database is
+inside the city copy ...)`, no copy of the rig's own `.beads/dolt`). The drill
+follows steps 1 and 2 as printed, the `gc bd` commands migrate the scopes, and
+every item must read and write back. The cell is
 advisory until its legacy fixture has a green run.
 
 The per-mode migrate command (`migration_guidance.py command`, the same one the

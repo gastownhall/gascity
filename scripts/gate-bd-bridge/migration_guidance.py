@@ -22,6 +22,8 @@ Subcommands:
   command --kind city|rig [--name N] --root R --city C [--force]
   rows --log START_LOG --city C --scope city:ROOT --scope rig:NAME:ROOT [--force LABEL]...
   supervisor --log SUPERVISOR_LOG
+  step1 --log START_LOG    print step 1's commands, one per line (exit 1 if none)
+  backup --log START_LOG   print step 2's copies as "SRC<TAB>NAME" (exit 1 if none)
   via-gc --root R      exit 0 when R is a gc-managed Dolt scope (via_gc), else 1
 """
 
@@ -34,7 +36,7 @@ from dataclasses import dataclass
 from typing import Callable, List
 
 MIGRATE = "bd migrate schema"
-REFUSAL = "gc start: refusing to start: bd would refuse the beads stores listed above"
+REFUSAL = "gc start: refusing to start: the beads stores listed above need the operator first"
 
 
 def _dolt_mode(root):
@@ -68,6 +70,52 @@ def command(kind, name, root, city, force=False):
     if kind == "rig":
         return f"cd {city} && gc bd --rig {name} {verb[len('bd '):]}"
     return f"cd {city} && gc {verb}"
+
+
+def _step(text, n):
+    """The lines of numbered step n of gc's guidance (after its "  n. " line)."""
+    lines, out, inside = text.splitlines(), [], False
+    for line in lines:
+        if re.match(rf"^  {n}\. ", line):
+            inside = True
+            out.append(line)
+            continue
+        if inside and re.match(r"^  \d+\. ", line):
+            break
+        if inside:
+            out.append(line)
+    return out
+
+
+_GC_STOP = re.compile(r"^  1\. (gc stop \S.*?)\s*$")
+_BD_DOLT_STOP = re.compile(r"^ {7}(cd \S.* && bd dolt stop)\s*$")
+
+
+def step1_commands(text):
+    """Step 1 as commands: `gc stop <city>`, `gc supervisor stop` when the
+    guidance names it, then each bd-served store's `cd <root> && bd dolt stop`."""
+    cmds = []
+    for line in _step(text, 1):
+        m = _GC_STOP.match(line) or _BD_DOLT_STOP.match(line)
+        if m:
+            cmds.append(m.group(1))
+        elif "`gc supervisor stop`" in line:
+            cmds.append("gc supervisor stop")
+    return cmds
+
+
+_CP = re.compile(r'^ {7}cp -a (\S.*?) "\$BACKUP/([^"]+)"\s*$')
+_SHARED = re.compile(r"^ {7}\(rig (\S+)'s database is inside the city copy")
+
+
+def backup_copies(text):
+    """Step 2's cold copies as (source, name under $BACKUP)."""
+    return [m.groups() for m in map(_CP.match, _step(text, 2)) if m]
+
+
+def shared_data_dir_rigs(text):
+    """Rigs step 2 says are backed up inside the city's Dolt data dir copy."""
+    return [m.group(1) for m in map(_SHARED.match, _step(text, 2)) if m]
 
 
 @dataclass
@@ -144,7 +192,19 @@ def main(argv):
     s.add_argument("--log", required=True)
     v = sub.add_parser("via-gc")
     v.add_argument("--root", required=True)
+    for name in ("step1", "backup"):
+        sub.add_parser(name).add_argument("--log", required=True)
     a = p.parse_args(argv)
+
+    if a.cmd in ("step1", "backup"):
+        text = open(a.log, errors="replace").read()
+        if a.cmd == "step1":
+            out = step1_commands(text)
+        else:
+            out = [f"{src}\t{name}" for src, name in backup_copies(text)]
+        for line in out:
+            print(line)
+        return 0 if out else 1
 
     if a.cmd == "via-gc":
         ok = via_gc(a.root)

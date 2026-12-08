@@ -6,7 +6,8 @@ import unittest
 import migration_guidance as mg
 
 # The gc start text for a proxied city with one proxied rig, as WI-4 (#9890)
-# renders it (TestRenderMigrationGuidanceGolden's layout, gate paths).
+# renders it after #9899 (TestRenderMigrationGuidanceGolden's
+# wantMigrationGuidanceGolden, gate paths), then gc start's refusal line.
 START_LOG = """$ gc start /w/city
 gc: bd 1.4.0-rc.4 is installed, and these beads stores still use the bd 1.3 schema.
 bd 1.4 refuses every read and write on them until each one is migrated:
@@ -14,13 +15,55 @@ bd 1.4 refuses every read and write on them until each one is migrated:
   city  /w/city   schema v66 -> v74   cd /w/city && bd migrate schema
   rig gaterig  /w/gaterig   schema v66 -> v74   cd /w/gaterig && bd migrate schema
 
-The migration is ONE-WAY: afterwards bd 1.3.x, and Gas City releases before 1.5.2,
-cannot use these stores.
+The migration is ONE-WAY. Never use bd 1.3.x, or a Gas City release before 1.5.2,
+on a migrated store: going back means restoring the backup from step 2. Gas City
+1.5.2 supports migrated stores (it uses the bd CLI for them).
 
   1. gc stop /w/city
-gc start: refusing to start: bd would refuse the beads stores listed above
+     If a supervisor manages the city, also run `gc supervisor stop` (it stops every city it manages).
+  2. Back up every store listed while the city is stopped (a cold copy, outside .beads/):
+       BACKUP="$HOME/gc-beads-backup-$(date +%Y%m%d-%H%M%S)" && mkdir -p "$BACKUP"
+       cp -a /w/city/.beads/dolt "$BACKUP/city-dolt"
+       cp -a /w/gaterig/.beads/dolt "$BACKUP/rig-gaterig-dolt"
+  3. Run each store's command shown above. Do not set BD_IGNORE_SCHEMA_SKEW or
+     BD_ALLOW_MIGRATE, and migrate every store listed before starting the city.
+  4. gc start /w/city
+
+To stay on bd 1.3.x instead: do not run bd 1.4, or gc start with bd 1.4
+installed, against this city at all. bd 1.3.x may refuse a store that any bd
+1.4.x has opened, this check included. If that has happened: run `bd dolt stop`
+with bd 1.4 in each store's directory, install bd 1.3.4, and restore each store
+from a backup taken before bd 1.4 first ran.
+gc start: refusing to start: the beads stores listed above need the operator first
 
 [exit 1]
+"""
+
+# Step 1 for bd-served stores (`--beads-transport direct`), as
+# TestMigrationGuidanceStopsBdServedStoresBeforeTheBackup renders it.
+BD_SERVED_STEPS = """  1. gc stop /w/city
+     If a supervisor manages the city, also run `gc supervisor stop` (it stops every city it manages).
+     `gc stop` can leave running the Dolt server bd runs for each of these stores; stop it
+     ("dolt server is not running" from bd means it is already stopped):
+       cd /w/city && bd dolt stop
+       cd /w/rigs/rig3 && bd dolt stop
+     Make sure no dolt sql-server is still running for these stores before copying.
+  2. Back up every store listed while the city is stopped (a cold copy, outside .beads/):
+       BACKUP="$HOME/gc-beads-backup-$(date +%Y%m%d-%H%M%S)" && mkdir -p "$BACKUP"
+       cp -a /w/city/.beads/dolt "$BACKUP/city-dolt"
+       cp -a /w/rigs/rig3/.beads/dolt "$BACKUP/rig-rig3-dolt"
+  3. Run each store's command shown above.
+"""
+
+# Step 2 for a rig on gc's legacy managed server
+# (TestMigrationGuidanceBacksUpASharedCityDataDirOnce).
+SHARED_DATA_DIR_STEPS = """  1. gc stop /w/city
+     If a supervisor manages the city, also run `gc supervisor stop` (it stops every city it manages).
+  2. Back up every store listed while the city is stopped (a cold copy, outside .beads/):
+       BACKUP="$HOME/gc-beads-backup-$(date +%Y%m%d-%H%M%S)" && mkdir -p "$BACKUP"
+       cp -a /w/city/.beads/dolt "$BACKUP/city-dolt"
+       (rig gaterig's database is inside the city copy: gc's managed Dolt server keeps it there)
+  3. Run each store's command shown above.
 """
 
 
@@ -86,6 +129,51 @@ class CommandTest(unittest.TestCase):
             scope(os.path.join(d, "c"), mode)
             cmd = mg.command("city", "", os.path.join(d, "c"), os.path.join(d, "c"))
             self.assertTrue(cmd.endswith("migrate schema"), cmd)
+
+
+class StepsTest(unittest.TestCase):
+    def test_refusal_is_9899s_line(self):
+        self.assertEqual(mg.REFUSAL, "gc start: refusing to start: the beads stores listed above need the operator first")
+        self.assertIn(mg.REFUSAL, START_LOG)
+        self.assertNotIn("bd would refuse", START_LOG)
+
+    def test_lib_sh_refusal_matches(self):
+        lib = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib.sh")).read()
+        self.assertIn(': "${GATE_START_REFUSAL:=' + mg.REFUSAL + '}"', lib)
+
+    def test_step1_proxied_is_gc_stop_and_supervisor_stop(self):
+        self.assertEqual(mg.step1_commands(START_LOG),
+                         ["gc stop /w/city", "gc supervisor stop"])
+
+    def test_step1_stops_each_bd_served_store(self):
+        self.assertEqual(mg.step1_commands(BD_SERVED_STEPS),
+                         ["gc stop /w/city", "gc supervisor stop",
+                          "cd /w/city && bd dolt stop", "cd /w/rigs/rig3 && bd dolt stop"])
+
+    def test_step1_without_supervisor_line_is_incomplete(self):
+        text = "\n".join(l for l in START_LOG.splitlines() if "gc supervisor stop" not in l)
+        self.assertEqual(mg.step1_commands(text), ["gc stop /w/city"])
+
+    def test_step2_backup_copies(self):
+        self.assertEqual(mg.backup_copies(START_LOG), [
+            ("/w/city/.beads/dolt", "city-dolt"), ("/w/gaterig/.beads/dolt", "rig-gaterig-dolt")])
+        self.assertEqual(mg.shared_data_dir_rigs(START_LOG), [])
+
+    def test_step2_shared_city_data_dir(self):
+        self.assertEqual(mg.backup_copies(SHARED_DATA_DIR_STEPS), [("/w/city/.beads/dolt", "city-dolt")])
+        self.assertEqual(mg.shared_data_dir_rigs(SHARED_DATA_DIR_STEPS), ["gaterig"])
+
+    def test_steps_main_prints_one_command_per_line(self):
+        d = tempfile.mkdtemp()
+        log = os.path.join(d, "start.log")
+        with open(log, "w") as f:
+            f.write(BD_SERVED_STEPS)
+        self.assertEqual(mg.main(["step1", "--log", log]), 0)
+        self.assertEqual(mg.main(["backup", "--log", log]), 0)
+        with open(log, "w") as f:
+            f.write("no guidance here\n")
+        self.assertEqual(mg.main(["step1", "--log", log]), 1)
+        self.assertEqual(mg.main(["backup", "--log", log]), 1)
 
 
 class ViaGCTest(unittest.TestCase):

@@ -90,6 +90,45 @@ migrate_cmd_for() {
   python3 "$GATE_GUIDANCE" command --kind "$kind" --name "$name" --root "$root" --city "$CITY" "${force[@]}"
 }
 
+# follow_step1 SUFFIX START_LOG: run step 1 of gc's own guidance, as printed:
+# `gc stop <city>`, `gc supervisor stop`, then `cd <store> && bd dolt stop` for
+# each store bd serves itself (direct). bd answering "dolt server is not
+# running" means it is already stopped, which the guidance says is fine.
+follow_step1() {
+  local sfx="$1" start_log="$2" cmd i=0 cmds=()
+  mapfile -t cmds < <(python3 "$GATE_GUIDANCE" step1 --log "$start_log" || true)
+  check "guidance-step1-stops-city-and-supervisor-$sfx" required \
+    "step 1 is: $(printf '%s; ' "${cmds[@]}")" \
+    bash -c "printf '%s\n' \"\$@\" | grep -q '^gc stop ' && printf '%s\n' \"\$@\" | grep -qx 'gc supervisor stop'" _ "${cmds[@]}"
+  for cmd in "${cmds[@]}"; do
+    i=$((i + 1))
+    run_step "guidance-step1-$sfx-$i" bash -c "$cmd"
+    if [[ "$STEP_RC" -eq 0 ]] || { [[ "$cmd" == *"bd dolt stop" ]] && grep -q 'dolt server is not running' "$STEP_LOG"; }; then
+      record "guidance-step1-$sfx-$i" pass required "$cmd" "$STEP_LOG"
+    elif [[ "$cmd" == *"bd dolt stop" ]]; then
+      record "guidance-step1-$sfx-$i" fail required "$cmd: exit $STEP_RC: $(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+    else
+      # gc stop / gc supervisor stop on what is already stopped: recorded.
+      record "guidance-step1-$sfx-$i" info observe "$cmd: exit $STEP_RC: $(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+    fi
+  done
+}
+
+# follow_step2 SUFFIX START_LOG: take the cold copies step 2 of gc's guidance
+# prints, into the gate's own $BACKUP. Every copy must succeed and there must
+# be at least one.
+follow_step2() {
+  local sfx="$1" start_log="$2" src name n=0
+  local backup_dir="$GATE_ROOT/gc-backup-$GATE_CELL-$sfx"
+  mkdir -p "$backup_dir"
+  while IFS=$'\t' read -r src name; do
+    [[ -n "$src" ]] || continue
+    n=$((n + 1))
+    expect_ok "guidance-backup-$sfx-$name" required cp -a "$src" "$backup_dir/$name"
+  done < <(python3 "$GATE_GUIDANCE" backup --log "$start_log" || true)
+  check "guidance-step2-copies-$sfx" required "step 2 printed $n cold cop(ies) into $backup_dir" test "$n" -gt 0
+}
+
 log_contains() { [[ -n "$2" ]] && grep -Fq -- "$2" "$1"; }
 
 # contains_all LOG ID...: every ID is non-empty and appears in LOG.
@@ -366,8 +405,9 @@ cmd_upgrade() {
   # WI-4: gc start exits 1 with its refusal line, after one row per scope
   # (label, path, schema transition, the exact per-mode command).
   check "premigration-start-refuses" required \
-    "gc start exits 1 (got $(grep -Eo '\[exit [0-9]+\]' "$start_log" | tail -1)) with \`gc start: refusing to start: bd would refuse the beads stores listed above\`" \
-    bash -c "grep -q '^\[exit 1\]\$' '$start_log' && grep -Fq 'gc start: refusing to start: bd would refuse the beads stores listed above' '$start_log'"
+    "gc start exits 1 (got $(grep -Eo '\[exit [0-9]+\]' "$start_log" | tail -1)) with \`$GATE_START_REFUSAL\`" \
+    bash -c "grep -q '^\[exit 1\]\$' '$start_log' && grep -Fq -- '$GATE_START_REFUSAL' '$start_log'"
+  PREMIGRATION_START_LOG="$start_log"
   local force_args=() label
   for label in ${GATE_MIGRATE_FORCE_SCOPES:-}; do force_args+=(--force "$label"); done
   run_step "premigration-guidance-rows" python3 "$GATE_GUIDANCE" rows --log "$start_log" --city "$CITY" \
@@ -403,8 +443,11 @@ cmd_upgrade() {
   stop_city oracle
 
   # Phase 3: the documented operator migration, after a verified backup.
+  # Steps 1 and 2 are gc's own, as printed; the tar is the gate's safety net.
   use_tools "$GC_HOTFIX" "$bd_new" "$dolt_new"
   local backup="$GATE_ROOT/backup-$GATE_CELL.tgz"
+  follow_step1 p3 "$PREMIGRATION_START_LOG"
+  follow_step2 p3 "$PREMIGRATION_START_LOG"
   gc_stop_all "$CITY"
   expect_ok "backup-city-and-rig" required tar -C "$GATE_ROOT/w-$GATE_CELL" -czf "$backup" city gaterig
   expect_ok "verify-backup" required bash -c "tar -tzf '$backup' | grep -q 'city/.beads/metadata.json' && tar -tzf '$backup' | grep -q 'gaterig/.beads/metadata.json'"
@@ -528,17 +571,25 @@ cmd_upgrade_managed() {
   use_tools "$GC_HOTFIX" "$bd_new" "$dolt_new"
   record "phase-2" info observe "gc hotfix + bd $GATE_BD_NEXT + dolt $GATE_DOLT_NEXT, before migration"
   gc supervisor stop --wait >/dev/null 2>&1 || true
-  expect_refused "gc-start-premigration" required \
-    'gc start: refusing to start: bd would refuse the beads stores listed above' gc start "$CITY"
-  run_step "premigration-guidance-rows" python3 "$GATE_GUIDANCE" rows --log "$STEP_LOG" --city "$CITY" \
+  expect_refused "gc-start-premigration" required "$GATE_START_REFUSAL" gc start "$CITY"
+  local start_log="$STEP_LOG"
+  run_step "premigration-guidance-rows" python3 "$GATE_GUIDANCE" rows --log "$start_log" --city "$CITY" \
     --scope "city:$CITY" --scope "rig:$RIG_NAME:$RIG"
   local status=pass
   [[ "$STEP_RC" -eq 0 ]] || status=fail
   record "premigration-guidance-routes-through-gc-bd" "$status" required "$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
   gc_stop_all "$CITY"
 
-  # Phase 3: backup, then `gc bd migrate schema` / `gc bd --rig <name> migrate
-  # schema` from the city, with the city stopped.
+  # Phase 3: gc's steps 1 and 2 as printed (the rig's database lives in the
+  # city's data dir on gc's managed server, so step 2 copies the city's only),
+  # then `gc bd migrate schema` / `gc bd --rig <name> migrate schema` from the
+  # city, with the city stopped.
+  check "guidance-backs-up-rig-inside-city-copy" required \
+    "step 2 says rig $RIG_NAME's database is inside the city copy and copies no $RIG/.beads/dolt" \
+    bash -c "grep -Fq \"(rig $RIG_NAME's database is inside the city copy\" '$start_log' && ! grep -Fq 'cp -a $RIG/.beads/dolt' '$start_log'"
+  follow_step1 p3 "$start_log"
+  follow_step2 p3 "$start_log"
+  gc_stop_all "$CITY"
   local backup="$GATE_ROOT/backup-$GATE_CELL.tgz"
   expect_ok "backup-city-and-rig" required tar -C "$GATE_ROOT/w-$GATE_CELL" -czf "$backup" city gaterig
   local city_cmd rig_cmd
