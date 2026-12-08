@@ -16,8 +16,14 @@ import (
 // real CityRuntime.buildDesiredState emission site: while a hidden routed step
 // stands, each fresh build records one event and keeps the pool at zero
 // desired sessions; once the step closes, the next build records nothing.
+//
+// The city is split: every infrastructure class lives in one binding, and the
+// step is filed there, where the build's routed-work read (the runtime plane's
+// legs, which on a split city are the bindings) finds it in either test mode.
+// Under the split-strict gate a step filed in a bare work store would sit on
+// the work side of the gate's projection, out of that read's sight.
 func TestCityRuntimeBuildDesiredStateRecordsRoutedWorkUncountedEvents(t *testing.T) {
-	store := beads.NewMemStore()
+	binding := beads.NewMemStore()
 	cityPath := t.TempDir()
 	rec := &capturingRecorder{}
 	cr := &CityRuntime{
@@ -25,7 +31,8 @@ func TestCityRuntimeBuildDesiredStateRecordsRoutedWorkUncountedEvents(t *testing
 		cityPath:            cityPath,
 		cfg:                 uncountedTestConfig(),
 		sp:                  runtime.NewFake(),
-		standaloneCityStore: store,
+		standaloneCityStore: beads.NewMemStore(),
+		storageRoutes:       splitRoutes(binding),
 		rec:                 rec,
 		stderr:              io.Discard,
 		buildFnWithSessionBeads: func(c *config.City, sp runtime.Provider, s beads.Store, rigs map[string]beads.Store, _ *sessionBeadSnapshot, tr *sessionReconcilerTraceCycle) DesiredStateResult {
@@ -36,7 +43,7 @@ func TestCityRuntimeBuildDesiredStateRecordsRoutedWorkUncountedEvents(t *testing
 			return buildDesiredStateWithSessionBeads("test-city", cityPath, time.Now().UTC(), c, sp, s, rigs, snapshot, tr, io.Discard)
 		},
 	}
-	step, err := store.Create(beads.Bead{
+	step, err := binding.Create(beads.Bead{
 		Title:    "hidden step work",
 		Type:     "step",
 		Status:   "open",
@@ -69,7 +76,7 @@ func TestCityRuntimeBuildDesiredStateRecordsRoutedWorkUncountedEvents(t *testing
 		}
 	}
 
-	if err := store.Close(step.ID); err != nil {
+	if err := binding.Close(step.ID); err != nil {
 		t.Fatalf("close step bead: %v", err)
 	}
 	result := cr.buildDesiredState(nil, nil)

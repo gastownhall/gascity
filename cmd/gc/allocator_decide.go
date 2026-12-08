@@ -159,8 +159,9 @@ type allocDecision struct {
 	// with more than one open row (C2.13). OBS1 surfaces them.
 	Alerts []string
 	// RoutedWorkUncountedGaps are the pools at zero desired sessions whose
-	// routed work the demand could not see (routedWorkUncountedGaps), one
-	// agent.routed_work_uncounted event each.
+	// routed work the demand could not see (routedWorkUncountedGaps). The
+	// planner records them as agent.routed_work_uncounted events on change
+	// and at most once a patrol (observeRoutedWorkUncounted).
 	RoutedWorkUncountedGaps []RoutedWorkUncountedGap
 }
 

@@ -15,7 +15,8 @@ type RoutedWorkUncountedPayload struct {
 	// OutsideProbeLegs counts Ready-visible rows in a store none of the
 	// template's default-probe legs read.
 	OutsideProbeLegs int `json:"outside_probe_legs"`
-	// SampleBeadID is the first counted row in collection order.
+	// SampleBeadID is the counted row with the least store ref, then bead
+	// ID, so the same rows always name the same sample.
 	SampleBeadID string `json:"sample_bead_id,omitempty"`
 	// SampleBeadType is the sample row's bead type.
 	SampleBeadType string `json:"sample_bead_type,omitempty"`

@@ -8,12 +8,16 @@ import (
 )
 
 // emitRoutedWorkUncountedEvents records one agent.routed_work_uncounted event
-// per gap a fresh desired-state build found. A nil recorder records none.
+// per gap a fresh legacy desired-state build found. A nil recorder records
+// none.
 //
-// One event per template per build: the event is level-triggered, re-emitted
-// while the routed work stays invisible and silent once it is not, so it
-// needs no cross-build state. Whether consecutive events are an alarm is the
-// consumer's call (an event-gated order or an agent's prompt).
+// One event per template per fresh build, as control.dispatcher_scope_gap:
+// legacy reuses its build across stable patrol ticks (loadDemandSnapshot), so
+// the event repeats while the routed work stays invisible and stops once it
+// is not, with no cross-build state. The v2 planner, whose passes come
+// seconds apart, paces its own records (observeRoutedWorkUncounted). Whether
+// consecutive events are an alarm is the consumer's call (an event-gated
+// order or an agent's prompt).
 func emitRoutedWorkUncountedEvents(rec events.Recorder, gaps []RoutedWorkUncountedGap, now time.Time) {
 	if rec == nil {
 		return

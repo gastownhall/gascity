@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"slices"
 	"testing"
@@ -46,7 +47,7 @@ func TestRoutedWorkUncountedGaps_HiddenStepAtZeroPool(t *testing.T) {
 		UnassignedRoutedRefs: []string{"city:test-city"},
 		DefaultProbeRefs:     workerProbeRefs("city"),
 	}
-	got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{})
+	got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{}, false)
 	want := []RoutedWorkUncountedGap{{
 		Template: "worker", HiddenFromReady: 1,
 		SampleBeadID: "gc-step", SampleBeadType: "step", SampleStoreRef: "city:test-city",
@@ -139,37 +140,73 @@ func TestBuildDesiredState_RoutedWorkUncountedEventForHiddenStep(t *testing.T) {
 	}
 }
 
-// TestV2PassRecordsRoutedWorkUncountedForHiddenStep is the v2 planner twin:
-// each pass over the standing step records one event naming the pool, a
-// pass after the step closes records none, and no create is planned.
-func TestV2PassRecordsRoutedWorkUncountedForHiddenStep(t *testing.T) {
-	step := routedDemandBead("gc-s1")
-	step.Type = "step"
-	f := newObserveFixture(t, step)
-	for i := 1; i <= 2; i++ {
-		f.runPass(time.Second)
-		got := uncountedEvents(f.ev)
-		if len(got) != i {
-			t.Fatalf("after pass %d: %d routed_work_uncounted events, want %d", i, len(got), i)
-		}
-		if p := decodeUncounted(t, got[i-1]); got[i-1].Subject != "worker" || p.HiddenFromReady != 1 || p.OutsideProbeLegs != 0 || p.SampleBeadID != "gc-s1" {
-			t.Fatalf("pass %d: event subject %q payload %+v, want worker hidden=1 sample=gc-s1", i, got[i-1].Subject, p)
-		}
-		if d := f.p.out.record.Load(); d != nil {
-			for _, k := range intentKeys(d.Admitted) {
+// TestV2PassRecordsRoutedWorkUncountedOnChangeAndOncePerPatrol is the v2
+// planner twin, whose passes come seconds apart: over hidden steps routed to
+// a pool at zero, the first pass records the gap, an unchanged pass inside
+// the patrol records nothing, a changed count records at once, an unchanged
+// gap records again once a patrol has passed since its last record, a pass
+// after the gap closes records nothing, and the same gap recurring inside the
+// patrol records at once, because a closed gap is forgotten. No pass admits a
+// create.
+func TestV2PassRecordsRoutedWorkUncountedOnChangeAndOncePerPatrol(t *testing.T) {
+	hiddenStep := func(id string) beads.Bead {
+		b := routedDemandBead(id)
+		b.Type = "step"
+		return b
+	}
+	f := newObserveFixture(t, hiddenStep("gc-s1"))
+	// pass advances the clock by d, runs one pass, checks it admitted no
+	// create and that wantEvents events are recorded so far, and returns them.
+	pass := func(name string, d time.Duration, wantEvents int) []events.Event {
+		t.Helper()
+		f.runPass(d)
+		if rec := f.p.out.record.Load(); rec != nil {
+			for _, k := range intentKeys(rec.Admitted) {
 				if k == "create:" {
-					t.Fatalf("pass %d admitted a create for a hidden step", i)
+					t.Fatalf("%s: admitted a create for a hidden step", name)
 				}
 			}
 		}
+		got := uncountedEvents(f.ev)
+		if len(got) != wantEvents {
+			t.Fatalf("%s: %d routed_work_uncounted events, want %d", name, len(got), wantEvents)
+		}
+		return got
 	}
+	// wantLatest checks the latest event names the worker pool with hidden
+	// hidden steps and sample, the least of their IDs, as its sample.
+	wantLatest := func(name string, got []events.Event, hidden int, sample string) {
+		t.Helper()
+		ev := got[len(got)-1]
+		if p := decodeUncounted(t, ev); ev.Subject != "worker" || p.HiddenFromReady != hidden || p.OutsideProbeLegs != 0 || p.SampleBeadID != sample {
+			t.Fatalf("%s: event subject %q payload %+v, want worker hidden=%d sample=%s", name, ev.Subject, p, hidden, sample)
+		}
+	}
+
+	wantLatest("first pass", pass("first pass", time.Second, 1), 1, "gc-s1")
+	pass("unchanged pass inside the patrol", time.Second, 1)
+
+	second, err := f.cache.Create(hiddenStep("gc-s2")) // the store mints the ID
+	if err != nil {
+		t.Fatalf("create a second step: %v", err)
+	}
+	both := min(second.ID, "gc-s1")
+	wantLatest("changed count", pass("changed count", time.Second, 2), 2, both)
+	pass("unchanged pass after the change", time.Second, 2)
+	wantLatest("a patrol after the last record", pass("a patrol after the last record", f.p.patrol(), 3), 2, both)
+
+	if err := f.cache.Close(second.ID); err != nil {
+		t.Fatalf("close %s: %v", second.ID, err)
+	}
+	wantLatest("count back to one", pass("count back to one", time.Second, 4), 1, "gc-s1")
 	if err := f.cache.Close("gc-s1"); err != nil {
-		t.Fatalf("close step: %v", err)
+		t.Fatalf("close gc-s1: %v", err)
 	}
-	f.runPass(time.Second)
-	if got := uncountedEvents(f.ev); len(got) != 2 {
-		t.Fatalf("after closing the step: %d routed_work_uncounted events, want still 2", len(got))
+	pass("pass after the gap closed", time.Second, 4)
+	if err := f.cache.Reopen("gc-s1"); err != nil {
+		t.Fatalf("reopen gc-s1: %v", err)
 	}
+	wantLatest("the same gap recurring inside the patrol", pass("the same gap recurring inside the patrol", time.Second, 5), 1, "gc-s1")
 }
 
 // TestEmitRoutedWorkUncountedEvents records one typed event per gap, and
@@ -305,7 +342,7 @@ func TestRoutedWorkUncountedGaps_ProbeKeysNormalizeOntoRowRefs(t *testing.T) {
 			{template: "alpha/worker", storeKey: "city", classBinding: true},
 		}),
 	}
-	got := routedWorkUncountedGaps(cfg, in, nil)
+	got := routedWorkUncountedGaps(cfg, in, nil, false)
 	want := []RoutedWorkUncountedGap{{Template: "alpha/worker", OutsideProbeLegs: 1, SampleBeadID: "gc-in-beta", SampleBeadType: "task", SampleStoreRef: "rig:beta"}}
 	if !slices.Equal(got, want) {
 		t.Fatalf("gaps = %+v, want %+v", got, want)
@@ -326,13 +363,13 @@ func TestRoutedWorkUncountedGaps_ReadyExcludedNonScaffoldingRowsAreNeverGaps(t *
 		UnassignedRoutedRefs: []string{"rig:beta", "rig:beta", "rig:beta"},
 		DefaultProbeRefs:     workerProbeRefs("rig:alpha"),
 	}
-	if got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{}); len(got) != 0 {
+	if got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{}, false); len(got) != 0 {
 		t.Fatalf("gaps = %+v, want none: no Ready-excluded non-scaffolding row is pool demand", got)
 	}
 
 	in.UnassignedRouted = append(in.UnassignedRouted, routedRow("gc-task", "task", "worker"))
 	in.UnassignedRoutedRefs = append(in.UnassignedRoutedRefs, "rig:beta")
-	got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{})
+	got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{}, false)
 	want := RoutedWorkUncountedGap{
 		Template: "worker", OutsideProbeLegs: 1,
 		SampleBeadID: "gc-task", SampleBeadType: "task", SampleStoreRef: "rig:beta",
@@ -351,7 +388,7 @@ func TestRoutedWorkUncountedGaps_MoleculeInProbedLegIsHidden(t *testing.T) {
 		UnassignedRoutedRefs: []string{"city:test-city"},
 		DefaultProbeRefs:     workerProbeRefs("city"),
 	}
-	got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{})
+	got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{}, false)
 	want := RoutedWorkUncountedGap{
 		Template: "worker", HiddenFromReady: 1,
 		SampleBeadID: "gc-mol", SampleBeadType: "molecule", SampleStoreRef: "city:test-city",
@@ -361,25 +398,36 @@ func TestRoutedWorkUncountedGaps_MoleculeInProbedLegIsHidden(t *testing.T) {
 	}
 }
 
-// TestRoutedWorkUncountedGaps_SampleIsFirstGapRowInCollectionOrder: the
-// sample is the first counted row in collection order, with its raw store
-// ref, so every build of the same shape names the same row.
-func TestRoutedWorkUncountedGaps_SampleIsFirstGapRowInCollectionOrder(t *testing.T) {
-	in := collectedDemand{
-		UnassignedRouted: []beads.Bead{
-			routedRow("gc-task", "task", "worker"),
-			routedRow("gc-step", "step", "worker"),
-		},
-		UnassignedRoutedRefs: []string{"rig:beta", "city:test-city"},
-		DefaultProbeRefs:     workerProbeRefs("city"),
+// TestRoutedWorkUncountedGaps_SampleIsLeastRowByStoreRefThenID: the sample
+// is the counted row with the least raw store ref, then bead ID, in whatever
+// order the rows were collected. A cached List returns rows in map order, so
+// a sample taken in collection order could name another row on every pass
+// over the same rows.
+func TestRoutedWorkUncountedGaps_SampleIsLeastRowByStoreRefThenID(t *testing.T) {
+	rows := []beads.Bead{
+		routedRow("gc-a", "task", "worker"),
+		routedRow("gc-s2", "step", "worker"),
+		routedRow("gc-s1", "step", "worker"),
 	}
-	got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{})
+	refs := []string{"rig:beta", "city:test-city", "city:test-city"}
 	want := RoutedWorkUncountedGap{
-		Template: "worker", HiddenFromReady: 1, OutsideProbeLegs: 1,
-		SampleBeadID: "gc-task", SampleBeadType: "task", SampleStoreRef: "rig:beta",
+		Template: "worker", HiddenFromReady: 2, OutsideProbeLegs: 1,
+		SampleBeadID: "gc-s1", SampleBeadType: "step", SampleStoreRef: "city:test-city",
 	}
-	if len(got) != 1 || got[0] != want {
-		t.Fatalf("gaps = %+v, want %+v", got, want)
+	for _, reversed := range []bool{false, true} {
+		in := collectedDemand{
+			UnassignedRouted:     slices.Clone(rows),
+			UnassignedRoutedRefs: slices.Clone(refs),
+			DefaultProbeRefs:     workerProbeRefs("city"),
+		}
+		if reversed {
+			slices.Reverse(in.UnassignedRouted)
+			slices.Reverse(in.UnassignedRoutedRefs)
+		}
+		got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{}, false)
+		if len(got) != 1 || got[0] != want {
+			t.Fatalf("reversed=%t: gaps = %+v, want %+v", reversed, got, want)
+		}
 	}
 }
 
@@ -394,7 +442,7 @@ func TestRoutedWorkUncountedGaps_RowsServedByNoEligibleTemplateAreNotGaps(t *tes
 		UnassignedRoutedRefs: []string{"rig:beta", "city:test-city"},
 		DefaultProbeRefs:     workerProbeRefs("rig:alpha"),
 	}
-	if got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{}); len(got) != 0 {
+	if got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{}, false); len(got) != 0 {
 		t.Fatalf("gaps = %+v, want none: neither row is routed to an eligible pool", got)
 	}
 }
@@ -412,7 +460,7 @@ func TestRoutedWorkUncountedGaps_ControlKindRowsAreNeverGaps(t *testing.T) {
 		UnassignedRoutedRefs: []string{"city:test-city", "rig:beta"},
 		DefaultProbeRefs:     workerProbeRefs("city"),
 	}
-	if got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{}); len(got) != 0 {
+	if got := routedWorkUncountedGaps(uncountedTestConfig(), in, map[string]int{}, false); len(got) != 0 {
 		t.Fatalf("gaps = %+v, want none: control-kind rows are dispatcher work", got)
 	}
 }
@@ -427,13 +475,13 @@ func TestRoutedWorkUncountedGaps_MaxZeroPoolIsNotAGap(t *testing.T) {
 	}
 	cfg := uncountedTestConfig()
 	cfg.Agents[0].MaxActiveSessions = intPtr(0)
-	if got := routedWorkUncountedGaps(cfg, in, map[string]int{}); len(got) != 0 {
+	if got := routedWorkUncountedGaps(cfg, in, map[string]int{}, false); len(got) != 0 {
 		t.Fatalf("gaps = %+v, want none for max_active_sessions=0", got)
 	}
 
 	cfg.Agents[0].MaxActiveSessions = nil
 	cfg.Workspace.MaxActiveSessions = intPtr(0)
-	if got := routedWorkUncountedGaps(cfg, in, map[string]int{}); len(got) != 0 {
+	if got := routedWorkUncountedGaps(cfg, in, map[string]int{}, false); len(got) != 0 {
 		t.Fatalf("gaps = %+v, want none for a workspace-inherited max of 0", got)
 	}
 }
@@ -524,8 +572,10 @@ func TestBuildDesiredState_RoutedWorkUncountedSilentForSuspendedAgent(t *testing
 
 // TestRoutedWorkUncountedGaps_SilentWhenDemandReadPartial: a partial read of
 // the template's demand (its default, custom or named probe, or the routed
-// census itself) or a nonzero desired count means the build cannot say the
-// routed step is uncounted, so the classifier names no gap.
+// census itself), a partial assigned-work or session census read, which can
+// drop a pool's live work from its desired count, or a nonzero desired count
+// means the build cannot say the routed step is uncounted, so the classifier
+// names no gap.
 func TestRoutedWorkUncountedGaps_SilentWhenDemandReadPartial(t *testing.T) {
 	base := func() collectedDemand {
 		return collectedDemand{
@@ -534,28 +584,165 @@ func TestRoutedWorkUncountedGaps_SilentWhenDemandReadPartial(t *testing.T) {
 			DefaultProbeRefs:     workerProbeRefs("city"),
 		}
 	}
-	if got := routedWorkUncountedGaps(uncountedTestConfig(), base(), nil); len(got) != 1 {
+	if got := routedWorkUncountedGaps(uncountedTestConfig(), base(), nil, false); len(got) != 1 {
 		t.Fatalf("control: gaps = %+v, want one", got)
 	}
 	partial := map[string]bool{"worker": true}
 	cases := []struct {
-		name        string
-		mutate      func(*collectedDemand)
-		poolDesired map[string]int
+		name         string
+		mutate       func(*collectedDemand)
+		poolDesired  map[string]int
+		storePartial bool
 	}{
 		{name: "default probe partial", mutate: func(c *collectedDemand) { c.DefaultPartials = partial }},
 		{name: "custom probe partial", mutate: func(c *collectedDemand) { c.CustomPartials = partial }},
 		{name: "named probe partial", mutate: func(c *collectedDemand) { c.NamedPartials = partial }},
 		{name: "routed census partial", mutate: func(c *collectedDemand) { c.UnassignedRoutedPartial = true }},
+		{name: "assigned-work or session census partial", mutate: func(*collectedDemand) {}, storePartial: true},
 		{name: "nonzero desired", mutate: func(*collectedDemand) {}, poolDesired: map[string]int{"worker": 1}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			in := base()
 			tc.mutate(&in)
-			if got := routedWorkUncountedGaps(uncountedTestConfig(), in, tc.poolDesired); len(got) != 0 {
+			if got := routedWorkUncountedGaps(uncountedTestConfig(), in, tc.poolDesired, tc.storePartial); len(got) != 0 {
 				t.Fatalf("gaps = %+v, want none", got)
 			}
 		})
+	}
+}
+
+// TestAllocator_RoutedWorkUncountedSilentWhenStoreReadPartial: the v2 decide
+// passes its own partial read (an assigned-work or session census read, which
+// puts the pass in modePartial) to the classifier, so a partial pass names no
+// gap where a whole pass over the same city names the hidden step.
+func TestAllocator_RoutedWorkUncountedSilentWhenStoreReadPartial(t *testing.T) {
+	e := newLegAgreementEnv(t, false)
+	e.cfg.Agents = uncountedTestConfig().Agents
+	if _, err := e.work.Create(beads.Bead{
+		Title: "legacy recipe step routed to the city pool", Type: "step", Status: "open",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+	}); err != nil {
+		t.Fatalf("seed step: %v", err)
+	}
+	decide := func(storePartial bool) []RoutedWorkUncountedGap {
+		t.Helper()
+		v, err := gatherDemand(demandGatherEnv{CityName: e.cityName, CityPath: e.cityPath, Cfg: e.cfg, CityStore: e.leading(), RigStores: e.rigs}, nil)
+		if err != nil {
+			t.Fatalf("gatherDemand: %v", err)
+		}
+		v.StorePartial = storePartial
+		f := newAllocFixture(t, e.cfg).sessions()
+		f.in.CityPath, f.in.CityName, f.in.Demand = e.cityPath, e.cityName, v
+		return f.decide().RoutedWorkUncountedGaps
+	}
+	if got := decide(false); len(got) != 1 || got[0].Template != "worker" {
+		t.Fatalf("whole read: gaps = %+v, want the worker gap", got)
+	}
+	if got := decide(true); len(got) != 0 {
+		t.Fatalf("partial assigned-work read: gaps = %+v, want none", got)
+	}
+}
+
+// TestBuildDesiredState_RoutedWorkUncountedSilentWhenSessionSnapshotPartial is
+// the legacy twin for the session census: a build whose session bead snapshot
+// failed to load reads its own result as partial (SessionQueryPartial, with
+// the assigned-work read whole), so it names no gap where a build over a whole
+// snapshot of the same city names the hidden step.
+func TestBuildDesiredState_RoutedWorkUncountedSilentWhenSessionSnapshotPartial(t *testing.T) {
+	e := newLegAgreementEnv(t, false)
+	e.cfg.Agents = uncountedTestConfig().Agents
+	if _, err := e.work.Create(beads.Bead{
+		Title: "legacy recipe step routed to the city pool", Type: "step", Status: "open",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+	}); err != nil {
+		t.Fatalf("seed step: %v", err)
+	}
+	build := func(snapshot *sessionBeadSnapshot) DesiredStateResult {
+		return buildDesiredStateWithSessionBeads(e.cityName, e.cityPath, time.Now().UTC(), e.cfg, runtime.NewFake(), e.leading(),
+			e.rigs, snapshot, nil, io.Discard)
+	}
+	if got := build(newSessionBeadSnapshot(nil)).RoutedWorkUncountedGaps; len(got) != 1 || got[0].Template != "worker" {
+		t.Fatalf("whole snapshot: gaps = %+v, want the worker gap", got)
+	}
+	result := build(newSessionBeadSnapshotWithError(errors.New("session list timed out")))
+	if result.StoreQueryPartial || !result.SessionQueryPartial {
+		t.Fatalf("StoreQueryPartial=%t SessionQueryPartial=%t, want only the session census partial", result.StoreQueryPartial, result.SessionQueryPartial)
+	}
+	if got := result.RoutedWorkUncountedGaps; len(got) != 0 {
+		t.Fatalf("partial session snapshot: gaps = %+v, want none", got)
+	}
+}
+
+// aliasedRigCity is the city pool worker (min 0, max 5) on a city whose rig
+// alpha store aliases the city store as a distinct Store (aliasStore: a legacy
+// shared file store, or a rig whose bd walk-up reaches the city DB), so the
+// routed-work read lists each city row twice, once per leg. The city store
+// holds a step routed to worker and a task routed to worker that an unrouted
+// blocker keeps from being ready.
+func aliasedRigCity(t *testing.T) (legAgreementEnv, beads.Bead) {
+	t.Helper()
+	e := newLegAgreementEnv(t, false, "alpha")
+	e.cfg.Agents = uncountedTestConfig().Agents
+	e.rigs["alpha"] = aliasStore{e.work}
+	routed := func(title, typ string) beads.Bead {
+		t.Helper()
+		b, err := e.work.Create(beads.Bead{
+			Title: title, Type: typ, Status: "open",
+			Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"},
+		})
+		if err != nil {
+			t.Fatalf("seed %s: %v", title, err)
+		}
+		return b
+	}
+	step := routed("legacy recipe step routed to the city pool", "step")
+	blocked := routed("routed task waiting on its blocker", "task")
+	blocker, err := e.work.Create(beads.Bead{Title: "unrouted blocker", Type: "task", Status: "open"})
+	if err != nil {
+		t.Fatalf("seed blocker: %v", err)
+	}
+	if err := e.work.DepAdd(blocked.ID, blocker.ID, "blocks"); err != nil {
+		t.Fatalf("add blocks dep: %v", err)
+	}
+	return e, step
+}
+
+// TestRoutedWorkUncountedGaps_AliasedRigStoreCountsEachBeadOnce: the step
+// listed by both legs counts once, and the blocked task is not outside the
+// probe legs, because one of the legs that listed it is the city leg the
+// probe reads. The legacy build and the v2 gather and decide agree.
+func TestRoutedWorkUncountedGaps_AliasedRigStoreCountsEachBeadOnce(t *testing.T) {
+	e, step := aliasedRigCity(t)
+	want := []RoutedWorkUncountedGap{{
+		Template: "worker", HiddenFromReady: 1,
+		SampleBeadID: step.ID, SampleBeadType: "step", SampleStoreRef: "city:test-city",
+	}}
+
+	legacy := buildDesiredStateWithSessionBeads(e.cityName, e.cityPath, time.Now().UTC(), e.cfg, runtime.NewFake(), e.leading(),
+		e.rigs, newSessionBeadSnapshot(nil), nil, io.Discard).RoutedWorkUncountedGaps
+	if !slices.Equal(legacy, want) {
+		t.Fatalf("legacy gaps = %+v, want %+v", legacy, want)
+	}
+
+	v, err := gatherDemand(demandGatherEnv{CityName: e.cityName, CityPath: e.cityPath, Cfg: e.cfg, CityStore: e.leading(), RigStores: e.rigs}, nil)
+	if err != nil {
+		t.Fatalf("gatherDemand: %v", err)
+	}
+	// The aliasing reached the classifier: both legs listed the step.
+	var stepRefs []string
+	for i, b := range v.Collected.UnassignedRouted {
+		if b.ID == step.ID && i < len(v.Collected.UnassignedRoutedRefs) {
+			stepRefs = append(stepRefs, v.Collected.UnassignedRoutedRefs[i])
+		}
+	}
+	slices.Sort(stepRefs)
+	if want := []string{"city:test-city", "rig:alpha"}; !slices.Equal(stepRefs, want) {
+		t.Fatalf("step %s collected under refs %v, want %v", step.ID, stepRefs, want)
+	}
+	f := newAllocFixture(t, e.cfg).sessions()
+	f.in.CityPath, f.in.CityName, f.in.Demand = e.cityPath, e.cityName, v
+	if got := f.decide().RoutedWorkUncountedGaps; !slices.Equal(got, want) {
+		t.Fatalf("v2 gaps = %+v, want %+v", got, want)
 	}
 }

@@ -290,7 +290,7 @@ func (p *decidePass) computePoolDesired() {
 	}
 	mergeNamedSessionDemand(p.poolDesired, p.named.workReady, p.cfg)
 	p.snap.PoolDesired = p.poolDesired
-	p.routedWorkUncounted = routedWorkUncountedGaps(p.cfg, p.collected, p.poolDesired)
+	p.routedWorkUncounted = routedWorkUncountedGaps(p.cfg, p.collected, p.poolDesired, p.storePartial())
 }
 
 // parkSeats is the pass's park verdicts (parkSeats) over the rows that hold

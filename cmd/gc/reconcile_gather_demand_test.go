@@ -35,6 +35,7 @@ func legacyCollectedDemandView(env demandGatherEnv) demandView {
 		ColdWakeTemplates:       targets.coldWakeTemplates,
 		NamedOnDemandTemplates:  targets.namedOnDemandTemplates,
 		NameOnlyTemplates:       targets.nameOnlyTemplates,
+		DefaultProbeRefs:        defaultProbeRefsByTemplate(targets.defaultScaleTargets),
 	}
 	for _, pool := range targets.pendingPools {
 		v.CustomCheckTemplates = append(v.CustomCheckTemplates, cfg.Agents[pool.agentIdx].QualifiedName())
@@ -147,7 +148,8 @@ func TestGatherDemandMatchesLegacyCollectors(t *testing.T) {
 	env := gatherMatchFixture(t)
 	want := legacyCollectedDemandView(env)
 	if len(want.ReadyAssigned) == 0 || len(want.CustomCheckTemplates) == 0 || len(want.Collected.ColdWakeTemplates) == 0 ||
-		len(want.Collected.NamedOnDemandTemplates) == 0 || want.NamedDefault == nil || len(want.Collected.DefaultCounts) == 0 {
+		len(want.Collected.NamedOnDemandTemplates) == 0 || want.NamedDefault == nil || len(want.Collected.DefaultCounts) == 0 ||
+		len(want.Collected.DefaultProbeRefs) == 0 {
 		t.Fatalf("fixture: legacy view leaves a field empty: %+v", want)
 	}
 }

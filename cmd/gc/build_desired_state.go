@@ -1000,7 +1000,9 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			poolDesiredCounts = make(map[string]int)
 		}
 		mergeNamedSessionDemand(poolDesiredCounts, named.workReady, cfg)
-		routedWorkUncounted = routedWorkUncountedGaps(cfg, *demandCollected, poolDesiredCounts)
+		// The build's own partial verdict (snapshotQueryPartial): a partial
+		// assigned-work read or session census.
+		routedWorkUncounted = routedWorkUncountedGaps(cfg, *demandCollected, poolDesiredCounts, storePartial || !bp.hasCompleteSessionSnapshot())
 	}
 	for identity, spec := range named.specs {
 		canonicalInfo, hasCanonical := findCanonicalNamedSessionInfo(bp.sessionBeads, spec)
