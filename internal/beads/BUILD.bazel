@@ -134,6 +134,7 @@ go_test(
         "native_dolt_store_reconnect_test.go",
         "native_dolt_store_test.go",
         "native_dolt_store_update_retry_test.go",
+        "native_standdown_dolt_test.go",
         "native_standdown_test.go",
         "native_step_topology_test.go",
         "query_ids_test.go",
@@ -183,6 +184,7 @@ go_test(
         "//internal/runproj",
         "//internal/testenv",
         "//internal/testutil",
+        "@com_github_go_sql_driver_mysql//:mysql",
         "@com_github_steveyegge_beads//:beads",
         "@com_github_steveyegge_beads//schema",
     ] + select({

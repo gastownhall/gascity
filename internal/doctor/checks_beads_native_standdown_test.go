@@ -42,6 +42,13 @@ func TestBeadsNativeStandDownCheckLiveControllerWarnsWithEveryScope(t *testing.T
 	if !strings.Contains(r.FixHint, "gc stop") {
 		t.Fatalf("fix hint = %q, want the restart procedure", r.FixHint)
 	}
+	// The latch is process-wide: restarting the city under the same
+	// supervisor does not clear it by itself. The hint must say what does.
+	for _, want := range []string{"bd_series and schema_compat both pass", "supervisor"} {
+		if !strings.Contains(r.FixHint, want) {
+			t.Fatalf("fix hint = %q, want it to say %q", r.FixHint, want)
+		}
+	}
 }
 
 func TestBeadsNativeStandDownCheckStaleMarkerIsOK(t *testing.T) {

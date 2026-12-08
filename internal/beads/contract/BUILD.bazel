@@ -48,6 +48,7 @@ go_test(
         "migrate_journal_test.go",
         "mode_test.go",
         "preflight_checker_test.go",
+        "preflight_g1_narrow_test.go",
         "preflight_schema_gate_test.go",
         "preflight_test.go",
         "shared_server_test.go",

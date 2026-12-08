@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,8 +33,19 @@ type fakeStandDownChecker struct {
 	mu          sync.Mutex
 	series      contract.PreflightCheckState
 	schema      map[string]contract.PreflightCheckState
+	deferred    map[string]bool
+	schemaDelay time.Duration
 	seriesCalls int
 	schemaCalls int
+	schemaSeen  []string
+	inFlight    int
+	maxInFlight int
+}
+
+func (f *fakeStandDownChecker) SchemaDeferredToNativeOpen(scope string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deferred[filepath.Clean(scope)]
 }
 
 func (f *fakeStandDownChecker) CheckBDSeries() contract.PreflightCheckResult {
@@ -47,8 +61,20 @@ func (f *fakeStandDownChecker) CheckBDSeries() contract.PreflightCheckResult {
 
 func (f *fakeStandDownChecker) CheckSchemaCompat(scope string) contract.PreflightCheckResult {
 	f.mu.Lock()
+	f.inFlight++
+	if f.inFlight > f.maxInFlight {
+		f.maxInFlight = f.inFlight
+	}
+	delay := f.schemaDelay
+	f.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.inFlight--
 	f.schemaCalls++
+	f.schemaSeen = append(f.schemaSeen, filepath.Clean(scope))
 	state := f.schema[filepath.Clean(scope)]
 	if state == "" {
 		state = contract.PreflightCheckPass
@@ -80,6 +106,7 @@ type standDownHarness struct {
 	logs     []string
 	recorder *events.Fake
 	monitor  *nativeStandDownMonitor
+	now      time.Time
 }
 
 func newStandDownHarness(t *testing.T, scopes ...string) *standDownHarness {
@@ -109,7 +136,9 @@ func newStandDownHarness(t *testing.T, scopes ...string) *standDownHarness {
 		},
 		recorder: h.recorder,
 		logf:     func(format string, args ...any) { h.logs = append(h.logs, fmt.Sprintf(format, args...)) },
+		now:      func() time.Time { return h.now },
 	}
+	h.now = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	return h
 }
 
@@ -249,20 +278,178 @@ func TestNativeStandDownMonitorReopensAfterStoreDetectedSkew(t *testing.T) {
 	}
 }
 
-// A reopen that fails keeps the prior (fenced) store; the next tick retries,
-// without announcing the stand-down again.
-func TestNativeStandDownMonitorRetriesAFailedReopenQuietly(t *testing.T) {
+// A reopen that fails keeps the prior (fenced) store. It is retried with a
+// backoff, not by a full store reload on every tick, and the stand-down is
+// announced once.
+func TestNativeStandDownMonitorBacksOffAFailedReopen(t *testing.T) {
 	scope := filepath.Join(t.TempDir(), "city")
 	h := newStandDownHarness(t, scope)
 	h.fp = "bd@1.4.0"
 	h.checker.set(contract.PreflightCheckFail)
 	h.monitor.tick()
+	if h.reopens != 1 {
+		t.Fatalf("reopens = %d, want 1", h.reopens)
+	}
+	for i := 0; i < 5; i++ {
+		h.now = h.now.Add(time.Second)
+		h.monitor.tick()
+	}
+	if h.reopens != 1 {
+		t.Fatalf("reopens = %d within the backoff, want no full reload every tick", h.reopens)
+	}
+	h.now = h.now.Add(nativeStandDownReopenBackoffMin)
 	h.monitor.tick()
 	if h.reopens != 2 {
-		t.Fatalf("reopens = %d, want a retry while the fenced store is still held", h.reopens)
+		t.Fatalf("reopens = %d after the backoff, want a retry", h.reopens)
+	}
+	h.now = h.now.Add(nativeStandDownReopenBackoffMin)
+	h.monitor.tick()
+	if h.reopens != 2 {
+		t.Fatalf("reopens = %d; the backoff must grow after a second failure", h.reopens)
+	}
+	h.now = h.now.Add(nativeStandDownReopenBackoffMax)
+	h.monitor.tick()
+	if h.reopens != 3 {
+		t.Fatalf("reopens = %d, want a retry once the grown backoff passed", h.reopens)
 	}
 	if len(h.standDownEvents()) != 1 {
 		t.Fatalf("events = %d, want 1", len(h.standDownEvents()))
+	}
+}
+
+// A bd_series WARN at a fingerprint change (bd version failed transiently,
+// e.g. mid brew upgrade) must not record the fingerprint: the next tick
+// re-checks and sees bd 1.4. (Final review B probe, inverted.)
+func TestNativeStandDownMonitorRetriesATransientSeriesWarn(t *testing.T) {
+	h := newStandDownHarness(t, filepath.Join(t.TempDir(), "city"))
+	h.onReopen = func() { h.held = nil }
+	h.monitor.tick()
+	h.fp = "bd@1.4.0"
+	h.checker.set(contract.PreflightCheckWarn)
+	h.monitor.tick()
+	h.checker.set(contract.PreflightCheckFail)
+	h.monitor.tick()
+	if !beads.NativeDoltStoreStoodDown(h.all[0]) || h.reopens != 1 {
+		t.Fatalf("series calls=%d fenced=%v reopens=%d; a WARN must be re-checked on the next tick", h.checker.seriesCalls, beads.NativeDoltStoreStoodDown(h.all[0]), h.reopens)
+	}
+}
+
+// External / deferred endpoints are not cursor-read by the monitor: preflight
+// cannot read them either (their root login fails every time), and the native
+// open's forward-drift guard is their gate.
+func TestNativeStandDownMonitorSkipsDeferredEndpoints(t *testing.T) {
+	root := t.TempDir()
+	local, external := filepath.Join(root, "local"), filepath.Join(root, "external")
+	h := newStandDownHarness(t, local, external)
+	h.checker.deferred = map[string]bool{filepath.Clean(external): true}
+	h.monitor.tick()
+	h.monitor.tick()
+	for _, seen := range h.checker.schemaSeen {
+		if seen == filepath.Clean(external) {
+			t.Fatal("schema cursors read for a deferred external endpoint")
+		}
+	}
+	if h.checker.schemaCalls != 2 {
+		t.Fatalf("schema checks = %d, want 2 (the local scope, once per tick)", h.checker.schemaCalls)
+	}
+}
+
+// Scopes are read concurrently, with a bound, so a city with many rigs does
+// not pay one serial round trip chain per scope per tick.
+func TestNativeStandDownMonitorReadsScopesConcurrentlyWithABound(t *testing.T) {
+	root := t.TempDir()
+	var scopes []string
+	for i := 0; i < 3*nativeStandDownSchemaConcurrency; i++ {
+		scopes = append(scopes, filepath.Join(root, fmt.Sprintf("rig%02d", i)))
+	}
+	h := newStandDownHarness(t, scopes...)
+	h.checker.schemaDelay = 20 * time.Millisecond
+	h.monitor.tick()
+	if h.checker.schemaCalls != len(scopes) {
+		t.Fatalf("schema checks = %d, want %d", h.checker.schemaCalls, len(scopes))
+	}
+	if h.checker.maxInFlight < 2 || h.checker.maxInFlight > nativeStandDownSchemaConcurrency {
+		t.Fatalf("max concurrent schema reads = %d, want 2..%d", h.checker.maxInFlight, nativeStandDownSchemaConcurrency)
+	}
+}
+
+// A replaced monitor (a supervisor restarting the city in the same process)
+// keeps the doctor marker for scopes whose process latch is still set, so
+// doctor does not go quiet while the scope is still off native.
+func TestNativeStandDownMonitorReplacementKeepsMarkerForLiveLatches(t *testing.T) {
+	scope := filepath.Join(t.TempDir(), "city")
+	h := newStandDownHarness(t, scope)
+	h.fp = "bd@1.4.0"
+	h.checker.set(contract.PreflightCheckFail)
+	h.onReopen = func() { h.held = nil }
+	h.monitor.tick()
+	if _, ok, _ := beads.ReadNativeStandDownMarker(h.city); !ok {
+		t.Fatal("no marker after the stand-down")
+	}
+	next := *h.monitor
+	next.announced, next.markerGen, next.markerChecked, next.lastFingerprint = nil, 0, false, ""
+	next.held = func() []*beads.NativeDoltStore { return nil }
+	next.tick()
+	marker, ok, err := beads.ReadNativeStandDownMarker(h.city)
+	if err != nil || !ok || len(marker.StandDowns) != 1 || marker.StandDowns[0].Scope != filepath.Clean(scope) {
+		t.Fatalf("marker after monitor replacement = %+v ok=%v err=%v; want the still-latched scope", marker, ok, err)
+	}
+}
+
+func TestPreflightBDVersionReaderMarksAMissingBDAsNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      error
+		notFound bool
+	}{
+		{name: "gc resolver miss", err: errBdNotOnPath, notFound: true},
+		{name: "exec not found", err: &exec.Error{Name: "bd", Err: exec.ErrNotFound}, notFound: true},
+		{name: "killed", err: errors.New("signal: killed")},
+		{name: "timeout", err: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			read := preflightBDVersionReaderWith(func(string, string, ...string) ([]byte, error) { return nil, tc.err }, "/city")
+			_, err := read()
+			if got := errors.Is(err, contract.ErrBDNotFound); got != tc.notFound {
+				t.Fatalf("errors.Is(%v, ErrBDNotFound) = %v, want %v", err, got, tc.notFound)
+			}
+		})
+	}
+}
+
+// The stand-down must run even on a tick the filesystem-pressure gate skips:
+// it is the data-integrity guard, and its cost is two cursor rows per scope.
+func TestCityRuntimeTickRunsNativeStandDownUnderFSPressure(t *testing.T) {
+	withFakePressureFile(t, []byte(samplePressureHigh), nil)
+	t.Setenv(fsPressureThresholdEnv, "")
+	cs := &controllerState{cityPath: t.TempDir(), cfg: &config.City{}, beadStores: map[string]beads.Store{}}
+	var heldCalls int
+	var stderr strings.Builder
+	cr := &CityRuntime{
+		cityPath:  cs.cityPath,
+		cityName:  "test-city",
+		cfg:       &config.City{Workspace: config.Workspace{Name: "test-city"}},
+		sp:        runtime.NewFake(),
+		rec:       events.NewFake(),
+		logPrefix: "gc test",
+		stdout:    io.Discard,
+		stderr:    &stderr,
+		cs:        cs,
+	}
+	cr.nativeStandDownOwner = cs
+	cr.nativeStandDown = &nativeStandDownMonitor{
+		cityPath:    cs.cityPath,
+		fingerprint: func() (string, error) { return "bd@1.3.4", nil },
+		checker:     func() nativeStandDownChecker { return &fakeStandDownChecker{} },
+		held:        func() []*beads.NativeDoltStore { heldCalls++; return nil },
+		reopen:      func() {},
+	}
+	dirty := &atomic.Bool{}
+	lastProviderName := ""
+	prevPoolRunning := map[string]bool{}
+	cr.tick(context.Background(), dirty, &lastProviderName, cr.cityPath, &prevPoolRunning, "patrol")
+	if heldCalls == 0 {
+		t.Fatal("the native stand-down check did not run on a pressure-skipped tick")
 	}
 }
 
