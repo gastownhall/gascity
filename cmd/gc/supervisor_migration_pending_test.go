@@ -3,13 +3,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/supervisor"
 )
 
@@ -259,5 +264,96 @@ func TestReconcileCitiesParksAPinnedCityUntilItsPinChanges(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "bd binary changed since the last init failure") {
 		t.Fatalf("missing the bd-change retry line:\n%s", stderr.String())
+	}
+}
+
+// migrationPendingEvents reads every beads.schema.migration_pending event the
+// city has recorded.
+func migrationPendingEvents(t *testing.T, cityPath string) []events.Event {
+	t.Helper()
+	all, err := events.ReadAll(filepath.Join(cityPath, citylayout.RuntimeRoot, "events.jsonl"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("read city events: %v", err)
+	}
+	var out []events.Event
+	for _, e := range all {
+		if e.Type == events.BeadsSchemaMigrationPending {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// The supervisor emits one beads.schema.migration_pending city event per
+// transition into the pending class: never one per 60s re-check, and again
+// only after the city has left the class.
+func TestReconcileCitiesEmitsMigrationPendingEventOncePerTransition(t *testing.T) {
+	reg, cityPath := newWedgedInitCity(t)
+	cr := newCityRegistry()
+	key := canonicalTestPath(cityPath)
+	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
+	stubSupervisorBDFingerprint(t, &fp)
+	failure := "beads lifecycle: init city beads: " + bd14RemoteRefusal
+	calls := stubSupervisorPrepare(t, func(int) error { return errors.New(failure) })
+
+	var stdout, stderr bytes.Buffer
+	pass := func(wantCalls int) {
+		t.Helper()
+		elapseInitBackoff(cr, key)
+		reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+		if *calls != wantCalls {
+			t.Fatalf("calls = %d, want %d (stderr: %s)", *calls, wantCalls, stderr.String())
+		}
+	}
+
+	pass(1)
+	got := migrationPendingEvents(t, cityPath)
+	if len(got) != 1 {
+		t.Fatalf("entering the pending class emitted %d migration_pending events, want 1 (stderr: %s)", len(got), stderr.String())
+	}
+	e := got[0]
+	if e.Actor != "supervisor" || e.Subject != "wedged-city" {
+		t.Fatalf("event actor/subject = %q/%q, want supervisor/wedged-city", e.Actor, e.Subject)
+	}
+	var payload events.BeadsSchemaMigrationPendingPayload
+	if err := json.Unmarshal(e.Payload, &payload); err != nil {
+		t.Fatalf("payload: %v (%s)", err, e.Payload)
+	}
+	want := events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Command: bdMigrateSchemaForceCommand}
+	if payload != want {
+		t.Fatalf("payload = %+v, want %+v", payload, want)
+	}
+
+	// Every 60s re-check that still finds the store unmigrated is a retry, not
+	// a transition.
+	pass(2)
+	pass(3)
+	if n := len(migrationPendingEvents(t, cityPath)); n != 1 {
+		t.Fatalf("re-checks emitted %d migration_pending events in total, want still 1", n)
+	}
+
+	// Leaving the class (here: a transient failure) clears the latch, so the
+	// next entry is a new transition.
+	failure = "controller lock: lock held by another process"
+	pass(4)
+	if n := len(migrationPendingEvents(t, cityPath)); n != 1 {
+		t.Fatalf("a non-pending failure emitted a migration_pending event (total %d)", n)
+	}
+	failure = "beads lifecycle: init city beads: " + bd14ProxiedRead
+	pass(5)
+	pass(6)
+	got = migrationPendingEvents(t, cityPath)
+	if len(got) != 2 {
+		t.Fatalf("re-entering the pending class: %d events in total, want 2", len(got))
+	}
+	if err := json.Unmarshal(got[1].Payload, &payload); err != nil || payload.Command != bdMigrateSchemaCommand {
+		t.Fatalf("second event payload = %+v (%v), want the plain command", payload, err)
+	}
+
+	// The structural classes never emit it.
+	failure = "beads lifecycle: init city beads: " + bd14GatewayRefusal
+	pass(7)
+	if n := len(migrationPendingEvents(t, cityPath)); n != 2 {
+		t.Fatalf("a gateway-owned schema emitted a migration_pending event (total %d)", n)
 	}
 }
