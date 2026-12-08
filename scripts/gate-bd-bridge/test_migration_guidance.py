@@ -88,6 +88,19 @@ class CommandTest(unittest.TestCase):
             self.assertTrue(cmd.endswith("migrate schema"), cmd)
 
 
+class ViaGCTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def test_via_gc_exit_codes(self):
+        managed = os.path.join(self.dir, "managed")
+        proxied = os.path.join(self.dir, "proxied")
+        scope(managed, "server", auto_start_false=True)
+        scope(proxied, "proxied-server")
+        self.assertEqual(mg.main(["via-gc", "--root", managed]), 0)
+        self.assertEqual(mg.main(["via-gc", "--root", proxied]), 1)
+
+
 class RowsTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()

@@ -22,6 +22,7 @@ Subcommands:
   command --kind city|rig [--name N] --root R --city C [--force]
   rows --log START_LOG --city C --scope city:ROOT --scope rig:NAME:ROOT [--force LABEL]...
   supervisor --log SUPERVISOR_LOG
+  via-gc --root R      exit 0 when R is a gc-managed Dolt scope (via_gc), else 1
 """
 
 import argparse
@@ -141,7 +142,15 @@ def main(argv):
     r.add_argument("--force", action="append", default=[], help="a scope label that syncs with a Dolt remote")
     s = sub.add_parser("supervisor")
     s.add_argument("--log", required=True)
+    v = sub.add_parser("via-gc")
+    v.add_argument("--root", required=True)
     a = p.parse_args(argv)
+
+    if a.cmd == "via-gc":
+        ok = via_gc(a.root)
+        print(f"{a.root}: dolt_mode={_dolt_mode(a.root)!r} auto-start-false={_auto_start_disabled(a.root)} "
+              f"-> {'gc-managed Dolt' if ok else 'not gc-managed'}")
+        return 0 if ok else 1
 
     if a.cmd == "command":
         print(command(a.kind, a.name, a.root, a.city, a.force))

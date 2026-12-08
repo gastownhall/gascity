@@ -5,6 +5,7 @@
 #   GC_HOTFIX_BIN=/path/to/gc run-cell.sh drill    <cell> <bd-version> <dolt-version> <topology>
 #   GC_HOTFIX_BIN=/path/to/gc run-cell.sh upgrade  <cell>
 #   GC_HOTFIX_BIN=/path/to/gc run-cell.sh store-ahead <cell>
+#   GC_HOTFIX_BIN=/path/to/gc run-cell.sh upgrade-managed <cell>
 #   GC_HOTFIX_BIN=/path/to/gc run-cell.sh guard    <cell> <old|fake>
 #
 #   topology: proxied (the default `gc init`), direct (bd-owned server mode,
@@ -475,6 +476,78 @@ cmd_store_ahead() {
   finish "D4 store ahead: a bd $GATE_BD_NEXT store under bd $GATE_BD_CONTROL -> gc start refuses"
 }
 
+# The gc-managed Dolt upgrade (WI-4's `gc bd [--rig] migrate schema` arm). gc
+# runs the sql-server itself and writes dolt.auto-start: false into every
+# scope, so a plain bd cannot reach a stopped store and the guidance routes the
+# migration through `gc bd`. Only a pre-journal gc creates this shape, so the
+# city is made by GATE_GC_LEGACY_VERSION and driven by the build from rig add
+# on, as the acceptance suite's M5 shape does.
+cmd_upgrade_managed() {
+  setup_env
+  install_gcity
+  local gc_legacy bd_old bd_new dolt_old dolt_new
+  gc_legacy="$(install_gc_release "$GATE_GC_LEGACY_VERSION")"
+  bd_old="$(install_bd "$GATE_BD_CONTROL")"
+  bd_new="$(install_bd "$GATE_BD_NEXT")"
+  dolt_old="$(install_dolt "$GATE_DOLT_CONTROL")"
+  dolt_new="$(install_dolt "$GATE_DOLT_NEXT")"
+
+  # Phase 0: the legacy city. BD_ALLOW_REMOTE_MIGRATE=1 is the M5 fixture's
+  # consent (helpers.LegacyInitEnv): the legacy pack's bd init bounds its
+  # schema migration at 5s. It is scoped to init and rig add only, so the
+  # migration gate later sees no consent it did not ask for.
+  use_tools "$gc_legacy" "$bd_old" "$dolt_old"
+  record "phase-0" info observe "gc $GATE_GC_LEGACY_VERSION + bd $GATE_BD_CONTROL + dolt $GATE_DOLT_CONTROL"
+  mkdir -p "$(dirname "$CITY")"
+  make_git_rig "$RIG"
+  expect_ok "gc-init-legacy-managed" required env BD_ALLOW_REMOTE_MIGRATE=1 \
+    gc init --skip-provider-readiness --no-start --provider claude "$CITY"
+  gc_stop_all "$CITY"
+
+  # Phase 1: the gc build, still bd 1.3.4.
+  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_old"
+  record "phase-1" info observe "gc hotfix + bd $GATE_BD_CONTROL"
+  expect_ok "gc-rig-add" required env BD_ALLOW_REMOTE_MIGRATE=1 gcity rig add "$RIG"
+  expect_ok "city-is-gc-managed" required python3 "$GATE_GUIDANCE" via-gc --root "$CITY"
+  expect_ok "rig-is-gc-managed" required python3 "$GATE_GUIDANCE" via-gc --root "$RIG"
+  start_city p1 required
+  work_loop p1 required
+  write_manifest
+  doctor_clean p1 required
+  stop_city p1
+
+  # Phase 2: bd 1.4. gc start refuses and routes each scope through gc bd.
+  use_tools "$GC_HOTFIX" "$bd_new" "$dolt_new"
+  record "phase-2" info observe "gc hotfix + bd $GATE_BD_NEXT + dolt $GATE_DOLT_NEXT, before migration"
+  gc supervisor stop --wait >/dev/null 2>&1 || true
+  expect_refused "gc-start-premigration" required \
+    'gc start: refusing to start: bd would refuse the beads stores listed above' gc start "$CITY"
+  run_step "premigration-guidance-rows" python3 "$GATE_GUIDANCE" rows --log "$STEP_LOG" --city "$CITY" \
+    --scope "city:$CITY" --scope "rig:$RIG_NAME:$RIG"
+  local status=pass
+  [[ "$STEP_RC" -eq 0 ]] || status=fail
+  record "premigration-guidance-routes-through-gc-bd" "$status" required "$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+  gc_stop_all "$CITY"
+
+  # Phase 3: backup, then `gc bd migrate schema` / `gc bd --rig <name> migrate
+  # schema` from the city, with the city stopped.
+  local backup="$GATE_ROOT/backup-$GATE_CELL.tgz"
+  expect_ok "backup-city-and-rig" required tar -C "$GATE_ROOT/w-$GATE_CELL" -czf "$backup" city gaterig
+  local city_cmd rig_cmd
+  city_cmd="$(migrate_cmd_for city "" "$CITY")"
+  rig_cmd="$(migrate_cmd_for rig "$RIG_NAME" "$RIG")"
+  check "migrate-goes-through-gc-bd" required "city: $city_cmd; rig: $rig_cmd" \
+    test "$city_cmd" = "cd $CITY && gc bd migrate schema" -a "$rig_cmd" = "cd $CITY && gc bd --rig $RIG_NAME migrate schema"
+  migrate_scopes
+  gc_stop_all "$CITY"
+  start_city p3 required
+  verify_manifest_after_migration p3 required
+  observe_readers p3 required
+  doctor_clean p3 required
+  stop_city p3
+  finish "gc-managed upgrade: gc $GATE_GC_LEGACY_VERSION+bd $GATE_BD_CONTROL -> gc hotfix -> bd $GATE_BD_NEXT -> gc bd migrate schema"
+}
+
 write_manifest_after_p1() {
   # verify_manifest closed the claimed item; the manifest's claimed item is now
   # closed, so later phases check it as closed.
@@ -638,6 +711,7 @@ case "$mode" in
   drill) cmd_drill "${3:?bd version}" "${4:?dolt version}" "${5:?topology}" ;;
   upgrade) cmd_upgrade ;;
   store-ahead) cmd_store_ahead ;;
+  upgrade-managed) cmd_upgrade_managed ;;
   guard) cmd_guard "${3:?old|fake}" ;;
   *)
     echo "unknown mode $mode" >&2

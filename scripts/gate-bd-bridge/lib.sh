@@ -39,6 +39,10 @@ GATE_DOLT_PINNED="${GATE_DOLT_PINNED:-$(sed -n 's/^DOLT_VERSION=//p' "$GATE_REPO
 # The released gc the upgrade drill starts from, and its tarball SHA-256s
 # (gascity_1.5.1_checksums.txt on the v1.5.1 release).
 : "${GATE_GC_BASE_VERSION:=v1.5.1}"
+# A pre-journal gc (before #6273 made proxied the default), the only kind that
+# still creates the gc-managed Dolt topology the c-upgrade-managed cell starts
+# from (test/acceptance/helpers/beads_topology.go M5).
+: "${GATE_GC_LEGACY_VERSION:=v1.3.1}"
 
 # What the bridge release is expected to say: WI-1's exact refusal, and its
 # warn-mode line under GC_BD_VERSION_GUARD=warn.
@@ -155,7 +159,7 @@ tail_excerpt() {
 # ---------------------------------------------------------------------------
 # Binaries. Every artifact is verified against a pinned SHA-256 by the repo's
 # own installers (.github/scripts/install-{bd,dolt}-archive.sh); the gc base
-# release is verified here against gascity_1.5.1_checksums.txt.
+# releases are verified here against their gascity_<v>_checksums.txt.
 
 install_bd() { # VERSION -> prints the bd path
   local version="$1" dir="$GATE_TOOLS/bd-$1/bin"
@@ -179,6 +183,11 @@ gc_release_sha() { # VERSION TUPLE
     v1.5.1:linux_arm64) echo e75083c01562b1a66cb1931c336139693f51effa0e48dc91c402556bddf50e72 ;;
     v1.5.1:darwin_arm64) echo 26c56827bf1606f19720bd26b52f910700ff2d7fb7e1801da12ed7679d2e02a2 ;;
     v1.5.1:darwin_amd64) echo 6aac6aa31c5fab4552ed2b3ef44909ebd5474d3424e0550116a9aa846d0ae2a3 ;;
+    # gascity_1.3.1_checksums.txt on the v1.3.1 release.
+    v1.3.1:linux_amd64) echo b773b94d439085e78beb7983a3497f1f628d64feb049874ebedfa6a4c2aae21c ;;
+    v1.3.1:linux_arm64) echo 99a0243e56612da8ec9a891fbb69ede1a2051a71381403edaf42864fb697c538 ;;
+    v1.3.1:darwin_arm64) echo c6aebdca4f93ef2d32ceae565b487d7942361adc5901936fe7724cfd336691d5 ;;
+    v1.3.1:darwin_amd64) echo 66a59e05e8a181d1bfb5d7925b1d2a49b6e5399990cf8571d36da07eae23264d ;;
     *) return 1 ;;
   esac
 }
