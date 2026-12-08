@@ -27,6 +27,11 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
 )
 
+// rootIsCityInfrastructure classifies a scanned root before the pre-start
+// orphan kill. It is a variable so tests can supply a classification the host
+// does not produce under `go test`.
+var rootIsCityInfrastructure = proctable.RootIsCityInfrastructure
+
 // State represents the runtime state of a chat session.
 type State string
 
@@ -425,6 +430,9 @@ type Info struct {
 	// step started: with the work_started cell, the started records a release
 	// keeps a seat's claims by, read off the Info as off the bead.
 	ExecutionClaimStarted string // execution_claim_started (raw)
+	// CurrentlyProcessingWorkflowRoot is the RAW currently_processing_workflow_root
+	// metadata (CurrentWorkflowRootKey): the workflow root of the bead above.
+	CurrentlyProcessingWorkflowRoot string // currently_processing_workflow_root (raw)
 	// CoreHashBreakdown is the RAW core_hash_breakdown metadata (a JSON blob). The
 	// config-drift path feeds it verbatim to runtime.CoreFingerprintDriftFieldsFromJSON
 	// / LogCoreFingerprintDrift for the drift trace payload; the mirror keeps the
@@ -650,7 +658,13 @@ type Manager struct {
 	staleKeyDetectionWaiter StaleKeyDetectionWaiter
 	leaseTTL                time.Duration       // the runtime lease records' TTL (WithRuntimeLeaseTTL)
 	deferredSubmits         DeferredSubmitQueue // injected deferred-submit queue (WithDeferredSubmitQueue)
+	orphanScanBudget        time.Duration       // longest the pre-start orphan scan may run before the start is deferred
 }
+
+// defaultOrphanScanBudget is how long a start waits for its pre-start orphan
+// scan. A healthy /proc walk takes milliseconds; one that has not finished by
+// then is wedged on a hung read.
+const defaultOrphanScanBudget = 10 * time.Second
 
 // PruneResult reports which sessions were pruned and which queued wait nudges
 // should be eagerly withdrawn afterward.
@@ -772,27 +786,87 @@ func (m *Manager) persistTransport(id, provider, transport string) {
 }
 
 // killExistingOrphans terminates any untracked runtime whose session ID and
-// city match the session about to start, then confirms each is dead. It returns
+// city match the session about to start, then confirms each is dead. Roots
+// owned elsewhere are left running: city infrastructure
+// (proctable.IsCityInfrastructureRoot) and detached user services
+// (proctable.DetachedUserServiceUnit). It returns
 // a non-nil error when an orphan could not be confirmed dead, or, terminating
 // nothing, when the provider claims one of them as a live runtime it does not
 // list (LiveUnlisted, an error wrapping runtime.ErrRuntimeUnavailable), so
 // callers gating a Start can refuse rather than race a survivor for the same
-// work. A scan error is logged and treated as fail-closed (see
-// FindRuntimesBySessionID): the orphans the scan did surface are still
-// terminated unless one of them is LiveUnlisted, which terminates none, and
-// matching the started replacement is impossible because it does not exist
-// yet.
+// work.
+//
+// The roots a failed scan did surface are still killed, unless one of them is
+// LiveUnlisted, which terminates none: a partial result is worth acting on. Where orphanScanErrorsRefuseStart is set (Windows), the scan
+// error is then fatal to the gate too, joined with any termination failures
+// rather than logged, because an incomplete scan cannot establish the one fact
+// this gate exists to establish. Elsewhere it is only logged, as
+// ProcessTableScanner allows.
+//
+// On Windows the gate also refuses while a session a more elevated gc started
+// in this city could still be running, since the scan here cannot read it, and
+// records a start made from above medium integrity for the same reason. Both
+// apply to every provider, whether or not it can scan the process table: the
+// elevation fence is about the city, and nothing here tells where a provider
+// runs its processes, so no provider is exempt from it.
+//
+// Where terminating a root can leave a descendant the termination could not
+// reach (proctable.RescanAfterTermination), that descendant still carries the
+// session's identity and is reported as a root by any scan made after it lost
+// its parent. The gate scans again until a pass terminates nothing, and
+// refuses if the orphans keep coming after maxOrphanPasses.
+//
+// Each scan is bounded by the shorter of ctx and the manager's orphan-scan
+// budget. A scan that does not finish says nothing about what is running, so
+// nothing is terminated and the error wraps runtime.ErrRuntimeUnavailable: the
+// caller defers the start instead of failing it. Termination of an in-flight
+// root cannot be interrupted, but ctx is checked between roots; roots left
+// untouched when it is done are reported the same way.
 func (m *Manager) killExistingOrphans(ctx context.Context, sessionID string) error {
-	_ = ctx
+	if err := checkElevatedSessions(m.cityPath); err != nil {
+		return err
+	}
 	scanner, ok := runtime.AsProcessTableScanner(m.sp)
 	if !ok || sessionID == "" {
-		return nil
-	}
-	found, err := scanner.FindRuntimesBySessionID(sessionID)
-	if err != nil {
-		log.Printf("session: scanning for orphaned runtimes for %s (failing closed): %s", sessionID, proctable.SummarizeScanError(err))
+		return recordElevatedSessionStart(m.cityPath)
 	}
 	cityPath := pathutil.NormalizePathForCompare(strings.TrimSpace(m.cityPath))
+	for pass := 1; ; pass++ {
+		terminated, err := m.killOrphanPass(ctx, scanner, scanner.TerminateRuntime, sessionID, cityPath)
+		if err != nil {
+			return err
+		}
+		if terminated == 0 || !proctable.RescanAfterTermination {
+			break
+		}
+		if pass == maxOrphanPasses {
+			return fmt.Errorf("orphaned runtimes for %s were still appearing after %d passes of termination", sessionID, maxOrphanPasses)
+		}
+	}
+	return recordElevatedSessionStart(m.cityPath)
+}
+
+// maxOrphanPasses bounds how many scans the pre-start gate makes for orphans
+// its own terminations surfaced.
+const maxOrphanPasses = 3
+
+// killOrphanPass scans once for sessionID's untracked roots in cityPath and
+// terminates each with terminate, reporting how many it terminated.
+// killExistingOrphans passes the scanner's TerminateRuntime, so the runtime
+// verb is referenced, and lease-checked, in killExistingOrphans itself.
+func (m *Manager) killOrphanPass(ctx context.Context, scanner runtime.ProcessTableScanner, terminate func(runtime.LiveRuntime) error, sessionID, cityPath string) (int, error) {
+	// Its own key space: it must not collide with the latch keys other bounded
+	// calls take for the same city and session.
+	scanKey := "orphan-scan\x00" + cityPath + "\x00" + sessionID
+	found, scanErr := runtime.FindRuntimesBySessionIDBounded(ctx, scanner, scanKey, sessionID, m.orphanScanBudget)
+	if errors.Is(scanErr, runtime.ErrProcessTableScanUnavailable) {
+		log.Printf("session: orphan scan for %s did not finish; deferring start: %v", sessionID, scanErr)
+		return 0, fmt.Errorf("orphan scan for %s: %w", sessionID, scanErr)
+	}
+	if scanErr != nil && !orphanScanErrorsRefuseStart {
+		log.Printf("session: scanning for orphaned runtimes for %s (failing closed): %s", sessionID, proctable.SummarizeScanError(scanErr))
+	}
+	var termErrs []error
 	var orphans []runtime.LiveRuntime
 	for _, live := range found {
 		if live.IsTracked || live.SessionID != sessionID {
@@ -805,34 +879,98 @@ func (m *Manager) killExistingOrphans(ctx context.Context, sessionID string) err
 		// that merely inherited it: a managed Dolt scope watchdog or bd's
 		// db-proxy-child started from this session's shell. Terminating it
 		// signals its process group and takes the city's Dolt server down
-		// (#6316), so a same-session restart must never reach it.
-		if proctable.IsCityInfrastructureRoot(live.PID) {
+		// (#6316), so a same-session restart must never reach it. A root that
+		// cannot be classified is left running rather than terminated on a
+		// command line nobody read; where orphanScanErrorsRefuseStart is set
+		// the start is then refused, since the survivor may be this session's
+		// runtime.
+		infrastructure, err := rootIsCityInfrastructure(live)
+		if err != nil {
+			log.Printf("session: leaving process-table root for %s pid=%d running: %v", sessionID, live.PID, err)
+			if orphanScanErrorsRefuseStart {
+				termErrs = append(termErrs, fmt.Errorf("orphan pid=%d provider_name=%q: %w", live.PID, live.ProviderName, err))
+			}
+			continue
+		}
+		if infrastructure {
 			log.Printf("session: leaving process-table root for %s pid=%d alone: city infrastructure (managed Dolt watchdog or bd proxy)", sessionID, live.PID)
 			continue
 		}
 		// The provider claims this root as a live runtime of its own that it
 		// does not list: a pane of its socket that it cannot reach or that a
-		// failed listing missed. It is not an orphan, and a replacement would
-		// race it for the session's work, so the start refuses and terminates
-		// nothing. The reconciler defers a refused start without recording a
-		// failure, so the refusal is logged here.
+		// failed listing missed, or a root its failed listing cannot rule
+		// out. It is not an orphan, and a replacement would race it for the
+		// session's work, so the start refuses and terminates nothing.
 		if live.LiveUnlisted {
-			log.Printf("session: refusing to start %s: live runtime pid=%d ppid=%d belongs to the provider but is not listed by it", sessionID, live.PID, live.PPID)
-			return fmt.Errorf("live runtime pid=%d ppid=%d for session %s belongs to the provider but is not listed by it: %w", live.PID, live.PPID, sessionID, runtime.ErrRuntimeUnavailable)
+			return 0, refuseLiveUnlisted(sessionID, live, scanErr)
+		}
+		// A root in a foreign systemd user service carries the session's
+		// identity through the unit's environment (inherited from the user
+		// manager's environment, or set with `systemd-run --user --setenv`),
+		// and the unit owns it: it is neither the session's runtime nor an
+		// orphan of it, so the restart leaves it running and proceeds,
+		// logging its unit, ppid and command name. It is checked after the
+		// provider's claim so a live runtime the provider claims still
+		// refuses the start.
+		if unit := proctable.DetachedUserServiceUnit(live.PID); unit != "" {
+			log.Printf("session: leaving process-table root for %s pid=%d alone: detached user service %s (ppid=%d name=%q)", sessionID, live.PID, unit, live.PPID, live.Name)
+			continue
 		}
 		orphans = append(orphans, live)
 	}
-	var termErrs []error
-	for _, live := range orphans {
-		if err := scanner.TerminateRuntime(live); err != nil {
-			log.Printf("session: terminating orphaned runtime for %s pid=%d provider_name=%q: %v", sessionID, live.PID, live.ProviderName, err)
-			termErrs = append(termErrs, fmt.Errorf("orphan pid=%d provider_name=%q: %w", live.PID, live.ProviderName, err))
-		}
+	terminated, failed, deferred := terminateOrphans(ctx, terminate, sessionID, orphans)
+	if deferred != nil {
+		return terminated, deferred
 	}
+	termErrs = append(termErrs, failed...)
 	if len(termErrs) > 0 {
-		return fmt.Errorf("%d orphaned runtime(s) not confirmed dead: %w", len(termErrs), errors.Join(termErrs...))
+		unconfirmed := fmt.Errorf("%d orphaned runtime(s) not confirmed dead: %w", len(termErrs), errors.Join(termErrs...))
+		if scanErr != nil && orphanScanErrorsRefuseStart {
+			return terminated, errors.Join(unconfirmed, fmt.Errorf("scanning for orphaned runtimes for %s: %w", sessionID, scanErr))
+		}
+		return terminated, unconfirmed
 	}
-	return nil
+	if scanErr != nil && orphanScanErrorsRefuseStart {
+		return terminated, fmt.Errorf("scanning for orphaned runtimes for %s: %w", sessionID, scanErr)
+	}
+	return terminated, nil
+}
+
+// terminateOrphans terminates each root of orphans with terminate, checking ctx
+// before each one, and reports how many it terminated and the error of each
+// root it could not terminate. A termination already under way cannot be
+// interrupted. When ctx ends first, deferred reports the roots left
+// untouched, wrapping runtime.ErrRuntimeUnavailable so the caller defers the
+// start instead of failing it.
+func terminateOrphans(ctx context.Context, terminate func(runtime.LiveRuntime) error, sessionID string, orphans []runtime.LiveRuntime) (terminated int, failed []error, deferred error) {
+	for i, live := range orphans {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return terminated, failed, fmt.Errorf("%d orphaned runtime(s) not terminated: %w: %w", len(orphans)-i, runtime.ErrRuntimeUnavailable, ctxErr)
+		}
+		if err := terminate(live); err != nil {
+			log.Printf("session: terminating orphaned runtime for %s pid=%d provider_name=%q: %v", sessionID, live.PID, live.ProviderName, err)
+			failed = append(failed, fmt.Errorf("orphan pid=%d provider_name=%q: %w", live.PID, live.ProviderName, err))
+			continue
+		}
+		terminated++
+	}
+	return terminated, failed, nil
+}
+
+// refuseLiveUnlisted logs and returns killExistingOrphans' refusal to start
+// sessionID over live, a root its provider claims as a live runtime it does
+// not list. When the scan's tracking failed (scanErr holds a whole-scan
+// failure), the claim rests on a listing that could not rule the root out,
+// so the refusal names that failure rather than say the root is the
+// provider's. The reconciler defers a refused start without recording a
+// failure, so the refusal is logged here.
+func refuseLiveUnlisted(sessionID string, live runtime.LiveRuntime, scanErr error) error {
+	claim := "belongs to the provider but is not listed by it"
+	if proctable.HasWholeScanFailure(scanErr) {
+		claim = "may belong to the provider, whose listing could not rule it out (" + proctable.SummarizeScanError(scanErr) + ")"
+	}
+	log.Printf("session: refusing to start %s: live runtime pid=%d ppid=%d %s", sessionID, live.PID, live.PPID, claim)
+	return fmt.Errorf("live runtime pid=%d ppid=%d for session %s %s: %w", live.PID, live.PPID, sessionID, claim, runtime.ErrRuntimeUnavailable)
 }
 
 func (m *Manager) now() time.Time {
@@ -933,7 +1071,7 @@ func WithClock(clk clock.Clock) ManagerOption {
 // session provider, applying any capability options. It is the canonical
 // constructor; the named NewManager* variants below are one-line presets.
 func NewManagerWithOptions(store beads.SessionStore, sp runtime.Provider, opts ...ManagerOption) *Manager {
-	m := &Manager{store: store, sp: sp, staleKeyDetectionWaiter: waitForStaleKeyDetection}
+	m := &Manager{store: store, sp: sp, staleKeyDetectionWaiter: waitForStaleKeyDetection, orphanScanBudget: defaultOrphanScanBudget}
 	for _, opt := range opts {
 		opt(m)
 	}
@@ -1228,11 +1366,14 @@ func (m *Manager) createStarted(ctx context.Context, spec CreateOptions) (Info, 
 			}
 			return fmt.Errorf("starting session: %w", err)
 		}
-		m.queueStartupNudgeHandbackLocked(b, sessName)
+		turn := m.takeStartupTurn(sessName, inc.Fence().Token)
 		if metaErr := m.confirmStartedRuntimeMetadata(inc, sessName, &b); metaErr != nil {
 			if errors.Is(metaErr, ErrMintSuperseded) {
 				// The row records a newer incarnation: the runtime is its
-				// owner's to keep or reap, never stopped by name here.
+				// owner's to keep or reap, never stopped by name here. Its
+				// launch stands, so its first turn is queued: a claim drops
+				// it once another launch runs.
+				m.queueStartupTurnLocked(ctx, b, sessName, turn)
 				return metaErr
 			}
 			if stopErr := m.sp.Stop(sessName); stopErr != nil {
@@ -1243,6 +1384,7 @@ func (m *Manager) createStarted(ctx context.Context, spec CreateOptions) (Info, 
 			}
 			return metaErr
 		}
+		m.queueStartupTurnLocked(ctx, b, sessName, turn)
 
 		info = m.infoFromBead(b)
 		return nil
@@ -1830,6 +1972,7 @@ func (m *Manager) RequestFreshRestart(id string) error {
 		return m.store.SetMetadataBatch(id, map[string]string{
 			"restart_requested":          "true",
 			"continuation_reset_pending": "true",
+			ResetCommittedAtKey:          m.now().UTC().Format(time.RFC3339),
 		})
 	})
 }
@@ -1886,7 +2029,7 @@ func (m *Manager) CloseDetailed(ctx context.Context, by Actor, id string) (Close
 		if err := runtime.StopForCleanup(m.sp, sessName); err != nil {
 			return fmt.Errorf("stopping runtime for session %s: %w", id, err)
 		}
-		nudgeIDs, capped, err := NewStore(m.store).CancelWaits(id, time.Now().UTC())
+		nudgeIDs, capped, err := NewStore(m.store).CancelWaits(context.Background(), id, time.Now().UTC())
 		if err != nil {
 			log.Printf("session %s: closing after wait cancellation lookup failed: %v", id, err)
 		}
@@ -2297,7 +2440,7 @@ func (m *Manager) PruneDetailed(before time.Time, states ...State) (PruneResult,
 		if !ts.Before(before) {
 			continue
 		}
-		nudgeIDs, capped, err := NewStore(m.store).CancelWaits(b.ID, time.Now().UTC())
+		nudgeIDs, capped, err := NewStore(m.store).CancelWaits(context.Background(), b.ID, time.Now().UTC())
 		if err != nil && !beads.IsLookupLimitError(err) {
 			return result, fmt.Errorf("canceling waits for session %s: %w", b.ID, err)
 		}

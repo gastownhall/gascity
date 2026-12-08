@@ -357,10 +357,20 @@ const (
 	// stop parked its session; pendingwatch.RebuildSince says when.
 	SessionPending        = "session.pending"
 	SessionPendingCleared = "session.pending_cleared"
-	ConvoyCreated         = "convoy.created"
-	ConvoyClosed          = "convoy.closed"
-	ControllerStarted     = "controller.started"
-	ControllerStopped     = "controller.stopped"
+	// SessionCreated fires when a session joins the city's set of open
+	// sessions (a session bead created open, or a closed one reopened) and
+	// SessionClosed when one leaves it (its session bead closed), so a client
+	// tracks the session list from the stream instead of polling. The
+	// controller derives each from the ledger's session-bead notifications,
+	// once per transition (session.ListTransitions); the envelope's Subject
+	// and SessionID are the session bead.
+	SessionCreated = "session.created"
+	SessionClosed  = "session.closed"
+
+	ConvoyCreated     = "convoy.created"
+	ConvoyClosed      = "convoy.closed"
+	ControllerStarted = "controller.started"
+	ControllerStopped = "controller.stopped"
 	// ControlStalled fires once per disposition whose bounded retry budget
 	// expires: a semantic refusal the control dispatcher then QUARANTINES
 	// (error_class "semantic"), or a drift-pending wait whose loudness horizon
@@ -550,6 +560,34 @@ const (
 	StoreDiskWarn     = "gc.store.disk_warn"
 	StoreDiskCritical = "gc.store.disk_critical"
 
+	// Store-health events. Payloads and the degradation classes live in
+	// storehealth_payloads.go.
+	//
+	// StoreDegraded fires when the store health patrol trips a scope after
+	// a confirmed two-probe divergence (or a persistent write-path
+	// rejection). Its payload carries the degradation class, so subscribers
+	// can tell a wedged transport from a backend fault.
+	StoreDegraded = "store.degraded"
+	// StoreRecovered fires when a previously degraded scope's routed probe
+	// passes again.
+	StoreRecovered = "store.recovered"
+	// StoreProbeFailed fires for a single failed patrol probe before the
+	// consecutive-failure threshold is reached. It is the per-cycle
+	// forensic breadcrumb, not the degradation decision.
+	StoreProbeFailed = "store.probe_failed"
+	// BreakerStateChanged fires on every resilience breaker state
+	// transition (closed, open, half-open).
+	BreakerStateChanged = "breaker.state_changed"
+	// ControllerTickCompleted is the controller heartbeat, emitted once per
+	// completed reconcile tick. The stream is unsampled, so it is both a
+	// tick-age and slow-tick signal and a sound basis for tick-period
+	// arithmetic. One event per tick is patrol-cadence volume, not a hot
+	// path.
+	ControllerTickCompleted = "controller.tick_completed"
+	// DoctorAlert fires when a supervisor-cadence doctor check evaluates
+	// to red.
+	DoctorAlert = "doctor.alert"
+
 	// BackendCredentialResolved records that a credential for a storage
 	// backend was resolved for one scope. The payload names the backend,
 	// the scope and the resolution tier that supplied the value; it MUST
@@ -567,6 +605,15 @@ const (
 	// condition that should never happen, or that needs an operator. The
 	// payload's "alert" names it (cmd/gc reconcile_observe_v2.go).
 	ReconcilerAlert = "reconciler.alert"
+
+	// SessionStartupHealthAlert fires once per startup-health episode, when a
+	// session's consecutive cold-start failures cross the quarantine
+	// threshold. session.cold_start_timeout is emitted per attempt and is a
+	// raw datapoint; this is the escalation, carrying the consecutive count,
+	// the failure kind and how long starts are held back. AlertDisposition on
+	// the episode latches it to one alert per episode; a successful start
+	// clears the episode so the next one alerts independently (sr-xf2xj).
+	SessionStartupHealthAlert = "session.startup_health_alert"
 
 	// Emergency events are dolt-independent escalation records written to
 	// .gc/emergency and mirrored into the city event log.
@@ -648,6 +695,17 @@ const (
 	StorageBindingUnconverged   = "storage.binding.unconverged"
 	StorageBindingUncheckable   = "storage.binding.uncheckable"
 	StorageBindingNotConfigured = "storage.binding.not_configured"
+	// StorageBindingStranded reports a converged city whose work store holds
+	// infrastructure-class rows the binding does not serve — a write gc could
+	// not fence, such as an agent's plain `bd create` carrying
+	// gc.root_bead_id. The payload's serving field says whether the city
+	// serves degraded around them (the stranded rows invisible to their class
+	// readers) or refuses, because a stranded id is held in the binding by a
+	// different bead. The controller publishes it at boot and from its periodic
+	// read-only recheck whenever the stranded set changes, and a converged
+	// event once it is empty again. Alerting subscribes to this type: a
+	// stranded city no longer announces itself by refusing to start.
+	StorageBindingStranded = "storage.binding.stranded"
 
 	// StorageRigImport is published once per rig by `gc storage migrate
 	// --from-rigs`: what the import did for that rig (imported, clean,
@@ -667,6 +725,15 @@ const (
 // row's state, and only the row can say what that is.
 func IsJournalDerived(eventType string) bool {
 	return eventType == OpChanged || eventType == FactRecorded
+}
+
+// IsSessionListDerived reports whether eventType is one the controller
+// derives from session beads' bead.* notifications (session.created,
+// session.closed). No writer may author one: a client applies it to the
+// session list it read, and only the session bead can say whether the session
+// is open.
+func IsSessionListDerived(eventType string) bool {
+	return eventType == SessionCreated || eventType == SessionClosed
 }
 
 // KnownEventTypes lists every event-type constant this package defines.
@@ -694,6 +761,7 @@ var KnownEventTypes = []string{
 	SessionColdStartTimeout,
 	SessionConversationReset,
 	SessionPending, SessionPendingCleared,
+	SessionCreated, SessionClosed,
 	BeadCreated, BeadClosed, BeadDeleted, BeadUpdated,
 	BeadWorktreeReaped, BeadWorktreeReapSkipped,
 	BeadClaimRejected, BeadClaimReleased,
@@ -731,6 +799,9 @@ var KnownEventTypes = []string{
 	EventsRotated,
 	StoreMaintenanceDone, StoreMaintenanceFailed,
 	StoreDiskWarn, StoreDiskCritical,
+	StoreDegraded, StoreRecovered, StoreProbeFailed,
+	BreakerStateChanged,
+	ControllerTickCompleted, DoctorAlert,
 	BackendCredentialResolved,
 	EmergencySignaled, EmergencyAcked,
 	BeadsConditionalWritesDegraded, BeadsBlockedRecomputed,
@@ -738,11 +809,12 @@ var KnownEventTypes = []string{
 	OpChanged, FactRecorded,
 	StorageBindingConverged, StorageBindingGenesis,
 	StorageBindingUnconverged, StorageBindingUncheckable,
-	StorageBindingNotConfigured,
+	StorageBindingNotConfigured, StorageBindingStranded,
 	StorageRigImport, StorageRigResidue,
-	// ProviderHealthGateAlert and ReconcilerAlert are intentionally omitted
-	// from KnownEventTypes. Each is emitted by the reconciler but its typed
-	// SSE payload is not yet registered in internal/api (the payload registration lives in a
+	// ProviderHealthGateAlert, ReconcilerAlert and SessionStartupHealthAlert
+	// are intentionally omitted from KnownEventTypes. Each is emitted by the
+	// reconciler but its typed SSE payload is not yet registered in
+	// internal/api (the payload registration lives in a
 	// follow-up that adds the full SSE projection). Until then, subscribers
 	// receive it via the custom-event envelope.
 }
