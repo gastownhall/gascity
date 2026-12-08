@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/gastownhall/gascity/internal/bazeltest"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // roleEnv selects the role a re-executed test binary plays: "init" marks
@@ -299,11 +301,14 @@ func (b *syncBuffer) String() string {
 // lineTimeout bounds how long the test waits for one worker line.
 const lineTimeout = 10 * time.Second
 
-// startInit starts an init helper whose worker is of kind.
+// startInit starts an init helper whose worker is of kind. The helper leads
+// a process group of its own, so a test can signal that group the way a
+// terminal signals its foreground group without reaching the test binary.
 func startInit(t *testing.T, kind string) *initHelper {
 	t.Helper()
 	cmd := exec.Command(os.Args[0])
 	cmd.Env = withEnv(withEnv(bazeltest.HelperProcessEnv(os.Environ()), roleEnv, "init"), workerKindEnv, kind)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatalf("stdin pipe: %v", err)
@@ -392,13 +397,13 @@ func TestRunReapsAdoptedOrphans(t *testing.T) {
 	h.expectLine(t, "ready")
 	initPID := h.cmd.Process.Pid
 	var zombies []int
-	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(testutil.GoroutineRaceTimeout); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		if zombies = zombieChildren(initPID); len(zombies) == 0 {
 			break
 		}
 	}
 	if len(zombies) > 0 {
-		t.Fatalf("init %d left %d adopted orphans as zombies after 1s: %v", initPID, len(zombies), zombies)
+		t.Fatalf("init %d left %d adopted orphans as zombies after %v: %v", initPID, len(zombies), testutil.GoroutineRaceTimeout, zombies)
 	}
 	if code := h.finish(t); code != 0 {
 		t.Fatalf("init exit code = %d, want 0\nstderr:\n%s", code, h.stderr)
@@ -427,6 +432,33 @@ func TestRunForwardsEachSignalOnce(t *testing.T) {
 	_ = h.stdin.Close()
 	for _, sig := range forwardedSignals {
 		h.expectLine(t, fmt.Sprintf("count %d=1", sig))
+	}
+	if code := h.finish(t); code != 0 {
+		t.Fatalf("init exit code = %d, want 0\nstderr:\n%s", code, h.stderr)
+	}
+}
+
+// A signal sent to the init's process group, the way a terminal delivers
+// Ctrl-C to its foreground group, reaches the worker once: the worker leads a
+// process group of its own, so the init's forward is its only way in.
+func TestRunForwardsGroupSignalOnce(t *testing.T) {
+	h := startInit(t, "signals")
+	h.expectLine(t, "ready")
+	initPID := h.cmd.Process.Pid
+	sent := []syscall.Signal{syscall.SIGINT, syscall.SIGTERM}
+	for _, sig := range sent {
+		if err := syscall.Kill(-initPID, sig); err != nil {
+			t.Fatalf("signaling init process group %d with %v: %v", initPID, sig, err)
+		}
+		h.expectLine(t, fmt.Sprintf("got %d", sig))
+	}
+	_ = h.stdin.Close()
+	for _, sig := range forwardedSignals {
+		want := 0
+		if slices.Contains(sent, sig) {
+			want = 1
+		}
+		h.expectLine(t, fmt.Sprintf("count %d=%d", sig, want))
 	}
 	if code := h.finish(t); code != 0 {
 		t.Fatalf("init exit code = %d, want 0\nstderr:\n%s", code, h.stderr)

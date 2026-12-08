@@ -22,15 +22,22 @@ go_library(
 
 go_test(
     name = "pid1_test",
-    srcs = ["pid1_linux_test.go"],
+    srcs = [
+        "pid1_linux_test.go",
+        "testenv_import_test.go",
+    ],
     embed = [":pid1"],
-    deps = select({
+    deps = [
+        "//internal/testenv",
+    ] + select({
         "@rules_go//go/platform:android": [
             "//internal/bazeltest",
+            "//internal/testutil",
             "@org_golang_x_sys//unix",
         ],
         "@rules_go//go/platform:linux": [
             "//internal/bazeltest",
+            "//internal/testutil",
             "@org_golang_x_sys//unix",
         ],
         "//conditions:default": [],
