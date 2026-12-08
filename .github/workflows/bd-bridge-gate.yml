@@ -6,7 +6,8 @@
 #   a-drill-*   control: bd 1.3.4 through the same drill as B (the harness's
 #               own control; the full existing suite with bd 1.3.4 is the
 #               RC Gate's legacy jobs, see rc-gate.yml `bd-version`)
-#   b-*         bd 1.4.0-rc.4 on PATH: init/start/work loop/mail/sessions/
+#   b-*         bd 1.4 on PATH (input bd-next = RC Gate's bd14-version,
+#               default v1.4.0-rc.4): init/start/work loop/mail/sessions/
 #               doctor/restart per topology, with the foreign-handshake sentinel
 #   b-dolt-pinned  advisory: the proxied drill on deps.env's Dolt, which bd 1.4
 #               refuses below 2.6.0 outside embedded mode
@@ -25,6 +26,9 @@ on:
         type: string
         default: v1.3.4
       bd-next:
+        description: >-
+          The bd 1.4 release for the b-* and c-upgrade cells (RC Gate input
+          bd14-version). Must be pinned in .github/scripts/install-bd-archive.sh.
         type: string
         default: v1.4.0-rc.4
       dolt-next:
