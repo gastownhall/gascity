@@ -101,6 +101,29 @@ class SentinelTest(unittest.TestCase):
         self.assertEqual(rep["foreign"], [])
         self.assertEqual(rep["counts"]["tcp_probe"], 1)
 
+    def test_silent_client_that_gives_up_before_the_proxy_is_foreign(self):
+        # gc doctor's MySQL probe (proxyendpoint.ProbeSessionTimeout, 2s)
+        # waits for a greeting and gives up before bd 1.4's 5s close: the
+        # client closes first, but only after sitting silent for seconds.
+        rep = self.judge([
+            (0.0, 50006, PROXY_PORT, SYN, b""),
+            (0.0, PROXY_PORT, 50006, SYN | ACK, b""),
+            (2.0, 50006, PROXY_PORT, FIN | ACK, b""),
+        ])
+        self.assertEqual(len(rep["foreign"]), 1)
+        self.assertEqual(rep["foreign"][0]["class"], "silent_until_client_gave_up")
+        self.assertEqual(rep["counts"]["tcp_probe"], 0)
+
+    def test_silent_client_threshold_is_configurable(self):
+        write_pcap(self.pcap, [
+            (0.0, 50007, PROXY_PORT, SYN, b""),
+            (0.4, 50007, PROXY_PORT, FIN | ACK, b""),
+        ])
+        write_records(self.records)
+        self.assertEqual(hs.judge(self.pcap, self.records)["foreign"], [])
+        rep = hs.judge(self.pcap, self.records, silent_client_secs=0.3)
+        self.assertEqual(rep["foreign"][0]["class"], "silent_until_client_gave_up")
+
     def test_pre_1_4_proxy_without_control_proto_is_not_judged(self):
         rep = self.judge([
             (0.0, 50004, PROXY_PORT, SYN, b""),

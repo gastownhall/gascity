@@ -17,6 +17,13 @@ on:
           (Cell A: v1.3.4). Empty = BD_VERSION. ci_parity keeps ci.yml's pin.
         type: string
         default: ""
+      bd14-version:
+        description: >-
+          bd 1.4 release for the bd bridge b-* and c-upgrade cells (and the
+          fake 1.5.0 the guard cells wrap). Empty = v1.4.0-rc.4. The release
+          needs SHA-256 pins in .github/scripts/install-bd-archive.sh.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -479,6 +486,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/bd-bridge-gate.yml
+    with:
+      bd-next: ${{ inputs.bd14-version || 'v1.4.0-rc.4' }}
 
   rc_summary:
     name: RC summary

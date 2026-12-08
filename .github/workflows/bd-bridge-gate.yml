@@ -6,14 +6,25 @@
 #   a-drill-*   control: bd 1.3.4 through the same drill as B (the harness's
 #               own control; the full existing suite with bd 1.3.4 is the
 #               RC Gate's legacy jobs, see rc-gate.yml `bd-version`)
-#   b-*         bd 1.4.0-rc.4 on PATH: init/start/work loop/mail/sessions/
+#   a-control-dolt22  control: bd 1.3.4 on Dolt 2.2.0 (input dolt-floor), the
+#               pair v1.5.1 users run today, now that deps.env pins 2.6.0
+#   b-*         bd 1.4 on PATH (input bd-next = RC Gate's bd14-version,
+#               default v1.4.0-rc.4): init/start/work loop/mail/sessions/
 #               doctor/restart per topology, with the foreign-handshake sentinel
-#   b-dolt-pinned  advisory: the proxied drill on deps.env's Dolt, which bd 1.4
-#               refuses below 2.6.0 outside embedded mode
-#   c-upgrade   v1.5.1+bd 1.3.4 city -> gc hotfix -> bd 1.4 -> guidance, no
+#   c-upgrade   v1.5.1+bd 1.3.4+Dolt 2.2.0 city -> gc hotfix -> bd 1.4 and
+#               Dolt 2.6.0 together -> guidance, no
 #               silent migration (bd 1.3.4 oracle) -> backup -> migrate -> all
 #               items readable/writable, readers and doctor clean
+#   c-upgrade-managed  ADVISORY: the gc-managed Dolt upgrade (gc v1.3.1 makes
+#               the city): guidance routes each scope through
+#               `gc bd [--rig <name>] migrate schema`, which then migrates it
+#   d4-store-ahead  a store at bd 1.4's schema with bd 1.3.4 back on PATH:
+#               gc start refuses "store needs bd >= 1.4", the store reads back
 #   neg-*       bd 1.2.2 and a fake bd 1.5.0 refused with the guard message
+#
+# An advisory cell is non-blocking twice over: its job has continue-on-error
+# (matrix `advisory: true`), and the summary ignores its verdict (cells.json
+# `advisory`). Keep the two lists in step.
 #
 # Runs from RC Gate (rc-gate.yml, `scope: bridge|full`) on the dispatched ref.
 name: bd bridge gate
@@ -25,11 +36,21 @@ on:
         type: string
         default: v1.3.4
       bd-next:
+        description: >-
+          The bd 1.4 release for the b-* and c-upgrade cells (RC Gate input
+          bd14-version). Must be pinned in .github/scripts/install-bd-archive.sh.
         type: string
         default: v1.4.0-rc.4
       dolt-next:
         type: string
         default: "2.6.0"
+      dolt-floor:
+        description: >-
+          The Dolt v1.5.1 users run today, for a-control-dolt22 and the
+          start of c-upgrade and c-upgrade-managed. Must
+          be pinned in .github/scripts/install-dolt-archive.sh.
+        type: string
+        default: "2.2.0"
       guard-regex:
         description: Override the expected version-guard refusal (extended regex).
         type: string
@@ -73,6 +94,7 @@ jobs:
     needs: build_gc
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
+    continue-on-error: ${{ matrix.advisory == true }}
     strategy:
       fail-fast: false
       matrix:
@@ -81,12 +103,14 @@ jobs:
           - { id: a-drill-split, args: "drill a-drill-split BD_CONTROL DOLT_PINNED split" }
           - { id: a-drill-direct, args: "drill a-drill-direct BD_CONTROL DOLT_PINNED direct" }
           - { id: a-drill-embedded, args: "drill a-drill-embedded BD_CONTROL DOLT_PINNED embedded" }
+          - { id: a-control-dolt22, args: "drill a-control-dolt22 BD_CONTROL DOLT_FLOOR proxied" }
           - { id: b-proxied, args: "drill b-proxied BD_NEXT DOLT_NEXT proxied" }
           - { id: b-direct, args: "drill b-direct BD_NEXT DOLT_NEXT direct" }
           - { id: b-embedded, args: "drill b-embedded BD_NEXT DOLT_NEXT embedded" }
           - { id: b-split, args: "drill b-split BD_NEXT DOLT_NEXT split" }
-          - { id: b-dolt-pinned, args: "drill b-dolt-pinned BD_NEXT DOLT_PINNED proxied" }
           - { id: c-upgrade, args: "upgrade c-upgrade" }
+          - { id: c-upgrade-managed, args: "upgrade-managed c-upgrade-managed", advisory: true }
+          - { id: d4-store-ahead, args: "store-ahead d4-store-ahead" }
           - { id: neg-bd-old, args: "guard neg-bd-old old" }
           - { id: neg-bd-fake-1.5.0, args: "guard neg-bd-fake-1.5.0 fake" }
           - { id: neg-bd-fake-1.5.0-warn, args: "guard-warn neg-bd-fake-1.5.0-warn" }
@@ -94,6 +118,7 @@ jobs:
       GATE_BD_CONTROL: ${{ inputs.bd-control }}
       GATE_BD_NEXT: ${{ inputs.bd-next }}
       GATE_DOLT_NEXT: ${{ inputs.dolt-next }}
+      GATE_DOLT_FLOOR: ${{ inputs.dolt-floor }}
       GATE_MIGRATE_CMD: ${{ inputs.migrate-cmd }}
       GATE_GUARD_REGEX_OVERRIDE: ${{ inputs.guard-regex }}
     steps:
@@ -118,6 +143,7 @@ jobs:
           args="${args//BD_NEXT/$GATE_BD_NEXT}"
           args="${args//DOLT_NEXT/$GATE_DOLT_NEXT}"
           args="${args//DOLT_PINNED/$dolt_pinned}"
+          args="${args//DOLT_FLOOR/$GATE_DOLT_FLOOR}"
           # shellcheck disable=SC2086
           scripts/gate-bd-bridge/run-cell.sh $args
       - name: Upload cell result
@@ -150,12 +176,14 @@ jobs:
             {"id": "a-drill-split", "title": "control: bd 1.3.4, split-store city"},
             {"id": "a-drill-direct", "title": "control: bd 1.3.4, bd-owned server mode"},
             {"id": "a-drill-embedded", "title": "control: bd 1.3.4, adopted embedded workspace"},
+            {"id": "a-control-dolt22", "title": "control: bd 1.3.4 + Dolt 2.2.0 (what v1.5.1 users run), proxied city"},
             {"id": "b-proxied", "title": "bd 1.4: default proxied city"},
             {"id": "b-direct", "title": "bd 1.4: bd-owned server mode (--beads-transport direct)"},
             {"id": "b-embedded", "title": "bd 1.4: adopted embedded workspace"},
             {"id": "b-split", "title": "bd 1.4: split-store city"},
-            {"id": "b-dolt-pinned", "title": "bd 1.4 on deps.env Dolt (advisory: is a Dolt bump required?)", "advisory": true},
             {"id": "c-upgrade", "title": "upgrade drill v1.5.1+bd 1.3.4 -> hotfix -> bd 1.4 -> migrate"},
+            {"id": "c-upgrade-managed", "title": "gc-managed Dolt upgrade: gc v1.3.1 city -> hotfix -> bd 1.4 -> gc bd [--rig] migrate schema", "advisory": true},
+            {"id": "d4-store-ahead", "title": "D4: bd 1.4 store under bd 1.3.4 -> gc start refuses (store needs bd >= 1.4)"},
             {"id": "neg-bd-old", "title": "bd 1.2.2 refused"},
             {"id": "neg-bd-fake-1.5.0", "title": "fake bd 1.5.0 refused"},
             {"id": "neg-bd-fake-1.5.0-warn", "title": "GC_BD_VERSION_GUARD=warn: fake bd 1.5.0 allowed with the warning"}

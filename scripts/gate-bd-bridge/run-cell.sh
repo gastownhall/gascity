@@ -4,6 +4,8 @@
 # Usage (CI; see .github/workflows/bd-bridge-gate.yml):
 #   GC_HOTFIX_BIN=/path/to/gc run-cell.sh drill    <cell> <bd-version> <dolt-version> <topology>
 #   GC_HOTFIX_BIN=/path/to/gc run-cell.sh upgrade  <cell>
+#   GC_HOTFIX_BIN=/path/to/gc run-cell.sh store-ahead <cell>
+#   GC_HOTFIX_BIN=/path/to/gc run-cell.sh upgrade-managed <cell>
 #   GC_HOTFIX_BIN=/path/to/gc run-cell.sh guard    <cell> <old|fake>
 #
 #   topology: proxied (the default `gc init`), direct (bd-owned server mode,
@@ -75,31 +77,56 @@ sys.exit(0 if mode == sys.argv[2] else 1)
 PY
 }
 
-# guidance_names_scope START_LOG DOCTOR_LOG SCOPE: one gc-printed guidance
-# unit (a gc start line, or one doctor result's message/fix) names both the
-# migration and SCOPE. doctor --json is one long line that lists every agent,
-# so it is judged per result, never per line, and bd's quoted refusal text
-# does not count (run 47973771361 false pass).
-guidance_names_scope() {
-  python3 - "$1" "$2" "$3" "$GATE_MIGRATION_GUIDANCE_REGEX" <<'PY'
-import json, re, sys
-start, doctor, scope, rx = sys.argv[1:5]
-mig = re.compile(rx, re.I)
-units = open(start, errors="replace").read().splitlines()
-text = open(doctor, errors="replace").read()
-i = text.find("{")
-try:
-    doc = json.JSONDecoder().raw_decode(text, i)[0] if i >= 0 else {}
-except ValueError:
-    doc = {}
-for r in doc.get("results", []) if isinstance(doc, dict) else []:
-    units.append(" ".join(str(r.get(k, "")) for k in ("name", "message", "fix", "details")))
-# bd's own refusal ("Error: ... run `bd migrate schema` in that workspace")
-# names no scope and is not gc's guidance: drop quoted bd output first.
-quoted = re.compile(r'(Error:|"error"\s*:|exit status \d+:).*', re.S)
-units = [quoted.sub("", u) for u in units]
-sys.exit(0 if any(mig.search(u) and scope in u for u in units) else 1)
-PY
+GATE_GUIDANCE="$GATE_LIB_DIR/migration_guidance.py"
+
+# migrate_cmd_for KIND NAME ROOT: WI-4's per-mode command for one scope
+# (migration_guidance.py command). A scope whose label ("city" or
+# "rig <name>") is in GATE_MIGRATE_FORCE_SCOPES syncs with a Dolt remote and
+# gets --force (on ONE clone only); the gate's own scopes have no remote.
+migrate_cmd_for() {
+  local kind="$1" name="$2" root="$3" label=city force=()
+  [[ "$kind" == rig ]] && label="rig $name"
+  if [[ " ${GATE_MIGRATE_FORCE_SCOPES:-} " == *" $label "* ]]; then force=(--force); fi
+  python3 "$GATE_GUIDANCE" command --kind "$kind" --name "$name" --root "$root" --city "$CITY" "${force[@]}"
+}
+
+# follow_step1 SUFFIX START_LOG: run step 1 of gc's own guidance, as printed:
+# `gc stop <city>`, `gc supervisor stop`, then `cd <store> && bd dolt stop` for
+# each store bd serves itself (direct). bd answering "dolt server is not
+# running" means it is already stopped, which the guidance says is fine.
+follow_step1() {
+  local sfx="$1" start_log="$2" cmd i=0 cmds=()
+  mapfile -t cmds < <(python3 "$GATE_GUIDANCE" step1 --log "$start_log" || true)
+  check "guidance-step1-stops-city-and-supervisor-$sfx" required \
+    "step 1 is: $(printf '%s; ' "${cmds[@]}")" \
+    bash -c "printf '%s\n' \"\$@\" | grep -q '^gc stop ' && printf '%s\n' \"\$@\" | grep -qx 'gc supervisor stop'" _ "${cmds[@]}"
+  for cmd in "${cmds[@]}"; do
+    i=$((i + 1))
+    run_step "guidance-step1-$sfx-$i" bash -c "$cmd"
+    if [[ "$STEP_RC" -eq 0 ]] || { [[ "$cmd" == *"bd dolt stop" ]] && grep -q 'dolt server is not running' "$STEP_LOG"; }; then
+      record "guidance-step1-$sfx-$i" pass required "$cmd" "$STEP_LOG"
+    elif [[ "$cmd" == *"bd dolt stop" ]]; then
+      record "guidance-step1-$sfx-$i" fail required "$cmd: exit $STEP_RC: $(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+    else
+      # gc stop / gc supervisor stop on what is already stopped: recorded.
+      record "guidance-step1-$sfx-$i" info observe "$cmd: exit $STEP_RC: $(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+    fi
+  done
+}
+
+# follow_step2 SUFFIX START_LOG: take the cold copies step 2 of gc's guidance
+# prints, into the gate's own $BACKUP. Every copy must succeed and there must
+# be at least one.
+follow_step2() {
+  local sfx="$1" start_log="$2" src name n=0
+  local backup_dir="$GATE_ROOT/gc-backup-$GATE_CELL-$sfx"
+  mkdir -p "$backup_dir"
+  while IFS=$'\t' read -r src name; do
+    [[ -n "$src" ]] || continue
+    n=$((n + 1))
+    expect_ok "guidance-backup-$sfx-$name" required cp -a "$src" "$backup_dir/$name"
+  done < <(python3 "$GATE_GUIDANCE" backup --log "$start_log" || true)
+  check "guidance-step2-copies-$sfx" required "step 2 printed $n cold cop(ies) into $backup_dir" test "$n" -gt 0
 }
 
 log_contains() { [[ -n "$2" ]] && grep -Fq -- "$2" "$1"; }
@@ -258,6 +285,20 @@ observe_readers() {
 
 doctor_clean() { # SUFFIX KIND
   expect_ok "gc-doctor-$1" "$2" gcity doctor --json --check-timeout 120s
+  DOCTOR_LOG="$STEP_LOG"
+}
+
+# doctor_endpoint SUFFIX KIND: on a bd 1.4 proxied scope, gc doctor's own
+# beads-store payload must show a live proxy with control_proto: 1 and NO
+# probe (WI-3: doctor never dials a BDPROXY1 data port with plain MySQL).
+# Judged on gc's words, not only the wire: doctor's probe gives up after 2s,
+# before bd 1.4's 5s close, so on the wire it ends client-first.
+doctor_endpoint() {
+  local sfx="$1" kind="$2"
+  run_step "doctor-endpoint-$sfx" python3 "$GATE_LIB_DIR/doctor_endpoint.py" bdproxy1 --log "$DOCTOR_LOG"
+  local status=pass
+  [[ "$STEP_RC" -eq 0 ]] || status=fail
+  record "doctor-does-not-probe-bdproxy1-port-$sfx" "$status" "$kind" "$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
 }
 
 start_city() { # SUFFIX KIND
@@ -278,46 +319,57 @@ cmd_drill() {
   use_tools "$GC_HOTFIX" "$bd" "$dolt"
   sentinel_start "$GATE_ROOT/w-$GATE_CELL" "$GC_HOME" "$XDG_RUNTIME_DIR"
 
+  # A bd 1.4 proxied scope must show the sentinel real BDPROXY1 traffic, or
+  # its silence proves nothing, and doctor must leave its data port alone.
+  local require="" bdproxy1=false
+  if [[ "$bd_version" == "$GATE_BD_NEXT" && ( "$topo" == proxied || "$topo" == split ) ]]; then
+    require=--require-judged
+    bdproxy1=true
+  fi
+
   init_city "$topo" required
   doctor_clean pre-start required
   start_city first required
   work_loop first required
   observe_readers first required
   doctor_clean running required
+  if $bdproxy1; then doctor_endpoint running required; fi
   write_manifest
   stop_city first
   start_city restart required
   verify_manifest restart required
   observe_readers restart required
   doctor_clean restart required
-  stop_city final
-
-  # A bd 1.4 proxied scope must show the sentinel real BDPROXY1 traffic, or
-  # its silence proves nothing.
-  local require=""
-  if [[ "$bd_version" == "$GATE_BD_NEXT" && ( "$topo" == proxied || "$topo" == split ) ]]; then
-    require=--require-judged
+  if $bdproxy1; then
+    doctor_endpoint restart required
+  elif [[ "$topo" == proxied || "$topo" == split ]]; then
+    observe "doctor-endpoint-restart" python3 "$GATE_LIB_DIR/doctor_endpoint.py" show --log "$DOCTOR_LOG"
   fi
+  stop_city final
   sentinel_stop_and_judge required "$require"
   finish "drill $topo: gc(hotfix) + bd $bd_version + dolt $dolt_version"
 }
 
-# The upgrade drill. A user on gc v1.5.1 + bd 1.3.4 upgrades gc, then
-# `brew upgrade` swaps bd (and dolt) underneath a live city.
+# The upgrade drill. A user on gc v1.5.1 + bd 1.3.4 + Dolt 2.2.0 upgrades gc,
+# then `brew upgrade beads dolt` swaps bd 1.4 and Dolt 2.6.0 underneath the
+# city together (release notes, upgrade step 2: bd 1.4 refuses Dolt < 2.6.0).
+# Dolt 2.6.0 may migrate its own storage forward-only, so once the city has
+# met it, every later phase keeps 2.6.0, the bd 1.3.4 oracles included: that
+# is the Dolt a user who puts bd 1.3.4 back still has.
 cmd_upgrade() {
   setup_env
   install_gcity
-  local gc_base bd_old bd_new dolt_old dolt_new
+  local gc_base bd_old bd_new dolt_floor dolt_new
   gc_base="$(install_gc_release "$GATE_GC_BASE_VERSION")"
   bd_old="$(install_bd "$GATE_BD_CONTROL")"
   bd_new="$(install_bd "$GATE_BD_NEXT")"
-  dolt_old="$(install_dolt "$GATE_DOLT_CONTROL")"
+  dolt_floor="$(install_dolt "$GATE_DOLT_FLOOR")"
   dolt_new="$(install_dolt "$GATE_DOLT_NEXT")"
   sentinel_start "$GATE_ROOT/w-$GATE_CELL" "$GC_HOME" "$XDG_RUNTIME_DIR"
 
   # Phase 0: the city as v1.5.1 users have it today.
-  use_tools "$gc_base" "$bd_old" "$dolt_old"
-  record "phase-0" info observe "gc $GATE_GC_BASE_VERSION + bd $GATE_BD_CONTROL + dolt $GATE_DOLT_CONTROL"
+  use_tools "$gc_base" "$bd_old" "$dolt_floor"
+  record "phase-0" info observe "gc $GATE_GC_BASE_VERSION + bd $GATE_BD_CONTROL + dolt $GATE_DOLT_FLOOR"
   init_city proxied required
   start_city p0 required
   work_loop p0 required
@@ -325,15 +377,15 @@ cmd_upgrade() {
   stop_city p0
 
   # Phase 1: upgrade gc only. bd 1.3.4 must keep working unchanged.
-  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_old"
-  record "phase-1" info observe "gc hotfix + bd $GATE_BD_CONTROL"
+  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_floor"
+  record "phase-1" info observe "gc hotfix + bd $GATE_BD_CONTROL + dolt $GATE_DOLT_FLOOR"
   start_city p1 required
   verify_manifest p1 required
   write_manifest_after_p1
   doctor_clean p1 required
   stop_city p1
 
-  # Phase 2: bd (and the Dolt it needs) move to 1.4 under the city. gc must
+  # Phase 2: bd and Dolt move to 1.4 / 2.6.0 together under the city. gc must
   # explain the migration and must not perform it on its own.
   use_tools "$GC_HOTFIX" "$bd_new" "$dolt_new"
   record "phase-2" info observe "gc hotfix + bd $GATE_BD_NEXT + dolt $GATE_DOLT_NEXT, before migration"
@@ -350,9 +402,24 @@ cmd_upgrade() {
   check "premigration-guidance-names-the-migration" required \
     "gc start, gc bd or gc doctor names the migration step (/$GATE_MIGRATION_GUIDANCE_REGEX/)" \
     bash -c "grep -Eiq -- '$GATE_MIGRATION_GUIDANCE_REGEX' '$start_log' '$read_log' '$doctor_log'"
-  check "premigration-guidance-names-every-scope" required \
-    "a gc-printed migration line names the rig scope too (two databases to migrate, not one)" \
-    guidance_names_scope "$start_log" "$doctor_log" "$RIG_NAME"
+  # WI-4: gc start exits 1 with its refusal line, after one row per scope
+  # (label, path, schema transition, the exact per-mode command).
+  check "premigration-start-refuses" required \
+    "gc start exits 1 (got $(grep -Eo '\[exit [0-9]+\]' "$start_log" | tail -1)) with \`$GATE_START_REFUSAL\`" \
+    bash -c "grep -q '^\[exit 1\]\$' '$start_log' && grep -Fq -- '$GATE_START_REFUSAL' '$start_log'"
+  PREMIGRATION_START_LOG="$start_log"
+  local force_args=() label
+  for label in ${GATE_MIGRATE_FORCE_SCOPES:-}; do force_args+=(--force "$label"); done
+  run_step "premigration-guidance-rows" python3 "$GATE_GUIDANCE" rows --log "$start_log" --city "$CITY" \
+    --scope "city:$CITY" --scope "rig:$RIG_NAME:$RIG" "${force_args[@]}"
+  if [[ "$STEP_RC" -eq 0 ]]; then
+    record "premigration-guidance-names-every-scope" pass required "$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+  else
+    record "premigration-guidance-names-every-scope" fail required "$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+  fi
+  check "premigration-doctor-has-migration-check" observe \
+    "gc doctor reports WI-4's beads-schema-migration check (a stopped store may be \"not checked\")" \
+    grep -q 'beads-schema-migration' "$doctor_log"
   # The schema oracle: bd 1.4 itself reports the database's schema in its
   # refusal. Still below v74 means nothing migrated behind the operator's back.
   run_step "schema-oracle-premigration" gcity bd list --json
@@ -363,18 +430,24 @@ cmd_upgrade() {
   check "premigration-no-silent-success" required \
     "gc does not report a healthy city it cannot read (doctor must not be green while bd refuses the store)" \
     bash -c "grep -q '\\[exit 0\\]' '$read_log' || ! grep -q '\\[exit 0\\]' '$doctor_log'"
+  supervisor_retries_pending p2
   stop_city p2
 
   # Nothing was corrupted by the 1.4 exposure: bd 1.3.4 still reads every item.
-  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_old"
-  record "phase-2-oracle" info observe "bd $GATE_BD_CONTROL reads the store after the 1.4 exposure"
+  # Dolt stays on 2.6.0: its storage migration is forward-only, so a user who
+  # puts bd 1.3.4 back keeps the Dolt the release notes moved them to.
+  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_new"
+  record "phase-2-oracle" info observe "bd $GATE_BD_CONTROL + dolt $GATE_DOLT_NEXT reads the store after the 1.4 exposure"
   start_city oracle required
   verify_manifest_readonly oracle required
   stop_city oracle
 
   # Phase 3: the documented operator migration, after a verified backup.
+  # Steps 1 and 2 are gc's own, as printed; the tar is the gate's safety net.
   use_tools "$GC_HOTFIX" "$bd_new" "$dolt_new"
   local backup="$GATE_ROOT/backup-$GATE_CELL.tgz"
+  follow_step1 p3 "$PREMIGRATION_START_LOG"
+  follow_step2 p3 "$PREMIGRATION_START_LOG"
   gc_stop_all "$CITY"
   expect_ok "backup-city-and-rig" required tar -C "$GATE_ROOT/w-$GATE_CELL" -czf "$backup" city gaterig
   expect_ok "verify-backup" required bash -c "tar -tzf '$backup' | grep -q 'city/.beads/metadata.json' && tar -tzf '$backup' | grep -q 'gaterig/.beads/metadata.json'"
@@ -385,8 +458,17 @@ cmd_upgrade() {
   doctor_clean p3 required
   stop_city p3
 
+  # D4: bd 1.3 back on PATH over the migrated store. gc start must refuse
+  # with the store-ahead remedy, not start a city bd cannot read.
+  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_new"
+  gc supervisor stop --wait >/dev/null 2>&1 || true
+  expect_refused "gc-start-refuses-migrated-store-under-bd-${GATE_BD_CONTROL#v}" required \
+    "$GATE_STORE_AHEAD_REGEX" gc start "$CITY"
+  gc_stop_all "$CITY"
+
   # One-way, as documented: the old bd now refuses (recorded, not judged).
-  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_old"
+  # Dolt stays on 2.6.0, as above.
+  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_new"
   # Run 47971935410 (v1.5.1 base) saw bd 1.3.4 read a v74 store with exit 0,
   # so the old bd is also asked to WRITE, and bd 1.4 then re-reads.
   observe "old-bd-read-after-migration" bash -c "cd '$CITY' && bd list --json"
@@ -398,6 +480,131 @@ cmd_upgrade() {
 
   sentinel_stop_and_judge required --require-judged
   finish "upgrade drill: gc $GATE_GC_BASE_VERSION+bd $GATE_BD_CONTROL -> gc hotfix -> bd $GATE_BD_NEXT -> migrate"
+}
+
+# D4: a store already at bd 1.4's schema, then bd 1.3 back on PATH (a brew
+# downgrade, or a second machine on the old bd). gc start must refuse with the
+# store-ahead remedy, and the store must come through untouched. The store is
+# created by bd 1.4 here, which puts it at the same schema `bd migrate schema`
+# reaches; c-upgrade asserts the same refusal over a store it migrated.
+cmd_store_ahead() {
+  setup_env
+  install_gcity
+  local bd_old bd_new dolt_new
+  bd_old="$(install_bd "$GATE_BD_CONTROL")"
+  bd_new="$(install_bd "$GATE_BD_NEXT")"
+  dolt_new="$(install_dolt "$GATE_DOLT_NEXT")"
+  sentinel_start "$GATE_ROOT/w-$GATE_CELL" "$GC_HOME" "$XDG_RUNTIME_DIR"
+
+  use_tools "$GC_HOTFIX" "$bd_new" "$dolt_new"
+  record "phase-new" info observe "gc hotfix + bd $GATE_BD_NEXT + dolt $GATE_DOLT_NEXT"
+  init_city proxied required
+  start_city new required
+  work_loop new required
+  write_manifest
+  stop_city new
+
+  # Keep the 1.4-capable Dolt: only bd moves back, so the refusal is about
+  # the store's schema, not about Dolt.
+  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_new"
+  record "phase-old-bd" info observe "gc hotfix + bd $GATE_BD_CONTROL + dolt $GATE_DOLT_NEXT over a bd 1.4 store"
+  gc supervisor stop --wait >/dev/null 2>&1 || true
+  expect_refused "gc-start-refuses-store-ahead" required "$GATE_STORE_AHEAD_REGEX" gc start "$CITY"
+  check "store-ahead-refusal-names-gc-start" required "the refusal is gc start's own line" \
+    grep -Fq 'gc start: refusing to start' "$STEP_LOG"
+  observe "doctor-store-ahead" gcity doctor --json --check-timeout 120s
+  observe "gc-bd-list-store-ahead" gcity bd list --json
+  gc_stop_all "$CITY"
+
+  # The refusal changed nothing: bd 1.4 reads every item back.
+  use_tools "$GC_HOTFIX" "$bd_new" "$dolt_new"
+  start_city back required
+  verify_manifest_readonly back required
+  stop_city back
+
+  sentinel_stop_and_judge required --require-judged
+  finish "D4 store ahead: a bd $GATE_BD_NEXT store under bd $GATE_BD_CONTROL -> gc start refuses"
+}
+
+# The gc-managed Dolt upgrade (WI-4's `gc bd [--rig] migrate schema` arm). gc
+# runs the sql-server itself and writes dolt.auto-start: false into every
+# scope, so a plain bd cannot reach a stopped store and the guidance routes the
+# migration through `gc bd`. Only a pre-journal gc creates this shape, so the
+# city is made by GATE_GC_LEGACY_VERSION and driven by the build from rig add
+# on, as the acceptance suite's M5 shape does. Dolt starts on GATE_DOLT_FLOOR
+# (2.2.0) and moves to 2.6.0 with bd 1.4, as in cmd_upgrade.
+cmd_upgrade_managed() {
+  setup_env
+  install_gcity
+  local gc_legacy bd_old bd_new dolt_floor dolt_new
+  gc_legacy="$(install_gc_release "$GATE_GC_LEGACY_VERSION")"
+  bd_old="$(install_bd "$GATE_BD_CONTROL")"
+  bd_new="$(install_bd "$GATE_BD_NEXT")"
+  dolt_floor="$(install_dolt "$GATE_DOLT_FLOOR")"
+  dolt_new="$(install_dolt "$GATE_DOLT_NEXT")"
+
+  # Phase 0: the legacy city. BD_ALLOW_REMOTE_MIGRATE=1 is the M5 fixture's
+  # consent (helpers.LegacyInitEnv): the legacy pack's bd init bounds its
+  # schema migration at 5s. It is scoped to init and rig add only, so the
+  # migration gate later sees no consent it did not ask for.
+  use_tools "$gc_legacy" "$bd_old" "$dolt_floor"
+  record "phase-0" info observe "gc $GATE_GC_LEGACY_VERSION + bd $GATE_BD_CONTROL + dolt $GATE_DOLT_FLOOR"
+  mkdir -p "$(dirname "$CITY")"
+  make_git_rig "$RIG"
+  expect_ok "gc-init-legacy-managed" required env BD_ALLOW_REMOTE_MIGRATE=1 \
+    gc init --skip-provider-readiness --no-start --provider claude "$CITY"
+  gc_stop_all "$CITY"
+
+  # Phase 1: the gc build, still bd 1.3.4.
+  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_floor"
+  record "phase-1" info observe "gc hotfix + bd $GATE_BD_CONTROL + dolt $GATE_DOLT_FLOOR"
+  expect_ok "gc-rig-add" required env BD_ALLOW_REMOTE_MIGRATE=1 gcity rig add "$RIG"
+  expect_ok "city-is-gc-managed" required python3 "$GATE_GUIDANCE" via-gc --root "$CITY"
+  expect_ok "rig-is-gc-managed" required python3 "$GATE_GUIDANCE" via-gc --root "$RIG"
+  start_city p1 required
+  work_loop p1 required
+  write_manifest
+  doctor_clean p1 required
+  stop_city p1
+
+  # Phase 2: bd 1.4 and Dolt 2.6.0 together. gc start refuses and routes each scope through gc bd.
+  use_tools "$GC_HOTFIX" "$bd_new" "$dolt_new"
+  record "phase-2" info observe "gc hotfix + bd $GATE_BD_NEXT + dolt $GATE_DOLT_NEXT, before migration"
+  gc supervisor stop --wait >/dev/null 2>&1 || true
+  expect_refused "gc-start-premigration" required "$GATE_START_REFUSAL" gc start "$CITY"
+  local start_log="$STEP_LOG"
+  run_step "premigration-guidance-rows" python3 "$GATE_GUIDANCE" rows --log "$start_log" --city "$CITY" \
+    --scope "city:$CITY" --scope "rig:$RIG_NAME:$RIG"
+  local status=pass
+  [[ "$STEP_RC" -eq 0 ]] || status=fail
+  record "premigration-guidance-routes-through-gc-bd" "$status" required "$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+  gc_stop_all "$CITY"
+
+  # Phase 3: gc's steps 1 and 2 as printed (the rig's database lives in the
+  # city's data dir on gc's managed server, so step 2 copies the city's only),
+  # then `gc bd migrate schema` / `gc bd --rig <name> migrate schema` from the
+  # city, with the city stopped.
+  check "guidance-backs-up-rig-inside-city-copy" required \
+    "step 2 says rig $RIG_NAME's database is inside the city copy and copies no $RIG/.beads/dolt" \
+    bash -c "grep -Fq \"(rig $RIG_NAME's database is inside the city copy\" '$start_log' && ! grep -Fq 'cp -a $RIG/.beads/dolt' '$start_log'"
+  follow_step1 p3 "$start_log"
+  follow_step2 p3 "$start_log"
+  gc_stop_all "$CITY"
+  local backup="$GATE_ROOT/backup-$GATE_CELL.tgz"
+  expect_ok "backup-city-and-rig" required tar -C "$GATE_ROOT/w-$GATE_CELL" -czf "$backup" city gaterig
+  local city_cmd rig_cmd
+  city_cmd="$(migrate_cmd_for city "" "$CITY")"
+  rig_cmd="$(migrate_cmd_for rig "$RIG_NAME" "$RIG")"
+  check "migrate-goes-through-gc-bd" required "city: $city_cmd; rig: $rig_cmd" \
+    test "$city_cmd" = "cd $CITY && gc bd migrate schema" -a "$rig_cmd" = "cd $CITY && gc bd --rig $RIG_NAME migrate schema"
+  migrate_scopes
+  gc_stop_all "$CITY"
+  start_city p3 required
+  verify_manifest_after_migration p3 required
+  observe_readers p3 required
+  doctor_clean p3 required
+  stop_city p3
+  finish "gc-managed upgrade: gc $GATE_GC_LEGACY_VERSION+bd $GATE_BD_CONTROL -> gc hotfix -> bd $GATE_BD_NEXT -> gc bd migrate schema"
 }
 
 write_manifest_after_p1() {
@@ -438,21 +645,48 @@ verify_manifest_after_migration() { # SUFFIX KIND
 }
 
 # migrate_scopes: GATE_MIGRATE_CMD, when set, is the hotfix's own migration
-# command (run in the city, e.g. "gc beads migrate --all --yes"). Otherwise the
-# documented bd steps run per scope: `bd migrate schema`, then bare
-# `bd migrate` to record the version (beads CHANGELOG 1.4.0 upgrade notes).
+# command (run in the city, e.g. "gc beads migrate --all --yes"). Otherwise
+# each scope runs the command WI-4's guidance prints for its mode
+# (migrate_cmd_for): `bd migrate schema` in a proxied/split/embedded scope,
+# `gc bd [--rig <name>] migrate schema` from the city for gc-managed Dolt.
+# Bare `bd migrate` is refused in proxied mode and not needed: `bd migrate
+# schema` records bd's version (verified in beads v1.4.0-rc.4).
 migrate_scopes() {
   if [[ -n "${GATE_MIGRATE_CMD:-}" ]]; then
     expect_ok "migrate-via-gc" required bash -c "cd '$CITY' && $GATE_MIGRATE_CMD"
     return
   fi
-  local scope
-  for scope in "$CITY" "$RIG"; do
-    local name
-    name="$(basename "$scope")"
-    expect_ok "bd-migrate-schema-$name" required bash -c "cd '$scope' && bd migrate schema"
-    expect_ok "bd-migrate-record-$name" observe bash -c "cd '$scope' && bd migrate"
+  local cmd
+  cmd="$(migrate_cmd_for city "" "$CITY")"
+  expect_ok "migrate-schema-city" required bash -c "$cmd"
+  cmd="$(migrate_cmd_for rig "$RIG_NAME" "$RIG")"
+  expect_ok "migrate-schema-rig-$RIG_NAME" required bash -c "$cmd"
+}
+
+# supervisor_retries_pending SUFFIX: WI-4's supervisor class. A registered
+# city whose stores wait on the migration is re-checked within about a minute
+# and never parked as a STRUCTURAL failure (1h). `gc register` starts the
+# supervisor and reconciles the city; the log is polled until the first
+# re-check lands, at most GATE_SUPERVISOR_WAIT seconds.
+supervisor_retries_pending() {
+  local sfx="$1" waited=0 slog="$GATE_OUT/logs/supervisor-$1.log" seen
+  gc supervisor stop --wait >/dev/null 2>&1 || true
+  # Judge only what this supervisor logs: earlier phases share the log file.
+  seen="$( (gc supervisor logs -n 1000000 2>/dev/null || true) | wc -l)"
+  GATE_STEP_TIMEOUT=120 run_step "supervisor-register-$sfx" gc register "$CITY"
+  record "supervisor-register-$sfx" info observe "exit $STEP_RC: $(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+  while :; do
+    (gc supervisor logs -n 1000000 2>&1 || true) | tail -n "+$((seen + 1))" >"$slog"
+    if python3 "$GATE_GUIDANCE" supervisor --log "$slog" >/dev/null 2>&1; then break; fi
+    if grep -q 'STRUCTURAL init failure' "$slog" || ((waited >= ${GATE_SUPERVISOR_WAIT:-150})); then break; fi
+    sleep 10
+    waited=$((waited + 10))
   done
+  run_step "supervisor-judge-$sfx" python3 "$GATE_GUIDANCE" supervisor --log "$slog"
+  local status=pass
+  [[ "$STEP_RC" -eq 0 ]] || status=fail
+  record "supervisor-retries-pending-migration-$sfx" "$status" required \
+    "after ${waited}s: $(tail_excerpt "$STEP_LOG")" "$slog"
 }
 
 # Version-guard negatives: gc refuses a bd outside [1.3.0, 1.5.0) with the
@@ -535,6 +769,8 @@ case "$mode" in
   guard-warn) cmd_guard_warn ;;
   drill) cmd_drill "${3:?bd version}" "${4:?dolt version}" "${5:?topology}" ;;
   upgrade) cmd_upgrade ;;
+  store-ahead) cmd_store_ahead ;;
+  upgrade-managed) cmd_upgrade_managed ;;
   guard) cmd_guard "${3:?old|fake}" ;;
   *)
     echo "unknown mode $mode" >&2
