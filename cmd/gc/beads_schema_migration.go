@@ -751,6 +751,7 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 		line("1.5.2 supports migrated stores (it uses the bd CLI for them).")
 		line("")
 		line("  1. gc stop %s", city)
+		line("     If a supervisor manages the city, also run `gc supervisor stop` (it stops every city it manages).")
 		var bdServed []scopeSchemaState
 		for _, s := range pending {
 			if s.BdServer {
@@ -758,7 +759,8 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 			}
 		}
 		if len(bdServed) > 0 {
-			line("     `gc stop` leaves running the Dolt server bd runs for each of these stores; stop it:")
+			line("     `gc stop` can leave running the Dolt server bd runs for each of these stores; stop it")
+			line("     (\"dolt server is not running\" from bd means it is already stopped):")
 			for _, s := range bdServed {
 				line("       cd %s && bd dolt stop", shellQuoteIfNeeded(s.Root))
 			}

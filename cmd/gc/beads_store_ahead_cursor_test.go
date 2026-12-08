@@ -279,7 +279,7 @@ func TestMigrationGuidanceStopsBdServedStoresBeforeTheBackup(t *testing.T) {
 	if !strings.Contains(text, `"dolt server is not running"`) {
 		t.Fatalf("the stop lines must say an already-stopped server is fine:\n%s", text)
 	}
-	if sup := strings.Index(text, "`gc supervisor stop`"); sup < stop || sup > backup {
+	if sup := strings.Index(text, "`gc supervisor stop`"); sup < stop || sup > strings.Index(text, "  2. Back up") {
 		t.Fatalf("want the supervisor stop line in step 1:\n%s", text)
 	}
 	backup := strings.Index(text, "  2. Back up")
