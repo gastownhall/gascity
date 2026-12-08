@@ -44,7 +44,10 @@ func ParseTriggerConfig(meta map[string]string) (TriggerConfig, error) {
 // waiting_trigger state and, when the condition exits 0, advances the loop by
 // pouring and activating the next iteration's wisp. A non-zero exit (or
 // timeout/error) keeps the loop waiting; the controller re-evaluates on the
-// next tick as beads change.
+// next tick as beads change. A pour that fails and leaves no live wisp under
+// the key holds the loop in waiting_manual (sling_failure) until the operator
+// retries it, and returns the hold's result with a *SlingFailureError carrying
+// the pour's cause.
 //
 // This is the tick-side counterpart to HandleWispClosed. Like that handler it
 // assumes single-writer-per-bead concurrency, which the controller event loop
@@ -125,21 +128,13 @@ func TriggerConditionEnv(meta map[string]string, beadID, cityPath, storePath str
 // advanceFromTrigger pours and activates the next iteration's wisp after the
 // trigger condition passes, transitioning the loop back to the active state.
 // The next wisp's idempotency key makes the pour crash-safe: a re-pour after a
-// crash returns the existing wisp rather than duplicating it.
+// crash returns the existing wisp rather than duplicating it. A failed pour
+// that left no live wisp under the key holds the loop in waiting_manual
+// (holdForSlingFailure).
 func (h *Handler) advanceFromTrigger(rootBeadID string, meta map[string]string, nextIteration int) (HandlerResult, error) {
-	nextKey := IdempotencyKey(rootBeadID, nextIteration)
-	formula := meta[FieldFormula]
-	vars := ExtractVars(meta)
-	evaluatePrompt := meta[FieldEvaluatePrompt]
-
-	nextWispID, err := h.Store.PourWisp(rootBeadID, formula, nextKey, vars, evaluatePrompt)
+	nextWispID, err := h.pourOrAdopt(rootBeadID, meta, IdempotencyKey(rootBeadID, nextIteration))
 	if err != nil {
-		existingID, found, lookupErr := h.Store.FindByIdempotencyKey(nextKey)
-		if lookupErr == nil && found {
-			nextWispID = existingID
-		} else {
-			return HandlerResult{}, fmt.Errorf("pouring wisp for iteration %d: %w", nextIteration, err)
-		}
+		return h.holdForSlingFailure(rootBeadID, meta, nextIteration, err)
 	}
 	if err := h.Store.ActivateWisp(nextWispID); err != nil {
 		return HandlerResult{}, fmt.Errorf("activating wisp %q: %w", nextWispID, err)
