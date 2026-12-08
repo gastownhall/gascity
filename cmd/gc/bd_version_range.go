@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -272,4 +273,39 @@ func newBDVersionRangeDoctorCheck(cityPath string) doctor.Check {
 		}
 		return bdVersionRangeDoctorReport(v, binary), nil
 	})
+}
+
+// bdOutOfRangeMarker is in every out-of-range refusal (bdUnsupportedMessage),
+// so the supervisor can classify one from its init failure text.
+const bdOutOfRangeMarker = "is not supported: this gc supports bd >= "
+
+// isBDOutOfRangeMessage reports whether msg is an out-of-range bd refusal.
+func isBDOutOfRangeMessage(msg string) bool {
+	return strings.Contains(msg, bdOutOfRangeMarker)
+}
+
+// supervisorCheckBDRange applies the bd range check `gc start` applies
+// (checkHardDependencies) to a supervisor city start, so a supervisor booting
+// with an out-of-range bd refuses the city with the same message instead of
+// failing later in an obscure way. GC_BD_VERSION_GUARD=warn downgrades the
+// refusal to a warning, as it does for `gc start`. A city that does not use
+// bd, a bd missing from PATH (the beads lifecycle reports that), and an
+// unparsed version (a dev build) all pass.
+func supervisorCheckBDRange(cityPath, cityName string, stderr io.Writer) error {
+	if !initNeedsBdTooling(cityPath) {
+		return nil
+	}
+	if _, err := initLookPath("bd"); err != nil {
+		return nil
+	}
+	v, err := cachedBDVersion("bd")
+	if err != nil || !v.Parsed || v.Supported() {
+		return nil
+	}
+	if bdVersionGuardWarnOnly() {
+		fmt.Fprintf(stderr, "gc supervisor: city '%s': warning: %s; continuing because %s\n", //nolint:errcheck // best-effort stderr
+			cityName, bdUnsupportedMessage(v), bdVersionGuardOverrideText())
+		return nil
+	}
+	return fmt.Errorf("%s; %s", bdUnsupportedMessage(v), bdOutOfRangeInstallHint)
 }

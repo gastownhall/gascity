@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
 )
 
@@ -770,5 +772,43 @@ func newBeadsSchemaMigrationDoctorCheck(cityPath string, cfg *config.City, cfgEr
 			},
 		})
 		return beadsSchemaMigrationReport(cityPath, res), nil
+	})
+}
+
+// migrationPendingEventPayload projects a pending-migration init failure into
+// the beads.schema.migration_pending payload.
+func migrationPendingEventPayload(msg string) events.BeadsSchemaMigrationPendingPayload {
+	r, _ := classifyBDSchemaRefusal(msg)
+	command := bdMigrateSchemaCommand
+	if r.Remedy == remedyForceOneClone {
+		command = bdMigrateSchemaForceCommand
+	}
+	return events.BeadsSchemaMigrationPendingPayload{
+		DBSchema:     r.DBVersion,
+		BinarySchema: r.BinaryVersion,
+		Command:      command,
+	}
+}
+
+// recordMigrationPendingEvent records one beads.schema.migration_pending event
+// in the city's event log. The supervisor calls it once per transition into
+// the pending class, never per re-check. Best-effort: a log that cannot be
+// opened is a warning.
+func recordMigrationPendingEvent(cityPath, cityName, msg string, stderr io.Writer) {
+	payload, err := json.Marshal(migrationPendingEventPayload(msg))
+	if err != nil {
+		return
+	}
+	rec, err := openCityEventsLog(cityPath, io.Discard)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc supervisor: city '%s': warning: %s event not recorded: %v\n", cityName, events.BeadsSchemaMigrationPending, err) //nolint:errcheck // best-effort stderr
+		return
+	}
+	defer rec.Close() //nolint:errcheck // best-effort close
+	rec.Record(events.Event{
+		Type:    events.BeadsSchemaMigrationPending,
+		Actor:   "supervisor",
+		Subject: cityName,
+		Payload: payload,
 	})
 }

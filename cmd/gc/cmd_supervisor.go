@@ -1804,7 +1804,10 @@ func classifyInitFailureMessage(msg string) initFailureClass {
 	if isMigrationPendingRefusal(msg) {
 		return initFailureMigrationPending
 	}
-	if strings.Contains(msg, "schema version mismatch") {
+	// An out-of-range bd (supervisorCheckBDRange) is structural too: only
+	// installing another bd fixes it, and a changed bd binary clears the
+	// backoff at once (initFailureBDChanged).
+	if strings.Contains(msg, "schema version mismatch") || isBDOutOfRangeMessage(msg) {
 		return initFailureStructural
 	}
 	return initFailureTransient
@@ -2199,6 +2202,7 @@ func startOneCity(
 		}
 		bdFingerprint := supervisorBDFingerprint(path)
 		class := classifyInitFailureMessage(msg)
+		emitPending := false
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			initStatus map[string]cityInitProgress,
@@ -2211,7 +2215,11 @@ func startOneCity(
 				ifrec = &initFailRecord{}
 				initFailures[path] = ifrec
 			}
+			// The pending latch is the previous failure's class: it clears
+			// when the city leaves the class (another failure, or a
+			// successful init removing the record).
 			wasPending := ifrec.lastError != "" && classifyInitFailureMessage(ifrec.lastError) == initFailureMigrationPending
+			emitPending = class == initFailureMigrationPending && !wasPending
 			ifrec.count++
 			ifrec.dirAbsent = 0
 			delay := initFailureBackoffDelay(ifrec.count, msg)
@@ -2224,12 +2232,17 @@ func startOneCity(
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending: bd refuses a store still at the bd 1.3 schema until `%s` runs in it, and gc never migrates. Run `gc start %s` or `gc doctor` for every store's steps (back up first; the migration is one-way). Re-checking every %s.\n", cityName, bdMigrateSchemaCommand, path, delay) //nolint:errcheck
 			case class == initFailureMigrationPending:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending, next check in %s\n", cityName, delay) //nolint:errcheck
+			case class == initFailureStructural && isBDOutOfRangeMessage(msg):
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: the bd on PATH is outside the supported range; install a supported bd (the city retries as soon as the bd binary changes), next check in %s\n", cityName, delay) //nolint:errcheck
 			case class == initFailureStructural:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix), next check in %s\n", cityName, delay) //nolint:errcheck
 			default:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': init failure #%d, next retry in %s\n", cityName, ifrec.count, delay) //nolint:errcheck
 			}
 		})
+		if emitPending {
+			recordMigrationPendingEvent(path, cityName, msg, stderr)
+		}
 	}
 
 	if err := ensureLegacyNamedPacksCached(path); err != nil {
@@ -2859,6 +2872,12 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 	}
 	if err := workspacesvc.ValidateRuntimeSupport(cfg.Services); err != nil {
 		return fmt.Errorf("validate services: %w", err)
+	}
+
+	// The bd range `gc start` enforces (checkHardDependencies), before
+	// anything runs bd.
+	if err := supervisorCheckBDRange(cityPath, cityName, stderr); err != nil {
+		return err
 	}
 
 	// Refresh builtin packs after config validation so commands and managed
