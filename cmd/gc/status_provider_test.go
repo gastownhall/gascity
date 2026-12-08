@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -780,4 +781,98 @@ func TestStatusProviderPassBudgetStartsAtFirstOverrun(t *testing.T) {
 			t.Fatal("partial = true, want false (no probe overran its budget)")
 		}
 	})
+}
+
+// mutationCountingProvider wraps a Fake and counts IsRunning probes, so a
+// test can tell whether a mutation through the wrapper dropped the memoized
+// snapshot.
+type mutationCountingProvider struct {
+	*runtime.Fake
+	isRunningCalls atomic.Int32
+}
+
+func (p *mutationCountingProvider) IsRunning(name string) bool {
+	p.isRunningCalls.Add(1)
+	return p.Fake.IsRunning(name)
+}
+
+func TestStatusProviderMutationsDropSnapshot(t *testing.T) {
+	mutations := []struct {
+		name    string
+		canFail bool
+		run     func(sp runtime.Provider) error
+	}{
+		{"Start", true, func(sp runtime.Provider) error {
+			return sp.Start(context.Background(), "fresh", runtime.Config{Command: "true"})
+		}},
+		{"Stop", true, func(sp runtime.Provider) error { return sp.Stop("worker") }},
+		{"Interrupt", true, func(sp runtime.Provider) error { return sp.Interrupt("worker") }},
+		{"Attach", true, func(sp runtime.Provider) error { return sp.Attach("worker") }},
+		{"Nudge", true, func(sp runtime.Provider) error { return sp.Nudge("worker", runtime.TextContent("wake")) }},
+		{"SetMeta", true, func(sp runtime.Provider) error { return sp.SetMeta("worker", "k", "v") }},
+		{"RemoveMeta", true, func(sp runtime.Provider) error { return sp.RemoveMeta("worker", "k") }},
+		{"ClearScrollback", true, func(sp runtime.Provider) error { return sp.ClearScrollback("worker") }},
+		{"CopyTo", true, func(sp runtime.Provider) error { return sp.CopyTo("worker", "/nonexistent-src", "dst") }},
+		{"SendKeys", true, func(sp runtime.Provider) error { return sp.SendKeys("worker", "Enter") }},
+		{"RunLive", true, func(sp runtime.Provider) error {
+			return sp.RunLive("worker", runtime.Config{Command: "true"})
+		}},
+		{"Relaunch", true, func(sp runtime.Provider) error {
+			return sp.(runtime.RelaunchProvider).Relaunch(context.Background(), "worker", runtime.Config{Command: "true"})
+		}},
+		{"Respond", true, func(sp runtime.Provider) error {
+			return sp.(runtime.InteractionProvider).Respond("worker", runtime.InteractionResponse{RequestID: "r1", Action: "answer", Text: "ok"})
+		}},
+		// RouteACP has no base implementation here (the Fake lacks the
+		// router), so it cannot fail; it must still drop the snapshot,
+		// because rerouting changes which backend later probes reach.
+		{"RouteACP", false, func(sp runtime.Provider) error {
+			if router, ok := sp.(interface{ RouteACP(string) }); ok {
+				router.RouteACP("worker")
+			}
+			return nil
+		}},
+	}
+
+	for _, variant := range []struct {
+		name string
+		fail bool
+	}{{"succeeds", false}, {"fails", true}} {
+		for _, m := range mutations {
+			t.Run(variant.name+"/"+m.name, func(t *testing.T) {
+				var fake *runtime.Fake
+				if variant.fail {
+					fake = runtime.NewFailFake()
+				} else {
+					fake = runtime.NewFake()
+				}
+				base := &mutationCountingProvider{Fake: fake}
+				if err := base.Start(context.Background(), "worker", runtime.Config{Command: "true"}); err != nil && !variant.fail {
+					t.Fatalf("setup Start: %v", err)
+				}
+				if !variant.fail {
+					// Respond needs a pending interaction to succeed.
+					base.PendingInteractions = map[string]*runtime.PendingInteraction{
+						"worker": {RequestID: "r1"},
+					}
+				}
+				wrapped := newBoundedStatusProvider(base)
+
+				wrapped.IsRunning("worker") // memoize the probe
+				before := base.isRunningCalls.Load()
+				err := m.run(wrapped)
+				if variant.fail && m.canFail {
+					if err == nil {
+						t.Fatalf("%s on a failing runtime returned nil, want an error", m.name)
+					}
+				} else if err != nil {
+					t.Fatalf("%s: %v", m.name, err)
+				}
+				wrapped.IsRunning("worker") // must re-enter the base
+				if got := base.isRunningCalls.Load(); got != before+1 {
+					t.Fatalf("base IsRunning calls after %s = %d, want %d (a mutation must drop the memoized snapshot)", m.name, got, before+1)
+				}
+			})
+		}
+	}
 }

@@ -218,16 +218,34 @@ func boundedStatusCall[T any](p *statusProvider, fallback T, fn func() T) T {
 	return awaitStatusProbe(p, cell, fallback)
 }
 
+// dropSnapshot discards the per-pass probe snapshot so later probes re-read
+// the runtime. Called after every mutating provider call, successful or not:
+// a failed mutation may still have changed runtime state. Callers already
+// waiting on an orphaned cell still get its answer; they were concurrent with
+// the mutation. stalledAt is kept: a stall is evidence about the runtime, not
+// about the snapshot.
+func (p *statusProvider) dropSnapshot() {
+	p.mu.Lock()
+	p.probes = nil
+	p.mu.Unlock()
+}
+
 func (p *statusProvider) Start(ctx context.Context, name string, cfg runtime.Config) error {
-	return p.base.Start(ctx, name, cfg)
+	err := p.base.Start(ctx, name, cfg)
+	p.dropSnapshot()
+	return err
 }
 
 func (p *statusProvider) Stop(name string) error {
-	return p.base.Stop(name)
+	err := p.base.Stop(name)
+	p.dropSnapshot()
+	return err
 }
 
 func (p *statusProvider) Interrupt(name string) error {
-	return p.base.Interrupt(name)
+	err := p.base.Interrupt(name)
+	p.dropSnapshot()
+	return err
 }
 
 func (p *statusProvider) IsRunning(name string) bool {
@@ -258,7 +276,9 @@ func (p *statusProvider) IsAttachedWithError(name string) (bool, error) {
 }
 
 func (p *statusProvider) Attach(name string) error {
-	return p.base.Attach(name)
+	err := p.base.Attach(name)
+	p.dropSnapshot()
+	return err
 }
 
 func (p *statusProvider) ProcessAlive(name string, processNames []string) bool {
@@ -287,11 +307,15 @@ func (p *statusProvider) ObserveLivenessWithError(name string, processNames []st
 }
 
 func (p *statusProvider) Nudge(name string, content []runtime.ContentBlock) error {
-	return p.base.Nudge(name, content)
+	err := p.base.Nudge(name, content)
+	p.dropSnapshot()
+	return err
 }
 
 func (p *statusProvider) SetMeta(name, key, value string) error {
-	return p.base.SetMeta(name, key, value)
+	err := p.base.SetMeta(name, key, value)
+	p.dropSnapshot()
+	return err
 }
 
 func (p *statusProvider) GetMeta(name, key string) (string, error) {
@@ -307,7 +331,9 @@ func (p *statusProvider) GetMeta(name, key string) (string, error) {
 }
 
 func (p *statusProvider) RemoveMeta(name, key string) error {
-	return p.base.RemoveMeta(name, key)
+	err := p.base.RemoveMeta(name, key)
+	p.dropSnapshot()
+	return err
 }
 
 func (p *statusProvider) Peek(name string, lines int) (string, error) {
@@ -335,10 +361,15 @@ func (p *statusProvider) ListRunning(prefix string) ([]string, error) {
 	return slices.Clone(got.value), got.err
 }
 
+// RouteACP reroutes a session name to the ACP backend when the base supports
+// it, then drops the snapshot: later probes for that name are answered by a
+// different backend, so earlier answers no longer apply. The drop happens
+// even without a base router — rerouting is a mutation either way.
 func (p *statusProvider) RouteACP(name string) {
 	if router, ok := p.base.(interface{ RouteACP(string) }); ok {
 		router.RouteACP(name)
 	}
+	p.dropSnapshot()
 }
 
 func (p *statusProvider) GetLastActivity(name string) (time.Time, error) {
@@ -354,29 +385,42 @@ func (p *statusProvider) GetLastActivity(name string) (time.Time, error) {
 }
 
 func (p *statusProvider) ClearScrollback(name string) error {
-	return p.base.ClearScrollback(name)
+	err := p.base.ClearScrollback(name)
+	p.dropSnapshot()
+	return err
 }
 
 func (p *statusProvider) CopyTo(name, src, relDst string) error {
-	return p.base.CopyTo(name, src, relDst)
+	err := p.base.CopyTo(name, src, relDst)
+	p.dropSnapshot()
+	return err
 }
 
 func (p *statusProvider) SendKeys(name string, keys ...string) error {
-	return p.base.SendKeys(name, keys...)
+	err := p.base.SendKeys(name, keys...)
+	p.dropSnapshot()
+	return err
 }
 
 func (p *statusProvider) RunLive(name string, cfg runtime.Config) error {
-	return p.base.RunLive(name, cfg)
+	err := p.base.RunLive(name, cfg)
+	p.dropSnapshot()
+	return err
 }
 
 // Relaunch forwards a warm-box agent relaunch to the wrapped provider when it
 // supports one, so the reconciler's RelaunchProvider type-assert is not masked
-// by the status wrapper. Not bounded — it is a mutation, not a status probe.
+// by the status wrapper. Not bounded — it is a mutation, not a status probe —
+// and like every mutation it drops the snapshot.
 func (p *statusProvider) Relaunch(ctx context.Context, name string, cfg runtime.Config) error {
+	var err error
 	if rp, ok := p.base.(runtime.RelaunchProvider); ok {
-		return rp.Relaunch(ctx, name, cfg)
+		err = rp.Relaunch(ctx, name, cfg)
+	} else {
+		err = runtime.ErrRelaunchUnsupported
 	}
-	return runtime.ErrRelaunchUnsupported
+	p.dropSnapshot()
+	return err
 }
 
 func (p *statusProvider) Capabilities() runtime.ProviderCapabilities {
@@ -400,9 +444,12 @@ func (p *statusProvider) Pending(name string) (*runtime.PendingInteraction, erro
 }
 
 func (p *statusProvider) Respond(name string, response runtime.InteractionResponse) error {
-	ip, ok := p.base.(runtime.InteractionProvider)
-	if !ok {
-		return runtime.ErrInteractionUnsupported
+	var err error
+	if ip, ok := p.base.(runtime.InteractionProvider); ok {
+		err = ip.Respond(name, response)
+	} else {
+		err = runtime.ErrInteractionUnsupported
 	}
-	return ip.Respond(name, response)
+	p.dropSnapshot()
+	return err
 }
