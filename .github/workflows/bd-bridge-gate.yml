@@ -47,7 +47,7 @@ on:
       dolt-floor:
         description: >-
           The Dolt v1.5.1 users run today, for a-control-dolt22 and the
-          start of c-upgrade. Must
+          start of c-upgrade and c-upgrade-managed. Must
           be pinned in .github/scripts/install-dolt-archive.sh.
         type: string
         default: "2.2.0"

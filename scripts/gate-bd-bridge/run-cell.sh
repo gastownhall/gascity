@@ -488,23 +488,24 @@ cmd_store_ahead() {
 # scope, so a plain bd cannot reach a stopped store and the guidance routes the
 # migration through `gc bd`. Only a pre-journal gc creates this shape, so the
 # city is made by GATE_GC_LEGACY_VERSION and driven by the build from rig add
-# on, as the acceptance suite's M5 shape does.
+# on, as the acceptance suite's M5 shape does. Dolt starts on GATE_DOLT_FLOOR
+# (2.2.0) and moves to 2.6.0 with bd 1.4, as in cmd_upgrade.
 cmd_upgrade_managed() {
   setup_env
   install_gcity
-  local gc_legacy bd_old bd_new dolt_old dolt_new
+  local gc_legacy bd_old bd_new dolt_floor dolt_new
   gc_legacy="$(install_gc_release "$GATE_GC_LEGACY_VERSION")"
   bd_old="$(install_bd "$GATE_BD_CONTROL")"
   bd_new="$(install_bd "$GATE_BD_NEXT")"
-  dolt_old="$(install_dolt "$GATE_DOLT_CONTROL")"
+  dolt_floor="$(install_dolt "$GATE_DOLT_FLOOR")"
   dolt_new="$(install_dolt "$GATE_DOLT_NEXT")"
 
   # Phase 0: the legacy city. BD_ALLOW_REMOTE_MIGRATE=1 is the M5 fixture's
   # consent (helpers.LegacyInitEnv): the legacy pack's bd init bounds its
   # schema migration at 5s. It is scoped to init and rig add only, so the
   # migration gate later sees no consent it did not ask for.
-  use_tools "$gc_legacy" "$bd_old" "$dolt_old"
-  record "phase-0" info observe "gc $GATE_GC_LEGACY_VERSION + bd $GATE_BD_CONTROL + dolt $GATE_DOLT_CONTROL"
+  use_tools "$gc_legacy" "$bd_old" "$dolt_floor"
+  record "phase-0" info observe "gc $GATE_GC_LEGACY_VERSION + bd $GATE_BD_CONTROL + dolt $GATE_DOLT_FLOOR"
   mkdir -p "$(dirname "$CITY")"
   make_git_rig "$RIG"
   expect_ok "gc-init-legacy-managed" required env BD_ALLOW_REMOTE_MIGRATE=1 \
@@ -512,8 +513,8 @@ cmd_upgrade_managed() {
   gc_stop_all "$CITY"
 
   # Phase 1: the gc build, still bd 1.3.4.
-  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_old"
-  record "phase-1" info observe "gc hotfix + bd $GATE_BD_CONTROL"
+  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_floor"
+  record "phase-1" info observe "gc hotfix + bd $GATE_BD_CONTROL + dolt $GATE_DOLT_FLOOR"
   expect_ok "gc-rig-add" required env BD_ALLOW_REMOTE_MIGRATE=1 gcity rig add "$RIG"
   expect_ok "city-is-gc-managed" required python3 "$GATE_GUIDANCE" via-gc --root "$CITY"
   expect_ok "rig-is-gc-managed" required python3 "$GATE_GUIDANCE" via-gc --root "$RIG"
@@ -523,7 +524,7 @@ cmd_upgrade_managed() {
   doctor_clean p1 required
   stop_city p1
 
-  # Phase 2: bd 1.4. gc start refuses and routes each scope through gc bd.
+  # Phase 2: bd 1.4 and Dolt 2.6.0 together. gc start refuses and routes each scope through gc bd.
   use_tools "$GC_HOTFIX" "$bd_new" "$dolt_new"
   record "phase-2" info observe "gc hotfix + bd $GATE_BD_NEXT + dolt $GATE_DOLT_NEXT, before migration"
   gc supervisor stop --wait >/dev/null 2>&1 || true

@@ -46,7 +46,7 @@ The summary job uploads `bridge-matrix-summary`, which holds
 | a-control-dolt22 | gc build, bd 1.3.4, Dolt 2.2.0 (input `dolt-floor`) | the proxied drill on the pair v1.5.1 users run today, now that deps.env pins 2.6.0 |
 | b-{proxied,direct,embedded,split} | gc build, bd `bd14-version` (v1.4.0-rc.4), Dolt 2.6.0 | init, rig add, doctor, start, create/claim/close, ready, mail, sessions, events, restart and read-back, doctor, stop, sentinel; proxied and split also judge doctor's endpoint payload (below) |
 | c-upgrade | gc v1.5.1, then the gc build; bd 1.3.4 + Dolt 2.2.0, then bd 1.4 + Dolt 2.6.0 together | see the upgrade drill below |
-| c-upgrade-managed (advisory) | gc v1.3.1, then the gc build; bd 1.3.4, then 1.4 | the gc-managed Dolt upgrade: see below |
+| c-upgrade-managed (advisory) | gc v1.3.1, then the gc build; bd 1.3.4 + Dolt 2.2.0, then bd 1.4 + Dolt 2.6.0 together | the gc-managed Dolt upgrade: see below |
 | d4-store-ahead | gc build; bd 1.4, then 1.3.4; Dolt 2.6.0 | a store at bd 1.4's schema with bd 1.3.4 back on PATH: `gc start` refuses with `store needs bd >= 1.4`, and bd 1.4 then reads every item back |
 | neg-bd-old | bd 1.2.2 | `gc init` and `gc start` refuse with the guard message, and init writes no store |
 | neg-bd-fake-1.5.0 | a bd that reports 1.5.0 and forwards to `bd14-version` | the same as neg-bd-old |
@@ -135,7 +135,7 @@ These are workflow inputs on `bd-bridge-gate.yml`, or env vars for
   Gate fills from `bd14-version`.
 - `GATE_DOLT_NEXT`: the Dolt version for the bd 1.4 cells.
 - `GATE_DOLT_FLOOR`: the Dolt for `a-control-dolt22` and the Dolt `c-upgrade`
-  starts on (input `dolt-floor`, default 2.2.0).
+  and `c-upgrade-managed` start on (input `dolt-floor`, default 2.2.0).
 - `GATE_GC_LEGACY_VERSION`: the pre-journal gc release that makes the
   `c-upgrade-managed` city. The default is v1.3.1, and each release needs its
   SHA-256s in `lib.sh` `gc_release_sha`.
