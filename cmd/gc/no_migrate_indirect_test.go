@@ -9,7 +9,6 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -73,9 +72,13 @@ func TestGuardPathsNeverLaunchAMigration(t *testing.T) {
 	// this census is about the bd commands themselves.
 	t.Setenv("GC_DOLT", "skip")
 	t.Setenv(bdVersionGuardEnv, "")
+	// No inherited bd pin: the guard checks the bd on PATH, which the version
+	// seam below answers.
+	t.Setenv("BD_BIN", "")
+	// An empty consent variable is no consent; the check below wants none set
+	// to a value.
 	for _, name := range noMigrateConsentEnv {
 		t.Setenv(name, "")
-		os.Unsetenv(name) //nolint:errcheck // restored by t.Setenv's cleanup
 	}
 
 	census := &noMigrateCensus{}
@@ -91,22 +94,24 @@ func TestGuardPathsNeverLaunchAMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Seam 1: `<binary> version` and every other init probe.
+	// Seam 1: `<binary> version` (initRunVersion is the only caller of the
+	// command seam below it, and its argv is `<binary> version` and the flags
+	// it is given) and every other init probe.
 	oldLookPath := initLookPath
 	initLookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
 	t.Cleanup(func() { initLookPath = oldLookPath })
-	oldCmd := initRunVersionCommandContext
-	initRunVersionCommandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
-		census.add(append([]string{name}, args...), nil)
-		switch name {
+	oldRunVersion := initRunVersion
+	initRunVersion = func(binary string, flags ...string) (string, error) {
+		census.add(append([]string{binary, "version"}, flags...), nil)
+		switch binary {
 		case "bd":
-			return exec.CommandContext(ctx, "echo", "bd version 1.4.0 (Build: release/1.4.0)")
+			return "bd version 1.4.0 (Build: release/1.4.0)", nil
 		case "dolt":
-			return exec.CommandContext(ctx, "echo", "dolt version 2.8.0")
+			return "dolt version 2.8.0", nil
 		}
-		return exec.CommandContext(ctx, "echo", name+" version 1.0.0")
+		return binary + " version 1.0.0", nil
 	}
-	t.Cleanup(func() { initRunVersionCommandContext = oldCmd })
+	t.Cleanup(func() { initRunVersion = oldRunVersion })
 	oldDoltGet := initRunDoltConfigGet
 	initRunDoltConfigGet = func(context.Context, string) (string, error) { return "someone", nil }
 	t.Cleanup(func() { initRunDoltConfigGet = oldDoltGet })
@@ -128,6 +133,13 @@ func TestGuardPathsNeverLaunchAMigration(t *testing.T) {
 	oldExecNoAmbient := beadsExecCommandRunnerWithEnvWithoutAmbientBeads
 	beadsExecCommandRunnerWithEnvWithoutAmbientBeads = func(env map[string]string) beads.CommandRunner { return reply(env) }
 	t.Cleanup(func() { beadsExecCommandRunnerWithEnvWithoutAmbientBeads = oldExecNoAmbient })
+	// The store schema probe runs bd bound to each read's deadline.
+	oldExecCtx := beadsExecCommandRunnerWithEnvContext
+	beadsExecCommandRunnerWithEnvContext = func(_ context.Context, env map[string]string) beads.CommandRunner { return reply(env) }
+	t.Cleanup(func() { beadsExecCommandRunnerWithEnvContext = oldExecCtx })
+	oldExecCtxNoAmbient := beadsExecCommandRunnerWithEnvContextWithoutAmbientBeads
+	beadsExecCommandRunnerWithEnvContextWithoutAmbientBeads = func(_ context.Context, env map[string]string) beads.CommandRunner { return reply(env) }
+	t.Cleanup(func() { beadsExecCommandRunnerWithEnvContextWithoutAmbientBeads = oldExecCtxNoAmbient })
 	oldRecover := recoverManagedBDCommand
 	recoverManagedBDCommand = func(string) error {
 		census.add([]string{"gc-beads-bd", "recover"}, nil)
@@ -184,7 +196,7 @@ func TestGuardPathsNeverLaunchAMigration(t *testing.T) {
 		}
 	}
 	for _, name := range noMigrateConsentEnv {
-		if v, ok := os.LookupEnv(name); ok {
+		if v := os.Getenv(name); v != "" {
 			bad = append(bad, "process env "+name+"="+v)
 		}
 	}

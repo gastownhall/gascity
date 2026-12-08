@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"golang.org/x/mod/semver"
 
 	"github.com/gastownhall/gascity/internal/doctor"
@@ -169,15 +170,49 @@ func bdVersionGuardOverrideText() string {
 // the bd it runs, never by an unrelated bd on PATH. A pin that does not
 // resolve is left to the store commands, which refuse it with the reason;
 // the range check then judges bd on PATH.
+//
+// The pin is read from the root city.toml alone (cityWorkspaceEnv), never
+// through a composed config load. gc init runs the range check before it
+// installs the city's remote imports, and gc start before it fetches legacy
+// packs, so a composed load fails exactly where the check must still judge
+// the pin. A city.toml that cannot be read declares no pin.
 func cityBDBinary(cityPath string) string {
-	pinned, err := workspacePinnedBdBinaryOptional(cityPath)
+	workspaceEnv, ok := cityWorkspaceEnv(cityPath)
+	if !ok {
+		return "bd"
+	}
+	selection, err := workspaceBdSelectionFromEnv(workspaceEnv)
 	if err != nil {
 		return "bd"
 	}
-	if pinned = strings.TrimSpace(pinned); filepath.IsAbs(pinned) {
+	if pinned := strings.TrimSpace(selection.pin()); filepath.IsAbs(pinned) {
 		return pinned
 	}
 	return "bd"
+}
+
+// cityWorkspaceEnv reads the [workspace.env] table of cityPath's root
+// city.toml and nothing else. Composition carries no env out of an included
+// fragment, and no pack declares one, so this one file holds the table a
+// composed load of the city returns. ok is false when cityPath has no
+// city.toml, or one that cannot be read or decoded.
+func cityWorkspaceEnv(cityPath string) (map[string]string, bool) {
+	if cityPath == "" {
+		return nil, false
+	}
+	data, err := os.ReadFile(filepath.Join(cityPath, "city.toml"))
+	if err != nil {
+		return nil, false
+	}
+	var doc struct {
+		Workspace struct {
+			Env map[string]string `toml:"env"`
+		} `toml:"workspace"`
+	}
+	if _, err := toml.Decode(string(data), &doc); err != nil {
+		return nil, false
+	}
+	return doc.Workspace.Env, true
 }
 
 // bdOutOfRangeFixHint is the remedy for an out-of-range bd binary. A city

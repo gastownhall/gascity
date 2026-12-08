@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -99,6 +100,27 @@ func TestIsMigrationPendingRefusal(t *testing.T) {
 // ones went through the runner with managed-Dolt recovery.
 func stubSchemaProbe(t *testing.T, bdLine string, viaGC map[string]bool, replies map[string]string) *probeCensus {
 	t.Helper()
+	stubSchemaProbeScopes(t, bdLine, viaGC)
+	census := &probeCensus{}
+	oldRunner := schemaProbeRunner
+	schemaProbeRunner = func(_ context.Context, _ string, _ *config.City, _ schemaProbeScope, noRecovery bool) beads.CommandRunner {
+		return func(dir, name string, args ...string) ([]byte, error) {
+			census.record(dir, name, args, noRecovery)
+			if reply, ok := replies[dir]; ok {
+				return nil, errors.New(reply)
+			}
+			return []byte(`{"count":3}`), nil
+		}
+	}
+	t.Cleanup(func() { schemaProbeRunner = oldRunner })
+	return census
+}
+
+// stubSchemaProbeScopes is stubSchemaProbe without the runner: bd's version
+// and every scope's topology are pinned, and the reads go through gc's own
+// runner.
+func stubSchemaProbeScopes(t *testing.T, bdLine string, viaGC map[string]bool) {
+	t.Helper()
 	oldVersion := schemaProbeBDVersion
 	schemaProbeBDVersion = func(string) (bdVersionVerdict, error) { return classifyBDVersionLine(bdLine), nil }
 	t.Cleanup(func() { schemaProbeBDVersion = oldVersion })
@@ -120,19 +142,6 @@ func stubSchemaProbe(t *testing.T, bdLine string, viaGC map[string]bool, replies
 	oldGCBD := schemaScopeGCBDBinary
 	schemaScopeGCBDBinary = func(string, string) string { return "" }
 	t.Cleanup(func() { schemaScopeGCBDBinary = oldGCBD })
-	census := &probeCensus{}
-	oldRunner := schemaProbeRunner
-	schemaProbeRunner = func(_ string, _ *config.City, _ schemaProbeScope, noRecovery bool) beads.CommandRunner {
-		return func(dir, name string, args ...string) ([]byte, error) {
-			census.record(dir, name, args, noRecovery)
-			if reply, ok := replies[dir]; ok {
-				return nil, errors.New(reply)
-			}
-			return []byte(`{"count":3}`), nil
-		}
-	}
-	t.Cleanup(func() { schemaProbeRunner = oldRunner })
-	return census
 }
 
 type probeCensus struct {
@@ -1076,6 +1085,9 @@ func TestRenderMigrationGuidanceAhead(t *testing.T) {
 	if strings.Contains(text, "migrate schema") {
 		t.Fatalf("ahead guidance must not tell the operator to migrate:\n%s", text)
 	}
+	if strings.Contains(text, "pin") {
+		t.Fatalf("guidance for a city without a bd pin mentions one:\n%s", text)
+	}
 }
 
 func aheadCityProbe(cityPath string) schemaProbeResult {
@@ -1359,25 +1371,34 @@ func TestRefuseStartForPendingMigrationDryRunProbeStartsNoStore(t *testing.T) {
 // noRecovery) reads a city scope and a rig scope through the runner without
 // managed-Dolt recovery: one attempt, and the transport error as it is. The
 // same calls without noRecovery reach gc's normal runner, which recovers the
-// managed server and retries, so the zero recoveries are not vacuous.
+// managed server and retries, so the zero recoveries are not vacuous. Both
+// run bd bound to the probe's context, which is live here.
 func TestSchemaProbeRunnerNoRecoveryNeverRecoversTheManagedServer(t *testing.T) {
 	clearInheritedBeadsEnv(t)
 	t.Setenv("GC_BEADS", "bd")
 	// No provider health run while the env is built: the recovering env
 	// builder would otherwise ask the provider script to start Dolt.
 	t.Setenv("GC_DOLT", "skip")
-	origRunner, origRecover, origSleep := beadsExecCommandRunnerWithEnv, recoverManagedBDCommand, bdCommandRetrySleep
+	origRunner, origCtxRunner, origRecover, origSleep := beadsExecCommandRunnerWithEnv, beadsExecCommandRunnerWithEnvContext, recoverManagedBDCommand, bdCommandRetrySleep
 	t.Cleanup(func() {
-		beadsExecCommandRunnerWithEnv, recoverManagedBDCommand, bdCommandRetrySleep = origRunner, origRecover, origSleep
+		beadsExecCommandRunnerWithEnv, beadsExecCommandRunnerWithEnvContext, recoverManagedBDCommand, bdCommandRetrySleep = origRunner, origCtxRunner, origRecover, origSleep
 	})
 	transportErr := errors.New("server unreachable at 127.0.0.1:3307")
 	attempts, recoverCalls := 0, 0
 	beadsExecCommandRunnerWithEnv = func(map[string]string) beads.CommandRunner {
 		return func(string, string, ...string) ([]byte, error) {
+			t.Error("the probe ran bd unbound to its context")
+			return nil, transportErr
+		}
+	}
+	beadsExecCommandRunnerWithEnvContext = func(context.Context, map[string]string) beads.CommandRunner {
+		return func(string, string, ...string) ([]byte, error) {
 			attempts++
 			return nil, transportErr
 		}
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	recoverManagedBDCommand = func(string) error {
 		recoverCalls++
 		return nil
@@ -1396,12 +1417,12 @@ func TestSchemaProbeRunnerNoRecoveryNeverRecoversTheManagedServer(t *testing.T) 
 	} {
 		t.Run(scope.Kind, func(t *testing.T) {
 			attempts, recoverCalls = 0, 0
-			if _, err := schemaProbeRunner(cityPath, cfg, scope, false)(scope.Root, "bd", "count", "--json"); err == nil || attempts != 2 || recoverCalls != 1 {
+			if _, err := schemaProbeRunner(ctx, cityPath, cfg, scope, false)(scope.Root, "bd", "count", "--json"); err == nil || attempts != 2 || recoverCalls != 1 {
 				t.Fatalf("control: gc's normal runner err=%v attempts=%d recoverCalls=%d, want the error after one recovery and a retry", err, attempts, recoverCalls)
 			}
 
 			attempts, recoverCalls = 0, 0
-			_, err := schemaProbeRunner(cityPath, cfg, scope, true)(scope.Root, "bd", "count", "--json")
+			_, err := schemaProbeRunner(ctx, cityPath, cfg, scope, true)(scope.Root, "bd", "count", "--json")
 			if !errors.Is(err, transportErr) {
 				t.Fatalf("err = %v, want the transport error as it is", err)
 			}
@@ -1457,19 +1478,24 @@ func TestRecordMigrationPendingEventNamesTheCityPinnedBd(t *testing.T) {
 }
 
 // stubSchemaProbeLockWitness wraps the probe runner so each read records
-// whether the city's controller lock was held at that moment.
+// whether the city's controller lock was held when the read started and when
+// it ended.
 func stubSchemaProbeLockWitness(t *testing.T, cityPath string) func() []bool {
 	t.Helper()
 	stubbed := schemaProbeRunner
 	var mu sync.Mutex
 	var held []bool
-	schemaProbeRunner = func(c string, cfg *config.City, scope schemaProbeScope, noRecovery bool) beads.CommandRunner {
-		run := stubbed(c, cfg, scope, noRecovery)
+	witness := func() {
+		locked := doctor.IsControllerRunning(cityPath)
+		mu.Lock()
+		held = append(held, locked)
+		mu.Unlock()
+	}
+	schemaProbeRunner = func(ctx context.Context, c string, cfg *config.City, scope schemaProbeScope, noRecovery bool) beads.CommandRunner {
+		run := stubbed(ctx, c, cfg, scope, noRecovery)
 		return func(dir, name string, args ...string) ([]byte, error) {
-			locked := doctor.IsControllerRunning(cityPath)
-			mu.Lock()
-			held = append(held, locked)
-			mu.Unlock()
+			witness()
+			defer witness()
 			return run(dir, name, args...)
 		}
 	}
@@ -1662,7 +1688,7 @@ func TestBdCommandRunnerOnceNeverRecoversTheManagedServer(t *testing.T) {
 	}
 
 	attempts, recoverCalls = 0, 0
-	_, err := bdCommandRunnerOnce(cityPath, envFn)(cityPath, "bd", "count", "--json")
+	_, err := bdCommandRunnerOnce(context.Background(), cityPath, envFn)(cityPath, "bd", "count", "--json")
 	if !errors.Is(err, transportErr) {
 		t.Fatalf("err = %v, want the transport error as it is", err)
 	}

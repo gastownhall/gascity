@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -483,28 +484,30 @@ var schemaProbeBDVersion = cachedBDVersion
 
 // schemaProbeRunner is gc's normal bd runner for one scope (the same env a
 // BdStore on that scope uses), or with noRecovery the same runner minus gc's
-// managed-Dolt recovery (schemaProbeRunnerWithoutRecovery). A variable so
-// tests census and fake bd.
-var schemaProbeRunner = func(cityPath string, cfg *config.City, scope schemaProbeScope, noRecovery bool) beads.CommandRunner {
+// managed-Dolt recovery (schemaProbeRunnerWithoutRecovery). Either is bound to
+// ctx: env resolution and bd end with it, and gc's runner starts no recovery
+// or retry once it has ended. A variable so tests census and fake bd.
+var schemaProbeRunner = func(ctx context.Context, cityPath string, cfg *config.City, scope schemaProbeScope, noRecovery bool) beads.CommandRunner {
 	if noRecovery {
-		return schemaProbeRunnerWithoutRecovery(cityPath, cfg, scope)
+		return schemaProbeRunnerWithoutRecovery(ctx, cityPath, cfg, scope)
 	}
 	if scope.Kind == "rig" {
-		return bdCommandRunnerForRig(cityPath, cfg, scope.Root)
+		return bdCommandRunnerForRigContext(ctx, cityPath, cfg, scope.Root)
 	}
-	return bdCommandRunnerForCity(cityPath)
+	return bdCommandRunnerForCityContext(ctx, cityPath)
 }
 
 // schemaProbeRunnerWithoutRecovery is the scope's bd runner minus gc's
 // managed-Dolt recovery: its environment reads the published connection state
-// only (bdRuntimeEnv*NoRecovery, which never health-checks or starts the
-// managed server), and a transport error is returned as it is, never answered
-// with recoverManagedBDCommand and a retry. An externally bound city keeps its
-// own runner, which never recovers a managed backend.
-func schemaProbeRunnerWithoutRecovery(cityPath string, cfg *config.City, scope schemaProbeScope) beads.CommandRunner {
+// only (bdRuntimeEnv*WithErrorRecoveryContext without recovery, which never
+// health-checks or starts the managed server), and a transport error is
+// returned as it is, never answered with recoverManagedBDCommand and a retry.
+// An externally bound city keeps its own runner, which never recovers a
+// managed backend. Every runner is bound to ctx.
+func schemaProbeRunnerWithoutRecovery(ctx context.Context, cityPath string, cfg *config.City, scope schemaProbeScope) beads.CommandRunner {
 	if scope.Kind == "rig" {
-		return bdCommandRunnerOnce(cityPath, func(string) (map[string]string, error) {
-			return bdRuntimeEnvForRigWithErrorNoRecovery(cityPath, cfg, scope.Root)
+		return bdCommandRunnerOnce(ctx, cityPath, func(string) (map[string]string, error) {
+			return bdRuntimeEnvForRigWithErrorRecoveryContext(ctx, cityPath, cfg, scope.Root, false)
 		})
 	}
 	completeBinding, err := scopeHasCompleteStorageBinding(scopeMetadataJSONPath(cityPath))
@@ -512,10 +515,10 @@ func schemaProbeRunnerWithoutRecovery(cityPath string, cfg *config.City, scope s
 		return func(string, string, ...string) ([]byte, error) { return nil, err }
 	}
 	if completeBinding {
-		return bdContextCommandRunnerForCity(cityPath)
+		return bdContextCommandRunnerForCity(ctx, cityPath)
 	}
-	return bdCommandRunnerOnce(cityPath, func(dir string) (map[string]string, error) {
-		env, err := bdRuntimeEnvWithErrorNoRecovery(cityPath)
+	return bdCommandRunnerOnce(ctx, cityPath, func(dir string) (map[string]string, error) {
+		env, err := bdRuntimeEnvWithErrorRecoveryContext(ctx, cityPath, false)
 		if err != nil {
 			return nil, err
 		}
@@ -528,9 +531,9 @@ func schemaProbeRunnerWithoutRecovery(cityPath string, cfg *config.City, scope s
 }
 
 // bdCommandRunnerOnce runs bd in envFn's environment as the managed-retry
-// runner's first attempt does (bdCommandRunnerWithManagedRetryErr), and stops
-// there: no recovery, no retry.
-func bdCommandRunnerOnce(cityPath string, envFn func(dir string) (map[string]string, error)) beads.CommandRunner {
+// runner's first attempt does (bdCommandRunnerWithManagedRetryErrContext),
+// bound to ctx, and stops there: no recovery, no retry.
+func bdCommandRunnerOnce(ctx context.Context, cityPath string, envFn func(dir string) (map[string]string, error)) beads.CommandRunner {
 	return func(dir, name string, args ...string) ([]byte, error) {
 		env, err := envFn(dir)
 		if err != nil {
@@ -541,7 +544,7 @@ func bdCommandRunnerOnce(cityPath string, envFn func(dir string) (map[string]str
 		}
 		pinBdGCEnvironmentBestEffort(env)
 		ensureProjectedDoltEnvExplicit(env)
-		runner, err := beadsCommandRunnerForHostedCity(cityPath, env)
+		runner, err := beadsCommandRunnerForHostedCityContext(ctx, cityPath, env)
 		if err != nil {
 			return nil, err
 		}
@@ -559,14 +562,15 @@ const schemaCursorQuery = "SELECT COALESCE(MAX(version), 0) AS schema_cursor FRO
 const bd14SchemaMain = 74
 
 // schemaProbeCursorRead reads a scope's schema cursor through gc's normal bd
-// runner: `bd sql --csv` with one SELECT, which bd runs as a read. The probe
+// runner, bound to ctx: `bd sql --csv` with one SELECT, which bd runs as a
+// read. The probe
 // uses it under bd 1.3.x on a proxied scope, whose open bd 1.3.x does not
 // guard against a store migrated past its schema. --json=false pins the CSV:
 // without --json on the command line, bd 1.3.x takes its output format from
 // the `json` config key (the scope's .beads/config.yaml, or BD_JSON), and its
 // JSON output wins over --csv.
-func schemaProbeCursorRead(cityPath string, cfg *config.City, scope schemaProbeScope, noRecovery bool) ([]byte, error) {
-	return schemaProbeRunner(cityPath, cfg, scope, noRecovery)(scope.Root, "bd", "sql", "--json=false", "--csv", schemaCursorQuery)
+func schemaProbeCursorRead(ctx context.Context, cityPath string, cfg *config.City, scope schemaProbeScope, noRecovery bool) ([]byte, error) {
+	return schemaProbeRunner(ctx, cityPath, cfg, scope, noRecovery)(scope.Root, "bd", "sql", "--json=false", "--csv", schemaCursorQuery)
 }
 
 // parseSchemaCursorCSV reads the cursor from `bd sql --csv` output: the line
@@ -590,12 +594,12 @@ func parseSchemaCursorCSV(out []byte) (int, bool) {
 // pin it without the process environment.
 var schemaProbeGuardWarn = bdVersionGuardWarnOnly
 
-// schemaProbeRead runs the probe's read verb in one scope and returns bd's
-// output and error (which carries stderr). It is a read: `bd count --json`,
-// the cheapest verb bd 1.3.x and 1.4 both serve (one COUNT, no rows loaded);
-// it never migrates.
-func schemaProbeRead(cityPath string, cfg *config.City, scope schemaProbeScope, noRecovery bool) ([]byte, error) {
-	return schemaProbeRunner(cityPath, cfg, scope, noRecovery)(scope.Root, "bd", "count", "--json")
+// schemaProbeRead runs the probe's read verb in one scope, bound to ctx, and
+// returns bd's output and error (which carries stderr). It is a read:
+// `bd count --json`, the cheapest verb bd 1.3.x and 1.4 both serve (one
+// COUNT, no rows loaded); it never migrates.
+func schemaProbeRead(ctx context.Context, cityPath string, cfg *config.City, scope schemaProbeScope, noRecovery bool) ([]byte, error) {
+	return schemaProbeRunner(ctx, cityPath, cfg, scope, noRecovery)(scope.Root, "bd", "count", "--json")
 }
 
 // schemaProbeOptions tunes one probe run.
@@ -639,6 +643,10 @@ func neverStartSchemaProbeOptions(gate *doctorStoreGate) schemaProbeOptions {
 type schemaProbeResult struct {
 	// BDVersion is the city's bd ("" when unread).
 	BDVersion string
+	// BDVersionErr is why the city's bd version could not be read, so the
+	// probe did not run. gc start has already warned about it (the
+	// dependency check reads the same version); doctor reports it.
+	BDVersionErr error
 	// Probed is false when no probe applies (the city's bd is not a 1.3.x or
 	// 1.4.x release).
 	Probed bool
@@ -679,11 +687,16 @@ func (r schemaProbeResult) blocking() []scopeSchemaState {
 // stopped store only while it holds the controller lock), gc doctor (which
 // skips a stopped store) and, under bd 1.3.x, the supervisor before each
 // start of a city (supervisorStoreAheadCheck, every 60s re-check of a parked
-// city included) run it; the controller never does.
+// city included) run it; the controller never does. Every read, one stopped
+// at its deadline (schemaProbeReadBounded) included, has ended when the probe
+// returns.
 func probeCitySchemaStates(cityPath string, cfg *config.City, opts schemaProbeOptions) schemaProbeResult {
 	binary := schemaProbeBDBinary(cityPath)
 	v, err := schemaProbeBDVersion(binary)
-	if err != nil || !v.Parsed {
+	if err != nil {
+		return schemaProbeResult{BDVersionErr: err}
+	}
+	if !v.Parsed {
 		return schemaProbeResult{BDVersion: v.Version}
 	}
 	// GC_BD_VERSION_GUARD=warn runs gc on a bd outside the supported
@@ -1185,8 +1198,10 @@ var startSchemaProbe = func(cityPath string, dryRun bool) schemaProbeResult {
 // proxy to serve a read; gc's runner recovers its managed Dolt server), so the
 // probe reads only while this start holds the controller lock, the lock gc
 // stop holds while it retires the stores of a city whose controller it
-// stopped. The lock is released when the probe returns, before the city is
-// registered: the supervisor's city start takes it again.
+// stopped. The lock is released when the probe returns, which is after every
+// read has ended (a read past its deadline is stopped, not left running:
+// schemaProbeReadBounded), and before the city is registered: the
+// supervisor's city start takes it again.
 //
 // A start that cannot take the lock reads no store: the holder is a running
 // controller, one still starting, another start's probe, or gc stop retiring
@@ -1294,14 +1309,18 @@ func storeAheadCheckFailure(bdVersion string, res schemaProbeResult) error {
 
 // refuseStartForPendingMigration is gc start's migration gate. It prints the
 // guidance and returns true when any scope needs the operator, so the caller
-// returns 1 before the city is registered or started. A dry run's probe
-// starts no store; the dry run names each store the probe did not read,
-// prints the guidance and continues.
+// returns 1 before the city is registered or started. A store whose read
+// failed in a way the probe cannot classify, a read past its deadline
+// included, does not block; the gate names it and goes on. A schema cursor
+// read that fails (bd 1.3.x, a proxied store) leaves the store unverified,
+// which blocks. A dry run's probe starts no store; the dry run also names
+// each store the probe did not read, prints the guidance and continues.
 func refuseStartForPendingMigration(cityPath string, stderr io.Writer, dryRun bool) bool {
 	res := withSchemaProbeSlowNotice(stderr, func() schemaProbeResult { return startSchemaProbe(cityPath, dryRun) })
 	if dryRun {
 		reportSchemaScopesNotChecked(stderr, res)
 	}
+	reportSchemaScopesUnreadable(stderr, res, dryRun)
 	if len(res.blocking()) == 0 {
 		return false
 	}
@@ -1327,6 +1346,26 @@ func reportSchemaScopesNotChecked(w io.Writer, res schemaProbeResult) {
 		}
 		fmt.Fprintf(w, "gc start: --dry-run: bd 1.4 migration check: %s (%s): %s; the rest of this dry run can still start it\n", //nolint:errcheck // best-effort stderr
 			s.proseLabel(), s.Root, s.Detail)
+	}
+}
+
+// reportSchemaScopesUnreadable names, one line each, the stores whose schema
+// read failed in a way the probe cannot classify (schemaUnknown), a read
+// stopped at its deadline included, with the failure. Such a store does not
+// block the start, so without this line a store the check never read would
+// pass as if it were current. A real start points at gc doctor, which reads
+// the store again once the city runs.
+func reportSchemaScopesUnreadable(w io.Writer, res schemaProbeResult, dryRun bool) {
+	prefix, next := "gc start: warning:", `; run "gc doctor" to check it once the city is up`
+	if dryRun {
+		prefix, next = "gc start: --dry-run:", ""
+	}
+	for _, s := range res.Scopes {
+		if s.State != schemaUnknown {
+			continue
+		}
+		fmt.Fprintf(w, "%s bd 1.4 migration check: could not read the schema of %s (%s): %s%s\n", //nolint:errcheck // best-effort stderr
+			prefix, s.proseLabel(), s.Root, s.Detail, next)
 	}
 }
 
@@ -1356,13 +1395,17 @@ func beadsSchemaMigrationReport(cityPath string, res schemaProbeResult) doctor.B
 // check. Doctor never starts a store (neverStartSchemaProbeOptions), so a
 // scope whose proxied store is stopped, or on gc's managed Dolt server while
 // the city is stopped, is reported as not checked. With an unloadable config
-// only the city scope is probed.
+// only the city scope is probed. A city's bd whose version cannot be read is
+// a warning: no store was checked.
 func newBeadsSchemaMigrationDoctorCheck(cityPath string, cfg *config.City, cfgErr error, gate *doctorStoreGate) doctor.Check {
 	if cfgErr != nil {
 		cfg = nil
 	}
 	return doctor.NewBeadsSchemaMigrationCheck(func() (doctor.BeadsSchemaMigrationReport, error) {
 		res := probeCitySchemaStates(cityPath, cfg, neverStartSchemaProbeOptions(gate))
+		if res.BDVersionErr != nil {
+			return doctor.BeadsSchemaMigrationReport{}, fmt.Errorf("could not read the bd version: %w", res.BDVersionErr)
+		}
 		return beadsSchemaMigrationReport(cityPath, res), nil
 	})
 }

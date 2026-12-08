@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -18,12 +19,15 @@ import (
 // deadline of its own, and gc start says what it is doing when the probe is
 // slow.
 var (
-	// schemaProbeScopeDeadline bounds one scope's read. A scope that does not
-	// answer in time is reported unknown (not blocking), like any other
-	// unclassified read failure; the start then meets the store itself. A
+	// schemaProbeScopeDeadline bounds one scope's read. gc start reads while
+	// no controller runs, so a read may wait out a stopped store's cold start:
+	// about 45s for a bd-owned proxied store, the budget
+	// providerOwnedProxiedOpMinTimeout floors. A store that has not answered
+	// by then is reported unknown (not blocking), like any other unclassified
+	// read failure, and gc start names it (reportSchemaScopesUnreadable). A
 	// cursor read that does not answer leaves its scope unverified, which
 	// blocks, as any cursor read that fails does.
-	schemaProbeScopeDeadline = 30 * time.Second
+	schemaProbeScopeDeadline = providerOwnedProxiedOpMinTimeout
 	// schemaProbeSlowNoticeAfter is how long gc start waits on the probe
 	// before printing schemaProbeSlowNotice.
 	schemaProbeSlowNoticeAfter = 2 * time.Second
@@ -36,33 +40,28 @@ const schemaProbeSlowNotice = "gc start: checking beads stores..."
 // schemaProbeScopeDeadline.
 var errSchemaProbeDeadline = errors.New("bd did not answer the store schema read")
 
-// schemaProbeReader is one scope's schema read: schemaProbeRead, or under bd
-// 1.3.x a proxied scope's schemaProbeCursorRead.
-type schemaProbeReader func(cityPath string, cfg *config.City, scope schemaProbeScope, noRecovery bool) ([]byte, error)
+// schemaProbeReader is one scope's schema read, bound to ctx: schemaProbeRead,
+// or under bd 1.3.x a proxied scope's schemaProbeCursorRead.
+type schemaProbeReader func(ctx context.Context, cityPath string, cfg *config.City, scope schemaProbeScope, noRecovery bool) ([]byte, error)
 
-// schemaProbeReadBounded is read with schemaProbeScopeDeadline. On the
-// deadline it returns at once; the abandoned read is still bounded by bd's
-// own read timeout, and it is a read (`bd count`, or the cursor's one
-// SELECT), never a write.
+// schemaProbeReadBounded is read with schemaProbeScopeDeadline. The read runs
+// on the caller's goroutine under a context that ends at the deadline: bd is
+// killed then, and gc's runner starts no managed-Dolt recovery or retry after
+// it (bdCommandRunnerWithManagedRetryErrContext). A recovery already under way
+// at the deadline runs to its own timeout first. So the read has ended when
+// this returns: it holds its slot of the probe's parallelism bound until then,
+// and gc start's probe releases the controller lock only after every read has
+// ended. It never migrates: the read is `bd count`, or the cursor's one
+// SELECT.
 func schemaProbeReadBounded(read schemaProbeReader, cityPath string, cfg *config.City, scope schemaProbeScope, noRecovery bool) ([]byte, error) {
-	type result struct {
-		out []byte
-		err error
-	}
-	done := make(chan result, 1)
-	go func() {
-		out, err := read(cityPath, cfg, scope, noRecovery)
-		done <- result{out: out, err: err}
-	}()
 	deadline := schemaProbeScopeDeadline
-	timer := time.NewTimer(deadline)
-	defer timer.Stop()
-	select {
-	case r := <-done:
-		return r.out, r.err
-	case <-timer.C:
-		return nil, fmt.Errorf("%w within %s", errSchemaProbeDeadline, deadline)
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
+	defer cancel()
+	out, err := read(ctx, cityPath, cfg, scope, noRecovery)
+	if err != nil && ctx.Err() != nil {
+		return out, fmt.Errorf("%w within %s: %w", errSchemaProbeDeadline, deadline, err)
 	}
+	return out, err
 }
 
 // withSchemaProbeSlowNotice runs probe and prints schemaProbeSlowNotice to

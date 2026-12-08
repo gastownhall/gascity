@@ -18,6 +18,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 func mustBdRuntimeEnv(t *testing.T, cityPath string) map[string]string {
@@ -5945,6 +5946,58 @@ func TestResolveBdBinaryForScope(t *testing.T) {
 		if err != nil || got != ambient {
 			t.Fatalf("resolveBdBinaryForScope(city, independent rig) = (%q, %v), want ambient %q despite faulty city binding", got, err, ambient)
 		}
+	})
+
+	// gc stamps "backend": "dolt" into every Dolt scope it manages, so a rig
+	// on the city's Dolt server names a backend without overriding the
+	// city's. Its store runner execs the pin (BD_BIN), and the migration steps
+	// gc prints send such a rig to `gc bd --rig <name> migrate schema`, so gc
+	// bd must resolve the pin for it too. The rigs are written by gc's own
+	// metadata and endpoint writers.
+	writeDoltRig := func(t *testing.T, cityDir, name string) string {
+		t.Helper()
+		rigDir := writeRig(t, cityDir, name, "")
+		if err := ensureCanonicalScopeMetadata(fsys.OSFS{}, rigDir, name, "server", false); err != nil {
+			t.Fatal(err)
+		}
+		return rigDir
+	}
+	wantBd := func(t *testing.T, cityDir, rigDir, want string) {
+		t.Helper()
+		got, err := resolveBdBinaryForScope(cityDir, rigDir)
+		if err != nil {
+			t.Fatalf("resolveBdBinaryForScope(city, rig) error = %v", err)
+		}
+		if got != want {
+			t.Fatalf("resolveBdBinaryForScope(city, rig) = %q, want %q", got, want)
+		}
+	}
+
+	t.Run("rig on the city's managed Dolt server resolves the pin", func(t *testing.T) {
+		cityDir, pinned, _ := newPinnedCity(t, "")
+		rigDir := writeDoltRig(t, cityDir, "fe")
+		managedCity := contract.ConfigState{EndpointOrigin: contract.EndpointOriginManagedCity, DoltMode: "server"}
+		if err := normalizeScopeDoltConfig(rigDir, inheritedRigDoltConfigState(rigDir, "fe", managedCity)); err != nil {
+			t.Fatal(err)
+		}
+		wantBd(t, cityDir, rigDir, pinned)
+	})
+
+	t.Run("Dolt rig with an endpoint of its own keeps the ambient bd", func(t *testing.T) {
+		cityDir, _, ambient := newPinnedCity(t, "")
+		rigDir := writeDoltRig(t, cityDir, "ext")
+		explicit := contract.ConfigState{
+			IssuePrefix:    "ext",
+			EndpointOrigin: contract.EndpointOriginExplicit,
+			EndpointStatus: contract.EndpointStatusVerified,
+			DoltMode:       "server",
+			DoltHost:       "rig-db.example.com",
+			DoltPort:       "3308",
+		}
+		if err := normalizeScopeDoltConfig(rigDir, explicit); err != nil {
+			t.Fatal(err)
+		}
+		wantBd(t, cityDir, rigDir, ambient)
 	})
 
 	t.Run("rig overriding the city backend keeps the ambient bd", func(t *testing.T) {
