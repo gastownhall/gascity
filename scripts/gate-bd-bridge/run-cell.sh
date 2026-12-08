@@ -75,6 +75,33 @@ sys.exit(0 if mode == sys.argv[2] else 1)
 PY
 }
 
+# guidance_names_scope START_LOG DOCTOR_LOG SCOPE: one gc-printed guidance
+# unit (a gc start line, or one doctor result's message/fix) names both the
+# migration and SCOPE. doctor --json is one long line that lists every agent,
+# so it is judged per result, never per line, and bd's quoted refusal text
+# does not count (run 47973771361 false pass).
+guidance_names_scope() {
+  python3 - "$1" "$2" "$3" "$GATE_MIGRATION_GUIDANCE_REGEX" <<'PY'
+import json, re, sys
+start, doctor, scope, rx = sys.argv[1:5]
+mig = re.compile(rx, re.I)
+units = open(start, errors="replace").read().splitlines()
+text = open(doctor, errors="replace").read()
+i = text.find("{")
+try:
+    doc = json.JSONDecoder().raw_decode(text, i)[0] if i >= 0 else {}
+except ValueError:
+    doc = {}
+for r in doc.get("results", []) if isinstance(doc, dict) else []:
+    units.append(" ".join(str(r.get(k, "")) for k in ("name", "message", "fix", "details")))
+# bd's own refusal ("Error: ... run `bd migrate schema` in that workspace")
+# names no scope and is not gc's guidance: drop quoted bd output first.
+quoted = re.compile(r'(Error:|"error"\s*:|exit status \d+:).*', re.S)
+units = [quoted.sub("", u) for u in units]
+sys.exit(0 if any(mig.search(u) and scope in u for u in units) else 1)
+PY
+}
+
 log_contains() { [[ -n "$2" ]] && grep -Fq -- "$2" "$1"; }
 
 # contains_all LOG ID...: every ID is non-empty and appears in LOG.
@@ -325,7 +352,7 @@ cmd_upgrade() {
     bash -c "grep -Eiq -- '$GATE_MIGRATION_GUIDANCE_REGEX' '$start_log' '$read_log' '$doctor_log'"
   check "premigration-guidance-names-every-scope" required \
     "a gc-printed migration line names the rig scope too (two databases to migrate, not one)" \
-    bash -c "grep -Eih -- '$GATE_MIGRATION_GUIDANCE_REGEX' '$start_log' '$doctor_log' | grep -q '$RIG_NAME'"
+    guidance_names_scope "$start_log" "$doctor_log" "$RIG_NAME"
   # The schema oracle: bd 1.4 itself reports the database's schema in its
   # refusal. Still below v74 means nothing migrated behind the operator's back.
   run_step "schema-oracle-premigration" gcity bd list --json
