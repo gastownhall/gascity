@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -45,6 +47,9 @@ func (p *statusProbeProvider) ObserveLivenessWithError(string, []string) (runtim
 }
 
 func TestStatusProviderTimeoutDoesNotStickAcrossCalls(t *testing.T) {
+	// A timeout must not poison the probe for the rest of the pass: the base
+	// call the first caller abandoned keeps running, and once it completes,
+	// the next identical call is served its answer instead of the fallback.
 	origTimeout := statusProviderCallTimeout
 	origWarn := statusProviderTimeoutWarning
 	t.Cleanup(func() {
@@ -65,9 +70,10 @@ func TestStatusProviderTimeoutDoesNotStickAcrossCalls(t *testing.T) {
 	if wrapped.IsRunning("worker") {
 		t.Fatal("first IsRunning returned true, want timeout fallback false")
 	}
-	base.delay.Store(0)
+	// The first probe is still running; let it finish recording its answer.
+	time.Sleep(150 * time.Millisecond)
 	if !wrapped.IsRunning("worker") {
-		t.Fatal("second IsRunning returned false, want fresh provider result after timeout")
+		t.Fatal("second IsRunning returned false, want the late answer of the probe the first caller abandoned")
 	}
 	if got := warnings.Load(); got != 1 {
 		t.Fatalf("timeout warnings = %d, want 1", got)
@@ -205,4 +211,269 @@ func TestStatusProviderAttachTimeoutIsUnavailable(t *testing.T) {
 	if !statusProviderPartial(wrapped) {
 		t.Fatal("statusProviderPartial = false, want true after attachment timeout")
 	}
+}
+
+// memoCountingProvider counts read-only probes by method and arguments and
+// answers from fixed values, so memoization tests can assert how often the
+// base runtime was entered.
+type memoCountingProvider struct {
+	runtime.Provider
+	mu       sync.Mutex
+	calls    map[string]int
+	failWith error
+	running  bool
+	attached bool
+	liveness runtime.Liveness
+	meta     string
+	listed   []string
+	last     time.Time
+}
+
+func newMemoCountingProvider() *memoCountingProvider {
+	return &memoCountingProvider{
+		Provider: runtime.NewFake(),
+		calls:    map[string]int{},
+		running:  true,
+		attached: true,
+		liveness: runtime.Liveness{Running: true, Alive: true},
+		meta:     "meta-value",
+		listed:   []string{"worker-1", "worker-2"},
+		last:     time.Date(2026, 12, 8, 8, 0, 0, 0, time.UTC),
+	}
+}
+
+func (p *memoCountingProvider) record(key string) {
+	p.mu.Lock()
+	p.calls[key]++
+	p.mu.Unlock()
+}
+
+func (p *memoCountingProvider) count(key string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls[key]
+}
+
+func (p *memoCountingProvider) IsRunning(name string) bool {
+	p.record("IsRunning:" + name)
+	return p.running
+}
+
+func (p *memoCountingProvider) IsAttached(name string) bool {
+	p.record("IsAttached:" + name)
+	return p.attached
+}
+
+func (p *memoCountingProvider) IsAttachedWithError(name string) (bool, error) {
+	p.record("IsAttachedWithError:" + name)
+	return p.attached, p.failWith
+}
+
+func (p *memoCountingProvider) ProcessAlive(name string, processNames []string) bool {
+	p.record("ProcessAlive:" + name + ":" + strings.Join(processNames, ","))
+	return true
+}
+
+func (p *memoCountingProvider) ObserveLiveness(name string, processNames []string) runtime.Liveness {
+	p.record("ObserveLiveness:" + name + ":" + strings.Join(processNames, ","))
+	return p.liveness
+}
+
+func (p *memoCountingProvider) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
+	p.record("ObserveLivenessWithError:" + name + ":" + strings.Join(processNames, ","))
+	return p.liveness, p.failWith
+}
+
+func (p *memoCountingProvider) GetMeta(name, key string) (string, error) {
+	p.record("GetMeta:" + name + ":" + key)
+	return p.meta, p.failWith
+}
+
+func (p *memoCountingProvider) ListRunning(prefix string) ([]string, error) {
+	p.record("ListRunning:" + prefix)
+	return p.listed, p.failWith
+}
+
+func (p *memoCountingProvider) GetLastActivity(name string) (time.Time, error) {
+	p.record("GetLastActivity:" + name)
+	return p.last, p.failWith
+}
+
+func TestStatusProviderMemoizesIdenticalProbesWithinPass(t *testing.T) {
+	probes := []struct {
+		name       string
+		key        string // the base entry an identical repeat must share
+		otherKey   string // the base entry a different argument must reach
+		probe      func(sp runtime.Provider) string
+		probeOther func(sp runtime.Provider) string
+	}{
+		{
+			name: "IsRunning",
+			key:  "IsRunning:worker", otherKey: "IsRunning:other",
+			probe:      func(sp runtime.Provider) string { return fmt.Sprintf("%v", sp.IsRunning("worker")) },
+			probeOther: func(sp runtime.Provider) string { return fmt.Sprintf("%v", sp.IsRunning("other")) },
+		},
+		{
+			name: "IsAttached",
+			key:  "IsAttached:worker", otherKey: "IsAttached:other",
+			probe:      func(sp runtime.Provider) string { return fmt.Sprintf("%v", sp.IsAttached("worker")) },
+			probeOther: func(sp runtime.Provider) string { return fmt.Sprintf("%v", sp.IsAttached("other")) },
+		},
+		{
+			name: "IsAttachedWithError",
+			key:  "IsAttachedWithError:worker", otherKey: "IsAttachedWithError:other",
+			probe: func(sp runtime.Provider) string {
+				attached, err := runtime.IsAttachedWithError(sp, "worker")
+				return fmt.Sprintf("%v,%v", attached, err)
+			},
+			probeOther: func(sp runtime.Provider) string {
+				attached, err := runtime.IsAttachedWithError(sp, "other")
+				return fmt.Sprintf("%v,%v", attached, err)
+			},
+		},
+		{
+			name: "ProcessAlive",
+			key:  "ProcessAlive:worker:claude", otherKey: "ProcessAlive:worker:codex",
+			probe: func(sp runtime.Provider) string {
+				return fmt.Sprintf("%v", sp.ProcessAlive("worker", []string{"claude"}))
+			},
+			probeOther: func(sp runtime.Provider) string {
+				return fmt.Sprintf("%v", sp.ProcessAlive("worker", []string{"codex"}))
+			},
+		},
+		{
+			name: "ObserveLiveness",
+			key:  "ObserveLiveness:worker:claude", otherKey: "ObserveLiveness:worker:codex",
+			probe: func(sp runtime.Provider) string {
+				return fmt.Sprintf("%v", runtime.ObserveLiveness(sp, "worker", []string{"claude"}))
+			},
+			probeOther: func(sp runtime.Provider) string {
+				return fmt.Sprintf("%v", runtime.ObserveLiveness(sp, "worker", []string{"codex"}))
+			},
+		},
+		{
+			name: "ObserveLivenessWithError",
+			key:  "ObserveLivenessWithError:worker:claude", otherKey: "ObserveLivenessWithError:worker:codex",
+			probe: func(sp runtime.Provider) string {
+				obs, err := runtime.ObserveLivenessWithError(sp, "worker", []string{"claude"})
+				return fmt.Sprintf("%v,%v", obs, err)
+			},
+			probeOther: func(sp runtime.Provider) string {
+				obs, err := runtime.ObserveLivenessWithError(sp, "worker", []string{"codex"})
+				return fmt.Sprintf("%v,%v", obs, err)
+			},
+		},
+		{
+			name: "GetMeta",
+			key:  "GetMeta:worker:k1", otherKey: "GetMeta:worker:k2",
+			probe: func(sp runtime.Provider) string {
+				v, err := sp.GetMeta("worker", "k1")
+				return fmt.Sprintf("%q,%v", v, err)
+			},
+			probeOther: func(sp runtime.Provider) string {
+				v, err := sp.GetMeta("worker", "k2")
+				return fmt.Sprintf("%q,%v", v, err)
+			},
+		},
+		{
+			name: "ListRunning",
+			key:  "ListRunning:", otherKey: "ListRunning:pre-",
+			probe: func(sp runtime.Provider) string { v, err := sp.ListRunning(""); return fmt.Sprintf("%v,%v", v, err) },
+			probeOther: func(sp runtime.Provider) string {
+				v, err := sp.ListRunning("pre-")
+				return fmt.Sprintf("%v,%v", v, err)
+			},
+		},
+		{
+			name: "GetLastActivity",
+			key:  "GetLastActivity:worker", otherKey: "GetLastActivity:other",
+			probe: func(sp runtime.Provider) string {
+				v, err := sp.GetLastActivity("worker")
+				return fmt.Sprintf("%v,%v", v, err)
+			},
+			probeOther: func(sp runtime.Provider) string {
+				v, err := sp.GetLastActivity("other")
+				return fmt.Sprintf("%v,%v", v, err)
+			},
+		},
+	}
+
+	for _, tc := range probes {
+		t.Run(tc.name, func(t *testing.T) {
+			base := newMemoCountingProvider()
+			wrapped := newBoundedStatusProvider(base)
+
+			first := tc.probe(wrapped)
+			second := tc.probe(wrapped)
+			if first != second {
+				t.Fatalf("identical probes disagree: %q vs %q", first, second)
+			}
+			if got := base.count(tc.key); got != 1 {
+				t.Fatalf("base entries for %s = %d, want 1 (identical read-only probes share one result per pass)", tc.key, got)
+			}
+
+			tc.probeOther(wrapped)
+			if got := base.count(tc.key); got != 1 {
+				t.Fatalf("base entries for %s = %d after a different-argument probe, want 1", tc.key, got)
+			}
+			if got := base.count(tc.otherKey); got != 1 {
+				t.Fatalf("base entries for %s = %d, want 1 (different arguments reach the base)", tc.otherKey, got)
+			}
+		})
+	}
+
+	t.Run("ListRunningClone", func(t *testing.T) {
+		base := newMemoCountingProvider()
+		wrapped := newBoundedStatusProvider(base)
+		first, err := wrapped.ListRunning("")
+		if err != nil {
+			t.Fatalf("ListRunning: %v", err)
+		}
+		first[0] = "corrupted"
+		second, err := wrapped.ListRunning("")
+		if err != nil {
+			t.Fatalf("ListRunning repeat: %v", err)
+		}
+		if second[0] != "worker-1" {
+			t.Fatalf("ListRunning repeat = %v, want the stored snapshot, not the caller's mutation", second)
+		}
+		if got := base.count("ListRunning:"); got != 1 {
+			t.Fatalf("base ListRunning entries = %d, want 1", got)
+		}
+	})
+
+	t.Run("BaseErrorIsMemoized", func(t *testing.T) {
+		baseErr := fmt.Errorf("probe exploded: %w", runtime.ErrRuntimeUnavailable)
+		errorProbes := []struct {
+			name  string
+			key   string
+			probe func(sp runtime.Provider) error
+		}{
+			{"IsAttachedWithError", "IsAttachedWithError:worker", func(sp runtime.Provider) error { _, err := runtime.IsAttachedWithError(sp, "worker"); return err }},
+			{"ObserveLivenessWithError", "ObserveLivenessWithError:worker:claude", func(sp runtime.Provider) error {
+				_, err := runtime.ObserveLivenessWithError(sp, "worker", []string{"claude"})
+				return err
+			}},
+			{"GetMeta", "GetMeta:worker:k", func(sp runtime.Provider) error { _, err := sp.GetMeta("worker", "k"); return err }},
+			{"ListRunning", "ListRunning:", func(sp runtime.Provider) error { _, err := sp.ListRunning(""); return err }},
+			{"GetLastActivity", "GetLastActivity:worker", func(sp runtime.Provider) error { _, err := sp.GetLastActivity("worker"); return err }},
+		}
+		for _, tc := range errorProbes {
+			t.Run(tc.name, func(t *testing.T) {
+				base := newMemoCountingProvider()
+				base.failWith = baseErr
+				wrapped := newBoundedStatusProvider(base)
+
+				if err := tc.probe(wrapped); !errors.Is(err, baseErr) {
+					t.Fatalf("first probe err = %v, want the base error", err)
+				}
+				if err := tc.probe(wrapped); !errors.Is(err, baseErr) {
+					t.Fatalf("repeat probe err = %v, want the memoized base error", err)
+				}
+				if got := base.count(tc.key); got != 1 {
+					t.Fatalf("base entries = %d, want 1 (a failed probe is a real observation for this pass)", got)
+				}
+			})
+		}
+	})
 }

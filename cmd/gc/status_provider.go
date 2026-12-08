@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,10 +20,59 @@ var (
 	}
 )
 
+// One gc status pass treats the runtime as a point-in-time snapshot: each
+// distinct read-only probe runs once per pass, concurrent callers share the
+// in-flight call, and a caller whose budget expires still leaves the answer
+// in place for the next one. The cells below hold that snapshot.
+
+// statusProbeMethod identifies a read-only provider probe for the per-pass
+// snapshot. A typed enum rather than a method-name string keeps probe keys
+// comparable and collision-free.
+type statusProbeMethod uint8
+
+const (
+	statusProbeIsRunning statusProbeMethod = iota
+	statusProbeIsAttached
+	statusProbeIsAttachedWithError
+	statusProbeProcessAlive
+	statusProbeObserveLiveness
+	statusProbeObserveLivenessWithError
+	statusProbeGetMeta
+	statusProbeListRunning
+	statusProbeGetLastActivity
+)
+
+// statusProbeKey identifies one read-only probe by method and arguments. arg
+// carries the GetMeta key or ListRunning prefix, or the ProcessAlive /
+// liveness process names joined by "\x00" (a byte no session or process name
+// may contain, so joined names cannot collide).
+type statusProbeKey struct {
+	method statusProbeMethod
+	name   string // session name; "" for ListRunning
+	arg    string
+}
+
+// statusProbeNamesArg renders a process-name list into a probe key argument.
+func statusProbeNamesArg(names []string) string {
+	return strings.Join(names, "\x00")
+}
+
+// statusProbe is one memoized probe answer. value is written once and then
+// done is closed; closing done publishes value with a happens-before edge.
+type statusProbe[T any] struct {
+	done  chan struct{}
+	value T
+}
+
 type statusProvider struct {
 	base     runtime.Provider
 	warnOnce sync.Once
 	partial  atomic.Bool
+
+	// mu guards the per-pass probe snapshot. It is never held while calling
+	// the base provider or while waiting for a probe's answer.
+	mu     sync.Mutex
+	probes map[statusProbeKey]any // one *statusProbe[T] cell per key; T fixed by key.method
 }
 
 var (
@@ -49,25 +100,72 @@ func newBoundedStatusProvider(base runtime.Provider) runtime.Provider {
 	if sp, ok := base.(*statusProvider); ok {
 		return sp
 	}
-	return &statusProvider{base: base}
+	return &statusProvider{base: base, probes: make(map[statusProbeKey]any)}
 }
 
-func boundedStatusCall[T any](p *statusProvider, fallback T, fn func() T) T {
-	if statusProviderCallTimeout <= 0 {
-		return fn()
+// memoStatusCall runs fn at most once per pass for key and shares the answer
+// with every caller, in flight and afterwards. What fn returns — including a
+// base error — is the memoized answer: a failed probe is a real observation
+// for this pass. The timeout fallback is never stored; only the caller whose
+// wait expired receives it, and the cell keeps waiting for the base.
+func memoStatusCall[T any](p *statusProvider, key statusProbeKey, fallback T, fn func() T) T {
+	p.mu.Lock()
+	var cell *statusProbe[T]
+	if raw, ok := p.probes[key]; ok {
+		cell, _ = raw.(*statusProbe[T]) // a type mismatch counts as a miss
 	}
-	resultCh := make(chan T, 1)
-	go func() {
-		resultCh <- fn()
-	}()
+	if cell == nil {
+		cell = &statusProbe[T]{done: make(chan struct{})}
+		if p.probes == nil {
+			p.probes = make(map[statusProbeKey]any)
+		}
+		p.probes[key] = cell
+		p.mu.Unlock()
+		go func() {
+			cell.value = fn()
+			close(cell.done)
+		}()
+	} else {
+		p.mu.Unlock()
+	}
+	return awaitStatusProbe(p, cell, fallback)
+}
+
+// awaitStatusProbe waits for a probe cell's answer, bounded by the per-call
+// timeout. A caller whose wait expires gets fallback; the cell stays in the
+// snapshot so its late answer serves the next caller.
+func awaitStatusProbe[T any](p *statusProvider, cell *statusProbe[T], fallback T) T {
 	select {
-	case result := <-resultCh:
-		return result
-	case <-time.After(statusProviderCallTimeout):
+	case <-cell.done:
+		return cell.value
+	default:
+	}
+	if statusProviderCallTimeout <= 0 {
+		<-cell.done
+		return cell.value
+	}
+	timer := time.NewTimer(statusProviderCallTimeout)
+	defer timer.Stop()
+	select {
+	case <-cell.done:
+		return cell.value
+	case <-timer.C:
 		p.partial.Store(true)
 		p.warnOnce.Do(statusProviderTimeoutWarning)
 		return fallback
 	}
+}
+
+// boundedStatusCall bounds one provider call without memoizing it: a fresh
+// cell that is never stored in the snapshot. Used for content reads a pass
+// never repeats (Peek, Pending).
+func boundedStatusCall[T any](p *statusProvider, fallback T, fn func() T) T {
+	cell := &statusProbe[T]{done: make(chan struct{})}
+	go func() {
+		cell.value = fn()
+		close(cell.done)
+	}()
+	return awaitStatusProbe(p, cell, fallback)
 }
 
 func (p *statusProvider) Start(ctx context.Context, name string, cfg runtime.Config) error {
@@ -83,13 +181,13 @@ func (p *statusProvider) Interrupt(name string) error {
 }
 
 func (p *statusProvider) IsRunning(name string) bool {
-	return boundedStatusCall(p, false, func() bool {
+	return memoStatusCall(p, statusProbeKey{method: statusProbeIsRunning, name: name}, false, func() bool {
 		return p.base.IsRunning(name)
 	})
 }
 
 func (p *statusProvider) IsAttached(name string) bool {
-	return boundedStatusCall(p, false, func() bool {
+	return memoStatusCall(p, statusProbeKey{method: statusProbeIsAttached, name: name}, false, func() bool {
 		return p.base.IsAttached(name)
 	})
 }
@@ -102,7 +200,7 @@ func (p *statusProvider) IsAttachedWithError(name string) (bool, error) {
 		err      error
 	}
 	fallbackErr := fmt.Errorf("%w: status attachment probe timed out", runtime.ErrRuntimeUnavailable)
-	got := boundedStatusCall(p, result{err: fallbackErr}, func() result {
+	got := memoStatusCall(p, statusProbeKey{method: statusProbeIsAttachedWithError, name: name}, result{err: fallbackErr}, func() result {
 		attached, err := runtime.IsAttachedWithError(p.base, name)
 		return result{attached: attached, err: err}
 	})
@@ -114,13 +212,13 @@ func (p *statusProvider) Attach(name string) error {
 }
 
 func (p *statusProvider) ProcessAlive(name string, processNames []string) bool {
-	return boundedStatusCall(p, false, func() bool {
+	return memoStatusCall(p, statusProbeKey{method: statusProbeProcessAlive, name: name, arg: statusProbeNamesArg(processNames)}, false, func() bool {
 		return p.base.ProcessAlive(name, processNames)
 	})
 }
 
 func (p *statusProvider) ObserveLiveness(name string, processNames []string) runtime.Liveness {
-	return boundedStatusCall(p, runtime.Liveness{}, func() runtime.Liveness {
+	return memoStatusCall(p, statusProbeKey{method: statusProbeObserveLiveness, name: name, arg: statusProbeNamesArg(processNames)}, runtime.Liveness{}, func() runtime.Liveness {
 		return runtime.ObserveLiveness(p.base, name, processNames)
 	})
 }
@@ -131,7 +229,7 @@ func (p *statusProvider) ObserveLivenessWithError(name string, processNames []st
 		err         error
 	}
 	fallbackErr := fmt.Errorf("%w: status liveness probe timed out", runtime.ErrRuntimeUnavailable)
-	got := boundedStatusCall(p, result{err: fallbackErr}, func() result {
+	got := memoStatusCall(p, statusProbeKey{method: statusProbeObserveLivenessWithError, name: name, arg: statusProbeNamesArg(processNames)}, result{err: fallbackErr}, func() result {
 		observation, err := runtime.ObserveLivenessWithError(p.base, name, processNames)
 		return result{observation: observation, err: err}
 	})
@@ -147,20 +245,15 @@ func (p *statusProvider) SetMeta(name, key, value string) error {
 }
 
 func (p *statusProvider) GetMeta(name, key string) (string, error) {
-	result := boundedStatusCall(p, struct {
+	type result struct {
 		value string
 		err   error
-	}{}, func() struct {
-		value string
-		err   error
-	} {
+	}
+	got := memoStatusCall(p, statusProbeKey{method: statusProbeGetMeta, name: name, arg: key}, result{}, func() result {
 		value, err := p.base.GetMeta(name, key)
-		return struct {
-			value string
-			err   error
-		}{value: value, err: err}
+		return result{value: value, err: err}
 	})
-	return result.value, result.err
+	return got.value, got.err
 }
 
 func (p *statusProvider) RemoveMeta(name, key string) error {
@@ -168,37 +261,28 @@ func (p *statusProvider) RemoveMeta(name, key string) error {
 }
 
 func (p *statusProvider) Peek(name string, lines int) (string, error) {
-	result := boundedStatusCall(p, struct {
+	type result struct {
 		value string
 		err   error
-	}{}, func() struct {
-		value string
-		err   error
-	} {
+	}
+	got := boundedStatusCall(p, result{}, func() result {
 		value, err := p.base.Peek(name, lines)
-		return struct {
-			value string
-			err   error
-		}{value: value, err: err}
+		return result{value: value, err: err}
 	})
-	return result.value, result.err
+	return got.value, got.err
 }
 
 func (p *statusProvider) ListRunning(prefix string) ([]string, error) {
-	result := boundedStatusCall(p, struct {
+	type result struct {
 		value []string
 		err   error
-	}{}, func() struct {
-		value []string
-		err   error
-	} {
+	}
+	got := memoStatusCall(p, statusProbeKey{method: statusProbeListRunning, arg: prefix}, result{}, func() result {
 		value, err := p.base.ListRunning(prefix)
-		return struct {
-			value []string
-			err   error
-		}{value: value, err: err}
+		return result{value: value, err: err}
 	})
-	return result.value, result.err
+	// Clone so a caller that mutates its slice cannot corrupt the snapshot.
+	return slices.Clone(got.value), got.err
 }
 
 func (p *statusProvider) RouteACP(name string) {
@@ -208,20 +292,15 @@ func (p *statusProvider) RouteACP(name string) {
 }
 
 func (p *statusProvider) GetLastActivity(name string) (time.Time, error) {
-	result := boundedStatusCall(p, struct {
+	type result struct {
 		value time.Time
 		err   error
-	}{}, func() struct {
-		value time.Time
-		err   error
-	} {
+	}
+	got := memoStatusCall(p, statusProbeKey{method: statusProbeGetLastActivity, name: name}, result{}, func() result {
 		value, err := p.base.GetLastActivity(name)
-		return struct {
-			value time.Time
-			err   error
-		}{value: value, err: err}
+		return result{value: value, err: err}
 	})
-	return result.value, result.err
+	return got.value, got.err
 }
 
 func (p *statusProvider) ClearScrollback(name string) error {
@@ -259,20 +338,15 @@ func (p *statusProvider) Pending(name string) (*runtime.PendingInteraction, erro
 	if !ok {
 		return nil, nil
 	}
-	result := boundedStatusCall(p, struct {
+	type result struct {
 		value *runtime.PendingInteraction
 		err   error
-	}{}, func() struct {
-		value *runtime.PendingInteraction
-		err   error
-	} {
+	}
+	got := boundedStatusCall(p, result{}, func() result {
 		value, err := ip.Pending(name)
-		return struct {
-			value *runtime.PendingInteraction
-			err   error
-		}{value: value, err: err}
+		return result{value: value, err: err}
 	})
-	return result.value, result.err
+	return got.value, got.err
 }
 
 func (p *statusProvider) Respond(name string, response runtime.InteractionResponse) error {
