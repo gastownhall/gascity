@@ -25,6 +25,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `dolt-statefulset.yaml` data volume. The minimum supported Dolt is
   unchanged.
 
+### Upgrading Notes
+
+- **gc now requires bd >= 1.3.0 and < 1.5.0 on PATH.** `gc init` and
+  `gc start` refuse a bd outside that range with
+  `bd (found vX; this gc supports bd >= 1.3.0 and < 1.5.0)`, and `gc doctor`
+  reports it as the `bd-version-range` error. The floor for an existing store
+  rises from 1.0.4 to 1.3.0, so a city that v1.5.1 accepted on bd 1.0.4-1.2.x
+  is now refused until bd is upgraded. A prerelease counts as its release
+  (`1.5.0-rc.1` is refused). An unrecognised version (a `dev` build) is still
+  allowed, with a doctor warning. With bd 1.4.x on PATH, gc also requires
+  Dolt >= 2.6.0, the floor bd 1.4 itself enforces. To keep going on an
+  unsupported bd anyway, set `GC_BD_VERSION_GUARD=warn`: gc then prints a
+  warning instead of refusing. That combination is untested and unsupported.
+
 ## [1.5.1] - 2026-10-24
 
 ### Upgrading Notes
