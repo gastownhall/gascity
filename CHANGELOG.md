@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PATH. `gc init` and `gc start` refuse a bd outside that range with
   `bd (found vX; this gc supports bd >= 1.3.0 and < 1.5.0)`, and `gc doctor`
   reports it as the `bd-version-range` error. The supervisor refuses to start
-  a city on such a bd with the same message, and retries as soon as the bd
+  a city on such a bd with the same message, and retries as soon as that bd
   binary changes. The floor for an existing store
   rises from 1.0.4 to 1.3.0, so a city that v1.5.1 accepted on bd 1.0.4-1.2.x
   is now refused until bd is upgraded. A prerelease counts as its release
@@ -41,11 +41,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Dolt >= 2.6.0, the floor bd 1.4 itself enforces. To keep going on an
   unsupported bd anyway, set `GC_BD_VERSION_GUARD=warn`: gc then prints a
   warning instead of refusing. That combination is untested and unsupported.
+  The supervisor reads the variable from its own environment: `gc start` and
+  `gc supervisor install` copy it from the calling shell into the launchd or
+  systemd service file they write for the supervisor.
 - **New city event `beads.schema.migration_pending`.** A supervisor-run city
   whose beads store bd 1.4 refuses until `bd migrate schema` runs in it
   records this event once each time it enters that state (not on every
   60-second re-check). The payload carries `db_schema`, `binary_schema` and
-  the operator's `command`; gc never runs it.
+  the operator's `command`, which names the city's pinned bd when it has
+  one; gc never runs it.
 
 Gas City 1.5.2 is a bridge release on the 1.5.1 line. It keeps linking the
 beads v1.3.2 library and runs with **either bd 1.3.x or bd 1.4.x** on PATH.

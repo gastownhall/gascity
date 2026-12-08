@@ -128,7 +128,7 @@ func TestReconcileCitiesRefusesOutOfRangeBDAndRetriesOnBDSwap(t *testing.T) {
 		t.Fatalf("the refusal must carry WI-1's message, got %q", rec.lastError)
 	}
 	log := stderr.String()
-	if !strings.Contains(log, "bd on PATH is outside the supported range") || !strings.Contains(log, "retries as soon as the bd binary changes") {
+	if !strings.Contains(log, "the city's bd (/usr/bin/bd) is outside the supported range") || !strings.Contains(log, "retries as soon as the bd binary changes") {
 		t.Fatalf("the park must say what clears it, not park silently:\n%s", log)
 	}
 	if wait := time.Until(rec.backoff); wait < structuralInitFailureBackoff-time.Minute {

@@ -251,11 +251,15 @@ func (BlockedRecomputedPayload) IsEventPayload() {}
 type BeadsSchemaMigrationPendingPayload struct {
 	// DBSchema is the store's schema version (66 for a bd 1.3 store).
 	DBSchema int `json:"db_schema"`
-	// BinarySchema is the schema the bd on PATH expects (74 for bd 1.4).
+	// BinarySchema is the schema the city's bd expects (74 for bd 1.4).
 	BinarySchema int `json:"binary_schema"`
-	// Command is the operator's migration command: "bd migrate schema", or
-	// "bd migrate schema --force" for a store that syncs with a Dolt remote
-	// (run on one clone of that remote only). gc never runs it.
+	// Command is the per-store migration verb, run with the city's bd: "bd
+	// migrate schema", or "bd migrate schema --force" for a store that syncs
+	// with a Dolt remote (run on one clone of that remote only). A city that
+	// pins its bd gets the pinned binary's path in place of "bd". It names no
+	// store, so it is not a command to run as it stands: run from a shell that
+	// exports BEADS_DIR, it acts on the store BEADS_DIR names. The refusal of
+	// gc start prints each store's full command. gc never runs it.
 	Command string `json:"command"`
 }
 

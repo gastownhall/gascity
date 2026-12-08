@@ -319,7 +319,7 @@ func TestReconcileCitiesEmitsMigrationPendingEventOncePerTransition(t *testing.T
 	if err := json.Unmarshal(e.Payload, &payload); err != nil {
 		t.Fatalf("payload: %v (%s)", err, e.Payload)
 	}
-	want := events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Command: bdMigrateSchemaForceCommand}
+	want := events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Command: "bd migrate schema --force"}
 	if payload != want {
 		t.Fatalf("payload = %+v, want %+v", payload, want)
 	}
