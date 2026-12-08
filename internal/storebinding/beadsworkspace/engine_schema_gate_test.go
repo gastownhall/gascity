@@ -18,6 +18,15 @@ import (
 // is (or may be) on the bd 1.4 schema, the only safe answer is a clear refusal
 // that names the way out.
 
+// Unit tests in this package must not depend on whichever bd the host has on
+// PATH: a bd 1.4 test cell would otherwise refuse every workspace open the
+// other tests exercise. Tests of the gate itself stub the reader explicitly.
+func init() {
+	workspaceBDVersion = func() (string, error) {
+		return "", errors.New("bd version is not consulted by beadsworkspace unit tests")
+	}
+}
+
 // stubWorkspaceGate replaces the bd version reader and the library open for
 // one test, recording whether the open was reached.
 func stubWorkspaceGate(t *testing.T, bdVersion func() (string, error), open func() error) *bool {

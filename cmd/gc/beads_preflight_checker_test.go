@@ -21,9 +21,9 @@ func TestNewBeadsPreflightCheckerWiresSchemaGates(t *testing.T) {
 	if checker.DatabaseSchemaCursors == nil {
 		t.Fatal("DatabaseSchemaCursors reader is not wired")
 	}
-	main, ignored := beads.PinnedSchemaCursors()
-	if checker.SchemaCeilingMain != main || checker.SchemaCeilingIgnored != ignored {
-		t.Fatalf("ceilings = (%d, %d), want the pinned cursors (%d, %d)", checker.SchemaCeilingMain, checker.SchemaCeilingIgnored, main, ignored)
+	wantMain, wantIgnored := beads.PinnedSchemaCursors()
+	if checker.SchemaCeilingMain != wantMain || checker.SchemaCeilingIgnored != wantIgnored {
+		t.Fatalf("ceilings = (%d, %d), want the pinned cursors (%d, %d)", checker.SchemaCeilingMain, checker.SchemaCeilingIgnored, wantMain, wantIgnored)
 	}
 	if checker.PinnedBeadsLibraryVersion != beads.PinnedLibraryVersion {
 		t.Fatalf("PinnedBeadsLibraryVersion = %q, want %q", checker.PinnedBeadsLibraryVersion, beads.PinnedLibraryVersion)

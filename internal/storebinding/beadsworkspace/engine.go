@@ -18,8 +18,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/storebinding"
@@ -91,9 +93,63 @@ func (p *workspaceProvider) OpenEngine(spec storebinding.BindingSpec, classes st
 // id-shaped lookup of the namespace it actually sits in. The fence rides on
 // the store rather than the open, so the credential path's reopen keeps it.
 func (p *workspaceProvider) openWorkspace(spec storebinding.BindingSpec, classes storebinding.ClassSet) (workspaceEngine, error) {
+	if err := p.refuseUnsupportedSchema(); err != nil {
+		return nil, err
+	}
+	engine, err := p.openWorkspaceLibrary(spec, classes)
+	if err != nil && beads.IsSchemaSkewError(err) {
+		return nil, p.schemaRefusal(fmt.Sprintf("this workspace's store is ahead of it (%v)", err))
+	}
+	return engine, err
+}
+
+// ErrWorkspaceSchemaUnsupported reports a workspace this build's linked beads
+// library must not open: the store is on a newer beads schema, bd on PATH is a
+// newer release series, or BD_IGNORE_SCHEMA_SKEW has disabled the library's
+// forward-drift guard. The binding has no bd-CLI engine to fall back to, so
+// the only safe answer is to refuse and name the way out.
+var ErrWorkspaceSchemaUnsupported = errors.New("beads workspace schema is not supported by the linked beads library")
+
+// workspaceBDVersion reads the first line of `bd version` from PATH. A
+// library-only workspace may have no bd at all, so an error here decides
+// nothing. Overridable in tests.
+var workspaceBDVersion = func() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return beads.ReadBDVersionLine(ctx)
+}
+
+// workspaceOpenNativeStore is the library open for a workspace with no
+// credential bridge. Overridable in tests.
+var workspaceOpenNativeStore = beads.OpenNativeDoltStoreAtWithoutAmbientEnv
+
+// refuseUnsupportedSchema applies the native schema gate's pre-open half
+// (contract.ClassifyBDSeries, the same decision the factory's bd_series check
+// makes) to this binding, which has no fallback engine.
+func (p *workspaceProvider) refuseUnsupportedSchema() error {
+	if beads.BDIgnoreSchemaSkewSet() {
+		return p.schemaRefusal(beads.BDIgnoreSchemaSkewEnv + " is set, which disables the library's schema guard")
+	}
+	line, err := workspaceBDVersion()
+	if err != nil {
+		return nil
+	}
+	if verdict := contract.ClassifyBDSeries(line, beads.PinnedLibraryVersion); verdict.Known && verdict.Newer {
+		return p.schemaRefusal(fmt.Sprintf("bd %s.x on PATH is a newer release series whose stores this library must not open", verdict.BDSeries))
+	}
+	return nil
+}
+
+func (p *workspaceProvider) schemaRefusal(cause string) error {
+	return fmt.Errorf("%w: storage binding %q uses the linked beads library (schema v%d); %s. Move the binding to the bd provider or use gc >= 1.6",
+		ErrWorkspaceSchemaUnsupported, p.spec.Name, beads.SchemaCursorMain, cause)
+}
+
+// openWorkspaceLibrary is the library open itself, after the schema gate.
+func (p *workspaceProvider) openWorkspaceLibrary(spec storebinding.BindingSpec, classes storebinding.ClassSet) (workspaceEngine, error) {
 	fence := beads.WithNativeDoltStoreReservedIDPrefixes(storebinding.EngineReservedPrefixes(classes)...)
 	if spec.Provider != ProviderID || strings.TrimSpace(spec.URL) == "" || spec.Auth != storebinding.AuthCredentialProvider {
-		return beads.OpenNativeDoltStoreAtWithoutAmbientEnv(context.Background(), p.root, fence)
+		return workspaceOpenNativeStore(context.Background(), p.root, fence)
 	}
 	executable, err := workspaceExecutable()
 	if err != nil {

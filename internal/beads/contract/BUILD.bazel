@@ -13,6 +13,7 @@ go_library(
         "mode.go",
         "preflight.go",
         "preflight_checker.go",
+        "preflight_schema_gate.go",
         "shared_server.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/beads/contract",

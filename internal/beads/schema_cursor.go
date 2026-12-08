@@ -44,3 +44,10 @@ const (
 func PinnedSchemaCursors() (main, ignored int) {
 	return SchemaCursorMain, SchemaCursorIgnored
 }
+
+// PinnedLibraryVersion is the github.com/steveyegge/beads version go.mod
+// requires. The native bd_series gate compares bd's release series against it
+// whenever build info cannot name the linked library (a source or Bazel build
+// without module info, or a replaced module). TestPinnedLibraryVersionMatchesGoMod
+// keeps it equal to go.mod.
+const PinnedLibraryVersion = "v1.3.2"

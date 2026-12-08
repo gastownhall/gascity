@@ -47,7 +47,7 @@ func TestPreflightBDSeriesGate(t *testing.T) {
 		{name: "bd 1.4 GA", line: "bd version 1.4.0 (Homebrew)", want: PreflightCheckFail, wantInSumm: "gc uses the bd CLI for this scope", wantVerdict: PreflightVerdictBlocked},
 		{name: "bd 2.0", line: "bd version 2.0.0", want: PreflightCheckFail, wantInSumm: "bd 2.0.x", wantVerdict: PreflightVerdictBlocked},
 		{name: "v-prefixed", line: "bd version v1.4.1", want: PreflightCheckFail, wantVerdict: PreflightVerdictBlocked},
-		{name: "unparseable dev build", line: "bd version dev", want: PreflightCheckWarn, wantInSumm: "not recognised", wantVerdict: PreflightVerdictDegraded},
+		{name: "unparseable dev build", line: "bd version dev", want: PreflightCheckWarn, wantInSumm: "not recognized", wantVerdict: PreflightVerdictDegraded},
 		{name: "unreadable", err: errors.New("exec: bd: not found"), want: PreflightCheckWarn, wantInSumm: "could not be read", wantVerdict: PreflightVerdictDegraded},
 	}
 	for _, tt := range tests {
@@ -123,7 +123,7 @@ func TestPreflightSchemaCompatGate(t *testing.T) {
 	tests := []struct {
 		name       string
 		cursors    func(string) (int, int, bool, error)
-		defer_     bool
+		deferID    bool
 		want       PreflightCheckState
 		wantInSumm string
 	}{
@@ -134,13 +134,13 @@ func TestPreflightSchemaCompatGate(t *testing.T) {
 		{name: "fresh database", cursors: cursorsAt(0, 0), want: PreflightCheckPass},
 		{name: "unreadable", cursors: func(string) (int, int, bool, error) { return 0, 0, false, errors.New("dial: refused") }, want: PreflightCheckWarn, wantInSumm: "could not be confirmed"},
 		{name: "not readable without error", cursors: func(string) (int, int, bool, error) { return 0, 0, false, nil }, want: PreflightCheckWarn, wantInSumm: "could not be confirmed"},
-		{name: "external endpoint deferred", cursors: func(string) (int, int, bool, error) { return 0, 0, false, errors.New("access denied") }, defer_: true, want: PreflightCheckPass, wantInSumm: "deferred to native-open verification"},
+		{name: "external endpoint deferred", cursors: func(string) (int, int, bool, error) { return 0, 0, false, errors.New("access denied") }, deferID: true, want: PreflightCheckPass, wantInSumm: "deferred to native-open verification"},
 		{name: "nil reader", cursors: nil, want: PreflightCheckWarn, wantInSumm: "not configured"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			checker := schemaGateChecker("bd version 1.3.4", tt.cursors)
-			if tt.defer_ {
+			if tt.deferID {
 				checker.DeferIdentityToNativeOpen = func(string) bool { return true }
 			}
 			result, err := checker.Check("/city")

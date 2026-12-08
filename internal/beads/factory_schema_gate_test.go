@@ -144,7 +144,9 @@ func TestOpenStoreAtForCityBDSeriesFailIsExpectedFallbackWithoutNativeOpen(t *te
 	t.Setenv(nativeForceFallbackEnv, "")
 	t.Setenv(BDIgnoreSchemaSkewEnv, "")
 	var logs bytes.Buffer
-	checker := factoryPreflightChecker("/city", factoryPreflightDoltMetadata(), contract.PreflightBDContext{Backend: "dolt", DoltMode: "server"})
+	// bd 1.4's own context reports 1.4.0, which version_compat passes as a
+	// newer semver-compatible release; only bd_series stands in the way.
+	checker := factoryPreflightChecker("/city", factoryPreflightDoltMetadata(), contract.PreflightBDContext{Backend: "dolt", DoltMode: "server", BDVersion: "1.4.0"})
 	checker.BeadsLibraryVersion = "v1.3.2"
 	checker.BDVersion = func() (string, error) { return "bd version 1.4.0 (Homebrew)", nil }
 	result, err := OpenStoreAtForCity(context.Background(), StoreOpenOptions{
@@ -185,7 +187,7 @@ func TestOpenStoreAtForCityBDSeriesWarnIsNotExpectedFallback(t *testing.T) {
 		PreflightChecker: checker,
 		OpenBdStore:      func() (Store, error) { return NewMemStore(), nil },
 		OpenNativeStore: func() (Store, error) {
-			t.Fatal("native open attempted with an unrecognised bd version")
+			t.Fatal("native open attempted with an unrecognized bd version")
 			return nil, nil
 		},
 	})

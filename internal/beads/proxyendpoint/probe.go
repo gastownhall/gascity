@@ -536,6 +536,20 @@ func readCursorsOver(ctx context.Context, connector driver.Connector) (Cursors, 
 	if err := conn.PingContext(ctx); err != nil {
 		return cursors, err
 	}
+	return ReadCursorsOverConn(ctx, conn)
+}
+
+// ReadCursorsOverConn reads both schema cursors over one already-open
+// connection, with the probe's own queries and existence-probe ordering. It is
+// exported for the native-store preflight's schema_compat reader, which reads
+// a direct/server scope's cursors over gc's pooled handle; it opens and closes
+// nothing, so the connection's lifecycle stays the caller's.
+//
+// Never call it on a connection to a bd proxy's data port: a bd 1.4 proxy
+// accepts only its BDPROXY1 handshake there.
+func ReadCursorsOverConn(ctx context.Context, conn *sql.Conn) (Cursors, error) {
+	var cursors Cursors
+	var err error
 	if cursors.Main, err = readCursor(ctx, conn, cursorTableMain, mainCursorQuery); err != nil {
 		return cursors, err
 	}
