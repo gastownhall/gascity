@@ -561,6 +561,13 @@ func schemaProbeDetail(s string) string {
 //     it, routes bd to the scope and runs the city's bd, pin included.
 //   - a database that syncs with a Dolt remote: the same, with --force, on
 //     ONE clone of that remote only (the remote-migrate gate).
+//
+// Each command names its whole store, because a session's environment
+// outranks the working directory and `cd` clears none of it: bd takes its
+// store from BEADS_DIR, and gc bd takes its city from GC_CITY or GC_CITY_PATH
+// and its rig from GC_RIG. gc exports all of these into its sessions, so a
+// command that left its store to the working directory would migrate the
+// shell's store one-way and leave the listed one unmigrated.
 func migrationCommandFor(s scopeSchemaState) string {
 	if s.Remedy == remedyGatewayAdmin {
 		return "ask the gateway server's administrator to upgrade the database"
@@ -587,8 +594,9 @@ func migrationCommandFor(s scopeSchemaState) string {
 	return "cd " + shellQuoteIfNeeded(city) + " && " + gcBD + " " + bdSubcommand(verb)
 }
 
-// bdSubcommand drops the leading "bd " of an operator command, for the `gc bd`
-// form that supplies it. The result is printed, never run.
+// bdSubcommand drops the leading "bd " of an operator command, for a form
+// that supplies the executable: `gc bd`, or a city's pinned bd. The result is
+// printed, never run.
 func bdSubcommand(command string) string {
 	return strings.TrimPrefix(command, "bd ")
 }

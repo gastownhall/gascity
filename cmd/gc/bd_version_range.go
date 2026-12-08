@@ -32,7 +32,9 @@ const (
 	bd14DoltMinVersion = "2.6.0"
 
 	// bdVersionGuardEnv set to "warn" downgrades an out-of-range bd from a
-	// refusal to a warning. Documented in the CHANGELOG only.
+	// refusal to a warning. Documented in the CHANGELOG only. The supervisor
+	// reads it from its own environment, so supervisorServiceEnvKeys carries
+	// it into the launchd and systemd service files.
 	bdVersionGuardEnv = "GC_BD_VERSION_GUARD"
 
 	bdOutOfRangeInstallHint = "install a bd 1.3.x or 1.4.x release (brew install beads pins the current release), or upgrade Gas City"
