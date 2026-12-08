@@ -734,3 +734,50 @@ func TestStatusProviderPassBudgetBoundsHungRuntime(t *testing.T) {
 		synctest.Wait() // let the hung probe finish so the bubble can close
 	})
 }
+
+// slowAnswerProbeProvider answers every IsRunning after a delay shorter than
+// the per-call budget.
+type slowAnswerProbeProvider struct {
+	runtime.Provider
+	entries atomic.Int32
+	delay   time.Duration
+}
+
+func (p *slowAnswerProbeProvider) IsRunning(string) bool {
+	p.entries.Add(1)
+	time.Sleep(p.delay)
+	return true
+}
+
+func TestStatusProviderPassBudgetStartsAtFirstOverrun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		origTimeout, origPass := statusProviderCallTimeout, statusPassTimeout
+		t.Cleanup(func() {
+			statusProviderCallTimeout = origTimeout
+			statusPassTimeout = origPass
+		})
+		statusProviderCallTimeout = 20 * time.Millisecond
+		statusPassTimeout = 60 * time.Millisecond
+
+		base := &slowAnswerProbeProvider{Provider: runtime.NewFake(), delay: 10 * time.Millisecond}
+		wrapped := newBoundedStatusProvider(base)
+
+		// Ten probes at 10 ms each outrun the 60 ms pass budget in total,
+		// but none overruns its own 20 ms per-call budget.
+		start := time.Now()
+		for i := range 10 {
+			if !wrapped.IsRunning(fmt.Sprintf("worker-%d", i)) {
+				t.Fatalf("IsRunning(worker-%d) = false, want the probe's answer", i)
+			}
+		}
+		if elapsed := time.Since(start); elapsed <= statusPassTimeout {
+			t.Fatalf("pass took %s, want more than the %s budget (the budget must not apply without an overrun)", elapsed, statusPassTimeout)
+		}
+		if got := base.entries.Load(); got != 10 {
+			t.Fatalf("base entries = %d, want 10 (every probe reached the runtime)", got)
+		}
+		if statusProviderPartial(wrapped) {
+			t.Fatal("partial = true, want false (no probe overran its budget)")
+		}
+	})
+}
