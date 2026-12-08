@@ -368,9 +368,15 @@ func migrationCommandFor(s scopeSchemaState) string {
 	}
 	gcVerb := "gc " + verb
 	if s.Kind == "rig" {
-		gcVerb = "gc bd --rig " + shellQuoteIfNeeded(s.Name) + " " + strings.TrimPrefix(verb, "bd ")
+		gcVerb = "gc bd --rig " + shellQuoteIfNeeded(s.Name) + " " + bdSubcommand(verb)
 	}
 	return "cd " + shellQuoteIfNeeded(city) + " && " + gcVerb
+}
+
+// bdSubcommand drops the leading "bd " of an operator command, for the `gc bd`
+// form that supplies it. The result is printed, never run.
+func bdSubcommand(command string) string {
+	return strings.TrimPrefix(command, "bd ")
 }
 
 // shellQuoteIfNeeded single-quotes a path that a shell would split or expand.
