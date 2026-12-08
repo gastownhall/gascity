@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
@@ -257,6 +258,34 @@ func TestCityStatusSnapshotListsRunningOncePerPass(t *testing.T) {
 	if got := base.count("ListRunning"); got != 1 {
 		t.Fatalf("base ListRunning calls in one status pass = %d, want 1", got)
 	}
+}
+
+func TestStatusProviderConcurrentCallersShareOneInFlightProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := make(chan struct{})
+		base := newCountingStatusProvider()
+		base.gate = gate
+		sp := newBoundedStatusProvider(base)
+
+		const callers = 8
+		answers := make(chan bool, callers)
+		for i := 0; i < callers; i++ {
+			go func() { answers <- sp.IsRunning("a") }()
+		}
+		synctest.Wait()
+		close(gate)
+		for i := 0; i < callers; i++ {
+			if !<-answers {
+				t.Fatalf("caller %d got false, want the base's answer true", i)
+			}
+		}
+		if got := base.count("IsRunning"); got != 1 {
+			t.Fatalf("base IsRunning entries = %d, want 1 shared by %d callers", got, callers)
+		}
+		if statusProviderPartial(sp) {
+			t.Fatal("pass marked partial, want complete")
+		}
+	})
 }
 
 func setStatusProviderCallTimeoutForTest(t *testing.T, d time.Duration) {
