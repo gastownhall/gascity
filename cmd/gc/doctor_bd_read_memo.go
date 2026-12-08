@@ -188,8 +188,9 @@ const (
 )
 
 // bdReadMemoClassify sorts one runner call. Only the bd read verbs the store
-// layer issues are cached; a few other read-only probes pass through without
-// disturbing the memo; everything else is treated as a possible write.
+// layer issues (including bd dep list) are cached; a few other read-only
+// probes pass through without disturbing the memo; everything else is treated
+// as a possible write.
 func bdReadMemoClassify(name string, args []string) bdMemoClass {
 	if name != "bd" {
 		return bdMemoInvalidating
@@ -211,6 +212,11 @@ func bdReadMemoClassify(name string, args []string) bdMemoClass {
 	case "config":
 		if len(args) > 1 && (args[1] == "get" || args[1] == "list") {
 			return bdMemoPassThrough
+		}
+	case "dep":
+		// dep list is a read; every other dep subcommand edits edges.
+		if len(args) > 1 && args[1] == "list" {
+			return bdMemoCacheable
 		}
 	}
 	return bdMemoInvalidating

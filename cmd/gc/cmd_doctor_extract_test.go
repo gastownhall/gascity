@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 
@@ -36,6 +37,10 @@ func TestBuildDoctorChecks_NameSetUnchanged(t *testing.T) {
 		t.Fatalf("read golden: %v", err)
 	}
 	want := strings.TrimSpace(string(data))
+	if goruntime.GOOS == "windows" {
+		// bd can be a batch file only on Windows, so only there is its check registered.
+		want = strings.Replace(want, "beads-role\n", "beads-role\nbd-batch-file\n", 1)
+	}
 	got := strings.Join(names, "\n")
 	if got != want {
 		t.Fatalf("doctor check names changed\n--- got ---\n%s\n--- want ---\n%s", got, want)
@@ -184,6 +189,59 @@ func TestBuildDoctorChecks_StartupHealthEpisodesRegisteredRegardlessOfController
 		if idx := doctorCheckIndex(names, "startup-health-episodes"); idx < 0 {
 			t.Errorf("ControllerRunning=%v: startup-health-episodes expected but missing; names=%v", running, names)
 		}
+	}
+}
+
+func TestBuildDoctorChecksRegistersScaleCheckWorkQueryCorrespondenceCheck(t *testing.T) {
+	cityDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"demo\"\n"), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	t.Setenv("GC_DOLT", "skip")
+	cfg := &config.City{Workspace: config.Workspace{Name: "demo"}}
+
+	names := doctorCheckNames(buildDoctorChecks(cityDir, cfg, nil, buildDoctorChecksOpts{
+		ControllerRunning:    false,
+		SkipCityDoltCheck:    true,
+		SkipManagedDoltCheck: true,
+	}))
+
+	namedAlwaysMinConflict := doctorCheckIndex(names, "named-always-min-conflict")
+	if namedAlwaysMinConflict < 0 {
+		t.Fatalf("named-always-min-conflict check missing: %v", names)
+	}
+	got := doctorCheckIndex(names, "scale-check-work-query-correspondence")
+	if got != namedAlwaysMinConflict+1 {
+		t.Fatalf("scale-check-work-query-correspondence index = %d, want immediately after named-always-min-conflict at %d; names=%v", got, namedAlwaysMinConflict, names)
+	}
+}
+
+func TestBuildDoctorChecksSkipsScaleCheckWorkQueryCorrespondenceCheckWithoutConfig(t *testing.T) {
+	cityDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"demo\"\n"), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	t.Setenv("GC_DOLT", "skip")
+
+	tests := []struct {
+		name   string
+		cfg    *config.City
+		cfgErr error
+	}{
+		{name: "nil config", cfg: nil, cfgErr: nil},
+		{name: "config load error", cfg: &config.City{Workspace: config.Workspace{Name: "demo"}}, cfgErr: os.ErrInvalid},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			names := doctorCheckNames(buildDoctorChecks(cityDir, tt.cfg, tt.cfgErr, buildDoctorChecksOpts{
+				ControllerRunning:    false,
+				SkipCityDoltCheck:    true,
+				SkipManagedDoltCheck: true,
+			}))
+			if got := doctorCheckIndex(names, "scale-check-work-query-correspondence"); got >= 0 {
+				t.Fatalf("scale-check-work-query-correspondence registered at %d, want absent; names=%v", got, names)
+			}
+		})
 	}
 }
 
