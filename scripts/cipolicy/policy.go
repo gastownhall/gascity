@@ -70,7 +70,12 @@ const (
 	// alternative, no new job, step, trigger or permission.
 	// Then Beads v1.3.1 -> v1.3.2 for 1.5.1 (after the release-only
 	// v1.3.2-rc.2 and -rc.3 validation pins): BD_VERSION env values only.
-	expectedCIExecutionHash     = "ce1690d6b730284faba7f117cbe207f4556ed9f3b7e936b899f7f45d80f2f121"
+	// Then hotfix/v1.5.2-bd140 CI baseline: the advisory radar's bd build step
+	// gains env GOTOOLCHAIN=auto (main's #8647), and the pack-gate pin check
+	// reads the gascity-packs registry at a pinned commit
+	// (GASCITY_PACKS_REGISTRY_REF) instead of registry HEAD. Reviewed delta:
+	// one step env and one step's shell text; no new job, trigger or permission.
+	expectedCIExecutionHash     = "0b4a74d2b568b491e6534e08c6fafcbe99402f72a38cabf2b081a49ddb8bbf2c"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (v1.5.0 Tier C
 	// first-run drain) the tier-c job's -run selector gained
