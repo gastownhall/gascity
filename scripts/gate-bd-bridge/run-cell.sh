@@ -506,7 +506,33 @@ cmd_guard() {
   finish "guard: gc(hotfix) refuses bd $label"
 }
 
+# Warn mode: GC_BD_VERSION_GUARD=warn lets an out-of-range bd through with
+# WI-1's warning instead of the refusal. The fake 1.5.0 forwards to rc.4, so
+# init must succeed and warn.
+cmd_guard_warn() {
+  setup_env
+  install_gcity
+  local dolt bad
+  dolt="$(install_dolt "$GATE_DOLT_NEXT")"
+  bad="$(make_fake_bd "$(install_bd "$GATE_BD_NEXT")" "$GATE_BD_FAKE_VERSION")"
+  use_tools "$GC_HOTFIX" "$bad" "$dolt"
+  make_git_rig "$RIG"
+  mkdir -p "$(dirname "$CITY")"
+  expect_ok "gc-init-warn-mode-bd-$GATE_BD_FAKE_VERSION" required \
+    env GC_BD_VERSION_GUARD=warn gc init --skip-provider-readiness --no-start --provider claude "$CITY"
+  check "init-prints-guard-warning" required "output matches /$GATE_GUARD_WARN_REGEX/" \
+    grep -Eq -- "$GATE_GUARD_WARN_REGEX" "$STEP_LOG"
+  check "warn-mode-created-the-store" required ".beads/metadata.json exists" test -e "$CITY/.beads/metadata.json"
+  gc supervisor stop --wait >/dev/null 2>&1 || true
+  run_step "gc-start-warn-mode" env GC_BD_VERSION_GUARD=warn gc start "$CITY"
+  check "start-prints-guard-warning" required "gc start (exit $STEP_RC) warns" \
+    grep -Eq -- "$GATE_GUARD_WARN_REGEX" "$STEP_LOG"
+  gc_stop_all "$CITY"
+  finish "guard warn mode: GC_BD_VERSION_GUARD=warn lets bd $GATE_BD_FAKE_VERSION through with the warning"
+}
+
 case "$mode" in
+  guard-warn) cmd_guard_warn ;;
   drill) cmd_drill "${3:?bd version}" "${4:?dolt version}" "${5:?topology}" ;;
   upgrade) cmd_upgrade ;;
   guard) cmd_guard "${3:?old|fake}" ;;

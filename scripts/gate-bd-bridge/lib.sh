@@ -36,10 +36,10 @@ GATE_DOLT_PINNED="${GATE_DOLT_PINNED:-$(sed -n 's/^DOLT_VERSION=//p' "$GATE_REPO
 # (gascity_1.5.1_checksums.txt on the v1.5.1 release).
 : "${GATE_GC_BASE_VERSION:=v1.5.1}"
 
-# What the bridge release is expected to say. The defaults match any wording
-# that names the version and refuses it; tighten them to the exact strings once
-# the hotfix lands its guard (DESIGN.md).
-: "${GATE_GUARD_REGEX:=(unsupported|not supported|too new|too old|newer than|older than|need v?1\.3|requires? bd|outside the supported|<\s*1\.5)}"
+# What the bridge release is expected to say: WI-1's exact refusal, and its
+# warn-mode line under GC_BD_VERSION_GUARD=warn.
+: "${GATE_GUARD_REGEX:=this gc supports bd >= 1\.3\.0 and < 1\.5\.0}"
+: "${GATE_GUARD_WARN_REGEX:=gc: warning: bd v[0-9][^ ]* is outside the supported range.*continuing because GC_BD_VERSION_GUARD=warn}"
 : "${GATE_MIGRATION_GUIDANCE_REGEX:=(bd migrate schema|gc beads migrate|migrat)}"
 
 GATE_ROOT="${GATE_ROOT:-${RUNNER_TEMP:-/tmp}/bd-bridge-gate}"

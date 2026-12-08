@@ -89,6 +89,7 @@ jobs:
           - { id: c-upgrade, args: "upgrade c-upgrade" }
           - { id: neg-bd-old, args: "guard neg-bd-old old" }
           - { id: neg-bd-fake-1.5.0, args: "guard neg-bd-fake-1.5.0 fake" }
+          - { id: neg-bd-fake-1.5.0-warn, args: "guard-warn neg-bd-fake-1.5.0-warn" }
     env:
       GATE_BD_CONTROL: ${{ inputs.bd-control }}
       GATE_BD_NEXT: ${{ inputs.bd-next }}
@@ -156,7 +157,8 @@ jobs:
             {"id": "b-dolt-pinned", "title": "bd 1.4 on deps.env Dolt (advisory: is a Dolt bump required?)", "advisory": true},
             {"id": "c-upgrade", "title": "upgrade drill v1.5.1+bd 1.3.4 -> hotfix -> bd 1.4 -> migrate"},
             {"id": "neg-bd-old", "title": "bd 1.2.2 refused"},
-            {"id": "neg-bd-fake-1.5.0", "title": "fake bd 1.5.0 refused"}
+            {"id": "neg-bd-fake-1.5.0", "title": "fake bd 1.5.0 refused"},
+            {"id": "neg-bd-fake-1.5.0-warn", "title": "GC_BD_VERSION_GUARD=warn: fake bd 1.5.0 allowed with the warning"}
           ]
           EOF
           mkdir -p summary

@@ -15,7 +15,9 @@ gh workflow run rc-gate.yml -R gastownhall/gascity --ref <branch> -f scope=full 
 ```
 
 - `scope=bridge` runs only the cells below.
-- `scope=full` runs the legacy RC Gate plus the cells. Cell A, the full existing
+- `scope=full` runs the legacy RC Gate plus the cells. Acceptance B always
+  installs bd v1.3.1 for the split-storage rc1 half
+  (`GC_ACCEPTANCE_SPLIT_RC1_BD_BIN`, required once the pinned bd is 1.4). Cell A, the full existing
   suite on bd 1.3.4, is the legacy jobs with `bd-version=v1.3.4`. `ci_parity`
   keeps ci.yml's own pin.
 - `scope=legacy` runs the old gate unchanged.
@@ -40,6 +42,7 @@ The summary job uploads `bridge-matrix-summary`, which holds
 | c-upgrade | gc v1.5.1, then the gc build; bd 1.3.4, then 1.4 | see the upgrade drill below |
 | neg-bd-old | bd 1.2.2 | `gc init` and `gc start` refuse with the guard message, and init writes no store |
 | neg-bd-fake-1.5.0 | a bd that reports 1.5.0 and forwards to rc.4 | the same as neg-bd-old |
+| neg-bd-fake-1.5.0-warn | the same fake bd, `GC_BD_VERSION_GUARD=warn` | init succeeds and `gc init` / `gc start` print the guard warning |
 
 The upgrade drill (`c-upgrade`) runs these phases:
 
@@ -70,8 +73,10 @@ These are workflow inputs on `bd-bridge-gate.yml`, or env vars for
 - `GATE_BD_CONTROL`, `GATE_BD_NEXT`, `GATE_BD_OLD`, `GATE_BD_FAKE_VERSION`:
   the bd versions.
 - `GATE_DOLT_NEXT`: the Dolt version for the bd 1.4 cells.
-- `GATE_GUARD_REGEX`: the refusal text the version guard must print. Tighten it
-  to the hotfix's exact wording.
+- `GATE_GUARD_REGEX`: the refusal text the version guard must print. The
+  default is WI-1's wording, `this gc supports bd >= 1\.3\.0 and < 1\.5\.0`.
+- `GATE_GUARD_WARN_REGEX`: the warning WI-1 prints under
+  `GC_BD_VERSION_GUARD=warn`.
 - `GATE_MIGRATION_GUIDANCE_REGEX`: the migration guidance gc must print.
 - `GATE_MIGRATE_CMD`: the hotfix's own migration command. For example,
   `gc beads migrate --all --yes`. When it is empty, the drill runs the
