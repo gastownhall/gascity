@@ -373,3 +373,32 @@ func TestIsBDAbsentErrorMatchesOnlyAMissingExecutable(t *testing.T) {
 		})
 	}
 }
+
+// CheckSchemaCompat is the exported single-check entry a live native handle's
+// owner (WI-5 stand-down) uses; it must give exactly the verdict the full
+// preflight records for schema_compat.
+func TestCheckSchemaCompatMatchesPreflight(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		main, ignored int
+		want          PreflightCheckState
+	}{
+		{name: "equal", main: 66, ignored: 26, want: PreflightCheckPass},
+		{name: "main ahead", main: 74, ignored: 26, want: PreflightCheckFail},
+		{name: "ignored ahead", main: 66, ignored: 31, want: PreflightCheckFail},
+		{name: "behind", main: 60, ignored: 20, want: PreflightCheckPass},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checker := schemaGateChecker("", cursorsAt(tc.main, tc.ignored))
+			single := checker.CheckSchemaCompat("/city")
+			if single.ID != PreflightCheckSchemaCompat || single.State != tc.want {
+				t.Fatalf("CheckSchemaCompat = %s/%s, want schema_compat/%s", single.ID, single.State, tc.want)
+			}
+			full, err := checker.Check("/city")
+			if err != nil {
+				t.Fatalf("Check: %v", err)
+			}
+			assertCheckState(t, full, PreflightCheckSchemaCompat, single.State)
+		})
+	}
+}

@@ -1,0 +1,389 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doctor"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/rollout/gate"
+	"github.com/gastownhall/gascity/internal/runtime"
+)
+
+// WI-5 (gc v1.5.2 bridge): the controller re-runs the WI-2 checks against its
+// live native handles and stands them down to the bd CLI when bd changes
+// release series or the store's schema moves ahead of the linked library.
+
+// fakeStandDownChecker scripts the WI-2 decisions and counts how often the
+// monitor asks for them (bd_series is an exec of `bd version`).
+type fakeStandDownChecker struct {
+	mu          sync.Mutex
+	series      contract.PreflightCheckState
+	schema      map[string]contract.PreflightCheckState
+	seriesCalls int
+	schemaCalls int
+}
+
+func (f *fakeStandDownChecker) CheckBDSeries() contract.PreflightCheckResult {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seriesCalls++
+	state := f.series
+	if state == "" {
+		state = contract.PreflightCheckPass
+	}
+	return contract.PreflightCheckResult{ID: contract.PreflightCheckBDSeries, State: state, Summary: "bd 1.4.x is a newer release series than this gc's linked beads library v1.3.2; gc uses the bd CLI for this scope"}
+}
+
+func (f *fakeStandDownChecker) CheckSchemaCompat(scope string) contract.PreflightCheckResult {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.schemaCalls++
+	state := f.schema[filepath.Clean(scope)]
+	if state == "" {
+		state = contract.PreflightCheckPass
+	}
+	return contract.PreflightCheckResult{ID: contract.PreflightCheckSchemaCompat, State: state, Summary: "database main-lane schema is v74, ahead of the linked beads library's v66 (schema skew); gc uses the bd CLI"}
+}
+
+func (f *fakeStandDownChecker) set(series contract.PreflightCheckState) {
+	f.mu.Lock()
+	f.series = series
+	f.mu.Unlock()
+}
+
+// unreachableStorage is a native storage handle that must never be reached:
+// any method call panics through the nil embedded interface, failing the test.
+type unreachableStorage struct{ beads.NativeStorage }
+
+// Close lets a fenced store be released normally.
+func (unreachableStorage) Close() error { return nil }
+
+type standDownHarness struct {
+	city     string
+	held     []*beads.NativeDoltStore
+	all      []*beads.NativeDoltStore
+	fp       string
+	checker  *fakeStandDownChecker
+	reopens  int
+	onReopen func()
+	logs     []string
+	recorder *events.Fake
+	monitor  *nativeStandDownMonitor
+}
+
+func newStandDownHarness(t *testing.T, scopes ...string) *standDownHarness {
+	t.Helper()
+	h := &standDownHarness{
+		city:     t.TempDir(),
+		fp:       "bd@1.3.4",
+		checker:  &fakeStandDownChecker{schema: map[string]contract.PreflightCheckState{}},
+		recorder: events.NewFake(),
+	}
+	for _, scope := range scopes {
+		store := beads.NewNativeDoltStoreForScopeForTest(scope, unreachableStorage{})
+		t.Cleanup(func() { _ = store.CloseStore() })
+		h.held = append(h.held, store)
+	}
+	h.all = append(h.all, h.held...)
+	h.monitor = &nativeStandDownMonitor{
+		cityPath:    h.city,
+		fingerprint: func() (string, error) { return h.fp, nil },
+		checker:     func() nativeStandDownChecker { return h.checker },
+		held:        func() []*beads.NativeDoltStore { return h.held },
+		reopen: func() {
+			h.reopens++
+			if h.onReopen != nil {
+				h.onReopen()
+			}
+		},
+		recorder: h.recorder,
+		logf:     func(format string, args ...any) { h.logs = append(h.logs, fmt.Sprintf(format, args...)) },
+	}
+	return h
+}
+
+func (h *standDownHarness) standDownEvents() []events.Event {
+	var out []events.Event
+	for _, e := range h.recorder.Events {
+		if e.Type == events.BeadsStoreNativeStoodDown {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func TestNativeStandDownMonitorBDSeriesChangeStandsDownOnce(t *testing.T) {
+	root := t.TempDir()
+	city, rig := filepath.Join(root, "city"), filepath.Join(root, "rig")
+	h := newStandDownHarness(t, city, rig)
+	// After the reopen the controller no longer holds native handles.
+	h.onReopen = func() { h.held = nil }
+
+	h.monitor.tick()
+	if h.checker.seriesCalls != 1 {
+		t.Fatalf("first tick bd_series checks = %d, want 1 (baseline)", h.checker.seriesCalls)
+	}
+	h.monitor.tick()
+	if h.checker.seriesCalls != 1 {
+		t.Fatalf("bd_series re-ran with an unchanged bd fingerprint (%d calls); it must stat only", h.checker.seriesCalls)
+	}
+	if h.reopens != 0 {
+		t.Fatalf("reopens = %d before bd changed", h.reopens)
+	}
+
+	// brew upgrade: bd on PATH is now 1.4.
+	h.fp = "bd@1.4.0"
+	h.checker.set(contract.PreflightCheckFail)
+	h.monitor.tick()
+
+	if h.checker.seriesCalls != 2 {
+		t.Fatalf("bd_series checks after the bd change = %d, want 2", h.checker.seriesCalls)
+	}
+	for _, store := range h.all {
+		if !store.StoodDown() {
+			t.Fatalf("native store for %s was not fenced", store.ScopeRoot())
+		}
+		if _, err := store.Create(beads.Bead{Title: "x", Type: "task"}); !errors.Is(err, beads.ErrNativeStoodDown) {
+			t.Fatalf("Create through the stood-down handle = %v, want ErrNativeStoodDown", err)
+		}
+	}
+	if h.reopens != 1 {
+		t.Fatalf("reopens = %d, want 1", h.reopens)
+	}
+	got := h.standDownEvents()
+	if len(got) != 2 {
+		t.Fatalf("stood-down events = %d, want one per scope (2)", len(got))
+	}
+	for _, e := range got {
+		if !strings.Contains(e.Message, "bd_series") {
+			t.Fatalf("event message %q does not name the bd_series gate", e.Message)
+		}
+	}
+	marker, ok, err := beads.ReadNativeStandDownMarker(h.city)
+	if err != nil || !ok || len(marker.StandDowns) != 2 || marker.PID != os.Getpid() {
+		t.Fatalf("marker = %+v ok=%v err=%v; want both scopes recorded for this pid", marker, ok, err)
+	}
+
+	logCount := len(h.logs)
+	h.monitor.tick()
+	h.monitor.tick()
+	if h.reopens != 1 || len(h.standDownEvents()) != 2 || len(h.logs) != logCount {
+		t.Fatalf("after stand-down: reopens=%d events=%d logs=%d->%d; want no repeat", h.reopens, len(h.standDownEvents()), logCount, len(h.logs))
+	}
+}
+
+func TestNativeStandDownMonitorSameSeriesBDChangeReopensNothing(t *testing.T) {
+	h := newStandDownHarness(t, filepath.Join(t.TempDir(), "city"))
+	h.monitor.tick()
+	h.fp = "bd@1.3.5" // a patch upgrade inside the linked series
+	h.monitor.tick()
+	if h.checker.seriesCalls != 2 {
+		t.Fatalf("bd_series checks = %d, want a re-check on the fingerprint change", h.checker.seriesCalls)
+	}
+	if h.reopens != 0 || h.held[0].StoodDown() || len(h.standDownEvents()) != 0 {
+		t.Fatalf("same-series bd change stood down: reopens=%d fenced=%v events=%d", h.reopens, h.held[0].StoodDown(), len(h.standDownEvents()))
+	}
+	if _, ok, _ := beads.ReadNativeStandDownMarker(h.city); ok {
+		t.Fatal("marker written without a stand-down")
+	}
+}
+
+// The store moved ahead of the linked library mid-run (someone ran bd migrate
+// schema). The handle is fenced BEFORE the reopen starts, so nothing writes
+// through it while the factory selects the bd CLI.
+func TestNativeStandDownMonitorSchemaAheadFencesBeforeReopen(t *testing.T) {
+	scope := filepath.Join(t.TempDir(), "city")
+	h := newStandDownHarness(t, scope)
+	h.monitor.tick()
+	h.checker.schema[filepath.Clean(scope)] = contract.PreflightCheckFail
+	store := h.held[0]
+	h.onReopen = func() {
+		if !store.StoodDown() {
+			t.Fatal("reopen started while the native handle could still take writes")
+		}
+		_, err := store.Create(beads.Bead{Title: "x", Type: "task"})
+		if !errors.Is(err, beads.ErrNativeSchemaSkew) {
+			t.Fatalf("Create during reopen = %v, want ErrNativeSchemaSkew", err)
+		}
+		h.held = nil
+	}
+	h.monitor.tick()
+	if h.reopens != 1 {
+		t.Fatalf("reopens = %d, want 1", h.reopens)
+	}
+	rec, ok := beads.NativeStandDownFor(scope)
+	if !ok || rec.Gate != string(contract.PreflightCheckSchemaCompat) {
+		t.Fatalf("latch = %+v %v, want schema_compat", rec, ok)
+	}
+	if len(h.standDownEvents()) != 1 {
+		t.Fatalf("events = %d, want 1", len(h.standDownEvents()))
+	}
+	if h.checker.seriesCalls != 1 {
+		t.Fatalf("bd_series checks = %d; schema detection must not exec bd", h.checker.seriesCalls)
+	}
+}
+
+// The store itself detected the skew (a reconnect got SchemaSkewError) and
+// fenced the scope; the next tick reopens and announces it once.
+func TestNativeStandDownMonitorReopensAfterStoreDetectedSkew(t *testing.T) {
+	scope := filepath.Join(t.TempDir(), "city")
+	h := newStandDownHarness(t, scope)
+	h.monitor.tick()
+	beads.StandDownNativeScope(scope, beads.BeadsGateSchemaSkew, "schema skew: database v74 > binary v66")
+	h.onReopen = func() { h.held = nil }
+	h.monitor.tick()
+	h.monitor.tick()
+	if h.reopens != 1 || len(h.standDownEvents()) != 1 {
+		t.Fatalf("reopens=%d events=%d, want 1/1", h.reopens, len(h.standDownEvents()))
+	}
+}
+
+// A reopen that fails keeps the prior (fenced) store; the next tick retries,
+// without announcing the stand-down again.
+func TestNativeStandDownMonitorRetriesAFailedReopenQuietly(t *testing.T) {
+	scope := filepath.Join(t.TempDir(), "city")
+	h := newStandDownHarness(t, scope)
+	h.fp = "bd@1.4.0"
+	h.checker.set(contract.PreflightCheckFail)
+	h.monitor.tick()
+	h.monitor.tick()
+	if h.reopens != 2 {
+		t.Fatalf("reopens = %d, want a retry while the fenced store is still held", h.reopens)
+	}
+	if len(h.standDownEvents()) != 1 {
+		t.Fatalf("events = %d, want 1", len(h.standDownEvents()))
+	}
+}
+
+// The stand-down log names the native-only capabilities the bd CLI cannot
+// carry (R9), so the degrade is loud rather than silent.
+func TestNativeStandDownMonitorLogsLostNativeOnlyCapabilities(t *testing.T) {
+	h := newStandDownHarness(t, filepath.Join(t.TempDir(), "city"))
+	h.fp = "bd@1.4.0"
+	h.checker.set(contract.PreflightCheckFail)
+	h.onReopen = func() { h.held = nil }
+	h.monitor.tick()
+	joined := strings.Join(h.logs, "\n")
+	for _, want := range []string{"stood down", "bd_series", "edge-payload", "gc stop"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("stand-down log %q missing %q", joined, want)
+		}
+	}
+}
+
+func TestControllerStateNativeStandDownSwapsCityAndRigStoresToBdCLI(t *testing.T) {
+	t.Setenv("GC_BEADS", "")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+	setControllerStateStoreCloseDelayForTest(t, time.Millisecond)
+	prevCity := newControllerStateOpenCityStore
+	prevRig := controllerStateOpenRigStoreAtForCity
+	t.Cleanup(func() {
+		newControllerStateOpenCityStore = prevCity
+		controllerStateOpenRigStoreAtForCity = prevRig
+	})
+
+	cityDir := t.TempDir()
+	rigDir := filepath.Join(cityDir, "frontend")
+	if err := os.MkdirAll(filepath.Join(rigDir, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"demo\"\n\n[beads]\nprovider = \"file\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rigDir, ".beads", "metadata.json"), []byte(`{"database":"dolt","backend":"dolt","dolt_mode":"embedded","dolt_database":"fe"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "demo"},
+		Rigs:      []config.Rig{{Name: "frontend", Path: rigDir, Prefix: "fe"}},
+	}
+
+	nativeCity := beads.NewNativeDoltStoreForScopeForTest(cityDir, unreachableStorage{})
+	nativeRig := beads.NewNativeDoltStoreForScopeForTest(rigDir, unreachableStorage{})
+	t.Cleanup(func() { _ = nativeCity.CloseStore(); _ = nativeRig.CloseStore() })
+
+	bdCity, bdRig := beads.NewMemStore(), beads.NewMemStore()
+	bdDiag := beads.BeadsDiagnostic{Store: "BdStore", PreflightGate: "bd_series", ExpectedFallback: true}
+	newControllerStateOpenCityStore = func(string, gate.Mode) (beads.StoreOpenResult, error) {
+		return beads.StoreOpenResult{Store: bdCity, Diagnostic: bdDiag}, nil
+	}
+	controllerStateOpenRigStoreAtForCity = func(_ context.Context, opts beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
+		if opts.ScopeRoot != rigDir {
+			t.Fatalf("rig reopen ScopeRoot = %q, want %q", opts.ScopeRoot, rigDir)
+		}
+		return beads.StoreOpenResult{Store: bdRig, Diagnostic: bdDiag}, nil
+	}
+
+	recorder := events.NewFake()
+	cs := &controllerState{
+		cfg:           cfg,
+		sp:            runtime.NewFake(),
+		cityPath:      cityDir,
+		eventProv:     recorder,
+		cityBeadStore: wrapStoreWithBeadPolicies(nativeCity, cfg),
+		beadStores:    map[string]beads.Store{"frontend": wrapStoreWithBeadPolicies(nativeRig, cfg)},
+	}
+	if held := cs.heldNativeStores(); len(held) != 2 {
+		t.Fatalf("heldNativeStores = %d, want the city and rig native stores", len(held))
+	}
+
+	checker := &fakeStandDownChecker{series: contract.PreflightCheckFail}
+	monitor := newControllerNativeStandDownMonitor(cs, func(string, ...any) {})
+	monitor.fingerprint = func() (string, error) { return "bd@1.4.0", nil }
+	monitor.checker = func() nativeStandDownChecker { return checker }
+	monitor.tick()
+
+	if !nativeCity.StoodDown() || !nativeRig.StoodDown() {
+		t.Fatalf("fenced city=%v rig=%v, want both", nativeCity.StoodDown(), nativeRig.StoodDown())
+	}
+	if held := cs.heldNativeStores(); len(held) != 0 {
+		t.Fatalf("controller still holds %d native stores after the stand-down", len(held))
+	}
+	if got := nativeDoltStoreBehind(cs.CityBeadStore()); got != nil {
+		t.Fatal("city store is still native")
+	}
+	if diag := cs.CityBeadsDiagnostic(); diag == nil || diag.PreflightGate != "bd_series" {
+		t.Fatalf("city diagnostic = %+v, want gate bd_series", diag)
+	}
+	var stoodDown int
+	for _, e := range recorder.Events {
+		if e.Type == events.BeadsStoreNativeStoodDown {
+			stoodDown++
+		}
+	}
+	if stoodDown != 2 {
+		t.Fatalf("stood-down events = %d, want 2", stoodDown)
+	}
+	monitor.tick()
+	if held := cs.heldNativeStores(); len(held) != 0 {
+		t.Fatal("a later tick stood the controller back up natively")
+	}
+}
+
+// gc doctor surfaces a stand-down made by the running controller, even while
+// the store checks themselves are gated off (the marker needs no store).
+func TestBuildDoctorChecksSurfacesNativeStandDown(t *testing.T) {
+	cityDir, cfg := doctorStoreGateCity(t)
+	stubDoctorStoreLiveness(t, "citystore", "rigstore")
+	if err := beads.WriteNativeStandDownMarker(cityDir, os.Getpid(), []beads.NativeStandDown{{
+		Scope: cityDir, Gate: "bd_series", Reason: "bd 1.4.x is a newer release series", At: time.Now().UTC(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	checks := buildDoctorChecks(cityDir, cfg, nil, buildDoctorChecksOpts{SkipCityDoltCheck: true, SkipManagedDoltCheck: true, SkipRigDoltChecks: true})
+	r := runDoctorCheckNamed(t, checks, "beads-native-standdown")
+	if r.Status != doctor.StatusWarning || !strings.Contains(strings.Join(r.Details, "\n"), "bd_series") {
+		t.Fatalf("beads-native-standdown = %v %q %q, want a warning naming bd_series", r.Status, r.Message, r.Details)
+	}
+}
