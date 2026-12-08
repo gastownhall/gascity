@@ -28,16 +28,17 @@ import (
 // fakeStandDownChecker scripts the WI-2 decisions and counts how often the
 // monitor asks for them (bd_series is an exec of `bd version`).
 type fakeStandDownChecker struct {
-	mu          sync.Mutex
-	series      contract.PreflightCheckState
-	schema      map[string]contract.PreflightCheckState
-	deferred    map[string]bool
-	schemaDelay time.Duration
-	seriesCalls int
-	schemaCalls int
-	schemaSeen  []string
-	inFlight    int
-	maxInFlight int
+	mu            sync.Mutex
+	series        contract.PreflightCheckState
+	schema        map[string]contract.PreflightCheckState
+	deferred      map[string]bool
+	schemaBarrier chan struct{}
+	barrierOnce   sync.Once
+	seriesCalls   int
+	schemaCalls   int
+	schemaSeen    []string
+	inFlight      int
+	maxInFlight   int
 }
 
 func (f *fakeStandDownChecker) CheckBDSeries() contract.PreflightCheckResult {
@@ -57,10 +58,18 @@ func (f *fakeStandDownChecker) CheckSchemaCompat(scope string) contract.Prefligh
 	if f.inFlight > f.maxInFlight {
 		f.maxInFlight = f.inFlight
 	}
-	delay := f.schemaDelay
+	barrier := f.schemaBarrier
+	if barrier != nil && f.inFlight >= 2 {
+		f.barrierOnce.Do(func() { close(barrier) })
+	}
 	f.mu.Unlock()
-	if delay > 0 {
-		time.Sleep(delay)
+	if barrier != nil {
+		// Hold each read until two run at once (proving concurrency), or give
+		// up after a bound so a serial monitor fails the test, not hangs it.
+		select {
+		case <-barrier:
+		case <-time.After(2 * time.Second):
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -364,7 +373,7 @@ func TestNativeStandDownMonitorReadsScopesConcurrentlyWithABound(t *testing.T) {
 		scopes = append(scopes, filepath.Join(root, fmt.Sprintf("rig%02d", i)))
 	}
 	h := newStandDownHarness(t, scopes...)
-	h.checker.schemaDelay = 20 * time.Millisecond
+	h.checker.schemaBarrier = make(chan struct{})
 	h.monitor.tick()
 	if h.checker.schemaCalls != len(scopes) {
 		t.Fatalf("schema checks = %d, want %d", h.checker.schemaCalls, len(scopes))
