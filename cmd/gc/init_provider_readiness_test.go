@@ -60,7 +60,7 @@ func stubInitDependencyChecks(t *testing.T) {
 	initRunVersion = func(binary string) (string, error) {
 		switch binary {
 		case "bd":
-			return "bd version " + bdFreshProviderMinVersion, nil
+			return "bd version " + bdMinVersion, nil
 		case "dolt":
 			return "dolt version " + doltMinVersion, nil
 		default:
@@ -719,18 +719,20 @@ func TestCheckHardDependenciesRequiresBd13ForPendingProviderScope(t *testing.T) 
 	}
 	t.Cleanup(func() { initRunVersion = oldVersion })
 	missing := checkHardDependencies(city)
-	if len(missing) != 1 || !strings.Contains(missing[0].name, bdFreshProviderMinVersion) {
-		t.Fatalf("pending provider dependencies = %#v, want bd %s floor", missing, bdFreshProviderMinVersion)
+	if len(missing) != 1 || !strings.Contains(missing[0].name, bdMinVersion) {
+		t.Fatalf("pending provider dependencies = %#v, want bd %s floor", missing, bdMinVersion)
 	}
 }
 
+// The v1.5.2 bridge applies the 1.3.0 floor to every scope: a ready city no
+// longer keeps the 1.0.4 compatibility floor that v1.5.1 allowed.
 func TestCheckHardDependenciesRequiresBd13ForPendingProviderRig(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		pendingRig     bool
 		wantFreshFloor bool
 	}{
-		{name: "ready city retains compatibility floor", wantFreshFloor: false},
+		{name: "ready city also requires the supported floor", wantFreshFloor: true},
 		{name: "ready city with pending rig requires provider floor", pendingRig: true, wantFreshFloor: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -773,7 +775,7 @@ func TestCheckHardDependenciesRequiresBd13ForPendingProviderRig(t *testing.T) {
 			missing := checkHardDependencies(city)
 			gotFreshFloor := false
 			for _, dep := range missing {
-				gotFreshFloor = gotFreshFloor || strings.Contains(dep.name, bdFreshProviderMinVersion)
+				gotFreshFloor = gotFreshFloor || strings.Contains(dep.name, bdMinVersion)
 			}
 			if gotFreshFloor != tc.wantFreshFloor {
 				t.Fatalf("pending rig=%t dependencies=%#v, fresh floor=%t want %t", tc.pendingRig, missing, gotFreshFloor, tc.wantFreshFloor)
@@ -783,15 +785,12 @@ func TestCheckHardDependenciesRequiresBd13ForPendingProviderRig(t *testing.T) {
 }
 
 func TestFreshProviderBd13FloorAcceptsReleaseCandidateAndRelease(t *testing.T) {
-	old := initRunVersion
-	t.Cleanup(func() { initRunVersion = old })
 	for _, tt := range []struct {
 		version string
 		want    bool
 	}{{"1.2.2", false}, {"1.3.0-rc.1", true}, {"1.3.0", true}} {
 		t.Run(tt.version, func(t *testing.T) {
-			initRunVersion = func(string) (string, error) { return "bd version " + tt.version, nil }
-			_, got := depMeetsMinVersion("bd", bdFreshProviderMinVersion)
+			got := classifyBDVersionLine("bd version " + tt.version).Supported()
 			if got != tt.want {
 				t.Fatalf("bd %s accepted=%t, want %t", tt.version, got, tt.want)
 			}
@@ -1486,7 +1485,7 @@ func TestCheckHardDependenciesRejectsBdBelowExplicitIDSupport(t *testing.T) {
 	if len(missing) != 1 {
 		t.Fatalf("missing deps = %#v, want only bd version rejection", missing)
 	}
-	for _, want := range []string{"bd", "1.0.3", "1.0.4"} {
+	for _, want := range []string{"bd", "1.0.3", bdMinVersion} {
 		if !strings.Contains(missing[0].name, want) {
 			t.Fatalf("missing dep = %#v, want %q", missing[0], want)
 		}
