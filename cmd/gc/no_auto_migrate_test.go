@@ -335,7 +335,7 @@ func TestNoAutoMigrateGuardHasTeeth(t *testing.T) {
 		want int
 	}{
 		{"argv to a bd runner", `runBdScopeCommand(city, scope, "migrate", "schema")`, 1},
-		{"argv with --force", `exec.Command("bd", "migrate", "schema", "--force")`, 1},
+		{"argv with --force", `exec.Command(bdPath, "migrate", "schema", "--force")`, 1},
 		{"argv slice", `args := []string{"migrate", "schema"}; _ = args`, 1},
 		{"argv via constants", `const verb = "mig" + "rate"; const sub = "schema"; run(verb, sub)`, 1},
 		{"append", `args = append(args, "migrate", "schema")`, 1},
