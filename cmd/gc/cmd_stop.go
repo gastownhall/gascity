@@ -67,6 +67,10 @@ straight to kill.`,
 
 var sessionProviderForStopCity = newSessionProviderForCity
 
+// openCityStoreForStop opens the bead store the stop flow does its session
+// bookkeeping against. A seam so tests can hand the flow a refusing store.
+var openCityStoreForStop = openCityStoreAt
+
 // cmdStop stops the city by terminating all configured agent sessions.
 // If a path is given, operates there; otherwise uses cwd.
 //
@@ -382,7 +386,7 @@ func cmdStopBodyWithoutSuccess(cityPath string, cfg *config.City, force bool, st
 		return 1
 	}
 
-	store, _ := openCityStoreAt(cityPath)
+	store, _ := openCityStoreForStop(cityPath)
 	// Every store consumer in this stop flow is session-class (sleep-reason marks,
 	// session-name lookups, session-runtime stop, orphan cleanup), so route the
 	// whole flow through the session coordination-class store for relocation-safety.
