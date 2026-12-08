@@ -219,8 +219,10 @@ leave that conversation terminal instead of recreating its alias and runtime.
 Use the session-owned `PreserveConversationOnRuntimeLoss` policy when healing
 a lost process, and `HasStartedManualConversation` where a reaper, a wake
 failure or churn would discard a conversation. A committed manual conversation
-(`session_origin=manual` or the legacy manual marker, with a `session_key` and
-the `started_config_hash` it started under) keeps its provider key and start
+(`session_origin=manual`, the legacy manual marker, or the `api_created=true`
+marker an API agent create stamps on a multi-session template's row, whose
+origin stays `ephemeral` (SESSION-RECON-015); with a `session_key` and the
+`started_config_hash` it started under) keeps its provider key and start
 configuration through the heal, the stuck-creating, pre-boot and dead-runtime
 corpse reapers, wake failure and churn; retry and quarantine accounting still
 apply. A failed resume of a conversation the policy covers that has both a
