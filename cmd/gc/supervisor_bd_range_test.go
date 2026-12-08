@@ -15,7 +15,7 @@ import (
 // A supervisor that boots a city (after a reboot, say) with a bd outside the
 // supported range refuses the city the way `gc start` does, with WI-1's
 // message, instead of failing later in an obscure way. GC_BD_VERSION_GUARD=warn
-// is honoured as it is by `gc start`.
+// is honored as it is by `gc start`.
 
 // stubSupervisorBDRange stubs bd on PATH for the supervisor's range check:
 // version answers `bd version`, and stat always fails so the version cache
