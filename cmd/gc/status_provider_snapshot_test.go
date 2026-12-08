@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -362,6 +363,42 @@ func TestStatusProviderTimedOutProbeServesLateAnswer(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestStatusTimeoutDefaultsAllowTwoProviderCalls(t *testing.T) {
+	if statusObservationTimeoutDefault <= 2*statusProviderCallTimeoutDefault {
+		t.Fatalf("statusObservationTimeoutDefault %s does not exceed two provider-call limits (%s each)",
+			statusObservationTimeoutDefault, statusProviderCallTimeoutDefault)
+	}
+}
+
+// A running session whose runtime takes 120 ms per probe, as a fork+exec
+// provider does on a loaded host, renders as running under the default limits.
+func TestCityStatusDefaultLimitsTolerateSlowProbes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var warnings atomic.Int32
+		setStatusProviderTimeoutWarningForTest(t, func() { warnings.Add(1) })
+
+		base := newCountingStatusProvider()
+		base.delay = 120 * time.Millisecond
+		sp := newBoundedStatusProvider(base)
+		cfg := &config.City{
+			Workspace: config.Workspace{Name: "city"},
+			Agents:    []config.Agent{{Name: "worker", MaxActiveSessions: intPtr(1)}},
+		}
+
+		var stdout, stderr bytes.Buffer
+		if code := doCityStatusWithStoreAndSnapshot(sp, newFakeDrainOps(), cfg, "", nil, newSessionBeadSnapshot(nil), &stdout, &stderr); code != 0 {
+			t.Fatalf("code = %d, want 0; stderr=%s", code, stderr.String())
+		}
+		out := stdout.String()
+		if !strings.Contains(out, "running") || strings.Contains(out, "partial") {
+			t.Fatalf("stdout = %q, want worker running and no partial status", out)
+		}
+		if n := warnings.Load(); n != 0 || statusProviderPartial(sp) {
+			t.Fatalf("warnings = %d, partial = %v; want a complete pass; stderr=%s", n, statusProviderPartial(sp), stderr.String())
+		}
+	})
 }
 
 func setStatusProviderCallTimeoutForTest(t *testing.T, d time.Duration) {
