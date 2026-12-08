@@ -501,6 +501,53 @@ func TestAddGoCommentsFilteredSkipsUntrackedTopLevelDirs(t *testing.T) {
 	}
 }
 
+// TestGitTrackedTopLevelDirsRequiresRepoRoot pins the condition behind the
+// intermittent TestSchemaFreshness failure (ga-1oomkms1, tracker ga-6a24iyhf).
+// A Bazel runfiles tree can sit at an untracked path inside an enclosing git
+// repository (a local execroot whose .git points at a worktree). There
+// `git rev-parse --git-dir` succeeds, but `git ls-tree -d --name-only HEAD`
+// lists only the cwd-relative subtree, exits 0, and prints nothing. The
+// lookup must not report that empty answer as usable: addGoCommentsFiltered
+// would then skip every directory, and the schema and config reference would
+// be generated without a single Go doc comment (0.03s instead of ~3s) and
+// differ from the committed files.
+func TestGitTrackedTopLevelDirsRequiresRepoRoot(t *testing.T) {
+	gitOK(t)
+	repo := t.TempDir()
+
+	runGit(t, repo, "init", "-q", "-b", "main")
+	runGit(t, repo, "config", "user.email", "test@example.com")
+	runGit(t, repo, "config", "user.name", "test")
+	runGit(t, repo, "config", "commit.gpgsign", "false")
+
+	if err := os.MkdirAll(filepath.Join(repo, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "pkg", "widget.go"), []byte("package pkg\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "add", "pkg")
+	runGit(t, repo, "commit", "-q", "-m", "add pkg")
+
+	t.Run("repo top level filters by tracked dirs", func(t *testing.T) {
+		tracked, ok := gitTrackedTopLevelDirs(repo)
+		if !ok || !tracked["pkg"] {
+			t.Fatalf("gitTrackedTopLevelDirs(repo root) = %v, %v; want usable set containing pkg", tracked, ok)
+		}
+	})
+
+	t.Run("untracked subdirectory of a repo is not a usable filter", func(t *testing.T) {
+		nested := filepath.Join(repo, "bazel-out", "runfiles", "_main")
+		if err := os.MkdirAll(filepath.Join(nested, "internal", "config"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		tracked, ok := gitTrackedTopLevelDirs(nested)
+		if ok {
+			t.Fatalf("gitTrackedTopLevelDirs(untracked subdir) = %v, true; want unusable so every visible directory is walked", tracked)
+		}
+	})
+}
+
 func TestCitySchemaAgentDefinition(t *testing.T) {
 	chdirModuleRootForBazel(t)
 	s, err := GenerateCitySchema()

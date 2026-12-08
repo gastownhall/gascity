@@ -2508,6 +2508,86 @@ func requireOnlySeedBeads(t *testing.T, store beads.Store, want int) {
 	}
 }
 
+// The cross-rig refusal offers --force only where --force routes the bead
+// (#3707). A rig-scoped target with the built-in sling query cannot read a
+// city-store bead, so the forced sling stops at the cross-store check and the
+// refusal must not name --force. A custom sling_query skips the store check,
+// so there --force does override and the remedy stays.
+func TestDoSlingCrossRigOffersForceOnlyWhereItRoutes(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		query     string
+		wantForce bool
+	}{
+		{name: "built-in sling query", wantForce: false},
+		{name: "custom sling query", query: "bd update {} --set-metadata gc.routed_to=target --set-metadata owner=ops", wantForce: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			deps, _, target := crossStoreSlingDeps(t) // rig prefix RW, bead store city:test-city
+			target.SlingQuery = tt.query
+			deps.Store = beadstest.Work(seededStore("DE-1"))
+
+			_, err := DoSling(testOpts(target, "DE-1"), deps, deps.Store)
+			var crossRig *CrossRigError
+			if !errors.As(err, &crossRig) {
+				t.Fatalf("error = %T %[1]v, want CrossRigError", err)
+			}
+			if got := strings.Contains(err.Error(), "--force to override"); got != tt.wantForce {
+				t.Fatalf("refusal offers --force = %t, want %t: %v", got, tt.wantForce, err)
+			}
+
+			forced := testOpts(target, "DE-1")
+			forced.Force = true
+			_, err = DoSling(forced, deps, deps.Store)
+			if tt.wantForce {
+				if err != nil {
+					t.Fatalf("forced sling: %v, want routed", err)
+				}
+				return
+			}
+			var crossStore *CrossStoreRouteError
+			if !errors.As(err, &crossStore) {
+				t.Fatalf("forced sling error = %T %[1]v, want CrossStoreRouteError", err)
+			}
+		})
+	}
+}
+
+// The batch container refusal follows the same rule as a single bead: it
+// offers --force only where --force would route the children (#3707).
+func TestDoSlingBatchCrossRigOffersForceOnlyWhereItRoutes(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		query     string
+		wantForce bool
+	}{
+		{name: "built-in sling query", wantForce: false},
+		{name: "custom sling query", query: "bd update {} --set-metadata gc.routed_to=target --set-metadata owner=ops", wantForce: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			deps, _, target := crossStoreSlingDeps(t) // rig prefix RW, bead store city:test-city
+			target.SlingQuery = tt.query
+			store := deps.Store
+			convoy, err := store.Create(beads.Bead{Title: "convoy", Type: "convoy"})
+			if err != nil {
+				t.Fatalf("create convoy: %v", err)
+			}
+			if _, err := store.Create(beads.Bead{Title: "one", Type: "task", ParentID: convoy.ID, Status: "open"}); err != nil {
+				t.Fatalf("create child: %v", err)
+			}
+
+			_, err = DoSlingBatch(SlingOpts{Target: target, BeadOrFormula: convoy.ID}, deps, store)
+			var crossRig *CrossRigError
+			if !errors.As(err, &crossRig) {
+				t.Fatalf("error = %T %[1]v, want CrossRigError", err)
+			}
+			if got := strings.Contains(err.Error(), "--force to override"); got != tt.wantForce {
+				t.Fatalf("refusal offers --force = %t, want %t: %v", got, tt.wantForce, err)
+			}
+		})
+	}
+}
+
 func TestDoSlingRefusesCrossStoreOnFormulaBeforeMutation(t *testing.T) {
 	opts, deps, router, bead := crossStoreSlingFixture(t, "")
 	opts.OnFormula = "code-review"
@@ -2573,9 +2653,123 @@ func TestDoSlingDryRunRefusesCrossStoreBeforeMutation(t *testing.T) {
 	_, err := DoSling(opts, deps, deps.Store)
 
 	requireCrossStoreRouteError(t, err)
+	for _, want := range []string{"bead " + bead.ID + " lives in city:test-city", `target "myrig/target" reads rig:myrig`, "re-file the bead in rig:myrig", "tr-6s7yx"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want %q", err, want)
+		}
+	}
 	requireNoCrossStoreRouteMutation(t, deps.Store, bead.ID, "")
+	requireOnlySeedBeads(t, deps.Store, 1)
 	if len(router.routed) != 0 {
 		t.Fatalf("router calls = %d, want 0", len(router.routed))
+	}
+}
+
+// refusalWriteSpy records attempts, including writes that leave no state change.
+type refusalWriteSpy struct {
+	beads.Store
+	writes []string
+}
+
+func (s *refusalWriteSpy) Create(b beads.Bead) (beads.Bead, error) {
+	s.writes = append(s.writes, "Create")
+	return s.Store.Create(b)
+}
+
+func (s *refusalWriteSpy) Update(id string, opts beads.UpdateOpts) error {
+	s.writes = append(s.writes, "Update")
+	return s.Store.Update(id, opts)
+}
+
+func (s *refusalWriteSpy) SetMetadata(id, key, value string) error {
+	s.writes = append(s.writes, "SetMetadata")
+	return s.Store.SetMetadata(id, key, value)
+}
+
+func (s *refusalWriteSpy) SetMetadataBatch(id string, kvs map[string]string) error {
+	s.writes = append(s.writes, "SetMetadataBatch")
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+func (s *refusalWriteSpy) DepAdd(id, dependsOnID, depType string) error {
+	s.writes = append(s.writes, "DepAdd")
+	return s.Store.DepAdd(id, dependsOnID, depType)
+}
+
+type refusalNotifierSpy struct {
+	calls []string
+}
+
+func (n *refusalNotifierSpy) PokeController(string) {
+	n.calls = append(n.calls, "PokeController")
+}
+
+func (n *refusalNotifierSpy) PokeControlDispatch(string) {
+	n.calls = append(n.calls, "PokeControlDispatch")
+}
+
+func TestDoSlingDryRunInlineTextCrossStoreRefusalIdentity(t *testing.T) {
+	for _, tt := range []struct {
+		name           string
+		text           string
+		force          bool
+		onFormula      string
+		defaultFormula string
+	}{
+		{name: "simple", text: "write docs"},
+		{name: "quoted multiline", text: "write \"operator's guide\"\ninclude `gc sling` and $HOME"},
+		{name: "force", text: "write docs", force: true},
+		{name: "explicit formula", text: "write docs", onFormula: "code-review"},
+		{name: "default formula", text: "write docs", defaultFormula: "code-review"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			deps, router, target := crossStoreSlingDeps(t)
+			if tt.defaultFormula != "" {
+				target.DefaultSlingFormula = stringPtr(tt.defaultFormula)
+			}
+			store := &refusalWriteSpy{Store: seededStore("RW-keep")}
+			deps.Store = beadstest.Work(store)
+			deps.GraphStore = beadstest.Graph(store)
+			runner := newFakeRunner()
+			deps.Runner = runner.run
+			notify := &refusalNotifierSpy{}
+			deps.Notify = notify
+			sp := runtime.NewFake()
+			deps.SP = sp
+			recorder := events.NewFake()
+			deps.Events = recorder
+			opts := SlingOpts{
+				Target: target, BeadOrFormula: tt.text, InlineText: true, DryRun: true,
+				Force: tt.force, OnFormula: tt.onFormula, Nudge: true, Reassign: true,
+			}
+
+			result, err := DoSling(opts, deps, store)
+
+			requireCrossStoreRouteError(t, err)
+			// Check the guard and all effects even when the identity is wrong.
+			if len(store.writes) != 0 || len(runner.calls) != 0 || len(router.routed) != 0 {
+				t.Errorf("writes=%v runner=%v routes=%v, want no side effects", store.writes, runner.calls, router.routed)
+			}
+			if len(notify.calls) != 0 || len(sp.SnapshotCalls()) != 0 || result.NudgeAgent != nil {
+				t.Errorf("notify=%v runtime=%v nudge=%v, want no wake/nudge", notify.calls, sp.SnapshotCalls(), result.NudgeAgent)
+			}
+			if seq, seqErr := recorder.LatestSeq(); seqErr != nil || seq != 0 {
+				t.Errorf("event sequence=%d error=%v, want no events", seq, seqErr)
+			}
+			if result.BeadID != "" || result.ConvoyID != "" || result.WorkflowID != "" || result.WispRootID != "" {
+				t.Errorf("result=%+v, want no created or routed IDs", result)
+			}
+			requireOnlySeedBeads(t, store, 1)
+			requireNoCrossStoreRouteMutation(t, store, "RW-keep", "")
+			for _, want := range []string{"refusing cross-store route", "<new-bead-id>", "city:test-city", `target "myrig/target" reads rig:myrig`, "re-file", "tr-6s7yx"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error = %q, want %q", err, want)
+				}
+			}
+			if strings.Contains(err.Error(), " lives in ") || strings.Contains(err.Error(), "bead "+tt.text) {
+				t.Errorf("error = %q, must identify a not-yet-created task preview", err)
+			}
+		})
 	}
 }
 
@@ -2605,6 +2799,10 @@ func TestDoSlingBatchDryRunRefusesCrossStoreBeforeMutation(t *testing.T) {
 	result, err := DoSlingBatch(opts, deps, store)
 
 	requireCrossStoreRouteError(t, err)
+	if !strings.Contains(err.Error(), "bead "+convoy.ID+" lives in city:test-city") || strings.Contains(err.Error(), "<new-bead-id>") {
+		t.Errorf("error = %q, want the existing convoy ID", err)
+	}
+	requireOnlySeedBeads(t, store, 3)
 	if result.Routed != 0 {
 		t.Fatalf("Routed = %d, want 0", result.Routed)
 	}
@@ -4035,6 +4233,45 @@ func TestLiveConvoyTrackedWorkflowRootsSkipsTerminalRoots(t *testing.T) {
 				t.Fatalf("checkLegacySourceWorkflowConflict error = %v, want ConflictError for a live root", err)
 			}
 		})
+	}
+}
+
+// TestCheckLegacySourceWorkflowConflictMarksConvoyTrackedRoots pins the
+// information the cleanup hint needs (ga-x9hgdu). A root found only through the
+// synthetic input convoy carries no gc.source_bead_id, so `gc workflow
+// delete-source` cannot see it: the ConflictError must say which of its
+// WorkflowIDs came by that route, or every renderer would suggest a remedy that
+// cannot clear it.
+func TestCheckLegacySourceWorkflowConflictMarksConvoyTrackedRoots(t *testing.T) {
+	deps := graphV2ConvoyFirstSlingTestConfig(t)
+	source, err := deps.Store.Create(beads.Bead{ID: "BL-81", Title: "work", Type: "task", Status: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	convoy, err := deps.Store.Create(beads.Bead{
+		Title:    "input convoy for " + source.ID,
+		Type:     "convoy",
+		Status:   "open",
+		Metadata: map[string]string{beadmeta.SyntheticMetadataKey: "true"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := convoycore.TrackItemIn(convoycore.MemberClasses{Convoy: beadstest.Work(deps.Store)}, convoy.ID, source.ID); err != nil {
+		t.Fatal(err)
+	}
+	root := trackedGraphV2Root(t, deps.Store, convoy.ID, "graph-work", "open")
+
+	err = checkLegacySourceWorkflowConflict(deps, source.ID, "graph-work", false)
+	var conflictErr *sourceworkflow.ConflictError
+	if !errors.As(err, &conflictErr) {
+		t.Fatalf("checkLegacySourceWorkflowConflict error = %v, want ConflictError", err)
+	}
+	if !slices.Equal(conflictErr.WorkflowIDs, []string{root.ID}) {
+		t.Fatalf("WorkflowIDs = %v, want [%s]", conflictErr.WorkflowIDs, root.ID)
+	}
+	if !slices.Equal(conflictErr.ConvoyTrackedWorkflowIDs, []string{root.ID}) {
+		t.Fatalf("ConvoyTrackedWorkflowIDs = %v, want [%s]: the root is reachable only through the convoy-tracking route", conflictErr.ConvoyTrackedWorkflowIDs, root.ID)
 	}
 }
 
@@ -5577,6 +5814,8 @@ type fixedBranchResolver struct{ branch string }
 
 func (r fixedBranchResolver) DefaultBranch(string) string { return r.branch }
 
+func (r fixedBranchResolver) BaseRefMissing(string, string) bool { return false }
+
 func TestSlingFormulaTargetBranch_PrefersBeadMetadata(t *testing.T) {
 	cfg := &config.City{
 		Workspace: config.Workspace{Name: "test"},
@@ -6069,5 +6308,313 @@ func TestUndeliverableHandoffWarningRecognizesPoolSessionBeadID(t *testing.T) {
 	}
 	if _, warn := undeliverableHandoffWarning(store, withStore(SlingDeps{}, store), foreign.ID, a, molErr); !warn {
 		t.Fatalf("another pool's session claim was not reported undeliverable")
+	}
+}
+
+// assignedSingleSessionBead seeds an open bead inside a live convoy, assigned
+// to "mayor" and carrying routedTo as gc.routed_to (unset when empty), so the
+// only thing deciding idempotency is the route.
+func assignedSingleSessionBead(t *testing.T, routedTo string) (*beads.MemStore, string) {
+	t.Helper()
+	store := beads.NewMemStore()
+	convoy, err := store.Create(beads.Bead{Title: "convoy", Type: "convoy", Status: "open"})
+	if err != nil {
+		t.Fatalf("store.Create(convoy): %v", err)
+	}
+	metadata := map[string]string{}
+	if routedTo != "" {
+		metadata["gc.routed_to"] = routedTo
+	}
+	bead, err := store.Create(beads.Bead{
+		Title:    "assigned work",
+		Type:     "task",
+		Status:   "open",
+		ParentID: convoy.ID,
+		Assignee: "mayor",
+		Metadata: metadata,
+	})
+	if err != nil {
+		t.Fatalf("store.Create(bead): %v", err)
+	}
+	return store, bead.ID
+}
+
+// TestCheckBeadStateSingleSessionAssignedButRoutedElsewhereIsNotIdempotent
+// covers a bead handed to a single-session agent by assignee while
+// gc.routed_to still names another target. Skipping it as idempotent leaves
+// the route pointing at the old target, so the agent's routed work query never
+// finds it; the sling must re-route.
+func TestCheckBeadStateSingleSessionAssignedButRoutedElsewhereIsNotIdempotent(t *testing.T) {
+	store, beadID := assignedSingleSessionBead(t, "reviewers")
+	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
+
+	result := CheckBeadState(store, beadID, a, withStore(SlingDeps{}, store))
+
+	if result.Idempotent {
+		t.Fatalf("expected Idempotent=false for a bead assigned to the target but routed elsewhere, got %+v", result)
+	}
+	want := fmt.Sprintf("bead %s was assigned to %q but routed to %q; re-routing", beadID, "mayor", "reviewers")
+	found := false
+	for _, w := range result.Warnings {
+		if strings.Contains(w, want) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected warning containing %q, got %v", want, result.Warnings)
+	}
+}
+
+func TestCheckBeadStateSingleSessionAssignedAndRoutedIsIdempotent(t *testing.T) {
+	store, beadID := assignedSingleSessionBead(t, "mayor")
+	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
+
+	result := CheckBeadState(store, beadID, a, withStore(SlingDeps{}, store))
+
+	if !result.Idempotent {
+		t.Fatalf("expected Idempotent=true for a bead assigned and routed to the target, got %+v", result)
+	}
+	if len(result.Warnings) != 0 {
+		t.Fatalf("expected no warnings, got %v", result.Warnings)
+	}
+}
+
+func TestCheckBeadStateSingleSessionAssignedUnroutedIsIdempotent(t *testing.T) {
+	store, beadID := assignedSingleSessionBead(t, "")
+	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
+
+	result := CheckBeadState(store, beadID, a, withStore(SlingDeps{}, store))
+
+	if !result.Idempotent {
+		t.Fatalf("expected Idempotent=true for an unrouted bead assigned to the target, got %+v", result)
+	}
+	if len(result.Warnings) != 0 {
+		t.Fatalf("expected no warnings, got %v", result.Warnings)
+	}
+}
+
+// TestDoSlingReroutesClaimedBeadWithoutAttachingFormula covers the re-route of
+// a bead the target already claims while gc.routed_to names another target,
+// on a formula-backed target. The sling must re-stamp the route but must not
+// attach the default formula onto the claimed work: that is the claim guard the
+// idempotent path applies (SkippedForClaim), and the re-route must keep it.
+func TestDoSlingReroutesClaimedBeadWithoutAttachingFormula(t *testing.T) {
+	runner := newFakeRunner()
+	sp := runtime.NewFake()
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1), DefaultSlingFormula: stringPtr("code-review")}
+
+	store, beadID := assignedSingleSessionBead(t, "reviewers")
+	deps := testDeps(cfg, sp, runner.run)
+	deps = withStore(deps, store)
+
+	result, err := DoSling(testOpts(a, beadID), deps, store)
+	if err != nil {
+		t.Fatalf("DoSling error: %v", err)
+	}
+	if result.Idempotent {
+		t.Fatalf("expected Idempotent=false (the route must be re-stamped), got %+v", result)
+	}
+	if result.Method != "bead" || result.WispRootID != "" {
+		t.Fatalf("Method = %q, WispRootID = %q; want a plain re-route (\"bead\", no wisp) onto claimed work", result.Method, result.WispRootID)
+	}
+	att, err := findBlockingAttachment(store, beadID, withStore(SlingDeps{}, store).attachmentScope())
+	if err != nil {
+		t.Fatalf("findBlockingAttachment: %v", err)
+	}
+	hasMolecule := att != nil
+	if hasMolecule {
+		t.Fatalf("a molecule was attached to %s, which the target already claims", beadID)
+	}
+	if len(runner.calls) != 1 || !strings.Contains(runner.calls[0], beadID) {
+		t.Fatalf("runner calls = %q, want one routing call for %s", runner.calls, beadID)
+	}
+
+	var rerouted, skipped bool
+	for _, w := range result.BeadWarnings {
+		if strings.Contains(w, "re-routing") {
+			rerouted = true
+		}
+		if strings.Contains(w, "--on code-review was skipped") {
+			skipped = true
+		}
+	}
+	if !rerouted || !skipped {
+		t.Fatalf("BeadWarnings = %v, want the re-routing warning and the skipped-formula warning", result.BeadWarnings)
+	}
+}
+
+// TestDoSlingBatchReroutesClaimedChildWithoutAttachingFormula is the batch
+// form of TestDoSlingReroutesClaimedBeadWithoutAttachingFormula: a child the
+// target already claims, routed elsewhere, is re-routed without a formula.
+func TestDoSlingBatchReroutesClaimedChildWithoutAttachingFormula(t *testing.T) {
+	runner := newFakeRunner()
+	deps := testDeps(&config.City{Workspace: config.Workspace{Name: "test"}}, runtime.NewFake(), runner.run)
+	store := deps.Store
+	convoy, err := store.Create(beads.Bead{Title: "convoy", Type: "convoy"})
+	if err != nil {
+		t.Fatalf("create convoy: %v", err)
+	}
+	child, err := store.Create(beads.Bead{
+		Title:    "child",
+		Type:     "task",
+		Status:   "open",
+		Assignee: "mayor",
+		Metadata: map[string]string{"gc.routed_to": "reviewers"},
+	})
+	if err != nil {
+		t.Fatalf("create child: %v", err)
+	}
+	if err := store.DepAdd(convoy.ID, child.ID, "tracks"); err != nil {
+		t.Fatalf("track child: %v", err)
+	}
+
+	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1), DefaultSlingFormula: stringPtr("code-review")}
+	result, err := DoSlingBatch(SlingOpts{Target: a, BeadOrFormula: convoy.ID}, deps, store)
+	if err != nil {
+		t.Fatalf("DoSlingBatch: %v", err)
+	}
+	if result.Routed != 1 || result.IdempotentCt != 0 {
+		t.Fatalf("Routed = %d, IdempotentCt = %d; want the claimed child re-routed", result.Routed, result.IdempotentCt)
+	}
+	if len(result.Children) != 1 || result.Children[0].WispRootID != "" || result.Children[0].WorkflowID != "" {
+		t.Fatalf("children = %#v, want %s routed with no formula attached", result.Children, child.ID)
+	}
+	att, err := findBlockingAttachment(store, child.ID, withStore(SlingDeps{}, store).attachmentScope())
+	if err != nil {
+		t.Fatalf("findBlockingAttachment: %v", err)
+	}
+	hasMolecule := att != nil
+	if hasMolecule {
+		t.Fatalf("a molecule was attached to %s, which the target already claims", child.ID)
+	}
+}
+
+// TestDoSlingReassignClaimedBeadRoutedElsewhereAttachesFormula covers --reassign
+// on a bead the target already claims while gc.routed_to names another target.
+// --reassign clears the claim, so the bead is no longer claimed work and the
+// re-route-only path must not apply: the default formula attaches as on any
+// unclaimed bead, and no warning says the bead is still claimed.
+func TestDoSlingReassignClaimedBeadRoutedElsewhereAttachesFormula(t *testing.T) {
+	runner := newFakeRunner()
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1), DefaultSlingFormula: stringPtr("code-review")}
+
+	store, beadID := assignedSingleSessionBead(t, "reviewers")
+	deps := testDeps(cfg, runtime.NewFake(), runner.run)
+	deps = withStore(deps, store)
+
+	opts := testOpts(a, beadID)
+	opts.Reassign = true
+	result, err := DoSling(opts, deps, store)
+	if err != nil {
+		t.Fatalf("DoSling --reassign: %v", err)
+	}
+	if result.Method == "bead" {
+		t.Fatalf("Method = %q; --reassign cleared the claim, so the default formula must attach", result.Method)
+	}
+	att, err := findBlockingAttachment(store, beadID, withStore(SlingDeps{}, store).attachmentScope())
+	if err != nil {
+		t.Fatalf("findBlockingAttachment: %v", err)
+	}
+	hasMolecule := att != nil
+	if !hasMolecule {
+		t.Fatalf("no molecule attached to %s after --reassign cleared its claim", beadID)
+	}
+	for _, w := range result.BeadWarnings {
+		if strings.Contains(w, "was skipped") {
+			t.Fatalf("BeadWarnings = %v; no skipped-formula warning after --reassign cleared the claim", result.BeadWarnings)
+		}
+	}
+	got, err := store.Get(beadID)
+	if err != nil {
+		t.Fatalf("store.Get(%s): %v", beadID, err)
+	}
+	if got.Assignee != "" {
+		t.Fatalf("Assignee = %q, want empty after --reassign", got.Assignee)
+	}
+}
+
+// TestDoSlingDryRunReroutesClaimedBeadReportsBeadMethod checks that the dry run
+// for a bead the target claims but that is routed elsewhere reports the method
+// the live run uses: a plain re-route ("bead"), not a formula attach.
+func TestDoSlingDryRunReroutesClaimedBeadReportsBeadMethod(t *testing.T) {
+	runner := newFakeRunner()
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
+
+	store, beadID := assignedSingleSessionBead(t, "reviewers")
+	deps := testDeps(cfg, runtime.NewFake(), runner.run)
+	deps = withStore(deps, store)
+
+	opts := testOpts(a, beadID)
+	opts.OnFormula = "code-review"
+	opts.DryRun = true
+	result, err := DoSling(opts, deps, store)
+	if err != nil {
+		t.Fatalf("DoSling --dry-run: %v", err)
+	}
+	if !result.DryRun || result.Method != "bead" {
+		t.Fatalf("DryRun = %v, Method = %q; want a dry run reporting the live re-route method \"bead\"", result.DryRun, result.Method)
+	}
+
+	// --reassign clears the claim in the live run, so its dry run keeps the
+	// formula method.
+	opts.Reassign = true
+	result, err = DoSling(opts, deps, store)
+	if err != nil {
+		t.Fatalf("DoSling --dry-run --reassign: %v", err)
+	}
+	if result.Method != "on-formula" {
+		t.Fatalf("Method = %q with --reassign; want \"on-formula\"", result.Method)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("dry run executed commands: %v", runner.calls)
+	}
+}
+
+// TestDoSlingRouteOnlyConflictingOnFormulaReturnsConflict covers a bead the
+// target already claims, routed elsewhere, that carries a live molecule for a
+// different formula. An explicit --on naming another formula must fail with
+// the live-attachment conflict, as on the idempotent path, rather than
+// silently re-routing the bead and dropping the request.
+func TestDoSlingRouteOnlyConflictingOnFormulaReturnsConflict(t *testing.T) {
+	runner := newFakeRunner()
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
+
+	store, beadID := assignedSingleSessionBead(t, "reviewers")
+	mol, err := store.Create(beads.Bead{
+		Title:    "mol-a",
+		Type:     "molecule",
+		Status:   "open",
+		ParentID: beadID,
+		Metadata: map[string]string{"gc.formula_name": "mol-a"},
+	})
+	if err != nil {
+		t.Fatalf("store.Create(molecule): %v", err)
+	}
+	deps := testDeps(cfg, runtime.NewFake(), runner.run)
+	deps = withStore(deps, store)
+
+	opts := testOpts(a, beadID)
+	opts.OnFormula = "mol-b"
+	_, err = DoSling(opts, deps, store)
+	var molErr *MoleculeAttachedError
+	if !errors.As(err, &molErr) {
+		t.Fatalf("DoSling --on mol-b: err=%v, want *MoleculeAttachedError", err)
+	}
+	if molErr.AttachmentID != mol.ID {
+		t.Fatalf("MoleculeAttachedError names %q, want the live attachment %q", molErr.AttachmentID, mol.ID)
+	}
+	got, err := store.Get(beadID)
+	if err != nil {
+		t.Fatalf("store.Get(%s): %v", beadID, err)
+	}
+	if routed := got.Metadata["gc.routed_to"]; routed != "reviewers" {
+		t.Fatalf("gc.routed_to = %q, want it left at %q after the conflict", routed, "reviewers")
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("runner calls = %q, want none after the conflict", runner.calls)
 	}
 }

@@ -28,6 +28,7 @@ TestCityRestoreRoundTripsASplit	fails under the gate: the split left the work st
 TestCityRuntimeBeadReconcileTick_IdleClaimNudgeSeesReadyUnassignedRoutedTrigger	fails under the gate: idle-claim nudge count = "0", want 1 for ready routed unassigned trigger; output=""
 TestCityRuntimeBuildDesiredState_StandaloneIncludesRigStores	fails under the gate: store = &{0x1399298b5dc0 0x139929411140 2}, want city store
 TestCityRuntimeClassAccessorsAreIdentity	fails under the gate: CityRuntime.graphBeadStore() = 0x1399289b35a0, want cityBeadStore 0x139929104e00
+TestCityRuntimeDemandSnapshotFreshWakeIgnoresBlockedAssignedStep	fails under the gate: PoolDesiredCounts[worker] = 0, want 1 in the dependency-cleared control: the fixture seeds its asleep pool session and the step assigned to it into one bare MemStore handed in as cityBeadStore, so the demand build reads them through the gate's work view, which hides session rows (the same fixture shape as TestCityRuntimeDemandSnapshotRefreshesForNewRoutedReadyWork). The blocked subtest expects zero demand, so it passes under the gate either way.
 TestCityRuntimeDemandSnapshotRefreshesForNewRoutedReadyWork	fails under the gate: PoolDesiredCounts[gascity/gc.gap-analyst] = 0, want 1 for newly-ready routed work
 TestCityRuntimeRecoverUnroutedWorkRoutes	fails under the gate: CW-1 gc.routed_to = "", want city/gastown.polecat
 TestCityRuntimeStartupLegacyPhaseSequenceUnchanged	fails under the gate: startup store calls changed.
@@ -253,6 +254,7 @@ TestStorageSplitDemandRepairsRunAfterTheSnapshot	fails under the gate: the bindi
 TestStoreOpensWithoutTheMemoStayOwned	fails under the gate: store 0 closed 0 times, want 1
 TestSweepOrderTrackingCommandClosesAllStaleTracking	fails under the gate: Get(gcg-1): bead "gcg-1" is not in this store: bead not found
 TestSweepOrderTrackingCommandIncludeWispsRequiresOrderBeforePruning	fails under the gate: gcg-1 should be preserved after invalid command: bead "gcg-1" is not in this store: bead not found
+TestSweepOrderTrackingCommandMaxDeleteStopsAfterBudget	fails under the gate: remaining after first run = 0, want 13: the fixture of TestSweepOrderTrackingCommandPrunesClosedTrackingWithConfiguredPolicy (seeded and read back through openStoreAtForCity): under the gate every open, the command's included, is the work view of a fresh projection, which hides order-tracking rows, so the command's relic-leg retention read lists none and deletes none, and every Get of a seeded id misses
 TestSweepOrderTrackingCommandPrunesClosedTrackingWithConfiguredPolicy	fails under the gate: remaining closed tracking beads = 0, want 10
 TestWaitInspectJSONFailuresUseCommandFailureEnvelope	fails under the gate: stderr = "gc wait inspect: bead \"wj-1\" is not in this store: bead not found\n", want "is not a wait"
 TestWaitNudgeWithdrawalClosesTheWorkStoreAfterUsingItOnAnUnrelocatedCity	fails under the gate: fixture is relocated: the nudges route did not hand back the work store
