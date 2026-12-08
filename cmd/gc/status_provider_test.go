@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -476,4 +478,40 @@ func TestStatusProviderMemoizesIdenticalProbesWithinPass(t *testing.T) {
 			})
 		}
 	})
+}
+
+// listRunningCountingProvider counts ListRunning calls and delegates to a
+// fake runtime.
+type listRunningCountingProvider struct {
+	runtime.Provider
+	calls atomic.Int32
+}
+
+func (p *listRunningCountingProvider) ListRunning(prefix string) ([]string, error) {
+	p.calls.Add(1)
+	return p.Provider.ListRunning(prefix)
+}
+
+func TestCityStatusSnapshotListsRunningOncePerPass(t *testing.T) {
+	base := &listRunningCountingProvider{Provider: runtime.NewFake()}
+	sp := newBoundedStatusProvider(base)
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "city"},
+		// Three pool agents: two unlimited pools and one bounded singleton
+		// pool, covering both pool-discovery branches that call ListRunning.
+		Agents: []config.Agent{
+			{Name: "fleet-a", MaxActiveSessions: intPtr(-1)},
+			{Name: "fleet-b", MaxActiveSessions: intPtr(-1)},
+			{Name: "solo", MaxActiveSessions: intPtr(1), MinActiveSessions: intPtr(1)},
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := doCityStatusWithStoreAndSnapshot(sp, newFakeDrainOps(), cfg, "", nil, newSessionBeadSnapshot(nil), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("code = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if got := base.calls.Load(); got != 1 {
+		t.Fatalf("base ListRunning calls = %d, want 1 (one status pass asks the runtime once)", got)
+	}
 }
