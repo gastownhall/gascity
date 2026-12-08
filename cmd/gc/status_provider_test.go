@@ -876,3 +876,81 @@ func TestStatusProviderMutationsDropSnapshot(t *testing.T) {
 		}
 	}
 }
+
+// slowProbeProvider answers every probe after a fixed delay, modeling a
+// subprocess-backed runtime under host load.
+type slowProbeProvider struct {
+	runtime.Provider
+	err   error
+	delay time.Duration
+}
+
+func (p *slowProbeProvider) IsRunning(string) bool {
+	time.Sleep(p.delay)
+	return true
+}
+
+func (p *slowProbeProvider) ObserveLivenessWithError(string, []string) (runtime.Liveness, error) {
+	time.Sleep(p.delay)
+	return runtime.Liveness{Running: true, Alive: true}, p.err
+}
+
+func (p *slowProbeProvider) IsAttachedWithError(string) (bool, error) {
+	time.Sleep(p.delay)
+	return false, p.err
+}
+
+func (p *slowProbeProvider) GetMeta(string, string) (string, error) {
+	time.Sleep(p.delay)
+	return "", p.err
+}
+
+func (p *slowProbeProvider) GetLastActivity(string) (time.Time, error) {
+	time.Sleep(p.delay)
+	return time.Date(2026, 12, 8, 8, 0, 0, 0, time.UTC), p.err
+}
+
+func TestCityStatusSlowProbesUnderDefaultLimitsStayDefinitive(t *testing.T) {
+	origTimeout, origWarn := statusProviderCallTimeout, statusProviderTimeoutWarning
+	t.Cleanup(func() {
+		statusProviderCallTimeout = origTimeout
+		statusProviderTimeoutWarning = origWarn
+	})
+	statusProviderCallTimeout = statusProviderCallTimeoutDefault
+	var warnings atomic.Int32
+	statusProviderTimeoutWarning = func() { warnings.Add(1) }
+
+	base := &slowProbeProvider{Provider: runtime.NewFake(), delay: 120 * time.Millisecond}
+	sp := newBoundedStatusProvider(base)
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "city"},
+		Agents:    []config.Agent{{Name: "worker", MaxActiveSessions: intPtr(1)}},
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := doCityStatusWithStoreAndSnapshot(sp, newFakeDrainOps(), cfg, "", nil, newSessionBeadSnapshot(nil), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("code = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "worker") {
+		t.Fatalf("stdout = %q, want the worker row", out)
+	}
+	if strings.Contains(out, "partial") || strings.Contains(out, "unknown") {
+		t.Fatalf("stdout = %q, want the worker rendered running with no partial-status fallback", out)
+	}
+	if got := warnings.Load(); got != 0 {
+		t.Fatalf("timeout warnings = %d, want 0 at 120 ms per probe under the default call budget", got)
+	}
+	if statusProviderPartial(sp) {
+		t.Fatal("statusProviderPartial = true, want a definitive pass")
+	}
+}
+
+// One session's observation makes sequential bounded provider calls, so the
+// observation budget must exceed two per-call budgets on every platform.
+func TestStatusObservationBudgetExceedsTwoCallBudgets(t *testing.T) {
+	if statusObservationTimeoutDefault <= 2*statusProviderCallTimeoutDefault {
+		t.Fatalf("statusObservationTimeoutDefault %s does not exceed two per-call budgets (%s each)", statusObservationTimeoutDefault, statusProviderCallTimeoutDefault)
+	}
+}
