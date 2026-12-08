@@ -75,31 +75,17 @@ sys.exit(0 if mode == sys.argv[2] else 1)
 PY
 }
 
-# guidance_names_scope START_LOG DOCTOR_LOG SCOPE: one gc-printed guidance
-# unit (a gc start line, or one doctor result's message/fix) names both the
-# migration and SCOPE. doctor --json is one long line that lists every agent,
-# so it is judged per result, never per line, and bd's quoted refusal text
-# does not count (run 47973771361 false pass).
-guidance_names_scope() {
-  python3 - "$1" "$2" "$3" "$GATE_MIGRATION_GUIDANCE_REGEX" <<'PY'
-import json, re, sys
-start, doctor, scope, rx = sys.argv[1:5]
-mig = re.compile(rx, re.I)
-units = open(start, errors="replace").read().splitlines()
-text = open(doctor, errors="replace").read()
-i = text.find("{")
-try:
-    doc = json.JSONDecoder().raw_decode(text, i)[0] if i >= 0 else {}
-except ValueError:
-    doc = {}
-for r in doc.get("results", []) if isinstance(doc, dict) else []:
-    units.append(" ".join(str(r.get(k, "")) for k in ("name", "message", "fix", "details")))
-# bd's own refusal ("Error: ... run `bd migrate schema` in that workspace")
-# names no scope and is not gc's guidance: drop quoted bd output first.
-quoted = re.compile(r'(Error:|"error"\s*:|exit status \d+:).*', re.S)
-units = [quoted.sub("", u) for u in units]
-sys.exit(0 if any(mig.search(u) and scope in u for u in units) else 1)
-PY
+GATE_GUIDANCE="$GATE_LIB_DIR/migration_guidance.py"
+
+# migrate_cmd_for KIND NAME ROOT: WI-4's per-mode command for one scope
+# (migration_guidance.py command). A scope whose label ("city" or
+# "rig <name>") is in GATE_MIGRATE_FORCE_SCOPES syncs with a Dolt remote and
+# gets --force (on ONE clone only); the gate's own scopes have no remote.
+migrate_cmd_for() {
+  local kind="$1" name="$2" root="$3" label=city force=()
+  [[ "$kind" == rig ]] && label="rig $name"
+  if [[ " ${GATE_MIGRATE_FORCE_SCOPES:-} " == *" $label "* ]]; then force=(--force); fi
+  python3 "$GATE_GUIDANCE" command --kind "$kind" --name "$name" --root "$root" --city "$CITY" "${force[@]}"
 }
 
 log_contains() { [[ -n "$2" ]] && grep -Fq -- "$2" "$1"; }
@@ -350,9 +336,23 @@ cmd_upgrade() {
   check "premigration-guidance-names-the-migration" required \
     "gc start, gc bd or gc doctor names the migration step (/$GATE_MIGRATION_GUIDANCE_REGEX/)" \
     bash -c "grep -Eiq -- '$GATE_MIGRATION_GUIDANCE_REGEX' '$start_log' '$read_log' '$doctor_log'"
-  check "premigration-guidance-names-every-scope" required \
-    "a gc-printed migration line names the rig scope too (two databases to migrate, not one)" \
-    guidance_names_scope "$start_log" "$doctor_log" "$RIG_NAME"
+  # WI-4: gc start exits 1 with its refusal line, after one row per scope
+  # (label, path, schema transition, the exact per-mode command).
+  check "premigration-start-refuses" required \
+    "gc start exits 1 (got $(grep -Eo '\[exit [0-9]+\]' "$start_log" | tail -1)) with \`gc start: refusing to start: bd would refuse the beads stores listed above\`" \
+    bash -c "grep -q '^\[exit 1\]\$' '$start_log' && grep -Fq 'gc start: refusing to start: bd would refuse the beads stores listed above' '$start_log'"
+  local force_args=() label
+  for label in ${GATE_MIGRATE_FORCE_SCOPES:-}; do force_args+=(--force "$label"); done
+  run_step "premigration-guidance-rows" python3 "$GATE_GUIDANCE" rows --log "$start_log" --city "$CITY" \
+    --scope "city:$CITY" --scope "rig:$RIG_NAME:$RIG" "${force_args[@]}"
+  if [[ "$STEP_RC" -eq 0 ]]; then
+    record "premigration-guidance-names-every-scope" pass required "$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+  else
+    record "premigration-guidance-names-every-scope" fail required "$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+  fi
+  check "premigration-doctor-has-migration-check" observe \
+    "gc doctor reports WI-4's beads-schema-migration check (a stopped store may be \"not checked\")" \
+    grep -q 'beads-schema-migration' "$doctor_log"
   # The schema oracle: bd 1.4 itself reports the database's schema in its
   # refusal. Still below v74 means nothing migrated behind the operator's back.
   run_step "schema-oracle-premigration" gcity bd list --json
@@ -363,6 +363,7 @@ cmd_upgrade() {
   check "premigration-no-silent-success" required \
     "gc does not report a healthy city it cannot read (doctor must not be green while bd refuses the store)" \
     bash -c "grep -q '\\[exit 0\\]' '$read_log' || ! grep -q '\\[exit 0\\]' '$doctor_log'"
+  supervisor_retries_pending p2
   stop_city p2
 
   # Nothing was corrupted by the 1.4 exposure: bd 1.3.4 still reads every item.
@@ -438,21 +439,48 @@ verify_manifest_after_migration() { # SUFFIX KIND
 }
 
 # migrate_scopes: GATE_MIGRATE_CMD, when set, is the hotfix's own migration
-# command (run in the city, e.g. "gc beads migrate --all --yes"). Otherwise the
-# documented bd steps run per scope: `bd migrate schema`, then bare
-# `bd migrate` to record the version (beads CHANGELOG 1.4.0 upgrade notes).
+# command (run in the city, e.g. "gc beads migrate --all --yes"). Otherwise
+# each scope runs the command WI-4's guidance prints for its mode
+# (migrate_cmd_for): `bd migrate schema` in a proxied/split/embedded scope,
+# `gc bd [--rig <name>] migrate schema` from the city for gc-managed Dolt.
+# Bare `bd migrate` is refused in proxied mode and not needed: `bd migrate
+# schema` records bd's version (verified in beads v1.4.0-rc.4).
 migrate_scopes() {
   if [[ -n "${GATE_MIGRATE_CMD:-}" ]]; then
     expect_ok "migrate-via-gc" required bash -c "cd '$CITY' && $GATE_MIGRATE_CMD"
     return
   fi
-  local scope
-  for scope in "$CITY" "$RIG"; do
-    local name
-    name="$(basename "$scope")"
-    expect_ok "bd-migrate-schema-$name" required bash -c "cd '$scope' && bd migrate schema"
-    expect_ok "bd-migrate-record-$name" observe bash -c "cd '$scope' && bd migrate"
+  local cmd
+  cmd="$(migrate_cmd_for city "" "$CITY")"
+  expect_ok "migrate-schema-city" required bash -c "$cmd"
+  cmd="$(migrate_cmd_for rig "$RIG_NAME" "$RIG")"
+  expect_ok "migrate-schema-rig-$RIG_NAME" required bash -c "$cmd"
+}
+
+# supervisor_retries_pending SUFFIX: WI-4's supervisor class. A registered
+# city whose stores wait on the migration is re-checked within about a minute
+# and never parked as a STRUCTURAL failure (1h). `gc register` starts the
+# supervisor and reconciles the city; the log is polled until the first
+# re-check lands, at most GATE_SUPERVISOR_WAIT seconds.
+supervisor_retries_pending() {
+  local sfx="$1" waited=0 slog="$GATE_OUT/logs/supervisor-$1.log" seen
+  gc supervisor stop --wait >/dev/null 2>&1 || true
+  # Judge only what this supervisor logs: earlier phases share the log file.
+  seen="$( (gc supervisor logs -n 1000000 2>/dev/null || true) | wc -l)"
+  GATE_STEP_TIMEOUT=120 run_step "supervisor-register-$sfx" gc register "$CITY"
+  record "supervisor-register-$sfx" info observe "exit $STEP_RC: $(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+  while :; do
+    (gc supervisor logs -n 1000000 2>&1 || true) | tail -n "+$((seen + 1))" >"$slog"
+    if python3 "$GATE_GUIDANCE" supervisor --log "$slog" >/dev/null 2>&1; then break; fi
+    if grep -q 'STRUCTURAL init failure' "$slog" || ((waited >= ${GATE_SUPERVISOR_WAIT:-150})); then break; fi
+    sleep 10
+    waited=$((waited + 10))
   done
+  run_step "supervisor-judge-$sfx" python3 "$GATE_GUIDANCE" supervisor --log "$slog"
+  local status=pass
+  [[ "$STEP_RC" -eq 0 ]] || status=fail
+  record "supervisor-retries-pending-migration-$sfx" "$status" required \
+    "after ${waited}s: $(tail_excerpt "$STEP_LOG")" "$slog"
 }
 
 # Version-guard negatives: gc refuses a bd outside [1.3.0, 1.5.0) with the
