@@ -2454,8 +2454,9 @@ stream to a log, so a gate can read named `PASS` events after a green run and a
 failure keeps its full output for diagnosis. This applies to the Go-native
 wrapper and the `make` targets that call it (`make test-go`, `make test-mac`,
 `make test-cmd-gc-process`); the Bazel test engine does not necessarily go
-through it. The wrapper prints `observable go test: log=<path>` first, so the
-path of the log it wrote is always on stderr.
+through it. The wrapper always prints `observable go test: log=<path>` on
+stderr before running tests (housekeeping messages may come before it), so the
+path of the log it wrote is always recorded.
 
 Who owns the log decides who may delete it:
 
@@ -2471,7 +2472,9 @@ directory it warns, writes the log directly under the scratch root, and prunes
 nothing.
 
 **The 72 hour floor.** A wrapper-owned log is kept at least 72 hours (4320
-minutes) after its last write. Pruning is opportunistic: it runs at the start
+minutes) after its last write. This is the wrapper's own pruning policy; if
+`TMPDIR` points at a directory with independent cleanup (such as a daily `/tmp`
+sweep), that cleanup can remove logs sooner. Pruning is opportunistic: it runs at the start
 of a later wrapper invocation, before the new log is allocated, and removes
 only regular files directly inside the wrapper's own directory that are older
 than the floor. It is not a scheduled job, so a log in an idle directory
@@ -2487,9 +2490,12 @@ a second run to the same path overwrites the first. It never creates the
 file's directory and never removes the file afterward. A run with an explicit
 path still prunes the default directory when that directory already exists and is
 usable (see above).
-The wrapper prints `log-retention: caller-owned, never removed by the wrapper`
-for these runs and `log-retention: wrapper-owned, pruned after 72h` for default
-ones.
+The wrapper prints
+`observable go test: log-retention: caller-owned, never removed by the wrapper`
+for these runs and
+`observable go test: log-retention: wrapper-owned, pruned after 72h (set OBSERVABLE_TEST_LOG to keep a log)`
+for default ones. A run that falls back to the scratch root prints no
+retention note.
 
 **Keeping a log.** Give each run you want to keep its own path, in a directory
 you own and outside `gascity-observable-logs-<uid>`:
