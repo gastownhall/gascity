@@ -1820,7 +1820,7 @@ graceful_stop_owned_pid() {
 # Overwritten on each server start. Without read/write timeouts, CLOSE_WAIT connections
 # accumulate and the server enters unrecoverable read-only mode.
 write_config_yaml() {
-    local archive_level auto_gc_enabled auto_gc_sysvar gc_bin raw_wait_timeout wait_timeout_line max_connections read_timeout_millis write_timeout_millis
+    local archive_level auto_gc_enabled auto_gc_sysvar gc_bin raw_wait_timeout wait_timeout_line max_connections read_timeout_millis write_timeout_millis secure_file_dir secure_file_priv_yaml
     # Surface the resolved managed-server bind. Since the default flipped from
     # 0.0.0.0 to loopback, an operator who relied on the old wildcard bind would
     # otherwise see a bare connection-refused; this line names the bind host and
@@ -1899,6 +1899,28 @@ write_config_yaml() {
             fi
             ;;
     esac
+    # Fallback twin of gc's prepareManagedDoltSecureFileDir: confine SQL file
+    # access (LOAD_FILE, LOAD DATA INFILE, SELECT ... INTO OUTFILE/DUMPFILE)
+    # to a private directory beside the config, failing closed when it is not
+    # a real 0700 directory owned by this user.
+    secure_file_dir="$(cd "$(dirname "$CONFIG_FILE")" && pwd -P)/dolt-sql-files" ||
+        die "failed to resolve secure_file_priv directory for $CONFIG_FILE"
+    case "$secure_file_dir/" in
+        "${DATA_DIR%/}"/*) die "refusing secure_file_priv directory $secure_file_dir: it is inside the Dolt data_dir $DATA_DIR" ;;
+    esac
+    if [ -L "$secure_file_dir" ]; then
+        die "refusing secure_file_priv directory $secure_file_dir: it is a symlink"
+    fi
+    if [ ! -e "$secure_file_dir" ]; then
+        mkdir -m 700 "$secure_file_dir" || die "failed to create secure_file_priv directory $secure_file_dir"
+    fi
+    if [ -L "$secure_file_dir" ] || [ ! -d "$secure_file_dir" ]; then
+        die "refusing secure_file_priv directory $secure_file_dir: not a directory"
+    fi
+    [ -O "$secure_file_dir" ] || die "refusing secure_file_priv directory $secure_file_dir: not owned by the current user"
+    chmod 700 "$secure_file_dir" || die "failed to restrict secure_file_priv directory $secure_file_dir to 0700"
+    # YAML double-quoted scalar, with $ doubled for Dolt's ${VAR} interpolation.
+    secure_file_priv_yaml=$(printf '%s' "$secure_file_dir" | sed -e 's/[\\"]/\\&/g' -e 's/\$/$$/g')
     local tmp
     tmp=$(mktemp "$CONFIG_FILE.tmp.XXXXXX")
     cat > "$tmp" <<YAML
@@ -1943,6 +1965,7 @@ system_variables:
   dolt_stats_gc_enabled: "OFF"
   dolt_stats_memory_only: "ON"
   dolt_stats_paused: "ON"
+  secure_file_priv: "$secure_file_priv_yaml"
 $wait_timeout_line
 YAML
     mv "$tmp" "$CONFIG_FILE"

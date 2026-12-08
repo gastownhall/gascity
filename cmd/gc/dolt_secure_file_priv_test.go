@@ -148,7 +148,10 @@ func TestWriteManagedDoltConfigFileRefusesSecureFileDirThatIsAFile(t *testing.T)
 }
 
 // looseAncestorBase returns a test-owned directory that is NOT private (0755),
-// so a looser directory below it is reachable by other users.
+// so a looser directory below it is reachable by other users. The test
+// temp root above it is private to this user, which would end the ancestor
+// walk before it reaches the directory under test, so every directory other
+// than the confinement directory itself reports a foreign owner here.
 func looseAncestorBase(t *testing.T) string {
 	t.Helper()
 	base := t.TempDir()
@@ -156,6 +159,14 @@ func looseAncestorBase(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(base, 0o700) })
+	orig := managedDoltSecureFileOwnerUID
+	t.Cleanup(func() { managedDoltSecureFileOwnerUID = orig })
+	managedDoltSecureFileOwnerUID = func(info os.FileInfo) (int, bool) {
+		if info.IsDir() && info.Name() == managedDoltSecureFileDirName {
+			return orig(info)
+		}
+		return managedDoltSecureFileCurrentUID() + 1, true
+	}
 	return base
 }
 
@@ -307,5 +318,24 @@ func TestStartManagedDoltFailsClosedWhenSecureFileDirUnverifiable(t *testing.T) 
 	}
 	if spawned {
 		t.Fatal("start launched dolt sql-server despite an unverifiable secure_file_priv directory")
+	}
+}
+
+func TestWriteManagedDoltConfigFileRefusesSecureFileDirOwnedByAnotherUser(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "packs", "dolt")
+	if err := os.MkdirAll(filepath.Join(stateDir, "dolt-sql-files"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	orig := managedDoltSecureFileCurrentUID
+	t.Cleanup(func() { managedDoltSecureFileCurrentUID = orig })
+	managedDoltSecureFileCurrentUID = func() int { return os.Getuid() + 1 }
+
+	configPath := filepath.Join(stateDir, "dolt-config.yaml")
+	err := writeManagedDoltConfigFile(configPath, "127.0.0.1", "3311", "/tmp/city/.beads/dolt", "warning", config.DoltConfig{})
+	if err == nil || !strings.Contains(err.Error(), "not owned by the current user") {
+		t.Fatalf("writeManagedDoltConfigFile error = %v, want an ownership refusal", err)
+	}
+	if _, statErr := os.Stat(configPath); !os.IsNotExist(statErr) {
+		t.Fatalf("config written despite the refusal (stat err %v)", statErr)
 	}
 }

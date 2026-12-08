@@ -13,40 +13,49 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/gastownhall/gascity/internal/config"
 )
 
 // TestManagedDoltConfigConfinesSQLFileAccessOnRealDolt starts a real
-// `dolt sql-server` from the config gc writes for its managed server and
-// checks what SQL can reach on disk: nothing outside the confinement
-// directory, and a file inside it (the positive control).
+// `dolt sql-server` through gc's own managed start path (which writes the
+// managed config and launches the server from it) and checks what SQL can
+// reach on disk: nothing outside the confinement directory, and a file inside
+// it (the positive control).
 func TestManagedDoltConfigConfinesSQLFileAccessOnRealDolt(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts a real dolt sql-server")
 	}
-	doltPath, err := exec.LookPath("dolt")
-	if err != nil {
+	if _, err := exec.LookPath("dolt"); err != nil {
 		t.Skip("dolt not installed")
 	}
-	if out, err := exec.Command(doltPath, "version").CombinedOutput(); err == nil {
-		t.Logf("%s", strings.TrimSpace(string(out)))
-	}
 
-	city := t.TempDir()
-	home := filepath.Join(city, "home")
-	dataDir := filepath.Join(city, ".beads", "dolt")
-	for _, dir := range []string{home, dataDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
+	city, _ := raceTestCity(t, "")
+	layout, err := resolveManagedDoltRuntimeLayout(city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// raceTestCity seeds a bare noms LOCK for the lock tests; this server
+	// starts on an empty data_dir instead.
+	if err := os.RemoveAll(layout.DataDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(layout.DataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stopManagedDoltProcessesUnderTestCity(t, city)
+		if t.Failed() {
+			if data, err := os.ReadFile(layout.LogFile); err == nil {
+				t.Logf("dolt sql-server log:\n%s", data)
+			}
 		}
+	})
+
+	report, err := startManagedDoltProcessWithOptions(city, "127.0.0.1", strconv.Itoa(reserveRandomTCPPort(t)), "root", "warning", -1, 60*time.Second, false)
+	if err != nil {
+		t.Fatalf("start managed dolt: %v", err)
 	}
-	configPath := filepath.Join(city, ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
-	port := strconv.Itoa(reserveRandomTCPPort(t))
-	if err := writeManagedDoltConfigFile(configPath, "127.0.0.1", port, dataDir, "warning", config.DoltConfig{}); err != nil {
-		t.Fatalf("writeManagedDoltConfigFile: %v", err)
-	}
-	confined := wantManagedDoltSecureFileDir(t, configPath)
+	port := strconv.Itoa(report.Port)
+	confined := wantManagedDoltSecureFileDir(t, layout.ConfigFile)
 
 	resolvedCity, err := filepath.EvalSymlinks(city)
 	if err != nil {
@@ -57,53 +66,12 @@ func TestManagedDoltConfigConfinesSQLFileAccessOnRealDolt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	logPath := filepath.Join(city, "dolt.log")
-	logFile, err := os.Create(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer logFile.Close() //nolint:errcheck
-	server := exec.Command(doltPath, "sql-server", "--config", configPath)
-	server.Dir = dataDir
-	server.Env = append(os.Environ(), "HOME="+home, "DOLT_ROOT_PATH="+home)
-	server.Stdout = logFile
-	server.Stderr = logFile
-	if err := server.Start(); err != nil {
-		t.Fatalf("start dolt sql-server: %v", err)
-	}
-	exited := make(chan error, 1)
-	go func() { exited <- server.Wait() }()
-	t.Cleanup(func() {
-		_ = server.Process.Kill()
-		<-exited
-		if t.Failed() {
-			if data, err := os.ReadFile(logPath); err == nil {
-				t.Logf("dolt sql-server log:\n%s", data)
-			}
-		}
-	})
-
 	db, err := managedDoltOpenDB("127.0.0.1", port, "root")
 	if err != nil {
 		t.Fatalf("open managed dolt db: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	ready := time.NewTicker(100 * time.Millisecond)
-	defer ready.Stop()
-	for {
-		if err := db.PingContext(ctx); err == nil {
-			break
-		}
-		select {
-		case err := <-exited:
-			exited <- err
-			t.Fatalf("dolt sql-server exited during startup: %v", err)
-		case <-ctx.Done():
-			t.Fatalf("dolt sql-server on port %s never became ready", port)
-		case <-ready.C:
-		}
-	}
 
 	var priv string
 	if err := db.QueryRowContext(ctx, "SELECT @@GLOBAL.secure_file_priv").Scan(&priv); err != nil {
