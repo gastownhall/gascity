@@ -65,7 +65,8 @@ type statusResult[T any] struct {
 // statusProvider bounds the runtime probes of one status pass and treats the
 // pass as a point-in-time snapshot of the runtime: identical read-only probes
 // run once and every caller shares the answer, including an answer that
-// arrives after its first caller's limit expired.
+// arrives after its first caller's limit expired. Any mutation through the
+// wrapper drops the snapshot.
 type statusProvider struct {
 	base     runtime.Provider
 	warnOnce sync.Once
@@ -213,6 +214,17 @@ func awaitStatusProbe[T any](p *statusProvider, cell *statusProbe[T], fallback T
 	}
 }
 
+// dropSnapshot forgets every probe answer so later probes re-read the runtime.
+// Mutating methods call it after the base call, whether the call succeeded or
+// not, because a failed mutation may still have changed runtime state. Callers
+// already waiting on a dropped probe still get its answer. The pass budget's
+// clock is kept: a stall is evidence about the runtime, not the snapshot.
+func (p *statusProvider) dropSnapshot() {
+	p.mu.Lock()
+	p.probes = nil
+	p.mu.Unlock()
+}
+
 // statusProcessNamesArg encodes a process-name list as a probe-key argument
 // without collisions between lists such as ["a","b"] and ["ab"].
 func statusProcessNamesArg(processNames []string) string {
@@ -220,14 +232,17 @@ func statusProcessNamesArg(processNames []string) string {
 }
 
 func (p *statusProvider) Start(ctx context.Context, name string, cfg runtime.Config) error {
+	defer p.dropSnapshot()
 	return p.base.Start(ctx, name, cfg)
 }
 
 func (p *statusProvider) Stop(name string) error {
+	defer p.dropSnapshot()
 	return p.base.Stop(name)
 }
 
 func (p *statusProvider) Interrupt(name string) error {
+	defer p.dropSnapshot()
 	return p.base.Interrupt(name)
 }
 
@@ -256,6 +271,7 @@ func (p *statusProvider) IsAttachedWithError(name string) (bool, error) {
 }
 
 func (p *statusProvider) Attach(name string) error {
+	defer p.dropSnapshot()
 	return p.base.Attach(name)
 }
 
@@ -284,10 +300,12 @@ func (p *statusProvider) ObserveLivenessWithError(name string, processNames []st
 }
 
 func (p *statusProvider) Nudge(name string, content []runtime.ContentBlock) error {
+	defer p.dropSnapshot()
 	return p.base.Nudge(name, content)
 }
 
 func (p *statusProvider) SetMeta(name, key, value string) error {
+	defer p.dropSnapshot()
 	return p.base.SetMeta(name, key, value)
 }
 
@@ -301,6 +319,7 @@ func (p *statusProvider) GetMeta(name, key string) (string, error) {
 }
 
 func (p *statusProvider) RemoveMeta(name, key string) error {
+	defer p.dropSnapshot()
 	return p.base.RemoveMeta(name, key)
 }
 
@@ -322,6 +341,7 @@ func (p *statusProvider) ListRunning(prefix string) ([]string, error) {
 }
 
 func (p *statusProvider) RouteACP(name string) {
+	defer p.dropSnapshot()
 	if router, ok := p.base.(interface{ RouteACP(string) }); ok {
 		router.RouteACP(name)
 	}
@@ -337,18 +357,22 @@ func (p *statusProvider) GetLastActivity(name string) (time.Time, error) {
 }
 
 func (p *statusProvider) ClearScrollback(name string) error {
+	defer p.dropSnapshot()
 	return p.base.ClearScrollback(name)
 }
 
 func (p *statusProvider) CopyTo(name, src, relDst string) error {
+	defer p.dropSnapshot()
 	return p.base.CopyTo(name, src, relDst)
 }
 
 func (p *statusProvider) SendKeys(name string, keys ...string) error {
+	defer p.dropSnapshot()
 	return p.base.SendKeys(name, keys...)
 }
 
 func (p *statusProvider) RunLive(name string, cfg runtime.Config) error {
+	defer p.dropSnapshot()
 	return p.base.RunLive(name, cfg)
 }
 
@@ -356,6 +380,7 @@ func (p *statusProvider) RunLive(name string, cfg runtime.Config) error {
 // supports one, so the reconciler's RelaunchProvider type-assert is not masked
 // by the status wrapper. Not bounded — it is a mutation, not a status probe.
 func (p *statusProvider) Relaunch(ctx context.Context, name string, cfg runtime.Config) error {
+	defer p.dropSnapshot()
 	if rp, ok := p.base.(runtime.RelaunchProvider); ok {
 		return rp.Relaunch(ctx, name, cfg)
 	}
@@ -379,6 +404,7 @@ func (p *statusProvider) Pending(name string) (*runtime.PendingInteraction, erro
 }
 
 func (p *statusProvider) Respond(name string, response runtime.InteractionResponse) error {
+	defer p.dropSnapshot()
 	ip, ok := p.base.(runtime.InteractionProvider)
 	if !ok {
 		return runtime.ErrInteractionUnsupported

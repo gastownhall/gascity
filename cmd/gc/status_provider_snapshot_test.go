@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -26,6 +27,8 @@ type countingStatusProvider struct {
 	gate  <-chan struct{}
 	delay time.Duration
 	err   error
+	// mutationErr is every mutating method's result.
+	mutationErr error
 
 	mu    sync.Mutex
 	calls map[string]int
@@ -512,4 +515,96 @@ func TestStatusProviderPassBudgetStartsAtFirstOverrun(t *testing.T) {
 			t.Fatal("pass marked partial, want complete: no probe overran its limit")
 		}
 	})
+}
+
+func (c *countingStatusProvider) mutate(method string) error {
+	c.enter(method)
+	return c.mutationErr
+}
+
+func (c *countingStatusProvider) Start(context.Context, string, runtime.Config) error {
+	return c.mutate("Start")
+}
+func (c *countingStatusProvider) Stop(string) error      { return c.mutate("Stop") }
+func (c *countingStatusProvider) Interrupt(string) error { return c.mutate("Interrupt") }
+func (c *countingStatusProvider) Attach(string) error    { return c.mutate("Attach") }
+func (c *countingStatusProvider) Nudge(string, []runtime.ContentBlock) error {
+	return c.mutate("Nudge")
+}
+
+func (c *countingStatusProvider) SetMeta(string, string, string) error { return c.mutate("SetMeta") }
+
+func (c *countingStatusProvider) RemoveMeta(string, string) error { return c.mutate("RemoveMeta") }
+
+func (c *countingStatusProvider) ClearScrollback(string) error        { return c.mutate("ClearScrollback") }
+func (c *countingStatusProvider) CopyTo(string, string, string) error { return c.mutate("CopyTo") }
+func (c *countingStatusProvider) SendKeys(string, ...string) error    { return c.mutate("SendKeys") }
+
+func (c *countingStatusProvider) RunLive(string, runtime.Config) error { return c.mutate("RunLive") }
+
+func (c *countingStatusProvider) Relaunch(context.Context, string, runtime.Config) error {
+	return c.mutate("Relaunch")
+}
+
+func (c *countingStatusProvider) Pending(string) (*runtime.PendingInteraction, error) {
+	c.enter("Pending")
+	return &runtime.PendingInteraction{}, c.err
+}
+
+func (c *countingStatusProvider) Respond(string, runtime.InteractionResponse) error {
+	return c.mutate("Respond")
+}
+func (c *countingStatusProvider) RouteACP(string) { _ = c.mutate("RouteACP") }
+
+func TestStatusProviderMutationDropsSnapshot(t *testing.T) {
+	mutations := []struct {
+		method string
+		call   func(sp runtime.Provider) error
+	}{
+		{"Start", func(sp runtime.Provider) error { return sp.Start(context.Background(), "a", runtime.Config{}) }},
+		{"Stop", func(sp runtime.Provider) error { return sp.Stop("a") }},
+		{"Interrupt", func(sp runtime.Provider) error { return sp.Interrupt("a") }},
+		{"Attach", func(sp runtime.Provider) error { return sp.Attach("a") }},
+		{"Nudge", func(sp runtime.Provider) error { return sp.Nudge("a", nil) }},
+		{"SetMeta", func(sp runtime.Provider) error { return sp.SetMeta("a", "k", "v") }},
+		{"RemoveMeta", func(sp runtime.Provider) error { return sp.RemoveMeta("a", "k") }},
+		{"ClearScrollback", func(sp runtime.Provider) error { return sp.ClearScrollback("a") }},
+		{"CopyTo", func(sp runtime.Provider) error { return sp.CopyTo("a", "src", "dst") }},
+		{"SendKeys", func(sp runtime.Provider) error { return sp.SendKeys("a", "Enter") }},
+		{"RunLive", func(sp runtime.Provider) error { return sp.RunLive("a", runtime.Config{}) }},
+		{"Relaunch", func(sp runtime.Provider) error {
+			return sp.(runtime.RelaunchProvider).Relaunch(context.Background(), "a", runtime.Config{})
+		}},
+		{"Respond", func(sp runtime.Provider) error {
+			return sp.(runtime.InteractionProvider).Respond("a", runtime.InteractionResponse{})
+		}},
+		{"RouteACP", func(sp runtime.Provider) error {
+			sp.(interface{ RouteACP(string) }).RouteACP("a")
+			return nil
+		}},
+	}
+	for _, m := range mutations {
+		for _, outcome := range []struct {
+			name string
+			err  error
+		}{{"succeeds", nil}, {"fails", errStatusProbeBoom}} {
+			t.Run(m.method+"/"+outcome.name, func(t *testing.T) {
+				base := newCountingStatusProvider()
+				base.mutationErr = outcome.err
+				sp := newBoundedStatusProvider(base)
+
+				sp.IsRunning("a")
+				if err := m.call(sp); m.method != "RouteACP" && !errors.Is(err, outcome.err) {
+					t.Fatalf("%s error = %v, want %v", m.method, err, outcome.err)
+				}
+				if got := base.count(m.method); got != 1 {
+					t.Fatalf("base %s calls = %d, want 1", m.method, got)
+				}
+				sp.IsRunning("a")
+				if got := base.count("IsRunning"); got != 2 {
+					t.Fatalf("base IsRunning calls after %s = %d, want 2: a mutation drops the snapshot", m.method, got)
+				}
+			})
+		}
+	}
 }
