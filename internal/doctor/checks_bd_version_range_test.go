@@ -50,7 +50,7 @@ func TestBDVersionRangeCheck(t *testing.T) {
 			name:        "unparseable",
 			report:      BDVersionRangeReport{Raw: "bd version dev"},
 			wantStatus:  StatusWarning,
-			wantMessage: `bd version not recognised ("bd version dev")`,
+			wantMessage: `bd version not recognized ("bd version dev")`,
 		},
 		{
 			name:        "read error",

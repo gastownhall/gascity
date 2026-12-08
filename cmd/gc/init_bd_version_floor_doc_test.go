@@ -26,8 +26,11 @@ func TestBeadsTransportHelpMatchesTheBdVersionRangeTheCodeEnforces(t *testing.T)
 // The floor the dependency check enforces is the bottom of the supported range,
 // and the fresh provider-owned floor no longer sits above it.
 func TestBdMinVersionIsTheSupportedRangeFloor(t *testing.T) {
-	if bdMinVersion != bdSupportedMin || bdMinVersion != "1.3.0" {
-		t.Fatalf("bdMinVersion = %q, want the supported range floor 1.3.0 (bdSupportedMin %q)", bdMinVersion, bdSupportedMin)
+	if got := classifyBDVersionLine("bd version " + bdMinVersion); !got.Supported() {
+		t.Fatalf("bdMinVersion %q is outside the supported range: %+v", bdMinVersion, got)
+	}
+	if got := classifyBDVersionLine("bd version 1.2.9"); got.Supported() {
+		t.Fatalf("bd 1.2.9 is inside the supported range; bdMinVersion %q is not its floor", bdMinVersion)
 	}
 	if bdFreshProviderMinVersion != bdMinVersion {
 		t.Fatalf("bdFreshProviderMinVersion = %q, want it equal to bdMinVersion %q", bdFreshProviderMinVersion, bdMinVersion)

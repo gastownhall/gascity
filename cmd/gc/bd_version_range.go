@@ -47,7 +47,7 @@ type bdVersionVerdict struct {
 	Series string
 }
 
-// Supported reports whether the verdict allows bd. An unrecognised version
+// Supported reports whether the verdict allows bd. An unrecognized version
 // (a dev build) is allowed.
 func (v bdVersionVerdict) Supported() bool {
 	return !v.BelowMin && !v.AtOrAboveMax
@@ -114,11 +114,6 @@ func supportedRangeText(binary, minVersion, maxExclusive string) string {
 // bdUnsupportedMessage explains an out-of-range bd.
 func bdUnsupportedMessage(v bdVersionVerdict) string {
 	return fmt.Sprintf("bd v%s is not supported: %s", v.Version, bdSupportedRangeText())
-}
-
-// bdUnsupportedDepName is the missing-dependency line for an out-of-range bd.
-func bdUnsupportedDepName(v bdVersionVerdict) string {
-	return fmt.Sprintf("bd (found v%s; %s)", v.Version, bdSupportedRangeText())
 }
 
 // bdVersionGuardWarnOnly reports whether the operator downgraded the range

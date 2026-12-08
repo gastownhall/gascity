@@ -11,7 +11,7 @@ type BDVersionRangeReport struct {
 	Raw string
 	// Version is the parsed version (e.g. "1.4.0-rc.4"); empty when unparsed.
 	Version string
-	// Parsed reports whether Raw carried a recognisable version.
+	// Parsed reports whether Raw carried a recognizable version.
 	Parsed bool
 	// Supported reports whether Version is inside the supported range.
 	Supported bool
@@ -51,7 +51,7 @@ func (c *BDVersionRangeCheck) Run(_ *CheckContext) *CheckResult {
 		r.Message = fmt.Sprintf("could not read bd version: %v", err)
 	case !rep.Parsed:
 		r.Status = StatusWarning
-		r.Message = fmt.Sprintf("bd version not recognised (%q); supported range not checked", rep.Raw)
+		r.Message = fmt.Sprintf("bd version not recognized (%q); supported range not checked", rep.Raw)
 	case !rep.Supported && rep.GuardOverride != "":
 		r.Status = StatusWarning
 		r.Message = fmt.Sprintf("%s (allowed by %s)", rep.Message, rep.GuardOverride)

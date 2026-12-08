@@ -137,7 +137,7 @@ func TestCheckHardDependenciesAcceptsSupportedBdSeries(t *testing.T) {
 func TestCheckHardDependenciesAllowsUnparseableBdVersion(t *testing.T) {
 	stubBdRangeDeps(t, "bd version dev", "dolt version "+doltMinVersion)
 	if missing := checkHardDependencies(t.TempDir()); len(missing) != 0 {
-		t.Fatalf("missing = %#v, want none for an unrecognised bd version", missing)
+		t.Fatalf("missing = %#v, want none for an unrecognized bd version", missing)
 	}
 }
 
@@ -322,7 +322,7 @@ func TestBDVersionRangeDoctorReport(t *testing.T) {
 		{name: "bd 1.5 error", line: "bd version 1.5.0", wantStatus: doctor.StatusError, wantMsg: "v1.5.0"},
 		{name: "bd 1.2 error", line: "bd version 1.2.2", wantStatus: doctor.StatusError, wantMsg: "v1.2.2"},
 		{name: "bd 1.5 guard warn", line: "bd version 1.5.0", guard: "warn", wantStatus: doctor.StatusWarning, wantMsg: bdVersionGuardEnv + "=warn"},
-		{name: "unparseable warn", line: "bd version dev", wantStatus: doctor.StatusWarning, wantMsg: "not recognised"},
+		{name: "unparseable warn", line: "bd version dev", wantStatus: doctor.StatusWarning, wantMsg: "not recognized"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			resetBDVersionCache()
