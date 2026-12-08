@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
@@ -514,4 +515,67 @@ func TestCityStatusSnapshotListsRunningOncePerPass(t *testing.T) {
 	if got := base.calls.Load(); got != 1 {
 		t.Fatalf("base ListRunning calls = %d, want 1 (one status pass asks the runtime once)", got)
 	}
+}
+
+// gatedStatusProbeProvider holds its probes at a gate so tests control when
+// the base runtime answers.
+type gatedStatusProbeProvider struct {
+	runtime.Provider
+	gate           chan struct{}
+	livenessErr    error
+	isRunningCalls atomic.Int32
+	livenessCalls  atomic.Int32
+}
+
+func (p *gatedStatusProbeProvider) IsRunning(string) bool {
+	p.isRunningCalls.Add(1)
+	<-p.gate
+	return true
+}
+
+func (p *gatedStatusProbeProvider) ObserveLivenessWithError(string, []string) (runtime.Liveness, error) {
+	p.livenessCalls.Add(1)
+	<-p.gate
+	return runtime.Liveness{Running: true, Alive: true}, p.livenessErr
+}
+
+func TestStatusProviderConcurrentCallersShareOneInFlightProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		origTimeout := statusProviderCallTimeout
+		t.Cleanup(func() { statusProviderCallTimeout = origTimeout })
+		// No per-call budget: the callers wait for the probe the test gates,
+		// not for a timer.
+		statusProviderCallTimeout = 0
+
+		gate := make(chan struct{})
+		base := &gatedStatusProbeProvider{Provider: runtime.NewFake(), gate: gate}
+		wrapped := newBoundedStatusProvider(base)
+
+		const callers = 8
+		results := make([]bool, callers)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := range callers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				results[i] = wrapped.IsRunning("worker")
+			}()
+		}
+		close(start)
+		// Every caller is now parked on the one in-flight probe.
+		synctest.Wait()
+		close(gate)
+		wg.Wait()
+
+		for i, got := range results {
+			if !got {
+				t.Fatalf("caller %d = false, want the shared probe's answer", i)
+			}
+		}
+		if got := base.isRunningCalls.Load(); got != 1 {
+			t.Fatalf("base IsRunning entries = %d, want 1 shared in-flight probe", got)
+		}
+	})
 }
