@@ -889,6 +889,11 @@ func (sm *SupervisorMux) streamGlobalEvents(hctx huma.Context, input *Supervisor
 		log.Printf("api: supervisor events-stream: resolving stream cursors failed, refusing full-history replay: %v", err)
 		return
 	}
+	resets, err := connectStreamResets(gaps)
+	if err != nil {
+		log.Printf("api: supervisor events-stream: refusing resume: %v", err)
+		return
+	}
 	mw, err := mux.Watch(hctx.Context(), cursors)
 	if err != nil {
 		log.Printf("api: supervisor events-stream: Watch failed cursors=%v: %v", cursors, err)
@@ -901,23 +906,10 @@ func (sm *SupervisorMux) streamGlobalEvents(hctx huma.Context, input *Supervisor
 	// position is the composite SSE id's source of truth. It is shared with the
 	// background membership sync below, which reads it to resume returning
 	// cities and prunes cities that left the provider set from it.
-	position := events.NewStreamCursor(cursors)
-	resets := make([]TaggedEventStreamResetEvent, 0, len(gaps))
-	for _, g := range gaps {
-		reset, err := taggedEventStreamResetFrom(g.City, g.Gap)
-		if err != nil {
-			log.Printf("api: supervisor events-stream: refusing resume: %v", err)
-			return
-		}
-		resets = append(resets, reset)
-	}
+	position := events.NewStreamCursor(streamStartPositions(cursors, gaps))
 	flushSSEHeaders(hctx)
-	for _, reset := range resets {
-		log.Printf("api: supervisor events-stream: resume reset city=%s reason=%s requested_seq=%d resume_seq=%d head_seq=%d",
-			reset.City, reset.Reason, reset.RequestedSeq, reset.ResumeSeq, reset.HeadSeq)
-		if err := send(StringIDMessage{ID: position.Format(), Data: reset}); err != nil {
-			return
-		}
+	if err := sendStreamResets(position, send, resets, "resume"); err != nil {
+		return
 	}
 
 	keepalive := time.NewTicker(sseKeepalive)
@@ -935,63 +927,19 @@ func (sm *SupervisorMux) streamGlobalEvents(hctx huma.Context, input *Supervisor
 	// sync is in flight is coalesced into one follow-up sync.
 	resync := time.NewTicker(sm.eventStreamResyncInterval())
 	defer resync.Stop()
-	replayNewCitiesFromZero := cursor == "0"
 	streamCtx := hctx.Context()
 	syncDone := make(chan struct{}, 1)
 	syncing, syncPending := false, false
-	// A city that returns with a recreated log (its head below the position
-	// this stream remembers for it) is handed to the loop over reattachResets
-	// before its watcher attaches. The loop rebases the city's position and
-	// sends the stream_reset, so the reset precedes the new log's events and
-	// the stream cursor does not drop them as already delivered.
-	reattachResets := make(chan TaggedEventStreamResetEvent)
+	attach := &globalStreamAttach{
+		ctx:                     streamCtx,
+		mw:                      mw,
+		position:                position,
+		resets:                  make(chan attachReset),
+		replayNewCitiesFromZero: cursor == "0",
+	}
 	runSync := func() {
 		defer func() { syncDone <- struct{}{} }()
-		providers := sm.globalEventProviders()
-		// Prune departing cities before their watchers are detached, so no
-		// frame sent after a detach still names a city that left.
-		position.Retain(providers)
-		_, err := mw.Sync(providers, func(city string, p events.Provider) (uint64, error) {
-			// A city the client already has a position for (from its resume
-			// cursor, from what this stream delivered, or from before it left
-			// the city set) resumes there without a gap. Otherwise it starts
-			// from "now", like a head-start connection, unless the client
-			// asked for replay from zero.
-			seq, ok := position.Resume(city)
-			switch {
-			case ok:
-				plan, err := events.PlanResume(p, seq)
-				if err != nil {
-					return 0, err
-				}
-				if plan.Gap != nil {
-					reset, err := taggedEventStreamResetFrom(city, *plan.Gap)
-					if err != nil {
-						return 0, err
-					}
-					select {
-					case reattachResets <- reset:
-					case <-streamCtx.Done():
-						return 0, streamCtx.Err()
-					}
-				}
-				seq = plan.AfterSeq
-			case !replayNewCitiesFromZero:
-				var err error
-				if seq, err = p.LatestSeq(); err != nil {
-					return 0, err
-				}
-			}
-			// Record the city's start seq before its watcher exists, so the
-			// composite SSE id carries it and a reconnect resumes the city from
-			// where this stream attached. Sync starts delivering a city's events
-			// as soon as its watcher attaches, before Sync returns: recording
-			// the start seq afterwards would let the city's first frames go out
-			// with an id that omits the city.
-			position.Attach(map[string]uint64{city: seq})
-			return seq, nil
-		})
-		if err != nil && streamCtx.Err() == nil {
+		if err := attach.syncCities(sm.globalEventProviders()); err != nil && streamCtx.Err() == nil {
 			log.Printf("api: supervisor events-stream: syncing city watchers: %v", err)
 		}
 	}
@@ -1015,11 +963,8 @@ func (sm *SupervisorMux) streamGlobalEvents(hctx huma.Context, input *Supervisor
 			requestSync()
 		case <-resync.C:
 			requestSync()
-		case reset := <-reattachResets:
-			position.Rebase(reset.City, reset.ResumeSeq)
-			log.Printf("api: supervisor events-stream: re-attach reset city=%s reason=%s requested_seq=%d resume_seq=%d head_seq=%d",
-				reset.City, reset.Reason, reset.RequestedSeq, reset.ResumeSeq, reset.HeadSeq)
-			if err := send(StringIDMessage{ID: position.Format(), Data: reset}); err != nil {
+		case r := <-attach.resets:
+			if err := attach.sendAttachReset(r, send); err != nil {
 				return
 			}
 		case <-syncDone:
@@ -1036,10 +981,12 @@ func (sm *SupervisorMux) streamGlobalEvents(hctx huma.Context, input *Supervisor
 				log.Printf("api: supervisor events-stream: multiplex Next failed: %v", r.err)
 				return
 			}
-			if !position.Advance(r.event.City, r.event.Seq) {
+			if mw.Superseded(r.event) || !position.Advance(r.event.City, r.event.Seq) {
 				// A city that left and came back resumed from its last
 				// delivered seq; drop what its earlier watcher already
-				// delivered.
+				// delivered. A city that came back with a recreated log
+				// was reset; drop what its earlier watchers queued from
+				// the old log, whose seqs would advance the reset position.
 				continue
 			}
 			var wfp *workflowEventProjection

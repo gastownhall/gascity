@@ -40,6 +40,7 @@ go_library(
         "event_payloads.go",
         "event_payloads_ops.go",
         "event_stream_pump.go",
+        "global_stream_reset.go",
         "handler_agent_output.go",
         "handler_agent_output_stream.go",
         "handler_agent_output_turns.go",

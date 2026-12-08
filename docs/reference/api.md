@@ -400,12 +400,13 @@ change.
 
 ### Stream reset
 
-A city's event log can be recreated: its event file is deleted, or the
-city is unregistered and registered again. Its sequence numbers then
-start over, so a cursor saved before the reset can be above the new
-log's head. The stream does not wait for the log to grow past that
-cursor, which would silently skip every event in between. It sends a
-`stream_reset` frame and resumes from the current head:
+A city's event log can be recreated: its event file or its whole city
+directory is replaced, as when a city is deleted and created again under
+the same name. Its sequence numbers then start over, so a cursor saved
+before the reset can be above the new log's head. The stream does not
+wait for the log to grow past that cursor, which would silently skip
+every event in between. It sends a `stream_reset` frame and resumes from
+the current head:
 
 | Field | Meaning |
 |---|---|
@@ -415,18 +416,29 @@ cursor, which would silently skip every event in between. It sends a
 | `head_seq` | The city's event head when the stream checked the cursor. |
 | `city` | The city whose log was reset (supervisor stream only). |
 
+The stream compares the cursor with the head the city's events provider
+reports. An `exec:` events provider whose script does not answer
+`latest-seq` reports a head of 0, so every resumed cursor is above it:
+the stream resets and replays the city's log from the start.
+
 On the city stream the frame comes before any event, and its `id:` is
-`resume_seq`. On the supervisor stream it can also arrive mid-stream,
-when a city whose log was reset reattaches; its `id:` is the composite
-cursor with that city's component set to `resume_seq`. The connection
-stays open; the client does not reconnect.
+`resume_seq`; a frame whose `resume_seq` is 0 (the new log is still
+empty) has no `id:` line. On the supervisor stream it can also arrive
+mid-stream, when a city whose log was reset reattaches; its `id:` is the
+composite cursor with that city's component set to `resume_seq`. When
+several cities reset at connect, each frame lowers only its own city's
+component, so a client that reconnects with an earlier frame's `id:`
+still gets the later cities' resets. The connection stays open; the
+client does not reconnect.
 
 When a client receives `stream_reset`:
 
 1. Replace its cursor with the frame's: `resume_seq` on the city stream,
    the frame's `id:` on the supervisor stream. Replace it even though
    the new value is lower. A browser `EventSource` does this for you,
-   since it resends the last `id:` as `Last-Event-ID`.
+   since it resends the last `id:` as `Last-Event-ID`. After a frame
+   with no `id:` line it keeps its old cursor until the next event, so
+   reopen it with `after_seq=0`.
 2. Treat state it derived from that city's earlier events as possibly
    incomplete: events in the new log up to `resume_seq` are not
    replayed. Refetch the city's snapshots it relies on and apply events
