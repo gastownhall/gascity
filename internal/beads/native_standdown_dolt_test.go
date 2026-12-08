@@ -47,7 +47,7 @@ func (d *standDownDolt) start(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	deadline := time.Now().Add(60 * time.Second)
 	for db.Ping() != nil {
 		if time.Now().After(deadline) {

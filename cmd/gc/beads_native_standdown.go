@@ -48,11 +48,11 @@ const (
 	// that run at once, so a city with many native rigs pays roughly one
 	// round trip of latency per tick rather than one per scope.
 	nativeStandDownSchemaConcurrency = 4
-	// nativeStandDownReopenBackoffMin and ...Max bound the wait between store
+	// nativeStandDownReopenBackoffFloor and ...Ceiling bound the wait between store
 	// reopens while a fenced store is still held because a reopen failed. A
 	// reopen is a full store reload; the fence already stops every write.
-	nativeStandDownReopenBackoffMin = 30 * time.Second
-	nativeStandDownReopenBackoffMax = 5 * time.Minute
+	nativeStandDownReopenBackoffFloor   = 30 * time.Second
+	nativeStandDownReopenBackoffCeiling = 5 * time.Minute
 )
 
 // nativeStandDownLostCapabilities names what a scope loses when it leaves the
@@ -206,12 +206,12 @@ func (m *nativeStandDownMonitor) reopenWithBackoff() {
 		return
 	}
 	m.reopenFailures++
-	wait := nativeStandDownReopenBackoffMin
-	for i := 1; i < m.reopenFailures && wait < nativeStandDownReopenBackoffMax; i++ {
+	wait := nativeStandDownReopenBackoffFloor
+	for i := 1; i < m.reopenFailures && wait < nativeStandDownReopenBackoffCeiling; i++ {
 		wait *= 2
 	}
-	if wait > nativeStandDownReopenBackoffMax {
-		wait = nativeStandDownReopenBackoffMax
+	if wait > nativeStandDownReopenBackoffCeiling {
+		wait = nativeStandDownReopenBackoffCeiling
 	}
 	m.nextReopenAt = now.Add(wait)
 	if m.logf != nil {

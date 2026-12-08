@@ -79,7 +79,7 @@ func TestG1DoesNotPromoteOnDeferredExternalProofs(t *testing.T) {
 }
 
 // Outside G1 (bd runs and is the linked series) v1.5.1's promotion keeps its
-// behaviour, deferred external identity included.
+// behavior, deferred external identity included.
 func TestUnreachableContextPromotionUnchangedWhenBDRuns(t *testing.T) {
 	checker := schemaGateChecker("bd version 1.3.4 (Homebrew)", cursorsAt(66, 26))
 	checker.BDContext = g1UnreachableContext
@@ -99,7 +99,7 @@ func TestUnreachableContextPromotionUnchangedWhenBDRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	if result.Verdict != PreflightVerdictEligible {
-		t.Fatalf("external endpoint, bd 1.3 runs, unreachable context: %s, want ELIGIBLE (v1.5.1 behaviour)", result.Verdict)
+		t.Fatalf("external endpoint, bd 1.3 runs, unreachable context: %s, want ELIGIBLE (v1.5.1 behavior)", result.Verdict)
 	}
 }
 

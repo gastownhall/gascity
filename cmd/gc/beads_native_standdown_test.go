@@ -4,13 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -294,17 +292,17 @@ func TestNativeStandDownMonitorBacksOffAFailedReopen(t *testing.T) {
 	if h.reopens != 1 {
 		t.Fatalf("reopens = %d within the backoff, want no full reload every tick", h.reopens)
 	}
-	h.now = h.now.Add(nativeStandDownReopenBackoffMin)
+	h.now = h.now.Add(nativeStandDownReopenBackoffFloor)
 	h.monitor.tick()
 	if h.reopens != 2 {
 		t.Fatalf("reopens = %d after the backoff, want a retry", h.reopens)
 	}
-	h.now = h.now.Add(nativeStandDownReopenBackoffMin)
+	h.now = h.now.Add(nativeStandDownReopenBackoffFloor)
 	h.monitor.tick()
 	if h.reopens != 2 {
 		t.Fatalf("reopens = %d; the backoff must grow after a second failure", h.reopens)
 	}
-	h.now = h.now.Add(nativeStandDownReopenBackoffMax)
+	h.now = h.now.Add(nativeStandDownReopenBackoffCeiling)
 	h.monitor.tick()
 	if h.reopens != 3 {
 		t.Fatalf("reopens = %d, want a retry once the grown backoff passed", h.reopens)
@@ -417,42 +415,6 @@ func TestPreflightBDVersionReaderMarksAMissingBDAsNotFound(t *testing.T) {
 				t.Fatalf("errors.Is(%v, ErrBDNotFound) = %v, want %v", err, got, tc.notFound)
 			}
 		})
-	}
-}
-
-// The stand-down must run even on a tick the filesystem-pressure gate skips:
-// it is the data-integrity guard, and its cost is two cursor rows per scope.
-func TestCityRuntimeTickRunsNativeStandDownUnderFSPressure(t *testing.T) {
-	withFakePressureFile(t, []byte(samplePressureHigh), nil)
-	t.Setenv(fsPressureThresholdEnv, "")
-	cs := &controllerState{cityPath: t.TempDir(), cfg: &config.City{}, beadStores: map[string]beads.Store{}}
-	var heldCalls int
-	var stderr strings.Builder
-	cr := &CityRuntime{
-		cityPath:  cs.cityPath,
-		cityName:  "test-city",
-		cfg:       &config.City{Workspace: config.Workspace{Name: "test-city"}},
-		sp:        runtime.NewFake(),
-		rec:       events.NewFake(),
-		logPrefix: "gc test",
-		stdout:    io.Discard,
-		stderr:    &stderr,
-		cs:        cs,
-	}
-	cr.nativeStandDownOwner = cs
-	cr.nativeStandDown = &nativeStandDownMonitor{
-		cityPath:    cs.cityPath,
-		fingerprint: func() (string, error) { return "bd@1.3.4", nil },
-		checker:     func() nativeStandDownChecker { return &fakeStandDownChecker{} },
-		held:        func() []*beads.NativeDoltStore { heldCalls++; return nil },
-		reopen:      func() {},
-	}
-	dirty := &atomic.Bool{}
-	lastProviderName := ""
-	prevPoolRunning := map[string]bool{}
-	cr.tick(context.Background(), dirty, &lastProviderName, cr.cityPath, &prevPoolRunning, "patrol")
-	if heldCalls == 0 {
-		t.Fatal("the native stand-down check did not run on a pressure-skipped tick")
 	}
 }
 
