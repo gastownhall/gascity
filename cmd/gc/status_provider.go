@@ -18,7 +18,20 @@ var (
 	statusProviderTimeoutWarning = func() {
 		fmt.Fprintln(os.Stderr, "gc status: runtime status probe timed out; using partial status")
 	}
+
+	// statusPassTimeout bounds how long one status pass keeps waiting on a
+	// runtime whose probes have overrun at least one per-call budget. A
+	// value <= 0 disables the pass budget.
+	statusPassTimeout = statusPassTimeoutDefault
 )
+
+// statusPassTimeoutDefault is the wall-clock budget for one status pass,
+// counted from the first per-call overrun: once this much time has passed
+// after a probe first exceeded its per-call budget, probes without an answer
+// in hand return their fallback at once and start no runtime call. A fully
+// hung runtime therefore costs one per-call budget plus this ceiling,
+// whatever the city size.
+const statusPassTimeoutDefault = 5 * time.Second
 
 // One gc status pass treats the runtime as a point-in-time snapshot: each
 // distinct read-only probe runs once per pass, concurrent callers share the
@@ -71,8 +84,9 @@ type statusProvider struct {
 
 	// mu guards the per-pass probe snapshot. It is never held while calling
 	// the base provider or while waiting for a probe's answer.
-	mu     sync.Mutex
-	probes map[statusProbeKey]any // one *statusProbe[T] cell per key; T fixed by key.method
+	mu        sync.Mutex
+	probes    map[statusProbeKey]any // one *statusProbe[T] cell per key; T fixed by key.method
+	stalledAt time.Time              // first per-call overrun in this pass; zero until one happens
 }
 
 var (
@@ -114,6 +128,14 @@ func memoStatusCall[T any](p *statusProvider, key statusProbeKey, fallback T, fn
 	if raw, ok := p.probes[key]; ok {
 		cell, _ = raw.(*statusProbe[T]) // a type mismatch counts as a miss
 	}
+	if cell == nil && p.passBudgetSpentLocked() {
+		// The runtime already stalled this pass for a full budget window;
+		// a fresh probe would only fork work whose answer cannot arrive in
+		// time, so answer the fallback without calling the base.
+		p.mu.Unlock()
+		p.partial.Store(true)
+		return fallback
+	}
 	if cell == nil {
 		cell = &statusProbe[T]{done: make(chan struct{})}
 		if p.probes == nil {
@@ -131,9 +153,20 @@ func memoStatusCall[T any](p *statusProvider, key statusProbeKey, fallback T, fn
 	return awaitStatusProbe(p, cell, fallback)
 }
 
+// passBudgetSpentLocked reports whether the pass budget has elapsed since the
+// first per-call overrun. Callers hold p.mu.
+func (p *statusProvider) passBudgetSpentLocked() bool {
+	if p.stalledAt.IsZero() || statusPassTimeout <= 0 {
+		return false
+	}
+	return time.Now().After(p.stalledAt.Add(statusPassTimeout))
+}
+
 // awaitStatusProbe waits for a probe cell's answer, bounded by the per-call
-// timeout. A caller whose wait expires gets fallback; the cell stays in the
-// snapshot so its late answer serves the next caller.
+// timeout and by whatever remains of the pass budget once a probe has
+// overrun. A caller whose wait expires gets fallback and starts the pass
+// clock on the first overrun; the cell stays in the snapshot so its late
+// answer serves the next caller.
 func awaitStatusProbe[T any](p *statusProvider, cell *statusProbe[T], fallback T) T {
 	select {
 	case <-cell.done:
@@ -144,12 +177,29 @@ func awaitStatusProbe[T any](p *statusProvider, cell *statusProbe[T], fallback T
 		<-cell.done
 		return cell.value
 	}
-	timer := time.NewTimer(statusProviderCallTimeout)
+	wait := statusProviderCallTimeout
+	p.mu.Lock()
+	if !p.stalledAt.IsZero() && statusPassTimeout > 0 {
+		if remaining := time.Until(p.stalledAt.Add(statusPassTimeout)); remaining < wait {
+			wait = remaining
+		}
+	}
+	p.mu.Unlock()
+	if wait <= 0 {
+		p.partial.Store(true)
+		return fallback
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case <-cell.done:
 		return cell.value
 	case <-timer.C:
+		p.mu.Lock()
+		if p.stalledAt.IsZero() {
+			p.stalledAt = time.Now()
+		}
+		p.mu.Unlock()
 		p.partial.Store(true)
 		p.warnOnce.Do(statusProviderTimeoutWarning)
 		return fallback

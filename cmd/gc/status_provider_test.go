@@ -659,3 +659,78 @@ func TestStatusProviderTimedOutProbeServesLateAnswer(t *testing.T) {
 		})
 	})
 }
+
+// passBudgetProbeProvider answers GetMeta instantly and holds IsRunning at a
+// gate, modeling a runtime that hangs.
+type passBudgetProbeProvider struct {
+	runtime.Provider
+	gate           chan struct{}
+	isRunningCalls atomic.Int32
+	getMetaCalls   atomic.Int32
+}
+
+func (p *passBudgetProbeProvider) IsRunning(string) bool {
+	p.isRunningCalls.Add(1)
+	<-p.gate
+	return true
+}
+
+func (p *passBudgetProbeProvider) GetMeta(string, string) (string, error) {
+	p.getMetaCalls.Add(1)
+	return "before-stall", nil
+}
+
+func TestStatusProviderPassBudgetBoundsHungRuntime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		origTimeout, origPass, origWarn := statusProviderCallTimeout, statusPassTimeout, statusProviderTimeoutWarning
+		t.Cleanup(func() {
+			statusProviderCallTimeout = origTimeout
+			statusPassTimeout = origPass
+			statusProviderTimeoutWarning = origWarn
+		})
+		statusProviderCallTimeout = 20 * time.Millisecond
+		statusPassTimeout = 60 * time.Millisecond
+		statusProviderTimeoutWarning = func() {}
+
+		gate := make(chan struct{})
+		base := &passBudgetProbeProvider{Provider: runtime.NewFake(), gate: gate}
+		wrapped := newBoundedStatusProvider(base)
+
+		// Answered before the stall: still served after the budget is spent.
+		if v, err := wrapped.GetMeta("w", "k"); err != nil || v != "before-stall" {
+			t.Fatalf("GetMeta before stall = (%q, %v), want (before-stall, nil)", v, err)
+		}
+
+		// The first overrun starts the pass clock.
+		if wrapped.IsRunning("hung") {
+			t.Fatal("IsRunning on a hung runtime = true, want the timeout fallback")
+		}
+		if !statusProviderPartial(wrapped) {
+			t.Fatal("partial = false, want true after the overrun")
+		}
+
+		time.Sleep(80 * time.Millisecond) // past the 60 ms pass budget
+
+		before := time.Now()
+		for i := range 50 {
+			if wrapped.IsRunning(fmt.Sprintf("other-%d", i)) {
+				t.Fatalf("IsRunning(other-%d) = true, want the fallback once the pass budget is spent", i)
+			}
+		}
+		if elapsed := time.Since(before); elapsed != 0 {
+			t.Fatalf("50 probes took %s of bubble time, want 0 (fallbacks without runtime calls)", elapsed)
+		}
+		if v, err := wrapped.GetMeta("w", "k"); err != nil || v != "before-stall" {
+			t.Fatalf("GetMeta after stall = (%q, %v), want the pre-stall answer still served", v, err)
+		}
+		if got := base.isRunningCalls.Load(); got != 1 {
+			t.Fatalf("base IsRunning entries = %d, want 1 (only the hung probe)", got)
+		}
+		if got := base.getMetaCalls.Load(); got != 1 {
+			t.Fatalf("base GetMeta entries = %d, want 1", got)
+		}
+
+		close(gate)
+		synctest.Wait() // let the hung probe finish so the bubble can close
+	})
+}
