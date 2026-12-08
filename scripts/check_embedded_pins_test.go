@@ -90,6 +90,11 @@ func (f *embeddedPinsFixture) commit(msg string) string {
 	return f.git("rev-parse", "HEAD")
 }
 
+// run executes scripts/check-embedded-pins on the fixture with offline release
+// answers (--latest-bd v1.3.1, --bd-qualified-dolt 2.2.0). argparse keeps the
+// last occurrence of an option, so args can override either answer. Run the
+// script through here: the resource census counts every exec.Command call site
+// in this file, and its subprocess ceiling must not grow.
 func (f *embeddedPinsFixture) run(args ...string) (string, error) {
 	f.t.Helper()
 	script := filepath.Join(repoRoot(f.t), "scripts", "check-embedded-pins")
@@ -165,10 +170,7 @@ func TestCheckEmbeddedPins(t *testing.T) {
 	t.Run("newer beads series is advisory, Dolt checked against the pinned bd", func(t *testing.T) {
 		for _, latest := range []string{"v1.4.0", "v2.0.0"} {
 			f := newEmbeddedPinsFixture(t)
-			script := filepath.Join(repoRoot(t), "scripts", "check-embedded-pins")
-			cmd := exec.Command(script, "--repo-root", f.root, "--skip-bundled", "--latest-bd", latest, "--bd-qualified-dolt", "2.2.0")
-			cmd.Env = f.env
-			out, err := cmd.CombinedOutput()
+			out, err := f.run("--skip-bundled", "--latest-bd", latest)
 			if err != nil {
 				t.Fatalf("latest %s: newer beads series failed the default mode: %v\n%s", latest, err, out)
 			}
@@ -177,7 +179,7 @@ func TestCheckEmbeddedPins(t *testing.T) {
 				"deps.env BD_VERSION=v1.3.1 is on the 1.3 series; beads " + latest + " is out",
 				"gc moves bd series in a minor release",
 			} {
-				if !strings.Contains(string(out), want) {
+				if !strings.Contains(out, want) {
 					t.Errorf("latest %s: output missing %q:\n%s", latest, want, out)
 				}
 			}
@@ -186,16 +188,11 @@ func TestCheckEmbeddedPins(t *testing.T) {
 
 	t.Run("newer beads series still fails a newer patch on the pinned series", func(t *testing.T) {
 		f := newEmbeddedPinsFixture(t)
-		script := filepath.Join(repoRoot(t), "scripts", "check-embedded-pins")
-		cmd := exec.Command(script, "--repo-root", f.root, "--skip-bundled", "--latest-bd", "v1.4.0", "--latest-bd-in-series", "v1.3.2", "--bd-qualified-dolt", "2.2.0")
-		cmd.Env = f.env
-		out, err := cmd.CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "BD_VERSION=v1.3.1, latest beads release on the 1.3 series is v1.3.2") {
+		out, err := f.run("--skip-bundled", "--latest-bd", "v1.4.0", "--latest-bd-in-series", "v1.3.2")
+		if err == nil || !strings.Contains(out, "BD_VERSION=v1.3.1, latest beads release on the 1.3 series is v1.3.2") {
 			t.Fatalf("err = %v, want a same-series patch failure:\n%s", err, out)
 		}
-		cmd = exec.Command(script, "--repo-root", f.root, "--skip-bundled", "--latest-bd", "v1.4.0", "--latest-bd-in-series", "v1.3.1", "--bd-qualified-dolt", "2.2.0")
-		cmd.Env = f.env
-		if out, err := cmd.CombinedOutput(); err != nil {
+		if out, err := f.run("--skip-bundled", "--latest-bd", "v1.4.0", "--latest-bd-in-series", "v1.3.1"); err != nil {
 			t.Fatalf("pin at the newest patch of its series failed: %v\n%s", err, out)
 		}
 	})
@@ -204,11 +201,8 @@ func TestCheckEmbeddedPins(t *testing.T) {
 		f := newEmbeddedPinsFixture(t)
 		f.write("deps.env", "DOLT_VERSION=2.1.7\nBD_VERSION=v1.3.1\n")
 		f.commit("old dolt")
-		script := filepath.Join(repoRoot(t), "scripts", "check-embedded-pins")
-		cmd := exec.Command(script, "--repo-root", f.root, "--skip-bundled", "--latest-bd", "v1.4.0", "--bd-qualified-dolt", "2.2.0")
-		cmd.Env = f.env
-		out, err := cmd.CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "DOLT_VERSION=2.1.7 is older than Dolt 2.2.0, which beads v1.3.1 qualifies") {
+		out, err := f.run("--skip-bundled", "--latest-bd", "v1.4.0")
+		if err == nil || !strings.Contains(out, "DOLT_VERSION=2.1.7 is older than Dolt 2.2.0, which beads v1.3.1 qualifies") {
 			t.Fatalf("err = %v, want a Dolt failure against the pinned bd v1.3.1:\n%s", err, out)
 		}
 	})
@@ -221,11 +215,8 @@ func TestCheckEmbeddedPins(t *testing.T) {
 			f := newEmbeddedPinsFixture(t)
 			f.write("deps.env", "DOLT_VERSION=2.2.0\nBD_VERSION="+tc.bd+"\n")
 			f.commit("odd bd pin")
-			script := filepath.Join(repoRoot(t), "scripts", "check-embedded-pins")
-			cmd := exec.Command(script, "--repo-root", f.root, "--skip-bundled", "--latest-bd", tc.latest, "--bd-qualified-dolt", "2.2.0")
-			cmd.Env = f.env
-			out, err := cmd.CombinedOutput()
-			if err == nil || !strings.Contains(string(out), "BD_VERSION="+tc.bd+", latest beads release is "+tc.latest) {
+			out, err := f.run("--skip-bundled", "--latest-bd", tc.latest)
+			if err == nil || !strings.Contains(out, "BD_VERSION="+tc.bd+", latest beads release is "+tc.latest) {
 				t.Fatalf("bd %s latest %s: err = %v, want a bd pin failure:\n%s", tc.bd, tc.latest, err, out)
 			}
 		}
