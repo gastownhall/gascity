@@ -495,16 +495,24 @@ func (cs *crossStore) verdictsFor(ctx context.Context, ids []string) (map[string
 // leg order. A leg read that fails fails the answer: a blocker that could not
 // be read is not one that is absent.
 func readCopies(ctx context.Context, legs []Leg, ids []string) (map[string][]heldCopy, error) {
+	return readCopiesVia(ctx, legs, legStore, ids)
+}
+
+// readCopiesVia is readCopies reading each leg through what read answers for
+// it: its Store (legStore), or what InputAdmission reads it through
+// (Leg.admissionReader).
+func readCopiesVia(ctx context.Context, legs []Leg, read func(Leg) beads.StoreReader, ids []string) (map[string][]heldCopy, error) {
 	found := make([]map[string]beads.Bead, len(legs))
 	errs := make([]error, len(legs))
 	fanout.Bounded(len(legs), LegFanOut, func(i int) {
-		if legs[i].Store == nil {
+		reader := read(legs[i])
+		if reader == nil {
 			return
 		}
 		if errs[i] = ctx.Err(); errs[i] != nil {
 			return
 		}
-		found[i], errs[i] = beads.GetMany(legs[i].Store, ids)
+		found[i], errs[i] = beads.GetMany(reader, ids)
 	})
 	for i, err := range errs {
 		if err != nil {
@@ -522,25 +530,35 @@ func readCopies(ctx context.Context, legs []Leg, ids []string) (map[string][]hel
 	return out, nil
 }
 
+// legStore is what readCopies and legDeps read a leg through: its Store.
+func legStore(l Leg) beads.StoreReader {
+	return l.Store
+}
+
 // legDeps reads the down edges of ids from leg: one batched read where the
 // store has one, otherwise one live DepList per row, at most LegFanOut at once.
 // Edges are written once, at creation or by an explicit dep add, so a batch a
 // cache answers from memory is as good as a live one; the blocker STATUSES the
 // verdict turns on are always read live (readCopies).
 func legDeps(ctx context.Context, leg Leg, ids []string) (map[string][]beads.Dep, error) {
+	return legDepsVia(ctx, leg.Label, leg.Store, ids)
+}
+
+// legDepsVia is legDeps reading store, the leg named label.
+func legDepsVia(ctx context.Context, label string, store beads.StoreReader, ids []string) (map[string][]beads.Dep, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if batch, ok := beads.DepListBatchFor(leg.Store); ok {
+	if batch, ok := beads.DepListBatchFor(store); ok {
 		deps, err := batch.DepListBatch(ids)
 		if err == nil {
 			return deps, nil
 		}
 		if !errors.Is(err, beads.ErrDepListBatchUnsupported) {
-			return nil, fmt.Errorf("%s store: listing dependencies: %w", leg.Label, err)
+			return nil, fmt.Errorf("%s store: listing dependencies: %w", label, err)
 		}
 	}
-	live := beads.LiveFor(leg.Store)
+	live := beads.LiveFor(store)
 	lists := make([][]beads.Dep, len(ids))
 	errs := make([]error, len(ids))
 	fanout.Bounded(len(ids), LegFanOut, func(i int) {
@@ -552,7 +570,7 @@ func legDeps(ctx context.Context, leg Leg, ids []string) (map[string][]beads.Dep
 	out := make(map[string][]beads.Dep, len(ids))
 	for i, id := range ids {
 		if errs[i] != nil {
-			return nil, fmt.Errorf("%s store: listing dependencies of %q: %w", leg.Label, id, errs[i])
+			return nil, fmt.Errorf("%s store: listing dependencies of %q: %w", label, id, errs[i])
 		}
 		out[id] = lists[i]
 	}

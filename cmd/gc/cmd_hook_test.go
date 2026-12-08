@@ -384,8 +384,8 @@ func TestDoHookClaimPromotesReadyAssignment(t *testing.T) {
 	}
 	claimCalls := 0
 	ops := hookClaimOps{
-		Runner:         runner,
-		InputAdmission: admitEveryWorkflowInput,
+		Runner:    runner,
+		InputLegs: admitEveryWorkflowInput,
 		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimCalls++
 			if beadID != "hw-ready" || assignee != "worker-alias" {
@@ -625,8 +625,8 @@ func TestDoHookClaimClaimsRoutedUnassignedWork(t *testing.T) {
 		return `[{"id":"hw-2","status":"open","metadata":{"gc.routed_to":"worker","gc.root_bead_id":"root-2","gc.continuation_group":"body"}}]`, nil
 	}
 	ops := hookClaimOps{
-		Runner:         runner,
-		InputAdmission: admitEveryWorkflowInput,
+		Runner:    runner,
+		InputLegs: admitEveryWorkflowInput,
 		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimedID = beadID
 			// bd update --claim may return only a partial metadata projection.
@@ -1260,8 +1260,8 @@ func TestDoHookClaimPreassignsContinuationGroupSiblings(t *testing.T) {
 		return `[{"id":"hw-3","status":"open","metadata":{"gc.routed_to":"worker","gc.root_bead_id":"root-1","gc.continuation_group":"body"}}]`, nil
 	}
 	ops := hookClaimOps{
-		Runner:         runner,
-		InputAdmission: admitEveryWorkflowInput,
+		Runner:    runner,
+		InputLegs: admitEveryWorkflowInput,
 		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			return beads.Bead{
 				ID:       beadID,

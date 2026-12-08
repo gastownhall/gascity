@@ -458,8 +458,8 @@ func TestDoHookClaimStillClaimsWhenInputNotDone(t *testing.T) {
 	}
 	claimedID := ""
 	ops := hookClaimOps{
-		Runner:         func(string, string) (string, error) { return string(output), nil },
-		InputAdmission: admitEveryWorkflowInput,
+		Runner:    func(string, string) (string, error) { return string(output), nil },
+		InputLegs: admitEveryWorkflowInput,
 		Claim: func(_ context.Context, _ string, _ []string, beadID, assignee string) (beads.Bead, bool, error) {
 			claimedID = beadID
 			return beads.Bead{ID: beadID, Assignee: assignee, Status: "in_progress"}, true, nil

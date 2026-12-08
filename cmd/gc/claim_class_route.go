@@ -139,8 +139,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
+	"slices"
 	"strings"
-	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -208,6 +209,14 @@ type hookClaimClassRoute struct {
 	workLegs []hookStore
 	readLeg  func(ctx context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, error)
 	workHeld map[string]bool
+
+	// inputWork lists every work store of the city as the federated reader
+	// reads it (hookCityWorkStores), for the claim-time input gate
+	// (inputWorkStores), resolved at most once per invocation. It is set for
+	// a claim pinned to its primary entry, whose work query reads through
+	// that reader; nil otherwise, when the gate reads the work legs above,
+	// every store the claim's own query reads.
+	inputWork func() []hookStore
 
 	// recorder opens the city event log the route's lifecycle events go to.
 	// Nil resolves the city and opens its log per event (openCityRecorder); a
@@ -834,21 +843,7 @@ func classRoutedHookClaimOps(ops hookClaimOps, route *hookClaimClassRoute) hookC
 		return workflowInputDoneAcross(ctx, route.class, beads.WorkStore{Store: work}, candidate, identityCandidates, prove)
 	}
 
-	// The claim-time input gate reads a graph.v2 step's root from the binding
-	// and the input convoy and its members from the work store, as the
-	// retirement check above reads across the two. The binding leg carries
-	// the namespaces it reserves, so a migration relic held by both legs
-	// resolves to the binding rather than reading as ambiguous.
-	ops.InputAdmission = func(ctx context.Context, dir string, env []string) *readywork.InputAdmission {
-		var reserved []string
-		for _, binding := range route.topology.Bindings {
-			reserved = append(reserved, binding.Prefixes...)
-		}
-		return readywork.NewInputAdmission([]readywork.Leg{
-			{Label: "work", Store: base.WorkflowStore(ctx, dir, env, "", "")},
-			{Label: "graph", Store: route.class, ClassBinding: true, ReservedPrefixes: reserved},
-		}, time.Now)
-	}
+	ops.InputLegs = classRoutedInputLegs(base, route)
 
 	ops.RetireWorkflow = func(ctx context.Context, dir string, env []string, verdict workflowInputVerdict) error {
 		resident, err := route.resolvesToBinding(ctx, base, dir, env, verdict.RootID)
@@ -895,6 +890,69 @@ func classRoutedHookClaimOps(ops hookClaimOps, route *hookClaimClassRoute) hookC
 	}
 
 	return ops
+}
+
+// classRoutedInputLegs is a class-routed city's InputLegs seam: every work
+// store the claim can read work from, then the binding. The claim-time input
+// gate reads a graph.v2 step's root from the binding and its input convoy and
+// members from whichever work store holds each, so a relation reads as absent
+// only once every work store has answered that it does not hold it: the work
+// store of the leg the claim runs on, first, then each other store of
+// route.inputWorkStores, once each (hookStoreRoot). A rig-scoped seat claims
+// from its rig's leg, and an input convoy in the city work store, or a member
+// of a rig's convoy held there, is read where it lives rather than taken for
+// absent. The binding leg carries the namespaces it reserves, so a migration
+// relic held by a work store and the binding resolves to the binding rather
+// than reading as ambiguous.
+func classRoutedInputLegs(base hookClaimOps, route *hookClaimClassRoute) hookInputLegsFunc {
+	var reserved []string
+	for _, binding := range route.topology.Bindings {
+		reserved = append(reserved, binding.Prefixes...)
+	}
+	return func(ctx context.Context, dir string, env []string) []readywork.Leg {
+		legs := []readywork.Leg{{Label: "work", Store: base.WorkflowStore(ctx, dir, env, "", "")}}
+		read := map[string]bool{hookStoreRoot(hookStore{dir: dir, env: env}): true}
+		for _, st := range route.inputWorkStores() {
+			if root := hookStoreRoot(st); !read[root] {
+				read[root] = true
+				legs = append(legs, readywork.Leg{Label: hookStoreLabel(st), Store: base.WorkflowStore(ctx, st.dir, st.env, "", "")})
+			}
+		}
+		return append(legs, readywork.Leg{Label: "graph", Store: route.class, ClassBinding: true, ReservedPrefixes: reserved})
+	}
+}
+
+// inputWorkStores is every work store the claim-time input gate reads beside
+// the leg the claim runs on: the claim's own fan-out (workLegs), then every
+// work store of the city as the federated reader reads it (inputWork). A
+// generated query on a split city reads through that reader from its primary
+// leg alone, so the fan-out is that one leg while the work it served came from
+// any store of the city.
+func (r *hookClaimClassRoute) inputWorkStores() []hookStore {
+	stores := slices.Clone(r.workLegs)
+	if r.inputWork != nil {
+		stores = append(stores, r.inputWork()...)
+	}
+	return stores
+}
+
+// hookStoreRoot names the store a leg reads: the store root its environment
+// points bd at (GC_STORE_ROOT), else its directory. Two legs over one root,
+// such as a rig-scoped agent's rig leg and its own, read one store.
+func hookStoreRoot(st hookStore) string {
+	if root := hookClaimEnvValue(st.env, "GC_STORE_ROOT"); root != "" {
+		return filepath.Clean(root)
+	}
+	return filepath.Clean(st.dir)
+}
+
+// hookStoreLabel is the name a work leg's failed read reports it by: the
+// store it reads (storeRef), else its directory.
+func hookStoreLabel(st hookStore) string {
+	if st.storeRef != "" {
+		return st.storeRef
+	}
+	return "work " + st.dir
 }
 
 // resolvesToBinding reports whether id is resident in the binding rather than

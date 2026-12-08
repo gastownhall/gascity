@@ -296,10 +296,11 @@ func (r *v2DemandReads) ReadyAll(store beads.Store) ([]beads.Bead, error) {
 		return rows, err
 	}
 	var holds readywork.InputHolds
+	var holdsErr error
 	if s, lookupErr := r.rec.lookup(sourceDemand, store, r.now); lookupErr == nil {
-		holds = s.Leg.InputHolds
+		holds, holdsErr = s.Leg.InputHolds, s.Leg.InputHoldsErr
 	} else if s, lookupErr := r.rec.lookup(sourceInputHolds, store, r.now); lookupErr == nil {
-		holds = s.InputHolds
+		holds, holdsErr = s.InputHolds, partialInputHoldsErr(s.Err)
 	} else {
 		return rows, err
 	}
@@ -310,7 +311,18 @@ func (r *v2DemandReads) ReadyAll(store beads.Store) ([]beads.Bead, error) {
 		}
 		return verdict, judgeErr
 	})
-	return kept, joinGateErr(err, admissionErr)
+	return kept, joinGateErr(joinGateErr(err, holdsErr), admissionErr)
+}
+
+// partialInputHoldsErr is the failure of an exact leg's input-holds source
+// (a judgment that failed, or outlived its deadline, and recorded no holds) as
+// the v2 pass reads it: partial, so the rows it leaves unjudged are kept, not
+// trusted.
+func partialInputHoldsErr(err error) error {
+	if err == nil || beads.IsPartialResult(err) {
+		return err
+	}
+	return &beads.PartialResultError{Op: "v2 demand input admission", Err: err}
 }
 
 // withOwnVerdictRows merges a gate leg's Ready: a row the cache judged whose

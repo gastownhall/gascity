@@ -9,6 +9,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/readywork"
 )
 
 // readyInputWorkflow pours a native workflow whose input convoy, in work,
@@ -102,5 +103,70 @@ func TestBeadsReadyWithholdsAStepWhoseInputIsHeld(t *testing.T) {
 		fs.stores = map[string]beads.Store{}
 		fs.graphBeadStore = binding
 		check(t, ready(t, fs), step, plain)
+	})
+}
+
+// TestReadyInputAdmissionReadsThePlannedWorkFederation (#9666 review): GET
+// /beads/ready's input admission looks every link of a workflow's input chain
+// up in every ready leg, so on a split city it asks each store for rows of a
+// class that store does not hold. Read through the class handles the ready
+// read takes, each such read is a misroute to the split-strict gate
+// (//internal/api:api_split_strict_test). The admission therefore reads each
+// leg through the planned work federation's leg over the same store, a
+// federated leg: the city's through the city scope's plan also when a rig named
+// like the city takes the city's place in storeref.WorkList.
+func TestReadyInputAdmissionReadsThePlannedWorkFederation(t *testing.T) {
+	// readsPlanned fails t unless every leg of got is legs' leg read through a
+	// planned federated leg over its own store, and legs is unchanged.
+	readsPlanned := func(t *testing.T, legs, got []readywork.Leg) {
+		t.Helper()
+		if len(got) != len(legs) {
+			t.Fatalf("inputAdmissionLegs = %d legs, want the ready read's %d", len(got), len(legs))
+		}
+		for i, leg := range got {
+			reader, ok := leg.Reader.(beads.FederatedReader)
+			if !ok || reader.Role() != beads.FederatedLegRole || !beads.SameStore(reader, legs[i].Store) {
+				t.Errorf("leg %s is read through %#v; want the planned federated leg over its own store", leg.Label, leg.Reader)
+			}
+			if leg.Label != legs[i].Label || !beads.SameStore(leg.Store, legs[i].Store) || leg.ClassBinding != legs[i].ClassBinding {
+				t.Errorf("leg %d = %+v; want the ready read's %+v with a reader", i, leg, legs[i])
+			}
+			if legs[i].Reader != nil {
+				t.Errorf("the ready read's leg %s was changed", legs[i].Label)
+			}
+		}
+	}
+	t.Run("every leg", func(t *testing.T) {
+		binding, err := beads.OpenSQLiteStore(t.TempDir(), beads.WithSQLiteStoreIDPrefix("gcg"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = binding.(interface{ CloseStore() error }).CloseStore() })
+		fs := newFakeState(t)
+		fs.cityBeadStore = beads.NewMemStore()
+		fs.graphBeadStore = binding
+		st := fs.Stores()
+		rig, ok := st.Rig("myrig")
+		if !ok {
+			t.Fatal("fixture: the epoch opened no store for rig myrig")
+		}
+		graph, relocated := relocatedGraphIn(st)
+		if !relocated {
+			t.Fatal("fixture: the graph class is not relocated")
+		}
+		legs := []readywork.Leg{
+			{Label: "city", Store: st.Work()},
+			{Label: "rig myrig", Store: rig},
+			{Label: "graph", Store: graph, ClassBinding: true, ReservedPrefixes: graphBindingPrefixes(st)},
+		}
+		readsPlanned(t, legs, inputAdmissionLegs(st, fs.CityName(), legs))
+	})
+	t.Run("a rig named like the city", func(t *testing.T) {
+		fs := newFakeState(t)
+		fs.cityBeadStore = beads.NewMemStore()
+		fs.stores = map[string]beads.Store{fs.CityName(): beads.NewMemStore()}
+		st := fs.Stores()
+		legs := []readywork.Leg{{Label: "city", Store: st.Work()}}
+		readsPlanned(t, legs, inputAdmissionLegs(st, fs.CityName(), legs))
 	})
 }

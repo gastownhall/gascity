@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -229,8 +228,8 @@ func purgeClaimOps(t *testing.T, cityDir string, cfg *config.City, store beads.S
 			return skipDoneWorkflow(store, verdict.RootID)
 		},
 		ProveInputAbsent: city.claimOps().ProveInputAbsent,
-		InputAdmission: func(context.Context, string, []string) *readywork.InputAdmission {
-			return readywork.NewInputAdmission([]readywork.Leg{{Label: "work", Store: store}}, time.Now)
+		InputLegs: func(context.Context, string, []string) []readywork.Leg {
+			return []readywork.Leg{{Label: "work", Store: store}}
 		},
 		DrainAck: func(io.Writer) error { return nil },
 		ListContinuation: func(_ context.Context, _ string, _ []string, _, _ string) ([]beads.Bead, error) {

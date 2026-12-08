@@ -188,15 +188,21 @@ type legRecording struct {
 	ReadyGateErr error
 	// InputHolds is the workflow-input judgment of the leg's Ready rows
 	// (readywork.InputAdmission.Record), which the v2 pass applies to every
-	// Ready it serves for the leg (v2DemandReads.ReadyAll).
-	InputHolds readywork.InputHolds
+	// Ready it serves for the leg (v2DemandReads.ReadyAll). InputHoldsErr is
+	// the judgment's own failure: one that outlived its deadline recorded no
+	// holds, so the pass keeps every row and reads the leg's Ready partial. It
+	// is not a failed read of the leg.
+	InputHolds    readywork.InputHolds
+	InputHoldsErr error
 }
 
 // recordInputHolds judges the workflow input of the leg's Ready rows. It runs
 // in the lane, off the pass: the judgment reads the stores that hold each
-// workflow's root, input convoy and members.
+// workflow's root, input convoy and members. It is bounded as the gate is
+// (recordInputHoldsWithin), so a slow judgment never holds the leg's RawOpen
+// and Ready back from the recording.
 func (r *legRecording) recordInputHolds(admission *readywork.InputAdmission) {
-	r.InputHolds = admission.Record(context.Background(), r.ReadyAll)
+	r.InputHolds, r.InputHoldsErr = recordInputHoldsWithin(admission, r.ReadyAll, crossStoreGateDeadline)
 }
 
 // gateReady passes ReadyAll through the split city's cross-store gate when
@@ -802,7 +808,8 @@ func (l *externalReadsLane) sources(env externalReadsEnv) []externalSource {
 			if err != nil {
 				return sourcePayload{}, err
 			}
-			return sourcePayload{InputHolds: admission.Record(context.Background(), ready)}, nil
+			holds, err := recordInputHoldsWithin(admission, ready, crossStoreGateDeadline)
+			return sourcePayload{InputHolds: holds}, err
 		})
 	}
 	if env.CityStore != nil && env.Cfg != nil && slices.ContainsFunc(env.Cfg.NamedSessions, func(n config.NamedSession) bool { return n.Mode == "on_demand" }) {

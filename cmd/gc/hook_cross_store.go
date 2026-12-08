@@ -9,10 +9,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
 
 // hookStore is one store the hook work_query runs against: a working dir and
@@ -174,6 +176,34 @@ func hookWorkQueryStoreFanOut(cityPath string, cfg *config.City, a *config.Agent
 	// entry reaches the CITY store and root-only beads assigned to the agent
 	// stay invisible. Best-effort tertiary; see appendCityHookStore.
 	return appendCityHookStore(stores, cityPath, cfg, a, identityOverrides)
+}
+
+// hookCityWorkStores is every work store of the city as the federated `gc
+// ready` reader reads it, as hook legs: the city store, then each rig's store
+// but those suspendedRigs names (appendRigHookStores). A split city's
+// claim-time input gate reads them (hookClaimClassRoute.inputWork): its
+// generated work query reads through that reader from the claim's primary leg
+// alone, so the work it serves, and the input that work's workflow names, can
+// live in any of them.
+func hookCityWorkStores(cityPath string, cfg *config.City, a *config.Agent, identityOverrides map[string]string, suspendedRigs map[string]bool) []hookStore {
+	return appendRigHookStores(appendCityHookStore(nil, cityPath, cfg, a, identityOverrides), cityPath, cfg, a, identityOverrides, suspendedRigs)
+}
+
+// hookPinnedClaimCityWorkStores is the cityWorkStores a claim hands
+// claimHookWorkProvisioning. A claim pinned to its primary entry
+// (hookStoresScopeToPrimary) reads its work through the federated reader,
+// from every work store of the city, so its split city's claim-time input
+// gate reads them all (hookCityWorkStores, the rigs st suspends left out),
+// built at most once and only when that gate first judges a workflow's
+// input. Any other claim's work query reads its own fan-out, and the gate
+// reads that: nil.
+func hookPinnedClaimCityWorkStores(pinned bool, cityPath string, cfg *config.City, a *config.Agent, identityOverrides map[string]string, st suspensionstate.State) func() []hookStore {
+	if !pinned {
+		return nil
+	}
+	return sync.OnceValue(func() []hookStore {
+		return hookCityWorkStores(cityPath, cfg, a, identityOverrides, buildEffectiveSuspendedRigNames(cfg, st))
+	})
 }
 
 // hookIdentityEnvKeys are the identity overrides that must stay constant across

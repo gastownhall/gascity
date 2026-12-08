@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -26,7 +25,12 @@ type heldInputWorkflow struct {
 // graph.v2 root is) whose input member carries the external hold label.
 func newHeldInputWorkflow(t *testing.T) heldInputWorkflow {
 	t.Helper()
-	store := beads.NewMemStore()
+	return newHeldInputWorkflowIn(t, beads.NewMemStore())
+}
+
+// newHeldInputWorkflowIn pours newHeldInputWorkflow's workflow into store.
+func newHeldInputWorkflowIn(t *testing.T, store *beads.MemStore) heldInputWorkflow {
+	t.Helper()
 	member, err := store.Create(beads.Bead{Title: "input", Type: "task", Labels: []string{beadmeta.HoldExternalLabel}})
 	if err != nil {
 		t.Fatalf("create input member: %v", err)
@@ -109,8 +113,8 @@ func (w heldInputWorkflow) hookOps(t *testing.T, candidates []beads.Bead, claime
 			return nil
 		},
 		WorkflowStore: func(context.Context, string, []string, string, string) beads.Store { return w.store },
-		InputAdmission: func(context.Context, string, []string) *readywork.InputAdmission {
-			return readywork.NewInputAdmission([]readywork.Leg{{Label: "work", Store: w.store}}, time.Now)
+		InputLegs: func(context.Context, string, []string) []readywork.Leg {
+			return []readywork.Leg{{Label: "work", Store: w.store}}
 		},
 		ListContinuation: func(context.Context, string, []string, string, string) ([]beads.Bead, error) {
 			return nil, nil
@@ -177,9 +181,10 @@ func TestHookClaimSkipsAHeldInputStepAndClaimsTheNextCandidate(t *testing.T) {
 	})
 }
 
-// admitEveryWorkflowInput is an InputAdmission seam that judges nothing, for
-// a test whose candidates name workflow roots no store it drives holds.
-func admitEveryWorkflowInput(context.Context, string, []string) *readywork.InputAdmission {
+// admitEveryWorkflowInput is an InputLegs seam that opens no store, so every
+// workflow input reads absent and is admitted, for a test whose candidates
+// name workflow roots no store it drives holds.
+func admitEveryWorkflowInput(context.Context, string, []string) []readywork.Leg {
 	return nil
 }
 
@@ -202,8 +207,8 @@ func TestHookClaimReportsAnInputAdmissionReadErrorNotNoWork(t *testing.T) {
 			var claimed []string
 			ops := w.hookOps(t, []beads.Bead{step}, &claimed)
 			down := true
-			ops.InputAdmission = func(context.Context, string, []string) *readywork.InputAdmission {
-				return readywork.NewInputAdmission([]readywork.Leg{{Label: "work", Store: getFailingStore{Store: w.store, fail: &down}}}, time.Now)
+			ops.InputLegs = func(context.Context, string, []string) []readywork.Leg {
+				return []readywork.Leg{{Label: "work", Store: getFailingStore{Store: w.store, fail: &down}}}
 			}
 			var stdout, stderr bytes.Buffer
 			doHookClaim("query", "/rig", opts, ops, &stdout, &stderr)

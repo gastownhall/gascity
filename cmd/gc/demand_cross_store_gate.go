@@ -125,6 +125,38 @@ func admitInputRows(admission *readywork.InputAdmission, rows []beads.Bead, read
 	}
 }
 
+// recordInputHoldsWithin records admission's judgment of the workflows of
+// rows (readywork.InputAdmission.Record) for the v2 pass, bounded by deadline
+// as the cross-store gate is (gateReadyRows). A judgment that outlives it, or
+// panics, records no holds and reports a partial result: the pass then keeps
+// every row as judged by no one, so a stalled input-chain read never holds a
+// leg's recording back and demand is never under-counted from it, as the
+// legacy pass keeps its snapshot (admitInputRows).
+func recordInputHoldsWithin(admission *readywork.InputAdmission, rows []beads.Bead, deadline time.Duration) (readywork.InputHolds, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), deadline)
+	defer cancel()
+	type recorded struct {
+		holds readywork.InputHolds
+		err   error
+	}
+	done := make(chan recorded, 1)
+	go func() {
+		holds, err := guardedRead(func() (readywork.InputHolds, error) { return admission.Record(ctx, rows), nil })
+		done <- recorded{holds, err}
+	}()
+	var judgeErr error
+	select {
+	case r := <-done:
+		if r.err == nil {
+			return r.holds, nil
+		}
+		judgeErr = r.err
+	case <-ctx.Done():
+		judgeErr = fmt.Errorf("%w (%s)", errCrossStoreGateDeadline, deadline)
+	}
+	return readywork.InputHolds{}, &beads.PartialResultError{Op: "controller ready demand input admission", Err: judgeErr}
+}
+
 // crossStoreGateLeg returns the index of the gate leg that is store, compared
 // behind the bead-policy front door (demandLabelKey), or -1.
 func crossStoreGateLeg(legs []readywork.Leg, store beads.Store) int {

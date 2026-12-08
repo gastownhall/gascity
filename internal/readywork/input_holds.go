@@ -35,10 +35,10 @@ type InputHeldRoot struct {
 	Tail    map[string]bool
 }
 
-// Record judges the workflow of every open, non-control row in rows, once per
-// workflow, and returns the judgment as InputHolds. A withheld workflow's
-// teardown tail is read with it. A failed judgment is recorded against its
-// workflow, never folded into a verdict.
+// Record judges the workflow of every row in rows that InputAdmission.Judge
+// would read for (judgedRootID), once per workflow, and returns the judgment
+// as InputHolds. A withheld workflow's teardown tail is read with it. A failed
+// judgment is recorded against its workflow, never folded into a verdict.
 func (a *InputAdmission) Record(ctx context.Context, rows []beads.Bead) InputHolds {
 	var holds InputHolds
 	for _, row := range rows {
@@ -75,11 +75,12 @@ func (a *InputAdmission) Record(ctx context.Context, rows []beads.Bead) InputHol
 }
 
 // Judge applies the recorded judgment to row as InputAdmission.Judge would:
-// only an open, non-control row of a workflow is judged, and a teardown-tail
-// member of a withheld workflow is admitted. A row whose workflow the
-// recording did not judge is ErrInputUnjudged, and one whose judgment failed
-// is that failure; both carry the admitting verdict, so the caller's own error
-// policy decides what they mean.
+// only a row Judge reads for is judged (judgedRootID: an explicit teardown row
+// is admitted without a lookup, whatever the recording holds for its
+// workflow), and a teardown-tail member of a withheld workflow is admitted. A
+// row whose workflow the recording did not judge is ErrInputUnjudged, and one
+// whose judgment failed is that failure; both carry the admitting verdict, so
+// the caller's own error policy decides what they mean.
 func (h InputHolds) Judge(row beads.Bead) (InputVerdict, error) {
 	rootID := judgedRootID(row)
 	if rootID == "" {
@@ -87,7 +88,7 @@ func (h InputHolds) Judge(row beads.Bead) (InputVerdict, error) {
 	}
 	admit := InputVerdict{RootID: rootID}
 	if held, ok := h.Held[rootID]; ok {
-		if row.Metadata[beadmeta.ScopeRoleMetadataKey] == beadmeta.ScopeRoleTeardown || held.Tail[row.ID] {
+		if held.Tail[row.ID] {
 			return admit, nil
 		}
 		return held.Verdict, nil
@@ -110,9 +111,13 @@ func (h InputHolds) judged(rootID string) bool {
 
 // judgedRootID is the workflow root whose input judges row, or "" for a row
 // InputAdmission admits without a read: one that is not open, not part of a
-// workflow, or of a control kind.
+// workflow, of a control kind, or explicitly marked teardown
+// (gc.scope_role=teardown). A teardown row is admitted under any input, so
+// its verdict needs no read, and an input store that cannot be read never
+// stalls the cleanup the exemption exists to keep moving.
 func judgedRootID(row beads.Bead) string {
-	if row.Status != "open" || beadmeta.IsControlKind(row.Metadata[beadmeta.KindMetadataKey]) {
+	if row.Status != "open" || beadmeta.IsControlKind(row.Metadata[beadmeta.KindMetadataKey]) ||
+		row.Metadata[beadmeta.ScopeRoleMetadataKey] == beadmeta.ScopeRoleTeardown {
 		return ""
 	}
 	return WorkflowRootID(row)

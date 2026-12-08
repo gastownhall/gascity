@@ -21,8 +21,16 @@ import (
 // has nowhere to say "this is short". Carrying it keeps that escalation visible
 // at the point it happens.
 type Leg struct {
-	Label   string
-	Store   beads.Store
+	Label string
+	Store beads.Store
+	// Reader, when set, is how InputAdmission reads the leg in place of Store:
+	// Store as a planned federation reads it (storeref.TypedLeg.Reader). The
+	// admission looks every link of a workflow's input chain up in every leg,
+	// and the chain crosses classes (a graph root names a work convoy); a
+	// planned federation's reader declares each such read to the split-strict
+	// gate as a residence probe, where a read through a class handle is a
+	// misroute. Nothing else reads it.
+	Reader  beads.StoreReader
 	OnError storeref.ErrPolicy
 	// ClassBinding marks a relocated coordination-class binding. It is the one
 	// leg whose rows can also live in an earlier leg: `gc storage migrate`
@@ -37,6 +45,15 @@ type Leg struct {
 	// That holds only while no work leg's prefix shadows a reserved one
 	// (pushdown.go, Co-resident ids).
 	ReservedPrefixes []string
+}
+
+// admissionReader is what InputAdmission reads the leg through: Reader when
+// set, else Store.
+func (l Leg) admissionReader() beads.StoreReader {
+	if l.Reader != nil {
+		return l.Reader
+	}
+	return l.Store
 }
 
 // LegFanOut bounds how many legs are read at once.
@@ -72,11 +89,19 @@ func Read(legs []Leg, q Query) ([]ReadyBead, error) {
 // caller that must stop those too hands in stores bound to ctx (the supervisor
 // binds every leg to its request, cmd/gc ready_work_api.go).
 func ReadContext(ctx context.Context, legs []Leg, q Query) ([]ReadyBead, error) {
+	return ReadContextAdmittedBy(ctx, legs, q, nil)
+}
+
+// ReadContextAdmittedBy is ReadContext judging each row's workflow input with
+// admission, a judge over legs whose memo the caller keeps
+// (InputAdmission.Over), so a workflow the caller has already judged is not
+// read again. A nil admission is a judge of the read's own.
+func ReadContextAdmittedBy(ctx context.Context, legs []Leg, q Query, admission *InputAdmission) ([]ReadyBead, error) {
 	c, err := compile(q)
 	if err != nil {
 		return nil, err
 	}
-	return readCompiled(ctx, legs, c, false)
+	return readCompiled(ctx, legs, c, false, admission)
 }
 
 // ReadUntilUnblocked is ReadContext for an in_progress answer ended at its first
@@ -101,7 +126,7 @@ func ReadUntilUnblocked(ctx context.Context, legs []Leg, q Query) ([]ReadyBead, 
 	if err != nil {
 		return nil, err
 	}
-	return readCompiled(ctx, legs, c, true)
+	return readCompiled(ctx, legs, c, true, nil)
 }
 
 // ValidateUntilUnblocked reports whether q is a query ReadUntilUnblocked can
@@ -138,10 +163,13 @@ func CutUntilUnblocked(rows []ReadyBead) []ReadyBead {
 }
 
 // readCompiled answers the compiled query c over legs, ending an in_progress
-// answer at its first unblocked row when untilUnblocked is set.
-func readCompiled(ctx context.Context, legs []Leg, c compiled, untilUnblocked bool) ([]ReadyBead, error) {
+// answer at its first unblocked row when untilUnblocked is set, and judging
+// workflow input with admission, or with a judge of its own when nil.
+func readCompiled(ctx context.Context, legs []Leg, c compiled, untilUnblocked bool, admission *InputAdmission) ([]ReadyBead, error) {
 	cs := newCrossStore(legs)
-	admission := NewInputAdmission(legs, time.Now)
+	if admission == nil {
+		admission = NewInputAdmission(legs, time.Now)
+	}
 	items, owners, err := readCandidates(ctx, legs, c, cs, admission)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, ctxErr

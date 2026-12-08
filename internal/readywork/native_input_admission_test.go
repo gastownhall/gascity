@@ -2,8 +2,10 @@ package readywork
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -442,6 +444,72 @@ func TestInputAdmissionExemptsControlAndTeardownRows(t *testing.T) {
 	})
 }
 
+// errInputStoreDown is readFailingStore's failure.
+var errInputStoreDown = errors.New("input store unreachable")
+
+// readFailingStore fails every read by id, listing and edge read, as a store
+// that cannot be reached does.
+type readFailingStore struct{ beads.Store }
+
+func (readFailingStore) Get(string) (beads.Bead, error) { return beads.Bead{}, errInputStoreDown }
+
+func (readFailingStore) List(beads.ListQuery) ([]beads.Bead, error) { return nil, errInputStoreDown }
+
+func (readFailingStore) DepList(string, string) ([]beads.Dep, error) { return nil, errInputStoreDown }
+
+// TestInputAdmissionAdmitsAnExplicitTeardownRowItCannotReadFor (#9666
+// review): a row explicitly marked teardown (gc.scope_role=teardown) is
+// admitted under any input, so it is admitted without a read, as a
+// control-kind row is. Here the work store, which holds the workflow's input
+// on a split city (and every row on an unsplit one), cannot be read: an
+// ordinary step of the workflow fails its judgment, and the teardown row is
+// still admitted, judged live and from a recording.
+func TestInputAdmissionAdmitsAnExplicitTeardownRowItCannotReadFor(t *testing.T) {
+	ctx := context.Background()
+	forEachCity(t, func(t *testing.T, split bool) {
+		f, _ := newInputFixture(t, split, beads.Bead{Title: "input", Labels: []string{beadmeta.HoldExternalLabel}})
+		teardown := f.addStep(t, map[string]string{beadmeta.ScopeRoleMetadataKey: beadmeta.ScopeRoleTeardown})
+		legs := slices.Clone(f.legs)
+		legs[0].Store = readFailingStore{Store: f.work}
+
+		live := NewInputAdmission(legs, time.Now)
+		if v, err := live.Judge(ctx, f.step); !errors.Is(err, errInputStoreDown) {
+			t.Fatalf("Judge(ordinary step) = %+v, %v; want the input read's failure", v, err)
+		}
+		if v, err := live.Judge(ctx, teardown); err != nil || v.Withheld {
+			t.Fatalf("Judge(explicit teardown row) = %+v, %v; want admitted without a read", v, err)
+		}
+
+		holds := NewInputAdmission(legs, time.Now).Record(ctx, []beads.Bead{f.step, teardown})
+		if _, errored := holds.Errored[f.root.ID]; !errored {
+			t.Fatalf("Record = %+v; want workflow %s's failed judgment recorded", holds, f.root.ID)
+		}
+		if v, err := holds.Judge(f.step); err == nil {
+			t.Fatalf("recorded Judge(ordinary step) = %+v; want its workflow's failed judgment", v)
+		}
+		if v, err := holds.Judge(teardown); err != nil || v.Withheld {
+			t.Fatalf("recorded Judge(explicit teardown row) = %+v, %v; want admitted whatever the recording holds", v, err)
+		}
+	})
+}
+
+// TestInputAdmissionReadsALegThroughItsReader pins Leg.Reader: the admission
+// reads a leg through its Reader, a planned federation's leg over the same
+// store, and never through its Store, which here cannot be read at all.
+func TestInputAdmissionReadsALegThroughItsReader(t *testing.T) {
+	ctx := context.Background()
+	f, members := newInputFixture(t, false, beads.Bead{Title: "input", Labels: []string{beadmeta.HoldExternalLabel}})
+	reader := &getCountingStore{Store: f.work}
+	legs := []Leg{{Label: "city", Store: readFailingStore{Store: f.work}, Reader: reader}}
+	v, err := NewInputAdmission(legs, time.Now).Judge(ctx, f.step)
+	if err != nil || !v.Withheld || v.MemberID != members[0].ID {
+		t.Fatalf("Judge(step) over a leg read through its Reader = %+v, %v; want withheld by %s", v, err, members[0].ID)
+	}
+	if reader.gets.Load() == 0 {
+		t.Fatal("the admission read nothing through the leg's Reader")
+	}
+}
+
 // TestBoundedReadCountsOnlyAdmittedRowsTowardItsLimit pins AC-4 on every city:
 // a bounded ready read whose leg cut lands on input-withheld steps widens its
 // cut instead of answering short, so the admissible row behind them is served.
@@ -489,4 +557,293 @@ func TestInputAdmissionAdmitsAnOpenOrInProgressInput(t *testing.T) {
 			t.Fatalf("ready = %v leaves out step %s, whose input is open or in_progress", got, f.step.ID)
 		}
 	})
+}
+
+// TestInputAdmissionJudgesLegacyChildMembers pins the parent-child form of
+// input membership: convoy.MembersThrough lists a convoy's legacy children
+// beside its tracked members, and a legacy child that carries a dispatch hold
+// or waits on an unreleased prerequisite withholds the step as a tracked
+// member would. A closed legacy child places no hold.
+func TestInputAdmissionJudgesLegacyChildMembers(t *testing.T) {
+	forEachCity(t, func(t *testing.T, split bool) {
+		legacyChild := func(t *testing.T, f inputFixture, labels ...string) beads.Bead {
+			t.Helper()
+			return mustCreate(t, f.work, beads.Bead{Title: "legacy input", Type: "task", ParentID: f.convoy.ID, Labels: labels})
+		}
+		t.Run("dispatch hold", func(t *testing.T) {
+			f, _ := newInputFixture(t, split)
+			child := legacyChild(t, f, beadmeta.HoldExternalLabel)
+			if v := judgeStep(t, f, time.Now()); !v.Withheld || v.Reason != InputHoldDispatch || v.MemberID != child.ID {
+				t.Fatalf("Judge(step) = %+v; want withheld by legacy child %s's dispatch hold", v, child.ID)
+			}
+			if got := readIDs(t, f.legs, Query{}); slices.Contains(got, f.step.ID) {
+				t.Fatalf("ready = %v serves step %s although legacy input %s carries %s", got, f.step.ID, child.ID, beadmeta.HoldExternalLabel)
+			}
+		})
+		t.Run("unreleased prerequisite", func(t *testing.T) {
+			f, _ := newInputFixture(t, split)
+			child := legacyChild(t, f)
+			prereq := mustCreate(t, f.work, beads.Bead{Title: "prerequisite", Type: "task"})
+			if err := f.work.DepAdd(child.ID, prereq.ID, "blocks"); err != nil {
+				t.Fatalf("adding prerequisite: %v", err)
+			}
+			if v := judgeStep(t, f, time.Now()); !v.Withheld || v.Reason != InputHoldPrerequisite || v.MemberID != child.ID || v.BlockerID != prereq.ID {
+				t.Fatalf("Judge(step) = %+v; want withheld by legacy child %s's prerequisite %s", v, child.ID, prereq.ID)
+			}
+		})
+		t.Run("closed", func(t *testing.T) {
+			f, _ := newInputFixture(t, split)
+			child := legacyChild(t, f, beadmeta.HoldExternalLabel)
+			closeBead(t, f.work, child.ID)
+			if v := judgeStep(t, f, time.Now()); v.Withheld {
+				t.Fatalf("Judge(step) = %+v; a closed legacy child places no hold", v)
+			}
+		})
+	})
+}
+
+// TestInputAdmissionReleasesEdgesWithinTheInput pins that an edge between two
+// members of one input convoy is the workflow's own order to run, not its
+// prerequisite: a convoy-level workflow (a step ahead of a drain over an
+// ordered convoy) is admitted while the later member waits on the earlier,
+// which may be the step's own work to close. A per-member workflow, whose unit
+// convoy names only the later member, still waits on the edge, and an edge out
+// of the input still withholds the convoy-level workflow.
+func TestInputAdmissionReleasesEdgesWithinTheInput(t *testing.T) {
+	forEachCity(t, func(t *testing.T, split bool) {
+		f, members := newInputFixture(t, split, beads.Bead{Title: "first"}, beads.Bead{Title: "second"})
+		first, second := members[0], members[1]
+		if err := f.work.DepAdd(second.ID, first.ID, "blocks"); err != nil {
+			t.Fatalf("ordering the input: %v", err)
+		}
+		if v := judgeStep(t, f, time.Now()); v.Withheld {
+			t.Fatalf("Judge(convoy-level step) = %+v; an edge between two input members must not withhold the workflow over both", v)
+		}
+		if got := readIDs(t, f.legs, Query{}); !slices.Contains(got, f.step.ID) {
+			t.Fatalf("ready = %v leaves out convoy-level step %s over an ordered input", got, f.step.ID)
+		}
+
+		unit := mustCreate(t, f.work, beads.Bead{Title: "unit convoy", Type: "convoy"})
+		if err := f.work.DepAdd(unit.ID, second.ID, "tracks"); err != nil {
+			t.Fatalf("unit convoy tracks %s: %v", second.ID, err)
+		}
+		itemRoot := mustCreate(t, f.graph, beads.Bead{Title: "item root", Type: "task", Metadata: map[string]string{
+			beadmeta.InputConvoyIDMetadataKey: unit.ID,
+			beadmeta.KindMetadataKey:          beadmeta.KindWorkflow,
+		}})
+		itemStep := mustCreate(t, f.graph, beads.Bead{Title: "item step", Type: "task", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: itemRoot.ID}})
+		v, err := NewInputAdmission(f.legs, time.Now).Judge(context.Background(), itemStep)
+		if err != nil {
+			t.Fatalf("Judge(item step): %v", err)
+		}
+		if !v.Withheld || v.Reason != InputHoldPrerequisite || v.MemberID != second.ID || v.BlockerID != first.ID {
+			t.Fatalf("Judge(item step of %s) = %+v; want withheld by its prerequisite %s, which its unit convoy does not name", second.ID, v, first.ID)
+		}
+
+		outside := mustCreate(t, f.work, beads.Bead{Title: "outside prerequisite", Type: "task"})
+		if err := f.work.DepAdd(first.ID, outside.ID, "blocks"); err != nil {
+			t.Fatalf("adding an outside prerequisite: %v", err)
+		}
+		if v := judgeStep(t, f, time.Now()); !v.Withheld || v.Reason != InputHoldPrerequisite || v.MemberID != first.ID || v.BlockerID != outside.ID {
+			t.Fatalf("Judge(convoy-level step) = %+v; want withheld by %s's prerequisite %s outside the input", v, first.ID, outside.ID)
+		}
+	})
+}
+
+// TestInputAdmissionJudgesADuplicatedRootByItsCopies pins the root of a
+// workflow two stores hold, as a migration's copy of a workflow tree does
+// before its clear. When no copy names an input convoy, the workflow has no
+// input and its steps are admitted, a step carrying gc.step_id included. When
+// a copy names one, the root is ambiguous: its steps are withheld, a step
+// carrying gc.step_id included, without failing the judgment or the ready read
+// it serves; Record records the hold, not an error; and an explicit teardown
+// row is still admitted.
+func TestInputAdmissionJudgesADuplicatedRootByItsCopies(t *testing.T) {
+	ctx := context.Background()
+	duplicate := func(t *testing.T, root beads.Bead) beads.Store {
+		t.Helper()
+		other := beads.NewMemStore()
+		other.HonorExplicitIDs = true
+		if dup := mustCreate(t, other, beads.Bead{ID: root.ID, Title: "root copy", Type: "task", Metadata: root.Metadata}); dup.ID != root.ID {
+			t.Fatalf("fixture: root copy minted %s, want %s", dup.ID, root.ID)
+		}
+		return other
+	}
+	t.Run("no copy names an input", func(t *testing.T) {
+		home := beads.NewMemStore()
+		root := mustCreate(t, home, beads.Bead{Title: "root", Type: "task", Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow}})
+		step := mustCreate(t, home, beads.Bead{Title: "step", Type: "task", Metadata: map[string]string{
+			beadmeta.RootBeadIDMetadataKey: root.ID,
+			beadmeta.StepIDMetadataKey:     "work",
+		}})
+		legs := []Leg{testLeg("city", home), testLeg("rig", duplicate(t, root))}
+		v, err := NewInputAdmission(legs, time.Now).Judge(ctx, step)
+		if err != nil || v.Withheld {
+			t.Fatalf("Judge(step of a twin root with no input) = %+v, %v; want admitted", v, err)
+		}
+		if got := readIDs(t, legs, Query{}); !slices.Contains(got, step.ID) {
+			t.Fatalf("ready = %v leaves out %s, whose twin root names no input", got, step.ID)
+		}
+	})
+	t.Run("a copy names an input", func(t *testing.T) {
+		f, _ := newInputFixture(t, false, beads.Bead{Title: "input"})
+		step := f.addStep(t, map[string]string{beadmeta.StepIDMetadataKey: "work"})
+		teardown := f.addStep(t, map[string]string{
+			beadmeta.StepIDMetadataKey:    "cleanup",
+			beadmeta.ScopeRoleMetadataKey: beadmeta.ScopeRoleTeardown,
+		})
+		legs := []Leg{f.legs[0], testLeg("rig", duplicate(t, f.root))}
+		admission := NewInputAdmission(legs, time.Now)
+		v, err := admission.Judge(ctx, step)
+		if err != nil {
+			t.Fatalf("Judge(step of an ambiguous root): %v; want a withheld verdict, not an error", err)
+		}
+		if !v.Withheld || v.Reason != InputHoldAmbiguous || v.MemberID != "" {
+			t.Fatalf("Judge(step of an ambiguous root) = %+v; want withheld ambiguous on the root", v)
+		}
+		if v, err := admission.Judge(ctx, teardown); err != nil || v.Withheld {
+			t.Fatalf("Judge(teardown row of an ambiguous root) = %+v, %v; want admitted", v, err)
+		}
+		holds := NewInputAdmission(legs, time.Now).Record(ctx, []beads.Bead{step, teardown})
+		if cause, errored := holds.Errored[f.root.ID]; errored {
+			t.Fatalf("Record errored on the ambiguous root: %s; want it recorded held", cause)
+		}
+		if held := holds.Held[f.root.ID]; held.Verdict.Reason != InputHoldAmbiguous {
+			t.Fatalf("Record held %+v for root %s; want it held ambiguous", held, f.root.ID)
+		}
+		if v, err := holds.Judge(step); err != nil || !v.Withheld {
+			t.Fatalf("recorded Judge(step) = %+v, %v; want withheld", v, err)
+		}
+		if v, err := holds.Judge(teardown); err != nil || v.Withheld {
+			t.Fatalf("recorded Judge(teardown row) = %+v, %v; want admitted", v, err)
+		}
+		got := readIDs(t, legs, Query{})
+		if slices.Contains(got, step.ID) || !slices.Contains(got, teardown.ID) {
+			t.Fatalf("ready = %v; want teardown row %s served and step %s withheld", got, teardown.ID, step.ID)
+		}
+	})
+}
+
+// getCountingStore counts the reads by id it serves.
+type getCountingStore struct {
+	beads.Store
+	gets atomic.Int32
+}
+
+func (s *getCountingStore) Get(id string) (beads.Bead, error) {
+	s.gets.Add(1)
+	return s.Store.Get(id)
+}
+
+// TestInputAdmissionOverSharesItsMemo pins Over: a judge that reads fresh
+// legs answers a root its parent already judged from the shared memo, reading
+// nothing, and its own judgments are the parent's.
+func TestInputAdmissionOverSharesItsMemo(t *testing.T) {
+	ctx := context.Background()
+	f, members := newInputFixture(t, false, beads.Bead{Title: "input", Labels: []string{beadmeta.HoldExternalLabel}})
+	parent := NewInputAdmission(f.legs, time.Now)
+	want, err := parent.Judge(ctx, f.step)
+	if err != nil || !want.Withheld || want.MemberID != members[0].ID {
+		t.Fatalf("parent Judge(step) = %+v, %v; want withheld by %s", want, err, members[0].ID)
+	}
+	counted := &getCountingStore{Store: f.work}
+	child := parent.Over([]Leg{testLeg("city", counted)})
+	if got, err := child.Judge(ctx, f.step); err != nil || got != want {
+		t.Fatalf("Over Judge(step) = %+v, %v; want the parent's %+v", got, err, want)
+	}
+	if n := counted.gets.Load(); n != 0 {
+		t.Fatalf("Over read %d beads for a root its parent judged; want none", n)
+	}
+
+	// A second workflow of the same city, judged first through one sibling,
+	// is answered to the next from the memo.
+	input := mustCreate(t, f.work, beads.Bead{Title: "other input", Type: "task"})
+	cv := mustCreate(t, f.work, beads.Bead{Title: "other convoy", Type: "convoy"})
+	if err := f.work.DepAdd(cv.ID, input.ID, "tracks"); err != nil {
+		t.Fatalf("convoy tracks %s: %v", input.ID, err)
+	}
+	root := mustCreate(t, f.work, beads.Bead{Title: "other root", Type: "task", Metadata: map[string]string{beadmeta.InputConvoyIDMetadataKey: cv.ID}})
+	step := mustCreate(t, f.work, beads.Bead{Title: "other step", Type: "task", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: root.ID}})
+	first := &getCountingStore{Store: f.work}
+	judged, err := parent.Over([]Leg{testLeg("city", first)}).Judge(ctx, step)
+	if err != nil || judged.Withheld || judged.RootID != root.ID {
+		t.Fatalf("Over Judge(other step) = %+v, %v; want admitted under root %s", judged, err, root.ID)
+	}
+	if first.gets.Load() == 0 {
+		t.Fatal("the first sibling to judge a root read nothing; the test proves no sharing")
+	}
+	reread := &getCountingStore{Store: f.work}
+	if got, err := parent.Over([]Leg{testLeg("city", reread)}).Judge(ctx, step); err != nil || got != judged {
+		t.Fatalf("second Over Judge(other step) = %+v, %v; want the shared %+v", got, err, judged)
+	}
+	if n := reread.gets.Load(); n != 0 {
+		t.Fatalf("a judge Over the parent read %d beads for a root a sibling judged; want none", n)
+	}
+	if parent.Over(nil) == nil || (*InputAdmission)(nil).Over(f.legs) != nil {
+		t.Fatal("Over: a judge must open a sibling, and nil must stay nil")
+	}
+}
+
+// TestInputVerdictNamesWhoRunsTheWorkflow (#9666 review): a verdict carries
+// the assignee and status of the workflow root the judgment read, so a claim
+// tier can tell a step of a workflow its own session runs (its anchor) from
+// fresh routed work: from the root's copy for a step, from the row itself for
+// a root that is its own workflow, and from nothing when no one copy of the
+// root was read.
+func TestInputVerdictNamesWhoRunsTheWorkflow(t *testing.T) {
+	forEachCity(t, func(t *testing.T, split bool) {
+		ctx := context.Background()
+		f, _ := newInputFixture(t, split, beads.Bead{Title: "input", Labels: []string{beadmeta.HoldExternalLabel}})
+		assignee := "worker-1"
+		if err := f.graph.Update(f.root.ID, beads.UpdateOpts{Assignee: &assignee}); err != nil {
+			t.Fatalf("assigning root %s: %v", f.root.ID, err)
+		}
+		got, err := NewInputAdmission(f.legs, time.Now).Judge(ctx, f.step)
+		if err != nil || !got.Withheld || got.RootAssignee != assignee || got.RootStatus != "in_progress" {
+			t.Fatalf("Judge(step) = %+v, %v; want withheld, naming root %s in_progress under %s", got, err, f.root.ID, assignee)
+		}
+
+		launch := mustCreate(t, f.graph, beads.Bead{Title: "launch root", Type: "task", Metadata: map[string]string{
+			beadmeta.InputConvoyIDMetadataKey: f.convoy.ID, beadmeta.KindMetadataKey: beadmeta.KindWorkflow,
+		}})
+		if got, err := NewInputAdmission(f.legs, time.Now).Judge(ctx, launch); err != nil || !got.Withheld || got.RootAssignee != "" || got.RootStatus != "open" {
+			t.Fatalf("Judge(launch root) = %+v, %v; want withheld, naming the root's own open status and no assignee", got, err)
+		}
+
+		orphan := mustCreate(t, f.graph, beads.Bead{Title: "orphan step", Type: "task", Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: "gone-1"}})
+		if got, err := NewInputAdmission(f.legs, time.Now).Judge(ctx, orphan); err != nil || got.Withheld || got.RootAssignee != "" || got.RootStatus != "" {
+			t.Fatalf("Judge(step of an absent root) = %+v, %v; want admitted, naming no root copy", got, err)
+		}
+	})
+}
+
+// errStandingRefusal is refusingStore's standing refusal.
+var errStandingRefusal = errors.New("this site serves no binding")
+
+// refusingStore is a standing storage refusal (storeref.RefusingStore): it
+// answers every read by id with its refusal.
+type refusingStore struct{ beads.Store }
+
+func (refusingStore) StorageRefusal() error { return errStandingRefusal }
+
+func (refusingStore) Get(string) (beads.Bead, error) { return beads.Bead{}, errStandingRefusal }
+
+// TestInputAdmissionReadsNoRefusingLeg pins that a leg that is a standing
+// storage refusal is not read: it answers with the city's verdict on its
+// storage, not with what it holds. The step is judged from the legs that
+// serve, withheld while its input is held and admitted once it is not, and
+// never failed by the refusal.
+func TestInputAdmissionReadsNoRefusingLeg(t *testing.T) {
+	f, members := newInputFixture(t, false, beads.Bead{Title: "input", Labels: []string{beadmeta.HoldExternalLabel}})
+	legs := append(slices.Clone(f.legs), testLeg("graph", refusingStore{Store: beads.NewMemStore()}))
+	v, err := NewInputAdmission(legs, time.Now).Judge(context.Background(), f.step)
+	if err != nil || !v.Withheld || v.MemberID != members[0].ID {
+		t.Fatalf("Judge(step) beside a refusing leg = %+v, %v; want withheld by %s", v, err, members[0].ID)
+	}
+	if err := f.work.Update(members[0].ID, beads.UpdateOpts{RemoveLabels: []string{beadmeta.HoldExternalLabel}}); err != nil {
+		t.Fatalf("releasing the hold: %v", err)
+	}
+	if got := readIDs(t, legs, Query{}); !slices.Contains(got, f.step.ID) {
+		t.Fatalf("ready = %v leaves out %s, whose released input a refusing leg cannot hold", got, f.step.ID)
+	}
 }

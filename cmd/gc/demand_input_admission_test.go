@@ -233,3 +233,75 @@ func TestControllerDemandKeepsInputErroredRowsAsPartial(t *testing.T) {
 		wantKeptPartial(t, "the recorded Ready", rows, err)
 	})
 }
+
+// TestLaneInputHoldsGiveUpAtTheGateDeadline (#9666 review): the lane judges a
+// lane-fed leg's workflow input inside that leg's demand source, and an exact
+// leg's in a source of its own. A judgment with no deadline held the leg's
+// RawOpen and Ready back from the recording until it ended, and once its last
+// recording aged past FreshFor the leg contributed no demand. The judgment is
+// bounded by the cross-store gate's deadline: at crossStoreGateDeadline it
+// records no holds and a partial error, and the pass then keeps every row, the
+// held step included, and reads the leg partial rather than under-counting.
+func TestLaneInputHoldsGiveUpAtTheGateDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		seed, deps := heldInputDemandSeed()
+		work := &hangingByIDStore{Store: beads.NewMemStoreFrom(0, seed, deps), release: make(chan struct{})}
+		var r legRecording
+		for _, b := range seed {
+			if b.ID == "gc-step" || b.ID == "gc-plain" {
+				r.ReadyAll = append(r.ReadyAll, b)
+			}
+		}
+		start := time.Now()
+		r.recordInputHolds(readywork.NewInputAdmission([]readywork.Leg{{Label: "city", Store: work}}, nil))
+		if waited := time.Since(start); waited != crossStoreGateDeadline {
+			t.Errorf("the lane's input judgment returned after %s, want the gate deadline %s", waited, crossStoreGateDeadline)
+		}
+		if !beads.IsPartialResult(r.InputHoldsErr) || !errors.Is(r.InputHoldsErr, errCrossStoreGateDeadline) {
+			t.Errorf("recorded input-holds error = %v, want a partial result naming the deadline", r.InputHoldsErr)
+		}
+		if n := len(r.InputHolds.Held) + len(r.InputHolds.Admitted) + len(r.InputHolds.Errored); n != 0 {
+			t.Errorf("a judgment cut off at its deadline recorded %d roots, want none: %+v", n, r.InputHolds)
+		}
+		close(work.release)
+	})
+
+	now := time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)
+	wantKeptPartial := func(t *testing.T, label string, rows []beads.Bead, err error) {
+		t.Helper()
+		if !beads.IsPartialResult(err) {
+			t.Errorf("%s err = %v, want a partial result", label, err)
+		}
+		wantDemandWithholds(t, label, rows, nil, "gc-step", "gc-plain")
+	}
+	t.Run("v2 lane-fed leg", func(t *testing.T) {
+		seed, deps := heldInputDemandSeed()
+		store, _ := newDemandCacheDeps(t, false, deps, seed...)
+		lane, _ := newTestBackstopLane(externalReadsEnv{Cfg: demandReadsTestConfig(), CityStore: store})
+		at(lane, now).pass(context.Background())
+		rec := lane.recording()
+		key := keyOf(sourceDemand, store)
+		src := rec.Sources[key]
+		src.Leg.InputHolds = readywork.InputHolds{}
+		src.Leg.InputHoldsErr = &beads.PartialResultError{Op: "test", Err: errCrossStoreGateDeadline}
+		rec.Sources[key] = src
+		rows, err := newV2DemandReads(now, rec).ReadyAll(store)
+		wantKeptPartial(t, "the lane-fed leg's Ready", rows, err)
+	})
+	t.Run("v2 exact leg", func(t *testing.T) {
+		seed, deps := heldInputDemandSeed()
+		store, _ := newDemandCacheDeps(t, true, deps, seed...)
+		lane, _ := newTestBackstopLane(externalReadsEnv{Cfg: demandReadsTestConfig(), CityStore: store})
+		at(lane, now).pass(context.Background())
+		rec := lane.recording()
+		key := keyOf(sourceInputHolds, store)
+		src, ok := rec.Sources[key]
+		if !ok {
+			t.Fatalf("the lane recorded no input-holds source for the exact leg: %v", rec.Sources)
+		}
+		src.InputHolds, src.Err = readywork.InputHolds{}, errSourceTimeout
+		rec.Sources[key] = src
+		rows, err := newV2DemandReads(now, rec).ReadyAll(store)
+		wantKeptPartial(t, "the exact leg's Ready", rows, err)
+	})
+}
