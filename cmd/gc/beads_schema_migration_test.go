@@ -498,9 +498,11 @@ CLI for them).
      BD_ALLOW_MIGRATE, and migrate every store listed before starting the city.
   4. gc start /srv/city
 
-To stay on bd 1.3.x instead: run ` + "`bd dolt stop`" + ` with bd 1.4 in each store's
-directory first, then install bd 1.3.4 (a bd 1.3 cannot replace a proxy that bd
-1.4 started; it times out after 15s).
+To stay on bd 1.3.x instead: do not run bd 1.4, or gc start with bd 1.4
+installed, against this city at all. bd 1.3.x may refuse a store that any bd
+1.4.x has opened, this check included. If that has happened: run ` + "`bd dolt stop`" + `
+with bd 1.4 in each store's directory, install bd 1.3.4, and restore each store
+from a backup taken before bd 1.4 first ran.
 `
 
 func TestRenderMigrationGuidanceGolden(t *testing.T) {
