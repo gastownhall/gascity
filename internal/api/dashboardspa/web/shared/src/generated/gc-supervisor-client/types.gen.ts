@@ -471,6 +471,7 @@ export type BeadsSchemaMigrationPendingPayload = {
     binary_schema: number;
     command: string;
     db_schema: number;
+    scope: string;
 };
 
 /**

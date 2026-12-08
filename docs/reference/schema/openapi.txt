@@ -1343,11 +1343,15 @@
           "db_schema": {
             "format": "int64",
             "type": "integer"
+          },
+          "scope": {
+            "type": "string"
           }
         },
         "required": [
           "db_schema",
           "binary_schema",
+          "scope",
           "command"
         ],
         "type": "object"
