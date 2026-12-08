@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -372,4 +373,77 @@ func setStatusProviderTimeoutWarningForTest(t *testing.T, warn func()) {
 	orig := statusProviderTimeoutWarning
 	t.Cleanup(func() { statusProviderTimeoutWarning = orig })
 	statusProviderTimeoutWarning = warn
+}
+
+func (c *countingStatusProvider) total() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, v := range c.calls {
+		n += v
+	}
+	return n
+}
+
+func (c *countingStatusProvider) Peek(string, int) (string, error) {
+	c.enter("Peek")
+	return "output", c.err
+}
+
+func setStatusPassTimeoutForTest(t *testing.T, d time.Duration) {
+	t.Helper()
+	orig := statusPassTimeout
+	t.Cleanup(func() { statusPassTimeout = orig })
+	statusPassTimeout = d
+}
+
+func TestStatusProviderPassBudgetBoundsHungRuntime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		setStatusProviderCallTimeoutForTest(t, 20*time.Millisecond)
+		setStatusPassTimeoutForTest(t, 60*time.Millisecond)
+		setStatusProviderTimeoutWarningForTest(t, func() {})
+
+		base := newCountingStatusProvider()
+		sp := newBoundedStatusProvider(base)
+		if got, err := sp.GetMeta("w", "k"); got != "w=k" || err != nil {
+			t.Fatalf("GetMeta before the stall = (%q, %v), want (\"w=k\", nil)", got, err)
+		}
+
+		gate := make(chan struct{})
+		defer close(gate)
+		base.gate = gate
+		if sp.IsRunning("a") {
+			t.Fatal("hung IsRunning = true, want fallback false")
+		}
+		time.Sleep(80 * time.Millisecond)
+
+		entered := base.total()
+		start := time.Now()
+		for i := 0; i < 50; i++ {
+			if sp.IsRunning(fmt.Sprintf("s%d", i)) {
+				t.Fatalf("IsRunning(s%d) = true after the pass budget, want fallback false", i)
+			}
+		}
+		if sp.IsRunning("a") {
+			t.Fatal("in-flight IsRunning(a) = true after the pass budget, want fallback false")
+		}
+		if got, err := runtime.ObserveLivenessWithError(sp, "b", nil); got != (runtime.Liveness{}) || !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+			t.Fatalf("ObserveLivenessWithError after the pass budget = (%+v, %v), want (zero, runtime unavailable)", got, err)
+		}
+		if got, err := sp.Peek("b", 10); got != "" || err != nil {
+			t.Fatalf("Peek after the pass budget = (%q, %v), want fallback (\"\", nil)", got, err)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("probes after the pass budget waited %s, want none", elapsed)
+		}
+		if got := base.total(); got != entered {
+			t.Fatalf("base entries after the pass budget = %d, want %d: no new runtime calls", got, entered)
+		}
+		if !statusProviderPartial(sp) {
+			t.Fatal("pass not partial after the pass budget was spent")
+		}
+		if got, err := sp.GetMeta("w", "k"); got != "w=k" || err != nil {
+			t.Fatalf("GetMeta after the stall = (%q, %v), want the answer obtained before it", got, err)
+		}
+	})
 }
