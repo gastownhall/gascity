@@ -16,6 +16,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -54,6 +55,24 @@ func provisionWorkspace(t *testing.T, root string) {
 	}
 }
 
+// useLinkedSeriesBD puts first on PATH a bd that reports the linked beads
+// library's own release series: the bd of a host that serves a city from a
+// workspace. The binding reads `bd version` before it opens a workspace and
+// refuses a bd that cannot report one, and the bd that testscript.Main puts
+// first on this package's PATH answers no `version`.
+func useLinkedSeriesBD(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	version := strings.TrimPrefix(beads.PinnedLibraryVersion, "v")
+	script := "#!/bin/sh\n" +
+		`[ "$1" = version ] || { echo "stand-in bd answers only version, got: $*" >&2; exit 1; }` + "\n" +
+		"echo 'bd version " + version + " (gascity integration test)'\n"
+	if err := os.WriteFile(filepath.Join(dir, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatalf("writing the stand-in bd: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
 // TestStorageGateServesACityFromItsBeadsWorkspace is the whole claim this
 // provider exists for: a city that names a workspace boots, its infrastructure
 // classes route to that workspace, and a bead written through a routed class
@@ -70,6 +89,7 @@ func TestStorageGateServesACityFromItsBeadsWorkspace(t *testing.T) {
 		t.Fatalf("resolving the workspace root: %v", err)
 	}
 	provisionWorkspace(t, root)
+	useLinkedSeriesBD(t)
 
 	var stderr bytes.Buffer
 	routes, err := storageBootGate(cityPath, workspaceSplitConfig("infra"), "gc start", nil, &stderr)

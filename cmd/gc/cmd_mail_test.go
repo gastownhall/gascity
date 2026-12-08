@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1617,10 +1618,12 @@ func TestCmdMailInbox_NormalizesCanonicalManagedProviderEnvAndReadsInbox(t *test
 	// Native-store preflight treats an unreachable `bd context` as an optional
 	// cross-check when the real database identity matches. Keep that edge strict
 	// and fast so this test does not inherit or migrate with an ambient bd binary.
+	// The bd reads see no bd installed: the one bd failure the native-store
+	// promotion accepts.
 	originalRunner := beadsExecCommandRunnerWithEnv
 	beadsExecCommandRunnerWithEnv = func(map[string]string) beads.CommandRunner {
 		return func(string, string, ...string) ([]byte, error) {
-			return nil, errors.New("bd context unavailable in direct-Dolt fixture")
+			return nil, &exec.Error{Name: "bd", Err: exec.ErrNotFound}
 		}
 	}
 	t.Cleanup(func() { beadsExecCommandRunnerWithEnv = originalRunner })

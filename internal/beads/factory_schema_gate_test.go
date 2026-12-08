@@ -86,7 +86,7 @@ func TestOpenStoreAtForCityIgnoreSchemaSkewFalseyValuesDoNotRefuse(t *testing.T)
 
 // A store migrated past the linked library (v74 under a v66 library) makes the
 // native open fail with the library's SchemaSkewError. That is an expected,
-// named fallback, logged at Info rather than a WARN on every open.
+// named fallback, logged at Debug rather than a WARN on every open.
 func TestOpenStoreAtForCitySchemaSkewOpenErrorUsesSchemaSkewGate(t *testing.T) {
 	t.Setenv(nativeForceFallbackEnv, "")
 	t.Setenv(BDIgnoreSchemaSkewEnv, "")
@@ -96,7 +96,7 @@ func TestOpenStoreAtForCitySchemaSkewOpenErrorUsesSchemaSkewGate(t *testing.T) {
 	result, err := OpenStoreAtForCity(context.Background(), StoreOpenOptions{
 		ScopeRoot:        "/city",
 		Provider:         "bd",
-		Logger:           slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})),
+		Logger:           slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		PreflightChecker: factoryPreflightChecker("/city", factoryPreflightDoltMetadata(), contract.PreflightBDContext{Backend: "dolt", DoltMode: "server"}),
 		OpenBdStore:      func() (Store, error) { return bd, nil },
 		OpenNativeStore: func() (Store, error) {
@@ -115,8 +115,10 @@ func TestOpenStoreAtForCitySchemaSkewOpenErrorUsesSchemaSkewGate(t *testing.T) {
 	if !result.Diagnostic.ExpectedFallback {
 		t.Fatal("ExpectedFallback = false, want true for a schema-skew fallback")
 	}
-	if !strings.Contains(logs.String(), "level=INFO") || strings.Contains(logs.String(), "level=WARN") {
-		t.Fatalf("schema_skew fallback should log at INFO, got: %q", logs.String())
+	got := logs.String()
+	if !strings.Contains(got, "level=DEBUG") || !strings.Contains(got, nativeExpectedFallbackMessage) ||
+		strings.Contains(got, "level=INFO") || strings.Contains(got, "level=WARN") {
+		t.Fatalf("schema_skew fallback should log %s at DEBUG only, got: %q", nativeExpectedFallbackMessage, got)
 	}
 }
 
@@ -169,8 +171,10 @@ func TestOpenStoreAtForCityBDSeriesFailIsExpectedFallbackWithoutNativeOpen(t *te
 	if !result.Diagnostic.ExpectedFallback {
 		t.Fatal("ExpectedFallback = false, want true for a bd_series FAIL")
 	}
-	if strings.Contains(logs.String(), "level=WARN") {
-		t.Fatalf("an expected bd_series fallback should not WARN, got: %q", logs.String())
+	// One-shot gc commands log at Info and above: an expected fallback prints
+	// nothing there.
+	if got := logs.String(); strings.Contains(got, "level=WARN") || strings.Contains(got, "level=INFO") {
+		t.Fatalf("an expected bd_series fallback should log below INFO, got: %q", got)
 	}
 }
 

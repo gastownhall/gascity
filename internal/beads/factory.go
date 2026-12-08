@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -480,33 +479,18 @@ func expectedBdFallbackCheck(id contract.PreflightCheckID) bool {
 	}
 }
 
-// expectedBdFallbackLogged remembers which (logger, scope, gate) already logged
-// an expected fallback, so a long-lived process says it once at Info instead of
-// on every store open.
-var expectedBdFallbackLogged sync.Map
-
-type expectedBdFallbackKey struct {
-	logger *slog.Logger
-	scope  string
-	gate   string
-}
-
-// logExpectedBdFallback logs an expected bd-CLI selection once per process,
-// scope and gate at Info, and at Debug afterwards.
+// logExpectedBdFallback logs an expected bd-CLI selection at Debug, like the
+// benign bd_context_agreement fallback below: most gc commands are one-shot
+// processes, so a louder level would print it on every invocation on a host
+// where the bd CLI is the intended store. gc doctor reports the selection.
 func logExpectedBdFallback(logger *slog.Logger, scope, gateName, reason string) {
 	if logger == nil {
 		return
 	}
-	args := []any{
+	logger.Debug(nativeExpectedFallbackMessage,
 		slog.String("gate", gateName),
 		slog.String("reason", reason),
-		slog.String("scope", scope),
-	}
-	if _, seen := expectedBdFallbackLogged.LoadOrStore(expectedBdFallbackKey{logger: logger, scope: scope, gate: gateName}, struct{}{}); seen {
-		logger.Debug(nativeExpectedFallbackMessage, args...)
-		return
-	}
-	logger.Info(nativeExpectedFallbackMessage, args...)
+		slog.String("scope", scope))
 }
 
 func logNativeUnavailable(logger *slog.Logger, scope, gateName, reason string) {

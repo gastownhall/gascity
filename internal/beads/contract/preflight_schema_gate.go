@@ -1,7 +1,9 @@
 package contract
 
 import (
+	"errors"
 	"fmt"
+	"os/exec"
 	"strconv"
 	"strings"
 
@@ -111,30 +113,65 @@ func (c PreflightChecker) seriesLibraryVersion() string {
 	return strings.TrimSpace(c.PinnedBeadsLibraryVersion)
 }
 
+// IsBDAbsentError reports whether err, from running `bd version`, means no bd
+// executable was found: exec.ErrNotFound, however it is wrapped. It proves only
+// that the PATH gc itself searched has no bd, and it is the one `bd version`
+// failure both native schema gates (the bd_series check here and the
+// beads-workspace binding) read as "no bd answers this scope". Every other
+// failure (a timeout, a non-zero exit, a bd that cannot be executed, an
+// environment gc could not build) leaves a bd that may still be serving the
+// scope, so its release series stays unconfirmed. It matches the typed error
+// only, never message text.
+func IsBDAbsentError(err error) bool {
+	return errors.Is(err, exec.ErrNotFound)
+}
+
+// bdSeriesAbsentSummary is the bd_series WARN for a bd that is not installed:
+// `bd version` failed because no bd executable was found (IsBDAbsentError).
+// It is the one bd_series outcome the unreachable-bd-context promotion may
+// treat like the bd-context checks: with no bd installed, no bd answers this
+// scope for the library to split-brain against, identity was verified over
+// SQL, and schema_compat still gates a store ahead of the library.
+const bdSeriesAbsentSummary = "bd is not installed (no bd executable found); bd release series could not be confirmed"
+
 // bdSeriesUnreadableSummary is the bd_series WARN for a `bd version` that
-// could not be run at all. It is the one bd_series outcome the
-// unreachable-bd-context promotion may treat like the bd-context checks: when
-// gc cannot run bd, no bd is answering this scope for the library to
-// split-brain against, identity was verified over SQL, and schema_compat still
-// gates a store ahead of the library. A bd that ran and reported a newer or
-// unrecognized version never qualifies.
+// failed any other way: a timeout, a non-zero exit, a pinned bd path that does
+// not exist, or gc failing to build bd's environment. bd may still be
+// installed and answering this scope for agent sessions, so this outcome never
+// qualifies for the promotion.
 const bdSeriesUnreadableSummary = "bd version could not be read; bd release series could not be confirmed"
+
+// bdVersionErrorDiagnostic is the AdditionalDiagnostics key that carries the
+// `bd version` error, so an unconfirmed series names its cause.
+const bdVersionErrorDiagnostic = "bd_version_error"
 
 // CheckBDSeries runs the bd_series check on its own: FAIL when the bd CLI is a
 // newer release series than the linked beads library, PASS when it is not,
 // WARN when either version cannot be read. Exported so a caller that already
 // holds native handles can re-run the same decision when bd changes.
 func (c PreflightChecker) CheckBDSeries() PreflightCheckResult {
+	result, _ := c.checkBDSeries()
+	return result
+}
+
+// checkBDSeries is CheckBDSeries that also reports whether bd is absent: its
+// WARN comes from `bd version` finding no bd executable (IsBDAbsentError).
+// Check's promotion keys on that outcome, never on the summary text.
+func (c PreflightChecker) checkBDSeries() (result PreflightCheckResult, bdAbsent bool) {
 	libraryVersion := c.seriesLibraryVersion()
 	details := PreflightDetails{BeadsLibraryVersion: strings.TrimPrefix(libraryVersion, "v")}
 	if c.BDVersion == nil {
-		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckWarn, "bd version reader is not configured; bd release series could not be confirmed", details)
+		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckWarn, "bd version reader is not configured; bd release series could not be confirmed", details), false
 	}
 	line, err := c.BDVersion()
 	line = strings.TrimSpace(line)
 	details.BDVersion = line
 	if err != nil {
-		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckWarn, bdSeriesUnreadableSummary, details)
+		details.AdditionalDiagnostics = append(details.AdditionalDiagnostics, PreflightDetailField{Key: bdVersionErrorDiagnostic, Value: err.Error()})
+		if IsBDAbsentError(err) {
+			return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckWarn, bdSeriesAbsentSummary, details), true
+		}
+		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckWarn, bdSeriesUnreadableSummary, details), false
 	}
 	verdict := ClassifyBDSeries(line, libraryVersion)
 	if verdict.BDVersion != "" {
@@ -142,15 +179,15 @@ func (c PreflightChecker) CheckBDSeries() PreflightCheckResult {
 	}
 	switch {
 	case verdict.BDVersion == "":
-		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckWarn, fmt.Sprintf("bd version %q not recognized; bd release series could not be confirmed", line), details)
+		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckWarn, fmt.Sprintf("bd version %q not recognized; bd release series could not be confirmed", line), details), false
 	case !verdict.Known:
-		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckWarn, "linked beads library version unknown; bd release series could not be confirmed", details)
+		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckWarn, "linked beads library version unknown; bd release series could not be confirmed", details), false
 	case verdict.Newer:
 		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckFail,
 			fmt.Sprintf("bd %s.x is a newer release series than this gc's linked beads library v%s; gc uses the bd CLI for this scope", verdict.BDSeries, verdict.LibraryVersion),
-			details)
+			details), false
 	default:
-		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckPass, fmt.Sprintf("bd %s.x is not newer than the linked beads library series %s", verdict.BDSeries, verdict.LibrarySeries), details)
+		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckPass, fmt.Sprintf("bd %s.x is not newer than the linked beads library series %s", verdict.BDSeries, verdict.LibrarySeries), details), false
 	}
 }
 

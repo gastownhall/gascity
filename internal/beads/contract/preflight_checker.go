@@ -53,7 +53,9 @@ type PreflightChecker struct {
 	// scope's BdStore would run. bd version never opens a store, so it
 	// answers before and after a schema migration alike. It feeds the
 	// bd_series gate; nil WARNs (series unconfirmed), which keeps the scope
-	// off the native store.
+	// off the native store. An error wrapping exec.ErrNotFound means bd is not
+	// installed, the only bd_series WARN the unreachable-bd-context promotion
+	// accepts; any other error keeps the scope off the native store.
 	BDVersion func() (string, error)
 	// PinnedBeadsLibraryVersion is the go.mod beads version
 	// (internal/beads.PinnedLibraryVersion). bd_series compares against it
@@ -80,6 +82,7 @@ func (c PreflightChecker) Check(scope string) (PreflightResult, error) {
 		return PreflightResult{}, err
 	}
 	bdCtx, bdCtxErr := c.readBDContext(scope)
+	bdSeries, bdAbsent := c.checkBDSeries()
 
 	checks := []PreflightCheckResult{
 		c.checkProvider(),
@@ -88,7 +91,7 @@ func (c PreflightChecker) Check(scope string) (PreflightResult, error) {
 		c.checkDoltModeSafe(metadata, bdCtx, bdCtxErr),
 		c.checkIdentityMatch(scope, metadata),
 		c.checkVersionCompat(bdCtx, bdCtxErr),
-		c.CheckBDSeries(),
+		bdSeries,
 		c.checkSchemaCompat(scope),
 		c.checkContractShape(metadata),
 	}
@@ -101,7 +104,7 @@ func (c PreflightChecker) Check(scope string) (PreflightResult, error) {
 	// context's cross-check, so an inability to also cross-verify via bd's
 	// cwd-sensitive context command must not force the per-call bd fallback.
 	eligibleViaIdentityFallback := false
-	if verdict == PreflightVerdictDegraded && bdCtxErr != nil && degradedOnlyByUnreachableBDContext(checks) {
+	if verdict == PreflightVerdictDegraded && bdCtxErr != nil && degradedOnlyByUnreachableBDContext(checks, bdAbsent) {
 		verdict = PreflightVerdictEligible
 		eligibleViaIdentityFallback = true
 	}
@@ -511,15 +514,19 @@ func preflightVerdictForChecks(checks []PreflightCheckResult) PreflightVerdict {
 // every non-passing check is a WARN from a bd-context-dependent check — i.e.
 // the sole cause of the degrade is that `bd context` could not run. Any FAIL,
 // or any WARN from a non-bd-context check, makes it false so the per-call bd
-// fallback is preserved.
-func degradedOnlyByUnreachableBDContext(checks []PreflightCheckResult) bool {
+// fallback is preserved. The one exception is a bd_series WARN when bdAbsent
+// reports that no bd executable is installed (see bdSeriesAbsentSummary): a
+// bd_series WARN for any other `bd version` failure leaves a bd that may be
+// serving the scope, so it keeps the fallback.
+func degradedOnlyByUnreachableBDContext(checks []PreflightCheckResult, bdAbsent bool) bool {
 	identityVerified := false
 	for _, check := range checks {
 		switch check.State {
 		case PreflightCheckFail:
 			return false
 		case PreflightCheckWarn:
-			if !isBDContextDependentCheck(check.ID) && !bdSeriesUnreadable(check) {
+			absentBDSeries := check.ID == PreflightCheckBDSeries && bdAbsent
+			if !isBDContextDependentCheck(check.ID) && !absentBDSeries {
 				return false
 			}
 		}
@@ -528,13 +535,6 @@ func degradedOnlyByUnreachableBDContext(checks []PreflightCheckResult) bool {
 		}
 	}
 	return identityVerified
-}
-
-// bdSeriesUnreadable reports a bd_series WARN caused by `bd version` failing
-// to run, which in the promotion above means the same thing as an unreachable
-// bd context (see bdSeriesUnreadableSummary).
-func bdSeriesUnreadable(check PreflightCheckResult) bool {
-	return check.ID == PreflightCheckBDSeries && check.Summary == bdSeriesUnreadableSummary
 }
 
 // isBDContextDependentCheck reports whether a check derives its verdict from

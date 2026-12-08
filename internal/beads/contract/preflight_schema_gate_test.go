@@ -1,8 +1,13 @@
 package contract
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -236,25 +241,49 @@ func TestClassifyBDSeries(t *testing.T) {
 	}
 }
 
-// When gc cannot run bd at all (bd context AND bd version fail) and identity
-// was verified over SQL, the scope keeps v1.5.1's promotion to ELIGIBLE: no bd
-// answers this scope for the library to split-brain against, and schema_compat
-// still refuses a store ahead of the library.
-func TestPreflightPromotionAcceptsAnUnrunnableBd(t *testing.T) {
-	unreachable := func(string) (PreflightBDContext, error) {
-		return PreflightBDContext{}, errors.New("bd context unavailable in direct-Dolt fixture")
+// bdNotInstalled is the error gc's bd runner returns when no bd executable is
+// on PATH.
+func bdNotInstalled() error { return &exec.Error{Name: "bd", Err: exec.ErrNotFound} }
+
+// assertBDVersionError checks that a bd_series WARN names the `bd version`
+// error behind it.
+func assertBDVersionError(t *testing.T, result PreflightResult, wantSummary, wantErr string) {
+	t.Helper()
+	check := findPreflightCheck(t, result, PreflightCheckBDSeries)
+	if check.Summary != wantSummary {
+		t.Fatalf("bd_series summary = %q, want %q", check.Summary, wantSummary)
 	}
+	for _, field := range check.Details.AdditionalDiagnostics {
+		if field.Key == bdVersionErrorDiagnostic && strings.Contains(field.Value, wantErr) {
+			return
+		}
+	}
+	t.Fatalf("bd_series details %+v do not carry the bd version error %q", check.Details.AdditionalDiagnostics, wantErr)
+}
+
+// When no bd is installed (bd context and bd version both fail to find the
+// executable) and identity was verified over SQL, the scope keeps v1.5.1's
+// promotion to ELIGIBLE: no bd answers this scope for the library to
+// split-brain against, and schema_compat still refuses a store ahead of the
+// library.
+func TestPreflightPromotionAcceptsOnlyAnAbsentBd(t *testing.T) {
+	unreachable := func(string) (PreflightBDContext, error) { return PreflightBDContext{}, bdNotInstalled() }
 	checker := schemaGateChecker("", cursorsAt(66, 26))
 	checker.BDContext = unreachable
-	checker.BDVersion = func() (string, error) { return "", errors.New("bd unavailable in direct-Dolt fixture") }
+	checker.BDVersion = func() (string, error) { return "", bdNotInstalled() }
 	result, err := checker.Check("/city")
 	if err != nil {
 		t.Fatalf("Check() error = %v", err)
 	}
 	assertPreflightVerdict(t, result, PreflightVerdictEligible, true)
 	assertCheckState(t, result, PreflightCheckBDSeries, PreflightCheckWarn)
+	assertBDVersionError(t, result, bdSeriesAbsentSummary, exec.ErrNotFound.Error())
 	if !result.NativeEligibleViaIdentityFallback {
 		t.Fatal("NativeEligibleViaIdentityFallback = false, want true")
+	}
+	// The exported check reports the same outcome.
+	if got := checker.CheckBDSeries(); got.State != PreflightCheckWarn || got.Summary != bdSeriesAbsentSummary {
+		t.Fatalf("CheckBDSeries() = %+v, want the absent-bd WARN", got)
 	}
 
 	// ...but never past a store that is ahead of the library.
@@ -265,8 +294,8 @@ func TestPreflightPromotionAcceptsAnUnrunnableBd(t *testing.T) {
 	}
 	assertPreflightVerdict(t, result, PreflightVerdictBlocked, false)
 
-	// ...and never when bd context is readable (bd runs; only its version
-	// read failed), nor without the identity proof.
+	// ...nor when bd context is readable (bd runs; only its version read
+	// failed)...
 	checker = schemaGateChecker("", cursorsAt(66, 26))
 	checker.BDVersion = func() (string, error) { return "", errors.New("timeout") }
 	result, err = checker.Check("/city")
@@ -275,13 +304,72 @@ func TestPreflightPromotionAcceptsAnUnrunnableBd(t *testing.T) {
 	}
 	assertPreflightVerdict(t, result, PreflightVerdictDegraded, false)
 
+	// ...nor without the identity proof.
 	checker = schemaGateChecker("", cursorsAt(66, 26))
 	checker.BDContext = unreachable
-	checker.BDVersion = func() (string, error) { return "", errors.New("bd unavailable") }
+	checker.BDVersion = func() (string, error) { return "", bdNotInstalled() }
 	checker.DatabaseProjectID = func(string) (string, bool, error) { return "", false, nil }
 	result, err = checker.Check("/city")
 	if err != nil {
 		t.Fatalf("Check() error = %v", err)
 	}
 	assertPreflightVerdict(t, result, PreflightVerdictDegraded, false)
+}
+
+// A bd version that failed any other way than a missing executable leaves a
+// bd that may still be serving the scope (agent sessions run bd from PATH even
+// when gc's own runner cannot): the scope stays DEGRADED even though bd context
+// failed the same way and identity was verified, and the check names the
+// error.
+func TestPreflightPromotionRefusesAnUnreadableBd(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"timeout", errors.New(`bd version: timed out after 2m0s`)},
+		{"non-zero exit", errors.New("exit status 1: Error: unknown flag")},
+		{"pinned bd is gone", &os.PathError{Op: "fork/exec", Path: "/opt/bd/1.3.4/bd", Err: syscall.ENOENT}},
+		{"environment not built", errors.New("resolving the city's hosted beads credentials: credential command failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checker := schemaGateChecker("", cursorsAt(66, 26))
+			checker.BDContext = func(string) (PreflightBDContext, error) { return PreflightBDContext{}, tc.err }
+			checker.BDVersion = func() (string, error) { return "", tc.err }
+			result, err := checker.Check("/city")
+			if err != nil {
+				t.Fatalf("Check() error = %v", err)
+			}
+			assertPreflightVerdict(t, result, PreflightVerdictDegraded, false)
+			if result.NativeEligibleViaIdentityFallback {
+				t.Fatal("NativeEligibleViaIdentityFallback = true for a bd that may still be serving the scope")
+			}
+			assertBDVersionError(t, result, bdSeriesUnreadableSummary, tc.err.Error())
+		})
+	}
+}
+
+// IsBDAbsentError is the one classifier both native schema gates (this
+// package's bd_series check and the beads-workspace binding) use for "no bd
+// answers this scope": only a missing executable counts, however it is
+// wrapped, and only as the typed error, never as message text.
+func TestIsBDAbsentErrorMatchesOnlyAMissingExecutable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"no bd executable", bdNotInstalled(), true},
+		{"wrapped", fmt.Errorf("running bd version: %w", bdNotInstalled()), true},
+		{"no error", nil, false},
+		{"pinned bd is gone", &os.PathError{Op: "fork/exec", Path: "/opt/bd/1.3.4/bd", Err: syscall.ENOENT}, false},
+		{"timeout", fmt.Errorf("bd version: %w", context.DeadlineExceeded), false},
+		{"non-zero exit", errors.New("exit status 126"), false},
+		{"the text alone", errors.New(`exec: "bd": executable file not found in $PATH`), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsBDAbsentError(tc.err); got != tc.want {
+				t.Fatalf("IsBDAbsentError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
 }

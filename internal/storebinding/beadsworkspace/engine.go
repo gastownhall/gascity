@@ -105,14 +105,16 @@ func (p *workspaceProvider) openWorkspace(spec storebinding.BindingSpec, classes
 
 // ErrWorkspaceSchemaUnsupported reports a workspace this build's linked beads
 // library must not open: the store is on a newer beads schema, bd on PATH is a
-// newer release series, or BD_IGNORE_SCHEMA_SKEW has disabled the library's
-// forward-drift guard. The binding has no bd-CLI engine to fall back to, so
-// the only safe answer is to refuse and name the way out.
+// newer release series, reports a version whose series cannot be confirmed or
+// cannot report its version at all, or BD_IGNORE_SCHEMA_SKEW has disabled the
+// library's forward-drift guard. The binding has no bd-CLI engine to fall back
+// to, so the only safe answer is to refuse and name the way out.
 var ErrWorkspaceSchemaUnsupported = errors.New("beads workspace schema is not supported by the linked beads library")
 
 // workspaceBDVersion reads the first line of `bd version` from PATH. A
-// library-only workspace may have no bd at all, so an error here decides
-// nothing. Overridable in tests.
+// library-only workspace may have no bd at all, so a bd that is not found
+// (contract.IsBDAbsentError) decides nothing; any other error leaves bd's
+// release series unconfirmed. Overridable in tests.
 var workspaceBDVersion = func() (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -125,16 +127,31 @@ var workspaceOpenNativeStore = beads.OpenNativeDoltStoreAtWithoutAmbientEnv
 
 // refuseUnsupportedSchema applies the native schema gate's pre-open half
 // (contract.ClassifyBDSeries, the same decision the factory's bd_series check
-// makes) to this binding, which has no fallback engine.
+// makes) to this binding, which has no fallback engine. A bd that runs but
+// reports a version whose series cannot be confirmed (a development build, a
+// Homebrew --HEAD build) is refused like a newer series: ClassifyBDSeries's
+// Known=false is never compatible. So is a bd on PATH that cannot report its
+// version at all (a non-zero exit, a timeout, a file that cannot be executed):
+// it is installed, and it may be a newer series that other processes run
+// against this workspace. Only a bd that is not found decides nothing
+// (contract.IsBDAbsentError, the factory's rule too), since a library-only
+// workspace may have no bd at all.
 func (p *workspaceProvider) refuseUnsupportedSchema() error {
 	if beads.BDIgnoreSchemaSkewSet() {
 		return p.schemaRefusal(beads.BDIgnoreSchemaSkewEnv + " is set, which disables the library's schema guard")
 	}
 	line, err := workspaceBDVersion()
 	if err != nil {
-		return nil
+		if contract.IsBDAbsentError(err) {
+			return nil
+		}
+		return p.schemaRefusal(fmt.Sprintf("bd on PATH could not report its version (%v), so its release series cannot be confirmed, and an unconfirmed series is never treated as compatible; fix that bd or remove it from PATH", err))
 	}
-	if verdict := contract.ClassifyBDSeries(line, beads.PinnedLibraryVersion); verdict.Known && verdict.Newer {
+	verdict := contract.ClassifyBDSeries(line, beads.PinnedLibraryVersion)
+	switch {
+	case !verdict.Known:
+		return p.schemaRefusal(fmt.Sprintf("bd on PATH reports a version whose release series cannot be confirmed (%q), and an unconfirmed series is never treated as compatible", line))
+	case verdict.Newer:
 		return p.schemaRefusal(fmt.Sprintf("bd %s.x on PATH is a newer release series whose stores this library must not open", verdict.BDSeries))
 	}
 	return nil
