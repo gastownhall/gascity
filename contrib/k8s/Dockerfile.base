@@ -8,7 +8,7 @@
 #   make docker-base
 #   # or: docker build -f contrib/k8s/Dockerfile.base -t gc-agent-base:latest .
 
-FROM golang:1.26.10-bookworm@sha256:ee3901c61e423732605a51f1b8157c849ec01194ea0a274213b5202b2c11e7bf AS go-toolchain
+FROM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS go-toolchain
 
 FROM ubuntu:24.04@sha256:c4a8d5503dfb2a3eb8ab5f807da5bc69a85730fb49b5cfca2330194ebcc41c7b AS tool-builder
 
@@ -29,9 +29,9 @@ ARG GRPC_VERSION=1.83.2
 # Each build applies these in ascending-constraint order: a later `go get` can
 # roll an earlier one back, and only the rolled-back module's own assertion
 # would catch it. XMOD_VERSION is the newest constraint, so it goes last.
-ARG XCRYPTO_VERSION=0.57.0
-ARG XNET_VERSION=0.60.0
-ARG XTEXT_VERSION=0.42.0
+ARG XCRYPTO_VERSION=0.58.0
+ARG XNET_VERSION=0.62.0
+ARG XTEXT_VERSION=0.43.0
 ARG XMOD_VERSION=0.41.0
 ARG THRIFT_VERSION=0.24.0
 ARG DOLT_TOOLCHAIN_RELEASE=20260611_0.0.5_trixie

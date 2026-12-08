@@ -27,6 +27,7 @@ go_test(
         "makefile_cgo_test.go",
         "makefile_install_test.go",
         "native_doltlite_target_test.go",
+        "otel_advisory_floor_test.go",
         "pr_static_scope_contract_test.go",
         "precommit_contract_test.go",
         "push_ownership_guard_test.go",
