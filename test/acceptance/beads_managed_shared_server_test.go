@@ -123,7 +123,10 @@ func TestBeadsManagedServerIgnoresUserLevelSharedServerGate(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte(controlCfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out, runErr := helpers.RunGC(polluted, city.Dir, "bd", "--rig", filepath.Base(rigDir), "list", "--limit", "1")
+	// An explicit-endpoint rig resolves the ambient bd, which is the harness
+	// wrapper unless the Env pins the real one, and a split city's gc bd
+	// refuses a wrapper before bd can answer with its own gate message.
+	out, runErr := helpers.RunGC(polluted.Clone().WithRealBD(bdPath), city.Dir, "bd", "--rig", filepath.Base(rigDir), "list", "--limit", "1")
 	if runErr == nil || !strings.Contains(out, "maintenance operation is running") {
 		t.Errorf("explicit-endpoint rig did not follow the user-level shared-server gate: err=%v\n%s", runErr, out)
 	}
