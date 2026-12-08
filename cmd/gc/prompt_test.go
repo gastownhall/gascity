@@ -1,16 +1,20 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	gascitypacks "github.com/gastownhall/gascity-packs"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/builtinpacks"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -1754,6 +1758,17 @@ func promptSpan(t *testing.T, where, text, from, to string) string {
 // claimed bead's metadata, which execution path the worker follows.
 const poolWorkerDispatchHeading = "Which Work You Claimed"
 
+// poolWorkerRootOnlyFormulaShow is the command the pool-worker prompt
+// prescribes for reading a root-only formula's steps with their instructions.
+const poolWorkerRootOnlyFormulaShow = "gc formula show <formula-name> --json --var <name>=<value>"
+
+// poolWorkerRootOnlySkipKinds returns the gc.kind values the pool-worker
+// prompt tells a root-only worker to skip: every kind the control dispatcher
+// executes, plus the scope and spec latches.
+func poolWorkerRootOnlySkipKinds() []string {
+	return append(slices.Clone(beadmeta.ControlKinds), beadmeta.KindScope, beadmeta.KindSpec)
+}
+
 // TestPoolWorkerPromptDistinguishesGraphStepsFromLegacyMolecules pins the
 // graph-step contract of the shared pool-worker prompt (#8446). graph.v2
 // materializes every step as a claimable bead; a worker told that steps are
@@ -1852,15 +1867,32 @@ func TestPoolWorkerPromptKeepsNonGraphExecutionPaths(t *testing.T) {
 		"`gc.kind=wisp`",
 		"without `gc.workflow_expanded=true`",
 		"exist only in the formula definition",
-		"gc formula show <formula-name>",
+		poolWorkerRootOnlyFormulaShow,
 		"`gc.formula_name`",
-		"If the formula has no steps, the root's description is the work",
+		"for each `gc.var.<name>` key in the root's metadata",
+		"each JSON step carries its `description`",
+		"Work through `.steps[]` in order and execute each step's `description`.",
+		"Skip the root entry (`\"is_root\": true`)",
+		"If no step is left once those are skipped, the root's description is the work",
 		"Do not create beads for the steps",
 		"Execute one step at a time. Verify completion. Move to next.",
 		"Do NOT skip ahead.",
 		"On crash or restart, re-read the formula steps and determine where you left off",
 		formulaFilesystemSearchGuidance,
 	)
+	// The skip list names exactly the kinds no worker executes. A retry step
+	// compiles to a retry control carrying the step's own description beside
+	// the attempt that does the work, so a control kind missing from the list
+	// runs that work twice, and a worker kind on it skips real work.
+	skipList := promptSpan(t, "Root-Only Formulas", rootOnly, "Skip the root entry", "If no step is left")
+	for _, kind := range poolWorkerRootOnlySkipKinds() {
+		requirePromptPhrases(t, "Root-Only Formulas skip list", skipList, "`"+kind+"`")
+	}
+	for _, kind := range []string{beadmeta.KindRun, beadmeta.KindRetryRun, beadmeta.KindCleanup, beadmeta.KindTask} {
+		if strings.Contains(skipList, "`"+kind+"`") {
+			t.Errorf("Root-Only Formulas skip list names worker kind %q:\n%s", kind, skipList)
+		}
+	}
 
 	molecules := normalizedPromptSection(t, prompt, "Molecules")
 	requirePromptPhrases(t, "Molecules", molecules,
@@ -1876,7 +1908,145 @@ func TestPoolWorkerPromptKeepsNonGraphExecutionPaths(t *testing.T) {
 		"gc bd update <id> --set-metadata gc.outcome=pass",
 		"gc bd close <id> --reason",
 	)
-	requirePromptPhrases(t, "Your Tools", normalizedPromptSection(t, prompt, "Your Tools"), "gc formula show <formula-name>")
+	requirePromptPhrases(t, "Your Tools", normalizedPromptSection(t, prompt, "Your Tools"), poolWorkerRootOnlyFormulaShow)
+	// The plain-text output of gc formula show lists step titles only, never
+	// the descriptions that hold each step's instructions.
+	plain := strings.Count(prompt, "gc formula show <formula-name>")
+	if withJSON := strings.Count(prompt, "gc formula show <formula-name> --json"); plain != withJSON {
+		t.Errorf("rendered pool-worker prompt prescribes `gc formula show <formula-name>` without --json %d time(s); its text output omits step descriptions", plain-withJSON)
+	}
+}
+
+// TestPoolWorkerRootOnlyFormulaCommandYieldsStepInstructions runs the command
+// the pool-worker prompt prescribes for a root-only formula and checks that
+// its JSON carries what the prompt tells the worker to read (#8446): each
+// step's description with the root's gc.var values substituted, the root
+// entry marked is_root, and graph.v2 control steps marked by a gc.kind on the
+// prompt's skip list. The step titles differ from the descriptions, which hold
+// the instructions. An undeclared var does not fail the command, so passing
+// every gc.var.<name> key from the root is safe.
+func TestPoolWorkerRootOnlyFormulaCommandYieldsStepInstructions(t *testing.T) {
+	tests := []struct {
+		name         string
+		formula      string
+		body         string
+		rootKind     string
+		wantWork     []string
+		wantSkipKind string
+	}{
+		{
+			name:    "vapor wisp",
+			formula: "dock-patrol",
+			body: `
+formula = "dock-patrol"
+description = "Patrol the {{area}}"
+phase = "vapor"
+
+[vars.area]
+description = "Area to patrol"
+required = true
+
+[[steps]]
+id = "inspect"
+title = "Inspect"
+description = "Walk every pier in {{area}} and note damaged moorings."
+
+[[steps]]
+id = "report"
+title = "Report"
+description = "Mail the harbormaster the moorings found in {{area}}."
+needs = ["inspect"]
+`,
+			rootKind: beadmeta.KindWisp,
+			wantWork: []string{
+				"Walk every pier in docks and note damaged moorings.",
+				"Mail the harbormaster the moorings found in docks.",
+			},
+		},
+		{
+			name:    "graph.v2 vapor workflow",
+			formula: "dock-sweep",
+			body: `
+formula = "dock-sweep"
+description = "Sweep the {{area}}"
+phase = "vapor"
+
+[requires]
+formula_compiler = ">=2.0.0"
+
+[vars.area]
+description = "Area to sweep"
+
+[[steps]]
+id = "sweep"
+title = "Sweep"
+description = "Sweep every pier in {{area}} clean."
+`,
+			rootKind:     beadmeta.KindWorkflow,
+			wantWork:     []string{"Sweep every pier in docks clean."},
+			wantSkipKind: beadmeta.KindWorkflowFinalize,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cityDir := writeTutorialFormulaCity(t, tt.formula, tt.body)
+			t.Chdir(cityDir)
+			t.Setenv("GC_CITY_PATH", cityDir)
+
+			var stdout, stderr bytes.Buffer
+			cmd := newFormulaShowCmd(&stdout, &stderr)
+			cmd.SetArgs([]string{tt.formula, "--json", "--var", "area=docks", "--var", "stray=undeclared"})
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("gc formula show %s --json: %v\nstderr: %s", tt.formula, err, stderr.String())
+			}
+			var got struct {
+				OK       bool `json:"ok"`
+				RootOnly bool `json:"root_only"`
+				Steps    []struct {
+					Title       string            `json:"title"`
+					Description string            `json:"description"`
+					IsRoot      bool              `json:"is_root"`
+					Metadata    map[string]string `json:"metadata"`
+				} `json:"steps"`
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+				t.Fatalf("formula show JSON is invalid: %v\n%s", err, stdout.String())
+			}
+			if !got.OK || !got.RootOnly {
+				t.Fatalf("ok = %v, root_only = %v; want a root-only recipe:\n%s", got.OK, got.RootOnly, stdout.String())
+			}
+
+			// Apply the prompt's rule: skip the root entry and every step
+			// whose gc.kind is on the skip list; the rest is the work.
+			var rootKinds, work, skippedKinds []string
+			for _, step := range got.Steps {
+				kind := step.Metadata[beadmeta.KindMetadataKey]
+				switch {
+				case step.IsRoot:
+					rootKinds = append(rootKinds, kind)
+				case slices.Contains(poolWorkerRootOnlySkipKinds(), kind):
+					skippedKinds = append(skippedKinds, kind)
+				default:
+					if step.Description == step.Title {
+						t.Errorf("step %q: description equals its title; the fixture must tell them apart", step.Title)
+					}
+					work = append(work, step.Description)
+				}
+			}
+			if want := []string{tt.rootKind}; !slices.Equal(rootKinds, want) {
+				t.Errorf("is_root entries have gc.kind %q, want %q:\n%s", rootKinds, want, stdout.String())
+			}
+			if !slices.Equal(work, tt.wantWork) {
+				t.Errorf("work step descriptions = %q, want %q:\n%s", work, tt.wantWork, stdout.String())
+			}
+			if tt.wantSkipKind != "" && !slices.Contains(skippedKinds, tt.wantSkipKind) {
+				t.Errorf("skipped kinds = %q, want a %q control step:\n%s", skippedKinds, tt.wantSkipKind, stdout.String())
+			}
+			if tt.wantSkipKind == "" && len(skippedKinds) != 0 {
+				t.Errorf("skipped kinds = %q, want none:\n%s", skippedKinds, stdout.String())
+			}
+		})
+	}
 }
 
 // TestPoolWorkerGraphRecheckMatchesGraphWorker pins what a pool worker does

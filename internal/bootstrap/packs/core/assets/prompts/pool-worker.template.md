@@ -56,15 +56,25 @@ is a root-only workflow and is ordinary work.
 A root-only formula materializes only its root bead: a `gc.kind=wisp` root,
 or a `gc.kind=workflow` root without `gc.workflow_expanded=true`. Its steps
 are not separate beads; they exist only in the formula definition. Read them
-with:
+as JSON, with this run's variables filled in:
 
 ```bash
-gc formula show <formula-name>
+gc formula show <formula-name> --json --var <name>=<value>
 ```
 
-where `<formula-name>` is the root's `gc.formula_name`. Work through the
-steps in order. If the formula has no steps, the root's description is the
-work: execute it. Do not create beads for the steps.
+`<formula-name>` is the root's `gc.formula_name`. Pass one
+`--var <name>=<value>` for each `gc.var.<name>` key in the root's metadata,
+quoted for the shell, and no `--var` when the root has none. Always use
+`--json`: the plain-text output lists only step titles, while each JSON step
+carries its `description`, which holds that step's instructions.
+
+Work through `.steps[]` in order and execute each step's `description`.
+Skip the root entry (`"is_root": true`) and every control or latch step: a
+step whose `metadata` has a `gc.kind` of `retry`, `ralph`, `check`,
+`retry-eval`, `fanout`, `drain`, `scope-check`, `workflow-finalize`, `scope`
+or `spec`. Those are workflow bookkeeping, not work. If no step is left once
+those are skipped, the root's description is the work: execute it. Do not
+create beads for the steps.
 
 **THE RULE**: Execute one step at a time. Verify completion. Move to next.
 Do NOT skip ahead. Do NOT claim steps done without actually doing them.
@@ -110,7 +120,7 @@ Do NOT skip steps. Do NOT close steps you didn't execute.
 
 - `gc hook --claim --json` — find and atomically claim the next workflow step
 - `gc bd show <id>` — see details of a work item or step
-- `gc formula show <formula-name>` — read a root-only formula's steps
+- `gc formula show <formula-name> --json --var <name>=<value>` — read a root-only formula's steps and their instructions (one `--var` per `gc.var.<name>` on the root)
 - `gc bd mol current <molecule-id>` — show position in molecule workflow
 - `gc bd mol progress <molecule-id>` — show molecule progress summary
 - `gc bd update <id> --set-metadata gc.outcome=pass` — record a successful outcome before you close finished work ("Closing a Bead" covers work that cannot succeed)
