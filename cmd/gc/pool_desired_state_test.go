@@ -3229,3 +3229,157 @@ func TestMergeCollectedDemandKeepsBindingResident(t *testing.T) {
 		t.Errorf("merged BindingResident = %v, want %v", got.BindingResident, want)
 	}
 }
+
+// TestComputePoolDesiredStates_PendingCreateWhoseTriggerLeftDemand pins the
+// pending-create rebuild: an in-flight create whose stamped trigger bead is
+// no longer in the template's demand (claimed, closed or rerouted since the
+// create) and that finds no free demand row to take instead is neither
+// requested nor counted, and is reported in LeftDemandCreates so the caller
+// keeps it out of the desired set. It would otherwise boot, find nothing to
+// claim and drain. A free demand row keeps it (rebound to that row), and
+// demand the probe does not enumerate keeps the in-flight floor.
+func TestComputePoolDesiredStates_PendingCreateWhoseTriggerLeftDemand(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	pending := func(id, trigger string) beads.Bead {
+		b := pendingPoolSessionBeadAt(id, now.Add(-30*time.Second))
+		if trigger != "" {
+			b.Metadata[beadmeta.TriggerBeadIDMetadataKey] = trigger
+		}
+		return b
+	}
+	protected := func(id, trigger string) beads.Bead {
+		b := protectedPoolSessionBeadAt(id, now.Add(-30*time.Second))
+		b.Metadata[beadmeta.TriggerBeadIDMetadataKey] = trigger
+		return b
+	}
+	// launched is a pending create whose start already launched, 10s ago:
+	// inside its startup window, still creating.
+	launched := func(id, trigger string) beads.Bead {
+		b := pending(id, trigger)
+		b.Metadata["last_woke_at"] = now.Add(-10 * time.Second).Format(time.RFC3339)
+		return b
+	}
+	cases := []struct {
+		name         string
+		sessions     []beads.Bead
+		counts       map[string]int
+		demand       map[string]scaleCheckDemand
+		wantLeft     []string
+		wantRequests map[string]string // session bead ID -> work bead ID
+	}{
+		{
+			name:     "trigger left and no demand remains",
+			sessions: []beads.Bead{pending("sess-1", "work-a")},
+			counts:   map[string]int{},
+			demand:   map[string]scaleCheckDemand{},
+			wantLeft: []string{"sess-1"},
+		},
+		{
+			// The in-flight floor kept this create alive on a clean zero:
+			// its trigger is gone and nothing else is demanded.
+			name:     "trigger left on a probed zero count: no in-flight floor",
+			sessions: []beads.Bead{pending("sess-1", "work-a")},
+			counts:   map[string]int{"claude": 0},
+			demand:   map[string]scaleCheckDemand{},
+			wantLeft: []string{"sess-1"},
+		},
+		{
+			name:         "trigger still demanded keeps the create",
+			sessions:     []beads.Bead{pending("sess-1", "work-a")},
+			counts:       map[string]int{"claude": 1},
+			demand:       map[string]scaleCheckDemand{"claude": {Count: 1, WorkBeadIDs: []string{"work-a"}}},
+			wantRequests: map[string]string{"sess-1": "work-a"},
+		},
+		{
+			name:         "a free row rebinds the create instead",
+			sessions:     []beads.Bead{pending("sess-1", "work-a")},
+			counts:       map[string]int{"claude": 1},
+			demand:       map[string]scaleCheckDemand{"claude": {Count: 1, WorkBeadIDs: []string{"work-b"}}},
+			wantRequests: map[string]string{"sess-1": "work-b"},
+		},
+		{
+			name:         "the only row is a protected session's: the stale create goes",
+			sessions:     []beads.Bead{protected("sess-p", "work-b"), pending("sess-1", "work-a")},
+			counts:       map[string]int{"claude": 1},
+			demand:       map[string]scaleCheckDemand{"claude": {Count: 1, WorkBeadIDs: []string{"work-b"}}},
+			wantLeft:     []string{"sess-1"},
+			wantRequests: map[string]string{"sess-p": "work-b"},
+		},
+		{
+			// Its agent may already hold the trigger while the row still
+			// says creating (a stale cached in_progress snapshot): dropping
+			// it would orphan a live session. The start is already paid for.
+			name:         "a create whose start launched is kept though its trigger left",
+			sessions:     []beads.Bead{launched("sess-1", "work-a")},
+			counts:       map[string]int{"claude": 0},
+			demand:       map[string]scaleCheckDemand{},
+			wantRequests: map[string]string{"sess-1": "work-a"},
+		},
+		{
+			name:         "a create with no stamped trigger keeps the floor",
+			sessions:     []beads.Bead{pending("sess-1", "")},
+			counts:       map[string]int{"claude": 0},
+			demand:       map[string]scaleCheckDemand{},
+			wantRequests: map[string]string{"sess-1": ""},
+		},
+		{
+			name:         "a count the probe does not enumerate keeps the create",
+			sessions:     []beads.Bead{pending("sess-1", "work-a")},
+			counts:       map[string]int{"claude": 2},
+			demand:       map[string]scaleCheckDemand{},
+			wantRequests: map[string]string{"sess-1": "work-a"},
+		},
+		{
+			name:         "no probed demand keeps the in-flight floor",
+			sessions:     []beads.Bead{pending("sess-1", "work-a")},
+			counts:       map[string]int{"claude": 0},
+			demand:       nil,
+			wantRequests: map[string]string{"sess-1": "work-a"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.City{Agents: []config.Agent{poolAgent("claude", "", intPtr(10), 0)}}
+			result := computePoolDesiredStatesAt(cfg, nil, sessionInfosFromBeads(tc.sessions), tc.counts, tc.demand, now, nil)
+
+			var left []string
+			gotRequests := map[string]string{}
+			for _, state := range result {
+				left = append(left, state.LeftDemandCreates...)
+				for _, req := range state.Requests {
+					if req.SessionBeadID != "" {
+						gotRequests[req.SessionBeadID] = req.WorkBeadID
+					}
+				}
+			}
+			if !reflect.DeepEqual(left, tc.wantLeft) {
+				t.Errorf("LeftDemandCreates = %v, want %v", left, tc.wantLeft)
+			}
+			want := tc.wantRequests
+			if want == nil {
+				want = map[string]string{}
+			}
+			if !reflect.DeepEqual(gotRequests, want) {
+				t.Errorf("concrete requests (session -> work) = %v, want %v", gotRequests, want)
+			}
+			if len(tc.wantLeft) > 0 && PoolDesiredCounts(result)["claude"] != len(want) {
+				t.Errorf("poolDesired[claude] = %d, want %d: a left-demand create must not count", PoolDesiredCounts(result)["claude"], len(want))
+			}
+		})
+	}
+}
+
+// TestPendingCreatesLeftDemandSkipsPartialTemplates pins the caller-side
+// filter: a template whose scale_check read was partial keeps its pending
+// creates in the desired set, since a failed read is no proof the trigger
+// left demand.
+func TestPendingCreatesLeftDemandSkipsPartialTemplates(t *testing.T) {
+	states := []PoolDesiredState{
+		{Template: "whole", LeftDemandCreates: []string{"sess-1"}},
+		{Template: "partial", LeftDemandCreates: []string{"sess-2"}},
+	}
+	got := pendingCreatesLeftDemand(states, map[string]bool{"partial": true})
+	if want := map[string]bool{"sess-1": true}; !reflect.DeepEqual(got, want) {
+		t.Errorf("pendingCreatesLeftDemand = %v, want %v", got, want)
+	}
+}

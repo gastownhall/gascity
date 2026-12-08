@@ -1135,14 +1135,15 @@ func TestFilterAssignedWorkBeadsForPoolDemandReturnsAlignedStoreRefs(t *testing.
 // store and a rig store is two rows, and only the row whose own store proved it
 // ready may plan a clean session for a wake_mode="fresh" agent's asleep
 // assignee. A ready row in one store never makes its namesake in another
-// eligible.
+// eligible. The assignee is drained: an asleep, undrained one is resumed by
+// the awake set and gets no clean session (freshOwnerWokenForAssignedWork).
 func TestFreshWakeDemandUsesEachRowsOwnStoreReadiness(t *testing.T) {
 	now := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	agent := poolAgent("claude", "", intPtr(5), 0)
 	agent.WakeMode = "fresh"
 	agent.Scope = "city"
 	cfg := &config.City{Agents: []config.Agent{agent}}
-	sessions := sessionInfosFromBeads([]beads.Bead{poolSessionBeadWithState("sess-1", "asleep", "")})
+	sessions := sessionInfosFromBeads([]beads.Bead{poolSessionBeadWithState("sess-1", "drained", "")})
 	row := func(title string) beads.Bead {
 		b := workBead("step-1", "claude", "sess-1", "open", 2)
 		b.Title = title

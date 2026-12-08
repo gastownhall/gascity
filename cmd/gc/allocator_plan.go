@@ -282,6 +282,7 @@ func (p *decidePass) computePoolDesired() {
 	}
 	p.parked = p.parkSeats(standIns)
 	p.poolStates = computePoolDesiredStatesParkedAt(poolCfg, p.poolWork, poolWorkReady, rows, p.merged.ScaleCheckCounts, p.merged.ScaleCheckDemand, p.in.Now, p.parked, nil)
+	p.leftDemand = pendingCreatesLeftDemand(p.poolStates, p.merged.PoolPartialRetention)
 	p.poolDesired = retainScaleCheckPartialPoolDesired(p.cfg, PoolDesiredCounts(p.poolStates),
 		p.decidableSnapshot(), p.merged.PoolPartialRetention)
 	if p.poolDesired == nil {
@@ -830,7 +831,7 @@ func (p *decidePass) overlay() {
 		k := p.byID[info.ID]
 		v := classifyOverlaySession(p.in.CityPath, p.cfg, p.desired, info, p.in.SuspendedRigPaths,
 			p.merged.PoolScaleCheckPartial, p.merged.NamedScaleCheckPartial, p.in.Now)
-		if !v.include || p.selected[k] != nil {
+		if !v.include || p.selected[k] != nil || p.leftDemand[info.ID] {
 			continue
 		}
 		ref := desiredConfigRef{ConfigRev: p.in.ConfigRev, AgentTemplate: v.agent.QualifiedName()}
