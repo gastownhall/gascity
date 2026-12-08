@@ -547,9 +547,11 @@ func TestSelectWorkflowSQLMatchReturnsTheStoreOfTheSelectedRoot(t *testing.T) {
 	}
 }
 
-// A root that two stores hold, with no requested scope that picks one out, is
-// ambiguous, and so is no root at all: the fast path refuses both, so the
-// caller falls back to the store sweep rather than serving a guess.
+// When selection cannot pick a root, the fast path refuses: a requested
+// scope that matches none of the stores holding the root, or no matches at
+// all. (With no requested scope, selection takes the first match; see the
+// test above.) The caller then falls back to the store sweep rather than
+// serving a guess.
 func TestSelectWorkflowSQLMatchRefusesWhatSelectionCannotPick(t *testing.T) {
 	alpha := workflowSQLStoreCandidate{info: workflowStoreInfo{ref: "rig:alpha", scopeKind: "rig", scopeRef: "alpha"}, path: "/stores/alpha"}
 	beta := workflowSQLStoreCandidate{info: workflowStoreInfo{ref: "rig:beta", scopeKind: "rig", scopeRef: "beta"}, path: "/stores/beta"}
