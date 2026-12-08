@@ -244,6 +244,20 @@ observe_readers() {
 
 doctor_clean() { # SUFFIX KIND
   expect_ok "gc-doctor-$1" "$2" gcity doctor --json --check-timeout 120s
+  DOCTOR_LOG="$STEP_LOG"
+}
+
+# doctor_endpoint SUFFIX KIND: on a bd 1.4 proxied scope, gc doctor's own
+# beads-store payload must show a live proxy with control_proto: 1 and NO
+# probe (WI-3: doctor never dials a BDPROXY1 data port with plain MySQL).
+# Judged on gc's words, not only the wire: doctor's probe gives up after 2s,
+# before bd 1.4's 5s close, so on the wire it ends client-first.
+doctor_endpoint() {
+  local sfx="$1" kind="$2"
+  run_step "doctor-endpoint-$sfx" python3 "$GATE_LIB_DIR/doctor_endpoint.py" bdproxy1 --log "$DOCTOR_LOG"
+  local status=pass
+  [[ "$STEP_RC" -eq 0 ]] || status=fail
+  record "doctor-does-not-probe-bdproxy1-port-$sfx" "$status" "$kind" "$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
 }
 
 start_city() { # SUFFIX KIND
@@ -264,26 +278,33 @@ cmd_drill() {
   use_tools "$GC_HOTFIX" "$bd" "$dolt"
   sentinel_start "$GATE_ROOT/w-$GATE_CELL" "$GC_HOME" "$XDG_RUNTIME_DIR"
 
+  # A bd 1.4 proxied scope must show the sentinel real BDPROXY1 traffic, or
+  # its silence proves nothing, and doctor must leave its data port alone.
+  local require="" bdproxy1=false
+  if [[ "$bd_version" == "$GATE_BD_NEXT" && ( "$topo" == proxied || "$topo" == split ) ]]; then
+    require=--require-judged
+    bdproxy1=true
+  fi
+
   init_city "$topo" required
   doctor_clean pre-start required
   start_city first required
   work_loop first required
   observe_readers first required
   doctor_clean running required
+  if $bdproxy1; then doctor_endpoint running required; fi
   write_manifest
   stop_city first
   start_city restart required
   verify_manifest restart required
   observe_readers restart required
   doctor_clean restart required
-  stop_city final
-
-  # A bd 1.4 proxied scope must show the sentinel real BDPROXY1 traffic, or
-  # its silence proves nothing.
-  local require=""
-  if [[ "$bd_version" == "$GATE_BD_NEXT" && ( "$topo" == proxied || "$topo" == split ) ]]; then
-    require=--require-judged
+  if $bdproxy1; then
+    doctor_endpoint restart required
+  elif [[ "$topo" == proxied || "$topo" == split ]]; then
+    observe "doctor-endpoint-restart" python3 "$GATE_LIB_DIR/doctor_endpoint.py" show --log "$DOCTOR_LOG"
   fi
+  stop_city final
   sentinel_stop_and_judge required "$require"
   finish "drill $topo: gc(hotfix) + bd $bd_version + dolt $dolt_version"
 }

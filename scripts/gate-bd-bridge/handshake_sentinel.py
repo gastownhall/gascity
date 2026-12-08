@@ -19,8 +19,15 @@ Each TCP connection to a judged port is classified:
   foreign_payload           first client payload is anything else      FAIL
   silent_until_server_close no client payload and the server closed    FAIL
                             first (a MySQL client waiting for a greeting)
+  silent_until_client_gave_up no client payload, the client closed     FAIL
+                            first but only after --silent-client-secs
+                            (default 1s) of silence: a MySQL client
+                            whose own budget is shorter than the
+                            proxy's 5s, e.g. gc doctor's 2s probe
+                            (proxyendpoint.ProbeSessionTimeout)
   tcp_probe                 no client payload, the client closed first
-                            (a bare liveness dial)                     reported
+                            within --silent-client-secs (a bare
+                            liveness dial)                             reported
   open                      capture ended mid-connection               reported
 Exit 1 when any connection is foreign, 3 with --require-judged when no
 BDPROXY1 handshake was seen at all, 0 otherwise, 2 on bad input.
@@ -32,6 +39,10 @@ import struct
 import sys
 
 MAGIC = b"BDPROXY1 "
+# A bare liveness dial (gc's ProbeDialTimeout is 500ms) connects and closes at
+# once; a client still silent after this long was waiting for a greeting.
+SILENT_CLIENT_SECS = 1.0
+FOREIGN = ("foreign_payload", "silent_until_server_close", "silent_until_client_gave_up")
 FIN, SYN, RST = 0x01, 0x02, 0x04
 
 
@@ -125,7 +136,7 @@ def _decode(linktype, frame):
     return (src.hex(), sport, dst.hex(), dport, flags, tcp[doff:])
 
 
-def judge(pcap_path, records_path):
+def judge(pcap_path, records_path, silent_client_secs=SILENT_CLIENT_SECS):
     ports = judged_ports(records_path)
     conns = {}
     for ts, src, sport, dst, dport, flags, payload in packets(pcap_path):
@@ -147,7 +158,7 @@ def judge(pcap_path, records_path):
             c["end"] = ts
 
     counts = {"bdproxy1": 0, "foreign_payload": 0, "silent_until_server_close": 0,
-              "tcp_probe": 0, "open": 0}
+              "silent_until_client_gave_up": 0, "tcp_probe": 0, "open": 0}
     foreign = []
     for c in conns.values():
         fp = c["first_payload"]
@@ -159,11 +170,12 @@ def judge(pcap_path, records_path):
         elif c["closer"] == "server":
             cls = "silent_until_server_close"
         elif c["closer"] == "client":
-            cls = "tcp_probe"
+            silent = c.get("end", c["start"]) - c["start"]
+            cls = "silent_until_client_gave_up" if silent >= silent_client_secs else "tcp_probe"
         else:
             cls = "open"
         counts[cls] += 1
-        if cls in ("foreign_payload", "silent_until_server_close"):
+        if cls in FOREIGN:
             foreign.append({"class": cls, "port": c["port"], "client_port": c["client_port"],
                             "start": c["start"], "duration": round(c.get("end", c["start"]) - c["start"], 3),
                             "first_bytes": fp[1].hex() if fp else ""})
@@ -177,9 +189,11 @@ def main(argv=None):
     ap.add_argument("--json")
     ap.add_argument("--require-judged", action="store_true",
                     help="exit 3 when no BDPROXY1 connection was seen (a blind sentinel)")
+    ap.add_argument("--silent-client-secs", type=float, default=SILENT_CLIENT_SECS,
+                    help="a silent client that closes after this long is foreign, not a TCP probe")
     args = ap.parse_args(argv)
     try:
-        report = judge(args.pcap, args.records)
+        report = judge(args.pcap, args.records, args.silent_client_secs)
     except (OSError, ValueError) as e:
         print(f"sentinel: {e}", file=sys.stderr)
         return 2
