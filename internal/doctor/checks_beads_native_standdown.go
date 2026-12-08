@@ -56,7 +56,9 @@ func (c *BeadsNativeStandDownCheck) Run(_ *CheckContext) *CheckResult {
 	r.Details = append(r.Details,
 		"until the city restarts these scopes run on the bd CLI: dependency edge-payload reads refuse (no bd CLI equivalent), "+
 			"atomic close and multi-write transactions run as separate bd writes, counts fall back to list scans")
-	r.FixHint = "bd changed under a running city. Finish the bd upgrade per the gc 1.5.2 guidance (gc stop before bd migrate schema), then gc stop && gc start so native eligibility is re-evaluated"
+	r.FixHint = "bd changed under a running city. Finish the bd upgrade per the gc 1.5.2 guidance (gc stop before bd migrate schema). " +
+		"The stand-down is held for the life of the supervisor process: a scope returns to the native store only when bd_series and schema_compat both pass again, " +
+		"checked whenever its store is reopened (gc stop && gc start of the city). Restarting the supervisor clears it and re-evaluates native eligibility from scratch"
 	return r
 }
 

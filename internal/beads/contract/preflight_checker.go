@@ -53,9 +53,10 @@ type PreflightChecker struct {
 	// scope's BdStore would run. bd version never opens a store, so it
 	// answers before and after a schema migration alike. It feeds the
 	// bd_series gate; nil WARNs (series unconfirmed), which keeps the scope
-	// off the native store. An error wrapping exec.ErrNotFound means bd is not
-	// installed, the only bd_series WARN the unreachable-bd-context promotion
-	// accepts; any other error keeps the scope off the native store.
+	// off the native store. An error wrapping exec.ErrNotFound or ErrBDNotFound
+	// (IsBDAbsentError) means bd is not installed, the only bd_series WARN the
+	// unreachable-bd-context promotion accepts; any other error keeps the scope
+	// off the native store.
 	BDVersion func() (string, error)
 	// PinnedBeadsLibraryVersion is the go.mod beads version
 	// (internal/beads.PinnedLibraryVersion). bd_series compares against it
@@ -260,7 +261,7 @@ func (c PreflightChecker) checkIdentityMatch(scope string, metadata preflightMet
 		// whose probe should have succeeded, still degrades so its genuine probe
 		// failure is not silently ignored.
 		if c.DeferIdentityToNativeOpen != nil && c.DeferIdentityToNativeOpen(scope) {
-			return NewPreflightCheckResult(PreflightCheckIdentityMatch, PreflightCheckPass, "database identity deferred to native-open verification (external endpoint)", details)
+			return NewPreflightCheckResult(PreflightCheckIdentityMatch, PreflightCheckPass, identityDeferredSummary, details)
 		}
 		return NewPreflightCheckResult(PreflightCheckIdentityMatch, PreflightCheckWarn, "database project_id could not be confirmed", details)
 	}
@@ -518,21 +519,34 @@ func preflightVerdictForChecks(checks []PreflightCheckResult) PreflightVerdict {
 // reports that no bd executable is installed (see bdSeriesAbsentSummary): a
 // bd_series WARN for any other `bd version` failure leaves a bd that may be
 // serving the scope, so it keeps the fallback.
+//
+// That exception (G1, gc v1.5.2 bridge) rests only on proofs gc made over SQL
+// itself: a deferred (external-endpoint) identity or schema PASS does not
+// count, because with no bd and no bd context nothing else stands between the
+// linked library and the store but its main-lane open-time drift check.
 func degradedOnlyByUnreachableBDContext(checks []PreflightCheckResult, bdAbsent bool) bool {
-	identityVerified := false
+	identityVerified, identityDeferred, schemaDeferred, g1 := false, false, false, false
 	for _, check := range checks {
 		switch check.State {
 		case PreflightCheckFail:
 			return false
 		case PreflightCheckWarn:
-			absentBDSeries := check.ID == PreflightCheckBDSeries && bdAbsent
-			if !isBDContextDependentCheck(check.ID) && !absentBDSeries {
+			if check.ID == PreflightCheckBDSeries && bdAbsent {
+				g1 = true
+			} else if !isBDContextDependentCheck(check.ID) {
 				return false
 			}
 		}
 		if check.ID == PreflightCheckIdentityMatch && check.State == PreflightCheckPass {
 			identityVerified = true
+			identityDeferred = check.Summary == identityDeferredSummary
 		}
+		if check.ID == PreflightCheckSchemaCompat && check.State == PreflightCheckPass {
+			schemaDeferred = check.Summary == schemaDeferredSummary
+		}
+	}
+	if g1 && (identityDeferred || schemaDeferred) {
+		return false
 	}
 	return identityVerified
 }

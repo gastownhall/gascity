@@ -42,12 +42,6 @@ type fakeStandDownChecker struct {
 	maxInFlight int
 }
 
-func (f *fakeStandDownChecker) SchemaDeferredToNativeOpen(scope string) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.deferred[filepath.Clean(scope)]
-}
-
 func (f *fakeStandDownChecker) CheckBDSeries() contract.PreflightCheckResult {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -75,6 +69,9 @@ func (f *fakeStandDownChecker) CheckSchemaCompat(scope string) contract.Prefligh
 	f.inFlight--
 	f.schemaCalls++
 	f.schemaSeen = append(f.schemaSeen, filepath.Clean(scope))
+	if f.deferred[filepath.Clean(scope)] {
+		return contract.PreflightCheckResult{ID: contract.PreflightCheckSchemaCompat, State: contract.PreflightCheckPass, Summary: "database schema deferred to native-open verification (external endpoint)"}
+	}
 	state := f.schema[filepath.Clean(scope)]
 	if state == "" {
 		state = contract.PreflightCheckPass
@@ -334,23 +331,29 @@ func TestNativeStandDownMonitorRetriesATransientSeriesWarn(t *testing.T) {
 	}
 }
 
-// External / deferred endpoints are not cursor-read by the monitor: preflight
-// cannot read them either (their root login fails every time), and the native
-// open's forward-drift guard is their gate.
-func TestNativeStandDownMonitorSkipsDeferredEndpoints(t *testing.T) {
+// An external endpoint whose cursors gc cannot read (the deferred
+// schema_compat PASS: its root login fails) is not re-read every tick; the
+// library's open-time drift check is its gate. A readable one keeps being
+// checked.
+func TestNativeStandDownMonitorStopsReadingUnreadableExternalEndpoints(t *testing.T) {
 	root := t.TempDir()
 	local, external := filepath.Join(root, "local"), filepath.Join(root, "external")
 	h := newStandDownHarness(t, local, external)
 	h.checker.deferred = map[string]bool{filepath.Clean(external): true}
-	h.monitor.tick()
-	h.monitor.tick()
+	for i := 0; i < 3; i++ {
+		h.monitor.tick()
+	}
+	externalReads := 0
 	for _, seen := range h.checker.schemaSeen {
 		if seen == filepath.Clean(external) {
-			t.Fatal("schema cursors read for a deferred external endpoint")
+			externalReads++
 		}
 	}
-	if h.checker.schemaCalls != 2 {
-		t.Fatalf("schema checks = %d, want 2 (the local scope, once per tick)", h.checker.schemaCalls)
+	if externalReads != 1 {
+		t.Fatalf("unreadable external endpoint read %d times over 3 ticks, want once", externalReads)
+	}
+	if h.checker.schemaCalls != 4 {
+		t.Fatalf("schema checks = %d, want 4 (the local scope every tick, the external once)", h.checker.schemaCalls)
 	}
 }
 

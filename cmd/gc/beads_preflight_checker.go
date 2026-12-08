@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -37,13 +39,24 @@ func newBeadsPreflightChecker(cityPath, provider string) contract.PreflightCheck
 // environment and PATH the scope's BdStore uses, so the series gate judges
 // the bd that would actually serve the scope. bd version opens no store.
 func preflightBDVersionReader(cityPath string) func() (string, error) {
-	return preflightBDVersionReaderWith(bdCommandRunnerForCity(cityPath), cityPath)
+	read := preflightBDVersionReaderWith(bdCommandRunnerForCity(cityPath), cityPath)
+	return func() (string, error) {
+		// A bd that does not exist for the city is told apart from one that
+		// failed to answer: only the first may take the G1 exception.
+		if _, err := resolveBdBinaryForScope(cityPath, cityPath); errors.Is(err, errBdNotOnPath) {
+			return "", fmt.Errorf("%w: %w", contract.ErrBDNotFound, err)
+		}
+		return read()
+	}
 }
 
 func preflightBDVersionReaderWith(run beads.CommandRunner, dir string) func() (string, error) {
 	return func() (string, error) {
 		out, err := run(dir, "bd", "version")
 		if err != nil {
+			if errors.Is(err, errBdNotOnPath) || errors.Is(err, exec.ErrNotFound) {
+				return "", fmt.Errorf("%w: %w", contract.ErrBDNotFound, err)
+			}
 			return "", err
 		}
 		return strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0], nil
@@ -88,7 +101,7 @@ func preflightDatabaseSchemaCursorsReaderWith(
 			return 0, 0, false, err
 		}
 		defer conn.Close() //nolint:errcheck // returns the pinned connection to the pool
-		cursors, err := proxyendpoint.ReadCursorsOverConn(ctx, conn)
+		cursors, err := proxyendpoint.ReadCursorsDirect(ctx, conn)
 		if err != nil {
 			return 0, 0, false, err
 		}

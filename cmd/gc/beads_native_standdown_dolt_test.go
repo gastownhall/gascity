@@ -211,3 +211,38 @@ func TestNativeStandDownRealDoltTickCostAndDetection(t *testing.T) {
 	marker, ok, _ := beads.ReadNativeStandDownMarker(city)
 	t.Logf("marker ok=%v %+v", ok, marker)
 }
+
+// The per-tick cursor read is one round trip with no information_schema
+// probes; a missing cursor table still reads as version 0 (behind, not
+// gated), and a lane ahead of the library still FAILs.
+func TestNativeStandDownRealDoltCursorReadToleratesMissingTables(t *testing.T) {
+	t.Setenv("GC_BEADS", "")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+	d := startStandDownDolt(t)
+	root := t.TempDir()
+	city := filepath.Join(root, "city")
+	writeStandDownDoltScope(t, city, "city_canonical", d.port, "fbmissing")
+	raw, err := doltpool.Open("127.0.0.1", strconv.Itoa(d.port), "root", "", "fbmissing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checker := newBeadsPreflightChecker(city, "bd")
+	if got := checker.CheckSchemaCompat(city); got.State != contract.PreflightCheckPass || got.Details.SchemaVersion != 0 {
+		t.Fatalf("no cursor tables: %s %q main=%d, want PASS at 0", got.State, got.Summary, got.Details.SchemaVersion)
+	}
+	if _, err := raw.Exec("CREATE TABLE schema_migrations (version INT PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec("INSERT INTO schema_migrations VALUES (66)"); err != nil {
+		t.Fatal(err)
+	}
+	if got := checker.CheckSchemaCompat(city); got.State != contract.PreflightCheckPass || got.Details.SchemaVersion != 66 {
+		t.Fatalf("main only at 66: %s %q main=%d, want PASS at 66", got.State, got.Summary, got.Details.SchemaVersion)
+	}
+	if _, err := raw.Exec("INSERT INTO schema_migrations VALUES (74)"); err != nil {
+		t.Fatal(err)
+	}
+	if got := checker.CheckSchemaCompat(city); got.State != contract.PreflightCheckFail {
+		t.Fatalf("main at 74, ignored table missing: %s %q, want FAIL", got.State, got.Summary)
+	}
+}

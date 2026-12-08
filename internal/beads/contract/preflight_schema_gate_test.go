@@ -351,7 +351,8 @@ func TestPreflightPromotionRefusesAnUnreadableBd(t *testing.T) {
 // IsBDAbsentError is the one classifier both native schema gates (this
 // package's bd_series check and the beads-workspace binding) use for "no bd
 // answers this scope": only a missing executable counts, however it is
-// wrapped, and only as the typed error, never as message text.
+// wrapped, and only as a typed error (exec.ErrNotFound, or ErrBDNotFound from
+// gc's own bd resolver), never as message text.
 func TestIsBDAbsentErrorMatchesOnlyAMissingExecutable(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -360,6 +361,7 @@ func TestIsBDAbsentErrorMatchesOnlyAMissingExecutable(t *testing.T) {
 	}{
 		{"no bd executable", bdNotInstalled(), true},
 		{"wrapped", fmt.Errorf("running bd version: %w", bdNotInstalled()), true},
+		{"gc's resolver found no bd", fmt.Errorf("%w: %w", ErrBDNotFound, errors.New("bd not found in PATH")), true},
 		{"no error", nil, false},
 		{"pinned bd is gone", &os.PathError{Op: "fork/exec", Path: "/opt/bd/1.3.4/bd", Err: syscall.ENOENT}, false},
 		{"timeout", fmt.Errorf("bd version: %w", context.DeadlineExceeded), false},

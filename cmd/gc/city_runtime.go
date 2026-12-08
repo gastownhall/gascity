@@ -1228,6 +1228,21 @@ func (cr *CityRuntime) tick(
 		return
 	}
 
+	// WI-5: stand live native beads handles down to the bd CLI when bd changed
+	// release series or a store moved ahead of the linked library mid-run. It
+	// runs ahead of the filesystem-pressure gate: it is the data-integrity
+	// guard (a skipped tick would widen the window in which the old library
+	// can write into a migrated store), and its steady cost is one cursor read
+	// per native scope.
+	standDownStart := time.Now()
+	cr.nativeStandDownTick()
+	if trace != nil {
+		trace.RecordControllerOperation(TraceSiteControllerTickPhase, TraceReasonRetained, TraceOutcomeComplete, "native_standdown", time.Since(standDownStart), nil)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
 	if !configChanged && cr.shouldSkipTickForFSPressure(trace, trigger) {
 		cr.processConvergenceRequests(ctx)
 		completion = TraceCompletionCompleted
@@ -1247,15 +1262,6 @@ func (cr *CityRuntime) tick(
 	phaseStart := time.Now()
 	cr.ensureManagedDoltPublishedForTick()
 	recordPhase(TraceSiteControllerTickPhase, "managed_dolt_preflight", phaseStart, nil)
-	if ctx.Err() != nil {
-		return
-	}
-
-	// WI-5: stand live native beads handles down to the bd CLI when bd changed
-	// release series or a store moved ahead of the linked library mid-run.
-	phaseStart = time.Now()
-	cr.nativeStandDownTick()
-	recordPhase(TraceSiteControllerTickPhase, "native_standdown", phaseStart, nil)
 	if ctx.Err() != nil {
 		return
 	}

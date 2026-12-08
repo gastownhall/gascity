@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -227,7 +228,7 @@ func TestOpenStoreAtForCityStoodDownScopeNeedsBothChecksToPassOutright(t *testin
 	scope := filepath.Join(t.TempDir(), "city")
 	StandDownNativeScope(scope, "schema_compat", "store v74")
 	checker := factoryStandDownChecker(scope, "bd version 1.3.4 (x)", true)
-	checker.BDVersion = func() (string, error) { return "", errors.New("exec: bd: not found") }
+	checker.BDVersion = func() (string, error) { return "", &exec.Error{Name: "bd", Err: exec.ErrNotFound} }
 	checker.BDContext = func(string) (contract.PreflightBDContext, error) {
 		return contract.PreflightBDContext{}, errors.New("bd context unreachable")
 	}
