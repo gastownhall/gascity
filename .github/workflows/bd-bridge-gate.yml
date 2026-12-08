@@ -79,6 +79,8 @@ jobs:
         include:
           - { id: a-drill-proxied, args: "drill a-drill-proxied BD_CONTROL DOLT_PINNED proxied" }
           - { id: a-drill-split, args: "drill a-drill-split BD_CONTROL DOLT_PINNED split" }
+          - { id: a-drill-direct, args: "drill a-drill-direct BD_CONTROL DOLT_PINNED direct" }
+          - { id: a-drill-embedded, args: "drill a-drill-embedded BD_CONTROL DOLT_PINNED embedded" }
           - { id: b-proxied, args: "drill b-proxied BD_NEXT DOLT_NEXT proxied" }
           - { id: b-direct, args: "drill b-direct BD_NEXT DOLT_NEXT direct" }
           - { id: b-embedded, args: "drill b-embedded BD_NEXT DOLT_NEXT embedded" }
@@ -145,6 +147,8 @@ jobs:
           [
             {"id": "a-drill-proxied", "title": "control: bd 1.3.4, default proxied city"},
             {"id": "a-drill-split", "title": "control: bd 1.3.4, split-store city"},
+            {"id": "a-drill-direct", "title": "control: bd 1.3.4, bd-owned server mode"},
+            {"id": "a-drill-embedded", "title": "control: bd 1.3.4, adopted embedded workspace"},
             {"id": "b-proxied", "title": "bd 1.4: default proxied city"},
             {"id": "b-direct", "title": "bd 1.4: bd-owned server mode (--beads-transport direct)"},
             {"id": "b-embedded", "title": "bd 1.4: adopted embedded workspace"},

@@ -39,19 +39,24 @@ install_gcity() {
 last_json_field() {
   python3 - "$1" "$2" <<'PY'
 import json, sys
-val = ""
-for line in open(sys.argv[1], errors="replace"):
-    line = line.strip()
-    if not line.startswith("{"):
-        continue
+text = open(sys.argv[1], errors="replace").read()
+dec, val, key = json.JSONDecoder(), "", sys.argv[2]
+pos = 0
+while True:
+    # JSON documents (compact or pretty-printed) start at the head of a line.
+    i = text.find("\n{", pos)
+    if i < 0:
+        break
     try:
-        doc = json.loads(line)
+        doc, end = dec.raw_decode(text, i + 1)
     except ValueError:
+        pos = i + 1
         continue
+    pos = end
     if isinstance(doc, dict):
-        v = doc.get(sys.argv[2])
+        v = doc.get(key)
         if v is None and isinstance(doc.get("data"), dict):
-            v = doc["data"].get(sys.argv[2])
+            v = doc["data"].get(key)
         if v is not None:
             val = str(v)
 print(val)
@@ -70,7 +75,16 @@ sys.exit(0 if mode == sys.argv[2] else 1)
 PY
 }
 
-log_contains() { grep -Fq -- "$2" "$1"; }
+log_contains() { [[ -n "$2" ]] && grep -Fq -- "$2" "$1"; }
+
+# contains_all LOG ID...: every ID is non-empty and appears in LOG.
+contains_all() {
+  local f="$1" id
+  shift
+  for id in "$@"; do
+    [[ -n "$id" ]] && grep -Fq -- "$id" "$f" || return 1
+  done
+}
 
 stop_city() {
   gc_stop_all "$CITY"
@@ -106,7 +120,10 @@ init_city() { # TOPOLOGY KIND
   case "$topo" in
     proxied | split) check "city-is-proxied-server" "$kind" "$(dolt_mode_is "$CITY" proxied-server || true)" dolt_mode_is "$CITY" proxied-server ;;
     direct) check "city-is-server-mode" "$kind" "$(dolt_mode_is "$CITY" server || true)" dolt_mode_is "$CITY" server ;;
-    embedded) check "city-stays-embedded" "$kind" "$(dolt_mode_is "$CITY" embedded || true)" dolt_mode_is "$CITY" embedded ;;
+    # gc canonicalizes a managed scope to dolt_mode=server (see the
+    # bd-split-store notice), so the adopted mode is recorded, not judged;
+    # a-drill-embedded is the bd 1.3.4 control for it.
+    embedded) observe "city-dolt-mode-after-adopt" dolt_mode_is "$CITY" embedded ;;
   esac
   if [[ "$topo" == split ]]; then
     cat >>"$CITY/city.toml" <<'EOF'
@@ -149,10 +166,15 @@ work_loop() {
   expect_ok "bd-show-claimed-$sfx" "$kind" gcity bd show "$BEAD_CLAIMED" --json
   check "claim-persisted-$sfx" "$kind" "show reports in_progress + gate-worker" \
     bash -c "grep -q in_progress '$STEP_LOG' && grep -q gate-worker '$STEP_LOG'"
-  expect_ok "bd-ready-$sfx" "$kind" gcity bd ready --json
+  if [[ "${TOPOLOGY:-}" == split ]]; then
+    # gc bd refuses `ready` on a split city by design (relocated classes).
+    observe "bd-ready-$sfx" gcity bd ready --json
+  else
+    expect_ok "bd-ready-$sfx" "$kind" gcity bd ready --json
+  fi
   expect_ok "bd-list-all-$sfx" "$kind" gcity bd list --all --json
   check "list-sees-every-city-bead-$sfx" "$kind" "list contains open/claimed/closed" \
-    bash -c "grep -q '$BEAD_OPEN' '$STEP_LOG' && grep -q '$BEAD_CLAIMED' '$STEP_LOG' && grep -q '$BEAD_CLOSED' '$STEP_LOG'"
+    contains_all "$STEP_LOG" "$BEAD_OPEN" "$BEAD_CLAIMED" "$BEAD_CLOSED"
 
   MAIL_SUBJECT="gate-mail-$GATE_CELL-$sfx"
   expect_ok "mail-send-$sfx" "$kind" gcity mail send --to human -s "$MAIL_SUBJECT" -m "bridge gate body $sfx"
@@ -180,7 +202,7 @@ verify_manifest() {
   m="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mail_subject"])' "$MANIFEST")"
   expect_ok "read-list-$sfx" "$kind" gcity bd list --all --json
   check "read-all-city-items-$sfx" "$kind" "open=$o claimed=$c closed=$x" \
-    bash -c "grep -q '$o' '$STEP_LOG' && grep -q '$c' '$STEP_LOG' && grep -q '$x' '$STEP_LOG'"
+    contains_all "$STEP_LOG" "$o" "$c" "$x"
   expect_ok "read-claimed-$sfx" "$kind" gcity bd show "$c" --json
   check "claimed-state-intact-$sfx" "$kind" "in_progress/gate-worker" \
     bash -c "grep -q in_progress '$STEP_LOG' && grep -q gate-worker '$STEP_LOG'"
@@ -220,6 +242,7 @@ start_city() { # SUFFIX KIND
 
 cmd_drill() {
   local bd_version="$1" dolt_version="$2" topo="$3"
+  TOPOLOGY="$topo"
   setup_env
   install_gcity
   local bd dolt
@@ -294,13 +317,22 @@ cmd_upgrade() {
   check "premigration-guidance-names-the-migration" required \
     "gc start, gc bd or gc doctor names the migration step (/$GATE_MIGRATION_GUIDANCE_REGEX/)" \
     bash -c "grep -Eiq -- '$GATE_MIGRATION_GUIDANCE_REGEX' '$start_log' '$read_log' '$doctor_log'"
+  check "premigration-guidance-names-every-scope" required \
+    "a gc-printed migration line names the rig scope too (two databases to migrate, not one)" \
+    bash -c "grep -Eih -- '$GATE_MIGRATION_GUIDANCE_REGEX' '$start_log' '$doctor_log' | grep -q '$RIG_NAME'"
+  # The schema oracle: bd 1.4 itself reports the database's schema in its
+  # refusal. Still below v74 means nothing migrated behind the operator's back.
+  run_step "schema-oracle-premigration" gcity bd list --json
+  local at
+  at="$(grep -Eo 'database is at v[0-9]+' "$STEP_LOG" | head -1 | grep -Eo '[0-9]+' || true)"
+  check "no-silent-one-way-migration" required "bd $GATE_BD_NEXT reports the store at v${at:-?} (want < 74)" \
+    test -n "$at" -a "${at:-0}" -lt 74
   check "premigration-no-silent-success" required \
     "gc does not report a healthy city it cannot read (doctor must not be green while bd refuses the store)" \
     bash -c "grep -q '\\[exit 0\\]' '$read_log' || ! grep -q '\\[exit 0\\]' '$doctor_log'"
   stop_city p2
 
-  # No one-way migration happened behind the operator's back: bd 1.3.4 still
-  # reads every item.
+  # Nothing was corrupted by the 1.4 exposure: bd 1.3.4 still reads every item.
   use_tools "$GC_HOTFIX" "$bd_old" "$dolt_old"
   record "phase-2-oracle" info observe "bd $GATE_BD_CONTROL reads the store after the 1.4 exposure"
   start_city oracle required
@@ -322,8 +354,13 @@ cmd_upgrade() {
 
   # One-way, as documented: the old bd now refuses (recorded, not judged).
   use_tools "$GC_HOTFIX" "$bd_old" "$dolt_old"
-  run_step "old-bd-after-migration" bash -c "cd '$CITY' && bd list --json"
-  record "old-bd-after-migration" info observe "exit $STEP_RC (expected refusal): $(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
+  # Run 47971935410 (v1.5.1 base) saw bd 1.3.4 read a v74 store with exit 0,
+  # so the old bd is also asked to WRITE, and bd 1.4 then re-reads.
+  observe "old-bd-read-after-migration" bash -c "cd '$CITY' && bd list --json"
+  observe "old-bd-write-after-migration" bash -c "cd '$CITY' && bd create 'written by bd $GATE_BD_CONTROL into a migrated store' --json"
+  gc_stop_all "$CITY"
+  use_tools "$GC_HOTFIX" "$bd_new" "$dolt_new"
+  observe "new-bd-reads-after-old-write" bash -c "cd '$CITY' && bd list --all --json"
   gc_stop_all "$CITY"
 
   sentinel_stop_and_judge required
@@ -349,7 +386,7 @@ verify_manifest_readonly() { # SUFFIX KIND
   o="$(manifest_get open)" c="$(manifest_get claimed)" x="$(manifest_get closed)" r="$(manifest_get rig)" m="$(manifest_get mail_subject)"
   expect_ok "read-list-$sfx" "$kind" gcity bd list --all --json
   check "read-all-city-items-$sfx" "$kind" "open=$o claimed=$c closed=$x" \
-    bash -c "grep -q '$o' '$STEP_LOG' && grep -q '$c' '$STEP_LOG' && grep -q '$x' '$STEP_LOG'"
+    contains_all "$STEP_LOG" "$o" "$c" "$x"
   expect_ok "read-rig-$sfx" "$kind" gcity bd --rig "$RIG_NAME" show "$r" --json
   expect_ok "read-mail-$sfx" "$kind" gcity mail inbox --json
   check "mail-intact-$sfx" "$kind" "inbox holds $m" log_contains "$STEP_LOG" "$m"
