@@ -92,7 +92,7 @@ func TestProbeCitySchemaStatesBd13ProxiedStoreOpenedByNewerBD(t *testing.T) {
 		"/srv/city":          bd13ProxiedNewerBDOpened,
 		"/srv/rigs/frontend": bd13ProxiedNewerBDOpened,
 	})
-	stubSchemaScopeProxied(t, map[string]bool{"/srv/city": true, "/srv/rigs/backend": true})
+	stubSchemaScopeProxied(t, map[string]bool{"/srv/city": true})
 	res := probeCitySchemaStates("/srv/city", twoRigCity(), schemaProbeOptions{})
 	var states []string
 	for _, s := range res.Scopes {

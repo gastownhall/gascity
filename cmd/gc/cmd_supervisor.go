@@ -2966,6 +2966,11 @@ func prepareCityForSupervisor(cityPath, cityName string, cfg *config.City, stder
 
 	// Resolve rig paths and start bead store lifecycle.
 	resolveRigPaths(cityPath, cfg.Rigs)
+	// Under bd 1.3.x, the store-ahead check `gc start` applies before
+	// registration (bd 1.3.x would otherwise open a migrated proxied store).
+	if err := supervisorStoreAheadCheck(cityPath, cfg); err != nil {
+		return fmt.Errorf("beads lifecycle: %w", err)
+	}
 	if err := runStep("starting_bead_store", func() error {
 		return startBeadsLifecycle(cityPath, cityName, cfg, stderr)
 	}); err != nil {

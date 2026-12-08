@@ -192,6 +192,9 @@ func TestStoreAheadGuidanceNeverPromisesARefusal(t *testing.T) {
 // bd 1.3.x: bd 1.3.x would otherwise serve a migrated proxied store. The
 // failure it returns classifies as store-ahead (the 60s class).
 func TestSupervisorStoreAheadCheck(t *testing.T) {
+	oldApplies := supervisorStoreAheadApplies
+	supervisorStoreAheadApplies = func(string) bool { return true }
+	t.Cleanup(func() { supervisorStoreAheadApplies = oldApplies })
 	for _, tt := range []struct {
 		name  string
 		bd    string

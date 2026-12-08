@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -257,63 +258,63 @@ func TestProbeCitySchemaStatesBd13DetectsAStoreAhead(t *testing.T) {
 	}
 }
 
-// bd 1.3.x opens a proxied store (the gc init default) without checking its
-// schema, so it reads and writes one that bd 1.4 migrated, and a `bd count`
-// that succeeds there proves nothing. Under bd 1.3.x the probe does not read a
-// proxied scope at all and reports it as not checked, running or not, and
-// doctor's OK then speaks only for the stores bd 1.3.x does check. Under bd
-// 1.4 the same proxied scopes are read: bd 1.4 refuses a proxied store still
-// at the bd 1.3 schema.
-func TestProbeCitySchemaStatesBd13DoesNotCheckAProxiedStore(t *testing.T) {
+// Under bd 1.3.x a proxied store is read through its schema cursor: bd 1.3.x
+// opens one without checking its schema, so a `bd count` that succeeds proves
+// nothing there. gc doctor's real never-start probe reads a running city's
+// proxied stores the same way, through the runner without managed-Dolt
+// recovery, and its OK leaves no store unchecked. bd 1.4 reads every scope
+// with `bd count`.
+func TestProbeCitySchemaStatesBd13ReadsAProxiedStoreThroughItsCursor(t *testing.T) {
 	proxied := map[string]bool{"/srv/city": true, "/srv/rigs/frontend": true}
-	stubProxied := func() {
-		old := schemaScopeProxied
-		schemaScopeProxied = func(_, root string) bool { return proxied[root] }
-		t.Cleanup(func() { schemaScopeProxied = old })
+	cursors := map[string]map[string]string{
+		"/srv/city":          {"sql": "schema_cursor\n66\n"},
+		"/srv/rigs/frontend": {"sql": "schema_cursor\n66\n"},
 	}
-	census := stubSchemaProbe(t, "bd version 1.3.4 (Build: release/1.3.4@1a2b3c)", nil, nil)
-	stubProxied()
+	wantReads := "/srv/city: bd sql --csv " + schemaCursorQuery + "\n" +
+		"/srv/rigs/backend: bd count --json\n" +
+		"/srv/rigs/frontend: bd sql --csv " + schemaCursorQuery
+	reads := func(c *probeCensus) string {
+		calls := c.all()
+		sort.Strings(calls)
+		return strings.Join(calls, "\n")
+	}
+	stubSchemaProbe(t, "bd version 1.3.4 (Build: release/1.3.4@1a2b3c)", nil, nil)
+	stubSchemaScopeProxied(t, proxied)
+	census := stubSchemaProbeOutputs(t, cursors, nil)
 
 	res := probeCitySchemaStates("/srv/city", twoRigCity(), schemaProbeOptions{})
 	var states []string
 	for _, s := range res.Scopes {
 		states = append(states, s.Label()+"="+string(s.State))
 	}
-	if got := strings.Join(states, ","); got != "city=not_checked,frontend=not_checked,backend=current" {
-		t.Fatalf("states = %s, want the proxied city and rig not checked", got)
+	if got := strings.Join(states, ","); got != "city=current,frontend=current,backend=current" {
+		t.Fatalf("states = %s, want every store read and current", got)
 	}
-	for _, s := range res.Scopes[:2] {
-		if s.Detail != bd13ProxiedNotCheckedMessage {
-			t.Fatalf("%s detail = %q, want %q", s.Label(), s.Detail, bd13ProxiedNotCheckedMessage)
-		}
-	}
-	if calls := census.all(); len(calls) != 1 || calls[0] != "/srv/rigs/backend: bd count --json" {
-		t.Fatalf("bd calls = %q, want only the direct backend rig read", calls)
+	if got := reads(census); got != wantReads {
+		t.Fatalf("bd calls:\n%s\nwant:\n%s", got, wantReads)
 	}
 
-	// gc doctor, through its real never-start probe on a running city: the
-	// running proxied stores are still not read, and the OK names them.
-	census = stubSchemaProbe(t, "bd version 1.3.4 (Build: release/1.3.4@1a2b3c)", nil, nil)
-	stubProxied()
+	// gc doctor, through its real never-start probe on a running city.
+	stubSchemaProbe(t, "bd version 1.3.4 (Build: release/1.3.4@1a2b3c)", nil, nil)
+	stubSchemaScopeProxied(t, proxied)
+	census = stubSchemaProbeOutputs(t, cursors, nil)
 	oldStopped := doctorProxiedStoreNotRunning
 	doctorProxiedStoreNotRunning = func(string) bool { return false }
 	t.Cleanup(func() { doctorProxiedStoreNotRunning = oldStopped })
 	check := newBeadsSchemaMigrationDoctorCheck("/srv/city", twoRigCity(), nil, newDoctorStoreGate(true)).Run(&doctor.CheckContext{})
-	if check.Status != doctor.StatusOK {
-		t.Fatalf("doctor = %+v, want OK", check)
+	if check.Status != doctor.StatusOK || check.Message != "bd 1.3.4: no checked beads store is ahead of it" {
+		t.Fatalf("doctor = %+v, want OK with no store left unchecked", check)
 	}
-	for _, want := range []string{"bd 1.3.4: no checked beads store is ahead of it", "city, rig frontend: " + bd13ProxiedNotCheckedMessage} {
-		if !strings.Contains(check.Message, want) {
-			t.Fatalf("doctor message %q missing %q", check.Message, want)
-		}
+	if got := reads(census); got != wantReads {
+		t.Fatalf("doctor read:\n%s\nwant:\n%s", got, wantReads)
 	}
-	if calls := census.all(); len(calls) != 1 || calls[0] != "/srv/rigs/backend: bd count --json" {
-		t.Fatalf("doctor read %q, want only the direct backend rig", calls)
+	if got := census.withRecovery(); len(got) != 0 {
+		t.Fatalf("doctor read %q through the runner that recovers gc's managed Dolt server", got)
 	}
 
-	// bd 1.4 reads every proxied scope.
+	// bd 1.4 reads every proxied scope with bd count.
 	census = stubSchemaProbe(t, "bd version 1.4.0 (x)", nil, map[string]string{"/srv/city": bd14ProxiedRead})
-	stubProxied()
+	stubSchemaScopeProxied(t, proxied)
 	res = probeCitySchemaStates("/srv/city", twoRigCity(), schemaProbeOptions{})
 	if b := res.blocking(); len(b) != 1 || b[0].Label() != "city" || b[0].State != schemaPending {
 		t.Fatalf("bd 1.4: blocking = %+v, want the proxied city pending", b)

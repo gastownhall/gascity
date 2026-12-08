@@ -76,20 +76,19 @@ func TestBeadsSchemaMigrationCheckRows(t *testing.T) {
 			wantMessage: []string{"bd 1.3.4: no checked beads store is ahead of it", "(city: " + StoreNotRunningMessage + ")"},
 		},
 		{
-			// bd 1.3.x cannot check a proxied store at all. The OK speaks
-			// for the checked stores only, and names every scope it skipped
-			// next to its own reason.
-			name: "bd 1.3 proxied and stopped stores not checked",
+			// The OK speaks for the checked stores only, and names every
+			// scope it skipped next to its own reason.
+			name: "bd 1.3 stores not checked for different reasons",
 			rep: BeadsSchemaMigrationReport{BDVersion: "1.3.4", Probed: true, AheadOnly: true, Scopes: []BeadsSchemaScope{
-				{Label: "city", State: "not_checked", Detail: "not checked: bd 1.3.x opens a proxied store without checking its schema"},
+				{Label: "city", State: "not_checked", Detail: StoreNotRunningMessage + " (gc-managed Dolt server; the city is stopped)"},
 				{Label: "frontend", State: "not_checked", Detail: StoreNotRunningMessage},
-				{Label: "backend", State: "not_checked", Detail: "not checked: bd 1.3.x opens a proxied store without checking its schema"},
+				{Label: "backend", State: "not_checked", Detail: StoreNotRunningMessage + " (gc-managed Dolt server; the city is stopped)"},
 				{Label: "docs", State: "current"},
 			}},
 			wantStatus: StatusOK,
 			wantMessage: []string{
 				"bd 1.3.4: no checked beads store is ahead of it",
-				"(city, rig backend: not checked: bd 1.3.x opens a proxied store without checking its schema; rig frontend: " + StoreNotRunningMessage + ")",
+				"(city, rig backend: " + StoreNotRunningMessage + " (gc-managed Dolt server; the city is stopped); rig frontend: " + StoreNotRunningMessage + ")",
 			},
 		},
 		{
