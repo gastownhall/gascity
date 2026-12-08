@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -227,6 +228,13 @@ type scopeSchemaState struct {
 	// plain bd cannot reach it while the city is stopped, so the operator
 	// migrates it through `gc bd`, which starts that server.
 	ViaGC bool
+	// BdServer is a scope whose store bd serves with its own Dolt sql-server
+	// (`--beads-transport direct`): `gc stop` leaves that server running.
+	BdServer bool
+	// SharesCityDataDir is a rig on gc's legacy managed Dolt server whose
+	// database lives inside the city's Dolt data dir (its own .beads/dolt is
+	// empty), so its backup is the city's data dir.
+	SharesCityDataDir bool
 	// CityPath is the city the scope belongs to.
 	CityPath string
 	// BDExe is the city's pinned bd binary (cityBDExecutable), the one the
@@ -258,6 +266,36 @@ type schemaProbeScope struct {
 	// Proxied is a scope on bd's proxied-server path (bd starts the store's
 	// server itself).
 	Proxied bool
+	// BdServer and SharesCityDataDir: see scopeSchemaState.
+	BdServer          bool
+	SharesCityDataDir bool
+}
+
+// schemaScopeBdServer reports whether bd serves scopeRoot's store with its
+// own Dolt sql-server: bd's server mode keeps its server config at
+// .beads/dolt-server-config.yaml, a file gc never writes. Consulted for
+// server-mode scopes only. A variable so tests choose the topology.
+var schemaScopeBdServer = func(_, scopeRoot string) bool {
+	_, err := os.Stat(filepath.Join(scopeRoot, ".beads", "dolt-server-config.yaml"))
+	return err == nil
+}
+
+// schemaScopeSharesCityDataDir reports whether a rig's database lives inside
+// the city's Dolt data dir (gc's legacy managed layout). A variable so tests
+// choose the topology.
+var schemaScopeSharesCityDataDir = func(cityPath, scopeRoot string) bool {
+	return !samePath(cityPath, scopeRoot) && scopeStoreLivesInTheCitysManagedDolt(cityPath, scopeRoot)
+}
+
+// newSchemaProbeScope builds one probe scope with its topology.
+func newSchemaProbeScope(cityPath string, cfg *config.City, kind, name, root string) schemaProbeScope {
+	sc := schemaProbeScope{Kind: kind, Name: name, Root: root, Proxied: schemaScopeProxied(cityPath, root)}
+	sc.ViaGC = schemaScopeOnGCManagedServer(cityPath, cfg, root)
+	if sc.ViaGC {
+		sc.BdServer = schemaScopeBdServer(cityPath, root)
+		sc.SharesCityDataDir = kind == "rig" && schemaScopeSharesCityDataDir(cityPath, root)
+	}
+	return sc
 }
 
 // schemaScopeProxied reports whether scopeRoot is on bd's proxied-server
@@ -292,7 +330,7 @@ var schemaScopeOnGCManagedServer = func(cityPath string, cfg *config.City, scope
 func schemaMigrationScopes(cityPath string, cfg *config.City) []schemaProbeScope {
 	var scopes []schemaProbeScope
 	if schemaMigrationScopeEligible(cityPath, cityPath) {
-		scopes = append(scopes, schemaProbeScope{Kind: "city", Root: cityPath, ViaGC: schemaScopeOnGCManagedServer(cityPath, cfg, cityPath), Proxied: schemaScopeProxied(cityPath, cityPath)})
+		scopes = append(scopes, newSchemaProbeScope(cityPath, cfg, "city", "", cityPath))
 	}
 	if cfg == nil {
 		return scopes
@@ -304,7 +342,7 @@ func schemaMigrationScopes(cityPath string, cfg *config.City) []schemaProbeScope
 			continue
 		}
 		if schemaMigrationScopeEligible(cityPath, root) {
-			scopes = append(scopes, schemaProbeScope{Kind: "rig", Name: rig.Name, Root: root, ViaGC: schemaScopeOnGCManagedServer(cityPath, cfg, root), Proxied: schemaScopeProxied(cityPath, root)})
+			scopes = append(scopes, newSchemaProbeScope(cityPath, cfg, "rig", rig.Name, root))
 		}
 	}
 	return scopes
@@ -520,7 +558,7 @@ func probeCitySchemaStates(cityPath string, cfg *config.City, opts schemaProbeOp
 	res.Scopes = make([]scopeSchemaState, len(scopes))
 	forEachBounded(len(scopes), blockedRepairParallelism, func(i int) {
 		scope := scopes[i]
-		st := scopeSchemaState{Kind: scope.Kind, Name: scope.Name, Root: scope.Root, ViaGC: scope.ViaGC, CityPath: cityPath, BDExe: bdExe}
+		st := scopeSchemaState{Kind: scope.Kind, Name: scope.Name, Root: scope.Root, ViaGC: scope.ViaGC, BdServer: scope.BdServer, SharesCityDataDir: scope.SharesCityDataDir, CityPath: cityPath, BDExe: bdExe}
 		if opts.skip != nil {
 			if why, skip := opts.skip(scope); skip {
 				st.State = schemaNotChecked
@@ -694,7 +732,10 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 		line("")
 		for _, s := range pending {
 			line("  %s   schema v%d -> v%d   %s", scopeRow(s), s.DBMain, s.BinaryMain, migrationCommandFor(s))
-			if s.ViaGC && s.Remedy != remedyGatewayAdmin {
+			switch {
+			case s.ViaGC && s.BdServer && s.Remedy != remedyGatewayAdmin:
+				line("      (bd runs this store's Dolt server; the `gc bd` command shown migrates it)")
+			case s.ViaGC && s.Remedy != remedyGatewayAdmin:
 				line("      (gc-managed Dolt server: `gc bd` starts it for the migration; a plain bd cannot reach it)")
 			}
 			switch s.Remedy {
@@ -710,10 +751,34 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 		line("1.5.2 supports migrated stores (it uses the bd CLI for them).")
 		line("")
 		line("  1. gc stop %s", city)
+		var bdServed []scopeSchemaState
+		for _, s := range pending {
+			if s.BdServer {
+				bdServed = append(bdServed, s)
+			}
+		}
+		if len(bdServed) > 0 {
+			line("     `gc stop` leaves running the Dolt server bd runs for each of these stores; stop it:")
+			for _, s := range bdServed {
+				line("       cd %s && bd dolt stop", shellQuoteIfNeeded(s.Root))
+			}
+			line("     Make sure no dolt sql-server is still running for these stores before copying.")
+		}
 		line("  2. Back up every store listed while the city is stopped (a cold copy, outside .beads/):")
 		line(`       BACKUP="$HOME/gc-beads-backup-$(date +%%Y%%m%%d-%%H%%M%%S)" && mkdir -p "$BACKUP"`)
+		copied := map[string]bool{}
 		for _, s := range pending {
-			line(`       cp -a %s "$BACKUP/%s-dolt"`, shellQuoteIfNeeded(scopeDoltDataDir(s.Root)), backupLabel(s))
+			dir, label := scopeDoltDataDir(s.Root), backupLabel(s)
+			if s.SharesCityDataDir {
+				dir, label = scopeDoltDataDir(s.CityPath), "city"
+			}
+			if !copied[dir] {
+				copied[dir] = true
+				line(`       cp -a %s "$BACKUP/%s-dolt"`, shellQuoteIfNeeded(dir), label)
+			}
+			if s.SharesCityDataDir {
+				line("       (rig %s's database is inside the city copy: gc's managed Dolt server keeps it there)", s.Name)
+			}
 		}
 		line("  3. Run each store's command shown above. Do not set BD_IGNORE_SCHEMA_SKEW or")
 		line("     BD_ALLOW_MIGRATE, and migrate every store listed before starting the city.")
@@ -730,7 +795,7 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 			line("")
 		}
 		line("gc: these beads stores were migrated to a newer schema than bd %s knows,", bdVersion)
-		line("and bd %s refuses every read and write on them:", bdVersion)
+		line("and bd %s must not be used on them:", bdVersion)
 		line("")
 		for _, s := range ahead {
 			if s.OpenedByNewerBD {
@@ -889,7 +954,7 @@ func refuseStartForPendingMigration(cityPath string, stderr io.Writer, dryRun bo
 		return false
 	}
 	fmt.Fprintln(stderr)                                                                               //nolint:errcheck // best-effort stderr
-	fmt.Fprintln(stderr, "gc start: refusing to start: bd would refuse the beads stores listed above") //nolint:errcheck // best-effort stderr
+	fmt.Fprintln(stderr, "gc start: refusing to start: the beads stores listed above need the operator first") //nolint:errcheck // best-effort stderr
 	return true
 }
 

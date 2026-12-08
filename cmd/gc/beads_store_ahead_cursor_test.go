@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
@@ -180,11 +181,23 @@ func TestStoreAheadOfBD14GuidanceNamesANewerBD(t *testing.T) {
 // and that the way back is the backup.
 func TestStoreAheadGuidanceNeverPromisesARefusal(t *testing.T) {
 	text := migrationGuidanceText("/srv/city", "1.3.4", aheadCityProbe("/srv/city").Scopes)
-	if strings.Contains(text, "cannot use these stores") {
+	if strings.Contains(text, "cannot use these stores") || strings.Contains(text, "refuses every read and write") {
 		t.Fatalf("guidance claims bd 1.3.x cannot use the stores:\n%s", text)
 	}
 	if !strings.Contains(text, "Do not use bd 1.3.4 on these stores") || !strings.Contains(text, "restore") {
 		t.Fatalf("guidance must forbid bd 1.3.x and point at the backup:\n%s", text)
+	}
+}
+
+// gc start's refusal line does not claim bd refuses an ahead store either.
+func TestRefuseStartForStoreAheadNeverClaimsBdRefuses(t *testing.T) {
+	stubStartSchemaProbe(t, aheadCityProbe("/srv/city"))
+	var stderr bytes.Buffer
+	if !refuseStartForPendingMigration("/srv/city", &stderr, false) {
+		t.Fatal("want a refusal")
+	}
+	if strings.Contains(stderr.String(), "bd would refuse") || !strings.Contains(stderr.String(), "gc start: refusing to start") {
+		t.Fatalf("refusal text:\n%s", stderr.String())
 	}
 }
 
