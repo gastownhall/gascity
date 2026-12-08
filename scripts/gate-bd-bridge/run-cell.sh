@@ -249,7 +249,7 @@ cmd_drill() {
   bd="$(install_bd "$bd_version")"
   dolt="$(install_dolt "$dolt_version")"
   use_tools "$GC_HOTFIX" "$bd" "$dolt"
-  sentinel_start "$GATE_ROOT/w-$GATE_CELL"
+  sentinel_start "$GATE_ROOT/w-$GATE_CELL" "$GC_HOME" "$XDG_RUNTIME_DIR"
 
   init_city "$topo" required
   doctor_clean pre-start required
@@ -265,7 +265,13 @@ cmd_drill() {
   doctor_clean restart required
   stop_city final
 
-  sentinel_stop_and_judge required
+  # A bd 1.4 proxied scope must show the sentinel real BDPROXY1 traffic, or
+  # its silence proves nothing.
+  local require=""
+  if [[ "$bd_version" == "$GATE_BD_NEXT" && ( "$topo" == proxied || "$topo" == split ) ]]; then
+    require=--require-judged
+  fi
+  sentinel_stop_and_judge required "$require"
   finish "drill $topo: gc(hotfix) + bd $bd_version + dolt $dolt_version"
 }
 
@@ -280,7 +286,7 @@ cmd_upgrade() {
   bd_new="$(install_bd "$GATE_BD_NEXT")"
   dolt_old="$(install_dolt "$GATE_DOLT_CONTROL")"
   dolt_new="$(install_dolt "$GATE_DOLT_NEXT")"
-  sentinel_start "$GATE_ROOT/w-$GATE_CELL"
+  sentinel_start "$GATE_ROOT/w-$GATE_CELL" "$GC_HOME" "$XDG_RUNTIME_DIR"
 
   # Phase 0: the city as v1.5.1 users have it today.
   use_tools "$gc_base" "$bd_old" "$dolt_old"
@@ -363,7 +369,7 @@ cmd_upgrade() {
   observe "new-bd-reads-after-old-write" bash -c "cd '$CITY' && bd list --all --json"
   gc_stop_all "$CITY"
 
-  sentinel_stop_and_judge required
+  sentinel_stop_and_judge required --require-judged
   finish "upgrade drill: gc $GATE_GC_BASE_VERSION+bd $GATE_BD_CONTROL -> gc hotfix -> bd $GATE_BD_NEXT -> migrate"
 }
 

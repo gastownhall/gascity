@@ -22,7 +22,8 @@ Each TCP connection to a judged port is classified:
   tcp_probe                 no client payload, the client closed first
                             (a bare liveness dial)                     reported
   open                      capture ended mid-connection               reported
-Exit 1 when any connection is foreign, 0 otherwise, 2 on bad input.
+Exit 1 when any connection is foreign, 3 with --require-judged when no
+BDPROXY1 handshake was seen at all, 0 otherwise, 2 on bad input.
 """
 
 import argparse
@@ -174,6 +175,8 @@ def main(argv=None):
     ap.add_argument("--pcap", required=True)
     ap.add_argument("--records", required=True)
     ap.add_argument("--json")
+    ap.add_argument("--require-judged", action="store_true",
+                    help="exit 3 when no BDPROXY1 connection was seen (a blind sentinel)")
     args = ap.parse_args(argv)
     try:
         report = judge(args.pcap, args.records)
@@ -188,7 +191,12 @@ def main(argv=None):
     for c in report["foreign"]:
         print(f"FOREIGN {c['class']} port={c['port']} from={c['client_port']} "
               f"lasted={c['duration']}s first_bytes={c['first_bytes'] or '-'}")
-    return 1 if report["foreign"] else 0
+    if report["foreign"]:
+        return 1
+    if args.require_judged and not report["counts"]["bdproxy1"]:
+        print("BLIND: no BDPROXY1 handshake observed; the sentinel proved nothing")
+        return 3
+    return 0
 
 
 if __name__ == "__main__":

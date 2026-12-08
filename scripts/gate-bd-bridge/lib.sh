@@ -315,6 +315,8 @@ sentinel_start() { # ROOT...
     log "sentinel: no tcpdump/sudo; the foreign-handshake check will be recorded as unavailable"
   fi
   (
+    # The poll outlives missing roots and find errors; it must not inherit -e.
+    set +euo pipefail
     while :; do
       find "$@" -name proxy.pid -type f 2>/dev/null | while read -r f; do
         printf '{"file":%s,"seen":%s,"record":%s}\n' "$(json_str "$f")" "$(date +%s)" "$(tr -d '\n' <"$f" 2>/dev/null || echo null)"
@@ -325,8 +327,8 @@ sentinel_start() { # ROOT...
   GATE_POLL_PID=$!
 }
 
-sentinel_stop_and_judge() { # KIND
-  local kind="${1:-required}"
+sentinel_stop_and_judge() { # KIND [--require-judged]
+  local kind="${1:-required}" require="${2:-}"
   kill "$GATE_POLL_PID" 2>/dev/null || true
   if [[ -z "$GATE_TCPDUMP_PID" ]]; then
     record "no-plain-mysql-dial-of-bdproxy1-port" info observe "sentinel unavailable (no tcpdump or passwordless sudo)"
@@ -337,7 +339,9 @@ sentinel_stop_and_judge() { # KIND
   wait "$GATE_TCPDUMP_PID" 2>/dev/null || true
   sudo -n chown "$(id -u):$(id -g)" "$GATE_PCAP" 2>/dev/null || true
   run_step "sentinel-judge" python3 "$GATE_LIB_DIR/handshake_sentinel.py" \
-    --pcap "$GATE_PCAP" --records "$GATE_PORTS" --json "$GATE_OUT/sentinel.json"
+    --pcap "$GATE_PCAP" --records "$GATE_PORTS" --json "$GATE_OUT/sentinel.json" ${require:+"$require"}
+  # The capture is large; keep only the verdict unless the sentinel failed.
+  if [[ "$STEP_RC" -eq 0 ]]; then rm -f "$GATE_PCAP"; else gzip -f "$GATE_PCAP"; fi
   if [[ "$STEP_RC" -eq 0 ]]; then
     record "no-plain-mysql-dial-of-bdproxy1-port" pass "$kind" "$(tail_excerpt "$STEP_LOG")" "$STEP_LOG"
   else

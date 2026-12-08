@@ -127,6 +127,15 @@ class SentinelTest(unittest.TestCase):
         write_pcap(self.pcap, [])
         self.assertEqual(hs.main(["--pcap", self.pcap, "--records", self.records, "--json", out]), 0)
 
+    def test_require_judged_fails_a_blind_sentinel(self):
+        write_pcap(self.pcap, [])
+        with open(self.records, "w"):
+            pass
+        out = os.path.join(self.dir, "out.json")
+        self.assertEqual(hs.main(["--pcap", self.pcap, "--records", self.records, "--json", out]), 0)
+        self.assertEqual(hs.main(["--pcap", self.pcap, "--records", self.records, "--json", out,
+                                  "--require-judged"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
