@@ -496,22 +496,12 @@ func deleteSessionBeadAfterClose(store beads.SessionStore, id string) error {
 			log.Printf("gc api: deleting bead after close %s: already gone", id)
 			return nil
 		}
-		if !isRetryableStoreConflict(err) {
+		if !beads.IsRetryableConflict(err) || attempt == maxAttempts-1 {
 			return err
 		}
 		time.Sleep(time.Duration(attempt+1) * 25 * time.Millisecond)
 	}
 	return err
-}
-
-func isRetryableStoreConflict(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "Error 1213") ||
-		strings.Contains(msg, "40001") ||
-		strings.Contains(msg, "serialization failure")
 }
 
 func (s *Server) handleSessionPermissionMode(w http.ResponseWriter, r *http.Request) {
@@ -719,7 +709,7 @@ func (s *Server) enrichSessionResponseWithKeyedPaths(resp *sessionResponse, info
 	if resp.Running {
 		published, sp := configuredProgramStatusMode(cfg), s.state.SessionProvider()
 		ps := programStatusUnder(published, sp, info.SessionName)
-		shadowObservation(published, sp, info.SessionName, info.ID, session.ProviderFamilyFromInfo(info, ""), resp.Activity)
+		shadowObservation(published, sp, ps, info.SessionName, info.ID, session.ProviderFamilyFromInfo(info, ""), resp.Activity)
 		obs := observeProgram(ps, resp.Activity)
 		resp.ProgramStatus, resp.Activity, resp.ActivitySource = obs.status, obs.activity, obs.activitySource
 	}

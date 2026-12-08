@@ -582,7 +582,7 @@ func cmdMailCheckWithFormat(args []string, inject bool, hookFormat string, stdou
 	if cityPathErr != nil {
 		return doMailCheckFallback(args, inject, hookFormat, stdout, stderr)
 	}
-	c, reason := mailCheckAPIClient(cityPath)
+	c, reason := mailCheckClient(cityPath, inject)
 	// An injecting check reads the mailbox in process whatever the controller
 	// says (routeMailCheck), and any check without a controller does. Its config
 	// load above ran the builtin readiness pass the routing read needs, so
@@ -603,6 +603,25 @@ var mailCheckAPIClient = func(cityPath string) (*api.Client, string) {
 		return c, ""
 	}
 	return nil, apiClientFallbackReason(cityPath)
+}
+
+// mailInjectProbeClient resolves the client an injecting check probes for a
+// degraded-read notice before it reads the mailbox in process
+// (routeMailCheck): a standalone controller's [api] endpoint only
+// (standaloneAPIClient). In a supervisor-hosted city that probe would be a
+// supervisor inbox listing on every agent prompt, about half a second ahead of
+// the same read done locally, so there the hook reads the mailbox directly.
+// Indirected through a var so tests choose the client.
+var mailInjectProbeClient = standaloneAPIClient
+
+// mailCheckClient resolves the API client a `gc mail check` routes through:
+// mailInjectProbeClient for an injecting check, mailCheckAPIClient for every
+// other. An injecting check uses no fallback reason (routeMailCheck).
+func mailCheckClient(cityPath string, inject bool) (*api.Client, string) {
+	if inject {
+		return mailInjectProbeClient(cityPath), ""
+	}
+	return mailCheckAPIClient(cityPath)
 }
 
 // Route-log reasons for API-capable mail reads that take the local path
@@ -2040,9 +2059,9 @@ still marked.`,
 func newMailMarkUnreadCmd(stdout, stderr io.Writer) *cobra.Command {
 	var jsonOut bool
 	cmd := &cobra.Command{
-		Use:   "mark-unread <id>",
-		Short: "Mark a message as unread",
-		Long:  `Mark a message as unread. The message will appear again in inbox results.`,
+		Use:   "mark-unread <id>...",
+		Short: "Mark one or more messages as unread",
+		Long:  `Mark one or more messages as unread, taking IDs like mark-read. They will appear again in inbox results.`,
 		Args:  cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
 			code := 0
@@ -2864,28 +2883,44 @@ func doMailMarkUnread(mp mail.Provider, rec events.Recorder, args []string, stdo
 }
 
 func doMailMarkUnreadJSON(mp mail.Provider, rec events.Recorder, args []string, jsonOut bool, stdout, stderr io.Writer) int {
-	if len(args) < 1 {
+	ids := splitMessageIDArgs(args)
+	if len(ids) < 1 {
 		fmt.Fprintln(stderr, "gc mail mark-unread: missing message ID") //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	id := args[0]
-	if err := mp.MarkUnread(id); err != nil {
-		telemetry.RecordMailOp(context.Background(), "mark_unread", err)
-		fmt.Fprintf(stderr, "gc mail mark-unread: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
+	exit := 0
+	marked := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if err := mp.MarkUnread(id); err != nil {
+			telemetry.RecordMailOp(context.Background(), "mark_unread", err)
+			if len(ids) > 1 {
+				fmt.Fprintf(stderr, "gc mail mark-unread %s: %v\n", id, err) //nolint:errcheck // best-effort stderr
+			} else {
+				fmt.Fprintf(stderr, "gc mail mark-unread: %v\n", err) //nolint:errcheck // best-effort stderr
+			}
+			exit = 1
+			continue
+		}
+		telemetry.RecordMailOp(context.Background(), "mark_unread", nil)
+		rec.Record(events.Event{
+			Type:    events.MailMarkedUnread,
+			Actor:   eventActor(),
+			Subject: id,
+			Payload: mailEventPayload(nil),
+		})
+		marked = append(marked, id)
+		if !jsonOut {
+			fmt.Fprintf(stdout, "Marked %s as unread\n", id) //nolint:errcheck // best-effort stdout
+		}
 	}
-	telemetry.RecordMailOp(context.Background(), "mark_unread", nil)
-	rec.Record(events.Event{
-		Type:    events.MailMarkedUnread,
-		Actor:   eventActor(),
-		Subject: id,
-		Payload: mailEventPayload(nil),
-	})
-	if jsonOut {
-		return writeCLIJSONLineOrExit(stdout, stderr, "gc mail mark-unread", mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.mark-unread", Action: "mark-unread", ID: id, IDs: []string{id}, Count: intRef(1)})
+	if jsonOut && exit == 0 {
+		result := mailActionResult{SchemaVersion: "1", OK: true, Command: "mail.mark-unread", Action: "mark-unread", IDs: marked, Count: intRef(len(marked))}
+		if len(marked) == 1 {
+			result.ID = marked[0]
+		}
+		return writeCLIJSONLineOrExit(stdout, stderr, "gc mail mark-unread", result)
 	}
-	fmt.Fprintf(stdout, "Marked %s as unread\n", id) //nolint:errcheck // best-effort stdout
-	return 0
+	return exit
 }
 
 // cmdMailDelete deletes a message.

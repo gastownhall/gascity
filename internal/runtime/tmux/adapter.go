@@ -107,14 +107,22 @@ func NewProviderWithConfig(cfg Config) *Provider {
 // detection, command launch verification, permission warning dismissal,
 // and runtime readiness polling. Steps are conditional on Config fields;
 // an agent with no startup hints gets fire-and-forget.
-func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) error {
+func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) (err error) {
+	// A handback belongs to this start alone: cleared before anything can
+	// return, and again when the start fails, so its caller takes only the
+	// nudge of a start that succeeded.
+	p.tm.handbacks.set(name, "")
+	defer func() {
+		if err != nil {
+			p.tm.handbacks.set(name, "")
+		}
+	}()
 	if cfg.FreshOnly {
 		// Refuse a held name before any file is staged or pre_start runs.
 		if err := refuseHeldName(p.startOps(cfg, true), name); err != nil {
 			return err
 		}
 	}
-	var err error
 	cfg.Env, err = ensureInstanceToken(cfg.Env)
 	if err != nil {
 		return fmt.Errorf("ensuring instance token: %w", err)
@@ -289,7 +297,8 @@ func (p *Provider) RunLive(name string, cfg runtime.Config) error {
 // Relaunch re-launches the agent inside an already-provisioned (warm) tmux
 // session without re-creating it: the box, its session environment, and any
 // staged overlay/copy files are left intact; only the agent command is respawned
-// (respawn-pane -k) and the post-launch orchestration re-run. This is the
+// (respawn-pane -k), the MouseOn options applied as Start applies them, and the
+// post-launch orchestration re-run. This is the
 // agent-half of the runtime/transport un-weld (B1) — it lets the reconciler apply
 // a launch-only config change without the full reprovision a Stop+Start forces.
 // Unlike Start it does NOT regenerate the instance token, re-inject env hints, or
@@ -303,7 +312,9 @@ func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config
 	// neither confirmed delivery nor the durable evidence that suppression
 	// is predicated on.
 	// Like Start, never under a caller's input fence (FI9).
+	p.tm.handbacks.set(name, "")
 	if err := doRelaunchSession(withoutInputFence(ctx), p.startOps(cfg, false), name, cfg, p.cfg.SetupTimeout); err != nil {
+		p.tm.handbacks.set(name, "")
 		return err
 	}
 	p.cache.Invalidate()
@@ -348,6 +359,8 @@ func (p *Provider) Interrupt(name string) error {
 func (p *Provider) interrupt(ctx context.Context, name string) error {
 	if p.tm.shadowing() {
 		p.tm.shadowNoteInterrupt(name)
+	} else {
+		p.tm.noteProgramInterrupt(name)
 	}
 	if p.tm.isClaudeTarget(name) {
 		handled, err := p.tm.cancelClaudeApproval(ctx, name)
@@ -461,7 +474,19 @@ func (p *Provider) ProcessAlive(name string, processNames []string) bool {
 // FindRuntimesBySessionID implements [runtime.ProcessTableScanner].
 func (p *Provider) FindRuntimesBySessionID(id string) ([]runtime.LiveRuntime, error) {
 	found, scanErr := proctable.ScanBySessionID(id)
+	if len(found) == 0 {
+		// Nothing to classify: tracking can only mark entries already in found,
+		// so skip the tmux round-trips (a list plus a meta read per session).
+		return found, scanErr
+	}
 	running, listErr := p.ListRunning("")
+	if runtime.IsRuntimeServerAbsent(listErr) {
+		// No tmux server means no session can be gc-tracked, so every scanned
+		// root is provably untracked. Treating this as a scan failure refused
+		// the first start of every city (and every start after the server
+		// exits), because nothing would ever start the server.
+		running, listErr = nil, nil
+	}
 	if listErr != nil {
 		// Fail CLOSED: without the live-session list we cannot prove which
 		// scanned roots are gc-tracked, so none is marked tracked. Marking
@@ -778,6 +803,13 @@ func (p *Provider) StopBackgroundWork(ctx context.Context, name string) error {
 	return p.tm.StopBackgroundWork(ctx, name)
 }
 
+// HasBackgroundWork reports whether a Codex or Claude session has background
+// terminals or shells running outside its turn. It implements
+// [runtime.BackgroundWorkObserver]; see [Tmux.HasBackgroundWork].
+func (p *Provider) HasBackgroundWork(name string) (bool, error) {
+	return p.tm.HasBackgroundWork(name)
+}
+
 // ResetInterruptedTurn discards the just-interrupted Gemini user turn without
 // restarting the session.
 //
@@ -850,7 +882,9 @@ func (p *Provider) DismissKnownDialogs(ctx context.Context, name string, timeout
 
 // Nudge sends a message to the named session to wake or redirect the agent.
 // By default, waits for the agent to be idle before sending (wait-idle mode)
-// to avoid interrupting active tool calls. If the agent doesn't become idle
+// to avoid interrupting active tool calls. A blocking mid-session dialog the
+// nudge dismisses anyway (such as the session-limit chooser, which never
+// reads idle) is dismissed before that wait. If the agent doesn't become idle
 // within NudgeIdleTimeout, sends immediately as a fallback — unless the
 // provider's submit keys would interrupt the turn still running there (Codex's
 // Escape-led submit): then nothing is typed and the error wraps
@@ -874,6 +908,9 @@ func (p *Provider) nudge(ctx context.Context, name string, content []runtime.Con
 		if err := p.tm.checkNoApprovalPrompt(name); errors.Is(err, runtime.ErrPendingInteraction) {
 			return err
 		}
+		// Nor does a blocking mid-session dialog, which the nudge clears
+		// before its text anyway: clear it now, not after the whole wait.
+		p.tm.dismissMidSessionDialogBeforeIdleWait(ctx, name)
 		// Best-effort wait — if it fails (session gone, timeout), proceed
 		// with the nudge anyway. The message may arrive during active work,
 		// but Claude's cooperative queue will handle it at the next turn.
@@ -1517,6 +1554,7 @@ type startOps interface {
 	paneBusy(name string) (bool, error)
 	setRemainOnExit(name string) error
 	disableMouseAndActivity(name string) error
+	applyMouseMode(name string, mouseOn bool) error
 	runSetupCommand(ctx context.Context, cmd string, env map[string]string, timeout time.Duration) error
 }
 
@@ -1686,6 +1724,29 @@ type startupLadderShadower interface {
 // are returned as they are.
 func (o *tmuxStartOps) shadowStartupLadder(name string, send func() error, busy func() (bool, error)) (func() error, func() (bool, error)) {
 	return o.tm.shadowStartupLadder(name, send, busy)
+}
+
+// startupLadderDecider is the start ops' seam for the startup ladder's
+// decisions under the program-status switch on (Tmux.programStartupLadder),
+// and for the nudge a ladder the program's record held back through hands
+// back to the start's caller; ops that do not implement it decide with the
+// scan alone.
+type startupLadderDecider interface {
+	programStartupLadder(name string, arm runtime.ProgramStatusArm, send func() error, busy func() (bool, error)) (func() error, func() (bool, error))
+	handBackStartupNudge(name, nudge string)
+}
+
+// programStartupLadder wraps send and busy to decide with the program's
+// record under the switch on, for a start whose arm opts into it
+// (Tmux.programStartupLadder). Otherwise both are returned as they are.
+func (o *tmuxStartOps) programStartupLadder(name string, arm runtime.ProgramStatusArm, send func() error, busy func() (bool, error)) (func() error, func() (bool, error)) {
+	return o.tm.programStartupLadder(name, arm, send, busy)
+}
+
+// handBackStartupNudge keeps nudge for the start's caller to take
+// (Provider.TakeStartupNudgeHandback).
+func (o *tmuxStartOps) handBackStartupNudge(name, nudge string) {
+	o.tm.handbacks.set(name, nudge)
 }
 
 func (o *tmuxStartOps) hasSession(name string) (bool, error) {
@@ -1879,9 +1940,30 @@ func (o *tmuxStartOps) disableMouseAndActivity(name string) error {
 	return nil
 }
 
+// applyMouseMode leaves the session's mouse option and the agent window's
+// monitor-activity option as doStartSession leaves a session it creates: both
+// "off" when mouseOn is false (disableMouseAndActivity), and neither set when
+// mouseOn is true, so the global settings show through. The agent pane is the
+// target, so a window a human opened and focused is left alone.
+func (o *tmuxStartOps) applyMouseMode(name string, mouseOn bool) error {
+	target, err := o.tm.agentPaneTarget(name)
+	if err != nil {
+		return err
+	}
+	if mouseOn {
+		_, mouseErr := o.tm.run("set-option", "-u", "-t", target, "mouse")
+		_, activityErr := o.tm.run("set-option", "-wu", "-t", target, "monitor-activity")
+		return errors.Join(mouseErr, activityErr)
+	}
+	_, mouseErr := o.tm.run("set-option", "-t", target, "mouse", "off")
+	_, activityErr := o.tm.run("set-option", "-w", "-t", target, "monitor-activity", "off")
+	return errors.Join(mouseErr, activityErr)
+}
+
 func (o *tmuxStartOps) runSetupCommand(ctx context.Context, cmd string, env map[string]string, timeout time.Duration) error {
-	// Read the base env before arming the deadline: execenv.Environ waits out
-	// an in-flight native store open, and that wait is not the command's.
+	// Read the base env before arming the deadline, so the read is not the
+	// command's. During a native store open it is the environment as the open
+	// found it.
 	baseEnv := execenv.Environ()
 	// Deadline shape: with setupMaxTimeout unset (the default) the command
 	// gets the historical fixed wall-clock deadline. With it set, the budget
@@ -2168,7 +2250,8 @@ func finishLaunch(ctx context.Context, ops startOps, name string, cfg runtime.Co
 
 // doRelaunchSession relaunches the agent inside an ALREADY-PROVISIONED (warm) box
 // without re-creating it: it respawns the agent pane with the (possibly changed)
-// launch command, then re-runs the post-launch orchestration. This is the in-repo
+// launch command, applies the (possibly changed) MouseOn options, then re-runs
+// the post-launch orchestration. This is the in-repo
 // pragmatic half of the runtime/transport un-weld (B1) — Provision still owns box
 // creation; this owns the agent's launch into a box that already exists. The box
 // MUST exist: a missing session is an error, not a silent re-provision (the
@@ -2208,6 +2291,10 @@ func doRelaunchSession(ctx context.Context, ops startOps, name string, cfg runti
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("relaunch: respawning agent in session %q: %w", name, err)
 	}
+	// MouseOn is launch-half, so a mouse_mode change relaunches the agent in
+	// this box, whose options doStartSession set for the old value. Apply the
+	// new one the same way. Best-effort, as in doStartSession.
+	_ = ops.applyMouseMode(name, cfg.MouseOn)
 
 	return finishLaunch(ctx, ops, name, cfg, setupTimeout)
 }
@@ -2304,6 +2391,10 @@ func launchOrchestration(ctx context.Context, ops startOps, name string, cfg run
 		if sh, ok := ops.(startupLadderShadower); ok {
 			send, busy = sh.shadowStartupLadder(name, send, busy)
 		}
+		decider, decides := ops.(startupLadderDecider)
+		if decides {
+			send, busy = decider.programStartupLadder(name, cfg.ProgramStatus, send, busy)
+		}
 		if err := sendStartupNudgeWithRetry(ctx,
 			send,
 			func(d time.Duration) { _ = sleepWithContext(ctx, d) },
@@ -2330,7 +2421,17 @@ func launchOrchestration(ctx context.Context, ops startOps, name string, cfg run
 			// startup turn started from an argv prompt can outlast the
 			// ladder. That is a warning too, with no claim of delivery. Any
 			// other error still fails the start.
+			// A nudge the program's own record held back through the whole
+			// ladder (errStartupNudgeBlocked, switch on only: a dialog the
+			// nudge would answer) was not typed. It is a warning too, never a
+			// start failure (design §10.2 row A20), and the nudge is handed
+			// back for the start's caller to queue behind the dialog.
 			switch {
+			case errors.Is(err, errStartupNudgeBlocked):
+				fmt.Fprintf(os.Stderr, "warning: startup nudge to %q not delivered: %v\n", name, err)
+				if decides {
+					decider.handBackStartupNudge(name, cfg.Nudge)
+				}
 			case errors.Is(err, runtime.ErrSessionBusy), errors.Is(err, errNudgeSubmitHeld):
 				fmt.Fprintf(os.Stderr, "warning: startup nudge to %q not delivered: a running turn held its submit back: %v\n", name, err)
 			case errors.Is(err, ErrNudgeSubmitUnconfirmed), errors.Is(err, ErrNudgeSubmitDeliveredUnobserved):
@@ -2349,10 +2450,24 @@ func launchOrchestration(ctx context.Context, ops startOps, name string, cfg run
 	}
 
 	// Step 6.5: Run session_live commands (idempotent, re-applicable).
+	//
+	// The nudge above is warning-only, but each confirm poll is a tmux
+	// capture that does not watch ctx. Under load those polls consume the
+	// parent deadline after the nudge was already classified unconfirmed.
+	// Returning that deadline fails Start, and Provider.Start then tears
+	// down a session that is still alive. Treat it like a ready-probe
+	// deadline: keep going when the session survived. A real cancel, or a
+	// deadline whose session has already died, still fails the start.
+	// The kept session still gets its session_live commands: they run
+	// detached from the lapsed deadline, each bounded by setupTimeout.
+	liveCtx := ctx
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("sending startup nudge: %w", err)
+		if err := ignoreDeadlineIfSessionAlive(ops, name, "sending startup nudge", err); err != nil {
+			return err
+		}
+		liveCtx = context.WithoutCancel(ctx)
 	}
-	runSessionLive(ctx, ops, name, cfg, os.Stderr, setupTimeout)
+	runSessionLive(liveCtx, ops, name, cfg, os.Stderr, setupTimeout)
 
 	return nil
 }
@@ -2453,7 +2568,7 @@ func sendStartupNudgeWithRetry(ctx context.Context, send func() error, sleep fun
 	var err error
 	for attempt := 0; ; attempt++ {
 		err = send()
-		if err == nil || (!errors.Is(err, ErrNudgeSubmitUnconfirmed) && !errors.Is(err, runtime.ErrSessionBusy)) {
+		if err == nil || (!errors.Is(err, ErrNudgeSubmitUnconfirmed) && !errors.Is(err, runtime.ErrSessionBusy) && !errors.Is(err, errStartupNudgeBlocked)) {
 			return err
 		}
 		if attempt >= len(startupNudgeRetryBackoffs) {

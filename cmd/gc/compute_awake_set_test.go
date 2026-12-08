@@ -691,18 +691,43 @@ func TestNamedOnDemand_ExplicitWakeWakesWithoutDemand(t *testing.T) {
 		Agents:        []AwakeAgent{{QualifiedName: "hello-world/refinery"}},
 		NamedSessions: []AwakeNamedSession{{Identity: "hello-world/refinery", Template: "hello-world/refinery", Mode: "on_demand"}},
 		SessionBeads: []AwakeSessionBead{{
-			ID:            "mc-1",
-			SessionName:   "hello-world--refinery",
-			Template:      "hello-world/refinery",
-			State:         "asleep",
-			ExplicitWake:  true,
-			NamedIdentity: "hello-world/refinery",
-			WaitHold:      true,
+			ID:                    "mc-1",
+			SessionName:           "hello-world--refinery",
+			Template:              "hello-world/refinery",
+			State:                 "asleep",
+			ExplicitWake:          true,
+			ExplicitWakeStartable: true,
+			NamedIdentity:         "hello-world/refinery",
+			WaitHold:              true,
 		}},
 		Now: now,
 	})
 	assertAwake(t, result, "hello-world--refinery")
 	assertReason(t, result, "hello-world--refinery", "explicit-wake")
+}
+
+// TestNamedOnDemand_ExplicitWakeWhoseAgentCannotStartStaysAsleep pins that
+// the explicit-wake arm acts on the bridge's verdict on the row's agent
+// (ExplicitWakeStartable: resolved as the session was built, its rig's
+// suspension included), not on the agent list: neither an unsuspended agent
+// of the template's exact name nor one of its base name wakes a row whose
+// agent cannot start, such as a rig's session of a scope="rig" agent with no
+// dir on a suspended rig, or a template whose rig is not configured.
+func TestNamedOnDemand_ExplicitWakeWhoseAgentCannotStartStaysAsleep(t *testing.T) {
+	result := computeAwakeSetChecked(t, AwakeInput{
+		Agents:        []AwakeAgent{{QualifiedName: "rig-a/worker"}, {QualifiedName: "worker"}},
+		NamedSessions: []AwakeNamedSession{{Identity: "rig-a/worker", Template: "rig-a/worker", Mode: "on_demand"}},
+		SessionBeads: []AwakeSessionBead{{
+			ID:            "mc-1",
+			SessionName:   "rig-a--worker",
+			Template:      "rig-a/worker",
+			State:         "asleep",
+			ExplicitWake:  true,
+			NamedIdentity: "rig-a/worker",
+		}},
+		Now: now,
+	})
+	assertAsleep(t, result, "rig-a--worker")
 }
 
 func TestNamedOnDemand_WorkDone_StaysAwakeUntilIdle(t *testing.T) {
@@ -2710,5 +2735,86 @@ func TestAssignedWork_NoRecordedCurrent_FirstMatchAnchors(t *testing.T) {
 	}
 	if d.RequiresFreshCycle {
 		t.Fatal("RequiresFreshCycle = true, want false — no recorded current means no divergence")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Fresh-cycle divergence compares workflow roots, not anchor bead ids
+// (sys-by2243.118): advancing to the next step of the same molecule is not a
+// reassignment; being pointed at another workflow or a standalone bead is.
+// ---------------------------------------------------------------------------
+
+// All cases anchor on the closed step-1; only the recorded root and the
+// remaining assigned work vary.
+func freshCycleInput(recordedRoot string, work []AwakeWorkBead) AwakeInput {
+	return AwakeInput{
+		Agents: []AwakeAgent{{QualifiedName: "rig/hudson"}},
+		SessionBeads: []AwakeSessionBead{{
+			ID: "gc-1", SessionName: "hudson-gc-1", Template: "rig/hudson",
+			State:                           "active",
+			CurrentlyProcessingBeadID:       "step-1",
+			CurrentlyProcessingWorkflowRoot: recordedRoot,
+		}},
+		WorkBeads:       work,
+		RunningSessions: map[string]bool{"hudson-gc-1": true},
+		Now:             now,
+	}
+}
+
+func TestAssignedWork_NextStepOfSameWorkflow_NoFreshCycle(t *testing.T) {
+	// Step 1 (recorded) was closed, so it is no longer among the assigned work;
+	// steps 2 and 3 of the same molecule remain assigned to the session.
+	d := ComputeAwakeSet(freshCycleInput("root-A", []AwakeWorkBead{
+		{ID: "step-2", Assignee: "hudson-gc-1", Status: "open", Ready: true, WorkflowRoot: "root-A"},
+		{ID: "step-3", Assignee: "hudson-gc-1", Status: "open", Ready: true, WorkflowRoot: "root-A"},
+	}))["hudson-gc-1"]
+	if d.AssignedWorkBeadID != "step-2" || d.AssignedWorkflowRoot != "root-A" {
+		t.Fatalf("anchor = %q root %q, want step-2 / root-A", d.AssignedWorkBeadID, d.AssignedWorkflowRoot)
+	}
+	if d.RequiresFreshCycle {
+		t.Fatal("RequiresFreshCycle = true, want false — next step of the same workflow is not a reassignment")
+	}
+}
+
+func TestAssignedWork_PrefersSiblingStepOverUnrelatedCandidate(t *testing.T) {
+	d := ComputeAwakeSet(freshCycleInput("root-A", []AwakeWorkBead{
+		{ID: "other", Assignee: "hudson-gc-1", Status: "in_progress", WorkflowRoot: "root-B"},
+		{ID: "step-2", Assignee: "hudson-gc-1", Status: "open", Ready: true, WorkflowRoot: "root-A"},
+	}))["hudson-gc-1"]
+	if d.AssignedWorkBeadID != "step-2" {
+		t.Fatalf("anchor = %q, want the sibling step-2 over the first candidate", d.AssignedWorkBeadID)
+	}
+	if d.RequiresFreshCycle {
+		t.Fatal("RequiresFreshCycle = true, want false")
+	}
+}
+
+func TestAssignedWork_DifferentWorkflow_EmitsFreshCycle(t *testing.T) {
+	d := ComputeAwakeSet(freshCycleInput("root-A", []AwakeWorkBead{
+		{ID: "step-9", Assignee: "hudson-gc-1", Status: "open", Ready: true, WorkflowRoot: "root-B"},
+	}))["hudson-gc-1"]
+	if !d.RequiresFreshCycle || d.AssignedWorkBeadID != "step-9" {
+		t.Fatalf("decision = %+v, want fresh cycle onto step-9 (different workflow)", d)
+	}
+}
+
+func TestAssignedWork_StandaloneReassign_EmitsFreshCycle(t *testing.T) {
+	// The #1893 case: an operator points the alive session at a standalone bead.
+	d := ComputeAwakeSet(freshCycleInput("root-A", []AwakeWorkBead{
+		{ID: "wb-solo", Assignee: "hudson-gc-1", Status: "in_progress"},
+	}))["hudson-gc-1"]
+	if !d.RequiresFreshCycle || d.AssignedWorkBeadID != "wb-solo" || d.AssignedWorkflowRoot != "" {
+		t.Fatalf("decision = %+v, want fresh cycle onto standalone wb-solo", d)
+	}
+}
+
+func TestAssignedWork_LegacySessionWithoutRecordedRoot_KeepsIDRule(t *testing.T) {
+	// A session that recorded an anchor before roots existed keeps the id-only
+	// divergence until its next wake stamps a root.
+	d := ComputeAwakeSet(freshCycleInput("", []AwakeWorkBead{
+		{ID: "step-2", Assignee: "hudson-gc-1", Status: "open", Ready: true, WorkflowRoot: "root-A"},
+	}))["hudson-gc-1"]
+	if !d.RequiresFreshCycle {
+		t.Fatal("RequiresFreshCycle = false, want true — no recorded root to compare")
 	}
 }
