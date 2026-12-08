@@ -902,6 +902,10 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			parked,
 			trace,
 		)
+		// A partial read cannot show demand unmet, so it leaves every wait as is.
+		if !storePartial && len(scaleCheckPartialTemplates) == 0 {
+			recordUnmetPoolDemand(trace, cfg, sessionBeads.OpenInfos(), poolDesiredStates, scaleCheckCounts, scaleCheckDemandByTemplate, poolDecisionTime)
+		}
 		bp.configurePoolSessionCreateFairShare(poolDesiredStates)
 		recordDemandSubPhase(trace, "demand_snapshot.compute_pool_desired", subPhaseStart, map[string]any{
 			"pools":      len(poolDesiredStates),

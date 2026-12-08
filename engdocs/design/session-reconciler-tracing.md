@@ -568,6 +568,10 @@ Initial triggers include:
 - `config_drift_drain_started`
 - `drain_timeout`
 - `unknown_state_skipped`
+- `unmet_demand`: a pool template's `scale_check` demand has produced no
+  session request, and found no session already being created or free to
+  claim it, for 5 minutes; the arm is re-taken each time it lapses while the
+  wait lasts
 - upstream failures such as `scale_check_exec_failed` or template
   resolution failure
 
