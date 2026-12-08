@@ -579,3 +579,83 @@ func TestStatusProviderConcurrentCallersShareOneInFlightProbe(t *testing.T) {
 		}
 	})
 }
+
+func TestStatusProviderTimedOutProbeServesLateAnswer(t *testing.T) {
+	t.Run("IsRunning", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			origTimeout, origWarn := statusProviderCallTimeout, statusProviderTimeoutWarning
+			t.Cleanup(func() {
+				statusProviderCallTimeout = origTimeout
+				statusProviderTimeoutWarning = origWarn
+			})
+			statusProviderCallTimeout = 10 * time.Millisecond
+			var warnings atomic.Int32
+			statusProviderTimeoutWarning = func() { warnings.Add(1) }
+
+			gate := make(chan struct{})
+			base := &gatedStatusProbeProvider{Provider: runtime.NewFake(), gate: gate}
+			wrapped := newBoundedStatusProvider(base)
+
+			if wrapped.IsRunning("worker") {
+				t.Fatal("first IsRunning = true, want timeout fallback false")
+			}
+			if !statusProviderPartial(wrapped) {
+				t.Fatal("partial = false, want true after the probe overran its budget")
+			}
+			close(gate)
+			synctest.Wait() // the abandoned probe finishes and records its answer
+			if !wrapped.IsRunning("worker") {
+				t.Fatal("second IsRunning = false, want the first probe's late answer served without a new base call")
+			}
+			if got := base.isRunningCalls.Load(); got != 1 {
+				t.Fatalf("base IsRunning entries = %d, want 1", got)
+			}
+			if got := warnings.Load(); got != 1 {
+				t.Fatalf("timeout warnings = %d, want 1", got)
+			}
+		})
+	})
+
+	t.Run("ObserveLivenessWithError", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			origTimeout, origWarn := statusProviderCallTimeout, statusProviderTimeoutWarning
+			t.Cleanup(func() {
+				statusProviderCallTimeout = origTimeout
+				statusProviderTimeoutWarning = origWarn
+			})
+			statusProviderCallTimeout = 10 * time.Millisecond
+			var warnings atomic.Int32
+			statusProviderTimeoutWarning = func() { warnings.Add(1) }
+
+			gate := make(chan struct{})
+			base := &gatedStatusProbeProvider{Provider: runtime.NewFake(), gate: gate}
+			wrapped := newBoundedStatusProvider(base)
+
+			obs, err := runtime.ObserveLivenessWithError(wrapped, "worker", []string{"claude"})
+			if !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+				t.Fatalf("first observation err = %v, want runtime unavailable fallback", err)
+			}
+			if obs != (runtime.Liveness{}) {
+				t.Fatalf("first observation = %+v, want zero liveness fallback", obs)
+			}
+			if !statusProviderPartial(wrapped) {
+				t.Fatal("partial = false, want true after the probe overran its budget")
+			}
+			close(gate)
+			synctest.Wait()
+			obs, err = runtime.ObserveLivenessWithError(wrapped, "worker", []string{"claude"})
+			if err != nil {
+				t.Fatalf("second observation err = %v, want nil (late answer)", err)
+			}
+			if !obs.Running || !obs.Alive {
+				t.Fatalf("second observation = %+v, want running+alive late answer", obs)
+			}
+			if got := base.livenessCalls.Load(); got != 1 {
+				t.Fatalf("base liveness entries = %d, want 1", got)
+			}
+			if got := warnings.Load(); got != 1 {
+				t.Fatalf("timeout warnings = %d, want 1", got)
+			}
+		})
+	})
+}
