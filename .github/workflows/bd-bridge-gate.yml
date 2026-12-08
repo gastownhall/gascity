@@ -11,7 +11,8 @@
 #   b-*         bd 1.4 on PATH (input bd-next = RC Gate's bd14-version,
 #               default v1.4.0-rc.4): init/start/work loop/mail/sessions/
 #               doctor/restart per topology, with the foreign-handshake sentinel
-#   c-upgrade   v1.5.1+bd 1.3.4 city -> gc hotfix -> bd 1.4 -> guidance, no
+#   c-upgrade   v1.5.1+bd 1.3.4+Dolt 2.2.0 city -> gc hotfix -> bd 1.4 and
+#               Dolt 2.6.0 together -> guidance, no
 #               silent migration (bd 1.3.4 oracle) -> backup -> migrate -> all
 #               items readable/writable, readers and doctor clean
 #   c-upgrade-managed  ADVISORY: the gc-managed Dolt upgrade (gc v1.3.1 makes
@@ -45,7 +46,8 @@ on:
         default: "2.6.0"
       dolt-floor:
         description: >-
-          The Dolt v1.5.1 users run today, for the a-control-dolt22 cell. Must
+          The Dolt v1.5.1 users run today, for a-control-dolt22 and the
+          start of c-upgrade. Must
           be pinned in .github/scripts/install-dolt-archive.sh.
         type: string
         default: "2.2.0"

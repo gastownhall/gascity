@@ -311,22 +311,26 @@ cmd_drill() {
   finish "drill $topo: gc(hotfix) + bd $bd_version + dolt $dolt_version"
 }
 
-# The upgrade drill. A user on gc v1.5.1 + bd 1.3.4 upgrades gc, then
-# `brew upgrade` swaps bd (and dolt) underneath a live city.
+# The upgrade drill. A user on gc v1.5.1 + bd 1.3.4 + Dolt 2.2.0 upgrades gc,
+# then `brew upgrade beads dolt` swaps bd 1.4 and Dolt 2.6.0 underneath the
+# city together (release notes, upgrade step 2: bd 1.4 refuses Dolt < 2.6.0).
+# Dolt 2.6.0 may migrate its own storage forward-only, so once the city has
+# met it, every later phase keeps 2.6.0, the bd 1.3.4 oracles included: that
+# is the Dolt a user who puts bd 1.3.4 back still has.
 cmd_upgrade() {
   setup_env
   install_gcity
-  local gc_base bd_old bd_new dolt_old dolt_new
+  local gc_base bd_old bd_new dolt_floor dolt_new
   gc_base="$(install_gc_release "$GATE_GC_BASE_VERSION")"
   bd_old="$(install_bd "$GATE_BD_CONTROL")"
   bd_new="$(install_bd "$GATE_BD_NEXT")"
-  dolt_old="$(install_dolt "$GATE_DOLT_CONTROL")"
+  dolt_floor="$(install_dolt "$GATE_DOLT_FLOOR")"
   dolt_new="$(install_dolt "$GATE_DOLT_NEXT")"
   sentinel_start "$GATE_ROOT/w-$GATE_CELL" "$GC_HOME" "$XDG_RUNTIME_DIR"
 
   # Phase 0: the city as v1.5.1 users have it today.
-  use_tools "$gc_base" "$bd_old" "$dolt_old"
-  record "phase-0" info observe "gc $GATE_GC_BASE_VERSION + bd $GATE_BD_CONTROL + dolt $GATE_DOLT_CONTROL"
+  use_tools "$gc_base" "$bd_old" "$dolt_floor"
+  record "phase-0" info observe "gc $GATE_GC_BASE_VERSION + bd $GATE_BD_CONTROL + dolt $GATE_DOLT_FLOOR"
   init_city proxied required
   start_city p0 required
   work_loop p0 required
@@ -334,15 +338,15 @@ cmd_upgrade() {
   stop_city p0
 
   # Phase 1: upgrade gc only. bd 1.3.4 must keep working unchanged.
-  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_old"
-  record "phase-1" info observe "gc hotfix + bd $GATE_BD_CONTROL"
+  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_floor"
+  record "phase-1" info observe "gc hotfix + bd $GATE_BD_CONTROL + dolt $GATE_DOLT_FLOOR"
   start_city p1 required
   verify_manifest p1 required
   write_manifest_after_p1
   doctor_clean p1 required
   stop_city p1
 
-  # Phase 2: bd (and the Dolt it needs) move to 1.4 under the city. gc must
+  # Phase 2: bd and Dolt move to 1.4 / 2.6.0 together under the city. gc must
   # explain the migration and must not perform it on its own.
   use_tools "$GC_HOTFIX" "$bd_new" "$dolt_new"
   record "phase-2" info observe "gc hotfix + bd $GATE_BD_NEXT + dolt $GATE_DOLT_NEXT, before migration"
@@ -390,8 +394,10 @@ cmd_upgrade() {
   stop_city p2
 
   # Nothing was corrupted by the 1.4 exposure: bd 1.3.4 still reads every item.
-  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_old"
-  record "phase-2-oracle" info observe "bd $GATE_BD_CONTROL reads the store after the 1.4 exposure"
+  # Dolt stays on 2.6.0: its storage migration is forward-only, so a user who
+  # puts bd 1.3.4 back keeps the Dolt the release notes moved them to.
+  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_new"
+  record "phase-2-oracle" info observe "bd $GATE_BD_CONTROL + dolt $GATE_DOLT_NEXT reads the store after the 1.4 exposure"
   start_city oracle required
   verify_manifest_readonly oracle required
   stop_city oracle
@@ -418,7 +424,8 @@ cmd_upgrade() {
   gc_stop_all "$CITY"
 
   # One-way, as documented: the old bd now refuses (recorded, not judged).
-  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_old"
+  # Dolt stays on 2.6.0, as above.
+  use_tools "$GC_HOTFIX" "$bd_old" "$dolt_new"
   # Run 47971935410 (v1.5.1 base) saw bd 1.3.4 read a v74 store with exit 0,
   # so the old bd is also asked to WRITE, and bd 1.4 then re-reads.
   observe "old-bd-read-after-migration" bash -c "cd '$CITY' && bd list --json"

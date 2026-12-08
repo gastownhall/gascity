@@ -45,7 +45,7 @@ The summary job uploads `bridge-matrix-summary`, which holds
 | a-drill-{proxied,split,direct,embedded} | gc build, bd 1.3.4, Dolt from deps.env | the drill's control |
 | a-control-dolt22 | gc build, bd 1.3.4, Dolt 2.2.0 (input `dolt-floor`) | the proxied drill on the pair v1.5.1 users run today, now that deps.env pins 2.6.0 |
 | b-{proxied,direct,embedded,split} | gc build, bd `bd14-version` (v1.4.0-rc.4), Dolt 2.6.0 | init, rig add, doctor, start, create/claim/close, ready, mail, sessions, events, restart and read-back, doctor, stop, sentinel; proxied and split also judge doctor's endpoint payload (below) |
-| c-upgrade | gc v1.5.1, then the gc build; bd 1.3.4, then 1.4 | see the upgrade drill below |
+| c-upgrade | gc v1.5.1, then the gc build; bd 1.3.4 + Dolt 2.2.0, then bd 1.4 + Dolt 2.6.0 together | see the upgrade drill below |
 | c-upgrade-managed (advisory) | gc v1.3.1, then the gc build; bd 1.3.4, then 1.4 | the gc-managed Dolt upgrade: see below |
 | d4-store-ahead | gc build; bd 1.4, then 1.3.4; Dolt 2.6.0 | a store at bd 1.4's schema with bd 1.3.4 back on PATH: `gc start` refuses with `store needs bd >= 1.4`, and bd 1.4 then reads every item back |
 | neg-bd-old | bd 1.2.2 | `gc init` and `gc start` refuse with the guard message, and init writes no store |
@@ -54,9 +54,13 @@ The summary job uploads `bridge-matrix-summary`, which holds
 
 The upgrade drill (`c-upgrade`) runs these phases:
 
-1. Make a city with gc v1.5.1 and bd 1.3.4.
+1. Make a city with gc v1.5.1, bd 1.3.4 and Dolt 2.2.0 (`GATE_DOLT_FLOOR`),
+   which is what v1.5.1 users run.
 2. Swap in the gc build.
-3. Swap bd and Dolt to 1.4 / 2.6.0.
+3. Swap bd and Dolt to 1.4 / 2.6.0 together, as the release notes instruct
+   (bd 1.4 refuses Dolt below 2.6.0). From here on Dolt stays on 2.6.0, the
+   bd 1.3.4 read-backs included. Dolt 2.6.0's storage migration is
+   forward-only, so 2.6.0 is the Dolt a user who puts bd 1.3.4 back still has.
 4. Before any migration, require (WI-4, #9890):
    - `gc start` exits 1 and prints
      `gc start: refusing to start: bd would refuse the beads stores listed above`;
@@ -130,8 +134,8 @@ These are workflow inputs on `bd-bridge-gate.yml`, or env vars for
   the bd versions. `GATE_BD_NEXT` is the workflow input `bd-next`, which RC
   Gate fills from `bd14-version`.
 - `GATE_DOLT_NEXT`: the Dolt version for the bd 1.4 cells.
-- `GATE_DOLT_FLOOR`: the Dolt for `a-control-dolt22` (input `dolt-floor`,
-  default 2.2.0).
+- `GATE_DOLT_FLOOR`: the Dolt for `a-control-dolt22` and the Dolt `c-upgrade`
+  starts on (input `dolt-floor`, default 2.2.0).
 - `GATE_GC_LEGACY_VERSION`: the pre-journal gc release that makes the
   `c-upgrade-managed` city. The default is v1.3.1, and each release needs its
   SHA-256s in `lib.sh` `gc_release_sha`.
