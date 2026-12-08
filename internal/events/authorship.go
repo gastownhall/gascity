@@ -203,6 +203,7 @@ var builtinAuthorship = map[string]Authorship{
 	SessionConfigDriftDeferred:            AuthorController,
 	SessionWakeRefused:                    AuthorController,
 	SessionResetStalled:                   AuthorController,
+	SessionDialogDismissed:                AuthorController,
 	SessionColdStartTimeout:               AuthorController,
 	SessionConversationReset:              AuthorController,
 	SessionPending:                        AuthorController,

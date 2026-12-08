@@ -232,6 +232,18 @@ var infoKeyCodec = []infoKeySpec{
 		}
 	}},
 
+	// dialog_dismiss_attempts: int, total form (explicit = 0 on parse
+	// failure) like wake_attempts, with no raw mirror: no consumer gates on
+	// the raw string. The reconciler's stalled-session dialog dismissal reads
+	// its attempt budget from the projected field.
+	{"dialog_dismiss_attempts", func(i *Info, v string) {
+		if n, err := strconv.Atoi(v); err == nil {
+			i.DialogDismissAttempts = n
+		} else {
+			i.DialogDismissAttempts = 0
+		}
+	}},
+
 	// last_nudge_delivered_at: RFC3339 time. Reset-to-zero first (clears a
 	// carried-forward value in the patch direction; a no-op on a fresh Info).
 	{MetadataLastNudgeDeliveredAt, func(i *Info, v string) {

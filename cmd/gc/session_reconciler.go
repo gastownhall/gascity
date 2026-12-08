@@ -3573,12 +3573,12 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				// anyway repeats that on every tick the session stays idle, and
 				// each of those ticks ends before the config-drift gate, so a
 				// pending drift is neither logged nor recorded as deferred.
-				if !exempt && pinnedConfiguredNamedSessionKillProtected(infoByID[id]) {
-					exempt = true
-					if trace != nil {
-						trace.RecordDecision(TraceSiteReconcilerProgressStallExempt, TraceReasonPinned, TraceOutcomeExempt, tp.TemplateName, name, nil)
-					}
+				pinned := !exempt && pinnedConfiguredNamedSessionKillProtected(infoByID[id])
+				if pinned && trace != nil {
+					trace.RecordDecision(TraceSiteReconcilerProgressStallExempt, TraceReasonPinned, TraceOutcomeExempt, tp.TemplateName, name, nil)
 				}
+				// Attachment is read for a pinned session too: the dialog
+				// dismissal below types into it.
 				if !exempt {
 					attached, attachErr := sessionAttachedForConfigDrift(id, sp, cityPath, store, cfg, name)
 					if attachErr != nil {
@@ -3592,6 +3592,18 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						exempt = true
 					}
 				}
+				// A stalled session may be parked on a blocking dialog the runtime
+				// knows: the provider session-limit chooser never closes by itself
+				// and freezes the session while every liveness surface reads green.
+				// Dismissing it is lossless where the recycle below is not, and it
+				// recovers claim-holders and pinned sessions the recycle never
+				// touches, so it runs ahead of the claim and health gates.
+				if !exempt {
+					handled, next := dismissStalledSessionDialog(ctx, sp, sessFront, infoByID[id], name, tp.TemplateName, tp.DisplayName(), rec, stderr)
+					tick.set(id, next)
+					exempt = handled
+				}
+				exempt = exempt || pinned
 				// Min-floor idle workers are legitimately unclaimed: they hold no
 				// bead because they are waiting for routed work to arrive, not
 				// because they parked on an error. That exemption applies only to
@@ -3695,6 +3707,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					tick.apply(id, sessionpkg.MetadataPatch{"restart_requested": "true"})
 					fmt.Fprintf(stderr, "session reconciler: %s claim-holder-stalled (holds a claim but no progress for >%s, provider healthy, last activity %s); requesting fresh restart\n", name, claimHolderThreshold, lastActivity.UTC().Format(time.RFC3339)) //nolint:errcheck
 				}
+			} else if lastActivityErr == nil && !lastActivity.IsZero() && infoByID[id].DialogDismissAttempts > 0 {
+				// The session is progressing again: a later, unrelated dialog
+				// stall gets the whole dismissal budget, not what this one left.
+				tick.set(id, recordDialogDismissAttempts(sessFront, infoByID[id], 0, stderr))
 			}
 		}
 
@@ -5403,6 +5419,82 @@ func cachedSessionPeek(cityPath string, store beads.Store, sp runtime.Provider, 
 		cached = true
 		return content, nil
 	}
+}
+
+// dismissStalledSessionDialog has the runtime dismiss a blocking dialog a
+// progress-stalled session is parked on (runtime.MidSessionDialogDismisser),
+// fenced to the incarnation info's row names. The runtime looks at the
+// session's screen and sends keys only when a dialog it knows is the active
+// bottom block (runtime.MidSessionDialogShowing), and sends them under the
+// session's nudge lock, so the dismissal cannot race a nudge clearing the
+// same dialog. The caller has ruled out an attached human and a pending
+// interaction.
+//
+// It reports whether a dialog was dismissed, in which case the caller skips
+// this tick's recycle, and returns the Info to fold onto the tick. It sends
+// nothing when the session's backend has no dismisser or the stall's
+// dismissal budget is spent; a failed dismissal is logged. Either way the
+// stall gates then decide as they would have. A dismissal records
+// session.dialog_dismissed and spends one attempt of the budget, which
+// resets once the session progresses.
+func dismissStalledSessionDialog(
+	ctx context.Context,
+	sp runtime.Provider,
+	front *sessionpkg.Store,
+	info sessionpkg.Info,
+	name, template, subject string,
+	rec events.Recorder,
+	stderr io.Writer,
+) (bool, sessionpkg.Info) {
+	if info.DialogDismissAttempts >= stalledSessionDialogDismissMaxAttempts {
+		return false, info
+	}
+	dismisser, ok := runtime.MidSessionDialogDismisserFor(sp, name)
+	if !ok {
+		return false, info
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fence, ok := sessionpkg.InputFenceFor(info); ok {
+		ctx = runtime.WithInputFence(ctx, fence)
+	}
+	dismissed, err := dismisser.DismissMidSessionDialog(ctx, name)
+	if err != nil {
+		fmt.Fprintf(stderr, "session reconciler: dismissing blocking dialog on progress-stalled session %s: %v\n", name, err) //nolint:errcheck
+		return false, info
+	}
+	if !dismissed {
+		return false, info
+	}
+	next := recordDialogDismissAttempts(front, info, info.DialogDismissAttempts+1, stderr)
+	rec.Record(events.Event{
+		Type:    events.SessionDialogDismissed,
+		Actor:   "gc",
+		Subject: subject,
+		Message: "dismissed a blocking dialog on a progress-stalled session",
+		Payload: api.SessionLifecyclePayloadJSON(info.ID, template, "dialog dismissed"),
+	})
+	fmt.Fprintf(stderr, "session reconciler: %s progress-stalled at a blocking dialog; dismissed it instead of recycling (attempt %d of %d)\n", name, next.DialogDismissAttempts, stalledSessionDialogDismissMaxAttempts) //nolint:errcheck
+	return true, next
+}
+
+// recordDialogDismissAttempts persists n, clamped to the budget, as the
+// session's dialog-dismiss attempts and returns the Info to fold onto the
+// tick. It writes nothing when the row already holds n. A failed write is
+// logged, and the returned Info then reflects the store (ApplyPatchInfo
+// returns its input on a failed write), so the budget never advances past a
+// write the store refused.
+func recordDialogDismissAttempts(front *sessionpkg.Store, info sessionpkg.Info, n int, stderr io.Writer) sessionpkg.Info {
+	n = min(n, stalledSessionDialogDismissMaxAttempts)
+	if info.DialogDismissAttempts == n {
+		return info
+	}
+	next, err := front.ApplyPatchInfo(info, sessionpkg.MetadataPatch{dialogDismissAttemptsMetadataKey: strconv.Itoa(n)})
+	if err != nil {
+		fmt.Fprintf(stderr, "session reconciler: recording dialog-dismiss attempts for %s: %v\n", info.ID, err) //nolint:errcheck
+	}
+	return next
 }
 
 func rateLimitAliveFromObservation(alive bool, err error) bool {

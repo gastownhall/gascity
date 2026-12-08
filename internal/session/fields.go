@@ -519,6 +519,9 @@ var registry = slices.Concat([]Field{
 	same(ClassAdvisory, false, sites(legacy("cmd/gc/drain_reminder.go", "writeDrainReminderMarker"), legacy("cmd/gc/drain_reminder.go", "settleLastDrainReminder")),
 		"drain_reminder_failed", "drain_reminder_settled"),
 	same(ClassAdvisory, false, sites(legacy("cmd/gc/drain_reminder.go", "noteDrainReminderHold")), "drain_reminder_hold"),
+	// The legacy progress-stall recycler's dialog-dismiss budget: dismissals
+	// of a blocking dialog on one stall, reset once the session progresses.
+	same(ClassAdvisory, false, sites(legacy(srcReconciler, "recordDialogDismissAttempts")), "dialog_dismiss_attempts"),
 	same(ClassAdvisory, false, sites(legacy("cmd/gc/drain_ack_escalation.go", "recordDrainAckEscalationAttempt")), "drain_escalation_at",
 		"drain_escalation_count", "drain_escalation_drain"),
 	same(ClassAdvisory, false, sites(legacy("cmd/gc/idle_nudge.go", "writeIdleClaimMarker")), "idle_claim_nudge_trigger", "idle_claim_nudge_count",

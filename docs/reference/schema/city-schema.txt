@@ -3267,7 +3267,7 @@
         },
         "progress_stall_timeout": {
           "type": "string",
-          "description": "ProgressStallTimeout, when set, enables progress-aware session recycling:\na desired, alive, claim-less session on a healthy provider whose last\nprovider-reported activity is older than this duration is restarted fresh.\nSuch a session has likely parked (e.g. its turn ended on a provider auth\nerror) and will not self-recover. Set this above the longest legitimate\nalive-idle period for the city; values below 5m are clamped to 5m.\nDuration string (e.g. \"30m\"). Unset/zero disables it. Legacy only:\ndeprecated and ignored under the v2 reconciler, whose work ladder\nreplaces it."
+          "description": "ProgressStallTimeout, when set, enables progress-aware session recycling:\na desired, alive, claim-less session on a healthy provider whose last\nprovider-reported activity is older than this duration is restarted fresh.\nSuch a session has likely parked (e.g. its turn ended on a provider auth\nerror) and will not self-recover. A stalled session parked on a blocking\ndialog its runtime recognizes, such as the provider session-limit\nchooser, has the dialog dismissed instead, up to three times per stall.\nSet this above the longest legitimate alive-idle period for the city;\nvalues below 5m are clamped to 5m.\nDuration string (e.g. \"30m\"). Unset/zero disables it. Legacy only:\ndeprecated and ignored under the v2 reconciler, whose work ladder\nreplaces it."
         },
         "claim_holder_stall_timeout": {
           "type": "string",

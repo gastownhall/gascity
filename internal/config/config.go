@@ -1927,8 +1927,11 @@ type SessionConfig struct {
 	// a desired, alive, claim-less session on a healthy provider whose last
 	// provider-reported activity is older than this duration is restarted fresh.
 	// Such a session has likely parked (e.g. its turn ended on a provider auth
-	// error) and will not self-recover. Set this above the longest legitimate
-	// alive-idle period for the city; values below 5m are clamped to 5m.
+	// error) and will not self-recover. A stalled session parked on a blocking
+	// dialog its runtime recognizes, such as the provider session-limit
+	// chooser, has the dialog dismissed instead, up to three times per stall.
+	// Set this above the longest legitimate alive-idle period for the city;
+	// values below 5m are clamped to 5m.
 	// Duration string (e.g. "30m"). Unset/zero disables it. Legacy only:
 	// deprecated and ignored under the v2 reconciler, whose work ladder
 	// replaces it.
