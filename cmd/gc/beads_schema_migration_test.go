@@ -108,6 +108,9 @@ func stubSchemaProbe(t *testing.T, bdLine string, viaGC map[string]bool, replies
 	oldProxied := schemaScopeProxied
 	schemaScopeProxied = func(string, string) bool { return false }
 	t.Cleanup(func() { schemaScopeProxied = oldProxied })
+	oldWarn := schemaProbeGuardWarn
+	schemaProbeGuardWarn = func() bool { return false }
+	t.Cleanup(func() { schemaProbeGuardWarn = oldWarn })
 	census := &probeCensus{}
 	oldRunner := schemaProbeRunner
 	schemaProbeRunner = func(_ string, _ *config.City, _ schemaProbeScope, noRecovery bool) beads.CommandRunner {
@@ -484,9 +487,9 @@ bd 1.4 refuses every read and write on them until each one is migrated:
   rig backend  /srv/rigs/backend   schema v66 -> v74   cd /srv/city && gc bd --rig backend migrate schema
       (gc-managed Dolt server: ` + "`gc bd`" + ` starts it for the migration; a plain bd cannot reach it)
 
-The migration is ONE-WAY: afterwards bd 1.3.x, and Gas City releases before 1.5.2,
-cannot use these stores. Gas City 1.5.2 supports migrated stores (it uses the bd
-CLI for them).
+The migration is ONE-WAY. Never use bd 1.3.x, or a Gas City release before 1.5.2,
+on a migrated store: going back means restoring the backup from step 2. Gas City
+1.5.2 supports migrated stores (it uses the bd CLI for them).
 
   1. gc stop /srv/city
   2. Back up every store listed while the city is stopped (a cold copy, outside .beads/):

@@ -734,6 +734,7 @@ go_test(
         "beads_scope_ownership_rename_test.go",
         "beads_scope_ownership_test.go",
         "beads_shared_server_test.go",
+        "beads_store_ahead_cursor_test.go",
         "beads_store_opened_by_newer_bd_test.go",
         "build_desired_state_blocked_demand_test.go",
         "build_desired_state_ga80pen8_test.go",
