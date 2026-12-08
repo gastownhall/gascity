@@ -21,7 +21,7 @@ import (
 // gc has never been qualified against. A prerelease counts as its release for
 // range purposes, so 1.5.0-rc.1 is refused and 1.3.0-rc.2 is accepted.
 const (
-	bdSupportedMin          = "1.3.0"
+	bdSupportedMin          = bdMinVersion
 	bdSupportedMaxExclusive = "1.5.0"
 
 	// bd 1.4 refuses Dolt below 2.6.0 with no override (beads

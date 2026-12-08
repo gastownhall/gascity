@@ -661,9 +661,15 @@ var initRunVersion = func(binary string) (string, error) {
 // Minimum versions for beads-provider binaries.
 const (
 	doltMinVersion = doltversion.ManagedMin // sql-server features used by gc-beads-bd
-	// bd's floor is the bottom of the supported range (bd_version_range.go)
-	// for every scope; the range's ceiling is bdSupportedMaxExclusive.
-	bdMinVersion = bdSupportedMin
+	// bdMinVersion is the bottom of the supported bd range
+	// (bd_version_range.go) for every scope, the minimum-supported bd that
+	// deps.env BD_PREV_VERSION pins; the range's ceiling is
+	// bdSupportedMaxExclusive.
+	bdMinVersion = "1.3.0"
+	// Fresh provider-owned scopes use bd's persisted ownership and transport
+	// contract, introduced with the 1.3 release. Since the v1.5.2 bridge it
+	// equals bdMinVersion, which every scope already requires.
+	bdFreshProviderMinVersion = "1.3.0"
 )
 
 // checkHardDependencies verifies that all required binaries are available
