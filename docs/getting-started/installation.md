@@ -27,8 +27,8 @@ in the table below; the other methods require manual installation.
 | tmux | Yes | — | `brew install tmux` | `apt install tmux` | Session management |
 | jq | Yes | — | `brew install jq` | `apt install jq` | JSON processing |
 | git | Yes | — | (built-in) | (built-in) | Version control |
-| dolt | Yes | 2.1.0 or newer | `brew install dolt` | [releases](https://github.com/dolthub/dolt/releases) | Beads data plane |
-| bd (Beads CLI) | Yes | 1.0.4 minimum; 1.3.2 tested | `brew install beads` | [releases](https://github.com/gastownhall/beads/releases) | Issue tracking |
+| dolt | Yes | 2.1.0 or newer; 2.6.0 or newer with bd 1.4 | `brew install dolt` | [releases](https://github.com/dolthub/dolt/releases) | Beads data plane |
+| bd (Beads CLI) | Yes | 1.3.0 minimum, below 1.5.0; 1.3.2 tested; 1.4.x supported | `brew install beads` | [releases](https://github.com/gastownhall/beads/releases) | Issue tracking |
 | flock | Yes | — | `brew install flock` | (built-in via util-linux) | File locking |
 | gh | Optional | — | `brew install gh` | [cli.github.com](https://cli.github.com/) | GitHub gate checks |
 | Go 1.26+ | Source only | 1.26 | `brew install go` | [golang.org](https://go.dev/dl/) | Compiler |
@@ -66,6 +66,40 @@ To install the exact release archive pinned by CI:
 ```bash
 set -a && . ./deps.env && set +a && .github/scripts/install-bd-archive.sh "$BD_VERSION"
 ```
+
+### Beads 1.4
+
+Gas City 1.5.2 runs with bd 1.3.x or bd 1.4.x and refuses any other bd
+(`GC_BD_VERSION_GUARD=warn` turns that refusal into a warning; untested and
+unsupported). bd 1.4 needs Dolt 2.6.0 or newer and moves every beads store
+from schema v66 to v74 with `bd migrate schema`. The migration is one-way:
+never use bd 1.3.x, or a Gas City release before 1.5.2, on a migrated store;
+going back means restoring a backup. Gas City never runs the migration. With
+bd 1.4 installed, `gc start` refuses a city whose stores are not migrated and
+prints the steps for each store:
+
+1. Upgrade Gas City to 1.5.2 first, then install bd 1.4 and Dolt 2.6.0 or
+   newer.
+2. `gc stop <city>` (for a supervisor-managed city, also
+   `gc supervisor stop`). For each `--beads-transport direct` store, also run
+   `cd <store> && bd dolt stop`, and check that no `dolt sql-server` still
+   runs for the city's stores.
+3. Back up every store while the city is stopped: a cold copy of each scope's
+   `.beads/dolt` directory, outside `.beads/`.
+4. Run the command `gc start` printed for each store: `bd migrate schema` in
+   the store's directory, or `gc bd migrate schema` (for a rig,
+   `gc bd --rig <name> migrate schema`) from the city for a direct or
+   gc-managed Dolt store. Add `--force` only for a database that syncs with a
+   Dolt remote, on one clone of that remote. Do not set
+   `BD_IGNORE_SCHEMA_SKEW` or `BD_ALLOW_MIGRATE`.
+5. `gc start <city>`.
+
+With bd 1.3.x installed, `gc start` refuses a city whose stores were already
+migrated (`store needs bd >= 1.4`). To stay on bd 1.3.x, do not run bd 1.4,
+or `gc start` with bd 1.4 installed, against the city at all. Homebrew cannot
+hold bd back for you: the `gascity` formula's `depends_on "beads"` has no
+version, so upgrade gascity before beads, or `brew pin beads` while it is
+still on 1.3.x. See the 1.5.2 entry in `CHANGELOG.md` for the full notes.
 
 ## Homebrew (recommended)
 
