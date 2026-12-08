@@ -71,6 +71,11 @@ const (
 	bdMigrateSchemaForceCommand = "bd migrate schema --force"
 )
 
+// storeAheadRemedy is the operator's fix for a store migrated to the bd 1.4
+// schema while a bd 1.3.x is on PATH (owner scenario D4). The release notes
+// and the bridge gate quote it.
+const storeAheadRemedy = "store needs bd >= 1.4; install bd 1.4.x (and Dolt >= 2.6.0) — gc 1.5.2 supports migrated stores"
+
 // migrationPendingRetryInterval is how often the supervisor re-checks a city
 // refused for a pending migration (owner decision Q2). It is short because the
 // fix is an operator action outside the city that gc cannot observe.
@@ -149,6 +154,20 @@ func classifyBDSchemaRefusal(text string) (bdSchemaRefusal, bool) {
 func isMigrationPendingRefusal(text string) bool {
 	r, ok := classifyBDSchemaRefusal(text)
 	return ok && r.State == schemaPending && r.Remedy != remedyGatewayAdmin
+}
+
+// isStoreAheadOfBD13Refusal reports whether text is a bd 1.3.x refusing a
+// store already migrated past the bd 1.3 schema (the schema this gc's beads
+// library links), i.e. by bd 1.4 (owner scenario D4). Installing bd 1.4 fixes
+// it. Any other "knows up to" refusal (an older skew, or a store past bd
+// 1.4's schema) is not this case.
+func isStoreAheadOfBD13Refusal(text string) bool {
+	r, ok := classifyBDSchemaRefusal(text)
+	if !ok || r.State != schemaAhead {
+		return false
+	}
+	bd13Main, _ := beads.PinnedSchemaCursors()
+	return r.BinaryVersion <= bd13Main && r.DBVersion > bd13Main
 }
 
 // scopeSchemaState is one scope's probe result.
@@ -474,7 +493,9 @@ type schemaProbeResult struct {
 	BDVersion string
 	// Probed is false when no probe applies (bd is not 1.4.x).
 	Probed bool
-	Scopes []scopeSchemaState
+	// AheadOnly is a bd 1.3.x probe: only a store ahead of bd blocks.
+	AheadOnly bool
+	Scopes    []scopeSchemaState
 }
 
 // blocking returns the scopes that need the operator before a start.
@@ -488,15 +509,26 @@ func (r schemaProbeResult) blocking() []scopeSchemaState {
 	return out
 }
 
-// probeCitySchemaStates probes every bd scope of the city. It probes only
-// when the city's bd is a 1.4.x release, so a bd 1.3 city pays nothing new.
+// probeCitySchemaStates probes every bd scope of the city with one read per
+// scope, when the city's bd is a 1.4.x or 1.3.x release (WI-1 refuses any
+// other).
+//
+// Under bd 1.3.x the probe looks only for a store already migrated to the bd
+// 1.4 schema (owner scenario D4): bd 1.3.x refuses every open of such a store
+// with its "knows up to" skew error, so a start would fail on bd's refusal
+// anyway. No cheaper signal exists: gc keeps no record of a scope's schema,
+// and WI-2's SQL cursor reader reaches only a running gc-managed Dolt server,
+// never a proxied store (bd owns that port) nor a stopped one. The read is one
+// COUNT per scope, run in parallel, and only by gc start (whose next step
+// opens every one of these stores anyway) and gc doctor (which skips a
+// stopped store); the controller and the supervisor never run it.
 func probeCitySchemaStates(cityPath string, cfg *config.City, opts schemaProbeOptions) schemaProbeResult {
 	binary := schemaProbeBDBinary(cityPath)
 	v, err := schemaProbeBDVersion(binary)
-	if err != nil || !v.Parsed || v.Series != "1.4" {
+	if err != nil || !v.Parsed || (v.Series != "1.4" && v.Series != "1.3") {
 		return schemaProbeResult{BDVersion: v.Version}
 	}
-	res := schemaProbeResult{BDVersion: v.Version, Probed: true}
+	res := schemaProbeResult{BDVersion: v.Version, Probed: true, AheadOnly: v.Series == "1.3"}
 	scopes := schemaMigrationScopes(cityPath, cfg)
 	res.Scopes = make([]scopeSchemaState, len(scopes))
 	forEachBounded(len(scopes), blockedRepairParallelism, func(i int) {
@@ -517,7 +549,7 @@ func probeCitySchemaStates(cityPath string, cfg *config.City, opts schemaProbeOp
 			return
 		}
 		text := readErr.Error() + "\n" + string(out)
-		if r, ok := classifyBDSchemaRefusal(text); ok {
+		if r, ok := classifyBDSchemaRefusal(text); ok && (r.State == schemaAhead || !res.AheadOnly) {
 			st.State = r.State
 			st.DBMain = r.DBVersion
 			st.BinaryMain = r.BinaryVersion
@@ -680,14 +712,15 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 		if len(pending) > 0 {
 			line("")
 		}
-		line("gc: these beads stores were migrated to a newer schema than %s knows:", bdVersionLabel(bdVersion, ahead[0].BDBinary))
+		line("gc: these beads stores were migrated to a newer schema than %s knows,", bdVersionLabel(bdVersion, ahead[0].BDBinary))
+		line("and bd %s refuses every read and write on them:", bdVersion)
 		line("")
 		for _, s := range ahead {
-			line("  %s   schema v%d, bd knows up to v%d", scopeRow(s), s.DBMain, s.BinaryMain)
+			line("  %s   schema v%d, bd %s knows up to v%d", scopeRow(s), s.DBMain, bdVersion, s.BinaryMain)
 		}
 		line("")
-		line("The store needs bd >= 1.4: install a bd 1.4.x release. The migration is one-way,")
-		line("so bd 1.3.x cannot use these stores again.")
+		line("%s.", storeAheadRemedy)
+		line("The migration is one-way, so bd 1.3.x cannot use these stores again.")
 	}
 	return b.String()
 }
@@ -871,7 +904,7 @@ func reportSchemaScopesNotChecked(w io.Writer, res schemaProbeResult) {
 
 // beadsSchemaMigrationReport projects a probe into doctor's report.
 func beadsSchemaMigrationReport(cityPath string, res schemaProbeResult) doctor.BeadsSchemaMigrationReport {
-	rep := doctor.BeadsSchemaMigrationReport{BDVersion: res.BDVersion, Probed: res.Probed}
+	rep := doctor.BeadsSchemaMigrationReport{BDVersion: res.BDVersion, Probed: res.Probed, AheadOnly: res.AheadOnly}
 	for _, s := range res.Scopes {
 		sc := doctor.BeadsSchemaScope{
 			Label:         s.Label(),

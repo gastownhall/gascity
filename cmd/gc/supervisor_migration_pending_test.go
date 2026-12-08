@@ -304,7 +304,7 @@ func TestReconcileCitiesParksAPinnedCityUntilItsPinChanges(t *testing.T) {
 	p := stubBDPair(t, "bd version 1.4.0", "bd version 1.3.4")
 	p.pinIn(t, cityPath)
 	calls := stubSupervisorPrepare(t, func(int) error {
-		return errors.New("beads lifecycle: init city beads: bd list: exit status 1: schema version mismatch: database is at v74, binary knows up to v66 (8 migrations ahead)")
+		return errors.New("beads lifecycle: init city beads: " + bd14GatewayRefusal)
 	})
 
 	var stdout, stderr bytes.Buffer

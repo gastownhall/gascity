@@ -1795,6 +1795,12 @@ const (
 	// migrationPendingRetryInterval: the city starts within a minute of the
 	// last store being migrated instead of staying parked for an hour.
 	initFailureMigrationPending
+	// initFailureStoreAhead is a store already migrated to a schema the bd
+	// on PATH does not know (bd 1.3.x over a store bd 1.4 migrated, owner
+	// scenario D4). Installing bd 1.4 fixes it, which a changed bd binary
+	// notices at once; until then it re-checks every
+	// migrationPendingRetryInterval, never the structural hour.
+	initFailureStoreAhead
 )
 
 // classifyInitFailureMessage classifies an init failure message. Mirrors
@@ -1803,6 +1809,9 @@ const (
 func classifyInitFailureMessage(msg string) initFailureClass {
 	if isMigrationPendingRefusal(msg) {
 		return initFailureMigrationPending
+	}
+	if isStoreAheadOfBD13Refusal(msg) {
+		return initFailureStoreAhead
 	}
 	// An out-of-range bd (supervisorCheckBDRange) is structural too: only
 	// installing another bd fixes it, and a changed bd binary clears the
@@ -1815,11 +1824,11 @@ func classifyInitFailureMessage(msg string) initFailureClass {
 
 // isStructuralInitFailureMessage reports whether msg indicates an init
 // failure that no amount of retrying -- or editing city.toml -- can ever
-// resolve, e.g. a bd schema-version gate ("database is at vN, binary
-// knows up to vM"), which requires an out-of-band bd binary upgrade, or a
-// gateway-owned schema only its administrator can migrate. A pending
-// migration the operator can run (bd 1.4's "binary expects vM") is not
-// structural; see initFailureMigrationPending.
+// resolve, e.g. a gateway-owned schema only its administrator can migrate.
+// A pending migration the operator can run (bd 1.4's "binary expects vM")
+// and a store ahead of bd ("binary knows up to vM", fixed by installing
+// bd 1.4) are not structural; see initFailureMigrationPending and
+// initFailureStoreAhead.
 func isStructuralInitFailureMessage(msg string) bool {
 	return classifyInitFailureMessage(msg) == initFailureStructural
 }
@@ -1835,7 +1844,7 @@ func initFailureBackoffDelay(count int, msg string) time.Duration {
 	switch classifyInitFailureMessage(msg) {
 	case initFailureStructural:
 		return structuralInitFailureBackoff
-	case initFailureMigrationPending:
+	case initFailureMigrationPending, initFailureStoreAhead:
 		return migrationPendingRetryInterval
 	}
 	exp := count - 1
@@ -2224,7 +2233,11 @@ func startOneCity(
 			// The pending latch is the previous failure's class: it clears
 			// when the city leaves the class (another failure, or a
 			// successful init removing the record).
-			wasPending := ifrec.lastError != "" && classifyInitFailureMessage(ifrec.lastError) == initFailureMigrationPending
+			prevClass := initFailureTransient
+			if ifrec.lastError != "" {
+				prevClass = classifyInitFailureMessage(ifrec.lastError)
+			}
+			wasPending := prevClass == initFailureMigrationPending
 			emitPending = class == initFailureMigrationPending && !wasPending
 			ifrec.count++
 			ifrec.dirAbsent = 0
@@ -2238,6 +2251,10 @@ func startOneCity(
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending: bd refuses a store still at the bd 1.3 schema until `%s` runs in it, and gc never migrates. Run `gc start %s` or `gc doctor` for every store's steps (back up first; the migration is one-way). Re-checking every %s.\n", cityName, bdMigrateSchemaCommand, path, delay) //nolint:errcheck
 			case class == initFailureMigrationPending:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending, next check in %s\n", cityName, delay) //nolint:errcheck
+			case class == initFailureStoreAhead && prevClass != initFailureStoreAhead:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd: it was migrated to a schema the bd on PATH does not know, and bd refuses it: %s. Run `gc start %s` or `gc doctor` for every store. Re-checking every %s, and at once when the bd binary changes.\n", cityName, storeAheadRemedy, path, delay) //nolint:errcheck
+			case class == initFailureStoreAhead:
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd, next check in %s\n", cityName, delay) //nolint:errcheck
 			case class == initFailureStructural && isBDOutOfRangeMessage(msg):
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: %s is outside the supported range; install or pin a supported bd (the city retries as soon as the bd binary changes), or set %s in the supervisor's environment, next check in %s\n", cityName, cityBDLabel(bdFingerprint), bdVersionGuardOverrideText(), delay) //nolint:errcheck
 			case class == initFailureStructural:

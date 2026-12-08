@@ -635,7 +635,7 @@ func TestRenderMigrationGuidanceAheadNamesThePinnedBD(t *testing.T) {
 	ahead := migrationGuidanceText("/srv/city", "1.4.0", []scopeSchemaState{
 		{Kind: "city", Root: "/srv/city", State: schemaAhead, DBMain: 80, BinaryMain: 74, BDBinary: pin},
 	})
-	if want := "newer schema than bd 1.4.0 (the city's pinned " + pin + ") knows:"; !strings.Contains(ahead, want) {
+	if want := "newer schema than bd 1.4.0 (the city's pinned " + pin + ") knows,"; !strings.Contains(ahead, want) {
 		t.Errorf("ahead guidance missing %q:\n%s", want, ahead)
 	}
 }

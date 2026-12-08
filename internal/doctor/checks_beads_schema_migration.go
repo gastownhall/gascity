@@ -33,7 +33,10 @@ type BeadsSchemaMigrationReport struct {
 	BDVersion string
 	// Probed is false when no probe applies (bd is not a 1.4.x release).
 	Probed bool
-	Scopes []BeadsSchemaScope
+	// AheadOnly is a probe under bd 1.3.x, which only looks for a store
+	// already migrated past what that bd knows.
+	AheadOnly bool
+	Scopes    []BeadsSchemaScope
 	// Guidance is the full operator text for pending and ahead scopes.
 	Guidance string
 }
@@ -99,8 +102,16 @@ func (c *BeadsSchemaMigrationCheck) Run(_ *CheckContext) *CheckResult {
 		r.Message = fmt.Sprintf("beads store %s is at schema v%d, newer than bd %s knows (v%d): the store needs bd >= 1.4",
 			scopeLabels(ahead), ahead[0].DBVersion, rep.BDVersion, ahead[0].BinaryVersion)
 		r.Details = guidanceLines(rep.Guidance)
-		r.FixHint = "install a bd 1.4.x release; the migration is one-way, so bd 1.3.x cannot use these stores again"
-	case len(notChecked) > 0:
+		r.FixHint = strings.Join(guidanceLines(rep.Guidance), "\n      ")
+	case rep.AheadOnly && len(unknown) == 0:
+		// bd 1.3.x: only a store ahead of it matters, and gc start reads
+		// every store (stopped ones included) before it starts the city.
+		r.Status = StatusOK
+		r.Message = fmt.Sprintf("bd %s: no beads store is ahead of it", rep.BDVersion)
+		if len(notChecked) > 0 {
+			r.Message += fmt.Sprintf(" (%s: %s)", scopeLabels(notChecked), notChecked[0].Detail)
+		}
+	case len(notChecked) > 0 && !rep.AheadOnly:
 		r.Status = StatusWarning
 		r.Message = fmt.Sprintf("bd %s: schema migration not checked for %s: %s; `gc start` checks every store and prints the migration steps if one is pending",
 			rep.BDVersion, scopeLabels(notChecked), notChecked[0].Detail)
