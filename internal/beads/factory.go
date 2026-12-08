@@ -68,7 +68,7 @@ type BeadsDiagnostic struct {
 	// series (bd_series FAIL), a store ahead of the linked library
 	// (schema_compat FAIL), or a native open refused for schema skew
 	// (schema_skew). Diagnostics consumers (doctor) show it as healthy.
-	ExpectedFallback bool `json:"expected_fallback,omitempty"`
+	ExpectedFallback bool `json:"-"`
 }
 
 // StoreOpenOptions holds dependencies for opening a beads Store.

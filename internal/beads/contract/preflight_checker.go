@@ -519,7 +519,7 @@ func degradedOnlyByUnreachableBDContext(checks []PreflightCheckResult) bool {
 		case PreflightCheckFail:
 			return false
 		case PreflightCheckWarn:
-			if !isBDContextDependentCheck(check.ID) {
+			if !isBDContextDependentCheck(check.ID) && !bdSeriesUnreadable(check) {
 				return false
 			}
 		}
@@ -528,6 +528,13 @@ func degradedOnlyByUnreachableBDContext(checks []PreflightCheckResult) bool {
 		}
 	}
 	return identityVerified
+}
+
+// bdSeriesUnreadable reports a bd_series WARN caused by `bd version` failing
+// to run, which in the promotion above means the same thing as an unreachable
+// bd context (see bdSeriesUnreadableSummary).
+func bdSeriesUnreadable(check PreflightCheckResult) bool {
+	return check.ID == PreflightCheckBDSeries && check.Summary == bdSeriesUnreadableSummary
 }
 
 // isBDContextDependentCheck reports whether a check derives its verdict from

@@ -235,3 +235,53 @@ func TestClassifyBDSeries(t *testing.T) {
 		}
 	}
 }
+
+// When gc cannot run bd at all (bd context AND bd version fail) and identity
+// was verified over SQL, the scope keeps v1.5.1's promotion to ELIGIBLE: no bd
+// answers this scope for the library to split-brain against, and schema_compat
+// still refuses a store ahead of the library.
+func TestPreflightPromotionAcceptsAnUnrunnableBd(t *testing.T) {
+	unreachable := func(string) (PreflightBDContext, error) {
+		return PreflightBDContext{}, errors.New("bd context unavailable in direct-Dolt fixture")
+	}
+	checker := schemaGateChecker("", cursorsAt(66, 26))
+	checker.BDContext = unreachable
+	checker.BDVersion = func() (string, error) { return "", errors.New("bd unavailable in direct-Dolt fixture") }
+	result, err := checker.Check("/city")
+	if err != nil {
+		t.Fatalf("Check() error = %v", err)
+	}
+	assertPreflightVerdict(t, result, PreflightVerdictEligible, true)
+	assertCheckState(t, result, PreflightCheckBDSeries, PreflightCheckWarn)
+	if !result.NativeEligibleViaIdentityFallback {
+		t.Fatal("NativeEligibleViaIdentityFallback = false, want true")
+	}
+
+	// ...but never past a store that is ahead of the library.
+	checker.DatabaseSchemaCursors = cursorsAt(74, 31)
+	result, err = checker.Check("/city")
+	if err != nil {
+		t.Fatalf("Check() error = %v", err)
+	}
+	assertPreflightVerdict(t, result, PreflightVerdictBlocked, false)
+
+	// ...and never when bd context is readable (bd runs; only its version
+	// read failed), nor without the identity proof.
+	checker = schemaGateChecker("", cursorsAt(66, 26))
+	checker.BDVersion = func() (string, error) { return "", errors.New("timeout") }
+	result, err = checker.Check("/city")
+	if err != nil {
+		t.Fatalf("Check() error = %v", err)
+	}
+	assertPreflightVerdict(t, result, PreflightVerdictDegraded, false)
+
+	checker = schemaGateChecker("", cursorsAt(66, 26))
+	checker.BDContext = unreachable
+	checker.BDVersion = func() (string, error) { return "", errors.New("bd unavailable") }
+	checker.DatabaseProjectID = func(string) (string, bool, error) { return "", false, nil }
+	result, err = checker.Check("/city")
+	if err != nil {
+		t.Fatalf("Check() error = %v", err)
+	}
+	assertPreflightVerdict(t, result, PreflightVerdictDegraded, false)
+}

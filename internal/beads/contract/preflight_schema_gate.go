@@ -111,6 +111,15 @@ func (c PreflightChecker) seriesLibraryVersion() string {
 	return strings.TrimSpace(c.PinnedBeadsLibraryVersion)
 }
 
+// bdSeriesUnreadableSummary is the bd_series WARN for a `bd version` that
+// could not be run at all. It is the one bd_series outcome the
+// unreachable-bd-context promotion may treat like the bd-context checks: when
+// gc cannot run bd, no bd is answering this scope for the library to
+// split-brain against, identity was verified over SQL, and schema_compat still
+// gates a store ahead of the library. A bd that ran and reported a newer or
+// unrecognized version never qualifies.
+const bdSeriesUnreadableSummary = "bd version could not be read; bd release series could not be confirmed"
+
 // CheckBDSeries runs the bd_series check on its own: FAIL when the bd CLI is a
 // newer release series than the linked beads library, PASS when it is not,
 // WARN when either version cannot be read. Exported so a caller that already
@@ -125,7 +134,7 @@ func (c PreflightChecker) CheckBDSeries() PreflightCheckResult {
 	line = strings.TrimSpace(line)
 	details.BDVersion = line
 	if err != nil {
-		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckWarn, "bd version could not be read; bd release series could not be confirmed", details)
+		return NewPreflightCheckResult(PreflightCheckBDSeries, PreflightCheckWarn, bdSeriesUnreadableSummary, details)
 	}
 	verdict := ClassifyBDSeries(line, libraryVersion)
 	if verdict.BDVersion != "" {

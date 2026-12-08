@@ -10,7 +10,7 @@ import (
 )
 
 // BDIgnoreSchemaSkewEnv is bd's escape hatch that turns off the linked beads
-// library's only forward-drift guard (beads v1.3.2 CheckForwardDrift honours
+// library's only forward-drift guard (beads v1.3.2 CheckForwardDrift honors
 // it inside gc's process, because the native open does not withhold BD_*
 // variables). gc never sets it and never suggests it.
 const BDIgnoreSchemaSkewEnv = "BD_IGNORE_SCHEMA_SKEW"
@@ -35,7 +35,7 @@ func IsSchemaSkewError(err error) bool {
 }
 
 // BDIgnoreSchemaSkewSet reports whether BD_IGNORE_SCHEMA_SKEW is set to
-// anything other than empty, "0" or "false". The library itself honours only
+// anything other than empty, "0" or "false". The library itself honors only
 // "1"; gc refuses more broadly so a near-miss spelling cannot slip through
 // a future library that widens its own parsing.
 func BDIgnoreSchemaSkewSet() bool {
