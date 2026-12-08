@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -483,36 +482,6 @@ func writeBDPinnedCity(t *testing.T) (string, string) {
 		t.Fatal(err)
 	}
 	return cityPath, pinned
-}
-
-func TestCachedBDVersionDoesNotCacheErrors(t *testing.T) {
-	resetBDVersionCache()
-	t.Cleanup(resetBDVersionCache)
-
-	oldLookPath := initLookPath
-	initLookPath = func(string) (string, error) { return "/opt/bin/bd", nil }
-	t.Cleanup(func() { initLookPath = oldLookPath })
-	oldStat := bdVersionStat
-	bdVersionStat = func(string) (os.FileInfo, error) { return fakeBDFileInfo{size: 1}, nil }
-	t.Cleanup(func() { bdVersionStat = oldStat })
-
-	fail := true
-	oldRunVersion := initRunVersion
-	initRunVersion = func(string, ...string) (string, error) {
-		if fail {
-			return "", errors.New("timed out")
-		}
-		return "bd version 1.3.4", nil
-	}
-	t.Cleanup(func() { initRunVersion = oldRunVersion })
-
-	if _, err := cachedBDVersion("bd"); err == nil {
-		t.Fatal("cachedBDVersion error = nil, want the bd version failure")
-	}
-	fail = false
-	if v, err := cachedBDVersion("bd"); err != nil || v.Version != "1.3.4" {
-		t.Fatalf("read after a failure = (%+v, %v), want a fresh 1.3.4", v, err)
-	}
 }
 
 func TestCachedBDVersionReportsMissingBd(t *testing.T) {

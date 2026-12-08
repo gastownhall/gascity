@@ -123,6 +123,11 @@ func configureSupervisorHooksForTests() {
 	supervisorLingerEnabled = func(_ string) bool { return true }
 	startNudgePoller = func(string, string, string) error { return nil }
 	initLookPath = func(file string) (string, error) { return file, nil }
+	// The bd version cache is keyed by the stat of bd on PATH. Tests stub
+	// initLookPath to paths like /usr/bin/bd that may exist on the host;
+	// failing the stat keeps every test's bd version read uncached unless the
+	// test stubs bdVersionStat itself.
+	bdVersionStat = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
 	initProbeProvidersReadiness = func(_ context.Context, providers []string, _ bool) (map[string]api.ReadinessItem, error) {
 		out := make(map[string]api.ReadinessItem, len(providers))
 		for _, provider := range providers {
