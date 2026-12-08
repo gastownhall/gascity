@@ -67,6 +67,11 @@ func TestGuardPathsNeverLaunchAMigration(t *testing.T) {
 	resetBDVersionCache()
 	t.Cleanup(resetBDVersionCache)
 	t.Setenv("GC_BEADS", "bd")
+	// No managed Dolt server: the runner's env resolution would otherwise
+	// health-check (and start) one through the provider lifecycle. That
+	// lifecycle's script is the static scan's to police (gc-beads-bd.sh);
+	// this census is about the bd commands themselves.
+	t.Setenv("GC_DOLT", "skip")
 	t.Setenv(bdVersionGuardEnv, "")
 	for _, name := range noMigrateConsentEnv {
 		t.Setenv(name, "")
@@ -109,7 +114,7 @@ func TestGuardPathsNeverLaunchAMigration(t *testing.T) {
 	// Seam 2: every bd command gc's runners launch. bd 1.4 refuses each store
 	// as pending migration.
 	reply := func(env map[string]string) beads.CommandRunner {
-		return func(dir, name string, args ...string) ([]byte, error) {
+		return func(_, name string, args ...string) ([]byte, error) {
 			census.add(append([]string{name}, args...), env)
 			if name == "bd" {
 				return nil, errors.New("bd " + strings.Join(args, " ") + ": exit status 1: Error: failed to open database: " + bd14PlainRefusal)
