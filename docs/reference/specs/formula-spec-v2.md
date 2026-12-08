@@ -949,8 +949,11 @@ exhausted budget) fails its workflow. Before the control closes, the
 orchestrator closes every not-yet-closed step downstream of it with
 `gc.outcome = skipped` and a `close_reason` naming the upstream hard
 failure, so no dependent runs on a failed step. Steps that do not depend
-on the retry keep running, and teardown work is never skipped. A retry
-inside a scope fails through its scope's `abort_scope` instead (§3.5).
+on the retry keep running until the workflow settles: `workflow-finalize`
+waits only on sink steps (§2), so once those close it closes any step
+still open as skipped, even one an agent is still working on. Teardown
+work is never skipped. A retry inside a scope fails through its scope's
+`abort_scope` instead (§3.5).
 
 `retry` must not be combined with `check`, `loop`, `on_complete`, `gate`,
 `expand`, or `children`.

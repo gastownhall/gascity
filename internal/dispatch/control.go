@@ -72,8 +72,13 @@ type controlAttemptStrategy struct {
 }
 
 // processRetryControl handles a retry control bead when it becomes ready
-// (its blocking dep on the latest attempt has resolved).
+// (its blocking dep on the latest attempt has resolved). A control that
+// already recorded its hard_fail decision resumes it (resumeRetryHardFail)
+// instead of classifying its attempt again.
 func processRetryControl(store beads.GraphStore, bead beads.Bead, opts ProcessOptions) (ControlResult, error) {
+	if logicalRetryHardFail(bead) {
+		return resumeRetryHardFail(store, bead, opts)
+	}
 	onExhausted := bead.Metadata[beadmeta.OnExhaustedMetadataKey]
 	if onExhausted == "" {
 		onExhausted = beadmeta.DispositionHardFail

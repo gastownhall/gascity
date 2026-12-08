@@ -18,19 +18,90 @@ import (
 // gc.final_disposition=hard_fail. Such a control fails its workflow. A scoped
 // retry fails through its scope's abort instead, and soft_fail closes pass.
 func logicalRetryHardFail(b beads.Bead) bool {
+	return unscopedRetryControl(b) &&
+		strings.TrimSpace(b.Metadata[beadmeta.FinalDispositionMetadataKey]) == beadmeta.DispositionHardFail &&
+		strings.TrimSpace(b.Metadata[beadmeta.OutcomeMetadataKey]) == beadmeta.OutcomeFail
+}
+
+// quarantinedRetryHardFail reports whether b is an unscoped retry control the
+// dispatcher quarantined after it had recorded its hard_fail decision. The
+// quarantine overwrites gc.final_disposition, so logicalRetryHardFail no
+// longer matches, but the decision's gc.failed_attempt stays: on an open retry
+// control only a recorded hard_fail decision writes it (soft_fail closes in
+// the same write). Such a control may already have skipped its downstream, so
+// it fails its workflow like a closed hard_fail. A control quarantined before
+// it recorded a decision never skipped anything and is not matched.
+func quarantinedRetryHardFail(b beads.Bead) bool {
+	return unscopedRetryControl(b) && isControlQuarantined(b) &&
+		strings.TrimSpace(b.Metadata[beadmeta.FailedAttemptMetadataKey]) != "" &&
+		strings.TrimSpace(b.Metadata[beadmeta.OutcomeMetadataKey]) == beadmeta.OutcomeFail
+}
+
+// unscopedRetryControl reports whether b is a graph.v2 retry control outside
+// any scope: gc.kind=retry, no gc.scope_ref, not a teardown step and not an
+// attempt.
+func unscopedRetryControl(b beads.Bead) bool {
 	return b.Metadata[beadmeta.KindMetadataKey] == beadmeta.KindRetry &&
 		strings.TrimSpace(b.Metadata[beadmeta.ScopeRefMetadataKey]) == "" &&
 		b.Metadata[beadmeta.ScopeRoleMetadataKey] != beadmeta.ScopeRoleTeardown &&
-		!isRetryAttemptSubject(b) &&
-		strings.TrimSpace(b.Metadata[beadmeta.FinalDispositionMetadataKey]) == beadmeta.DispositionHardFail &&
-		strings.TrimSpace(b.Metadata[beadmeta.OutcomeMetadataKey]) == beadmeta.OutcomeFail
+		!isRetryAttemptSubject(b)
+}
+
+// recordedRetryHardFailKeys are the terminal keys a hard-failed retry control
+// records on itself before it skips its downstream, and closes with.
+var recordedRetryHardFailKeys = []string{
+	beadmeta.AttemptLogMetadataKey,
+	beadmeta.OutcomeMetadataKey,
+	beadmeta.FailedAttemptMetadataKey,
+	beadmeta.FailureClassMetadataKey,
+	beadmeta.FailureReasonMetadataKey,
+	beadmeta.FinalDispositionMetadataKey,
+}
+
+// resumeRetryHardFail finishes an open retry control that already carries its
+// recorded hard_fail decision (logicalRetryHardFail): an earlier run recorded
+// it, skipped the downstream or part of it, and stopped before the control's
+// own close. The recorded decision is final. Classifying the attempt again
+// could reach another verdict (a required output that landed since turns
+// missing_required_output_json into pass) and close the control pass over a
+// downstream that was already skipped. So the downstream skip runs again,
+// which is safe to repeat, and the control closes with the decision as
+// recorded.
+func resumeRetryHardFail(store beads.GraphStore, control beads.Bead, opts ProcessOptions) (ControlResult, error) {
+	closeMetadata := make(map[string]string, len(recordedRetryHardFailKeys))
+	for _, key := range recordedRetryHardFailKeys {
+		if value := control.Metadata[key]; value != "" {
+			closeMetadata[key] = value
+		}
+	}
+	clearControllerSpawnErrorMetadata(closeMetadata)
+	opts.tracef("process-control bead=%s kind=retry resume recorded hard_fail failed_attempt=%s reason=%s",
+		control.ID, closeMetadata[beadmeta.FailedAttemptMetadataKey], closeMetadata[beadmeta.FailureReasonMetadataKey])
+	skipped, err := skipRetryHardFailDownstream(store, control, closeMetadata, opts)
+	if err != nil {
+		return ControlResult{}, err
+	}
+	closed, err := closeWithMetadata(store, control.ID, closeMetadata)
+	if err != nil {
+		return ControlResult{}, fmt.Errorf("%s: closing recorded hard-fail: %w", control.ID, err)
+	}
+	noteWrite(opts, control.ID, closed)
+	// The action an uninterrupted run reports: a hard attempt closes
+	// "hard-fail", an exhausted budget "fail".
+	action := "fail"
+	if closeMetadata[beadmeta.FailureClassMetadataKey] == beadmeta.FailureClassHard {
+		action = "hard-fail"
+	}
+	return ControlResult{Processed: true, Action: action, Skipped: skipped}, nil
 }
 
 // skipRetryHardFailDownstream runs before an unscoped retry control closes as
 // a terminal hard failure. It records the control's final metadata while the
 // control is still open, then closes every not-yet-closed member downstream of
 // it as skipped and settles the scopes those members belong to. The caller
-// closes the control afterwards with the same closeMetadata.
+// closes the control afterwards with the same closeMetadata; a run that stops
+// before that close is finished from the recorded metadata
+// (resumeRetryHardFail).
 //
 // The control stays open until its own close, so its dependents never become
 // ready on a failed step, and every write here is safe to repeat: a re-run
@@ -253,6 +324,12 @@ func retryHardFailSkipMetadata() map[string]string {
 // blocked by the open control, which closes last and bd refuses an unforced
 // close of a blocked bead; and a body an interrupted earlier run already
 // closed short-circuits instead of being settled again.
+//
+// A scope counts as settled only once its body reads closed. One left open
+// because an inner scope's body was still open (the inner ref sorts after it)
+// is reconciled again when that inner body closes, with the inner body as its
+// representative; the skip already closed every scope-check that could have
+// re-driven it later.
 func settleRetryHardFailScopes(store beads.GraphStore, rootID string, members []beads.Bead, cone []string, byID map[string]beads.Bead, skipped map[string]bool, opts ProcessOptions) (int, error) {
 	pending := make(map[string]beads.Bead)
 	for _, id := range cone {
@@ -276,7 +353,6 @@ func settleRetryHardFailScopes(store beads.GraphStore, rootID string, members []
 		refs := slices.Sorted(maps.Keys(pending))
 		next := make(map[string]beads.Bead)
 		for _, scopeRef := range refs {
-			settled[scopeRef] = true
 			result, err := reconcileScopeForTerminalMember(store, pending[scopeRef], opts, scopeMemberClosing)
 			if err != nil {
 				return skippedCount, fmt.Errorf("scope %q: %w", scopeRef, err)
@@ -289,6 +365,7 @@ func settleRetryHardFailScopes(store beads.GraphStore, rootID string, members []
 			if !ok {
 				continue
 			}
+			settled[scopeRef] = true
 			enclosing := strings.TrimSpace(body.Metadata[beadmeta.ScopeRefMetadataKey])
 			if enclosing != "" && !settled[enclosing] {
 				if _, queued := next[enclosing]; !queued {

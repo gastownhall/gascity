@@ -14,6 +14,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/molecule"
+	"github.com/gastownhall/gascity/internal/sourceworkflow"
 )
 
 // retryDownstreamFormulaName is the formula the retry-downstream tests cook.
@@ -608,5 +609,295 @@ func TestWorkflowFinalizePendingWhileRetryHardFailUnclosed(t *testing.T) {
 	requireRootOutcome(t, store, rootID, beadmeta.OutcomeFail)
 	if got := mustGetBead(t, store, control.ID); got.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
 		t.Fatalf("control outcome = %q, want fail", got.Metadata[beadmeta.OutcomeMetadataKey])
+	}
+}
+
+// nestedScopeRetryFormula renders a graph.v2 formula whose unscoped retry
+// "draft" feeds two scoped steps: review, in scope outer, and leaf, in scope
+// inner, whose body is itself a member of outer.
+func nestedScopeRetryFormula(inner string) string {
+	return fmt.Sprintf(`formula = "nested"
+version = 2
+contract = "graph.v2"
+
+[[steps]]
+id = "draft"
+title = "Draft"
+
+[steps.retry]
+max_attempts = 1
+
+[[steps]]
+id = "outer"
+title = "Outer"
+needs = ["review", %[1]q]
+metadata = { "gc.kind" = "scope", "gc.scope_role" = "body" }
+
+[[steps]]
+id = "review"
+title = "Review"
+needs = ["draft"]
+metadata = { "gc.scope_ref" = "outer", "gc.scope_role" = "member" }
+
+[[steps]]
+id = %[1]q
+title = "Inner"
+needs = ["leaf"]
+metadata = { "gc.kind" = "scope", "gc.scope_role" = "member", "gc.scope_ref" = "outer" }
+
+[[steps]]
+id = "leaf"
+title = "Leaf"
+needs = ["draft"]
+metadata = { "gc.scope_ref" = %[1]q, "gc.scope_role" = "member" }
+`, inner)
+}
+
+// workflowStep returns the member cooked for formula's step, failing when
+// there is none.
+func workflowStep(t *testing.T, store beads.Store, rootID, formula, step string) beads.Bead {
+	t.Helper()
+	bead := findWorkflowBeadByRef(t, store, rootID, formula+"."+step)
+	if bead.ID == "" {
+		t.Fatalf("no member with step ref %s.%s:\n%s", formula, step, memberReport(t, store, rootID))
+	}
+	return bead
+}
+
+// TestRetryHardFailSettlesNestedDownstreamScopes: the hard-fail skip settles a
+// nested downstream scope whichever way the inner scope's ref sorts against
+// the outer one. With "zinner" the outer scope is reconciled first, while the
+// inner body is still open; it must be reconciled again once the inner body
+// closes, because the skip closed every scope-check that could re-drive it,
+// or the outer body, the workflow-finalize and the root stay open forever.
+func TestRetryHardFailSettlesNestedDownstreamScopes(t *testing.T) {
+	for _, inner := range []string{"ainner", "zinner"} {
+		t.Run(inner, func(t *testing.T) {
+			store := beads.NewMemStore()
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "nested.toml"), []byte(nestedScopeRetryFormula(inner)), 0o644); err != nil {
+				t.Fatalf("writing formula: %v", err)
+			}
+			cooked, err := molecule.Cook(context.Background(), beadstest.GraphMolecule(store), "nested", []string{dir}, molecule.Options{})
+			if err != nil {
+				t.Fatalf("Cook: %v", err)
+			}
+			rootID := cooked.RootID
+			attempt := workflowStep(t, store, rootID, "nested", "draft.attempt.1")
+			if err := updateMetadataAndClose(beadstest.Graph(store), attempt.ID, map[string]string{
+				beadmeta.OutcomeMetadataKey:       beadmeta.OutcomeFail,
+				beadmeta.FailureClassMetadataKey:  beadmeta.FailureClassHard,
+				beadmeta.FailureReasonMetadataKey: "draft_hard",
+			}); err != nil {
+				t.Fatalf("closing attempt: %v", err)
+			}
+
+			serveReadyControls(t, store, rootID)
+
+			requireRetryHardFailSkipped(t, store, workflowStep(t, store, rootID, "nested", "review").ID)
+			requireRetryHardFailSkipped(t, store, workflowStep(t, store, rootID, "nested", "leaf").ID)
+			for _, scope := range []string{inner, "outer"} {
+				if got := mustGetBead(t, store, workflowStep(t, store, rootID, "nested", scope).ID); got.Status != "closed" {
+					t.Fatalf("scope body %s = status %q, want closed:\n%s", scope, got.Status, memberReport(t, store, rootID))
+				}
+			}
+			root := mustGetBead(t, store, rootID)
+			if root.Status != "closed" || root.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
+				t.Fatalf("root = status %q outcome %q, want closed/fail:\n%s",
+					root.Status, root.Metadata[beadmeta.OutcomeMetadataKey], memberReport(t, store, rootID))
+			}
+		})
+	}
+}
+
+// failFirstCloseStore fails the first update that closes id and then
+// delegates: a control close lost after every write before it landed.
+type failFirstCloseStore struct {
+	beads.Store
+	id     string
+	failed bool
+}
+
+func (s *failFirstCloseStore) Update(id string, opts beads.UpdateOpts) error {
+	if id == s.id && !s.failed && opts.Status != nil && *opts.Status == "closed" {
+		s.failed = true
+		return fmt.Errorf("updating bead %q: injected lost close", id)
+	}
+	return s.Store.Update(id, opts)
+}
+
+// TestRetryHardFailRerunKeepsRecordedDecision: a retry control that recorded
+// its hard_fail decision and skipped its downstream, then lost its own close,
+// closes with that decision on the next run even though its attempt would now
+// classify pass. Here the attempt closed pass before its required output
+// landed (missing_required_output_json exhausts the budget) and the output
+// lands between the runs; classifying it again would close the control pass
+// and the workflow pass with nothing downstream run.
+func TestRetryHardFailRerunKeepsRecordedDecision(t *testing.T) {
+	store := beads.NewMemStore()
+	rootID := cookRetryDownstream(t, store, retryDownstreamShape{maxAttempts: 1, onExhausted: beadmeta.DispositionHardFail})
+	control := retryDownstreamStep(t, store, rootID, "draft")
+	attempt := retryDownstreamStep(t, store, rootID, "draft.attempt.1")
+	if err := updateMetadataAndClose(beadstest.Graph(store), attempt.ID, map[string]string{
+		beadmeta.OutcomeMetadataKey:            beadmeta.OutcomePass,
+		beadmeta.OutputJSONRequiredMetadataKey: "true",
+	}); err != nil {
+		t.Fatalf("closing attempt: %v", err)
+	}
+
+	lossy := &failFirstCloseStore{Store: store, id: control.ID}
+	if _, err := ProcessControl(beadstest.Graph(lossy), mustGetBead(t, store, control.ID), ProcessOptions{}); err == nil {
+		t.Fatal("ProcessControl(draft) with its close lost = nil error, want the lost close")
+	}
+	requireRetryHardFailSkipped(t, store, retryDownstreamStep(t, store, rootID, "review").ID)
+	requireRetryHardFailSkipped(t, store, retryDownstreamStep(t, store, rootID, "publish").ID)
+	if got := mustGetBead(t, store, control.ID); got.Status == "closed" || !logicalRetryHardFail(got) {
+		t.Fatalf("control after the lost close = status %q metadata %v, want open with its hard_fail recorded", got.Status, got.Metadata)
+	}
+
+	if err := store.SetMetadata(attempt.ID, beadmeta.OutputJSONMetadataKey, `{"ok":true}`); err != nil {
+		t.Fatalf("landing the attempt's output: %v", err)
+	}
+	result, err := ProcessControl(beadstest.Graph(store), mustGetBead(t, store, control.ID), ProcessOptions{})
+	if err != nil {
+		t.Fatalf("re-run ProcessControl(draft): %v", err)
+	}
+	if !result.Processed || result.Action != "fail" {
+		t.Fatalf("re-run result = %+v, want a processed fail (the recorded exhaustion)", result)
+	}
+	got := mustGetBead(t, store, control.ID)
+	if got.Status != "closed" ||
+		got.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail ||
+		got.Metadata[beadmeta.FinalDispositionMetadataKey] != beadmeta.DispositionHardFail ||
+		got.Metadata[beadmeta.FailureReasonMetadataKey] != "missing_required_output_json" {
+		t.Fatalf("control = status %q outcome %q disposition %q reason %q, want closed/fail/hard_fail/missing_required_output_json",
+			got.Status, got.Metadata[beadmeta.OutcomeMetadataKey], got.Metadata[beadmeta.FinalDispositionMetadataKey],
+			got.Metadata[beadmeta.FailureReasonMetadataKey])
+	}
+
+	serveReadyControls(t, store, rootID)
+	requireRootOutcome(t, store, rootID, beadmeta.OutcomeFail)
+}
+
+// quarantineControl closes id the way the dispatcher quarantines a control it
+// cannot process (cmd/gc quarantineControlFailureBead): fail/hard with
+// gc.final_disposition=control_quarantine, over whatever the control recorded.
+func quarantineControl(t *testing.T, store beads.Store, id string) {
+	t.Helper()
+	closed := "closed"
+	if err := store.Update(id, beads.UpdateOpts{
+		Status: &closed,
+		Labels: []string{"gc:control-quarantined"},
+		Metadata: map[string]string{
+			beadmeta.OutcomeMetadataKey:            beadmeta.OutcomeFail,
+			beadmeta.FailureClassMetadataKey:       beadmeta.FailureClassHard,
+			beadmeta.FailureReasonMetadataKey:      "control_dispatch_error",
+			beadmeta.FinalDispositionMetadataKey:   beadmeta.DispositionControlQuarantine,
+			beadmeta.ControlQuarantinedMetadataKey: "true",
+		},
+	}); err != nil {
+		t.Fatalf("quarantining %s: %v", id, err)
+	}
+}
+
+// TestRetryHardFailQuarantinedAfterSkipFailsWorkflow: a hard-failed retry
+// control whose close fails with an error the dispatcher does not retry is
+// quarantined after it skipped its downstream. The quarantine overwrites its
+// gc.final_disposition, yet the workflow still fails, naming the control.
+func TestRetryHardFailQuarantinedAfterSkipFailsWorkflow(t *testing.T) {
+	store := beads.NewMemStore()
+	parent, err := store.Create(beads.Bead{Title: "parent", Type: "task"})
+	if err != nil {
+		t.Fatalf("creating parent: %v", err)
+	}
+	rootID := cookRetryDownstream(t, store, retryDownstreamShape{
+		maxAttempts: 1, onExhausted: beadmeta.DispositionHardFail, sourceBeadID: parent.ID,
+	})
+	control := retryDownstreamStep(t, store, rootID, "draft")
+	attempt := retryDownstreamStep(t, store, rootID, "draft.attempt.1")
+	if err := updateMetadataAndClose(beadstest.Graph(store), attempt.ID, draftAttemptFails(beadmeta.FailureClassHard)(attempt)); err != nil {
+		t.Fatalf("closing attempt: %v", err)
+	}
+
+	lossy := &failFirstCloseStore{Store: store, id: control.ID}
+	if _, err := ProcessControl(beadstest.Graph(lossy), mustGetBead(t, store, control.ID), ProcessOptions{}); err == nil {
+		t.Fatal("ProcessControl(draft) with its close lost = nil error, want the lost close")
+	}
+	requireRetryHardFailSkipped(t, store, retryDownstreamStep(t, store, rootID, "review").ID)
+	requireRetryHardFailSkipped(t, store, retryDownstreamStep(t, store, rootID, "publish").ID)
+	quarantineControl(t, store, control.ID)
+
+	serveReadyControls(t, store, rootID)
+
+	requireRootOutcome(t, store, rootID, beadmeta.OutcomeFail)
+	if got := mustGetBead(t, store, parent.ID).Metadata[beadmeta.FailureSubjectMetadataKey]; got != control.ID {
+		t.Fatalf("parent gc.failure_subject = %q, want the quarantined draft control %s", got, control.ID)
+	}
+}
+
+// TestRetryHardFailFinalizeClosesRunningIndependentStep pins the limit of
+// "steps that do not depend on the retry keep running": finalize waits only
+// on sink steps. lint does not depend on the retry, but its only dependent,
+// publish, is skipped, so finalize is ready while lint's worker still runs it
+// and closes lint skipped as it settles the workflow failed.
+func TestRetryHardFailFinalizeClosesRunningIndependentStep(t *testing.T) {
+	const source = `formula = "lintpub"
+version = 2
+contract = "graph.v2"
+
+[[steps]]
+id = "draft"
+title = "Draft"
+
+[steps.retry]
+max_attempts = 1
+
+[[steps]]
+id = "lint"
+title = "Lint"
+
+[[steps]]
+id = "publish"
+title = "Publish"
+needs = ["draft", "lint"]
+`
+	store := beads.NewMemStore()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "lintpub.toml"), []byte(source), 0o644); err != nil {
+		t.Fatalf("writing formula: %v", err)
+	}
+	cooked, err := molecule.Cook(context.Background(), beadstest.GraphMolecule(store), "lintpub", []string{dir}, molecule.Options{})
+	if err != nil {
+		t.Fatalf("Cook: %v", err)
+	}
+	rootID := cooked.RootID
+	lint := workflowStep(t, store, rootID, "lintpub", "lint")
+	inProgress := "in_progress"
+	worker := "worker-1"
+	if err := store.Update(lint.ID, beads.UpdateOpts{Status: &inProgress, Assignee: &worker}); err != nil {
+		t.Fatalf("claiming lint: %v", err)
+	}
+	attempt := workflowStep(t, store, rootID, "lintpub", "draft.attempt.1")
+	if err := updateMetadataAndClose(beadstest.Graph(store), attempt.ID, map[string]string{
+		beadmeta.OutcomeMetadataKey:       beadmeta.OutcomeFail,
+		beadmeta.FailureClassMetadataKey:  beadmeta.FailureClassHard,
+		beadmeta.FailureReasonMetadataKey: "draft_hard",
+	}); err != nil {
+		t.Fatalf("closing attempt: %v", err)
+	}
+
+	serveReadyControls(t, store, rootID)
+
+	requireRetryHardFailSkipped(t, store, workflowStep(t, store, rootID, "lintpub", "publish").ID)
+	got := mustGetBead(t, store, lint.ID)
+	if got.Status != "closed" || got.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped ||
+		got.Metadata["close_reason"] != sourceworkflow.WorkflowSkippedCloseReason {
+		t.Fatalf("lint = status %q outcome %q close_reason %q, want closed/skipped by the finalize sweep:\n%s",
+			got.Status, got.Metadata[beadmeta.OutcomeMetadataKey], got.Metadata["close_reason"], memberReport(t, store, rootID))
+	}
+	root := mustGetBead(t, store, rootID)
+	if root.Status != "closed" || root.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeFail {
+		t.Fatalf("root = status %q outcome %q, want closed/fail:\n%s",
+			root.Status, root.Metadata[beadmeta.OutcomeMetadataKey], memberReport(t, store, rootID))
 	}
 }

@@ -2439,9 +2439,10 @@ func resolveBlockedOutcome(store beads.GraphStore, beadID string) (string, error
 
 // terminalWorkflowFailureMember returns the direct member whose terminal
 // failure fails the whole workflow — a gc.on_fail=abort_scope failure, or a
-// closed unscoped retry control that failed hard_fail (logicalRetryHardFail) —
-// so callers can both decide the outcome and name the culprit in the domain
-// parent's failure stamp.
+// closed unscoped retry control that failed hard_fail (logicalRetryHardFail),
+// including one the dispatcher quarantined after recording that decision
+// (quarantinedRetryHardFail) — so callers can both decide the outcome and name
+// the culprit in the domain parent's failure stamp.
 func terminalWorkflowFailureMember(store beads.GraphStore, rootID, finalizerID string, opts ProcessOptions) (beads.Bead, bool, error) {
 	all, err := rootViewMembers(store, rootID, opts)
 	if err != nil {
@@ -2452,7 +2453,8 @@ func terminalWorkflowFailureMember(store beads.GraphStore, rootID, finalizerID s
 			continue
 		}
 		terminal := terminalAbortScopeFailure(candidate) ||
-			(candidate.Status == "closed" && logicalRetryHardFail(candidate))
+			(candidate.Status == "closed" && logicalRetryHardFail(candidate)) ||
+			quarantinedRetryHardFail(candidate)
 		if terminal && !supersededRalphBodyMember(candidate, all) {
 			return candidate, true, nil
 		}
