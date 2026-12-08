@@ -45,6 +45,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   records this event once each time it enters that state (not on every
   60-second re-check). The payload carries `db_schema`, `binary_schema` and
   the operator's `command`; gc never runs it.
+- **A store already migrated to the bd 1.4 schema with bd 1.3.x on PATH.**
+  `gc start` now reads every store with one `bd count` per scope on bd 1.3.x
+  cities too, and refuses a start when bd 1.3 refuses a store as ahead of it,
+  naming each such store: `store needs bd >= 1.4; install bd 1.4.x (and Dolt
+  >= 2.6.0) — gc 1.5.2 supports migrated stores`. `gc doctor` reports it as a
+  `beads-schema-migration` error. The supervisor re-checks such a city every
+  60 seconds, and at once when the bd binary changes, instead of parking it
+  for the structural hour.
 
 Gas City 1.5.2 is a bridge release on the 1.5.1 line. It keeps linking the
 beads v1.3.2 library and runs with **either bd 1.3.x or bd 1.4.x** on PATH.
