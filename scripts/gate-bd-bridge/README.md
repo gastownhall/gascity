@@ -43,9 +43,11 @@ The summary job uploads `bridge-matrix-summary`, which holds
 | id | binaries | covers |
 | --- | --- | --- |
 | a-drill-{proxied,split,direct,embedded} | gc build, bd 1.3.4, Dolt from deps.env | the drill's control |
-| b-{proxied,direct,embedded,split} | gc build, bd `bd14-version` (v1.4.0-rc.4), Dolt 2.6.0 | init, rig add, doctor, start, create/claim/close, ready, mail, sessions, events, restart and read-back, doctor, stop, sentinel |
-| b-dolt-pinned (advisory) | bd 1.4 on deps.env Dolt | shows whether the Dolt pin must move (bd 1.4 needs 2.6.0+ outside embedded mode) |
+| a-control-dolt22 | gc build, bd 1.3.4, Dolt 2.2.0 (input `dolt-floor`) | the proxied drill on the pair v1.5.1 users run today, now that deps.env pins 2.6.0 |
+| b-{proxied,direct,embedded,split} | gc build, bd `bd14-version` (v1.4.0-rc.4), Dolt 2.6.0 | init, rig add, doctor, start, create/claim/close, ready, mail, sessions, events, restart and read-back, doctor, stop, sentinel; proxied and split also judge doctor's endpoint payload (below) |
 | c-upgrade | gc v1.5.1, then the gc build; bd 1.3.4, then 1.4 | see the upgrade drill below |
+| c-upgrade-managed (advisory) | gc v1.3.1, then the gc build; bd 1.3.4, then 1.4 | the gc-managed Dolt upgrade: see below |
+| d4-store-ahead | gc build; bd 1.4, then 1.3.4; Dolt 2.6.0 | a store at bd 1.4's schema with bd 1.3.4 back on PATH: `gc start` refuses with `store needs bd >= 1.4`, and bd 1.4 then reads every item back |
 | neg-bd-old | bd 1.2.2 | `gc init` and `gc start` refuse with the guard message, and init writes no store |
 | neg-bd-fake-1.5.0 | a bd that reports 1.5.0 and forwards to `bd14-version` | the same as neg-bd-old |
 | neg-bd-fake-1.5.0-warn | the same fake bd, `GC_BD_VERSION_GUARD=warn` | init succeeds and `gc init` / `gc start` print the guard warning |
@@ -68,6 +70,17 @@ The upgrade drill (`c-upgrade`) runs these phases:
 5. Take a verified tar backup.
 6. Run each scope's migrate command with the city stopped, or `GATE_MIGRATE_CMD`.
 7. Require that every item reads and writes, readers work and doctor is clean.
+8. Put bd 1.3.4 back (Dolt 2.6.0 kept) and require that `gc start` refuses
+   with `store needs bd >= 1.4` (D4, `GATE_STORE_AHEAD_REGEX`). The old bd's
+   own reads and writes after that are recorded, not judged.
+
+`c-upgrade-managed` runs the same upgrade over gc's managed Dolt sql-server
+(`dolt_mode: server`, `dolt.auto-start: false`), which only a pre-journal gc
+creates. gc v1.3.1 makes the city and the gc build adds the rig, as the
+acceptance suite's M5 shape does. Under bd 1.4, `gc start` must refuse and
+route both scopes through `gc bd [--rig <name>] migrate schema`. Those commands
+then migrate the scopes and every item must read and write back. The cell is
+advisory until its legacy fixture has a green run.
 
 The per-mode migrate command (`migration_guidance.py command`, the same one the
 guidance check expects):
@@ -84,11 +97,29 @@ Bare `bd migrate` is not run. bd 1.4 refuses it in proxied mode, and
 
 The sentinel (`handshake_sentinel.py`) watches the loopback interface. It
 fails a cell when any connection to a BDPROXY1 data port (a `proxy.pid` with
-`control_proto >= 1`) has either of these shapes:
+`control_proto >= 1`) has any of these shapes:
 
 - its first client bytes are not `BDPROXY1 `;
 - it sits silent until the proxy closes it, which is how a plain MySQL client
-  waits for a greeting.
+  waits for a greeting;
+- it sits silent for at least `--silent-client-secs` (1s) and then the client
+  closes it. This is a MySQL client whose own budget is shorter than the
+  proxy's 5s, such as gc doctor's 2s probe. A bare TCP liveness dial closes at
+  once and is only reported.
+
+The wire is not the only witness. On a bd 1.4 proxied or split city,
+`doctor_endpoint.py bdproxy1` reads gc doctor's own `beads-store` payload
+(`results[].payload.endpoint`) from the running and restart doctor runs. It
+requires a live endpoint with `control_proto: 1` and no `probe` field (WI-3).
+The bd 1.3.4 proxied controls record the endpoint without judging it.
+
+## Advisory cells
+
+An advisory cell never blocks the gate. Its matrix entry carries
+`advisory: true`, which sets the job's `continue-on-error`, and its
+`cells.json` entry carries `"advisory": true`, so the summary ignores its
+verdict. `test_summarize.py` fails when the two lists disagree. Today the only
+advisory cell is `c-upgrade-managed`.
 
 ## Knobs
 
@@ -99,11 +130,18 @@ These are workflow inputs on `bd-bridge-gate.yml`, or env vars for
   the bd versions. `GATE_BD_NEXT` is the workflow input `bd-next`, which RC
   Gate fills from `bd14-version`.
 - `GATE_DOLT_NEXT`: the Dolt version for the bd 1.4 cells.
+- `GATE_DOLT_FLOOR`: the Dolt for `a-control-dolt22` (input `dolt-floor`,
+  default 2.2.0).
+- `GATE_GC_LEGACY_VERSION`: the pre-journal gc release that makes the
+  `c-upgrade-managed` city. The default is v1.3.1, and each release needs its
+  SHA-256s in `lib.sh` `gc_release_sha`.
 - `GATE_GUARD_REGEX`: the refusal text the version guard must print. The
   default is WI-1's wording, `this gc supports bd >= 1\.3\.0 and < 1\.5\.0`.
 - `GATE_GUARD_WARN_REGEX`: the warning WI-1 prints under
   `GC_BD_VERSION_GUARD=warn`.
 - `GATE_MIGRATION_GUIDANCE_REGEX`: the migration guidance gc must print.
+- `GATE_STORE_AHEAD_REGEX`: the refusal `gc start` must print over a store
+  that is ahead of bd 1.3. The default is `store needs bd >= 1\.4`.
 - `GATE_MIGRATE_CMD`: the hotfix's own migration command. For example,
   `gc beads migrate --all --yes`. When it is empty, the drill runs the
   per-mode command above for each scope.
