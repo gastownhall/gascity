@@ -1091,7 +1091,7 @@
             "bd-1.0.4",
             "bd-1.0.5"
           ],
-          "description": "BDCompatibility selects the bd CLI semantics Gas City may rely on.\nEmpty defaults to \"bd-1.0.4\", which keeps claimable work history-backed\nand avoids bd ready/list flags that are unavailable or incomplete in bd\n1.0.4."
+          "description": "BDCompatibility selects the bd CLI semantics Gas City may rely on.\nEmpty defaults to \"bd-1.0.4\", which keeps claimable work history-backed\nand avoids bd ready/list flags that are unavailable or incomplete in bd\n1.0.4. \"bd-1.0.5\" needs a bd whose `bd list` takes --include-ephemeral\n(bd v1.3.1 or newer): its work queries pass that flag to find claims on\nbd's wisp plane, so gc start refuses, and gc doctor reports, a bd whose\n`bd list --help` does not declare it."
         },
         "conditional_writes": {
           "type": "string",

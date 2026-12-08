@@ -1040,6 +1040,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them (see Fixed). Correct or delete the entry, and check that the overrides
   below it, such as an `enabled = false`, still say what you want.
 
+- **A city with `[beads] bd_compatibility = "bd-1.0.5"` needs bd v1.3.1 or
+  newer.** Under bd-1.0.5, workflow steps default to no-history storage,
+  which bd keeps on its wisp plane, where plain `bd list` does not look. A
+  session's work query now reads its in-progress claims with
+  `bd list --include-ephemeral`, so it finds a workflow step it already
+  claimed. OSS bd v1.3.0, still the minimum supported bd, has no such flag on
+  `bd list`. On it, every work query of a single-store city fails, so no
+  session can claim or resume work. A split city's sessions read their claims
+  through `gc ready`, which passes no such flag. `gc start` now refuses such
+  a bd for a bd-1.0.5 city, and the new `bd-list-include-ephemeral` check of
+  `gc doctor` reports it, each naming every bd that lacks the flag. Both
+  check the bds that agent sessions run: for each agent, the first `bd` on
+  the PATH its sessions start with (set by the last of `[workspace.env]`, its
+  provider's `env` and its own `env` to set one, else inherited from gc or
+  the supervisor), and any `bd` beside `gc`, which the sessions the
+  controller and the API start find first. A bd named only by `BD_BIN`, or
+  found only on a PATH no session starts with, is not one of them. Both hold
+  a split city to the flag too, because telling the two shapes apart takes
+  the city's storage routes. Both read `bd list --help`, not the version, so
+  a build that reports an older version but takes the flag passes. Upgrade
+  bd, or set `bd_compatibility = "bd-1.0.4"`. Cities without bd-1.0.5 are
+  unaffected.
+
 ### Added
 
 - **Config: `[beads] migrate_command` names the migrator in `bd schema:`

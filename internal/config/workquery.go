@@ -816,7 +816,8 @@ func servableInProgressRowsScript(limit int) string {
 // claim one through `bd ready` and then never find it again. The flag admits
 // the plane but keeps bd's infra-type exclusions, so claimed mail stays out.
 // `bd list --include-ephemeral` exists from bd v1.3.1; an older bd rejects it
-// and the read fails the query rather than reporting no claim.
+// and the read fails the query rather than reporting no claim. For a bd-1.0.5
+// city, gc start refuses such a bd and gc doctor reports it.
 //
 // The federated read drops mail itself (--exclude-type=message). It lists both
 // storage tiers, so it holds the session's mail wisps, and a --status read

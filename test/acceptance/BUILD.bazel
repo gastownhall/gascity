@@ -156,6 +156,7 @@ go_test(
         "beads_cli_contract_home_isolation_test.go",
         "beads_cli_contract_port_file_test.go",
         "beads_cli_contract_test.go",
+        "beads_cli_contract_wisp_plane_test.go",
         "beads_health_test.go",
         "beads_migrate_proxied_test.go",
         "beads_proxied_default_test.go",
@@ -296,8 +297,9 @@ exports_files(
 )
 
 # The external bd CLI contract (`make test-bd-cli-contract` and
-# `make test-bd-cli-contract-home-isolation`, one run): acceptance_test built
-# with -tags acceptance_bd_contract alone, against a pinned bd per cell.
+# `make test-bd-cli-contract-home-isolation`, one run, plus the cases no make
+# target runs): acceptance_test built with -tags acceptance_bd_contract alone,
+# against a pinned bd per cell.
 # GC_ACCEPTANCE_BD_BIN names the cell's bd and nothing else is used: a set
 # override that does not resolve fails the test (helpers.RequireBD).
 #
@@ -305,7 +307,7 @@ exports_files(
 #   current  deps.env BD_CURRENT_REF; that commit is the v1.3.4 tag, whose
 #            release binary is @bd_bin_v1_3_4 (scripts/bd_contract_pins_test.go
 #            pins the correspondence)
-BD_CLI_CONTRACT_RUN = "-test.run=^(TestBdBasicCRUD|TestBdDependencies|TestBdDestructive|TestBdWorkflow|TestRunBDIsolatesHOMEFromSharedServerConfig|TestBdReadsScopePortFileUnderWithheldSessionEnv)$$"
+BD_CLI_CONTRACT_RUN = "-test.run=^(TestBdBasicCRUD|TestBdDependencies|TestBdDestructive|TestBdWorkflow|TestBdListIncludeEphemeralSpansTheWispPlane|TestRunBDIsolatesHOMEFromSharedServerConfig|TestBdReadsScopePortFileUnderWithheldSessionEnv)$$"
 
 go_variant_test(
     name = "bd_cli_contract_prev_test",
