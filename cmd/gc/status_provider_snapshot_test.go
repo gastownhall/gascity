@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -286,6 +287,77 @@ func TestStatusProviderConcurrentCallersShareOneInFlightProbe(t *testing.T) {
 			t.Fatal("pass marked partial, want complete")
 		}
 	})
+}
+
+func TestStatusProviderTimedOutProbeServesLateAnswer(t *testing.T) {
+	cases := []struct {
+		method   string
+		call     statusProbeCall
+		fallback func(t *testing.T, got any, err error)
+		real     func(t *testing.T, got any, err error)
+	}{
+		{
+			method: "IsRunning",
+			call:   func(sp runtime.Provider) (any, error) { return sp.IsRunning("a"), nil },
+			fallback: func(t *testing.T, got any, _ error) {
+				if got != false {
+					t.Fatalf("timed-out IsRunning = %v, want fallback false", got)
+				}
+			},
+			real: func(t *testing.T, got any, _ error) {
+				if got != true {
+					t.Fatalf("late IsRunning = %v, want the base's answer true", got)
+				}
+			},
+		},
+		{
+			method: "ObserveLivenessWithError",
+			call: func(sp runtime.Provider) (any, error) {
+				return runtime.ObserveLivenessWithError(sp, "a", nil)
+			},
+			fallback: func(t *testing.T, got any, err error) {
+				if got != (runtime.Liveness{}) || !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+					t.Fatalf("timed-out ObserveLivenessWithError = (%+v, %v), want (zero, runtime unavailable)", got, err)
+				}
+			},
+			real: func(t *testing.T, got any, err error) {
+				if got != (runtime.Liveness{Running: true, Alive: true}) || err != nil {
+					t.Fatalf("late ObserveLivenessWithError = (%+v, %v), want (running+alive, nil)", got, err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				setStatusProviderCallTimeoutForTest(t, 20*time.Millisecond)
+				var warnings atomic.Int32
+				setStatusProviderTimeoutWarningForTest(t, func() { warnings.Add(1) })
+
+				gate := make(chan struct{})
+				base := newCountingStatusProvider()
+				base.gate = gate
+				sp := newBoundedStatusProvider(base)
+
+				got, err := tc.call(sp)
+				tc.fallback(t, got, err)
+				if !statusProviderPartial(sp) {
+					t.Fatal("pass not partial after a probe overran its limit")
+				}
+				close(gate)
+				synctest.Wait()
+
+				got, err = tc.call(sp)
+				tc.real(t, got, err)
+				if n := base.count(tc.method); n != 1 {
+					t.Fatalf("base %s entries = %d, want 1: the late answer serves the next caller", tc.method, n)
+				}
+				if n := warnings.Load(); n != 1 {
+					t.Fatalf("warnings = %d, want 1", n)
+				}
+			})
+		})
+	}
 }
 
 func setStatusProviderCallTimeoutForTest(t *testing.T, d time.Duration) {
