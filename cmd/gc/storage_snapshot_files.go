@@ -18,10 +18,10 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/platform/filelock"
 )
 
 const (
@@ -483,18 +483,32 @@ func newSnapshotID(to string, now time.Time) (string, error) {
 	}
 }
 
-// lockSnapshotDir takes the directory's snapshot flock, refusing when another
+// snapshotDirLock is a held snapshot lock on a snapshot directory. Close
+// releases the lock and closes the lock file.
+type snapshotDirLock struct {
+	file *os.File
+	lock *filelock.Lock
+}
+
+// Close releases the lock and closes its file.
+func (l *snapshotDirLock) Close() error {
+	return errors.Join(l.lock.Release(), l.file.Close())
+}
+
+// lockSnapshotDir takes the directory's snapshot lock, refusing when another
 // snapshot or a restore holds it.
-func lockSnapshotDir(to string) (*os.File, error) {
-	f, err := os.OpenFile(filepath.Join(to, storageSnapshotLockName), os.O_CREATE|os.O_RDWR, 0o600)
+func lockSnapshotDir(to string) (*snapshotDirLock, error) {
+	path := filepath.Join(to, storageSnapshotLockName)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	lock, err := filelock.Acquire(f, filelock.Options{Mode: filelock.Exclusive, NonBlocking: true, Label: path})
+	if err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("another snapshot or restore is using %s; run this again when it is done", to)
 	}
-	return f, nil
+	return &snapshotDirLock{file: f, lock: lock}, nil
 }
 
 // snapshotIDs lists the snapshot directories in to and whether each is
