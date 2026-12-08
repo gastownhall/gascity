@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading Notes
+
+- **Dolt 2.6.0 is the pinned Dolt.** `deps.env`, CI, the agent base image
+  (`contrib/k8s/Dockerfile.base`, now built with Go 1.27.3, which Dolt 2.6.0
+  requires) and `contrib/k8s/dolt-statefulset.yaml` move from Dolt 2.2.0 to
+  2.6.0. bd 1.4 refuses any Dolt below 2.6.0 outside embedded mode, and 2.6.0
+  is the first Dolt release patched for the eMudhra CA distrust. bd 1.3.x
+  keeps working on it. Dolt 2.6.0 changes behaviour in three ways.
+  `dolt_merge()` walks the full commit graph, so a merge of criss-cross
+  histories can now report conflicts that 2.2.0 resolved silently. The
+  default `sql_mode` is MySQL 8.0 strict (NO_ZERO_IN_DATE, NO_ZERO_DATE,
+  ERROR_FOR_DIVISION_BY_ZERO). The server may migrate its on-disk storage on
+  first start, and that migration is forward-only: back up the data
+  directory before you upgrade a server. Rolling back means restoring that
+  backup, not reverting the image; this includes the
+  `dolt-statefulset.yaml` data volume. The minimum supported Dolt is
+  unchanged.
+
 ## [1.5.1] - 2026-10-24
 
 ### Upgrading Notes
