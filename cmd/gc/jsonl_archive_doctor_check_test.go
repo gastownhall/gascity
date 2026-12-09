@@ -2,11 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
@@ -616,5 +618,297 @@ func TestFormatArchivePushFailureMessage(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("formatArchivePushFailureMessage(%d, %q) = %q, want %q", tt.count, tt.stderr, got, tt.want)
 		}
+	}
+}
+
+// runJsonlArchiveCheckAt runs the check with a fixed clock so freshness
+// boundaries are exact, not wall-clock dependent.
+func runJsonlArchiveCheckAt(t *testing.T, cityPath string, env map[string]string, now time.Time) *doctor.CheckResult {
+	t.Helper()
+	check := newJsonlArchiveDoctorCheck(cityPath)
+	check.getenv = stubArchiveEnv{vars: env}.get
+	check.now = func() time.Time { return now }
+	return check.Run(&doctor.CheckContext{CityPath: cityPath})
+}
+
+// jsonlArchiveFreshnessEnv is the healthy push-mode environment every
+// freshness test starts from: an archive repo with an off-box origin and a
+// state dir the test seeds.
+func jsonlArchiveFreshnessEnv(t *testing.T) (cityDir, stateDir string, env map[string]string) {
+	t.Helper()
+	cityDir = t.TempDir()
+	stateDir = t.TempDir()
+	archiveDir := filepath.Join(cityDir, "archive")
+	initBareArchiveRepo(t, archiveDir, true)
+	env = map[string]string{
+		"GC_PACK_STATE_DIR":     stateDir,
+		"GC_JSONL_ARCHIVE_REPO": archiveDir,
+	}
+	return cityDir, stateDir, env
+}
+
+// TestJsonlArchiveDoctorCheck_FreshScopeStampsStayOK: a recent run with
+// fresh per-scope stamps — including one tracked since first failure — keeps
+// the push-mode result green, and a state with no scope_exports record at all
+// (the pre-#8520 shape) stays green too.
+func TestJsonlArchiveDoctorCheck_FreshScopeStampsStayOK(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	for name, body := range map[string]string{
+		"no record": `{"consecutive_push_failures":0}`,
+		"fresh stamps": `{"scope_exports":{"last_run_at":"2026-12-09T11:00:00Z","scopes":{` +
+			`"city":{"last_export_at":"2026-12-09T11:00:00Z"},` +
+			`"rig:api":{"tracked_since":"2026-12-09T10:00:00Z"}}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cityDir, stateDir, env := jsonlArchiveFreshnessEnv(t)
+			writeArchiveState(t, stateDir, body)
+			result := runJsonlArchiveCheckAt(t, cityDir, env, now)
+			if result.Status != doctor.StatusOK {
+				t.Fatalf("status = %v, want OK; msg=%q details=%v", result.Status, result.Message, result.Details)
+			}
+			if strings.Contains(result.Message, "scope freshness") {
+				t.Fatalf("message = %q, want no freshness findings", result.Message)
+			}
+		})
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_StaleCityExportWarnsInPushMode is the doctor
+// half of #8520: the run itself is recent and push mode is healthy, but the
+// city scope has not been archived for two weeks. That must surface as an
+// advisory warning instead of a green check, while the fresh rig scope is not
+// implicated.
+func TestJsonlArchiveDoctorCheck_StaleCityExportWarnsInPushMode(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	cityDir, stateDir, env := jsonlArchiveFreshnessEnv(t)
+	writeArchiveState(t, stateDir, `{"scope_exports":{"last_run_at":"2026-12-09T11:00:00Z","scopes":{`+
+		`"city":{"last_export_at":"2026-11-25T11:00:00Z"},`+
+		`"rig:api":{"last_export_at":"2026-12-09T11:00:00Z"}}}}`)
+
+	result := runJsonlArchiveCheckAt(t, cityDir, env, now)
+	if result.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want Warning; msg=%q", result.Status, result.Message)
+	}
+	if result.Severity != doctor.SeverityAdvisory {
+		t.Fatalf("severity = %v, want advisory — staleness must not gate clean-doctor dependencies", result.Severity)
+	}
+	if !strings.Contains(result.Message, "city") || !strings.Contains(result.Message, "not archived") {
+		t.Fatalf("message = %q, want the stale city scope named", result.Message)
+	}
+	if !strings.Contains(result.Message, "push mode") {
+		t.Fatalf("message = %q, want the push-mode status retained", result.Message)
+	}
+	joined := strings.Join(result.Details, "\n")
+	if !strings.Contains(joined, "city") {
+		t.Fatalf("details = %v, want a city finding", result.Details)
+	}
+	if strings.Contains(strings.ReplaceAll(joined, "city", ""), "rig:api not archived") {
+		t.Fatalf("details = %v, the fresh rig scope must not be implicated", result.Details)
+	}
+	if !strings.Contains(result.FixHint, "gc order history jsonl-export") {
+		t.Fatalf("fix hint = %q, want the order-history inspection hint", result.FixHint)
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_StaleScopeAddsToLocalOnlyWarning: on the
+// local-only exit the staleness finding rides along instead of being
+// swallowed by the earlier return.
+func TestJsonlArchiveDoctorCheck_StaleScopeAddsToLocalOnlyWarning(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	cityDir := t.TempDir()
+	stateDir := t.TempDir()
+	archiveDir := filepath.Join(cityDir, "archive")
+	initBareArchiveRepo(t, archiveDir, false)
+	writeArchiveState(t, stateDir, `{"scope_exports":{"last_run_at":"2026-12-09T11:00:00Z","scopes":{`+
+		`"city":{"last_export_at":"2026-11-25T11:00:00Z"}}}}`)
+
+	result := runJsonlArchiveCheckAt(t, cityDir, map[string]string{
+		"GC_PACK_STATE_DIR":     stateDir,
+		"GC_JSONL_ARCHIVE_REPO": archiveDir,
+	}, now)
+	if result.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want Warning", result.Status)
+	}
+	if !strings.Contains(result.Message, "local-only mode") {
+		t.Fatalf("message = %q, want the local-only status retained", result.Message)
+	}
+	if !strings.Contains(result.Message, "not archived") {
+		t.Fatalf("message = %q, want the city staleness appended", result.Message)
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_StaleScopeAppendsToPushFailure: an ERROR
+// push-failure result keeps its status and gains the staleness finding — the
+// two problems are reported together, not first-wins.
+func TestJsonlArchiveDoctorCheck_StaleScopeAppendsToPushFailure(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	cityDir, stateDir, env := jsonlArchiveFreshnessEnv(t)
+	writeArchiveState(t, stateDir, `{"consecutive_push_failures":2,"last_push_stderr":"fatal: rejected",`+
+		`"scope_exports":{"last_run_at":"2026-12-09T11:00:00Z","scopes":{`+
+		`"city":{"last_export_at":"2026-11-25T11:00:00Z"}}}}`)
+
+	result := runJsonlArchiveCheckAt(t, cityDir, env, now)
+	if result.Status != doctor.StatusError {
+		t.Fatalf("status = %v, want Error — the push failure is the bigger problem", result.Status)
+	}
+	if !strings.Contains(result.Message, "consecutive push failure") {
+		t.Fatalf("message = %q, want the push-failure status retained", result.Message)
+	}
+	if !strings.Contains(result.Message, "not archived") {
+		t.Fatalf("message = %q, want the staleness finding appended", result.Message)
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_FreshnessBoundaryIsStrictlyBeyond24h: a stamp
+// exactly 24h old is still fresh; one minute beyond is stale.
+func TestJsonlArchiveDoctorCheck_FreshnessBoundaryIsStrictlyBeyond24h(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name      string
+		stamp     string
+		wantStale bool
+	}{
+		{"exactly 24h", "2026-12-08T12:00:00Z", false},
+		{"24h and one minute", "2026-12-08T11:59:00Z", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityDir, stateDir, env := jsonlArchiveFreshnessEnv(t)
+			writeArchiveState(t, stateDir, fmt.Sprintf(`{"scope_exports":{"last_run_at":"2026-12-09T11:00:00Z","scopes":{`+
+				`"city":{"last_export_at":%q}}}}`, tc.stamp))
+			result := runJsonlArchiveCheckAt(t, cityDir, env, now)
+			if tc.wantStale && result.Status != doctor.StatusWarning {
+				t.Fatalf("status = %v, want Warning; msg=%q", result.Status, result.Message)
+			}
+			if !tc.wantStale && result.Status != doctor.StatusOK {
+				t.Fatalf("status = %v, want OK; msg=%q", result.Status, result.Message)
+			}
+		})
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_StaleRunSuppressesScopeWarnings: when the run
+// itself is older than the threshold, one run-level finding replaces the
+// per-scope noise — the scopes cannot be judged against a dead run.
+func TestJsonlArchiveDoctorCheck_StaleRunSuppressesScopeWarnings(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	cityDir, stateDir, env := jsonlArchiveFreshnessEnv(t)
+	writeArchiveState(t, stateDir, `{"scope_exports":{"last_run_at":"2026-12-06T11:00:00Z","scopes":{`+
+		`"city":{"last_export_at":"2026-12-05T11:00:00Z"}}}}`)
+
+	result := runJsonlArchiveCheckAt(t, cityDir, env, now)
+	if result.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want Warning; msg=%q", result.Status, result.Message)
+	}
+	if !strings.Contains(result.Message, "last export run") {
+		t.Fatalf("message = %q, want the run-level staleness finding", result.Message)
+	}
+	if strings.Contains(result.Message, "city not archived") {
+		t.Fatalf("message = %q, per-scope findings must be suppressed behind the stale-run finding", result.Message)
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_MalformedScopeExportsDiagnostic: a well-formed
+// state file whose scope_exports value is not the expected record gets an
+// explicit diagnostic — present-but-unreadable evidence is a finding, not
+// silence.
+func TestJsonlArchiveDoctorCheck_MalformedScopeExportsDiagnostic(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	cityDir, stateDir, env := jsonlArchiveFreshnessEnv(t)
+	writeArchiveState(t, stateDir, `{"consecutive_push_failures":0,"scope_exports":"not-a-record"}`)
+
+	result := runJsonlArchiveCheckAt(t, cityDir, env, now)
+	if result.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want Warning; msg=%q", result.Status, result.Message)
+	}
+	if !strings.Contains(result.Message, "malformed") {
+		t.Fatalf("message = %q, want the malformed-record diagnostic", result.Message)
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_WholeFileMalformedStaysLenient keeps the
+// script's own contract: it resets unreadable state to {}, so doctor does not
+// promote a mangled file to findings beyond what the push view already does.
+func TestJsonlArchiveDoctorCheck_WholeFileMalformedStaysLenient(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	cityDir, stateDir, env := jsonlArchiveFreshnessEnv(t)
+	writeArchiveState(t, stateDir, `{"scope_exports":`)
+
+	result := runJsonlArchiveCheckAt(t, cityDir, env, now)
+	if result.Status != doctor.StatusOK {
+		t.Fatalf("status = %v, want OK; msg=%q", result.Status, result.Message)
+	}
+	if strings.Contains(result.Message, "scope freshness") {
+		t.Fatalf("message = %q, want no scope findings from an unparseable file", result.Message)
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_TimestampDiagnostics: missing, unparseable and
+// future timestamps each produce their own diagnostic instead of being read
+// as fresh or stale.
+func TestJsonlArchiveDoctorCheck_TimestampDiagnostics(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			"missing run time",
+			`{"scope_exports":{"scopes":{"city":{"last_export_at":"2026-12-09T11:00:00Z"}}}}`,
+			"last_run_at",
+		},
+		{
+			"unparseable run time",
+			`{"scope_exports":{"last_run_at":"yesterday-ish","scopes":{"city":{"last_export_at":"2026-12-09T11:00:00Z"}}}}`,
+			`"yesterday-ish" is not RFC3339`,
+		},
+		{
+			"future run time",
+			`{"scope_exports":{"last_run_at":"2026-12-10T12:00:00Z","scopes":{"city":{"last_export_at":"2026-12-09T11:00:00Z"}}}}`,
+			"in the future",
+		},
+		{
+			"entry without timestamps",
+			`{"scope_exports":{"last_run_at":"2026-12-09T11:00:00Z","scopes":{"city":{}}}}`,
+			"city",
+		},
+		{
+			"unparseable scope stamp",
+			`{"scope_exports":{"last_run_at":"2026-12-09T11:00:00Z","scopes":{"city":{"last_export_at":"once"}}}}`,
+			`"once" is not RFC3339`,
+		},
+		{
+			"future scope stamp",
+			`{"scope_exports":{"last_run_at":"2026-12-09T11:00:00Z","scopes":{"city":{"last_export_at":"2027-01-01T00:00:00Z"}}}}`,
+			"in the future",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityDir, stateDir, env := jsonlArchiveFreshnessEnv(t)
+			writeArchiveState(t, stateDir, tc.body)
+			result := runJsonlArchiveCheckAt(t, cityDir, env, now)
+			if !strings.Contains(result.Message, tc.want) {
+				t.Fatalf("message = %q, want it to mention %q", result.Message, tc.want)
+			}
+		})
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_TrackedSinceAgesIntoWarning: a scope that never
+// exported successfully ages on its tracked_since stamp alone, so a
+// permanently failing scope crosses the threshold without ever having a
+// success stamp.
+func TestJsonlArchiveDoctorCheck_TrackedSinceAgesIntoWarning(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	cityDir, stateDir, env := jsonlArchiveFreshnessEnv(t)
+	writeArchiveState(t, stateDir, `{"scope_exports":{"last_run_at":"2026-12-09T11:00:00Z","scopes":{`+
+		`"city":{"tracked_since":"2026-12-07T11:00:00Z"}}}}`)
+
+	result := runJsonlArchiveCheckAt(t, cityDir, env, now)
+	if result.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want Warning; msg=%q", result.Status, result.Message)
+	}
+	if !strings.Contains(result.Message, "tracked since") {
+		t.Fatalf("message = %q, want the tracked-since phrasing", result.Message)
 	}
 }
