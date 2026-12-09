@@ -71,6 +71,9 @@ func FindUnfinishedInstantiation(store beads.MoleculeTarget, root beads.Bead) (*
 //     persisted before the root was activated, so activation is replayed on
 //     each fenced member and the chain is kept.
 //
+// A closed root is not written, but any of its members still open and
+// carrying gc.instantiating is closed as abandoned.
+//
 // The caller's opts select the tier the roots are listed from;
 // beads.IncludeClosed is always added.
 //
@@ -96,7 +99,7 @@ func RecoverKeyedRoots(store beads.MoleculeTarget, key, value string, opts ...be
 
 func recoverKeyedRoot(store beads.MoleculeTarget, root beads.Bead) error {
 	if root.Status == "closed" {
-		return nil
+		return closeStragglersUnderClosedRoot(store, root.ID)
 	}
 	if root.Metadata[beadmeta.MoleculeFailedMetadataKey] == "true" {
 		if _, err := sourceworkflow.CloseWorkflowSubtree(store, root.ID); err != nil {
@@ -141,6 +144,24 @@ func retireAbandonedInstantiation(store beads.MoleculeTarget, unfinished *Unfini
 		return fmt.Errorf("closing abandoned instantiation subtree: %w", err)
 	}
 	return closeFencedStragglers(store, unfinished.FencedBeadIDs)
+}
+
+// closeStragglersUnderClosedRoot closes the open members of a closed root that
+// still carry gc.instantiating, such as a wisp-tier member an earlier subtree
+// close missed. The root itself is not written.
+func closeStragglersUnderClosedRoot(store beads.MoleculeTarget, rootID string) error {
+	members, err := listOwnChainMembers(store, rootID)
+	if err != nil {
+		return err
+	}
+	var fenced []string
+	for _, member := range members {
+		if member.Status != "closed" && strings.TrimSpace(member.Metadata[InstantiatingMetadataKey]) != "" {
+			fenced = append(fenced, member.ID)
+		}
+	}
+	slices.Sort(fenced)
+	return closeFencedStragglers(store, fenced)
 }
 
 // closeFencedStragglers closes by id every listed bead that is still open.
