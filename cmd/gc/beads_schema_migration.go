@@ -885,22 +885,7 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 		line("on a migrated store: going back means restoring the backup from step 2. Gas City")
 		line("1.5.2 supports migrated stores (it uses the bd CLI for them).")
 		line("")
-		line("  1. gc stop %s", city)
-		line("     If a supervisor manages the city, also run `gc supervisor stop` (it stops every city it manages).")
-		var bdServed []scopeSchemaState
-		for _, s := range pending {
-			if s.BdServer {
-				bdServed = append(bdServed, s)
-			}
-		}
-		if len(bdServed) > 0 {
-			line("     `gc stop` can leave running the Dolt server bd runs for each of these stores; stop it")
-			line("     (\"dolt server is not running\" from bd means it is already stopped):")
-			for _, s := range bdServed {
-				line("       cd %s && %s dolt stop", shellQuoteIfNeeded(s.Root), operatorBD(s.BDExe))
-			}
-			line("     Make sure no dolt sql-server is still running for these stores before copying.")
-		}
+		writeStopStep(line, city, pending, "copying")
 		line("  2. Back up every store listed while the city is stopped (a cold copy, outside .beads/):")
 		line(`       BACKUP="$HOME/gc-beads-backup-$(date +%%Y%%m%%d-%%H%%M%%S)" && mkdir -p "$BACKUP"`)
 		copied := map[string]bool{}
@@ -921,7 +906,7 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 		line("     BD_ALLOW_MIGRATE, and migrate every store listed before starting the city.")
 		line("  4. gc start %s", city)
 		line("")
-		b.WriteString(stayOnBD13Text(bd))
+		writeWayBackToBD13(line, city, pending)
 	}
 	if len(ahead) > 0 {
 		if len(pending) > 0 {
@@ -962,22 +947,61 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 	return b.String()
 }
 
-// stayOnBD13Text is the pending guidance's way back to bd 1.3.x. A city that
-// pins its bd (binary) stops each store's server with that bd and pins bd
-// 1.3.4 again: installing bd 1.3.4 on PATH would not change the bd it runs.
-func stayOnBD13Text(binary string) string {
-	const head = "To stay on bd 1.3.x instead: do not run bd 1.4, or gc start with bd 1.4\n" +
-		"installed, against this city at all. bd 1.3.x may refuse a store that any bd\n"
-	if !cityPinsBD(binary) {
-		return head +
-			"1.4.x has opened, this check included. If that has happened: run `bd dolt stop`\n" +
-			"with bd 1.4 in each store's directory, install bd 1.3.4, and restore each store\n" +
-			"from a backup taken before bd 1.4 first ran.\n"
+// guidanceLine writes one formatted line of the operator text.
+type guidanceLine func(format string, args ...any)
+
+// writeStopStep writes step 1 of a procedure in the pending guidance: stop the
+// city (and a supervisor that manages it), then, with the bd the city runs,
+// each Dolt sql-server bd runs for a listed store, which `gc stop` can leave
+// running. next is what the procedure does to the stopped stores ("copying" or
+// "restoring").
+func writeStopStep(line guidanceLine, city string, pending []scopeSchemaState, next string) {
+	line("  1. gc stop %s", city)
+	line("     If a supervisor manages the city, also run `gc supervisor stop` (it stops every city it manages).")
+	var bdServed []scopeSchemaState
+	for _, s := range pending {
+		if s.BdServer {
+			bdServed = append(bdServed, s)
+		}
 	}
-	return head +
-		"1.4.x has opened, this check included. If that has happened: run\n" +
-		"`" + operatorBD(binary) + " dolt stop` in each store's directory, pin bd 1.3.4 instead, and\n" +
-		"restore each store from a backup taken before bd 1.4 first ran.\n"
+	if len(bdServed) == 0 {
+		return
+	}
+	line("     `gc stop` can leave running the Dolt server bd runs for each of these stores; stop it")
+	line("     (\"dolt server is not running\" from bd means it is already stopped):")
+	for _, s := range bdServed {
+		line("       cd %s && %s dolt stop", shellQuoteIfNeeded(s.Root), operatorBD(s.BDExe))
+	}
+	line("     Make sure no dolt sql-server is still running for these stores before %s.", next)
+}
+
+// writeWayBackToBD13 writes the pending guidance's way back to bd 1.3.x, a
+// restore from a backup taken before bd 1.4 first ran, as a procedure of its
+// own. The order is load-bearing. Step 1's stop comes first, while bd 1.4 is
+// still installed: until `gc stop`, a running city or the supervisor's
+// re-check reopens the stores (a changed bd binary makes the supervisor
+// re-check a parked city at once), and a bd 1.3 cannot replace a proxy that
+// bd 1.4 started. The bd swap comes before the restore, so no bd 1.4 opens a
+// restored store. A city that pins its bd (every scope of one probe ran the
+// city's bd, BDExe) moves its pin: installing bd 1.3.4 on PATH would not change
+// the bd it runs.
+func writeWayBackToBD13(line guidanceLine, city string, pending []scopeSchemaState) {
+	swap := "Install bd 1.3.4."
+	if cityPinsBD(pending[0].BDExe) {
+		swap = "Point the city's bd pin at bd 1.3.4."
+	}
+	line("To stay on bd 1.3.x instead: do not run bd 1.4, or gc start with bd 1.4")
+	line("installed, against this city at all. bd 1.3.x may refuse a store that any bd")
+	line("1.4.x has opened, this check included. If that has happened, restore each store")
+	line("from a backup taken before bd 1.4 first ran, in this order. Stop first, while")
+	line("bd 1.4 is still installed: until `gc stop`, a running city or the supervisor's")
+	line("re-check (at once when the bd binary changes) reopens the stores, and a bd 1.3")
+	line("cannot replace a proxy that bd 1.4 started (it times out after 15s).")
+	line("")
+	writeStopStep(line, city, pending, "restoring")
+	line("  2. %s", swap)
+	line("  3. Restore every store listed from that backup.")
+	line("  4. gc start %s", city)
 }
 
 // probedBDPhrase names the bd the pending guidance is about: "bd 1.4.0 is
@@ -1105,12 +1129,26 @@ var supervisorStoreAheadApplies = initNeedsBdTooling
 // supervisorStoreAheadCheck is the supervisor's store-ahead gate for a city
 // start under bd 1.3.x: bd 1.3.x opens a proxied store already migrated past
 // its schema without refusing it, so the start would go ahead on a store bd
-// 1.3.x must not use. It runs the ahead-only probe (one read per scope). A
-// store ahead fails it with a message classifyInitFailureMessage files as
-// store-ahead, naming each scope's remedy; a proxied store whose schema it
-// cannot read (schemaUnverified) fails it as a transient failure, which the
-// supervisor retries with backoff. Under any other bd it runs nothing: bd 1.4
-// refuses a pending store itself.
+// 1.3.x must not use. It runs the ahead-only probe (one read per scope) and
+// fails the start on its verdict (storeAheadCheckFailure). Under any other bd
+// it runs nothing: bd 1.4 refuses a pending store itself.
+//
+// The probe's reads can start a stopped store (bd starts a proxied store's
+// proxy to serve a read; gc's runner recovers its managed Dolt server), and the
+// supervisor takes the city's controller lock only after the bead store
+// lifecycle. So, as refuseSupervisorStartForPendingMigration does for gc
+// start, the check reads only while it holds that lock, the lock gc stop holds
+// while it retires the stores, and lets it go before the lifecycle. A check
+// that cannot take the lock reads no store and fails as a transient failure
+// the supervisor retries: the holder is gc stop retiring the stores, a
+// standalone controller or gc start's own check, and the supervisor could not
+// take the lock to run the city now anyway. startOneCity records a held lock
+// as the controller-lock failure it records when it takes the lock to run the
+// city (supervisorPrepareFailure), so a gc start waiting on the city retries
+// the start once the holder lets go. A lock file that cannot be opened fails
+// the start as a transient failure too. (gc stop of a city whose controller
+// is not running retires the stores without the lock; see
+// refuseSupervisorStartForPendingMigration.)
 func supervisorStoreAheadCheck(cityPath string, cfg *config.City) error {
 	if !supervisorStoreAheadApplies(cityPath) {
 		return nil
@@ -1119,7 +1157,20 @@ func supervisorStoreAheadCheck(cityPath string, cfg *config.City) error {
 	if err != nil || !v.Parsed || v.Series != "1.3" {
 		return nil
 	}
-	res := supervisorSchemaProbe(cityPath, cfg)
+	lock, err := acquireControllerLock(cityPath)
+	if err != nil {
+		return fmt.Errorf("beads store schema check under bd %s: %w (it reads a store only while it holds the city's controller lock)", v.Version, err)
+	}
+	defer lock.Close() //nolint:errcheck // releasing the flock cannot fail meaningfully
+	return storeAheadCheckFailure(v.Version, supervisorSchemaProbe(cityPath, cfg))
+}
+
+// storeAheadCheckFailure is supervisorStoreAheadCheck's verdict on its probe
+// under bd bdVersion: a store ahead fails it with a message
+// classifyInitFailureMessage files as store-ahead, naming each scope's remedy;
+// else a proxied store whose schema it could not read fails it as a transient
+// failure. It is nil when neither.
+func storeAheadCheckFailure(bdVersion string, res schemaProbeResult) error {
 	var ahead []scopeSchemaState
 	var aheadParts, unverifiedParts []string
 	for _, s := range res.blocking() {
@@ -1137,10 +1188,10 @@ func supervisorStoreAheadCheck(cityPath string, cfg *config.City) error {
 		}
 	}
 	if len(ahead) > 0 {
-		return fmt.Errorf("beads store ahead of bd %s (%s); %s", v.Version, strings.Join(aheadParts, "; "), strings.Join(storeAheadRemedies(v.Version, ahead), "; "))
+		return fmt.Errorf("beads store ahead of bd %s (%s); %s", bdVersion, strings.Join(aheadParts, "; "), strings.Join(storeAheadRemedies(bdVersion, ahead), "; "))
 	}
 	if len(unverifiedParts) > 0 {
-		return fmt.Errorf("beads store schema unreadable under bd %s (%s); bd %s opens a proxied store that a newer bd has migrated without refusing it, so gc does not start the city until it can read the schema", v.Version, strings.Join(unverifiedParts, "; "), v.Version)
+		return fmt.Errorf("beads store schema unreadable under bd %s (%s); bd %s opens a proxied store that a newer bd has migrated without refusing it, so gc does not start the city until it can read the schema", bdVersion, strings.Join(unverifiedParts, "; "), bdVersion)
 	}
 	return nil
 }

@@ -750,9 +750,17 @@ on a migrated store: going back means restoring the backup from step 2. Gas City
 
 To stay on bd 1.3.x instead: do not run bd 1.4, or gc start with bd 1.4
 installed, against this city at all. bd 1.3.x may refuse a store that any bd
-1.4.x has opened, this check included. If that has happened: run ` + "`bd dolt stop`" + `
-with bd 1.4 in each store's directory, install bd 1.3.4, and restore each store
-from a backup taken before bd 1.4 first ran.
+1.4.x has opened, this check included. If that has happened, restore each store
+from a backup taken before bd 1.4 first ran, in this order. Stop first, while
+bd 1.4 is still installed: until ` + "`gc stop`" + `, a running city or the supervisor's
+re-check (at once when the bd binary changes) reopens the stores, and a bd 1.3
+cannot replace a proxy that bd 1.4 started (it times out after 15s).
+
+  1. gc stop /srv/city
+     If a supervisor manages the city, also run ` + "`gc supervisor stop`" + ` (it stops every city it manages).
+  2. Install bd 1.3.4.
+  3. Restore every store listed from that backup.
+  4. gc start /srv/city
 `
 
 func TestRenderMigrationGuidanceGolden(t *testing.T) {
@@ -809,9 +817,21 @@ on a migrated store: going back means restoring the backup from step 2. Gas City
 
 To stay on bd 1.3.x instead: do not run bd 1.4, or gc start with bd 1.4
 installed, against this city at all. bd 1.3.x may refuse a store that any bd
-1.4.x has opened, this check included. If that has happened: run
-` + "`/opt/bd-1.4/bd dolt stop`" + ` in each store's directory, pin bd 1.3.4 instead, and
-restore each store from a backup taken before bd 1.4 first ran.
+1.4.x has opened, this check included. If that has happened, restore each store
+from a backup taken before bd 1.4 first ran, in this order. Stop first, while
+bd 1.4 is still installed: until ` + "`gc stop`" + `, a running city or the supervisor's
+re-check (at once when the bd binary changes) reopens the stores, and a bd 1.3
+cannot replace a proxy that bd 1.4 started (it times out after 15s).
+
+  1. gc stop /srv/city
+     If a supervisor manages the city, also run ` + "`gc supervisor stop`" + ` (it stops every city it manages).
+     ` + "`gc stop`" + ` can leave running the Dolt server bd runs for each of these stores; stop it
+     ("dolt server is not running" from bd means it is already stopped):
+       cd /srv/rigs/backend && /opt/bd-1.4/bd dolt stop
+     Make sure no dolt sql-server is still running for these stores before restoring.
+  2. Point the city's bd pin at bd 1.3.4.
+  3. Restore every store listed from that backup.
+  4. gc start /srv/city
 `
 
 func TestRenderMigrationGuidancePinnedBdGolden(t *testing.T) {
@@ -836,11 +856,60 @@ func TestRenderMigrationGuidancePinnedBdGolden(t *testing.T) {
 		"cd /srv/city && '/opt/my bd/bd' migrate schema",
 		`cd /srv/city && PATH='/opt/my bd':"$PATH" gc bd --rig backend migrate schema`,
 		"cd /srv/rigs/backend && '/opt/my bd/bd' dolt stop",
-		"`'/opt/my bd/bd' dolt stop` in each store's directory",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("guidance missing %q:\n%s", want, text)
 		}
+	}
+	if _, wayBack, _ := strings.Cut(text, "To stay on bd 1.3.x instead:"); !strings.Contains(wayBack, "cd /srv/rigs/backend && '/opt/my bd/bd' dolt stop") {
+		t.Fatalf("the way back to bd 1.3.x does not stop the bd-served store with the quoted pin:\n%s", text)
+	}
+}
+
+// The way back to bd 1.3.x is a procedure whose order is load-bearing: the
+// city stops, with the Dolt server bd runs for a bd-served store, while bd 1.4
+// is still installed; then bd, or the city's pin, moves to bd 1.3.4; then the
+// stores are restored; then the city starts. A bd swap before the stop makes
+// the supervisor re-check the city at once (a changed bd binary clears its
+// backoff), and that re-check reopens the stores the operator is restoring. A
+// city that pins its bd moves its pin: a bd 1.3.4 on PATH would change nothing.
+func TestStayOnBD13WayBackStopsTheCityBeforeTheSwapAndTheRestore(t *testing.T) {
+	for _, tt := range []struct {
+		name, pin, bd, swap, notSwap string
+	}{
+		{"bd on PATH", "", "bd", "  2. Install bd 1.3.4.\n", "pin"},
+		{"the city's pinned bd", "/opt/bd-1.4/bd", "/opt/bd-1.4/bd", "  2. Point the city's bd pin at bd 1.3.4.\n", "Install bd 1.3.4"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			city := scopeSchemaState{Kind: "city", Root: "/srv/city", CityPath: "/srv/city", State: schemaPending, DBMain: 66, BinaryMain: 74, Remedy: remedyPlain, BDExe: tt.pin}
+			served := city
+			served.Kind, served.Name, served.Root = "rig", "backend", "/srv/rigs/backend"
+			served.ViaGC, served.BdServer, served.GCBDBinary = true, true, tt.pin
+			text := migrationGuidanceText("/srv/city", "1.4.0", []scopeSchemaState{city, served})
+			_, wayBack, ok := strings.Cut(text, "To stay on bd 1.3.x instead:")
+			if !ok {
+				t.Fatalf("the guidance has no way back to bd 1.3.x:\n%s", text)
+			}
+			at := 0
+			for _, step := range []string{
+				"  1. gc stop /srv/city\n",
+				"also run `gc supervisor stop`",
+				"       cd /srv/rigs/backend && " + tt.bd + " dolt stop\n",
+				"no dolt sql-server is still running for these stores before restoring.\n",
+				tt.swap,
+				"  3. Restore every store listed from that backup.\n",
+				"  4. gc start /srv/city\n",
+			} {
+				i := strings.Index(wayBack[at:], step)
+				if i < 0 {
+					t.Fatalf("the way back to bd 1.3.x is missing %q, or has it out of order (after byte %d):\n%s", step, at, wayBack)
+				}
+				at += i + len(step)
+			}
+			if strings.Contains(wayBack, tt.notSwap) {
+				t.Fatalf("the way back to bd 1.3.x says %q:\n%s", tt.notSwap, wayBack)
+			}
+		})
 	}
 }
 

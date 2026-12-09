@@ -1952,6 +1952,22 @@ func initFailureStoreAheadRemedy(cityPath string, class initFailureClass) string
 // variable so tests can fail it with a chosen message.
 var supervisorPrepareCity = prepareCityForSupervisor
 
+// supervisorPrepareFailure is the city.create failure code and the init
+// failure message startOneCity records when the city's preparation
+// (supervisorPrepareCity) fails with err. A preparation that found the city's
+// controller lock held (under bd 1.3.x the store-ahead check takes it to read
+// the stores; supervisorStoreAheadCheck) failed as startOneCity fails when it
+// takes the lock to run the city, and is recorded as that controller-lock
+// failure: `gc start`, `gc register` and `gc init` retry a start once the
+// holder has let go, but only for that failure
+// (retrySupervisorCityStartAfterControllerLock).
+func supervisorPrepareFailure(err error) (code, msg string) {
+	if errors.Is(err, errControllerAlreadyRunning) {
+		return "controller_lock_failed", fmt.Sprintf("controller lock: %v; init: %v", errControllerAlreadyRunning, err)
+	}
+	return "city_init_failed", fmt.Sprintf("init: %v", err)
+}
+
 // supervisorBootStepReportThreshold is how long a named boot step has to take
 // before it is worth a line in the supervisor log. Every step of a city start
 // that can plausibly exceed it runs under a phase name, so a slow boot is
@@ -2378,8 +2394,9 @@ func startOneCity(
 			initStatus[path] = cityInitProgress{name: cityName, status: status}
 		})
 	}); err != nil {
-		emitPendingCityCreateFailure(cr, path, cityName, "city_init_failed", err, stderr)
-		recordInitFailure(cityName, fmt.Sprintf("init: %v", err))
+		code, msg := supervisorPrepareFailure(err)
+		emitPendingCityCreateFailure(cr, path, cityName, code, err, stderr)
+		recordInitFailure(cityName, msg)
 		return
 	}
 

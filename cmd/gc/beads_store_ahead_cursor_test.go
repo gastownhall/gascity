@@ -2,16 +2,22 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/supervisor"
 )
 
 // stubSchemaProbeOutputs answers each scope's bd call with out (keyed by
@@ -137,7 +143,7 @@ func TestBd13UnreadableProxiedSchemaCursorBlocksTheStart(t *testing.T) {
 		{name: "readable cursor", out: "schema_cursor\n66\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			cityPath := t.TempDir()
+			cityPath := initializedCityDir(t, t.TempDir())
 			stubSchemaProbe(t, "bd version 1.3.4 (x)", nil, nil)
 			stubSchemaScopeProxied(t, map[string]bool{cityPath: true})
 			errs := map[string]string{}
@@ -210,6 +216,7 @@ func TestSchemaProbeClassifiesTheCitysPinnedBd(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cityPath, pinned := writeBDPinnedCity(t)
+			initializedCityDir(t, cityPath)
 			production := schemaProbeBDVersion
 			stubSchemaProbe(t, "", nil, nil)
 			schemaProbeBDVersion = production // keep gc's own resolver; stubSchemaProbe restores it
@@ -232,8 +239,9 @@ func TestSchemaProbeClassifiesTheCitysPinnedBd(t *testing.T) {
 			if calls := census.all(); len(calls) != 1 || calls[0] != cityPath+": "+wantRead {
 				t.Fatalf("bd calls = %q, want %q", calls, wantRead)
 			}
-			if err := supervisorStoreAheadCheck(cityPath, nil); (err != nil) != tt.wantAhead {
-				t.Fatalf("supervisor check = %v, want a refusal: %v", err, tt.wantAhead)
+			err := supervisorStoreAheadCheck(cityPath, nil)
+			if (err != nil) != tt.wantAhead || (err != nil && classifyInitFailureMessage("beads lifecycle: "+err.Error()) != initFailureStoreAhead) {
+				t.Fatalf("supervisor check = %v, want a store-ahead refusal: %v", err, tt.wantAhead)
 			}
 			noted := noteInitFailureStoreAheadOfBD13(cityPath, bd13ProxiedNewerBDOpenedInit)
 			if got := strings.Contains(noted, storeOpenedByNewerBDNote); got != tt.wantAhead {
@@ -254,6 +262,7 @@ func TestSchemaGuidanceRunsTheCitysPinnedBd(t *testing.T) {
 	setup := func(t *testing.T, ambient, pinnedLine string) (string, string) {
 		t.Helper()
 		cityPath, pinned := writeBDPinnedCity(t)
+		initializedCityDir(t, cityPath)
 		production := schemaProbeBDVersion
 		stubSchemaProbe(t, "", nil, nil)
 		schemaProbeBDVersion = production // gc's own resolver and version read; stubSchemaProbe restores it
@@ -280,13 +289,13 @@ func TestSchemaGuidanceRunsTheCitysPinnedBd(t *testing.T) {
 		for _, want := range []string{
 			"gc: this city's pinned bd, " + pinned + ", is bd 1.4.0, and these beads stores",
 			"schema v66 -> v74   " + command + "\n",
-			"`" + shellQuoteIfNeeded(pinned) + " dolt stop` in each store's directory, pin bd 1.3.4 instead",
+			"  2. Point the city's bd pin at bd 1.3.4.\n",
 		} {
 			if !strings.Contains(text, want) {
 				t.Fatalf("gc start stderr missing %q:\n%s", want, text)
 			}
 		}
-		if strings.Contains(text, "&& bd ") || strings.Contains(text, "install bd 1.3.4") {
+		if strings.Contains(text, "&& bd ") || strings.Contains(text, "Install bd 1.3.4") {
 			t.Fatalf("the guidance runs the bd on PATH, not the city's pin:\n%s", text)
 		}
 		rep := beadsSchemaMigrationReport(cityPath, startSchemaProbe(cityPath, false))
@@ -389,6 +398,7 @@ func TestBd13ProxiedGuardRunsUnderJSONConfiguredBd(t *testing.T) {
 				cityPath, bd = writeBDPinnedCity(t)
 				pathDir = t.TempDir() // no bd on PATH: the pin is the only bd
 			}
+			initializedCityDir(t, cityPath)
 			t.Setenv("PATH", pathDir)
 			writeJSONConfiguredBD(t, bd)
 			production := schemaProbeBDVersion
@@ -559,12 +569,13 @@ func TestSupervisorStoreAheadCheck(t *testing.T) {
 		{name: "nothing ahead", res: schemaProbeResult{BDVersion: "1.3.4", Probed: true, AheadOnly: true}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			cityPath := initializedCityDir(t, t.TempDir())
 			stubSchemaProbe(t, "bd version 1.3.4 (x)", nil, nil)
 			calls := 0
 			old := supervisorSchemaProbe
 			supervisorSchemaProbe = func(string, *config.City) schemaProbeResult { calls++; return tt.res }
 			t.Cleanup(func() { supervisorSchemaProbe = old })
-			err := supervisorStoreAheadCheck("/srv/city", twoRigCity())
+			err := supervisorStoreAheadCheck(cityPath, twoRigCity())
 			if calls != 1 {
 				t.Fatalf("probe calls = %d, want 1", calls)
 			}
@@ -585,7 +596,8 @@ func TestSupervisorStoreAheadCheck(t *testing.T) {
 			}
 		})
 	}
-	// Under bd 1.4 the supervisor runs no probe: bd 1.4 refuses on its own.
+	// Under bd 1.4 the supervisor runs no probe, and takes no lock for one (this
+	// city has no lock file to open): bd 1.4 refuses on its own.
 	stubSchemaProbe(t, "bd version 1.4.0 (x)", nil, nil)
 	old := supervisorSchemaProbe
 	supervisorSchemaProbe = func(string, *config.City) schemaProbeResult {
@@ -595,6 +607,193 @@ func TestSupervisorStoreAheadCheck(t *testing.T) {
 	t.Cleanup(func() { supervisorSchemaProbe = old })
 	if err := supervisorStoreAheadCheck("/srv/city", twoRigCity()); err != nil {
 		t.Fatalf("bd 1.4: err = %v", err)
+	}
+}
+
+// initializedCityDir gives cityPath the .gc runtime directory gc init leaves,
+// which holds the controller lock the supervisor's store-ahead check takes
+// before it reads a store.
+func initializedCityDir(t *testing.T, cityPath string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return cityPath
+}
+
+// The supervisor prepares a city (its store-ahead check, then the bead store
+// lifecycle) before it takes the city's controller lock, and under bd 1.3.x
+// that check reads every store, which can start a stopped one: bd starts a
+// proxied store's proxy to serve the read, and gc's runner recovers its managed
+// Dolt server. gc stop retires the stores while it holds the controller lock,
+// so the check reads only while it holds that lock itself, and lets it go
+// before the lifecycle. A check that cannot take the lock (gc stop retiring the
+// stores, a standalone controller, gc start's own check), or cannot even open
+// the lock file, reads no store at all, stopped or running, and fails the
+// preparation as a transient failure the supervisor retries.
+func TestSupervisorStoreAheadCheckReadsStoresOnlyUnderTheControllerLock(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		lockHeld     bool
+		lockUnopened bool
+		wantRead     bool
+		wantErr      string
+	}{
+		{name: "lock held elsewhere", lockHeld: true, wantErr: "controller already running"},
+		{name: "lock file cannot be opened", lockUnopened: true, wantErr: "opening controller lock"},
+		{name: "lock free", wantRead: true, wantErr: "unreadable schema cursor: (0 rows)"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cityPath := initializedCityDir(t, t.TempDir())
+			if tt.lockUnopened {
+				if err := os.Mkdir(filepath.Join(cityPath, ".gc", "controller.lock"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stubSchemaProbe(t, "bd version 1.3.4 (x)", nil, nil)
+			stubSchemaScopeProxied(t, map[string]bool{cityPath: true})
+			census := stubSchemaProbeOutputs(t, map[string]map[string]string{cityPath: {"sql": "(0 rows)\n"}}, nil)
+			lockedDuringReads := stubSchemaProbeLockWitness(t, cityPath)
+			oldStopped, oldApplies := doctorProxiedStoreNotRunning, supervisorStoreAheadApplies
+			doctorProxiedStoreNotRunning = func(string) bool { return true }
+			supervisorStoreAheadApplies = func(string) bool { return true }
+			t.Cleanup(func() { doctorProxiedStoreNotRunning, supervisorStoreAheadApplies = oldStopped, oldApplies })
+			if tt.lockHeld {
+				holdControllerLock(t, cityPath)
+			}
+			spyLog := filepath.Join(t.TempDir(), "beads.log")
+			t.Setenv("GC_BEADS", "exec:"+writeSpyScript(t, spyLog))
+
+			cfg := config.DefaultCity("locked")
+			err := prepareCityForSupervisor(cityPath, "locked", &cfg, io.Discard, nil)
+			if got := len(census.all()) != 0; got != tt.wantRead {
+				t.Fatalf("bd reads = %q, want a read %t (supervisor prepare = %v)", census.all(), tt.wantRead, err)
+			}
+			for _, locked := range lockedDuringReads() {
+				if !locked {
+					t.Fatal("the supervisor's check read a store while nothing held the controller lock")
+				}
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("supervisor prepare = %v, want a failure carrying %q", err, tt.wantErr)
+			}
+			if _, statErr := os.Stat(spyLog); statErr == nil {
+				t.Fatalf("the bead store lifecycle ran after the check failed (supervisor prepare = %v)", err)
+			}
+			if got := classifyInitFailureMessage("init: " + err.Error()); got != initFailureTransient {
+				t.Fatalf("class of %q = %v, want a transient (retried) failure", err.Error(), got)
+			}
+			if !tt.lockHeld && !tt.lockUnopened {
+				lock, lockErr := acquireControllerLock(cityPath)
+				if lockErr != nil {
+					t.Fatalf("the supervisor's check kept the controller lock: %v", lockErr)
+				}
+				lock.Close() //nolint:errcheck // test probe
+			}
+		})
+	}
+}
+
+// Under bd 1.3.x the supervisor takes the city's controller lock for its
+// store-ahead check, before startOneCity takes it to run the city, so a holder
+// that has not let go yet (a previous instance still stopping, gc stop
+// retiring the stores, gc start's own check) fails the start in the check.
+// That is the controller-lock failure startOneCity records when it loses the
+// lock later, and it is recorded as one. `gc start`, `gc register` and `gc
+// init` read the record back as "city failed to start: <record>"
+// (waitForSupervisorCity) and retry the start once the holder has let go, but
+// only for that failure (retrySupervisorCityStartAfterControllerLock). An API
+// city.create request fails with controller_lock_failed.
+func TestSupervisorStoreAheadCheckLockHeldFailureIsRetriedByGCStart(t *testing.T) {
+	reg, cityPath := newWedgedInitCity(t)
+	cr := newCityRegistry()
+	supRec := events.NewFake()
+	cr.SetSupervisorRecorder(supRec)
+	if err := cr.StorePendingRequestID(cityPath, "req-locked-create"); err != nil {
+		t.Fatal(err)
+	}
+	key := canonicalTestPath(cityPath)
+	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
+	stubSupervisorBDFingerprint(t, key, &fp)
+	census := stubSchemaProbe(t, "bd version 1.3.4 (x)", nil, nil)
+	oldApplies := supervisorStoreAheadApplies
+	supervisorStoreAheadApplies = func(string) bool { return true }
+	t.Cleanup(func() { supervisorStoreAheadApplies = oldApplies })
+
+	holder, err := acquireControllerLock(cityPath)
+	if err != nil {
+		t.Fatalf("holding the controller lock: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	holder.Close() //nolint:errcheck // the holder lets go
+
+	rec := initFailureRecordFor(cr, key)
+	if rec == nil || len(census.all()) != 0 {
+		t.Fatalf("record = %+v, bd reads = %q: want a failed start that read no store (stderr: %s)", rec, census.all(), stderr.String())
+	}
+	if !strings.HasPrefix(rec.lastError, "controller lock: controller already running") || !strings.Contains(rec.lastError, "beads store schema check under bd 1.3.4") {
+		t.Fatalf("recorded %q, want the controller-lock failure, naming the store-ahead check", rec.lastError)
+	}
+	if got := classifyInitFailureMessage(rec.lastError); got != initFailureTransient {
+		t.Fatalf("class of %q = %v, want a transient (retried) failure", rec.lastError, got)
+	}
+	var failed []string
+	for _, e := range supRec.Events {
+		if e.Type != events.RequestFailed {
+			continue
+		}
+		var payload api.RequestFailedPayload
+		if err := json.Unmarshal(e.Payload, &payload); err != nil {
+			t.Fatalf("json.Unmarshal(payload): %v", err)
+		}
+		failed = append(failed, payload.RequestID+" "+payload.ErrorCode)
+	}
+	if got, want := strings.Join(failed, ", "), "req-locked-create controller_lock_failed"; got != want {
+		t.Fatalf("city.create failures = %q, want %q", got, want)
+	}
+
+	// gc start, waiting on the city, gets the record back, waits for the
+	// holder to let go and starts the city again.
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	failedAt, err := os.Stat(tomlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloads, holderWaits := 0, 0
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int { return 0 },
+		func(_, _ io.Writer) int {
+			reloads++
+			return 0
+		},
+		func() int { return 4242 },
+		func(string) (bool, string, bool) {
+			info, err := os.Stat(tomlPath)
+			if err != nil {
+				t.Fatalf("stat city.toml: %v", err)
+			}
+			if reloads > 0 && info.ModTime().After(failedAt.ModTime()) {
+				return true, "", true
+			}
+			return false, "init_failed", true
+		},
+		20*time.Millisecond,
+		time.Millisecond,
+	)
+	supervisorCityErrorHook = func(string) string { return rec.lastError }
+	waitForSupervisorControllerStopHook = func(string, time.Duration) error {
+		holderWaits++
+		return nil
+	}
+	startErr := waitForSupervisorCity(cityPath, true, supervisorCityStartTimeout(cityPath), io.Discard)
+	retried, retryErr := retrySupervisorCityStartAfterControllerLock(cityPath, io.Discard, io.Discard, startErr)
+	if !retried || retryErr != nil {
+		t.Fatalf("gc start on %q: retried = %t, err = %v; want it to wait for the holder and start the city again", startErr, retried, retryErr)
+	}
+	if holderWaits != 1 || reloads != 1 {
+		t.Fatalf("waits for the holder = %d, reloads = %d; want one of each", holderWaits, reloads)
 	}
 }
 
