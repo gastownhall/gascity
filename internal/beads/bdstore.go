@@ -2617,8 +2617,10 @@ func bdWriteTarget(args []string) (operation, id string) {
 
 // runBDTransientRead runs a read-only bd command, retrying on transient Dolt
 // connection errors (invalid connection, broken pipe, etc.). Reads are
-// idempotent so retry is unconditional on isBdAmbiguousWriteError, with no
-// stable-ID guard needed.
+// idempotent so no stable-ID guard is needed; isBdReadRetryableError decides.
+// A read whose own exec budget expired (ErrBDCommandTimeout) is returned, not
+// retried: a server silent for the whole budget gains nothing from another
+// full-length attempt, and retrying multiplies the read's worst-case latency.
 func (s *BdStore) runBDTransientRead(args ...string) ([]byte, error) {
 	var (
 		out []byte
@@ -2626,7 +2628,7 @@ func (s *BdStore) runBDTransientRead(args ...string) ([]byte, error) {
 	)
 	for attempt := 1; attempt <= bdTransientReadAttempts; attempt++ {
 		out, err = s.runner(s.dir, "bd", args...)
-		if err == nil || !isBdAmbiguousWriteError(err) || attempt == bdTransientReadAttempts {
+		if err == nil || !isBdReadRetryableError(err) || attempt == bdTransientReadAttempts {
 			return out, err
 		}
 		time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
@@ -2698,6 +2700,15 @@ func isBdSqliteBusyError(msg string) bool {
 	lower := strings.ToLower(msg)
 	return strings.Contains(lower, "sqlite_busy") ||
 		strings.Contains(lower, "sqlite_locked")
+}
+
+// isBdReadRetryableError reports whether a failed read is worth retrying: a
+// transport fault from isBdAmbiguousWriteError, except the exec runner's own
+// deadline (ErrBDCommandTimeout). Timeout text that bd itself reported, such
+// as a dial deadline against a restarting Dolt, does not carry the sentinel
+// and stays retryable.
+func isBdReadRetryableError(err error) bool {
+	return isBdAmbiguousWriteError(err) && !errors.Is(err, ErrBDCommandTimeout)
 }
 
 func isBdAmbiguousWriteError(err error) bool {
