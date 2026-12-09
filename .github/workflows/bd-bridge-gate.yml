@@ -19,7 +19,8 @@
 #               bd 1.3.4 reads every item
 #   c-upgrade-managed  ADVISORY: the gc-managed Dolt upgrade (gc v1.3.1 makes
 #               the city): guidance routes each scope through
-#               `gc bd [--rig <name>] migrate schema`, which then migrates it
+#               `gc bd --city <city> [--rig <name>] migrate schema`, which
+#               then migrates it
 #   d4-store-ahead  a store at bd 1.4's schema with bd 1.3.4 back on PATH:
 #               gc start refuses "store needs bd >= 1.4", the store reads back
 #   neg-*       bd 1.2.2 and a fake bd 1.5.0 refused with the guard message
@@ -58,7 +59,7 @@ on:
         type: string
         default: ""
       migrate-cmd:
-        description: The hotfix's own migration command, run in the city (empty = documented bd steps).
+        description: One migration command, run in the city (empty = the command gc printed for each scope).
         type: string
         default: ""
 
@@ -184,7 +185,7 @@ jobs:
             {"id": "b-embedded", "title": "bd 1.4: adopted embedded workspace"},
             {"id": "b-split", "title": "bd 1.4: split-store city"},
             {"id": "c-upgrade", "title": "upgrade drill v1.5.1+bd 1.3.4 -> hotfix -> bd 1.4 -> migrate"},
-            {"id": "c-upgrade-managed", "title": "gc-managed Dolt upgrade: gc v1.3.1 city -> hotfix -> bd 1.4 -> gc bd [--rig] migrate schema", "advisory": true},
+            {"id": "c-upgrade-managed", "title": "gc-managed Dolt upgrade: gc v1.3.1 city -> hotfix -> bd 1.4 -> gc bd --city [--rig] migrate schema", "advisory": true},
             {"id": "d4-store-ahead", "title": "D4: bd 1.4 store under bd 1.3.4 -> gc start refuses (store needs bd >= 1.4)"},
             {"id": "neg-bd-old", "title": "bd 1.2.2 refused"},
             {"id": "neg-bd-fake-1.5.0", "title": "fake bd 1.5.0 refused"},

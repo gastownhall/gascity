@@ -32,6 +32,13 @@ its first packet:
 A file whose record changes starts a new record, so a restarted proxy never
 inherits its predecessor's ports.
 
+A connection's client is the side that sent its SYN, whatever its ports: the
+kernel hands a retired proxy's data port to a later client as its source
+port, so a port this capture ever saw as a BDPROXY1 data port can sit on
+either side of a connection. Every packet belongs to the connection between
+its two endpoints in either direction; only a connection whose SYN the
+capture lacks is oriented by the judged port it uses.
+
 Each TCP connection to a judged port is classified:
   bdproxy1                  first client payload starts with "BDPROXY1 "
   foreign_payload           first client payload is anything else      FAIL
@@ -216,10 +223,12 @@ def _decode(linktype, frame):
 
 
 class Conn:
-    """One TCP connection to a judged port, from its first packet on."""
+    """One TCP connection, from its first packet on. client and server are
+    (address, port) endpoints."""
 
-    def __init__(self, port, client_port, start, isn):
-        self.port, self.client_port, self.start, self.isn = port, client_port, start, isn
+    def __init__(self, client, server, start, isn):
+        self.client, self.start, self.isn = client, start, isn
+        self.port, self.client_port = server[1], client[1]
         self.first_payload = None  # (sender, first bytes)
         self.accepted = False  # the server answered with a SYN-ACK
         self.closer = None
@@ -264,22 +273,31 @@ class Conn:
 
 
 def connections(pcap_path, ports):
-    """Every connection to a judged port, in capture order."""
-    conns, live = [], {}
+    """Every connection to a judged port, in capture order. Every connection
+    is tracked, judged port or not, so its own packets keep the direction its
+    SYN gave them (the module docstring)."""
+    conns, live = [], {}  # live: a connection's two endpoints, either order -> Conn
     for ts, src, sport, dst, dport, flags, seq, payload in packets(pcap_path):
-        if dport in ports:
-            key, from_client = (src, sport, dst, dport), True
-        elif sport in ports:
-            key, from_client = (dst, dport, src, sport), False
-        else:
-            continue
-        # A client's SYN opens a connection; the proxy's SYN-ACK carries ACK.
-        opening = from_client and flags & SYN and not flags & ACK
-        c = live.get(key)
-        if c is None or (opening and c.reopened_by(seq)):
-            c = live[key] = Conn(key[3], key[1], ts, seq if opening else None)
+        sender, receiver = (src, sport), (dst, dport)
+        pair = frozenset((sender, receiver))
+        c = live.get(pair)
+        if flags & SYN and not flags & ACK:
+            # A client's SYN opens a connection; the server's SYN-ACK carries ACK.
+            if c is None or c.client != sender or c.reopened_by(seq):
+                c = live[pair] = Conn(sender, receiver, ts, seq)
+                if dport in ports:
+                    conns.append(c)
+        elif c is None:
+            # The capture lacks this connection's SYN: the judged port is the server.
+            if dport in ports:
+                c = Conn(sender, receiver, ts, None)
+            elif sport in ports:
+                c = Conn(receiver, sender, ts, None)
+            else:
+                continue
+            live[pair] = c
             conns.append(c)
-        c.observe(ts, from_client, flags, payload)
+        c.observe(ts, sender == c.client, flags, payload)
     return conns
 
 

@@ -72,6 +72,11 @@ def write_records(path, control_proto=1):
 
 
 MYSQL_GREETING = b"\x4a\x00\x00\x00\x0a8.0.33\x00"
+# A data port whose proxy has stopped, and a Dolt sql-server, which greets
+# first; neither is a BDPROXY1 data port when the kernel reuses the first.
+RETIRED_PORT = 40003
+RETIRED_PIDFILE = "/old/.beads/dolt/proxy.pid"
+DOLT_PORT = 3307
 
 
 class SentinelTest(unittest.TestCase):
@@ -406,6 +411,76 @@ class PortLifetimeTest(unittest.TestCase):
             (14.2, PROXY_PORT, 50070, FIN | ACK, b""),
         ], (PIDFILE, proxy(PROXY_PORT, CONTROL_PORT), range(10, 21)))
         self.assertEqual([c["class"] for c in rep["foreign"]], ["silent_until_server_close"])
+
+    # The kernel also hands a retired proxy's data port to a later client as
+    # its source port. The connection's SYN says which side is the client, so
+    # the server's packets to that port never read as a phantom client's.
+
+    def test_plain_mysql_dial_from_a_retired_data_port_still_fails_the_cli(self):
+        # The retired proxy was last seen long before the dial: the server's
+        # SYN-ACK and FIN, sent to the retired port, must not file the
+        # plain-MySQL dial as open and leave only a valid handshake judged.
+        packets = [
+            (12.0, 50000, PROXY_PORT, SYN, b""),
+            (12.0, PROXY_PORT, 50000, SYN | ACK, b""),
+            (12.01, 50000, PROXY_PORT, PSH | ACK, b"BDPROXY1 token nonce\n"),
+            (14.0, RETIRED_PORT, PROXY_PORT, SYN, b""),
+            (14.0, PROXY_PORT, RETIRED_PORT, SYN | ACK, b""),
+            (19.0, PROXY_PORT, RETIRED_PORT, FIN | ACK, b""),
+        ]
+        sightings = ((RETIRED_PIDFILE, proxy(RETIRED_PORT, 40004), range(0, 4)),
+                     (PIDFILE, proxy(PROXY_PORT, CONTROL_PORT), range(10, 25)))
+        rep = self.judge(packets, *sightings)
+        self.assertEqual([(c["class"], c["port"], c["client_port"]) for c in rep["foreign"]],
+                         [("silent_until_server_close", PROXY_PORT, RETIRED_PORT)])
+        self.assertEqual((rep["counts"]["bdproxy1"], rep["counts"]["open"], rep["not_judged"]), (1, 0, 0))
+        self.assertEqual(self.main(packets, *sightings), 1)
+
+    def test_valid_session_from_a_just_retired_data_port_passes(self):
+        # Within the poll slack of the retired record, the server's bytes to
+        # the retired port must not be judged as a client's first payload.
+        packets = [
+            (12.0, RETIRED_PORT, PROXY_PORT, SYN, b""),
+            (12.0, PROXY_PORT, RETIRED_PORT, SYN | ACK, b""),
+            (12.01, RETIRED_PORT, PROXY_PORT, PSH | ACK, b"BDPROXY1 " + b"a" * 64 + b"\n"),
+            (12.02, PROXY_PORT, RETIRED_PORT, PSH | ACK, MYSQL_GREETING),
+            (13.0, RETIRED_PORT, PROXY_PORT, FIN | ACK, b""),
+            (13.0, PROXY_PORT, RETIRED_PORT, FIN | ACK, b""),
+        ]
+        sightings = ((RETIRED_PIDFILE, proxy(RETIRED_PORT, 40004), range(0, 11)),
+                     (PIDFILE, proxy(PROXY_PORT, CONTROL_PORT), range(5, 25)))
+        rep = self.judge(packets, *sightings)
+        self.assertEqual(rep["foreign"], [])
+        self.assertEqual((rep["counts"]["bdproxy1"], rep["not_judged"]), (1, 0))
+        self.assertEqual(self.main(packets, *sightings), 0)
+
+    def test_greeting_server_dialed_from_a_just_retired_data_port_is_not_judged(self):
+        # A proxy dials its Dolt sql-server, which greets first, from a
+        # just-retired data port: no connection to a judged port was made.
+        packets = [
+            (12.0, 50000, PROXY_PORT, SYN, b""),
+            (12.0, PROXY_PORT, 50000, SYN | ACK, b""),
+            (12.01, 50000, PROXY_PORT, PSH | ACK, b"BDPROXY1 " + b"a" * 64 + b"\n"),
+            (12.5, RETIRED_PORT, DOLT_PORT, SYN, b""),
+            (12.5, DOLT_PORT, RETIRED_PORT, SYN | ACK, b""),
+            (12.51, DOLT_PORT, RETIRED_PORT, PSH | ACK, MYSQL_GREETING),
+            (13.0, RETIRED_PORT, DOLT_PORT, FIN | ACK, b""),
+        ]
+        sightings = ((RETIRED_PIDFILE, proxy(RETIRED_PORT, 40004), range(0, 11)),
+                     (PIDFILE, proxy(PROXY_PORT, CONTROL_PORT), range(5, 25)))
+        rep = self.judge(packets, *sightings)
+        self.assertEqual(rep["foreign"], [])
+        self.assertEqual((rep["counts"]["bdproxy1"], rep["not_judged"]), (1, 0))
+        self.assertEqual(self.main(packets, *sightings), 0)
+
+    def test_judged_port_without_its_syn_is_still_the_server(self):
+        # A capture that starts mid-connection has only the judged port to
+        # say which side is the server.
+        rep = self.judge([
+            (12.0, PROXY_PORT, 50080, PSH | ACK, MYSQL_GREETING),
+        ], (PIDFILE, proxy(PROXY_PORT, CONTROL_PORT), range(10, 25)))
+        self.assertEqual([(c["class"], c["port"], c["client_port"]) for c in rep["foreign"]],
+                         [("foreign_payload", PROXY_PORT, 50080)])
 
 
 if __name__ == "__main__":

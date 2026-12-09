@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""migration_guidance.py: the gate's model of gc's bd 1.4 migration guidance (WI-4).
+"""migration_guidance.py: the gate's judge of gc's bd 1.4 migration guidance (WI-4).
 
 WI-4 (gastownhall/gascity#9890) makes `gc start` refuse a city whose bd 1.4
 would refuse a store still at the bd 1.3 schema, and print one row per scope:
@@ -7,37 +7,46 @@ would refuse a store still at the bd 1.3 schema, and print one row per scope:
   city  <root>   schema v66 -> v74   <command>
   rig <name>  <root>   schema v66 -> v74   <command>
 
-The command depends on the scope's topology (verified in beads v1.4.0-rc.4):
+The gate judges the command gc printed instead of re-deriving it. A row's
+command must migrate exactly its own store, and `cd` alone does not name one:
+an agent's shell exports BEADS_DIR, GC_CITY and GC_RIG, and bd and gc bd rank
+them above the working directory (#9892). Two shapes name the store:
 
-  proxied / split / embedded       cd <scope> && bd migrate schema
-  gc-managed Dolt (direct mode,    city: cd <city> && gc bd migrate schema
-  dolt.auto-start: false)          rig:  cd <city> && gc bd --rig <name> migrate schema
-  syncs with a Dolt remote         the same plus --force, on ONE clone only
+  cd <root> && BEADS_DIR=<root>/.beads <bd> migrate schema
+      bd in the store; <bd> is bd from PATH or the city's pinned bd by path
+  cd <city> && gc bd --city <city> [--rig <name>] migrate schema
+      gc bd from the city, for a store on a Dolt server gc or bd runs
 
-Bare `bd migrate` is refused in proxied mode and is never needed: `bd migrate
-schema` records bd's version. The gate's default migrate step runs exactly
-`command()`, and c-upgrade judges gc's rows against it.
+Either ends in `migrate schema`, plus --force exactly for a scope that syncs
+with a Dolt remote, and sets nothing else: no BD_ALLOW_* or
+BD_IGNORE_SCHEMA_SKEW. Bare `bd migrate` is refused in proxied mode and is
+never the command. The drill runs the command a row prints (`command`), so it
+migrates with exactly the text an operator runs.
 
 Subcommands:
-  command --kind city|rig [--name N] --root R --city C [--force]
-  rows --log START_LOG --city C --scope city:ROOT --scope rig:NAME:ROOT [--force LABEL]...
+  rows --log START_LOG --city C --scope city:ROOT --scope rig:NAME:ROOT [--force LABEL]... [--via-gc]
+                       every scope has its row (exit 1, one line per miss)
+  command --log START_LOG --city C --scope SCOPE [--force LABEL]... [--via-gc]
+                       print SCOPE's command from its row (exit 1 when none passes)
   supervisor --log SUPERVISOR_LOG
   step1 --log START_LOG    print step 1's commands, one per line (exit 1 if none)
   backup --log START_LOG   print step 2's copies as "SRC<TAB>NAME" (exit 1 if none)
   backup-covers --log START_LOG --scope city:ROOT --scope rig:NAME:ROOT
                        exit 1 when step 2 leaves a store out (missing_backups)
   via-gc --root R      exit 0 when R is a gc-managed Dolt scope (via_gc), else 1
+
+--force LABEL names a scope ("city", "rig <name>") that syncs with a Dolt
+remote; --via-gc requires the gc bd shape for every scope.
 """
 
 import argparse
 import json
 import os
 import re
+import shlex
 import sys
 from dataclasses import dataclass
-from typing import Callable, List
 
-MIGRATE = "bd migrate schema"
 REFUSAL = "gc start: refusing to start: the beads stores listed above need the operator first"
 
 
@@ -114,17 +123,88 @@ def _auto_start_disabled(root):
 
 
 def via_gc(root):
-    """The scope lives on gc's managed Dolt sql-server: a plain bd cannot reach it."""
+    """The scope lives on gc's managed Dolt sql-server: a plain bd cannot reach
+    it. The drill uses it to check its fixture, never to judge gc's rows."""
     return _dolt_mode(root) == "server" and _auto_start_disabled(root)
 
 
-def command(kind, name, root, city, force=False):
-    verb = MIGRATE + (" --force" if force else "")
-    if not via_gc(root):
-        return f"cd {root} && {verb}"
-    if kind == "rig":
-        return f"cd {city} && gc bd --rig {name} {verb[len('bd '):]}"
-    return f"cd {city} && gc {verb}"
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _words(command):
+    """A printed command as shell words. Quotes are removed, and && ; | ( )
+    are words of their own, so a second command cannot hide in a word."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    return list(lexer)
+
+
+def _same_path(a, b):
+    """Whether two printed paths name the same directory."""
+    return not _aliases(a).isdisjoint(_aliases(b))
+
+
+def _verb_problem(args, force):
+    want = ["migrate", "schema"] + (["--force"] if force else [])
+    return "" if args == want else f"runs `{' '.join(args)}`, want `{' '.join(want)}`"
+
+
+def _bd_problem(cd, env, rest, scope, force):
+    names = [e.partition("=")[0] for e in env]
+    others = [n for n in names if n != "BEADS_DIR"]
+    if others:
+        return f"sets {', '.join(others)}: the command may set only BEADS_DIR"
+    if not _same_path(cd, scope.root):
+        return f"runs in {cd}, not in the store's {scope.root}"
+    beads_dir = dict(e.partition("=")[::2] for e in env).get("BEADS_DIR")
+    store = os.path.join(scope.root, ".beads")
+    if beads_dir is None:
+        return f"names no store: bd takes a shell's BEADS_DIR over its working directory, so it needs BEADS_DIR={store}"
+    if not _same_path(beads_dir, store):
+        return f"BEADS_DIR={beads_dir} is not the store's {store}"
+    if not rest or not (rest[0] == "bd" or os.path.isabs(rest[0])):
+        return "runs no bd (bd from PATH, or the city's pinned bd by its path)"
+    return _verb_problem(rest[1:], force)
+
+
+def _gc_bd_problem(cd, env, args, scope, city, force):
+    if env:
+        return f"sets {', '.join(e.partition('=')[0] for e in env)} before gc bd"
+    if not _same_path(cd, city):
+        return f"runs in {cd}, not in the city {city}"
+    flags = {}
+    while len(args) >= 2 and args[0] in ("--city", "--rig") and args[0] not in flags:
+        flags[args[0]], args = args[1], args[2:]
+    if "--city" not in flags:
+        return "gc bd names no --city: it takes a shell's GC_CITY over its working directory"
+    if not _same_path(flags["--city"], city):
+        return f"--city {flags['--city']} is not the city {city}"
+    rig = flags.get("--rig")
+    if scope.kind == "rig" and rig != scope.name:
+        return f"gc bd names {f'--rig {rig}' if rig else 'no --rig'}, want --rig {scope.name}"
+    if scope.kind == "city" and rig is not None:
+        return f"gc bd names --rig {rig} for the city's own store"
+    return _verb_problem(args, force)
+
+
+def problem(command, scope, city, force=False, via_gc=False):
+    """Why a printed command does not migrate exactly scope's store: "" when it
+    does (its shapes are in the module docstring)."""
+    try:
+        words = _words(command)
+    except ValueError as e:
+        return f"cannot split it into shell words: {e}"
+    if len(words) < 4 or words[0] != "cd" or words[2] != "&&":
+        return "does not start `cd <dir> && `"
+    cd, rest = words[1], words[3:]
+    env = []
+    while rest and _ASSIGNMENT.match(rest[0]):
+        env.append(rest.pop(0))
+    if rest[:2] == ["gc", "bd"]:
+        return _gc_bd_problem(cd, env, rest[2:], scope, city, force)
+    if via_gc:
+        return "does not run gc bd from the city: the store is on gc's managed Dolt server"
+    return _bd_problem(cd, env, rest, scope, force)
 
 
 def _step(text, n):
@@ -143,12 +223,14 @@ def _step(text, n):
 
 
 _GC_STOP = re.compile(r"^  1\. (gc stop \S.*?)\s*$")
-_BD_DOLT_STOP = re.compile(r"^ {7}(cd \S.* && bd dolt stop)\s*$")
+# `cd <store> && BEADS_DIR=<store>/.beads <bd> dolt stop`, bd from PATH or the
+# city's pinned bd.
+_BD_DOLT_STOP = re.compile(r"^ {7}(cd \S.* && \S.* dolt stop)\s*$")
 
 
 def step1_commands(text):
     """Step 1 as commands: `gc stop <city>`, `gc supervisor stop` when the
-    guidance names it, then each bd-served store's `cd <root> && bd dolt stop`."""
+    guidance names it, then each bd-served store's `bd dolt stop` line."""
     cmds = []
     for line in _step(text, 1):
         m = _GC_STOP.match(line) or _BD_DOLT_STOP.match(line)
@@ -202,28 +284,50 @@ def missing_backups(text, scopes):
     return miss
 
 
-@dataclass
-class Expected:
-    label: str  # "city" or "rig <name>"
-    roots: List[str]  # the scope's path and any resolved alias of it
-    cmd_for: Callable[[str], str]  # the expected command, given the root gc printed
-
-
 ROW = re.compile(r"^  (city|rig \S+)  (\S.*?)   schema v(\d+) -> v(\d+)   (.+?)\s*$")
 
 
-def missing_rows(text, expected):
-    """Every expected scope has a row: its label, its path, a forward schema
-    transition and exactly its command. Returns one message per miss."""
-    rows = [m.groups() for m in map(ROW.match, text.splitlines()) if m]
-    miss = []
-    for e in expected:
-        mine = [r for r in rows if r[0] == e.label]
-        if any(r[1] in e.roots and int(r[2]) < int(r[3]) and r[4] == e.cmd_for(r[1]) for r in mine):
+@dataclass
+class Row:
+    label: str  # "city" or "rig <name>"
+    path: str
+    db: int  # the store's schema
+    binary: int  # the schema the bd gc ran expects
+    command: str
+
+
+def guidance_rows(text):
+    """Every row of gc's guidance table."""
+    return [Row(m[1], m[2], int(m[3]), int(m[4]), m[5]) for m in map(ROW.match, text.splitlines()) if m]
+
+
+def scope_row(text, scope, city, force=False, via_gc=False):
+    """The row gc printed for scope: its label, its path (or a resolved alias
+    of it), a forward schema transition and a command that migrates exactly
+    its store. Returns (row, []) or (None, why each of its rows fails)."""
+    why = []
+    for r in guidance_rows(text):
+        if r.label != scope.label:
             continue
-        want = e.cmd_for(e.roots[0])
-        got = "; ".join(f"{r[1]} v{r[2]}->v{r[3]} `{r[4]}`" for r in mine) or "no row"
-        miss.append(f"{e.label}: want `{e.label}  {e.roots[0]}   schema vN -> vM   {want}`, got {got}")
+        if not _same_path(r.path, scope.root):
+            miss = f"path {r.path} is not {scope.root}"
+        elif r.db >= r.binary:
+            miss = f"schema v{r.db} -> v{r.binary} does not move forward"
+        else:
+            miss = problem(r.command, scope, city, force, via_gc)
+        if not miss:
+            return r, []
+        why.append(f"`{r.command}` {miss}")
+    return None, why
+
+
+def missing_rows(text, scopes, city, force_labels=(), via_gc=False):
+    """Every scope has its row (scope_row). Returns one message per miss."""
+    miss = []
+    for s in scopes:
+        row, why = scope_row(text, s, city, s.label in force_labels, via_gc)
+        if row is None:
+            miss.append(f"{s.label} {s.root}: " + ("; ".join(why) or "no row"))
     return miss
 
 
@@ -258,16 +362,6 @@ def judge_supervisor(text, max_recheck_secs=90):
     return True, detail
 
 
-def expected_row(scope, city, force):
-    """The row gc must print for a scope: its label, its path (or a resolved
-    alias of it) and exactly its command."""
-    def cmd_for(printed):
-        # The mode is the scope's own; the path is the one gc printed.
-        cmd = command(scope.kind, scope.name, scope.root, city, force)
-        return cmd if via_gc(scope.root) else cmd.replace(f"cd {scope.root} ", f"cd {printed} ", 1)
-    return Expected(scope.label, list(dict.fromkeys([scope.root, os.path.realpath(scope.root)])), cmd_for)
-
-
 def _read(path):
     with open(path, errors="replace") as f:
         return f.read()
@@ -287,14 +381,18 @@ def _listing(lines):
 
 
 def cmd_command(a):
-    print(command(a.kind, a.name, a.root, a.city, a.force))
+    row, why = scope_row(_read(a.log), a.scope, a.city, a.scope.label in a.force, a.via_gc)
+    if row is None:
+        print(f"{a.scope.label} {a.scope.root}: " + ("; ".join(why) or "no row"), file=sys.stderr)
+        return 1
+    print(row.command)
     return 0
 
 
 def cmd_rows(a):
-    expected = [expected_row(s, a.city, s.label in a.force) for s in a.scope]
-    return _verdict(missing_rows(_read(a.log), expected),
-                    "every scope has its row: " + ", ".join(e.label for e in expected))
+    return _verdict(missing_rows(_read(a.log), a.scope, a.city, a.force, a.via_gc),
+                    "every scope has its row, and its command names its store: "
+                    + ", ".join(s.label for s in a.scope))
 
 
 def cmd_step1(a):
@@ -326,19 +424,17 @@ def cmd_via_gc(a):
 def main(argv):
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("command")
-    c.add_argument("--kind", choices=("city", "rig"), required=True)
-    c.add_argument("--name", default="")
-    c.add_argument("--root", required=True)
-    c.add_argument("--city", required=True)
-    c.add_argument("--force", action="store_true")
-    c.set_defaults(run=cmd_command)
-    r = sub.add_parser("rows")
-    r.add_argument("--log", required=True)
-    r.add_argument("--city", required=True)
-    r.add_argument("--scope", action="append", type=parse_scope, default=[], help="city:ROOT or rig:NAME:ROOT")
-    r.add_argument("--force", action="append", default=[], help="a scope label that syncs with a Dolt remote")
-    r.set_defaults(run=cmd_rows)
+    for name, run in (("rows", cmd_rows), ("command", cmd_command)):
+        q = sub.add_parser(name)
+        q.add_argument("--log", required=True)
+        q.add_argument("--city", required=True)
+        if name == "rows":
+            q.add_argument("--scope", action="append", type=parse_scope, required=True, help="city:ROOT or rig:NAME:ROOT")
+        else:
+            q.add_argument("--scope", type=parse_scope, required=True, help="city:ROOT or rig:NAME:ROOT")
+        q.add_argument("--force", action="append", default=[], help="a scope label that syncs with a Dolt remote")
+        q.add_argument("--via-gc", action="store_true", help="every scope's command runs gc bd from the city")
+        q.set_defaults(run=run)
     b = sub.add_parser("backup-covers")
     b.add_argument("--log", required=True)
     b.add_argument("--scope", action="append", type=parse_scope, required=True, help="city:ROOT or rig:NAME:ROOT")

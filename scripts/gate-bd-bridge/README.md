@@ -68,8 +68,8 @@ The upgrade drill (`c-upgrade`) runs these phases:
      `gc start: refusing to start: the beads stores listed above need the operator first`
      (#9899's wording, `GATE_START_REFUSAL`);
    - one guidance row per scope, `city  <path>   schema vN -> vM   <command>`
-     and `rig gaterig  <path>   schema vN -> vM   <command>`, with the exact
-     per-mode command below;
+     and `rig gaterig  <path>   schema vN -> vM   <command>`, whose command
+     migrates exactly that scope's store (below);
    - no silent one-way migration (bd 1.4 still reports the store below v74);
    - once registered, the supervisor logs `beads store migration pending`,
      re-checks within about 60s and never logs a STRUCTURAL park.
@@ -77,15 +77,20 @@ The upgrade drill (`c-upgrade`) runs these phases:
    (`migration_guidance.py step1` / `backup`), on the stores gc printed it
    for: phase 4's bd 1.4 checks have opened them, as `gc start`'s check
    opens every operator's store. Step 1 is `gc stop <city>`,
-   `gc supervisor stop`, and `cd <store> && bd dolt stop` for each store bd
-   serves itself (direct). bd's "dolt server is not running" counts as
-   stopped. Step 2's `cp -a` cold copies must all succeed and must cover
-   every store (`migration_guidance.py backup-covers`): each scope's own data
-   dir, or the city's for a rig that step 2 says is inside the city copy and
-   whose database really is in the city's data dir. Then take the gate's own
-   verified tar backup as a safety net. The tar holds every store whatever
-   step 2 printed, so it cannot stand in for the coverage check.
-6. Run each scope's migrate command with the city stopped, or `GATE_MIGRATE_CMD`.
+   `gc supervisor stop`, and
+   `cd <store> && BEADS_DIR=<store>/.beads bd dolt stop` for each store bd
+   serves itself (direct). It must name `gc supervisor stop`: the release
+   notes' upgrade step 2 stops a managing supervisor too, so that it does
+   not restart a store's Dolt server during the copy. bd's "dolt server is
+   not running" counts as stopped. Step 2's `cp -a` cold copies must all
+   succeed and must cover every store (`migration_guidance.py
+   backup-covers`): each scope's own data dir, or the city's for a rig that
+   step 2 says is inside the city copy and whose database really is in the
+   city's data dir. Then take the gate's own verified tar backup as a safety
+   net. The tar holds every store whatever step 2 printed, so it cannot
+   stand in for the coverage check.
+6. Run the command gc printed in each scope's row, exactly as printed, with
+   the city stopped, or `GATE_MIGRATE_CMD`.
 7. Require that every item reads and writes, readers work and doctor is clean.
 8. Put bd 1.3.4 back (Dolt 2.6.0 kept) and require that `gc start` refuses
    with `store needs bd >= 1.4` (D4, `GATE_STORE_AHEAD_REGEX`). The old bd's
@@ -108,26 +113,31 @@ as its assignee, so from then on it must read closed and still assigned.
 (`dolt_mode: server`, `dolt.auto-start: false`), which only a pre-journal gc
 creates. gc v1.3.1 makes the city and the gc build adds the rig, as the
 acceptance suite's M5 shape does. Under bd 1.4, `gc start` must refuse and
-route both scopes through `gc bd [--rig <name>] migrate schema`. Step 2 must
-back the rig up inside the city's data dir copy (`(rig gaterig's database is
-inside the city copy ...)`, no copy of the rig's own `.beads/dolt`), and the
-rig's `dolt_database` must really be in the city's data dir. The drill
-follows steps 1 and 2 as printed, the `gc bd` commands migrate the scopes, and
-every item must read and write back. The cell is
-advisory until its legacy fixture has a green run.
+route both scopes through `gc bd --city <city> [--rig <name>] migrate schema`
+(`rows --via-gc`). Step 2 must back the rig up inside the city's data dir
+copy (`(rig gaterig's database is inside the city copy ...)`, no copy of the
+rig's own `.beads/dolt`), and the rig's `dolt_database` must really be in the
+city's data dir. The drill follows steps 1 and 2 as printed, the `gc bd`
+commands gc printed migrate the scopes, and every item must read and write
+back. The cell is advisory until its legacy fixture has a green run.
 
-The per-mode migrate command (`migration_guidance.py command`, the same one the
-guidance check expects):
+The row check (`migration_guidance.py rows`) judges the command gc printed;
+it does not re-derive one. `cd` alone does not name a store: an agent's shell
+exports `BEADS_DIR`, `GC_CITY` and `GC_RIG`, and bd and `gc bd` rank them above
+the working directory (#9892). So a row's command must have one of these
+shapes, naming its own scope:
 
 | scope mode | command |
 | --- | --- |
-| proxied, split, embedded | `cd <scope> && bd migrate schema` |
-| gc-managed Dolt (direct, `dolt.auto-start: false`), city | `cd <city> && gc bd migrate schema` |
-| gc-managed Dolt, rig | `cd <city> && gc bd --rig <name> migrate schema` |
+| proxied, split, embedded | `cd <root> && BEADS_DIR=<root>/.beads bd migrate schema`, with bd from PATH or the city's pinned bd by its path |
+| direct, or gc-managed Dolt | `cd <city> && gc bd --city <city> migrate schema`; a rig adds `--rig <name>` |
 | syncs with a Dolt remote | the same plus `--force`, on ONE clone only |
 
-Bare `bd migrate` is not run. bd 1.4 refuses it in proxied mode, and
-`bd migrate schema` already records bd's version.
+It sets nothing else (no `BD_ALLOW_*`, no `BD_IGNORE_SCHEMA_SKEW`) and runs
+`migrate schema`, never bare `bd migrate`, which bd 1.4 refuses in proxied
+mode. The drill then runs each row's command as printed
+(`migration_guidance.py command`), so it migrates with the text an operator
+runs; a row the check rejects is not run.
 
 The sentinel (`handshake_sentinel.py`) watches the loopback interface. It
 fails a cell when any connection to a BDPROXY1 data port (a `proxy.pid` with
@@ -145,6 +155,13 @@ A dial the kernel refuses made no connection, so it is only reported
 (`refused`): the client's SYN is answered with a RST and no SYN-ACK, because
 nothing listens on the port any more. A RST after the proxy's SYN-ACK, or
 one whose SYN the capture lacks, still fails the cell.
+
+A connection's client is the side that sent its SYN. The kernel can hand a
+retired proxy's data port to a later client as its source port, so a judged
+port can sit on either side of a connection. The proxy's replies to such a
+client belong to the client's connection, not to a phantom one to the retired
+port. Only a connection whose SYN the capture lacks is oriented by its judged
+port.
 
 When the kernel reuses a four-tuple, each connection on it is judged on its
 own. A client SYN starts a new connection when the previous one closed or
@@ -199,21 +216,22 @@ These are workflow inputs on `bd-bridge-gate.yml`, or env vars for
 - `GATE_MIGRATION_GUIDANCE_REGEX`: the migration guidance gc must print.
 - `GATE_STORE_AHEAD_REGEX`: the refusal `gc start` must print over a store
   that is ahead of bd 1.3. The default is `store needs bd >= 1\.4`.
-- `GATE_MIGRATE_CMD`: the hotfix's own migration command. For example,
-  `gc beads migrate --all --yes`. When it is empty, the drill runs the
-  per-mode command above for each scope.
+- `GATE_MIGRATE_CMD`: one command, run in the city, that replaces the
+  per-scope commands. When it is empty, the drill runs the command gc printed
+  in each scope's row.
 - `GATE_MIGRATE_FORCE_SCOPES`: comma-separated scope labels (`city`,
-  `rig <name>`) whose database syncs with a Dolt remote, so their command gets
-  `--force`. For example, `city,rig gaterig`. A label holds a space, so do not
-  put spaces around the commas. The gate's own scopes have no remote, so the
-  default is empty.
+  `rig <name>`) whose database syncs with a Dolt remote, so gc's command for
+  them must carry `--force`. For example, `city,rig gaterig`. A label holds a
+  space, so do not put spaces around the commas. The gate's own scopes have
+  no remote, so the default is empty.
 - `GATE_SUPERVISOR_WAIT`: how long c-upgrade waits for the supervisor's first
   re-check, in seconds. The default is 150.
 
 Harness self-test, which needs nothing but python3 and bash. It reads files
 outside this directory (gc's pinned refusal line in
-`cmd/gc/bd_version_range_test.go`, the gate workflow), so run it in a full
-checkout, from the repository root:
+`cmd/gc/bd_version_range_test.go`, gc's migration guidance golden in
+`cmd/gc/beads_schema_migration_test.go`, the gate workflow), so run it in a
+full checkout, from the repository root:
 
 ```sh
 python3 -m unittest discover -s scripts/gate-bd-bridge -p 'test_*.py'

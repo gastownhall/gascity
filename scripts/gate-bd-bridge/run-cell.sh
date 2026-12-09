@@ -83,36 +83,27 @@ PY
 GATE_GUIDANCE="$GATE_LIB_DIR/migration_guidance.py"
 
 # GATE_MIGRATE_FORCE_SCOPES: comma-separated scope labels ("city",
-# "rig <name>") whose database syncs with a Dolt remote. A label holds a
-# space, so it is split on commas, once, and migrate_cmd_for and the guidance
-# rows read the same list.
+# "rig <name>") whose database syncs with a Dolt remote, so gc's command for
+# them must carry --force (on ONE clone only); the gate's own scopes have no
+# remote. A label holds a space, so it is split on commas, once, and the row
+# judge and the migrate step pass the same list.
 IFS=, read -ra GATE_FORCE_LABELS <<<"${GATE_MIGRATE_FORCE_SCOPES:-}"
+GATE_FORCE_ARGS=()
+for force_label in "${GATE_FORCE_LABELS[@]}"; do GATE_FORCE_ARGS+=(--force "$force_label"); done
 
-# migrate_cmd_for KIND NAME ROOT: WI-4's per-mode command for one scope
-# (migration_guidance.py command). A scope whose label is in
-# GATE_FORCE_LABELS gets --force (on ONE clone only); the gate's own scopes
-# have no remote.
-migrate_cmd_for() {
-  local kind="$1" name="$2" root="$3" label=city force=() l
-  [[ "$kind" == rig ]] && label="rig $name"
-  for l in "${GATE_FORCE_LABELS[@]}"; do
-    if [[ "$l" == "$label" ]]; then force=(--force); fi
-  done
-  python3 "$GATE_GUIDANCE" command --kind "$kind" --name "$name" --root "$root" --city "$CITY" "${force[@]}"
-}
-
-# guidance_rows NAME START_LOG: gc's guidance has one row per scope, each with
-# that scope's exact command (migration_guidance.py rows).
+# guidance_rows NAME START_LOG [--via-gc]: gc's guidance has one row per
+# scope, and each row's command migrates exactly that scope's store
+# (migration_guidance.py rows). --via-gc: each goes through gc bd.
 guidance_rows() {
-  local label force_args=()
-  for label in "${GATE_FORCE_LABELS[@]}"; do force_args+=(--force "$label"); done
-  judge_step "$1" required python3 "$GATE_GUIDANCE" rows --log "$2" --city "$CITY" \
-    --scope "city:$CITY" --scope "rig:$RIG_NAME:$RIG" "${force_args[@]}"
+  local name="$1" log="$2"
+  shift 2
+  judge_step "$name" required python3 "$GATE_GUIDANCE" rows --log "$log" --city "$CITY" \
+    --scope "city:$CITY" --scope "rig:$RIG_NAME:$RIG" "${GATE_FORCE_ARGS[@]}" "$@"
 }
 
-# dolt_stop NAME CMD: run a `cd <store> && bd dolt stop` command. bd answering
-# "dolt server is not running" (bd 1.4.0-rc.4 exits 1 there) means the server
-# is already stopped, which gc's guidance says is fine.
+# dolt_stop NAME CMD: run a `bd dolt stop` command in a store's directory. bd
+# answering "dolt server is not running" (bd 1.4.0-rc.4 exits 1 there) means
+# the server is already stopped, which gc's guidance says is fine.
 dolt_stop() {
   local name="$1" cmd="$2"
   run_step "$name" bash -c "$cmd"
@@ -124,8 +115,11 @@ dolt_stop() {
 }
 
 # follow_step1 SUFFIX START_LOG: run step 1 of gc's own guidance, as printed:
-# `gc stop <city>`, `gc supervisor stop`, then `cd <store> && bd dolt stop` for
-# each store bd serves itself (direct).
+# `gc stop <city>`, `gc supervisor stop`, then
+# `cd <store> && BEADS_DIR=<store>/.beads bd dolt stop` for each store bd
+# serves itself (direct). Step 1 must name `gc supervisor stop`: the release
+# notes' upgrade step 2 has a supervisor-managed city stop its supervisor too,
+# so the supervisor does not restart a store's Dolt server during the copy.
 follow_step1() {
   local sfx="$1" start_log="$2" cmd i=0 cmds=()
   mapfile -t cmds < <(python3 "$GATE_GUIDANCE" step1 --log "$start_log" || true)
@@ -134,7 +128,7 @@ follow_step1() {
     bash -c "printf '%s\n' \"\$@\" | grep -q '^gc stop ' && printf '%s\n' \"\$@\" | grep -qx 'gc supervisor stop'" _ "${cmds[@]}"
   for cmd in "${cmds[@]}"; do
     i=$((i + 1))
-    if [[ "$cmd" == *"bd dolt stop" ]]; then
+    if [[ "$cmd" == *" dolt stop" ]]; then
       dolt_stop "guidance-step1-$sfx-$i" "$cmd"
       continue
     fi
@@ -451,7 +445,7 @@ cmd_upgrade() {
     "gc start, gc bd or gc doctor names the migration step (/$GATE_MIGRATION_GUIDANCE_REGEX/)" \
     bash -c "grep -Eiq -- '$GATE_MIGRATION_GUIDANCE_REGEX' '$start_log' '$read_log' '$doctor_log'"
   # WI-4: gc start exits 1 with its refusal line, after one row per scope
-  # (label, path, schema transition, the exact per-mode command).
+  # (label, path, schema transition, a command that names the scope's store).
   check "premigration-start-refuses" required \
     "gc start exits 1 (got $(grep -Eo '\[exit [0-9]+\]' "$start_log" | tail -1)) with \`$GATE_START_REFUSAL\`" \
     bash -c "grep -q '^\[exit 1\]\$' '$start_log' && grep -Fq -- '$GATE_START_REFUSAL' '$start_log'"
@@ -484,7 +478,7 @@ cmd_upgrade() {
   gc_stop_all "$CITY"
   expect_ok "backup-city-and-rig" required tar -C "$GATE_ROOT/w-$GATE_CELL" -czf "$backup" city gaterig
   expect_ok "verify-backup" required bash -c "tar -tzf '$backup' | grep -q 'city/.beads/metadata.json' && tar -tzf '$backup' | grep -q 'gaterig/.beads/metadata.json'"
-  migrate_scopes
+  migrate_scopes "$PREMIGRATION_START_LOG"
   start_city p3 required
   verify_manifest_after_migration p3 required
   observe_readers p3 required
@@ -626,13 +620,13 @@ cmd_upgrade_managed() {
   gc supervisor stop --wait >/dev/null 2>&1 || true
   expect_refused "gc-start-premigration" required "$GATE_START_REFUSAL" gc start "$CITY"
   local start_log="$STEP_LOG"
-  guidance_rows "premigration-guidance-routes-through-gc-bd" "$start_log"
+  guidance_rows "premigration-guidance-routes-through-gc-bd" "$start_log" --via-gc
   gc_stop_all "$CITY"
 
   # Phase 3: gc's steps 1 and 2 as printed (the rig's database lives in the
   # city's data dir on gc's managed server, so step 2 copies the city's only),
-  # then `gc bd migrate schema` / `gc bd --rig <name> migrate schema` from the
-  # city, with the city stopped.
+  # then the `gc bd --city <city> [--rig <name>] migrate schema` commands gc
+  # printed, from the city, with the city stopped.
   check "guidance-backs-up-rig-inside-city-copy" required \
     "step 2 says rig $RIG_NAME's database is inside the city copy and copies no $RIG/.beads/dolt" \
     bash -c "grep -Fq \"(rig $RIG_NAME's database is inside the city copy\" '$start_log' && ! grep -Fq 'cp -a $RIG/.beads/dolt' '$start_log'"
@@ -641,12 +635,7 @@ cmd_upgrade_managed() {
   gc_stop_all "$CITY"
   local backup="$GATE_ROOT/backup-$GATE_CELL.tgz"
   expect_ok "backup-city-and-rig" required tar -C "$GATE_ROOT/w-$GATE_CELL" -czf "$backup" city gaterig
-  local city_cmd rig_cmd
-  city_cmd="$(migrate_cmd_for city "" "$CITY")"
-  rig_cmd="$(migrate_cmd_for rig "$RIG_NAME" "$RIG")"
-  check "migrate-goes-through-gc-bd" required "city: $city_cmd; rig: $rig_cmd" \
-    test "$city_cmd" = "cd $CITY && gc bd migrate schema" -a "$rig_cmd" = "cd $CITY && gc bd --rig $RIG_NAME migrate schema"
-  migrate_scopes
+  migrate_scopes "$start_log" --via-gc
   gc_stop_all "$CITY"
   start_city p3 required
   verify_manifest_after_migration p3 required
@@ -695,23 +684,33 @@ verify_manifest_after_migration() { # SUFFIX KIND
   expect_ok "mail-send-$sfx" "$kind" gcity mail send --to human -s "gate-mail-post-migration" -m "after migrate"
 }
 
-# migrate_scopes: GATE_MIGRATE_CMD, when set, is the hotfix's own migration
-# command (run in the city, e.g. "gc beads migrate --all --yes"). Otherwise
-# each scope runs the command WI-4's guidance prints for its mode
-# (migrate_cmd_for): `bd migrate schema` in a proxied/split/embedded scope,
-# `gc bd [--rig <name>] migrate schema` from the city for gc-managed Dolt.
-# Bare `bd migrate` is refused in proxied mode and not needed: `bd migrate
-# schema` records bd's version (verified in beads v1.4.0-rc.4).
+# migrate_scopes START_LOG [--via-gc]: GATE_MIGRATE_CMD, when set, is the
+# hotfix's own migration command, run in the city. Otherwise each scope runs
+# the command gc printed in its row of START_LOG, exactly as printed, so the
+# gate migrates with the text an operator runs.
 migrate_scopes() {
+  local log="$1"
+  shift
   if [[ -n "${GATE_MIGRATE_CMD:-}" ]]; then
     expect_ok "migrate-via-gc" required bash -c "cd '$CITY' && $GATE_MIGRATE_CMD"
     return
   fi
-  local cmd
-  cmd="$(migrate_cmd_for city "" "$CITY")"
-  expect_ok "migrate-schema-city" required bash -c "$cmd"
-  cmd="$(migrate_cmd_for rig "$RIG_NAME" "$RIG")"
-  expect_ok "migrate-schema-rig-$RIG_NAME" required bash -c "$cmd"
+  migrate_scope "migrate-schema-city" "$log" "city:$CITY" "$@"
+  migrate_scope "migrate-schema-rig-$RIG_NAME" "$log" "rig:$RIG_NAME:$RIG" "$@"
+}
+
+# migrate_scope NAME START_LOG SCOPE [--via-gc]: run the command of SCOPE's row
+# (migration_guidance.py command). A row the judge rejects is not run: the
+# step fails with the judge's reason.
+migrate_scope() {
+  local name="$1" log="$2" scope="$3" cmd
+  shift 3
+  if ! cmd="$(python3 "$GATE_GUIDANCE" command --log "$log" --city "$CITY" --scope "$scope" \
+    "${GATE_FORCE_ARGS[@]}" "$@" 2>&1)"; then
+    check "$name" required "gc printed no command that migrates exactly $scope: $cmd" false
+    return
+  fi
+  expect_ok "$name" required bash -c "$cmd"
 }
 
 # supervisor_retries_pending SUFFIX: WI-4's supervisor class. A registered
