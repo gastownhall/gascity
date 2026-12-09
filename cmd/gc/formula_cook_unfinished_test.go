@@ -5,40 +5,8 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 )
-
-// fenceCookChainAsKilledClient rewrites a live bead into the state
-// molecule.Instantiate leaves before its activation loop reaches it.
-func fenceCookChainAsKilledClient(t *testing.T, store beads.Store, id string) {
-	t.Helper()
-	b, err := store.Get(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	meta := map[string]string{beadmeta.InstantiatingMetadataKey: "true"}
-	update := beads.UpdateOpts{Metadata: meta}
-	if !beads.IsReadyExcludedBead(b) {
-		typ := b.Type
-		if typ == "" {
-			typ = "task"
-		}
-		meta[beadmeta.DeferredTypeMetadataKey] = typ
-		gate := "gate"
-		update.Type = &gate
-	}
-	if b.Assignee != "" {
-		meta[beadmeta.DeferredAssigneeMetadataKey] = b.Assignee
-		empty := ""
-		update.Assignee = &empty
-	}
-	if v := b.Metadata[beadmeta.RoutedToMetadataKey]; v != "" {
-		meta[beadmeta.DeferredRoutedToMetadataKey] = v
-		meta[beadmeta.RoutedToMetadataKey] = ""
-	}
-	if err := store.Update(id, update); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func cookChainMembers(t *testing.T, store beads.Store, rootID string) []beads.Bead {
 	t.Helper()
@@ -86,10 +54,10 @@ func TestFormulaCookAttachNeverWiresToUnfinishedChain(t *testing.T) {
 			first := cookFormula(t, "graph-work", "--attach", target.ID)
 			members := cookChainMembers(t, work, first.RootID)
 			if tc.fenceRoot {
-				fenceCookChainAsKilledClient(t, work, first.RootID)
+				beadstest.FenceAsUnfinishedInstantiation(t, work, first.RootID)
 			}
 			for _, m := range members {
-				fenceCookChainAsKilledClient(t, work, m.ID)
+				beadstest.FenceAsUnfinishedInstantiation(t, work, m.ID)
 			}
 
 			second := cookFormula(t, "graph-work", "--attach", target.ID)
