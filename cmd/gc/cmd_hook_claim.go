@@ -2394,7 +2394,8 @@ func hookRetireIfInputSettled(candidate beads.Bead, opts hookClaimOptions, ops h
 // input convoy, or a convoy with no resolvable members, is never complete. For
 // a live graph.v2 root, input that prove proves absent — the convoy itself, or
 // every member it tracks — is purged. A root whose gc.input_lifecycle is graph
-// owns its input's settlement, so its input is pending whatever its state.
+// owns its input's settlement, so its input is pending whatever its state; an
+// unknown gc.input_lifecycle is an error naming the root and the value.
 func workflowInputDone(ctx context.Context, store beads.WorkStore, candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
 	return workflowInputDoneAcross(ctx, store, store, candidate, identityCandidates, prove)
 }
@@ -2436,9 +2437,14 @@ func workflowInputDoneAcross(ctx context.Context, graph beads.Store, work beads.
 	pending := workflowInputVerdict{RootID: rootID, State: workflowInputPending}
 	// The root's input lifecycle decides whether input state can retire the
 	// workflow at all: graph-owned input is settled by the workflow's own
-	// steps, so its remaining obligations run after the input is terminal.
-	if strings.TrimSpace(root.Metadata[beadmeta.InputLifecycleMetadataKey]) == beadmeta.InputLifecycleGraph {
+	// steps, so its remaining obligations run after the input is terminal. An
+	// unknown value fails closed so a typo never retires real work.
+	switch lifecycle := strings.TrimSpace(root.Metadata[beadmeta.InputLifecycleMetadataKey]); lifecycle {
+	case beadmeta.InputLifecycleGraph:
 		return pending, nil
+	case "", beadmeta.InputLifecycleExternal:
+	default:
+		return pending, fmt.Errorf("workflow root %s has unknown %s %q (want %s or %s)", rootID, beadmeta.InputLifecycleMetadataKey, lifecycle, beadmeta.InputLifecycleExternal, beadmeta.InputLifecycleGraph)
 	}
 	convoyID := strings.TrimSpace(root.Metadata[beadmeta.InputConvoyIDMetadataKey])
 	if convoyID == "" {

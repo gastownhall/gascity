@@ -249,3 +249,22 @@ func TestClassRoutedHookInputLifecyclePolicyComesFromTheAuthoritativeRoot(t *tes
 		})
 	}
 }
+
+// TestHookClaimKeepsCandidateOnUnknownInputLifecycle: a root whose stored
+// gc.input_lifecycle is not a known value fails closed for retirement — a
+// typo never retires real work. The check errors naming the root and the
+// value, the graph stays open, and the otherwise eligible candidate is kept.
+func TestHookClaimKeepsCandidateOnUnknownInputLifecycle(t *testing.T) {
+	store, root, step := seedDoneWorkflow(t, "closed")
+	stampInputLifecycle(t, store, root.ID, "bogus")
+
+	kept, stderr := retireOverStore(store, step)
+
+	assertKept(t, kept, step.ID, stderr)
+	assertStillOpen(t, store, root.ID, step.ID)
+	for _, want := range []string{root.ID, `"bogus"`, beadmeta.InputLifecycleMetadataKey} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr %q does not contain %q", stderr, want)
+		}
+	}
+}
