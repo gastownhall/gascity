@@ -282,6 +282,8 @@ go_darwin_check_test(
         "//internal/readywork:readywork_test",
         "//internal/reconcilekey:reconcilekey",
         "//internal/reconcilekey:reconcilekey_test",
+        "//internal/redstreak:redstreak",
+        "//internal/redstreak:redstreak_test",
         "//internal/reliability:reliability",
         "//internal/reliability:reliability_test",
         "//internal/remotesource:remotesource",
