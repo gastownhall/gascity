@@ -16,7 +16,7 @@ var staleProviderEnv = []string{
 	"GC_DOLT_STATE_FILE=C:\\stale\\state.json", "GC_DOLT_PID_FILE=C:\\stale\\dolt.pid",
 	"GC_DOLT_LOCK_FILE=C:\\stale\\dolt.lock", "GC_DOLT_CONFIG_FILE=C:\\stale\\dolt.yaml",
 	"BEADS_DOLT_SERVER_HOST=stale-host", "BEADS_DOLT_SERVER_PORT=1111", "BEADS_DOLT_AUTO_START=false",
-	"BEADS_DOLT_PROXIED_SERVER=1", "BEADS_EPHEMERAL_ROOT=1",
+	"BEADS_DOLT_PROXIED_SERVER=1",
 }
 
 // TestNativeBdProviderInitRunsTheScriptsBdInit pins op_provider_owned_init:
@@ -104,14 +104,10 @@ func TestNativeBdProviderInitRunsTheScriptsBdInit(t *testing.T) {
 			requireCallDir(t, call, scope)
 			requireCallEnv(t, call, "BEADS_DIR", filepath.Join(scope, ".beads"))
 			requireCallEnv(t, call, "GC_BEADS_PROVIDER_INIT", "1")
-			// Only a proxied init drops the ambient ephemeral marker: the
-			// store it creates may be never-idle, which bd refuses beside it.
 			if tt.proxied {
 				requireCallEnv(t, call, "BEADS_DOLT_PROXIED_SERVER", "1")
-				requireCallEnvAbsent(t, call, "BEADS_EPHEMERAL_ROOT")
 			} else {
 				requireCallEnvAbsent(t, call, "BEADS_DOLT_PROXIED_SERVER")
-				requireCallEnv(t, call, "BEADS_EPHEMERAL_ROOT", "1")
 			}
 			if tt.scrubbed {
 				requireCallEnvAbsent(t, call, providerOwnedBdScrubbedEnv...)

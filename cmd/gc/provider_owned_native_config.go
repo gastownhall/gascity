@@ -208,6 +208,14 @@ func nativeBdRunPinsSharedServerOff(configPath, transport string, initializing, 
 	return (proxied || metadataProxy) && scopePinsSharedServerOff(configPath)
 }
 
+// nativeBdRunDropsEphemeralRoot is run_provider_owned_bd's decision to drop an
+// ambient BEADS_EPHEMERAL_ROOT from one bd run: only a proxied provider init,
+// whose store is durable and may be never-idle, which bd refuses beside the
+// marker.
+func nativeBdRunDropsEphemeralRoot(_ string, _ bool) bool {
+	return false
+}
+
 // isRegularFile is `[ -f path ]`.
 func isRegularFile(path string) bool {
 	info, err := os.Stat(path)

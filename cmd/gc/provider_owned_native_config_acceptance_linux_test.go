@@ -363,3 +363,43 @@ func nativeConfigPinHarness(t *testing.T) string {
 	nativeConfigWrite(t, path, "#!/bin/sh\nset -u\n"+extractShellFunction(t, script, "scope_pins_shared_server_off")+"\n")
 	return path
 }
+
+// run_provider_owned_bd hands bd a durable store, so it drops an ambient
+// BEADS_EPHEMERAL_ROOT=1 on a proxied provider init (bd refuses the marker
+// beside a never-idle timeout) and on no other run. The Windows twin applies
+// nativeBdRunDropsEphemeralRoot; the script is the oracle on every
+// transport/init pair.
+func TestNativeBdRunDropsEphemeralRootLikeTheScript(t *testing.T) {
+	for _, row := range []struct {
+		transport string
+		init      bool
+	}{
+		{"proxied", true}, {"proxied", false}, {"direct", true}, {"direct", false},
+	} {
+		t.Run(fmt.Sprintf("%s/init=%v", row.transport, row.init), func(t *testing.T) {
+			scope := t.TempDir()
+			bin, logPath := writeMarkerRecordingBd(t, t.TempDir())
+			env := providerOwnedScriptEnv(scope, scope, bin)
+			for _, key := range []string{"GC_BIN", "GC_BEADS_PROVIDER_INIT", "GC_BEADS_TRANSPORT", "BEADS_DOLT_PROXIED_SERVER", "BEADS_EPHEMERAL_ROOT"} {
+				env = removeEnvKey(env, key)
+			}
+			env = append(env, "GC_BIN=", "GC_BEADS_TRANSPORT="+row.transport, "BEADS_EPHEMERAL_ROOT=1")
+			if row.init {
+				env = append(env, "GC_BEADS_PROVIDER_INIT=1")
+			}
+			out, err := runProviderOwnedScriptOp(t, env, "health")
+			if err != nil {
+				t.Fatalf("script health: %v\n%s", err, out)
+			}
+			data, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatalf("script ran no bd: %v\n%s", err, out)
+			}
+			marker, _, _ := strings.Cut(strings.SplitN(string(data), "\n", 2)[0], "\t")
+			scriptDrops := marker != "1"
+			if got := nativeBdRunDropsEphemeralRoot(row.transport, row.init); got != scriptDrops {
+				t.Errorf("Go drops the marker=%v; script drops it=%v (bd saw %q)", got, scriptDrops, marker)
+			}
+		})
+	}
+}
