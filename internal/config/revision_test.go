@@ -912,3 +912,125 @@ name = "frontend"
 		t.Fatalf("revision unchanged (%q) after .gc/site.toml bound rig frontend to %q; reload would skip the rig's bead lifecycle", after, rigDir)
 	}
 }
+
+// Revision must hash the site-binding bytes the loader actually applied, not
+// the file's current bytes. A revision computed from a re-read can pair a
+// post-edit file with the pre-edit config it never loaded, letting the runtime
+// adopt a revision that already matches disk while its config lacks the
+// binding — the same lost-edit shape TestRevision_EditDuringLoadIsNotStamped-
+// WithNewRevision guards for convention agents.
+func TestRevision_HashesSiteBindingBytesTheLoaderApplied(t *testing.T) {
+	dir := t.TempDir()
+	cityPath := filepath.Join(dir, "city.toml")
+	rigDirA := filepath.Join(dir, "repos", "a")
+	rigDirB := filepath.Join(dir, "repos", "b")
+	for _, rigDir := range []string{rigDirA, rigDirB} {
+		if err := os.MkdirAll(rigDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, dir, "city.toml", "[workspace]\nname = \"test\"\n\n[[rigs]]\nname = \"frontend\"\n")
+
+	writeFile(t, dir, filepath.Join(".gc", "site.toml"), "[[rig]]\nname = \"frontend\"\npath = \""+rigDirA+"\"\n")
+	cfgA, provA, err := LoadWithIncludes(fsys.OSFS{}, cityPath)
+	if err != nil {
+		t.Fatalf("load with binding A: %v", err)
+	}
+	revA := Revision(fsys.OSFS{}, provA, cfgA, dir)
+
+	_, provA2, err := LoadWithIncludes(fsys.OSFS{}, cityPath)
+	if err != nil {
+		t.Fatalf("second load with binding A: %v", err)
+	}
+
+	writeFile(t, dir, filepath.Join(".gc", "site.toml"), "[[rig]]\nname = \"frontend\"\npath = \""+rigDirB+"\"\n")
+
+	if got := Revision(fsys.OSFS{}, provA2, cfgA, dir); got != revA {
+		t.Fatalf("revision of a load that applied binding A changed after the file was rewritten to binding B (%q != %q); the runtime could adopt a revision whose config lacks the binding it hashes", got, revA)
+	}
+
+	cfgB, provB, err := LoadWithIncludes(fsys.OSFS{}, cityPath)
+	if err != nil {
+		t.Fatalf("load with binding B: %v", err)
+	}
+	if got := Revision(fsys.OSFS{}, provB, cfgB, dir); got == revA {
+		t.Fatalf("revision of a fresh load of binding B equals the revision of binding A (%q)", got)
+	}
+}
+
+// TestRevision_SiteBindingInputs pins which changes to .gc/site.toml (and
+// only those) move the revision.
+func TestRevision_SiteBindingInputs(t *testing.T) {
+	rigA := filepath.Join(t.TempDir(), "a")
+	rigB := filepath.Join(t.TempDir(), "b")
+	for _, rigDir := range []string{rigA, rigB} {
+		if err := os.MkdirAll(rigDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bindA := "[[rig]]\nname = \"frontend\"\npath = \"" + rigA + "\"\n"
+	bindB := "[[rig]]\nname = \"frontend\"\npath = \"" + rigB + "\"\n"
+	bindAPrefix := "workspace_prefix = \"pp\"\n\n" + bindA
+
+	cases := []struct {
+		name string
+		// site.toml content for each load; "" means the file is absent.
+		first, second string
+		// unrelatedBetween writes an unrelated .gc file between the loads.
+		unrelatedBetween bool
+		secondSkipSnap   bool
+		secondHandBuilt  bool
+		wantChanged      bool
+	}{
+		{name: "rebind to another path", first: bindA, second: bindB, wantChanged: true},
+		{name: "remove the binding", first: bindA, second: "", wantChanged: true},
+		{name: "workspace prefix only", first: bindA, second: bindAPrefix, wantChanged: true},
+		{name: "identical bytes", first: bindA, second: bindA},
+		{name: "unrelated .gc file changes", first: bindA, second: bindA, unrelatedBetween: true},
+		{name: "no site.toml on either load"},
+		{name: "skip snapshot same value", first: bindA, second: bindA, secondSkipSnap: true},
+		{name: "hand-built provenance falls back to the file", first: bindA, second: bindA, secondHandBuilt: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cityPath := filepath.Join(dir, "city.toml")
+			writeFile(t, dir, "city.toml", "[workspace]\nname = \"test\"\n\n[[rigs]]\nname = \"frontend\"\n")
+			sitePath := filepath.Join(dir, ".gc", "site.toml")
+			writeSite := func(content string) {
+				if content == "" {
+					if err := os.Remove(sitePath); err != nil && !os.IsNotExist(err) {
+						t.Fatalf("remove site binding: %v", err)
+					}
+					return
+				}
+				writeFile(t, dir, filepath.Join(".gc", "site.toml"), content)
+			}
+			rev := func(skipSnapshot, handBuilt bool) string {
+				if handBuilt {
+					return Revision(fsys.OSFS{}, &Provenance{Sources: []string{cityPath}}, &City{}, dir)
+				}
+				cfg, prov, err := LoadWithIncludesOptions(fsys.OSFS{}, cityPath, LoadOptions{SkipRevisionSnapshot: skipSnapshot})
+				if err != nil {
+					t.Fatalf("load: %v", err)
+				}
+				return Revision(fsys.OSFS{}, prov, cfg, dir)
+			}
+
+			writeSite(tc.first)
+			first := rev(false, false)
+			if tc.unrelatedBetween {
+				writeFile(t, dir, filepath.Join(".gc", "other.toml"), "note = true\n")
+			}
+			writeSite(tc.second)
+			second := rev(tc.secondSkipSnap, tc.secondHandBuilt)
+
+			if tc.wantChanged && first == second {
+				t.Fatalf("revision unchanged (%q); want a change for %q", first, tc.name)
+			}
+			if !tc.wantChanged && first != second {
+				t.Fatalf("revision changed across %q: %q -> %q", tc.name, first, second)
+			}
+		})
+	}
+}

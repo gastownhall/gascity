@@ -55,10 +55,18 @@ func Revision(fs fsys.FS, prov *Provenance, cfg *City, cityRoot string) string {
 	// artifact: a binding written after the load that first saw the rig's
 	// declaration must change the revision, or every later reload reports
 	// "no config changes" and never runs the rig's bead lifecycle
-	// (gastownhall/gascity#9053). A missing file contributes nothing, so
-	// revisions of cities without a site binding do not change.
-	if data, err := fs.ReadFile(SiteBindingPath(cityRoot)); err == nil {
-		writeRevisionBytes(h, "site-binding:"+SiteBindingPath(cityRoot), data)
+	// (gastownhall/gascity#9053). Hash the bytes the loader applied,
+	// recorded on Provenance; a Provenance not built by the loader falls
+	// back to reading the file (the packs.lock pattern). A missing file
+	// contributes nothing, so revisions of cities without a site binding do
+	// not change.
+	sitePath := SiteBindingPath(cityRoot)
+	if prov.siteBinding != nil {
+		if prov.siteBinding.exists {
+			writeRevisionBytes(h, "site-binding:"+sitePath, prov.siteBinding.data)
+		}
+	} else if data, err := fs.ReadFile(sitePath); err == nil {
+		writeRevisionBytes(h, "site-binding:"+sitePath, data)
 	}
 
 	// Hash rig pack directory contents (all pack sources).

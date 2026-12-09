@@ -176,21 +176,40 @@ type RigSiteBinding struct {
 	Path string `toml:"path,omitempty"`
 }
 
-// LoadSiteBinding reads .gc/site.toml. Missing files return an empty binding.
-func LoadSiteBinding(fs fsys.FS, cityRoot string) (*SiteBinding, error) {
+// siteBindingInput records the exact .gc/site.toml bytes a load applied:
+// data when the file existed, exists=false when it was missing. It is the
+// revision input for the site binding — Revision hashes these bytes instead
+// of re-reading the file, so a write landing between the load and the hash
+// cannot pair post-edit bytes with the pre-edit config the loader produced.
+type siteBindingInput struct {
+	data   []byte
+	exists bool
+}
+
+// readSiteBinding reads .gc/site.toml once, returning both the decoded
+// binding and the bytes it was decoded from, so one read serves both the
+// apply and the revision record. A missing file returns an empty binding and
+// exists=false.
+func readSiteBinding(fs fsys.FS, cityRoot string) (*SiteBinding, siteBindingInput, error) {
 	path := SiteBindingPath(cityRoot)
 	data, err := fs.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return &SiteBinding{}, nil
+			return &SiteBinding{}, siteBindingInput{}, nil
 		}
-		return nil, fmt.Errorf("loading site binding %q: %w", path, err)
+		return nil, siteBindingInput{}, fmt.Errorf("loading site binding %q: %w", path, err)
 	}
 	var binding SiteBinding
 	if _, err := toml.Decode(string(data), &binding); err != nil {
-		return nil, fmt.Errorf("parsing site binding %q: %w", path, err)
+		return nil, siteBindingInput{}, fmt.Errorf("parsing site binding %q: %w", path, err)
 	}
-	return &binding, nil
+	return &binding, siteBindingInput{data: append([]byte(nil), data...), exists: true}, nil
+}
+
+// LoadSiteBinding reads .gc/site.toml. Missing files return an empty binding.
+func LoadSiteBinding(fs fsys.FS, cityRoot string) (*SiteBinding, error) {
+	binding, _, err := readSiteBinding(fs, cityRoot)
+	return binding, err
 }
 
 // ProjectRigSiteBinding returns site-binding TOML with rig updated to binding.
@@ -237,23 +256,27 @@ func ProjectRigSiteBinding(data []byte, binding RigSiteBinding) ([]byte, error) 
 // precedence, but legacy city.toml rig paths still flow through as a
 // compatibility fallback until users migrate them into .gc/site.toml.
 func ApplySiteBindings(fs fsys.FS, cityRoot string, cfg *City) ([]string, error) {
-	return applySiteBindings(fs, cityRoot, cfg, false)
+	warnings, _, err := applySiteBindings(fs, cityRoot, cfg, false)
+	return warnings, err
 }
 
 // ApplySiteBindingsForEdit overlays .gc/site.toml for config-edit flows but
 // retains raw city.toml paths as a fallback so edit commands can migrate them
 // into .gc/site.toml on write.
 func ApplySiteBindingsForEdit(fs fsys.FS, cityRoot string, cfg *City) ([]string, error) {
-	return applySiteBindings(fs, cityRoot, cfg, true)
+	warnings, _, err := applySiteBindings(fs, cityRoot, cfg, true)
+	return warnings, err
 }
 
-func applySiteBindings(fs fsys.FS, cityRoot string, cfg *City, keepLegacy bool) ([]string, error) {
+// applySiteBindings also returns the site-binding bytes it applied, for the
+// loader to record on Provenance as a revision input.
+func applySiteBindings(fs fsys.FS, cityRoot string, cfg *City, keepLegacy bool) ([]string, siteBindingInput, error) {
 	if cfg == nil {
-		return nil, nil
+		return nil, siteBindingInput{}, nil
 	}
-	binding, err := LoadSiteBinding(fs, cityRoot)
+	binding, input, err := readSiteBinding(fs, cityRoot)
 	if err != nil {
-		return nil, err
+		return nil, siteBindingInput{}, err
 	}
 	applyWorkspaceIdentityBinding(cityRoot, binding, cfg)
 	paths := make(map[string]string, len(binding.Rigs))
@@ -300,7 +323,7 @@ func applySiteBindings(fs fsys.FS, cityRoot string, cfg *City, keepLegacy bool) 
 		warnings = append(warnings, nonPersistentRigPathWarnings(fs, cityRoot, cfg.Rigs)...)
 	}
 	sort.Strings(warnings)
-	return warnings, nil
+	return warnings, input, nil
 }
 
 // ResolveWorkspaceIdentity applies workspace identity from site binding when
