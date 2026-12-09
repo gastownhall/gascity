@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -137,11 +138,17 @@ func scanAccountDatabase(r io.Reader, minFields int, entry func([]string) error)
 	return scanner.Err()
 }
 
-// parseAccountID parses a uid or gid field: decimal digits only.
+// parseAccountID parses a uid or gid field: decimal digits only, at most
+// math.MaxUint32 (uid_t and gid_t are 32-bit). strconv.Atoi yields an int
+// directly, so an id is never narrowed: one that does not fit int (above
+// math.MaxInt32 on a 32-bit platform) is an error, not a wrapped value.
 func parseAccountID(field string) (int, error) {
-	id, err := strconv.ParseUint(field, 10, 32)
-	if err != nil {
+	if field == "" || strings.Trim(field, "0123456789") != "" {
 		return 0, fmt.Errorf("%q is not a decimal id", field)
 	}
-	return int(id), nil
+	id, err := strconv.Atoi(field)
+	if err != nil || int64(id) > math.MaxUint32 {
+		return 0, fmt.Errorf("%q is not a decimal id", field)
+	}
+	return id, nil
 }
