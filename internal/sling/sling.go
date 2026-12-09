@@ -1709,20 +1709,12 @@ func closeFailedGraphV2Roots(store beads.GraphStore, recipe *formula.Recipe) err
 	return closeFailedGraphV2RootsByKey(beads.GraphMolecule(store), key)
 }
 
+// closeFailedGraphV2RootsByKey recovers every graph.v2 root under the key
+// before the same-key lookup adopts one: failed roots are closed as before,
+// and a chain left fenced by a client killed mid-instantiation is retired or
+// left for the lookup to refuse (#6179, molecule.RecoverKeyedRoots).
 func closeFailedGraphV2RootsByKey(store beads.MoleculeTarget, key string) error {
-	matches, err := sourceworkflow.KeyedRoots(store, beadmeta.Graphv2RootKeyMetadataKey, key, beads.WithBothTiers)
-	if err != nil {
-		return fmt.Errorf("looking up failed formulas v2 roots for key %s: %w", key, err)
-	}
-	for _, root := range matches {
-		if root.Status == "closed" || root.Metadata[beadmeta.MoleculeFailedMetadataKey] != "true" {
-			continue
-		}
-		if _, err := sourceworkflow.CloseWorkflowSubtree(store, root.ID); err != nil {
-			return fmt.Errorf("closing failed formulas v2 root %s: %w", root.ID, err)
-		}
-	}
-	return nil
+	return molecule.RecoverKeyedRoots(store, beadmeta.Graphv2RootKeyMetadataKey, key, beads.WithBothTiers)
 }
 
 func stampGraphV2RootMetadata(recipe *formula.Recipe, formulaName string, vars map[string]string, scopeKind, scopeRef string) {
@@ -1772,6 +1764,19 @@ func existingGraphV2Root(store beads.GraphStore, recipe *formula.Recipe) (*molec
 	}
 	if len(matches) > 1 {
 		return nil, fmt.Errorf("formulas v2 root key %s has multiple live roots: %s, %s", key, matches[0].ID, matches[1].ID)
+	}
+	// Last-line refusal (#6179): a chain still carrying the instantiation
+	// fence without molecule_failed is not a live workflow. The launch path
+	// recovers it (retire or resume) before this lookup runs under the same
+	// lock, so reaching here with a fence means the pass did not run — refuse
+	// rather than adopt, so the caller never treats the dead chain as the
+	// idempotent hit.
+	unfinished, err := molecule.FindUnfinishedInstantiation(beads.GraphMolecule(store), matches[0])
+	if err != nil {
+		return nil, fmt.Errorf("checking formulas v2 root key %s for an unfinished instantiation: %w", key, err)
+	}
+	if unfinished != nil {
+		return nil, fmt.Errorf("formulas v2 root key %s: root %s is mid-instantiation (fenced beads, no molecule_failed); run the recovery pass and retry", key, matches[0].ID)
 	}
 	return &molecule.Result{
 		RootID:        matches[0].ID,

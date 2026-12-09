@@ -101,6 +101,169 @@ func TestDoSlingBatchRefusesAControllerOwnedChild(t *testing.T) {
 	}
 }
 
+// fenceUnfinishedBead re-creates on a live bead the state a client killed
+// mid-instantiation leaves (#6179): open, gc.instantiating=true, type and
+// routing moved under the gc.deferred_* keys, exactly as fenceGraphWorkflowBead
+// writes them pre-Create. The bead's healthy values are returned so a test can
+// assert a resume restored them.
+func fenceUnfinishedBead(t *testing.T, store beads.Store, id string) {
+	t.Helper()
+	b, err := store.Get(id)
+	if err != nil {
+		t.Fatalf("reading %s to fence: %v", id, err)
+	}
+	meta := map[string]string{
+		beadmeta.InstantiatingMetadataKey: "true",
+		beadmeta.DeferredTypeMetadataKey:  b.Type,
+	}
+	if routed := b.Metadata[beadmeta.RoutedToMetadataKey]; routed != "" {
+		meta[beadmeta.DeferredRoutedToMetadataKey] = routed
+		meta[beadmeta.RoutedToMetadataKey] = ""
+	}
+	if routed := b.Metadata[beadmeta.ExecutionRoutedToMetadataKey]; routed != "" {
+		meta[beadmeta.DeferredExecutionRoutedToMetadataKey] = routed
+		meta[beadmeta.ExecutionRoutedToMetadataKey] = ""
+	}
+	empty := ""
+	gate := "gate"
+	update := beads.UpdateOpts{Type: &gate, Metadata: meta}
+	if b.Assignee != "" {
+		meta[beadmeta.DeferredAssigneeMetadataKey] = b.Assignee
+		update.Assignee = &empty
+	}
+	if err := store.Update(id, update); err != nil {
+		t.Fatalf("fencing %s: %v", id, err)
+	}
+}
+
+// unfinishedChainFixture returns a store holding one graph.v2 workflow chain
+// under key k in the shape a client killed mid-instantiation leaves (#6179).
+// rootFenced names whether the root itself is still fenced (killed before the
+// activation loop) or already activated over a fenced step (killed inside it).
+func unfinishedChainFixture(t *testing.T, key string, rootFenced bool) (store *beads.MemStore, root, step beads.Bead) {
+	t.Helper()
+	store = beads.NewMemStore()
+	rootMeta := map[string]string{
+		beadmeta.Graphv2RootKeyMetadataKey:  key,
+		beadmeta.KindMetadataKey:            beadmeta.KindWorkflow,
+		beadmeta.FormulaContractMetadataKey: beadmeta.FormulaContractGraphV2,
+	}
+	root, err := store.Create(beads.Bead{Title: "root", Type: "task", Metadata: rootMeta})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step, err = store.Create(beads.Bead{Title: "step", Type: "task", Metadata: map[string]string{
+		beadmeta.RootBeadIDMetadataKey: root.ID,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fenceUnfinishedBead(t, store, step.ID)
+	if rootFenced {
+		fenceUnfinishedBead(t, store, root.ID)
+	}
+	return store, root, step
+}
+
+// TestExistingGraphV2RootRefusesAnUnfinishedChain (#6179): a chain left fenced by a
+// client killed mid-instantiation (gc.instantiating=true, never
+// molecule_failed) is not a live workflow, so the same-key idempotent lookup
+// must not adopt it — whether the root itself is still fenced or the root was
+// activated over a step that is still fenced.
+func TestExistingGraphV2RootRefusesAnUnfinishedChain(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		rootFenced bool
+	}{
+		{name: "whole chain fenced", rootFenced: true},
+		{name: "root activated over fenced step", rootFenced: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, _, step := unfinishedChainFixture(t, "k", tc.rootFenced)
+			recipe := &formula.Recipe{Steps: []formula.RecipeStep{{ID: "root", Metadata: map[string]string{beadmeta.Graphv2RootKeyMetadataKey: "k"}}}}
+			got, err := existingGraphV2Root(beadstest.Graph(store), recipe)
+			if err == nil && got != nil {
+				t.Fatalf("same-key launch adopted root %s as the live workflow while bead %s of that chain is still fenced (gc.instantiating=true, no molecule_failed)", got.RootID, step.ID)
+			}
+		})
+	}
+}
+
+// TestSlingLaunchRetiresAFencedRootAndMintsAFreshChain (#6179, AC-1): a root
+// left fenced by a client killed mid-instantiation is abandoned, not live
+// work: launching the same key again retires it (molecule_failed,
+// instantiation_abandoned, subtree closed) and instantiates a fresh chain that
+// is the only open root under the key.
+func TestSlingLaunchRetiresAFencedRootAndMintsAFreshChain(t *testing.T) {
+	formulaDir := t.TempDir()
+	writeGraphV2ConvoyFormula(t, formulaDir)
+	cfg := graphV2SlingTestConfig(t, formulaDir)
+	deps, work, graph := splitSlingDeps(t, cfg)
+	deps.CityPath = t.TempDir()
+
+	convoy, err := work.Create(beads.Bead{Title: "input", Type: "convoy"})
+	if err != nil {
+		t.Fatalf("creating the input convoy: %v", err)
+	}
+	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
+	first, err := DoSling(SlingOpts{Target: a, BeadOrFormula: convoy.ID, OnFormula: "graph-work"}, deps, deps.Store)
+	if err != nil {
+		t.Fatalf("first launch: %v", err)
+	}
+	if first.WorkflowID == "" {
+		t.Fatal("the first launch started no workflow; there is nothing to abandon")
+	}
+	// Kill-mid-instantiation shape: the root itself never activated.
+	fenceUnfinishedBead(t, graph, first.WorkflowID)
+	step, err := graph.ListByMetadata(map[string]string{beadmeta.RootBeadIDMetadataKey: first.WorkflowID}, 0)
+	if err != nil || len(step) == 0 {
+		t.Fatalf("listing the chain's steps: %v (%d)", err, len(step))
+	}
+	for _, s := range step {
+		fenceUnfinishedBead(t, graph, s.ID)
+	}
+
+	second, err := DoSling(SlingOpts{Target: a, BeadOrFormula: convoy.ID, OnFormula: "graph-work"}, deps, deps.Store)
+	if err != nil {
+		t.Fatalf("relaunch over the abandoned chain: %v", err)
+	}
+	if second.WorkflowID == "" || second.WorkflowID == first.WorkflowID {
+		t.Fatalf("relaunch returned workflow %q, want a fresh root beside the retired %s", second.WorkflowID, first.WorkflowID)
+	}
+	retired, err := graph.Get(first.WorkflowID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retired.Status != "closed" {
+		t.Errorf("abandoned root %s status = %q, want closed", retired.ID, retired.Status)
+	}
+	if got := retired.Metadata[beadmeta.MoleculeFailedMetadataKey]; got != "true" {
+		t.Errorf("abandoned root molecule_failed = %q, want true", got)
+	}
+	if got := retired.Metadata[beadmeta.FailureReasonMetadataKey]; got != "instantiation_abandoned" {
+		t.Errorf("abandoned root gc.failure_reason = %q, want %q", got, "instantiation_abandoned")
+	}
+	if got := retired.Metadata[beadmeta.OutcomeMetadataKey]; got != beadmeta.OutcomeSkipped {
+		t.Errorf("abandoned root gc.outcome = %q, want %q", got, beadmeta.OutcomeSkipped)
+	}
+	for _, s := range step {
+		after, err := graph.Get(s.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Status != "closed" {
+			t.Errorf("fenced step %s status = %q, want closed with the retired chain", s.ID, after.Status)
+		}
+	}
+	if live := liveGraphV2Roots(t, graph); len(live) != 1 || live[0].ID != second.WorkflowID {
+		ids := make([]string, 0, len(live))
+		for _, r := range live {
+			ids = append(ids, r.ID)
+		}
+		t.Fatalf("live graph.v2 roots = %v, want exactly the fresh root %s", ids, second.WorkflowID)
+	}
+}
+
 // TestCollectAttachedBeadsSkipsAControllerOwnedRow (the #7742 review): an
 // owned row a parent's molecule_id or workflow_id names, or an owned child
 // marked as an attached root, is no attachment: no autoclose, sling force,
