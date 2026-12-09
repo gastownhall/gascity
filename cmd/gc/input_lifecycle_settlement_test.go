@@ -316,4 +316,32 @@ func TestInputLifecycleCompiledSettlementToNotice(t *testing.T) {
 			t.Fatalf("input member = %s, want closed", member.Status)
 		}
 	})
+
+	// The control leg: an explicit external declaration keeps the
+	// terminal-input retirement. The same drive loop, the same mid-run
+	// settlement — but the claim path retires the workflow the moment the
+	// input settles, so the tail never runs and the root closes skipped.
+	// A graph branch that widened to "any stamp keeps the workflow" would
+	// flip this leg and the unit pin together.
+	t.Run("external", func(t *testing.T) {
+		fx := startInputLifecycleSettlementWorkflow(t, "external")
+
+		root := mustGetMemBead(t, fx.store, fx.rootID)
+		if got := root.Metadata[beadmeta.InputLifecycleMetadataKey]; got != beadmeta.InputLifecycleExternal {
+			t.Fatalf("root %s = %q, want %q (compiler stamp)", beadmeta.InputLifecycleMetadataKey, got, beadmeta.InputLifecycleExternal)
+		}
+
+		runInputLifecycleSettlement(t, fx)
+
+		root = mustGetMemBead(t, fx.store, fx.rootID)
+		if root.Status != "closed" || root.Metadata["gc.outcome"] != "skipped" {
+			t.Fatalf("root = %s/%s, want closed/skipped (terminal-input retirement)", root.Status, root.Metadata["gc.outcome"])
+		}
+		if got := root.Metadata[inputLifecycleNoticeCountMetadata]; got != "" {
+			t.Fatalf("notice count = %q, want none: the tail retired with the workflow", got)
+		}
+		if member := mustGetMemBead(t, fx.store, fx.memberID); member.Status != "closed" {
+			t.Fatalf("input member = %s, want closed", member.Status)
+		}
+	})
 }
