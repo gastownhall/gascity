@@ -2,6 +2,7 @@ package sling
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -182,5 +183,79 @@ func TestSlingRelaunchRetiresChainKilledBeforeActivation(t *testing.T) {
 	}
 	if fresh.Metadata[beadmeta.InstantiatingMetadataKey] != "" {
 		t.Fatalf("fresh root %s still fenced", fresh.ID)
+	}
+}
+
+// activationView is the part of a bead a healthy activation decides: type,
+// assignee and every non-empty metadata value (activation clears keys by
+// writing "").
+type activationView struct {
+	Type     string
+	Assignee string
+	Metadata map[string]string
+}
+
+func activationViewOf(b beads.Bead) activationView {
+	meta := map[string]string{}
+	for k, v := range b.Metadata {
+		if v != "" {
+			meta[k] = v
+		}
+	}
+	return activationView{Type: b.Type, Assignee: b.Assignee, Metadata: meta}
+}
+
+func countAllBeads(t *testing.T, store beads.Store) int {
+	t.Helper()
+	all, err := store.List(beads.ListQuery{AllowScan: true, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(all)
+}
+
+// TestSlingRelaunchResumesChainKilledDuringActivation (#6179 AC-2): the root
+// is activated only after every bead, edge and assignee exists, so a chain
+// whose root is live over fenced steps is resumed in place: each step gets
+// exactly the values a healthy activation writes, and no bead is created.
+func TestSlingRelaunchResumesChainKilledDuringActivation(t *testing.T) {
+	f := newUnfinishedLaunchFixture(t)
+	store := f.deps.Store
+	members := f.chainMembers(t)
+	healthy := map[string]activationView{}
+	for _, m := range members {
+		healthy[m.ID] = activationViewOf(m)
+		fenceAsKilledClient(t, store, m.ID)
+	}
+	before := countAllBeads(t, store)
+
+	res, err := f.launch()
+	if err != nil {
+		t.Fatalf("relaunch: %v", err)
+	}
+	if res.RootID != f.rootID {
+		t.Fatalf("relaunch returned root %s, want the resumed original root %s", res.RootID, f.rootID)
+	}
+	if after := countAllBeads(t, store); after != before {
+		t.Fatalf("bead count %d after resume, want %d (no bead created)", after, before)
+	}
+	for _, m := range members {
+		got, err := store.Get(m.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status == "closed" {
+			t.Fatalf("resumed step %s was closed", m.ID)
+		}
+		if view := activationViewOf(got); !reflect.DeepEqual(view, healthy[m.ID]) {
+			t.Fatalf("resumed step %s = %+v, want the healthy activation %+v", m.ID, view, healthy[m.ID])
+		}
+	}
+	root, err := store.Get(f.rootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root.Status == "closed" || root.Metadata[beadmeta.MoleculeFailedMetadataKey] != "" {
+		t.Fatalf("resumed root %s = status %q molecule_failed %q, want open and unmarked", root.ID, root.Status, root.Metadata[beadmeta.MoleculeFailedMetadataKey])
 	}
 }

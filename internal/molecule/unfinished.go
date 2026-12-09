@@ -66,6 +66,9 @@ func FindUnfinishedInstantiation(store beads.MoleculeTarget, root beads.Bead) (*
 //     may be missing beads, edges or assignees. The root is stamped
 //     molecule_failed with gc.failure_reason=instantiation_abandoned and its
 //     subtree, fenced members included, is closed.
+//   - unfinished with an activated root: every bead, edge and assignee was
+//     persisted before the root was activated, so activation is replayed on
+//     each fenced member and the chain is kept.
 //
 // The caller's opts select the tier the roots are listed from;
 // beads.IncludeClosed is always added.
@@ -109,6 +112,19 @@ func recoverKeyedRoot(store beads.MoleculeTarget, root beads.Bead) error {
 	}
 	if unfinished.RootFenced {
 		return retireAbandonedInstantiation(store, unfinished)
+	}
+	return resumeInstantiation(store, unfinished)
+}
+
+// resumeInstantiation replays activation on each fenced member of a chain
+// whose root is already activated. The replay writes exactly the values a
+// healthy activation writes and is idempotent, so it is safe even beside a
+// creator still inside its own activation loop.
+func resumeInstantiation(store beads.MoleculeTarget, unfinished *UnfinishedInstantiation) error {
+	for _, id := range unfinished.FencedBeadIDs {
+		if err := activateFencedGraphWorkflowBead(store, id); err != nil {
+			return fmt.Errorf("resuming activation of %s: %w", id, err)
+		}
 	}
 	return nil
 }
