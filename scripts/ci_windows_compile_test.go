@@ -64,12 +64,7 @@ func TestWindowsCompileJobPreservesRequiredPlatformContract(t *testing.T) {
 	if !checkedOut {
 		t.Error("cross-compile lost its eligible checkout")
 	}
-	var triggers map[string]struct {
-		Types       []string `yaml:"types"`
-		Paths       []string `yaml:"paths"`
-		PathsIgnore []string `yaml:"paths-ignore"`
-		Branches    []string `yaml:"branches"`
-	}
+	var triggers map[string]workflowEventTrigger
 	if err := wf.On.Decode(&triggers); err != nil {
 		t.Fatal(err)
 	}
