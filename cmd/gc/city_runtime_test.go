@@ -6100,6 +6100,71 @@ func TestCityRuntimeReloadRunsBeadsLifecycleWhenSiteBindingBindsDeclaredRig(t *t
 	}
 }
 
+// The counterpart guard for #9053: a reload with no change to config sources
+// or .gc/site.toml stays a no-op. It passes before and after the fix; it
+// guards against churn from a nondeterministic hash or a boot/reload loader
+// mismatch that would make every reload take the full path.
+func TestCityRuntimeReloadUnchangedSiteBindingIsNoOp(t *testing.T) {
+	cityPath := t.TempDir()
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	writeCityRuntimeConfigWithRig(t, tomlPath, "frontend")
+
+	rigDir := t.TempDir()
+	writeCityRuntimeSiteBinding(t, cityPath, "frontend", rigDir)
+
+	cfg, configRev := loadCityRuntimeControllerConfig(t, cityPath)
+	if len(cfg.Rigs) != 1 || cfg.Rigs[0].Path != rigDir {
+		t.Fatalf("precondition: rigs = %+v, want frontend bound to %q", cfg.Rigs, rigDir)
+	}
+
+	prevLifecycle := cityRuntimeStartBeadsLifecycle
+	cityRuntimeStartBeadsLifecycle = func(_ string, _ string, _ *config.City, _ cityStoreRecord, _ io.Writer) error {
+		t.Error("bead lifecycle ran on a reload with no config or site-binding change")
+		return nil
+	}
+	t.Cleanup(func() { cityRuntimeStartBeadsLifecycle = prevLifecycle })
+
+	sp := runtime.NewFake()
+	var stdout bytes.Buffer
+	cr := newTestCityRuntime(t, CityRuntimeParams{
+		CityPath:  cityPath,
+		CityName:  "test-city",
+		TomlPath:  tomlPath,
+		ConfigRev: configRev,
+		Cfg:       cfg,
+		SP:        sp,
+		BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+			return DesiredStateResult{State: map[string]TemplateParams{}}
+		},
+		Dops:   newDrainOps(sp),
+		Rec:    events.Discard,
+		Stdout: &stdout,
+		Stderr: io.Discard,
+	})
+
+	lastProviderName := "fake"
+	reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceManual)
+
+	if reply.Outcome != reloadOutcomeNoChange {
+		t.Fatalf("reply.Outcome = %q, want %q", reply.Outcome, reloadOutcomeNoChange)
+	}
+	if cr.configRev != configRev {
+		t.Fatalf("configRev = %q, want unchanged %q", cr.configRev, configRev)
+	}
+	gotPath := ""
+	for _, r := range cr.cfg.Rigs {
+		if r.Name == "frontend" {
+			gotPath = r.Path
+		}
+	}
+	if gotPath != rigDir {
+		t.Fatalf("cr.cfg rig frontend path = %q, want unchanged %q", gotPath, rigDir)
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("stdout = %q, want empty for same-revision reload", stdout.String())
+	}
+}
+
 func TestCityRuntimeReloadRetainsTimedOutDispatcherForShutdownDrain(t *testing.T) {
 	cityPath := t.TempDir()
 	tomlPath := filepath.Join(cityPath, "city.toml")
