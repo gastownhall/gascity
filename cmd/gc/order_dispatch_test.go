@@ -5139,7 +5139,7 @@ func TestOrderTrackingRetentionClearsExecRunsWithoutStrandReads(t *testing.T) {
 			if bounded {
 				deleted, err = sweepClosedOrderTrackingRetentionBounded(store, now, policy, nil, 100)
 			} else {
-				deleted, err = sweepClosedOrderTrackingRetention(store, now, policy, nil)
+				deleted, _, err = sweepClosedOrderTrackingRetention(store, now, policy, nil, 0)
 			}
 			if err != nil || deleted != len(outcomes) {
 				t.Fatalf("sweep = (%d, %v), want (%d, nil)", deleted, err, len(outcomes))
@@ -5168,7 +5168,7 @@ func TestOrderTrackingRetentionStillGuardsNonExecRuns(t *testing.T) {
 			if bounded {
 				deleted, err = sweepClosedOrderTrackingRetentionBounded(store, now, policy, nil, 100)
 			} else {
-				deleted, err = sweepClosedOrderTrackingRetention(store, now, policy, nil)
+				deleted, _, err = sweepClosedOrderTrackingRetention(store, now, policy, nil, 0)
 			}
 			if err != nil || deleted != 3 {
 				t.Fatalf("sweep = (%d, %v), want (3, nil)", deleted, err)
