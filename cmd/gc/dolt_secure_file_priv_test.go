@@ -41,13 +41,34 @@ func readManagedDoltSecureFilePriv(t *testing.T, configPath string) (string, str
 	return s, raw
 }
 
+// wantManagedDoltSecureFileDir is the secure_file_priv value for the config at
+// configPath: dolt-sql-files/files beside it, symlinks resolved.
 func wantManagedDoltSecureFileDir(t *testing.T, configPath string) string {
 	t.Helper()
 	parent, err := filepath.EvalSymlinks(filepath.Dir(configPath))
 	if err != nil {
 		t.Fatalf("EvalSymlinks(%s): %v", filepath.Dir(configPath), err)
 	}
-	return filepath.Join(parent, "dolt-sql-files")
+	return filepath.Join(parent, "dolt-sql-files", "files")
+}
+
+// assertPrivateManagedDoltDir fails unless dir is a real directory owned by
+// the current user with mode 0700.
+func assertPrivateManagedDoltDir(t *testing.T, dir string) {
+	t.Helper()
+	info, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatalf("secure_file_priv directory %s not created: %v", dir, err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("%s mode = %s, want a real directory", dir, info.Mode())
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("%s mode = %o, want 0700", dir, perm)
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != os.Getuid() {
+		t.Fatalf("%s owner = %+v, want uid %d", dir, info.Sys(), os.Getuid())
+	}
 }
 
 func TestWriteManagedDoltConfigFileConfinesSQLFileAccess(t *testing.T) {
@@ -63,19 +84,10 @@ func TestWriteManagedDoltConfigFileConfinesSQLFileAccess(t *testing.T) {
 	if !filepath.IsAbs(got) {
 		t.Fatalf("secure_file_priv = %q, want an absolute path (the server's cwd is data_dir)", got)
 	}
-	info, err := os.Lstat(want)
-	if err != nil {
-		t.Fatalf("secure_file_priv directory not created: %v", err)
-	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		t.Fatalf("secure_file_priv %s mode = %s, want a real directory", want, info.Mode())
-	}
-	if perm := info.Mode().Perm(); perm != 0o700 {
-		t.Fatalf("secure_file_priv directory mode = %o, want 0700", perm)
-	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != os.Getuid() {
-		t.Fatalf("secure_file_priv directory owner = %+v, want uid %d", info.Sys(), os.Getuid())
-	}
+	// Both levels are private: Dolt matches OUTFILE paths by string prefix,
+	// so "<files>.x" lands in the parent, which must hold nothing else.
+	assertPrivateManagedDoltDir(t, filepath.Dir(want))
+	assertPrivateManagedDoltDir(t, want)
 }
 
 func TestWriteManagedDoltConfigFileEscapesSecureFilePriv(t *testing.T) {
@@ -95,41 +107,49 @@ func TestWriteManagedDoltConfigFileEscapesSecureFilePriv(t *testing.T) {
 
 func TestWriteManagedDoltConfigFileTightensLooseSecureFileDir(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "packs", "dolt")
-	dir := filepath.Join(stateDir, "dolt-sql-files")
+	root := filepath.Join(stateDir, "dolt-sql-files")
+	dir := filepath.Join(root, "files")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(dir, 0o755); err != nil {
-		t.Fatal(err)
+	for _, d := range []string{root, dir} {
+		if err := os.Chmod(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := writeManagedDoltConfigFile(filepath.Join(stateDir, "dolt-config.yaml"), "127.0.0.1", "3311", "/tmp/city/.beads/dolt", "warning", config.DoltConfig{}); err != nil {
 		t.Fatalf("writeManagedDoltConfigFile: %v", err)
 	}
-	info, err := os.Stat(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o700 {
-		t.Fatalf("secure_file_priv directory mode = %o, want 0700", perm)
-	}
+	assertPrivateManagedDoltDir(t, root)
+	assertPrivateManagedDoltDir(t, dir)
 }
 
 func TestWriteManagedDoltConfigFileRefusesSymlinkedSecureFileDir(t *testing.T) {
-	stateDir := filepath.Join(t.TempDir(), "packs", "dolt")
-	if err := os.MkdirAll(stateDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	target := t.TempDir()
-	if err := os.Symlink(target, filepath.Join(stateDir, "dolt-sql-files")); err != nil {
-		t.Fatal(err)
-	}
-	configPath := filepath.Join(stateDir, "dolt-config.yaml")
-	err := writeManagedDoltConfigFile(configPath, "127.0.0.1", "3311", "/tmp/city/.beads/dolt", "warning", config.DoltConfig{})
-	if err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Fatalf("writeManagedDoltConfigFile error = %v, want a symlink refusal", err)
-	}
-	if _, statErr := os.Stat(configPath); !os.IsNotExist(statErr) {
-		t.Fatalf("config written despite the refusal (stat err %v)", statErr)
+	for _, tc := range []struct {
+		name string
+		link string // relative to the pack state dir
+	}{
+		{name: "parent", link: "dolt-sql-files"},
+		{name: "confinement directory", link: filepath.Join("dolt-sql-files", "files")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := filepath.Join(resolvedTempDir(t), "packs", "dolt")
+			link := filepath.Join(stateDir, tc.link)
+			if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(t.TempDir(), link); err != nil {
+				t.Fatal(err)
+			}
+			configPath := filepath.Join(stateDir, "dolt-config.yaml")
+			err := writeManagedDoltConfigFile(configPath, "127.0.0.1", "3311", "/tmp/city/.beads/dolt", "warning", config.DoltConfig{})
+			if err == nil || !strings.Contains(err.Error(), link+": it is a symlink") {
+				t.Fatalf("writeManagedDoltConfigFile error = %v, want a symlink refusal naming %s", err, link)
+			}
+			if _, statErr := os.Stat(configPath); !os.IsNotExist(statErr) {
+				t.Fatalf("config written despite the refusal (stat err %v)", statErr)
+			}
+		})
 	}
 }
 
@@ -147,42 +167,112 @@ func TestWriteManagedDoltConfigFileRefusesSecureFileDirThatIsAFile(t *testing.T)
 	}
 }
 
-// looseAncestorBase returns a test-owned directory that is NOT private (0755),
-// so a looser directory below it is reachable by other users. The test
-// temp root above it is private to this user, which would end the ancestor
-// walk before it reaches the directory under test, so every directory other
-// than the confinement directory itself reports a foreign owner here.
-func looseAncestorBase(t *testing.T) string {
+// resolvedTempDir is t.TempDir() with symlinks resolved, the form the
+// secure_file_priv checks name paths in.
+func resolvedTempDir(t *testing.T) string {
 	t.Helper()
-	base := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// fakeManagedDoltDirOwner is the owner and group fakeManagedDoltOwners makes
+// one directory report.
+type fakeManagedDoltDirOwner struct {
+	ownedByUser bool
+	gid         int
+}
+
+// fakeManagedDoltForeignGID is the group fakeManagedDoltOwners reports for a
+// directory it was not told about.
+const fakeManagedDoltForeignGID = 4100
+
+// fakeManagedDoltOwners makes the ancestor walk see exactly the ownership a
+// test sets up. Directories named (by base name) in owners report the current
+// user or another one, and the given gid; gc's own confinement directories
+// report their real owner; every other directory reports another user. The
+// user-private-group lookup returns privateGID, or fails with noPrivateGID.
+//
+// Without it the walk would stop at the test temp root, which is private to
+// this user, before it reached the directories under test.
+func fakeManagedDoltOwners(t *testing.T, owners map[string]fakeManagedDoltDirOwner, privateGID int, noPrivateGID error) {
+	t.Helper()
+	origUID, origGID, origPrivate := managedDoltSecureFileOwnerUID, managedDoltSecureFileOwnerGID, managedDoltSecureFileUserPrivateGroup
+	t.Cleanup(func() {
+		managedDoltSecureFileOwnerUID, managedDoltSecureFileOwnerGID, managedDoltSecureFileUserPrivateGroup = origUID, origGID, origPrivate
+	})
+	foreignUID := func() int { return managedDoltSecureFileCurrentUID() + 1 }
+	managedDoltSecureFileOwnerUID = func(info os.FileInfo) (int, bool) {
+		if owner, ok := owners[info.Name()]; ok {
+			if owner.ownedByUser {
+				return managedDoltSecureFileCurrentUID(), true
+			}
+			return foreignUID(), true
+		}
+		if info.IsDir() && (info.Name() == managedDoltSecureFileDirName || info.Name() == managedDoltSecureFileSubdirName) {
+			return origUID(info)
+		}
+		return foreignUID(), true
+	}
+	managedDoltSecureFileOwnerGID = func(info os.FileInfo) (int, bool) {
+		if owner, ok := owners[info.Name()]; ok {
+			return owner.gid, true
+		}
+		return fakeManagedDoltForeignGID, true
+	}
+	managedDoltSecureFileUserPrivateGroup = func(int) (int, error) {
+		return privateGID, noPrivateGID
+	}
+}
+
+// ancestorTrustBase returns a directory that is NOT private (0755), so a
+// looser directory below it is reachable by other users, with ownership faked
+// as fakeManagedDoltOwners describes.
+func ancestorTrustBase(t *testing.T, owners map[string]fakeManagedDoltDirOwner, privateGID int, noPrivateGID error) string {
+	t.Helper()
+	base := resolvedTempDir(t)
 	if err := os.Chmod(base, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(base, 0o700) })
-	orig := managedDoltSecureFileOwnerUID
-	t.Cleanup(func() { managedDoltSecureFileOwnerUID = orig })
-	managedDoltSecureFileOwnerUID = func(info os.FileInfo) (int, bool) {
-		if info.IsDir() && info.Name() == managedDoltSecureFileDirName {
-			return orig(info)
-		}
-		return managedDoltSecureFileCurrentUID() + 1, true
-	}
+	fakeManagedDoltOwners(t, owners, privateGID, noPrivateGID)
 	return base
+}
+
+// looseAncestorBase is ancestorTrustBase where every directory but gc's own
+// belongs to another user and the user has no user-private group.
+func looseAncestorBase(t *testing.T) string {
+	t.Helper()
+	return ancestorTrustBase(t, nil, 0, errors.New("this test user has no user-private group"))
+}
+
+// mkdirMode creates dir with exactly mode (no umask), failing the test on error.
+func mkdirMode(t *testing.T, dir string, mode os.FileMode) {
+	t.Helper()
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// wantLooseAncestorRefusal fails unless err refuses because of ancestor.
+func wantLooseAncestorRefusal(t *testing.T, err error, ancestor string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "ancestor "+ancestor+" is writable by group or other") {
+		t.Fatalf("writeManagedDoltConfigFile error = %v, want a refusal naming ancestor %s", err, ancestor)
+	}
 }
 
 func TestWriteManagedDoltConfigFileRefusesOtherWritableAncestor(t *testing.T) {
 	shared := filepath.Join(looseAncestorBase(t), "shared")
-	if err := os.Mkdir(shared, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(shared, 0o777); err != nil {
-		t.Fatal(err)
-	}
+	mkdirMode(t, shared, 0o777)
 	configPath := filepath.Join(shared, "city", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")
 	err := writeManagedDoltConfigFile(configPath, "127.0.0.1", "3311", "/tmp/city/.beads/dolt", "warning", config.DoltConfig{})
-	if err == nil || !strings.Contains(err.Error(), shared) {
-		t.Fatalf("writeManagedDoltConfigFile error = %v, want a refusal naming ancestor %s", err, shared)
-	}
+	wantLooseAncestorRefusal(t, err, shared)
 	if _, statErr := os.Stat(configPath); !os.IsNotExist(statErr) {
 		t.Fatalf("config written despite the refusal (stat err %v)", statErr)
 	}
@@ -190,16 +280,129 @@ func TestWriteManagedDoltConfigFileRefusesOtherWritableAncestor(t *testing.T) {
 
 func TestWriteManagedDoltConfigFileRefusesGroupWritableAncestor(t *testing.T) {
 	shared := filepath.Join(looseAncestorBase(t), "shared")
-	if err := os.Mkdir(shared, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(shared, 0o775); err != nil {
-		t.Fatal(err)
-	}
+	mkdirMode(t, shared, 0o775)
 	configPath := filepath.Join(shared, "dolt", "dolt-config.yaml")
 	err := writeManagedDoltConfigFile(configPath, "127.0.0.1", "3311", "/tmp/city/.beads/dolt", "warning", config.DoltConfig{})
-	if err == nil || !strings.Contains(err.Error(), shared) {
-		t.Fatalf("writeManagedDoltConfigFile error = %v, want a refusal naming ancestor %s", err, shared)
+	wantLooseAncestorRefusal(t, err, shared)
+}
+
+// TestWriteManagedDoltConfigFileUserPrivateGroupAncestors pins the
+// user-private-group exception: Ubuntu's umask 002 makes every directory a
+// user creates 0775 in the user's own single-member group, and such a
+// directory (or a 0750 home in that group) keeps every other user out just as
+// a 0755 (or 0700) one does. Group write from any other group still refuses.
+func TestWriteManagedDoltConfigFileUserPrivateGroupAncestors(t *testing.T) {
+	const privateGID = 4242
+	noPrivateGroup := errors.New("uid 4242 has no entry in /etc/passwd")
+	type fixtureDir struct {
+		name  string
+		mode  os.FileMode
+		owner fakeManagedDoltDirOwner
+	}
+	userPrivate := fakeManagedDoltDirOwner{ownedByUser: true, gid: privateGID}
+	tests := []struct {
+		name         string
+		dirs         []fixtureDir // from the top down, below a non-private base
+		noPrivateGID error
+		refusedAt    string // the directory the refusal names; "" when accepted
+		wantInError  string
+	}{
+		{
+			name: "user's 0775 directory in its user-private group is accepted",
+			dirs: []fixtureDir{{name: "projects", mode: 0o775, owner: userPrivate}},
+		},
+		{
+			name: "setgid 2775 directory in the user-private group is accepted",
+			dirs: []fixtureDir{{name: "projects", mode: 0o775 | os.ModeSetgid, owner: userPrivate}},
+		},
+		{
+			name:        "user's 0775 directory in another group is refused",
+			dirs:        []fixtureDir{{name: "projects", mode: 0o775, owner: fakeManagedDoltDirOwner{ownedByUser: true, gid: 100}}},
+			refusedAt:   "projects",
+			wantInError: "its group (gid 100) is not your user-private group (gid 4242)",
+		},
+		{
+			name:         "user's 0775 directory when the user has no user-private group is refused",
+			dirs:         []fixtureDir{{name: "projects", mode: 0o775, owner: userPrivate}},
+			noPrivateGID: noPrivateGroup,
+			refusedAt:    "projects",
+			wantInError:  noPrivateGroup.Error(),
+		},
+		{
+			name:      "another user's 0775 directory in the user's private group is refused",
+			dirs:      []fixtureDir{{name: "projects", mode: 0o775, owner: fakeManagedDoltDirOwner{gid: privateGID}}},
+			refusedAt: "projects",
+		},
+		{
+			name:      "user-private-group directory writable by other is refused",
+			dirs:      []fixtureDir{{name: "projects", mode: 0o777, owner: userPrivate}},
+			refusedAt: "projects",
+		},
+		{
+			name: "user's 0700 directory is private and ends the walk",
+			dirs: []fixtureDir{
+				{name: "home", mode: 0o700, owner: fakeManagedDoltDirOwner{ownedByUser: true, gid: 100}},
+				{name: "shared", mode: 0o777, owner: fakeManagedDoltDirOwner{gid: fakeManagedDoltForeignGID}},
+			},
+		},
+		{
+			name: "user's 0755 directory is not private",
+			dirs: []fixtureDir{
+				{name: "home", mode: 0o755, owner: fakeManagedDoltDirOwner{ownedByUser: true, gid: 100}},
+				{name: "shared", mode: 0o777, owner: fakeManagedDoltDirOwner{gid: fakeManagedDoltForeignGID}},
+			},
+			refusedAt: "shared",
+		},
+		{
+			name: "0750 home in the user-private group is private and ends the walk",
+			dirs: []fixtureDir{
+				{name: "home", mode: 0o750, owner: userPrivate},
+				{name: "shared", mode: 0o777, owner: fakeManagedDoltDirOwner{gid: fakeManagedDoltForeignGID}},
+			},
+		},
+		{
+			name: "0750 home in another group is not private",
+			dirs: []fixtureDir{
+				{name: "home", mode: 0o750, owner: fakeManagedDoltDirOwner{ownedByUser: true, gid: 100}},
+				{name: "shared", mode: 0o777, owner: fakeManagedDoltDirOwner{gid: fakeManagedDoltForeignGID}},
+			},
+			refusedAt: "shared",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			owners := map[string]fakeManagedDoltDirOwner{}
+			for _, d := range tc.dirs {
+				owners[d.name] = d.owner
+			}
+			dir := ancestorTrustBase(t, owners, privateGID, tc.noPrivateGID)
+			refusedAt := ""
+			for _, d := range tc.dirs {
+				dir = filepath.Join(dir, d.name)
+				mkdirMode(t, dir, d.mode)
+				if d.name == tc.refusedAt {
+					refusedAt = dir
+				}
+			}
+			configPath := filepath.Join(dir, "city", "dolt", "dolt-config.yaml")
+			err := writeManagedDoltConfigFile(configPath, "127.0.0.1", "3311", "/tmp/city/.beads/dolt", "warning", config.DoltConfig{})
+			if tc.refusedAt == "" {
+				if err != nil {
+					t.Fatalf("writeManagedDoltConfigFile: %v", err)
+				}
+				if got, raw := readManagedDoltSecureFilePriv(t, configPath); got != wantManagedDoltSecureFileDir(t, configPath) {
+					t.Fatalf("secure_file_priv = %q:\n%s", got, raw)
+				}
+				return
+			}
+			wantLooseAncestorRefusal(t, err, refusedAt)
+			if !strings.Contains(err.Error(), tc.wantInError) {
+				t.Fatalf("refusal %q does not say %q", err, tc.wantInError)
+			}
+			if _, statErr := os.Stat(configPath); !os.IsNotExist(statErr) {
+				t.Fatalf("config written despite the refusal (stat err %v)", statErr)
+			}
+		})
 	}
 }
 
@@ -226,7 +429,7 @@ func TestWriteManagedDoltConfigFileAcceptsLooseAncestorBelowPrivateDir(t *testin
 	if err := os.Mkdir(shared, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(shared, 0o2775); err != nil {
+	if err := os.Chmod(shared, 0o775|os.ModeSetgid); err != nil {
 		t.Fatal(err)
 	}
 	configPath := filepath.Join(shared, "dolt", "dolt-config.yaml")
@@ -246,6 +449,25 @@ func TestWriteManagedDoltConfigFileRefusesSecureFileDirInsideDataDir(t *testing.
 	}
 	if _, statErr := os.Lstat(filepath.Join(dataDir, "dolt-sql-files")); !os.IsNotExist(statErr) {
 		t.Fatalf("directory created inside data_dir (stat err %v)", statErr)
+	}
+}
+
+// TestWriteManagedDoltConfigFileRefusesSecureFileDirInsideSymlinkedDataDir
+// pins that data_dir is compared in its symlink-resolved form, as the
+// confinement directory is.
+func TestWriteManagedDoltConfigFileRefusesSecureFileDirInsideSymlinkedDataDir(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	if err := os.Mkdir(stateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dataLink := filepath.Join(root, "data-link")
+	if err := os.Symlink(stateDir, dataLink); err != nil {
+		t.Fatal(err)
+	}
+	err := writeManagedDoltConfigFile(filepath.Join(stateDir, "dolt-config.yaml"), "127.0.0.1", "3311", dataLink, "warning", config.DoltConfig{})
+	if err == nil || !strings.Contains(err.Error(), "inside the Dolt data_dir "+dataLink) {
+		t.Fatalf("writeManagedDoltConfigFile error = %v, want a refusal for a directory inside data_dir %s", err, dataLink)
 	}
 }
 

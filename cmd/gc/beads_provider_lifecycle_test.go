@@ -10544,7 +10544,7 @@ esac
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, want := cfg.SystemVariables["secure_file_priv"], filepath.Join(parent, managedDoltSecureFileDirName); got != want {
+		if got, want := cfg.SystemVariables["secure_file_priv"], filepath.Join(parent, managedDoltSecureFileDirName, managedDoltSecureFileSubdirName); got != want {
 			t.Fatalf("%s secure_file_priv = %q, want %q", path, got, want)
 		}
 		delete(cfg.SystemVariables, "secure_file_priv")

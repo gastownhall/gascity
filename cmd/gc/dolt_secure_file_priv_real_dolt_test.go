@@ -101,11 +101,18 @@ func TestManagedDoltConfigConfinesSQLFileAccessOnRealDolt(t *testing.T) {
 		t.Fatalf("LOAD_FILE of a file inside the confinement directory = %+v, want \"inside-ok\"", got)
 	}
 
-	outfile := filepath.Join(resolvedCity, "outfile.txt")
-	if _, err := db.ExecContext(ctx, "SELECT 'written' INTO OUTFILE '"+outfile+"'"); err == nil {
-		t.Fatalf("SELECT ... INTO OUTFILE %s outside the confinement directory succeeded, want a refusal", outfile)
-	}
-	if _, err := os.Stat(outfile); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("INTO OUTFILE wrote %s outside the confinement directory (stat err %v)", outfile, err)
+	// Dolt checks OUTFILE paths by string prefix, so the second case, a
+	// sibling of the confinement directory's private parent whose name starts
+	// with the parent's, is the one a single-level layout let through.
+	for _, outfile := range []string{
+		filepath.Join(resolvedCity, "outfile.txt"),
+		filepath.Dir(confined) + ".escape",
+	} {
+		if _, err := db.ExecContext(ctx, "SELECT 'written' INTO OUTFILE '"+outfile+"'"); err == nil {
+			t.Fatalf("SELECT ... INTO OUTFILE %s outside the confinement directory succeeded, want a refusal", outfile)
+		}
+		if _, err := os.Stat(outfile); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("INTO OUTFILE wrote %s outside the confinement directory (stat err %v)", outfile, err)
+		}
 	}
 }
