@@ -67,7 +67,18 @@ const (
 	// could clear the key. It names its seat, not the step: a claim released
 	// and taken by another seat is that seat's work, whatever the key still
 	// says, and no dispatch path reads it.
-	AwaitingHumanMetadataKey  = "gc.awaiting_human"
+	AwaitingHumanMetadataKey = "gc.awaiting_human"
+	// BackoffCountMetadataKey, BackoffLastSetMetadataKey and
+	// BackoffUntilMetadataKey are the wake-backoff metadata an external actor
+	// writes on a work bead it is blocked on, out of band (the controller never
+	// writes them): the backoff's streak count, the RFC3339 instant it was last
+	// set (the anchor the controller's external-update invalidation measures
+	// from), and the RFC3339 deadline before which that one bead does not wake
+	// its assignee. The controller only reads them
+	// (applyWakeBackoffMetadata, cmd/gc/compute_awake_backoff.go).
+	BackoffCountMetadataKey   = "gc.backoff_count"
+	BackoffLastSetMetadataKey = "gc.backoff_last_set"
+	BackoffUntilMetadataKey   = "gc.backoff_until"
 	BondMetadataKey           = "gc.bond"
 	BondVarsMetadataKey       = "gc.bond_vars"
 	BoundStepIDMetadataKey    = "gc.bound_step_id"
@@ -637,6 +648,9 @@ var KnownMetadataKeys = []string{
 	AttemptLogMetadataKey,
 	AttemptMetadataKey,
 	AwaitingHumanMetadataKey,
+	BackoffCountMetadataKey,
+	BackoffLastSetMetadataKey,
+	BackoffUntilMetadataKey,
 	BondMetadataKey,
 	BondVarsMetadataKey,
 	BoundStepIDMetadataKey,

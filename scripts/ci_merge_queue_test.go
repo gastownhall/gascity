@@ -81,6 +81,7 @@ type mqJob struct {
 	Name     string            `yaml:"name"`
 	If       string            `yaml:"if"`
 	RunsOn   string            `yaml:"runs-on"`
+	Uses     string            `yaml:"uses"`
 	Needs    yaml.Node         `yaml:"needs"`
 	Env      map[string]string `yaml:"env"`
 	Steps    []mqStep          `yaml:"steps"`
@@ -89,6 +90,8 @@ type mqJob struct {
 			// A literal list (codeql.yml) or an expression (bazel.yml's
 			// fromJSON of the rbe job's lanes).
 			Include yaml.Node `yaml:"include"`
+			// Every other key: the matrix's own variables, and exclude.
+			Other map[string]yaml.Node `yaml:",inline"`
 		} `yaml:"matrix"`
 	} `yaml:"strategy"`
 }
@@ -133,11 +136,12 @@ func mqStepKey(s mqStep) string {
 
 // TestMergeQueueRequiredChecksRunOnMergeGroup: the three workflows run on
 // merge_group (exactly checks_requested), every required check is produced
-// by a job of theirs, and no producing job, nor any job it needs, has an
-// `if` that skips it on a merge group (a skipped required check never
-// reports, and the entry waits until the queue's timeout ejects it).
+// by a job of theirs (requiredCheckProducers, which names each job's checks
+// the way GitHub posts them), and no producing job, nor any job it needs,
+// has an `if` that skips it on a merge group. A skipped producer reports
+// Success without its gate running, and a skipped matrix producer leaves its
+// legs Pending until the queue's timeout ejects the entry.
 func TestMergeQueueRequiredChecksRunOnMergeGroup(t *testing.T) {
-	producers := map[string]string{} // required check -> workflow:job
 	workflows := map[string]mqWorkflow{}
 	for _, rel := range mergeQueueWorkflows {
 		wf := readMergeQueueWorkflow(t, rel)
@@ -153,27 +157,10 @@ func TestMergeQueueRequiredChecksRunOnMergeGroup(t *testing.T) {
 		if err := mg.Decode(&trig); err != nil || !slices.Equal(trig.Types, []string{"checks_requested"}) {
 			t.Errorf("%s merge_group types = %v (%v), want exactly [checks_requested]", rel, trig.Types, err)
 		}
-		for id, job := range wf.Jobs {
-			names := []string{job.Name}
-			if strings.Contains(job.Name, "${{ matrix.language }}") {
-				names = nil
-				var include []map[string]string
-				if err := job.Strategy.Matrix.Include.Decode(&include); err != nil {
-					t.Fatalf("%s job %s matrix include: %v", rel, id, err)
-				}
-				for _, entry := range include {
-					names = append(names, strings.ReplaceAll(job.Name, "${{ matrix.language }}", entry["language"]))
-				}
-			}
-			for _, name := range names {
-				if slices.Contains(gascityRequiredChecks, name) {
-					if prev, dup := producers[name]; dup {
-						t.Errorf("required check %q is produced by %s and %s:%s", name, prev, rel, id)
-					}
-					producers[name] = rel + ":" + id
-				}
-			}
-		}
+	}
+	producers, duplicates := requiredCheckProducers(t, workflows, gascityRequiredChecks)
+	for _, duplicate := range duplicates {
+		t.Error(duplicate)
 	}
 	for _, name := range gascityRequiredChecks {
 		p, ok := producers[name]
@@ -181,7 +168,7 @@ func TestMergeQueueRequiredChecksRunOnMergeGroup(t *testing.T) {
 			t.Errorf("required check %q is produced by no job of %v", name, mergeQueueWorkflows)
 			continue
 		}
-		rel, id, _ := strings.Cut(p, ":")
+		rel, id := p.workflow, p.job
 		wf := workflows[rel]
 		// The producing job and its needs closure run on a merge group.
 		seen := map[string]bool{}
