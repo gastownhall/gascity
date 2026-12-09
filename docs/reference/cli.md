@@ -6108,7 +6108,7 @@ gc supervisor install [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--force` | bool |  | overwrite an existing service unit even if it references a different gc binary |
+| `--force` | bool |  | overwrite an existing service file even if it references a different gc binary or its environment cannot be read (that environment is not kept) |
 
 ## gc supervisor logs
 

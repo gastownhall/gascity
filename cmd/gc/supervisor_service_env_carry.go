@@ -150,120 +150,288 @@ func warnSupervisorServiceEnvNotKept(stderr io.Writer, kind, path string, readEr
 	fmt.Fprintf(stderr, "gc supervisor install: warning: --force: overwriting existing %s %s; its environment was not kept because it cannot be read: %v\n", kind, path, readErr) //nolint:errcheck // best-effort stderr
 }
 
-// systemdUnitEnvironment is the environment the Environment= lines of the
-// [Service] section of the unit data assign. Each line holds whitespace
-// separated assignments, quoted the way systemd unquotes them: double quotes
-// with backslash escapes (gc writes NAME="<Go-quoted value>"), single quotes,
-// and whole-word quoting ("KEY=VALUE"). A later assignment of a key wins, and
-// an empty Environment= resets the list, as in systemd. Specifiers such as %h
-// are kept verbatim. An unbalanced quote, a bad escape or a word without "="
-// is an error.
-func systemdUnitEnvironment(data []byte) (map[string]string, error) {
-	env := make(map[string]string)
-	section := ""
-	for lineNo, raw := range strings.Split(string(data), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" || line[0] == '#' || line[0] == ';' {
-			continue
-		}
-		if strings.HasPrefix(line, "[") {
-			section = line
-			continue
-		}
-		if section != "[Service]" {
-			continue
-		}
-		directive, value, ok := strings.Cut(line, "=")
-		if !ok || strings.TrimSpace(directive) != "Environment" {
-			continue
-		}
-		value = strings.TrimSpace(value)
-		if value == "" {
-			env = make(map[string]string)
-			continue
-		}
-		words, err := splitSystemdWords(value)
-		if err != nil {
-			return nil, fmt.Errorf("line %d: Environment=: %w", lineNo+1, err)
-		}
-		for i, word := range words {
-			key, val, ok := strings.Cut(word, "=")
-			if !ok || key == "" {
-				return nil, fmt.Errorf("line %d: Environment= assignment %d has no KEY=", lineNo+1, i+1)
-			}
-			env[key] = val
-		}
-	}
-	return env, nil
+// supervisorInstallExitEnvUnreadable is the status a supervisor install
+// returns when it refuses to overwrite an existing service file whose
+// environment it cannot read. ensureSupervisorRunning does not answer it by
+// starting a supervisor outside the service, which would run without that
+// environment.
+const supervisorInstallExitEnvUnreadable = 2
+
+// supervisorServiceEnvFormat is how an install reads the environment of one
+// kind of service file.
+type supervisorServiceEnvFormat struct {
+	// kind names the file in messages: "plist" or "unit".
+	kind string
+	// read returns the environment that data assigns, and describes by
+	// position only each assignment in data that the service manager
+	// ignores.
+	read func(data []byte) (env map[string]string, ignored []string, err error)
+	// remedy tells the operator how to make the unreadable file at path
+	// readable.
+	remedy func(path string) string
 }
 
-// splitSystemdWords splits s into words the way systemd splits a unit
-// setting with quote removal and C-style unescaping.
+// supervisorLaunchdServiceEnv reads the EnvironmentVariables of a launchd
+// plist.
+var supervisorLaunchdServiceEnv = supervisorServiceEnvFormat{
+	kind: "plist",
+	read: func(data []byte) (map[string]string, []string, error) {
+		env, err := launchdPlistEnvironment(data)
+		return env, nil, err
+	},
+	remedy: func(path string) string {
+		return fmt.Sprintf("Convert it to an XML plist with 'plutil -convert xml1 %s' and rerun", path)
+	},
+}
+
+// supervisorSystemdServiceEnv reads the Environment= settings of a systemd
+// unit.
+var supervisorSystemdServiceEnv = supervisorServiceEnvFormat{
+	kind:   "unit",
+	read:   systemdUnitEnvironment,
+	remedy: func(string) string { return "Fix the line it names and rerun" },
+}
+
+// supervisorServiceEnvRewrite is the environment side of an install that
+// regenerates the service file at path: what the file it replaces assigns,
+// and the render data that keeps the operator-owned part of it.
+type supervisorServiceEnvRewrite struct {
+	format   supervisorServiceEnvFormat
+	path     string
+	existing []byte
+	// read reports whether installed and ignored were read from existing.
+	read      bool
+	installed map[string]string
+	ignored   []string
+	carry     supervisorServiceEnvCarry
+}
+
+// newSupervisorServiceEnvRewrite reads the environment of existing, the
+// service file of format at path an install replaces (hadCurrent false:
+// there is none), and carries its operator-owned keys into a copy of data.
+// A file whose environment cannot be read refuses the install, reported as
+// false after the refusal and its remedy are on stderr, unless --force
+// overwrites it without keeping that environment.
+func newSupervisorServiceEnvRewrite(format supervisorServiceEnvFormat, path string, existing []byte, hadCurrent bool, data *supervisorServiceData, stderr io.Writer) (*supervisorServiceEnvRewrite, bool) {
+	rewrite := &supervisorServiceEnvRewrite{format: format, path: path, existing: existing}
+	if hadCurrent {
+		installed, ignored, err := format.read(existing)
+		switch {
+		case err == nil:
+			rewrite.read, rewrite.installed, rewrite.ignored = true, installed, ignored
+		case !supervisorInstallForce:
+			fmt.Fprintf(stderr, "gc supervisor install: cannot read the environment of existing %s %s: %v; refusing to overwrite it and lose that environment. %s, or run 'gc supervisor install --force' to overwrite it without keeping its environment.\n", format.kind, path, err, format.remedy(path)) //nolint:errcheck // best-effort stderr
+			return nil, false
+		default:
+			warnSupervisorServiceEnvNotKept(stderr, format.kind, path, err)
+		}
+	}
+	rewrite.carry = carryInstalledSupervisorServiceEnv(data, rewrite.installed)
+	return rewrite, true
+}
+
+// warnDropped names on stderr what the rewrite drops from the file it
+// replaces: keys whose names cannot be rendered safely, and assignments the
+// service manager ignores, by position only.
+func (r *supervisorServiceEnvRewrite) warnDropped(stderr io.Writer) {
+	warnSupervisorServiceEnvInvalid(stderr, r.format.kind, r.path, r.carry.invalid)
+	if len(r.ignored) > 0 {
+		fmt.Fprintf(stderr, "gc supervisor install: warning: dropping assignments from existing %s %q that the service manager ignores, so the supervisor never had them: %s\n", r.format.kind, r.path, strings.Join(r.ignored, "; ")) //nolint:errcheck // best-effort stderr
+	}
+}
+
+// report tells the operator on stderr how replacing the file with content
+// changes its environment, and what then happens to the supervisor (action).
+// It reports nothing for a new file, a file whose environment was not read,
+// or unchanged content. Like the file it replaces, content is compared by
+// the environment its service manager applies.
+func (r *supervisorServiceEnvRewrite) report(stderr io.Writer, action, content string) error {
+	if !r.read || string(r.existing) == content {
+		return nil
+	}
+	rendered, _, err := r.format.read([]byte(content))
+	if err != nil {
+		return fmt.Errorf("reading rendered %s environment: %w", r.format.kind, err)
+	}
+	reportSupervisorServiceRewrite(stderr, r.path, action, diffSupervisorServiceEnv(r.installed, rendered, r.carry))
+	return nil
+}
+
+// supervisorSystemdRewriteAction is what a systemd install that rewrites the
+// unit then does to the supervisor, active saying whether the service runs.
+func supervisorSystemdRewriteAction(active bool) string {
+	if active {
+		return "warm-refreshing (restarting) the supervisor"
+	}
+	return "starting the supervisor"
+}
+
+// systemdWhitespace is the whitespace systemd trims from unit lines and
+// separates the words of a setting with (WHITESPACE in its string-util.h).
+const systemdWhitespace = " \t\n\r"
+
+// systemdUnitLine is a logical line of a unit file, numbered by the physical
+// line it starts on.
+type systemdUnitLine struct {
+	number int
+	text   string
+}
+
+// systemdUnitLines splits unit data into logical lines the way systemd reads
+// a unit file (systemd.syntax(7)): a line whose first non-blank character is
+// '#' or ';' is a comment and is skipped, also inside a continued line, and a
+// line ending in a backslash that is not itself escaped continues on the next
+// line, the backslash replaced by a space.
+func systemdUnitLines(data []byte) []systemdUnitLine {
+	var lines []systemdUnitLine
+	var text strings.Builder
+	start, continued := 0, false
+	for i, raw := range strings.Split(string(data), "\n") {
+		raw = strings.TrimSuffix(raw, "\r")
+		if trimmed := strings.TrimLeft(raw, systemdWhitespace); trimmed != "" && (trimmed[0] == '#' || trimmed[0] == ';') {
+			continue
+		}
+		if !continued {
+			start = i + 1
+		}
+		continued = systemdLineContinues(raw)
+		if continued {
+			text.WriteString(raw[:len(raw)-1])
+			text.WriteByte(' ')
+			continue
+		}
+		text.WriteString(raw)
+		lines = append(lines, systemdUnitLine{number: start, text: text.String()})
+		text.Reset()
+	}
+	if continued {
+		lines = append(lines, systemdUnitLine{number: start, text: text.String()})
+	}
+	return lines
+}
+
+// systemdLineContinues reports whether line ends in a backslash that is not
+// itself escaped by the one before it.
+func systemdLineContinues(line string) bool {
+	return (len(line)-len(strings.TrimRight(line, `\`)))%2 == 1
+}
+
+// systemdUnitEnvironment is the environment the Environment= settings of the
+// [Service] section of the unit data assign, read the way systemd reads them
+// (systemd.syntax(7), config_parse_environ): over logical lines
+// (systemdUnitLines), each value split into whitespace-separated assignments
+// with quote removal and C-style unescaping inside and outside either quote
+// (gc writes NAME="<Go-quoted value>"). A later assignment of a key wins, an
+// empty Environment= resets the list, and specifiers such as %h are kept
+// verbatim.
+//
+// What systemd ignores with a warning, while still loading the unit, is left
+// out and described in ignored by line and position only, since a value can
+// be a credential: a word without KEY=, and, from a syntax error on (an
+// unbalanced quote, a bad escape), the rest of its line. A section header
+// systemd cannot parse, which stops it loading the unit at all, is the one
+// error.
+func systemdUnitEnvironment(data []byte) (env map[string]string, ignored []string, err error) {
+	env = make(map[string]string)
+	section := ""
+	for _, line := range systemdUnitLines(data) {
+		text := strings.Trim(line.text, systemdWhitespace)
+		if strings.HasPrefix(text, "[") {
+			if !strings.HasSuffix(text, "]") {
+				return nil, nil, fmt.Errorf("line %d: invalid section header", line.number)
+			}
+			section = text
+			continue
+		}
+		directive, value, ok := strings.Cut(text, "=")
+		if section != "[Service]" || !ok || strings.Trim(directive, systemdWhitespace) != "Environment" {
+			continue
+		}
+		value = strings.Trim(value, systemdWhitespace)
+		if value == "" {
+			clear(env)
+			continue
+		}
+		ignored = append(ignored, assignSystemdEnvironment(env, value, line.number)...)
+	}
+	return env, ignored, nil
+}
+
+// assignSystemdEnvironment assigns to env the words of value, the
+// Environment= setting on line lineNo, as systemd does, and describes the
+// assignments systemd ignores.
+func assignSystemdEnvironment(env map[string]string, value string, lineNo int) []string {
+	words, err := splitSystemdWords(value)
+	var ignored []string
+	for i, word := range words {
+		key, val, ok := strings.Cut(word, "=")
+		if !ok || key == "" {
+			ignored = append(ignored, fmt.Sprintf("line %d, assignment %d: no KEY=", lineNo, i+1))
+			continue
+		}
+		env[key] = val
+	}
+	if err != nil {
+		ignored = append(ignored, fmt.Sprintf("line %d, assignment %d and the rest of the line: %v", lineNo, len(words)+1, err))
+	}
+	return ignored
+}
+
+// splitSystemdWords splits s into words the way systemd's extract_first_word
+// splits an Environment= setting (EXTRACT_CUNESCAPE|EXTRACT_UNQUOTE): words
+// are separated by whitespace, single and double quotes group text into a
+// word and are removed, and a backslash escape is decoded C-style inside
+// either quote and outside them. On a syntax error it also returns the words
+// before the one that failed, which systemd has assigned by then.
 func splitSystemdWords(s string) ([]string, error) {
 	var words []string
 	var word strings.Builder
 	inWord := false
+	var quote byte
 	for i := 0; i < len(s); {
-		switch c := s[i]; c {
-		case ' ', '\t':
+		c, n := s[i], 1
+		switch {
+		case c == '\\':
+			var err error
+			if n, err = unescapeSystemdChar(s[i:], &word); err != nil {
+				return words, err
+			}
+			inWord = true
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			} else {
+				word.WriteByte(c)
+			}
+		case c == '\'' || c == '"':
+			quote, inWord = c, true
+		case strings.IndexByte(systemdWhitespace, c) >= 0:
 			if inWord {
 				words = append(words, word.String())
 				word.Reset()
 				inWord = false
 			}
-			i++
-		case '\'':
-			end := strings.IndexByte(s[i+1:], '\'')
-			if end < 0 {
-				return nil, errors.New("unbalanced single quote")
-			}
-			word.WriteString(s[i+1 : i+1+end])
-			inWord = true
-			i += end + 2
-		case '"':
-			i++
-			closed := false
-			for i < len(s) && !closed {
-				switch s[i] {
-				case '"':
-					closed = true
-					i++
-				case '\\':
-					n, err := unescapeSystemdChar(s[i:], &word)
-					if err != nil {
-						return nil, err
-					}
-					i += n
-				default:
-					word.WriteByte(s[i])
-					i++
-				}
-			}
-			if !closed {
-				return nil, errors.New("unbalanced double quote")
-			}
-			inWord = true
-		case '\\':
-			n, err := unescapeSystemdChar(s[i:], &word)
-			if err != nil {
-				return nil, err
-			}
-			inWord = true
-			i += n
 		default:
 			word.WriteByte(c)
 			inWord = true
-			i++
 		}
+		i += n
 	}
-	if inWord {
+	switch {
+	case quote == '\'':
+		return words, errors.New("unbalanced single quote")
+	case quote == '"':
+		return words, errors.New("unbalanced double quote")
+	case inWord:
 		words = append(words, word.String())
 	}
 	return words, nil
 }
 
 // unescapeSystemdChar decodes the backslash escape at the start of s into
-// word and returns the number of bytes it consumed.
+// word the way systemd's cunescape_one does, which refuses a NUL, and returns
+// the number of bytes it consumed. Its errors never quote s, which can be
+// part of a credential.
 func unescapeSystemdChar(s string, word *strings.Builder) (int, error) {
 	if len(s) < 2 {
 		return 0, errors.New("trailing backslash")
@@ -277,8 +445,8 @@ func unescapeSystemdChar(s string, word *strings.Builder) (int, error) {
 		return 2, nil
 	}
 	value, multibyte, tail, err := strconv.UnquoteChar(s, '"')
-	if err != nil {
-		return 0, fmt.Errorf("invalid escape %q: %w", s[:2], err)
+	if err != nil || value == 0 {
+		return 0, errors.New("invalid escape sequence")
 	}
 	if multibyte {
 		word.WriteRune(value)

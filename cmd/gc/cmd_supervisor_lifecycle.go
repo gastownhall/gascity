@@ -164,8 +164,10 @@ var (
 	supervisorRuntimeGOOS                               = goruntime.GOOS
 	supervisorWorkspaceServiceCleanupWarnings io.Writer = os.Stderr
 	// supervisorInstallForce is set true by --force on 'gc supervisor install'.
-	// It permits overwriting an existing service unit that references a
-	// different gc binary. Exposed as a var so tests can override it directly.
+	// It permits overwriting an existing service file that references a
+	// different gc binary, or whose environment cannot be read (that
+	// environment is then not kept). Exposed as a var so tests can override
+	// it directly.
 	supervisorInstallForce bool
 
 	// supervisorServiceManagerActive reports whether the platform service
@@ -1179,17 +1181,32 @@ func ensureSupervisorRunning(stdout, stderr io.Writer) int {
 	}
 	// Always regenerate the service file so upgrades pick up template
 	// changes (e.g. PATH captured from the user's shell).
-	if doSupervisorInstall(stdout, stderr) != 0 {
-		if supervisorAlive() != 0 {
-			return 0
-		}
-		// Fall back to bare start if install fails (e.g., unsupported OS).
-		return startBareSupervisor(stdout, stderr, false, true)
+	if code := doSupervisorInstall(stdout, stderr); code != 0 {
+		return supervisorInstallFallback(code, stdout, stderr)
 	}
 	if supervisorAliveHook() != 0 {
 		return 0
 	}
 	return waitForSupervisorReady(stderr)
+}
+
+// supervisorInstallFallback is ensureSupervisorRunning's answer to its
+// install failing with code: success when a supervisor is running anyway,
+// else a bare start outside the service (e.g., unsupported OS, an
+// unreachable user manager). It starts nothing after
+// supervisorInstallExitEnvUnreadable, the refusal to overwrite a service
+// file whose environment cannot be read: a supervisor started then would run
+// without that environment, with this shell's whole environment instead
+// (#6966) and no service manager to restart it. The refusal has named the
+// remedy.
+func supervisorInstallFallback(code int, stdout, stderr io.Writer) int {
+	if supervisorAlive() != 0 {
+		return 0
+	}
+	if code == supervisorInstallExitEnvUnreadable {
+		return 1
+	}
+	return startBareSupervisor(stdout, stderr, false, true)
 }
 
 func platformSupervisorHomeOverrideError() (string, bool) {
@@ -1628,7 +1645,7 @@ starts on login.`,
 		},
 	}
 	cmd.Flags().BoolVar(&supervisorInstallForce, "force", false,
-		"overwrite an existing service unit even if it references a different gc binary")
+		"overwrite an existing service file even if it references a different gc binary or its environment cannot be read (that environment is not kept)")
 	return cmd
 }
 
@@ -2350,7 +2367,7 @@ func launchdPlistEnvironment(data []byte) (map[string]string, error) {
 			return nil, errors.New("no XML plist <dict> found")
 		}
 		if err != nil {
-			return nil, fmt.Errorf("parsing plist XML: %w", err)
+			return nil, unreadablePlistError(err)
 		}
 		start, ok := tok.(xml.StartElement)
 		if !ok || start.Name.Local != "dict" {
@@ -2358,7 +2375,7 @@ func launchdPlistEnvironment(data []byte) (map[string]string, error) {
 		}
 		root, err := parsePlistDict(dec)
 		if err != nil {
-			return nil, fmt.Errorf("parsing plist dict: %w", err)
+			return nil, unreadablePlistError(err)
 		}
 		envDict := root["EnvironmentVariables"].dict
 		env := make(map[string]string, len(envDict))
@@ -2367,6 +2384,18 @@ func launchdPlistEnvironment(data []byte) (map[string]string, error) {
 		}
 		return env, nil
 	}
+}
+
+// unreadablePlistError reports err, a failure to parse a plist as XML, by
+// line only: the XML decoder's own message can quote the document (an
+// entity error echoes the text after a raw '&'), and a plist environment
+// holds credentials.
+func unreadablePlistError(err error) error {
+	var syntaxErr *xml.SyntaxError
+	if errors.As(err, &syntaxErr) {
+		return fmt.Errorf("not a readable XML plist (line %d)", syntaxErr.Line)
+	}
+	return errors.New("not a readable XML plist")
 }
 
 func parsePlistDict(dec *xml.Decoder) (map[string]plistValue, error) {
@@ -2579,23 +2608,12 @@ func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Wri
 		!checkSupervisorInstallBinaryGuard("plist", path, supervisorLaunchdPlistGCPath(string(existing)), data.GCPath, stdout, stderr) {
 		return 1
 	}
-	var installedEnv map[string]string
-	installedEnvRead := false
-	if hadCurrent {
-		env, err := launchdPlistEnvironment(existing)
-		if err != nil {
-			if !supervisorInstallForce {
-				fmt.Fprintf(stderr, "gc supervisor install: cannot read the environment of existing plist %s: %v; refusing to overwrite it and lose that environment. Convert it to an XML plist with 'plutil -convert xml1 %s' and rerun, or run 'gc supervisor install --force' to overwrite it without keeping its environment.\n", path, err, path) //nolint:errcheck // best-effort stderr
-				return 1
-			}
-			warnSupervisorServiceEnvNotKept(stderr, "plist", path, err)
-		} else {
-			installedEnv, installedEnvRead = env, true
-		}
+	rewrite, ok := newSupervisorServiceEnvRewrite(supervisorLaunchdServiceEnv, path, existing, hadCurrent, data, stderr)
+	if !ok {
+		return supervisorInstallExitEnvUnreadable
 	}
-	carry := carryInstalledSupervisorServiceEnv(data, installedEnv)
-	warnSupervisorServiceEnvInvalid(stderr, "plist", path, carry.invalid)
-	content, err := renderSupervisorTemplate(supervisorLaunchdTemplate, carry.data)
+	rewrite.warnDropped(stderr)
+	content, err := renderSupervisorTemplate(supervisorLaunchdTemplate, rewrite.carry.data)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: rendering plist: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -2605,13 +2623,9 @@ func installSupervisorLaunchd(data *supervisorServiceData, stdout, stderr io.Wri
 		fmt.Fprintf(stdout, "Installed launchd service: %s\n", path) //nolint:errcheck // best-effort stdout
 		return 0
 	}
-	if installedEnvRead && !contentUnchanged {
-		renderedEnv, err := launchdPlistEnvironment([]byte(content))
-		if err != nil {
-			fmt.Fprintf(stderr, "gc supervisor install: reading rendered plist environment: %v\n", err) //nolint:errcheck // best-effort stderr
-			return 1
-		}
-		reportSupervisorServiceRewrite(stderr, path, "restarting the supervisor", diffSupervisorServiceEnv(installedEnv, renderedEnv, carry))
+	if err := rewrite.report(stderr, "restarting the supervisor", content); err != nil {
+		fmt.Fprintf(stderr, "gc supervisor install: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -2745,28 +2759,17 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 		!checkSupervisorInstallBinaryGuard("unit", path, supervisorSystemdExecStartBinary(string(existing)), data.GCPath, stdout, stderr) {
 		return 1
 	}
-	var installedEnv map[string]string
-	installedEnvRead := false
-	if hadCurrent {
-		env, err := systemdUnitEnvironment(existing)
-		if err != nil {
-			if !supervisorInstallForce {
-				fmt.Fprintf(stderr, "gc supervisor install: cannot read the environment of existing unit %s: %v; refusing to overwrite it and lose that environment. Fix its Environment= lines and rerun, or run 'gc supervisor install --force' to overwrite it without keeping its environment.\n", path, err) //nolint:errcheck // best-effort stderr
-				return 1
-			}
-			warnSupervisorServiceEnvNotKept(stderr, "unit", path, err)
-		} else {
-			installedEnv, installedEnvRead = env, true
-		}
+	rewrite, ok := newSupervisorServiceEnvRewrite(supervisorSystemdServiceEnv, path, existing, hadCurrent, data, stderr)
+	if !ok {
+		return supervisorInstallExitEnvUnreadable
 	}
-	carry := carryInstalledSupervisorServiceEnv(data, installedEnv)
 
 	// Bail out before we touch the unit file when there is no per-user
 	// systemd manager to load it. Otherwise daemon-reload + enable both
 	// fail and the rollback path tries daemon-reload again, producing
 	// 2-3 cascading "systemctl --user" errors that obscure the real
 	// problem. Callers (notably ensureSupervisorRunning) already fall
-	// back to a detached supervisor when install returns non-zero, so a
+	// back to a detached supervisor when install fails this way, so a
 	// single clean error is the right shape here.
 	if !supervisorSystemctlUserAvailable() {
 		fmt.Fprintf(stderr, //nolint:errcheck // best-effort stderr
@@ -2779,8 +2782,8 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 		return 1
 	}
 
-	warnSupervisorServiceEnvInvalid(stderr, "unit", path, carry.invalid)
-	content, err := renderSupervisorTemplate(supervisorSystemdTemplate, carry.data)
+	rewrite.warnDropped(stderr)
+	content, err := renderSupervisorTemplate(supervisorSystemdTemplate, rewrite.carry.data)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: rendering unit: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -2809,17 +2812,9 @@ func installSupervisorSystemd(data *supervisorServiceData, stdout, stderr io.Wri
 			return 1
 		}
 	}
-	if installedEnvRead && contentChanged {
-		renderedEnv, err := systemdUnitEnvironment([]byte(content))
-		if err != nil {
-			fmt.Fprintf(stderr, "gc supervisor install: reading rendered unit environment: %v\n", err) //nolint:errcheck // best-effort stderr
-			return 1
-		}
-		action := "starting the supervisor"
-		if active {
-			action = "warm-refreshing (restarting) the supervisor"
-		}
-		reportSupervisorServiceRewrite(stderr, path, action, diffSupervisorServiceEnv(installedEnv, renderedEnv, carry))
+	if err := rewrite.report(stderr, supervisorSystemdRewriteAction(active), content); err != nil {
+		fmt.Fprintf(stderr, "gc supervisor install: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
 	}
 	if err := writeSupervisorServiceFile(path, []byte(content)); err != nil {
 		fmt.Fprintf(stderr, "gc supervisor install: writing unit: %v\n", err) //nolint:errcheck // best-effort stderr
