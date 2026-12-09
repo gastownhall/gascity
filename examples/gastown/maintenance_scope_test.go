@@ -1644,3 +1644,58 @@ func TestJsonlExportRecordsHaltScopeExport(t *testing.T) {
 		t.Fatalf("HALT scope city = %+v, want last_export_at %s", got, rec.LastRunAt)
 	}
 }
+
+// AC-2: a scope that is unreachable or fails to export keeps its last
+// successful export time, or starts being tracked when it has none, and a
+// later successful export replaces the tracking with an export time.
+func TestJsonlExportTracksFailingScopes(t *testing.T) {
+	f := newScopeFixture(t, `
+  *"SELECT * FROM "*"hq"*".issues"*)
+    printf '{"rows":[{"id":"hq-1","title":"city work","issue_type":"task"}]}\n'
+    ;;
+  *"SELECT * FROM "*"webdb"*".issues"*)
+    if [ -n "${FAKE_WEB_EXPORT_BROKEN:-}" ]; then printf 'not json\n'; else printf '{"rows":[{"id":"web-1","title":"web work","issue_type":"task"}]}\n'; fi
+    ;;
+  *"SELECT * FROM "*".issues"*)
+    printf '{"rows":[{"id":"rig-1","title":"rig work","issue_type":"task"}]}\n'
+    ;;`)
+	f.env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api","hq":false},{"name":"web","hq":false},{"name":"fresh","hq":false},{"name":"old","hq":false}]}`
+	f.env["FAKE_SCOPE_DBS"] = "city=hq rig:api=apidb rig:web=webdb rig:fresh=freshdb rig:old=olddb"
+	f.env["FAKE_UNREACHABLE_SCOPES"] = "rig:api rig:fresh rig:old"
+	f.env["FAKE_WEB_EXPORT_BROKEN"] = "1"
+	archive := filepath.Join(f.cityDir, "archive")
+	jsonlScopeEnv(t, f, archive)
+	stateDir := t.TempDir()
+	f.env["GC_PACK_STATE_DIR"] = stateDir
+	const trackedStamp = "2020-02-03T04:05:06Z"
+	statePath := writeJSONLExportState(t, stateDir, `{"scope_exports":{"last_run_at":"`+seededStamp+`","scopes":{`+
+		`"rig:api":{"last_export_at":"`+seededStamp+`"},`+
+		`"rig:web":{"tracked_since":"`+trackedStamp+`"},`+
+		`"rig:old":{"tracked_since":"`+trackedStamp+`"}}}}`)
+
+	runScript(t, coreScriptPath("jsonl-export.sh"), f.env)
+	_, rec := readJSONLExportState(t, statePath)
+	requireRecentRun(t, rec)
+	for scope, want := range map[string]jsonlScopeExportEntry{
+		"city":      {LastExportAt: rec.LastRunAt},
+		"rig:api":   {LastExportAt: seededStamp},
+		"rig:web":   {TrackedSince: trackedStamp},
+		"rig:old":   {TrackedSince: trackedStamp},
+		"rig:fresh": {TrackedSince: rec.LastRunAt},
+	} {
+		if got := rec.Scopes[scope]; got != want {
+			t.Fatalf("failing run: scope %s = %+v, want %+v (all: %v)", scope, got, want, rec.Scopes)
+		}
+	}
+
+	delete(f.env, "FAKE_UNREACHABLE_SCOPES")
+	delete(f.env, "FAKE_WEB_EXPORT_BROKEN")
+	runScript(t, coreScriptPath("jsonl-export.sh"), f.env)
+	_, rec = readJSONLExportState(t, statePath)
+	requireRecentRun(t, rec)
+	for _, scope := range []string{"city", "rig:api", "rig:web", "rig:fresh", "rig:old"} {
+		if got := rec.Scopes[scope]; got != (jsonlScopeExportEntry{LastExportAt: rec.LastRunAt}) {
+			t.Fatalf("recovered run: scope %s = %+v, want only last_export_at %s", scope, got, rec.LastRunAt)
+		}
+	}
+}

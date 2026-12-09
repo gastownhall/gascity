@@ -369,11 +369,16 @@ has_pending_archive_push() {
 #   }
 #
 # last_export_at is the run time of the scope's last export that reached the
-# archive. The scope loop lists each scope it exported this run (unchanged data
-# included) in SCOPE_EXPORTED (newline-separated labels); every other entry is
-# kept as it was.
+# archive; tracked_since is when a scope that has never exported was first seen
+# failing. The scope loop sorts each scope it visits into a list
+# (newline-separated labels):
+#   SCOPE_EXPORTED  exported this run (unchanged data included)
+#   SCOPE_FAILED    unreachable or export failed: keeps its entry, or starts
+#                   tracking when it has none, and never gains a success
+# Every other entry is kept as it was.
 SCOPE_RUN_AT=""
 SCOPE_EXPORTED=""
+SCOPE_FAILED=""
 
 # scope_list_add <list> <label> prints list with label appended. The
 # separator leads, because command substitution strips trailing newlines.
@@ -392,13 +397,15 @@ record_scope_exports() {
 
     if ! updated=$(read_state_json | jq -c \
         --arg now "$SCOPE_RUN_AT" \
-        --arg exported "$SCOPE_EXPORTED" '
+        --arg exported "$SCOPE_EXPORTED" \
+        --arg failed "$SCOPE_FAILED" '
         def labels: split("\n") | map(select(length > 0));
         (.scope_exports // {"scopes": {}}) as $prev
         | if ($prev | type) != "object" or (($prev.scopes // {}) | type) != "object" then
             error("scope_exports must be an object whose scopes is an object")
           else . end
         | ($prev.scopes // {}
+            | reduce ($failed | labels)[] as $l (.; if has($l) then . else .[$l] = {"tracked_since": $now} end)
             | reduce ($exported | labels)[] as $l (.; .[$l] = {"last_export_at": $now})
           ) as $scopes
         | .scope_exports = ($prev + {"last_run_at": $now, "scopes": $scopes})
@@ -1304,6 +1311,7 @@ while IFS= read -r SCOPE_SPEC; do
         TOTAL_DBS=$((TOTAL_DBS + 1))
         record_failed_db "$SCOPE_LABEL"
         order_outcome_scope_skipped "$SCOPE_LABEL" "bead store unreachable"
+        SCOPE_FAILED=$(scope_list_add "$SCOPE_FAILED" "$SCOPE_LABEL")
         continue
     fi
     case "
@@ -1323,6 +1331,7 @@ $SCOPE_DB
     if ! export_scope; then
         record_failed_db "$DB"
         order_outcome_scope_skipped "$SCOPE_LABEL" "export failed"
+        SCOPE_FAILED=$(scope_list_add "$SCOPE_FAILED" "$SCOPE_LABEL")
         continue
     fi
 
