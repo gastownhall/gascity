@@ -609,12 +609,14 @@ old_umask=$(umask)
 umask 077
 mkdir -p "$lock_root" || {
   umask "$old_umask"
-  printf 'compact: unable to create lock directory %s\n' "$lock_root" >&2
+  printf 'compact: unable to create lock directory %s — the lock root must be a directory this user owns; GC_DOLT_COMPACT_LOCK_ROOT can point the compactor at a private directory\n' \
+    "$lock_root" >&2
   exit 1
 }
 umask "$old_umask"
 chmod 700 "$lock_root" 2>/dev/null || {
-  printf 'compact: unable to secure lock directory %s\n' "$lock_root" >&2
+  printf 'compact: unable to secure lock directory %s — another Unix user may own it; the lock root must be a directory this user owns, and GC_DOLT_COMPACT_LOCK_ROOT can point the compactor at a private directory\n' \
+    "$lock_root" >&2
   exit 1
 }
 lock_path="$lock_root/${lock_key}.lock"
