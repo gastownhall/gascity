@@ -326,44 +326,78 @@ func (c *jsonlArchiveDoctorCheck) Run(_ *doctor.CheckContext) *doctor.CheckResul
 	return withScopeExportFindings(r, scopeFindings)
 }
 
-// scopeExportFindings names each scope in a scope_exports record whose last
-// export, or tracking start when it has never exported, is more than
-// jsonlScopeExportMaxAge before now. Findings are sorted. An absent record
-// yields none: freshness is then unmeasured, not stale.
+// scopeExportFindings evaluates a scope_exports record at now. An absent
+// record yields nothing: freshness is then unmeasured, not stale. A record
+// that is present but unusable yields its problems, so corrupt evidence is
+// not mistaken for absent evidence. A run older than jsonlScopeExportMaxAge
+// yields nothing: with no recent run there is no recent measurement, and the
+// scheduled-order checks own an exporter that stopped running. Otherwise each
+// scope whose last export, or tracking start when it has never exported, is
+// more than jsonlScopeExportMaxAge old is named. Results are sorted.
 func scopeExportFindings(raw json.RawMessage, now time.Time) []string {
 	if len(raw) == 0 {
 		return nil
 	}
-	var rec jsonlScopeExports
+	var rec *jsonlScopeExports
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return nil
+		return []string{fmt.Sprintf("scope_exports record is malformed: %v", err)}
+	}
+	if rec == nil {
+		return []string{"scope_exports record is malformed: null"}
+	}
+
+	var problems []string
+	runAt, problem := scopeExportTime("last_run_at", rec.LastRunAt, now)
+	if problem != "" {
+		problems = append(problems, problem)
+	}
+	if rec.Scopes == nil {
+		problems = append(problems, "scope_exports record has no scopes object")
 	}
 	var findings []string
 	for scope, entry := range rec.Scopes {
-		if finding, stale := staleScopeExportFinding(scope, entry, now); stale {
-			findings = append(findings, finding)
+		field, value, what := "last_export_at", entry.LastExportAt, "last export"
+		if value == "" {
+			field, value, what = "tracked_since", entry.TrackedSince, "no export since tracking began"
 		}
+		if value == "" {
+			problems = append(problems, fmt.Sprintf("scope_exports scope %s has neither last_export_at nor tracked_since", scope))
+			continue
+		}
+		at, problem := scopeExportTime("scope "+scope+" "+field, value, now)
+		if problem != "" {
+			problems = append(problems, problem)
+			continue
+		}
+		if age := now.Sub(at); age > jsonlScopeExportMaxAge {
+			findings = append(findings, fmt.Sprintf("scope %s: %s %s ago, over the %s limit", scope, what, age.Round(time.Minute), jsonlScopeExportMaxAge))
+		}
+	}
+	if len(problems) > 0 {
+		sort.Strings(problems)
+		return problems
+	}
+	if now.Sub(runAt) > jsonlScopeExportMaxAge {
+		return nil
 	}
 	sort.Strings(findings)
 	return findings
 }
 
-// staleScopeExportFinding reports whether one scope entry is over the age
-// limit and, if so, the finding that names it.
-func staleScopeExportFinding(scope string, entry jsonlScopeExport, now time.Time) (string, bool) {
-	stampText, what := entry.LastExportAt, "last export"
-	if stampText == "" {
-		stampText, what = entry.TrackedSince, "no export since tracking began"
+// scopeExportTime parses one required scope_exports timestamp, returning a
+// problem naming the field when it is missing, not RFC3339, or after now.
+func scopeExportTime(field, value string, now time.Time) (time.Time, string) {
+	if value == "" {
+		return time.Time{}, fmt.Sprintf("scope_exports %s is missing", field)
 	}
-	at, err := time.Parse(time.RFC3339, stampText)
+	at, err := time.Parse(time.RFC3339, value)
 	if err != nil {
-		return "", false
+		return time.Time{}, fmt.Sprintf("scope_exports %s %q is not an RFC3339 time", field, value)
 	}
-	age := now.Sub(at)
-	if age <= jsonlScopeExportMaxAge {
-		return "", false
+	if at.After(now) {
+		return time.Time{}, fmt.Sprintf("scope_exports %s %s is in the future", field, value)
 	}
-	return fmt.Sprintf("scope %s: %s %s ago, over the %s limit", scope, what, age.Round(time.Minute), jsonlScopeExportMaxAge), true
+	return at, ""
 }
 
 // withScopeExportFindings adds scope-export findings to a mode result. A
@@ -380,7 +414,7 @@ func withScopeExportFindings(r *doctor.CheckResult, findings []string) *doctor.C
 	}
 	r.Message += "; " + strings.Join(findings, "; ")
 	r.Details = append(r.Details, findings...)
-	const hint = `see why the scope is not exporting with "gc order history jsonl-export" and "gc order check"`
+	const hint = `inspect the jsonl-export runs with "gc order history jsonl-export" and "gc order check"`
 	if r.FixHint == "" {
 		r.FixHint = hint
 	} else {
