@@ -12,6 +12,7 @@ go_library(
         "fragment.go",
         "graph.go",
         "graphv2_validation.go",
+        "input_lifecycle.go",
         "parser.go",
         "ralph.go",
         "range.go",
