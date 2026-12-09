@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -615,9 +616,12 @@ func TestResolveWorkerSessionRuntimeFallsBackToStoredCommandWhenTemplateOverride
 		WorkDir:  t.TempDir(),
 	}
 
+	var buf bytes.Buffer
+	restore := captureLog(t, &buf)
 	runtimeCfg, err := srv.resolveWorkerSessionRuntimeWithMetadata(info, "", map[string]string{
 		"template_overrides": `{`,
 	})
+	restore()
 	if err != nil {
 		t.Fatalf("resolveWorkerSessionRuntimeWithMetadata: %v", err)
 	}
@@ -626,6 +630,113 @@ func TestResolveWorkerSessionRuntimeFallsBackToStoredCommandWhenTemplateOverride
 	}
 	if got, want := runtimeCfg.Command, "/bin/echo --stored"; got != want {
 		t.Fatalf("Command = %q, want %q", got, want)
+	}
+	assertSessionFallbackWarning(t, buf.String(), info.ID, "parsing template overrides")
+}
+
+// probeOnlyFakeState returns a session fake state whose only provider is the
+// #8507 probe: a closed permission_mode option whose declared choices map to
+// --mode flags, and no agent templates, so a session resolves it by bare
+// provider name.
+func probeOnlyFakeState(t *testing.T) *fakeState {
+	t.Helper()
+	fs := newSessionFakeState(t)
+	fs.cfg = &config.City{
+		Workspace: config.Workspace{Name: "test-city"},
+		Providers: map[string]config.ProviderSpec{
+			"probe": {
+				Command:   "probe-cli",
+				PathCheck: "true",
+				OptionsSchema: []config.ProviderOption{{
+					Key: "permission_mode",
+					Choices: []config.OptionChoice{
+						{Value: "default", FlagArgs: []string{"--mode", "default"}},
+						{Value: "plan", FlagArgs: []string{"--mode", "plan"}},
+					},
+				}},
+			},
+		},
+	}
+	return fs
+}
+
+// assertSessionFallbackWarning asserts the log output holds exactly one
+// fallback warning for the session. The warning line must carry both the
+// diagnostic marker and the session id, and when wantDiagnostic is set, that
+// error text too; unrelated log lines are not counted.
+func assertSessionFallbackWarning(t *testing.T, logOutput, sessionID, wantDiagnostic string) {
+	t.Helper()
+	const marker = "unhonored template option pin"
+	count := 0
+	for _, line := range strings.Split(strings.TrimSpace(logOutput), "\n") {
+		if !strings.Contains(line, marker) {
+			continue
+		}
+		if !strings.Contains(line, sessionID) {
+			t.Fatalf("fallback warning without session id %s:\n  %s", sessionID, line)
+		}
+		if wantDiagnostic != "" && !strings.Contains(line, wantDiagnostic) {
+			t.Fatalf("fallback warning missing %q:\n  %s", wantDiagnostic, line)
+		}
+		count++
+	}
+	if count != 1 {
+		t.Fatalf("fallback warnings for session %s = %d, want 1; log output:\n%s", sessionID, count, logOutput)
+	}
+}
+
+// TestResolveWorkerSessionRuntimeLogsUnhonoredTemplateOptionPin locks #8507
+// on the production seam: when a session's pinned template option cannot be
+// honored, the worker-factory resolver still resolves with the fallback
+// command but says so — one warning naming the session and the resolution
+// error, matching the cmd/gc worker path's warn-and-continue behavior.
+func TestResolveWorkerSessionRuntimeLogsUnhonoredTemplateOptionPin(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		overrides      string
+		wantCommand    string
+		wantDiagnostic string
+	}{
+		{
+			name:           "undeclared closed-option value",
+			overrides:      `{"permission_mode":"bogus"}`,
+			wantCommand:    "probe-cli --mode default",
+			wantDiagnostic: "invalid value for permission_mode: bogus",
+		},
+		{
+			name:           "unknown option key",
+			overrides:      `{"effort":"high"}`,
+			wantCommand:    "probe-cli --mode default",
+			wantDiagnostic: "unknown option: effort",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := probeOnlyFakeState(t)
+			srv := New(fs)
+			info := session.Info{
+				ID:       "sess-pin",
+				Template: "probe",
+				Command:  "probe-cli --mode default",
+				WorkDir:  t.TempDir(),
+			}
+
+			var buf bytes.Buffer
+			restore := captureLog(t, &buf)
+			runtimeCfg, err := srv.resolveWorkerSessionRuntimeWithMetadata(info, "", map[string]string{
+				"template_overrides": tc.overrides,
+			})
+			restore()
+			if err != nil {
+				t.Fatalf("resolveWorkerSessionRuntimeWithMetadata: %v", err)
+			}
+			if runtimeCfg == nil {
+				t.Fatal("resolveWorkerSessionRuntimeWithMetadata() = nil")
+			}
+			if got, want := runtimeCfg.Command, tc.wantCommand; got != want {
+				t.Fatalf("Command = %q, want %q", got, want)
+			}
+			assertSessionFallbackWarning(t, buf.String(), info.ID, tc.wantDiagnostic)
+		})
 	}
 }
 
