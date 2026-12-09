@@ -516,6 +516,64 @@ func TestRegisterCityWithSupervisorReloadTimeoutStillRequiresReadiness(t *testin
 	}
 }
 
+// When the supervisor is already gone by the time a reload timed out, the
+// readiness wait must still run and report it: never a silent success, and
+// never a zombie retry against a socket that just answered.
+func TestRegisterCityWithSupervisorReloadTimeoutWaitsEvenWhenSupervisorGone(t *testing.T) {
+	gcHome := t.TempDir()
+	t.Setenv("GC_HOME", gcHome)
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	if err := os.MkdirAll(cityPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"bright-lights\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reloads := 0
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int { return 0 },
+		func(_, stderr io.Writer) int {
+			reloads++
+			_, _ = io.WriteString(stderr, "gc supervisor reload: reconcile did not finish before timeout\n")
+			return 1
+		},
+		func() int { return 0 },
+		func(string) (bool, string, bool) { return false, "", false },
+		20*time.Millisecond,
+		time.Millisecond,
+	)
+
+	var stdout, stderr bytes.Buffer
+	code := registerCityWithSupervisor(cityPath, &stdout, &stderr, "gc register", true)
+	if code != 1 {
+		t.Fatalf("registerCityWithSupervisor code = %d, want 1 (the supervisor stopped before the city became ready)\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "supervisor stopped before city became ready") {
+		t.Fatalf("stderr = %q, want supervisor-stopped message", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "keeping registration") {
+		t.Fatalf("stderr = %q, want keep-registration message", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "reconcile failed") {
+		t.Fatalf("stderr = %q, want no reconcile-failed for a reload timeout", stderr.String())
+	}
+	if reloads != 1 {
+		t.Fatalf("reloadSupervisorHook called %d times, want 1", reloads)
+	}
+
+	reg := supervisor.NewRegistry(supervisor.RegistryPath())
+	entries, err := reg.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || canonicalTestPath(entries[0].Path) != canonicalTestPath(cityPath) {
+		t.Fatalf("expected registry to retain %s, got %v", cityPath, entries)
+	}
+}
+
 // reloadSupervisorForCityStart classifies the hook's exit code together with
 // its stderr: only a whole-line timeout report means the reconcile was
 // queued, everything else keeps the fatal handling.
