@@ -99,8 +99,18 @@ def _auto_start_disabled(root):
         return False
     if re.search(r"^\s*dolt\.auto-start:\s*false\s*$", text, re.M):
         return True
-    # Nested form: dolt:\n  auto-start: false
-    return bool(re.search(r"^dolt:\s*\n(?:[ \t]+.*\n)*?[ \t]+auto-start:\s*false\s*$", text, re.M))
+    # Nested form: dolt:\n  auto-start: false. Parsed line by line: a regex
+    # over the indented block can backtrack exponentially (CodeQL py/redos).
+    in_dolt = False
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if line[0] not in " \t":
+            in_dolt = line.rstrip() == "dolt:" or re.fullmatch(r"dolt:\s*", line) is not None
+            continue
+        if in_dolt and re.fullmatch(r"[ \t]+auto-start:\s*false\s*", line):
+            return True
+    return False
 
 
 def via_gc(root):
