@@ -1863,6 +1863,7 @@ go_test(
         "fingerprint_change_policy_test.go",
         "formula_attribution_test.go",
         "formula_cook_attach_class_test.go",
+        "formula_cook_unfinished_test.go",
         "formula_resolve_test.go",
         "fresh_wake_blocked_demand_test.go",
         "frontdoor_di_guard_test.go",
