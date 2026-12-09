@@ -224,7 +224,10 @@ func TestProbeCitySchemaStatesSkipsBd13(t *testing.T) {
 
 // The probe gate judges the bd the stores run, which every scope's runner
 // takes from the city's pin: a city that pins bd 1.4 is probed with bd 1.3 on
-// PATH, and a city that pins bd 1.3 is not probed with bd 1.4 on PATH.
+// PATH, and a city that pins bd 1.3 is not probed with bd 1.4 on PATH. The
+// steps for a pinned city run its pin: `cd` does not apply the city's
+// workspace.env, so a bare bd would be the bd 1.3 on the operator's PATH,
+// which cannot migrate the store.
 func TestProbeCitySchemaStatesFollowsThePinnedBD(t *testing.T) {
 	for _, tt := range []struct {
 		name, pathLine, pinLine string
@@ -235,16 +238,43 @@ func TestProbeCitySchemaStatesFollowsThePinnedBD(t *testing.T) {
 		{name: "pinned 1.3, bd 1.4 on PATH", pathLine: "bd version 1.4.0", pinLine: "bd version 1.3.4", wantVersion: "1.3.4"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			gate := schemaProbeBDVersion
-			census := stubSchemaProbe(t, "", nil, nil)
-			schemaProbeBDVersion = gate
 			p := stubBDPair(t, tt.pathLine, tt.pinLine)
-			res := probeCitySchemaStates(p.pinnedCity(t), &config.City{}, schemaProbeOptions{})
+			city := p.pinnedCity(t)
+			gate := schemaProbeBDVersion
+			census := stubSchemaProbe(t, "", nil, map[string]string{city: bd14ProxiedRead})
+			schemaProbeBDVersion = gate
+			res := probeCitySchemaStates(city, &config.City{}, schemaProbeOptions{})
 			if res.Probed != tt.wantProbed || res.BDVersion != tt.wantVersion {
 				t.Fatalf("probe = %+v, want probed=%v judging the pinned bd %s", res, tt.wantProbed, tt.wantVersion)
 			}
 			if calls := census.all(); (len(calls) > 0) != tt.wantProbed {
 				t.Fatalf("probe ran %q, want bd reads only when probed", calls)
+			}
+			if !tt.wantProbed {
+				return
+			}
+
+			pin := shellQuoteIfNeeded(p.pinBD)
+			inStore := "cd " + shellQuoteIfNeeded(city) + " && BEADS_DIR=" + shellQuoteIfNeeded(filepath.Join(city, ".beads")) + " "
+			wantCommand := inStore + pin + " migrate schema"
+			text := migrationGuidanceText(city, res.BDVersion, res.Scopes)
+			for _, want := range []string{
+				"gc: bd 1.4.0 (the city's pinned " + p.pinBD + ") is installed, and these beads stores still use the bd 1.3 schema.\n",
+				"schema v66 -> v74   " + wantCommand + "\n",
+				"  2. Point the city's bd pin at bd 1.3.4.\n",
+			} {
+				if !strings.Contains(text, want) {
+					t.Errorf("guidance missing %q:\n%s", want, text)
+				}
+			}
+			for _, bare := range []string{".beads bd migrate schema", ".beads bd dolt stop", "Install bd 1.3.4"} {
+				if strings.Contains(text, bare) {
+					t.Errorf("guidance names the bd on PATH (%q), not the city's pin:\n%s", bare, text)
+				}
+			}
+			rep := beadsSchemaMigrationReport(city, res)
+			if len(rep.Scopes) != 1 || rep.Scopes[0].Command != wantCommand {
+				t.Fatalf("doctor scopes = %+v, want the city's command %q", rep.Scopes, wantCommand)
 			}
 		})
 	}
@@ -295,8 +325,11 @@ func TestMigrationCommandForEachTopology(t *testing.T) {
 		{"proxied rig", scopeSchemaState{Kind: "rig", Name: "fe", Root: "/r/fe", CityPath: "/c"}, "cd /r/fe && BEADS_DIR=/r/fe/.beads bd migrate schema"},
 		{"proxied rig with remote", scopeSchemaState{Kind: "rig", Name: "fe", Root: "/r/fe", CityPath: "/c", Remedy: remedyForceOneClone}, "cd /r/fe && BEADS_DIR=/r/fe/.beads bd migrate schema --force"},
 		{"direct city", scopeSchemaState{Kind: "city", Root: "/c", CityPath: "/c", ViaGC: true}, "cd /c && gc bd --city /c migrate schema"},
+		{"direct city with remote", scopeSchemaState{Kind: "city", Root: "/c", CityPath: "/c", ViaGC: true, Remedy: remedyForceOneClone}, "cd /c && gc bd --city /c migrate schema --force"},
+		{"direct city with a space", scopeSchemaState{Kind: "city", Root: "/my city", CityPath: "/my city", ViaGC: true}, "cd '/my city' && gc bd --city '/my city' migrate schema"},
 		{"direct rig", scopeSchemaState{Kind: "rig", Name: "fe", Root: "/r/fe", CityPath: "/c", ViaGC: true}, "cd /c && gc bd --city /c --rig fe migrate schema"},
 		{"direct rig with remote", scopeSchemaState{Kind: "rig", Name: "fe", Root: "/r/fe", CityPath: "/c", ViaGC: true, Remedy: remedyForceOneClone}, "cd /c && gc bd --city /c --rig fe migrate schema --force"},
+		{"direct rig, city with a space", scopeSchemaState{Kind: "rig", Name: "fe", Root: "/r/fe", CityPath: "/my city", ViaGC: true}, "cd '/my city' && gc bd --city '/my city' --rig fe migrate schema"},
 		{"path with a space", scopeSchemaState{Kind: "city", Root: "/my city", CityPath: "/my city"}, "cd '/my city' && BEADS_DIR='/my city/.beads' bd migrate schema"},
 		{"gateway", scopeSchemaState{Kind: "city", Root: "/c", Remedy: remedyGatewayAdmin}, "ask the gateway server's administrator to upgrade the database"},
 	}
@@ -384,6 +417,111 @@ func TestMigrationCommandsSelectTheirListedStore(t *testing.T) {
 		if got := migrationCommandFor(s); !strings.HasSuffix(got, want) {
 			t.Errorf("migrationCommandFor(%s %s) = %q, want it to end with %q", s.Kind, s.Root, got, want)
 		}
+	}
+}
+
+// TestMigrationCommandsSelectTheirListedStoreFromAnotherCitysSession requires
+// each printed command to act on the store it lists, whatever store the
+// operator's shell names. gc exports GC_CITY, GC_CITY_PATH, GC_DIR, GC_RIG and
+// BEADS_DIR into its sessions, `cd` clears none of them, and each outranks the
+// working directory: gc bd takes its city from GC_CITY, GC_CITY_PATH or
+// GC_CITY_ROOT and its rig from GC_RIG, and bd takes its store from BEADS_DIR.
+// Here they name the frontend rig of another city. Each `gc bd` command goes
+// through gc bd's own resolution, as doBd runs it (extractBdScopeFlags,
+// resolveBdCity, then resolveBdScopeTarget); each plain bd command must set
+// BEADS_DIR to its own store's .beads immediately before the bd.
+func TestMigrationCommandsSelectTheirListedStoreFromAnotherCitysSession(t *testing.T) {
+	resetFlags(t)
+	cityDir := filepath.Join(t.TempDir(), "city")
+	other := filepath.Join(t.TempDir(), "other")
+	if shellQuoteIfNeeded(cityDir) != cityDir {
+		t.Fatalf("temp dir %q needs shell quoting; this test splits the printed command on spaces", cityDir)
+	}
+	for _, dir := range []string{cityDir, other} {
+		for _, rig := range []string{"frontend", "backend"} {
+			if err := os.MkdirAll(filepath.Join(dir, "rigs", rig), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "city.toml"), []byte("[workspace]\nname = \"city\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The operator's shell is a session of the other city's frontend rig.
+	sessionRig := filepath.Join(other, "rigs", "frontend")
+	setCwd(t, sessionRig)
+	for _, key := range []string{"GC_CITY", "GC_CITY_PATH", "GC_CITY_ROOT"} {
+		t.Setenv(key, other)
+	}
+	t.Setenv("GC_DIR", sessionRig)
+	t.Setenv("GC_RIG", "frontend")
+	t.Setenv("BEADS_DIR", filepath.Join(sessionRig, ".beads"))
+	listedCity := func() *config.City {
+		return &config.City{Rigs: []config.Rig{
+			{Name: "frontend", Path: filepath.Join("rigs", "frontend")},
+			{Name: "backend", Path: filepath.Join("rigs", "backend")},
+		}}
+	}
+	wantCity, err := validateCityPath(cityDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backendRoot := filepath.Join(cityDir, "rigs", "backend")
+
+	for _, tt := range []struct {
+		name               string
+		s                  scopeSchemaState
+		wantArgs           string
+		wantKind, wantRoot string
+	}{
+		{"city", scopeSchemaState{Kind: "city", Root: cityDir, CityPath: cityDir, ViaGC: true}, "migrate schema", "city", wantCity},
+		{"city with remote", scopeSchemaState{Kind: "city", Root: cityDir, CityPath: cityDir, ViaGC: true, Remedy: remedyForceOneClone}, "migrate schema --force", "city", wantCity},
+		{"rig", scopeSchemaState{Kind: "rig", Name: "backend", Root: backendRoot, CityPath: cityDir, ViaGC: true}, "migrate schema", "rig", filepath.Join(wantCity, "rigs", "backend")},
+		{"rig with remote", scopeSchemaState{Kind: "rig", Name: "backend", Root: backendRoot, CityPath: cityDir, ViaGC: true, Remedy: remedyForceOneClone}, "migrate schema --force", "rig", filepath.Join(wantCity, "rigs", "backend")},
+	} {
+		t.Run("gc bd "+tt.name, func(t *testing.T) {
+			command := migrationCommandFor(tt.s)
+			gcBDArgs, ok := strings.CutPrefix(command, "cd "+cityDir+" && gc bd ")
+			if !ok {
+				t.Fatalf("command = %q, want `cd %s && gc bd ...`", command, cityDir)
+			}
+			cityName, rigName, bdArgs := extractBdScopeFlags(strings.Fields(gcBDArgs))
+			if got := strings.Join(bdArgs, " "); got != tt.wantArgs {
+				t.Fatalf("command %q forwards %q to bd, want %q", command, got, tt.wantArgs)
+			}
+			cityPath, err := resolveBdCity(cityName)
+			if err != nil {
+				t.Fatalf("command %q: resolving its city: %v", command, err)
+			}
+			if cityPath != wantCity {
+				t.Fatalf("command %q acts in city %s, want %s: without --city, gc bd takes the shell's GC_CITY", command, cityPath, wantCity)
+			}
+			target, err := resolveBdScopeTarget(listedCity(), cityPath, rigName, bdArgs, cityName != "", io.Discard)
+			if err != nil {
+				t.Fatalf("command %q: routing: %v", command, err)
+			}
+			if target.ScopeKind != tt.wantKind || target.ScopeRoot != tt.wantRoot {
+				t.Fatalf("command %q selects %s %s, want %s %s", command, target.ScopeKind, target.ScopeRoot, tt.wantKind, tt.wantRoot)
+			}
+		})
+	}
+
+	for _, tt := range []struct {
+		name   string
+		s      scopeSchemaState
+		wantBD string
+	}{
+		{"proxied city", scopeSchemaState{Kind: "city", Root: cityDir, CityPath: cityDir}, "bd migrate schema"},
+		{"proxied rig with remote", scopeSchemaState{Kind: "rig", Name: "backend", Root: backendRoot, CityPath: cityDir, Remedy: remedyForceOneClone}, "bd migrate schema --force"},
+		{"pinned bd, embedded rig", scopeSchemaState{Kind: "rig", Name: "backend", Root: backendRoot, CityPath: cityDir, BDBinary: "/opt/beads/bin/bd"}, "/opt/beads/bin/bd migrate schema"},
+	} {
+		t.Run("bd "+tt.name, func(t *testing.T) {
+			command := migrationCommandFor(tt.s)
+			want := "cd " + tt.s.Root + " && BEADS_DIR=" + filepath.Join(tt.s.Root, ".beads") + " " + tt.wantBD
+			if command != want {
+				t.Fatalf("command = %q, want %q: bd takes the shell's BEADS_DIR (%s) over its working directory", command, want, os.Getenv("BEADS_DIR"))
+			}
+		})
 	}
 }
 

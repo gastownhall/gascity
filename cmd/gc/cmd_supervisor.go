@@ -2239,7 +2239,7 @@ func startOneCity(
 			case class == initFailureMigrationPending:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending, next check in %s\n", cityName, delay) //nolint:errcheck
 			case class == initFailureStructural && isBDOutOfRangeMessage(msg):
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: %s is outside the supported range; install a supported bd (the city retries as soon as the bd binary changes), next check in %s\n", cityName, cityBDLabel(bdFingerprint), delay) //nolint:errcheck
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: %s is outside the supported range; install or pin a supported bd (the city retries as soon as the bd binary changes), or set %s in the supervisor's environment, next check in %s\n", cityName, cityBDLabel(bdFingerprint), bdVersionGuardOverrideText(), delay) //nolint:errcheck
 			case class == initFailureStructural:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix), next check in %s\n", cityName, delay) //nolint:errcheck
 			default:
