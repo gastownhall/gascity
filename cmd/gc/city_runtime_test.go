@@ -6092,6 +6092,57 @@ func TestCityRuntimeReloadRunsBeadsLifecycleWhenSiteBindingBindsDeclaredRig(t *t
 	}
 }
 
+func TestCityRuntimeReloadUnchangedSiteBindingIsNoOp(t *testing.T) {
+	cityPath := t.TempDir()
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	writeCityRuntimeConfigWithFrontendRig(t, tomlPath)
+	rigPath := t.TempDir()
+	writeFrontendSiteBinding(t, cityPath, rigPath)
+
+	cfg, configRev := loadCityRuntimeControllerConfig(t, cityPath)
+	if got := frontendRigPath(cfg); got != rigPath {
+		t.Fatalf("precondition: frontend path = %q, want %q", got, rigPath)
+	}
+
+	prevLifecycle := cityRuntimeStartBeadsLifecycle
+	cityRuntimeStartBeadsLifecycle = func(string, string, *config.City, cityStoreRecord, io.Writer) error {
+		t.Error("beads lifecycle ran on a reload with unchanged config and site binding")
+		return nil
+	}
+	t.Cleanup(func() { cityRuntimeStartBeadsLifecycle = prevLifecycle })
+
+	sp := runtime.NewFake()
+	cr := newTestCityRuntime(t, CityRuntimeParams{
+		CityPath:  cityPath,
+		CityName:  "test-city",
+		TomlPath:  tomlPath,
+		ConfigRev: configRev,
+		Cfg:       cfg,
+		SP:        sp,
+		BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+			return DesiredStateResult{State: map[string]TemplateParams{}}
+		},
+		Dops:   newDrainOps(sp),
+		Rec:    events.Discard,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	})
+
+	oldCfg := cr.cfg
+	lastProviderName := "fake"
+	reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceManual)
+
+	if reply.Outcome != reloadOutcomeNoChange {
+		t.Fatalf("reply.Outcome = %q, want %q (reply %+v)", reply.Outcome, reloadOutcomeNoChange, reply)
+	}
+	if cr.cfg != oldCfg {
+		t.Fatal("unchanged reload replaced the runtime config")
+	}
+	if cr.configRev != configRev {
+		t.Fatalf("configRev = %q, want %q", cr.configRev, configRev)
+	}
+}
+
 func TestCityRuntimeReloadRetainsTimedOutDispatcherForShutdownDrain(t *testing.T) {
 	cityPath := t.TempDir()
 	tomlPath := filepath.Join(cityPath, "city.toml")
