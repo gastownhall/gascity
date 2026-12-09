@@ -109,7 +109,7 @@ type World struct {
 	Idle *idlePass
 	// FreshCycle is each row's held fresh cycle, from planner memory
 	// (freshCycleMemory), which its arm forces past the row's bound.
-	FreshCycle map[rowKey]freshCycleDeferral
+	FreshCycle map[rowKey]freshCycleEpisode
 
 	CitySuspended     bool
 	SuspendedRigPaths map[string]bool

@@ -574,6 +574,9 @@ type effectFacts struct {
 	// which the planner remembers so neither A12 nor the start's recycle
 	// classifies a pair twice (v5 S5, X10).
 	Classified *classifiedRuntime
+	// FreshCycleForced is a forced fresh cycle the stop verb performed,
+	// which the planner logs and traces (ga-3795tj).
+	FreshCycleForced *freshCycleForcedStop
 }
 
 // classifiedRuntime is a row's dead runtime, by its runtime token, and the
@@ -599,7 +602,7 @@ type notedRuntime struct {
 }
 
 func (f effectFacts) empty() bool {
-	return len(f.Events) == 0 && f.Transition == nil && f.Work == nil && f.Noted == nil && f.Quarantined == "" && f.AliasOwed == nil && f.Stopped == nil && f.Classified == nil && f.IdleKilled == ""
+	return len(f.Events) == 0 && f.Transition == nil && f.Work == nil && f.Noted == nil && f.Quarantined == "" && f.AliasOwed == nil && f.Stopped == nil && f.Classified == nil && f.IdleKilled == "" && f.FreshCycleForced == nil
 }
 
 func (f *effectFacts) merge(g effectFacts) {
@@ -612,6 +615,7 @@ func (f *effectFacts) merge(g effectFacts) {
 	f.Stopped = cmp.Or(g.Stopped, f.Stopped)
 	f.Classified = cmp.Or(g.Classified, f.Classified)
 	f.IdleKilled = cmp.Or(g.IdleKilled, f.IdleKilled)
+	f.FreshCycleForced = cmp.Or(g.FreshCycleForced, f.FreshCycleForced)
 }
 
 // Transaction causes. A refusal backs the row off (P4).

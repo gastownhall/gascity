@@ -4999,13 +4999,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					if prev := strings.TrimSpace(info.CurrentlyProcessingBeadID); prev != "" {
 						prevOpen, prevAssignee, prevClosedAt, err := prevAssignedBeadStatus(topo, prev)
 						if err == nil && prevOpen && slices.Contains(sessionAssignmentIdentifiersForConfigInfo(info, cfg), prevAssignee) {
-							dt.dropFreshDeferral(target.info.ID)
 							continue
 						}
 						if err == nil && !prevOpen {
 							if awakeStart, perr := time.Parse(time.RFC3339Nano, info.AwakeStartedAt); perr == nil &&
 								!prevClosedAt.IsZero() && awakeStart.After(prevClosedAt) {
-								dt.dropFreshDeferral(target.info.ID)
 								continue
 							}
 						}
@@ -5026,7 +5024,6 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						continue
 					}
 					if hasClaim {
-						dt.dropFreshDeferral(target.info.ID)
 						continue
 					}
 					// ga-pvjbx3 Q2: the anchor itself may have closed since the
@@ -5041,7 +5038,6 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					// snapshot, so there is nothing to cycle this session onto.
 					terminal, anchorAssignee, anchorErr := freshAnchorBeadTerminal(topo, decision.AssignedWorkBeadID)
 					if freshAnchorCycleSkippable(terminal, anchorAssignee, anchorErr, sessionAssignmentIdentifiersForConfigInfo(info, cfg)) {
-						dt.dropFreshDeferral(target.info.ID)
 						continue
 					}
 					held, run := legacyFreshCycleHeld(ctx, dt, sp, info, target.tp, name, strings.TrimSpace(info.CurrentlyProcessingBeadID), decision.AssignedWorkBeadID, freshCycleBound(cfg, info), clk.Now(), stdout, trace)
@@ -5049,7 +5045,6 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						continue
 					}
 					if ran, fold := cycleAliveSessionForFreshReassign(cityPath, rec, infoByID[target.info.ID], target.tp, sp, store, cfg, cb, name, decision.AssignedWorkBeadID, decision.AssignedWorkflowRoot, clk.Now(), run, stdout, stderr, trace); ran {
-						dt.dropFreshDeferral(target.info.ID)
 						if fold != nil {
 							tick.apply(target.info.ID, fold)
 						}
@@ -5060,11 +5055,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				// (gc hook --claim) before this tick caught up. No cycle and no
 				// separate stamp here — fall through to the
 				// recordCurrentBeadIDOnWake backstop below, which re-stamps
-				// currently_processing_bead_id to match. A deferred cycle onto
-				// it is spent.
-				if selfClaimed {
-					dt.dropFreshDeferral(target.info.ID)
-				}
+				// currently_processing_bead_id to match.
 			}
 			// Stamp currently_processing_bead_id so the next divergence check has
 			// a baseline. Backfills legacy sessions that were already alive before
@@ -5378,7 +5369,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	cancelResumedSuspendDrains(dt, sp, infoLookup, wakeEvals, cfg, citySuspendedWithState(cfg, suspState), trace)
 	advanceSessionDrainsWithSessionsTraced(cityPath, dt, sp, store, infoLookup, wakeEvals, cfg, clk, trace)
 	clearMissingIdleProbes(dt, infoByID)
-	clearMissingFreshDeferrals(dt, infoByID)
+	dt.sweepFreshDeferrals(infoByID, clk.Now())
 	// Drain-skip lines print on transition (session_drain_skip_log.go); a
 	// session this pass saw without a skip is re-armed here.
 	dt.sweepDrainSkips(infoByID, clk.Now())

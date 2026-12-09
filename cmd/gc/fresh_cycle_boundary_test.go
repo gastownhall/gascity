@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -95,8 +97,9 @@ func simKills(s *sim) int {
 
 // TestFreshCycleV2DefersWhileBusy (ga-3795tj AC-1): under the v2
 // reconciler a live fresh-mode row whose routed leaf reads a turn running
-// is not stopped when a reassign makes its cycle due (the lane's busy pane
-// keeps the arm from proposing it, and a proposed cycle is refused), and
+// is not stopped when a reassign makes its cycle due: the effect refuses
+// the first proposal on its boundary read, which opens the hold, and while
+// the lane reads the turn running the arm proposes nothing more. The row
 // stays on its previous bead however long the turn runs; the first pass
 // after the leaf reads idle cycles it onto the new bead.
 func TestFreshCycleV2DefersWhileBusy(t *testing.T) {
@@ -105,9 +108,9 @@ func TestFreshCycleV2DefersWhileBusy(t *testing.T) {
 		s.settle()
 		s.advance(simPatrol)
 	}
-	cycles, busy := freshCycleRounds(s, "fresh-cycle-busy")
-	if kills := simKills(s); busy != cycles || kills != 0 || s.gc1()[session.CurrentBeadIDKey] != "gw-old" {
-		t.Fatalf("fresh cycles %d (busy refusals %d), kills %d, row %v; want the cycle held on gw-old while the turn runs", cycles, busy, kills, s.gc1())
+	cycles, busy := freshCycleRounds(s, causeFreshCycleBusy)
+	if kills := simKills(s); cycles != 1 || busy != 1 || kills != 0 || s.gc1()[session.CurrentBeadIDKey] != "gw-old" {
+		t.Fatalf("fresh cycles %d (busy refusals %d), kills %d, row %v; want one cycle refused busy, then held on gw-old while the turn runs", cycles, busy, kills, s.gc1())
 	}
 	leaf.busy.Store(false)
 	s.settle()
@@ -157,6 +160,13 @@ func freshLegacyEnv(t *testing.T, busy bool) (*restartRequestTestEnv, beads.Bead
 // row on sp, its assigned work freshLegacyWork.
 func freshLegacyTick(t *testing.T, env *restartRequestTestEnv, sp runtime.Provider, row beads.Bead, trace *sessionReconcilerTraceCycle) {
 	t.Helper()
+	freshLegacyTickWith(t, env, sp, row, trace, freshLegacyWork)
+}
+
+// freshLegacyTickWith is freshLegacyTick with work as the tick's assigned
+// work.
+func freshLegacyTickWith(t *testing.T, env *restartRequestTestEnv, sp runtime.Provider, row beads.Bead, trace *sessionReconcilerTraceCycle, work beads.Bead) {
+	t.Helper()
 	cur, err := env.store.Get(row.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -164,7 +174,7 @@ func freshLegacyTick(t *testing.T, env *restartRequestTestEnv, sp runtime.Provid
 	cfgNames := configuredSessionNames(env.cfg, "", env.store)
 	reconcileSessionBeadsTraced(
 		context.Background(), env.city, []beads.Bead{cur}, env.desiredState, cfgNames, env.cfg, sp, env.store,
-		nil, []beads.Bead{freshLegacyWork}, nil, nil, env.dt, map[string]int{"witness": 1}, false, nil, "", nil,
+		nil, []beads.Bead{work}, nil, nil, env.dt, map[string]int{"witness": 1}, false, nil, "", nil,
 		env.clk, env.rec, 0, 0, &env.stdout, &env.stderr, trace,
 		withAsyncDrainAckStopTracker(env.stops),
 	)
@@ -569,34 +579,108 @@ func TestFreshCycleLegacyDefersWhileProtocolTurnRuns(t *testing.T) {
 	assertCycled(t, env, row, "no turn is in progress")
 }
 
-// TestFreshCycleV2DefersWhileProtocolTurnRuns (ga-3795tj AC-6): under the v2
-// reconciler a row whose protocol leaf reports a turn in progress is not
-// stopped: every proposed cycle is refused with the turn-running hold. Once
-// no turn is in progress the first pass past the refusal's backoff cycles
-// it.
-func TestFreshCycleV2DefersWhileProtocolTurnRuns(t *testing.T) {
+// freshTurnSim is freshSim on a freshTurnLeaf whose session's turn starts
+// as turn ("" for none).
+func freshTurnSim(t *testing.T, turn string) (*sim, *freshTurnLeaf) {
+	t.Helper()
 	var leaf *freshTurnLeaf
 	s := freshSimWith(t, simOpts{leaf: func(sp *simProvider) runtime.Provider {
 		leaf = &freshTurnLeaf{simProvider: sp}
-		leaf.turn.Store("turn-1")
+		leaf.turn.Store(turn)
 		return leaf
 	}}, closedOldBead())
+	return s, leaf
+}
+
+// TestFreshCycleV2DefersWhileProtocolTurnRuns (ga-3795tj AC-6): under the v2
+// reconciler a row whose protocol leaf reports a turn in progress is not
+// stopped: the first proposed cycle is refused with the turn-running hold,
+// and while the lane reads the turn running by protocol the arm proposes
+// nothing more, so nothing backs the cycle off. The first pass whose lane
+// read shows no turn in progress cycles it.
+func TestFreshCycleV2DefersWhileProtocolTurnRuns(t *testing.T) {
+	s, leaf := freshTurnSim(t, "turn-1")
 	for range 10 {
 		s.settle()
 		s.advance(simPatrol)
 	}
 	cycles, busy := freshCycleRounds(s, causeFreshCycleBusy)
-	if kills := simKills(s); cycles == 0 || busy != cycles || kills != 0 {
-		t.Fatalf("fresh cycles %d (busy refusals %d), kills %d; want every proposed cycle held while the turn runs", cycles, busy, kills)
+	if kills := simKills(s); cycles != 1 || busy != 1 || kills != 0 {
+		t.Fatalf("fresh cycles %d (busy refusals %d), kills %d; want one cycle refused busy, then held while the turn runs", cycles, busy, kills)
+	}
+	if want := (map[string]bool{"s-gc-1": true}); !maps.Equal(s.lane.cache.turnsWanted(), want) {
+		t.Fatalf("turns wanted %v, want the due row's %v", s.lane.cache.turnsWanted(), want)
 	}
 	leaf.turn.Store("")
-	for i := time.Duration(0); i < backoffMax+simPatrol && simKills(s) == 0; i += simPatrol {
-		s.settle()
-		s.advance(simPatrol)
-	}
+	s.settle()
 	if simKills(s) != 1 {
-		t.Fatalf("kills %d; want one cycle once no turn is in progress", simKills(s))
+		t.Fatalf("kills %d on the first pass after the turn ended; want the cycle", simKills(s))
 	}
+}
+
+// TestFreshCycleV2HoldBackoffLifts (ga-3795tj AC-1, AC-6, AC-7): a held
+// cycle's backoff from its boundary refusal, however long (a row refused
+// many times), does not outlast a turn the lane sees end: the first lane
+// read since the refusal that shows the turn over decides the cycle. Nor
+// does it outlast the hold's bound. A hold the lane cannot see end
+// (background work) keeps its backoff up to the bound.
+func TestFreshCycleV2HoldBackoffLifts(t *testing.T) {
+	escalate := func(s *sim) {
+		t.Helper()
+		if len(s.p.fresh.held) != 1 {
+			t.Fatalf("held %v, want the row's cycle held", s.p.fresh.held)
+		}
+		for k := range s.p.fresh.held {
+			now := s.clk.Now()
+			s.p.backoff.Refuse(freshCycleBackoffKey(k), now, now.Add(4*time.Minute), causeFreshCycleBusy, "")
+		}
+	}
+	t.Run("a turn the lane reads", func(t *testing.T) {
+		s, leaf := freshTurnSim(t, "turn-1")
+		for range 3 {
+			s.settle()
+			s.advance(simPatrol)
+		}
+		escalate(s)
+		leaf.turn.Store("")
+		s.settle()
+		if simKills(s) != 1 {
+			t.Fatalf("kills %d on the first pass after the turn ended; want the cycle past its backoff", simKills(s))
+		}
+	})
+	t.Run("background work the lane cannot read", func(t *testing.T) {
+		var leaf *freshBoundaryLeaf
+		s := freshSimWith(t, simOpts{leaf: func(sp *simProvider) runtime.Provider {
+			leaf = &freshBoundaryLeaf{simProvider: sp}
+			leaf.background.Store(true)
+			return leaf
+		}}, closedOldBead())
+		for range 3 {
+			s.settle()
+			s.advance(simPatrol)
+		}
+		escalate(s)
+		leaf.background.Store(false)
+		for range 3 {
+			s.settle()
+			s.advance(simPatrol)
+		}
+		if simKills(s) != 0 {
+			t.Fatalf("kills %d within the backoff; want a hold the lane cannot see end to keep it", simKills(s))
+		}
+	})
+	t.Run("a hold past its bound", func(t *testing.T) {
+		s, _ := freshBoundarySim(t, closedOldBead(), true)
+		s.cfg.Agents[0].DrainTimeout = "1m"
+		escalate(s)
+		for i := 0; simKills(s) == 0 && i < 9; i++ {
+			s.settle()
+			s.advance(simPatrol)
+		}
+		if simKills(s) != 1 {
+			t.Fatalf("kills %d; want the cycle forced at its 1m bound past a 4m backoff", simKills(s))
+		}
+	})
 }
 
 // TestFreshCycleLegacyForcesPastDrainTimeout (ga-3795tj AC-7): under the
@@ -635,46 +719,287 @@ func TestFreshCycleLegacyForcesPastDrainTimeout(t *testing.T) {
 	}
 }
 
+// freshLegacyFilteredTick runs one traced legacy tick on the session's
+// drain tracker whose feed, desired state and config do not carry the
+// session, as the control-dispatcher tick reconciles a feed filtered to its
+// own sessions.
+func freshLegacyFilteredTick(t *testing.T, env *restartRequestTestEnv, sp runtime.Provider, trace *sessionReconcilerTraceCycle) {
+	t.Helper()
+	filtered := *env.cfg
+	filtered.Agents, filtered.NamedSessions = nil, nil
+	reconcileSessionBeadsTraced(
+		context.Background(), env.city, nil, map[string]TemplateParams{}, map[string]bool{}, &filtered, sp, env.store,
+		nil, nil, nil, nil, env.dt, map[string]int{}, false, nil, "", nil,
+		env.clk, env.rec, 0, 0, &env.stdout, &env.stderr, trace,
+		withAsyncDrainAckStopTracker(env.stops),
+	)
+}
+
+// TestFreshCycleLegacyFilteredTickKeepsDeferral (ga-3795tj AC-7): under the
+// legacy reconciler a tick whose feed does not carry a deferred session
+// (the control-dispatcher tick's filtered feed) leaves its deferral as it
+// was, so a hold that outlasts drain_timeout across such a tick is forced
+// on the hold's own clock and its deferral is logged once.
+func TestFreshCycleLegacyFilteredTickKeepsDeferral(t *testing.T) {
+	env, row, name, sp := freshLegacyEnv(t, true)
+	env.cfg.Agents[0].DrainTimeout = "2m"
+	trace := idleTimeoutBackstopTrace(env.cfg.Agents[0].Name)
+	freshLegacyTick(t, env, sp, row, trace)
+	env.clk.Time = env.clk.Time.Add(time.Minute)
+	freshLegacyTick(t, env, sp, row, trace)
+	freshLegacyFilteredTick(t, env, sp, trace)
+	if _, ok := env.dt.freshDeferral(row.ID); !ok {
+		t.Fatalf("deferral dropped by a tick whose feed does not carry the session\nstdout: %s", env.stdout.String())
+	}
+	assertNotCycled(t, env, row, name, "the hold is within drain_timeout")
+	env.clk.Time = env.clk.Time.Add(time.Minute + time.Second)
+	freshLegacyTick(t, env, sp, row, trace)
+	assertCycled(t, env, row, "the hold outlasted drain_timeout across the filtered tick")
+	if !strings.Contains(env.stdout.String(), "wb-A → wb-B (forced: held 2m1s, drain_timeout 2m0s, last hold turn-running)") {
+		t.Fatalf("cycle line is not forced on the hold's own clock\nstdout: %s", env.stdout.String())
+	}
+	if n := strings.Count(env.stdout.String(), "Deferred fresh-mode cycle for '"+name+"' (wb-A → wb-B): turn-running"); n != 1 {
+		t.Fatalf("deferral lines %d, want 1 for the one episode\nstdout: %s", n, env.stdout.String())
+	}
+	want := []string{"fresh_cycle:deferred_active", "fresh_cycle:deferred_active", "fresh_cycle_forced:restart"}
+	if got := freshCycleTraces(trace); !slices.Equal(got, want) {
+		t.Fatalf("fresh-cycle traces %v, want %v", got, want)
+	}
+}
+
+// TestFreshCycleLegacySweepFreshDeferrals (ga-3795tj AC-7): the legacy
+// end-of-tick sweep readies a deferral the gate held on the tick for the
+// next tick, ends one whose session the tick's feed carried without a hold,
+// and keeps one whose session the feed did not carry, on its first hold's
+// clock, until it has gone unheld for longer than
+// freshDeferralAbsentRetention.
+func TestFreshCycleLegacySweepFreshDeferrals(t *testing.T) {
+	first := time.Date(2026, 3, 8, 12, 0, 0, 0, time.UTC)
+	carried := map[string]session.Info{"s-1": {ID: "s-1"}}
+	filtered := map[string]session.Info{"s-2": {ID: "s-2"}}
+	for _, tc := range []struct {
+		name  string
+		hold  bool                    // the gate holds the cycle again on the swept tick
+		feed  map[string]session.Info // the swept tick's feed
+		after time.Duration           // the swept tick's time past the first hold
+		kept  bool
+	}{
+		{"held on the tick", true, carried, time.Minute, true},
+		{"carried without a hold", false, carried, time.Minute, false},
+		{"absent from the feed", false, filtered, time.Minute, true},
+		{"absent from the feed for the retention", false, filtered, freshDeferralAbsentRetention, true},
+		{"absent from the feed past the retention", false, filtered, freshDeferralAbsentRetention + time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dt := newDrainTracker()
+			dt.noteFreshDeferral("s-1", "wb-B", freshHoldTurnRunning, first)
+			dt.sweepFreshDeferrals(carried, first)
+			now := first.Add(tc.after)
+			if tc.hold {
+				dt.noteFreshDeferral("s-1", "wb-B", freshHoldTurnRunning, now)
+			}
+			dt.sweepFreshDeferrals(tc.feed, now)
+			d, ok := dt.freshDeferral("s-1")
+			if ok != tc.kept {
+				t.Fatalf("deferral kept %t, want %t", ok, tc.kept)
+			}
+			if !ok {
+				return
+			}
+			if !d.since.Equal(first) {
+				t.Fatalf("deferral since %s, want the first hold's %s", d.since, first)
+			}
+			dt.sweepFreshDeferrals(carried, now)
+			if d, ok := dt.freshDeferral("s-1"); ok {
+				t.Fatalf("deferral %+v kept by a later tick that carried the session without a hold", d)
+			}
+		})
+	}
+}
+
 // TestFreshCycleV2ForcesPastDrainTimeout (ga-3795tj AC-7): under the v2
 // reconciler a fresh cycle held on one new bead for longer than the agent's
-// drain_timeout (5m by default) is stopped though the pane still reads a
-// turn running; its stop reads no boundary, and the planner logs and traces
-// it as forced with the time held and the last hold.
+// drain_timeout (5m by default, or the agent's own) is stopped though the
+// pane still reads a turn running; its stop reads no boundary, and once it
+// is performed the planner logs and traces it as forced with the time held
+// and the last hold.
 func TestFreshCycleV2ForcesPastDrainTimeout(t *testing.T) {
-	s, leaf := freshBoundarySim(t, closedOldBead(), true)
+	for _, tc := range []struct {
+		name, drainTimeout, bound string
+		min                       time.Duration
+	}{
+		{"the default drain_timeout", "", "5m0s", 5 * time.Minute},
+		{"the agent's drain_timeout", "1m", "1m0s", time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, leaf := freshBoundarySim(t, closedOldBead(), true)
+			s.cfg.Agents[0].DrainTimeout = tc.drainTimeout
+			var log strings.Builder
+			s.p.stderr = &log
+			start := s.clk.Now()
+			var forced []rowTrace
+			collect := func() {
+				for _, tr := range s.p.out.record.Load().FreshCycleTraces {
+					if tr.Reason == string(TraceReasonFreshCycleForced) {
+						forced = append(forced, tr)
+					}
+				}
+			}
+			for i := 0; simKills(s) == 0 && i < 60; i++ {
+				s.settle()
+				collect()
+				s.advance(simPatrol)
+			}
+			held := s.clk.Now().Sub(start)
+			if kills := simKills(s); kills != 1 || !leaf.busy.Load() || held < tc.min || held > tc.min+3*simPatrol {
+				t.Fatalf("kills %d after %s held (pane busy %v), want one forced cycle just past the %s drain_timeout", kills, held, leaf.busy.Load(), tc.bound)
+			}
+			for range 4 {
+				s.settle()
+				collect()
+				s.advance(simPatrol)
+			}
+			if len(forced) != 1 || forced[0].Outcome != string(TraceOutcomeRestart) || forced[0].Site != TraceSiteReconcilerBeadReassignCycle ||
+				forced[0].Detail["last_hold"] != freshHoldTurnRunning || forced[0].Detail["drain_timeout"] != tc.bound || forced[0].Detail["held_for"] == "" ||
+				forced[0].Detail["previous_bead_id"] != "gw-old" || forced[0].Detail["new_bead_id"] != "gw-new" {
+				t.Fatalf("forced traces %+v, want one fresh_cycle_forced restart naming the beads, the time held and the last hold", forced)
+			}
+			if !strings.Contains(log.String(), "Forced fresh-mode cycle for 's-gc-1' (gw-old → gw-new) (forced: held "+forced[0].Detail["held_for"].(string)+", drain_timeout "+tc.bound+", last hold turn-running)") {
+				t.Fatalf("forced line missing\nlog: %s", log.String())
+			}
+			if b, _ := s.legs[0].backing.Get("gc-1"); simKills(s) != 1 || b.Metadata[session.CurrentBeadIDKey] != "gw-new" {
+				t.Fatalf("kills %d, row %v; want one cycle onto gw-new", simKills(s), b.Metadata)
+			}
+			if n := stopNeeds(&World{}, intent{Kind: intentStop, Reason: decideFreshCycle, ForcedCycle: true}); n.FreshBoundary {
+				t.Fatal("a forced cycle's stop reads its boundary")
+			}
+			s.noViolations(t)
+		})
+	}
+}
+
+// heldOldBead is gc-1's previous bead, open and still assigned to it but
+// blocked (freshGuardDeps), so the allocation anchors gc-1 on gw-new and
+// the effect's previous-bead guard defers its cycle.
+func heldOldBead() beads.Bead {
+	return beads.Bead{ID: "gw-old", Title: "previous", Type: "task", Status: "open", Assignee: "gc-1", Metadata: map[string]string{"gc.routed_to": "worker"}}
+}
+
+// freshGuardDeps blocks gw-old on gw-blocker, which freshGuardBlocker is.
+var freshGuardDeps = []beads.Dep{{IssueID: "gw-old", DependsOnID: "gw-blocker", Type: "blocks"}}
+
+// freshGuardBlocker is the open bead gw-old waits on.
+func freshGuardBlocker() beads.Bead {
+	return beads.Bead{ID: "gw-blocker", Title: "blocker", Type: "task", Status: "open"}
+}
+
+// freshGuardSim is freshSim on a busy freshBoundaryLeaf with gw-old as old,
+// blocked on gw-blocker.
+func freshGuardSim(t *testing.T, old beads.Bead) *sim {
+	t.Helper()
+	return freshSimWith(t, simOpts{deps: freshGuardDeps, leaf: func(sp *simProvider) runtime.Provider {
+		leaf := &freshBoundaryLeaf{simProvider: sp}
+		leaf.busy.Store(true)
+		return leaf
+	}}, old, freshGuardBlocker())
+}
+
+// TestFreshCycleV2BeadGuardEndsHold (ga-3795tj AC-7): under the v2
+// reconciler time a bead guard defers a due fresh cycle (here the previous
+// bead open and still assigned to the row) is no hold: a busy row deferred
+// past drain_timeout is not stopped once the guard releases while its pane
+// still reads a turn running. The refusal on its boundary read opens the
+// hold then, and the bound runs from there.
+func TestFreshCycleV2BeadGuardEndsHold(t *testing.T) {
+	s := freshGuardSim(t, heldOldBead())
+	for range 40 { // 400s, past the 5m drain_timeout
+		s.settle()
+		s.advance(simPatrol)
+	}
+	cycles, deferred := freshCycleRounds(s, causeFreshCycleDefer)
+	if kills := simKills(s); cycles == 0 || deferred != cycles || kills != 0 || len(s.p.fresh.held) != 0 {
+		t.Fatalf("fresh cycles %d (guard deferrals %d), kills %d, held %v; want every cycle deferred by the guard and no hold", cycles, deferred, kills, s.p.fresh.held)
+	}
 	var log strings.Builder
 	s.p.stderr = &log
+	other := "someone-else"
+	if err := s.legs[0].backing.Update("gw-old", beads.UpdateOpts{Assignee: &other}); err != nil {
+		t.Fatal(err)
+	}
+	released := s.clk.Now()
+	var traces []rowTrace
+	for i := 0; len(s.p.fresh.held) == 0 && i < 40; i++ {
+		s.settle()
+		traces = append(traces, s.p.out.record.Load().FreshCycleTraces...)
+		s.advance(simPatrol)
+	}
+	var opened time.Time
+	for _, d := range s.p.fresh.held {
+		opened = d.since
+	}
+	if simKills(s) != 0 || opened.Before(released) {
+		t.Fatalf("kills %d, hold since %s (released %s); want no stop and a hold opened by the released cycle's boundary refusal", simKills(s), opened, released)
+	}
+	if n := strings.Count(log.String(), "Deferred fresh-mode cycle for 's-gc-1' (gw-old → gw-new): turn-running; forcing after 5m0s"); n != 1 {
+		t.Fatalf("deferral lines %d, want 1 for the hold the boundary opened\nlog: %s", n, log.String())
+	}
+	if len(traces) != 1 || traces[0].Reason != string(TraceReasonFreshCycle) || traces[0].Outcome != string(TraceOutcomeDeferredActive) ||
+		traces[0].Site != TraceSiteReconcilerBeadReassignCycle || traces[0].Detail["hold"] != freshHoldTurnRunning || traces[0].Detail["new_bead_id"] != "gw-new" {
+		t.Fatalf("fresh-cycle traces %+v, want one deferred_active naming the hold", traces)
+	}
+	for s.clk.Now().Sub(opened) < 5*time.Minute-simPatrol {
+		s.settle()
+		s.advance(simPatrol)
+	}
+	if simKills(s) != 0 {
+		t.Fatalf("kills %d within drain_timeout of the hold; want the cycle forced only on the hold's own clock", simKills(s))
+	}
+	s.noViolations(t)
+}
+
+// TestFreshCycleV2ForcedStopRefusedByGuard (ga-3795tj AC-7): a forced fresh
+// cycle a bead guard refuses (here the previous bead reopened and handed
+// back to the row) is neither performed nor reported, and ends the hold, so
+// the cycle the released guard lets through reads the boundary again.
+func TestFreshCycleV2ForcedStopRefusedByGuard(t *testing.T) {
+	old := heldOldBead()
+	old.Status, old.Metadata["closed_at"] = "closed", rowAt(-time.Hour)
+	s := freshGuardSim(t, old)
+	var log strings.Builder
+	s.p.stderr = &log
+	for i := 0; len(s.p.fresh.held) == 0 && i < 5; i++ {
+		s.settle()
+		s.advance(simPatrol)
+	}
 	start := s.clk.Now()
-	var forced []rowTrace
-	for i := 0; simKills(s) == 0 && i < 60; i++ {
+	for s.clk.Now().Sub(start) < 5*time.Minute-simPatrol {
 		s.settle()
-		for _, tr := range s.p.out.record.Load().FreshCycleTraces {
-			if tr.Reason == string(TraceReasonFreshCycleForced) {
-				forced = append(forced, tr)
-			}
+		s.advance(simPatrol)
+	}
+	open := "open"
+	if err := s.legs[0].backing.Update("gw-old", beads.UpdateOpts{Status: &open}); err != nil {
+		t.Fatal(err)
+	}
+	var traces []rowTrace
+	for range 12 {
+		s.settle()
+		traces = append(traces, s.p.out.record.Load().FreshCycleTraces...)
+		s.advance(simPatrol)
+	}
+	forcedRefused := false
+	for _, r := range s.round {
+		forcedRefused = forcedRefused || r.it.ForcedCycle && r.res.Outcome == settledRefused && r.res.Cause == causeFreshCycleDefer
+	}
+	if !forcedRefused || simKills(s) != 0 || len(s.p.fresh.held) != 0 {
+		t.Fatalf("forced refused %t, kills %d, held %v; want the forced cycle refused by the guard, nothing stopped and no hold", forcedRefused, simKills(s), s.p.fresh.held)
+	}
+	for _, tr := range traces {
+		if tr.Reason == string(TraceReasonFreshCycleForced) {
+			t.Fatalf("trace %+v for a forced cycle the guard refused", tr)
 		}
-		s.advance(simPatrol)
 	}
-	held := s.clk.Now().Sub(start)
-	if kills := simKills(s); kills != 1 || !leaf.busy.Load() || held < 5*time.Minute {
-		t.Fatalf("kills %d after %s held (pane busy %v), want one forced cycle past the 5m drain_timeout", kills, held, leaf.busy.Load())
-	}
-	if len(forced) != 1 || forced[0].Outcome != string(TraceOutcomeRestart) || forced[0].Site != TraceSiteReconcilerBeadReassignCycle ||
-		forced[0].Detail["last_hold"] != freshHoldTurnRunning || forced[0].Detail["drain_timeout"] != "5m0s" || forced[0].Detail["held_for"] == "" {
-		t.Fatalf("forced traces %+v, want one fresh_cycle_forced restart naming the time held and the last hold", forced)
-	}
-	if !strings.Contains(log.String(), "(gw-old → gw-new) (forced: held "+forced[0].Detail["held_for"].(string)+", drain_timeout 5m0s, last hold turn-running)") {
-		t.Fatalf("forced line missing\nlog: %s", log.String())
-	}
-	for range 4 {
-		s.settle()
-		s.advance(simPatrol)
-	}
-	if b, _ := s.legs[0].backing.Get("gc-1"); simKills(s) != 1 || b.Metadata[session.CurrentBeadIDKey] != "gw-new" {
-		t.Fatalf("kills %d, row %v; want one cycle onto gw-new", simKills(s), b.Metadata)
-	}
-	if n := stopNeeds(&World{}, intent{Kind: intentStop, Reason: decideFreshCycle, ForcedCycle: true}); n.FreshBoundary {
-		t.Fatal("a forced cycle's stop reads its boundary")
+	if strings.Contains(log.String(), "Forced fresh-mode cycle") {
+		t.Fatalf("a forced cycle the guard refused was logged\nlog: %s", log.String())
 	}
 	s.noViolations(t)
 }
@@ -722,6 +1047,60 @@ func TestFreshCycleLegacyBeadGuardDropsDeferral(t *testing.T) {
 	if got := freshCycleTraces(trace); !slices.Equal(got, want) {
 		t.Fatalf("fresh-cycle traces %v, want %v", got, want)
 	}
+}
+
+// TestFreshCycleLegacyWithdrawnAssignmentEndsDeferral (ga-3795tj AC-7):
+// under the legacy reconciler a deferred fresh cycle whose assignment is
+// withdrawn ends its deferral on that tick, so when the same bead is
+// assigned again while the pane still shows a turn, the hold opens a new
+// episode instead of forcing the cycle on the earlier hold's clock.
+func TestFreshCycleLegacyWithdrawnAssignmentEndsDeferral(t *testing.T) {
+	env, row, name, sp := freshLegacyEnv(t, true)
+	env.cfg.Agents[0].DrainTimeout = "2m"
+	trace := idleTimeoutBackstopTrace(env.cfg.Agents[0].Name)
+	freshLegacyTick(t, env, sp, row, trace)
+	if _, ok := env.dt.freshDeferral(row.ID); !ok {
+		t.Fatalf("the busy session's cycle was not deferred\nstdout: %s", env.stdout.String())
+	}
+	withdrawn := freshLegacyWork
+	withdrawn.Assignee = "someone-else"
+	env.clk.Time = env.clk.Time.Add(time.Minute)
+	freshLegacyTickWith(t, env, sp, row, trace, withdrawn)
+	if d, ok := env.dt.freshDeferral(row.ID); ok {
+		t.Fatalf("deferral %+v kept after the assignment was withdrawn", d)
+	}
+	assertNotCycled(t, env, row, name, "the assignment was withdrawn")
+	env.clk.Time = env.clk.Time.Add(time.Minute + time.Second)
+	freshLegacyTick(t, env, sp, row, trace)
+	assertNotCycled(t, env, row, name, "the restored assignment's hold is a new episode within drain_timeout")
+	if strings.Contains(env.stdout.String(), "forced:") {
+		t.Fatalf("cycle forced on the withdrawn assignment's clock\nstdout: %s", env.stdout.String())
+	}
+	if n := strings.Count(env.stdout.String(), "Deferred fresh-mode cycle for '"+name+"' (wb-A → wb-B): turn-running"); n != 2 {
+		t.Fatalf("deferral lines %d, want 2 (one per episode)\nstdout: %s", n, env.stdout.String())
+	}
+}
+
+// TestFreshCycleLegacyDefersWhilePending (ga-3795tj): under the legacy
+// reconciler a fresh cycle whose pane reads idle while the session awaits an
+// answer to a pending interaction (a permission prompt) is deferred with the
+// pending-interaction hold and traced deferred_pending; once it is answered
+// the next tick cycles it.
+func TestFreshCycleLegacyDefersWhilePending(t *testing.T) {
+	env, row, name, sp := freshLegacyEnv(t, false)
+	env.sp.SetPendingInteraction(name, &runtime.PendingInteraction{RequestID: "req-1", Kind: "approval", Prompt: "Allow the command?"})
+	trace := idleTimeoutBackstopTrace(env.cfg.Agents[0].Name)
+	freshLegacyTick(t, env, sp, row, trace)
+	assertNotCycled(t, env, row, name, "the session awaits an answer")
+	if !strings.Contains(env.stdout.String(), "Deferred fresh-mode cycle for '"+name+"' (wb-A → wb-B): pending-interaction") {
+		t.Fatalf("no pending-interaction deferral logged\nstdout: %s", env.stdout.String())
+	}
+	if got := freshCycleTraces(trace); !slices.Equal(got, []string{"fresh_cycle:deferred_pending"}) {
+		t.Fatalf("fresh-cycle traces %v, want one deferred_pending", got)
+	}
+	env.sp.SetPendingInteraction(name, nil)
+	freshLegacyTick(t, env, sp, row, trace)
+	assertCycled(t, env, row, "the interaction was answered")
 }
 
 // TestFreshCycleLegacySelfClaimDropsDeferral (ga-3795tj AC-8): under the
@@ -772,4 +1151,116 @@ func TestFreshCycleV2SelfClaimDropsHold(t *testing.T) {
 		t.Fatalf("kills %d, row %v, held %v; want no cycle, the stamp on gw-new and no hold record", simKills(s), b.Metadata, s.p.fresh.held)
 	}
 	s.noViolations(t)
+}
+
+// TestFreshCycleHoldTable (ga-3795tj): the hold each boundary reading gives,
+// one case per row of the design's table and its edges: a turn on either
+// look, a pending choice on either look or a pending interaction beside an
+// idle or indeterminate look, background work, any look or report the read
+// could not take (an error, a pending interaction it could not read, a look
+// cut off by the bound), and an indeterminate pane against a declared prompt.
+func TestFreshCycleHoldTable(t *testing.T) {
+	idle := freshPaneLook{State: contentIdle}
+	snap := func(first, second freshPaneLook) freshBoundaryReading {
+		return freshBoundaryReading{Source: freshBoundarySnapshot, First: first, Second: second}
+	}
+	with := func(r freshBoundaryReading, f func(*freshBoundaryReading)) freshBoundaryReading {
+		f(&r)
+		return r
+	}
+	for _, tc := range []struct {
+		name     string
+		r        freshBoundaryReading
+		declared bool
+		hold     string
+	}{
+		{"idle on both looks", snap(idle, idle), true, ""},
+		{"busy on the first look", snap(freshPaneLook{State: contentBusy}, freshPaneLook{}), true, freshHoldTurnRunning},
+		{"busy on the second look", snap(idle, freshPaneLook{State: contentBusy}), true, freshHoldTurnRunning},
+		{"a pending choice on the first look", snap(freshPaneLook{State: contentIndeterminate, PendingChoice: true}, freshPaneLook{}), true, freshHoldPendingInteraction},
+		{"a pending choice on the second look", snap(idle, freshPaneLook{State: contentIndeterminate, PendingChoice: true}), true, freshHoldPendingInteraction},
+		{"a pending interaction beside idle looks", with(snap(idle, idle), func(r *freshBoundaryReading) { r.Pending = pendingInteractionYes }), true, freshHoldPendingInteraction},
+		{"a pending interaction beside an indeterminate look", with(snap(freshPaneLook{State: contentIndeterminate}, freshPaneLook{}), func(r *freshBoundaryReading) { r.Pending = pendingInteractionYes }), false, freshHoldPendingInteraction},
+		{"a pending interaction it could not read", with(snap(idle, idle), func(r *freshBoundaryReading) { r.Pending = pendingInteractionUnknown }), true, freshHoldUnreadable},
+		{"background work beside idle looks", with(snap(idle, idle), func(r *freshBoundaryReading) { r.Background = freshBackgroundRunning }), true, freshHoldBackgroundWork},
+		{"background work it could not read", with(snap(idle, idle), func(r *freshBoundaryReading) { r.Background = freshBackgroundUnreadable }), true, freshHoldUnreadable},
+		{"a first look that erred", snap(freshPaneLook{State: contentError}, freshPaneLook{}), true, freshHoldUnreadable},
+		{"a first look cut off by the bound", snap(freshPaneLook{State: contentUnread}, freshPaneLook{}), false, freshHoldUnreadable},
+		{"a second look cut off by the bound", snap(idle, freshPaneLook{State: contentUnread}), true, freshHoldUnreadable},
+		{"indeterminate, a prompt declared", snap(freshPaneLook{State: contentIndeterminate}, freshPaneLook{}), true, freshHoldNoIdlePrompt},
+		{"indeterminate, no prompt declared", snap(freshPaneLook{State: contentIndeterminate}, freshPaneLook{}), false, ""},
+		{"a turn in progress", freshBoundaryReading{Source: freshBoundaryTurn, Turn: freshTurnActive}, false, freshHoldTurnRunning},
+		{"a turn read that could not tell", freshBoundaryReading{Source: freshBoundaryTurn, Turn: freshTurnUnreadable}, false, freshHoldUnreadable},
+		{"no turn in progress", freshBoundaryReading{Source: freshBoundaryTurn, Turn: freshTurnNone}, true, ""},
+		{"an unobservable leaf", freshBoundaryReading{Source: freshBoundaryUnobservable}, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := freshCycleHold(tc.r, tc.declared); got != tc.hold {
+				t.Fatalf("hold %q, want %q (reading %+v)", got, tc.hold, tc.r)
+			}
+		})
+	}
+}
+
+// pendingChoiceLeaf is a runtime whose pane shows a menu awaiting a choice.
+type pendingChoiceLeaf struct{ runtime.Provider }
+
+// SnapshotIdle reads a pending choice.
+func (pendingChoiceLeaf) SnapshotIdle(string) (bool, error) {
+	return false, runtime.ErrIdlePendingChoice
+}
+
+// hungLookLeaf is a runtime whose pane snapshots never answer.
+type hungLookLeaf struct {
+	runtime.Provider
+	done chan struct{}
+}
+
+// SnapshotIdle blocks until its test ends.
+func (l hungLookLeaf) SnapshotIdle(string) (bool, error) {
+	<-l.done
+	return false, errors.New("pane read after its test ended")
+}
+
+// TestFreshCycleBoundaryReadsChoicesAndTheBound (ga-3795tj): the boundary
+// read takes a pane's pending choice as a pending interaction, and a look
+// that does not answer within its bound as unread, so both hold the cycle.
+func TestFreshCycleBoundaryReadsChoicesAndTheBound(t *testing.T) {
+	r := readFreshCycleBoundary(context.Background(), pendingChoiceLeaf{runtime.NewFake()}, "s")
+	if !r.First.PendingChoice || freshCycleHold(r, true) != freshHoldPendingInteraction {
+		t.Fatalf("reading %+v, want the pending choice to hold the cycle", r)
+	}
+	leaf := hungLookLeaf{Provider: runtime.NewFake(), done: make(chan struct{})}
+	t.Cleanup(func() { close(leaf.done) })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	r = readFreshCycleBoundary(ctx, leaf, "s")
+	if r.First.State != contentUnread || freshCycleHold(r, false) != freshHoldUnreadable {
+		t.Fatalf("reading %+v, want a look past its bound unread, holding the cycle", r)
+	}
+}
+
+// TestFreshCycleWantsTheLaneBesideTheContentClock (ga-3795tj): the pass
+// asks the lane for the panes of the rows whose fresh cycle is due beside
+// the content clock's, in the one set the lane reads, and for those rows'
+// turns alone.
+func TestFreshCycleWantsTheLaneBesideTheContentClock(t *testing.T) {
+	c := idleCase(t, idleCity(), -1, contentUnread, "provider", "claude")
+	b, err := c.store.Create(sessionRow("fresh", "template", "worker", "session_name", "s-fresh", "wake_mode", "fresh", "state", "active"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.w.Census = readCensus(t, gatherNow, censusLegs(rowLeg, c.store))
+	k := rowKeyOf(b.ID)
+	c.a.Snapshot.Entries[k] = &selectionEntry{Key: k, Liveness: livenessAlive, Desired: desireWake, AssignedWork: &assignedWorkView{BeadID: "gw-new", RequiresFreshCycle: true}}
+	p := newPlanner(newFakePlannerClock(plannerT0), func() time.Duration { return time.Minute }, nil, newInflightMap(), nil, io.Discard)
+	cache := newObserveCache()
+	p.observations = func() *ObservationCache { return cache.ObservationCache }
+	p.idleWants(c.w, c.a)
+	if want := (map[string]bool{"s-heal": true, "s-fresh": true}); !maps.Equal(cache.contentWanted(), want) {
+		t.Fatalf("content wanted %v, want %v", cache.contentWanted(), want)
+	}
+	if want := (map[string]bool{"s-fresh": true}); !maps.Equal(cache.turnsWanted(), want) {
+		t.Fatalf("turns wanted %v, want %v", cache.turnsWanted(), want)
+	}
 }

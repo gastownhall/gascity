@@ -438,7 +438,8 @@ func (p *planner) drainSettlements(now time.Time) {
 // the recorder, each recovered alone; its drain transition and its
 // quarantine to legacy's telemetry; its worktree verdict to the work item's
 // backoff record (C6.5(a)); an alias write's owed runtime sync to the
-// planner's set. Every field is consumed here (TestApplyFactsConsumesEveryField).
+// planner's set; a forced fresh cycle to its memory's log and traces. Every
+// field is consumed here (TestApplyFactsConsumesEveryField).
 func (p *planner) applyFacts(f effectFacts, at time.Time) {
 	for _, ev := range f.Events {
 		if p.rec != nil {
@@ -459,6 +460,9 @@ func (p *planner) applyFacts(f effectFacts, at time.Time) {
 	}
 	if s := f.Stopped; s != nil {
 		recordAgentStop(context.Background(), s.Name, s.Identity, "drain-ack", nil)
+	}
+	if c := f.FreshCycleForced; c != nil {
+		p.fresh.forcedStop(*c, p.stderr)
 	}
 	switch {
 	case f.Work == nil:

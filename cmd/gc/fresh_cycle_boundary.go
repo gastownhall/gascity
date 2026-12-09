@@ -128,12 +128,10 @@ func readFreshCycleBoundary(ctx context.Context, leaf runtime.Provider, name str
 	return r
 }
 
-// boundedPaneLook is one pane snapshot within ctx; a look past the bound
-// stays contentUnread.
+// boundedPaneLook is one pane snapshot within ctx; a look past the bound,
+// or one that panics (boundedProbe), stays contentUnread.
 func boundedPaneLook(ctx context.Context, snap runtime.IdleSnapshotProvider, name string) freshPaneLook {
 	look, ok := boundedProbe(ctx, func() freshPaneLook {
-		look := freshPaneLook{State: contentError}
-		defer func() { _ = recover() }()
 		idle, err := snap.SnapshotIdle(name)
 		switch {
 		case errors.Is(err, runtime.ErrIdlePendingChoice):
@@ -141,7 +139,7 @@ func boundedPaneLook(ctx context.Context, snap runtime.IdleSnapshotProvider, nam
 		case errors.Is(err, runtime.ErrIdleIndeterminate):
 			return freshPaneLook{State: contentIndeterminate}
 		case err != nil:
-			return look
+			return freshPaneLook{State: contentError}
 		case idle:
 			return freshPaneLook{State: contentIdle}
 		}

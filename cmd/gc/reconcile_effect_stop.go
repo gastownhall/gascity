@@ -565,6 +565,9 @@ func stopFacts(v txView, out stopped, kept *beads.Bead) effectFacts {
 	f := effectFacts{}
 	if out.Performed {
 		f.Stopped = &agentStop{Name: strings.TrimSpace(v.Row.SessionName), Identity: sessionAgentMetricIdentityInfo(v.Row, v.World.Env.Cfg)}
+		if v.It.ForcedCycle {
+			f.FreshCycleForced = freshCycleForcedStopOf(v)
+		}
 	}
 	f.Events = append(f.Events, events.Event{
 		Type: events.SessionStopped, Actor: "gc", Subject: template, Message: "drain acknowledged by agent",

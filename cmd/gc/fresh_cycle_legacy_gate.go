@@ -15,6 +15,22 @@ import (
 // for its turn boundary, and a hold defers the cycle to a later tick. The
 // drain tracker keeps each deferred session's episode in memory, so the
 // deferral logs once and the cycle that ends it names how long it waited.
+// An episode spans consecutive ticks whose gate held the cycle onto one
+// bead: a tick whose feed carries the session and ends without that hold
+// ends it (sweepFreshDeferrals), whatever kept the gate from holding it (a
+// bead guard deferred the cycle, the session claimed the bead itself, the
+// assignment moved or was withdrawn, the cycle ran). A tick whose feed does
+// not carry the session never reaches its gate, so it leaves the episode as
+// it was: the control-dispatcher tick reconciles a feed filtered to its own
+// sessions between the patrol ticks that read the hold. So the bound a cycle
+// is forced at counts only time the boundary held it.
+
+// freshDeferralAbsentRetention bounds how long a deferral survives, unheld,
+// for a session absent from the reconcile feed. As for
+// drainSkipAbsentRetention, absence alone does not mean the session is gone;
+// the retention only has to outlive the patrol interval between full ticks
+// while still pruning the deferral of a session that closed while held.
+const freshDeferralAbsentRetention = drainSkipAbsentRetention
 
 // freshCycleDeferral is one session's deferred fresh cycle: the bead it
 // waits to cycle onto, when the deferral began, and the last hold.
@@ -22,6 +38,14 @@ type freshCycleDeferral struct {
 	anchor   string
 	since    time.Time
 	lastHold string
+}
+
+// legacyFreshDeferral is a session's deferred cycle in the drain tracker,
+// when the gate last held it, and whether it held it on the tick under way.
+type legacyFreshDeferral struct {
+	freshCycleDeferral
+	heldAt       time.Time
+	heldThisTick bool
 }
 
 // freshCycleRun is how a fresh cycle that runs is reported: a note on its
@@ -32,9 +56,9 @@ type freshCycleRun struct {
 	Detail traceRecordPayload
 }
 
-// noteFreshDeferral records a hold of session id's cycle onto anchor at now,
-// and reports the deferral and whether it begins a new episode: the first
-// hold, or the first onto a different anchor.
+// noteFreshDeferral records the tick's hold of session id's cycle onto
+// anchor at now, and reports the deferral and whether it begins a new
+// episode: the first hold, or the first onto a different anchor.
 func (dt *drainTracker) noteFreshDeferral(id, anchor, hold string, now time.Time) (freshCycleDeferral, bool) {
 	if dt == nil {
 		return freshCycleDeferral{anchor: anchor, since: now, lastHold: hold}, true
@@ -42,16 +66,16 @@ func (dt *drainTracker) noteFreshDeferral(id, anchor, hold string, now time.Time
 	dt.mu.Lock()
 	defer dt.mu.Unlock()
 	if dt.freshDeferrals == nil {
-		dt.freshDeferrals = make(map[string]freshCycleDeferral)
+		dt.freshDeferrals = make(map[string]legacyFreshDeferral)
 	}
 	d, ok := dt.freshDeferrals[id]
 	first := !ok || d.anchor != anchor
 	if first {
-		d = freshCycleDeferral{anchor: anchor, since: now}
+		d = legacyFreshDeferral{freshCycleDeferral: freshCycleDeferral{anchor: anchor, since: now}}
 	}
-	d.lastHold = hold
+	d.lastHold, d.heldAt, d.heldThisTick = hold, now, true
 	dt.freshDeferrals[id] = d
-	return d, first
+	return d.freshCycleDeferral, first
 }
 
 // freshDeferral is session id's deferred cycle, if one is recorded.
@@ -62,29 +86,28 @@ func (dt *drainTracker) freshDeferral(id string) (freshCycleDeferral, bool) {
 	dt.mu.Lock()
 	defer dt.mu.Unlock()
 	d, ok := dt.freshDeferrals[id]
-	return d, ok
+	return d.freshCycleDeferral, ok
 }
 
-// dropFreshDeferral forgets session id's deferred cycle.
-func (dt *drainTracker) dropFreshDeferral(id string) {
+// sweepFreshDeferrals runs as a tick finishes, over the sessions its feed
+// carried (present). A deferral the gate held on the tick is readied for
+// the next tick's gate. One whose session the feed carried without a hold
+// ends. One whose session the feed did not carry is kept, since the tick
+// never reached its gate, until it has gone unheld for longer than
+// freshDeferralAbsentRetention.
+func (dt *drainTracker) sweepFreshDeferrals(present map[string]sessionpkg.Info, now time.Time) {
 	if dt == nil {
 		return
 	}
 	dt.mu.Lock()
 	defer dt.mu.Unlock()
-	delete(dt.freshDeferrals, id)
-}
-
-// clearMissingFreshDeferrals drops the deferral of every session that has
-// left the tick's row feed (infoByID, as clearMissingIdleProbes reads it).
-func clearMissingFreshDeferrals(dt *drainTracker, infoByID map[string]sessionpkg.Info) {
-	if dt == nil {
-		return
-	}
-	dt.mu.Lock()
-	defer dt.mu.Unlock()
-	for id := range dt.freshDeferrals {
-		if _, ok := infoByID[id]; !ok {
+	for id, d := range dt.freshDeferrals {
+		_, inFeed := present[id]
+		switch {
+		case d.heldThisTick:
+			d.heldThisTick = false
+			dt.freshDeferrals[id] = d
+		case inFeed, now.Sub(d.heldAt) > freshDeferralAbsentRetention:
 			delete(dt.freshDeferrals, id)
 		}
 	}
