@@ -2770,6 +2770,7 @@ go_test(
         "work_record_gate_test.go",
         "work_release_test.go",
         "worker_boundary_import_test.go",
+        "worker_handle_named_session_test.go",
         "worker_handle_test.go",
         "worker_operator_env_test.go",
         "worker_site_test.go",

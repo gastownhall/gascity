@@ -20,6 +20,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/pathutil"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -651,6 +652,7 @@ type Manager struct {
 	store                   beads.SessionStore
 	sp                      runtime.Provider
 	cityPath                string
+	cityConfig              *config.City
 	transportResolver       func(template, provider string) transportResolution
 	clk                     clock.Clock
 	staleKeyDetectionWaiter StaleKeyDetectionWaiter
@@ -1001,6 +1003,17 @@ func WithCityPath(cityPath string) ManagerOption {
 	return func(m *Manager) { m.cityPath = cityPath }
 }
 
+// WithCityConfig supplies the loaded city configuration so the Manager can
+// derive canonical named-session ownership (configured_named_session,
+// configured_named_identity) from the city's own named-session spec table at
+// creation time, instead of trusting caller-supplied ExtraMeta. A nil cfg
+// leaves the Manager without derivation capability: creation falls back to
+// the legacy ExtraMeta-trusting behavior for callers that have not been
+// wired with a city config (see resolveConfiguredNamedSessionIdentity).
+func WithCityConfig(cfg *config.City) ManagerOption {
+	return func(m *Manager) { m.cityConfig = cfg }
+}
+
 // WithTransportResolver lets the Manager infer session transport from template
 // or provider config when older beads do not have transport metadata.
 func WithTransportResolver(resolver func(template, provider string) string) ManagerOption {
@@ -1076,6 +1089,68 @@ func (m *Manager) CreateSession(ctx context.Context, spec CreateOptions) (Info, 
 	return m.createStarted(ctx, spec)
 }
 
+// resolveConfiguredNamedSessionIdentity determines whether alias is the
+// canonical identity of a configured named session, and if so returns that
+// identity. Every stamping call site passes the session's alias, so a
+// session created without one is never a configured named session here.
+//
+// When the Manager has been wired with the city config (WithCityConfig), the
+// answer comes from the city's own named-session spec table
+// (FindNamedSessionSpec, the lookup FindNamedSessionConflict uses) and
+// ignores what extraMeta claims. Only the canonical form of the identity
+// counts: in a V2-bound city whose configured identity is "gastown.mayor",
+// FindNamedSessionSpec also resolves the bare alias "mayor", but that is an
+// ordinary alias, not the named session, and gets no identity.
+//
+// When no city config has been wired, derivation is impossible, so this
+// trusts extraMeta's own claim.
+func (m *Manager) resolveConfiguredNamedSessionIdentity(alias string, extraMeta map[string]string) (identity string, ok bool) {
+	if m.cityConfig != nil {
+		spec, found := FindNamedSessionSpec(m.cityConfig, m.cityConfig.EffectiveCityName(), alias)
+		if !found || alias != spec.Named.QualifiedName() {
+			return "", false
+		}
+		return spec.Named.QualifiedName(), true
+	}
+	if extraMeta[NamedSessionMetadataKey] == "true" && extraMeta[NamedSessionIdentityMetadata] == alias {
+		return alias, true
+	}
+	return "", false
+}
+
+// stampConfiguredNamedSession makes meta's configured_named_session and
+// configured_named_identity agree with the city config. It runs after the
+// caller's ExtraMeta has been merged into meta, so it overrides a claim in
+// either direction: it stamps the canonical named session that omitted or
+// denied the claim, and deletes a claim made for any other alias, including
+// when ExtraMeta replaced the persisted alias with a different one. A Manager
+// without a city config leaves meta as the caller wrote it.
+func (m *Manager) stampConfiguredNamedSession(meta map[string]string, alias string) {
+	if m.cityConfig == nil {
+		return
+	}
+	claimed := meta[NamedSessionMetadataKey] != "" || meta[NamedSessionIdentityMetadata] != ""
+	wasSession, wasIdentity := meta[NamedSessionMetadataKey], meta[NamedSessionIdentityMetadata]
+	// ExtraMeta can replace the alias that is persisted; only the alias that
+	// was reserved and will be stored can carry the named-session stamp.
+	identity, ok := "", false
+	if persisted := strings.TrimSpace(meta["alias"]); persisted == alias {
+		identity, ok = m.resolveConfiguredNamedSessionIdentity(alias, meta)
+	}
+	if ok {
+		meta[NamedSessionMetadataKey] = "true"
+		meta[NamedSessionIdentityMetadata] = identity
+	} else {
+		delete(meta, NamedSessionMetadataKey)
+		delete(meta, NamedSessionIdentityMetadata)
+	}
+	if claimed && (meta[NamedSessionMetadataKey] != wasSession || meta[NamedSessionIdentityMetadata] != wasIdentity) {
+		log.Printf("session: alias %q: replaced caller's %s=%q %s=%q with %s=%q %s=%q from the city config",
+			alias, NamedSessionMetadataKey, wasSession, NamedSessionIdentityMetadata, wasIdentity,
+			NamedSessionMetadataKey, meta[NamedSessionMetadataKey], NamedSessionIdentityMetadata, meta[NamedSessionIdentityMetadata])
+	}
+}
+
 func (m *Manager) createStarted(ctx context.Context, spec CreateOptions) (Info, error) {
 	alias, explicitName := spec.Alias, spec.ExplicitName
 	template, title := spec.Template, spec.Title
@@ -1097,10 +1172,7 @@ func (m *Manager) createStarted(ctx context.Context, spec CreateOptions) (Info, 
 	if title == "" {
 		title = template
 	}
-	aliasOwner := ""
-	if extraMeta["configured_named_session"] == "true" && extraMeta["configured_named_identity"] == alias {
-		aliasOwner = alias
-	}
+	aliasOwner, _ := m.resolveConfiguredNamedSessionIdentity(alias, extraMeta)
 	var info Info
 	err = withSessionIdentifierReservationLocks([]string{alias, explicitName}, func() error {
 		if err := ensureSessionAliasAvailable(m.store, nil, alias, "", aliasOwner); err != nil {
@@ -1157,6 +1229,7 @@ func (m *Manager) createStarted(ctx context.Context, spec CreateOptions) (Info, 
 		for k, v := range extraMeta {
 			meta[k] = v
 		}
+		m.stampConfiguredNamedSession(meta, alias)
 		if meta["session_origin"] == "" {
 			meta["session_origin"] = spec.defaultSessionOrigin()
 		}
@@ -1421,10 +1494,7 @@ func (m *Manager) createBeadOnly(spec CreateOptions) (Info, error) {
 	if title == "" {
 		title = template
 	}
-	aliasOwner := ""
-	if extraMeta["configured_named_session"] == "true" && extraMeta["configured_named_identity"] == alias {
-		aliasOwner = alias
-	}
+	aliasOwner, _ := m.resolveConfiguredNamedSessionIdentity(alias, extraMeta)
 	var info Info
 	err = withSessionIdentifierReservationLocks([]string{alias, explicitName}, func() error {
 		if err := ensureSessionAliasAvailable(m.store, nil, alias, "", aliasOwner); err != nil {
@@ -1475,6 +1545,7 @@ func (m *Manager) createBeadOnly(spec CreateOptions) (Info, error) {
 		for k, v := range extraMeta {
 			meta[k] = v
 		}
+		m.stampConfiguredNamedSession(meta, alias)
 		if meta["session_origin"] == "" {
 			meta["session_origin"] = spec.defaultSessionOrigin()
 		}
