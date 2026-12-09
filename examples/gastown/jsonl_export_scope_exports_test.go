@@ -3,6 +3,7 @@ package gastown_test
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -424,4 +425,101 @@ func TestJsonlExportPreservesUnvisitedHaltScopeEntries(t *testing.T) {
 	if _, ok := city["last_export_at"]; !ok {
 		t.Fatalf("the HALT-triggering city scope did export and must be stamped: %v", city)
 	}
+}
+
+// seedScopeExportState writes a state file whose city scope last exported
+// long before this run and whose unrelated key must survive everything.
+// A run that records scope exports would replace the city stamp with a fresh
+// one, so the old stamp surviving is proof that it did not.
+func seedScopeExportState(t *testing.T, stateDir string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(stateDir, "jsonl-export-state.json"),
+		[]byte(`{"operator_note":"preserved","scope_exports":{"last_run_at":"2026-12-01T00:00:00Z","scopes":{"city":{"last_export_at":"2026-12-01T00:00:00Z"}}}}`), 0o644); err != nil {
+		t.Fatalf("seeding state: %v", err)
+	}
+}
+
+// assertNoFreshScopeRecording checks that a run which failed before an
+// archive convergence point left the scope_exports record exactly as it was:
+// no fresh stamps, no rewritten run time, no lost neighboring keys.
+func assertNoFreshScopeRecording(t *testing.T, stateDir string) {
+	t.Helper()
+	state := readJsonlExportState(t, stateDir)
+	if got := state["operator_note"]; got != "preserved" {
+		t.Fatalf("unrelated state key lost: operator_note = %v", got)
+	}
+	record := scopeExportsRecord(t, state)
+	if got := record["last_run_at"]; got != "2026-12-01T00:00:00Z" {
+		t.Fatalf("last_run_at = %v, want the seeded value — the record must not be rewritten", got)
+	}
+	entry := scopeExportsEntry(t, state, "city")
+	want, _ := json.Marshal(map[string]string{"last_export_at": "2026-12-01T00:00:00Z"})
+	got, _ := json.Marshal(entry)
+	if string(got) != string(want) {
+		t.Fatalf("city entry = %s, want exactly the seeded %s — no success may be recorded for an unarchived export", got, want)
+	}
+}
+
+// TestJsonlExportStagingFailureRecordsNoScopeExports pins where the scope
+// recording sits: staging happens first, and a run that dies at git add never
+// reaches an archive convergence point, so it must record no fresh export
+// facts while leaving the prior record intact.
+func TestJsonlExportStagingFailureRecordsNoScopeExports(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+
+	writeMultiRecordDoltStub(t, binDir, 3)
+	writeJsonlExportGCStub(t, binDir)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("LookPath(git): %v", err)
+	}
+	writeGitSubcommandFailureStub(t, binDir, realGit, "add")
+	seedScopeExportState(t, stateDir)
+
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+	out, runErr := runScriptResult(t, coreScriptPath("jsonl-export.sh"), env)
+	if runErr == nil {
+		t.Fatalf("expected the script to fail when git add fails; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "staging archive outputs failed") {
+		t.Fatalf("expected staging failure diagnostic, got:\n%s", out)
+	}
+	assertNoFreshScopeRecording(t, stateDir)
+}
+
+// TestJsonlExportCommitFailureRecordsNoScopeExports is the commit twin: an
+// export whose snapshot commit fails is not in the archive, so recording a
+// fresh last_export_at for it would be exactly the false success #8520 is
+// about. The run must die before any convergence point records anything.
+func TestJsonlExportCommitFailureRecordsNoScopeExports(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+
+	writeMultiRecordDoltStub(t, binDir, 3)
+	writeJsonlExportGCStub(t, binDir)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("LookPath(git): %v", err)
+	}
+	writeGitSubcommandFailureStub(t, binDir, realGit, "commit")
+	seedScopeExportState(t, stateDir)
+
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+	out, runErr := runScriptResult(t, coreScriptPath("jsonl-export.sh"), env)
+	if runErr == nil {
+		t.Fatalf("expected the script to fail when git commit fails; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "archive snapshot commit failed") {
+		t.Fatalf("expected commit failure diagnostic, got:\n%s", out)
+	}
+	assertNoFreshScopeRecording(t, stateDir)
 }
