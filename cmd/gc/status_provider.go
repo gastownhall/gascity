@@ -19,11 +19,29 @@ import (
 // one bounded wait rather than one per probe. A value <= 0 disables the bound.
 const statusPassTimeoutDefault = 5 * time.Second
 
+// statusObservationProviderCalls is how many bounded provider calls the status
+// observation of one running session makes in sequence: the GC_PROVIDER read
+// that picks its runtime handle, then the handle's liveness probe, its
+// suspended and GC_SESSION_ID reads, its attachment probe and its last
+// activity read (worker.RuntimeHandle.LiveObservation).
+const statusObservationProviderCalls = 6
+
+// statusObservationTimeoutDefault bounds the observation of one session for a
+// status read. It lets every bounded provider call the observation makes take
+// up to its per-call limit, with one more limit to spare for the work between
+// the calls, so a session whose probes are slow but within their limits gets a
+// real answer. A hung runtime is bounded by the per-call limits and the pass
+// budget instead.
+const statusObservationTimeoutDefault = (statusObservationProviderCalls + 1) * statusProviderCallTimeoutDefault
+
 var (
 	statusProviderCallTimeout    = statusProviderCallTimeoutDefault
 	statusPassTimeout            = statusPassTimeoutDefault
 	statusProviderTimeoutWarning = func() {
 		fmt.Fprintln(os.Stderr, "gc status: runtime status probe timed out; using partial status")
+	}
+	statusPassBudgetWarning = func() {
+		fmt.Fprintf(os.Stderr, "gc status: runtime still stalled %s after the first probe timeout; not waiting on the remaining runtime probes; using partial status\n", statusPassTimeout)
 	}
 )
 
@@ -68,9 +86,10 @@ type statusResult[T any] struct {
 // arrives after its first caller's limit expired. Any mutation through the
 // wrapper drops the snapshot.
 type statusProvider struct {
-	base     runtime.Provider
-	warnOnce sync.Once
-	partial  atomic.Bool
+	base           runtime.Provider
+	warnOnce       sync.Once
+	budgetWarnOnce sync.Once
+	partial        atomic.Bool
 
 	mu sync.Mutex
 	// probes holds *statusProbe[T] values; T is fixed by the key's method.
@@ -129,7 +148,7 @@ func memoStatusCall[T any](p *statusProvider, key statusProbeKey, fallback T, fn
 	if !ok {
 		if p.passBudgetSpentLocked() {
 			p.mu.Unlock()
-			p.partial.Store(true)
+			p.passBudgetSpent()
 			return fallback
 		}
 		if p.probes == nil {
@@ -149,7 +168,7 @@ func boundedStatusCall[T any](p *statusProvider, fallback T, fn func() T) T {
 	spent := p.passBudgetSpentLocked()
 	p.mu.Unlock()
 	if spent {
-		p.partial.Store(true)
+		p.passBudgetSpent()
 		return fallback
 	}
 	return awaitStatusProbe(p, startStatusProbe(fn), fallback)
@@ -170,6 +189,14 @@ func (p *statusProvider) passBudgetLeftLocked() (time.Duration, bool) {
 func (p *statusProvider) passBudgetSpentLocked() bool {
 	left, limited := p.passBudgetLeftLocked()
 	return limited && left <= 0
+}
+
+// passBudgetSpent marks the pass partial for a probe the spent pass budget
+// answered without waiting on the runtime, and warns once that the budget, not
+// that probe's own limit, gave up on it.
+func (p *statusProvider) passBudgetSpent() {
+	p.partial.Store(true)
+	p.budgetWarnOnce.Do(statusPassBudgetWarning)
 }
 
 // awaitStatusProbe waits for cell's answer up to the per-call limit, cut short
@@ -194,7 +221,7 @@ func awaitStatusProbe[T any](p *statusProvider, cell *statusProbe[T], fallback T
 		wait = left
 	}
 	if wait <= 0 {
-		p.partial.Store(true)
+		p.passBudgetSpent()
 		return fallback
 	}
 	timer := time.NewTimer(wait)

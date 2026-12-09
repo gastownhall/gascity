@@ -21,7 +21,8 @@ var errStatusProbeBoom = errors.New("status probe boom")
 
 // countingStatusProvider answers every status probe from fixed values and
 // counts base entries per method. gate, when set, holds every probe until it
-// is closed; delay sleeps every probe; err is the error-bearing probes' error.
+// is closed; delay holds every probe that long, so set it only in a synctest
+// bubble, where the wait is fake time; err is the error-bearing probes' error.
 type countingStatusProvider struct {
 	runtime.Provider
 	gate  <-chan struct{}
@@ -46,7 +47,7 @@ func (c *countingStatusProvider) enter(method string) {
 		<-c.gate
 	}
 	if c.delay > 0 {
-		time.Sleep(c.delay)
+		<-time.After(c.delay)
 	}
 }
 
@@ -365,22 +366,17 @@ func TestStatusProviderTimedOutProbeServesLateAnswer(t *testing.T) {
 	}
 }
 
-func TestStatusTimeoutDefaultsAllowTwoProviderCalls(t *testing.T) {
-	if statusObservationTimeoutDefault <= 2*statusProviderCallTimeoutDefault {
-		t.Fatalf("statusObservationTimeoutDefault %s does not exceed two provider-call limits (%s each)",
-			statusObservationTimeoutDefault, statusProviderCallTimeoutDefault)
-	}
-}
-
-// A running session whose runtime takes 120 ms per probe, as a fork+exec
-// provider does on a loaded host, renders as running under the default limits.
+// A running session whose runtime answers every probe just inside the per-call
+// limit, as a fork+exec provider can on a loaded host, renders as running
+// under the default limits: the observation bound leaves room for every
+// bounded provider call a running session's observation makes in sequence.
 func TestCityStatusDefaultLimitsTolerateSlowProbes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var warnings atomic.Int32
 		setStatusProviderTimeoutWarningForTest(t, func() { warnings.Add(1) })
 
 		base := newCountingStatusProvider()
-		base.delay = 120 * time.Millisecond
+		base.delay = statusProviderCallTimeoutDefault * 9 / 10
 		sp := newBoundedStatusProvider(base)
 		cfg := &config.City{
 			Workspace: config.Workspace{Name: "city"},
@@ -388,15 +384,27 @@ func TestCityStatusDefaultLimitsTolerateSlowProbes(t *testing.T) {
 		}
 
 		var stdout, stderr bytes.Buffer
-		if code := doCityStatusWithStoreAndSnapshot(sp, newFakeDrainOps(), cfg, "", nil, newSessionBeadSnapshot(nil), &stdout, &stderr); code != 0 {
+		code := doCityStatusWithStoreAndSnapshot(sp, newFakeDrainOps(), cfg, "", nil, newSessionBeadSnapshot(nil), &stdout, &stderr)
+		// An observation the bound gave up on keeps probing in the background.
+		// Let it finish inside the bubble: fake time stops once this function
+		// returns, so a straggler would deadlock the bubble instead of letting
+		// the checks below fail.
+		<-time.After(statusObservationProviderCalls * base.delay)
+		synctest.Wait()
+
+		if code != 0 {
 			t.Fatalf("code = %d, want 0; stderr=%s", code, stderr.String())
 		}
 		out := stdout.String()
 		if !strings.Contains(out, "running") || strings.Contains(out, "partial") {
-			t.Fatalf("stdout = %q, want worker running and no partial status", out)
+			t.Fatalf("stdout = %q, want worker running and no partial status; stderr=%s", out, stderr.String())
 		}
 		if n := warnings.Load(); n != 0 || statusProviderPartial(sp) {
 			t.Fatalf("warnings = %d, partial = %v; want a complete pass; stderr=%s", n, statusProviderPartial(sp), stderr.String())
+		}
+		if got := base.total(); got != statusObservationProviderCalls {
+			t.Fatalf("base provider calls in a one-session status pass = %d, want statusObservationProviderCalls (%d): "+
+				"keep the count in step with the bounded calls the observation makes", got, statusObservationProviderCalls)
 		}
 	})
 }
@@ -437,11 +445,20 @@ func setStatusPassTimeoutForTest(t *testing.T, d time.Duration) {
 	statusPassTimeout = d
 }
 
+func setStatusPassBudgetWarningForTest(t *testing.T, warn func()) {
+	t.Helper()
+	orig := statusPassBudgetWarning
+	t.Cleanup(func() { statusPassBudgetWarning = orig })
+	statusPassBudgetWarning = warn
+}
+
 func TestStatusProviderPassBudgetBoundsHungRuntime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		setStatusProviderCallTimeoutForTest(t, 20*time.Millisecond)
 		setStatusPassTimeoutForTest(t, 60*time.Millisecond)
-		setStatusProviderTimeoutWarningForTest(t, func() {})
+		var timeoutWarnings, budgetWarnings atomic.Int32
+		setStatusProviderTimeoutWarningForTest(t, func() { timeoutWarnings.Add(1) })
+		setStatusPassBudgetWarningForTest(t, func() { budgetWarnings.Add(1) })
 
 		base := newCountingStatusProvider()
 		sp := newBoundedStatusProvider(base)
@@ -455,7 +472,10 @@ func TestStatusProviderPassBudgetBoundsHungRuntime(t *testing.T) {
 		if sp.IsRunning("a") {
 			t.Fatal("hung IsRunning = true, want fallback false")
 		}
-		time.Sleep(80 * time.Millisecond)
+		if n := budgetWarnings.Load(); n != 0 {
+			t.Fatalf("budget warnings after the first overrun = %d, want 0: the probe timed out on its own limit", n)
+		}
+		<-time.After(80 * time.Millisecond)
 
 		entered := base.total()
 		start := time.Now()
@@ -485,6 +505,9 @@ func TestStatusProviderPassBudgetBoundsHungRuntime(t *testing.T) {
 		if got, err := sp.GetMeta("w", "k"); got != "w=k" || err != nil {
 			t.Fatalf("GetMeta after the stall = (%q, %v), want the answer obtained before it", got, err)
 		}
+		if got, want := [2]int32{timeoutWarnings.Load(), budgetWarnings.Load()}, [2]int32{1, 1}; got != want {
+			t.Fatalf("(timeout, budget) warnings = %v, want %v: one for the stall, one for the probes the spent budget answered", got, want)
+		}
 	})
 }
 
@@ -493,6 +516,8 @@ func TestStatusProviderPassBudgetStartsAtFirstOverrun(t *testing.T) {
 		setStatusProviderCallTimeoutForTest(t, 20*time.Millisecond)
 		setStatusPassTimeoutForTest(t, 60*time.Millisecond)
 		setStatusProviderTimeoutWarningForTest(t, func() {})
+		var budgetWarnings atomic.Int32
+		setStatusPassBudgetWarningForTest(t, func() { budgetWarnings.Add(1) })
 
 		base := newCountingStatusProvider()
 		base.delay = 10 * time.Millisecond
@@ -513,6 +538,9 @@ func TestStatusProviderPassBudgetStartsAtFirstOverrun(t *testing.T) {
 		}
 		if statusProviderPartial(sp) {
 			t.Fatal("pass marked partial, want complete: no probe overran its limit")
+		}
+		if n := budgetWarnings.Load(); n != 0 {
+			t.Fatalf("budget warnings = %d, want 0: no probe overran its limit", n)
 		}
 	})
 }

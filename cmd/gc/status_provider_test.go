@@ -59,7 +59,7 @@ func TestStatusProviderTimeoutDoesNotStickAcrossCalls(t *testing.T) {
 		if wrapped.IsRunning("worker") {
 			t.Fatal("first IsRunning returned true, want timeout fallback false")
 		}
-		time.Sleep(100 * time.Millisecond)
+		<-time.After(100 * time.Millisecond)
 		synctest.Wait()
 		if !wrapped.IsRunning("worker") {
 			t.Fatal("second IsRunning returned false, want the provider's answer once it arrived")
