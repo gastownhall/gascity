@@ -1498,8 +1498,8 @@ const socketProbeTimeout = 500 * time.Millisecond
 //   - (false, err): no path connected and one failed another way (a dial
 //     timeout, EACCES); err wraps [runtime.ErrRuntimeUnavailable].
 func (p *Provider) probeSessionSocket(name string) (bool, error) {
-	var unknown error
-	for _, sp := range []string{p.sockPath(name), p.legacySockPath(name)} {
+	paths, unknown := p.controlSocketPaths(name)
+	for _, sp := range paths {
 		if runtime.UnixSocketPathTooLong(sp) {
 			continue
 		}
@@ -1520,6 +1520,39 @@ func (p *Provider) probeSessionSocket(name string) (bool, error) {
 	return false, nil
 }
 
+// trustedSocketDir reports whether hashed sockets under socketDir may be
+// dialed. p.dir is always trusted. A missing fallback holds no socket
+// (false, nil). A fallback that exists but fails the private check is an
+// error wrapping [runtime.ErrRuntimeUnavailable].
+func (p *Provider) trustedSocketDir() (bool, error) {
+	sd := p.socketDir()
+	if sd == p.dir {
+		return true, nil
+	}
+	if _, err := os.Lstat(sd); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("%w: acp fallback socket dir: %w", runtime.ErrRuntimeUnavailable, err)
+	}
+	if err := p.ensureSocketDir(sd); err != nil {
+		return false, fmt.Errorf("%w: acp fallback socket dir: %w", runtime.ErrRuntimeUnavailable, err)
+	}
+	return true, nil
+}
+
+// controlSocketPaths lists the control-socket paths to dial for name: the
+// hashed path when its directory is trusted, then the legacy name-based one.
+// The error is non-nil when the fallback directory exists but is not private;
+// the hashed path is then left out.
+func (p *Provider) controlSocketPaths(name string) ([]string, error) {
+	ok, err := p.trustedSocketDir()
+	if !ok {
+		return []string{p.legacySockPath(name)}, err
+	}
+	return []string{p.sockPath(name), p.legacySockPath(name)}, nil
+}
+
 func (p *Provider) dialSocket(path string, timeout time.Duration) (net.Conn, error) {
 	if p.dial != nil {
 		return p.dial("unix", path, timeout)
@@ -1529,11 +1562,12 @@ func (p *Provider) dialSocket(path string, timeout time.Duration) (net.Conn, err
 
 // sendSocketCommand connects to the session's control socket and sends a command.
 func (p *Provider) sendSocketCommand(name, command string, timeout time.Duration) error {
-	var (
-		lastErr            error
-		firstActionableErr error
-	)
-	for _, sp := range []string{p.sockPath(name), p.legacySockPath(name)} {
+	paths, dirErr := p.controlSocketPaths(name)
+	// An untrusted fallback directory is reported over any later legacy-path
+	// miss, so the caller sees the runtime as unavailable, never the session
+	// as gone.
+	lastErr, firstActionableErr := dirErr, dirErr
+	for _, sp := range paths {
 		if runtime.UnixSocketPathTooLong(sp) {
 			// Nothing can be bound here; a dial would fail with EINVAL.
 			lastErr = fmt.Errorf("acp control socket path is too long to bind: %w", os.ErrNotExist)

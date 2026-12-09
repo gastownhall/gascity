@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -250,6 +251,76 @@ func TestACPOverlongSocketPathIsAbsent(t *testing.T) {
 	}
 	if err := p.Stop(name); err != nil {
 		t.Errorf("Stop = %v, want nil", err)
+	}
+}
+
+// newFallbackProbeProvider builds a Provider whose directory is too long to
+// bind under, so its hashed sockets live in the shared fallback directory.
+func newFallbackProbeProvider(t *testing.T) *Provider {
+	t.Helper()
+	dir := filepath.Join(shortTempDir(t), strings.Repeat("d", 110))
+	p := NewProviderWithDir(dir, Config{})
+	t.Cleanup(func() { _ = os.RemoveAll(p.fallbackDir()) })
+	if p.socketDir() == p.dir {
+		t.Fatalf("test setup: socketDir() = provider dir %q, want the fallback", p.dir)
+	}
+	return p
+}
+
+// Kills: a probe or command dialing a hashed socket in a fallback directory
+// that is not private. Another local user who created that directory first
+// could answer liveness probes and acknowledge stop or interrupt commands.
+func TestACPProbeRefusesUntrustedFallbackDir(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	p := newFallbackProbeProvider(t)
+	const name = "worker"
+	fallback := p.fallbackDir()
+	if err := os.RemoveAll(fallback); err != nil {
+		t.Fatalf("RemoveAll fallback: %v", err)
+	}
+	if err := os.Symlink(t.TempDir(), fallback); err != nil {
+		t.Fatalf("Symlink fallback: %v", err)
+	}
+
+	hashed := p.sockPath(name)
+	var dialed []string
+	fake := fakeSocketDial(t, map[string]socketOutcome{hashed: socketOK})
+	p.dial = func(network, addr string, timeout time.Duration) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		return fake(network, addr, timeout)
+	}
+
+	present, err := p.probeSessionSocket(name)
+	if present || !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+		t.Errorf("probeSessionSocket = %v, %v; want false, ErrRuntimeUnavailable", present, err)
+	}
+	if slices.Contains(dialed, hashed) {
+		t.Errorf("probeSessionSocket dialed %q in an untrusted fallback dir", hashed)
+	}
+
+	dialed = nil
+	if err := p.sendSocketCommand(name, "ping", time.Second); err == nil {
+		t.Error("sendSocketCommand = nil, want an error for an untrusted fallback dir")
+	}
+	if slices.Contains(dialed, hashed) {
+		t.Errorf("sendSocketCommand dialed %q in an untrusted fallback dir", hashed)
+	}
+}
+
+// Kills: a missing fallback directory read as unknown. It holds no socket, so
+// the session is absent.
+func TestACPProbeMissingFallbackDirIsAbsent(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("fallback ownership checks are Unix-specific here")
+	}
+	p := newFallbackProbeProvider(t)
+	if err := os.RemoveAll(p.fallbackDir()); err != nil {
+		t.Fatalf("RemoveAll fallback: %v", err)
+	}
+	if present, err := p.probeSessionSocket("worker"); present || err != nil {
+		t.Errorf("probeSessionSocket = %v, %v; want false, nil", present, err)
 	}
 }
 

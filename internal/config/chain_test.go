@@ -578,4 +578,23 @@ func TestResolveProviderChain_OpenCodeDeepSeekV4Override(t *testing.T) {
 	if want := "opencode acp --model deepseek/deepseek-v4-next"; unlistedLaunch.Command != want {
 		t.Fatalf("unlisted launch command = %q, want %q", unlistedLaunch.Command, want)
 	}
+
+	// The docs recipe sets no option_defaults: the options_schema default
+	// alone must select the Pro model.
+	docsLeaf := leaf
+	docsLeaf.OptionDefaults = nil
+	docsResolved, err := ResolveProviderChain("opencode-deepseek-v4", docsLeaf, customs(map[string]ProviderSpec{}))
+	if err != nil {
+		t.Fatalf("ResolveProviderChain docs recipe: %v", err)
+	}
+	if got := docsResolved.ResolveDefaultArgs(); !reflect.DeepEqual(got, wantDefaultArgs) {
+		t.Fatalf("docs recipe ResolveDefaultArgs() = %v, want %v", got, wantDefaultArgs)
+	}
+	docsLaunch, err := BuildProviderLaunchCommand("", &docsResolved, nil, "acp")
+	if err != nil {
+		t.Fatalf("BuildProviderLaunchCommand docs recipe: %v", err)
+	}
+	if want := "opencode acp --model deepseek/deepseek-v4-pro"; docsLaunch.Command != want {
+		t.Fatalf("docs recipe launch command = %q, want %q", docsLaunch.Command, want)
+	}
 }
