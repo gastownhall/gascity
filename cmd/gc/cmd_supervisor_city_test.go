@@ -564,6 +564,50 @@ func TestReloadSupervisorForCityStartClassifiesOutcome(t *testing.T) {
 	})
 }
 
+func assertRegistryRetainsCity(t *testing.T, cityPath string) {
+	t.Helper()
+	entries, err := supervisor.NewRegistry(supervisor.RegistryPath()).List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || canonicalTestPath(entries[0].Path) != canonicalTestPath(cityPath) {
+		t.Fatalf("expected registry to retain %s, got %v", cityPath, entries)
+	}
+}
+
+func TestRegisterCityWithSupervisorReloadTimeoutWaitsEvenWhenSupervisorGone(t *testing.T) {
+	cityPath := writeReloadOutcomeTestCity(t, "")
+
+	reloads := 0
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int { return 0 },
+		fakeReloadPrinting(&reloads, supervisorReloadTimeoutLine),
+		func() int { return 0 },
+		func(string) (bool, string, bool) { return false, "", false },
+		time.Second,
+		time.Millisecond,
+	)
+
+	var stdout, stderr bytes.Buffer
+	code := registerCityWithSupervisor(cityPath, &stdout, &stderr, "gc register", false)
+	if code != 1 {
+		t.Fatalf("registerCityWithSupervisor code = %d, want 1\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"supervisor stopped before city became ready", "keeping registration"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr = %q, want %q", stderr.String(), want)
+		}
+	}
+	if strings.Contains(stderr.String(), "reconcile failed") {
+		t.Fatalf("stderr = %q, did not expect reconcile failed", stderr.String())
+	}
+	if reloads != 1 {
+		t.Fatalf("reloadSupervisorHook called %d times, want 1", reloads)
+	}
+	assertRegistryRetainsCity(t, cityPath)
+}
+
 func TestRegisterCityWithSupervisorFailsFastWhenSupervisorStopsDuringWait(t *testing.T) {
 	gcHome := t.TempDir()
 	t.Setenv("GC_HOME", gcHome)
