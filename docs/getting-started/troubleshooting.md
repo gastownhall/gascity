@@ -1073,6 +1073,38 @@ On each run `jsonl-export` logs the active mode to stderr on transitions
 (e.g. after you add or remove `origin`) and re-logs it at least weekly so
 that an operator reading the log file can always find the current mode.
 
+### Detecting a stalled export
+
+An export that stops archiving a scope can still look healthy: the order
+exits successfully and fires `order.completed`, and its skip declaration is
+easy to miss. `gc doctor`'s `jsonl-archive` check therefore verifies
+freshness, not just push health. Every `jsonl-export` run records when it
+ran and when each scope — the city and every rig — last landed in the
+archive; a scope that has never exported is tracked from the first run that
+observed it failing. When a scope's newest archive fact is older than 24
+hours, the check warns:
+
+```text
+jsonl-archive: push mode, last successful push 2026-12-08T04:00:05Z; scope freshness:
+scope city not archived for 3.2 days (last export 2026-12-06T04:00:00Z)
+```
+
+The staleness warning is advisory and rides alongside the check's other
+findings instead of replacing them, so a push failure and a stale scope stay
+visible at the same time. When the export run itself is older than 24
+hours, one run-level finding replaces the per-scope list — the scopes cannot
+be judged against a run that never happened. To investigate:
+
+```bash
+gc order check                  # is jsonl-export firing at all?
+gc order history jsonl-export   # outcomes, including skip declarations
+```
+
+The `order-outcome-healthy` check covers the same gap from the order side:
+an order whose latest run declared a skip (`partial: some scopes or steps
+did not run`) is reported with that declaration instead of as plain
+success.
+
 ### Archive object maintenance
 
 Every snapshot commit creates loose Git objects, including in local-only
