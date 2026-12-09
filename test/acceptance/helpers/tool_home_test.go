@@ -336,7 +336,7 @@ func TestRealBdProvisionLeavesTheHostHomeAlone(t *testing.T) {
 	cmd.Stdout, cmd.Stderr = &out, &out
 	_ = cmd.Run()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		t.Fatalf("bd provision exceeded %s:\n%s", acceptanceToolCommandTimeout, out.String())
+		t.Fatalf("bd provision exceeded %s:\n%s", acceptanceSetupCommandTimeout, out.String())
 	}
 
 	if calls, err := os.ReadFile(doltLog); err == nil && strings.Contains(string(calls), canary) {

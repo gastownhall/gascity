@@ -62,7 +62,7 @@ func (e *Env) ToolList() []string {
 // re-homed under a fresh per-test directory.
 func ToolCommand(t *testing.T, bin string, args ...string) *exec.Cmd {
 	t.Helper()
-	cmd, _ := toolCommand(t, acceptanceToolCommandTimeout, bin, args...)
+	cmd, _ := toolCommand(t, toolCommandTimeout(args...), bin, args...)
 	return cmd
 }
 
