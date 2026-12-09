@@ -4266,6 +4266,8 @@ dump_bd_init_forensics() {
     fi
 }
 
+# run_bd_init_pinned runs a plain server-mode bd init pinned to
+# $dolt_database, for a scope with no gc metadata stub in the way.
 run_bd_init_pinned() {
     local dir="$1"
     local prefix="$2"
@@ -4909,10 +4911,10 @@ op_init() {
     fi
 
     # Release the init lock promptly rather than holding it through the
-    # post-init verification below: once run_bd_init_pinned has returned, the
+    # post-init verification below: once bd init has returned, the
     # database's schema is now genuinely present, so whichever process is
     # next in line for this lock will see that in its own revalidation and
-    # correctly refuse to force again — it does not also need to wait out
+    # correctly refuse to initialize again — it does not also need to wait out
     # this process's own settle/verification below.
     release_init_lock
 

@@ -7890,16 +7890,14 @@ case "$cmd" in
       echo "legacy Dolt server workspace detected; explicit migration is required" >&2
       exit 3
     fi
-    has_force=false
     for arg in "$@"; do
-      if [ "$arg" = "--force" ]; then
-        has_force=true
-      fi
+      case "$arg" in
+        --force|--reinit-local)
+          echo "bd init must not reinitialize a verified-empty database ($arg)" >&2
+          exit 2
+          ;;
+      esac
     done
-    if [ "$has_force" != "true" ]; then
-      echo "bd init fallback must force reinitialize existing workspace" >&2
-      exit 2
-    fi
     printf '1\n' > %q
     printf '%%s\n' "$@" > %q
     exit 0
