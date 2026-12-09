@@ -664,6 +664,31 @@ func TestBdStoreGetRetriesTransientWispTierFailure(t *testing.T) {
 	}
 }
 
+// TestBdStoreCreateWithoutIDDoesNotRetryOwnExecTimeout pins the write-path
+// ambiguity handling around the sentinel: an id-less create whose bd create
+// is killed at the exec budget must surface the error after a single attempt.
+// A timed-out write may have committed, so it is ambiguous and is never
+// replayed — the read-retry split changes nothing here, and the sentinel must
+// not turn into a retry signal on a write path.
+func TestBdStoreCreateWithoutIDDoesNotRetryOwnExecTimeout(t *testing.T) {
+	calls := 0
+	runner := func(_, _ string, args ...string) ([]byte, error) {
+		if args[0] != "create" {
+			t.Fatalf("unexpected bd command: %v", args)
+		}
+		calls++
+		return nil, fmt.Errorf("timed out after 2m0s: %w", beads.ErrBDCommandTimeout)
+	}
+	s := beads.NewBdStore("/city", runner)
+	_, err := s.Create(beads.Bead{Title: "stuck"})
+	if err == nil || !errors.Is(err, beads.ErrBDCommandTimeout) {
+		t.Fatalf("Create error = %v, want it to wrap ErrBDCommandTimeout", err)
+	}
+	if calls != 1 {
+		t.Fatalf("bd create invocations = %d, want 1: an ambiguous timed-out write must not be replayed", calls)
+	}
+}
+
 // TestBdStoreReadRetriesTransportErrors guards the other side of the
 // read-retry split: transport faults a retry can clear keep their retries.
 // None of these wrap ErrBDCommandTimeout — the bd-reported "context deadline
