@@ -15,7 +15,9 @@ import (
 )
 
 // The bd CLI range this gc supports (gascity#5907). This file is the one home
-// of that policy: gc init, gc start and gc doctor all classify bd through it.
+// of that policy: gc init, gc start, gc doctor and the supervisor all classify
+// bd through it, and all judge the bd binary the city's stores run
+// (cityBDExecutable).
 //
 // The floor is the release that introduced bd's persisted ownership and
 // transport contract. The ceiling is exclusive: bd 1.5 is a release series this
@@ -133,9 +135,28 @@ func bdVersionGuardOverrideText() string {
 	return bdVersionGuardEnv + "=warn"
 }
 
-// bdBinaryFingerprint identifies the bd binary on PATH by its resolved path,
-// size and modification time, so a long-lived process notices a
-// `brew upgrade beads` without running bd.
+// cityBDExecutable names the bd binary a city's bead-store commands run,
+// chosen the way their runner chooses it (applyWorkspacePinnedBdBinary, then
+// internal/beads execCommandRunner): the city's workspace pin when one is
+// configured (workspacePinnedBdBinaryOptional: workspace.env BD_BIN, a bd on
+// workspace.env PATH, or an inherited BD_BIN), else "bd" on PATH. Every bd
+// range check judges this binary, not whichever bd the checking process finds
+// first on its own PATH. A configured pin that does not resolve is an error;
+// the city's store commands refuse it the same way.
+func cityBDExecutable(cityPath string) (string, error) {
+	pinned, err := workspacePinnedBdBinaryOptional(cityPath)
+	if err != nil {
+		return "", err
+	}
+	if pinned != "" {
+		return pinned, nil
+	}
+	return "bd", nil
+}
+
+// bdBinaryFingerprint identifies a bd binary by its resolved path, size and
+// modification time, so a long-lived process notices a `brew upgrade beads`
+// without running bd.
 type bdBinaryFingerprint struct {
 	Path    string
 	Size    int64
@@ -145,11 +166,16 @@ type bdBinaryFingerprint struct {
 // bdVersionStat is os.Stat; tests replace it.
 var bdVersionStat = os.Stat
 
-// currentBDBinaryFingerprint resolves bd on PATH and stats it.
-func currentBDBinaryFingerprint() (bdBinaryFingerprint, error) {
-	path, err := initLookPath("bd")
-	if err != nil {
-		return bdBinaryFingerprint{}, err
+// bdBinaryFingerprintOf resolves exe ("bd" on PATH, or an absolute pin) and
+// stats it.
+func bdBinaryFingerprintOf(exe string) (bdBinaryFingerprint, error) {
+	path := exe
+	if !filepath.IsAbs(path) {
+		found, err := initLookPath(path)
+		if err != nil {
+			return bdBinaryFingerprint{}, err
+		}
+		path = found
 	}
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		path = resolved
@@ -161,51 +187,85 @@ func currentBDBinaryFingerprint() (bdBinaryFingerprint, error) {
 	return bdBinaryFingerprint{Path: path, Size: info.Size(), ModTime: info.ModTime()}, nil
 }
 
+// cityBDLabel names a city's bd binary in an operator message, with its
+// resolved path when it was found.
+func cityBDLabel(fp bdBinaryFingerprint) string {
+	if fp.Path == "" {
+		return "the city's bd"
+	}
+	return "the city's bd (" + fp.Path + ")"
+}
+
+// cityBDFingerprint fingerprints the bd binary the city's stores run
+// (cityBDExecutable).
+func cityBDFingerprint(cityPath string) (bdBinaryFingerprint, error) {
+	exe, err := cityBDExecutable(cityPath)
+	if err != nil {
+		return bdBinaryFingerprint{}, err
+	}
+	return bdBinaryFingerprintOf(exe)
+}
+
+// bdVersionCache holds one verdict per resolved bd binary path, valid while
+// that binary's fingerprint is unchanged, so a supervisor whose cities run
+// different bd binaries reads each one once instead of evicting the others.
 var bdVersionCache struct {
 	mu      sync.Mutex
-	valid   bool
-	key     bdBinaryFingerprint
-	verdict bdVersionVerdict
+	entries map[string]bdVersionCacheEntry
+}
+
+type bdVersionCacheEntry struct {
+	fingerprint bdBinaryFingerprint
+	verdict     bdVersionVerdict
 }
 
 func resetBDVersionCache() {
 	bdVersionCache.mu.Lock()
 	defer bdVersionCache.mu.Unlock()
-	bdVersionCache.valid = false
-	bdVersionCache.key = bdBinaryFingerprint{}
-	bdVersionCache.verdict = bdVersionVerdict{}
+	bdVersionCache.entries = nil
 }
 
-// cachedBDVersion classifies the bd on PATH, running `bd version` at most once
-// per binary fingerprint. A binary that cannot be stat'ed is read uncached; a
-// failed read is never cached.
-func cachedBDVersion() (bdVersionVerdict, error) {
-	key, statErr := currentBDBinaryFingerprint()
+// cachedBDVersion classifies the bd binary exe names ("bd" on PATH, or an
+// absolute pin), running `<exe> version` at most once per binary fingerprint.
+// A binary that cannot be stat'ed is read uncached; a failed read is never
+// cached.
+func cachedBDVersion(exe string) (bdVersionVerdict, error) {
+	key, statErr := bdBinaryFingerprintOf(exe)
 	if statErr != nil && key.Path == "" {
 		return bdVersionVerdict{}, fmt.Errorf("bd not found on PATH: %w", statErr)
 	}
 	if statErr == nil {
 		bdVersionCache.mu.Lock()
-		if bdVersionCache.valid && bdVersionCache.key == key {
-			v := bdVersionCache.verdict
-			bdVersionCache.mu.Unlock()
-			return v, nil
-		}
+		entry, ok := bdVersionCache.entries[key.Path]
 		bdVersionCache.mu.Unlock()
+		if ok && entry.fingerprint == key {
+			return entry.verdict, nil
+		}
 	}
-	line, err := initRunVersion("bd")
+	line, err := initRunVersion(exe)
 	if err != nil {
 		return bdVersionVerdict{}, err
 	}
 	v := classifyBDVersionLine(line)
 	if statErr == nil {
 		bdVersionCache.mu.Lock()
-		bdVersionCache.valid = true
-		bdVersionCache.key = key
-		bdVersionCache.verdict = v
+		if bdVersionCache.entries == nil {
+			bdVersionCache.entries = map[string]bdVersionCacheEntry{}
+		}
+		bdVersionCache.entries[key.Path] = bdVersionCacheEntry{fingerprint: key, verdict: v}
 		bdVersionCache.mu.Unlock()
 	}
 	return v, nil
+}
+
+// cityBDVersion classifies the bd binary the city's stores run
+// (cityBDExecutable).
+func cityBDVersion(cityPath string) (bdVersionVerdict, error) {
+	exe, err := cityBDExecutable(cityPath)
+	if err != nil {
+		return bdVersionVerdict{}, err
+	}
+	return cachedBDVersion(exe)
 }
 
 // bdVersionRangeDoctorReport projects a verdict into doctor's report.
@@ -227,10 +287,11 @@ func bdVersionRangeDoctorReport(v bdVersionVerdict) doctor.BDVersionRangeReport 
 	return rep
 }
 
-// newBDVersionRangeDoctorCheck returns the bd-version-range doctor check.
-func newBDVersionRangeDoctorCheck() doctor.Check {
+// newBDVersionRangeDoctorCheck returns the bd-version-range doctor check for
+// the bd binary the city's stores run (cityBDExecutable).
+func newBDVersionRangeDoctorCheck(cityPath string) doctor.Check {
 	return doctor.NewBDVersionRangeCheck(func() (doctor.BDVersionRangeReport, error) {
-		v, err := cachedBDVersion()
+		v, err := cityBDVersion(cityPath)
 		if err != nil {
 			return doctor.BDVersionRangeReport{}, err
 		}
@@ -250,18 +311,19 @@ func isBDOutOfRangeMessage(msg string) bool {
 // supervisorCheckBDRange applies the bd range check `gc start` applies
 // (checkHardDependencies) to a supervisor city start, so a supervisor booting
 // with an out-of-range bd refuses the city with the same message instead of
-// failing later in an obscure way. GC_BD_VERSION_GUARD=warn downgrades the
-// refusal to a warning, as it does for `gc start`. A city that does not use
-// bd, a bd missing from PATH (the beads lifecycle reports that), and an
-// unparsed version (a dev build) all pass.
+// failing later in an obscure way. Like gc start, it judges the bd the city's
+// stores run (cityBDExecutable), not merely the first bd on the supervisor's
+// PATH. GC_BD_VERSION_GUARD=warn downgrades the refusal to a warning, as it
+// does for `gc start`; the supervisor reads it from its own environment, which
+// its service file carries over from the `gc start` that installed it
+// (supervisorServiceEnvKeys). A city that does not use bd, a bd that cannot
+// be found (a bd missing from PATH, or a pin that does not resolve: the beads
+// lifecycle reports both), and an unparsed version (a dev build) all pass.
 func supervisorCheckBDRange(cityPath, cityName string, stderr io.Writer) error {
 	if !initNeedsBdTooling(cityPath) {
 		return nil
 	}
-	if _, err := initLookPath("bd"); err != nil {
-		return nil
-	}
-	v, err := cachedBDVersion()
+	v, err := cityBDVersion(cityPath)
 	if err != nil || !v.Parsed || v.Supported() {
 		return nil
 	}

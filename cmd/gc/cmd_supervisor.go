@@ -1765,9 +1765,10 @@ type initFailRecord struct {
 	configMod time.Time // mtime of city.toml at last failure
 	lastError string    // last error message for user-facing feedback
 	dirAbsent int       // consecutive failures where the city directory is gone
-	// bdFingerprint is the bd binary on PATH at the last failure. A changed
-	// bd (a `brew upgrade beads`, or a downgrade) clears any backoff,
-	// structural included: the failure may have been bd's.
+	// bdFingerprint is the bd binary the city's stores ran at the last
+	// failure (its workspace pin, else bd on PATH). A changed bd (a
+	// `brew upgrade beads`, or a downgrade) clears any backoff, structural
+	// included: the failure may have been bd's.
 	bdFingerprint bdBinaryFingerprint
 }
 
@@ -1794,8 +1795,8 @@ const (
 	// migrationPendingRetryInterval: the city starts within a minute of the
 	// last store being migrated instead of staying parked for an hour.
 	initFailureMigrationPending
-	// initFailureStoreAhead is a store already migrated to a schema the bd
-	// on PATH does not know (bd 1.3.x over a store bd 1.4 migrated, owner
+	// initFailureStoreAhead is a store already migrated to a schema the
+	// city's bd does not know (bd 1.3.x over a store bd 1.4 migrated, owner
 	// scenario D4). Installing bd 1.4 fixes it, which a changed bd binary
 	// notices at once; until then it re-checks every
 	// migrationPendingRetryInterval, never the structural hour.
@@ -1857,21 +1858,22 @@ func initFailureBackoffDelay(count int, msg string) time.Duration {
 	return delay
 }
 
-// supervisorBDFingerprint identifies the bd binary on PATH for the init
-// backoff. A variable so tests can model a `brew upgrade beads`.
-var supervisorBDFingerprint = func() bdBinaryFingerprint {
-	fp, _ := currentBDBinaryFingerprint()
+// supervisorBDFingerprint identifies the bd binary a city's stores run (its
+// workspace pin, else bd on PATH; cityBDExecutable) for the init backoff. A
+// variable so tests can model a `brew upgrade beads`.
+var supervisorBDFingerprint = func(cityPath string) bdBinaryFingerprint {
+	fp, _ := cityBDFingerprint(cityPath)
 	return fp
 }
 
-// initFailureBDChanged reports whether the bd binary on PATH differs from the
-// one recorded at the last init failure. An unrecorded or unreadable binary
-// is not a change.
-func initFailureBDChanged(recorded bdBinaryFingerprint) bool {
+// initFailureBDChanged reports whether the bd binary the city's stores run
+// differs from the one recorded at the last init failure. An unrecorded or
+// unreadable binary is not a change.
+func initFailureBDChanged(cityPath string, recorded bdBinaryFingerprint) bool {
 	if recorded.Path == "" {
 		return false
 	}
-	now := supervisorBDFingerprint()
+	now := supervisorBDFingerprint(cityPath)
 	if now.Path == "" {
 		return false
 	}
@@ -2166,7 +2168,7 @@ func startOneCity(
 		// A changed bd binary may have been the failure (a bd upgrade that
 		// needs a migration, a downgrade below a migrated store, or the fix
 		// for either), so it retries now, whatever the class.
-		bdChanged := !configChanged && initFailureBDChanged(ifr.bdFingerprint)
+		bdChanged := !configChanged && initFailureBDChanged(path, ifr.bdFingerprint)
 		if !configChanged && !bdChanged {
 			return
 		}
@@ -2207,7 +2209,7 @@ func startOneCity(
 		if info, stErr := os.Stat(tomlPath); stErr == nil {
 			configMod = info.ModTime()
 		}
-		bdFingerprint := supervisorBDFingerprint()
+		bdFingerprint := supervisorBDFingerprint(path)
 		class := classifyInitFailureMessage(msg)
 		emitPending := false
 		cr.BatchUpdate(func(
@@ -2244,11 +2246,11 @@ func startOneCity(
 			case class == initFailureMigrationPending:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store migration pending, next check in %s\n", cityName, delay) //nolint:errcheck
 			case class == initFailureStoreAhead && prevClass != initFailureStoreAhead:
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd: it was migrated to a schema the bd on PATH does not know, and bd refuses it: %s. Run `gc start %s` or `gc doctor` for every store. Re-checking every %s, and at once when the bd binary changes.\n", cityName, storeAheadRemedy, path, delay) //nolint:errcheck
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd: it was migrated to a schema %s does not know, and bd refuses it: %s. Run `gc start %s` for every store. Re-checking every %s, and at once when the bd binary changes.\n", cityName, cityBDLabel(bdFingerprint), storeAheadRemedy, path, delay) //nolint:errcheck
 			case class == initFailureStoreAhead:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd, next check in %s\n", cityName, delay) //nolint:errcheck
 			case class == initFailureStructural && isBDOutOfRangeMessage(msg):
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: the bd on PATH is outside the supported range; install a supported bd (the city retries as soon as the bd binary changes), next check in %s\n", cityName, delay) //nolint:errcheck
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: %s is outside the supported range; install a supported bd (the city retries as soon as the bd binary changes), next check in %s\n", cityName, cityBDLabel(bdFingerprint), delay) //nolint:errcheck
 			case class == initFailureStructural:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix), next check in %s\n", cityName, delay) //nolint:errcheck
 			default:

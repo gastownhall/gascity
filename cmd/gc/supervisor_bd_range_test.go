@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -115,7 +116,7 @@ func TestReconcileCitiesRefusesOutOfRangeBDAndRetriesOnBDSwap(t *testing.T) {
 	version := "bd version 1.5.0"
 	stubSupervisorBDRange(t, &version)
 	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
-	stubSupervisorBDFingerprint(t, &fp)
+	stubSupervisorBDFingerprint(t, key, &fp)
 	calls := stubSupervisorPrepare(t, func(int) error { return nil })
 
 	var stdout, stderr bytes.Buffer
@@ -128,7 +129,7 @@ func TestReconcileCitiesRefusesOutOfRangeBDAndRetriesOnBDSwap(t *testing.T) {
 		t.Fatalf("the refusal must carry WI-1's message, got %q", rec.lastError)
 	}
 	log := stderr.String()
-	if !strings.Contains(log, "bd on PATH is outside the supported range") || !strings.Contains(log, "retries as soon as the bd binary changes") {
+	if !strings.Contains(log, "the city's bd (/usr/bin/bd) is outside the supported range") || !strings.Contains(log, "retries as soon as the bd binary changes") {
 		t.Fatalf("the park must say what clears it, not park silently:\n%s", log)
 	}
 	if wait := time.Until(rec.backoff); wait < structuralInitFailureBackoff-time.Minute {
@@ -156,5 +157,27 @@ func TestReconcileCitiesRefusesOutOfRangeBDAndRetriesOnBDSwap(t *testing.T) {
 	}
 	if rec = initFailureRecordFor(cr, key); rec == nil || !strings.Contains(rec.lastError, "bd v1.2.2 is not supported") {
 		t.Fatalf("after the swap the refusal must name the new bd: %+v", rec)
+	}
+}
+
+// The init backoff watches the bd the city runs: replacing a city's pinned bd
+// clears its park even though the bd on PATH never changed.
+func TestInitFailureBDChangedWatchesTheCityPinnedBd(t *testing.T) {
+	cityPath, pin := cityWithPinnedAndPathBD(t, "bd version 1.3.4", "bd version 1.5.0")
+	recorded := supervisorBDFingerprint(cityPath)
+	wantPath, err := filepath.EvalSymlinks(pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recorded.Path != wantPath {
+		t.Fatalf("recorded bd = %q, want the city's pinned bd %q", recorded.Path, wantPath)
+	}
+	if initFailureBDChanged(cityPath, recorded) {
+		t.Fatal("an unchanged pinned bd is not a change")
+	}
+
+	writeFakeBD(t, filepath.Dir(pin), "bd version 1.4.0 (a reinstalled pin)")
+	if !initFailureBDChanged(cityPath, recorded) {
+		t.Fatal("replacing the pinned bd must clear the park; only PATH's bd stayed the same")
 	}
 }

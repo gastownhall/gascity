@@ -15,7 +15,7 @@ type BeadsSchemaScope struct {
 	// State is "current", "pending", "ahead", "unknown" or "not_checked".
 	State string
 	// DBVersion and BinaryVersion are the store's schema and the schema the
-	// bd on PATH expects (pending) or knows up to (ahead).
+	// city's bd expects (pending) or knows up to (ahead).
 	DBVersion     int
 	BinaryVersion int
 	// Command is the exact operator command for a pending scope.
@@ -28,9 +28,10 @@ type BeadsSchemaScope struct {
 // probe (which runs bd) and the operator text live in the gc command; doctor
 // only renders them, so this package never executes bd itself.
 type BeadsSchemaMigrationReport struct {
-	// BDVersion is the bd on PATH.
+	// BDVersion is the city's bd (its workspace pin, else bd on PATH).
 	BDVersion string
-	// Probed is false when no probe applies (bd is not a 1.4.x release).
+	// Probed is false when no probe applies (the city's bd is not a 1.3.x or
+	// 1.4.x release).
 	Probed bool
 	// AheadOnly is a probe under bd 1.3.x, which only looks for a store
 	// already migrated past what that bd knows.
@@ -42,7 +43,7 @@ type BeadsSchemaMigrationReport struct {
 
 // BeadsSchemaMigrationCheck reports bd scopes whose store bd refuses until
 // the operator migrates it (bd 1.4 over a bd 1.3 schema), or whose store is
-// newer than the bd on PATH. gc never migrates a store, so it cannot fix.
+// newer than the city's bd. gc never migrates a store, so it cannot fix.
 type BeadsSchemaMigrationCheck struct {
 	read func() (BeadsSchemaMigrationReport, error)
 }
@@ -103,12 +104,13 @@ func (c *BeadsSchemaMigrationCheck) Run(_ *CheckContext) *CheckResult {
 		r.Details = guidanceLines(rep.Guidance)
 		r.FixHint = strings.Join(guidanceLines(rep.Guidance), "\n      ")
 	case rep.AheadOnly && len(unknown) == 0:
-		// bd 1.3.x: only a store ahead of it matters, and gc start reads
-		// every store (stopped ones included) before it starts the city.
+		// bd 1.3.x: only a store ahead of it matters. gc start reads every
+		// store that bd 1.3.x checks on open (stopped ones included) before
+		// it starts the city; bd 1.3.x cannot check a proxied store at all.
 		r.Status = StatusOK
-		r.Message = fmt.Sprintf("bd %s: no beads store is ahead of it", rep.BDVersion)
+		r.Message = fmt.Sprintf("bd %s: no checked beads store is ahead of it", rep.BDVersion)
 		if len(notChecked) > 0 {
-			r.Message += fmt.Sprintf(" (%s: %s)", scopeLabels(notChecked), notChecked[0].Detail)
+			r.Message += " (" + notCheckedSummary(notChecked) + ")"
 		}
 	case len(notChecked) > 0 && !rep.AheadOnly:
 		r.Status = StatusWarning
@@ -146,6 +148,24 @@ func scopeLabels(scopes []BeadsSchemaScope) string {
 		labels = append(labels, "rig "+s.Label)
 	}
 	return strings.Join(labels, ", ")
+}
+
+// notCheckedSummary names the scopes that were not checked, grouped by why,
+// in report order: "city, rig a: <why>; rig b: <why>".
+func notCheckedSummary(scopes []BeadsSchemaScope) string {
+	var reasons []string
+	byReason := map[string][]BeadsSchemaScope{}
+	for _, s := range scopes {
+		if _, seen := byReason[s.Detail]; !seen {
+			reasons = append(reasons, s.Detail)
+		}
+		byReason[s.Detail] = append(byReason[s.Detail], s)
+	}
+	parts := make([]string, 0, len(reasons))
+	for _, why := range reasons {
+		parts = append(parts, scopeLabels(byReason[why])+": "+why)
+	}
+	return strings.Join(parts, "; ")
 }
 
 func guidanceLines(text string) []string {

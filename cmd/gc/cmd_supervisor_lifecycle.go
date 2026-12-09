@@ -1411,13 +1411,16 @@ var supervisorServiceEnvNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // Keep persistent service-file env narrow. Provider credentials and user
 // context need to survive launchd/systemd startup; arbitrary shell state can
-// be opted in with GC_SUPERVISOR_ENV.
+// be opted in with GC_SUPERVISOR_ENV. GC_BD_VERSION_GUARD is listed so that
+// `GC_BD_VERSION_GUARD=warn gc start` also relaxes the supervisor's own bd
+// range check (supervisorCheckBDRange), not just gc start's.
 var supervisorServiceEnvKeys = map[string]bool{
 	"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": true,
 	"CLAUDE_CODE_EFFORT_LEVEL":                 true,
 	"CLAUDE_CODE_OAUTH_TOKEN":                  true,
 	"CLAUDE_CODE_SUBAGENT_MODEL":               true,
 	"CLAUDE_CONFIG_DIR":                        true,
+	bdVersionGuardEnv:                          true,
 	"GC_DOLT_LOGLEVEL":                         true,
 	"GC_DOLT_PASSWORD":                         true,
 	"GC_DOLT_USER":                             true,

@@ -83,10 +83,18 @@ func stubSupervisorPrepare(t *testing.T, fail func(call int) error) *int {
 	return &calls
 }
 
-func stubSupervisorBDFingerprint(t *testing.T, fp *bdBinaryFingerprint) {
+// stubSupervisorBDFingerprint answers fp for the bd binary of the city at
+// wantCityPath, and fails the test if the supervisor fingerprints any other
+// path: the init backoff must watch the bd that city runs.
+func stubSupervisorBDFingerprint(t *testing.T, wantCityPath string, fp *bdBinaryFingerprint) {
 	t.Helper()
 	old := supervisorBDFingerprint
-	supervisorBDFingerprint = func() bdBinaryFingerprint { return *fp }
+	supervisorBDFingerprint = func(cityPath string) bdBinaryFingerprint {
+		if cityPath != wantCityPath {
+			t.Errorf("supervisorBDFingerprint(%q), want the city's path %q", cityPath, wantCityPath)
+		}
+		return *fp
+	}
 	t.Cleanup(func() { supervisorBDFingerprint = old })
 }
 
@@ -111,7 +119,7 @@ func TestReconcileCitiesRetriesPendingMigrationEveryMinuteAndUnparksAfterMigrati
 	cr := newCityRegistry()
 	key := canonicalTestPath(cityPath)
 	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
-	stubSupervisorBDFingerprint(t, &fp)
+	stubSupervisorBDFingerprint(t, key, &fp)
 	migrated := false
 	calls := stubSupervisorPrepare(t, func(int) error {
 		if migrated {
@@ -181,7 +189,7 @@ func TestReconcileCitiesBDChangeClearsStructuralBackoff(t *testing.T) {
 	cr := newCityRegistry()
 	key := canonicalTestPath(cityPath)
 	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
-	stubSupervisorBDFingerprint(t, &fp)
+	stubSupervisorBDFingerprint(t, key, &fp)
 	calls := stubSupervisorPrepare(t, func(int) error {
 		return errors.New("beads lifecycle: init city beads: " + bd14GatewayRefusal)
 	})
@@ -223,7 +231,7 @@ func TestReconcileCitiesRetriesStoreAheadEveryMinuteAndOnBDSwap(t *testing.T) {
 	cr := newCityRegistry()
 	key := canonicalTestPath(cityPath)
 	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
-	stubSupervisorBDFingerprint(t, &fp)
+	stubSupervisorBDFingerprint(t, key, &fp)
 	calls := stubSupervisorPrepare(t, func(int) error {
 		return errors.New("beads lifecycle: init city beads: bd list: exit status 1: schema version mismatch: database is at v74, binary knows up to v66 (8 migrations ahead)")
 	})
@@ -244,6 +252,11 @@ func TestReconcileCitiesRetriesStoreAheadEveryMinuteAndOnBDSwap(t *testing.T) {
 	}
 	if !strings.Contains(first, storeAheadRemedy) || !strings.Contains(first, "Re-checking every 1m0s") {
 		t.Fatalf("first pass must log the ahead remedy:\n%s", first)
+	}
+	// It names the bd it judged, and sends the operator to gc start only: gc
+	// doctor does not read the stopped stores of a city the supervisor refused.
+	if !strings.Contains(first, "the city's bd (/usr/bin/bd)") || strings.Contains(first, "gc doctor") {
+		t.Fatalf("first pass must name the city's bd and point at gc start only:\n%s", first)
 	}
 	if n := len(migrationPendingEvents(t, cityPath)); n != 0 {
 		t.Fatalf("a store ahead of bd emitted %d migration_pending events, want 0", n)
@@ -277,18 +290,18 @@ func TestReconcileCitiesRetriesStoreAheadEveryMinuteAndOnBDSwap(t *testing.T) {
 
 func TestInitFailureBDChanged(t *testing.T) {
 	now := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(10, 0)}
-	stubSupervisorBDFingerprint(t, &now)
-	if initFailureBDChanged(bdBinaryFingerprint{}) {
+	stubSupervisorBDFingerprint(t, "/srv/city", &now)
+	if initFailureBDChanged("/srv/city", bdBinaryFingerprint{}) {
 		t.Fatal("an unrecorded fingerprint is not a change")
 	}
-	if initFailureBDChanged(now) {
+	if initFailureBDChanged("/srv/city", now) {
 		t.Fatal("the same binary is not a change")
 	}
-	if !initFailureBDChanged(bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(9, 0)}) {
+	if !initFailureBDChanged("/srv/city", bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(9, 0)}) {
 		t.Fatal("a new mtime is a change")
 	}
 	now = bdBinaryFingerprint{}
-	if initFailureBDChanged(bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1}) {
+	if initFailureBDChanged("/srv/city", bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1}) {
 		t.Fatal("an unreadable bd now is not a change")
 	}
 }
@@ -318,7 +331,7 @@ func TestReconcileCitiesEmitsMigrationPendingEventOncePerTransition(t *testing.T
 	cr := newCityRegistry()
 	key := canonicalTestPath(cityPath)
 	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
-	stubSupervisorBDFingerprint(t, &fp)
+	stubSupervisorBDFingerprint(t, key, &fp)
 	failure := "beads lifecycle: init city beads: " + bd14RemoteRefusal
 	calls := stubSupervisorPrepare(t, func(int) error { return errors.New(failure) })
 

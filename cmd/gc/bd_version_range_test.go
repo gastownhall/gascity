@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -244,18 +247,18 @@ func TestCachedBDVersionInvalidatesOnBinaryChange(t *testing.T) {
 	}
 	t.Cleanup(func() { initRunVersion = oldRunVersion })
 
-	v, err := cachedBDVersion()
+	v, err := cachedBDVersion("bd")
 	if err != nil || v.Version != "1.3.4" {
 		t.Fatalf("first read = (%+v, %v), want 1.3.4", v, err)
 	}
-	if _, err := cachedBDVersion(); err != nil || calls != 1 {
+	if _, err := cachedBDVersion("bd"); err != nil || calls != 1 {
 		t.Fatalf("second read with an unchanged binary ran bd %d times (err %v), want 1", calls, err)
 	}
 
 	// brew upgrade: same path, new mtime.
 	line = "bd version 1.4.0"
 	info.modTime = info.modTime.Add(time.Hour)
-	v, err = cachedBDVersion()
+	v, err = cachedBDVersion("bd")
 	if err != nil || v.Version != "1.4.0" || calls != 2 {
 		t.Fatalf("read after mtime change = (%+v, %v) calls=%d, want 1.4.0 after a re-read", v, err, calls)
 	}
@@ -263,7 +266,7 @@ func TestCachedBDVersionInvalidatesOnBinaryChange(t *testing.T) {
 	// Same mtime, different size.
 	line = "bd version 1.4.1"
 	info.size = 200
-	if v, _ = cachedBDVersion(); v.Version != "1.4.1" || calls != 3 {
+	if v, _ = cachedBDVersion("bd"); v.Version != "1.4.1" || calls != 3 {
 		t.Fatalf("read after size change = %+v calls=%d, want 1.4.1 after a re-read", v, calls)
 	}
 }
@@ -289,11 +292,11 @@ func TestCachedBDVersionDoesNotCacheErrors(t *testing.T) {
 	}
 	t.Cleanup(func() { initRunVersion = oldRunVersion })
 
-	if _, err := cachedBDVersion(); err == nil {
+	if _, err := cachedBDVersion("bd"); err == nil {
 		t.Fatal("cachedBDVersion error = nil, want the bd version failure")
 	}
 	fail = false
-	if v, err := cachedBDVersion(); err != nil || v.Version != "1.3.4" {
+	if v, err := cachedBDVersion("bd"); err != nil || v.Version != "1.3.4" {
 		t.Fatalf("read after a failure = (%+v, %v), want a fresh 1.3.4", v, err)
 	}
 }
@@ -304,7 +307,7 @@ func TestCachedBDVersionReportsMissingBd(t *testing.T) {
 	oldLookPath := initLookPath
 	initLookPath = func(string) (string, error) { return "", os.ErrNotExist }
 	t.Cleanup(func() { initLookPath = oldLookPath })
-	if _, err := cachedBDVersion(); err == nil {
+	if _, err := cachedBDVersion("bd"); err == nil {
 		t.Fatal("cachedBDVersion error = nil, want bd not found")
 	}
 }
@@ -338,7 +341,7 @@ func TestBDVersionRangeDoctorReport(t *testing.T) {
 			initRunVersion = func(string) (string, error) { return tt.line, nil }
 			t.Cleanup(func() { initRunVersion = oldRunVersion })
 
-			res := newBDVersionRangeDoctorCheck().Run(&doctor.CheckContext{})
+			res := newBDVersionRangeDoctorCheck(t.TempDir()).Run(&doctor.CheckContext{})
 			if res.Name != "bd-version-range" {
 				t.Fatalf("Name = %q, want bd-version-range", res.Name)
 			}
@@ -414,5 +417,191 @@ func TestFinalizeInitRefusesOutOfRangeBd(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Fatalf("stderr missing %q:\n%s", want, text)
 		}
+	}
+}
+
+// writeFakeBD writes an executable bd into dir that answers `bd version` with
+// line, and returns its path.
+func writeFakeBD(t *testing.T, dir, line string) string {
+	t.Helper()
+	path := filepath.Join(dir, "bd")
+	writeExecutable(t, path, "#!/bin/sh\nprintf '%s\\n' '"+line+"'\n")
+	return path
+}
+
+// cityWithPinnedAndPathBD installs two real bd executables: one first on PATH
+// that reports pathLine, and one that a city pins through [workspace.env]
+// BD_BIN and that reports pinLine. It returns the pinned city and the pin.
+// Lookups use the real exec.LookPath (the package's TestMain stubs
+// initLookPath to answer every name as found), so "bd" resolves to the fake
+// on PATH.
+func cityWithPinnedAndPathBD(t *testing.T, pathLine, pinLine string) (string, string) {
+	t.Helper()
+	resetBDVersionCache()
+	t.Cleanup(resetBDVersionCache)
+	oldLookPath := initLookPath
+	initLookPath = exec.LookPath
+	t.Cleanup(func() { initLookPath = oldLookPath })
+	t.Setenv("GC_BEADS", "bd")
+	t.Setenv(bdVersionGuardEnv, "")
+	t.Setenv("BD_BIN", "")
+	pathDir := t.TempDir()
+	writeFakeBD(t, pathDir, pathLine)
+	t.Setenv("PATH", pathDir)
+	pin := writeFakeBD(t, t.TempDir(), pinLine)
+	cityPath := t.TempDir()
+	cityTOML := fmt.Sprintf("[workspace]\nname = \"pinned\"\n\n[workspace.env]\nBD_BIN = %q\n", pin)
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(cityTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return cityPath, pin
+}
+
+// stubHardDepsAroundRealBD makes every dependency but bd present and answers
+// `dolt version` with doltLine. bd keeps the real lookup and the real
+// `bd version`, so the check reads whichever fake bd it resolves.
+func stubHardDepsAroundRealBD(t *testing.T, doltLine string) {
+	t.Helper()
+	realLookPath, realRunVersion := initLookPath, initRunVersion
+	initLookPath = func(name string) (string, error) {
+		if name == "bd" || filepath.IsAbs(name) {
+			return realLookPath(name)
+		}
+		return "/usr/bin/" + name, nil
+	}
+	initRunVersion = func(binary string) (string, error) {
+		if binary == "dolt" {
+			return doltLine, nil
+		}
+		return realRunVersion(binary)
+	}
+	t.Cleanup(func() { initLookPath, initRunVersion = realLookPath, realRunVersion })
+}
+
+func TestCityBDExecutableIsTheWorkspacePinElseBdOnPath(t *testing.T) {
+	cityPath, pin := cityWithPinnedAndPathBD(t, "bd version 1.3.4", "bd version 1.4.0")
+	if got, err := cityBDExecutable(cityPath); err != nil || got != pin {
+		t.Fatalf("cityBDExecutable(pinned city) = (%q, %v), want the pin %q", got, err, pin)
+	}
+	if got, err := cityBDExecutable(t.TempDir()); err != nil || got != "bd" {
+		t.Fatalf("cityBDExecutable(unpinned city) = (%q, %v), want bd on PATH", got, err)
+	}
+
+	// A declared pin that is not executable is an error, as it is for the
+	// store commands, not a silent switch to the bd on PATH.
+	badCity := t.TempDir()
+	missingPin := filepath.Join(t.TempDir(), "bd")
+	if err := os.WriteFile(filepath.Join(badCity, "city.toml"), []byte(fmt.Sprintf("[workspace]\nname = \"bad\"\n\n[workspace.env]\nBD_BIN = %q\n", missingPin)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := cityBDExecutable(badCity); err == nil {
+		t.Fatalf("cityBDExecutable(city with a missing pin) = %q, want an error", got)
+	}
+}
+
+// A city that pins bd in [workspace.env] runs that bd for every store command,
+// so gc init and gc start (checkHardDependencies), the supervisor and gc
+// doctor all judge the pin, not the first bd on their own PATH: a supported
+// pin is accepted under an unsupported PATH bd, an unsupported pin is refused
+// under a supported one, and a pinned bd 1.4 raises the Dolt floor.
+func TestBDRangeChecksJudgeTheCityPinnedBd(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		pathLine    string
+		pinLine     string
+		doltLine    string
+		wantMissing []string
+		wantRefused bool
+	}{
+		{
+			name:     "supported pin, unsupported PATH bd",
+			pathLine: "bd version 1.5.0",
+			pinLine:  "bd version 1.3.4",
+			doltLine: "dolt version 2.8.0",
+		},
+		{
+			name:        "unsupported pin, supported PATH bd",
+			pathLine:    "bd version 1.3.4",
+			pinLine:     "bd version 1.5.0",
+			doltLine:    "dolt version 2.8.0",
+			wantMissing: []string{"bd (found v1.5.0; this gc supports bd >= 1.3.0 and < 1.5.0)"},
+			wantRefused: true,
+		},
+		{
+			name:        "pinned bd 1.4 raises the Dolt floor",
+			pathLine:    "bd version 1.3.4",
+			pinLine:     "bd version 1.4.0",
+			doltLine:    "dolt version " + doltMinVersion,
+			wantMissing: []string{"dolt (found v" + doltMinVersion + ", need v" + bd14DoltMinVersion + "+)"},
+		},
+		{
+			name:     "pinned bd 1.4 under a PATH bd 1.5",
+			pathLine: "bd version 1.5.0",
+			pinLine:  "bd version 1.4.0",
+			doltLine: "dolt version " + bd14DoltMinVersion,
+		},
+		{
+			name:     "pinned bd 1.3.4 under a PATH bd 1.4 keeps the bd 1.3 Dolt floor",
+			pathLine: "bd version 1.4.0",
+			pinLine:  "bd version 1.3.4",
+			doltLine: "dolt version " + doltMinVersion,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cityPath, _ := cityWithPinnedAndPathBD(t, tt.pathLine, tt.pinLine)
+			stubHardDepsAroundRealBD(t, tt.doltLine)
+
+			var gotMissing []string
+			for _, dep := range checkHardDependencies(cityPath) {
+				gotMissing = append(gotMissing, dep.name)
+			}
+			if strings.Join(gotMissing, "\n") != strings.Join(tt.wantMissing, "\n") {
+				t.Fatalf("checkHardDependencies missing = %q, want %q", gotMissing, tt.wantMissing)
+			}
+
+			err := supervisorCheckBDRange(cityPath, "c", &bytes.Buffer{})
+			if (err != nil) != tt.wantRefused {
+				t.Fatalf("supervisorCheckBDRange err = %v, want refused %t", err, tt.wantRefused)
+			}
+			if err != nil && !strings.Contains(err.Error(), "bd v1.5.0 is not supported") {
+				t.Fatalf("supervisor refusal %q must name the pinned bd's version", err)
+			}
+
+			res := newBDVersionRangeDoctorCheck(cityPath).Run(&doctor.CheckContext{})
+			if wantErr := tt.wantRefused; (res.Status == doctor.StatusError) != wantErr {
+				t.Fatalf("doctor result = %+v, want error status %t", res, wantErr)
+			}
+			pinVersion := strings.TrimPrefix(tt.pinLine, "bd version ")
+			if !strings.Contains(res.Message, pinVersion) {
+				t.Fatalf("doctor message %q must report the pinned bd %s", res.Message, pinVersion)
+			}
+		})
+	}
+}
+
+// The verdict cache keeps one entry per bd binary, so a supervisor whose cities
+// run different bd binaries reads each `bd version` once instead of each city's
+// read evicting the other's.
+func TestCityBDVersionCachesEachBinary(t *testing.T) {
+	cityPath, pin := cityWithPinnedAndPathBD(t, "bd version 1.3.4", "bd version 1.4.0")
+	plainCity := t.TempDir()
+	runs := map[string]int{}
+	realRunVersion := initRunVersion
+	initRunVersion = func(binary string) (string, error) {
+		runs[binary]++
+		return realRunVersion(binary)
+	}
+	t.Cleanup(func() { initRunVersion = realRunVersion })
+
+	for range 3 {
+		if v, err := cityBDVersion(cityPath); err != nil || v.Version != "1.4.0" {
+			t.Fatalf("pinned city = (%+v, %v), want the pin's 1.4.0", v, err)
+		}
+		if v, err := cityBDVersion(plainCity); err != nil || v.Version != "1.3.4" {
+			t.Fatalf("unpinned city = (%+v, %v), want PATH's 1.3.4", v, err)
+		}
+	}
+	if runs[pin] != 1 || runs["bd"] != 1 || len(runs) != 2 {
+		t.Fatalf("bd version runs = %v, want one per binary", runs)
 	}
 }
