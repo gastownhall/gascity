@@ -1224,9 +1224,12 @@ scope_export_result() {
 # The read-modify-write goes through the existing primary/backup writer, so
 # unrelated keys and failure history survive. Successful scopes — including
 # unchanged exports and the HALT-triggering scope — get last_export_at set to
-# the run time. A transform or primary-write failure is loud and aborts the
-# run: silently dropping or corrupting the record would hide the archive gap
-# this record exists to expose.
+# the run time. Unreachable or export-failing scopes keep their entry exactly
+# as it was — a last_export_at is never advanced by a failure — and a label
+# with no entry yet starts at tracked_since instead of inventing success. A
+# transform or primary-write failure is loud and aborts the run: silently
+# dropping or corrupting the record would hide the archive gap this record
+# exists to expose.
 record_scope_exports() {
     local updated
     if ! updated=$(read_state_json | jq -c \
@@ -1236,6 +1239,8 @@ record_scope_exports() {
         | (.scope_exports.scopes // {}) as $scopes
         | ($visited | map(select(.outcome == "exported") | .label)
             | reduce .[] as $label ($scopes; .[$label] = {last_export_at: $run_at})) as $scopes
+        | ($visited | map(select(.outcome == "failed") | .label)
+            | reduce .[] as $label ($scopes; if has($label) then . else .[$label] = {tracked_since: $run_at} end)) as $scopes
         | .scope_exports = {last_run_at: $run_at, scopes: $scopes}
     '); then
         echo "jsonl-export: recording scope exports in state failed" >&2
@@ -1284,6 +1289,7 @@ while IFS= read -r SCOPE_SPEC; do
         TOTAL_DBS=$((TOTAL_DBS + 1))
         record_failed_db "$SCOPE_LABEL"
         order_outcome_scope_skipped "$SCOPE_LABEL" "bead store unreachable"
+        scope_export_result "$SCOPE_LABEL" failed
         continue
     fi
     case "
@@ -1303,6 +1309,7 @@ $SCOPE_DB
     if ! export_scope; then
         record_failed_db "$DB"
         order_outcome_scope_skipped "$SCOPE_LABEL" "export failed"
+        scope_export_result "$SCOPE_LABEL" failed
         continue
     fi
 

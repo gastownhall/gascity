@@ -129,3 +129,130 @@ func TestJsonlExportRecordsSuccessfulScopeExports(t *testing.T) {
 		t.Fatalf("state backup must mirror the primary state file")
 	}
 }
+
+// TestJsonlExportTracksFailingScopeWithoutClaimingSuccess covers the #8520
+// gap: a scope that cannot be reached (or whose export fails) every run must
+// start tracking in scope_exports without ever getting a last_export_at, so
+// its freshness clock starts at first observation instead of never starting.
+func TestJsonlExportTracksFailingScopeWithoutClaimingSuccess(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+
+	writeMultiRecordDoltStub(t, binDir, 3)
+	writeJsonlExportGCStub(t, binDir)
+
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+	env["FAKE_UNREACHABLE_SCOPES"] = "city"
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+	state := readJsonlExportState(t, stateDir)
+	record := scopeExportsRecord(t, state)
+	entry := scopeExportsEntry(t, state, "city")
+	if _, ok := entry["last_export_at"]; ok {
+		t.Fatalf("an unreachable scope must not get last_export_at: %v", entry)
+	}
+	if got, want := entry["tracked_since"], record["last_run_at"]; got != want {
+		t.Fatalf("city tracked_since = %v, want the run time %v", got, want)
+	}
+}
+
+// TestJsonlExportFailedExportTracksScopeWithoutSuccess uses the export-failure
+// flavor: the scope resolves through bd but gc bd export fails, which must
+// track the scope the same way an unreachable one is tracked.
+func TestJsonlExportFailedExportTracksScopeWithoutSuccess(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+
+	writeIssuesExportFailureDoltStub(t, binDir)
+	writeJsonlExportGCStub(t, binDir)
+
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+	state := readJsonlExportState(t, stateDir)
+	entry := scopeExportsEntry(t, state, "city")
+	if _, ok := entry["last_export_at"]; ok {
+		t.Fatalf("a scope whose export failed must not get last_export_at: %v", entry)
+	}
+	if _, ok := entry["tracked_since"]; !ok {
+		t.Fatalf("a failing scope must start tracking: %v", entry)
+	}
+}
+
+// TestJsonlExportFailedScopeKeepsPriorSuccessStamp: a scope that exported
+// successfully and then started failing keeps its last successful-export time
+// exactly as it was — failure history must never be rewritten into success,
+// and the aging stamp is what makes the doctor notice the regression.
+func TestJsonlExportFailedScopeKeepsPriorSuccessStamp(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+
+	writeMultiRecordDoltStub(t, binDir, 3)
+	writeJsonlExportGCStub(t, binDir)
+
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+	healthy := scopeExportsEntry(t, readJsonlExportState(t, stateDir), "city")
+	stamped, ok := healthy["last_export_at"].(string)
+	if !ok || stamped == "" {
+		t.Fatalf("healthy run must stamp city: %v", healthy)
+	}
+
+	env["FAKE_UNREACHABLE_SCOPES"] = "city"
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+	entry := scopeExportsEntry(t, readJsonlExportState(t, stateDir), "city")
+	if got := entry["last_export_at"]; got != stamped {
+		t.Fatalf("failing run changed the successful-export stamp: %v then %v", stamped, got)
+	}
+	if _, ok := entry["tracked_since"]; ok {
+		t.Fatalf("a scope with a success stamp must not also gain tracked_since: %v", entry)
+	}
+}
+
+// TestJsonlExportRecordsFailingAndSucceedingScopesIndependently: while the
+// city scope fails, a rig scope that exports fine still gets its success
+// stamp — one scope's failure must not block or fake another's record.
+func TestJsonlExportRecordsFailingAndSucceedingScopesIndependently(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+
+	writeMultiRecordDoltStub(t, binDir, 3)
+	writeJsonlExportGCStub(t, binDir)
+
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+	env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api"}]}`
+	env["FAKE_SCOPE_DBS"] = "rig:api=apidb"
+	env["FAKE_UNREACHABLE_SCOPES"] = "city"
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+	state := readJsonlExportState(t, stateDir)
+	city := scopeExportsEntry(t, state, "city")
+	if _, ok := city["last_export_at"]; ok {
+		t.Fatalf("unreachable city must not be stamped: %v", city)
+	}
+	rig := scopeExportsEntry(t, state, "rig:api")
+	if _, ok := rig["tracked_since"]; ok {
+		t.Fatalf("exported rig must not carry tracked_since: %v", rig)
+	}
+	if _, ok := rig["last_export_at"]; !ok {
+		t.Fatalf("exported rig must carry last_export_at: %v", rig)
+	}
+}
