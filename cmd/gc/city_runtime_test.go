@@ -5991,6 +5991,107 @@ func TestCityRuntimeReloadSameRevisionRefreshesStoresWhenMetadataChanges(t *test
 	}
 }
 
+// writeCityRuntimeConfigWithFrontendRig writes the runtime test config plus a
+// declared rig "frontend" whose path, as in a fresh checkout, is left to
+// .gc/site.toml.
+func writeCityRuntimeConfigWithFrontendRig(t *testing.T, tomlPath string) {
+	t.Helper()
+	writeCityRuntimeConfig(t, tomlPath, "fake")
+	f, err := os.OpenFile(tomlPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open config: %v", err)
+	}
+	if _, err := f.WriteString("\n[[rigs]]\nname = \"frontend\"\n"); err != nil {
+		t.Fatalf("append rig: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close config: %v", err)
+	}
+}
+
+func writeFrontendSiteBinding(t *testing.T, cityPath, rigPath string) {
+	t.Helper()
+	path := config.SiteBindingPath(cityPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir site binding dir: %v", err)
+	}
+	data := "[[rig]]\nname = \"frontend\"\npath = \"" + rigPath + "\"\n"
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatalf("write site binding: %v", err)
+	}
+}
+
+func frontendRigPath(cfg *config.City) string {
+	if cfg == nil {
+		return ""
+	}
+	for _, r := range cfg.Rigs {
+		if r.Name == "frontend" {
+			return r.Path
+		}
+	}
+	return ""
+}
+
+// A rig declared in city.toml before .gc/site.toml binds its path must get its
+// bead store on the next reload once the binding lands, instead of the reload
+// reporting "no config changes" forever (gastownhall/gascity#9053).
+func TestCityRuntimeReloadRunsBeadsLifecycleWhenSiteBindingBindsDeclaredRig(t *testing.T) {
+	cityPath := t.TempDir()
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	writeCityRuntimeConfigWithFrontendRig(t, tomlPath)
+
+	cfg, configRev := loadCityRuntimeControllerConfig(t, cityPath)
+	if got := frontendRigPath(cfg); got != "" {
+		t.Fatalf("precondition: frontend path = %q, want unbound", got)
+	}
+
+	var lifecycleRigPaths []string
+	prevLifecycle := cityRuntimeStartBeadsLifecycle
+	cityRuntimeStartBeadsLifecycle = func(_ string, _ string, c *config.City, _ cityStoreRecord, _ io.Writer) error {
+		lifecycleRigPaths = append(lifecycleRigPaths, frontendRigPath(c))
+		return nil
+	}
+	t.Cleanup(func() { cityRuntimeStartBeadsLifecycle = prevLifecycle })
+
+	sp := runtime.NewFake()
+	cr := newTestCityRuntime(t, CityRuntimeParams{
+		CityPath:  cityPath,
+		CityName:  "test-city",
+		TomlPath:  tomlPath,
+		ConfigRev: configRev,
+		Cfg:       cfg,
+		SP:        sp,
+		BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+			return DesiredStateResult{State: map[string]TemplateParams{}}
+		},
+		Dops:   newDrainOps(sp),
+		Rec:    events.Discard,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	})
+	// A full reload restarts the config watcher; stop it with the test.
+	t.Cleanup(cr.stopConfigWatcher)
+
+	rigPath := t.TempDir()
+	writeFrontendSiteBinding(t, cityPath, rigPath)
+	lastProviderName := "fake"
+	reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceManual)
+
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("reply.Outcome = %q, want %q (reply %+v)", reply.Outcome, reloadOutcomeApplied, reply)
+	}
+	if len(lifecycleRigPaths) != 1 || lifecycleRigPaths[0] != rigPath {
+		t.Fatalf("beads lifecycle frontend paths = %q, want one call with %q", lifecycleRigPaths, rigPath)
+	}
+	if got := frontendRigPath(cr.cfg); got != rigPath {
+		t.Fatalf("cr.cfg frontend path = %q, want %q", got, rigPath)
+	}
+	if cr.configRev == configRev {
+		t.Fatalf("configRev = %q, want it to advance past the unbound revision", cr.configRev)
+	}
+}
+
 func TestCityRuntimeReloadRetainsTimedOutDispatcherForShutdownDrain(t *testing.T) {
 	cityPath := t.TempDir()
 	tomlPath := filepath.Join(cityPath, "city.toml")
