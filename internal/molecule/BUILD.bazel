@@ -41,6 +41,7 @@ go_test(
         "native_step_topology_test.go",
         "testenv_import_test.go",
         "tutorial_regression_test.go",
+        "unfinished_test.go",
         "workflow_bead_test.go",
         "workflow_stop_test.go",
     ],
