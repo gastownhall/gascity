@@ -1,3 +1,5 @@
+//go:build unix
+
 package main
 
 import (
@@ -21,10 +23,6 @@ import (
 func TestServerReachableReflectsDoltExit(t *testing.T) {
 	t.Parallel()
 
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not available; skipping shell-function test")
-	}
-
 	root := repoRootForLint(t)
 	scriptPath := filepath.Join(root, "examples", "bd", "assets", "scripts", "gc-beads-bd.sh")
 	scriptBytes, err := os.ReadFile(scriptPath)
@@ -32,8 +30,8 @@ func TestServerReachableReflectsDoltExit(t *testing.T) {
 		t.Fatalf("read script: %v", err)
 	}
 	src := string(scriptBytes)
-	doltClient := extractShellFunction(t, src, "dolt_client")
 	serverSQL := extractShellFunction(t, src, "server_sql")
+	doltClient := extractShellFunction(t, src, "dolt_client")
 	serverReachable := extractShellFunction(t, src, "server_reachable")
 
 	cases := []struct {
@@ -65,10 +63,10 @@ func TestServerReachableReflectsDoltExit(t *testing.T) {
 				"DOLT_USER=root",
 				"DOLT_PASSWORD=",
 			)
-			runErr := cmd.Run()
+			output, runErr := cmd.CombinedOutput()
 			gotOK := runErr == nil
 			if gotOK != tc.wantOK {
-				t.Fatalf("server_reachable ok=%v, want %v (fake dolt exit %d)", gotOK, tc.wantOK, tc.doltExit)
+				t.Fatalf("server_reachable ok=%v, want %v (fake dolt exit %d); command error: %v; output:\n%s", gotOK, tc.wantOK, tc.doltExit, runErr, output)
 			}
 		})
 	}

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
+
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/convergence"
 	"github.com/gastownhall/gascity/internal/events"
@@ -945,13 +947,13 @@ func TestWorkerFactorySessionByIDUsesResolvedTemplateRuntime(t *testing.T) {
 	}
 
 	srv := New(fs)
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp, session.WithCityPath(fs.cityPath))
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{BeadOnly: true, Template: "myrig/worker", Title: "Chat", Command: "", WorkDir: t.TempDir(), Provider: "", Transport: "", Resume: session.ProviderResume{SessionIDFlag: "--stale-session-id"}})
 	if err != nil {
 		t.Fatalf("CreateBeadOnly: %v", err)
 	}
 
-	factory, err := srv.workerFactory(fs.cityBeadStore)
+	factory, err := srv.workerFactory(beadstest.Sessions(fs.cityBeadStore))
 	if err != nil {
 		t.Fatalf("workerFactory: %v", err)
 	}
@@ -988,13 +990,13 @@ func TestWorkerFactorySessionByIDPreservesStoredResolvedCommand(t *testing.T) {
 	}
 
 	srv := New(fs)
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp, session.WithCityPath(fs.cityPath))
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{BeadOnly: true, Template: "myrig/worker", Title: "Chat", Command: "/bin/echo --composed", WorkDir: t.TempDir(), Provider: "resolved-worker", Transport: "", Resume: session.ProviderResume{SessionIDFlag: "--stale-session-id"}})
 	if err != nil {
 		t.Fatalf("CreateBeadOnly: %v", err)
 	}
 
-	factory, err := srv.workerFactory(fs.cityBeadStore)
+	factory, err := srv.workerFactory(beadstest.Sessions(fs.cityBeadStore))
 	if err != nil {
 		t.Fatalf("workerFactory: %v", err)
 	}
@@ -1027,7 +1029,7 @@ func TestWorkerFactorySessionByIDUsesResolvedCommandAndResumeSettingsOnResume(t 
 	}
 
 	srv := New(fs)
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp, session.WithCityPath(fs.cityPath))
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(
 		context.Background(), session.CreateOptions{Template: "myrig/worker", Title: "Chat", Command: "legacy-agent", WorkDir: t.TempDir(), Provider: "resolved-worker", Env: nil, Resume: session.ProviderResume{
 			ResumeFlag:    "--old-resume",
@@ -1041,7 +1043,7 @@ func TestWorkerFactorySessionByIDUsesResolvedCommandAndResumeSettingsOnResume(t 
 		t.Fatalf("Suspend: %v", err)
 	}
 
-	factory, err := srv.workerFactory(fs.cityBeadStore)
+	factory, err := srv.workerFactory(beadstest.Sessions(fs.cityBeadStore))
 	if err != nil {
 		t.Fatalf("workerFactory: %v", err)
 	}
@@ -1073,7 +1075,7 @@ func TestWorkerFactorySessionByIDAppliesTemplateOverridesToExplicitResumeCommand
 	fs.cfg.Providers["resolved-worker"] = spec
 
 	srv := New(fs)
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp, session.WithCityPath(fs.cityPath))
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(
 		context.Background(), session.CreateOptions{Template: "myrig/worker", Title: "Chat", Command: "/bin/echo --skip-permissions", WorkDir: t.TempDir(), Provider: "resolved-worker", Env: nil, Resume: session.ProviderResume{
 			ResumeCommand: "/bin/echo resume {{.SessionKey}} --skip-permissions",
@@ -1089,7 +1091,7 @@ func TestWorkerFactorySessionByIDAppliesTemplateOverridesToExplicitResumeCommand
 		t.Fatalf("SetMetadata(template_overrides): %v", err)
 	}
 
-	factory, err := srv.workerFactory(fs.cityBeadStore)
+	factory, err := srv.workerFactory(beadstest.Sessions(fs.cityBeadStore))
 	if err != nil {
 		t.Fatalf("workerFactory: %v", err)
 	}
@@ -1126,7 +1128,7 @@ func TestWorkerFactoryHandleForTargetUsesResolvedTemplateRuntimeForSessionMeta(t
 	}
 
 	srv := New(fs)
-	mgr := session.NewManagerWithOptions(fs.cityBeadStore, fs.sp, session.WithCityPath(fs.cityPath))
+	mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
 	info, err := mgr.CreateSession(context.Background(), session.CreateOptions{BeadOnly: true, Template: "myrig/worker", Title: "Chat", Command: "", WorkDir: t.TempDir(), Provider: "", Transport: "", Resume: session.ProviderResume{SessionIDFlag: "--stale-session-id"}})
 	if err != nil {
 		t.Fatalf("CreateBeadOnly: %v", err)
@@ -1135,7 +1137,7 @@ func TestWorkerFactoryHandleForTargetUsesResolvedTemplateRuntimeForSessionMeta(t
 		t.Fatalf("SetMeta(GC_SESSION_ID): %v", err)
 	}
 
-	factory, err := srv.workerFactory(fs.cityBeadStore)
+	factory, err := srv.workerFactory(beadstest.Sessions(fs.cityBeadStore))
 	if err != nil {
 		t.Fatalf("workerFactory: %v", err)
 	}
@@ -1162,11 +1164,44 @@ func TestWorkerFactoryHandleForTargetUsesResolvedTemplateRuntimeForSessionMeta(t
 	}
 }
 
+func TestResolvedSessionConfigAliasHandleStartsWithFamilyGCProvider(t *testing.T) {
+	fs := newSessionFakeState(t)
+	cfg, err := resolvedSessionConfigForProvider(fs.cityPath, nil, runtime.ProgramStatusOff, "worker", "worker-named", "myrig/worker", "Worker Named", "", nil, &config.ResolvedProvider{Name: "claude-max", BuiltinAncestor: "claude", Command: "/bin/echo"}, "", fs.cityPath, nil)
+	if err != nil {
+		t.Fatalf("resolvedSessionConfigForProvider: %v", err)
+	}
+	srv := New(fs)
+	handle, err := srv.newResolvedWorkerSessionHandle(beadstest.Sessions(fs.cityBeadStore), cfg)
+	if err != nil {
+		t.Fatalf("newResolvedWorkerSessionHandle: %v", err)
+	}
+	info, err := handle.Create(context.Background(), worker.CreateModeStarted)
+	if err != nil {
+		t.Fatalf("Create(started): %v", err)
+	}
+	start := fs.sp.LastStartConfig(info.SessionName)
+	if start == nil {
+		t.Fatal("LastStartConfig() = nil")
+	}
+	if got := start.Env["GC_PROVIDER"]; got != "claude" {
+		t.Errorf("GC_PROVIDER = %q, want claude", got)
+	}
+	if got := info.Provider; got != "claude-max" {
+		t.Errorf("Provider = %q, want claude-max", got)
+	}
+	if got := info.ProviderKind; got != "claude" {
+		t.Errorf("ProviderKind = %q, want claude", got)
+	}
+	if got := info.BuiltinAncestor; got != "claude" {
+		t.Errorf("BuiltinAncestor = %q, want claude", got)
+	}
+}
+
 func TestNewResolvedWorkerSessionHandleStartsResolvedSession(t *testing.T) {
 	fs := newSessionFakeState(t)
 	srv := New(fs)
 
-	handle, err := srv.newResolvedWorkerSessionHandle(fs.cityBeadStore, worker.ResolvedSessionConfig{
+	handle, err := srv.newResolvedWorkerSessionHandle(beadstest.Sessions(fs.cityBeadStore), worker.ResolvedSessionConfig{
 		Alias:        "worker",
 		ExplicitName: "worker-named",
 		Template:     "myrig/worker",
@@ -1218,7 +1253,7 @@ func TestNewResolvedWorkerSessionHandleDerivesProviderFromCommand(t *testing.T) 
 	fs := newSessionFakeState(t)
 	srv := New(fs)
 
-	handle, err := srv.newResolvedWorkerSessionHandle(fs.cityBeadStore, worker.ResolvedSessionConfig{
+	handle, err := srv.newResolvedWorkerSessionHandle(beadstest.Sessions(fs.cityBeadStore), worker.ResolvedSessionConfig{
 		Alias:        "worker",
 		ExplicitName: "worker-command-only",
 		Template:     "myrig/worker",
@@ -1258,7 +1293,7 @@ func TestWorkerFactoryRoutesWorkerOperationEventsToStateProvider(t *testing.T) {
 	fs := newSessionFakeState(t)
 	srv := New(fs)
 
-	handle, err := srv.newResolvedWorkerSessionHandle(fs.cityBeadStore, worker.ResolvedSessionConfig{
+	handle, err := srv.newResolvedWorkerSessionHandle(beadstest.Sessions(fs.cityBeadStore), worker.ResolvedSessionConfig{
 		Alias:        "worker",
 		ExplicitName: "worker-events",
 		Template:     "myrig/worker",
@@ -1300,7 +1335,7 @@ func TestWorkerFactorySharesDerivedActivityMemoAcrossRequests(t *testing.T) {
 	srv := newServerWithSearchPaths(fs, searchBase)
 	workDir := t.TempDir()
 
-	factory, err := srv.workerFactory(fs.cityBeadStore)
+	factory, err := srv.workerFactory(beadstest.Sessions(fs.cityBeadStore))
 	if err != nil {
 		t.Fatalf("workerFactory: %v", err)
 	}
@@ -1334,7 +1369,7 @@ func TestWorkerFactorySharesDerivedActivityMemoAcrossRequests(t *testing.T) {
 	}
 
 	for i := 1; i <= 3; i++ {
-		requestFactory, err := srv.workerFactory(fs.cityBeadStore)
+		requestFactory, err := srv.workerFactory(beadstest.Sessions(fs.cityBeadStore))
 		if err != nil {
 			t.Fatalf("workerFactory(request %d): %v", i, err)
 		}
@@ -1352,5 +1387,143 @@ func TestWorkerFactorySharesDerivedActivityMemoAcrossRequests(t *testing.T) {
 	}
 	if got := srv.activityMemo.Derivations(); got != 1 {
 		t.Fatalf("unchanged mirror parsed %d times across 3 per-request factories, want 1", got)
+	}
+}
+
+func TestAPISessionStartCarriesTheResolvedProviderFamily(t *testing.T) {
+	base := "builtin:claude"
+	for _, path := range []string{"named", "handle"} {
+		for _, tc := range []struct {
+			name, provider, command, want string
+			base                          *string
+		}{
+			{"alias wrapper through builtin_ancestor", "claude-max", "/opt/gc/bin/claude-rotate", "claude", &base},
+			{"plain claude", "claude", "/opt/gc/bin/claude-rotate", "claude", nil},
+			{"plain codex", "codex", "codex", "codex", nil},
+			{"custom root with no base", "my-claude", "/opt/gc/bin/my-wrapper", "my-claude", nil},
+		} {
+			t.Run("create/"+path+"/"+tc.name, func(t *testing.T) {
+				fs := newSessionFakeState(t)
+				fs.cfg.Agents = []config.Agent{{Name: "worker", Dir: "myrig", Provider: tc.provider, MaxActiveSessions: intPtr(1)}}
+				fs.cfg.Providers = map[string]config.ProviderSpec{tc.provider: {Base: tc.base, Command: tc.command, PathCheck: "true"}}
+				srv := New(fs)
+				var sessionName string
+				if path == "named" {
+					spec, ok, err := srv.findNamedSessionSpecForTarget("myrig/worker")
+					if err != nil || !ok {
+						t.Fatalf("named spec = %v, %v", ok, err)
+					}
+					id, err := srv.materializeNamedSession(beadstest.Sessions(fs.cityBeadStore), spec)
+					if err != nil {
+						t.Fatal(err)
+					}
+					bead, err := fs.cityBeadStore.Get(id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					sessionName = bead.Metadata["session_name"]
+				} else {
+					provider, workDir, transport, template, err := srv.resolveSessionTemplate("myrig/worker")
+					if err != nil {
+						t.Fatal(err)
+					}
+					resolved, err := resolvedSessionConfigForProvider(fs.cityPath, nil, runtime.ProgramStatusOff,
+						"", "", template, "Family", transport, nil, provider, "", workDir, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					handle, err := srv.newResolvedWorkerSessionHandle(beadstest.Sessions(fs.cityBeadStore), resolved)
+					if err != nil {
+						t.Fatal(err)
+					}
+					info, err := handle.Create(t.Context(), worker.CreateModeStarted)
+					if err != nil {
+						t.Fatal(err)
+					}
+					sessionName = info.SessionName
+				}
+				start := fs.sp.LastStartConfig(sessionName)
+				if start == nil {
+					t.Fatal("Provider.Start was not observed")
+				}
+				if !strings.HasPrefix(start.Command, tc.command) {
+					t.Errorf("command = %q, want prefix %q", start.Command, tc.command)
+				}
+				if start.ProviderName != tc.want || start.ProviderName != start.Env["GC_PROVIDER"] {
+					t.Errorf("ProviderName = %q, GC_PROVIDER = %q, want %q", start.ProviderName, start.Env["GC_PROVIDER"], tc.want)
+				}
+			})
+		}
+	}
+	for _, tc := range []struct {
+		name, provider, command, want string
+		stamps                        bool
+	}{
+		{"alias wrapper, stamps agree", "claude-max", "/opt/gc/bin/claude-rotate", "claude", true},
+		{"legacy session with no builtin_ancestor or provider_kind stamp", "claude-max", "/opt/gc/bin/claude-rotate", "claude", false},
+		{"stamps say claude, current config says codex", "codex", "codex", "codex", true},
+		{"plain codex", "codex", "codex", "codex", false},
+	} {
+		t.Run("resume/"+tc.name, func(t *testing.T) {
+			fs := newSessionFakeState(t)
+			fs.cfg.Agents[0].Provider = tc.provider
+			spec := config.ProviderSpec{Command: tc.command, PathCheck: "true"}
+			if tc.provider == "claude-max" {
+				spec.Base = &base
+			}
+			fs.cfg.Providers[tc.provider] = spec
+			srv := New(fs)
+			mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+			info, err := mgr.CreateSession(t.Context(), session.CreateOptions{Template: "myrig/worker", Command: "legacy-agent", WorkDir: t.TempDir(), Provider: tc.provider})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mgr.Suspend(t.Context(), testOperatorIn(t, fs.cityPath), info.ID, false); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"builtin_ancestor", "provider_kind"} {
+				value := ""
+				if tc.stamps {
+					value = "claude"
+				}
+				if err := fs.cityBeadStore.SetMetadata(info.ID, key, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			factory, err := srv.workerFactory(beadstest.Sessions(fs.cityBeadStore))
+			if err != nil {
+				t.Fatal(err)
+			}
+			handle, err := factory.SessionByID(info.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := handle.Attach(t.Context(), srv.actor(session.ActorOperator)); err != nil {
+				t.Fatal(err)
+			}
+			start := fs.sp.LastStartConfig(info.SessionName)
+			if start == nil {
+				t.Fatal("resume Provider.Start was not observed")
+			}
+			if !strings.HasPrefix(start.Command, tc.command) {
+				t.Errorf("command = %q, want prefix %q", start.Command, tc.command)
+			}
+			if start.ProviderName != tc.want {
+				t.Errorf("ProviderName = %q, want %q", start.ProviderName, tc.want)
+			}
+			// This historical builder has no production caller; cover its returned hints explicitly.
+			t.Run("HELPER GUARD buildSessionResume helper", func(t *testing.T) {
+				command, hints, err := srv.buildSessionResume(info)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.HasPrefix(command, tc.command) {
+					t.Errorf("command = %q, want prefix %q", command, tc.command)
+				}
+				if hints.ProviderName != tc.want {
+					t.Errorf("ProviderName = %q, want %q", hints.ProviderName, tc.want)
+				}
+			})
+		})
 	}
 }

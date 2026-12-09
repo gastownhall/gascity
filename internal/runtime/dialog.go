@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -781,8 +783,9 @@ var errStartupDialogStreamInconclusive = errors.New("startup dialog needs a sele
 // acceptWorkspaceTrustDialog dismisses workspace trust dialogs for supported
 // agents. Claude shows "Quick safety check"; older Codex shows
 // "Do you trust the contents of this directory?"; Codex 0.156 shows
-// "Trust this folder?"; Gemini shows "Do you trust the files in this folder?";
-// pi (>= 0.79) shows "Trust project folder?". The safe option isn't reliably
+// "Trust this folder?"; Gemini and Copilot CLI both show
+// "Do you trust the files in this folder?"; pi (>= 0.79) shows
+// "Trust project folder?". The safe option isn't reliably
 // pre-selected — a stale Claude Code build can default the cursor to
 // "No, exit" — so the handler locates the cursor and the trust option in the
 // rendered content and moves the selection before confirming; it never
@@ -940,6 +943,40 @@ var geminiTrustDialogLayout = trustDialogLayout{
 	},
 }
 
+// copilotTrustDialogLayout matches Copilot CLI's folder-trust list, drawn in
+// a bordered box with a "❯" cursor and numbered rows:
+//
+//	│ ❯ 1. Yes                                                   │
+//	│   2. Yes, and remember this folder for future sessions     │
+//	│   3. No (Esc)                                              │
+//
+// The trust row is "1. Yes", which trusts the folder for this session only.
+// "2. Yes, and remember..." would persist trust beyond the session, so it is
+// never selected: when "1. Yes" is not on screen the layout does not match
+// and no keys are sent.
+var copilotTrustDialogLayout = trustDialogLayout{
+	markers: []string{"❯"},
+	isTrustRow: func(label string) bool {
+		return strings.EqualFold(copilotTrustOptionLabel(label), "Yes")
+	},
+}
+
+// copilotTrustOptionLabel strips the right-hand box border and the "N. "
+// option number from a Copilot trust row label: "1. Yes   │" becomes "Yes".
+func copilotTrustOptionLabel(label string) string {
+	label = strings.TrimRight(label, " \t")
+	for _, border := range []string{"│", "┃"} {
+		if rest, ok := strings.CutSuffix(label, border); ok {
+			label = strings.TrimRight(rest, " \t")
+			break
+		}
+	}
+	if isNumberedMenuRow(label) {
+		_, label, _ = strings.Cut(label, ".")
+	}
+	return strings.TrimSpace(label)
+}
+
 var piTrustDialogLayout = trustDialogLayout{
 	markers: []string{"→"},
 	isTrustRow: func(label string) bool {
@@ -950,11 +987,13 @@ var piTrustDialogLayout = trustDialogLayout{
 // workspaceTrustConfirmKeys locates the cursor row and the safe trust
 // option in a rendered workspace-trust dialog and returns the keys that
 // move the selection onto that option and confirm it. Claude, Codex 0.156,
-// Gemini, and pi each render the confirmation as a cursor-navigable list, but
-// with their own marker glyph and label wording (Claude: "❯"/"trust this
-// folder"; Codex 0.156: "›"/"Trust and continue"; Gemini:
-// "●"/"trust folder"; pi: "→"/"Trust"), so which layout to scan with is
-// chosen by which question text matched. Codex 0.156's question is chosen
+// Gemini, Copilot CLI, and pi each render the confirmation as a
+// cursor-navigable list, but with their own marker glyph and label wording
+// (Claude: "❯"/"trust this folder"; Codex 0.156: "›"/"Trust and continue";
+// Gemini: "●"/"trust folder"; Copilot CLI: "❯"/"1. Yes"; pi: "→"/"Trust"),
+// so which layout to scan with is chosen by which question text matched.
+// Gemini and Copilot CLI ask the same question, so that question is answered
+// by filesTrustQuestionKeys. Codex 0.156's question is chosen
 // only when it is the last trust question in the capture
 // (codexTrustQuestionIsLast), so a stale copy in scrollback cannot pre-empt
 // another agent's live dialog. Older Codex's trust prompt has no rendered
@@ -980,8 +1019,8 @@ func workspaceTrustConfirmKeys(content string) ([]string, bool) {
 			question = "trust this folder"
 		}
 		return deriveTrustDialogKeys(content, question, claudeTrustDialogLayout)
-	case strings.Contains(content, "Do you trust the files in this folder?"):
-		return deriveTrustDialogKeys(content, "Do you trust the files in this folder?", geminiTrustDialogLayout)
+	case strings.Contains(content, filesTrustQuestion):
+		return filesTrustQuestionKeys(content)
 	case strings.Contains(content, "Trust project folder?"):
 		return deriveTrustDialogKeys(content, "Trust project folder?", piTrustDialogLayout)
 	case strings.Contains(content, "Do you trust the contents of this directory?"):
@@ -989,6 +1028,29 @@ func workspaceTrustConfirmKeys(content string) ([]string, bool) {
 	default:
 		return nil, false
 	}
+}
+
+// filesTrustQuestion is the trust question Gemini and Copilot CLI share.
+const filesTrustQuestion = "Do you trust the files in this folder?"
+
+// filesTrustQuestionKeys answers filesTrustQuestion with whichever of the
+// Gemini and Copilot CLI layouts matches the rendered option list. The
+// question alone does not say which agent is asking, so both layouts are
+// tried. Keys are returned only when exactly one layout locates both its
+// cursor and its trust row; a frame that neither or both match gets no keys.
+func filesTrustQuestionKeys(content string) ([]string, bool) {
+	var keys []string
+	matched := 0
+	for _, layout := range []trustDialogLayout{geminiTrustDialogLayout, copilotTrustDialogLayout} {
+		if k, ok := deriveTrustDialogKeys(content, filesTrustQuestion, layout); ok {
+			keys = k
+			matched++
+		}
+	}
+	if matched != 1 {
+		return nil, false
+	}
+	return keys, true
 }
 
 // codexTrustQuestionIsLast reports whether Codex 0.156's "Trust this folder?"
@@ -2002,6 +2064,8 @@ func ProviderTerminalErrorReason(content string) string {
 		return "quota_exceeded"
 	case strings.Contains(lower, "quota exceeded") && !strings.Contains(lower, "disk quota"):
 		return "quota_exceeded"
+	case containsCreditBalanceStop(lower):
+		return "quota_exceeded"
 	default:
 		return ""
 	}
@@ -2029,6 +2093,89 @@ func ProviderResumeRefusalReason(content, sessionKey string) string {
 		}
 	}
 	return ""
+}
+
+// Claude Code's exhausted-credit stop phrases: the TUI's displayed stop and
+// the headless message.
+const (
+	creditBalanceStopPhrase         = "credit balance too low"
+	creditBalanceStopHeadlessPhrase = "credit balance is too low"
+)
+
+// The raw Anthropic API error for an exhausted credit balance, as Claude Code
+// renders it: an "API Error: 4xx" line whose JSON body carries the sentence
+// "Your credit balance is too low to access the Anthropic API". The sentence
+// starts about 90 columns in, so a narrow pane wraps it onto indented
+// continuation lines; it is matched with all whitespace removed so word and
+// mid-word wraps both join back up.
+const (
+	apiClientErrorPrefix      = "api error: 4"
+	apiCreditBalanceSentence  = "creditbalanceistoolowtoaccess"
+	apiErrorContinuationLines = 5
+)
+
+// containsCreditBalanceStop reports whether lowercased content shows Claude
+// Code's exhausted-credit stop as an error line of its own.
+//
+// The match is anchored rather than a bare substring because a terminal park
+// has no self-heal (it needs an explicit wake or an operator), so a false hit
+// on a session that merely quoted the phrase and then crashed is worse than a
+// miss, which degrades to ordinary crash counting.
+func containsCreditBalanceStop(lower string) bool {
+	lines := strings.Split(lower, "\n")
+	for i, line := range lines {
+		body := creditErrorBody(line)
+		if isCreditBalanceStopLine(body, creditBalanceStopPhrase) ||
+			isCreditBalanceStopLine(body, creditBalanceStopHeadlessPhrase) {
+			return true
+		}
+		if strings.HasPrefix(body, apiClientErrorPrefix) &&
+			strings.Contains(apiErrorBlock(lines[i:]), apiCreditBalanceSentence) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCreditBalanceStopLine reports whether an error body is the stop phrase on
+// its own or followed only by Claude Code's " · " remedy separator (whatever
+// the remedy text, billing host, or clipping after it). Prose that wraps the
+// phrase to the start of a line continues with words and does not match.
+func isCreditBalanceStopLine(body, phrase string) bool {
+	rest, ok := strings.CutPrefix(body, phrase)
+	if !ok {
+		return false
+	}
+	rest = strings.TrimSpace(rest)
+	return rest == "" || strings.HasPrefix(rest, "·")
+}
+
+// apiErrorBlock joins an API error line (lines[0]) with its wrapped
+// continuation: up to apiErrorContinuationLines following lines that are
+// non-blank and indented, stopping at the first that is not. All whitespace is
+// dropped so a wrap at any column, even mid-word, rejoins the sentence, while
+// the bound keeps a later, unrelated line from completing the match.
+func apiErrorBlock(lines []string) string {
+	block := []string{lines[0]}
+	for _, line := range lines[1:] {
+		if len(block) > apiErrorContinuationLines || strings.TrimSpace(line) == "" {
+			break
+		}
+		if r, _ := utf8.DecodeRuneInString(line); !unicode.IsSpace(r) {
+			break
+		}
+		block = append(block, line)
+	}
+	return strings.Join(strings.Fields(strings.Join(block, "\n")), "")
+}
+
+// creditErrorBody returns line with its indentation and Claude Code's leading
+// "⎿" error marker trimmed. strings.TrimSpace trims Unicode space, so the
+// marker's no-break-space padding needs no special case.
+func creditErrorBody(line string) string {
+	body := strings.TrimSpace(line)
+	body = strings.TrimPrefix(body, "⎿")
+	return strings.TrimSpace(body)
 }
 
 // lineContainsAll reports whether any single line of content contains every

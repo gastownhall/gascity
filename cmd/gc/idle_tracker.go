@@ -37,6 +37,14 @@ type idleTracker interface {
 	// scan, either of which can report the session idle.
 	checkIdle(sessionName, template, provider, transport string, sp runtime.Provider, now time.Time) bool
 
+	// checkIdleUnder is checkIdle for a session whose idle settings are
+	// registered under settingName instead of its own runtime name: a
+	// configured named session a requalification renamed in place keeps the
+	// bare form's runtime name (lifecycleSessionNameInfo). The timeout and the
+	// template-fallback exemption are settingName's; the runtime is observed,
+	// and its content-idle anchor kept, under sessionName.
+	checkIdleUnder(sessionName, settingName, template, provider, transport string, sp runtime.Provider, now time.Time) bool
+
 	// setTimeout configures the idle timeout for a single session name.
 	// Used for sessions whose runtime names are deterministic at startup
 	// (configured named sessions). Duration of 0 clears the entry.
@@ -56,6 +64,14 @@ type idleTracker interface {
 	// a long-running controller.
 	clearIdleAnchor(sessionName string)
 
+	// progressIdleSince observes the session's pane content and reports when
+	// its current continuous content-idle run began; ok is false when the
+	// session is busy or the observation could not read it as idle. The anchor
+	// is kept for every observed session, whether or not it has an
+	// idle_timeout, and is separate from the idle_timeout anchor so neither
+	// resets the other.
+	progressIdleSince(sessionName string, snap runtime.IdleSnapshotProvider, now time.Time) (time.Time, bool)
+
 	// exemptTemplateFallbackForSession prevents one stable session from
 	// inheriting the template timeout. Used for mode="always" named sessions
 	// that share a template with pool siblings.
@@ -69,6 +85,7 @@ type memoryIdleTracker struct {
 	templateTimeouts           map[string]time.Duration // agent template → idle timeout
 	templateFallbackExemptions map[string]bool          // session name → skip template fallback
 	idleSince                  map[string]time.Time     // session name → start of the current continuous content-idle run
+	progressIdleAnchors        map[string]time.Time     // session name → same run, kept for the progress-stall recycle regardless of idle_timeout
 }
 
 // newIdleTracker creates an idle tracker. Returns nil if disabled.
@@ -79,6 +96,7 @@ func newIdleTracker() *memoryIdleTracker {
 		templateTimeouts:           make(map[string]time.Duration),
 		templateFallbackExemptions: make(map[string]bool),
 		idleSince:                  make(map[string]time.Time),
+		progressIdleAnchors:        make(map[string]time.Time),
 	}
 }
 
@@ -109,6 +127,7 @@ func (m *memoryIdleTracker) clearIdleAnchor(sessionName string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.idleSince, sessionName)
+	delete(m.progressIdleAnchors, sessionName)
 }
 
 func (m *memoryIdleTracker) exemptTemplateFallbackForSession(sessionName string) {
@@ -121,9 +140,13 @@ func (m *memoryIdleTracker) exemptTemplateFallbackForSession(sessionName string)
 }
 
 func (m *memoryIdleTracker) checkIdle(sessionName, template, provider, transport string, sp runtime.Provider, now time.Time) bool {
+	return m.checkIdleUnder(sessionName, sessionName, template, provider, transport, sp, now)
+}
+
+func (m *memoryIdleTracker) checkIdleUnder(sessionName, settingName, template, provider, transport string, sp runtime.Provider, now time.Time) bool {
 	m.mu.Lock()
-	timeout, ok := m.timeouts[sessionName]
-	exempt := m.templateFallbackExemptions[sessionName]
+	timeout, ok := m.timeouts[settingName]
+	exempt := m.templateFallbackExemptions[settingName]
 	if !ok && !exempt && template != "" {
 		timeout, ok = m.templateTimeouts[template]
 	}
@@ -173,26 +196,37 @@ func (m *memoryIdleTracker) checkIdle(sessionName, template, provider, transport
 // Any other observation error leaves the anchor untouched — a transient read
 // failure must neither reset a long accumulation nor be mistaken for idleness.
 func (m *memoryIdleTracker) checkIdleByContent(sessionName string, snap runtime.IdleSnapshotProvider, timeout time.Duration, now time.Time) bool {
-	idle, err := snap.SnapshotIdle(sessionName)
-	if err != nil && !errors.Is(err, runtime.ErrIdleIndeterminate) {
+	anchor, idle := m.observeIdleRun(m.idleSince, sessionName, snap, now)
+	if !idle || now.Sub(anchor) <= timeout {
 		return false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	delete(m.idleSince, sessionName)
+	return true
+}
+
+// observeIdleRun scans the session's pane and advances the content-idle run
+// recorded in anchors, returning the run's start and whether the session is
+// idle. A busy or indeterminate observation (runtime.ErrIdleIndeterminate)
+// ends the run; any other error leaves it untouched and reports not-idle.
+func (m *memoryIdleTracker) observeIdleRun(anchors map[string]time.Time, sessionName string, snap runtime.IdleSnapshotProvider, now time.Time) (time.Time, bool) {
+	idle, err := snap.SnapshotIdle(sessionName)
+	if err != nil && !errors.Is(err, runtime.ErrIdleIndeterminate) {
+		return time.Time{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err != nil || !idle {
-		delete(m.idleSince, sessionName)
-		return false
+		delete(anchors, sessionName)
+		return time.Time{}, false
 	}
-	anchor, ok := m.idleSince[sessionName]
+	anchor, ok := anchors[sessionName]
 	if !ok {
-		m.idleSince[sessionName] = now
-		return false
+		anchors[sessionName] = now
+		anchor = now
 	}
-	if now.Sub(anchor) > timeout {
-		delete(m.idleSince, sessionName)
-		return true
-	}
-	return false
+	return anchor, true
 }
 
 // idleTrackerContentClockApplies reports whether a session needs the
@@ -205,4 +239,34 @@ func (m *memoryIdleTracker) checkIdleByContent(sessionName string, snap runtime.
 // non-ACP transport for the same reason (gco-90ui).
 func idleTrackerContentClockApplies(provider, transport string) bool {
 	return transport != "acp" && provider == "claude"
+}
+
+func (m *memoryIdleTracker) progressIdleSince(sessionName string, snap runtime.IdleSnapshotProvider, now time.Time) (time.Time, bool) {
+	return m.observeIdleRun(m.progressIdleAnchors, sessionName, snap, now)
+}
+
+// contentAwareLastActivity returns the time a session last made progress for
+// the progress-stall recycle. For a Claude non-ACP session it is the earlier of
+// the raw pane-activity time and the start of the session's continuous
+// content-idle run: the Claude Code TUI repaints its update-check footer about
+// every 30 minutes, which keeps the raw clock fresh for a session idle at its
+// prompt, so the raw clock alone never reads as stalled (ga-g9n7ov). The
+// activity-clock half of checkIdle is defeated the same way for these
+// sessions; its content clock (checkIdleByContent) covers it. Every other
+// session, and any observation that is busy, erroring or unavailable, keeps
+// the raw activity time, so an unknown snapshot never makes a session look
+// stalled. A zero raw time stays zero (unknown).
+func contentAwareLastActivity(it idleTracker, sessionName, provider, transport string, sp runtime.Provider, raw, now time.Time) time.Time {
+	if it == nil || !idleTrackerContentClockApplies(provider, transport) {
+		return raw
+	}
+	snap, ok := sp.(runtime.IdleSnapshotProvider)
+	if !ok {
+		return raw
+	}
+	since, idle := it.progressIdleSince(sessionName, snap, now)
+	if !idle || raw.IsZero() || !since.Before(raw) {
+		return raw
+	}
+	return since
 }

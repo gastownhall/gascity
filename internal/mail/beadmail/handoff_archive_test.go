@@ -41,7 +41,7 @@ func sendInjectableAutoHandoff(t *testing.T, p *Provider, subject string) mail.M
 // hard-Delete of any message bead in the inject path).
 func TestArchiveInjectedAutoHandoffMarksReadRetainsAddressable(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	auto := sendInjectableAutoHandoff(t, p, "context-cycle")
 
@@ -104,7 +104,7 @@ func TestArchiveInjectedAutoHandoffMarksReadRetainsAddressable(t *testing.T) {
 // unconsumed-and-unarchived handoff is never reclaimed out from under a recycle.
 func TestArchiveInjectedAutoHandoffReclaimedByReadGatedTTLSweep(t *testing.T) {
 	store := beads.NewMemStore()
-	p := New(store)
+	p := newTestProvider(store)
 
 	injected := sendInjectableAutoHandoff(t, p, "injected-cycle")
 	neverInjected := sendInjectableAutoHandoff(t, p, "never-injected-cycle")
@@ -123,7 +123,7 @@ func TestArchiveInjectedAutoHandoffReclaimedByReadGatedTTLSweep(t *testing.T) {
 	// handoffs are wisp-tier (SendHandoff sets Ephemeral); only the read
 	// (injected) one is a candidate.
 	cutoff := time.Now().Add(time.Hour)
-	purged, err := PurgeReadMessageWisps(beads.MailStore{Store: store}, cutoff)
+	purged, _, err := PurgeReadMessageWisps(beads.MailStore{Store: store}, cutoff, 0)
 	if err != nil {
 		t.Fatalf("PurgeReadMessageWisps: %v", err)
 	}

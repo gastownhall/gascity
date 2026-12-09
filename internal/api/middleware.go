@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"log"
 	"net"
 	"net/http"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +32,23 @@ func (p problemBody) writeTo(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/problem+json; charset=utf-8")
 	w.WriteHeader(p.status)
 	_, _ = w.Write(p.body)
+}
+
+// writeCityStarting answers a mux-level request for a city that is known but
+// still starting: 503 with Retry-After and a detail naming the startup status,
+// the dynamic counterpart of the static 404 problemCityNotFound.
+func writeCityStarting(w http.ResponseWriter, name, status string) {
+	body, err := json.Marshal(struct {
+		Status int    `json:"status"`
+		Title  string `json:"title"`
+		Detail string `json:"detail"`
+	}{http.StatusServiceUnavailable, "Service Unavailable", CityStartingDetail(name, status)})
+	if err != nil {
+		problemInternalServerError.writeTo(w)
+		return
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(cityStartingRetryAfterSeconds))
+	problemBody{status: http.StatusServiceUnavailable, body: body}.writeTo(w)
 }
 
 var (
@@ -83,6 +102,9 @@ func withLogging(next http.Handler, audit requestAuditConfig) http.Handler {
 		// can tag what backend they used (memory, cache, sql, bd_subprocess).
 		var source string
 		ctx := context.WithValue(r.Context(), dataSourceKey{}, &source)
+		// And a principal slot the write-auth gate fills with the verified
+		// grant kid, so this line records who made a hardened mutation.
+		ctx, principal := withPrincipalSlot(ctx)
 		r = r.WithContext(ctx)
 
 		rw := &responseWriter{ResponseWriter: w, status: http.StatusOK}
@@ -94,11 +116,14 @@ func withLogging(next http.Handler, audit requestAuditConfig) http.Handler {
 			source = "memory"
 		}
 		reqID := rw.Header().Get("X-GC-Request-Id")
+		var suffix string
 		if reqID != "" {
-			log.Printf("api: %s %s %d %s [%s] req_id=%s", r.Method, r.URL.Path, rw.status, dur.Round(time.Microsecond), source, reqID)
-		} else {
-			log.Printf("api: %s %s %d %s [%s]", r.Method, r.URL.Path, rw.status, dur.Round(time.Microsecond), source)
+			suffix += " req_id=" + reqID
 		}
+		if *principal != "" {
+			suffix += " principal=" + *principal
+		}
+		log.Printf("api: %s %s %d %s [%s]%s", r.Method, r.URL.Path, rw.status, dur.Round(time.Microsecond), source, suffix)
 		telemetry.RecordHTTPRequest(r.Context(), r.Method, r.URL.Path, rw.status, durMs, source)
 		recordSupervisorRequest(audit, r, rw.status, dur, supervisorRequestPhaseComplete, reqID)
 	})

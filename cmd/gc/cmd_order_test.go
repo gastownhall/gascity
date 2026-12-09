@@ -13,11 +13,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/BurntSushi/toml"
+
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -1033,11 +1035,19 @@ func TestOrderCheckWithStoresResolverUsesLegacyCityStore(t *testing.T) {
 func TestOrderCheckConditionUsesCityScope(t *testing.T) {
 	cityDir := t.TempDir()
 	orderDir := filepath.Join(cityDir, "packs", "workflows", "orders")
-	check := fmt.Sprintf(
-		`test "$GC_CITY_PATH" = '%s' && test "$GC_STORE_ROOT" = '%s' && test "$GC_STORE_SCOPE" = city && test "$ORDER_DIR" = '%s'`,
-		cityDir,
-		cityDir,
-		orderDir,
+	check := platformCommand(
+		fmt.Sprintf(
+			`test "$GC_CITY_PATH" = '%s' && test "$GC_STORE_ROOT" = '%s' && test "$GC_STORE_SCOPE" = city && test "$ORDER_DIR" = '%s'`,
+			cityDir,
+			cityDir,
+			orderDir,
+		),
+		fmt.Sprintf(
+			`if ($env:GC_CITY_PATH -eq %s -and $env:GC_STORE_ROOT -eq %s -and $env:GC_STORE_SCOPE -eq 'city' -and $env:ORDER_DIR -eq %s) { exit 0 }; exit 1`,
+			psLiteral(cityDir),
+			psLiteral(cityDir),
+			psLiteral(orderDir),
+		),
 	)
 	aa := []orders.Order{{
 		Name:    "pr-review-router",
@@ -1352,7 +1362,7 @@ name = "test-city"
 		Name:    "release-exec",
 		Trigger: "event",
 		On:      events.BeadClosed,
-		Exec:    "printf ok",
+		Exec:    platformCommand("printf ok", "[Console]::Out.Write('ok')"),
 	}}
 
 	var stdout, stderr bytes.Buffer
@@ -1397,7 +1407,7 @@ name = "test-city"
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(cityDir, "orders", "release-exec.toml"), `[order]
-exec = "printf ok"
+exec = "`+platformCommand("printf ok", "[Console]::Out.Write('ok')")+`"
 trigger = "event"
 on = "bead.closed"
 `)
@@ -1490,7 +1500,7 @@ prefix = "fe"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, []string{"rig-digest:rig:frontend"}, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, 0, false, false, false, false, 0, []string{"rig-digest:rig:frontend"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTracking = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1556,7 +1566,7 @@ prefix = "fe"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, 0, false, false, false, false, 0, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTracking = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1620,7 +1630,7 @@ prefix = "ct"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, 0, false, false, false, false, 0, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTracking = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1694,7 +1704,7 @@ delete_after_close = "1ns"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Hour, false, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Hour, 0, false, false, false, false, 0, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTracking = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1777,7 +1787,7 @@ delete_after_close = "1ns"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Hour, true, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Hour, 0, true, false, false, false, 0, nil, &stdout, &stderr)
 	if code == 0 {
 		t.Fatalf("cmdOrderSweepTracking = 0, want failure")
 	}
@@ -1841,7 +1851,7 @@ prefix = "fe"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, []string{"cleanup"}, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, 0, false, false, false, false, 0, []string{"cleanup"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTracking = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1901,7 +1911,7 @@ prefix = "ct"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, true, false, false, []string{"cleanup"}, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, 0, false, true, false, false, 0, []string{"cleanup"}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTrackingWithOptions = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -1919,6 +1929,82 @@ prefix = "ct"
 	}
 	if !strings.Contains(stdout.String(), "would close 1 stale order-tracking bead") {
 		t.Fatalf("stdout = %q, want dry-run tracking candidate", stdout.String())
+	}
+}
+
+// TestCmdOrderSweepTrackingClosesAParkedTrackingBead: gc order sweep-tracking is
+// the on-demand recovery for an order held by its tracking bead, so it reads
+// every not-closed status the strict open-work gate counts. A stale tracking
+// bead parked by hand (blocked here) is reported by --dry-run and closed by a
+// run with the core order-tracking-sweep order's arguments (no order names).
+func TestCmdOrderSweepTrackingClosesAParkedTrackingBead(t *testing.T) {
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+
+	cityDir := t.TempDir()
+	t.Setenv("GC_CITY", cityDir)
+	t.Setenv("GC_CITY_PATH", cityDir)
+	t.Setenv("GC_CITY_ROOT", cityDir)
+	t.Setenv("GC_RIG", "")
+	t.Setenv("GC_RIG_ROOT", "")
+	t.Chdir(cityDir)
+
+	writeFile(t, filepath.Join(cityDir, "city.toml"), `[workspace]
+name = "test-city"
+prefix = "ct"
+`)
+	if err := ensureScopedFileStoreLayout(cityDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePersistedScopeLocalFileStore(cityDir); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openStoreAtForCity(cityDir, cityDir)
+	if err != nil {
+		t.Fatalf("openStoreAtForCity(city): %v", err)
+	}
+	parked, err := store.Create(beads.Bead{
+		Title:     "order:cleanup",
+		Labels:    []string{"order-run:cleanup", labelOrderTracking},
+		Ephemeral: true,
+	})
+	if err != nil {
+		t.Fatalf("Create(parked): %v", err)
+	}
+	blocked := "blocked"
+	if err := store.Update(parked.ID, beads.UpdateOpts{Status: &blocked}); err != nil {
+		t.Fatalf("Update(%s, blocked): %v", parked.ID, err)
+	}
+	parkedStatus := func() string {
+		t.Helper()
+		reopened, err := openStoreAtForCity(cityDir, cityDir)
+		if err != nil {
+			t.Fatalf("openStoreAtForCity(city reopen): %v", err)
+		}
+		return statusOf(t, reopened, parked.ID)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, 0, false, true, false, false, 0, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("cmdOrderSweepTrackingWithOptions(dry run) = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "would close 1 stale order-tracking bead") {
+		t.Fatalf("dry-run stdout = %q, want the parked tracking bead reported", stdout.String())
+	}
+	if got := parkedStatus(); got != blocked {
+		t.Fatalf("parked tracking status after dry-run = %q, want %q", got, blocked)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, 0, false, false, false, true, 0, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("cmdOrderSweepTrackingWithOptions = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "closed 1 stale order-tracking bead") {
+		t.Fatalf("stdout = %q, want the parked tracking bead closed", stdout.String())
+	}
+	if got := parkedStatus(); got != "closed" {
+		t.Fatalf("parked tracking status after sweep = %q, want closed", got)
 	}
 }
 
@@ -1955,7 +2041,7 @@ prefix = "fe"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, []string{"rig-digest:rig:frontend"}, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, 0, false, false, false, false, 0, []string{"rig-digest:rig:frontend"}, &stdout, &stderr)
 	if code == 0 {
 		t.Fatalf("cmdOrderSweepTracking = 0, want failure; stdout: %s stderr: %s", stdout.String(), stderr.String())
 	}
@@ -2957,7 +3043,7 @@ prefix = "ct"
 		Name:     "poll",
 		Trigger:  "cooldown",
 		Interval: "1m",
-		Exec:     fmt.Sprintf(`printf '%%s\n%%s\n%%s\n' "$GC_DOLT_HOST" "$GC_DOLT_PORT" "$GC_DOLT_USER" > %q`, outPath),
+		Exec:     platformCommand(fmt.Sprintf(`printf '%%s\n%%s\n%%s\n' "$GC_DOLT_HOST" "$GC_DOLT_PORT" "$GC_DOLT_USER" > %q`, outPath), fmt.Sprintf("[IO.File]::WriteAllText(%s, \"${env:GC_DOLT_HOST}`n${env:GC_DOLT_PORT}`n${env:GC_DOLT_USER}`n\")", psLiteral(outPath))),
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -3104,7 +3190,7 @@ prefix = "ct"
 		Name:     "dolt-test-cooldown",
 		Trigger:  "cooldown",
 		Interval: "1m",
-		Exec:     fmt.Sprintf(`printf 'managed=<%%s>\nhost=<%%s>\nport=<%%s>\npack_state=<%%s>\ndata=<%%s>\nconfig=<%%s>\nstate=<%%s>\n' "$GC_DOLT_MANAGED_LOCAL" "$GC_DOLT_HOST" "$GC_DOLT_PORT" "$GC_PACK_STATE_DIR" "$GC_DOLT_DATA_DIR" "$GC_DOLT_CONFIG_FILE" "$GC_DOLT_STATE_FILE" > %q`, outPath),
+		Exec:     platformCommand(fmt.Sprintf(`printf 'managed=<%%s>\nhost=<%%s>\nport=<%%s>\npack_state=<%%s>\ndata=<%%s>\nconfig=<%%s>\nstate=<%%s>\n' "$GC_DOLT_MANAGED_LOCAL" "$GC_DOLT_HOST" "$GC_DOLT_PORT" "$GC_PACK_STATE_DIR" "$GC_DOLT_DATA_DIR" "$GC_DOLT_CONFIG_FILE" "$GC_DOLT_STATE_FILE" > %q`, outPath), fmt.Sprintf("[IO.File]::WriteAllText(%s, \"managed=<${env:GC_DOLT_MANAGED_LOCAL}>`nhost=<${env:GC_DOLT_HOST}>`nport=<${env:GC_DOLT_PORT}>`npack_state=<${env:GC_PACK_STATE_DIR}>`ndata=<${env:GC_DOLT_DATA_DIR}>`nconfig=<${env:GC_DOLT_CONFIG_FILE}>`nstate=<${env:GC_DOLT_STATE_FILE}>`n\")", psLiteral(outPath))),
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -3304,7 +3390,7 @@ prefix = "fe"
 		Rig:      "frontend",
 		Trigger:  "cooldown",
 		Interval: "1m",
-		Exec:     "true",
+		Exec:     "exit 0",
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -3387,7 +3473,7 @@ prefix = "ct"
 		Name:     "leaky",
 		Trigger:  "cooldown",
 		Interval: "1m",
-		Exec:     `printf '%s\n' "$GITHUB_TOKEN"; exit 1`,
+		Exec:     platformCommand(`printf '%s\n' "$GITHUB_TOKEN"; exit 1`, `[Console]::Out.WriteLine($env:GITHUB_TOKEN); exit 1`),
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -3435,7 +3521,7 @@ prefix = "ct"
 		Name:     "leaky",
 		Trigger:  "cooldown",
 		Interval: "1m",
-		Exec:     `printf '%s\n' "$GITHUB_TOKEN"`,
+		Exec:     platformCommand(`printf '%s\n' "$GITHUB_TOKEN"`, `[Console]::Out.WriteLine($env:GITHUB_TOKEN)`),
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -3703,7 +3789,7 @@ func TestBdCursorUsesRowsFromPartialTierError(t *testing.T) {
 		err: fmt.Errorf("wisps tier unavailable"),
 	}
 
-	got, err := bdCursor(store, "digest")
+	got, _, err := bdCursorAcrossStores("digest", nil, store)
 	if err != nil {
 		t.Fatalf("bdCursor: %v", err)
 	}
@@ -3931,36 +4017,6 @@ func TestOrderRunRigQualifiesPool(t *testing.T) {
 	}
 }
 
-func TestOpenCityOrderStoreUsesProviderAwareStore(t *testing.T) {
-	resetFlags(t)
-	t.Setenv("GC_BEADS", "file")
-
-	cityDir := setupCity(t, "orders-city")
-	store, err := openScopeLocalFileStore(cityDir)
-	if err != nil {
-		t.Fatalf("openScopeLocalFileStore(city): %v", err)
-	}
-	created, err := store.Create(beads.Bead{Title: "digest run", Labels: []string{"order-run:digest"}})
-	if err != nil {
-		t.Fatalf("store.Create(): %v", err)
-	}
-
-	setCwd(t, cityDir)
-	t.Setenv("GC_CITY_PATH", cityDir)
-	var stderr bytes.Buffer
-	resolved, code := openCityOrderStore(&stderr, "gc order history")
-	if code != 0 {
-		t.Fatalf("openCityOrderStore() = %d, stderr = %s", code, stderr.String())
-	}
-	results, err := resolved.ListByLabel("order-run:digest", 0)
-	if err != nil {
-		t.Fatalf("resolved.ListByLabel(): %v", err)
-	}
-	if len(results) != 1 || results[0].ID != created.ID {
-		t.Fatalf("order history results = %#v, want bead %q", results, created.ID)
-	}
-}
-
 // --- gc order history: API routing (ga-h6w / ga-6q1) ---
 
 // okOrderHistoryHandler serves a non-stale single-entry history matching
@@ -4172,9 +4228,10 @@ func TestRouteOrderHistory_MultiOrderFallback(t *testing.T) {
 	}
 }
 
-// TestRouteOrderHistory_StaleBannerOver30s verifies the > 30 s stale banner
-// on the API render path; matches the rig-list staleness test contract.
-func TestRouteOrderHistory_StaleBannerOver30s(t *testing.T) {
+// TestRouteOrderHistory_CacheAgeFooterOnStderr verifies the API render path
+// prints the cache-age footer on stderr, not stdout, when the supervisor
+// reports a cache age more than twice its re-scan interval.
+func TestRouteOrderHistory_CacheAgeFooterOnStderr(t *testing.T) {
 	t.Setenv("GC_DEBUG", "0")
 
 	cityPath := writeOrderHistoryTestCity(t)
@@ -4185,7 +4242,7 @@ func TestRouteOrderHistory_StaleBannerOver30s(t *testing.T) {
 	aa, _ := loadAllOrders(cityPath, cfg, &bytes.Buffer{}, "test")
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("X-GC-Cache-Age-S", "45")
+		setBehindCacheHeaders(w)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"entries": []map[string]any{
@@ -4209,9 +4266,7 @@ func TestRouteOrderHistory_StaleBannerOver30s(t *testing.T) {
 	if code := routeOrderHistory(cityPath, cfg, "digest", "", aa, c, "", orderHistoryBounds{Limit: defaultOrderHistoryLimit}, false, &stdout, &stderr); code != 0 {
 		t.Fatalf("exit = %d, stderr=%q", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "cache age: 45s") {
-		t.Errorf("stale banner missing from human output:\n%s", stdout.String())
-	}
+	assertCacheAgeFooterOnStderr(t, stdout.String(), stderr.String())
 }
 
 // TestOrderScopedName verifies city-level vs rig-level scoping matches the
@@ -4381,7 +4436,7 @@ prefix = "ct"
 
 	var stdout, stderr bytes.Buffer
 	// confirm=false: should return 1 and print descriptive message.
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, 0, false, false, false, false, 0, nil, &stdout, &stderr)
 	if code != 1 {
 		t.Fatalf("cmdOrderSweepTrackingWithOptions (no confirm) = %d, want 1; stderr: %s stdout: %s", code, stderr.String(), stdout.String())
 	}
@@ -4444,7 +4499,7 @@ prefix = "ct"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, false, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, 0, false, false, false, false, 0, nil, &stdout, &stderr)
 	if code != 1 {
 		t.Fatalf("cmdOrderSweepTrackingWithOptions (count error) = %d, want 1; stderr: %s stdout: %s", code, stderr.String(), stdout.String())
 	}
@@ -4479,6 +4534,49 @@ func TestPackagedOrderTrackingSweepPassesConfirm(t *testing.T) {
 	// The flag the exec line passes must still exist on the command.
 	if flag := newOrderSweepTrackingCmd(io.Discard, io.Discard).Flags().Lookup("confirm"); flag == nil {
 		t.Fatal("gc order sweep-tracking has no --confirm flag, but the packaged order passes one")
+	}
+}
+
+// TestPackagedOrderTrackingSweepBudgetsItsChecksInsideItsTimeout pins the
+// packaged core sweep order's configured headroom: a --check-budget that,
+// plus one orderTrackingRetentionChunkSpan, is less than the order's own
+// timeout. The budget and span are cooperative limits checked between
+// candidate checks, so this does not guarantee the run finishes in time (an
+// in-flight store read, the final chunk's re-check and delete, stale-close
+// and the confirm count are unbounded); it pins that the configuration leaves
+// room for them. Without the budget, or with one the timeout cuts off, a
+// backlog too large to check in one run is killed on every run instead of
+// ending cleanly and declaring the run partial.
+func TestPackagedOrderTrackingSweepBudgetsItsChecksInsideItsTimeout(t *testing.T) {
+	chdirToRealPackageDir(t)
+	const packOrderPath = "../../internal/bootstrap/packs/core/orders/order-tracking-sweep.toml"
+	data, err := os.ReadFile(packOrderPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packed, err := orders.Parse(data)
+	if err != nil {
+		t.Fatalf("parse %s: %v", packOrderPath, err)
+	}
+	args := strings.Fields(packed.Exec)
+	if len(args) < 3 || !slices.Equal(args[:3], []string{"gc", "order", "sweep-tracking"}) {
+		t.Fatalf("exec = %q, want a gc order sweep-tracking invocation", packed.Exec)
+	}
+	// Parse the exec line's flags with the command's own flag set, so a flag
+	// the command no longer has fails here too.
+	cmd := newOrderSweepTrackingCmd(io.Discard, io.Discard)
+	if err := cmd.ParseFlags(args[3:]); err != nil {
+		t.Fatalf("exec = %q: %v", packed.Exec, err)
+	}
+	budget, err := cmd.Flags().GetDuration("check-budget")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if budget <= 0 {
+		t.Fatalf("exec = %q sets no --check-budget, want one inside the order's timeout", packed.Exec)
+	}
+	if timeout := packed.TimeoutOrDefault(); budget+orderTrackingRetentionChunkSpan >= timeout {
+		t.Fatalf("--check-budget %s plus a chunk span of %s leaves no configured headroom under the order's %s timeout", budget, orderTrackingRetentionChunkSpan, timeout)
 	}
 }
 
@@ -4549,7 +4647,7 @@ prefix = "ct"
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, false, false, false, true, nil, &stdout, &stderr)
+	code := cmdOrderSweepTrackingWithOptions(time.Nanosecond, 0, false, false, false, true, 0, nil, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("cmdOrderSweepTrackingWithOptions (confirm) = %d, want 0; stderr: %s stdout: %s", code, stderr.String(), stdout.String())
 	}
@@ -4577,5 +4675,334 @@ prefix = "ct"
 	}
 	if got.Status != "closed" {
 		t.Fatalf("%s status = %q, want closed — stale-close must run alongside retention", openID, got.Status)
+	}
+}
+
+// seedOrderSweepTrackingRetentionCity seeds a file-store city whose order
+// "sweep-budget" holds its latest minClosedOrderTrackingRetained closed
+// tracking beads plus expired older ones, and returns the city and the
+// expired beads' ids. GC_ORDER_OUTCOME_FILE is cleared, as for a run by hand.
+func seedOrderSweepTrackingRetentionCity(t *testing.T, expired int) (string, []string) {
+	t.Helper()
+	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_BEADS_SCOPE_ROOT", "")
+	t.Setenv(orders.ExecOutcomeFileEnv, "")
+	cityDir := t.TempDir()
+	t.Setenv("GC_CITY", cityDir)
+	t.Setenv("GC_CITY_PATH", cityDir)
+	t.Setenv("GC_CITY_ROOT", cityDir)
+	t.Setenv("GC_RIG", "")
+	t.Setenv("GC_RIG_ROOT", "")
+	t.Chdir(cityDir)
+	writeFile(t, filepath.Join(cityDir, "city.toml"), `[workspace]
+name = "test-city"
+prefix = "ct"
+`)
+	if err := ensureScopedFileStoreLayout(cityDir); err != nil {
+		t.Fatal(err)
+	}
+	// Seeded as JSON: store.Create forces Status="open" and
+	// CreatedAt=time.Now(), which would leave nothing expired.
+	now := time.Now()
+	var seed []beads.Bead
+	var expiredIDs []string
+	for i := range minClosedOrderTrackingRetained + expired {
+		id := fmt.Sprintf("sb-%02d", i)
+		seed = append(seed, beads.Bead{
+			ID:        id,
+			Title:     "order:sweep-budget",
+			Status:    "closed",
+			Type:      "task",
+			CreatedAt: now.Add(-10*24*time.Hour + time.Duration(i)*time.Minute),
+			Labels:    []string{"order-run:sweep-budget", labelOrderTracking},
+			Ephemeral: true,
+		})
+		if i < expired {
+			expiredIDs = append(expiredIDs, id)
+		}
+	}
+	data, err := json.Marshal(struct {
+		Seq   int          `json:"seq"`
+		Beads []beads.Bead `json:"beads"`
+	}{Seq: len(seed), Beads: seed})
+	if err != nil {
+		t.Fatalf("marshal seed beads: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cityDir, ".gc", "beads.json"), data, 0o644); err != nil {
+		t.Fatalf("write seed beads.json: %v", err)
+	}
+	return cityDir, expiredIDs
+}
+
+// orderSweepTrackingBeadsLeft counts how many of ids the city's store still
+// holds.
+func orderSweepTrackingBeadsLeft(t *testing.T, cityDir string, ids []string) int {
+	t.Helper()
+	store, err := openStoreAtForCity(cityDir, cityDir)
+	if err != nil {
+		t.Fatalf("openStoreAtForCity: %v", err)
+	}
+	left := 0
+	for _, id := range ids {
+		_, err := store.Get(id)
+		switch {
+		case err == nil:
+			left++
+		case !errors.Is(err, beads.ErrNotFound):
+			t.Fatalf("Get(%s): %v", id, err)
+		}
+	}
+	return left
+}
+
+// withOrderTrackingRetentionTickingClock makes every read of the retention
+// sweep's wall clock step later than the one before: stranding checks slow
+// enough that a chunk's span, or a check budget of a few steps, runs out
+// after a handful of them.
+func withOrderTrackingRetentionTickingClock(t *testing.T, step time.Duration) {
+	t.Helper()
+	at := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
+	orig := orderTrackingRetentionNow
+	orderTrackingRetentionNow = func() time.Time {
+		at = at.Add(step)
+		return at
+	}
+	t.Cleanup(func() { orderTrackingRetentionNow = orig })
+}
+
+// emptyOrderOutcomeFile creates the empty outcome file the order runner hands
+// an exec order, and points GC_ORDER_OUTCOME_FILE at it.
+func emptyOrderOutcomeFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "outcome.json")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(orders.ExecOutcomeFileEnv, path)
+	return path
+}
+
+// TestOrderSweepTrackingRunsToCompletionWithoutACheckBudget pins the
+// command's documented contract: without --check-budget it checks and
+// deletes every expired run however long the checks take, and declares
+// nothing.
+func TestOrderSweepTrackingRunsToCompletionWithoutACheckBudget(t *testing.T) {
+	cityDir, expired := seedOrderSweepTrackingRetentionCity(t, 5)
+	outcome := emptyOrderOutcomeFile(t)
+	// Each read of the sweep's clock stands for 61s of stranding checks.
+	withOrderTrackingRetentionTickingClock(t, 61*time.Second)
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdOrderSweepTrackingWithOptions(time.Hour, 0, false, false, false, true, 0, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("sweep-tracking = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if left := orderSweepTrackingBeadsLeft(t, cityDir, expired); left != 0 {
+		t.Fatalf("%d of %d expired run(s) left, want none: without --check-budget the command runs to completion", left, len(expired))
+	}
+	if got, want := stdout.String(), fmt.Sprintf("deleted %d closed order-tracking bead(s)", len(expired)); !strings.Contains(got, want) {
+		t.Fatalf("stdout = %q, want %q", got, want)
+	}
+	if got := stderr.String(); strings.Contains(got, "check budget") {
+		t.Fatalf("stderr = %q, want no check-budget stop", got)
+	}
+	if got := readFileString(t, outcome); got != "" {
+		t.Fatalf("outcome declaration = %q, want none for a run that finished", got)
+	}
+}
+
+// TestOrderSweepTrackingCheckBudgetStopsAndDeclaresAPartialRun pins
+// --check-budget: once the budget is spent the command stops checking and
+// still exits 0, names on stderr (even with --quiet) the store it did not
+// finish, and, run as an exec order, declares the run partial, so the run is
+// not recorded as a plain success.
+func TestOrderSweepTrackingCheckBudgetStopsAndDeclaresAPartialRun(t *testing.T) {
+	cityDir, expired := seedOrderSweepTrackingRetentionCity(t, 5)
+	outcome := emptyOrderOutcomeFile(t)
+	withOrderTrackingRetentionTickingClock(t, 61*time.Second)
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdOrderSweepTrackingWithOptions(time.Hour, 3*time.Minute, false, false, true, true, 0, nil, &stdout, &stderr); code != 0 {
+		t.Fatalf("sweep-tracking = %d, want 0 (a budget stop is not a failure); stderr: %s", code, stderr.String())
+	}
+	if left := orderSweepTrackingBeadsLeft(t, cityDir, expired); left == 0 {
+		t.Fatal("every expired run was deleted, want the check budget to stop the sweep first")
+	}
+	if got := stderr.String(); !strings.Contains(got, "the check budget ran out") || !strings.Contains(got, "checked in city") {
+		t.Fatalf("stderr = %q, want the check-budget stop naming the city store", got)
+	}
+	declared, ok, err := orders.DecodeExecOutcome([]byte(readFileString(t, outcome)))
+	if err != nil || !ok {
+		t.Fatalf("outcome declaration = (%+v, %t, %v), want a partial declaration", declared, ok, err)
+	}
+	want := []orders.ExecOutcomeScope{{Scope: "city", Reason: orderTrackingRetentionCutShortReason}}
+	if declared.Outcome != orders.ExecOutcomePartial || !slices.Equal(declared.Scopes, want) {
+		t.Fatalf("outcome declaration = %+v, want partial with scopes %v", declared, want)
+	}
+}
+
+// TestOrderSweepTrackingFailsWhenAPartialRunCannotBeDeclared pins the exit
+// for a budget stop whose declaration cannot be written: the run would
+// otherwise be recorded as a plain success, so it exits 1 and names the file.
+func TestOrderSweepTrackingFailsWhenAPartialRunCannotBeDeclared(t *testing.T) {
+	_, _ = seedOrderSweepTrackingRetentionCity(t, 5)
+	outcome := filepath.Join(t.TempDir(), "missing", "outcome.json")
+	t.Setenv(orders.ExecOutcomeFileEnv, outcome)
+	withOrderTrackingRetentionTickingClock(t, 61*time.Second)
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdOrderSweepTrackingWithOptions(time.Hour, 3*time.Minute, false, false, true, true, 0, nil, &stdout, &stderr); code != 1 {
+		t.Fatalf("sweep-tracking = %d, want 1; stderr: %s", code, stderr.String())
+	}
+	if got, want := stderr.String(), "writing exec order outcome declaration to "+outcome; !strings.Contains(got, want) {
+		t.Fatalf("stderr = %q, want %q", got, want)
+	}
+}
+
+// TestOrderSweepTrackingRejectsANegativeCheckBudget pins that a negative
+// --check-budget is a usage error rather than a silent "no limit".
+func TestOrderSweepTrackingRejectsANegativeCheckBudget(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := cmdOrderSweepTrackingWithOptions(time.Hour, -time.Minute, false, false, false, true, 0, nil, &stdout, &stderr); code != 1 {
+		t.Fatalf("sweep-tracking = %d, want 1; stderr: %s", code, stderr.String())
+	}
+	if got := stderr.String(); !strings.Contains(got, "--check-budget must not be negative") {
+		t.Fatalf("stderr = %q, want the negative budget refused", got)
+	}
+}
+
+func TestOrderRunGraphWorkflowBindingPrefixTarget(t *testing.T) {
+	formulatest.EnableV2ForTest(t)
+	cityDir := t.TempDir()
+	writeOrderRoutingVarsCity(t, cityDir, []string{"ops"})
+	writeFile(t, filepath.Join(cityDir, "city.toml"), "\n[workspace]\nname = \"test-city\"\n\n[daemon]\nformula_v2 = true\n\n[[agent]]\nname = \"control-dispatcher\"\nmax_active_sessions = 1\n")
+	cfg, err := loadCityConfig(cityDir)
+	if err != nil {
+		t.Fatalf("loadCityConfig: %v", err)
+	}
+	_, aa := findScannedOrder(t, cityDir, cfg, "sweep")
+	store := beads.NewMemStore()
+	var stdout, stderr bytes.Buffer
+	code := doOrderRunWithJSON(aa, "sweep", "", cityDir, beads.OrdersStore{Store: store}, nil, false, nil, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("doOrderRunWithJSON = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	all, err := store.List(beads.ListQuery{IncludeClosed: true, AllowScan: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range all {
+		if b.Title == "Sweep" {
+			if got := b.Metadata["gc.routed_to"]; got != "ops.worker" {
+				t.Fatalf("step gc.routed_to = %q, want ops.worker", got)
+			}
+			return
+		}
+	}
+	t.Fatalf("step bead %q not poured; stdout=%s", "Sweep", stdout.String())
+}
+
+func TestOrderRunRigOrderAppliesRigFormulaVars(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		vars map[string]string
+		want string
+	}{
+		{name: "rig formula_vars beat formula default", want: "Run rig-cmd in frontend"},
+		{name: "var flag wins", vars: map[string]string{"cmd": "arg-cmd"}, want: "Run arg-cmd in frontend"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(cityDir, "frontend"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(cityDir, "city.toml"), `
+[workspace]
+name = "test-city"
+
+[[rigs]]
+name = "frontend"
+path = "frontend"
+
+[rigs.formula_vars]
+cmd = "rig-cmd"
+
+[[agent]]
+name = "worker"
+dir = "frontend"
+`)
+			formulaDir := t.TempDir()
+			writeRigSweepFormula(t, formulaDir, "Run {{cmd}} in {{rig_name}}")
+			aa := []orders.Order{{Name: "rig-sweep", Rig: "frontend", Formula: "rig-sweep", Trigger: "manual", FormulaLayer: formulaDir}}
+			store := beads.NewMemStore()
+			var stdout, stderr bytes.Buffer
+			code := doOrderRunWithJSON(aa, "rig-sweep", "frontend", cityDir, beads.OrdersStore{Store: store}, nil, false, tc.vars, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("doOrderRunWithJSON = %d, want 0; stderr: %s", code, stderr.String())
+			}
+			requireBeadTitled(t, store, tc.want)
+		})
+	}
+}
+
+// TestOrderCheckNeverRunEventOrderReadsOnlyPastTheHead: gc order check of an
+// event order that has never run reads the log from its head, not from seq 0,
+// so it opens none of the history (every archive included) and does not report
+// the order due on history the controller never replays (ga-1clac5). Both
+// output shapes.
+func TestOrderCheckNeverRunEventOrderReadsOnlyPastTheHead(t *testing.T) {
+	for _, jsonOutput := range []bool{false, true} {
+		t.Run(fmt.Sprintf("json=%v", jsonOutput), func(t *testing.T) {
+			spy := &eventCheckSpy{Fake: events.NewFake(), typ: events.BeadClosed}
+			spy.Record(events.Event{Type: events.BeadClosed, Actor: "test"})
+			spy.Record(events.Event{Type: events.BeadClosed, Actor: "test"})
+			aa := []orders.Order{{Name: "watch", Trigger: "event", On: events.BeadClosed, Formula: "mol-watch"}}
+			store := beads.NewMemStore()
+			resolver := func(a orders.Order) ([]beads.OrdersStore, error) {
+				if a.Name != "watch" {
+					return nil, fmt.Errorf("unexpected order %q", a.Name)
+				}
+				return []beads.OrdersStore{{Store: store}}, nil
+			}
+			check := func() (int, string) {
+				var stdout, stderr bytes.Buffer
+				code := doOrderCheckWithStoresResolverScopedJSON("", nil, aa, time.Now(), spy, resolver, jsonOutput, &stdout, &stderr)
+				if stderr.Len() > 0 {
+					t.Fatalf("stderr: %s", stderr.String())
+				}
+				return code, stdout.String()
+			}
+
+			if code, out := check(); code != 1 || strings.Contains(out, "bead.closed event(s)") {
+				t.Fatalf("history only: code %d, want 1 (not due); stdout:\n%s", code, out)
+			}
+			if got := spy.readsAfter(); !slices.Equal(got, []uint64{2}) {
+				t.Fatalf("history only: reads after %v, want one read after the head [2]", got)
+			}
+
+			// A standalone check holds no record of when the controller began
+			// watching, so a never-run order stays not due; the controller
+			// fires it on its next pass.
+			spy.Record(events.Event{Type: events.BeadClosed, Actor: "test"})
+			if code, out := check(); code != 1 {
+				t.Fatalf("never run, new event: code %d, want 1 (not due); stdout:\n%s", code, out)
+			}
+			if got := spy.readsAfter(); !slices.Equal(got, []uint64{2, 3}) {
+				t.Fatalf("never run: reads after %v, want each read after the head [2 3]", got)
+			}
+
+			// Once it has run, the check reads past its run cursor.
+			if _, err := store.Create(beads.Bead{
+				Title:  "order:watch",
+				Labels: []string{"order-run:watch", "order-tracking", "order:watch", "seq:2"},
+			}); err != nil {
+				t.Fatalf("create run: %v", err)
+			}
+			if code, out := check(); code != 0 || !strings.Contains(out, "1 bead.closed event(s)") {
+				t.Fatalf("has run: code %d, want 0 (due on the one event past its cursor); stdout:\n%s", code, out)
+			}
+			if got := spy.readsAfter(); !slices.Equal(got, []uint64{2, 3, 2}) {
+				t.Fatalf("has run: reads after %v, want the last read after its run cursor 2", got)
+			}
+		})
 	}
 }

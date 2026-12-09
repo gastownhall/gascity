@@ -63,6 +63,13 @@ func (f *fixtureBd) run(_ string, name string, args ...string) ([]byte, error) {
 		return f.match(true, args[3:], strings.Split(args[2], " AND "))
 	case "ready":
 		return []byte("[]"), nil
+	case "dep":
+		if len(args) < 2 || args[1] != "list" {
+			break
+		}
+		// pool-idle-routed-work reads each candidate's dependencies; the
+		// fixture rows have none.
+		return []byte("[]"), nil
 	case "update":
 		return nil, f.update(args[1:])
 	}
@@ -443,6 +450,8 @@ func TestBdReadMemoClassify(t *testing.T) {
 		{"bd", []string{"ready", "--json"}, bdMemoCacheable},
 		{"bd", []string{"show", "GA-1", "--json"}, bdMemoCacheable},
 		{"bd", []string{"--readonly", "list", "--json"}, bdMemoCacheable},
+		{"bd", []string{"dep", "list", "GA-1", "--json"}, bdMemoCacheable},
+		{"bd", []string{"dep", "add", "GA-1", "GA-2"}, bdMemoInvalidating},
 		{"bd", []string{"version"}, bdMemoPassThrough},
 		{"bd", []string{"config", "get", "types.custom"}, bdMemoPassThrough},
 		{"bd", []string{"config", "set", "types.custom", "x"}, bdMemoInvalidating},
