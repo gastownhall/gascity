@@ -505,7 +505,10 @@ func registerCityWithSupervisorNamed(cityPath, nameOverride string, stdout, stde
 	if reload == cityStartReloadPending {
 		fmt.Fprintf(stderr, "%s: supervisor reload timed out before its reconcile finished; waiting for the city to start\n", commandName) //nolint:errcheck // best-effort stderr
 	}
-	if supervisorAliveHook() != 0 {
+	// A timed-out reload always reaches the readiness wait: the supervisor
+	// just answered, and if it has since stopped, the wait reports that
+	// instead of letting the command succeed without a running city.
+	if reload == cityStartReloadPending || supervisorAliveHook() != 0 {
 		if showProgress {
 			logInitProgress(stdout, 8, "Waiting for supervisor to start city")
 		} else if stdout != nil {
