@@ -28,8 +28,9 @@ This page describes what is on main:
   (`cmd/gc/reconcile_boot_fallback.go`).
 - **Legacy remains only for holds and pins.** A city runs legacy because
   config holds it there, or because it pins `legacy`. Each hold has an ID,
-  doctor and the boot log report it, and a pin no hold needs warns that
-  legacy is deprecated ([Legacy retirement](#legacy-retirement)).
+  doctor and the boot log report it, and a pin that no hold, and no store
+  state v2 would refuse, needs warns that legacy is deprecated
+  ([Legacy retirement](#legacy-retirement)).
 
 This page also imports the A1-A17 guarantees into the repository
 ([Guarantees](#guarantees-a1-a17)).
@@ -41,7 +42,7 @@ This page also imports the A1-A17 guarantees into the repository
 - unset (the default): `v2` when the city can run it, else `legacy`
   (mc-dpo2b; see [Admission](#admission)).
 - `legacy`: the tick reconciler.
-- `v2`: the keyed reconciler.
+- `v2`: the planner ([Model: the planner](#model-the-planner)).
 - `off`, `auto` and `require`: the gc-enterprise spellings. They are
   deprecated aliases for `legacy`, and each one loads with a non-fatal
   warning.
@@ -184,10 +185,11 @@ lasts about one run.
 | Value | Result |
 |---|---|
 | `legacy`, with a legacy hold | OK, listing each hold |
-| `legacy`, no hold | WARN: legacy is deprecated and nothing in this config needs it |
+| `legacy`, no hold, store state v2 refuses (C0.7, or an O6 record) | OK, naming the refusal |
+| `legacy`, no hold and no such store state | WARN: legacy is deprecated and nothing in this config needs it; the fix removes the key |
 | unset, resolving to v2 | OK |
 | unset, falling back to legacy | WARN, naming each reason |
-| an alias | WARN; with no hold, the fix removes the key or sets `v2` |
+| an alias | WARN; with no hold and no such store state, the fix removes the key |
 | unset, v2 refused at boot (O6) | WARN, naming the refusal |
 | `v2`, admissible | OK |
 | v2 (set or default) with a setting v2 ignores | WARN |
@@ -197,7 +199,9 @@ lasts about one run.
 Its message names the resolved mode and why: set explicitly, the v2
 default, or the legacy fallback. Whenever the city resolves legacy (a pin,
 an alias, the unset-key fallback or a refused value), its details carry one
-`legacy hold <ID>: <reason>` line per hold
+`legacy hold <ID>: <reason>` line per hold, and a pin or alias no hold needs
+carries a `legacy needed by store state: <refusal>` line when C0.7 or the
+O6 record shows v2 would refuse its stores
 ([Legacy retirement](#legacy-retirement)).
 
 ## Model: the planner
@@ -357,19 +361,24 @@ summary in its trace:
     reason>); <fix>`.
   - a legacy pin or alias no hold needs: `warning: session reconciler:
     legacy (set by [daemon] session_reconciler) is deprecated and will be
-    removed: nothing in this config needs it; remove session_reconciler or
-    set it to "v2"`. A held pin logs nothing.
+    removed: nothing in this config needs it; remove session_reconciler (v2
+    is the default; a city whose stores v2 refuses falls back to legacy at
+    boot and says why)`. A held pin logs nothing, and neither does a pin in
+    a city that holds the O6 record, or one on an exec session runtime:
+    deciding that needs the handshake probe, which a pin's boot never runs,
+    so doctor reports it.
   - the O6 fallback: `WARNING: session reconciler: the default v2 would
     refuse to boot this city (<refusal>); FALLING BACK TO LEGACY for this
     boot. ...`.
 
 ### Bead event feed
 
-The bead event watcher (`startBeadEventWatcher`) feeds the caches and the
-router. When the tail breaks, the watcher re-watches from the last seq it
-read. `events.Provider.Watch` replays every retained event after that seq,
-so a resumed tail loses nothing and reports no gap. It reports an event
-gap, which forces a full resync, in these cases:
+The bead event watcher (`startBeadEventWatcher`) feeds the bead caches.
+When the tail breaks, the watcher re-watches from the last seq it read.
+`events.Provider.Watch` replays every retained event after that seq, so a
+resumed tail loses nothing and reports no gap. It reports an event gap,
+which marks the planner dirty (`OnEventGap`): the pass it runs reads every
+store. It reports one in these cases:
 
 - a re-watch that fails;
 - a watcher that breaks before reading past its cursor;
@@ -382,10 +391,10 @@ A log reset is not a gap the watcher can see. FileRecorder's watcher drops
 every event at or below the highest seq it has delivered, so after a reset
 it delivers nothing until the new log passes the old head, and a re-watch
 from the cursor does the same. Until P3-7 adds provider-level reset
-detection, v2 relies on the resync lane's 5m backstop to repair the
-router's indexes after one.
+detection, v2 relies on the planner's patrol pass, which reads every store,
+to bound what it misses after one.
 
-The legacy reconciler ignores gaps.
+The legacy reconciler ignores gaps: it reads every store each tick.
 
 ## BEHAVIORS rows touched by P2
 
@@ -479,6 +488,12 @@ guarantee, where any exist. A guarantee is a v2 acceptance requirement
 from the phase its owner lands in. Before then, legacy keeps providing
 whatever main already has.
 
+The "Main today" and "Verdict" columns are the P2 PR's record, as the
+BEHAVIORS table above is, and they are not maintained: the router, the
+reload barrier and the P2 tests they cite went with the keyed queue the
+planner replaced. The guarantees themselves still define what v2 must
+keep.
+
 | ID | Guarantee | Row | Main today | Verdict |
 |---|---|---|---|---|
 | A1 | A keyed reconcile of one session reads only that session's row. It never lists the session fleet | GUAR-001 | Legacy lists the fleet every tick, by design. No analog | **Adopt**: the core v2 property. The session controller (P4.1) must pass a list-rejecting store test. In P2 the router lists only in the resync pass, from cached census reads |
@@ -504,9 +519,11 @@ Legacy is kept only while a city needs it. `legacyHolds`
 (`cmd/gc/reconcile_retirement.go`) lists every reason a config does, each
 a row of `legacyHoldCatalog`. Doctor lists the holds of a city that resolves
 legacy by ID, the unset-key fallback names them, and a `legacy` pin or alias
-with none warns that legacy is deprecated. Holds are computed live from
-config, never recorded, and never carried in the mode resolution, so a CLI
-mode read on a pinned city (`cityRunsV2`) runs no exec handshake probe.
+with none, and no store state v2 would refuse, warns that legacy is
+deprecated. Holds are computed live from config, never recorded, and never
+carried in the mode resolution, so a CLI mode read on a pinned city
+(`cityRunsV2`) runs no exec handshake probe. Nor does a pinned city's boot:
+its deprecation line skips an exec session runtime, which doctor reports.
 
 | Hold | Held when | Lifted by |
 |---|---|---|
@@ -518,14 +535,25 @@ mode read on a pinned city (`cityRunsV2`) runs no exec handshake probe.
 | `PAR-T3` | the session runtime is `t3bridge`, or the legacy t3bridge `exec:` script | the PAR-T3 parity slice |
 | `PAR-SSH` | the session runtime is `ssh:` | the PAR-SSH parity slice |
 | `RUNTIME-UNSUPPORTED` | a registered runtime outside `v2SessionRuntimesAdmitted` that no slice covers | a parity slice that admits the runtime |
-| `EXEC-READY` | an exec runtime whose handshake does not declare `observe.v1` and `report-attachment`, or cannot be read | the operator: fix the script (`gc runtime conformance`) |
+| `EXEC-READY` | an exec runtime whose handshake does not declare `observe.v1` and `report-attachment`, or cannot be read, or whose name has surrounding whitespace | the operator: fix the script (`gc runtime conformance`), or the name |
 | `CW-OFF` | conditional writes resolve off (`[beads] conditional_writes` or `GC_BEADS_CONDITIONAL_WRITES`) | the operator: `auto` or `require` |
 | `STORE-SPLIT` | the sessions or graph class is on a binding that is not `sqlite-beads`, the `work` binding included | the operator: `gc storage migrate --from-work` (one hold per such binding) |
 
 A parity slice that lifts a hold deletes its catalog row and its row here
 in the same change: `TestReconcilerV2DocPinsLegacyRetirement` fails while
-the two differ. Store state that refuses a boot (C0.7, C11) is not a hold:
-the O6 fallback and its doctor finding report it.
+the two differ.
+
+Store state that refuses a boot (C0.7, C11) is not a hold, since
+`legacyHolds` reads no store, but it can need a pin all the same. For an
+unset key the O6 fallback catches it at boot, falls back, and records the
+refusal (`.gc/reconciler-v2-fallback.json`). That record stays while the
+key pins `legacy`, since only a default-v2 boot probes again. So before a
+hold-free pin or alias is called deprecated, doctor reads C0.7's
+capabilities and the record, and the boot reads the record
+(`legacyStoreRefusal`); either refusal keeps the pin. C11's census alone,
+with no record, is seen only by doctor's `v2-session-migration` check. The
+deprecation's fix therefore removes the key, whose boot the O6 fallback
+guards, and never names `v2`, which store state can refuse outright.
 
 ### Stages
 
@@ -542,8 +570,10 @@ boot, so a city moves at its next controller restart.
 - **S3 (last release with legacy).** Only operator holds remain, and every
   legacy resolution warns.
 - **S4 (deletion).** `legacy` and the aliases parse and resolve to v2 with a
-  warning. A remaining operator hold refuses start with its fix. The CLI
-  keeps its `cityRunsV2` legacy branches for one release of skew.
+  warning. A remaining operator hold refuses start with its fix, and so
+  does store state C0.7 or C11 refuses: no O6 fallback remains, so a city
+  that store state keeps on legacy must repair it first. The CLI keeps its
+  `cityRunsV2` legacy branches for one release of skew.
 - **S5.** The skew branches go, and `legacy` and the aliases become unknown
   values.
 
@@ -554,7 +584,8 @@ atomic. It is deleted once both hold:
 
 - `legacyHoldCatalog` has no code-lifted (`PAR-*` or
   `RUNTIME-UNSUPPORTED`) row left;
-- a deprecation release (S3) has warned every remaining pin.
+- a deprecation release (S3) has warned every remaining pin, those that
+  store state needs included, naming the refusal they must repair.
 
 What goes incrementally before the cut: holds, one slice at a time, as
 PAR-EXEC and PAR-SC already were; and shared code v2 still uses, which

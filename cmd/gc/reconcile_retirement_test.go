@@ -249,8 +249,9 @@ func TestUnsetKeyFallbackTextIsUnchangedByHolds(t *testing.T) {
 }
 
 // wantLegacyPinFixHint is the fix doctor gives a hold-free legacy pin or
-// alias.
-const wantLegacyPinFixHint = `remove session_reconciler (v2 is the default) or set session_reconciler = "v2"`
+// alias: drop the key, whose boot the O6 fallback guards, never an explicit
+// v2, whose boot store state can refuse outright.
+const wantLegacyPinFixHint = `remove session_reconciler (v2 is the default; a city whose stores v2 refuses falls back to legacy at boot and says why)`
 
 // TestDoctorWarnsOnLegacyPinWithNoHold pins the deprecation of a voluntary
 // legacy pin: a city pinned to "legacy" that nothing in its config needs
@@ -312,30 +313,130 @@ func TestDoctorAliasWithNoHoldHintsV2(t *testing.T) {
 	}
 }
 
+// TestDoctorKeepsALegacyPinStoreStateNeeds kills a deprecation warning that
+// sends a city its store state keeps on legacy to v2, whose boot then
+// refuses it: a pin or alias no config hold needs, over class stores C0.7
+// refuses, or in a city holding the O6 fallback record a default-v2 boot
+// left, is not deprecated. The pin stays OK and the alias keeps its legacy
+// fix, each naming the store refusal, and nothing doctor says names v2.
+// Over stores C0.7 admits and with no record, the pin still warns.
+func TestDoctorKeepsALegacyPinStoreStateNeeds(t *testing.T) {
+	refusing := func() ([]v2StoreCapability, error) {
+		mem := fencedMemStore(t) // conditional writer, no atomic conditional closer
+		return v2ClassStoreCapabilities(mem, mem, true), nil
+	}
+	admitting := func() ([]v2StoreCapability, error) {
+		return []v2StoreCapability{
+			{Class: "sessions", Kind: "SQLiteStore", Writer: true, Closer: true, ListRevisions: true},
+			{Class: "graph", Kind: "SQLiteStore", Writer: true, Closer: true, ListRevisions: true},
+		}, nil
+	}
+	const (
+		c07Refusal = "v2 refuses to boot without conditional writes (C0.7): sessions store (MemStore, conditional_writes=auto): conditional writer true, atomic conditional closer false"
+		o6Refusal  = "the last default-v2 boot (2026-10-29T00:00:00Z) fell back to legacy because v2 would refuse it: enterprise-era session rows"
+		legacyFix  = `set session_reconciler = "legacy"`
+	)
+	for _, tc := range []struct {
+		name   string
+		raw    string
+		caps   func() ([]v2StoreCapability, error)
+		record bool
+		status doctor.CheckStatus
+		fix    string
+		store  string // the start of the store refusal doctor names; "" for none
+	}{
+		{name: "pin, C0.7 refuses", raw: "legacy", caps: refusing, status: doctor.StatusOK, store: c07Refusal},
+		{name: "pin, O6 record", raw: "legacy", record: true, status: doctor.StatusOK, store: o6Refusal},
+		{name: "pin, C0.7 admits, O6 record", raw: "legacy", caps: admitting, record: true, status: doctor.StatusOK, store: o6Refusal},
+		{name: "alias, C0.7 refuses", raw: "auto", caps: refusing, status: doctor.StatusWarning, fix: legacyFix, store: c07Refusal},
+		{name: "alias, O6 record", raw: "off", record: true, status: doctor.StatusWarning, fix: legacyFix, store: o6Refusal},
+		{name: "pin, C0.7 admits, no record", raw: "legacy", caps: admitting, status: doctor.StatusWarning, fix: wantLegacyPinFixHint},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			city := fallbackCity(t)
+			if tc.record {
+				city = o6RecordCity(t)
+			}
+			cfg := v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = tc.raw })
+			if holds := legacyHolds(cfg, city, noEnv); len(holds) != 0 {
+				t.Fatalf("fixture holds %+v, want hold-free", holds)
+			}
+			check := newSessionReconcilerDoctorCheck(cfg, noEnv)
+			check.queryPass = nil
+			check.capabilities = tc.caps
+			r := check.Run(&doctor.CheckContext{CityPath: city})
+			if r.Status != tc.status || r.FixHint != tc.fix {
+				t.Errorf("doctor = %v %q fix %q, want %v fix %q", r.Status, r.Message, r.FixHint, tc.status, tc.fix)
+			}
+			if deprecated, want := strings.Contains(r.Message, legacyPinDeprecatedNote), tc.store == "" && tc.raw == "legacy"; deprecated != want {
+				t.Errorf("message %q calls the pin deprecated: %v, want %v", r.Message, deprecated, want)
+			}
+			var store []string
+			for _, d := range r.Details {
+				if refusal, ok := strings.CutPrefix(d, "legacy needed by store state: "); ok {
+					store = append(store, refusal)
+				}
+			}
+			switch {
+			case tc.store == "" && len(store) != 0:
+				t.Errorf("store state details %q, want none", store)
+			case tc.store != "" && (len(store) != 1 || !strings.HasPrefix(store[0], tc.store)):
+				t.Errorf("store state details %q, want one starting %q", store, tc.store)
+			}
+			if said := r.Message + "\n" + r.FixHint + "\n" + strings.Join(r.Details, "\n"); strings.Contains(said, `session_reconciler = "v2"`) {
+				t.Errorf("doctor names an explicit v2 to a city on legacy:\n%s", said)
+			}
+		})
+	}
+}
+
 // wantLegacyPinBootLine is the boot line for a legacy pin or alias that no
 // legacy hold needs.
-const wantLegacyPinBootLine = `warning: session reconciler: legacy (set by [daemon] session_reconciler) is deprecated and will be removed: nothing in this config needs it; remove session_reconciler or set it to "v2"` + "\n"
+const wantLegacyPinBootLine = `warning: session reconciler: legacy (set by [daemon] session_reconciler) is deprecated and will be removed: nothing in this config needs it; remove session_reconciler (v2 is the default; a city whose stores v2 refuses falls back to legacy at boot and says why)` + "\n"
+
+// o6Record is the O6 fallback record of a default-v2 boot that fell back
+// over C11, as reconcile_boot_fallback.go writes it.
+const o6Record = `{"refusal":"enterprise-era session rows","at":"2026-10-29T00:00:00Z"}`
+
+// o6RecordCity is a city directory holding o6Record.
+func o6RecordCity(t *testing.T) string {
+	t.Helper()
+	city := fallbackCity(t)
+	if err := os.WriteFile(reconcilerV2FallbackRecordPath(city), []byte(o6Record), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return city
+}
 
 // TestBootWarnsOnLegacyPinWithNoHold pins the controller's boot log for a
 // legacy resolution: a pin or alias that no hold needs logs the deprecation
-// exactly once and still latches legacy; a held pin logs nothing; an unset
-// key on a hold-free city latches v2 and logs no deprecation.
+// exactly once and still latches legacy; a held pin logs nothing, nor does
+// a hold-free pin or alias whose city holds the O6 fallback record (store
+// state a default-v2 boot fell back over); an unset key on a hold-free city
+// latches v2 and logs no deprecation.
 func TestBootWarnsOnLegacyPinWithNoHold(t *testing.T) {
 	cases := []struct {
 		name      string
 		cfg       *config.City
+		record    bool // the city holds the O6 fallback record
 		mode      reconcilerMode
 		wantLines int
 	}{
 		{name: "legacy pin, no hold", cfg: v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "legacy" }), mode: reconcilerLegacy, wantLines: 1},
 		{name: "alias, no hold", cfg: v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "auto" }), mode: reconcilerLegacy, wantLines: 1},
 		{name: "legacy pin, held", cfg: &config.City{Daemon: config.DaemonConfig{SessionReconciler: "legacy"}}, mode: reconcilerLegacy},
+		{name: "legacy pin, no hold, O6 record", cfg: v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "legacy" }), record: true, mode: reconcilerLegacy},
+		{name: "alias, no hold, O6 record", cfg: v2DefaultCity(func(c *config.City) { c.Daemon.SessionReconciler = "off" }), record: true, mode: reconcilerLegacy},
 		{name: "unset, no hold", cfg: v2DefaultCity(nil), mode: reconcilerV2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			city := fallbackCity(t)
+			if tc.record {
+				city = o6RecordCity(t)
+			}
 			var boot bytes.Buffer
-			w, err := newControllerWiringLoggingTo(tc.cfg, "", noEnv, io.Discard, &boot)
+			w, err := newControllerWiringLoggingTo(tc.cfg, city, noEnv, io.Discard, &boot)
 			if err != nil {
 				t.Fatalf("wiring: %v", err)
 			}
@@ -388,6 +489,42 @@ func TestExplicitLegacyModeReadRunsNoProbe(t *testing.T) {
 	}
 }
 
+// TestExplicitLegacyBootRunsNoProbe guards the boot's deprecation line
+// against the exec handshake probe a pin never otherwise runs: booting a
+// legacy pin or alias on an exec session runtime probes nothing and logs no
+// deprecation line, though its handshake is v2-ready and nothing else holds
+// the city. Doctor, which probes, still calls the pin deprecated, so the
+// counter is live.
+func TestExplicitLegacyBootRunsNoProbe(t *testing.T) {
+	probes := countProbes(t)
+	script := writeRPPScript(t, `[ "$1" = protocol ] && { echo '{"version":0,"capabilities":["observe.v1","report-attachment"]}'; exit 0; }; exit 2
+`)
+	city := fallbackCity(t)
+	pinned := func(raw string) *config.City {
+		return v2DefaultCity(func(c *config.City) { c.Session.Provider, c.Daemon.SessionReconciler = "exec:"+script, raw })
+	}
+	for _, raw := range []string{"legacy", "require"} {
+		var boot bytes.Buffer
+		w, err := newControllerWiringLoggingTo(pinned(raw), city, noEnv, io.Discard, &boot)
+		if err != nil || w.mode != reconcilerLegacy {
+			t.Fatalf("%s: wiring = %+v, %v; want legacy", raw, w, err)
+		}
+		if n := probes.Load(); n != 0 {
+			t.Fatalf("%s: booting an explicit legacy exec city probed the handshake %d times, want 0", raw, n)
+		}
+		if strings.Contains(boot.String(), "is deprecated and will be removed") {
+			t.Errorf("%s: boot log %q, want no deprecation line: deciding it needs the probe", raw, boot.String())
+		}
+	}
+	r := newSessionReconcilerDoctorCheck(pinned("legacy"), noEnv).Run(&doctor.CheckContext{CityPath: city})
+	if probes.Load() == 0 {
+		t.Fatal("doctor on the exec city probed nothing; the probe counter is not wired")
+	}
+	if r.Status != doctor.StatusWarning || !strings.Contains(r.Message, legacyPinDeprecatedNote) || r.FixHint != wantLegacyPinFixHint {
+		t.Errorf("doctor = %v %q fix %q, want the deprecation warning: the v2-ready exec pin is hold-free", r.Status, r.Message, r.FixHint)
+	}
+}
+
 // docSection is the body of doc's "## <heading>" section, up to the next
 // level-2 heading.
 func docSection(t *testing.T, doc, heading string) string {
@@ -434,8 +571,11 @@ func docTableRows(section string) [][]string {
 // TestReconcilerV2DocPinsLegacyRetirement pins the plan of record to the
 // code: the "Legacy retirement" hold table lists legacyHoldCatalog's IDs in
 // order (a parity slice deletes both rows together), the summary no longer
-// calls v2 trace-only, the deleted keyed queue and router are not cited, and
-// the doctor table splits a legacy pin by whether a hold needs it.
+// calls v2 trace-only, the deleted keyed queue and router are not cited, the
+// sections outside the two historical P2 records (BEHAVIORS and the
+// Guarantees' columns) describe no keyed reconciler, router or resync, and
+// the doctor table splits a legacy pin by whether a hold or store state
+// needs it.
 func TestReconcilerV2DocPinsLegacyRetirement(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join(repoRoot(t), "engdocs", "architecture", "reconciler-v2.md"))
 	if err != nil {
@@ -459,12 +599,21 @@ func TestReconcilerV2DocPinsLegacyRetirement(t *testing.T) {
 			t.Errorf("the doc cites %s, which no longer exists", stale)
 		}
 	}
+	current := doc
+	for _, historical := range []string{"BEHAVIORS rows touched by P2", "Guarantees (A1-A17)"} {
+		current = strings.Replace(current, docSection(t, doc, historical), "\n", 1)
+	}
+	for _, stale := range []string{"keyed reconciler", "router", "resync"} {
+		if strings.Contains(strings.ToLower(current), stale) {
+			t.Errorf("outside its historical P2 records the doc describes a %s, which the planner replaced", stale)
+		}
+	}
 
 	_, doctorTable, ok := strings.Cut(doc, "has a `daemon-session-reconciler` check")
 	if !ok {
 		t.Fatal("the doc has no daemon-session-reconciler doctor table")
 	}
-	var heldOK, unheldWarn bool
+	var heldOK, storeOK, unheldWarn bool
 	for _, row := range docTableRows(doctorTable) {
 		if len(row) < 2 || !strings.HasPrefix(row[0], "legacy") {
 			continue
@@ -472,11 +621,13 @@ func TestReconcilerV2DocPinsLegacyRetirement(t *testing.T) {
 		switch {
 		case strings.Contains(row[0], "no hold") && strings.HasPrefix(row[1], "WARN") && strings.Contains(row[1], "deprecated"):
 			unheldWarn = true
+		case strings.Contains(row[0], "store state") && strings.HasPrefix(row[1], "OK"):
+			storeOK = true
 		case strings.Contains(row[0], "hold") && strings.HasPrefix(row[1], "OK"):
 			heldOK = true
 		}
 	}
-	if !heldOK || !unheldWarn {
-		t.Errorf("doctor table legacy rows: with a hold OK = %v, no hold WARN deprecated = %v; want both", heldOK, unheldWarn)
+	if !heldOK || !storeOK || !unheldWarn {
+		t.Errorf("doctor table legacy rows: with a hold OK = %v, with store state OK = %v, with neither WARN deprecated = %v; want all", heldOK, storeOK, unheldWarn)
 	}
 }
