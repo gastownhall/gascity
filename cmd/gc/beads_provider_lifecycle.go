@@ -264,8 +264,11 @@ func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer)
 			if err := ensureGCOwnedProxiedScopeSharedServerOff(cityPath, cityPath); err != nil {
 				return err
 			}
+			// The start op opens the city's store (the provider script runs
+			// bd ping) before any init step, so a bd that refuses that store
+			// fails here: name the city, as the init step does.
 			if err := ensureBeadsProvider(cityPath); err != nil {
-				return fmt.Errorf("provider-owned bead store: %w", err)
+				return initCityBeadsError(fmt.Errorf("provider-owned bead store: %w", err))
 			}
 		}
 	} else if !skipLocalDolt {
@@ -279,7 +282,7 @@ func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer)
 	// default to prefix-named databases, but older/imported metadata may carry
 	// a different dolt_database that gc-beads-bd should preserve.
 	if err := initAndHookDir(cityPath, cityPath, beadsPrefix); err != nil {
-		return fmt.Errorf("init city beads: %w", err)
+		return initCityBeadsError(err)
 	}
 	for i := range cfg.Rigs {
 		if strings.TrimSpace(cfg.Rigs[i].Path) == "" {
@@ -287,7 +290,7 @@ func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer)
 		}
 		prefix := cfg.Rigs[i].EffectivePrefix()
 		if err := initAndHookDir(cityPath, cfg.Rigs[i].Path, prefix); err != nil {
-			return fmt.Errorf("init rig %q beads: %w", cfg.Rigs[i].Name, err)
+			return initRigBeadsError(cfg.Rigs[i].Name, err)
 		}
 	}
 	if err := normalizeCanonicalBdScopeFiles(cityPath, cfg, stderr); err != nil {
@@ -301,6 +304,21 @@ func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer)
 		}
 	}
 	return nil
+}
+
+// initCityBeadsError wraps a failure of the city store in startBeadsLifecycle:
+// its init, and for a ready provider-owned city the provider's start op. The
+// supervisor reads the failing scope back from this text
+// (migrationEventScopeFromMessage).
+func initCityBeadsError(err error) error {
+	return fmt.Errorf("init city beads: %w", err)
+}
+
+// initRigBeadsError wraps a rig store's init failure in startBeadsLifecycle,
+// the rig name Go-quoted. The supervisor reads the failing scope back from
+// this text (migrationEventScopeFromMessage).
+func initRigBeadsError(rig string, err error) error {
+	return fmt.Errorf("init rig %q beads: %w", rig, err)
 }
 
 // initDirIfReady initializes beads for a single directory, ensuring the
@@ -1793,7 +1811,7 @@ func initBeadsForDirWithExecutor(cityPath, dir, prefix, doltDatabase string, exe
 			args = append(args, doltDatabase)
 		}
 		script := strings.TrimPrefix(provider, "exec:")
-		if execProviderUsesCanonicalBdScopeFiles(provider) && (scopeInitUsesProxiedDoltMode(cityPath, dir)) {
+		if execProviderUsesCanonicalBdScopeFiles(provider) && scopeInitUsesProxiedDoltMode(cityPath, dir) {
 			// Callers may invoke initBeadsForDir directly without the
 			// initAndHookDir wrapper that normally supplies the canonical
 			// database name. Resolve the same fallback here so proxied and

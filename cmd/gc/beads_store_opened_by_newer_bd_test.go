@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/supervisor"
 )
@@ -203,6 +207,52 @@ func TestReconcileCitiesStoreOpenedByNewerBDRetriesEveryMinute(t *testing.T) {
 				t.Fatalf("recorded message %q does not re-classify as store-ahead", rec.lastError)
 			}
 		})
+	}
+}
+
+// The supervisor reads the scope an init failure names from the lifecycle's
+// own wraps, with the parser the migration_pending event uses: the named
+// scope's topology decides, and a failure that names no listed scope falls
+// back to whether any scope of the city is proxied.
+func TestInitFailureScopeProxiedReadsTheNamedScope(t *testing.T) {
+	cityPath := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(`[workspace]
+name = "demo"
+
+[[rigs]]
+name = "frontend"
+path = "frontend"
+prefix = "fe"
+
+[[rigs]]
+name = "my rig"
+path = "my-rig"
+prefix = "mr"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldEligible, oldGC := schemaMigrationScopeEligible, schemaScopeOnGCManagedServer
+	schemaMigrationScopeEligible = func(string, string) bool { return true }
+	schemaScopeOnGCManagedServer = func(string, *config.City, string) bool { return false }
+	t.Cleanup(func() { schemaMigrationScopeEligible, schemaScopeOnGCManagedServer = oldEligible, oldGC })
+	stubSchemaScopeProxied(t, map[string]bool{filepath.Join(cityPath, "my-rig"): true})
+
+	cause := errors.New(bd13ProxiedNewerBDOpened)
+	for _, tt := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"the city", initCityBeadsError(cause), false},
+		{"a rig on another transport", initRigBeadsError("frontend", cause), false},
+		{"a proxied rig", initRigBeadsError("my rig", cause), true},
+		{"a rig gc no longer lists: any proxied scope", initRigBeadsError("gone", cause), true},
+		{"no scope named: any proxied scope", cause, true},
+	} {
+		msg := fmt.Sprintf("init: %v", fmt.Errorf("beads lifecycle: %w", tt.err))
+		if got := initFailureScopeProxied(cityPath, msg); got != tt.want {
+			t.Errorf("%s: initFailureScopeProxied = %v, want %v", tt.name, got, tt.want)
+		}
 	}
 }
 

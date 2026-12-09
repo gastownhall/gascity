@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -458,9 +460,26 @@ func migrationPendingEvents(t *testing.T, cityPath string) []events.Event {
 	return out
 }
 
+// migrationPendingPayloads decodes the payload of every
+// beads.schema.migration_pending event the city has recorded.
+func migrationPendingPayloads(t *testing.T, cityPath string) []events.BeadsSchemaMigrationPendingPayload {
+	t.Helper()
+	var out []events.BeadsSchemaMigrationPendingPayload
+	for _, e := range migrationPendingEvents(t, cityPath) {
+		var payload events.BeadsSchemaMigrationPendingPayload
+		if err := json.Unmarshal(e.Payload, &payload); err != nil {
+			t.Fatalf("payload: %v (%s)", err, e.Payload)
+		}
+		out = append(out, payload)
+	}
+	return out
+}
+
 // The supervisor emits one beads.schema.migration_pending city event per
-// transition into the pending class: never one per 60s re-check, and again
-// only after the city has left the class.
+// transition into the pending class: never one per 60s re-check of the same
+// store, and again for that store once the city has left the class and
+// re-entered it. (A refusal that moves to another store is a transition too:
+// see TestReconcileCitiesEmitsMigrationPendingEventPerRefusedStore.)
 func TestReconcileCitiesEmitsMigrationPendingEventOncePerTransition(t *testing.T) {
 	reg, cityPath := newWedgedInitCity(t)
 	cr := newCityRegistry()
@@ -469,6 +488,7 @@ func TestReconcileCitiesEmitsMigrationPendingEventOncePerTransition(t *testing.T
 	stubSupervisorBDFingerprint(t, &fp)
 	failure := "beads lifecycle: init city beads: " + bd14RemoteRefusal
 	calls := stubSupervisorPrepare(t, func(int) error { return errors.New(failure) })
+	stubMigrationEventScopes(t, []schemaProbeScope{{Kind: "city", Root: cityPath}})
 
 	var stdout, stderr bytes.Buffer
 	pass := func(wantCalls int) {
@@ -493,7 +513,7 @@ func TestReconcileCitiesEmitsMigrationPendingEventOncePerTransition(t *testing.T
 	if err := json.Unmarshal(e.Payload, &payload); err != nil {
 		t.Fatalf("payload: %v (%s)", err, e.Payload)
 	}
-	want := events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Command: "bd migrate schema --force"}
+	want := events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "city", Command: "cd " + shellQuoteIfNeeded(cityPath) + " && BEADS_DIR=" + shellQuoteIfNeeded(filepath.Join(cityPath, ".beads")) + " " + bdMigrateSchemaForceCommand}
 	if payload != want {
 		t.Fatalf("payload = %+v, want %+v", payload, want)
 	}
@@ -507,7 +527,7 @@ func TestReconcileCitiesEmitsMigrationPendingEventOncePerTransition(t *testing.T
 	}
 
 	// Leaving the class (here: a transient failure) clears the latch, so the
-	// next entry is a new transition.
+	// next entry is a new transition, even for the same store.
 	failure = "controller lock: lock held by another process"
 	pass(4)
 	if n := len(migrationPendingEvents(t, cityPath)); n != 1 {
@@ -520,8 +540,13 @@ func TestReconcileCitiesEmitsMigrationPendingEventOncePerTransition(t *testing.T
 	if len(got) != 2 {
 		t.Fatalf("re-entering the pending class: %d events in total, want 2", len(got))
 	}
-	if err := json.Unmarshal(got[1].Payload, &payload); err != nil || payload.Command != bdMigrateSchemaCommand {
-		t.Fatalf("second event payload = %+v (%v), want the plain command", payload, err)
+	payload = events.BeadsSchemaMigrationPendingPayload{}
+	if err := json.Unmarshal(got[1].Payload, &payload); err != nil {
+		t.Fatalf("second event payload: %v (%s)", err, got[1].Payload)
+	}
+	want = events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "city", Command: "cd " + shellQuoteIfNeeded(cityPath) + " && BEADS_DIR=" + shellQuoteIfNeeded(filepath.Join(cityPath, ".beads")) + " " + bdMigrateSchemaCommand}
+	if payload != want {
+		t.Fatalf("second event payload = %+v, want %+v (the plain command)", payload, want)
 	}
 
 	// The structural classes never emit it.
@@ -529,5 +554,388 @@ func TestReconcileCitiesEmitsMigrationPendingEventOncePerTransition(t *testing.T
 	pass(7)
 	if n := len(migrationPendingEvents(t, cityPath)); n != 2 {
 		t.Fatalf("a gateway-owned schema emitted a migration_pending event (total %d)", n)
+	}
+}
+
+// After a bd upgrade every store needs the migration, and the lifecycle stops
+// at the first store bd refuses: the city, then each rig in config order. The
+// supervisor names each refused store in its own event, so an operator who
+// runs the command one event names is told about the next store: one event
+// when the city enters the pending class, one each time the refusal moves to
+// another store, and none for a re-check that finds the same store.
+func TestReconcileCitiesEmitsMigrationPendingEventPerRefusedStore(t *testing.T) {
+	reg, cityPath := newWedgedInitCity(t)
+	cr := newCityRegistry()
+	key := canonicalTestPath(cityPath)
+	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
+	stubSupervisorBDFingerprint(t, &fp)
+	backendRoot := filepath.Join(cityPath, "rigs", "backend")
+	stubMigrationEventScopes(t, []schemaProbeScope{
+		{Kind: "city", Root: cityPath, ViaGC: true},
+		{Kind: "rig", Name: "frontend", Root: filepath.Join(cityPath, "rigs", "frontend"), ViaGC: true},
+		{Kind: "rig", Name: "backend", Root: backendRoot},
+	})
+	var refused error
+	calls := stubSupervisorPrepare(t, func(int) error { return fmt.Errorf("beads lifecycle: %w", refused) })
+
+	var stdout, stderr bytes.Buffer
+	recheck := func() {
+		t.Helper()
+		want := *calls + 1
+		elapseInitBackoff(cr, key)
+		reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+		if *calls != want {
+			t.Fatalf("calls = %d, want %d (stderr: %s)", *calls, want, stderr.String())
+		}
+	}
+	inCity := "cd " + shellQuoteIfNeeded(cityPath) + " && "
+	cause := errors.New(bd14ProxiedRead)
+	var want []events.BeadsSchemaMigrationPendingPayload
+	for _, step := range []struct {
+		refused error
+		event   events.BeadsSchemaMigrationPendingPayload
+	}{
+		{initCityBeadsError(cause), events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "city", Command: inCity + "gc bd --city " + shellQuoteIfNeeded(cityPath) + " migrate schema"}},
+		{initRigBeadsError("frontend", cause), events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "rig/frontend", Command: inCity + "gc bd --city " + shellQuoteIfNeeded(cityPath) + " --rig frontend migrate schema"}},
+		{initRigBeadsError("backend", cause), events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "rig/backend", Command: "cd " + shellQuoteIfNeeded(backendRoot) + " && BEADS_DIR=" + shellQuoteIfNeeded(filepath.Join(backendRoot, ".beads")) + " " + bdMigrateSchemaCommand}},
+	} {
+		refused = step.refused
+		want = append(want, step.event)
+		recheck() // bd refuses another store: one event names it.
+		recheck() // The same store, still unmigrated: no event.
+		if got := migrationPendingPayloads(t, cityPath); !slices.Equal(got, want) {
+			t.Fatalf("after %q:\n got %+v\nwant %+v", refused, got, want)
+		}
+	}
+}
+
+// stubMigrationEventScopes pins the scopes the migration_pending payload looks
+// the failing scope up in.
+func stubMigrationEventScopes(t *testing.T, scopes []schemaProbeScope) *[]string {
+	t.Helper()
+	var asked []string
+	old := migrationEventScopes
+	migrationEventScopes = func(cityPath string) []schemaProbeScope {
+		asked = append(asked, cityPath)
+		return scopes
+	}
+	t.Cleanup(func() { migrationEventScopes = old })
+	return &asked
+}
+
+// The migration_pending payload names the scope bd refused and carries the
+// same per-scope command gc start prints for it, so an operator reading the
+// event runs the right command in the right directory.
+func TestMigrationPendingEventPayloadPerScope(t *testing.T) {
+	const city = "/srv/city"
+	scopes := []schemaProbeScope{
+		{Kind: "city", Root: city},
+		{Kind: "rig", Name: "frontend", Root: "/srv/rigs/frontend", ViaGC: true},
+		{Kind: "rig", Name: "my rig", Root: "/srv/rigs/my rig"},
+		{Kind: "rig", Name: "city", Root: "/srv/rigs/city"},
+	}
+	tests := []struct {
+		name string
+		msg  string
+		want events.BeadsSchemaMigrationPendingPayload
+	}{
+		{
+			"proxied city",
+			"init: beads lifecycle: init city beads: " + bd14ProxiedRead,
+			events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "city", Command: "cd /srv/city && BEADS_DIR=/srv/city/.beads bd migrate schema"},
+		},
+		{
+			"gc-managed rig",
+			`init: beads lifecycle: init rig "frontend" beads: ` + bd14ProxiedRead,
+			events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "rig/frontend", Command: "cd /srv/city && gc bd --city /srv/city --rig frontend migrate schema"},
+		},
+		{
+			"gc-managed rig with a remote",
+			`init: beads lifecycle: init rig "frontend" beads: ` + bd14RemoteRefusal,
+			events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "rig/frontend", Command: "cd /srv/city && gc bd --city /srv/city --rig frontend migrate schema --force"},
+		},
+		{
+			"proxied city with a remote",
+			"init: beads lifecycle: init city beads: " + bd14RemoteRefusal,
+			events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "city", Command: "cd /srv/city && BEADS_DIR=/srv/city/.beads bd migrate schema --force"},
+		},
+		{
+			"rig name that needs quoting",
+			`init: beads lifecycle: init rig "my rig" beads: ` + bd14ProxiedRead,
+			events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "rig/my rig", Command: "cd '/srv/rigs/my rig' && BEADS_DIR='/srv/rigs/my rig/.beads' bd migrate schema"},
+		},
+		{
+			"rig named city",
+			`init: beads lifecycle: init rig "city" beads: ` + bd14ProxiedRead,
+			events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "rig/city", Command: "cd /srv/rigs/city && BEADS_DIR=/srv/rigs/city/.beads bd migrate schema"},
+		},
+		{
+			"unidentified scope",
+			"init: " + bd14ProxiedRead,
+			events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Command: bdMigrateSchemaCommand},
+		},
+		{
+			"unidentified scope with a remote",
+			"init: " + bd14RemoteRefusal,
+			events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Command: bdMigrateSchemaForceCommand},
+		},
+		{
+			"rig gc no longer lists",
+			`init: beads lifecycle: init rig "gone" beads: ` + bd14ProxiedRead,
+			events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "rig/gone", Command: bdMigrateSchemaCommand},
+		},
+		{
+			"gateway-owned schema",
+			"init: beads lifecycle: init city beads: " + bd14GatewayRefusal,
+			events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "city", Command: "ask the gateway server's administrator to upgrade the database"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stubMigrationEventScopes(t, scopes)
+			if got := migrationPendingEventPayload(city, tt.msg, "bd"); got != tt.want {
+				t.Fatalf("payload = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// A city that pins its bd gets the command gc start prints for its scope: the
+// pinned bd for a store bd serves, and the pin's directory first on PATH for a
+// `gc bd` row whose resolver runs another bd. A pin PATH cannot select (not
+// named bd, or in a directory a PATH entry cannot name) leaves that row
+// running the other bd: gc start prints it with a note on running the pin
+// (gcBDPinNote) that the payload has no field for, so the event keeps the
+// store in Scope and gives the bare verb run with the pin.
+func TestMigrationPendingEventPayloadRunsTheCitysPinnedBD(t *testing.T) {
+	cityPath, pinned := writeBDPinnedCity(t)
+	bdBinary := cityBDBinary(cityPath)
+	if bdBinary != pinned {
+		t.Fatalf("cityBDBinary = %q, want the city's pin %q", bdBinary, pinned)
+	}
+	const notNamedBD = "/opt/bd-1.4.0"
+	unnamableDir := "/opt/bd" + string(os.PathListSeparator) + "1.4/bd"
+	scopes := []schemaProbeScope{
+		{Kind: "city", Root: cityPath},
+		{Kind: "rig", Name: "frontend", Root: "/srv/rigs/frontend", ViaGC: true, GCBDBinary: "/usr/bin/bd"},
+		{Kind: "rig", Name: "backend", Root: "/srv/rigs/backend", ViaGC: true, GCBDBinary: pinned},
+		{Kind: "rig", Name: "tools", Root: "/srv/rigs/tools", ViaGC: true, GCBDBinary: notNamedBD},
+	}
+	inCity := "cd " + shellQuoteIfNeeded(cityPath) + " && "
+	cityBeadsDir := "BEADS_DIR=" + shellQuoteIfNeeded(filepath.Join(cityPath, ".beads")) + " "
+	tests := []struct {
+		name, msg, pin, scope, want string
+	}{
+		{
+			"store bd serves: the pinned bd",
+			"init: beads lifecycle: init city beads: " + bd14ProxiedRead, pinned, "city",
+			inCity + cityBeadsDir + shellQuoteIfNeeded(pinned) + " migrate schema",
+		},
+		{
+			"gc bd runs another bd: the pin's directory first on PATH",
+			`init: beads lifecycle: init rig "frontend" beads: ` + bd14ProxiedRead, pinned, "rig/frontend",
+			inCity + "PATH=" + shellQuoteIfNeeded(filepath.Dir(pinned)) + `:"$PATH" gc bd --city ` + shellQuoteIfNeeded(cityPath) + " --rig frontend migrate schema",
+		},
+		{
+			"gc bd runs the pin: the plain gc bd row",
+			`init: beads lifecycle: init rig "backend" beads: ` + bd14ProxiedRead, pinned, "rig/backend",
+			inCity + "gc bd --city " + shellQuoteIfNeeded(cityPath) + " --rig backend migrate schema",
+		},
+		{
+			"store bd serves, pin not named bd: the pinned bd",
+			"init: beads lifecycle: init city beads: " + bd14ProxiedRead, notNamedBD, "city",
+			inCity + cityBeadsDir + shellQuoteIfNeeded(notNamedBD) + " migrate schema",
+		},
+		{
+			"gc bd runs another bd, pin not named bd: the bare verb run with the pin",
+			`init: beads lifecycle: init rig "frontend" beads: ` + bd14ProxiedRead, notNamedBD, "rig/frontend",
+			shellQuoteIfNeeded(notNamedBD) + " migrate schema",
+		},
+		{
+			"gc bd runs another bd, pin in a directory PATH cannot name: the bare verb run with the pin",
+			`init: beads lifecycle: init rig "frontend" beads: ` + bd14ProxiedRead, unnamableDir, "rig/frontend",
+			shellQuoteIfNeeded(unnamableDir) + " migrate schema",
+		},
+		{
+			"gc bd runs another bd, pin not named bd, store with a remote: the bare --force verb run with the pin",
+			`init: beads lifecycle: init rig "frontend" beads: ` + bd14RemoteRefusal, notNamedBD, "rig/frontend",
+			shellQuoteIfNeeded(notNamedBD) + " migrate schema --force",
+		},
+		{
+			"gc bd runs a pin not named bd: the plain gc bd row",
+			`init: beads lifecycle: init rig "tools" beads: ` + bd14ProxiedRead, notNamedBD, "rig/tools",
+			inCity + "gc bd --city " + shellQuoteIfNeeded(cityPath) + " --rig tools migrate schema",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stubMigrationEventScopes(t, scopes)
+			got := migrationPendingEventPayload(cityPath, tt.msg, tt.pin)
+			if got.Command != tt.want {
+				t.Fatalf("command = %q, want %q", got.Command, tt.want)
+			}
+			if got.Scope != tt.scope {
+				t.Fatalf("scope = %q, want %q", got.Scope, tt.scope)
+			}
+		})
+	}
+}
+
+// An unidentified scope never loads the city config: the payload falls back
+// to the bare command without a lookup.
+func TestMigrationPendingEventPayloadSkipsLookupWithoutScope(t *testing.T) {
+	asked := stubMigrationEventScopes(t, nil)
+	_ = migrationPendingEventPayload("/srv/city", "init: "+bd14ProxiedRead, "bd")
+	if len(*asked) != 0 {
+		t.Fatalf("scope lookup ran for an unidentified scope: %v", *asked)
+	}
+}
+
+// The default lookup is best-effort: a city whose config cannot be loaded
+// still yields the city scope and its command, and a rig's failure falls back
+// to the bare command.
+func TestMigrationPendingEventPayloadUnloadableConfig(t *testing.T) {
+	cityPath := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[[[not toml"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldEligible, oldGC, oldProxied := schemaMigrationScopeEligible, schemaScopeOnGCManagedServer, schemaScopeProxied
+	schemaMigrationScopeEligible = func(string, string) bool { return true }
+	schemaScopeOnGCManagedServer = func(string, *config.City, string) bool { return false }
+	schemaScopeProxied = func(string, string) bool { return false }
+	t.Cleanup(func() {
+		schemaMigrationScopeEligible, schemaScopeOnGCManagedServer, schemaScopeProxied = oldEligible, oldGC, oldProxied
+	})
+
+	got := migrationPendingEventPayload(cityPath, "init: beads lifecycle: init city beads: "+bd14ProxiedRead, "bd")
+	want := events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "city", Command: "cd " + shellQuoteIfNeeded(cityPath) + " && BEADS_DIR=" + shellQuoteIfNeeded(filepath.Join(cityPath, ".beads")) + " " + bdMigrateSchemaCommand}
+	if got != want {
+		t.Fatalf("city payload = %+v, want %+v", got, want)
+	}
+	got = migrationPendingEventPayload(cityPath, `init: beads lifecycle: init rig "frontend" beads: `+bd14ProxiedRead, "bd")
+	want = events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "rig/frontend", Command: bdMigrateSchemaCommand}
+	if got != want {
+		t.Fatalf("rig payload = %+v, want %+v", got, want)
+	}
+}
+
+// The default lookup reads the rigs from the city's config, so a rig's event
+// carries that rig's command: `gc bd --rig` for a rig on gc's managed Dolt
+// server, and bd in the rig's own directory otherwise.
+func TestMigrationPendingEventPayloadLoadsTheCityConfig(t *testing.T) {
+	cityPath := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(`[workspace]
+name = "demo"
+
+[[rigs]]
+name = "frontend"
+path = "frontend"
+prefix = "fe"
+
+[[rigs]]
+name = "backend"
+path = "backend"
+prefix = "be"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	viaGC := map[string]bool{filepath.Join(cityPath, "frontend"): true}
+	oldEligible, oldGC, oldProxied := schemaMigrationScopeEligible, schemaScopeOnGCManagedServer, schemaScopeProxied
+	schemaMigrationScopeEligible = func(string, string) bool { return true }
+	schemaScopeOnGCManagedServer = func(_ string, _ *config.City, root string) bool { return viaGC[root] }
+	schemaScopeProxied = func(string, string) bool { return false }
+	t.Cleanup(func() {
+		schemaMigrationScopeEligible, schemaScopeOnGCManagedServer, schemaScopeProxied = oldEligible, oldGC, oldProxied
+	})
+
+	inCity := "cd " + shellQuoteIfNeeded(cityPath) + " && "
+	for _, tt := range []struct {
+		failure error
+		want    events.BeadsSchemaMigrationPendingPayload
+	}{
+		{initCityBeadsError(errors.New(bd14ProxiedRead)), events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "city", Command: inCity + "BEADS_DIR=" + shellQuoteIfNeeded(filepath.Join(cityPath, ".beads")) + " " + bdMigrateSchemaCommand}},
+		{initRigBeadsError("frontend", errors.New(bd14ProxiedRead)), events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "rig/frontend", Command: inCity + "gc bd --city " + shellQuoteIfNeeded(cityPath) + " --rig frontend migrate schema"}},
+		{initRigBeadsError("backend", errors.New(bd14RemoteRefusal)), events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "rig/backend", Command: "cd " + shellQuoteIfNeeded(filepath.Join(cityPath, "backend")) + " && BEADS_DIR=" + shellQuoteIfNeeded(filepath.Join(cityPath, "backend", ".beads")) + " " + bdMigrateSchemaForceCommand}},
+	} {
+		msg := fmt.Sprintf("init: %v", fmt.Errorf("beads lifecycle: %w", tt.failure))
+		if got := migrationPendingEventPayload(cityPath, msg, "bd"); got != tt.want {
+			t.Errorf("payload for %q = %+v, want %+v", msg, got, tt.want)
+		}
+	}
+}
+
+// A ready provider-owned city (a proxied city with a bd binding, the gc init
+// default) is opened by its provider's start op before any init step runs, and
+// that op's bd refuses a store still at the bd 1.3 schema. The lifecycle names
+// the city for that step too, so the event carries the city scope and its
+// command, not the bare one.
+func TestMigrationPendingEventNamesAProviderOwnedCityRefusedAtStart(t *testing.T) {
+	cityPath := t.TempDir()
+	// The start op prints bd 1.4's refusal of the open, as the provider
+	// script's `bd ping` does.
+	script := writeNamedTestScript(t, "provider.sh", `#!/bin/sh
+dir=$(dirname "$0")
+printf '%s\n' "$1" >> "$dir/ops"
+if [ "$1" = start ]; then
+	cat "$dir/refusal" >&2
+	exit 1
+fi
+`)
+	refusal := "Error: failed to open uow provider: uow: init schema: " + bd14PlainRefusal + "\n"
+	if err := os.WriteFile(filepath.Join(filepath.Dir(script), "refusal"), []byte(refusal), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"demo\"\n[beads]\nprovider = \"exec:"+script+"\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistProviderScopeOwnership(cityPath, cityPath, providerScopeIntent{Transport: "proxied", Target: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := markProviderScopeOwnershipReady(cityPath, cityPath); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadCityConfig(cityPath, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lifecycleErr := startBeadsLifecycle(cityPath, "", cfg, io.Discard)
+	if lifecycleErr == nil {
+		t.Fatal("startBeadsLifecycle succeeded, want the start op's refusal")
+	}
+	ops, err := os.ReadFile(filepath.Join(filepath.Dir(script), "ops"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Fields(string(ops)); !slices.Equal(got, []string{"start"}) {
+		t.Fatalf("provider ops = %v, want the start op alone (refused before any init step)", got)
+	}
+	// The supervisor records the lifecycle's failure in this form
+	// (prepareCityForSupervisor, then startOneCity).
+	msg := fmt.Sprintf("init: %v", fmt.Errorf("beads lifecycle: %w", lifecycleErr))
+	if class := classifyInitFailureMessage(msg); class != initFailureMigrationPending {
+		t.Fatalf("%q classifies as %v, want migration pending", msg, class)
+	}
+	stubMigrationEventScopes(t, []schemaProbeScope{{Kind: "city", Root: cityPath}})
+	want := events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Scope: "city", Command: "cd " + shellQuoteIfNeeded(cityPath) + " && BEADS_DIR=" + shellQuoteIfNeeded(filepath.Join(cityPath, ".beads")) + " " + bdMigrateSchemaCommand}
+	if got := migrationPendingEventPayload(cityPath, msg, "bd"); got != want {
+		t.Fatalf("payload for %q = %+v, want %+v", msg, got, want)
+	}
+}
+
+// The scope parser reads back the lifecycle's own wraps, as the supervisor
+// reports them, for any rig name Go quoting carries.
+func TestMigrationEventScopeReadsTheLifecycleWrap(t *testing.T) {
+	cause := errors.New(bd14ProxiedRead)
+	supervisorMessage := func(lifecycleErr error) string {
+		return fmt.Sprintf("init: %v", fmt.Errorf("beads lifecycle: %w", lifecycleErr))
+	}
+	if kind, name, ok := migrationEventScopeFromMessage(supervisorMessage(initCityBeadsError(cause))); !ok || kind != "city" || name != "" {
+		t.Fatalf("city wrap: scope = %q %q %v, want the city", kind, name, ok)
+	}
+	for _, rig := range []string{"frontend", "my rig", `a"b`, `back\slash`, "tab\there", "über", "ctl\x01", "city"} {
+		if kind, name, ok := migrationEventScopeFromMessage(supervisorMessage(initRigBeadsError(rig, cause))); !ok || kind != "rig" || name != rig {
+			t.Errorf("rig %q wrap: scope = %q %q %v, want that rig", rig, kind, name, ok)
+		}
 	}
 }

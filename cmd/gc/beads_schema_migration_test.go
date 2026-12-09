@@ -1424,7 +1424,7 @@ func TestMigrationPendingEventPayloadNamesTheCityPinnedBd(t *testing.T) {
 		{name: "pinned bd, store syncs with a remote", msg: bd14RemoteRefusal, exe: "/opt/my tools/bd", want: "'/opt/my tools/bd' migrate schema --force"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got := migrationPendingEventPayload(tt.msg, tt.exe)
+			got := migrationPendingEventPayload("/srv/city", tt.msg, tt.exe)
 			want := events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Command: tt.want}
 			if got != want {
 				t.Fatalf("payload = %+v, want %+v", got, want)

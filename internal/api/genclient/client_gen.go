@@ -1349,6 +1349,7 @@ type BeadsSchemaMigrationPendingPayload struct {
 	BinarySchema int64  `json:"binary_schema"`
 	Command      string `json:"command"`
 	DbSchema     int64  `json:"db_schema"`
+	Scope        string `json:"scope"`
 }
 
 // BindingStatus Lifecycle state of a session binding.

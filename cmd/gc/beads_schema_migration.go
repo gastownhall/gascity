@@ -1367,28 +1367,118 @@ func newBeadsSchemaMigrationDoctorCheck(cityPath string, cfg *config.City, cfgEr
 	})
 }
 
+// migrationEventScopeRE finds the scope an init failure names: the beads
+// lifecycle wraps each scope's failure as `init city beads: ...` or
+// `init rig "<name>" beads: ...`, the rig name Go-quoted (initCityBeadsError,
+// initRigBeadsError).
+var migrationEventScopeRE = regexp.MustCompile(`init (?:city|rig ("(?:[^"\\]|\\.)*")) beads: `)
+
+// migrationEventScopeFromMessage returns the scope an init failure names:
+// kind "city" or "rig" with the rig's name, or ok=false when it names none.
+func migrationEventScopeFromMessage(msg string) (kind, name string, ok bool) {
+	m := migrationEventScopeRE.FindStringSubmatch(msg)
+	if m == nil {
+		return "", "", false
+	}
+	if m[1] == "" {
+		return "city", "", true
+	}
+	name, err := strconv.Unquote(m[1])
+	if err != nil || strings.TrimSpace(name) == "" {
+		return "", "", false
+	}
+	return "rig", name, true
+}
+
+// migrationEventScope names a scope in the migration_pending payload: "city",
+// or "rig/<name>" as beads.blocked.recomputed names a rig.
+func migrationEventScope(kind, name string) string {
+	if kind == "rig" {
+		return "rig/" + name
+	}
+	return "city"
+}
+
+// migrationPendingStoreChanged reports whether the init failure msg names
+// another store than prevMsg, the city's previous failure. The lifecycle stops
+// at the first store bd refuses, so after a migration the refusal moves to the
+// next store, and the supervisor names that store in a new event.
+func migrationPendingStoreChanged(prevMsg, msg string) bool {
+	prevKind, prevName, _ := migrationEventScopeFromMessage(prevMsg)
+	kind, name, _ := migrationEventScopeFromMessage(msg)
+	return prevKind != kind || prevName != name
+}
+
+// migrationEventScopes lists the city's scopes with their topology, for the
+// supervisor's readers of the scope an init failure names: the
+// migration_pending payload and initFailureScopeProxied. Best-effort: a city
+// config that cannot be loaded still yields the city scope. A variable so
+// tests choose the topology.
+var migrationEventScopes = func(cityPath string) []schemaProbeScope {
+	cfg, err := loadCityConfig(cityPath, io.Discard)
+	if err != nil {
+		cfg = nil
+	}
+	return schemaMigrationScopes(cityPath, cfg)
+}
+
 // migrationPendingEventPayload projects a pending-migration init failure into
-// the beads.schema.migration_pending payload. bdBinary is the city's bd
-// (cityBDBinary), which the command names when it is a pin.
-func migrationPendingEventPayload(msg, bdBinary string) events.BeadsSchemaMigrationPendingPayload {
+// the beads.schema.migration_pending payload. Scope is the scope the failure
+// names ("city" or "rig/<name>"); Command is the per-scope command gc start
+// prints for it, or the bare bd command run with bdBinary, the city's bd
+// (cityBDBinary), which it names when it is a pin: when the scope is not
+// identified or not found among the city's scopes, and for a `gc bd` row that
+// runs another bd while PATH cannot select the pin, which gc start prints with
+// a note (gcBDPinNote) the payload cannot carry.
+func migrationPendingEventPayload(cityPath, msg, bdBinary string) events.BeadsSchemaMigrationPendingPayload {
 	r, _ := classifyBDSchemaRefusal(msg)
 	command := bdMigrateSchemaCommand
 	if r.Remedy == remedyForceOneClone {
 		command = bdMigrateSchemaForceCommand
 	}
+	command = operatorBDBinary(bdBinary) + " " + bdSubcommand(command)
+	kind, name, identified := migrationEventScopeFromMessage(msg)
+	scope := ""
+	if identified {
+		scope = migrationEventScope(kind, name)
+	}
+	switch {
+	case r.Remedy == remedyGatewayAdmin:
+		command = migrationCommandFor(scopeSchemaState{Remedy: r.Remedy})
+	case identified:
+		for _, sc := range migrationEventScopes(cityPath) {
+			if sc.Kind != kind || sc.Name != name {
+				continue
+			}
+			// The scope's state as gc start's probe builds it
+			// (probeCitySchemaStates, with the city's bd), so the command runs
+			// the city's pinned bd the same way the printed guidance does.
+			st := sc.state(cityPath, bdBinary)
+			st.Remedy = r.Remedy
+			// Except a `gc bd` row that runs another bd for a pin PATH cannot
+			// select: that row alone would migrate the store, one-way, with
+			// the other bd, so the bare verb run with the pin stands.
+			if !gcBDRowRunsAnotherBD(st) || pathCanSelectBD(st.BDBinary) {
+				command = migrationCommandFor(st)
+			}
+			break
+		}
+	}
 	return events.BeadsSchemaMigrationPendingPayload{
 		DBSchema:     r.DBVersion,
 		BinarySchema: r.BinaryVersion,
-		Command:      operatorBDBinary(bdBinary) + " " + bdSubcommand(command),
+		Scope:        scope,
+		Command:      command,
 	}
 }
 
 // recordMigrationPendingEvent records one beads.schema.migration_pending event
 // in the city's event log. The supervisor calls it once per transition into
-// the pending class, never per re-check. Best-effort: a log that cannot be
-// opened is a warning.
+// the pending class and once per store bd refuses after that, never per
+// re-check of the same store. Best-effort: a log that cannot be opened is a
+// warning.
 func recordMigrationPendingEvent(cityPath, cityName, msg string, stderr io.Writer) {
-	payload, err := json.Marshal(migrationPendingEventPayload(msg, cityBDBinary(cityPath)))
+	payload, err := json.Marshal(migrationPendingEventPayload(cityPath, msg, cityBDBinary(cityPath)))
 	if err != nil {
 		return
 	}
