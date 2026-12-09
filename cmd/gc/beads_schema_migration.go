@@ -1425,9 +1425,11 @@ var migrationEventScopes = func(cityPath string) []schemaProbeScope {
 // migrationPendingEventPayload projects a pending-migration init failure into
 // the beads.schema.migration_pending payload. Scope is the scope the failure
 // names ("city" or "rig/<name>"); Command is the per-scope command gc start
-// prints for it, or, when the scope is not identified or not found among the
-// city's scopes, the bare bd command run with bdBinary, the city's bd
-// (cityBDBinary), which it names when it is a pin.
+// prints for it, or the bare bd command run with bdBinary, the city's bd
+// (cityBDBinary), which it names when it is a pin: when the scope is not
+// identified or not found among the city's scopes, and for a `gc bd` row that
+// runs another bd while PATH cannot select the pin, which gc start prints with
+// a note (gcBDPinNote) the payload cannot carry.
 func migrationPendingEventPayload(cityPath, msg, bdBinary string) events.BeadsSchemaMigrationPendingPayload {
 	r, _ := classifyBDSchemaRefusal(msg)
 	command := bdMigrateSchemaCommand
@@ -1453,7 +1455,12 @@ func migrationPendingEventPayload(cityPath, msg, bdBinary string) events.BeadsSc
 			// the city's pinned bd the same way the printed guidance does.
 			st := sc.state(cityPath, bdBinary)
 			st.Remedy = r.Remedy
-			command = migrationCommandFor(st)
+			// Except a `gc bd` row that runs another bd for a pin PATH cannot
+			// select: that row alone would migrate the store, one-way, with
+			// the other bd, so the bare verb run with the pin stands.
+			if !gcBDRowRunsAnotherBD(st) || pathCanSelectBD(st.BDBinary) {
+				command = migrationCommandFor(st)
+			}
 			break
 		}
 	}

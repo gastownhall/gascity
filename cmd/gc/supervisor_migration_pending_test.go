@@ -702,43 +702,80 @@ func TestMigrationPendingEventPayloadPerScope(t *testing.T) {
 
 // A city that pins its bd gets the command gc start prints for its scope: the
 // pinned bd for a store bd serves, and the pin's directory first on PATH for a
-// `gc bd` row whose resolver runs another bd.
+// `gc bd` row whose resolver runs another bd. A pin PATH cannot select (not
+// named bd, or in a directory a PATH entry cannot name) leaves that row
+// running the other bd: gc start prints it with a note on running the pin
+// (gcBDPinNote) that the payload has no field for, so the event keeps the
+// store in Scope and gives the bare verb run with the pin.
 func TestMigrationPendingEventPayloadRunsTheCitysPinnedBD(t *testing.T) {
 	cityPath, pinned := writeBDPinnedCity(t)
 	bdBinary := cityBDBinary(cityPath)
 	if bdBinary != pinned {
 		t.Fatalf("cityBDBinary = %q, want the city's pin %q", bdBinary, pinned)
 	}
+	const notNamedBD = "/opt/bd-1.4.0"
+	unnamableDir := "/opt/bd" + string(os.PathListSeparator) + "1.4/bd"
 	scopes := []schemaProbeScope{
 		{Kind: "city", Root: cityPath},
 		{Kind: "rig", Name: "frontend", Root: "/srv/rigs/frontend", ViaGC: true, GCBDBinary: "/usr/bin/bd"},
 		{Kind: "rig", Name: "backend", Root: "/srv/rigs/backend", ViaGC: true, GCBDBinary: pinned},
+		{Kind: "rig", Name: "tools", Root: "/srv/rigs/tools", ViaGC: true, GCBDBinary: notNamedBD},
 	}
 	inCity := "cd " + shellQuoteIfNeeded(cityPath) + " && "
+	cityBeadsDir := "BEADS_DIR=" + shellQuoteIfNeeded(filepath.Join(cityPath, ".beads")) + " "
 	tests := []struct {
-		name, msg, want string
+		name, msg, pin, scope, want string
 	}{
 		{
 			"store bd serves: the pinned bd",
-			"init: beads lifecycle: init city beads: " + bd14ProxiedRead,
-			inCity + "BEADS_DIR=" + shellQuoteIfNeeded(filepath.Join(cityPath, ".beads")) + " " + shellQuoteIfNeeded(pinned) + " migrate schema",
+			"init: beads lifecycle: init city beads: " + bd14ProxiedRead, pinned, "city",
+			inCity + cityBeadsDir + shellQuoteIfNeeded(pinned) + " migrate schema",
 		},
 		{
 			"gc bd runs another bd: the pin's directory first on PATH",
-			`init: beads lifecycle: init rig "frontend" beads: ` + bd14ProxiedRead,
+			`init: beads lifecycle: init rig "frontend" beads: ` + bd14ProxiedRead, pinned, "rig/frontend",
 			inCity + "PATH=" + shellQuoteIfNeeded(filepath.Dir(pinned)) + `:"$PATH" gc bd --city ` + shellQuoteIfNeeded(cityPath) + " --rig frontend migrate schema",
 		},
 		{
 			"gc bd runs the pin: the plain gc bd row",
-			`init: beads lifecycle: init rig "backend" beads: ` + bd14ProxiedRead,
+			`init: beads lifecycle: init rig "backend" beads: ` + bd14ProxiedRead, pinned, "rig/backend",
 			inCity + "gc bd --city " + shellQuoteIfNeeded(cityPath) + " --rig backend migrate schema",
+		},
+		{
+			"store bd serves, pin not named bd: the pinned bd",
+			"init: beads lifecycle: init city beads: " + bd14ProxiedRead, notNamedBD, "city",
+			inCity + cityBeadsDir + shellQuoteIfNeeded(notNamedBD) + " migrate schema",
+		},
+		{
+			"gc bd runs another bd, pin not named bd: the bare verb run with the pin",
+			`init: beads lifecycle: init rig "frontend" beads: ` + bd14ProxiedRead, notNamedBD, "rig/frontend",
+			shellQuoteIfNeeded(notNamedBD) + " migrate schema",
+		},
+		{
+			"gc bd runs another bd, pin in a directory PATH cannot name: the bare verb run with the pin",
+			`init: beads lifecycle: init rig "frontend" beads: ` + bd14ProxiedRead, unnamableDir, "rig/frontend",
+			shellQuoteIfNeeded(unnamableDir) + " migrate schema",
+		},
+		{
+			"gc bd runs another bd, pin not named bd, store with a remote: the bare --force verb run with the pin",
+			`init: beads lifecycle: init rig "frontend" beads: ` + bd14RemoteRefusal, notNamedBD, "rig/frontend",
+			shellQuoteIfNeeded(notNamedBD) + " migrate schema --force",
+		},
+		{
+			"gc bd runs a pin not named bd: the plain gc bd row",
+			`init: beads lifecycle: init rig "tools" beads: ` + bd14ProxiedRead, notNamedBD, "rig/tools",
+			inCity + "gc bd --city " + shellQuoteIfNeeded(cityPath) + " --rig tools migrate schema",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			stubMigrationEventScopes(t, scopes)
-			if got := migrationPendingEventPayload(cityPath, tt.msg, bdBinary).Command; got != tt.want {
-				t.Fatalf("command = %q, want %q", got, tt.want)
+			got := migrationPendingEventPayload(cityPath, tt.msg, tt.pin)
+			if got.Command != tt.want {
+				t.Fatalf("command = %q, want %q", got.Command, tt.want)
+			}
+			if got.Scope != tt.scope {
+				t.Fatalf("scope = %q, want %q", got.Scope, tt.scope)
 			}
 		})
 	}

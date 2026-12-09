@@ -239,6 +239,8 @@ migrated, gc refuses to start it too.
   longer lists, gets the bare migration verb (`bd migrate schema`, with
   `--force` for a store that syncs with a Dolt remote; a city that pins its
   bd gets the pinned binary's path in place of `bd`), which names no store.
+  So does a store whose `gc bd` runs another bd while the city pins a bd
+  PATH cannot select, which `gc start` lists with a note on running the pin.
   gc never runs it (#9892, #9901).
 - **Log event `beads.store.native_stood_down`**, recorded once per scope when
   the controller stands a native store down. It is not in the API's known

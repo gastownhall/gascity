@@ -266,10 +266,15 @@ type BeadsSchemaMigrationPendingPayload struct {
 	// clone of that remote only). When the scope is not identified, or is
 	// not among the stores gc lists for the city (Scope still names it
 	// then), the bare per-store verb run with the city's bd: "bd migrate
-	// schema" (or --force), with a pinned bd's path in place of "bd". That
-	// form names no store, so it is not a command to run as it stands: run
-	// from a shell that exports BEADS_DIR, it acts on the store BEADS_DIR
-	// names. gc never runs it.
+	// schema" (or --force), with a pinned bd's path in place of "bd". A
+	// store on gc's managed Dolt server whose `gc bd` runs another bd gets
+	// that bare verb too when the city pins a bd PATH cannot select (not
+	// named bd, or in a directory whose path holds the PATH list
+	// separator): gc start prints the store's `gc bd` row with a note on
+	// running the pin, and the row alone would migrate the store with the
+	// other bd. The bare form names no store, so it is not a command to run
+	// as it stands: run from a shell that exports BEADS_DIR, it acts on the
+	// store BEADS_DIR names. gc never runs it.
 	Command string `json:"command"`
 }
 
