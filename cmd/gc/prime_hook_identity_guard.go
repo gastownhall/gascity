@@ -151,15 +151,18 @@ func primeHookIdentityLabel(identity string) string {
 }
 
 // primeHookIdentityNotice is the hook context emitted in place of the prompt
-// when the hook cwd and the environment identity disagree on scope.
+// when the hook cwd and the environment identity disagree on scope. It claims
+// only what this hook withheld: the session's later prompt hooks (`gc nudge
+// drain --inject`, `gc mail check --inject`) run no such check.
 func primeHookIdentityNotice(identity, gcDir string, selfScope primeHookScope, hookCwd string, cwdScope primeHookScope) string {
 	label := primeHookIdentityLabel(identity)
 	var b strings.Builder
 	b.WriteString("Gas City identity mismatch: this session was not primed.\n\n")
 	fmt.Fprintf(&b, "- The Gas City environment of this process belongs to %s, whose GC_DIR %s is in %s.\n", label, gcDir, selfScope)
 	fmt.Fprintf(&b, "- The provider started this session in %s, which is in %s.\n", hookCwd, cwdScope)
-	fmt.Fprintf(&b, "- Gas City withheld %s's instructions, mail, work and session bookkeeping from this session.\n", label)
+	fmt.Fprintf(&b, "- This hook withheld %s's role prompt, handoff, unread mail and work-step reminder, started no nudge poller for it and recorded no provider session key on its session.\n", label)
+	fmt.Fprintf(&b, "- Later hooks in this session may still deliver %s's queued nudges and mail.\n", label)
 	fmt.Fprintf(&b, "- `gc` and `bd` commands run here would act as %s.\n", label)
-	b.WriteString("- Tell the operator that this session was launched with another agent's GC_* environment.\n")
+	b.WriteString("- Tell the operator that this session was launched with another agent's GC_* environment and should be stopped.\n")
 	return b.String()
 }

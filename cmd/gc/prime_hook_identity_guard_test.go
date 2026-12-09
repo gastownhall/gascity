@@ -29,12 +29,13 @@ const (
 
 // primeIdentityCity is a file-backed city with configured rigs, one live
 // session for primeIdentityAgent, and the hook environment that session's
-// launch projects. GC_DIR is left to each test.
+// launch projects. GC_DIR is left to each test. sessions is the session-class
+// store the hook reads that session's row through.
 type primeIdentityCity struct {
 	cityDir   string
 	rigDirs   map[string]string
 	sessionID string
-	store     beads.Store
+	sessions  beads.Store
 	pollers   *primeIdentityPollerRecorder
 }
 
@@ -87,19 +88,37 @@ func newPrimeIdentityCity(t *testing.T, rigPaths map[string]string) primeIdentit
 	write("pack.toml", "[pack]\nname = \"prompt-city\"\nschema = 2\n")
 	write("city.toml", cityTOML.String())
 	write(".gc/site.toml", siteTOML.String())
-	write("agents/worker/agent.toml", fmt.Sprintf("dir = %q\nprompt_template = \"agents/worker/prompt.template.md\"\n", primeIdentityAgentRig))
+	// start_command resolves the agent's provider, which the hook needs before
+	// it starts the session's nudge poller: the poller start is a real side
+	// effect of these hooks too.
+	write("agents/worker/agent.toml", fmt.Sprintf("dir = %q\nprompt_template = \"agents/worker/prompt.template.md\"\nstart_command = \"true\"\n", primeIdentityAgentRig))
 	write("agents/worker/prompt.template.md", primeIdentityPrompt+" for {{ .AgentName }}\n")
 
-	sessionID := createPrimeHookSession(t, cityDir, primeIdentitySession, primeIdentityAgent)
-	store, err := openCityStoreAt(cityDir)
+	// The session row is seeded, reset and read back through the session-class
+	// store, where the hook reads and writes it (cliSessionStore); a city that
+	// splits its sessions out keeps no session row in the work store
+	// openCityStoreAt returns.
+	sessions := openCitySessionStoreForTest(t, cityDir)
+	session, err := sessions.Create(beads.Bead{
+		Title:  primeIdentitySession,
+		Status: "open",
+		Type:   sessionBeadType,
+		Labels: []string{sessionBeadLabel, "agent:" + primeIdentityAgent},
+		Metadata: map[string]string{
+			"agent_name":   primeIdentityAgent,
+			"session_name": primeIdentitySession,
+			"state":        "active",
+			"template":     primeIdentityAgent,
+			// A codex session takes its provider key from the hook payload,
+			// so the key write is a real side effect of every hook these
+			// fixtures run.
+			"provider_kind": "codex",
+		},
+	})
 	if err != nil {
-		t.Fatalf("openCityStoreAt: %v", err)
+		t.Fatalf("Create(session %s): %v", primeIdentitySession, err)
 	}
-	// A codex session takes its provider key from the hook payload, so the
-	// key write is a real side effect of every hook these fixtures run.
-	if err := store.SetMetadata(sessionID, "provider_kind", "codex"); err != nil {
-		t.Fatalf("SetMetadata(provider_kind): %v", err)
-	}
+	sessionID := session.ID
 	t.Setenv("GC_PROVIDER_SESSION_ID", "")
 	t.Setenv("GEMINI_SESSION_ID", "")
 
@@ -129,13 +148,24 @@ func newPrimeIdentityCity(t *testing.T, rigPaths map[string]string) primeIdentit
 	}
 	t.Cleanup(func() { startNudgePoller = prevPoller })
 
-	return primeIdentityCity{cityDir: cityDir, rigDirs: rigDirs, sessionID: sessionID, store: store, pollers: pollers}
+	return primeIdentityCity{cityDir: cityDir, rigDirs: rigDirs, sessionID: sessionID, sessions: sessions, pollers: pollers}
 }
 
 func (r *primeIdentityPollerRecorder) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.calls
+}
+
+// sessionKey reads the provider key on the identity's session row back
+// through a newly opened session-class store, the store the hook writes it to.
+func (c primeIdentityCity) sessionKey(t *testing.T) string {
+	t.Helper()
+	b, err := openCitySessionStoreForTest(t, c.cityDir).Get(c.sessionID)
+	if err != nil {
+		t.Fatalf("Get(session %s): %v", c.sessionID, err)
+	}
+	return strings.TrimSpace(b.Metadata["session_key"])
 }
 
 // mkdir creates a directory under the city and returns its absolute path.
@@ -190,7 +220,9 @@ func runPrimeIdentityHook(t *testing.T, payload string) (int, string, string) {
 }
 
 // assertPrimeIdentityRefused checks that a hook context is the mismatch
-// notice for hookCwd and carries none of the identity's prompt.
+// notice for hookCwd and carries none of the identity's prompt. The notice
+// warns that later hooks may still deliver the identity's nudges and mail,
+// since only this hook checks the scope.
 func assertPrimeIdentityRefused(t *testing.T, code int, context, stderr, hookCwd string) {
 	t.Helper()
 	if code != 0 {
@@ -202,7 +234,7 @@ func assertPrimeIdentityRefused(t *testing.T, code int, context, stderr, hookCwd
 	if strings.Contains(context, "[prompt-city]") {
 		t.Fatalf("hook wrote %s's beacon for a cwd in another scope:\n%s", primeIdentityAgent, context)
 	}
-	for _, want := range []string{primeIdentityAgent, hookCwd, "identity mismatch"} {
+	for _, want := range []string{primeIdentityAgent, hookCwd, "identity mismatch", "may still deliver " + primeIdentityAgent + "'s queued nudges and mail", "should be stopped"} {
 		if !strings.Contains(context, want) {
 			t.Fatalf("hook context does not carry %q; want the identity-mismatch notice:\n%s", want, context)
 		}
@@ -234,16 +266,28 @@ func TestPrimeHookIdentityMismatchRefusesForeignRigCwd(t *testing.T) {
 // TestPrimeHookIdentityMismatchWithholdsSessionSideEffects covers AC-2: on the
 // AC-1 mismatch, neither a SessionStart nor an event-less hook writes the
 // provider key onto the identity's session bead, consumes its handoff mail or
-// starts its nudge poller.
+// starts its nudge poller. The same SessionStart hook from GC_DIR's own scope
+// then does all three, so the checks read where the hook writes.
 func TestPrimeHookIdentityMismatchWithholdsSessionSideEffects(t *testing.T) {
 	c := newPrimeIdentityCity(t, map[string]string{"alpha": "rigs/alpha", "bravo": "rigs/bravo"})
 	t.Setenv("GC_DIR", c.rigDirs["alpha"])
 	bravoCwd := c.mkdir(t, "rigs/bravo/work")
-	handoff, ok := createHandoffMail(c.store, c.store, events.Discard, c.sessionID, c.sessionID,
+	// The handoff goes where `gc handoff` puts it and the hook reads it: the
+	// mail-class store, addressed through the session-class store.
+	mailStore := openCityMailStoreForTest(t, c.cityDir)
+	handoff, ok := createHandoffMail(mailStore, c.sessions, events.Discard, c.sessionID, c.sessionID,
 		[]string{"context cycle", "continue the durable task"}, "context cycle",
 		[]string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel}, &bytes.Buffer{})
 	if !ok {
 		t.Fatal("createHandoffMail(auto) failed")
+	}
+	handoffState := func(label string) beads.Bead {
+		t.Helper()
+		b, err := mailStore.Get(handoff.ID)
+		if err != nil {
+			t.Fatalf("%s: Get(handoff): %v", label, err)
+		}
+		return b
 	}
 
 	for _, event := range []string{"SessionStart", ""} {
@@ -252,19 +296,29 @@ func TestPrimeHookIdentityMismatchWithholdsSessionSideEffects(t *testing.T) {
 		if strings.Contains(context, handoff.ID) {
 			t.Fatalf("event %q: hook injected %s's handoff %s:\n%s", event, primeIdentityAgent, handoff.ID, context)
 		}
-		if got := reloadSessionKey(t, c.cityDir, c.sessionID); got != "" {
+		if got := c.sessionKey(t); got != "" {
 			t.Fatalf("event %q: session_key = %q, want empty: the foreign session's provider key was written onto %s's bead", event, got, primeIdentityAgent)
 		}
-		b, err := c.store.Get(handoff.ID)
-		if err != nil {
-			t.Fatalf("event %q: Get(handoff): %v", event, err)
-		}
-		if b.Status != "open" || b.Metadata[mail.ReadMetadataKey] == "true" {
+		if b := handoffState("event " + event); b.Status != "open" || b.Metadata[mail.ReadMetadataKey] == "true" {
 			t.Fatalf("event %q: handoff status=%q read=%q, want open and unread", event, b.Status, b.Metadata[mail.ReadMetadataKey])
 		}
 		if n := c.pollers.count(); n != 0 {
 			t.Fatalf("event %q: started %d nudge pollers, want none", event, n)
 		}
+	}
+
+	code, context, stderr := runPrimeIdentityHook(t, primeIdentityHookPayload(t, "SessionStart", c.rigDirs["alpha"]))
+	if code != 0 || !strings.Contains(context, handoff.ID) {
+		t.Fatalf("exit=%d stderr=%q: the hook from GC_DIR's scope did not inject the handoff %s:\n%s", code, stderr, handoff.ID, context)
+	}
+	if got := c.sessionKey(t); got != "prov-b" {
+		t.Fatalf("hook from GC_DIR's scope: session_key = %q, want prov-b", got)
+	}
+	if b := handoffState("hook from GC_DIR's scope"); b.Status == "open" && b.Metadata[mail.ReadMetadataKey] != "true" {
+		t.Fatalf("hook from GC_DIR's scope left the handoff open and unread, want it consumed")
+	}
+	if n := c.pollers.count(); n == 0 {
+		t.Fatal("hook from GC_DIR's scope started no nudge poller")
 	}
 }
 
@@ -285,7 +339,7 @@ type primeIdentityOutcome struct {
 // records its outcome.
 func (c primeIdentityCity) runPrimeIdentityOutcome(t *testing.T, payload string) primeIdentityOutcome {
 	t.Helper()
-	if err := c.store.SetMetadata(c.sessionID, "session_key", ""); err != nil {
+	if err := c.sessions.SetMetadata(c.sessionID, "session_key", ""); err != nil {
 		t.Fatalf("clear session_key: %v", err)
 	}
 	c.pollers.mu.Lock()
@@ -298,7 +352,7 @@ func (c primeIdentityCity) runPrimeIdentityOutcome(t *testing.T, payload string)
 	return primeIdentityOutcome{
 		code:       code,
 		context:    primeIdentityBeaconTime.ReplaceAllString(context, " • <time>"),
-		sessionKey: reloadSessionKey(t, c.cityDir, c.sessionID),
+		sessionKey: c.sessionKey(t),
 		pollers:    c.pollers.count(),
 	}
 }
