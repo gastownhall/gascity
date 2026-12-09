@@ -3323,8 +3323,10 @@ Close stale delivered nudge beads and read mail beads.
 Nudge beads that are past --nudge-ttl and not in the live nudge queue are
 closed. Read mail beads past --mail-ttl are closed. Closing unread mail is
 opt-in: when --unread-mail-ttl (or [mail] unread_retention_ttl) is set, unread
-mail beads past it are also closed, so mail nobody ever reads ages out instead
-of accumulating forever. A budget cap of 50 closes
+mail beads past it are also closed, so mail nobody ever reads stops showing as
+open. Closing is not deleting: a swept bead stays in the store, addressable by
+ID, until a purge reclaims it (the reaper order's closed-wisp purge on bd 1.3.1
+or newer; the opt-in wisp GC mail arm also reclaims read mail). A budget cap of 50 closes
 per invocation prevents runaway sweeps under load.
 
 Use --dry-run to log what would be closed without making any changes.
@@ -3337,10 +3339,10 @@ gc order sweep-nudge-mail [flags]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--dry-run` | bool |  | log what would be closed; make no changes |
-| `--mail-ttl` | duration | `1h0m0s` | min age before a read mail bead is GC'd; 0 disables the mail-close phase (default: cfg.Mail.RetentionTTL when set, else 1h0m0s) |
+| `--mail-ttl` | duration | `1h0m0s` | min age before a read mail bead is closed; 0 disables the mail-close phase (default: cfg.Mail.RetentionTTL when set, else 1h0m0s) |
 | `--nudge-ttl` | duration | `10m0s` | min age before a delivered nudge bead is GC'd |
 | `--quiet` | bool |  | suppress success output |
-| `--unread-mail-ttl` | duration | `0s` | min age before an unread mail bead is GC'd; 0 disables (default: cfg.Mail.UnreadRetentionTTL when set, else disabled) |
+| `--unread-mail-ttl` | duration | `0s` | min age before an unread mail bead is closed; 0 disables (default: cfg.Mail.UnreadRetentionTTL when set, else disabled) |
 
 ## gc order sweep-tracking
 
@@ -3351,10 +3353,21 @@ older than --stale-after so a fresh in-flight order is not interrupted.
 Closed order-tracking history is deleted after
 [beads.policies.order_tracking].delete_after_close, defaulting to 7d, while
 always retaining at least the latest 10 closed tracking beads per order.
-The manual command runs to completion; controller startup and watchdog sweeps
-use bounded cleanup to avoid spending an unbounded tick on stale work.
---max-delete caps how many closed tracking beads one run deletes; the run then
-exits 0 and the next run continues with what is left. The cap counts
+Expired history is deleted a chunk at a time as it clears its checks, so a
+run cut off part way keeps what it already deleted. Without --check-budget
+the command runs to completion; controller startup and watchdog sweeps use
+bounded cleanup to avoid spending an unbounded tick on stale work.
+
+--check-budget bounds how long the retention checks run, for a run that has
+to end inside a timeout; the packaged order-tracking-sweep order sets it.
+Once the budget is spent the command stops checking, deletes what already
+cleared, names on stderr each store it did not finish, and exits 0. Run as
+an exec order, it also declares the run partial (GC_ORDER_OUTCOME_FILE), so
+the run is recorded as order.skipped with outcome partial rather than as a
+plain success. The rest of the backlog waits for the next run.
+
+--max-delete caps how many closed tracking beads one run deletes; the run
+then exits 0 and the next run continues with what is left. The cap counts
 deletions only; it does not bound how long a run takes.
 
 Use --include-wisps for operator recovery of abandoned order-run wisp
@@ -3373,6 +3386,7 @@ gc order sweep-tracking [order ...] [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--check-budget` | duration | `0s` | stop the retention checks after this long and report the run as partial (0 = no limit) |
 | `--confirm` | bool |  | confirm bulk deletion when eligible count &gt; GC_BULK_DELETE_CONFIRM_THRESHOLD (default 20) |
 | `--dry-run` | bool |  | report stale order-tracking and order wisp beads without closing them |
 | `--include-wisps` | bool |  | also close stale order-run wisp subtrees with open descendants |

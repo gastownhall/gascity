@@ -243,8 +243,10 @@ type multiLaneWorkflow struct {
 	Jobs        map[string]multiLaneJob
 }
 
-// gascityRequiredChecks: the main ruleset's and branch protection's required
-// check names (2026-10-06). Two jobs with one of these names would let
+// gascityRequiredChecks: the required check names of main's classic branch
+// protection. They are a subset of ciUnionRequiredChecks
+// (ci_required_checks_union_test.go), which adds the storeclass gate that
+// ruleset 14017226 requires. Two jobs with one of these names would let
 // either satisfy it.
 var gascityRequiredChecks = []string{
 	"Check",
