@@ -100,6 +100,10 @@ type githubRunEvaluationResult struct {
 }
 
 func doGitHubRunsEvaluate(opts githubRunsEvaluateOptions, stdout, stderr io.Writer) int {
+	if opts.timeout <= 0 {
+		fmt.Fprintf(stderr, "gc github runs evaluate: --timeout must be greater than zero, got %s\n", opts.timeout) //nolint:errcheck // best-effort stderr
+		return 1
+	}
 	cityPath, err := resolveCity()
 	if err != nil {
 		fmt.Fprintf(stderr, "gc github runs evaluate: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -278,7 +282,8 @@ func firstOpenRedStreakEpisode(candidates []beads.Bead) *beads.Bead {
 // redstreak.recovery_seen_at is included only when this evaluation observed
 // at least one consecutive success, so a red-only mutation leaves any prior
 // recovery timestamp untouched (metadata writes merge key-by-key rather than
-// replacing the map).
+// replacing the map). The first-run keys are written only when the evaluation
+// has a red streak, so a recovery evaluation adds none.
 func redStreakMetadata(monitor config.GitHubRunMonitor, eval redstreak.Evaluation) map[string]string {
 	metadata := map[string]string{
 		"redstreak.monitor":              monitor.Name,
@@ -288,8 +293,10 @@ func redStreakMetadata(monitor config.GitHubRunMonitor, eval redstreak.Evaluatio
 		"redstreak.aggregate_conclusion": eval.AggregateConclusion,
 		"redstreak.recovery_ready":       strconv.FormatBool(eval.ConsecutiveSuccesses >= monitor.ThresholdOrDefault()),
 		"redstreak.data_contract_error":  strconv.FormatBool(eval.DataContractError),
-		"redstreak.first_run_id":         strconv.FormatInt(eval.FirstRunID, 10),
-		"redstreak.first_run_url":        eval.FirstRunURL,
+	}
+	if eval.FirstRunID != 0 {
+		metadata["redstreak.first_run_id"] = strconv.FormatInt(eval.FirstRunID, 10)
+		metadata["redstreak.first_run_url"] = eval.FirstRunURL
 	}
 	if eval.ConsecutiveSuccesses > 0 {
 		metadata["redstreak.recovery_seen_at"] = eval.EvaluatedAt.Format(time.RFC3339)
@@ -303,7 +310,10 @@ func redStreakMetadata(monitor config.GitHubRunMonitor, eval redstreak.Evaluatio
 func createRedStreakEpisode(store beads.WorkStore, monitor config.GitHubRunMonitor, eval redstreak.Evaluation) (beads.Bead, error) {
 	metadata := redStreakMetadata(monitor, eval)
 	metadata[beadmeta.RoutedToMetadataKey] = monitor.Route
-	priority := redStreakPriorityValue(monitor.PriorityOrDefault())
+	priority, err := config.ParseGitHubRunMonitorPriority(monitor.PriorityOrDefault())
+	if err != nil {
+		return beads.Bead{}, fmt.Errorf("github.run_monitor %q: %w", monitor.Name, err)
+	}
 	return store.Create(beads.Bead{
 		Title:       redStreakEpisodeTitle(monitor),
 		Type:        "task",
@@ -315,25 +325,31 @@ func createRedStreakEpisode(store beads.WorkStore, monitor config.GitHubRunMonit
 }
 
 // updateRedStreakEpisode advances an existing episode bead to a monitor's
-// latest evaluation.
+// latest evaluation. The episode describes one incident, so facts recorded
+// when it opened are kept: the first run stays the incident's first red run
+// even after that run slides out of the observed window, and a recovery
+// evaluation, which sees no failures, leaves the streak length it recorded.
 func updateRedStreakEpisode(store beads.WorkStore, existing beads.Bead, monitor config.GitHubRunMonitor, eval redstreak.Evaluation) error {
 	metadata := redStreakMetadata(monitor, eval)
+	if first := existing.Metadata["redstreak.first_run_id"]; first != "" && first != "0" {
+		delete(metadata, "redstreak.first_run_id")
+		delete(metadata, "redstreak.first_run_url")
+		if id, err := strconv.ParseInt(first, 10, 64); err == nil {
+			eval.FirstRunID = id
+			eval.FirstRunURL = existing.Metadata["redstreak.first_run_url"]
+		}
+	}
+	if eval.ConsecutiveFailures == 0 {
+		delete(metadata, "redstreak.consecutive_count")
+		if count, err := strconv.Atoi(existing.Metadata["redstreak.consecutive_count"]); err == nil {
+			eval.ConsecutiveFailures = count
+		}
+	}
 	desc := redStreakEpisodeDescription(monitor, eval)
 	return store.Update(existing.ID, beads.UpdateOpts{
 		Metadata:    metadata,
 		Description: &desc,
 	})
-}
-
-// redStreakPriorityValue converts a "P<n>" priority label to bd's priority
-// int. An unparseable label defaults to P2.
-func redStreakPriorityValue(priority string) int {
-	trimmed := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(priority)), "P")
-	value, err := strconv.Atoi(trimmed)
-	if err != nil {
-		return 2
-	}
-	return value
 }
 
 func redStreakEpisodeTitle(monitor config.GitHubRunMonitor) string {
@@ -342,8 +358,13 @@ func redStreakEpisodeTitle(monitor config.GitHubRunMonitor) string {
 
 func redStreakEpisodeDescription(monitor config.GitHubRunMonitor, eval redstreak.Evaluation) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "GitHub Actions red-streak monitor %q observed %d consecutive failing run(s) of %q.\n\n",
-		monitor.Name, eval.ConsecutiveFailures, monitor.AggregateJob)
+	if eval.ConsecutiveFailures > 0 {
+		fmt.Fprintf(&b, "GitHub Actions red-streak monitor %q observed %d consecutive failing run(s) of %q.\n\n",
+			monitor.Name, eval.ConsecutiveFailures, monitor.AggregateJob)
+	} else {
+		fmt.Fprintf(&b, "GitHub Actions red-streak monitor %q watches the aggregate job %q.\n\n",
+			monitor.Name, monitor.AggregateJob)
+	}
 	fmt.Fprintf(&b, "Repository: %s/%s\n", monitor.Owner, monitor.Repo)
 	fmt.Fprintf(&b, "Workflow: %s\n", monitor.WorkflowFile)
 	if eval.LatestRunURL != "" {

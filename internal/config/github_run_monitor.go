@@ -64,6 +64,17 @@ func (m GitHubRunMonitor) PriorityOrDefault() string {
 	return defaultGitHubRunMonitorPriority
 }
 
+// ParseGitHubRunMonitorPriority converts a "P0".."P4" priority label to the
+// bead priority it names. The label is trimmed and case-insensitive; any
+// other value is an error rather than a silently substituted priority.
+func ParseGitHubRunMonitorPriority(label string) (int, error) {
+	trimmed := strings.ToUpper(strings.TrimSpace(label))
+	if len(trimmed) == 2 && trimmed[0] == 'P' && trimmed[1] >= '0' && trimmed[1] <= '4' {
+		return int(trimmed[1] - '0'), nil
+	}
+	return 0, fmt.Errorf("priority %q must be one of P0, P1, P2, P3, P4", label)
+}
+
 // EventOrDefault returns the configured trigger event to filter runs by, or
 // the default when unset.
 func (m GitHubRunMonitor) EventOrDefault() string {
@@ -122,6 +133,11 @@ func ValidateGitHubRunMonitors(cfg *City) error {
 		}
 		if monitor.Threshold < 0 {
 			return fmt.Errorf("%s %q: threshold must be at least 1", ctx, name)
+		}
+		if strings.TrimSpace(monitor.Priority) != "" {
+			if _, err := ParseGitHubRunMonitorPriority(monitor.Priority); err != nil {
+				return fmt.Errorf("%s %q: %w", ctx, name, err)
+			}
 		}
 		rig := strings.TrimSpace(monitor.Rig)
 		if rig == "" {

@@ -11,6 +11,7 @@ import (
 type Run struct {
 	ID         int64
 	Event      string
+	Status     string
 	Conclusion string
 	StartedAt  time.Time
 	URL        string

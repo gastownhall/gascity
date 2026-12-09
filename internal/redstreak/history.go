@@ -13,7 +13,9 @@ import (
 //
 // Runs are first filtered to the monitor's trigger event and activation
 // boundary, then walked newest-to-oldest counting the consecutive run of
-// matching aggregate-job conclusions. The activation boundary is applied
+// matching aggregate-job conclusions. FirstRunID and FirstRunURL name the
+// oldest run of that red streak, and stay zero when the latest run is not
+// red. The activation boundary is applied
 // before the aggregate-job data contract is resolved, so pre-enrollment
 // runs can never trip a data-contract error even if they carry no job data.
 func EvaluateHistory(monitor config.GitHubRunMonitor, runs []ObservedRun) (Evaluation, error) {
@@ -43,8 +45,6 @@ func EvaluateHistory(monitor config.GitHubRunMonitor, runs []ObservedRun) (Evalu
 	}
 	eval.LatestRunID = filtered[0].ID
 	eval.LatestRunURL = filtered[0].URL
-	eval.FirstRunID = filtered[len(filtered)-1].ID
-	eval.FirstRunURL = filtered[len(filtered)-1].URL
 
 	for idx, run := range filtered {
 		conclusion, matches := resolveAggregateConclusion(monitor.AggregateJob, run.Jobs)
@@ -69,6 +69,7 @@ func EvaluateHistory(monitor config.GitHubRunMonitor, runs []ObservedRun) (Evalu
 			// and successes are mutually exclusive.
 			if eval.ConsecutiveSuccesses == 0 {
 				eval.ConsecutiveFailures++
+				eval.FirstRunID, eval.FirstRunURL = run.ID, run.URL
 			}
 			return eval, &DataContractError{RunID: run.ID, AggregateJob: monitor.AggregateJob, Matches: matches}
 		}
@@ -76,6 +77,7 @@ func EvaluateHistory(monitor config.GitHubRunMonitor, runs []ObservedRun) (Evalu
 			break
 		}
 		eval.ConsecutiveFailures++
+		eval.FirstRunID, eval.FirstRunURL = run.ID, run.URL
 	}
 	return eval, nil
 }
