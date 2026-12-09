@@ -20,7 +20,10 @@ import (
 
 // Verbatim bd refusals (beads v1.4.0-rc.4 internal/storage/schema/schema.go
 // SchemaBehindError, internal/storage/schema/migrate_consent.go, and v1.3.4
-// SchemaSkewError), as gc's bd runner reports them.
+// SchemaSkewError), as gc's bd runner reports them. bd 1.3.x refuses a store
+// ahead of it only on the direct and embedded paths (cmd/bd/direct_mode.go
+// wraps the refusal as "failed to open database"); its proxied open never
+// checks.
 const (
 	bd14PlainRefusal   = "schema version mismatch: database is at v66, binary expects v74; bd does not migrate a database without explicit consent — run `bd migrate schema` in that workspace to migrate, keep using a bd release that matches schema v66, or set BD_IGNORE_SCHEMA_SKEW=1 to open it anyway (queries that need what the pending migrations add still fail)"
 	bd14RemoteRefusal  = "schema version mismatch: database is at v66, binary expects v74; bd does not migrate a database without explicit consent — this proxied-server workspace's database syncs with a Dolt remote, so the bare `bd migrate schema` refuses here: run `bd migrate schema --force` on ONE clone of that remote only, keep using a bd release that matches schema v66, or set BD_IGNORE_SCHEMA_SKEW=1 to open it anyway (queries that need what the pending migrations add still fail)"
@@ -29,6 +32,8 @@ const (
 	bd14ServerRead     = "bd count --json: exit status 1: Error: failed to open database: " + bd14PlainRefusal
 	bd14EmbeddedJSON   = `exit status 1: {"error": "database schema is at v66; this bd requires v74 (8 pending migration(s)), and bd no longer migrates a database without explicit consent", "migrate_consent": {}}`
 	bd14EmbeddedHuman  = "exit status 1: This database is at schema v66; this bd release uses schema v74.\nbd no longer upgrades a database automatically (see the release notes)."
+	bd13CountAhead     = "bd count --json: exit status 1: Error: failed to open database: schema version mismatch: database is at v74, binary knows up to v66 (8 migrations ahead)"
+	bd13ReadOnlyBehind = "bd count --json: exit status 1: Error: schema version mismatch: database is at v60, binary expects v66, and the read-only open cannot migrate it; run any bd write command in that workspace to migrate, or set BD_IGNORE_SCHEMA_SKEW=1 to read anyway (queries touching newer schema may fail)"
 	bd13AheadRefusal   = `init: beads lifecycle: init city beads: bd list: exit status 1: { "error": "schema version mismatch: database is at v74, binary knows up to v66 (8 migrations ahead)", "schema_skew": {"current_version":74,"delta":8,"required_version":66}, "schema_version": 1 }`
 )
 
@@ -104,6 +109,9 @@ func stubSchemaProbe(t *testing.T, bdLine string, viaGC map[string]bool, replies
 	oldBackup := schemaScopeBackup
 	schemaScopeBackup = func(string, *config.City, schemaProbeScope) scopeBackup { return scopeBackup{} }
 	t.Cleanup(func() { schemaScopeBackup = oldBackup })
+	oldProxied := schemaScopeProxied
+	schemaScopeProxied = func(string, string) bool { return false }
+	t.Cleanup(func() { schemaScopeProxied = oldProxied })
 	census := &probeCensus{}
 	oldRunner := schemaProbeRunner
 	schemaProbeRunner = func(_ string, _ *config.City, _ schemaProbeScope, noRecovery bool) beads.CommandRunner {
@@ -211,31 +219,144 @@ func TestProbeCitySchemaStatesListsCityAndEveryRig(t *testing.T) {
 	}
 }
 
-func TestProbeCitySchemaStatesSkipsBd13(t *testing.T) {
-	census := stubSchemaProbe(t, "bd version 1.3.4 (x)", nil, map[string]string{"/srv/city": bd14ProxiedRead})
+// A store already migrated to the bd 1.4 schema while a bd 1.3.x is on PATH
+// (owner scenario D4) is detected on bd 1.3 cities too: one read per scope,
+// which bd 1.3.x refuses with its "knows up to" skew error. A store bd 1.3
+// can read is current; anything else it says is not a reason to refuse a
+// start (a bd 1.3 behind-schema read refusal is fixed by the start's own
+// writes), so only "ahead" blocks.
+func TestProbeCitySchemaStatesBd13DetectsAStoreAhead(t *testing.T) {
+	census := stubSchemaProbe(t, "bd version 1.3.4 (Build: release/1.3.4@1a2b3c)", nil, map[string]string{
+		"/srv/city":          bd13CountAhead,
+		"/srv/rigs/frontend": bd13ReadOnlyBehind,
+	})
 	res := probeCitySchemaStates("/srv/city", twoRigCity(), schemaProbeOptions{})
-	if res.Probed || len(res.Scopes) != 0 {
-		t.Fatalf("probe = %+v, want no probe under bd 1.3", res)
+	if !res.Probed || !res.AheadOnly || res.BDVersion != "1.3.4" {
+		t.Fatalf("probe = %+v, want an ahead-only probe under bd 1.3.4", res)
 	}
-	if calls := census.all(); len(calls) != 0 {
-		t.Fatalf("bd 1.3 city ran %q, want no bd call", calls)
+	var states []string
+	for _, s := range res.Scopes {
+		states = append(states, s.Label()+"="+string(s.State))
+	}
+	if got := strings.Join(states, ","); got != "city=ahead,frontend=unknown,backend=current" {
+		t.Fatalf("states = %s", got)
+	}
+	if c := res.Scopes[0]; c.DBMain != 74 || c.BinaryMain != 66 {
+		t.Fatalf("city = %+v, want v74 vs v66", c)
+	}
+	if b := res.blocking(); len(b) != 1 || b[0].Label() != "city" {
+		t.Fatalf("blocking = %+v, want only the city (ahead)", b)
+	}
+	calls := census.all()
+	if len(calls) != 3 {
+		t.Fatalf("bd calls = %q, want one read per scope", calls)
+	}
+	for _, c := range calls {
+		if !strings.HasSuffix(c, ": bd count --json") {
+			t.Errorf("probe ran %q, want only `bd count --json`", c)
+		}
+	}
+}
+
+// bd 1.3.x opens a proxied store (the gc init default) without checking its
+// schema, so it reads and writes one that bd 1.4 migrated, and a `bd count`
+// that succeeds there proves nothing. Under bd 1.3.x the probe does not read a
+// proxied scope at all and reports it as not checked, running or not, and
+// doctor's OK then speaks only for the stores bd 1.3.x does check. Under bd
+// 1.4 the same proxied scopes are read: bd 1.4 refuses a proxied store still
+// at the bd 1.3 schema.
+func TestProbeCitySchemaStatesBd13DoesNotCheckAProxiedStore(t *testing.T) {
+	proxied := map[string]bool{"/srv/city": true, "/srv/rigs/frontend": true}
+	stubProxied := func() {
+		old := schemaScopeProxied
+		schemaScopeProxied = func(_, root string) bool { return proxied[root] }
+		t.Cleanup(func() { schemaScopeProxied = old })
+	}
+	census := stubSchemaProbe(t, "bd version 1.3.4 (Build: release/1.3.4@1a2b3c)", nil, nil)
+	stubProxied()
+
+	res := probeCitySchemaStates("/srv/city", twoRigCity(), schemaProbeOptions{})
+	var states []string
+	for _, s := range res.Scopes {
+		states = append(states, s.Label()+"="+string(s.State))
+	}
+	if got := strings.Join(states, ","); got != "city=not_checked,frontend=not_checked,backend=current" {
+		t.Fatalf("states = %s, want the proxied city and rig not checked", got)
+	}
+	for _, s := range res.Scopes[:2] {
+		if s.Detail != bd13ProxiedNotCheckedMessage {
+			t.Fatalf("%s detail = %q, want %q", s.Label(), s.Detail, bd13ProxiedNotCheckedMessage)
+		}
+	}
+	if calls := census.all(); len(calls) != 1 || calls[0] != "/srv/rigs/backend: bd count --json" {
+		t.Fatalf("bd calls = %q, want only the direct backend rig read", calls)
+	}
+
+	// gc doctor, through its real never-start probe on a running city: the
+	// running proxied stores are still not read, and the OK names them.
+	census = stubSchemaProbe(t, "bd version 1.3.4 (Build: release/1.3.4@1a2b3c)", nil, nil)
+	stubProxied()
+	oldStopped := doctorProxiedStoreNotRunning
+	doctorProxiedStoreNotRunning = func(string) bool { return false }
+	t.Cleanup(func() { doctorProxiedStoreNotRunning = oldStopped })
+	check := newBeadsSchemaMigrationDoctorCheck("/srv/city", twoRigCity(), nil, newDoctorStoreGate(true)).Run(&doctor.CheckContext{})
+	if check.Status != doctor.StatusOK {
+		t.Fatalf("doctor = %+v, want OK", check)
+	}
+	for _, want := range []string{"bd 1.3.4: no checked beads store is ahead of it", "city, rig frontend: " + bd13ProxiedNotCheckedMessage} {
+		if !strings.Contains(check.Message, want) {
+			t.Fatalf("doctor message %q missing %q", check.Message, want)
+		}
+	}
+	if calls := census.all(); len(calls) != 1 || calls[0] != "/srv/rigs/backend: bd count --json" {
+		t.Fatalf("doctor read %q, want only the direct backend rig", calls)
+	}
+
+	// bd 1.4 reads every proxied scope.
+	census = stubSchemaProbe(t, "bd version 1.4.0 (x)", nil, map[string]string{"/srv/city": bd14ProxiedRead})
+	stubProxied()
+	res = probeCitySchemaStates("/srv/city", twoRigCity(), schemaProbeOptions{})
+	if b := res.blocking(); len(b) != 1 || b[0].Label() != "city" || b[0].State != schemaPending {
+		t.Fatalf("bd 1.4: blocking = %+v, want the proxied city pending", b)
+	}
+	if got := len(census.all()); got != 3 {
+		t.Fatalf("bd 1.4: %d reads, want one per scope", got)
+	}
+}
+
+// Outside the supported bd range (WI-1 refuses those) and with an unreadable
+// bd version, the probe runs no bd at all.
+func TestProbeCitySchemaStatesOutOfRangeBdRunsNoBd(t *testing.T) {
+	for _, line := range []string{"bd version 1.2.2 (x)", "bd version 1.5.0 (x)", "bd version dev"} {
+		census := stubSchemaProbe(t, line, nil, map[string]string{"/srv/city": bd13CountAhead})
+		res := probeCitySchemaStates("/srv/city", twoRigCity(), schemaProbeOptions{})
+		if res.Probed || len(res.Scopes) != 0 {
+			t.Fatalf("%s: probe = %+v, want no probe", line, res)
+		}
+		if calls := census.all(); len(calls) != 0 {
+			t.Fatalf("%s: ran %q, want no bd call", line, calls)
+		}
 	}
 }
 
 // The probe gate judges the bd the stores run, which every scope's runner
-// takes from the city's pin: a city that pins bd 1.4 is probed with bd 1.3 on
-// PATH, and a city that pins bd 1.3 is not probed with bd 1.4 on PATH. The
-// steps for a pinned city run its pin: `cd` does not apply the city's
-// workspace.env, so a bare bd would be the bd 1.3 on the operator's PATH,
-// which cannot migrate the store.
+// takes from the city's pin: a city that pins bd 1.4 gets the full probe with
+// bd 1.3 or 1.5 on PATH, a city that pins bd 1.3 gets the ahead-only probe
+// (D4) with bd 1.4 on PATH, and a city that pins a bd outside the range runs
+// no bd read with a supported bd on PATH. The steps for a pinned city run its
+// pin: `cd` does not apply the city's workspace.env, so a bare bd would be the
+// bd 1.3 on the operator's PATH, which cannot migrate the store.
 func TestProbeCitySchemaStatesFollowsThePinnedBD(t *testing.T) {
 	for _, tt := range []struct {
 		name, pathLine, pinLine string
 		wantProbed              bool
+		wantAheadOnly           bool
 		wantVersion             string
 	}{
 		{name: "pinned 1.4, bd 1.3 on PATH", pathLine: "bd version 1.3.4", pinLine: "bd version 1.4.0", wantProbed: true, wantVersion: "1.4.0"},
-		{name: "pinned 1.3, bd 1.4 on PATH", pathLine: "bd version 1.4.0", pinLine: "bd version 1.3.4", wantVersion: "1.3.4"},
+		{name: "pinned 1.3, bd 1.4 on PATH", pathLine: "bd version 1.4.0", pinLine: "bd version 1.3.4", wantProbed: true, wantAheadOnly: true, wantVersion: "1.3.4"},
+		{name: "pinned 1.4, bd 1.5 on PATH", pathLine: "bd version 1.5.0", pinLine: "bd version 1.4.0", wantProbed: true, wantVersion: "1.4.0"},
+		{name: "pinned 1.5, bd 1.4 on PATH", pathLine: "bd version 1.4.0", pinLine: "bd version 1.5.0", wantVersion: "1.5.0"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			p := stubBDPair(t, tt.pathLine, tt.pinLine)
@@ -244,13 +365,13 @@ func TestProbeCitySchemaStatesFollowsThePinnedBD(t *testing.T) {
 			census := stubSchemaProbe(t, "", nil, map[string]string{city: bd14ProxiedRead})
 			schemaProbeBDVersion = gate
 			res := probeCitySchemaStates(city, &config.City{}, schemaProbeOptions{})
-			if res.Probed != tt.wantProbed || res.BDVersion != tt.wantVersion {
-				t.Fatalf("probe = %+v, want probed=%v judging the pinned bd %s", res, tt.wantProbed, tt.wantVersion)
+			if res.Probed != tt.wantProbed || res.AheadOnly != tt.wantAheadOnly || res.BDVersion != tt.wantVersion {
+				t.Fatalf("probe = %+v, want probed=%v (ahead-only %v) judging the pinned bd %s", res, tt.wantProbed, tt.wantAheadOnly, tt.wantVersion)
 			}
 			if calls := census.all(); (len(calls) > 0) != tt.wantProbed {
 				t.Fatalf("probe ran %q, want bd reads only when probed", calls)
 			}
-			if !tt.wantProbed {
+			if !tt.wantProbed || tt.wantAheadOnly {
 				return
 			}
 
@@ -277,6 +398,26 @@ func TestProbeCitySchemaStatesFollowsThePinnedBD(t *testing.T) {
 				t.Fatalf("doctor scopes = %+v, want the city's command %q", rep.Scopes, wantCommand)
 			}
 		})
+	}
+}
+
+// D4 under a pin: a city pinned to bd 1.3.4 whose store bd 1.4 migrated, with
+// bd 1.4 first on PATH. The probe judges the city's bd, finds the store ahead
+// of it, and the guidance names that bd, not the one on PATH.
+func TestProbeCitySchemaStatesFindsAStoreAheadOfThePinnedBd13(t *testing.T) {
+	p := stubBDPair(t, "bd version 1.4.0", "bd version 1.3.4")
+	cityPath := p.pinnedCity(t)
+	gate := schemaProbeBDVersion
+	stubSchemaProbe(t, "", nil, map[string]string{cityPath: bd13CountAhead})
+	schemaProbeBDVersion = gate
+
+	res := probeCitySchemaStates(cityPath, &config.City{}, schemaProbeOptions{})
+	if !res.AheadOnly || len(res.Scopes) != 1 || res.Scopes[0].State != schemaAhead {
+		t.Fatalf("probe = %+v, want the city's store ahead of the pinned bd 1.3.4", res)
+	}
+	text := migrationGuidanceText(cityPath, res.BDVersion, res.Scopes)
+	if !strings.Contains(text, "schema v74, bd 1.3.4 knows up to v66") || strings.Contains(text, "1.4.0") {
+		t.Fatalf("guidance must name the pinned bd 1.3.4, not the bd 1.4.0 on PATH:\n%s", text)
 	}
 }
 
@@ -590,22 +731,106 @@ func TestRenderMigrationGuidanceAheadNamesThePinnedBD(t *testing.T) {
 	ahead := migrationGuidanceText("/srv/city", "1.4.0", []scopeSchemaState{
 		{Kind: "city", Root: "/srv/city", State: schemaAhead, DBMain: 80, BinaryMain: 74, BDBinary: pin},
 	})
-	if want := "newer schema than bd 1.4.0 (the city's pinned " + pin + ") knows:"; !strings.Contains(ahead, want) {
+	if want := "newer schema than bd 1.4.0 (the city's pinned " + pin + ") knows,"; !strings.Contains(ahead, want) {
 		t.Errorf("ahead guidance missing %q:\n%s", want, ahead)
 	}
 }
 
 func TestRenderMigrationGuidanceAhead(t *testing.T) {
-	text := migrationGuidanceText("/srv/city", "1.3.4", []scopeSchemaState{
-		{Kind: "city", Root: "/srv/city", State: schemaAhead, DBMain: 74, BinaryMain: 66},
-	})
-	for _, want := range []string{"city  /srv/city   schema v74, bd knows up to v66", "The store needs bd >= 1.4"} {
+	text := migrationGuidanceText("/srv/city", "1.3.4", aheadCityProbe("/srv/city").Scopes)
+	for _, want := range []string{
+		"city  /srv/city   schema v74, bd 1.3.4 knows up to v66",
+		"rig gaterig  /srv/gaterig   schema v74, bd 1.3.4 knows up to v66",
+		storeAheadRemedy,
+	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("guidance missing %q:\n%s", want, text)
 		}
 	}
+	if storeAheadRemedy != "store needs bd >= 1.4; install bd 1.4.x (and Dolt >= 2.6.0) — gc 1.5.2 supports migrated stores" {
+		t.Fatalf("storeAheadRemedy = %q: the release notes and the bridge gate quote it", storeAheadRemedy)
+	}
 	if strings.Contains(text, "migrate schema") {
 		t.Fatalf("ahead guidance must not tell the operator to migrate:\n%s", text)
+	}
+}
+
+func aheadCityProbe(cityPath string) schemaProbeResult {
+	return schemaProbeResult{BDVersion: "1.3.4", Probed: true, AheadOnly: true, Scopes: []scopeSchemaState{
+		{Kind: "city", Root: cityPath, CityPath: cityPath, State: schemaAhead, DBMain: 74, BinaryMain: 66},
+		{Kind: "rig", Name: "gaterig", Root: "/srv/gaterig", CityPath: cityPath, State: schemaAhead, DBMain: 74, BinaryMain: 66},
+		{Kind: "rig", Name: "docs", Root: "/srv/docs", CityPath: cityPath, State: schemaCurrent},
+	}}
+}
+
+// D4: gc start refuses a city whose stores are ahead of the bd on PATH, with
+// guidance naming each ahead scope, before the city is registered.
+func TestRefuseStartForStoreAhead(t *testing.T) {
+	stubStartSchemaProbe(t, aheadCityProbe("/srv/city"))
+	var stderr bytes.Buffer
+	if !refuseStartForPendingMigration("/srv/city", &stderr, false) {
+		t.Fatal("a store ahead of bd must refuse the start")
+	}
+	text := stderr.String()
+	for _, want := range []string{
+		"city  /srv/city   schema v74",
+		"rig gaterig  /srv/gaterig   schema v74",
+		storeAheadRemedy,
+		"gc start: refusing to start",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("stderr missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "docs") {
+		t.Fatalf("a current scope must not be listed:\n%s", text)
+	}
+}
+
+func TestDoStartRefusesStoreAheadBeforeSupervisorRegistration(t *testing.T) {
+	clearInheritedBeadsEnv(t)
+	configureIsolatedRuntimeEnv(t)
+	t.Setenv("GC_BEADS", "")
+	t.Setenv("GC_DOLT", "")
+	stubInitDependencyChecks(t)
+	stubInitDoltAuthorIdentity(t, map[string]string{"user.name": "Gate", "user.email": "gate@example.com"})
+	cityPath := writeBootstrappedManagedBdCity(t)
+	stubStartSchemaProbe(t, aheadCityProbe(cityPath))
+
+	calledRegister := false
+	oldRegister := registerCityWithSupervisorTestHook
+	registerCityWithSupervisorTestHook = func(_ string, _ string, _ io.Writer, _ io.Writer) (bool, int) {
+		calledRegister = true
+		return true, 0
+	}
+	t.Cleanup(func() { registerCityWithSupervisorTestHook = oldRegister })
+
+	var stdout, stderr bytes.Buffer
+	if code := doStart([]string{cityPath}, false, &stdout, &stderr); code != 1 {
+		t.Fatalf("doStart code = %d, want 1; stderr=%q", code, stderr.String())
+	}
+	if calledRegister {
+		t.Fatal("a city with a store ahead of bd must not be registered with the supervisor")
+	}
+	if !strings.Contains(stderr.String(), storeAheadRemedy) || !strings.Contains(stderr.String(), "rig gaterig") {
+		t.Fatalf("stderr missing the per-scope ahead guidance:\n%s", stderr.String())
+	}
+}
+
+func TestBeadsSchemaMigrationDoctorReportAhead(t *testing.T) {
+	rep := beadsSchemaMigrationReport("/srv/city", aheadCityProbe("/srv/city"))
+	if !rep.AheadOnly {
+		t.Fatalf("report must carry the ahead-only probe: %+v", rep)
+	}
+	res := doctor.NewBeadsSchemaMigrationCheck(func() (doctor.BeadsSchemaMigrationReport, error) { return rep, nil }).Run(&doctor.CheckContext{})
+	if res.Status != doctor.StatusError {
+		t.Fatalf("status = %v, want error: %+v", res.Status, res)
+	}
+	if !strings.Contains(res.Message, "city, rig gaterig") || !strings.Contains(res.Message, "needs bd >= 1.4") {
+		t.Fatalf("message must name every ahead scope: %q", res.Message)
+	}
+	if !strings.Contains(res.FixHint, storeAheadRemedy) {
+		t.Fatalf("fix hint = %q, want the ahead remedy", res.FixHint)
 	}
 }
 
@@ -905,6 +1130,184 @@ func TestRecordMigrationPendingEventNamesTheCityPinnedBd(t *testing.T) {
 	}
 	if want := shellQuoteIfNeeded(pin) + " migrate schema"; payload.Command != want {
 		t.Fatalf("payload command = %q, want %q", payload.Command, want)
+	}
+}
+
+// stubSchemaProbeLockWitness wraps the probe runner so each read records
+// whether the city's controller lock was held at that moment.
+func stubSchemaProbeLockWitness(t *testing.T, cityPath string) func() []bool {
+	t.Helper()
+	stubbed := schemaProbeRunner
+	var mu sync.Mutex
+	var held []bool
+	schemaProbeRunner = func(c string, cfg *config.City, scope schemaProbeScope, noRecovery bool) beads.CommandRunner {
+		run := stubbed(c, cfg, scope, noRecovery)
+		return func(dir, name string, args ...string) ([]byte, error) {
+			locked := doctor.IsControllerRunning(cityPath)
+			mu.Lock()
+			held = append(held, locked)
+			mu.Unlock()
+			return run(dir, name, args...)
+		}
+	}
+	t.Cleanup(func() { schemaProbeRunner = stubbed })
+	return func() []bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]bool(nil), held...)
+	}
+}
+
+// holdControllerLock takes the city's controller lock for the rest of the
+// test, as a running controller or a gc stop retiring the stores holds it.
+func holdControllerLock(t *testing.T, cityPath string) {
+	t.Helper()
+	lock, err := acquireControllerLock(cityPath)
+	if err != nil {
+		t.Fatalf("holding the controller lock: %v", err)
+	}
+	t.Cleanup(func() { lock.Close() }) //nolint:errcheck // test cleanup
+}
+
+// A default gc start is not the controller, yet its migration probe can start
+// a stopped store: bd starts a proxied store's proxy to serve a read, and gc's
+// runner recovers its managed Dolt server. gc stop retires those stores while
+// it holds the controller lock, so the probe reads with gc's normal runner only
+// while this start holds that lock, and lets it go before the city is handed to
+// the supervisor. A start that cannot take the lock reads no store at all,
+// running or stopped, and says nothing: registration reports the holder. A
+// lock file that cannot even be opened is reported, not passed over in
+// silence, and nothing is read either.
+func TestRefuseSupervisorStartProbesStoresOnlyUnderTheControllerLock(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		lockHeld     bool
+		noRuntimeDir bool
+		stopped      bool
+		wantRead     bool
+		wantRecovery bool
+		wantRefused  bool
+	}{
+		{name: "lock held elsewhere, stopped proxied store", lockHeld: true, stopped: true},
+		{name: "lock held elsewhere, running proxied store", lockHeld: true},
+		{name: "lock free, stopped proxied store", stopped: true, wantRead: true, wantRecovery: true, wantRefused: true},
+		{name: "lock file cannot be opened, running proxied store", noRuntimeDir: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			if !tt.noRuntimeDir {
+				if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			census := stubSchemaProbe(t, "bd version 1.4.0 (x)", nil, map[string]string{cityPath: bd14ProxiedRead})
+			lockedDuringReads := stubSchemaProbeLockWitness(t, cityPath)
+			oldStopped := doctorProxiedStoreNotRunning
+			doctorProxiedStoreNotRunning = func(string) bool { return tt.stopped }
+			t.Cleanup(func() { doctorProxiedStoreNotRunning = oldStopped })
+			if tt.lockHeld {
+				holdControllerLock(t, cityPath)
+			}
+
+			var stderr bytes.Buffer
+			if refused := refuseSupervisorStartForPendingMigration(cityPath, &stderr); refused != tt.wantRefused {
+				t.Fatalf("refused = %t, want %t; stderr=%q", refused, tt.wantRefused, stderr.String())
+			}
+			if got := len(census.all()) == 1; got != tt.wantRead {
+				t.Fatalf("bd reads = %q, want a read %t", census.all(), tt.wantRead)
+			}
+			if got := len(census.withRecovery()) != 0; got != tt.wantRecovery {
+				t.Fatalf("reads through the recovering runner = %q, want %t", census.withRecovery(), tt.wantRecovery)
+			}
+			for _, locked := range lockedDuringReads() {
+				if !locked {
+					t.Fatal("the probe read a store while nothing held the controller lock")
+				}
+			}
+			if warned := strings.Contains(stderr.String(), "warning: opening controller lock") && strings.Contains(stderr.String(), "the beads schema check was skipped"); warned != tt.noRuntimeDir {
+				t.Fatalf("lock-open warning = %t, want %t; stderr=%q", warned, tt.noRuntimeDir, stderr.String())
+			}
+			if tt.lockHeld && stderr.Len() != 0 {
+				t.Fatalf("a start that loses the lock printed %q, want nothing (registration reports the holder)", stderr.String())
+			}
+			if !tt.lockHeld && !tt.noRuntimeDir {
+				lock, err := acquireControllerLock(cityPath)
+				if err != nil {
+					t.Fatalf("the start kept the controller lock after its probe: %v", err)
+				}
+				lock.Close() //nolint:errcheck // test probe
+			}
+		})
+	}
+}
+
+// The interleaving a liveness check cannot close: gc stop holds the controller
+// lock, the start sees the city's proxied store running, and gc stop retires
+// the store right after that check. A read from then on starts the retired
+// store's proxy again behind gc stop's back, so a start without the lock runs
+// no store-opening command at all, however recently it saw the store running.
+func TestRefuseSupervisorStartWithoutTheLockReadsNoStoreGcStopRetires(t *testing.T) {
+	cityPath := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	census := stubSchemaProbe(t, "bd version 1.4.0 (x)", nil, map[string]string{cityPath: bd14ProxiedRead})
+	var mu sync.Mutex
+	retired := false
+	oldStopped := doctorProxiedStoreNotRunning
+	doctorProxiedStoreNotRunning = func(string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		wasRetired := retired
+		retired = true // gc stop retires the store right after this check
+		return wasRetired
+	}
+	t.Cleanup(func() { doctorProxiedStoreNotRunning = oldStopped })
+	holdControllerLock(t, cityPath)
+
+	var stderr bytes.Buffer
+	refused := refuseSupervisorStartForPendingMigration(cityPath, &stderr)
+	if calls := census.all(); len(calls) != 0 {
+		t.Fatalf("a start without the lock ran %q against a store gc stop retired after the start saw it running", calls)
+	}
+	if refused {
+		t.Fatalf("refused = true with no store read; stderr=%q", stderr.String())
+	}
+}
+
+// The default gc start runs its migration probe under the controller lock: with
+// the lock held elsewhere (by gc stop retiring the stores, say) and the city's
+// store stopped, the start reads no store, so it cannot start one. Its later
+// registration check then refuses the unknown lock holder, as it always has.
+func TestDoStartWithTheControllerLockHeldStartsNoStore(t *testing.T) {
+	clearInheritedBeadsEnv(t)
+	configureIsolatedRuntimeEnv(t)
+	t.Setenv("GC_BEADS", "")
+	t.Setenv("GC_DOLT", "")
+	stubInitDependencyChecks(t)
+	stubInitDoltAuthorIdentity(t, map[string]string{"user.name": "Gate", "user.email": "gate@example.com"})
+	cityPath := writeBootstrappedManagedBdCity(t)
+	census := stubSchemaProbe(t, "bd version 1.4.0 (x)", nil, map[string]string{cityPath: bd14ProxiedRead})
+	oldStopped := doctorProxiedStoreNotRunning
+	doctorProxiedStoreNotRunning = func(string) bool { return true }
+	t.Cleanup(func() { doctorProxiedStoreNotRunning = oldStopped })
+	holdControllerLock(t, cityPath)
+
+	calledRegister := false
+	oldRegister := registerCityWithSupervisorTestHook
+	registerCityWithSupervisorTestHook = func(_ string, _ string, _ io.Writer, _ io.Writer) (bool, int) {
+		calledRegister = true
+		return true, 0
+	}
+	t.Cleanup(func() { registerCityWithSupervisorTestHook = oldRegister })
+
+	var stdout, stderr bytes.Buffer
+	code := doStart([]string{cityPath}, false, &stdout, &stderr)
+	if calls := census.all(); len(calls) != 0 {
+		t.Fatalf("gc start read %q with the controller lock held elsewhere; a stopped store must not be read (code %d, stderr=%q)", calls, code, stderr.String())
+	}
+	if code == 0 || calledRegister {
+		t.Fatalf("doStart code = %d, registered = %t; want the held lock to stop the registration; stderr=%q", code, calledRegister, stderr.String())
 	}
 }
 

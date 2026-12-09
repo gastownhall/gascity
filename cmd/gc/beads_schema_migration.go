@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -46,9 +47,18 @@ const (
 	schemaAhead schemaState = "ahead"
 	// schemaUnknown: the read failed for some other reason.
 	schemaUnknown schemaState = "unknown"
-	// schemaNotChecked: the probe was skipped (doctor never starts a store).
+	// schemaNotChecked: the probe did not read the scope: a store the caller
+	// must not start (doctor, a dry run), or a proxied store under bd 1.3.x
+	// (bd13ProxiedNotCheckedMessage).
 	schemaNotChecked schemaState = "not_checked"
 )
+
+// bd13ProxiedNotCheckedMessage is why the probe does not read a proxied scope
+// under bd 1.3.x. bd 1.3.x opens a proxied store without checking its schema
+// (beads v1.3.0-v1.3.4 run the forward-drift check only on the direct and
+// embedded paths, and for a team server), so it reads and writes a proxied
+// store that bd 1.4 migrated, and a read that succeeds proves nothing.
+const bd13ProxiedNotCheckedMessage = "not checked: bd 1.3.x opens a proxied store without checking its schema"
 
 // migrateRemedy is how a pending scope is migrated.
 type migrateRemedy string
@@ -70,6 +80,11 @@ const (
 	bdMigrateSchemaCommand      = "bd migrate schema"
 	bdMigrateSchemaForceCommand = "bd migrate schema --force"
 )
+
+// storeAheadRemedy is the operator's fix for a store migrated to the bd 1.4
+// schema while the city's bd is a 1.3.x release (owner scenario D4). The
+// release notes and the bridge gate quote it.
+const storeAheadRemedy = "store needs bd >= 1.4; install bd 1.4.x (and Dolt >= 2.6.0) — gc 1.5.2 supports migrated stores"
 
 // migrationPendingRetryInterval is how often the supervisor re-checks a city
 // refused for a pending migration (owner decision Q2). It is short because the
@@ -151,6 +166,20 @@ func isMigrationPendingRefusal(text string) bool {
 	return ok && r.State == schemaPending && r.Remedy != remedyGatewayAdmin
 }
 
+// isStoreAheadOfBD13Refusal reports whether text is a bd 1.3.x refusing a
+// store already migrated past the bd 1.3 schema (the schema this gc's beads
+// library links), i.e. by bd 1.4 (owner scenario D4). Installing bd 1.4 fixes
+// it. Any other "knows up to" refusal (an older skew, or a store past bd
+// 1.4's schema) is not this case.
+func isStoreAheadOfBD13Refusal(text string) bool {
+	r, ok := classifyBDSchemaRefusal(text)
+	if !ok || r.State != schemaAhead {
+		return false
+	}
+	bd13Main, _ := beads.PinnedSchemaCursors()
+	return r.BinaryVersion <= bd13Main && r.DBVersion > bd13Main
+}
+
 // scopeSchemaState is one scope's probe result.
 type scopeSchemaState struct {
 	// Kind is "city" or "rig"; Name is the rig name (empty for the city).
@@ -220,6 +249,9 @@ type schemaProbeScope struct {
 	Kind, Name, Root string
 	ViaGC            bool
 	Backup           scopeBackup
+	// Proxied is a scope on bd's proxied-server path (bd starts the store's
+	// server itself).
+	Proxied bool
 }
 
 // scopeBackupSource is where step 2 of the guidance copies a scope's database
@@ -296,10 +328,14 @@ func isEmbeddedDoltMode(mode string) bool {
 
 // newSchemaProbeScope builds one probe scope with its topology.
 func newSchemaProbeScope(cityPath string, cfg *config.City, kind, name, root string) schemaProbeScope {
-	sc := schemaProbeScope{Kind: kind, Name: name, Root: root, ViaGC: schemaScopeOnGCManagedServer(cityPath, cfg, root)}
+	sc := schemaProbeScope{Kind: kind, Name: name, Root: root, ViaGC: schemaScopeOnGCManagedServer(cityPath, cfg, root), Proxied: schemaScopeProxied(cityPath, root)}
 	sc.Backup = schemaScopeBackup(cityPath, cfg, sc)
 	return sc
 }
+
+// schemaScopeProxied reports whether scopeRoot is on bd's proxied-server
+// path. A variable so tests choose the topology.
+var schemaScopeProxied = scopeUsesProxiedDoltMode
 
 // schemaMigrationScopeEligible reports whether scopeRoot holds a bd store gc
 // uses. A variable so tests can build scopes without a provider fixture.
@@ -441,6 +477,19 @@ type schemaProbeOptions struct {
 	noRecovery bool
 }
 
+// skipReason reports why the probe does not read scope, if it does not: a
+// proxied scope under bd 1.3.x (aheadOnly), whose open never checks the
+// schema, or a scope skip keeps closed.
+func (o schemaProbeOptions) skipReason(aheadOnly bool, scope schemaProbeScope) (string, bool) {
+	if aheadOnly && scope.Proxied {
+		return bd13ProxiedNotCheckedMessage, true
+	}
+	if o.skip == nil {
+		return "", false
+	}
+	return o.skip(scope)
+}
+
 // neverStartSchemaProbeOptions is the probe that starts no store: gc doctor's,
 // and the migration check of gc start --dry-run, which previews without the
 // controller lock. On the proxied path any bd read of a stopped store starts
@@ -472,9 +521,12 @@ func neverStartSchemaProbeOptions(gate *doctorStoreGate) schemaProbeOptions {
 type schemaProbeResult struct {
 	// BDVersion is the city's bd ("" when unread).
 	BDVersion string
-	// Probed is false when no probe applies (bd is not 1.4.x).
+	// Probed is false when no probe applies (the city's bd is not a 1.3.x or
+	// 1.4.x release).
 	Probed bool
-	Scopes []scopeSchemaState
+	// AheadOnly is a bd 1.3.x probe: only a store ahead of bd blocks.
+	AheadOnly bool
+	Scopes    []scopeSchemaState
 }
 
 // blocking returns the scopes that need the operator before a start.
@@ -488,27 +540,41 @@ func (r schemaProbeResult) blocking() []scopeSchemaState {
 	return out
 }
 
-// probeCitySchemaStates probes every bd scope of the city. It probes only
-// when the city's bd is a 1.4.x release, so a bd 1.3 city pays nothing new.
+// probeCitySchemaStates probes every bd scope of the city with one read per
+// scope, when the city's bd (cityBDBinary: its workspace pin, else bd on
+// PATH) is a 1.4.x or 1.3.x release (WI-1 refuses any other).
+//
+// Under bd 1.3.x the probe looks only for a store already migrated to the bd
+// 1.4 schema (owner scenario D4). bd 1.3.x refuses to open such a store on the
+// direct-server and embedded paths, with its "knows up to" skew error, so a
+// start would fail on bd's refusal anyway. On the proxied path (the gc init
+// default) it opens the store without checking its schema, so a read that
+// succeeds proves nothing there: a proxied scope is not read, and is reported
+// as not checked (bd13ProxiedNotCheckedMessage). No cheaper signal exists: gc
+// keeps no record of a scope's schema, and WI-2's SQL cursor reader reaches
+// only a running gc-managed Dolt server, never a proxied store (bd owns that
+// port) nor a stopped one. The read is one COUNT per scope, run in parallel,
+// and only by gc start (whose next step opens every one of these stores
+// anyway, and which reads a stopped store only while it holds the controller
+// lock) and gc doctor (which skips a stopped store); the controller and the
+// supervisor never run it.
 func probeCitySchemaStates(cityPath string, cfg *config.City, opts schemaProbeOptions) schemaProbeResult {
 	binary := schemaProbeBDBinary(cityPath)
 	v, err := schemaProbeBDVersion(binary)
-	if err != nil || !v.Parsed || v.Series != "1.4" {
+	if err != nil || !v.Parsed || (v.Series != "1.4" && v.Series != "1.3") {
 		return schemaProbeResult{BDVersion: v.Version}
 	}
-	res := schemaProbeResult{BDVersion: v.Version, Probed: true}
+	res := schemaProbeResult{BDVersion: v.Version, Probed: true, AheadOnly: v.Series == "1.3"}
 	scopes := schemaMigrationScopes(cityPath, cfg)
 	res.Scopes = make([]scopeSchemaState, len(scopes))
 	forEachBounded(len(scopes), blockedRepairParallelism, func(i int) {
 		scope := scopes[i]
 		st := scopeSchemaState{Kind: scope.Kind, Name: scope.Name, Root: scope.Root, ViaGC: scope.ViaGC, Backup: scope.Backup, BDBinary: binary, CityPath: cityPath}
-		if opts.skip != nil {
-			if why, skip := opts.skip(scope); skip {
-				st.State = schemaNotChecked
-				st.Detail = why
-				res.Scopes[i] = st
-				return
-			}
+		if why, skip := opts.skipReason(res.AheadOnly, scope); skip {
+			st.State = schemaNotChecked
+			st.Detail = why
+			res.Scopes[i] = st
+			return
 		}
 		out, readErr := schemaProbeRead(cityPath, cfg, scope, opts.noRecovery)
 		if readErr == nil {
@@ -517,7 +583,7 @@ func probeCitySchemaStates(cityPath string, cfg *config.City, opts schemaProbeOp
 			return
 		}
 		text := readErr.Error() + "\n" + string(out)
-		if r, ok := classifyBDSchemaRefusal(text); ok {
+		if r, ok := classifyBDSchemaRefusal(text); ok && (r.State == schemaAhead || !res.AheadOnly) {
 			st.State = r.State
 			st.DBMain = r.DBVersion
 			st.BinaryMain = r.BinaryVersion
@@ -680,14 +746,15 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 		if len(pending) > 0 {
 			line("")
 		}
-		line("gc: these beads stores were migrated to a newer schema than %s knows:", bdVersionLabel(bdVersion, ahead[0].BDBinary))
+		line("gc: these beads stores were migrated to a newer schema than %s knows,", bdVersionLabel(bdVersion, ahead[0].BDBinary))
+		line("and bd %s refuses every read and write on them:", bdVersion)
 		line("")
 		for _, s := range ahead {
-			line("  %s   schema v%d, bd knows up to v%d", scopeRow(s), s.DBMain, s.BinaryMain)
+			line("  %s   schema v%d, bd %s knows up to v%d", scopeRow(s), s.DBMain, bdVersion, s.BinaryMain)
 		}
 		line("")
-		line("The store needs bd >= 1.4: install a bd 1.4.x release. The migration is one-way,")
-		line("so bd 1.3.x cannot use these stores again.")
+		line("%s.", storeAheadRemedy)
+		line("The migration is one-way, so bd 1.3.x cannot use these stores again.")
 	}
 	return b.String()
 }
@@ -831,6 +898,38 @@ var startSchemaProbe = func(cityPath string, dryRun bool) schemaProbeResult {
 	return probeCitySchemaStates(cityPath, cfg, opts)
 }
 
+// refuseSupervisorStartForPendingMigration is the migration gate of a default
+// gc start, which hands the city to the supervisor and is not its controller.
+// The probe's reads can start a stopped store (bd starts a proxied store's
+// proxy to serve a read; gc's runner recovers its managed Dolt server), so the
+// probe reads only while this start holds the controller lock, the lock gc
+// stop holds while it retires the stores of a city whose controller it
+// stopped. The lock is released when the probe returns, before the city is
+// registered: the supervisor's city start takes it again.
+//
+// A start that cannot take the lock reads no store: the holder is a running
+// controller, one still starting, another start's probe, or gc stop retiring
+// the stores, and a read can restart a store that gc stop has just retired,
+// however recently the store was seen running. The probe loses nothing there: registration refuses
+// a start against a standalone controller or an unknown holder, and a city the
+// supervisor runs already has its stores open. A lock file that cannot be
+// opened is reported, and the start goes on unchecked.
+//
+// gc stop of a city whose controller is not running retires the stores
+// without taking the lock (cmdStopBodyWithoutSuccess), so a start that runs
+// at the same time can still restart a store that stop is retiring.
+func refuseSupervisorStartForPendingMigration(cityPath string, stderr io.Writer) bool {
+	lock, err := acquireControllerLock(cityPath)
+	if err != nil {
+		if !errors.Is(err, errControllerAlreadyRunning) {
+			fmt.Fprintf(stderr, "gc start: warning: %v; the beads schema check was skipped\n", err) //nolint:errcheck // best-effort stderr
+		}
+		return false
+	}
+	defer lock.Close() //nolint:errcheck // releasing the flock cannot fail meaningfully
+	return refuseStartForPendingMigration(cityPath, stderr, false)
+}
+
 // refuseStartForPendingMigration is gc start's migration gate. It prints the
 // guidance and returns true when any scope needs the operator, so the caller
 // returns 1 before the city is registered or started. A dry run's probe
@@ -871,7 +970,7 @@ func reportSchemaScopesNotChecked(w io.Writer, res schemaProbeResult) {
 
 // beadsSchemaMigrationReport projects a probe into doctor's report.
 func beadsSchemaMigrationReport(cityPath string, res schemaProbeResult) doctor.BeadsSchemaMigrationReport {
-	rep := doctor.BeadsSchemaMigrationReport{BDVersion: res.BDVersion, Probed: res.Probed}
+	rep := doctor.BeadsSchemaMigrationReport{BDVersion: res.BDVersion, Probed: res.Probed, AheadOnly: res.AheadOnly}
 	for _, s := range res.Scopes {
 		sc := doctor.BeadsSchemaScope{
 			Label:         s.Label(),

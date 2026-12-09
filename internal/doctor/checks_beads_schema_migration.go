@@ -31,9 +31,13 @@ type BeadsSchemaScope struct {
 type BeadsSchemaMigrationReport struct {
 	// BDVersion is the city's bd (its workspace pin, else bd on PATH).
 	BDVersion string
-	// Probed is false when no probe applies (bd is not a 1.4.x release).
+	// Probed is false when no probe applies (the city's bd is not a 1.3.x or
+	// 1.4.x release).
 	Probed bool
-	Scopes []BeadsSchemaScope
+	// AheadOnly is a probe under bd 1.3.x, which only looks for a store
+	// already migrated past what that bd knows.
+	AheadOnly bool
+	Scopes    []BeadsSchemaScope
 	// Guidance is the full operator text for pending and ahead scopes.
 	Guidance string
 }
@@ -99,8 +103,17 @@ func (c *BeadsSchemaMigrationCheck) Run(_ *CheckContext) *CheckResult {
 		r.Message = fmt.Sprintf("beads store %s is at schema v%d, newer than bd %s knows (v%d): the store needs bd >= 1.4",
 			scopeLabels(ahead), ahead[0].DBVersion, rep.BDVersion, ahead[0].BinaryVersion)
 		r.Details = guidanceLines(rep.Guidance)
-		r.FixHint = "install a bd 1.4.x release; the migration is one-way, so bd 1.3.x cannot use these stores again"
-	case len(notChecked) > 0:
+		r.FixHint = strings.Join(guidanceLines(rep.Guidance), "\n      ")
+	case rep.AheadOnly && len(unknown) == 0:
+		// bd 1.3.x: only a store ahead of it matters. gc start reads every
+		// store that bd 1.3.x checks on open (stopped ones included) before
+		// it starts the city; bd 1.3.x cannot check a proxied store at all.
+		r.Status = StatusOK
+		r.Message = fmt.Sprintf("bd %s: no checked beads store is ahead of it", rep.BDVersion)
+		if len(notChecked) > 0 {
+			r.Message += " (" + notCheckedSummary(notChecked) + ")"
+		}
+	case len(notChecked) > 0 && !rep.AheadOnly:
 		r.Status = StatusWarning
 		r.Message = fmt.Sprintf("bd %s: schema migration not checked for %s: %s; `gc start` checks every store and prints the migration steps if one is pending",
 			rep.BDVersion, scopeLabels(notChecked), notChecked[0].Detail)
@@ -136,6 +149,24 @@ func scopeLabels(scopes []BeadsSchemaScope) string {
 		labels = append(labels, "rig "+s.Label)
 	}
 	return strings.Join(labels, ", ")
+}
+
+// notCheckedSummary names the scopes that were not checked, grouped by why,
+// in report order: "city, rig a: <why>; rig b: <why>".
+func notCheckedSummary(scopes []BeadsSchemaScope) string {
+	var reasons []string
+	byReason := map[string][]BeadsSchemaScope{}
+	for _, s := range scopes {
+		if _, seen := byReason[s.Detail]; !seen {
+			reasons = append(reasons, s.Detail)
+		}
+		byReason[s.Detail] = append(byReason[s.Detail], s)
+	}
+	parts := make([]string, 0, len(reasons))
+	for _, why := range reasons {
+		parts = append(parts, scopeLabels(byReason[why])+": "+why)
+	}
+	return strings.Join(parts, "; ")
 }
 
 func guidanceLines(text string) []string {

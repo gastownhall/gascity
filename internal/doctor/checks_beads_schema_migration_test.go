@@ -23,10 +23,10 @@ func TestBeadsSchemaMigrationCheckRows(t *testing.T) {
 		wantDetail  string
 	}{
 		{
-			name:        "bd 1.3: nothing to check",
-			rep:         BeadsSchemaMigrationReport{BDVersion: "1.3.4"},
+			name:        "bd out of range: nothing to check",
+			rep:         BeadsSchemaMigrationReport{BDVersion: "1.5.0"},
 			wantStatus:  StatusOK,
-			wantMessage: []string{"bd 1.3.4: no bd 1.4 schema migration applies"},
+			wantMessage: []string{"bd 1.5.0: no bd 1.4 schema migration applies"},
 		},
 		{
 			name: "pending on city and rig",
@@ -45,6 +45,61 @@ func TestBeadsSchemaMigrationCheckRows(t *testing.T) {
 			}},
 			wantStatus:  StatusError,
 			wantMessage: []string{"city is at schema v74", "needs bd >= 1.4"},
+		},
+		{
+			name: "bd 1.3 ahead on city and rig",
+			rep: BeadsSchemaMigrationReport{BDVersion: "1.3.4", Probed: true, AheadOnly: true, Guidance: "  city  /c   schema v74, bd 1.3.4 knows up to v66\nstore needs bd >= 1.4; install bd 1.4.x\n", Scopes: []BeadsSchemaScope{
+				{Label: "city", State: "ahead", DBVersion: 74, BinaryVersion: 66},
+				{Label: "frontend", State: "ahead", DBVersion: 74, BinaryVersion: 66},
+			}},
+			wantStatus:  StatusError,
+			wantMessage: []string{"city, rig frontend", "needs bd >= 1.4"},
+			wantDetail:  "store needs bd >= 1.4; install bd 1.4.x",
+		},
+		{
+			name: "bd 1.3 stores readable",
+			rep: BeadsSchemaMigrationReport{BDVersion: "1.3.4", Probed: true, AheadOnly: true, Scopes: []BeadsSchemaScope{
+				{Label: "city", State: "current"}, {Label: "frontend", State: "current"},
+			}},
+			wantStatus:  StatusOK,
+			wantMessage: []string{"bd 1.3.4: no checked beads store is ahead of it"},
+		},
+		{
+			// A stopped bd 1.3 city is not a warning: gc start reads every
+			// store bd 1.3.x checks before it starts.
+			name: "bd 1.3 stopped store not checked",
+			rep: BeadsSchemaMigrationReport{BDVersion: "1.3.4", Probed: true, AheadOnly: true, Scopes: []BeadsSchemaScope{
+				{Label: "city", State: "not_checked", Detail: StoreNotRunningMessage},
+				{Label: "frontend", State: "current"},
+			}},
+			wantStatus:  StatusOK,
+			wantMessage: []string{"bd 1.3.4: no checked beads store is ahead of it", "(city: " + StoreNotRunningMessage + ")"},
+		},
+		{
+			// bd 1.3.x cannot check a proxied store at all. The OK speaks
+			// for the checked stores only, and names every scope it skipped
+			// next to its own reason.
+			name: "bd 1.3 proxied and stopped stores not checked",
+			rep: BeadsSchemaMigrationReport{BDVersion: "1.3.4", Probed: true, AheadOnly: true, Scopes: []BeadsSchemaScope{
+				{Label: "city", State: "not_checked", Detail: "not checked: bd 1.3.x opens a proxied store without checking its schema"},
+				{Label: "frontend", State: "not_checked", Detail: StoreNotRunningMessage},
+				{Label: "backend", State: "not_checked", Detail: "not checked: bd 1.3.x opens a proxied store without checking its schema"},
+				{Label: "docs", State: "current"},
+			}},
+			wantStatus: StatusOK,
+			wantMessage: []string{
+				"bd 1.3.4: no checked beads store is ahead of it",
+				"(city, rig backend: not checked: bd 1.3.x opens a proxied store without checking its schema; rig frontend: " + StoreNotRunningMessage + ")",
+			},
+		},
+		{
+			name: "bd 1.3 unreadable",
+			rep: BeadsSchemaMigrationReport{BDVersion: "1.3.4", Probed: true, AheadOnly: true, Scopes: []BeadsSchemaScope{
+				{Label: "city", State: "unknown", Detail: "timed out"},
+			}},
+			wantStatus:  StatusWarning,
+			wantMessage: []string{"could not read the schema of city"},
+			wantDetail:  "city: timed out",
 		},
 		{
 			name: "stopped store not checked",

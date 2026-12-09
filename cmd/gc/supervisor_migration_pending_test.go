@@ -34,7 +34,9 @@ func TestInitFailureBackoffDelayMigrationPending(t *testing.T) {
 		{"remote pending (--force)", "init: " + bd14RemoteRefusal, migrationPendingRetryInterval, initFailureMigrationPending},
 		{"embedded consent", "init: " + bd14EmbeddedJSON, migrationPendingRetryInterval, initFailureMigrationPending},
 		{"gateway stays structural", "init: " + bd14GatewayRefusal, structuralInitFailureBackoff, initFailureStructural},
-		{"ahead stays structural", bd13AheadRefusal, structuralInitFailureBackoff, initFailureStructural},
+		{"ahead re-checks every minute", bd13AheadRefusal, migrationPendingRetryInterval, initFailureStoreAhead},
+		{"older skew stays structural (#4484)", "init: bd list: exit status 1: schema version mismatch: database is at v53, binary knows up to v49 (4 migrations ahead)", structuralInitFailureBackoff, initFailureStructural},
+		{"store past bd 1.4 stays structural", "init: schema version mismatch: database is at v80, binary knows up to v74 (6 migrations ahead)", structuralInitFailureBackoff, initFailureStructural},
 		{"transient", "controller lock: lock held by another process", 10 * time.Second, initFailureTransient},
 	}
 	for _, tt := range tests {
@@ -58,6 +60,9 @@ func TestInitFailureBackoffDelayMigrationPending(t *testing.T) {
 	}
 	if isStructuralInitFailureMessage("init: " + bd14ProxiedRead) {
 		t.Fatal("a pending migration must not be classified structural")
+	}
+	if isStructuralInitFailureMessage(bd13AheadRefusal) {
+		t.Fatal("a store ahead of bd must not be classified structural: installing bd 1.4 fixes it")
 	}
 }
 
@@ -178,13 +183,13 @@ func TestReconcileCitiesBDChangeClearsStructuralBackoff(t *testing.T) {
 	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
 	stubSupervisorBDFingerprint(t, &fp)
 	calls := stubSupervisorPrepare(t, func(int) error {
-		return errors.New("beads lifecycle: init city beads: bd list: exit status 1: schema version mismatch: database is at v74, binary knows up to v66 (8 migrations ahead)")
+		return errors.New("beads lifecycle: init city beads: " + bd14GatewayRefusal)
 	})
 
 	var stdout, stderr bytes.Buffer
 	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
 	if !strings.Contains(stderr.String(), "STRUCTURAL") {
-		t.Fatalf("a store ahead of bd stays structural:\n%s", stderr.String())
+		t.Fatalf("a gateway-owned schema stays structural:\n%s", stderr.String())
 	}
 	if rec := initFailureRecordFor(cr, key); rec == nil || rec.bdFingerprint != fp {
 		t.Fatalf("record must carry the bd fingerprint: %+v", rec)
@@ -205,6 +210,73 @@ func TestReconcileCitiesBDChangeClearsStructuralBackoff(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "bd binary changed since the last init failure") {
 		t.Fatalf("missing the bd-change retry line:\n%s", stderr.String())
+	}
+}
+
+// D4: a store already migrated to the bd 1.4 schema while bd 1.3.x is on
+// PATH is fixed by installing bd 1.4, not by waiting out the structural hour.
+// The supervisor re-checks every minute, retries at once when the bd binary
+// changes, and never logs a STRUCTURAL park or a migration_pending event (no
+// migration is pending: the store is already migrated).
+func TestReconcileCitiesRetriesStoreAheadEveryMinuteAndOnBDSwap(t *testing.T) {
+	reg, cityPath := newWedgedInitCity(t)
+	cr := newCityRegistry()
+	key := canonicalTestPath(cityPath)
+	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
+	stubSupervisorBDFingerprint(t, &fp)
+	calls := stubSupervisorPrepare(t, func(int) error {
+		return errors.New("beads lifecycle: init city beads: bd list: exit status 1: schema version mismatch: database is at v74, binary knows up to v66 (8 migrations ahead)")
+	})
+
+	var stdout, stderr bytes.Buffer
+	before := time.Now()
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	rec := initFailureRecordFor(cr, key)
+	if rec == nil || *calls != 1 {
+		t.Fatalf("first pass: record=%+v calls=%d (stderr: %s)", rec, *calls, stderr.String())
+	}
+	if wait := rec.backoff.Sub(before); wait > migrationPendingRetryInterval+5*time.Second || wait < migrationPendingRetryInterval-5*time.Second {
+		t.Fatalf("store-ahead backoff = %s, want ~%s, never the structural hour", wait, migrationPendingRetryInterval)
+	}
+	first := stderr.String()
+	if strings.Contains(first, "STRUCTURAL") {
+		t.Fatalf("a store ahead of bd must not log a STRUCTURAL park:\n%s", first)
+	}
+	if !strings.Contains(first, storeAheadRemedy) || !strings.Contains(first, "Re-checking every 1m0s") {
+		t.Fatalf("first pass must log the ahead remedy:\n%s", first)
+	}
+	// It names the bd it judged, and sends the operator to gc start only: gc
+	// doctor does not read the stopped stores of a city the supervisor refused.
+	if !strings.Contains(first, "the city's bd (/usr/bin/bd)") || strings.Contains(first, "gc doctor") {
+		t.Fatalf("first pass must name the city's bd and point at gc start only:\n%s", first)
+	}
+	if n := len(migrationPendingEvents(t, cityPath)); n != 0 {
+		t.Fatalf("a store ahead of bd emitted %d migration_pending events, want 0", n)
+	}
+
+	// Same bd, inside the minute: parked.
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 1 {
+		t.Fatalf("parked city retried before its minute (calls=%d)", *calls)
+	}
+
+	// After the minute: re-checked, logged briefly.
+	elapseInitBackoff(cr, key)
+	stderr.Reset()
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 2 {
+		t.Fatalf("store-ahead city was not re-checked after its minute (calls=%d)", *calls)
+	}
+	if got := stderr.String(); strings.Contains(got, "Re-checking every") || !strings.Contains(got, "ahead of bd, next check in 1m0s") {
+		t.Fatalf("second store-ahead pass log:\n%s", got)
+	}
+
+	// The operator installs bd 1.4: the next pass retries at once.
+	fp = bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 2, ModTime: time.Unix(1700000600, 0)}
+	stderr.Reset()
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 3 {
+		t.Fatalf("a changed bd binary did not retry the store-ahead city (calls=%d; stderr: %s)", *calls, stderr.String())
 	}
 }
 
@@ -237,7 +309,7 @@ func TestReconcileCitiesParksAPinnedCityUntilItsPinChanges(t *testing.T) {
 	p := stubBDPair(t, "bd version 1.4.0", "bd version 1.3.4")
 	p.pinIn(t, cityPath)
 	calls := stubSupervisorPrepare(t, func(int) error {
-		return errors.New("beads lifecycle: init city beads: bd list: exit status 1: schema version mismatch: database is at v74, binary knows up to v66 (8 migrations ahead)")
+		return errors.New("beads lifecycle: init city beads: " + bd14GatewayRefusal)
 	})
 
 	var stdout, stderr bytes.Buffer
