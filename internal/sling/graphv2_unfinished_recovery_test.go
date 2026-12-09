@@ -2,7 +2,9 @@ package sling
 
 import (
 	"context"
+	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -255,5 +257,63 @@ func TestSlingRelaunchAdoptsRootWhoseOnlyFencedBeadIsAttachOwned(t *testing.T) {
 	}
 	if !reflect.DeepEqual(after, before) {
 		t.Fatalf("attach-owned bead %s was written:\n got  %+v\n want %+v", attached.ID, after, before)
+	}
+}
+
+// stampFailingStore refuses SetMetadataBatch while armed.
+type stampFailingStore struct {
+	beads.Store
+	armed bool
+}
+
+func (s *stampFailingStore) SetMetadataBatch(id string, kvs map[string]string) error {
+	if s.armed {
+		return errRefusedStamp
+	}
+	return s.Store.SetMetadataBatch(id, kvs)
+}
+
+var errRefusedStamp = errorString("refusing the abandonment stamp")
+
+// TestSlingRelaunchFailsClosedWhenRecoveryWriteIsRefused (#6179 AC-6): when
+// the store refuses the recovery write, the relaunch returns that error
+// naming the root and neither adopts nor mints; a later relaunch against a
+// healthy store finishes the recovery and mints a fresh chain.
+func TestSlingRelaunchFailsClosedWhenRecoveryWriteIsRefused(t *testing.T) {
+	f := newUnfinishedLaunchFixture(t)
+	store := f.deps.Store
+	beadstest.FenceAsUnfinishedInstantiation(t, store, f.rootID)
+	for _, m := range f.chainMembers(t) {
+		beadstest.FenceAsUnfinishedInstantiation(t, store, m.ID)
+	}
+	guard := &stampFailingStore{Store: store, armed: true}
+	f.deps.GraphStore = beadstest.Graph(guard)
+	before := countAllBeads(t, store)
+
+	res, err := f.launch()
+	if !errors.Is(err, errRefusedStamp) {
+		t.Fatalf("relaunch = (%+v, %v), want the refused stamp error", res, err)
+	}
+	if !strings.Contains(err.Error(), f.rootID) {
+		t.Fatalf("relaunch error %q does not name root %s", err, f.rootID)
+	}
+	if after := countAllBeads(t, store); after != before {
+		t.Fatalf("bead count %d after the refused recovery, want %d (nothing minted)", after, before)
+	}
+
+	guard.armed = false
+	res, err = f.launch()
+	if err != nil {
+		t.Fatalf("relaunch on a healthy store: %v", err)
+	}
+	if res.RootID == f.rootID {
+		t.Fatalf("relaunch adopted fenced root %s", f.rootID)
+	}
+	old, err := store.Get(f.rootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old.Status != "closed" || old.Metadata[beadmeta.FailureReasonMetadataKey] != molecule.InstantiationAbandonedReason {
+		t.Fatalf("abandoned root %s = status %q failure_reason %q, want closed and %s", old.ID, old.Status, old.Metadata[beadmeta.FailureReasonMetadataKey], molecule.InstantiationAbandonedReason)
 	}
 }
