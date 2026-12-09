@@ -43,6 +43,7 @@ duration-range
 provider-parity
 formula-requirements
 named-always-min-conflict
+scale-check-work-query-correspondence
 instructions-file
 service-secrets-perms
 skill-collision
@@ -88,6 +89,7 @@ storage-split
 dangling-blocking-edges
 hold-label-routed-to
 pool-idle-routed-work
+unreachable-routed-work
 v2-demand-migrations
 v2-session-migration
 exec-runtime-identity
