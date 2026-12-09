@@ -95,6 +95,15 @@ func TestExecCommandRunnerWithEnvContextTimeoutReportsCallerDeadline(t *testing.
 	if perCommand := bdCommandTimeout.String(); strings.Contains(msg, perCommand) {
 		t.Fatalf("timeout error = %q, must not report the %s per-command timeout when the caller deadline won", msg, perCommand)
 	}
+	if !strings.HasPrefix(msg, "timed out after ") {
+		t.Fatalf("timeout error = %q, want the %q prefix the substring classifiers match", msg, "timed out after ")
+	}
+	if !errors.Is(err, ErrBDCommandTimeout) {
+		t.Fatalf("timeout error = %v, want it to wrap ErrBDCommandTimeout so reads do not retry it", err)
+	}
+	if !IsTimeoutError(err) {
+		t.Fatalf("IsTimeoutError(%v) = false, want true", err)
+	}
 }
 
 func TestBDCommandTimeoutForReadCommands(t *testing.T) {

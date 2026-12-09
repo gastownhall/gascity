@@ -390,16 +390,30 @@ func isBdErrorLine(line string) bool {
 // gc.current_run_id write budget), it reports that effective budget so the
 // failure is not misreported as the much larger per-command bd timeout; when
 // the per-command timer wins, it reports that timeout unchanged.
+//
+// The result wraps ErrBDCommandTimeout while keeping the "timed out after ..."
+// text unchanged, because IsTimeoutError and other substring classifiers
+// match on it.
 func bdExecTimeoutError(parent context.Context, timeout time.Duration, start time.Time) error {
 	if deadline, ok := parent.Deadline(); ok && deadline.Before(start.Add(timeout)) {
 		budget := deadline.Sub(start)
 		if budget < 0 {
 			budget = 0
 		}
-		return fmt.Errorf("timed out after %s (caller deadline)", budget.Round(time.Millisecond))
+		return bdCommandTimeoutError{msg: fmt.Sprintf("timed out after %s (caller deadline)", budget.Round(time.Millisecond))}
 	}
-	return fmt.Errorf("timed out after %s", timeout)
+	return bdCommandTimeoutError{msg: fmt.Sprintf("timed out after %s", timeout)}
 }
+
+// bdCommandTimeoutError is the exec runner's deadline error: its text names
+// the budget that fired and it unwraps to ErrBDCommandTimeout.
+type bdCommandTimeoutError struct {
+	msg string
+}
+
+func (e bdCommandTimeoutError) Error() string { return e.msg }
+
+func (e bdCommandTimeoutError) Unwrap() error { return ErrBDCommandTimeout }
 
 func bdTelemetryAgentID(env map[string]string) string {
 	for _, key := range []string{"GC_ALIAS", "GC_AGENT"} {
