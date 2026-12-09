@@ -743,6 +743,59 @@ func TestRegisterCityWithSupervisorControllerLockRetryReloadTimeoutWaits(t *test
 	}
 }
 
+// End to end through the real reload client: the line the client prints
+// for a timed-out reconcile is the line the register path recognizes.
+func TestRegisterCityWithSupervisorRealReloadClientTimeoutReachesReadiness(t *testing.T) {
+	gcHome := shortTempDir(t, "gc-home-")
+	runtimeDir := shortTempDir(t, "gc-run-")
+	t.Setenv("GC_HOME", gcHome)
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+
+	cityPath := filepath.Join(t.TempDir(), "bright-lights")
+	if err := os.MkdirAll(cityPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"bright-lights\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sockPath := filepath.Join(gcHome, "supervisor.sock")
+	startTestSupervisorSocket(t, sockPath, func(cmd string) string {
+		switch cmd {
+		case "ping":
+			return "4242\n"
+		case "reload":
+			return "timeout\n"
+		default:
+			return ""
+		}
+	})
+
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int { return 0 },
+		reloadSupervisor,
+		func() int { return 4242 },
+		func(string) (bool, string, bool) { return true, "running", true },
+		20*time.Millisecond,
+		time.Millisecond,
+	)
+	waits := 0
+	waitForSupervisorCityHook = func(string, bool, time.Duration, io.Writer) error {
+		waits++
+		return nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := registerCityWithSupervisor(cityPath, &stdout, &stderr, "gc register", false)
+	if code != 0 {
+		t.Fatalf("registerCityWithSupervisor code = %d, want 0\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	if waits != 1 {
+		t.Fatalf("waitForSupervisorCityHook called %d times, want 1", waits)
+	}
+}
+
 // reloadSupervisorForCityStart classifies the hook's exit code together with
 // its stderr: only a whole-line timeout report means the reconcile was
 // queued, everything else keeps the fatal handling.
