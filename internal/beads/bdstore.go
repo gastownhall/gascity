@@ -383,6 +383,17 @@ func isBdErrorLine(line string) bool {
 	return false
 }
 
+// bdCommandTimeoutError is what bdExecTimeoutError returns: the historical
+// timeout text, byte for byte, wrapping ErrBDCommandTimeout so a retry policy
+// can recognize the runner's own deadline with errors.Is instead of parsing
+// the message. Text matchers (IsTimeoutError, the gate-contention and
+// work-query classifiers) keep matching the unchanged text.
+type bdCommandTimeoutError struct{ msg string }
+
+func (e *bdCommandTimeoutError) Error() string { return e.msg }
+
+func (e *bdCommandTimeoutError) Unwrap() error { return ErrBDCommandTimeout }
+
 // bdExecTimeoutError formats the deadline error after the per-command context
 // expired, attributed to whichever budget actually won the race. ctx's
 // effective deadline is min(parent deadline, start+timeout): when the caller's
@@ -396,9 +407,9 @@ func bdExecTimeoutError(parent context.Context, timeout time.Duration, start tim
 		if budget < 0 {
 			budget = 0
 		}
-		return fmt.Errorf("timed out after %s (caller deadline)", budget.Round(time.Millisecond))
+		return &bdCommandTimeoutError{msg: fmt.Sprintf("timed out after %s (caller deadline)", budget.Round(time.Millisecond))}
 	}
-	return fmt.Errorf("timed out after %s", timeout)
+	return &bdCommandTimeoutError{msg: fmt.Sprintf("timed out after %s", timeout)}
 }
 
 func bdTelemetryAgentID(env map[string]string) string {

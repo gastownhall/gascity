@@ -95,6 +95,43 @@ func TestExecCommandRunnerWithEnvContextTimeoutReportsCallerDeadline(t *testing.
 	if perCommand := bdCommandTimeout.String(); strings.Contains(msg, perCommand) {
 		t.Fatalf("timeout error = %q, must not report the %s per-command timeout when the caller deadline won", msg, perCommand)
 	}
+
+	// The same caller-deadline error for a bd command (BD_BIN pinned to a
+	// script that answers the version probe instantly and hangs on the real
+	// command) must wrap ErrBDCommandTimeout, keep the "timed out after"
+	// prefix, and stay recognizable to IsTimeoutError. The read-retry loop
+	// relies on errors.Is to tell its own exec budget apart from a transport
+	// fault worth retrying (#5256), while every text classifier keeps
+	// matching the unchanged message.
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh unavailable")
+	}
+	pinned := filepath.Join(t.TempDir(), "bd")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = version ]; then printf 'bd version 1.4.2 (fake)\\n'; exit 0; fi\n" +
+		"sleep 30\n"
+	if err := os.WriteFile(pinned, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bdCtx, bdCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer bdCancel()
+	_, err = ExecCommandRunnerWithEnvContext(bdCtx, map[string]string{"BD_BIN": pinned})(t.TempDir(), "bd", "list")
+	if err == nil {
+		t.Fatal("context-bound bd unexpectedly succeeded")
+	}
+	if !errors.Is(err, ErrBDCommandTimeout) {
+		t.Fatalf("bd caller-deadline error = %q, want it to wrap ErrBDCommandTimeout", err)
+	}
+	bdMsg := err.Error()
+	if !strings.HasPrefix(bdMsg, "timed out after") {
+		t.Fatalf("bd caller-deadline error = %q, want the timed-out-after prefix", bdMsg)
+	}
+	if !strings.Contains(bdMsg, "caller deadline") {
+		t.Fatalf("bd caller-deadline error = %q, want it attributed to the caller deadline", bdMsg)
+	}
+	if !IsTimeoutError(err) {
+		t.Fatalf("IsTimeoutError(bd caller-deadline error %q) = false, want true", bdMsg)
+	}
 }
 
 func TestBDCommandTimeoutForReadCommands(t *testing.T) {
