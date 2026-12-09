@@ -138,6 +138,17 @@ Once the formula is merged to `Homebrew/homebrew-core` and added to the autobump
 
 Manual `brew bump-formula-pr` is refused for autobump formulae. If the bot stalls, check `https://github.com/Homebrew/homebrew-core/pulls?q=gascity` for stuck PRs.
 
+## Bridge releases (bd series moves)
+
+Homebrew `depends_on "beads"` cannot carry a version constraint, in the tap or
+in homebrew-core, so gc cannot hold bd back on a Homebrew install. When beads
+ships a release series that changes the store format, cut a bridge release on
+the current hotfix line first (v1.5.2 for bd 1.4: works with both the old and
+the new bd series and never migrates a store), and tag the new beads series
+only after that gc is merged and bottled in homebrew-core. The bridge's
+release notes carry the upgrade procedure, and the tap formula's `caveats`
+point at it.
+
 ## Files Updated During a Release
 
 | File | What changes | Updated by |
