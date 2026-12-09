@@ -57,12 +57,11 @@ import (
 // and the planner's writes to the same row.
 const workLadderCommitAttempts = 4
 
-// The nudge texts (§6.6). A started claim's is built in and never names
-// --drain-ack, whatever the pack configures.
-const (
-	ladderClaimedNudge = "Run gc hook --claim --json now; it returns the work assigned to you. Execute it."
-	ladderStartedNudge = "You hold %s and its step has started. Continue it now (run gc hook --claim --json to re-read your assignment). If you are waiting on something, say what, then stop."
-)
+// ladderClaimedNudge is the ladder's claim line (§6.6), a continuation's and
+// an unstarted claim's text. It names gc as the agent's shell invokes it
+// (runtime.GCCommandName). A started claim's text is defaultHeldClaimNudge,
+// which never names --drain-ack.
+const ladderClaimedNudge = "Run " + runtime.GCCommandName + " hook --claim --json now; it returns the work assigned to you. Execute it."
 
 // decideWorkLadder is one seat's ladder decision under OD7's policy. It is
 // pure (WL7): the v2purity analyzer holds it, and workladder.Decide under it,
@@ -1002,13 +1001,14 @@ func ladderDeliver(sp runtime.Provider, name, text string) error {
 
 // ladderNudgeText is n's text (§6.6), built in for every kind: a trigger's
 // is the pool claim line; a continuation's and an unstarted claim's the
-// claim line; a started claim's (an escalated claim's too) names its bead.
-// The agent's configured nudge is startup text; the ladder never resends it
-// (#9196 option a), which the signature shows: no cfg, no row.
+// claim line; a started claim's (an escalated claim's too) is the held-claim
+// line naming its bead. The agent's configured nudge is startup text; the
+// ladder never resends it (#9196 option a), which the signature shows: no
+// cfg, no row.
 func ladderNudgeText(n workladder.Nudge) string {
 	switch {
 	case n.Kind == workladder.KindClaim && n.Rung >= workladder.RungStarted:
-		return fmt.Sprintf(ladderStartedNudge, n.Key.Bead)
+		return fmt.Sprintf(defaultHeldClaimNudge, n.Key.Bead)
 	case n.Kind == workladder.KindTrigger:
 		return defaultPoolClaimNudge
 	default:

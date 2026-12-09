@@ -35,7 +35,7 @@ const (
 	// (cmd/gc's ladderClaimedNudge).
 	ladderClaimedText = "Run gc hook --claim --json now; it returns the work assigned to you. Execute it."
 	// ladderStartedText is its reminder for a started claim (cmd/gc's
-	// ladderStartedNudge), naming the claim.
+	// defaultHeldClaimNudge), naming the claim.
 	ladderStartedText = "You hold %s and its step has started. Continue it now (run gc hook --claim --json to re-read your assignment). If you are waiting on something, say what, then stop."
 	// tmuxCommandTimeout bounds each tmux call the cleanup makes.
 	tmuxCommandTimeout = 5 * time.Second

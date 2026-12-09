@@ -1108,8 +1108,8 @@ func TestLadderNudgeText(t *testing.T) {
 		{"a trigger", workladder.Nudge{Kind: workladder.KindTrigger, Rung: workladder.RungAssigned}, defaultPoolClaimNudge},
 		{"a continuation", workladder.Nudge{Kind: workladder.KindContinuation, Rung: workladder.RungAssigned}, ladderClaimedNudge},
 		{"an unstarted claim", workladder.Nudge{Kind: workladder.KindClaim, Rung: workladder.RungClaimed}, ladderClaimedNudge},
-		{"a started claim", workladder.Nudge{Kind: workladder.KindClaim, Rung: workladder.RungStarted, Key: workladder.ClaimKey{Bead: bead}}, fmt.Sprintf(ladderStartedNudge, bead)},
-		{"an escalated claim", workladder.Nudge{Kind: workladder.KindClaim, Rung: workladder.RungEscalated, Key: workladder.ClaimKey{Bead: bead}}, fmt.Sprintf(ladderStartedNudge, bead)},
+		{"a started claim", workladder.Nudge{Kind: workladder.KindClaim, Rung: workladder.RungStarted, Key: workladder.ClaimKey{Bead: bead}}, fmt.Sprintf(defaultHeldClaimNudge, bead)},
+		{"an escalated claim", workladder.Nudge{Kind: workladder.KindClaim, Rung: workladder.RungEscalated, Key: workladder.ClaimKey{Bead: bead}}, fmt.Sprintf(defaultHeldClaimNudge, bead)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ladderNudgeText(tc.n); got != tc.want {
@@ -1127,7 +1127,7 @@ func TestWorkLadderStartedTextIsBuiltIn(t *testing.T) {
 	c.setRow(map[string]string{beadmeta.CurrentClaimBeadIDMetadataKey: id})
 	c.run(5*time.Minute, 30*time.Second, nil)
 	for _, call := range c.sp.Calls {
-		if call.Method == "Nudge" && call.Message != fmt.Sprintf(ladderStartedNudge, id) {
+		if call.Method == "Nudge" && call.Message != fmt.Sprintf(defaultHeldClaimNudge, id) {
 			t.Fatalf("started nudge %q, want the built-in text", call.Message)
 		}
 	}
@@ -1711,7 +1711,7 @@ func TestWorkLadderRedrivesAnAnswerWhoseTurnDied(t *testing.T) {
 			last = call
 		}
 	}
-	if want := fmt.Sprintf(ladderStartedNudge, id); last.Message != want {
+	if want := fmt.Sprintf(defaultHeldClaimNudge, id); last.Message != want {
 		t.Fatalf("nudge text %q, want the started text %q", last.Message, want)
 	}
 	if len(c.posted) != 0 || len(c.events(events.WorkReleased)) != 0 || len(escalations(c)) != 0 {

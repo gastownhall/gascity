@@ -75,12 +75,14 @@ const (
 
 const defaultPoolClaimNudge = "Run " + runtime.GCCommandName + " hook --claim --drain-ack --json now; if it returns work, execute it immediately."
 
-// defaultHeldClaimNudge is the default for a seat whose claim (the %s) has
-// started its step, the execution backstop's started seat: PHASE1-2 §6.6's
-// started-rung text. It carries no --drain-ack, which on a hook answer of no
-// work, the started step gate- or hold-blocked, acked a drain and gave the
-// claim back (mc-ilr3b).
-const defaultHeldClaimNudge = "You hold %s and its step has started. Continue it now (run gc hook --claim --json to re-read your assignment). If you are waiting on something, say what, then stop."
+// defaultHeldClaimNudge is the text for a seat whose claim (the %s) has
+// started its step: PHASE1-2 §6.6's started-rung text, which the work ladder
+// sends a started or escalated claim, and the execution backstop a started
+// seat. It names gc as the agent's shell invokes it (runtime.GCCommandName).
+// It carries no --drain-ack, which on a hook answer of no work, the started
+// step gate- or hold-blocked, acked a drain and gave the claim back
+// (mc-ilr3b).
+const defaultHeldClaimNudge = "You hold %s and its step has started. Continue it now (run " + runtime.GCCommandName + " hook --claim --json to re-read your assignment). If you are waiting on something, say what, then stop."
 
 // idleClaimNudgeLabel and continuationClaimNudgeLabel name the claim and
 // continuation backstops in their log lines and their planner notices.

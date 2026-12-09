@@ -203,7 +203,7 @@ func TestWorkLadderNudgeIsALaneNotice(t *testing.T) {
 		t.Fatalf("key %q, want %q", op.ClientKey, wantLadderKey(e, 1))
 	case !op.StartBy.Equal(lc.now.Add(2*time.Minute + 45*time.Second)):
 		t.Fatalf("start_by %v, want +2m45s", op.StartBy.Sub(lc.now))
-	case op.Payload != fmt.Sprintf(ladderStartedNudge, id):
+	case op.Payload != fmt.Sprintf(defaultHeldClaimNudge, id):
 		t.Fatalf("payload %q", op.Payload)
 	}
 	if e.Notice != (workladder.NoticeMark{Op: op.ID, At: lc.now}) || e.Attempts != 1 {
@@ -1386,7 +1386,7 @@ func TestWorkLadderNoticeDeliveredByTheLaneHost(t *testing.T) {
 		"claimed": func(lc *ladderLaneCity) (string, string) { return lc.claim("unstarted"), ladderClaimedNudge },
 		"started": func(lc *ladderLaneCity) (string, string) {
 			id := lc.startedClaim()
-			return id, fmt.Sprintf(ladderStartedNudge, id)
+			return id, fmt.Sprintf(defaultHeldClaimNudge, id)
 		},
 	} {
 		for _, nudge := range []struct {
@@ -1908,7 +1908,7 @@ func TestWorkLadderNoticeTypedByARunningLaneHost(t *testing.T) {
 	if arm, reason := lc.op(m.Op).Outcome.Effective(); arm != opjournal.ArmSucceeded {
 		t.Fatalf("outcome %s{%s}, want succeeded", arm, reason)
 	}
-	text := fmt.Sprintf(ladderStartedNudge, id)
+	text := fmt.Sprintf(defaultHeldClaimNudge, id)
 	if ns := lc.f.nudges(); len(ns) != 1 || ns[0].Message != reminderGolden("planner", text) {
 		t.Fatalf("typed %+v, want one reminder block carrying %q", ns, text)
 	}

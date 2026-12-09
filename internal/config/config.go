@@ -3893,14 +3893,15 @@ type Agent struct {
 	PromptTemplate string `toml:"prompt_template,omitempty"`
 	// Nudge is text typed into the agent's session after startup.
 	// Used for CLI agents that don't accept command-line prompts. Nudge is
-	// startup text only: claim recovery does not resend it. The stalled-claim
-	// backstop, a warm reuse, the work ladder's nudges and the execution
-	// backstop's started seat send a built-in "gc hook --claim" line whatever
-	// Nudge says, and none to a session whose template names no configured
-	// agent. The exception is the two older backstops that run under the
-	// legacy reconciler or with [daemon] work_ladder = "off": the continuation
-	// backstop and the execution backstop's unstarted seat still resend Nudge,
-	// and send nothing when it is empty.
+	// startup text only: claim recovery does not resend it. The work ladder's
+	// nudges, the stalled-claim backstop, a warm reuse and the execution
+	// backstop's started seat send a built-in "gc hook --claim" line (gc.exe
+	// on Windows) whatever Nudge says; all but the work ladder send none to a
+	// session whose template names no configured agent. Under the legacy
+	// reconciler or with [daemon] work_ladder = "off", the backstops the work
+	// ladder replaces run instead, and two of them are the exception: the
+	// continuation backstop and the execution backstop's unstarted seat still
+	// resend Nudge, and send nothing when it is empty.
 	Nudge string `toml:"nudge,omitempty"`
 	// Session overrides the session transport for this agent.
 	// "" (default) uses the city-level session provider (typically tmux).
