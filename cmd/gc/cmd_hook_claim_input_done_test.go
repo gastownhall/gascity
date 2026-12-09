@@ -250,6 +250,56 @@ func TestWorkflowInputDoneRootStampBeatsStepStamp(t *testing.T) {
 	}
 }
 
+// TestWorkflowInputDoneUnknownLifecycleStampFailsLoud pins the loud path for
+// a stamp the claim path does not understand (#8870) — say, one written by a
+// newer compiler: its settlement semantics must not be guessed, the check
+// fails naming the root and the stored value, and the caller keeps the
+// candidate. Case and surrounding whitespace are normalized first, so a
+// padded or upper-cased known stamp is still recognized.
+func TestWorkflowInputDoneUnknownLifecycleStampFailsLoud(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stamp   string
+		wantErr bool
+	}{
+		{name: "unknown stamp errors", stamp: "banana", wantErr: true},
+		{name: "padded unknown stamp errors", stamp: " banana ", wantErr: true},
+		{name: "padded uppercase graph is recognized", stamp: " Graph "},
+		{name: "padded uppercase external is recognized", stamp: " External "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, root, _ := seedDoneWorkflow(t, "closed")
+			if err := store.Update(root.ID, beads.UpdateOpts{Metadata: map[string]string{
+				beadmeta.InputLifecycleMetadataKey: tc.stamp,
+			}}); err != nil {
+				t.Fatalf("stamp root: %v", err)
+			}
+			step, err := store.Create(beads.Bead{Title: "stamped step", Metadata: map[string]string{
+				beadmeta.RootBeadIDMetadataKey:    root.ID,
+				beadmeta.InputConvoyIDMetadataKey: root.Metadata[beadmeta.InputConvoyIDMetadataKey],
+				beadmeta.RoutedToMetadataKey:      "rig/worker",
+			}})
+			if err != nil {
+				t.Fatalf("create step: %v", err)
+			}
+
+			_, _, err = workflowInputCompleteIn(store, step, nil)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("stamp %q: no error; an unrecognized input_lifecycle must fail the check instead of guessing its meaning", tc.stamp)
+				}
+				if !strings.Contains(err.Error(), root.ID) || !strings.Contains(err.Error(), strings.TrimSpace(tc.stamp)) {
+					t.Fatalf("error %q must name the root %s and the stored stamp %q", err, root.ID, tc.stamp)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("stamp %q: %v; case and whitespace normalization must recognize it", tc.stamp, err)
+			}
+		})
+	}
+}
+
 // TestWorkflowRootIDForInputCheck pins which bead a candidate's input check
 // reads as its workflow root: the root a step names wins over an input convoy
 // id the step also carries; a bead is its own root only when it names no

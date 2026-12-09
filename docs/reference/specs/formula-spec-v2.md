@@ -720,7 +720,9 @@ dead work poured for an input that will never change. The root's
 looks, the claim path reports pending and keeps serving the workflow (#8870);
 `external`, the default when the root carries no stamp, keeps the
 terminal-input retirement. Only the authoritative root's stamp decides — a
-step's copied `gc.input_convoy_id` or lifecycle metadata never does.
+step's copied `gc.input_convoy_id` or lifecycle metadata never does. A
+stamp the claim path does not understand fails the check loudly and keeps
+the candidate rather than retiring on a guessed meaning.
 
 **Control dispatch.** The orchestrator's control dispatcher processes every
 open control bead by `gc.kind`: `retry`, `ralph`, `check`, `retry-eval`,

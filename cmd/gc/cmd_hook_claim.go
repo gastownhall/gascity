@@ -2439,9 +2439,16 @@ func workflowInputDoneAcross(ctx context.Context, graph beads.Store, work beads.
 	// the default when the root carries no stamp — keeps the terminal-input
 	// retirement. Only the authoritative root's stamp decides; a step's
 	// copied metadata never does (workflowRootIDForInputCheck already
-	// resolved the candidate to this root).
-	if strings.EqualFold(strings.TrimSpace(root.Metadata[beadmeta.InputLifecycleMetadataKey]), beadmeta.InputLifecycleGraph) {
+	// resolved the candidate to this root). A stamp this build does not
+	// understand (a newer compiler wrote it) fails the check loudly rather
+	// than retiring on a guessed meaning.
+	stamp := strings.TrimSpace(root.Metadata[beadmeta.InputLifecycleMetadataKey])
+	if strings.EqualFold(stamp, beadmeta.InputLifecycleGraph) {
 		return pending, nil
+	}
+	if stamp != "" && !strings.EqualFold(stamp, beadmeta.InputLifecycleExternal) {
+		return pending, fmt.Errorf("workflow root %s carries unrecognized %s %q (known: %s, %s); keeping the workflow",
+			rootID, beadmeta.InputLifecycleMetadataKey, root.Metadata[beadmeta.InputLifecycleMetadataKey], beadmeta.InputLifecycleGraph, beadmeta.InputLifecycleExternal)
 	}
 	convoyID := strings.TrimSpace(root.Metadata[beadmeta.InputConvoyIDMetadataKey])
 	if convoyID == "" {

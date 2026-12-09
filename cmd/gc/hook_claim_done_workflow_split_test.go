@@ -323,6 +323,28 @@ func TestClassRoutedHookRetiresABindingResidentExternalWorkflow(t *testing.T) {
 	}
 }
 
+// An input_lifecycle stamp the claim path does not understand keeps the
+// workflow instead of retiring on a guessed meaning (#8870): the check fails
+// loudly — stderr names the root and the stored value — and nothing closes.
+// Such a stamp means a newer compiler wrote the root; guessing could retire
+// a graph-owned workflow's live tail.
+func TestClassRoutedHookKeepsABindingResidentWorkflowWithUnknownStamp(t *testing.T) {
+	f := newDoneWorkflowSplitFixture(t, true)
+	if err := f.binding.SetMetadata(f.root.ID, beadmeta.InputLifecycleMetadataKey, "banana"); err != nil {
+		t.Fatal(err)
+	}
+	ops := classRoutedHookClaimOps(f.baseOps(t), f.route)
+
+	kept, stderr := f.retire(t, ops, f.step)
+	if len(kept) != 1 {
+		t.Fatalf("candidate %s dropped (stderr=%q); an unrecognized input_lifecycle stamp must keep the workflow, not retire on a guess", f.step.ID, stderr)
+	}
+	if !strings.Contains(stderr, f.root.ID) || !strings.Contains(stderr, "banana") {
+		t.Errorf("stderr = %q, want it to name the stamped root %s and the stored value", stderr, f.root.ID)
+	}
+	f.assertOpen(t, f.root.ID, f.step.ID)
+}
+
 // A binding-resident workflow whose input convoy is gone from the work store
 // is retired only on the city-wide absence proof: input still held by another
 // store keeps the candidate, and input absent everywhere closes the root and
