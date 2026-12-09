@@ -125,6 +125,8 @@ go_test(
         "checks_order_firing_floor_test.go",
         "checks_order_firing_test.go",
         "checks_order_outcome_scale_test.go",
+        "checks_order_outcome_skipped_repro_test.go",
+        "checks_order_outcome_skipped_test.go",
         "checks_order_outcome_test.go",
         "checks_pack_credentials_test.go",
         "checks_program_capture_test.go",

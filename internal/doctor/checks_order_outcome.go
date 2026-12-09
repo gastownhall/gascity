@@ -55,8 +55,9 @@ func nearControllerStart(ts time.Time, starts []time.Time, grace time.Duration) 
 
 // consecutiveOrderFailures counts trailing order.failed events for one order.
 //
-// outcomes must hold order.completed and order.failed events ordered by Seq
-// ascending; the walk runs newest-first and stops at the first success.
+// outcomes must hold order.completed, order.failed and order.skipped events
+// ordered by Seq ascending; the walk runs newest-first and stops at the first
+// non-failure (a completion, or the skip declaration that follows one).
 //
 // A success always ends the streak, even if it falls within the post-start grace
 // window. The grace window skips only spurious FAILURES (neither counting them nor
@@ -99,6 +100,15 @@ func consecutiveOrderFailures(outcomes []events.Event, subject string, starts []
 	return streak, lastMessage, sawOutcome, skipped
 }
 
+// orderDeclaration carries the newest order.skipped declaration for one order
+// when that skip is the order's latest outcome event. Presence is tracked
+// separately from the message so an empty or unreadable declaration still
+// counts as declared and can never be reported as success.
+type orderDeclaration struct {
+	present bool
+	message string
+}
+
 // classifyOrderOutcome turns one order's failure streak into a doctor result.
 //
 // skipped is the grace-window-skipped-failure count from consecutiveOrderFailures.
@@ -106,7 +116,12 @@ func consecutiveOrderFailures(outcomes []events.Event, subject string, starts []
 // inside the post-start grace window); reporting "last run succeeded" would be
 // a false statement in the diagnostic tool at exactly the moment an operator is
 // most likely reading it — just after a restart.
-func classifyOrderOutcome(order orders.Order, streak int, threshold int, lastMessage string, sawOutcome bool, skipped int) (CheckStatus, string) {
+//
+// declared is set when the order's latest outcome event is an order.skipped —
+// the run exited 0 (a completion precedes the declaration) but part of its
+// work did not run. The declaration is exposed instead of claiming success;
+// skips never count as failures, so the failure-streak branches are unchanged.
+func classifyOrderOutcome(order orders.Order, streak int, threshold int, lastMessage string, sawOutcome bool, skipped int, declared orderDeclaration) (CheckStatus, string) {
 	name := orderDisplayName(order)
 
 	if !sawOutcome {
@@ -115,6 +130,12 @@ func classifyOrderOutcome(order orders.Order, streak int, threshold int, lastMes
 	if streak == 0 {
 		if skipped > 0 {
 			return StatusOK, fmt.Sprintf("%s: %d recent failure(s) within controller-start grace window", name, skipped)
+		}
+		if declared.present {
+			if strings.TrimSpace(declared.message) != "" {
+				return StatusWarning, fmt.Sprintf("%s: last run exited successfully but declared skipped outcome: %q", name, declared.message)
+			}
+			return StatusWarning, fmt.Sprintf("%s: last run exited successfully but declared a skipped outcome (no declaration message recorded)", name)
 		}
 		return StatusOK, fmt.Sprintf("%s: last run succeeded", name)
 	}
@@ -210,6 +231,7 @@ func (c *OrderOutcomeHealthyCheck) Run(ctx *CheckContext) *CheckResult {
 	worst := StatusOK
 	monitored := 0
 	failing := 0
+	declared := 0
 	var firstFailingHint string
 	suspendedRigs := orderFiringCurrentSuspendedRigs(c.cfg, cityPath)
 
@@ -226,19 +248,32 @@ func (c *OrderOutcomeHealthyCheck) Run(ctx *CheckContext) *CheckResult {
 		}
 		monitored++
 
-		streak, lastMessage, sawOutcome, skipped := consecutiveOrderFailures(log.bySubject[order.ScopedName()], order.ScopedName(), log.starts, c.grace)
-		status, detail := classifyOrderOutcome(order, streak, c.threshold, lastMessage, sawOutcome, skipped)
+		outcomes := log.bySubject[order.ScopedName()]
+		streak, lastMessage, sawOutcome, skipped := consecutiveOrderFailures(outcomes, order.ScopedName(), log.starts, c.grace)
+		// A declaration is the order's LATEST outcome: a newer completion or
+		// failure supersedes an older one, and a newer grace-suppressed
+		// failure keeps the grace diagnostic (classifyOrderOutcome checks
+		// skipped first). The message is quoted as recorded, never parsed.
+		var decl orderDeclaration
+		if n := len(outcomes); n > 0 && outcomes[n-1].Type == events.OrderSkipped {
+			decl = orderDeclaration{present: true, message: outcomes[n-1].Message}
+		}
+		status, detail := classifyOrderOutcome(order, streak, c.threshold, lastMessage, sawOutcome, skipped, decl)
 		worst = worseStatus(worst, status)
 		result.Details = append(result.Details, detail)
 		if status != StatusOK {
-			failing++
-			if firstFailingHint == "" {
-				// gc order history takes a bare name positionally and filters
-				// on a.Name; the scoped form matches zero orders on the
-				// local-iterator path used when the supervisor API is
-				// unavailable — exactly when someone is debugging a broken
-				// city. orderHistoryHintTarget yields the --rig form instead.
-				firstFailingHint = orderHistoryHintTarget(order)
+			if streak >= c.threshold {
+				failing++
+				if firstFailingHint == "" {
+					// gc order history takes a bare name positionally and filters
+					// on a.Name; the scoped form matches zero orders on the
+					// local-iterator path used when the supervisor API is
+					// unavailable — exactly when someone is debugging a broken
+					// city. orderHistoryHintTarget yields the --rig form instead.
+					firstFailingHint = orderHistoryHintTarget(order)
+				}
+			} else {
+				declared++
 			}
 		}
 	}
@@ -250,11 +285,16 @@ func (c *OrderOutcomeHealthyCheck) Run(ctx *CheckContext) *CheckResult {
 	}
 
 	result.Status = worst
-	if worst == StatusOK {
+	switch {
+	case worst == StatusOK:
 		result.Message = "all scheduled orders succeeding"
-	} else {
+	case failing > 0:
 		result.Message = fmt.Sprintf("%d order(s) failing repeatedly", failing)
 		result.FixHint = fmt.Sprintf(orderOutcomeInspectHintFmt, firstFailingHint)
+	default:
+		// Declarations alone: no order is failing repeatedly, so the
+		// all-success text would be a lie, but a failure count would be too.
+		result.Message = "no repeated scheduled-order execution failures; declared outcomes present"
 	}
 	return result
 }
@@ -262,17 +302,18 @@ func (c *OrderOutcomeHealthyCheck) Run(ctx *CheckContext) *CheckResult {
 // orderOutcomeLog is everything order-outcome-healthy needs from the event log,
 // gathered in a single read.
 type orderOutcomeLog struct {
-	// bySubject holds each order's order.completed and order.failed events in
-	// Seq order, keyed by the order's scoped name.
+	// bySubject holds each order's order.completed, order.failed and
+	// order.skipped events in Seq order, keyed by the order's scoped name.
 	bySubject map[string][]events.Event
 	// starts holds every controller.started timestamp — see nearControllerStart.
 	starts []time.Time
 }
 
-// readOrderOutcomeLog reads order.completed, order.failed and controller.started
-// in ONE pass over the log. The log is not rotated in practice and reached
-// 151MB, so each extra pass cost ~30s; the events reader screens raw lines by
-// type before decoding, which is what keeps a single pass cheap.
+// readOrderOutcomeLog reads order.completed, order.failed, order.skipped and
+// controller.started in ONE pass over the log. The log is not rotated in
+// practice and reached 151MB, so each extra pass cost ~30s; the events reader
+// screens raw lines by type before decoding, which is what keeps a single
+// pass cheap.
 //
 // The read stops early, returning an error, once ctx reports the check
 // abandoned. A nil ctx is never abandoned.
@@ -281,7 +322,7 @@ func readOrderOutcomeLog(ctx *CheckContext, eventPath string) (orderOutcomeLog, 
 	defer cancel()
 
 	evts, err := events.ReadFilteredContext(goCtx, eventPath, events.Filter{
-		Types: []string{events.OrderCompleted, events.OrderFailed, events.ControllerStarted},
+		Types: []string{events.OrderCompleted, events.OrderFailed, events.OrderSkipped, events.ControllerStarted},
 	})
 	if err != nil {
 		return orderOutcomeLog{}, err
