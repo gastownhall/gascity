@@ -1630,7 +1630,7 @@ calls = 2
 [[count]]
 path = "examples/bd/dolt/dog_exec_scripts_test.go"
 resource = "subprocess"
-calls = 4
+calls = 5
 
 [[count]]
 path = "examples/bd/dolt/health_order_test.go"
