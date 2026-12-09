@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
@@ -226,6 +227,45 @@ func TestResolvedSessionRuntimeCommandReplaysTemplateOverrides(t *testing.T) {
 	if command != "/bin/echo --effort high" {
 		t.Fatalf("command = %q, want %q", command, "/bin/echo --effort high")
 	}
+}
+
+// TestStartedConfigHashProvesACPTransportDoesNotLogFallback locks the #8507
+// fix's scope: the transport-detection hash probe resolves commands solely to
+// compare fingerprints, so when invalid option pins push both resolutions to
+// their fallback branches, it stays silent — only the operational resolvers
+// warn. The boolean hash result is not under test here.
+func TestStartedConfigHashProvesACPTransportDoesNotLogFallback(t *testing.T) {
+	fs := newSessionFakeState(t)
+	srv := New(fs)
+	resolved := &config.ResolvedProvider{
+		Name:       "probe",
+		Command:    "probe-cli",
+		ACPCommand: "probe-cli",
+		ACPArgs:    []string{"acp"},
+		OptionsSchema: []config.ProviderOption{{
+			Key: "permission_mode",
+			Choices: []config.OptionChoice{
+				{Value: "default", FlagArgs: []string{"--mode", "default"}},
+				{Value: "plan", FlagArgs: []string{"--mode", "plan"}},
+			},
+		}},
+	}
+	info := session.Info{
+		ID:       "sess-hash",
+		Template: "probe",
+		Command:  "probe-cli --mode default",
+		WorkDir:  t.TempDir(),
+	}
+	metadata := map[string]string{
+		"started_config_hash": "0123456789abcdef",
+		"template_overrides":  `{"permission_mode":"bogus"}`,
+	}
+
+	var buf bytes.Buffer
+	restore := captureLog(t, &buf)
+	srv.startedConfigHashProvesACPTransport(info, metadata, resolved, info.WorkDir, "acp", "")
+	restore()
+	assertNoSessionFallbackWarning(t, buf.String(), info.ID)
 }
 
 func TestShouldPreserveStoredRuntimeCommandForTransportRejectsExecutableOnlyMatch(t *testing.T) {

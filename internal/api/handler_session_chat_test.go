@@ -312,6 +312,7 @@ func TestBuildSessionResumeFallsBackToStoredCommandWhenTemplateOverridesInvalid(
 // one warning naming the session and the resolution error. The configured
 // resume command keeps its own silent fallback, and an empty stored command
 // falls back to the configured launch command, each still with exactly one
+// warning. A pin the schema declares is honored in the command with no
 // warning.
 func TestBuildSessionResumeLogsUnhonoredTemplateOptionPin(t *testing.T) {
 	// Guard the fixture: the direct builder must reject the undeclared pin,
@@ -333,20 +334,24 @@ func TestBuildSessionResumeLogsUnhonoredTemplateOptionPin(t *testing.T) {
 
 	for _, tc := range []struct {
 		name           string
+		overrides      string
 		storedCommand  string
 		resumeCommand  string
 		sessionKey     string
 		wantCommand    string
 		wantDiagnostic string
+		noWarning      bool
 	}{
 		{
 			name:           "undeclared closed-option value",
+			overrides:      `{"permission_mode":"bogus"}`,
 			storedCommand:  "probe-cli --mode default",
 			wantCommand:    "probe-cli --mode default",
 			wantDiagnostic: "invalid value for permission_mode: bogus",
 		},
 		{
 			name:           "configured resume command survives an invalid pin",
+			overrides:      `{"permission_mode":"bogus"}`,
 			storedCommand:  "probe-cli --mode default",
 			resumeCommand:  "probe-cli resume {{.SessionKey}}",
 			sessionKey:     "key-7",
@@ -355,9 +360,17 @@ func TestBuildSessionResumeLogsUnhonoredTemplateOptionPin(t *testing.T) {
 		},
 		{
 			name:           "empty stored command falls back to the configured command",
+			overrides:      `{"permission_mode":"bogus"}`,
 			storedCommand:  "",
 			wantCommand:    "probe-cli",
 			wantDiagnostic: "invalid value for permission_mode: bogus",
+		},
+		{
+			name:          "declared choice is honored without warning",
+			overrides:     `{"permission_mode":"plan"}`,
+			storedCommand: "probe-cli --mode default",
+			wantCommand:   "probe-cli --mode plan",
+			noWarning:     true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -374,7 +387,7 @@ func TestBuildSessionResumeLogsUnhonoredTemplateOptionPin(t *testing.T) {
 			if tc.sessionKey != "" {
 				info.SessionKey = tc.sessionKey
 			}
-			if err := fs.cityBeadStore.SetMetadata(info.ID, "template_overrides", `{"permission_mode":"bogus"}`); err != nil {
+			if err := fs.cityBeadStore.SetMetadata(info.ID, "template_overrides", tc.overrides); err != nil {
 				t.Fatalf("SetMetadata(template_overrides): %v", err)
 			}
 
@@ -389,7 +402,11 @@ func TestBuildSessionResumeLogsUnhonoredTemplateOptionPin(t *testing.T) {
 			if got, want := cmd, tc.wantCommand; got != want {
 				t.Fatalf("resume command = %q, want %q", got, want)
 			}
-			assertSessionFallbackWarning(t, buf.String(), info.ID, tc.wantDiagnostic)
+			if tc.noWarning {
+				assertNoSessionFallbackWarning(t, buf.String(), info.ID)
+			} else {
+				assertSessionFallbackWarning(t, buf.String(), info.ID, tc.wantDiagnostic)
+			}
 		})
 	}
 }

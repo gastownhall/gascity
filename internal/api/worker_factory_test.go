@@ -685,17 +685,31 @@ func assertSessionFallbackWarning(t *testing.T, logOutput, sessionID, wantDiagno
 	}
 }
 
+// assertNoSessionFallbackWarning asserts the fallback-warning diagnostic
+// marker appears on no log line at all.
+func assertNoSessionFallbackWarning(t *testing.T, logOutput, sessionID string) {
+	t.Helper()
+	const marker = "unhonored template option pin"
+	for _, line := range strings.Split(strings.TrimSpace(logOutput), "\n") {
+		if strings.Contains(line, marker) {
+			t.Fatalf("unexpected fallback warning for session %s:\n  %s", sessionID, line)
+		}
+	}
+}
+
 // TestResolveWorkerSessionRuntimeLogsUnhonoredTemplateOptionPin locks #8507
 // on the production seam: when a session's pinned template option cannot be
 // honored, the worker-factory resolver still resolves with the fallback
 // command but says so — one warning naming the session and the resolution
-// error, matching the cmd/gc worker path's warn-and-continue behavior.
+// error, matching the cmd/gc worker path's warn-and-continue behavior. A pin
+// the schema declares is honored in the command with no warning.
 func TestResolveWorkerSessionRuntimeLogsUnhonoredTemplateOptionPin(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		overrides      string
 		wantCommand    string
 		wantDiagnostic string
+		noWarning      bool
 	}{
 		{
 			name:           "undeclared closed-option value",
@@ -708,6 +722,12 @@ func TestResolveWorkerSessionRuntimeLogsUnhonoredTemplateOptionPin(t *testing.T)
 			overrides:      `{"effort":"high"}`,
 			wantCommand:    "probe-cli --mode default",
 			wantDiagnostic: "unknown option: effort",
+		},
+		{
+			name:        "declared choice is honored without warning",
+			overrides:   `{"permission_mode":"plan"}`,
+			wantCommand: "probe-cli --mode plan",
+			noWarning:   true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -735,7 +755,11 @@ func TestResolveWorkerSessionRuntimeLogsUnhonoredTemplateOptionPin(t *testing.T)
 			if got, want := runtimeCfg.Command, tc.wantCommand; got != want {
 				t.Fatalf("Command = %q, want %q", got, want)
 			}
-			assertSessionFallbackWarning(t, buf.String(), info.ID, tc.wantDiagnostic)
+			if tc.noWarning {
+				assertNoSessionFallbackWarning(t, buf.String(), info.ID)
+			} else {
+				assertSessionFallbackWarning(t, buf.String(), info.ID, tc.wantDiagnostic)
+			}
 		})
 	}
 }
