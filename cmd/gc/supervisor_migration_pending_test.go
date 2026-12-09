@@ -700,6 +700,50 @@ func TestMigrationPendingEventPayloadPerScope(t *testing.T) {
 	}
 }
 
+// A city that pins its bd gets the command gc start prints for its scope: the
+// pinned bd for a store bd serves, and the pin's directory first on PATH for a
+// `gc bd` row whose resolver runs another bd.
+func TestMigrationPendingEventPayloadRunsTheCitysPinnedBD(t *testing.T) {
+	cityPath, pinned := writeBDPinnedCity(t)
+	bdBinary := cityBDBinary(cityPath)
+	if bdBinary != pinned {
+		t.Fatalf("cityBDBinary = %q, want the city's pin %q", bdBinary, pinned)
+	}
+	scopes := []schemaProbeScope{
+		{Kind: "city", Root: cityPath},
+		{Kind: "rig", Name: "frontend", Root: "/srv/rigs/frontend", ViaGC: true, GCBDBinary: "/usr/bin/bd"},
+		{Kind: "rig", Name: "backend", Root: "/srv/rigs/backend", ViaGC: true, GCBDBinary: pinned},
+	}
+	inCity := "cd " + shellQuoteIfNeeded(cityPath) + " && "
+	tests := []struct {
+		name, msg, want string
+	}{
+		{
+			"store bd serves: the pinned bd",
+			"init: beads lifecycle: init city beads: " + bd14ProxiedRead,
+			inCity + "BEADS_DIR=" + shellQuoteIfNeeded(filepath.Join(cityPath, ".beads")) + " " + shellQuoteIfNeeded(pinned) + " migrate schema",
+		},
+		{
+			"gc bd runs another bd: the pin's directory first on PATH",
+			`init: beads lifecycle: init rig "frontend" beads: ` + bd14ProxiedRead,
+			inCity + "PATH=" + shellQuoteIfNeeded(filepath.Dir(pinned)) + `:"$PATH" gc bd --city ` + shellQuoteIfNeeded(cityPath) + " --rig frontend migrate schema",
+		},
+		{
+			"gc bd runs the pin: the plain gc bd row",
+			`init: beads lifecycle: init rig "backend" beads: ` + bd14ProxiedRead,
+			inCity + "gc bd --city " + shellQuoteIfNeeded(cityPath) + " --rig backend migrate schema",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stubMigrationEventScopes(t, scopes)
+			if got := migrationPendingEventPayload(cityPath, tt.msg, bdBinary).Command; got != tt.want {
+				t.Fatalf("command = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 // An unidentified scope never loads the city config: the payload falls back
 // to the bare command without a lookup.
 func TestMigrationPendingEventPayloadSkipsLookupWithoutScope(t *testing.T) {

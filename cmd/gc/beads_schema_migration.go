@@ -1448,14 +1448,12 @@ func migrationPendingEventPayload(cityPath, msg, bdBinary string) events.BeadsSc
 			if sc.Kind != kind || sc.Name != name {
 				continue
 			}
-			command = migrationCommandFor(scopeSchemaState{
-				Kind:     sc.Kind,
-				Name:     sc.Name,
-				Root:     sc.Root,
-				ViaGC:    sc.ViaGC,
-				CityPath: cityPath,
-				Remedy:   r.Remedy,
-			})
+			// The scope's state as gc start's probe builds it
+			// (probeCitySchemaStates, with the city's bd), so the command runs
+			// the city's pinned bd the same way the printed guidance does.
+			st := sc.state(cityPath, bdBinary)
+			st.Remedy = r.Remedy
+			command = migrationCommandFor(st)
 			break
 		}
 	}
