@@ -350,6 +350,24 @@ func TestBdStoreCreateDoesNotRetryIdlessAmbiguousConnectionLoss(t *testing.T) {
 	}
 }
 
+// TestBdStoreCreateWithoutIDDoesNotRetryOwnExecTimeout guards that the
+// read-path timeout exclusion leaves write ambiguity alone: an id-less create
+// killed at its exec deadline may have committed, so it is never replayed.
+func TestBdStoreCreateWithoutIDDoesNotRetryOwnExecTimeout(t *testing.T) {
+	calls := 0
+	runner := func(_, _ string, _ ...string) ([]byte, error) {
+		calls++
+		return nil, fmt.Errorf("timed out after 2m0s: %w", beads.ErrBDCommandTimeout)
+	}
+	_, err := beads.NewBdStore("/city", runner).Create(beads.Bead{Title: "maybe committed"})
+	if !errors.Is(err, beads.ErrBDCommandTimeout) {
+		t.Fatalf("Create() error = %v, want it to wrap ErrBDCommandTimeout", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1 so an id-less timed-out create is not replayed", calls)
+	}
+}
+
 // --- Get ---
 
 func TestBdStoreGet(t *testing.T) {
