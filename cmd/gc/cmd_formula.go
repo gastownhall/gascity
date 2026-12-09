@@ -1353,6 +1353,10 @@ func formulaCookLiveInputConvoyGraphRoots(store beads.Store, inputConvoyID, allo
 	return roots, nil
 }
 
+// closeFormulaCookFailedGraphV2Roots settles the roots under the cook's graph
+// root key before the same-key lookup: failed roots are closed and chains a
+// killed client left mid-instantiation are resumed or retired (see
+// molecule.RecoverKeyedRoots).
 func closeFormulaCookFailedGraphV2Roots(store beads.Store, recipe *formula.Recipe) error {
 	// store may hold a graph or a v1 work molecule: a relabel until the T7 Molecule intent (typed-store T5a).
 	storeMolecule := beads.GraphMolecule(beads.GraphStore{Store: store})
@@ -1363,19 +1367,7 @@ func closeFormulaCookFailedGraphV2Roots(store beads.Store, recipe *formula.Recip
 	if key == "" {
 		return nil
 	}
-	matches, err := sourceworkflow.KeyedRoots(storeMolecule, beadmeta.Graphv2RootKeyMetadataKey, key)
-	if err != nil {
-		return fmt.Errorf("looking up failed formulas v2 roots for key %s: %w", key, err)
-	}
-	for _, root := range matches {
-		if root.Status == "closed" || root.Metadata[beadmeta.MoleculeFailedMetadataKey] != "true" {
-			continue
-		}
-		if _, err := sourceworkflow.CloseWorkflowSubtree(storeMolecule, root.ID); err != nil {
-			return fmt.Errorf("closing failed formulas v2 root %s: %w", root.ID, err)
-		}
-	}
-	return nil
+	return molecule.RecoverKeyedRoots(storeMolecule, beadmeta.Graphv2RootKeyMetadataKey, key)
 }
 
 func existingFormulaCookGraphV2Root(store beads.Store, recipe *formula.Recipe) (*molecule.Result, error) {
