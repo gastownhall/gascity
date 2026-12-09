@@ -7686,7 +7686,7 @@ func runGcBeadsBdInitForTest(t *testing.T, script, cityPath, binDir string, extr
 	return cmd.CombinedOutput()
 }
 
-func TestGcBeadsBdInitMetadataOnlyFallsThroughToForcedBdInitWithPinnedDatabaseWhenSchemaMissing(t *testing.T) {
+func TestGcBeadsBdInitMetadataOnlyFallsThroughToPlainBdInitWithPinnedDatabaseWhenSchemaMissing(t *testing.T) {
 	cityPath := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
 		t.Fatal(err)
@@ -7725,16 +7725,12 @@ case "$cmd" in
       echo "legacy Dolt server workspace detected; explicit migration is required" >&2
       exit 3
     fi
-    has_force=false
     for arg in "$@"; do
-      if [ "$arg" = "--force" ]; then
-        has_force=true
+      if [ "$arg" = "--force" ] || [ "$arg" = "--reinit-local" ]; then
+        echo "bd init must not reinitialize: a verified-empty store has nothing to reinit over" >&2
+        exit 2
       fi
     done
-    if [ "$has_force" != "true" ]; then
-      echo "bd init fallback must force reinitialize existing workspace" >&2
-      exit 2
-    fi
     printf '1\n' > %q
     printf '%%s\n' "$@" > %q
     exit 0
@@ -7778,6 +7774,10 @@ case "$query" in
     fi
     exit 0
     ;;
+  *"FROM information_schema.tables WHERE table_schema = 'hq'"*)
+    printf 'cnt\n0\n'
+    exit 0
+    ;;
   'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''types.custom'\'', '\''molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step,startup-health-episode,op,stalled-bead-episode'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
     exit 0
     ;;
@@ -7803,9 +7803,14 @@ esac
 		t.Fatalf("expected bd init fallback to run: %v", err)
 	}
 	got := string(data)
-	for _, want := range []string{"--force", "--server", "-p", "gc", "--database", "hq", cityPath} {
+	for _, want := range []string{"init", "--quiet", "--server", "-p", "gc", "--database", "hq", cityPath} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("bd init argv missing %q:\n%s", want, got)
+		}
+	}
+	for _, banned := range []string{"--force", "--reinit-local"} {
+		if strings.Contains(got, banned) {
+			t.Fatalf("bd init argv must not carry %q over a store the init lock reconfirmed empty:\n%s", banned, got)
 		}
 	}
 	if strings.Contains(got, "-p hq") {
@@ -7936,6 +7941,10 @@ case "$query" in
       echo "table not found: config" >&2
       exit 1
     fi
+    exit 0
+    ;;
+  *"FROM information_schema.tables WHERE table_schema = 'hq'"*)
+    printf 'cnt\n0\n'
     exit 0
     ;;
   'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''types.custom'\'', '\''molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step,startup-health-episode,op,stalled-bead-episode'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
@@ -8211,16 +8220,18 @@ esac
 	}
 }
 
-// TestGcBeadsBdInitKeepsMetadataAndReseedsForcedOnRetryAfterForcedFallback pins
-// the retry sequence for a metadata-only scope whose forced init "succeeds"
-// but leaves the schema missing.
-//
-// bd >= 1.2 reads a .beads/dolt root with no metadata beside it as a pre-1.0
-// workspace ("legacy Dolt workspace detected") and refuses to init it, so the
-// retry must keep the canonical server-mode metadata in place and let the
-// re-exec's schema-missing branch re-seed with --force. Measured on the real
-// binary (TestManagedBdRigProviderStoreRecoversAfterHardKillPortRebind).
-func TestGcBeadsBdInitKeepsMetadataAndReseedsForcedOnRetryAfterForcedFallback(t *testing.T) {
+// TestGcBeadsBdInitReinitsPlainlyOnRetryWhenSchemaStaysInvisible pins the
+// retry sequence for a metadata-only scope whose init "succeeds" but leaves
+// the schema missing: the GC_BD_INIT_RETRY re-exec runs a second init, and
+// neither invocation may carry bd's destructive --force/--reinit-local —
+// each seeds over a store the locked revalidation has proven empty (or, once
+// the first init consumed gc's stub, over a scope with no gc metadata at
+// all). The locked revalidation's first bd-table count read also times out
+// once before answering zero, so the first init only stays plain when the
+// probe retries an undetermined read instead of falling back to --force
+// (gascity#6631). Measured on the real binary
+// (TestManagedBdRigProviderStoreRecoversAfterHardKillPortRebind).
+func TestGcBeadsBdInitReinitsPlainlyOnRetryWhenSchemaStaysInvisible(t *testing.T) {
 	cityPath := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
 		t.Fatal(err)
@@ -8245,6 +8256,7 @@ func TestGcBeadsBdInitKeepsMetadataAndReseedsForcedOnRetryAfterForcedFallback(t 
 	initCountFile := filepath.Join(t.TempDir(), "bd-init-count")
 	initArgsFile := filepath.Join(t.TempDir(), "bd-init-args")
 	initStateFile := filepath.Join(t.TempDir(), "bd-init-state")
+	issuesSeenFile := filepath.Join(t.TempDir(), "bd-issues-count-seen")
 	fakeBd := filepath.Join(binDir, "bd")
 	fakeBdScript := fmt.Sprintf(`#!/bin/sh
 set -eu
@@ -8309,6 +8321,27 @@ case "$query" in
     fi
     exit 0
     ;;
+  *"IN ('issues',"*)
+    # The locked revalidation's first read of the bd-table count times out
+    # once: the retry probe must ask again and seed plainly, where a single
+    # undetermined read falls back to --force (gascity#6631).
+    seen=0
+    if [ -f %q ]; then
+      seen=$(cat %q)
+    fi
+    seen=$((seen + 1))
+    printf '%%s\n' "$seen" > %q
+    if [ "$seen" -eq 2 ]; then
+      echo "query timed out" >&2
+      exit 1
+    fi
+    printf 'cnt\n0\n'
+    exit 0
+    ;;
+  *"FROM information_schema.tables WHERE table_schema = 'hq'"*)
+    printf 'cnt\n0\n'
+    exit 0
+    ;;
   'USE `+"`hq`"+`; INSERT INTO config (`+"`key`"+`, value) VALUES ('\''types.custom'\'', '\''molecule,convoy,message,event,gate,merge-request,agent,role,rig,session,spec,convergence,step,startup-health-episode,op,stalled-bead-episode'\'') ON DUPLICATE KEY UPDATE value = VALUES(value)')
     exit 0
     ;;
@@ -8319,7 +8352,7 @@ case "$query" in
     exit 0
     ;;
 esac
-`, initCountFile, initCountFile)
+`, initCountFile, initCountFile, issuesSeenFile, issuesSeenFile, issuesSeenFile)
 	if err := os.WriteFile(fakeDolt, []byte(fakeDoltScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -8334,13 +8367,16 @@ esac
 		t.Fatalf("read init state: %v", err)
 	}
 	gotState := string(stateData)
-	// Both inits must be forced AND both must keep the metadata: two
-	// identical lines, not one. A Contains over the same string twice proved
-	// only that one forced init ran; the retry that used to drop
-	// metadata.json and re-init plainly would have passed it.
-	want := "metadata=yes args=init --force --quiet --server -p gc --database hq"
+	// Two identical plain inits, not one: a Contains proved only that a
+	// single plain init ran, where the retry this test pins is the second
+	// one. Either invocation carrying --force (or bd seeing gc's metadata
+	// stub still in place) fails the count below.
+	want := "metadata=no args=init --quiet --server -p gc --database hq"
 	if got := strings.Count(gotState, want); got != 2 {
-		t.Fatalf("forced-with-metadata inits = %d, want 2:\n%s", got, gotState)
+		t.Fatalf("plain stub-aside inits = %d, want 2:\n%s", got, gotState)
+	}
+	if strings.Contains(gotState, "--force") || strings.Contains(gotState, "--reinit-local") {
+		t.Fatalf("bd init ran with --force/--reinit-local on the retry path:\n%s", gotState)
 	}
 	countData, err := os.ReadFile(initCountFile)
 	if err != nil {
@@ -8485,9 +8521,10 @@ esac
 //     database holds none of bd's tables and no migration history, so this
 //     init is the one that created it. Without it the database is already
 //     there, as for every database an earlier init or another client made.
-//   - tables-present: with database-absent, the database the CREATE found
-//     already holds bd's tables: a database that was on the server all along
-//     but read as absent (a USE that failed for a transient reason).
+//   - tables-present: the database holds bd's tables — a store that was on
+//     the server all along (with database-absent: one the CREATE found
+//     already populated, a USE that had failed for a transient reason) but
+//     whose schema probe reads missing.
 func gcBeadsBdHealTestStubs(t *testing.T, binDir, sqlLog, bdLog string, issueRows int) {
 	t.Helper()
 	writeExecutable(t, filepath.Join(binDir, "sleep"), "#!/bin/sh\nexit 0\n")
@@ -8556,7 +8593,6 @@ case "$query" in
     exit 0
     ;;
   *"FROM information_schema.tables WHERE table_schema = 'hq'"*)
-    if [ ! -f "$dir/database-absent" ]; then exit 0; fi
     if [ -f "$dir/tables-present" ]; then printf 'cnt\n4\n'; else printf 'cnt\n0\n'; fi
     exit 0
     ;;
@@ -8741,16 +8777,17 @@ func failedOnHeldInitLock(out []byte, err error) bool {
 		!strings.Contains(string(out), "flock: ")
 }
 
-// TestGcBeadsBdInitHealsInterruptedBootstrapBeforeForcing pins the recovery
+// TestGcBeadsBdInitHealsInterruptedBootstrapBeforeInit pins the recovery
 // for a gc-created database whose first bd bootstrap died between a
 // migration's DDL and its commit: the working set is dirty, there are no
 // issues, and bd's own one-shot heal cannot arm because bd was not the
 // process that created the database. The script must discard the working
-// set (DOLT_RESET --hard) and only then run the forced init; without the
-// reset, bd's dirty-table guard refuses every later open (CI, 2026-09-02:
-// "pending schema migrations alter pre-existing dirty tables: comments,
-// issues" from migration 0049's ALTERs).
-func TestGcBeadsBdInitHealsInterruptedBootstrapBeforeForcing(t *testing.T) {
+// set (DOLT_RESET --hard) and only then run the init — a plain one, over a
+// store the locked revalidation reconfirms empty; without the reset, bd's
+// dirty-table guard refuses every later open (CI, 2026-09-02: "pending
+// schema migrations alter pre-existing dirty tables: comments, issues" from
+// migration 0049's ALTERs).
+func TestGcBeadsBdInitHealsInterruptedBootstrapBeforeInit(t *testing.T) {
 	requireFlockForTest(t)
 	h := newGcBeadsBdHealTest(t, true, 0)
 
@@ -8765,8 +8802,11 @@ func TestGcBeadsBdInitHealsInterruptedBootstrapBeforeForcing(t *testing.T) {
 	if !strings.Contains(sql, "CALL DOLT_RESET('--hard')") {
 		t.Fatalf("expected DOLT_RESET('--hard') on the interrupted bootstrap, got:\n%s", sql)
 	}
-	if !strings.Contains(bdArgs, "init --force --quiet --server -p gc --database hq") {
-		t.Fatalf("expected a forced init after the reset, got:\n%s", bdArgs)
+	if !strings.Contains(bdArgs, "init --quiet --server -p gc --database hq") {
+		t.Fatalf("expected a plain init after the reset, got:\n%s", bdArgs)
+	}
+	if strings.Contains(bdArgs, "--force") || strings.Contains(bdArgs, "--reinit-local") {
+		t.Fatalf("the post-reset init must be plain; a reset store reconfirmed empty has nothing for bd's destructive reinit to protect:\n%s", bdArgs)
 	}
 	// Order: the reset must precede bd, or bd's guard fires on the dirty set.
 	// The bd stub logs to its own file, so compare against the reset's marker
@@ -8778,18 +8818,23 @@ func TestGcBeadsBdInitHealsInterruptedBootstrapBeforeForcing(t *testing.T) {
 }
 
 // TestGcBeadsBdInitNeverResetsADatabaseWithIssues is the safety half of the
-// heal: the same dirty working set on a database that holds user rows is not
-// a bootstrap, and the script must leave it alone (no DOLT_RESET), forcing
-// the init as before and letting bd's guard speak.
+// heal: the same dirty working set on a database that holds bd's own tables
+// is not a bootstrap, and the script must leave it alone (no DOLT_RESET) and
+// refuse to initialize over it at all, rather than forcing an init as the
+// old code did and letting bd's guard speak after the damage.
 func TestGcBeadsBdInitNeverResetsADatabaseWithIssues(t *testing.T) {
-	// Without flock the forced init dies at its flock guard, and "no reset"
-	// would hold whatever the zero-issues check decided.
+	// Without flock the init dies at its flock guard before the emptiness
+	// revalidation, and "no reset" would hold whatever the stub happened to
+	// answer.
 	requireFlockForTest(t)
-	h := newGcBeadsBdHealTest(t, true, 3)
+	h := newGcBeadsBdHealTest(t, true, 3, "tables-present")
 
 	out, err := h.runInit(t)
-	if err != nil {
-		t.Fatalf("gc-beads-bd init failed: %v\n%s", err, out)
+	if err == nil {
+		t.Fatalf("gc-beads-bd init should refuse to initialize over a database holding bd tables, but succeeded:\n%s", out)
+	}
+	if !strings.Contains(string(out), "holds bd tables but its bd schema stayed unreadable across retries") {
+		t.Fatalf("expected the holds-bd-tables refusal, got:\n%s", out)
 	}
 	sql, _ := h.logs(t)
 	if strings.Contains(sql, "DOLT_RESET") {
