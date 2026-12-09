@@ -1256,8 +1256,27 @@ them; they are documented to prevent silent surprise.
 | Declaration | Where | Status |
 |---|---|---|
 | `[requires] formula_compiler = ">=2.0.0"` | formula TOML | Canonical v2 opt-in |
+| `[requires] formula_compiler = ">=2.1.0"` | formula TOML | Required by `input_lifecycle` declarations (see below); satisfied by hosts advertising compiler capability 2.1.0 |
 | `contract = "graph.v2"` | formula TOML | Deprecated opt-in. `gc doctor` warns: `deprecated contract = "graph.v2"; use [requires] formula_compiler = ">=2.0.0"` |
 | `[daemon] formula_v2` | city.toml | Host switch, default `true`. When `false` the host compiler capability is 1.0.0 and v2 formulas fail to compile |
+
+The current formula compiler capability is 2.1.0 (2.0.0 plus the
+`input_lifecycle` declaration). An `input_lifecycle` declaration is valid
+only with constraints that exclude compiler capability 2.0.0 — whose
+compilers silently ignore the then-unknown top-level key — and 1.0.0.
+Missing requirements, `">=2.0.0"`, or the deprecated
+`contract = "graph.v2"` alone fail compilation and the
+`formula-requirements` doctor check with:
+
+```text
+input_lifecycle: declaring input ownership requires [requires] formula_compiler = ">=2.1.0"; compiler capability 2.0.0 silently ignores the declaration and retires the workflow's tail when its input settles (#8870)
+```
+
+Invalid values (`input_lifecycle: invalid value "<v>" (must be "external" or
+"graph")`) and declarations on `expansion` or `aspect` formulas
+(`input_lifecycle: cannot be declared on a <type> formula (workflow only)`)
+fail validation. Deploy compilers and claim workers advertising 2.1.0 before
+a formula opts in; existing roots are not migrated.
 
 The canonical declaration:
 

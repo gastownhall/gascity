@@ -1355,6 +1355,19 @@ func (f *Formula) Validate() error {
 	if contract := strings.TrimSpace(f.Contract); contract != "" && !strings.EqualFold(contract, beadmeta.FormulaContractGraphV2) {
 		errs = append(errs, fmt.Sprintf("contract: invalid value %q (must be graph.v2)", f.Contract))
 	}
+	if lifecycle := strings.TrimSpace(f.InputLifecycle); lifecycle != "" {
+		switch {
+		case strings.EqualFold(lifecycle, beadmeta.InputLifecycleExternal),
+			strings.EqualFold(lifecycle, beadmeta.InputLifecycleGraph):
+		default:
+			errs = append(errs, fmt.Sprintf("input_lifecycle: invalid value %q (must be %q or %q)", f.InputLifecycle, beadmeta.InputLifecycleExternal, beadmeta.InputLifecycleGraph))
+		}
+		// Expansion and aspect formulas materialize no workflow root, so there
+		// is no root to stamp and no input whose ownership could be declared.
+		if f.Type == TypeExpansion || f.Type == TypeAspect {
+			errs = append(errs, fmt.Sprintf("input_lifecycle: cannot be declared on a %s formula (workflow only)", f.Type))
+		}
+	}
 	errs = append(errs, validateRequirementDeclarations(f)...)
 	if requiresExplicitGraphContract(f) {
 		errs = append(errs, explicitGraphRequirementError)

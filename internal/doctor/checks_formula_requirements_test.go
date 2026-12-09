@@ -224,6 +224,57 @@ max_attempts = 2
 	}
 }
 
+// TestFormulaRequirementsCheckReportsInputLifecycleDeclarationErrors pins
+// the doctor side of the input_lifecycle capability floor (#8870): a
+// declaration whose requirements still admit compiler capability 2.0.0 (or
+// admit no requirement at all) is an error in the formula-requirements check,
+// not just at cook time.
+func TestFormulaRequirementsCheckReportsInputLifecycleDeclarationErrors(t *testing.T) {
+	dir := t.TempDir()
+	writeDoctorFormula(t, dir, "lifecycle-graph-floor", `
+formula = "lifecycle-graph-floor"
+input_lifecycle = "graph"
+
+[requires]
+formula_compiler = ">=2.0.0"
+
+[[steps]]
+id = "work"
+title = "Work"
+`)
+	writeDoctorFormula(t, dir, "lifecycle-no-requirement", `
+formula = "lifecycle-no-requirement"
+input_lifecycle = "external"
+
+[[steps]]
+id = "work"
+title = "Work"
+`)
+
+	check := NewFormulaRequirementsCheck(&config.City{
+		Daemon: config.DaemonConfig{FormulaV2: boolPtr(true)},
+		FormulaLayers: config.FormulaLayers{
+			City: []string{dir},
+		},
+	}, t.TempDir())
+
+	result := check.Run(&CheckContext{})
+	if result.Status != StatusError {
+		t.Fatalf("Status = %v, want error; details:\n%s", result.Status, strings.Join(result.Details, "\n"))
+	}
+	details := strings.Join(result.Details, "\n")
+	for _, want := range []string{
+		"lifecycle-graph-floor",
+		"lifecycle-no-requirement",
+		"input_lifecycle",
+		">=2.1.0",
+	} {
+		if !strings.Contains(details, want) {
+			t.Fatalf("details missing %q:\n%s", want, details)
+		}
+	}
+}
+
 func TestFormulaRequirementsCheckReportsNonRequirementLoadFailures(t *testing.T) {
 	dir := t.TempDir()
 	writeDoctorFormula(t, dir, "broken", `

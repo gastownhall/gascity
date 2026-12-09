@@ -189,6 +189,20 @@ conflicts that would otherwise only appear when cooking a formula.
 New formulas that only use `[requires]` may be invisible to old Gas City
 versions that only understand `contract = "graph.v2"`. That is acceptable.
 
+### Capability 2.1.0 (input_lifecycle)
+
+The current compiler capability is 2.1.0: 2.0.0 plus the workflow-only
+`input_lifecycle = "external" | "graph"` declaration (#8870), compiled onto
+the workflow root as `gc.input_lifecycle`. Because unknown top-level keys are
+silently ignored, the declaration carries its own floor: a formula declaring
+it must require `formula_compiler = ">=2.1.0"` (any constraint set whose
+intersection excludes capabilities 2.0.0 and 1.0.0), enforced by the shared
+explicit-declaration validator at compile time and by the
+`formula-requirements` doctor check. A 2.0.0 host therefore rejects the
+formula before materialization instead of silently reproducing the
+terminal-input tail loss. Deploy 2.1.0 compilers and claim workers before a
+formula opts in; existing workflow roots are not migrated.
+
 First-party formulas may keep both declarations during migration when old
 binaries still need to read them:
 

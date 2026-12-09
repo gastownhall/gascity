@@ -602,6 +602,63 @@ func TestValidate_ValidFormula(t *testing.T) {
 	}
 }
 
+// TestValidateInputLifecycleValue pins the closed value set of the
+// input_lifecycle declaration: external and graph (in any letter case) are
+// valid, anything else is a contextual declaration error (#8870).
+func TestValidateInputLifecycleValue(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		declared string
+		wantErr string
+	}{
+		{name: "graph", declared: "graph"},
+		{name: "external", declared: "external"},
+		{name: "uppercase", declared: "Graph"},
+		{name: "padded", declared: " graph "},
+		{name: "rejected synonym", declared: "self-settled", wantErr: `input_lifecycle: invalid value "self-settled"`},
+		{name: "empty-ish value", declared: "external ", wantErr: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &Formula{
+				Formula:        "mol-lifecycle",
+				Type:           TypeWorkflow,
+				InputLifecycle: tc.declared,
+				Steps:          []*Step{{ID: "work", Title: "Work"}},
+			}
+			err := f.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate(%q): %v", tc.declared, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Validate(%q) error = %v, want %q", tc.declared, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestValidateInputLifecycleOnlyOnWorkflowFormulas rejects the declaration on
+// expansion and aspect formulas: they materialize no workflow root, so there
+// is no root to stamp and no input whose ownership could be declared.
+func TestValidateInputLifecycleOnlyOnWorkflowFormulas(t *testing.T) {
+	for _, typ := range []Type{TypeExpansion, TypeAspect} {
+		t.Run(string(typ), func(t *testing.T) {
+			f := &Formula{
+				Formula:        "mol-lifecycle-" + string(typ),
+				Type:           typ,
+				InputLifecycle: "graph",
+				Steps:          []*Step{{ID: "work", Title: "Work"}},
+			}
+			err := f.Validate()
+			if err == nil || !strings.Contains(err.Error(), "input_lifecycle") || !strings.Contains(err.Error(), string(typ)) {
+				t.Fatalf("Validate(type=%s) error = %v, want an input_lifecycle error naming the %s type", typ, err, typ)
+			}
+		})
+	}
+}
+
 func TestValidate_MissingName(t *testing.T) {
 	formula := &Formula{
 		Type:  TypeWorkflow,

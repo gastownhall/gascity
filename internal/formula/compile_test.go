@@ -789,6 +789,87 @@ needs = ["settle"]
 	}
 }
 
+// TestCompileInputLifecycleRequiresLifecycleCapableCompiler pins the
+// declaration's capability floor: an input_lifecycle formula must declare
+// graph-capable requirements that exclude compiler capability 2.0.0 — no
+// requirement, ">=2.0.0", or the deprecated contract alone all fail with a
+// named declaration error, because a 2.0.0 compiler silently ignores the
+// top-level key and reproduces the tail-loss bug (#8870).
+func TestCompileInputLifecycleRequiresLifecycleCapableCompiler(t *testing.T) {
+	enableV2ForTest(t)
+	for _, tc := range []struct {
+		name     string
+		requires string
+		contract string
+	}{
+		{name: "no requirement"},
+		{name: "graph floor only", requires: ">=2.0.0"},
+		{name: "deprecated contract only", contract: "graph.v2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			formulaContent := `
+formula = "settle-notice"
+input_lifecycle = "graph"
+`
+			if tc.requires != "" {
+				formulaContent += "\n[requires]\nformula_compiler = \"" + tc.requires + "\"\n"
+			}
+			if tc.contract != "" {
+				formulaContent += "\ncontract = \"" + tc.contract + "\"\n"
+			}
+			formulaContent += `
+[[steps]]
+id = "settle"
+title = "Settle the source work"
+`
+			if err := os.WriteFile(filepath.Join(dir, "settle-notice.toml"), []byte(formulaContent), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Compile(context.Background(), "settle-notice", []string{dir}, nil)
+			if err == nil {
+				t.Fatal("Compile succeeded, want input_lifecycle declaration error")
+			}
+			requireErrorContains(t, err, "input_lifecycle")
+			requireErrorContains(t, err, ">=2.1.0")
+		})
+	}
+}
+
+// TestCompileInputLifecycleRejectedWithV2Disabled keeps the host switch in
+// the declaration's blast radius: with [daemon] formula_v2 disabled the host
+// capability is 1.0.0 and the declaration's requirement fails before
+// materialization.
+func TestCompileInputLifecycleRejectedWithV2Disabled(t *testing.T) {
+	enableV2ForTest(t)
+	dir := t.TempDir()
+	formulaContent := `
+formula = "settle-notice"
+input_lifecycle = "graph"
+
+[requires]
+formula_compiler = ">=2.1.0"
+
+[[steps]]
+id = "settle"
+title = "Settle the source work"
+`
+	if err := os.WriteFile(filepath.Join(dir, "settle-notice.toml"), []byte(formulaContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prev := IsFormulaV2Enabled()
+	SetFormulaV2Enabled(false)
+	defer SetFormulaV2Enabled(prev)
+
+	_, err := Compile(context.Background(), "settle-notice", []string{dir}, nil)
+	if err == nil {
+		t.Fatal("Compile succeeded, want unsatisfied compiler requirement")
+	}
+	requireErrorContains(t, err, "formula.compiler_requirement_unsatisfied")
+	requireErrorContains(t, err, "[daemon] formula_v2 is disabled")
+}
+
 func TestCompileCheckSyntaxWithGraphContractMarksWorkflowRoot(t *testing.T) {
 	enableV2ForTest(t)
 

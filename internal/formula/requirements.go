@@ -18,7 +18,8 @@ const (
 	// terminal-input retirement.
 	currentFormulaCompilerCapability = "2.1.0"
 	defaultFormulaCompilerCapability = "1.0.0"
-	graphV2Requirement               = ">=2.0.0"
+	formulaCompilerGraphFloor        = "2.0.0"
+	graphV2Requirement               = ">=" + formulaCompilerGraphFloor
 )
 
 var semverLiteralPattern = regexp.MustCompile(`\d+(?:\.\d+){0,2}`)

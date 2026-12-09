@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/Masterminds/semver/v3"
+
 	"github.com/gastownhall/gascity/internal/beadmeta"
 )
 
@@ -224,11 +226,58 @@ func loadResolvedAspectFormula(parser *Parser, name string, collectRequirements 
 	return resolved, nil
 }
 
+const explicitLifecycleRequirementError = `input_lifecycle: declaring input ownership requires [requires] formula_compiler = ">=2.1.0"; compiler capability 2.0.0 silently ignores the declaration and retires the workflow's tail when its input settles (#8870)`
+
 func validateExplicitGraphCompilerRequirement(f *Formula) error {
 	if requiresExplicitGraphCompilerRequirement(f) {
 		return errors.New(explicitGraphRequirementError)
 	}
-	return nil
+	return validateInputLifecycleCompilerRequirement(f)
+}
+
+// validateInputLifecycleCompilerRequirement is the input_lifecycle
+// declaration's capability floor: the formula's effective formula_compiler
+// constraints must be graph-capable (reject the 1.0.0 default capability) and
+// must exclude compiler capability 2.0.0, whose compilers silently ignore the
+// unknown top-level key and reproduce the tail loss the declaration exists to
+// prevent. Judged on the constraint intersection with semver, never on string
+// equality, so ">2.0.0" or ">=2.1.0, <3.0.0" satisfy it while ">=2.0.0" or
+// the deprecated contract alone do not.
+func validateInputLifecycleCompilerRequirement(f *Formula) error {
+	if NormalizedInputLifecycle(f) == "" {
+		return nil
+	}
+	constraints, err := formulaCompilerConstraints(f)
+	if err != nil {
+		return err
+	}
+	graphFloor, err := semver.NewVersion(formulaCompilerGraphFloor)
+	if err != nil {
+		return err
+	}
+	defaultCapability, err := semver.NewVersion(defaultFormulaCompilerCapability)
+	if err != nil {
+		return err
+	}
+	// The effective requirement is the conjunction of every constraint, so the
+	// intersection excludes a version when any one constraint rejects it.
+	excludesGraphFloor, excludesDefault := false, false
+	for _, candidate := range constraints {
+		constraint, err := semver.NewConstraint(candidate.Raw)
+		if err != nil {
+			return invalidFormulaCompilerRequirement(candidate.Raw, err)
+		}
+		if !constraint.Check(graphFloor) {
+			excludesGraphFloor = true
+		}
+		if !constraint.Check(defaultCapability) {
+			excludesDefault = true
+		}
+	}
+	if excludesGraphFloor && excludesDefault {
+		return nil
+	}
+	return errors.New(explicitLifecycleRequirementError)
 }
 
 // ValidateExplicitGraphCompilerRequirement verifies that formulas using
