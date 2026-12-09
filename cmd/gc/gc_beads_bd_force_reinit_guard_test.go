@@ -2034,6 +2034,89 @@ esac
 	}
 }
 
+// TestGcBeadsBdInitRetriesUndeterminedEmptinessThenInitializesPlainly pins the
+// other half of the same contract: a transiently unreadable count is retried
+// under the init lock, and once it answers zero bd tables with no
+// schema_migrations history, the store is verified empty and the fall-through
+// init is the plain pinned bd init with gc's metadata stub set aside — never
+// bd's destructive --force/--reinit-local.
+func TestGcBeadsBdInitRetriesUndeterminedEmptinessThenInitializesPlainly(t *testing.T) {
+	requireFlockForTest(t)
+	cityPath, script := gcBeadsBdFailsClosedCity(t)
+
+	binDir := filepath.Join(t.TempDir(), "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeExecutable(t, filepath.Join(binDir, "sleep"), "#!/bin/sh\nexit 0\n")
+
+	// The fake bd records, for every `init` invocation, whether
+	// .beads/metadata.json existed at that moment and the full argv, then
+	// flips readyMarker so the config-table probe starts succeeding —
+	// standing in for a real bd init that created the schema.
+	stateFile := filepath.Join(t.TempDir(), "bd-init-state")
+	readyMarker := filepath.Join(t.TempDir(), "config-ready")
+	fakeBd := filepath.Join(binDir, "bd")
+	writeExecutable(t, fakeBd, fmt.Sprintf(`#!/bin/sh
+set -eu
+case "${1:-}" in
+  init)
+    if [ -f "$BEADS_DIR/metadata.json" ]; then
+      printf 'metadata=yes args=%%s\n' "$*" >> %q
+    else
+      printf 'metadata=no args=%%s\n' "$*" >> %q
+    fi
+    touch %q
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`, stateFile, stateFile, readyMarker))
+
+	// The count fails for the first-stage read and the first revalidation
+	// attempt, then answers zero: a store that was always empty behind a
+	// blip.
+	countLog := filepath.Join(t.TempDir(), "count-queries.log")
+	gcBeadsBdCountQueryDolt(t, binDir, countLog, 2, readyMarker)
+
+	stdout, stderr, err := runGCBeadsBdCommand(t, sanitizedBaseEnv(append(gcBeadsBdTestHomeEnv(t),
+		"GC_CITY_PATH="+cityPath,
+		"GC_DOLT_INIT_LOCK_DIR="+t.TempDir(),
+		"PATH="+strings.Join([]string{binDir, os.Getenv("PATH")}, string(os.PathListSeparator)),
+	)...), script, "init", cityPath, "gc", "hq")
+	out := stdout + stderr
+	if err != nil {
+		t.Fatalf("init over a store that answers empty on retry should succeed, got error %v:\n%s", err, out)
+	}
+
+	stateData, readErr := os.ReadFile(stateFile)
+	if readErr != nil {
+		t.Fatalf("read init state: %v", readErr)
+	}
+	gotState := string(stateData)
+	if got := strings.Count(gotState, "args="); got != 1 {
+		t.Fatalf("bd init invocations = %d, want exactly 1:\n%s", got, gotState)
+	}
+	if !strings.Contains(gotState, "metadata=no args=init --quiet --server -p gc --database hq") {
+		t.Fatalf("bd init must be the plain pinned init with gc's metadata stub set aside:\n%s", gotState)
+	}
+	if strings.Contains(gotState, "--force") || strings.Contains(gotState, "--reinit-local") {
+		t.Fatalf("bd init ran with --force/--reinit-local over a store the locked revalidation just verified empty:\n%s", gotState)
+	}
+	if _, statErr := os.Stat(filepath.Join(cityPath, ".beads", "metadata.json.gc-init-stub")); statErr == nil {
+		t.Fatalf("metadata.json.gc-init-stub left behind after a successful plain init; it must be removed once bd init succeeds")
+	}
+	countData, readErr := os.ReadFile(countLog)
+	if readErr != nil {
+		t.Fatalf("read count queries: %v", readErr)
+	}
+	if got := strings.Count(string(countData), "\n"); got != 3 {
+		t.Fatalf("bd-table count queries = %d, want 3 (one first-stage read, one failed revalidation attempt, one that answers zero):\n%s", got, countData)
+	}
+}
+
 // TestGcBeadsBdServerInitArgvNeverCarriesForce is the static guard for the
 // issue's first requested outcome: no server-mode bd init the provider script
 // issues may carry bd's destructive reinit flags. With the fail-closed
