@@ -644,6 +644,99 @@ func TestRegisterCityWithSupervisorNonTimeoutReloadFailureStillRetries(t *testin
 	assertRegistryRetainsCity(t, cityPath)
 }
 
+func TestRegisterCityWithSupervisorRetryReloadTimeoutWaitsForReadiness(t *testing.T) {
+	cityPath := writeReloadOutcomeTestCity(t, "")
+
+	reloads := 0
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int { return 0 },
+		func(_, stderr io.Writer) int {
+			reloads++
+			line := supervisorReloadNotRespondingLine
+			if reloads > 1 {
+				line = supervisorReloadTimeoutLine
+			}
+			_, _ = io.WriteString(stderr, line+"\n")
+			return 1
+		},
+		func() int { return 0 },
+		func(string) (bool, string, bool) { return true, "running", true },
+		time.Second,
+		time.Millisecond,
+	)
+	waits := 0
+	waitForSupervisorCityHook = func(_ string, _ bool, _ time.Duration, _ io.Writer) error {
+		waits++
+		return nil
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := registerCityWithSupervisor(cityPath, &stdout, &stderr, "gc register", false)
+	if code != 0 {
+		t.Fatalf("registerCityWithSupervisor code = %d, want 0\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	if waits != 1 {
+		t.Fatalf("waitForSupervisorCityHook called %d times, want 1", waits)
+	}
+	if strings.Contains(stderr.String(), "reconcile failed") {
+		t.Fatalf("stderr = %q, did not expect reconcile failed", stderr.String())
+	}
+}
+
+func TestRegisterCityWithSupervisorControllerLockRetryReloadTimeoutWaits(t *testing.T) {
+	cityPath := writeReloadOutcomeTestCity(t, "")
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	initialInfo, err := os.Stat(tomlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialMod := initialInfo.ModTime()
+
+	reloads := 0
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int { return 0 },
+		func(_, stderr io.Writer) int {
+			reloads++
+			if reloads == 1 {
+				return 0
+			}
+			_, _ = io.WriteString(stderr, supervisorReloadTimeoutLine+"\n")
+			return 1
+		},
+		func() int { return 4242 },
+		func(string) (bool, string, bool) {
+			info, err := os.Stat(tomlPath)
+			if err != nil {
+				t.Fatalf("stat city.toml: %v", err)
+			}
+			if reloads >= 2 && info.ModTime().After(initialMod) {
+				return true, "", true
+			}
+			return false, "init_failed", true
+		},
+		20*time.Millisecond,
+		time.Millisecond,
+	)
+	supervisorCityErrorHook = func(string) string {
+		return "controller lock: controller already running"
+	}
+	waitForSupervisorControllerStopHook = func(string, time.Duration) error { return nil }
+
+	var stdout, stderr bytes.Buffer
+	code := registerCityWithSupervisor(cityPath, &stdout, &stderr, "gc register", false)
+	if code != 0 {
+		t.Fatalf("registerCityWithSupervisor code = %d, want 0\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	if reloads != 2 {
+		t.Fatalf("reloadSupervisorHook called %d times, want 2", reloads)
+	}
+	if strings.Contains(stderr.String(), "reconcile retry failed") {
+		t.Fatalf("stderr = %q, did not expect reconcile retry failed", stderr.String())
+	}
+}
+
 func TestRegisterCityWithSupervisorFailsFastWhenSupervisorStopsDuringWait(t *testing.T) {
 	gcHome := t.TempDir()
 	t.Setenv("GC_HOME", gcHome)
