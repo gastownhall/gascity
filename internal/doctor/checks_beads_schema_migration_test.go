@@ -101,6 +101,18 @@ func TestBeadsSchemaMigrationCheckRows(t *testing.T) {
 			wantDetail:  "city: timed out",
 		},
 		{
+			// bd 1.3.x opens a proxied store a newer bd migrated, so an
+			// unread schema cursor is an error: gc start refuses it.
+			name: "bd 1.3 proxied schema cursor unread",
+			rep: BeadsSchemaMigrationReport{BDVersion: "1.3.4", Probed: true, AheadOnly: true, Scopes: []BeadsSchemaScope{
+				{Label: "city", State: "current"},
+				{Label: "frontend", State: "unverified", Detail: "unreadable schema cursor: (0 rows)"},
+			}},
+			wantStatus:  StatusError,
+			wantMessage: []string{"could not read the schema of rig frontend", "gc start refuses"},
+			wantDetail:  "frontend: unreadable schema cursor: (0 rows)",
+		},
+		{
 			name: "stopped store not checked",
 			rep: BeadsSchemaMigrationReport{BDVersion: "1.4.0", Probed: true, Scopes: []BeadsSchemaScope{
 				{Label: "city", State: "not_checked", Detail: StoreNotRunningMessage},

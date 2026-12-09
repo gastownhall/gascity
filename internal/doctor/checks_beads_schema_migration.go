@@ -16,18 +16,21 @@ type BeadsSchemaScope struct {
 	Label string
 	// Root is the scope's directory.
 	Root string
-	// State is "current", "pending", "ahead", "unknown" or "not_checked".
+	// State is "current", "pending", "ahead", "unverified" (bd 1.3.x: a
+	// proxied store's schema cursor could not be read), "unknown" or
+	// "not_checked".
 	State string
 	// DBVersion and BinaryVersion are the store's schema and the schema the
 	// city's bd expects (pending) or knows up to (ahead).
 	DBVersion     int
 	BinaryVersion int
-	// OpenedByNewerBD is an ahead scope the bd on PATH could not open at all
+	// OpenedByNewerBD is an ahead scope the probed bd could not open at all
 	// (a newer bd has opened it), so neither version is known.
 	OpenedByNewerBD bool
 	// Command is the exact operator command for a pending scope.
 	Command string
-	// Detail is an unclassified failure, or why the scope was not checked.
+	// Detail is an unclassified or unverified failure, or why the scope was
+	// not checked.
 	Detail string
 }
 
@@ -82,13 +85,15 @@ func (c *BeadsSchemaMigrationCheck) Run(_ *CheckContext) *CheckResult {
 		}
 		return r
 	}
-	var pending, ahead, unknown, notChecked, current []BeadsSchemaScope
+	var pending, ahead, unverified, unknown, notChecked, current []BeadsSchemaScope
 	for _, s := range rep.Scopes {
 		switch s.State {
 		case "pending":
 			pending = append(pending, s)
 		case "ahead":
 			ahead = append(ahead, s)
+		case "unverified":
+			unverified = append(unverified, s)
 		case "current":
 			current = append(current, s)
 		case "not_checked":
@@ -119,6 +124,15 @@ func (c *BeadsSchemaMigrationCheck) Run(_ *CheckContext) *CheckResult {
 		}
 		r.Details = guidanceLines(rep.Guidance)
 		r.FixHint = strings.Join(guidanceLines(rep.Guidance), "\n      ")
+	case len(unverified) > 0:
+		// bd 1.3.x opens a proxied store a newer bd migrated, so the cursor
+		// read is the only evidence, and gc start refuses without it.
+		r.Status = StatusError
+		r.Message = fmt.Sprintf("bd %s: could not read the schema of %s; bd %s opens a proxied store that a newer bd has migrated without refusing it, so gc start refuses until the read succeeds",
+			rep.BDVersion, scopeLabels(unverified), rep.BDVersion)
+		for _, s := range unverified {
+			r.Details = append(r.Details, fmt.Sprintf("%s: %s", s.Label, s.Detail))
+		}
 	case rep.AheadOnly && len(unknown) == 0:
 		// bd 1.3.x: only a store ahead of it matters, and gc start reads every
 		// store (stopped ones included) before it starts the city, a proxied

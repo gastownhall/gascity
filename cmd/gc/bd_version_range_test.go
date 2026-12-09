@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -77,7 +78,7 @@ func stubBdRangeDeps(t *testing.T, bdLine, doltLine string) {
 	initLookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
 	t.Cleanup(func() { initLookPath = oldLookPath })
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return bdLine, nil
@@ -201,15 +202,161 @@ func TestCheckHardDependenciesReadsBdVersionOnce(t *testing.T) {
 	stubBdRangeDeps(t, "bd version 1.4.0", "dolt version 2.8.0")
 	inner := initRunVersion
 	calls := 0
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, flags ...string) (string, error) {
 		if binary == "bd" {
 			calls++
 		}
-		return inner(binary)
+		return inner(binary, flags...)
 	}
 	checkHardDependencies(t.TempDir())
 	if calls != 1 {
 		t.Fatalf("bd version ran %d times, want 1", calls)
+	}
+}
+
+// Under bd's json setting (BD_JSON, or `json: true` in the user's or a
+// scope's bd config), `bd version` prints JSON unless --json is on its
+// command line, and JSON classifies as no version, which the range check
+// passes. checkHardDependencies reads bd's version with --json=false, and
+// dolt's with a plain `dolt version`.
+func TestCheckHardDependenciesReadsBdVersionAsText(t *testing.T) {
+	stubBdRangeDeps(t, "bd version 1.5.0", "dolt version 2.8.0")
+	inner := initRunVersion
+	flags := map[string][]string{}
+	initRunVersion = func(binary string, f ...string) (string, error) {
+		flags[binary] = append(flags[binary], f...)
+		if binary == "bd" && strings.Join(f, " ") != bdVersionTextFlag {
+			return "{", nil // the first line of bd's JSON
+		}
+		return inner(binary, f...)
+	}
+	missing := checkHardDependencies(t.TempDir())
+	if len(missing) != 1 || !strings.HasPrefix(missing[0].name, "bd (found v1.5.0;") {
+		t.Fatalf("missing = %#v, want the bd 1.5.0 range refusal", missing)
+	}
+	if got := strings.Join(flags["bd"], " "); got != bdVersionTextFlag {
+		t.Fatalf("bd version flags = %q, want %q", got, bdVersionTextFlag)
+	}
+	if got := flags["dolt"]; len(got) != 0 {
+		t.Fatalf("dolt version flags = %q, want a plain dolt version", got)
+	}
+}
+
+// A city that pins its bd has checkHardDependencies read the pin, and that
+// read pins bd's text output just as the read of the bd on PATH does.
+func TestCheckHardDependenciesReadsThePinnedBdVersionAsText(t *testing.T) {
+	cityPath, pin := cityWithPinnedAndPathBD(t, "bd version 1.3.4", "bd version 1.4.0")
+	stubHardDepsAroundRealBD(t, "dolt version "+bd14DoltMinVersion)
+	inner := initRunVersion
+	flags := map[string][]string{}
+	initRunVersion = func(binary string, f ...string) (string, error) {
+		flags[binary] = append(flags[binary], strings.Join(f, " "))
+		return inner(binary, f...)
+	}
+	t.Cleanup(func() { initRunVersion = inner })
+	if missing := checkHardDependencies(cityPath); len(missing) != 0 {
+		t.Fatalf("missing = %#v, want none for a pinned bd 1.4.0 and Dolt %s", missing, bd14DoltMinVersion)
+	}
+	if got := strings.Join(flags[pin], ","); got != bdVersionTextFlag {
+		t.Fatalf("pinned bd version flags = %q, want one read with %q", got, bdVersionTextFlag)
+	}
+	if got := strings.Join(flags["dolt"], ","); got != "" {
+		t.Fatalf("dolt version flags = %q, want a plain dolt version", got)
+	}
+}
+
+// bd v0.19.0 to v0.21.2 declared --json on a few subcommands only, so cobra
+// refuses gc's `bd version --json=false` as an unknown flag. gc reads such a
+// bd again without the flag: gc start's floor check and the supervisor's
+// range gate still refuse it, as they did before gc passed the flag. A text
+// read that fails any other way is not read again (its error stands, and is
+// never cached).
+func TestBdVersionReadRetriesABdWithoutRootJSONFlag(t *testing.T) {
+	production := initRunVersion
+	for _, tt := range []struct {
+		name, stderr string
+		wantMissing  string // gc start's bd refusal; "" = none
+		wantRuns     []string
+	}{
+		{
+			name:        "unknown flag",
+			stderr:      "Error: unknown flag: --json",
+			wantMissing: "bd (found v0.20.0; this gc supports bd >= 1.3.0 and < 1.5.0)",
+			wantRuns:    []string{"version --json=false", "version"},
+		},
+		{
+			name:     "any other failure",
+			stderr:   "Error: failed to open database: lock held",
+			wantRuns: []string{"version --json=false"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bd := filepath.Join(t.TempDir(), "bd")
+			writeExecutable(t, bd, `#!/bin/sh
+printf '%s\n' "$*" >> "$0.argv"
+for arg in "$@"; do
+  if [ "$arg" = --json=false ]; then
+    echo '`+tt.stderr+`' >&2
+    exit 1
+  fi
+done
+echo 'bd version 0.20.0 (dev)'
+`)
+			runs := func() []string {
+				t.Helper()
+				data, err := os.ReadFile(bd + ".argv")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(bd + ".argv"); err != nil {
+					t.Fatal(err)
+				}
+				return strings.Split(strings.TrimSpace(string(data)), "\n")
+			}
+			stubBdRangeDeps(t, "", "dolt version "+doltMinVersion)
+			stubbed := initRunVersion
+			initRunVersion = func(binary string, flags ...string) (string, error) {
+				if binary == "bd" {
+					return production(bd, flags...)
+				}
+				return stubbed(binary, flags...)
+			}
+
+			// gc start's dependency check reads bd once (it reuses the line).
+			missing := checkHardDependencies(t.TempDir())
+			if tt.wantMissing == "" {
+				if len(missing) != 0 {
+					t.Fatalf("missing = %#v, want none (an unread bd version skips the floor)", missing)
+				}
+				if got := runs(); strings.Join(got, "|") != "version --json=false|version --json=false" {
+					t.Fatalf("bd runs = %q, want only text reads", got)
+				}
+			} else {
+				if len(missing) != 1 || missing[0].name != tt.wantMissing {
+					t.Fatalf("missing = %#v, want %q", missing, tt.wantMissing)
+				}
+				if got := runs(); strings.Join(got, "|") != strings.Join(tt.wantRuns, "|") {
+					t.Fatalf("bd runs = %q, want %q", got, tt.wantRuns)
+				}
+			}
+
+			// The supervisor's range gate, through the version cache.
+			resetBDVersionCache()
+			t.Cleanup(resetBDVersionCache)
+			oldStat := bdVersionStat
+			bdVersionStat = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+			t.Cleanup(func() { bdVersionStat = oldStat })
+			err := supervisorCheckBDRange(t.TempDir(), "c", io.Discard)
+			if (err != nil) != (tt.wantMissing != "") {
+				t.Fatalf("supervisor range gate = %v, want a refusal: %v", err, tt.wantMissing != "")
+			}
+			if err != nil && !strings.Contains(err.Error(), "bd v0.20.0 is not supported") {
+				t.Fatalf("supervisor range gate = %v, want the bd v0.20.0 refusal", err)
+			}
+			if got := runs(); strings.Join(got, "|") != strings.Join(tt.wantRuns, "|") {
+				t.Fatalf("supervisor bd runs = %q, want %q", got, tt.wantRuns)
+			}
+		})
 	}
 }
 
@@ -241,7 +388,7 @@ func TestCachedBDVersionInvalidatesOnBinaryChange(t *testing.T) {
 	line := "bd version 1.3.4"
 	calls := 0
 	oldRunVersion := initRunVersion
-	initRunVersion = func(string) (string, error) {
+	initRunVersion = func(string, ...string) (string, error) {
 		calls++
 		return line, nil
 	}
@@ -271,6 +418,89 @@ func TestCachedBDVersionInvalidatesOnBinaryChange(t *testing.T) {
 	}
 }
 
+// stubBDVersionLines answers `bd version` for the bd on PATH (ambient) and
+// for each executable in byPath, with an empty version cache and a stable
+// fingerprint per binary.
+func stubBDVersionLines(t *testing.T, ambient string, byPath map[string]string) map[string]int {
+	t.Helper()
+	resetBDVersionCache()
+	t.Cleanup(resetBDVersionCache)
+	oldLookPath := initLookPath
+	initLookPath = func(name string) (string, error) {
+		if filepath.IsAbs(name) {
+			return name, nil
+		}
+		return "/usr/bin/bd", nil
+	}
+	t.Cleanup(func() { initLookPath = oldLookPath })
+	oldStat := bdVersionStat
+	bdVersionStat = func(string) (os.FileInfo, error) {
+		return fakeBDFileInfo{size: 1, modTime: time.Unix(1_700_000_000, 0)}, nil
+	}
+	t.Cleanup(func() { bdVersionStat = oldStat })
+	calls := map[string]int{}
+	oldRunVersion := initRunVersion
+	initRunVersion = func(binary string, _ ...string) (string, error) {
+		calls[binary]++
+		if binary == "bd" {
+			return ambient, nil
+		}
+		if line, ok := byPath[binary]; ok {
+			return line, nil
+		}
+		return "", fmt.Errorf("unexpected version read of %q", binary)
+	}
+	t.Cleanup(func() { initRunVersion = oldRunVersion })
+	return calls
+}
+
+// writeBDPinnedCity writes a city whose city.toml pins workspace.env BD_BIN to
+// a fresh executable, and returns the city and the pinned path.
+func writeBDPinnedCity(t *testing.T) (string, string) {
+	t.Helper()
+	cityPath := t.TempDir()
+	pinned := filepath.Join(t.TempDir(), "bd")
+	if err := os.WriteFile(pinned, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	toml := fmt.Sprintf("[workspace]\nname = \"pinned\"\n\n[workspace.env]\nBD_BIN = %q\n", pinned)
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(toml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return cityPath, pinned
+}
+
+// The bd on PATH and a city's pinned bd are different binaries: each keeps
+// its own cached verdict, so alternating between them reads each version once.
+func TestCachedBDVersionKeepsOneVerdictPerBinary(t *testing.T) {
+	calls := stubBDVersionLines(t, "bd version 1.3.4", map[string]string{"/opt/bd-1.4/bd": "bd version 1.4.0"})
+	for i := 0; i < 2; i++ {
+		if v, err := cachedBDVersion("bd"); err != nil || v.Version != "1.3.4" {
+			t.Fatalf("bd on PATH = (%+v, %v), want 1.3.4", v, err)
+		}
+		if v, err := cachedBDVersion("/opt/bd-1.4/bd"); err != nil || v.Version != "1.4.0" {
+			t.Fatalf("pinned bd = (%+v, %v), want 1.4.0", v, err)
+		}
+	}
+	if calls["bd"] != 1 || calls["/opt/bd-1.4/bd"] != 1 {
+		t.Fatalf("version reads = %v, want one per binary", calls)
+	}
+}
+
+// gc's bd runners exec a city's workspace pin (BD_BIN) when it has one, so
+// cityBDVersion classifies that binary; a city without a pin classifies the
+// bd on PATH.
+func TestCityBDVersionClassifiesTheWorkspacePin(t *testing.T) {
+	cityPath, pinned := writeBDPinnedCity(t)
+	stubBDVersionLines(t, "bd version 1.3.4", map[string]string{pinned: "bd version 1.4.0"})
+	if v, err := cityBDVersion(cityPath); err != nil || v.Version != "1.4.0" {
+		t.Fatalf("pinned city = (%+v, %v), want the pin's 1.4.0", v, err)
+	}
+	if v, err := cityBDVersion(t.TempDir()); err != nil || v.Version != "1.3.4" {
+		t.Fatalf("city without a pin = (%+v, %v), want the PATH bd's 1.3.4", v, err)
+	}
+}
+
 func TestCachedBDVersionDoesNotCacheErrors(t *testing.T) {
 	resetBDVersionCache()
 	t.Cleanup(resetBDVersionCache)
@@ -284,7 +514,7 @@ func TestCachedBDVersionDoesNotCacheErrors(t *testing.T) {
 
 	fail := true
 	oldRunVersion := initRunVersion
-	initRunVersion = func(string) (string, error) {
+	initRunVersion = func(string, ...string) (string, error) {
 		if fail {
 			return "", errors.New("timed out")
 		}
@@ -338,7 +568,7 @@ func TestBDVersionRangeDoctorReport(t *testing.T) {
 			bdVersionStat = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
 			t.Cleanup(func() { bdVersionStat = oldStat })
 			oldRunVersion := initRunVersion
-			initRunVersion = func(string) (string, error) { return tt.line, nil }
+			initRunVersion = func(string, ...string) (string, error) { return tt.line, nil }
 			t.Cleanup(func() { initRunVersion = oldRunVersion })
 
 			res := newBDVersionRangeDoctorCheck(t.TempDir()).Run(&doctor.CheckContext{})
@@ -361,7 +591,7 @@ func stubOutOfRangeBdForCommands(t *testing.T) {
 	initLookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
 	t.Cleanup(func() { initLookPath = oldLookPath })
 	oldRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		switch binary {
 		case "bd":
 			return "bd version 1.5.0 (x)", nil
@@ -469,11 +699,11 @@ func stubHardDepsAroundRealBD(t *testing.T, doltLine string) {
 		}
 		return "/usr/bin/" + name, nil
 	}
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, flags ...string) (string, error) {
 		if binary == "dolt" {
 			return doltLine, nil
 		}
-		return realRunVersion(binary)
+		return realRunVersion(binary, flags...)
 	}
 	t.Cleanup(func() { initLookPath, initRunVersion = realLookPath, realRunVersion })
 }
@@ -587,9 +817,9 @@ func TestCityBDVersionCachesEachBinary(t *testing.T) {
 	plainCity := t.TempDir()
 	runs := map[string]int{}
 	realRunVersion := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, flags ...string) (string, error) {
 		runs[binary]++
-		return realRunVersion(binary)
+		return realRunVersion(binary, flags...)
 	}
 	t.Cleanup(func() { initRunVersion = realRunVersion })
 

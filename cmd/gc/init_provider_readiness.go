@@ -641,12 +641,13 @@ var initRunDoltConfigGet = func(ctx context.Context, key string) (string, error)
 	return value, nil
 }
 
-// initRunVersion runs "<binary> version" and returns the first line.
-// Tests can override this.
-var initRunVersion = func(binary string) (string, error) {
+// initRunVersion runs "<binary> version", with flags after the verb, and
+// returns the first line. bd's reads pass bdVersionTextFlag
+// (readBDVersionLine). Tests can override this.
+var initRunVersion = func(binary string, flags ...string) (string, error) {
 	var out []byte
 	err := runInitProbeWithRetry(context.Background(), binary+" version", func(ctx context.Context) error {
-		cmd := initRunVersionCommandContext(ctx, binary, "version")
+		cmd := initRunVersionCommandContext(ctx, binary, append([]string{"version"}, flags...)...)
 		cmd.WaitDelay = initProbeWaitDelay
 		var runErr error
 		out, runErr = cmd.Output()
@@ -693,11 +694,11 @@ func checkHardDependencies(cityPath string) []missingDep {
 	// Each `<binary> version` runs at most once per check: bd's verdict also
 	// picks the Dolt floor below.
 	versionLines := map[string]string{}
-	readVersion := func(binary string) (string, error) {
+	readVersion := func(name, binary string) (string, error) {
 		if line, ok := versionLines[binary]; ok {
 			return line, nil
 		}
-		line, err := initRunVersion(binary)
+		line, err := readDepVersionLine(name, binary)
 		if err == nil {
 			versionLines[binary] = line
 		}
@@ -708,7 +709,7 @@ func checkHardDependencies(cityPath string) []missingDep {
 	if needsBd {
 		bdExe = hardDependencyBDExecutable(cityPath)
 		if _, err := initLookPath(bdExe); err == nil {
-			if line, err := readVersion(bdExe); err == nil && bdNeedsDolt26(classifyBDVersionLine(line)) &&
+			if line, err := readVersion("bd", bdExe); err == nil && bdNeedsDolt26(classifyBDVersionLine(line)) &&
 				compareVersions(doltRequiredVersion, bd14DoltMinVersion) < 0 {
 				doltRequiredVersion = bd14DoltMinVersion
 			}
@@ -788,7 +789,7 @@ func checkHardDependencies(cityPath string) []missingDep {
 			continue
 		}
 		if d.minVersion != "" {
-			line, err := readVersion(exe)
+			line, err := readVersion(d.name, exe)
 			if err != nil {
 				continue
 			}

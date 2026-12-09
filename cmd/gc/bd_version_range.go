@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -225,14 +227,51 @@ func resetBDVersionCache() {
 	bdVersionCache.entries = nil
 }
 
+// bdVersionTextFlag pins the text form of `bd version`. Without --json on
+// its command line, bd takes its output format from its `json` setting
+// (BD_JSON, or `json: true` in the user's or a scope's bd config), and that
+// JSON classifies as no version, under which every bd guard here stands down.
+// Every bd 1.x defines --json as a root flag; readBDVersionLine reads an
+// older bd that refuses the flag without it.
+const bdVersionTextFlag = "--json=false"
+
+// bdUnknownJSONFlag is in the error a bd without a root --json prints for
+// bdVersionTextFlag (cobra's unknown-flag error): bd v0.19.0 to v0.21.2,
+// where only a few subcommands declared --json.
+const bdUnknownJSONFlag = "unknown flag: --json"
+
+// readBDVersionLine is gc's read of the bd executable binary's version: the
+// first line of `<binary> version --json=false` (bdVersionTextFlag). A bd
+// that refuses the flag (bdUnknownJSONFlag) is read again without it, so the
+// range checks still see its version and refuse it. Any other failure is
+// returned as it is.
+func readBDVersionLine(binary string) (string, error) {
+	line, err := initRunVersion(binary, bdVersionTextFlag)
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && strings.Contains(string(exitErr.Stderr), bdUnknownJSONFlag) {
+		return initRunVersion(binary)
+	}
+	return line, err
+}
+
+// readDepVersionLine is gc's `<exe> version` read of the dependency name:
+// readBDVersionLine for bd, whether exe is bd on PATH or the city's pin
+// (hardDependencyBDExecutable), and a plain read for any other dependency.
+func readDepVersionLine(name, exe string) (string, error) {
+	if name == "bd" {
+		return readBDVersionLine(exe)
+	}
+	return initRunVersion(exe)
+}
+
 // cachedBDVersion classifies the bd binary exe names ("bd" on PATH, or an
-// absolute pin), running `<exe> version` at most once per binary fingerprint.
-// A binary that cannot be stat'ed is read uncached; a failed read is never
-// cached.
+// absolute pin), reading its version (readBDVersionLine) at most once per
+// binary fingerprint. A binary that cannot be stat'ed is read uncached; a
+// failed read is never cached.
 func cachedBDVersion(exe string) (bdVersionVerdict, error) {
 	key, statErr := bdBinaryFingerprintOf(exe)
 	if statErr != nil && key.Path == "" {
-		return bdVersionVerdict{}, fmt.Errorf("bd not found on PATH: %w", statErr)
+		return bdVersionVerdict{}, fmt.Errorf("bd not found: %w", statErr)
 	}
 	if statErr == nil {
 		bdVersionCache.mu.Lock()
@@ -242,7 +281,7 @@ func cachedBDVersion(exe string) (bdVersionVerdict, error) {
 			return entry.verdict, nil
 		}
 	}
-	line, err := initRunVersion(exe)
+	line, err := readBDVersionLine(exe)
 	if err != nil {
 		return bdVersionVerdict{}, err
 	}

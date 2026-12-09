@@ -45,6 +45,11 @@ const (
 	schemaPending schemaState = "pending"
 	// schemaAhead: the store was migrated by a newer bd than the city's.
 	schemaAhead schemaState = "ahead"
+	// schemaUnverified: under bd 1.3.x, gc could not read a proxied store's
+	// schema cursor. bd 1.3.x opens such a store even after a newer bd
+	// migrated it, so the cursor is the only evidence, and without it the
+	// store blocks a start like one ahead.
+	schemaUnverified schemaState = "unverified"
 	// schemaUnknown: the read failed for some other reason.
 	schemaUnknown schemaState = "unknown"
 	// schemaNotChecked: the probe did not read the scope: a store the caller
@@ -75,8 +80,44 @@ const (
 
 // storeAheadRemedy is the operator's fix for a store migrated to the bd 1.4
 // schema while the city's bd is a 1.3.x release (owner scenario D4). The
-// release notes and the bridge gate quote it.
+// release notes and the bridge gate quote it. A city that pins its bd is told
+// to pin a bd 1.4.x instead (storeAheadOfBD13Remedy), since installing one
+// on PATH would not change the bd it runs.
 const storeAheadRemedy = "store needs bd >= 1.4; install bd 1.4.x (and Dolt >= 2.6.0) — gc 1.5.2 supports migrated stores"
+
+// bdPinSources is where cityBDExecutable finds a city's bd pin, for the
+// operator text that asks to change it.
+const bdPinSources = "set by workspace.env BD_BIN or PATH, or by BD_BIN in gc's environment"
+
+// cityPinsBD reports whether binary, the bd the probe judged for a scope
+// (scopeSchemaState.BDExe), is the city's pin, an absolute path, rather than
+// bd from PATH (empty).
+func cityPinsBD(binary string) bool {
+	return filepath.IsAbs(binary)
+}
+
+// operatorBD is the executable an operator's bd command names: the city's
+// pinned bd (shell-quoted when needed), else bd from PATH. The operator's
+// shell does not apply workspace.env, so a bare bd there can be another
+// release than the one gc runs.
+func operatorBD(binary string) string {
+	if !cityPinsBD(binary) {
+		return "bd"
+	}
+	return shellQuoteIfNeeded(binary)
+}
+
+// operatorBDCommand is an operator command of the form "bd <verb> ..." with
+// operatorBD's executable in place of bd. The result is printed, never run.
+func operatorBDCommand(binary, command string) string {
+	return operatorBD(binary) + " " + bdSubcommand(command)
+}
+
+// bdPinnedFix asks the operator of a city that pins its bd (binary) to pin
+// release instead.
+func bdPinnedFix(binary, release string) string {
+	return fmt.Sprintf("this city runs its pinned bd %s (%s): pin %s instead", binary, bdPinSources, release)
+}
 
 // migrationPendingRetryInterval is how often the supervisor re-checks a city
 // refused for a pending migration (owner decision Q2). It is short because the
@@ -108,10 +149,11 @@ var bd13ProxiedOpenRefusedRE = regexp.MustCompile(`Access denied for user 'root'
 const storeOpenedByNewerBDNote = "gc: bd 1.3.x cannot open this proxied store: a newer bd has opened it"
 
 // noteStoreAheadOfBD13 marks text as a store ahead of bd 1.3.x when bd 1.3.x
-// on PATH failed to open a proxied scope with bd13ProxiedOpenRefusedRE. Only
-// that combination is classified: the same text from a scope that is not
-// proxied, or under another bd series, is some other failure and text is
-// returned unchanged. bdSeries is the bd on PATH ("1.3", "1.4"; "" unknown).
+// failed to open a proxied scope with bd13ProxiedOpenRefusedRE. Only that
+// combination is classified: the same text from a scope that is not proxied,
+// or under another bd series, is some other failure and text is returned
+// unchanged. bdSeries is the series of the bd that ran ("1.3", "1.4"; ""
+// unknown).
 func noteStoreAheadOfBD13(text string, proxied bool, bdSeries string) string {
 	if !proxied || bdSeries != "1.3" || strings.Contains(text, storeOpenedByNewerBDNote) {
 		return text
@@ -242,7 +284,8 @@ type scopeSchemaState struct {
 	// PATH. A bd command printed for the scope runs it, not whichever bd comes
 	// first on the operator's PATH.
 	BDExe string
-	// Detail is the unclassified failure, or why the probe was skipped.
+	// Detail is the unclassified or unverified failure, or why the probe was
+	// skipped.
 	Detail string
 }
 
@@ -256,7 +299,7 @@ func (s scopeSchemaState) Label() string {
 
 // needsOperator reports whether the scope blocks a start.
 func (s scopeSchemaState) needsOperator() bool {
-	return s.State == schemaPending || s.State == schemaAhead
+	return s.State == schemaPending || s.State == schemaAhead || s.State == schemaUnverified
 }
 
 // schemaProbeScope is one scope the probe visits.
@@ -432,9 +475,12 @@ const bd14SchemaMain = 74
 // schemaProbeCursorRead reads a scope's schema cursor through gc's normal bd
 // runner: `bd sql --csv` with one SELECT, which bd runs as a read. The probe
 // uses it under bd 1.3.x on a proxied scope, whose open bd 1.3.x does not
-// guard against a store migrated past its schema.
+// guard against a store migrated past its schema. --json=false pins the CSV:
+// without --json on the command line, bd 1.3.x takes its output format from
+// the `json` config key (the scope's .beads/config.yaml, or BD_JSON), and its
+// JSON output wins over --csv.
 func schemaProbeCursorRead(cityPath string, cfg *config.City, scope schemaProbeScope, noRecovery bool) ([]byte, error) {
-	return schemaProbeRunner(cityPath, cfg, scope, noRecovery)(scope.Root, "bd", "sql", "--csv", schemaCursorQuery)
+	return schemaProbeRunner(cityPath, cfg, scope, noRecovery)(scope.Root, "bd", "sql", "--json=false", "--csv", schemaCursorQuery)
 }
 
 // parseSchemaCursorCSV reads the cursor from `bd sql --csv` output: the line
@@ -525,23 +571,27 @@ func (r schemaProbeResult) blocking() []scopeSchemaState {
 }
 
 // probeCitySchemaStates probes every bd scope of the city with one read per
-// scope, when the city's bd (cityBDExecutable: its workspace pin, else bd on
-// PATH) is a 1.4.x or 1.3.x release (WI-1 refuses any other).
+// scope, run in parallel, when the city's bd (cityBDExecutable: its workspace
+// pin, else bd on PATH) is a 1.4.x or 1.3.x release. WI-1 refuses any other
+// bd unless GC_BD_VERSION_GUARD=warn, under which it is probed like bd 1.4; a
+// version gc cannot parse is never probed (bd's dev builds print a parseable
+// one). The schema a bd 1.3.x knows is taken from its version: a build that
+// reports 1.3.x but ships a newer schema (a beads main build from before its
+// 1.4 label) has its own newer proxied stores refused as ahead.
 //
-// Under bd 1.3.x the probe looks only for a store already migrated to the bd
-// 1.4 schema (owner scenario D4). bd 1.3.x refuses to open such a store on the
-// direct-server and embedded paths, with its "knows up to" skew error, so a
-// start would fail on bd's refusal anyway. On the proxied path (the gc init
-// default) it opens the store without checking its schema, so a read that
-// succeeds proves nothing there: a proxied scope's schema cursor is read
-// instead (schemaProbeCursorRead). No cheaper signal exists: gc
-// keeps no record of a scope's schema, and WI-2's SQL cursor reader reaches
-// only a running gc-managed Dolt server, never a proxied store (bd owns that
-// port) nor a stopped one. The read is one COUNT per scope, run in parallel,
-// and only by gc start (whose next step opens every one of these stores
-// anyway, and which reads a stopped store only while it holds the controller
-// lock) and gc doctor (which skips a stopped store); the controller and the
-// supervisor never run it.
+// The read is one COUNT (`bd count --json`), which bd 1.4 refuses on a store
+// at the bd 1.3 schema. Under bd 1.3.x the probe looks only for a store
+// already migrated past the bd 1.3 schema (owner scenario D4). bd 1.3.x
+// refuses a direct or embedded open of such a store with its "knows up to"
+// skew error, but opens a proxied one without that check, so on a proxied
+// scope it reads the store's schema cursor instead (schemaProbeCursorRead),
+// and a cursor it cannot read leaves the scope unverified, which blocks. gc
+// keeps no record of a scope's schema, so nothing cheaper exists. gc start
+// (whose next step opens every one of these stores anyway, and which reads a
+// stopped store only while it holds the controller lock), gc doctor (which
+// skips a stopped store) and, under bd 1.3.x, the supervisor before each
+// start of a city (supervisorStoreAheadCheck, every 60s re-check of a parked
+// city included) run it; the controller never does.
 func probeCitySchemaStates(cityPath string, cfg *config.City, opts schemaProbeOptions) schemaProbeResult {
 	v, err := schemaProbeBDVersion(cityPath)
 	if err != nil || !v.Parsed {
@@ -583,7 +633,7 @@ func probeCitySchemaStates(cityPath string, cfg *config.City, opts schemaProbeOp
 				cursor, ok := parseSchemaCursorCSV(out)
 				switch {
 				case !ok:
-					st.State = schemaUnknown
+					st.State = schemaUnverified
 					st.Detail = schemaProbeDetail("unreadable schema cursor: " + string(out))
 				case cursor > bd13Main:
 					st.State = schemaAhead
@@ -602,7 +652,12 @@ func probeCitySchemaStates(cityPath string, cfg *config.City, opts schemaProbeOp
 			st.Remedy = r.Remedy
 			st.OpenedByNewerBD = r.OpenedByNewerBD
 		} else {
+			// A failed cursor read proves nothing about the store's schema:
+			// unverified, never unknown.
 			st.State = schemaUnknown
+			if cursorRead {
+				st.State = schemaUnverified
+			}
 			st.Detail = schemaProbeDetail(readErr.Error())
 		}
 		res.Scopes[i] = st
@@ -638,7 +693,8 @@ func schemaProbeDetail(s string) string {
 // (verified against beads v1.4.0-rc.4 cmd/bd/migrate.go):
 //
 //   - proxied (the gc init default, and a split city's work stores) and
-//     embedded: `bd migrate schema` in the scope's own directory. In proxied
+//     embedded: `bd migrate schema` in the scope's own directory, run with
+//     the city's pinned bd when it pins one (BDExe, operatorBD). In proxied
 //     mode the provider open performs the migration under that verb's consent;
 //     bare `bd migrate` is refused there ("migrate is not supported in
 //     proxied-server mode"), and the version marker is written by the open, so
@@ -647,12 +703,10 @@ func schemaProbeDetail(s string) string {
 //     city directory, `gc bd --rig <name> migrate schema` for a rig. gc
 //     writes dolt.auto-start: false into these scopes, so a plain bd cannot
 //     reach the stopped server; `gc bd` starts it and routes bd to the scope.
+//     It runs the city's pinned bd there (resolveBdBinaryForScope), so the
+//     command names no bd.
 //   - a database that syncs with a Dolt remote: the same, with --force, on
 //     ONE clone of that remote only (the remote-migrate gate).
-//
-// A city that pins its bd (BDExe) gets that binary's path in place of the bare
-// `bd`, so the operator runs the bd the probe judged; `gc bd` already runs the
-// city's pin.
 func migrationCommandFor(s scopeSchemaState) string {
 	if s.Remedy == remedyGatewayAdmin {
 		return "ask the gateway server's administrator to upgrade the database"
@@ -662,10 +716,7 @@ func migrationCommandFor(s scopeSchemaState) string {
 		verb = bdMigrateSchemaForceCommand
 	}
 	if !s.ViaGC {
-		if s.BDExe != "" {
-			verb = shellQuoteIfNeeded(s.BDExe) + " " + bdSubcommand(verb)
-		}
-		return "cd " + shellQuoteIfNeeded(s.Root) + " && " + verb
+		return "cd " + shellQuoteIfNeeded(s.Root) + " && " + operatorBDCommand(s.BDExe, verb)
 	}
 	city := s.CityPath
 	if city == "" {
@@ -711,13 +762,15 @@ func renderMigrationGuidance(w io.Writer, cityPath, bdVersion string, scopes []s
 
 // migrationGuidanceText renders the guidance into a string.
 func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState) string {
-	var pending, ahead []scopeSchemaState
+	var pending, ahead, unverified []scopeSchemaState
 	for _, s := range scopes {
 		switch s.State {
 		case schemaPending:
 			pending = append(pending, s)
 		case schemaAhead:
 			ahead = append(ahead, s)
+		case schemaUnverified:
+			unverified = append(unverified, s)
 		}
 	}
 	var b strings.Builder
@@ -727,7 +780,9 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 	}
 	city := shellQuoteIfNeeded(cityPath)
 	if len(pending) > 0 {
-		line("gc: bd %s is installed, and these beads stores still use the bd 1.3 schema.", bdVersion)
+		// Every scope ran the city's bd, so the first one names it.
+		bd := pending[0].BDExe
+		line("gc: %s, and these beads stores still use the bd 1.3 schema.", probedBDPhrase(bd, bdVersion))
 		line("bd 1.4 refuses every read and write on them until each one is migrated:")
 		line("")
 		for _, s := range pending {
@@ -762,7 +817,7 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 			line("     `gc stop` can leave running the Dolt server bd runs for each of these stores; stop it")
 			line("     (\"dolt server is not running\" from bd means it is already stopped):")
 			for _, s := range bdServed {
-				line("       cd %s && bd dolt stop", shellQuoteIfNeeded(s.Root))
+				line("       cd %s && %s dolt stop", shellQuoteIfNeeded(s.Root), operatorBD(s.BDExe))
 			}
 			line("     Make sure no dolt sql-server is still running for these stores before copying.")
 		}
@@ -786,11 +841,7 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 		line("     BD_ALLOW_MIGRATE, and migrate every store listed before starting the city.")
 		line("  4. gc start %s", city)
 		line("")
-		line("To stay on bd 1.3.x instead: do not run bd 1.4, or gc start with bd 1.4")
-		line("installed, against this city at all. bd 1.3.x may refuse a store that any bd")
-		line("1.4.x has opened, this check included. If that has happened: run `bd dolt stop`")
-		line("with bd 1.4 in each store's directory, install bd 1.3.4, and restore each store")
-		line("from a backup taken before bd 1.4 first ran.")
+		b.WriteString(stayOnBD13Text(bd))
 	}
 	if len(ahead) > 0 {
 		if len(pending) > 0 {
@@ -807,33 +858,100 @@ func migrationGuidanceText(cityPath, bdVersion string, scopes []scopeSchemaState
 			line("  %s   schema v%d, bd %s knows up to v%d", scopeRow(s), s.DBMain, bdVersion, s.BinaryMain)
 		}
 		line("")
-		seen := map[string]bool{}
-		for _, s := range ahead {
-			if r := storeAheadRemedyFor(bdVersion, s); !seen[r] {
-				seen[r] = true
-				line("%s.", r)
-			}
+		for _, r := range storeAheadRemedies(bdVersion, ahead) {
+			line("%s.", r)
 		}
 		line("Do not use bd %s on these stores again: the only way back to it is to restore", bdVersion)
 		line("a backup taken before the migration.")
 	}
+	if len(unverified) > 0 {
+		if len(pending) > 0 || len(ahead) > 0 {
+			line("")
+		}
+		line("gc: bd %s opens a proxied store that a newer bd has migrated without refusing", bdVersion)
+		line("it, so gc reads the schema of every proxied store before it starts the city. It")
+		line("could not read these:")
+		line("")
+		for _, s := range unverified {
+			line("  %s   %s", scopeRow(s), s.Detail)
+		}
+		line("")
+		line("gc does not start the city until it can read them. Fix what the read reports,")
+		line("then run `gc start %s` again.", city)
+	}
 	return b.String()
 }
 
-// storeAheadRemedyFor is the remedy for one ahead scope: storeAheadRemedy for
-// a store bd 1.4 migrated (or opened) under an older bd, else a bd newer than
-// the installed one.
+// stayOnBD13Text is the pending guidance's way back to bd 1.3.x. A city that
+// pins its bd (binary) stops each store's server with that bd and pins bd
+// 1.3.4 again: installing bd 1.3.4 on PATH would not change the bd it runs.
+func stayOnBD13Text(binary string) string {
+	const head = "To stay on bd 1.3.x instead: do not run bd 1.4, or gc start with bd 1.4\n" +
+		"installed, against this city at all. bd 1.3.x may refuse a store that any bd\n"
+	if !cityPinsBD(binary) {
+		return head +
+			"1.4.x has opened, this check included. If that has happened: run `bd dolt stop`\n" +
+			"with bd 1.4 in each store's directory, install bd 1.3.4, and restore each store\n" +
+			"from a backup taken before bd 1.4 first ran.\n"
+	}
+	return head +
+		"1.4.x has opened, this check included. If that has happened: run\n" +
+		"`" + operatorBD(binary) + " dolt stop` in each store's directory, pin bd 1.3.4 instead, and\n" +
+		"restore each store from a backup taken before bd 1.4 first ran.\n"
+}
+
+// probedBDPhrase names the bd the pending guidance is about: "bd 1.4.0 is
+// installed", or the city's pinned bd (binary) and its version.
+func probedBDPhrase(binary, bdVersion string) string {
+	if !cityPinsBD(binary) {
+		return fmt.Sprintf("bd %s is installed", bdVersion)
+	}
+	return fmt.Sprintf("this city's pinned bd, %s, is bd %s", binary, bdVersion)
+}
+
+// storeAheadRemedyFor is the remedy for one ahead scope: a bd 1.4 for a
+// store bd 1.4 migrated (or opened) under an older bd
+// (storeAheadOfBD13Remedy), else a bd newer than the installed one.
 func storeAheadRemedyFor(bdVersion string, s scopeSchemaState) string {
 	if s.OpenedByNewerBD || s.DBMain <= bd14SchemaMain {
+		return storeAheadOfBD13Remedy(s.BDExe)
+	}
+	return storeAheadOfInstalledRemedy(bdVersion, s.BDExe)
+}
+
+// storeAheadOfBD13Remedy is the fix for a store bd 1.4 migrated (or opened)
+// while the city runs bd 1.3.x (binary, the bd the probe ran):
+// storeAheadRemedy, or for a city that pins its bd, a bd 1.4.x pin.
+func storeAheadOfBD13Remedy(binary string) string {
+	if !cityPinsBD(binary) {
 		return storeAheadRemedy
 	}
-	return storeAheadOfInstalledRemedy(bdVersion)
+	return fmt.Sprintf("store needs bd >= 1.4; %s (and Dolt >= 2.6.0) — gc 1.5.2 supports migrated stores", bdPinnedFix(binary, "a bd 1.4.x release"))
+}
+
+// storeAheadRemedies is each ahead scope's remedy (storeAheadRemedyFor), once
+// each, in scope order.
+func storeAheadRemedies(bdVersion string, ahead []scopeSchemaState) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range ahead {
+		if r := storeAheadRemedyFor(bdVersion, s); !seen[r] {
+			seen[r] = true
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // storeAheadOfInstalledRemedy is the remedy for a store migrated past the
-// schema of the installed bd by a bd newer than the 1.4 series.
-func storeAheadOfInstalledRemedy(bdVersion string) string {
-	return fmt.Sprintf("store needs a newer bd than bd %s; install the bd release that migrated it", bdVersion)
+// schema of the installed bd (binary, the bd the probe ran) by a bd newer
+// than the 1.4 series. A city that pins its bd is asked for a new pin.
+func storeAheadOfInstalledRemedy(bdVersion, binary string) string {
+	fix := "install the bd release that migrated it"
+	if cityPinsBD(binary) {
+		fix = bdPinnedFix(binary, "the bd release that migrated it")
+	}
+	return fmt.Sprintf("store needs a newer bd than bd %s; %s", bdVersion, fix)
 }
 
 // backupLabel names a scope's copy in the backup directory.
@@ -899,21 +1017,20 @@ var supervisorSchemaProbe = func(cityPath string, cfg *config.City) schemaProbeR
 }
 
 // supervisorStoreAheadApplies reports whether the city runs bd at all (the
-// gate supervisorCheckBDRange applies). A variable so tests skip it.
-var supervisorStoreAheadApplies = func(cityPath string) bool {
-	if !initNeedsBdTooling(cityPath) {
-		return false
-	}
-	_, err := initLookPath("bd")
-	return err == nil
-}
+// gate supervisorCheckBDRange applies). Which bd it runs, a workspace pin or
+// the bd on PATH, is cityBDExecutable's to resolve. A variable so tests skip
+// it.
+var supervisorStoreAheadApplies = initNeedsBdTooling
 
 // supervisorStoreAheadCheck is the supervisor's store-ahead gate for a city
 // start under bd 1.3.x: bd 1.3.x opens a proxied store already migrated past
 // its schema without refusing it, so the start would go ahead on a store bd
-// 1.3.x must not use. It runs the ahead-only probe (one read per scope) and
-// fails with a message classifyInitFailureMessage files as store-ahead.
-// Under any other bd it runs nothing: bd 1.4 refuses a pending store itself.
+// 1.3.x must not use. It runs the ahead-only probe (one read per scope). A
+// store ahead fails it with a message classifyInitFailureMessage files as
+// store-ahead, naming each scope's remedy; a proxied store whose schema it
+// cannot read (schemaUnverified) fails it as a transient failure, which the
+// supervisor retries with backoff. Under any other bd it runs nothing: bd 1.4
+// refuses a pending store itself.
 func supervisorStoreAheadCheck(cityPath string, cfg *config.City) error {
 	if !supervisorStoreAheadApplies(cityPath) {
 		return nil
@@ -923,22 +1040,29 @@ func supervisorStoreAheadCheck(cityPath string, cfg *config.City) error {
 		return nil
 	}
 	res := supervisorSchemaProbe(cityPath, cfg)
-	var parts []string
+	var ahead []scopeSchemaState
+	var aheadParts, unverifiedParts []string
 	for _, s := range res.blocking() {
-		if s.State != schemaAhead {
-			continue
+		switch s.State {
+		case schemaUnverified:
+			unverifiedParts = append(unverifiedParts, s.Label()+": "+s.Detail)
+		case schemaAhead:
+			ahead = append(ahead, s)
+			if s.OpenedByNewerBD {
+				aheadParts = append(aheadParts, s.Label()+": "+storeOpenedByNewerBDNote)
+				continue
+			}
+			// bd's own skew wording, so the one classifier reads both.
+			aheadParts = append(aheadParts, fmt.Sprintf("%s: schema version mismatch: database is at v%d, binary knows up to v%d", s.Label(), s.DBMain, s.BinaryMain))
 		}
-		if s.OpenedByNewerBD {
-			parts = append(parts, s.Label()+": "+storeOpenedByNewerBDNote)
-			continue
-		}
-		// bd's own skew wording, so the one classifier reads both.
-		parts = append(parts, fmt.Sprintf("%s: schema version mismatch: database is at v%d, binary knows up to v%d", s.Label(), s.DBMain, s.BinaryMain))
 	}
-	if len(parts) == 0 {
-		return nil
+	if len(ahead) > 0 {
+		return fmt.Errorf("beads store ahead of bd %s (%s); %s", v.Version, strings.Join(aheadParts, "; "), strings.Join(storeAheadRemedies(v.Version, ahead), "; "))
 	}
-	return fmt.Errorf("beads store ahead of bd %s (%s); %s", v.Version, strings.Join(parts, "; "), storeAheadRemedy)
+	if len(unverifiedParts) > 0 {
+		return fmt.Errorf("beads store schema unreadable under bd %s (%s); bd %s opens a proxied store that a newer bd has migrated without refusing it, so gc does not start the city until it can read the schema", v.Version, strings.Join(unverifiedParts, "; "), v.Version)
+	}
+	return nil
 }
 
 // refuseStartForPendingMigration is gc start's migration gate. It prints the

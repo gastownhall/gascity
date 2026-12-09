@@ -216,7 +216,7 @@ func stubSchemaScopeProxied(t *testing.T, proxied map[string]bool) {
 func stubInitFailureStoreContext(t *testing.T, series string, proxied bool) {
 	t.Helper()
 	oldSeries, oldProxied := initFailureBDSeries, initFailureScopeProxied
-	initFailureBDSeries = func() string { return series }
+	initFailureBDSeries = func(string) string { return series }
 	initFailureScopeProxied = func(string, string) bool { return proxied }
 	t.Cleanup(func() { initFailureBDSeries, initFailureScopeProxied = oldSeries, oldProxied })
 }

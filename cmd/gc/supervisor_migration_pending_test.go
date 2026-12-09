@@ -227,6 +227,7 @@ func TestReconcileCitiesBDChangeClearsStructuralBackoff(t *testing.T) {
 // changes, and never logs a STRUCTURAL park or a migration_pending event (no
 // migration is pending: the store is already migrated).
 func TestReconcileCitiesRetriesStoreAheadEveryMinuteAndOnBDSwap(t *testing.T) {
+	t.Setenv("BD_BIN", "") // the city pins no bd: its remedy installs one
 	reg, cityPath := newWedgedInitCity(t)
 	cr := newCityRegistry()
 	key := canonicalTestPath(cityPath)
@@ -285,6 +286,40 @@ func TestReconcileCitiesRetriesStoreAheadEveryMinuteAndOnBDSwap(t *testing.T) {
 	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
 	if *calls != 3 {
 		t.Fatalf("a changed bd binary did not retry the store-ahead city (calls=%d; stderr: %s)", *calls, stderr.String())
+	}
+}
+
+// A city that pins its bd runs that bd, so the supervisor's first store-ahead
+// line asks for a bd 1.4.x pin and names the pin: installing bd 1.4 on PATH
+// would not change the bd the city runs.
+func TestReconcileCitiesStoreAheadLogAsksAPinnedCityForANewPin(t *testing.T) {
+	reg, cityPath := newWedgedInitCity(t)
+	cr := newCityRegistry()
+	pinned := filepath.Join(t.TempDir(), "bd")
+	writeExecutable(t, pinned, "#!/bin/sh\nexit 0\n")
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	data, err := os.ReadFile(tomlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, []byte("\n[workspace.env]\nBD_BIN = \""+pinned+"\"\n")...)
+	if err := os.WriteFile(tomlPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fp := bdBinaryFingerprint{Path: pinned, Size: 1, ModTime: time.Unix(1700000000, 0)}
+	stubSupervisorBDFingerprint(t, canonicalTestPath(cityPath), &fp)
+	stubSupervisorPrepare(t, func(int) error {
+		return errors.New("beads lifecycle: init city beads: bd list: exit status 1: schema version mismatch: database is at v74, binary knows up to v66 (8 migrations ahead)")
+	})
+
+	var stdout, stderr bytes.Buffer
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	log := stderr.String()
+	want := "the city's bd (" + pinned + ") must not be used on it: store needs bd >= 1.4; this city runs its pinned bd " + pinned +
+		" (set by workspace.env BD_BIN or PATH, or by BD_BIN in gc's environment): pin a bd 1.4.x release instead" +
+		" (and Dolt >= 2.6.0) — gc 1.5.2 supports migrated stores. Run `gc start"
+	if !strings.Contains(log, want) || strings.Contains(log, "install bd 1.4.x") {
+		t.Fatalf("first store-ahead log must ask the pinned city for a new pin:\n%s", log)
 	}
 }
 
