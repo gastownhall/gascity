@@ -70,19 +70,27 @@ var wantPlanChoices = []string{"Yes, and use auto mode", "Yes, manually approve 
 
 // Every live capture of the plan menu parses to a question page: the
 // question, the drawn labels in pane order, the focused row and the frame's
-// title as its header.
+// title as its header. Pending offers every row of a menu Respond can
+// approve, and only the input row, which declines, when the cursor is on
+// that row or the pane draws the plan in part, saying why in its metadata
+// (decline_only).
 func TestParsePlanApproval_Fixtures(t *testing.T) {
 	for _, tc := range []struct {
-		fixture     string
-		wantFocused string
+		fixture         string
+		wantFocused     string
+		wantDeclineOnly bool
 	}{
-		{"plan-2.1.328-80x40.txt", wantPlanChoices[0]},
-		{"plan-2.1.328-80x40-focus-input.txt", wantPlanDecline},
-		{"plan-2.1.328-160x40.txt", wantPlanChoices[0]},
-		{"plan-2.1.328-80x40-long-titled-rule.txt", wantPlanChoices[0]},
-		{"plan-2.1.327-80x40.txt", wantPlanChoices[0]},
+		{"plan-2.1.328-80x40.txt", wantPlanChoices[0], false},
+		{"plan-2.1.328-80x40-focus-input.txt", wantPlanDecline, true},
+		{"plan-2.1.328-160x40.txt", wantPlanChoices[0], false},
+		{"plan-2.1.328-80x40-long-titled-rule.txt", wantPlanChoices[0], true},
+		{"plan-2.1.327-80x40.txt", wantPlanChoices[0], false},
 	} {
 		t.Run(tc.fixture, func(t *testing.T) {
+			wantOptions := wantPlanChoices
+			if tc.wantDeclineOnly {
+				wantOptions = []string{wantPlanDecline}
+			}
 			q := parseQuestionDialog(readPlanFixture(t, tc.fixture))
 			if q == nil {
 				t.Fatal("parseQuestionDialog = nil, want the plan-approval menu")
@@ -114,46 +122,217 @@ func TestParsePlanApproval_Fixtures(t *testing.T) {
 			if pending.Kind != "question" || !strings.HasSuffix(pending.Prompt, "Would you like to proceed?") {
 				t.Errorf("Pending Kind, Prompt = %q, %q; want a question ending in the menu's question", pending.Kind, pending.Prompt)
 			}
-			if !slices.Equal(pending.Options, wantPlanChoices) {
-				t.Errorf("Pending Options = %q, want %q", pending.Options, wantPlanChoices)
+			if !slices.Equal(pending.Options, wantOptions) {
+				t.Errorf("Pending Options = %q, want %q", pending.Options, wantOptions)
+			}
+			if got, ok := pending.Metadata["decline_only"]; ok != tc.wantDeclineOnly || got != q.DeclineOnly {
+				t.Errorf("Pending decline_only = %q (set: %v), want %q (set: %v)", got, ok, q.DeclineOnly, tc.wantDeclineOnly)
 			}
 		})
 	}
 }
 
 // The request ID names the menu and the plan it approves: the same on every
-// read and at every width that draws the whole plan, whichever row has the
-// cursor, and another one for another plan, so a response aimed at one plan
-// cannot approve a revised one.
+// read, whichever row has the cursor, and another one for a revision the pane
+// draws, so a response aimed at one plan cannot approve a revised one. It
+// covers the plan rows exactly as the pane draws them, so a resize that
+// re-wraps the plan (160 columns fit on one row what 80 wrap onto two) names
+// another request too: a response naming the one before the resize is
+// refused before any key, and the client reads Pending again. It covers only
+// the plan rows the pane draws, so a plan drawn in part is not approved from
+// here (TestPlanApproval_RevisionBelowTheFoldIsNotApproved).
 func TestPlanApproval_RequestIDStable(t *testing.T) {
-	pendingID := func(t *testing.T, pane string) string {
-		t.Helper()
-		tm, _ := questionTmux(pane)
-		pending, err := (&Provider{tm: tm}).Pending("plan")
-		if err != nil || pending == nil {
-			t.Fatalf("Pending = %+v, %v; want the plan menu", pending, err)
-		}
-		return pending.RequestID
-	}
 	narrow := planPane(t, "plan-2.1.328-80x40.txt")
-	id := pendingID(t, narrow)
-	if again := pendingID(t, narrow); again != id {
+	id := planPendingID(t, narrow)
+	if again := planPendingID(t, narrow); again != id {
 		t.Errorf("RequestID changed between reads: %q then %q", id, again)
 	}
-	for _, fixture := range []string{"plan-2.1.328-160x40.txt", "plan-2.1.328-80x40-focus-input.txt"} {
-		if got := pendingID(t, planPane(t, fixture)); got != id {
-			t.Errorf("%s RequestID = %q, want %q (the 80-column menu's)", fixture, got, id)
-		}
+	if got := planPendingID(t, planPane(t, "plan-2.1.328-80x40-focus-input.txt")); got != id {
+		t.Errorf("with the cursor on the input row RequestID = %q, want %q (the same menu's)", got, id)
 	}
 	revised := strings.Replace(narrow, "2. Write it to date.txt", "2. Append it to date.txt", 1)
 	if revised == narrow {
 		t.Fatal("the fixture no longer holds the plan line the test edits")
 	}
-	if got := pendingID(t, revised); got == id {
+	if got := planPendingID(t, revised); got == id {
 		t.Errorf("a revised plan kept RequestID %q; a response to the old plan would approve it", got)
 	}
-	if got := pendingID(t, planPane(t, "plan-2.1.328-80x40-long-titled-rule.txt")); got == id {
+	if got := planPendingID(t, planPane(t, "plan-2.1.328-80x40-long-titled-rule.txt")); got == id {
 		t.Errorf("another plan kept RequestID %q", got)
+	}
+
+	wide := planPane(t, "plan-2.1.328-160x40.txt")
+	if got := planPendingID(t, wide); got == id {
+		t.Fatalf("the 160-column menu, whose plan rows wrap where the 80-column one's do not, kept RequestID %q", got)
+	}
+	withFastRespondVerify(t, time.Second)
+	ex := &planAnswerExecutor{paneExecutor: paneExecutor{pane: wide, inMode: "0"}, after: planPane(t, "after-approve-2.1.328-80x40.txt")}
+	tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+	err := tm.Respond("plan", runtime.InteractionResponse{RequestID: id, Action: QuestionSelectAction, Text: "1"})
+	if !errors.Is(err, runtime.ErrInteractionGone) {
+		t.Fatalf("Respond(select %q) naming the menu before the resize = %v, want runtime.ErrInteractionGone", "1", err)
+	}
+	requireNoKeys(t, ex.calls, false)
+}
+
+// The request ID covers the plan exactly as the pane draws it, whitespace
+// included. A revision of a plan drawn whole that changes only a space within
+// a row, a row's indentation or a blank row between its paragraphs names
+// another request, and a response naming the plan it replaced is refused
+// before any key, so an approval of one plan cannot land on its revision.
+// The revision is approved under its own request ID.
+func TestPlanApproval_WhitespaceRevisionNamesAnotherRequest(t *testing.T) {
+	withFastRespondVerify(t, time.Second)
+	menu := planPane(t, "plan-2.1.328-80x40.txt")
+	approved := planPane(t, "after-approve-2.1.328-80x40.txt")
+	edit := func(t *testing.T, pane, old, replacement string) string {
+		t.Helper()
+		edited := strings.Replace(pane, old, replacement, 1)
+		if edited == pane {
+			t.Fatalf("the pane no longer holds %q", old)
+		}
+		return edited
+	}
+	step := "   2. Write it to date.txt with date +%F > date.txt (or the Write tool)."
+	literal := edit(t, menu, step, `   2. Write the literal "a b" to date.txt.`)
+	for _, tc := range []struct{ name, plan, revision string }{
+		{"a space within a row", literal, edit(t, literal, `"a b"`, `"a  b"`)},
+		{"a row's indentation", menu, edit(t, menu, step, "  "+step)},
+		{"a blank row", menu, edit(t, menu, "   Context\n\n", "   Context\n")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, pane := range []string{tc.plan, tc.revision} {
+				if q := parseQuestionDialog(strings.Split(pane, "\n")); q == nil || q.DeclineOnly != "" {
+					t.Fatalf("parseQuestionDialog = %+v, want a plan menu Respond approves", q)
+				}
+			}
+			id, revisionID := planPendingID(t, tc.plan), planPendingID(t, tc.revision)
+			if revisionID == id {
+				t.Fatalf("the revision kept RequestID %q; a response to the plan it replaced would approve it", id)
+			}
+			ex := &planAnswerExecutor{paneExecutor: paneExecutor{pane: tc.revision, inMode: "0"}, after: approved}
+			tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+			err := tm.Respond("plan", runtime.InteractionResponse{RequestID: id, Action: QuestionSelectAction, Text: "1"})
+			if !errors.Is(err, runtime.ErrInteractionGone) {
+				t.Fatalf("Respond(select %q) naming the replaced plan = %v, want runtime.ErrInteractionGone", "1", err)
+			}
+			requireNoKeys(t, ex.calls, false)
+
+			ex = &planAnswerExecutor{paneExecutor: paneExecutor{pane: tc.revision, inMode: "0"}, after: approved}
+			tm = &Tmux{cfg: DefaultConfig(), exec: ex}
+			if err := tm.Respond("plan", runtime.InteractionResponse{RequestID: revisionID, Action: QuestionSelectAction, Text: "1"}); err != nil {
+				t.Fatalf("Respond(select %q) naming the revision = %v, want nil", "1", err)
+			}
+			requireOneKey(t, ex.sent, "1", true)
+		})
+	}
+}
+
+// A plan box too short for its plan scrolls: the 70-step plan is drawn to
+// step 10 and marked ↓, so a revision of step 42 draws this same pane under
+// this same request ID. Respond therefore refuses the menu's "Yes" rows,
+// named by label or number, before any key: an approval aimed at the plan
+// could land on its revision. The decline, which approves nothing, is still
+// sent, as Escape.
+func TestPlanApproval_RevisionBelowTheFoldIsNotApproved(t *testing.T) {
+	withFastRespondVerify(t, time.Second)
+	menu := planPane(t, "plan-2.1.328-80x40-long-titled-rule.txt")
+	if strings.Contains(menu, "42. ") || !strings.Contains(menu, "↓") {
+		t.Fatal("the capture no longer hides step 42 below the fold")
+	}
+	id := planPendingID(t, menu)
+	declined := planPane(t, "after-decline-2.1.328-80x40.txt")
+	for _, text := range []string{wantPlanChoices[0], "yes, MANUALLY approve edits", "1", "2"} {
+		ex := &planAnswerExecutor{paneExecutor: paneExecutor{pane: menu, inMode: "0"}, after: declined}
+		tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+		err := tm.Respond("plan", runtime.InteractionResponse{RequestID: id, Action: QuestionSelectAction, Text: text})
+		if !errors.Is(err, runtime.ErrInteractionActionUnavailable) {
+			t.Fatalf("Respond(select %q) = %v, want runtime.ErrInteractionActionUnavailable: request %s also names the plan's revisions below the fold", text, err, id)
+		}
+		for _, want := range []string{"whole plan", "terminal", `"3"`} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("refusal %q does not mention %q", err, want)
+			}
+		}
+		requireNoKeys(t, ex.calls, false)
+	}
+	ex := &planAnswerExecutor{paneExecutor: paneExecutor{pane: menu, inMode: "0"}, after: declined}
+	tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+	if err := tm.Respond("plan", runtime.InteractionResponse{RequestID: id, Action: QuestionSelectAction, Text: wantPlanDecline}); err != nil {
+		t.Fatalf("Respond(select %q) = %v, want nil", wantPlanDecline, err)
+	}
+	requireOneKey(t, ex.sent, "Escape", false)
+}
+
+// Respond approves only a plan the pane draws whole: the plan box's dashed
+// rule above and below it, under "Here is Claude's plan:", and no scroll
+// marker at the box's edge. Every other form, the scrolled captures and the
+// whole capture with its closing rule cut, its anchor gone or a marker drawn,
+// offers only the decline row, refuses a "Yes" row before any key and says
+// so when a message is refused.
+func TestPlanApproval_ApprovesOnlyAPlanDrawnWhole(t *testing.T) {
+	withFastRespondVerify(t, time.Second)
+	whole := planPane(t, "plan-2.1.328-80x40.txt")
+	tm0, _ := questionTmux(whole)
+	if pending, err := (&Provider{tm: tm0}).Pending("plan"); err != nil || pending == nil || !slices.Equal(pending.Options, wantPlanChoices) {
+		t.Fatalf("Pending = %+v, %v; want every row of a plan drawn whole", pending, err)
+	}
+	edit := func(t *testing.T, old, replacement string, last bool) string {
+		t.Helper()
+		at := strings.Index(whole, old)
+		if last {
+			at = strings.LastIndex(whole, old)
+		}
+		if at < 0 {
+			t.Fatalf("the fixture no longer holds %q", old)
+		}
+		return whole[:at] + replacement + whole[at+len(old):]
+	}
+	rule := "  " + strings.Repeat("╌", 76) + "\n"
+	lastStep := "   3. Verify by reading date.txt and checking that it holds the date."
+	firstRow := "   Plan: write today's date to date.txt"
+	declined := planPane(t, "after-decline-2.1.328-80x40.txt")
+	for name, pane := range map[string]string{
+		"40 columns, scrolled":     planPane(t, "plan-2.1.328-40x40.txt"),
+		"34 columns, scrolled":     planPane(t, "plan-2.1.328-34x40.txt"),
+		"30 columns, scrolled":     planPane(t, "plan-2.1.328-30x40.txt"),
+		"70 steps, scrolled":       planPane(t, "plan-2.1.328-80x40-long-titled-rule.txt"),
+		"closing rule cut":         edit(t, rule, "", true),
+		"marked ↓ under its rows":  edit(t, lastStep, lastStep+"   ↓", false),
+		"marked ↑ above its rows":  edit(t, firstRow, firstRow+"   ↑", false),
+		"no anchor above the plan": edit(t, "   Here is Claude's plan:\n", "", false),
+	} {
+		t.Run(name, func(t *testing.T) {
+			tm0, _ := questionTmux(pane)
+			pending, err := (&Provider{tm: tm0}).Pending("plan")
+			if err != nil || pending == nil {
+				t.Fatalf("Pending = %+v, %v; want the plan menu", pending, err)
+			}
+			if !slices.Equal(pending.Options, []string{wantPlanDecline}) {
+				t.Errorf("Pending Options = %q, want only the decline row", pending.Options)
+			}
+			if got := pending.Metadata["decline_only"]; !strings.Contains(got, "whole plan") {
+				t.Errorf("Pending decline_only = %q, want why: the pane does not draw the whole plan", got)
+			}
+			for _, text := range []string{wantPlanChoices[0], "2"} {
+				ex := &planAnswerExecutor{paneExecutor: paneExecutor{pane: pane, inMode: "0"}, after: declined}
+				tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+				err := tm.Respond("plan", runtime.InteractionResponse{RequestID: pending.RequestID, Action: QuestionSelectAction, Text: text})
+				if !errors.Is(err, runtime.ErrInteractionActionUnavailable) {
+					t.Fatalf("Respond(select %q) = %v, want runtime.ErrInteractionActionUnavailable", text, err)
+				}
+				requireNoKeys(t, ex.calls, false)
+			}
+			refusal := tm0.checkNoApprovalPrompt("plan")
+			if !errors.Is(refusal, runtime.ErrPendingInteraction) {
+				t.Fatalf("checkNoApprovalPrompt = %v, want runtime.ErrPendingInteraction", refusal)
+			}
+			for _, want := range []string{"decline", `"3"`, "whole plan", "gc session attach"} {
+				if !strings.Contains(refusal.Error(), want) {
+					t.Errorf("refusal %q does not mention %q", refusal, want)
+				}
+			}
+		})
 	}
 }
 
@@ -214,7 +393,9 @@ func TestNudgeNow_RefusesToTypeIntoPlanMenu(t *testing.T) {
 
 // A question or label the pane wrapped is reported whole, and the input
 // row's description, drawn at its label column, is folded into no label,
-// however the width places it.
+// however the width places it. At these widths the plan box scrolls, so
+// Pending offers only the input row
+// (TestPlanApproval_ApprovesOnlyAPlanDrawnWhole).
 func TestParsePlanApproval_Wraps(t *testing.T) {
 	for _, fixture := range []string{
 		"plan-2.1.328-40x40.txt",
@@ -237,8 +418,8 @@ func TestParsePlanApproval_Wraps(t *testing.T) {
 			if err != nil || pending == nil {
 				t.Fatalf("Pending = %+v, %v; want the plan menu", pending, err)
 			}
-			if pending.Prompt != wantPlanQuestion || !slices.Equal(pending.Options, wantPlanChoices) {
-				t.Errorf("Pending Prompt, Options = %q, %q; want %q, %q", pending.Prompt, pending.Options, wantPlanQuestion, wantPlanChoices)
+			if want := []string{wantPlanDecline}; pending.Prompt != wantPlanQuestion || !slices.Equal(pending.Options, want) {
+				t.Errorf("Pending Prompt, Options = %q, %q; want %q, %q", pending.Prompt, pending.Options, wantPlanQuestion, want)
 			}
 		})
 	}
@@ -354,6 +535,112 @@ func TestRespondQuestion_PlanMenu(t *testing.T) {
 			requireNoKeys(t, ex.calls, false)
 		}
 	})
+}
+
+// While the cursor is on the menu's input row, Claude Code types every key
+// into that row as feedback, a number too: a "Yes" row's digit would approve
+// nothing and stay in the feedback. So Pending offers only the input row, and
+// Respond refuses a "Yes" row before any key, named by label or number, and
+// declines, with Escape, when the input row is named.
+func TestRespondQuestion_PlanMenuInputRowHasFocus(t *testing.T) {
+	withFastRespondVerify(t, time.Second)
+	menu := planPane(t, "plan-2.1.328-80x40-focus-input.txt")
+	declined := planPane(t, "after-decline-2.1.328-80x40.txt")
+	tm0, _ := questionTmux(menu)
+	pending, err := (&Provider{tm: tm0}).Pending("plan")
+	if err != nil || pending == nil {
+		t.Fatalf("Pending = %+v, %v; want the plan menu", pending, err)
+	}
+	if !slices.Equal(pending.Options, []string{wantPlanDecline}) {
+		t.Errorf("Pending Options = %q, want only the input row %q", pending.Options, wantPlanDecline)
+	}
+	if pending.Metadata["focused"] != wantPlanDecline {
+		t.Errorf("Pending focused = %q, want %q", pending.Metadata["focused"], wantPlanDecline)
+	}
+	if got := pending.Metadata["decline_only"]; !strings.Contains(got, "input row") {
+		t.Errorf("Pending decline_only = %q, want why: the cursor is on the input row", got)
+	}
+	for _, text := range []string{wantPlanChoices[0], "yes, manually approve edits", "1", "2"} {
+		ex := &planAnswerExecutor{paneExecutor: paneExecutor{pane: menu, inMode: "0"}, after: declined}
+		tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+		err := tm.Respond("plan", runtime.InteractionResponse{RequestID: pending.RequestID, Action: QuestionSelectAction, Text: text})
+		if !errors.Is(err, runtime.ErrInteractionActionUnavailable) {
+			t.Fatalf("Respond(select %q) = %v, want runtime.ErrInteractionActionUnavailable", text, err)
+		}
+		if !strings.Contains(err.Error(), "input row") {
+			t.Errorf("refusal %q does not say the cursor is on the input row", err)
+		}
+		requireNoKeys(t, ex.calls, false)
+	}
+	for _, text := range []string{wantPlanDecline, "3"} {
+		ex := &planAnswerExecutor{paneExecutor: paneExecutor{pane: menu, inMode: "0"}, after: declined}
+		tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+		if err := tm.Respond("plan", runtime.InteractionResponse{RequestID: pending.RequestID, Action: QuestionSelectAction, Text: text}); err != nil {
+			t.Fatalf("Respond(select %q) = %v, want nil", text, err)
+		}
+		requireOneKey(t, ex.sent, "Escape", false)
+	}
+}
+
+// The input row draws the feedback typed into it in place of its label. A
+// text that reads as that feedback and as another option's number names both
+// options and is refused before any key: "1" neither approves the plan nor
+// declines it, wherever the cursor is. A "Yes" row's label and the input
+// row's number still name one option each.
+func TestRespondQuestion_PlanMenuFeedbackReadingAsANumberIsAmbiguous(t *testing.T) {
+	withFastRespondVerify(t, time.Second)
+	approved := planPane(t, "after-approve-2.1.328-80x40.txt")
+	declined := planPane(t, "after-decline-2.1.328-80x40.txt")
+	typed := func(t *testing.T, fixture, row string) string {
+		t.Helper()
+		menu := planPane(t, fixture)
+		edited := strings.Replace(menu, row+wantPlanDecline+"\n", row+"1\n", 1)
+		if edited == menu {
+			t.Fatalf("%s no longer holds the input row %q", fixture, row+wantPlanDecline)
+		}
+		return edited
+	}
+	for _, tc := range []struct {
+		name, pane string
+		// approvable is whether a "Yes" row's label is answered here.
+		approvable bool
+	}{
+		{"cursor on a Yes row", typed(t, "plan-2.1.328-80x40.txt", "     3. "), true},
+		{"cursor on the input row", typed(t, "plan-2.1.328-80x40-focus-input.txt", "   ❯ 3. "), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := planPendingID(t, tc.pane)
+			respond := func(text, after string) (*planAnswerExecutor, error) {
+				ex := &planAnswerExecutor{paneExecutor: paneExecutor{pane: tc.pane, inMode: "0"}, after: after}
+				tm := &Tmux{cfg: DefaultConfig(), exec: ex}
+				return ex, tm.Respond("plan", runtime.InteractionResponse{RequestID: id, Action: QuestionSelectAction, Text: text})
+			}
+			ex, err := respond("1", approved)
+			if !errors.Is(err, runtime.ErrInteractionActionUnavailable) {
+				t.Fatalf("Respond(select %q) = %v, want runtime.ErrInteractionActionUnavailable", "1", err)
+			}
+			requireNoKeys(t, ex.calls, false)
+
+			ex, err = respond("3", declined)
+			if err != nil {
+				t.Fatalf("Respond(select %q) = %v, want nil", "3", err)
+			}
+			requireOneKey(t, ex.sent, "Escape", false)
+
+			ex, err = respond(wantPlanChoices[0], approved)
+			if !tc.approvable {
+				if !errors.Is(err, runtime.ErrInteractionActionUnavailable) {
+					t.Fatalf("Respond(select %q) = %v, want runtime.ErrInteractionActionUnavailable", wantPlanChoices[0], err)
+				}
+				requireNoKeys(t, ex.calls, false)
+				return
+			}
+			if err != nil {
+				t.Fatalf("Respond(select %q) = %v, want nil", wantPlanChoices[0], err)
+			}
+			requireOneKey(t, ex.sent, "1", true)
+		})
+	}
 }
 
 // The menu's last row is its input row, which Claude Code's menu declines

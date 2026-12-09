@@ -45,9 +45,20 @@ import (
 // row, which draws its placeholder (or the typed feedback) instead of its
 // label. Its description is display only. There is no select footer.
 //
-// A "Yes" row is answered with its number key. The input row is not: its key
-// only focuses the input, where an empty submit does nothing, so selecting
-// it sends Escape, which the menu takes as "No, keep planning".
+// A "Yes" row is answered with its number key while the cursor is on a "Yes"
+// row. The input row is not: its key only focuses the input, where an empty
+// submit does nothing, so selecting it sends Escape, which the menu takes as
+// "No, keep planning". With the cursor on the input row, every key is typed
+// into it as feedback, a "Yes" row's number too, so Respond only declines
+// then (planInputFocused).
+//
+// The request ID covers the plan rows the pane draws, as it draws them
+// (planRows): a revision that changes only whitespace gets another ID, and so
+// does a plan a resize re-wraps, which a response naming it from before the
+// resize then finds gone. The plan box is as tall as the pane leaves it: a
+// plan it cannot hold scrolls, the rest hidden below the fold, where a
+// revision keeps the ID. So Respond approves only a plan the pane draws whole
+// (planDrawnWhole), and only declines any other (planDrawnInPart).
 //
 // The matcher is verified against the captures under testdata/claude-plan
 // (see TestParsePlanApproval_Fixtures for each one's provenance). A form it
@@ -78,6 +89,12 @@ const (
 	planMinOptions = 2
 )
 
+// Why Respond only declines a plan menu (DeclineOnly).
+const (
+	planInputFocused = "its cursor is on the input row, which takes every key, a number too, as typed feedback"
+	planDrawnInPart  = "the pane does not draw the whole plan, so the request ID cannot tell it from a revision"
+)
+
 var (
 	// planOptionRe matches a numbered menu row; the focused one carries the
 	// cursor glyph.
@@ -99,7 +116,7 @@ func parsePlanApproval(lines []string) *parsedQuestion {
 	if first < 0 {
 		return nil
 	}
-	q := parsePlanOptions(block[first:], planFrameWidth(block))
+	q, focused := parsePlanOptions(block[first:], planFrameWidth(block))
 	if q == nil {
 		return nil
 	}
@@ -108,9 +125,17 @@ func parsePlanApproval(lines []string) *parsedQuestion {
 		return nil
 	}
 	q.Question = question
-	q.Header, q.Summary = planSummaryAbove(block, top)
+	var whole bool
+	q.Header, q.Summary, whole = planSummaryAbove(block, top)
 	// The menu always ends in its input row, which Escape declines.
-	q.Decline = q.Numbers[len(q.Numbers)-1]
+	input := len(q.Numbers) - 1
+	q.Decline = q.Numbers[input]
+	switch {
+	case focused == input:
+		q.DeclineOnly = planInputFocused
+	case !whole:
+		q.DeclineOnly = planDrawnInPart
+	}
 	return q
 }
 
@@ -152,7 +177,8 @@ func planFirstOption(block []string) int {
 // word in a pane width wide (the unwrapMarkedLines rule). Every other
 // indented row is display only, and so is the input row's description,
 // drawn at the label column of the menu's last row and matched by its text.
-func parsePlanOptions(rows []string, width int) *parsedQuestion {
+// It also returns the index of the focused option, or -1.
+func parsePlanOptions(rows []string, width int) (*parsedQuestion, int) {
 	description := planDescriptionRow(rows)
 	q := &parsedQuestion{}
 	labelColumn, cursors, focused := 0, 0, -1
@@ -168,7 +194,7 @@ func parsePlanOptions(rows []string, width int) *parsedQuestion {
 		if m := planOptionRe.FindStringSubmatch(trimmed); m != nil {
 			number, err := strconv.Atoi(m[2])
 			if err != nil || number != len(q.Choices)+1 {
-				return nil
+				return nil, -1
 			}
 			label := strings.TrimSpace(m[3])
 			q.Choices = append(q.Choices, label)
@@ -182,7 +208,7 @@ func parsePlanOptions(rows []string, width int) *parsedQuestion {
 			continue
 		}
 		if runeIndent(raw) < labelColumn {
-			return nil
+			return nil, -1
 		}
 		firstWord, _, _ := strings.Cut(trimmed, " ")
 		if i >= description || prevRow < 0 || width <= 0 || prevRow+1+utf8.RuneCountInString(firstWord) <= width {
@@ -194,12 +220,12 @@ func parsePlanOptions(rows []string, width int) *parsedQuestion {
 		prevRow = utf8.RuneCountInString(strings.TrimRight(raw, " "))
 	}
 	if len(q.Choices) < planMinOptions || cursors > 1 {
-		return nil
+		return nil, -1
 	}
 	if focused >= 0 {
 		q.Focused = q.Choices[focused]
 	}
-	return q
+	return q, focused
 }
 
 // planDescriptionRow returns the index in rows of the first row of the input
@@ -269,50 +295,94 @@ func planQuestionAbove(block []string, first int) (string, int) {
 	return joinTrimmedRows(block[top:end]), top
 }
 
-// planSummaryAbove returns the menu frame's title, when shown, and the plan
-// it asks about as one entry: the rows between "Here is Claude's plan:" (else
-// the title, else the capture's top) and the question's rule, box drawing
-// removed and whitespace collapsed. Joined so, the plan reads the same at
-// every width that shows it whole, and differs for a revised plan.
-func planSummaryAbove(block []string, questionTop int) (string, []string) {
+// planSummaryAbove returns the menu frame's title, when shown; the plan it
+// asks about: the rows from its start (planStartAbove) down to the question's
+// rule, as the pane draws them (planRows); and whether the pane draws that
+// plan whole (planDrawnWhole).
+func planSummaryAbove(block []string, questionTop int) (string, []string, bool) {
 	end := questionTop
 	if end > 0 && isDialogRule(block[end-1]) {
 		end--
 	}
-	start, header := 0, ""
-	for i := end - 1; i >= 0; i-- {
-		trimmed := strings.TrimSpace(block[i])
-		if trimmed == planSummaryAnchor || trimmed == planHeader {
-			start = i + 1
-			if trimmed == planHeader {
-				header = planHeader
-				break
-			}
-			for j := i - 1; j >= 0 && i-j <= 3; j-- {
-				if strings.TrimSpace(block[j]) == planHeader {
-					header = planHeader
-					break
-				}
-			}
-			break
-		}
-	}
-	var words []string
-	for _, row := range block[start:end] {
-		words = append(words, strings.Fields(stripBoxDrawing(row))...)
-	}
-	if len(words) == 0 {
-		return header, nil
-	}
-	return header, []string{strings.Join(words, " ")}
+	start, header, anchored := planStartAbove(block, end)
+	rows := block[start:end]
+	return header, planRows(rows), anchored && planDrawnWhole(rows)
 }
 
-// stripBoxDrawing returns row without its Unicode box-drawing characters.
-func stripBoxDrawing(row string) string {
-	return strings.Map(func(r rune) rune {
-		if r >= '─' && r <= '╿' {
-			return ' '
+// planRows returns the plan box's rows in rows, top first, exactly as the
+// pane draws them but for their trailing spaces: without the blank rows
+// around the box and the box's own dashed rules, its first and last rows,
+// and with every other row, blank or not, kept whole, its indentation and
+// the spaces within it too. So a revision that changes only whitespace
+// changes the request ID, and so does a resize that re-wraps the plan: a
+// response naming the plan as drawn before is refused, not applied to a plan
+// it was not aimed at.
+func planRows(rows []string) []string {
+	first, last := 0, len(rows)
+	for first < last && strings.TrimSpace(rows[first]) == "" {
+		first++
+	}
+	for last > first && strings.TrimSpace(rows[last-1]) == "" {
+		last--
+	}
+	if first < last && isPlanBoxRule(strings.TrimSpace(rows[first])) {
+		first++
+	}
+	if first < last && isPlanBoxRule(strings.TrimSpace(rows[last-1])) {
+		last--
+	}
+	plan := make([]string, 0, last-first)
+	for _, row := range rows[first:last] {
+		plan = append(plan, strings.TrimRight(row, " "))
+	}
+	return plan
+}
+
+// planStartAbove returns the index of the row the plan starts on above row
+// end of block: under "Here is Claude's plan:" (anchored), else under the
+// frame's title, else the capture's top. It also returns the title when it
+// shows: the row it starts under, or within three rows above the anchor.
+func planStartAbove(block []string, end int) (start int, header string, anchored bool) {
+	for i := end - 1; i >= 0; i-- {
+		switch strings.TrimSpace(block[i]) {
+		case planHeader:
+			return i + 1, planHeader, false
+		case planSummaryAnchor:
+			for j := i - 1; j >= 0 && i-j <= 3; j-- {
+				if strings.TrimSpace(block[j]) == planHeader {
+					return i + 1, planHeader, true
+				}
+			}
+			return i + 1, "", true
 		}
-		return r
-	}, row)
+	}
+	return 0, "", false
+}
+
+// planDrawnWhole reports whether rows, the plan box under its anchor, draw
+// the whole plan: the box's dashed rule (╌) is their first and last non-blank
+// row, and no row ends in the scroll marker the box draws at its edge (↓
+// where rows are hidden below, ↑ above). A box the pane cannot hold is cut at
+// the bottom, its closing rule with it, and marked ↓ (the 70-step capture).
+// Anything else reads as drawn in part, a plan row ending in an arrow too.
+func planDrawnWhole(rows []string) bool {
+	first, last := "", ""
+	for _, row := range rows {
+		trimmed := strings.TrimSpace(row)
+		switch {
+		case strings.HasSuffix(trimmed, "↓"), strings.HasSuffix(trimmed, "↑"):
+			return false
+		case trimmed == "":
+		case first == "":
+			first = trimmed
+		default:
+			last = trimmed
+		}
+	}
+	return isPlanBoxRule(first) && isPlanBoxRule(last)
+}
+
+// isPlanBoxRule reports whether row, trimmed, is the plan box's dashed rule.
+func isPlanBoxRule(row string) bool {
+	return row != "" && strings.Trim(row, "╌") == ""
 }

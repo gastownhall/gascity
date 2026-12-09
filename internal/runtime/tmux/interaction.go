@@ -724,7 +724,9 @@ func (d *approvalDedup) clear(session string) {
 // question's Prompt is its question text, bounded, and its Options are the
 // labels Respond picks with action QuestionSelectAction: none on a page an
 // option's key does not answer (multi-select, option previews), which is
-// answered in the terminal, as free text and chat are.
+// answered in the terminal, as free text and chat are, and only the decline
+// on a plan-approval menu Respond only declines (DeclineOnly), whose metadata
+// decline_only says why.
 // Returns nil with no error if nothing is pending.
 func (t *Tmux) Pending(name string) (*runtime.PendingInteraction, error) {
 	dialog, err := t.dialogInPane(name)
@@ -883,11 +885,15 @@ func (t *Tmux) cancelClaudeApproval(ctx context.Context, name string) (handled b
 	return true, nil
 }
 
-// questionMetadata is the metadata a pending question carries.
+// questionMetadata is the metadata a pending question carries: on a page
+// Respond only declines, why (decline_only).
 func questionMetadata(q *parsedQuestion) map[string]string {
 	metadata := map[string]string{"source": "tmux", "header": q.Header}
 	if q.Focused != "" {
 		metadata["focused"] = q.Focused
+	}
+	if q.DeclineOnly != "" {
+		metadata["decline_only"] = q.DeclineOnly
 	}
 	return metadata
 }

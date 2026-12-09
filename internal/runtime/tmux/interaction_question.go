@@ -129,7 +129,9 @@ type parsedQuestion struct {
 	Focused string
 	// Summary is a review page's rows above its prompt, top first: each
 	// question and the answer it got. Every review page asks the same
-	// thing, so these rows are what tell one questionnaire's apart.
+	// thing, so these rows are what tell one questionnaire's apart. On a
+	// plan-approval menu it is the plan's rows as the pane draws them
+	// (planRows), which tell one plan from its revision.
 	Summary []string
 	// TerminalOnly, when set, says why an option's number key does not
 	// answer the page: it is answered in the terminal instead.
@@ -138,6 +140,9 @@ type parsedQuestion struct {
 	// its number key, or 0: the plan-approval menu's input row, whose key
 	// only focuses its input.
 	Decline int
+	// DeclineOnly, when set, says why Respond answers only the Decline
+	// option of the page: its other options are answered in the terminal.
+	DeclineOnly string
 }
 
 // parseQuestionDialog returns the open AskUserQuestion dialog the pane lines
@@ -346,10 +351,11 @@ func boundPromptText(text string) string {
 
 // requestID is the stable ID of the page on screen: the same on every look
 // while the page stays open, and different on the next one. It covers the
-// question, the choices and a review page's Summary, never the header's ☐/☒
-// chips, a multi-select page's checkboxes or the focused option, which change
-// while the dialog is the same page: a multiSelect toggle ticks a checkbox
-// and flips a chip, arrows move the cursor.
+// question, the choices and the Summary (a review page's answers, a plan
+// menu's plan), never the header's ☐/☒ chips, a multi-select page's
+// checkboxes or the focused option, which change while the dialog is the
+// same page: a multiSelect toggle ticks a checkbox and flips a chip, arrows
+// move the cursor.
 func (q *parsedQuestion) requestID() string {
 	text := q.Question + "\x00" + strings.Join(q.Choices, "\x00")
 	if len(q.Summary) > 0 {
@@ -383,48 +389,81 @@ var questionMetaChoices = map[string]bool{
 }
 
 // answerChoices are the labels of the options Respond may pick, in pane
-// order: every choice but questionMetaChoices, and none on a TerminalOnly
-// page.
+// order: every choice but questionMetaChoices, none on a TerminalOnly page
+// and only the Decline option's on a DeclineOnly one.
 func (q *parsedQuestion) answerChoices() []string {
 	if q.TerminalOnly != "" {
 		return nil
 	}
 	out := make([]string, 0, len(q.Choices))
-	for _, c := range q.Choices {
-		if !questionMetaChoices[c] {
-			out = append(out, c)
+	for i, c := range q.Choices {
+		if questionMetaChoices[c] || (q.DeclineOnly != "" && !q.declines(i)) {
+			continue
 		}
+		out = append(out, c)
 	}
 	return out
 }
 
-// answerHint says how the page is answered, for a refusal to type at it.
+// declines reports whether the option at index i of q's Choices is its
+// Decline option.
+func (q *parsedQuestion) declines(i int) bool {
+	return q.Decline != 0 && i < len(q.Numbers) && q.Numbers[i] == q.Decline
+}
+
+// answerHint says how the page is answered, for a refusal to type at it. A
+// DeclineOnly page's Decline option is named by its number: the label an
+// input row draws can be feedback typed into it.
 func (q *parsedQuestion) answerHint(session string) string {
-	if q.TerminalOnly != "" {
+	switch {
+	case q.TerminalOnly != "":
 		return fmt.Sprintf("answer it in the terminal (gc session attach %s), not by a message: it is %s", session, q.TerminalOnly)
+	case q.DeclineOnly != "":
+		return fmt.Sprintf("decline it with respond (action %q naming %q) or answer it in the terminal (gc session attach %s), not by a message; its other options are answered in the terminal, as %s",
+			QuestionSelectAction, strconv.Itoa(q.Decline), session, q.DeclineOnly)
 	}
 	return fmt.Sprintf("answer it with respond (action %q naming an option) or in the terminal (gc session attach %s), not by a message", QuestionSelectAction, session)
 }
 
 // questionOptionKey returns the key that picks the option response names on
-// q: action QuestionSelectAction, its Text one of answerChoices by label
-// (case and surrounding space ignored) or, when it is no option's label, by
-// number. A TerminalOnly page, another action, a text naming no offered
-// option or more than one, and an option no single key selects are refused
-// with runtime.ErrInteractionActionUnavailable.
+// q: action QuestionSelectAction, its Text naming one of answerChoices
+// (questionOptionIndex). A TerminalOnly page, another action, a text naming
+// no offered option or more than one, an option other than Decline on a
+// DeclineOnly page, and an option no single key selects are refused with
+// runtime.ErrInteractionActionUnavailable.
 func questionOptionKey(q *parsedQuestion, response runtime.InteractionResponse) (string, error) {
 	if q.TerminalOnly != "" {
 		return "", fmt.Errorf("%w: the question dialog (%s) is %s; answer it in the terminal",
 			runtime.ErrInteractionActionUnavailable, q.promptText(), q.TerminalOnly)
 	}
-	offered := strings.Join(q.answerChoices(), " | ")
 	if response.Action != QuestionSelectAction {
 		return "", fmt.Errorf("%w: a question dialog (%s) is answered with action %q naming one of its options [%s], not %q",
-			runtime.ErrInteractionActionUnavailable, q.promptText(), QuestionSelectAction, offered, response.Action)
+			runtime.ErrInteractionActionUnavailable, q.promptText(), QuestionSelectAction, strings.Join(q.answerChoices(), " | "), response.Action)
 	}
-	want := strings.TrimSpace(response.Text)
-	// A label names its option even where it reads as another option's
-	// number (a label "1" on option 2).
+	pick, err := questionOptionIndex(q, strings.TrimSpace(response.Text))
+	if err != nil {
+		return "", err
+	}
+	if q.DeclineOnly != "" && !q.declines(pick) {
+		return "", fmt.Errorf("%w: option %q of the question dialog (%s) is answered in the terminal, as %s; respond only declines it (select %q)",
+			runtime.ErrInteractionActionUnavailable, q.Choices[pick], q.promptText(), q.DeclineOnly, strconv.Itoa(q.Decline))
+	}
+	if n := q.Numbers[pick]; n < 1 || n > 9 {
+		return "", fmt.Errorf("%w: option %d (%s) cannot be selected with one key; answer it in the terminal",
+			runtime.ErrInteractionActionUnavailable, n, q.Choices[pick])
+	}
+	return strconv.Itoa(q.Numbers[pick]), nil
+}
+
+// questionOptionIndex returns the index in q.Choices of the option want
+// names: by its label, case and surrounding space ignored, or, when it is no
+// option's label, by its number. A label names its option even where it
+// reads as another option's number (a label "1" on option 2), except the
+// Decline option's: an input row draws the feedback typed into it in place of
+// its label, so a text that is that label and another option's number names
+// both. A text naming no offered option, or more than one, is refused with
+// runtime.ErrInteractionActionUnavailable.
+func questionOptionIndex(q *parsedQuestion, want string) (int, error) {
 	byLabel, byNumber := -1, -1
 	for i, label := range q.Choices {
 		if questionMetaChoices[label] || i >= len(q.Numbers) {
@@ -432,7 +471,7 @@ func questionOptionKey(q *parsedQuestion, response runtime.InteractionResponse) 
 		}
 		if strings.EqualFold(label, want) {
 			if byLabel >= 0 && q.Numbers[byLabel] != q.Numbers[i] {
-				return "", fmt.Errorf("%w: %q names more than one option of the question dialog (%s); select it by its number",
+				return -1, fmt.Errorf("%w: %q names more than one option of the question dialog (%s); select it by its number",
 					runtime.ErrInteractionActionUnavailable, want, q.promptText())
 			}
 			byLabel = i
@@ -441,17 +480,15 @@ func questionOptionKey(q *parsedQuestion, response runtime.InteractionResponse) 
 			byNumber = i
 		}
 	}
-	pick := byLabel
-	if pick < 0 {
-		pick = byNumber
+	switch {
+	case byLabel >= 0 && byNumber >= 0 && q.declines(byLabel) && !q.declines(byNumber):
+		return -1, fmt.Errorf("%w: %q names two options of the question dialog (%s): option %d by its number, and option %d, an input row, by the text it draws; select option %d by its label %q or option %d by its number",
+			runtime.ErrInteractionActionUnavailable, want, q.promptText(), q.Numbers[byNumber], q.Decline, q.Numbers[byNumber], q.Choices[byNumber], q.Decline)
+	case byLabel >= 0:
+		return byLabel, nil
+	case byNumber >= 0:
+		return byNumber, nil
 	}
-	if pick < 0 {
-		return "", fmt.Errorf("%w: the question dialog (%s) offers no option %q to select; its options are [%s] (free text and chat are answered in the terminal)",
-			runtime.ErrInteractionActionUnavailable, q.promptText(), want, offered)
-	}
-	if n := q.Numbers[pick]; n < 1 || n > 9 {
-		return "", fmt.Errorf("%w: option %d (%s) cannot be selected with one key; answer it in the terminal",
-			runtime.ErrInteractionActionUnavailable, n, q.Choices[pick])
-	}
-	return strconv.Itoa(q.Numbers[pick]), nil
+	return -1, fmt.Errorf("%w: the question dialog (%s) offers no option %q to select; its options are [%s] (free text and chat are answered in the terminal)",
+		runtime.ErrInteractionActionUnavailable, q.promptText(), want, strings.Join(q.answerChoices(), " | "))
 }
