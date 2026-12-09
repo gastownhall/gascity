@@ -75,8 +75,9 @@ const (
 // the per-child lines gc sling prints for a convoy.
 type SlingChildOutcome struct {
 	BeadID     string              `json:"bead_id" doc:"Child bead ID."`
-	Outcome    string              `json:"outcome" enum:"routed,failed,skipped" doc:"routed: this sling routed the child (or attached a formula to it). failed: routing it failed; see reason. skipped: already routed to the target, or not open (see status)."`
+	Outcome    string              `json:"outcome" enum:"routed,failed,skipped" doc:"routed: this sling routed the child (or attached a formula to it). failed: routing it failed; see reason. skipped: already routed to the target, held back by a dispatch hold (see hold), or not open (see status)."`
 	Status     string              `json:"status,omitempty" doc:"The child's bead status when it was skipped because it was not open."`
+	Hold       string              `json:"hold,omitempty" doc:"The canonical dispatch hold (hold:mayor or hold:external) the child carries, when a formula batch skipped it for that hold."`
 	Reason     string              `json:"reason,omitempty" doc:"Why routing the child failed. Present only for outcome failed."`
 	Formula    string              `json:"formula,omitempty" doc:"Formula attached to the child, when one was."`
 	WorkflowID string              `json:"workflow_id,omitempty" doc:"Graph workflow launched for the child, when one was."`
@@ -105,6 +106,7 @@ func slingChildOutcomes(children []sling.SlingChildResult, storeRef string) []Sl
 			BeadID:     child.BeadID,
 			Outcome:    child.Outcome(),
 			Status:     child.Status,
+			Hold:       child.Hold,
 			Formula:    child.FormulaName,
 			WorkflowID: child.WorkflowID,
 			MoleculeID: child.WispRootID,
@@ -131,8 +133,9 @@ type SlingBatchSummary struct {
 	Total         int    `json:"total" doc:"Children tracked by the container."`
 	Routed        int    `json:"routed" doc:"Children routed by this sling."`
 	Failed        int    `json:"failed" doc:"Children whose routing failed."`
-	Skipped       int    `json:"skipped" doc:"Children skipped: already routed, or not open."`
+	Skipped       int    `json:"skipped" doc:"Children skipped: already routed, held back by a dispatch hold, or not open."`
 	Idempotent    int    `json:"idempotent" doc:"Children skipped because they were already routed to the target."`
+	Held          int    `json:"held" doc:"Children a formula batch skipped because they carry a dispatch hold (hold:mayor or hold:external)."`
 }
 
 var apiSlingStderr = func() io.Writer { return os.Stderr }
@@ -301,10 +304,13 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 		if errors.As(err, &attachedErr) {
 			return nil, http.StatusConflict, "molecule_attached", err.Error(), nil
 		}
-		// A held input is a state conflict the caller resolves (release the
-		// hold or force), not a malformed request.
+		// A held input, or a convoy member whose hold cannot be read because
+		// no store resolves it, is a state conflict the caller resolves
+		// (release the hold, repair the convoy, or force), not a malformed
+		// request or a server fault.
 		var holdErr *sling.DispatchHoldError
-		if errors.As(err, &holdErr) {
+		var unresolvedErr *sling.UnresolvedMemberError
+		if errors.As(err, &holdErr) || errors.As(err, &unresolvedErr) {
 			return nil, http.StatusConflict, "dispatch_hold", err.Error(), nil
 		}
 		var lookupErr *sling.BeadLookupError
@@ -357,6 +363,7 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 			Failed:        result.Failed,
 			Skipped:       result.Skipped,
 			Idempotent:    result.IdempotentCt,
+			Held:          result.HeldCt,
 		}
 		resp.Children = slingChildOutcomes(result.Children, storeRef)
 	}

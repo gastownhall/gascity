@@ -72,19 +72,20 @@ func TestHasHumanLabel(t *testing.T) {
 // no dispatch-hold meaning.
 func TestDispatchHold(t *testing.T) {
 	cases := []struct {
-		name   string
-		labels []string
-		want   string
+		name      string
+		labels    []string
+		want      string
+		wantLabel string
 	}{
-		{"nil", nil, ""},
-		{"unrelated", []string{"mysql-cutover", "needs-mayor"}, ""},
-		{"non-canonical hold", []string{"hold:review"}, ""},
-		{"human is not a dispatch hold", []string{HumanLabel}, ""},
-		{"pack metadata words are not labels", []string{"halt_reason", "branch_ready", "auto_push"}, ""},
-		{"hold mayor", []string{HoldMayorLabel}, HoldMayorLabel},
-		{"hold external after others", []string{"x", HoldExternalLabel}, HoldExternalLabel},
-		{"case and space folded to canonical", []string{"  Hold:External "}, HoldExternalLabel},
-		{"first canonical match wins", []string{"HOLD:MAYOR", HoldExternalLabel}, HoldMayorLabel},
+		{"nil", nil, "", ""},
+		{"unrelated", []string{"mysql-cutover", "needs-mayor"}, "", ""},
+		{"non-canonical hold", []string{"hold:review"}, "", ""},
+		{"human is not a dispatch hold", []string{HumanLabel}, "", ""},
+		{"pack metadata words are not labels", []string{"halt_reason", "branch_ready", "auto_push"}, "", ""},
+		{"hold mayor", []string{HoldMayorLabel}, HoldMayorLabel, HoldMayorLabel},
+		{"hold external after others", []string{"x", HoldExternalLabel}, HoldExternalLabel, HoldExternalLabel},
+		{"case and space folded to canonical", []string{"  Hold:External "}, HoldExternalLabel, "  Hold:External "},
+		{"first canonical match wins", []string{"HOLD:MAYOR", HoldExternalLabel}, HoldMayorLabel, "HOLD:MAYOR"},
 	}
 	for _, tc := range cases {
 		got := DispatchHold(tc.labels)
@@ -93,6 +94,12 @@ func TestDispatchHold(t *testing.T) {
 		}
 		if has := HasDispatchHold(tc.labels); has != (got != "") {
 			t.Errorf("%s: HasDispatchHold(%q) = %v disagrees with DispatchHold = %q", tc.name, tc.labels, has, got)
+		}
+		// DispatchHoldLabel names the same hold and the label as spelled,
+		// which is what removing the hold takes.
+		label, hold := DispatchHoldLabel(tc.labels)
+		if hold != tc.want || label != tc.wantLabel {
+			t.Errorf("%s: DispatchHoldLabel(%q) = (%q, %q), want (%q, %q)", tc.name, tc.labels, label, hold, tc.wantLabel, tc.want)
 		}
 	}
 }

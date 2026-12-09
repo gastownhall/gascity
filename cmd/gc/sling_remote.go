@@ -362,6 +362,7 @@ func renderRemoteSlingResult(res api.SlingResult, onFormula, jsonOutput bool, st
 				"failed":     b.Failed,
 				"skipped":    b.Skipped,
 				"idempotent": b.Idempotent,
+				"held":       b.Held,
 			}
 			putIfSet(batch, "container_type", b.ContainerType)
 			payload["batch"] = batch
@@ -390,7 +391,7 @@ func renderRemoteSlingResult(res api.SlingResult, onFormula, jsonOutput bool, st
 		}
 		if res.Partial() {
 			b := res.Batch
-			fmt.Fprintf(stderr, "%d/%d children failed\n", b.Failed, b.Failed+b.Routed+b.Idempotent) //nolint:errcheck
+			fmt.Fprintf(stderr, "%d/%d children failed\n", b.Failed, b.Failed+b.Routed+b.Idempotent+b.Held) //nolint:errcheck
 		}
 		return exit
 	}
@@ -412,6 +413,7 @@ func remoteSlingChildrenJSON(children []api.SlingChildOutcome) []map[string]any 
 	for _, c := range children {
 		child := map[string]any{"bead_id": c.BeadID, "outcome": c.Outcome}
 		putIfSet(child, "status", c.Status)
+		putIfSet(child, "hold", c.Hold)
 		putIfSet(child, "reason", c.Reason)
 		putIfSet(child, "formula", c.Formula)
 		putIfSet(child, "workflow_id", c.WorkflowID)
@@ -458,6 +460,7 @@ func remoteBatchSlingResult(res api.SlingResult, onFormula bool) sling.SlingResu
 		Failed:        b.Failed,
 		Skipped:       b.Skipped,
 		IdempotentCt:  b.Idempotent,
+		HeldCt:        b.Held,
 	}
 	if onFormula {
 		out.Method = "batch-on"
@@ -466,6 +469,7 @@ func remoteBatchSlingResult(res api.SlingResult, onFormula bool) sling.SlingResu
 		out.Children = append(out.Children, sling.SlingChildResult{
 			BeadID:      c.BeadID,
 			Status:      c.Status,
+			Hold:        c.Hold,
 			Routed:      c.Outcome == sling.ChildOutcomeRouted,
 			Skipped:     c.Outcome == sling.ChildOutcomeSkipped,
 			Failed:      c.Outcome == sling.ChildOutcomeFailed,

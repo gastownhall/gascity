@@ -13579,6 +13579,11 @@
             "format": "int64",
             "type": "integer"
           },
+          "held": {
+            "description": "Children a formula batch skipped because they carry a dispatch hold (hold:mayor or hold:external).",
+            "format": "int64",
+            "type": "integer"
+          },
           "idempotent": {
             "description": "Children skipped because they were already routed to the target.",
             "format": "int64",
@@ -13590,7 +13595,7 @@
             "type": "integer"
           },
           "skipped": {
-            "description": "Children skipped: already routed, or not open.",
+            "description": "Children skipped: already routed, held back by a dispatch hold, or not open.",
             "format": "int64",
             "type": "integer"
           },
@@ -13605,7 +13610,8 @@
           "routed",
           "failed",
           "skipped",
-          "idempotent"
+          "idempotent",
+          "held"
         ],
         "type": "object"
       },
@@ -13653,12 +13659,16 @@
             "description": "Formula attached to the child, when one was.",
             "type": "string"
           },
+          "hold": {
+            "description": "The canonical dispatch hold (hold:mayor or hold:external) the child carries, when a formula batch skipped it for that hold.",
+            "type": "string"
+          },
           "molecule_id": {
             "description": "Root of the formula wisp attached to the child, when a non-graph formula was attached.",
             "type": "string"
           },
           "outcome": {
-            "description": "routed: this sling routed the child (or attached a formula to it). failed: routing it failed; see reason. skipped: already routed to the target, or not open (see status).",
+            "description": "routed: this sling routed the child (or attached a formula to it). failed: routing it failed; see reason. skipped: already routed to the target, held back by a dispatch hold (see hold), or not open (see status).",
             "enum": [
               "routed",
               "failed",
@@ -13697,7 +13707,7 @@
             "type": "string"
           },
           "force": {
-            "description": "Bypass cross-rig guards; for direct bead routes, also bypass missing-bead validation. Formula-backed graph routes may replace existing live workflow roots but still require the source bead to exist.",
+            "description": "Bypass cross-rig guards; for direct bead routes, also bypass missing-bead validation. Formula-backed graph routes may replace existing live workflow roots but still require the source bead to exist. A formula launch over inputs carrying a dispatch hold (hold:mayor, hold:external) proceeds and leaves the hold labels in place.",
             "type": "boolean"
           },
           "formula": {

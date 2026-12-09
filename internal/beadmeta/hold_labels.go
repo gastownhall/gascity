@@ -109,13 +109,22 @@ func HasDispatchHold(labels []string) bool {
 // "Hold:External" label answers HoldExternalLabel; callers that report a
 // hold name the canonical value rather than the label's spelling.
 func DispatchHold(labels []string) string {
-	for _, label := range labels {
-		label = strings.TrimSpace(label)
+	_, hold := DispatchHoldLabel(labels)
+	return hold
+}
+
+// DispatchHoldLabel is DispatchHold that also returns the held label exactly
+// as labels spell it, "" with the hold when labels carry none. Removing a
+// hold takes that spelling: bd matches a label to remove exactly, so
+// removing the canonical value leaves a "Hold:External" label in place.
+func DispatchHoldLabel(labels []string) (label, hold string) {
+	for _, raw := range labels {
+		trimmed := strings.TrimSpace(raw)
 		for _, hold := range DispatchHoldLabels {
-			if strings.EqualFold(label, hold) {
-				return hold
+			if strings.EqualFold(trimmed, hold) {
+				return raw, hold
 			}
 		}
 	}
-	return ""
+	return "", ""
 }

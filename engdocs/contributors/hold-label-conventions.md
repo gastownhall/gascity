@@ -156,22 +156,38 @@ Sling is the one place the SDK both reads and *moves* held work, so its
 contract is explicit (`internal/sling/dispatch_hold.go`):
 
 - **A formula pour over a held source is refused** — an explicit `--on` and
-  a target's `default_sling_formula` alike, before anything is written: no
-  molecule, workflow, or convoy is minted and the source's status, assignee,
-  route, and labels are untouched. The refusal names the held bead and the
-  canonical hold. A held container refuses a formula batch the same way, as
-  a unit, and so does a graph.v2 convoy with a held nonterminal member. In a
-  v1 formula batch, held open children are skipped with warnings while
-  eligible siblings launch.
-- **`--force` overrides the hold and nothing else.** A forced pour leaves the
-  hold labels exactly as they were — as-typed, not folded or stripped — so
-  whoever releases the hold later still sees what was parked. Validation
-  still runs under force.
+  a target's `default_sling_formula` alike, before anything is written
+  (`--reassign` included: the held bead is not reopened): no molecule,
+  workflow, or convoy is minted and the source's status, assignee, route, and
+  labels are untouched. The refusal names the held bead, the canonical hold,
+  and the `bd label remove` command for the label as the bead spells it (bd
+  removes a label only by its exact spelling). A held container refuses a
+  formula batch the same way, as a unit, and so does a graph.v2 convoy with a
+  held nonterminal member. A graph.v2 convoy that tracks a member no store
+  resolves is refused too (409 over HTTP), since that member's hold cannot be
+  read; repair the convoy's tracks edges or force. In a v1 formula batch,
+  held open children are skipped with warnings while eligible siblings
+  launch. A child counts as held by its listing, by the fresh read the batch
+  takes before it closes any idle molecule attached to a child, or by its
+  fresh read at its dispatch turn, so a hold placed after the listing keeps
+  the batch off the child's existing attachment as well as off the child.
+- **`--force` is the hold override, and it overrides more than the hold.**
+  It also skips sling's other guards: the settled-idempotency check, the
+  cross-rig guard, dependency-cycle detection on a plain route, and the
+  live-workflow guard, so a forced graph.v2 launch may replace a running
+  workflow. A forced pour leaves the hold labels exactly as they were —
+  as-typed, not folded or stripped — so whoever releases the hold later
+  still sees what was parked. Formula validation still runs under force. The
+  API's `force` field is the same override.
 - **Observing paths never refuse.** Plain routing still routes held work, a
-  dry run still previews it, and an already-routed idempotent sling stays a
-  no-op — each with a hold warning visible through the CLI and the API
-  response's `warnings`, so an operator can see why work is parked without
-  lifting the hold.
+  dry run still previews it, an already-routed idempotent sling stays a
+  no-op, and a held bead the target already claims but that is routed
+  elsewhere is only re-routed — each with a hold warning visible through the
+  CLI and the API response's `warnings`, so an operator can see why work is
+  parked without lifting the hold. A dry run reports what the hold guard
+  would refuse the launch for (a held input, or a convoy member whose hold
+  cannot be read or that no store resolves) as warnings; its preview routes
+  nothing under a held container and skips held children.
 
 Staging follows the same "do vs exist" split as everything else here:
 refusals and warnings answer "should this pour move the work?" (no, unless

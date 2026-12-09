@@ -149,8 +149,9 @@ func (s *Server) humaHandleSling(ctx context.Context, input *SlingInput) (*Sling
 			return nil, apierr.ConflictWrongState.Msg(message)
 		}
 		if code == "dispatch_hold" {
-			// An input carries a canonical dispatch hold; the detail names
-			// each held input and how to proceed.
+			// An input carries a canonical dispatch hold, or a convoy member's
+			// hold cannot be read; the detail names each input and how to
+			// proceed.
 			return nil, apierr.ConflictWrongState.Msg(message)
 		}
 		if code == "missing_bead" {

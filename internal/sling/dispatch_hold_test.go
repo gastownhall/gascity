@@ -14,6 +14,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
 // holdFixture is a city with one v1 formula (holdV1Formula) and one graph.v2
@@ -194,6 +195,11 @@ func TestSlingDispatchHoldSingle(t *testing.T) {
 				before := f.snapshot(t)
 				res, err := DoSling(opts, f.deps, f.deps.Store)
 				requireHoldError(t, err, map[string]string{held.ID: hold.canonical})
+				// bd removes a label only as spelled, so the remedy names it so.
+				release := shellquote.Join([]string{"bd", "label", "remove", held.ID, hold.raw})
+				if !strings.Contains(err.Error(), release) {
+					t.Errorf("error %q does not give the release command %q", err, release)
+				}
 				if res.WorkflowID != "" || res.WispRootID != "" {
 					t.Errorf("refused launch reported workflow %q wisp %q", res.WorkflowID, res.WispRootID)
 				}
@@ -450,6 +456,22 @@ func TestSlingDispatchHoldWarnings(t *testing.T) {
 		requireHoldWarning(t, res.BeadWarnings, children[0].ID, beadmeta.HoldMayorLabel)
 		requireNoHoldWarning(t, res.BeadWarnings, children[1].ID)
 		requireNoWrites(t, before, f.snapshot(t))
+		// The live batch refuses as a unit, so the preview routes nothing.
+		if res.Routed != 0 || res.HeldCt != 1 {
+			t.Errorf("dry run over a held container routed=%d held=%d, want 0/1", res.Routed, res.HeldCt)
+		}
+	})
+	t.Run("dry run batch held member", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, children := f.newHoldConvoy(t, nil, []string{beadmeta.HoldMayorLabel}, nil)
+		res, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV1Formula, DryRun: true}, f.deps, f.deps.Store)
+		if err != nil {
+			t.Fatalf("dry run with a held member: %v", err)
+		}
+		if res.Routed != 1 || res.Skipped != 1 || res.HeldCt != 1 {
+			t.Errorf("dry run counts routed=%d skipped=%d held=%d, want 1/1/1", res.Routed, res.Skipped, res.HeldCt)
+		}
+		requireHoldWarning(t, res.BeadWarnings, children[0].ID, beadmeta.HoldMayorLabel)
 	})
 }
 
@@ -782,9 +804,237 @@ func TestSlingDispatchHoldReadFailure(t *testing.T) {
 	t.Run("v2 unresolved member", func(t *testing.T) {
 		f := newHoldFixture(t)
 		convoy, _ := f.newHoldConvoy(t, nil, nil)
+		for _, id := range []string{"gc-missing-b", "gc-missing-a"} {
+			if err := f.mem.DepAdd(convoy.ID, id, "tracks"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := f.snapshot(t)
+		_, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV2Formula}, f.deps, f.deps.Store)
+		var unresolved *UnresolvedMemberError
+		if !errors.As(err, &unresolved) {
+			t.Fatalf("err = %v (%T), want *UnresolvedMemberError", err, err)
+		}
+		if unresolved.ConvoyID != convoy.ID || !slices.Equal(unresolved.MemberIDs, []string{"gc-missing-a", "gc-missing-b"}) {
+			t.Fatalf("UnresolvedMemberError = %+v, want convoy %s members [gc-missing-a gc-missing-b]", unresolved, convoy.ID)
+		}
+		var lookup *BeadLookupError
+		if errors.As(err, &lookup) {
+			t.Errorf("err = %v is a *BeadLookupError; a dangling member is the convoy's data, not a store fault", err)
+		}
+		for _, want := range []string{convoy.ID, "gc-missing-a", "gc-missing-b", "--force"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not name %q", err, want)
+			}
+		}
+		requireNoWrites(t, before, f.snapshot(t))
+	})
+	// A dry run previews: what would refuse the launch is a warning.
+	t.Run("dry run v2 member read", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, children := f.newHoldConvoy(t, nil, nil, nil)
+		f.deps = withStore(f.deps, holdReadFaultStore{Store: f.mem, getErr: map[string]bool{children[1].ID: true}})
+		before := f.snapshot(t)
+		res, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV2Formula, DryRun: true}, f.deps, f.deps.Store)
+		if err != nil {
+			t.Fatalf("v2 dry run over a convoy with an unreadable member: %v", err)
+		}
+		if !res.DryRun {
+			t.Fatalf("result = %+v, want a dry-run preview", res)
+		}
+		requireWarningNaming(t, res.BeadWarnings, convoy.ID, "could not check")
+		requireNoWrites(t, before, f.snapshot(t))
+	})
+	t.Run("dry run v2 unresolved member", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, _ := f.newHoldConvoy(t, nil, nil)
 		if err := f.mem.DepAdd(convoy.ID, "gc-missing", "tracks"); err != nil {
 			t.Fatal(err)
 		}
-		v2(t, f, convoy, holdReadFaultStore{Store: f.mem})
+		before := f.snapshot(t)
+		res, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV2Formula, DryRun: true}, f.deps, f.deps.Store)
+		if err != nil {
+			t.Fatalf("v2 dry run over a convoy with a dangling member: %v", err)
+		}
+		requireWarningNaming(t, res.BeadWarnings, convoy.ID, "gc-missing")
+		requireNoWrites(t, before, f.snapshot(t))
+	})
+}
+
+// requireWarningNaming asserts some warning contains every one of parts.
+func requireWarningNaming(t *testing.T, warnings []string, parts ...string) {
+	t.Helper()
+	for _, w := range warnings {
+		all := true
+		for _, p := range parts {
+			all = all && strings.Contains(w, p)
+		}
+		if all {
+			return
+		}
+	}
+	t.Errorf("warnings %q: none names all of %q", warnings, parts)
+}
+
+// TestSlingDispatchHoldBatchFreshHoldBeforeCleanup: a hold placed on a v1
+// formula batch child after the listing, first seen by the fresh read the
+// batch takes before its attachment cleanup, keeps that cleanup off the child:
+// its idle molecule and the molecule's step stay open and its molecule_id
+// stays set, nothing is auto-burned, the child is skipped held, and its
+// sibling launches.
+func TestSlingDispatchHoldBatchFreshHoldBeforeCleanup(t *testing.T) {
+	f := newHoldFixture(t)
+	convoy, children := f.newHoldConvoy(t, nil, nil, nil)
+	held, sibling := children[0], children[1]
+	mol := f.create(t, beads.Bead{Title: "attached", Type: "molecule", ParentID: held.ID})
+	step := f.create(t, beads.Bead{Title: "step", ParentID: mol.ID})
+	if err := f.mem.SetMetadata(held.ID, beadmeta.MoleculeIDMetadataKey, mol.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.deps = withStore(f.deps, freshReadStore{Store: f.mem, fresh: map[string]func(beads.Bead) beads.Bead{
+		held.ID: func(b beads.Bead) beads.Bead {
+			b.Labels = append(slices.Clone(b.Labels), beadmeta.HoldExternalLabel)
+			return b
+		},
+	}})
+	before := f.snapshot(t)
+	res, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV1Formula}, f.deps, f.deps.Store)
+	if err != nil {
+		t.Fatalf("batch: %v", err)
+	}
+	if res.HeldCt != 1 || res.Routed != 1 || res.Failed != 0 {
+		t.Fatalf("counts held=%d routed=%d failed=%d, want 1/1/0", res.HeldCt, res.Routed, res.Failed)
+	}
+	if len(res.AutoBurned) != 0 {
+		t.Errorf("AutoBurned = %v, want nothing burned under a held child", res.AutoBurned)
+	}
+	after := f.snapshot(t)
+	for _, id := range []string{held.ID, mol.ID, step.ID} {
+		if !reflect.DeepEqual(after[id], before[id]) {
+			t.Errorf("held child's attachment bead %s changed:\n before %+v\n after  %+v", id, before[id], after[id])
+		}
+	}
+	requireHeldSkip(t, f, res, before, held.ID, beadmeta.HoldExternalLabel)
+	if c := childResultFor(t, res, sibling.ID); !c.Routed || c.WispRootID == "" {
+		t.Errorf("sibling result = %+v, want routed with a wisp", c)
+	}
+}
+
+// requireOneHoldWarning asserts exactly one warning names beadID's hold.
+func requireOneHoldWarning(t *testing.T, warnings []string, beadID, hold string) {
+	t.Helper()
+	n := 0
+	for _, w := range warnings {
+		if strings.Contains(w, beadID) && strings.Contains(w, hold) {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("warnings %q name %s's %s hold %d times, want once", warnings, beadID, hold, n)
+	}
+}
+
+// TestSlingDispatchHoldBatchObservedWarnings: a non-forced formula batch warns
+// once about a held child it leaves in place without a launch, a settled
+// idempotent skip or a route-only re-route, as the single-bead door does,
+// without changing how it skips or routes that child.
+func TestSlingDispatchHoldBatchObservedWarnings(t *testing.T) {
+	t.Run("idempotent", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, children := f.newHoldConvoy(t, nil, []string{beadmeta.HoldExternalLabel})
+		if err := f.mem.SetMetadata(children[0].ID, beadmeta.RoutedToMetadataKey, "worker"); err != nil {
+			t.Fatal(err)
+		}
+		res, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV1Formula, NoConvoy: true}, f.deps, f.deps.Store)
+		if err != nil {
+			t.Fatalf("batch: %v", err)
+		}
+		if res.IdempotentCt != 1 || res.HeldCt != 0 || res.Routed != 0 {
+			t.Fatalf("counts idempotent=%d held=%d routed=%d, want 1/0/0", res.IdempotentCt, res.HeldCt, res.Routed)
+		}
+		requireOneHoldWarning(t, res.BeadWarnings, children[0].ID, beadmeta.HoldExternalLabel)
+	})
+	t.Run("route only", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, children := f.newHoldConvoy(t, nil, nil)
+		claimed := f.create(t, beads.Bead{
+			ParentID: convoy.ID,
+			Labels:   []string{beadmeta.HoldExternalLabel},
+			Assignee: "worker",
+			Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "elsewhere"},
+		})
+		res, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV1Formula}, f.deps, f.deps.Store)
+		if err != nil {
+			t.Fatalf("batch: %v", err)
+		}
+		requireOneHoldWarning(t, res.BeadWarnings, claimed.ID, beadmeta.HoldExternalLabel)
+		if c := childResultFor(t, res, claimed.ID); !c.Routed || c.Skipped || c.WispRootID != "" || c.WorkflowID != "" {
+			t.Errorf("route-only held child result = %+v, want re-routed without a formula", c)
+		}
+		requireNoHoldWarning(t, res.BeadWarnings, children[0].ID)
+	})
+}
+
+// TestSlingDispatchHoldReassign: a non-forced formula sling with --reassign of
+// a held bead claimed by another actor is refused before the reassign reopens
+// it: the bead keeps its status and its claim, and nothing is minted.
+func TestSlingDispatchHoldReassign(t *testing.T) {
+	for _, formula := range []string{holdV1Formula, holdV2Formula} {
+		t.Run(formula, func(t *testing.T) {
+			f := newHoldFixture(t)
+			held := f.create(t, beads.Bead{
+				Labels:   []string{beadmeta.HoldMayorLabel},
+				Assignee: "someone",
+				Status:   "in_progress",
+			})
+			before := f.snapshot(t)
+			_, err := DoSling(SlingOpts{BeadOrFormula: held.ID, Target: holdTarget(""), OnFormula: formula, Reassign: true}, f.deps, f.deps.Store)
+			requireHoldError(t, err, map[string]string{held.ID: beadmeta.HoldMayorLabel})
+			requireNoWrites(t, before, f.snapshot(t))
+		})
+	}
+}
+
+// TestSlingDispatchHoldRouteOnly: a held bead the target already claims but
+// that is routed elsewhere is only re-routed, never poured, so the guard
+// neither refuses it (single bead) nor skips it (formula batch child): it is
+// re-routed without a wisp and warned about.
+func TestSlingDispatchHoldRouteOnly(t *testing.T) {
+	claimedHeld := beads.Bead{
+		Labels:   []string{beadmeta.HoldExternalLabel},
+		Assignee: "worker",
+		Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "elsewhere"},
+	}
+	t.Run("single", func(t *testing.T) {
+		f := newHoldFixture(t)
+		b := f.create(t, claimedHeld)
+		res, err := DoSling(SlingOpts{BeadOrFormula: b.ID, Target: holdTarget(""), OnFormula: holdV1Formula, NoConvoy: true}, f.deps, f.deps.Store)
+		if err != nil {
+			t.Fatalf("route-only sling of a held bead: %v", err)
+		}
+		if res.WispRootID != "" || res.WorkflowID != "" {
+			t.Fatalf("route-only sling poured wisp %q workflow %q", res.WispRootID, res.WorkflowID)
+		}
+		requireHoldWarning(t, res.BeadWarnings, b.ID, beadmeta.HoldExternalLabel)
+	})
+	t.Run("convoy child", func(t *testing.T) {
+		f := newHoldFixture(t)
+		convoy, children := f.newHoldConvoy(t, nil, nil)
+		child := claimedHeld
+		child.ParentID = convoy.ID
+		b := f.create(t, child)
+		res, err := DoSlingBatch(SlingOpts{BeadOrFormula: convoy.ID, Target: holdTarget(""), OnFormula: holdV1Formula}, f.deps, f.deps.Store)
+		if err != nil {
+			t.Fatalf("batch: %v", err)
+		}
+		if res.HeldCt != 0 || res.Routed != 2 {
+			t.Fatalf("counts held=%d routed=%d, want 0/2", res.HeldCt, res.Routed)
+		}
+		if c := childResultFor(t, res, b.ID); !c.Routed || c.Skipped || c.Hold != "" || c.WispRootID != "" {
+			t.Errorf("route-only held child result = %+v, want re-routed without a wisp", c)
+		}
+		if c := childResultFor(t, res, children[0].ID); !c.Routed || c.WispRootID == "" {
+			t.Errorf("unheld sibling result = %+v, want routed with a wisp", c)
+		}
 	})
 }

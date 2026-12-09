@@ -2287,10 +2287,13 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 	}
 
 	// A non-forced v1 formula batch over a held container is refused as a
-	// unit before any member is listed or written.
-	if useFormula != "" && !opts.Force && !opts.DryRun {
-		if hold := beadmeta.DispatchHold(b.Labels); hold != "" {
-			return SlingResult{Target: a.QualifiedName()}, newDispatchHoldError("", []HeldInput{{BeadID: b.ID, Label: hold}})
+	// unit before any member is listed or written; a dry run previews that
+	// refusal as a batch that routes nothing.
+	containerHeld := false
+	if useFormula != "" && !opts.Force {
+		var held HeldInput
+		if held, containerHeld = heldInput(b.ID, b.Labels); containerHeld && !opts.DryRun {
+			return SlingResult{Target: a.QualifiedName()}, newDispatchHoldError("", []HeldInput{held})
 		}
 	}
 
@@ -2324,9 +2327,9 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 	// warning) and launches the rest; the pre-launch checks below run over
 	// the children the listing leaves eligible.
 	holdGuard := useFormula != "" && !opts.Force
-	eligible, listedHolds := open, map[string]string(nil)
+	eligible, holds := open, batchHolds{}
 	if holdGuard {
-		eligible, listedHolds = partitionListedHolds(open)
+		eligible, holds = partitionListedHolds(open)
 	}
 
 	// Cross-rig guard on container.
@@ -2361,7 +2364,11 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		batchResult.Method = "batch"
 		batchResult.Total = len(children)
 		batchResult.Routed = len(eligible)
-		batchResult.Skipped = len(skipped) + len(listedHolds)
+		if containerHeld {
+			batchResult.Routed = 0
+		}
+		batchResult.Skipped = len(skipped) + len(holds.held)
+		batchResult.HeldCt = len(holds.held)
 		batchResult.Failed = len(owned)
 		batchResult.BeadWarnings = append(batchResult.BeadWarnings, holdWarnings...)
 		return batchResult, nil
@@ -2387,6 +2394,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		if err := validateBatchSlingFormulaRuntimeVars(context.Background(), useFormula, searchPaths, opts, eligible, a, deps); err != nil {
 			return SlingResult{}, fmt.Errorf("instantiating formula %q on %s %s: %w", useFormula, b.Type, b.ID, err)
 		}
+		eligible = holds.refresh(querier, deps.StoreRef, eligible)
 		if err := checkBatchNoMoleculeChildren(querier, eligible, deps.attachmentScope(), &batchResult, isGraph && opts.Force); err != nil {
 			return batchResult, fmt.Errorf("%w", err)
 		}
@@ -2427,6 +2435,10 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 				NoConvoy: opts.NoConvoy,
 			})
 			if skips.skip(check, &childResult) {
+				if childResult.Status == "" {
+					// A settled idempotent skip leaves a held child parked.
+					batchResult.BeadWarnings = append(batchResult.BeadWarnings, holds.observed(child.ID)...)
+				}
 				batchResult.Children = append(batchResult.Children, childResult)
 				continue
 			}
@@ -2435,9 +2447,11 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		}
 
 		// A route-only child is re-routed without a formula, so only a launch
-		// is held back.
-		if holdGuard && !routeOnly {
-			hold, err := batchChildHold(querier, deps.StoreRef, listedHolds[child.ID], child.ID)
+		// is held back; a route-only held child is warned about.
+		if routeOnly {
+			batchResult.BeadWarnings = append(batchResult.BeadWarnings, holds.observed(child.ID)...)
+		} else if holdGuard {
+			hold, err := holds.atDispatch(querier, deps.StoreRef, child.ID)
 			if err != nil {
 				childResult.fail(err)
 				batchResult.Children = append(batchResult.Children, childResult)

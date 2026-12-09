@@ -7123,13 +7123,16 @@ type SlingBatchSummary struct {
 	// Failed Children whose routing failed.
 	Failed int64 `json:"failed"`
 
+	// Held Children a formula batch skipped because they carry a dispatch hold (hold:mayor or hold:external).
+	Held int64 `json:"held"`
+
 	// Idempotent Children skipped because they were already routed to the target.
 	Idempotent int64 `json:"idempotent"`
 
 	// Routed Children routed by this sling.
 	Routed int64 `json:"routed"`
 
-	// Skipped Children skipped: already routed, or not open.
+	// Skipped Children skipped: already routed, held back by a dispatch hold, or not open.
 	Skipped int64 `json:"skipped"`
 
 	// Total Children tracked by the container.
@@ -7157,10 +7160,13 @@ type SlingChildOutcome struct {
 	// Formula Formula attached to the child, when one was.
 	Formula *string `json:"formula,omitempty"`
 
+	// Hold The canonical dispatch hold (hold:mayor or hold:external) the child carries, when a formula batch skipped it for that hold.
+	Hold *string `json:"hold,omitempty"`
+
 	// MoleculeId Root of the formula wisp attached to the child, when a non-graph formula was attached.
 	MoleculeId *string `json:"molecule_id,omitempty"`
 
-	// Outcome routed: this sling routed the child (or attached a formula to it). failed: routing it failed; see reason. skipped: already routed to the target, or not open (see status).
+	// Outcome routed: this sling routed the child (or attached a formula to it). failed: routing it failed; see reason. skipped: already routed to the target, held back by a dispatch hold (see hold), or not open (see status).
 	Outcome SlingChildOutcomeOutcome `json:"outcome"`
 
 	// Reason Why routing the child failed. Present only for outcome failed.
@@ -7173,7 +7179,7 @@ type SlingChildOutcome struct {
 	WorkflowId *string `json:"workflow_id,omitempty"`
 }
 
-// SlingChildOutcomeOutcome routed: this sling routed the child (or attached a formula to it). failed: routing it failed; see reason. skipped: already routed to the target, or not open (see status).
+// SlingChildOutcomeOutcome routed: this sling routed the child (or attached a formula to it). failed: routing it failed; see reason. skipped: already routed to the target, held back by a dispatch hold (see hold), or not open (see status).
 type SlingChildOutcomeOutcome string
 
 // SlingInputBody defines model for SlingInputBody.
@@ -7184,7 +7190,7 @@ type SlingInputBody struct {
 	// Bead Bead or convoy ID to sling, like gc sling <target> <bead>. The target's default formula is cooked onto the bead unless no_formula is set; a convoy's open children are routed one by one.
 	Bead *string `json:"bead,omitempty"`
 
-	// Force Bypass cross-rig guards; for direct bead routes, also bypass missing-bead validation. Formula-backed graph routes may replace existing live workflow roots but still require the source bead to exist.
+	// Force Bypass cross-rig guards; for direct bead routes, also bypass missing-bead validation. Formula-backed graph routes may replace existing live workflow roots but still require the source bead to exist. A formula launch over inputs carrying a dispatch hold (hold:mayor, hold:external) proceeds and leaves the hold labels in place.
 	Force *bool `json:"force,omitempty"`
 
 	// Formula Formula name. Alone, it launches the formula standalone (gc sling --formula). With attached_bead_id, it is attached to that bead (gc sling <target> <bead> --on <formula>).

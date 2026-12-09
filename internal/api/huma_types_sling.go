@@ -23,7 +23,7 @@ type SlingInput struct {
 		Vars           map[string]string `json:"vars,omitempty" doc:"Formula variables (gc sling --var), for an explicit or default formula."`
 		ScopeKind      string            `json:"scope_kind,omitempty" doc:"Scope kind (city or rig)."`
 		ScopeRef       string            `json:"scope_ref,omitempty" doc:"Scope reference."`
-		Force          bool              `json:"force,omitempty" doc:"Bypass cross-rig guards; for direct bead routes, also bypass missing-bead validation. Formula-backed graph routes may replace existing live workflow roots but still require the source bead to exist."`
+		Force          bool              `json:"force,omitempty" doc:"Bypass cross-rig guards; for direct bead routes, also bypass missing-bead validation. Formula-backed graph routes may replace existing live workflow roots but still require the source bead to exist. A formula launch over inputs carrying a dispatch hold (hold:mayor, hold:external) proceeds and leaves the hold labels in place."`
 		Reassign       bool              `json:"reassign,omitempty" doc:"Clear any existing human assignee on the bead before routing, so a bead claimed via bd update --claim is handed to the target's pool."`
 		Merge          string            `json:"merge,omitempty" doc:"Merge strategy: direct, mr, or local."`
 		NoConvoy       bool              `json:"no_convoy,omitempty" doc:"Do not create an auto-convoy for the routed bead."`

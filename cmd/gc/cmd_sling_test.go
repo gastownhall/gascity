@@ -3767,15 +3767,28 @@ func newFakeChildQuerier() *fakeChildQuerier {
 	}
 }
 
+// Get resolves a registered bead, else a listed child, as a store resolves
+// every child it lists: a batch reads each child fresh by ID before it
+// launches a formula over it.
 func (q *fakeChildQuerier) Get(id string) (beads.Bead, error) {
 	if q.getErr != nil {
 		return beads.Bead{}, q.getErr
 	}
-	b, ok := q.beadsByID[id]
-	if !ok {
-		return beads.Bead{}, beads.ErrNotFound
+	if b, ok := q.beadsByID[id]; ok {
+		return b, nil
 	}
-	return b, nil
+	for parentID, children := range q.childrenOf {
+		for _, c := range children {
+			if c.ID != id {
+				continue
+			}
+			if c.ParentID == "" {
+				c.ParentID = parentID
+			}
+			return c, nil
+		}
+	}
+	return beads.Bead{}, beads.ErrNotFound
 }
 
 func (q *fakeChildQuerier) Children(parentID string, _ ...beads.QueryOpt) ([]beads.Bead, error) {
