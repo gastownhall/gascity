@@ -7940,3 +7940,43 @@ func TestCompactScriptDiskPreflightInvalidEnvExitsTwo(t *testing.T) {
 		t.Fatalf("invalid minimum free bytes should exit 2: got err=%v\nout=%s", err, out)
 	}
 }
+
+// writeDenyChmod installs a fake chmod ahead of everything else on the
+// fixture's PATH that fails exactly for deniedPath — reproducing the chmod
+// failure a Unix user sees on a lock root another user created — and
+// forwards every other invocation (the lock file's chmod 600) to the real
+// chmod, resolved before the fake is written.
+func writeDenyChmod(t *testing.T, binDir, deniedPath string) {
+	t.Helper()
+	realChmod, err := exec.LookPath("chmod")
+	if err != nil {
+		t.Fatalf("locate real chmod: %v", err)
+	}
+	writeExecutable(t, filepath.Join(binDir, "chmod"), fmt.Sprintf(`#!/bin/sh
+last=""
+for arg in "$@"; do
+  last="$arg"
+done
+if [ "$last" = %s ]; then
+  exit 1
+fi
+exec %s "$@"
+`, shellQuote(deniedPath), shellQuote(realChmod)))
+}
+
+// TestCompactScriptIgnoresUnsecurableSharedLockRoot covers ga-13w9q1: with
+// GC_DOLT_COMPACT_LOCK_ROOT unset, a /tmp/gc-dolt-compact this user cannot
+// chmod (as when another Unix user created it) must not fail the run: the
+// default lock root is per user, so the compactor never touches the legacy
+// shared directory and finishes its normal pass.
+func TestCompactScriptIgnoresUnsecurableSharedLockRoot(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	writeDenyChmod(t, fixture.binDir, "/tmp/gc-dolt-compact")
+	out, err := fixture.run(t, "success")
+	if err != nil {
+		t.Fatalf("compactor failed on the unsecurable legacy shared lock root: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "below_threshold=2000") {
+		t.Fatalf("output missing the normal below-threshold pass:\n%s", out)
+	}
+}
