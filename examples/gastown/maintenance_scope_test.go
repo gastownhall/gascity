@@ -1510,3 +1510,137 @@ func maintenanceDoneSummaries(gcLog string) []string {
 	}
 	return summaries
 }
+
+// jsonlScopeExportEntry is one scope's entry in the scope_exports record that
+// jsonl-export.sh keeps in its state file for gc doctor's jsonl-archive check.
+type jsonlScopeExportEntry struct {
+	LastExportAt string `json:"last_export_at,omitempty"`
+	TrackedSince string `json:"tracked_since,omitempty"`
+}
+
+type jsonlScopeExportRecord struct {
+	LastRunAt string                           `json:"last_run_at"`
+	Scopes    map[string]jsonlScopeExportEntry `json:"scopes"`
+}
+
+// readJSONLExportState decodes a jsonl-export state file: the whole object,
+// for unrelated keys, and its scope_exports record (nil when absent).
+func readJSONLExportState(t *testing.T, path string) (map[string]any, *jsonlScopeExportRecord) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", path, err)
+	}
+	var whole map[string]any
+	if err := json.Unmarshal(data, &whole); err != nil {
+		t.Fatalf("state %s is not a JSON object: %v\n%s", path, err, data)
+	}
+	var typed struct {
+		ScopeExports *jsonlScopeExportRecord `json:"scope_exports"`
+	}
+	if err := json.Unmarshal(data, &typed); err != nil {
+		t.Fatalf("state %s scope_exports is not the typed record: %v\n%s", path, err, data)
+	}
+	return whole, typed.ScopeExports
+}
+
+// requireRecentRun asserts the record's run time is a UTC RFC3339 stamp from
+// this test run, not a seeded one.
+func requireRecentRun(t *testing.T, rec *jsonlScopeExportRecord) time.Time {
+	t.Helper()
+	if rec == nil {
+		t.Fatal("state has no scope_exports record")
+	}
+	runAt, err := time.Parse(time.RFC3339, rec.LastRunAt)
+	if err != nil || !strings.HasSuffix(rec.LastRunAt, "Z") {
+		t.Fatalf("last_run_at = %q, want a UTC RFC3339 stamp (%v)", rec.LastRunAt, err)
+	}
+	if age := time.Since(runAt); age < -time.Minute || age > time.Hour {
+		t.Fatalf("last_run_at = %q is not from this run (age %s)", rec.LastRunAt, age)
+	}
+	return runAt
+}
+
+func writeJSONLExportState(t *testing.T, stateDir, body string) string {
+	t.Helper()
+	path := filepath.Join(stateDir, "jsonl-export-state.json")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("WriteFile(%s): %v", path, err)
+	}
+	return path
+}
+
+const seededStamp = "2020-01-02T03:04:05Z"
+
+// AC-1: every scope that exported records its export time and the run time,
+// whether or not its data changed, and unrelated state survives.
+func TestJsonlExportRecordsSuccessfulScopeExports(t *testing.T) {
+	f := newScopeFixture(t, `
+  *"SELECT * FROM "*"hq"*".issues"*)
+    printf '{"rows":[{"id":"hq-1","title":"city work","issue_type":"task"}]}\n'
+    ;;
+  *"SELECT * FROM "*"apidb"*".issues"*)
+    printf '{"rows":[{"id":"api-1","title":"rig work","issue_type":"bug"}]}\n'
+    ;;`)
+	f.env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api","hq":false}]}`
+	f.env["FAKE_SCOPE_DBS"] = "city=hq rig:api=apidb"
+	archive := filepath.Join(f.cityDir, "archive")
+	jsonlScopeEnv(t, f, archive)
+	stateDir := t.TempDir()
+	f.env["GC_PACK_STATE_DIR"] = stateDir
+	seeded := `{"unrelated_key":"keep me","unrelated_object":{"nested":1},` +
+		`"scope_exports":{"last_run_at":"` + seededStamp + `","scopes":{` +
+		`"city":{"last_export_at":"` + seededStamp + `"},` +
+		`"rig:api":{"tracked_since":"` + seededStamp + `"}}}}`
+	statePath := writeJSONLExportState(t, stateDir, seeded)
+
+	for _, run := range []string{"changed data", "unchanged data"} {
+		runScript(t, coreScriptPath("jsonl-export.sh"), f.env)
+		whole, rec := readJSONLExportState(t, statePath)
+		requireRecentRun(t, rec)
+		if whole["unrelated_key"] != "keep me" || whole["unrelated_object"] == nil {
+			t.Fatalf("%s: unrelated state lost: %v", run, whole)
+		}
+		for _, scope := range []string{"city", "rig:api"} {
+			got := rec.Scopes[scope]
+			if got.LastExportAt != rec.LastRunAt || got.TrackedSince != "" {
+				t.Fatalf("%s: scope %s = %+v, want last_export_at %s and no tracked_since", run, scope, got, rec.LastRunAt)
+			}
+		}
+		if len(rec.Scopes) != 2 {
+			t.Fatalf("%s: scopes = %v, want exactly city and rig:api", run, rec.Scopes)
+		}
+		if _, backup := readJSONLExportState(t, statePath+".bak"); backup == nil || backup.LastRunAt != rec.LastRunAt {
+			t.Fatalf("%s: backup state record = %+v, want it to match the primary", run, backup)
+		}
+		// Age the record again so the unchanged-data run must advance it.
+		_ = os.Remove(statePath + ".bak")
+		writeJSONLExportState(t, stateDir, seeded)
+	}
+	if out := runGitOut(t, archive, "status", "--short"); strings.TrimSpace(out) != "" {
+		t.Fatalf("archive left dirty:\n%s", out)
+	}
+}
+
+// AC-1: the scope whose spike halts the run was archived by the HALT baseline
+// commit, so it counts as exported.
+func TestJsonlExportRecordsHaltScopeExport(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	archiveRepo := filepath.Join(cityDir, "archive")
+	initSeedArchive(t, archiveRepo, 100)
+	writeMultiRecordDoltStub(t, binDir, 10)
+	writeJsonlExportGCStub(t, binDir)
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, filepath.Join(t.TempDir(), "gc.log"), filepath.Join(t.TempDir(), "gc-mail.log"))
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+	if subject := runGitOut(t, archiveRepo, "log", "-1", "--format=%s"); !strings.HasPrefix(subject, "[HALT]") {
+		t.Fatalf("expected a HALT baseline commit, got %q", subject)
+	}
+	_, rec := readJSONLExportState(t, filepath.Join(stateDir, "jsonl-export-state.json"))
+	requireRecentRun(t, rec)
+	if got := rec.Scopes["city"]; got.LastExportAt != rec.LastRunAt {
+		t.Fatalf("HALT scope city = %+v, want last_export_at %s", got, rec.LastRunAt)
+	}
+}

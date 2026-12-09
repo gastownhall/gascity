@@ -356,6 +356,62 @@ has_pending_archive_push() {
     [ "$(read_state_json | jq -r '.pending_archive_push // false')" = "true" ]
 }
 
+# Scope export tracking. gc doctor's jsonl-archive check reads the state's
+# scope_exports record to tell a scope that keeps failing to export, while
+# runs continue, from one that exports with no changes:
+#
+#   "scope_exports": {
+#     "last_run_at": "<UTC RFC3339>",
+#     "scopes": {
+#       "city":    {"last_export_at": "<UTC RFC3339>"},
+#       "rig:new": {"tracked_since": "<UTC RFC3339>"}
+#     }
+#   }
+#
+# last_export_at is the run time of the scope's last export that reached the
+# archive. The scope loop lists each scope it exported this run (unchanged data
+# included) in SCOPE_EXPORTED (newline-separated labels); every other entry is
+# kept as it was.
+SCOPE_RUN_AT=""
+SCOPE_EXPORTED=""
+
+# scope_list_add <list> <label> prints list with label appended. The
+# separator leads, because command substitution strips trailing newlines.
+scope_list_add() {
+    printf '%s\n%s' "$1" "$2"
+}
+
+# record_scope_exports folds this run's scope results into scope_exports.
+# Called only once the run's exports are in the archive (committed, or
+# unchanged from HEAD), so a failed staging or commit records no export. A
+# scope_exports value that is not the expected shape is reported and left
+# untouched rather than silently replaced. Returns 1, after saying why on
+# stderr, when the state cannot be updated.
+record_scope_exports() {
+    local updated
+
+    if ! updated=$(read_state_json | jq -c \
+        --arg now "$SCOPE_RUN_AT" \
+        --arg exported "$SCOPE_EXPORTED" '
+        def labels: split("\n") | map(select(length > 0));
+        (.scope_exports // {"scopes": {}}) as $prev
+        | if ($prev | type) != "object" or (($prev.scopes // {}) | type) != "object" then
+            error("scope_exports must be an object whose scopes is an object")
+          else . end
+        | ($prev.scopes // {}
+            | reduce ($exported | labels)[] as $l (.; .[$l] = {"last_export_at": $now})
+          ) as $scopes
+        | .scope_exports = ($prev + {"last_run_at": $now, "scopes": $scopes})
+    '); then
+        echo "jsonl-export: recording scope export results failed; scope_exports left unchanged" >&2
+        return 1
+    fi
+    if ! write_state_json "$updated"; then
+        echo "jsonl-export: writing scope export results failed" >&2
+        return 1
+    fi
+}
+
 refresh_archive_remote_branch() {
     git -c maintenance.auto=false -c gc.auto=0 fetch origin "$ARCHIVE_BRANCH" -q 2>/dev/null
 }
@@ -1212,6 +1268,7 @@ export_scope() {
 }
 
 # Every scope is visited through bd: the city first, then each rig.
+SCOPE_RUN_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 SCOPE_SPECS="city"
 if RIG_NAMES=$(core_rig_names); then
     while IFS= read -r rig_name; do
@@ -1275,6 +1332,7 @@ $SCOPE_DB
     TOTAL_EXPORTED=$((TOTAL_EXPORTED + CURRENT_COUNT))
 
     STAGE_PATHS+=("$DB" "$DB.jsonl")
+    SCOPE_EXPORTED=$(scope_list_add "$SCOPE_EXPORTED" "$SCOPE_LABEL")
 
     # Step 3: Spike detection — compare record counts against previous commit.
     PREV_COUNT=0
@@ -1336,6 +1394,10 @@ if [ "$HALTED" -eq 1 ]; then
         }
         set_pending_archive_push
     fi
+    # The HALT baseline holds every scope exported before the spike. A
+    # recording failure is reported on stderr and leaves the record stale for
+    # gc doctor to see; it does not hold back the alert or maintenance.
+    record_scope_exports || true
     set_pending_spike_alert "$HALT_DB" "$HALT_PREV_COUNT" "$HALT_CURRENT_COUNT" "$HALT_DELTA" "$SPIKE_THRESHOLD"
     if send_spike_alert "$HALT_DB" "$HALT_PREV_COUNT" "$HALT_CURRENT_COUNT" "$HALT_DELTA" "$SPIKE_THRESHOLD"; then
         clear_pending_spike_alert "$HALT_DB"
@@ -1351,6 +1413,8 @@ if [ "$HALTED" -eq 1 ]; then
 fi
 
 if git diff --cached --quiet 2>/dev/null; then
+    # Nothing staged: every exported scope matches the archive's HEAD.
+    record_scope_exports || true
     if has_pending_archive_push || archive_has_local_only_commits; then
         if should_attempt_push; then
             PUSH_STATUS="ok"
@@ -1391,6 +1455,9 @@ commit_archive_snapshot \
     exit 1
 }
 set_pending_archive_push
+# Before the push: a push or maintenance failure does not unarchive the
+# committed snapshot.
+record_scope_exports || true
 
 if should_attempt_push; then
     PUSH_STATUS="ok"
