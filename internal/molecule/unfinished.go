@@ -174,8 +174,14 @@ func recoverOpenKeyedRoot(store beads.MoleculeTarget, root beads.Bead) error {
 	if !unfinished.RootFenced {
 		// Resumable: the root activated, so every create, wire and parked
 		// assignee write completed before the creator died inside the
-		// activation loop. Nothing is written here yet; a later change
-		// replays activation for each fenced bead.
+		// activation loop. Replaying activation restores each fenced bead's
+		// own deferred values; activation is idempotent, so this is safe even
+		// against a creator still inside its activation loop.
+		for _, id := range unfinished.FencedBeadIDs {
+			if err := activateFencedGraphWorkflowBead(store, id); err != nil {
+				return fmt.Errorf("resuming formulas v2 root %s at bead %s: %w", root.ID, id, err)
+			}
+		}
 		return nil
 	}
 	// Abandoned: activation never began, so persisted shape is unknowable and

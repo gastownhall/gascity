@@ -106,7 +106,7 @@ func TestDoSlingBatchRefusesAControllerOwnedChild(t *testing.T) {
 // routing moved under the gc.deferred_* keys, exactly as fenceGraphWorkflowBead
 // writes them pre-Create. The bead's healthy values are returned so a test can
 // assert a resume restored them.
-func fenceUnfinishedBead(t *testing.T, store beads.Store, id string) {
+func fenceUnfinishedBead(t *testing.T, store beads.Store, id string) beads.Bead {
 	t.Helper()
 	b, err := store.Get(id)
 	if err != nil {
@@ -134,6 +134,7 @@ func fenceUnfinishedBead(t *testing.T, store beads.Store, id string) {
 	if err := store.Update(id, update); err != nil {
 		t.Fatalf("fencing %s: %v", id, err)
 	}
+	return b
 }
 
 // unfinishedChainFixture returns a store holding one graph.v2 workflow chain
@@ -305,5 +306,93 @@ func TestCollectAttachedBeadsSkipsAControllerOwnedRow(t *testing.T) {
 			ids = append(ids, b.ID)
 		}
 		t.Fatalf("attachments %v, want only %s (owned %s %s %s skipped)", ids, attached.ID, byMolecule.ID, byWorkflow.ID, ownedChild.ID)
+	}
+}
+
+// assertBeadMatchesHealthyActivation checks that bead id carries exactly the
+// values a healthy activation writes: the pre-fence type, assignee and routing
+// metadata restored, and neither the fence key nor any gc.deferred_* key left.
+func assertBeadMatchesHealthyActivation(t *testing.T, store beads.Store, id string, healthy beads.Bead) {
+	t.Helper()
+	after, err := store.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Type != healthy.Type || after.Assignee != healthy.Assignee {
+		t.Errorf("bead %s type/assignee = %q/%q, want the healthy %q/%q", id, after.Type, after.Assignee, healthy.Type, healthy.Assignee)
+	}
+	if got, want := after.Metadata[beadmeta.RoutedToMetadataKey], healthy.Metadata[beadmeta.RoutedToMetadataKey]; got != want {
+		t.Errorf("bead %s gc.routed_to = %q, want the healthy %q", id, got, want)
+	}
+	if got, want := after.Metadata[beadmeta.ExecutionRoutedToMetadataKey], healthy.Metadata[beadmeta.ExecutionRoutedToMetadataKey]; got != want {
+		t.Errorf("bead %s gc.execution_routed_to = %q, want the healthy %q", id, got, want)
+	}
+	if got := after.Metadata[beadmeta.InstantiatingMetadataKey]; got != "" {
+		t.Errorf("bead %s gc.instantiating = %q, want cleared", id, got)
+	}
+	for _, key := range []string{
+		beadmeta.DeferredTypeMetadataKey,
+		beadmeta.DeferredAssigneeMetadataKey,
+		beadmeta.DeferredRoutedToMetadataKey,
+		beadmeta.DeferredExecutionRoutedToMetadataKey,
+	} {
+		if got := after.Metadata[key]; got != "" {
+			t.Errorf("bead %s %s = %q, want cleared", id, key, got)
+		}
+	}
+}
+
+// TestSlingLaunchResumesARootActivatedOverFencedSteps (#6179, AC-2): a root
+// activated over steps still carrying the fence is resumable, not failed work:
+// every create, wire and assignee write completed before the creator died
+// inside the activation loop. Launching the same key again replays activation
+// — each fenced step carries exactly the values a healthy activation writes —
+// returns the original root and creates no bead.
+func TestSlingLaunchResumesARootActivatedOverFencedSteps(t *testing.T) {
+	formulaDir := t.TempDir()
+	writeGraphV2ConvoyFormula(t, formulaDir)
+	cfg := graphV2SlingTestConfig(t, formulaDir)
+	deps, work, graph := splitSlingDeps(t, cfg)
+	deps.CityPath = t.TempDir()
+
+	convoy, err := work.Create(beads.Bead{Title: "input", Type: "convoy"})
+	if err != nil {
+		t.Fatalf("creating the input convoy: %v", err)
+	}
+	a := config.Agent{Name: "mayor", MaxActiveSessions: intPtr(1)}
+	first, err := DoSling(SlingOpts{Target: a, BeadOrFormula: convoy.ID, OnFormula: "graph-work"}, deps, deps.Store)
+	if err != nil {
+		t.Fatalf("first launch: %v", err)
+	}
+	if first.WorkflowID == "" {
+		t.Fatal("the first launch started no workflow; there is nothing to resume")
+	}
+	steps, err := graph.ListByMetadata(map[string]string{beadmeta.RootBeadIDMetadataKey: first.WorkflowID}, 0)
+	if err != nil || len(steps) == 0 {
+		t.Fatalf("listing the chain's steps: %v (%d)", err, len(steps))
+	}
+	// The root activated; the creator died inside the activation loop, so the
+	// steps still carry the fence.
+	healthy := make(map[string]beads.Bead, len(steps))
+	for _, s := range steps {
+		healthy[s.ID] = fenceUnfinishedBead(t, graph, s.ID)
+	}
+
+	second, err := DoSling(SlingOpts{Target: a, BeadOrFormula: convoy.ID, OnFormula: "graph-work"}, deps, deps.Store)
+	if err != nil {
+		t.Fatalf("relaunch over the resumable chain: %v", err)
+	}
+	if second.WorkflowID != first.WorkflowID {
+		t.Fatalf("relaunch returned workflow %q, want the original root %q resumed with no bead created", second.WorkflowID, first.WorkflowID)
+	}
+	for _, s := range steps {
+		assertBeadMatchesHealthyActivation(t, graph, s.ID, healthy[s.ID])
+	}
+	if live := liveGraphV2Roots(t, graph); len(live) != 1 || live[0].ID != first.WorkflowID {
+		ids := make([]string, 0, len(live))
+		for _, r := range live {
+			ids = append(ids, r.ID)
+		}
+		t.Fatalf("live graph.v2 roots = %v, want only the resumed root %s", ids, first.WorkflowID)
 	}
 }
