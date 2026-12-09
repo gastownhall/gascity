@@ -614,10 +614,12 @@ func TestBeadsSchemaMigrationDoctorCheckNeverStartsAStore(t *testing.T) {
 // probe (the real startSchemaProbe, not a stub) must never start a store: a
 // stopped proxied store, and a scope on gc's managed Dolt server while the
 // city is stopped, are not read at all, and a running store is read through
-// the runner without managed-Dolt recovery. Each store the dry run did not
-// read is named, so the preview of a stopped city is not silent. A real start
-// reads every store with gc's normal runner.
-func TestRefuseStartForPendingMigrationDryRunNeverStartsAStore(t *testing.T) {
+// the runner without managed-Dolt recovery. Each store the probe did not read
+// is named, so the preview of a stopped city is not silent, and the line says
+// that the rest of the dry run can still start it (doStartStandalone's
+// bead-store lifecycle does). A real start reads every store with gc's
+// normal runner.
+func TestRefuseStartForPendingMigrationDryRunProbeStartsNoStore(t *testing.T) {
 	cityPath := t.TempDir()
 	for _, tt := range []struct {
 		name         string
@@ -656,11 +658,11 @@ func TestRefuseStartForPendingMigrationDryRunNeverStartsAStore(t *testing.T) {
 			if tt.dryRun && tt.wantRead && !strings.Contains(stderr.String(), "--dry-run: a real start refuses") {
 				t.Fatalf("a dry run that reads a pending store must still print the guidance:\n%s", stderr.String())
 			}
-			notChecked := "gc start: --dry-run: city (" + cityPath + "): " + tt.wantNotChecked + "; a real start checks it for a pending bd 1.4 migration\n"
+			notChecked := "gc start: --dry-run: bd 1.4 migration check: city (" + cityPath + "): " + tt.wantNotChecked + "; the rest of this dry run can still start it\n"
 			if tt.wantNotChecked != "" && !strings.Contains(stderr.String(), notChecked) {
 				t.Fatalf("stderr missing %q:\n%s", notChecked, stderr.String())
 			}
-			if tt.wantNotChecked == "" && strings.Contains(stderr.String(), "not checked") {
+			if tt.wantNotChecked == "" && strings.Contains(stderr.String(), "--dry-run: bd 1.4 migration check:") {
 				t.Fatalf("a store that was read must not be reported as not checked:\n%s", stderr.String())
 			}
 		})

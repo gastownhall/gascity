@@ -2137,6 +2137,11 @@ func startOneCity(
 	tomlPath := filepath.Join(path, "city.toml")
 	var skipInit bool
 	var ifr *initFailRecord
+	// retriedFailure is the failure whose backoff a config or bd change cut
+	// short. Its record is deleted for the retry, so a failure of that retry
+	// starts its new record from it: re-failing with the same refusal is
+	// then still a re-check, not a transition into the pending class.
+	retriedFailure := ""
 	cr.ReadCallback(func(
 		_ map[string]*managedCity,
 		_ map[string]cityInitProgress,
@@ -2167,6 +2172,7 @@ func startOneCity(
 			fmt.Fprintf(stderr, "gc supervisor: city '%s': bd binary changed since the last init failure; retrying now\n", name) //nolint:errcheck
 		}
 		// Config or bd changed — reset backoff and retry.
+		retriedFailure = ifr.lastError
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			_ map[string]cityInitProgress,
@@ -2212,7 +2218,7 @@ func startOneCity(
 			delete(initStatus, path)
 			ifrec := initFailures[path]
 			if ifrec == nil {
-				ifrec = &initFailRecord{}
+				ifrec = &initFailRecord{lastError: retriedFailure}
 				initFailures[path] = ifrec
 			}
 			// The pending latch is the previous failure's class: it clears

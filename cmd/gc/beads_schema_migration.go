@@ -441,13 +441,15 @@ type schemaProbeOptions struct {
 	noRecovery bool
 }
 
-// neverStartSchemaProbeOptions is the probe for a caller that must never
-// start a store (gc doctor, and gc start --dry-run, which previews without the
-// controller lock). On the proxied path any bd read of a stopped store starts
+// neverStartSchemaProbeOptions is the probe that starts no store: gc doctor's,
+// and the migration check of gc start --dry-run, which previews without the
+// controller lock. On the proxied path any bd read of a stopped store starts
 // its proxy and Dolt child, so a stopped proxied store is not read; nor is a
 // scope on gc's managed Dolt server while the city is stopped, since only a
 // start could reach it. Every scope that is read goes through the runner
-// without managed-Dolt recovery. gate answers which stores are stopped.
+// without managed-Dolt recovery. gate answers which stores are stopped. Only
+// the probe holds back: the rest of a dry run can still start the stores
+// (startSchemaProbe).
 func neverStartSchemaProbeOptions(gate *doctorStoreGate) schemaProbeOptions {
 	return schemaProbeOptions{
 		skip: func(scope schemaProbeScope) (string, bool) {
@@ -803,10 +805,12 @@ func backupLabel(s scopeSchemaState) string {
 	return "city"
 }
 
-// startSchemaProbe is gc start's probe. A dry run never starts a store: it
-// probes as gc doctor does (neverStartSchemaProbeOptions), with the store gate
-// asking whether the city's controller is up. A variable so tests stub the
-// states.
+// startSchemaProbe is gc start's probe. A dry run's probe reads as gc doctor
+// does (neverStartSchemaProbeOptions), with the store gate asking whether the
+// city's controller is up, so the probe itself starts no store. The dry run as
+// a whole still can: after this check doStartStandalone runs the bead-store
+// lifecycle, and the preview runs each pool's scale_check, as a real start
+// does. A variable so tests stub the states.
 var startSchemaProbe = func(cityPath string, dryRun bool) schemaProbeResult {
 	cfg, err := loadCityConfig(cityPath, io.Discard)
 	if err != nil {
@@ -821,9 +825,9 @@ var startSchemaProbe = func(cityPath string, dryRun bool) schemaProbeResult {
 
 // refuseStartForPendingMigration is gc start's migration gate. It prints the
 // guidance and returns true when any scope needs the operator, so the caller
-// returns 1 before the city is registered or started. A dry run probes
-// without starting a store, names each store it did not read, prints the
-// guidance and continues.
+// returns 1 before the city is registered or started. A dry run's probe
+// starts no store; the dry run names each store the probe did not read,
+// prints the guidance and continues.
 func refuseStartForPendingMigration(cityPath string, stderr io.Writer, dryRun bool) bool {
 	res := startSchemaProbe(cityPath, dryRun)
 	if dryRun {
@@ -844,14 +848,15 @@ func refuseStartForPendingMigration(cityPath string, stderr io.Writer, dryRun bo
 
 // reportSchemaScopesNotChecked names, one line each, the stores a dry run's
 // probe did not read (neverStartSchemaProbeOptions), so a quiet preview is not
-// taken for "no migration pending": on a stopped city that is every store, and
-// a real start reads them all.
+// taken for "no migration pending": on a stopped city that is every store.
+// Each line also says that the rest of the dry run can start the store
+// (startSchemaProbe), since the copy before a bd 1.4 migration must be cold.
 func reportSchemaScopesNotChecked(w io.Writer, res schemaProbeResult) {
 	for _, s := range res.Scopes {
 		if s.State != schemaNotChecked {
 			continue
 		}
-		fmt.Fprintf(w, "gc start: --dry-run: %s (%s): %s; a real start checks it for a pending bd 1.4 migration\n", //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(w, "gc start: --dry-run: bd 1.4 migration check: %s (%s): %s; the rest of this dry run can still start it\n", //nolint:errcheck // best-effort stderr
 			s.proseLabel(), s.Root, s.Detail)
 	}
 }
