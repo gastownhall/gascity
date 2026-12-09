@@ -8118,4 +8118,48 @@ func TestCompactScriptLockRootOverride(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("uncreatable_override_names_override", func(t *testing.T) {
+		fixture := newCompactScriptFixture(t)
+		blocker := filepath.Join(t.TempDir(), "blocker")
+		if err := os.WriteFile(blocker, []byte("regular file\n"), 0o600); err != nil {
+			t.Fatalf("write blocker file: %v", err)
+		}
+		lockRoot := filepath.Join(blocker, "locks")
+		out, err := fixture.run(t, "success", "GC_DOLT_COMPACT_LOCK_ROOT="+lockRoot)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("uncreatable lock root must exit 1: got err=%v\nout=%s", err, out)
+		}
+		if !strings.Contains(out, "unable to create lock directory "+lockRoot) {
+			t.Fatalf("output must name the uncreatable lock directory:\n%s", out)
+		}
+		if !strings.Contains(out, "GC_DOLT_COMPACT_LOCK_ROOT") {
+			t.Fatalf("output must name the override variable as the way out:\n%s", out)
+		}
+		assertCompactMadeNoDoltMutations(t, fixture.doltLog)
+	})
+}
+
+// TestCompactScriptUnsecurableLockRootNamesOverride covers ga-13w9q1: when
+// the lock root exists but chmod 700 on it fails for this user (as when
+// another Unix user owns it), the run exits 1 before any Dolt call and the
+// error names both the unsecurable directory and GC_DOLT_COMPACT_LOCK_ROOT
+// as the way out.
+func TestCompactScriptUnsecurableLockRootNamesOverride(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	lockRoot := t.TempDir()
+	writeDenyChmod(t, fixture.binDir, lockRoot)
+	out, err := fixture.run(t, "success", "GC_DOLT_COMPACT_LOCK_ROOT="+lockRoot)
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("unsecurable lock root must exit 1: got err=%v\nout=%s", err, out)
+	}
+	if !strings.Contains(out, "unable to secure lock directory "+lockRoot) {
+		t.Fatalf("output must name the unsecurable lock directory:\n%s", out)
+	}
+	if !strings.Contains(out, "GC_DOLT_COMPACT_LOCK_ROOT") {
+		t.Fatalf("output must name the override variable as the way out:\n%s", out)
+	}
+	assertCompactMadeNoDoltMutations(t, fixture.doltLog)
 }
