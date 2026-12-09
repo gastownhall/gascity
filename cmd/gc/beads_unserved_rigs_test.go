@@ -4,11 +4,171 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/config"
 )
+
+// snapshotScopeTree returns every regular file under root as its path
+// relative to root mapped to its bytes; a missing root is an empty snapshot.
+func snapshotScopeTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) && path == root {
+				return filepath.SkipDir
+			}
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		files[rel] = string(data)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("snapshot %s: %v", root, err)
+	}
+	return files
+}
+
+// unservedManagedBdCityFixture is a managed-bd city (exec provider named
+// gc-beads-bd.sh) whose own scope is bound to a store gc does not serve, so
+// only the rig half of the lifecycle — init, normalization and routes — runs.
+// Each rig in rigs is an existing directory whose .beads holds a config.yaml
+// and no metadata.json, unless missing names it, in which case its path does
+// not exist. Rig init goes through the startBeadsLifecycleInitRig seam and
+// fails for the rig named failing.
+func unservedManagedBdCityFixture(t *testing.T, failing string, rigs []string, missing map[string]bool) (string, *config.City, map[string]string) {
+	t.Helper()
+	clearGCEnv(t)
+	cityPath := t.TempDir()
+	script := writeManagedBdTestScript(t, "#!/bin/sh\nexit 0\n")
+	t.Setenv("GC_BEADS", "exec:"+script)
+	t.Setenv("GC_BEADS_SCOPE_ROOT", cityPath)
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeOpaqueBindingScopeFixture(t, cityPath)
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	paths := map[string]string{}
+	for _, name := range rigs {
+		path := filepath.Join(cityPath, "rigs", name)
+		paths[name] = path
+		cfg.Rigs = append(cfg.Rigs, config.Rig{Name: name, Path: path})
+		if missing[name] {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Join(path, ".beads"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, ".beads", "config.yaml"), []byte("issue_prefix: "+name+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := startBeadsLifecycleInitRig
+	startBeadsLifecycleInitRig = func(_ string, dir, _ string) error {
+		if dir == paths[failing] {
+			return errors.New("exec beads init: " + managedDoltUnreachableFragment + " 'qc'; refusing to force-reinitialize (data-safety)")
+		}
+		return nil
+	}
+	t.Cleanup(func() { startBeadsLifecycleInitRig = old })
+	return cityPath, cfg, paths
+}
+
+// routesListPrefixes reports whether dir/.beads/routes.jsonl lists every
+// prefix.
+func routesListPrefixes(t *testing.T, dir string, prefixes ...string) bool {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, ".beads", "routes.jsonl"))
+	if err != nil {
+		t.Fatalf("read routes for %s: %v", dir, err)
+	}
+	for _, prefix := range prefixes {
+		if !strings.Contains(string(data), `"prefix":"`+prefix+`"`) {
+			return false
+		}
+	}
+	return true
+}
+
+// TestStartBeadsLifecycleWritesNothingIntoAnUnservedRigsScope pins that the
+// boot lifecycle writes nothing into a rig whose init failed — no
+// materialized metadata.json (which would carry the proxied-server marker
+// only a fresh init may write), no config.yaml rewrite, no port mirror and no
+// routes — while it still normalizes and routes the rigs it serves.
+func TestStartBeadsLifecycleWritesNothingIntoAnUnservedRigsScope(t *testing.T) {
+	t.Run("existing scope", func(t *testing.T) {
+		cityPath, cfg, paths := unservedManagedBdCityFixture(t, "qcore", []string{"qcore", "t3code"}, nil)
+		before := snapshotScopeTree(t, filepath.Join(paths["qcore"], ".beads"))
+
+		var stderr bytes.Buffer
+		if err := startBeadsLifecycle(cityPath, "test-city", cfg, &stderr); err != nil {
+			t.Fatalf("startBeadsLifecycle: %v", err)
+		}
+		after := snapshotScopeTree(t, filepath.Join(paths["qcore"], ".beads"))
+		if len(after) != len(before) {
+			t.Fatalf("unserved rig's .beads files = %v, want exactly %v", scopeTreeNames(after), scopeTreeNames(before))
+		}
+		for name, data := range before {
+			if after[name] != data {
+				t.Fatalf("unserved rig's .beads/%s = %q, want %q unchanged", name, after[name], data)
+			}
+		}
+		if _, err := os.Stat(scopeMetadataJSONPath(paths["t3code"])); err != nil {
+			t.Fatalf("served rig's metadata.json was not materialized (normalization did not run): %v", err)
+		}
+		qcorePrefix, t3codePrefix := cfg.Rigs[0].EffectivePrefix(), cfg.Rigs[1].EffectivePrefix()
+		for _, dir := range []string{cityPath, paths["t3code"]} {
+			if !routesListPrefixes(t, dir, qcorePrefix, t3codePrefix) {
+				t.Fatalf("routes for %s do not list both rigs' prefixes %q and %q", dir, qcorePrefix, t3codePrefix)
+			}
+		}
+		if unservedRigReportLine(stderr.String(), "qcore") == "" {
+			t.Fatalf("stderr does not report qcore unserved:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("missing rig path", func(t *testing.T) {
+		cityPath, cfg, paths := unservedManagedBdCityFixture(t, "qcore", []string{"qcore", "t3code"}, map[string]bool{"qcore": true})
+
+		var stderr bytes.Buffer
+		if err := startBeadsLifecycle(cityPath, "test-city", cfg, &stderr); err != nil {
+			t.Fatalf("startBeadsLifecycle: %v", err)
+		}
+		if _, err := os.Stat(paths["qcore"]); !os.IsNotExist(err) {
+			t.Fatalf("stat unserved rig path err = %v, want it still missing", err)
+		}
+		qcorePrefix, t3codePrefix := cfg.Rigs[0].EffectivePrefix(), cfg.Rigs[1].EffectivePrefix()
+		for _, dir := range []string{cityPath, paths["t3code"]} {
+			if !routesListPrefixes(t, dir, qcorePrefix, t3codePrefix) {
+				t.Fatalf("routes for %s do not list both rigs' prefixes", dir)
+			}
+		}
+	})
+}
+
+func scopeTreeNames(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
+}
 
 // TestStartBeadsLifecycleLeavesFailedRigsUnservedEdgeCases pins the edges of
 // leaving a rig unserved: every rig failing still leaves the city served, a
