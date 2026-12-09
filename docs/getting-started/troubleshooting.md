@@ -844,6 +844,29 @@ has to be in the supervisor's own environment: see
 for setting it there and keeping it across a restart with `GC_SUPERVISOR_ENV`
 and `gc supervisor install`.
 
+## One Rig Reports "leaving the rig unserved" at Start or Reload
+
+Symptom: `gc start` (or the supervisor log) prints a line like:
+
+```text
+init rig "qcore" beads: exec beads init: managed Dolt server unreachable while inspecting existing store 'qc'; refusing to force-reinitialize (data-safety). retry once the Dolt server is reachable.; leaving the rig unserved
+```
+
+and the city still comes up. A config reload prints the same report as a
+warning and still applies the new config.
+
+Cause: the rig's bead store exists but its backing server could not be
+reached, and the built-in `bd` provider refuses to force-reinitialize a
+store it cannot inspect — a data-safety guard, not a transient retry. The
+city treats that one rig as *unserved*: the city and every healthy rig keep
+running, and nothing is written into the unserved rig's scope while it is
+down. Its work waits; nothing is lost.
+
+Fix: bring the rig's store back — for a managed Dolt store, the server the
+error names; `bd dolt status` in the rig directory shows what init saw —
+then run `gc reload` or restart the city. The rig is served again on the
+next lifecycle run, and its scope needs no cleanup first.
+
 ## Supervisor Log Written Twice (journald + supervisor.log)
 
 `gc supervisor run` tees its output into `${GC_HOME}/supervisor.log`

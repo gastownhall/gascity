@@ -2950,6 +2950,17 @@ func (cr *CityRuntime) reloadConfigTraced(
 			time.Sleep(cityRuntimeReloadLifecycleRetryDelay)
 		}
 	}
+	// A degraded lifecycle — rigs left unserved — is not a failed reload:
+	// each unserved rig is reported as a warning, and the new config is
+	// applied for the city and every scope the lifecycle still serves
+	// (#6181). The exact-type probe is deliberate: a lifecycle error a
+	// caller wrapped has failure context of its own and stays fatal.
+	if partial, ok := unservedRigsOnly(lifecycleErr); ok {
+		for _, rig := range partial.rigs {
+			appendWarning("config reload: " + rig.report())
+		}
+		lifecycleErr = nil
+	}
 	// The lifecycle migrates only a database it is bootstrapping. Every other
 	// one whose schema differs from the linked beads library's goes back to
 	// the operator in the reply, with the command that migrates it, whether
