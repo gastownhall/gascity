@@ -204,6 +204,52 @@ func TestWorkflowInputDoneExternalLifecycleStillRetires(t *testing.T) {
 	}
 }
 
+// TestWorkflowInputDoneRootStampBeatsStepStamp pins that the authoritative
+// root's input_lifecycle decides, never a step's own stamp (#8870): a step
+// may carry a copied — even contradictory — lifecycle beside its root id and
+// its copied input convoy id, and the verdict still follows the root.
+func TestWorkflowInputDoneRootStampBeatsStepStamp(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rootStamp string
+		stepStamp string
+		wantDone  bool
+	}{
+		{name: "graph root, step stamped external", rootStamp: beadmeta.InputLifecycleGraph, stepStamp: beadmeta.InputLifecycleExternal, wantDone: false},
+		{name: "external root, step stamped graph", rootStamp: beadmeta.InputLifecycleExternal, stepStamp: beadmeta.InputLifecycleGraph, wantDone: true},
+		{name: "graph root, step stamped graph", rootStamp: beadmeta.InputLifecycleGraph, stepStamp: beadmeta.InputLifecycleGraph, wantDone: false},
+		{name: "unstamped root, step stamped graph", stepStamp: beadmeta.InputLifecycleGraph, wantDone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, root, _ := seedDoneWorkflow(t, "closed")
+			if tc.rootStamp != "" {
+				if err := store.Update(root.ID, beads.UpdateOpts{Metadata: map[string]string{
+					beadmeta.InputLifecycleMetadataKey: tc.rootStamp,
+				}}); err != nil {
+					t.Fatalf("stamp root: %v", err)
+				}
+			}
+			step, err := store.Create(beads.Bead{Title: "stamped step", Metadata: map[string]string{
+				beadmeta.RootBeadIDMetadataKey:    root.ID,
+				beadmeta.InputConvoyIDMetadataKey: root.Metadata[beadmeta.InputConvoyIDMetadataKey],
+				beadmeta.InputLifecycleMetadataKey: tc.stepStamp,
+				beadmeta.RoutedToMetadataKey:      "rig/worker",
+			}})
+			if err != nil {
+				t.Fatalf("create stamped step: %v", err)
+			}
+
+			rootID, done, err := workflowInputCompleteIn(store, step, nil)
+			if err != nil {
+				t.Fatalf("workflowInputDone: %v", err)
+			}
+			if done != tc.wantDone || rootID != root.ID {
+				t.Fatalf("done=%v rootID=%q, want done=%v rootID=%q (the root's stamp decides)", done, rootID, tc.wantDone, root.ID)
+			}
+		})
+	}
+}
+
 // TestWorkflowRootIDForInputCheck pins which bead a candidate's input check
 // reads as its workflow root: the root a step names wins over an input convoy
 // id the step also carries; a bead is its own root only when it names no

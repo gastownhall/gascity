@@ -258,6 +258,71 @@ func TestClassRoutedHookReadsWorkflowSeatsFromTheBinding(t *testing.T) {
 	f.assertOpen(t, f.root.ID, f.step.ID)
 }
 
+// A graph-owned workflow stays live however terminal its input work reads:
+// the root's gc.input_lifecycle = "graph" stamp in the binding declares the
+// workflow settles its own input, so the claim path keeps serving the tail
+// (#8870). A copied — even contradictory — stamp on the candidate step does
+// not override it: only the authoritative root's stamp decides.
+func TestClassRoutedHookKeepsABindingResidentGraphOwnedWorkflow(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stamped   bool
+		stepStamp string
+	}{
+		{name: "plain step"},
+		{name: "stamped step", stamped: true},
+		{name: "stamped step contradicting the graph root", stamped: true, stepStamp: beadmeta.InputLifecycleExternal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDoneWorkflowSplitFixture(t, true)
+			if err := f.binding.SetMetadata(f.root.ID, beadmeta.InputLifecycleMetadataKey, beadmeta.InputLifecycleGraph); err != nil {
+				t.Fatal(err)
+			}
+			candidate := f.step
+			if tc.stamped {
+				candidate = f.stampedStep(t)
+			}
+			if tc.stepStamp != "" {
+				if err := f.binding.SetMetadata(candidate.ID, beadmeta.InputLifecycleMetadataKey, tc.stepStamp); err != nil {
+					t.Fatal(err)
+				}
+				fresh, err := f.binding.Get(candidate.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				candidate = fresh
+			}
+			ops := classRoutedHookClaimOps(f.baseOps(t), f.route)
+
+			kept, stderr := f.retire(t, ops, candidate)
+			if len(kept) != 1 {
+				t.Fatalf("candidate %s dropped (stderr=%q); workflow %s owns settling its input (graph stamp on the root)", candidate.ID, stderr, f.root.ID)
+			}
+			f.assertOpen(t, f.root.ID, f.step.ID, candidate.ID)
+		})
+	}
+}
+
+// An explicit external stamp on the binding root retires exactly like the
+// stamp-less default: the root and its steps close skipped in the binding and
+// the work store stays untouched (#8870).
+func TestClassRoutedHookRetiresABindingResidentExternalWorkflow(t *testing.T) {
+	f := newDoneWorkflowSplitFixture(t, true)
+	if err := f.binding.SetMetadata(f.root.ID, beadmeta.InputLifecycleMetadataKey, beadmeta.InputLifecycleExternal); err != nil {
+		t.Fatal(err)
+	}
+	ops := classRoutedHookClaimOps(f.baseOps(t), f.route)
+
+	kept, stderr := f.retire(t, ops, f.step)
+	if len(kept) != 0 {
+		t.Fatalf("candidate %s kept (stderr=%q); its root %s declares external input settlement", f.step.ID, stderr, f.root.ID)
+	}
+	f.assertSkipped(t, f.root.ID, f.step.ID)
+	if src, err := f.work.Get(f.source.ID); err != nil || src.Status != "closed" {
+		t.Errorf("source %s: status=%q err=%v; the retirement must not touch the work store", f.source.ID, src.Status, err)
+	}
+}
+
 // A binding-resident workflow whose input convoy is gone from the work store
 // is retired only on the city-wide absence proof: input still held by another
 // store keeps the candidate, and input absent everywhere closes the root and
