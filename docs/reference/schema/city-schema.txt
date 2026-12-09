@@ -2065,7 +2065,7 @@
             "type": "string"
           },
           "type": "array",
-          "description": "Notify lists session or mail recipients for episode notifications."
+          "description": "Notify is accepted and validated but not used yet; episodes reach their\nowner through the route (gc.routed_to) only."
         }
       },
       "additionalProperties": false,

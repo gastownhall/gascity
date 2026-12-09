@@ -732,6 +732,9 @@ func LoadWithIncludesOptions(fs fsys.FS, path string, opts LoadOptions, extraInc
 	if err := ValidateGitHubPRMonitors(root); err != nil {
 		return nil, nil, err
 	}
+	if err := ValidateGitHubRunMonitors(root); err != nil {
+		return nil, nil, err
+	}
 	if err := ValidateK8sSecretProjection(root, path); err != nil {
 		return nil, nil, err
 	}

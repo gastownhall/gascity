@@ -167,17 +167,20 @@ func doGitHubRunsEvaluate(opts githubRunsEvaluateOptions, stdout, stderr io.Writ
 	if hasAnyError {
 		exitCode = 1
 	}
-	if hasHardError || opts.dryRun {
+	if hasHardError {
 		return exitCode
 	}
 
 	for _, r := range results {
-		if err := applyRedStreakEvaluation(cityPath, cfg, r.monitor, r.eval); err != nil {
+		prefix := ""
+		if opts.dryRun {
+			prefix = "dry-run: "
+		} else if err := applyRedStreakEvaluation(cityPath, cfg, r.monitor, r.eval); err != nil {
 			fmt.Fprintf(stderr, "gc github runs evaluate: monitor %q: %v\n", r.monitor.Name, err) //nolint:errcheck // best-effort stderr
 			return 1
 		}
-		fmt.Fprintf(stdout, "%s: %d consecutive failure(s), %d consecutive success(es) (run %d)\n", //nolint:errcheck // best-effort stdout
-			r.monitor.Name, r.eval.ConsecutiveFailures, r.eval.ConsecutiveSuccesses, r.eval.LatestRunID)
+		fmt.Fprintf(stdout, "%s%s: %d consecutive failure(s), %d consecutive success(es) (run %d)\n", //nolint:errcheck // best-effort stdout
+			prefix, r.monitor.Name, r.eval.ConsecutiveFailures, r.eval.ConsecutiveSuccesses, r.eval.LatestRunID)
 	}
 
 	return exitCode

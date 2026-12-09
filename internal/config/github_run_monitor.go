@@ -42,7 +42,8 @@ type GitHubRunMonitor struct {
 	// Event is the workflow trigger event to filter runs by (e.g.
 	// "schedule"). Empty defaults to "schedule".
 	Event string `toml:"event,omitempty"`
-	// Notify lists session or mail recipients for episode notifications.
+	// Notify is accepted and validated but not used yet; episodes reach their
+	// owner through the route (gc.routed_to) only.
 	Notify []string `toml:"notify,omitempty"`
 }
 

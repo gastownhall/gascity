@@ -560,7 +560,7 @@ GitHubRunMonitor declares a scheduled GitHub Actions workflow to watch for conse
 | `route` | string | **yes** |  | Route is the operator-supplied route target for episode beads. |
 | `priority` | string |  |  | Priority is the episode bead priority. Empty defaults to "P1". |
 | `event` | string |  |  | Event is the workflow trigger event to filter runs by (e.g. "schedule"). Empty defaults to "schedule". |
-| `notify` | []string |  |  | Notify lists session or mail recipients for episode notifications. |
+| `notify` | []string |  |  | Notify is accepted and validated but not used yet; episodes reach their owner through the route (gc.routed_to) only. |
 
 ## Import
 
