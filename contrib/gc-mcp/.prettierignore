@@ -1,0 +1,7 @@
+node_modules
+dist
+coverage
+src/api-types.ts
+src/read-catalog.ts
+package-lock.json
+pnpm-lock.yaml

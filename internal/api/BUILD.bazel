@@ -732,11 +732,16 @@ exports_files([
 ])
 
 # The spec where the dashboard's openapi-ts config reads it (../../openapi.json
-# from dashboardspa/web) inside the output tree rules_js runs tools in.
+# from dashboardspa/web) and contrib/gc-mcp's type and catalog generators read
+# it (../../internal/api/openapi.json) inside the output tree rules_js runs
+# tools in.
 copy_to_bin(
     name = "openapi_json_bin",
     srcs = ["openapi.json"],
-    visibility = ["//internal/api/dashboardspa/web:__pkg__"],
+    visibility = [
+        "//contrib/gc-mcp:__pkg__",
+        "//internal/api/dashboardspa/web:__pkg__",
+    ],
 )
 
 # --- bazel_repo_srcs (managed by tools/bazel/repo_tree.py) ---
