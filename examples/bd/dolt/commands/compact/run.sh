@@ -559,7 +559,10 @@ esac
 # Cross-city flock keyed on host:port so concurrent compactions on the
 # same Dolt server don't interleave. Compaction holds open transactions
 # and a second compactor running concurrently would race on the
-# graph-rewrite step.
+# graph-rewrite step. The lock root is private (mode 0700), so it is keyed
+# by uid: the lock serializes only compactors of one Unix user on one
+# host. Compactors of two different users against the same server were
+# never serialized by a shared root — the non-owner could not enter it.
 lock_host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]' | sed 's/^\[\(.*\)\]$/\1/')
 if compact_dolt_host_is_local "$lock_host"; then
   # Deliberately collapse loopback aliases; over-serializing local endpoints is
@@ -567,7 +570,7 @@ if compact_dolt_host_is_local "$lock_host"; then
   lock_host="127.0.0.1"
 fi
 lock_key=$(printf '%s-%s' "$lock_host" "$GC_DOLT_PORT" | tr -c 'A-Za-z0-9_.-' '-')
-lock_root="/tmp/gc-dolt-compact"
+lock_root="/tmp/gc-dolt-compact-$(id -u)"
 old_umask=$(umask)
 umask 077
 mkdir -p "$lock_root" || {
