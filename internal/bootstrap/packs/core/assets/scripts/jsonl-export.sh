@@ -9,9 +9,11 @@
 # The archive holds bd's native export format, one issue per line with its
 # labels, dependencies and comments embedded, so a snapshot restores with
 # `gc bd import <file>`. The export asks bd for the durable plane only
-# (EXPORT_PLANE_FLAG), so bd never loads relations for the transient records
-# the archive discards; select_archived_records still drops the wisps plane on
-# every bd.
+# (EXPORT_PLANE_FLAG) wherever the scope's bd lists that flag, so that a bd
+# honoring it never loads relations for the transient records the archive
+# discards (#7541). No released bd has the flag yet, so every scope is
+# currently exported with plain --all, and select_archived_records drops the
+# wisps plane on every bd.
 #
 # Runs as an exec order (no LLM, no agent, no wisp).
 set -euo pipefail
@@ -51,9 +53,14 @@ MAX_PUSH_FAILURES="${GC_JSONL_MAX_PUSH_FAILURES:-3}"
 PUSH_RETRY_DELAY_MIN="${GC_JSONL_PUSH_RETRY_DELAY_MIN:-1}"
 PUSH_RETRY_DELAY_SPAN="${GC_JSONL_PUSH_RETRY_DELAY_SPAN:-4}"
 SCRUB="${GC_JSONL_SCRUB:-true}"
-# bd's plane selector for `bd export`: list only the issues table, so bd never
-# lists the wisps plane or loads relations for the transient records the
-# archive drops. bd's flag name, not an operator knob.
+# EXPORT_PLANE_FLAG asks `gc bd export --all` for the durable plane (#7541).
+# Its contract: the flag narrows only the issue listing, to the durable issues
+# table, so bd neither lists the wisps plane nor loads relations for it; every
+# record class --all exports is kept, including templates, infra beads and the
+# memories bd reads from its config table. No released bd defines the flag
+# yet (bd v1.3.4, the pinned BD_VERSION, rejects it as an unknown flag), so
+# export_scope passes it only to a bd whose export help lists it and today
+# exports every scope with plain --all. bd's flag name, not an operator knob.
 EXPORT_PLANE_FLAG="--durable-plane"
 ARCHIVE_REPO="${GC_JSONL_ARCHIVE_REPO:-$PACK_STATE_DIR/jsonl-archive}"
 # Re-log the archive mode at least this often (seconds) even without a mode
@@ -1173,6 +1180,28 @@ should_halt_for_jsonl_spike() {
     return 0
 }
 
+# scope_bd_export_lists_flag <flag> reports whether the current scope's bd
+# lists <flag> in its export help (`gc bd export --help`). The help read runs
+# nothing and costs one gc bd call, as a refused export would, but gc's
+# split-city guard admits it, while it refuses an export naming a flag its
+# pinned bd inventory lacks and records a gc_bd.refused event for that. A
+# failed help read is reported and counts as the flag missing.
+scope_bd_export_lists_flag() {
+    local help_text
+    local err_file
+    err_file=$(mktemp)
+    if ! help_text=$(scope_bd export --help 2>"$err_file"); then
+        echo "jsonl-export: gc bd export --help failed for $SCOPE_LABEL, so it is exported without $1: $(cat "$err_file" 2>/dev/null) $help_text" >&2
+        rm -f "$err_file"
+        return 1
+    fi
+    rm -f "$err_file"
+    case "$help_text" in
+        *[[:space:]]"$1"[[:space:]]*) return 0 ;;
+    esac
+    return 1
+}
+
 # export_scope exports the current scope into <archive>/<db>/issues.jsonl
 # (plus the flat <db>.jsonl mirror). Returns 1 when the scope failed; its
 # outputs are then restored to HEAD.
@@ -1190,22 +1219,32 @@ export_scope() {
     fi
     mkdir -p "$db_dir"
 
-    # Step 1: gc bd export of the scope's durable plane, every record class
-    # (read-only; one consistent snapshot). A bd without EXPORT_PLANE_FLAG
-    # rejects it before opening the store; that scope is exported once more
-    # with plain --all and Step 2 drops the wisps plane.
+    # Step 1: gc bd export of the scope, every record class (read-only; one
+    # consistent snapshot). It asks for the durable plane only when the
+    # scope's bd lists EXPORT_PLANE_FLAG (scope_bd_export_lists_flag); every
+    # other scope, today all of them, is exported with plain --all, and Step 2
+    # drops the wisps plane. A listed flag that is still refused as unknown (by
+    # bd, or by gc's split-city guard when its pinned bd inventory lacks the
+    # flag) gets the same plain --all export; any other failure fails the
+    # scope.
     raw_tmp=$(mktemp "$db_dir/export.jsonl.tmp.XXXXXX")
-    local exported=true
-    if ! out=$(scope_bd export --all "$EXPORT_PLANE_FLAG" -o "$raw_tmp" 2>&1); then
-        exported=false
-        case "$out" in
-            *"unknown flag: $EXPORT_PLANE_FLAG"*)
-                echo "jsonl-export: bd for $SCOPE_LABEL has no $EXPORT_PLANE_FLAG; exporting --all and dropping the wisps plane here" >&2
-                if out=$(scope_bd export --all -o "$raw_tmp" 2>&1); then
-                    exported=true
-                fi
-                ;;
-        esac
+    local durable_plane=false
+    local exported=false
+    if scope_bd_export_lists_flag "$EXPORT_PLANE_FLAG"; then
+        durable_plane=true
+        if out=$(scope_bd export --all "$EXPORT_PLANE_FLAG" -o "$raw_tmp" 2>&1); then
+            exported=true
+        else
+            case "$out" in
+                *"unknown flag: $EXPORT_PLANE_FLAG"*) durable_plane=false ;;
+            esac
+        fi
+    fi
+    if [ "$durable_plane" = false ]; then
+        echo "jsonl-export: bd for $SCOPE_LABEL has no $EXPORT_PLANE_FLAG; exporting --all and dropping the wisps plane here" >&2
+        if out=$(scope_bd export --all -o "$raw_tmp" 2>&1); then
+            exported=true
+        fi
     fi
     if [ "$exported" != true ]; then
         echo "jsonl-export: gc bd export failed for $SCOPE_LABEL ($DB): $out" >&2
