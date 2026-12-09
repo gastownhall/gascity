@@ -1,0 +1,170 @@
+package molecule
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/sourceworkflow"
+)
+
+// InstantiationAbandonedReason is the gc.failure_reason and close_reason
+// stamped on a chain whose instantiation was abandoned before activation.
+const InstantiationAbandonedReason = "instantiation_abandoned"
+
+// UnfinishedInstantiation describes a workflow chain that Instantiate fenced
+// but never finished activating, and that no abort marked molecule_failed:
+// the state a client killed mid-instantiation leaves behind.
+type UnfinishedInstantiation struct {
+	// RootID is the chain's root bead.
+	RootID string
+	// RootFenced reports whether the root itself still carries the fence.
+	// Instantiate activates the root first, and only after every create,
+	// wire and parked-assignee write has completed, so an unfenced root means
+	// the rest of the chain can be resumed by replaying activation.
+	RootFenced bool
+	// FencedBeadIDs lists the root's own fenced members, sorted. It excludes
+	// the root.
+	FencedBeadIDs []string
+}
+
+// FindUnfinishedInstantiation reports whether root heads a chain left fenced
+// by an instantiation that neither finished nor failed. A bead is fenced when
+// it is open, carries gc.instantiating and is not molecule_failed. It returns
+// nil for a closed root, a molecule_failed root, or a chain with no fenced
+// bead. Members are the beads whose gc.root_bead_id names root, read across
+// both tiers, so a chain killed before its edges were wired is still found.
+func FindUnfinishedInstantiation(store beads.MoleculeTarget, root beads.Bead) (*UnfinishedInstantiation, error) {
+	if root.Status == "closed" || root.Metadata[beadmeta.MoleculeFailedMetadataKey] == "true" {
+		return nil, nil
+	}
+	members, err := listOwnChainMembers(store, root.ID)
+	if err != nil {
+		return nil, err
+	}
+	found := &UnfinishedInstantiation{RootID: root.ID, RootFenced: isInstantiationFenced(root)}
+	for _, member := range members {
+		if isInstantiationFenced(member) {
+			found.FencedBeadIDs = append(found.FencedBeadIDs, member.ID)
+		}
+	}
+	if !found.RootFenced && len(found.FencedBeadIDs) == 0 {
+		return nil, nil
+	}
+	slices.Sort(found.FencedBeadIDs)
+	return found, nil
+}
+
+// RecoverKeyedRoots settles every workflow root stored under key=value before
+// a same-key lookup decides whether to adopt one. For each open root:
+//
+//   - molecule_failed: the subtree is closed, as a failed instantiation's
+//     cleanup always has been.
+//   - unfinished with a fenced root: activation never started, so the chain
+//     may be missing beads, edges or assignees. The root is stamped
+//     molecule_failed with gc.failure_reason=instantiation_abandoned and its
+//     subtree, fenced members included, is closed.
+//
+// The caller's opts select the tier the roots are listed from;
+// beads.IncludeClosed is always added.
+//
+// Retiring a fenced root is safe only when no live creator can still be
+// writing it. Every caller holds the per-key lock that also serializes
+// Instantiate for that key (a host-wide file lock for sling and cook, a
+// process-local key lock for the single controller that mints drain item
+// roots), so a fenced root observed under that lock belongs to a creator that
+// has exited.
+func RecoverKeyedRoots(store beads.MoleculeTarget, key, value string, opts ...beads.QueryOpt) error {
+	listOpts := append(slices.Clone(opts), beads.IncludeClosed)
+	roots, err := sourceworkflow.KeyedRoots(store, key, value, listOpts...)
+	if err != nil {
+		return fmt.Errorf("looking up formulas v2 roots under %s=%s: %w", key, value, err)
+	}
+	for _, root := range roots {
+		if err := recoverKeyedRoot(store, root); err != nil {
+			return fmt.Errorf("recovering unfinished formulas v2 root %s under %s=%s: %w", root.ID, key, value, err)
+		}
+	}
+	return nil
+}
+
+func recoverKeyedRoot(store beads.MoleculeTarget, root beads.Bead) error {
+	if root.Status == "closed" {
+		return nil
+	}
+	if root.Metadata[beadmeta.MoleculeFailedMetadataKey] == "true" {
+		if _, err := sourceworkflow.CloseWorkflowSubtree(store, root.ID); err != nil {
+			return fmt.Errorf("closing failed subtree: %w", err)
+		}
+		return nil
+	}
+	unfinished, err := FindUnfinishedInstantiation(store, root)
+	if err != nil {
+		return fmt.Errorf("classifying instantiation: %w", err)
+	}
+	if unfinished == nil {
+		return nil
+	}
+	if unfinished.RootFenced {
+		return retireAbandonedInstantiation(store, unfinished)
+	}
+	return nil
+}
+
+func retireAbandonedInstantiation(store beads.MoleculeTarget, unfinished *UnfinishedInstantiation) error {
+	if err := store.SetMetadataBatch(unfinished.RootID, map[string]string{
+		beadmeta.MoleculeFailedMetadataKey: "true",
+		beadmeta.FailureReasonMetadataKey:  InstantiationAbandonedReason,
+	}); err != nil {
+		return fmt.Errorf("marking abandoned instantiation molecule_failed: %w", err)
+	}
+	if _, err := sourceworkflow.CloseWorkflowSubtreeAs(store, unfinished.RootID, beadmeta.OutcomeSkipped, InstantiationAbandonedReason, nil); err != nil {
+		return fmt.Errorf("closing abandoned instantiation subtree: %w", err)
+	}
+	return closeFencedStragglers(store, unfinished.FencedBeadIDs)
+}
+
+// closeFencedStragglers closes by id every listed bead that is still open.
+// The subtree close lists members from the default tier only, so a wisp-tier
+// fenced member can survive it.
+func closeFencedStragglers(store beads.MoleculeTarget, ids []string) error {
+	var open []string
+	for _, id := range ids {
+		b, err := store.Get(id)
+		if err != nil {
+			return fmt.Errorf("loading fenced member %s: %w", id, err)
+		}
+		if b.Status != "closed" {
+			open = append(open, id)
+		}
+	}
+	if len(open) == 0 {
+		return nil
+	}
+	if _, err := store.CloseAll(open, map[string]string{
+		beadmeta.OutcomeMetadataKey:       beadmeta.OutcomeSkipped,
+		"close_reason":                    InstantiationAbandonedReason,
+		beadmeta.FailureReasonMetadataKey: InstantiationAbandonedReason,
+	}); err != nil {
+		return fmt.Errorf("closing fenced members %s: %w", strings.Join(open, ", "), err)
+	}
+	return nil
+}
+
+func isInstantiationFenced(b beads.Bead) bool {
+	return b.Status != "closed" &&
+		strings.TrimSpace(b.Metadata[InstantiatingMetadataKey]) != "" &&
+		b.Metadata[beadmeta.MoleculeFailedMetadataKey] != "true"
+}
+
+// listOwnChainMembers returns the beads whose gc.root_bead_id names rootID,
+// excluding the root itself, read across both tiers.
+func listOwnChainMembers(store beads.MoleculeTarget, rootID string) ([]beads.Bead, error) {
+	members, err := store.ListByMetadata(map[string]string{beadmeta.RootBeadIDMetadataKey: rootID}, 0, beads.IncludeClosed, beads.WithBothTiers)
+	if err != nil {
+		return nil, fmt.Errorf("listing members of %s: %w", rootID, err)
+	}
+	return slices.DeleteFunc(members, func(b beads.Bead) bool { return b.ID == rootID }), nil
+}

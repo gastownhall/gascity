@@ -9,6 +9,7 @@ go_library(
         "graph_apply.go",
         "molecule.go",
         "native_step_topology.go",
+        "unfinished.go",
         "workflow_bead.go",
         "workflow_stop.go",
     ],
@@ -22,6 +23,7 @@ go_library(
         "//internal/formula",
         "//internal/fsys",
         "//internal/pathutil",
+        "//internal/sourceworkflow",
     ],
 )
 
