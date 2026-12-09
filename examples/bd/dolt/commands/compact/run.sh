@@ -183,6 +183,11 @@
 #                                         exclude another (order env
 #                                         overrides and interactive runs)
 #                                         must resolve to the same root.
+#                                         Whatever the root, a run also
+#                                         claims its endpoint under the
+#                                         legacy /tmp/gc-dolt-compact while
+#                                         that directory is this user's own
+#                                         (see legacy_lock_root below).
 #   GC_DOLT_MANAGED_LOCAL                 (optional) — 1 for gc-managed local
 #                                         runtime validation; 0 allows explicit
 #                                         loopback host/port targets and skips
@@ -593,10 +598,10 @@ esac
 # Cross-city flock keyed on host:port so concurrent compactions on the
 # same Dolt server don't interleave. Compaction holds open transactions
 # and a second compactor running concurrently would race on the
-# graph-rewrite step. The lock root is private (mode 0700), so it is keyed
-# by uid: the lock serializes only compactors of one Unix user on one
-# host. Compactors of two different users against the same server were
-# never serialized by a shared root — the non-owner could not enter it.
+# graph-rewrite step. The lock root is private (mode 0700) and keyed by
+# uid, so the lock serializes only compactors run as one effective Unix
+# user on one host: a compactor run as another user, root included, does
+# not exclude this user's compactors and is not excluded by them.
 lock_host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]' | sed 's/^\[\(.*\)\]$/\1/')
 if compact_dolt_host_is_local "$lock_host"; then
   # Deliberately collapse loopback aliases; over-serializing local endpoints is
@@ -621,8 +626,19 @@ chmod 700 "$lock_root" 2>/dev/null || {
 }
 lock_path="$lock_root/${lock_key}.lock"
 lock_dir="$lock_root/${lock_key}.dir"
-lock_pid_path="$lock_dir/pid"
-lock_cmd_path="$lock_dir/cmd"
+# Compactors from before the per-user default lock every endpoint under
+# this one shared root: where flock exists they take its <key>.lock flock
+# and then its <key>.dir claim, clearing a stale claim only under that
+# flock. Until none of them can still run, claim_legacy_lock_dir takes the
+# same flock and claim while the root is a directory this user owns, so
+# such a compactor and this run exclude each other whichever starts first,
+# and stale claim recovery stays serialized. A run that finds no such root
+# claims nothing there, so an older compactor that creates the root after
+# the run started is not excluded. A root another user owns is ignored:
+# the lock never serializes different users' compactors.
+legacy_lock_root="/tmp/gc-dolt-compact"
+legacy_lock_path="$legacy_lock_root/${lock_key}.lock"
+legacy_lock_dir="$legacy_lock_root/${lock_key}.dir"
 pending_gc_dir="$PACK_STATE_DIR/compact-pending-gc"
 pending_push_dir="$PACK_STATE_DIR/compact-pending-push"
 pending_push_backup_dir="$PACK_STATE_DIR/compact-pending-push-backup"
@@ -4598,14 +4614,22 @@ gc_only_database() {
 
 # shellcheck disable=SC2317
 cleanup() {
+  if [ -n "$legacy_lock_cleanup" ]; then
+    release_lock_dir "$legacy_lock_cleanup"
+  fi
+  # The legacy flock file stays: compactors from before the per-user
+  # default open it, and removing it would let two runs lock two files.
+  if [ "$legacy_flock_acquired" = "1" ]; then
+    flock -u 8 2>/dev/null || true
+    exec 8>&- 2>/dev/null || true
+  fi
   if [ "$flock_acquired" = "1" ]; then
     flock -u 9 2>/dev/null || true
     exec 9>&- 2>/dev/null || true
     rm -f "$lock_path" 2>/dev/null || true
   fi
   if [ -n "$lock_cleanup" ]; then
-    rm -f "$lock_pid_path" "$lock_cmd_path" 2>/dev/null || true
-    rmdir "$lock_cleanup" 2>/dev/null || true
+    release_lock_dir "$lock_cleanup"
   fi
   if [ -n "${_meta_tmp:-}" ]; then
     rm -f "$_meta_tmp"
@@ -4624,16 +4648,19 @@ lock_process_command() {
   ps -p "$pid" -o command= 2>/dev/null | sed -n '1p'
 }
 
+# lock_holder_alive DIR succeeds while the process named by claim directory
+# DIR's pid file runs, unless ps shows that pid running a command other than
+# the one recorded in DIR's cmd file (the pid was reused).
 lock_holder_alive() {
-  [ -f "$lock_pid_path" ] || return 1
-  pid=$(sed -n '1p' "$lock_pid_path" 2>/dev/null || true)
+  [ -f "$1/pid" ] || return 1
+  pid=$(sed -n '1p' "$1/pid" 2>/dev/null || true)
   case "$pid" in
     ''|*[!0-9]*) return 1 ;;
   esac
 
   current_cmd=$(lock_process_command "$pid" || true)
-  if [ -f "$lock_cmd_path" ]; then
-    expected_cmd=$(sed -n '1p' "$lock_cmd_path" 2>/dev/null || true)
+  if [ -f "$1/cmd" ]; then
+    expected_cmd=$(sed -n '1p' "$1/cmd" 2>/dev/null || true)
     if [ -n "$current_cmd" ] && [ "$current_cmd" = "$expected_cmd" ]; then
       return 0
     fi
@@ -4648,38 +4675,115 @@ lock_holder_alive() {
   [ -n "$current_cmd" ]
 }
 
+# claim_lock_dir DIR claims DIR by creating it and recording this process in
+# it. It fails, claiming nothing, when DIR exists or cannot be created.
 claim_lock_dir() {
   old_umask=$(umask)
   umask 077
-  if ! mkdir "$lock_dir" 2>/dev/null; then
+  if ! mkdir "$1" 2>/dev/null; then
     umask "$old_umask"
     return 1
   fi
-  if ! printf '%s\n' "$$" > "$lock_pid_path"; then
+  if ! printf '%s\n' "$$" > "$1/pid"; then
     umask "$old_umask"
-    rmdir "$lock_dir" 2>/dev/null || true
-    printf 'compact: unable to write lock metadata %s\n' "$lock_pid_path" >&2
+    rmdir "$1" 2>/dev/null || true
+    printf 'compact: unable to write lock metadata %s\n' "$1/pid" >&2
     exit 1
   fi
   lock_cmd=$(lock_process_command "$$" || true)
   if [ -n "$lock_cmd" ]; then
-    printf '%s\n' "$lock_cmd" > "$lock_cmd_path" 2>/dev/null || true
+    printf '%s\n' "$lock_cmd" > "$1/cmd" 2>/dev/null || true
   fi
   umask "$old_umask"
-  lock_cleanup="$lock_dir"
   return 0
 }
 
+# clear_stale_lock_dir DIR removes claim directory DIR unless a live holder
+# has it, and fails while one does.
 clear_stale_lock_dir() {
-  [ -d "$lock_dir" ] || return 0
-  if [ ! -f "$lock_pid_path" ]; then
+  [ -d "$1" ] || return 0
+  if [ ! -f "$1/pid" ]; then
     sleep 1
   fi
-  if lock_holder_alive; then
+  if lock_holder_alive "$1"; then
     return 1
   fi
-  rm -f "$lock_pid_path" "$lock_cmd_path" 2>/dev/null || true
-  rmdir "$lock_dir" 2>/dev/null
+  rm -f "$1/pid" "$1/cmd" 2>/dev/null || true
+  rmdir "$1" 2>/dev/null
+}
+
+# take_lock_dir DIR claims DIR, first clearing a claim whose holder is gone.
+# It fails while a live holder has DIR, and when DIR cannot be cleared or
+# created.
+take_lock_dir() {
+  if claim_lock_dir "$1"; then
+    return 0
+  fi
+  [ -d "$1" ] && clear_stale_lock_dir "$1" && claim_lock_dir "$1"
+}
+
+# release_lock_dir DIR removes claim directory DIR, which this run holds.
+release_lock_dir() {
+  rm -f "$1/pid" "$1/cmd" 2>/dev/null || true
+  rmdir "$1" 2>/dev/null || true
+}
+
+# claim_legacy_lock_dir takes legacy_lock_dir as well when legacy_lock_root
+# is a directory, not a symlink, that this user owns and that is not the
+# lock root itself. Where flock exists it first takes the legacy_lock_path
+# flock on fd 8, as a compactor from before the per-user default does
+# before it clears or makes that claim, and holds it until cleanup. It
+# fails while that flock or claim is held: the flock is locked, the flock
+# path is a directory, or the claim's holder is alive or the claim cannot
+# be cleared. It names a directory or claim that blocks it. When the flock
+# file cannot be opened, the run warns and still takes the claim. When the
+# claim cannot be created at all, the run goes on and says that a
+# compactor from before the per-user default is not excluded.
+claim_legacy_lock_dir() {
+  if [ ! -d "$legacy_lock_root" ] || [ -L "$legacy_lock_root" ] || [ ! -O "$legacy_lock_root" ]; then
+    return 0
+  fi
+  if [ "$(cd "$legacy_lock_root" && pwd -P)" = "$(cd "$lock_root" && pwd -P)" ]; then
+    return 0
+  fi
+  if command -v flock >/dev/null 2>&1; then
+    old_umask=$(umask)
+    umask 077
+    # : and exec are special built-ins: a failed redirection on either ends
+    # a POSIX sh at once, even inside a condition. Through command, a file
+    # this user cannot open reaches the branches below.
+    if command : 2>/dev/null >> "$legacy_lock_path" &&
+      { command exec 8<>"$legacy_lock_path"; } 2>/dev/null; then
+      umask "$old_umask"
+      if ! flock -n 8; then
+        return 1
+      fi
+      legacy_flock_acquired=1
+    else
+      umask "$old_umask"
+      if [ -d "$legacy_lock_path" ]; then
+        printf 'compact: legacy lock path %s is a directory and blocks this run\n' \
+          "$legacy_lock_path" >&2
+        return 1
+      fi
+      printf 'compact: WARN: unable to open legacy lock file %s; this run takes the legacy lock claim without its flock\n' \
+        "$legacy_lock_path" >&2
+    fi
+  fi
+  # A holder that releases the claim while take_lock_dir checks it leaves
+  # nothing to clear, so the clear fails: claim the free directory once more.
+  if take_lock_dir "$legacy_lock_dir" || claim_lock_dir "$legacy_lock_dir"; then
+    legacy_lock_cleanup="$legacy_lock_dir"
+    return 0
+  fi
+  if [ -d "$legacy_lock_dir" ]; then
+    printf 'compact: legacy lock claim %s blocks this run; remove it if its pid is not a running compactor\n' \
+      "$legacy_lock_dir" >&2
+    return 1
+  fi
+  printf 'compact: WARN: unable to create legacy lock directory %s; a compactor from before the per-user lock root that starts now is not excluded\n' \
+    "$legacy_lock_dir" >&2
+  return 0
 }
 
 decimal_less_than() {
@@ -4818,19 +4922,15 @@ acquire_lock() {
       return 1
     fi
     flock_acquired=1
-    if claim_lock_dir; then
-      return 0
-    fi
-    if [ -d "$lock_dir" ] && clear_stale_lock_dir && claim_lock_dir; then
+    if take_lock_dir "$lock_dir"; then
+      lock_cleanup="$lock_dir"
       return 0
     fi
     return 1
   fi
 
-  if claim_lock_dir; then
-    return 0
-  fi
-  if [ -d "$lock_dir" ] && clear_stale_lock_dir && claim_lock_dir; then
+  if take_lock_dir "$lock_dir"; then
+    lock_cleanup="$lock_dir"
     return 0
   fi
   if [ -d "$lock_dir" ]; then
@@ -4902,6 +5002,8 @@ compact_each_database() {
 
 main() {
   lock_cleanup=""
+  legacy_lock_cleanup=""
+  legacy_flock_acquired=""
   flock_acquired=""
   _meta_tmp=""
   _db_tmp=""
@@ -4910,7 +5012,7 @@ main() {
 
   # Non-blocking host:port lock. Skip rather than queue up; the other
   # compactor is handling this Dolt server.
-  if ! acquire_lock; then
+  if ! acquire_lock || ! claim_legacy_lock_dir; then
     printf 'compact: another compaction already running for %s:%s — skipping\n' \
       "$host" "$GC_DOLT_PORT"
     exit 0

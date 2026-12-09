@@ -5,11 +5,13 @@ package dolt_test
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -7967,8 +7969,8 @@ exec %s "$@"
 // TestCompactScriptIgnoresUnsecurableSharedLockRoot covers ga-13w9q1: with
 // GC_DOLT_COMPACT_LOCK_ROOT unset, a /tmp/gc-dolt-compact this user cannot
 // chmod (as when another Unix user created it) must not fail the run: the
-// default lock root is per user, so the compactor never touches the legacy
-// shared directory and finishes its normal pass.
+// default lock root is per user, so the compactor never creates or chmods
+// the legacy shared directory and finishes its normal pass.
 func TestCompactScriptIgnoresUnsecurableSharedLockRoot(t *testing.T) {
 	fixture := newCompactScriptFixture(t)
 	writeDenyChmod(t, fixture.binDir, "/tmp/gc-dolt-compact")
@@ -7989,12 +7991,17 @@ func TestCompactScriptIgnoresUnsecurableSharedLockRoot(t *testing.T) {
 // artifacts, never the root: on a developer host the per-user default root
 // is shared with that user's real compactor, and the key names an ephemeral
 // port this test's listener owns, so it cannot collide with a real server.
+// A command line a killed run left in the claim would not match this test
+// process and would make the holder look stale, so it is removed first.
 func holdCompactLock(t *testing.T, root string, port int) {
 	t.Helper()
 	key := fmt.Sprintf("127.0.0.1-%d", port)
 	lockDir := filepath.Join(root, key+".dir")
 	if err := os.MkdirAll(lockDir, 0o700); err != nil {
 		t.Fatalf("mkdir planted lock dir: %v", err)
+	}
+	if err := os.Remove(filepath.Join(lockDir, "cmd")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("remove a leftover holder command line: %v", err)
 	}
 	pidPath := filepath.Join(lockDir, "pid")
 	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600); err != nil {
@@ -8031,7 +8038,9 @@ func assertCompactMadeNoDoltMutations(t *testing.T, doltLog string) {
 // TestCompactScriptDefaultLockRootIsPerUser pins the compactor's default
 // lock root to /tmp/gc-dolt-compact-<effective uid> (ga-13w9q1): a live lock
 // planted there for the fixture's endpoint must make the run skip with no
-// Dolt mutations, whether GC_DOLT_COMPACT_LOCK_ROOT is unset or empty.
+// Dolt mutations, whether GC_DOLT_COMPACT_LOCK_ROOT is unset or empty. The
+// run's TMPDIR and XDG_RUNTIME_DIR name other directories, so a default
+// that followed either would miss the planted lock.
 func TestCompactScriptDefaultLockRootIsPerUser(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -8044,7 +8053,11 @@ func TestCompactScriptDefaultLockRootIsPerUser(t *testing.T) {
 			fixture := newCompactScriptFixture(t)
 			lockRoot := fmt.Sprintf("/tmp/gc-dolt-compact-%d", os.Geteuid())
 			holdCompactLock(t, lockRoot, fixture.port)
-			env := append([]string{"GC_DOLT_COMPACT_THRESHOLD_COMMITS=500"}, tc.lockRootEnv...)
+			env := append([]string{
+				"GC_DOLT_COMPACT_THRESHOLD_COMMITS=500",
+				"TMPDIR=" + t.TempDir(),
+				"XDG_RUNTIME_DIR=" + t.TempDir(),
+			}, tc.lockRootEnv...)
 			out, err := fixture.run(t, "below_threshold", env...)
 			if err != nil {
 				t.Fatalf("held-lock skip must exit 0: %v\n%s", err, out)
@@ -8162,4 +8175,520 @@ func TestCompactScriptUnsecurableLockRootNamesOverride(t *testing.T) {
 		t.Fatalf("output must name the override variable as the way out:\n%s", out)
 	}
 	assertCompactMadeNoDoltMutations(t, fixture.doltLog)
+}
+
+// legacyCompactLockRoot is the single lock root every compactor used before
+// the per-user default (ga-13w9q1). A run still claims its endpoint there
+// while the directory belongs to the running user, so that the run and a
+// compactor from before ga-13w9q1 exclude each other in either start order.
+const legacyCompactLockRoot = "/tmp/gc-dolt-compact"
+
+// requireOwnedLegacyCompactLockRoot makes sure legacyCompactLockRoot is a
+// plain directory this test's user owns, creating it with mode 0700 when it
+// is missing, as a compactor from before ga-13w9q1 would. The test skips
+// when the path is another user's directory or not a plain directory: the
+// compactor ignores such a root, so nothing planted there is honored. The
+// root is never removed, because on a developer host it may hold that
+// user's real compactor claims.
+func requireOwnedLegacyCompactLockRoot(t *testing.T) {
+	t.Helper()
+	if err := os.Mkdir(legacyCompactLockRoot, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("create legacy lock root %s: %v", legacyCompactLockRoot, err)
+	}
+	info, err := os.Lstat(legacyCompactLockRoot)
+	if err != nil {
+		t.Fatalf("stat legacy lock root %s: %v", legacyCompactLockRoot, err)
+	}
+	if !info.IsDir() {
+		t.Skipf("%s is not a plain directory (mode %v); the compactor ignores it", legacyCompactLockRoot, info.Mode())
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("stat legacy lock root %s: no owner in %T", legacyCompactLockRoot, info.Sys())
+	}
+	if int(stat.Uid) != os.Geteuid() {
+		t.Skipf("%s belongs to uid %d, not this test's uid %d; the compactor ignores another user's legacy root",
+			legacyCompactLockRoot, stat.Uid, os.Geteuid())
+	}
+}
+
+// legacyCompactClaimDir returns the endpoint claim directory a compactor
+// from before ga-13w9q1 makes under the legacy shared root for
+// 127.0.0.1:port. The fixture's listener owns port, so a claim already
+// there is a leftover of a killed run that reused the port number: it is
+// removed first, and again at cleanup in case the run leaves one behind.
+// Cleanup also removes the endpoint's legacy flock file, which the run
+// creates and, since compactors from before ga-13w9q1 open it, never
+// removes itself.
+func legacyCompactClaimDir(t *testing.T, port int) string {
+	t.Helper()
+	claimDir := filepath.Join(legacyCompactLockRoot, fmt.Sprintf("127.0.0.1-%d.dir", port))
+	removeClaim := func() {
+		_ = os.Remove(filepath.Join(claimDir, "pid"))
+		_ = os.Remove(filepath.Join(claimDir, "cmd"))
+		_ = os.Remove(claimDir)
+	}
+	removeClaim()
+	t.Cleanup(func() {
+		removeClaim()
+		_ = os.Remove(legacyCompactFlockPath(port))
+	})
+	return claimDir
+}
+
+// legacyCompactFlockPath is the endpoint flock file a compactor from before
+// ga-13w9q1 locks under the legacy shared root for 127.0.0.1:port.
+func legacyCompactFlockPath(port int) string {
+	return filepath.Join(legacyCompactLockRoot, fmt.Sprintf("127.0.0.1-%d.lock", port))
+}
+
+// clearLegacyCompactFlockPath removes what an earlier run that reused port
+// left at the endpoint's legacy flock path, so the test can plant its own
+// entry at the returned path, and removes that entry again at cleanup.
+func clearLegacyCompactFlockPath(t *testing.T, port int) string {
+	t.Helper()
+	path := legacyCompactFlockPath(port)
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("remove leftover legacy flock file %s: %v", path, err)
+	}
+	t.Cleanup(func() { _ = os.Remove(path) })
+	return path
+}
+
+// plantUnopenableLegacyFlockFile makes the endpoint's legacy flock file one
+// this test's user cannot open for writing, as the root-owned mode-0600
+// file a killed `sudo gc dolt compact` from before ga-13w9q1 leaves, and
+// returns its path. The user owns the legacy root, so cleanup can remove it.
+func plantUnopenableLegacyFlockFile(t *testing.T, port int) string {
+	t.Helper()
+	path := clearLegacyCompactFlockPath(t, port)
+	if err := os.WriteFile(path, nil, 0o400); err != nil {
+		t.Fatalf("plant unopenable legacy flock file: %v", err)
+	}
+	return path
+}
+
+// plantStaleLegacyClaim makes claimDir a claim whose holder is gone, as a
+// killed compactor from before ga-13w9q1 leaves it.
+func plantStaleLegacyClaim(t *testing.T, claimDir string) {
+	t.Helper()
+	if err := os.Mkdir(claimDir, 0o700); err != nil {
+		t.Fatalf("mkdir stale legacy claim: %v", err)
+	}
+	// No process can have this pid: it is above every platform's pid limit.
+	if err := os.WriteFile(filepath.Join(claimDir, "pid"), []byte("99999999\n"), 0o600); err != nil {
+		t.Fatalf("write stale legacy claim pid: %v", err)
+	}
+}
+
+// plantUnclearableLegacyClaim makes claimDir a stale claim this test's user
+// cannot clear, as a killed pre-ga-13w9q1 run under another identity leaves
+// it: the directory's mode 000 keeps the run from reading or removing its
+// pid file. The caller must skip as root, who clears any claim.
+func plantUnclearableLegacyClaim(t *testing.T, claimDir string) {
+	t.Helper()
+	plantStaleLegacyClaim(t, claimDir)
+	if err := os.Chmod(claimDir, 0); err != nil {
+		t.Fatalf("chmod legacy claim: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(claimDir, 0o700) })
+}
+
+// requireCompactFlock skips a test of the compactor's flock path on a host
+// without flock(1), where the compactor uses its claim directories alone.
+func requireCompactFlock(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("flock"); err != nil {
+		t.Skip("flock unavailable: the compactor uses its claim directories alone")
+	}
+}
+
+// TestCompactScriptSkipsWhileAnOldCompactorHoldsTheLegacyFlock covers stale
+// claim recovery in the ga-13w9q1 upgrade window. A compactor from before
+// the per-user default takes the legacy <key>.lock flock first and only
+// then clears a stale legacy claim and makes its own. A run that cleared
+// the claim without that flock could remove the claim such a compactor has
+// just made, and both would compact the endpoint. With the flock held, as
+// that compactor holds it, the run must skip and leave the claim alone.
+func TestCompactScriptSkipsWhileAnOldCompactorHoldsTheLegacyFlock(t *testing.T) {
+	requireCompactFlock(t)
+	fixture := newCompactScriptFixture(t)
+	requireOwnedLegacyCompactLockRoot(t)
+	claimDir := legacyCompactClaimDir(t, fixture.port)
+	plantStaleLegacyClaim(t, claimDir)
+	lockFile, err := os.OpenFile(legacyCompactFlockPath(fixture.port), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatalf("open legacy flock file: %v", err)
+	}
+	t.Cleanup(func() { _ = lockFile.Close() })
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("hold legacy flock: %v", err)
+	}
+
+	out, err := fixture.run(t, "below_threshold", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err != nil {
+		t.Fatalf("a held legacy flock must make the run skip with exit 0: %v\n%s", err, out)
+	}
+	want := fmt.Sprintf("compact: another compaction already running for 127.0.0.1:%d — skipping", fixture.port)
+	if !strings.Contains(out, want) {
+		t.Fatalf("compactor ran while a compactor from before ga-13w9q1 holds the legacy flock, want %q:\n%s", want, out)
+	}
+	assertCompactMadeNoDoltMutations(t, fixture.doltLog)
+	pid, err := os.ReadFile(filepath.Join(claimDir, "pid"))
+	if err != nil || string(pid) != "99999999\n" {
+		t.Fatalf("the run touched the legacy claim under a held legacy flock: pid=%q err=%v", pid, err)
+	}
+}
+
+// TestCompactScriptNamesALegacyClaimItCannotClear: a legacy claim this user
+// cannot clear, as a killed pre-ga-13w9q1 run under another identity leaves
+// it, makes every run skip. The skip line stays as it is, and the run names
+// the claim on stderr so the operator can see what blocks it.
+func TestCompactScriptNamesALegacyClaimItCannotClear(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root clears any claim: the run would not be blocked")
+	}
+	fixture := newCompactScriptFixture(t)
+	requireOwnedLegacyCompactLockRoot(t)
+	claimDir := legacyCompactClaimDir(t, fixture.port)
+	plantUnclearableLegacyClaim(t, claimDir)
+
+	out, err := fixture.run(t, "below_threshold", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err != nil {
+		t.Fatalf("a legacy claim the run cannot clear must make it skip with exit 0: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		fmt.Sprintf("compact: another compaction already running for 127.0.0.1:%d — skipping", fixture.port),
+		fmt.Sprintf("compact: legacy lock claim %s blocks this run", claimDir),
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output lacks %q:\n%s", want, out)
+		}
+	}
+	assertCompactMadeNoDoltMutations(t, fixture.doltLog)
+}
+
+// TestCompactScriptRunsPastAnUnopenableLegacyFlockFile: a legacy <key>.lock
+// this user cannot open, as a killed `sudo gc dolt compact` from before
+// ga-13w9q1 leaves it, must not stop the run. The open runs under /bin/sh,
+// where a failed redirection on the special built-ins : and exec ends the
+// script; the run must instead warn, hold the legacy claim while it works
+// and finish its normal pass.
+func TestCompactScriptRunsPastAnUnopenableLegacyFlockFile(t *testing.T) {
+	requireCompactFlock(t)
+	if os.Geteuid() == 0 {
+		t.Skip("root opens any file: the legacy flock file would not be unopenable")
+	}
+	fixture := newCompactScriptFixture(t)
+	requireOwnedLegacyCompactLockRoot(t)
+	claimDir := legacyCompactClaimDir(t, fixture.port)
+	lockPath := plantUnopenableLegacyFlockFile(t, fixture.port)
+	probeLog := filepath.Join(t.TempDir(), "legacy-claim-probes")
+	writeLegacyClaimProbe(t, fixture.binDir, claimDir, probeLog)
+
+	out, err := fixture.run(t, "success")
+	if err != nil {
+		t.Fatalf("an unopenable legacy flock file must not stop the run: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"compact: WARN: unable to open legacy lock file " + lockPath,
+		"below_threshold=2000",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output lacks %q:\n%s", want, out)
+		}
+	}
+	assertLegacyClaimHeldThroughRun(t, probeLog, claimDir)
+}
+
+// TestCompactScriptSkipsWhenTheLegacyFlockPathIsADirectory: a directory
+// where the endpoint's legacy <key>.lock belongs keeps compactors from
+// before ga-13w9q1 off that endpoint, and the run treats it as held too.
+// Under /bin/sh the failed open must reach that check: the run names the
+// directory, skips with exit 0, and leaves Dolt and the legacy claim alone.
+func TestCompactScriptSkipsWhenTheLegacyFlockPathIsADirectory(t *testing.T) {
+	requireCompactFlock(t)
+	fixture := newCompactScriptFixture(t)
+	requireOwnedLegacyCompactLockRoot(t)
+	claimDir := legacyCompactClaimDir(t, fixture.port)
+	lockPath := clearLegacyCompactFlockPath(t, fixture.port)
+	if err := os.Mkdir(lockPath, 0o700); err != nil {
+		t.Fatalf("mkdir at the legacy flock path: %v", err)
+	}
+
+	out, err := fixture.run(t, "below_threshold", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err != nil {
+		t.Fatalf("a directory at the legacy flock path must make the run skip with exit 0: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		fmt.Sprintf("compact: legacy lock path %s is a directory and blocks this run", lockPath),
+		fmt.Sprintf("compact: another compaction already running for 127.0.0.1:%d — skipping", fixture.port),
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output lacks %q:\n%s", want, out)
+		}
+	}
+	assertCompactMadeNoDoltMutations(t, fixture.doltLog)
+	if _, err := os.Stat(claimDir); !os.IsNotExist(err) {
+		t.Fatalf("a run that skips must not make the legacy claim %s (stat err=%v)", claimDir, err)
+	}
+}
+
+// TestCompactScriptNamesALegacyClaimBehindAnUnopenableFlockFile: a killed
+// `sudo gc dolt compact` from before ga-13w9q1 leaves both a <key>.lock and
+// a claim this user cannot open or clear. The run must get past the flock
+// file to the claim, warn about the file, name the claim, and skip with
+// exit 0 and no Dolt mutation.
+func TestCompactScriptNamesALegacyClaimBehindAnUnopenableFlockFile(t *testing.T) {
+	requireCompactFlock(t)
+	if os.Geteuid() == 0 {
+		t.Skip("root opens any file and clears any claim: the run would not be blocked")
+	}
+	fixture := newCompactScriptFixture(t)
+	requireOwnedLegacyCompactLockRoot(t)
+	claimDir := legacyCompactClaimDir(t, fixture.port)
+	lockPath := plantUnopenableLegacyFlockFile(t, fixture.port)
+	plantUnclearableLegacyClaim(t, claimDir)
+
+	out, err := fixture.run(t, "below_threshold", "GC_DOLT_COMPACT_THRESHOLD_COMMITS=500")
+	if err != nil {
+		t.Fatalf("a legacy claim the run cannot clear must make it skip with exit 0: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"compact: WARN: unable to open legacy lock file " + lockPath,
+		fmt.Sprintf("compact: legacy lock claim %s blocks this run", claimDir),
+		fmt.Sprintf("compact: another compaction already running for 127.0.0.1:%d — skipping", fixture.port),
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output lacks %q:\n%s", want, out)
+		}
+	}
+	assertCompactMadeNoDoltMutations(t, fixture.doltLog)
+}
+
+// TestCompactScriptHonorsLiveLegacyLockHolder covers one start order of the
+// ga-13w9q1 upgrade window: a compactor from before the per-user default is
+// still running and holds the endpoint claim under the legacy shared root.
+// A run by the same user must skip with no Dolt mutation, under the default
+// lock root and under an override alike, since that compactor knows neither.
+func TestCompactScriptHonorsLiveLegacyLockHolder(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		override bool
+	}{
+		{name: "default_root"},
+		{name: "override_root", override: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newCompactScriptFixture(t)
+			requireOwnedLegacyCompactLockRoot(t)
+			holdCompactLock(t, legacyCompactLockRoot, fixture.port)
+			env := []string{"GC_DOLT_COMPACT_THRESHOLD_COMMITS=500"}
+			if tc.override {
+				env = append(env, "GC_DOLT_COMPACT_LOCK_ROOT="+t.TempDir())
+			}
+			out, err := fixture.run(t, "below_threshold", env...)
+			if err != nil {
+				t.Fatalf("legacy held-lock skip must exit 0: %v\n%s", err, out)
+			}
+			want := fmt.Sprintf("compact: another compaction already running for 127.0.0.1:%d — skipping", fixture.port)
+			if !strings.Contains(out, want) {
+				t.Fatalf("compactor ignored the claim a compactor from before ga-13w9q1 holds under %s, want %q:\n%s",
+					legacyCompactLockRoot, want, out)
+			}
+			assertCompactMadeNoDoltMutations(t, fixture.doltLog)
+		})
+	}
+}
+
+// writeLegacyClaimProbe installs a mktemp ahead of the real one on the
+// fixture's PATH. Each call first attempts the claim a compactor from before
+// ga-13w9q1 makes, mkdir of claimDir, and appends to logPath "free" when
+// that mkdir succeeds (removing the directory again), "held <pid>" when the
+// claim exists and its pid file names a live process, or "dead <pid>";
+// then it runs the real mktemp, resolved before the probe is written. The
+// compactor first calls mktemp after it has taken its locks.
+func writeLegacyClaimProbe(t *testing.T, binDir, claimDir, logPath string) {
+	t.Helper()
+	realMktemp, err := exec.LookPath("mktemp")
+	if err != nil {
+		t.Fatalf("locate real mktemp: %v", err)
+	}
+	writeExecutable(t, filepath.Join(binDir, "mktemp"), fmt.Sprintf(`#!/bin/sh
+claim=%s
+log=%s
+if mkdir "$claim" 2>/dev/null; then
+  rmdir "$claim"
+  echo free >> "$log"
+else
+  pid=$(sed -n '1p' "$claim/pid" 2>/dev/null)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    echo "held $pid" >> "$log"
+  else
+    echo "dead ${pid:-none}" >> "$log"
+  fi
+fi
+exec %s "$@"
+`, shellQuote(claimDir), shellQuote(logPath), shellQuote(realMktemp)))
+}
+
+// assertLegacyClaimHeldThroughRun fails unless every probe that
+// writeLegacyClaimProbe logged to probeLog found claimDir held by a live
+// process, as the run's own claim is, and claimDir is gone once the run
+// has ended.
+func assertLegacyClaimHeldThroughRun(t *testing.T, probeLog, claimDir string) {
+	t.Helper()
+	data, err := os.ReadFile(probeLog)
+	if err != nil {
+		t.Fatalf("read the legacy claim probe log; the compactor never called mktemp: %v", err)
+	}
+	for _, probe := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if !strings.HasPrefix(probe, "held ") {
+			t.Fatalf("mid-run probe of %s = %q, want the run's own live claim; all probes:\n%s", claimDir, probe, data)
+		}
+	}
+	if _, err := os.Stat(claimDir); !os.IsNotExist(err) {
+		t.Fatalf("legacy claim %s must be released when the run ends (stat err=%v)", claimDir, err)
+	}
+}
+
+// writeLegacyClaimReleasingSleep installs a sleep ahead of the real one on
+// the fixture's PATH. When claimDir is a claim with no pid file, as a
+// compactor from before ga-13w9q1 leaves it halfway through its release
+// (it removes the pid file, then the directory), the fake finishes that
+// release by removing the directory and appends "released" to logPath.
+// Every call then runs the real sleep, resolved before the fake is written.
+func writeLegacyClaimReleasingSleep(t *testing.T, binDir, claimDir, logPath string) {
+	t.Helper()
+	realSleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatalf("locate real sleep: %v", err)
+	}
+	writeExecutable(t, filepath.Join(binDir, "sleep"), fmt.Sprintf(`#!/bin/sh
+claim=%s
+if [ -d "$claim" ] && [ ! -e "$claim/pid" ] && rmdir "$claim" 2>/dev/null; then
+  echo released >> %s
+fi
+exec %s "$@"
+`, shellQuote(claimDir), shellQuote(logPath), shellQuote(realSleep)))
+}
+
+// TestCompactScriptClaimsLegacyLockRootDuringRun covers the other start
+// order of the ga-13w9q1 upgrade window: while a run works, its claim for
+// the endpoint under the legacy shared root must exist and name a live
+// process, so a compactor from before the per-user default that starts
+// meanwhile fails its mkdir claim and skips. The run releases the claim
+// when it ends.
+func TestCompactScriptClaimsLegacyLockRootDuringRun(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	requireOwnedLegacyCompactLockRoot(t)
+	claimDir := legacyCompactClaimDir(t, fixture.port)
+	probeLog := filepath.Join(t.TempDir(), "legacy-claim-probes")
+	writeLegacyClaimProbe(t, fixture.binDir, claimDir, probeLog)
+	out, err := fixture.run(t, "success")
+	if err != nil {
+		t.Fatalf("compact failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "below_threshold=2000") {
+		t.Fatalf("output missing the normal below-threshold pass:\n%s", out)
+	}
+	assertLegacyClaimHeldThroughRun(t, probeLog, claimDir)
+}
+
+// TestCompactScriptTakesALegacyClaimReleasedWhileItChecks: a compactor from
+// before ga-13w9q1 releases its legacy claim by removing the pid file and
+// then the directory. A run that finds the claim between the two waits a
+// second for a pid, finds no live holder, and then fails to remove the
+// directory the holder has removed meanwhile. The run must claim the free
+// endpoint rather than go on without the claim, which another compactor
+// from before ga-13w9q1 could then take. A fake sleep removes the planted
+// pid-less claim during that wait; the override root gives the run's own
+// claim a fresh directory, so that wait is the legacy check's.
+func TestCompactScriptTakesALegacyClaimReleasedWhileItChecks(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	requireOwnedLegacyCompactLockRoot(t)
+	claimDir := legacyCompactClaimDir(t, fixture.port)
+	if err := os.Mkdir(claimDir, 0o700); err != nil {
+		t.Fatalf("mkdir pid-less legacy claim: %v", err)
+	}
+	releaseLog := filepath.Join(t.TempDir(), "legacy-claim-releases")
+	writeLegacyClaimReleasingSleep(t, fixture.binDir, claimDir, releaseLog)
+	probeLog := filepath.Join(t.TempDir(), "legacy-claim-probes")
+	writeLegacyClaimProbe(t, fixture.binDir, claimDir, probeLog)
+
+	out, err := fixture.run(t, "success", "GC_DOLT_COMPACT_LOCK_ROOT="+t.TempDir())
+	if err != nil {
+		t.Fatalf("compact failed: %v\n%s", err, out)
+	}
+	released, err := os.ReadFile(releaseLog)
+	if err != nil || strings.TrimSpace(string(released)) != "released" {
+		t.Fatalf("the fake sleep did not release the planted claim once (log %q, err=%v), so the run met no release:\n%s",
+			released, err, out)
+	}
+	if strings.Contains(out, "unable to create legacy lock directory") {
+		t.Fatalf("the run went on without the legacy claim after its holder released it:\n%s", out)
+	}
+	if !strings.Contains(out, "below_threshold=2000") {
+		t.Fatalf("output missing the normal below-threshold pass:\n%s", out)
+	}
+	assertLegacyClaimHeldThroughRun(t, probeLog, claimDir)
+}
+
+// TestCompactScriptClearsStaleLegacyLockClaim: a claim under the legacy
+// shared root whose holder is gone, as a compactor from before ga-13w9q1
+// that was killed leaves it, must not block the run. The run clears it,
+// finishes its normal pass and leaves no claim behind.
+func TestCompactScriptClearsStaleLegacyLockClaim(t *testing.T) {
+	fixture := newCompactScriptFixture(t)
+	requireOwnedLegacyCompactLockRoot(t)
+	claimDir := legacyCompactClaimDir(t, fixture.port)
+	if err := os.Mkdir(claimDir, 0o700); err != nil {
+		t.Fatalf("mkdir stale legacy claim: %v", err)
+	}
+	// No process can have this pid: it is above every platform's pid limit.
+	if err := os.WriteFile(filepath.Join(claimDir, "pid"), []byte("99999999\n"), 0o600); err != nil {
+		t.Fatalf("write stale legacy claim pid: %v", err)
+	}
+	out, err := fixture.run(t, "success")
+	if err != nil {
+		t.Fatalf("compact failed on a stale legacy claim: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "another compaction already running") {
+		t.Fatalf("compactor skipped on a stale legacy claim:\n%s", out)
+	}
+	if !strings.Contains(out, "below_threshold=2000") {
+		t.Fatalf("output missing the normal below-threshold pass:\n%s", out)
+	}
+	if _, err := os.Stat(claimDir); !os.IsNotExist(err) {
+		t.Fatalf("stale legacy claim %s must be gone after the run (stat err=%v)", claimDir, err)
+	}
+}
+
+// TestCompactScriptLegacyRootAsOverrideIsOneLock: an override naming the
+// legacy shared root itself, however it is spelled, makes that root the
+// run's own lock root. The run must take the endpoint lock there once, not
+// mistake its own claim for another compactor's and skip.
+func TestCompactScriptLegacyRootAsOverrideIsOneLock(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		lockRoot string
+	}{
+		{name: "exact", lockRoot: legacyCompactLockRoot},
+		{name: "trailing_slash", lockRoot: legacyCompactLockRoot + "/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newCompactScriptFixture(t)
+			requireOwnedLegacyCompactLockRoot(t)
+			out, err := fixture.run(t, "success", "GC_DOLT_COMPACT_LOCK_ROOT="+tc.lockRoot)
+			if err != nil {
+				t.Fatalf("compact failed with the legacy root as its lock root: %v\n%s", err, out)
+			}
+			if strings.Contains(out, "another compaction already running") {
+				t.Fatalf("compactor skipped on its own claim under %s:\n%s", tc.lockRoot, out)
+			}
+			if !strings.Contains(out, "below_threshold=2000") {
+				t.Fatalf("output missing the normal below-threshold pass:\n%s", out)
+			}
+		})
+	}
 }
