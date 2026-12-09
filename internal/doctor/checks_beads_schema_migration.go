@@ -5,6 +5,10 @@ import (
 	"strings"
 )
 
+// bd14SchemaMain is the main schema cursor of the bd 1.4 series (beads
+// v1.4.0); a store past it needs a bd newer than 1.4.
+const bd14SchemaMain = 74
+
 // BeadsSchemaScope is one bd scope's schema verdict, as the gc command probed
 // it.
 type BeadsSchemaScope struct {
@@ -12,16 +16,22 @@ type BeadsSchemaScope struct {
 	Label string
 	// Root is the scope's directory.
 	Root string
-	// State is "current", "pending", "ahead", "unknown" or "not_checked".
+	// State is "current", "pending", "ahead", "unverified" (bd 1.3.x: a
+	// proxied store's schema cursor could not be read), "unknown" or
+	// "not_checked".
 	State string
 	// DBVersion and BinaryVersion are the store's schema and the schema the
 	// city's bd (its workspace pin, else bd on PATH) expects (pending) or
 	// knows up to (ahead).
 	DBVersion     int
 	BinaryVersion int
+	// OpenedByNewerBD is an ahead scope the probed bd could not open at all
+	// (a newer bd has opened it), so neither version is known.
+	OpenedByNewerBD bool
 	// Command is the exact operator command for a pending scope.
 	Command string
-	// Detail is an unclassified failure, or why the scope was not checked.
+	// Detail is an unclassified or unverified failure, or why the scope was
+	// not checked.
 	Detail string
 }
 
@@ -76,13 +86,15 @@ func (c *BeadsSchemaMigrationCheck) Run(_ *CheckContext) *CheckResult {
 		}
 		return r
 	}
-	var pending, ahead, unknown, notChecked, current []BeadsSchemaScope
+	var pending, ahead, unverified, unknown, notChecked, current []BeadsSchemaScope
 	for _, s := range rep.Scopes {
 		switch s.State {
 		case "pending":
 			pending = append(pending, s)
 		case "ahead":
 			ahead = append(ahead, s)
+		case "unverified":
+			unverified = append(unverified, s)
 		case "current":
 			current = append(current, s)
 		case "not_checked":
@@ -100,14 +112,32 @@ func (c *BeadsSchemaMigrationCheck) Run(_ *CheckContext) *CheckResult {
 		r.FixHint = strings.Join(guidanceLines(rep.Guidance), "\n      ")
 	case len(ahead) > 0:
 		r.Status = StatusError
-		r.Message = fmt.Sprintf("beads store %s is at schema v%d, newer than bd %s knows (v%d): the store needs bd >= 1.4",
-			scopeLabels(ahead), ahead[0].DBVersion, rep.BDVersion, ahead[0].BinaryVersion)
+		if ahead[0].OpenedByNewerBD {
+			r.Message = fmt.Sprintf("beads store %s was opened by a newer bd, and bd %s cannot open it: the store needs bd >= 1.4",
+				scopeLabels(ahead), rep.BDVersion)
+		} else {
+			need := "the store needs bd >= 1.4"
+			if ahead[0].DBVersion > bd14SchemaMain {
+				need = fmt.Sprintf("the store needs a newer bd than bd %s", rep.BDVersion)
+			}
+			r.Message = fmt.Sprintf("beads store %s is at schema v%d, newer than bd %s knows (v%d): %s",
+				scopeLabels(ahead), ahead[0].DBVersion, rep.BDVersion, ahead[0].BinaryVersion, need)
+		}
 		r.Details = guidanceLines(rep.Guidance)
 		r.FixHint = strings.Join(guidanceLines(rep.Guidance), "\n      ")
+	case len(unverified) > 0:
+		// bd 1.3.x opens a proxied store a newer bd migrated, so the cursor
+		// read is the only evidence, and gc start refuses without it.
+		r.Status = StatusError
+		r.Message = fmt.Sprintf("bd %s: could not read the schema of %s; bd %s opens a proxied store that a newer bd has migrated without refusing it, so gc start refuses until the read succeeds",
+			rep.BDVersion, scopeLabels(unverified), rep.BDVersion)
+		for _, s := range unverified {
+			r.Details = append(r.Details, fmt.Sprintf("%s: %s", s.Label, s.Detail))
+		}
 	case rep.AheadOnly && len(unknown) == 0:
-		// bd 1.3.x: only a store ahead of it matters. gc start reads every
-		// store that bd 1.3.x checks on open (stopped ones included) before
-		// it starts the city; bd 1.3.x cannot check a proxied store at all.
+		// bd 1.3.x: only a store ahead of it matters, and gc start reads every
+		// store (stopped ones included) before it starts the city, a proxied
+		// one through its schema cursor.
 		r.Status = StatusOK
 		r.Message = fmt.Sprintf("bd %s: no checked beads store is ahead of it", rep.BDVersion)
 		if len(notChecked) > 0 {

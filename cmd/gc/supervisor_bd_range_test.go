@@ -30,7 +30,7 @@ func stubSupervisorBDRange(t *testing.T, version *string) *int {
 	t.Cleanup(func() { bdVersionStat = oldStat })
 	runs := 0
 	old := initRunVersion
-	initRunVersion = func(binary string) (string, error) {
+	initRunVersion = func(binary string, _ ...string) (string, error) {
 		if binary == "bd" {
 			runs++
 			return *version, nil
