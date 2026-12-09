@@ -258,16 +258,18 @@ type BeadsSchemaMigrationPendingPayload struct {
 	// identify the scope.
 	Scope string `json:"scope"`
 	// Command is the operator's migration command for that scope, as gc
-	// start prints it: "cd <scope> && BEADS_DIR=<scope>/.beads bd migrate
-	// schema" for a store bd reaches itself, "cd <city> && gc bd --city <city>
-	// migrate schema" or "cd <city> && gc bd --city <city> --rig <name> migrate
-	// schema" for a store on gc's managed Dolt server, with --force for a
-	// store that syncs with a Dolt remote (run on one clone of that remote
-	// only). When the scope is not identified, the bare per-store verb run
-	// with the city's bd: "bd migrate schema" (or --force), with a pinned
-	// bd's path in place of "bd". That form names no store, so it is not a
-	// command to run as it stands: run from a shell that exports BEADS_DIR,
-	// it acts on the store BEADS_DIR names. gc never runs it.
+	// start prints it: "cd <store dir> && BEADS_DIR=<store dir>/.beads bd
+	// migrate schema" for a store bd reaches itself, "cd <city> && gc bd
+	// --city <city> migrate schema" or "cd <city> && gc bd --city <city>
+	// --rig <name> migrate schema" for a store on gc's managed Dolt server,
+	// with --force for a store that syncs with a Dolt remote (run on one
+	// clone of that remote only). When the scope is not identified, or is
+	// not among the stores gc lists for the city (Scope still names it
+	// then), the bare per-store verb run with the city's bd: "bd migrate
+	// schema" (or --force), with a pinned bd's path in place of "bd". That
+	// form names no store, so it is not a command to run as it stands: run
+	// from a shell that exports BEADS_DIR, it acts on the store BEADS_DIR
+	// names. gc never runs it.
 	Command string `json:"command"`
 }
 

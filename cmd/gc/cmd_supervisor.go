@@ -1897,11 +1897,7 @@ var initFailureBDSeries = func(cityPath string) string {
 // failure that names no listed scope, whether any scope of the city is. A
 // variable so tests choose the topology.
 var initFailureScopeProxied = func(cityPath, msg string) bool {
-	cfg, err := loadCityConfig(cityPath, io.Discard)
-	if err != nil {
-		cfg = nil
-	}
-	scopes := schemaMigrationScopes(cityPath, cfg)
+	scopes := migrationEventScopes(cityPath)
 	if kind, name, ok := migrationEventScopeFromMessage(msg); ok {
 		for _, s := range scopes {
 			if s.Kind == kind && s.Name == name {

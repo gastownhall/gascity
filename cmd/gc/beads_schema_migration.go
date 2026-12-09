@@ -1409,9 +1409,11 @@ func migrationPendingStoreChanged(prevMsg, msg string) bool {
 	return prevKind != kind || prevName != name
 }
 
-// migrationEventScopes lists the city's scopes with their topology for the
-// migration_pending payload. Best-effort: a city config that cannot be loaded
-// still yields the city scope. A variable so tests choose the topology.
+// migrationEventScopes lists the city's scopes with their topology, for the
+// supervisor's readers of the scope an init failure names: the
+// migration_pending payload and initFailureScopeProxied. Best-effort: a city
+// config that cannot be loaded still yields the city scope. A variable so
+// tests choose the topology.
 var migrationEventScopes = func(cityPath string) []schemaProbeScope {
 	cfg, err := loadCityConfig(cityPath, io.Discard)
 	if err != nil {

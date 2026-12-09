@@ -264,8 +264,11 @@ func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer)
 			if err := ensureGCOwnedProxiedScopeSharedServerOff(cityPath, cityPath); err != nil {
 				return err
 			}
+			// The start op opens the city's store (the provider script runs
+			// bd ping) before any init step, so a bd that refuses that store
+			// fails here: name the city, as the init step does.
 			if err := ensureBeadsProvider(cityPath); err != nil {
-				return fmt.Errorf("provider-owned bead store: %w", err)
+				return initCityBeadsError(fmt.Errorf("provider-owned bead store: %w", err))
 			}
 		}
 	} else if !skipLocalDolt {
@@ -303,9 +306,10 @@ func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer)
 	return nil
 }
 
-// initCityBeadsError wraps the city store's init failure in
-// startBeadsLifecycle. The supervisor reads the failing scope back from this
-// text (migrationEventScopeFromMessage).
+// initCityBeadsError wraps a failure of the city store in startBeadsLifecycle:
+// its init, and for a ready provider-owned city the provider's start op. The
+// supervisor reads the failing scope back from this text
+// (migrationEventScopeFromMessage).
 func initCityBeadsError(err error) error {
 	return fmt.Errorf("init city beads: %w", err)
 }
