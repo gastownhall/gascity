@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -615,6 +616,8 @@ func TestResolveWorkerSessionRuntimeFallsBackToStoredCommandWhenTemplateOverride
 		WorkDir:  t.TempDir(),
 	}
 
+	var logBuf bytes.Buffer
+	t.Cleanup(captureLog(t, &logBuf))
 	runtimeCfg, err := srv.resolveWorkerSessionRuntimeWithMetadata(info, "", map[string]string{
 		"template_overrides": `{`,
 	})
@@ -626,6 +629,125 @@ func TestResolveWorkerSessionRuntimeFallsBackToStoredCommandWhenTemplateOverride
 	}
 	if got, want := runtimeCfg.Command, "/bin/echo --stored"; got != want {
 		t.Fatalf("Command = %q, want %q", got, want)
+	}
+	assertOneUnhonoredPinWarning(t, logBuf.String(), info.ID, "parsing template overrides")
+}
+
+// unhonoredPinProbeProvider returns a provider whose closed permission_mode
+// option declares only the default and plan choices.
+func unhonoredPinProbeProvider() config.ProviderSpec {
+	return config.ProviderSpec{
+		Command:   "probe-cli",
+		PathCheck: "true",
+		OptionsSchema: []config.ProviderOption{{
+			Key: "permission_mode",
+			Choices: []config.OptionChoice{
+				{Value: "default", FlagArgs: []string{"--mode", "default"}},
+				{Value: "plan", FlagArgs: []string{"--mode", "plan"}},
+			},
+		}},
+	}
+}
+
+const unhonoredPinWarningMarker = "unhonored template option pin"
+
+// unhonoredPinWarnings returns the captured log lines that carry the fallback
+// diagnostic for sessionID.
+func unhonoredPinWarnings(logText, sessionID string) []string {
+	var lines []string
+	for _, line := range strings.Split(logText, "\n") {
+		if strings.Contains(line, unhonoredPinWarningMarker) && strings.Contains(line, sessionID) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func assertOneUnhonoredPinWarning(t *testing.T, logText, sessionID, wantCause string) {
+	t.Helper()
+	lines := unhonoredPinWarnings(logText, sessionID)
+	if len(lines) != 1 {
+		t.Fatalf("got %d %q warnings for session %s, want 1; log:\n%s", len(lines), unhonoredPinWarningMarker, sessionID, logText)
+	}
+	if !strings.Contains(lines[0], wantCause) {
+		t.Fatalf("warning %q does not contain cause %q", lines[0], wantCause)
+	}
+}
+
+func TestResolveWorkerSessionRuntimeLogsUnhonoredTemplateOptionPin(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		storedCommand     string
+		resumeCommand     string
+		overrides         string
+		wantCommand       string
+		wantResumeCommand string
+		wantCause         string
+	}{
+		{
+			name:          "undeclared closed-option value falls back to stored command",
+			storedCommand: "probe-cli --mode default",
+			overrides:     `{"permission_mode":"bogus"}`,
+			wantCommand:   "probe-cli --mode default",
+			wantCause:     "invalid value for permission_mode: bogus",
+		},
+		{
+			name:          "unknown option key falls back to stored command",
+			storedCommand: "probe-cli --mode default",
+			overrides:     `{"no_such_option":"x"}`,
+			wantCommand:   "probe-cli --mode default",
+			wantCause:     "unknown option",
+		},
+		{
+			name:          "empty stored command falls back to configured command",
+			storedCommand: "",
+			overrides:     `{"permission_mode":"bogus"}`,
+			wantCommand:   "probe-cli",
+			wantCause:     "invalid value for permission_mode: bogus",
+		},
+		{
+			name:              "configured resume command is preserved",
+			storedCommand:     "probe-cli --mode default",
+			resumeCommand:     "probe-cli --resume {{.SessionKey}}",
+			overrides:         `{"permission_mode":"bogus"}`,
+			wantCommand:       "probe-cli --mode default",
+			wantResumeCommand: "probe-cli --resume {{.SessionKey}}",
+			wantCause:         "invalid value for permission_mode: bogus",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newSessionFakeState(t)
+			provider := unhonoredPinProbeProvider()
+			provider.ResumeCommand = tc.resumeCommand
+			fs.cfg.Providers["probe"] = provider
+			srv := New(fs)
+			info := session.Info{
+				ID:       "sess-pin",
+				Template: "probe",
+				Provider: "probe",
+				Command:  tc.storedCommand,
+				WorkDir:  t.TempDir(),
+			}
+
+			var logBuf bytes.Buffer
+			t.Cleanup(captureLog(t, &logBuf))
+			runtimeCfg, err := srv.resolveWorkerSessionRuntimeWithMetadata(info, "", map[string]string{
+				"template_overrides": tc.overrides,
+			})
+			if err != nil {
+				t.Fatalf("resolveWorkerSessionRuntimeWithMetadata: %v", err)
+			}
+			if runtimeCfg == nil {
+				t.Fatal("resolveWorkerSessionRuntimeWithMetadata() = nil")
+			}
+			if got := runtimeCfg.Command; got != tc.wantCommand {
+				t.Fatalf("Command = %q, want %q", got, tc.wantCommand)
+			}
+			if got := runtimeCfg.Resume.ResumeCommand; got != tc.wantResumeCommand {
+				t.Fatalf("Resume.ResumeCommand = %q, want %q", got, tc.wantResumeCommand)
+			}
+			assertOneUnhonoredPinWarning(t, logBuf.String(), info.ID, tc.wantCause)
+		})
 	}
 }
 
