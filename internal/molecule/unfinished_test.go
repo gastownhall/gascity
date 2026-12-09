@@ -224,3 +224,60 @@ func TestRecoverKeyedRootsKeepsHealthyAndFailedRootBehavior(t *testing.T) {
 		}
 	})
 }
+
+// TestRecoverKeyedRootsClosesFencedStragglersUnderClosedRoot (#6179 AC-8): a
+// closed root whose member was left open and fenced gets that member closed as
+// abandoned (a wisp-tier member included), while the root itself, and a
+// closed root with no fenced member, get no write.
+func TestRecoverKeyedRootsClosesFencedStragglersUnderClosedRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		fenceStep  bool
+		wantClosed bool
+	}{
+		{name: "open fenced member", fenceStep: true, wantClosed: true},
+		{name: "no fenced member", fenceStep: false, wantClosed: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newUnfinishedChain(t)
+			var wispID string
+			if tc.fenceStep {
+				beadstest.FenceAsUnfinishedInstantiation(t, c.store, c.stepID)
+				wisp, err := c.store.Create(beads.Bead{Title: "wisp step", Type: "task", Ephemeral: true, Metadata: map[string]string{
+					beadmeta.RootBeadIDMetadataKey: c.rootID,
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				beadstest.FenceAsUnfinishedInstantiation(t, c.store, wisp.ID)
+				wispID = wisp.ID
+			}
+			if err := c.store.Close(c.rootID); err != nil {
+				t.Fatal(err)
+			}
+			rootBefore, stepBefore := c.get(t, c.rootID), c.get(t, c.stepID)
+
+			if err := c.recover(); err != nil {
+				t.Fatalf("RecoverKeyedRoots: %v", err)
+			}
+			if got := c.get(t, c.rootID); !reflect.DeepEqual(got, rootBefore) {
+				t.Fatalf("closed root was written:\n got  %+v\n want %+v", got, rootBefore)
+			}
+			step := c.get(t, c.stepID)
+			if !tc.wantClosed {
+				if !reflect.DeepEqual(step, stepBefore) {
+					t.Fatalf("unfenced member was written:\n got  %+v\n want %+v", step, stepBefore)
+				}
+				return
+			}
+			for _, id := range []string{c.stepID, wispID} {
+				member := c.get(t, id)
+				if member.Status != "closed" ||
+					member.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped ||
+					member.Metadata[beadmeta.FailureReasonMetadataKey] != InstantiationAbandonedReason {
+					t.Fatalf("fenced member %s (ephemeral=%t) = status %q metadata %v, want closed skipped with %s", id, member.Ephemeral, member.Status, member.Metadata, InstantiationAbandonedReason)
+				}
+			}
+		})
+	}
+}
