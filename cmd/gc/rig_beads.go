@@ -46,8 +46,16 @@ func generateRoutesFor(from rigRoute, all []rigRoute) ([]routeEntry, error) {
 // gets a routes.jsonl in its .beads/ directory mapping all known prefixes
 // to relative paths.
 func writeAllRoutes(rigs []rigRoute) error {
-	for _, rig := range rigs {
-		routes, err := generateRoutesFor(rig, rigs)
+	return writeRoutesInto(rigs, rigs)
+}
+
+// writeRoutesInto writes routes.jsonl for every rig in targets, with each
+// file's table computed over all: a rig the lifecycle left unserved gets no
+// routes file, but the scopes that are served still route to it, so its
+// work is reachable the moment its store comes back.
+func writeRoutesInto(targets, all []rigRoute) error {
+	for _, rig := range targets {
+		routes, err := generateRoutesFor(rig, all)
 		if err != nil {
 			return fmt.Errorf("generating routes for %q: %w", rig.Prefix, err)
 		}

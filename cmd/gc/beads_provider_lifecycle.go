@@ -249,9 +249,11 @@ func startBeadsLifecycle(cityPath, _ string, cfg *config.City, stderr io.Writer)
 // binding recorded at boot; city init and normalization hold the city's
 // metadata to it and take the database name from it, never the fallback.
 // Rigs whose init fails anywhere outside the bd schema gap are left
-// unserved; when every city-scope step succeeded, they are returned as a
-// *unservedRigsError after normalization and routes ran. City-scope
-// failures return unchanged and stay fatal.
+// unserved and excluded from normalization and routes, so nothing is
+// written into their scopes; when every city-scope step succeeded, they
+// are returned as a *unservedRigsError after normalization and routes ran
+// for the served scopes. City-scope failures return unchanged and stay
+// fatal.
 func startBeadsLifecycleResolvingCityDatabase(cityPath string, cfg *config.City, stderr io.Writer, bootStore *cityStoreRecord) error {
 	if err := ensureFreshRigProviderOwnership(cityPath, cfg); err != nil {
 		return err
@@ -343,6 +345,7 @@ func startBeadsLifecycleResolvingCityDatabase(cityPath string, cfg *config.City,
 	}
 	suspended := suspendedBeadsScopes(cityPath, cfg)
 	var unserved []unservedRig
+	unservedPaths := make(map[string]bool)
 	for i := range cfg.Rigs {
 		if strings.TrimSpace(cfg.Rigs[i].Path) == "" {
 			continue
@@ -371,16 +374,47 @@ func startBeadsLifecycleResolvingCityDatabase(cityPath string, cfg *config.City,
 			// what the degradation means: boot prints the report, reload
 			// warns and applies.
 			unserved = append(unserved, unservedRig{name: cfg.Rigs[i].Name, err: err})
+			unservedPaths[cfg.Rigs[i].Path] = true
 			continue
 		}
 	}
-	if err := normalizeCanonicalBdScopeFilesResolvingCityDatabase(cityPath, cfg, bootStore, stderr); err != nil {
+	// Normalization materializes canonical metadata for rig scopes, and the
+	// routes write would create an unserved rig's .beads directory (and its
+	// routes file) outright. Neither may land in a scope whose init the
+	// provider refused — the refusal is a data-safety verdict about that
+	// store — so unserved rigs are excluded from both. A rig waiting on a
+	// schema migration keeps its files, as before.
+	normalizedCfg := cfg
+	if len(unserved) > 0 {
+		servedRigs := make([]config.Rig, 0, len(cfg.Rigs))
+		for i := range cfg.Rigs {
+			if !unservedPaths[cfg.Rigs[i].Path] {
+				servedRigs = append(servedRigs, cfg.Rigs[i])
+			}
+		}
+		scoped := *cfg
+		scoped.Rigs = servedRigs
+		normalizedCfg = &scoped
+	}
+	if err := normalizeCanonicalBdScopeFilesResolvingCityDatabase(cityPath, normalizedCfg, bootStore, stderr); err != nil {
 		return err
 	}
-	// Regenerate routes for cross-rig routing.
+	// Regenerate routes for cross-rig routing. Every served scope's routes
+	// table still names the unserved rigs, so their work is reachable the
+	// moment the store comes back, but no routes file is written into an
+	// unserved rig's own scope.
 	if len(cfg.Rigs) > 0 {
 		allRigs := collectRigRoutes(cityPath, cfg)
-		if err := writeAllRoutes(allRigs); err != nil {
+		targets := allRigs
+		if len(unserved) > 0 {
+			targets = make([]rigRoute, 0, len(allRigs))
+			for _, route := range allRigs {
+				if !unservedPaths[route.AbsDir] {
+					targets = append(targets, route)
+				}
+			}
+		}
+		if err := writeRoutesInto(targets, allRigs); err != nil {
 			return fmt.Errorf("writing routes: %w", err)
 		}
 	}
