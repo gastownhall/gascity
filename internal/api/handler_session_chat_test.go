@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -282,18 +283,97 @@ func TestBuildSessionResumeFallsBackToStoredCommandWhenTemplateOverridesInvalid(
 
 	info := createTestSession(t, fs.cityBeadStore, fs.sp, "Chat")
 	info.Template = "myrig/worker"
+	info.Provider = "test-agent"
 	info.Command = "/bin/echo --stored"
 	if err := fs.cityBeadStore.SetMetadata(info.ID, "template_overrides", "{"); err != nil {
 		t.Fatalf("SetMetadata(template_overrides): %v", err)
 	}
 
 	srv := New(fs)
+	var logBuf bytes.Buffer
+	t.Cleanup(captureLog(t, &logBuf))
 	cmd, _, err := srv.buildSessionResume(info)
 	if err != nil {
 		t.Fatalf("buildSessionResume: %v", err)
 	}
 	if got, want := cmd, "/bin/echo --stored"; got != want {
 		t.Fatalf("resume command = %q, want %q", got, want)
+	}
+	assertOneUnhonoredPinWarning(t, logBuf.String(), info.ID, "parsing template overrides")
+}
+
+func TestBuildSessionResumeLogsUnhonoredTemplateOptionPin(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		storedCommand string
+		overrides     string
+		wantCommand   string
+		wantCause     string
+	}{
+		{
+			name:          "undeclared closed-option value falls back to stored command",
+			storedCommand: "probe-cli --mode default",
+			overrides:     `{"permission_mode":"bogus"}`,
+			wantCommand:   "probe-cli --mode default",
+			wantCause:     "invalid value for permission_mode: bogus",
+		},
+		{
+			name:          "unknown option key falls back to stored command",
+			storedCommand: "probe-cli --mode default",
+			overrides:     `{"no_such_option":"x"}`,
+			wantCommand:   "probe-cli --mode default",
+			wantCause:     "unknown option",
+		},
+		{
+			name:          "empty stored command falls back to configured command",
+			storedCommand: "",
+			overrides:     `{"permission_mode":"bogus"}`,
+			wantCommand:   "probe-cli",
+			wantCause:     "invalid value for permission_mode: bogus",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newSessionFakeState(t)
+			fs.cfg.Providers["probe"] = unhonoredPinProbeProvider()
+			mgr := session.NewManagerWithOptions(beadstest.Sessions(fs.cityBeadStore), fs.sp, session.WithCityPath(fs.cityPath))
+			info, err := mgr.CreateSession(context.Background(), session.CreateOptions{
+				Template: "probe", Title: "chat", Command: "probe-cli --mode default",
+				WorkDir: t.TempDir(), Provider: "probe", Hints: runtime.Config{},
+				ExtraMeta: map[string]string{"session_origin": "manual"},
+			})
+			if err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
+			info.Command = tc.storedCommand
+			if err := fs.cityBeadStore.SetMetadata(info.ID, "template_overrides", tc.overrides); err != nil {
+				t.Fatalf("SetMetadata(template_overrides): %v", err)
+			}
+
+			srv := New(fs)
+			metadata := srv.sessionMetadata(info.ID)
+			resolved, _, transport, _ := srv.resolveSessionRuntimeWithMetadata(info, metadata)
+			if resolved == nil {
+				t.Fatal("provider did not resolve")
+			}
+			overrides, err := session.ParseTemplateOverrides(metadata)
+			if err != nil {
+				t.Fatalf("ParseTemplateOverrides: %v", err)
+			}
+			if _, err := config.BuildProviderLaunchCommand(fs.cityPath, resolved, overrides, transport); err == nil {
+				t.Fatal("precondition: BuildProviderLaunchCommand accepted the pin, want a rejection")
+			}
+
+			var logBuf bytes.Buffer
+			t.Cleanup(captureLog(t, &logBuf))
+			cmd, _, err := srv.buildSessionResume(info)
+			if err != nil {
+				t.Fatalf("buildSessionResume: %v", err)
+			}
+			if cmd != tc.wantCommand {
+				t.Fatalf("resume command = %q, want %q", cmd, tc.wantCommand)
+			}
+			assertOneUnhonoredPinWarning(t, logBuf.String(), info.ID, tc.wantCause)
+		})
 	}
 }
 
