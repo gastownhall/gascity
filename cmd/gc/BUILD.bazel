@@ -302,8 +302,10 @@ go_library(
         "cmd_worktree.go",
         "completion.go",
         "completions_lane.go",
+        "compute_awake_backoff.go",
         "compute_awake_bridge.go",
         "compute_awake_set.go",
+        "compute_awake_workflow_root.go",
         "config_drift_episode.go",
         "config_hash.go",
         "config_invocation_memo.go",
@@ -385,6 +387,7 @@ go_library(
         "doctor_storage_split.go",
         "doctor_store_gate.go",
         "doctor_store_preflight.go",
+        "doctor_unreachable_routed_work.go",
         "doctor_v2_checks.go",
         "doctor_v2_demand_migrations.go",
         "doctor_v2_session_migration.go",
@@ -508,6 +511,7 @@ go_library(
         "json_output.go",
         "json_schema.go",
         "jsonl_archive_doctor_check.go",
+        "k8s_informer.go",
         "lane_pacing.go",
         "ledger_feed.go",
         "ledger_feed_doctor.go",
@@ -1180,6 +1184,7 @@ go_test(
         "api_state_rig_path_containment_test.go",
         "api_state_rig_path_symlink_test.go",
         "api_state_rig_rollback_test.go",
+        "api_state_rig_toctou_test.go",
         "api_state_rollout_test.go",
         "api_state_storage_routes_test.go",
         "api_state_test.go",
@@ -1763,6 +1768,7 @@ go_test(
         "doctor_storage_split_test.go",
         "doctor_store_gate_test.go",
         "doctor_store_preflight_test.go",
+        "doctor_unreachable_routed_work_test.go",
         "doctor_v2_checks_test.go",
         "doctor_v2_demand_migrations_test.go",
         "doctor_v2_session_migration_test.go",
@@ -1975,6 +1981,7 @@ go_test(
         "json_runtime_schema_test.go",
         "json_schema_test.go",
         "jsonl_archive_doctor_check_test.go",
+        "k8s_informer_test.go",
         "k8s_session_identity_test.go",
         "kiro_agents_md_staging_drift_test.go",
         "ledger_feed_test.go",
@@ -2182,6 +2189,8 @@ go_test(
         "prompt_missing_template_test.go",
         "prompt_query_topology_pins_test.go",
         "prompt_query_topology_test.go",
+        "prompt_render_error_reconcile_test.go",
+        "prompt_render_error_test.go",
         "prompt_rollout_boundary_test.go",
         "prompt_test.go",
         "provider_factory_census_test.go",
@@ -2392,6 +2401,7 @@ go_test(
         "session_bead_snapshot_test.go",
         "session_bead_snapshot_testhelper_test.go",
         "session_bead_snapshot_wtick_test.go",
+        "session_beads_cleanup_bound_test.go",
         "session_beads_close_atomic_test.go",
         "session_beads_current_claim_clear_test.go",
         "session_beads_handoff_orphan_test.go",
@@ -2597,6 +2607,7 @@ go_test(
         "start_deferral_memo_test.go",
         "start_gate_classification_test.go",
         "start_output_test.go",
+        "startup_delivered_flag_comment_test.go",
         "startup_health_backoff_test.go",
         "startup_health_materialization_test.go",
         "startup_health_reconcile_test.go",
@@ -2829,8 +2840,33 @@ go_test(
     # the shard count. At 15 the unit lane's slowest shard ran 40-67 s after
     # the ~90 s compile-and-link chain; 20 brought it to ~33 s. The
     # integration build's shards ran 15-48 s at 20, above the slowest solo
-    # test (~42 s); 24 brings them under it.
-    shard_count = 24,
+    # test (~42 s); 24 brought them under it.
+    #
+    # ci-speed-review-2026-11-20.md §4's BEP shard durations put 24 shards at
+    # 95 s p50 / 134 s p90 in the unit lane -- still gc_test's own tail, over
+    # bd_cli_contract_{prev,current}'s 58-59 s and gc_sim_exec's 70 s (also
+    # §4). 32 shards is the same proportional step as 15 to 20 above (+33 %
+    # shards for roughly -35 to -50 % off the slowest shard there); applied
+    # here to 24 that estimates about 71 s p50 / 101 s p90 (95 s * 24/32,
+    # 134 s * 24/32: an even-split floor, not a measurement). gc_test stays
+    # the unit lane's slowest target either way.
+    #
+    # The integration build keeps 24: that count feeds
+    # integrationPackagesShards' pinned, farm-guard-sensitive two-wave
+    # exception (scripts/bazel_integration_packages_budget_test.go), and
+    # raising it there would grow the integration-packages lane's tail, not
+    # shrink anything (see that file's integrationPackagesTwoWaveExceptionPinned
+    # comment and gascity #7795's before/after). Widening gc_test's own tail
+    # is a unit-lane-only win, so only the unit build's shard count moves.
+    #
+    # The study's dependency-weight budget (rec. 2b, review §10 item 8 and
+    # §11 item 6) -- fewer of unit's 63 re-executed targets per PR, by
+    # scoping gc_test's own deps -- is out of scope here: this change only
+    # narrows gc_test's existing shard tail.
+    shard_count = select({
+        "//:gotags_integration": 24,
+        "//conditions:default": 32,
+    }),
     deps = [
         "//:gascity",
         "//examples/bd",
