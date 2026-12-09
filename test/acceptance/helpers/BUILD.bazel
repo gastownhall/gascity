@@ -96,7 +96,6 @@ go_test(
         "sentinel_dolt_test.go",
         "supervisor_ready_test.go",
         "testenv_import_test.go",
-        "tool_command_cutoff_red_stub_test.go",
         "tool_command_cutoff_test.go",
         "tool_command_deadline_test.go",
         "tool_home_test.go",

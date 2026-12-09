@@ -42,13 +42,14 @@ func TestToolCommandDeadlinesStayBounded(t *testing.T) {
 		t.Errorf("per-assertion deadline = %s, want it unchanged at 1m0s", acceptanceToolCommandTimeout)
 	}
 	// The killed inits ran 61.04 s at most; the setup deadline must clear that
-	// with room, and stay finite and well inside the 15 min a large bazel test
-	// is allowed, so a hung init still fails its test.
+	// with room, and stay finite and inside the 15 min the large acceptance
+	// targets are allowed, so a hung init still fails its test there. (The
+	// medium helpers_test, 5 min, is the documented exception.)
 	if floor := 2 * time.Minute; acceptanceSetupCommandTimeout < floor {
 		t.Errorf("setup deadline = %s, want at least %s (killed inits ran up to 61.04s)", acceptanceSetupCommandTimeout, floor)
 	}
 	if ceiling := 10 * time.Minute; acceptanceSetupCommandTimeout > ceiling {
-		t.Errorf("setup deadline = %s, want at most %s so a hung init fails inside the test's own timeout", acceptanceSetupCommandTimeout, ceiling)
+		t.Errorf("setup deadline = %s, want at most %s so a hung init fails inside a large acceptance target's own timeout", acceptanceSetupCommandTimeout, ceiling)
 	}
 }
 

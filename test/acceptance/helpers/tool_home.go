@@ -59,7 +59,9 @@ func (e *Env) ToolList() []string {
 
 // ToolCommand is a bounded exec.Command for a bd or dolt the suite runs outside
 // any Env (a version or capability probe): the test process's environment,
-// re-homed under a fresh per-test directory.
+// re-homed under a fresh per-test directory. The command is killed at a
+// deadline: 60 s, or the longer setup deadline when args name an init
+// subcommand (bd init, a one-time setup that a loaded host runs slowly).
 func ToolCommand(t *testing.T, bin string, args ...string) *exec.Cmd {
 	t.Helper()
 	cmd, _ := toolCommand(t, toolCommandTimeout(args...), bin, args...)
