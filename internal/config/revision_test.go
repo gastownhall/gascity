@@ -870,3 +870,45 @@ func TestRevision_EditDuringLoadIsNotStampedWithNewRevision(t *testing.T) {
 		}
 	}
 }
+
+// Binding a declared rig's path in .gc/site.toml changes the effective config
+// (the rig's resolved path), so it must change the revision; otherwise a reload
+// after writing site.toml reports "no config changes" and never runs the rig's
+// bead lifecycle (gastownhall/gascity#9053).
+func TestRevision_ChangesWhenSiteBindingBindsRigPath(t *testing.T) {
+	dir := t.TempDir()
+	cityPath := filepath.Join(dir, "city.toml")
+	rigDir := filepath.Join(dir, "repos", "frontend")
+	if err := os.MkdirAll(rigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "city.toml", `[workspace]
+name = "test"
+
+[[rigs]]
+name = "frontend"
+`)
+
+	cfg, prov, err := LoadWithIncludes(fsys.OSFS{}, cityPath)
+	if err != nil {
+		t.Fatalf("LoadWithIncludes: %v", err)
+	}
+	if len(cfg.Rigs) != 1 || cfg.Rigs[0].Path != "" {
+		t.Fatalf("before binding: rigs = %+v, want one unbound rig", cfg.Rigs)
+	}
+	before := Revision(fsys.OSFS{}, prov, cfg, dir)
+
+	writeFile(t, dir, filepath.Join(".gc", "site.toml"), "[[rig]]\nname = \"frontend\"\npath = \""+rigDir+"\"\n")
+
+	reloadedCfg, reloadedProv, err := LoadWithIncludes(fsys.OSFS{}, cityPath)
+	if err != nil {
+		t.Fatalf("reloading config: %v", err)
+	}
+	if len(reloadedCfg.Rigs) != 1 || reloadedCfg.Rigs[0].Path != rigDir {
+		t.Fatalf("after binding: rigs = %+v, want frontend bound to %q", reloadedCfg.Rigs, rigDir)
+	}
+	after := Revision(fsys.OSFS{}, reloadedProv, reloadedCfg, dir)
+	if after == before {
+		t.Fatalf("revision unchanged (%q) after .gc/site.toml bound rig frontend to %q; reload would skip the rig's bead lifecycle", after, rigDir)
+	}
+}

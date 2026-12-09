@@ -26,7 +26,9 @@ type revisionSnapshot struct {
 //
 // The hash covers the content of all source files listed in Provenance,
 // plus pack directory contents for any rigs with packs (including
-// plural pack lists and city-level packs).
+// plural pack lists and city-level packs), and the machine-local site
+// binding (.gc/site.toml), which the loader overlays onto the effective
+// config (rig paths, workspace identity).
 func Revision(fs fsys.FS, prov *Provenance, cfg *City, cityRoot string) string {
 	h := sha256.New()
 
@@ -47,6 +49,16 @@ func Revision(fs fsys.FS, prov *Provenance, cfg *City, cityRoot string) string {
 		h.Write([]byte{0})    //nolint:errcheck // hash.Write never errors
 		h.Write(data)         //nolint:errcheck // hash.Write never errors
 		h.Write([]byte{0})    //nolint:errcheck // hash.Write never errors
+	}
+
+	// The site binding is an input to the effective config, not a runtime
+	// artifact: a binding written after the load that first saw the rig's
+	// declaration must change the revision, or every later reload reports
+	// "no config changes" and never runs the rig's bead lifecycle
+	// (gastownhall/gascity#9053). A missing file contributes nothing, so
+	// revisions of cities without a site binding do not change.
+	if data, err := fs.ReadFile(SiteBindingPath(cityRoot)); err == nil {
+		writeRevisionBytes(h, "site-binding:"+SiteBindingPath(cityRoot), data)
 	}
 
 	// Hash rig pack directory contents (all pack sources).
