@@ -67,7 +67,18 @@ const (
 	// could clear the key. It names its seat, not the step: a claim released
 	// and taken by another seat is that seat's work, whatever the key still
 	// says, and no dispatch path reads it.
-	AwaitingHumanMetadataKey  = "gc.awaiting_human"
+	AwaitingHumanMetadataKey = "gc.awaiting_human"
+	// BackoffCountMetadataKey, BackoffLastSetMetadataKey and
+	// BackoffUntilMetadataKey are the wake-backoff metadata an external actor
+	// writes on a work bead it is blocked on, out of band (the controller never
+	// writes them): the backoff's streak count, the RFC3339 instant it was last
+	// set (the anchor the controller's external-update invalidation measures
+	// from), and the RFC3339 deadline before which that one bead does not wake
+	// its assignee. The controller only reads them
+	// (applyWakeBackoffMetadata, cmd/gc/compute_awake_backoff.go).
+	BackoffCountMetadataKey   = "gc.backoff_count"
+	BackoffLastSetMetadataKey = "gc.backoff_last_set"
+	BackoffUntilMetadataKey   = "gc.backoff_until"
 	BondMetadataKey           = "gc.bond"
 	BondVarsMetadataKey       = "gc.bond_vars"
 	BoundStepIDMetadataKey    = "gc.bound_step_id"
@@ -219,6 +230,7 @@ const (
 	DrainUnprojectedBlockersMetadataKey  = "gc.drain_unprojected_blockers"
 	DurationMsMetadataKey                = "gc.duration_ms"
 	DynamicFragmentMetadataKey           = "gc.dynamic_fragment"
+	ExcludeClaimantsMetadataKey          = "gc.exclude_claimants"
 	ExclusiveDrainReservationMetadataKey = "gc.exclusive_drain_reservation"
 	ExecutionRigContextMetadataKey       = "gc.execution_rig_context"
 	ExecutionRoutedToMetadataKey         = "gc.execution_routed_to"
@@ -383,6 +395,12 @@ const (
 	// resumed attempt can tell a row it wrote from content the destination
 	// already owned.
 	InfraMigratedFromMetadataKey = "gc.infra_migrated_from"
+	// InfraReversedFromMetadataKey stamps a bead the reverse migration (`gc
+	// storage migrate --to-work` or --to-rigs) copied out of a binding back
+	// into a work or rig store, with the binding and the run, so a resumed
+	// reverse can tell a row it wrote from one the store already held, and
+	// --abort-reverse removes exactly those rows.
+	InfraReversedFromMetadataKey = "gc.infra_reversed_from"
 	// MigratedCrossEdgesMetadataKey records, on a bead, the cross-boundary
 	// edges a writer dropped rather than write across stores: a JSON list of
 	// {dir, type, other, other_status_at_import, payload, action}. No
@@ -393,6 +411,15 @@ const (
 	// blocks literal it removed because only the binding holds <id>; there
 	// the entry, payload included, is the only trace of that edge.
 	MigratedCrossEdgesMetadataKey = "gc.migrated_cross_edges"
+	// MigratedParkedHoldMetadataKey records, on a bead a storage migration
+	// carried into a class binding, the hold bd parked it with in its
+	// source store and the binding cannot record (an undated deferral, or a
+	// status such as blocked, pinned or hooked): a JSON object
+	// {status, defer_until}. The binding holds such a bead with a defer_until
+	// far in the future instead, so it stays out of every ready view, and
+	// the reverse migration (`gc storage migrate --to-work`) restores the
+	// recorded status and defer_until from it.
+	MigratedParkedHoldMetadataKey = "gc.migrated_parked_hold"
 	// TriggerBeadStoreRefMetadataKey records the store ref of the bead named by
 	// TriggerBeadIDMetadataKey. Like that key it is controller demand
 	// bookkeeping and never reaches the session's shell.
@@ -401,6 +428,7 @@ const (
 	WorkBranchMetadataKey          = "gc.work_branch"
 	WorkCommitMetadataKey          = "gc.work_commit"
 	WorkDirMetadataKey             = "gc.work_dir"
+	WorkDirReleasedAtMetadataKey   = "gc.work_dir_released_at"
 	WorkOutcomeMetadataKey         = "gc.work_outcome"
 	WorkVerificationMetadataKey    = "gc.work_verification"
 	WorktreeBaseRefMetadataKey     = "gc.worktree_base_ref"
@@ -421,6 +449,11 @@ const (
 	// through any route, an explicit RoutedToMetadataKey included — see
 	// workflowTopologyIsNonExecutable in cmd/gc (#5900).
 	WorkflowExpandedMetadataKey = "gc.workflow_expanded"
+	// HandoffBeadIDMetadataKey is the optional successor pointer a closer may
+	// stamp alongside WorkOutcomeMetadataKey = "blocked": the bead that now
+	// carries the blocked work. It is read-only information (`gc graph` shows
+	// it next to the blocker); nothing rewires dependents from it.
+	HandoffBeadIDMetadataKey = "gc.handoff_bead_id"
 )
 
 // InitiatorMetadataKey records who launched a piece of work: the key id (kid)
@@ -465,9 +498,19 @@ const OwnerNamespaceMetadataKey = "gc.owner_namespace"
 //     (not a bare "gc.commit") to avoid collision with future commit concepts.
 //   - WorkVerificationMetadataKey ("gc.work_verification") — the verification
 //     record (gate result, "manual", or a link) backing a shipped outcome.
+//   - HandoffBeadIDMetadataKey ("gc.handoff_bead_id") — optional; on a
+//     "blocked" close, the successor bead carrying the work. Never required by
+//     the close gate and never acted on automatically: dependents stay wired to
+//     the blocked bead until an agent re-points them.
 //
 // The set of valid WorkOutcomeMetadataKey values and the "shipped requires a
 // commit on the branch" rule live with the close gate in cmd/gc.
+
+// WorkDirReleasedAtMetadataKey ("gc.work_dir_released_at") is a best-effort
+// RFC3339 timestamp stamped onto a workflow root by workflow-finalize when the
+// workflow's outcome is Pass and the root carries WorkDirMetadataKey. It is a
+// voluntary end-of-use hint for the borrow-veto reaper scan, never
+// authoritative on its own — a write failure here must not abort finalize.
 
 // FormulaVarPrefix is the dynamic key prefix under which formula-supplied
 // variables are written as gc.var.<name>. The suffix is open-world (a
@@ -605,6 +648,9 @@ var KnownMetadataKeys = []string{
 	AttemptLogMetadataKey,
 	AttemptMetadataKey,
 	AwaitingHumanMetadataKey,
+	BackoffCountMetadataKey,
+	BackoffLastSetMetadataKey,
+	BackoffUntilMetadataKey,
 	BondMetadataKey,
 	BondVarsMetadataKey,
 	BoundStepIDMetadataKey,
@@ -668,6 +714,7 @@ var KnownMetadataKeys = []string{
 	DrainUnprojectedBlockersMetadataKey,
 	DurationMsMetadataKey,
 	DynamicFragmentMetadataKey,
+	ExcludeClaimantsMetadataKey,
 	ExclusiveDrainReservationMetadataKey,
 	ExecutionRigContextMetadataKey,
 	ExecutionRoutedToMetadataKey,
@@ -690,6 +737,7 @@ var KnownMetadataKeys = []string{
 	GateTypeMetadataKey,
 	GCExemptMetadataKey,
 	Graphv2RootKeyMetadataKey,
+	HandoffBeadIDMetadataKey,
 	IdempotencyKeyMetadataKey,
 	InitiatorMetadataKey,
 	InputConvoyIDMetadataKey,
@@ -773,12 +821,15 @@ var KnownMetadataKeys = []string{
 	TerminalMetadataKey,
 	TriggerBeadIDMetadataKey,
 	InfraMigratedFromMetadataKey,
+	InfraReversedFromMetadataKey,
 	MigratedCrossEdgesMetadataKey,
+	MigratedParkedHoldMetadataKey,
 	TriggerBeadStoreRefMetadataKey,
 	TruncatedMetadataKey,
 	WorkBranchMetadataKey,
 	WorkCommitMetadataKey,
 	WorkDirMetadataKey,
+	WorkDirReleasedAtMetadataKey,
 	WorkOutcomeMetadataKey,
 	WorkVerificationMetadataKey,
 	WorktreeBaseRefMetadataKey,
