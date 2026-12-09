@@ -282,10 +282,14 @@ migrated, gc refuses to start it too.
   once (#9890, #9897).
 - **A hung `bd version` no longer stalls `gc start`.** gc reads it once per
   run and bd binary, warns once, and treats the bd like an unrecognized one.
-  Each store's schema read has a 30-second deadline (a store past it is
-  reported unknown, not blocking), and `gc start` prints
-  `gc start: checking beads stores...` when the reads take more than 2
-  seconds (#9900).
+  Each store's schema read is stopped at a 60-second deadline, long enough
+  for a stopped store to start. A store whose schema `gc start` could not
+  read, one past the deadline included, does not block the start: it prints
+  a warning naming the store and the failure, and `gc doctor` checks the
+  store once the city is up. The exception is a proxied store under bd
+  1.3.x, whose schema cursor gc must read: `gc start` refuses until it can.
+  `gc start` prints `gc start: checking beads stores...` when the reads take
+  more than 2 seconds (#9900).
 - **Dependencies:** Go 1.26.11, OpenTelemetry v1.47.0,
   `klauspost/compress` v1.20.2, `golang.org/x/net` v0.62.0 and
   `go-jose/v4` v4.1.6 (#9889, #9891).
@@ -352,8 +356,9 @@ migrated, gc refuses to start it too.
   store, but the rest of the dry run still starts the city's stores. Under
   bd 1.4 that counts as running bd 1.4 against the store (see "Staying on
   bd 1.3.x").
-- **A schema read past its 30-second deadline is not killed**; it is still
-  bounded by bd's own read timeout.
+- **A restart of gc's managed Dolt server that a store's schema read began
+  runs to completion before `gc start` goes on**, even past the read's
+  60-second deadline. Its own timeout bounds it at 2 minutes.
 - **`gc bd` rejects flags that only bd 1.4 has.** Its flag table comes from bd
   1.3.2; run `bd` directly for those.
 - **Builds of `main` (edge, `brew install --HEAD`) from 2026-10-07 to

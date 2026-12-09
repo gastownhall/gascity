@@ -695,18 +695,33 @@ func checkHardDependencies(cityPath string) []missingDep {
 	if needsBd {
 		bdBinary = cityBDBinary(cityPath)
 	}
-	// Each `<binary> version` runs at most once per check: bd's verdict also
-	// picks the Dolt floor below.
-	versionLines := map[string]string{}
+	// Each `<binary> version` runs at most once per check, failure included:
+	// bd's verdict also picks the Dolt floor below, and a hung bd must not pay
+	// the probe's retry budget twice. The city's bd goes through
+	// cachedBDVersion, so gc start's store schema probe reuses this read. A bd
+	// whose version cannot be read is allowed, like an unrecognized one, with
+	// one warning per binary.
+	type versionRead struct {
+		line string
+		err  error
+	}
+	versionReads := map[string]versionRead{}
 	readVersion := func(name, binary string) (string, error) {
-		if line, ok := versionLines[binary]; ok {
-			return line, nil
+		if r, ok := versionReads[binary]; ok {
+			return r.line, r.err
 		}
-		line, err := readDepVersionLine(name, binary)
-		if err == nil {
-			versionLines[binary] = line
+		var r versionRead
+		if needsBd && binary == bdBinary {
+			v, err := cachedBDVersion(binary)
+			r = versionRead{line: v.Raw, err: err}
+			if err != nil && bdVersionUnreadableFirstReport(binary) {
+				bdVersionGuardWarn(bdVersionUnreadableMessage(err))
+			}
+		} else {
+			r.line, r.err = readDepVersionLine(name, binary)
 		}
-		return line, err
+		versionReads[binary] = r
+		return r.line, r.err
 	}
 	doltRequiredVersion := doltMinVersion
 	if needsBd {

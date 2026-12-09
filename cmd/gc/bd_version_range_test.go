@@ -85,14 +85,20 @@ func TestBDUnsupportedMessageNamesFoundVersionAndRange(t *testing.T) {
 }
 
 // stubBdRangeDeps makes every dependency present and answers `<bin> version`
-// with the given bd and dolt lines.
+// with the given bd and dolt lines. A name that is already an absolute path (a
+// workspace bd pin) is found as itself, as exec.LookPath finds it.
 func stubBdRangeDeps(t *testing.T, bdLine, doltLine string) {
 	t.Helper()
 	t.Setenv("GC_BEADS", "bd")
 	t.Setenv("BD_BIN", "")
 	t.Setenv(bdVersionGuardEnv, "")
 	oldLookPath := initLookPath
-	initLookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+	initLookPath = func(name string) (string, error) {
+		if filepath.IsAbs(name) {
+			return name, nil
+		}
+		return "/usr/bin/" + name, nil
+	}
 	t.Cleanup(func() { initLookPath = oldLookPath })
 	oldRunVersion := initRunVersion
 	initRunVersion = func(binary string, _ ...string) (string, error) {
@@ -287,8 +293,8 @@ func TestCheckHardDependenciesReadsThePinnedBdVersionAsText(t *testing.T) {
 // refuses gc's `bd version --json=false` as an unknown flag. gc reads such a
 // bd again without the flag: gc start's floor check and the supervisor's
 // range gate still refuse it, as they did before gc passed the flag. A text
-// read that fails any other way is not read again (its error stands, and is
-// never cached).
+// read that fails any other way is not read again (its error stands), and gc
+// start's dependency check runs it once.
 func TestBdVersionReadRetriesABdWithoutRootJSONFlag(t *testing.T) {
 	production := initRunVersion
 	for _, tt := range []struct {
@@ -346,8 +352,8 @@ echo 'bd version 0.20.0 (dev)'
 				if len(missing) != 0 {
 					t.Fatalf("missing = %#v, want none (an unread bd version skips the floor)", missing)
 				}
-				if got := runs(); strings.Join(got, "|") != "version --json=false|version --json=false" {
-					t.Fatalf("bd runs = %q, want only text reads", got)
+				if got := runs(); strings.Join(got, "|") != "version --json=false" {
+					t.Fatalf("bd runs = %q, want one text read", got)
 				}
 			} else {
 				if len(missing) != 1 || missing[0].name != tt.wantMissing {
@@ -483,36 +489,6 @@ func writeBDPinnedCity(t *testing.T) (string, string) {
 		t.Fatal(err)
 	}
 	return cityPath, pinned
-}
-
-func TestCachedBDVersionDoesNotCacheErrors(t *testing.T) {
-	resetBDVersionCache()
-	t.Cleanup(resetBDVersionCache)
-
-	oldLookPath := initLookPath
-	initLookPath = func(string) (string, error) { return "/opt/bin/bd", nil }
-	t.Cleanup(func() { initLookPath = oldLookPath })
-	oldStat := bdVersionStat
-	bdVersionStat = func(string) (os.FileInfo, error) { return fakeBDFileInfo{size: 1}, nil }
-	t.Cleanup(func() { bdVersionStat = oldStat })
-
-	fail := true
-	oldRunVersion := initRunVersion
-	initRunVersion = func(string, ...string) (string, error) {
-		if fail {
-			return "", errors.New("timed out")
-		}
-		return "bd version 1.3.4", nil
-	}
-	t.Cleanup(func() { initRunVersion = oldRunVersion })
-
-	if _, err := cachedBDVersion("bd"); err == nil {
-		t.Fatal("cachedBDVersion error = nil, want the bd version failure")
-	}
-	fail = false
-	if v, err := cachedBDVersion("bd"); err != nil || v.Version != "1.3.4" {
-		t.Fatalf("read after a failure = (%+v, %v), want a fresh 1.3.4", v, err)
-	}
 }
 
 func TestCachedBDVersionReportsMissingBd(t *testing.T) {
@@ -668,6 +644,11 @@ func stubBDPair(t *testing.T, pathLine, pinLine string) *bdPair {
 	t.Setenv(bdVersionGuardEnv, "")
 	resetBDVersionCache()
 	t.Cleanup(resetBDVersionCache)
+	// Both bds are real files, so their fingerprints are real: TestMain's
+	// failing stat would read every version uncached.
+	oldStat := bdVersionStat
+	bdVersionStat = os.Stat
+	t.Cleanup(func() { bdVersionStat = oldStat })
 	oldLookPath := initLookPath
 	initLookPath = func(name string) (string, error) {
 		switch {
@@ -916,5 +897,43 @@ func TestBDRangeChecksJudgeTheCityPinnedBd(t *testing.T) {
 				t.Fatalf("doctor result = %+v, want no error, reporting the pinned bd %s", res, pinVersion)
 			}
 		})
+	}
+}
+
+// gc init installs a city's remote imports only after its dependency gate, and
+// runs the store init after that. A city importing a remote pack that is not
+// installed yet is still refused an out-of-range bd at the gate, before the
+// install and the store init.
+func TestFinalizeInitRefusesOutOfRangeBdBeforeInstallingImports(t *testing.T) {
+	configureIsolatedRuntimeEnv(t)
+	t.Setenv("GC_BEADS", "bd")
+	stubOutOfRangeBdForCommands(t)
+	resetBDVersionCache()
+	t.Cleanup(resetBDVersionCache)
+	cityPath := writeBootstrappedManagedBdCity(t)
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	cityTOML, err := os.ReadFile(tomlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tomlPath, append(cityTOML, uninstalledRemoteImportTOML...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldInstall := ensureInitRemoteImportsInstalled
+	ensureInitRemoteImportsInstalled = func(string) error {
+		t.Error("gc init installed the city's imports: the bd range refusal did not stop it first")
+		return errors.New("imports installed after an out-of-range bd")
+	}
+	t.Cleanup(func() { ensureInitRemoteImportsInstalled = oldInstall })
+
+	var stdout, stderr bytes.Buffer
+	if code := finalizeInit(cityPath, &stdout, &stderr, initFinalizeOptions{commandName: "gc init", noStart: true, skipProviderReadiness: true}); code != 1 {
+		t.Fatalf("finalizeInit = %d, want 1; stderr=%q", code, stderr.String())
+	}
+	text := stderr.String()
+	for _, want := range []string{"gc init: missing required dependencies:", wantBd150RefusalLine} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("stderr missing %q:\n%s", want, text)
+		}
 	}
 }

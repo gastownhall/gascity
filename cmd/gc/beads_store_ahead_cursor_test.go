@@ -27,7 +27,7 @@ func stubSchemaProbeOutputs(t *testing.T, outs map[string]map[string]string, err
 	t.Helper()
 	census := &probeCensus{}
 	old := schemaProbeRunner
-	schemaProbeRunner = func(_ string, _ *config.City, _ schemaProbeScope, noRecovery bool) beads.CommandRunner {
+	schemaProbeRunner = func(_ context.Context, _ string, _ *config.City, _ schemaProbeScope, noRecovery bool) beads.CommandRunner {
 		return func(dir, name string, args ...string) ([]byte, error) {
 			census.record(dir, name, args, noRecovery)
 			if e, ok := errs[dir]; ok {

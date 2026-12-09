@@ -616,7 +616,8 @@ func doStartWithNameOverrideJSON(args []string, controllerMode bool, stdout, std
 	// or embedded store that bd 1.4 migrated; gc never migrates a store, so it
 	// refuses the start and prints the operator's steps. The probe reads the
 	// stores only under the controller lock, which it releases before
-	// registration; a start that cannot take the lock reads none.
+	// registration once every read has ended (a read past its deadline is
+	// stopped); a start that cannot take the lock reads none.
 	if refuseSupervisorStartForPendingMigration(cityPath, stderr) {
 		return 1
 	}

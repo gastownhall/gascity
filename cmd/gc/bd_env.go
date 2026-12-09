@@ -31,15 +31,22 @@ const defaultManagedDoltHost = "127.0.0.1"
 // Env is rebuilt on each call so GC_DOLT_PORT reflects the current managed
 // dolt port (which can change across city restarts).
 func bdCommandRunnerForCity(cityPath string) beads.CommandRunner {
+	return bdCommandRunnerForCityContext(context.Background(), cityPath)
+}
+
+// bdCommandRunnerForCityContext is bdCommandRunnerForCity bound to ctx: env
+// resolution and each bd command end with ctx, and once ctx has ended no
+// managed-Dolt recovery or retry starts (bdCommandRunnerWithManagedRetryErrContext).
+func bdCommandRunnerForCityContext(ctx context.Context, cityPath string) beads.CommandRunner {
 	completeBinding, err := scopeHasCompleteStorageBinding(scopeMetadataJSONPath(cityPath))
 	if err != nil {
 		return func(_, _ string, _ ...string) ([]byte, error) { return nil, err }
 	}
 	if completeBinding {
-		return bdContextCommandRunnerForCity(cityPath)
+		return bdContextCommandRunnerForCity(ctx, cityPath)
 	}
-	return bdCommandRunnerWithManagedRetryErr(cityPath, func(dir string) (map[string]string, error) {
-		env, err := bdRuntimeEnvWithError(cityPath)
+	return bdCommandRunnerWithManagedRetryErrContext(ctx, cityPath, func(dir string) (map[string]string, error) {
+		env, err := bdRuntimeEnvWithErrorRecoveryContext(ctx, cityPath, true)
 		env["BEADS_DIR"] = filepath.Join(dir, ".beads")
 		return env, err
 	})
@@ -47,7 +54,8 @@ func bdCommandRunnerForCity(cityPath string) beads.CommandRunner {
 
 // bdContextCommandRunnerForCity delegates complete external bindings to the
 // workspace-pinned bd without projecting or recovering a managed backend.
-func bdContextCommandRunnerForCity(cityPath string) beads.CommandRunner {
+// Each bd command it runs ends with ctx (beadsCommandRunnerForHostedCityContext).
+func bdContextCommandRunnerForCity(ctx context.Context, cityPath string) beads.CommandRunner {
 	return func(dir, name string, args ...string) ([]byte, error) {
 		env := cityRuntimeEnvMapForCity(cityPath)
 		if err := pinBdGCEnvironment(env); err != nil {
@@ -80,7 +88,7 @@ func bdContextCommandRunnerForCity(cityPath string) beads.CommandRunner {
 		if err := applyHostedBeadsCredentialEnv(env, cityPath); err != nil {
 			return nil, err
 		}
-		runner, err := beadsCommandRunnerForHostedCity(cityPath, env)
+		runner, err := beadsCommandRunnerForHostedCityContext(ctx, cityPath, env)
 		if err != nil {
 			return nil, err
 		}
@@ -202,7 +210,16 @@ func workspaceBdSelection(cityPath string) (bdSelection, error) {
 	if err != nil {
 		return bdSelection{}, err
 	}
-	env := expandEnvMap(cfg.Workspace.Env)
+	return workspaceBdSelectionFromEnv(cfg.Workspace.Env)
+}
+
+// workspaceBdSelectionFromEnv is workspaceBdSelection's decision on a city's
+// [workspace.env] table: workspace.env BD_BIN, else workspace.env PATH, else
+// an inherited BD_BIN. cityBDBinary reads that table from the root city.toml
+// alone and decides it here too, so the bd range checks judge the bd this
+// selection hands to every store command.
+func workspaceBdSelectionFromEnv(workspaceEnv map[string]string) (bdSelection, error) {
+	env := expandEnvMap(workspaceEnv)
 	if raw := strings.TrimSpace(env["BD_BIN"]); raw != "" {
 		if !filepath.IsAbs(raw) {
 			return bdSelection{}, fmt.Errorf("workspace.env BD_BIN must be an absolute executable path")
@@ -577,8 +594,14 @@ func readScopeIssuePrefix(scopeRoot string) string {
 }
 
 func bdCommandRunnerForRig(cityPath string, cfg *config.City, rigDir string) beads.CommandRunner {
-	return bdCommandRunnerWithManagedRetryErr(cityPath, func(_ string) (map[string]string, error) {
-		return bdRuntimeEnvForRigWithError(cityPath, cfg, rigDir)
+	return bdCommandRunnerForRigContext(context.Background(), cityPath, cfg, rigDir)
+}
+
+// bdCommandRunnerForRigContext is bdCommandRunnerForRig bound to ctx, as
+// bdCommandRunnerForCityContext is for the city.
+func bdCommandRunnerForRigContext(ctx context.Context, cityPath string, cfg *config.City, rigDir string) beads.CommandRunner {
+	return bdCommandRunnerWithManagedRetryErrContext(ctx, cityPath, func(_ string) (map[string]string, error) {
+		return bdRuntimeEnvForRigWithErrorRecoveryContext(ctx, cityPath, cfg, rigDir, true)
 	})
 }
 
@@ -768,6 +791,25 @@ func beadsCommandRunnerForHostedCity(cityPath string, env map[string]string) (be
 		return beadsExecCommandRunnerWithEnvWithoutAmbientBeads(env), nil
 	}
 	return beadsExecCommandRunnerWithEnv(env), nil
+}
+
+// beadsCommandRunnerForHostedCityContext is beadsCommandRunnerForHostedCity
+// with each command bound to ctx: the command is killed when ctx ends, or at
+// its own bd timeout if that comes first. A ctx that can never be canceled
+// (Done is nil) binds nothing, so it gets beadsCommandRunnerForHostedCity's
+// runner.
+func beadsCommandRunnerForHostedCityContext(ctx context.Context, cityPath string, env map[string]string) (beads.CommandRunner, error) {
+	if ctx.Done() == nil {
+		return beadsCommandRunnerForHostedCity(cityPath, env)
+	}
+	selected, err := citySelectsHostedBeadsCredentialProvider(cityPath)
+	if err != nil {
+		return nil, err
+	}
+	if selected {
+		return beadsExecCommandRunnerWithEnvContextWithoutAmbientBeads(ctx, env), nil
+	}
+	return beadsExecCommandRunnerWithEnvContext(ctx, env), nil
 }
 
 // withholdAmbientHostedBeadsEnv pins every ambient BEADS_* key absent from an
@@ -1240,10 +1282,12 @@ func appendBdContributorRoutingOptOutEnvKeys(keys []string) []string {
 }
 
 var (
-	beadsExecCommandRunnerWithEnv                    = beads.ExecCommandRunnerWithEnv
-	beadsExecCommandRunnerWithEnvWithoutAmbientBeads = beads.ExecCommandRunnerWithEnvWithoutAmbientBeads
-	processEnvSnapshotExcludingNativeDoltOpen        = beads.ProcessEnvSnapshotExcludingNativeDoltOpen
-	ambientNativeDoltOpenEnv                         = beads.AmbientNativeDoltOpenEnv
+	beadsExecCommandRunnerWithEnv                           = beads.ExecCommandRunnerWithEnv
+	beadsExecCommandRunnerWithEnvWithoutAmbientBeads        = beads.ExecCommandRunnerWithEnvWithoutAmbientBeads
+	beadsExecCommandRunnerWithEnvContext                    = beads.ExecCommandRunnerWithEnvContext
+	beadsExecCommandRunnerWithEnvContextWithoutAmbientBeads = beads.ExecCommandRunnerWithEnvContextWithoutAmbientBeads
+	processEnvSnapshotExcludingNativeDoltOpen               = beads.ProcessEnvSnapshotExcludingNativeDoltOpen
+	ambientNativeDoltOpenEnv                                = beads.AmbientNativeDoltOpenEnv
 )
 
 var recoverManagedBDCommand = func(cityPath string) error {
@@ -1710,6 +1754,16 @@ func bdCommandRunnerWithManagedRetry(cityPath string, envFn func(dir string) map
 }
 
 func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) (map[string]string, error)) beads.CommandRunner {
+	return bdCommandRunnerWithManagedRetryErrContext(context.Background(), cityPath, envFn)
+}
+
+// bdCommandRunnerWithManagedRetryErrContext is bdCommandRunnerWithManagedRetryErr
+// bound to ctx. Each bd attempt is killed when ctx ends
+// (beadsCommandRunnerForHostedCityContext), and once ctx has ended the runner
+// starts no managed-Dolt recovery and no retry: it returns the first attempt's
+// result. A recovery already under way when ctx ends runs to its own timeout,
+// and no retry follows it. envFn binds its own env resolution to ctx.
+func bdCommandRunnerWithManagedRetryErrContext(ctx context.Context, cityPath string, envFn func(dir string) (map[string]string, error)) beads.CommandRunner {
 	return func(dir, name string, args ...string) ([]byte, error) {
 		env, envErr := envFn(dir)
 		if envErr != nil {
@@ -1721,12 +1775,12 @@ func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) 
 		// Legacy managed path: best effort. See pinBdGCEnvironmentBestEffort.
 		pinBdGCEnvironmentBestEffort(env)
 		ensureProjectedDoltEnvExplicit(env)
-		runner, runnerErr := beadsCommandRunnerForHostedCity(cityPath, env)
+		runner, runnerErr := beadsCommandRunnerForHostedCityContext(ctx, cityPath, env)
 		if runnerErr != nil {
 			return nil, runnerErr
 		}
 		out, err := runner(dir, name, args...)
-		if name != "bd" {
+		if name != "bd" || ctx.Err() != nil {
 			return out, err
 		}
 		if !bdTransportRetryableError(cityPath, dir, env, err) {
@@ -1738,6 +1792,9 @@ func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) 
 			}
 		}
 		bdCommandRetrySleep(bdCommandRetryBaseDelay)
+		if ctx.Err() != nil {
+			return out, err
+		}
 		retryEnv, retryEnvErr := envFn(dir)
 		if retryEnvErr != nil {
 			return nil, retryEnvErr
@@ -1747,7 +1804,7 @@ func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) 
 		}
 		pinBdGCEnvironmentBestEffort(retryEnv)
 		ensureProjectedDoltEnvExplicit(retryEnv)
-		retryRunner, runnerErr := beadsCommandRunnerForHostedCity(cityPath, retryEnv)
+		retryRunner, runnerErr := beadsCommandRunnerForHostedCityContext(ctx, cityPath, retryEnv)
 		if runnerErr != nil {
 			return nil, runnerErr
 		}
