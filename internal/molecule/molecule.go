@@ -862,6 +862,11 @@ func attachStepRefs(step formula.RecipeStep) []string {
 // Dependencies are wired after all beads exist. On partial failure,
 // already-created beads are marked with "molecule_failed" metadata
 // for cleanup.
+//
+// A graph workflow stays fenced until it is wired, then is activated root
+// first. When a recovery pass retired the root before that activation (see
+// RecoverKeyedRoots), Instantiate activates nothing, closes the other beads
+// it created and returns an error wrapping ErrInstantiationRetired.
 func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formula.Recipe, opts Options) (*Result, error) {
 	if recipe == nil {
 		return nil, fmt.Errorf("recipe is nil")
@@ -1142,7 +1147,19 @@ func Instantiate(ctx context.Context, store beads.MoleculeTarget, recipe *formul
 	}
 
 	if fenceGraphWorkflow {
-		for _, step := range recipe.Steps {
+		// The root goes first, and clearing its fence claims the chain
+		// against a recovery pass that would retire it as abandoned
+		// (RecoverKeyedRoots). A creator that loses the root activates
+		// nothing; createdIDs[0] is the root.
+		rootStepID := recipe.Steps[0].ID
+		if err := activateFencedRoot(store, idMapping[rootStepID]); err != nil {
+			err = fmt.Errorf("activating graph step %q: %w", rootStepID, err)
+			if errors.Is(err, ErrInstantiationRetired) {
+				return nil, closeRetiredInstantiation(store, createdIDs[1:], err)
+			}
+			return nil, failInstantiation(markFailed(store, createdIDs), err)
+		}
+		for _, step := range recipe.Steps[1:] {
 			beadID := idMapping[step.ID]
 			if beadID == "" {
 				continue
@@ -1542,7 +1559,7 @@ func deferBeadRouting(b *beads.Bead) {
 
 func fenceGraphWorkflowBead(b *beads.Bead) {
 	ensureBeadMetadata(b)
-	b.Metadata[InstantiatingMetadataKey] = "true"
+	b.Metadata[InstantiatingMetadataKey] = instantiationFenced
 	deferBeadRouting(b)
 }
 

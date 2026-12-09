@@ -1,6 +1,7 @@
 package molecule
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -14,6 +15,27 @@ import (
 // stamped on a chain whose instantiation was abandoned before activation.
 const InstantiationAbandonedReason = "instantiation_abandoned"
 
+// The gc.instantiating values a chain's root moves through. Instantiate
+// fences every bead it creates with instantiationFenced, and clears the
+// root's fence from instantiationFenced as the last write of the root's
+// activation, before it activates any other bead. A recovery pass that
+// retires the chain first moves the root's fence from instantiationFenced to
+// instantiationAbandoned. Whichever of the two moves the fence first owns the
+// chain. Every reader treats any non-empty value as fenced.
+const (
+	instantiationFenced    = "true"
+	instantiationAbandoned = "abandoned"
+)
+
+// ErrInstantiationRetired reports that Instantiate stopped before activating
+// any bead of a chain because its root no longer held the instantiation
+// fence: a recovery pass in another lock domain retired the root as
+// abandoned, or the root was closed or failed, while the chain was still being
+// created. Like a lost compare-and-set it is contention, not a broken recipe:
+// a retry finds the root settled and adopts or mints the chain the same-key
+// lookup then selects.
+var ErrInstantiationRetired = errors.New("instantiation retired before activation")
+
 // UnfinishedInstantiation describes a workflow chain that Instantiate fenced
 // but never finished activating, and that no abort marked molecule_failed:
 // the state a client killed mid-instantiation leaves behind.
@@ -21,9 +43,11 @@ type UnfinishedInstantiation struct {
 	// RootID is the chain's root bead.
 	RootID string
 	// RootFenced reports whether the root itself still carries the fence.
-	// Instantiate activates the root first, and only after every create,
-	// wire and parked-assignee write has completed, so an unfenced root means
-	// the rest of the chain can be resumed by replaying activation.
+	// Instantiate activates the root first, only after every create, wire
+	// and parked-assignee write has completed, and clears the root's fence
+	// only after restoring the root's own type, assignee and routing, so an
+	// unfenced root means the rest of the chain can be resumed by replaying
+	// activation.
 	RootFenced bool
 	// FencedBeadIDs lists the root's own fenced members, sorted. It excludes
 	// the root.
@@ -77,12 +101,20 @@ func FindUnfinishedInstantiation(store beads.MoleculeTarget, root beads.Bead) (*
 // The caller's opts select the tier the roots are listed from;
 // beads.IncludeClosed is always added.
 //
-// Retiring a fenced root is safe only when no live creator can still be
-// writing it. Every caller holds the per-key lock that also serializes
-// Instantiate for that key (a host-wide file lock for sling and cook, a
-// process-local key lock for the single controller that mints drain item
-// roots), so a fenced root observed under that lock belongs to a creator that
-// has exited.
+// A fenced root can still belong to a live creator, because the caller's lock
+// does not exclude every same-key creator: the sling and cook key locks are
+// files on the local host, drain's key lock is local to the process, and the
+// sling --force snapshot recovers under the source bead's lock before it takes
+// the key lock. So the root's fence, not the lock, decides who owns the chain.
+// The retire claims the fence from "true" to "abandoned" before it writes
+// anything else, and Instantiate clears it from "true" before it activates
+// any other bead; both moves are compare-and-sets where the store offers one,
+// so exactly one side wins. A creator that loses activates nothing, closes
+// what it created and returns ErrInstantiationRetired. A retire that loses
+// settles the root again from a fresh read: its creator has since activated
+// it, so the chain is resumed, or failed it, so its subtree is closed. On a
+// store without a compare-and-set each move is a read, a check and a write,
+// which narrows the race to that read and write.
 func RecoverKeyedRoots(store beads.MoleculeTarget, key, value string, opts ...beads.QueryOpt) error {
 	listOpts := append(slices.Clone(opts), beads.IncludeClosed)
 	roots, err := sourceworkflow.KeyedRoots(store, key, value, listOpts...)
@@ -133,7 +165,18 @@ func resumeInstantiation(store beads.MoleculeTarget, unfinished *UnfinishedInsta
 	return nil
 }
 
+// retireAbandonedInstantiation claims the root's fence for the retire before
+// it writes anything else, so a creator still writing the chain from another
+// lock domain either finds the root retired before activating anything, or
+// has already activated the root and the claim is lost.
 func retireAbandonedInstantiation(store beads.MoleculeTarget, unfinished *UnfinishedInstantiation) error {
+	outcome, err := moveInstantiationFence(store, unfinished.RootID, instantiationFenced, instantiationAbandoned)
+	if err != nil {
+		return fmt.Errorf("claiming the abandoned root: %w", err)
+	}
+	if outcome == beads.MetadataCASConflict {
+		return resettleContestedRoot(store, unfinished.RootID)
+	}
 	if err := store.SetMetadataBatch(unfinished.RootID, map[string]string{
 		beadmeta.MoleculeFailedMetadataKey: "true",
 		beadmeta.FailureReasonMetadataKey:  InstantiationAbandonedReason,
@@ -144,6 +187,128 @@ func retireAbandonedInstantiation(store beads.MoleculeTarget, unfinished *Unfini
 		return fmt.Errorf("closing abandoned instantiation subtree: %w", err)
 	}
 	return closeFencedStragglers(store, unfinished.FencedBeadIDs)
+}
+
+// resettleContestedRoot settles a root whose retirement claim was lost
+// because its creator moved the fence after the root was listed: it activated
+// the root, so the chain is resumed, or failed it, so its subtree is closed.
+// The root is read again and settled from that read. A root still fenced
+// there is refused rather than retired.
+func resettleContestedRoot(store beads.MoleculeTarget, rootID string) error {
+	root, err := store.Get(rootID)
+	if err != nil {
+		return fmt.Errorf("re-reading the root after losing its retirement claim: %w", err)
+	}
+	if isInstantiationFenced(root) {
+		return fmt.Errorf("root is still fenced with %s=%q after losing its retirement claim", InstantiatingMetadataKey, root.Metadata[InstantiatingMetadataKey])
+	}
+	return recoverKeyedRoot(store, root)
+}
+
+// activateFencedRoot activates the root of a chain Instantiate created and
+// fenced, and claims the chain as it does. It reads the root again, restores
+// the root's deferred type, assignee and routing, and then clears the root's
+// fence by moving it from instantiationFenced. Instantiate activates no other
+// bead before this returns, so a recovery pass that retires the root first
+// leaves the whole chain unactivated. A root that is closed, molecule_failed
+// or fenced with any other value at that read, or whose fence another writer
+// moved before the clear, was retired before activation: the result wraps
+// ErrInstantiationRetired.
+//
+// A store with no metadata compare-and-set gets the activation it always
+// had, one update that also clears the fence, behind the re-read: the read is
+// its only guard.
+func activateFencedRoot(store beads.MoleculeTarget, rootID string) error {
+	root, err := store.Get(rootID)
+	if err != nil {
+		return err
+	}
+	if root.Status == "closed" ||
+		root.Metadata[beadmeta.MoleculeFailedMetadataKey] == "true" ||
+		root.Metadata[InstantiatingMetadataKey] != instantiationFenced {
+		return fmt.Errorf("root %s is %s with %s=%q and %s=%q: %w", rootID, root.Status,
+			InstantiatingMetadataKey, root.Metadata[InstantiatingMetadataKey],
+			beadmeta.MoleculeFailedMetadataKey, root.Metadata[beadmeta.MoleculeFailedMetadataKey],
+			ErrInstantiationRetired)
+	}
+	update := deferredRoutingActivationUpdate(root)
+	if _, ok := beads.As[beads.MetadataCASWriter](store); !ok {
+		return store.Update(rootID, update)
+	}
+	delete(update.Metadata, InstantiatingMetadataKey)
+	if update.Assignee != nil || update.Type != nil || len(update.Metadata) > 0 {
+		if err := store.Update(rootID, update); err != nil {
+			return err
+		}
+	}
+	outcome, err := moveInstantiationFence(store, rootID, instantiationFenced, "")
+	if err != nil {
+		return fmt.Errorf("clearing the instantiation fence of root %s: %w", rootID, err)
+	}
+	if outcome != beads.MetadataCASSwapped {
+		return fmt.Errorf("root %s: another writer moved its instantiation fence off %q before activation: %w", rootID, instantiationFenced, ErrInstantiationRetired)
+	}
+	return nil
+}
+
+// closeRetiredInstantiation closes the beads other than the root that a
+// creator made before it found its root retired. They are still fenced, so
+// they are hidden, and closing them now spares them a wait for a later
+// same-key pass; the root is left to the retire that claimed it. It returns
+// cause, joined with the close failure when there is one: a bead the close
+// leaves open stays fenced, and a later same-key pass closes it.
+func closeRetiredInstantiation(store beads.MoleculeTarget, ids []string, cause error) error {
+	if err := closeFencedStragglers(store, ids); err != nil {
+		return errors.Join(cause, err)
+	}
+	return cause
+}
+
+// moveInstantiationFence moves the gc.instantiating fence of id from one value
+// to another. It uses the store's metadata compare-and-set when the store
+// has one, so of two writers moving the same fence exactly one swaps it; on a
+// store without one, or one whose conditional writes are off, it reads,
+// checks and writes, which narrows the race to that read and write. The
+// outcome is beads.MetadataCASSwapped when this call moved the fence,
+// beads.MetadataCASAlreadyNext when the fence already held to, and
+// beads.MetadataCASConflict when it held any other value.
+func moveInstantiationFence(store beads.MoleculeTarget, id, from, to string) (beads.MetadataCASOutcome, error) {
+	if writer, ok := beads.As[beads.MetadataCASWriter](store); ok {
+		swapped, err := writer.CompareAndSetMetadataKey(id, InstantiatingMetadataKey, from, to)
+		switch {
+		case err == nil && swapped:
+			return beads.MetadataCASSwapped, nil
+		case err == nil:
+			b, err := store.Get(id)
+			if err != nil {
+				return "", fmt.Errorf("re-reading %s after its fence compare-and-set lost: %w", id, err)
+			}
+			if b.Metadata[InstantiatingMetadataKey] == to {
+				return beads.MetadataCASAlreadyNext, nil
+			}
+			return beads.MetadataCASConflict, nil
+		case !beads.IsConditionalWriteUnsupported(err):
+			return "", err
+		default:
+			// Conditional writes are off on this store instance: read, check
+			// and write below.
+		}
+	}
+	b, err := store.Get(id)
+	if err != nil {
+		return "", err
+	}
+	switch b.Metadata[InstantiatingMetadataKey] {
+	case to:
+		return beads.MetadataCASAlreadyNext, nil
+	case from:
+		if err := store.SetMetadata(id, InstantiatingMetadataKey, to); err != nil {
+			return "", err
+		}
+		return beads.MetadataCASSwapped, nil
+	default:
+		return beads.MetadataCASConflict, nil
+	}
 }
 
 // closeStragglersUnderClosedRoot closes the open members of a closed root that
