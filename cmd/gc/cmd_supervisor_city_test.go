@@ -608,6 +608,42 @@ func TestRegisterCityWithSupervisorReloadTimeoutWaitsEvenWhenSupervisorGone(t *t
 	assertRegistryRetainsCity(t, cityPath)
 }
 
+func TestRegisterCityWithSupervisorNonTimeoutReloadFailureStillRetries(t *testing.T) {
+	cityPath := writeReloadOutcomeTestCity(t, "")
+
+	ensures, reloads := 0, 0
+	withSupervisorTestHooks(
+		t,
+		func(_, _ io.Writer) int {
+			ensures++
+			return 0
+		},
+		fakeReloadPrinting(&reloads, supervisorReloadNotRespondingLine),
+		func() int { return 0 },
+		func(string) (bool, string, bool) { return false, "", true },
+		20*time.Millisecond,
+		time.Millisecond,
+	)
+
+	var stdout, stderr bytes.Buffer
+	code := registerCityWithSupervisor(cityPath, &stdout, &stderr, "gc register", false)
+	if code != 1 {
+		t.Fatalf("registerCityWithSupervisor code = %d, want 1\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"reconcile failed", "keeping registration"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("stderr = %q, want %q", stderr.String(), want)
+		}
+	}
+	if reloads != 2 {
+		t.Fatalf("reloadSupervisorHook called %d times, want 2", reloads)
+	}
+	if ensures != 2 {
+		t.Fatalf("ensureSupervisorRunningHook called %d times, want 2", ensures)
+	}
+	assertRegistryRetainsCity(t, cityPath)
+}
+
 func TestRegisterCityWithSupervisorFailsFastWhenSupervisorStopsDuringWait(t *testing.T) {
 	gcHome := t.TempDir()
 	t.Setenv("GC_HOME", gcHome)
