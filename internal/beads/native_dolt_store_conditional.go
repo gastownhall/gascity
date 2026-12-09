@@ -98,6 +98,20 @@ func (s *NativeDoltStore) probeConditionalWriteCapability() (bool, string) {
 	return true, "native beads backend exposes row-version checked writes and transactions"
 }
 
+// conditionalWritesStoreOpen answers the conditional-writes seam for a store
+// that stood down or closed before it probes capability: such a store is not
+// incapable, and judging it so would fire the once-latched degrade event under
+// auto and the typed refusal under require. It returns the error every
+// operation on the store returns.
+func (s *NativeDoltStore) conditionalWritesStoreOpen() error {
+	_, release, err := s.acquireStorage()
+	if err != nil {
+		return err
+	}
+	release()
+	return nil
+}
+
 // UpdateIfMatch applies row-backed opts only while id still has
 // expectedRevision.
 func (s *NativeDoltStore) UpdateIfMatch(id string, expectedRevision int64, opts UpdateOpts) error {

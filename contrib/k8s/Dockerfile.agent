@@ -17,7 +17,7 @@
 # Local build-layer image produced by Dockerfile.base, not a registry pull.
 ARG BASE_IMAGE=gc-agent-base:latest
 
-FROM golang:1.26.10-bookworm@sha256:ee3901c61e423732605a51f1b8157c849ec01194ea0a274213b5202b2c11e7bf AS bd-builder
+FROM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS bd-builder
 
 # BD_VERSION here is the version the source at BD_SOURCE_REF declares, i.e.
 # deps.env BD_CURRENT_VERSION -- not deps.env BD_VERSION, which is the published
@@ -30,7 +30,7 @@ ARG BD_BUILD=9b65b9e198a
 ARG BD_BRANCH=HEAD
 ARG GRPC_VERSION=1.83.2
 ARG THRIFT_VERSION=0.24.0
-ARG XNET_VERSION=0.60.0
+ARG XNET_VERSION=0.62.0
 
 # Rebuild the exact released source with its production CGO/pure-Go-regex
 # configuration and release identity. GRPC_VERSION, THRIFT_VERSION and

@@ -536,6 +536,20 @@ func readCursorsOver(ctx context.Context, connector driver.Connector) (Cursors, 
 	if err := conn.PingContext(ctx); err != nil {
 		return cursors, err
 	}
+	return ReadCursorsOverConn(ctx, conn)
+}
+
+// ReadCursorsOverConn reads both schema cursors over one already-open
+// connection, with the probe's own queries and existence-probe ordering. It is
+// exported for the native-store preflight's schema_compat reader, which reads
+// a direct/server scope's cursors over gc's pooled handle; it opens and closes
+// nothing, so the connection's lifecycle stays the caller's.
+//
+// Never call it on a connection to a bd proxy's data port: a bd 1.4 proxy
+// accepts only its BDPROXY1 handshake there.
+func ReadCursorsOverConn(ctx context.Context, conn *sql.Conn) (Cursors, error) {
+	var cursors Cursors
+	var err error
 	if cursors.Main, err = readCursor(ctx, conn, cursorTableMain, mainCursorQuery); err != nil {
 		return cursors, err
 	}
@@ -543,6 +557,58 @@ func readCursorsOver(ctx context.Context, connector driver.Connector) (Cursors, 
 		return cursors, err
 	}
 	return cursors, nil
+}
+
+// bothCursorsQuery reads both lanes in one round trip. It errors when either
+// table is missing, which ReadCursorsDirect then resolves per table.
+const bothCursorsQuery = "SELECT (" + mainCursorQuery + "), (" + ignoredCursorQuery + ")"
+
+// ReadCursorsDirect reads both schema cursors over an already-open connection
+// in one round trip, with no information_schema existence probes: a missing
+// cursor table (the error the query itself returns) reads as version 0, as in
+// ReadCursorsOverConn. It is for gc's own periodic reader of direct/server
+// scopes (the WI-5 stand-down re-check), whose cost is paid on every
+// controller tick for every native scope. The same rule as ReadCursorsOverConn
+// applies: never on a bd proxy's data port.
+func ReadCursorsDirect(ctx context.Context, conn *sql.Conn) (Cursors, error) {
+	var cursors Cursors
+	err := conn.QueryRowContext(ctx, bothCursorsQuery).Scan(&cursors.Main, &cursors.Ignored)
+	if err == nil {
+		return cursors, nil
+	}
+	if !isMissingTableError(err) {
+		return Cursors{}, fmt.Errorf("reading schema cursors: %w", err)
+	}
+	// At least one lane's table is missing: read each, a missing one as 0.
+	if cursors.Main, err = readCursorDirect(ctx, conn, cursorTableMain, mainCursorQuery); err != nil {
+		return Cursors{}, err
+	}
+	if cursors.Ignored, err = readCursorDirect(ctx, conn, cursorTableIgnored, ignoredCursorQuery); err != nil {
+		return Cursors{}, err
+	}
+	return cursors, nil
+}
+
+func readCursorDirect(ctx context.Context, conn *sql.Conn, table, query string) (int, error) {
+	var version int
+	if err := conn.QueryRowContext(ctx, query).Scan(&version); err != nil {
+		if isMissingTableError(err) || errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("reading %s version: %w", table, err)
+	}
+	return version, nil
+}
+
+// isMissingTableError reports a query refused because a table does not exist:
+// MySQL's ER_NO_SUCH_TABLE (1146), or Dolt's "table not found" spelling.
+func isMissingTableError(err error) bool {
+	var myErr *mysql.MySQLError
+	if errors.As(err, &myErr) && myErr.Number == 1146 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "table not found") || strings.Contains(msg, "doesn't exist")
 }
 
 // readCursor reads one cursor table's highest applied version, treating a table

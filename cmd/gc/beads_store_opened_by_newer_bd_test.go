@@ -179,7 +179,7 @@ func TestReconcileCitiesStoreOpenedByNewerBDRetriesEveryMinute(t *testing.T) {
 			cr := newCityRegistry()
 			key := canonicalTestPath(cityPath)
 			fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
-			stubSupervisorBDFingerprint(t, key, &fp)
+			stubSupervisorBDFingerprint(t, &fp)
 			stubInitFailureStoreContext(t, tt.series, tt.proxied)
 			stubSupervisorPrepare(t, func(int) error {
 				return errors.New("beads lifecycle: " + bd13ProxiedNewerBDOpenedInit)

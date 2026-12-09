@@ -19,7 +19,7 @@ import (
 // The bd CLI range this gc supports (gascity#5907). This file is the one home
 // of that policy: gc init, gc start, gc doctor and the supervisor all classify
 // bd through it, and all judge the bd binary the city's stores run
-// (cityBDExecutable).
+// (cityBDBinary).
 //
 // The floor is the release that introduced bd's persisted ownership and
 // transport contract. The ceiling is exclusive: bd 1.5 is a release series this
@@ -34,7 +34,9 @@ const (
 	bd14DoltMinVersion = "2.6.0"
 
 	// bdVersionGuardEnv set to "warn" downgrades an out-of-range bd from a
-	// refusal to a warning. Documented in the CHANGELOG only.
+	// refusal to a warning. Documented in the CHANGELOG only. The supervisor
+	// reads it from its own environment, so supervisorServiceEnvKeys carries
+	// it into the launchd and systemd service files.
 	bdVersionGuardEnv = "GC_BD_VERSION_GUARD"
 
 	bdOutOfRangeInstallHint = "install a bd 1.3.x or 1.4.x release (brew install beads pins the current release), or upgrade Gas City"
@@ -121,6 +123,18 @@ func bdUnsupportedMessage(v bdVersionVerdict) string {
 	return fmt.Sprintf("bd v%s is not supported: %s", v.Version, bdSupportedRangeText())
 }
 
+// bdPinnedAt names a city's pinned bd binary (cityBDBinary) after its version
+// in a GC_BD_VERSION_GUARD=warn warning (" at /opt/bd/bd"), and is empty for
+// bd on PATH. A refusal names the pin in its fix (bdOutOfRangeFixHint); a
+// warning has no fix, and a pinned city runs a bd that the operator's own
+// `bd version` may not report.
+func bdPinnedAt(binary string) string {
+	if !filepath.IsAbs(binary) {
+		return ""
+	}
+	return " at " + binary
+}
+
 // bdVersionGuardWarnOnly reports whether the operator downgraded the range
 // guard to a warning.
 func bdVersionGuardWarnOnly() bool {
@@ -137,28 +151,38 @@ func bdVersionGuardOverrideText() string {
 	return bdVersionGuardEnv + "=warn"
 }
 
-// cityBDExecutable names the bd binary a city's bead-store commands run,
-// chosen the way their runner chooses it (applyWorkspacePinnedBdBinary, then
-// internal/beads execCommandRunner): the city's workspace pin when one is
-// configured (workspacePinnedBdBinaryOptional: workspace.env BD_BIN, a bd on
-// workspace.env PATH, or an inherited BD_BIN), else "bd" on PATH. Every bd
-// range check judges this binary, not whichever bd the checking process finds
-// first on its own PATH. A configured pin that does not resolve is an error;
-// the city's store commands refuse it the same way.
-func cityBDExecutable(cityPath string) (string, error) {
+// cityBDBinary names the bd executable a city's bead stores run, resolved the
+// way their command runners resolve it (applyWorkspacePinnedBdBinary, then the
+// runner's BD_BIN-or-PATH exec): the city's pin, from workspace.env BD_BIN or
+// PATH or else an inherited BD_BIN, or "bd" from PATH when nothing pins one.
+// Every bd range check judges this executable, so a pinned city is judged by
+// the bd it runs, never by an unrelated bd on PATH. A pin that does not
+// resolve is left to the store commands, which refuse it with the reason;
+// the range check then judges bd on PATH.
+func cityBDBinary(cityPath string) string {
 	pinned, err := workspacePinnedBdBinaryOptional(cityPath)
 	if err != nil {
-		return "", err
+		return "bd"
 	}
-	if pinned != "" {
-		return pinned, nil
+	if pinned = strings.TrimSpace(pinned); filepath.IsAbs(pinned) {
+		return pinned
 	}
-	return "bd", nil
+	return "bd"
 }
 
-// bdBinaryFingerprint identifies a bd binary by its resolved path, size and
-// modification time, so a long-lived process notices a `brew upgrade beads`
-// without running bd.
+// bdOutOfRangeFixHint is the remedy for an out-of-range bd binary. A city
+// that pins bd needs a new pin; another bd on PATH would not change what it
+// runs.
+func bdOutOfRangeFixHint(binary string) string {
+	if !filepath.IsAbs(binary) {
+		return bdOutOfRangeInstallHint
+	}
+	return bdPinnedFix(binary, "a bd 1.3.x or 1.4.x release") + ", or upgrade Gas City"
+}
+
+// bdBinaryFingerprint identifies a bd executable by its resolved path, size
+// and modification time, so a long-lived process notices a
+// `brew upgrade beads`, or a replaced pinned binary, without running bd.
 type bdBinaryFingerprint struct {
 	Path    string
 	Size    int64
@@ -168,16 +192,12 @@ type bdBinaryFingerprint struct {
 // bdVersionStat is os.Stat; tests replace it.
 var bdVersionStat = os.Stat
 
-// bdBinaryFingerprintOf resolves exe ("bd" on PATH, or an absolute pin) and
-// stats it.
-func bdBinaryFingerprintOf(exe string) (bdBinaryFingerprint, error) {
-	path := exe
-	if !filepath.IsAbs(path) {
-		found, err := initLookPath(path)
-		if err != nil {
-			return bdBinaryFingerprint{}, err
-		}
-		path = found
+// currentBDBinaryFingerprint resolves the bd executable binary ("bd" from
+// PATH, or a city's absolute pin) and stats it.
+func currentBDBinaryFingerprint(binary string) (bdBinaryFingerprint, error) {
+	path, err := initLookPath(binary)
+	if err != nil {
+		return bdBinaryFingerprint{}, err
 	}
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		path = resolved
@@ -198,19 +218,8 @@ func cityBDLabel(fp bdBinaryFingerprint) string {
 	return "the city's bd (" + fp.Path + ")"
 }
 
-// cityBDFingerprint fingerprints the bd binary the city's stores run
-// (cityBDExecutable).
-func cityBDFingerprint(cityPath string) (bdBinaryFingerprint, error) {
-	exe, err := cityBDExecutable(cityPath)
-	if err != nil {
-		return bdBinaryFingerprint{}, err
-	}
-	return bdBinaryFingerprintOf(exe)
-}
-
-// bdVersionCache holds one verdict per resolved bd binary path, valid while
-// that binary's fingerprint is unchanged, so a supervisor whose cities run
-// different bd binaries reads each one once instead of evicting the others.
+// bdVersionCache holds one verdict per bd executable, keyed by its resolved
+// path, so cities that pin different bds keep their own verdicts.
 var bdVersionCache struct {
 	mu      sync.Mutex
 	entries map[string]bdVersionCacheEntry
@@ -254,22 +263,22 @@ func readBDVersionLine(binary string) (string, error) {
 	return line, err
 }
 
-// readDepVersionLine is gc's `<exe> version` read of the dependency name:
-// readBDVersionLine for bd, whether exe is bd on PATH or the city's pin
-// (hardDependencyBDExecutable), and a plain read for any other dependency.
-func readDepVersionLine(name, exe string) (string, error) {
+// readDepVersionLine is gc's `<binary> version` read of the dependency name:
+// readBDVersionLine for bd, whether binary is bd on PATH or the city's pin
+// (cityBDBinary), and a plain read for any other dependency.
+func readDepVersionLine(name, binary string) (string, error) {
 	if name == "bd" {
-		return readBDVersionLine(exe)
+		return readBDVersionLine(binary)
 	}
-	return initRunVersion(exe)
+	return initRunVersion(binary)
 }
 
-// cachedBDVersion classifies the bd binary exe names ("bd" on PATH, or an
-// absolute pin), reading its version (readBDVersionLine) at most once per
-// binary fingerprint. A binary that cannot be stat'ed is read uncached; a
+// cachedBDVersion classifies the bd executable binary ("bd" from PATH, or a
+// city's absolute pin), reading its version (readBDVersionLine) at most once
+// per binary fingerprint. A binary that cannot be stat'ed is read uncached; a
 // failed read is never cached.
-func cachedBDVersion(exe string) (bdVersionVerdict, error) {
-	key, statErr := bdBinaryFingerprintOf(exe)
+func cachedBDVersion(binary string) (bdVersionVerdict, error) {
+	key, statErr := currentBDBinaryFingerprint(binary)
 	if statErr != nil && key.Path == "" {
 		return bdVersionVerdict{}, fmt.Errorf("bd not found: %w", statErr)
 	}
@@ -281,7 +290,7 @@ func cachedBDVersion(exe string) (bdVersionVerdict, error) {
 			return entry.verdict, nil
 		}
 	}
-	line, err := readBDVersionLine(exe)
+	line, err := readBDVersionLine(binary)
 	if err != nil {
 		return bdVersionVerdict{}, err
 	}
@@ -289,7 +298,7 @@ func cachedBDVersion(exe string) (bdVersionVerdict, error) {
 	if statErr == nil {
 		bdVersionCache.mu.Lock()
 		if bdVersionCache.entries == nil {
-			bdVersionCache.entries = map[string]bdVersionCacheEntry{}
+			bdVersionCache.entries = make(map[string]bdVersionCacheEntry)
 		}
 		bdVersionCache.entries[key.Path] = bdVersionCacheEntry{fingerprint: key, verdict: v}
 		bdVersionCache.mu.Unlock()
@@ -297,18 +306,9 @@ func cachedBDVersion(exe string) (bdVersionVerdict, error) {
 	return v, nil
 }
 
-// cityBDVersion classifies the bd binary the city's stores run
-// (cityBDExecutable).
-func cityBDVersion(cityPath string) (bdVersionVerdict, error) {
-	exe, err := cityBDExecutable(cityPath)
-	if err != nil {
-		return bdVersionVerdict{}, err
-	}
-	return cachedBDVersion(exe)
-}
-
-// bdVersionRangeDoctorReport projects a verdict into doctor's report.
-func bdVersionRangeDoctorReport(v bdVersionVerdict) doctor.BDVersionRangeReport {
+// bdVersionRangeDoctorReport projects the verdict on binary into doctor's
+// report.
+func bdVersionRangeDoctorReport(v bdVersionVerdict, binary string) doctor.BDVersionRangeReport {
 	rep := doctor.BDVersionRangeReport{
 		Raw:       v.Raw,
 		Version:   v.Version,
@@ -318,7 +318,7 @@ func bdVersionRangeDoctorReport(v bdVersionVerdict) doctor.BDVersionRangeReport 
 	}
 	if !rep.Supported {
 		rep.Message = bdUnsupportedMessage(v)
-		rep.FixHint = bdOutOfRangeInstallHint
+		rep.FixHint = bdOutOfRangeFixHint(binary)
 		if bdVersionGuardWarnOnly() {
 			rep.GuardOverride = bdVersionGuardOverrideText()
 		}
@@ -327,14 +327,15 @@ func bdVersionRangeDoctorReport(v bdVersionVerdict) doctor.BDVersionRangeReport 
 }
 
 // newBDVersionRangeDoctorCheck returns the bd-version-range doctor check for
-// the bd binary the city's stores run (cityBDExecutable).
+// the bd the city runs (cityBDBinary).
 func newBDVersionRangeDoctorCheck(cityPath string) doctor.Check {
 	return doctor.NewBDVersionRangeCheck(func() (doctor.BDVersionRangeReport, error) {
-		v, err := cityBDVersion(cityPath)
+		binary := cityBDBinary(cityPath)
+		v, err := cachedBDVersion(binary)
 		if err != nil {
 			return doctor.BDVersionRangeReport{}, err
 		}
-		return bdVersionRangeDoctorReport(v), nil
+		return bdVersionRangeDoctorReport(v, binary), nil
 	})
 }
 
@@ -351,25 +352,27 @@ func isBDOutOfRangeMessage(msg string) bool {
 // (checkHardDependencies) to a supervisor city start, so a supervisor booting
 // with an out-of-range bd refuses the city with the same message instead of
 // failing later in an obscure way. Like gc start, it judges the bd the city's
-// stores run (cityBDExecutable), not merely the first bd on the supervisor's
-// PATH. GC_BD_VERSION_GUARD=warn downgrades the refusal to a warning, as it
-// does for `gc start`; the supervisor reads it from its own environment, which
-// its service file carries over from the `gc start` that installed it
+// stores run (cityBDBinary), not merely the first bd on the supervisor's PATH.
+// GC_BD_VERSION_GUARD=warn downgrades the refusal to a warning, as it does
+// for `gc start`; the supervisor reads it from its own environment, which its
+// service file carries over from the `gc start` that installed it
 // (supervisorServiceEnvKeys). A city that does not use bd, a bd that cannot
-// be found (a bd missing from PATH, or a pin that does not resolve: the beads
-// lifecycle reports both), and an unparsed version (a dev build) all pass.
+// be found (the beads lifecycle reports that; a pin that does not resolve is
+// judged as bd on PATH, as by gc start), and an unparsed version (a dev
+// build) all pass.
 func supervisorCheckBDRange(cityPath, cityName string, stderr io.Writer) error {
 	if !initNeedsBdTooling(cityPath) {
 		return nil
 	}
-	v, err := cityBDVersion(cityPath)
+	binary := cityBDBinary(cityPath)
+	v, err := cachedBDVersion(binary)
 	if err != nil || !v.Parsed || v.Supported() {
 		return nil
 	}
 	if bdVersionGuardWarnOnly() {
-		fmt.Fprintf(stderr, "gc supervisor: city '%s': warning: %s; continuing because %s\n", //nolint:errcheck // best-effort stderr
-			cityName, bdUnsupportedMessage(v), bdVersionGuardOverrideText())
+		fmt.Fprintf(stderr, "gc supervisor: city '%s': warning: bd v%s%s is not supported: %s; continuing because %s\n", //nolint:errcheck // best-effort stderr
+			cityName, v.Version, bdPinnedAt(binary), bdSupportedRangeText(), bdVersionGuardOverrideText())
 		return nil
 	}
-	return fmt.Errorf("%s; %s", bdUnsupportedMessage(v), bdOutOfRangeInstallHint)
+	return fmt.Errorf("%s; %s", bdUnsupportedMessage(v), bdOutOfRangeFixHint(binary))
 }

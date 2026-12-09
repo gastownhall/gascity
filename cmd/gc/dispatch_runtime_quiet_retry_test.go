@@ -70,7 +70,7 @@ func TestDrainWorkflowServeWorkQuietRetryDoesNotReportPending(t *testing.T) {
 
 			cityPath := t.TempDir()
 			result, err := drainWorkflowServeWork(
-				config.Agent{Name: "control-dispatcher"}, cityPath, cityPath, "bd ready", nil, io.Discard)
+				config.Agent{Name: "control-dispatcher"}, cityPath, cityPath, "bd ready", nil, nil, io.Discard)
 			if err != nil {
 				t.Fatalf("drainWorkflowServeWork: %v", err)
 			}

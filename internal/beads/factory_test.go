@@ -562,6 +562,14 @@ func factoryPreflightChecker(scope, metadata string, ctx contract.PreflightBDCon
 		DatabaseProjectID: func(string) (string, bool, error) {
 			return "gc-local", true, nil
 		},
+		BDVersion: func() (string, error) {
+			return "bd version " + ctx.BDVersion + " (test)", nil
+		},
+		DatabaseSchemaCursors: func(string) (int, int, bool, error) {
+			return SchemaCursorMain, SchemaCursorIgnored, true, nil
+		},
+		SchemaCeilingMain:    SchemaCursorMain,
+		SchemaCeilingIgnored: SchemaCursorIgnored,
 	}
 }
 

@@ -954,14 +954,15 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 		fmt.Fprintf(stderr, "gc nudge poll: %v\n", err) //nolint:errcheck
 		return 1
 	}
-	store, err := openNudgeBeadStoreErr(target.cityPath)
-	if err != nil || store.Store == nil {
+	stores, err := openNudgePollStores(target.cityPath, target.cfg)
+	if err != nil || stores.nudges.Store == nil {
 		fmt.Fprintf(stderr, "gc nudge poll: opening the nudge store for %q: %v\n", target.agentKey(), err) //nolint:errcheck
 		return 1
 	}
-	// Session-class store for the observe read (nudgeObserveTarget); the raw
-	// nudges store keeps flowing to the queue-delivery path. Identity today.
-	sessStore := cliSessionStore(store.Store, target.cfg, target.cityPath)
+	// This process writes through the stores it opened here for the life of
+	// its session, and the controller's stand-down cannot fence them (the latch
+	// is per process), so it runs the same checks itself (WI-5).
+	standDown := newNudgePollStandDownGuard(target.cityPath, stores, stderr)
 	var missingSince time.Time
 	var lastFreeOS time.Time
 	var idleTicksSinceObserve int
@@ -1003,7 +1004,13 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			fmt.Fprintf(stderr, "gc nudge poll: city controller and session %q are not running; exiting and leaving queued nudges for the next start\n", target.sessionName) //nolint:errcheck
 			return 0
 		}
-		obs, err := nudgeObserveTarget(target, sessStore, sp)
+		if hasDue {
+			// Only a tick with a nudge due writes, so an idle tick checks
+			// nothing. The check runs before the observe read, so a store the
+			// library fenced on its own is reopened before anything reads it.
+			standDown.tick()
+		}
+		obs, err := nudgeObserveTarget(target, stores.sessions, sp)
 		if err != nil {
 			fmt.Fprintf(stderr, "gc nudge poll: %v\n", err) //nolint:errcheck
 			// Transient observation failures (store hiccup, runtime probe
@@ -1040,7 +1047,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			time.Sleep(interval)
 			continue
 		}
-		delivered, pollErr := nudgePollDeliverQueued(target, store.Store, cliSessionStore(store.Store, target.cfg, target.cityPath), sp, quiescence, obs)
+		delivered, pollErr := nudgePollDeliverQueued(target, stores.nudges.Store, stores.sessions, sp, quiescence, obs)
 		if pollErr != nil {
 			fmt.Fprintf(stderr, "gc nudge poll: %v\n", pollErr) //nolint:errcheck
 		}

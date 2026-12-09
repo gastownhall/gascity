@@ -21,7 +21,8 @@ type BeadsSchemaScope struct {
 	// "not_checked".
 	State string
 	// DBVersion and BinaryVersion are the store's schema and the schema the
-	// city's bd expects (pending) or knows up to (ahead).
+	// city's bd (its workspace pin, else bd on PATH) expects (pending) or
+	// knows up to (ahead).
 	DBVersion     int
 	BinaryVersion int
 	// OpenedByNewerBD is an ahead scope the probed bd could not open at all

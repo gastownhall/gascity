@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -116,7 +115,7 @@ func TestReconcileCitiesRefusesOutOfRangeBDAndRetriesOnBDSwap(t *testing.T) {
 	version := "bd version 1.5.0"
 	stubSupervisorBDRange(t, &version)
 	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
-	stubSupervisorBDFingerprint(t, key, &fp)
+	stubSupervisorBDFingerprint(t, &fp)
 	calls := stubSupervisorPrepare(t, func(int) error { return nil })
 
 	var stdout, stderr bytes.Buffer
@@ -129,8 +128,14 @@ func TestReconcileCitiesRefusesOutOfRangeBDAndRetriesOnBDSwap(t *testing.T) {
 		t.Fatalf("the refusal must carry WI-1's message, got %q", rec.lastError)
 	}
 	log := stderr.String()
-	if !strings.Contains(log, "the city's bd (/usr/bin/bd) is outside the supported range") || !strings.Contains(log, "retries as soon as the bd binary changes") {
-		t.Fatalf("the park must say what clears it, not park silently:\n%s", log)
+	for _, want := range []string{
+		"the city's bd (/usr/bin/bd) is outside the supported range",
+		"retries as soon as the bd binary changes",
+		"or set GC_BD_VERSION_GUARD=warn in the supervisor's environment",
+	} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("the park must say what clears it (%q), not park silently:\n%s", want, log)
+		}
 	}
 	if wait := time.Until(rec.backoff); wait < structuralInitFailureBackoff-time.Minute {
 		t.Fatalf("out-of-range backoff = %s, want the structural hour (only a bd change clears it)", wait)
@@ -160,24 +165,65 @@ func TestReconcileCitiesRefusesOutOfRangeBDAndRetriesOnBDSwap(t *testing.T) {
 	}
 }
 
-// The init backoff watches the bd the city runs: replacing a city's pinned bd
-// clears its park even though the bd on PATH never changed.
-func TestInitFailureBDChangedWatchesTheCityPinnedBd(t *testing.T) {
-	cityPath, pin := cityWithPinnedAndPathBD(t, "bd version 1.3.4", "bd version 1.5.0")
-	recorded := supervisorBDFingerprint(cityPath)
-	wantPath, err := filepath.EvalSymlinks(pin)
-	if err != nil {
-		t.Fatal(err)
+// The supervisor judges the bd a city runs: a city that pins a supported bd
+// starts whatever bd is on PATH, and a city that pins an unsupported bd is
+// refused despite a supported bd on PATH, with a fix that names the pin.
+func TestSupervisorBDRangeCheckJudgesThePinnedBD(t *testing.T) {
+	t.Run("supported pin, unsupported bd on PATH", func(t *testing.T) {
+		p := stubBDPair(t, "bd version 1.5.0", "bd version 1.4.0")
+		if err := supervisorCheckBDRange(p.pinnedCity(t), "c", &bytes.Buffer{}); err != nil {
+			t.Fatalf("a city pinning bd 1.4.0 was refused for the bd on PATH: %v", err)
+		}
+	})
+	t.Run("unsupported pin, supported bd on PATH", func(t *testing.T) {
+		p := stubBDPair(t, "bd version 1.3.4", "bd version 1.5.0")
+		err := supervisorCheckBDRange(p.pinnedCity(t), "c", &bytes.Buffer{})
+		if err == nil || !strings.Contains(err.Error(), "bd v1.5.0 is not supported") || !strings.Contains(err.Error(), p.pinBD) {
+			t.Fatalf("err = %v, want the pinned bd 1.5.0 refused with a fix naming %s", err, p.pinBD)
+		}
+		if got := classifyInitFailureMessage("init: " + err.Error()); got != initFailureStructural {
+			t.Fatalf("an out-of-range pinned bd classifies as %v, want structural", got)
+		}
+	})
+}
+
+// A supervised city that pins an out-of-range bd is refused by its pin, and
+// only a change to the pinned binary clears the park: a new bd on PATH is not
+// the bd it runs.
+func TestReconcileCitiesRefusesAPinnedOutOfRangeBDUntilItsPinChanges(t *testing.T) {
+	reg, cityPath := newWedgedInitCity(t)
+	cr := newCityRegistry()
+	key := canonicalTestPath(cityPath)
+	p := stubBDPair(t, "bd version 1.3.4", "bd version 1.5.0")
+	p.pinIn(t, cityPath)
+	calls := stubSupervisorPrepare(t, func(int) error { return nil })
+
+	var stdout, stderr bytes.Buffer
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	rec := initFailureRecordFor(cr, key)
+	if rec == nil || *calls != 1 {
+		t.Fatalf("first pass: record=%+v calls=%d, want one refused init (stderr: %s)", rec, *calls, stderr.String())
 	}
-	if recorded.Path != wantPath {
-		t.Fatalf("recorded bd = %q, want the city's pinned bd %q", recorded.Path, wantPath)
-	}
-	if initFailureBDChanged(cityPath, recorded) {
-		t.Fatal("an unchanged pinned bd is not a change")
+	if !strings.Contains(rec.lastError, "bd v1.5.0 is not supported") || !strings.Contains(rec.lastError, p.pinBD) {
+		t.Fatalf("the refusal must judge the pinned bd 1.5.0 and name the pin, got %q", rec.lastError)
 	}
 
-	writeFakeBD(t, filepath.Dir(pin), "bd version 1.4.0 (a reinstalled pin)")
-	if !initFailureBDChanged(cityPath, recorded) {
-		t.Fatal("replacing the pinned bd must clear the park; only PATH's bd stayed the same")
+	writeExecutable(t, p.pathBD, "#!/bin/sh\n# a newer bd on PATH\nexit 1\n")
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 1 {
+		t.Fatalf("a bd swap on PATH cleared the park of a city that pins another bd (calls=%d)", *calls)
+	}
+
+	// Replacing the pinned binary clears the park at once (still out of range
+	// here, so the test never reaches a real bd lifecycle).
+	p.pinLine = "bd version 1.2.2"
+	writeExecutable(t, p.pinBD, "#!/bin/sh\n# the replaced pin\nexit 1\n")
+	stderr.Reset()
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 2 {
+		t.Fatalf("replacing the pinned bd did not clear the park (calls=%d; stderr: %s)", *calls, stderr.String())
+	}
+	if rec = initFailureRecordFor(cr, key); rec == nil || !strings.Contains(rec.lastError, "bd v1.2.2 is not supported") {
+		t.Fatalf("after the replacement the refusal must name the new pinned bd: %+v", rec)
 	}
 }

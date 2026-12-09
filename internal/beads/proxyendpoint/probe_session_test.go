@@ -290,12 +290,18 @@ func startProbeListener(t *testing.T, behavior probeListenerBehavior) probeListe
 // opens and closes, so the lifecycle can be asserted without a listener, a
 // database or a byte of MySQL wire protocol.
 type fakeProbeConnector struct {
-	cursors    map[string]int64
+	cursors map[string]int64
+	// both answers the one-round-trip query of both lanes, main then ignored.
+	both []int64
+	// queryErrs fails the named statements, ahead of every other answer.
+	queryErrs  map[string]error
 	connectErr error
 	pingErr    error
 	queryErr   error
 	opened     atomic.Int64
 	closed     atomic.Int64
+	mu         sync.Mutex
+	queries    []string
 }
 
 func (c *fakeProbeConnector) Connect(context.Context) (driver.Conn, error) {
@@ -336,30 +342,53 @@ func (c *fakeProbeConn) Begin() (driver.Tx, error) {
 // Ping answers the probe's handshake check.
 func (c *fakeProbeConn) Ping(context.Context) error { return c.connector.pingErr }
 
-// QueryContext answers the existence probe and both cursor reads, which is the
-// whole statement surface readCursors uses.
+// QueryContext answers the existence probe, both cursor reads and the
+// one-round-trip read of both lanes, which is the whole statement surface the
+// cursor readers use. It records every statement asked.
 func (c *fakeProbeConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.connector.mu.Lock()
+	c.connector.queries = append(c.connector.queries, query)
+	c.connector.mu.Unlock()
+	if err, ok := c.connector.queryErrs[query]; ok {
+		return nil, err
+	}
 	if c.connector.queryErr != nil && query != cursorExistsQuery {
 		return nil, c.connector.queryErr
 	}
 	if query == cursorExistsQuery {
-		return &fakeProbeRows{value: 1}, nil
+		return &fakeProbeRows{values: []int64{1}}, nil
+	}
+	if query == bothCursorsQuery && c.connector.both != nil {
+		return &fakeProbeRows{values: c.connector.both}, nil
 	}
 	value, ok := c.connector.cursors[query]
 	if !ok {
 		return nil, errors.New("proxyendpoint: the probe fixture has no answer for " + query)
 	}
-	return &fakeProbeRows{value: value}, nil
+	return &fakeProbeRows{values: []int64{value}}, nil
 }
 
-// fakeProbeRows is one row of one integer column, which is the shape of every
-// answer the probe reads.
+// asked returns the statements the fixture answered, in order.
+func (c *fakeProbeConnector) asked() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.queries...)
+}
+
+// fakeProbeRows is one row of integer columns, which is the shape of every
+// answer the cursor readers read.
 type fakeProbeRows struct {
-	value int64
-	done  bool
+	values []int64
+	done   bool
 }
 
-func (r *fakeProbeRows) Columns() []string { return []string{"value"} }
+func (r *fakeProbeRows) Columns() []string {
+	columns := make([]string, len(r.values))
+	for i := range columns {
+		columns[i] = "value"
+	}
+	return columns
+}
 
 func (r *fakeProbeRows) Close() error { return nil }
 
@@ -368,6 +397,8 @@ func (r *fakeProbeRows) Next(dest []driver.Value) error {
 		return io.EOF
 	}
 	r.done = true
-	dest[0] = r.value
+	for i, value := range r.values {
+		dest[i] = value
+	}
 	return nil
 }

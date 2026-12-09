@@ -4,21 +4,121 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os/exec"
+	"strings"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
 	"github.com/gastownhall/gascity/internal/fsys"
 )
 
+// schemaCursorReadTimeout bounds one read of a scope's two schema cursors.
+const schemaCursorReadTimeout = 5 * time.Second
+
 func newBeadsPreflightChecker(cityPath, provider string) contract.PreflightChecker {
+	ceilingMain, ceilingIgnored := beads.PinnedSchemaCursors()
 	return contract.PreflightChecker{
 		FS:                        fsys.OSFS{},
 		Provider:                  provider,
 		BDContext:                 preflightBDContextReader(cityPath),
 		DatabaseProjectID:         preflightDatabaseProjectIDReader(cityPath),
 		DeferIdentityToNativeOpen: preflightIdentityDeferredReader(cityPath),
+		// The bridge native schema gate (bd_series, schema_compat): never open
+		// a store with the linked library when bd is a newer release series or
+		// the store is ahead of the library.
+		BDVersion:                 preflightBDVersionReader(cityPath),
+		PinnedBeadsLibraryVersion: beads.PinnedLibraryVersion,
+		DatabaseSchemaCursors:     preflightDatabaseSchemaCursorsReader(cityPath),
+		SchemaCeilingMain:         ceilingMain,
+		SchemaCeilingIgnored:      ceilingIgnored,
 	}
+}
+
+// preflightBDVersionReader reads `bd version` through the same city runner,
+// environment and PATH the scope's BdStore uses, so the series gate judges
+// the bd that would actually serve the scope. bd version opens no store.
+func preflightBDVersionReader(cityPath string) func() (string, error) {
+	read := preflightBDVersionReaderWith(bdCommandRunnerForCity(cityPath), cityPath)
+	return func() (string, error) {
+		// A bd that does not exist for the city is told apart from one that
+		// failed to answer: only the first may take the G1 exception.
+		if _, err := resolveBdBinaryForScope(cityPath, cityPath); errors.Is(err, errBdNotOnPath) {
+			return "", fmt.Errorf("%w: %w", contract.ErrBDNotFound, err)
+		}
+		return read()
+	}
+}
+
+func preflightBDVersionReaderWith(run beads.CommandRunner, dir string) func() (string, error) {
+	return func() (string, error) {
+		out, err := run(dir, "bd", "version")
+		if err != nil {
+			if errors.Is(err, errBdNotOnPath) || errors.Is(err, exec.ErrNotFound) {
+				return "", fmt.Errorf("%w: %w", contract.ErrBDNotFound, err)
+			}
+			return "", err
+		}
+		return strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0], nil
+	}
+}
+
+// preflightDatabaseSchemaCursorsReader reads a direct/server scope's schema
+// cursors over the same canonical target and pooled handle as the project-id
+// reader. It never dials a proxied scope (bd owns that data port) and reports
+// ok=false for a scope whose config is not gc's to resolve.
+func preflightDatabaseSchemaCursorsReader(cityPath string) func(scope string) (int, int, bool, error) {
+	return preflightDatabaseSchemaCursorsReaderWith(
+		func(scope string) (contract.DoltConnectionTarget, bool, error) {
+			return canonicalScopeDoltTarget(cityPath, scope)
+		},
+		preflightOpenDoltTarget,
+	)
+}
+
+func preflightDatabaseSchemaCursorsReaderWith(
+	resolve func(scope string) (contract.DoltConnectionTarget, bool, error),
+	open func(contract.DoltConnectionTarget) (*sql.DB, error),
+) func(scope string) (int, int, bool, error) {
+	return func(scope string) (int, int, bool, error) {
+		target, ok, err := resolve(scope)
+		if err != nil || !ok {
+			return 0, 0, false, err
+		}
+		if target.DoltMode == "proxied-server" {
+			return 0, 0, false, nil
+		}
+		// Pooled handle owned by internal/doltpool; do not Close it. The pinned
+		// connection is ours and goes back to the pool.
+		db, err := open(target)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), schemaCursorReadTimeout)
+		defer cancel()
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		defer conn.Close() //nolint:errcheck // returns the pinned connection to the pool
+		cursors, err := proxyendpoint.ReadCursorsDirect(ctx, conn)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		return cursors.Main, cursors.Ignored, true, nil
+	}
+}
+
+// preflightOpenDoltTarget opens the pooled handle for a canonical target, by
+// socket when one is published and by host/port otherwise.
+func preflightOpenDoltTarget(target contract.DoltConnectionTarget) (*sql.DB, error) {
+	if target.Socket != "" {
+		return managedDoltOpenDatabaseSocket(target.Socket, target.User, target.Database)
+	}
+	return managedDoltOpenDatabase(target.Host, target.Port, target.User, target.Database)
 }
 
 func preflightBDContextReader(cityPath string) func(scope string) (contract.PreflightBDContext, error) {

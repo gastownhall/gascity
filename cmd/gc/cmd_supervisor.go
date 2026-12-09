@@ -1765,10 +1765,10 @@ type initFailRecord struct {
 	configMod time.Time // mtime of city.toml at last failure
 	lastError string    // last error message for user-facing feedback
 	dirAbsent int       // consecutive failures where the city directory is gone
-	// bdFingerprint is the bd binary the city's stores ran at the last
-	// failure (its workspace pin, else bd on PATH). A changed bd (a
-	// `brew upgrade beads`, or a downgrade) clears any backoff, structural
-	// included: the failure may have been bd's.
+	// bdFingerprint is the city's bd binary (cityBDBinary) at the last
+	// failure. A changed bd (a `brew upgrade beads`, a downgrade, or a
+	// replaced pinned binary) clears any backoff, structural included: the
+	// failure may have been bd's.
 	bdFingerprint bdBinaryFingerprint
 }
 
@@ -1858,17 +1858,17 @@ func initFailureBackoffDelay(count int, msg string) time.Duration {
 	return delay
 }
 
-// supervisorBDFingerprint identifies the bd binary a city's stores run (its
-// workspace pin, else bd on PATH; cityBDExecutable) for the init backoff. A
-// variable so tests can model a `brew upgrade beads`.
+// supervisorBDFingerprint identifies the bd binary a city runs
+// (cityBDBinary) for the init backoff. A variable so tests can model a
+// `brew upgrade beads`.
 var supervisorBDFingerprint = func(cityPath string) bdBinaryFingerprint {
-	fp, _ := cityBDFingerprint(cityPath)
+	fp, _ := currentBDBinaryFingerprint(cityBDBinary(cityPath))
 	return fp
 }
 
-// initFailureBDChanged reports whether the bd binary the city's stores run
-// differs from the one recorded at the last init failure. An unrecorded or
-// unreadable binary is not a change.
+// initFailureBDChanged reports whether the city's bd binary differs from the
+// one recorded at its last init failure. An unrecorded or unreadable binary
+// is not a change.
 func initFailureBDChanged(cityPath string, recorded bdBinaryFingerprint) bool {
 	if recorded.Path == "" {
 		return false
@@ -1882,10 +1882,10 @@ func initFailureBDChanged(cityPath string, recorded bdBinaryFingerprint) bool {
 
 // initFailureBDSeries is the series ("1.3", "1.4"; "" when unread) of the bd
 // the city's bd runners exec, its workspace pin else the bd on PATH
-// (cityBDVersion), for classifying an init failure. A variable so tests pin
-// it.
+// (cityBDBinary, read through cachedBDVersion), for classifying an init
+// failure. A variable so tests pin it.
 var initFailureBDSeries = func(cityPath string) string {
-	v, err := cityBDVersion(cityPath)
+	v, err := cachedBDVersion(cityBDBinary(cityPath))
 	if err != nil || !v.Parsed {
 		return ""
 	}
@@ -1939,13 +1939,13 @@ func noteInitFailureStoreAheadOfBD13(cityPath, msg string) string {
 
 // initFailureStoreAheadRemedy is the remedy the supervisor logs when an init
 // failure's class is store-ahead: storeAheadOfBD13Remedy for the bd the city
-// runs (pinnedCityBDExecutable), so a city that pins its bd is asked to pin a
-// bd 1.4.x. For any other class it reads nothing and returns "".
+// runs (cityBDBinary), so a city that pins its bd is asked to pin a bd 1.4.x.
+// For any other class it reads nothing and returns "".
 func initFailureStoreAheadRemedy(cityPath string, class initFailureClass) string {
 	if class != initFailureStoreAhead {
 		return ""
 	}
-	return storeAheadOfBD13Remedy(pinnedCityBDExecutable(cityPath))
+	return storeAheadOfBD13Remedy(cityBDBinary(cityPath))
 }
 
 // supervisorPrepareCity is the supervisor's critical city initialization. A
@@ -2230,6 +2230,11 @@ func startOneCity(
 	tomlPath := filepath.Join(path, "city.toml")
 	var skipInit bool
 	var ifr *initFailRecord
+	// retriedFailure is the failure whose backoff a config or bd change cut
+	// short. Its record is deleted for the retry, so a failure of that retry
+	// starts its new record from it: re-failing with the same refusal is
+	// then still a re-check, not a transition into the pending class.
+	retriedFailure := ""
 	cr.ReadCallback(func(
 		_ map[string]*managedCity,
 		_ map[string]cityInitProgress,
@@ -2260,6 +2265,7 @@ func startOneCity(
 			fmt.Fprintf(stderr, "gc supervisor: city '%s': bd binary changed since the last init failure; retrying now\n", name) //nolint:errcheck
 		}
 		// Config or bd changed — reset backoff and retry.
+		retriedFailure = ifr.lastError
 		cr.BatchUpdate(func(
 			_ map[string]*managedCity,
 			_ map[string]cityInitProgress,
@@ -2307,7 +2313,7 @@ func startOneCity(
 			delete(initStatus, path)
 			ifrec := initFailures[path]
 			if ifrec == nil {
-				ifrec = &initFailRecord{}
+				ifrec = &initFailRecord{lastError: retriedFailure}
 				initFailures[path] = ifrec
 			}
 			// The pending latch is the previous failure's class: it clears
@@ -2336,7 +2342,7 @@ func startOneCity(
 			case class == initFailureStoreAhead:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': beads store ahead of bd, next check in %s\n", cityName, delay) //nolint:errcheck
 			case class == initFailureStructural && isBDOutOfRangeMessage(msg):
-				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: %s is outside the supported range; install a supported bd (the city retries as soon as the bd binary changes), next check in %s\n", cityName, cityBDLabel(bdFingerprint), delay) //nolint:errcheck
+				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure: %s is outside the supported range; install or pin a supported bd (the city retries as soon as the bd binary changes), or set %s in the supervisor's environment, next check in %s\n", cityName, cityBDLabel(bdFingerprint), bdVersionGuardOverrideText(), delay) //nolint:errcheck
 			case class == initFailureStructural:
 				fmt.Fprintf(stderr, "gc supervisor: city '%s': STRUCTURAL init failure (retrying cannot resolve this — needs an out-of-band fix), next check in %s\n", cityName, delay) //nolint:errcheck
 			default:

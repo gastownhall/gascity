@@ -212,9 +212,9 @@ func Catalog() []Entry {
 			"t3bridge", "exact:t3bridge", nil,
 			waivedRuntime(
 				repoSymbol("internal/runtime/t3bridge", "NewSeamBacked"),
-				time.Date(2026, time.December, 11, 0, 0, 0, 0, time.UTC),
+				time.Date(2027, time.January, 5, 0, 0, 0, 0, time.UTC),
 				"the production T3 bridge composition has focused tests but no full shared runtime contract."+
-					" Renewed by owner decision 2026-11-07; the underlying test gap must be fixed separately.",
+					" Renewed by owner decision 2026-11-07, and again on 2026-12-09 for the v1.5.2 hotfix line (main closed this gap in #8652 instead of renewing it); the underlying test gap must be fixed separately.",
 			),
 		),
 		builtin(
@@ -255,9 +255,9 @@ func Catalog() []Entry {
 			),
 			waivedRuntime(
 				repoSymbol("internal/runtime/t3bridge", "NewSeamBacked"),
-				time.Date(2026, time.December, 11, 0, 0, 0, 0, time.UTC),
+				time.Date(2027, time.January, 5, 0, 0, 0, 0, time.UTC),
 				"the legacy gc-session-t3 prefix branch selects the T3 bridge composition, which has no full shared runtime contract."+
-					" Renewed by owner decision 2026-11-07; the underlying test gap must be fixed separately.",
+					" Renewed by owner decision 2026-11-07, and again on 2026-12-09 for the v1.5.2 hotfix line (main closed this gap in #8652 instead of renewing it); the underlying test gap must be fixed separately.",
 			),
 		),
 		builtin(

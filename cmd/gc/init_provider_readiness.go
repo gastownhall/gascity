@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -682,7 +681,7 @@ const (
 func checkHardDependencies(cityPath string) []missingDep {
 	type dep struct {
 		name                string
-		exe                 string // executable to check; empty = name
+		executable          string // looked up and asked for its version; empty = name
 		installHint         string
 		minVersion          string      // empty = no version check
 		maxVersionExclusive string      // empty = no ceiling
@@ -691,6 +690,11 @@ func checkHardDependencies(cityPath string) []missingDep {
 	}
 
 	needsBd := initNeedsBdTooling(cityPath)
+	// The bd the city's stores run: its workspace pin, else bd on PATH.
+	bdBinary := "bd"
+	if needsBd {
+		bdBinary = cityBDBinary(cityPath)
+	}
 	// Each `<binary> version` runs at most once per check: bd's verdict also
 	// picks the Dolt floor below.
 	versionLines := map[string]string{}
@@ -704,12 +708,10 @@ func checkHardDependencies(cityPath string) []missingDep {
 		}
 		return line, err
 	}
-	bdExe := "bd"
 	doltRequiredVersion := doltMinVersion
 	if needsBd {
-		bdExe = hardDependencyBDExecutable(cityPath)
-		if _, err := initLookPath(bdExe); err == nil {
-			if line, err := readVersion("bd", bdExe); err == nil && bdNeedsDolt26(classifyBDVersionLine(line)) &&
+		if _, err := initLookPath(bdBinary); err == nil {
+			if line, err := readVersion("bd", bdBinary); err == nil && bdNeedsDolt26(classifyBDVersionLine(line)) &&
 				compareVersions(doltRequiredVersion, bd14DoltMinVersion) < 0 {
 				doltRequiredVersion = bd14DoltMinVersion
 			}
@@ -737,7 +739,7 @@ func checkHardDependencies(cityPath string) []missingDep {
 		},
 		{
 			name:                "bd",
-			exe:                 bdExe,
+			executable:          bdBinary,
 			installHint:         "https://github.com/gastownhall/beads/releases",
 			minVersion:          bdMinVersion,
 			maxVersionExclusive: bdSupportedMaxExclusive,
@@ -780,8 +782,11 @@ func checkHardDependencies(cityPath string) []missingDep {
 			}
 			continue
 		}
-		exe := cmp.Or(d.exe, d.name)
-		if _, err := initLookPath(exe); err != nil {
+		executable := d.name
+		if d.executable != "" {
+			executable = d.executable
+		}
+		if _, err := initLookPath(executable); err != nil {
 			missing = append(missing, missingDep{
 				name:        d.name,
 				installHint: d.installHint,
@@ -789,7 +794,7 @@ func checkHardDependencies(cityPath string) []missingDep {
 			continue
 		}
 		if d.minVersion != "" {
-			line, err := readVersion(d.name, exe)
+			line, err := readVersion(d.name, executable)
 			if err != nil {
 				continue
 			}
@@ -805,13 +810,16 @@ func checkHardDependencies(cityPath string) []missingDep {
 				continue
 			}
 			if d.name == "bd" && bdVersionGuardWarnOnly() {
-				bdVersionGuardWarn(fmt.Sprintf("bd v%s is outside the supported range (%s); continuing because %s",
-					ver, reason, bdVersionGuardOverrideText()))
+				// The warning carries no fix hint, so it names a pinned bd
+				// itself: the operator's own `bd version` may report a
+				// different bd from PATH.
+				bdVersionGuardWarn(fmt.Sprintf("bd v%s%s is outside the supported range (%s); continuing because %s",
+					ver, bdPinnedAt(bdBinary), reason, bdVersionGuardOverrideText()))
 				continue
 			}
 			installHint := d.installHint
 			if d.name == "bd" {
-				installHint = bdOutOfRangeInstallHint
+				installHint = bdOutOfRangeFixHint(bdBinary)
 			}
 			missing = append(missing, missingDep{
 				name:        fmt.Sprintf("%s (found v%s; %s)", d.name, ver, reason),
@@ -820,19 +828,6 @@ func checkHardDependencies(cityPath string) []missingDep {
 		}
 	}
 	return missing
-}
-
-// hardDependencyBDExecutable is the bd binary checkHardDependencies judges:
-// the one the city's stores run (cityBDExecutable), so gc init and gc start
-// refuse or accept the same bd the supervisor and the stores use. A pin that
-// does not resolve is checked as bd on PATH; the city's store commands report
-// the bad pin themselves.
-func hardDependencyBDExecutable(cityPath string) string {
-	exe, err := cityBDExecutable(cityPath)
-	if err != nil {
-		return "bd"
-	}
-	return exe
 }
 
 type doltAuthorIdentityProbeError struct {

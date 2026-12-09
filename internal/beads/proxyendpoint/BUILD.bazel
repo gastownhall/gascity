@@ -31,6 +31,7 @@ go_test(
         "idle_test.go",
         "liveness_test.go",
         "poolkey_test.go",
+        "probe_cursors_test.go",
         "probe_data_auth_test.go",
         "probe_session_test.go",
         "probe_test.go",

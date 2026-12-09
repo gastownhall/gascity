@@ -109,3 +109,13 @@ func latestMigration(t *testing.T, dir string) int {
 	}
 	return latest
 }
+
+// TestPinnedLibraryVersionMatchesGoMod keeps the bd_series fallback honest:
+// the native gate compares bd's release series against this constant whenever
+// build info cannot name the linked library (a source build or a replaced
+// module), so a beads bump that forgets it would let a newer-series bd through.
+func TestPinnedLibraryVersionMatchesGoMod(t *testing.T) {
+	if got, want := beads.PinnedLibraryVersion, beadstest.PinnedBeadsVersion(t); got != want {
+		t.Fatalf("beads.PinnedLibraryVersion = %q, but go.mod requires %s %q; update internal/beads/schema_cursor.go", got, beadstest.PinnedBeadsModulePath, want)
+	}
+}

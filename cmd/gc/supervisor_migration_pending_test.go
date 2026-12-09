@@ -83,18 +83,10 @@ func stubSupervisorPrepare(t *testing.T, fail func(call int) error) *int {
 	return &calls
 }
 
-// stubSupervisorBDFingerprint answers fp for the bd binary of the city at
-// wantCityPath, and fails the test if the supervisor fingerprints any other
-// path: the init backoff must watch the bd that city runs.
-func stubSupervisorBDFingerprint(t *testing.T, wantCityPath string, fp *bdBinaryFingerprint) {
+func stubSupervisorBDFingerprint(t *testing.T, fp *bdBinaryFingerprint) {
 	t.Helper()
 	old := supervisorBDFingerprint
-	supervisorBDFingerprint = func(cityPath string) bdBinaryFingerprint {
-		if cityPath != wantCityPath {
-			t.Errorf("supervisorBDFingerprint(%q), want the city's path %q", cityPath, wantCityPath)
-		}
-		return *fp
-	}
+	supervisorBDFingerprint = func(string) bdBinaryFingerprint { return *fp }
 	t.Cleanup(func() { supervisorBDFingerprint = old })
 }
 
@@ -119,7 +111,7 @@ func TestReconcileCitiesRetriesPendingMigrationEveryMinuteAndUnparksAfterMigrati
 	cr := newCityRegistry()
 	key := canonicalTestPath(cityPath)
 	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
-	stubSupervisorBDFingerprint(t, key, &fp)
+	stubSupervisorBDFingerprint(t, &fp)
 	migrated := false
 	calls := stubSupervisorPrepare(t, func(int) error {
 		if migrated {
@@ -189,7 +181,7 @@ func TestReconcileCitiesBDChangeClearsStructuralBackoff(t *testing.T) {
 	cr := newCityRegistry()
 	key := canonicalTestPath(cityPath)
 	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
-	stubSupervisorBDFingerprint(t, key, &fp)
+	stubSupervisorBDFingerprint(t, &fp)
 	calls := stubSupervisorPrepare(t, func(int) error {
 		return errors.New("beads lifecycle: init city beads: " + bd14GatewayRefusal)
 	})
@@ -232,7 +224,7 @@ func TestReconcileCitiesRetriesStoreAheadEveryMinuteAndOnBDSwap(t *testing.T) {
 	cr := newCityRegistry()
 	key := canonicalTestPath(cityPath)
 	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
-	stubSupervisorBDFingerprint(t, key, &fp)
+	stubSupervisorBDFingerprint(t, &fp)
 	calls := stubSupervisorPrepare(t, func(int) error {
 		return errors.New("beads lifecycle: init city beads: bd list: exit status 1: schema version mismatch: database is at v74, binary knows up to v66 (8 migrations ahead)")
 	})
@@ -307,7 +299,7 @@ func TestReconcileCitiesStoreAheadLogAsksAPinnedCityForANewPin(t *testing.T) {
 		t.Fatal(err)
 	}
 	fp := bdBinaryFingerprint{Path: pinned, Size: 1, ModTime: time.Unix(1700000000, 0)}
-	stubSupervisorBDFingerprint(t, canonicalTestPath(cityPath), &fp)
+	stubSupervisorBDFingerprint(t, &fp)
 	stubSupervisorPrepare(t, func(int) error {
 		return errors.New("beads lifecycle: init city beads: bd list: exit status 1: schema version mismatch: database is at v74, binary knows up to v66 (8 migrations ahead)")
 	})
@@ -325,19 +317,127 @@ func TestReconcileCitiesStoreAheadLogAsksAPinnedCityForANewPin(t *testing.T) {
 
 func TestInitFailureBDChanged(t *testing.T) {
 	now := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(10, 0)}
-	stubSupervisorBDFingerprint(t, "/srv/city", &now)
-	if initFailureBDChanged("/srv/city", bdBinaryFingerprint{}) {
+	stubSupervisorBDFingerprint(t, &now)
+	const city = "/srv/city"
+	if initFailureBDChanged(city, bdBinaryFingerprint{}) {
 		t.Fatal("an unrecorded fingerprint is not a change")
 	}
-	if initFailureBDChanged("/srv/city", now) {
+	if initFailureBDChanged(city, now) {
 		t.Fatal("the same binary is not a change")
 	}
-	if !initFailureBDChanged("/srv/city", bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(9, 0)}) {
+	if !initFailureBDChanged(city, bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(9, 0)}) {
 		t.Fatal("a new mtime is a change")
 	}
 	now = bdBinaryFingerprint{}
-	if initFailureBDChanged("/srv/city", bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1}) {
+	if initFailureBDChanged(city, bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1}) {
 		t.Fatal("an unreadable bd now is not a change")
+	}
+}
+
+// A supervised city that pins bd runs that bd, so its init failures are the
+// pin's: the backoff records the pinned binary, a new bd on PATH leaves a
+// structural park alone, and replacing the pinned binary clears it at once.
+func TestReconcileCitiesParksAPinnedCityUntilItsPinChanges(t *testing.T) {
+	reg, cityPath := newWedgedInitCity(t)
+	cr := newCityRegistry()
+	key := canonicalTestPath(cityPath)
+	p := stubBDPair(t, "bd version 1.4.0", "bd version 1.3.4")
+	p.pinIn(t, cityPath)
+	calls := stubSupervisorPrepare(t, func(int) error {
+		return errors.New("beads lifecycle: init city beads: " + bd14GatewayRefusal)
+	})
+
+	var stdout, stderr bytes.Buffer
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	rec := initFailureRecordFor(cr, key)
+	if rec == nil || *calls != 1 || !strings.Contains(stderr.String(), "STRUCTURAL") {
+		t.Fatalf("first pass: record=%+v calls=%d, want one structural park (stderr: %s)", rec, *calls, stderr.String())
+	}
+	if rec.bdFingerprint.Path != p.pinBD {
+		t.Fatalf("the park records bd %q, want the city's pinned %q", rec.bdFingerprint.Path, p.pinBD)
+	}
+
+	writeExecutable(t, p.pathBD, "#!/bin/sh\n# a newer bd on PATH\nexit 1\n")
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 1 {
+		t.Fatalf("a new bd on PATH cleared the park of a city that pins another bd (calls=%d)", *calls)
+	}
+
+	writeExecutable(t, p.pinBD, "#!/bin/sh\n# the replaced pin, a newer bd\nexit 1\n")
+	stderr.Reset()
+	reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+	if *calls != 2 {
+		t.Fatalf("replacing the pinned bd did not clear the park (calls=%d; stderr: %s)", *calls, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "bd binary changed since the last init failure") {
+		t.Fatalf("missing the bd-change retry line:\n%s", stderr.String())
+	}
+}
+
+// A city.toml edit or a bd swap cuts a pending city's backoff short and
+// retries at once. That retry is still a re-check, not a transition: while bd
+// refuses the same store, the supervisor records no second
+// beads.schema.migration_pending event and logs the short line, not the
+// pointer again. A retry that leaves the class still clears the latch.
+func TestReconcileCitiesKeepsMigrationPendingLatchAcrossEarlyRetries(t *testing.T) {
+	reg, cityPath := newWedgedInitCity(t)
+	cr := newCityRegistry()
+	key := canonicalTestPath(cityPath)
+	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
+	stubSupervisorBDFingerprint(t, &fp)
+	failure := "beads lifecycle: init city beads: " + bd14ProxiedRead
+	calls := stubSupervisorPrepare(t, func(int) error { return errors.New(failure) })
+
+	var stdout, stderr bytes.Buffer
+	pass := func(why string, wantCalls, wantEvents int) {
+		t.Helper()
+		stderr.Reset()
+		reconcileCities(context.Background(), reg, cr, supervisor.PublicationConfig{}, &stdout, &stderr)
+		if *calls != wantCalls {
+			t.Fatalf("%s: calls = %d, want %d (stderr: %s)", why, *calls, wantCalls, stderr.String())
+		}
+		if n := len(migrationPendingEvents(t, cityPath)); n != wantEvents {
+			t.Fatalf("%s: %d migration_pending events in total, want %d (stderr: %s)", why, n, wantEvents, stderr.String())
+		}
+	}
+	bumpConfig := func(by time.Duration) {
+		t.Helper()
+		mtime := time.Now().Add(by)
+		if err := os.Chtimes(filepath.Join(cityPath, "city.toml"), mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const pointer = "Re-checking every"
+
+	pass("entering the pending class", 1, 1)
+	if !strings.Contains(stderr.String(), pointer) {
+		t.Fatalf("entering the class must log the pointer:\n%s", stderr.String())
+	}
+
+	// Inside the minute, city.toml changes: retried at once, same refusal.
+	bumpConfig(time.Minute)
+	pass("config change while pending", 2, 1)
+	if got := stderr.String(); strings.Contains(got, pointer) || !strings.Contains(got, "migration pending, next check in") {
+		t.Fatalf("a config-change retry of the same refusal must log the short line only:\n%s", got)
+	}
+
+	// Inside the minute, the bd binary changes: retried at once, same refusal.
+	fp = bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 2, ModTime: time.Unix(1700000600, 0)}
+	pass("bd change while pending", 3, 1)
+	if got := stderr.String(); !strings.Contains(got, "bd binary changed since the last init failure") || strings.Contains(got, pointer) {
+		t.Fatalf("a bd-change retry of the same refusal must log the retry and the short line only:\n%s", got)
+	}
+
+	// An early retry that leaves the class clears the latch, so the next
+	// entry is a new transition.
+	failure = "controller lock: lock held by another process"
+	bumpConfig(2 * time.Minute)
+	pass("config change, then a transient failure", 4, 1)
+	failure = "beads lifecycle: init city beads: " + bd14ProxiedRead
+	elapseInitBackoff(cr, key)
+	pass("re-entering the pending class", 5, 2)
+	if !strings.Contains(stderr.String(), pointer) {
+		t.Fatalf("re-entering the class must log the pointer again:\n%s", stderr.String())
 	}
 }
 
@@ -366,7 +466,7 @@ func TestReconcileCitiesEmitsMigrationPendingEventOncePerTransition(t *testing.T
 	cr := newCityRegistry()
 	key := canonicalTestPath(cityPath)
 	fp := bdBinaryFingerprint{Path: "/usr/bin/bd", Size: 1, ModTime: time.Unix(1700000000, 0)}
-	stubSupervisorBDFingerprint(t, key, &fp)
+	stubSupervisorBDFingerprint(t, &fp)
 	failure := "beads lifecycle: init city beads: " + bd14RemoteRefusal
 	calls := stubSupervisorPrepare(t, func(int) error { return errors.New(failure) })
 
@@ -393,7 +493,7 @@ func TestReconcileCitiesEmitsMigrationPendingEventOncePerTransition(t *testing.T
 	if err := json.Unmarshal(e.Payload, &payload); err != nil {
 		t.Fatalf("payload: %v (%s)", err, e.Payload)
 	}
-	want := events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Command: bdMigrateSchemaForceCommand}
+	want := events.BeadsSchemaMigrationPendingPayload{DBSchema: 66, BinarySchema: 74, Command: "bd migrate schema --force"}
 	if payload != want {
 		t.Fatalf("payload = %+v, want %+v", payload, want)
 	}

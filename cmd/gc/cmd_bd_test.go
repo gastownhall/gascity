@@ -1357,11 +1357,12 @@ func TestBdRigWorktreeStoreConsistentAcrossRawBdGcBdAndProviderStore(t *testing.
 
 	// Database identity is authoritative for this direct fixture. Keep the
 	// optional bd-context cross-check strict and fast without replacing the real
-	// raw bd and gc bd processes exercised below.
+	// raw bd and gc bd processes exercised below. The preflight's bd reads see
+	// no bd installed: the one bd failure the native-store promotion accepts.
 	originalRunner := beadsExecCommandRunnerWithEnv
 	beadsExecCommandRunnerWithEnv = func(map[string]string) beads.CommandRunner {
 		return func(string, string, ...string) ([]byte, error) {
-			return nil, errors.New("bd context unavailable in direct-Dolt fixture")
+			return nil, &exec.Error{Name: "bd", Err: exec.ErrNotFound}
 		}
 	}
 	t.Cleanup(func() { beadsExecCommandRunnerWithEnv = originalRunner })
