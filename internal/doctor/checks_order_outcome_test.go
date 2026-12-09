@@ -516,3 +516,234 @@ func orderOutcomeTestDetailNames(details []string) []string {
 	sort.Strings(names)
 	return names
 }
+
+// skipDeclaration is the order.skipped message the controller records when an
+// exec order exits 0 but declares a scope it could not run (#8520).
+const skipDeclaration = "partial: some scopes or steps did not run; not run: city (export failed)"
+
+// TestOrderOutcomeHealthy_FlagsOrderSkippingEveryRun reproduces #8520: an
+// order whose exec exits 0 but declares a skipped scope on every run records
+// order.completed followed by order.skipped. A day of such runs must not read
+// as a healthy order, and must not be counted as a failing one either.
+func TestOrderOutcomeHealthy_FlagsOrderSkippingEveryRun(t *testing.T) {
+	now := time.Now().UTC()
+	cityPath, cfg := orderFiringTestCity(t)
+	writeOrderFiringTestOrder(t, cityPath, "jsonl-export", "cooldown", "15m")
+
+	var evts []events.Event
+	for i := 96; i >= 1; i-- {
+		ts := now.Add(-time.Duration(i) * 15 * time.Minute)
+		evts = append(evts,
+			events.Event{Type: events.OrderCompleted, Ts: ts, Subject: "jsonl-export"},
+			events.Event{Type: events.OrderSkipped, Ts: ts, Subject: "jsonl-export", Message: skipDeclaration},
+		)
+	}
+	writeOrderFiringTestEvents(t, cityPath, evts...)
+
+	result := NewOrderOutcomeHealthyCheck(cfg, cityPath).Run(&CheckContext{CityPath: cityPath})
+	if result.Status == StatusOK {
+		t.Fatalf("96 consecutive runs that skipped the same scope reported OK: msg=%q details=%v", result.Message, result.Details)
+	}
+	if result.Severity != SeverityAdvisory {
+		t.Fatalf("severity = %v, want SeverityAdvisory", result.Severity)
+	}
+	if result.Message == "all scheduled orders succeeding" || strings.Contains(result.Message, "failing repeatedly") {
+		t.Fatalf("message = %q, want neutral text that neither claims success nor counts failures", result.Message)
+	}
+	if !strings.Contains(result.Message, "declared outcomes present") {
+		t.Fatalf("message = %q, want it to say declared outcomes are present", result.Message)
+	}
+	joined := strings.Join(result.Details, "\n")
+	if strings.Contains(joined, "last run succeeded") {
+		t.Fatalf("details = %v, must not claim success for a run that declared a skip", result.Details)
+	}
+	if !strings.Contains(joined, `"`+skipDeclaration+`"`) {
+		t.Fatalf("details = %v, want the declaration quoted verbatim", result.Details)
+	}
+	if want := "Inspect with: gc order check && gc order history jsonl-export"; result.FixHint != want {
+		t.Fatalf("FixHint = %q, want %q", result.FixHint, want)
+	}
+}
+
+func TestConsecutiveOrderFailuresSkipIsNotAFailure(t *testing.T) {
+	base := time.Date(2026, 8, 3, 0, 0, 0, 0, time.UTC)
+	const subject = "jsonl-export"
+	// Two failures, then a run that completed and declared a skip: the skip
+	// follows its completion, so it ends the streak exactly where the
+	// completion already did, and adds nothing to it.
+	outcomes := []events.Event{
+		outcomeEvent(1, subject, events.OrderFailed, base, "exit status 1"),
+		outcomeEvent(2, subject, events.OrderFailed, base.Add(time.Hour), "exit status 1"),
+		outcomeEvent(3, subject, events.OrderCompleted, base.Add(2*time.Hour), ""),
+		outcomeEvent(4, subject, events.OrderSkipped, base.Add(2*time.Hour), skipDeclaration),
+	}
+	streak, _, sawOutcome, skipped := consecutiveOrderFailures(outcomes, subject, nil, orderOutcomeStartGrace)
+	if streak != 0 || !sawOutcome || skipped != 0 {
+		t.Fatalf("streak=%d sawOutcome=%v skipped=%d, want 0/true/0", streak, sawOutcome, skipped)
+	}
+
+	// Failures after a declared skip still count in full.
+	outcomes = append(outcomes,
+		outcomeEvent(5, subject, events.OrderFailed, base.Add(3*time.Hour), "exit status 2"),
+		outcomeEvent(6, subject, events.OrderFailed, base.Add(4*time.Hour), "exit status 2"),
+		outcomeEvent(7, subject, events.OrderFailed, base.Add(5*time.Hour), "exit status 2"),
+	)
+	streak, lastMessage, _, _ := consecutiveOrderFailures(outcomes, subject, nil, orderOutcomeStartGrace)
+	if streak != 3 || lastMessage != "exit status 2" {
+		t.Fatalf("streak=%d last=%q, want 3 failures after the skip", streak, lastMessage)
+	}
+}
+
+func TestLatestOrderDeclaration(t *testing.T) {
+	base := time.Date(2026, 8, 3, 0, 0, 0, 0, time.UTC)
+	const subject = "jsonl-export"
+	completed := func(seq uint64) events.Event {
+		return outcomeEvent(seq, subject, events.OrderCompleted, base.Add(time.Duration(seq)*time.Minute), "")
+	}
+	skippedEvt := func(seq uint64, msg string) events.Event {
+		return outcomeEvent(seq, subject, events.OrderSkipped, base.Add(time.Duration(seq)*time.Minute), msg)
+	}
+	failed := func(seq uint64) events.Event {
+		return outcomeEvent(seq, subject, events.OrderFailed, base.Add(time.Duration(seq)*time.Minute), "exit status 1")
+	}
+	other := outcomeEvent(99, "other-order", events.OrderSkipped, base.Add(99*time.Minute), "other declaration")
+
+	for _, tc := range []struct {
+		name         string
+		outcomes     []events.Event
+		wantDeclared bool
+		wantMessage  string
+	}{
+		{"no events", nil, false, ""},
+		{"latest skip", []events.Event{completed(1), skippedEvt(2, skipDeclaration)}, true, skipDeclaration},
+		{"empty declaration still declared", []events.Event{completed(1), skippedEvt(2, "")}, true, ""},
+		{"newer clean run supersedes", []events.Event{completed(1), skippedEvt(2, skipDeclaration), completed(3)}, false, ""},
+		{"newer failure supersedes", []events.Event{completed(1), skippedEvt(2, skipDeclaration), failed(3)}, false, ""},
+		{"other subjects ignored", []events.Event{completed(1), skippedEvt(2, skipDeclaration), completed(3), other}, false, ""},
+		{"other subject skip does not leak", []events.Event{completed(1), other}, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			message, declared := latestOrderDeclaration(tc.outcomes, subject)
+			if declared != tc.wantDeclared || message != tc.wantMessage {
+				t.Fatalf("latestOrderDeclaration = (%q, %v), want (%q, %v)", message, declared, tc.wantMessage, tc.wantDeclared)
+			}
+		})
+	}
+}
+
+func TestDescribeOrderDeclarationQuotesWithoutParsing(t *testing.T) {
+	order := orders.Order{Name: "jsonl-export"}
+
+	detail := describeOrderDeclaration(order, skipDeclaration)
+	if want := `jsonl-export: last run declared an incomplete outcome "` + skipDeclaration + `"`; detail != want {
+		t.Fatalf("detail = %q, want %q", detail, want)
+	}
+
+	detail = describeOrderDeclaration(order, "  ")
+	if strings.Contains(detail, "succeeded") || strings.Contains(detail, `""`) {
+		t.Fatalf("empty declaration detail = %q, must neither claim success nor quote nothing", detail)
+	}
+	if !strings.Contains(detail, "no declaration message recorded") {
+		t.Fatalf("empty declaration detail = %q, want it to say no message was recorded", detail)
+	}
+}
+
+func TestOrderOutcomeHealthyDeclarationOrderings(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name        string
+		events      func(subject string) []events.Event
+		wantStatus  CheckStatus
+		wantMessage string
+		wantDetail  string
+	}{
+		{
+			name: "newer clean run after a skip reads as success",
+			events: func(s string) []events.Event {
+				return []events.Event{
+					{Type: events.OrderCompleted, Ts: now.Add(-30 * time.Minute), Subject: s},
+					{Type: events.OrderSkipped, Ts: now.Add(-30 * time.Minute), Subject: s, Message: skipDeclaration},
+					{Type: events.OrderCompleted, Ts: now.Add(-15 * time.Minute), Subject: s},
+				}
+			},
+			wantStatus:  StatusOK,
+			wantMessage: "all scheduled orders succeeding",
+			wantDetail:  "jsonl-export: last run succeeded",
+		},
+		{
+			name: "empty declaration is not success",
+			events: func(s string) []events.Event {
+				return []events.Event{
+					{Type: events.OrderCompleted, Ts: now.Add(-15 * time.Minute), Subject: s},
+					{Type: events.OrderSkipped, Ts: now.Add(-15 * time.Minute), Subject: s},
+				}
+			},
+			wantStatus:  StatusWarning,
+			wantMessage: "no repeated scheduled-order execution failures; declared outcomes present",
+			wantDetail:  "jsonl-export: last run declared an incomplete outcome (no declaration message recorded)",
+		},
+		{
+			name: "newer grace-suppressed failures keep the grace diagnostic",
+			events: func(s string) []events.Event {
+				return []events.Event{
+					{Type: events.OrderCompleted, Ts: now.Add(-40 * time.Minute), Subject: s},
+					{Type: events.OrderSkipped, Ts: now.Add(-40 * time.Minute), Subject: s, Message: skipDeclaration},
+					{Type: events.ControllerStarted, Ts: now.Add(-6 * time.Minute), Subject: "gc"},
+					{Type: events.OrderFailed, Ts: now.Add(-5 * time.Minute), Subject: s, Message: "exit status 1"},
+				}
+			},
+			wantStatus:  StatusOK,
+			wantMessage: "all scheduled orders succeeding",
+			wantDetail:  "jsonl-export: 1 recent failure(s) within controller-start grace window",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath, cfg := orderFiringTestCity(t)
+			writeOrderFiringTestOrder(t, cityPath, "jsonl-export", "cooldown", "15m")
+			writeOrderFiringTestEvents(t, cityPath, tc.events("jsonl-export")...)
+
+			result := NewOrderOutcomeHealthyCheck(cfg, cityPath).Run(&CheckContext{CityPath: cityPath})
+			if result.Status != tc.wantStatus || result.Message != tc.wantMessage {
+				t.Fatalf("status=%v message=%q, want %v %q; details=%v", result.Status, result.Message, tc.wantStatus, tc.wantMessage, result.Details)
+			}
+			if len(result.Details) != 1 || result.Details[0] != tc.wantDetail {
+				t.Fatalf("details = %v, want [%q]", result.Details, tc.wantDetail)
+			}
+		})
+	}
+}
+
+// A declared skip on one order must not change another order's failure count,
+// and the failure aggregate still wins the message and hint.
+func TestOrderOutcomeHealthyDeclarationDoesNotChangeFailureCount(t *testing.T) {
+	now := time.Now().UTC()
+	cityPath, cfg := orderFiringTestCity(t)
+	writeOrderFiringTestOrder(t, cityPath, "a-declaring", "cooldown", "15m")
+	writeOrderFiringTestOrder(t, cityPath, "b-failing", "cooldown", "15m")
+
+	var evts []events.Event
+	for i := 3; i >= 1; i-- {
+		ts := now.Add(-time.Duration(i) * 15 * time.Minute)
+		evts = append(evts,
+			events.Event{Type: events.OrderCompleted, Ts: ts, Subject: "a-declaring"},
+			events.Event{Type: events.OrderSkipped, Ts: ts, Subject: "a-declaring", Message: skipDeclaration},
+			events.Event{Type: events.OrderFailed, Ts: ts, Subject: "b-failing", Message: "exit status 1"},
+		)
+	}
+	writeOrderFiringTestEvents(t, cityPath, evts...)
+
+	result := NewOrderOutcomeHealthyCheck(cfg, cityPath).Run(&CheckContext{CityPath: cityPath})
+	if result.Status != StatusWarning {
+		t.Fatalf("status = %v, want StatusWarning", result.Status)
+	}
+	if result.Message != "1 order(s) failing repeatedly" {
+		t.Fatalf("message = %q, want exactly 1 failing order: a declaration is not a failure", result.Message)
+	}
+	if want := "Inspect with: gc order check && gc order history b-failing"; result.FixHint != want {
+		t.Fatalf("FixHint = %q, want %q", result.FixHint, want)
+	}
+	joined := strings.Join(result.Details, "\n")
+	if !strings.Contains(joined, "a-declaring: last run declared an incomplete outcome") || !strings.Contains(joined, "b-failing: 3 consecutive failures") {
+		t.Fatalf("details = %v, want both the declaration and the failure streak", result.Details)
+	}
+}
