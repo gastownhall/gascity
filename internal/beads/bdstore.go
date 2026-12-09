@@ -2627,9 +2627,14 @@ func bdWriteTarget(args []string) (operation, id string) {
 }
 
 // runBDTransientRead runs a read-only bd command, retrying on transient Dolt
-// connection errors (invalid connection, broken pipe, etc.). Reads are
-// idempotent so retry is unconditional on isBdAmbiguousWriteError, with no
-// stable-ID guard needed.
+// connection errors (invalid connection, broken pipe, etc). Reads are
+// idempotent so retry is unconditional on isBdReadRetryableError's transport
+// set, with no stable-ID guard needed. A read whose own exec budget expired
+// (ErrBDCommandTimeout) is returned after its single attempt, not retried:
+// after a full budget of server silence a quick retry has no better odds, and
+// retrying multiplied a wedged-Dolt read to minutes per call (#5256). The
+// controller and patrol loops re-issue reads on their next tick, which is the
+// redundancy this store relies on instead.
 func (s *BdStore) runBDTransientRead(args ...string) ([]byte, error) {
 	var (
 		out []byte
@@ -2637,12 +2642,24 @@ func (s *BdStore) runBDTransientRead(args ...string) ([]byte, error) {
 	)
 	for attempt := 1; attempt <= bdTransientReadAttempts; attempt++ {
 		out, err = s.runner(s.dir, "bd", args...)
-		if err == nil || !isBdAmbiguousWriteError(err) || attempt == bdTransientReadAttempts {
+		if err == nil || !isBdReadRetryableError(err) || attempt == bdTransientReadAttempts {
 			return out, err
 		}
 		time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
 	}
 	return out, err
+}
+
+// isBdReadRetryableError reports whether a failed read-only bd command is
+// worth another attempt: a transport fault the next try can clear, but never
+// a timeout of the runner's own per-command or caller budget — that error
+// wraps ErrBDCommandTimeout, and re-running a read against a server that
+// already cost a full budget of silence only multiplies the hang (#5256).
+// bd-reported transport timeouts ("context deadline exceeded" from bd's own
+// dial, a bare "timed out after" in bd's stderr) do not carry the sentinel —
+// only the runner's own deadline does — so they keep their retries.
+func isBdReadRetryableError(err error) bool {
+	return isBdAmbiguousWriteError(err) && !errors.Is(err, ErrBDCommandTimeout)
 }
 
 func (s *BdStore) bdTransientWriteArgs(args []string) []string {

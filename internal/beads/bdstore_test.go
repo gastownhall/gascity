@@ -664,6 +664,45 @@ func TestBdStoreGetRetriesTransientWispTierFailure(t *testing.T) {
 	}
 }
 
+// TestBdStoreReadDoesNotRetryOwnExecTimeout pins the read-retry loop's
+// behavior when the runner's own per-command or caller budget — not a
+// transport fault — is what failed the read (#5256). Such an error wraps
+// ErrBDCommandTimeout; retrying it multiplied a wedged-Dolt read from one
+// 120s budget to three (the reporter's "3+ minutes, never returned"). The
+// read must surface the error after a single attempt and keep the sentinel
+// visible to errors.Is through the store's error wrapping.
+func TestBdStoreReadDoesNotRetryOwnExecTimeout(t *testing.T) {
+	for name, readErr := range map[string]error{
+		// The form bdExecTimeoutError returns when its own per-command timer
+		// won the race.
+		"per-command": fmt.Errorf("timed out after 2m0s: %w", beads.ErrBDCommandTimeout),
+		// The form returned when the caller's shorter deadline won.
+		"caller deadline": fmt.Errorf("timed out after 200ms (caller deadline): %w", beads.ErrBDCommandTimeout),
+		// The form classifyBDExecResult returns when the killed command left
+		// stderr behind.
+		"with stderr": fmt.Errorf("timed out after 2m0s: %w: dolt wedged", beads.ErrBDCommandTimeout),
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			runner := func(_, _ string, args ...string) ([]byte, error) {
+				if args[0] != "list" {
+					t.Fatalf("unexpected bd command: %v", args)
+				}
+				calls++
+				return nil, readErr
+			}
+			s := beads.NewBdStore("/city", runner)
+			_, err := s.List(beads.ListQuery{Status: "open"})
+			if err == nil || !errors.Is(err, beads.ErrBDCommandTimeout) {
+				t.Fatalf("List error = %v, want it to wrap ErrBDCommandTimeout", err)
+			}
+			if calls != 1 {
+				t.Fatalf("bd list invocations = %d, want 1: a read whose own exec budget expired must not be retried", calls)
+			}
+		})
+	}
+}
+
 func TestBdStoreGetWispTierFailureWithNoMatchTextIsNotNotFound(t *testing.T) {
 	// A failure can carry bd's no-match wording without bd having answered:
 	// a transport fault that outlasted the read retries, or an infrastructure
