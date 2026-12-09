@@ -342,6 +342,12 @@ func toRecipeWithGraph(f *Formula, graphWorkflow bool) (*Recipe, error) {
 	if graphWorkflow {
 		rootStep.Metadata = map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow}
 		rootStep.Metadata[beadmeta.FormulaContractMetadataKey] = beadmeta.FormulaContractGraphV2
+		// An input_lifecycle declaration is workflow-root-only: the claim path
+		// reads it from the authoritative root, so non-root steps are never
+		// stamped (a copied step stamp would go stale and is ignored).
+		if lifecycle := NormalizedInputLifecycle(f); lifecycle != "" {
+			rootStep.Metadata[beadmeta.InputLifecycleMetadataKey] = lifecycle
+		}
 	} else if rootOnly {
 		rootStep.Metadata = map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWisp}
 	}

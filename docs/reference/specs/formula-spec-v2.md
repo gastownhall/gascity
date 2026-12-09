@@ -180,6 +180,7 @@ declaration as an error.
 | `description` | string | Human-readable description; supports `{{var}}` substitution |
 | `requires` | table | Host capability requirements. `formula_compiler` (a semver comparator) is the only axis; unknown axes fail with `formula.requirement_unknown` (section 5) |
 | `contract` | string | Deprecated v2 opt-in. Only valid value: `"graph.v2"`; anything else fails validation. Prefer `[requires]` (section 5) |
+| `input_lifecycle` | string | Workflow formulas only: `"external"` (default when absent) or `"graph"` — who owns settling the input convoy's work (section 3). Requires `formula_compiler = ">=2.1.0"` (section 5) |
 | `extends` | []string | Parent formulas to compose from (section 1.7) |
 | `vars` | table | Template variable declarations (section 1.4) |
 | `steps` | []table | Work items to create (section 1.3) |
@@ -552,7 +553,11 @@ The v2 compiler must emit a flat, topologically ordered graph:
 **Root stamping.** The recipe root is type `task` with
 `gc.kind = "workflow"` plus a `gc.formula_contract` marker recording the
 contract identifier (the same literal value accepted by the deprecated
-`contract` key). Sling additionally stamps the root with
+`contract` key). A declared `input_lifecycle` is stamped on the root as
+`gc.input_lifecycle` (`external` or `graph`); non-root steps never carry a
+compiler-generated lifecycle stamp — the claim path reads the declaration
+from the authoritative root only (section 3). Sling additionally stamps the
+root with
 `gc.input_convoy_id` (targeted invocations), `gc.graphv2_root_key` (an
 idempotency key deduplicating repeat instantiations of the same workflow),
 and `gc.graphv2_vars.v1` (runtime variable snapshot). Non-batch

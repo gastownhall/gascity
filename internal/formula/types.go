@@ -91,6 +91,15 @@ type Formula struct {
 	// "graph.v2" enables graph-first workflow compilation when formula_v2 is enabled.
 	Contract string `json:"contract,omitempty" toml:"contract,omitempty"`
 
+	// InputLifecycle declares who owns settling the workflow's input convoy
+	// work: "external" (absent default — input settled elsewhere retires the
+	// workflow) or "graph" (the workflow owns settlement, so input state never
+	// retires it; #8870). Workflow formulas only; the compiler stamps it on
+	// the workflow root as gc.input_lifecycle and requires
+	// [requires] formula_compiler = ">=2.1.0" (older compilers silently
+	// ignore the declaration and reproduce the data loss).
+	InputLifecycle string `json:"input_lifecycle,omitempty" toml:"input_lifecycle,omitempty"`
+
 	// Requires declares minimum host capabilities needed to compile this formula.
 	Requires *Requirements `json:"requires,omitempty" toml:"requires,omitempty"`
 
@@ -1052,6 +1061,25 @@ type AroundAdvice struct {
 
 	// After is a list of steps to insert after the target.
 	After []*AdviceStep `json:"after,omitempty"`
+}
+
+// NormalizedInputLifecycle returns f's input lifecycle declaration as the
+// canonical constant (case-insensitive), or "" when the formula declares none.
+// An unrecognized value also returns "": Validate and the compile-time
+// declaration check are the authorities that reject it, not this accessor.
+func NormalizedInputLifecycle(f *Formula) string {
+	if f == nil {
+		return ""
+	}
+	lifecycle := strings.TrimSpace(f.InputLifecycle)
+	switch {
+	case strings.EqualFold(lifecycle, beadmeta.InputLifecycleExternal):
+		return beadmeta.InputLifecycleExternal
+	case strings.EqualFold(lifecycle, beadmeta.InputLifecycleGraph):
+		return beadmeta.InputLifecycleGraph
+	default:
+		return ""
+	}
 }
 
 func requiresExplicitGraphContract(f *Formula) bool {

@@ -255,7 +255,12 @@ const (
 	Graphv2RootKeyMetadataKey            = "gc.graphv2_root_key"
 	IdempotencyKeyMetadataKey            = "gc.idempotency_key"
 	InputConvoyIDMetadataKey             = "gc.input_convoy_id"
-	InstantiatingMetadataKey             = "gc.instantiating"
+	// InputLifecycleMetadataKey declares who owns settling a workflow's input
+	// convoy work (see InputLifecycleExternal / InputLifecycleGraph). It is
+	// stamped only on workflow roots by the compiler; the claim path reads it
+	// from the authoritative root, never from a step's copied metadata.
+	InputLifecycleMetadataKey = "gc.input_lifecycle"
+	InstantiatingMetadataKey  = "gc.instantiating"
 	IterationMetadataKey                 = "gc.iteration"
 	ItemRootKeyMetadataKey               = "gc.item_root_key"
 	KindMetadataKey                      = "gc.kind"
@@ -741,6 +746,7 @@ var KnownMetadataKeys = []string{
 	IdempotencyKeyMetadataKey,
 	InitiatorMetadataKey,
 	InputConvoyIDMetadataKey,
+	InputLifecycleMetadataKey,
 	InstantiatingMetadataKey,
 	IterationMetadataKey,
 	ItemRootKeyMetadataKey,

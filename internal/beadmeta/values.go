@@ -95,6 +95,19 @@ const (
 // contract — the single most-branched-on metadata value in the engine.
 const FormulaContractGraphV2 = "graph.v2"
 
+// Values of InputLifecycleMetadataKey ("gc.input_lifecycle"): who owns
+// settling a workflow's input convoy work. External (also the behavior of an
+// absent stamp) keeps the claim path's terminal-input anti-repeat retirement:
+// input that is closed or handed off retires the workflow. Graph declares the
+// workflow itself owns settlement — its own steps may close or hand off the
+// input while finalization, teardown, and notices still owe their run, so
+// input state never retires a graph-owned workflow (#8870). The claim path
+// errors on any other stored value rather than guessing.
+const (
+	InputLifecycleExternal = "external"
+	InputLifecycleGraph    = "graph"
+)
+
 // Values of ScopeRoleMetadataKey ("gc.scope_role"): the role a bead plays
 // inside a scope. The scope reconciler in internal/dispatch/runtime.go branches
 // on exact agreement between writers (dispatch, formula, cmd/gc) and readers.

@@ -726,6 +726,69 @@ timeout = "30s"
 	requireErrorContains(t, err, `[requires] formula_compiler = ">=2.0.0"`)
 }
 
+// TestCompileInputLifecycleStampsWorkflowRoot pins the compiled shape of an
+// input_lifecycle declaration (#8870): the workflow root carries
+// gc.input_lifecycle (graph or external) beside its contract stamp, non-root
+// steps receive no compiler-generated lifecycle stamp, and the ">=2.1.0"
+// requirement the declaration needs is satisfiable by this host.
+func TestCompileInputLifecycleStampsWorkflowRoot(t *testing.T) {
+	enableV2ForTest(t)
+	for _, tc := range []struct {
+		name      string
+		declared  string
+		wantStamp string
+	}{
+		{name: "graph", declared: "graph", wantStamp: beadmeta.InputLifecycleGraph},
+		{name: "external", declared: "external", wantStamp: beadmeta.InputLifecycleExternal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			formulaContent := fmt.Sprintf(`
+formula = "settle-notice"
+input_lifecycle = %q
+
+[requires]
+formula_compiler = ">=2.1.0"
+
+[[steps]]
+id = "settle"
+title = "Settle the source work"
+
+[[steps]]
+id = "notice"
+title = "Send the completion notice"
+needs = ["settle"]
+`, tc.declared)
+			if err := os.WriteFile(filepath.Join(dir, "settle-notice.toml"), []byte(formulaContent), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			recipe, err := Compile(context.Background(), "settle-notice", []string{dir}, nil)
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			root := recipe.RootStep()
+			if root == nil {
+				t.Fatal("root step missing")
+			}
+			if got := root.Metadata[beadmeta.InputLifecycleMetadataKey]; got != tc.wantStamp {
+				t.Fatalf("root %s = %q, want %q", beadmeta.InputLifecycleMetadataKey, got, tc.wantStamp)
+			}
+			if got := root.Metadata["gc.kind"]; got != "workflow" {
+				t.Fatalf("root gc.kind = %q, want workflow", got)
+			}
+			for _, step := range recipe.Steps {
+				if step.IsRoot {
+					continue
+				}
+				if got, ok := step.Metadata[beadmeta.InputLifecycleMetadataKey]; ok {
+					t.Fatalf("non-root step %s carries compiler-stamped %s = %q; lifecycle is root-only",
+						step.ID, beadmeta.InputLifecycleMetadataKey, got)
+				}
+			}
+		})
+	}
+}
+
 func TestCompileCheckSyntaxWithGraphContractMarksWorkflowRoot(t *testing.T) {
 	enableV2ForTest(t)
 

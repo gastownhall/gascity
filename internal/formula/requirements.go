@@ -11,7 +11,12 @@ import (
 )
 
 const (
-	currentFormulaCompilerCapability = "2.0.0"
+	// currentFormulaCompilerCapability is 2.1.0: this compiler understands the
+	// input_lifecycle declaration (#8870). A formula declaring it requires
+	// ">=2.1.0" so a 2.0.0 host rejects the formula instead of silently
+	// ignoring the top-level key and losing the workflow's tail to the
+	// terminal-input retirement.
+	currentFormulaCompilerCapability = "2.1.0"
 	defaultFormulaCompilerCapability = "1.0.0"
 	graphV2Requirement               = ">=2.0.0"
 )
