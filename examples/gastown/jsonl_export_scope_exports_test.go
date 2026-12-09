@@ -256,3 +256,172 @@ func TestJsonlExportRecordsFailingAndSucceedingScopesIndependently(t *testing.T)
 		t.Fatalf("exported rig must carry last_export_at: %v", rig)
 	}
 }
+
+// jsonlExportRigListJSON builds a gc rig list payload with the given rigs.
+func jsonlExportRigListJSON(rigs ...string) string {
+	entries := make([]string, 0, len(rigs))
+	for _, name := range rigs {
+		entries = append(entries, `{"name":"`+name+`"}`)
+	}
+	return `{"rigs":[` + strings.Join(entries, ",") + `]}`
+}
+
+// TestJsonlExportPrunesScopeExportsForRemovedAndSuspendedRigs: entries for
+// rigs that are no longer exported — removed from the city or suspended — are
+// dropped once rig enumeration succeeds, while the city entry survives.
+func TestJsonlExportPrunesScopeExportsForRemovedAndSuspendedRigs(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+
+	writeMultiRecordDoltStub(t, binDir, 3)
+	writeJsonlExportGCStub(t, binDir)
+
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+	env["FAKE_RIG_LIST_JSON"] = jsonlExportRigListJSON("api")
+	env["FAKE_SCOPE_DBS"] = "rig:api=apidb"
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+	scopeExportsEntry(t, readJsonlExportState(t, stateDir), "rig:api")
+
+	env["FAKE_RIG_LIST_JSON"] = jsonlExportRigListJSON()
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+	state := readJsonlExportState(t, stateDir)
+	scopes := scopeExportsRecord(t, state)["scopes"].(map[string]any)
+	if _, ok := scopes["rig:api"]; ok {
+		t.Fatalf("removed rig's entry must be pruned: %v", scopes)
+	}
+	scopeExportsEntry(t, state, "city")
+
+	env["FAKE_RIG_LIST_JSON"] = `{"rigs":[{"name":"api","suspended":true}]}`
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+	scopes = scopeExportsRecord(t, readJsonlExportState(t, stateDir))["scopes"].(map[string]any)
+	if _, ok := scopes["rig:api"]; ok {
+		t.Fatalf("suspended rig's entry must be pruned: %v", scopes)
+	}
+}
+
+// TestJsonlExportDropsUntrackableScopeLabels: scopes the archive cannot hold
+// a fact for — not a bd store, embedded mode, or a duplicate of an
+// already-visited database — stop being tracked; the first scope owns the
+// shared database's result.
+func TestJsonlExportDropsUntrackableScopeLabels(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{"not-bd", map[string]string{"FAKE_RIG_LIST_JSON": jsonlExportRigListJSON("api"), "FAKE_NOT_BD_SCOPES": "rig:api"}},
+		{"embedded", map[string]string{"FAKE_RIG_LIST_JSON": jsonlExportRigListJSON("api"), "FAKE_SQL_UNSUPPORTED_SCOPES": "rig:api"}},
+		{"duplicate-db", map[string]string{
+			"FAKE_RIG_LIST_JSON": jsonlExportRigListJSON("api"),
+			"FAKE_SCOPE_DBS":     "city=shared rig:api=shared",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			binDir := t.TempDir()
+			stateDir := t.TempDir()
+			gcLog := filepath.Join(t.TempDir(), "gc.log")
+			mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+			archiveRepo := filepath.Join(cityDir, "archive")
+
+			writeMultiRecordDoltStub(t, binDir, 3)
+			writeJsonlExportGCStub(t, binDir)
+			if err := os.WriteFile(filepath.Join(stateDir, "jsonl-export-state.json"),
+				[]byte(`{"scope_exports":{"last_run_at":"2026-12-01T00:00:00Z","scopes":{"rig:api":{"tracked_since":"2026-12-01T00:00:00Z"}}}}`), 0o644); err != nil {
+				t.Fatalf("seeding state: %v", err)
+			}
+
+			env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+			state := readJsonlExportState(t, stateDir)
+			scopes := scopeExportsRecord(t, state)["scopes"].(map[string]any)
+			if _, ok := scopes["rig:api"]; ok {
+				t.Fatalf("untrackable rig:api entry must be dropped: %v", scopes)
+			}
+			if _, ok := scopes["city"]; !ok {
+				t.Fatalf("city entry missing: %v", scopes)
+			}
+		})
+	}
+}
+
+// TestJsonlExportRetainsRigEntriesWhenEnumerationFails: when gc rig list
+// fails, rig scopes were not visited and their prior entries must survive —
+// a failed enumeration must not read as rigs removed.
+func TestJsonlExportRetainsRigEntriesWhenEnumerationFails(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+
+	writeMultiRecordDoltStub(t, binDir, 3)
+	writeJsonlExportGCStub(t, binDir)
+
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+	env["FAKE_RIG_LIST_JSON"] = jsonlExportRigListJSON("api")
+	env["FAKE_SCOPE_DBS"] = "rig:api=apidb"
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+	env["FAKE_RIG_LIST_JSON"] = ""
+	env["FAKE_RIG_LIST_FAIL"] = "1"
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+	state := readJsonlExportState(t, stateDir)
+	rig := scopeExportsEntry(t, state, "rig:api")
+	if _, ok := rig["last_export_at"]; !ok {
+		t.Fatalf("prior rig entry must survive failed enumeration: %v", rig)
+	}
+	scopeExportsEntry(t, state, "city")
+}
+
+// TestJsonlExportPreservesUnvisitedHaltScopeEntries: when a spike HALTs the
+// run on the city scope, planned rig scopes were never visited — their
+// entries survive as they were, and no success is invented for them.
+func TestJsonlExportPreservesUnvisitedHaltScopeEntries(t *testing.T) {
+	cityDir := t.TempDir()
+	binDir := t.TempDir()
+	stateDir := t.TempDir()
+	gcLog := filepath.Join(t.TempDir(), "gc.log")
+	mailLog := filepath.Join(t.TempDir(), "gc-mail.log")
+	archiveRepo := filepath.Join(cityDir, "archive")
+
+	// prev=100 vs current=10: a 90% drop that HALTs the run on the city scope.
+	initSeedArchive(t, archiveRepo, 100)
+	writeMultiRecordDoltStub(t, binDir, 10)
+	writeJsonlExportGCStub(t, binDir)
+	if err := os.WriteFile(filepath.Join(stateDir, "jsonl-export-state.json"),
+		[]byte(`{"scope_exports":{"last_run_at":"2026-12-01T00:00:00Z","scopes":{"rig:one":{"tracked_since":"2026-12-01T00:00:00Z"}}}}`), 0o644); err != nil {
+		t.Fatalf("seeding state: %v", err)
+	}
+
+	env := jsonlExportEnv(t, cityDir, binDir, stateDir, archiveRepo, gcLog, mailLog)
+	env["FAKE_RIG_LIST_JSON"] = jsonlExportRigListJSON("one")
+	runScript(t, coreScriptPath("jsonl-export.sh"), env)
+
+	gcData, err := os.ReadFile(gcLog)
+	if err != nil || !strings.Contains(string(gcData), "HALTED on spike detection") {
+		t.Fatalf("expected a spike HALT; err=%v gc log:\n%s", err, gcData)
+	}
+
+	state := readJsonlExportState(t, stateDir)
+	rig := scopeExportsEntry(t, state, "rig:one")
+	if got := rig["tracked_since"]; got != "2026-12-01T00:00:00Z" {
+		t.Fatalf("unvisited HALT scope's entry changed: %v", rig)
+	}
+	if _, ok := rig["last_export_at"]; ok {
+		t.Fatalf("success invented for an unvisited scope: %v", rig)
+	}
+	city := scopeExportsEntry(t, state, "city")
+	if _, ok := city["last_export_at"]; !ok {
+		t.Fatalf("the HALT-triggering city scope did export and must be stamped: %v", city)
+	}
+}

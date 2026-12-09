@@ -1226,21 +1226,35 @@ scope_export_result() {
 # unchanged exports and the HALT-triggering scope — get last_export_at set to
 # the run time. Unreachable or export-failing scopes keep their entry exactly
 # as it was — a last_export_at is never advanced by a failure — and a label
-# with no entry yet starts at tracked_since instead of inventing success. A
-# transform or primary-write failure is loud and aborts the run: silently
-# dropping or corrupting the record would hide the archive gap this record
-# exists to expose.
+# with no entry yet starts at tracked_since instead of inventing success.
+# Scopes the archive can never hold a fact for — not a bd store, embedded
+# mode, or a database another scope already owns — are dropped from the map,
+# and entries for scopes this run did not plan (rigs removed or suspended)
+# are pruned, but only when rig enumeration succeeded: a failed enumeration
+# must not read as rigs removed. A transform or primary-write failure is loud
+# and aborts the run: silently dropping or corrupting the record would hide
+# the archive gap this record exists to expose.
 record_scope_exports() {
     local updated
     if ! updated=$(read_state_json | jq -c \
         --arg run_at "$SCOPE_EXPORT_RUN_AT" \
-        --arg results "$SCOPE_EXPORT_RESULTS" '
+        --arg results "$SCOPE_EXPORT_RESULTS" \
+        --arg planned "$SCOPE_EXPORT_PLANNED" \
+        --argjson prune "$SCOPE_EXPORT_PRUNE" '
         ($results | split("\n") | map(select(length > 0) | split("\t") | {label: .[0], outcome: .[1]})) as $visited
+        | ($planned | split("\n") | map(select(length > 0))) as $planned_labels
         | (.scope_exports.scopes // {}) as $scopes
         | ($visited | map(select(.outcome == "exported") | .label)
             | reduce .[] as $label ($scopes; .[$label] = {last_export_at: $run_at})) as $scopes
         | ($visited | map(select(.outcome == "failed") | .label)
             | reduce .[] as $label ($scopes; if has($label) then . else .[$label] = {tracked_since: $run_at} end)) as $scopes
+        | ($visited | map(select(.outcome == "dropped") | .label)
+            | reduce .[] as $label ($scopes; del(.[$label]))) as $scopes
+        | (if $prune == 1 then
+            ($scopes | with_entries(select(.key as $k | ($planned_labels | index($k)) != null)))
+          else
+            $scopes
+          end) as $scopes
         | .scope_exports = {last_run_at: $run_at, scopes: $scopes}
     '); then
         echo "jsonl-export: recording scope exports in state failed" >&2
@@ -1254,15 +1268,23 @@ record_scope_exports() {
 # coherent moment.
 SCOPE_EXPORT_RUN_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 SCOPE_EXPORT_RESULTS=""
+# SCOPE_EXPORT_PLANNED mirrors SCOPE_SPECS as scope labels; entries for labels
+# not planned this run are pruned unless enumeration itself failed
+# (SCOPE_EXPORT_PRUNE=0), in which case nothing is pruned.
+SCOPE_EXPORT_PLANNED="city"
+SCOPE_EXPORT_PRUNE=1
 SCOPE_SPECS="city"
 if RIG_NAMES=$(core_rig_names); then
     while IFS= read -r rig_name; do
         [ -n "$rig_name" ] || continue
+        SCOPE_EXPORT_PLANNED="$SCOPE_EXPORT_PLANNED
+rig:$rig_name"
         SCOPE_SPECS="$SCOPE_SPECS
 rig $rig_name"
     done <<< "$RIG_NAMES"
 else
     echo "jsonl-export: gc rig list failed; exporting the city scope only" >&2
+    SCOPE_EXPORT_PRUNE=0
     order_outcome_scope_skipped "rigs" "rig list unavailable"
 fi
 trap order_outcome_write EXIT
@@ -1276,6 +1298,7 @@ while IFS= read -r SCOPE_SPEC; do
         if [ "$SCOPE_NOT_BD" -eq 1 ]; then
             echo "jsonl-export: $SCOPE_LABEL is not a bd bead store; nothing to export there"
             order_outcome_scope_skipped "$SCOPE_LABEL" "not a bd bead store"
+            scope_export_result "$SCOPE_LABEL" dropped
             continue
         fi
         if [ "$SCOPE_SQL_UNSUPPORTED" -eq 1 ]; then
@@ -1283,6 +1306,7 @@ while IFS= read -r SCOPE_SPEC; do
             TOTAL_DBS=$((TOTAL_DBS + 1))
             record_not_archived_scope "$SCOPE_LABEL"
             order_outcome_scope_skipped "$SCOPE_LABEL" "bead store serves no SQL (bd embedded mode)"
+            scope_export_result "$SCOPE_LABEL" dropped
             continue
         fi
         echo "jsonl-export: $SCOPE_LABEL unreachable through gc bd: $SCOPE_LAST_ERROR" >&2
@@ -1298,6 +1322,9 @@ $VISITED_DBS
         *"
 $SCOPE_DB
 "*)
+            # Another scope already exported this database; only the first
+            # scope owns the archive fact for it.
+            scope_export_result "$SCOPE_LABEL" dropped
             continue
             ;;
     esac
