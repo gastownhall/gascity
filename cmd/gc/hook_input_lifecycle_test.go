@@ -78,3 +78,40 @@ func TestHookClaimKeepsGraphOwnedTailAfterInputSettles(t *testing.T) {
 		})
 	}
 }
+
+// TestHookClaimRetiresExternalInputWorkflow pins the default lifecycle: a
+// workflow root that declares no input lifecycle, or declares it external,
+// still retires at claim time once its input is terminal or handed off to
+// another lane — the root and its open step close as skipped and the
+// candidate is not handed out.
+func TestHookClaimRetiresExternalInputWorkflow(t *testing.T) {
+	for _, lifecycle := range []string{"", beadmeta.InputLifecycleExternal} {
+		for _, memberStatus := range []string{"closed", "handed_off"} {
+			name := "undeclared/" + memberStatus
+			if lifecycle != "" {
+				name = lifecycle + "/" + memberStatus
+			}
+			t.Run(name, func(t *testing.T) {
+				store, root, step := seedDoneWorkflow(t, memberStatus)
+				if lifecycle != "" {
+					stampInputLifecycle(t, store, root.ID, lifecycle)
+				}
+
+				kept, stderr := retireOverStore(store, step)
+
+				if len(kept) != 0 {
+					t.Fatalf("kept = %v, want the step retired (stderr=%q)", kept, stderr)
+				}
+				for _, id := range []string{root.ID, step.ID} {
+					got, err := store.Get(id)
+					if err != nil {
+						t.Fatalf("get %s: %v", id, err)
+					}
+					if got.Status != "closed" || got.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped {
+						t.Errorf("%s status=%q outcome=%q, want closed/%s", id, got.Status, got.Metadata[beadmeta.OutcomeMetadataKey], beadmeta.OutcomeSkipped)
+					}
+				}
+			})
+		}
+	}
+}

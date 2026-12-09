@@ -27,12 +27,18 @@ import (
 // finalize-local runs, followed by a checked, retried report and a dependent
 // notice. Real controls and real claim-time input retirement drive it to
 // completion: finalization and both report attempts run, and the notice is
-// delivered exactly once. The graph lives in a SQLite store, the input in a
-// FileStore; the worker query is the graph's ready projection and every hook
-// seam is private, so no default read or mutation reaches a live store.
+// delivered exactly once. The external-control scenario compiles the same
+// workflow with external input and pins its retirement right after settlement.
+// The graph lives in a SQLite store, the input in a FileStore; the worker
+// query is the graph's ready projection and every hook seam is private, so no
+// default read or mutation reaches a live store.
 func TestInputLifecycleCompiledSettlementToNotice(t *testing.T) {
-	for _, scenario := range []string{"success", "finalize-fails"} {
+	for _, scenario := range []string{"success", "finalize-fails", "external-control"} {
 		t.Run(scenario, func(t *testing.T) {
+			lifecycle := beadmeta.InputLifecycleGraph
+			if scenario == "external-control" {
+				lifecycle = beadmeta.InputLifecycleExternal
+			}
 			dir := t.TempDir()
 			if err := os.WriteFile(filepath.Join(dir, "city.toml"), []byte("[workspace]\nname = 'fixture'\n"), 0o600); err != nil {
 				t.Fatal(err)
@@ -42,7 +48,7 @@ func TestInputLifecycleCompiledSettlementToNotice(t *testing.T) {
 				t.Fatal(err)
 			}
 			body := `formula = "lifecycle"
-input_lifecycle = "graph"
+input_lifecycle = "` + lifecycle + `"
 [requires]
 formula_compiler = ">=2.1.0"
 [[steps]]
@@ -239,19 +245,21 @@ metadata = { "fixture.stage" = "notice", "gc.run_target" = "worker", "gc.kind" =
 					t.Fatal(err)
 				}
 			}
-			want := "pass"
-			if scenario == "finalize-fails" {
+			want, wantReports, wantNotices, wantFinalizes := "pass", 2, 1, 1
+			switch scenario {
+			case "finalize-fails":
 				want = "fail"
+			case "external-control":
+				// External input retires the workflow at the first claim
+				// after settlement: nothing past settle runs.
+				want, wantReports, wantNotices, wantFinalizes = "skipped", 0, 0, 0
 			}
 			root, err := graph.Get(result.RootID)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if root.Status != "closed" || root.Metadata["gc.outcome"] != want || reports != 2 || notices != 1 {
-				t.Fatalf("root=%s/%s want=%s report attempts=%d notice=%d finalize=%d", root.Status, root.Metadata["gc.outcome"], want, reports, notices, finalizes)
-			}
-			if finalizes != 1 {
-				t.Fatal("ordinary finalize did not execute exactly once")
+			if root.Status != "closed" || root.Metadata["gc.outcome"] != want || reports != wantReports || notices != wantNotices || finalizes != wantFinalizes {
+				t.Fatalf("root=%s/%s want=%s report attempts=%d (want %d) notice=%d (want %d) finalize=%d (want %d)", root.Status, root.Metadata["gc.outcome"], want, reports, wantReports, notices, wantNotices, finalizes, wantFinalizes)
 			}
 			members, err := molecule.ListSubtree(beadstest.GraphMolecule(graph), result.RootID)
 			if err != nil {
