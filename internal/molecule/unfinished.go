@@ -35,7 +35,8 @@ type UnfinishedInstantiation struct {
 // it is open, carries gc.instantiating and is not molecule_failed. It returns
 // nil for a closed root, a molecule_failed root, or a chain with no fenced
 // bead. Members are the beads whose gc.root_bead_id names root, read across
-// both tiers, so a chain killed before its edges were wired is still found.
+// both tiers, so a chain killed before its edges were wired is still found;
+// beads an attached sub-DAG owns are not members.
 func FindUnfinishedInstantiation(store beads.MoleculeTarget, root beads.Bead) (*UnfinishedInstantiation, error) {
 	if root.Status == "closed" || root.Metadata[beadmeta.MoleculeFailedMetadataKey] == "true" {
 		return nil, nil
@@ -175,12 +176,31 @@ func isInstantiationFenced(b beads.Bead) bool {
 		b.Metadata[beadmeta.MoleculeFailedMetadataKey] != "true"
 }
 
+// attachOwnerMetadataKeys mark a bead as part of a sub-DAG grafted onto the
+// root by Attach. Such beads share the root's gc.root_bead_id but are
+// activated and recovered by the attach path, not by the keyed pass.
+// "idempotency_key" is the literal Instantiate writes for Options.IdempotencyKey.
+var attachOwnerMetadataKeys = []string{
+	beadmeta.AttachRootIDMetadataKey,
+	beadmeta.IdempotencyKeyMetadataKey,
+	"idempotency_key",
+}
+
+func isAttachOwned(b beads.Bead) bool {
+	for _, key := range attachOwnerMetadataKeys {
+		if strings.TrimSpace(b.Metadata[key]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // listOwnChainMembers returns the beads whose gc.root_bead_id names rootID,
-// excluding the root itself, read across both tiers.
+// read across both tiers, excluding the root itself and attach-owned beads.
 func listOwnChainMembers(store beads.MoleculeTarget, rootID string) ([]beads.Bead, error) {
 	members, err := store.ListByMetadata(map[string]string{beadmeta.RootBeadIDMetadataKey: rootID}, 0, beads.IncludeClosed, beads.WithBothTiers)
 	if err != nil {
 		return nil, fmt.Errorf("listing members of %s: %w", rootID, err)
 	}
-	return slices.DeleteFunc(members, func(b beads.Bead) bool { return b.ID == rootID }), nil
+	return slices.DeleteFunc(members, func(b beads.Bead) bool { return b.ID == rootID || isAttachOwned(b) }), nil
 }

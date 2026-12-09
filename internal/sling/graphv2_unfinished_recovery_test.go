@@ -221,3 +221,39 @@ func TestSlingRelaunchResumesChainKilledDuringActivation(t *testing.T) {
 		t.Fatalf("resumed root %s = status %q molecule_failed %q, want open and unmarked", root.ID, root.Status, root.Metadata[beadmeta.MoleculeFailedMetadataKey])
 	}
 }
+
+// TestSlingRelaunchAdoptsRootWhoseOnlyFencedBeadIsAttachOwned (#6179 AC-5): a
+// fenced bead owned by an attached sub-DAG has its own recovery, so the
+// relaunch adopts the healthy root exactly as before and leaves the bead as
+// it was.
+func TestSlingRelaunchAdoptsRootWhoseOnlyFencedBeadIsAttachOwned(t *testing.T) {
+	f := newUnfinishedLaunchFixture(t)
+	store := f.deps.Store
+	attached, err := store.Create(beads.Bead{Title: "attached", Type: "task", Metadata: map[string]string{
+		beadmeta.RootBeadIDMetadataKey:   f.rootID,
+		beadmeta.AttachRootIDMetadataKey: "attach-owner",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beadstest.FenceAsUnfinishedInstantiation(t, store, attached.ID)
+	before, err := store.Get(attached.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := f.launch()
+	if err != nil {
+		t.Fatalf("relaunch: %v", err)
+	}
+	if res.RootID != f.rootID {
+		t.Fatalf("relaunch returned root %s, want the healthy root %s adopted", res.RootID, f.rootID)
+	}
+	after, err := store.Get(attached.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(after, before) {
+		t.Fatalf("attach-owned bead %s was written:\n got  %+v\n want %+v", attached.ID, after, before)
+	}
+}
