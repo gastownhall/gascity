@@ -237,3 +237,59 @@ func TestCityRuntimeReloadAppliesCityScopedProviderEnvWhenOneRigBeadsInitFails(t
 		t.Fatalf("stderr = %q, want no whole-city reload refusal", stderr.String())
 	}
 }
+
+// countScopeOpens counts how many times the opener log names scopeRoot.
+func countScopeOpens(opened *[]string, scopeRoot string) int {
+	n := 0
+	for _, root := range *opened {
+		if root == scopeRoot {
+			n++
+		}
+	}
+	return n
+}
+
+// TestCityRuntimeReloadKeepsAnUnservedRigsStoreHandle pins the store side of
+// the reload degrade: the rig the lifecycle could not serve keeps the store
+// handle the controller already holds, and is not re-opened. Its scope was
+// left untouched on disk (no metadata was materialized for it), so a rebuild
+// would neither find better data nor serve the rig — only drop the working
+// handle and re-run the provider op the refusal just came from.
+func TestCityRuntimeReloadKeepsAnUnservedRigsStoreHandle(t *testing.T) {
+	cityPath, qcorePath, t3codePath, _ := newTwoRigDegradeCity(t, degradeFailQcore)
+	writeTwoRigCityAndSite(t, cityPath, qcorePath, t3codePath, "1")
+
+	cfg, err := config.Load(osFS{}, filepath.Join(cityPath, "city.toml"))
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if _, err := config.ApplySiteBindings(osFS{}, cityPath, cfg); err != nil {
+		t.Fatalf("apply site bindings: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	cr, cs, opened := newTwoRigReloadRuntime(t, cityPath, cfg, &stdout, &stderr)
+
+	qcoreStore := cs.beadStores["qcore"]
+	if qcoreStore == nil {
+		t.Fatal("precondition: controller state holds no store for rig qcore")
+	}
+	qcoreScope := resolveStoreScopeRoot(cityPath, qcorePath)
+	opensBefore := countScopeOpens(opened, qcoreScope)
+
+	writeTwoRigCityAndSite(t, cityPath, qcorePath, t3codePath, "2")
+	lastProviderName := "fake"
+	reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceManual)
+
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("reply.Outcome = %q (err=%q), want %q; stderr=%q", reply.Outcome, reply.Error, reloadOutcomeApplied, stderr.String())
+	}
+	if !warningsContain(reply.Warnings, "qcore") {
+		t.Fatalf("reply.Warnings = %v, want the failed rig reported by name (qcore)", reply.Warnings)
+	}
+	if got := cs.beadStores["qcore"]; got == nil || got != qcoreStore {
+		t.Fatal("the unserved rig's store handle was replaced by the reload; the untouched scope must keep the handle the controller already holds")
+	}
+	if n := countScopeOpens(opened, qcoreScope); n != opensBefore {
+		t.Fatalf("rig store opener ran %d time(s) for qcore's scope across the reload, want the %d from construction (no re-open of the unserved rig)", n, opensBefore)
+	}
+}
