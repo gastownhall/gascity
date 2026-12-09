@@ -5991,6 +5991,115 @@ func TestCityRuntimeReloadSameRevisionRefreshesStoresWhenMetadataChanges(t *test
 	}
 }
 
+// writeCityRuntimeConfigWithRig writes the standard reload-test city config
+// plus a declared rig with no machine-local path binding.
+func writeCityRuntimeConfigWithRig(t *testing.T, tomlPath, rigName string) {
+	t.Helper()
+	writeCityRuntimeConfig(t, tomlPath, "fake")
+	data, err := os.ReadFile(tomlPath)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	data = append(data, []byte("\n[[rigs]]\nname = \""+rigName+"\"\n")...)
+	if err := os.WriteFile(tomlPath, data, 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+}
+
+// writeCityRuntimeSiteBinding binds one declared rig to rigDir in the city's
+// .gc/site.toml.
+func writeCityRuntimeSiteBinding(t *testing.T, cityPath, rigName, rigDir string) {
+	t.Helper()
+	sitePath := filepath.Join(cityPath, ".gc", "site.toml")
+	if err := os.MkdirAll(filepath.Dir(sitePath), 0o755); err != nil {
+		t.Fatalf("create .gc dir: %v", err)
+	}
+	binding := "[[rig]]\nname = \"" + rigName + "\"\npath = \"" + rigDir + "\"\n"
+	if err := os.WriteFile(sitePath, []byte(binding), 0o644); err != nil {
+		t.Fatalf("write site binding: %v", err)
+	}
+}
+
+// gastownhall/gascity#9053: a rig declared in city.toml whose .gc/site.toml
+// binding is written after the runtime adopted the current revision must get
+// its bead lifecycle on the next manual reload. The binding changes the
+// effective config (the rig's path), so the reload takes the full path — the
+// lifecycle runs with the bound path, the config is adopted, and the revision
+// advances — instead of reporting "no config changes".
+func TestCityRuntimeReloadRunsBeadsLifecycleWhenSiteBindingBindsDeclaredRig(t *testing.T) {
+	cityPath := t.TempDir()
+	tomlPath := filepath.Join(cityPath, "city.toml")
+	writeCityRuntimeConfigWithRig(t, tomlPath, "frontend")
+
+	cfg, configRev := loadCityRuntimeControllerConfig(t, cityPath)
+	if len(cfg.Rigs) != 1 || cfg.Rigs[0].Path != "" {
+		t.Fatalf("precondition: rigs = %+v, want one unbound rig", cfg.Rigs)
+	}
+
+	var lifecycleRigPaths [][]string
+	prevLifecycle := cityRuntimeStartBeadsLifecycle
+	cityRuntimeStartBeadsLifecycle = func(_ string, _ string, lcCfg *config.City, _ cityStoreRecord, _ io.Writer) error {
+		var paths []string
+		for _, r := range lcCfg.Rigs {
+			paths = append(paths, r.Path)
+		}
+		lifecycleRigPaths = append(lifecycleRigPaths, paths)
+		return nil
+	}
+	t.Cleanup(func() { cityRuntimeStartBeadsLifecycle = prevLifecycle })
+
+	sp := runtime.NewFake()
+	var stdout bytes.Buffer
+	cr := newTestCityRuntime(t, CityRuntimeParams{
+		CityPath:  cityPath,
+		CityName:  "test-city",
+		TomlPath:  tomlPath,
+		ConfigRev: configRev,
+		Cfg:       cfg,
+		SP:        sp,
+		BuildFn: func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+			return DesiredStateResult{State: map[string]TemplateParams{}}
+		},
+		Dops:   newDrainOps(sp),
+		Rec:    events.Discard,
+		Stdout: &stdout,
+		Stderr: io.Discard,
+	})
+
+	rigDir := t.TempDir()
+	writeCityRuntimeSiteBinding(t, cityPath, "frontend", rigDir)
+
+	lastProviderName := "fake"
+	reply := cr.reloadConfigTraced(context.Background(), &lastProviderName, cityPath, nil, reloadSourceManual)
+
+	if reply.Outcome != reloadOutcomeApplied {
+		t.Fatalf("reply.Outcome = %q (error %q), want %q", reply.Outcome, reply.Error, reloadOutcomeApplied)
+	}
+	sawBoundPath := false
+	for _, call := range lifecycleRigPaths {
+		for _, path := range call {
+			if path == rigDir {
+				sawBoundPath = true
+			}
+		}
+	}
+	if !sawBoundPath {
+		t.Fatalf("bead lifecycle never saw rig frontend's bound path %q; lifecycle calls = %v", rigDir, lifecycleRigPaths)
+	}
+	gotPath := ""
+	for _, r := range cr.cfg.Rigs {
+		if r.Name == "frontend" {
+			gotPath = r.Path
+		}
+	}
+	if gotPath != rigDir {
+		t.Fatalf("cr.cfg rig frontend path = %q, want %q", gotPath, rigDir)
+	}
+	if cr.configRev == configRev {
+		t.Fatal("configRev did not advance after site binding was applied")
+	}
+}
+
 func TestCityRuntimeReloadRetainsTimedOutDispatcherForShutdownDrain(t *testing.T) {
 	cityPath := t.TempDir()
 	tomlPath := filepath.Join(cityPath, "city.toml")
