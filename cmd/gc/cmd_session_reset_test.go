@@ -793,6 +793,32 @@ func TestCmdSessionReset_ControllerClearFailureWarnsAndRequestsRestart(t *testin
 		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
 	}
 
+	// The reset ends with the keyed poke, so the controller reconciles the
+	// session, and retries the clear, right away.
+	gotCommands := make([]string, 0, wantConns)
+	deadline := time.After(2 * time.Second)
+	for len(gotCommands) < wantConns {
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("controller socket: %v", err)
+			}
+		case cmd, ok := <-commands:
+			if !ok {
+				t.Fatalf("controller commands = %v, want ping, poke, reset, keyed poke", gotCommands)
+			}
+			gotCommands = append(gotCommands, cmd)
+		case <-deadline:
+			t.Fatalf("timed out waiting for controller commands, got %v", gotCommands)
+		}
+	}
+	if gotCommands[0] != "ping\n" || gotCommands[1] != "poke\n" || !strings.HasPrefix(gotCommands[2], "session-circuit-reset:") {
+		t.Fatalf("controller commands = %v, want ping, poke, reset first", gotCommands)
+	}
+	if want := keyedPokeCommand(reconcilekey.Session(bead.ID)) + "\n"; gotCommands[3] != want {
+		t.Fatalf("controller command 3 = %q, want the keyed poke %q", gotCommands[3], want)
+	}
+
 	// handle.Reset was reached: the fresh restart is queued for the
 	// controller, which rotates the key and hash when it applies it.
 	reloaded, err := openCityStoreAt(cityDir)
