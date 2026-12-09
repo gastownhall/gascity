@@ -306,3 +306,59 @@ func TestCityRuntimeReloadAppliesCityScopedProviderEnvWhenOneRigBeadsInitFails(t
 // applied around a rig whose init failed, in which no scope's metadata.json
 // changes, keeps the controller's existing store for that rig: the same
 // instance, and the rig store opener not called for it again.
+
+// TestBeadLifecycleCityScopeInitFailureStaysFatal pins that only rigs are
+// left unserved: a city whose own scope cannot be initialized still refuses
+// to start, and a reload over it is refused with the old config kept.
+func TestBeadLifecycleCityScopeInitFailureStaysFatal(t *testing.T) {
+	t.Run("boot", func(t *testing.T) {
+		clearGCEnv(t)
+		cityPath := filepath.Join(t.TempDir(), "city")
+		t3codePath := filepath.Join(cityPath, "rigs", "t3code")
+		if err := os.MkdirAll(t3codePath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		logFile := filepath.Join(t.TempDir(), "beads-ops.log")
+		t.Setenv("GC_BEADS", "exec:"+writeOneRigFailingBeadsSpy(t, logFile, cityPath))
+		cleanupManagedDoltTestCity(t, cityPath)
+		cfg := config.DefaultCity("test-city")
+		cfg.Rigs = []config.Rig{{Name: "t3code", Path: t3codePath}}
+
+		var stderr bytes.Buffer
+		err := prepareCityForSupervisor(cityPath, "test-city", &cfg, &stderr, func(string) {})
+		if err == nil || !strings.HasPrefix(err.Error(), "beads lifecycle: init city beads: ") {
+			t.Fatalf("prepareCityForSupervisor err = %v, want `beads lifecycle: init city beads: …`", err)
+		}
+		if !strings.Contains(err.Error(), managedDoltUnreachableFragment) {
+			t.Fatalf("err = %v, want the provider's refusal in it", err)
+		}
+		// The rig loop is never reached: no rig was initialized.
+		if scopes := recordedInitScopes(readSpyOps(t, logFile)); initScopeRecorded(scopes, t3codePath) {
+			t.Fatalf("rig t3code was initialized although the city scope failed: %v", scopes)
+		}
+		if _, ok := bootCityStores.Load(filepath.Clean(cityPath)); ok {
+			t.Fatal("bootCityStores holds a record although the city never booted")
+		}
+	})
+
+	t.Run("reload", func(t *testing.T) {
+		h := newDegradeReloadHarness(t, "city", []string{"qcore", "t3code"}, []string{"qcore", "t3code"})
+		oldRev := h.cr.configRev
+		reply := h.reload()
+		if reply.Outcome != reloadOutcomeFailed {
+			t.Fatalf("reload outcome = %q, want failed", reply.Outcome)
+		}
+		if !strings.Contains(reply.Error, "init city beads: ") {
+			t.Fatalf("reply.Error = %q, want the city init failure", reply.Error)
+		}
+		if !strings.Contains(h.stderr.String(), "(keeping old config)") {
+			t.Fatalf("stderr = %q, want (keeping old config)", h.stderr.String())
+		}
+		if got, _ := cityAgentEnvA(h.cr.cfg); got != "1" {
+			t.Fatalf("%s env A = %q, want the old config's \"1\" kept", degradeCityAgent, got)
+		}
+		if h.cr.configRev != oldRev {
+			t.Fatalf("configRev = %q, want the old revision %q kept", h.cr.configRev, oldRev)
+		}
+	})
+}
